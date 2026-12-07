@@ -19,9 +19,11 @@ enum {
     REGION = 1 << 20,           // how much of it there is
     CASE_RIP = GUEST + 0x1000,  // where the instruction is, for RIP-relative operands
     GUEST_SP = GUEST + 0x80000,
+    FAR = 0x88000000,           // guest memory beyond a disp32 (absolute), which RIP-relative operands reach
+    FAR_BYTES = 4096,
 };
 static const uintptr_t WINDOW = (uintptr_t)UINT64_C(0x7e0000000000); // the window's base
-static unsigned char *ordinary, *windowed;
+static unsigned char *ordinary, *windowed, *ordinary_far, *windowed_far;
 
 // What guest memory holds as each run starts: a pattern, and at the top of the stack, which POP RSP
 // and LEAVE take, a stack pointer of the region.
@@ -110,6 +112,21 @@ static const struct {
     {"enter 64, 1", 4, {0xc8, 0x40, 0x00, 0x01}},
     {"enter 16, 3", 4, {0xc8, 0x10, 0x00, 0x03}},
     {"leave (16-bit)", 2, {0x66, 0xc9}},
+    // Byte registers without REX: number 4 is AH, and RSP is not in them.
+    {"test ah, 1", 3, {0xf6, 0xc4, 0x01}},
+    {"mov al, ah", 2, {0x88, 0xe0}},
+    {"mov ah, bl", 2, {0x88, 0xdc}},
+    {"add ah, 5", 3, {0x80, 0xc4, 0x05}},
+    {"xchg ah, al", 2, {0x86, 0xc4}},
+    {"movzx eax, ah", 3, {0x0f, 0xb6, 0xc4}},
+    {"cmp rax, rax; sete ah", 6, {0x48, 0x39, 0xc0, 0x0f, 0x94, 0xc4}},
+    // RIP-relative operands whose guest address is beyond a disp32: through a register.
+    {"mov rax, [rip->far]", 7, {0x48, 0x8b, 0x05, 0x09, 0xf0, 0xff, 0x77}},
+    {"movzx eax, byte ptr [rip->far]", 7, {0x0f, 0xb6, 0x05, 0x39, 0xf0, 0xff, 0x77}},
+    {"mov [rip->far], rcx", 7, {0x48, 0x89, 0x0d, 0x49, 0xf0, 0xff, 0x77}},
+    {"cmp [rip->far], rbx", 7, {0x48, 0x39, 0x1d, 0x59, 0xf0, 0xff, 0x77}},
+    {"lea rdx, [rip->far]", 7, {0x48, 0x8d, 0x15, 0x69, 0xf0, 0xff, 0x77}},
+    {"add dword ptr [rip->far], 5", 7, {0x83, 0x05, 0x19, 0xf0, 0xff, 0x77, 0x05}},
 };
 
 static uint64_t rdfsbase(void) {
@@ -150,9 +167,15 @@ typedef struct {
     TestRegs regs;
 } Outcome;
 
+static void protect_ordinary(int access) {
+    mprotect(ordinary, REGION, access);
+    mprotect(ordinary_far, FAR_BYTES, access);
+}
+
 // Runs the instruction in one mode, from the registers and memory every run starts from.
 static void run_bytes(const unsigned char *bytes, size_t len, int window, Outcome *out) {
     memcpy(window ? windowed : ordinary, start_memory, REGION);
+    memcpy(window ? windowed_far : ordinary_far, start_memory, FAR_BYTES);
     reset();
     for (unsigned r = 0; r < 16; ++r) test_regs_in.gpr[r] = GUEST + 0x40000 + 0x1000 * r;
     test_regs_in.gpr[RCX] = 16; // a count for REP
@@ -170,12 +193,15 @@ static void run_bytes(const unsigned char *bytes, size_t len, int window, Outcom
     window_state = &state;
     if (sigsetjmp(fault_env, 1)) {
         wrgsbase((uintptr_t)&thread_block);
+        protect_ordinary(PROT_READ | PROT_WRITE);
         out->faulted = 1;
         return;
     }
-    if (window) wrgsbase(WINDOW);
+    // The ordinary run's memory is out of reach meanwhile: a window's access that missed the window
+    // faults rather than finding the same bytes there.
+    if (window) protect_ordinary(PROT_NONE), wrgsbase(WINDOW);
     test_run_block();
-    if (window) wrgsbase((uintptr_t)&thread_block);
+    if (window) wrgsbase((uintptr_t)&thread_block), protect_ordinary(PROT_READ | PROT_WRITE);
     out->exit_rip = test_exit_rip;
     out->regs = test_regs_out;
     if (window) out->regs.gpr[RSP] -= WINDOW;
@@ -185,7 +211,7 @@ static void run_bytes(const unsigned char *bytes, size_t len, int window, Outcom
 // guest's red zone, where each mode keeps registers it borrows (window.c, the staging slots).
 static int same_memory(void) {
     size_t free_from = GUEST_SP - 0x1000 - GUEST, free_to = GUEST_SP - 128 - GUEST;
-    return !memcmp(ordinary, windowed, free_from) &&
+    return !memcmp(ordinary_far, windowed_far, FAR_BYTES) && !memcmp(ordinary, windowed, free_from) &&
            !memcmp(ordinary + free_to, windowed + free_to, REGION - free_to);
 }
 
@@ -310,7 +336,12 @@ int main(void) {
                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     windowed = mmap((void *)(WINDOW + GUEST), REGION, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    if (ordinary != (void *)(uintptr_t)GUEST || windowed != (void *)(WINDOW + GUEST)) {
+    ordinary_far = mmap((void *)(uintptr_t)FAR, FAR_BYTES, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    windowed_far = mmap((void *)(WINDOW + FAR), FAR_BYTES, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (ordinary != (void *)(uintptr_t)GUEST || windowed != (void *)(WINDOW + GUEST) ||
+        ordinary_far != (void *)(uintptr_t)FAR || windowed_far != (void *)(WINDOW + FAR)) {
         perror("mmap");
         return 1;
     }

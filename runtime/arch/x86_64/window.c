@@ -127,9 +127,26 @@ static unsigned rm_reg(const X86Decoded *d) { return (d->modrm & 7u) | (d->ext &
 static unsigned opcode_reg(const X86Decoded *d) { return (d->opcode & 7u) | (d->ext & 1u) << 3; }
 static int is_register_rm(const X86Decoded *d) { return d->has_modrm && (d->modrm >> 6) == 3; }
 
+// The fields of gpr_fields that name a byte register: without a REX prefix, number 4 there is AH,
+// not SPL, and RSP is not in the instruction at all.
+static unsigned byte_fields(const X86Decoded *d) {
+    uint8_t op = d->opcode;
+    if (d->map == 0) {
+        if (op < 0x40u && (op & 7u) < 4u) return (op & 1u) ? 0 : FIELD_REG | FIELD_RM;
+        if (op == 0x84u || op == 0x86u || op == 0x88u || op == 0x8au) return FIELD_REG | FIELD_RM;
+        if (op == 0x80u || op == 0xc0u || op == 0xd0u || op == 0xd2u || op == 0xc6u || op == 0xf6u || op == 0xfeu)
+            return FIELD_RM;
+        return 0;
+    }
+    if (op == 0xb6u || op == 0xbeu || (op >= 0x90u && op <= 0x9fu)) return FIELD_RM; // movzx/movsx r, r/m8; setcc
+    if (op == 0xb0u || op == 0xc0u) return FIELD_REG | FIELD_RM;                       // cmpxchg, xadd r/m8, r8
+    return 0;
+}
+
 // The fields of the instruction that name RSP as a value (not as the base of its memory operand).
 static unsigned rsp_fields(const X86Decoded *d) {
     unsigned fields = gpr_fields(d), rsp = 0;
+    if (!d->has_rex) fields &= ~byte_fields(d);
     if ((fields & FIELD_REG) && d->has_modrm && modrm_reg(d) == RSP) rsp |= FIELD_REG;
     if ((fields & FIELD_RM) && is_register_rm(d) && rm_reg(d) == RSP) rsp |= FIELD_RM;
     if ((fields & FIELD_OPCODE) && opcode_reg(d) == RSP) rsp |= FIELD_OPCODE;
@@ -148,18 +165,21 @@ static int guest_memory_operand(const X86Decoded *d) {
 }
 
 // Emits `bytes` (d decodes them) with gs: on its memory operand, and a RIP-relative one made the
-// absolute guest address it names. 0, or -1 when it cannot.
-static int emit_with_window(X86Emit *e, const unsigned char *bytes, const X86Decoded *d, uint64_t guest_next_rip) {
+// absolute guest address it names: X86_WINDOW_EMITTED, or X86_WINDOW_FAR for a guest address beyond
+// a disp32, or X86_WINDOW_UNSUPPORTED for an instruction too long for the prefix.
+static X86WindowResult emit_with_window(X86Emit *e, const unsigned char *bytes, const X86Decoded *d,
+                                        uint64_t guest_next_rip) {
     if (!d->is_rip_rel) {
-        if (d->len + 1 > MAX_INSN) return -1;
+        if (d->len + 1 > MAX_INSN) return X86_WINDOW_UNSUPPORTED;
         eb(e, 0x65u);
         ebytes(e, bytes, d->len);
-        return 0;
+        return X86_WINDOW_EMITTED;
     }
     int32_t disp;
     memcpy(&disp, bytes + d->disp_pos, 4);
     uint64_t target = guest_next_rip + (uint64_t)(int64_t)disp;
-    if ((uint64_t)(int64_t)(int32_t)target != target || d->len + 2 > MAX_INSN) return -1;
+    if ((uint64_t)(int64_t)(int32_t)target != target) return X86_WINDOW_FAR;
+    if (d->len + 2 > MAX_INSN) return X86_WINDOW_UNSUPPORTED;
     // [disp32] through a SIB with neither base nor index: the index's X bit must be clear, which
     // RIP-relative addressing ignores.
     unsigned char out[MAX_INSN];
@@ -177,7 +197,7 @@ static int emit_with_window(X86Emit *e, const unsigned char *bytes, const X86Dec
     memcpy(out + n, bytes + d->disp_pos + 4, d->len - d->disp_pos - 4);
     n += d->len - d->disp_pos - 4;
     ebytes(e, out, n);
-    return 0;
+    return X86_WINDOW_EMITTED;
 }
 
 // ---- RSP as a value ------------------------------------------------------------------------------
@@ -226,6 +246,18 @@ static void substitute(unsigned char *bytes, const X86Decoded *d, unsigned field
     }
 }
 
+// Emits an instruction with RSP substituted (bytes), its memory operand, if any, the guest's. Nonzero
+// where it cannot: a RIP-relative operand beyond a disp32 would take another register, which the
+// mode does not borrow here (not seen in compiled code).
+static int emit_substituted(X86Emit *e, const unsigned char *bytes, const X86Decoded *d, int memory,
+                            uint64_t guest_next_rip) {
+    if (!memory) {
+        ebytes(e, bytes, d->len);
+        return 0;
+    }
+    return emit_with_window(e, bytes, d, guest_next_rip) != X86_WINDOW_EMITTED;
+}
+
 // The instruction, which names RSP as a value in `fields`, run on the guest's RSP: in a borrowed
 // register, from which RSP is set again after it (base + whatever the instruction left there).
 static X86WindowResult emit_rsp_value(X86Emit *e, const unsigned char *raw, const X86Decoded *d, unsigned fields,
@@ -247,7 +279,7 @@ static X86WindowResult emit_rsp_value(X86Emit *e, const unsigned char *raw, cons
     if (is_push) { // push the guest's RSP: RSP moves by itself
         emit_rsp_slot(e, 0x89u, tmp, SLOT0);
         x86_window_guest_rsp(e, tmp, 0);
-        if (memory ? emit_with_window(e, bytes, d, guest_next_rip) : (ebytes(e, bytes, d->len), 0)) return X86_WINDOW_UNSUPPORTED;
+        if (emit_substituted(e, bytes, d, memory, guest_next_rip)) return X86_WINDOW_UNSUPPORTED;
         emit_rsp_slot(e, 0x8bu, tmp, SLOT0 + 8);
         return X86_WINDOW_EMITTED;
     }
@@ -262,7 +294,7 @@ static X86WindowResult emit_rsp_value(X86Emit *e, const unsigned char *raw, cons
         emit_rdgsbase(e, tmp2);
         emit_not(e, tmp2);
         emit_lea3(e, tmp, RSP, tmp2, 1);
-        if (memory ? emit_with_window(e, bytes, d, guest_next_rip) : (ebytes(e, bytes, d->len), 0)) return X86_WINDOW_UNSUPPORTED;
+        if (emit_substituted(e, bytes, d, memory, guest_next_rip)) return X86_WINDOW_UNSUPPORTED;
     }
     // RSP = base + tmp: tmp2 holds ~base.
     emit_not(e, tmp2);
@@ -437,5 +469,5 @@ X86WindowResult x86_window_emit(X86Emit *e, const unsigned char *raw, const X86D
         return emit_rsp_value(e, raw, d, fields, guest_next_rip);
     }
     if (!guest_memory_operand(d)) return X86_WINDOW_PLAIN;
-    return emit_with_window(e, raw, d, guest_next_rip) ? X86_WINDOW_UNSUPPORTED : X86_WINDOW_EMITTED;
+    return emit_with_window(e, raw, d, guest_next_rip);
 }
