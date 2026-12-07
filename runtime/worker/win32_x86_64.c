@@ -1045,10 +1045,6 @@ static int64_t guest_random(const uint64_t args[6]) {
     return size;
 }
 
-static int64_t guest_nanosleep(uint64_t address, uint64_t left) {
-    return windows_nanosleep_guest(&worker.image.memory, address, left, &kernel_block_hooks);
-}
-
 // ---- Files -------------------------------------------------------------------------------------
 //
 // The guest's files are on core's mount table (core/fd/files.h), and core answers every file system
@@ -1568,8 +1564,6 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_MINCORE: return windows_mincore(&worker.image.memory, args[0], args[1], args[2]);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
         return linux_clock_operation(&worker.image.memory, op, args, windows_sample_clock);
-    case GUEST_NANOSLEEP: return guest_nanosleep(args[0], args[1]);
-    case GUEST_CLOCK_NANOSLEEP: return windows_clock_nanosleep_guest(&worker.image.memory, args, &kernel_block_hooks);
     case GUEST_YIELD: SwitchToThread(); return 0;
     case GUEST_TEST_HANDLE: return test_handle(files, args);
     case GUEST_SET_TID_ADDRESS:
@@ -1589,6 +1583,7 @@ static int64_t map_file(KernelTask *task, const GuestFdResource *file, const uin
 
 static const GuestHost windows_host = {
     .usage = windows_usage,
+    .clock = windows_sample_clock,
     .files = &worker.files, .kernel_files = &worker.kernel_files, .operation = operation, .clone_fs_vfork = 1,
     .events = &windows_fd_events, .map_file = map_file,
 };

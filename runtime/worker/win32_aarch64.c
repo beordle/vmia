@@ -361,10 +361,6 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
         return kernel_futex_op(&win_engine.futex, memory, args, &win_arm64_hooks);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY:
         return linux_clock_operation(memory, op, args, windows_sample_clock);
-    case GUEST_NANOSLEEP:
-        return windows_nanosleep_guest(memory, args[0], args[1], &win_arm64_hooks);
-    case GUEST_CLOCK_NANOSLEEP:
-        return windows_clock_nanosleep_guest(memory, args, &win_arm64_hooks);
     case GUEST_PIPE: {
         int fds[2];
         if (guest_memory_prefix(memory, (GuestAddress){args[0]}, sizeof(fds), GUEST_WRITE) != sizeof(fds))
@@ -430,6 +426,7 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
 // call, and the worker only says what is mounted where (host/win32/mounts.h).
 static const GuestHost win_guest_host = {
     .usage = windows_usage,
+    .clock = windows_sample_clock,
     .files = &win_engine.files,
     .kernel_files = &win_engine.kernel_files,
     .operation = win_operation,

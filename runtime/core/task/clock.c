@@ -2,6 +2,7 @@
 
 #include "core/task/clock.h"
 #include "core/linux_errno.h"
+#include "core/event/park.h"
 #include "core/event/waiter.h"
 #include "core/task/task.h"
 
@@ -54,6 +55,16 @@ static int sleep_clock_now(uint32_t clock, KernelClockSample sample, int64_t *no
     return 0;
 }
 
+// A sleep's `result`: with EINTR, the time left of it (target - now) goes to `remainder`.
+static int64_t interrupted(const GuestMemory *memory, int result, int64_t target, int64_t now, uint64_t remainder) {
+    if (result == -LINUX_EINTR && remainder) {
+        uint64_t left = (uint64_t)target - (uint64_t)now;
+        KernelTimespec remaining = {.sec = (int64_t)(left / NS_PER_SECOND), .nsec = (int64_t)(left % NS_PER_SECOND)};
+        if (guest_copy_out(memory, remainder, &remaining, sizeof(remaining))) return -LINUX_EFAULT;
+    }
+    return result;
+}
+
 static int64_t sleep_guest(KernelTask *task, uint32_t clock, int absolute, uint64_t request, uint64_t remainder,
                            KernelClockSample sample) {
     const GuestMemory *memory = task->process->memory;
@@ -69,7 +80,19 @@ static int64_t sleep_guest(KernelTask *task, uint32_t clock, int absolute, uint6
     int result = sleep_clock_now(clock, sample, &now);
     if (result) return result;
     if (!absolute) target = now > INT64_MAX - target ? INT64_MAX : now + target;
+    // Where the call may, it parks (core/event/park.h): a relative sleep ends when it first would
+    // have, however often it runs again (as Linux's restart_block). An absolute one on a clock
+    // other than the monotonic one looks again now and then, since that clock may be set.
+    int parking = kernel_park_may(task);
+    if (parking && !absolute) target = kernel_park_fixed(task, target);
     if (now >= target) return 0;
+    if (parking) {
+        kernel_blocker_reset(kernel_park_blocker(task));
+        int64_t deadline = clock == KERNEL_CLOCK_MONOTONIC ? target : kernel_clock_recheck_deadline_ns(target, now);
+        int64_t parked = kernel_park_hold(task, 0, 0, NULL, deadline);
+        if (parked == KERNEL_PARK) return KERNEL_PARK;
+        return interrupted(memory, (int)parked, target, now, remainder);
+    }
 
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
@@ -86,13 +109,7 @@ static int64_t sleep_guest(KernelTask *task, uint32_t clock, int absolute, uint6
     } while (result == -LINUX_ETIMEDOUT);
     kernel_block_end(task);
     kernel_blocker_destroy(&blocker);
-
-    if (result == -LINUX_EINTR && remainder) {
-        uint64_t left = (uint64_t)target - (uint64_t)now;
-        KernelTimespec remaining = {.sec = (int64_t)(left / NS_PER_SECOND), .nsec = (int64_t)(left % NS_PER_SECOND)};
-        if (guest_copy_out(memory, remainder, &remaining, sizeof(remaining))) return -LINUX_EFAULT;
-    }
-    return result;
+    return interrupted(memory, result, target, now, remainder);
 }
 
 int64_t kernel_nanosleep_guest(KernelTask *task, uint64_t request, uint64_t remainder) {

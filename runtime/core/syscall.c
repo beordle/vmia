@@ -82,6 +82,17 @@ static int64_t operate(KernelTask *task, const GuestHost *host, GuestOperation o
     return host->operation ? host->operation(task, op, args) : -LINUX_ENOSYS;
 }
 
+// nanosleep and clock_nanosleep (`clock_call`): core/'s (core/task/clock.c), on the host's
+// clocks. They have done nothing when they wait, so they park.
+static int64_t sleep_guest(KernelTask *task, const GuestHost *host, const uint64_t args[6], int clock_call) {
+    if (!host->clock) return -LINUX_ENOSYS;
+    int was_open = kernel_park_open(task);
+    int64_t result = clock_call ? kernel_clock_nanosleep_guest(task, args, host->clock)
+                                : kernel_nanosleep_guest(task, args[0], args[1]);
+    kernel_park_close(task, was_open);
+    return result;
+}
+
 // System V IPC (core/ipc/sysvipc.h): shmat maps the segment's file through the worker
 // (GuestHost.map_file), shmdt unmaps through its munmap.
 typedef struct {
@@ -902,7 +913,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 98: return (GuestSyscallResult){.value = futex_guest(task, host, args)};
     case 99: return (GuestSyscallResult){.value = robust_list(task, host, GUEST_SET_ROBUST_LIST, args)};
     case 100: return (GuestSyscallResult){.value = robust_list(task, host, GUEST_GET_ROBUST_LIST, args)};
-    case 101: return (GuestSyscallResult){.value = operate(task, host, GUEST_NANOSLEEP, args)};
+    case 101: return (GuestSyscallResult){.value = sleep_guest(task, host, args, 0)};
     case 117: return (GuestSyscallResult){.value = kernel_sys_ptrace(task, args)};
     case 102: return (GuestSyscallResult){.value = kernel_sys_getitimer(task, args[0], args[1])};
     case 103: return (GuestSyscallResult){.value = kernel_sys_setitimer(task, args[0], args[1], args[2])};
@@ -913,7 +924,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 111: return (GuestSyscallResult){.value = kernel_sys_timer_delete(task, args[0])};
     case 113: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETTIME, args)};
     case 114: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETRES, args)};
-    case 115: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_NANOSLEEP, args)};
+    case 115: return (GuestSyscallResult){.value = sleep_guest(task, host, args, 1)};
     case 118: case 119: return (GuestSyscallResult){.value = 0}; // sched_setparam / sched_setscheduler
     case 120: return (GuestSyscallResult){.value = 0}; // sched_getscheduler (SCHED_OTHER)
     case 121: return (GuestSyscallResult){.value = sched_getparam_guest(memory, args[1])};
@@ -1107,7 +1118,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 32: return (GuestSyscallResult){.value = guest_fd_dup(host->files, (int)(uint32_t)args[0], 0, 0)};
     case 33: return (GuestSyscallResult){.value = dup2_guest(host->files, args)};
     case 34: return (GuestSyscallResult){.value = kernel_pause(task)};
-    case 35: return (GuestSyscallResult){.value = operate(task, host, GUEST_NANOSLEEP, args)};
+    case 35: return (GuestSyscallResult){.value = sleep_guest(task, host, args, 0)};
     case 36: return (GuestSyscallResult){.value = kernel_sys_getitimer(task, args[0], args[1])};
     case 37: return (GuestSyscallResult){.value = kernel_sys_alarm(task, args[0])};
     case 38: return (GuestSyscallResult){.value = kernel_sys_setitimer(task, args[0], args[1], args[2])};
@@ -1265,7 +1276,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 247: return (GuestSyscallResult){.value = kernel_waitid(task, host->files, args)};
     case 228: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETTIME, args)};
     case 229: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETRES, args)};
-    case 230: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_NANOSLEEP, args)};
+    case 230: return (GuestSyscallResult){.value = sleep_guest(task, host, args, 1)};
     case 231: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_PROCESS};
     case 232: return (GuestSyscallResult){.value = epoll_wait_guest(task, host, args, 4, EPOLL_WAIT)};
     case 233: return (GuestSyscallResult){.value = epoll_control(task, host, args, 4)};

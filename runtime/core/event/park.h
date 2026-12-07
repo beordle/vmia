@@ -76,7 +76,7 @@ typedef struct KernelPark {
     KernelParkKept *kept;
     size_t kept_count, kept_capacity;
     int64_t deadline_ns; // monotonic, when the wait ends anyway; < 0 none
-    int64_t timeout_ns;  // monotonic, the call's own timeout (kernel_park_timeout); < 0 none
+    int64_t timeout_ns;  // the call's own end, fixed at its first run (kernel_park_timeout, _fixed)
     int64_t progress;    // kernel_park_progress
     // What else the wait registered, undone when it ends (kernel_park_finally).
     void (*finish)(void *context, uint64_t value);
@@ -117,6 +117,9 @@ void kernel_park_drop(KernelParkWait *waits, size_t count);
 // The call's own timeout, `relative_ns` from when it first ran (< 0: none): the monotonic time it
 // ends, the same when it runs again.
 int64_t kernel_park_timeout(struct KernelTask *task, int64_t relative_ns);
+// The same for a time on a clock of the call's own (a relative sleep's end on CLOCK_BOOTTIME):
+// `end` when the call first runs, and that value again when it runs again.
+int64_t kernel_park_fixed(struct KernelTask *task, int64_t end);
 
 // What the parked wait registered besides its waiters (epoll's record of a waiter in a shared
 // instance): finish(context, value) undoes it when the wait ends, before the waiters come off.

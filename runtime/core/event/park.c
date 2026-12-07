@@ -94,14 +94,20 @@ int64_t kernel_park_hold_word(KernelTask *task, KernelParkWordWait wait_word, vo
     return KERNEL_PARK;
 }
 
+int64_t kernel_park_fixed(KernelTask *task, int64_t end) {
+    KernelPark *park = &task->park;
+    if (park->redo && park->has_timeout) return park->timeout_ns;
+    park->timeout_ns = end;
+    park->has_timeout = 1;
+    return end;
+}
+
 int64_t kernel_park_timeout(KernelTask *task, int64_t relative_ns) {
     if (relative_ns < 0) return -1;
     KernelPark *park = &task->park;
     if (park->redo && park->has_timeout) return park->timeout_ns;
     int64_t now = kernel_clock_monotonic_ns();
-    park->timeout_ns = now > INT64_MAX - relative_ns ? INT64_MAX : now + relative_ns;
-    park->has_timeout = 1;
-    return park->timeout_ns;
+    return kernel_park_fixed(task, now > INT64_MAX - relative_ns ? INT64_MAX : now + relative_ns);
 }
 
 int kernel_park_keep(KernelTask *task, void *object, void (*release)(void *object), const void *tag) {
