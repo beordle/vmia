@@ -1170,83 +1170,94 @@ static int64_t sys_fchownat(KernelFiles *files, const GuestMemory *memory, const
     return error;
 }
 
-// The times utimensat, utimes and utime set, which args[4] says how the guest wrote at args[2]
-// (KERNEL_TIMES_*); with args[2] NULL, now. Each comes back a timespec, UTIME_NOW replaced.
-// *explicit_times: a time is given, neither now nor omitted; *touch: both are now; *nothing: both
-// are omitted (kernel_cred_may_utimes).
-static int read_times(const GuestMemory *memory, const uint64_t args[6], KernelTimespec times[2],
-                      int *explicit_times, int *touch, int *nothing) {
-    enum { UTIME_NOW = (1 << 30) - 1, NANOSECONDS = 1000000000, MICROSECONDS = 1000000 };
-    times[0] = times[1] = (KernelTimespec){0, UTIME_NOW};
+// Decode Linux's three timestamp layouts into the common timespec representation.
+static int read_times(const GuestMemory *memory, uint64_t address, unsigned layout, KernelTimespec times[2]) {
+    enum { MICROSECONDS = 1000000 };
     int64_t words[4];
-    if (args[2] && get(memory, args[2], words, args[4] == KERNEL_TIMES_UTIMBUF ? 2 * sizeof(*words) : sizeof(words)))
+    if (get(memory, address, words, layout == KERNEL_TIMES_UTIMBUF ? 2 * sizeof(*words) : sizeof(words)))
         return -LINUX_EFAULT;
-    for (int i = 0; i < 2 && args[2]; ++i) {
-        if (args[4] == KERNEL_TIMES_UTIMBUF) {
+    for (int i = 0; i < 2; ++i) {
+        if (layout == KERNEL_TIMES_UTIMBUF) {
             times[i] = (KernelTimespec){words[i], 0};
-        } else if (args[4] == KERNEL_TIMES_TIMEVAL) {
+        } else if (layout == KERNEL_TIMES_TIMEVAL) {
             if (words[2 * i + 1] < 0 || words[2 * i + 1] >= MICROSECONDS) return -LINUX_EINVAL;
             times[i] = (KernelTimespec){words[2 * i], words[2 * i + 1] * 1000};
         } else {
             times[i] = (KernelTimespec){words[2 * i], words[2 * i + 1]};
-            if (times[i].nsec != UTIME_NOW && times[i].nsec != KERNEL_UTIME_OMIT &&
-                (times[i].nsec < 0 || times[i].nsec >= NANOSECONDS))
-                return -LINUX_EINVAL;
         }
     }
-    *explicit_times = (times[0].nsec != UTIME_NOW && times[0].nsec != KERNEL_UTIME_OMIT) ||
-                      (times[1].nsec != UTIME_NOW && times[1].nsec != KERNEL_UTIME_OMIT);
-    *touch = times[0].nsec == UTIME_NOW && times[1].nsec == UTIME_NOW;
-    *nothing = times[0].nsec == KERNEL_UTIME_OMIT && times[1].nsec == KERNEL_UTIME_OMIT;
-    struct timespec now;
-    timespec_get(&now, TIME_UTC);
-    for (int i = 0; i < 2; ++i)
-        if (times[i].nsec == UTIME_NOW) times[i] = (KernelTimespec){now.tv_sec, now.tv_nsec};
     return 0;
 }
 
-// utimensat(dirfd, path, times, flags); utimes and utime come as utimensat(AT_FDCWD, path,
-// times, 0) with their layout of `times` in args[4].
-static int64_t sys_utimensat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
-    if (args[3] & ~(uint64_t)(KERNEL_AT_SYMLINK_NOFOLLOW | KERNEL_AT_EMPTY_PATH)) return -LINUX_EINVAL;
-    KernelTimespec times[2];
-    int explicit_times, touch, nothing;
-    int invalid = read_times(memory, args, times, &explicit_times, &touch, &nothing);
-    if (invalid) return invalid;
+int64_t kernel_files_set_times(KernelFiles *files, const GuestMemory *memory, int fd, uint64_t address,
+                               uint64_t flags, const KernelTimespec requested[2]) {
+    if (!files) return -LINUX_ENOSYS;
+    if (flags & ~(uint64_t)(KERNEL_AT_SYMLINK_NOFOLLOW | KERNEL_AT_EMPTY_PATH)) return -LINUX_EINVAL;
+    KernelTimespec times[2] = {{0, KERNEL_UTIME_NOW}, {0, KERNEL_UTIME_NOW}};
+    if (requested) memcpy(times, requested, sizeof(times));
+    int explicit_times = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        int64_t nsec = times[i].nsec;
+        if (nsec == KERNEL_UTIME_NOW || nsec == KERNEL_UTIME_OMIT) continue;
+        if (nsec < 0 || nsec >= 1000000000) return -LINUX_EINVAL;
+        explicit_times = 1;
+    }
+    int touch = times[0].nsec == KERNEL_UTIME_NOW && times[1].nsec == KERNEL_UTIME_NOW;
+    int nothing = times[0].nsec == KERNEL_UTIME_OMIT && times[1].nsec == KERNEL_UTIME_OMIT;
+    struct timespec now;
+    timespec_get(&now, TIME_UTC);
+    for (unsigned i = 0; i < 2; ++i)
+        if (times[i].nsec == KERNEL_UTIME_NOW) times[i] = (KernelTimespec){now.tv_sec, now.tv_nsec};
+
     char name[KERNEL_PATH_MAX] = "";
-    if (args[1]) {
-        int error = guest_copy_string(memory, args[1], name, sizeof(name));
+    if (address) {
+        int error = guest_copy_string(memory, address, name, sizeof(name));
         if (error) return error;
     }
-    if (!args[1] || (!*name && (args[3] & KERNEL_AT_EMPTY_PATH))) {
+    if (!address || (!*name && (flags & KERNEL_AT_EMPTY_PATH))) {
         // futimens: the open file itself
-        if ((int)args[0] == KERNEL_AT_FDCWD) return args[1] ? -LINUX_ENOENT : -LINUX_EFAULT;
-        const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
+        if (fd == KERNEL_AT_FDCWD) return address ? -LINUX_ENOENT : -LINUX_EFAULT;
+        const GuestFdResource *resource = guest_fd_get(files->table, fd);
         if (!resource) return -LINUX_EBADF;
         if (nothing) return 0;
+        int error = sandbox_file_access(files, KERNEL_DARWIN_SANDBOX_WRITE_TIMES, fd);
+        if (error) return error;
         KernelStat status;
-        if (resource->ops && resource->ops->stat && !resource->ops->stat(resource->metadata, &status)) {
-            int error = kernel_cred_may_utimes(caller(), &status, explicit_times, touch);
+        int have_stat = resource->ops && resource->ops->stat && !resource->ops->stat(resource->metadata, &status);
+        if (have_stat) {
+            error = kernel_cred_may_utimes(caller(), &status, explicit_times, touch);
             if (error) return error;
         }
-        return resource->ops && resource->ops->utimens ? resource->ops->utimens(resource->metadata, times)
-                                                       : -LINUX_EPERM;
+        error = resource->ops && resource->ops->utimens ? resource->ops->utimens(resource->metadata, times)
+                                                        : -LINUX_EPERM;
+        if (!error && have_stat) kernel_files_file_changed(&status);
+        return error;
     }
     KernelPath path;
-    int nofollow = (args[3] & KERNEL_AT_SYMLINK_NOFOLLOW) != 0;
-    int error = kernel_path_resolve(files, (int)args[0], name, nofollow ? 0 : KERNEL_PATH_FOLLOW, &path);
+    int nofollow = (flags & KERNEL_AT_SYMLINK_NOFOLLOW) != 0;
+    int error = kernel_path_resolve(files, fd, name, nofollow ? 0 : KERNEL_PATH_FOLLOW, &path);
     if (error) return error;
     const KernelMount *mount = path.mount;
     KernelStat status;
-    if (nothing) error = 0;
-    else if (read_only(&path)) error = -LINUX_EROFS;
-    else if (!unchecked(&path, 1) && !stat_resolved(&path, nofollow, &status) &&
-             (error = kernel_cred_may_utimes(caller(), &status, explicit_times, touch)))
-        ;
-    else error = mount->ops->utimens ? mount->ops->utimens(mount->fs, path.node, path.rest, times, nofollow)
-                                     : -LINUX_EPERM;
+    if (!nothing) {
+        error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_WRITE_TIMES, &path, &nofollow);
+        if (!error && read_only(&path)) error = -LINUX_EROFS;
+        if (!error && !unchecked(&path, 1) && !stat_resolved(&path, nofollow, &status))
+            error = kernel_cred_may_utimes(caller(), &status, explicit_times, touch);
+        if (!error) error = mount->ops->utimens ? mount->ops->utimens(mount->fs, path.node, path.rest, times, nofollow)
+                                                : -LINUX_EPERM;
+        if (!error) kernel_path_changed(&path);
+    }
     kernel_path_release(&path);
     return error;
+}
+
+static int64_t sys_utimensat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
+    if (args[3] & ~(uint64_t)(KERNEL_AT_SYMLINK_NOFOLLOW | KERNEL_AT_EMPTY_PATH)) return -LINUX_EINVAL;
+    KernelTimespec times[2];
+    int error = args[2] ? read_times(memory, args[2], (unsigned)args[4], times) : 0;
+    if (error) return error;
+    return kernel_files_set_times(files, memory, (int)args[0], args[1], args[3], args[2] ? times : NULL);
 }
 
 // ---- The working directory and umask --------------------------------------------------------------

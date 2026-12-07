@@ -437,6 +437,12 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
     case ROOTFS_CHOWN_FD:
         if (node.fd < 0) return -LINUX_EBADF;
         return host_owner_chown_at(node.fd, ".", 0, request->uid, request->gid, request->mode);
+    case ROOTFS_TIMES_FD: {
+        if (node.fd < 0) return -LINUX_EBADF;
+        struct timespec times[2];
+        host_times_from_kernel(request->times, times);
+        return futimens(node.fd, times) ? failure() : 0;
+    }
     default: return -LINUX_EINVAL;
     }
 }

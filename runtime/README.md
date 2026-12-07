@@ -37,7 +37,7 @@ Guest `launchd` loads the original WindowServer service definition. On macOS bui
 
 The VFS enforces `file-write-data` when opening an existing file for writing, truncating it by path, or checking `W_OK`. A process may still use a writable descriptor it acquired before installing the policy, including for `ftruncate` and shared mappings. When the policy authorizes only creation, the VFS requires an atomic exclusive create. When the policy authorizes only opening an existing file, the VFS removes `O_CREAT` before opening it.
 
-The VFS checks `file-write-mode` and `file-write-owner` when changing permissions or ownership. Descriptor-based changes check the retained file's current guest path. A restriction requiring a path denies a descriptor that no longer has a stable name.
+The VFS checks `file-write-mode`, `file-write-owner` and `file-write-times` when changing permissions, ownership or access and modification timestamps. Descriptor-based changes check the retained file's current guest path. A restriction requiring a path denies a descriptor that no longer has a stable name.
 
 The core checks `file-map-executable` when a file is first mapped with execute permission and when mapping the dyld shared cache. Original dyld can query the same rule by path to report a denied mapping. The `sandbox-mmap` smoke test loads an Apple-signed library from the rootfs, calls an exported function, and verifies that dyld reports a Sandbox denial for a second library.
 

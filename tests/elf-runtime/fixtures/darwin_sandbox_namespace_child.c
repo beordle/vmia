@@ -1,6 +1,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
@@ -9,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 
 static int create_file(int directory, const char *name) {
@@ -31,7 +33,7 @@ static int install_policy(const char *directory) {
         "(deny file-write-create (subpath \"%s/create-blocked\")) "
         "(deny file-write-create (require-all (subpath \"%s/typed\") (vnode-type REGULAR-FILE))) "
         "(deny file-write-data file-map-executable (subpath \"%s/write-blocked\")) "
-        "(deny file-write-mode file-write-owner (subpath \"%s/metadata-blocked\")) "
+        "(deny file-write-mode file-write-owner file-write-times (subpath \"%s/metadata-blocked\")) "
         "(deny file-write-mode (literal \"%s/meta-mode-only\")) "
         "(deny file-write-owner (literal \"%s/meta-owner-only\"))",
         directory, directory, directory, directory, directory, directory, directory);
@@ -124,6 +126,43 @@ static int verify_metadata(int file, int directory) {
     return 0;
 }
 
+static int verify_times(int file, int directory) {
+    const char *name = "metadata-blocked/timestamps";
+    struct timeval legacy[2] = {{100000, 120}, {200000, 450}};
+    struct timespec precise[2] = {{300000, 321}, {400000, 654}};
+    struct stat before, after;
+    if (fstat(file, &before) ||
+        utimes(name, legacy) != -1 || errno != EPERM ||
+        utimes("time-alias", legacy) != -1 || errno != EPERM ||
+        futimes(file, legacy) != -1 || errno != EPERM ||
+        utimensat(directory, "timestamps", precise, 0) != -1 || errno != EPERM ||
+        futimens(file, precise) != -1 || errno != EPERM ||
+        fstat(file, &after) || before.st_mtimespec.tv_sec != after.st_mtimespec.tv_sec ||
+        before.st_mtimespec.tv_nsec != after.st_mtimespec.tv_nsec ||
+        before.st_atimespec.tv_sec != after.st_atimespec.tv_sec ||
+        before.st_atimespec.tv_nsec != after.st_atimespec.tv_nsec) return 1;
+
+    if (utimensat(AT_FDCWD, "time-alias", precise, AT_SYMLINK_NOFOLLOW) ||
+        lstat("time-alias", &after) || after.st_mtimespec.tv_sec != 400000 ||
+        fstat(file, &after) || before.st_mtimespec.tv_sec != after.st_mtimespec.tv_sec ||
+        before.st_mtimespec.tv_nsec != after.st_mtimespec.tv_nsec) return 1;
+
+    if (rename(name, "times-allowed") || utimes("times-allowed", legacy) ||
+        stat("times-allowed", &after) || after.st_mtimespec.tv_sec != 200000 ||
+        after.st_mtimespec.tv_nsec != 450000 ||
+        futimes(file, legacy) || fstat(file, &after) || after.st_atimespec.tv_sec != 100000 ||
+        after.st_atimespec.tv_nsec != 120000) return 2;
+    if (utimensat(AT_FDCWD, "times-allowed", precise, 0) || stat("times-allowed", &after) ||
+        after.st_mtimespec.tv_sec != 400000 || after.st_mtimespec.tv_nsec != 654) return 3;
+    precise[0].tv_nsec = UTIME_OMIT;
+    precise[1] = (struct timespec){500000, 987};
+    if (futimens(file, precise) || fstat(file, &after) ||
+        after.st_atimespec.tv_sec != 300000 || after.st_atimespec.tv_nsec != 321 ||
+        after.st_mtimespec.tv_sec != 500000 || after.st_mtimespec.tv_nsec != 987 ||
+        rename("times-allowed", name) || futimens(file, precise) != -1 || errno != EPERM) return 4;
+    return 0;
+}
+
 int main(void) {
     char scratch[] = "/tmp/vmia-namespace.XXXXXX";
     if (!mkdtemp(scratch) || chdir(scratch)) return 1;
@@ -143,9 +182,11 @@ int main(void) {
     if (retained < 0 || ftruncate(retained, page) || symlink("write-blocked/keep", "write-alias")) return 3;
     int metadata_dir = open("metadata-blocked", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     int metadata = open("metadata-blocked/keep", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (metadata_dir < 0 || metadata < 0 || create_file(metadata_dir, "linux-keep") ||
+    int timestamps = open("metadata-blocked/timestamps", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (metadata_dir < 0 || metadata < 0 || timestamps < 0 || create_file(metadata_dir, "linux-keep") ||
         create_file(parent, "meta-mode-only") || create_file(parent, "meta-owner-only") ||
-        symlink("metadata-blocked/keep", "metadata-alias")) return 3;
+        symlink("metadata-blocked/keep", "metadata-alias") ||
+        symlink("metadata-blocked/timestamps", "time-alias")) return 3;
 
     if (install_policy(directory)) return 4;
     if (unlinkat(blocked, "keep", 0) != -1 || errno != EPERM ||
@@ -171,7 +212,9 @@ int main(void) {
     if (close(retained)) return 15;
     int changes = verify_metadata(metadata, metadata_dir);
     if (changes) return 15 + changes;
-    if (close(metadata) || close(metadata_dir)) return 21;
+    int times = verify_times(timestamps, metadata_dir);
+    if (times) return 21 + times;
+    if (close(timestamps) || close(metadata) || close(metadata_dir)) return 26;
 
 #ifdef VMIA_MIXED_EXEC
     // The shared process policy still applies after replacing a Mach-O with a Linux ELF.
@@ -196,7 +239,11 @@ int main(void) {
     int fd = open("write-blocked/keep", O_RDONLY);
     if (fd < 0 || mmap(NULL, (size_t)getpagesize(), PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0) != MAP_FAILED ||
         errno != EPERM || close(fd)) return 1;
-    return unlink("blocked/keep") != -1 || errno != EPERM ||
+    struct timespec times[2] = {{600000, 0}, {600000, 0}};
+    fd = open("metadata-blocked/linux-keep", O_RDONLY);
+    if (fd < 0 || futimens(fd, times) != -1 || errno != EPERM || close(fd)) return 1;
+    return utimensat(AT_FDCWD, "metadata-blocked/linux-keep", times, 0) != -1 || errno != EPERM ||
+           unlink("blocked/keep") != -1 || errno != EPERM ||
            open("create-blocked/linux-new", O_CREAT | O_WRONLY, 0600) != -1 || errno != EPERM ||
            open("write-blocked/keep", O_WRONLY) != -1 || errno != EPERM ||
            truncate("write-blocked/keep", 0) != -1 || errno != EPERM ||

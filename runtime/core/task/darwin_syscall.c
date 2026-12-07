@@ -321,6 +321,47 @@ static int64_t darwin_getdirentries64(const GuestHost *host, const GuestMemory *
     return result;
 }
 
+static int64_t darwin_utimes(const GuestHost *host, const GuestMemory *memory, uint64_t object,
+                             uint64_t address, int by_fd) {
+    struct { int64_t sec; int32_t usec, pad; } input[2];
+    KernelTimespec times[2];
+    if (address) {
+        if (guest_copy_in(memory, address, input, sizeof(input))) return -LINUX_EFAULT;
+        for (unsigned i = 0; i < 2; ++i) {
+            if (input[i].usec < 0 || input[i].usec >= 1000000) return -LINUX_EINVAL;
+            times[i] = (KernelTimespec){input[i].sec, (int64_t)input[i].usec * 1000};
+        }
+    }
+    return kernel_files_set_times(host->kernel_files, memory, by_fd ? (int)object : KERNEL_AT_FDCWD,
+                                  by_fd ? 0 : object, 0, address ? times : NULL);
+}
+
+static int64_t darwin_setattrlist_times(const GuestHost *host, const GuestMemory *memory, int fd,
+                                       uint64_t path, const uint64_t attributes[4]) {
+    enum { SET_TIMES = DARWIN_ATTR_CMN_MODTIME | DARWIN_ATTR_CMN_ACCTIME };
+    DarwinAttrList request;
+    if (guest_copy_in(memory, attributes[0], &request, sizeof(request))) return -LINUX_EFAULT;
+    if (request.count != 5) return -LINUX_EINVAL;
+    if (!(request.common & SET_TIMES) || (request.common & ~SET_TIMES) || request.volume ||
+        request.directory || request.file || request.fork || (attributes[3] & ~(uint64_t)DARWIN_FSOPT_NOFOLLOW))
+        return -LINUX_EOPNOTSUPP;
+
+    DarwinTimespec packed[2];
+    unsigned count = (request.common == SET_TIMES) ? 2 : 1;
+    size_t size = count * sizeof(packed[0]);
+    if (attributes[2] < size) return -LINUX_EINVAL;
+    if (guest_copy_in(memory, attributes[1], packed, size)) return -LINUX_EFAULT;
+    for (unsigned i = 0; i < count; ++i)
+        if (packed[i].nsec < 0 || packed[i].nsec >= 1000000000) return -LINUX_EINVAL;
+    KernelTimespec times[2] = {{0, KERNEL_UTIME_OMIT}, {0, KERNEL_UTIME_OMIT}};
+    // The attribute list stores modification before access, in order of the bitmap bits.
+    if (request.common & DARWIN_ATTR_CMN_MODTIME) times[1] = (KernelTimespec){packed[0].sec, packed[0].nsec};
+    if (request.common & DARWIN_ATTR_CMN_ACCTIME)
+        times[0] = (KernelTimespec){packed[count - 1].sec, packed[count - 1].nsec};
+    uint64_t flags = attributes[3] & DARWIN_FSOPT_NOFOLLOW ? KERNEL_AT_SYMLINK_NOFOLLOW : 0;
+    return kernel_files_set_times(host->kernel_files, memory, fd, path, flags, times);
+}
+
 static int darwin_getattrlist(const GuestHost *host, const GuestMemory *memory, const uint64_t args[8]) {
     enum { BITMAP_COUNT = 5, FULLPATH = 0x08000000, NOFOLLOW = 1, REPORT_FULLSIZE = 4 };
     DarwinAttrList request;
@@ -4349,6 +4390,9 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
         call.number = 34;
         break;
+    case 138: case 139: // utimes, futimes
+        result.value = darwin_utimes(host, memory, args[0], args[1], number == 139);
+        break;
     case 475: // mkdirat
         if ((int)args[0] == DARWIN_AT_FDCWD) call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
         call.number = 34;
@@ -4371,7 +4415,18 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
     case 201: call.number = 46; break;         // ftruncate
     case 202: result.value = darwin_sysctl(task, darwin, call.args); break;
     case 220: result.value = darwin_getattrlist(host, memory, args); break;
+    case 221: result.value = darwin_setattrlist_times(host, memory, KERNEL_AT_FDCWD, args[0], args + 1); break;
     case 228: result.value = darwin_fgetattrlist(host, darwin, memory, args); break;
+    case 229: result.value = darwin_setattrlist_times(host, memory, (int)args[0], 0, args + 1); break;
+    case 524: { // setattrlistat
+        if (!args[1]) {
+            result.value = -LINUX_EFAULT;
+            break;
+        }
+        int fd = (int)args[0] == DARWIN_AT_FDCWD ? KERNEL_AT_FDCWD : (int)args[0];
+        result.value = darwin_setattrlist_times(host, memory, fd, args[1], args + 2);
+        break;
+    }
     case 244: result.value = darwin_spawn(task, darwin, args); break;
     case 242: {                               // fsctl
         if (args[1] != DARWIN_FSCTL_ROOT_DEVICE_STATUS || args[3] || !darwin->root_device_status) break;

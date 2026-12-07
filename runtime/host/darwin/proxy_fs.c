@@ -310,3 +310,11 @@ int proxy_fs_file_chown(const ProxyFs *fs, int fd, uint32_t uid, uint32_t gid, u
     int unused;
     return -rootfs_call(fs->channel, &request, &reply, &unused);
 }
+
+int proxy_fs_file_utimens(const ProxyFs *fs, int fd, const KernelTimespec times[2]) {
+    RootfsRequest request = {.query = ROOTFS_TIMES_FD, .nodes = {{fd, fs->mount}, {-1, fs->mount}},
+                             .paths = {"", ""}, .times = {times[0], times[1]}, .socket = -1};
+    RootfsReply reply;
+    int unused;
+    return -rootfs_call(fs->channel, &request, &reply, &unused);
+}

@@ -32,11 +32,12 @@ int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *fil
                    DarwinBootCode *boot_code);
 
 // What the sandbox leaves to the launcher on an open file `fd` of `fs`: its path inside the guest,
-// a snapshot of a directory's entries (rootfs.h, ROOTFS_LIST), and changing its mode. Each returns
+// a snapshot of a directory's entries (rootfs.h, ROOTFS_LIST), and metadata changes. Each returns
 // 0 or a negative Linux errno.
 int proxy_fs_file_path(const ProxyFs *fs, int fd, char *out, size_t cap);
 int proxy_fs_file_list(const ProxyFs *fs, int fd, int *listing);
 int proxy_fs_file_chmod(const ProxyFs *fs, int fd, uint32_t mode);
 int proxy_fs_file_chown(const ProxyFs *fs, int fd, uint32_t uid, uint32_t gid, uint32_t mode);
+int proxy_fs_file_utimens(const ProxyFs *fs, int fd, const KernelTimespec times[2]);
 
 #endif
