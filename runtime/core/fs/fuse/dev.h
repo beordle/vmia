@@ -8,23 +8,13 @@
 // requests, writes give replies and notifications; neither is split (KernelFileOps.transfer_limit).
 
 #include "core/fs/fs.h"
+#include "core/fs/fuse/conn.h"
 
 #include <stdint.h>
 
 struct Instance;
-
 enum { KERNEL_FUSE_DEVICE_MAJOR = 10, KERNEL_FUSE_DEVICE_MINOR = 229 };
 
-// The opens of the device in a process (Instance.fuse_devices), which the listener of its view of
-// the instance's channels looks through (kernel_channel_listen): the processes that view serves
-// share them, as they share the listener.
-typedef struct KernelFuseDevices {
-    KernelMutex lock;
-    struct FuseDevice *first;
-} KernelFuseDevices;
-
-void kernel_fuse_devices_init(KernelFuseDevices *devices);
-void kernel_fuse_devices_destroy(KernelFuseDevices *devices);
 
 // Opens the device for the calling process (devfs's open of "fuse"), among the instance view's
 // opens (Instance.fuse_devices; -ENODEV without them). `table` is the process's descriptors, which

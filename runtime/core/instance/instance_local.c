@@ -101,7 +101,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
         .dns_map = {.apply = local_dns_map}};
     kernel_ptable_attach(&local->processes, &shared->processes, host, context);
     kernel_channels_attach(&local->channels, &shared->channels, &shared->payloads, &local->processes);
-    kernel_fuse_devices_init(&local->fuse_devices);
+    kernel_mutex_init(&local->fuse_devices.lock);
     kernel_wake_init(&local->wake, &shared->wake, &local->processes, wake, context);
     local->processes.ring = ring_host;
     local->processes.ring_context = &local->wake;
@@ -129,7 +129,7 @@ void kernel_local_instance_destroy(KernelLocalInstance *local) {
     kernel_perf_detach(&local->perf);
     kernel_wake_destroy(&local->wake);
     kernel_mutex_destroy(&local->host_ready.lock);
-    kernel_fuse_devices_destroy(&local->fuse_devices);
+    kernel_mutex_destroy(&local->fuse_devices.lock);
     guest_description_files_destroy(&local->description_files);
 }
 

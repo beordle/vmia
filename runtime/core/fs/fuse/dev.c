@@ -24,13 +24,6 @@ typedef struct FuseDevice {
     struct FuseDevice *next;
 } FuseDevice;
 
-void kernel_fuse_devices_init(KernelFuseDevices *devices) {
-    kernel_mutex_init(&devices->lock);
-    devices->first = NULL;
-}
-
-void kernel_fuse_devices_destroy(KernelFuseDevices *devices) { kernel_mutex_destroy(&devices->lock); }
-
 static void listener(void *context, uint32_t channel) {
     KernelFuseDevices *devices = context;
     kernel_mutex_lock(&devices->lock);
