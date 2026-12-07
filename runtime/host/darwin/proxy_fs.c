@@ -73,6 +73,11 @@ static int fs_mkdir(void *opaque, KernelFsNode dir, const char *path, uint32_t m
     return call(opaque, ROOTFS_MKDIR, dir, path, 0, mode, &reply, NULL);
 }
 
+static int fs_set_dir_file_flags(void *opaque, KernelFsNode dir, uint32_t flags) {
+    RootfsReply reply;
+    return call(opaque, ROOTFS_SET_DIR_FILE_FLAGS, dir, "", flags, 0, &reply, NULL);
+}
+
 static int fs_mknod(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device) {
     (void)device;
     RootfsReply reply;
@@ -214,6 +219,7 @@ const KernelFsOps proxy_fs_ops = {
     .chmod = fs_chmod,
     .chown = fs_chown,
     .utimens = fs_utimens,
+    .set_dir_file_flags = fs_set_dir_file_flags,
     .describe = fs_describe,
     .describe_file = fs_describe_file,
     .node_of = fs_node_of,

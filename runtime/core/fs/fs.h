@@ -98,6 +98,8 @@ typedef struct KernelFsOps {
     // core/ has applied umask to mkdir's and open's mode, and replaced UTIME_NOW in `times` by
     // the current time; a time whose nsec is KERNEL_UTIME_OMIT stays as it is.
     int (*utimens)(void *fs, KernelFsNode dir, const char *path, const KernelTimespec times[2], int nofollow);
+    // Set the supported file flags on an open directory node. The syscall has checked credentials.
+    int (*set_dir_file_flags)(void *fs, KernelFsNode dir, uint32_t flags);
     // The path of `node` inside this file system: "/" for its root, else "/a/b".
     int (*describe)(void *fs, KernelFsNode node, char *out, size_t cap);
     // The directory that `file`, an open file of this file system, is; for openat(dirfd) and

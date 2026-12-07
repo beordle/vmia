@@ -1330,6 +1330,7 @@ static int overlay_unlink(void *instance, KernelFsNode node, const char *path, i
     if (!*at.name) error = remove_directory ? -LINUX_EBUSY : -LINUX_EISDIR;
     else if (remove_directory && !directory) error = -LINUX_ENOTDIR;
     else if (!remove_directory && directory) error = -LINUX_EISDIR;
+    else if (found.status.file_flags & KERNEL_FILE_NOUNLINK) error = -LINUX_EPERM;
     else if (directory) error = check_empty(fs, &found);
     if (!error) error = copy_up_directory(fs, at.dir.node);
     if (!error) error = view_load(fs, at.dir.node, &at.dir);
@@ -1353,6 +1354,8 @@ static int rename_entries(KernelOverlayFs *fs, Where *source, Found *moved, Wher
     if ((flags & KERNEL_RENAME_EXCHANGE) && !exists) return -LINUX_ENOENT;
     if ((flags & KERNEL_RENAME_NOREPLACE) && exists) return -LINUX_EEXIST;
     if (!strcmp(source->full, target->full)) return 0;
+    if ((moved->status.file_flags | (exists ? replaced->status.file_flags : 0)) & KERNEL_FILE_NOUNLINK)
+        return -LINUX_EPERM;
     size_t length = strlen(source->full);
     if (!strncmp(target->full, source->full, length) && target->full[length] == '/') return -LINUX_EINVAL; // below itself
     int moves_directory = is_directory(&moved->status), replaces_directory = exists && is_directory(&replaced->status);
@@ -1522,6 +1525,17 @@ static int overlay_utimens(void *instance, KernelFsNode node, const char *path, 
     return change_path(instance, node, path, &(Change){.kind = 2, .times = times});
 }
 
+static int overlay_set_dir_file_flags(void *instance, KernelFsNode node, uint32_t flags) {
+    KernelOverlayFs *fs = instance;
+    const KernelFsLayer *layer = upper(fs);
+    if (!layer->ops->set_dir_file_flags) return -LINUX_EOPNOTSUPP;
+    View view;
+    int error = view_load(fs, node_at(fs, node), &view);
+    if (error) return error;
+    if (!(view.merge & bit(0))) return -LINUX_EROFS;
+    return layer->ops->set_dir_file_flags(layer->fs, view.layers[0], flags);
+}
+
 static int directory_statfs(void *object, KernelStatfs *out) { return statfs_upper(((OverlayDir *)object)->fs, out); }
 
 static int directory_chmod(void *object, uint32_t mode) {
@@ -1620,6 +1634,7 @@ const KernelFsOps kernel_overlayfs_ops = {
     .chmod = overlay_chmod,
     .chown = overlay_chown,
     .utimens = overlay_utimens,
+    .set_dir_file_flags = overlay_set_dir_file_flags,
     .describe = overlay_describe,
     .node_of = overlay_node_of,
     .node_release = overlay_node_release,

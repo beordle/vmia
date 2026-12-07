@@ -27,6 +27,8 @@ Use `ELFRUN_TRACE=1` to trace guest system calls and child program loads. On the
 
 Each boot starts with an empty `/private/var/folders` in the upper layer. Early `dirhelper` creates a cache directory there and removes it when the guest kernel cannot apply its requested protection flag. Guest `launchd` loads the original WindowServer service definition. It denies lookups for that service while the guest sandbox lookup ABI is unavailable. In a direct diagnostic run with private cache directories prepared in the overlay, the original WindowServer reached sandbox initialization and stopped when applying its profile.
 
+The overlay supports `fchflags(SF_NOUNLINK)` on its writable directories. The flag follows the directory inode and prevents deletion, renaming and replacement. Early `dirhelper` requests the `folders` storage label before setting this flag. The label request still requires guest Sandbox support.
+
 ## Native macOS x86-64 worker
 
 `darwin-x86_64` is the macOS x86-64 host platform for Linux x86-64 guests. It shares the Linux ELF planner, initial stack, guest ABI, syscall dispatcher and x86-64 shadow engine with the other x86-64 workers. The Darwin adapter supplies guest mappings, executable code banks, pthread thread state and the host vector-state probe. On Apple Silicon, Rosetta runs the x86-64 worker directly as a macOS process.

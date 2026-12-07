@@ -12,9 +12,38 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 static int failure(void) { return -linux_errno_from_posix(errno); }
+
+// An attribute on the private copy stays with the inode and is shared by all guest workers.
+// The broker never applies native file flags to a host directory.
+static const char DIRECTORY_FLAGS_ATTRIBUTE[] = "user.vmia.dirflags";
+
+static int read_dir_flags(int fd, uint32_t *flags) {
+    uint32_t value;
+    ssize_t size = fgetxattr(fd, DIRECTORY_FLAGS_ATTRIBUTE, &value, sizeof(value), 0, 0);
+    if (size < 0) {
+        if (errno != ENOATTR && errno != ENOTSUP && errno != EOPNOTSUPP) return failure();
+        value = 0;
+    } else if (size != (ssize_t)sizeof(value) || (value & ~KERNEL_FILE_NOUNLINK)) {
+        return -LINUX_EIO;
+    }
+    *flags = value;
+    return 0;
+}
+
+static int write_dir_flags(RootfsNode node, const char *path, uint64_t flags) {
+    if (node.mount != ROOT_UPPER_MOUNT) return -LINUX_EOPNOTSUPP;
+    if (node.fd < 0 || *path || (flags & ~(uint64_t)KERNEL_FILE_NOUNLINK)) return -LINUX_EINVAL;
+    struct stat status;
+    if (fstat(node.fd, &status)) return failure();
+    if (!S_ISDIR(status.st_mode)) return -LINUX_ENOTDIR;
+    uint32_t value = (uint32_t)flags;
+    if (value) return fsetxattr(node.fd, DIRECTORY_FLAGS_ATTRIBUTE, &value, sizeof(value), 0, 0) ? failure() : 0;
+    return fremovexattr(node.fd, DIRECTORY_FLAGS_ATTRIBUTE, 0) && errno != ENOATTR ? failure() : 0;
+}
 
 static int prepare_darwin_upper(const Rootfs *fs, int upper) {
     const RootfsNode lower = {.fd = -1, .mount = ROOT_MOUNT};
@@ -121,6 +150,28 @@ static KernelFsNode fs_node(const Rootfs *fs, RootfsNode node) {
     return node.fd < 0 ? dir_fs_root(&fs->mounts[node.mount].dir) : (KernelFsNode){.handle = (uintptr_t)node.fd};
 }
 
+static int dir_flags_at(const Rootfs *fs, RootfsNode node, const char *path, int nofollow, uint32_t *flags) {
+    *flags = 0;
+    if (node.mount != ROOT_UPPER_MOUNT) return 0;
+    KernelFsNode at = fs_node(fs, node);
+    if (!*path) return read_dir_flags((int)at.handle, flags);
+    KernelOpened opened;
+    unsigned open_flags = KOPEN_PATH | KOPEN_DIRECTORY | (nofollow ? KOPEN_NOFOLLOW : 0);
+    int error = dir_fs_ops.open(mount_fs(fs, node), at, path, open_flags, 0, &opened);
+    if (error) return error;
+    error = read_dir_flags(host_file_fd(&opened.resource), flags);
+    guest_resource_close(opened.resource);
+    return error;
+}
+
+static int allow_remove_dir(const Rootfs *fs, RootfsNode node, const char *path) {
+    uint32_t flags;
+    int error = dir_flags_at(fs, node, path, 1, &flags);
+    if (error == -LINUX_ENOENT || error == -LINUX_ELOOP || error == -LINUX_ENOTDIR) return 0;
+    if (error) return error;
+    return flags & KERNEL_FILE_NOUNLINK ? -LINUX_EPERM : 0;
+}
+
 int rootfs_check_node(const Rootfs *fs, RootfsNode node) {
     if (node.mount < 0 || node.mount >= ROOTFS_MOUNT_COUNT || !fs->mounts[node.mount].present) return -LINUX_EINVAL;
     if (node.fd < 0) return 0;
@@ -193,12 +244,26 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
     int nonzero = request->flags != 0;
     switch (request->query) {
     case ROOTFS_OPEN: return open_entry(fs, request, file);
-    case ROOTFS_STAT: return dir_fs_ops.stat(dir, at, path, nonzero, &reply->stat);
+    case ROOTFS_STAT: {
+        int error = dir_fs_ops.stat(dir, at, path, nonzero, &reply->stat);
+        if (!error && S_ISDIR(reply->stat.mode))
+            error = dir_flags_at(fs, node, path, nonzero, &reply->stat.file_flags);
+        return error;
+    }
     case ROOTFS_LOOKUP: {
         if (!*path || strchr(path, '/') || !strcmp(path, ".") || !strcmp(path, "..")) return -LINUX_EINVAL;
         KernelFsNode child = {0};
         int error = dir_fs_ops.lookup(dir, at, path, &reply->stat, nonzero ? &child : NULL);
-        if (!error && nonzero && S_ISDIR(reply->stat.mode)) *file = (int)child.handle;
+        if (!error && S_ISDIR(reply->stat.mode)) {
+            if (nonzero) {
+                int fd = (int)child.handle;
+                if (node.mount == ROOT_UPPER_MOUNT) error = read_dir_flags(fd, &reply->stat.file_flags);
+                if (error) close(fd);
+                else *file = fd;
+            } else {
+                error = dir_flags_at(fs, node, path, 1, &reply->stat.file_flags);
+            }
+        }
         return error;
     }
     case ROOTFS_STATFS: return dir_fs_ops.statfs(dir, at, path, &reply->statfs);
@@ -221,14 +286,24 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
     switch (request->query) {
     case ROOTFS_MKDIR: return dir_fs_ops.mkdir(dir, at, path, request->mode);
     case ROOTFS_MKNOD: return dir_fs_ops.mknod(dir, at, path, request->mode, 0);
-    case ROOTFS_UNLINK: return dir_fs_ops.unlink(dir, at, path, nonzero);
+    case ROOTFS_SET_DIR_FILE_FLAGS: return write_dir_flags(node, path, request->flags);
+    case ROOTFS_UNLINK: {
+        int error = nonzero ? allow_remove_dir(fs, node, path) : 0;
+        return error ? error : dir_fs_ops.unlink(dir, at, path, nonzero);
+    }
     case ROOTFS_RENAME:
     case ROOTFS_LINK: {
         RootfsNode to = request->nodes[1];
         if (to.mount != node.mount) return -LINUX_EXDEV;
-        return request->query == ROOTFS_RENAME
-            ? dir_fs_ops.rename(dir, at, path, fs_node(fs, to), request->paths[1], (unsigned)request->flags)
-            : dir_fs_ops.link(dir, at, path, fs_node(fs, to), request->paths[1], nonzero);
+        if (request->query == ROOTFS_LINK)
+            return dir_fs_ops.link(dir, at, path, fs_node(fs, to), request->paths[1], nonzero);
+        // All workers share this broker. Check here again in case a directory was marked
+        // after a worker resolved its rename.
+        int error = allow_remove_dir(fs, node, path);
+        if (!error && !(request->flags & KERNEL_RENAME_NOREPLACE))
+            error = allow_remove_dir(fs, to, request->paths[1]);
+        return error ? error : dir_fs_ops.rename(dir, at, path, fs_node(fs, to), request->paths[1],
+                                                 (unsigned)request->flags);
     }
     case ROOTFS_SYMLINK: return dir_fs_ops.symlink(dir, request->paths[1], at, path);
     case ROOTFS_CHMOD: return dir_fs_ops.chmod(dir, at, path, request->mode, nonzero);

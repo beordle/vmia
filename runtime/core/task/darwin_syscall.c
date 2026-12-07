@@ -141,10 +141,17 @@ static int darwin_stat(const GuestHost *host, const GuestMemory *memory, const u
         .dev = (int32_t)st.dev, .ino = st.ino, .mode = (uint16_t)st.mode,
         .nlink = (uint16_t)st.nlink, .uid = st.uid, .gid = st.gid, .rdev = (int32_t)st.rdev,
         .size = st.size, .blksize = (int32_t)st.blksize, .blocks = st.blocks,
+        .flags = st.file_flags & KERNEL_FILE_NOUNLINK ? DARWIN_SF_NOUNLINK : 0,
         .atime = {st.atime.sec, st.atime.nsec}, .mtime = {st.mtime.sec, st.mtime.nsec},
         .ctime = {st.ctime.sec, st.ctime.nsec}, .birthtime = {st.btime.sec, st.btime.nsec},
     };
     return guest_copy_out(memory, output, &result, sizeof(result));
+}
+
+static int darwin_fchflags(KernelTask *task, const GuestHost *host, int fd, uint32_t flags) {
+    if (flags & ~DARWIN_SF_NOUNLINK) return -LINUX_EOPNOTSUPP;
+    if (kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0) return -LINUX_EPERM;
+    return kernel_files_set_dir_file_flags(host->kernel_files, fd, flags ? KERNEL_FILE_NOUNLINK : 0);
 }
 
 static int darwin_put_statfs(const GuestMemory *memory, uint64_t output, const KernelMount *mount,
@@ -3762,6 +3769,18 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         call.args[1] = call.args[0];
         call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
         call.number = 48;
+        break;
+    case 35: result.value = darwin_fchflags(task, host, (int)args[0], (uint32_t)args[1]); break;
+    case 128: // rename
+        call.args[3] = args[1];
+        call.args[1] = args[0];
+        call.args[0] = call.args[2] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
+        call.number = 38;
+        break;
+    case 465: // renameat
+        if ((int)args[0] == DARWIN_AT_FDCWD) call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
+        if ((int)args[2] == DARWIN_AT_FDCWD) call.args[2] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
+        call.number = 38;
         break;
     case 39: call.number = 173; break;         // getppid
     case 41: call.number = 23; break;          // dup
