@@ -983,7 +983,8 @@ static void emit_window_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan, Wind
     unsigned size = insn >> 30, vec = (insn >> 26) & 1u, opc = (insn >> 22) & 3u;
     unsigned scale = vec && (opc & 2u) ? 4u : size;
     // Encodings that do not exist (in the forms the rewrite uses, the same), which fault as they are.
-    if ((form == WINDOW_IMM9 && (insn & 0xc00u) && !vec && size == 3 && opc == 2) ||
+    if ((form == WINDOW_IMM9 && (insn & 0xc00u) && !vec && size == 3 && opc == 2) || // PRFM, but indexed
+        (form == WINDOW_IMM9 && (insn & 0xc00u) == 0x800u && vec) ||                // LDTR of SIMD&FP
         (form == WINDOW_REGISTER && !(insn & 1u << 14)) || (form == WINDOW_PAIR && size == 3) ||
         (form == WINDOW_STRUCT && !struct_bytes(insn))) {
         emit(c, insn);

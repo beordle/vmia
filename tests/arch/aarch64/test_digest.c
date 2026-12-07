@@ -92,14 +92,17 @@ typedef struct {
     const char *name;
     int immutable, redirect_low_window, ahead_of_time, lse;
     uint64_t expected;
+    int window; // AArch64TranslateRequest.window
 } Kind;
 
 static Kind kinds[] = {
-    {"immutable", 1, 0, 0, 0, 0x55281e6af365377du},
-    {"mutable", 0, 0, 0, 0, 0x9efccb30b73ece28u},
-    {"low-window", 1, 1, 0, 0, 0xa62c1958f41adc9au},
-    {"emulated-lse", 1, 0, 0, 1, 0x5f6e4df4009a3092u},
-    {"ahead-of-time", 1, 0, 1, 0, 0x87039e6204254cb3u},
+    {"immutable", 1, 0, 0, 0, 0x55281e6af365377du, AARCH64_WINDOW_NONE},
+    {"mutable", 0, 0, 0, 0, 0x9efccb30b73ece28u, AARCH64_WINDOW_NONE},
+    {"low-window", 1, 1, 0, 0, 0xa62c1958f41adc9au, AARCH64_WINDOW_NONE},
+    {"emulated-lse", 1, 0, 0, 1, 0x5f6e4df4009a3092u, AARCH64_WINDOW_NONE},
+    {"ahead-of-time", 1, 0, 1, 0, 0x87039e6204254cb3u, AARCH64_WINDOW_NONE},
+    {"window", 1, 0, 0, 0, 0xab75496df86fe2e0u, AARCH64_WINDOW_LINEAR},
+    {"window-4g", 0, 0, 0, 1, 0xdf896c1d312471a0u, AARCH64_WINDOW_LINEAR_4G},
 };
 
 static uint32_t source[FN_CODE_WORDS];
@@ -124,6 +127,7 @@ int main(void) {
                 .immutable = kind->immutable,
                 .isa = kind->lse ? &without_lse : NULL,
                 .ahead_of_time = kind->ahead_of_time,
+                .window = kind->window,
             };
             AArch64TranslateResult result;
             memset(&result, 0, sizeof(result));

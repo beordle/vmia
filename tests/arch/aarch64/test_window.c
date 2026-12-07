@@ -52,7 +52,10 @@ static const Case cases[] = {
     {"stxr w1, x0, [x2] (4G)", AARCH64_WINDOW_LINEAR_4G, 0xc8017c40u, {0x8b22437au, 0xc8017f40u}},
     {"ld1 {v0.16b, v1.16b}, [x2], #32", AARCH64_WINDOW_LINEAR, 0x4cdfa040u, {0x8b02037au, 0x4c40a340u, 0x91008042u}},
     {"ld1 {v2.s}[1], [x4], x3", AARCH64_WINDOW_LINEAR, 0x0dc39082u, {0x8b04037au, 0x0d409342u, 0x8b030084u}},
-    {"dc zva, x2", AARCH64_WINDOW_LINEAR, 0xd50b7422u, {0xaa0203fau, 0x8b1a037au, 0xd50b743au}},
+    {"stlurb w14, [x0, #-139]", AARCH64_WINDOW_LINEAR, 0x1917500eu, {0x8b00037au, 0x1917534eu}},
+    {"stlurb w14, [x0, #-139] (4G)", AARCH64_WINDOW_LINEAR_4G, 0x1917500eu,
+     {0xd1022c1au, 0x8b3a437au, 0x1900034eu}},
+    {"dc zva, x2",AARCH64_WINDOW_LINEAR, 0xd50b7422u, {0xaa0203fau, 0x8b1a037au, 0xd50b743au}},
     // SP: the host's for accesses and its own arithmetic, the guest's as a value.
     {"ldr x0, [sp, #8]", AARCH64_WINDOW_LINEAR, 0xf94007e0u, {0xf94007e0u}},
     {"stp x29, x30, [sp, #-16]!", AARCH64_WINDOW_LINEAR, 0xa9bf7bfdu, {0xa9bf7bfdu}},
