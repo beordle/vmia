@@ -3,6 +3,7 @@
 // keep them current, and the entries translated code calls (arch/aarch64/shadow_emit.h). What the
 // host provides is in AArch64ShadowHost; the engine holds no host system call of its own.
 #include "aarch64.h"
+#include "aarch64_aot.h"
 #include "code_space.h"
 #include "translation.h"
 #include "watch.h"
@@ -52,6 +53,9 @@ typedef struct AArch64CodeBank {
     // memory is the host's (never released), whose room the instance hands out, and which the engine
     // retires only as it leaves sharing or starts a new program.
     int shared;
+    // The bank of the image made ahead of time (with `shared`): nothing writes its code, no link
+    // and no learning ("Shared translations").
+    int fixed;
 } CodeBank;
 
 typedef struct {
@@ -108,6 +112,7 @@ struct AArch64ShadowSpace {
     // for itself once (plus one; 0: none), whose shared translation could not be published.
     ShadowShare share;
     CodeBank *shared_banks[SHADOW_SHARED_MAX_BANKS];
+    CodeBank *aot_bank; // the record of the image made ahead of time's bank, NULL for none
     ShadowCodeSpace own_shared_space;
     uint64_t private_unit;
 };
@@ -758,9 +763,9 @@ static void free_translation(AArch64TranslateResult *res) {
 
 // "Shared translations", below.
 enum {
-    // The most bytes of what a shared unit keeps after its code (ShareMeta, the offsets, the stubs'
-    // guest pcs), and the code space a thread takes of the shared banks at a time.
-    SHARE_META_MAX = 64 + FN_CODE_WORDS * 4 + FN_CODE_WORDS * 8,
+    // The most bytes of what a shared unit keeps after its code (aarch64_aot.h, AArch64UnitMeta),
+    // and the code space a thread takes of the shared banks at a time.
+    SHARE_META_MAX = AARCH64_UNIT_META_MAX,
     SHARED_SPACE_CODE = 128 << 10,
 };
 _Static_assert(RESERVE_PAGE_BYTES + SHARE_META_MAX <= SHARED_SPACE_CODE, "a shared code space fits any unit");
@@ -827,7 +832,7 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
         .bank_base = (uintptr_t)bank->base, .shadow_base = space->code,
         .fixed_bias = fixed_bias(engine), .redirect_low_window = redirect_low_window(engine),
         .immutable = immutable, .cpu = engine->host->cpu, .isa = engine->host->isa,
-        // A shared unit's code is followed by what the engine keeps of it (ShareMeta).
+        // A shared unit's code is followed by what the engine keeps of it (AArch64UnitMeta).
         .max_code_bytes = space->code_end - space->code - (shared ? SHARE_META_MAX : 0),
         .window = aarch64_shadow_window_mode(window_of(engine)),
         .window_shift = window_of(engine) ? window_of(engine)->shift : 0,
@@ -1030,7 +1035,9 @@ static void link_found_locked(AArch64ShadowSpace *engine, uintptr_t patch_site, 
     AArch64ShadowPage *target = published_page(engine, guest_pc);
     if (!target || translation_of(target, guest_pc) != shadow) return;
     CodeBank *source = bank_of(engine, patch_site);
-    // Shared code links only to a shared unit of its own region ("Shared translations").
+    // Shared code links only to a shared unit of its own region, and nothing writes the image made
+    // ahead of time ("Shared translations").
+    if (source && source->fixed) return;
     if (source && source->shared &&
         (!target->share_region || target->share_region != share_site_region(engine, patch_site)))
         return;
@@ -1068,7 +1075,7 @@ uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t pat
 static void learn_locked(AArch64ShadowSpace *engine, uintptr_t site, uint64_t guest_pc, uintptr_t shadow) {
     CodeBank *source = bank_of(engine, site);
     AArch64InlineSite words;
-    if (!source || source->retired_at || !aarch64_inline_site(site, &words)) return;
+    if (!source || source->retired_at || source->fixed || !aarch64_inline_site(site, &words)) return;
     AArch64ShadowPage *target = published_page(engine, guest_pc);
     if (target && translation_of(target, guest_pc) != shadow) target = NULL;
     uintptr_t link = (uintptr_t)words.link;
@@ -1288,6 +1295,7 @@ void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes) {
     memset(engine->own_spaces, 0, sizeof(engine->own_spaces));
     // The banks went, shared ones' records with them: the child does not share.
     memset(engine->shared_banks, 0, sizeof(engine->shared_banks));
+    engine->aot_bank = NULL;
     engine->own_shared_space = (ShadowCodeSpace){0};
     engine->share.count = 0;
     engine->share.out = 1;
@@ -1317,7 +1325,8 @@ size_t aarch64_shadow_format_stats(AArch64ShadowSpace *engine, char *out, size_t
                         "watch_bursts=%llu watch_protections=%llu invalidated_pages=%llu shared_drops=%llu "
                         "object_drops=%llu watch_syncs=%llu watch_trusts=%llu watch_distrusts=%llu "
                         "unlocked_hits=%llu translation_waits=%llu translation_retries=%llu shared_adopted=%llu "
-                        "shared_published=%llu shared_exits=%llu shared_bytes=%llu shared_located=%llu shared_full=%llu",
+                        "shared_published=%llu shared_exits=%llu shared_bytes=%llu shared_located=%llu shared_full=%llu "
+                        "aot_adopted=%llu",
                         (unsigned long long)s->translated_pages, (unsigned long long)s->indirect_misses,
                         (unsigned long long)s->direct_patches, (unsigned long long)s->inline_sites,
                         (unsigned long long)s->inline_misses, (unsigned long long)s->inline_skips,
@@ -1332,7 +1341,7 @@ size_t aarch64_shadow_format_stats(AArch64ShadowSpace *engine, char *out, size_t
                         (unsigned long long)s->share.shared_adopted, (unsigned long long)s->share.shared_published,
                         (unsigned long long)s->share.shared_exits, (unsigned long long)share_bytes(engine),
                         (unsigned long long)__atomic_load_n(&s->share.shared_located, __ATOMIC_RELAXED),
-                        (unsigned long long)s->share.shared_full);
+                        (unsigned long long)s->share.shared_full, (unsigned long long)s->share.aot_adopted);
 #if AARCH64_SHADOW_COUNTERS
     static const char *const kinds[AARCH64_COUNT_KINDS] = {
         "ret_stack", "ret_lookup", "ret_bank", "jump_inline", "jump_lookup", "jump_bank",
@@ -1378,106 +1387,74 @@ size_t aarch64_shadow_format_stats(AArch64ShadowSpace *engine, char *out, size_t
 // its own code into them are undone, and the threads that may still run shared code keep the
 // records alive until they come back to the engine, which the retirement's epoch asks of them), and
 // it translates for itself from then on. Links other processes' shared code holds stay theirs.
-
-enum { AARCH64_SHARE_VERSION = 1 }; // ShadowShareFingerprint.version
+//
+// Made ahead of time. An image of translations made ahead of time (share_aot.h; refactor/32-no-jit.md,
+// M5), which the host maps read-only (ShadowSharedBanks.aot), is looked in first (shadow_share_adopt):
+// its units are adopted as the instance's are, into a bank record of their own (aot_bank, `fixed`),
+// and nothing writes them: no link from them and no learning (link_found_locked, learn_locked; they
+// have no inline target sites and their branches out look their targets up, or were linked within
+// the image as it was built), and no link to them from shared code, which every view runs where the
+// image may be elsewhere (their records' share_region is 0). The engine's own code links to them as
+// to any unit. Leaving sharing, they go as the shared units do: the image's links within a region
+// cannot be undone for a region that changed. The banks the JIT fills stay for every unit the image
+// does not have.
 
 _Static_assert(SHADOW_SHARED_BANK_BYTES <= 128 << 20, "a shared bank is within B's reach");
 _Static_assert(FN_BANK_HEADER_SIZE <= SHADOW_SHARED_HEADER_BYTES, "a shared bank's header holds the engine's");
-
-// The engine's own part of the fingerprint (share.h, ShadowShareFingerprint.engine).
-typedef struct {
-    uint8_t counting, has_cpu;
-    GuestCpuModel cpu; // what MRS of the ID registers reads (AArch64TranslateRequest.cpu)
-} AArch64ShareEngine;
-_Static_assert(sizeof(AArch64ShareEngine) <= SHADOW_SHARE_ENGINE_BYTES, "the engine's part of a fingerprint");
-
-// What follows a shared unit's code, at its next 16 bytes: then its offsets (AArch64OffsetMap, of
-// the kind `offsets` says), then its stubs' guest pcs.
-enum { SHARE_COMPACT = 1, SHARE_WORDS16 = 2, SHARE_WORDS32 = 3 };
-typedef struct {
-    uint32_t total_bytes; // the unit's bytes in the bank: its code, this and what follows, 16-aligned
-    uint32_t main_code_bytes;
-    uint32_t stub_pc_count;
-    uint32_t offsets;
-    unsigned char digest[32];
-} ShareMeta;
-_Static_assert(sizeof(ShareMeta) == 48, "a unit's meta");
 
 static const ShadowShareLayout share_layout = {
     .code_end = SHADOW_SHARED_BANK_BYTES, .cell_bytes = 0, .max_code_bytes = RESERVE_PAGE_BYTES,
 };
 
-static size_t share_offset_bytes(uint32_t kind) {
-    return kind == SHARE_COMPACT ? sizeof(AArch64CompactOffsets)
-           : kind == SHARE_WORDS16 ? FN_CODE_WORDS * sizeof(uint16_t)
-                                   : FN_CODE_WORDS * sizeof(uint32_t);
-}
-
-static const ShareMeta *share_meta(uintptr_t code, const ShadowShareEntry *entry) {
-    return (const ShareMeta *)(code + ((entry->code_bytes + 15u) & ~(size_t)15u));
-}
-
-// The offset map whose bytes are `table`, of kind `kind`.
-static AArch64OffsetMap share_offsets(uint32_t kind, void *table) {
-    AArch64OffsetMap map = {0};
-    if (kind == SHARE_COMPACT) map.compact = table;
-    else if (kind == SHARE_WORDS16) map.words16 = table;
-    else map.words32 = table;
-    return map;
-}
-
 // What the engine's code depends on but a unit's bytes and address, as it translates now: its window,
-// the CPU model and instruction set it holds the guest to, the counting build. A change (a new
-// program in another window, rebind) numbers it anew.
+// the CPU model and instruction set it holds the guest to, the counting build (aarch64_aot.h). A
+// change (a new program in another window, rebind) numbers it anew.
 static void share_fingerprint_refresh(AArch64ShadowSpace *engine) {
     ShadowShareFingerprint f;
-    AArch64ShareEngine own;
-    memset(&f, 0, sizeof(f));
-    memset(&own, 0, sizeof(own));
-    f.format = SHADOW_SHARE_FORMAT;
-    f.arch = SHADOW_SHARE_AARCH64;
-    f.version = AARCH64_SHARE_VERSION;
     const GuestWindow *window = window_of(engine);
-    f.window = (uint8_t)aarch64_shadow_window_mode(window);
-    f.window_shift = window ? (uint8_t)window->shift : 0;
-    f.position_independent = 1; // only such code is shared (share_target_locked)
-    if (engine->host->isa) memcpy(&f.isa, engine->host->isa, sizeof(f.isa));
-    own.counting = AARCH64_SHADOW_COUNTERS;
-    if (engine->host->cpu) {
-        own.has_cpu = 1;
-        memcpy(&own.cpu, engine->host->cpu, sizeof(own.cpu));
-    }
-    memcpy(f.engine, &own, sizeof(own));
+    AArch64AotTarget target = {.window = aarch64_shadow_window_mode(window), .window_shift = window ? window->shift : 0,
+                               .cpu = engine->host->cpu, .isa = engine->host->isa};
+    aarch64_share_fingerprint(&target, 0, &f);
     if (!memcmp(&f, &engine->share.fingerprint, sizeof(f))) return;
     engine->share.fingerprint = f;
     engine->share.fingerprint_number = 0;
     engine->share.fingerprint_refused = 0;
 }
 
-// The engine's records of the shared banks, new: their room is the instance's to hand out (the
-// spaces' record of each is full), and they hold the units the engine keeps. Without memory for one,
-// the engine does not share until its next program.
+// A record of the shared bank [base, base + size), which holds no room of the engine's (the spaces'
+// record of it is full), NULL without memory.
+static CodeBank *share_add_bank(AArch64ShadowSpace *engine, uintptr_t base, size_t size) {
+    CodeBank *bank = calloc(1, sizeof(*bank));
+    long slot = bank ? shadow_code_bank_add(&engine->spaces, base, size, size, bank) : -1;
+    if (slot < 0) {
+        free(bank);
+        return NULL;
+    }
+    bank->base = (unsigned char *)base;
+    bank->capacity = size;
+    bank->slot = (size_t)slot;
+    bank->filled = FN_BANK_HEADER_SIZE;
+    bank->shared = 1;
+    atomic_init(&bank->pages, NULL);
+    atomic_init(&bank->next, atomic_load_explicit(&engine->banks, memory_order_relaxed));
+    atomic_store(&engine->banks, bank);
+    return bank;
+}
+
+// The engine's records of the shared banks, new: their room is the instance's to hand out, and they
+// hold the units the engine keeps; and of the image made ahead of time's bank. Without memory for
+// one, the engine does not share until its next program.
 static void share_add_banks(AArch64ShadowSpace *engine) {
     for (size_t i = 0; i < engine->share.count; ++i) {
-        uintptr_t base = engine->share.base + i * (size_t)SHADOW_SHARED_BANK_BYTES;
-        CodeBank *bank = calloc(1, sizeof(*bank));
-        long slot = bank ? shadow_code_bank_add(&engine->spaces, base, SHADOW_SHARED_BANK_BYTES,
-                                                SHADOW_SHARED_BANK_BYTES, bank)
-                         : -1;
-        if (slot < 0) {
-            free(bank);
-            engine->share.out = 1;
-            continue;
-        }
-        bank->base = (unsigned char *)base;
-        bank->capacity = SHADOW_SHARED_BANK_BYTES;
-        bank->slot = (size_t)slot;
-        bank->filled = FN_BANK_HEADER_SIZE;
-        bank->shared = 1;
-        atomic_init(&bank->pages, NULL);
-        atomic_init(&bank->next, atomic_load_explicit(&engine->banks, memory_order_relaxed));
-        atomic_store(&engine->banks, bank);
-        engine->shared_banks[i] = bank;
+        engine->shared_banks[i] = share_add_bank(engine, engine->share.base + i * (size_t)SHADOW_SHARED_BANK_BYTES,
+                                                 SHADOW_SHARED_BANK_BYTES);
+        if (!engine->shared_banks[i]) engine->share.out = 1;
+    }
+    engine->aot_bank = NULL;
+    if (engine->share.aot) {
+        engine->aot_bank = share_add_bank(engine, engine->share.aot_bank, shadow_aot_bank_bytes(engine->share.aot));
+        if (engine->aot_bank) engine->aot_bank->fixed = 1;
+        else engine->share.out = 1;
     }
 }
 
@@ -1491,6 +1468,14 @@ static void share_start(AArch64ShadowSpace *engine) {
     for (size_t i = 0; i < banks->count; ++i)
         engine->host->write_code((void *)(engine->share.base + i * (size_t)SHADOW_SHARED_BANK_BYTES), header,
                                  sizeof(header));
+    // The image made ahead of time, when this translator made it: its bank's header is the host
+    // process's, the same for each of its engines, written once.
+    if (banks->aot && banks->aot_bank && aarch64_aot_accepts(banks->aot)) {
+        engine->share.aot = banks->aot;
+        engine->share.aot_bank = banks->aot_bank;
+        if (memcmp((const void *)banks->aot_bank, header, sizeof(header)))
+            engine->host->write_code((void *)banks->aot_bank, header, sizeof(header));
+    }
     engine->share.count = banks->count;
     share_add_banks(engine);
     engine->share.scan_images = 1;
@@ -1528,15 +1513,17 @@ static int share_target_locked(AArch64ShadowSpace *engine, uint64_t unit, uint32
            end - unit >= FN_CODE_SIZE;
 }
 
-// Keeps the shared unit at `unit` of `region` whose code is at `code` (this engine's address), as
-// `entry` says: a record of it, from what follows its code, in the table. NULL without memory.
+// Keeps the shared unit at `unit` of `region` that `hit` found (share.h, ShadowShareHit): a record of
+// it, from what follows its code, in the table. NULL without memory.
 static AArch64ShadowPage *share_keep_locked(AArch64ShadowSpace *engine, uint64_t unit, uint32_t region,
-                                            uintptr_t code, const ShadowShareEntry *entry) {
-    CodeBank *bank = engine->shared_banks[(code - engine->share.base) / SHADOW_SHARED_BANK_BYTES];
+                                            const ShadowShareHit *hit) {
+    uintptr_t code = hit->code;
+    CodeBank *bank = hit->fixed ? engine->aot_bank
+                                : engine->shared_banks[(code - engine->share.base) / SHADOW_SHARED_BANK_BYTES];
     if (!bank) return NULL;
-    const ShareMeta *meta = share_meta(code, entry);
+    const AArch64UnitMeta *meta = aarch64_unit_meta(code, hit->entry->code_bytes);
     const unsigned char *tables = (const unsigned char *)(meta + 1);
-    size_t offset_bytes = share_offset_bytes(meta->offsets);
+    size_t offset_bytes = aarch64_unit_offset_bytes(meta->offsets);
     size_t stub_bytes = meta->stub_pc_count * sizeof(AArch64LowStubPC);
     AArch64ShadowPage *page = calloc(1, sizeof(*page));
     void *map = malloc(offset_bytes);
@@ -1554,10 +1541,10 @@ static AArch64ShadowPage *share_keep_locked(AArch64ShadowSpace *engine, uint64_t
         .guest_page = unit, .shadow_base = code, .shadow_bytes = meta->total_bytes,
         .main_code_bytes = meta->main_code_bytes, .stub_pcs = stubs, .stub_pc_count = meta->stub_pc_count,
         .immutable = 1, .bank = bank, .next_in_bank = atomic_load_explicit(&bank->pages, memory_order_relaxed),
-        .share_region = region,
+        .share_region = hit->fixed ? 0 : region, // no link from shared code to the image ("Made ahead of time")
     };
     memcpy(page->digest, meta->digest, sizeof(page->digest));
-    aarch64_page_take_offsets(page, share_offsets(meta->offsets, map), gen);
+    aarch64_page_take_offsets(page, aarch64_unit_offsets(meta->offsets, map), gen);
     bank->live_bytes += page->shadow_bytes;
     atomic_store_explicit(&bank->pages, page, memory_order_release);
     AArch64ShadowPage **link = cached_unit(engine, unit);
@@ -1577,8 +1564,9 @@ static AArch64ShadowPage *share_adopt_locked(AArch64ShadowSpace *engine, uint64_
     ShadowShareHit hit;
     if (!shadow_share_adopt(&engine->share, region, unit, head, &hit) || hit.entry->guest_bytes != FN_CODE_SIZE)
         return NULL;
-    AArch64ShadowPage *page = share_keep_locked(engine, unit, region, hit.code, hit.entry);
-    if (page) ++engine->stats.share.shared_adopted;
+    AArch64ShadowPage *page = share_keep_locked(engine, unit, region, &hit);
+    if (page && hit.fixed) ++engine->stats.share.aot_adopted;
+    else if (page) ++engine->stats.share.shared_adopted;
     return page;
 }
 
@@ -1630,23 +1618,11 @@ static void share_place(void *context) {
 static int share_publish_locked(AArch64ShadowSpace *engine, ShadowCodeSpace *space, uint64_t unit, uint32_t region,
                                 uint32_t head, AArch64TranslateResult *res, const unsigned char digest[32],
                                 AArch64ShadowPage **out) {
-    size_t code_bytes = res->code_bytes, padded = (code_bytes + 15u) & ~(size_t)15u;
-    uint32_t kind = res->offsets.compact ? SHARE_COMPACT : res->offsets.words16 ? SHARE_WORDS16 : SHARE_WORDS32;
-    const void *map = res->offsets.compact ? (const void *)res->offsets.compact
-                      : res->offsets.words16 ? (const void *)res->offsets.words16
-                                             : (const void *)res->offsets.words32;
-    size_t offset_bytes = share_offset_bytes(kind), stub_bytes = res->stub_pc_count * sizeof(AArch64LowStubPC);
-    size_t total = (padded + sizeof(ShareMeta) + offset_bytes + stub_bytes + 15u) & ~(size_t)15u;
-    unsigned char *bytes = NULL;
-    if (code_bytes <= UINT16_MAX && total <= space->code_end - space->code) bytes = calloc(1, total);
-    if (bytes) {
-        ShareMeta meta = {.total_bytes = (uint32_t)total, .main_code_bytes = (uint32_t)res->main_code_bytes,
-                          .stub_pc_count = (uint32_t)res->stub_pc_count, .offsets = kind};
-        memcpy(meta.digest, digest, sizeof(meta.digest));
-        memcpy(bytes, res->code, code_bytes);
-        memcpy(bytes + padded, &meta, sizeof(meta));
-        memcpy(bytes + padded + sizeof(meta), map, offset_bytes);
-        if (stub_bytes) memcpy(bytes + padded + sizeof(meta) + offset_bytes, res->stub_pcs, stub_bytes);
+    size_t code_bytes = res->code_bytes, total = 0;
+    unsigned char *bytes = code_bytes <= UINT16_MAX ? aarch64_unit_bytes(res, digest, &total) : NULL;
+    if (bytes && total > space->code_end - space->code) {
+        free(bytes);
+        bytes = NULL;
     }
     free_translation(res);
     if (!bytes) {
@@ -1671,7 +1647,8 @@ static int share_publish_locked(AArch64ShadowSpace *engine, ShadowCodeSpace *spa
         ++engine->stats.translated_pages;
         ++engine->stats.share.shared_published;
     }
-    *out = share_keep_locked(engine, unit, region, engine->share.base + found->code, found);
+    ShadowShareHit hit = {.entry = found, .code = engine->share.base + found->code, .rip = unit};
+    *out = share_keep_locked(engine, unit, region, &hit);
     if (!*out) return -1;
     if (!own) ++engine->stats.share.shared_adopted;
     return 0;
@@ -1680,7 +1657,7 @@ static int share_publish_locked(AArch64ShadowSpace *engine, ShadowCodeSpace *spa
 // The region of the shared unit whose code holds `site`, from the index (0: none).
 static uint32_t share_site_region(AArch64ShadowSpace *engine, uintptr_t site) {
     ShadowShareHit hit;
-    return shadow_share_locate(&engine->share, site, RESERVE_PAGE_BYTES, &hit) ? hit.entry->region : 0;
+    return shadow_share_locate(&engine->share, site, RESERVE_PAGE_BYTES, &hit) && !hit.fixed ? hit.entry->region : 0;
 }
 
 // The guest pc of `host_pc` in a shared unit, from the index and what follows the unit's code, for a
@@ -1688,15 +1665,15 @@ static uint32_t share_site_region(AArch64ShadowSpace *engine, uintptr_t site) {
 static int share_find_pc(AArch64ShadowSpace *engine, uintptr_t host_pc, uint64_t *guest_pc, int exact) {
     ShadowShareHit hit;
     if (!engine->share.area || !shadow_share_locate(&engine->share, host_pc, RESERVE_PAGE_BYTES, &hit)) return 0;
-    const ShareMeta *meta = share_meta(hit.code, hit.entry);
+    const AArch64UnitMeta *meta = aarch64_unit_meta(hit.code, hit.entry->code_bytes);
     unsigned char *tables = (unsigned char *)(uintptr_t)(meta + 1);
     AArch64ShadowPage page;
     memset(&page, 0, sizeof(page));
-    page.guest_page = shadow_share_rip(engine->share.area, hit.entry);
+    page.guest_page = hit.rip;
     page.shadow_base = hit.code;
     page.main_code_bytes = meta->main_code_bytes;
-    page.offsets = share_offsets(meta->offsets, tables);
-    page.stub_pcs = (AArch64LowStubPC *)(tables + share_offset_bytes(meta->offsets));
+    page.offsets = aarch64_unit_offsets(meta->offsets, tables);
+    page.stub_pcs = (AArch64LowStubPC *)(tables + aarch64_unit_offset_bytes(meta->offsets));
     page.stub_pc_count = meta->stub_pc_count;
     __atomic_add_fetch(&engine->stats.share.shared_located, 1, __ATOMIC_RELAXED);
     if (exact) return aarch64_shadow_guest_pc_exact(&page, host_pc, guest_pc);
@@ -1708,8 +1685,10 @@ static void share_leave_locked(AArch64ShadowSpace *engine) {
     if (engine->share.out) return;
     engine->share.out = 1;
     ++engine->stats.share.shared_exits;
-    for (size_t i = 0; i < engine->share.count; ++i) {
-        CodeBank *bank = engine->shared_banks[i];
+    // The shared banks, then the image's (its links within a region are as final as theirs).
+    for (size_t i = 0; i <= engine->share.count; ++i) {
+        CodeBank *bank = i < engine->share.count ? engine->shared_banks[i] : engine->aot_bank;
+        if (i == engine->share.count) engine->aot_bank = NULL;
         if (!bank) continue;
         for (AArch64ShadowPage *page = atomic_load_explicit(&bank->pages, memory_order_relaxed); page;
              page = page->next_in_bank) {
@@ -1721,7 +1700,7 @@ static void share_leave_locked(AArch64ShadowSpace *engine) {
         }
         bank->live_bytes = 0;
         retire_bank(engine, bank);
-        engine->shared_banks[i] = NULL;
+        if (i < engine->share.count) engine->shared_banks[i] = NULL;
     }
     engine->own_shared_space = (ShadowCodeSpace){0};
     shadow_share_records_clear(&engine->share);
@@ -1746,8 +1725,27 @@ void aarch64_shadow_mapped_file(AArch64ShadowSpace *engine, uint64_t start, uint
     shadow_share_mapped_file(&engine->share, start, size, offset, file);
 }
 
+void aarch64_shadow_mapped_content(AArch64ShadowSpace *engine, uint64_t start, uint64_t size, uint64_t offset,
+                                   const ShadowContentIdentity *content) {
+    shadow_share_mapped_content(&engine->share, start, size, offset, content);
+}
+
 void aarch64_shadow_mapped_images(AArch64ShadowSpace *engine, uint64_t start, uint64_t size) {
     shadow_share_mapped_images(&engine->share, engine->host->memory, start, size);
+}
+
+size_t aarch64_shadow_profile(AArch64ShadowSpace *engine, ShadowAotProfileUnit *out, size_t max) {
+    size_t count = 0;
+    for (size_t i = 0; i < PAGE_BUCKETS; ++i)
+        for (const AArch64ShadowPage *page = engine->page_buckets[i]; page; page = page->next_in_bucket) {
+            const ShadowShareRecord *record = shadow_share_record_at(&engine->share, page->guest_page);
+            if (!page->immutable || !record || record->key.kind != SHADOW_SHARE_CONTENT ||
+                record->key.end - page->guest_page < FN_CODE_SIZE)
+                continue;
+            if (count < max) out[count] = (ShadowAotProfileUnit){.key = record->key, .offset = page->guest_page - record->key.start};
+            ++count;
+        }
+    return count;
 }
 
 void aarch64_shadow_fork_space(AArch64ShadowSpace *child, AArch64ShadowSpace *parent) {

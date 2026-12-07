@@ -17,13 +17,12 @@
 // region, at the same offset of every view of the banks.
 //
 // Sources (refactor/32-no-jit.md): the shared banks the instance's processes fill as they translate
-// (JIT) and the persistent cache that fills them before anything runs (share_cache.h) are one source
-// today, the instance's index. A read-only source made ahead of time (a signed set of translations
-// shipped with an app) would be another, with an index of the same shape (shadow_share_find takes
-// any area) and its code mapped beside the banks: engines look translations up through
-// shadow_share_adopt and shadow_share_locate, which say where the code is in the engine's own address
-// space and whether anything may be written into it (ShadowShareHit.fixed), so that such a source
-// plugs in there without changing them.
+// (JIT) and the persistent cache that fills them before anything runs (share_cache.h) are one source,
+// the instance's index. An image of translations made ahead of time (share_aot.h: built from a
+// profile, shipped read-only, on iOS the signed file in the app bundle) is the other, looked in
+// first: engines look translations up through shadow_share_adopt and shadow_share_locate, which say
+// where the code is in the engine's own address space and whether anything may be written into it
+// (ShadowShareHit.fixed: never into an image's).
 
 #include "../../abi/isa_policy.h"
 #include "../../core/guest.h"
@@ -97,6 +96,13 @@ typedef struct {
     // file's, the same in every instance (core/task/image.h, kernel_image_identity). 0, or -1 when
     // there is none: the image's code is not shared.
     int (*image_identity)(uint64_t slot, uint64_t generation, uint64_t identity[7], int *persistent);
+    // An image of translations made ahead of time (share_aot.h), NULL for none: its index, opened
+    // (shadow_aot_open) from a read-only mapping of the file, and where its bank is in this host
+    // process, the same for every engine of it: SHADOW_SHARED_HEADER_BYTES of header, which the
+    // engine writes (readable, writable and executable, as a bank's own header), then the image's
+    // code, mapped read-only and executable from the file.
+    const struct ShadowAotImage *aot;
+    uintptr_t aot_bank;
 } ShadowSharedBanks;
 
 // What a file a process maps privately is, as its stat says (dev, ino, size, mtime, ctime): the
@@ -113,6 +119,15 @@ typedef struct {
     uint64_t dev, ino, size;
     int64_t mtime_sec, mtime_nsec, ctime_sec, ctime_nsec;
 } ShadowFileIdentity;
+
+// What a file's bytes are as a digest of them, made where the file was made (an image's index of
+// its files, the build of an image of translations made ahead of time: share_aot.h): the same on
+// every machine, so that it survives packaging, where a stat does not. A package updated later has
+// another digest, and nothing made of the old bytes is found for it.
+typedef struct {
+    uint64_t size;
+    unsigned char sha256[32];
+} ShadowContentIdentity;
 
 // ---- The index ---------------------------------------------------------------------------------
 //
@@ -152,11 +167,15 @@ enum {
 // What a region's bytes are. Kinds: SHADOW_SHARE_IMAGE, a program image (core/task/image.h),
 // identity its key's file identity (KernelImageKey: dev, ino, size, mtime, ctime; its layout is the
 // region's place and extent); SHADOW_SHARE_FILE, a private mapping of a file, identity the file's
-// (ShadowFileIdentity, in its order). Flags: SHADOW_SHARE_PERSISTENT, the identity names the same
-// bytes in another instance too (a host file's stat), so that the region's translations may be kept
-// for later instances (refactor/30-persistent-translations.md). Flags are not part of what a region
-// is: two keys of the same identity have the same.
-enum { SHADOW_SHARE_IMAGE = 1, SHADOW_SHARE_FILE = 2 };
+// (ShadowFileIdentity, in its order); SHADOW_SHARE_CONTENT, a private mapping of a file the host
+// knows by its content (ShadowContentIdentity: identity[0] its size, [1..4] its SHA-256, eight bytes
+// a word from the first, least significant first; the rest 0), the only kind an image made ahead of
+// time has translations of (shadow_share_content_key). Keys of different kinds are different
+// regions. Flags: SHADOW_SHARE_PERSISTENT, the identity names the same bytes in another instance too
+// (a host file's stat, a content digest), so that the region's translations may be kept for later
+// instances (refactor/30-persistent-translations.md). Flags are not part of what a region is: two
+// keys of the same identity have the same.
+enum { SHADOW_SHARE_IMAGE = 1, SHADOW_SHARE_FILE = 2, SHADOW_SHARE_CONTENT = 3 };
 enum { SHADOW_SHARE_PERSISTENT = 1 };
 typedef struct {
     uint32_t kind;
@@ -164,6 +183,17 @@ typedef struct {
     uint64_t identity[7];
     uint64_t origin, start, end;
 } ShadowShareRegionKey;
+
+// The key of the region of content `content` mapped at [start, start + size) from its offset `offset`.
+static inline ShadowShareRegionKey shadow_share_content_key(const ShadowContentIdentity *content, uint64_t start,
+                                                            uint64_t size, uint64_t offset) {
+    ShadowShareRegionKey key = {.kind = SHADOW_SHARE_CONTENT, .flags = SHADOW_SHARE_PERSISTENT,
+                                .origin = start - offset, .start = start, .end = start + size};
+    key.identity[0] = content->size;
+    for (int i = 0; i < 4; ++i)
+        for (int b = 0; b < 8; ++b) key.identity[1 + i] |= (uint64_t)content->sha256[8 * i + b] << (8 * b);
+    return key;
+}
 
 // Which engine made a translation (ShadowShareFingerprint.arch).
 enum { SHADOW_SHARE_X86_64 = 1, SHADOW_SHARE_AARCH64 = 2 };
@@ -315,6 +345,7 @@ typedef struct {
     ShadowShareRegionKey key; // what it is; key.start and key.end are its guest addresses
     uint32_t region;          // its number in the index once the process joined it, 0 before
     int refused;              // it cannot be joined (the index is full, or it is not as recorded)
+    uint32_t aot_region;      // its number in the image made ahead of time once joined; 0: none
 } ShadowShareRecord;
 
 // What the engine of one guest address space keeps of the instance's shared translations: every
@@ -340,6 +371,13 @@ typedef struct {
     size_t record_count, record_capacity;
     // Where the engine counts the memory of its records (its statistics' metadata bytes).
     uint64_t *metadata_bytes;
+    // The image of translations made ahead of time the engine looks in first (ShadowSharedBanks.aot,
+    // once the engine found it made by its own translator; NULL for none), where its bank is in
+    // this host process, and the number of the engine's fingerprint (with ahead_of_time set) in
+    // it, 0 when it has none: taken as fingerprint_number is.
+    const struct ShadowAotImage *aot;
+    uintptr_t aot_bank;
+    uint32_t aot_fingerprint;
 } ShadowShare;
 
 // What an engine counts of its sharing (each engine has these in its statistics).
@@ -349,6 +387,8 @@ typedef struct {
     // out (code and cells); faults and host PCs located in shared code it keeps no record of, through
     // the index's pages; whether it found the banks or the index full, and so stopped sharing.
     uint64_t shared_adopted, shared_published, shared_exits, shared_bytes, shared_located, shared_full;
+    // Translations this process took from the image made ahead of time (share_aot.h).
+    uint64_t aot_adopted;
 } ShadowShareStats;
 
 // The banks `banks` for the engine `share` (zero), which translates code position independent or
@@ -375,6 +415,10 @@ ShadowShareRecord *shadow_share_record_at(ShadowShare *share, uint64_t address);
 // shared there, as the engines' x86_shadow_mapped_file and x86_shadow_mapped_images say.
 void shadow_share_mapped_file(ShadowShare *share, uint64_t start, uint64_t size, uint64_t offset,
                               const ShadowFileIdentity *file);
+// The same for a file the host knows by its content (shadow_share_content_key): a host whose files
+// come from an image with an index of their digests (imagefs; the app bundle's base image).
+void shadow_share_mapped_content(ShadowShare *share, uint64_t start, uint64_t size, uint64_t offset,
+                                 const ShadowContentIdentity *content);
 void shadow_share_mapped_images(ShadowShare *share, const GuestMemory *memory, uint64_t start, uint64_t size);
 // Guest memory [start, start + size) changes: 1 when the engine joined a region there (it is to
 // leave sharing, and then clears its records), else 0, the records' parts there gone.
@@ -389,20 +433,22 @@ int shadow_share_target(ShadowShare *share, const GuestMemory *memory, size_t hi
 int shadow_share_in_region(ShadowShare *share, uint64_t rip, uint32_t region);
 
 // A translation found in a source (above): its entry, where its code starts in this engine's address
-// space, and whether it is fixed (a read-only source's: nothing may be written into it, no link and
-// no learning; never so today).
+// space, the guest address of what it translates, and whether it is fixed (the image made ahead of
+// time's: nothing may be written into it, no link and no learning; its branches to its own
+// translations of the same region were linked as it was built).
 typedef struct {
     const ShadowShareEntry *entry;
     uintptr_t code;
+    uint64_t rip;
     int fixed;
 } ShadowShareHit;
 
 // Without the lock: the translation of the code at `rip` of `region` (shadow_share_target) in the
-// sources, 0 when there is none; and in *head the head of the instance index's bucket as it was
-// (shadow_share_publish_entry).
+// sources, the image made ahead of time first, 0 when there is none; and in *head the head of the
+// instance index's bucket as it was (shadow_share_publish_entry).
 int shadow_share_adopt(const ShadowShare *share, uint32_t region, uint64_t rip, uint32_t *head, ShadowShareHit *hit);
 // Without the lock: the translation whose code holds `pc`, a host address of the engine's shared
-// banks, of at most `max_code_bytes`; 0 when there is none.
+// banks or of the image's bank, of at most `max_code_bytes`; 0 when there is none.
 int shadow_share_locate(const ShadowShare *share, uintptr_t pc, uint32_t max_code_bytes, ShadowShareHit *hit);
 // With the lock: publishes `entry`, whose code at `code` (this engine's address) is written by
 // write(context) first, unless an entry of the same code was published since shadow_share_adopt
