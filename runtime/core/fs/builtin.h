@@ -25,6 +25,7 @@ enum {
     KERNEL_BUILTIN_DEFAULT_HOSTS = 1u << 6,
     KERNEL_BUILTIN_TRACE = 1u << 8,
     KERNEL_BUILTIN_UDEV = 1u << 7, // instance-local /run/udev state
+    KERNEL_BUILTIN_DARWIN_SHM = 1u << 9, // named objects, outside the pathname namespace
 };
 
 typedef struct {
@@ -34,6 +35,7 @@ typedef struct {
     KernelDevFs dev;
     KernelTmpFs tmp; // /tmp (KERNEL_BUILTIN_TMP)
     KernelTmpFs shm; // /dev/shm (KERNEL_BUILTIN_DEV)
+    KernelTmpFs darwin_shm;
     KernelTmpFs udev; // /run/udev (KERNEL_BUILTIN_UDEV)
     // The default /etc files, as the fallback of a root file system (KernelMount.fallback).
     KernelMount etc;

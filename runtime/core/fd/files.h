@@ -92,6 +92,7 @@ typedef struct KernelFiles {
     GuestFdTable *table;
     GuestMachine machine;
     KernelFsContext *fs;
+    struct KernelTmpFs *darwin_shm;
     // Drop and retake the process locks around a call that blocks in the host.
     const KernelBlockHooks *block;
 } KernelFiles;

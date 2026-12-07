@@ -5,7 +5,7 @@ set -eu
 unset ELFRUN_WRITABLE_ROOT
 
 if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
-    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|iokit|notify|screens|appkit|appkit-auto|overlay|file-flags|sandbox-files|sandbox-mmap|launchd|launchd-external|boot-darwin [MACOS_ROOTFS]" >&2
+    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|iokit|notify|screens|appkit|appkit-auto|overlay|file-flags|sandbox-files|sandbox-mmap|shm|launchd|launchd-external|boot-darwin [MACOS_ROOTFS]" >&2
     exit 2
 fi
 elfrun=$1
@@ -19,14 +19,14 @@ if [ "$mode" = launchd-external ]; then
 fi
 if [ "$#" -eq 4 ]; then
     case "$mode" in
-        overlay|launchd|sandbox-mmap|boot-darwin)
+        overlay|launchd|sandbox-mmap|shm|boot-darwin)
             if [ ! -d "$macos_root" ]; then
                 echo "macOS rootfs directory not found: $macos_root" >&2
                 exit 2
             fi
             ;;
         *)
-            echo "MACOS_ROOTFS is supported by overlay, launchd, sandbox-mmap and boot-darwin" >&2
+            echo "MACOS_ROOTFS is supported by overlay, launchd, sandbox-mmap, shm and boot-darwin" >&2
             exit 2
             ;;
     esac
@@ -130,7 +130,7 @@ appkit|appkit-auto)
         -o "$out/root/appkit-child"
     exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/appkit-child"
     ;;
-mach|overlay|file-flags|sandbox-files|sandbox-mmap|launchd)
+mach|overlay|file-flags|sandbox-files|sandbox-mmap|shm|launchd)
     if [ "$mode" = mach ]; then
         xcrun clang -arch arm64 -O2 "$fixtures/darwin_mach_child.c" -o "$out/root/mach-child"
     elif [ "$mode" = overlay ]; then
@@ -144,6 +144,8 @@ mach|overlay|file-flags|sandbox-files|sandbox-mmap|launchd)
             "$fixtures/darwin_sandbox_namespace_child.c" -o "$out/root/namespace-linux"
     elif [ "$mode" = sandbox-mmap ]; then
         xcrun clang -arch arm64 -O2 "$fixtures/darwin_sandbox_map_child.c" -o "$out/root/sandbox-map-child"
+    elif [ "$mode" = shm ]; then
+        xcrun clang -arch arm64 -O2 "$fixtures/darwin_shm_child.c" -o "$out/root/shm-child"
     else
         # PID 1 tries the system cache path before the OS Cryptex has been set up in the guest.
         cache=/System/Library/dyld
@@ -194,6 +196,8 @@ mach|overlay|file-flags|sandbox-files|sandbox-mmap|launchd)
         "$elfrun" run --instance "$control" /parent /namespace-child
     elif [ "$mode" = sandbox-mmap ]; then
         "$elfrun" run --instance "$control" /parent /sandbox-map-child
+    elif [ "$mode" = shm ]; then
+        "$elfrun" run --instance "$control" /parent /shm-child
     else
         "$elfrun" run --instance "$control" /bin/sh -c 'printf "Apple shell entered\n" > /vmia-boot-ok'
         [ "$(cat "$out/root/vmia-boot-ok")" = "Apple shell entered" ]

@@ -419,7 +419,8 @@ static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *
 static int64_t map_shared_file(WindowsImage *image, GuestFdTable *files, int fd, const uint64_t args[6]) {
     const GuestFdResource *file = guest_fd_get(files, fd);
     if (!file) return -LINUX_EBADF;
-    if (kernel_tmpfs_is_memfd(file)) return kernel_tmpfs_memfd_map(file, args, map_memfd, image);
+    if (kernel_tmpfs_is_memfd(file) || kernel_tmpfs_is_darwin_shm(file))
+        return kernel_tmpfs_object_map(file, args, map_memfd, image);
     const void *bytes;
     size_t size;
     if (!kernel_imagefs_contents(file, &bytes, &size)) {
