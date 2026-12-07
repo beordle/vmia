@@ -19,7 +19,6 @@
 #include "core/fd/fd_table.h"
 #include "core/fd/file_lock.h"
 #include "core/fs/fuse/conn.h"
-#include "core/fs/fuse/dev.h"
 #include "core/fs/tmpfs.h"
 #include "core/event/futex.h"
 #include "core/perf/perf.h"

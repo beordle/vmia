@@ -14,6 +14,7 @@
 // Clients (core/fs/fuse/fusefs.c) make requests; the daemon side (core/fs/fuse/dev.c, /dev/fuse)
 // reads them and writes replies. Every operation returns a value, or a negative Linux errno.
 
+#include "core/host_sync.h"
 #include "core/instance/channel.h"
 #include "wire.h"
 
@@ -84,6 +85,14 @@ typedef struct {
 typedef struct KernelFuseShared {
     KernelFuseFile files[KERNEL_FUSE_FILES];
 } KernelFuseShared;
+
+// The opens of the device in a process (Instance.fuse_devices; core/fs/fuse/dev.h), which the listener of its view of
+// the instance's channels looks through (kernel_channel_listen): the processes that view serves
+// share them, as they share the listener.
+typedef struct KernelFuseDevices {
+    KernelMutex lock;
+    struct FuseDevice *first;
+} KernelFuseDevices;
 
 // A process's handle on one connection.
 typedef struct {
