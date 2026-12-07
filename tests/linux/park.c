@@ -626,6 +626,62 @@ static void *hold_flock(void *arg) {
     return NULL;
 }
 
+// A POSIX lock's wait is seen by deadlock detection while it waits, also after its process forked
+// (the child does not have the waiting thread, and its wait stays the parent's): this process's
+// thread waits for a byte another process holds, this process forks a child that ends at once,
+// then the other process asks for a byte this one holds, which is a deadlock (EDEADLK).
+static int lock_fd;
+
+static int set_lock(int fd, int command, short type, off_t start) {
+    struct flock lock = {.l_type = type, .l_whence = SEEK_SET, .l_start = start, .l_len = 1};
+    return fcntl(fd, command, &lock);
+}
+
+static void *wait_byte0(void *arg) {
+    (void)arg;
+    return (void *)(intptr_t)set_lock(lock_fd, F_SETLKW, F_WRLCK, 0);
+}
+
+static void deadlock_after_fork(void) {
+    char path[64];
+    snprintf(path, sizeof(path), "/dev/shm/park-deadlock-%d", (int)getpid());
+    lock_fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    set_lock(lock_fd, F_SETLK, F_WRLCK, 1);
+    int ready[2], go[2];
+    open_pipe(ready);
+    open_pipe(go);
+    pid_t other = fork();
+    if (!other) {
+        int fd = open(path, O_RDWR);
+        set_lock(fd, F_SETLK, F_WRLCK, 0);
+        char byte = 0;
+        write(ready[1], &byte, 1);
+        read(go[0], &byte, 1);
+        alarm(3); // a deadlock not seen would wait for good
+        int result = set_lock(fd, F_SETLKW, F_WRLCK, 1);
+        _exit(result == 0 ? 0 : errno == EDEADLK ? 1 : 2);
+    }
+    char byte;
+    read(ready[0], &byte, 1);
+    pthread_t thread;
+    pthread_create(&thread, NULL, wait_byte0, NULL);
+    pause_ms(100);
+    pid_t child = fork();
+    if (!child) _exit(0);
+    waitpid(child, NULL, 0);
+    write(go[1], &byte, 1);
+    int status;
+    waitpid(other, &status, 0);
+    void *result;
+    pthread_join(thread, &result);
+    printf("deadlock after a fork: %s, then the wait took the lock %d\n",
+           WIFEXITED(status) && WEXITSTATUS(status) == 1 ? "EDEADLK" : WIFEXITED(status) ? "no deadlock seen" : "not seen, timed out",
+           (intptr_t)result == 0);
+    close(lock_fd);
+    for (int i = 0; i < 2; ++i) close(ready[i]), close(go[i]);
+    unlink(path);
+}
+
 static void locks(void) {
     snprintf(lock_path, sizeof(lock_path), "/dev/shm/park-lock-%d", (int)getpid());
     int fd = open(lock_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
@@ -716,6 +772,7 @@ int main(void) {
     fifo("/dev/shm");
     fifo("/tmp");
     locks();
+    deadlock_after_fork();
     children();
     sleeps();
     signal_waits();

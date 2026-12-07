@@ -319,16 +319,19 @@ static KernelLockRecord *record_posix_wait(KernelInstanceLocks *locks, const Ker
 
 // The parked wait of an instance's lock (core/event/park.h): the watch of the table's changes its
 // waiter is on, and the record of a POSIX lock's wait that deadlock detection reads, both the
-// park's until the wait ends.
+// park's until the wait ends. The record is the instance's, and goes in the process that made it
+// (`process`): the child of a fork lets go of the other threads' parked waits, and one of them is
+// still the parent's.
 typedef struct {
     KernelWakeWatch watch;
     Instance *instance;
     KernelLockRecord *posix_wait;
+    int32_t process;
 } ParkedLock;
 
 static void unpark_lock(void *object) {
     ParkedLock *parked = object;
-    if (parked->posix_wait) {
+    if (parked->posix_wait && parked->process == parked->instance->processes->self) {
         KernelInstanceLocks *locks = parked->instance->file_locks;
         kernel_ptable_lock_word(parked->instance->processes, &locks->lock);
         parked->posix_wait->pid = 0;
@@ -385,6 +388,7 @@ int kernel_instance_file_lock(Instance *instance, const KernelLockRecord *reques
                 break;
             }
             lock->instance = instance;
+            lock->process = instance->processes->self;
             kernel_wake_watch(instance->wake, &lock->watch, &locks->changed);
             *parked = (KernelParkWait){.waiter = parked->waiter, .queue = &lock->watch.queue, .kept = lock,
                                        .release = unpark_lock};
