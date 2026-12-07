@@ -14,11 +14,10 @@
 #include "core/instance/object.h"
 #include "darwin_guest.h"
 #include "checkpoint_channel.h"
-#include "checkpoint_memory.h"
+#include "window_memory.h"
 #include "guest_futex.h"
 #include "jit_publish.h"
 #include "process.h"
-#include "window_memory.h"
 
 #include <errno.h>
 #include <libkern/OSCacheControl.h>
@@ -248,7 +247,10 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
                                  GuestAddress *sp, GuestAddress *entry) {
     size_t page = memory->page_size;
     if (page != FN_PAGE_SIZE) return "fixed native engine requires 16 KiB host pages";
-    if (program->fixed && darwin_checkpoint_memory_active()) return "checkpoint requires a PIE guest";
+    // The checkpoint reservation's guest addresses are the host's, and a fixed-address program's are
+    // low, where macOS keeps its own memory; a guest window holds one at its own addresses.
+    if (program->fixed && darwin_guest_memory_identity())
+        return "checkpoint requires a PIE guest, or a guest window (ELFRUN_WINDOW)";
     uint64_t mask = page - 1;
     size_t count = program->region_count + interpreter->region_count;
     GuestRegion *regions = calloc(count + 2, sizeof(*regions));
@@ -256,7 +258,7 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
 
     ElfImage prog_view = *program;
     uint64_t img_start = 0, img_end = 0;
-    if (program->fixed && !darwin_window()) {
+    if (program->fixed && !darwin_guest_memory_managed()) {
         uint64_t bottom = UINT64_MAX, top = 0;
         for (size_t i = 0; i < program->region_count; ++i) {
             GuestRegion seg = program->regions[i];
@@ -367,7 +369,9 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
         return "cannot allocate guest stack";
     stack += page;
     memory->stack = (GuestRegion){.start = {(uintptr_t)stack}, .size = FN_TRANSLATED_STACK_SIZE, .permissions = GUEST_READ | GUEST_WRITE};
-    if (darwin_checkpoint_memory_active()) {
+    // Where core/mm keeps the memory, its guard page is a mapping it knows of: nothing is placed over
+    // it, and a snapshot has it.
+    if (darwin_guest_memory_managed()) {
         regions[memory->region_count++] = (GuestRegion){.start = {(uintptr_t)stack - page}, .size = page,
                                                        .permissions = GUEST_ANONYMOUS};
         qsort(regions, memory->region_count, sizeof(*regions), compare_regions);
@@ -375,7 +379,7 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
     unsigned char random[16];
     arc4random_buf(random, sizeof(random));
     // The guest is shown the CPU the translator's ID registers also show.
-    GuestCpuBaseline baseline = darwin_checkpoint_memory_active() ? GUEST_CPU_ARMV8_CRYPTO_LSE :
+    GuestCpuBaseline baseline = darwin_guest_checkpointable() ? GUEST_CPU_ARMV8_CRYPTO_LSE :
                                 guest_cpu_default_baseline(GUEST_AARCH64);
     if (!engine.cpu_chosen && guest_isa_choose(&aarch64_isa_translator, baseline, &engine.cpu, &engine.isa, NULL))
         return "cannot read the host CPU's features";
@@ -423,7 +427,7 @@ void fixed_native_reset(GuestMemory *memory) {
     memory->fixed_start = 0;
     memory->fixed_end = 0;
     memory->fixed_backing = NULL;
-    darwin_checkpoint_memory_reset(memory);
+    darwin_guest_memory_reset(memory);
 }
 
 static void fixed_native_invalidate(void *backend, uint64_t start, size_t size) {
@@ -1214,9 +1218,9 @@ static int checkpoint_published(void) {
 }
 
 static void capture_checkpoint(int image) {
-    MmSpace space = darwin_checkpoint_memory_space(engine.memory);
+    MmSpace space = darwin_guest_memory_space(engine.memory);
     KernelSnapshotSave save = {.memory = &space, .cpu = &engine.cpu, .isa = &engine.isa,
-                               .thread_state = checkpoint_thread_state, .read_file_page = darwin_checkpoint_read_page};
+                               .thread_state = checkpoint_thread_state, .read_file_page = darwin_guest_read_page};
     darwin_guest_checkpoint_save(&save);
     KernelTask control = {.process = save.process};
     kernel_current = &control;
@@ -1313,7 +1317,7 @@ int fixed_native_restore(GuestMemory *memory, pthread_mutex_t *lock, int diagnos
     if (start_engine(memory, lock, diagnostic_fd, trace)) return 125;
     GuestCpuModel host;
     if (guest_cpu_host(GUEST_AARCH64, &host)) return 125;
-    MmSpace space = darwin_checkpoint_memory_space(memory);
+    MmSpace space = darwin_guest_memory_space(memory);
     KernelSnapshotRestoredThreads threads = {0};
     KernelSnapshotRestore restore = {.memory = &space, .host_cpu = &host, .translator = &aarch64_isa_translator,
                                     .thread = restore_thread, .host = &threads};

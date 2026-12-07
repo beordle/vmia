@@ -1,10 +1,10 @@
 #ifndef ELF_RUNTIME_DARWIN_GUEST_ADVICE_H
 #define ELF_RUNTIME_DARWIN_GUEST_ADVICE_H
 
-// madvise(2) on guest memory that core/mm/mm.h keeps on a macOS host, for both of its MmHosts (the
-// checkpoint reservation's, checkpoint_memory.c, and a guest window's, window_memory.c): Linux's
-// rules are core's (mm_advise_discarding); this discards as they say, piece by piece where the
-// window lays the range out on the host (guest_window_each_piece). macOS's own MADV_DONTNEED and
+// madvise(2) on guest memory that core/mm/mm.h keeps on a macOS host (window_memory.h: the checkpoint
+// reservation, a linear or a chunked guest window): Linux's rules are core's
+// (mm_advise_discarding); this discards as they say, piece by piece where the window lays the range
+// out on the host (guest_window_each_piece). macOS's own MADV_DONTNEED and
 // MADV_FREE only advise, so private anonymous memory is mapped anew, zero, and a private file
 // mapping's pages are mapped from their file again. For that the host keeps, beside its mappings,
 // the host file behind each private file mapping it made (darwin_advice_mapped), which nothing else

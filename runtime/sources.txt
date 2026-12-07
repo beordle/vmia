@@ -277,7 +277,6 @@ arch/x86_64/window.c
 # The kernel layer of both macOS workers (host/darwin/darwin_guest.h), whatever their guest
 # architecture: a process of an instance, whose files the instance's launcher holds.
 [macos-guest]
-host/darwin/checkpoint_memory.c
 host/darwin/window_memory.c
 host/darwin/guest_advice.c
 host/darwin/darwin_guest.c

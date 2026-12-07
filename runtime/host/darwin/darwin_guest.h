@@ -70,6 +70,11 @@ KernelProcess *darwin_guest_process(void);
 int32_t darwin_guest_thread_id(const KernelTask *task);
 int darwin_guest_init(GuestMemory *memory, int broker, const DarwinGuestEngine *engine,
                       pthread_mutex_t *process_lock, int restoring);
+// The worker has a checkpoint channel (process.h, WORKER_CHECKPOINT_FD): the process keeps to what a
+// snapshot can hold (no fork, its standard streams as files a snapshot records, a named CPU
+// baseline), whichever memory it is in (window_memory.h). Set once, before darwin_guest_init.
+void darwin_guest_set_checkpointable(void);
+int darwin_guest_checkpointable(void);
 void darwin_guest_checkpoint_save(KernelSnapshotSave *save);
 void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore);
 int darwin_guest_checkpoint_restored(void);
