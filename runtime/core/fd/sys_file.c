@@ -1019,17 +1019,46 @@ static int64_t sys_symlinkat(KernelFiles *files, const GuestMemory *memory, cons
     return error;
 }
 
+static int sandbox_metadata_path(enum KernelDarwinSandboxPathOp op, const KernelPath *path, int *nofollow) {
+    int access = sandbox_path_access(op, NULL, 0);
+    if (access <= 0) return access;
+    KernelStat status;
+    int error = stat_resolved(path, 1, &status);
+    if (error) return error;
+    if (path->trailing_slash && !is_directory(&status)) return -LINUX_ENOTDIR;
+    access = sandbox_path_access(op, path, 0);
+    if (access) return access > 0 ? -LINUX_EPERM : access;
+    // The path walker already resolved permitted final symlinks. Keep the mutation at that name.
+    *nofollow = 1;
+    return 0;
+}
+
+static int sandbox_metadata_file(KernelFiles *files, enum KernelDarwinSandboxPathOp op,
+                                 const GuestFdResource *file) {
+    int access = sandbox_path_access(op, NULL, 0);
+    if (access <= 0) return access;
+    KernelStat status;
+    char path[KERNEL_PATH_MAX];
+    if (!file->ops->stat || file->ops->stat(file->metadata, &status) || !status.nlink ||
+        kernel_files_describe_file(files, file, path, sizeof(path))) return -LINUX_EPERM;
+    KernelProcess *process = kernel_current->process;
+    access = kernel_ptable_darwin_sandbox_path(kernel_cred_table(process), process->pid, op, path, 0);
+    return access > 0 ? -LINUX_EPERM : access;
+}
+
 static int64_t sys_fchmod(KernelFiles *files, const uint64_t args[6]) {
     const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
     if (!resource) return -LINUX_EBADF;
     if (!resource->ops || !resource->ops->chmod) return -LINUX_EPERM;
+    int error = sandbox_metadata_file(files, KERNEL_DARWIN_SANDBOX_WRITE_MODE, resource);
+    if (error) return error;
     uint32_t mode = (uint32_t)args[1] & 07777;
     KernelStat status;
     if (resource->ops->stat && !resource->ops->stat(resource->metadata, &status)) {
-        int error = kernel_cred_may_chmod(caller(), &status, &mode);
+        error = kernel_cred_may_chmod(caller(), &status, &mode);
         if (error) return error;
     }
-    int error = resource->ops->chmod(resource->metadata, mode);
+    error = resource->ops->chmod(resource->metadata, mode);
     if (!error && resource->ops->stat && !resource->ops->stat(resource->metadata, &status))
         kernel_files_file_changed(&status);
     return error;
@@ -1054,6 +1083,8 @@ static int64_t sys_fchmodat(KernelFiles *files, const GuestMemory *memory, const
     const KernelMount *mount = path.mount;
     int nofollow = (flags & KERNEL_AT_SYMLINK_NOFOLLOW) && !path.trailing_slash;
     KernelStat status;
+    error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_WRITE_MODE, &path, &nofollow);
+    if (error) { kernel_path_release(&path); return error; }
     if (read_only(&path)) error = -LINUX_EROFS;
     // A symbolic link's mode cannot change, as on Linux.
     else if (nofollow && !stat_resolved(&path, 1, &status) && (status.mode & MODE_TYPE) == 0120000)
@@ -1081,7 +1112,8 @@ static int64_t sys_fchown(KernelFiles *files, const uint64_t args[6]) {
     if (!resource) return -LINUX_EBADF;
     KernelStat status;
     if (!resource->ops || !resource->ops->stat || !resource->ops->chown) return -LINUX_EPERM;
-    int error = resource->ops->stat(resource->metadata, &status);
+    int error = sandbox_metadata_file(files, KERNEL_DARWIN_SANDBOX_WRITE_OWNER, resource);
+    if (!error) error = resource->ops->stat(resource->metadata, &status);
     if (error) return error;
     uint32_t uid, gid, mode;
     if ((error = chown_ids(args[1], args[2], &uid, &gid))) return error;
@@ -1111,6 +1143,7 @@ static int64_t sys_fchownat(KernelFiles *files, const GuestMemory *memory, const
     KernelStat status;
     uint32_t uid, gid, mode = 0;
     error = chown_ids(args[2], args[3], &uid, &gid);
+    if (!error) error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_WRITE_OWNER, &path, &nofollow);
     if (error) { kernel_path_release(&path); return error; }
     if (read_only(&path)) error = -LINUX_EROFS;
     else if (!(error = stat_resolved(&path, nofollow, &status))) {

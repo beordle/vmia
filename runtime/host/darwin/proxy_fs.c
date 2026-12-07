@@ -302,3 +302,11 @@ int proxy_fs_file_chmod(const ProxyFs *fs, int fd, uint32_t mode) {
     RootfsReply reply;
     return call(fs, ROOTFS_CHMOD_FD, (KernelFsNode){.handle = (uintptr_t)(intptr_t)fd}, "", 0, mode, &reply, NULL);
 }
+
+int proxy_fs_file_chown(const ProxyFs *fs, int fd, uint32_t uid, uint32_t gid, uint32_t mode) {
+    RootfsRequest request = {.query = ROOTFS_CHOWN_FD, .nodes = {{fd, fs->mount}, {-1, fs->mount}},
+                              .paths = {"", ""}, .uid = uid, .gid = gid, .mode = mode, .socket = -1};
+    RootfsReply reply;
+    int unused;
+    return -rootfs_call(fs->channel, &request, &reply, &unused);
+}

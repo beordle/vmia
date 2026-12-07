@@ -37,5 +37,6 @@ int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *fil
 int proxy_fs_file_path(const ProxyFs *fs, int fd, char *out, size_t cap);
 int proxy_fs_file_list(const ProxyFs *fs, int fd, int *listing);
 int proxy_fs_file_chmod(const ProxyFs *fs, int fd, uint32_t mode);
+int proxy_fs_file_chown(const ProxyFs *fs, int fd, uint32_t uid, uint32_t gid, uint32_t mode);
 
 #endif

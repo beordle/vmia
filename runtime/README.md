@@ -31,6 +31,8 @@ Guest `launchd` loads the original WindowServer service definition. On macOS bui
 
 The VFS enforces `file-write-data` when opening an existing file for writing, truncating it by path, or checking `W_OK`. A process may still use a writable descriptor it acquired before installing the policy, including for `ftruncate` and shared mappings. When the policy authorizes only creation, the VFS requires an atomic exclusive create. When the policy authorizes only opening an existing file, the VFS removes `O_CREAT` before opening it.
 
+The VFS checks `file-write-mode` and `file-write-owner` when changing permissions or ownership. Descriptor-based changes check the retained file's current guest path. A restriction requiring a path denies a descriptor that no longer has a stable name.
+
 Path decisions support literal, prefix and subpath patterns with ASCII case folding. Creation decisions also use the vnode type. A rename or hard link with a pathname source requires the destination rule to allow every supported type because the filesystem may see a different source entry at commit. The core rejects profiles with restrictions outside the operation hooks it supports. The original WindowServer profile still needs additional file, device, and process policy hooks. Guest WindowServer startup and GUI are pending.
 
 Apple's original IOKit framework and `ioreg` can query the VMIA device registry through guest Mach rights. The registry publishes an `IOService` plane with the VMIA platform and `IOResources` entries. It supports path lookup, provider-class matching, parent and child traversal, and stable registry IDs. Display and input drivers have yet to be added to the registry.

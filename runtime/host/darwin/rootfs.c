@@ -431,7 +431,12 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
     case ROOTFS_TIMES: return dir_fs_ops.utimens(dir, at, path, request->times, nonzero);
     case ROOTFS_CHMOD_FD:
         if (node.fd < 0) return -LINUX_EBADF;
-        return fchmod(node.fd, (mode_t)(request->mode & 07777)) ? failure() : 0;
+        if (fchmod(node.fd, (mode_t)(request->mode & 07777))) return failure();
+        host_owner_chmod_at(node.fd, ".", 0, request->mode);
+        return 0;
+    case ROOTFS_CHOWN_FD:
+        if (node.fd < 0) return -LINUX_EBADF;
+        return host_owner_chown_at(node.fd, ".", 0, request->uid, request->gid, request->mode);
     default: return -LINUX_EINVAL;
     }
 }
