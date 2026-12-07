@@ -852,3 +852,79 @@ uint64_t mm_brk(const MmSpace *space, uint64_t start, uint64_t *brk, uint64_t re
     *brk = request;
     return request;
 }
+
+// ---- A fork into another address space (mm_fork_copy) ---------------------------------------------
+
+// How much of [start, start + size) lies on the host in one piece in `memory` (all of it without a
+// window).
+static uint64_t host_piece(const GuestMemory *memory, uint64_t start, uint64_t size) {
+    return memory->window ? guest_window_piece(memory->window, start, size) : size;
+}
+
+// The length from `start` on, at most `size`, that lies in one piece on the host in both memories.
+static uint64_t common_piece(const GuestMemory *a, const GuestMemory *b, uint64_t start, uint64_t size) {
+    uint64_t first = host_piece(a, start, size), second = host_piece(b, start, size);
+    return first < second ? first : second;
+}
+
+// The parent's readable bytes of [start, start + size) into the same addresses of the child, which
+// maps them writable.
+static void copy_bytes(const GuestMemory *child, const GuestMemory *parent, uint64_t start, uint64_t size) {
+    while (size) {
+        uint64_t piece = common_piece(child, parent, start, size);
+        if (!piece) break;
+        memcpy(guest_memory_data(child, start), guest_memory_data(parent, start), (size_t)piece);
+        start += piece;
+        size -= piece;
+    }
+}
+
+static int share_region(const MmSpace *child, const MmSpace *parent, uint64_t start, uint64_t size, unsigned access) {
+    if (!child->host->share) return -LINUX_ENOSYS;
+    while (size) {
+        uint64_t piece = common_piece(child->memory, parent->memory, start, size);
+        if (!piece) return -LINUX_EFAULT;
+        int error = child->host->share(child, start, piece, access, parent, start);
+        if (error) return error;
+        start += piece;
+        size -= piece;
+    }
+    return 0;
+}
+
+// One region of the parent's, or its stack (`stack`), into the child.
+static int fork_region(const MmSpace *child, const MmSpace *parent, GuestRegion region, int stack) {
+    uint64_t start = region.start.value, size = region.size;
+    unsigned access = mm_host_access(region.permissions);
+    int error;
+    if (region.permissions & GUEST_SHARED) {
+        error = share_region(child, parent, start, size, access);
+    } else {
+        error = child->host->map(child, start, size, GUEST_READ | GUEST_WRITE, MM_REPLACE, NULL, 0);
+        if (!error && !(region.permissions & GUEST_WIPEONFORK) && (region.permissions & GUEST_READ))
+            copy_bytes(child->memory, parent->memory, start, size);
+        if (!error && access != (GUEST_READ | GUEST_WRITE)) error = child->host->protect(child, start, size, access);
+    }
+    if (error) return error;
+    if (stack) {
+        child->memory->stack = region;
+        return 0;
+    }
+    // The objects are held by the host process (KernelProcessTable.self), which holds them already
+    // for the parent: the hold is there, or the object is gone (a private image's).
+    KernelObjects *objects = child->memory->objects;
+    if (objects && kernel_object_valid(region.object)) kernel_object_hold(objects, region.object, objects->processes->self, 0);
+    return mm_record_map_object(child->memory, start, size, region.permissions, region.object, region.offset);
+}
+
+int mm_fork_copy(const MmSpace *child, const MmSpace *parent) {
+    const GuestMemory *memory = parent->memory;
+    for (size_t i = 0; i < memory->region_count; ++i) {
+        GuestRegion region = memory->regions[i];
+        if (region.permissions & GUEST_DONTFORK) continue;
+        int error = fork_region(child, parent, region, 0);
+        if (error) return error;
+    }
+    if (memory->stack.size) return fork_region(child, parent, memory->stack, 1);
+    return 0;
+}

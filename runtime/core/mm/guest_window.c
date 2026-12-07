@@ -124,3 +124,26 @@ int guest_window_each_piece(const GuestWindow *window, uint64_t start, uint64_t 
     }
     return 0;
 }
+
+void guest_window_destroy(GuestWindowTables *window) {
+    const GuestWindowHost *host = window->host;
+    if (!host) return;
+    if (!guest_window_chunked(&window->view)) {
+        if (window->view.base) host->release(window->view.base, window->view.size);
+    } else {
+        // Each host chunk that holds a guest chunk, from the reverse table's pages that are made.
+        size_t page = host->page_size;
+        uint64_t per_page = page / 8, chunk = chunk_bytes(window);
+        uint64_t host_chunks = UINT64_C(1) << (GUEST_WINDOW_HOST_BITS - window->view.shift);
+        for (uint64_t first = 0; first < host_chunks; first += per_page) {
+            if (__atomic_load_n(&window->ready[page_of(window, &window->reverse[first])], __ATOMIC_ACQUIRE) != 2)
+                continue;
+            for (uint64_t h = first; h < first + per_page && h < host_chunks; ++h)
+                if (window->reverse[h] != GUEST_WINDOW_NO_CHUNK) host->release((uintptr_t)(h * chunk), chunk);
+        }
+        uint64_t reverse_bytes = UINT64_C(8) << (GUEST_WINDOW_HOST_BITS - window->view.shift);
+        host->release((uintptr_t)window->reverse, reverse_bytes + GUEST_WINDOW_DELTA_ENTRIES * 8);
+        host->release((uintptr_t)window->ready, window->table_bytes / page);
+    }
+    *window = (GuestWindowTables){0};
+}
