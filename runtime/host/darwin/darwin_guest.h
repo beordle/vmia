@@ -7,6 +7,7 @@
 #include "core/task/program.h"
 #include "core/task/task.h"
 #include "core/snapshot/snapshot.h"
+#include "window_memory.h"
 
 extern GuestHost darwin_guest_host;
 // The process's children as the instance's table sees them (darwin_guest.c, "Host children"):
@@ -64,11 +65,13 @@ typedef struct {
 
 // The guest process this worker runs (core/task/task.h), set up by darwin_guest_init: its descriptors
 // start with the worker's standard streams, and its files are on the mount table (darwin_file.h,
-// proxy_fs.h), whose host directories the launcher on `broker` holds (-1: the guest has none).
+// proxy_fs.h), whose host directories the launcher on `broker` holds (-1: the guest has none). Its
+// memory is `memory`, in `space` when window_memory.h keeps it (NULL: the engine keeps it itself, in
+// the host's own memory).
 KernelProcess *darwin_guest_process(void);
 // A new thread's tid, from the instance's table, with the credentials of `task`.
 int32_t darwin_guest_thread_id(const KernelTask *task);
-int darwin_guest_init(GuestMemory *memory, int broker, const DarwinGuestEngine *engine,
+int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, const DarwinGuestEngine *engine,
                       pthread_mutex_t *process_lock, int restoring);
 // The worker has a checkpoint channel (process.h, WORKER_CHECKPOINT_FD): the process keeps to what a
 // snapshot can hold (no fork, its standard streams as files a snapshot records, a named CPU

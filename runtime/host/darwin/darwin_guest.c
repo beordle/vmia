@@ -78,6 +78,7 @@ typedef struct DarwinHostChild {
 // calls move into core/ (refactor/02-context.md, 2.2).
 static struct {
     GuestMemory *memory;
+    DarwinGuestSpace *space; // where `memory` is, when window_memory.h keeps it (NULL: the host's own)
     GuestFdTable files;
     KernelFiles kernel_files;
     ProxyFs mounts[ROOTFS_MOUNT_COUNT];
@@ -699,11 +700,12 @@ static int install_standard_streams(void) {
 static void process_lock_take(void *context) { pthread_mutex_lock(context); }
 static void process_unlock(void *context) { pthread_mutex_unlock(context); }
 
-int darwin_guest_init(GuestMemory *memory, int broker, const DarwinGuestEngine *engine,
+int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, const DarwinGuestEngine *engine,
                       pthread_mutex_t *process_lock, int restoring) {
     process = (KernelProcess){.machine = engine->machine, .abi = engine->abi, .host = &host_system,
                               .memory = memory};
     task.memory = memory;
+    task.space = space;
     task.broker = broker;
     task.engine = engine;
     task.lock = process_lock;
@@ -1061,12 +1063,16 @@ typedef struct {
 static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t protection, enum MemoryChange change,
                                    const DarwinMapping *mapping);
 
+// Whether core/mm keeps the guest's memory (window_memory.h), and its MmSpace then.
+static int memory_managed(void) { return task.space && darwin_space_managed(task.space); }
+static MmSpace memory_space(void) { return darwin_space_mm(task.space); }
+
 static int64_t managed_map(void *space, const uint64_t args[6], const MmSource *source) {
     return mm_map(space, args, source);
 }
 
 static int64_t map_managed_guest(const uint64_t args[6]) {
-    MmSpace space = darwin_guest_memory_space(task.memory);
+    MmSpace space = memory_space();
     if (args[3] & LINUX_MAP_ANONYMOUS) return mm_map(&space, args, NULL);
     const GuestFdResource *resource = guest_fd_get(&task.files, (int)(uint32_t)args[4]);
     if (!resource) return -LINUX_EBADF;
@@ -1177,7 +1183,7 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
     }
     task.memory->regions = regions;
     void *hint = is_anon ? (void *)(uintptr_t)args[0] : NULL;
-    void *address = darwin_guest_map(hint, size, darwin_protection(args[2]), flags, mapping.fd, (off_t)mapping.offset);
+    void *address = mmap(hint, size, darwin_protection(args[2]), flags, mapping.fd, (off_t)mapping.offset);
     if (address == MAP_FAILED) {
         int error = errno;
         kernel_objects_unlisted(task.memory, mapping.object);
@@ -1276,10 +1282,10 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
     if (is_replace) {
         int mflags = MAP_FIXED | (change == MEMORY_REPLACE_SHARED ? MAP_SHARED : MAP_PRIVATE) |
                      (mapping->fd < 0 ? MAP_ANON : 0);
-        result = darwin_guest_map(address, (size_t)size, darwin_protection(protection), mflags,
+        result = mmap(address, (size_t)size, darwin_protection(protection), mflags,
                                  mapping->fd, (off_t)mapping->offset) == MAP_FAILED ? -1 : 0;
     } else if (change == MEMORY_UNMAP)
-        result = darwin_guest_unmap(address, (size_t)size);
+        result = munmap(address, (size_t)size);
     else
         result = mprotect(address, (size_t)size, darwin_protection(protection));
     if (result) {
@@ -1374,7 +1380,7 @@ static int64_t mremap_guest(const uint64_t args[6]) {
             if (rh > d_end) updated[used++] = (GuestRegion){.start = {d_end}, .size = rh - d_end, .permissions = r.permissions};
         }
         exec_invalidate(task.memory, new_addr, a_new);
-        dest_ptr = darwin_guest_map((void *)(uintptr_t)new_addr, (size_t)a_new, PROT_READ | PROT_WRITE,
+        dest_ptr = mmap((void *)(uintptr_t)new_addr, (size_t)a_new, PROT_READ | PROT_WRITE,
                                    MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0);
         if (dest_ptr == MAP_FAILED) {
             int e = errno;
@@ -1396,13 +1402,13 @@ static int64_t mremap_guest(const uint64_t args[6]) {
     GuestRegion *regions = realloc(task.memory->regions, (task.memory->region_count + 1) * sizeof(*regions));
     if (!regions) return -LINUX_ENOMEM;
     task.memory->regions = regions;
-    dest_ptr = darwin_guest_map(NULL, (size_t)a_new, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    dest_ptr = mmap(NULL, (size_t)a_new, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     if (dest_ptr == MAP_FAILED) return -darwin_linux_errno(errno);
     mm_copy_readable(task.memory, dest_ptr, old_addr, copy_len);
     if (darwin_protection(prot) != (PROT_READ | PROT_WRITE) &&
         mprotect(dest_ptr, (size_t)a_new, darwin_protection(prot))) {
         int e = errno;
-        darwin_guest_unmap(dest_ptr, (size_t)a_new);
+        munmap(dest_ptr, (size_t)a_new);
         return -darwin_linux_errno(e);
     }
     task.memory->regions[task.memory->region_count++] =
@@ -1809,8 +1815,8 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     case GUEST_NANOSLEEP: return guest_nanosleep(args[0], args[1]);
     case GUEST_CLOCK_NANOSLEEP: return guest_clock_nanosleep(args[0], args[1], args[2], args[3]);
     case GUEST_MSYNC:
-        if (darwin_guest_memory_managed()) { // core/mm's, on the host's pieces of the range
-            MmSpace space = darwin_guest_memory_space(task.memory);
+        if (memory_managed()) { // core/mm's, on the host's pieces of the range
+            MmSpace space = memory_space();
             return mm_sync(&space, args[0], args[1], args[2]);
         }
         return guest_msync(args[0], args[1], args[2]);
@@ -1824,19 +1830,19 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
         return 0;
     case GUEST_PIPE: return pipe_guest(kernel_task->syscall_host->files, args[0], args[1]);
     case GUEST_MMAP:
-        return darwin_guest_memory_managed() ? map_managed_guest(args)
+        return memory_managed() ? map_managed_guest(args)
                                                  : map_guest(kernel_task->syscall_host->files, args);
     case GUEST_MADVISE: case GUEST_MINCORE:
-        if (darwin_guest_memory_managed()) { // core/mm's, on the host's pieces of the range (guest_advice.h)
-            MmSpace space = darwin_guest_memory_space(task.memory);
+        if (memory_managed()) { // core/mm's, on the host's pieces of the range (guest_advice.h)
+            MmSpace space = memory_space();
             if (op == GUEST_MADVISE) return mm_advise(&space, args[0], args[1], args[2]);
             return mm_mincore(&space, args[0], args[1], args[2]);
         }
         if (op == GUEST_MADVISE) return guest_madvise(args[0], args[1], args[2]);
         return guest_mincore(args[0], args[1], args[2]);
     case GUEST_MPROTECT: case GUEST_MUNMAP: case GUEST_MREMAP: {
-        if (darwin_guest_memory_managed()) {
-            MmSpace space = darwin_guest_memory_space(task.memory);
+        if (memory_managed()) {
+            MmSpace space = memory_space();
             if (op == GUEST_MPROTECT) return mm_protect(&space, args[0], args[1], args[2]);
             if (op == GUEST_MUNMAP) return mm_unmap(&space, args[0], args[1]);
             return mm_remap(&space, args);
@@ -1906,8 +1912,8 @@ int64_t darwin_inline_child_operation(KernelTask *caller, GuestOperation op, con
 static int64_t map_file(KernelTask *caller, const GuestFdResource *file, const uint64_t args[6]) {
     (void)caller;
     if (!kernel_tmpfs_is_memfd(file)) return -LINUX_ENODEV;
-    if (!darwin_guest_memory_managed()) return kernel_tmpfs_memfd_map(file, args, map_guest_backing, &task.files);
-    MmSpace space = darwin_guest_memory_space(task.memory);
+    if (!memory_managed()) return kernel_tmpfs_memfd_map(file, args, map_guest_backing, &task.files);
+    MmSpace space = memory_space();
     return kernel_tmpfs_memfd_map(file, args, managed_map, &space);
 }
 

@@ -69,7 +69,8 @@ typedef struct {
 } DarwinInlineVfork;
 
 static struct {
-    GuestMemory *memory;
+    DarwinGuestSpace *space; // the guest's address space (window_memory.h)
+    GuestMemory *memory;     // its memory
     AArch64ShadowSpace *shadow; // the engine of `memory`
     pthread_mutex_t *lock;
     // What a thread that waits for another's translation sleeps on, with `lock`
@@ -126,26 +127,26 @@ static void copy_segment(void *destination, const void *source, size_t size, siz
 // writable and zeroed): the file's own pages mapped privately where `direct` says the loader may
 // (kernel_image_direct; host_file -1 for no), the rest of the last of them zeroed where the segment's
 // memory goes on, as Linux's loader maps an ELF file; else, or where the map fails, its bytes copied
-// in. (The loader's guest addresses are the host's but in a guest window: darwin_guest_map.)
-static void fill_segment(uint64_t guest, const ElfImage *image, size_t i, const KernelImageFile *file,
+// in. (The loader's guest addresses are the host's but in a guest window: darwin_space_map.)
+static void fill_segment(DarwinGuestSpace *space, uint64_t guest, const ElfImage *image, size_t i, const KernelImageFile *file,
                          const KernelImageDirect *direct, size_t page) {
     const struct ElfFileSegment *segment = &image->file_segments[i];
     if (!segment->size) return;
-    unsigned char *pages = darwin_guest_memory_at(guest);
+    unsigned char *pages = darwin_space_at(space, guest);
     uint64_t mask = page - 1, delta = image->regions[i].start.value & mask;
     if (direct->host_file >= 0) {
         KernelImageSegment pages_of;
         kernel_image_segment(image, i, page, &pages_of);
         size_t size = (size_t)((pages_of.bytes + mask) & ~mask);
-        if (darwin_guest_map((void *)(uintptr_t)guest, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED,
+        if (darwin_space_map(space, (void *)(uintptr_t)guest, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED,
                              (int)direct->host_file, (off_t)(direct->at + pages_of.offset)) != MAP_FAILED) {
             uint64_t end = pages_of.bytes;
             if (pages_of.end > pages_of.address + end && (end & mask)) memset(pages + end, 0, (size_t)(page - (end & mask)));
             return;
         }
         // The zeroed pages again, which the failed map may have taken, for the copy.
-        darwin_guest_map((void *)(uintptr_t)guest, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED,
-                         -1, 0);
+        darwin_space_map(space, (void *)(uintptr_t)guest, size, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
     }
     const unsigned char *bytes = file->bytes->data;
     if (segment->offset >= delta && (segment->offset & mask) == delta)
@@ -159,8 +160,10 @@ static void fill_segment(uint64_t guest, const ElfImage *image, size_t i, const 
 // (core/task/image.h, kernel_image_direct), else the instance's copy of it mapped copy-on-write
 // where there is one (kernel_image_acquire), else its segments copied in. Fills in `regions` with
 // its pages and *bias with its load bias.
-static const char *load_interpreter_segments(GuestMemory *memory, const ElfImage *image, const KernelImageFile *file,
-                                             size_t page, GuestRegion *regions, uint64_t *bias, int fixed) {
+static const char *load_interpreter_segments(DarwinGuestSpace *space, const ElfImage *image,
+                                             const KernelImageFile *file, size_t page, GuestRegion *regions,
+                                             uint64_t *bias, int fixed) {
+    GuestMemory *memory = &space->memory;
     uint64_t mask = page - 1;
     uint64_t bottom = UINT64_MAX, top = 0;
     for (size_t i = 0; i < image->region_count; ++i) {
@@ -176,14 +179,14 @@ static const char *load_interpreter_segments(GuestMemory *memory, const ElfImage
     }
     if (top <= bottom) return "invalid interpreter segment range";
     // `storage` is the guest's address, `host` where the host has it.
-    unsigned char *storage = darwin_guest_map(fixed ? (void *)(uintptr_t)bottom : NULL, top - bottom, PROT_NONE,
+    unsigned char *storage = darwin_space_map(space, fixed ? (void *)(uintptr_t)bottom : NULL, top - bottom, PROT_NONE,
                                               MAP_PRIVATE | MAP_ANON | (fixed ? MAP_FIXED : 0), -1, 0);
     if (storage == MAP_FAILED) return "cannot reserve interpreter backing";
     if ((uintptr_t)storage < bottom || (fixed && (uintptr_t)storage != bottom)) {
-        darwin_guest_unmap(storage, top - bottom);
+        darwin_space_unmap(space, storage, top - bottom);
         return "interpreter image cannot be placed at usable address";
     }
-    unsigned char *host = darwin_guest_memory_at((uintptr_t)storage);
+    unsigned char *host = darwin_space_at(space, (uintptr_t)storage);
     uint64_t load_bias = (uintptr_t)storage - bottom;
     struct Instance *instance = darwin_guest_process()->instance;
     KernelImageDirect direct;
@@ -192,7 +195,7 @@ static const char *load_interpreter_segments(GuestMemory *memory, const ElfImage
     if (!kernel_image_direct(memory, instance, file, image, page, &direct)) object = direct.object;
     int shared = direct.host_file < 0 && !kernel_image_acquire(memory, instance, file, image, &handle, &object);
     if (shared) {
-        void *view = darwin_guest_map(storage, top - bottom, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED,
+        void *view = darwin_space_map(space, storage, top - bottom, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED,
                                       (int)handle, 0);
         host_memory_close(handle);
         if (view == MAP_FAILED) {
@@ -200,7 +203,7 @@ static const char *load_interpreter_segments(GuestMemory *memory, const ElfImage
             object = (KernelObjectId){0};
             shared = 0;
             // The reservation again, which the failed map may have taken.
-            if (darwin_guest_map(storage, top - bottom, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) ==
+            if (darwin_space_map(space, storage, top - bottom, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) ==
                 MAP_FAILED)
                 return "cannot reserve interpreter backing";
         }
@@ -210,7 +213,7 @@ static const char *load_interpreter_segments(GuestMemory *memory, const ElfImage
     for (size_t i = 0; shared && i < image->region_count; ++i) {
         if (regions[i].start.value > previous_end &&
             mprotect(host + (previous_end - bottom), regions[i].start.value - previous_end, PROT_NONE)) {
-            darwin_guest_unmap(storage, top - bottom);
+            darwin_space_unmap(space, storage, top - bottom);
             kernel_objects_unlisted(memory, object);
             return "cannot protect the gap between interpreter segments";
         }
@@ -225,13 +228,13 @@ static const char *load_interpreter_segments(GuestMemory *memory, const ElfImage
             region->offset = region->start.value - bottom;
         }
         if (!shared && mprotect(page_bytes, region->size, PROT_READ | PROT_WRITE)) {
-            darwin_guest_unmap(storage, top - bottom);
+            darwin_space_unmap(space, storage, top - bottom);
             if (kernel_object_valid(object)) kernel_objects_unlisted(memory, object);
             return "cannot prepare interpreter segment";
         }
-        if (!shared) fill_segment((uintptr_t)storage + (region->start.value - bottom), image, i, file, &direct, page);
+        if (!shared) fill_segment(space, (uintptr_t)storage + (region->start.value - bottom), image, i, file, &direct, page);
         if (mprotect(page_bytes, region->size, host_permissions(region->permissions))) {
-            darwin_guest_unmap(storage, top - bottom);
+            darwin_space_unmap(space, storage, top - bottom);
             if (kernel_object_valid(object)) kernel_objects_unlisted(memory, object);
             return "cannot protect interpreter segment";
         }
@@ -241,15 +244,16 @@ static const char *load_interpreter_segments(GuestMemory *memory, const ElfImage
     return NULL;
 }
 
-const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, const KernelImageFile *program_file,
+const char *fixed_native_install(DarwinGuestSpace *space, const ElfImage *program, const KernelImageFile *program_file,
                                  const ElfImage *interpreter, const KernelImageFile *interpreter_file,
                                  const char *path, size_t argc, char **argv, size_t envc, char **envp,
                                  GuestAddress *sp, GuestAddress *entry) {
+    GuestMemory *memory = &space->memory;
     size_t page = memory->page_size;
     if (page != FN_PAGE_SIZE) return "fixed native engine requires 16 KiB host pages";
     // The checkpoint reservation's guest addresses are the host's, and a fixed-address program's are
     // low, where macOS keeps its own memory; a guest window holds one at its own addresses.
-    if (program->fixed && darwin_guest_memory_identity())
+    if (program->fixed && darwin_space_identity(space))
         return "checkpoint requires a PIE guest, or a guest window (ELFRUN_WINDOW)";
     uint64_t mask = page - 1;
     size_t count = program->region_count + interpreter->region_count;
@@ -258,7 +262,7 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
 
     ElfImage prog_view = *program;
     uint64_t img_start = 0, img_end = 0;
-    if (program->fixed && !darwin_guest_memory_managed()) {
+    if (program->fixed && !darwin_space_managed(space)) {
         uint64_t bottom = UINT64_MAX, top = 0;
         for (size_t i = 0; i < program->region_count; ++i) {
             GuestRegion seg = program->regions[i];
@@ -295,7 +299,7 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
                 free(regions);
                 return "cannot prepare fixed ELF segment";
             }
-            fill_segment((uintptr_t)page_bytes, program, i, program_file, &direct, page);
+            fill_segment(space, (uintptr_t)page_bytes, program, i, program_file, &direct, page);
             if (mprotect(page_bytes, region->size, host_permissions(region->permissions))) {
                 munmap(reservation, reserve_size);
                 free(regions);
@@ -314,7 +318,7 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
         img_end = memory->fixed_end;
     } else {
         uint64_t prog_bias = 0;
-        const char *err = load_interpreter_segments(memory, program, program_file, page, regions, &prog_bias,
+        const char *err = load_interpreter_segments(space, program, program_file, page, regions, &prog_bias,
                                                     program->fixed);
         if (err) { free(regions); return err; }
         prog_view.entry.value += prog_bias;
@@ -334,15 +338,15 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
 
     uint64_t loader_bias = 0;
     if (interpreter_file) {
-        const char *err = load_interpreter_segments(memory, interpreter, interpreter_file, page,
+        const char *err = load_interpreter_segments(space, interpreter, interpreter_file, page,
                                                     regions + program->region_count, &loader_bias, 0);
         if (err) return err;
     }
 
     GuestAddress vdso_addr = {0};
-    unsigned char *vdso_guest = darwin_guest_map(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    unsigned char *vdso_guest = darwin_space_map(space, NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (vdso_guest != MAP_FAILED) {
-        unsigned char *vdso_page = darwin_guest_memory_at((uintptr_t)vdso_guest);
+        unsigned char *vdso_page = darwin_space_at(space, (uintptr_t)vdso_guest);
         if (guest_vdso_build(vdso_page, page, GUEST_AARCH64, 0xd4000001u) == 0) {
             uint64_t freq = 0, cnt = 0;
             __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
@@ -359,19 +363,19 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
             regions[count] = (GuestRegion){.start = vdso_addr, .size = page, .permissions = GUEST_READ | GUEST_EXEC};
             memory->region_count = count + 1;
         } else {
-            darwin_guest_unmap(vdso_guest, page);
+            darwin_space_unmap(space, vdso_guest, page);
         }
     }
 
-    unsigned char *stack = darwin_guest_map(NULL, page + FN_TRANSLATED_STACK_SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    unsigned char *stack = darwin_space_map(space, NULL, page + FN_TRANSLATED_STACK_SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (stack == MAP_FAILED ||
-        mprotect(darwin_guest_memory_at((uintptr_t)stack + page), FN_TRANSLATED_STACK_SIZE, PROT_READ | PROT_WRITE))
+        mprotect(darwin_space_at(space, (uintptr_t)stack + page), FN_TRANSLATED_STACK_SIZE, PROT_READ | PROT_WRITE))
         return "cannot allocate guest stack";
     stack += page;
     memory->stack = (GuestRegion){.start = {(uintptr_t)stack}, .size = FN_TRANSLATED_STACK_SIZE, .permissions = GUEST_READ | GUEST_WRITE};
     // Where core/mm keeps the memory, its guard page is a mapping it knows of: nothing is placed over
     // it, and a snapshot has it.
-    if (darwin_guest_memory_managed()) {
+    if (darwin_space_managed(space)) {
         regions[memory->region_count++] = (GuestRegion){.start = {(uintptr_t)stack - page}, .size = page,
                                                        .permissions = GUEST_ANONYMOUS};
         qsort(regions, memory->region_count, sizeof(*regions), compare_regions);
@@ -386,7 +390,7 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
     engine.cpu_chosen = 1;
     GuestCpuAux cpu_aux;
     guest_cpu_auxv(&engine.cpu, &cpu_aux);
-    if (guest_initial_stack(&prog_view, memory->stack, darwin_guest_memory_at((uintptr_t)stack), page,
+    if (guest_initial_stack(&prog_view, memory->stack, darwin_space_at(space, (uintptr_t)stack), page,
                             (GuestAddress){loader_bias}, vdso_addr,
                             &cpu_aux, random, path, argc, argv, envc, envp, sp))
         return "guest arguments exceed stack capacity";
@@ -401,13 +405,14 @@ void fixed_native_set_pending_exec(GuestAddress sp, GuestAddress entry) {
     engine.exec_pending = 1;
 }
 
-void fixed_native_reset(GuestMemory *memory) {
+void fixed_native_reset(DarwinGuestSpace *space) {
+    GuestMemory *memory = &space->memory;
     aarch64_shadow_reset(engine.shadow);
     for (size_t i = 0; i < memory->region_count; ++i) {
         GuestRegion r = memory->regions[i];
         if (engine.reservation && r.start.value >= memory->fixed_start && r.start.value < memory->fixed_end)
             continue;
-        darwin_guest_unmap((void *)(uintptr_t)r.start.value, (size_t)r.size);
+        darwin_space_unmap(space, (void *)(uintptr_t)r.start.value, (size_t)r.size);
     }
     if (engine.reservation) {
         munmap((void *)engine.reservation, engine.reservation_size);
@@ -416,7 +421,7 @@ void fixed_native_reset(GuestMemory *memory) {
         engine.fixed_bias = 0;
     }
     if (memory->stack.size) {
-        darwin_guest_unmap((void *)(uintptr_t)(memory->stack.start.value - memory->page_size),
+        darwin_space_unmap(space, (void *)(uintptr_t)(memory->stack.start.value - memory->page_size),
                            (size_t)memory->stack.size + memory->page_size);
     }
     kernel_objects_forget(memory);
@@ -427,7 +432,7 @@ void fixed_native_reset(GuestMemory *memory) {
     memory->fixed_start = 0;
     memory->fixed_end = 0;
     memory->fixed_backing = NULL;
-    darwin_guest_memory_reset(memory);
+    darwin_space_reset(space);
 }
 
 static void fixed_native_invalidate(void *backend, uint64_t start, size_t size) {
@@ -976,7 +981,7 @@ static void interrupt_guest(void *context) {
 // guest window, the guest's where the window holds it (else the engine finds it at the safe point:
 // aarch64_shadow_fault_address).
 static uint64_t host_to_guest_fault_addr(uintptr_t host_addr) {
-    const GuestWindow *window = darwin_window();
+    const GuestWindow *window = darwin_space_window(engine.space);
     if (window) return guest_window_holds(window, host_addr) ? guest_window_guest(window, host_addr) : host_addr;
     if (host_addr >= engine.reservation && host_addr < engine.reservation + engine.reservation_size)
         return (uint64_t)(host_addr - engine.fixed_bias);
@@ -1035,7 +1040,9 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
     unsigned ec = esr >> 26;
     // A page of a chunked guest window's tables that translated code read first: made, and the read
     // goes again (arch/window.h).
-    if ((sig == SIGSEGV || sig == SIGBUS) && darwin_window() && darwin_window_table_fault(raw_addr)) return;
+    if ((sig == SIGSEGV || sig == SIGBUS) && darwin_space_window(engine.space) &&
+        darwin_space_table_fault(engine.space, raw_addr))
+        return;
     uint64_t guest_addr = host_to_guest_fault_addr(raw_addr);
 
     if ((sig == SIGSEGV || sig == SIGBUS) && ec == 0x24 && (esr & 0x40) && (esr & 0x3c) == 0x0c) {
@@ -1058,7 +1065,7 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
         uint64_t handler = kernel_signal_action(task->process, linux_sig)->handler;
         if (handler != KERNEL_SIG_DFL && handler != KERNEL_SIG_IGN &&
             !(task->signal_mask & UINT64_C(1) << (linux_sig - 1))) {
-            if (darwin_window()) {
+            if (darwin_space_window(engine.space)) {
                 // Its guest address is the engine's to find, from the instruction and the guest's
                 // registers, at the safe point the thread goes to (raise_window_fault).
                 state->fault_host_signal = sig;
@@ -1139,7 +1146,9 @@ static AArch64ShadowHost shadow_host = {
     .fatal = fatal_guest_stop,
 };
 
-static int start_engine(GuestMemory *memory, pthread_mutex_t *lock, int diagnostic_fd, int trace) {
+static int start_engine(DarwinGuestSpace *space, pthread_mutex_t *lock, int diagnostic_fd, int trace) {
+    GuestMemory *memory = &space->memory;
+    engine.space = space;
     engine.memory = memory;
     engine.lock = lock;
     pthread_cond_init(&engine.translated, NULL);
@@ -1160,7 +1169,7 @@ static int start_engine(GuestMemory *memory, pthread_mutex_t *lock, int diagnost
     shadow_host.memory = memory;
     shadow_host.watch = engine.watch_enabled;
     // A guest window's (ELFRUN_WINDOW; window_memory.h): its code, its threads' x27 and SP, its faults.
-    shadow_host.window = darwin_window();
+    shadow_host.window = darwin_space_window(space);
     shadow_host.fault = shadow_host.window ? raise_window_fault : NULL;
     if (!(engine.shadow = aarch64_shadow_init(&shadow_host))) return 125;
     exec_hooks_set(memory, &hooks, engine.shadow);
@@ -1218,7 +1227,7 @@ static int checkpoint_published(void) {
 }
 
 static void capture_checkpoint(int image) {
-    MmSpace space = darwin_guest_memory_space(engine.memory);
+    MmSpace space = darwin_space_mm(engine.space);
     KernelSnapshotSave save = {.memory = &space, .cpu = &engine.cpu, .isa = &engine.isa,
                                .thread_state = checkpoint_thread_state, .read_file_page = darwin_guest_read_page};
     darwin_guest_checkpoint_save(&save);
@@ -1262,9 +1271,9 @@ static void *checkpoint_control(void *opaque) {
     return NULL;
 }
 
-int fixed_native_run(GuestMemory *memory, GuestAddress sp, GuestAddress entry,
+int fixed_native_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entry,
                      pthread_mutex_t *lock, int diagnostic_fd, int trace, int checkpoint) {
-    if (start_engine(memory, lock, diagnostic_fd, trace)) return 125;
+    if (start_engine(space, lock, diagnostic_fd, trace)) return 125;
 
     DarwinThread *main_thread = NULL;
     if (allocate_thread_state(&main_thread)) {
@@ -1307,17 +1316,18 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
     return 0;
 }
 
-int fixed_native_restore(GuestMemory *memory, pthread_mutex_t *lock, int diagnostic_fd, int trace, int image) {
+int fixed_native_restore(DarwinGuestSpace *memory_space, pthread_mutex_t *lock, int diagnostic_fd, int trace,
+                         int image) {
     struct stat status;
     if (fstat(image, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0) return 125;
     size_t size = (size_t)status.st_size;
     void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, image, 0);
     if (data == MAP_FAILED) return 125;
     close(image);
-    if (start_engine(memory, lock, diagnostic_fd, trace)) return 125;
+    if (start_engine(memory_space, lock, diagnostic_fd, trace)) return 125;
     GuestCpuModel host;
     if (guest_cpu_host(GUEST_AARCH64, &host)) return 125;
-    MmSpace space = darwin_guest_memory_space(memory);
+    MmSpace space = darwin_space_mm(memory_space);
     KernelSnapshotRestoredThreads threads = {0};
     KernelSnapshotRestore restore = {.memory = &space, .host_cpu = &host, .translator = &aarch64_isa_translator,
                                     .thread = restore_thread, .host = &threads};
