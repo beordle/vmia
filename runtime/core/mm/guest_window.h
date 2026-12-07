@@ -37,6 +37,9 @@ typedef struct {
     void (*make_page)(uintptr_t at, size_t size, int64_t fill);
     // Lets another thread run a while. Async-signal-safe.
     void (*yield)(void);
+    // Gives back [at, at + size) of a reservation (reserve, reserve_at, zeroed), whatever is mapped
+    // there now (guest_window_destroy).
+    void (*release)(uintptr_t at, uint64_t size);
     size_t page_size; // the host's
     // How much of the guest's address space a slot reservation takes at once: the aligned group of
     // chunks a chunk is in, those of it without a slot (a power of two; at least a chunk). A host with
@@ -64,6 +67,12 @@ int guest_window_linear(GuestWindowTables *window, const GuestWindowHost *host, 
 // one piece. 0, or a negative Linux errno.
 int guest_window_chunked_init(GuestWindowTables *window, const GuestWindowHost *host, unsigned shift,
                               uint64_t arena);
+
+// Gives back everything the window holds on the host: its reservation (a linear window), or each
+// chunk's slot, the tables and their bookkeeping (a chunked one); what the guest mapped there goes
+// with it. For a guest process that ends while its host process goes on
+// (refactor/22-single-process.md, section 15). The window is empty afterwards.
+void guest_window_destroy(GuestWindowTables *window);
 
 // A fault at host address `address`: when it is in a page of the tables not made yet, this makes it,
 // and the access that faulted can go again (1); else 0. Async-signal-safe.

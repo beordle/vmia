@@ -14,6 +14,7 @@
 
 #include <errno.h>
 #include <sched.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -57,10 +58,12 @@ static void host_make_page(uintptr_t at, size_t size, int64_t fill) {
 
 static void host_yield(void) { sched_yield(); }
 
+static void host_release(uintptr_t at, uint64_t size) { munmap((void *)at, (size_t)size); }
+
 // Address space Linux's x86-64 host has to spare (128 TiB): slots go 64 GiB of the guest's at a time.
 static GuestWindowHost window_host = {
     .reserve = host_reserve, .reserve_at = host_reserve_at, .zeroed = host_zeroed,
-    .make_page = host_make_page, .yield = host_yield, .group_bytes = UINT64_C(64) << 30,
+    .make_page = host_make_page, .yield = host_yield, .release = host_release, .group_bytes = UINT64_C(64) << 30,
 };
 
 // ---- MmHost --------------------------------------------------------------------------------------
@@ -167,9 +170,24 @@ static int window_move(const MmSpace *space, uint64_t old, uint64_t old_size, ui
     return keep ? 0 : reserve(from, (size_t)old_size);
 }
 
+// MmHost.share: the same pages as `from`'s shared mapping, a second mapping of them (mremap of an old
+// size of 0 maps a shared mapping again, where MREMAP_FIXED puts it, over the window's reservation).
+// mm_fork_copy hands over one piece that lies in one piece on the host in both windows.
+static int window_share(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, const MmSpace *from,
+                        uint64_t from_start) {
+    int error = guest_window_give_slots(&owner(space)->window, start, size);
+    if (error) return error;
+    void *source = (void *)guest_window_host(view_of(from), from_start);
+    void *want = (void *)guest_window_host(view_of(space), start);
+    void *result = mremap(source, 0, (size_t)size, MREMAP_MAYMOVE | MREMAP_FIXED, want);
+    if (result == MAP_FAILED) return -errno;
+    if (result != want) return -LINUX_ENOMEM;
+    return mprotect(want, (size_t)size, host_protection(access)) ? -errno : 0;
+}
+
 const MmHost linux_window_host = {
     .map = window_map, .unmap = window_unmap, .protect = window_protect, .advise = window_advise,
-    .move = window_move, .sync = window_sync,
+    .move = window_move, .sync = window_sync, .share = window_share,
 };
 
 // ---- The windows ---------------------------------------------------------------------------------
@@ -194,4 +212,14 @@ int linux_memory_init_chunked(LinuxAddressSpace *space, size_t page_size, uint64
     if (error) return error;
     space->memory.window = &space->window.view;
     return 0;
+}
+
+void linux_memory_destroy(LinuxAddressSpace *space) {
+    if (!guest_window_active(&space->window.view)) return; // none, or given back already
+    linux_memory_reset(space);
+    free(space->memory.regions);
+    space->memory.regions = NULL;
+    space->memory.region_count = 0;
+    guest_window_destroy(&space->window);
+    space->memory.window = NULL;
 }
