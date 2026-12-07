@@ -33,8 +33,12 @@
 //   - reverse[h] right below delta, for the 2^(GUEST_WINDOW_HOST_BITS - shift) chunks of the host's
 //     own address space: guest - host for a host chunk that holds a guest chunk, which translated
 //     code takes the guest's RSP from.
-//   - An entry of a chunk the host holds nothing for is GUEST_WINDOW_NO_CHUNK, 2^63: the host
-//     address it gives is not canonical, and faults.
+//   - An entry of a chunk the host holds nothing for is GUEST_WINDOW_NO_CHUNK, 2^55: the host
+//     address it gives a guest address (below 2^47) faults on every host CPU. On x86-64 it is not
+//     canonical. On AArch64 bit 55 picks the kernel's half of the address space, also where the
+//     CPU ignores an address's top byte (Linux's user space: TBI), which 2^63 would not (the host
+//     would reach its own memory at the guest's address), and it is not canonical where the CPU
+//     does not.
 //   - The tables are made a page at a time, as they are first used (the host holds only the pages
 //     of the chunks it has slots for, and of those translated code has read): a page not made yet
 //     faults when translated code reads it, and the host makes it then, every entry
@@ -55,7 +59,7 @@
 // many 8-byte entries).
 #define GUEST_WINDOW_DELTA_ENTRIES (UINT64_C(1) << 32)
 // A table entry of a chunk the host holds nothing for.
-#define GUEST_WINDOW_NO_CHUNK INT64_MIN
+#define GUEST_WINDOW_NO_CHUNK (INT64_C(1) << 55)
 
 typedef struct {
     uintptr_t base;         // linear: the base (0: no window, guest addresses are host addresses)

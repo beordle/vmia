@@ -156,6 +156,7 @@ core/util/sha256.c
 include host/posix
 core/util/sha256.c
 core/mm/guest_memory.c
+core/mm/guest_window.c
 
 # The ELF suite's native FD table unit, linked with the host section's synchronization code.
 [fd-table-test]
@@ -239,6 +240,7 @@ host/win32/dialer_host.c
 arch/aarch64/shadow_emit.c
 arch/aarch64/insn_isa.c
 arch/aarch64/store_decode.c
+arch/aarch64/access_decode.c
 arch/aarch64/shadow_entry.S
 
 # A guest architecture's Linux ABI for core/ (abi/guest_abi.h), in the workers whose process
@@ -275,6 +277,7 @@ arch/x86_64/window.c
 # architecture: a process of an instance, whose files the instance's launcher holds.
 [macos-guest]
 host/darwin/checkpoint_memory.c
+host/darwin/window_memory.c
 host/darwin/darwin_guest.c
 host/darwin/instance_shared.c
 host/darwin/darwin_file.c

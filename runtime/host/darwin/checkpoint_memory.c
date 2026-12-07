@@ -1,4 +1,5 @@
 #include "checkpoint_memory.h"
+#include "window_memory.h"
 #include "core/errno_map.h"
 
 #include <errno.h>
@@ -28,7 +29,15 @@ int darwin_checkpoint_memory_contains(uint64_t start, size_t size) {
     return next && start >= base && start < base + capacity && size && size <= base + capacity - start;
 }
 
+int darwin_guest_memory_managed(void) { return next || darwin_window(); }
+
+void *darwin_guest_memory_at(uint64_t guest) {
+    const GuestWindow *window = darwin_window();
+    return (void *)(window ? guest_window_host(window, guest) : (uintptr_t)guest);
+}
+
 void *darwin_guest_map(void *hint, size_t size, int protection, int flags, int fd, off_t offset) {
+    if (darwin_window()) return darwin_window_map((uintptr_t)hint, size, protection, flags, fd, offset);
     if (!next) return mmap(hint, size, protection, flags, fd, offset);
     uint64_t start = (uintptr_t)hint;
     if (!(flags & MAP_FIXED)) {
@@ -43,11 +52,13 @@ void *darwin_guest_map(void *hint, size_t size, int protection, int flags, int f
 }
 
 int darwin_guest_unmap(void *address, size_t size) {
+    if (darwin_window()) return darwin_window_unmap((uintptr_t)address, size);
     if (!next) return munmap(address, size);
     return darwin_guest_map(address, size, PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED ? -1 : 0;
 }
 
 void darwin_checkpoint_memory_reset(const GuestMemory *memory) {
+    if (darwin_window()) darwin_window_reset(memory);
     if (next && !memory->region_count && !memory->stack.size) next = base + capacity;
 }
 
@@ -79,6 +90,7 @@ static int protect_region(const MmSpace *space, uint64_t start, uint64_t size, u
 }
 
 MmSpace darwin_checkpoint_memory_space(GuestMemory *memory) {
+    if (darwin_window()) return darwin_window_space(memory);
     static const MmHost host = {.map = map_region, .unmap = unmap_region, .protect = protect_region};
     return (MmSpace){.memory = memory, .low = base, .high = base + capacity, .use_window_arena = 1, .host = &host};
 }
