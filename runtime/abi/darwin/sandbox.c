@@ -141,10 +141,6 @@ unsigned darwin_sandbox_mach_lookup_operation(unsigned schema) {
     return schema == DARWIN_SANDBOX_MACOS_25A362 ? 95 : 0;
 }
 
-unsigned darwin_sandbox_file_flags_operation(unsigned schema) {
-    return schema == DARWIN_SANDBOX_MACOS_25A362 ? 35 : 0;
-}
-
 static const uint8_t *operation_entry(const DarwinSandboxProfile *profile, unsigned operation) {
     unsigned index = read16(profile->bytes + HEADER_SIZE + 2 * operation);
     return profile->bytes + profile->nodes + index * NODE_SIZE;
@@ -153,10 +149,9 @@ static const uint8_t *operation_entry(const DarwinSandboxProfile *profile, unsig
 int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsigned schema) {
     enum { STORAGE_CLASS_MAP = 193, MACH_RULE = 1, PATH_RULE = 2 };
     unsigned lookup = darwin_sandbox_mach_lookup_operation(schema);
-    unsigned flags = darwin_sandbox_file_flags_operation(schema);
     if (!lookup || !profile->bytes || profile->operations != 195 || read16(profile->bytes)) return -LINUX_EOPNOTSUPP;
     for (unsigned i = 0; i < profile->operations; ++i) {
-        if (i == lookup || i == flags) continue;
+        if (i == lookup || i == DARWIN_SANDBOX_FILE_WRITE_FLAGS || i == DARWIN_SANDBOX_FILE_WRITE_UNLINK) continue;
         int action = terminal_decision(operation_entry(profile, i));
         // The compiler denies this platform-only classifier by default. VMIA cannot assign
         // a vnode the storage classes produced by this mapping, so a plain deny is satisfied.
@@ -183,8 +178,9 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
             coverage[i] = (path ? PATH_RULE : MACH_RULE) & coverage[yes] & coverage[no];
     }
     unsigned lookup_node = read16(profile->bytes + HEADER_SIZE + lookup * 2);
-    unsigned flags_node = read16(profile->bytes + HEADER_SIZE + flags * 2);
-    int supported = (coverage[lookup_node] & MACH_RULE) && (coverage[flags_node] & PATH_RULE);
+    unsigned flags_node = read16(profile->bytes + HEADER_SIZE + DARWIN_SANDBOX_FILE_WRITE_FLAGS * 2);
+    unsigned unlink_node = read16(profile->bytes + HEADER_SIZE + DARWIN_SANDBOX_FILE_WRITE_UNLINK * 2);
+    int supported = (coverage[lookup_node] & MACH_RULE) && (coverage[flags_node] & coverage[unlink_node] & PATH_RULE);
     free(coverage);
     return supported ? 0 : -LINUX_EOPNOTSUPP;
 }

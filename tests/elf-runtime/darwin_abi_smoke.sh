@@ -5,7 +5,7 @@ set -eu
 unset ELFRUN_WRITABLE_ROOT
 
 if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
-    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|iokit|notify|screens|appkit|appkit-auto|overlay|file-flags|launchd|launchd-external [MACOS_ROOTFS]" >&2
+    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|iokit|notify|screens|appkit|appkit-auto|overlay|file-flags|sandbox-unlink|launchd|launchd-external [MACOS_ROOTFS]" >&2
     exit 2
 fi
 elfrun=$1
@@ -96,13 +96,17 @@ appkit|appkit-auto)
         -o "$out/root/appkit-child"
     exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/appkit-child"
     ;;
-mach|overlay|file-flags|launchd)
+mach|overlay|file-flags|sandbox-unlink|launchd)
     if [ "$mode" = mach ]; then
         xcrun clang -arch arm64 -O2 "$fixtures/darwin_mach_child.c" -o "$out/root/mach-child"
     elif [ "$mode" = overlay ]; then
         xcrun clang -arch arm64 -O2 "$fixtures/darwin_workqueue_child.c" -o "$out/root/workqueue-child"
     elif [ "$mode" = file-flags ]; then
         xcrun clang -arch arm64 -O2 "$fixtures/darwin_file_flags_child.c" -o "$out/root/file-flags-child"
+    elif [ "$mode" = sandbox-unlink ]; then
+        xcrun clang -arch arm64 -O2 -DVMIA_MIXED_EXEC "$fixtures/darwin_sandbox_unlink_child.c" -o "$out/root/unlink-child"
+        "${ZIG:-zig}" cc -target aarch64-linux-musl -O2 -static -Wl,-z,max-page-size=16384 \
+            "$fixtures/darwin_sandbox_unlink_child.c" -o "$out/root/unlink-linux"
     else
         # PID 1 tries the system cache path before the OS Cryptex has been set up in the guest.
         cache=/System/Library/dyld
@@ -149,6 +153,8 @@ mach|overlay|file-flags|launchd)
         "$elfrun" run --instance "$control" /parent /mach-child
     elif [ "$mode" = file-flags ]; then
         "$elfrun" run --instance "$control" /parent /file-flags-child
+    elif [ "$mode" = sandbox-unlink ]; then
+        "$elfrun" run --instance "$control" /parent /unlink-child
     else
         "$elfrun" run --instance "$control" /bin/sh -c 'printf "Apple shell entered\n" > /vmia-boot-ok'
         [ "$(cat "$out/root/vmia-boot-ok")" = "Apple shell entered" ]

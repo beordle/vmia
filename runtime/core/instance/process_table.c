@@ -1966,8 +1966,14 @@ int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observ
     return result;
 }
 
-int kernel_ptable_darwin_sandbox_file_flags(KernelProcessTable *table, int32_t pid, const char *path) {
-    if (!table) return 0;
+int kernel_ptable_darwin_sandbox_path(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxPathOp op,
+                                     const char *path) {
+    if (!table || table->records->darwin_sandbox_schema != DARWIN_SANDBOX_MACOS_25A362) return 0;
+    static const unsigned operations[] = {
+        [KERNEL_DARWIN_SANDBOX_FLAGS] = DARWIN_SANDBOX_FILE_WRITE_FLAGS,
+        [KERNEL_DARWIN_SANDBOX_UNLINK] = DARWIN_SANDBOX_FILE_WRITE_UNLINK,
+    };
+    if ((unsigned)op >= sizeof(operations) / sizeof(operations[0])) return -LINUX_EINVAL;
     KernelPidTable *records = table->records;
     lock(table);
     const KernelPidRecord *process = live_process(records, pid);
@@ -1978,8 +1984,7 @@ int kernel_ptable_darwin_sandbox_file_flags(KernelProcessTable *table, int32_t p
             const KernelDarwinSandboxPolicy *policy = &records->darwin_sandbox_policies[process->darwin_sandbox - 1];
             DarwinSandboxProfile profile;
             result = darwin_sandbox_profile_decode(policy->bytes, policy->size, &profile);
-            if (!result) result = darwin_sandbox_path_decision(&profile,
-                darwin_sandbox_file_flags_operation(records->darwin_sandbox_schema), path);
+            if (!result) result = darwin_sandbox_path_decision(&profile, operations[op], path);
             if (result < 0) result = 1;
         }
     }

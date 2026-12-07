@@ -119,6 +119,27 @@ static int absolute_path(const KernelMount *mount, KernelFsNode node, char *out,
     return 0;
 }
 
+int kernel_path_guest_name(const KernelPath *path, char *out, size_t size) {
+    const KernelMount *mount = path->mount;
+    if (path->node.handle == mount->root.handle && path->node.aux == mount->root.aux) {
+        size_t length = strlen(mount->prefix);
+        if (length >= size) return -LINUX_ENAMETOOLONG;
+        memcpy(out, mount->prefix, length + 1);
+    } else {
+        int error = absolute_path(mount, path->node, out, size);
+        if (error) return error;
+    }
+    if (!*path->rest) return 0;
+    size_t length = strlen(out), rest = strlen(path->rest);
+    if (length > 1 && out[length - 1] != '/') {
+        if (length + 1 >= size) return -LINUX_ENAMETOOLONG;
+        out[length++] = '/';
+    }
+    if (rest >= size - length) return -LINUX_ENAMETOOLONG;
+    memcpy(out + length, path->rest, rest + 1);
+    return 0;
+}
+
 int kernel_files_set_dir_attribute(KernelFiles *files, int fd, unsigned attribute, uint32_t value,
                                   KernelDirectoryAttributeCheck check, void *context) {
     const KernelMount *mount;
