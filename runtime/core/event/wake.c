@@ -156,8 +156,10 @@ static int doorbell(KernelWake *wake) {
         bell->host = record.host;
         atomic_store(&bell->sleeping, 0);
         atomic_store(&wake->doorbell, index);
-        if (!wake->relay && wake->host && wake->host->thread && wake->host->wait)
-            wake->relay = !wake->host->thread(wake->context, relay_main, wake);
+        if (!wake->relay && wake->host && wake->host->thread && wake->host->wait) {
+            wake->relay_start = (KernelWakeThread){relay_main, wake};
+            wake->relay = !wake->host->thread(wake->context, &wake->relay_start);
+        }
     }
     kernel_rwlock_write_unlock(&wake->lock);
     return index;

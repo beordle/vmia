@@ -327,6 +327,10 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip);
 uintptr_t x86_shadow_continue(X86ThreadState *state);
 // A thread whose state the engine lists ends: the host calls this before it frees the state.
 void x86_shadow_thread_exit(X86ThreadState *state);
+// In the child of a host fork, after x86_shadow_thread_alone: `state` was another thread's, which
+// the child does not have. Gives back what it held of the engine, as x86_shadow_thread_exit; the
+// host frees the state after.
+void x86_shadow_thread_forget(X86ThreadState *state);
 // In the child of a host fork, under the engine's lock the host holds across the fork: the thread
 // whose state is `state` (NULL: none listed yet) is the only one. The host lets the lock go after
 // (x86_shadow_unlock).

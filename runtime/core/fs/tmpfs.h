@@ -169,6 +169,11 @@ int kernel_tmpfs_init(KernelTmpFs *fs);
 // instance whose processes share no memory, or none) it is kernel_tmpfs_init. 0 or a negative
 // Linux errno.
 int kernel_tmpfs_attach(KernelTmpFs *fs, struct Instance *instance, const char *name);
+// Lets go of `fs` (kernel_tmpfs_init's or kernel_tmpfs_attach's): what this process holds of it,
+// and its store when the store is the process's own; an instance's store keeps its files for the
+// other processes. The directory entry cache forgets its names. 0, or -LINUX_EBUSY while a file of
+// it is open in this process, which leaves it as it was. A tmpfs that has none is nothing to do.
+int kernel_tmpfs_destroy(KernelTmpFs *fs);
 
 // The process ends: its open files of `fs` let go of the store's records now, as Linux closes a
 // process's files before its parent can reap it. Its views and handles go with the process.

@@ -207,24 +207,17 @@ static void wake_word(void *context, int64_t host, _Atomic uint32_t *word) {
         os_sync_wake_by_address_all(word, sizeof(*word), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
 }
 
-typedef struct { void (*run)(void *); void *argument; } Relay;
-
 static void *run_relay(void *argument) {
-    Relay relay = *(Relay *)argument;
-    free(argument);
-    relay.run(relay.argument);
+    const KernelWakeThread *start = argument;
+    start->run(start->argument);
     return NULL;
 }
 
-static int relay_thread(void *context, void (*run)(void *), void *argument) {
+static int relay_thread(void *context, const KernelWakeThread *start) {
     (void)context;
-    Relay *relay = malloc(sizeof(*relay));
-    if (!relay) return -LINUX_ENOMEM;
-    *relay = (Relay){run, argument};
     pthread_t thread;
-    int error = darwin_guest_create_host_thread(&thread, run_relay, relay);
-    if (error) free(relay);
-    else pthread_detach(thread);
+    int error = darwin_guest_create_host_thread(&thread, run_relay, (void *)start);
+    if (!error) pthread_detach(thread);
     return -linux_errno_from_posix(error);
 }
 

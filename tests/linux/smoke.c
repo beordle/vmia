@@ -1523,6 +1523,41 @@ static void check_concurrent_vfork_exec(void) {
            "a child kept another thread's close-on-exec pipe open");
 }
 
+// A thread forks while another's vfork child runs: the fork's child has neither that thread nor
+// its vfork child, and lets go of what the worker kept for the child (check K: tests/leak/run.sh
+// finds the record and its parent's saved state otherwise). The vfork child waits, sharing the
+// parent's memory, until the fork's child is gone.
+static volatile int vfork_waiting, vfork_release;
+
+static void *vfork_and_wait(void *argument) {
+    (void)argument;
+    pid_t pid = vfork();
+    if (pid == 0) {
+        vfork_waiting = 1;
+        for (int waited = 0; !vfork_release && waited < 500; ++waited) {
+            struct timespec tick = {0, 10 * 1000 * 1000};
+            nanosleep(&tick, NULL);
+        }
+        _exit(vfork_release ? 6 : 1);
+    }
+    return (void *)(intptr_t)exit_status(pid);
+}
+
+static void check_fork_beside_vfork(void) {
+    vfork_waiting = vfork_release = 0;
+    pthread_t thread;
+    int started = !pthread_create(&thread, NULL, vfork_and_wait, NULL);
+    for (int waited = 0; started && !vfork_waiting && waited < 500; ++waited) sleep_ms(10);
+    pid_t pid = started && vfork_waiting ? fork() : -1;
+    if (pid == 0) _exit(vfork_waiting ? 5 : 1);
+    int forked = exit_status(pid);
+    vfork_release = 1;
+    void *vforked = NULL;
+    if (started) pthread_join(thread, &vforked);
+    report("fork-beside-vfork", forked == 5 && (intptr_t)vforked == 6,
+           "a fork while another thread's vfork child runs");
+}
+
 // A thread asleep in epoll_wait on a pipe's write end while another starts children: they must
 // not keep the write end open once the parent closes its own, or the reader sees no EOF. (The
 // vmia worker's sleeping wait held the end's description, which the host fork copied.)
@@ -1636,6 +1671,7 @@ static void check_processes(void) {
     if (!spawned) exit_status(pid);
     report("posix-spawn-missing", spawned == ENOENT, "posix_spawn did not report ENOENT");
     check_concurrent_vfork_exec();
+    check_fork_beside_vfork();
     check_epoll_sleep_fork();
 
     // sigqueue names its sender by the pid the receiver knows it by. (SIGUSR2 is ignored here.)

@@ -100,7 +100,17 @@ sh runtime/tools/check_build.sh              # the checks the changed paths call
 sh runtime/tools/check_build.sh --all-quick  # everything builds on every host, unit tests, Linux guests
 sh runtime/tools/check_build.sh --only L     # one letter; the script's header explains each
 sh tests/core/run.sh /tmp/unit               # core unit tests alone
+CC=gcc CFLAGS='-fsanitize=address,undefined -fno-sanitize-recover=all' \
+  sh tests/core/run.sh /tmp/unit-asan        # the same under ASan, UBSan and LeakSanitizer
+sh runtime/tools/check_build.sh --only K     # leaks of the Linux worker: L's guests, LeakSanitizer build
 ```
+
+- Memory errors. The core unit tests run under AddressSanitizer (double frees, uses after free,
+  overflows) and its leak checker; every `*_init` there needs its `*_destroy` before the test ends.
+  The worker cannot run under AddressSanitizer (its shadow memory lies in the guest's arena), so
+  check K builds it with LeakSanitizer alone (`SANITIZE=leak`, clang with `libclang-rt-18-dev`:
+  GCC 13's deadlocks in a forked child) and fails when any guest process leaks.
+  `tests/leak/run.sh` says what it covers and what it cannot.
 
 - Most checks beyond the unit tests need zig 0.15.2 (`pip install ziglang==0.15.2`, then
   `ZIG=.../ziglang/zig`), which cross-compiles the macOS and Windows workers and builds the guest
