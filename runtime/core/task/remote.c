@@ -139,16 +139,12 @@ int64_t kernel_remote_write(KernelTask *task, int32_t pid, uint32_t space, uint6
 
 // ---- The relay ----------------------------------------------------------------------------------
 
-void kernel_remote_serve(KernelProcess *process, KernelTask *relay) {
-    KernelProcessTable *table = kernel_process_table(process);
-    if (!table || !kernel_ptable_remote_waiting(table)) return;
-    KernelPidRecord self;
-    if (kernel_ptable_get(table, process->pid, &self) || !self.host) return;
-    unsigned char *bytes = malloc(KERNEL_TRANSFER_BLOCK);
-    if (!bytes) return;
+// The requests for the memory of process `pid`, which is the relay's: its own, or a vfork child's
+// that runs in it.
+static void serve_for(KernelProcessTable *table, KernelTask *relay, int64_t host, int32_t pid, unsigned char *bytes) {
     KernelRemoteRequest request;
     uint32_t slot;
-    while (kernel_ptable_remote_take(table, KERNEL_REMOTE_MEMORY, self.host, 0, &request, &slot, bytes,
+    while (kernel_ptable_remote_take(table, KERNEL_REMOTE_MEMORY, host, pid, &request, &slot, bytes,
                                      KERNEL_TRANSFER_BLOCK)) {
         int64_t result = -LINUX_EINVAL;
         size_t out = 0;
@@ -163,6 +159,28 @@ void kernel_remote_serve(KernelProcess *process, KernelTask *relay) {
         }
         kernel_ptable_remote_answer(table, slot, &request, result, bytes, out);
     }
+}
+
+// Each process of `process`'s memory: it and its vfork children, theirs in turn. Under the relay's
+// SIGNAL locks, which keep the list.
+static void serve_memory(KernelProcessTable *table, KernelTask *relay, int64_t host, KernelProcess *process,
+                         unsigned char *bytes) {
+    serve_for(table, relay, host, process->pid, bytes);
+    for (KernelProcess *child = process->vfork_first; child; child = child->vfork_next)
+        serve_memory(table, relay, host, child, bytes);
+}
+
+// The relay answers for its process's memory alone: a host process may run several guest processes,
+// each in a memory of its own (refactor/22-single-process.md, section 15), and a request for one of
+// them is that one's relay's.
+void kernel_remote_serve(KernelProcess *process, KernelTask *relay) {
+    KernelProcessTable *table = kernel_process_table(process);
+    if (!table || !kernel_ptable_remote_waiting(table)) return;
+    KernelPidRecord self;
+    if (kernel_ptable_get(table, process->pid, &self) || !self.host) return;
+    unsigned char *bytes = malloc(KERNEL_TRANSFER_BLOCK);
+    if (!bytes) return;
+    serve_memory(table, relay, self.host, process, bytes);
     free(bytes);
 }
 

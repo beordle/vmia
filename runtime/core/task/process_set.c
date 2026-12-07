@@ -45,6 +45,15 @@ unsigned kernel_process_set_count(KernelProcessSet *set) {
     return count;
 }
 
+int32_t kernel_process_set_other(KernelProcessSet *set, const KernelProcess *process) {
+    kernel_mutex_lock(&set->lock);
+    int32_t pid = 0;
+    for (KernelProcess *other = set->first; other && !pid; other = other->set_next)
+        if (other != process) pid = other->pid;
+    kernel_mutex_unlock(&set->lock);
+    return pid;
+}
+
 void kernel_process_set_relay(void *argument) {
     KernelProcessSet *set = argument;
     uint64_t typed = atomic_exchange(&set->terminal_signals, 0);

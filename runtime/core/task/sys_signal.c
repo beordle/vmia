@@ -260,6 +260,8 @@ void kernel_signal_on_fork(KernelTask *task, uint64_t flags) {
         kernel_signal_clear_actions(task->process->actions);
     }
     atomic_store(&task->process->routes_lock, 0);
+    kernel_cpu_forked(task->process); // its CPU time starts at none
+    kernel_signalfd_forked();
     kernel_timers_forked(task->process); // a fork child has none of its parent's timers
     kernel_signal_queue_clear(&task->pending);
     kernel_signal_queue_clear(&task->process->shared_pending);
@@ -345,10 +347,11 @@ void kernel_process_end_apply(KernelProcess *process) {
     const LinuxSignalfdSiginfo kill = {.ssi_signo = KERNEL_SIGKILL};
     for (KernelTask *task = process->tasks; task; task = task->next_task) {
         if (!task->exiting) {
-            task->exiting = 1;
+            __atomic_store_n(&task->exiting, 1, __ATOMIC_RELEASE);
             kernel_signal_queue_post(&task->pending, &kill);
         }
         interrupt(process, task);
+        kernel_ptrace_end(task); // a stop for its tracer it sleeps in ends
     }
     signals_changed(process);
     kernel_signal_stop_woken(process);

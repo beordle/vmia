@@ -257,9 +257,39 @@ static void named(KernelTask *task, const char *name) {
     prctl(PR_SET_NAME, name, 0, 0, 0);
 }
 
+// A host thread's CPU clock of `kind` (Linux's CPUCLOCK_PROF 0, VIRT 1, SCHED 2), as
+// pthread_getcpuclockid makes its id from the thread's tid.
+static uint64_t thread_clock_ns(pid_t tid, int kind, int *failed) {
+    struct timespec time;
+    if (clock_gettime((clockid_t)((~(clockid_t)tid) * 8 + 4 + kind), &time)) {
+        *failed = 1;
+        return 0;
+    }
+    return (uint64_t)time.tv_sec * 1000000000 + (uint64_t)time.tv_nsec;
+}
+
+// HostThread.cpu_time: the thread's clocks, which any thread of the host process can read. All it
+// ran (SCHED) is exact; the kernel samples user and system time at its ticks, so the split is
+// theirs, scaled to the total, as the kernel's own getrusage scales it (cputime_adjust).
+static int cpu_time(KernelTask *task, uint64_t *user_ns, uint64_t *system_ns) {
+    LinuxGuestThread *thread = host->thread(task);
+    pid_t tid = thread ? (pid_t)thread->tid : 0;
+    *user_ns = *system_ns = 0;
+    if (tid <= 0) return 0; // not started yet
+    int failed = 0;
+    uint64_t total = thread_clock_ns(tid, 2, &failed), user = thread_clock_ns(tid, 1, &failed),
+             both = thread_clock_ns(tid, 0, &failed);
+    if (failed) return -LINUX_ESRCH; // gone
+    uint64_t scaled = both ? (uint64_t)((unsigned __int128)total * user / both) : total;
+    *user_ns = scaled;
+    *system_ns = total - scaled;
+    return 0;
+}
+
 static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
                                        .interrupt = interrupt_task, .host_call = host_call,
-                                       .start = posix_kernel_thread_start, .named = named};
+                                       .start = posix_kernel_thread_start, .named = named,
+                                       .cpu_time = cpu_time};
 // `process` stopped by `signal`, or continued (0), in the kernel (core/task/sys_signal.c, "Stops"):
 // for guest pid 1, it tells the broker, which follows a stop of the terminal's (^Z) so that the
 // caller's shell sees its job stop (host/linux/broker.h, linux_broker_first_stopped).

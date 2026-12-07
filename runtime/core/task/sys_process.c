@@ -1,6 +1,7 @@
 #include "core/task/sys_process.h"
 #include "core/task/timer.h"
 #include "core/task/sys_cred.h"
+#include "core/task/signalfd.h"
 #include "core/errno_map.h"
 #include "core/event/futex.h"
 #include "core/instance/instance.h"
@@ -51,6 +52,7 @@ void kernel_process_show(KernelProcess *process, const KernelExec *program) {
 }
 
 void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t host_thread) {
+    kernel_cpu_forked(task->process);
     KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) return;
     task->process->pid = table->self = pid;
@@ -199,6 +201,9 @@ void kernel_process_exit(KernelProcess *process, int32_t status) {
     kernel_timers_release(process);
     KernelProcessTable *table = kernel_process_table(process);
     if (table) {
+        // What it used, for its parent (RUSAGE_CHILDREN, wait4, SIGCHLD), before it is waitable.
+        KernelCpuTime used;
+        if (!kernel_process_cpu(process, &used)) kernel_ptable_exit_usage(table, process->pid, used.user_ns, used.system_ns);
         kernel_instance_file_locks_reap(process->instance, process->pid);
         kernel_sysv_process_exit(process->instance, process->pid);
         kernel_ptable_exit(table, process->pid, status);
@@ -709,4 +714,5 @@ void kernel_process_fork_release(KernelProcess *child, GuestFdTable *table, Kern
     guest_fd_table_close_all(table);
     kernel_files_release(files);
     kernel_signal_unshare_actions(child);
+    kernel_signalfd_process_end(child); // no signalfd reads for it now
 }

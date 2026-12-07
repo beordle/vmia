@@ -41,6 +41,8 @@ void kernel_process_set_add(KernelProcessSet *set, KernelProcess *process);
 // Called with no process's locks held.
 unsigned kernel_process_set_remove(KernelProcessSet *set, KernelProcess *process);
 unsigned kernel_process_set_count(KernelProcessSet *set);
+// The pid of a process of the set other than `process`, or 0 when it is alone.
+int32_t kernel_process_set_other(KernelProcessSet *set, const KernelProcess *process);
 // The doorbell's relay (kernel_wake_set_receiver): each process takes what was queued for it.
 void kernel_process_set_relay(void *set);
 // The host's controlling terminal `terminal` sent `signal`, which arrived at a thread of `any` (a
