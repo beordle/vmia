@@ -1160,12 +1160,12 @@ void x86_emit_chunked_operand(X86Emit *e, const unsigned char *raw, const X86Dec
         int32_t disp32;
         memcpy(&disp32, raw + d->disp_pos, 4);
         uint64_t target = guest_next_rip + (uint64_t)(int64_t)disp32;
-        int far = (uint64_t)(int64_t)(int32_t)target != target;
-        int tmp2 = far ? (int)pick_free_tmp(avoid | 1u << tmp, 1) : -1;
+        int beyond = (uint64_t)(int64_t)(int32_t)target != target;
+        int tmp2 = beyond ? (int)pick_free_tmp(avoid | 1u << tmp, 1) : -1;
         Scratch s = emit_scratch_save(e, d, tmp, tmp2, 0);
-        emit_scratch_fixup(e, &s, far);
+        emit_scratch_fixup(e, &s, beyond);
         x86_window_chunk_entry(e, tmp, target);
-        if (far) {
+        if (beyond) {
             emit_movabs(e, (unsigned)tmp2, target);
             emit_lea_add(e, tmp, (unsigned)tmp2);
             emit_scratch_restore2(e, &s);
