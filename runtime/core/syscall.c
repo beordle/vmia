@@ -83,6 +83,17 @@ static int64_t operate(KernelTask *task, const GuestHost *host, GuestOperation o
     return host->operation ? host->operation(task, op, args) : -LINUX_ENOSYS;
 }
 
+// clock_gettime and clock_getres: the process's own CPU clocks are core's (core/task/clock.h,
+// kernel_cpu_clock), the rest the host's.
+static int64_t clock_call(KernelTask *task, const GuestHost *host, GuestOperation op, const uint64_t args[6]) {
+    int64_t value[2];
+    int error = kernel_cpu_clock(task, (uint32_t)args[0], op == GUEST_CLOCK_GETRES, value);
+    if (error == -LINUX_ENOSYS) return operate(task, host, op, args);
+    if (error) return error;
+    if (!args[1] && op == GUEST_CLOCK_GETRES) return 0;
+    return guest_copy_out(task->process->memory, args[1], value, sizeof(value)) ? -LINUX_EFAULT : 0;
+}
+
 // System V IPC (core/ipc/sysvipc.h): shmat maps the segment's file through the worker
 // (GuestHost.map_file), shmdt unmaps through its munmap.
 typedef struct {
@@ -882,8 +893,8 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 109: return (GuestSyscallResult){.value = kernel_sys_timer_getoverrun(task, args[0])};
     case 110: return (GuestSyscallResult){.value = kernel_sys_timer_settime(task, args[0], args[1], args[2], args[3])};
     case 111: return (GuestSyscallResult){.value = kernel_sys_timer_delete(task, args[0])};
-    case 113: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETTIME, args)};
-    case 114: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETRES, args)};
+    case 113: return (GuestSyscallResult){.value = clock_call(task, host, GUEST_CLOCK_GETTIME, args)};
+    case 114: return (GuestSyscallResult){.value = clock_call(task, host, GUEST_CLOCK_GETRES, args)};
     case 115: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_NANOSLEEP, args)};
     case 118: case 119: return (GuestSyscallResult){.value = 0}; // sched_setparam / sched_setscheduler
     case 120: return (GuestSyscallResult){.value = 0}; // sched_getscheduler (SCHED_OTHER)
@@ -1236,8 +1247,8 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
         (const uint64_t[6]){args[0], args[1], args[2]})};
     case 218: return (GuestSyscallResult){.value = set_tid_address(task, host, args)};
     case 247: return (GuestSyscallResult){.value = kernel_waitid(task, host->files, args)};
-    case 228: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETTIME, args)};
-    case 229: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETRES, args)};
+    case 228: return (GuestSyscallResult){.value = clock_call(task, host, GUEST_CLOCK_GETTIME, args)};
+    case 229: return (GuestSyscallResult){.value = clock_call(task, host, GUEST_CLOCK_GETRES, args)};
     case 230: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_NANOSLEEP, args)};
     case 231: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_PROCESS};
     case 232: return (GuestSyscallResult){.value = epoll_wait_guest(task, host, args, 4, EPOLL_WAIT)};

@@ -539,8 +539,8 @@ core 和登记不看寄存器。架构相关的全在引擎里：
 | 当前目录、umask | core 里每个进程一份（`KernelFiles`）；宿主的 umask 是 0，宿主文件只经 `*at` 和根目录的描述符打开（`host/posix/dir_fs.c`），不碰宿主的 cwd |
 | 资源限制 | core 回答（`get_limit`、进程表的 `RLIMIT_CORE`），不调宿主的 `setrlimit`；宿主的 `RLIMIT_NOFILE`、线程数是所有 guest 进程合计 |
 | 凭据 | core 里每个线程一份（`KernelTask.cred`），从不调宿主的 `setuid` |
-| seccomp | core 里每个线程一份；宿主的系统调用过滤器（`--debug syscall-filter`）是整个宿主进程的 |
-| `getrusage(RUSAGE_SELF)` | 宿主进程的，多进程时是所有 guest 进程合计（已知差别） |
+| seccomp | core 里每个线程一份。宿主的系统调用过滤器（`host/linux/syscall_filter.h`，`--debug no-seccomp` 去掉）是整个宿主进程的，这是对的：它是 vmia 自己的隔离（不让逃出翻译的代码用宿主内核的 32 位入口），guest 看不见它（guest 的 `seccomp`、`PR_GET_SECCOMP` 是 core 的），一个宿主进程就是一个实例，进程内的每个 guest 进程都在它之下。检查 L 的 `syscall-filter-worker` 按宿主进程数（普通模式两个：broker 和 worker；进程内窗口一个）看每个宿主进程的过滤器 |
+| CPU 时间（`getrusage`、`times`、CPU 时钟） | core 按 guest 进程算：每个进程是它的线程用的（结束的和在跑的），宿主只给每个线程的（`HostThread.cpu_time`，第 15.6.1 节） |
 | `/proc/self` | pid、fd、cwd、`maps`、`auxv` 经当前线程（`kernel_current`）找到自己的进程；`exe`：vfs 是为根进程建的，根进程用打开的可执行文件，别的进程用它在进程表里公布的路径（和别的宿主进程里的进程一样，路径超过 256 字节时没有） |
 | 进程表里的宿主标识 | 每个 guest 进程的 `host` 都是同一个宿主 pid；`kernel_ptable_pid_of_host` 只用来翻译实例外发送者的 pid，对它们没有歧义 |
 | 对象和 unix socket 的持有者（`KernelProcessTable.self`） | 宿主进程的根进程的 pid，和 vfork 子进程一样按宿主进程记：打开文件描述在宿主进程里引用计数，最后一个引用关掉时才放下持有；共享映射的持有按宿主进程里映射它的内存计（`KernelObjects.mappings`，`kernel_objects_listed`/`kernel_objects_unlisted`），最后一个内存解除映射时才放下。还没处理的：tmpfs 节点的"可写映射"标记（`mapping_writable`）按持有者记，一个进程解除可写映射会清掉它，即使另一个进程还有 |
@@ -565,18 +565,38 @@ core 和登记不看寄存器。架构相关的全在引擎里：
 | flock、OFD 锁 | 打开文件描述（实例锁表或宿主） | 打开文件描述 | 对 |
 | 宿主文件的 POSIX 记录锁（`fcntl` `F_SETLK`，`host/posix/host_file.c` 的 `file_lock` 交给宿主内核） | 宿主进程：宿主内核按宿主进程记 | guest 进程 | 错，未修。测得：父进程锁住一个字节，进程内 fork 的子进程 `F_GETLK` 看到没锁、`F_SETLK` 拿到冲突的锁（原生和普通模式：`EAGAIN`）；而且一个 guest 进程关掉该文件的任一描述符会放掉同一宿主进程里所有 guest 进程的锁。tmpfs 等实例文件的 POSIX 锁在实例锁表里按 guest pid 记，是对的。计划：多个 guest 进程时，宿主文件的 POSIX 锁也进实例锁表（`KernelFileOps.lock_description` 对宿主文件给出实例描述，`lock_in_instance` 按 guest pid 判冲突），宿主上按锁住的范围留一把 OFD 锁，让实例外的进程看得到 |
 | 资源限制 | core（`get_limit`、进程表） | guest 进程 | 对；宿主的 `RLIMIT_NOFILE`、线程数是合计（上表） |
-| CPU 时间：`getrusage(RUSAGE_SELF)`、`times`、`CLOCK_PROCESS_CPUTIME_ID` | 宿主进程合计 | guest 进程 | 错，未修（已知差别）。测得：fork 前父进程用了 0.4 s CPU，子进程立刻读到 0.40（原生 0）。`RUSAGE_CHILDREN`、`wait4` 的 rusage、`times` 的 `tms_cutime` 和 `SIGCHLD` 的 `si_utime` 里，进程内子进程算 0（`kernel_inprocess_end` 不调 `kernel_ptable_exit_usage`）。计划：`KernelProcess` 累加结束线程各自的 `RUSAGE_THREAD`；活线程的经一个新的宿主原语（`HostThread` 取一个线程的 CPU 时间：Linux `pthread_getcpuclockid` 或 `/proc/self/task/TID/stat`，macOS `thread_info`，Windows `GetThreadTimes`）；`kernel_inprocess_end` 交给进程表 |
+| CPU 时间：`getrusage(RUSAGE_SELF)`、`times`、`CLOCK_PROCESS_CPUTIME_ID` 和 `clock_getcpuclockid` 给的本进程、本进程线程的时钟 | guest 进程（原来是宿主进程合计） | guest 进程 | 已修。原来：fork 前父进程用了 0.3 s CPU，子进程立刻读到 0.3（原生 0）；`RUSAGE_CHILDREN`、`wait4` 的 rusage、`times` 的 `tms_cutime` 和 `SIGCHLD` 的 `si_utime` 里，进程内子进程算 0；`clock_getcpuclockid(getpid())` 在每种模式下都把 guest pid 交给宿主内核（普通模式读到别的宿主进程的时钟，窗口模式常是 `EINVAL`）。现在（`core/task/clock.h` 的"A process's CPU time"）：线程加入进程时（`kernel_task_link`、`kernel_task_alone`）记下宿主线程当时的 CPU 时间，离开时（`kernel_task_unlink`）把这期间用的加进 `KernelProcess.cpu_ended`；进程的是 `cpu_ended` 加每个活线程从加入起用的（`kernel_process_cpu`，在 `KernelProcess.cpu_lock` 下走线程表，加入、离开也在这把锁下改表）；宿主原语 `HostThread.cpu_time` 取一个线程的用户态、内核态时间：Linux 读该线程的三个 CPU 时钟（`SCHED` 总量精确，`VIRT`/`PROF` 按 tick 采样，用户态按比例缩放到总量，像内核的 `cputime_adjust`），macOS 是 Mach 的 `thread_info(THREAD_BASIC_INFO)`（只编译过），Windows 还没有（宿主线程没有可供别的线程用的句柄；没有原语时 core 照旧用宿主进程合计，计划：线程登记时 `DuplicateHandle` 自己的句柄，`GetThreadTimes`）。`kernel_process_exit` 在进程可被等待之前把总数交给进程表（`kernel_ptable_exit_usage`），进程内结束的进程和 vfork 子进程的 `_exit` 都走它；`kernel_inprocess_exec` 把 vfork 子进程用的带进新程序（`kernel_cpu_carry`）；宿主 fork 的子进程从零开始（`kernel_cpu_forked`，在 `kernel_signal_on_fork` 和 `kernel_process_forked` 里）。普通模式也用这条路：guest 进程的时间不再含 worker 自己的线程（定时器、reaper、keeper）。没做：Linux 普通模式经 zygote 的 execve 换了宿主进程，从零开始（原来也是）；别的进程的 CPU 时钟（另一个 pid）仍交给宿主。`tests/linux/process_state.c` 的 `cputime`（原生、普通模式、两种窗口） |
 | `ITIMER_REAL`、`alarm`、POSIX 定时器、timerfd | core，每个进程 | guest 进程 | 对（探针：子进程的 `ITIMER_REAL` 不继承，`alarm` 只到子进程）。`ITIMER_VIRTUAL`/`ITIMER_PROF` 在普通模式下也不投递，和本模式无关 |
 | vDSO 时钟页的刷新 | 宿主进程一个 keeper，只刷最后装入的进程的页 | 每个进程的页 | 已知差别（上表） |
-| signalfd | 创建它的进程（`KernelSignalfd.process`） | 读者进程 | 已知差别：继承来的 signalfd 读的是创建它的进程的信号 |
+| signalfd | 读它的进程（原来是创建它的进程，`KernelSignalfd.process`） | 读者进程 | 已修。原来：fork 继承或 `SCM_RIGHTS` 收到的 signalfd 读创建者的信号（`tests/linux/scope.c` 的 `signalfd-fork`、`signalfd-scm` 在窗口模式下失败；普通模式下宿主 fork 拷贝了整个进程，碰巧对）。现在读、poll 都按调用线程的进程（`kernel_current`），文件对每个读过、poll 过它的进程（和创建者）各有一个 watch（`KernelSignalfdWatch`，同时挂在文件和进程 `KernelProcess.signalfds` 上，宿主进程一把自旋锁），给那个进程发信号就唤醒文件的等待者；watch 随文件关闭或进程结束（`kernel_signalfd_process_end`：`kernel_process_fork_release`、`kernel_vfork_release`）而去，所以进程的内存不再因"还有 signalfd 指着它"而留着（Linux worker 的 `process_release`、vfork 子进程原来会泄漏）。`process_state.c` 的 `signalfd` |
 | inotify | 桩：从不触发，wd 宿主进程内全局递增（`core/sys_misc.c` 的 `next_wd`） | 每个 inotify 实例从 1 起 | 和本模式无关（90-known-defects.md G10） |
 | `setpriority`、nice | 不实现（`ENOSYS`/忽略） | guest 进程 | 和本模式无关（G9） |
-| `sched_setaffinity`、凭据、seccomp | 宿主线程、core 的线程 | 线程 | 对；宿主的系统调用过滤器是整个宿主进程的 |
+| `sched_setaffinity`、凭据、seccomp | 宿主线程、core 的线程 | 线程 | 对。宿主的系统调用过滤器是整个宿主进程的，也对（第 15.6 节的表）：`syscall-filter-worker`、`-unsafe` 在窗口模式下失败只因测试找 broker 的子进程，现在按宿主进程数找 |
+| 别的进程的内存（`/proc/PID/mem`、`process_vm_readv`、`PTRACE_PEEK*`）由谁应答 | 宿主进程里任何一个 guest 进程的 relay（请求按宿主 pid 认领） | 目标进程（和在它内存里跑的 vfork 子进程） | 已修。原来窗口模式下别的进程的 relay 可能认领请求，读写的是它自己的内存（`ptrace.c` 的 `mem-fork-position`：fork 出来的读者读到自己的字节）。现在 relay 只认领给自己和自己的 vfork 子进程的（`kernel_ptable_remote_take` 带 pid，`kernel_remote_serve`） |
+| fork 时 guest 读不了的私有页（`PROT_NONE`） | 不拷（子进程里是零） | 拷（Linux 的 fork 拷每一页） | 已修（`mm_fork_copy` 的 `copy_hidden`）：匿名内存只拷碰过的页（`MmHost.untouched`），私有文件映射只拷写过的（`unwritten`），没有这些原语的宿主不拷匿名的；拷时把父进程那一段临时设成可读再设回，像调试器的强制读（`core/task/remote.c`）一样，期间父进程别的线程碰那几页不会出错。smoke 的 `fork-prot-none`、`ptrace.c` 的 `mem-prot-none`、`process_state.c` 的 `memory` |
+| 停在 ptrace 里的 tracee 收到 SIGKILL | 一直睡着（`PTRACE_KILL` 的 tracer 等不到它，`ptrace.c` 超时） | 结束 | 已修：进程单独结束时（`kernel_process_end_apply`）唤醒停住的线程（`kernel_ptrace_end`、`kernel_ptable_ptrace_wake`），它看到 `KernelTask.exiting` 离开停止 |
+| 线程的 pidfd | core（`core/task/pidfd.c`，不碰宿主） | 线程 | 对：`shadow-pidfd` 在两种窗口下各跑 5 次、并发 18 次都通过；06-hosts.md 6.4.4 记下的失败（负载下的不完整运行）不再出现。检查 L 现在在两种窗口下跑 `pidfd.c` |
 | `/proc/self`、`comm` | 当前线程的进程 | guest 进程 | 对（`exe` 见上表） |
 | 共享映射的持有、tmpfs 的可写映射标记 | 宿主进程 | 宿主进程（持有）；guest 进程的映射（标记） | 持有对；标记是已知差别（上表） |
 | 窗口、引擎空间、`brk` | guest 进程（`WorkerProcess.space`、`engine`） | guest 进程 | 对；翻译的 bank 和留着的窗口、引擎空间是宿主进程级的缓存 |
 | keeper、zygote、broker、宿主信号处理函数表 | 宿主进程 | 宿主进程 | 对（上表） |
 | 缓存和编号：dcache、路径解析的备用、`owner.c`、tmpfs/overlayfs 的设备号、System V 的 `own` | 宿主进程 | 宿主进程 | 对：都是缓存或宿主进程内唯一的编号 |
+
+#### 15.6.2 整个 `tests/linux` 在窗口模式下
+
+`LINUX_TEST_RUN_OPTIONS="--debug window=chunked"`（`tests/linux/run.sh`）把这个选项放在每个测试自己的 `vmia run` 选项之前（同一个键测试自己给的在后、算数），整个套件于是在进程内 fork 和 execve 下跑一遍：
+
+    VMIA_TEST_ROOTFS=/tmp/alpine LINUX_TEST_RUN_OPTIONS="--debug window=chunked" sh tests/linux/run.sh OUT
+
+跑完（4 核虚拟机，约 25 分钟）：修之前 285 个通过；修之后 shared 部分全部通过，shadow 部分剩下的失败都在下表（共 297 个通过；本节的修复加了 `process_state`、两种窗口下的 `pidfd`、`ptrace` 这些测试）。
+
+| 失败的测试 | 原因 | 处理 |
+| --- | --- | --- |
+| `shadow-smoke`、`_pie`、`_dynamic`、`shadow-confined-root`、`shadow-dynamic-on-v2`（都是 smoke.c）的 `fcntl-getlk`、`fcntl-setlkw`；`shadow-scope` 的 `fcntl-lock-fork-host` | 宿主文件的 POSIX 记录锁按宿主进程记（第 15.6.1 节） | 等 34-wasm.md 第 7 节的 park 合并：`F_SETLKW` 的等待改成 park 之后，宿主文件的记录锁也进实例的锁表，按 guest pid 判冲突、等待，宿主上留 OFD 锁给实例外的进程看 |
+| `shadow-escape`、`-baseline`（`far_jmp_compat`）、`shadow-compat`、`-baseline`、`shadow-compat-fuzz*`、`shadow-step` | 窗口里的 32 位代码是 SIGILL（第 13 节） | 窗口模式的限制，不属于进程内的语义；要的话是翻译器的工作（compat 段里的访问也经窗口） |
+| `shadow-snapshot-window-normal-linear`、`shadow-snapshot-fits-window-linear` | 测试要一个不带窗口拍的快照，选项把它也放进了分块窗口，快照的地址于是放得进线性窗口 | 选项的副作用，不是缺陷 |
+
+修了的（各有 guest 测试，原生、普通模式、两种窗口都跑）：CPU 时间、signalfd、别的进程的内存由谁应答、`PROT_NONE` 页的 fork、停住的 tracee 收到 SIGKILL（第 15.6.1 节的表）；`syscall-filter-worker`、`-unsafe` 按宿主进程数找过滤器（第 15.6 节）；`snapshot-other-process` 的拒绝原因和 core 的一样写出另一个进程的 pid（`kernel_process_set_other`）；smoke 的 `sigchld-wnohang` 是 `fcntl-setlkw` 失败时没收走的子进程，那项检查现在不论成败都等它的子进程。`shadow-pidfd` 没有失败。
 
 ### 15.7 每个宿主要实现的
 
