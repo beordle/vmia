@@ -1,6 +1,7 @@
 #include "instance.h"
 #include "../posix/ipc.h"
 #include "instance_jobs.h"
+#include "instance_service.h"
 #include "local_namespace.h"
 #include "process.h"
 #include "rootfs.h"
@@ -405,65 +406,59 @@ static void terminate_members(Member *members) {
     }
 }
 
+// The supervisor's egress setting, for the service's dials: ELFRUN_EGRESS, or the desktop's
+// VMIA_PROXY, whose socks5h:// is socks5:// here (darwin_guest.c reads it the same way).
+static const char *supervisor_egress(char *desktop, size_t capacity) {
+    const char *setting = getenv("ELFRUN_EGRESS");
+    const char *proxy = getenv("VMIA_PROXY");
+    if (setting || !proxy || strlen(proxy) >= capacity) return setting;
+    strcpy(desktop, proxy);
+    if (!strncmp(desktop, "socks5h://", 10)) memmove(desktop + 6, desktop + 7, strlen(desktop + 7) + 1);
+    return desktop;
+}
+
+// The supervisor: the instance's service (instance_service.h) in this process, and the workers it
+// starts as the instance's members, each a host process of its own.
 int instance_serve(const char *worker, const RootfsConfig *rootfs, const char *path,
                    const DarwinSerialConfig *serial) {
-    Rootfs root;
-    if (rootfs_init(&root, rootfs, getenv("ELFRUN_INSTANCE_TMP")))
-        return failure("open instance mounts", errno);
-    LocalNamespace local;
-    int broker[2] = {-1, -1}, control = -1, stop = -1;
-    InstanceJobs jobs = {.events = -1, .shared_fd = -1};
-    int local_ready = !local_namespace_init(&local);
-    int error = local_ready ? 0 : errno;
-    if (!error) {
-        const char *wl_sock = getenv("ELFRUN_WAYLAND_SOCK");
-        if (wl_sock && *wl_sock) {
-            (void)local_namespace_expose(&local, "/tmp/wayland-0", wl_sock);
-            (void)local_namespace_expose(&local, "/run/user/0/wayland-0", wl_sock);
-            (void)local_namespace_expose(&local, "/run/user/1000/wayland-0", wl_sock);
-            const char *gpu_sock = getenv("ELFRUN_VIRGL_SOCK");
-            const char *tray_sock = getenv("ELFRUN_TRAY_SOCK");
-            if (gpu_sock && *gpu_sock)
-                error = local_namespace_expose(&local, "/tmp/vmia-virgl", gpu_sock);
-            if (!error && tray_sock && *tray_sock)
-                error = local_namespace_expose(&local, "/tmp/vmia-tray", tray_sock);
-        }
+    InstanceService service;
+    char desktop[600];
+    int error = instance_service_init(&service, rootfs, getenv("ELFRUN_INSTANCE_TMP"), NULL, 0, serial,
+                                      supervisor_egress(desktop, sizeof(desktop)));
+    if (error) return failure("start the instance's service", error);
+    int control = -1, stop = -1;
+    const char *wl_sock = getenv("ELFRUN_WAYLAND_SOCK");
+    if (wl_sock && *wl_sock) {
+        LocalNamespace *local = &service.local;
+        (void)local_namespace_expose(local, "/tmp/wayland-0", wl_sock);
+        (void)local_namespace_expose(local, "/run/user/0/wayland-0", wl_sock);
+        (void)local_namespace_expose(local, "/run/user/1000/wayland-0", wl_sock);
+        const char *gpu_sock = getenv("ELFRUN_VIRGL_SOCK");
+        const char *tray_sock = getenv("ELFRUN_TRAY_SOCK");
+        if (gpu_sock && *gpu_sock)
+            error = local_namespace_expose(local, "/tmp/vmia-virgl", gpu_sock);
+        if (!error && tray_sock && *tray_sock)
+            error = local_namespace_expose(local, "/tmp/vmia-tray", tray_sock);
     }
-    if (!error) error = instance_jobs_init(&jobs);
-    jobs.serial = serial;
-    if (!error && socketpair(AF_UNIX, SOCK_DGRAM, 0, broker)) error = errno;
     struct sigaction stop_signal = {.sa_handler = interrupt}, child_signal = {.sa_handler = SIG_DFL};
     if (!error && (sigaction(SIGINT, &stop_signal, NULL) || sigaction(SIGTERM, &stop_signal, NULL) ||
                    sigaction(SIGCHLD, &child_signal, NULL))) error = errno;
     if (!error && (control = control_socket(path, 1)) < 0) error = errno;
     Member members[MEMBER_LIMIT] = {0};
-    enum { FIXED = 2 };
-    static struct pollfd pollers[FIXED + KERNEL_DIALS];
-    static KernelDialerWait dials[KERNEL_DIALS];
+    static struct pollfd pollers[2 + KERNEL_DIALS];
     while (!error && !interrupted && stop < 0) {
         pollers[0] = (struct pollfd){control, POLLIN, 0};
-        pollers[1] = (struct pollfd){broker[0], POLLIN, 0};
-        // The connections the supervisor makes through the proxy (instance_jobs_dial).
-        size_t dialing = instance_jobs_dial_waits(&jobs, dials, KERNEL_DIALS);
-        for (size_t i = 0; i < dialing; ++i)
-            pollers[FIXED + i] = (struct pollfd){(int)dials[i].socket,
-                                                 dials[i].events & KERNEL_DIAL_WAIT_OUT ? POLLOUT : POLLIN, 0};
-        if (poll(pollers, (nfds_t)(FIXED + dialing), 20) < 0 && errno != EINTR) { error = errno; break; }
-        for (size_t i = 0; i < dialing; ++i)
-            if (pollers[FIXED + i].revents) instance_jobs_dial_step(&jobs, dials[i].socket);
-        instance_jobs_reap(&jobs);
-        if (pollers[1].revents & POLLIN) rootfs_serve(&root, broker[0], &local, &jobs);
-        if (pollers[0].revents & POLLIN) request_member(control, worker, broker[1], members, &stop, &jobs);
+        size_t count = instance_service_waits(&service, pollers + 1, 1 + KERNEL_DIALS);
+        if (poll(pollers, (nfds_t)(1 + count), 20) < 0 && errno != EINTR) { error = errno; break; }
+        instance_service_step(&service, pollers + 1, count);
+        if (pollers[0].revents & POLLIN)
+            request_member(control, worker, service.broker[1], members, &stop, &service.jobs);
         for (size_t i = 0; i < MEMBER_LIMIT; ++i) reap_finished(&members[i]);
     }
     if (control >= 0) close(control);
     terminate_members(members);
-    instance_jobs_destroy(&jobs);
     if (control >= 0) unlink(path);
-    if (broker[0] >= 0) close(broker[0]);
-    if (broker[1] >= 0) close(broker[1]);
-    if (local_ready) local_namespace_destroy(&local);
-    rootfs_destroy(&root);
+    instance_service_destroy(&service);
     reply_and_close(stop, error, 0);
     return error ? failure("serve instance", error) : 0;
 }
