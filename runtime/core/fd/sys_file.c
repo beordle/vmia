@@ -1876,11 +1876,11 @@ static void copy_positions(const CopyEnd *a, const CopyEnd *b, int lock) {
 }
 
 // The guest's offset at `address` (0: none) into *value, for an end that has one. 0, -EFAULT or
-// -EINVAL for a negative offset.
-static int copy_offset(const GuestMemory *memory, uint64_t address, int64_t *value) {
+// `negative` for a negative offset (sendfile's EINVAL, copy_file_range's EOVERFLOW).
+static int copy_offset(const GuestMemory *memory, uint64_t address, int64_t *value, int negative) {
     if (!address) return 0;
     if (guest_copy_in(memory, address, value, sizeof(*value))) return -LINUX_EFAULT;
-    return *value < 0 ? -LINUX_EINVAL : 0;
+    return *value < 0 ? negative : 0;
 }
 
 // What a copy asks of an end, once: its open flags and its stat. 0 or the error of either.
@@ -1911,7 +1911,7 @@ static int64_t sys_sendfile(KernelFiles *files, const GuestMemory *memory, const
     else if ((out_flags & KOPEN_ACCMODE) == KOPEN_RDONLY) result = -LINUX_EBADF;
     else if (out_flags & KOPEN_APPEND) result = -LINUX_EINVAL;
     else if ((result = kernel_file_positioned_error(in, 0))) result = result == -LINUX_EBADF ? result : -LINUX_EINVAL;
-    else result = copy_offset(memory, args[2], &offset);
+    else result = copy_offset(memory, args[2], &offset, -LINUX_EINVAL);
     size_t count = args[3] > COPY_MAX ? COPY_MAX : (size_t)args[3];
     if (!result && count) {
         CopyEnd from = {in_file, in, args[2] ? &offset : NULL}, to = {out_file, out, NULL};
@@ -1962,8 +1962,8 @@ static int64_t sys_copy_file_range(KernelFiles *files, const GuestMemory *memory
     result = copy_facts(in, &a);
     if (!result) result = copy_facts(out, &b);
     if (!result) result = copy_range_checks(in, &a, out, &b);
-    if (!result) result = copy_offset(memory, args[1], &in_offset);
-    if (!result) result = copy_offset(memory, args[3], &out_offset);
+    if (!result) result = copy_offset(memory, args[1], &in_offset, -LINUX_EOVERFLOW);
+    if (!result) result = copy_offset(memory, args[3], &out_offset, -LINUX_EOVERFLOW);
     size_t length = args[4] > COPY_MAX ? COPY_MAX : (size_t)args[4];
     if (!result && length) {
         CopyEnd from = {in_file, in, args[1] ? &in_offset : NULL}, to = {out_file, out, args[3] ? &out_offset : NULL};
@@ -1992,9 +1992,10 @@ static int64_t sys_fadvise(KernelFiles *files, const uint64_t args[6]) {
     GuestFileDescription *file;
     int64_t result = use_file(files, (int)(uint32_t)args[0], &file);
     if (result) return result;
-    const GuestFdResource *resource = guest_file_resource(file);
-    const KernelFileOps *ops = resource->ops;
-    if (ops && ops->positioned_io && ops->positioned_io(resource->metadata) == -LINUX_ESPIPE) result = -LINUX_ESPIPE;
+    KernelStat status;
+    // A FIFO (a pipe) has nothing to advise on: ESPIPE; any other file takes the advice.
+    if (!stat_resource(guest_file_resource(file), &status) && (status.mode & MODE_TYPE) == MODE_FIFO)
+        result = -LINUX_ESPIPE;
     else if ((int64_t)args[2] < 0 || args[3] > POSIX_FADV_NOREUSE) result = -LINUX_EINVAL;
     guest_file_release(file);
     return result;

@@ -77,7 +77,7 @@ static void test_copy_range(const char *from, const char *to) {
     CHECK_EQ(copy_range(in, 0, out, 0, 0, 0), 0);
     // What Linux refuses.
     CHECK_EQ(copy_range(in, 0, out, 0, 4, 1), -LINUX_EINVAL);
-    CHECK_EQ(copy_range(in, offset_at(-1), out, 0, 4, 0), -LINUX_EINVAL);
+    CHECK_EQ(copy_range(in, offset_at(-1), out, 0, 4, 0), -LINUX_EOVERFLOW);
     CHECK_EQ(copy_range(out, offset_at(0), in, offset_at(20), 0, 0), 0); // either way: both read and write
     int64_t read_only = open_path(a, KOPEN_RDONLY, 0), appending = open_path(b, KOPEN_WRONLY | KOPEN_APPEND, 0);
     CHECK_EQ(copy_range(in, 0, read_only, 0, 4, 0), -LINUX_EBADF);
