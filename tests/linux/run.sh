@@ -1709,6 +1709,62 @@ expect_line shadow-inprocess-window-snapshot stdout 'count 59'
 expect_line shadow-inprocess-window-snapshot stdout done
 expect_line shadow-inprocess-window-snapshot-refused-snapshot stderr \
     'vmia: no snapshot: the instance has another process (pid [0-9]*): a snapshot holds one process, alone'
+# vmia exec (refactor/31-cli.md, section 5.1): one more process in a running instance, as nsenter
+# or `docker exec` brings one into a container: it has no parent there (ppid 0) and a session of
+# its own, sees the instance's files, takes -w, -e, --user and, with -i, the caller's input, and
+# its status is the command's. A program that is not there is vmia's failure (125), a process
+# killed inside is 128 + the signal, and an instance that ends first ends the command.
+exec_named() {
+    $run --name exec-named --root / "$out/smoke" pause &
+    named=$!
+    tries=0
+    until "$vmia" ps | grep -q '^exec-named '; do
+        tries=$((tries + 1))
+        [ "$tries" -le 100 ] || return 1
+        sleep 0.05
+    done
+    "$vmia" exec exec-named /bin/sh -c 'echo "ppid $PPID"; [ "$(cut -d" " -f6 /proc/$$/stat)" = $$ ] && echo "own session"; exit 7'
+    echo "status $?"
+    echo hello | "$vmia" exec -i exec-named /bin/cat
+    echo hello | "$vmia" exec exec-named /bin/cat
+    echo "no input $?"
+    "$vmia" exec -w /tmp -e EXEC_TEST=bar --user 1000:1000 exec-named /bin/sh -c 'echo "$(pwd) $EXEC_TEST $(id -u):$(id -g)"'
+    "$vmia" exec exec-named "$out/does-not-exist"
+    echo "missing $?"
+    "$vmia" exec exec-named /bin/sh -c 'kill -9 $$'
+    echo "killed $?"
+    execs=
+    for i in 1 2 3 4; do
+        "$vmia" exec exec-named /bin/sh -c "sleep 0.$i; exit $i" &
+        execs="$execs $!"
+    done
+    together=0
+    for job in $execs; do
+        wait "$job" || together=$((together + $?))
+    done
+    echo "together $together"
+    "$vmia" exec nobody-has-this-name /bin/true
+    echo "unknown $?"
+    (sleep 0.5; "$vmia" stop exec-named) &
+    "$vmia" exec exec-named /bin/sleep 30
+    echo "outlived $?"
+    wait "$named" || :
+}
+expect exec-named 0 exec_named
+expect_line exec-named stdout 'ppid 0'
+expect_line exec-named stdout 'own session'
+expect_line exec-named stdout 'status 7'
+expect_line exec-named stdout hello
+expect_line exec-named stdout 'no input 0'
+expect_line exec-named stdout '/tmp bar 1000:1000'
+expect_line exec-named stderr "vmia: cannot run $out/does-not-exist: No such file or directory"
+expect_line exec-named stdout 'missing 125'
+expect_line exec-named stdout 'killed 137'
+expect_line exec-named stdout 'together 10'
+expect_line exec-named stderr 'vmia: no running instance is named nobody-has-this-name'
+expect_line exec-named stdout 'unknown 125'
+expect_line exec-named stderr 'vmia: the instance ended before the process did'
+expect_line exec-named stdout 'outlived 125'
 expect worker-usage 2 "$vmia" run
 expect worker-missing-program 125 $run --root / "$out/does-not-exist"
 

@@ -5,6 +5,7 @@
 // is `vmia` links one host's implementation of this. The command line knows no host, and a host
 // parses no command line.
 
+#include "core/instance/control.h"
 #include "core/instance/run_spec.h"
 #include "core/util/debug_options.h"
 
@@ -23,6 +24,15 @@ int instance_run(const RunSpec *spec);
 // with why in `message`.
 int instance_request(const char *state_dir, const char *name, const char *command, const char *file, char *message,
                      size_t capacity);
+
+// Starts spec->argv in the running instance `name` of `state_dir` (vmia exec), and waits for the
+// process to end. Of `spec` it takes the program and its arguments, -w, -e, --env-host, --user
+// and -i: the process has the caller's standard output and error, and its standard input with -i
+// (else an empty one). Its environment is the caller's to make, as for instance_run
+// (run_spec_environment), and goes in the request (ControlExec). Returns the process's status as a
+// shell reports it, or INSTANCE_FAILED with why on stderr when it did not start or the instance
+// went away first. Only where instance_host.exec, which the command line checks, without -t.
+int instance_exec(const char *state_dir, const char *name, const RunSpec *spec);
 
 // One running instance that has a name.
 typedef struct {

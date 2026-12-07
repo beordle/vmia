@@ -117,6 +117,7 @@
 #include "core/snapshot/snapshot.h"
 #include "core/net/socket.h"
 #include "core/fd/sys_file.h"
+#include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_task.h"
 #include "core/task/seccomp.h"
@@ -1788,6 +1789,56 @@ static int other_command(void *host, const char *command, char *message, size_t 
     return error;
 }
 
+// exec (ControlHost.exec): one more process, with no parent in the instance, which the zygote
+// starts and answers the client for when it ends (host/linux/zygote.h). The request is only checked
+// here; what the process cannot do (its program, its directory) it says on the client's standard
+// error, and ends with EXIT_WORKER_FAILURE, as the first process does.
+static int exec_command(void *host, const ControlStream *stream, char *message, size_t capacity) {
+    (void)host;
+    // Several guest processes in this host process have no zygote (exec_inprocess).
+    if (worker.multi) {
+        snprintf(message, capacity, "exec is not available in a guest window (--debug window)");
+        return -LINUX_ENOSYS;
+    }
+    int client = *(const int *)stream->stream;
+    void *request;
+    size_t size;
+    int streams[3];
+    int error = linux_control_take_request(client, &request, &size, streams);
+    if (error) {
+        snprintf(message, capacity, "cannot read the request (%d)", error);
+        return error;
+    }
+    ControlExec exec;
+    KernelIdentity identity;
+    if ((error = kernel_control_exec_decode(request, size, &exec))) {
+        snprintf(message, capacity, "the request is not one");
+    } else {
+        if (exec.user && kernel_identity_parse(exec.user, &identity)) {
+            snprintf(message, capacity, "--user %s is not UID or UID:GID", exec.user);
+            error = -LINUX_EINVAL;
+        }
+        kernel_control_exec_free(&exec);
+    }
+    // Its pid, before it starts.
+    int32_t pid = 0;
+    if (!error && (pid = kernel_process_reserve_outside(processes())) < 0) {
+        snprintf(message, capacity, "the instance has no room for another process");
+        error = pid;
+    }
+    if (!error) {
+        int64_t started = linux_zygote_spawn(pid, request, size, streams, client);
+        if (started < 0) {
+            kernel_ptable_discard(processes(), pid);
+            snprintf(message, capacity, "cannot start the process: %s", strerror(-(int)started));
+            error = (int)started;
+        }
+    }
+    for (int fd = 0; fd < 3; ++fd) close(streams[fd]);
+    free(request);
+    return error;
+}
+
 // The control thread: carries out the commands of the instance's control channel that the broker
 // hands this process, the first of the instance, one at a time (`stop` the broker carries out
 // itself). It takes no signal: the guest's go to its own threads.
@@ -1795,7 +1846,7 @@ static void *control_main(void *argument) {
     WorkerProcess *self = argument;
     int pair = self->control;
     kernel_current = &self->control_task; // what the waits it makes let go of (HostThread.wait_signal)
-    const ControlHost host = {take_snapshot, resume_snapshot, NULL, other_command, self};
+    const ControlHost host = {take_snapshot, resume_snapshot, NULL, other_command, self, exec_command};
     for (;;) {
         int client;
         char line[CONTROL_LINE_BYTES];
@@ -1831,7 +1882,7 @@ static void *control_client_main(void *argument) {
     ControlClient client = *(ControlClient *)argument;
     free(argument);
     WorkerProcess *self = client.process;
-    const ControlHost host = {take_snapshot, resume_snapshot, stop_instance, other_command, self};
+    const ControlHost host = {take_snapshot, resume_snapshot, stop_instance, other_command, self, exec_command};
     struct timeval patience = {.tv_sec = 30}, forever = {0};
     setsockopt(client.client, SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof(patience));
     ControlStream stream = linux_control_stream(&client.client);
@@ -2009,6 +2060,56 @@ static void start_record(WorkerProcess *self, const LinuxZygoteStart *start, Lin
     free((void *)start->record);
 }
 
+// A worker the zygote started for vmia exec (exec_command): guest process start->pid, which has no
+// parent in the instance, runs the request's program with the client's standard streams. What
+// stops it from running it says on the client's standard error, which is the worker's too.
+static void start_spawn(WorkerProcess *self, const LinuxZygoteStart *start, LinuxProgram *program) {
+    KernelTask *task = &self->main_thread.task;
+    linux_broker_watch(); // the watch it inherited names the zygote
+    linux_signals_forked(&self->signals);
+    guest_vdso_clock_forked();
+    kernel_local_instance_forked(&worker.instance);
+    kernel_process_forked(task, start->pid, getpid(), gettid());
+    if (dup2((int)start->handles[2], STDERR_FILENO) < 0) fail("cannot take the client's standard error");
+    for (int fd = 0; fd < 3; ++fd) {
+        guest_fd_close(&self->files, fd); // the first process's
+        GuestFdResource stream;
+        if (host_file_open((int)start->handles[fd], NULL, &kernel_block_hooks, &stream) ||
+            guest_fd_install(&self->files, fd, stream, 0) < 0)
+            fail("cannot install the standard streams");
+    }
+    kernel_files_after_fork(&self->kernel_files, 1);
+    ControlExec exec;
+    if (kernel_control_exec_decode(start->record, start->size, &exec)) fail("the request is not one");
+    // Its credentials: --user's, or the instance's first process's.
+    KernelIdentity identity;
+    KernelCredentials cred = *kernel_cred_initial();
+    if (exec.user && !kernel_identity_parse(exec.user, &identity)) cred = kernel_cred_make(identity.uid, identity.gid);
+    kernel_cred_commit(task, &cred);
+    const char *path = exec.argv[0];
+    if (exec.cwd && kernel_files_chdir(&self->kernel_files, exec.cwd)) {
+        fprintf(stderr, "vmia: -w %s: not a directory of the guest\n", exec.cwd);
+        _exit(EXIT_WORKER_FAILURE);
+    }
+    LinuxPreparedProgram *prepared = &self->current_program;
+    kernel_current = task; // the credentials that open, prepare and install the program
+    int error = kernel_exec_open(&self->kernel_files, path, exec.argc, (char *const *)exec.argv, exec.envc,
+                                 (char *const *)exec.env, &prepared->program.exec);
+    if (!error) error = kernel_program_prepare(&self->kernel_files, GUEST_X86_64, &prepared->program);
+    if (!error) {
+        kernel_process_show(&self->process, &prepared->program.exec);
+        kernel_task_name_after(task, &prepared->program.exec);
+        error = linux_program_install(&self->space, &worker.instance.instance, prepared, &worker.cpu_aux, program);
+    }
+    kernel_current = NULL;
+    if (error) {
+        fprintf(stderr, "vmia: cannot run %s: %s\n", path, strerror(-error));
+        _exit(EXIT_WORKER_FAILURE);
+    }
+    kernel_control_exec_free(&exec);
+    free((void *)start->record);
+}
+
 // The worker's side of its signals (host/linux/signals.h).
 static KernelTask *thread_task(LinuxGuestThread *thread) { return &worker_thread(thread)->task; }
 static LinuxGuestThread *task_guest(KernelTask *task) { return &task_thread(task)->guest; }
@@ -2069,7 +2170,7 @@ const DebugOptionInfo *const instance_debug_options[] = {
 
 static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {
-    .platform = "linux/amd64", .sandboxes = sandboxes, .cache_policy = true, .publish = true,
+    .platform = "linux/amd64", .sandboxes = sandboxes, .cache_policy = true, .publish = true, .exec = true,
 };
 
 int instance_list_devices(void) {
@@ -2100,6 +2201,40 @@ int instance_list(const char *state_dir, void (*each)(void *context, const Insta
 int instance_request(const char *state_dir, const char *name, const char *command, const char *file, char *message,
                      size_t capacity) {
     return linux_control_request(state_dir, name, command, file, message, capacity);
+}
+
+int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) {
+    RunStrings environment;
+    if (run_spec_environment(spec, environ, &environment)) {
+        fputs("vmia: cannot allocate the process's environment\n", stderr);
+        return INSTANCE_FAILED;
+    }
+    const ControlExec exec = {.argv = spec->argv.items, .argc = spec->argv.count, .env = environment.items,
+                              .envc = environment.count, .cwd = spec->cwd, .user = spec->user};
+    unsigned char *request;
+    size_t size;
+    int error = kernel_control_exec_encode(&exec, &request, &size);
+    free(environment.items);
+    if (error) {
+        fprintf(stderr, "vmia: exec: %s\n", error == -LINUX_E2BIG ? "the arguments and environment are too long" : strerror(-error));
+        return INSTANCE_FAILED;
+    }
+    // Without -i the process reads nothing: an empty standard input, as `docker exec` gives one.
+    int input = spec->interactive ? STDIN_FILENO : open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (input < 0) {
+        free(request);
+        fprintf(stderr, "vmia: exec: cannot open /dev/null: %s\n", strerror(errno));
+        return INSTANCE_FAILED;
+    }
+    const int streams[3] = {input, STDOUT_FILENO, STDERR_FILENO};
+    char message[CONTROL_MESSAGE_BYTES + 64];
+    int32_t status = 0;
+    int result = linux_control_exec(state_dir, name, request, size, streams, &status, message, sizeof(message));
+    if (!spec->interactive) close(input);
+    free(request);
+    if (result == CONTROL_OK) return kernel_control_shell_status(status);
+    fprintf(stderr, "vmia: %s\n", message);
+    return INSTANCE_FAILED;
 }
 
 // Where the translations of this user's programs are kept between instances
@@ -2191,7 +2326,8 @@ int instance_run(const RunSpec *spec) {
     if (!restore) linux_shadow_share_reserve(spec->argv.items[0], &share, &worker.instance.shared->code_share_area);
     // Several guest processes in this host process need no clean workers: a vfork child's execve
     // starts its program here (exec_inprocess).
-    const LinuxZygoteStart *started = worker.multi ? NULL : linux_zygote_start(processes(), zygote_fork, self);
+    const LinuxZygoteStart *started =
+        worker.multi ? NULL : linux_zygote_start(processes(), &worker.process_host, zygote_fork, self);
     if (started) restore = 0;
     if (restore) {
         restore_snapshot(self, spec->restore, &config.insn_policy);
@@ -2206,7 +2342,8 @@ int instance_run(const RunSpec *spec) {
     guest_isa = config.insn_policy.isa;
     LinuxProgram program;
     if (started) {
-        start_record(self, started, &program);
+        if (started->spawn) start_spawn(self, started, &program);
+        else start_record(self, started, &program);
     } else {
         const char *path = spec->argv.items[0];
         LinuxPreparedProgram *prepared = &self->current_program;
