@@ -31,6 +31,11 @@
 #    arch/aarch64/ also runs on several emulated CPUs (zig builds it)
 # L  Linux x86-64 worker builds and runs guest programs (x86-64 Linux host; zig builds the guest
 #    programs). Skipped on other machines.
+# K  leak checks (tests/leak/run.sh): the Linux x86-64 worker built with LeakSanitizer runs L's guest
+#    programs, and every process it is checks its heap as it ends; fails on a leak. Needs an x86-64
+#    Linux host, zig as L, and LEAK_CC (default: clang) with a LeakSanitizer that survives a fork of
+#    a process with threads (LLVM 18's compiler-rt; Ubuntu: libclang-rt-18-dev); skipped without
+#    one. In --full, not the development level: it runs L's programs a second time.
 # S  Windows x64 worker runs the guest smoke test under wine (tools/wine_smoke.sh), with
 #    the failures tests/windows/smoke_expected_failures.txt lists, the shared translation tests
 #    (tools/wine_share.sh), and the Windows host layer tests (tests/windows) run under wine.
@@ -73,6 +78,7 @@
 #                pip download ziglang==0.15.2 -d "$tmp/whl" --no-deps
 #                pip install --target "$tmp/zigpkg" "$tmp"/whl/*.whl
 #   CC         host C compiler for checks A, E, X and L (default: cc)
+#   LEAK_CC    C compiler with LeakSanitizer for check K (default: clang)
 #   MACOS_SDK  path to a macOS SDK; when unset, checks B and G use the declaration stubs in
 #              tools/macos-sdk-stubs for the few SDK headers zig does not ship
 #   WINE       wine executable for checks S, N, M and R (default: wine on PATH); WINEPREFIX as for wine
@@ -89,7 +95,7 @@ set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 quick=ABCDEGWXLR
-full=ABCDEGWXLSNMRU
+full=ABCDEGWXLKSNMRU
 
 # What a changed path makes the default level check: the first pattern that matches it decides,
 # "*" being the development level (--all-quick) and "-" none. Patterns are the shell's, on paths
@@ -121,6 +127,7 @@ runtime/arch/aarch64/*              BDGX
 runtime/engine/*.h                  *
 runtime/engine/shadow/aarch64*      BDGX
 runtime/engine/*                    CLR
+runtime/host/posix/leak_check.h     ALK
 runtime/host/posix/*                ABEGLR
 runtime/host/linux/*                AELR
 runtime/host/darwin/*               BG
@@ -142,7 +149,8 @@ tests/linux/loopback.c              LN
 tests/linux/scope*                  LS
 tests/linux/share.c                 LS
 tests/linux/known_failures.sh       LS
-tests/linux/*                       L
+tests/linux/*                       LK
+tests/leak/*                        K
 tests/net/*                         LN
 tests/migrate/*                     M
 tests/snapshot-compat/*             R
@@ -390,6 +398,25 @@ check_L() {
     fi
 }
 
+check_K() {
+    leak_cc=${LEAK_CC:-clang}
+    probe=$out/K.probe
+    mkdir -p "$out/K"
+    printf 'int main(void) { return 0; }\n' >"$probe.c"
+    if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+        skip K "needs an x86-64 Linux host"
+    elif ! "$leak_cc" -fsanitize=leak "$probe.c" -o "$probe" >/dev/null 2>&1; then
+        skip K "$leak_cc has no LeakSanitizer; set LEAK_CC (clang needs its compiler-rt)"
+    elif need_zig K; then
+        if ZIG="$zig" CC="$leak_cc" sh "$runtime/../tests/leak/run.sh" "$out/K" >"$out/K.log" 2>&1; then
+            pass K
+        else
+            sed 's/^/    /' "$out/K.log" | tail -n 40
+            fail K "leaks in the Linux worker"
+        fi
+    fi
+}
+
 check_S() {
     if ! command -v "${WINE:-wine}" >/dev/null 2>&1; then
         skip S "wine not found; set WINE"
@@ -610,7 +637,7 @@ check_U() {
 }
 
 # The checks run in stages, each check of a stage in parallel: first those that only build or
-# run unit tests, then those that run guest programs (L, S, N, M, U), so that the guests' timeouts do
+# run unit tests, then those that run guest programs (L, K, S, N, M, U), so that the guests' timeouts do
 # not compete with the builds for the CPU, then R, which restores with M's workers, then the
 # performance gate (P) on its own, since it measures, and last the application matrix (T). JOBS
 # bounds how many run at once (default: the CPU count; JOBS=1 runs them one after another). Each
@@ -661,8 +688,8 @@ report_stage() {
 started=$(now)
 run_stage A B G C D E W X
 report_stage A B G C D E W X
-run_stage L S N M
-report_stage L S N M
+run_stage L K S N M
+report_stage L K S N M
 run_stage R
 report_stage R
 run_stage P
