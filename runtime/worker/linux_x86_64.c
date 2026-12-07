@@ -1168,7 +1168,7 @@ static int64_t exec_inprocess(KernelTask *task, LinuxPreparedProgram *prepared) 
     int64_t host = error ? error : start_child(child, &program);
     if (host >= 0) {
         set_process_info(child);
-        return finish_vfork(task, host);
+        return finish_vfork(task, getpid()); // the host's identity of the child: this host process
     }
     // Past the point of no return: the child ends as Linux's execve ends it.
     kernel_vfork_exit(task, SIGSEGV);
