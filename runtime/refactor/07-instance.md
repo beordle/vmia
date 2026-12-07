@@ -213,7 +213,8 @@ host fork. Exec of a child sharing this context requires preserving its identity
 workers, since Linux exec retains the shared filesystem context. That handoff is pending.
 
 The Darwin inline path uses the caller's FD table for pipe creation and file mappings.
-With `CLONE_FILES`, both tasks use the worker's event registry for that table. The child
+The host process's event registry serves every table in it (with `CLONE_FILES` the shared
+one, without it the child's own): each call names its caller's table. The child
 uses the same address-space adapter as the parent, so userspace allocation works during
 the clone. An instance worker runs plain vfork inline. After exec preflight it forks a
 native worker, binds the existing guest PID to that worker and gives it private FD slots

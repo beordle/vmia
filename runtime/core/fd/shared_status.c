@@ -65,7 +65,6 @@ int kernel_shared_status_fork_prepare(KernelSharedStatus *status, Instance *inst
 
 void kernel_shared_status_close(KernelSharedStatus *status) {
     if (!status->status) return;
-    if (status->wrapper) guest_description_forget(status->wrappers, status->id.index, status->wrapper);
-    kernel_object_put(status->objects, status->id);
+    guest_description_put(status->wrapper ? status->wrappers : NULL, status->objects, status->id, status->wrapper);
     status->status = NULL;
 }

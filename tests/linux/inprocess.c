@@ -16,7 +16,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/sendfile.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -315,6 +323,166 @@ static void pipeline(void) {
     check(WIFEXITED(wait_status(writer)) && WIFEXITED(wait_status(filter)), "pipeline: both exit");
 }
 
+// The lowest free descriptor of the calling process, which the next new one gets.
+static int lowest_free(void) {
+    int fd = fcntl(0, F_DUPFD, 0);
+    if (fd >= 0) close(fd);
+    return fd;
+}
+
+static int readable(int fd) {
+    struct pollfd entry = {.fd = fd, .events = POLLIN};
+    return poll(&entry, 1, 4000) == 1 && entry.revents == POLLIN;
+}
+
+// What poll, epoll and eventfd do in a child is the child's own: they name its descriptors, a new
+// one is the child's next, and the parent's table does not change. An epoll instance and an
+// eventfd inherited across fork are the same open file descriptions in both: one interest list, one
+// counter. A grandchild's are its own too. 0, or where it went wrong.
+static int child_events(int inherited, int parent_closed, int depth) {
+    // The child's table is not its parent's: one more descriptor here.
+    int own[2];
+    if (pipe(own) || write(own[1], "c", 1) != 1) return 10;
+    // Readable: the descriptor names the child's pipe, whatever the parent has at that number.
+    if (!readable(own[0])) return 11;
+    // Still the child's after its parent closed its own copy.
+    if (!readable(parent_closed)) return 12;
+    struct pollfd closed = {.fd = own[1] + 1, .events = POLLIN};
+    if (fcntl(closed.fd, F_GETFD) >= 0 || poll(&closed, 1, 0) != 1 || closed.revents != POLLNVAL) return 13;
+    int expected = lowest_free();
+    int counter = eventfd(3, EFD_CLOEXEC);
+    if (counter != expected) return 14;
+    uint64_t value = 0;
+    if (read(counter, &value, sizeof(value)) != sizeof(value) || value != 3) return 15;
+    expected = lowest_free();
+    int queue = epoll_create1(EPOLL_CLOEXEC);
+    if (queue != expected) return 16;
+    struct epoll_event event = {.events = EPOLLIN, .data.u64 = 41}, ready;
+    if (epoll_ctl(queue, EPOLL_CTL_ADD, own[0], &event) || epoll_wait(queue, &ready, 1, 4000) != 1 ||
+        ready.data.u64 != 41)
+        return 17;
+    // The inherited epoll instance sees the parent's pipe, which it watches, by the parent's data.
+    if (epoll_wait(inherited, &ready, 1, 4000) < 1) return 18;
+    // A watch the child adds to the inherited instance is in its one interest list.
+    event.data.u64 = 77 + (uint64_t)depth;
+    if (epoll_ctl(inherited, EPOLL_CTL_ADD, own[0], &event)) return 19;
+    if (depth == 0) {
+        // The grandchild's are its own as well.
+        pid_t pid = fork();
+        if (pid < 0) return 20;
+        if (!pid) _exit(child_events(inherited, parent_closed, 1));
+        int status = wait_status(pid);
+        if (!WIFEXITED(status) || WEXITSTATUS(status)) return 100 + (WIFEXITED(status) ? WEXITSTATUS(status) : 99);
+    }
+    close(counter);
+    close(queue);
+    return 0;
+}
+
+static void events_in_child(void) {
+    int watched[2], gone[2], report[2];
+    check(!pipe(watched) && !pipe(gone) && !pipe(report), "pipe");
+    check(write(watched[1], "w", 1) == 1 && write(gone[1], "g", 1) == 1, "write");
+    int queue = epoll_create1(0), counter = eventfd(0, 0);
+    struct epoll_event event = {.events = EPOLLIN, .data.u64 = 7};
+    check(queue >= 0 && counter >= 0 && !epoll_ctl(queue, EPOLL_CTL_ADD, watched[0], &event), "epoll and eventfd");
+    pid_t pid = fork();
+    check(pid >= 0, "fork");
+    if (!pid) {
+        close(report[0]);
+        int result = child_events(queue, gone[0], 0);
+        uint64_t one = 1;
+        // The counter is the parent's too: what the child adds the parent reads.
+        if (!result && write(counter, &one, sizeof(one)) != sizeof(one)) result = 30;
+        // Waits, with its watch in the shared interest list, until the parent has looked.
+        char byte = (char)result;
+        if (write(report[1], &byte, 1) != 1) result = 31;
+        struct pollfd hold = {.fd = report[1], .events = 0};
+        poll(&hold, 1, 4000); // POLLERR once the parent closes its end
+        _exit(result);
+    }
+    int lowest = gone[0] < report[1] ? gone[0] : report[1];
+    close(report[1]);
+    close(gone[0]);
+    char byte = 1;
+    check(read(report[0], &byte, 1) == 1, "events: the child reports");
+    if (byte) printf("events: the child failed at %d\n", byte);
+    check(!byte, "events: poll, epoll and eventfd in a child name the child's descriptors");
+    // The parent's table is as it was: what the child made is not here.
+    check(lowest_free() == lowest, "events: the child's new descriptors are not the parent's");
+    uint64_t value = 0;
+    check(read(counter, &value, sizeof(value)) == sizeof(value) && value == 1, "events: the eventfd is shared");
+    // The child's watch (77) is in the shared interest list beside the parent's (7); the
+    // grandchild's (78) went with its pipe.
+    struct epoll_event ready[4];
+    int count = epoll_wait(queue, ready, 4, 4000), seen = 0;
+    for (int i = 0; i < count; ++i) seen |= ready[i].data.u64 == 77 ? 1 : ready[i].data.u64 == 7 ? 2 : 4;
+    check(seen == 3, "events: one interest list in parent and child");
+    close(report[0]);
+    int status = wait_status(pid);
+    check(WIFEXITED(status) && !WEXITSTATUS(status), "events: the child exits 0");
+    close(queue);
+    close(counter);
+    close(watched[0]);
+    close(watched[1]);
+    close(gone[1]);
+}
+
+// An internet socket outlives the process that made it: its children use it, waiting in it, after
+// it ended and its parent reaped it. One sends a file through it with sendfile (the socket as an open
+// file), more than the connection holds, so that it waits until the other reads. 0, or where it went
+// wrong.
+enum { SENT = 16 << 20 };
+
+static int socket_maker(void) {
+    struct sockaddr_in name = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t size = sizeof(name);
+    int listener = socket(AF_INET, SOCK_STREAM, 0), client = socket(AF_INET, SOCK_STREAM, 0);
+    if (listener < 0 || client < 0 || bind(listener, (struct sockaddr *)&name, sizeof(name)) || listen(listener, 1) ||
+        getsockname(listener, (struct sockaddr *)&name, &size) || connect(client, (struct sockaddr *)&name, sizeof(name)))
+        return 1;
+    int server = accept(listener, NULL, NULL);
+    if (server < 0) return 2;
+    close(listener);
+    int file = memfd_create("sent", 0);
+    if (file < 0 || ftruncate(file, SENT)) return 3;
+    pid_t reader = fork();
+    if (!reader) {
+        // Reads it all, once the writer waits in sendfile, long after the maker ended.
+        usleep(300000);
+        static char buffer[1 << 16];
+        size_t total = 0;
+        ssize_t got;
+        while (total < SENT && (got = read(client, buffer, sizeof(buffer))) > 0) total += (size_t)got;
+        _exit(!(total == SENT && write(client, "back", 4) == 4));
+    }
+    pid_t writer = fork();
+    if (!writer) {
+        off_t offset = 0;
+        size_t sent = 0;
+        ssize_t done;
+        while (sent < SENT && (done = sendfile(server, file, &offset, SENT - sent)) > 0) sent += (size_t)done;
+        char buffer[8] = {0};
+        _exit(!(sent == SENT && read(server, buffer, sizeof(buffer)) == 4 && !memcmp(buffer, "back", 4)));
+    }
+    return reader < 0 || writer < 0 ? 4 : 0;
+}
+
+static void socket_outlives_maker(void) {
+    // The maker's children come to this process when it ends.
+    check(!prctl(PR_SET_CHILD_SUBREAPER, 1), "PR_SET_CHILD_SUBREAPER");
+    pid_t maker = fork();
+    check(maker >= 0, "fork");
+    if (!maker) _exit(socket_maker());
+    int status = wait_status(maker);
+    check(WIFEXITED(status) && !WEXITSTATUS(status), "socket: the maker exits 0");
+    for (int i = 0; i < 2; ++i) {
+        pid_t pid;
+        while ((pid = wait(&status)) < 0 && errno == EINTR) {}
+        check(pid > 0 && WIFEXITED(status) && !WEXITSTATUS(status), "socket: read and write after the maker ended");
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "child-exec")) {
         printf("exec %s\n", argv[2]);
@@ -331,6 +499,8 @@ int main(int argc, char **argv) {
     kill_child();
     many_children();
     pipeline();
+    events_in_child();
+    socket_outlives_maker();
     printf("PASSED\n");
     return 0;
 }

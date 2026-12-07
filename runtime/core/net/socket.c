@@ -94,7 +94,12 @@ typedef struct SocketEgress SocketEgress;
 typedef struct {
     NativeSocket handle;
     uint64_t inode;
-    const GuestSockets *sockets; // the process's, for the transfers of its KernelFileOps
+    // How a wait of the socket as an open file (its KernelFileOps: socket_transfer, read_guest)
+    // lets the calling task's locks go and takes them again: GuestSockets.unlock and .lock alone, the
+    // same in every guest process of the host process. Not a process's GuestSockets: the
+    // description outlives the process that made it when a fork or SCM_RIGHTS shares it, and such a
+    // wait has no memory or descriptors of a process to use (refactor/22-single-process.md, 15.6).
+    GuestSockets waits;
     SocketEgress *egress;        // what the instance's egress handler made of it; NULL: nothing yet
     KernelSocketState local_state, *state;
     unsigned flags, family, type;
@@ -121,6 +126,10 @@ static int linux_error(int error) {
 #else
     return linux_errno_from_posix(error);
 #endif
+}
+
+static GuestSockets socket_waits(const GuestSockets *sockets) {
+    return (GuestSockets){.unlock = sockets->unlock, .lock = sockets->lock};
 }
 
 int guest_socket_resource(GuestFdResource resource) { return resource.kind == GUEST_FILE_SOCKET; }
@@ -211,22 +220,25 @@ static void close_socket_description(GuestFdResource resource, int explicit_clos
     if (tcp_hold && may_linger) (void)tcp_sync_transport(socket);
     socket_state_unlock(socket);
     Instance *instance = socket->instance;
-    if (instance && instance->fetch_socket && socket->file && instance->description_files)
-        guest_description_forget(instance->description_files, socket->description.index, socket->file);
+    // The host process's hold goes with its last wrapper (guest_description_put): a right the host
+    // process received meanwhile made another.
+    GuestDescriptionFiles *wrappers = instance && instance->fetch_socket ? instance->description_files : NULL;
     if (socket->watch.point) kernel_wake_unwatch(instance->wake, &socket->watch);
     if (socket_is_tcp(socket)) kernel_wq_destroy(&socket->tcp_waiters);
     kernel_host_ready_unregister(&socket->readiness);
     egress_free(socket);
     // Retire an exclusive reservation before the host can reuse the port. Other
     // holders keep the description and native binding alive independently.
-    if (native_reserved || tcp_hold) kernel_object_put(socket->description_objects, socket->description);
+    if (native_reserved || tcp_hold)
+        guest_description_put(wrappers, socket->description_objects, socket->description, socket->file);
     if (tcp_hold && !kernel_object_live(socket->description_objects, socket->description))
         instance->release_handle(instance, tcp_hold);
     if (socket->tcp_lifetime >= 0) close_socket((NativeSocket)socket->tcp_lifetime);
     if (may_linger) kernel_block_begin_current();
     host_socket_close((uintptr_t)socket->handle);
     if (may_linger) kernel_block_end_current();
-    if (!native_reserved && !tcp_hold) kernel_object_put(socket->description_objects, socket->description);
+    if (!native_reserved && !tcp_hold)
+        guest_description_put(wrappers, socket->description_objects, socket->description, socket->file);
     kernel_shared_epoll_host_closed(instance, socket->description);
     if (!socket->description_objects || !kernel_object_live(socket->description_objects, socket->description)) {
         int64_t dialed = socket->status ? atomic_exchange(&socket->state->dial.hold, 0) : 0;
@@ -643,7 +655,7 @@ static int adopt_socket(const GuestSockets *sockets, Instance *instance, uintptr
         close_socket(handle);
         return error;
     }
-    *socket = (SocketObject){.handle = handle, .inode = state.inode, .sockets = sockets,
+    *socket = (SocketObject){.handle = handle, .inode = state.inode, .waits = socket_waits(sockets),
                              .family = state.family, .type = state.type,
                              .instance = instance, .tcp_lifetime = -1,
                              .description_objects = objects, .description = state.description, .status = status,
@@ -732,7 +744,7 @@ static int wrap_socket(const GuestSockets *sockets, NativeSocket handle, unsigne
     if (error) { close_socket(handle); return error; }
     SocketObject *object = malloc(sizeof(*object));
     if (!object) { close_socket(handle); return -12; }
-    *object = (SocketObject){.handle = handle, .inode = (uint64_t)handle, .sockets = sockets, .flags = flags,
+    *object = (SocketObject){.handle = handle, .inode = (uint64_t)handle, .waits = socket_waits(sockets), .flags = flags,
                              .family = family, .type = type, .state = &object->local_state, .tcp_lifetime = -1};
     kernel_inet_options_init(&object->local_state.options);
     if (socket_is_tcp(object)) kernel_wq_init(&object->tcp_waiters);
@@ -3379,7 +3391,7 @@ int64_t guest_socket_readv(const GuestSockets *sockets, GuestFdResource resource
 // which wait as the socket's blocking mode says, with the process locks dropped (GuestSockets).
 
 static int64_t socket_transfer(SocketObject *socket, void *buffer, size_t size, int writing) {
-    SocketTransfer context = {socket->sockets, 0};
+    SocketTransfer context = {&socket->waits, 0};
     return transfer(&context, (GuestFdResource){.metadata = socket}, buffer, size, writing);
 }
 
@@ -3399,7 +3411,7 @@ static int socket_read_guest(void *obj, const GuestMemory *memory, const GuestIO
         size += vectors[i].length < remaining ? (size_t)vectors[i].length : remaining;
     }
     SocketReadCursor output = {.memory = memory, .vectors = vectors, .count = count};
-    *result = size ? tcp_receive_guest(socket->sockets, socket, &output, size, 0) : 0;
+    *result = size ? tcp_receive_guest(&socket->waits, socket, &output, size, 0) : 0;
     return 1;
 }
 
