@@ -661,7 +661,7 @@ fork 加 exec 现在比宿主 fork 快；子 shell 还慢约 20%：子进程的�
 还缺的、已知的差别：
 
 - 宿主的终端信号（^C）只给根进程：macOS worker 没有 Linux 那样的"宿主终端"记录（`kernel_terminal_inherit`、`kernel_process_set_terminal`），前台管道里的进程内子进程收不到。
-- epoll 的 registry（`host/posix/host_events.c`）一个宿主进程一份、绑着根进程的描述符表（`KernelEpollRegistry.files`）。macOS 的进程内子进程因此不用它（`GuestHost.events` 为空，和有自己描述符表的 vfork 子进程一样）：`poll`/`select` 走 core 的描述符视图，`epoll_*` 和 `eventfd` 是 ENOSYS。Linux worker 的子进程用的是同一个 registry（`host_events_init` 只在 `instance_run` 里调一次，子进程的 `GuestHost.events` 也是 `&host_events`），按代码读，子进程的 `poll`、`epoll_create`、`eventfd` 会在根进程的描述符表上查找和添加（没有在 Linux 上验证）。两边都该把 registry 按进程分（`host_events` 的操作带上进程的 registry）。
+- ~~epoll 的 registry 绑着根进程的描述符表，macOS 的进程内子进程因此没有 `epoll_*` 和 `eventfd`（`GuestHost.events` 置空）~~：已修，registry 是宿主进程的，每次调用带调用者的表（`GuestFdEventOps`、`kernel_epoll_*`、`kernel_poll_fds` 的 `files`）；子进程照常用它。
 - `start` 失败（起宿主线程失败）时 core 在持锁的线程里调 `kernel_process_set_remove`，若这时 relay 正在等这把锁，会死锁（Linux 的 FINE 模式没有这个问题）；只在 `pthread_create` 失败时发生。
 - vfork 子进程里的 `fatal` 结束的是它跑在其线程上的那个进程（非根时），不是 vfork 子进程自己。
 - arm64 引擎没有实例共享的翻译（第 15.5 节），进程内的子进程都从零翻译。
