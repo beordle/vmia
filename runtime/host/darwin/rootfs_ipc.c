@@ -196,6 +196,7 @@ static int socket_fallback(const Rootfs *fs, LocalNamespace *local, const Rootfs
     int host;
     switch (request->query) {
     case ROOTFS_STAT:
+    case ROOTFS_STAT_WHOLE:
         if (error != LINUX_ENOENT) return error;
         host = local_namespace_stat(local, fs, node, path, &reply->stat);
         break;
