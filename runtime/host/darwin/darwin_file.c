@@ -525,7 +525,9 @@ static int file_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode) {
 
 static int file_utimens(void *object, const KernelTimespec times[2]) {
     if (path_only(object)) return -LINUX_EBADF;
-    return host_file_ops.utimens(inner(object), times);
+    DarwinFile *file = object;
+    const ProxyFs *fs = proxy_of(file);
+    return fs ? proxy_fs_file_utimens(fs, host_fd(file), times) : host_file_ops.utimens(inner(file), times);
 }
 
 static int64_t file_fcntl(void *object, uint32_t command, uint64_t argument) {

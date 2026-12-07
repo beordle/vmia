@@ -206,6 +206,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         [DARWIN_SANDBOX_FILE_WRITE_DATA] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_MODE] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_OWNER] = PATH_RULE,
+        [DARWIN_SANDBOX_FILE_WRITE_TIMES] = PATH_RULE,
         [DARWIN_SANDBOX_MACH_LOOKUP] = MACH_RULE,
         [DARWIN_SANDBOX_MACH_REGISTER] = MACH_RULE,
     };

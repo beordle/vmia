@@ -181,7 +181,7 @@ enum { KERNEL_FS_ACCESS_BY_MODE = 1 };
 // of opening the path (KernelOpened.existing) instead.
 enum { KERNEL_FS_STAT_OPENED = 1 };
 
-enum { KERNEL_UTIME_OMIT = (1 << 30) - 2 }; // Linux UTIME_OMIT
+enum { KERNEL_UTIME_OMIT = (1 << 30) - 2, KERNEL_UTIME_NOW = (1 << 30) - 1 };
 enum { KERNEL_RENAME_NOREPLACE = 1, KERNEL_RENAME_EXCHANGE = 2 }; // rename's flags, as Linux's
 
 enum { KERNEL_MOUNT_READ_ONLY = 1, KERNEL_MOUNT_NOSUID = 2, KERNEL_MOUNT_NODEV = 4, KERNEL_MOUNT_NOEXEC = 8 };

@@ -37,6 +37,10 @@ int64_t kernel_files_unlinkat(KernelFiles *files, const GuestMemory *memory, con
 // Checks the guest's policy before making a new executable mapping of an open file.
 int kernel_files_check_exec_map(const KernelFiles *files, int fd);
 
+// Update the named entry, or the open file if address is zero. NULL times means now.
+int64_t kernel_files_set_times(KernelFiles *files, const GuestMemory *memory, int fd, uint64_t address,
+                               uint64_t flags, const KernelTimespec times[2]);
+
 // Creates an instance-shared pipe owned by the caller's filesystem credentials.
 struct Instance;
 int kernel_files_pipe(struct Instance *instance, GuestFdTable *files, const GuestMemory *memory,

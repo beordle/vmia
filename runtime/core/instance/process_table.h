@@ -424,7 +424,7 @@ enum KernelDarwinSandboxPathOp {
     KERNEL_DARWIN_SANDBOX_FLAGS, KERNEL_DARWIN_SANDBOX_UNLINK, KERNEL_DARWIN_SANDBOX_CREATE,
     KERNEL_DARWIN_SANDBOX_WRITE_DATA,
     KERNEL_DARWIN_SANDBOX_WRITE_MODE, KERNEL_DARWIN_SANDBOX_WRITE_OWNER,
-    KERNEL_DARWIN_SANDBOX_MAP_EXECUTABLE,
+    KERNEL_DARWIN_SANDBOX_MAP_EXECUTABLE, KERNEL_DARWIN_SANDBOX_WRITE_TIMES,
 };
 // A NULL path checks whether the operation is unconditionally allowed.
 int kernel_ptable_darwin_sandbox_path(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxPathOp op,

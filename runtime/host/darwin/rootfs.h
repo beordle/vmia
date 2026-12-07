@@ -50,6 +50,7 @@ enum RootfsQuery {
     ROOTFS_CHOWN,    // node, path, guest owner, mode, flags (nonzero: do not follow)
     ROOTFS_SET_DIR_ATTRIBUTE, // open upper directory node, attribute kind and value
     ROOTFS_CHOWN_FD, // open file node, guest owner and mode
+    ROOTFS_TIMES_FD, // open file node and times
     ROOTFS_QUERY_COUNT,
 };
 
