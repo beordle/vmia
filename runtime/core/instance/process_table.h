@@ -528,6 +528,9 @@ void kernel_ptable_ptrace_done(KernelProcessTable *table);
 // Restarts stopped thread `target` of `tracer` with `signal` (0: none) passed on, and lets it go
 // with `detach`: 0, or -ESRCH (kernel_ptable_ptrace_get).
 int kernel_ptable_ptrace_resume(KernelProcessTable *table, int32_t tracer, int32_t target, int detach, int signal);
+// Thread `tid`, when it is stopped for its tracer, looks again whether it is to stay stopped: it is
+// to end (kernel_ptrace_end). It stays stopped for the tracer, as the table sees it, until it ends.
+void kernel_ptable_ptrace_wake(KernelProcessTable *table, int32_t tid);
 // The tracing of the thread whose work word (KernelPidRecord.work) is `work`; NULL for a word that
 // is not one of the table's.
 KernelPtraceRecord *kernel_ptable_trace_of(KernelProcessTable *table, const _Atomic uint32_t *work);
@@ -556,8 +559,9 @@ int64_t kernel_ptable_remote_call(KernelProcessTable *table, struct KernelTask *
 int kernel_ptable_space(KernelProcessTable *table, int32_t pid, uint64_t *identity, uint32_t *space);
 // Whether some request waits for an answerer. Takes no lock.
 int kernel_ptable_remote_waiting(KernelProcessTable *table);
-// For the answerer of `kind`: the relay of host process `host` (KERNEL_REMOTE_MEMORY), or stopped
-// thread `tid` (KERNEL_REMOTE_THREAD). Takes the first request posted for it: 1 with a copy of it
+// For the answerer of `kind`: the relay of host process `host` (KERNEL_REMOTE_MEMORY; with `tid`,
+// for process `tid` alone, where the host process runs several in memories of their own), or
+// stopped thread `tid` (KERNEL_REMOTE_THREAD). Takes the first request posted for it: 1 with a copy of it
 // in *out, its slot in *slot, and its input (out->size bytes at most `capacity`) copied to `input`;
 // 0 when none waits.
 int kernel_ptable_remote_take(KernelProcessTable *table, unsigned kind, int64_t host, int32_t tid,

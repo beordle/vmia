@@ -829,7 +829,7 @@ static void release_vfork_child(WorkerVfork *child) {
             *link = child->next_running;
             break;
         }
-    if (kernel_vfork_release(&child->child)) free(child); // else a signalfd still names it
+    if (kernel_vfork_release(&child->child)) free(child);
 }
 
 static int64_t start_vfork(KernelTask *task, const KernelCloneArgs *request) {
@@ -967,7 +967,7 @@ static void become_child_process(KernelTask *task, int32_t pid) {
         // The thread that runs it is on its process's list (kernel_vfork_start), not this one's.
         forget_threads(self, &other->child.process.tasks, NULL);
         guest_fd_table_after_fork(&other->child.files);
-        if (kernel_vfork_abandon(&other->child)) free(other); // else a signalfd still names it
+        if (kernel_vfork_abandon(&other->child)) free(other);
     }
     task_thread(task)->guest.tid = (uint32_t)gettid();
     self->live_threads = 1;
@@ -1133,8 +1133,7 @@ static void process_release(void *context, KernelInprocessChild *child) {
     if (self->engine) worker.engine->close(self->engine);
     linux_memory_destroy(&self->space);
     linux_program_release(&self->current_program);
-    // A signalfd another process inherited may still name the process (core/task/signalfd.h).
-    if (!self->process.signalfds) free(self);
+    free(self); // no signalfd names it now (kernel_signalfd_process_end)
 }
 
 static const KernelInprocessOps inprocess_ops = {
@@ -1738,8 +1737,12 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
         snprintf(message, capacity, "unplug the camera before taking a snapshot");
         return -LINUX_EBUSY;
     }
-    if (worker.multi && kernel_process_set_count(&worker.inprocess_storage.set) > 1) {
-        snprintf(message, capacity, "the instance has another process in its host process");
+    // As core's check of the process table says it (core/snapshot/snapshot.c), before the other
+    // processes of this host process are stopped with it.
+    int32_t other = worker.multi ? kernel_process_set_other(&worker.inprocess_storage.set, &self->process) : 0;
+    if (other) {
+        snprintf(message, capacity, "the instance has another process (pid %d): a snapshot holds one process, alone",
+                 (int)other);
         return -LINUX_EBUSY;
     }
     MmSpace space = linux_memory_view(&self->space);
