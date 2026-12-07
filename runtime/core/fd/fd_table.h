@@ -38,6 +38,21 @@ typedef enum {
     KERNEL_LOCK_NAMESPACE_UNIX,  // the socket inode and description both follow the Unix endpoint
 } KernelLockNamespace;
 
+typedef enum {
+    KERNEL_LOCK_POSIX, // fcntl F_SETLK: owned by a process
+    KERNEL_LOCK_OFD,   // fcntl F_OFD_SETLK: owned by an open file description
+    KERNEL_LOCK_FLOCK, // flock(2): owned by an open file description, apart from fcntl's locks
+} KernelLockKind;
+
+// An advisory lock held, as a snapshot saves it (core/fd/sys_file.h, kernel_files_locks_held):
+// its kind (KernelLockKind), whether it is a write lock, and its inclusive byte range, `end`
+// INT64_MAX for "to the end of the file".
+typedef struct {
+    uint8_t kind;
+    uint8_t write;
+    int64_t start, end;
+} KernelHeldLock;
+
 enum {
     GUEST_ASYNC_OWNER = 1,
     GUEST_ASYNC_SIGNAL = 2,
@@ -193,6 +208,10 @@ typedef struct KernelFileOps {
     // lock itself (core/fd/file_lock.h), as it does for files without these slots.
     int (*flock)(void *obj, int operation);
     int (*lock)(void *obj, int command, void *flock);
+    // The locks of `flock` and `lock` the host holds for this open file: its own flock and OFD
+    // locks, and the process's POSIX locks taken through it. Fills up to `capacity` of `held` and
+    // returns how many there are, which may be more; -LINUX_ENOSYS when the host cannot tell.
+    int (*held_locks)(void *obj, KernelHeldLock *held, size_t capacity);
     // Instance identity for core-managed advisory locks. A NULL id asks only whether this
     // file uses the instance table, without promoting its open description.
     int (*lock_description)(void *obj, KernelObjectId *id);
