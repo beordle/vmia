@@ -48,14 +48,14 @@ guest 内 perf 事件的实现见 `runtime/refactor/perf-events.md`。
 
 ### 快照功能基线
 
-Windows x64 的 CrossOver 路径使用两进程四线程的 `session_process_tree.c`。它先验证发布失败后的原会话可再次保存，再等待源启动器因 `snapshot-exit` 退出。恢复时由宿主创建 `/release` 触发管道和 futex 验证，夹具也检查仅子进程持有的无名共享映射。第二次恢复前把子进程独占的文件换成内容相同的新文件，要求父进程准备完成后，子进程因文件身份变化返回 125。测试确认整个会话未收到放行信号，也未产生 guest 输出或 syscall trace。
+Windows x64 的 CrossOver 路径使用两进程四线程的 `session_process_tree.c`。它先验证发布失败后的原会话可再次保存，再等待源启动器因 `vmia snapshot --exit` 退出。恢复时由宿主创建 `/release` 触发管道和 futex 验证，夹具也检查仅子进程持有的无名共享映射。第二次恢复前把子进程独占的文件换成内容相同的新文件，要求父进程准备完成后，子进程因文件身份变化返回 125。测试确认整个会话未收到放行信号，也未产生 guest 输出或 syscall trace。
 
 ```sh
 "$zig" cc -target x86_64-linux-musl -O2 -fPIE -pie -static -pthread \
   tests/legacy/elf-runtime/fixtures/session_process_tree.c -o work/windows-session-elf
 sh runtime/tools/build_windows.sh work/windows --zig "$zig" --engine-test
 python3 tests/elf-runtime/baseline_probe.py session-snapshots --platform windows-crossover \
-  --worker work/windows/elfrun-engine-test.exe --fixture work/windows-session-elf \
+  --worker work/windows/vmia-engine-test.exe --fixture work/windows-session-elf \
   --crossover-wine "$crossover_wine" --crossover-bottle "$crossover_bottle" --out work/platform-results
 ```
 

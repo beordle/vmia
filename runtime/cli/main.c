@@ -83,14 +83,21 @@ int main(int argc, char **argv) {
     }
     case VMIA_STOP:
         return request_each(state_dir, &command.names, "stop", NULL);
-    case VMIA_DEVICE:
-        // What follows is the instance's name and the command, as the instance takes it.
-        if (command.rest.count == 2) {
-            RunStrings one = {command.rest.items, 1};
-            return request_each(state_dir, &one, command.rest.items[1], NULL);
+    case VMIA_DEVICE: {
+        // `list`: the host's devices. Otherwise an instance's name and the command, as the
+        // instance takes it: its words with one space between them.
+        if (command.rest.count == 1 && !strcmp(command.rest.items[0], "list")) return instance_list_devices();
+        char line[CONTROL_LINE_BYTES] = "";
+        size_t used = 0;
+        for (size_t i = 1; i < command.rest.count && used < sizeof(line); ++i)
+            used += (size_t)snprintf(line + used, sizeof(line) - used, "%s%s", i > 1 ? " " : "", command.rest.items[i]);
+        if (command.rest.count < 2 || used >= sizeof(line)) {
+            fputs("vmia: device needs `list`, or an instance's name and a command, such as camera-attach\n", stderr);
+            return EXIT_USAGE;
         }
-        fputs("vmia: device needs an instance's name and a command, such as camera-attach\n", stderr);
-        return EXIT_USAGE;
+        RunStrings one = {command.rest.items, 1};
+        return request_each(state_dir, &one, line, NULL);
+    }
     default:
         // The command line is right; this host cannot carry it out.
         fprintf(stderr, "vmia: %s is not available on this host yet\n", argv[1]);

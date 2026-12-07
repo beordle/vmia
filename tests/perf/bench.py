@@ -178,7 +178,7 @@ def build(out, zig, cc, rootfs, wine):
     if wine:
         subprocess.run(['sh', str(REPOSITORY / 'runtime/tools/build_windows.sh'), str(out / 'win'),
                         '--zig', zig, '--engine-test'], check=True, stdout=subprocess.DEVNULL)
-        built['wine_worker'] = out / 'win/elfrun-engine-test.exe'
+        built['wine_worker'] = out / 'win/vmia-engine-test.exe'
     return built
 
 

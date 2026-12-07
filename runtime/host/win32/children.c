@@ -13,7 +13,7 @@ static struct {
 } children;
 
 static void changed_name(int64_t host, wchar_t name[WINDOWS_OBJECT_NAME_CHARS]) {
-    windows_object_name(name, L"elfrun-children-%lld", (long long)host);
+    windows_object_name(name, L"vmia-children-%lld", (long long)host);
 }
 
 // ---- The table's host part (KernelProcessTableHost) ---------------------------------------------

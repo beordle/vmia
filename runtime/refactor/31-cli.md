@@ -169,7 +169,7 @@ $VMIA_HOME/
 
 1. **`RunSpec` 和解析器**（`cli/`，与宿主无关的部分），带单元测试：每个选项、每种错误。调试开关的注册表。此时还没有调用者。**已完成。**
 2. **Linux。** `worker/linux_x86_64.c` 的 `main` 和它读的全部环境变量换成 `RunSpec`；产物改名 `vmia`；`tools/build_linux.sh`、`check_build.sh`、`tests/linux`、`tests/perf`、`tests/apps`、`tests/external`、`tests/net`、`tests/migrate`、CI 一起改。控制通道搬进 core，由 broker 应答，替换 FIFO。`vmia exec`。在本机完整验证。分两次提交，见下面的"进度"。
-3. **Windows。** `host/win32/launcher.c` 的解析换成 `cli/` 的；`--control` 变成 `--name`；控制通道用 core 的；产物改名 `vmia.exe`。wine 下验证（检查 S、N、M）。
+3. **Windows。** `host/win32/launcher.c` 的解析换成 `cli/` 的；`--control` 变成 `--name`；控制通道用 core 的；产物改名 `vmia.exe`。wine 下验证（检查 S、N、M）。**已完成**，见下面的"进度"。
 4. **macOS。** `host/darwin/launcher.c` 并入 `cli/`，删除 `runtime_locate.c`；`cli/instances.c` 的实例目录成为三个宿主共用的那一份。**在这台机器上只能编译**（检查 B、G），需要在 Mac 上运行 `tests/elf-runtime` 和 `tests/gui`。
 5. **从 `legacy/` 迁能力**：`shell` 的默认环境和持久层、`compile`、S3 的 `SnapshotSource`、macOS 应用的打包。每迁完一项删掉 `legacy/` 里对应的部分，最后删掉 `legacy/` 和 `tests/legacy/`。
 6. **`compile --snapshot`。**
@@ -191,11 +191,23 @@ $VMIA_HOME/
 - 快照仍由第一个进程自己拍，所以仍只对单进程实例成立。多进程快照是 broker 经成员通道让各 worker 冻结并交出状态（[13-broker.md](13-broker.md) 第 11 节），端点已经在 broker，客户端和协议不用再变。
 - `vmia exec`、`vmia rm`、`-d`。`exec` 需要"从实例之外在实例里起一个进程"这条今天没有的路径：Linux 的 worker 状态（挂载表、引擎）靠 fork 继承，新成员得由第一个进程（或 zygote）代为 fork，标准流经控制通道用 `SCM_RIGHTS` 传进去。
 - `core/trace.c` 还有一处 `getenv("ELFRUN_TRACE")` 的惰性回退，macOS worker 在用，第 4 步删除；`check_layout.sh` 的"`runtime/` 里不得出现 `getenv`"规则等三个宿主都迁完再加。
-- Windows 和 macOS 的 worker 经 `worker/unmigrated_debug.h` 把 `ELFRUN_SHADOW_BANKS`、`_FAULTS`、`_CHECKED` 三个环境变量转成调试开关，因为引擎已经只认开关；第 3、4 步各自删掉这座桥。这部分**只编译过**（检查 C、D 通过；B、G 因既有的 SDK 桩问题本来就不过）。
-- 其余设计文档里凡是写 Linux worker 的 `ELFRUN_*` 变量的地方，按第 3 节的表读；各篇在下次改到它们时更新。
+- macOS 的 worker 经 `worker/unmigrated_debug.h` 把 `ELFRUN_SHADOW_BANKS`、`_FAULTS`、`_CHECKED` 三个环境变量转成调试开关，因为引擎已经只认开关；第 4 步删掉这座桥。这部分**只编译过**。
+- 其余设计文档里凡是写 Linux、Windows worker 的 `ELFRUN_*` 变量和旧选项的地方，按第 3 节的表读；各篇在下次改到它们时更新。
+
+**第 3 步（Windows）已完成，与设计不同或设计没有写到的地方：**
+
+- 产物是 `vmia.exe`、`vmia-arm64.exe`、`vmia-engine-test.exe`。`wmain` 把命令行和 `VMIA_HOME` 转成 UTF-8 后进入 `cli/main.c` 的同一个 `main`；`host/win32/launcher.c` 实现 `core/instance/launch.h`。启动器只读 `VMIA_HOME` 一个变量，worker 的 Windows 环境是空的。内部角色是 `--worker`、`--fork`、`--probe`、`--check-isolation FILE`，不在帮助里。
+- **程序永远是 guest 路径。** 旧命令行的"宿主 ELF 加 `--interp`、`--exec`、`--argv0` 逐个批准"没有了：worker 用 `kernel_exec_open` 在 guest 的文件系统里打开程序和解释器，`execve` 同理。要运行宿主上的一个 ELF，把它所在的目录用 `-v` 挂进去。
+- **根。** `--root DIR[:ro|immutable]` 是宿主目录；`--root FILE` 是 rootfs 包（`tools/pack_rootfs.py`），改动默认留在内存里，`:ro` 只用包本身，`--upper DIR` 把改动留在宿主目录。镜像名 `scratch` 是空的内存根；其他镜像名报"this vmia carries no images yet"（125），内嵌镜像等第 5 步。目录根上的 `--upper` 在 Windows 上还没有。`-v HOST:GUEST[:ro|immutable]` 至多八个。恢复快照时根用同一个选项给出（`vmia restore --root PACK FILE`）。
+- **名字。** `--name NAME` 是命名管道 `\\.\pipe\vmia-<状态目录全路径的散列>-NAME`（只有本用户能连）加记录文件 `STATE_DIR\run\NAME`（内容是启动器的 pid，启动器持有，关闭即删除）。`ps` 列记录并探测管道。
+- **应答者是第一个 worker，不是 broker**，与第 5 节不同：管道的服务端由启动器创建后交给第一个 worker，它在自己的一个线程上应答全部命令，包括 `stop`（冲刷管道后以 137 结束，job 随之结束整个实例）。所以 guest 的第一个进程卡死在内核里时 `stop` 不保证有应答；把端点移到启动器（它已经是 broker）和 Linux 的多进程快照是同一件事，一起做。整会话快照（多进程）在 Windows 上保留原有实现，经同一条通道。
+- **`vmia device`**（第 8 节第 2 项就此确定）：`vmia device list` 列宿主的设备（Windows 上是音频端点；Linux 上还没有可列的），`vmia device NAME WORDS...` 把词用空格连成一条命令经控制通道交给实例：`camera-attach|detach`、`audio-attach|detach`、`audio-select output|input ID`。命令的含义归实例里拥有那个设备的层，命令行不认识它们。
+- 调试开关：引擎的 `shadow-banks`、`shadow-faults`、`shadow-unchecked`，`host/win32/memory.c` 的 `no-placeholders`，worker 的 `shadow-stats`、`shadow-trace`、`shadow-no-share`。fork 出来的进程经 `ForkProcess` 继承，不重新解析。
+- 在 Windows 上报错的：`-d`、`-p`、`--gui`、`--root` 的 `cache=` 模式、不是本机架构的 `--platform`；`shell`、`exec`、`rm` 与 Linux 相同，还没有。
+- **验证情况。** wine 下运行过：检查 S（`wine_smoke.sh`）、N、M、R，以及手工的 `--name`/`ps`/`snapshot`/`stop`/`restore`/`device list`。**只编译过**：ARM64 的 `vmia-arm64.exe`。**没有运行过**：真 Windows 上的任何东西（AppContainer 路径 wine 不走）、`tests/elf-runtime` 里走 Windows 启动器的脚本（`suite.py`、`baseline_probe.py`、`serial_probe.py`、`usb_camera.py`、`windows_audio_hotplug.py`、`windows_session_checkpoint.py`，需要 Windows 或 CrossOver，只改了命令行并通过 `py_compile`）。
 
 ## 8. 没有定的
 
 1. **默认环境的代理。** `VMIA_PROXY` 删除后，双击启动的桌面应用没有地方写 `--egress`。需要 `$VMIA_HOME/config` 之类的持久设置，还是由应用的界面在启动时给出？倾向后者，配置文件等到真的需要时再加。
-2. **`vmia device`** 的子命令形状（今天是 `audio devices`、`control NAME audio-select …`、`serial-list`、`instance-camera`），等第 3、4 步碰到时再定，本文只确定它们经控制通道。
+2. **`vmia device`** 的形状在第 3 步定了（见"进度"）：`device list` 和 `device NAME WORDS...`。macOS 的 `serial-list`、`instance-camera` 在第 4 步并进来。
 3. **Linux 上的 AArch64 worker** 基线里只有一个用例通过，没有构建脚本。命令行为它留了 `--platform`，本文不涉及它的实现。

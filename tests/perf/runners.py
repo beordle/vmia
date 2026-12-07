@@ -183,7 +183,7 @@ class VmiaWine(Runner):
         return None
 
     def roots(self):
-        # The worker takes a rootfs pack, not a directory: the run's root is mounted at /bench.
+        # The guest's root is empty (the image scratch), and the run's /bench is mounted in it.
         return ('bench',)
 
     @staticmethod
@@ -192,14 +192,15 @@ class VmiaWine(Runner):
 
     def launch(self, argv, root, cwd, env=None, debug=()):
         base = self.root_dirs['bench']
-        program = self.windows_path(guest_to_host(argv[0], base))
-        command = [self.wine, self.windows_path(self.worker), 'run', f'--cpu={self.config["cpu"]}', '--env-clear',
-                   '--mount', f'/bench={self.windows_path(Path(base) / "bench")}']
+        command = [self.wine, self.windows_path(self.worker), 'run', '--cpu', self.config['cpu'],
+                   '-v', f'{self.windows_path(Path(base) / "bench")}:/bench']
         for name, value in {**ENVIRONMENT, **(env or {})}.items():
-            command += ['--env', f'{name}={value}']
+            command += ['-e', f'{name}={value}']
+        for setting in debug:
+            command += ['--debug', setting]
         environment = {'PATH': ENVIRONMENT['PATH'], 'HOME': ENVIRONMENT['HOME'], 'WINEPREFIX': self.prefix,
                        'WINEDEBUG': '-all'}
-        return Launch([*command, program, *argv[1:]], environment, guest_to_host(cwd, base))
+        return Launch([*command, 'scratch', *argv], environment, guest_to_host(cwd, base))
 
     def versions(self):
         try:

@@ -99,10 +99,10 @@ jobs:
               fi
               ;;
             windows-x64)
-              probe --platform "$LANE" --worker "$binaries/windows-x64/elfrun.exe"
+              probe --platform "$LANE" --worker "$binaries/windows-x64/vmia.exe"
               ;;
             windows-arm64)
-              probe --platform "$LANE" --worker "$binaries/windows-arm64/elfrun-arm64.exe"
+              probe --platform "$LANE" --worker "$binaries/windows-arm64/vmia-arm64.exe"
               ;;
           esac
       - name: Run FD table and socket regressions
@@ -152,7 +152,7 @@ jobs:
             serial+=(--crossover-serial-prefix "$VMIA_CROSSOVER_SERIAL_PREFIX")
           fi
           python tests/elf-runtime/baseline_probe.py run --platform windows-crossover \
-            --worker "$binaries/windows-x64/elfrun-engine-test.exe" \
+            --worker "$binaries/windows-x64/vmia-engine-test.exe" \
             --crossover-wine '/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wine' \
             --crossover-bottle "$VMIA_CROSSOVER_BOTTLE" --fixtures "$binaries/fixtures" \
             --go-fixtures "$binaries/go-fixtures" --out "$RUNNER_TEMP/platform-results" "${serial[@]}"

@@ -129,7 +129,7 @@ static void report_open(bool input, const char *id, UINT index) {
     if (!audio.stats) return;
     char device[16] = "mapper";
     if (index != WAVE_MAPPER) snprintf(device, sizeof(device), "%u", index);
-    fprintf(stderr, "elfrun audio: opened direction=%s id=%s index=%s played_bytes=%llu captured_bytes=%llu\n",
+    fprintf(stderr, "vmia audio: opened direction=%s id=%s index=%s played_bytes=%llu captured_bytes=%llu\n",
             input ? "input" : "output", id, device,
             (unsigned long long)audio.played, (unsigned long long)audio.captured);
 }
@@ -321,7 +321,7 @@ static void apply_route(AudioRoute requested, ULONGLONG now) {
         audio.input_retry = audio.output_retry = 0;
     }
     if (audio.stats)
-        fprintf(stderr, "elfrun audio: route=%s played_bytes=%llu captured_bytes=%llu "
+        fprintf(stderr, "vmia audio: route=%s played_bytes=%llu captured_bytes=%llu "
                         "discarded_bytes=%llu silence_bytes=%llu\n",
                 requested == AUDIO_DETACHED ? "detached" : "attached",
                 (unsigned long long)audio.played, (unsigned long long)audio.captured,
@@ -439,7 +439,7 @@ void windows_audio_stop(void) {
     CloseHandle(audio.thread);
     CloseHandle(audio.stop);
     if (audio.stats)
-        fprintf(stderr, "elfrun audio: played_bytes=%llu captured_bytes=%llu\n",
+        fprintf(stderr, "vmia audio: played_bytes=%llu captured_bytes=%llu\n",
                 (unsigned long long)audio.played, (unsigned long long)audio.captured);
     kernel_tmpfs_process_exit(&audio.tmp);
     audio.thread = NULL;

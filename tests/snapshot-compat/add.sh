@@ -16,7 +16,7 @@
 #                           (default: the writer); for an old Windows build that cannot restore its
 #                           own snapshot (one with cwd /, before the fix in host/win32/dir_fs.c)
 #   --linux WORKER          that build's Linux vmia (default: build this tree's)
-#   --windows WORKER        that build's elfrun-engine-test.exe (default: build this tree's)
+#   --windows WORKER        that build's vmia-engine-test.exe (default: build this tree's)
 #   --commit SHA            the commit those workers were built from (default: this tree's HEAD,
 #                           which must then have no changes to runtime/)
 #   --expect-user "UID GID" what the restored counter's "user" line must say (default: what the
@@ -76,7 +76,7 @@ fi
 if [ -z "$windows_worker" ] && { [ "$writer" = windows ] || case " $restorers " in *" windows "*) true ;; *) false ;; esac; }; then
     sh "$runtime/tools/build_windows.sh" "$work/windows" --zig "$zig" --engine-test >"$work/build-windows.log" 2>&1 ||
         { tail -n 20 "$work/build-windows.log" >&2; exit 1; }
-    windows_worker=$work/windows/elfrun-engine-test.exe
+    windows_worker=$work/windows/vmia-engine-test.exe
 fi
 wine=$(command -v "${WINE:-wine}" || true)
 prefix=${WINEPREFIX:-$work/wineprefix}
@@ -129,14 +129,17 @@ if [ "$writer" = linux ]; then
     wait_line "$work/run.out" "$ready" &&
         timeout 30 "$linux_worker" snapshot --exit "compat-$$" "$snap" >>"$work/run.err" 2>&1 </dev/null || :
 else
-    set -- run --cpu=$cpu --control "vmia-compat-$$" --mount '/=Z:\'
+    # The root is the host's own, which wine's Z:\ is: the program is the same path in the guest.
+    wine_home=$(windows_path "$work/home-windows")
+    set -- run --name "compat-$$" --cpu "$cpu" --root 'Z:\'
     [ -z "$egress" ] || set -- "$@" --egress "$egress"
     [ -z "$dns" ] || set -- "$@" --dns "$dns"
-    on_wine "$@" "$(windows_path "$program")" "$mode" "$argument" >"$work/run.out" 2>"$work/run.err" </dev/null &
+    on_wine "$@" "$program" "$mode" "$argument" >"$work/run.out" 2>"$work/run.err" </dev/null &
     guest=$!
     wait_line "$work/run.out" "$ready" &&
-        timeout 60 env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all "$wine" "$windows_worker" \
-            control "vmia-compat-$$" snapshot-exit "$(windows_path "$snap")" >>"$work/run.err" 2>&1 </dev/null || :
+        timeout 60 env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
+            VMIA_HOME="$wine_home" "$wine" "$windows_worker" snapshot --exit "compat-$$" "$(windows_path "$snap")" \
+            >>"$work/run.err" 2>&1 </dev/null || :
 fi
 status=0
 wait "$guest" || status=$?

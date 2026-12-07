@@ -1595,6 +1595,11 @@ const DebugOptionInfo *const instance_debug_options[] = {
     host_file_debug_options,  linux_worker_debug_options, NULL,
 };
 
+int instance_list_devices(void) {
+    fputs("vmia: this host has no devices to choose from\n", stderr);
+    return INSTANCE_FAILED;
+}
+
 const char *instance_default_state_dir(char *buffer, size_t size) {
     const char *home = getenv("HOME");
     return home && *home == '/' && snprintf(buffer, size, "%s/.vmia", home) < (int)size ? buffer : NULL;
