@@ -61,7 +61,7 @@ typedef struct {
 static Counts counts(void) {
     char line[1024];
     lock();
-    aarch64_shadow_format_stats(line, sizeof(line));
+    aarch64_shadow_format_stats(engine, line, sizeof(line));
     unlock();
     return (Counts){engine_stat(line, " rwx_write_faults="), engine_stat(line, " watch_protections="),
                     engine_stat(line, "pages="), engine_stat(line, " watch_trusts="),
@@ -174,7 +174,7 @@ int main(void) {
     CHECK_EQ(counts().trusts, 1);
 
     char line[1024];
-    aarch64_shadow_format_stats(line, sizeof(line));
+    aarch64_shadow_format_stats(engine, line, sizeof(line));
     printf("%s\n", line);
     return check_result();
 }

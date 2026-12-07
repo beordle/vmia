@@ -161,7 +161,7 @@ int main(void) {
     while (atomic_load(&running)) {
         usleep(DROP_US);
         lock();
-        aarch64_shadow_invalidate(region_a, A_BYTES);
+        aarch64_shadow_invalidate(engine, region_a, A_BYTES);
         unlock();
         ++drops;
     }
@@ -170,7 +170,7 @@ int main(void) {
 
     char line[1024];
     lock();
-    aarch64_shadow_format_stats(line, sizeof(line));
+    aarch64_shadow_format_stats(engine, line, sizeof(line));
     unlock();
     printf("drops of region A: %u\n%s\n", drops, line);
     CHECK(engine_stat(line, "pages=") > A_UNITS);

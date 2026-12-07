@@ -110,6 +110,9 @@ typedef struct AArch64ThreadState {
     _Atomic(int) shadow_reentry;
     struct AArch64ThreadState *shadow_next;
     struct AArch64ThreadState **shadow_link;
+    // The engine of the guest address space the thread runs in (engine/shadow/aarch64.h,
+    // aarch64_shadow_thread_attach).
+    struct AArch64ShadowSpace *engine;
     // Protected by the engine lock: the code spaces the thread translates into
     // (engine/shadow/code_space.h), in a bank for code the guest cannot change ([0]) and in one for
     // code it can ([1]). A new thread's are zero (no space).
@@ -146,9 +149,9 @@ _Static_assert(FN_COUNTS + 8 * FN_COUNT_SLOTS < 32768, "the counts are in reach 
 
 // The counting build (AARCH64_SHADOW_COUNTERS=1, as X86_SHADOW_COUNTERS: tests/perf/README.md):
 // translated code counts, in its thread's AArch64ThreadState.counts, how each return and each other
-// indirect branch found its target; the engine adds them to aarch64_shadow_stats. Misses, the
-// engine's own lookups, are counted in every build (AArch64ShadowStats.indirect_misses). The
-// translated code of a counting build is slower: it measures nothing but these.
+// indirect branch found its target; the engine adds them to its statistics (aarch64_shadow_stats).
+// Misses, the engine's own lookups, are counted in every build (AArch64ShadowStats.indirect_misses).
+// The translated code of a counting build is slower: it measures nothing but these.
 #ifndef AARCH64_SHADOW_COUNTERS
 #define AARCH64_SHADOW_COUNTERS 0
 #endif
