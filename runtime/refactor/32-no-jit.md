@@ -46,7 +46,7 @@
 | 快照跨引擎、跨宿主恢复 | `core/snapshot/`，翻译从不进快照 | 数组也从不进快照；线程状态经同一个 `save_context` 成为 `GuestContext` |
 | guest 看到的 CPU 基线 | `abi/cpu_model.h`、`arch/aarch64/insn_isa.c` | 解码时查同一张表；基线之外的指令解码成 SIGILL 的 gadget |
 | 进程内 fork 和 exec | `core/task/inprocess.c`，`aarch64_shadow_thread_fork`、`_close`、`_rebind` | 数组按区域共享，属于实例；引擎空间的回调不变 |
-| 实例共享的翻译 | 27、30 号文档，`X86ShareArea` | 同一个存储、同一个键（第 4.3 节） |
+| 实例共享的翻译 | 27、30 号文档，`ShadowShareArea`（`engine/shadow/share.h`） | 同一个存储、同一个键（第 4.3 节） |
 
 ## 2. 调研
 
@@ -207,9 +207,9 @@ guest PC ──查找（一条路径）──┬─ 存储里有翻译（AOT 签
 **aarch64 一侧缺什么**（今天只有 x86-64 有共享存储）：
 
 1. `AArch64TranslateRequest.ahead_of_time` 已经有：不写内联目标点；离开本页的直接跳转走查找的桩，并报告出口（`AArch64DirectExit`），由布局的人用 `aarch64_link_direct_exit` 链接。**缺**：只在同一区域内链接（27 号文档第 9 节第 1 条）在 aarch64 上的执行者：AOT 构建工具。
-2. **位置无关**：窗口模式下 aarch64 的翻译只含 guest 地址（`mov` 的立即数）、到银行头的 `B`（相对）和 `ADR`（相对），宿主地址只在非窗口的低 4 GiB 重定向里出现（`redirect_low_window` 的 `gaddr + fixed_bias`）。iOS 一定用窗口，所以 AOT 的翻译是位置无关的，条件是：银行头相对代码的距离在构建时固定（AOT 集合自带一个签名的银行头），以及代码的 8 字节对齐（`shadow_emit.c` 按 `shadow_base & 7` 补 NOP）与运行时一致。要加一个测试，与 `test_position_independent`（x86-64）同样：同一页翻译到两个相距很远的位置，只有银行头的距离相同，代码逐字节相同。
+2. **位置无关**：窗口模式下 aarch64 的翻译只含 guest 地址（`mov` 的立即数）、到银行头的 `B`（相对）和 `ADR`（相对），宿主地址只在非窗口的低 4 GiB 重定向里出现（`redirect_low_window` 的 `gaddr + fixed_bias`）。iOS 一定用窗口，所以 AOT 的翻译是位置无关的，条件是：银行头相对代码的距离在构建时固定（AOT 集合自带一个签名的银行头），以及代码的 8 字节对齐（`shadow_emit.c` 按 `shadow_base & 7` 补 NOP）与运行时一致。已有测试（`tests/arch/aarch64/test_position_independent.c`，27 号文档第 15 节）：随机单元在三个相距很远的 bank 的同一偏移翻译，所有窗口模式和 `ahead_of_time` 都逐字节相同。
 3. **页记录**：内联查找读的是 `AArch64ShadowPage`（偏移表、代次），它是数据，AOT 集合把每页的紧凑偏移表作为数据一起发布，采用时建页记录指向签名代码。
-4. **共享存储本身**：`engine/shadow/aarch64.c` 今天按页在进程内复用（摘要比对），没有实例索引。把 x86-64 的 `X86ShareArea` 的索引、区域和资格提成与架构无关的一层（`engine/shadow/share.{h,c}`），两边都用。这一步对 macOS 也有好处（今天 aarch64 没有跨进程共享）。
+4. **共享存储本身**：已做（M4 的前两项）。x86-64 的索引、区域和资格提成了与架构无关的一层（`engine/shadow/share.{h,c}`、`share_records.c`、`share_cache.{h,c}`，27 号文档第 14 节），aarch64 引擎经它加入实例共享（第 15 节）。查找经 `shadow_share_adopt`、`shadow_share_locate`，结果带"代码在本引擎的哪里"和 `fixed`（只读来源），只读的 AOT 来源接在这两个函数里，调用者不变。
 
 **一个包更新改了文件**：新文件是可写层上的新文件（或同一路径换了内容），身份变了（ctime、ino，或镜像的内容摘要），旧的 AOT 项对不上，永远不会被采用；新文件走 JIT 或线程化层。不需要扫描、不需要哈希文件内容。同一个文件被就地写（`write(2)`）时，已映射的区域被"污染"，退出共享（27 号文档第 5 节），与今天相同。
 
@@ -391,7 +391,7 @@ AOT 构建的步骤：在 Mac 或 Linux 上，用与 app 同一个构建的 work
 | **M1：可移植的线程化层，Linux 上** | `arch/aarch64/` 拆出解码前端（只搬不改，`test_digest` 不变）；线程化后端和**通用** gadget（C、尾调用，寄存器在线程状态里，即原型的 `threaded`），C 语义覆盖翻译器支持的全部基本指令和 AdvSIMD；`engine/shadow/aarch64.c` 在 `allocate_code` 为空时用它；`--debug engine=threaded` | `tests/arch/run.sh aarch64` 的全部 `guest_*.c` 和 `engine_*.c` 在 `engine=threaded` 下通过，qemu-aarch64 的 cortex-a57、neoverse-n1、max 三种 CPU；新的 `engine_threaded_diff.c`：与 `engine_window.c` 同样的程序和随机用例，翻译器对线程化层逐一比较寄存器、guest 内存、故障（信号、guest 地址、出错时的寄存器），四种窗口模式全部一致 |
 | **M2：契约** | 安全点（gadget 入口表、回跳检查）、精确故障（操作位置到 guest PC）、写监视和失效、纪元回收、快照的 `save_context`、进程内 fork 的回调 | `guest_safe_point.c`、`guest_window.c`、`engine_fork.c`、`engine_sync.c`、`engine_threads.c` 在 `engine=threaded` 下通过；快照：翻译器下拍、线程化层下恢复（和反过来），接着运行，结果相同；check K 下无泄漏 |
 | **M3：汇编 gadget 和寄存器约定** | gadget 库生成器（表驱动，访存正文由翻译器的发射函数产生）；x25 约定；实例 gadget 的两寄存器形式全部、三寄存器的 profile 前 15 种；独占经 CAS | 同 M1 的差分全部一致；`tests/perf` 的 `cpu.*` 在 Linux aarch64 机器（或 Mac 的 Linux 虚拟机）上，线程化层对翻译器的比例记进 `tests/perf/results/`，交错运行；目标：`cpu.*` 的中位数在 JIT 的 10 倍以内 |
-| **M4：一个存储** | `engine/shadow/share.{h,c}` 从 x86-64 提出；aarch64 加入实例共享（JIT 银行）；线程化数组作为同一存储的项；键含窗口变体和基线 | `tests/linux` 的共享测试的 aarch64 版本；同一实例第二次运行的块几乎全部采用（同 30 号文档第 0.1 节的量法） |
+| **M4：一个存储** | `engine/shadow/share.{h,c}` 从 x86-64 提出；aarch64 加入实例共享（JIT 银行）；线程化数组作为同一存储的项；键含窗口变体和基线 | `tests/linux` 的共享测试的 aarch64 版本；同一实例第二次运行的块几乎全部采用（同 30 号文档第 0.1 节的量法）。**状态**：前两项和键已做（27 号文档第 14、15 节）；验收用的是引擎级的 `tests/arch/aarch64/engine_share.c`（qemu-aarch64：两个引擎共享、fork 子引擎采用、改代码的进程退出而别的不受影响、同一地址的两个程序），第二个进程翻译 0 个单元。没有做的：线程化数组（M1 未做）、在真的 arm64 worker 里量"第二次运行几乎全部采用"（macOS 的接线只编译过，Windows ARM64 没接） |
 | **M5：AOT 来源** | aarch64 位置无关的测试；AOT 构建工具（profile → 翻译 → 区域内链接 → `.s`）；只读来源接进索引；线程化入口跳板 | Linux 上：AOT 集合作为只读可执行的文件映射，`--debug engine=threaded` 下基础镜像的程序从 AOT 采用、其余线程化，差分一致；`start.*` 的比例 |
 | **M6：macOS 上的不能 JIT 模式** | hardened runtime 不带 `allow-jit` 的构建，或 `--debug engine=threaded` | 回归套件在 Mac 上通过（需要 Mac，本环境只能编译） |
 | **M7：iOS** | app 外壳、imagefs 的基础镜像、AOT framework、TestFlight | 真机上的 `tests/perf` 子集和第 5.2 节的表 |

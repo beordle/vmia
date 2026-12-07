@@ -65,6 +65,9 @@ typedef struct AArch64ShadowPage {
     struct AArch64CodeBank *bank;
     struct AArch64ShadowPage *next_in_bank;
     struct AArch64ShadowPage *next_in_bucket;
+    // The instance's region of a unit of a shared bank (engine/shadow/share.h), 0 for the engine's
+    // own translation.
+    uint32_t share_region;
 } AArch64ShadowPage;
 
 _Static_assert(offsetof(AArch64ShadowPage, compact) == FN_PAGE_COMPACT, "FN_PAGE_COMPACT");
@@ -127,6 +130,9 @@ typedef struct AArch64ThreadState {
     // address as the host reported it, which the engine makes the guest's there.
     int fault_signal, fault_code;
     uint64_t fault_address;
+    // Protected by the engine lock: the code space of the instance's shared banks the thread
+    // translates shared units into (engine/shadow/aarch64.c, "Shared translations").
+    ShadowCodeSpace shared_space;
 } AArch64ThreadState;
 
 // The guest's stack pointer, a guest address (in a window, saved_sp is the host's), which whatever
