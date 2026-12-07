@@ -7,9 +7,13 @@
 // of the state directory and the instance's name, so that two state directories keep their
 // instances apart.
 //
-// The launcher takes the name (`vmia run --name NAME`) and hands the pipe's server end to the
-// instance's first worker, which answers one client at a time on a thread of its own: the worker
-// is what can stop the guest for a snapshot. The record is the launcher's, and goes with it.
+// The name and the endpoint are the launcher's, which is the instance's broker
+// (refactor/31-cli.md, section 5), as they are the broker's on Linux: it takes the name before
+// the instance has a process (`vmia run --name NAME`), answers each client on a thread of its
+// own, and ends the instance itself for `stop`, whatever the guest is doing. Every other command
+// needs the guest stopped or the instance's devices, which the instance's first worker has: the
+// launcher gives the worker its end of the client's connection (DuplicateHandle) and the command
+// line, down a pipe the worker was started with, and the worker answers the client.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -21,8 +25,9 @@
 
 // A name an instance holds.
 typedef struct {
-    HANDLE pipe;   // the pipe's server end, inheritable; INVALID_HANDLE_VALUE: the instance has no name
+    HANDLE pipe;   // the pipe's server end that waits for the next client; INVALID_HANDLE_VALUE: no name
     HANDLE record; // the record file, which Windows deletes when this closes
+    wchar_t path[1024]; // the pipe's name, for the server ends of further clients
 } WindowsControlName;
 
 // In the launcher: takes the name. Returns 0, or -1 with a line in `message`: another running
@@ -32,12 +37,20 @@ int windows_control_listen(const char *state_dir, const char *name, WindowsContr
 // Gives the name back.
 void windows_control_release(WindowsControlName *taken);
 
-// In the worker: answers the commands that come on `pipe` (kernel_control_serve), on a thread of
-// its own, which takes the pipe. 0, or -1 when the thread cannot start.
-int windows_control_start(HANDLE pipe, const ControlHost *host);
-// In the worker, before it ends because a command said so: waits until the client has read what
-// was answered, which is lost with the process otherwise.
-void windows_control_flush(HANDLE pipe);
+// In the launcher: the pipe commands are handed to the worker on. `take` is the worker's end,
+// which it inherits; `give` stays. 0, or -1.
+int windows_control_hand_pipe(HANDLE *take, HANDLE *give);
+// In the launcher, once the instance's first worker runs: answers the clients of `taken`, which
+// must stay. `stop` ends the instance; the rest goes to `worker`, a handle of that process, down
+// `give`. 0, or -1 when the thread cannot start.
+int windows_control_serve(WindowsControlName *taken, HANDLE worker, HANDLE give, void (*stop)(void));
+
+// In the worker: answers the commands the launcher hands it on `take`
+// (kernel_control_serve_command), on a thread of its own. 0, or -1 when the thread cannot start.
+int windows_control_start(HANDLE take, const ControlHost *host);
+// In the worker, on that thread, before the process ends because the command said so: waits until
+// the client has read what was answered, which is lost with the process otherwise.
+void windows_control_flush(void);
 
 // instance_list and instance_request (core/instance/launch.h).
 int windows_control_list(const char *state_dir, void (*each)(void *context, const InstanceListed *listed),

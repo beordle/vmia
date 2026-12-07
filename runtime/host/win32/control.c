@@ -54,9 +54,18 @@ static int make_directories(const char *state_dir) {
     return ok;
 }
 
+_Static_assert(sizeof(((WindowsControlName *)0)->path) == PATH_CHARS * sizeof(wchar_t), "the pipe's name fits");
+
+// A server end of the pipe: one client connects to each.
+static HANDLE server_end(const wchar_t *path, DWORD first) {
+    return CreateNamedPipeW(path, PIPE_ACCESS_DUPLEX | first,
+                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                            PIPE_UNLIMITED_INSTANCES, PIPE_BYTES, PIPE_BYTES, 0, NULL);
+}
+
 int windows_control_listen(const char *state_dir, const char *name, WindowsControlName *taken, char *message,
                            size_t capacity) {
-    *taken = (WindowsControlName){INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE};
+    *taken = (WindowsControlName){.pipe = INVALID_HANDLE_VALUE, .record = INVALID_HANDLE_VALUE};
     wchar_t pipe[PATH_CHARS], record[PATH_CHARS];
     if (!pipe_path(state_dir, name, pipe, PATH_CHARS) || !run_path(state_dir, name, record, PATH_CHARS)) {
         snprintf(message, capacity, "cannot use the name %s in %s", name, state_dir);
@@ -66,24 +75,29 @@ int windows_control_listen(const char *state_dir, const char *name, WindowsContr
         snprintf(message, capacity, "cannot make %s\\run (0x%lx)", state_dir, GetLastError());
         return -1;
     }
-    SECURITY_ATTRIBUTES inherit = {.nLength = sizeof(inherit), .bInheritHandle = TRUE};
-    taken->pipe = CreateNamedPipeW(pipe, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                                   PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1,
-                                   PIPE_BYTES, PIPE_BYTES, 0, &inherit);
-    if (taken->pipe == INVALID_HANDLE_VALUE) {
-        DWORD error = GetLastError();
-        if (error == ERROR_ACCESS_DENIED || error == ERROR_PIPE_BUSY)
-            snprintf(message, capacity, "another running instance is named %s", name);
-        else snprintf(message, capacity, "cannot make the control pipe of %s (0x%lx)", name, error);
-        return -1;
-    }
-    // What a dead launcher left is replaced: nothing holds it open.
+    // The record takes the name: the launcher that has it holds it open and lets no other write
+    // it. What a dead launcher left is replaced: nothing holds it open.
     taken->record = CreateFileW(record, GENERIC_WRITE | DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, NULL);
     char pid[32];
     DWORD written, length = (DWORD)snprintf(pid, sizeof(pid), "%lu\n", GetCurrentProcessId());
     if (taken->record == INVALID_HANDLE_VALUE || !WriteFile(taken->record, pid, length, &written, NULL)) {
-        snprintf(message, capacity, "cannot record the instance %s in %s\\run (0x%lx)", name, state_dir, GetLastError());
+        DWORD error = GetLastError();
+        if (taken->record == INVALID_HANDLE_VALUE && error == ERROR_SHARING_VIOLATION)
+            snprintf(message, capacity, "another running instance is named %s", name);
+        else snprintf(message, capacity, "cannot record the instance %s in %s\\run (0x%lx)", name, state_dir, error);
+        windows_control_release(taken);
+        return -1;
+    }
+    // The pipe is made anew as well: a server end of the name that is already there is not this
+    // instance's (one whose record was deleted under it, for one).
+    memcpy(taken->path, pipe, sizeof(pipe));
+    taken->pipe = server_end(pipe, FILE_FLAG_FIRST_PIPE_INSTANCE);
+    if (taken->pipe == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        if (error == ERROR_ACCESS_DENIED || error == ERROR_PIPE_BUSY)
+            snprintf(message, capacity, "another running instance is named %s", name);
+        else snprintf(message, capacity, "cannot make the control pipe of %s (0x%lx)", name, error);
         windows_control_release(taken);
         return -1;
     }
@@ -93,7 +107,7 @@ int windows_control_listen(const char *state_dir, const char *name, WindowsContr
 void windows_control_release(WindowsControlName *taken) {
     if (taken->pipe != INVALID_HANDLE_VALUE) CloseHandle(taken->pipe);
     if (taken->record != INVALID_HANDLE_VALUE) CloseHandle(taken->record);
-    *taken = (WindowsControlName){INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE};
+    *taken = (WindowsControlName){.pipe = INVALID_HANDLE_VALUE, .record = INVALID_HANDLE_VALUE};
 }
 
 // ---- The stream ------------------------------------------------------------------------------------
@@ -118,31 +132,130 @@ static int stream_read(void *stream, void *data, size_t size) {
     return 0;
 }
 
-// ---- The worker's side ----------------------------------------------------------------------------
+// ---- The launcher's side --------------------------------------------------------------------------
 
+// What the launcher hands the worker for one client: the worker's handle of the client's
+// connection, and the command line the launcher took off it.
 typedef struct {
-    HANDLE pipe;
-    const ControlHost *host;
-} Channel;
+    uint64_t connection;
+    char line[CONTROL_LINE_BYTES];
+} Handed;
 
-static DWORD WINAPI control_main(void *argument) {
-    Channel *channel = argument;
-    ControlStream stream = {stream_read, stream_write, &channel->pipe};
-    for (;;) {
-        if (!ConnectNamedPipe(channel->pipe, NULL) && GetLastError() != ERROR_PIPE_CONNECTED) {
-            Sleep(10); // a client that left before it was taken: wait for the next
-            continue;
+// Clients answered at once. One that connects and says nothing keeps its place and no more: the
+// next is answered on another thread, and `stop` among them.
+enum { CLIENTS_AT_ONCE = 8 };
+
+static struct {
+    WindowsControlName *name;
+    HANDLE worker, give;
+    void (*stop)(void);
+    HANDLE places;         // a semaphore: the clients that may still be taken
+    CRITICAL_SECTION hand; // one record goes down `give` at a time
+} server;
+
+int windows_control_hand_pipe(HANDLE *take, HANDLE *give) {
+    SECURITY_ATTRIBUTES inherit = {.nLength = sizeof(inherit), .bInheritHandle = TRUE};
+    if (!CreatePipe(take, give, &inherit, 2 * sizeof(Handed))) return -1;
+    SetHandleInformation(*give, HANDLE_FLAG_INHERIT, 0);
+    return 0;
+}
+
+// One client: its command line, then `stop` here or the connection to the worker.
+static DWORD WINAPI client_main(void *argument) {
+    HANDLE pipe = argument;
+    ControlStream stream = {stream_read, stream_write, &pipe};
+    Handed handed;
+    if (!kernel_control_read_command(&stream, handed.line)) {
+        if (kernel_control_is_stop(handed.line)) {
+            kernel_control_answer(&stream, 0, NULL);
+            FlushFileBuffers(pipe); // the client has its answer before the instance is gone
+            server.stop();
+        } else {
+            // The worker's handle is its own to close. If the worker is gone, so is the instance.
+            HANDLE theirs = NULL;
+            DWORD count = 0;
+            int given = DuplicateHandle(GetCurrentProcess(), pipe, server.worker, &theirs, 0, FALSE, DUPLICATE_SAME_ACCESS);
+            if (given) {
+                handed.connection = (uint64_t)(uintptr_t)theirs;
+                EnterCriticalSection(&server.hand);
+                given = WriteFile(server.give, &handed, sizeof(handed), &count, NULL) && count == sizeof(handed);
+                LeaveCriticalSection(&server.hand);
+            }
+            if (!given) {
+                kernel_control_answer(&stream, -LINUX_ESRCH, "the instance is ending");
+                FlushFileBuffers(pipe);
+            }
         }
-        kernel_control_serve(&stream, channel->host);
-        FlushFileBuffers(channel->pipe);
-        DisconnectNamedPipe(channel->pipe);
+    }
+    CloseHandle(pipe);
+    ReleaseSemaphore(server.places, 1, NULL);
+    return 0;
+}
+
+static DWORD WINAPI accept_main(void *argument) {
+    (void)argument;
+    for (;;) {
+        WaitForSingleObject(server.places, INFINITE);
+        HANDLE pipe = server.name->pipe;
+        // A client that connected before this is as good as one that connects now.
+        int connected = ConnectNamedPipe(pipe, NULL) || GetLastError() == ERROR_PIPE_CONNECTED;
+        // The next client's end exists before this one's can close, so the name never lapses.
+        HANDLE next;
+        while ((next = server_end(server.name->path, 0)) == INVALID_HANDLE_VALUE) Sleep(50);
+        server.name->pipe = next;
+        HANDLE thread = connected ? CreateThread(NULL, 256 * 1024, client_main, pipe, 0, NULL) : NULL;
+        if (thread) {
+            CloseHandle(thread);
+        } else {
+            CloseHandle(pipe);
+            ReleaseSemaphore(server.places, 1, NULL);
+        }
     }
 }
 
-int windows_control_start(HANDLE pipe, const ControlHost *host) {
+int windows_control_serve(WindowsControlName *taken, HANDLE worker, HANDLE give, void (*stop)(void)) {
+    server.name = taken;
+    server.worker = worker;
+    server.give = give;
+    server.stop = stop;
+    InitializeCriticalSection(&server.hand);
+    if (!(server.places = CreateSemaphoreW(NULL, CLIENTS_AT_ONCE, CLIENTS_AT_ONCE, NULL))) return -1;
+    HANDLE thread = CreateThread(NULL, 256 * 1024, accept_main, NULL, 0, NULL);
+    if (!thread) return -1;
+    CloseHandle(thread);
+    return 0;
+}
+
+// ---- The worker's side ----------------------------------------------------------------------------
+
+typedef struct {
+    HANDLE take;
+    const ControlHost *host;
+} Channel;
+
+// The client being answered.
+static HANDLE answering = INVALID_HANDLE_VALUE;
+
+static DWORD WINAPI control_main(void *argument) {
+    Channel *channel = argument;
+    Handed handed;
+    // The launcher's end closes with the launcher, and the instance with it.
+    while (!stream_read(&channel->take, &handed, sizeof(handed))) {
+        handed.line[sizeof(handed.line) - 1] = 0;
+        answering = (HANDLE)(uintptr_t)handed.connection;
+        ControlStream stream = {stream_read, stream_write, &answering};
+        kernel_control_serve_command(&stream, handed.line, channel->host);
+        FlushFileBuffers(answering);
+        CloseHandle(answering);
+        answering = INVALID_HANDLE_VALUE;
+    }
+    return 0;
+}
+
+int windows_control_start(HANDLE take, const ControlHost *host) {
     Channel *channel = malloc(sizeof(*channel));
     if (!channel) return -1;
-    *channel = (Channel){pipe, host};
+    *channel = (Channel){take, host};
     HANDLE thread = CreateThread(NULL, 256 * 1024, control_main, channel, 0, NULL);
     if (!thread) {
         free(channel);
@@ -152,7 +265,9 @@ int windows_control_start(HANDLE pipe, const ControlHost *host) {
     return 0;
 }
 
-void windows_control_flush(HANDLE pipe) { FlushFileBuffers(pipe); }
+void windows_control_flush(void) {
+    if (answering != INVALID_HANDLE_VALUE) FlushFileBuffers(answering);
+}
 
 // ---- The client's side ----------------------------------------------------------------------------
 

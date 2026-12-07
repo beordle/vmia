@@ -70,6 +70,10 @@ void kernel_control_serve(const ControlStream *stream, const ControlHost *host);
 // command line off the stream, without its newline and however it waits for it, answers `stop`
 // itself (kernel_control_is_stop, kernel_control_answer), and hands the stream and the line to
 // the other, which goes on with kernel_control_serve_command.
+// kernel_control_read_command is the plain way to take the line: it waits for the client, so it
+// is for an owner that gives each client a thread of its own. `line` holds CONTROL_LINE_BYTES.
+// Returns 0, or a negative Linux errno (-LINUX_EMSGSIZE for a line that is too long).
+int kernel_control_read_command(const ControlStream *stream, char *line);
 int kernel_control_is_stop(const char *line);
 void kernel_control_serve_command(const ControlStream *stream, const char *line, const ControlHost *host);
 // The last frame of a reply: CONTROL_DONE when `error` is 0, else CONTROL_FAILED with `message`.

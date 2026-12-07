@@ -31,6 +31,7 @@ typedef struct {
     uint32_t pid, host;
     volatile LONG state;
     int error;
+    char message[160]; // with an error: why, for the client that asked for the snapshot
     uint64_t size;
     int64_t lease;
 } WindowsCheckpointMember;
@@ -80,11 +81,11 @@ typedef struct WindowsSnapshotProcess {
     void (*thread_state)(void *host, KernelTask *task, uint64_t *tls, uint64_t *clear_child_tid);
 } WindowsSnapshotProcess;
 
-// Answers the control channel of an instance that has a name (host/win32/control.h), whose pipe
-// the launcher handed over (INVALID_HANDLE_VALUE: none), for `process`, which must stay: snapshots,
-// `stop`, and the instance's devices (camera-attach, camera-detach, audio-attach, audio-detach,
-// audio-select output|input ID). 0, or -1 when its thread cannot start.
-int windows_snapshot_control(HANDLE pipe, const WindowsSnapshotProcess *process);
+// Answers the commands the launcher hands this worker from the control channel of an instance
+// that has a name (host/win32/control.h), on `take` (INVALID_HANDLE_VALUE: none), for `process`,
+// which must stay: snapshots, and the instance's devices (camera-attach, camera-detach,
+// audio-attach, audio-detach, audio-select output|input ID). 0, or -1 when its thread cannot start.
+int windows_snapshot_control(HANDLE take, const WindowsSnapshotProcess *process);
 
 // Restores the snapshot in `file` (which this closes) into the empty process: set up as for a
 // new program, with its mounts, signals and, in an instance, its process table, but no thread and
