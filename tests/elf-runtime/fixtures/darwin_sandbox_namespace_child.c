@@ -71,6 +71,11 @@ static int install_policy(const char *directory) {
     int length = snprintf(source, sizeof(source),
         "(version 1) (allow default) (allow file-write-setugid) "
         "(deny ipc-sysv* file-search system-kas-info appleevent-send authorization-right-obtain job-creation) "
+        "(deny user-preference*) "
+        "(allow user-preference-read (preference-domain \"com.vmia.read\")) "
+        "(deny managed-preference-read) "
+        "(allow managed-preference-read (preference-domain \"com.vmia.managed\")) "
+        "(allow user-preference-write (preference-domain \"com.vmia.write\")) "
         "(deny file-write-finderinfo (literal \"/vmia-xattr-restricted\")) "
         "(deny file-write-acl (literal \"/vmia-xattr-open\")) "
         "(deny ipc-posix-sem*) "
@@ -109,7 +114,7 @@ static int install_policy(const char *directory) {
 enum { EXEC_DENIED = 43, SANDBOX_FILTER_PATH = 1 };
 
 static int verify_service_policy(void) {
-    enum { FILTER_NONE = 0, FILTER_APPLEEVENT_DESTINATION = 4, FILTER_RIGHT_NAME = 5 };
+    enum { FILTER_NONE = 0, FILTER_APPLEEVENT_DESTINATION = 4, FILTER_RIGHT_NAME = 5, FILTER_PREFERENCE_DOMAIN = 6 };
     audit_token_t token;
     mach_msg_type_number_t words = TASK_AUDIT_TOKEN_COUNT;
     if (task_info(mach_task_self(), TASK_AUDIT_TOKEN, (task_info_t)&token, &words) != KERN_SUCCESS ||
@@ -118,8 +123,18 @@ static int verify_service_policy(void) {
         sandbox_check_by_audit_token(token, "appleevent-send", FILTER_APPLEEVENT_DESTINATION, "com.apple.finder") != 1 ||
         sandbox_check_by_audit_token(token, "authorization-right-obtain", FILTER_RIGHT_NAME, "system.preferences") != 1 ||
         sandbox_check(getppid(), "job-creation", FILTER_NONE) != 0) return 1;
+    if (sandbox_check_by_audit_token(token, "user-preference-read", FILTER_PREFERENCE_DOMAIN, "com.vmia.read") ||
+        sandbox_check_by_audit_token(token, "user-preference-read", FILTER_PREFERENCE_DOMAIN, "com.vmia.managed") != 1 ||
+        sandbox_check_by_audit_token(token, "managed-preference-read", FILTER_PREFERENCE_DOMAIN, "com.vmia.managed") ||
+        sandbox_check_by_audit_token(token, "managed-preference-read", FILTER_PREFERENCE_DOMAIN, "com.vmia.read") != 1 ||
+        sandbox_check_by_audit_token(token, "user-preference-write", FILTER_PREFERENCE_DOMAIN, "com.VMIA.WRITE") ||
+        sandbox_check_by_audit_token(token, "user-preference-write", FILTER_PREFERENCE_DOMAIN, "com.vmia.write.extra") != 1 ||
+        sandbox_check_by_audit_token(token, "user-preference-write", FILTER_NONE) != 1 ||
+        sandbox_check(getppid(), "user-preference-write", FILTER_PREFERENCE_DOMAIN, "com.vmia.write")) return 1;
     token.val[7] ^= 1;
-    return sandbox_check_by_audit_token(token, "job-creation", FILTER_NONE) != -1 || errno != ESRCH;
+    return sandbox_check_by_audit_token(token, "job-creation", FILTER_NONE) != -1 || errno != ESRCH ||
+           sandbox_check_by_audit_token(token, "user-preference-write", FILTER_PREFERENCE_DOMAIN, "com.vmia.write") != -1 ||
+           errno != ESRCH;
 }
 
 static int check_exec_argument(const char *path, const char *argument, int expected_exit) {
