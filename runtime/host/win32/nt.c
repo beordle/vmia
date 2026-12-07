@@ -218,6 +218,33 @@ int nt_encode_name(const char *name, size_t length, wchar_t out[NT_NAME_MAX]) {
     return units;
 }
 
+// Whether `root` has an entry named `name` exactly.
+static int has_entry(HANDLE root, const wchar_t *name, size_t length) {
+    HANDLE handle;
+    if (nt_open(root, name, length, FILE_READ_ATTRIBUTES, 0, NT_FILE_OPEN, 0, &handle) < 0) return 0;
+    CloseHandle(handle);
+    return 1;
+}
+
+int nt_host_name(HANDLE root, const char *name, size_t length, wchar_t out[NT_NAME_MAX]) {
+    int units = nt_encode_name(name, length, out);
+    if (units < 0) return units;
+    // A name the codec keeps as it is, or one that has its encoded entry: as before.
+    char encoded[NT_NAME_MAX];
+    int size = namecodec_encode(name, length, encoded, sizeof(encoded));
+    if ((size_t)size == length && !memcmp(encoded, name, length)) return units;
+    if (has_entry(root, out, (size_t)units)) return units;
+    // The name as it is, which only names a host entry when it has no separator the host takes for
+    // one (the guest's names have no '/') and is valid UTF-8.
+    if (memchr(name, '\\', length)) return units;
+    wchar_t plain[NT_NAME_MAX];
+    int plain_units = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, (int)length, plain, NT_NAME_MAX - 1);
+    if (plain_units <= 0 || !has_entry(root, plain, (size_t)plain_units)) return units;
+    memcpy(out, plain, (size_t)plain_units * sizeof(wchar_t));
+    out[plain_units] = 0;
+    return plain_units;
+}
+
 int nt_decode_name(const wchar_t *name, size_t length, char out[256]) {
     char host[NT_NAME_MAX * 3];
     int size = length ? WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, (int)length, host, sizeof(host),
