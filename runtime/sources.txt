@@ -351,6 +351,7 @@ worker/win32_aarch64.c
 [linux-x86_64]
 worker/linux_x86_64.c
 host/linux/memory.c
+host/linux/window_memory.c
 host/linux/process_table.c
 host/linux/program.c
 host/linux/thread.c

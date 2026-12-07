@@ -1289,14 +1289,14 @@ static int write_all(void *context, const void *data, size_t size) {
 
 static int untouched_pages(void *host, uint64_t start, uint64_t size, unsigned char *map) {
     (void)host;
-    return linux_memory_untouched(start, size, map);
+    return linux_memory_untouched(&self.space, start, size, map);
 }
 
 static void thread_state(void *host, KernelTask *task, uint64_t *tls, uint64_t *clear_child_tid) {
     (void)host;
     LinuxGuestThread *thread = &task_thread(task)->guest;
     *tls = thread->guest_fs;
-    *clear_child_tid = (uint64_t)(uintptr_t)thread->clear_child_tid;
+    *clear_child_tid = guest_pointer((uint64_t)(uintptr_t)thread->clear_child_tid);
 }
 
 // The control thread's task: not one of the process's threads, but it holds the process's locks

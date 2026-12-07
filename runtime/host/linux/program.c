@@ -33,7 +33,7 @@ static int64_t install_vdso(LinuxAddressSpace *space) {
     size_t page = space->memory.page_size;
     int64_t address = linux_memory_reserve(space, 0, page, 0);
     if (address < 0) return address;
-    void *vdso = (void *)(uintptr_t)address;
+    void *vdso = guest_memory_data(&space->memory, (uint64_t)address);
     if (guest_vdso_build(vdso, page, GUEST_X86_64, GUEST_VDSO_X86_SYSCALL)) return -LINUX_ENOMEM;
     int error = linux_memory_protect(space, (uint64_t)address, page, PROT_READ | PROT_EXEC);
     if (error) return error;
@@ -73,7 +73,7 @@ int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPre
     unsigned char random[16];
     if (getrandom(random, sizeof(random), 0) != sizeof(random)) return -LINUX_EIO;
     GuestAddress sp;
-    if (guest_initial_stack(&program->image, space->memory.stack, (unsigned char *)(uintptr_t)stack,
+    if (guest_initial_stack(&program->image, space->memory.stack, guest_memory_data(&space->memory, (uint64_t)stack),
                             space->memory.page_size, interpreter_base, (GuestAddress){(uint64_t)vdso},
                             cpu, random, exec->path, exec->argc, exec->argv, exec->envc, exec->envp,
                             &sp))

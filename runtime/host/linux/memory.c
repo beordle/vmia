@@ -96,16 +96,21 @@ static const MmHost linux_host = {
 };
 
 static MmSpace view(LinuxAddressSpace *space) {
+    if (space->window.base) // a guest window: the window_memory.c host, the whole window the arena
+        return (MmSpace){.memory = &space->memory, .low = space->low, .high = space->high,
+                         .shared_low = space->shared_low, .map_32bit_limit = low_2g, .use_window_arena = 1,
+                         .host = &linux_window_host, .context = space};
     return (MmSpace){.memory = &space->memory, .low = space->low, .high = space->high, .shared_low = space->shared_low,
                      .map_32bit_limit = low_2g, .host = &linux_host};
 }
 
 MmSpace linux_memory_view(LinuxAddressSpace *space) { return view(space); }
 
-int linux_memory_untouched(uint64_t start, uint64_t size, unsigned char *map) {
+int linux_memory_untouched(const LinuxAddressSpace *space, uint64_t start, uint64_t size, unsigned char *map) {
     enum { PRESENT = 1, SWAPPED = 2, BATCH = 512 };
     int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -errno;
+    start = (uint64_t)(uintptr_t)guest_memory_data(&space->memory, start); // the host's pages
     uint64_t pages = size / PAGE_BYTES, entries[BATCH];
     int error = 0;
     for (uint64_t done = 0; done < pages && !error;) {
