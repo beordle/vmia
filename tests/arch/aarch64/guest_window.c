@@ -57,6 +57,22 @@ static void unexpected(const char *what) {
     exit(2);
 }
 
+// Built with ENGINE_THREADED=1 (run.sh, guest_window.threaded): both runs of a case in the threaded
+// tier (arch/aarch64/threaded.h), whose window arithmetic is held to the same contract.
+#ifndef ENGINE_THREADED
+#define ENGINE_THREADED 0
+#endif
+#if ENGINE_THREADED
+#include "arch/aarch64/threaded.h"
+static const AArch64ThreadedOp *threaded_ops;
+static uint64_t threaded_unit;
+const AArch64ThreadedOp *aarch64_shadow_threaded_lookup(AArch64ThreadState *s, uint64_t pc) {
+    (void)s;
+    if (pc - threaded_unit >= FN_CODE_SIZE || (pc & 3)) unexpected("a branch out of the unit");
+    return threaded_ops + (pc - threaded_unit) / 4;
+}
+#endif
+
 uintptr_t aarch64_shadow_resolve_indirect(AArch64ThreadState *s, uint64_t pc) {
     (void)s, (void)pc;
     unexpected("indirect branch");
@@ -153,7 +169,11 @@ static void run(int mode, uint64_t guest, unsigned char *memory, Outcome *out) {
         .immutable = 1, .cpu = &lse, .isa = case_policy, .window = mode, .window_shift = SHIFT,
     };
     AArch64TranslateResult result;
+#if ENGINE_THREADED
+    if (aarch64_threaded_translate_page(&request, &result)) unexpected("translation failure");
+#else
     if (aarch64_translate_page(&request, &result)) unexpected("translation failure");
+#endif
     if (FN_BANK_HEADER_SIZE + result.code_bytes > BANK_BYTES) unexpected("full bank");
     memcpy((void *)shadow, result.code, result.code_bytes);
     __builtin___clear_cache((char *)shadow, (char *)shadow + result.code_bytes);
@@ -174,7 +194,14 @@ static void run(int mode, uint64_t guest, unsigned char *memory, Outcome *out) {
     state.table_base = (uintptr_t)table;
     fault_signal = 0;
     int stopped = sigsetjmp(back, 1);
+#if ENGINE_THREADED
+    threaded_ops = (const AArch64ThreadedOp *)entry;
+    threaded_unit = guest + CODE;
+    state.threaded.pc = guest + CODE;
+    if (!stopped) aarch64_shadow_enter_asm(&state, (uintptr_t)aarch64_threaded_entry);
+#else
     if (!stopped) aarch64_shadow_enter_asm(&state, entry);
+#endif
 
     memset(out, 0, sizeof(*out));
     out->stopped = stopped;

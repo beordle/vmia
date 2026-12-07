@@ -1,9 +1,17 @@
 #ifndef VMIA_TESTS_AARCH64_GUEST_RUNNER_H
 #define VMIA_TESTS_AARCH64_GUEST_RUNNER_H
 
-// Execute a short snippet through the real Shadow translator and register trampolines.
+// Execute a short snippet through the real Shadow translator and register trampolines; built with
+// ENGINE_THREADED=1 (run.sh, NAME.threaded), through the threaded tier (arch/aarch64/threaded.h)
+// instead: the snippet's unit an array of operations, entered as the engine enters the tier.
 #include "arch/aarch64/insn_isa.h"
 #include "arch/aarch64/shadow_emit.h"
+#ifndef ENGINE_THREADED
+#define ENGINE_THREADED 0
+#endif
+#if ENGINE_THREADED
+#include "arch/aarch64/threaded.h"
+#endif
 
 #include <setjmp.h>
 #include <stdio.h>
@@ -62,6 +70,16 @@ uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *s, uint64_t pc, uint64_
     longjmp(back, STOPPED_TRAP);
 }
 
+#if ENGINE_THREADED
+// The operations of the unit run_translated runs (the engine's lookup, for the tier's loop).
+static const AArch64ThreadedOp *threaded_ops;
+const AArch64ThreadedOp *aarch64_shadow_threaded_lookup(AArch64ThreadState *s, uint64_t pc) {
+    (void)s;
+    if (pc - (uintptr_t)guest >= sizeof(guest) || (pc & 3)) unexpected("a branch out of the unit");
+    return threaded_ops + (pc - (uintptr_t)guest) / 4;
+}
+#endif
+
 // The guest's registers before each run: x_n = 0x1111 * n, a stack, NZCV = Z C.
 static void reset_registers(void) {
     memset(&state, 0, sizeof(state));
@@ -105,7 +123,14 @@ static uintptr_t translate(const uint32_t *code, size_t count, const GuestCpuMod
         .fixed_bias = guest_fixed_bias, .redirect_low_window = guest_fixed_bias != 0,
     };
     AArch64TranslateResult result;
+#if ENGINE_THREADED
+    if (aarch64_threaded_translate_page(&request, &result)) unexpected("translation failure");
+#else
     if (aarch64_translate_page(&request, &result)) unexpected("translation failure");
+#endif
+#if ENGINE_THREADED
+    bank_used = FN_BANK_HEADER_SIZE; // an array is data: the last one is the one run next
+#endif
     if (bank_used + result.code_bytes > bank_capacity) unexpected("full bank");
     memcpy((void *)shadow, result.code, result.code_bytes);
     __builtin___clear_cache((char *)shadow, (char *)shadow + result.code_bytes);
@@ -122,7 +147,14 @@ static int run_translated(uintptr_t entry) {
     state.table_base = (uintptr_t)table;
     state.fixed_bias = guest_fixed_bias;
     int stopped = setjmp(back);
+#if ENGINE_THREADED
+    // As the engine sends a thread into the tier: its entry, the guest pc in the state.
+    threaded_ops = (const AArch64ThreadedOp *)entry;
+    state.threaded.pc = (uintptr_t)guest;
+    if (!stopped) aarch64_shadow_enter_asm(&state, (uintptr_t)aarch64_threaded_entry);
+#else
     if (!stopped) aarch64_shadow_enter_asm(&state, entry);
+#endif
     return stopped;
 }
 
