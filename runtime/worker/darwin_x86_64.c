@@ -280,49 +280,39 @@ static int random_bytes(void *buffer, size_t size) {
     return 0;
 }
 
-static int local_socket_path(enum GuestLocalOperation op, int fd, const char *path, char *name) {
+static int local_socket_path(enum GuestLocalOperation op, int fd, const char *path, char *name,
+                             const KernelPath *target) {
     if (op == GUEST_LOCAL_NAME) {
         const char *relative = kernel_path_below(path, root.host_path);
         if (!relative) return ENOENT;
         int length = snprintf(name, GUEST_UNIX_PATH, "/%s", relative);
         return length < 0 || length >= GUEST_UNIX_PATH ? ENAMETOOLONG : 0;
     }
-    if (!files.fs->cwd.mount) return EOPNOTSUPP;
     // The standalone worker has no abstract listeners. Clients such as libxcb
     // fall back to pathname sockets when the abstract name has no listener.
-    if (path[0] == '@') return op == GUEST_LOCAL_CONNECT ? ECONNREFUSED : EOPNOTSUPP;
-    KernelPath target;
-    int error = kernel_path_resolve(&files, KERNEL_AT_FDCWD, path,
-                                    op == GUEST_LOCAL_CONNECT ? KERNEL_PATH_FOLLOW : 0, &target);
-    if (error) {
-        if (error == -LINUX_ELOOP) return ELOOP;
-        if (error == -LINUX_ENAMETOOLONG) return ENAMETOOLONG;
-        if (error == -LINUX_ENOTDIR) return ENOTDIR;
-        if (error == -LINUX_EACCES) return EACCES;
-        return ENOENT;
-    }
-    if (target.mount->ops != &dir_fs_ops || target.trailing_slash || !*target.rest)
+    if (!target) return op == GUEST_LOCAL_CONNECT ? ECONNREFUSED : EOPNOTSUPP;
+    int error = 0;
+    if (target->mount->ops != &dir_fs_ops || target->trailing_slash || !*target->rest)
         error = ENOENT;
-    else if (op == GUEST_LOCAL_BIND && (target.mount->flags & KERNEL_MOUNT_READ_ONLY))
+    else if (op == GUEST_LOCAL_BIND && (target->mount->flags & KERNEL_MOUNT_READ_ONLY))
         error = EROFS;
     else {
         char directory[PATH_MAX];
-        if (fcntl((int)target.node.handle, F_GETPATH, directory) < 0) error = errno;
-        else if (!kernel_path_below(directory, ((const DirFs *)target.mount->fs)->host_path)) error = ENOENT;
+        if (fcntl((int)target->node.handle, F_GETPATH, directory) < 0) error = errno;
+        else if (!kernel_path_below(directory, ((const DirFs *)target->mount->fs)->host_path)) error = ENOENT;
         else {
             struct sockaddr_un address = {.sun_family = AF_UNIX};
-            int length = snprintf(address.sun_path, sizeof(address.sun_path), "%s/%s", directory, target.rest);
+            int length = snprintf(address.sun_path, sizeof(address.sun_path), "%s/%s", directory, target->rest);
             if (length < 0 || (size_t)length >= sizeof(address.sun_path)) error = ENAMETOOLONG;
             else {
                 address.sun_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + length + 1);
                 int result = op == GUEST_LOCAL_BIND ? bind(fd, (struct sockaddr *)&address, address.sun_len)
                                                     : connect(fd, (struct sockaddr *)&address, address.sun_len);
                 if (result < 0) error = errno;
-                else if (op == GUEST_LOCAL_BIND) kernel_path_changed(&target);
+                else if (op == GUEST_LOCAL_BIND) kernel_path_changed(target);
             }
         }
     }
-    kernel_path_release(&target);
     return error;
 }
 

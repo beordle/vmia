@@ -463,6 +463,7 @@ enum KernelDarwinSandboxPathOp {
 // A NULL path checks whether the operation is unconditionally allowed.
 int kernel_ptable_darwin_sandbox_path(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxPathOp op,
                                      const char *path, uint32_t mode);
+int kernel_ptable_darwin_sandbox_socket(KernelProcessTable *table, int32_t pid, int bind, const char *path);
 enum KernelDarwinSandboxShmOp {
     KERNEL_DARWIN_SHM_READ, KERNEL_DARWIN_SHM_CREATE, KERNEL_DARWIN_SHM_WRITE, KERNEL_DARWIN_SHM_UNLINK,
 };
