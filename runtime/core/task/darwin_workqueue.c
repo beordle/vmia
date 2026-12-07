@@ -29,6 +29,7 @@ enum {
     NOTE_FORK = 0x40000000, NOTE_EXIT = 0x80000000u,
     NOTE_TRIGGER = 0x1000000, NOTE_FFLAGS = 0xffffff,
     NOTE_WL_COMMANDS = 0x8000000f, NOTE_WL_REQUEST = 1, NOTE_WL_SYNC_WAIT = 4, NOTE_WL_SYNC_WAKE = 8,
+    NOTE_WL_SYNC_IPC = 0x80000000u, NOTE_WL_UPDATE_QOS = 0x10,
     NOTE_WL_END_OWNERSHIP = 0x20, NOTE_WL_DISCOVER_OWNER = 0x80, NOTE_WL_IGNORE_ESTALE = 0x100,
 };
 
@@ -416,6 +417,24 @@ static int change_sync_waiter(KernelTask *task, const GuestHost *host, const Dar
     return result;
 }
 
+static int change_sync_ipc(const GuestMemory *memory, uint64_t workloop, DarwinKevent *event) {
+    if (!workloop) return -LINUX_EOPNOTSUPP;
+    if ((event->flags & EV_DELETE) || !(event->flags & EV_ADD)) return -LINUX_ENOENT;
+    if (!(event->flags & EV_DISABLE) || (event->fflags & (NOTE_WL_UPDATE_QOS | NOTE_WL_DISCOVER_OWNER)))
+        return -LINUX_EINVAL;
+    if (event->ext[1]) {
+        uint64_t value;
+        if (guest_copy_in(memory, event->ext[1], &value, sizeof(value))) return -LINUX_EFAULT;
+        uint64_t expected = event->ext[3];
+        event->ext[3] = value;
+        if ((value ^ expected) & event->ext[2])
+            return event->fflags & NOTE_WL_IGNORE_ESTALE ? 0 : -LINUX_ESTALE;
+    }
+    // A sync IPC knote can extend an existing priority-inheritance chain only.
+    // VMIA's Mach transport does not establish such chains yet.
+    return -LINUX_ENOENT;
+}
+
 static int workqueue_event_change(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
                                   uint64_t workloop, DarwinKevent *change) {
     DarwinKevent event = *change;
@@ -426,6 +445,7 @@ static int workqueue_event_change(KernelTask *task, const GuestHost *host, const
     uint32_t owner = 0;
     if (event.filter == EVFILT_WORKLOOP) {
         uint32_t command = event.fflags & NOTE_WL_COMMANDS;
+        if (command == NOTE_WL_SYNC_IPC) return change_sync_ipc(task->process->memory, workloop, change);
         sync = command == NOTE_WL_SYNC_WAIT || command == NOTE_WL_SYNC_WAKE;
         if (!workloop || (sync ? !event.ident || event.ident == workloop || event.ident > UINT32_MAX :
                                    event.ident != workloop || command != NOTE_WL_REQUEST))
