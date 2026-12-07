@@ -45,6 +45,10 @@ int kernel_process_start(KernelTask *task, int64_t host, int64_t host_thread, co
     return 0;
 }
 
+int32_t kernel_process_reserve_outside(KernelProcessTable *table) {
+    return kernel_ptable_add_process(table, 0, 0, LINUX_SIGCHLD, 0, 0, NULL);
+}
+
 void kernel_process_show(KernelProcess *process, const KernelExec *program) {
     KernelProcessTable *table = kernel_process_table(process);
     if (table && process->pid > 0)

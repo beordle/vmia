@@ -21,6 +21,14 @@ KernelProcessTable *kernel_process_table(const KernelProcess *process);
 // negative errno.
 int kernel_process_start(KernelTask *task, int64_t host, int64_t host_thread, const KernelExec *program);
 
+// A process that comes into the instance from outside it (vmia exec, core/instance/control.h),
+// before its worker exists: its pid, with no parent in the instance and in a session of its own, as
+// the first process has, which is how Linux shows a process that nsenter brings into a pid
+// namespace. Its worker takes the pid as a fork child does (kernel_process_forked); a host that
+// cannot start one lets go of it (kernel_ptable_discard). The pid, or a negative errno (-EAGAIN:
+// the table is full).
+int32_t kernel_process_reserve_outside(KernelProcessTable *table);
+
 // The process runs `program` now: its name, executable and arguments go to the table, where
 // other processes' /proc/PID reads them (kernel_ptable_set_program); its own /proc/self shows
 // them from its own memory (kernel_program_show). kernel_process_start and kernel_process_exec

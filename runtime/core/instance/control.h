@@ -21,9 +21,17 @@
 //                   commits lets the instance go on: a snapshot is never the only copy of a
 //                   process until its file is whole.
 //   stop            the instance ends, after it answered CONTROL_DONE
+//   exec            one more process in the instance (vmia exec). After the line the client sends
+//                   one CONTROL_REQUEST frame, the request (ControlExec, kernel_control_exec_encode),
+//                   and with it the host's handles of the process's standard input, output and
+//                   error, in that order, as the host's transport carries handles (SCM_RIGHTS on a
+//                   Unix socket). The reply is CONTROL_FAILED when no process started, else
+//                   CONTROL_EXITED once the process ended: four bytes, its wait status as Linux's
+//                   wait reports it (little-endian). A client that goes away leaves the process be.
 //   anything else   is the host's (ControlHost.other): devices, for one
 
 #include <stddef.h>
+#include <stdint.h>
 
 enum {
     CONTROL_DATA = 'd',
@@ -31,9 +39,16 @@ enum {
     CONTROL_FAILED = 'e',
     CONTROL_COMMIT = 'c',
     CONTROL_COMMITTED = 'a',
+    CONTROL_REQUEST = 'r',
+    CONTROL_EXITED = 'x',
     // The longest command line, and the longest text of a CONTROL_FAILED frame.
     CONTROL_LINE_BYTES = 4096,
     CONTROL_MESSAGE_BYTES = 512,
+    // A frame's header: its kind, then its length in four bytes, little-endian.
+    CONTROL_HEADER_BYTES = 5,
+    // The largest exec request, and the most arguments and variables it holds.
+    CONTROL_REQUEST_BYTES = 1 << 20,
+    CONTROL_EXEC_STRINGS = 1 << 16,
 };
 
 // A connected stream. Each function moves exactly `size` bytes and returns 0, or a negative Linux
@@ -60,6 +75,12 @@ typedef struct {
     // `message`; NULL when the host has none.
     int (*other)(void *host, const char *command, char *message, size_t capacity);
     void *host;
+    // `exec`: takes the request off `stream` (its frame and the handles that came with it are the
+    // host's transport's to read: kernel_control_request_size checks the frame's header) and starts
+    // the process. Returns 0 once it runs: the reply is then the host's to send when the process
+    // ends (kernel_control_exited), with whatever holds the stream by then. Otherwise a negative
+    // Linux errno with why in `message`, and no process. NULL when the host has no exec.
+    int (*exec)(void *host, const ControlStream *stream, char *message, size_t capacity);
 } ControlHost;
 
 // In the instance: answers the one command of the client at `stream`.
@@ -97,5 +118,45 @@ enum {
 // any other takes NULL. With snapshot-exit, publishes before it lets the instance end.
 int kernel_control_request(const ControlStream *stream, const char *command, const ControlSink *sink, char *message,
                            size_t capacity);
+
+// ---- exec -------------------------------------------------------------------------------------
+
+// What `vmia exec` asks for: a process that starts on its own, in a session of its own and with no
+// parent in the instance, as a process that nsenter or `docker exec` brings into a container's
+// namespaces has none there. The client says it all, its environment included: what `-e NAME`
+// passes on is the client's, not the instance's.
+typedef struct {
+    const char *const *argv; // the program, a guest path, then its arguments: at least one
+    size_t argc;
+    const char *const *env; // NAME=VALUE
+    size_t envc;
+    const char *cwd;  // a guest path, or NULL for the root
+    const char *user; // UID[:GID], or NULL for the instance's own (vmia run --user)
+} ControlExec;
+
+// The request's bytes, into *data (malloc'd; the caller frees it) and *size. 0, -LINUX_E2BIG when
+// they would be more than CONTROL_REQUEST_BYTES or CONTROL_EXEC_STRINGS, -LINUX_EINVAL for a
+// request without a program, -LINUX_ENOMEM.
+int kernel_control_exec_encode(const ControlExec *exec, unsigned char **data, size_t *size);
+// The request in `data`: *out points into it, which must outlive *out; its arrays are its own
+// (kernel_control_exec_free). 0, -LINUX_EINVAL for bytes that are not one, -LINUX_ENOMEM.
+int kernel_control_exec_decode(const void *data, size_t size, ControlExec *out);
+void kernel_control_exec_free(ControlExec *exec);
+
+// A frame's header for `kind` and `size`.
+void kernel_control_frame_header(unsigned char header[CONTROL_HEADER_BYTES], int kind, size_t size);
+// In the instance: the size of the CONTROL_REQUEST frame whose header is `header`. 0, or
+// -LINUX_EPROTO for another frame or one larger than CONTROL_REQUEST_BYTES.
+int kernel_control_request_size(const unsigned char header[CONTROL_HEADER_BYTES], size_t *size);
+// The last frame of an exec's reply: the process ended with wait status `status`. 0 or a
+// negative Linux errno (the client went away, which is no matter to the instance).
+int kernel_control_exited(const ControlStream *stream, int32_t status);
+// In a client, once it sent the line and the request: waits for the process to end. CONTROL_OK
+// with its wait status in *status; CONTROL_REJECTED (it did not start) or CONTROL_BROKEN, with
+// why in `message`.
+int kernel_control_exec_wait(const ControlStream *stream, int32_t *status, char *message, size_t capacity);
+// What a shell reports for wait status `status`: the exit code, or 128 plus the signal that ended
+// the process.
+int kernel_control_shell_status(int32_t status);
 
 #endif

@@ -59,6 +59,19 @@ static int start(RunSpec *spec, const char *state_dir) {
     return instance_run(spec);
 }
 
+// One more process in the running instance `name` (vmia exec), if this host can.
+static int exec_in(const RunSpec *spec, const char *name, const char *state_dir) {
+    if (!instance_host.exec) {
+        fputs("vmia: exec is not available on this host yet\n", stderr);
+        return INSTANCE_FAILED;
+    }
+    if (spec->tty) {
+        fputs("vmia: exec -t is not available yet: the process gets the caller's streams as they are\n", stderr);
+        return INSTANCE_FAILED;
+    }
+    return instance_exec(state_dir, name, spec);
+}
+
 // What the command line says, for as long as the instance it starts runs: static, because the
 // instance's processes are host forks of this one that never return here, and what they still use
 // of it (the RunSpec's arrays) must stay reachable to a leak check where this frame is gone.
@@ -112,6 +125,8 @@ static int carry_out(int argc, char **argv) {
     }
     case VMIA_STOP:
         return request_each(state_dir, &command.names, "stop", NULL);
+    case VMIA_EXEC:
+        return exec_in(&command.spec, command.names.items[0], state_dir);
     case VMIA_DEVICE: {
         // `list`: the host's devices. Otherwise an instance's name and the command, as the
         // instance takes it: its words with one space between them.

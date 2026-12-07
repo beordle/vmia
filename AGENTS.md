@@ -62,7 +62,7 @@ same file restores in the Windows x64 worker (`runtime/refactor/11-snapshot.md`,
 | `--upper DIR` | writable upper directory over a read-only root (overlay) |
 | `-v HOST:GUEST[:ro]` | a host directory inside the guest |
 | `-w DIR`, `-e NAME[=VALUE]`, `--user UID[:GID]` | working directory, environment, identity |
-| `--name NAME` | the name `vmia snapshot` and `vmia stop` find the instance by |
+| `--name NAME` | the name `vmia exec`, `vmia snapshot` and `vmia stop` find the instance by |
 | `--cpu BASELINE\|host` | CPU the guest sees: `x86-64-v2`, `x86-64-v3-crypto`, …; default: the best named one the host has; `host` cannot be snapshotted for another machine |
 | `--egress SETTING` | `deny`, `socks5://HOST:PORT` or `http://HOST:PORT`; default is direct |
 | `-p HOST_PORT:GUEST_PORT` | publish a guest port on the host |
@@ -72,8 +72,13 @@ same file restores in the Windows x64 worker (`runtime/refactor/11-snapshot.md`,
 The only environment variable vmia reads is `VMIA_HOME`, its state directory (default `~/.vmia`):
 the sockets of named instances and the translations kept between runs.
 
-`vmia ps` lists the running instances that have a name, and `vmia stop NAME` ends one. On Linux,
-`shell`, `exec`, images and `-d` are not there yet: vmia says so and exits.
+`vmia ps` lists the running instances that have a name, and `vmia stop NAME` ends one.
+`vmia exec [-i] [-w DIR] [-e ...] [--user ...] NAME PROGRAM [ARG...]` starts one more process in a
+named instance, as `docker exec` does: it has no parent there and a session of its own, its
+environment is built as `vmia run` builds one (not the instance's), stdin is `/dev/null` unless
+`-i`, and its exit status is vmia's. `-t` is not there yet, nor is `exec` on Windows or macOS
+(`runtime/refactor/31-cli.md`, section 5.1). On Linux, `shell`, images and `-d` are not there
+yet: vmia says so and exits.
 
 ## What runs where
 

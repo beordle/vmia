@@ -698,6 +698,15 @@ int instance_list(const char *state_dir, void (*each)(void *context, const Insta
     return windows_control_list(state_dir, each, context);
 }
 
+// The launcher starts no member for a client yet (RunHost.exec is false): what it would do is
+// start a worker from the instance's options, as it starts the first, and hand it the client's
+// standard streams (refactor/31-cli.md, section 5.1).
+int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) {
+    (void)state_dir, (void)name, (void)spec;
+    fputs("vmia: exec is not available on this host yet\n", stderr);
+    return INSTANCE_FAILED;
+}
+
 int instance_list_devices(void) { return windows_audio_list_devices(); }
 
 // %LOCALAPPDATA%\VMIA.

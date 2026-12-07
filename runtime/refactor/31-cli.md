@@ -147,7 +147,33 @@ worker/         组装一个 guest 进程；不解析命令行
 - **协议在 core。** 帧格式沿用 Windows 控制通道已有的（一字节种类、四字节长度；`host/win32/control.h`），搬到 `core/instance/control.{h,c}`，与 broker 的成员通道（`core/instance/broker.h`）分开：成员通道只有实例内部的进程能用，控制通道是实例对外的。
 - **命令。** `exec`（带参数、环境、工作目录和三个标准流）、`snapshot`、`snapshot-exit`（保留今天"发布确认之后才退出"的两段式）、`stop`、`signal`、设备的 attach/detach/select。
 - **由 broker 应答。** 快照的协调本来就计划移进 broker（[13-broker.md](13-broker.md) 第 11 节第一行），这里是它的前提：broker 收到 `snapshot`，经成员通道让各 worker 冻结并交出状态。单进程实例今天的路径是它的特例。
-- **`exec` 在 Linux 和 Windows 上是新能力。** broker 启动一个新的 worker 作为实例的成员，它的父进程在 guest 里是 pid 1（Linux 的 `nsenter` 进来的进程也是这样被看到的）。macOS 的 `run --instance` 已经是这个语义。
+- **`exec` 在 Linux 和 Windows 上是新能力。** 实例里多一个进程，它在 guest 里没有父进程（ppid 0），自成一个会话（`nsenter` 和 `docker exec` 带进容器的进程就是这样被看到的）。macOS 的 `run --instance` 已经是这个语义。设计见 5.1。
+
+### 5.1 `vmia exec`
+
+```
+vmia exec [-i] [-w DIR] [-e NAME[=VALUE]]... [--env-host] [--user UID[:GID]] NAME PROGRAM [ARG...]
+```
+
+**协议**（`core/instance/control.h`，与宿主无关）。客户端发 `exec` 这一行，然后一个 `CONTROL_REQUEST` 帧：参数、环境、可选的工作目录和用户（`ControlExec`，`kernel_control_exec_encode`；上限 `CONTROL_REQUEST_BYTES`、`CONTROL_EXEC_STRINGS`，解码对每个字节都做检查）。三个标准流不在帧里：它们是宿主的句柄，随帧由传输带过去（Linux 是帧头上的 `SCM_RIGHTS`）。答复只有两种：没有进程起来时是 `CONTROL_FAILED`（为什么，文本）；起来了就什么都不答，直到它结束时一个 `CONTROL_EXITED`：四字节，Linux 的 wait status。客户端用 `kernel_control_exec_wait` 等，用 `kernel_control_shell_status` 换成 shell 的 `$?`（`exit 7` 是 7，被 SIGKILL 是 137）。实例先于进程结束时客户端读到连接关闭，报"the instance ended before the process did"并以 125 返回。
+
+**语义归 core。** 新进程的 pid 由 `kernel_process_reserve_outside` 在实例的进程表里预留：父 pid 0、退出信号 SIGCHLD（没有人收）、自己的会话和进程组，不在任何人的子进程里，所以实例里谁也等不到它，它结束时只有 exec 的客户端知道。程序在 guest 的文件系统里打开（`kernel_exec_open`），与 `execve` 同一条路。
+
+**环境是调用者的，不是实例的。** 默认四个变量加 `-e`、`--env-host`，与 `vmia run` 完全一样（`run_spec_environment`），由宿主的 `instance_exec` 组装（Windows 的环境是 UTF-16，所以不在 `cli/`）。docker 用的是容器的环境；这里没有"容器的环境"这个东西（实例的第一个进程的环境在 guest 里会变），给一个可预期的环境更好。`-w` 缺省是 `/`，`--user` 缺省是实例启动时的身份（`kernel_cred_initial`）。
+
+**标准流。** 不带 `-i` 时标准输入是 `/dev/null`，带 `-i` 是调用者的；标准输出和标准错误总是调用者的。三个句柄在新进程里是普通的宿主文件（`host_file_open`），与 `vmia run` 的第一个进程相同。`-t`（给新进程一个终端）还没有：它需要一个 pty 由客户端转发，报"not available yet"。
+
+**每个宿主的原语。** 协议、预留 pid、打开程序都在 core；宿主只负责"在实例里 fork 出一个能跑 guest 的进程，并在它结束时把 wait status 交回客户端"：
+
+| 宿主 | 新进程从哪里来 | 状态 |
+| --- | --- | --- |
+| Linux | 第一个进程的控制线程预留 pid，请 zygote（`host/linux/zygote.c`，`linux_zygote_spawn`）fork；zygote 留着客户端的连接，它的回收者看到这个子进程结束时写 `CONTROL_EXITED`（`LinuxProcessHost.ended`）。所以 guest 被 SIGKILL 也有答复，第一个进程不用等它。 | 已实现，`tests/linux` 的 `exec-named` |
+| Linux，guest 窗口（`--debug window`） | 多个 guest 进程在一个宿主进程里，没有 zygote | 报"not available in a guest window" |
+| Windows | 启动器（实例的 broker）用 `RunSpec` 再起一个 worker，句柄经 `DuplicateHandle` 带过去 | 还没有：`instance_exec` 报"not available"（`host/win32/launcher.c`） |
+| macOS | `elfrun run --instance` 已有，第 4 步改走这个协议 | 还没有并入 |
+| 单进程宿主（iOS、wasm） | 实例自己的调度器里多一个任务 | 还没有 |
+
+**为什么不是 broker 来 fork。** Linux 上 worker 的状态（挂载表、引擎、翻译缓存的映射）靠 fork 继承，broker 没有这些；zygote 本来就是为 `vfork`+`execve` 从第一个进程的状态里 fork 新成员的，exec 只是它的第二种请求，不需要新的进程角色。
 
 ## 6. 镜像和状态目录
 
@@ -181,7 +207,7 @@ $VMIA_HOME/
 
 **第 2 步的前一半已完成**（`check_build.sh` 的 E、L、R 通过；A、B、G、W、X 的失败在改动之前就有，与本步无关）：
 
-- Linux 的产物是 `vmia`（`cli/main.c` 解析，`worker/linux_x86_64.c` 实现 `core/instance/launch.h` 的 `instance_run(const RunSpec *)`）。worker 不再从环境变量读任何设置（只在 `VMIA_HOME` 没有设时用 `HOME` 求默认的状态目录）；`run`、`restore`、`snapshot`、`stop`、`ps`、`device` 可用，`-v` 在 Linux 上是新实现的。`shell`、`exec`、`rm`、镜像、`-d`、`--gui` 报"此宿主上还没有"并以 125 退出。
+- Linux 的产物是 `vmia`（`cli/main.c` 解析，`worker/linux_x86_64.c` 实现 `core/instance/launch.h` 的 `instance_run(const RunSpec *)`）。worker 不再从环境变量读任何设置（只在 `VMIA_HOME` 没有设时用 `HOME` 求默认的状态目录）；`run`、`restore`、`snapshot`、`stop`、`ps`、`device` 可用，`-v` 在 Linux 上是新实现的。`shell`、`rm`、镜像、`-d`、`--gui` 报"此宿主上还没有"并以 125 退出。`exec` 后来实现了（5.1）。
 - 控制通道的协议在 `core/instance/control.{h,c}`（单元测试 `tests/core/test_control.c`），Linux 的传输在 `host/linux/control.{h,c}`：`$VMIA_HOME/run/NAME` 下的 Unix socket。快照经通道流回客户端，由客户端写 `FILE.partial`、`fsync`、改名发布，实例从不替客户端打开宿主路径。FIFO 和 `ELFRUN_CONTROL` 已删除。
 - **名字和端点归 broker。** 实例在有任何进程之前先占名字，broker 持有监听 socket，在自己的 `poll` 循环里收客户端的命令行（从不等某个客户端：不说话的客户端只占一个位置），实例结束时删掉 socket。`stop` 由 broker 自己执行，所以不管 guest 在做什么都能结束实例。其余命令（快照、设备）连同连接一起经一对 socket 交给实例的第一个进程（`linux_control_hand`/`linux_control_take`，协议上是 `kernel_control_serve_command`）：今天只有它能冻结 guest。`vmia ps` 列出 `$VMIA_HOME/run` 里有应答的名字，并清掉死实例留下的 socket。
 - 调试开关在各自的层里登记（`x86_shadow_debug_options`、`linux_shadow_debug_options`、`linux_syscall_filter_debug_options`、`host_file_debug_options`、worker 的 `test-hooks`），`vmia run --debug help` 列出全部。
@@ -190,7 +216,7 @@ $VMIA_HOME/
 **第 2 步的后一半还没做：**
 
 - 快照仍由第一个进程自己拍，所以仍只对单进程实例成立。多进程快照是 broker 经成员通道让各 worker 冻结并交出状态（[13-broker.md](13-broker.md) 第 11 节），端点已经在 broker，客户端和协议不用再变。
-- `vmia exec`、`vmia rm`、`-d`。`exec` 需要"从实例之外在实例里起一个进程"这条今天没有的路径：Linux 的 worker 状态（挂载表、引擎）靠 fork 继承，新成员得由第一个进程（或 zygote）代为 fork，标准流经控制通道用 `SCM_RIGHTS` 传进去。
+- `vmia rm`、`-d`。`vmia exec` 在 Linux 上已实现（5.1）：第一个进程收下请求，由 zygote fork，标准流经控制通道用 `SCM_RIGHTS` 传进去；`-t` 还没有。
 - `core/trace.c` 还有一处 `getenv("ELFRUN_TRACE")` 的惰性回退，macOS worker 在用，第 4 步删除；`check_layout.sh` 的"`runtime/` 里不得出现 `getenv`"规则等三个宿主都迁完再加。
 - macOS 的 worker 经 `worker/unmigrated_debug.h` 把 `ELFRUN_SHADOW_BANKS`、`_FAULTS`、`_CHECKED` 三个环境变量转成调试开关，因为引擎已经只认开关；第 4 步删掉这座桥。这部分**只编译过**。
 - 其余设计文档里凡是写 Linux、Windows worker 的 `ELFRUN_*` 变量和旧选项的地方，按第 3 节的表读；各篇在下次改到它们时更新。
@@ -204,7 +230,7 @@ $VMIA_HOME/
 - **名字和端点归启动器**（它是实例的 broker），与 Linux 相同，与第 5 节一致（`host/win32/control.{h,c}`）。启动器在实例有进程之前占名；每个客户端一条线程（至多 8 个同时，不说话的客户端只占一个位置），读出命令行。`stop` 由启动器自己执行：先答复，再 `TerminateJobObject` 结束实例的全部进程，`vmia run` 以 137 返回，不管 guest 在做什么。其余命令（快照、设备）要冻结 guest 或用到实例的设备，只有第一个 worker 能做：启动器把这条连接的句柄复制进 worker（`DuplicateHandle`，相当于 Linux 的 `SCM_RIGHTS`），连同命令行经一条 worker 启动时继承的匿名管道交过去，worker 用 `kernel_control_serve_command` 直接答复客户端。worker 的 `ControlHost.stop` 是空的。在 wine 下验证过：把 worker 用 SIGSTOP 冻住、同时挂着一个快照请求，`stop` 仍然结束实例，那个快照请求得到"实例没有答复就走了"。整会话快照（多进程）保留原有实现，经同一条通道；成员抓取失败的原因现在回给请求快照的客户端（原来只打在 guest 的标准错误上，客户端看到的是"cannot capture session guest N"）。
 - **`vmia device`**（第 8 节第 2 项就此确定）：`vmia device list` 列宿主的设备（Windows 上是音频端点；Linux 上还没有可列的），`vmia device NAME WORDS...` 把词用空格连成一条命令经控制通道交给实例：`camera-attach|detach`、`audio-attach|detach`、`audio-select output|input ID`。命令的含义归实例里拥有那个设备的层，命令行不认识它们。
 - 调试开关：引擎的 `shadow-banks`、`shadow-faults`、`shadow-unchecked`，`host/win32/memory.c` 的 `no-placeholders`，worker 的 `shadow-stats`、`shadow-trace`、`shadow-no-share`。fork 出来的进程经 `ForkProcess` 继承，不重新解析。
-- 在 Windows 上报错的：`-d`、`-p`、`--gui`、`--root` 的 `cache=` 模式、不是本机架构的 `--platform`；`shell`、`exec`、`rm` 与 Linux 相同，还没有。这些现在由能力表和 `run_spec_check` 决定（第 4 节），不在启动器里。
+- 在 Windows 上报错的：`-d`、`-p`、`--gui`、`--root` 的 `cache=` 模式、不是本机架构的 `--platform`；`shell`、`rm` 与 Linux 相同，还没有；`exec` Linux 已有，Windows 还没有（5.1）。这些现在由能力表和 `run_spec_check` 决定（第 4 节），不在启动器里。
 - **两个宿主今天仍然不同、而且该不同的**（能力表里写明的）：Linux 没有空根（`scratch`、不带 `--root` 的恢复）、音频和串口，沙箱只有 `none`；Windows 没有 `-p` 和 `cache=`，默认沙箱是 `appcontainer`。**不该不同、还没收的**：`--root FILE` 是 rootfs 包、目录根上的 `--upper` 只有 Linux 有，这两件事要先看宿主上的路径才能判断，仍在各自的宿主里（"根是什么"成为 `RunSpec` 的概念时一起收）；`WindowsWorkerOptions` 仍是 `RunSpec` 之外的一个结构，等 macOS 的启动通道也摆出来时再定它的形状。
 - **验证情况。** wine 下运行过：检查 S（`wine_smoke.sh`）、N、M、R，以及手工的 `--name`/`ps`/`snapshot`/`stop`/`restore`/`device list`。**只编译过**：ARM64 的 `vmia-arm64.exe`。**没有运行过**：真 Windows 上的任何东西（AppContainer 路径 wine 不走）、`tests/elf-runtime` 里走 Windows 启动器的脚本（`suite.py`、`baseline_probe.py`、`serial_probe.py`、`usb_camera.py`、`windows_audio_hotplug.py`、`windows_session_checkpoint.py`，需要 Windows 或 CrossOver，只改了命令行并通过 `py_compile`）。
 
