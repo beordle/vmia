@@ -1,5 +1,5 @@
-#ifndef ELF_RUNTIME_CORE_IMAGE_H
-#define ELF_RUNTIME_CORE_IMAGE_H
+#ifndef ELF_RUNTIME_CORE_TASK_IMAGE_H
+#define ELF_RUNTIME_CORE_TASK_IMAGE_H
 
 // Program images the processes of an instance share (refactor/26-shared-images.md).
 //
@@ -40,6 +40,7 @@
 
 #include "core/fd/sys_file.h"
 #include "core/guest.h"
+#include "core/instance/image_table.h"
 #include "core/types.h"
 
 #include <stdatomic.h>
@@ -49,48 +50,12 @@ struct Instance;
 struct MmSpace;
 struct GuestFileDescription;
 
-enum {
-    // Images the table holds at once.
-    KERNEL_IMAGES = 64,
-};
 #define KERNEL_IMAGE_IDLE_BYTES (UINT64_C(256) << 20)
 // How coarse the change times of a file whose file system does not say are taken to be
 // (KernelFileOps.time_granularity): more than the coarsest clock of a file system that keeps them
 // (FAT's, 2 s). Too long costs nothing but a cache miss: a file changed that lately is copied for
 // its process alone, as every image was before.
 #define KERNEL_IMAGE_UNKNOWN_GRANULARITY_NS (INT64_C(3) * 1000000000)
-
-// What an image is: its file's identity and its layout. Equal keys, equal bytes.
-typedef struct {
-    uint64_t dev, ino, size;
-    int64_t mtime_sec, mtime_nsec, ctime_sec, ctime_nsec;
-    uint64_t page_size, span;
-} KernelImageKey;
-
-typedef struct {
-    uint32_t used;
-    uint32_t generation; // bumped each time the slot is used again: the image object's key has it
-    int64_t handle;      // the broker's hold of the host memory object (Instance.hold_handle)
-    uint64_t last_use;   // KernelImageTable.clock when a process last mapped it
-    // Whether the key names the file in every instance, not this one's alone: the file is a host
-    // file, whose stat is the host's (a tmpfs's or an image file system's inode numbers are the
-    // instance's). Persisted translations of the image's code need it
-    // (refactor/30-persistent-translations.md).
-    uint32_t persistent;
-    // The image has no memory object: the processes map its file's pages themselves
-    // (kernel_image_fill's direct way), and the slot only names the image (its object, its key).
-    uint32_t direct;
-    KernelImageKey key;
-} KernelImageSlot;
-
-// In the instance's shared memory (core/instance/instance.h); zeroed is empty. Host state: no
-// snapshot saves it.
-typedef struct KernelImageTable {
-    _Atomic uint32_t lock; // kernel_ptable_lock_word
-    uint32_t reserved;
-    uint64_t clock;
-    KernelImageSlot slots[KERNEL_IMAGES];
-} KernelImageTable;
 
 // The file a loader loads an image from: its bytes, with the stat it had when they were read
 // (KernelFileBytes.status), which the image must still match, and the file open (NULL: the
