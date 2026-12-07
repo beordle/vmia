@@ -23,7 +23,3 @@ core/net/socket.c <sys/un.h>
 core/net/socket.c <unistd.h>
 core/net/socket.c <winsock2.h>
 core/net/socket.c <ws2tcpip.h>
-core/ipc/sysvipc.c <sched.h>
-core/ipc/sysvipc.c <sys/file.h>
-core/ipc/sysvipc.c <sys/mman.h>
-core/ipc/sysvipc.c <unistd.h>

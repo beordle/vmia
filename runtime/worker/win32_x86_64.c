@@ -1623,9 +1623,15 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     }
 }
 
+// GuestHost.map_file: shmat's mapping of a System V segment's file.
+static int64_t map_file(KernelTask *task, const GuestFdResource *file, const uint64_t args[6]) {
+    (void)task;
+    return windows_image_map_shared(&worker.image, file, args);
+}
+
 static const GuestHost windows_host = {
     .files = &worker.files, .kernel_files = &worker.kernel_files, .operation = operation, .clone_fs_vfork = 1,
-    .events = &windows_fd_events,
+    .events = &windows_fd_events, .map_file = map_file,
 };
 
 static void dump_shadow_stats_if_enabled(void) {

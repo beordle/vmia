@@ -16,6 +16,7 @@
 #include "core/instance/channel.h"
 #include "core/instance/camera.h"
 #include "core/instance/code_share.h"
+#include "core/ipc/sysvipc.h"
 #include "core/fs/dcache.h"
 #include "core/fd/fd_table.h"
 #include "core/fd/file_lock.h"
@@ -142,7 +143,10 @@ struct Instance {
     // workers mount is one of its mounts, by name. NULL where the instance has no shared memory:
     // each process then keeps its tmpfs to itself.
     KernelTmpStore *tmpfs;
-    KernelTmpFs *tmpfs_rights_views; // local views by store mount index, for descriptors received by ID
+    KernelTmpFs *tmpfs_rights_views;
+    // The instance's System V IPC records (core/ipc/sysvipc.h). NULL where the instance has no
+    // shared memory: the process then keeps records of its own.
+    KernelSysvArea *sysv; // local views by store mount index, for descriptors received by ID
     // The journal of changes to names the directory entry cache keeps (core/fs/dcache.h), through
     // which a process hears of what the others changed. NULL where the instance has no shared
     // memory: core/ then trusts no file system's names but an immutable one's.
@@ -180,8 +184,8 @@ struct Instance {
     KernelPipePayloads *pipe_payloads;
     // Optional host commitment of newly used pages in a reserved pipe payload.
     int (*commit_pipe_payload)(void *bytes, size_t size);
-    // signal_send and shared_object (ARCHITECTURE.md) join when their callers move here: the
-    // macOS worker's signals with its remote implementation, SysV IPC with 7.3.
+    // signal_send (ARCHITECTURE.md) joins when its caller moves here: the macOS worker's signals
+    // with its remote implementation.
 };
 
 // ---- The instance in memory its processes map (core/instance/instance_local.c) ---------------------------
@@ -245,6 +249,7 @@ typedef struct {
     KernelNetlinkShared netlink; // transient, as the uevents
     KernelPerfShared perf; // transient: a snapshot refuses while it holds an event
     KernelCodeShare code_share; // host state too: the engine's shared translations (core/instance/code_share.h)
+    KernelSysvArea sysv;        // System V IPC (core/ipc/sysvipc.h)
     // Transient, and last: see above.
     KernelChannelPayloads payloads;
     // Last so a Windows instance can commit everything before the pipe buffers at startup.

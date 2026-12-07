@@ -416,9 +416,7 @@ static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *
     return windows_mmap_file(&image->memory, &image->allocations, args, source);
 }
 
-static int64_t map_shared_file(WindowsImage *image, GuestFdTable *files, int fd, const uint64_t args[6]) {
-    const GuestFdResource *file = guest_fd_get(files, fd);
-    if (!file) return -LINUX_EBADF;
+int64_t windows_image_map_shared(WindowsImage *image, const GuestFdResource *file, const uint64_t args[6]) {
     if (kernel_tmpfs_is_memfd(file)) return kernel_tmpfs_memfd_map(file, args, map_memfd, image);
     const void *bytes;
     size_t size;
@@ -464,8 +462,10 @@ int64_t windows_image_mmap(const WindowsLoader *loader, WindowsImage *image, Gue
     args[3] &= ~(uint64_t)(MAP_DENYWRITE | MAP_EXECUTABLE);
     uint64_t flags = args[3];
     uint64_t type = flags & MAP_TYPE;
-    if (!(flags & MAP_ANONYMOUS) && (type == MAP_SHARED || type == MAP_SHARED_VALIDATE))
-        return map_shared_file(image, files, (int)(uint32_t)args[4], args);
+    if (!(flags & MAP_ANONYMOUS) && (type == MAP_SHARED || type == MAP_SHARED_VALIDATE)) {
+        const GuestFdResource *file = guest_fd_get(files, (int)(uint32_t)args[4]);
+        return file ? windows_image_map_shared(image, file, args) : -LINUX_EBADF;
+    }
     if (flags != MAP_FILE_PRIVATE && flags != MAP_FILE_FIXED && flags != MAP_BSS_FIXED) {
         return windows_mmap(&image->memory, &image->allocations, args);
     }

@@ -154,6 +154,7 @@ void kernel_process_exit(KernelProcess *process, int32_t status) {
     KernelProcessTable *table = kernel_process_table(process);
     if (table) {
         kernel_instance_file_locks_reap(process->instance, process->pid);
+        kernel_sysv_process_exit(process->instance, process->pid);
         kernel_ptable_exit(table, process->pid, status);
     }
 }

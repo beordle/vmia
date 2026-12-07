@@ -232,18 +232,18 @@
     BOTH(sched_get_priority_min, 147, 126, NONE, 0)                                \
     BOTH(setpriority, 141, 140, NONE, 0)                                           \
     BOTH(getpriority, 140, 141, NONE, 0)                                           \
-    A64(msgget, 186, MMR, 0)                                                       \
-    A64(msgctl, 187, MMR, 0)                                                       \
-    A64(msgrcv, 188, MMR, BLOCK)                                                   \
-    A64(msgsnd, 189, MMR, BLOCK)                                                   \
-    A64(semget, 190, MMR, 0)                                                       \
-    A64(semctl, 191, MMR, 0)                                                       \
-    A64(semtimedop, 192, MMR, BLOCK)                                               \
-    A64(semop, 193, MMR, BLOCK)                                                    \
-    A64(shmget, 194, MMR, 0)                                                       \
-    A64(shmctl, 195, MMR, 0)                                                       \
-    A64(shmat, 196, MMW, 0)                                                        \
-    A64(shmdt, 197, MMW, 0)                                                        \
+    BOTH(msgget, 68, 186, MMR, 0)                                                  \
+    BOTH(msgctl, 71, 187, MMR, 0)                                                  \
+    BOTH(msgrcv, 70, 188, MMR, BLOCK)                                              \
+    BOTH(msgsnd, 69, 189, MMR, BLOCK)                                              \
+    BOTH(semget, 64, 190, MMR, 0)                                                  \
+    BOTH(semctl, 66, 191, MMR, 0)                                                  \
+    BOTH(semtimedop, 220, 192, MMR, BLOCK)                                         \
+    BOTH(semop, 65, 193, MMR, BLOCK)                                               \
+    BOTH(shmget, 29, 194, MMR, 0)                                                  \
+    BOTH(shmctl, 31, 195, MMR, 0)                                                  \
+    BOTH(shmat, 30, 196, MMW, 0)                                                   \
+    BOTH(shmdt, 67, 197, MMW, 0)                                                   \
     /* Time */                                                                     \
     BOTH(nanosleep, 35, 101, MMR, BLOCK)                                           \
     BOTH(getitimer, 36, 102, MMR, 0)                                               \

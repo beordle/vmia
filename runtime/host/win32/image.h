@@ -124,6 +124,9 @@ void windows_image_release(WindowsImage *image);
 // (mapped whole, as windows_image_build maps a program), then the MAP_FIXED segment and bss
 // mappings that loader asks for in it, which are already there; any other private file mapping is
 // a copy. The address or a negative Linux errno.
+// A shared mapping of open file `file` (mmap's `args`, the descriptor unused): what a shared
+// mmap of a descriptor maps, and what shmat maps (GuestHost.map_file).
+int64_t windows_image_map_shared(WindowsImage *image, const GuestFdResource *file, const uint64_t args[6]);
 int64_t windows_image_mmap(const WindowsLoader *loader, WindowsImage *image, GuestFdTable *files,
                            const uint64_t args[6]);
 

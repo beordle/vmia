@@ -5,11 +5,7 @@
 #
 # Windows host directories do not support mknod for FIFOs.
 fifo-fork-host
-# G7: no SysV IPC and no POSIX message queues (ENOSYS).
-sysv-shm-fork
-sysv-sem-fork
-sysv-sem-undo
-sysv-msg-fork
+# G7: no POSIX message queues (ENOSYS). (SysV IPC is the instance's: runtime/refactor/28-sysv-ipc.md.)
 mqueue
 # G9: as on the Linux worker.
 prlimit-other
