@@ -7,7 +7,11 @@
 // woken and cut short by signals, waitpid for a child that takes its time, nanosleep and
 // clock_nanosleep, sigsuspend, pause and sigtimedwait, and the System V waits: msgrcv, msgsnd on a
 // full queue, semop and semtimedop (woken from a thread and from another process, cut by a signal
-// whatever SA_RESTART says, counted by GETNCNT while they wait, timed out, ended by IPC_RMID).
+// whatever SA_RESTART says, counted by GETNCNT while they wait, timed out, ended by IPC_RMID);
+// and AF_UNIX sockets: recv, recvfrom and recvmsg woken, cut by a signal with and without
+// SA_RESTART, timed out by SO_RCVTIMEO, MSG_WAITALL gathered from two sends, accept woken by a
+// connect, and a blocking stream send larger than the socket holds, through write and sendmsg,
+// carrying SCM_RIGHTS, drained slowly, or cut short by a signal.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -24,6 +28,8 @@
 #include <sys/ipc.h>
 #include <sys/msg.h>
 #include <sys/sem.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <sys/select.h>
 #include <sys/stat.h>
@@ -894,6 +900,181 @@ static void sysv(void) {
     semctl(sysv_set, 0, IPC_RMID);
 }
 
+// ---- AF_UNIX sockets ----
+
+typedef struct {
+    int fd;
+    long delay;
+    size_t total; // drain this much, `chunk` at a time, `delay` ms between
+    size_t chunk;
+    unsigned sum;
+    int rights; // SCM_RIGHTS seen
+} SocketDrain;
+
+static void *drain_socket(void *arg) {
+    SocketDrain *d = arg;
+    static char buffer[65536];
+    size_t got = 0;
+    while (got < d->total) {
+        pause_ms(d->delay);
+        char control[CMSG_SPACE(4 * sizeof(int))];
+        struct iovec v = {buffer, d->chunk < sizeof(buffer) ? d->chunk : sizeof(buffer)};
+        struct msghdr m = {.msg_iov = &v, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control)};
+        ssize_t n = recvmsg(d->fd, &m, 0);
+        if (n <= 0) break;
+        for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c))
+            if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+                int count = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+                d->rights += count;
+                for (int i = 0; i < count; ++i) close(((int *)CMSG_DATA(c))[i]);
+            }
+        for (ssize_t i = 0; i < n; ++i) d->sum = d->sum * 31 + (unsigned char)buffer[i];
+        got += (size_t)n;
+    }
+    d->total = got;
+    return NULL;
+}
+
+static unsigned pattern_sum(const char *bytes, size_t length) {
+    unsigned sum = 0;
+    for (size_t i = 0; i < length; ++i) sum = sum * 31 + (unsigned char)bytes[i];
+    return sum;
+}
+
+static void *connect_later(void *arg) {
+    pause_ms(50);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un *address = arg;
+    int result = connect(fd, (struct sockaddr *)address, sizeof(*address));
+    pause_ms(50);
+    close(fd);
+    return (void *)(intptr_t)result;
+}
+
+static void unix_sockets(void) {
+    int pair[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
+    char byte = 0;
+    Later l = {.fd = pair[1], .delay = 50, .length = 3};
+    pthread_t thread = start(&l);
+    char got[64];
+    ssize_t n = recv(pair[0], got, sizeof(got), 0);
+    pthread_join(thread, NULL);
+    printf("unix recv woken: %zd\n", n);
+
+    for (int restart = 0; restart < 2; ++restart) {
+        catch_alarm(restart);
+        Later cut = {.fd = pair[1], .delay = 50, .length = 2, .target = pthread_self(), .signal_first = 1};
+        thread = start(&cut);
+        n = recv(pair[0], got, sizeof(got), 0);
+        int error = n < 0 ? errno : 0;
+        pthread_join(thread, NULL);
+        if (n < 0) n = recv(pair[0], got, sizeof(got), 0);
+        printf("unix recv with a signal, %s: %s, then %zd\n", restart ? "SA_RESTART" : "no restart",
+               error ? strerror(error) : "received", n);
+    }
+
+    // SO_RCVTIMEO: EAGAIN when it should, blocked signals notwithstanding.
+    struct sigaction quiet = {.sa_handler = handler};
+    sigaction(SIGUSR2, &quiet, NULL);
+    sigset_t usr2, old;
+    sigemptyset(&usr2);
+    sigaddset(&usr2, SIGUSR2);
+    pthread_sigmask(SIG_BLOCK, &usr2, &old);
+    struct timeval limit = {0, 100000};
+    setsockopt(pair[0], SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
+    Kicker k = {.target = pthread_self()};
+    pthread_create(&thread, NULL, kick, &k);
+    struct timespec began;
+    clock_gettime(CLOCK_MONOTONIC, &began);
+    n = recv(pair[0], got, sizeof(got), 0);
+    int error = n < 0 ? errno : 0;
+    long took = elapsed_ms(&began);
+    k.stop = 1;
+    pthread_join(thread, NULL);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    printf("unix SO_RCVTIMEO: %s, %s\n", strerror(error), took >= 100 && took < 1000 ? "on time" : "not on time");
+    limit = (struct timeval){0, 0};
+    setsockopt(pair[0], SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
+
+    // MSG_WAITALL gathers two sends, the second later.
+    write(pair[1], "abcd", 4);
+    l = (Later){.fd = pair[1], .delay = 50, .length = 4};
+    thread = start(&l);
+    n = recv(pair[0], got, 8, MSG_WAITALL);
+    pthread_join(thread, NULL);
+    printf("unix MSG_WAITALL: %zd %.4s\n", n, got);
+
+    // A blocking send larger than the socket holds, drained slowly: all of it, in order, through
+    // write and through sendmsg with a descriptor, which arrives once.
+    size_t big = 1 << 20;
+    char *bytes = malloc(big);
+    for (size_t i = 0; i < big; ++i) bytes[i] = (char)(i * 7 + i / 4096);
+    for (int with_rights = 0; with_rights < 2; ++with_rights) {
+        size_t expected = with_rights ? big : 512 * 1024;
+        SocketDrain d = {.fd = pair[0], .delay = 1, .total = expected, .chunk = 32768};
+        pthread_create(&thread, NULL, drain_socket, &d);
+        ssize_t sent;
+        if (with_rights) {
+            char control[CMSG_SPACE(sizeof(int))];
+            struct iovec v = {bytes, big};
+            struct msghdr m = {.msg_iov = &v, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control)};
+            struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+            c->cmsg_level = SOL_SOCKET;
+            c->cmsg_type = SCM_RIGHTS;
+            c->cmsg_len = CMSG_LEN(sizeof(int));
+            int fd = pair[1];
+            memcpy(CMSG_DATA(c), &fd, sizeof(fd));
+            sent = sendmsg(pair[1], &m, 0);
+        } else {
+            sent = write(pair[1], bytes, 512 * 1024);
+        }
+        pthread_join(thread, NULL);
+        printf("unix %s: sent %zd, received %zu, %s, rights %d\n", with_rights ? "sendmsg of 1 MiB with a descriptor"
+               : "write of 512 KiB", sent, d.total, d.sum == pattern_sum(bytes, expected) ? "intact" : "corrupt",
+               d.rights);
+    }
+
+    // The same cut short by a signal: what went before it.
+    catch_alarm(0);
+    l = (Later){.delay = 50, .target = pthread_self(), .signal_first = 1};
+    thread = start(&l);
+    ssize_t sent = send(pair[1], bytes, big, 0);
+    error = sent < 0 ? errno : 0;
+    pthread_join(thread, NULL);
+    printf("unix send cut by a signal: %s\n", sent > 0 && (size_t)sent < big ? "a part" : error ? strerror(error) : "all");
+    free(bytes);
+    close(pair[0]);
+    close(pair[1]);
+
+    // accept waits for a connect.
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    snprintf(address.sun_path, sizeof(address.sun_path), "/dev/shm/park-unix-%d", (int)getpid());
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    bind(listener, (struct sockaddr *)&address, sizeof(address));
+    listen(listener, 4);
+    pthread_create(&thread, NULL, connect_later, &address);
+    int accepted = accept(listener, NULL, NULL);
+    void *connected;
+    pthread_join(thread, &connected);
+    printf("unix accept woken: %d, connect %d\n", accepted >= 0, (int)(intptr_t)connected);
+    if (accepted >= 0) close(accepted);
+    close(listener);
+    unlink(address.sun_path);
+
+    // A datagram socket's recvfrom.
+    int dgram[2];
+    socketpair(AF_UNIX, SOCK_DGRAM, 0, dgram);
+    l = (Later){.fd = dgram[1], .delay = 50, .length = 5};
+    thread = start(&l);
+    n = recvfrom(dgram[0], got, sizeof(got), 0, NULL, NULL);
+    pthread_join(thread, NULL);
+    printf("unix datagram recvfrom woken: %zd\n", n);
+    close(dgram[0]);
+    close(dgram[1]);
+    (void)byte;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     woken_read();
@@ -917,5 +1098,6 @@ int main(void) {
     sleeps();
     signal_waits();
     sysv();
+    unix_sockets();
     return 0;
 }

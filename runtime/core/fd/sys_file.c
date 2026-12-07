@@ -2207,8 +2207,12 @@ static int64_t transfer_at_position(KernelFiles *files, GuestFdResource resource
         unsigned char unused;
         return stream_transfer(files, resource, &unused, 0, writing);
     }
-    // A blocking pipe write that parked once it had written some (below) goes on from there.
+    // A blocking pipe write that parked once it had written some (below) goes on from there. A
+    // file that parks with progress of its own (an AF_UNIX stream send) goes on by itself.
     int64_t resumed = writing ? kernel_park_redo(kernel_current) : -1;
+    KernelStat resumed_status;
+    if (resumed > 0 && (stat_resource(&resource, &resumed_status) || (resumed_status.mode & MODE_TYPE) != MODE_FIFO))
+        resumed = -1;
     int64_t done = resumed > 0 ? resumed
         : writing ? guest_stream_writev(memory, resource, vectors, count, stream_transfer, files)
                   : guest_stream_readv(memory, resource, vectors, count, stream_transfer, files);

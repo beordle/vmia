@@ -16,6 +16,7 @@
 #include "core/instance/instance.h"
 #include "core/event/epoll.h"
 #include "core/event/kernel_lock.h"
+#include "core/event/park.h"
 #include "core/event/shared_pipe.h"
 #include "core/net/socket.h"
 #include "core/task/sys_signal.h"
@@ -150,11 +151,74 @@ int kernel_unix_file_adopt(KernelUnix *view, uint32_t ref, unsigned open_flags, 
 // when to try again.
 typedef int64_t (*Attempt)(UnixFile *file, void *context, uint32_t *wait);
 
+// Whether the call may park now (core/event/park.h), with what it has done so far: if so, it has
+// recorded that for its run again. NULL: it has done nothing a run again would not redo.
+typedef int (*Parkable)(void *context);
+
+// Another endpoint's wake point a parked call waits on (a full receiver's, a listener's): the park
+// keeps the watch until the call runs again.
+typedef struct {
+    KernelWakeWatch watch;
+    KernelWake *wake;
+} BorrowedWatch;
+
+static void borrowed_release(void *object) {
+    BorrowedWatch *borrowed = object;
+    kernel_wake_unwatch(borrowed->wake, &borrowed->watch);
+    free(borrowed);
+}
+
+enum { PARK_DONE = 1, PARK_AGAIN = 0, PARK_SLEEP = -1 };
+
+// One try with the park's waiter on `point`'s watch: PARK_DONE with *result (the try's own, or
+// KERNEL_PARK, or -EINTR: a signal is pending), PARK_AGAIN to look at another endpoint
+// (*wait), or PARK_SLEEP when the call cannot park and sleeps instead.
+static int park_try(UnixFile *file, KernelWakePoint *point, uint32_t *wait, uint32_t interest, Attempt attempt,
+                    void *context, Parkable parkable, int64_t deadline, int64_t *result) {
+    KernelTask *task = kernel_current;
+    KernelUnix *view = file->view;
+    KernelParkWait *slot = kernel_park_reserve(task, 1);
+    if (!slot) return PARK_SLEEP;
+    BorrowedWatch *borrowed = NULL;
+    KernelWaiterQueue *queue = &file->local->watch.queue;
+    if (*wait != file->ref) {
+        if (!(borrowed = malloc(sizeof(*borrowed)))) return PARK_SLEEP;
+        borrowed->wake = view->wake;
+        kernel_wake_watch(view->wake, &borrowed->watch, point);
+        queue = &borrowed->watch.queue;
+    }
+    slot->queue = queue;
+    slot->waiter.interest_mask = interest | GUEST_EVENT_ERR | GUEST_EVENT_HUP | GUEST_EVENT_RDHUP;
+    kernel_wq_add(queue, &slot->waiter);
+    kernel_wake_arm(view->wake, point);
+    uint32_t again = *wait;
+    *result = attempt(file, context, &again);
+    int outcome = *result != -LINUX_EAGAIN ? PARK_DONE : again != *wait ? PARK_AGAIN : PARK_SLEEP;
+    if (outcome == PARK_SLEEP && (!parkable || parkable(context))) {
+        *result = kernel_park_hold(task, 1, 0, NULL, deadline); // -EINTR takes the waiter off
+        if (*result == KERNEL_PARK && borrowed) {
+            slot->kept = borrowed;
+            slot->release = borrowed_release;
+            borrowed = NULL;
+        }
+        outcome = PARK_DONE;
+    } else {
+        kernel_park_drop(slot, 1);
+    }
+    if (borrowed) borrowed_release(borrowed);
+    *wait = again;
+    return outcome;
+}
+
 // Tries until completion, an error, a signal, or the socket's deadline. The caller decides
-// whether any transferred bytes take precedence over a wait error.
+// whether any transferred bytes take precedence over a wait error. Where the call may park, it
+// parks rather than sleeps (`parkable` says whether it can now), and runs again from the start,
+// its deadline the one it began with.
 static int64_t wait_for(UnixFile *file, int nonblock, KernelTimeval timeout, uint32_t interest, Attempt attempt,
-                        void *context) {
+                        void *context, Parkable parkable) {
+    int parking = kernel_park_may(kernel_current);
     int64_t deadline = nonblock ? 0 : guest_socket_timeout_deadline(timeout);
+    if (parking && deadline > 0) deadline = kernel_park_fixed(kernel_current, deadline);
     uint32_t wait = file->ref;
     int64_t result = attempt(file, context, &wait);
     if (result != -LINUX_EAGAIN || !deadline) return result;
@@ -167,6 +231,13 @@ static int64_t wait_for(UnixFile *file, int nonblock, KernelTimeval timeout, uin
         if (!point) { // gone meanwhile: try again
             result = attempt(file, context, &wait);
             if (result != -LINUX_EAGAIN) break;
+            continue;
+        }
+        if (parking) {
+            int outcome = park_try(file, point, &wait, interest, attempt, context, parkable, deadline, &result);
+            if (outcome == PARK_DONE) break;
+            if (outcome == PARK_AGAIN) continue;
+            parking = 0;
             continue;
         }
         KernelWakeWatch other;
@@ -226,7 +297,8 @@ typedef struct {
     const KernelUnixName *to;
     const KernelUnixRight *rights;
     unsigned right_count;
-    int rights_sent;
+    int rights_sent;   // they went with the first bytes, in this run or one before it parked
+    int rights_handed; // this run's references of them went with the message
     const KernelUnixCredentials *given; // a send's own SCM_CREDENTIALS, else NULL
     KernelUnixRight *received; // a receive's files
     unsigned capacity;
@@ -278,7 +350,8 @@ static int64_t try_send(UnixFile *file, void *context, uint32_t *wait) {
     int64_t result = kernel_unix_send(file->view, file->ref, transfer->to, transfer->host, count, total,
                                       with_rights ? transfer->rights : NULL, with_rights ? transfer->right_count : 0,
                                       &identity, limit, wait);
-    if (result >= 0 && with_rights && (result > 0 || file->type != KERNEL_UNIX_STREAM)) transfer->rights_sent = 1;
+    if (result >= 0 && with_rights && (result > 0 || file->type != KERNEL_UNIX_STREAM))
+        transfer->rights_sent = transfer->rights_handed = 1;
     if (result > 0 && file->type == KERNEL_UNIX_STREAM) {
         transfer->done += (size_t)result;
         // A blocking stream send sends it all: the rest waits for room.
@@ -289,10 +362,26 @@ static int64_t try_send(UnixFile *file, void *context, uint32_t *wait) {
     return result;
 }
 
+// A send that waits for room parks with what it sent, and goes on from there when it runs again
+// (send_resumed).
+static int send_parkable(void *context) {
+    const Transfer *transfer = context;
+    kernel_park_progress(kernel_current, (int64_t)transfer->done);
+    return 1;
+}
+
+// What a send that parked had sent: its rights went with its first bytes.
+static size_t send_resumed(void) {
+    int64_t done = kernel_park_redo(kernel_current);
+    return done > 0 ? (size_t)done : 0;
+}
+
 // A send of `transfer`: what it returns, with SIGPIPE for EPIPE unless MSG_NOSIGNAL.
 static int64_t send_transfer(UnixFile *file, Transfer *transfer, int nonblock) {
-    int64_t result = wait_for(file, nonblock, timeout_of(file, 1), GUEST_EVENT_OUT, try_send, transfer);
-    if (result < 0 && transfer->done) result = (int64_t)transfer->done; // what went before the error
+    if ((transfer->done = send_resumed())) transfer->rights_sent = 1;
+    int64_t result = wait_for(file, nonblock, timeout_of(file, 1), GUEST_EVENT_OUT, try_send, transfer, send_parkable);
+    // What went before the error; a parked one carries it to its run again.
+    if (result < 0 && result != KERNEL_PARK && transfer->done) result = (int64_t)transfer->done;
     if (result == -LINUX_EPIPE && !(transfer->flags & LINUX_MSG_NOSIGNAL))
         kernel_signal_broken_pipe(kernel_current);
     return result;
@@ -327,6 +416,24 @@ static int64_t try_receive(UnixFile *file, void *context, uint32_t *wait) {
     }
 }
 
+// A receive parks before it has taken anything, or, once it has, where it writes straight into
+// guest memory (recvmsg, recvfrom): it keeps what the first part said (the message's credentials,
+// sender) and goes on from there. A read through a staging buffer that took some sleeps instead:
+// what the buffer holds would be lost. One that took rights does not wait (they end a stream read).
+static const char receive_tag = 0;
+
+static int receive_parkable(void *context) {
+    const Transfer *transfer = context;
+    if (!transfer->done) return 1;
+    if (!transfer->memory || transfer->info.right_count) return 0;
+    KernelUnixReceived *kept = malloc(sizeof(*kept));
+    if (!kept) return 0;
+    *kept = transfer->info;
+    if (kernel_park_keep(kernel_current, kept, free, &receive_tag)) return 0; // the keep freed it
+    kernel_park_progress(kernel_current, (int64_t)transfer->done);
+    return 1;
+}
+
 static int64_t receive_transfer(UnixFile *file, Transfer *transfer, int nonblock) {
     if (transfer->flags & LINUX_MSG_ERRQUEUE) return -LINUX_EAGAIN; // AF_UNIX has no error queue
     if (file->type == KERNEL_UNIX_STREAM) {
@@ -337,8 +444,15 @@ static int64_t receive_transfer(UnixFile *file, Transfer *transfer, int nonblock
         }
         transfer->receive_target = (size_t)target < transfer->total ? (size_t)target : transfer->total;
     }
-    int64_t result = wait_for(file, nonblock, timeout_of(file, 0), GUEST_EVENT_IN, try_receive, transfer);
-    if (result < 0 && transfer->done) result = (int64_t)transfer->done;
+    KernelUnixReceived *kept = kernel_park_may(kernel_current) ? kernel_park_reclaim(kernel_current, &receive_tag) : NULL;
+    if (kept) {
+        transfer->info = *kept;
+        transfer->done = (size_t)kernel_park_redo(kernel_current);
+        free(kept);
+    }
+    int64_t result = wait_for(file, nonblock, timeout_of(file, 0), GUEST_EVENT_IN, try_receive, transfer,
+                              receive_parkable);
+    if (result < 0 && result != KERNEL_PARK && transfer->done) result = (int64_t)transfer->done;
     return result;
 }
 
@@ -930,12 +1044,14 @@ static int64_t send_message(UnixFile *file, const GuestSockets *sockets, const G
     KernelUnixRight rights[KERNEL_UNIX_SCM_MAX];
     // Keep local source descriptions live while a blocking send releases the FD lock.
     GuestFileDescription *source_files[KERNEL_UNIX_SCM_MAX] = {0};
+    // A send that parked sent its rights with its first bytes: they are not taken again.
+    if (kernel_park_redo(kernel_current) > 0) right_count = 0;
     if (right_count && (error = collect_rights(file, sockets, fds, right_count, rights, source_files))) return error;
     Transfer transfer = {.memory = sockets->memory, .vectors = vectors, .count = count, .total = total,
                          .flags = flags, .to = has_name ? &address.name : NULL, .rights = rights,
                          .right_count = right_count, .given = given_set ? &given : NULL};
     int64_t result = send_transfer(file, &transfer, nonblocking(file, flags & LINUX_MSG_DONTWAIT ? KOPEN_NONBLOCK : 0));
-    if (!transfer.rights_sent) release_rights(rights, right_count);
+    if (!transfer.rights_handed) release_rights(rights, right_count);
     for (unsigned index = 0; index < right_count; ++index)
         if (source_files[index]) guest_file_release(source_files[index]);
     return result;
@@ -1251,14 +1367,15 @@ static int64_t do_connect(UnixFile *file, const GuestSockets *sockets, uint64_t 
         if ((error = target_name(sockets, &address))) return error;
         connect.name = &address.name;
     }
-    return wait_for(file, nonblocking(file, 0), timeout_of(file, 1), GUEST_EVENT_OUT, try_connect, &connect);
+    return wait_for(file, nonblocking(file, 0), timeout_of(file, 1), GUEST_EVENT_OUT, try_connect, &connect, NULL);
 }
 
 static int64_t do_accept(UnixFile *file, const GuestSockets *sockets, const uint64_t args[6]) {
     unsigned flags = (unsigned)args[3];
     if (flags & ~(unsigned)LINUX_SOCK_TYPE_FLAGS) return -LINUX_EINVAL;
     AcceptTry accept = {0};
-    int64_t result = wait_for(file, nonblocking(file, 0), timeout_of(file, 0), GUEST_EVENT_IN, try_accept, &accept);
+    int64_t result = wait_for(file, nonblocking(file, 0), timeout_of(file, 0), GUEST_EVENT_IN, try_accept, &accept,
+                              NULL);
     if (result < 0) return result;
     int fd = install(file->view, sockets->files, accept.accepted, flags & GUEST_EVENT_NONBLOCK ? KOPEN_NONBLOCK : 0,
                      (flags & GUEST_EVENT_CLOEXEC) != 0);
