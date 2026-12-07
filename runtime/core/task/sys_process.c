@@ -15,6 +15,7 @@
 #include "core/task/pidfd.h"
 #include "core/task/vfork.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -47,6 +48,46 @@ int kernel_process_start(KernelTask *task, int64_t host, int64_t host_thread, co
 
 int32_t kernel_process_reserve_outside(KernelProcessTable *table) {
     return kernel_ptable_add_process(table, 0, 0, LINUX_SIGCHLD, 0, 0, NULL);
+}
+
+int32_t kernel_process_admit_outside(KernelProcessTable *table, const void *request, size_t size, char *message,
+                                     size_t capacity) {
+    ControlExec exec;
+    KernelIdentity identity;
+    int32_t error = kernel_control_exec_decode(request, size, &exec);
+    if (error) {
+        snprintf(message, capacity, "the request is not one");
+        return error;
+    }
+    if (exec.user && kernel_identity_parse(exec.user, &identity)) {
+        snprintf(message, capacity, "--user %s is not UID or UID:GID", exec.user);
+        error = -LINUX_EINVAL;
+    }
+    kernel_control_exec_free(&exec);
+    if (error) return error;
+    int32_t pid = kernel_process_reserve_outside(table);
+    if (pid < 0) snprintf(message, capacity, "the instance has no room for another process");
+    return pid;
+}
+
+int kernel_process_enter_outside(KernelTask *task, KernelFiles *files, const ControlExec *exec, KernelExec *program,
+                                 char *message, size_t capacity) {
+    KernelIdentity identity;
+    KernelCredentials cred = *kernel_cred_initial();
+    if (exec->user && !kernel_identity_parse(exec->user, &identity)) cred = kernel_cred_make(identity.uid, identity.gid);
+    kernel_cred_commit(task, &cred);
+    KernelTask *was = kernel_current;
+    kernel_current = task; // the credentials that look up the directory and open the program
+    const char *cwd = exec->cwd ? exec->cwd : "/";
+    int error = kernel_files_chdir(files, cwd);
+    if (error) {
+        snprintf(message, capacity, "-w %s", cwd);
+    } else if ((error = kernel_exec_open(files, exec->argv[0], exec->argc, (char *const *)exec->argv, exec->envc,
+                                         (char *const *)exec->env, program))) {
+        snprintf(message, capacity, "cannot run %s", exec->argv[0]);
+    }
+    kernel_current = was;
+    return error;
 }
 
 void kernel_process_show(KernelProcess *process, const KernelExec *program) {

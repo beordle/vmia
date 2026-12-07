@@ -156,8 +156,7 @@ static void member_ended(DWORD pid) {
     uint64_t user_ns = 0, system_ns = 0;
     DWORD code;
     if (process && GetExitCodeProcess(process, &code) && code != STILL_ACTIVE) {
-        int signal = windows_exit_signal(code);
-        status = signal ? signal : (int32_t)((code & 0xff) << 8);
+        status = windows_wait_status(code);
         FILETIME created, exited, kernel, user;
         if (GetProcessTimes(process, &created, &exited, &kernel, &user)) {
             user_ns = time_ns(user);

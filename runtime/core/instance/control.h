@@ -25,7 +25,8 @@
 //                   one CONTROL_REQUEST frame, the request (ControlExec, kernel_control_exec_encode),
 //                   and with it the host's handles of the process's standard input, output and
 //                   error, in that order, as the host's transport carries handles (SCM_RIGHTS on a
-//                   Unix socket). The reply is CONTROL_FAILED when no process started, else
+//                   Unix socket; on Windows their values in the client before the frame, which the
+//                   broker duplicates: host/win32/control.h). The reply is CONTROL_FAILED when no process started, else
 //                   CONTROL_EXITED once the process ended: four bytes, its wait status as Linux's
 //                   wait reports it (little-endian). A client that goes away leaves the process be.
 //   anything else   is the host's (ControlHost.other): devices, for one

@@ -14,14 +14,22 @@
 // needs the guest stopped or the instance's devices, which the instance's first worker has: the
 // launcher gives the worker its end of the client's connection (DuplicateHandle) and the command
 // line, down a pipe the worker was started with, and the worker answers the client.
+//
+// exec's standard streams travel as the client's handles: after the line `exec` the client sends
+// the values its three handles have in it (eight bytes each, little-endian; 0 for none), then the
+// request's frame. The launcher, which reads the line, takes the values too and duplicates the
+// handles from the client, whom the pipe names (GetNamedPipeClientProcessId), into the worker, as
+// it duplicates the connection: that is the transport's SCM_RIGHTS.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
 #include "core/instance/control.h"
 #include "core/instance/launch.h"
+#include "core/instance/process_table.h"
 
 #include <stddef.h>
+#include <stdint.h>
 
 // A name an instance holds.
 typedef struct {
@@ -45,6 +53,21 @@ int windows_control_hand_pipe(HANDLE *take, HANDLE *give);
 // `give`. 0, or -1 when the thread cannot start.
 int windows_control_serve(WindowsControlName *taken, HANDLE worker, HANDLE give, void (*stop)(void));
 
+// In the worker, for ControlHost.exec: what starts the worker of vmia exec's guest process `pid`,
+// whose pid is reserved, from `request` (ControlExec's bytes), with `streams` (inheritable; NULL for
+// none) as its standard input, output and error. 0 with the new process's handle in *process
+// (SYNCHRONIZE and PROCESS_QUERY_LIMITED_INFORMATION at least), or a negative Linux errno.
+typedef int (*WindowsControlSpawn)(int32_t pid, const void *request, size_t size, HANDLE streams[3], HANDLE *process);
+
+// In the worker: ControlHost.exec on the stream of the command being answered, for the instance
+// whose process table is `table`. Takes the request and the streams that came with it, reserves the
+// process's pid (kernel_process_admit_outside) and has `spawn` start it. A thread of its own then
+// waits for that process, whatever ends it, and answers the client with its wait status
+// (kernel_control_exited, windows_wait_status). 0 once it runs; otherwise a negative Linux errno
+// with why in `message`, and no process.
+int windows_control_exec(const ControlStream *stream, KernelProcessTable *table, WindowsControlSpawn spawn,
+                         char *message, size_t capacity);
+
 // In the worker: answers the commands the launcher hands it on `take`
 // (kernel_control_serve_command), on a thread of its own. 0, or -1 when the thread cannot start.
 int windows_control_start(HANDLE take, const ControlHost *host);
@@ -57,5 +80,11 @@ int windows_control_list(const char *state_dir, void (*each)(void *context, cons
                          void *context);
 int windows_control_request(const char *state_dir, const char *name, const char *command, const char *file,
                             char *message, size_t capacity);
+// In a client: sends exec and `request` (ControlExec's bytes) with `streams`, this process's handles
+// (NULL for none), to the instance `name` of `state_dir`, and waits for the process to end
+// (kernel_control_exec_wait): CONTROL_OK with its wait status in *status, else CONTROL_REJECTED or
+// CONTROL_BROKEN with why in `message`.
+int windows_control_exec_request(const char *state_dir, const char *name, const void *request, size_t size,
+                                 HANDLE streams[3], int32_t *status, char *message, size_t capacity);
 
 #endif

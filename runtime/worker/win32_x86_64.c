@@ -171,7 +171,7 @@ const DebugOptionInfo *const instance_debug_options[] = {
 static const char *const sandboxes[] = {"appcontainer", "none", NULL};
 const RunHost instance_host = {
     .platform = "linux/amd64", .sandboxes = sandboxes,
-    .empty_root = true, .audio = true, .serial = true,
+    .empty_root = true, .audio = true, .serial = true, .exec = true,
 };
 
 // The switches this process was started with, as its children take them (ForkProcess.debug):
@@ -1327,10 +1327,14 @@ static const char *configure_engine(const WindowsWorkerOptions *options) {
 // core/task/exec_record.h): the snapshot has the worker's settings and the instance (PART_PROCESS,
 // PART_BROKER, PART_EGRESS, PART_DNS) and the record (PART_HANDOFF), but no memory and no thread.
 // The new worker runs the record's program as a first program (start_record).
+//
+// vmia exec's process (core/instance/control.h) starts the same way, from the request
+// (PART_REQUEST, ControlExec's bytes) in place of an exec record: a clean worker whose standard
+// handles are the client's (spawn_outside, start_outside).
 
 enum {
     PART_PROCESS = 1, PART_THREAD, PART_HANDOFF, PART_ALLOCATIONS, PART_ARGV, PART_EGRESS, PART_BROKER, PART_DNS,
-    PART_HANDLES, PART_SOCKETS
+    PART_HANDLES, PART_SOCKETS, PART_REQUEST
 };
 
 static KernelHandoffFiles socket_handoff(const WindowsSnapshotView *view) {
@@ -1533,6 +1537,32 @@ static int64_t start_exec(KernelTask *task, int32_t pid, const KernelHandoff *re
     int64_t host = error ? error : spawn_worker(snapshot, pid);
     windows_snapshot_free(snapshot);
     return host;
+}
+
+// vmia exec (WindowsControlSpawn, host/win32/control.h): a clean worker that starts guest process
+// `pid`, which has no parent in the instance, from `request`, with `streams` as its standard
+// handles. It runs once the table knows its host process, as spawn_worker's. On the control
+// thread, beside the guest's threads: what it reads of the worker (snapshot_worker) is what every
+// child worker takes, which does not change once the instance runs.
+static int spawn_outside(int32_t pid, const void *request, size_t size, HANDLE streams[3], HANDLE *started) {
+    WindowsSnapshot *snapshot = windows_snapshot_new();
+    ForkProcess *process = malloc(sizeof(*process)); // not start_exec's: that is the guest's forks'
+    int error = snapshot && process ? snapshot_worker(snapshot, process, pid) : -LINUX_ENOMEM;
+    if (!error) error = windows_snapshot_add(snapshot, PART_PROCESS, process, sizeof(*process));
+    if (!error) error = windows_snapshot_add(snapshot, PART_REQUEST, request, size);
+    if (!error) error = windows_snapshot_streams(snapshot, streams);
+    HANDLE child = NULL, child_thread = NULL;
+    int32_t host = 0;
+    if (!error) error = windows_snapshot_spawn(snapshot, &child, &child_thread, &host);
+    if (!error) {
+        kernel_ptable_set_host(&worker.instance.local.processes, pid, host, 0);
+        ResumeThread(child_thread);
+        CloseHandle(child_thread);
+        *started = child;
+    }
+    windows_snapshot_free(snapshot);
+    free(process);
+    return error;
 }
 
 // vfork (core/task/vfork.h): the child runs on the calling thread, as a process of its own
@@ -2314,7 +2344,7 @@ static int start_control(HANDLE pipe) {
     if (windows_snapshot_join(windows_process_table_section(), process, pipe != INVALID_HANDLE_VALUE))
         return reject("cannot join the session checkpoint coordinator");
     if (pipe == INVALID_HANDLE_VALUE) return 0;
-    if (windows_snapshot_control(pipe, process)) return reject("cannot start the control channel");
+    if (windows_snapshot_control(pipe, process, spawn_outside)) return reject("cannot start the control channel");
     return 0;
 }
 
@@ -2515,6 +2545,48 @@ static int start_record(WorkerProcess *self, WindowsSnapshotView *view, unsigned
     return run_first_program(self, entry, sp, INVALID_HANDLE_VALUE);
 }
 
+// A clean worker that vmia exec started (spawn_outside): guest process process->pid, which has no
+// parent in the instance, runs the request's program as its first, with its standard handles, the
+// client's, as descriptors 0, 1 and 2; the request's credentials, directory and program are core's
+// to take (kernel_process_enter_outside). What stops it from running the program it says on its
+// standard error, the client's, and it ends with status 125, as a first process does. Returns only
+// if it cannot start.
+static int start_outside(WorkerProcess *self, WindowsSnapshotView *view, unsigned char *dispatch_end) {
+    size_t size;
+    const ForkProcess *process = windows_snapshot_find(view, PART_PROCESS, &size);
+    if (!process || size != sizeof(*process)) return reject("exec request without its process");
+    const char *failure = restore_worker(self, view, process);
+    if (failure) return reject(failure);
+    int error = open_process(self, dispatch_end);
+    if (error) return error;
+    KernelTask *task = &active->guest.task;
+    if (windows_files_install_standard(&self->files, &kernel_block_hooks))
+        return reject("cannot install the standard streams");
+    kernel_files_after_fork(&self->kernel_files, 1);
+    const void *request = windows_snapshot_find(view, PART_REQUEST, &size);
+    ControlExec exec;
+    if (!request || kernel_control_exec_decode(request, size, &exec)) return reject("the request is not one");
+    char what[KERNEL_PATH_MAX + 16];
+    error = kernel_process_enter_outside(task, &self->kernel_files, &exec, &self->program.exec, what, sizeof(what));
+    if (!error) snprintf(what, sizeof(what), "cannot run %s", exec.argv[0]);
+    GuestAddress entry, sp;
+    kernel_current = task; // the credentials that prepare the program, and AT_SECURE with them
+    if (!error) error = kernel_program_prepare(&self->kernel_files, GUEST_X86_64, &self->program);
+    if (!error) error = build_first_program(self, &entry, &sp);
+    kernel_current = NULL;
+    kernel_control_exec_free(&exec);
+    if (error) {
+        char words[48];
+        fprintf(stderr, "vmia: %s: %s\n", what, windows_image_open_failure(error, words));
+        return 125;
+    }
+    kernel_process_show(&self->process, &self->program.exec);
+    kernel_task_name_after(task, &self->program.exec);
+    kernel_program_show(&worker.mounts.vfs, &self->program);
+    windows_snapshot_close(view);
+    return run_first_program(self, entry, sp, INVALID_HANDLE_VALUE);
+}
+
 // The guest process this host process runs, empty: what the worker's start fills.
 static WorkerProcess *new_root(void) {
     WorkerProcess *self = make_process();
@@ -2549,6 +2621,8 @@ int windows_run_fork(HANDLE section) {
     const char *failure = windows_image_set_page_size(&self->image, &guest_abi_x86_64);
     if (failure) return reject(failure);
     size_t size;
+    if (windows_snapshot_find(&view, PART_REQUEST, &size))
+        return start_outside(self, &view, dispatch_stack + sizeof(dispatch_stack));
     if (!windows_snapshot_find(&view, PART_THREAD, &size))
         return start_record(self, &view, dispatch_stack + sizeof(dispatch_stack));
     failure = restore_fork(self, &view, &thread);

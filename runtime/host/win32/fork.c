@@ -68,6 +68,8 @@ struct WindowsSnapshot {
     size_t count, capacity;
     HANDLE *handles;
     size_t handle_count, handle_capacity;
+    int has_streams; // windows_snapshot_streams: the child's standard handles are these
+    HANDLE streams[3];
 };
 
 static size_t padded(size_t size) { return (size + 15) & ~(size_t)15; }
@@ -341,14 +343,25 @@ static int prepare_parts(const WindowsSnapshot *snapshot, unsigned char *view, u
     return 0;
 }
 
+int windows_snapshot_streams(WindowsSnapshot *snapshot, void *const streams[3]) {
+    for (int index = 0; index < 3; ++index) {
+        snapshot->streams[index] = streams[index];
+        int error = streams[index] ? windows_snapshot_inherit(snapshot, streams[index]) : 0;
+        if (error) return error;
+    }
+    snapshot->has_streams = 1;
+    return 0;
+}
+
 int windows_snapshot_spawn(WindowsSnapshot *snapshot, void **process, void **thread, int32_t *pid) {
     int error = 0;
     unsigned char *mapped;
     HANDLE section = write_section(snapshot, &mapped, &error);
     if (!section) return error;
     error = windows_snapshot_inherit(snapshot, section);
-    static wchar_t program[MAX_PATH * 4];
-    static wchar_t command[MAX_PATH * 4 + 64];
+    // Not static: vmia exec's spawns come from the control thread, beside the guest's forks.
+    wchar_t program[MAX_PATH * 4];
+    wchar_t command[MAX_PATH * 4 + 64];
     DWORD length = GetModuleFileNameW(NULL, program, MAX_PATH * 4);
     if (!error && (!length || length == MAX_PATH * 4)) error = -LINUX_ENOENT;
     if (!error) swprintf(command, MAX_PATH * 4 + 64, L"\"%ls\" --fork %llx", program,
@@ -364,6 +377,12 @@ int windows_snapshot_spawn(WindowsSnapshot *snapshot, void **process, void **thr
     PROCESS_INFORMATION started = {0};
     if (!error) {
         STARTUPINFOEXW startup = {.StartupInfo = {.cb = sizeof(startup)}, .lpAttributeList = attributes};
+        if (snapshot->has_streams) {
+            startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            startup.StartupInfo.hStdInput = snapshot->streams[0];
+            startup.StartupInfo.hStdOutput = snapshot->streams[1];
+            startup.StartupInfo.hStdError = snapshot->streams[2];
+        }
         fflush(NULL); // the worker's own output, not written twice
         if (!CreateProcessW(program, command, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED, NULL,
                             NULL, &startup.StartupInfo, &started))
