@@ -477,10 +477,17 @@ static void sample(uint64_t *count, int64_t *ns) {
 
 // The kept page, its access made writable (`locked`: under the address space's lock, which the
 // caller then holds), or NULL when it is no longer there: the guest unmapped it, or put other
-// memory there. *access is what to give it back.
-static VdsoClockData *open_page(int locked, unsigned *access) {
+// memory there. *access is what to give it back. Under the keeper's lock, the address space's is
+// only tried, never waited for: the keeper's lock is taken under it elsewhere (the attach of an
+// execve, which holds it for writing), and a thread of another guest process of the host process
+// (refactor/22-single-process.md, section 15) refreshing here would wait for the execve while the
+// execve spins for the keeper. Busy: NULL and `*busy`, the refresh is left for the next tick.
+static VdsoClockData *open_page(int locked, unsigned *access, int *busy) {
     GuestMemory *memory = keeper.space.memory;
-    if (locked) kernel_rwlock_read_lock(keeper.lock);
+    if (locked && !kernel_rwlock_try_read_lock(keeper.lock)) {
+        *busy = 1;
+        return NULL;
+    }
     size_t index;
     uint64_t page = memory->page_size;
     if (mm_find_region(memory, keeper.base, &index)) {
@@ -564,8 +571,9 @@ static void refresh(void) {
     if (keeper.counter.hz) keeper.rate = rate_of(UINT64_C(1000000000), keeper.counter.hz);
     else if (span >= CALIBRATION_NS && count > keeper.first_count) keeper.rate = rate_of((uint64_t)span, count - keeper.first_count);
     unsigned access;
-    VdsoClockData *vvar = keeper.rate ? open_page(1, &access) : NULL;
-    if (!vvar) goto done;
+    int busy = 0;
+    VdsoClockData *vvar = keeper.rate ? open_page(1, &access, &busy) : NULL;
+    if (!vvar) goto done; // busy: `due` is as it was, and the next tick tries again
     publish(vvar, count, host_ns + kernel_clock_offset_ns(), realtime_ns, keeper.rate);
     close_page(1, access);
     int64_t interval = span / 4 < MIN_INTERVAL_NS ? MIN_INTERVAL_NS : span / 4 > MAX_INTERVAL_NS ? MAX_INTERVAL_NS : span / 4;
@@ -581,7 +589,8 @@ static void repair(void) {
     const VdsoClockData *copy = (const VdsoClockData *)((const unsigned char *)guest_memory_data(keeper.space.memory, keeper.base) +
                                                         VDSO_VVAR_OFFSET);
     unsigned access;
-    VdsoClockData *vvar = copy->seq & 1 ? open_page(0, &access) : NULL;
+    int busy = 0;
+    VdsoClockData *vvar = copy->seq & 1 ? open_page(0, &access, &busy) : NULL;
     if (!vvar) return;
     vvar->enabled = 0;
     seq_end(vvar);
@@ -625,8 +634,9 @@ void guest_vdso_clock_forked(void) {
 void guest_vdso_clock_suspend(void) {
     keeper_lock();
     unsigned access;
+    int busy = 0;
     // The process is frozen: no thread changes its mappings, and the freezer may hold their lock.
-    VdsoClockData *vvar = keeper.base && !keeper.suspended ? open_page(0, &access) : NULL;
+    VdsoClockData *vvar = keeper.base && !keeper.suspended ? open_page(0, &access, &busy) : NULL;
     if (vvar) {
         seq_begin(vvar);
         vvar->enabled = 0;
