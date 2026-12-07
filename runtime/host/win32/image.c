@@ -128,7 +128,7 @@ static int map_elf(const WindowsLoader *loader, const KernelImageFile *file, Elf
                    uint64_t hint, GuestAddress *bias) {
     if (image->mapped_count == WINDOWS_IMAGE_ELF_LIMIT) return -LINUX_ENOMEM;
     // A guest window holds a fixed-address image at its own addresses (window_memory.h).
-    if (plan->fixed && loader->place_fixed && !windows_window())
+    if (plan->fixed && loader->place_fixed && !image->memory.window)
         return map_fixed_elf(loader, file->bytes->data, plan, image, hint, bias);
     uint64_t low, high;
     int error = kernel_image_span(plan, image->memory.page_size, &low, &high);
@@ -139,7 +139,7 @@ static int map_elf(const WindowsLoader *loader, const KernelImageFile *file, Elf
         // (an execve builds the new image beside the old one), for core to place the image at.
         void *free_space = windows_guest_alloc(&image->memory, hint, (size_t)(high - low), MEM_RESERVE, PAGE_NOACCESS);
         if (!free_space) return -LINUX_ENOMEM;
-        windows_guest_free(free_space, (size_t)(high - low));
+        windows_guest_free(&image->memory, free_space, (size_t)(high - low));
         at = (uintptr_t)free_space;
     }
     MmSpace space = windows_memory_space(&image->memory, &image->allocations);
@@ -164,18 +164,18 @@ static int install_vdso(const WindowsLoader *loader, WindowsImage *image) {
     void *host = guest_memory_data(&image->memory, (uintptr_t)address);
     DWORD previous;
     if (guest_vdso_build(host, page, loader->machine, loader->vdso_trap)) {
-        windows_guest_free(address, page);
+        windows_guest_free(&image->memory, address, page);
         return -LINUX_EACCES;
     }
     if (loader->prepare_vdso) loader->prepare_vdso(host, page);
     if (!VirtualProtect(host, page, PAGE_READONLY, &previous)) {
-        windows_guest_free(address, page);
+        windows_guest_free(&image->memory, address, page);
         return -LINUX_EACCES;
     }
     size_t count = image->memory.region_count;
     GuestRegion *regions = realloc(image->memory.regions, (count + 1) * sizeof(*regions));
     if (!regions) {
-        windows_guest_free(address, page);
+        windows_guest_free(&image->memory, address, page);
         return -LINUX_ENOMEM;
     }
     image->vdso = (GuestAddress){(uintptr_t)address};
@@ -278,14 +278,15 @@ void windows_image_exec_commit(WindowsImage *image, WindowsImage *candidate, Ker
     *image = *candidate;
     kernel_program_release(program);
     *program = *next;
-    kernel_program_show(vfs, program);
+    if (vfs) kernel_program_show(vfs, program);
     guest_fd_close_on_exec(files);
     kernel_signal_on_exec(task);
 }
 
 void windows_image_release(WindowsImage *image) {
-    windows_release_allocations(image->allocations);
-    if (image->vdso.value) windows_guest_free((void *)(uintptr_t)image->vdso.value, image->memory.page_size);
+    windows_release_allocations(&image->memory, image->allocations);
+    if (image->vdso.value)
+        windows_guest_free(&image->memory, (void *)(uintptr_t)image->vdso.value, image->memory.page_size);
     for (size_t index = 0; index < image->mapped_count; ++index) {
         WindowsMappedElf *elf = &image->mapped[index];
         if (!elf->allocated) free_image_pages(elf->placed ? elf->placed : elf->base, elf->size, elf->placed != NULL);

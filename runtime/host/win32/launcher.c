@@ -603,15 +603,18 @@ static int set_serials(Launch *launch, const RunSpec *spec) {
 // macOS workers read from their environment: the worker's is empty, so the launcher hands it on as
 // the worker's setting (host/win32/window_memory.h, windows_window_start): "linear:SIZE",
 // "chunked:ARENA:SHIFT", with ELFRUN_WINDOW_SIZE, ELFRUN_WINDOW_ARENA and ELFRUN_WINDOW_SHIFT as
-// those workers take them. NULL: none.
+// those workers take them, and ",fork=host" for ELFRUN_WINDOW_FORK=host (a fork is the host's
+// still, not one in the host process: refactor/22-single-process.md, section 15). NULL: none.
 static const char *window_setting(void) {
     static char setting[64];
-    char window[16] = "", size[16] = "", arena[16] = "", shift[16] = "";
+    char window[16] = "", size[16] = "", arena[16] = "", shift[16] = "", fork[8] = "";
     DWORD length = GetEnvironmentVariableA("ELFRUN_WINDOW", window, sizeof(window));
     if (!length || length >= sizeof(window) || !strcmp(window, "0")) return NULL;
+    DWORD forks = GetEnvironmentVariableA("ELFRUN_WINDOW_FORK", fork, sizeof(fork));
+    const char *options = forks && forks < sizeof(fork) && !strcmp(fork, "host") ? ",fork=host" : "";
     if (!strcmp(window, "linear")) {
         length = GetEnvironmentVariableA("ELFRUN_WINDOW_SIZE", size, sizeof(size));
-        snprintf(setting, sizeof(setting), "linear%s%s", length && length < sizeof(size) ? ":" : "", size);
+        snprintf(setting, sizeof(setting), "linear%s%s%s", length && length < sizeof(size) ? ":" : "", size, options);
         return setting;
     }
     if (strcmp(window, "1") && strcmp(window, "chunked")) return window[0] ? strcpy(setting, window) : NULL;
@@ -619,7 +622,7 @@ static const char *window_setting(void) {
     DWORD has_shift = GetEnvironmentVariableA("ELFRUN_WINDOW_SHIFT", shift, sizeof(shift));
     if (!has_arena || has_arena >= sizeof(arena)) strcpy(arena, "64");
     if (!has_shift || has_shift >= sizeof(shift)) strcpy(shift, "30");
-    snprintf(setting, sizeof(setting), "chunked:%s:%s", arena, shift);
+    snprintf(setting, sizeof(setting), "chunked:%s:%s%s", arena, shift, options);
     return setting;
 }
 

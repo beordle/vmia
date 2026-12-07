@@ -79,6 +79,9 @@ typedef struct WindowsSnapshotProcess {
     const GuestIsaPolicy *isa; // the instruction set the engine holds the guest to
     // KernelSnapshotSave.thread_state: the TLS and clear_child_tid of a thread of the process.
     void (*thread_state)(void *host, KernelTask *task, uint64_t *tls, uint64_t *clear_child_tid);
+    // Optional: why no snapshot can be taken now (a host process that runs other guest processes
+    // beside this one, refactor/22-single-process.md, section 15), or NULL.
+    const char *(*busy)(void);
 } WindowsSnapshotProcess;
 
 // Answers the commands the launcher hands this worker from the control channel of an instance

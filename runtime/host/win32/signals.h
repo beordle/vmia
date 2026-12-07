@@ -22,6 +22,11 @@ struct KernelHandoff;
 int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block,
                          int64_t (*start_exec)(KernelTask *task, int32_t pid, const struct KernelHandoff *record));
 
+// HostProc.end_alone, for a host process that runs several guest processes
+// (refactor/22-single-process.md, section 15): `end_alone` says whether a default action that ends
+// `process` ends it alone, and ends it so. Every guest process of the worker has the same host.
+void windows_signals_set_end_alone(int (*end_alone)(KernelProcess *process, int signal));
+
 // The names of what the instance's processes share by name (the process table's events,
 // host/win32/children.h): NAME in the namespace the prefix begins. A worker's is
 // "Local\", which Windows puts in the namespace of the worker's AppContainer; the broker, which
