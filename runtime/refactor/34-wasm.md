@@ -296,6 +296,7 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 - **谁可以停下**：知道"这个调用还什么都没做"的地方开窗口（`kernel_park_open`）。今天开的是 `read`、`write`、`readv`、`writev`、`poll`、`ppoll`、`select`、`pselect6`、`epoll_wait`、`epoll_pwait`、`epoll_pwait2`、`open`、`flock`、`fcntl` 的 `F_SETLKW`/`F_OFD_SETLKW`、`wait4` 和 `waitid`（`core/syscall.c`、`core/fd/sys_file.c`）。窗口外的等待照旧原地睡（第 7.2 节的清单）。
 - **停下**：调用把 waiter 直接建在线程的记录里（`kernel_park_reserve`），挂上队列，再看一次，仍然要等就 `kernel_park_hold` 返回 `KERNEL_PARK`。这时如果有能处理的信号就不停下，直接返回 `-EINTR`。
 - **分发器**（`run_call`）：放掉锁，`kernel_park_wait` 等（有宿主资源时经 `wait_native`），重新拿锁，`kernel_park_settle` 摘下 waiter、放掉它们保持的文件，**无论被什么唤醒都整条重做**。信号、超时、已做的部分都由调用自己在重做时判断，和 Linux 的 `-ERESTARTSYS` 一样。宿主能否阻塞的分叉只在 `kernel_park_wait`（第 6 节）。
+- **`KERNEL_PARK` 是调用的答案**：经过它的上层只能原样返回，不能当成失败换一条路再试。路径解析在整路径打开失败后会逐段再开一次（`resolve_again`），`KERNEL_PARK` 和等待里得到的 `-EINTR` 不在其列：再开一次会让 FIFO 的对端多看到一次 open。
 - **等待之外的登记**：`epoll_wait` 在共享实例里登记自己在等（`shared_epoll_begin_wait`），停下时交给记录的结束回调（`kernel_park_finally`），等待结束、waiter 摘下之前撤掉。
 - **临时信号掩码**（`ppoll`、`pselect6`、`epoll_pwait`）：停下期间一直生效，重做时不再保存第二次（`kernel_signal_wait_mask_begin`/`_end`）。
 - **fork**：挂起线程保持的文件引用都在它的记录里，子进程丢弃其他线程时（`kernel_task_release`）一并放掉。
@@ -303,9 +304,9 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 
 **和 Linux 的差别**：重做时按描述符号重新找文件。等待期间别的线程把这个描述符关掉或换成别的文件时，Linux 继续等原来的文件，这里会得到 `EBADF` 或用到新文件。这种情况本身是程序的竞争。
 
-**测试**：`tests/linux/park.c` 在原生和 worker 下输出逐行相同：管道读写（被写者唤醒、信号打断有无 `SA_RESTART`、1 MiB 阻塞写被慢慢读完、被信号截断返回部分量）、`readv`、eventfd、timerfd；`poll`/`select` 被唤醒和超时、频繁的假唤醒不会拉长超时、`ppoll` 的临时掩码；`epoll_wait`、`epoll_pwait` 同样几种；FIFO 阻塞 open（对端打开后立刻关闭也能结束，被信号打断）；`flock` 等另一个持有者、被信号打断，`F_SETLKW` 等另一个进程；`waitpid` 等慢的子进程、被信号打断（有无 `SA_RESTART`）。FIFO 和锁的用例放在 guest 自己的 tmpfs（`/dev/shm`）上：`/tmp` 是宿主目录，那里的 FIFO 和锁在宿主里阻塞，不经过这里。
+**测试**：`tests/linux/park.c` 在原生和 worker 下输出逐行相同：管道读写（被写者唤醒、信号打断有无 `SA_RESTART`、1 MiB 阻塞写被慢慢读完、被信号截断返回部分量）、`readv`、eventfd、timerfd；`poll`/`select` 被唤醒和超时、频繁的假唤醒不会拉长超时、`ppoll` 的临时掩码；`epoll_wait`、`epoll_pwait` 同样几种；FIFO 阻塞 open（对端打开后立刻关闭也能结束，被信号打断；guest tmpfs 和宿主目录各一次）；`flock` 等另一个持有者、被信号打断，`F_SETLKW` 等另一个进程；`waitpid` 等慢的子进程、被信号打断（有无 `SA_RESTART`）。锁的用例放在 guest 自己的 tmpfs（`/dev/shm`）上：`/tmp` 是宿主目录，那里的锁在宿主里阻塞，不经过这里；宿主目录里的 FIFO 是标记文件，打开的是实例的 FIFO（`core/event/shared_pipe.c`），也会停下。
 
-**下一批**：socket（`core/net/socket.c`、`unix_socket.c`，M4 拆分时一起）、宿主文件上的阻塞（宿主 FIFO、宿主锁：在 wasm 上换成异步 I/O）；然后是第 2 类 futex（唤醒方写结果）和第 3 类 `nanosleep`（超时字段已经有了）。
+**下一批**：socket（`core/net/socket.c`、`unix_socket.c`，M4 拆分时一起）、宿主文件上的阻塞（宿主锁、宿主自己的 FIFO：在 wasm 上换成异步 I/O）；然后是第 2 类 futex（唤醒方写结果）和第 3 类 `nanosleep`（超时字段已经有了）。
 
 ### 7.4 在 Linux 上做、在 Linux 上测
 

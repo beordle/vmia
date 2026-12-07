@@ -337,6 +337,8 @@ static void ppolled(void) {
 }
 
 // A FIFO's blocking open waits for the other end; one that opens and closes at once still ends it.
+// In /dev/shm the FIFO is the instance's (the guest's tmpfs); in /tmp under --root / it is a host
+// directory's, opened by its whole path (core/fd/sys_file.c, resolve_again).
 static char fifo_path[64];
 
 static void *open_writer(void *arg) {
@@ -347,8 +349,8 @@ static void *open_writer(void *arg) {
     return NULL;
 }
 
-static void fifo(void) {
-    snprintf(fifo_path, sizeof(fifo_path), "/dev/shm/park-fifo-%d", (int)getpid());
+static void fifo(const char *directory) {
+    snprintf(fifo_path, sizeof(fifo_path), "%s/park-fifo-%d", directory, (int)getpid());
     unlink(fifo_path);
     if (mkfifo(fifo_path, 0600)) {
         perror("mkfifo");
@@ -360,7 +362,7 @@ static void fifo(void) {
     pthread_join(thread, NULL);
     char byte;
     ssize_t got = fd >= 0 ? read(fd, &byte, 1) : -1;
-    printf("fifo open: %d, then read %zd\n", fd >= 0, got);
+    printf("fifo %s open: %d, then read %zd\n", directory, fd >= 0, got);
     if (fd >= 0) close(fd);
     catch_alarm(0);
     Later l = {.delay = 50, .target = pthread_self(), .signal_first = 1};
@@ -368,7 +370,7 @@ static void fifo(void) {
     fd = open(fifo_path, O_WRONLY);
     int error = fd < 0 ? errno : 0;
     pthread_join(thread, NULL);
-    printf("fifo open cut: %d %s\n", fd, error ? strerror(error) : "");
+    printf("fifo %s open cut: %d %s\n", directory, fd, error ? strerror(error) : "");
     if (fd >= 0) close(fd);
     unlink(fifo_path);
 }
@@ -527,7 +529,8 @@ int main(void) {
     selected();
     ppolled();
     epolled();
-    fifo();
+    fifo("/dev/shm");
+    fifo("/tmp");
     locks();
     children();
     return 0;
