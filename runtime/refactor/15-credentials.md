@@ -280,7 +280,7 @@ table's header, whatever the restoring worker's `--user` says.
 - The wine smoke (`tools/wine_smoke.sh`) runs the checks that need no fork: `whoami` as root and
   with `--user`, the user checks on the guest's tmpfs, and a chown refused on a host directory
   (Wine keeps no EAs). Its overlay checks run on an `ELFROOT3` pack.
-- The Alpine rootfs scenario (`run.sh`, with `ELFRUN_TEST_ROOTFS`): `adduser`, then `su` (busybox)
+- The Alpine rootfs scenario (`run.sh`, with `VMIA_TEST_ROOTFS`): `adduser`, then `su` (busybox)
   to the new user, who cannot read a root-only file nor write in `/etc` and owns what it makes;
   `setpriv --nnp`; a later run sees the owners the upper layer keeps.
 

@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_LINUX_BROKER_H
 
 // The Linux worker's instance broker (refactor/13-broker.md, core/instance/broker.h): a host process that
-// elfrun-linux forks before the instance's first guest process, and that stays what the caller
+// vmia forks before the instance's first guest process, and that stays what the caller
 // started and waits for. It is the host's child subreaper, so every process of the instance stays
 // its descendant, and that is what makes a host process a member. Members reach it on a
 // SOCK_SEQPACKET socket that they all inherit; the host attaches each request's sender
@@ -19,7 +19,9 @@
 // and the table's host part `table_host`. Returns in the child, which goes on as the instance's
 // first guest process (a member, with its channel set up and watched); the broker itself never
 // returns. Ends the process with a message when the host refuses.
-void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHost *table_host);
+// `egress` is the instance's egress setting (RunSpec.egress), which may hold a proxy's credentials:
+// the broker wipes its copy of the text once it has read it.
+void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHost *table_host, char *egress);
 
 // Arms this member's watch of the broker: the process ends (SIGKILL) when the broker does. The
 // host kernel sends the signal as the watch pipe's last write end closes, through the member's own

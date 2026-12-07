@@ -31,7 +31,7 @@ void kernel_procfs_init(KernelProcFs *fs, GuestMachine machine, const GuestMemor
     fs->files = files;
     fs->get_pid = get_pid;
     fs->get_ppid = get_ppid;
-    strcpy(fs->exe_path, "/bin/elfrun");
+    strcpy(fs->exe_path, "/bin/vmia");
 }
 
 void kernel_procfs_set_executable(KernelProcFs *fs, GuestFileDescription *file) {
@@ -475,7 +475,7 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
         // Its own arguments a process reads whole; another's as it published them. A zombie has
         // none left, as on Linux.
         if (target->own)
-            *data = fs->cmdline_len ? copy_bytes(fs->cmdline, fs->cmdline_len, length) : copy_bytes("elfrun", 7, length);
+            *data = fs->cmdline_len ? copy_bytes(fs->cmdline, fs->cmdline_len, length) : copy_bytes("vmia", 5, length);
         else if (target->view.process.state == KERNEL_PID_ZOMBIE)
             *data = copy_text("", length);
         else

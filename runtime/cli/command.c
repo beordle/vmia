@@ -12,8 +12,8 @@ const char vmia_usage[] =
     "       vmia ps [-a]\n"
     "       vmia stop NAME...\n"
     "       vmia rm [-f] NAME...\n"
-    "       vmia snapshot [--exit] NAME FILE\n"
-    "       vmia restore [OPTIONS] [--remap /GUEST]... [--same-cpu] FILE\n"
+    "       vmia snapshot [--exit] [--same-cpu] NAME FILE\n"
+    "       vmia restore [OPTIONS] [--remap /GUEST]... FILE\n"
     "       vmia compile [--template FILE] (--rootfs PAYLOAD | --snapshot FILE) -o NEW_FILE\n"
     "       vmia images | pull | import | commit | device ...\n"
     "\n"
@@ -67,7 +67,7 @@ static const Option options[] = {
     {"-w", FOR_RUN | FOR_EXEC, 1, false},
     {"-e", FOR_RUN | FOR_EXEC, 1, false},
     {"--env-host", FOR_RUN | FOR_EXEC, 0, false},
-    {"--user", FOR_RUN | FOR_EXEC, 1, false},
+    {"--user", FOR_RUN | FOR_RESTORE | FOR_EXEC, 1, false},
     {"--allow-setuid", FOR_RUN, 0, false},
     {"--platform", FOR_RUN, 1, false},
     {"--cpu", FOR_RUN, 1, false},
@@ -82,7 +82,6 @@ static const Option options[] = {
     {"--trace", FOR_RUN | FOR_RESTORE, 1, true},
     {"--debug", FOR_RUN | FOR_RESTORE, 1, false},
     {"--remap", FOR_RESTORE, 1, false},
-    {"--same-cpu", FOR_RESTORE, 0, false},
 };
 
 typedef struct {
@@ -194,7 +193,7 @@ static int apply(const Report *report, const Option *option, char **values, RunS
     } else if (!strcmp(name, "--remap")) {
         if (*value != '/') return wrong(report, "--remap: expected an absolute guest path");
         failed = run_strings_add(&spec->remap, value);
-    } else if (!strcmp(name, "--same-cpu")) spec->same_cpu = true;
+    }
     return failed ? no_memory(report) : 0;
 }
 
@@ -362,8 +361,9 @@ int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error,
     }
     if (!strcmp(word, "snapshot")) {
         command->kind = VMIA_SNAPSHOT;
-        if (take_flags(&report, word, (const char *[]){"--exit", NULL}, argc, argv, &at, &found)) return -1;
+        if (take_flags(&report, word, (const char *[]){"--exit", "--same-cpu", NULL}, argc, argv, &at, &found)) return -1;
         command->exit_after = found & 1;
+        command->same_cpu = found & 2;
         if (argc - at != 2) return wrong(&report, "snapshot needs an instance's name and a file");
         command->output = argv[at + 1];
         return run_strings_add(&command->names, argv[at]) ? no_memory(&report) : 0;

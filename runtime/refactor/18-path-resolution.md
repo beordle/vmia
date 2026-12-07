@@ -240,7 +240,7 @@ overlay 根（`ELFRUN_ROOT` 为 lower，`ELFRUN_ROOT_UPPER` 为空的 upper）�
 ### 测试
 
 - `tests/core`：`test_imagefs.c`、`test_overlayfs.c`、`test_overlay_cache.c` 经索引挂载镜像（原来的测试全部照旧通过）。
-- `tests/linux/run.sh` 的 `shadow-immutable*`：`smoke immutable`（`EROFS`、`ENOENT`、`ENOTDIR`、链接、悬空链接、`readlink`、`access`、`statfs` 的只读位、列目录、`openat`、`/proc/self/fd`、`fchdir`/`getcwd`、`..`、fork 的子进程）；`smoke statwalk /` 打印每个条目的 lstat（除 atime）、链接目标和跟随后的 stat、普通文件能否打开且是同一个 inode、目录的列表，加索引和不加（`trust`）的输出必须逐字节相同，在带链接和 FIFO 的树上，有 `ELFRUN_TEST_ROOTFS` 时也在它的一份拷贝上（Alpine：8116 个条目、24884 行，相同）；`smoke overlay` 在索引做 lower 时全部通过；`immutable-changed`：host 在实例运行中改 `/etc/issue`，打开得到 `ESTALE`。
+- `tests/linux/run.sh` 的 `shadow-immutable*`：`smoke immutable`（`EROFS`、`ENOENT`、`ENOTDIR`、链接、悬空链接、`readlink`、`access`、`statfs` 的只读位、列目录、`openat`、`/proc/self/fd`、`fchdir`/`getcwd`、`..`、fork 的子进程）；`smoke statwalk /` 打印每个条目的 lstat（除 atime）、链接目标和跟随后的 stat、普通文件能否打开且是同一个 inode、目录的列表，加索引和不加（`trust`）的输出必须逐字节相同，在带链接和 FIFO 的树上，有 `VMIA_TEST_ROOTFS` 时也在它的一份拷贝上（Alpine：8116 个条目、24884 行，相同）；`smoke overlay` 在索引做 lower 时全部通过；`immutable-changed`：host 在实例运行中改 `/etc/issue`，打开得到 `ESTALE`。
 - `tools/wine_smoke.sh`：dlopen 的检查（本进程和 fork 的子进程）在 `--mount /=DIR:immutable` 下再跑一遍；`statwalk` 比较加不加 `:immutable`，只有 `..` 不同：Windows 的 host 列表把 `..` 的 inode 给成目录自己的（`host_file.c`），索引给父目录的，和 Linux 一样。
 
 ### 测量

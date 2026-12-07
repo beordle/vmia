@@ -496,9 +496,9 @@ check_R() {
         return
     fi
     # M's workers when M built them (R runs after it), else its own.
-    linux=$out/M/linux/elfrun-linux windows=$out/M/windows/elfrun-engine-test.exe
+    linux=$out/M/linux/vmia windows=$out/M/windows/elfrun-engine-test.exe
     if [ ! -x "$linux" ]; then
-        linux=$out/R/linux/elfrun-linux
+        linux=$out/R/linux/vmia
         if ! sh "$runtime/tools/build_linux.sh" "$out/R/linux" >"$out/R.log" 2>&1; then
             sed 's/^/    /' "$out/R.log" | tail -n 40
             fail R "Linux worker build"

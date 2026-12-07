@@ -25,7 +25,7 @@
 //   mt.recycle  code space that runs out: THREADS - 1 threads call a few functions that never
 //               change in a loop (hot code), while one thread makes new regions as mt.cold does and
 //               runs each once. bench.py runs it with a few small code banks
-//               (ELFRUN_SHADOW_BANKS), so that the translator's code space fills and is reused
+//               (--debug shadow-banks), so that the translator's code space fills and is reused
 //               while the hot threads run.
 //
 // The generated code is x86-64 or AArch64, whichever the program is built for.

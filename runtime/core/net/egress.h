@@ -153,7 +153,7 @@ typedef struct {
     void *context;
 } KernelEgressAudit;
 
-// The sink that writes each decision to standard error when ELFRUN_TRACE has net
+// The sink that writes each decision to standard error when --trace has net
 // (core/net/egress_trace.c); no sink otherwise. kernel_egress_attach sets it on every host when the
 // launcher set none.
 KernelEgressAudit kernel_egress_trace_audit(void);

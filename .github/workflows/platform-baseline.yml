@@ -79,9 +79,9 @@ jobs:
             linux-native-x86_64)
               probe --platform "$LANE"
               sh runtime/tools/build_linux.sh "$RUNNER_TEMP/linux-worker"
-              probe --platform linux-worker-x86_64 --worker "$RUNNER_TEMP/linux-worker/elfrun-linux"
+              probe --platform linux-worker-x86_64 --worker "$RUNNER_TEMP/linux-worker/vmia"
               python tests/elf-runtime/baseline_probe.py linux-snapshots \
-                --worker "$RUNNER_TEMP/linux-worker/elfrun-linux" --out "$out"
+                --worker "$RUNNER_TEMP/linux-worker/vmia" --out "$out"
               ;;
             linux-native-aarch64)
               probe --platform "$LANE"

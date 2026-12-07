@@ -1,3 +1,4 @@
+#include "unmigrated_debug.h"
 #include "../host/win32/worker.h"
 #include "../host/win32/memory.h"
 #include "../host/win32/broker.h"
@@ -1788,6 +1789,7 @@ static int start_engine(void) {
         .trace = worker.trace,
         .shared = shared_banks(),
     };
+    unmigrated_debug_options();
     if (x86_shadow_init(&shadow_host))
         return reject("cannot initialize x86-64 shadow engine");
     diverter_wake = CreateEventW(NULL, FALSE, FALSE, NULL);

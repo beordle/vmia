@@ -3,7 +3,7 @@
 # SOCKS5 server and an HTTP CONNECT proxy with their fixtures (socks5_server.py) serve test
 # addresses that no host route reaches, and the guest program tests/linux/net.c checks what a worker makes of them.
 #
-#   sh tests/net/run.sh linux WORKER OUT_DIR       the Linux worker, configured by ELFRUN_EGRESS
+#   sh tests/net/run.sh linux WORKER OUT_DIR       the Linux vmia, by --egress
 #   sh tests/net/run.sh wine WORKER_EXE OUT_DIR    the Windows x64 worker under wine, by --egress
 #
 # For wine, WORKER_EXE is the engine-test build (tools/build_windows.sh --engine-test),
@@ -38,7 +38,7 @@ proxy="socks5://guest%20user:p%40ss%3Aword@127.0.0.1:$socks_port"
 http_proxy="http://guest%20user:p%40ss%3Aword@127.0.0.1:$http_proxy_port"
 
 # guest NAME SETTING PROGRAM ARG...: runs PROGRAM with egress SETTING, and the DNS rules in $dns
-# (ELFRUN_DNS, --dns; none when empty, the setting's default when "default"); its output goes to
+# (--dns; none when empty, the setting's default when "default"); its output goes to
 # OUT_DIR/NAME.out, and its exit status to $status.
 dns=
 windows_path() { printf 'Z:%s' "$1" | tr / '\\'; }
@@ -47,8 +47,9 @@ guest() {
     shift 2
     status=0
     if [ "$kind" = linux ]; then
-        if [ "$dns" = default ]; then set -- env -u ELFRUN_DNS "$worker" "$@"; else set -- env ELFRUN_DNS="$dns" "$worker" "$@"; fi
-        env ELFRUN_EGRESS="$setting" timeout 60 "$@" >"$out/$name.out" 2>&1 </dev/null || status=$?
+        set -- --root / "$@"
+        [ "$dns" = default ] || set -- --dns "$dns" "$@"
+        timeout 60 "$worker" run --egress "$setting" "$@" >"$out/$name.out" 2>&1 </dev/null || status=$?
     else
         # As tools/wine_smoke.sh runs the worker: on a terminal, with only what the run needs.
         command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='${WINEPREFIX:-$out/wineprefix}' WINEDEBUG=-all"
@@ -167,14 +168,14 @@ dns=
 if [ "$kind" = linux ]; then
     # Rules the egress setting cannot serve stop the worker before the guest starts.
     dns=fake-ip
-    check bad-dns 'elfrun-linux: ELFRUN_DNS: fake-ip needs .*' 125 direct "$out/net" tcp
+    check bad-dns 'vmia: --dns: fake-ip needs .*' 125 direct "$out/net" tcp
     dns='example.test bogus'
-    check bad-dns-line 'elfrun-linux: ELFRUN_DNS, line 1: the action is one of .*' 125 "$proxy" "$out/net" tcp
+    check bad-dns-line 'vmia: --dns, line 1: the action is one of .*' 125 "$proxy" "$out/net" tcp
     dns=
 fi
 if [ "$kind" = linux ]; then
     # A setting the worker cannot use stops it before the guest starts.
-    check bad-setting 'elfrun-linux: .*' 125 socks5://proxy.example:1080 "$out/net" tcp
+    check bad-setting 'vmia: .*' 125 socks5://proxy.example:1080 "$out/net" tcp
     # A program of the host's, through its dynamic linker: curl's own connect and poll loop.
     if [ -x /usr/bin/curl ]; then check curl proxied 0 "$proxy" /usr/bin/curl -sS -m 20 http://192.0.2.10/; fi
 fi

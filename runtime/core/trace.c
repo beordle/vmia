@@ -1,4 +1,4 @@
-// Tracing of system calls (ELFRUN_TRACE) and the names of the system calls it shows.
+// Tracing of system calls (--trace) and the names of the system calls it shows.
 #include "guest.h"
 
 #include <stdatomic.h>

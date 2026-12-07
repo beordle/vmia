@@ -110,7 +110,7 @@ void kernel_dialer_cancel(KernelDialer *dialer, KernelObjectId description);
 // Gives up the dials of the descriptions that `live` says no process holds.
 void kernel_dialer_reap(KernelDialer *dialer, int (*live)(void *context, KernelObjectId description), void *context);
 
-// The end of a dial on the trace (ELFRUN_TRACE=net, core/net/egress_trace.c), as the broker
+// The end of a dial on the trace (--trace=net, core/net/egress_trace.c), as the broker
 // published it or not.
 void kernel_egress_trace_dial(const KernelDialEnd *end, int published);
 

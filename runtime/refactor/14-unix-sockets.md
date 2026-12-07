@@ -376,7 +376,7 @@ restore, and a refusal while a host file is in flight (its broker copy does not 
   before the receive; `MSG_CTRUNC`; `SO_PEERCRED`; `SO_PASSCRED`; poll and epoll woken from
   another process; `ECONNRESET` and `EPIPE`; a ping-pong timing.
 - A real program: python3 from an Alpine rootfs (`tests/linux/unix_demo.py`, run by
-  `tests/linux/run.sh` when `ELFRUN_TEST_PYROOTFS` names one): a server on a path and a forked
+  `tests/linux/run.sh` when `VMIA_TEST_PYROOTFS` names one): a server on a path and a forked
   client, `SO_PEERCRED`, `socket.send_fds`/`recv_fds` of a pipe, and `socketserver`.
 
 ## 12. State

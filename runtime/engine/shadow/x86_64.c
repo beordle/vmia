@@ -11,12 +11,20 @@
 #include "../../arch/x86_64/store_decode.h"
 #include "core/task/clock.h"
 #include "core/task/exec_hooks.h"
+#include "core/util/debug_options.h"
 #include "core/instance/object.h"
 #include "../../core/host_sync.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+const DebugOptionInfo x86_shadow_debug_options[] = {
+    {"shadow-banks", "COUNT[:BYTES]", "at most COUNT banks of translated code per process, of BYTES each"},
+    {"shadow-faults", NULL, "report each fault the engine takes for the guest"},
+    {"shadow-unchecked", NULL, "check no page of translated code against the guest's writes"},
+    {NULL, NULL, NULL},
+};
 
 enum {
     // Hash buckets for exact block lookup: about one block each in a large program (Chromium's
@@ -126,7 +134,7 @@ static struct {
     uint64_t bank_home[X86_MAX_BANKS];
     size_t bank_count;
     // How many banks there may be, and how much code each may hold: X86_MAX_BANKS and all of a
-    // bank, unless a test asks for less (ELFRUN_SHADOW_BANKS, x86_shadow_init) to run out soon.
+    // bank, unless a test asks for less (--debug shadow-banks, x86_shadow_init) to run out soon.
     size_t bank_limit;
     size_t bank_code_limit;
     // The bank the engine is emptying for reuse (recycle_locked), which takes no code meanwhile,
@@ -174,7 +182,7 @@ static struct {
     uint64_t max_block_end;
 
     X86ShadowStats stats;
-    int trace_faults; // ELFRUN_SHADOW_FAULTS (trace_fault)
+    int trace_faults; // --debug shadow-faults (trace_fault)
 
     // Translations the processes of the instance share ("Shared translations" below).
     struct {
@@ -508,7 +516,7 @@ static int watch_protect(void *unused, uint64_t address, size_t size, int writab
     for (uint64_t page = address; page - address < size; page += X86_PAGE_SIZE)
         failed |= engine.host.protect_page(page, writable);
     if (failed && engine.host.trace)
-        fprintf(stderr, "elfrun-x86-shadow: cannot make %#llx %s\n", (unsigned long long)address,
+        fprintf(stderr, "vmia-x86-shadow: cannot make %#llx %s\n", (unsigned long long)address,
                 writable ? "writable again" : "read-only");
     return failed ? -1 : 0;
 }
@@ -689,10 +697,10 @@ int x86_shadow_init(const X86ShadowHost *host) {
     engine.bank_limit = X86_MAX_BANKS;
     engine.bank_code_limit = X86_BANK_BYTES;
     engine.epoch = 1;
-    // ELFRUN_SHADOW_BANKS=COUNT[:BYTES], for tests: at most COUNT banks of the process's own (the
+    // --debug shadow-banks=COUNT[:BYTES], for tests: at most COUNT banks of the process's own (the
     // shared banks are the instance's, and not counted; at least 2), each with at
     // most BYTES of code, so that a test runs out of code space soon.
-    const char *limit = getenv("ELFRUN_SHADOW_BANKS");
+    const char *limit = debug_option("shadow-banks");
     if (limit && *limit) {
         char *end;
         unsigned long count = strtoul(limit, &end, 0);
@@ -712,16 +720,15 @@ int x86_shadow_init(const X86ShadowHost *host) {
     };
     shadow_code_spaces_init(&engine.spaces, &spaces, NULL);
     shadow_translations_init(&engine.translations, &lock_ops, NULL);
-    engine.trace_faults = getenv("ELFRUN_SHADOW_FAULTS") != NULL;
+    engine.trace_faults = debug_option("shadow-faults") != NULL;
     // Before anything is translated (x86_table_index).
     x86_64_table_hash_select(1);
     if (allocate_tables()) return -1;
     if (engine.host.shared) share_start();
     if (engine.host.write_guest) watch_ops.write_through = watch_write_through;
     shadow_watch_init(&engine.watch, &watch_ops, NULL, engine.host.memory, X86_PAGE_SIZE);
-    // ELFRUN_SHADOW_CHECKED=0: no page is checked (engine/shadow/watch.h), whatever the guest does.
-    const char *checked = getenv("ELFRUN_SHADOW_CHECKED");
-    if (checked && !strcmp(checked, "0")) engine.watch.no_check = 1;
+    // --debug shadow-unchecked: no page is checked (engine/shadow/watch.h), whatever the guest does.
+    if (debug_option("shadow-unchecked")) engine.watch.no_check = 1;
     kernel_mutex_init(&engine.lock);
     kernel_mutex_init(&engine.pause_lock);
     kernel_cond_init(&engine.pause);
@@ -1605,7 +1612,7 @@ static int recycle_locked(void) {
     wait_for_threads_locked(epoch + 1);
     freed = reuse_retired_locked();
     if (engine.host.trace)
-        fprintf(stderr, "elfrun-x86-shadow: bank %ld emptied for reuse (%zu bytes)\n", oldest, freed);
+        fprintf(stderr, "vmia-x86-shadow: bank %ld emptied for reuse (%zu bytes)\n", oldest, freed);
     return 1;
 }
 
@@ -1910,7 +1917,7 @@ static void share_reset_locked(void) {
     engine.share.cells_out = !reset;
     engine.share.out = !reset;
     if (!reset && engine.host.trace)
-        fprintf(stderr, "elfrun-x86-shadow: the shared banks' cells cannot be reset: the process does not share\n");
+        fprintf(stderr, "vmia-x86-shadow: the shared banks' cells cannot be reset: the process does not share\n");
     engine.share.record_count = 0;
     engine.share.scan_images = 1;
     share_quiet_clear();
@@ -2140,7 +2147,7 @@ static void share_leave_locked(uint64_t start, uint64_t end) {
     if (engine.share.out) return; // another thread of the process leaves already
     engine.share.out = 1;
     ++engine.stats.shared_exits;
-    if (engine.host.trace) fprintf(stderr, "elfrun-x86-shadow: the process leaves shared code\n");
+    if (engine.host.trace) fprintf(stderr, "vmia-x86-shadow: the process leaves shared code\n");
     for (size_t i = 0; i < engine.share.count; ++i) shadow_code_bank_retire(&engine.spaces, i);
     X86Block *leaving = NULL;
     for (X86Block *b = engine.all_blocks, *next; b; b = next) {
@@ -2199,7 +2206,7 @@ static void share_quit_locked(void) {
     if (engine.share.out) return;
     __atomic_store_n(&engine.share.area->full, 1, __ATOMIC_RELEASE);
     if (!engine.stats.shared_full && engine.host.trace)
-        fprintf(stderr, "elfrun-x86-shadow: the instance's shared banks are full: the process translates for "
+        fprintf(stderr, "vmia-x86-shadow: the instance's shared banks are full: the process translates for "
                         "itself from now on\n");
     engine.stats.shared_full = 1;
     // A branch of its shared code to code it can no longer share could not be linked, and would go
@@ -2250,7 +2257,7 @@ static X86Block *find_or_translate_locked(X86ThreadState *state, uint64_t guest_
     if (!exec_region(guest_rip, &avail, &perms)) {
         x86_shadow_unlock();
         if (engine.host.trace)
-            fprintf(stderr, "elfrun-x86-shadow: %s to non-executable guest RIP %#llx\n", how,
+            fprintf(stderr, "vmia-x86-shadow: %s to non-executable guest RIP %#llx\n", how,
                     (unsigned long long)guest_rip);
         guest_fault(guest_rip, X86_SHADOW_FAULT_SEGV);
     }
@@ -2258,7 +2265,7 @@ static X86Block *find_or_translate_locked(X86ThreadState *state, uint64_t guest_
     b = translate_locked(state, guest_rip, &failed);
     if (failed) {
         x86_shadow_unlock();
-        fprintf(stderr, "elfrun-x86-shadow: translation failed at %#llx\n", (unsigned long long)guest_rip);
+        fprintf(stderr, "vmia-x86-shadow: translation failed at %#llx\n", (unsigned long long)guest_rip);
         guest_fault(guest_rip, X86_SHADOW_FAULT_INTERNAL);
     }
     if (!b) {
@@ -2266,7 +2273,7 @@ static X86Block *find_or_translate_locked(X86ThreadState *state, uint64_t guest_
         return NULL;
     }
     if (engine.host.trace)
-        fprintf(stderr, "elfrun-x86-shadow: block %#llx translated\n", (unsigned long long)guest_rip);
+        fprintf(stderr, "vmia-x86-shadow: block %#llx translated\n", (unsigned long long)guest_rip);
     return b;
 }
 
@@ -2647,7 +2654,7 @@ uintptr_t x86_64_shadow_handle_trap(X86ThreadState *state, uint64_t guest_rip, u
     }
     if (x86_insn_emulate(&engine.host.policy, &engine.host.insn, info, state)) {
         if (engine.host.trace)
-            fprintf(stderr, "elfrun-x86-shadow: forbidden instruction at guest RIP %#llx\n",
+            fprintf(stderr, "vmia-x86-shadow: forbidden instruction at guest RIP %#llx\n",
                     (unsigned long long)guest_rip);
         if (!engine.host.safe_point) guest_fault(guest_rip, X86_SHADOW_FAULT_ILLEGAL);
         // SIGILL at the instruction, as the CPU raises it for an instruction it does not have.
@@ -2976,7 +2983,7 @@ void x86_shadow_guest_fip(X86ThreadState *state) {
     if (guest) memcpy(image + 8, &guest, 8);
 }
 
-// ELFRUN_SHADOW_FAULTS: each fault of translated code the engine hands to the guest goes to stderr,
+// --debug shadow-faults: each fault of translated code the engine hands to the guest goes to stderr,
 // with what the engine knows of the page it names: whether it watches the page for writes or
 // released it (release_page_locked), and the guest's permissions there.
 static void trace_fault(const X86ThreadState *state, uintptr_t pc, const X86ShadowSignal *signal) {
@@ -2993,7 +3000,7 @@ static void trace_fault(const X86ThreadState *state, uintptr_t pc, const X86Shad
         }
     x86_shadow_unlock();
     fprintf(stderr,
-            "elfrun-x86-shadow: fault: signal %d code %d address %#llx at host PC %#llx, guest RIP %#llx%s; "
+            "vmia-x86-shadow: fault: signal %d code %d address %#llx at host PC %#llx, guest RIP %#llx%s; "
             "the page is %s, %s, guest permissions %#x\n",
             signal->signal, signal->code, (unsigned long long)signal->address, (unsigned long long)pc,
             (unsigned long long)state->saved_rip, signal->precise ? "" : " (not at a guest instruction)",
@@ -3410,7 +3417,7 @@ static int restart_after_write(X86ThreadState *state, uint64_t address, GuestCon
     if (result == SHADOW_WATCH_RETRY && !engine.watch.no_check) {
         shadow_watch_no_check(&engine.watch);
         if (engine.host.trace)
-            fprintf(stderr, "elfrun-x86-shadow: code writes the block it runs in (guest RIP %#llx): pages are "
+            fprintf(stderr, "vmia-x86-shadow: code writes the block it runs in (guest RIP %#llx): pages are "
                             "watched, not checked, from now on\n", (unsigned long long)rip);
     }
     kernel_mutex_unlock(&engine.lock);
@@ -3464,7 +3471,7 @@ X86ShadowStats x86_shadow_stats(void) {
 void x86_shadow_print_stats(void) {
     X86ShadowStats s = x86_shadow_stats();
     fprintf(stderr,
-            "elfrun-x86-shadow: stats blocks=%llu direct_patches=%llu invalidations=%llu "
+            "vmia-x86-shadow: stats blocks=%llu direct_patches=%llu invalidations=%llu "
             "watch_faults=%llu watch_replays=%llu watch_bursts=%llu watch_protections=%llu shared_drops=%llu "
             "object_drops=%llu traps=%llu lookups=%llu indirect_misses=%llu recycles=%llu "
             "inline_sites=%llu inline_links=%llu inline_skips=%llu diversions=%llu shadow_bytes=%llu "
@@ -3494,7 +3501,7 @@ void x86_shadow_print_stats(void) {
     // The counting build: how each kind of indirect branch found its target (shadow_emit.h).
     static const char *const kinds[X86_SITE_KINDS] = {"ret", "call", "jmp", "exit"};
     static const char *const ways[X86_FOUND_WAYS] = {"inline", "cell", "table", "miss"};
-    fprintf(stderr, "elfrun-x86-shadow: counts");
+    fprintf(stderr, "vmia-x86-shadow: counts");
     for (size_t k = 0; k < X86_SITE_KINDS; ++k)
         for (size_t w = 0; w < X86_FOUND_WAYS; ++w)
             fprintf(stderr, " %s_%s=%llu", kinds[k], ways[w], (unsigned long long)x86_64_site_counts[k][w]);

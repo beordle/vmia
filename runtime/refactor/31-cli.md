@@ -49,7 +49,7 @@ vmia exec  [选项] NAME CMD [ARG...]     在运行中的实例里再启动一�
 vmia ps [-a]
 vmia stop NAME...
 vmia rm [-f] NAME...
-vmia snapshot [--exit] NAME FILE       实例继续运行；--exit 在文件发布后结束它
+vmia snapshot [--exit] [--same-cpu] NAME FILE   实例继续运行；--exit 在文件发布后结束它
 vmia restore [选项] FILE               FILE 可以是本地路径或 s3://BUCKET/KEY
 vmia compile [--template FILE] (--rootfs PAYLOAD | --snapshot FILE) -o NEW_FILE
 vmia images | pull | import | commit   镜像管理
@@ -57,7 +57,7 @@ vmia device ...                        音频、摄像头、串口的列举和�
 ```
 
 - `shell` 是 `run` 的简写：镜像是默认环境（内嵌的 Alpine，或 `$VMIA_HOME` 里的），home 和包持久化，分配终端。它不是另一条代码路径。
-- `run` 的 `IMAGE` 和 `--root DIR` 二选一。`--root` 直接拿一个宿主目录当 guest 的 `/`，是今天 `ELFRUN_ROOT` 和测试的用法。两者都不给时用宿主自己的根（只有 Linux 宿主有意义，其他宿主上是错误）。
+- `run` 的 `IMAGE` 和 `--root DIR` 二选一。`--root` 直接拿一个宿主目录当 guest 的 `/`，是今天 `ELFRUN_ROOT` 和测试的用法。两者必须给一个：宿主自己的根写作 `--root /`（只有 Linux 宿主有意义），不设隐含的默认值，否则 `vmia run NAME ...` 的第一个词是镜像还是程序就有歧义。
 - `snapshot`、`exec`、`stop` 按名字找实例，所以只对带 `--name` 启动的实例有效（第 5 节）。
 - `compile --snapshot` 是新的：把一个快照而不是 rootfs 打进单文件，启动即恢复。它依赖快照能引用内嵌镜像的身份（[11-snapshot.md](11-snapshot.md) 的"跨主机迁移"已经按镜像的 sha256 对上），排在最后。
 
@@ -83,7 +83,9 @@ vmia device ...                        音频、摄像头、串口的列举和�
 | `--trace[=CATEGORIES]` | 系统调用跟踪 | `ELFRUN_TRACE`、Windows `--trace` |
 | `--debug KEY[=VALUE]` | 调试开关，可重复 | 见第 3 节 |
 
-`restore` 接受其中只属于新宿主环境的那些（`--name`、`--root`、`--upper`、`-v`、`--egress`、`--trace`、`--debug`），加上 `--remap /GUEST`（今天的 `ELFRUN_SNAPSHOT_REMAP`）和 `--same-cpu`（`ELFRUN_SNAPSHOT_SAME_CPU`）。程序、参数、环境变量和 CPU 都在快照里。
+`restore` 接受其中只属于新宿主环境的那些（`--name`、`--root`、`--upper`、`-v`、`--egress`、`--dns`、`-p`、`--user`、`--trace`、`--debug`），加上 `--remap /GUEST`（今天的 `ELFRUN_SNAPSHOT_REMAP`）。程序、参数、环境变量和 CPU 都在快照里。根由 `--root DIR` 起的实例，恢复时要再给一次 `--root`：快照记的是根的种类和各层，不是宿主路径。
+
+`--same-cpu`（今天的 `ELFRUN_SNAPSHOT_SAME_CPU`）是**拍**快照时的许可，属于 `vmia snapshot`：它允许给一个看见宿主 CPU（`--cpu host`）的实例拍一份只能在同样 CPU 上恢复的快照。恢复时没有什么可选的，快照自己带着它的 CPU。
 
 不带 `--cpu` 启动的实例今天拍不了快照，只在拍的时候才报错。改为：`--name` 隐含一个默认的 CPU 基线（x86-64 上是 `x86-64-v2`），因为起名字就是为了以后能从外面操作它；要宿主自己的 CPU 就显式写 `--cpu host`。
 
@@ -104,7 +106,8 @@ vmia device ...                        音频、摄像头、串口的列举和�
 | `ELFRUN_EGRESS`、`ELFRUN_DNS`、`ELFRUN_PUBLISH`、`VMIA_PROXY`（`legacy/` 里还有 `VMIA_DNS_PROXY`、`VMIA_DOH_URL`、`VMIA_DOH_CA_FILE`） | `--egress`、`--dns`、`-p` |
 | `ELFRUN_USER`、`ELFRUN_ALLOW_SETUID`、`ELFRUN_FAKEROOT` | `--user`、`--allow-setuid` |
 | `ELFRUN_CONTROL` | `--name` |
-| `ELFRUN_SNAPSHOT_REMAP`、`ELFRUN_SNAPSHOT_SAME_CPU` | `restore --remap`、`--same-cpu` |
+| `ELFRUN_SNAPSHOT_REMAP` | `restore --remap` |
+| `ELFRUN_SNAPSHOT_SAME_CPU` | `snapshot --same-cpu` |
 | `ELFRUN_TRACE` | `--trace` |
 | `VMIA_TZ` | `-e TZ=…` |
 | `VMIA_SCALE`、`VMIA_GUI_GEOMETRY`、`VMIA_NO_XWAYLAND`、`VMIA_XVFB_SCREEN`、`VMIA_WINE_LEGACY_POPUPS` | `--gui` 的参数：`--gui[=scale=N,geometry=WxH,xwayland=off,…]` |
@@ -164,14 +167,31 @@ $VMIA_HOME/
 
 每一步结束时 `check_build.sh --all-quick` 通过，仓库里没有两套并存的入口。
 
-1. **`RunSpec` 和解析器**（`cli/`，与宿主无关的部分），带单元测试：每个选项、每种错误。调试开关的注册表。此时还没有调用者。
-2. **Linux。** `worker/linux_x86_64.c` 的 `main` 和它读的全部环境变量换成 `RunSpec`；产物改名 `vmia`；`tools/build_linux.sh`、`check_build.sh`、`tests/linux`、`tests/perf`、`tests/apps`、`tests/external`、`tests/net`、`tests/migrate`、CI 一起改。控制通道搬进 core，由 broker 应答，替换 FIFO。`vmia exec`。在本机完整验证。
+1. **`RunSpec` 和解析器**（`cli/`，与宿主无关的部分），带单元测试：每个选项、每种错误。调试开关的注册表。此时还没有调用者。**已完成。**
+2. **Linux。** `worker/linux_x86_64.c` 的 `main` 和它读的全部环境变量换成 `RunSpec`；产物改名 `vmia`；`tools/build_linux.sh`、`check_build.sh`、`tests/linux`、`tests/perf`、`tests/apps`、`tests/external`、`tests/net`、`tests/migrate`、CI 一起改。控制通道搬进 core，由 broker 应答，替换 FIFO。`vmia exec`。在本机完整验证。分两次提交，见下面的"进度"。
 3. **Windows。** `host/win32/launcher.c` 的解析换成 `cli/` 的；`--control` 变成 `--name`；控制通道用 core 的；产物改名 `vmia.exe`。wine 下验证（检查 S、N、M）。
 4. **macOS。** `host/darwin/launcher.c` 并入 `cli/`，删除 `runtime_locate.c`；`cli/instances.c` 的实例目录成为三个宿主共用的那一份。**在这台机器上只能编译**（检查 B、G），需要在 Mac 上运行 `tests/elf-runtime` 和 `tests/gui`。
 5. **从 `legacy/` 迁能力**：`shell` 的默认环境和持久层、`compile`、S3 的 `SnapshotSource`、macOS 应用的打包。每迁完一项删掉 `legacy/` 里对应的部分，最后删掉 `legacy/` 和 `tests/legacy/`。
 6. **`compile --snapshot`。**
 
 第 2 步最大：仓库里（不算 `legacy/` 和 `archive/`）约 110 个文件提到 `elfrun`，其中 37 个是测试脚本；105 个文件提到 `ELFRUN_*`。它是机械的，但必须和入口的改动在同一步里，否则测试在中间状态下不能运行。
+
+### 进度
+
+**第 2 步的前一半已完成**（`check_build.sh` 的 E、L、R 通过；A、B、G、W、X 的失败在改动之前就有，与本步无关）：
+
+- Linux 的产物是 `vmia`（`cli/main.c` 解析，`worker/linux_x86_64.c` 实现 `core/instance/launch.h` 的 `instance_run(const RunSpec *)`）。worker 不再从环境变量读任何设置（只在 `VMIA_HOME` 没有设时用 `HOME` 求默认的状态目录）；`run`、`restore`、`snapshot`、`stop`、`device` 可用，`-v` 在 Linux 上是新实现的。`shell`、`exec`、`ps`、`rm`、镜像、`-d`、`--gui` 报"此宿主上还没有"并以 125 退出。
+- 控制通道的协议在 `core/instance/control.{h,c}`（单元测试 `tests/core/test_control.c`），Linux 的传输在 `host/linux/control.{h,c}`：`$VMIA_HOME/run/NAME` 下的 Unix socket。快照经通道流回客户端，由客户端写 `FILE.partial`、`fsync`、改名发布，实例从不替客户端打开宿主路径。FIFO 和 `ELFRUN_CONTROL` 已删除。
+- 调试开关在各自的层里登记（`x86_shadow_debug_options`、`linux_shadow_debug_options`、`linux_syscall_filter_debug_options`、`host_file_debug_options`、worker 的 `test-hooks`），`vmia run --debug help` 列出全部。
+- 测试、性能和应用脚本、CI 全部改用新命令行；测试自己的变量改名为 `VMIA_TEST_ROOTFS`、`SMOKE_TEST_HOOKS`、`LINUX_TEST_NO_SHARE`。guest 的主机名从 `elfrun` 改为 `vmia`。
+
+**第 2 步的后一半还没做：**
+
+- 控制通道仍由第一个 worker 的一个线程应答，所以快照仍只对单进程实例成立，实例结束后 `$VMIA_HOME/run/NAME` 留下一个失效的 socket（下一个同名实例会替换它）。要移进 broker。
+- `vmia exec`、`vmia ps`、`vmia rm`、`-d`。
+- `core/trace.c` 还有一处 `getenv("ELFRUN_TRACE")` 的惰性回退，macOS worker 在用，第 4 步删除；`check_layout.sh` 的"`runtime/` 里不得出现 `getenv`"规则等三个宿主都迁完再加。
+- Windows 和 macOS 的 worker 经 `worker/unmigrated_debug.h` 把 `ELFRUN_SHADOW_BANKS`、`_FAULTS`、`_CHECKED` 三个环境变量转成调试开关，因为引擎已经只认开关；第 3、4 步各自删掉这座桥。这部分**只编译过**（检查 C、D 通过；B、G 因既有的 SDK 桩问题本来就不过）。
+- 其余设计文档里凡是写 Linux worker 的 `ELFRUN_*` 变量的地方，按第 3 节的表读；各篇在下次改到它们时更新。
 
 ## 8. 没有定的
 

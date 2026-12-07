@@ -576,7 +576,7 @@ static void check_paths(void) {
     report("paths-mount-crossing", exists("/dev/null") && exists("/dev/../p/later/f"), "into /dev and out");
 }
 
-// Changes made outside the instance, under ELFRUN_ROOT_CACHE=revalidate: the host renames /ext/a to
+// Changes made outside the instance, under a root with cache=revalidate: the host renames /ext/a to
 // /ext/b once /ext/ready exists. The renamed directory is seen gone, and its new name appears.
 static void check_external(void) {
     report("external-before", exists("/ext/a/f") && exists("/ext/a/f"), "stat /ext/a/f");
@@ -711,7 +711,7 @@ static void check_overlay(void) {
     check_overlay_children();
     // The network identity's /etc/hostname is mounted over the overlay, read-only.
     errno = 0;
-    report("overlay-identity", !strcmp(contents("/etc/hostname"), "elfrun\n") &&
+    report("overlay-identity", !strcmp(contents("/etc/hostname"), "vmia\n") &&
                                open("/etc/hostname", O_WRONLY) == -1 && errno == EROFS, "/etc/hostname");
     printf("%s\n", failures ? "FAILED" : "PASSED");
 }
@@ -3238,7 +3238,7 @@ static int redzone_kept(int kind, int signal, const char *at) {
 
 // ---- The instance broker (refactor/13-broker.md) --------------------------------------------------
 
-// The workers' test-only ioctls (runtime/core/guest.h), which ELFRUN_TEST_HOOKS=1 turns on in the
+// The workers' test-only ioctls (runtime/core/guest.h), which --debug test-hooks turns on in the
 // Linux worker and the Windows engine-test build has: a descriptor's host handle, and a handle
 // another process of the instance holds, imported through the broker.
 enum { TEST_HOST_HANDLE = 0x564d4901, TEST_IMPORT = 0x564d4902 };
@@ -3250,7 +3250,7 @@ typedef struct {
 static void check_broker(void) {
     // A process imports the host handle of a file its sibling holds, and reads through it from
     // where the sibling's offset is: the same open file.
-    const char *hooks = getenv("ELFRUN_TEST_HOOKS"), *shared = getenv("SMOKE_SHARED_DIR");
+    const char *hooks = getenv("SMOKE_TEST_HOOKS"), *shared = getenv("SMOKE_SHARED_DIR");
     int required = hooks && !strcmp(hooks, "1");
     // A name of its own, as for the other files: the pid is the instance's, 1 in every instance,
     // and the directory is the host's, which every test running at the same time shares.

@@ -149,7 +149,7 @@ typedef enum {
 enum { GUEST_XATTR_PATH, GUEST_XATTR_LINK, GUEST_XATTR_FD };
 
 // The ioctl requests that reach GUEST_TEST_HANDLE, on any descriptor, where the worker enables it
-// (the Linux worker with ELFRUN_TEST_HOOKS=1, the Windows engine-test build): what lets the guest
+// (the Linux worker with --debug test-hooks, the Windows engine-test build): what lets the guest
 // tests reach the instance broker (core/instance/broker.h) before a system call uses it.
 //   ioctl(fd, GUEST_TEST_IOCTL_HOST_HANDLE): fd's host handle (a file descriptor, a HANDLE value)
 //   ioctl(any, GUEST_TEST_IOCTL_IMPORT, &request): a new descriptor, close-on-exec
@@ -229,7 +229,7 @@ extern _Atomic int linux_trace_silent;
 uint32_t guest_effective_uid(void);
 uint32_t guest_effective_gid(void);
 const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *category);
-// Traces `call` and its result `res` when ELFRUN_TRACE asks for its category (core/trace.c), and
+// Traces `call` and its result `res` when --trace asks for its category (core/trace.c), and
 // returns `res`.
 GuestSyscallResult linux_trace_syscall(GuestMachine machine, const GuestSyscall *call, GuestSyscallResult res);
 // A system call of `task`, in its process's memory. It returns holding the locks of the call's

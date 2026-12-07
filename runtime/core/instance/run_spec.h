@@ -17,7 +17,7 @@
 
 // What the guest's root file system is.
 typedef enum {
-    RUN_ROOT_HOST,      // the host's own root (a Linux host only)
+    RUN_ROOT_UNNAMED,   // none named: a restore that leaves the root to its host
     RUN_ROOT_DIRECTORY, // a host directory (--root)
     RUN_ROOT_IMAGE,     // an image by name, or the one the executable carries when the name is NULL
 } RunRootKind;
@@ -98,7 +98,10 @@ typedef struct {
     // A restore: the snapshot to go on from, in place of a program.
     const char *restore;
     RunStrings remap; // guest mount points taken from this specification whatever the snapshot recorded
-    bool same_cpu;    // the snapshot may only resume on a CPU like the one it was taken on
+
+    // Where the instances of this user keep their state ($VMIA_HOME): the endpoints of the ones
+    // with a name, the translations kept between runs. The command line fills it in.
+    const char *state_dir;
 } RunSpec;
 
 // Appends to an array of the specification. Return 0, or -1 when memory runs out.
@@ -109,6 +112,13 @@ int run_spec_add_serial(RunSpec *spec, const RunSerial *serial);
 // The CPU setting that holds: spec->cpu, or the default for it (see RunSpec.cpu) given the
 // architecture's portable baseline. NULL stands for the host's own CPU.
 const char *run_spec_cpu(const RunSpec *spec, const char *portable_baseline);
+
+// The environment the guest's first program starts with, as "NAME=VALUE" strings in *out, which
+// the caller frees (the array, not the strings): the caller's whole environment with --env-host,
+// otherwise PATH, HOME and LANG of the guest's own and the caller's TERM; then what -e sets or
+// passes on, each name once, the last setting of it. `caller` is the caller's environment, ended
+// by NULL. Returns 0, or -1 when memory runs out.
+int run_spec_environment(const RunSpec *spec, char *const *caller, RunStrings *out);
 
 // Releases the specification's arrays, and leaves it empty.
 void run_spec_free(RunSpec *spec);
