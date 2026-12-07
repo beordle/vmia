@@ -8,6 +8,7 @@
 #include "abi/guest_abi.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 enum { PAGE = 4096, RW = GUEST_READ | GUEST_WRITE, RX = GUEST_READ | GUEST_EXEC };
 
@@ -460,6 +461,80 @@ static void large_guest_pages(void) {
     free(search.regions);
 }
 
+
+// mm_fork_copy: two memories at the same guest addresses, each on a buffer of its own
+// (GuestMemory.fixed_backing). Private memory is copied, MADV_WIPEONFORK memory is zero, DONTFORK
+// memory is left out, shared memory goes to MmHost.share, the stack and the region list come along.
+enum { FORK_BASE = 0x400000, FORK_PAGES = 16 };
+static unsigned shares, share_offsets_ok;
+
+static int buffer_map(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
+                      const MmSource *source, uint64_t offset) {
+    (void)access, (void)flags, (void)source, (void)offset;
+    memset(space->memory->fixed_backing + (start - space->memory->fixed_start), 0, (size_t)size);
+    return 0;
+}
+static int buffer_share(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, const MmSpace *from,
+                        uint64_t from_start) {
+    (void)access;
+    ++shares;
+    share_offsets_ok += start == from_start && from != space;
+    memcpy(space->memory->fixed_backing + (start - space->memory->fixed_start),
+           from->memory->fixed_backing + (from_start - from->memory->fixed_start), (size_t)size);
+    return 0;
+}
+static const MmHost buffer_host = {.map = buffer_map, .unmap = fake_change, .protect = fake_protect,
+                                   .advise = fake_advise, .share = buffer_share};
+
+static void fork_copy(void) {
+    static unsigned char parent_bytes[FORK_PAGES * PAGE], child_bytes[FORK_PAGES * PAGE];
+    GuestMemory parent = {.page_size = PAGE, .fixed_start = FORK_BASE, .fixed_end = FORK_BASE + FORK_PAGES * PAGE,
+                          .fixed_backing = parent_bytes};
+    GuestMemory child = parent;
+    child.fixed_backing = child_bytes;
+    memset(parent_bytes, 0xa5, sizeof(parent_bytes));
+    memset(child_bytes, 0x11, sizeof(child_bytes));
+    CHECK_EQ(mm_record_map(&parent, FORK_BASE, 2 * PAGE, RW | GUEST_ANONYMOUS), 0);
+    CHECK_EQ(mm_record_map(&parent, FORK_BASE + 2 * PAGE, PAGE, RX), 0);
+    CHECK_EQ(mm_record_map(&parent, FORK_BASE + 3 * PAGE, PAGE, RW | GUEST_WIPEONFORK), 0);
+    CHECK_EQ(mm_record_map(&parent, FORK_BASE + 4 * PAGE, PAGE, RW | GUEST_DONTFORK), 0);
+    CHECK_EQ(mm_record_map(&parent, FORK_BASE + 5 * PAGE, 2 * PAGE, RW | GUEST_SHARED), 0);
+    CHECK_EQ(mm_record_map(&parent, FORK_BASE + 7 * PAGE, PAGE, 0), 0); // no access: not read
+    parent.stack = (GuestRegion){.start = {FORK_BASE + 12 * PAGE}, .size = 4 * PAGE, .permissions = RW};
+    MmSpace from = {.memory = &parent, .low = FORK_BASE, .high = FORK_BASE + FORK_PAGES * PAGE, .host = &buffer_host};
+    MmSpace to = from;
+    to.memory = &child;
+    CHECK_EQ(mm_fork_copy(&to, &from), 0);
+    CHECK_EQ(child.region_count, parent.region_count - 1);
+    CHECK_EQ(permissions_at(&child, FORK_BASE), RW | GUEST_ANONYMOUS);
+    CHECK_EQ(permissions_at(&child, FORK_BASE + 2 * PAGE), RX);
+    CHECK_EQ(permissions_at(&child, FORK_BASE + 4 * PAGE), 0);
+    CHECK_EQ(permissions_at(&child, FORK_BASE + 5 * PAGE), RW | GUEST_SHARED);
+    CHECK_EQ(child_bytes[0], 0xa5);
+    CHECK_EQ(child_bytes[3 * PAGE - 1], 0xa5);
+    CHECK_EQ(child_bytes[3 * PAGE], 0);         // MADV_WIPEONFORK
+    CHECK_EQ(child_bytes[4 * PAGE], 0x11);      // MADV_DONTFORK: never mapped
+    CHECK_EQ(child_bytes[7 * PAGE], 0);         // no access: mapped, not copied
+    CHECK_EQ(child_bytes[12 * PAGE + 5], 0xa5); // the stack
+    CHECK_EQ(child.stack.start.value, parent.stack.start.value);
+    CHECK_EQ(child.stack.size, parent.stack.size);
+    CHECK_EQ(shares, 1);
+    CHECK_EQ(share_offsets_ok, 1);
+    // A host that cannot share: a shared mapping cannot be forked into another space.
+    GuestMemory lone = child;
+    lone.regions = NULL;
+    lone.region_count = 0;
+    MmSpace without = to;
+    without.memory = &lone;
+    MmHost no_share = buffer_host;
+    no_share.share = NULL;
+    without.host = &no_share;
+    CHECK_EQ(mm_fork_copy(&without, &from), -LINUX_ENOSYS);
+    free(lone.regions);
+    free(parent.regions);
+    free(child.regions);
+}
+
 int main(void) {
     GuestMemory memory = empty();
 
@@ -535,5 +610,6 @@ int main(void) {
     layout();
     abi_page_sizes();
     large_guest_pages();
+    fork_copy();
     return check_result();
 }

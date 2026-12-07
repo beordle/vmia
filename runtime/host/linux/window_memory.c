@@ -185,9 +185,14 @@ static int window_share(const MmSpace *space, uint64_t start, uint64_t size, uns
     return mprotect(want, (size_t)size, host_protection(access)) ? -errno : 0;
 }
 
+// MmHost.untouched: /proc/self/pagemap, as a snapshot reads it (linux_memory_untouched).
+static int window_untouched(const MmSpace *space, uint64_t start, uint64_t size, unsigned char *map) {
+    return linux_memory_untouched(owner(space), start, size, map);
+}
+
 const MmHost linux_window_host = {
     .map = window_map, .unmap = window_unmap, .protect = window_protect, .advise = window_advise,
-    .move = window_move, .sync = window_sync, .share = window_share,
+    .move = window_move, .sync = window_sync, .share = window_share, .untouched = window_untouched,
 };
 
 // ---- The windows ---------------------------------------------------------------------------------
