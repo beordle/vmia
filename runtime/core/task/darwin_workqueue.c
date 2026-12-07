@@ -190,6 +190,8 @@ static void receive_event(KernelTask *task, const GuestHost *host, const DarwinH
                           DarwinKevent *event, uint64_t data, uint32_t capacity) {
     DarwinPort *port = kernel_darwin_receive_port(&task->process->darwin, (uint32_t)event->ident);
     if (!(event->fflags & 2)) {
+        // A readiness event carries the receiver name in data, with no receive status.
+        event->fflags = 0;
         event->data = (int64_t)event->ident;
         return;
     }
