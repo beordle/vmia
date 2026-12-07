@@ -101,6 +101,15 @@ static const struct {
     {"stosb", 1, {0xaa}},
     {"rep scasb", 2, {0xf3, 0xae}},
     {"mov al, byte ptr [0x10040010]", 7, {0x8a, 0x04, 0x25, 0x10, 0x00, 0x04, 0x10}},
+    {"mov rax, qword ptr fs:[rsp+8]", 6, {0x64, 0x48, 0x8b, 0x44, 0x24, 0x08}},
+    {"mov qword ptr fs:[rsp+rbx*2+16], rcx", 6, {0x64, 0x48, 0x89, 0x4c, 0x5c, 0x10}},
+    {"mov eax, dword ptr gs:[rsp]", 4, {0x65, 0x8b, 0x04, 0x24}},
+    {"leave", 1, {0xc9}},
+    {"enter 32, 0", 4, {0xc8, 0x20, 0x00, 0x00}},
+    {"enter 0, 0", 4, {0xc8, 0x00, 0x00, 0x00}},
+    {"enter 64, 1", 4, {0xc8, 0x40, 0x00, 0x01}},
+    {"enter 16, 3", 4, {0xc8, 0x10, 0x00, 0x03}},
+    {"leave (16-bit)", 2, {0x66, 0xc9}},
 };
 
 static uint64_t rdfsbase(void) {
@@ -232,7 +241,7 @@ static int usable(const unsigned char *b, const X86Decoded *d) {
             op == 0x6fu || op == 0x60u || op == 0x61u || op == 0xd6u || op == 0xfdu)
             return 0;
         if (op == 0xc7u && d->has_modrm && d->modrm == 0xf8u) return 0; // xbegin
-        if (op == 0xc9u && d->has_66) return 0; // 16-bit LEAVE: not placed (SIGILL)
+        if (op == 0xc8u && d->has_66) return 0; // 16-bit ENTER: not placed (SIGILL)
         // FLDENV, FLDCW, FRSTOR: x87 control state from memory, whose unmasked exceptions come at the
         // next x87 instruction, wherever that is.
         if (d->has_modrm && (d->modrm >> 6) != 3 && ((op == 0xd9u && ((d->modrm >> 3) & 7u) >= 4u &&

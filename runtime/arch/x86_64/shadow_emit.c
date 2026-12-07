@@ -1046,12 +1046,18 @@ static void emit_segment_rewritten(X86Emit *e, const unsigned char *raw, const X
 
     uint32_t avoid = named_gprs(d);
     unsigned tmp = pick_free_tmp(avoid, can_use_r8_r15(d));
-    // fs:[rip + disp32]: the guest address it names goes through a second scratch register.
-    int tmp2 = d->is_rip_rel ? (int)pick_free_tmp(avoid | 1u << tmp, 1) : -1;
+    int base = mem_base(d);
+    // fs:[rip + disp32]: the guest address it names goes through a second scratch register; so does
+    // the window's base, to take from RSP based on it (window.h: RSP is a host address).
+    int rsp_in_window = e->window && base == 4;
+    int tmp2 = d->is_rip_rel || rsp_in_window ? (int)pick_free_tmp(avoid | 1u << tmp, 1) : -1;
     Scratch s = emit_scratch_save(e, d, tmp, tmp2, 1);
     emit_segment_base(e, d, tmp);
-    int base = mem_base(d);
-    if (d->is_rip_rel) {
+    if (rsp_in_window) {
+        emit_lea_add(e, tmp, 4);
+        x86_window_subtract_base(e, tmp, (unsigned)tmp2);
+        emit_scratch_restore2(e, &s);
+    } else if (d->is_rip_rel) {
         int32_t disp32;
         memcpy(&disp32, raw + d->disp_pos, 4);
         emit_movabs(e, (unsigned)tmp2, guest_next_rip + (uint64_t)(int64_t)disp32);
@@ -1196,10 +1202,6 @@ static void emit_plain(X86Emit *e, const unsigned char *raw, const X86Decoded *d
     // (has_implicit_memory_operand rejects the ones it would apply to).
     if ((d->has_fs || d->has_gs) && d->has_modrm && (d->modrm >> 6) != 3 &&
         !(d->map == 0 && d->opcode == 0x8d)) {
-        if (e->window && mem_base(d) == 4) { // fs:[rsp]: RSP is a host address
-            eb(e, 0x0fu); eb(e, 0x0bu); // ud2: SIGILL at the guest instruction
-            return;
-        }
         emit_segment_rewritten(e, raw, d, guest_next_rip);
         return;
     }
