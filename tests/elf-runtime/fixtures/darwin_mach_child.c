@@ -407,10 +407,15 @@ static int verify_platform_exec(const char *path) {
     int error = posix_spawn_file_actions_init(&actions);
     pid_t child = -1;
     if (!error) {
+        // Apple Perl loads its own libperl.dylib outside the dyld shared cache.
+        static const char perl[] =
+            "syswrite(STDOUT, 'p') == 1 or exit 1; "
+            "my ($n, $hold); do { $n = sysread(STDIN, $hold, 1); } while (!defined($n) && $! == 4); "
+            "$n == 1 or exit 1; exec {$ARGV[0]} $ARGV[0], 'platform-replacement'; exit 1;";
         char *const args[] = {"sh", "-c",
                               "( read -r hold <&5 ) & p=$!; printf '%s\\n' \"$p\"; "
-                              "wait \"$p\" && printf r && read -r go && exec \"$0\" platform-replacement",
-                               (char *)path, NULL};
+                              "wait \"$p\" && printf r && read -r go && exec /usr/bin/perl5.34 -e \"$1\" \"$0\"",
+                               (char *)path, (char *)perl, NULL};
         char *const env[] = {NULL};
         error = posix_spawn_file_actions_adddup2(&actions, command[0], STDIN_FILENO);
         if (!error) error = posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO);
@@ -434,6 +439,7 @@ static int verify_platform_exec(const char *path) {
                     descendant <= 0 || descendant == child || verify_platform_guest(child) ||
                     verify_platform_guest(descendant) || write(command[1], "fork\n", 5) != 5 ||
                     fgetc(stream) != 'r' || write(command[1], "go\n", 3) != 3 ||
+                    fgetc(stream) != 'p' || verify_platform_guest(child) || write(command[1], "x", 1) != 1 ||
                     fgetc(stream) != 'u' || verify_sandbox_queries(child);
             fclose(stream);
             output[0] = -1;

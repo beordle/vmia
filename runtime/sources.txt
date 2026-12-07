@@ -294,6 +294,7 @@ host/darwin/unnamed.c
 # The launcher holds the guest's host directories as DirFs (host/darwin/rootfs.h), and is built with the
 # core section for them.
 [macos-launcher]
+abi/darwin/macho.c
 host/darwin/launcher.c
 host/darwin/instance.c
 host/darwin/process.c

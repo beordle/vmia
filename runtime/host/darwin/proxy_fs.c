@@ -184,6 +184,14 @@ int proxy_fs_measure_platform_code(const ProxyFs *fs, const GuestFdResource *fil
     return error;
 }
 
+int proxy_fs_verify_platform_text(const ProxyFs *fs, const GuestFdResource *file, uint64_t offset, uint64_t length) {
+    if (darwin_file_owner(file) != fs || file->kind != GUEST_FILE_NATIVE) return -LINUX_EACCES;
+    if (!length || length > UINT32_MAX) return -LINUX_EINVAL;
+    RootfsReply reply;
+    return call(fs, ROOTFS_VERIFY_PLATFORM_TEXT, (KernelFsNode){.handle = file->handle},
+                "", offset, (uint32_t)length, &reply, NULL);
+}
+
 static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
     RootfsReply reply;
     int fd = -1;
