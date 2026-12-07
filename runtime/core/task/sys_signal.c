@@ -1,4 +1,5 @@
 #include "core/task/sys_signal.h"
+#include "core/task/observe.h"
 #include "core/task/timer.h"
 #include "core/errno_map.h"
 #include "core/instance/instance.h"
@@ -229,6 +230,8 @@ uint64_t kernel_signal_swap_mask(KernelTask *task, uint64_t mask) {
     task->signal_mask = mask & ~KERNEL_SIGNAL_UNBLOCKABLE;
     uint64_t added = task->signal_mask & ~previous;
     if (added) catch_blocked(task->process, added);
+    // What it let in may be pending: its call's return looks (KERNEL_EXIT_SIGNAL).
+    if (previous & ~task->signal_mask) kernel_observe_exit(task, KERNEL_EXIT_SIGNAL);
     return previous;
 }
 
@@ -274,6 +277,7 @@ static int delivers(const KernelProcess *process) {
 void kernel_signal_wait_mask_begin(KernelTask *task, uint64_t mask) {
     task->saved_mask = kernel_signal_swap_mask(task, mask);
     task->has_saved_mask = 1;
+    kernel_observe_exit(task, KERNEL_EXIT_STATE); // the mask comes back as the call returns
 }
 
 void kernel_signal_wait_mask_end(KernelTask *task, int64_t result) {
@@ -305,9 +309,13 @@ void kernel_signal_fatal(KernelProcess *process, int signal) {
     default_action(process, signal);
 }
 
+// The thread is to look at its signals: at its next system call's return (KERNEL_EXIT_SIGNAL), and
+// now if it runs guest code or sleeps in the host (HostThread.interrupt). Async-signal-safe.
 static void interrupt(KernelProcess *process, KernelTask *task) {
+    if (!task) return;
+    kernel_observe_exit(task, KERNEL_EXIT_SIGNAL);
     const Host *host = process->host;
-    if (task && host && host->thread && host->thread->interrupt) host->thread->interrupt(task);
+    if (host && host->thread && host->thread->interrupt) host->thread->interrupt(task);
 }
 
 // The signals pending threads wait for changed: they wake and look again.
@@ -460,6 +468,8 @@ int kernel_signal_post(KernelProcess *process, KernelTask *task, HostSignalTarge
         int blocked = !task || (mask & signal_bit(signal));
         if (!to_thread && blocked) atomic_store_explicit(&process->forward_signals, 1, memory_order_release);
         if (task && task->process == process && (!to_thread || !blocked)) interrupt(process, task);
+        // No thread was chosen: whichever returns next looks (and passes it on, forward).
+        else if (!task) atomic_fetch_or_explicit(&process->exit_work, KERNEL_EXIT_SIGNAL, memory_order_release);
     }
     return 0;
 }
@@ -511,14 +521,29 @@ static KernelTask *thread_of(KernelProcess *process, int32_t tid) {
 }
 
 // The thread a process-directed `signal` goes to: one that does not block it, else any.
-static KernelTask *receiver_of(KernelProcess *process, int signal) {
-    KernelTask *any = NULL;
+KernelTask *kernel_signal_receiver(KernelProcess *process, int signal) {
+    KernelTask *any = NULL, *first = NULL;
     for (KernelTask *task = process->tasks; task; task = task->next_task) {
         if (task->exiting) continue;
-        if (!(task->signal_mask & signal_bit(signal))) return task;
         if (!any) any = task;
+        if (task->signal_mask & signal_bit(signal)) continue;
+        // As Linux's complete_signal: the process's own thread (the one its pid names) first.
+        if (task->tid == process->pid) return task;
+        if (!first) first = task;
     }
-    return any;
+    return first ? first : any;
+}
+
+static KernelTask *receiver_of(KernelProcess *process, int signal) { return kernel_signal_receiver(process, signal); }
+
+void kernel_signal_retarget(KernelProcess *process) {
+    uint64_t pending = kernel_signal_queue_pending(&process->shared_pending);
+    for (KernelTask *task = process->tasks; task && pending; task = task->next_task) {
+        uint64_t takes = pending & ~task->signal_mask;
+        if (task->exiting || !takes) continue;
+        pending &= ~takes;
+        interrupt(process, task);
+    }
 }
 
 static void receive_for(KernelProcessTable *table, KernelProcess *process) {
@@ -730,8 +755,32 @@ static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int i
 }
 
 static void force_signal(KernelTask *task, const LinuxSignalfdSiginfo *info);
+static void exit_work(KernelTask *task, uint64_t number, int64_t result);
 
-void kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result) {
+int kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result) {
+    GuestContext *quiet = task->regs;
+    KernelProcess *process = task->process;
+    // Nothing to do but return its value (core/task/observe.h): no signal wants the thread, no
+    // state of its own waits, and the call was not interrupted (EINTR, ERESTARTNOINTR), which a
+    // restart may take back.
+    if (__builtin_expect(!(atomic_load_explicit(&task->exit_work, memory_order_acquire) |
+                           atomic_load_explicit(&process->exit_work, memory_order_acquire)), 1) &&
+        quiet && result != -LINUX_EINTR && result != -LINUX_ERESTARTNOINTR && delivers(process)) {
+        task->regs = NULL;
+        process->abi->syscall_return(quiet, result);
+        return 0;
+    }
+    // Taken before what the bits stand for is looked at: one added meanwhile stays for the next.
+    atomic_exchange_explicit(&task->exit_work, 0, memory_order_seq_cst);
+    if (atomic_load_explicit(&process->exit_work, memory_order_relaxed))
+        atomic_exchange_explicit(&process->exit_work, 0, memory_order_seq_cst);
+    exit_work(task, number, result);
+    // A vfork child's thread looks at its parents' signals at each return (deliver, forward).
+    if (task->process->vfork) kernel_observe_exit(task, KERNEL_EXIT_STATE);
+    return 1;
+}
+
+static void exit_work(KernelTask *task, uint64_t number, int64_t result) {
     int no_restart = task->syscall_no_restart;
     task->syscall_no_restart = 0;
     if (task->seccomp_trap.ssi_signo) {
@@ -970,6 +1019,7 @@ int64_t kernel_sigsuspend(KernelTask *task, uint64_t mask, uint64_t sigsetsize) 
     if (guest_copy_in(process->memory, mask, &wait_mask, sizeof(wait_mask))) return -LINUX_EFAULT;
     task->saved_mask = kernel_signal_swap_mask(task, wait_mask);
     task->has_saved_mask = 1;
+    kernel_observe_exit(task, KERNEL_EXIT_STATE); // the mask comes back as the call returns
     return wait_deliverable(task);
 }
 

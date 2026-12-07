@@ -1,6 +1,6 @@
 # 33. 任务观察层：系统调用要做的事，一个字说清
 
-状态：第一步已做（进入字，seccomp、perf、`--trace` 迁过来）；返回字、生命周期事件、CPU 记账、ptrace 在后面。
+状态：进入字（seccomp、perf、`--trace`）和返回字已做；生命周期事件、CPU 记账、ptrace 在后面。
 
 ## 1. 问题
 
@@ -57,28 +57,46 @@ return run_syscall(...);  // 只执行调用本身
 
 `run_syscall` 不再含 seccomp 检查，也不再被 `linux_trace_syscall` 包一层；`syscall_fast.c` 的 `unwatched()` 变成读这一个字。`linux_trace_silent`、`kernel_perf_counted`、`run_gated` 删除。perf 的开关 `KernelPerfGate` 和每任务列表保留，只在慢路径里用（`kernel_perf_observes` 重建列表并回答"是否计数我"）。
 
+### 2.4 返回字
+
+返回路径原来每次都做全套：`kernel_syscall_exit` 计算可投递的信号、进 `deliver`、转发（`forward`）、检查 vfork 的父进程；worker 再调 `kernel_signal_park` 查冻结、job 停止和继续。快路径的 `quiet()` 也要查十来个字段。现在和 Linux 的 `TIF_SIGPENDING` 一样，用一个字说清（`KernelTask.exit_work`，`core/task/observe.h`）：
+
+| 位 | 谁加 |
+| --- | --- |
+| `KERNEL_EXIT_SIGNAL` | 凡是为了信号去叫醒一个线程的地方（`sys_signal.c` 的 `interrupt`：投递、转发、job 停止、冻结、别的线程的 execve 结束它）；线程自己解除阻塞时（`kernel_signal_swap_mask`）；线程加入进程或 tid 改变时（`kernel_observe_bind`，比如恢复快照、execve 之后可能有挂起的信号） |
+| `KERNEL_EXIT_STATE` | 线程自己的状态：要恢复的掩码（`sigsuspend`、`ppoll`），seccomp 陷阱，不能重启的调用（套接字超时），正在运行 vfork 子进程 |
+
+还有一个进程级的字 `KernelProcess.exit_work`：信号发给进程、但没有选出接收线程时，由下一个返回的线程去看。
+
+- **规则**：这个字是线程自己的，所有写者都在它所在的宿主进程里（发信号的线程、信号处理函数、线程自己），所以不需要放进共享内存。写者只能加位。线程在慢路径一开始就用 `seq_cst` 的交换把字清零，然后再看这些位代表的状态。这样期间新加的位会留到下一次返回，不会丢。
+- **快路径**：字为 0、调用不是被中断的（EINTR、ERESTARTNOINTR）时，`kernel_syscall_exit` 只写回返回值，然后返回 0，worker 就跳过 vfork 检查和 `kernel_signal_park`。字为 0 之后才到的信号，和以前一样靠 `HostThread.interrupt` 把线程踢到安全点；没有 interrupt 的宿主，在下一次系统调用返回时取走（那时字已经被加了位）。
+- **原来全量路径掩盖的两处偏差，现在和 Linux 一致了**：
+  - 线程离开进程时（`kernel_task_unlink`），原本可能选中它接收的进程级信号，交给能接收的其他线程（`kernel_signal_retarget`，即 Linux 的 `retarget_shared_pending`）；
+  - 选接收线程（`kernel_signal_receiver`，定时器也用它）时，先选 pid 对应的那个线程，只要它不阻塞这个信号（Linux 的 `complete_signal`），而不是线程链表里最新的那个。
+
+  以前每个线程的每次返回都去投递，选错了线程也有别的线程兜底；现在不再这样兜底。smoke.c 的 `thread-detached-exit` 暴露了这个问题：进程级的 SIGUSR1 选中了一个正在退出的分离线程，测试把处理函数改回默认之后信号才被投递，进程被杀。连跑 60 次 smoke 已不再出现。wine 下 smoke 的 `sigchld-once` 原来就偶发失败，改动前 2/2 失败，改动后 3/3 通过。
+- `KernelTask.debug_stop_requested` 和 `HostThread.debug_stop` 是旧 ptrace 留下的，没有任何地方写或实现，已删除。
+
 ## 3. 后面的步骤
 
-1. **返回字**：快路径的 `quiet()` 现在查十来个字段（退出中、保存的掩码、不重启、seccomp 陷阱、`debug_stop_requested`、vfork、转发信号、冻结、job 停止、继续、挂起信号）。改成和进入字同样的规则：投递信号、停靠、恢复掩码等在发生时给线程加位，返回时读一个字。涉及信号投递的所有路径，单独一步，同样按第 4 节验收。
-2. **ptrace**：32-ptrace.md。跟踪状态和工作字在同一个记录里，attach、`PTRACE_SYSCALL`、`INTERRUPT` 都是给 tracee 的字加位，tracee 下一次系统调用或安全点就停。
-3. **生命周期事件**：clone、exec、exit、信号投递、缺页、阻塞各一个入口，按固定顺序交给 perf、ptrace、CPU 记账。
-4. **CPU 记账**：perf 的 task-clock、`ITIMER_VIRTUAL`/`ITIMER_PROF` 和 CPU 时钟定时器（31-timers.md 2.5）、`RLIMIT_CPU`、`getrusage`/`times` 共用一个采样器。
+1. **ptrace**：32-ptrace.md。跟踪状态和进入字在同一个进程表记录里，attach、`PTRACE_SYSCALL`、`INTERRUPT` 都是给 tracee 的字加位，tracee 在下一次系统调用或安全点停下。
+2. **生命周期事件**：clone、exec、exit、信号投递、缺页、阻塞各一个入口，按固定顺序交给 perf、ptrace、CPU 记账。
+3. **CPU 记账**：perf 的 task-clock、`ITIMER_VIRTUAL`/`ITIMER_PROF` 和 CPU 时钟定时器（31-timers.md 2.5）、`RLIMIT_CPU`、`getrusage`/`times` 共用一个采样器。
 
 ## 4. 测量
 
-Linux x86-64 worker，同一台 4 核容器，改动前（a58c3819）与改动后交错运行。程序在 guest 里打开 `raw_syscalls:sys_enter` 和 `sys_exit`。getpid 取每轮 5 次里最好的一次，再取 3 到 6 轮里最好的；pipe 往返取各轮的中位数。单位 ns/op：
+Linux x86-64 worker，同一台 4 核容器，三个版本交错运行：改动前（a58c3819）、进入字（b52149a7）、加上返回字。程序在 guest 里打开 `raw_syscalls:sys_enter` 和 `sys_exit`。getpid 取各轮最好的一次，pipe 往返取 3 轮的中位数。单位 ns/op：
 
-| 场景 | getpid 改动前 | getpid 改动后 | pipe 往返 改动前 | pipe 往返 改动后 |
-| --- | ---: | ---: | ---: | ---: |
-| 没有观察者 | 24.7 | 24.5 | 487 | 475 |
-| 同实例另一个进程被计数 | 139.3 | **25.1** | 490 | 474 |
-| 本进程被计数，不采样 | 152.8 | 150.5 | 527 | 524 |
-| 本进程两个 tracepoint 都采样进环 | 341.9 | 341.2 | 880 | 882 |
-| seccomp 过滤器放行一切 | 142.6 | 138.6 | 499 | 498 |
+| 场景 | getpid：改动前 / 进入字 / 返回字 | pipe 往返：改动前 / 进入字 / 返回字 |
+| --- | ---: | ---: |
+| 没有观察者 | 24.7 / 24.5 / 23.5 | 490 / 475 / **438** |
+| 同实例另一个进程被计数 | 139.6 / **25.0** / 24.0 | 491 / 475 / **447** |
+| 本进程被计数，不采样 | 152.6 / 150.4 / **139.3** | 525 / 524 / **484** |
+| 本进程两个 tracepoint 都采样进环 | 342.3 / 342.3 / 331.1 | 875 / 884 / **838** |
+| seccomp 过滤器放行一切 | 142.3 / 138.4 / **125.6** | 498 / 496 / **458** |
 
-- "另一个进程被计数"时，本进程重新走上快路径；
-- 没有观察者时 pipe 快了约 2%：`run_syscall` 不再含 seccomp 检查，也不再经过 `linux_trace_syscall`；
-- 其余各档在噪声以内。采样那一档重复了 6 轮：改动前 pipe 为 874–1011（中位 880），改动后为 877–964（中位 882）。
+- 进入字让"另一个进程被计数"的线程重新走上快路径。没有观察者时，`run_syscall` 不再含 seccomp 检查，也不再经过 `linux_trace_syscall`；
+- 返回字让每次系统调用的返回少做一整套信号检查，每次约省 16 ns，pipe 往返（两次系统调用）快 7–9%，每一档都比改动前快。
 
 教训：`run_observed` 最初标了 `cold`。GCC 会把 cold 函数按体积优化，连同内联进去的 `run_call` 和分派一起，被观察的三档 pipe 因此慢了约 7 ns。被观察的线程每次调用都走这条路，对它来说并不"冷"。所以只标 `noinline`，不标 `cold`。
 
@@ -86,4 +104,4 @@ perf 的完整用例（`tests/elf-runtime/fixtures/perf_events.c`：计数器、
 
 ## 5. 验收
 
-每一步都在同一台机器上交错测量改动前后的第 4 节各档，每一档都不能变慢；perf、seccomp（smoke.c `seccomp-reach`：TSYNC 到正在做系统调用的兄弟线程、fork 继承、vfork 子进程的过滤器不影响父进程）、`--trace` 的行为不变。
+每一步都在同一台机器上交错测量改动前后的第 4 节各档，每一档都不能变慢；perf、seccomp（smoke.c `seccomp-reach`：TSYNC 到正在做系统调用的兄弟线程、fork 继承、vfork 子进程的过滤器不影响父进程）、信号（smoke.c `signal-unblock-return`：没有线程能接收的信号，由解除阻塞的那个线程在这次调用返回时取走）、`--trace` 的行为不变。

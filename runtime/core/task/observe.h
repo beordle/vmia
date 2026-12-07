@@ -25,6 +25,26 @@ enum {
     KERNEL_WORK_TRACE = 1u << 3,               // --trace prints each call (linux_trace_syscall)
 };
 
+// The way out (KernelTask.exit_work), as Linux's TIF_SIGPENDING and TIF_NOTIFY_RESUME: what a
+// system call has to do besides returning its value. 0: it returns at once (kernel_syscall_exit),
+// and nothing parks it (kernel_signal_park). The word is the thread's own, in its KernelTask: every
+// writer runs in its host process (a signal's poster, a signal handler, the thread itself). Writers
+// add bits; the thread takes them all as its return begins (kernel_syscall_exit), before it looks
+// at what they stand for, so that one added meanwhile is seen at the next return.
+enum {
+    // Signals may want the thread: one it can take, one to pass on, a stop or freeze to park for.
+    // Added wherever a thread is interrupted for its signals (core/task/sys_signal.c, interrupt) and
+    // where it unblocks some (kernel_signal_swap_mask).
+    KERNEL_EXIT_SIGNAL = 1u << 0,
+    // The thread's own state: a mask to give back (sigsuspend, ppoll), a seccomp trap to raise, an
+    // interrupted call not to start again, or a vfork child that it runs.
+    KERNEL_EXIT_STATE = 1u << 1,
+};
+
+static inline void kernel_observe_exit(KernelTask *task, uint32_t bits) {
+    atomic_fetch_or_explicit(&task->exit_work, bits, memory_order_release);
+}
+
 static inline uint32_t kernel_observe_work(const KernelTask *task) {
     return atomic_load_explicit(task->work, memory_order_relaxed);
 }

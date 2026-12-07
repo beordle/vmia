@@ -188,6 +188,7 @@ void kernel_task_unlink(KernelTask *task) {
         *link = task->next_task;
         task->next_task = NULL;
         kernel_signal_stop_woken(task->process);
+        kernel_signal_retarget(task->process); // what it was to take, another takes
         return;
     }
 }

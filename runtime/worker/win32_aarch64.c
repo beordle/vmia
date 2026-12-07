@@ -554,8 +554,8 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     if (call.number == 221 && result.value == 0 && !result.seccomp_blocked) {
         pc = thread->start_pc;
     } else {
-        kernel_syscall_exit(task, call.number, result.value);
-        kernel_signal_park(task, &regs); // the process is frozen (kernel_signal_freeze)
+        if (kernel_syscall_exit(task, call.number, result.value))
+            kernel_signal_park(task, &regs); // the process is frozen (kernel_signal_freeze)
         task->regs = NULL;
         pc = aarch64_shadow_load_context(arch_state, &regs);
     }
