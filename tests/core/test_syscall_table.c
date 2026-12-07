@@ -204,8 +204,8 @@ static void check_dispatch(void) {
     process = (KernelProcess){.machine = GUEST_X86_64, .memory = &memory};
     kernel_locks_init(&process.locks, KERNEL_LOCKS_FINE);
     KernelTask task = {.process = &process};
-    CHECK_EQ(dispatched(39, &task), 0);                                         // getpid
-    CHECK_EQ(dispatched(61, &task), KERNEL_HELD_MM_READ);                       // wait4
+    CHECK_EQ(dispatched(24, &task), 0);                                         // sched_yield
+    CHECK_EQ(dispatched(318, &task), KERNEL_HELD_MM_READ);                      // getrandom
     // What changes the address space holds `files` too, which then stands in for `mm` read.
     CHECK_EQ(dispatched(10, &task), KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES);  // mprotect
     CHECK_EQ(dispatched(22, &task), KERNEL_HELD_FILES);                         // pipe
