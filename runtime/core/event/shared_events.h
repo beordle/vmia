@@ -88,6 +88,7 @@ typedef struct {
     _Atomic uint8_t realtime_monitored;
     KernelWakePoint changed;
     KernelWakePoint host_requests;
+    KernelWakePoint channel_space;
     uint64_t host_poll_epoch;
     uint32_t watches_used, watches_free;
     uint32_t waits_used, waits_free;

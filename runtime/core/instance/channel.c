@@ -70,6 +70,7 @@ typedef struct {
     KernelPidNotice notices[KERNEL_CHANNEL_SLOTS + KERNEL_CHANNEL_HOLDERS + KERNEL_CHANNEL_SLOT_WAITERS];
     unsigned count;
     uint32_t listened; // the channel this process's listener is told of, or 0
+    int space_changed;
 } Wakeups;
 
 static void wake(Wakeups *wakeups, int32_t pid, int64_t host, _Atomic uint32_t *event) {
@@ -88,6 +89,7 @@ static void wake_receivers(Wakeups *wakeups, KernelChannel *channel, uint32_t ha
 }
 
 static void wake_slot_waiters(Wakeups *wakeups, KernelChannelArea *area) {
+    wakeups->space_changed = 1;
     atomic_fetch_add_explicit(&area->change_event, 1, memory_order_release);
     for (unsigned i = 0; i < KERNEL_CHANNEL_SLOT_WAITERS; ++i)
         if (area->slot_waiters[i].count && wakeups->count < sizeof(wakeups->notices) / sizeof(wakeups->notices[0]))
@@ -101,6 +103,7 @@ static void unlock_and_wake(KernelChannels *channels, const Wakeups *wakeups) {
     if (table->host && table->host->notify)
         for (unsigned i = 0; i < wakeups->count; ++i) table->host->notify(table->context, &wakeups->notices[i]);
     if (wakeups->listened && channels->listener) channels->listener(channels->listener_context, wakeups->listened);
+    if (wakeups->space_changed && channels->space_changed) channels->space_changed(channels->space_context);
 }
 
 // Sleeps until *event moves from `seen`: interruptibly for a task (-EINTR), else not at all.

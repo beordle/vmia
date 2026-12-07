@@ -11,6 +11,7 @@
 #include <pthread.h>
 #include <spawn.h>
 #include <servers/bootstrap.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdatomic.h>
@@ -26,6 +27,7 @@
 
 #include "../../../runtime/abi/darwin/wire.h"
 #include "../../../runtime/abi/darwin/sandbox.h"
+#include "../../../runtime/core/instance/instance_limits.h"
 
 extern mach_port_t mk_timer_create(void);
 extern kern_return_t mk_timer_destroy(mach_port_t port);
@@ -194,14 +196,73 @@ typedef struct {
 
 enum { REGISTERED_PORT_REQUEST = 801, REGISTERED_PORT_REPLY = 802, REGISTERED_PORT_FOLLOWUP = 803 };
 
-static mach_msg_return_t send_port_value(mach_port_t destination, uint32_t value) {
+static mach_msg_return_t send_port_value_with_timeout(mach_port_t destination, uint32_t value,
+                                                      mach_msg_option_t options, mach_msg_timeout_t timeout) {
     RegisteredPortMessage message = {
         .header = {.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0),
                    .msgh_size = offsetof(RegisteredPortMessage, trailer),
                    .msgh_remote_port = destination, .msgh_id = REGISTERED_PORT_FOLLOWUP},
         .value = value,
     };
-    return mach_msg(&message.header, MACH_SEND_MSG, message.header.msgh_size, 0, MACH_PORT_NULL, 0, MACH_PORT_NULL);
+    return mach_msg(&message.header, MACH_SEND_MSG | options, message.header.msgh_size, 0, MACH_PORT_NULL,
+                    timeout, MACH_PORT_NULL);
+}
+
+static mach_msg_return_t send_port_value(mach_port_t destination, uint32_t value) {
+    return send_port_value_with_timeout(destination, value, 0, MACH_MSG_TIMEOUT_NONE);
+}
+
+static int fill_remote_queue(int ready, int proceed) {
+    mach_port_array_t ports;
+    mach_msg_type_number_t count;
+    if (mach_ports_lookup(mach_task_self(), &ports, &count) || !count || !MACH_PORT_VALID(ports[0])) return 1;
+    mach_port_t port = ports[0];
+    char byte;
+    if (send_port_value(port, 0) || write(ready, "s", 1) != 1 || read(proceed, &byte, 1) != 1) return 2;
+    for (unsigned i = 1; i <= KERNEL_CHANNEL_SLOTS; ++i)
+        if (send_port_value_with_timeout(port, i, MACH_SEND_TIMEOUT, 0)) return 3;
+    if (send_port_value_with_timeout(port, UINT32_MAX, MACH_SEND_TIMEOUT, 0) != MACH_SEND_TIMED_OUT) return 4;
+    mach_timebase_info_data_t timebase;
+    if (mach_timebase_info(&timebase)) return 5;
+    uint64_t start = mach_absolute_time();
+    if (send_port_value_with_timeout(port, UINT32_MAX, MACH_SEND_TIMEOUT, 40) != MACH_SEND_TIMED_OUT ||
+        (mach_absolute_time() - start) * timebase.numer / timebase.denom < 30000000) return 6;
+    if (write(ready, "w", 1) != 1 || send_port_value(port, KERNEL_CHANNEL_SLOTS + 1)) return 7;
+    return 0;
+}
+
+static int verify_shared_send_wait(void) {
+    mach_port_t task = mach_task_self(), port;
+    mach_port_options_t options = {.flags = MPO_QLIMIT | MPO_INSERT_SEND_RIGHT, .mpl.mpl_qlimit = 1};
+    int ready[2], proceed[2];
+    if (mach_port_construct(task, &options, 0, &port) || mach_ports_register(task, &port, 1) ||
+        pipe(ready) || pipe(proceed)) return 1;
+    pid_t child = fork();
+    if (child < 0) return 1;
+    if (!child) {
+        close(ready[0]);
+        close(proceed[1]);
+        _exit(fill_remote_queue(ready[1], proceed[0]));
+    }
+    close(ready[1]);
+    close(proceed[0]);
+    char byte;
+    RegisteredPortMessage message;
+    // Put the first packet in the private receive queue without dequeuing it.
+    int failed = read(ready[0], &byte, 1) != 1 ||
+        mach_msg(&message.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT | MACH_RCV_LARGE, 0, sizeof(mach_msg_header_t),
+                 port, 5000, MACH_PORT_NULL) != MACH_RCV_TOO_LARGE ||
+        write(proceed[1], "g", 1) != 1 || read(ready[0], &byte, 1) != 1;
+    close(ready[0]);
+    close(proceed[1]);
+    if (!failed) usleep(100000);
+    for (unsigned i = 0; !failed && i <= KERNEL_CHANNEL_SLOTS + 1; ++i)
+        failed = mach_msg(&message.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(message), port, 5000,
+                          MACH_PORT_NULL) || message.header.msgh_id != REGISTERED_PORT_FOLLOWUP || message.value != i;
+    if (failed) kill(child, SIGKILL);
+    int status;
+    return waitpid(child, &status, 0) != child || status || failed || mach_ports_register(task, NULL, 0) ||
+           mach_port_destruct(task, port, -1, 0);
 }
 
 static int receive_port_values(mach_port_t carrier) {
@@ -832,6 +893,7 @@ int main(int argc, char **argv) {
     if (verify_purgable_mapping((size_t)page_size)) return 21;
     if (verify_fixed_replace((size_t)page_size)) return 7;
     if (verify_registered_port()) return 8;
+    if (verify_shared_send_wait()) return 22;
     if (verify_guarded_descriptors()) return 9;
     if (verify_port_exec(argv[0], 0)) return 10;
     if (verify_port_exec(argv[0], 1)) return 15;
