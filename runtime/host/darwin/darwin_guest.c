@@ -8,7 +8,6 @@
 // (darwin_file.h).
 
 #include "darwin_guest.h"
-#include "checkpoint_memory.h"
 #include "window_memory.h"
 #include "darwin_file.h"
 #include "../posix/usage.h"
@@ -680,12 +679,18 @@ static int mount_file_systems(void) {
     return 0;
 }
 
+static int checkpointable;
+
+void darwin_guest_set_checkpointable(void) { checkpointable = 1; }
+
+int darwin_guest_checkpointable(void) { return checkpointable; }
+
 // The worker's standard streams are the guest's; a closed one stays closed.
 static int install_standard_streams(void) {
     for (int fd = 0; fd < 3; ++fd) {
         if (fcntl(fd, F_GETFD) < 0) continue;
         GuestFdResource stream;
-        int error = darwin_checkpoint_memory_active() ? darwin_standard_file(fd, &stream) : darwin_stream_file(fd, &stream);
+        int error = checkpointable ? darwin_standard_file(fd, &stream) : darwin_stream_file(fd, &stream);
         if (error || guest_fd_install(&task.files, fd, stream, 0) < 0) return -1;
     }
     return 0;
@@ -1056,16 +1061,16 @@ typedef struct {
 static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t protection, enum MemoryChange change,
                                    const DarwinMapping *mapping);
 
-static int64_t checkpoint_map(void *space, const uint64_t args[6], const MmSource *source) {
+static int64_t managed_map(void *space, const uint64_t args[6], const MmSource *source) {
     return mm_map(space, args, source);
 }
 
-static int64_t map_checkpoint_guest(const uint64_t args[6]) {
-    MmSpace space = darwin_checkpoint_memory_space(task.memory);
+static int64_t map_managed_guest(const uint64_t args[6]) {
+    MmSpace space = darwin_guest_memory_space(task.memory);
     if (args[3] & LINUX_MAP_ANONYMOUS) return mm_map(&space, args, NULL);
     const GuestFdResource *resource = guest_fd_get(&task.files, (int)(uint32_t)args[4]);
     if (!resource) return -LINUX_EBADF;
-    if (kernel_tmpfs_is_memfd(resource)) return kernel_tmpfs_memfd_map(resource, args, checkpoint_map, &space);
+    if (kernel_tmpfs_is_memfd(resource)) return kernel_tmpfs_memfd_map(resource, args, managed_map, &space);
     int fd = darwin_file_mappable(resource);
     if (fd < 0) return -LINUX_ENODEV;
     struct stat status;
@@ -1317,7 +1322,7 @@ static int64_t mremap_guest(const uint64_t args[6]) {
     if (!fixed && a_new > a_old) {
         uint64_t tail = old_addr + a_old;
         uint64_t grow = a_new - a_old;
-        if (!darwin_checkpoint_memory_active() && mm_range_free(task.memory, tail, grow) &&
+        if (mm_range_free(task.memory, tail, grow) &&
             task.memory->region_count < SIZE_MAX / sizeof(GuestRegion) - 1) {
             void *ext = mmap((void *)(uintptr_t)tail, (size_t)grow, darwin_protection(prot),
                              MAP_ANON | MAP_PRIVATE, -1, 0);
@@ -1804,8 +1809,8 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     case GUEST_NANOSLEEP: return guest_nanosleep(args[0], args[1]);
     case GUEST_CLOCK_NANOSLEEP: return guest_clock_nanosleep(args[0], args[1], args[2], args[3]);
     case GUEST_MSYNC:
-        if (darwin_window()) { // piece by piece, where the window lays the range out
-            MmSpace space = darwin_window_space(task.memory);
+        if (darwin_guest_memory_managed()) { // core/mm's, on the host's pieces of the range
+            MmSpace space = darwin_guest_memory_space(task.memory);
             return mm_sync(&space, args[0], args[1], args[2]);
         }
         return guest_msync(args[0], args[1], args[2]);
@@ -1819,11 +1824,11 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
         return 0;
     case GUEST_PIPE: return pipe_guest(kernel_task->syscall_host->files, args[0], args[1]);
     case GUEST_MMAP:
-        return darwin_guest_memory_managed() ? map_checkpoint_guest(args)
+        return darwin_guest_memory_managed() ? map_managed_guest(args)
                                                  : map_guest(kernel_task->syscall_host->files, args);
     case GUEST_MADVISE: case GUEST_MINCORE:
         if (darwin_guest_memory_managed()) { // core/mm's, on the host's pieces of the range (guest_advice.h)
-            MmSpace space = darwin_checkpoint_memory_space(task.memory);
+            MmSpace space = darwin_guest_memory_space(task.memory);
             if (op == GUEST_MADVISE) return mm_advise(&space, args[0], args[1], args[2]);
             return mm_mincore(&space, args[0], args[1], args[2]);
         }
@@ -1831,7 +1836,7 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
         return guest_mincore(args[0], args[1], args[2]);
     case GUEST_MPROTECT: case GUEST_MUNMAP: case GUEST_MREMAP: {
         if (darwin_guest_memory_managed()) {
-            MmSpace space = darwin_checkpoint_memory_space(task.memory);
+            MmSpace space = darwin_guest_memory_space(task.memory);
             if (op == GUEST_MPROTECT) return mm_protect(&space, args[0], args[1], args[2]);
             if (op == GUEST_MUNMAP) return mm_unmap(&space, args[0], args[1]);
             return mm_remap(&space, args);
@@ -1843,7 +1848,7 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     case GUEST_MEMFD_CREATE: return memfd_create_guest(args[0], args[1]);
     case GUEST_BRK: return (int64_t)task.brk;
     case GUEST_FORK: {
-        if (darwin_checkpoint_memory_active()) return -LINUX_ENOTSUP;
+        if (checkpointable) return -LINUX_ENOTSUP;
         // A copy of the process: core runs a vfork as one here (GuestHost.clone_fs_vfork).
         const uint64_t fork_flags = KERNEL_CLONE_PARENT_SETTID | KERNEL_CLONE_CHILD_SETTID |
                                     KERNEL_CLONE_CHILD_CLEARTID | KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID |
@@ -1902,8 +1907,8 @@ static int64_t map_file(KernelTask *caller, const GuestFdResource *file, const u
     (void)caller;
     if (!kernel_tmpfs_is_memfd(file)) return -LINUX_ENODEV;
     if (!darwin_guest_memory_managed()) return kernel_tmpfs_memfd_map(file, args, map_guest_backing, &task.files);
-    MmSpace space = darwin_checkpoint_memory_space(task.memory);
-    return kernel_tmpfs_memfd_map(file, args, checkpoint_map, &space);
+    MmSpace space = darwin_guest_memory_space(task.memory);
+    return kernel_tmpfs_memfd_map(file, args, managed_map, &space);
 }
 
 GuestHost darwin_guest_host = {

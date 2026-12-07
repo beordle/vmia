@@ -2,7 +2,6 @@
 // shadow engine (engine/shadow/aarch64.c, hosted by fixed_native.c, with the translator in
 // arch/aarch64/); the kernel layer is darwin_guest.c over core/.
 #include "../host/darwin/darwin_guest.h"
-#include "../host/darwin/checkpoint_memory.h"
 #include "../host/darwin/fixed_native.h"
 #include "../host/darwin/process.h"
 #include "../host/darwin/rootfs.h"
@@ -40,16 +39,21 @@ static int report(const char *what) {
 // size of a chunked one's chunks (2^ELFRUN_WINDOW_SHIFT bytes), as the Linux x86-64 worker's.
 enum { WINDOW_GIB = 64, WINDOW_SHIFT = 30 };
 
-// ELFRUN_WINDOW, an experiment (refactor/22-single-process.md, sections 13 and 14), off by default:
-// the process's memory in a guest window (arch/window.h; host/darwin/window_memory.h), as a host
-// process that holds several guest processes keeps each. "linear": one of ELFRUN_WINDOW_SIZE GiB
-// (one of 4 GiB holds every access the guest makes: AARCH64_WINDOW_LINEAR_4G); "1" or "chunked": a
-// chunked one, the guest's whole address space, with an arena of ELFRUN_WINDOW_ARENA GiB. Not with a
-// checkpoint, whose reservation is the guest's addresses on the host. NULL, or why the window is not.
-static const char *start_window(GuestMemory *memory, int checkpoint) {
+// Where the process's memory is (host/darwin/window_memory.h). ELFRUN_WINDOW, an experiment
+// (refactor/22-single-process.md, sections 13 and 14), off by default: in a guest window
+// (arch/window.h), as a host process that holds several guest processes keeps each. "linear": one of
+// ELFRUN_WINDOW_SIZE GiB (one of 4 GiB holds every access the guest makes: AARCH64_WINDOW_LINEAR_4G);
+// "1" or "chunked": a chunked one, the guest's whole address space, with an arena of
+// ELFRUN_WINDOW_ARENA GiB. Without one, a process that can be checkpointed is in the checkpoint
+// reservation, any other in the host's own memory. A window is checkpointed as the reservation is: a
+// snapshot records guest addresses, and restores in either where its mappings fit. NULL, or why the
+// memory is not.
+static const char *start_memory(GuestMemory *memory, int checkpoint) {
     const char *window = getenv("ELFRUN_WINDOW");
-    if (!window || !*window || !strcmp(window, "0")) return NULL;
-    if (checkpoint >= 0) return "a guest window cannot be checkpointed yet (ELFRUN_WINDOW)";
+    if (!window || !*window || !strcmp(window, "0")) {
+        if (checkpoint >= 0 && darwin_window_init_reserved()) return "cannot reserve guest checkpoint memory";
+        return NULL;
+    }
     const char *size = getenv("ELFRUN_WINDOW_SIZE"), *arena = getenv("ELFRUN_WINDOW_ARENA");
     const char *shift = getenv("ELFRUN_WINDOW_SHIFT");
     int error;
@@ -119,9 +123,9 @@ int main(int argc, char **argv) {
     execution.broker = WORKER_BROKER_FD;
     int checkpoint = fcntl(WORKER_CHECKPOINT_FD, F_GETFD) < 0 ? -1 : WORKER_CHECKPOINT_FD;
     int restoring = checkpoint >= 0 && argc == 2 && !strcmp(argv[1], "--restore");
-    if (checkpoint >= 0 && darwin_checkpoint_memory_init()) return report("cannot reserve guest checkpoint memory");
-    const char *window_error = start_window(&execution.memory, checkpoint);
-    if (window_error) return report(window_error);
+    if (checkpoint >= 0) darwin_guest_set_checkpointable();
+    const char *memory_error = start_memory(&execution.memory, checkpoint);
+    if (memory_error) return report(memory_error);
     // The instance's identity (refactor/15-credentials.md), which its process table keeps.
     if (kernel_identity_setup(getenv("ELFRUN_USER"), getenv("ELFRUN_ALLOW_SETUID")))
         return report("ELFRUN_USER is not UID or UID:GID");
