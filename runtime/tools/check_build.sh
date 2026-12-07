@@ -218,7 +218,8 @@ if [ "$#" -gt 0 ]; then
     mkdir -p "$out"
 else
     out=$(mktemp -d)
-    trap 'rm -rf "$out"' EXIT
+    # Gone when every check passed; kept, with every log, when one failed.
+    trap 'status=$?; if [ "$status" = 0 ]; then rm -rf "$out"; else printf "logs and outputs of the checks kept in %s\n" "$out"; fi' EXIT
 fi
 out=$(CDPATH= cd -- "$out" && pwd)
 zig=${ZIG:-zig}
