@@ -152,14 +152,16 @@ static int darwin_stat(const GuestHost *host, const GuestMemory *memory, const u
 
 static int darwin_check_file_flags(void *context, const char *path) {
     KernelTask *task = context;
-    int access = kernel_ptable_darwin_sandbox_file_flags(kernel_cred_table(task->process), task->process->pid, path);
+    int access = kernel_ptable_darwin_sandbox_path(kernel_cred_table(task->process), task->process->pid,
+                                                  KERNEL_DARWIN_SANDBOX_FLAGS, path);
     return access > 0 ? -LINUX_EPERM : access;
 }
 
 static int darwin_fchflags(KernelTask *task, const GuestHost *host, int fd, uint32_t flags) {
     if (flags & ~DARWIN_SF_NOUNLINK) return -LINUX_EOPNOTSUPP;
     if (kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0) return -LINUX_EPERM;
-    int access = kernel_ptable_darwin_sandbox_file_flags(kernel_cred_table(task->process), task->process->pid, NULL);
+    int access = kernel_ptable_darwin_sandbox_path(kernel_cred_table(task->process), task->process->pid,
+                                                  KERNEL_DARWIN_SANDBOX_FLAGS, NULL);
     if (access < 0) return access;
     return kernel_files_set_dir_attribute(host->kernel_files, fd, KERNEL_DIR_FILE_FLAGS,
                                           flags ? KERNEL_FILE_NOUNLINK : 0,
@@ -4007,10 +4009,10 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         }
         break;
     case 6: case 399: call.number = 57; break; // close, close_nocancel
-    case 10:                                // unlink
+    case 10: case 137:                       // unlink, rmdir
         call.args[1] = args[0];
         call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
-        call.args[2] = 0;
+        call.args[2] = number == 137 ? KERNEL_AT_REMOVEDIR : 0;
         call.number = 35;
         break;
     case 472: { // unlinkat
@@ -4058,10 +4060,20 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         call.args[0] = call.args[2] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
         call.number = 38;
         break;
-    case 465: // renameat
+    case 465: case 488: // renameat, renameatx_np
         if ((int)args[0] == DARWIN_AT_FDCWD) call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
         if ((int)args[2] == DARWIN_AT_FDCWD) call.args[2] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
-        call.number = 38;
+        if (number == 488) {
+            enum { DARWIN_RENAME_SWAP = 2, DARWIN_RENAME_EXCL = 4 };
+            uint32_t flags = (uint32_t)args[4];
+            if (flags & ~(uint32_t)(DARWIN_RENAME_SWAP | DARWIN_RENAME_EXCL)) {
+                result.value = -LINUX_EOPNOTSUPP;
+                break;
+            }
+            call.args[4] = (flags & DARWIN_RENAME_SWAP ? KERNEL_RENAME_EXCHANGE : 0) |
+                           (flags & DARWIN_RENAME_EXCL ? KERNEL_RENAME_NOREPLACE : 0);
+            call.number = 276;
+        } else call.number = 38;
         break;
     case 39: call.number = 173; break;         // getppid
     case 41: call.number = 23; break;          // dup

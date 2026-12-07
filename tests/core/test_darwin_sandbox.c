@@ -21,7 +21,7 @@ static int decision(const DarwinSandboxProfile *profile, const char *name) {
 }
 
 static void check_admission(void) {
-    enum { NODE_OFFSET = 408, FILE_FLAGS = 35, MACH_LOOKUP = 95, STORAGE_CLASS_MAP = 193 };
+    enum { NODE_OFFSET = 408, FILE_FLAGS = 35, FILE_UNLINK = 40, MACH_LOOKUP = 95, STORAGE_CLASS_MAP = 193 };
     uint8_t bytes[NODE_OFFSET + sizeof(bytecode) - 24] = {0};
     memcpy(bytes, bytecode, 16);
     bytes[4] = 195;
@@ -49,6 +49,11 @@ static void check_admission(void) {
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
     bytes[16 + 2 * MACH_LOOKUP] = 1;
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    bytes[16 + 2 * FILE_FLAGS] = 1;
+    bytes[16 + 2 * FILE_UNLINK] = 0;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    bytes[NODE_OFFSET + 1] = DARWIN_SANDBOX_NAME_GLOBAL;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
 }
 
 static void check_path(void) {

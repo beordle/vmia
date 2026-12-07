@@ -1392,7 +1392,8 @@ static int rename_entries(KernelOverlayFs *fs, Where *source, Found *moved, Wher
     if (moves_directory && (covered || (exists && (replaced->layer || replaced->below))) &&
         (error = make_marker(fs, moved->child[0], OPAQUE_NAME)))
         return error;
-    error = rename_upper(fs, source->dir.layers[0], source->name, target->dir.layers[0], target->name, 0);
+    error = rename_upper(fs, source->dir.layers[0], source->name, target->dir.layers[0], target->name,
+                         flags & KERNEL_RENAME_NOREPLACE);
     if (error) return error;
     // Its nodes now have another path (refresh).
     if (moves_directory) kernel_files_node_changed(found_id(fs, moved));

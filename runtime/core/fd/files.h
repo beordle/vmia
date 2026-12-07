@@ -201,6 +201,8 @@ int kernel_files_fork_prepare(KernelFiles *files, int32_t child, int undo);
 // where a mount's fallback or a deeper mount may still hold the path: the rest is then taken as
 // it is written.
 int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigned flags, KernelPath *out);
+// A resolved entry's absolute name in the guest mount namespace, including a missing last component.
+int kernel_path_guest_name(const KernelPath *path, char *out, size_t size);
 void kernel_path_release(KernelPath *path);
 // After a call that changed the entry `path` names (made, removed or renamed it, or changed its
 // mode, owner or attributes), once its file system made the change: what the directory entry

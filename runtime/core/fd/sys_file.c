@@ -84,21 +84,10 @@ static int resolve_at(KernelFiles *files, const GuestMemory *memory, uint64_t di
 // Where `path` falls in its mount's fallback (KernelMount.fallback): the path below the fallback's
 // prefix. -LINUX_ENOENT when the fallback does not cover it.
 static int fallback_path(const KernelPath *path, char *out, size_t cap) {
-    const KernelMount *mount = path->mount;
     char absolute[KERNEL_PATH_MAX];
-    strcpy(absolute, strcmp(mount->prefix, "/") ? mount->prefix : "");
-    int at_root = path->node.handle == mount->root.handle && path->node.aux == mount->root.aux;
-    if (!at_root) {
-        char directory[KERNEL_PATH_MAX];
-        if (!mount->ops->describe) return -LINUX_ENOENT;
-        int error = mount->ops->describe(mount->fs, path->node, directory, sizeof(directory));
-        if (error) return error;
-        if (strlen(absolute) + strlen(directory) >= sizeof(absolute)) return -LINUX_ENAMETOOLONG;
-        if (strcmp(directory, "/")) strcat(absolute, directory);
-    }
-    if (strlen(absolute) + strlen(path->rest) + 2 > sizeof(absolute)) return -LINUX_ENAMETOOLONG;
-    if (*path->rest || !*absolute) strcat(strcat(absolute, "/"), path->rest);
-    const char *below = kernel_path_below(absolute, mount->fallback->prefix);
+    int error = kernel_path_guest_name(path, absolute, sizeof(absolute));
+    if (error) return error;
+    const char *below = kernel_path_below(absolute, path->mount->fallback->prefix);
     if (!below) return -LINUX_ENOENT;
     if (strlen(below) >= cap) return -LINUX_ENAMETOOLONG;
     strcpy(out, below);
@@ -322,6 +311,28 @@ static int check_delete(const KernelPath *path) {
     if (error) return error == -LINUX_ENOENT ? 0 : error;
     if (stat_resolved(path, 1, &victim)) return kernel_cred_may_create(caller(), &dir);
     return kernel_cred_may_delete(caller(), &dir, &victim);
+}
+
+// A NULL entry asks only whether the current policy can restrict removal.
+static int sandbox_unlink_access(const KernelPath *entry) {
+    if (!kernel_current) return 0;
+    KernelProcess *process = kernel_current->process;
+    char path[KERNEL_PATH_MAX];
+    if (entry) {
+        int error = kernel_path_guest_name(entry, path, sizeof(path));
+        if (error) return error;
+    }
+    return kernel_ptable_darwin_sandbox_path(kernel_cred_table(process), process->pid,
+                                            KERNEL_DARWIN_SANDBOX_UNLINK, entry ? path : NULL);
+}
+
+static int sandbox_check_unlink(const KernelPath *path) {
+    int access = sandbox_unlink_access(NULL);
+    if (access > 0) access = sandbox_unlink_access(path);
+    if (access <= 0) return access;
+    KernelStat status;
+    int error = stat_resolved(path, 1, &status);
+    return error ? error : -LINUX_EPERM;
 }
 
 // What opening with `kflags` asks of an existing file (KERNEL_MAY_*).
@@ -680,7 +691,7 @@ int64_t kernel_files_unlinkat(KernelFiles *files, const GuestMemory *memory, con
         KernelStat status;
         error = stat_resolved(&path, 1, &status);
         if (!error) error = is_directory(&status) ? -LINUX_EISDIR : -LINUX_ENOTDIR;
-    } else if (!(error = check_delete(&path))) {
+    } else if (!(error = check_delete(&path)) && !(error = sandbox_check_unlink(&path))) {
         error = mount->ops->unlink ? mount->ops->unlink(mount->fs, path.node, path.rest, remove_directory)
                                    : -LINUX_EPERM;
         if (!error) kernel_path_changed(&path);
@@ -730,6 +741,31 @@ static int check_rename(const KernelPath *from, const KernelPath *to, unsigned f
     return kernel_cred_permission(caller(), source.mode, source.uid, source.gid, KERNEL_MAY_WRITE);
 }
 
+static int sandbox_rename_flags(const KernelPath *from, const KernelPath *to, unsigned *flags) {
+    int access = sandbox_unlink_access(NULL);
+    if (access <= 0) return access;
+    access = sandbox_unlink_access(from);
+    if (access < 0) return access;
+    KernelStat status;
+    if (access > 0) {
+        int error = stat_resolved(from, 1, &status);
+        if (error) return error;
+        if ((*flags & KERNEL_RENAME_NOREPLACE) && !stat_resolved(to, 1, &status)) return -LINUX_EEXIST;
+        return -LINUX_EPERM;
+    }
+    if (*flags & KERNEL_RENAME_NOREPLACE) return 0;
+    access = sandbox_unlink_access(to);
+    if (access <= 0) return access;
+    if (*flags & KERNEL_RENAME_EXCHANGE) {
+        int error = stat_resolved(to, 1, &status);
+        return error ? error : -LINUX_EPERM;
+    }
+    // Creating the destination is allowed. The backend must guarantee it cannot also replace
+    // a destination that another process creates before the rename reaches the filesystem.
+    *flags |= KERNEL_RENAME_NOREPLACE;
+    return 1;
+}
+
 static int64_t sys_renameat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     unsigned flags = (unsigned)args[4];
     if (flags & ~(unsigned)(KERNEL_RENAME_NOREPLACE | KERNEL_RENAME_EXCHANGE)) return -LINUX_EINVAL;
@@ -739,9 +775,15 @@ static int64_t sys_renameat(KernelFiles *files, const GuestMemory *memory, const
     if (error) return error;
     const KernelMount *mount = from.mount;
     error = check_rename(&from, &to, flags);
+    int exclusive = 0;
+    if (!error) {
+        exclusive = sandbox_rename_flags(&from, &to, &flags);
+        if (exclusive < 0) error = exclusive;
+    }
     if (!error)
         error = mount->ops->rename ? mount->ops->rename(mount->fs, from.node, from.rest, to.node, to.rest, flags)
                                    : -LINUX_EPERM;
+    if (exclusive > 0 && error == -LINUX_EEXIST) error = -LINUX_EPERM;
     if (!error) {
         kernel_path_changed(&from);
         kernel_path_changed(&to);
