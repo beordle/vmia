@@ -621,6 +621,135 @@ static void fork_copy(void) {
     free(child.regions);
 }
 
+// Private file mappings name their file (GuestRegion.file, MmHost.file_keep): one MmFile per file of a
+// memory, its place in the file kept through splits, joins and moves, held while a region of some
+// memory names it; and a fork into another space maps the file again and copies only the pages the
+// parent wrote (MmHost.unwritten). The memories are buffers as fork_copy's; the file is a buffer too.
+enum { FILE_PAGES = 8, FILE_HANDLE = 7 };
+static unsigned char file_bytes[FILE_PAGES * PAGE];
+static unsigned char written_pages[FORK_PAGES]; // the parent's pages it wrote, by page of its buffer
+static unsigned keeps, drops, file_maps, file_maps_from_kept;
+
+static int file_map(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
+                    const MmSource *source, uint64_t offset) {
+    (void)access, (void)flags;
+    unsigned char *at = space->memory->fixed_backing + (start - space->memory->fixed_start);
+    if (!source) return memset(at, 0, (size_t)size), 0;
+    ++file_maps;
+    file_maps_from_kept += source->host_file == FILE_HANDLE + 100;
+    memcpy(at, file_bytes + offset, (size_t)size);
+    return 0;
+}
+static int file_keep(int64_t host_file, int64_t *handle, uint64_t identity[2]) {
+    ++keeps;
+    *handle = host_file + 100;
+    identity[0] = 1;
+    identity[1] = (uint64_t)host_file;
+    return 0;
+}
+static void file_drop(int64_t handle) {
+    (void)handle;
+    ++drops;
+}
+static int file_unwritten(const MmSpace *space, uint64_t start, uint64_t size, unsigned char *map) {
+    for (uint64_t i = 0; i < size / PAGE; ++i) map[i] = !written_pages[(start - space->memory->fixed_start) / PAGE + i];
+    return 0;
+}
+static int file_move(const MmSpace *space, uint64_t old, uint64_t old_size, uint64_t to, uint64_t new_size,
+                     unsigned flags) {
+    (void)flags;
+    unsigned char *base = space->memory->fixed_backing - space->memory->fixed_start;
+    memmove(base + to, base + old, (size_t)(old_size < new_size ? old_size : new_size));
+    return 0;
+}
+static const MmHost file_host = {.map = file_map, .unmap = fake_change, .protect = fake_protect,
+                                 .advise = fake_advise, .move = file_move, .file_keep = file_keep,
+                                 .file_drop = file_drop, .unwritten = file_unwritten};
+
+static const GuestRegion *region_at(const GuestMemory *memory, uint64_t address) {
+    size_t index;
+    return mm_find_region(memory, address, &index) ? &memory->regions[index] : NULL;
+}
+
+static void file_mappings(void) {
+    static unsigned char parent_bytes[FORK_PAGES * PAGE], child_bytes[FORK_PAGES * PAGE];
+    for (int i = 0; i < FILE_PAGES; ++i) memset(file_bytes + i * PAGE, 'A' + i, PAGE);
+    GuestMemory parent = {.page_size = PAGE, .fixed_start = FORK_BASE, .fixed_end = FORK_BASE + FORK_PAGES * PAGE,
+                          .fixed_backing = parent_bytes};
+    MmSpace from = {.memory = &parent, .low = FORK_BASE, .high = FORK_BASE + FORK_PAGES * PAGE, .host = &file_host};
+    MmSource source = {.host_file = FILE_HANDLE};
+    const uint64_t PRIVATE_FIXED = 0x12;
+    // Two mappings of the file, the second where the first leaves off in memory and in the file: one
+    // region, one MmFile (the second keep let go of at once).
+    uint64_t first[6] = {FORK_BASE, 2 * PAGE, PROT_RW, PRIVATE_FIXED, 3, PAGE};
+    uint64_t second[6] = {FORK_BASE + 2 * PAGE, 2 * PAGE, PROT_RW, PRIVATE_FIXED, 3, 3 * PAGE};
+    CHECK_EQ(mm_map(&from, first, &source), (int64_t)FORK_BASE);
+    CHECK_EQ(mm_map(&from, second, &source), (int64_t)(FORK_BASE + 2 * PAGE));
+    CHECK_EQ(parent.region_count, 1);
+    CHECK_EQ(keeps, 2);
+    CHECK_EQ(drops, 1);
+    const GuestRegion *region = region_at(&parent, FORK_BASE);
+    CHECK(region && region->file && region->file_offset == PAGE && region->size == 4 * PAGE);
+    MmFile *file = region->file;
+    // Anonymous memory next to it with the same protection stays a region of its own, as do the pieces
+    // an mprotect makes, each at its place in the file.
+    uint64_t anonymous[6] = {FORK_BASE + 4 * PAGE, PAGE, PROT_RW, ANONYMOUS_PRIVATE | FIXED, (uint64_t)-1, 0};
+    CHECK_EQ(mm_map(&from, anonymous, NULL), (int64_t)(FORK_BASE + 4 * PAGE));
+    CHECK_EQ(parent.region_count, 2);
+    CHECK(region_at(&parent, FORK_BASE + 4 * PAGE)->file == NULL);
+    CHECK_EQ(mm_protect(&from, FORK_BASE + PAGE, PAGE, 1), 0);
+    CHECK_EQ(parent.region_count, 4);
+    region = region_at(&parent, FORK_BASE + 2 * PAGE);
+    CHECK(region && region->file == file && region->file_offset == 3 * PAGE);
+    CHECK_EQ(region_at(&parent, FORK_BASE + PAGE)->file_offset, 2 * PAGE);
+    CHECK_EQ(file->refs, 3);
+    // The parent wrote its first page; its third it did not (the bytes there are the file's, whatever
+    // this buffer says): the child has the first copied, the rest from the file.
+    memset(parent_bytes, 'W', PAGE);
+    written_pages[0] = 1;
+    memset(parent_bytes + 2 * PAGE, '?', PAGE);
+    memset(parent_bytes + 4 * PAGE, 'n', PAGE);
+    GuestMemory child = parent;
+    child.regions = NULL;
+    child.region_count = 0;
+    child.fixed_backing = child_bytes;
+    MmSpace to = from;
+    to.memory = &child;
+    file_maps = file_maps_from_kept = 0;
+    CHECK_EQ(mm_fork_copy(&to, &from), 0);
+    CHECK_EQ(child.region_count, parent.region_count);
+    CHECK_EQ(file_maps, 3);
+    CHECK_EQ(file_maps_from_kept, 3);
+    CHECK_EQ(child_bytes[0], 'W');               // written: the parent's copy
+    CHECK_EQ(child_bytes[PAGE], 'C');            // never written: the file's, at the region's offset
+    CHECK_EQ(child_bytes[2 * PAGE + 9], 'D');    // not this buffer's '?': not copied
+    CHECK_EQ(child_bytes[4 * PAGE], 'n');        // anonymous memory: copied
+    CHECK_EQ(region_at(&child, FORK_BASE + 2 * PAGE)->file, file);
+    CHECK_EQ(file->refs, 6);
+    // A move keeps the mapping's place in the file.
+    uint64_t move[6] = {FORK_BASE + 3 * PAGE, PAGE, PAGE, LINUX_MREMAP_MAYMOVE | LINUX_MREMAP_FIXED,
+                        FORK_BASE + 10 * PAGE, 0};
+    CHECK_EQ(mm_remap(&from, move), (int64_t)(FORK_BASE + 10 * PAGE));
+    region = region_at(&parent, FORK_BASE + 10 * PAGE);
+    CHECK(region && region->file == file && region->file_offset == 4 * PAGE);
+    // The file goes with the last region of any memory that names it.
+    CHECK_EQ(mm_unmap(&from, FORK_BASE, FORK_PAGES * PAGE), 0);
+    CHECK_EQ(drops, 1);
+    CHECK_EQ(mm_unmap(&to, FORK_BASE, FORK_PAGES * PAGE), 0);
+    CHECK_EQ(drops, 2);
+    CHECK_EQ(keeps, drops);
+    // A host that keeps no file: no region names one, and a fork copies.
+    MmHost keeps_none = file_host;
+    keeps_none.file_keep = NULL;
+    from.host = &keeps_none;
+    CHECK_EQ(mm_map(&from, first, &source), (int64_t)FORK_BASE);
+    CHECK(region_at(&parent, FORK_BASE)->file == NULL);
+    CHECK_EQ(mm_unmap(&from, FORK_BASE, 2 * PAGE), 0);
+    CHECK_EQ(keeps, 2);
+    free(parent.regions);
+    free(child.regions);
+}
+
 int main(void) {
     GuestMemory memory = empty();
 
@@ -698,5 +827,6 @@ int main(void) {
     abi_page_sizes();
     large_guest_pages();
     fork_copy();
+    file_mappings();
     return check_result();
 }

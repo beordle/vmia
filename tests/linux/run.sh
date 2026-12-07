@@ -72,7 +72,7 @@ sh "$runtime/tools/build_linux.sh" "$out"
 # Processes that fork, exec, wait, signal and kill each other, natively, with host forks and with
 # the processes of a guest window in one host process (refactor/22-single-process.md, section 15).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/inprocess.c" -o "$out/inprocess"
-# What a process sees of one that ended before it.
+# What a fork child sees of private file mappings, and what a process sees of one that ended before it.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/fork_file.c" -o "$out/fork_file"
 # Translations shared by the processes of one host process: two builds of one program, fixed at the
 # same address, that differ in a value.
@@ -270,8 +270,9 @@ expect shadow-inprocess-window-linear 0 timeout 300 env ELFRUN_WINDOW=linear $ru
 expect_line shadow-inprocess-window-linear stdout PASSED
 expect shadow-inprocess-window-spawn 0 timeout 300 env ELFRUN_WINDOW=1 $run --root / "$out/spawn"
 expect_line shadow-inprocess-window-spawn stdout PASSED
-# The memory of processes that get the window of one that ended (fork_file.c): natively, and in the
-# worker without windows, in both kinds of window in-process, and with host forks.
+# A fork child's private file mappings (written, dropped, protected, moved pages, a file written after
+# the fork) and the memory of processes that get the window of one that ended (fork_file.c): natively,
+# and in the worker without windows, in both kinds of window in-process, and with host forks.
 mkdir -p "$out/fork-file-native" "$out/fork-file-shadow"
 expect fork-file-host 0 "$out/fork_file" "$out/fork-file-native" "$out/fork_file"
 expect_line fork-file-host stdout PASSED
