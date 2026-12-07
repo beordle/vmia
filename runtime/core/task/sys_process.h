@@ -7,6 +7,7 @@
 // Windows process id, a host tid) and gets them back only to reach host processes and threads.
 
 #include "core/fd/fd_table.h"
+#include "core/instance/control.h"
 #include "core/instance/process_table.h"
 #include "core/task/sys_exec.h"
 #include "core/task/sys_task.h"
@@ -28,6 +29,23 @@ int kernel_process_start(KernelTask *task, int64_t host, int64_t host_thread, co
 // cannot start one lets go of it (kernel_ptable_discard). The pid, or a negative errno (-EAGAIN:
 // the table is full).
 int32_t kernel_process_reserve_outside(KernelProcessTable *table);
+
+// vmia exec's request (`request`, `size`: ControlExec's bytes), in the instance that takes it,
+// before the host starts the process's worker: the request is checked (kernel_control_exec_decode,
+// and its --user) and the process's pid reserved (kernel_process_reserve_outside). The pid, or a
+// negative errno with why in `message`, for the client.
+int32_t kernel_process_admit_outside(KernelProcessTable *table, const void *request, size_t size, char *message,
+                                     size_t capacity);
+
+// In the worker of that process, once it is guest process task->process->pid (kernel_process_forked)
+// with its mounts and standard streams, before its program: the request's credentials (--user's,
+// else the instance's first process's, kernel_cred_initial), its working directory (-w, else the
+// root), and its program, opened as execve opens one (kernel_exec_open) into *program for
+// kernel_program_prepare. 0, or a negative errno with what failed in `message` ("-w DIR", or
+// "cannot run PROGRAM"): the worker reports it with the errno on its standard error, which is the
+// client's, and ends with status 125, as a first process whose program cannot run does.
+int kernel_process_enter_outside(KernelTask *task, KernelFiles *files, const ControlExec *exec, KernelExec *program,
+                                 char *message, size_t capacity);
 
 // The process runs `program` now: its name, executable and arguments go to the table, where
 // other processes' /proc/PID reads them (kernel_ptable_set_program); its own /proc/self shows

@@ -6,6 +6,7 @@
 #include "check.h"
 #include "errno_map.h"
 #include "instance/control.h"
+#include "core/task/sys_process.h"
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -437,6 +438,41 @@ static void check_exec(void) {
     close(pair[1]);
 }
 
+// What the instance does with an exec request before a host starts the process
+// (kernel_process_admit_outside): a request that is not one, or names no user, is refused with
+// why; one that is takes a pid with no parent in the instance, in a session and group of its own.
+static void check_admit(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = calloc(1, sizeof(*records));
+    kernel_ptable_format(records);
+    kernel_ptable_attach(&table, records, NULL, NULL);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, 17, 500, 500, "/bin/init"), 1);
+    char message[CONTROL_MESSAGE_BYTES] = "";
+    CHECK_EQ(kernel_process_admit_outside(&table, "nonsense", 8, message, sizeof(message)), -LINUX_EINVAL);
+    CHECK(!strcmp(message, "the request is not one"));
+    const char *argv[] = {"/bin/true"};
+    ControlExec exec = {.argv = argv, .argc = 1, .user = "nobody"};
+    unsigned char *data;
+    size_t size;
+    CHECK_EQ(kernel_control_exec_encode(&exec, &data, &size), 0);
+    CHECK_EQ(kernel_process_admit_outside(&table, data, size, message, sizeof(message)), -LINUX_EINVAL);
+    CHECK(!strcmp(message, "--user nobody is not UID or UID:GID"));
+    free(data);
+    exec.user = "1000:100";
+    CHECK_EQ(kernel_control_exec_encode(&exec, &data, &size), 0);
+    for (int32_t expected = 2; expected <= 3; ++expected) {
+        int32_t pid = kernel_process_admit_outside(&table, data, size, message, sizeof(message));
+        CHECK_EQ(pid, expected);
+        KernelPidRecord record;
+        CHECK_EQ(kernel_ptable_get(&table, pid, &record), 0);
+        CHECK_EQ(record.parent, 0);
+        CHECK_EQ(record.sid, pid);
+        CHECK_EQ(record.pgid, pid);
+    }
+    free(data);
+    free(records);
+}
+
 int main(void) {
     check_snapshot();
     check_refusal();
@@ -446,5 +482,6 @@ int main(void) {
     check_gone();
     check_exec_request();
     check_exec();
+    check_admit();
     return check_result();
 }

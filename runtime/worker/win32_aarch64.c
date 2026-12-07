@@ -679,7 +679,7 @@ static int run_main_thread(WinThread *main_thread, const WindowsWorkerOptions *o
     kernel_task_link(&main_thread->guest.task);
     if (windows_snapshot_join(windows_process_table_section(), &snapshot_process, options->control != INVALID_HANDLE_VALUE))
         return reject("cannot join the session checkpoint coordinator");
-    if (windows_snapshot_control(options->control, &snapshot_process)) return reject("cannot start the control channel");
+    if (windows_snapshot_control(options->control, &snapshot_process, NULL)) return reject("cannot start the control channel");
     win_engine.started = 1;
     uint64_t pc = main_thread->start_pc;
     uintptr_t shadow_entry = aarch64_shadow_enter_locked(win_engine.shadow, &main_thread->arch, pc);

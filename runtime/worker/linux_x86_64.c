@@ -1809,23 +1809,9 @@ static int exec_command(void *host, const ControlStream *stream, char *message, 
         snprintf(message, capacity, "cannot read the request (%d)", error);
         return error;
     }
-    ControlExec exec;
-    KernelIdentity identity;
-    if ((error = kernel_control_exec_decode(request, size, &exec))) {
-        snprintf(message, capacity, "the request is not one");
-    } else {
-        if (exec.user && kernel_identity_parse(exec.user, &identity)) {
-            snprintf(message, capacity, "--user %s is not UID or UID:GID", exec.user);
-            error = -LINUX_EINVAL;
-        }
-        kernel_control_exec_free(&exec);
-    }
     // Its pid, before it starts.
-    int32_t pid = 0;
-    if (!error && (pid = kernel_process_reserve_outside(processes())) < 0) {
-        snprintf(message, capacity, "the instance has no room for another process");
-        error = pid;
-    }
+    int32_t pid = kernel_process_admit_outside(processes(), request, size, message, capacity);
+    if (pid < 0) error = pid;
     if (!error) {
         int64_t started = linux_zygote_spawn(pid, request, size, streams, client);
         if (started < 0) {
@@ -2081,20 +2067,12 @@ static void start_spawn(WorkerProcess *self, const LinuxZygoteStart *start, Linu
     kernel_files_after_fork(&self->kernel_files, 1);
     ControlExec exec;
     if (kernel_control_exec_decode(start->record, start->size, &exec)) fail("the request is not one");
-    // Its credentials: --user's, or the instance's first process's.
-    KernelIdentity identity;
-    KernelCredentials cred = *kernel_cred_initial();
-    if (exec.user && !kernel_identity_parse(exec.user, &identity)) cred = kernel_cred_make(identity.uid, identity.gid);
-    kernel_cred_commit(task, &cred);
-    const char *path = exec.argv[0];
-    if (exec.cwd && kernel_files_chdir(&self->kernel_files, exec.cwd)) {
-        fprintf(stderr, "vmia: -w %s: not a directory of the guest\n", exec.cwd);
-        _exit(EXIT_WORKER_FAILURE);
-    }
     LinuxPreparedProgram *prepared = &self->current_program;
-    kernel_current = task; // the credentials that open, prepare and install the program
-    int error = kernel_exec_open(&self->kernel_files, path, exec.argc, (char *const *)exec.argv, exec.envc,
-                                 (char *const *)exec.env, &prepared->program.exec);
+    char what[KERNEL_PATH_MAX + 16];
+    int error = kernel_process_enter_outside(task, &self->kernel_files, &exec, &prepared->program.exec, what,
+                                             sizeof(what));
+    if (!error) snprintf(what, sizeof(what), "cannot run %s", exec.argv[0]);
+    kernel_current = task; // the credentials that prepare and install the program
     if (!error) error = kernel_program_prepare(&self->kernel_files, GUEST_X86_64, &prepared->program);
     if (!error) {
         kernel_process_show(&self->process, &prepared->program.exec);
@@ -2103,7 +2081,7 @@ static void start_spawn(WorkerProcess *self, const LinuxZygoteStart *start, Linu
     }
     kernel_current = NULL;
     if (error) {
-        fprintf(stderr, "vmia: cannot run %s: %s\n", path, strerror(-error));
+        fprintf(stderr, "vmia: %s: %s\n", what, strerror(-error));
         _exit(EXIT_WORKER_FAILURE);
     }
     kernel_control_exec_free(&exec);

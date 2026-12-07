@@ -76,9 +76,9 @@ the sockets of named instances and the translations kept between runs.
 `vmia exec [-i] [-w DIR] [-e ...] [--user ...] NAME PROGRAM [ARG...]` starts one more process in a
 named instance, as `docker exec` does: it has no parent there and a session of its own, its
 environment is built as `vmia run` builds one (not the instance's), stdin is `/dev/null` unless
-`-i`, and its exit status is vmia's. `-t` is not there yet, nor is `exec` on Windows or macOS
-(`runtime/refactor/31-cli.md`, section 5.1). On Linux, `shell`, images and `-d` are not there
-yet: vmia says so and exits.
+`-i`, and its exit status is vmia's. `-t` is not there yet, nor is `exec` on macOS; on Windows
+it has run under wine only (`runtime/refactor/31-cli.md`, section 5.1). On Linux, `shell`,
+images and `-d` are not there yet: vmia says so and exits.
 
 ## What runs where
 

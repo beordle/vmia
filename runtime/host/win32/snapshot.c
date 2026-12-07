@@ -371,15 +371,28 @@ static int device_command(void *host, const char *command, char *message, size_t
     return error;
 }
 
+// What starts vmia exec's processes (windows_snapshot_control), or NULL.
+static WindowsControlSpawn spawn_outside;
+
+// ControlHost.exec: one more process in the instance, which this worker starts and answers for.
+static int exec_command(void *host, const ControlStream *stream, char *message, size_t capacity) {
+    (void)host;
+    return windows_control_exec(stream, kernel_process_table(served->process), spawn_outside, message, capacity);
+}
+
 static const ControlHost control_host = {
+    .take = take_snapshot, .resume = resume_after_snapshot, .other = device_command, .exec = exec_command,
+};
+static const ControlHost control_host_without_exec = {
     .take = take_snapshot, .resume = resume_after_snapshot, .other = device_command,
 };
 
-int windows_snapshot_control(HANDLE take, const WindowsSnapshotProcess *process) {
+int windows_snapshot_control(HANDLE take, const WindowsSnapshotProcess *process, WindowsControlSpawn spawn) {
     if (take == INVALID_HANDLE_VALUE) return 0;
     served = process;
+    spawn_outside = spawn;
     control_task = (KernelTask){.process = process->process};
-    return windows_control_start(take, &control_host);
+    return windows_control_start(take, spawn ? &control_host : &control_host_without_exec);
 }
 
 // The program, as a fork child takes it: its path, its open file and its arguments, which the

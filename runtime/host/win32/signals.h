@@ -43,5 +43,11 @@ static inline unsigned windows_signal_exit_code(int signal) { return WINDOWS_SIG
 static inline int windows_exit_signal(unsigned code) {
     return (code & ~0x7fu) == WINDOWS_SIGNAL_EXIT ? (int)(code & 0x7f) : 0;
 }
+// The Linux wait status of a worker that ended with exit code `code`: the signal that ended it, or
+// the status its guest exited with (which a worker's exit code is, kept to eight bits).
+static inline int windows_wait_status(unsigned code) {
+    int signal = windows_exit_signal(code);
+    return signal ? signal : (int)((code & 0xff) << 8);
+}
 
 #endif
