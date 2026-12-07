@@ -76,6 +76,11 @@ void host_owner_chmod_at(int dir, const char *name, int nofollow, uint32_t mode)
 // `name`.
 int host_owner_read_at(int dir, const char *name, KernelOwner *out);
 int host_owner_write_at(int dir, const char *name, const KernelOwner *record);
+// The record of open file `fd` written (core/fs/hostfs.h, a file made with its record).
+int host_owner_write_fd(int fd, const KernelOwner *record);
+// The record of `name` in `dir`, a file this process has just made and nothing knows yet: in one call
+// where the host has setxattrat, else as host_owner_write_at.
+int host_owner_write_new(int dir, const char *name, const KernelOwner *record);
 
 // A host `struct statvfs` as Linux's statfs reports it.
 void host_statfs_to_kernel(const struct statvfs *host, KernelStatfs *out);

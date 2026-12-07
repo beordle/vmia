@@ -198,7 +198,19 @@ writing, or a 0000 file) is retried once with the host owner's bits added and th
 
 **New files** get the creating thread's `fsuid`, and its `fsgid` unless the directory is
 set-group-ID, when they get the directory's group (and a new directory the bit too):
-`kernel_cred_new_owner`. Each file system that creates files calls it.
+`kernel_cred_new_owner`, whoever creates them, root included. As Linux's VFS gives a file system the
+owner of the inode it makes (`inode_init_owner`), core/ decides the owner before the file exists and
+hands it to the file system's `open` (`O_CREAT`), `mkdir`, `mknod` and `symlink` (`KernelNewOwner`,
+core/fs/fs.h); the file system makes the file with it, so that no process ever sees a new file as
+anyone else's. tmpfs sets the node's owner before it links the node. A host directory
+(core/fs/hostfs.h) makes a file whose owner needs a record with the record in one step
+(`KernelHostfsLower.create`): Linux an unnamed file (`O_TMPFILE`), its attribute, then `linkat`;
+a directory, or a file where the host has no unnamed files (macOS), under a staging name in the
+mount's `.vu~staging` directory (or the target directory, when that is another host file system),
+renamed into place without replacing anything (`renameat2(RENAME_NOREPLACE)`, `RENAME_EXCL`);
+Windows `NtCreateFile` with the attribute in its EA buffer. Before this, the owner was written after
+the file had its name (`stamp_owner`), and two of postgres's backends making `base/pgsql_tmp`
+together saw it as root's 0700 in between (`create-owner-race` in `tests/linux/smoke.c`).
 
 ## 5. Permission checks
 

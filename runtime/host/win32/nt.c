@@ -93,8 +93,8 @@ static int resolved(void) {
     return InitOnceExecuteOnce(&once, resolve, NULL, NULL);
 }
 
-NtStatus nt_open(HANDLE root, const wchar_t *name, size_t length, ACCESS_MASK access, ULONG attributes,
-                 ULONG disposition, ULONG options, HANDLE *out) {
+static NtStatus open_with_ea(HANDLE root, const wchar_t *name, size_t length, ACCESS_MASK access, ULONG attributes,
+                             ULONG disposition, ULONG options, void *ea, ULONG ea_size, HANDLE *out) {
     if (!resolved()) return STATUS_UNAVAILABLE_;
     NtUnicodeString string = {(USHORT)(length * sizeof(wchar_t)), (USHORT)(length * sizeof(wchar_t)), (PWSTR)name};
     // No OBJ_CASE_INSENSITIVE: encoded names (core/fs/namecodec.h) match exactly.
@@ -102,7 +102,12 @@ NtStatus nt_open(HANDLE root, const wchar_t *name, size_t length, ACCESS_MASK ac
     NtIoStatusBlock status;
     return ntdll.create(out, access | SYNCHRONIZE, &object, &status, NULL, attributes,
                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, disposition,
-                        options | NT_FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT, NULL, 0);
+                        options | NT_FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT, ea, ea_size);
+}
+
+NtStatus nt_open(HANDLE root, const wchar_t *name, size_t length, ACCESS_MASK access, ULONG attributes,
+                 ULONG disposition, ULONG options, HANDLE *out) {
+    return open_with_ea(root, name, length, access, attributes, disposition, options, NULL, 0, out);
 }
 
 NtStatus nt_set_information(HANDLE handle, void *information, ULONG size, ULONG information_class) {
@@ -320,6 +325,20 @@ static int owner_write(HANDLE handle, const KernelOwner *owner) {
 }
 
 int nt_owner_write(HANDLE handle, const KernelOwner *owner) { return owner_write(handle, owner); }
+
+NtStatus nt_create_with_owner(HANDLE root, const wchar_t *name, size_t length, ACCESS_MASK access, ULONG attributes,
+                              ULONG options, const KernelOwner *owner, HANDLE *out) {
+    // FILE_FULL_EA_INFORMATION of VMIA.OWNER, as owner_write sets it.
+    _Alignas(8) unsigned char full[EA_HEADER + sizeof(KERNEL_OWNER_EA) + KERNEL_OWNER_MAX] = {0};
+    full[5] = EA_NAME_LENGTH;
+    memcpy(full + EA_HEADER, KERNEL_OWNER_EA, sizeof(KERNEL_OWNER_EA));
+    size_t value = kernel_owner_encode(owner, full + EA_HEADER + sizeof(KERNEL_OWNER_EA));
+    full[6] = (unsigned char)value;
+    NtStatus status = open_with_ea(root, name, length, access, attributes, NT_FILE_CREATE, options, full,
+                                   (ULONG)(EA_HEADER + sizeof(KERNEL_OWNER_EA) + value), out);
+    // A volume without extended attributes (FAT, a network share): nt_unsupported says so.
+    return status == STATUS_EAS_NOT_SUPPORTED_ ? STATUS_NOT_SUPPORTED_ : status;
+}
 
 int nt_owner_read_at(HANDLE dir, const char *name, KernelOwner *out) {
     if (!*name) return nt_owner_read(dir, out);

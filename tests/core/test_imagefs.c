@@ -97,7 +97,7 @@ static uint64_t ino_of(const char *path) {
 
 static int open_at(KernelFsNode dir, const char *path, uint64_t kflags, KernelOpened *out) {
     *out = (KernelOpened){0};
-    return kernel_indexfs_ops.open(&fs, dir, path, kflags, 0, out);
+    return kernel_indexfs_ops.open(&fs, dir, path, kflags, 0, NULL, out);
 }
 
 static int open_errno(const char *path, uint64_t kflags) {
@@ -370,7 +370,7 @@ static void test_mounted(void) {
     KernelPath path;
     CHECK_EQ(kernel_path_resolve(&files, KERNEL_AT_FDCWD, "/usr/lib/", 0, &path), 0);
     KernelOpened opened;
-    CHECK_EQ(path.mount->ops->open(path.mount->fs, path.node, path.rest, KOPEN_DIRECTORY, 0, &opened), 0);
+    CHECK_EQ(path.mount->ops->open(path.mount->fs, path.node, path.rest, KOPEN_DIRECTORY, 0, NULL, &opened), 0);
     kernel_path_release(&path);
     int lib = kernel_files_install(&table, &opened, 0);
     CHECK(lib >= 0);
@@ -536,7 +536,7 @@ static void test_flips(void) {
                 KernelStat status;
                 KernelOpened opened;
                 kernel_indexfs_ops.stat(&flipped, root, tree[i].path + 1, 0, &status);
-                if (kernel_indexfs_ops.open(&flipped, root, tree[i].path + 1, 0, 0, &opened)) continue;
+                if (kernel_indexfs_ops.open(&flipped, root, tree[i].path + 1, 0, 0, NULL, &opened)) continue;
                 unsigned char buffer[64];
                 const KernelFileOps *ops = opened.resource.ops;
                 if (ops->getdents) ops->getdents(opened.resource.metadata, buffer, sizeof(buffer));

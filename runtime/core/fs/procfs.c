@@ -1135,7 +1135,8 @@ static int open_descriptor(KernelProcFs *fs, int32_t pid, int fd, uint64_t flags
 }
 
 static int procfs_open(void *instance, KernelFsNode dir, const char *relative, uint64_t kflags, uint32_t mode,
-                       KernelOpened *out) {
+                       const KernelNewOwner *owner, KernelOpened *out) {
+    (void)owner; // a file system that keeps no owners of its own
     (void)mode;
     KernelProcFs *fs = instance;
     if (dir.aux) {

@@ -61,9 +61,22 @@ typedef struct KernelFsLink {
 
 struct Instance;
 
+// Who a file that a call makes belongs to, as core/ decides it before the file system makes it
+// (core/task/cred.h, kernel_cred_new_owner: the caller's fsuid, and its fsgid or a set-group-ID
+// directory's group), as Linux's VFS gives the file system the owner of the inode it makes
+// (inode_init_owner): the file is theirs from the moment it has a name, and no other process ever
+// sees it as anyone else's. A file system that keeps owners makes the file with this one in the same
+// step it gives it its name (refactor/15-credentials.md, section 4); one whose owners are not its
+// own (procfs, FUSE: its daemon's) ignores it. NULL: a call made for no task (an index, a listing,
+// an overlay's own entries), whose files are the file system's default owner's.
+typedef struct {
+    uint32_t uid, gid;
+} KernelNewOwner;
+
 typedef struct KernelFsOps {
+    // `owner` is who a file that the open makes (KOPEN_CREAT) belongs to (KernelNewOwner).
     int (*open)(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
-                KernelOpened *out);
+                const KernelNewOwner *owner, KernelOpened *out);
     int (*stat)(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out);
     // open of `path`, one or more components below `dir`, with the host walking all of them in
     // one call that follows no symbolic link (core/fd/files.c, "Whole paths"): what a deep path
@@ -96,14 +109,15 @@ typedef struct KernelFsOps {
     int (*revalidate)(void *fs, KernelFsNode dir, const char *name, const KernelStat *cached);
     int (*statfs)(void *fs, KernelFsNode dir, const char *path, KernelStatfs *out);
     int64_t (*readlink)(void *fs, KernelFsNode dir, const char *path, char *out, size_t cap);
-    int (*mkdir)(void *fs, KernelFsNode dir, const char *path, uint32_t mode);
-    int (*mknod)(void *fs, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device);
+    int (*mkdir)(void *fs, KernelFsNode dir, const char *path, uint32_t mode, const KernelNewOwner *owner);
+    int (*mknod)(void *fs, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device,
+                 const KernelNewOwner *owner);
     int (*unlink)(void *fs, KernelFsNode dir, const char *path, int remove_directory);
     int (*rename)(void *fs, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path,
                   unsigned flags);
     int (*link)(void *fs, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path,
                 int follow);
-    int (*symlink)(void *fs, const char *target, KernelFsNode dir, const char *path);
+    int (*symlink)(void *fs, const char *target, KernelFsNode dir, const char *path, const KernelNewOwner *owner);
     // linkat of an open file, which core/ was given rather than a path (a magic link such as
     // /proc/self/fd/N followed with AT_SYMLINK_FOLLOW, or AT_EMPTY_PATH): the file gets the name
     // `path` in `dir`. -LINUX_EXDEV for a file this file system did not open; -LINUX_ENOENT for
@@ -111,8 +125,8 @@ typedef struct KernelFsOps {
     // I_LINKABLE, which the link ends). NULL: EPERM.
     int (*link_file)(void *fs, const GuestFdResource *file, KernelFsNode dir, const char *path);
     int (*chmod)(void *fs, KernelFsNode dir, const char *path, uint32_t mode, int nofollow);
-    // The owner, group and mode bits (07777) of the file: what chown leaves it with, and a new
-    // file's owner (refactor/15-credentials.md, section 4). core/ has checked that the caller may.
+    // The owner, group and mode bits (07777) of the file: what chown leaves it with
+    // (refactor/15-credentials.md, section 4). core/ has checked that the caller may.
     // -LINUX_EPERM when the file system cannot record an owner it is given; a symbolic link that
     // cannot hold one keeps the standard user's, without an error. NULL: -EPERM.
     int (*chown)(void *fs, KernelFsNode dir, const char *path, uint32_t uid, uint32_t gid, uint32_t mode,

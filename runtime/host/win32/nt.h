@@ -116,6 +116,10 @@ int nt_owner_read(HANDLE handle, KernelOwner *out);
 // The attribute itself (core/fs/hostfs.h): written as it is (NULL removes it), FILE_WRITE_EA. 0, or
 // -EPERM where the host keeps none.
 int nt_owner_write(HANDLE handle, const KernelOwner *owner);
+// Makes `name` (NT_FILE_CREATE: STATUS_OBJECT_NAME_COLLISION when it exists) with the attribute
+// `owner` in the same call (NtCreateFile's EA buffer): the file never has its name without it.
+NtStatus nt_create_with_owner(HANDLE root, const wchar_t *name, size_t length, ACCESS_MASK access, ULONG attributes,
+                              ULONG options, const KernelOwner *owner, HANDLE *out);
 // nt_owner_read of entry `name` (a guest name, NUL-terminated) of directory `dir`, or of `dir` for "".
 int nt_owner_read_at(HANDLE dir, const char *name, KernelOwner *out);
 // chown: records `uid`, `gid` and permission bits `mode` (07777) in the attribute (FILE_WRITE_EA).

@@ -71,7 +71,7 @@ static void open_fifo(GuestFdResource *file, const char *name, unsigned directio
     if (file->ops) return;
     KernelOpened opened;
     if (kernel_tmpfs_ops.open(&audio.tmp, (KernelFsNode){0}, name, direction | KOPEN_NONBLOCK | KOPEN_NOFOLLOW,
-                              0, &opened)) return;
+                              0, NULL, &opened)) return;
     KernelObjectId id;
     if (kernel_shared_fifo_file_id(&opened.resource, &id)) *file = opened.resource;
     else kernel_opened_release(&opened);
