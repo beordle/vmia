@@ -566,8 +566,7 @@ static void *thread_main(void *argument) {
     // The guest thread's name (KernelTask.comm): its creator's, which the host thread has already,
     // or the one a snapshot recorded for it (restore_thread names no host thread).
     if (thread->task.comm[0]) prctl(PR_SET_NAME, thread->task.comm, 0, 0, 0);
-    run_thread(thread, NULL, start);
-    free(thread);
+    run_thread(thread, NULL, start); // which frees it
     return NULL;
 }
 
@@ -1103,22 +1102,27 @@ static __attribute__((noinline)) _Noreturn void run_on_dispatch_stack(WorkerThre
     abort(); // enter and resume do not return
 }
 
-// Runs `thread` on this host thread until the guest thread ends, then lets go of what the engine
-// and the kernel kept for it; the record itself is the caller's. A thread that ended
-// (exit_thread) comes back holding the process's locks and on worker.ending, and leaves it under
-// them: a fork in between would copy a record half let go of, or one that nobody owns.
+// Runs `thread` on this host thread until the guest thread ends, then lets go of it: what the
+// engine and the kernel kept for it, and its record unless it is the main thread's
+// (worker.main_thread). A thread that ended (exit_thread) comes back holding the process's locks
+// and on worker.ending, and all of it goes under them, the record last, before the locks do: a
+// fork in between would copy a record half let go of, or one that nobody owns.
 static void run_thread(WorkerThread *thread, const LinuxProgram *program, ThreadStart *start) {
     if (!setjmp(thread->exit)) run_on_dispatch_stack(thread, program, start);
     worker.engine->detach(&thread->guest);
     kernel_task_release(&thread->task);
-    if (!thread->ending) return; // it never started (run_on_dispatch_stack)
-    for (WorkerThread **link = &worker.ending; *link; link = &(*link)->next_ending)
-        if (*link == thread) {
-            *link = thread->next_ending;
-            break;
-        }
-    thread->ending = 0;
-    kernel_lock_release(&thread->task);
+    KernelLockHold hold = {0};
+    if (thread->ending) { // else it never started (run_on_dispatch_stack), and holds nothing
+        for (WorkerThread **link = &worker.ending; *link; link = &(*link)->next_ending)
+            if (*link == thread) {
+                *link = thread->next_ending;
+                break;
+            }
+        thread->ending = 0;
+        hold = kernel_lock_take_off(&thread->task);
+    }
+    if (thread != &worker.main_thread) free(thread);
+    if (hold.locks) kernel_lock_drop(hold);
 }
 
 static void install_standard_streams(void) {
