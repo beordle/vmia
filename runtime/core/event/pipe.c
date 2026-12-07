@@ -1,6 +1,6 @@
 #include "core/event/pipe.h"
 #include "core/event/shared_pipe.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "core/task/sys_signal.h"
 

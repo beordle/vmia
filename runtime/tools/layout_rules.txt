@@ -16,25 +16,25 @@
 # architecture: core reads and keeps guest memory through it, the translators emit code for it.
 from core: core abi/guest_abi.h abi/signal_layout.h abi/isa_policy.h abi/cpu_model.h arch/window.h
 # Keep dependencies on today's shared tables and open-file interfaces explicit while their state is split.
-from core/instance: core/instance core/util/debug_options.h abi/cpu_model.h core/abi_wire.h core/task/clock.h core/task/cred.h core/fs/dcache.h core/errno_map.h core/guest.h core/host_sync.h core/fs/mount_space.h core/task/sys_cred.h core/task/task.h core/types.h core/event/futex.h core/event/shared_events.h core/event/shared_pipe.h core/event/kernel_lock.h core/event/waiter.h core/event/wake.h core/fd/fasync.h core/fd/fd_table.h core/fd/file_lock.h core/fs/fuse/conn.h core/fs/tmpfs.h core/ipc/sysvipc.h core/net/dns_map.h core/net/loopback.h core/net/socket_state.h core/net/uevent.h core/net/unix.h core/net/unix_socket.h core/perf/perf.h
-from core/event: core/event core/instance core/errno_map.h core/fd/fasync.h core/task/exec_hooks.h core/fd/fd_events.h core/fd/fd_table.h core/guest.h core/host_sync.h core/mm/mm.h core/snapshot/snapshot.h core/net/socket.h core/net/unix_socket.h core/task/sys_process.h core/task/sys_signal.h core/task/task.h core/task/call_memory.h core/types.h
-from core/fd: core/fd core/event core/fs core/instance core/perf/perf_abi.h core/abi_wire.h core/host_sync.h core/task/clock.h core/task/cred.h core/errno_map.h core/guest.h core/net/identity.h core/scope.h core/task/sys_cred.h core/task/sys_process.h core/task/task.h core/task/call_memory.h core/types.h
-from core/mm: core/mm core/errno_map.h core/guest.h core/instance/object.h core/task/exec_hooks.h arch/window.h
+from core/instance: core/instance core/util/debug_options.h abi/cpu_model.h core/abi_wire.h core/task/clock.h core/task/cred.h core/fs/dcache.h core/linux_errno.h core/guest.h core/host_sync.h core/fs/mount_space.h core/task/sys_cred.h core/task/task.h core/types.h core/event/futex.h core/event/shared_events.h core/event/shared_pipe.h core/event/kernel_lock.h core/event/waiter.h core/event/wake.h core/fd/fasync.h core/fd/fd_table.h core/fd/file_lock.h core/fs/fuse/conn.h core/fs/tmpfs.h core/ipc/sysvipc.h core/net/dns_map.h core/net/loopback.h core/net/socket_state.h core/net/uevent.h core/net/unix.h core/net/unix_socket.h core/perf/perf.h
+from core/event: core/event core/instance core/linux_errno.h core/fd/fasync.h core/task/exec_hooks.h core/fd/fd_events.h core/fd/fd_table.h core/guest.h core/host_sync.h core/mm/mm.h core/snapshot/snapshot.h core/net/socket.h core/net/unix_socket.h core/task/sys_process.h core/task/sys_signal.h core/task/task.h core/task/call_memory.h core/types.h
+from core/fd: core/fd core/event core/fs core/instance core/perf/perf_abi.h core/abi_wire.h core/host_sync.h core/task/clock.h core/task/cred.h core/linux_errno.h core/guest.h core/net/identity.h core/scope.h core/task/sys_cred.h core/task/sys_process.h core/task/task.h core/task/call_memory.h core/types.h
+from core/mm: core/mm core/linux_errno.h core/guest.h core/instance/object.h core/task/exec_hooks.h arch/window.h
 # A program's image is a host memory object the instance's processes share (core/task/image.h).
-from core/task: core/task core/event core/fd core/fs core/instance core/mm core/net core/perf/perf.h core/snapshot core/abi_wire.h core/errno_map.h core/guest.h core/host.h core/host_sync.h core/types.h abi/guest_abi.h abi/signal_layout.h core/host_memory.h
+from core/task: core/task core/event core/fd core/fs core/instance core/mm core/net core/perf/perf.h core/snapshot core/abi_wire.h core/linux_errno.h core/guest.h core/host.h core/host_sync.h core/types.h abi/guest_abi.h abi/signal_layout.h core/host_memory.h
 # perf events reach into what they count and where their descriptors and rings live
 # (refactor/perf-events.md); the task and the instance hold their per-task list and their records.
-from core/perf: core/perf core/event core/fd/fd_events.h core/fd/fd_table.h core/fs/kernfs.h core/instance core/task abi/guest_abi.h core/errno_map.h core/guest.h core/host_memory.h core/host_sync.h core/types.h
+from core/perf: core/perf core/event core/fd/fd_events.h core/fd/fd_table.h core/fs/kernfs.h core/instance core/task abi/guest_abi.h core/linux_errno.h core/guest.h core/host_memory.h core/host_sync.h core/types.h
 # System V IPC is an object of the instance (refactor/28-sysv-ipc.md): its records in the instance's
 # memory, its sleeps on wake points, its segments tmpfs files mapped as any, its attaches the object
 # table's.
-from core/ipc: core/ipc core/errno_map.h core/guest.h core/types.h core/event/kernel_lock.h core/event/waiter.h core/event/wake.h core/fd/fd_table.h core/fs/tmpfs.h core/instance core/mm/mm.h core/snapshot/snapshot.h core/task/clock.h core/task/sys_cred.h core/task/task.h
+from core/ipc: core/ipc core/linux_errno.h core/guest.h core/types.h core/event/kernel_lock.h core/event/waiter.h core/event/wake.h core/fd/fd_table.h core/fs/tmpfs.h core/instance core/mm/mm.h core/snapshot/snapshot.h core/task/clock.h core/task/sys_cred.h core/task/task.h
 from core/util: core/util
-from abi: abi core/guest.h core/task/signal.h core/errno_map.h core/types.h
+from abi: abi core/guest.h core/task/signal.h core/linux_errno.h core/types.h
 from arch: arch/*.h abi
 from arch/x86_64: arch/x86_64 arch/*.h abi
 from arch/aarch64: arch/aarch64 arch/*.h abi
-from engine: engine arch abi core/errno_map.h core/task/task.h core/task/sys_signal.h core/event/kernel_lock.h core/guest.h core/task/clock.h core/host_sync.h core/task/exec_hooks.h core/util/sha256.h core/util/debug_options.h core/no_vector.h core/syscall_fast.h
+from engine: engine arch abi core/linux_errno.h core/task/task.h core/task/sys_signal.h core/event/kernel_lock.h core/guest.h core/task/clock.h core/host_sync.h core/task/exec_hooks.h core/util/sha256.h core/util/debug_options.h core/no_vector.h core/syscall_fast.h
 from host/posix: host/posix core abi
 from host/linux: host/linux host/posix core abi arch engine
 from host/darwin: host/darwin host/posix core abi arch engine

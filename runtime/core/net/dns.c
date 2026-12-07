@@ -1,7 +1,7 @@
 // The instance's DNS strategies and the rule chain (dns.h).
 
 #include "dns.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 
 #include <ctype.h>
 #include <stdlib.h>

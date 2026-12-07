@@ -1,6 +1,6 @@
 // Pipes whose open ends and bytes survive a fork or a worker handoff.
 #include "core/event/shared_pipe.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fd/fasync.h"
 #include "core/instance/instance.h"
 #include "core/snapshot/snapshot.h"

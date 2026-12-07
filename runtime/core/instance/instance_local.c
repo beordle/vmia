@@ -4,7 +4,7 @@
 
 #include "core/instance/instance.h"
 #include "core/fs/dcache.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/net/unix_socket.h"
 
 #include <stddef.h>

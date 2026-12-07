@@ -3,7 +3,7 @@
 // arguments, and inotify's stand-in (sys_misc.h).
 #include "sys_misc.h"
 #include "core/task/seccomp.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "fs/kernfs.h"
 #include "net/identity.h"
 #include "core/instance/process_table.h"

@@ -3,7 +3,7 @@
 // command reports.
 
 #include "core/ipc/sysvipc.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/event/kernel_lock.h"
 #include "core/event/waiter.h"
 #include "core/fd/fd_table.h"

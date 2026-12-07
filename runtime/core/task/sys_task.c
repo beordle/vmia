@@ -2,7 +2,7 @@
 #include "core/task/observe.h"
 #include "core/task/seccomp.h"
 #include "core/task/call_memory.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/mm/mm.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_signal.h"

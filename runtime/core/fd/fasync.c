@@ -1,5 +1,5 @@
 #include "core/fd/fasync.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/event/kernel_lock.h"
 #include "core/instance/lease.h"
 #include "core/instance/process_table.h"

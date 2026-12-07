@@ -1,7 +1,7 @@
 // The proxy handshake, whichever the proxy speaks (tunnel.h).
 
 #include "tunnel.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 
 // The two machines' wants are in the same order as the tunnel's.
 _Static_assert(KERNEL_SOCKS5_WRITE == (int)KERNEL_TUNNEL_WRITE && KERNEL_SOCKS5_READ == (int)KERNEL_TUNNEL_READ &&

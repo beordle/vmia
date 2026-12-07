@@ -16,7 +16,7 @@
 #include "kernfs.h"
 #include "listing.h"
 #include "core/fs/dcache.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 #include "../host_sync.h"
 
 #include <stdio.h>

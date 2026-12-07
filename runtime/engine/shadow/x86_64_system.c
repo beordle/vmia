@@ -31,7 +31,7 @@
 
 #include "x86_64_internal.h"
 #include "../../core/guest.h"
-#include "../../core/errno_map.h"
+#include "../../core/linux_errno.h"
 #include "../../arch/x86_64/compat.h"
 #include "../../abi/guest_abi.h"
 

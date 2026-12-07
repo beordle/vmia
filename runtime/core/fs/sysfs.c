@@ -6,7 +6,7 @@
 #include "core/perf/perf_abi.h"
 #include "core/task/task.h"
 #include "core/instance/camera.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 #include "../net/identity.h"
 
 #include <stdarg.h>

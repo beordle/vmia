@@ -1,7 +1,7 @@
 // Credentials and Linux's permission rules (cred.h).
 
 #include "core/task/cred.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 
 #include <stdlib.h>
 #include <string.h>

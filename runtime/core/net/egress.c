@@ -2,7 +2,7 @@
 
 #include "egress.h"
 #include "dns.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 
 #include <stdio.h>
 #include <stdlib.h>

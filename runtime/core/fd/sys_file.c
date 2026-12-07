@@ -4,7 +4,7 @@
 #include "core/fd/sys_file.h"
 #include "core/task/sys_process.h"
 #include "core/abi_wire.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fd/file_io.h"
 #include "core/fd/fasync.h"
 #include "core/fd/file_lock.h"

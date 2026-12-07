@@ -1,6 +1,6 @@
 #include "core/task/shared_file.h"
 
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/instance/instance.h"
 #include "core/net/netlink.h"
 #include "core/task/signalfd.h"

@@ -3,7 +3,7 @@
 
 #include "kernfs.h"
 #include "../abi_wire.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "core/fd/shared_status.h"
 #include "core/instance/camera.h"

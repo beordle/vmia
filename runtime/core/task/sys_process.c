@@ -1,7 +1,7 @@
 #include "core/task/sys_process.h"
 #include "core/task/timer.h"
 #include "core/task/sys_cred.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/event/futex.h"
 #include "core/instance/instance.h"
 #include "core/task/signal.h"

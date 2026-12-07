@@ -1,7 +1,7 @@
 #include "core/instance/lease.h"
 #include "core/task/clock.h"
 #include "core/task/cred.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fd/fasync.h"
 #include "core/fd/file_lock.h"
 #include "core/instance/instance.h"

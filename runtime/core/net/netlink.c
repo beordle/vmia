@@ -1,6 +1,6 @@
 #include "core/net/netlink.h"
 #include "core/fd/shared_status.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "core/net/identity.h"
 #include "core/event/waiter.h"

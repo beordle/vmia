@@ -1,5 +1,5 @@
 #include "core/task/program.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fd/sys_file.h"
 #include "core/task/sys_cred.h"
 #include "core/task/task.h"

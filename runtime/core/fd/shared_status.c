@@ -1,6 +1,6 @@
 #include "core/fd/shared_status.h"
 
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/instance/instance.h"
 
 void kernel_shared_status_init(KernelSharedStatus *status, unsigned flags, uint64_t identity) {

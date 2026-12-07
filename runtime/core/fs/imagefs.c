@@ -14,7 +14,7 @@
 #include "kernfs.h"
 #include "../abi_wire.h"
 #include "core/fs/dcache.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 #include "core/util/sha256.h"
 
 #include <stdio.h>

@@ -1,7 +1,7 @@
 // AF_UNIX endpoints in the instance's shared memory (unix.h; refactor/14-unix-sockets.md).
 
 #include "unix.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "core/instance/object.h"
 #include "../guest.h"

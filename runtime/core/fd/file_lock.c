@@ -1,7 +1,7 @@
 // Linux advisory file locks: lock sets, and the locks that core/ keeps (file_lock.h).
 
 #include "core/fd/file_lock.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "core/instance/instance.h"
 #include "core/task/task.h"

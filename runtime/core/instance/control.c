@@ -1,6 +1,6 @@
 #include "control.h"
 
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 
 #include <stdint.h>
 #include <stdio.h>

@@ -1,5 +1,5 @@
 #include "core/event/futex.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/mm/mm.h"
 #include "core/instance/process_table.h"
 #include "core/task/task.h"
