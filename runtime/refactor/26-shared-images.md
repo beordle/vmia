@@ -1,6 +1,6 @@
 # 实例共享的程序映像
 
-代码：`core/mm/image.{h,c}`（表、键、构建、映射、退路，以及统一的装载器 `kernel_image_load`）、`core/fd/sys_file.c` 的 `kernel_file_load`（读文件前记下 stat 和时间）、`core/task/program.{h,c}`（程序和解释器的文件）、`core/instance/object.h` 的 `KERNEL_OBJECT_IMAGE`；宿主：`host/linux/program.c`、`host/win32/image.c` 和 `host/win32/memory.c`（写时复制视图）、`host/darwin/fixed_native.c`。测试：`tests/core/test_image.c`，Windows 在 wine 下的 `runtime/tools/wine_smoke.sh`。
+代码：`core/task/image.{h,c}`（表、键、构建、映射、退路，以及统一的装载器 `kernel_image_load`）、`core/fd/sys_file.c` 的 `kernel_file_load`（读文件前记下 stat 和时间）、`core/task/program.{h,c}`（程序和解释器的文件）、`core/instance/object.h` 的 `KERNEL_OBJECT_IMAGE`；宿主：`host/linux/program.c`、`host/win32/image.c` 和 `host/win32/memory.c`（写时复制视图）、`host/darwin/fixed_native.c`。测试：`tests/core/test_image.c`，Windows 在 wine 下的 `runtime/tools/wine_smoke.sh`。
 
 ## 1. 问题
 
@@ -62,7 +62,7 @@ Linux 内核没有这个问题：映像是文件的私有映射，没写过的�
 | 平台 | 状态 | 验证 |
 | --- | --- | --- |
 | Linux x86-64 | `load_elf` 调 `kernel_image_load`；memfd 私有映射 | 本机全部测试 |
-| Windows x64 | `map_elf` 调 `kernel_image_load`（固定地址的 ET_EXEC 仍走 `place_fixed` 的拷贝）；ld.so 整体映射的共享库（`map_library`）同样共享；写时复制视图 | wine：冒烟测试与改动前一致，另有专门的 fork、切分、exec 检查 |
+| Windows x64 | `map_elf` 调 `kernel_image_load`，固定地址的 ET_EXEC 也是，装在它自己的地址（只有 guest 地址不是宿主地址的 worker，即设了 `place_fixed` 的，才另走拷贝）；ld.so 整体映射的共享库（`map_library`）同样共享；写时复制视图 | wine：冒烟测试与改动前一致，另有专门的 fork、切分、exec 检查 |
 | Windows ARM64 | 同一个装载器；这个 worker 没有实例，照旧拷贝 | 只编译 |
 | macOS ARM64 | `fixed_native.c` 的位置无关映像用 `kernel_image_acquire`，`mmap(MAP_PRIVATE \| MAP_FIXED)` 映射；固定地址的照旧拷贝 | zig 交叉编译加桩头文件做类型检查，未运行 |
 | macOS x86-64 | 不考虑 | — |
@@ -93,7 +93,7 @@ Linux x86-64，这台容器，各两轮：
 
 上面的做法每个实例都把整个映像拷进一个内存对象：一个 10 GB 的 ELF，启动时就读满 10 GB；拷出来的页是匿名的共享内存（memfd），宿主内存紧时丢不掉，没有 swap 就一直占着；两个实例运行同一程序就是两份。Linux 内核自己装 ELF 时不拷贝：每个段直接私有映射文件的页，用到哪页读哪页，没写过的页就是文件的页缓存，所有进程、所有实例共用，宿主可以随时丢掉再读。
 
-现在宿主能这样做的地方，装载器也这样做（`core/mm/image.c`，"The direct way"，`kernel_image_fill` 先试它）。条件：
+现在宿主能这样做的地方，装载器也这样做（`core/task/image.c`，"The direct way"，`kernel_image_fill` 先试它）。条件：
 
 - 宿主能按 guest 的页私有映射文件（`MmHost.file_granule` 整除页大小：Linux 4 KB；Windows 是 64 KB，见 8.2）；
 - 文件的字节是某个宿主文件的（`KernelFileOps.backing`：宿主文件就是它自己，从 0 起；imagefs 的文件是包文件从它的数据起，见 8.1；tmpfs 的文件没有，照旧拷贝）；
@@ -128,7 +128,15 @@ Windows 的文件视图偏移和地址都要 64 KB 对齐（`MmHost.file_granule
 
 在 wine 下核对过：包里的 musl（`ld-musl-x86_64.so.1`，655 KB）和 busybox（794 KB）都走视图，busybox 在 guest 里 exec 后正常运行；wine 冒烟测试结果与改动前相同。命令行给的第一个程序是 Windows 宿主文件（launcher 按宿主路径打开），宿主目录里的 ELF 在 Windows 上照旧拷贝：文件长度一般不到视图要的 64 KB 边界，section 不能超出文件。
 
+### 8.3 macOS
+
+Apple 芯片上跑的是 aarch64 引擎，装载器是 `host/darwin/fixed_native.c`，自己管内存，不经 `MmHost`。判断和起名仍在 core：`kernel_image_direct` 回答"这个文件能不能直接映射、映射哪个宿主文件的哪个偏移"，并在实例的映像表里给它起名（与 `kernel_image_fill` 走的是同一段代码），`kernel_image_segment` 给出每个段从哪一页起、映射多少；装载器只负责按 16 KB 页 `mmap(MAP_PRIVATE)` 文件页、清零 `.bss` 所在的最后一页的尾部。顺序与 core 相同：先直接映射，再实例的映像副本，最后复制；某个段映射失败就只把那个段复制进去。固定地址的程序（4 GB 低地址窗口）也直接映射，但和以前一样不在实例里起名。
+
+条件和 Linux 一样：段在文件里和在内存里落在 16 KB 页内同一位置。aarch64 的链接器默认按 64 KB 对齐段（`max-page-size`），满足；按 4 KB 链接的程序照旧复制。macOS 的 guest 文件包了一层（`DarwinFile`），它的 `backing` 只对原生文件给出宿主文件，stat 是宿主文件自己的（`host_identity`）。
+
+只在这里交叉编译检查过（check B、G；为此把 `tools/macos-sdk-stubs` 缺的 `sys/syscall.h` 和两个 `mach_vm_*` 声明补上了，这两项检查以前一直编不过），还没在 Mac 上跑过。
+
 **还没有的**：
 
-- **macOS**：Apple 芯片上跑的是 aarch64 引擎和另一条装载路径（`host/darwin/fixed_native.c`），16 KB 页，要另接。
+- **macOS 上的 x86_64 guest**（`host/darwin/program_x86_64.c`）：照旧复制。那里的私有文件映射是模拟的（先只读共享映射，第一次写时才分离，`memory_x86_64.c`），装载器清零 `.bss` 尾部的写会落在只读页上，要先让装载器的写走同一条分离路径，并在 Mac 上测过再接。
 - **包内压缩**：把要映射的部分之外的数据压缩，是格式的另一次升级，与此无关。

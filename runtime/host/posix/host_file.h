@@ -12,6 +12,8 @@
 #include "core/fd/fd_events.h"
 #include "core/fd/fd_table.h"
 #include "core/fd/files.h"
+#include "core/fd/owner.h"
+#include "core/fs/hostfs.h"
 #include "core/snapshot/snapshot.h"
 #include "core/event/waiter.h"
 
@@ -33,6 +35,9 @@ extern const KernelSnapshotFileKind host_file_snapshot_kinds[2];
 int host_file_open(int fd, const void *owner, const KernelBlockHooks *block, GuestFdResource *out);
 
 // The owner and the host descriptor of a host file; NULL and -1 when `resource` is not one.
+// A host directory's open file: the hostfs over that directory (core/fs/hostfs.h), which its listing
+// asks before it reads records. NULL: none.
+void host_file_set_hostfs(GuestFdResource *resource, KernelHostfs *hostfs);
 const void *host_file_owner(const GuestFdResource *resource);
 int host_file_fd(const GuestFdResource *resource);
 
@@ -68,6 +73,16 @@ extern const DebugOptionInfo host_file_debug_options[];
 void host_owner_apply_at(int dir, const char *name, int nofollow, KernelStat *status);
 int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, uint32_t gid, uint32_t mode);
 void host_owner_chmod_at(int dir, const char *name, int nofollow, uint32_t mode);
+// The record itself, for core/fs/hostfs.h: read (1 with *out, 0 when the file has none, or a negative
+// Linux errno) and written (NULL removes it; -LINUX_EPERM where the host keeps none). Never follows
+// `name`.
+int host_owner_read_at(int dir, const char *name, KernelOwner *out);
+int host_owner_write_at(int dir, const char *name, const KernelOwner *record);
+// The record of open file `fd` written (core/fs/hostfs.h, a file made with its record).
+int host_owner_write_fd(int fd, const KernelOwner *record);
+// The record of `name` in `dir`, a file this process has just made and nothing knows yet: in one call
+// where the host has setxattrat, else as host_owner_write_at.
+int host_owner_write_new(int dir, const char *name, const KernelOwner *record);
 
 // A host `struct statvfs` as Linux's statfs reports it.
 void host_statfs_to_kernel(const struct statvfs *host, KernelStatfs *out);

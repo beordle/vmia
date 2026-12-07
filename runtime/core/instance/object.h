@@ -48,9 +48,10 @@ enum {
     KERNEL_OBJECT_EVENT = 6, // an eventfd, timerfd or epoll description, indexed in KernelSharedEvents
     KERNEL_OBJECT_FIFO_END = 7, // a pipe end's open description, indexed in KernelSharedFifos
     KERNEL_OBJECT_TMPFS_FIFO_END = 8, // a FIFO end with tmpfs inode and name references
-    KERNEL_OBJECT_IMAGE = 9, // a program image (core/mm/image.h): key[0] and key[1] are its slot and
+    KERNEL_OBJECT_IMAGE = 9, // a program image (core/task/image.h): key[0] and key[1] are its slot and
                              // the slot's generation; a private mapping's pages started as it
     KERNEL_OBJECT_NETLINK = 10, // a netlink socket's open description, indexed in KernelNetlinkShared
+    KERNEL_OBJECT_HOST_FIFO_END = 11, // a FIFO end of a marker file in a host directory (core/fs/hostfs.h)
 };
 
 typedef struct {

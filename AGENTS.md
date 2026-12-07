@@ -45,11 +45,12 @@ wait
 /tmp/vmia/vmia restore --root /tmp/alpine /tmp/app.snap    # counts on from where it stopped
 ```
 
-`--name` is what `vmia snapshot` finds the instance by, and it makes the guest see a portable CPU
-(`x86-64-v2`) rather than the host's, so that the snapshot can resume on another machine. Without
-`--exit` the process runs on after the snapshot. When no snapshot can be taken, `vmia snapshot`
-says why (`no snapshot: ...`), exits 1, and the process runs on. The same file restores in the
-Windows x64 worker (`runtime/refactor/11-snapshot.md`, "跨主机迁移").
+`--name` is what `vmia snapshot` finds the instance by. A snapshot needs a named CPU baseline, so
+that it can resume on another machine: the default is the best named baseline this host has whole
+(`x86-64-v3-crypto` on most machines), and of a guest started with `--cpu host` `vmia snapshot`
+needs `--same-cpu`. Without `--exit` the process runs on after the snapshot. When no snapshot can
+be taken, `vmia snapshot` says why (`no snapshot: ...`), exits 1, and the process runs on. The
+same file restores in the Windows x64 worker (`runtime/refactor/11-snapshot.md`, "跨主机迁移").
 
 ### Options of `vmia run`
 
@@ -62,7 +63,7 @@ Windows x64 worker (`runtime/refactor/11-snapshot.md`, "跨主机迁移").
 | `-v HOST:GUEST[:ro]` | a host directory inside the guest |
 | `-w DIR`, `-e NAME[=VALUE]`, `--user UID[:GID]` | working directory, environment, identity |
 | `--name NAME` | the name `vmia snapshot` and `vmia stop` find the instance by |
-| `--cpu BASELINE\|host` | CPU the guest sees: `x86-64-v2`, `x86-64-v3`, …; `host` cannot be snapshotted for another machine |
+| `--cpu BASELINE\|host` | CPU the guest sees: `x86-64-v2`, `x86-64-v3-crypto`, …; default: the best named one the host has; `host` cannot be snapshotted for another machine |
 | `--egress SETTING` | `deny`, `socks5://HOST:PORT` or `http://HOST:PORT`; default is direct |
 | `-p HOST_PORT:GUEST_PORT` | publish a guest port on the host |
 | `--trace[=LIST]` | system call trace on stderr: all, or a list of `fs`, `net`, `mem`, `proc`, `sig`, `sync` |
@@ -121,7 +122,17 @@ sh runtime/tools/check_build.sh              # the checks the changed paths call
 sh runtime/tools/check_build.sh --all-quick  # everything builds on every host, unit tests, Linux guests
 sh runtime/tools/check_build.sh --only L     # one letter; the script's header explains each
 sh tests/core/run.sh /tmp/unit               # core unit tests alone
+CC=gcc CFLAGS='-fsanitize=address,undefined -fno-sanitize-recover=all' \
+  sh tests/core/run.sh /tmp/unit-asan        # the same under ASan, UBSan and LeakSanitizer
+sh runtime/tools/check_build.sh --only K     # leaks of the Linux worker: L's guests, LeakSanitizer build
 ```
+
+- Memory errors. The core unit tests run under AddressSanitizer (double frees, uses after free,
+  overflows) and its leak checker; every `*_init` there needs its `*_destroy` before the test ends.
+  The worker cannot run under AddressSanitizer (its shadow memory lies in the guest's arena), so
+  check K builds it with LeakSanitizer alone (`SANITIZE=leak`, clang with `libclang-rt-18-dev`:
+  GCC 13's deadlocks in a forked child) and fails when any guest process leaks.
+  `tests/leak/run.sh` says what it covers and what it cannot.
 
 - Most checks beyond the unit tests need zig 0.15.2 (`pip install ziglang==0.15.2`, then
   `ZIG=.../ziglang/zig`), which cross-compiles the macOS and Windows workers and builds the guest

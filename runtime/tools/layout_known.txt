@@ -12,8 +12,6 @@ core/errno_map.h <winerror.h>
 core/errno_map.h <winsock2.h>
 core/fs/procfs.c <unistd.h>
 core/fs/sysfs.c <unistd.h>
-core/task/signalfd.c <fcntl.h>
-core/task/signalfd.c <unistd.h>
 core/net/socket.c <fcntl.h>
 core/net/socket.c <netinet/in.h>
 core/net/socket.c <netinet/tcp.h>

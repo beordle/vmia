@@ -378,6 +378,14 @@ static void pipe_close(void *obj) {
     free(end);
 }
 
+// The in-memory pipe (tmpfs FIFOs, socketpair-less hosts) is the process's own: the child has a copy
+// (guest pipes of forking workers are the instance's, decision D2, refactor/07-instance.md 7.3).
+// The parent's threads that waited on it are not in the child.
+static int pipe_after_fork(void *obj, int in_child) {
+    if (in_child) kernel_wq_forked(&((PipeEnd *)obj)->ring->waiters);
+    return 0;
+}
+
 static int pipe_describe(void *obj, char *out, size_t cap) {
     return kernel_file_inode_name(pipe_stat, obj, out, cap);
 }
@@ -386,6 +394,7 @@ static int pipe_describe(void *obj, char *out, size_t cap) {
 static const KernelFileOps pipe_ops = {
     .scope = KSCOPE_PROCESS,
     .concurrent = 1,
+    .after_fork = pipe_after_fork,
     .read = pipe_read,
     .write = pipe_write,
     .ioctl = pipe_ioctl,

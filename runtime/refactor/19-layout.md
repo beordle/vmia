@@ -77,7 +77,7 @@ cli/ ─► display/          （与上面互不引用）
 | `core/` | `core/`；`abi/` 的接口头（`guest_abi.h`、`signal_layout.h`、`isa_policy.h`、`cpu_model.h`）；`host_sync_host.h`（只经 `-I`） | `engine/`、`arch/`、`host/`、`worker/` |
 | `abi/` | `abi/`；`core/` 的规范类型（`guest.h`、`signal.h`、`errno_map.h`、`types.h`） | 其他 |
 | `arch/<isa>/` | 同一 `arch/<isa>/`、`arch/*.h`、`abi/` | `core/`、`engine/`、`host/` |
-| `engine/` | `engine/`、`arch/`、`abi/`；`core/` 的入口头（`task.h`、`sys_signal.h`、`kernel_lock.h`、`guest.h`、`clock.h`、`host_sync.h`、`exec_hooks.h`） | `host/`、`worker/`、`core/` 的其他头 |
+| `engine/` | `engine/`、`arch/`、`abi/`；`core/` 的入口头（`task.h`、`sys_signal.h`、`kernel_lock.h`、`guest.h`、`clock.h`、`host_sync.h`、`exec_hooks.h`）和 Linux 错误码（`errno_map.h`：引擎自己实现的系统调用，如 `arch_prctl`） | `host/`、`worker/`、`core/` 的其他头 |
 | `host/posix/` | `host/posix/`、`core/`、`abi/` | `host/<os>/`、`engine/`、`worker/` |
 | `host/<os>/` | 自己、`core/`、`abi/`、`arch/`、`engine/`；`linux`、`darwin` 另可引用 `host/posix/` | 别的 `host/<os>/`、`worker/` |
 | `worker/` | 以上全部 | `cli/`、`display/` |
@@ -150,7 +150,7 @@ cli/ ─► display/          （与上面互不引用）
 | egress 和 DNS 规则：`kernel_egress_parse`、`kernel_egress_set_dns`、`kernel_egress_attach`、行号报错 | Linux、Windows x64 | 约 70 |
 | `kick_thread`、`reject`、`win_vfs_pid` | 两个 Windows worker | 约 50 |
 
-另外，macOS 的 `operation` 里还有 Linux 语义：`GUEST_RLIMIT` 的上下限校验和 `CAP_SYS_RESOURCE`、`GUEST_ITIMER` 的编码和校验、`GUEST_GETRUSAGE`、`wait_guest`（601-660）。原因是 macOS 的进程没有 core 的进程表，`core/linux.c:532-557` 的 `job_control`、`identity` 对这样的进程退回宿主操作。Windows 的 `operation` 自己处理 core 内核 socketpair 的 `sendto`/`recvfrom`（`windows/worker.c:1189-1203`，经 `windows_kernel_fd_rw`），这也是 `core/net/socket.c` 的事。
+另外，macOS 的 `operation` 里还有 Linux 语义：`GUEST_RLIMIT` 的上下限校验和 `CAP_SYS_RESOURCE`、`GUEST_GETRUSAGE`、`wait_guest`（601-660）。原因是 macOS 的进程没有 core 的进程表，`core/linux.c:532-557` 的 `job_control`、`identity` 对这样的进程退回宿主操作。Windows 的 `operation` 自己处理 core 内核 socketpair 的 `sendto`/`recvfrom`（`windows/worker.c:1189-1203`，经 `windows_kernel_fd_rw`），这也是 `core/net/socket.c` 的事。
 
 **判断。** 粗估的"约 3k 行"大体对，但去向不一样：离开 worker 文件的约 3.2k 行里，约 1.0k 是真正与宿主无关的编排和分发（上表），约 0.75k 是 aarch64 引擎（第 2.1 节），约 1.5k 是宿主相关但写在 worker 里的代码（Linux 的信号、信号驱动 I/O、进程表宿主部分约 560 行，macOS 的信号和内存操作约 620 行，Windows x64 的引擎胶水约 320 行），它们去 `host/<os>/`，不去 core。
 

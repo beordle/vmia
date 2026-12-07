@@ -14,6 +14,7 @@
 #include "../host/win32/snapshot.h"
 #include "../host/win32/threads.h"
 #include "../host/win32/win_hal.h"
+#include "../host/win32/usage.h"
 #include "../abi/guest_abi.h"
 #include "core/task/cred.h"
 #include "core/event/epoll.h"
@@ -444,6 +445,7 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
 // The process's files are on core's mount table (core/fd/sys_file.h): core answers every file system
 // call, and the worker only says what is mounted where (host/win32/mounts.h).
 static const GuestHost win_guest_host = {
+    .usage = windows_usage,
     .files = &win_engine.files,
     .kernel_files = &win_engine.kernel_files,
     .operation = win_operation,
@@ -507,7 +509,7 @@ static const DebugOptionInfo worker_debug_options[] = {
 const DebugOptionInfo *const instance_debug_options[] = {windows_memory_debug_options, worker_debug_options, NULL};
 static const char *const sandboxes[] = {"appcontainer", "none", NULL};
 const RunHost instance_host = {
-    .platform = "linux/arm64", .portable_cpu = "armv8", .sandboxes = sandboxes, .empty_root = true, .serial = true,
+    .platform = "linux/arm64", .sandboxes = sandboxes, .empty_root = true, .serial = true,
 };
 
 static void dump_stats_if_enabled(void) {

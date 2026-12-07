@@ -116,27 +116,32 @@ int64_t kernel_clock_nanosleep_guest(KernelTask *task, const uint64_t args[4], K
     }
 }
 
-static int valid_timeval(KernelTimeval time) {
-    return time.sec >= 0 && time.usec >= 0 && time.usec < 1000000;
+int64_t kernel_getrusage_guest(KernelTask *task, KernelHostUsage usage, int32_t who, uint64_t address) {
+    if (who != KERNEL_RUSAGE_SELF && who != KERNEL_RUSAGE_CHILDREN && who != KERNEL_RUSAGE_THREAD)
+        return -LINUX_EINVAL;
+    if (!usage) return -LINUX_ENOSYS;
+    KernelRusage out = {0};
+    int error = usage(task, who, &out);
+    if (error) return error;
+    return guest_copy_out(task->process->memory, address, &out, sizeof(out)) ? -LINUX_EFAULT : 0;
 }
 
-int64_t kernel_itimer_guest(KernelTask *task, const uint64_t args[4], KernelRealItimer real_timer) {
-    uint32_t which = (uint32_t)args[1];
-    if (which > 2) return -LINUX_EINVAL;
-    if (which != 0) return -LINUX_ENOSYS;
+enum { USER_HZ = 100 };
 
-    const GuestMemory *memory = task->process->memory;
-    KernelItimerval replacement = {0}, previous;
-    int set = args[0] != 0;
-    uint64_t output = set ? args[3] : args[2];
-    if (set) {
-        if (args[2] && guest_copy_in(memory, args[2], &replacement, sizeof(replacement))) return -LINUX_EFAULT;
-        if (!valid_timeval(replacement.interval) || !valid_timeval(replacement.value)) return -LINUX_EINVAL;
-    } else if (!output) {
-        return -LINUX_EFAULT;
+static int64_t clock_ticks(KernelTimeval time) { return time.sec * USER_HZ + time.usec / (1000000 / USER_HZ); }
+
+int64_t kernel_times_guest(KernelTask *task, KernelHostUsage usage, uint64_t address) {
+    if (address) {
+        if (!usage) return -LINUX_ENOSYS;
+        KernelRusage self = {0}, children = {0};
+        int error = usage(task, KERNEL_RUSAGE_SELF, &self);
+        if (!error) error = usage(task, KERNEL_RUSAGE_CHILDREN, &children);
+        if (error) return error;
+        // struct tms: tms_utime, tms_stime, tms_cutime, tms_cstime, each a clock_t (long).
+        const int64_t tms[4] = {clock_ticks(self.utime), clock_ticks(self.stime), clock_ticks(children.utime),
+                                clock_ticks(children.stime)};
+        if (guest_copy_out(task->process->memory, address, tms, sizeof(tms))) return -LINUX_EFAULT;
     }
-
-    int error = real_timer(set ? &replacement : NULL, output ? &previous : NULL);
-    if (error || !output) return error;
-    return guest_copy_out(memory, output, &previous, sizeof(previous));
+    // Linux's is its jiffies since an arbitrary point; the guest's monotonic clock in ticks.
+    return kernel_clock_monotonic_ns() / (1000000000 / USER_HZ);
 }

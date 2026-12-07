@@ -72,6 +72,9 @@ typedef struct {
     uint32_t committed_bytes;
     uint64_t occupied[KERNEL_PIPE_POOL_PAGES / 64];
     uint64_t anonymous_inode;
+    // Bumped by a process of the instance that makes the first marker file of a host directory
+    // mount (core/fs/hostfs.h): the others' hostfs look at the mount's root again.
+    _Atomic uint32_t host_markers;
     KernelWakePoint changed;
     KernelSharedFifoEnd ends[KERNEL_OBJECTS];
     KernelSharedFifo pipes[KERNEL_INSTANCE_FIFOS];
@@ -98,6 +101,11 @@ extern const struct KernelSnapshotFileKind kernel_shared_pipe_snapshot_kind;
 // Takes the filesystem's open-description hold, including on failure.
 int kernel_shared_fifo_open(struct Instance *instance, KernelObjectId id, uint64_t device, uint64_t inode, unsigned flags,
                             const KernelBlockHooks *block, GuestFdResource *out);
+// A FIFO that is a marker file of a host directory (core/fs/hostfs.h, refactor/29-host-files.md 2.4):
+// the instance's pipe of the marker's dev and ino, whose stat is the marker's (`marker`, what stat of
+// it said, with the guest's owner, type and mode). -LINUX_ENXIO without an instance.
+int kernel_host_fifo_open(struct Instance *instance, const KernelStat *marker, unsigned flags,
+                          const KernelBlockHooks *block, GuestFdResource *out);
 int kernel_shared_fifo_file_id(const GuestFdResource *resource, KernelObjectId *id);
 int kernel_shared_fifo_adopt(struct Instance *instance, KernelObjectId id, GuestFdResource *out);
 void kernel_shared_fifo_reap(struct Instance *instance);

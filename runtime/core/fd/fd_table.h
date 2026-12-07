@@ -38,6 +38,21 @@ typedef enum {
     KERNEL_LOCK_NAMESPACE_UNIX,  // the socket inode and description both follow the Unix endpoint
 } KernelLockNamespace;
 
+typedef enum {
+    KERNEL_LOCK_POSIX, // fcntl F_SETLK: owned by a process
+    KERNEL_LOCK_OFD,   // fcntl F_OFD_SETLK: owned by an open file description
+    KERNEL_LOCK_FLOCK, // flock(2): owned by an open file description, apart from fcntl's locks
+} KernelLockKind;
+
+// An advisory lock held, as a snapshot saves it (core/fd/sys_file.h, kernel_files_locks_held):
+// its kind (KernelLockKind), whether it is a write lock, and its inclusive byte range, `end`
+// INT64_MAX for "to the end of the file".
+typedef struct {
+    uint8_t kind;
+    uint8_t write;
+    int64_t start, end;
+} KernelHeldLock;
+
 enum {
     GUEST_ASYNC_OWNER = 1,
     GUEST_ASYNC_SIGNAL = 2,
@@ -120,6 +135,12 @@ typedef struct KernelFileOps {
     // else 1 with the call's result in *result. Optional.
     int (*read_held)(void *obj, void *buf, size_t len, int64_t offset, int64_t *result);
     int64_t (*pwrite)(void *obj, const void *buf, size_t len, int64_t offset);
+    // Copies up to `len` bytes from this file to `out`, an open file of the same ops, in the host
+    // (core/fd/sys_file.c, "Copies between open files"): from *in_offset and to *out_offset, moved
+    // on by what was copied, or at the files' positions where they are NULL. The bytes copied, or
+    // a negative Linux errno; -EXDEV when the host does not copy between these two (core/ then
+    // reads and writes itself). core/ has checked what Linux checks. Optional.
+    int64_t (*copy_range)(void *obj, int64_t *in_offset, void *out, int64_t *out_offset, size_t len);
     // A file table that also wraps streams can report -ESPIPE for those instances.
     // Called before checking the access direction or reading any guest buffers.
     int (*positioned_io)(void *obj);
@@ -167,7 +188,7 @@ typedef struct KernelFileOps {
     void (*async_state)(void *obj, GuestFileAsync *state, unsigned fields);
     int (*stat)(void *obj, KernelStat *out);
     // How coarse the file's change and modification times are, in nanoseconds: a write that comes
-    // that long after the last change gets a later time (what core/mm/image.h relies on to know a
+    // that long after the last change gets a later time (what core/task/image.h relies on to know a
     // file unchanged by its stat). 0 for a file whose bytes never change. Optional: NULL, or a
     // negative result, where the file system does not say.
     int64_t (*time_granularity)(void *obj);
@@ -187,6 +208,10 @@ typedef struct KernelFileOps {
     // lock itself (core/fd/file_lock.h), as it does for files without these slots.
     int (*flock)(void *obj, int operation);
     int (*lock)(void *obj, int command, void *flock);
+    // The locks of `flock` and `lock` the host holds for this open file: its own flock and OFD
+    // locks, and the process's POSIX locks taken through it. Fills up to `capacity` of `held` and
+    // returns how many there are, which may be more; -LINUX_ENOSYS when the host cannot tell.
+    int (*held_locks)(void *obj, KernelHeldLock *held, size_t capacity);
     // Instance identity for core-managed advisory locks. A NULL id asks only whether this
     // file uses the instance table, without promoting its open description.
     int (*lock_description)(void *obj, KernelObjectId *id);
@@ -242,7 +267,7 @@ typedef struct KernelFileOps {
     // The host file whose bytes from *offset on are this file's, the same for as long as it is open
     // and they do not change (a host file's own, from 0; an image file system's pack, from the file's
     // data), and how many bytes it has in all (*size): a private mapping of this file may map that
-    // file's pages instead of copying them (the loader, core/mm/image.h, kernel_image_fill). A handle
+    // file's pages instead of copying them (the loader, core/task/image.h, kernel_image_fill). A handle
     // MmSource.host_file takes, valid while the open file is. Optional: NULL, or -LINUX_ENODEV.
     int (*backing)(void *obj, int64_t *host_file, uint64_t *offset, uint64_t *size);
     void (*close)(void *obj);

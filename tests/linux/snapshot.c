@@ -43,6 +43,12 @@
 //                           kept its id, its key, its attaches and its contents, that the attach is
 //                           still the segment's (a second attach sees a write through it), and
 //                           prints "PASSED"
+//   snapshot locks DIR GO_FILE  takes, on DIR/locked (a host file) and on a /dev/shm file (the
+//                           instance's), a flock write lock through one open file, an OFD write
+//                           lock on bytes 0-9 through another, and a POSIX read lock from byte 20
+//                           on through a third; prints "ready" and waits for GO_FILE; then a
+//                           child finds each lock held ("locks kept: DIR" and "locks kept: shm")
+//                           and prints "PASSED"
 //
 // Output goes straight to descriptor 1 (dprintf), so that no stdio buffer is in a snapshot.
 
@@ -68,6 +74,7 @@
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/eventfd.h>
+#include <sys/file.h>
 #include <sys/signalfd.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
@@ -505,15 +512,92 @@ static int sysv(const char *go) {
     return 0;
 }
 
+static int set_lock(int fd, int command, short type, off_t start, off_t length) {
+    struct flock lock = {.l_type = type, .l_whence = SEEK_SET, .l_start = start, .l_len = length};
+    return fcntl(fd, command, &lock);
+}
+
+// The three kinds of advisory lock on `path`, through three open files of it.
+static int take_locks(const char *path, int held[3]) {
+    for (int i = 0; i < 3; ++i)
+        if ((held[i] = open(path, O_RDWR | O_CREAT, 0644)) < 0) return fail("cannot open the locked file");
+    if (flock(held[0], LOCK_EX | LOCK_NB) || set_lock(held[1], F_OFD_SETLK, F_WRLCK, 0, 10) ||
+        set_lock(held[2], F_SETLK, F_RDLCK, 20, 0))
+        return fail("cannot take the locks");
+    return 0;
+}
+
+// In another process: each of the locks take_locks took is in the way of the same lock here.
+static int locks_held(const char *path, const char *name, pid_t holder) {
+    pid_t child = fork();
+    if (child < 0) return fail("cannot fork");
+    if (!child) {
+        int fd = open(path, O_RDWR);
+        if (fd < 0) _exit(10);
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0 || errno != EWOULDBLOCK) _exit(11);
+        if (set_lock(fd, F_OFD_SETLK, F_WRLCK, 5, 1) == 0 || errno != EAGAIN) _exit(12);
+        struct flock probe = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 25, .l_len = 1};
+        if (fcntl(fd, F_GETLK, &probe) || probe.l_type != F_RDLCK || probe.l_start != 20 || probe.l_len != 0 ||
+            probe.l_pid != holder)
+            _exit(13);
+        if (set_lock(fd, F_SETLK, F_RDLCK, 30, 1)) _exit(14); // a read lock shares
+        _exit(0);
+    }
+    int status;
+    if (waitpid(child, &status, 0) != child) return fail("cannot wait for the child");
+    if (!WIFEXITED(status) || WEXITSTATUS(status)) {
+        dprintf(1, "locks lost: %s (child status %d)\n", name, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        return 1;
+    }
+    dprintf(1, "locks kept: %s\n", name);
+    return 0;
+}
+
+// Advisory locks across the snapshot: the restore takes each again (refactor/11-snapshot.md,
+// "文件锁").
+static int locks(const char *directory, const char *go) {
+    char host[4096];
+    const char *shm = "/dev/shm/snapshot-locked";
+    snprintf(host, sizeof(host), "%s/locked", directory);
+    int on_host[3], on_shm[3];
+    if (take_locks(host, on_host) || take_locks(shm, on_shm)) return 1;
+    dprintf(1, "ready\n");
+    while (access(go, F_OK)) pause_ms(10);
+    int failed = locks_held(host, directory, getpid());
+    failed |= locks_held(shm, "shm", getpid());
+    unlink(host);
+    unlink(shm);
+    if (failed) return 1;
+    dprintf(1, "PASSED\n");
+    return 0;
+}
+
+// Holds `path` open across the snapshot and checks that its offset goes on where it was: the
+// restore finds the file again by its path, in whatever directory it binds there (the same one as
+// another host sees it, with other device and inode numbers).
+static int open_file(const char *path, const char *go) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0 || write(fd, "before\n", 7) != 7) return 1;
+    printf("ready\n");
+    fflush(stdout);
+    while (access(go, F_OK)) pause_ms(10);
+    off_t at = lseek(fd, 0, SEEK_CUR);
+    int ok = at == 7 && write(fd, "after\n", 6) == 6;
+    printf(ok ? "PASSED\n" : "FAILED (offset %lld)\n", (long long)at);
+    return !ok;
+}
+
 int main(int argc, char **argv) {
     last_ns = monotonic_ns();
     if (argc == 3 && !strcmp(argv[1], "counter")) return counter(atoi(argv[2]));
+    if (argc == 4 && !strcmp(argv[1], "open-file")) return open_file(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "state")) return state(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "signal")) return signal_frame(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "names")) return names(atoi(argv[2]));
     if (argc == 3 && !strcmp(argv[1], "mapped")) return mapped(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "shm")) return shm(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "sysv")) return sysv(argv[2]);
+    if (argc == 4 && !strcmp(argv[1], "locks")) return locks(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "pipe-capacity")) return pipe_capacity(argv[2], atoi(argv[3]));
     if (argc == 3 && !strcmp(argv[1], "pipe-slots")) return pipe_slots(argv[2]);
     dprintf(2, "usage: snapshot counter N | snapshot state GO_FILE | snapshot signal GO_FILE | snapshot names N |"

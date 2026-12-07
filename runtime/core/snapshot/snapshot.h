@@ -68,6 +68,8 @@ enum {
     SNAPSHOT_SESSION_MEMBER = 16,
     SNAPSHOT_FILE_REFERENCE = 17,
     SNAPSHOT_TMPFS_REFERENCE = 18,
+    // 19 is SNAPSHOT_OBJECT_PIPE, a session object.
+    SNAPSHOT_FILE_LOCK = 20, // the advisory locks an open file description's section before it holds
     // Section 14 is the first record in a session envelope, or the System V
     // namespace inside a process image, which always starts with SNAPSHOT_HEADER.
     SNAPSHOT_SYSV_IPC = 14,
@@ -384,6 +386,7 @@ struct KernelSnapshotRestore {
     // the process (kernel_task_link) as it starts the thread, once the restore is done. Returns
     // 0 or a negative Linux errno.
     int (*thread)(KernelSnapshotRestore *restore, const KernelSnapshotThreadRecord *record, KernelTask **task);
+    // The host's own state for its hooks (`thread`, `host_kinds`); core never reads it.
     void *host;
     // Out: what the snapshot recorded.
     GuestCpuModel cpu;             // the guest's CPU model

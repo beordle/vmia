@@ -34,6 +34,7 @@ typedef struct {
     int immutable; // nothing changes it while the instance runs: mounted through `index`
     // Set when mounted.
     WindowsDirFs fs;
+    KernelHostfs hostfs; // `fs` as the guest sees it (core/fs/hostfs.h)
     KernelIndexFs index;
 } WindowsHostMount;
 
@@ -51,6 +52,7 @@ typedef struct {
     KernelTmpFs empty_root; // the root without a pack; the overlay's upper layer with rootfs_writable
     KernelOverlayFs overlay;
     WindowsDirFs upper; // rootfs_upper's
+    KernelHostfs upper_host; // `upper` as the guest sees it (core/fs/hostfs.h)
     KernelBuiltinMounts vfs;
 } WindowsMounts;
 

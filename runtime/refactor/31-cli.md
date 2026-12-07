@@ -87,7 +87,7 @@ vmia device ...                        音频、摄像头、串口的列举和�
 
 `--same-cpu`（今天的 `ELFRUN_SNAPSHOT_SAME_CPU`）是**拍**快照时的许可，属于 `vmia snapshot`：它允许给一个看见宿主 CPU（`--cpu host`）的实例拍一份只能在同样 CPU 上恢复的快照。恢复时没有什么可选的，快照自己带着它的 CPU。
 
-不带 `--cpu` 启动的实例今天拍不了快照，只在拍的时候才报错。改为：`--name` 隐含一个默认的 CPU 基线（x86-64 上是 `x86-64-v2`），因为起名字就是为了以后能从外面操作它；要宿主自己的 CPU 就显式写 `--cpu host`。
+不带 `--cpu` 启动的实例看到的是宿主完整支持的最好的命名基线（`abi/cpu_model.h` 的 `guest_cpu_default_baseline`，多数机器上是 `x86-64-v3-crypto`），所以任何实例都能拍快照并在别的机器上恢复，与有没有 `--name` 无关。`--cpu host` 给 guest 宿主自己的 CPU，这样的实例只有 `vmia snapshot --same-cpu` 能拍。（本文最初写的是"`--name` 隐含 `x86-64-v2`"；默认基线在 main 上先落地了，更一致，按它来。）
 
 ### guest 的环境变量
 
@@ -135,7 +135,7 @@ worker/         组装一个 guest 进程；不解析命令行
 
 - `cli/` 今天只在 macOS 构建，而且依赖 Cocoa（`display/`）。把它分成与宿主无关的部分（解析、`RunSpec`、镜像目录、实例目录）和 `--gui` 需要的显示部分；后者仍然只在有显示实现的宿主上链接。
 - `worker/*.c` 不再有 `main` 解析参数的部分。每个宿主的 `main` 在 `cli/vmia.c`，它在"我是被启动成 worker 的"这一种情况下（Windows 的 section 句柄、macOS 的 bundle 内可执行文件）直接进入 worker。
-- **宿主不持有命令行的规则。** 每个宿主只陈述一张能力表（`RunHost`，`core/instance/launch.h` 的 `instance_host`）：guest 平台、可移植的 CPU 基线、`--sandbox` 的取值（第一个是默认）、有没有空根、`cache=`、`-p`、`-d`、显示、音频、串口。由它推出的一切在 `core/instance/run_spec.c`，对所有宿主是同一份：`run_spec_check`（哪个设置这个宿主不接受，报错的措辞也只有一处）、`run_spec_cpu`、`run_spec_trace`、`run_spec_sandbox`、`run_spec_empty_root`、`run_spec_remap`、`run_spec_environment`。`cli/main.c` 在调用 `instance_run` 之前做检查并设置调试开关，所以宿主拿到的 `RunSpec` 已经是它能启动的。宿主自己还要报的只有它才知道的事：路径在不在、基线是不是它这个架构的、文件读不读得了。DNS 规则文件"至多 1 MiB、是文本"的规定在 `core/net/dns.h`（`kernel_dns_rules_file_wrong`），读文件是宿主的。
+- **宿主不持有命令行的规则。** 每个宿主只陈述一张能力表（`RunHost`，`core/instance/launch.h` 的 `instance_host`）：guest 平台、`--sandbox` 的取值（第一个是默认）、有没有空根、`cache=`、`-p`、`-d`、显示、音频、串口。由它推出的一切在 `core/instance/run_spec.c`，对所有宿主是同一份：`run_spec_check`（哪个设置这个宿主不接受，报错的措辞也只有一处）、`run_spec_trace`、`run_spec_sandbox`、`run_spec_empty_root`、`run_spec_remap`、`run_spec_environment`。`cli/main.c` 在调用 `instance_run` 之前做检查并设置调试开关，所以宿主拿到的 `RunSpec` 已经是它能启动的。宿主自己还要报的只有它才知道的事：路径在不在、基线是不是它这个架构的、文件读不读得了。DNS 规则文件"至多 1 MiB、是文本"的规定在 `core/net/dns.h`（`kernel_dns_rules_file_wrong`），读文件是宿主的。
 - `cli/runtime_locate.c` 删除：没有第二个程序要找。macOS 上 Rosetta 的 x86-64 worker 是同一个通用二进制的另一个切片（`build_rosetta_macos.sh` 今天已经这样做 launcher）。
 - 构建期内嵌（今天的 `--embed`、单文件 Alpine 的尾部载荷、Windows 的 PE 节）统一由 `vmia compile` 产生，运行时只有一处读它（`core/fs/imagefs.h` 的镜像，加一个"载荷在自身文件里的什么位置"的宿主原语）。
 

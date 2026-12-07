@@ -7,7 +7,7 @@
 # A line "target NAME: SECTION..." names what one program (or one set of tests) builds: build
 # scripts ask for targets (runtime_target_sources), and say how to compile, the manifest what.
 
-target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 shadow-common shadow-x86_64 linux-x86_64 cli cli-main
+target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 shadow-common shadow-x86_64 linux-x86_64 host-linux-leak-check cli cli-main
 target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-x86_64 windows-common windows-x64 cli cli-main
 target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 shadow-common shadow-aarch64 windows-common windows-arm64 cli cli-main
 target darwin-worker: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 shadow-common shadow-aarch64 macos-worker
@@ -15,6 +15,9 @@ target darwin-launcher: core abi host-darwin macos-launcher
 target darwin-cli: macos-cli
 target darwin-rosetta-launcher: macos-rosetta-launcher
 target darwin-x86_64-worker: core abi host-darwin darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-x86_64 macos-x86_64-worker
+# Optional: 32-bit (WoW64) code of that worker run on Unicorn, linked in only with VMIA_X86_COMPAT_UNICORN
+# (build_rosetta_macos.sh).
+target darwin-x86_64-compat: macos-x86_64-compat
 
 # Tests: tests/linux (the instance broker, the system call filter), tests/windows (the Windows host
 # layer), tests/arch (each translator with the CPU model it shows the guest).
@@ -22,6 +25,8 @@ target linux-host-tests: core abi host-linux host-linux-services abi-x86_64
 target win32-host-tests: core abi host-win32 host-win32-services abi-x86_64
 target arch-x86_64-tests: arch-x86_64 abi shadow-common test-support
 target arch-aarch64-tests: arch-aarch64 abi shadow-common test-support
+# tests/leak: the fork probe of the leak checks' own instrument (tests/leak/fork_probe.c).
+target leak-check-probe: host-linux-leak-check
 target arch-aarch64-engine-tests: arch-aarch64 abi shadow-common shadow-aarch64 engine-test-support
 # tests/cli: the command line's syntax with the parts of core/ it fills in, and no host.
 target cli-tests: cli cli-test-support
@@ -36,6 +41,7 @@ core/syscall_fast.c
 core/trace.c
 core/sys_misc.c
 core/task/clock.c
+core/task/timer.c
 core/snapshot/snapshot.c
 core/snapshot/session_format.c
 core/snapshot/snapshot_process_table.c
@@ -51,7 +57,7 @@ core/event/pipe.c
 core/event/shared_pipe.c
 core/event/epoll.c
 core/mm/mm.c
-core/mm/image.c
+core/task/image.c
 core/instance/object.c
 core/ipc/sysvipc.c
 core/task/signal.c
@@ -75,6 +81,7 @@ core/fs/devfs.c
 core/fs/camera.c
 core/fs/sysfs.c
 core/fs/tmpfs.c
+core/fs/hostfs.c
 core/fs/imagefs.c
 core/fs/indexfs.c
 core/fs/fuse/conn.c
@@ -96,6 +103,7 @@ core/fs/dcache.c
 core/fd/sys_file.c
 core/fd/serial.c
 core/task/sys_task.c
+core/task/call_memory.c
 core/task/ptrace.c
 core/task/seccomp.c
 core/task/sys_exec.c
@@ -164,20 +172,24 @@ core/task/seccomp.c
 [host-darwin]
 include host/posix
 host/darwin/host_sync.c
+host/posix/kernel_thread.c
 host/posix/host_memory.c
 host/posix/host_socket.c
 host/posix/poll_wait.c
+host/posix/waiting_call.c
 
 [host-linux]
 include host/posix
 host/linux/host_sync.c
+host/posix/kernel_thread.c
 host/linux/host_wake.c
 host/posix/host_memory.c
 host/posix/host_socket.c
 host/posix/poll_wait.c
+host/posix/waiting_call.c
 host/posix/host_file.c
 host/posix/host_events.c
-host/posix/interval_timer.c
+host/posix/usage.c
 host/posix/dir_fs.c
 host/linux/unnamed.c
 host/posix/ipc.c
@@ -190,7 +202,8 @@ host/win32/host_memory.c
 host/win32/host_socket.c
 
 # A host's services that need no engine, which its tests (tests/linux, tests/windows) build with
-# core/ alone: the instance broker, host processes, files, pipes, threads and signals.
+# core/ alone: the instance broker (and the audio it serves), host processes, files, pipes, threads
+# and signals.
 [host-linux-services]
 host/linux/broker.c
 host/linux/control.c
@@ -207,9 +220,12 @@ host/win32/unnamed.c
 host/win32/host_pipe.c
 host/win32/threads.c
 host/win32/signals.c
+host/win32/usage.c
 host/win32/children.c
 host/win32/wake.c
 host/win32/broker.c
+host/win32/audio.c
+host/win32/audio_devices.c
 host/win32/serial.c
 host/win32/worker_options.c
 host/win32/fork.c
@@ -234,6 +250,9 @@ abi/aarch64/signal_frame.c
 [macos-rosetta-launcher]
 host/darwin/rosetta_launcher.c
 
+[macos-x86_64-compat]
+host/darwin/compat_x86.c
+
 [darwin-guest-services]
 host/darwin/guest_services.c
 
@@ -249,7 +268,7 @@ host/darwin/host_wake.c
 host/darwin/unix_message.c
 host/posix/host_file.c
 host/posix/host_events.c
-host/posix/interval_timer.c
+host/posix/usage.c
 host/posix/dir_fs.c
 host/darwin/unnamed.c
 host/posix/ipc.c
@@ -284,6 +303,7 @@ host/darwin/instance_jobs.c
 host/darwin/tty_mode.c
 host/darwin/serial_broker.c
 host/posix/host_file.c
+host/posix/usage.c
 host/posix/dir_fs.c
 host/darwin/unnamed.c
 
@@ -338,8 +358,6 @@ host/win32/image.c
 host/win32/win_hal.c
 host/win32/fd_events.c
 host/win32/control.c
-host/win32/audio.c
-host/win32/audio_devices.c
 host/win32/snapshot.c
 
 # x86-64 worker on the x86-64 shadow engine (tools/build_windows.sh).
@@ -381,3 +399,8 @@ host/linux/program.c
 host/linux/thread.c
 host/linux/signals.c
 host/linux/shadow_x86_64.c
+
+# The Linux worker's leak check at a process's end, and what a fork child tells it
+# (host/linux/leak_check.h); without LeakSanitizer linked it does nothing.
+[host-linux-leak-check]
+host/linux/leak_check.c

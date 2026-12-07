@@ -37,6 +37,7 @@
 
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <sys/un.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -68,6 +69,7 @@
 #include <sys/statfs.h>
 #include <sys/sysinfo.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -106,11 +108,11 @@ static void check_memory_high(void) {
     void *want = (void *)(uintptr_t)0x6ffff0000000;
     unsigned char *hinted = mmap(want, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     report("mmap-high-hint", hinted == want, "a free hint high in the address space was not taken");
-    if (hinted != MAP_FAILED) {
+    if (hinted == want) { // what follows is of the mapping at the hint: where it was not taken, nothing
         hinted[size - 1] = 7;
         report("mmap-high-hint-write", hinted[size - 1] == 7, "memory at the hint");
-        munmap(hinted, size);
     }
+    if (hinted != MAP_FAILED) munmap(hinted, size);
     void *fixed_at = (void *)(uintptr_t)0x6fffe0000000;
     unsigned char *fixed = mmap(fixed_at, size, PROT_READ | PROT_WRITE,
                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
@@ -1522,6 +1524,41 @@ static void check_concurrent_vfork_exec(void) {
            "a child kept another thread's close-on-exec pipe open");
 }
 
+// A thread forks while another's vfork child runs: the fork's child has neither that thread nor
+// its vfork child, and lets go of what the worker kept for the child (check K: tests/leak/run.sh
+// finds the record and its parent's saved state otherwise). The vfork child waits, sharing the
+// parent's memory, until the fork's child is gone.
+static volatile int vfork_waiting, vfork_release;
+
+static void *vfork_and_wait(void *argument) {
+    (void)argument;
+    pid_t pid = vfork();
+    if (pid == 0) {
+        vfork_waiting = 1;
+        for (int waited = 0; !vfork_release && waited < 500; ++waited) {
+            struct timespec tick = {0, 10 * 1000 * 1000};
+            nanosleep(&tick, NULL);
+        }
+        _exit(vfork_release ? 6 : 1);
+    }
+    return (void *)(intptr_t)exit_status(pid);
+}
+
+static void check_fork_beside_vfork(void) {
+    vfork_waiting = vfork_release = 0;
+    pthread_t thread;
+    int started = !pthread_create(&thread, NULL, vfork_and_wait, NULL);
+    for (int waited = 0; started && !vfork_waiting && waited < 500; ++waited) sleep_ms(10);
+    pid_t pid = started && vfork_waiting ? fork() : -1;
+    if (pid == 0) _exit(vfork_waiting ? 5 : 1);
+    int forked = exit_status(pid);
+    vfork_release = 1;
+    void *vforked = NULL;
+    if (started) pthread_join(thread, &vforked);
+    report("fork-beside-vfork", forked == 5 && (intptr_t)vforked == 6,
+           "a fork while another thread's vfork child runs");
+}
+
 // A thread asleep in epoll_wait on a pipe's write end while another starts children: they must
 // not keep the write end open once the parent closes its own, or the reader sees no EOF. (The
 // vmia worker's sleeping wait held the end's description, which the host fork copied.)
@@ -1635,6 +1672,7 @@ static void check_processes(void) {
     if (!spawned) exit_status(pid);
     report("posix-spawn-missing", spawned == ENOENT, "posix_spawn did not report ENOENT");
     check_concurrent_vfork_exec();
+    check_fork_beside_vfork();
     check_epoll_sleep_fork();
 
     // sigqueue names its sender by the pid the receiver knows it by. (SIGUSR2 is ignored here.)
@@ -2812,6 +2850,364 @@ static int open_read_refused_now(const char *path) {
     return fd == -1 && errno == EWOULDBLOCK;
 }
 
+// A directory of the shared directory (a host directory under the Windows worker), open with
+// O_DIRECTORY and without: a fork child's copies are directories too, which openat and fchdir use.
+static int inherited_plain = -1, inherited_directory = -1;
+static char inherited_path[PATH_MAX];
+
+static int child_uses_directories(void) {
+    char cwd[PATH_MAX];
+    int named = openat(inherited_plain, "x", O_RDONLY), again = openat(inherited_directory, "x", O_RDONLY);
+    int ok = named >= 0 && again >= 0 && fchdir(inherited_plain) == 0 && getcwd(cwd, sizeof(cwd)) &&
+             !strcmp(cwd, inherited_path);
+    return ok ? 0 : 1;
+}
+
+static void check_inherited_directories(void) {
+    const char *shared = getenv("SMOKE_SHARED_DIR");
+    char path[PATH_MAX + 8];
+    snprintf(inherited_path, sizeof(inherited_path), "%s/smoke-dir.XXXXXX", shared && *shared ? shared : "/tmp");
+    if (!mkdtemp(inherited_path)) {
+        report("inherited-directory", 0, "mkdtemp below the shared directory");
+        return;
+    }
+    snprintf(path, sizeof(path), "%s/x", inherited_path);
+    close(open(path, O_WRONLY | O_CREAT, 0600));
+    inherited_plain = open(inherited_path, O_RDONLY);
+    inherited_directory = open(inherited_path, O_RDONLY | O_DIRECTORY);
+    int here = openat(inherited_plain, "x", O_RDONLY);
+    report("directory-without-o-directory", here >= 0, "openat in a directory opened without O_DIRECTORY");
+    report("inherited-directory", inherited_plain >= 0 && inherited_directory >= 0 && in_child_does(child_uses_directories),
+           "a fork child's openat in and fchdir to its parent's directories");
+    if (here >= 0) close(here);
+    close(inherited_plain);
+    close(inherited_directory);
+    unlink(path);
+    rmdir(inherited_path);
+}
+
+// close_range(2): a range of descriptors marked close-on-exec, then closed, as Linux does; its bad
+// flags and an empty range are EINVAL. And dup3's errors in Linux's order: its flags, then the same
+// descriptor twice, before the descriptors are looked at.
+static void check_close_range(void) {
+#ifndef CLOSE_RANGE_CLOEXEC
+#define CLOSE_RANGE_CLOEXEC (1u << 2)
+#endif
+    int first = dup(1), second = dup(1), third = dup(1);
+    int lowest = first < second ? first : second, highest = third;
+    int marked = syscall(436, lowest, highest, CLOSE_RANGE_CLOEXEC) == 0 &&
+                 (fcntl(first, F_GETFD) & FD_CLOEXEC) && (fcntl(third, F_GETFD) & FD_CLOEXEC) &&
+                 !(fcntl(1, F_GETFD) & FD_CLOEXEC);
+    report("close-range-cloexec", marked, "CLOSE_RANGE_CLOEXEC marks the range alone");
+    errno = 0;
+    int bad = syscall(436, lowest, highest, 1u << 5) == -1 && errno == EINVAL;
+    errno = 0;
+    bad = bad && syscall(436, highest, lowest, 0) == -1 && errno == EINVAL;
+    report("close-range-einval", bad, "unknown flags, and first above last");
+    int closed = syscall(436, lowest, ~0u, 0) == 0 && fcntl(first, F_GETFD) == -1 && errno == EBADF &&
+                 fcntl(third, F_GETFD) == -1 && fcntl(1, F_GETFD) >= 0;
+    report("close-range", closed, "the range closed, up to ~0U, and nothing below it");
+    errno = 0;
+    int order = syscall(SYS_dup3, 1, 1, 0) == -1 && errno == EINVAL;
+    errno = 0;
+    order = order && syscall(SYS_dup3, 999, 999, 0) == -1 && errno == EINVAL;
+    errno = 0;
+    order = order && syscall(SYS_dup3, 999, 998, -1) == -1 && errno == EINVAL;
+    report("dup3-einval", order, "dup3 of a descriptor onto itself, and bad flags, before EBADF");
+}
+
+// alarm(2), the system call (musl's alarm is setitimer): the seconds the old alarm had left,
+// rounded; 0 cancels it; and SIGALRM when it rings.
+static void check_alarm(void) {
+    errno = 0;
+    long none = syscall(37, 10), left = syscall(37, 0);
+    report("alarm", none == 0 && (left == 10 || left == 9), "alarm returns the seconds left, and 0 cancels");
+    sigset_t alarm_set, mask;
+    sigemptyset(&alarm_set);
+    sigaddset(&alarm_set, SIGALRM);
+    sigprocmask(SIG_BLOCK, &alarm_set, &mask);
+    struct timespec patience = {3, 0};
+    int rang = syscall(37, 1) == 0 && sigtimedwait(&alarm_set, NULL, &patience) == SIGALRM;
+    sigprocmask(SIG_SETMASK, &mask, NULL);
+    report("alarm-rings", rang, "SIGALRM a second later");
+}
+
+// ---- Timers (refactor/31-timers.md) ------------------------------------------------------------
+//
+// ITIMER_REAL and the POSIX timers, through the system calls themselves (the C libraries' timer_t
+// differ): their signals and siginfo, overruns, SIGEV_NONE, SIGEV_THREAD_ID, absolute times, and
+// what fork and execve do to them.
+
+typedef struct {
+    uint64_t value;
+    int32_t signo, notify, tid;
+    int32_t pad[11];
+} KernelSigevent;
+
+static long timer_make(clockid_t clock, int notify, int signo, uint64_t value, int32_t tid) {
+    KernelSigevent event = {.value = value, .signo = signo, .notify = notify, .tid = tid};
+    int32_t id = -1;
+    return syscall(SYS_timer_create, clock, &event, &id) ? -1 : id;
+}
+
+static int timer_arm(long id, int flags, long value_ns, long interval_ns) {
+    struct itimerspec spec = {.it_interval = {interval_ns / 1000000000, interval_ns % 1000000000},
+                              .it_value = {value_ns / 1000000000, value_ns % 1000000000}};
+    return (int)syscall(SYS_timer_settime, id, flags, &spec, NULL);
+}
+
+// The signal `signo` within `seconds`, with its siginfo; it is blocked meanwhile.
+static int wait_signal_info(int signo, int seconds, siginfo_t *info) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, signo);
+    struct timespec patience = {seconds, 0};
+    return sigtimedwait(&set, info, &patience) == signo;
+}
+
+static long monotonic_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+// In the program execve started: ITIMER_REAL is still running, the POSIX timers are gone.
+static int run_itimer_exec(void) {
+    struct itimerval current;
+    struct itimerspec spec;
+    errno = 0;
+    int gone = syscall(SYS_timer_gettime, 0, &spec) == -1 && errno == EINVAL;
+    return getitimer(ITIMER_REAL, &current) == 0 && current.it_value.tv_sec >= 20 && gone ? 0 : 1;
+}
+
+// FIFOs and sockets a user other than root makes in a directory of the host (refactor/29-host-files.md
+// 2.4): theirs, with their type in stat and in getdents, a FIFO that carries data and a socket that
+// takes a connection; open of a socket is ENXIO. The child's exit status has a bit per check.
+enum {
+    SPECIAL_FIFO_OWNER = 1, SPECIAL_SOCKET_OWNER = 2, SPECIAL_CHMOD = 4, SPECIAL_FIFO_DATA = 8,
+    SPECIAL_SOCKET_CONNECT = 16, SPECIAL_SOCKET_OPEN = 32, SPECIAL_DIRENT_TYPES = 64,
+};
+
+static int special_files_child(const char *base) {
+    if (geteuid() == 0 && (setgid(1000) || setuid(1000))) return 127;
+    char fifo[96], sock[96];
+    snprintf(fifo, sizeof(fifo), "%s/f", base);
+    snprintf(sock, sizeof(sock), "%s/s", base);
+    int failed = 0;
+    struct stat status;
+    if (mkfifo(fifo, 0640) || stat(fifo, &status) || !S_ISFIFO(status.st_mode) || status.st_uid != getuid())
+        failed |= SPECIAL_FIFO_OWNER;
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    snprintf(address.sun_path, sizeof(address.sun_path), "%s", sock);
+    if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) || listen(listener, 1) ||
+        stat(sock, &status) || !S_ISSOCK(status.st_mode) || status.st_uid != getuid())
+        failed |= SPECIAL_SOCKET_OWNER;
+    struct stat fifo_after, sock_after;
+    if (chmod(fifo, 0600) || chmod(sock, 0700) || stat(fifo, &fifo_after) || stat(sock, &sock_after) ||
+        (fifo_after.st_mode & 07777) != 0600 || (sock_after.st_mode & 07777) != 0700 || !S_ISFIFO(fifo_after.st_mode))
+        failed |= SPECIAL_CHMOD;
+    int reader = open(fifo, O_RDONLY | O_NONBLOCK), writer = open(fifo, O_WRONLY);
+    char byte = 0;
+    if (reader < 0 || writer < 0 || write(writer, "x", 1) != 1 || read(reader, &byte, 1) != 1 || byte != 'x')
+        failed |= SPECIAL_FIFO_DATA;
+    if (reader >= 0) close(reader);
+    if (writer >= 0) close(writer);
+    int client = socket(AF_UNIX, SOCK_STREAM, 0), served = -1;
+    if (client < 0 || connect(client, (struct sockaddr *)&address, sizeof(address)) ||
+        (served = accept(listener, NULL, NULL)) < 0 || write(client, "y", 1) != 1 || read(served, &byte, 1) != 1 ||
+        byte != 'y')
+        failed |= SPECIAL_SOCKET_CONNECT;
+    errno = 0;
+    int opened = open(sock, O_RDONLY);
+    if (opened >= 0 || errno != ENXIO) failed |= SPECIAL_SOCKET_OPEN;
+    if (opened >= 0) close(opened);
+    int types = 0;
+    DIR *listing = opendir(base);
+    for (struct dirent *entry; listing && (entry = readdir(listing));) {
+        if (!strcmp(entry->d_name, "f") && entry->d_type == DT_FIFO) types |= 1;
+        if (!strcmp(entry->d_name, "s") && entry->d_type == DT_SOCK) types |= 2;
+    }
+    if (listing) closedir(listing);
+    if (types != 3) failed |= SPECIAL_DIRENT_TYPES;
+    unlink(fifo);
+    unlink(sock);
+    return failed;
+}
+
+// Two processes of one user making the same 0700 directory, as postgres's backends make
+// base/pgsql_tmp: the one that gets EEXIST goes on into it at once. A file is its maker's from the
+// moment it has a name (Linux's inode_init_owner), so neither is ever refused. Each child makes its
+// own directory below the shared one, `rounds` times; the exit status counts its refusals.
+static int owner_race_child(const char *base, int rounds) {
+    if (geteuid() == 0 && (setgid(1000) || setuid(1000))) return 255;
+    int refused = 0;
+    char shared[128], mine[160];
+    for (int round = 0; round < rounds; ++round) {
+        snprintf(shared, sizeof(shared), "%s/r%d", base, round);
+        if (mkdir(shared, 0700) && errno != EEXIST) ++refused;
+        snprintf(mine, sizeof(mine), "%s/p%d", shared, (int)getpid());
+        if (mkdir(mine, 0700)) ++refused;
+    }
+    return refused > 254 ? 254 : refused;
+}
+
+static void check_create_owner_race(void) {
+    char base[] = "/tmp/smoke-owner-race.XXXXXX";
+    if (!mkdtemp(base) || chmod(base, 0777)) {
+        report("create-owner-race", 0, "mkdtemp below /tmp");
+        return;
+    }
+    enum { CHILDREN = 4, ROUNDS = 300 };
+    pid_t children[CHILDREN];
+    for (int i = 0; i < CHILDREN; ++i)
+        if ((children[i] = fork()) == 0) _exit(owner_race_child(base, ROUNDS));
+    int refused = 0, ran = 1;
+    for (int i = 0; i < CHILDREN; ++i) {
+        int status = 0;
+        if (children[i] < 0 || waitpid(children[i], &status, 0) != children[i] || !WIFEXITED(status) ||
+            WEXITSTATUS(status) == 255)
+            ran = 0;
+        else
+            refused += WEXITSTATUS(status);
+    }
+    char detail[96];
+    snprintf(detail, sizeof(detail), "%d refusals in a directory another process of the user just made", refused);
+    report("create-owner-race", ran && !refused, detail);
+    char command[160];
+    snprintf(command, sizeof(command), "rm -rf %s", base);
+    if (system(command)) {}
+}
+
+static void check_special_files(void) {
+    char base[] = "/tmp/smoke-special.XXXXXX";
+    if (!mkdtemp(base) || chmod(base, 0777)) {
+        report("special-directory", 0, "mkdtemp below /tmp");
+        return;
+    }
+    pid_t child = fork();
+    if (child == 0) _exit(special_files_child(base));
+    int status = 0;
+    int ran = child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) != 127;
+    int failed = ran ? WEXITSTATUS(status) : 0x7f;
+    report("special-fifo-owner", !(failed & SPECIAL_FIFO_OWNER), "mkfifo by another user: its FIFO, theirs");
+    report("special-socket-owner", !(failed & SPECIAL_SOCKET_OWNER), "bind by another user: its socket, theirs");
+    report("special-chmod", !(failed & SPECIAL_CHMOD), "the owner changes their modes");
+    report("special-fifo-data", !(failed & SPECIAL_FIFO_DATA), "a byte through the FIFO");
+    report("special-socket-connect", !(failed & SPECIAL_SOCKET_CONNECT), "a connection to the socket");
+    report("special-socket-open", !(failed & SPECIAL_SOCKET_OPEN), "open of a socket is ENXIO");
+    report("special-dirent-types", !(failed & SPECIAL_DIRENT_TYPES), "getdents says FIFO and socket");
+    rmdir(base);
+}
+
+static void check_timers(void) {
+    sigset_t blocked, mask;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGALRM);
+    sigaddset(&blocked, SIGRTMIN);
+    sigaddset(&blocked, SIGRTMIN + 1);
+    sigprocmask(SIG_BLOCK, &blocked, &mask);
+    siginfo_t info;
+
+    // ITIMER_REAL: periodic, SIGALRM from the kernel each period; what is left, to the microsecond.
+    struct itimerval every = {.it_interval = {0, 20000}, .it_value = {0, 20000}}, current;
+    long started = monotonic_ms();
+    int periodic = setitimer(ITIMER_REAL, &every, NULL) == 0 && wait_signal_info(SIGALRM, 2, &info) &&
+                   info.si_code == SI_KERNEL && wait_signal_info(SIGALRM, 2, &info);
+    long took = monotonic_ms() - started;
+    report("itimer-real-periodic", periodic && took >= 30 && took < 1000, "two SIGALRMs, 20 ms apart");
+    int left = getitimer(ITIMER_REAL, &current) == 0 && current.it_interval.tv_usec == 20000 &&
+               current.it_value.tv_sec == 0 && current.it_value.tv_usec > 0 && current.it_value.tv_usec <= 20000;
+    struct itimerval stop = {0};
+    left = left && setitimer(ITIMER_REAL, &stop, &current) == 0 && current.it_interval.tv_usec == 20000 &&
+           getitimer(ITIMER_REAL, &current) == 0 && !current.it_value.tv_sec && !current.it_value.tv_usec;
+    report("itimer-real-get", left, "getitimer of a running and a stopped ITIMER_REAL");
+    errno = 0;
+    struct itimerval bad = {.it_value = {0, 1000000}};
+    report("itimer-einval", setitimer(ITIMER_REAL, &bad, NULL) == -1 && errno == EINVAL, "a microsecond count of a second");
+    while (wait_signal_info(SIGALRM, 0, &info)) {} // one the stop raced with
+
+    // A POSIX timer: its signal says SI_TIMER, its id and value.
+    long id = timer_make(CLOCK_MONOTONIC, SIGEV_SIGNAL, SIGRTMIN, 0x1234, 0);
+    int fired = id >= 0 && timer_arm(id, 0, 10000000, 0) == 0 && wait_signal_info(SIGRTMIN, 2, &info) &&
+                info.si_code == SI_TIMER && info.si_value.sival_int == 0x1234 && info.si_timerid == id &&
+                info.si_overrun == 0;
+    report("posix-timer-signal", fired, "SI_TIMER, si_timerid and si_value");
+    struct itimerspec spec;
+    report("posix-timer-oneshot", syscall(SYS_timer_gettime, id, &spec) == 0 && !spec.it_value.tv_sec &&
+                                      !spec.it_value.tv_nsec, "a one-shot timer that fired is stopped");
+
+    // Overruns: a 1 ms timer whose signal waits 60 ms is posted once, and counts what it missed.
+    int overrun = timer_arm(id, 0, 1000000, 1000000) == 0;
+    usleep(60000);
+    overrun = overrun && wait_signal_info(SIGRTMIN, 2, &info) && info.si_overrun > 10 &&
+              syscall(SYS_timer_getoverrun, id) == info.si_overrun;
+    timer_arm(id, 0, 0, 0);
+    sigset_t pending;
+    sigpending(&pending);
+    report("posix-timer-overrun", overrun && !sigismember(&pending, SIGRTMIN), "one signal, si_overrun the rest");
+
+    // timer_delete: no more expiries; the id is no timer then.
+    timer_arm(id, 0, 5000000, 0);
+    errno = 0;
+    int deleted = syscall(SYS_timer_delete, id) == 0 && !wait_signal_info(SIGRTMIN, 0, &info);
+    usleep(20000);
+    deleted = deleted && !wait_signal_info(SIGRTMIN, 0, &info) && syscall(SYS_timer_delete, id) == -1 && errno == EINVAL;
+    report("posix-timer-delete", deleted, "a deleted timer fires no more, and is EINVAL");
+
+    // SIGEV_NONE: no signal, the time left counts down.
+    long quiet = timer_make(CLOCK_MONOTONIC, SIGEV_NONE, 0, 0, 0);
+    int none = quiet >= 0 && timer_arm(quiet, 0, 500000000, 0) == 0 &&
+               syscall(SYS_timer_gettime, quiet, &spec) == 0 && spec.it_value.tv_sec == 0 && spec.it_value.tv_nsec > 0;
+    syscall(SYS_timer_delete, quiet);
+    report("posix-timer-none", none, "SIGEV_NONE counts down");
+
+    // Absolute on CLOCK_REALTIME, to this thread (SIGEV_THREAD_ID).
+    long mine = timer_make(CLOCK_REALTIME, SIGEV_THREAD_ID, SIGRTMIN + 1, 7, (int32_t)syscall(SYS_gettid));
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    long when = (now.tv_sec * 1000000000L + now.tv_nsec) + 20000000;
+    int threaded = mine >= 0 && timer_arm(mine, TIMER_ABSTIME, when, 0) == 0 && wait_signal_info(SIGRTMIN + 1, 2, &info) &&
+                   info.si_value.sival_int == 7;
+    syscall(SYS_timer_delete, mine);
+    report("posix-timer-thread-absolute", threaded, "TIMER_ABSTIME on CLOCK_REALTIME, SIGEV_THREAD_ID");
+    errno = 0;
+    report("posix-timer-bad-thread", timer_make(CLOCK_MONOTONIC, SIGEV_THREAD_ID, SIGRTMIN, 0, 999999) == -1 && errno == EINVAL,
+           "SIGEV_THREAD_ID of no thread of the process");
+    errno = 0;
+    report("posix-timer-bad-clock", timer_make(CLOCK_MONOTONIC_RAW, SIGEV_SIGNAL, SIGRTMIN, 0, 0) == -1 && errno == EOPNOTSUPP,
+           "CLOCK_MONOTONIC_RAW has no timers");
+
+    // fork: the child has no timers; execve keeps ITIMER_REAL and ends the POSIX timers.
+    long kept = timer_make(CLOCK_MONOTONIC, SIGEV_SIGNAL, SIGRTMIN, 0, 0);
+    struct itimerval long_one = {.it_value = {30, 0}};
+    setitimer(ITIMER_REAL, &long_one, NULL);
+    timer_arm(kept, 0, 30000000000L, 0);
+    pid_t pid = fork();
+    if (pid == 0) {
+        struct itimerval seen;
+        struct itimerspec gone;
+        errno = 0;
+        int empty = getitimer(ITIMER_REAL, &seen) == 0 && !seen.it_value.tv_sec && !seen.it_value.tv_usec &&
+                    syscall(SYS_timer_gettime, kept, &gone) == -1 && errno == EINVAL;
+        _exit(empty ? 0 : 1);
+    }
+    report("timers-fork", exit_status(pid) == 0, "a fork child has none of its parent's timers");
+    char *again[] = {"smoke", "itimer-exec", NULL};
+    pid = fork();
+    if (pid == 0) {
+        setitimer(ITIMER_REAL, &long_one, NULL);
+        timer_make(CLOCK_MONOTONIC, SIGEV_SIGNAL, SIGRTMIN, 0, 0);
+        execve("/proc/self/exe", again, environ);
+        _exit(2);
+    }
+    report("timers-exec", exit_status(pid) == 0, "execve keeps ITIMER_REAL, ends the POSIX timers");
+    setitimer(ITIMER_REAL, &stop, NULL);
+    syscall(SYS_timer_delete, kept);
+    while (wait_signal_info(SIGRTMIN, 0, &info)) {}
+    sigprocmask(SIG_SETMASK, &mask, NULL);
+}
+
 // F_SETLEASE and F_GETLEASE (core/instance/lease.h): which opens a lease allows, and how another process's
 // open breaks it: the holder gets SIGIO, or the F_SETSIG signal with si_code POLL_MSG and the
 // descriptor, and the opener waits until the holder lets go (or fails at once with O_NONBLOCK).
@@ -3898,6 +4294,25 @@ static void check_core_dumps(void) {
 // smoke stdio: fstat of the three standard streams, whatever the worker was given (a host file,
 // a pipe, a terminal), as Python's start checks them. Prints "stdio ok" or what failed, to stderr
 // too when stdout cannot be looked at.
+// A program built at a fixed address (ET_EXEC) changes its own image as a C library's start does
+// (RELRO: a page of its data made read-only after relocation) and grows its heap with brk, which
+// starts past its image. Prints PASSED. Built position-dependent, its image is where the program
+// says, as Linux puts it on every host, so that a snapshot of it restores on any of them.
+static char fixed_image_page[2 * 4096] __attribute__((aligned(4096))) = {1};
+
+static int run_fixed_image(void) {
+    uintptr_t page = (uintptr_t)fixed_image_page;
+    int ok = mprotect((void *)page, 4096, PROT_READ) == 0 && fixed_image_page[0] == 1 &&
+             mprotect((void *)page, 4096, PROT_READ | PROT_WRITE) == 0;
+    if (ok) fixed_image_page[0] = 2;
+    // brk itself: musl's sbrk only answers where the break is.
+    uintptr_t start = (uintptr_t)syscall(SYS_brk, 0), end = start + (1 << 20);
+    ok = ok && (uintptr_t)syscall(SYS_brk, end) == end;
+    if (ok) ((char *)end)[-1] = 1;
+    printf(ok ? "PASSED\n" : "FAILED (errno %d)\n", errno);
+    return !ok;
+}
+
 static int run_stdio(void) {
     char message[256] = "";
     size_t used = 0;
@@ -4064,6 +4479,7 @@ static int run_vector_calls(void) {
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "exit")) return atoi(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "stdio")) return run_stdio();
+    if (argc == 2 && !strcmp(argv[1], "fixed-image")) return run_fixed_image();
     if (argc == 3 && !strcmp(argv[1], "sigchld")) return run_sigchld_race(atoi(argv[2]));
     if (argc == 2 && !strcmp(argv[1], "isa")) return run_isa_instructions();
     if (argc == 2 && !strcmp(argv[1], "xstate")) return run_xstate();
@@ -4071,6 +4487,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "insn")) return run_policed_instructions();
     if (argc == 3 && !strcmp(argv[1], "child")) return run_child(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "pause")) return pause();
+    if (argc == 2 && !strcmp(argv[1], "itimer-exec")) return run_itimer_exec();
     if (argc == 3 && !strcmp(argv[1], "overlay-lower")) return make_overlay_lower(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "overlay")) {
         check_overlay();
@@ -4121,6 +4538,12 @@ int main(int argc, char **argv) {
     check_events();
     check_locks();
     check_leases();
+    check_inherited_directories();
+    check_close_range();
+    check_alarm();
+    check_timers();
+    check_special_files();
+    check_create_owner_race();
     check_shared_mappings();
     check_signals();
     check_sigchld_wnohang();

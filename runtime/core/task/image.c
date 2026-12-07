@@ -1,4 +1,4 @@
-#include "core/mm/image.h"
+#include "core/task/image.h"
 #include "core/errno_map.h"
 #include "core/fd/sys_file.h"
 #include "core/host_memory.h"
@@ -277,21 +277,15 @@ static int name_direct(Instance *instance, const KernelImageKey *key, int persis
     return -LINUX_EEXIST;
 }
 
-// Where segment `i` of `plan` lies, from the start of its first file page, as Linux maps it: its
-// address (*address, in the file's addresses), its file offset (*offset), its file bytes (*bytes, 0
-// for none) and its memory (*end_memory, its address's end).
-static void segment_of(const ElfImage *plan, size_t i, uint64_t page, uint64_t *address, uint64_t *offset,
-                       uint64_t *bytes, uint64_t *end_memory) {
-    uint64_t mask = page - 1;
-    *address = plan->regions[i].start.value;
-    *offset = plan->file_segments[i].offset;
-    *bytes = plan->file_segments[i].size;
-    *end_memory = *address + plan->regions[i].size;
-    uint64_t lead = *address & mask;
-    if (*bytes && (*offset & mask) == lead) {
-        *address -= lead;
-        *offset -= lead;
-        *bytes += lead;
+void kernel_image_segment(const ElfImage *plan, size_t i, uint64_t page, KernelImageSegment *segment) {
+    uint64_t mask = page - 1, address = plan->regions[i].start.value;
+    *segment = (KernelImageSegment){.address = address, .offset = plan->file_segments[i].offset,
+                                    .bytes = plan->file_segments[i].size, .end = address + plan->regions[i].size};
+    uint64_t lead = address & mask;
+    if (segment->bytes && (segment->offset & mask) == lead) {
+        segment->address -= lead;
+        segment->offset -= lead;
+        segment->bytes += lead;
     }
 }
 
@@ -303,16 +297,17 @@ static int map_segments(const MmSpace *space, const ElfImage *plan, const MmSour
     uint64_t page = memory->page_size, mask = page - 1;
     int error = 0;
     for (size_t i = 0; i < plan->region_count && !error; ++i) {
-        uint64_t address, offset, bytes, end_memory;
-        segment_of(plan, i, page, &address, &offset, &bytes, &end_memory);
-        if (!bytes) continue;
-        uint64_t start = base + (address - low), size = (bytes + mask) & ~mask;
-        error = space->host->map(space, start, size, mm_host_access(permissions), MM_REPLACE, source, at + offset);
+        KernelImageSegment segment;
+        kernel_image_segment(plan, i, page, &segment);
+        if (!segment.bytes) continue;
+        uint64_t start = base + (segment.address - low), size = (segment.bytes + mask) & ~mask;
+        error = space->host->map(space, start, size, mm_host_access(permissions), MM_REPLACE, source,
+                                 at + segment.offset);
         // The process holds the object once; every region of the image names it.
         if (!error) error = kernel_object_valid(object) ? mm_record_map_object(memory, start, size, permissions, object, start - base)
                                                         : mm_record_map(memory, start, size, permissions);
-        uint64_t end = address + bytes;
-        if (!error && end_memory > end && (end & mask))
+        uint64_t end = segment.address + segment.bytes;
+        if (!error && segment.end > end && (end & mask))
             memset(guest_memory_data(memory, base + (end - low)), 0, (size_t)(page - (end & mask)));
     }
     return error;
@@ -333,9 +328,10 @@ static int map_view(const MmSpace *space, const KernelImageFile *file, const Elf
     uint64_t view = 0, length = file->bytes->size;
     // The view maps the file's byte f at base + f (the image's first page is the file's first).
     for (size_t i = 0; i < plan->region_count; ++i) {
-        uint64_t address, offset, bytes, end_memory;
-        segment_of(plan, i, page, &address, &offset, &bytes, &end_memory);
-        if (bytes && address - low == offset) view = (offset + bytes + granule - 1) / granule * granule;
+        KernelImageSegment segment;
+        kernel_image_segment(plan, i, page, &segment);
+        if (segment.bytes && segment.address - low == segment.offset)
+            view = (segment.offset + segment.bytes + granule - 1) / granule * granule;
     }
     if (view > span) view = span;
     if (!view || at % granule || base % granule || at + view > source->length) return -LINUX_ENOTSUP;
@@ -344,17 +340,18 @@ static int map_view(const MmSpace *space, const KernelImageFile *file, const Elf
                                                     : mm_record_map(memory, base, view, permissions);
     unsigned char *image = guest_memory_data(memory, base);
     for (size_t i = 0; i < plan->region_count && !error; ++i) {
-        uint64_t address, offset, bytes, end_memory;
-        segment_of(plan, i, page, &address, &offset, &bytes, &end_memory);
+        KernelImageSegment segment;
+        kernel_image_segment(plan, i, page, &segment);
+        uint64_t offset = segment.offset, bytes = segment.bytes;
         if (!bytes) continue;
-        uint64_t start = address - low, own = offset < length ? length - offset : 0;
+        uint64_t start = segment.address - low, own = offset < length ? length - offset : 0;
         if (own > bytes) own = bytes;
         int in_place = start == offset;
         if (!in_place) memcpy(image + start, file->bytes->data + offset, (size_t)own);
         // What the image holds past the segment's bytes, on their last page and through the bss: zero,
         // where the view shows other bytes there (the next file's in a pack, or a segment copied out
         // of place). A segment in place keeps the rest of its last page as Linux maps it: the file's.
-        uint64_t end = start + own, page_end = (start + bytes + mask) & ~mask, zero_to = end_memory - low;
+        uint64_t end = start + own, page_end = (start + bytes + mask) & ~mask, zero_to = segment.end - low;
         // With a bss, or out of place, or past the file's end: through the last page at least, as
         // Linux's loader zeroes it (padzero) and as map_segments does.
         if (!in_place || own < bytes || zero_to > start + bytes) zero_to = zero_to > page_end ? zero_to : page_end;
@@ -364,20 +361,16 @@ static int map_view(const MmSpace *space, const KernelImageFile *file, const Elf
     return error;
 }
 
-// The image of `plan` mapped from its file's own pages from `base` (its first page, `low` in the
-// file's addresses), over the memory the caller placed: 0, or a negative Linux errno, with the range
-// as the caller made it again (zeroed, read and write) when the error is -LINUX_ENOTSUP, the
-// direct way not taken.
-static int fill_direct(const MmSpace *space, Instance *instance, const KernelImageFile *file, const ElfImage *plan,
-                       uint64_t base, uint64_t low, uint64_t span, unsigned permissions) {
-    GuestMemory *memory = space->memory;
-    uint64_t page = memory->page_size, mask = page - 1, granule = space->host->file_granule;
+int kernel_image_direct(GuestMemory *memory, Instance *instance, const KernelImageFile *file, const ElfImage *plan,
+                        uint64_t granule, KernelImageDirect *direct) {
+    uint64_t page = memory->page_size, mask = page - 1, low, high;
     const GuestFdResource *resource = file->file ? guest_file_resource(file->file) : NULL;
     const GuestFdResource *host = resource ? guest_resource_host_file(resource) : NULL;
-    int64_t handle;
-    uint64_t at, size;
-    if (!granule || !host || !host->ops->backing || host->ops->backing(host->metadata, &handle, &at, &size) ||
-        at % (granule < page ? page : granule))
+    KernelImageDirect found = {0};
+    *direct = (KernelImageDirect){.host_file = -1};
+    if (!granule || !host || !host->ops->backing || kernel_image_span(plan, page, &low, &high) ||
+        host->ops->backing(host->metadata, &found.host_file, &found.at, &found.size) ||
+        found.at % (granule < page ? page : granule))
         return -LINUX_ENOTSUP;
     // Each segment's bytes start where its address does on a page, as every linker lays them out.
     for (size_t i = 0; i < plan->region_count; ++i)
@@ -386,21 +379,35 @@ static int fill_direct(const MmSpace *space, Instance *instance, const KernelIma
     // The file must be what was planned; and named in the instance when its identity stays its bytes'.
     KernelStat status;
     if (kernel_file_stat(file->file, &status) || !same_file(&status, &file->bytes->status)) return -LINUX_ENOTSUP;
-    KernelObjectId object = {0};
-    KernelImageKey key = key_of(&status, page, span);
+    KernelImageKey key = key_of(&status, page, high - low);
     // The stat names the file in every instance when it is the host file's own (KernelFileOps.host_identity).
     int persistent = host->ops->host_identity && host == resource;
     if (!(instance && instance->images && instance->objects && memory->objects == instance->objects &&
           kernel_file_settled(&status, file->bytes->read_ns, granularity(file->file)) &&
-          !name_direct(instance, &key, persistent, &object)))
-        object = (KernelObjectId){0};
-    MmSource source = {.host_file = handle, .length = size, .writable = 1};
-    int error = page % granule ? map_view(space, file, plan, &source, at, base, low, span, permissions, object)
-                               : map_segments(space, plan, &source, at, base, low, permissions, object);
+          !name_direct(instance, &key, persistent, &found.object)))
+        found.object = (KernelObjectId){0};
+    *direct = found;
+    return 0;
+}
+
+// The image of `plan` mapped from its file's own pages from `base` (its first page, `low` in the
+// file's addresses), over the memory the caller placed: 0, or a negative Linux errno, with the range
+// as the caller made it again (zeroed, read and write) when the error is -LINUX_ENOTSUP, the
+// direct way not taken.
+static int fill_direct(const MmSpace *space, Instance *instance, const KernelImageFile *file, const ElfImage *plan,
+                       uint64_t base, uint64_t low, uint64_t span, unsigned permissions) {
+    GuestMemory *memory = space->memory;
+    uint64_t page = memory->page_size, granule = space->host->file_granule;
+    KernelImageDirect direct;
+    if (kernel_image_direct(memory, instance, file, plan, granule, &direct)) return -LINUX_ENOTSUP;
+    MmSource source = {.host_file = direct.host_file, .length = direct.size, .writable = 1};
+    int error = page % granule ? map_view(space, file, plan, &source, direct.at, base, low, span, permissions,
+                                          direct.object)
+                               : map_segments(space, plan, &source, direct.at, base, low, permissions, direct.object);
     // On an error, back to the memory the caller placed, for the copy.
     int placed = error && !space->host->map(space, base, span, mm_host_access(permissions), MM_REPLACE, NULL, 0) &&
                  !mm_record_map(memory, base, span, permissions);
-    if (error && kernel_object_valid(object)) kernel_objects_unlisted(memory, object); // no region names it now
+    if (error && kernel_object_valid(direct.object)) kernel_objects_unlisted(memory, direct.object); // no region names it now
     return !error ? 0 : placed ? -LINUX_ENOTSUP : error;
 }
 

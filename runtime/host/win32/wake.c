@@ -51,35 +51,23 @@ static void event_wake(void *context, int64_t host, _Atomic uint32_t *word) {
     ReleaseSRWLockExclusive(&lock);
 }
 
-typedef struct {
-    void (*run)(void *);
-    void *argument;
-} Start;
-
 static DWORD WINAPI thread_main(void *argument) {
-    Start start = *(Start *)argument;
-    free(argument);
-    start.run(start.argument);
+    const KernelWakeThread *start = argument;
+    start->run(start->argument);
     return 0;
 }
 
 // The event exists before the relay's doorbell can be rung: kernel_wake_arm starts the relay
 // before it sets its first bit.
-static int start_thread(void *context, void (*run)(void *), void *argument) {
+static int start_thread(void *context, const KernelWakeThread *start) {
     (void)context;
     if (!own) {
         wchar_t name[WINDOWS_OBJECT_NAME_CHARS];
         event_name(GetCurrentProcessId(), name);
         if (!(own = CreateEventW(NULL, FALSE, FALSE, name))) return -12;
     }
-    Start *start = malloc(sizeof(*start));
-    if (!start) return -12;
-    *start = (Start){run, argument};
-    HANDLE thread = CreateThread(NULL, 64 * 1024, thread_main, start, 0, NULL);
-    if (!thread) {
-        free(start);
-        return -11;
-    }
+    HANDLE thread = CreateThread(NULL, 64 * 1024, thread_main, (void *)start, 0, NULL);
+    if (!thread) return -11;
     CloseHandle(thread);
     return 0;
 }

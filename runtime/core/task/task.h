@@ -111,6 +111,8 @@ typedef struct KernelProcess {
     // The locks its system calls take (core/event/kernel_lock.h). Zeroed, they are in
     // KERNEL_LOCKS_HOST mode: the worker locks for itself.
     KernelLocks locks;
+    // Its timers (core/task/timer.h): ITIMER_REAL and the POSIX timers, from their first use.
+    struct KernelTimers *timers;
 } KernelProcess;
 
 typedef struct KernelTask {
@@ -128,8 +130,10 @@ typedef struct KernelTask {
     int syscall_no_restart; // an interrupted operation with a finite socket timeout
     // Signals (core/task/sys_signal.h): the ones this thread blocks, the ones sent to it, and its
     // alternate stack. A call that runs with a temporary mask (sigsuspend, ppoll) keeps the
-    // thread's own in saved_mask until the signals it let in are delivered.
-    uint64_t signal_mask;
+    // thread's own in saved_mask until the signals it let in are delivered. Other threads read the
+    // mask (a disposition's route, a process-wide signal looking for a thread to take it), so it is
+    // atomic, sequentially consistent with KernelProcess.ignored (core/task/sys_signal.c, route).
+    _Atomic uint64_t signal_mask;
     KernelSignalQueue pending;
     LinuxStackT altstack;
     uint64_t saved_mask;
@@ -178,6 +182,17 @@ typedef struct KernelTask {
     KernelPerfTask perf;
     _Atomic unsigned seccomp_sync_nnp;
     LinuxSignalfdSiginfo seccomp_trap;
+    // The buffer the thread's reads and writes copy through (core/fd/file_io.c), kept from one
+    // call to the next, `transfer_capacity` bytes; `transfer_busy` while a call uses it. The task
+    // owns it, not the call: a thread that another forks away from (it is not in the child) leaves
+    // no block that only its stack frame knew of. Only the thread itself uses it;
+    // kernel_task_release frees it.
+    void *transfer_buffer;
+    size_t transfer_capacity;
+    int transfer_busy;
+    // What the thread's system call in progress holds while it may sleep (core/task/call_memory.h),
+    // for the same reason. Only the thread itself uses it; kernel_task_release frees it.
+    struct KernelCallBlock *call_memory;
 } KernelTask;
 
 // Pending signals for this thread or its process that the thread does not block.

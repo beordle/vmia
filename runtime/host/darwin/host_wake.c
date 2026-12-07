@@ -26,34 +26,22 @@ static void wake_word(void *context, int64_t host, _Atomic uint32_t *word) {
     __ulock_wake(UL_COMPARE_AND_WAIT_SHARED | ULF_WAKE_ALL, (void *)word, 0);
 }
 
-typedef struct {
-    void (*run)(void *);
-    void *argument;
-} Relay;
-
 static void *run_relay(void *argument) {
-    Relay relay = *(Relay *)argument;
-    free(argument);
-    relay.run(relay.argument);
+    const KernelWakeThread *start = argument;
+    start->run(start->argument);
     return NULL;
 }
 
 // The relay blocks every host signal: the worker's guest signals go to guest threads only.
-static int relay_thread(void *context, void (*run)(void *), void *argument) {
+static int relay_thread(void *context, const KernelWakeThread *start) {
     (void)context;
-    Relay *relay = malloc(sizeof(*relay));
-    if (!relay) return -LINUX_ENOMEM;
-    *relay = (Relay){run, argument};
     sigset_t all, previous;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
     pthread_t thread;
-    int error = pthread_create(&thread, NULL, run_relay, relay);
+    int error = pthread_create(&thread, NULL, run_relay, (void *)start);
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
-    if (error) {
-        free(relay);
-        return -linux_errno_from_posix(error);
-    }
+    if (error) return -linux_errno_from_posix(error);
     pthread_detach(thread);
     return 0;
 }

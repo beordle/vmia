@@ -183,9 +183,13 @@ Files that the guest creates as another user, or `chown`s, get the attribute.
 host): every file belongs to the standard user, and a `chown` that would change the owner or the
 group fails with `EPERM`, as Linux answers on vfat. `chmod` of the bits the host holds still goes to
 the host; setting a special bit there is `EPERM` as well. The user extended attributes of Linux
-cannot be set on symbolic links or on FIFOs, sockets and devices: those also belong to the standard
-user; an `lchown` of a symbolic link succeeds without storing anything (Linux ignores a link's owner
-for every access but `protected_symlinks`), and of a special file fails with `EPERM`.
+cannot be set on symbolic links or on FIFOs, sockets and devices. FIFOs and sockets the guest makes
+in a host directory are therefore plain marker files on every host (core/fs/hostfs.h,
+refactor/29-host-files.md 2.4), whose record holds their type with their owner: they belong to
+whoever made them, and `chown` and `chmod` of them work. What stays the standard user's: symbolic
+links (an `lchown` succeeds without storing anything; Linux ignores a link's owner for every access
+but `protected_symlinks`), and the host's own FIFOs, sockets and devices (a `chown` of one fails with
+`EPERM`).
 
 The host attribute of Linux's `user.` namespace needs write permission on the host file to be set:
 the primitive adds the owner's write bit for the moment of the change when the host mode lacks it.
@@ -194,7 +198,19 @@ writing, or a 0000 file) is retried once with the host owner's bits added and th
 
 **New files** get the creating thread's `fsuid`, and its `fsgid` unless the directory is
 set-group-ID, when they get the directory's group (and a new directory the bit too):
-`kernel_cred_new_owner`. Each file system that creates files calls it.
+`kernel_cred_new_owner`, whoever creates them, root included. As Linux's VFS gives a file system the
+owner of the inode it makes (`inode_init_owner`), core/ decides the owner before the file exists and
+hands it to the file system's `open` (`O_CREAT`), `mkdir`, `mknod` and `symlink` (`KernelNewOwner`,
+core/fs/fs.h); the file system makes the file with it, so that no process ever sees a new file as
+anyone else's. tmpfs sets the node's owner before it links the node. A host directory
+(core/fs/hostfs.h) makes a file whose owner needs a record with the record in one step
+(`KernelHostfsLower.create`): Linux an unnamed file (`O_TMPFILE`), its attribute, then `linkat`;
+a directory, or a file where the host has no unnamed files (macOS), under a staging name in the
+mount's `.vu~staging` directory (or the target directory, when that is another host file system),
+renamed into place without replacing anything (`renameat2(RENAME_NOREPLACE)`, `RENAME_EXCL`);
+Windows `NtCreateFile` with the attribute in its EA buffer. Before this, the owner was written after
+the file had its name (`stamp_owner`), and two of postgres's backends making `base/pgsql_tmp`
+together saw it as root's 0700 in between (`create-owner-race` in `tests/linux/smoke.c`).
 
 ## 5. Permission checks
 

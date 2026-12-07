@@ -4,6 +4,7 @@
 #include "core/snapshot/snapshot.h"
 #include "core/net/socket.h"
 #include "core/net/unix_socket.h"
+#include "core/task/call_memory.h"
 #include "core/task/sys_signal.h"
 
 #include <limits.h>
@@ -2044,11 +2045,11 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
         size_t max_subs = 1 + (changed != NULL) + (epoll_wake != NULL) + ep->watch_count * 2;
         SubscribedWaiter stack_subs[64];
         KernelHostWait stack_natives[32];
-        SubscribedWaiter *subs = max_subs <= 64 ? stack_subs : calloc(max_subs, sizeof(*subs));
-        KernelHostWait *natives = ep->watch_count <= 32 ? stack_natives : calloc(ep->watch_count, sizeof(*natives));
+        SubscribedWaiter *subs = max_subs <= 64 ? stack_subs : kernel_call_calloc(max_subs, sizeof(*subs));
+        KernelHostWait *natives = ep->watch_count <= 32 ? stack_natives : kernel_call_calloc(ep->watch_count, sizeof(*natives));
         if (!subs || !natives) {
-            if (subs != stack_subs) free(subs);
-            if (natives != stack_natives) free(natives);
+            if (subs != stack_subs) kernel_call_free(subs);
+            if (natives != stack_natives) kernel_call_free(natives);
             result = -LINUX_ENOMEM;
             break;
         }
@@ -2138,8 +2139,8 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
         if (any_ready_after_sub) {
             shared_epoll_end_wait(ep->shared, shared_wait);
             unsubscribe_all(subs, nsubs);
-            if (subs != stack_subs) free(subs);
-            if (natives != stack_natives) free(natives);
+            if (subs != stack_subs) kernel_call_free(subs);
+            if (natives != stack_natives) kernel_call_free(natives);
             continue;
         }
 
@@ -2147,7 +2148,7 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
         if (use_wsapoll) {
             WSAPOLLFD stack_pfds[65];
             size_t total_pfds = 1 + host_sock_count;
-            WSAPOLLFD *pfds = total_pfds <= 65 ? stack_pfds : calloc(total_pfds, sizeof(*pfds));
+            WSAPOLLFD *pfds = total_pfds <= 65 ? stack_pfds : kernel_call_calloc(total_pfds, sizeof(*pfds));
             if (pfds) {
                 pfds[0] = (WSAPOLLFD){.fd = reg->self_wake_sock, .events = POLLRDNORM, .revents = 0};
                 size_t k = 1;
@@ -2181,7 +2182,7 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
                 kernel_blocker_leave_interruptible();
                 if (pfds[0].revents & (POLLRDNORM | POLLIN)) win_drain_self_wake(reg);
                 if (reg->hooks.lock_after_sleep) reg->hooks.lock_after_sleep(reg->hooks.ctx);
-                if (pfds != stack_pfds) free(pfds);
+                if (pfds != stack_pfds) kernel_call_free(pfds);
             }
         } else {
             int64_t sleep_dl = effective_deadline_ns;
@@ -2201,8 +2202,8 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
 
         shared_epoll_end_wait(ep->shared, shared_wait);
         unsubscribe_all(subs, nsubs);
-        if (subs != stack_subs) free(subs);
-        if (natives != stack_natives) free(natives);
+        if (subs != stack_subs) kernel_call_free(subs);
+        if (natives != stack_natives) kernel_call_free(natives);
         if (count) {
             result = (int64_t)count;
             break;
@@ -2292,11 +2293,11 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
         size_t max_subs = count * 2 + 1;
         SubscribedWaiter stack_subs[64];
         KernelHostWait stack_natives[32];
-        SubscribedWaiter *subs = max_subs <= 64 ? stack_subs : calloc(max_subs, sizeof(*subs));
-        KernelHostWait *natives = count <= 32 ? stack_natives : calloc(count, sizeof(*natives));
+        SubscribedWaiter *subs = max_subs <= 64 ? stack_subs : kernel_call_calloc(max_subs, sizeof(*subs));
+        KernelHostWait *natives = count <= 32 ? stack_natives : kernel_call_calloc(count, sizeof(*natives));
         if (!subs || !natives) {
-            if (subs != stack_subs) free(subs);
-            if (natives != stack_natives) free(natives);
+            if (subs != stack_subs) kernel_call_free(subs);
+            if (natives != stack_natives) kernel_call_free(natives);
             ready_count = -LINUX_ENOMEM;
             break;
         }
@@ -2349,8 +2350,8 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
         }
         if (any_ready_after_sub) {
             unsubscribe_all(subs, nsubs);
-            if (subs != stack_subs) free(subs);
-            if (natives != stack_natives) free(natives);
+            if (subs != stack_subs) kernel_call_free(subs);
+            if (natives != stack_natives) kernel_call_free(natives);
             continue;
         }
 
@@ -2358,7 +2359,7 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
         if (use_wsapoll) {
             WSAPOLLFD stack_pfds[65];
             size_t total_pfds = 1 + host_sock_count;
-            WSAPOLLFD *pfds = total_pfds <= 65 ? stack_pfds : calloc(total_pfds, sizeof(*pfds));
+            WSAPOLLFD *pfds = total_pfds <= 65 ? stack_pfds : kernel_call_calloc(total_pfds, sizeof(*pfds));
             if (pfds) {
                 pfds[0] = (WSAPOLLFD){.fd = reg->self_wake_sock, .events = POLLRDNORM, .revents = 0};
                 size_t k = 1;
@@ -2391,7 +2392,7 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
                 kernel_blocker_leave_interruptible();
                 if (pfds[0].revents & (POLLRDNORM | POLLIN)) win_drain_self_wake(reg);
                 if (reg->hooks.lock_after_sleep) reg->hooks.lock_after_sleep(reg->hooks.ctx);
-                if (pfds != stack_pfds) free(pfds);
+                if (pfds != stack_pfds) kernel_call_free(pfds);
             }
         } else {
             int64_t sleep_dl = effective_deadline_ns;
@@ -2409,8 +2410,8 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
 #endif
 
         unsubscribe_all(subs, nsubs);
-        if (subs != stack_subs) free(subs);
-        if (natives != stack_natives) free(natives);
+        if (subs != stack_subs) kernel_call_free(subs);
+        if (natives != stack_natives) kernel_call_free(natives);
     }
 
     if (remaining_ns && *remaining_ns > 0) {

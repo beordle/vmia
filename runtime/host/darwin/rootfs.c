@@ -108,7 +108,7 @@ static int open_entry(const Rootfs *fs, const RootfsRequest *request, RootfsRepl
         if (error == KERNEL_FS_WALK || error == KERNEL_FS_LINK) return whole_reply(error, &link, reply);
     } else {
         error = dir_fs_ops.open(mount_fs(fs, node), fs_node(fs, node), request->paths[0], kflags | KOPEN_NONBLOCK,
-                                request->mode, &opened);
+                                request->mode, NULL, &opened);
     }
     if (error) return error;
     int fd = host_file_fd(&opened.resource);
@@ -124,7 +124,7 @@ static int open_entry(const Rootfs *fs, const RootfsRequest *request, RootfsRepl
 // offsets are the records' positions in it: the sandbox keeps the worker from listing a directory.
 static int list_entries(const Rootfs *fs, RootfsNode node, int *file) {
     KernelOpened opened;
-    int error = dir_fs_ops.open(mount_fs(fs, node), fs_node(fs, node), "", KOPEN_RDONLY | KOPEN_DIRECTORY, 0, &opened);
+    int error = dir_fs_ops.open(mount_fs(fs, node), fs_node(fs, node), "", KOPEN_RDONLY | KOPEN_DIRECTORY, 0, NULL, &opened);
     if (error) return error;
     FILE *output = tmpfile();
     if (!output) error = failure();
@@ -179,14 +179,23 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
         return 0;
     }
     case ROOTFS_DESCRIBE: return dir_fs_ops.describe(dir, at, reply->path, sizeof(reply->path));
+    case ROOTFS_RECORD_READ:
+    case ROOTFS_RECORD_FD: {
+        int has = request->query == ROOTFS_RECORD_FD
+                      ? (node.fd < 0 ? -LINUX_EBADF : host_owner_read_at(node.fd, ".", &reply->record.owner))
+                      : dir_fs_hostfs.read_record(dir, at, path, &reply->record.owner);
+        if (has < 0) return has;
+        reply->record.has = has;
+        return 0;
+    }
     case ROOTFS_LIST: return list_entries(fs, node, file);
     default: break;
     }
     // The rest change the mount.
     if (!fs->mounts[node.mount].writable) return -LINUX_EROFS;
     switch (request->query) {
-    case ROOTFS_MKDIR: return dir_fs_ops.mkdir(dir, at, path, request->mode);
-    case ROOTFS_MKNOD: return dir_fs_ops.mknod(dir, at, path, request->mode, 0);
+    case ROOTFS_MKDIR: return dir_fs_ops.mkdir(dir, at, path, request->mode, NULL);
+    case ROOTFS_MKNOD: return dir_fs_ops.mknod(dir, at, path, request->mode, 0, NULL);
     case ROOTFS_UNLINK: return dir_fs_ops.unlink(dir, at, path, nonzero);
     case ROOTFS_RENAME:
     case ROOTFS_LINK: {
@@ -196,8 +205,26 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
             ? dir_fs_ops.rename(dir, at, path, fs_node(fs, to), request->paths[1], (unsigned)request->flags)
             : dir_fs_ops.link(dir, at, path, fs_node(fs, to), request->paths[1], nonzero);
     }
-    case ROOTFS_SYMLINK: return dir_fs_ops.symlink(dir, request->paths[1], at, path);
+    case ROOTFS_SYMLINK: return dir_fs_ops.symlink(dir, request->paths[1], at, path, NULL);
     case ROOTFS_CHMOD: return dir_fs_ops.chmod(dir, at, path, request->mode, nonzero);
+    case ROOTFS_CHOWN:
+        return dir_fs_ops.chown(dir, at, path, request->owner.uid, request->owner.gid, request->mode, nonzero);
+    case ROOTFS_RECORD_WRITE: return dir_fs_hostfs.write_record(dir, at, path, nonzero ? NULL : &request->owner);
+    case ROOTFS_CREATE: {
+        int directory = (request->mode & KERNEL_S_IFMT) == KERNEL_S_IFDIR;
+        KernelOpened opened = {0};
+        int result = dir_fs_hostfs.create(dir, at, path, request->mode, request->flags | KOPEN_NONBLOCK, &request->owner,
+                                          directory ? NULL : &opened, request->stage);
+        if (result == KERNEL_HOSTFS_STAGES) {
+            reply->outcome = result;
+            return 0;
+        }
+        if (result || directory) return result;
+        int fd = host_file_fd(&opened.resource);
+        if ((*file = fcntl(fd, F_DUPFD_CLOEXEC, 0)) < 0) result = failure();
+        guest_resource_close(opened.resource);
+        return result;
+    }
     case ROOTFS_TIMES: return dir_fs_ops.utimens(dir, at, path, request->times, nonzero);
     case ROOTFS_CHMOD_FD:
         if (node.fd < 0) return -LINUX_EBADF;
@@ -225,7 +252,7 @@ int rootfs_socket_key(const Rootfs *fs, RootfsNode node, const char *path, char 
     KernelOpened opened;
     const RootfsMount *mount = &fs->mounts[node.mount];
     int error = dir_fs_ops.open(mount_fs(fs, node), fs_node(fs, node), parent, KOPEN_RDONLY | KOPEN_DIRECTORY, 0,
-                                &opened);
+                                NULL, &opened);
     if (error) return rootfs_host_error(error);
     char inside[ROOTFS_PATH_MAX];
     error = dir_fs_ops.describe_file((void *)&mount->dir, &opened.resource, inside, sizeof(inside));

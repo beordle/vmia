@@ -293,23 +293,11 @@ static void test_environment(void) {
 static const char *const one_sandbox[] = {"none", NULL};
 static const char *const two_sandboxes[] = {"appcontainer", "none", NULL};
 // A host with nothing a host may lack, and one with all of it.
-static const RunHost bare_host = {.platform = "linux/amd64", .portable_cpu = "x86-64-v2", .sandboxes = one_sandbox};
+static const RunHost bare_host = {.platform = "linux/amd64", .sandboxes = one_sandbox};
 static const RunHost full_host = {
-    .platform = "linux/amd64", .portable_cpu = "x86-64-v2", .sandboxes = two_sandboxes, .empty_root = true,
+    .platform = "linux/amd64", .sandboxes = two_sandboxes, .empty_root = true,
     .cache_policy = true, .publish = true, .detach = true, .gui = true, .audio = true, .serial = true,
 };
-
-static void test_cpu_default(void) {
-    RunSpec spec = {0};
-    // Without a name, the host's own CPU; with one, the baseline a snapshot can resume on elsewhere.
-    CHECK(!run_spec_cpu(&spec, &bare_host));
-    spec.name = "web";
-    CHECK_STR(run_spec_cpu(&spec, &bare_host), "x86-64-v2");
-    spec.cpu = "host";
-    CHECK(!run_spec_cpu(&spec, &bare_host));
-    spec.cpu = "x86-64-v3";
-    CHECK_STR(run_spec_cpu(&spec, &bare_host), "x86-64-v3");
-}
 
 // What run_spec_check says of the command line `line` on `host`: "" when the host can start it.
 static const char *checked(Line line, const RunHost *host) {
@@ -522,7 +510,6 @@ int main(void) {
     test_run_root();
     test_mounts();
     test_settings();
-    test_cpu_default();
     test_host();
     test_environment();
     test_restore();
