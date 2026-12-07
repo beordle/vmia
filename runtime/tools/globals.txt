@@ -26,6 +26,7 @@ core/ipc/sysvipc.c claimed host  who makes the host process's own System V recor
 core/ipc/sysvipc.c legacy process  the attaches of a restored macOS snapshot, until its memory maps them
 core/ipc/sysvipc.c legacy_count process  how many of those
 core/ipc/sysvipc.c own host  the System V records of a host process whose instance shares no memory
+core/mm/guest_window.c kept host  closed guest windows this host process keeps for its next guest process, a cache of its reservations
 core/sys_misc.c next_wd host  inotify watch descriptors, unique in this process
 core/task/clock.c offset instance  the guest clock's offset from the host's, as a snapshot restores it
 core/task/cred.c identity instance  the instance's identity
