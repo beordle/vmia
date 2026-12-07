@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
@@ -7,7 +8,6 @@
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 
@@ -30,7 +30,7 @@ static int install_policy(const char *directory) {
         "(deny file-write-unlink (subpath \"%s/blocked\")) "
         "(deny file-write-create (subpath \"%s/create-blocked\")) "
         "(deny file-write-create (require-all (subpath \"%s/typed\") (vnode-type REGULAR-FILE))) "
-        "(deny file-write-data (subpath \"%s/write-blocked\")) "
+        "(deny file-write-data file-map-executable (subpath \"%s/write-blocked\")) "
         "(deny file-write-mode file-write-owner (subpath \"%s/metadata-blocked\")) "
         "(deny file-write-mode (literal \"%s/meta-mode-only\")) "
         "(deny file-write-owner (literal \"%s/meta-owner-only\"))",
@@ -193,6 +193,9 @@ int main(void) {
 #include <sys/stat.h>
 
 int main(void) {
+    int fd = open("write-blocked/keep", O_RDONLY);
+    if (fd < 0 || mmap(NULL, (size_t)getpagesize(), PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0) != MAP_FAILED ||
+        errno != EPERM || close(fd)) return 1;
     return unlink("blocked/keep") != -1 || errno != EPERM ||
            open("create-blocked/linux-new", O_CREAT | O_WRONLY, 0600) != -1 || errno != EPERM ||
            open("write-blocked/keep", O_WRONLY) != -1 || errno != EPERM ||

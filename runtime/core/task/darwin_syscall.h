@@ -4,6 +4,7 @@
 #include "core/guest.h"
 #include "core/instance/process_table.h"
 #include "abi/darwin/bootstrap.h"
+#include "abi/darwin/cache.h"
 #include "abi/darwin/wire.h"
 
 struct DarwinSemaphoreWait;
@@ -92,7 +93,8 @@ typedef struct {
     int (*validate_library)(const GuestMemory *memory, int fd, uint64_t address);
     int (*file_volume)(const GuestFdResource *file, DarwinFileVolume *volume);
     int (*root_device_status)(uint64_t *status);
-    int (*map_shared_cache)(GuestMemory *memory, const uint64_t args[6], uint64_t *base);
+    int (*map_shared_cache)(GuestMemory *memory, const CacheFile *files, size_t file_count,
+                            uint64_t mappings, size_t mapping_count, uint64_t *base);
     void (*unlock_before_wait)(void);
     void (*lock_after_wait)(void);
     // Optional service transport. VMIA owns guest Mach names, rights, queues, and wakeups.

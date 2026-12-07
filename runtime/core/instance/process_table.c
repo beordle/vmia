@@ -1941,14 +1941,14 @@ int kernel_ptable_install_darwin_sandbox(KernelProcessTable *table, int32_t pid,
 }
 
 int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, int32_t version,
-                                     unsigned operation, unsigned filter, const char *name) {
+                                     unsigned operation, unsigned filter, const char *argument) {
     if (!table) return -LINUX_ENOSYS;
     KernelPidTable *records = table->records;
     lock(table);
     const KernelPidRecord *process = live_process(records, pidns_resolve(records, pidns_for(records, observer), pid));
     int result = -LINUX_ESRCH;
     if (process && !process->exiting && (version < 0 || (uint32_t)version == kernel_darwin_pid_version(process->identity))) {
-        if (!name) {
+        if (!argument) {
             result = process->darwin_sandbox != 0;
         } else if (!process->darwin_sandbox) {
             result = -LINUX_ENOSYS;
@@ -1957,7 +1957,9 @@ int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observ
             DarwinSandboxProfile profile;
             result = darwin_sandbox_profile_decode(policy->bytes, policy->size, &profile);
             if (!result)
-                result = darwin_sandbox_name_decision(&profile, operation, filter, name);
+                result = operation == DARWIN_SANDBOX_FILE_MAP_EXECUTABLE
+                    ? darwin_sandbox_path_decision(&profile, operation, argument)
+                    : darwin_sandbox_name_decision(&profile, operation, filter, argument);
             if (result < 0) result = 1; // installed policy with an undecidable request remains restrictive
         }
     }
@@ -1975,6 +1977,7 @@ int kernel_ptable_darwin_sandbox_path(KernelProcessTable *table, int32_t pid, en
         [KERNEL_DARWIN_SANDBOX_WRITE_DATA] = DARWIN_SANDBOX_FILE_WRITE_DATA,
         [KERNEL_DARWIN_SANDBOX_WRITE_MODE] = DARWIN_SANDBOX_FILE_WRITE_MODE,
         [KERNEL_DARWIN_SANDBOX_WRITE_OWNER] = DARWIN_SANDBOX_FILE_WRITE_OWNER,
+        [KERNEL_DARWIN_SANDBOX_MAP_EXECUTABLE] = DARWIN_SANDBOX_FILE_MAP_EXECUTABLE,
     };
     if ((unsigned)op >= sizeof(operations) / sizeof(operations[0])) return -LINUX_EINVAL;
     KernelPidTable *records = table->records;

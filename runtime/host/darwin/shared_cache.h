@@ -2,7 +2,9 @@
 #define VMIA_DARWIN_SHARED_CACHE_H
 
 #include "core/guest.h"
+#include "abi/darwin/cache.h"
 
-int darwin_shared_cache_map(GuestMemory *memory, const uint64_t args[6], uint64_t *base);
+int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t file_count,
+                            uint64_t mappings, size_t mapping_count, uint64_t *base);
 
 #endif

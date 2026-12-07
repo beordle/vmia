@@ -156,6 +156,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
     if (schema != DARWIN_SANDBOX_MACOS_25A362 || !profile->bytes || profile->operations != OPERATIONS)
         return -LINUX_EOPNOTSUPP;
     uint8_t required[OPERATIONS] = {
+        [DARWIN_SANDBOX_FILE_MAP_EXECUTABLE] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_FLAGS] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_UNLINK] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_CREATE] = CREATE_RULE,

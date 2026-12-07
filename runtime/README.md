@@ -33,6 +33,8 @@ The VFS enforces `file-write-data` when opening an existing file for writing, tr
 
 The VFS checks `file-write-mode` and `file-write-owner` when changing permissions or ownership. Descriptor-based changes check the retained file's current guest path. A restriction requiring a path denies a descriptor that no longer has a stable name.
 
+The core checks `file-map-executable` when a file is first mapped with execute permission and when mapping the dyld shared cache. Original dyld can query the same rule by path to report a denied mapping. The `sandbox-mmap` smoke test loads an Apple-signed library from the rootfs, calls an exported function, and verifies that dyld reports a Sandbox denial for a second library.
+
 Path decisions support literal, prefix and subpath patterns with ASCII case folding. Creation decisions also use the vnode type. A rename or hard link with a pathname source requires the destination rule to allow every supported type because the filesystem may see a different source entry at commit. The core rejects profiles with restrictions outside the operation hooks it supports. The original WindowServer profile still needs additional file, device, and process policy hooks. Guest WindowServer startup and GUI are pending.
 
 Apple's original IOKit framework and `ioreg` can query the VMIA device registry through guest Mach rights. The registry publishes an `IOService` plane with the VMIA platform and `IOResources` entries. It supports path lookup, provider-class matching, parent and child traversal, and stable registry IDs. Display and input drivers have yet to be added to the registry.

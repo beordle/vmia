@@ -58,6 +58,9 @@ static void check_admission(void) {
     bytes[16 + 2 * MACH_LOOKUP] = 1;
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
     bytes[16 + 2 * FILE_FLAGS] = 1;
+    bytes[16 + 2 * DARWIN_SANDBOX_FILE_MAP_EXECUTABLE] = 0;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    bytes[16 + 2 * DARWIN_SANDBOX_FILE_MAP_EXECUTABLE] = 1;
     bytes[16 + 2 * FILE_DATA] = 0;
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
     bytes[16 + 2 * FILE_DATA] = 1;
