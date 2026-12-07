@@ -44,6 +44,10 @@ typedef struct {
     int audio;
     int audio_stats; // --debug shadow-stats: host audio reports its counters too
     WindowsSerialConfig serial;
+    // The control channel of an instance with a name (control.h): the name, and the launcher's end
+    // of the pipe that hands the first worker its commands. NULL: the instance has no name.
+    WindowsControlName *name;
+    HANDLE give;
 } Launch;
 
 static int report(const char *action, unsigned long error) {
@@ -279,6 +283,16 @@ static int spawn_worker(PSID sid, wchar_t *folder, wchar_t *program, const Launc
     return 0;
 }
 
+// `vmia stop`: the instance ends as it does when SIGKILL ends its first process.
+static void stop_instance(void) { windows_broker_end(128 + 9); }
+
+// Starts answering the instance's name, now that `first`, its first worker, runs.
+static int serve_control(const Launch *launch, HANDLE first) {
+    if (!launch || !launch->name) return 0;
+    if (!windows_control_serve(launch->name, first, launch->give, stop_instance)) return 0;
+    return report("start the control channel", GetLastError());
+}
+
 static int wait_worker(HANDLE process) {
     DWORD code = 125;
     if (WaitForSingleObject(process, INFINITE) != WAIT_OBJECT_0 || !GetExitCodeProcess(process, &code))
@@ -324,7 +338,9 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
         HANDLE child;
         int error = spawn_worker(sid, folder, program, launch, &worker, probe, &child);
         if (error) return error;
-        int status = wait_worker(child);
+        int status = serve_control(launch, child);
+        if (status) TerminateProcess(child, 125);
+        else status = wait_worker(child);
         CloseHandle(child);
         if (launch && launch->audio) windows_audio_stop();
         return status;
@@ -351,7 +367,8 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
         }
         InterlockedExchange(&checkpoint->phase, WIN_CHECKPOINT_RUN);
         if (worker.trace) fputs("vmia: released the session\n", stderr);
-        status = wait_worker(children[0]);
+        if (!(status = serve_control(launch, children[0]))) status = wait_worker(children[0]);
+        else windows_broker_end(125);
     } else {
         InterlockedExchange(&checkpoint->phase, WIN_CHECKPOINT_ABORT);
         for (unsigned i = 0; i < session.members; ++i) if (children[i]) TerminateProcess(children[i], 125);
@@ -454,7 +471,9 @@ static void close_request(Request *request) {
     close_handle(worker->rootfs_upper);
     for (size_t index = 0; index < worker->mount_count; ++index) close_handle(worker->mounts[index].root);
     close_handle(worker->snapshot);
+    close_handle(worker->control);
     windows_control_release(&request->name);
+    close_handle(request->launch.give);
     free(request->environment.items);
     for (char **entry = request->caller; entry && *entry; ++entry) free(*entry);
     free(request->caller);
@@ -588,7 +607,8 @@ static int read_spec(const RunSpec *spec, Request *request) {
         .rootfs = INVALID_HANDLE_VALUE, .rootfs_upper = INVALID_HANDLE_VALUE, .instance = INVALID_HANDLE_VALUE,
         .snapshot = INVALID_HANDLE_VALUE, .control = INVALID_HANDLE_VALUE,
     };
-    request->name = (WindowsControlName){INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE};
+    request->name = (WindowsControlName){.pipe = INVALID_HANDLE_VALUE, .record = INVALID_HANDLE_VALUE};
+    launch->give = INVALID_HANDLE_VALUE;
     launch->sandbox = strcmp(run_spec_sandbox(spec, &instance_host), "none") ? SANDBOX_APPCONTAINER : SANDBOX_NONE;
     worker->debugc = spec->debug.count;
     worker->debug = (char **)spec->debug.items;
@@ -634,7 +654,9 @@ static int read_spec(const RunSpec *spec, Request *request) {
         char message[CONTROL_MESSAGE_BYTES];
         if (windows_control_listen(spec->state_dir, spec->name, &request->name, message, sizeof(message)))
             return fail("%s", message);
-        worker->control = request->name.pipe;
+        if (windows_control_hand_pipe(&worker->control, &launch->give))
+            return fail("cannot make the control channel (0x%lx)", GetLastError());
+        launch->name = &request->name;
     }
     return 0;
 }

@@ -568,6 +568,8 @@ static DWORD objects_namespace(PSID sandbox) {
     return ERROR_SUCCESS;
 }
 
+void windows_broker_end(unsigned status) { TerminateJobObject(broker.job, status); }
+
 DWORD windows_broker_open_with_serial(PSID sandbox, const WindowsSerialConfig *serial) {
     if (serial) broker.serial = *serial;
     DWORD error = objects_namespace(sandbox);

@@ -102,8 +102,9 @@ static void capture_member(unsigned slot, KernelTask *task) {
         }
         if (section) CloseHandle(section);
     }
-    if (error) fprintf(stderr, "vmia: cannot capture guest %u: %s\n", member->pid,
-                       save.message[0] ? save.message : "cannot retain the captured image");
+    // Why goes to the client that asked, not to the guest's standard error.
+    snprintf(member->message, sizeof(member->message), "%s",
+             !error ? "" : save.message[0] ? save.message : "cannot retain the captured image");
     member->error = error;
     member->size = bytes.size;
     free(bytes.data);
@@ -245,11 +246,15 @@ static int take_session(int same_cpu, int (*emit)(void *, const void *, size_t),
     InterlockedExchange(&windows_checkpoint->capture_index, -1);
     InterlockedExchange(&windows_checkpoint->phase, WIN_CHECKPOINT_CAPTURE);
     SnapshotMember image[SNAPSHOT_SESSION_LIMIT] = {0};
+    const char *return_message = NULL; // a member's own account of why it could not be captured
     for (unsigned i = 0; !error && i < count; ++i) {
         WindowsCheckpointMember *member = &windows_checkpoint->member[i];
         InterlockedExchange(&windows_checkpoint->capture_index, (LONG)i);
         error = wait_member(member, WIN_MEMBER_CAPTURED);
-        if (!error) error = member->error;
+        if (!error && (error = member->error)) {
+            member->message[sizeof(member->message) - 1] = 0;
+            return_message = member->message;
+        }
         int64_t handle;
         if (!error) error = windows_broker_fetch(served->process->instance, member->lease, 1, &handle);
         if (!error) {
@@ -259,7 +264,8 @@ static int take_session(int same_cpu, int (*emit)(void *, const void *, size_t),
             if (!data) error = -LINUX_EIO;
             else image[i] = (SnapshotMember){.pid = member->pid, .image = {.data = data, .size = (size_t)member->size}};
         }
-        if (error) kernel_snapshot_fail(message, capacity, error, "cannot capture session guest %u", member->pid);
+        if (error && return_message) kernel_snapshot_fail(message, capacity, error, "%s", return_message);
+        else if (error) kernel_snapshot_fail(message, capacity, error, "cannot capture session guest %u", member->pid);
     }
     if (!error && count == 1) {
         const unsigned char *bytes = image[0].image.data;
@@ -281,11 +287,9 @@ static int take_session(int same_cpu, int (*emit)(void *, const void *, size_t),
     return error;
 }
 
-static HANDLE control_pipe = INVALID_HANDLE_VALUE;
-
 // The process ends because a command said so: the client reads its answer first.
 static _Noreturn void end_process(UINT status) {
-    windows_control_flush(control_pipe);
+    windows_control_flush();
     windows_record_exit_usage(served->process);
     ExitProcess(status);
 }
@@ -330,13 +334,8 @@ static void resume_after_snapshot(void *host, int end) {
     kernel_snapshot_resume(&control_task);
 }
 
-// ControlHost.stop: the instance ends as it does when SIGKILL ends its first process, which this
-// one is; its broker ends the others.
-static void stop_instance(void *host) {
-    (void)host;
-    end_process(128 + KERNEL_SIGKILL);
-}
-
+// `stop` is not this process's to answer: the launcher ends the instance (host/win32/control.h).
+//
 // ControlHost.other: the instance's devices.
 static int device_command(void *host, const char *command, char *message, size_t capacity) {
     (void)host;
@@ -368,15 +367,14 @@ static int device_command(void *host, const char *command, char *message, size_t
 }
 
 static const ControlHost control_host = {
-    .take = take_snapshot, .resume = resume_after_snapshot, .stop = stop_instance, .other = device_command,
+    .take = take_snapshot, .resume = resume_after_snapshot, .other = device_command,
 };
 
-int windows_snapshot_control(HANDLE pipe, const WindowsSnapshotProcess *process) {
-    if (pipe == INVALID_HANDLE_VALUE) return 0;
+int windows_snapshot_control(HANDLE take, const WindowsSnapshotProcess *process) {
+    if (take == INVALID_HANDLE_VALUE) return 0;
     served = process;
-    control_pipe = pipe;
     control_task = (KernelTask){.process = process->process};
-    return windows_control_start(pipe, &control_host);
+    return windows_control_start(take, &control_host);
 }
 
 // The program, as a fork child takes it: its path, its open file and its arguments, which the

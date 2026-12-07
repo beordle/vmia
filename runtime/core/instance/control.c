@@ -34,7 +34,7 @@ static void answer(const ControlStream *stream, int error, const char *message) 
     kernel_control_answer(stream, error, message);
 }
 
-static int read_command(const ControlStream *stream, char *line) {
+int kernel_control_read_command(const ControlStream *stream, char *line) {
     for (size_t used = 0; used < CONTROL_LINE_BYTES; ++used) {
         int error = stream->read(stream->stream, line + used, 1);
         if (error) return error;
@@ -50,7 +50,7 @@ int kernel_control_is_stop(const char *line) { return !strcmp(line, "stop"); }
 
 void kernel_control_serve(const ControlStream *stream, const ControlHost *host) {
     char line[CONTROL_LINE_BYTES];
-    if (!read_command(stream, line)) kernel_control_serve_command(stream, line, host);
+    if (!kernel_control_read_command(stream, line)) kernel_control_serve_command(stream, line, host);
 }
 
 void kernel_control_serve_command(const ControlStream *stream, const char *line, const ControlHost *host) {

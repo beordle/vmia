@@ -65,9 +65,8 @@ typedef struct {
     // Snapshots (refactor/11-snapshot.md). `snapshot` is one to continue, read-only, in place of
     // a program: the arguments and environment are then absent, as the snapshot has them. `remap`
     // lists the mounts that stand for the snapshot's whatever they are
-    // (KernelSnapshotRestore.remap); NULL: none. `control` is the server end of the named pipe of
-    // an instance that has a name (host/win32/control.h), which the worker takes commands on;
-    // absent: none.
+    // (KernelSnapshotRestore.remap); NULL: none. `control` is the pipe the launcher hands this worker
+    // the commands of an instance that has a name on (host/win32/control.h); absent: none.
     HANDLE snapshot;
     unsigned snapshot_index;
     const char *remap;
