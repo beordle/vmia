@@ -52,6 +52,7 @@ enum RootfsQuery {
     ROOTFS_CHOWN_FD, // open file node, guest owner and mode
     ROOTFS_TIMES_FD, // open file node and times
     ROOTFS_GETXATTR_FD, // open file node, attribute name and capacity
+    ROOTFS_MEASURE_PLATFORM_CODE, // Apple-signed executable from the lower root
     ROOTFS_QUERY_COUNT,
 };
 
@@ -83,6 +84,7 @@ typedef struct {
         KernelStatfs statfs;
         uint64_t root_device_status;
         uint64_t xattr_size;
+        uint8_t code_digest[SHA256_DIGEST_BYTES];
         char path[ROOTFS_PATH_MAX]; // READLINK, DESCRIBE and SOCKET_NAME, NUL-terminated
         struct {
             unsigned present, writable, immutable; // one bit per mount

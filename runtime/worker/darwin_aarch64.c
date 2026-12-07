@@ -99,7 +99,8 @@ int main(int argc, char **argv) {
     darwin_guest_thread_enter(&main_thread);
     int in_instance = execution.broker >= 0 && fcntl(WORKER_LIFETIME_FD, F_GETFD) >= 0;
     pthread_mutex_lock(&process_lock);
-    if (darwin_guest_init(&execution.memory, execution.broker, in_instance, replace_program, &process_lock, restoring))
+    if (darwin_guest_init(&execution.memory, execution.broker, in_instance, replace_program, &process_lock,
+                          restoring, execution.trace ? execution.diagnostic_fd : -1))
         return report("cannot initialize guest descriptors");
     int boot_darwin = getenv("ELFRUN_DARWIN_INIT") != NULL;
     if (boot_darwin) {

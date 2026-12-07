@@ -174,6 +174,16 @@ static void fs_node_release(void *opaque, KernelFsNode node) {
 
 static const KernelFsNode ROOT_NODE = {.handle = (uintptr_t)(intptr_t)-1};
 
+int proxy_fs_measure_platform_code(const ProxyFs *fs, const GuestFdResource *file,
+                                   uint8_t digest[SHA256_DIGEST_BYTES]) {
+    if (darwin_file_owner(file) != fs || file->kind != GUEST_FILE_NATIVE) return -LINUX_EACCES;
+    RootfsReply reply;
+    KernelFsNode node = {.handle = file->handle};
+    int error = call(fs, ROOTFS_MEASURE_PLATFORM_CODE, node, "", 0, 0, &reply, NULL);
+    if (!error) memcpy(digest, reply.code_digest, SHA256_DIGEST_BYTES);
+    return error;
+}
+
 static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
     RootfsReply reply;
     int fd = -1;
