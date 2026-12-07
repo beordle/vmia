@@ -7,6 +7,7 @@
 #include "../host/win32/fork.h"
 #include "../host/win32/host_file.h"
 #include "../host/win32/image.h"
+#include "../host/win32/instance.h"
 #include "../host/win32/mounts.h"
 #include "../host/win32/signals.h"
 #include "../host/win32/socket_handoff.h"
@@ -28,7 +29,6 @@
 #include "../core/guest.h"
 #include "core/instance/instance.h"
 #include "core/mm/mm.h"
-#include "../core/net/egress.h"
 #include "core/task/program.h"
 #include "core/task/signal.h"
 #include "core/fd/sys_file.h"
@@ -77,15 +77,7 @@ static WindowsThread main_thread;
 static struct {
     KernelProcess process; // its memory is image.memory
     X86ShadowSpace *shadow; // the engine of image.memory
-    // The process's instance (core/instance/instance.h): its process table is in a section every worker
-    // of the instance maps (host/win32/children.h), and its broker answers on a pipe
-    // (host/win32/broker.h).
-    KernelLocalInstance instance;
-    // Where guest network traffic goes (instance.instance.egress), and the setting it was read
-    // from, which a fork child reads again.
-    KernelEgressConfig egress;
-    char *egress_setting;
-    char *dns_setting;
+    WindowsInstance instance; // the process's instance (host/win32/instance.h)
     WindowsImage image;
     GuestFdTable files;
     KernelFiles kernel_files; // the mount table, working directory and umask over `files`
@@ -126,7 +118,7 @@ static const WindowsLoader loader = {
     .machine = GUEST_X86_64,
     .cpu = &worker.cpu,
     .vdso_trap = GUEST_VDSO_X86_SYSCALL,
-    .instance = &worker.instance.instance,
+    .instance = &worker.instance.local.instance,
 };
 
 static int mapped(uint64_t address, size_t size, unsigned permissions);
@@ -686,18 +678,12 @@ static int64_t guest_nanosleep(uint64_t address, uint64_t left) {
 
 // The process /proc/self is: the calling thread's (a vfork child's on its thread).
 static int64_t win_vfs_pid(void) { return kernel_current ? kernel_current->process->pid : worker.process.pid; }
-static int64_t win_vfs_ppid(void) {
-    int32_t parent = kernel_ptable_parent(&worker.instance.processes, (int32_t)win_vfs_pid());
-    return parent < 0 ? 0 : parent;
-}
+static int64_t win_vfs_ppid(void) { return windows_instance_parent(&worker.instance, (int32_t)win_vfs_pid()); }
 
 // The guest's file systems, from the sources in worker.mounts.
 static const char *mount_file_systems(void) {
-    const char *failure = windows_mounts_mount(&worker.mounts, &worker.kernel_files, &worker.files, GUEST_X86_64,
-                                               &worker.image.memory, win_vfs_pid, win_vfs_ppid, &kernel_block_hooks);
-    // /proc/net/tcp and udp list the instance's loopback names.
-    worker.mounts.vfs.proc.instance = &worker.instance.instance;
-    return failure;
+    return windows_mounts_mount(&worker.mounts, &worker.kernel_files, &worker.files, GUEST_X86_64, &worker.image.memory,
+                                win_vfs_pid, win_vfs_ppid, &kernel_block_hooks);
 }
 
 // The guest's descriptor table, with the worker's standard handles as 0, 1 and 2 unless a fork
@@ -787,10 +773,10 @@ static int snapshot_worker(WindowsSnapshot *snapshot, ForkProcess *process, int3
     if (!error) error = windows_snapshot_inherit(snapshot, windows_process_table_section());
     const char *broker = windows_broker_joined();
     if (!error) error = windows_snapshot_add(snapshot, PART_BROKER, broker, strlen(broker) + 1);
-    if (!error && worker.egress_setting)
-        error = windows_snapshot_add(snapshot, PART_EGRESS, worker.egress_setting, strlen(worker.egress_setting) + 1);
-    if (!error && worker.dns_setting)
-        error = windows_snapshot_add(snapshot, PART_DNS, worker.dns_setting, strlen(worker.dns_setting) + 1);
+    if (!error && worker.instance.egress_setting)
+        error = windows_snapshot_add(snapshot, PART_EGRESS, worker.instance.egress_setting, strlen(worker.instance.egress_setting) + 1);
+    if (!error && worker.instance.dns_setting)
+        error = windows_snapshot_add(snapshot, PART_DNS, worker.instance.dns_setting, strlen(worker.instance.dns_setting) + 1);
     return error;
 }
 
@@ -817,7 +803,7 @@ static int64_t spawn_worker(WindowsSnapshot *snapshot, int32_t pid) {
     int32_t host = 0;
     int error = windows_snapshot_spawn(snapshot, &child, &child_thread, &host);
     if (error) return error;
-    kernel_ptable_set_host(&worker.instance.processes, pid, host, 0);
+    kernel_ptable_set_host(&worker.instance.local.processes, pid, host, 0);
     ResumeThread(child_thread);
     CloseHandle(child_thread);
     CloseHandle(child);
@@ -1013,73 +999,20 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
                        request.flags & KERNEL_CLONE_SETTLS ? request.tls : active->fs_base, &request);
 }
 
-// Instance.open_handle (FUSE passthrough, a host file received in SCM_RIGHTS): a handle is a host
-// file as it is, opened with `kflags`.
-static int open_handle(Instance *instance, int64_t handle, uint64_t kflags, GuestFdResource *out) {
-    (void)instance;
-    return windows_file_open((HANDLE)(uintptr_t)handle, kflags, 0, NULL, &kernel_block_hooks, out);
-}
+// What of worker.process is the instance's (host/win32/instance.h).
+static const WindowsInstanceMember instance_member = {
+    .process = &worker.process, .memory = &worker.image.memory, .futex = &worker.futex,
+    .futex_words = &worker.futex_words, .mounts = &worker.mounts};
 
-// Gives worker.process, once set, the instance whose table is in `section` and whose broker
-// answers at `broker`. Its network traffic goes where worker.egress says, and fake-ip's names go in
-// the instance's table, which its processes share.
-static int open_instance(void *section, const char *broker) {
-    int error = windows_process_table_open(&worker.instance, section, &kernel_block_hooks);
-    if (!error) error = windows_broker_join(broker);
-    if (error) return error;
-    kernel_host_ready_set_poll(&worker.instance.host_ready, windows_events_poll_ready);
-    worker.process.instance = &worker.instance.instance;
-    // Shared mappings are of the instance's objects, and their futexes wait in its table.
-    worker.image.memory.objects = worker.instance.instance.objects;
-    kernel_futex_share(&worker.futex, worker.instance.instance.futexes);
-    kernel_futex_table_words(&worker.futex_words, &worker.futex, &kernel_block_hooks, 1);
-    worker.process.futex_words = &worker.futex_words;
-    if (kernel_egress_attach(&worker.egress, worker.instance.instance.dns_map)) return -LINUX_EINVAL;
-    worker.instance.instance.egress = kernel_egress_of(&worker.egress);
-    worker.instance.instance.import_handle = windows_broker_import;
-    worker.instance.instance.hold_handle = windows_broker_hold;
-    worker.instance.instance.fetch_handle = windows_broker_fetch;
-    worker.instance.instance.release_handle = windows_broker_release;
-    worker.instance.instance.pin_socket = windows_broker_pin_socket;
-    worker.instance.instance.export_socket = windows_broker_export_socket;
-    worker.instance.instance.fetch_socket = windows_broker_fetch_socket;
-    worker.instance.instance.reap_sockets = windows_broker_reap_sockets;
-    worker.instance.instance.open_handle = open_handle;
-    // The tmpfs mounts become the instance's, which all its processes share.
-    error = windows_mounts_join(&worker.mounts, &worker.instance.instance);
-    if (!error) error = windows_serial_devices(&worker.mounts.vfs.dev.serial, &kernel_block_hooks);
-    return error;
-}
-
-// Makes worker.process, once set, a process of that instance: its first process, or fork child
-// `pid`. Its first thread is main_thread, whose host identity is its tid.
+// Makes worker.process, once set, a process of the instance whose table is in `section` and whose
+// broker answers at `broker`: its first process, or fork child `pid`. Its first thread is
+// main_thread.
 static int join_instance(void *section, const char *broker, int32_t pid) {
-    int error = open_instance(section, broker);
+    int error = windows_instance_open(&worker.instance, section, broker, &instance_member, &kernel_block_hooks);
     if (error) return error;
     KernelTask *task = &main_thread.guest.task;
     *task = (KernelTask){.process = &worker.process};
-    if (!pid) {
-        int32_t host = (int32_t)GetCurrentProcessId();
-        if ((error = kernel_process_start(task, host, 0, &worker.program.exec))) return error;
-        return kernel_ptable_set_host(&worker.instance.processes, worker.process.pid, host, worker.process.pid);
-    }
-    kernel_process_forked(task, pid, GetCurrentProcessId(), pid);
-    return 0;
-}
-
-// Reads the egress setting (core/net/egress.h; NULL: directly) and the DNS rules (core/net/dns.h;
-// NULL: the egress setting's default), and keeps both for a fork child. Returns NULL or what is wrong.
-static const char *configure_egress(const char *setting, const char *dns) {
-    const char *message = kernel_egress_parse(setting, &worker.egress);
-    if (!message && setting && !(worker.egress_setting = _strdup(setting))) message = "cannot keep the egress setting";
-    unsigned line = 0;
-    if (!message && (message = kernel_egress_set_dns(&worker.egress, dns, &line)) && line) {
-        static char located[160];
-        snprintf(located, sizeof(located), "--dns, line %u: %s", line, message);
-        message = located;
-    }
-    if (!message && dns && !(worker.dns_setting = _strdup(dns))) message = "cannot keep the DNS rules";
-    return message;
+    return windows_instance_join(&worker.instance, task, pid, &worker.program.exec);
 }
 
 // What every child worker starts with (snapshot_worker): its settings, its mounts, and the instance
@@ -1104,7 +1037,7 @@ static const char *restore_worker(const WindowsSnapshotView *view, const ForkPro
     if (egress && (!size || egress[size - 1])) return "fork snapshot with a malformed egress setting";
     const char *dns = windows_snapshot_find(view, PART_DNS, &size);
     if (dns && (!size || dns[size - 1])) return "fork snapshot with malformed DNS rules";
-    if ((failure = configure_egress(egress, dns))) return failure;
+    if ((failure = windows_instance_configure(&worker.instance, egress, dns))) return failure;
     const char *broker = windows_snapshot_find(view, PART_BROKER, &size);
     if (!broker || !size || broker[size - 1]) return "fork snapshot without its broker";
     if (join_instance((HANDLE)(uintptr_t)process->processes, broker, process->pid))
@@ -1147,7 +1080,7 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     if (failure) return failure;
     memcpy(worker.process.actions, process->actions, sizeof(process->actions));
     // The descriptors, the working directory and the program once the tmpfs mounts are the
-    // instance's (open_instance).
+    // instance's (windows_instance_open).
     size_t handle_count;
     const int64_t *handles = handoff_handles(view, &handle_count);
     const void *handoff = windows_snapshot_find(view, PART_HANDOFF, &size);
@@ -1280,7 +1213,7 @@ static void dump_shadow_stats_if_enabled(void) {
 static _Noreturn void exit_process(KernelTask *task, unsigned status) {
     dump_shadow_stats_if_enabled();
     kernel_lock_acquire(task, KSYS_LOCK_ALL);
-    kernel_ptable_begin_exit(&worker.instance.processes, worker.process.pid);
+    kernel_ptable_begin_exit(&worker.instance.local.processes, worker.process.pid);
     guest_fd_table_close_all(&worker.files);
     windows_record_exit_usage(&worker.process);
     kernel_lock_release(task);
@@ -1515,7 +1448,8 @@ static int restore_guest(const WindowsWorkerOptions *options) {
     _Alignas(16) unsigned char dispatch_stack[DISPATCH_STACK_BYTES];
     worker.process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &worker.image.memory};
     // The process table comes from the snapshot: the process keeps its pid, its threads their tids.
-    if (open_instance(options->instance, options->broker)) return reject("cannot set up the process's instance");
+    if (windows_instance_open(&worker.instance, options->instance, options->broker, &instance_member, &kernel_block_hooks))
+        return reject("cannot set up the process's instance");
     if (windows_snapshot_join(options->instance, &snapshot_process, options->control != INVALID_HANDLE_VALUE))
         return reject("cannot join the session checkpoint coordinator");
     kernel_locks_init(&worker.process.locks, KERNEL_LOCKS_FINE);
@@ -1539,7 +1473,7 @@ static int restore_guest(const WindowsWorkerOptions *options) {
             return reject("cannot restore the snapshot: a thread's registers do not fit this CPU");
     }
     set_dispatch_stack(&main_thread, dispatch_stack + sizeof(dispatch_stack));
-    KernelProcessTable *table = &worker.instance.processes;
+    KernelProcessTable *table = &worker.instance.local.processes;
     int32_t host = (int32_t)GetCurrentProcessId();
     kernel_ptable_set_host(table, worker.process.pid, host, worker.process.pid);
     kernel_task_link(&main_thread.guest.task);
@@ -1690,7 +1624,7 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     // The instance's identity, which its process table keeps for the processes it starts.
     if (kernel_identity_setup(options->user, options->allow_setuid ? "1" : NULL))
         return reject("--user takes UID or UID:GID");
-    const char *setting_error = configure_egress(options->egress, options->dns);
+    const char *setting_error = windows_instance_configure(&worker.instance, options->egress, options->dns);
     if (!setting_error) setting_error = configure_engine(options);
     if (setting_error) return reject(setting_error);
     kernel_futex_init(&worker.futex);

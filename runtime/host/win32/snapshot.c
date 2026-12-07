@@ -481,10 +481,3 @@ const char *windows_snapshot_restore_member(HANDLE file, unsigned index, const W
     return adopt_program(process->proc, &process->program->exec);
 }
 
-const char *windows_snapshot_restore(HANDLE file, const WindowsSnapshotProcess *process, const char *remap,
-                                     const GuestIsaTranslator *translator,
-                                     int (*thread)(KernelSnapshotRestore *, const KernelSnapshotThreadRecord *, KernelTask **),
-                                     const KernelSnapshotRestoredThreads *threads, GuestIsaPolicy *isa,
-                                     char *message, size_t capacity) {
-    return windows_snapshot_restore_member(file, 0, process, remap, translator, thread, threads, isa, message, capacity);
-}

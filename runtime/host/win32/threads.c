@@ -31,7 +31,9 @@ static void link_thread(WindowsGuestThread *thread) {
 }
 
 void windows_threads_start(WindowsGuestThread *main, KernelProcess *process) {
-    *main = (WindowsGuestThread){.task = {.process = process, .tid = process->pid}, .tid = (uint32_t)process->pid};
+    main->task.process = process;
+    main->task.tid = process->pid;
+    main->tid = (uint32_t)process->pid;
     AcquireSRWLockExclusive(&registry.lock);
     registry.last_tid = main->tid;
     link_thread(main);

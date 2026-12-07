@@ -3,10 +3,12 @@
 
 #include "../host/win32/worker.h"
 #include "../host/win32/broker.h"
+#include "../host/win32/children.h"
 #include "../host/win32/fd_events.h"
 #include "../host/win32/host_file.h"
 #include "../host/win32/host_pipe.h"
 #include "../host/win32/image.h"
+#include "../host/win32/instance.h"
 #include "../host/win32/memory.h"
 #include "../host/win32/mounts.h"
 #include "../host/win32/signals.h"
@@ -21,6 +23,7 @@
 #include "core/event/futex.h"
 #include "../core/guest.h"
 #include "../core/net/unix_socket.h"
+#include "core/task/sys_process.h"
 #include "core/event/pipe.h"
 #include "core/task/program.h"
 #include "core/util/sha256.h"
@@ -67,6 +70,7 @@ static WinThread *thread_of(KernelTask *task) {
 static struct {
     KernelProcess process; // its memory is image.memory
     AArch64ShadowSpace *shadow; // the engine of image.memory
+    WindowsInstance instance; // the process's instance (host/win32/instance.h)
     WindowsImage image;
     GuestFdTable files;
     KernelFiles kernel_files; // the mount table, working directory and umask over `files`
@@ -77,6 +81,7 @@ static struct {
     // (AArch64ShadowHost.wait).
     CONDITION_VARIABLE translated;
     KernelFutexTable futex;
+    KernelFutexWords futex_words; // PI futexes and robust lists: core/'s, waiting in `futex`
     // Guest addresses below 4 GiB are at fixed_bias + address on the host when redirect_low_window
     // is set: a fixed-address program whose own addresses Windows has taken runs from the
     // reservation [reservation, reservation + reservation_size) (place_fixed).
@@ -337,38 +342,10 @@ static int64_t exec_guest(WinThread *thread, const uint64_t args[6]) {
 static int64_t clone_thread(WinThread *parent, const uint64_t args[6]);
 
 
-// This worker has no instance (it is its only process): its AF_UNIX socket pairs are the core's
-// over an area of its own, made at the first (core/net/unix_socket.h). No other process wakes it.
-static KernelUnix *private_unix_sockets(void) {
-    static KernelUnix view;
-    static KernelWake wake;
-    static KernelProcessTable table = {.self = 1};
-    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
-    static int ready;
-    BOOL pending;
-    if (!InitOnceBeginInitialize(&once, 0, &pending, NULL)) return NULL;
-    if (pending) {
-        KernelUnixArea *area = calloc(1, sizeof(*area));
-        KernelUnixData *data = calloc(1, sizeof(*data));
-        if (area && data) {
-            kernel_unix_format(area);
-            kernel_wake_init(&wake, NULL, &table, NULL, NULL);
-            kernel_unix_attach(&view, area, data, &table, &wake);
-            ready = 1;
-        } else {
-            free(area);
-            free(data);
-        }
-        InitOnceComplete(&once, 0, NULL);
-    }
-    return ready ? &view : NULL;
-}
-
 static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t args[6]) {
     WinThread *thread = thread_of(task);
     GuestMemory *memory = &win_engine.image.memory;
     switch (op) {
-    case GUEST_GETPID: return task->process->pid;
     case GUEST_GETTID: return thread->guest.tid;
     case GUEST_SET_TID_ADDRESS:
         if (args[0] && ((args[0] & 3) ||
@@ -378,7 +355,6 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
         thread->guest.clear_tid = args[0];
         return thread->guest.tid;
     case GUEST_CLONE_THREAD: return clone_thread(thread, args);
-    case GUEST_GETPPID: return 0; // the instance's only process: its parent is outside it
     case GUEST_EXECVE: return exec_guest(thread, args);
     case GUEST_BRK: return (int64_t)win_engine.image.brk;
     case GUEST_FUTEX:
@@ -405,9 +381,8 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
         int fds[2];
         if (guest_memory_prefix(memory, (GuestAddress){args[3]}, sizeof(fds), GUEST_WRITE) != sizeof(fds))
             return -LINUX_EFAULT;
-        KernelUnix *view = private_unix_sockets();
-        if (!view) return -LINUX_ENOMEM;
-        int err = kernel_unix_socketpair_files(view, &win_engine.files, (uint32_t)args[1], fds);
+        int err = kernel_unix_socketpair_files(win_engine.instance.local.instance.unix_sockets, &win_engine.files,
+                                               (uint32_t)args[1], fds);
         if (err) return err;
         memcpy(guest_memory_data(memory, args[3]), fds, sizeof(fds));
         return 0;
@@ -497,7 +472,7 @@ static int64_t clone_thread(WinThread *parent, const uint64_t args[6]) {
     if (args[1]) child->arch.saved_sp = args[1];
     child->arch.tls = (args[0] & KERNEL_CLONE_SETTLS) ? args[4] : parent->arch.tls;
     if (args[0] & KERNEL_CLONE_CHILD_CLEARTID) child->guest.clear_tid = args[3];
-    uint32_t tid = windows_thread_add(&child->guest, &parent->guest, 0);
+    uint32_t tid = windows_thread_add(&child->guest, &parent->guest, (uint32_t)args[5]); // the table's
     HANDLE native = CreateThread(NULL, 0, win_thread_entry, child, 0, NULL);
     if (!native) {
         windows_thread_remove(&child->guest);
@@ -516,19 +491,25 @@ static void dump_stats_if_enabled(void) {
     fprintf(stderr, "elfrun-win-arm64 stats: syscalls=%llu %s\n", (unsigned long long)win_engine.syscalls, line);
 }
 
+// The process ends with `status`, with win_engine.lock held: it leaves the instance's table, its
+// files close, and the broker publishes the wait status with the final CPU times once the job
+// reports that it has ended.
+// Mirror: worker/win32_x86_64.c:exit_process
+static _Noreturn void exit_process(unsigned status) {
+    dump_stats_if_enabled();
+    kernel_ptable_begin_exit(&win_engine.instance.local.processes, win_engine.process.pid);
+    guest_fd_table_close_all(&win_engine.files);
+    windows_record_exit_usage(&win_engine.process);
+    ExitProcess(status & 0xff);
+}
+
 // exit and exit_group, with win_engine.lock held. The thread's state stays allocated: its
 // dispatch stack is the one this runs on.
 static _Noreturn void exit_guest(WinThread *thread, GuestSyscallResult result) {
-    if (result.exited == GUEST_EXIT_PROCESS) {
-        dump_stats_if_enabled();
-        ExitProcess((UINT)result.value);
-    }
+    if (result.exited == GUEST_EXIT_PROCESS) exit_process((unsigned)result.value);
     aarch64_shadow_thread_exit(&thread->arch);
     windows_thread_clear_tid(&thread->guest, &win_engine.futex);
-    if (!windows_thread_remove(&thread->guest)) {
-        dump_stats_if_enabled();
-        ExitProcess((UINT)result.value);
-    }
+    if (!windows_thread_remove(&thread->guest)) exit_process((unsigned)result.value);
     kernel_task_unlink(&thread->guest.task); // which wakes a freeze waiting for it
     HANDLE host = thread->host;
     __atomic_store_n(&thread->host, NULL, __ATOMIC_RELEASE); // out of the registry: no kick uses it
@@ -595,15 +576,23 @@ static int reject(const char *message) {
     return 125;
 }
 
-static int64_t win_vfs_pid(void) { return (int64_t)GetCurrentProcessId(); }
-static int64_t win_vfs_ppid(void) { return 0; }
+static int64_t win_vfs_pid(void) { return win_engine.process.pid; }
+static int64_t win_vfs_ppid(void) { return windows_instance_parent(&win_engine.instance, win_engine.process.pid); }
 
-// The process, with nothing in it yet (start_guest, restore_guest). NULL, or what failed.
-static const char *open_process(void) {
+// What of win_engine.process is the instance's (host/win32/instance.h).
+static const WindowsInstanceMember instance_member = {
+    .process = &win_engine.process, .memory = &win_engine.image.memory, .futex = &win_engine.futex,
+    .futex_words = &win_engine.futex_words, .mounts = &win_engine.mounts};
+
+// The process, with nothing in it yet but its part in the instance `options` name (start_guest,
+// restore_guest). NULL, or what failed.
+static const char *open_process(const WindowsWorkerOptions *options) {
     win_engine.process = (KernelProcess){
-        .machine = GUEST_AARCH64, .pid = (int32_t)GetCurrentProcessId(), .abi = &guest_abi_aarch64,
-        .memory = &win_engine.image.memory};
+        .machine = GUEST_AARCH64, .abi = &guest_abi_aarch64, .memory = &win_engine.image.memory};
     win_engine.process.locks.host = &win_arm64_hooks; // KERNEL_LOCKS_HOST: win_engine.lock
+    if (windows_instance_open(&win_engine.instance, options->instance, options->broker, &instance_member,
+                              &win_arm64_hooks))
+        return "cannot set up the process's instance";
     if (windows_signals_init(&win_engine.process, &win_arm64_hooks, NULL)) return "cannot set up signals";
     windows_threads_set_kick(kick_thread);
     if (!(win_engine.shadow = aarch64_shadow_init(&shadow_host))) return "cannot start the engine";
@@ -633,6 +622,8 @@ static int run_main_thread(WinThread *main_thread, const WindowsWorkerOptions *o
                          FALSE, 0))
         return reject("cannot open the guest's first thread");
     kernel_task_link(&main_thread->guest.task);
+    if (windows_snapshot_join(windows_process_table_section(), &snapshot_process, options->control != INVALID_HANDLE_VALUE))
+        return reject("cannot join the session checkpoint coordinator");
     if (windows_snapshot_control(options->control, &snapshot_process)) return reject("cannot start the control channel");
     win_engine.started = 1;
     uint64_t pc = main_thread->start_pc;
@@ -681,11 +672,12 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
 // only if it cannot.
 // Mirror: worker/win32_x86_64.c:restore_guest
 static int restore_guest(const WindowsWorkerOptions *options) {
-    const char *failure = open_process();
+    const char *failure = open_process(options);
     if (failure) return reject(failure);
     char message[320];
-    failure = windows_snapshot_restore(options->snapshot, &snapshot_process, options->remap, &aarch64_isa_translator,
-                                       restore_thread, &restoring, &win_engine.isa, message, sizeof(message));
+    failure = windows_snapshot_restore_member(options->snapshot, options->snapshot_index, &snapshot_process,
+                                              options->remap, &aarch64_isa_translator, restore_thread, &restoring,
+                                              &win_engine.isa, message, sizeof(message));
     if (failure) return reject(failure);
     guest_cpu_features_text(&win_engine.cpu, win_engine.cpu_features, sizeof(win_engine.cpu_features));
     for (size_t index = 0; index < restoring.count; ++index) {
@@ -722,12 +714,15 @@ static int start_guest(const WindowsWorkerOptions *options) {
     if (error == -LINUX_E2BIG) return reject("guest arguments exceed stack capacity");
     if (error) return reject("cannot load the program into the AArch64 guest");
 
-    const char *failure = open_process();
+    const char *failure = open_process(options);
     if (failure) return reject(failure);
     win_engine.process.vdso_sigreturn = guest_vdso_arm64_sigreturn(win_engine.image.vdso).value;
     if (kernel_signal_set_cpu(&win_engine.process, &win_engine.cpu)) return reject("the guest's CPU has no signal frame layout");
     WinThread *main_thread = alloc_thread_state(); // after the program decided fixed_bias
     if (!main_thread) return reject("cannot allocate the main thread");
+    main_thread->guest.task.process = &win_engine.process;
+    if (windows_instance_join(&win_engine.instance, &main_thread->guest.task, 0, &win_engine.program.exec))
+        return reject("cannot add the process to its instance");
     windows_threads_start(&main_thread->guest, &win_engine.process);
     set_entry_state(main_thread, entry, sp);
     return run_main_thread(main_thread, options);
@@ -736,10 +731,13 @@ static int start_guest(const WindowsWorkerOptions *options) {
 int windows_run_worker(const WindowsWorkerOptions *options) {
     int restoring_snapshot = options->snapshot != INVALID_HANDLE_VALUE;
     if (!restoring_snapshot && !options->argc) return reject("worker requires a guest program");
+    if (options->instance == INVALID_HANDLE_VALUE || !options->broker) return reject("worker requires its instance");
     linux_trace_set_mask(linux_trace_parse_env(options->trace));
     win_engine.stats = options->stats;
     if (kernel_identity_setup(options->user, options->allow_setuid ? "1" : NULL))
         return reject("--user takes UID or UID:GID");
+    const char *setting_error = windows_instance_configure(&win_engine.instance, options->egress, options->dns);
+    if (setting_error) return reject(setting_error);
     // The CPU the guest is shown: a named baseline is also its instruction set, which the
     // translator holds it to (arch/aarch64/insn_isa.h).
     int baseline = options->cpu ? guest_cpu_baseline_parse(GUEST_AARCH64, options->cpu)
@@ -763,9 +761,6 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
         failure = windows_mounts_mount(&win_engine.mounts, &win_engine.kernel_files, &win_engine.files, GUEST_AARCH64,
                                        &win_engine.image.memory, win_vfs_pid, win_vfs_ppid, &win_arm64_hooks);
     if (failure) return reject(failure);
-    if (options->broker && (windows_broker_join(options->broker) ||
-        windows_serial_devices(&win_engine.mounts.vfs.dev.serial, &win_arm64_hooks)))
-        return reject("cannot set up the instance's serial devices");
     win_engine.mounts.vfs.proc.cpu_features = win_engine.cpu_features;
     // The snapshot has the descriptors, the standard streams among them, and the CPU.
     if (restoring_snapshot) return restore_guest(options);
