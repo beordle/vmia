@@ -2,7 +2,9 @@
 #include <CoreGraphics/CGGeometry.h>
 #include <IOKit/IOKitLib.h>
 #include <IOSurface/IOSurface.h>
+#include <bsm/audit.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <mach/mach.h>
 #include <fcntl.h>
 #include <spawn.h>
@@ -13,6 +15,39 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+static int verify_registry_and_audit_policy(io_registry_entry_t platform, io_registry_entry_t resources) {
+    struct SandboxProfile;
+    void *library = dlopen("/usr/lib/libsandbox.1.dylib", RTLD_LAZY);
+    if (!library) return 1;
+    struct SandboxProfile *(*compile)(const char *, void *, char **) = dlsym(library, "sandbox_compile_string");
+    int (*apply)(struct SandboxProfile *) = dlsym(library, "sandbox_apply");
+    void (*release)(struct SandboxProfile *) = dlsym(library, "sandbox_free_profile");
+    if (!compile || !apply || !release) return 1;
+    struct SandboxProfile *profile = compile(
+        "(version 1) (allow default) (deny iokit-get-properties (iokit-property \"model\")) "
+        "(deny system-audit)", NULL, NULL);
+    if (!profile) return 1;
+    int result = apply(profile);
+    release(profile);
+    if (result) return 1;
+    au_asflgs_t flags;
+    if (auditon(A_GETSFLAGS, &flags, sizeof(flags)) != -1 || errno != EPERM) return 1;
+    CFTypeRef model = IORegistryEntryCreateCFProperty(platform, CFSTR("model"), NULL, 0);
+    if (model) {
+        CFRelease(model);
+        return 1;
+    }
+    CFMutableDictionaryRef all;
+    if (IORegistryEntryCreateCFProperties(platform, &all, NULL, 0)) return 1;
+    int exposed = CFDictionaryContainsKey(all, CFSTR("model"));
+    CFRelease(all);
+    if (exposed) return 1;
+    CFTypeRef allowed = IORegistryEntryCreateCFProperty(resources, CFSTR("IOKit"), NULL, 0);
+    if (!allowed) return 1;
+    CFRelease(allowed);
+    return 0;
+}
 
 static int verify_iterator(io_iterator_t iterator, uint64_t expected) {
     if (!iterator || !IOIteratorIsValid(iterator)) return 1;
@@ -381,6 +416,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "IOSurface transfer verification failed at %d\n", transfer);
         return 13;
     }
+    if (verify_registry_and_audit_policy(platform, path_entry)) return 15;
     if (IOObjectRelease(root) || IOObjectRelease(platform) || IOObjectRelease(path_entry) ||
         mach_port_deallocate(mach_task_self(), main_port)) return 10;
 

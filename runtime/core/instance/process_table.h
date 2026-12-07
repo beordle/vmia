@@ -486,6 +486,8 @@ int kernel_ptable_darwin_sandbox_info(KernelProcessTable *table, int32_t pid, co
 struct DarwinSandboxIOClient;
 int kernel_ptable_darwin_sandbox_iokit_open(KernelProcessTable *table, int32_t pid,
                                           const struct DarwinSandboxIOClient *client);
+int kernel_ptable_darwin_sandbox_iokit_property(KernelProcessTable *table, int32_t pid, const char *key);
+int kernel_ptable_darwin_sandbox_audit(KernelProcessTable *table, int32_t pid);
 static inline uint32_t kernel_darwin_pid_version(uint64_t identity) {
     return identity ? (uint32_t)((identity - 1) % INT32_MAX) + 1 : 0;
 }

@@ -719,6 +719,8 @@ static DarwinAuditInfo darwin_audit_query(KernelTask *task, const DarwinHost *da
 
 static int darwin_auditon(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]) {
     enum { GET_SESSION_INFO = 32, GET_SESSION_FLAGS = 39 };
+    int access = kernel_ptable_darwin_sandbox_audit(kernel_cred_table(task->process), task->process->pid);
+    if (access) return access > 0 ? -LINUX_EPERM : access;
     const GuestMemory *memory = task->process->memory;
     DarwinAuditInfo info = darwin_audit_query(task, darwin);
     switch (args[0]) {
@@ -4152,6 +4154,8 @@ static int darwin_iokit_property_rpc(KernelTask *task, const GuestHost *host, ui
                                      int dictionary) {
     const GuestMemory *memory = task->process->memory;
     const DarwinRegistryEntry *entry = &darwin_io_registry[object];
+    KernelProcessTable *table = kernel_cred_table(task->process);
+    int32_t pid = task->process->pid;
     const DarwinIOProperty *properties = entry->properties;
     size_t count = entry->property_count;
     uint32_t status = 0;
@@ -4162,6 +4166,8 @@ static int darwin_iokit_property_rpc(KernelTask *task, const GuestHost *host, ui
         uint32_t options;
         if (!plane || !key || arg_size != sizeof(options) + sizeof(buffer)) {
             status = DARWIN_IO_RETURN_BAD_ARGUMENT;
+        } else if (kernel_ptable_darwin_sandbox_iokit_property(table, pid, key)) {
+            status = DARWIN_IO_RETURN_NOT_PERMITTED;
         } else {
             memcpy(&options, args, sizeof(options));
             args += sizeof(options);
@@ -4174,6 +4180,16 @@ static int darwin_iokit_property_rpc(KernelTask *task, const GuestHost *host, ui
     if (!status && arg_size != sizeof(buffer)) status = DARWIN_IO_RETURN_BAD_ARGUMENT;
     if (status) return darwin_iokit_reply(memory, address, capacity, header, status, NULL, 0);
 
+    // The registry's property lists are fixed. A dictionary exposes only the permitted keys.
+    DarwinIOProperty visible[dictionary && count ? count : 1];
+    if (dictionary) {
+        size_t allowed = 0;
+        for (size_t i = 0; i < count; ++i)
+            if (!kernel_ptable_darwin_sandbox_iokit_property(table, pid, properties[i].key))
+                visible[allowed++] = properties[i];
+        properties = visible;
+        count = allowed;
+    }
     uint8_t data[DARWIN_IO_INBAND_MAX];
     uint32_t size = (uint32_t)darwin_iokit_properties(data, sizeof(data), properties, count, dictionary);
     if (!size) return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NO_MEMORY, NULL, 0);

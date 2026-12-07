@@ -442,7 +442,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
     enum { OPERATIONS = 195, MACH_RULE = 1, PATH_RULE = 2, CREATE_RULE = 4,
            SHM_RULE = 8, FSCTL_RULE = 16, IO_OPEN_RULE = 32, TARGET_RULE = 64, SYSCTL_RULE = 128,
            EXEC_RULE = 256, SOCKET_RULE = 512, PREFERENCE_RULE = 1024, NOTIFICATION_RULE = 2048,
-           SYSTEM_INFO_RULE = 4096 };
+           SYSTEM_INFO_RULE = 4096, IO_PROPERTY_RULE = 8192 };
     if (schema != DARWIN_SANDBOX_MACOS_25A362 || !profile->bytes || profile->operations != OPERATIONS)
         return -LINUX_EOPNOTSUPP;
     const uint16_t required[OPERATIONS] = {
@@ -474,6 +474,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         [DARWIN_SANDBOX_FILE_WRITE_OWNER] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_TIMES] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_XATTR] = PATH_RULE,
+        [DARWIN_SANDBOX_IO_GET_PROPERTIES] = IO_PROPERTY_RULE,
         // The compiler folds the IOKit open family into the user-client operation.
         [DARWIN_SANDBOX_IO_OPEN] = IO_OPEN_RULE,
         [DARWIN_SANDBOX_IO_OPEN_USER_CLIENT] = IO_OPEN_RULE,
@@ -518,6 +519,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
                             i == DARWIN_SANDBOX_IOPOLICY_GET || i == DARWIN_SANDBOX_IOPOLICY_SET ||
                             i == DARWIN_SANDBOX_NETWORK_INBOUND || i == DARWIN_SANDBOX_SYSTEM_SOCKET ||
                             i == DARWIN_SANDBOX_PROCESS_LISTPIDS ||
+                            i == DARWIN_SANDBOX_SYSTEM_AUDIT ||
                             i == DARWIN_SANDBOX_SYSTEM_DEBUG ||
                             i == DARWIN_SANDBOX_SOCKET_OPTION_GET || i == DARWIN_SANDBOX_SOCKET_OPTION_SET ||
                             i == DARWIN_SANDBOX_CS_DER_GET || i == DARWIN_SANDBOX_CS_STATUS_GET)) continue;
@@ -538,7 +540,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
             else if (action >= 0)
                 coverage[i] = MACH_RULE | PATH_RULE | CREATE_RULE | SHM_RULE | FSCTL_RULE | IO_OPEN_RULE |
                               TARGET_RULE | SYSCTL_RULE | EXEC_RULE | SOCKET_RULE | PREFERENCE_RULE |
-                              NOTIFICATION_RULE | SYSTEM_INFO_RULE;
+                              NOTIFICATION_RULE | SYSTEM_INFO_RULE | IO_PROPERTY_RULE;
             continue;
         }
         unsigned yes = read16(node + 4), no = read16(node + 6);
@@ -575,6 +577,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         else if (node[1] == DARWIN_SANDBOX_INFO_TYPE) rule = SYSTEM_INFO_RULE;
         else if (node[1] == SOCKET_CONTROL_NAME) rule = SOCKET_RULE;
         else if (node[1] == DARWIN_SANDBOX_POSIX_NAME) rule = SHM_RULE;
+        else if (node[1] == DARWIN_SANDBOX_IOKIT_PROPERTY) rule = IO_PROPERTY_RULE;
         else if (node[1] == IOKIT_ENTRY_CLASS || node[1] == IOKIT_CONNECTION) rule = IO_OPEN_RULE;
         else if (node[1] == DARWIN_SANDBOX_SYSCTL_NAME) rule = SYSCTL_RULE;
         else if (darwin_sandbox_is_name_filter(node[1])) rule = MACH_RULE;
@@ -650,7 +653,8 @@ static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigne
         } else {
             if (filter == DARWIN_SANDBOX_PATH || filter == DARWIN_SANDBOX_POSIX_NAME ||
                 filter == DARWIN_SANDBOX_SYSCTL_NAME || filter == DARWIN_SANDBOX_PREFERENCE_DOMAIN ||
-                filter == DARWIN_SANDBOX_NOTIFICATION_NAME || filter == DARWIN_SANDBOX_INFO_TYPE) {
+                filter == DARWIN_SANDBOX_NOTIFICATION_NAME || filter == DARWIN_SANDBOX_INFO_TYPE ||
+                filter == DARWIN_SANDBOX_IOKIT_PROPERTY) {
                 if (node[1] != filter) return -LINUX_EOPNOTSUPP;
             } else if (!darwin_sandbox_is_name_filter(node[1])) {
                 return -LINUX_EOPNOTSUPP;
@@ -679,7 +683,8 @@ int darwin_sandbox_iokit_open_decision(const DarwinSandboxProfile *profile, cons
 
 int darwin_sandbox_name_decision(const DarwinSandboxProfile *profile, unsigned operation,
                                  unsigned filter, const char *name) {
-    if (filter != DARWIN_SANDBOX_NO_FILTER && filter != DARWIN_SANDBOX_POSIX_NAME &&
+    const int property = operation == DARWIN_SANDBOX_IO_GET_PROPERTIES && filter == DARWIN_SANDBOX_IOKIT_PROPERTY;
+    if (filter != DARWIN_SANDBOX_NO_FILTER && filter != DARWIN_SANDBOX_POSIX_NAME && !property &&
         filter != DARWIN_SANDBOX_SYSCTL_NAME && !darwin_sandbox_is_name_filter(filter) &&
         !darwin_sandbox_service_filter(operation, filter)) return -LINUX_EINVAL;
     if (filter == DARWIN_SANDBOX_NO_FILTER &&
