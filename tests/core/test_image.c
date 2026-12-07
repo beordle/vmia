@@ -52,6 +52,9 @@ static int host_protect(const MmSpace *space, uint64_t start, uint64_t size, uns
     return 0;
 }
 static const MmHost mappings = {.map = host_map, .unmap = host_unmap, .protect = host_protect};
+// A host that maps a file's pages wherever a page of it starts (MmHost.file_granule), as Linux.
+static const MmHost page_mappings = {.map = host_map, .unmap = host_unmap, .protect = host_protect,
+                                     .file_granule = 4096};
 
 // ---- The instance, with a broker that holds a duplicate of each handle --------------------------
 
@@ -124,8 +127,11 @@ typedef struct {
 static int64_t nanoseconds(KernelTimespec time) { return time.sec * 1000000000 + time.nsec; }
 
 // Loads guest file `path` as a loader does, through `with` (NULL: no instance), and checks that the
-// memory holds its segments, each from the start of its first file page, with zeros elsewhere.
-static Loaded load(const char *path, Instance *with, int change_after_read) {
+// memory holds its segments, each from the start of its first file page, with zeros elsewhere: but
+// on the rest of a segment's last page when the file's own pages are mapped (`direct`), which hold
+// the file's next bytes there unless the segment's memory goes on (its bss), as Linux's loader
+// leaves them.
+static Loaded load_as(const char *path, Instance *with, int change_after_read, int direct) {
     KernelFileBytes bytes;
     GuestFileDescription *file = NULL;
     Loaded loaded = {0};
@@ -158,6 +164,8 @@ static Loaded load(const char *path, Instance *with, int change_after_read) {
         for (; at < start; ++at) CHECK_EQ(memory[at], 0);
         CHECK_EQ(memcmp(memory + start, bytes.data + offset, (size_t)filled), 0);
         at = start + filled;
+        uint64_t mask = guest.page_size - 1;
+        if (direct && filled && plan.regions[i].size <= plan.file_segments[i].size) at = (at + mask) & ~mask;
     }
     for (; at < high - low; ++at) CHECK_EQ(memory[at], 0);
     size_t index;
@@ -172,6 +180,25 @@ static Loaded load(const char *path, Instance *with, int change_after_read) {
     kernel_file_bytes_release(&bytes);
     guest_file_release(file);
     return loaded;
+}
+
+static Loaded load(const char *path, Instance *with, int change_after_read) {
+    return load_as(path, with, change_after_read, 0);
+}
+
+// Whether the host has the file's pages at `address`, not memory of its own (/proc/self/maps).
+static int file_pages_at(uint64_t address) {
+    FILE *maps = fopen("/proc/self/maps", "r");
+    char line[512];
+    int found = 0;
+    while (maps && fgets(line, sizeof(line), maps)) {
+        unsigned long start, end, inode;
+        // A memfd (a host memory object) has an inode too: its name tells it from a file.
+        if (sscanf(line, "%lx-%lx %*s %*x %*s %lu", &start, &end, &inode) == 3 && address >= start && address < end)
+            found = inode != 0 && !strstr(line, "/memfd:");
+    }
+    if (maps) fclose(maps);
+    return found;
 }
 
 static unsigned kind_of(KernelObjectId object) {
@@ -249,6 +276,37 @@ int main(void) {
     CHECK_EQ(kernel_object_valid(host.object), settled);
     unlink(host_path);
     rmdir(scratch_directory);
+
+    // A host that maps files page by page maps a host file's own pages: no copy, no memory object
+    // for the broker to hold, and the image still named in the instance, a slot of its own (direct).
+    space.host = &page_mappings;
+    int before = views;
+    held = holds;
+    Loaded direct = load_as("/true", instance, 0, 1);
+    CHECK(views > before);
+    CHECK_EQ(holds, held);
+    CHECK(file_pages_at(direct.base));
+    CHECK_EQ(kind_of(direct.object), KERNEL_OBJECT_IMAGE);
+    Loaded again = load_as("/true", instance, 0, 1);
+    CHECK(kernel_object_same(direct.object, again.object));
+    KernelImageKey key;
+    int persistent = 0;
+    KernelObjectKey name;
+    CHECK_EQ(kernel_object_key(instance->objects, direct.object, &name), 0);
+    CHECK_EQ(kernel_image_identity(instance, name.key[0], name.key[1], &key, &persistent), 0);
+    CHECK_EQ(persistent, 1);
+    // Once no process maps it (`third` still did, from the copy), it is not live.
+    CHECK_EQ(mm_unmap(&space, third.base, third.span), 0);
+    CHECK_EQ(mm_unmap(&space, direct.base, direct.span), 0);
+    CHECK(kernel_object_live(instance->objects, again.object));
+    CHECK_EQ(mm_unmap(&space, again.base, again.span), 0);
+    CHECK(!kernel_object_live(instance->objects, again.object));
+    // A tmpfs file has no host file's pages: its image is the instance's memory object, as before.
+    held = holds;
+    Loaded copied = load_as("/tmp/true", instance, 0, 0);
+    CHECK(!file_pages_at(copied.base));
+    CHECK_EQ(kind_of(copied.object), KERNEL_OBJECT_IMAGE);
+    space.host = &mappings;
 
     // Without an instance, every load copies.
     int mapped = views;

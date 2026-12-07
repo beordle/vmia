@@ -77,7 +77,9 @@ typedef struct {
     // instance's). Persisted translations of the image's code need it
     // (refactor/30-persistent-translations.md).
     uint32_t persistent;
-    uint32_t reserved;
+    // The image has no memory object: the processes map its file's pages themselves
+    // (kernel_image_fill's direct way), and the slot only names the image (its object, its key).
+    uint32_t direct;
     KernelImageKey key;
 } KernelImageSlot;
 

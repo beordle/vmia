@@ -111,7 +111,7 @@ static KernelImageSlot *oldest_idle(Instance *instance, uint64_t *idle_bytes) {
     for (size_t i = 0; i < KERNEL_IMAGES; ++i) {
         KernelImageSlot *slot = &table->slots[i];
         if (!slot->used || !idle(instance, slot)) continue;
-        *idle_bytes += slot->key.span;
+        if (!slot->direct) *idle_bytes += slot->key.span;
         if (!oldest || slot->last_use < oldest->last_use) oldest = slot;
     }
     return oldest;
@@ -119,7 +119,7 @@ static KernelImageSlot *oldest_idle(Instance *instance, uint64_t *idle_bytes) {
 
 // Frees `slot`, whose broker hold goes into `released` (the caller gives it back once unlocked).
 static void evict(KernelImageSlot *slot, int64_t *released, size_t *count) {
-    released[(*count)++] = slot->handle;
+    if (!slot->direct) released[(*count)++] = slot->handle;
     slot->used = 0;
     slot->handle = 0;
 }
@@ -130,8 +130,8 @@ static int lookup(Instance *instance, const KernelImageKey *key, KernelObjectId 
     KernelImageTable *table = instance->images;
     lock(instance);
     KernelImageSlot *slot = find(table, key);
-    int error = slot ? 0 : -LINUX_ENOENT;
-    if (slot) {
+    int error = slot && !slot->direct ? 0 : -LINUX_ENOENT; // a direct one holds no bytes to map
+    if (!error) {
         KernelObjectKey object_name = object_key(table, slot);
         error = kernel_object_get(instance->objects, &object_name, object);
         if (!error) {
@@ -147,7 +147,8 @@ static int lookup(Instance *instance, const KernelImageKey *key, KernelObjectId 
 // (*object; none when the object table is full: the image is published all the same). Images no
 // process maps make room. 0, or -LINUX_EEXIST when another process published it first, or
 // -LINUX_ENOSPC when every slot's image is mapped.
-static int publish(Instance *instance, const KernelImageKey *key, int persistent, int64_t hold, KernelObjectId *object) {
+static int publish(Instance *instance, const KernelImageKey *key, int persistent, int direct, int64_t hold,
+                   KernelObjectId *object) {
     KernelImageTable *table = instance->images;
     int64_t released[KERNEL_IMAGES];
     size_t released_count = 0;
@@ -168,7 +169,8 @@ static int publish(Instance *instance, const KernelImageKey *key, int persistent
     if (!error && !slot) error = -LINUX_ENOSPC;
     if (!error) {
         *slot = (KernelImageSlot){.used = 1, .generation = slot->generation + 1, .handle = hold,
-                                  .last_use = ++table->clock, .persistent = (uint32_t)persistent, .key = *key};
+                                  .last_use = ++table->clock, .persistent = (uint32_t)persistent,
+                                  .direct = (uint32_t)direct, .key = *key};
         KernelObjectKey object_name = object_key(table, slot);
         if (kernel_object_get(instance->objects, &object_name, object)) *object = (KernelObjectId){0};
     }
@@ -221,7 +223,7 @@ int kernel_image_acquire(GuestMemory *memory, Instance *instance, const KernelIm
         return 0;
     const GuestFdResource *resource = guest_file_resource(file->file);
     int persistent = resource && guest_resource_host_file(resource);
-    if (publish(instance, &key, persistent, hold, object)) instance->release_handle(instance, hold);
+    if (publish(instance, &key, persistent, 0, hold, object)) instance->release_handle(instance, hold);
     return 0;
 }
 
@@ -239,6 +241,88 @@ int kernel_image_identity(Instance *instance, uint64_t slot, uint64_t generation
     return error;
 }
 
+// ---- The direct way: a host that maps files page by page maps the file's own pages ------------------
+//
+// Where the host maps a private mapping of a file at any page (MmHost.file_granule) and the file's
+// bytes are a host file's (KernelFileOps.backing), each segment is that file's pages, mapped where
+// the image puts them, as Linux's loader maps an ELF file: nothing is copied, a page is read when the
+// guest first touches it, the pages the guest never writes stay the host's page cache, which every
+// process and every instance of the program shares and the host may drop and read again. A segment
+// whose memory goes on past its bytes (bss) has the rest of its last file page zeroed, which makes
+// that page the process's own; the pages after it stay the zeroed memory the caller placed. The
+// regions name the image all the same (KernelImageSlot.direct: a slot without bytes), so that what
+// knows code by its image (the engine's shared translations, refactor/27) knows it so here too.
+
+// The image's name in the instance for a process that maps its file itself: a hold of its object
+// (*object). 0, or a negative Linux errno (no name: the regions then name nothing).
+static int name_direct(Instance *instance, const KernelImageKey *key, int persistent, KernelObjectId *object) {
+    for (int tries = 0; tries < 2; ++tries) {
+        lock(instance);
+        KernelImageSlot *slot = find(instance->images, key);
+        int error = -LINUX_ENOENT;
+        if (slot) {
+            KernelObjectKey name = object_key(instance->images, slot);
+            if (!(error = kernel_object_get(instance->objects, &name, object))) slot->last_use = ++instance->images->clock;
+        }
+        unlock(instance);
+        if (slot) return error;
+        error = publish(instance, key, persistent, 1, -1, object);
+        if (error != -LINUX_EEXIST) return error;
+    }
+    return -LINUX_EEXIST;
+}
+
+// The image of `plan` mapped from its file's own pages from `base` (its first page, `low` in the
+// file's addresses), over the memory the caller placed: 0, or a negative Linux errno, with the range
+// as the caller made it again (zeroed, read and write) when the error is -LINUX_ENOTSUP, the
+// direct way not taken.
+static int fill_direct(const MmSpace *space, Instance *instance, const KernelImageFile *file, const ElfImage *plan,
+                       uint64_t base, uint64_t low, uint64_t span, unsigned permissions) {
+    GuestMemory *memory = space->memory;
+    uint64_t page = memory->page_size, mask = page - 1;
+    const GuestFdResource *resource = file->file ? guest_file_resource(file->file) : NULL;
+    const GuestFdResource *host = resource ? guest_resource_host_file(resource) : NULL;
+    int64_t handle;
+    uint64_t at;
+    if (!space->host->file_granule || page % space->host->file_granule || !host || !host->ops->backing ||
+        host->ops->backing(host->metadata, &handle, &at) || at % page)
+        return -LINUX_ENOTSUP;
+    // Each segment's bytes start where its address does on a page, as every linker lays them out.
+    for (size_t i = 0; i < plan->region_count; ++i)
+        if (plan->file_segments[i].size && (plan->file_segments[i].offset & mask) != (plan->regions[i].start.value & mask))
+            return -LINUX_ENOTSUP;
+    // The file must be what was planned; and named in the instance when its identity stays its bytes'.
+    KernelStat status;
+    if (kernel_file_stat(file->file, &status) || !same_file(&status, &file->bytes->status)) return -LINUX_ENOTSUP;
+    KernelObjectId object = {0};
+    KernelImageKey key = key_of(&status, page, span);
+    int named = instance && instance->images && instance->objects && memory->objects == instance->objects &&
+                kernel_file_settled(&status, file->bytes->read_ns, granularity(file->file)) &&
+                !name_direct(instance, &key, 1, &object);
+    MmSource source = {.host_file = handle, .length = (uint64_t)status.size, .writable = 1};
+    int error = 0;
+    for (size_t i = 0; i < plan->region_count && !error; ++i) {
+        uint64_t address = plan->regions[i].start.value, offset = plan->file_segments[i].offset;
+        uint64_t bytes = plan->file_segments[i].size, lead = address & mask;
+        if (!bytes) continue;
+        uint64_t start = base + (address - lead - low), size = (bytes + lead + mask) & ~mask;
+        error = space->host->map(space, start, size, mm_host_access(permissions), MM_REPLACE, &source,
+                                 at + offset - lead);
+        // The process holds the object once; every region of the image names it.
+        if (!error) error = named ? mm_record_map_object(memory, start, size, permissions, object, start - base)
+                                  : mm_record_map(memory, start, size, permissions);
+        // The bss's first part, on the segment's last file page: zero, as Linux's loader makes it.
+        uint64_t end = address + bytes;
+        if (!error && plan->regions[i].size > bytes && (end & mask))
+            memset(guest_memory_data(memory, base + (end - low)), 0, (size_t)(page - (end & mask)));
+    }
+    // On an error, back to the memory the caller placed, for the copy.
+    int placed = error && !space->host->map(space, base, span, mm_host_access(permissions), MM_REPLACE, NULL, 0) &&
+                 !mm_record_map(memory, base, span, permissions);
+    if (error && named) kernel_objects_unlisted(memory, object); // no region names it now
+    return !error ? 0 : placed ? -LINUX_ENOTSUP : error;
+}
+
 int kernel_image_fill(const MmSpace *space, Instance *instance, const KernelImageFile *file, const ElfImage *plan,
                       uint64_t base) {
     GuestMemory *memory = space->memory;
@@ -249,6 +333,7 @@ int kernel_image_fill(const MmSpace *space, Instance *instance, const KernelImag
     size_t index;
     if (!mm_find_region(memory, base, &index)) return -LINUX_EINVAL;
     unsigned permissions = memory->regions[index].permissions;
+    if ((error = fill_direct(space, instance, file, plan, base, low, span, permissions)) != -LINUX_ENOTSUP) return error;
     int64_t handle = -1;
     KernelObjectId object;
     if (!kernel_image_acquire(memory, instance, file, plan, &handle, &object)) {
