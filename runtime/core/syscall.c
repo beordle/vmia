@@ -131,10 +131,17 @@ static int64_t sysv_unmap(void *context, uint64_t address, uint64_t size) {
     return operate(call->task, call->host, GUEST_MUNMAP, (const uint64_t[6]){address, size});
 }
 
+// msgsnd, msgrcv, semop and semtimedop may park (core/event/park.h): until they sleep they have
+// changed nothing a run again would not change the same way.
 static int64_t sysv(KernelTask *task, const GuestHost *host, unsigned operation, const uint64_t args[5]) {
     SysvCall call = {.task = task, .host = host};
     KernelSysvMapper mapper = {.map = sysv_map, .unmap = sysv_unmap, .context = &call};
-    return kernel_sysv_call(task, task->process->memory, &mapper, operation, args);
+    int waits = operation == KERNEL_SYSV_MSGSND || operation == KERNEL_SYSV_MSGRCV ||
+                operation == KERNEL_SYSV_SEMOP || operation == KERNEL_SYSV_SEMTIMEDOP;
+    int was_open = waits ? kernel_park_open(task) : 0;
+    int64_t result = kernel_sysv_call(task, task->process->memory, &mapper, operation, args);
+    if (waits) kernel_park_close(task, was_open);
+    return result;
 }
 
 static int64_t memfd_create(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
