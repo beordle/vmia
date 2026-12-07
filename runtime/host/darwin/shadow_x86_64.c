@@ -40,6 +40,7 @@ typedef struct {
 static CodeBank banks[X86_MAX_BANKS];
 static pthread_key_t state_key;
 static X86ThreadState state;
+static X86ShadowSpace *shadow; // the engine of the process's memory (darwin_x86_shadow_init)
 static _Thread_local uint64_t private_retry_address, private_retry_pc;
 static sigjmp_buf xsave_probe_return;
 static GuestHostCpu darwin_cpu;
@@ -309,7 +310,7 @@ static void on_fault(int signal_number, siginfo_t *info, void *context) {
                     (uc->uc_mcontext->__es.__err & 2);
     if ((signal_number == SIGSEGV && info->si_code == SEGV_ACCERR) || write_bus) {
         uint64_t address = (uintptr_t)info->si_addr;
-        int watched = x86_shadow_write_fault(NULL, address, NULL, NULL);
+        int watched = x86_shadow_write_fault(current->engine, NULL, address, NULL, NULL);
         DarwinPrivateFault fault = darwin_x86_private_write_fault(kernel_current, address);
         if (fault == DARWIN_PRIVATE_COPIED) {
             private_retry_pc = 0;
@@ -361,7 +362,7 @@ void darwin_x86_fault_context(GuestContext *regs, const X86ShadowSignal *event) 
     x86_shadow_fault_context(regs, event);
 }
 
-const char *darwin_x86_shadow_init(GuestMemory *memory, const X86InsnPolicy *policy) {
+const char *darwin_x86_shadow_init(GuestMemory *memory, const X86InsnPolicy *policy, X86ShadowSpace **engine) {
     int plain_xsave = check_rosetta_xstate();
     host_interrupted = 0;
     if (pthread_key_create(&state_key, NULL) || state_key > INT32_MAX / sizeof(void *) ||
@@ -396,7 +397,8 @@ const char *darwin_x86_shadow_init(GuestMemory *memory, const X86InsnPolicy *pol
         .insn = {.random = random_bytes},
         .trace = getenv("ELFRUN_SHADOW_TRACE") != NULL,
     };
-    if (x86_shadow_init(&host)) return "cannot start the x86_64 shadow engine";
+    if (!(shadow = x86_shadow_init(&host))) return "cannot start the x86_64 shadow engine";
+    *engine = shadow;
     const int signals[] = {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE};
     struct sigaction action = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
     sigemptyset(&action.sa_mask);
@@ -447,7 +449,7 @@ _Noreturn void darwin_x86_shadow_run_thread(X86ThreadState *current) {
 
 const char *darwin_x86_shadow_enter(uint64_t rip, uint64_t rsp) {
     DarwinX86ThreadStacks stacks;
-    x86_shadow_thread_init(&state, NULL, rip, rsp);
+    x86_shadow_thread_init(shadow, &state, NULL, rip, rsp);
     if (darwin_x86_shadow_thread_stacks(&state, &stacks)) return "cannot allocate the x86-64 thread stacks";
     darwin_x86_shadow_run_thread(&state);
 }

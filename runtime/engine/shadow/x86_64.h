@@ -134,8 +134,8 @@ typedef struct {
     // direct branch patching. Refreshes the committed executable part of a retired bank after
     // all threads have left it, before that space is reused. Must preserve the mapping and contents.
     void (*refresh_code)(void *address, size_t size);
-    // `size` bytes of read-write memory, zero and page aligned, for the engine's tables; NULL
-    // when there is none.
+    // `size` bytes of read-write memory, zero and page aligned, for the engine's tables and its own
+    // record (X86ShadowSpace); NULL when there is none.
     void *(*allocate_tables)(size_t size);
     // Makes [address, address + size), whole pages of what allocate_tables returned, zero again
     // without writing to them, so that a process a host fork made copies none of them.
@@ -194,12 +194,17 @@ typedef struct {
     int trace;
 } X86ShadowHost;
 
-// Once per process, before any other call. Also sets this engine's ExecHooks on host->memory
-// (core/task/exec_hooks.h); invalidation goes through them.
-// Fails when the host lacks what the instruction policy needs, or XSAVE (the guest's vector
-// state is kept with it). Once per process, which the engine's state starts in as static storage
-// does: zero, and untouched until used (a new worker's pages are faulted in as it runs).
-int x86_shadow_init(const X86ShadowHost *host);
+// The engine of one guest address space: what it translated of the guest code in host->memory, and
+// the threads that run it (X86ThreadState.engine). The host's calls name it, or a thread that runs
+// in it.
+typedef struct X86ShadowSpace X86ShadowSpace;
+
+// Starts the engine of host->memory, before any other call for it, and sets its ExecHooks there
+// (core/task/exec_hooks.h): the memory's changes reach it through them. NULL when the host lacks
+// what the instruction policy needs, or XSAVE (the guest's vector state is kept with it), or memory
+// for the engine. The engine's records come from host->allocate_tables, zero and untouched until
+// used (a new worker's pages are faulted in as it runs).
+X86ShadowSpace *x86_shadow_init(const X86ShadowHost *host);
 // What the guest's RDTSC reads in translated code under `policy`, as the counter of the vDSO's
 // fast clocks (core/task/vdso.h), which read it with RDTSC: the host's TSC (`lfence; rdtsc`, its rate
 // measured) when RDTSC runs as the host does it, the CPU's TSC is invariant and the host keeps its
@@ -235,13 +240,13 @@ void x86_shadow_thread_exit(X86ThreadState *state);
 // In the child of a host fork, under the engine's lock the host holds across the fork: the thread
 // whose state is `state` (NULL: none listed yet) is the only one. The host lets the lock go after
 // (x86_shadow_unlock).
-void x86_shadow_thread_alone(X86ThreadState *state);
+void x86_shadow_thread_alone(X86ShadowSpace *engine, X86ThreadState *state);
 // Drops every translation and gives back the banks (execve), without writing to what it drops.
 // No other thread may run translated code meanwhile.
-void x86_shadow_reset_all(void);
+void x86_shadow_reset_all(X86ShadowSpace *engine);
 // With only one host thread running the engine, drop old translations and set whether new blocks
 // poll for cross-thread safe points.
-void x86_shadow_reset_with_polling(int enabled);
+void x86_shadow_reset_with_polling(X86ShadowSpace *engine, int enabled);
 // A write to guest address `address` faulted with its page read-only, at host registers `regs` (the
 // vector fields unused) and XMM registers `xmm` (NULL when not known; or `regs` NULL): when the page
 // is one the engine watches, the engine either replays the store for the thread (the host's
@@ -253,26 +258,28 @@ void x86_shadow_reset_with_polling(int enabled);
 // CPU runs the bytes the store leaves. 0: the fault is not the engine's.
 // Takes the engine's lock: a host signal handler, not async-signal-safe beyond that.
 enum { X86_WRITE_RETRY = 1, X86_WRITE_REPLAYED = 2 };
-int x86_shadow_write_fault(X86ThreadState *state, uint64_t address, GuestContext *regs,
+int x86_shadow_write_fault(X86ShadowSpace *engine, X86ThreadState *state, uint64_t address, GuestContext *regs,
                            const unsigned char (*xmm)[16]);
-// Sets up a thread's state to start at `rip` with stack `rsp`. dispatch_sp is the host stack the
-// engine's own code runs on for this thread; it must be 16-byte aligned.
-void x86_shadow_thread_init(X86ThreadState *state, void *dispatch_sp, uint64_t rip, uint64_t rsp);
-// Sets up a thread of a snapshot (core/snapshot/snapshot.h) to go on where `record`, the registers
-// GuestAbi.context_encode recorded, says, with FS base `fs_base`. 0, or a negative Linux errno
-// for a record this CPU cannot hold.
-int x86_shadow_thread_restore(X86ThreadState *state, void *dispatch_sp, const unsigned char *record, size_t size,
-                              uint64_t fs_base);
+// Sets up a thread's state to run in `engine`, starting at `rip` with stack `rsp`. dispatch_sp is
+// the host stack the engine's own code runs on for this thread; it must be 16-byte aligned.
+void x86_shadow_thread_init(X86ShadowSpace *engine, X86ThreadState *state, void *dispatch_sp, uint64_t rip,
+                            uint64_t rsp);
+// Sets up a thread of a snapshot (core/snapshot/snapshot.h) to run in `engine` and go on where
+// `record`, the registers GuestAbi.context_encode recorded, says, with FS base `fs_base`. 0, or a
+// negative Linux errno for a record this CPU cannot hold.
+int x86_shadow_thread_restore(X86ShadowSpace *engine, X86ThreadState *state, void *dispatch_sp,
+                              const unsigned char *record, size_t size, uint64_t fs_base);
 // arch_prctl(2)'s ARCH_SET_FS, ARCH_GET_FS, ARCH_SET_GS and ARCH_GET_GS on the thread's state, as
 // Linux answers them (engine/shadow/x86_64_system.c); EINVAL for other codes. Every worker's
 // arch_prctl goes here.
 int64_t x86_shadow_arch_prctl(X86ThreadState *state, uint64_t code, uint64_t argument);
 // The engine's lock, which translation and invalidation hold. A host that forks holds it across
 // the fork, so the child does not inherit it held by a thread the child does not have.
-void x86_shadow_lock(void);
-void x86_shadow_unlock(void);
+void x86_shadow_lock(X86ShadowSpace *engine);
+void x86_shadow_unlock(X86ShadowSpace *engine);
 // Sets up a thread created by clone: `parent`'s guest state at its system call, with RAX 0 (clone's
-// result in the child) and stack `rsp` (the parent's when 0). The dispatch stack is `dispatch_sp`.
+// result in the child) and stack `rsp` (the parent's when 0), in the parent's engine. The dispatch
+// stack is `dispatch_sp`.
 void x86_shadow_thread_clone(X86ThreadState *child, const X86ThreadState *parent, void *dispatch_sp, uint64_t rsp);
 
 // Asks the thread to stop at a safe point before it runs more translated code. Async-signal-safe;
@@ -359,10 +366,10 @@ typedef struct {
 // many threads it could not divert where they were (between two blocks, or in code that changes,
 // whose blocks poll); the host calls it again for those, soon, with no lock held, until it returns
 // 0.
-int x86_shadow_divert_threads(void);
+int x86_shadow_divert_threads(X86ShadowSpace *engine);
 
-X86ShadowStats x86_shadow_stats(void);
+X86ShadowStats x86_shadow_stats(X86ShadowSpace *engine);
 // Writes the statistics as one line to stderr, starting with "elfrun-x86-shadow: stats ".
-void x86_shadow_print_stats(void);
+void x86_shadow_print_stats(X86ShadowSpace *engine);
 
 #endif

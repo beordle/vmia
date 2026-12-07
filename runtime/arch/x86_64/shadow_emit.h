@@ -122,6 +122,9 @@ typedef struct X86ThreadState {
     // The engine's own (engine/shadow/x86_64.c, "Translating outside the lock"): the part of a
     // code bank the thread translates into.
     X86CodeSpace space;
+    // The engine of the guest address space the thread runs in (engine/shadow/x86_64.h), from
+    // x86_shadow_thread_init on.
+    struct X86ShadowSpace *engine;
     // The kernel's task of the thread, whose system calls the engine may answer in the no-vector
     // zone (core/syscall_fast.h); NULL: every call goes to the host (x86_shadow_host_syscall).
     // The host's to set; a new or cloned state has none.

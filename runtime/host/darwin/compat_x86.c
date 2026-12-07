@@ -25,6 +25,7 @@ typedef struct {
     unsigned remaining_blocks;
     int interrupted;
     uint64_t memory_epoch;
+    const X86ThreadState *state; // the thread's, as it runs 32-bit code (darwin_x86_run_compat)
     pid_t pid;
     unsigned long slices;
     int trace;
@@ -81,7 +82,7 @@ static bool map_memory(uc_engine *engine, uc_mem_type type, uint64_t address, in
     CompatCpu *cpu = data;
     if (type == UC_MEM_FETCH_UNMAPPED && leaving_compat(engine)) return false;
 
-    const GuestMemory *memory = x86_shadow_host()->memory;
+    const GuestMemory *memory = x86_shadow_host(cpu->state)->memory;
     const GuestRegion *region = mapped_region(memory, address);
     unsigned required = type == UC_MEM_FETCH_UNMAPPED ? GUEST_EXEC :
                         type == UC_MEM_WRITE_UNMAPPED ? GUEST_WRITE : GUEST_READ;
@@ -201,8 +202,8 @@ static void refresh_mappings(CompatCpu *cpu) {
     int forked = pid != cpu->pid;
     cpu->pid = pid;
     X86CompatMappingChange changes[X86_COMPAT_MAPPING_HISTORY];
-    size_t change_count = x86_shadow_compat_mapping_changes(&cpu->memory_epoch, changes);
-    const GuestMemory *memory = x86_shadow_host()->memory;
+    size_t change_count = x86_shadow_compat_mapping_changes(cpu->state->engine, &cpu->memory_epoch, changes);
+    const GuestMemory *memory = x86_shadow_host(cpu->state)->memory;
     uc_mem_region *regions;
     uint32_t count;
     checked(uc_mem_regions(engine, &regions, &count), "list guest mappings");
@@ -275,6 +276,7 @@ static void save_fpu(uc_engine *engine, X86ThreadState *state) {
 void darwin_x86_run_compat(X86ThreadState *state) {
     CompatCpu *cpu = thread_cpu();
     uc_engine *engine = cpu->engine;
+    cpu->state = state;
     cpu->signal = (X86ShadowSignal){0};
     cpu->interrupted = 0;
     checked(uc_context_restore(engine, cpu->initial), "reset CPU context");
