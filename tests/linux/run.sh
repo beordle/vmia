@@ -1166,6 +1166,32 @@ for program in snapshot snapshot_dynamic; do
         failed="$failed $test_name-continued"
     fi
 done
+# A snapshot holds the guest's state only, never how its memory lies on the host: one taken without
+# a guest window, in a linear one or in a chunked one (refactor/22-single-process.md, ELFRUN_WINDOW)
+# goes on in each of the three, from where it was.
+window_mode() { # normal | linear | chunked
+    case $1 in
+    normal) unset ELFRUN_WINDOW ;;
+    linear) ELFRUN_WINDOW=1 && export ELFRUN_WINDOW ;;
+    chunked) ELFRUN_WINDOW=chunked && export ELFRUN_WINDOW ;;
+    esac
+}
+for from in normal linear chunked; do
+    for to in normal linear chunked; do
+        test_name=shadow-snapshot-window-$from-$to
+        window_mode "$from"
+        snapshot_run "$test_name" 'count 10' --cpu x86-64-v2 --root / "$out/snapshot_dynamic" counter 60
+        window_mode "$to"
+        expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+        window_mode normal
+        expect_line "$test_name" stdout 'count 59'
+        expect_line "$test_name" stdout done
+        if selected "$test_name" && grep -qx 'count 0' "$out/$test_name.out"; then
+            printf '%s: FAILED (the restored process started over)\n' "$test_name"
+            failed="$failed $test_name-continued"
+        fi
+    done
+done
 # A pipe with bytes in it, an eventfd, a timerfd, an epoll instance and a thread blocked in read().
 test_name=shadow-snapshot-state
 rm -f "$out/$test_name.go"
