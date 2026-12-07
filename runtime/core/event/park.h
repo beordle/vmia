@@ -1,80 +1,128 @@
 #ifndef ELF_RUNTIME_CORE_EVENT_PARK_H
 #define ELF_RUNTIME_CORE_EVENT_PARK_H
 
-// Park and redo (refactor/34-wasm.md section 7). A system call that has to wait for a file does
-// not sleep where it found that out, on its own C stack. It leaves a waiter of its thread's on the
-// file's queue and returns KERNEL_PARK; the dispatcher (core/syscall.c, run_call) lets go of the
-// call's locks, waits for that waiter, and runs the whole call again. Nothing of the call's stays
-// on a C stack while it waits, which is what a host with one thread for every guest thread (M:1,
-// wasm) needs, and the call's locks are not held over the wait.
+// Park and redo (refactor/34-wasm.md section 7). A system call that has to wait does not sleep
+// where it found that out, on its own C stack. It leaves its thread's waiters on the queues it
+// waits for and returns KERNEL_PARK; the dispatcher (core/syscall.c, run_call) lets go of the
+// call's locks, waits (kernel_park_wait), takes the locks again and runs the whole call again.
+// Nothing of the call's stays on a C stack while it waits, which is what a host that cannot block
+// a thread needs (M:1, wasm): there kernel_park_wait is where the scheduler runs another thread.
+//
+// A wait, whatever waits, is the same four things, which the thread's KernelPark holds:
+//   - the queues it waits on, each with a waiter of the thread's (one for a pipe; one or two for
+//     each descriptor of a poll), and what keeps each queue alive (an open file);
+//   - host resources it waits on too (KernelHostWait: a host file, through the host's poller);
+//   - when it ends anyway: the call's own timeout, fixed when the call first ran
+//     (kernel_park_timeout, as Linux's restart_block), and wake-ups of the call's (a timer);
+//   - what it did before it parked (kernel_park_progress), or an object it made that the run
+//     again takes back (kernel_park_keep, kernel_park_reclaim: a FIFO's end that waits for the
+//     other).
 //
 // The contract, as KERNEL_RESTART_EXCLUSIVE's: a call returns KERNEL_PARK only before it changed
-// anything, or after it recorded what it did (kernel_park_progress), which the run again then
-// carries on from. A waiter is the thread's while the call is parked, and only one: a call parks
-// on one queue.
+// anything, or after it recorded what it did. Whatever wakes the thread, the call runs again and
+// decides for itself: a signal it can take is the call's to see (kernel_park_hold returns EINTR
+// rather than park when there is one), a timeout the call's to find passed.
 //
 // Who may park: the place that knows the call has done nothing it cannot do again says so
 // (kernel_park_open), and a wait under it parks; any other wait sleeps where it is. Each wait that
-// still sleeps where it is is one a host with one thread cannot have (34-wasm.md section 7.2).
+// still sleeps where it is is one a host that cannot block a thread cannot have (34-wasm.md 7.2).
 
 #include "core/event/waiter.h"
 
+#include <stddef.h>
 #include <stdint.h>
 
 struct KernelTask;
+struct KernelHostWait;
 
 // What a call that does not return yet returns (no Linux errno is so large); with
 // KERNEL_RESTART_EXCLUSIVE in core/event/kernel_lock.h.
 enum { KERNEL_PARK = -0x7ffe };
 
-typedef struct KernelPark {
-    KernelThreadBlocker blocker;
+// One queue the call waits on, and what keeps it alive (released with release(kept)).
+typedef struct KernelParkWait {
     KernelWaiter waiter;
-    KernelWaiterQueue *queue; // the queue the waiter is on, while the call is parked
-    int64_t deadline_ns;      // monotonic; < 0 none
-    // What the call did before it parked (kernel_park_progress): the run again goes on from there.
-    int64_t progress;
-    // What keeps q alive while the call is parked: the open file it waits on (kernel_park_keep).
+    KernelWaiterQueue *queue; // NULL: the entry only keeps `kept`
     void *kept;
     void (*release)(void *kept);
-    unsigned ready : 1;  // blocker initialized
-    unsigned open : 1;   // a wait now may park (kernel_park_open)
-    unsigned redo : 1;   // the call runs again after a park
+} KernelParkWait;
+
+// The host's sleep on host resources, the blocker and a deadline (KernelHostPollOps.wait_native).
+typedef void (*KernelParkNativeWait)(struct KernelHostWait *waits, size_t count, KernelThreadBlocker *blocker,
+                                     int64_t deadline_ns);
+
+typedef struct KernelParkKept {
+    void *object;
+    void (*release)(void *object);
+    const void *tag;
+} KernelParkKept;
+
+typedef struct KernelPark {
+    KernelThreadBlocker blocker;
+    KernelParkWait *waits;
+    size_t wait_count, wait_capacity;
+    struct KernelHostWait *natives;
+    size_t native_count, native_capacity;
+    KernelParkNativeWait wait_native;
+    KernelParkKept *kept;
+    size_t kept_count, kept_capacity;
+    int64_t deadline_ns; // monotonic, when the wait ends anyway; < 0 none
+    int64_t timeout_ns;  // monotonic, the call's own timeout (kernel_park_timeout); < 0 none
+    int64_t progress;    // kernel_park_progress
+    unsigned ready : 1;       // blocker initialized
+    unsigned open : 1;        // a wait now may park (kernel_park_open)
+    unsigned redo : 1;        // the call runs again after a park
+    unsigned has_timeout : 1; // timeout_ns is the call's
 } KernelPark;
 
 // Opens and closes the window in which a wait of the current thread parks rather than sleeps.
-// Returns whether it was open before, for kernel_park_close.
+// kernel_park_open returns whether it was open before, for kernel_park_close.
 int kernel_park_open(struct KernelTask *task);
 void kernel_park_close(struct KernelTask *task, int was_open);
 int kernel_park_may(const struct KernelTask *task);
 
-// The thread's waiter for a park on q with the given interest; it is not on q yet. The caller adds
-// it (kernel_wq_add), looks once more, and either returns KERNEL_PARK (kernel_park_hold) or takes
-// it off again (kernel_wq_remove).
-KernelWaiter *kernel_park_waiter(struct KernelTask *task, uint32_t interest);
-// The call parks: its waiter is on q, and stays there until the wait ends. Returns KERNEL_PARK.
-int64_t kernel_park_hold(struct KernelTask *task, KernelWaiterQueue *q, int64_t deadline_ns);
+// The thread's blocker, which the waiters of a park name.
+KernelThreadBlocker *kernel_park_blocker(struct KernelTask *task);
+// Room for `count` waits (on the thread's blocker), and for `natives` host waits, for the call to
+// fill: it adds each waiter to its queue itself, looks once more, and then either parks
+// (kernel_park_hold, with how many of each it used) or takes them off (kernel_park_drop). Only
+// when no wait is held. NULL without memory.
+KernelParkWait *kernel_park_reserve(struct KernelTask *task, size_t count);
+struct KernelHostWait *kernel_park_reserve_native(struct KernelTask *task, size_t natives);
+// The call parks on the waits and host waits it filled, until deadline_ns (< 0: none) at the
+// latest. Returns KERNEL_PARK, or -LINUX_EINTR after dropping them when the thread can take a
+// signal now.
+int64_t kernel_park_hold(struct KernelTask *task, size_t waits, size_t natives, KernelParkNativeWait wait_native,
+                         int64_t deadline_ns);
+// Takes the reserved waits off their queues and lets go of what they keep.
+void kernel_park_drop(KernelParkWait *waits, size_t count);
 
-// The parked call's queue belongs to `kept` (an open file), which the call lets go of when it
-// returns: the park holds it, through one reference of its own, until the call is over, and lets
-// go of it with release(kept).
-void kernel_park_keep(struct KernelTask *task, void *kept, void (*release)(void *kept));
+// The call's own timeout, `relative_ns` from when it first ran (< 0: none): the monotonic time it
+// ends, the same when it runs again.
+int64_t kernel_park_timeout(struct KernelTask *task, int64_t relative_ns);
 
-// What the parked call did (bytes written, say), which it reads back when it runs again
-// (kernel_park_redo) and the wait's end returns if a signal ends it.
+// `object` (an open file, the end of a FIFO the call opened) stays the parked call's until the call
+// is over, or until its run again takes it back (kernel_park_reclaim with the same tag).
+int kernel_park_keep(struct KernelTask *task, void *object, void (*release)(void *object), const void *tag);
+void *kernel_park_reclaim(struct KernelTask *task, const void *tag);
+
+// What the parked call did (bytes written, say), which it reads back when it runs again.
 void kernel_park_progress(struct KernelTask *task, int64_t done);
 // When the call runs again after a park: what it recorded, else -1.
 int64_t kernel_park_redo(const struct KernelTask *task);
+int kernel_park_again(const struct KernelTask *task);
 
-// The dispatcher's part, with no lock of the call's held: waits for the parked call's waiter, a
-// signal for the thread or the deadline, and takes the waiter off its queue. Returns 0 (run the
-// call again; a deadline counts as a wake-up) or -LINUX_EINTR.
-int kernel_park_wait(struct KernelTask *task);
+// The dispatcher's part. kernel_park_wait, with no lock of the call's held, waits for a waiter,
+// a host resource, a signal for the thread or the deadline. kernel_park_settle, with the locks
+// again, takes the waiters off and lets go of what they kept: the call then runs again.
+void kernel_park_wait(struct KernelTask *task);
+void kernel_park_settle(struct KernelTask *task);
 // Whether the call has anything of a park to end: what the dispatcher asks after every call.
-static inline int kernel_park_busy(const KernelPark *park) { return park->queue || park->kept || park->redo; }
-
-// The call is over, parked or not: forgets its progress, and takes a waiter a caller left on its
-// queue off (a caller that got KERNEL_PARK and did not return it) and lets go of what it kept.
+static inline int kernel_park_busy(const KernelPark *park) {
+    return park->wait_count || park->kept_count || park->redo || park->has_timeout;
+}
+// The call is over: forgets its progress and timeout, takes off waits a caller left (one that
+// got KERNEL_PARK and did not return it) and lets go of what it kept.
 void kernel_park_done(struct KernelTask *task);
 
 // The thread ends (kernel_task_release).

@@ -485,9 +485,43 @@ static int fifo_partnered(KernelFifo *fifo, unsigned access, uint64_t opens) {
     return partnered;
 }
 
+// A blocking open that waits for the other end where the call may park (core/event/park.h): the
+// end it opened stays open, the call's (kernel_park_keep), and with it the count of the other
+// side's opens it waits to change; the run again takes both back.
+static int fifo_park(KernelTask *task, KernelFifo *fifo, PipeEnd *end, unsigned access, uint64_t opens) {
+    int error = kernel_park_keep(task, end, pipe_close, fifo);
+    if (error) return error;
+    KernelParkWait *wait = kernel_park_reserve(task, 1);
+    if (!wait) {
+        pipe_close(kernel_park_reclaim(task, fifo));
+        return -LINUX_ENOMEM;
+    }
+    wait->waiter.interest_mask = GUEST_EVENT_IN | GUEST_EVENT_OUT;
+    wait->queue = &end->ring->waiters;
+    kernel_wq_add(wait->queue, &wait->waiter);
+    int64_t parked = fifo_partnered(fifo, access, opens) ? 0 : kernel_park_hold(task, 1, 0, NULL, -1);
+    if (parked != KERNEL_PARK) {
+        if (!parked) kernel_park_drop(wait, 1);
+        kernel_park_reclaim(task, fifo);
+        if (parked) pipe_close(end);
+        return (int)parked;
+    }
+    kernel_park_progress(task, (int64_t)opens + 1);
+    return KERNEL_PARK;
+}
+
 int kernel_fifo_open(KernelFifo *fifo, unsigned open_flags, const KernelBlockHooks *hooks, GuestFdResource *out) {
     unsigned access = open_flags & KOPEN_ACCMODE;
     if (access == KOPEN_ACCMODE) return -LINUX_EINVAL;
+    KernelTask *task = kernel_current;
+    PipeEnd *again = kernel_park_may(task) ? kernel_park_reclaim(task, fifo) : NULL;
+    if (again) {
+        // The open parked: its end is open, and it waits for the other side's opens to change.
+        *out = (GuestFdResource){.metadata = again, .kind = GUEST_FILE_KERNEL, .ops = &pipe_ops};
+        uint64_t opens = (uint64_t)kernel_park_redo(task) - 1;
+        if (fifo_partnered(fifo, access, opens)) return 0;
+        return fifo_park(task, fifo, again, access, opens);
+    }
     PipeEnd *end = calloc(1, sizeof(*end));
     if (!end) return -LINUX_ENOMEM;
     kernel_mutex_lock(&fifo->lock);
@@ -535,6 +569,7 @@ int kernel_fifo_open(KernelFifo *fifo, unsigned open_flags, const KernelBlockHoo
         return 0;
 
     // A blocking open waits for the other end.
+    if (kernel_park_may(task)) return fifo_park(task, fifo, end, access, opens);
     int error = 0;
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
@@ -588,14 +623,17 @@ static int64_t blocking_transfer(GuestFdResource resource, void *buf, size_t len
 
     KernelTask *task = kernel_current;
     if (kernel_park_may(task)) {
-        KernelWaiter *w = kernel_park_waiter(task, interest);
-        kernel_wq_add(wq, w);
+        KernelParkWait *wait = kernel_park_reserve(task, 1);
+        if (!wait) return -LINUX_ENOMEM;
+        wait->waiter.interest_mask = interest;
+        wait->queue = wq;
+        kernel_wq_add(wq, &wait->waiter);
         res = attempt(resource, buf, len, writing, &nonblock);
         if (res != -LINUX_EAGAIN || nonblock) {
-            kernel_wq_remove(wq, w);
+            kernel_park_drop(wait, 1);
             return res;
         }
-        return kernel_park_hold(task, wq, deadline);
+        return kernel_park_hold(task, 1, 0, NULL, deadline);
     }
 
     KernelThreadBlocker blocker;

@@ -1,7 +1,8 @@
-// Blocking reads and writes of kernel files that wait and are woken (runtime/refactor/34-wasm.md,
-// section 7: park and redo): a reader woken by a writer thread, a signal with and without
-// SA_RESTART, a large write to a pipe that a reader drains slowly, the same write cut short by a
-// signal, and the same waits on an eventfd, a timerfd and through readv and writev. Prints the same
+// System calls that wait and are woken (runtime/refactor/34-wasm.md, section 7: park and redo):
+// blocking reads and writes of pipes (a reader woken by a writer thread, a signal with and without
+// SA_RESTART, a large write that a reader drains slowly, the same write cut short by a signal),
+// an eventfd, a timerfd, readv; poll, select and ppoll (woken, timed out, a timeout that wake-ups
+// do not stretch, the temporary signal mask); and the blocking open of a FIFO. Prints the same
 // lines natively and under the worker.
 #define _GNU_SOURCE
 #include <errno.h>
@@ -11,7 +12,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/eventfd.h>
+#include <sys/select.h>
+#include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -46,13 +51,14 @@ typedef struct {
     size_t length;
     pthread_t target;
     int signal_first;
+    int signal; // SIGALRM when 0
 } Later;
 
 static void *later(void *arg) {
     Later *l = arg;
     pause_ms(l->delay);
     if (l->signal_first) {
-        pthread_kill(l->target, SIGALRM);
+        pthread_kill(l->target, l->signal ? l->signal : SIGALRM);
         pause_ms(l->delay);
     }
     if (l->length) {
@@ -215,6 +221,154 @@ static void timer(void) {
     close(fd);
 }
 
+static long since_ms(const struct timespec *start) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - start->tv_sec) * 1000 + (now.tv_nsec - start->tv_nsec) / 1000000;
+}
+
+static void polled(void) {
+    int p[2];
+    open_pipe(p);
+    Later l = {.fd = p[1], .delay = 50, .length = 2};
+    pthread_t thread = start(&l);
+    struct pollfd fd = {.fd = p[0], .events = POLLIN};
+    int got = poll(&fd, 1, -1);
+    pthread_join(thread, NULL);
+    printf("poll woken: %d %s\n", got, fd.revents & POLLIN ? "POLLIN" : "-");
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    char drain[8];
+    if (read(p[0], drain, sizeof(drain)) != 2) perror("drain");
+    got = poll(&fd, 1, 100);
+    long waited = since_ms(&t0);
+    printf("poll timed out: %d, waited enough %d\n", got, waited >= 100);
+    close(p[0]);
+    close(p[1]);
+}
+
+// A reader that takes a byte now and then from a full pipe wakes a writer's poll each time,
+// without making the pipe writable: the poll still ends at its timeout, not later.
+static void *nibble(void *arg) {
+    int fd = *(int *)arg;
+    char byte;
+    for (int i = 0; i < 8; ++i) {
+        pause_ms(30);
+        if (read(fd, &byte, 1) != 1) break;
+    }
+    return NULL;
+}
+
+static void poll_woken_early(void) {
+    int p[2];
+    open_pipe(p);
+    fcntl(p[1], F_SETFL, O_NONBLOCK);
+    static char fill[65536];
+    while (write(p[1], fill, sizeof(fill)) > 0) {}
+    pthread_t thread;
+    pthread_create(&thread, NULL, nibble, &p[0]);
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    struct pollfd fd = {.fd = p[1], .events = POLLOUT};
+    int got = poll(&fd, 1, 300);
+    long waited = since_ms(&t0);
+    pthread_join(thread, NULL);
+    printf("poll woken early: %d, ended in time %d\n", got, waited >= 300 && waited < 600);
+    close(p[0]);
+    close(p[1]);
+}
+
+static void selected(void) {
+    int p[2];
+    open_pipe(p);
+    Later l = {.fd = p[1], .delay = 50, .length = 1};
+    pthread_t thread = start(&l);
+    fd_set readable;
+    FD_ZERO(&readable);
+    FD_SET(p[0], &readable);
+    int got = select(p[0] + 1, &readable, NULL, NULL, NULL);
+    pthread_join(thread, NULL);
+    printf("select woken: %d %d\n", got, FD_ISSET(p[0], &readable));
+    char byte;
+    if (read(p[0], &byte, 1) != 1) perror("drain");
+    FD_SET(p[0], &readable);
+    struct timeval tv = {0, 80000};
+    got = select(p[0] + 1, &readable, NULL, NULL, &tv);
+    printf("select timed out: %d, time left %ld.%06ld\n", got, (long)tv.tv_sec, (long)tv.tv_usec);
+    close(p[0]);
+    close(p[1]);
+}
+
+static volatile sig_atomic_t caught;
+static void catch_usr1(int sig) {
+    (void)sig;
+    caught = 1;
+}
+
+// ppoll lets SIGUSR1 in for the wait only.
+static void ppolled(void) {
+    int p[2];
+    open_pipe(p);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = catch_usr1;
+    sigaction(SIGUSR1, &sa, NULL);
+    sigset_t blocked, during, after;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &blocked, NULL);
+    sigemptyset(&during);
+    Later l = {.delay = 50, .target = pthread_self(), .signal_first = 1, .signal = SIGUSR1};
+    pthread_t thread = start(&l);
+    struct pollfd fd = {.fd = p[0], .events = POLLIN};
+    int got = ppoll(&fd, 1, NULL, &during);
+    int error = got < 0 ? errno : 0;
+    pthread_join(thread, NULL);
+    pthread_sigmask(SIG_BLOCK, NULL, &after);
+    printf("ppoll: %d %s, caught %d, blocked after %d\n", got, error ? strerror(error) : "", (int)caught,
+           sigismember(&after, SIGUSR1));
+    pthread_sigmask(SIG_UNBLOCK, &blocked, NULL);
+    close(p[0]);
+    close(p[1]);
+}
+
+// A FIFO's blocking open waits for the other end; one that opens and closes at once still ends it.
+static char fifo_path[64];
+
+static void *open_writer(void *arg) {
+    (void)arg;
+    pause_ms(50);
+    int fd = open(fifo_path, O_WRONLY);
+    if (fd >= 0) close(fd);
+    return NULL;
+}
+
+static void fifo(void) {
+    snprintf(fifo_path, sizeof(fifo_path), "/tmp/park-fifo-%d", (int)getpid());
+    unlink(fifo_path);
+    if (mkfifo(fifo_path, 0600)) {
+        perror("mkfifo");
+        return;
+    }
+    pthread_t thread;
+    pthread_create(&thread, NULL, open_writer, NULL);
+    int fd = open(fifo_path, O_RDONLY);
+    pthread_join(thread, NULL);
+    char byte;
+    ssize_t got = fd >= 0 ? read(fd, &byte, 1) : -1;
+    printf("fifo open: %d, then read %zd\n", fd >= 0, got);
+    if (fd >= 0) close(fd);
+    catch_alarm(0);
+    Later l = {.delay = 50, .target = pthread_self(), .signal_first = 1};
+    thread = start(&l);
+    fd = open(fifo_path, O_WRONLY);
+    int error = fd < 0 ? errno : 0;
+    pthread_join(thread, NULL);
+    printf("fifo open cut: %d %s\n", fd, error ? strerror(error) : "");
+    if (fd >= 0) close(fd);
+    unlink(fifo_path);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     woken_read();
@@ -225,5 +379,10 @@ int main(void) {
     vectors();
     event();
     timer();
+    polled();
+    poll_woken_early();
+    selected();
+    ppolled();
+    fifo();
     return 0;
 }

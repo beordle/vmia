@@ -279,16 +279,31 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 
 只做一次：task 里的等待记录（重做型、带结果型）；系统调用分发器认识"停下"这个返回值；调度器（运行队列、时间队列、空闲时等宿主 I/O）。
 
-### 7.3.1 已做：管道和内核文件的读写（M1 第一步）
+### 7.3.1 已做：统一的等待模型，和第一批调用点
 
-`core/event/park.{h,c}`：每个 task 一份停下记录（`KernelTask.park`：blocker、waiter、所在队列、截止时间、进度、"可以停下"的窗口），第一次停下时才初始化，`kernel_task_release` 时释放。
+**模型。** 任何等待都由同样四样东西描述，存在线程的停下记录里（`KernelTask.park`，`core/event/park.{h,c}`），代码只写一份：
 
-- **谁可以停下**：知道"这个调用还什么都没做"的地方开窗口（`kernel_park_open`）。今天开的是 `read`、`write`、`readv`、`writev`（`core/syscall.c`）；`writev` 逐个元素写的文件只有第一个元素可以停下。窗口外的等待照旧原地睡（`sendfile`、`splice`、socket、epoll 等，第 7.2 节的清单）。
-- **停下**：`kernel_file_read`/`kernel_file_write`（`core/event/pipe.c`）在窗口里把 task 的 waiter 留在文件的队列上，再试一次，仍然不行就返回 `KERNEL_PARK`。调用返回时持有那个打开的文件的一个引用（`kernel_park_keep`），旁边线程的 `close` 不会让队列被释放。
-- **分发器**（`run_call`）：放掉锁，`kernel_park_wait` 等 waiter、信号或截止时间（timerfd），重新拿锁，整条调用重做。信号结束等待时返回 `-EINTR`，经已有的重启逻辑（`SA_RESTART`）；调用已经做了一部分时返回做了的量。
-- **做了一部分再等**：阻塞管道的大块写写了一部分、没有空间了，记下已写的字节数（`kernel_park_progress`）再停下；重做时 `transfer_at_position`（`core/fd/sys_file.c`）从那里接着写。被信号打断就返回已写的量，和 Linux 一样。
-- **和 Linux 的差别**：重做时按描述符号重新找文件。等待期间别的线程把这个描述符关掉或换成别的文件时，Linux 的读继续等原来的文件，这里会得到 `EBADF` 或读到新文件。这种情况本身是程序的竞争。
-- **测试**：`tests/linux/park.c` 在原生和 worker 下输出逐行相同：被写者唤醒的读、信号打断（有无 `SA_RESTART`）、1 MiB 阻塞写被慢慢读完、同样的写被信号截断后返回部分量、`readv`、eventfd、timerfd。
+| 东西 | 字段 | 例子 |
+| --- | --- | --- |
+| 等哪些队列，以及什么让队列活着 | `waits`：每个一个 waiter，加一个保持的对象（打开的文件） | pipe 一个；poll 每个描述符一到两个 |
+| 宿主资源 | `natives` 和宿主的 `wait_native` | poll 里的宿主文件 |
+| 什么时候无论如何结束 | `timeout_ns`：调用第一次运行时定下的超时（`kernel_park_timeout`，相当于 restart_block），重做不会拉长；`deadline_ns`：这一次等待的唤醒点（含 timerfd 的到期） | poll、select 的超时 |
+| 已经做了什么 | `progress`（数量），`kept`（重做要拿回的对象，`kernel_park_keep`/`kernel_park_reclaim`） | 大块管道写的已写字节；FIFO 已打开的那一端和对端打开计数 |
+
+**规则。**
+
+- **谁可以停下**：知道"这个调用还什么都没做"的地方开窗口（`kernel_park_open`）。今天开的是 `read`、`write`、`readv`、`writev`、`poll`、`ppoll`、`select`、`pselect6` 和 `open`（`core/syscall.c`、`core/fd/sys_file.c`）。窗口外的等待照旧原地睡（第 7.2 节的清单）。
+- **停下**：调用把 waiter 直接建在线程的记录里（`kernel_park_reserve`），挂上队列，再看一次，仍然要等就 `kernel_park_hold` 返回 `KERNEL_PARK`。这时如果有能处理的信号就不停下，直接返回 `-EINTR`。
+- **分发器**（`run_call`）：放掉锁，`kernel_park_wait` 等（有宿主资源时经 `wait_native`），重新拿锁，`kernel_park_settle` 摘下 waiter、放掉它们保持的文件，**无论被什么唤醒都整条重做**。信号、超时、已做的部分都由调用自己在重做时判断，和 Linux 的 `-ERESTARTSYS` 一样。宿主能否阻塞的分叉只在 `kernel_park_wait`（第 6 节）。
+- **临时信号掩码**（`ppoll`、`pselect6`）：停下期间一直生效，重做时不再保存第二次（`kernel_signal_wait_mask_begin`/`_end`）。
+- **fork**：挂起线程保持的文件引用都在它的记录里，子进程丢弃其他线程时（`kernel_task_release`）一并放掉。
+- **Windows**：poll 走 `WSAPoll` 的那条路暂不停下。
+
+**和 Linux 的差别**：重做时按描述符号重新找文件。等待期间别的线程把这个描述符关掉或换成别的文件时，Linux 继续等原来的文件，这里会得到 `EBADF` 或用到新文件。这种情况本身是程序的竞争。
+
+**测试**：`tests/linux/park.c` 在原生和 worker 下输出逐行相同：管道读写（被写者唤醒、信号打断有无 `SA_RESTART`、1 MiB 阻塞写被慢慢读完、被信号截断返回部分量）、`readv`、eventfd、timerfd；`poll`/`select` 被唤醒和超时、频繁的假唤醒不会拉长超时、`ppoll` 的临时掩码；FIFO 阻塞 open（对端打开后立刻关闭也能结束，被信号打断）。
+
+**下一批**：`epoll_wait`（还要把共享实例的等待登记 `shared_epoll_begin_wait`/`end_wait` 纳入模型：停下记录加一个"结束等待"的回调）、文件锁、`wait4`、socket；然后是第 2 类 futex（唤醒方写结果）和第 3 类 `nanosleep`（超时字段已经有了）。
 
 ### 7.4 在 Linux 上做、在 Linux 上测
 

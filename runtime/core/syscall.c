@@ -232,7 +232,10 @@ static void release_file(void *file) { guest_file_release(file); }
 
 static int64_t park_close_file(KernelTask *task, int was_open, GuestFileDescription *file, int64_t result) {
     kernel_park_close(task, was_open);
-    if (result == KERNEL_PARK) kernel_park_keep(task, guest_file_retain(file), release_file);
+    if (result == KERNEL_PARK) {
+        int error = kernel_park_keep(task, guest_file_retain(file), release_file, NULL);
+        if (error) result = error;
+    }
     return result;
 }
 
@@ -674,8 +677,11 @@ static int64_t poll_guest(KernelTask *task, const GuestHost *host,
     }
     int update_timeout = timeout_address && remaining > 0;
     if (set_mask) kernel_signal_wait_mask_begin(task, sigmask);
+    int was_open = kernel_park_open(task);
     int64_t result = host->events->poll(fds, count, &remaining);
+    kernel_park_close(task, was_open);
     if (set_mask) kernel_signal_wait_mask_end(task, result);
+    if (result == KERNEL_PARK) update_timeout = 0;
     if (result >= 0 && bytes) {
         // Only revents needs write access. Earlier entries stay written if a later store faults.
         size_t prefix = guest_memory_prefix(memory, address, bytes, GUEST_WRITE) / sizeof(GuestPollFd);
@@ -733,7 +739,9 @@ static int64_t select_fds(KernelTask *task, const GuestHost *host, const uint64_
     }
 
     if (mask) kernel_signal_wait_mask_begin(task, *mask);
+    int was_open = kernel_park_open(task);
     int64_t result = host->events->poll(fds, count, remaining_ns);
+    kernel_park_close(task, was_open);
     if (mask) kernel_signal_wait_mask_end(task, result);
     if (result < 0) {
         if (fds != stack_fds) kernel_call_free(fds);
@@ -778,7 +786,7 @@ static int64_t select_guest(KernelTask *task, const GuestHost *host, const uint6
     if (error) return error;
     int update_timeout = remaining > 0;
     int64_t result = select_fds(task, host, args, &remaining, NULL);
-    if (update_timeout) write_relative_timeout(memory, args[4], WAIT_TIMEVAL, remaining);
+    if (update_timeout && result != KERNEL_PARK) write_relative_timeout(memory, args[4], WAIT_TIMEVAL, remaining);
     return result;
 }
 
@@ -800,7 +808,7 @@ static int64_t pselect_guest(KernelTask *task, const GuestHost *host, const uint
         }
     }
     int64_t result = select_fds(task, host, args, &remaining, set_mask ? &mask : NULL);
-    if (update_timeout) write_relative_timeout(memory, args[4], WAIT_TIMESPEC, remaining);
+    if (update_timeout && result != KERNEL_PARK) write_relative_timeout(memory, args[4], WAIT_TIMESPEC, remaining);
     return result;
 }
 
@@ -1407,17 +1415,13 @@ static inline __attribute__((always_inline)) GuestSyscallResult run_call(KernelT
         kernel_lock_acquire(task, cls = KSYS_LOCK_FD);
         result = task->exiting ? (GuestSyscallResult){0} : dispatch(task, host, call);
     }
-    // The call waits without its locks and runs again (core/event/park.h); a signal ends the wait
-    // with EINTR, or with what the call did before it parked, as Linux's interrupted wait returns.
+    // The call waits without its locks and runs again, whatever woke it: a signal, a timeout and
+    // what it did before it parked are the call's to see (core/event/park.h).
     while (result.value == KERNEL_PARK && !result.exited) {
         kernel_lock_release(task);
-        int woke = kernel_park_wait(task);
+        kernel_park_wait(task);
         kernel_lock_acquire(task, cls);
-        if (woke < 0) {
-            int64_t done = kernel_park_redo(task);
-            result = (GuestSyscallResult){.value = done > 0 ? done : woke};
-            break;
-        }
+        kernel_park_settle(task);
         result = task->exiting ? (GuestSyscallResult){0} : dispatch(task, host, call);
     }
     if (kernel_park_busy(&task->park)) kernel_park_done(task);
