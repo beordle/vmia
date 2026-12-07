@@ -42,8 +42,8 @@ static const char *check_program(const KernelProgram *program) {
     return NULL;
 }
 
-// execve's DarwinGuestExec (darwin_guest.h): the running engine restarts itself on the new program,
-// which starts once the system call returns.
+// execve's (DarwinGuestEngine.exec): the running engine restarts itself on the new program, which
+// starts once the system call returns.
 static int replace_program(KernelProgram *program) {
     const char *error = check_program(program);
     if (error) {
@@ -64,6 +64,14 @@ static int replace_program(KernelProgram *program) {
     fixed_native_set_pending_exec(sp, entry);
     return 0;
 }
+
+static void fork_child(void) { fixed_native_fork_child(1); }
+
+// The AArch64 engine (fixed_native.c), as the process sees it (darwin_guest.h).
+static const DarwinGuestEngine engine = {
+    .machine = GUEST_AARCH64, .abi = &guest_abi_aarch64, .check = check_program, .exec = replace_program,
+    .forked = fork_child,
+};
 
 int main(int argc, char **argv) {
     if (argc < 2) return report("worker requires a guest program");
@@ -99,7 +107,7 @@ int main(int argc, char **argv) {
     darwin_guest_thread_attach(&main_thread, pthread_self());
     darwin_guest_thread_enter(&main_thread);
     pthread_mutex_lock(&process_lock);
-    if (darwin_guest_init(&execution.memory, execution.broker, replace_program, &process_lock, restoring))
+    if (darwin_guest_init(&execution.memory, execution.broker, &engine, &process_lock, restoring))
         return report("cannot initialize guest descriptors");
     if (restoring) {
         pthread_mutex_unlock(&process_lock);

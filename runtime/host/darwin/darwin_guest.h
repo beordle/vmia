@@ -16,9 +16,21 @@ int darwin_guest_import_child_exit(int32_t pid, int64_t host, uint64_t identity,
                                     uint64_t user_ns, uint64_t system_ns);
 int64_t darwin_inline_child_operation(KernelTask *caller, GuestOperation op, const uint64_t args[6]);
 const struct GuestSockets *darwin_guest_sockets(void);
-// Replaces the running program with `program`, prepared (core/task/program.h); returns 0, or a negative
-// Linux errno while the old program is still there. The caller keeps `program`.
-typedef int (*DarwinGuestExec)(KernelProgram *program);
+// The engine that runs the process's guest code (fixed_native.c for AArch64 guests, x86_engine.c for
+// x86-64 ones): the guest's architecture, and what the process asks of the engine.
+typedef struct {
+    GuestMachine machine;
+    const struct GuestAbi *abi;
+    // NULL, or why the engine cannot load `program`, prepared (core/task/program.h): execve fails
+    // with ENOEXEC before anything changes.
+    const char *(*check)(const KernelProgram *program);
+    // Replaces the running program with `program`; returns 0, or a negative Linux errno while the
+    // old program is still there. The caller keeps `program`.
+    int (*exec)(KernelProgram *program);
+    // In a fork child that goes on running the parent's program (an inline vfork's execve): the
+    // engine's state, of which only the calling thread's is left.
+    void (*forked)(void);
+} DarwinGuestEngine;
 
 // A guest thread of this process, which an engine embeds in its own thread object: signals sent
 // to the thread find it by its tid (tkill), and the worker wakes it for the signals it can take.
@@ -47,7 +59,7 @@ typedef struct {
 // proxy_fs.h), whose host directories the launcher on `broker` holds (-1: the guest has none).
 KernelProcess *darwin_guest_process(void);
 int32_t darwin_guest_thread_id(const KernelTask *task, int32_t candidate);
-int darwin_guest_init(GuestMemory *memory, int broker, DarwinGuestExec exec,
+int darwin_guest_init(GuestMemory *memory, int broker, const DarwinGuestEngine *engine,
                       pthread_mutex_t *process_lock, int restoring);
 void darwin_guest_checkpoint_save(KernelSnapshotSave *save);
 void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore);
