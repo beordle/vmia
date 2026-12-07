@@ -10,122 +10,13 @@
 // The kernel's part (the SIGILL frame the workers build from these registers through
 // aarch64_shadow_trap_signal and kernel_signal_fault) is tests/core/test_signal_aarch64.c's.
 
-#include "arch/aarch64/insn_isa.h"
-#include "arch/aarch64/shadow_emit.h"
+#include "guest_runner.h"
 #include "check.h"
 
-#include <setjmp.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/auxv.h>
-#include <sys/mman.h>
 
-enum { NOP = 0xd503201fu, SVC = 0xd4000001u, BANK_BYTES = 1 << 20 };
-
-static AArch64ThreadState state;
-static _Alignas(16) unsigned char dispatch_stack[1 << 16];
-static _Alignas(16) uint64_t guest_stack[1024];
-static AArch64ShadowPage *table[FN_TABLE_SIZE];
-static _Alignas(FN_CODE_SIZE) uint32_t guest[FN_CODE_WORDS];
-static unsigned char *bank;
-static size_t bank_used;
-static jmp_buf back;
-static uint64_t stop_pc, stop_kind;
-enum { STOPPED_SVC = 1, STOPPED_TRAP = 2 };
-
-static void unexpected(const char *what) {
-    fprintf(stderr, "guest_isa: unexpected %s\n", what);
-    exit(2);
-}
-
-uintptr_t aarch64_shadow_resolve_indirect(AArch64ThreadState *s, uint64_t pc) {
-    (void)s, (void)pc;
-    unexpected("indirect branch");
-    return 0;
-}
-uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *s, uintptr_t site, uint64_t pc) {
-    (void)s, (void)site, (void)pc;
-    unexpected("branch out of the page");
-    return 0;
-}
-uintptr_t aarch64_shadow_resolve_learn(AArch64ThreadState *s, uintptr_t site, uint64_t pc) {
-    (void)s, (void)site, (void)pc;
-    unexpected("indirect branch");
-    return 0;
-}
-uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *s, uint64_t pc) {
-    (void)s, (void)pc;
-    unexpected("signal");
-    return 0;
-}
-uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *s, uint64_t next_pc) {
-    (void)s;
-    stop_pc = next_pc;
-    longjmp(back, STOPPED_SVC);
-}
-uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *s, uint64_t pc, uint64_t kind) {
-    (void)s;
-    stop_pc = pc;
-    stop_kind = kind;
-    longjmp(back, STOPPED_TRAP);
-}
-
-// The guest's registers before each run: x_n = 0x1111 * n, a stack, NZCV = Z C.
-static void reset_registers(void) {
-    memset(&state, 0, sizeof(state));
-    for (int n = 0; n < 31; ++n) state.saved_x[n] = UINT64_C(0x1111) * (uint64_t)n;
-    state.virt_x[0] = UINT64_C(0x1111) * 18;
-    state.virt_x[1] = UINT64_C(0x1111) * 26;
-    state.virt_x[2] = UINT64_C(0x1111) * 27;
-    state.virt_x[3] = UINT64_C(0x1111) * 28;
-    state.saved_sp = (uint64_t)(uintptr_t)(guest_stack + 512);
-    state.saved_nzcv = 0x60000000;
-}
-
-static uint64_t reg(int n) {
-    switch (n) {
-    case 18: return state.virt_x[0];
-    case 26: return state.virt_x[1];
-    case 27: return state.virt_x[2];
-    case 28: return state.virt_x[3];
-    default: return state.saved_x[n];
-    }
-}
-static void set_reg(int n, uint64_t value) {
-    switch (n) {
-    case 18: state.virt_x[0] = value; break;
-    case 26: state.virt_x[1] = value; break;
-    case 27: state.virt_x[2] = value; break;
-    case 28: state.virt_x[3] = value; break;
-    default: state.saved_x[n] = value; break;
-    }
-}
-
-// Runs `code` (then svc #0) translated for `cpu` and `policy`, from the registers in `state`.
 static int run(const uint32_t *code, size_t count, const GuestCpuModel *cpu, const GuestIsaPolicy *policy) {
-    for (size_t w = 0; w < FN_CODE_WORDS; ++w) guest[w] = NOP;
-    memcpy(guest, code, count * sizeof(code[0]));
-    guest[count] = SVC;
-    uintptr_t shadow = (uintptr_t)bank + bank_used;
-    AArch64TranslateRequest request = {
-        .source = guest, .guest_page = (uintptr_t)guest, .bank_base = (uintptr_t)bank, .shadow_base = shadow,
-        .immutable = 1, .cpu = cpu, .isa = policy,
-    };
-    AArch64TranslateResult result;
-    if (aarch64_translate_page(&request, &result)) unexpected("translation failure");
-    if (bank_used + result.code_bytes > BANK_BYTES) unexpected("full bank");
-    memcpy((void *)shadow, result.code, result.code_bytes);
-    __builtin___clear_cache((char *)shadow, (char *)shadow + result.code_bytes);
-    bank_used += (result.code_bytes + 15) & ~(size_t)15;
-    uintptr_t entry = shadow + aarch64_offset_bytes(&result.offsets, 0);
-    free(result.code);
-    aarch64_offset_map_free(result.offsets);
-    free(result.stub_pcs);
-    state.dispatch_sp = dispatch_stack + sizeof(dispatch_stack);
-    state.table_base = (uintptr_t)table;
-    int stopped = setjmp(back);
-    if (!stopped) aarch64_shadow_enter_asm(&state, entry);
-    return stopped;
+    return run_translated(translate(code, count, cpu, policy));
 }
 
 static uint64_t guest_pc(size_t word) { return (uint64_t)(uintptr_t)&guest[word]; }
@@ -183,6 +74,55 @@ static void test_id_register(void) {
     CHECK_EQ(run(code, 2, &lse, &enforce_lse), STOPPED_SVC);
     CHECK_EQ(state.saved_x[0], 0x211120);
     CHECK_EQ(state.virt_x[1], 0x211120);
+}
+
+// A vector-to-vector INS may share opcode bits and register numbers with a
+// vector/GPR copy. Register virtualization must distinguish the two classes.
+static void test_advsimd_copies(void) {
+    static const uint32_t lanes[] = {
+        0x6e092c7au, // ins v26.b[4], v3.b[5]
+        0x6e090f41u, // ins v1.b[4], v26.b[1]
+        0x6e1a365cu, // ins v28.h[6], v18.h[3]
+        0x6e0c479bu, // ins v27.s[1], v28.s[2]
+        0x6e084652u, // ins v18.d[0], v18.d[1]
+    };
+    reset_registers();
+    set_reg(26, 2);
+    state.saved_v[3][5] = 0xa5;
+    state.saved_v[26][1] = 0x6b;
+    const unsigned char halfword[] = {0x38, 0x71};
+    const unsigned char word[] = {0x47, 0x8e, 0xa1, 0xc3};
+    const unsigned char doubleword[] = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80};
+    memcpy(state.saved_v[18] + 6, halfword, sizeof(halfword));
+    memcpy(state.saved_v[28] + 8, word, sizeof(word));
+    memcpy(state.saved_v[18] + 8, doubleword, sizeof(doubleword));
+    CHECK_EQ(run(lanes, sizeof(lanes) / sizeof(lanes[0]), &v8, &enforce_v8), STOPPED_SVC);
+    CHECK_EQ(reg(18), 0x1111 * 18);
+    CHECK_EQ(reg(26), 2);
+    CHECK_EQ(reg(27), 0x1111 * 27);
+    CHECK_EQ(reg(28), 0x1111 * 28);
+    CHECK_EQ(state.saved_nzcv, 0x60000000);
+    CHECK_EQ(state.saved_v[26][4], 0xa5);
+    CHECK_EQ(state.saved_v[1][4], 0x6b);
+    CHECK(!memcmp(state.saved_v[28] + 12, halfword, sizeof(halfword)));
+    CHECK(!memcmp(state.saved_v[27] + 4, word, sizeof(word)));
+    CHECK(!memcmp(state.saved_v[18], doubleword, sizeof(doubleword)));
+    CHECK(!memcmp(state.saved_v[18] + 8, doubleword, sizeof(doubleword)));
+
+    static const uint32_t general[] = {
+        0x4e010f40u, // dup v0.16b, w26
+        0x4e071f52u, // ins v18.b[3], w26
+        0x4e0b2c7au, // smov x26, v3.b[5]
+        0x0e0b3c7cu, // umov w28, v3.b[5]
+    };
+    reset_registers();
+    set_reg(26, 0x53);
+    state.saved_v[3][5] = 0xa5;
+    CHECK_EQ(run(general, 4, &v8, &enforce_v8), STOPPED_SVC);
+    CHECK_EQ(state.saved_v[0][15], 0x53);
+    CHECK_EQ(state.saved_v[18][3], 0x53);
+    CHECK_EQ(reg(26), UINT64_C(0xffffffffffffffa5));
+    CHECK_EQ(reg(28), 0xa5);
 }
 
 // One LSE atomic: its registers and memory before, and what both must be after.
@@ -285,9 +225,7 @@ static void test_atomics(void) {
 }
 
 int main(void) {
-    bank = mmap(NULL, BANK_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (bank == MAP_FAILED || aarch64_build_bank_header(bank, FN_BANK_HEADER_SIZE)) unexpected("bank");
-    bank_used = FN_BANK_HEADER_SIZE;
+    init_bank(BANK_BYTES);
     if (guest_cpu_host(GUEST_AARCH64, &host)) unexpected("host CPU");
     CHECK(guest_cpu_words_have(host.words, GUEST_A64_CPUID));
     CHECK(!guest_cpu_model_init(&v8, GUEST_AARCH64, GUEST_CPU_ARMV8, &host, NULL));
@@ -300,6 +238,7 @@ int main(void) {
     test_forbidden();
     test_hint();
     test_id_register();
+    test_advsimd_copies();
     test_atomics();
     return check_result();
 }

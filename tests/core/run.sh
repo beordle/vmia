@@ -54,7 +54,8 @@ for test in $tests; do
     object=$(objects_name "$out/tests" "$test")
     rm -f "$out/$name" "$out/$name.build.failed"
     if [ -f "$object" ]; then
-        { "$cc" "$object" "$out/libcore.a" -lpthread -o "$out/$name" || : >"$out/$name.build.failed"; } >"$out/$name.build.log" 2>&1 &
+        # shellcheck disable=SC2086 # CFLAGS reaches the link too: a sanitizer needs its runtime
+        { "$cc" ${CFLAGS:-} "$object" "$out/libcore.a" -lpthread -o "$out/$name" || : >"$out/$name.build.failed"; } >"$out/$name.build.log" 2>&1 &
     else
         cp "${object%.o}.log" "$out/$name.build.log"
         : >"$out/$name.build.failed"

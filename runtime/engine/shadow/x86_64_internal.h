@@ -8,6 +8,7 @@
 #include "code_space.h"
 #include "translation.h"
 #include "watch.h"
+#include "x86_64_share.h"
 #include "../../core/host_sync.h"
 
 enum {
@@ -25,6 +26,8 @@ enum {
     X86_STUB_SYSCALL,
     X86_STUB_TRAP,
     X86_STUB_LEARN,
+    X86_STUB_EXIT,
+    X86_STUB_TRAP_EXIT,
     X86_STUB_COUNT,
     X86_STUB_BYTES = 16,
     X86_BANK_TABLE_SLOT = X86_STUB_COUNT * X86_STUB_BYTES,
@@ -38,6 +41,10 @@ enum {
     // at once at execve (x86_shadow_reset_all).
     X86_MAX_BANKS = 256,
 };
+
+// A shared bank is a bank (x86_64.h, X86SharedBanks), whose header is a bank's.
+_Static_assert((size_t)X86_SHARED_BANK_BYTES == (size_t)X86_BANK_BYTES, "a shared bank is a bank");
+_Static_assert((size_t)X86_BANK_HEADER_BYTES <= (size_t)X86_SHARED_HEADER_BYTES, "a shared bank's header");
 
 enum { X86_USER32_CS = 0x23, X86_USER_DS = 0x2b, X86_USER_CS = 0x33, X86_TLS_FIRST = 12 };
 
@@ -58,12 +65,15 @@ void x86_shadow_raise(X86ThreadState *state, X86ShadowSignal signal);
 // Linux's PKRU for a new process: every protection key but 0 denies access.
 enum { X86_INIT_PKRU = 0x55555554 };
 enum {
-    // Hash buckets for exact block lookup: about one block each in a large program (Chromium's
-    // processes translate 150 to 300 thousand blocks as they start), so that a lookup the
-    // table misses walks a chain of one or two. The host's zeroed memory commits only the pages
-    // of buckets used.
-    X86_BLOCK_BUCKET_BITS = 18,
-    X86_BLOCK_BUCKETS = 1u << X86_BLOCK_BUCKET_BITS,
+    // Hash buckets for exact block lookup, about one block each, so that a lookup the table misses
+    // walks a chain of one or two: 2^X86_BLOCK_BUCKET_FIRST_BITS of them at first, doubled as the
+    // blocks outnumber them (grow_buckets_locked), up to 2^X86_BLOCK_BUCKET_MAX_BITS, enough for
+    // a large program (Chromium's processes translate 150 to 300 thousand blocks as they start).
+    // The host's zeroed memory holds the most there can be, and only the pages of the buckets in
+    // use are ever written: the hash spreads blocks over every bucket in use, so a fixed count
+    // would have a small program write every page of it.
+    X86_BLOCK_BUCKET_FIRST_BITS = 12,
+    X86_BLOCK_BUCKET_MAX_BITS = 18,
     X86_CODE_PAGE_BUCKETS = 1u << 12, // 4096 hash buckets for the pages of code that may change
     // A thread's code space (X86CodeSpace, engine/shadow/code_space.h): the bytes of code and of
     // cells it takes from a bank at a time, and the bytes of cells a translation needs at least (of
@@ -71,6 +81,11 @@ enum {
     X86_SPACE_CODE = 64 * 1024,
     X86_SPACE_CELLS = 8 * 1024,
     X86_SPACE_MIN_CELLS = 8 * X86_MAX_BLOCK_CELLS,
+    // A thread's shared code space takes one page of cells (share_reserve_locked): a block has a cell
+    // for each of its indirect branches, about one, so a page holds the cells of far more blocks
+    // than its X86_SPACE_CODE does; and each page handed out is a page of the template.
+    X86_SHARED_SPACE_CELLS = X86_PAGE_SIZE,
+    X86_SHARE_QUIET_SLOTS = 4096, // X86ShadowSpace.share.quiet
 };
 
 // A block the engine keeps. The fields lookups read without the lock (find_block_unlocked) never
@@ -91,6 +106,11 @@ typedef struct X86Block {
     int forgotten; // on the list of forgotten blocks (forget_block), its code kept until its bank is reused
     // A transient block of one instruction (X86ThreadState.single_rip).
     int single;
+    // A block of a shared bank (x86_64.h, X86SharedBanks), of the instance's region `region`
+    // (x86_64_share.h): every process that has the region may run it, so the engine never empties
+    // its key, and links into it only from its region's blocks ("Shared translations").
+    int shared;
+    uint32_t region;
     // The guest bytes it was translated from, where the guest's own may differ from them: the copy
     // a block of a checked page was made from, and, once a block is forgotten (forget_block, before
     // the write or the change of memory that forgets it lands), its bytes as they were. NULL: the
@@ -99,7 +119,7 @@ typedef struct X86Block {
     unsigned char *source;
     struct X86Block *next_bucket;
     // The list of all blocks; once the block is forgotten, the list of forgotten ones
-    // (engine.forgotten).
+    // (X86ShadowSpace.forgotten).
     struct X86Block *next_all, *prev_all;
     // A block of code that may change (not immutable) is listed by each page it has bytes in
     // (CodePage): its first page's list through next_on_page[0], the next page's through [1].
@@ -130,7 +150,7 @@ typedef struct CodePage {
 enum {
     TABLE_PAGE_BYTES = 4096,
     TABLE_ENTRY_BYTES = X86_TABLE_SIZE * X86_TABLE_WAYS * 8,
-    TABLE_BUCKET_BYTES = X86_BLOCK_BUCKETS * sizeof(void *),
+    TABLE_BUCKET_BYTES = ((size_t)1 << X86_BLOCK_BUCKET_MAX_BITS) * sizeof(void *),
 };
 
 // The engine of one guest address space (x86_64.h): everything it keeps of the code it translated
@@ -159,7 +179,7 @@ struct X86ShadowSpace {
     uint64_t bank_home[X86_MAX_BANKS];
     size_t bank_count;
     // How many banks there may be, and how much code each may hold: X86_MAX_BANKS and all of a
-    // bank, unless a test asks for less (ELFRUN_SHADOW_BANKS, x86_shadow_init) to run out soon.
+    // bank, unless a test asks for less (--debug shadow-banks, x86_shadow_init) to run out soon.
     size_t bank_limit;
     size_t bank_code_limit;
     // The bank the engine is emptying for reuse (recycle_locked), which takes no code meanwhile,
@@ -183,7 +203,9 @@ struct X86ShadowSpace {
     KernelMutex pause_lock; // what a thread that waits for others sleeps on
     KernelCond pause;
 
-    X86Block **buckets; // X86_BLOCK_BUCKETS of them, after the lookup table's entries
+    X86Block **buckets;   // after the lookup table's entries; 2^bucket_bits of them in use
+    uint32_t bucket_bits; // stored with the lock, read without it by find_block_unlocked
+    size_t bucketed;      // the blocks the buckets list
     X86Block *all_blocks;
     // The blocks whose code is on each page of each bank, kept and forgotten ones alike, by the
     // bank's index (NULL until its first block): which block a host PC is in (block_holding_locked),
@@ -208,11 +230,47 @@ struct X86ShadowSpace {
     uint64_t max_block_end;
 
     X86ShadowStats stats;
-    int trace_faults; // ELFRUN_SHADOW_FAULTS (trace_fault)
+    int trace_faults; // --debug shadow-faults (trace_fault)
     // The changes of the memory below COMPAT_ADDRESS_LIMIT that the compatibility CPU caches
     // (x86_shadow_compat_mapping_changes): a ring of the last ones, and how many there were.
     uint64_t compat_memory_epoch;
     X86CompatMappingChange compat_mapping_history[X86_COMPAT_MAPPING_HISTORY];
+
+    // The translations this engine shares with the instance's other processes ("Shared
+    // translations", x86_64.c): what it keeps of them, its own. The banks and the index are the
+    // instance's (X86ShadowHost.shared), which every engine that shares them points to.
+    struct {
+        const X86SharedBanks *banks; // NULL: the engine does not share
+        X86ShareArea *area;          // the instance's index
+        size_t count;                // banks[0, count) are the shared banks; 0 without them
+        // The engine left sharing (share_leave_locked), until its next program: it looks nothing up
+        // in the index and translates nothing into the shared banks.
+        int out;
+        // A thread leaves sharing as the memory changes (share_changed_locked), and waits for the
+        // others with the memory locked for writing: the diverter takes only the engine's lock
+        // meanwhile (x86_shadow_divert_threads).
+        int leaving_with_memory;
+        // The engine leaves (share_leave_locked): from `out` until its threads are out of shared
+        // code. Meanwhile the shared blocks it has no record of are still found through the index
+        // (share_block_at_locked), so that a thread in one can be diverted.
+        int leaving;
+        // A shared bank's cells could not be reset (X86SharedBanks.reset_cells): the engine does
+        // not touch them, and does not share, until they are.
+        int cells_out;
+        // The program's images are yet to be recorded (share_scan_images_locked): from execve until
+        // the first block is looked for, when the loader has laid them out and nothing changed them.
+        int scan_images;
+        X86ShareFingerprint fingerprint;
+        uint32_t fingerprint_number; // in the index; 0 until a block needs it
+        int fingerprint_refused;     // the index has no room for it
+        // The code this engine may share, by guest address (ShareRecord): sorted, disjoint.
+        struct ShareRecord *records;
+        size_t record_count, record_capacity;
+        // Sites of shared code this engine asks itself to link no more (share_quiet).
+        uintptr_t quiet[X86_SHARE_QUIET_SLOTS];
+        // Where block_holding_locked describes a block of a shared bank the engine has no record of.
+        X86Block found;
+    } share;
 };
 
 // The host of the engine that runs the thread.

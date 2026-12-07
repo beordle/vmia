@@ -2,6 +2,7 @@
 // for the x86-64 worker (worker/linux_x86_64.c): the host's handlers post the guest's signals to
 // the kernel, and the guest's dispositions route the host's. See signals.h.
 #include "signals.h"
+#include "host/posix/kernel_thread.h"
 #include "zygote.h"
 #include "../../core/errno_map.h"
 #include "core/fd/fasync.h"
@@ -235,7 +236,8 @@ static void named(KernelTask *task, const char *name) {
 }
 
 static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
-                                       .interrupt = interrupt_task, .host_call = host_call, .named = named};
+                                       .interrupt = interrupt_task, .host_call = host_call,
+                                       .start = posix_kernel_thread_start, .named = named};
 // The process stopped by `signal`, or continued (0), in the kernel (core/task/sys_signal.c, "Stops"):
 // guest pid 1's tells the broker, its host parent, which follows a stop of the terminal's (^Z) so
 // that the caller's shell sees its job stop (host/linux/broker.c, follow_first).

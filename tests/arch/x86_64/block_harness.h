@@ -32,6 +32,10 @@ typedef struct {
 TestRegs test_regs_in, test_regs_out;
 uint64_t test_host_rsp, test_exit_rip;
 uintptr_t test_entry;
+// Nonzero: test_run_block sets the host's TF before it loads the guest's registers, so that every
+// instruction from there on is a single step (SIGTRAP), the block's among them; the test's handler
+// clears it. Translated code never sets TF itself: a guest's POPF of TF goes to the engine.
+unsigned char test_trap_flag;
 void test_run_block(void);
 void test_exit(void);
 
@@ -43,7 +47,10 @@ __asm__(".text\n"
         ".globl test_run_block\n"
         "test_run_block:\n"
         "    push %rbx\n push %rbp\n push %r12\n push %r13\n push %r14\n push %r15\n"
-        "    mov %rsp, test_host_rsp(%rip)\n"
+        "    cmpb $0, test_trap_flag(%rip)\n"
+        "    je 2f\n"
+        "    pushfq\n orq $0x100, (%rsp)\n popfq\n"
+        "2:  mov %rsp, test_host_rsp(%rip)\n"
         "    lea test_regs_in(%rip), %rax\n"
         "    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n"
         "    movdqu 128+16*\\n(%rax), %xmm\\n\n"
@@ -71,6 +78,53 @@ __asm__(".text\n"
         "    pop %r15\n pop %r14\n pop %r13\n pop %r12\n pop %rbp\n pop %rbx\n"
         "    ret\n");
 
+// The ways into the engine of a direct exit's stub and a trap exit's (shadow_emit.c,
+// emit_handover_stub), as x86_64_shadow_exit_trampoline and x86_64_shadow_trap_exit_trampoline go
+// (arch/x86_64/shadow_entry.S), on to test_exit: rax the guest RIP the block leaves for, and the
+// patch site or the trap info in the thread state's scratch3.
+#define HARNESS_STR_(x) #x
+#define HARNESS_STR(x) HARNESS_STR_(x)
+void test_exit_direct(void);
+void test_exit_trap(void);
+__asm__(".text\n"
+        ".globl test_exit_direct\n"
+        "test_exit_direct:\n"
+        "    push %rdx\n push %rax\n mov 16(%rsp), %rax\n"
+        "    movslq 8(%rax), %rdx\n lea (%rax,%rdx), %rdx\n push %rdx\n mov (%rax), %rax\n"
+        "    jmp 1f\n"
+        ".globl test_exit_trap\n"
+        "test_exit_trap:\n"
+        "    push %rdx\n push %rax\n mov 16(%rsp), %rax\n push 8(%rax)\n mov (%rax), %rax\n"
+        "1:  mov %gs:" HARNESS_STR(X86_THREAD_BLOCK_SELF) ", %rdx\n"
+        "    mov " HARNESS_STR(X86_THREAD_BLOCK_STATE) "(%rdx), %rdx\n"
+        "    pop " HARNESS_STR(X86_SCRATCH3) "(%rdx)\n"
+        "    pop " HARNESS_STR(X86_SCRATCH0) "(%rdx)\n"
+        "    pop " HARNESS_STR(X86_SCRATCH1) "(%rdx)\n"
+        "    lea 136(%rsp), %rsp\n"
+        "    jmp test_exit\n");
+
+// The same for a block of a guest window (arch/x86_64/window.h), whose GS base is the window's, as
+// x86_64_shadow_exit_window_trampoline and x86_64_shadow_trap_exit_window_trampoline go: the state
+// is the host's thread-local at x86_window_state_offset from the FS base.
+void test_exit_window_direct(void);
+void test_exit_window_trap(void);
+__asm__(".text\n"
+        ".globl test_exit_window_direct\n"
+        "test_exit_window_direct:\n"
+        "    push %rdx\n push %rax\n mov 16(%rsp), %rax\n"
+        "    movslq 8(%rax), %rdx\n lea (%rax,%rdx), %rdx\n push %rdx\n mov (%rax), %rax\n"
+        "    jmp 1f\n"
+        ".globl test_exit_window_trap\n"
+        "test_exit_window_trap:\n"
+        "    push %rdx\n push %rax\n mov 16(%rsp), %rax\n push 8(%rax)\n mov (%rax), %rax\n"
+        "1:  movslq x86_window_state_offset(%rip), %rdx\n"
+        "    mov %fs:(%rdx), %rdx\n"
+        "    pop " HARNESS_STR(X86_SCRATCH3) "(%rdx)\n"
+        "    pop " HARNESS_STR(X86_SCRATCH0) "(%rdx)\n"
+        "    pop " HARNESS_STR(X86_SCRATCH1) "(%rdx)\n"
+        "    lea 136(%rsp), %rsp\n"
+        "    jmp test_exit\n");
+
 // The thread block the GS base points to (shadow_abi.h).
 static struct {
     unsigned char pad[X86_THREAD_BLOCK_STATE];
@@ -83,7 +137,17 @@ static X86ThreadState state;
 static _Alignas(64) unsigned char fs_area[4096];
 static _Alignas(64) unsigned char guest_stack[65536];
 static unsigned char *code;
-enum { CODE_BYTES = 1 << 16 };
+enum {
+    CODE_BYTES = 1 << 16,
+    // Where `code` holds the stubs the exits call (`jmp [rip + 0]` to test_exit_direct, then to
+    // test_exit_trap, and to their guest window's), as a bank's header does: within reach of a
+    // `call rel32`.
+    HARNESS_STUBS = CODE_BYTES - 256,
+};
+static inline uintptr_t harness_exit_tramp(void) { return (uintptr_t)code + HARNESS_STUBS; }
+static inline uintptr_t harness_trap_exit_tramp(void) { return (uintptr_t)code + HARNESS_STUBS + 16; }
+static inline uintptr_t harness_exit_window_tramp(void) { return (uintptr_t)code + HARNESS_STUBS + 32; }
+static inline uintptr_t harness_trap_exit_window_tramp(void) { return (uintptr_t)code + HARNESS_STUBS + 48; }
 static const uint64_t GUEST_RIP = 0x401000;
 
 static inline uint64_t fs_u64(size_t offset) {
@@ -123,6 +187,8 @@ static inline unsigned char *translate_at(const unsigned char *insns, size_t len
         .direct_tramp = (uintptr_t)test_exit,
         .syscall_tramp = (uintptr_t)test_exit,
         .trap_tramp = (uintptr_t)test_exit,
+        .exit_tramp = harness_exit_tramp(),
+        .trap_exit_tramp = harness_trap_exit_tramp(),
         .learn_tramp = (uintptr_t)test_exit,
         .table_slot = (uintptr_t)code + CODE_BYTES - 8,
         .shared_cells_slot = (uintptr_t)code + CODE_BYTES - 8,
@@ -193,6 +259,14 @@ static inline int harness_init(void *hint) {
     if (code == MAP_FAILED) {
         perror("mmap");
         return -1;
+    }
+    const uintptr_t targets[4] = {(uintptr_t)test_exit_direct, (uintptr_t)test_exit_trap,
+                                  (uintptr_t)test_exit_window_direct, (uintptr_t)test_exit_window_trap};
+    for (size_t i = 0; i < 4; ++i) {
+        unsigned char *stub = code + HARNESS_STUBS + 16 * i;
+        static const unsigned char jump[6] = {0xff, 0x25, 0, 0, 0, 0};
+        memcpy(stub, jump, sizeof jump);
+        memcpy(stub + 6, &targets[i], 8);
     }
     thread_block.state = &state;
     thread_block.self = &thread_block;

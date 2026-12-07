@@ -408,8 +408,8 @@ beside it:
 
 - **`tests/elf-runtime/backends.py`** (new, extracted from `suite.py`): how to launch a guest ELF on
   each backend: the native process, the macOS launcher, `elfrun.exe` on Windows, CrossOver, and two
-  backends `suite.py` lacks today: `linux-worker` (`runtime/worker/linux_x86_64.c` with `ELFRUN_ENGINE` and
-  `ELFRUN_CPU`, as `tests/linux/run.sh` uses it) and `windows-wine` (the engine-test build of
+  backends `suite.py` lacks today: `linux-worker` (the Linux `vmia run --cpu`, as
+  `tests/linux/run.sh` uses it) and `windows-wine` (the engine-test build of
   `tools/build_windows.sh` under wine, with `--engine`, as `runtime/tools/wine_smoke.sh` uses it). Both the
   existing hand-written cases and the external suites launch through it, so there is one place
   that knows how to run a guest on each host.
@@ -432,7 +432,7 @@ A cell is `<arch>-<backend>[-<engine>][@<cpu>]`; `@host` is the default and is o
 | Backend | Arch | Engines | CPU baselines | Status |
 | --- | --- | --- | --- | --- |
 | `linux-native` | x86_64, aarch64 | (none) | the host's | the oracle |
-| `linux-worker` | x86_64 | `shadow` | `host`, `x86-64-v1`…`v4` (`ELFRUN_CPU`) | phase 2 |
+| `linux-worker` | x86_64 | `shadow` | `host`, `x86-64-v1`…`v4` (`--cpu`) | phase 2 |
 | `windows-wine` | x86_64 | `shadow` (`--engine`) | `host`, `x86-64-v1`…`v4` (`--cpu=`) | phase 2 |
 | `windows-runtime` | x86_64 | as wine | as wine | on a Windows host, later |
 | `macos-runtime` | aarch64 | the macOS worker's | the host's | later; needs an aarch64 Linux oracle |

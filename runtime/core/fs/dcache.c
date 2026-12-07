@@ -25,6 +25,10 @@ enum {
 struct KernelDentry {
     KernelDentry *chain;            // the bucket's next entry
     KernelDentry *newer, *older;    // recency list, most recent first
+    // The list of entries that keep a node (has_node), in the order they took it, oldest first
+    // to go: what trim lets go of when there are too many, without looking at the entries that
+    // keep none (most of them).
+    KernelDentry *node_newer, *node_older;
     const KernelFsOps *ops;
     void *fs;
     KernelNodeId dir;
@@ -63,6 +67,7 @@ static struct {
     atomic_flag lock;
     KernelDentry *buckets[BUCKETS];
     KernelDentry *newest, *oldest;
+    KernelDentry *node_newest, *node_oldest; // the entries that keep a node (KernelDentry.node_newer)
     size_t entries, nodes;
     uint64_t seen; // journal events read
     KernelDcacheStats stats;
@@ -125,6 +130,26 @@ static void recency_front(KernelDentry *entry) {
     if (!cache.oldest) cache.oldest = entry;
 }
 
+// The entry keeps a node from now on, or (node_list_remove) no more. Under the lock; `nodes`
+// counts the list.
+static void node_list_add(KernelDentry *entry) {
+    entry->node_older = cache.node_newest;
+    entry->node_newer = NULL;
+    if (cache.node_newest) cache.node_newest->node_newer = entry;
+    cache.node_newest = entry;
+    if (!cache.node_oldest) cache.node_oldest = entry;
+    ++cache.nodes;
+}
+
+static void node_list_remove(KernelDentry *entry) {
+    if (entry->node_newer) entry->node_newer->node_older = entry->node_older;
+    else cache.node_newest = entry->node_older;
+    if (entry->node_older) entry->node_older->node_newer = entry->node_newer;
+    else cache.node_oldest = entry->node_newer;
+    entry->node_newer = entry->node_older = NULL;
+    --cache.nodes;
+}
+
 // Takes `entry` out of its bucket and the recency list: no lookup finds it any more.
 static void unhash(KernelDentry *entry) {
     if (!entry->hashed) return;
@@ -165,7 +190,7 @@ static void free_entry(KernelDentry *entry) {
 }
 
 static void count_node_gone(KernelDentry *entry) {
-    if (entry->has_node) --cache.nodes;
+    if (entry->has_node) node_list_remove(entry);
 }
 
 static void bury_all(Graveyard *graves) {
@@ -208,9 +233,10 @@ static size_t trim(Graveyard *graves, LooseNode *loose, size_t loose_cap) {
         }
         entry = newer;
     }
-    for (KernelDentry *entry = cache.oldest; entry && cache.nodes > NODES_MAX && released < loose_cap;
-         entry = entry->newer) {
-        if (!entry->has_node) continue;
+    // The nodes taken longest ago go first; one a walk holds stays, and so do those after it only
+    // as long as walks hold them (a few at most: one per walk under way).
+    for (KernelDentry *entry = cache.node_oldest; entry && cache.nodes > NODES_MAX && released < loose_cap;) {
+        KernelDentry *newer = entry->node_newer;
         // Under the stripe's lock, which a lookup takes its reference under: no walk can come
         // to use the node while it goes.
         Stripe *stripe = stripe_of(entry->hash);
@@ -218,9 +244,11 @@ static size_t trim(Graveyard *graves, LooseNode *loose, size_t loose_cap) {
         int unused = refs_of(entry) == 1;
         if (unused) __atomic_store_n(&entry->has_node, 0, __ATOMIC_RELAXED);
         stripe_unlock(stripe);
-        if (!unused) continue;
-        loose[released++] = (LooseNode){entry->ops, entry->fs, entry->node};
-        --cache.nodes;
+        if (unused) {
+            loose[released++] = (LooseNode){entry->ops, entry->fs, entry->node};
+            node_list_remove(entry);
+        }
+        entry = newer;
     }
     return released;
 }
@@ -275,18 +303,20 @@ KernelDentry *kernel_dcache_find(const KernelMount *mount, KernelFsCachePolicy p
     }
     stripe_unlock(stripe);
     if (!entry || policy != KERNEL_FS_CACHE_REVALIDATE) return entry;
-    // Someone outside may have changed it: the file system says whether it is the same.
+    // Someone outside may have changed it: the file system says whether it is the same. Most of
+    // the time it is, and the lookup takes no lock but its stripe's: lookups of a walk of many
+    // threads run beside each other (the cache's lock is for changes only).
     int same = !entry->negative && mount->ops->revalidate(mount->fs, node, name, &entry->status) > 0;
-    lock();
-    ++cache.stats.revalidations;
+    __atomic_fetch_add(&cache.stats.revalidations, 1, __ATOMIC_RELAXED);
+    if (same) return entry;
     Graveyard graves = {0};
-    if (!same && entry->hashed) {
+    lock();
+    if (entry->hashed) {
         count_node_gone(entry);
         bury(&graves, entry);
     }
     unlock();
     bury_all(&graves);
-    if (same) return entry;
     kernel_dcache_put(entry);
     return NULL;
 }
@@ -329,7 +359,7 @@ KernelDentry *kernel_dcache_add(const KernelMount *mount, KernelFsCachePolicy po
     stripe_unlock(stripe);
     recency_front(entry);
     ++cache.entries;
-    if (entry->has_node) ++cache.nodes;
+    if (entry->has_node) node_list_add(entry);
     size_t released = trim(&graves, loose, sizeof(loose) / sizeof(loose[0]));
     unlock();
     release_loose(loose, released);
@@ -346,7 +376,7 @@ int kernel_dcache_set_node(KernelDentry *entry, KernelFsNode child) {
     if (taken) {
         entry->node = child;
         __atomic_store_n(&entry->has_node, 1, __ATOMIC_RELEASE);
-        ++cache.nodes;
+        node_list_add(entry);
         released = trim(&graves, loose, sizeof(loose) / sizeof(loose[0]));
     }
     unlock();

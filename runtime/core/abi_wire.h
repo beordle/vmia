@@ -157,6 +157,21 @@ enum {
     LINUX_SQUASHFS_MAGIC    = 0x73717368,
 };
 
+// pidfd's PIDFD_GET_INFO, whose argument is extensible: this is its first version (64 bytes),
+// and a request of any larger size asks the same (core/fd/sys_file.c).
+typedef struct {
+    uint64_t mask; // in: what the caller asks; out: what it got (LINUX_PIDFD_INFO_*)
+    uint64_t cgroupid;
+    uint32_t pid, tgid, ppid, ruid, rgid, euid, egid, suid, sgid, fsuid, fsgid;
+    int32_t exit_code; // Linux 6.15 and later; a spare word before
+} LinuxPidfdInfo;
+_Static_assert(sizeof(LinuxPidfdInfo) == 64, "Linux struct pidfd_info, version 0");
+
+enum {
+    KERNEL_PIDFD_GET_INFO = 0xc040ff0bu, // _IOWR(0xFF, 11, struct pidfd_info)
+    LINUX_PIDFD_INFO_PID = 1, LINUX_PIDFD_INFO_CREDS = 2, LINUX_PIDFD_INFO_CGROUPID = 4, LINUX_PIDFD_INFO_EXIT = 8,
+};
+
 enum {
     KERNEL_NS_GET_USERNS = 0xb701, KERNEL_NS_GET_PARENT = 0xb702,
     KERNEL_NS_GET_NSTYPE = 0xb703, KERNEL_NS_GET_OWNER_UID = 0xb704,

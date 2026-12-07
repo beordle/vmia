@@ -41,8 +41,36 @@ static void test_names(void) {
     CHECK_EQ(guest_cpu_baseline_parse(GUEST_AARCH64, "x86-64-v2"), -1);
     CHECK_EQ(guest_cpu_baseline_parse(GUEST_X86_64, NULL), -1);
     CHECK(!strcmp(guest_cpu_baseline_name(GUEST_CPU_X86_64_V3), "x86-64-v3"));
-    CHECK_EQ(guest_cpu_default_baseline(GUEST_X86_64), GUEST_CPU_HOST);
-    CHECK_EQ(guest_cpu_default_baseline(GUEST_AARCH64), GUEST_CPU_HOST);
+    CHECK_EQ(guest_cpu_baseline_parse(GUEST_X86_64, "x86-64-v3-crypto"), GUEST_CPU_X86_64_V3_CRYPTO);
+    CHECK_EQ(guest_cpu_baseline_parse(GUEST_X86_64, "x86-64-v2-crypto"), GUEST_CPU_X86_64_V2_CRYPTO);
+    CHECK(!strcmp(guest_cpu_baseline_name(GUEST_CPU_X86_64_V3_CRYPTO), "x86-64-v3-crypto"));
+}
+
+// The default is a named baseline, so that every guest may be snapshotted, and one this machine
+// has whole; the best of them on an x86-64 machine as recent as v3.
+static void test_default(void) {
+    GuestCpuModel host, model;
+    int known = !guest_cpu_host(GUEST_X86_64, &host);
+    GuestCpuBaseline baseline = guest_cpu_default_baseline(GUEST_X86_64);
+    CHECK(baseline != GUEST_CPU_HOST);
+    if (!known) return;
+    CHECK(!guest_cpu_model_init(&model, GUEST_X86_64, baseline, &host, NULL));
+    if (!guest_cpu_model_init(&model, GUEST_X86_64, GUEST_CPU_X86_64_V3_CRYPTO, &host, NULL))
+        CHECK_EQ(baseline, GUEST_CPU_X86_64_V3_CRYPTO);
+}
+
+// x86-64-v3-crypto is v3 and AES-NI and PCLMULQDQ: a v3 machine without them cannot show it.
+static void test_crypto(void) {
+    GuestCpuModel host = avx2_host(), model;
+    CHECK(!guest_cpu_model_init(&model, GUEST_X86_64, GUEST_CPU_X86_64_V3_CRYPTO, &host, NULL));
+    CHECK(model.words[GUEST_CPU_X86_LEAF1] & HIGH(25));
+    CHECK(model.words[GUEST_CPU_X86_LEAF1] & HIGH(1));
+    CHECK(!(model.words[GUEST_CPU_X86_LEAF7] & BIT(29))); // no sha_ni: Intel's cores lacked it until 2019
+    CHECK(!guest_cpu_model_init(&model, GUEST_X86_64, GUEST_CPU_X86_64_V3, &host, NULL));
+    CHECK(!(model.words[GUEST_CPU_X86_LEAF1] & HIGH(25)));
+    host.words[GUEST_CPU_X86_LEAF1] &= ~HIGH(25);
+    CHECK(guest_cpu_model_init(&model, GUEST_X86_64, GUEST_CPU_X86_64_V3_CRYPTO, &host, NULL) != NULL);
+    CHECK(!guest_cpu_model_init(&model, GUEST_X86_64, GUEST_CPU_X86_64_V3, &host, NULL));
 }
 
 static void test_init(void) {
@@ -371,6 +399,8 @@ static void test_emulated(void) {
 
 int main(void) {
     test_names();
+    test_default();
+    test_crypto();
     test_init();
     test_check();
     test_emulated();

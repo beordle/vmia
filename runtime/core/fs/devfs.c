@@ -194,7 +194,8 @@ static const KernelFileOps device_ops = {
 // ---- KernelFsOps ------------------------------------------------------------------------------
 
 static int devfs_open(void *instance, KernelFsNode dir, const char *relative, uint64_t kflags, uint32_t mode,
-                      KernelOpened *out) {
+                      const KernelNewOwner *owner, KernelOpened *out) {
+    (void)owner; // a file system that keeps no owners of its own
     (void)mode;
     KernelDevFs *fs = instance;
     char name[KERNEL_PATH_MAX];

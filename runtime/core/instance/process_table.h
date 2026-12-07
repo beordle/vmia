@@ -52,9 +52,10 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 13,
+    KERNEL_PID_TABLE_VERSION = 14,
     KERNEL_PID_NS_DEPTH = 32,
     KERNEL_PID_NAMESPACES = 128,
+    KERNEL_PID_EXITS = 64,        // reaped processes whose wait status pidfds can still read
 };
 
 // The values of KernelPidState, KernelPidKind, KERNEL_PID_* and KERNEL_PID_TABLE_* are recorded in
@@ -130,6 +131,7 @@ typedef struct {
     // the same objects in each ancestor namespace, outermost first, excluding the root.
     uint32_t pid_namespace;
     uint8_t sigchld_policy;
+    uint8_t pidfd;     // process: a pidfd names it, so its wait status outlives its reaping (KernelPidExit)
     uint64_t caught_signals; // guest handlers, used to enforce namespace-init signal rules
     int64_t child_receiver; // native wake target for this process's child signal mailbox
     uint16_t ns_pid[KERNEL_PID_NS_DEPTH];
@@ -181,6 +183,15 @@ typedef struct {
     char cmdline[KERNEL_PID_CMDLINE];
 } KernelPidProgram;
 
+// The wait status of a reaped process that a pidfd names (KernelPidRecord.pidfd), which Linux's
+// pidfd keeps once the process is gone (PIDFD_GET_INFO's PIDFD_INFO_EXIT): by the identity of its
+// pid's allocation. The table keeps the last KERNEL_PID_EXITS; a snapshot keeps none.
+typedef struct {
+    uint64_t identity; // 0 in an unused entry
+    int32_t status;
+    uint32_t pid_namespace; // the process's own (KernelPidRecord.pid_namespace)
+} KernelPidExit;
+
 // A terminal that is some session's controlling terminal, with that session's foreground group.
 typedef struct {
     uint32_t id;
@@ -212,6 +223,9 @@ typedef struct {
     KernelQueuedSignals queued_lists[KERNEL_PID_SLOTS];
     uint32_t queued_free, queued_used;
     KernelQueuedSignal queued[KERNEL_QUEUED_SIGNALS];
+    uint32_t exits_next; // where the next reaped status goes, round the ring
+    uint32_t reserved;
+    KernelPidExit exits[KERNEL_PID_EXITS];
 } KernelPidTable;
 
 enum { KERNEL_PID_TABLE_SETUID = 1 }; // execve honors set-user-ID bits (--allow-setuid)
@@ -414,6 +428,14 @@ int32_t kernel_ptable_parent(KernelProcessTable *table, int32_t pid);
 void kernel_ptable_children_cpu(KernelProcessTable *table, int32_t pid, uint64_t *user_ns, uint64_t *system_ns);
 // A copy of the record of `id`: 0, or -ESRCH.
 int kernel_ptable_get(KernelProcessTable *table, int32_t id, KernelPidRecord *out);
+// pidfds (core/task/pidfd.h). A pidfd names process `pid`, whose allocation is `identity`: once it
+// is reaped, its wait status stays (KernelPidExit). Nothing when `pid` is no longer that process.
+void kernel_ptable_pidfd_made(KernelProcessTable *table, int32_t pid, uint64_t identity);
+// The wait status of the reaped process whose allocation was `identity`, as process `observer`
+// may have it: 0; -EREMOTE when the process was outside the observer's pid namespace; -ESRCH
+// when the table does not have it (not reaped yet, named by no pidfd, or past the last
+// KERNEL_PID_EXITS).
+int kernel_ptable_reaped_status(KernelProcessTable *table, int32_t observer, uint64_t identity, int32_t *status);
 // The ids of the processes (threads too with `threads`) from `after` up, in order, at most `max`:
 // how many. For /proc.
 int kernel_ptable_list(KernelProcessTable *table, int32_t after, int threads, int32_t *ids, int max);

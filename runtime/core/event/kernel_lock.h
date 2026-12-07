@@ -40,9 +40,10 @@ typedef enum {
     // changes has locks of its own: a descriptor it adds takes the table's (GuestFdTable.lock),
     // a directory's position its open file's (guest_file_position_lock), the caches theirs. A
     // call of this class that finds what it may not do so (the mount namespace changed since
-    // the process last took it in, a file system or open file that is not KernelFsOps.concurrent
-    // or KernelFileOps.concurrent) returns KERNEL_RESTART_EXCLUSIVE: the dispatcher runs it again
-    // as KSYS_LOCK_FD.
+    // the process last took it in, a file system its path leads into or an open file that is not
+    // KernelFsOps.concurrent or KernelFileOps.concurrent, core/fd/files.h, kernel_files_may_use)
+    // returns KERNEL_RESTART_EXCLUSIVE before it changed anything: the dispatcher runs it again as
+    // KSYS_LOCK_FD. A file system that is not concurrent costs only the calls that reach it.
     KSYS_LOCK_PATH,
     // Guest memory, and an open file the call takes a reference to (guest_fd_use, Linux's fdget)
     // and uses without changing what a descriptor names: read, write, lseek, their vector and
@@ -131,6 +132,17 @@ void kernel_lock_host(struct KernelTask *task);
 // Lets go of every lock `task` holds, in reverse order, and clears the record. Not between
 // kernel_block_begin and kernel_block_end.
 void kernel_lock_release(struct KernelTask *task);
+
+// The locks a task holds, taken off it so that its record can go while they are still held: a
+// host lets go of a thread that ended under the locks a fork takes, its record last, and only then
+// of the locks (kernel_lock_drop). Not between kernel_block_begin and kernel_block_end.
+typedef struct {
+    KernelLocks *locks;
+    unsigned held;
+} KernelLockHold;
+KernelLockHold kernel_lock_take_off(struct KernelTask *task);
+// Lets go of them, in reverse order, as kernel_lock_release would have.
+void kernel_lock_drop(KernelLockHold hold);
 
 // Around a sleep: kernel_block_begin lets go of the locks `task` holds and remembers them;
 // kernel_block_end takes the same locks back in order. The engine hears of both while the locks

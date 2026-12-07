@@ -8,8 +8,10 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <process.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <wchar.h>
 
 enum { SIGSTOP_ = 19, SIGTSTP_ = 20, SIGTTIN_ = 21, SIGTTOU_ = 22 };
@@ -89,8 +91,36 @@ static void named(KernelTask *task, const char *name) {
         describe(GetCurrentThread(), wide);
 }
 
-static const HostThread host_thread = {
-    .wait_signal = wait_signal, .signal_posted = signal_posted, .interrupt = windows_thread_interrupt, .named = named};
+// HostThread.start: a thread of the worker that is no guest thread (none of the registry's), so that
+// no guest signal is posted to it.
+typedef struct {
+    void (*run)(void *argument);
+    void *argument;
+} KernelThreadStart;
+
+static unsigned __stdcall kernel_thread_main(void *start) {
+    KernelThreadStart begun = *(KernelThreadStart *)start;
+    free(start);
+    begun.run(begun.argument);
+    return 0;
+}
+
+static int start_kernel_thread(void (*run)(void *argument), void *argument) {
+    KernelThreadStart *start = malloc(sizeof(*start));
+    if (!start) return -LINUX_ENOMEM;
+    *start = (KernelThreadStart){run, argument};
+    uintptr_t thread = _beginthreadex(NULL, 0, kernel_thread_main, start, 0, NULL);
+    if (!thread) {
+        free(start);
+        return -LINUX_EAGAIN;
+    }
+    CloseHandle((HANDLE)thread);
+    return 0;
+}
+
+static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
+                                       .interrupt = windows_thread_interrupt, .start = start_kernel_thread,
+                                       .named = named};
 static HostProc host_proc = {.default_action = default_action, .job_stopped = job_stopped}; // and start_exec
 static const Host host = {.thread = &host_thread, .proc = &host_proc};
 

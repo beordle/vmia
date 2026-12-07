@@ -1,4 +1,5 @@
 #include "core/task/exec_record.h"
+#include "core/task/timer.h"
 #include "core/task/seccomp.h"
 #include "core/errno_map.h"
 #include "core/event/epoll.h"
@@ -11,6 +12,7 @@
 #include "core/fd/sys_file.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
+#include "core/task/pidfd.h"
 #include "core/task/signalfd.h"
 #include "core/task/vfork.h"
 
@@ -43,6 +45,7 @@ enum {
     FILE_FIFO,        // a shared FIFO endpoint: u32 index, u32 generation
     FILE_SOCKET,      // a native socket: u32 packet index, then the guest socket state
     FILE_STATUS,      // a shared file (KernelFileOps.share): u32 maker, u32 mount, u32 index, u32 generation, u64 identity
+    FILE_PIDFD,       // a pidfd (core/task/pidfd.h): i32 pid, u64 identity, u32 flags
 };
 
 static int emit(void *context, const void *data, size_t size) {
@@ -151,6 +154,10 @@ static int put_file(KernelHandoff *handoff, const KernelFiles *files, const Gues
             snapshot_put_u32(out, id.generation);
             return result;
         }
+    }
+    if (kernel_pidfd_is_resource(resource)) {
+        snapshot_put_u32(out, FILE_PIDFD);
+        return kernel_pidfd_handoff_put(resource, out);
     }
     if (!kernel_tmpfs_file_identity(resource, mount, sizeof(mount), &ino, &offset, &open_flags)) {
         snapshot_put_u32(out, FILE_TMPFS);
@@ -282,6 +289,8 @@ static int get_file(SnapshotReader *in, KernelFiles *files, KernelProcess *proce
     }
     case FILE_SIGNALFD:
         return process ? kernel_signalfd_handoff_get(process, in, out) : -LINUX_EINVAL;
+    case FILE_PIDFD:
+        return kernel_pidfd_handoff_get(instance, in, out);
     case FILE_STATUS: {
         KernelSharedFile shared;
         shared.maker = snapshot_get_u32(in);
@@ -394,6 +403,11 @@ static void put_process(SnapshotWriter *out, const KernelTask *task, const Kerne
         snapshot_put_u64(out, action->restorer);
         snapshot_put_u64(out, action->mask);
     }
+    // ITIMER_REAL, which execve keeps (core/task/timer.h).
+    KernelItimerState real;
+    kernel_timers_export_real(task->process, &real);
+    snapshot_put_u64(out, (uint64_t)real.value);
+    snapshot_put_u64(out, (uint64_t)real.interval);
     snapshot_end(out);
 }
 
@@ -508,10 +522,14 @@ static int get_process(SnapshotReader *in, KernelTask *task, KernelFiles *files)
         action->restorer = snapshot_get_u64(in);
         action->mask = snapshot_get_u64(in);
     }
+    KernelItimerState real;
+    real.value = (int64_t)snapshot_get_u64(in);
+    real.interval = (int64_t)snapshot_get_u64(in);
     if (in->error) return in->error;
     // execve's own changes, and the host's dispositions after them.
     kernel_signal_on_exec(task);
     kernel_signal_route_all(process);
+    kernel_timers_import_real(process, &real);
     return kernel_files_chdir(files, cwd);
 }
 

@@ -4,7 +4,7 @@ suite.py's own cases use the launch helpers (clean_environment, run, CrossOver, 
 the external suites (tests/external/matrix.py) use the Backend classes, one per matrix backend:
 
   linux-native   the ELF itself, on the host kernel: the oracle
-  linux-worker   the linux-x86_64-worker target of runtime/sources.txt (ELFRUN_ENGINE, ELFRUN_CPU),
+  linux-worker   the linux-x86_64-worker target of runtime/sources.txt (vmia run --cpu),
                  as tests/linux/run.sh runs it
   windows-wine   the engine-test build of tools/build_windows.sh under wine (--engine, --cpu), as
                  runtime/tools/wine_smoke.sh runs it
@@ -38,6 +38,17 @@ UNPRIVILEGED = 65534       # nobody: what root runs the guests as
 # Launch helpers for suite.py's hand-written cases -------------------------------------------------
 
 @dataclass(frozen=True)
+class HostMount:
+    """The value of -v: a host directory at a guest path. The directory is named as the launcher's
+    host names it, which under CrossOver is not as this process does (CrossOver.command)."""
+    host: Path
+    guest: str
+
+    def __str__(self):
+        return f'{self.host}:{self.guest}'
+
+
+@dataclass(frozen=True)
 class CrossOver:
     wine: Path
     bottle: str
@@ -46,10 +57,23 @@ class CrossOver:
     def command(self, arguments):
         # Wine's default argument quoting loses trailing backslashes. Let Python
         # encode the Windows command line and leave guest POSIX paths untouched.
-        windows_arguments = ['Z:' + str(arg).replace('/', '\\') if isinstance(arg, Path) else arg
+        def windows(path):
+            return 'Z:' + str(path).replace('/', '\\')
+        windows_arguments = [windows(arg) if isinstance(arg, Path)
+                             else f'{windows(arg.host)}:{arg.guest}' if isinstance(arg, HostMount) else arg
                              for arg in arguments]
         return [self.wine, '--bottle', self.bottle, '--no-quotes', self.executable,
                 subprocess.list2cmdline(windows_arguments)]
+
+
+def windows_run(launcher, program, options=(), root=None):
+    """The words of `vmia run` on a Windows host for the host ELF `program`. A program is a path
+    of the guest, so the file's directory is the guest's /t, over an empty root (the image
+    scratch) or over `root`, a directory or a rootfs pack. `launcher` is the words before `run`."""
+    program = Path(program)
+    where = ['--root', root] if root else []
+    return [*launcher, 'run', *options, *where, '-v', HostMount(program.parent, '/t'),
+            *([] if root else ['scratch']), f'/t/{program.name}']
 
 
 def clean_environment(**overrides):
@@ -227,13 +251,14 @@ class LinuxWorker(Backend):
     def prepare(self, root):
         out = self._build_once('linux-worker', runtime_digest(), ['sh', str(RUNTIME / 'tools/build_linux.sh'), '{out}'])
         (root / 'runner').mkdir(exist_ok=True)
-        shutil.copy2(out / 'elfrun-linux', root / 'runner/elfrun-linux')
+        shutil.copy2(out / 'vmia', root / 'runner/vmia')
 
     def launch(self, root, invocation):
-        env = dict(invocation.env) | {'ELFRUN_ENGINE': self.cell.engine}
-        if self.cell.cpu != 'host':
-            env['ELFRUN_CPU'] = self.cell.cpu
-        return Launch([str(root / 'runner/elfrun-linux'), *invocation.argv], env, self.user())
+        # The host's own root, with the invocation's environment as the guest's.
+        argv = [str(root / 'runner/vmia'), 'run', '--cpu', self.cell.cpu]
+        for name, value in invocation.env.items():
+            argv += ['-e', f'{name}={value}']
+        return Launch([*argv, '--root', '/', *invocation.argv], dict(invocation.env), self.user())
 
 
 def windows_path(path):
@@ -266,7 +291,7 @@ class WindowsWine(Backend):
         out = self._build_once('windows-x64-engine-test', runtime_digest(),
                                ['sh', str(RUNTIME / 'tools/build_windows.sh'), '{out}', '--arch', 'x86_64',
                                 '--zig', str(self.zig), '--engine-test'])
-        self.executable = out / 'elfrun-engine-test.exe'
+        self.executable = out / 'vmia-engine-test.exe'
         self.prefix = os.environ.get('WINEPREFIX') or str(self.work / 'wineprefix')
         self.start_services()
 
@@ -299,14 +324,13 @@ class WindowsWine(Backend):
         program = invocation.argv[0]
         if not program.startswith(self.GUEST_ROOT + '/'):
             raise ValueError(f'{program} is not under the run root')
-        host_program = str(root) + program[len(self.GUEST_ROOT):]
-        argv = [self.wine, windows_path(self.executable), 'run', '--env-clear', '--engine', self.cell.engine]
+        argv = [self.wine, windows_path(self.executable), 'run']
         for name, value in invocation.env.items():
-            argv += ['--env', f'{name}={value}']
+            argv += ['-e', f'{name}={value}']
         if self.cell.cpu != 'host':
-            argv.append(f'--cpu={self.cell.cpu}')
-        argv += ['--mount', f'{self.GUEST_ROOT}={windows_path(root)}', '--argv0', program,
-                 windows_path(host_program), *invocation.argv[1:]]
+            argv += ['--cpu', self.cell.cpu]
+        # The run root at its guest path, over an empty root.
+        argv += ['-v', f'{windows_path(root)}:{self.GUEST_ROOT}', 'scratch', *invocation.argv]
         return Launch(argv, self.environment(), None)
 
 

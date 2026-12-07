@@ -5,15 +5,17 @@
 #include "../../core/errno_map.h"
 #include "core/task/exec_hooks.h"
 #include "../../core/fs/imagefs.h"
+#include "core/fd/sys_file.h"
 #include "core/fs/tmpfs.h"
 #include "core/mm/mm.h"
 #include "core/task/sys_exec.h"
 #include "core/task/sys_signal.h"
 #include "core/task/vdso.h"
 #include "core/task/clock.h"
-#include "core/mm/image.h"
+#include "core/task/image.h"
 
 #include <bcrypt.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -112,23 +114,33 @@ failure:
     return -LINUX_ENOEXEC;
 }
 
-// Maps planned ELF file `file` into `image`, as core loads an image (core/mm/image.h: the instance's
-// copy of it where there is one), where core/mm/mm.h's layout puts it (`hint`); a fixed-address one
-// as map_fixed_elf does. Sets *bias (when given) to its load bias. 0 or a negative Linux errno.
+// Maps planned ELF file `file` into `image`, as core loads an image (core/task/image.h: the instance's
+// copy of it where there is one): a fixed-address one at its own addresses, as on Linux, any other
+// where core/mm/mm.h's layout puts it (`hint`). Only a worker whose guest addresses are not the
+// host's (WindowsLoader.place_fixed) maps a fixed-address one apart, as map_fixed_elf does. Sets
+// *bias (when given) to its load bias. 0 or a negative Linux errno.
+//
+// Every other image goes through the address space (MmSpace), as a snapshot's restore makes its
+// memory again: mprotect, munmap and the snapshot see the same regions in a process that started
+// here and in one restored from any host.
 static int map_elf(const WindowsLoader *loader, const KernelImageFile *file, ElfImage *plan, WindowsImage *image,
                    uint64_t hint, GuestAddress *bias) {
     if (image->mapped_count == WINDOWS_IMAGE_ELF_LIMIT) return -LINUX_ENOMEM;
-    if (plan->fixed) return map_fixed_elf(loader, file->bytes->data, plan, image, hint, bias);
+    if (plan->fixed && loader->place_fixed) return map_fixed_elf(loader, file->bytes->data, plan, image, hint, bias);
     uint64_t low, high;
     int error = kernel_image_span(plan, image->memory.page_size, &low, &high);
     if (error) return error;
-    // Free address space where the layout puts it, which no other image of this process holds (an
-    // execve builds the new image beside the old one), for core to place the image at.
-    void *free_space = windows_guest_alloc(&image->memory, hint, (size_t)(high - low), MEM_RESERVE, PAGE_NOACCESS);
-    if (!free_space) return -LINUX_ENOMEM;
-    VirtualFree(free_space, 0, MEM_RELEASE);
+    uint64_t at = 0;
+    if (!plan->fixed) {
+        // Free address space where the layout puts it, which no other image of this process holds
+        // (an execve builds the new image beside the old one), for core to place the image at.
+        void *free_space = windows_guest_alloc(&image->memory, hint, (size_t)(high - low), MEM_RESERVE, PAGE_NOACCESS);
+        if (!free_space) return -LINUX_ENOMEM;
+        VirtualFree(free_space, 0, MEM_RELEASE);
+        at = (uintptr_t)free_space;
+    }
     MmSpace space = windows_memory_space(&image->memory, &image->allocations);
-    int64_t moved = kernel_image_load(&space, loader->instance, file, plan, (uintptr_t)free_space, 1);
+    int64_t moved = kernel_image_load(&space, loader->instance, file, plan, at, !plan->fixed);
     if (moved < 0) return (int)moved;
     uint64_t base = low + (uint64_t)moved;
     image->mapped[image->mapped_count++] = (WindowsMappedElf){
@@ -293,7 +305,7 @@ typedef struct {
     const unsigned char *bytes;
     size_t size;
     void *owned;
-    KernelFileBytes loaded; // `bytes` with the file's stat before they were read (core/mm/image.h)
+    KernelFileBytes loaded; // `bytes` with the file's stat before they were read (core/task/image.h)
 } FileContents;
 
 static int file_contents(GuestFdTable *files, int fd, FileContents *out) {
@@ -416,9 +428,7 @@ static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *
     return windows_mmap_file(&image->memory, &image->allocations, args, source);
 }
 
-static int64_t map_shared_file(WindowsImage *image, GuestFdTable *files, int fd, const uint64_t args[6]) {
-    const GuestFdResource *file = guest_fd_get(files, fd);
-    if (!file) return -LINUX_EBADF;
+int64_t windows_image_map_shared(WindowsImage *image, const GuestFdResource *file, const uint64_t args[6]) {
     if (kernel_tmpfs_is_memfd(file)) return kernel_tmpfs_memfd_map(file, args, map_memfd, image);
     const void *bytes;
     size_t size;
@@ -464,8 +474,10 @@ int64_t windows_image_mmap(const WindowsLoader *loader, WindowsImage *image, Gue
     args[3] &= ~(uint64_t)(MAP_DENYWRITE | MAP_EXECUTABLE);
     uint64_t flags = args[3];
     uint64_t type = flags & MAP_TYPE;
-    if (!(flags & MAP_ANONYMOUS) && (type == MAP_SHARED || type == MAP_SHARED_VALIDATE))
-        return map_shared_file(image, files, (int)(uint32_t)args[4], args);
+    if (!(flags & MAP_ANONYMOUS) && (type == MAP_SHARED || type == MAP_SHARED_VALIDATE)) {
+        const GuestFdResource *file = guest_fd_get(files, (int)(uint32_t)args[4]);
+        return file ? windows_image_map_shared(image, file, args) : -LINUX_EBADF;
+    }
     if (flags != MAP_FILE_PRIVATE && flags != MAP_FILE_FIXED && flags != MAP_BSS_FIXED) {
         return windows_mmap(&image->memory, &image->allocations, args);
     }
@@ -483,14 +495,23 @@ int64_t windows_image_mmap(const WindowsLoader *loader, WindowsImage *image, Gue
 
 int windows_image_open_program(const WindowsLoader *loader, const WindowsWorkerOptions *options, KernelFiles *files,
                                KernelBuiltinMounts *vfs, KernelProgram *program) {
-    GuestFdResource resource;
-    int error = windows_file_open(options->program, KOPEN_RDONLY, 0, NULL, files->block, &resource);
-    if (error) return error;
-    GuestFileDescription *file = guest_file_create(files->table, resource);
-    if (!file) return -LINUX_ENOMEM;
-    error = kernel_exec_file(files, file, options->argv[0], options->argc, options->argv, options->envc,
-                             options->environment, &program->exec);
+    if (options->cwd && kernel_files_chdir(files, options->cwd)) return -LINUX_ENOTDIR;
+    int error = kernel_exec_open(files, options->argv[0], options->argc, options->argv, options->envc,
+                                 options->environment, &program->exec);
     if (!error) error = kernel_program_prepare(files, loader->machine, program);
     if (!error) kernel_program_show(vfs, program);
     return error;
+}
+
+const char *windows_image_open_failure(int error, char buffer[48]) {
+    switch (error) {
+    case -LINUX_ENOENT: return "no such file in the guest";
+    case -LINUX_ENOTDIR: return "not a directory of the guest";
+    case -LINUX_EACCES: return "permission denied";
+    case -LINUX_ENOEXEC: return "not a program the guest can run";
+    case -LINUX_ELIBBAD: return "its interpreter is not one the guest can run";
+    case -LINUX_ENOMEM: return "out of memory";
+    }
+    snprintf(buffer, 48, "Linux errno %d", -error);
+    return buffer;
 }

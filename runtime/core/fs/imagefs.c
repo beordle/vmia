@@ -272,6 +272,16 @@ static int file_set_flags(void *object, unsigned flags) {
     return 0;
 }
 
+// The image file's bytes from the file's data on (KernelImageFs.host_file).
+static int file_backing(void *object, int64_t *host_file, uint64_t *offset, uint64_t *size) {
+    const ImageFile *file = object;
+    if (file->fs->host_file < 0) return -LINUX_ENODEV;
+    *host_file = file->fs->host_file;
+    *offset = record_at(file->fs, file->entry.index).offset;
+    *size = file->fs->size;
+    return 0;
+}
+
 static void file_close(void *object) {
     ImageFile *file = object;
     kernel_mutex_destroy(&file->lock);
@@ -288,7 +298,11 @@ static const KernelFileOps file_ops = {
     .stat = file_stat,
     .time_granularity = file_time_granularity,
     .statfs = file_statfs,
+    .backing = file_backing,
     .close = file_close,
+    // The image's bytes never change, the position is under the file's lock, and the flags
+    // change only under the tables alone (F_SETFL).
+    .concurrent = 1,
 };
 
 // ---- The index's source (core/fs/indexfs.h) -----------------------------------------------------
@@ -372,6 +386,7 @@ static const KernelIndexSource image_source = {
     .statfs = source_statfs,
     .describe_file = source_describe_file,
     .snapshot = source_snapshot,
+    .concurrent = 1, // it only reads the image, which never changes
 };
 
 KernelFsNode kernel_imagefs_root(const KernelImageFs *fs) { return kernel_indexfs_root(&fs->index); }
@@ -420,7 +435,7 @@ static int valid_record(const KernelImageFs *fs, Record record, uint64_t strings
 }
 
 int kernel_imagefs_init(KernelImageFs *fs, const void *bytes, size_t size) {
-    *fs = (KernelImageFs){.bytes = bytes, .size = size};
+    *fs = (KernelImageFs){.bytes = bytes, .size = size, .host_file = -1};
     if (size < HEADER_SIZE) return -LINUX_ENOEXEC;
     if (!memcmp(bytes, "ELFROOT1", 8)) fs->record_size = 24;
     else if (!memcmp(bytes, "ELFROOT2", 8)) fs->record_size = 32;

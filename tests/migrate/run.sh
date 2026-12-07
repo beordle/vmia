@@ -56,11 +56,17 @@ for fixture in pipe_permissions pipe_procfd_owner pipe_reopen_access pipe_async_
     "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/$fixture.c" -o "$guest_dir/$fixture"
 done
 
-linux_worker=$out/linux/elfrun-linux
+linux_worker=$out/linux/vmia
+# The instances' names and what the Linux vmia keeps are this run's own.
+export VMIA_HOME=$out/home
 # Wine sees the Linux file system as drive Z:.
 windows_path() { printf 'Z:%s' "$1" | tr / '\\'; }
-windows_worker=$(windows_path "$out/windows/elfrun-engine-test.exe")
-on_wine() { env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all "$wine" "$windows_worker" "$@"; }
+windows_worker=$(windows_path "$out/windows/vmia-engine-test.exe")
+# The Windows vmia keeps its instances' names apart from the Linux one's.
+on_wine() {
+    env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
+        VMIA_HOME="$(windows_path "$out/home-windows")" "$wine" "$windows_worker" "$@"
+}
 
 passed=0
 failed=
@@ -83,38 +89,38 @@ fail_case() { # name why
     failed="$failed $1"
 }
 
-# The CPU baseline the guests are shown (cpu=BASELINE before a freeze sets another).
+# The CPU baseline the guests are shown (cpu=BASELINE before a freeze sets another; empty: the
+# worker's default, the best named baseline the host has whole).
 cpu=x86-64-v2
 
-# Runs the Linux worker command `[VAR=VALUE...] WORKER ARG...` until it prints READY, then has it
-# write its snapshot to NAME.snap and exit (snapshot-exit on its control FIFO).
-freeze_linux() { # name ready [VAR=VALUE...] worker arguments...
+# Runs a guest of the Linux vmia, named NAME, with the run options and program that follow, until
+# it prints READY, then has it write its snapshot to NAME.snap and exit (vmia snapshot --exit).
+freeze_linux() { # name ready [option...] program [argument...]
     name=$1 ready=$2
     shift 2
     # A run.out left by an earlier run must not answer wait_line before this guest starts.
-    rm -f "$out/$name.snap" "$out/$name.ctl" "$out/$name-run.out" "$out/$name-run.err"
-    env ELFRUN_CPU="$cpu" ELFRUN_CONTROL="$out/$name.ctl" "$@" \
+    rm -f "$out/$name.snap" "$out/$name-run.out" "$out/$name-run.err"
+    "$linux_worker" run --name "$name" ${cpu:+--cpu "$cpu"} "$@" \
         >"$out/$name-run.out" 2>"$out/$name-run.err" </dev/null &
     guest=$!
     wait_line "$out/$name-run.out" "$ready" &&
-        timeout 30 sh -c 'echo "snapshot-exit $1" >"$2"' sh "$out/$name.snap" "$out/$name.ctl" || :
+        timeout 30 "$linux_worker" snapshot --exit "$name" "$out/$name.snap" >>"$out/$name-run.err" 2>&1 </dev/null || :
     status=0
     wait "$guest" || status=$?
     [ "$status" -eq 0 ] && [ -f "$out/$name.snap" ]
 }
 
-# The same on the Windows worker, through its control pipe (`elfrun control`).
-freeze_windows() { # name ready run-arguments...
+# The same on the Windows vmia under wine.
+freeze_windows() { # name ready [option...] program [argument...]
     name=$1 ready=$2
     shift 2
     rm -f "$out/$name.snap" "$out/$name-run.out" "$out/$name-run.err"
-    on_wine run --cpu="$cpu" --control "vmia-migrate-$name-$$" "$@" >"$out/$name-run.out" 2>"$out/$name-run.err" \
-        </dev/null &
+    on_wine run --name "$name" ${cpu:+--cpu "$cpu"} "$@" >"$out/$name-run.out" 2>"$out/$name-run.err" </dev/null &
     guest=$!
     wait_line "$out/$name-run.out" "$ready" &&
-        timeout 60 env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all "$wine" \
-            "$windows_worker" control "vmia-migrate-$name-$$" snapshot-exit "$(windows_path "$out/$name.snap")" \
-            >>"$out/$name-run.err" 2>&1 </dev/null || :
+        timeout 60 env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
+            VMIA_HOME="$(windows_path "$out/home-windows")" "$wine" "$windows_worker" \
+            snapshot --exit "$name" "$(windows_path "$out/$name.snap")" >>"$out/$name-run.err" 2>&1 </dev/null || :
     status=0
     wait "$guest" || status=$?
     [ "$status" -eq 0 ] && [ -f "$out/$name.snap" ]
@@ -180,46 +186,63 @@ check_names() { # name
     fi
 }
 
-restore_windows() { # name run-arguments...
+restore_windows() { # name [option...]
     name=$1
     shift
     status=0
     timeout 120 env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all "$wine" "$windows_worker" \
-        run "$@" --remap / --restore "$(windows_path "$out/$name.snap")" >"$out/$name.out" 2>"$out/$name.err" </dev/null ||
+        restore "$@" --remap / "$(windows_path "$out/$name.snap")" >"$out/$name.out" 2>"$out/$name.err" </dev/null ||
         status=$?
     [ "$status" -eq 0 ] || { fail_case "$name" "the Windows worker's restore exited with $status"; return 1; }
 }
 
-restore_linux() { # name [VAR=VALUE...]
+restore_linux() { # name [option...]
     name=$1
     shift
     status=0
-    timeout 60 env ELFRUN_SNAPSHOT_REMAP=/ "$@" "$linux_worker" --restore "$out/$name.snap" >"$out/$name.out" 2>"$out/$name.err" </dev/null ||
+    timeout 60 "$linux_worker" restore --root / --remap / "$@" "$out/$name.snap" >"$out/$name.out" 2>"$out/$name.err" </dev/null ||
         status=$?
     [ "$status" -eq 0 ] || { fail_case "$name" "the Linux worker's restore exited with $status"; return 1; }
 }
 
 # The guest's root is a host directory on both: the Linux worker's "/", which wine's Z:\ is.
-root='/=Z:\'
+root='Z:\'
 
 name=linux-to-windows-counter
-if freeze_linux "$name" 'count 10' "$linux_worker" "$guest_dir/snapshot" counter 60; then
-    restore_windows "$name" --mount "$root" && check_counter "$name"
+if freeze_linux "$name" 'count 10' --root / "$guest_dir/snapshot" counter 60; then
+    restore_windows "$name" --root "$root" && check_counter "$name"
 else
     fail_case "$name" "the Linux worker wrote no snapshot"
 fi
 
+# The same with no baseline named: each worker's default is a named baseline, so the guest can be
+# saved and goes on on the other host (both run on this one machine, so they choose the same).
+cpu=
+name=linux-to-windows-default-cpu
+if freeze_linux "$name" 'count 10' --root / "$guest_dir/snapshot" counter 60; then
+    restore_windows "$name" --root "$root" && check_counter "$name"
+else
+    fail_case "$name" "the Linux worker wrote no snapshot"
+fi
+name=windows-to-linux-default-cpu
+if freeze_windows "$name" 'count 10' --root "$root" "$guest_dir/snapshot" counter 60; then
+    restore_linux "$name" && check_counter "$name"
+else
+    fail_case "$name" "the Windows worker wrote no snapshot"
+fi
+cpu=x86-64-v2
+
 name=linux-to-windows-state
 rm -f "$guest_dir/$name.go"
-if freeze_linux "$name" ready "$linux_worker" "$guest_dir/snapshot" state "$guest_dir/$name.go"; then
+if freeze_linux "$name" ready --root / "$guest_dir/snapshot" state "$guest_dir/$name.go"; then
     touch "$guest_dir/$name.go"
-    restore_windows "$name" --mount "$root" && check_state "$name"
+    restore_windows "$name" --root "$root" && check_state "$name"
 else
     fail_case "$name" "the Linux worker wrote no snapshot"
 fi
 
 name=windows-to-linux-counter
-if freeze_windows "$name" 'count 10' --mount "$root" "$(windows_path "$guest_dir/snapshot")" counter 60; then
+if freeze_windows "$name" 'count 10' --root "$root" "$guest_dir/snapshot" counter 60; then
     restore_linux "$name" && check_counter "$name"
 else
     fail_case "$name" "the Windows worker wrote no snapshot"
@@ -227,7 +250,7 @@ fi
 
 name=windows-to-linux-state
 rm -f "$guest_dir/$name.go"
-if freeze_windows "$name" ready --mount "$root" "$(windows_path "$guest_dir/snapshot")" state "$guest_dir/$name.go"; then
+if freeze_windows "$name" ready --root "$root" "$guest_dir/snapshot" state "$guest_dir/$name.go"; then
     touch "$guest_dir/$name.go"
     restore_linux "$name" && check_state "$name"
 else
@@ -241,21 +264,22 @@ blocked="$out/$name-occupied"
 marker="$guest_dir/$name.go"
 mkdir -p "$blocked"
 rm -f "$marker"
-on_wine run --cpu="$cpu" --control "vmia-migrate-$name-$$" --mount "$root" \
-    "$(windows_path "$guest_dir/snapshot")" shm "$marker" \
+on_wine run --name "$name" --cpu "$cpu" --root "$root" \
+    "$guest_dir/snapshot" shm "$marker" \
     >"$out/$name-run.out" 2>"$out/$name-run.err" </dev/null &
 guest=$!
 publication=0
 if wait_line "$out/$name-run.out" ready; then
-    timeout 60 env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all "$wine" \
-        "$windows_worker" control "vmia-migrate-$name-$$" snapshot-exit "$(windows_path "$blocked")" \
-        >"$out/$name.out" 2>"$out/$name.err" </dev/null || publication=$?
+    timeout 60 env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
+        VMIA_HOME="$(windows_path "$out/home-windows")" "$wine" "$windows_worker" \
+        snapshot --exit "$name" "$(windows_path "$blocked")" >"$out/$name.out" 2>"$out/$name.err" </dev/null ||
+        publication=$?
 fi
 touch "$marker"
 if ! wait_line "$out/$name-run.out" PASSED; then kill "$guest" 2>/dev/null || :; fi
 status=0
 wait "$guest" || status=$?
-if [ "$publication" -eq 125 ] && grep -q 'cannot rename the snapshot' "$out/$name.err" &&
+if [ "$publication" -eq 125 ] && grep -q 'cannot publish the snapshot' "$out/$name.err" &&
     [ "$status" -eq 0 ] && [ -d "$blocked" ] && grep -qx PASSED "$out/$name-run.out"; then
     passed=$((passed + 1))
     printf '%s: ok\n' "$name"
@@ -265,10 +289,10 @@ fi
 
 # A nondefault Linux pipe capacity travels with its queued bytes to Windows.
 name=linux-to-windows-pipe-capacity
-if freeze_linux "$name" 'ready: capacity 4096' "$linux_worker" "$guest_dir/snapshot" \
+if freeze_linux "$name" 'ready: capacity 4096' --root / "$guest_dir/snapshot" \
         pipe-capacity "$guest_dir/$name.go" 4096; then
     touch "$guest_dir/$name.go"
-    if restore_windows "$name" --mount "$root"; then
+    if restore_windows "$name" --root "$root"; then
         passed=$((passed + 1))
         printf '%s: ok\n' "$name"
     fi
@@ -277,7 +301,7 @@ else
 fi
 
 name=windows-to-linux-pipe-capacity
-if freeze_windows "$name" 'ready: capacity' --mount "$root" "$(windows_path "$guest_dir/snapshot")" \
+if freeze_windows "$name" 'ready: capacity' --root "$root" "$guest_dir/snapshot" \
         pipe-capacity "$guest_dir/$name.go" 0; then
     touch "$guest_dir/$name.go"
     if restore_linux "$name"; then
@@ -290,7 +314,7 @@ fi
 
 # A core queue keeps its occupied slots and write readiness on the receiving worker.
 name=windows-to-linux-pipe-slots
-if freeze_windows "$name" 'ready: two live slots' --mount "$root" "$(windows_path "$guest_dir/snapshot")" \
+if freeze_windows "$name" 'ready: two live slots' --root "$root" "$guest_dir/snapshot" \
         pipe-slots "$guest_dir/$name.go"; then
     touch "$guest_dir/$name.go"
     if restore_linux "$name"; then
@@ -306,8 +330,8 @@ else
 fi
 
 name=windows-to-linux-pipe-permissions
-if freeze_windows "$name" 'ready: pipe mode 0000' --user 65534:65534 --mount "$root" \
-        "$(windows_path "$guest_dir/pipe_permissions")" "$guest_dir/$name.go"; then
+if freeze_windows "$name" 'ready: pipe mode 0000' --user 65534:65534 --root "$root" \
+        "$guest_dir/pipe_permissions" "$guest_dir/$name.go"; then
     touch "$guest_dir/$name.go"
     if restore_linux "$name"; then
         if grep -qx 'PASSED: pipe inode mode, reopen access and existing descriptions' "$out/$name.out"; then
@@ -333,8 +357,8 @@ check_pipe_owner() {
 }
 
 name=windows-to-linux-pipe-owner
-if freeze_windows "$name" '^ready: owner 1234:5678 caller 65534:65534$' --user 0:0 --mount "$root" \
-        "$(windows_path "$guest_dir/pipe_procfd_owner")" snapshot "$guest_dir/$name.go"; then
+if freeze_windows "$name" '^ready: owner 1234:5678 caller 65534:65534$' --user 0:0 --root "$root" \
+        "$guest_dir/pipe_procfd_owner" snapshot "$guest_dir/$name.go"; then
     touch "$guest_dir/$name.go"
     restore_linux "$name" && check_pipe_owner "$name"
 else
@@ -342,10 +366,10 @@ else
 fi
 
 name=linux-to-windows-pipe-owner
-if freeze_linux "$name" '^ready: owner 1234:5678 caller 65534:65534$' ELFRUN_USER=0:0 "$linux_worker" \
+if freeze_linux "$name" '^ready: owner 1234:5678 caller 65534:65534$' --user 0:0 --root / \
         "$guest_dir/pipe_procfd_owner" snapshot "$guest_dir/$name.go"; then
     touch "$guest_dir/$name.go"
-    restore_windows "$name" --mount "$root" && check_pipe_owner "$name"
+    restore_windows "$name" --root "$root" && check_pipe_owner "$name"
 else
     fail_case "$name" "the Linux worker wrote no snapshot"
 fi
@@ -360,8 +384,8 @@ check_pipe_async() {
 }
 
 name=windows-to-linux-pipe-async
-if freeze_windows "$name" '^ready: pipe async subscriptions$' --mount "$root" \
-        "$(windows_path "$guest_dir/pipe_async_snapshot")" "$guest_dir/$name.go"; then
+if freeze_windows "$name" '^ready: pipe async subscriptions$' --root "$root" \
+        "$guest_dir/pipe_async_snapshot" "$guest_dir/$name.go"; then
     touch "$guest_dir/$name.go"
     restore_linux "$name" && check_pipe_async "$name"
 else
@@ -369,10 +393,10 @@ else
 fi
 
 name=linux-to-windows-pipe-async
-if freeze_linux "$name" '^ready: pipe async subscriptions$' "$linux_worker" \
+if freeze_linux "$name" '^ready: pipe async subscriptions$' --root / \
         "$guest_dir/pipe_async_snapshot" "$guest_dir/$name.go"; then
     touch "$guest_dir/$name.go"
-    restore_windows "$name" --mount "$root" && check_pipe_async "$name"
+    restore_windows "$name" --root "$root" && check_pipe_async "$name"
 else
     fail_case "$name" "the Linux worker wrote no snapshot"
 fi
@@ -387,8 +411,8 @@ check_reopened_pipe() {
 }
 
 name=windows-to-linux-pipe-reopen-access
-if freeze_windows "$name" 'ready: pipe reopened' --mount "$root" \
-        "$(windows_path "$guest_dir/pipe_reopen_access")" "$guest_dir/$name.go"; then
+if freeze_windows "$name" 'ready: pipe reopened' --root "$root" \
+        "$guest_dir/pipe_reopen_access" "$guest_dir/$name.go"; then
     touch "$guest_dir/$name.go"
     restore_linux "$name" && check_reopened_pipe "$name"
 else
@@ -396,9 +420,9 @@ else
 fi
 
 name=linux-to-windows-pipe-reopen-access
-if freeze_linux "$name" 'ready: pipe reopened' "$linux_worker" "$guest_dir/pipe_reopen_access" "$guest_dir/$name.go"; then
+if freeze_linux "$name" 'ready: pipe reopened' --root / "$guest_dir/pipe_reopen_access" "$guest_dir/$name.go"; then
     touch "$guest_dir/$name.go"
-    restore_windows "$name" --mount "$root" && check_reopened_pipe "$name"
+    restore_windows "$name" --root "$root" && check_reopened_pipe "$name"
 else
     fail_case "$name" "the Linux worker wrote no snapshot"
 fi
@@ -416,16 +440,16 @@ check_shm() { # name
 
 name=linux-to-windows-shm
 rm -f "$guest_dir/$name.go"
-if freeze_linux "$name" ready "$linux_worker" "$guest_dir/snapshot" shm "$guest_dir/$name.go"; then
+if freeze_linux "$name" ready --root / "$guest_dir/snapshot" shm "$guest_dir/$name.go"; then
     touch "$guest_dir/$name.go"
-    restore_windows "$name" --mount "$root" && check_shm "$name"
+    restore_windows "$name" --root "$root" && check_shm "$name"
 else
     fail_case "$name" "the Linux worker wrote no snapshot"
 fi
 
 name=windows-to-linux-shm
 rm -f "$guest_dir/$name.go"
-if freeze_windows "$name" ready --mount "$root" "$(windows_path "$guest_dir/snapshot")" shm "$guest_dir/$name.go"; then
+if freeze_windows "$name" ready --root "$root" "$guest_dir/snapshot" shm "$guest_dir/$name.go"; then
     touch "$guest_dir/$name.go"
     restore_linux "$name" && check_shm "$name"
 else
@@ -437,27 +461,27 @@ fi
 egress=socks5://127.0.0.1:9
 rules='.test fake-ip:198.18.0.0/16'
 name=linux-to-windows-names
-if freeze_linux "$name" 'count 10' ELFRUN_EGRESS="$egress" ELFRUN_DNS="$rules" "$linux_worker" "$guest_dir/snapshot" names 60
+if freeze_linux "$name" 'count 10' --egress "$egress" --dns "$rules" --root / "$guest_dir/snapshot" names 60
 then
     status=0
     timeout 120 env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all "$wine" "$windows_worker" \
-        run --mount "$root" --restore "$(windows_path "$out/$name.snap")" >"$out/$name-no-rules.out" \
+        restore --root "$root" "$(windows_path "$out/$name.snap")" >"$out/$name-no-rules.out" \
         2>"$out/$name-no-rules.err" </dev/null || status=$?
     if [ "$status" -eq 0 ]; then
         fail_case "$name" "the Windows worker restored fake-ip names without the DNS rules"
     elif ! grep -q 'restore it with the DNS setting it ran with' "$out/$name-no-rules.err"; then
         fail_case "$name" "the Windows worker's refusal does not say why"
     else
-        restore_windows "$name" --mount "$root" --egress "$egress" --dns "$rules" && check_names "$name"
+        restore_windows "$name" --root "$root" --egress "$egress" --dns "$rules" && check_names "$name"
     fi
 else
     fail_case "$name" "the Linux worker wrote no snapshot"
 fi
 
 name=windows-to-linux-names
-if freeze_windows "$name" 'count 10' --egress "$egress" --dns "$rules" --mount "$root" \
-        "$(windows_path "$guest_dir/snapshot")" names 60; then
-    restore_linux "$name" ELFRUN_EGRESS="$egress" ELFRUN_DNS="$rules" && check_names "$name"
+if freeze_windows "$name" 'count 10' --egress "$egress" --dns "$rules" --root "$root" \
+        "$guest_dir/snapshot" names 60; then
+    restore_linux "$name" --egress "$egress" --dns "$rules" && check_names "$name"
 else
     fail_case "$name" "the Windows worker wrote no snapshot"
 fi
@@ -465,7 +489,7 @@ fi
 # A shared file mapping is refused at the snapshot, on the Windows worker too (where it is a view
 # of the file's section), and the guest goes on.
 name=windows-shared-file
-if freeze_windows "$name" 'count 5' --mount "$root" "$(windows_path "$guest_dir/snapshot")" mapped "$guest_dir/$name.map"
+if freeze_windows "$name" 'count 5' --root "$root" "$guest_dir/snapshot" mapped "$guest_dir/$name.map"
 then
     fail_case "$name" "the Windows worker took a snapshot of a shared file mapping"
 elif ! grep -q 'a shared file mapping at 0x[0-9a-f]*: only shared mappings of tmpfs files are saved' "$out/$name-run.err"; then
@@ -483,16 +507,16 @@ if grep -qw avx2 /proc/cpuinfo && grep -qw fma /proc/cpuinfo && grep -qw movbe /
     cpu=x86-64-v3
     name=linux-to-windows-signal
     rm -f "$guest_dir/$name.go"
-    if freeze_linux "$name" 'in handler' "$linux_worker" "$guest_dir/snapshot" signal "$guest_dir/$name.go"; then
+    if freeze_linux "$name" 'in handler' --root / "$guest_dir/snapshot" signal "$guest_dir/$name.go"; then
         touch "$guest_dir/$name.go"
-        restore_windows "$name" --mount "$root" && check_signal "$name"
+        restore_windows "$name" --root "$root" && check_signal "$name"
     else
         fail_case "$name" "the Linux worker wrote no snapshot"
     fi
 
     name=windows-to-linux-signal
     rm -f "$guest_dir/$name.go"
-    if freeze_windows "$name" 'in handler' --mount "$root" "$(windows_path "$guest_dir/snapshot")" signal \
+    if freeze_windows "$name" 'in handler' --root "$root" "$guest_dir/snapshot" signal \
             "$guest_dir/$name.go"; then
         touch "$guest_dir/$name.go"
         restore_linux "$name" && check_signal "$name"
@@ -504,9 +528,9 @@ else
     printf 'linux-to-windows-signal, windows-to-linux-signal: skipped (the host is not x86-64-v3)\n'
 fi
 
-# An Alpine busybox sh loop on an overlay root: the Linux worker's ELFRUN_ROOT under a host upper
-# directory, then the Windows worker's pack of the same root under the same upper directory
-# (--rootfs-upper). What the shell wrote before is there after, and it still forks and execs.
+# An Alpine busybox sh loop on an overlay root: the Linux vmia's --root under a host upper
+# directory, then the Windows worker's pack of the same root (--root PACK) under the same upper
+# directory. What the shell wrote before is there after, and it still forks and execs.
 if [ -n "${MIGRATE_ROOTFS:-}" ] && command -v python3 >/dev/null 2>&1; then
     name=linux-to-windows-alpine
     rm -rf "$out/upper" "$out/rootfs.bin"
@@ -516,10 +540,10 @@ pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/t
     script='echo before >/written-on-linux; i=0
 while [ $i -lt 300000 ]; do [ $((i % 2000)) = 0 ] && echo "n $((i / 2000)) $$"; i=$((i + 1)); done
 /bin/busybox cat /written-on-linux; echo after >/written-later; echo "end $$"'
-    if freeze_linux "$name" 'n 10' ELFRUN_ROOT="$MIGRATE_ROOTFS" ELFRUN_ROOT_UPPER="$out/upper" "$linux_worker" \
+    if freeze_linux "$name" 'n 10' --root "$MIGRATE_ROOTFS" --upper "$out/upper" \
             /bin/busybox sh -c "$script"; then
-        if restore_windows "$name" --rootfs "$(windows_path "$out/rootfs.bin")" \
-                --rootfs-upper "$(windows_path "$out/upper")"; then
+        if restore_windows "$name" --root "$(windows_path "$out/rootfs.bin")" \
+                --upper "$(windows_path "$out/upper")"; then
             last=$(grep '^n ' "$out/$name-run.out" | tail -n 1 | cut -d' ' -f2)
             first=$(grep '^n ' "$out/$name.out" | head -n 1 | cut -d' ' -f2)
             if [ -z "$last" ] || [ "$first" != $((last + 1)) ]; then

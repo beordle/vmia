@@ -77,18 +77,22 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
         kernel_tmpfs_store_format(&shared->tmpfs);
         guest_host_cpu_probe(&shared->host_cpu);
         kernel_object_table_format(&shared->objects);
+        kernel_sysv_format(&shared->sysv);
         memset(&shared->futexes, 0, sizeof(shared->futexes));
     } else if (kernel_ptable_check(&shared->processes) || kernel_channel_check(&shared->channels) ||
-               kernel_unix_check(&shared->unix_sockets) || kernel_tmpfs_store_check(&shared->tmpfs)) {
+               kernel_unix_check(&shared->unix_sockets) || kernel_tmpfs_store_check(&shared->tmpfs) ||
+               kernel_sysv_check(&shared->sysv)) {
         return -LINUX_EINVAL;
     }
     guest_host_cpu_adopt(&shared->host_cpu);
     *local = (KernelLocalInstance){
         .instance = {.processes = &local->processes, .loopback = local_loopback, .dns_map = &local->dns_map,
                      .channels = &local->channels, .mounts = &shared->mounts, .fuse = &shared->fuse,
-                     .unix_sockets = &local->unix_sockets, .wake = &local->wake, .keepers = &shared->keepers,
+                     .unix_sockets = &local->unix_sockets, .wake = &local->wake,
+                     .task_exits = &shared->task_exits, .keepers = &shared->keepers,
                      .leases = &shared->leases, .dcache = &shared->dcache,
                      .tmpfs = &shared->tmpfs, .tmpfs_rights_views = local->tmpfs_rights_views,
+                     .sysv = &shared->sysv,
                      .objects = &local->objects, .images = &shared->images, .futexes = &local->futexes,
                      .description_files = &local->description_files,
                      .file_locks = &shared->file_locks, .events = &shared->events, .host_ready = &local->host_ready,
@@ -211,8 +215,11 @@ static void keepers_process_gone(KernelKeepers *keepers, int64_t host) {
     }
 }
 
+// What a process lets go of before its parent can wait for it (Linux's do_exit, before
+// exit_notify): its file locks, and its SEM_UNDO adjustments are applied.
 static void release_process_locks(void *context, int32_t pid) {
     kernel_instance_file_locks_reap(context, pid);
+    kernel_sysv_process_exit(context, pid);
 }
 
 int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
@@ -235,6 +242,7 @@ int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int statu
     kernel_shared_fifo_reap(instance);
     kernel_instance_file_locks_reap(instance, 0); // OFD locks follow their description's last reference
     if (instance->events) kernel_wake_notify(instance->wake, &instance->events->changed, GUEST_EVENT_IN);
+    if (instance->task_exits) kernel_wake_notify(instance->wake, instance->task_exits, GUEST_EVENT_IN);
     if (instance->wake) kernel_wake_process_gone(instance->wake->area, pid);
     return pid;
 }

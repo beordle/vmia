@@ -1,4 +1,5 @@
 #include "core/task/sys_signal.h"
+#include "core/task/timer.h"
 #include "core/errno_map.h"
 #include "core/instance/instance.h"
 #include "core/task/sys_process.h"
@@ -105,7 +106,7 @@ void kernel_signal_unshare_actions(KernelProcess *process) {
 // for sigtimedwait, a signalfd or a handler set before it is unblocked. KernelProcess.ignored is
 // the ignored set and KernelProcess.ignored_caught the part of it the host catches all the same.
 // A thread that blocks an ignored signal the host drops has it caught (kernel_signal_swap_mask:
-// nothing more on the hot path than a fence, and only when the mask grows); a change of the
+// nothing more on the hot path than a sequentially consistent store of the mask); a change of the
 // disposition looks at every thread's mask again (route). Under routes_lock, so that the host is
 // told in the order the decisions are made.
 
@@ -137,8 +138,8 @@ static void route(KernelProcess *process, int signal) {
     if (ignored) atomic_fetch_or(&process->ignored, bit);
     else atomic_fetch_and(&process->ignored, ~bit);
     // A thread that blocks it after this finds it ignored (kernel_signal_swap_mask); one that
-    // blocked it before is in its mask here.
-    atomic_thread_fence(memory_order_seq_cst);
+    // blocked it before is in its mask here: the change of `ignored`, the stores of the masks and
+    // the loads of each are all sequentially consistent, so one of the two sees the other.
     uint64_t caught = atomic_load(&process->ignored_caught);
     // Without a thread list, a thread's own mask has it caught until the next disposition.
     if (!ignored || (process->tasks && !(blocked_by_any(process) & bit))) caught &= ~bit;
@@ -156,7 +157,7 @@ static void route(KernelProcess *process, int signal) {
 
 // The thread began to block `added`: the ignored ones among them the host drops it now catches.
 static void catch_blocked(KernelProcess *process, uint64_t added) {
-    atomic_thread_fence(memory_order_seq_cst); // the mask is stored: route sees it, or this sees it ignored
+    // The mask was stored sequentially consistent: route sees it, or this sees the signal ignored.
     if (!(added & atomic_load(&process->ignored) & ~atomic_load(&process->ignored_caught))) return;
     lock_routes(process);
     uint64_t newly = added & atomic_load(&process->ignored) & ~atomic_load(&process->ignored_caught);
@@ -233,6 +234,7 @@ uint64_t kernel_signal_swap_mask(KernelTask *task, uint64_t mask) {
 
 void kernel_signal_on_exec(KernelTask *task) {
     KernelProcess *process = task->process;
+    kernel_timers_on_exec(process); // the POSIX timers, whose signals the new program has no use for
     kernel_signal_unshare_actions(process);
     for (int signal = 1; signal <= 64; ++signal) {
         LinuxSigAction *action = &process->actions[signal - 1];
@@ -253,6 +255,7 @@ void kernel_signal_on_fork(KernelTask *task, uint64_t flags) {
         kernel_signal_clear_actions(task->process->actions);
     }
     atomic_store(&task->process->routes_lock, 0);
+    kernel_timers_forked(task->process); // a fork child has none of its parent's timers
     kernel_signal_queue_clear(&task->pending);
     kernel_signal_queue_clear(&task->process->shared_pending);
     atomic_store(&task->process->job_stop, 0u);
@@ -588,10 +591,12 @@ uint64_t kernel_signal_deliverable(const KernelTask *task) {
 }
 
 // The signal in `wanted` the thread takes next: its own before the process's, each the
-// lowest-numbered first, as Linux takes them.
+// lowest-numbered first, as Linux takes them. A POSIX timer's says what its timer missed since.
 static int take_signal(KernelTask *task, uint64_t wanted, LinuxSignalfdSiginfo *info) {
     int signal = kernel_signal_queue_take(&task->pending, wanted, info);
-    return signal ? signal : kernel_signal_queue_take(&task->process->shared_pending, wanted, info);
+    if (!signal) signal = kernel_signal_queue_take(&task->process->shared_pending, wanted, info);
+    if (signal) kernel_timer_taken(task->process, info);
+    return signal;
 }
 
 // ---- Delivery -----------------------------------------------------------------------------------
@@ -1063,4 +1068,35 @@ int64_t kernel_rt_sigqueueinfo(KernelTask *task, int64_t tgid, uint64_t signal, 
 int64_t kernel_rt_tgsigqueueinfo(KernelTask *task, int64_t tgid, int64_t tid, uint64_t signal, uint64_t info) {
     if ((int32_t)tid <= 0 || (int32_t)tgid <= 0) return -LINUX_EINVAL;
     return queue_info(task, HOST_SIGNAL_THREAD, tgid, tid, signal, info);
+}
+
+int64_t kernel_signal_pid(KernelTask *task, int32_t pid, KernelSignalScope scope, uint64_t signal, uint64_t info) {
+    KernelProcess *process = task->process;
+    int32_t visible = kernel_ptable_pid_visible(kernel_process_table(process), process->pid, pid);
+    if (!visible) return -LINUX_ESRCH;
+    LinuxSignalfdSiginfo queued;
+    if (info) {
+        LinuxSigInfo in;
+        if (guest_copy_in(process->memory, info, &in, sizeof(in))) return -LINUX_EFAULT;
+        if (in.signo != (int32_t)signal) return -LINUX_EINVAL;
+        // Only the kernel sends the codes from 0 up, and tkill's, to another thread or to a group.
+        if ((pid != task->tid || scope == KERNEL_SIGNAL_TO_GROUP) && (in.code >= 0 || in.code == LINUX_SI_TKILL))
+            return -LINUX_EPERM;
+        kernel_siginfo_decode(&in, &queued, 0);
+    } else {
+        queued = sent_by(task, scope == KERNEL_SIGNAL_TO_THREAD ? LINUX_SI_TKILL : LINUX_SI_USER);
+    }
+    if (scope == KERNEL_SIGNAL_TO_THREAD) return send_from(task, HOST_SIGNAL_THREAD, visible, 0, signal, &queued);
+    // To the process of `pid`, which may be one of its threads (a /proc/TID directory, a pidfd of
+    // PIDFD_THREAD), or to that process's group.
+    KernelPidRecord record;
+    int32_t process_id = kernel_ptable_get(kernel_process_table(process), pid, &record)
+                             ? 0 : kernel_ptable_pid_visible(kernel_process_table(process), process->pid, record.tgid);
+    if (!process_id) return -LINUX_ESRCH;
+    if (scope == KERNEL_SIGNAL_TO_GROUP) {
+        int64_t group = kernel_job_control(task, JOB_GET_GROUP, process_id, 0);
+        if (group <= 0) return group < 0 ? group : -LINUX_ESRCH;
+        return send_from(task, HOST_SIGNAL_PROCESS, -group, 0, signal, &queued);
+    }
+    return send_from(task, HOST_SIGNAL_PROCESS, process_id, 0, signal, &queued);
 }

@@ -64,7 +64,7 @@ unsigned windows_thread_remove(WindowsGuestThread *thread) {
     }
     unsigned left = registry.count;
     ReleaseSRWLockExclusive(&registry.lock);
-    kernel_seccomp_clear(&thread->task);
+    kernel_task_release(&thread->task);
     return left;
 }
 

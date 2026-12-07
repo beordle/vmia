@@ -1,4 +1,4 @@
-// Program images an instance's processes share (core/mm/image.c): the first load of a file copies
+// Program images an instance's processes share (core/task/image.c): the first load of a file copies
 // it once into a host memory object that the broker holds, every later load maps that object
 // copy-on-write; a file changed lately, or since its bytes were read, is copied for the process
 // alone; without a broker that holds the images, every load copies.
@@ -6,52 +6,63 @@
 #include "check.h"
 #include "guest_calls.h"
 #include "dir_fs.h"
+#include "core/fs/imagefs.h"
 #include "core/fs/tmpfs.h"
 #include "core/instance/instance.h"
-#include "core/mm/image.h"
+#include "core/task/image.h"
 #include "core/mm/mm.h"
 
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
-#ifndef MAP_FIXED_NOREPLACE
-#define MAP_FIXED_NOREPLACE 0x100000
-#endif
-
 enum { RW = GUEST_READ | GUEST_WRITE };
 
 // ---- A host: mappings are the test's own, at the guest's addresses ---------------------------------
+//
+// As a worker's arena: the guest's addresses are a range the host reserved (SPACE_BYTES, where the
+// host put it), mapped over and given back to the reservation. A range of the test's choosing
+// would be one a sanitizer may hold for itself (ThreadSanitizer's shadow).
+
+enum { SPACE_BYTES = 1 << 30 };
 
 static int views; // private mappings of a host memory object: images shared
+
+static int reserve(void *at, size_t size) {
+    void *result = mmap(at, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (at ? MAP_FIXED : 0), -1, 0);
+    return result == MAP_FAILED || (at && result != at) ? -LINUX_ENOMEM : 0;
+}
 
 static int host_map(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
                     const MmSource *source, uint64_t offset) {
     (void)space, (void)access;
-    int map_flags = (flags & MM_SHARED ? MAP_SHARED : MAP_PRIVATE) | (source ? 0 : MAP_ANONYMOUS) |
-                    (flags & MM_REPLACE ? MAP_FIXED : MAP_FIXED_NOREPLACE);
+    // Within the reservation: what the guest has there is mm's to know (MM_REPLACE).
+    int map_flags = (flags & MM_SHARED ? MAP_SHARED : MAP_PRIVATE) | (source ? 0 : MAP_ANONYMOUS) | MAP_FIXED;
     void *want = (void *)(uintptr_t)start;
     void *result = mmap(want, (size_t)size, PROT_READ | PROT_WRITE, map_flags,
                         source ? (int)source->host_file : -1, (off_t)offset);
     if (result == MAP_FAILED) return -LINUX_ENOMEM;
-    if (result != want) {
-        munmap(result, (size_t)size);
-        return -LINUX_EEXIST;
-    }
     views += source != NULL;
     return 0;
 }
 static int host_unmap(const MmSpace *space, uint64_t start, uint64_t size) {
     (void)space;
-    return munmap((void *)(uintptr_t)start, (size_t)size) ? -LINUX_EINVAL : 0;
+    return reserve((void *)(uintptr_t)start, (size_t)size) ? -LINUX_EINVAL : 0;
 }
 static int host_protect(const MmSpace *space, uint64_t start, uint64_t size, unsigned access) {
     (void)space, (void)start, (void)size, (void)access;
     return 0;
 }
 static const MmHost mappings = {.map = host_map, .unmap = host_unmap, .protect = host_protect};
+// A host that maps a file's pages wherever a page of it starts (MmHost.file_granule), as Linux.
+static const MmHost page_mappings = {.map = host_map, .unmap = host_unmap, .protect = host_protect,
+                                     .file_granule = 4096};
+// A host that maps files only in granules of 64 KiB, as Windows.
+static const MmHost granule_mappings = {.map = host_map, .unmap = host_unmap, .protect = host_protect,
+                                        .file_granule = 65536};
 
 // ---- The instance, with a broker that holds a duplicate of each handle --------------------------
 
@@ -110,8 +121,10 @@ static void setup(void) {
     copying.hold_handle = NULL;
 
     guest = (GuestMemory){.page_size = 4096, .objects = instance->objects};
-    space = (MmSpace){.memory = &guest, .low = UINT64_C(0x300000000000), .high = UINT64_C(0x310000000000),
-                      .host = &mappings};
+    void *arena = mmap(NULL, SPACE_BYTES, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (arena == MAP_FAILED) abort();
+    space = (MmSpace){.memory = &guest, .low = (uintptr_t)arena, .high = (uintptr_t)arena + SPACE_BYTES,
+                      .use_window_arena = 1, .host = &mappings};
 }
 
 // ---- Loading ------------------------------------------------------------------------------------
@@ -126,9 +139,12 @@ typedef struct {
 
 static int64_t nanoseconds(KernelTimespec time) { return time.sec * 1000000000 + time.nsec; }
 
-// Loads guest file `path` as a loader does, through `with`, and checks that the
-// memory holds its segments, each from the start of its first file page, with zeros elsewhere.
-static Loaded load(const char *path, Instance *with, int change_after_read) {
+// Loads guest file `path` as a loader does, through `with` (NULL: no instance), and checks that the
+// memory holds its segments, each from the start of its first file page, with zeros elsewhere: but
+// on the rest of a segment's last page when the file's own pages are mapped (`direct`), which hold
+// the file's next bytes there unless the segment's memory goes on (its bss), as Linux's loader
+// leaves them.
+static Loaded load_as(const char *path, Instance *with, int change_after_read, int direct) {
     KernelFileBytes bytes;
     GuestFileDescription *file = NULL;
     Loaded loaded = {0};
@@ -158,9 +174,13 @@ static Loaded load(const char *path, Instance *with, int change_after_read) {
         uint64_t filled = plan.file_segments[i].size, lead = address & (guest.page_size - 1);
         if (filled && (offset & (guest.page_size - 1)) == lead) address -= lead, offset -= lead, filled += lead;
         uint64_t start = address - low;
+        // Between segments: what the caller unmaps (kernel_image_load); a view shows other bytes there.
+        if (direct) at = start;
         for (; at < start; ++at) CHECK_EQ(memory[at], 0);
         CHECK_EQ(memcmp(memory + start, bytes.data + offset, (size_t)filled), 0);
         at = start + filled;
+        uint64_t mask = guest.page_size - 1;
+        if (direct && filled && plan.regions[i].size <= plan.file_segments[i].size) at = (at + mask) & ~mask;
     }
     for (; at < high - low; ++at) CHECK_EQ(memory[at], 0);
     size_t index;
@@ -175,6 +195,25 @@ static Loaded load(const char *path, Instance *with, int change_after_read) {
     kernel_file_bytes_release(&bytes);
     guest_file_release(file);
     return loaded;
+}
+
+static Loaded load(const char *path, Instance *with, int change_after_read) {
+    return load_as(path, with, change_after_read, 0);
+}
+
+// Whether the host has the file's pages at `address`, not memory of its own (/proc/self/maps).
+static int file_pages_at(uint64_t address) {
+    FILE *maps = fopen("/proc/self/maps", "r");
+    char line[512];
+    int found = 0;
+    while (maps && fgets(line, sizeof(line), maps)) {
+        unsigned long start, end, inode;
+        // A memfd (a host memory object) has an inode too: its name tells it from a file.
+        if (sscanf(line, "%lx-%lx %*s %*x %*s %lu", &start, &end, &inode) == 3 && address >= start && address < end)
+            found = inode != 0 && !strstr(line, "/memfd:");
+    }
+    if (maps) fclose(maps);
+    return found;
 }
 
 static unsigned kind_of(KernelObjectId object) {
@@ -253,7 +292,123 @@ int main(void) {
     unlink(host_path);
     rmdir(scratch_directory);
 
-    // Without a broker that holds the images, every load copies.
+    // A host that maps files page by page maps a host file's own pages: no copy, no memory object
+    // for the broker to hold, and the image still named in the instance, a slot of its own (direct).
+    space.host = &page_mappings;
+    int before = views;
+    held = holds;
+    Loaded direct = load_as("/true", instance, 0, 1);
+    CHECK(views > before);
+    CHECK_EQ(holds, held);
+    CHECK(file_pages_at(direct.base));
+    CHECK_EQ(kind_of(direct.object), KERNEL_OBJECT_IMAGE);
+    Loaded again = load_as("/true", instance, 0, 1);
+    CHECK(kernel_object_same(direct.object, again.object));
+    KernelImageKey key;
+    int persistent = 0;
+    KernelObjectKey name_key_unused;
+    CHECK_EQ(kernel_object_key(instance->objects, direct.object, &name_key_unused), 0);
+    CHECK_EQ(kernel_image_identity(instance, name_key_unused.key[0], name_key_unused.key[1], &key, &persistent), 0);
+    CHECK_EQ(persistent, 1);
+    // Once no process maps it (`third` still did, from the copy), it is not live.
+    CHECK_EQ(mm_unmap(&space, third.base, third.span), 0);
+    CHECK_EQ(mm_unmap(&space, direct.base, direct.span), 0);
+    CHECK(kernel_object_live(instance->objects, again.object));
+    CHECK_EQ(mm_unmap(&space, again.base, again.span), 0);
+    CHECK(!kernel_object_live(instance->objects, again.object));
+    // A tmpfs file has no host file's pages: its image is the instance's memory object, as before.
+    held = holds;
+    Loaded copied = load_as("/tmp/true", instance, 0, 0);
+    CHECK(!file_pages_at(copied.base));
+    CHECK_EQ(kind_of(copied.object), KERNEL_OBJECT_IMAGE);
+    space.host = &mappings;
+
+    // What a loader that maps memory itself asks (kernel_image_direct): a host file's own bytes from
+    // 0, its length, and no name without an instance; none at all, host_file -1, once a segment's
+    // bytes do not start where its address does on a page, though the file has bytes to map.
+    {
+        KernelFileBytes bytes;
+        GuestFileDescription *file = NULL;
+        CHECK_EQ(kernel_files_load(&files, "/true", &bytes, &file), 0);
+        ElfImage plan = {0};
+        CHECK(elf_plan_executable(bytes.data, bytes.size, GUEST_X86_64, &plan) == NULL);
+        KernelImageFile image = {.bytes = &bytes, .file = file};
+        KernelImageDirect found;
+        CHECK_EQ(kernel_image_direct(&guest, NULL, &image, &plan, guest.page_size, &found), 0);
+        CHECK(found.host_file >= 0);
+        CHECK_EQ(found.at, 0);
+        CHECK_EQ(found.size, bytes.size);
+        CHECK(!kernel_object_valid(found.object));
+        for (size_t i = 0; i < plan.region_count; ++i) {
+            KernelImageSegment segment;
+            kernel_image_segment(&plan, i, guest.page_size, &segment);
+            CHECK_EQ(segment.address & (guest.page_size - 1), 0);
+            CHECK_EQ(segment.end, plan.regions[i].start.value + plan.regions[i].size);
+        }
+        size_t moved = 0;
+        while (!plan.file_segments[moved].size) ++moved;
+        plan.file_segments[moved].offset += 8;
+        CHECK_EQ(kernel_image_direct(&guest, NULL, &image, &plan, guest.page_size, &found), -LINUX_ENOTSUP);
+        CHECK_EQ(found.host_file, -1);
+        elf_plan_destroy(&plan);
+        kernel_file_bytes_release(&bytes);
+        guest_file_release(file);
+    }
+
+    // An image file system's file, its bytes at 64 KiB into the pack and room after them
+    // (runtime/tools/pack_rootfs.py), through a host that maps files only in granules of 64 KiB: one
+    // view of the pack from the file's start, the segments out of place copied in (ls's writable
+    // data lies a page further in memory than in the file, as linkers lay it out).
+    KernelFileBytes program;
+    CHECK_EQ(kernel_files_load(&files, "/ls", &program, NULL), 0);
+    enum { DATA = 65536 };
+    size_t room = (program.size + 2 * DATA) & ~(size_t)(DATA - 1), pack_size = DATA + room;
+    unsigned char *pack = calloc(1, pack_size);
+    static const char name[] = "/ls";
+    memcpy(pack, "ELFROOT3", 8);
+    uint64_t header[2] = {1, 24 + 40 + sizeof(name)};
+    memcpy(pack + 8, header, sizeof(header));
+    uint64_t record[3] = {24 + 40, DATA, program.size};
+    uint32_t record_mode[4] = {0100755, 0, 0, 0};
+    memcpy(pack + 24, record, sizeof(record));
+    memcpy(pack + 48, record_mode, sizeof(record_mode));
+    memcpy(pack + 64, name, sizeof(name));
+    memcpy(pack + DATA, program.data, program.size);
+    char pack_path[64];
+    snprintf(pack_path, sizeof(pack_path), "%s.pack", scratch_directory);
+    int pack_fd = open(pack_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(pack_fd >= 0 && write(pack_fd, pack, pack_size) == (ssize_t)pack_size);
+    free(pack);
+    kernel_file_bytes_release(&program);
+    unlink(pack_path);
+    const unsigned char *pack_view = mmap(NULL, pack_size, PROT_READ, MAP_SHARED, pack_fd, 0);
+    static KernelImageFs image_fs;
+    CHECK(pack_view != MAP_FAILED && kernel_imagefs_init(&image_fs, pack_view, pack_size) == 0);
+    image_fs.host_file = pack_fd;
+    CHECK(kernel_files_mount(&files, "/pack", kernel_indexfs_ops_of(&image_fs.index), &image_fs.index,
+                             kernel_imagefs_root(&image_fs), KERNEL_MOUNT_READ_ONLY) != NULL);
+    space.host = &granule_mappings;
+    before = views;
+    held = holds;
+    Loaded packed = load_as("/pack/ls", instance, 0, 1);
+    CHECK_EQ(views, before + 1);
+    CHECK_EQ(holds, held);
+    CHECK(file_pages_at(packed.base));
+    CHECK_EQ(kind_of(packed.object), KERNEL_OBJECT_IMAGE);
+    CHECK_EQ(kernel_object_key(instance->objects, packed.object, &name_key_unused), 0);
+    // Not a host file's identity: not kept for later instances.
+    CHECK_EQ(kernel_image_identity(instance, name_key_unused.key[0], name_key_unused.key[1], &key, &persistent), 0);
+    CHECK_EQ(persistent, 0);
+    CHECK_EQ(mm_unmap(&space, packed.base, packed.span), 0);
+    // Without the pack's handle, the file is copied.
+    image_fs.host_file = -1;
+    before = views;
+    Loaded unmapped = load_as("/pack/ls", instance, 0, 0);
+    CHECK(!file_pages_at(unmapped.base));
+    CHECK_EQ(mm_unmap(&space, unmapped.base, unmapped.span), 0);
+    space.host = &mappings;
+
+    // Without an instance, every load copies.
     int mapped = views;
     Loaded alone = load("/true", &copying, 0);
     CHECK_EQ(views, mapped);

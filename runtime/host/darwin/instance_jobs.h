@@ -3,6 +3,7 @@
 
 #include "core/instance/process_table.h"
 #include "core/instance/broker.h"
+#include "core/net/dialer.h"
 #include "serial.h"
 #include "tty_mode.h"
 #include <sys/types.h>
@@ -55,6 +56,7 @@ typedef struct {
 } JobReply;
 
 typedef struct InstancePty InstancePty;
+typedef struct InstanceDials InstanceDials;
 typedef struct InstanceGuardedHold InstanceGuardedHold;
 typedef struct InstanceExitWatch InstanceExitWatch;
 // The supervisor's part of an instance: which host processes are its members, by their guest pids,
@@ -77,7 +79,23 @@ typedef struct InstanceJobs {
     int restored;
     int capture_rejected;
     const DarwinSerialConfig *serial;
+    InstanceDials *dials; // the connections it makes through the proxy; NULL: it does not dial
 } InstanceJobs;
+
+// ---- The supervisor's dials (core/net/dialer.h) -----------------------------------------------------
+// The supervisor makes the instance's proxied connections, as the Linux and Windows brokers do
+// (refactor/10-network.md, "Who makes a proxied connection"), with the proxy of its own egress
+// setting (ELFRUN_EGRESS, or the desktop's VMIA_PROXY). It keeps a connection it made as a hold,
+// which the members fetch (KernelSocketDial.hold), and publishes the result in the description's
+// state through a mapping of the instance it makes for that and lets go of, as the camera's state
+// is set (instance_jobs_camera).
+
+// A KERNEL_BROKER_DIAL message of `size` bytes, answered on `reply`.
+void instance_jobs_dial(InstanceJobs *jobs, const void *message, size_t size, int reply);
+// What the dials wait for (into `out`, at most `capacity`), and a step of the one on `socket` once
+// it is ready.
+size_t instance_jobs_dial_waits(InstanceJobs *jobs, KernelDialerWait *out, size_t capacity);
+void instance_jobs_dial_step(InstanceJobs *jobs, uintptr_t socket);
 
 int instance_jobs_init(InstanceJobs *instance);
 void instance_jobs_destroy(InstanceJobs *instance);

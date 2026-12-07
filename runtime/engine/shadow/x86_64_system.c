@@ -915,21 +915,24 @@ static void compat_instruction(Insn *insn) {
         uint16_t size;
         memcpy(&size, insn->raw + d->imm_pos, 2);
         unsigned level = insn->raw[d->imm_pos + 2] & 31u;
+        // In the order the CPU goes: each frame pointer is read after the pushes before it, which
+        // it may be (the old frame pointer near the stack's top reads what was just pushed).
         uint32_t ebp = (uint32_t)state->saved_rbp, esp = (uint32_t)x86_guest_rsp(state);
-        uint32_t frame[34];
-        unsigned n = 0;
-        frame[n++] = ebp;
-        uint32_t frame_ptr = esp - 4;
+        esp -= 4;
+        if (access_guest(insn, esp, &ebp, 4, 1)) return;
+        uint32_t frame_ptr = esp;
         for (unsigned i = 1; i < level; ++i) {
             uint32_t value;
             if (read_guest(insn, (uint32_t)(ebp - 4 * i), &value, 4)) return;
-            frame[n++] = value;
+            esp -= 4;
+            if (access_guest(insn, esp, &value, 4, 1)) return;
         }
-        if (level) frame[n++] = frame_ptr;
-        for (unsigned i = 0; i < n; ++i)
-            if (access_guest(insn, (uint32_t)(esp - 4 * (i + 1)), &frame[i], 4, 1)) return;
+        if (level) {
+            esp -= 4;
+            if (access_guest(insn, esp, &frame_ptr, 4, 1)) return;
+        }
         state->saved_rbp = frame_ptr;
-        x86_set_guest_rsp(state, (uint32_t)(esp - 4 * n - size));
+        x86_set_guest_rsp(state, (uint32_t)(esp - size));
         state->saved_rip = insn->next;
         return;
     }

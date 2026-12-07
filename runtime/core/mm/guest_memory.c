@@ -3,6 +3,7 @@
 #include "core/guest.h"
 #include "core/errno_map.h"
 #include "core/task/exec_hooks.h"
+#include "core/instance/object.h"
 
 #include <string.h>
 
@@ -137,4 +138,16 @@ int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char *
         *remaining -= size;
     }
     return -LINUX_E2BIG;
+}
+
+int guest_memory_plain_stores(const GuestMemory *memory) { return exec_plain_stores(memory); }
+
+int guest_region_image(const GuestMemory *memory, const GuestRegion *region, uint64_t key[2]) {
+    KernelObjectKey object;
+    if (!memory->objects || !kernel_object_valid(region->object) ||
+        kernel_object_key(memory->objects, region->object, &object) || object.kind != KERNEL_OBJECT_IMAGE)
+        return 0;
+    key[0] = object.key[0];
+    key[1] = object.key[1];
+    return 1;
 }

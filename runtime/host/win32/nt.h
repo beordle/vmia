@@ -66,10 +66,21 @@ int nt_unsupported(NtStatus status);
 
 // A failed NTSTATUS as a positive Linux errno.
 int nt_errno(NtStatus status);
+// Whether a failed open of a path of several components found a component before the last
+// missing or not a directory (STATUS_OBJECT_PATH_NOT_FOUND), which the host does not tell apart.
+int nt_path_not_found(NtStatus status);
 
 // Guest file name component `name` (`length` bytes) as the UTF-16 host name it is stored under.
 // Returns its length in units (`out` is terminated), or a negative Linux errno.
 int nt_encode_name(const char *name, size_t length, wchar_t out[NT_NAME_MAX]);
+
+// The host name guest name `name` (`length` bytes) is found under in directory `root`, in `out`
+// as nt_encode_name gives it: its encoded name, unless that differs from the name itself, no
+// entry has it, and an entry has the name as it is: a file the host or another program made (a
+// "Documents" Windows made, which no guest encoding names). A name to be created is encoded. The
+// one place that decides which of the two a name is; nt_decode_name lists both as the guest name.
+// Returns the length in units, or a negative Linux errno.
+int nt_host_name(HANDLE root, const char *name, size_t length, wchar_t out[NT_NAME_MAX]);
 
 // The guest name of host name `name` (`length` UTF-16 units), terminated, at most 255 bytes.
 // Returns its length, or a negative Linux errno for a name the guest cannot see.
@@ -102,6 +113,15 @@ int nt_set_mode(HANDLE handle, uint32_t mode);
 // The owner attribute of an open handle (FILE_READ_EA): 1 with *out, or 0 when it has none or the
 // host cannot say.
 int nt_owner_read(HANDLE handle, KernelOwner *out);
+// The attribute itself (core/fs/hostfs.h): written as it is (NULL removes it), FILE_WRITE_EA. 0, or
+// -EPERM where the host keeps none.
+int nt_owner_write(HANDLE handle, const KernelOwner *owner);
+// Makes `name` (NT_FILE_CREATE: STATUS_OBJECT_NAME_COLLISION when it exists) with the attribute
+// `owner` in the same call (NtCreateFile's EA buffer): the file never has its name without it.
+NtStatus nt_create_with_owner(HANDLE root, const wchar_t *name, size_t length, ACCESS_MASK access, ULONG attributes,
+                              ULONG options, const KernelOwner *owner, HANDLE *out);
+// nt_owner_read of entry `name` (a guest name, NUL-terminated) of directory `dir`, or of `dir` for "".
+int nt_owner_read_at(HANDLE dir, const char *name, KernelOwner *out);
 // chown: records `uid`, `gid` and permission bits `mode` (07777) in the attribute (FILE_WRITE_EA).
 // -EPERM where the host keeps no attribute and the owner is not the standard user's.
 int nt_set_owner(HANDLE handle, uint32_t uid, uint32_t gid, uint32_t mode);

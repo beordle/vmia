@@ -46,8 +46,8 @@ import workloads  # noqa: E402
 SCHEMA = 'vmia-perf/1'
 BASELINE = HERE / 'baseline' / 'linux-x86_64.json'
 DEFAULT_CACHE = Path.home() / '.cache' / 'vmia-perf'
-STATS_PREFIX = 'elfrun-x86-shadow: stats '
-COUNTS_PREFIX = 'elfrun-x86-shadow: counts '
+STATS_PREFIX = 'vmia-x86-shadow: stats '
+COUNTS_PREFIX = 'vmia-x86-shadow: counts '
 PROBE_EVERY = 4        # cases between noise probes
 PROBE_DRIFT = 0.05     # probe drift that marks the results in between noisy
 # The gate (README, "Regression gate").
@@ -174,11 +174,11 @@ def build(out, zig, cc, rootfs, wine):
         (rootfs / 'bench/work').mkdir(exist_ok=True)
         for script in ('app.sh', 'pyloop.py', 'node_loop.js', 'node_jit.js', 'node_wasm.js', 'node_mt.js'):
             shutil.copy(HERE / script, rootfs / 'bench' / script)
-    built = {'worker': out / 'build/elfrun-linux', 'root': root, 'host': host}
+    built = {'worker': out / 'build/vmia', 'root': root, 'host': host}
     if wine:
         subprocess.run(['sh', str(REPOSITORY / 'runtime/tools/build_windows.sh'), str(out / 'win'),
                         '--zig', zig, '--engine-test'], check=True, stdout=subprocess.DEVNULL)
-        built['wine_worker'] = out / 'win/elfrun-engine-test.exe'
+        built['wine_worker'] = out / 'win/vmia-engine-test.exe'
     return built
 
 
@@ -252,10 +252,10 @@ def expand(case, ctx, work):
     return [arg.format(**values) for arg in case.argv]
 
 
-def start(runner, case, ctx, argv, env=None, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, profile=None,
+def start(runner, case, ctx, argv, debug=None, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, profile=None,
           wrap=None):
     cwd = '/' if case.root != 'host' else str(ctx.host_dir)
-    launch = runner.launch(argv, case.root, cwd, {**case.env, **(env or {})})
+    launch = runner.launch(argv, case.root, cwd, case.env, (*case.debug, *(debug or ())))
     cpus = ctx.pins[runner.pin or case.pin]
     if wrap:
         launch.argv = [*wrap, *launch.argv]
@@ -318,14 +318,14 @@ HOST_COUNTS = {'syscalls:sys_enter_mprotect': 'host_mprotect', 'signal:signal_de
                'page-faults': 'host_page_faults'}
 
 
-def host_counts(case, runner, ctx, env):
+def host_counts(case, runner, ctx, debug):
     """One unmeasured run of CASE under `perf stat` counting HOST_COUNTS: {name: count}, or {'error': text}."""
     directory = Path(ctx.host_dir).parent / 'state'
     directory.mkdir(parents=True, exist_ok=True)
     output = directory / f'counts-{uuid.uuid4().hex[:8]}.csv'
     prefix = [perf_binary(), 'stat', '-x', ',', '-o', str(output), '-e', ','.join(HOST_COUNTS), '--']
     try:
-        measure(case, runner, ctx, env=env, wrap=prefix)
+        measure(case, runner, ctx, debug=debug, wrap=prefix)
         counts = {}
         for line in output.read_text().splitlines():
             fields = line.split(',')
@@ -338,7 +338,7 @@ def host_counts(case, runner, ctx, env):
         output.unlink(missing_ok=True)
 
 
-def measure(case, runner, ctx, env=None, profile=None, wrap=None):
+def measure(case, runner, ctx, debug=None, profile=None, wrap=None):
     """One run of CASE under RUNNER: {'value': number in case.unit, 'extra': {...}, 'stderr': text}.
     With PROFILE, the run is sampled by perf into that file; WRAP is a command the run's host command
     is started under (perf stat)."""
@@ -346,7 +346,7 @@ def measure(case, runner, ctx, env=None, profile=None, wrap=None):
     argv = expand(case, ctx, guest_work)
     try:
         if case.timing == 'self':
-            process, launch = start(runner, case, ctx, argv, env, profile=profile, wrap=wrap)
+            process, launch = start(runner, case, ctx, argv, debug, profile=profile, wrap=wrap)
             out, err = finish(process, launch, case.timeout)
             for line in out.splitlines():
                 words = line.split()
@@ -358,7 +358,7 @@ def measure(case, runner, ctx, env=None, profile=None, wrap=None):
             raise CaseFailed(f'no "{case.key}" line in the output: {out.strip()[-200:]}')
         if case.timing == 'start':
             began = time.perf_counter_ns()
-            process, launch = start(runner, case, ctx, argv, env, profile=profile)
+            process, launch = start(runner, case, ctx, argv, debug, profile=profile)
             ready, _, _ = select.select([process.stdout], [], [], case.timeout)
             first = time.perf_counter_ns()
             if not ready:
@@ -371,25 +371,25 @@ def measure(case, runner, ctx, env=None, profile=None, wrap=None):
         if case.timing == 'wall':
             before = resource.getrusage(resource.RUSAGE_CHILDREN)
             began = time.perf_counter_ns()
-            process, launch = start(runner, case, ctx, argv, env, profile=profile)
+            process, launch = start(runner, case, ctx, argv, debug, profile=profile)
             out, err = finish(process, launch, case.timeout)
             ended = time.perf_counter_ns()
             after = resource.getrusage(resource.RUSAGE_CHILDREN)
             cpu = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
             return {'value': (ended - began) / 1e6, 'extra': {'children_cpu_ms': cpu * 1e3}, 'stderr': err}
         if case.timing == 'memory':
-            return measure_memory(case, runner, ctx, argv, env, profile)
+            return measure_memory(case, runner, ctx, argv, debug, profile)
         raise ValueError(case.timing)
     finally:
         if host_work:
             shutil.rmtree(host_work, ignore_errors=True)
 
 
-def measure_memory(case, runner, ctx, argv, env, profile):
+def measure_memory(case, runner, ctx, argv, debug, profile):
     started = []
     try:
         for _ in range(case.instances):
-            started.append(start(runner, case, ctx, argv, env, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            started.append(start(runner, case, ctx, argv, debug, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                  profile=profile and f'{profile}.{len(started)}'))
         deadline = time.monotonic() + case.timeout
         for process, _ in started:
@@ -419,7 +419,8 @@ def measure_memory(case, runner, ctx, argv, env, profile):
         raise CaseFailed(f'exit status {statuses}')
     return {'value': sums['Pss'] / case.processes,
             'extra': {'rss_kib': sums['Rss'], 'pss_kib': sums['Pss'], 'private_kib': sums['Private'],
-                      'commit_kib': sums['Commit'], 'host_processes': sums['processes']},
+                      'commit_kib': sums['Commit'], 'host_processes': sums['processes'],
+                      'address_spaces': sums['address_spaces']},
             'stderr': ''}
 
 
@@ -582,16 +583,16 @@ def run_case(case, configs, ctx, args, log):
     # One unmeasured run per vmia configuration for the engine's statistics.
     for runner in active:
         record = records[runner.label]
-        if record['result'] == 'PASS' and runner.stats_env():
+        if record['result'] == 'PASS' and runner.stats_debug():
             try:
                 with ctx.quiet():
-                    got = measure(case, runner, ctx, env=runner.stats_env())
+                    got = measure(case, runner, ctx, debug=runner.stats_debug())
                 record['engine_stats'] = parse_stats(got['stderr']) or {}
             except CaseFailed as error:
                 record['engine_stats'] = {'error': str(error)}
         if record['result'] == 'PASS' and case.host_counts:
             with ctx.quiet():
-                record['host_counts'] = host_counts(case, runner, ctx, runner.stats_env())
+                record['host_counts'] = host_counts(case, runner, ctx, runner.stats_debug())
         if record['result'] == 'PASS' and runner.label in (getattr(args, 'perf_record', None) or ()):
             record['profile'] = profile(case, runner, ctx, Path(args.out).resolve() / 'profiles')
     native = records.get('native')
@@ -628,7 +629,7 @@ def profile(case, runner, ctx, directory):
     data = directory / f'{case.name}.{runner.label}.data'
     try:
         with ctx.quiet():
-            measure(case, runner, ctx, env=runner.profile_env(), profile=data)
+            measure(case, runner, ctx, debug=runner.profile_debug(), profile=data)
     except CaseFailed as error:
         return [{'error': str(error)}]
     if case.timing == 'memory':
@@ -649,7 +650,7 @@ def profile(case, runner, ctx, directory):
 
 def translated_shares(script_text):
     """The shares (percent of all samples) of samples in translated code by the part of a block
-    they fell in, from the names the engine gave its code in perf's map (ELFRUN_SHADOW_PERFMAP:
+    they fell in, from the names the engine gave its code in perf's map (--debug shadow-perfmap:
     /tmp/perf-PID.map, shadow.KIND.RIP with KIND one of body, lookup, stub, bank), and the share
     elsewhere ('other'). perf itself does not read the map for a bank, which is a memfd's mapping,
     not anonymous memory, so the samples' addresses are looked up here; the maps are removed."""
@@ -916,7 +917,7 @@ def report(document):
         keys = ('blocks', 'lookups', 'indirect_misses', 'watch_faults',
                 'invalidations', 'shadow_bytes', 'metadata_bytes')
         lines += ['## Engine statistics', '',
-                  'From one unmeasured run per vmia configuration with `ELFRUN_SHADOW_STATS=1` (the line of the '
+                  'From one unmeasured run per vmia configuration with `--debug shadow-stats` (the line of the '
                   'process that exited last).', '',
                   '| case | config | ' + ' | '.join(keys) + ' |', '| --- | --- | ' + ' | '.join('---' for _ in keys) + ' |']
         for record in stats_rows:
@@ -1006,13 +1007,35 @@ def gate_compare(baseline, records):
         predicted = native * base if case.better == 'lower' else native / base
         text = f'{key[0]} {key[1]}: ratio {now_ratio:.2f}, baseline {base:.2f} (x{factor:.2f})'
         if factor > GATE_FAIL and abs(record['median'] - predicted) > workloads.GATE[key[0]]:
-            failures.append(text)
+            failures.append(f'{text}, above {GATE_FAIL}x the baseline ratio')
             failing.add(key[0])
         elif factor > GATE_WARN:
             warnings.append(text)
         elif factor < GATE_IMPROVED:
             improved.append(text)
+    for text, cases in gate_scaling(records):
+        failures.append(text)
+        failing.update(cases)
     return failures, warnings, improved, failing
+
+
+def gate_scaling(records):
+    """The gate's cases that run on several threads against their single-threaded reference
+    (workloads.GATE_SCALING): a list of (text, the two cases) for each that does not scale."""
+    passed = {(r['case'], r['label']): r for r in records if r['result'] == 'PASS'}
+    found = []
+    for case, (reference, wanted) in workloads.GATE_SCALING.items():
+        for (name, label), threads in sorted(passed.items()):
+            single = passed.get((reference, label))
+            if name != case or label == 'native' or not single:
+                continue
+            native = single['native_median'] / threads['native_median']
+            speedup = single['median'] / threads['median']
+            needed = min(wanted, native) / GATE_WARN
+            if speedup < needed:
+                found.append((f'{case} {label}: {speedup:.2f}x as fast per entry as {reference}, needs '
+                              f'{needed:.2f}x (native {native:.2f}x)', {case, reference}))
+    return found
 
 
 def gate(args):
@@ -1041,7 +1064,7 @@ def gate(args):
     for text in improved:
         print(f'gate: improved: {text}; take it in with bench.py gate --update')
     for text in failures:
-        print(f'gate: FAIL: {text}, above {GATE_FAIL}x the baseline ratio after a retry')
+        print(f'gate: FAIL: {text}, after a retry')
     print(f'gate: {len(results)} results, {len(failures)} failures, {len(warnings)} warnings; '
           f'load average {load()["loadavg"]}')
     return 1 if failures else 0

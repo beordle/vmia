@@ -68,6 +68,8 @@ enum {
     SNAPSHOT_SESSION_MEMBER = 16,
     SNAPSHOT_FILE_REFERENCE = 17,
     SNAPSHOT_TMPFS_REFERENCE = 18,
+    // 19 is SNAPSHOT_OBJECT_PIPE, a session object.
+    SNAPSHOT_FILE_LOCK = 20, // the advisory locks an open file description's section before it holds
     // Section 14 is the first record in a session envelope, or the System V
     // namespace inside a process image, which always starts with SNAPSHOT_HEADER.
     SNAPSHOT_SYSV_IPC = 14,
@@ -216,6 +218,7 @@ enum {
     KERNEL_SNAPSHOT_FILE_CAMERA = 10,    // a retired capture descriptor
     KERNEL_SNAPSHOT_FILE_UEVENT = 11,    // the guest's hotplug subscription
     KERNEL_SNAPSHOT_FILE_PROC_FDINFO = 12, // procfs descriptor slot and its read cursor
+    KERNEL_SNAPSHOT_FILE_PIDFD = 13,     // a pidfd (core/task/pidfd.h): pid, identity, flags
     KERNEL_SNAPSHOT_FILE_HOST = 64,      // host kinds from here on
     KERNEL_SNAPSHOT_FILE_HOST_STREAM = 64, // a standard stream of the worker (host/posix/host_file.c)
     KERNEL_SNAPSHOT_FILE_HOST_PIPE = 65,   // an end of a host pipe, with what it holds
@@ -303,8 +306,6 @@ typedef struct {
     // Reports the guest path and current identity of a shared regular file mapping, after
     // flushing its pages. Optional on hosts that do not save these mappings.
     int (*mapped_file)(void *host, const GuestRegion *region, char *path, size_t cap, KernelStat *status);
-    int (*save_sysv)(SnapshotWriter *out);
-    int (*sysv_source)(const GuestRegion *region, MmSource *source, uint64_t *offset);
     void *host;
     // For kernel_snapshot_take, which lists the threads itself: what the host keeps of `task`, a
     // thread of the process, out of its KernelTask. Optional (NULL: no TLS, no clear_child_tid).
@@ -374,8 +375,6 @@ struct KernelSnapshotRestore {
     int (*share_file)(KernelSnapshotRestore *restore, unsigned id, GuestFileDescription **file);
     // Returns a mappable handle borrowed from an already reopened and verified guest file.
     int64_t (*mapped_file_handle)(const GuestFdResource *file, KernelObjectId object);
-    int (*restore_sysv)(SnapshotReader *in, const MmSpace *space);
-    int (*sysv_source)(const GuestRegion *region, MmSource *source, uint64_t *offset);
     // Mount prefixes, comma-separated ("/,/data"), whose file system here stands for the
     // snapshot's whatever its kind and identity: the person restoring says it holds the same
     // files (a rootfs pack in place of the host directory it was unpacked to). NULL: none. Every
@@ -388,6 +387,7 @@ struct KernelSnapshotRestore {
     // the process (kernel_task_link) as it starts the thread, once the restore is done. Returns
     // 0 or a negative Linux errno.
     int (*thread)(KernelSnapshotRestore *restore, const KernelSnapshotThreadRecord *record, KernelTask **task);
+    // The host's own state for its hooks (`thread`, `host_kinds`); core never reads it.
     void *host;
     // Out: what the snapshot recorded.
     GuestCpuModel cpu;             // the guest's CPU model

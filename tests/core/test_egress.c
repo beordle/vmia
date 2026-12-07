@@ -87,6 +87,23 @@ static void test_parse_http(void) {
     CHECK(!strcmp(config.proxy.username, "a:b") && !strcmp(config.proxy.password, "c"));
 }
 
+// A member keeps no credentials where the broker makes the connections.
+static void test_forget_credentials(void) {
+    char spec[] = "socks5://us%20er:p@ss@127.0.0.1:1080";
+    kernel_egress_strip_credentials(spec);
+    CHECK(!strcmp(spec, "socks5://127.0.0.1:1080"));
+    char plain[] = "http://127.0.0.1:3128";
+    kernel_egress_strip_credentials(plain);
+    CHECK(!strcmp(plain, "http://127.0.0.1:3128"));
+    kernel_egress_strip_credentials(NULL);
+    KernelEgressConfig config;
+    CHECK(!kernel_egress_parse("http://user:secret@127.0.0.1:3128", &config));
+    kernel_egress_forget_credentials(&config);
+    CHECK(!config.proxy.username[0] && !config.proxy.password[0]);
+    CHECK_EQ(config.action, KERNEL_EGRESS_PROXY);
+    CHECK_EQ(config.proxy.server.port, 3128);
+}
+
 // The setting alone says whether the guest has a network, and what becomes of its DNS by default:
 // directly, nothing is intercepted; through a proxy, fake-ip answers, which the proxy resolves; "",
 // nothing either way. remote needs a SOCKS5 proxy, which carries its queries.
@@ -435,6 +452,7 @@ int main(void) {
     test_parse();
     test_parse_http();
     test_defaults();
+    test_forget_credentials();
     test_http_connect();
     test_tunnel();
     test_local();

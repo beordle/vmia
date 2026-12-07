@@ -37,6 +37,11 @@ typedef struct HostThread {
     // of a pipe) is made as it is, and an interrupt that comes just before it starts to sleep is
     // not seen until it returns by itself.
     long (*host_call)(struct KernelTask *task, long number, const uint64_t args[6]);
+    // Optional. Runs run(argument) on a new host thread of this process, which takes no guest
+    // signal and runs no guest code, and ends as run returns: a thread of the kernel's own (the
+    // process's timers, core/task/timer.h). 0, or a negative Linux errno. Without it, what needs
+    // such a thread is ENOSYS.
+    int (*start)(void (*run)(void *argument), void *argument);
     // Optional. `task`'s name changed to `name` (KernelTask.comm, at most 15 bytes and a NUL), on
     // the host thread that runs it: the host names the calling thread so, so that the host's own
     // tools (top, ps, a debugger, a profiler) show the guest's threads by their names.

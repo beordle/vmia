@@ -96,7 +96,7 @@ typedef struct HostProc {                                     // 4f
 
 ## 4b 信号状态
 
-**涉及的操作。** `SIGACTION`、`SIGMASK`、`SIGPENDING`、`SIGALTSTACK`、`SIGSUSPEND`、`SIGTIMEDWAIT`、`RT_SIGQUEUEINFO`、`KILL`、`SIGNALFD`，以及 `GuestHost.exchange_signal_mask`。`ITIMER` 留在平台（它直接用宿主的 `setitimer`）。
+**涉及的操作。** `SIGACTION`、`SIGMASK`、`SIGPENDING`、`SIGALTSTACK`、`SIGSUSPEND`、`SIGTIMEDWAIT`、`RT_SIGQUEUEINFO`、`KILL`、`SIGNALFD`，以及 `GuestHost.exchange_signal_mask`。定时器（`setitimer`、`alarm`、`timer_create` 一族）也在 core（31-timers.md），平台只提供起线程的原语 `HostThread.start`。
 
 **现状。**
 
@@ -240,7 +240,7 @@ typedef struct KernelCloneArgs {
 } KernelCloneArgs;
 ```
 
-2. `sys_clone` 在 core 校验标志组合，线程和进程分别走现有宿主创建路径。`clone3` 也在 core 解码，接收按长度版本化的参数，把栈基址和长度转换为栈顶，并把退出信号和 TID 指针转换为同一份 clone 请求。`CLONE_CLEAR_SIGHAND` 由 core 重置子进程的私有信号处置和进程表里的 `SIGCHLD` 策略，保留显式的 `SIG_IGN`。宿主在子进程开始运行前完成复制和信号路由。core 在分配子进程之前检查其他命名空间所需的 `CAP_SYS_ADMIN`。同时请求新 user 和 PID 命名空间时，进程表先建立子进程的新 user 命名空间，再按新凭据检查 PID 命名空间权限。pidfd、指定 TID 和 cgroup 放置等扩展仍返回 `EINVAL`。
+2. `sys_clone` 在 core 校验标志组合，线程和进程分别走现有宿主创建路径。`clone3` 也在 core 解码，接收按长度版本化的参数，把栈基址和长度转换为栈顶，并把退出信号和 TID 指针转换为同一份 clone 请求。`CLONE_CLEAR_SIGHAND` 由 core 重置子进程的私有信号处置和进程表里的 `SIGCHLD` 策略，保留显式的 `SIG_IGN`。宿主在子进程开始运行前完成复制和信号路由。core 在分配子进程之前检查其他命名空间所需的 `CAP_SYS_ADMIN`。同时请求新 user 和 PID 命名空间时，进程表先建立子进程的新 user 命名空间，再按新凭据检查 PID 命名空间权限。`CLONE_PIDFD` 见 4f 的“pidfd”；指定 TID 和 cgroup 放置等扩展仍返回 `EINVAL`。
 3. `core/` 负责：分配 tid；初始化子线程的 `KernelTask`（复制掩码和 `comm`，清空待决信号和备用栈）；`CLONE_PARENT_SETTID`、`CLONE_CHILD_SETTID`、`CLONE_CHILD_CLEARTID` 的写入和保存。宿主的 `spawn_task` 只负责创建宿主线程、设置 TLS 寄存器和栈指针、从 `clone` 返回 0 处开始执行。
 4. `sys_exit`：处理 robust list（取自 `fixed_native.c:1503-1522`）、写 `clear_child_tid` 并唤醒 futex，然后调用 `host->exit_task`。`sys_exit_group` 调用进程退出。`GuestSyscallResult.exited` 和 `GUEST_EXIT_PROCESS`、`GUEST_EXIT_THREAD` 随之删除。
 5. `sys_set_tid_address`、`sys_set_robust_list`、`sys_get_robust_list` 直接读写 `KernelTask`。
@@ -305,7 +305,7 @@ typedef struct KernelCloneArgs {
 
 **guest 地址布局（`core/mm/mm.h`）。** guest 地址就是宿主地址，没有翻译，所以一个进程的快照只有在每个映射都能回到原地址时才能恢复，换一个宿主也一样。因此 guest 内存放在哪里是 core 的规则，不是各宿主自己的选择：
 
-- 区间（arena）`[MM_ARENA, MM_ARENA_END)` = `[0x100000000000, 0x500000000000)`，16 TiB 到 80 TiB，在每个 worker 里只放 guest 内存。Windows 把这段留给主动要它的程序；Linux worker 是 PIE，Linux 把它装在 47 位空间的三分之二处（`0x555555554000` 起，ASLR 再加至多 1 TiB），`brk` 堆紧跟其后，库、线程栈和其他映射更高，所以区间止于 80 TiB；macOS 自己的内存在低处，nano malloc 区在 96 TiB。Linux worker 的窗口是 `[0x10000, GuestAbi.task_size)`，即 Linux 的整个用户地址空间（x86-64 到 `0x7ffffffff000`）：`MM_ARENA_END` 以下只属于 guest，启动时检查 worker 自己的映射都在其上（Linux 的 legacy 布局，即栈 rlimit 无限时，库从三分之一处向上排，会被拒绝）；`MM_ARENA_END` 以上与 worker 共用（`MmSpace.shared_low`）：guest 显式给出的地址（arena 以上的提示地址、`MAP_FIXED`、`MREMAP_FIXED`）只在 worker 没有内存的地方生效，`MAP_FIXED` 落在 worker 内存上返回 `ENOMEM`（先以不覆盖方式占位，见 `core/mm/mm.c` 的 `claim_unowned`），`munmap` 和 `execve` 只拆 guest 自己的映射。内核自选的位置仍只在 arena 里，布局在各宿主上相同。64 位 Wine 把内置 DLL 放在 `0x700000000000` 以下、并预留地址空间顶部，各进程须在同一地址映射同一 DLL（KnownDlls），所以需要这一段。Windows worker 的窗口仍是 arena（`smoke` 的 `mmap-high-*` 记为已知失败）。
+- 区间（arena）`[MM_ARENA, MM_ARENA_END)` = `[0x100000000000, 0x500000000000)`，16 TiB 到 80 TiB，在每个 worker 里只放 guest 内存。Windows 把这段留给主动要它的程序；Linux worker 是 PIE，Linux 把它装在 47 位空间的三分之二处（`0x555555554000` 起，ASLR 再加至多 1 TiB），`brk` 堆紧跟其后，库、线程栈和其他映射更高，所以区间止于 80 TiB；macOS 自己的内存在低处，nano malloc 区在 96 TiB。Linux worker 的窗口是 `[0x10000, GuestAbi.task_size)`，即 Linux 的整个用户地址空间（x86-64 到 `0x7ffffffff000`）：`MM_ARENA_END` 以下只属于 guest，启动时检查 worker 自己的映射都在其上（Linux 的 legacy 布局，即栈 rlimit 无限时，库从三分之一处向上排，会被拒绝）；`MM_ARENA_END` 以上与 worker 共用（`MmSpace.shared_low`）：guest 显式给出的地址（arena 以上的提示地址、`MAP_FIXED`、`MREMAP_FIXED`）只在 worker 没有内存的地方生效，`MAP_FIXED` 落在 worker 内存上返回 `ENOMEM`（先以不覆盖方式占位，见 `core/mm/mm.c` 的 `claim_unowned`），`munmap` 和 `execve` 只拆 guest 自己的映射。内核自选的位置仍只在 arena 里，布局在各宿主上相同。64 位 Wine 把内置 DLL 放在 `0x700000000000` 以下、并预留地址空间顶部，各进程须在同一地址映射同一 DLL（KnownDlls），所以需要这一段。Windows worker 的窗口是 Windows 进程能分配的整个地址空间 `[0x10000, 0x7fffffff0000)`，与 worker 共用的有两段：arena 以下（`MmSpace.shared_high`：worker 的可执行文件、堆、栈）和 arena 以上（`shared_low`：系统 DLL；wine 把 `VirtualAlloc` 的内存也放在这里），规则与 Linux 的上段相同，core 只有一份（`each_shared_piece` 依次走两段）。arena 以下的提示地址仍不采用，布局在各宿主上相同。宿主只判断归属：`host/win32/memory.c` 的 `reserve` 在共用段里只把 guest 自己的保留（列在 `WindowsAllocation` 里，或装有 guest 映射的装载器保留）当作 guest 的，worker 的私有内存是别人的；保留失败时只释放本次新建的保留。`munmap` 在共用段里逐段拆、逐段记账，宿主看到的区域表与已拆的一致，空出的保留随之释放。`tests/core/test_mm.c` 的 `shared_window` 和 `tests/windows/test_memory.c`（wine 下）核对 worker 的内存不被覆盖、不被拆。
 - guest 不指定地址的东西都放进区间，从顶部向下，按请求的先后：栈（`MM_STACK_BYTES`，8 MiB）、加载器不指定地址的映射（解释器、vDSO）、不带 `MAP_FIXED` 的 `mmap`、`mremap` 的搬移。提示地址只在区间内且空闲时采用。`MAP_32BIT` 放在 2 GiB 以下（只有 Linux worker 的窗口有这段，Windows 上是 `ENOMEM`）。
 - 位置无关的程序放在 `MM_ARENA_PROGRAMS`（`0x400000000000`），被占时同上；`brk` 从它的末尾向上长。
 - 自带地址的保持原地址：固定地址程序（`ET_EXEC`，例如 `0x400000`）和 `MAP_FIXED`，只要在 worker 的窗口内（可以在区间以下）。这些地址在每个宿主上本来就相同。
@@ -380,6 +380,21 @@ typedef struct KernelExecImage {
 **验证用例。** `fixtures/fixed_exec_aarch64.S`、`exec_target_x86_64.S`、`fork_x86_64.S`；`instance.*`；`cli.*`（shell 管道大量使用 `fork` 加 `execve`）；gVisor 的 `exec`、`fork`、`wait`、`setpgid`、`setsid`。
 
 **进展。** `core/task/sys_exec.c` 已有第 1 条的前半：`kernel_exec_copy` 拷贝路径、`argv`、`envp`，经挂载表打开（`kernel_files_load` 检查执行权限并交回打开描述，给 `/proc/self/exe`），按 Linux 规则解析 `#!`（最多 4 层，与 Linux 的 `BINPRM_MAX_RECURSION` 相同），结果是 `KernelExec`。macOS 的 `parse_shebang` 已改用 `kernel_exec_shebang`。装入镜像目前是 Linux worker 自己的 `linux/program.c`（准备、安装两步），`engine->reset`/`load` 的统一接口待 macOS、Windows 跟进。
+
+### pidfd
+
+`core/task/pidfd.c`。pidfd 是一个进程作用域（`KSCOPE_PROCESS`）的内核文件，按规范 id 和这个 id 本次分配的 `identity`（`KernelPidRecord.identity`）指名一个进程，带 `PIDFD_THREAD` 时指名一个线程：id 被回收再分配之后，旧 pidfd 不会指到新进程上，而是读作“已回收”。没有实例进程表的宿主（macOS worker）不提供 pidfd：`pidfd_open`、`pidfd_send_signal` 返回 `ENOSYS`，`CLONE_PIDFD` 返回 `EINVAL`。
+
+- **创建。** `pidfd_open(pid, flags)` 接受 `PIDFD_NONBLOCK` 和 `PIDFD_THREAD`（即 `O_EXCL`）。不带 `PIDFD_THREAD` 时 pid 必须是线程组首线程，否则按 Linux 6.9 起的行为返回 `ENOENT`；带上时任何线程都可以。僵尸进程也可以打开；描述符总是 close-on-exec，`F_GETFL` 里能看到 `PIDFD_THREAD`。`clone` 和 `clone3` 的 `CLONE_PIDFD` 在 `kernel_clone_task` 里、宿主创建子进程之前装入调用者的描述符表，这样装不下（`EMFILE`）时 clone 整体失败；地址在 `kernel_clone_guest` 里预先检查可写（`EFAULT`）。进程的描述符号在子进程有了自己的内存之后才写回父进程，与 Linux 相同：fork 子进程看到的还是原值。`CLONE_THREAD` 时得到的是这个线程的 pidfd（Linux 6.9 起），新线程与父进程共享内存，所以在它开始运行之前就写好，与 Linux 的 `copy_process` 一致。旧式 `clone` 把描述符号写在 `parent_tid`，所以与 `CLONE_PARENT_SETTID` 同用是 `EINVAL`；与 `CLONE_DETACHED` 同用也是 `EINVAL`。
+- **子进程不继承。** Linux 在复制子进程的描述符表之后才装入 pidfd。这里先装入，再用 `KERNEL_PIDFD_CLONING` 标记：fork 复制出的带标记副本在子进程的 `after_fork` 里返回错误，由 core 关掉。宿主 fork 复制内存（Linux）和经交接重建描述符（Windows，`exec_record.c` 的 `FILE_PIDFD` 带着标记）两条路径因此一致。vfork 子进程不共享描述符表（没有 `CLONE_FILES`）时，`kernel_clone_task` 直接关掉它那份副本。父进程在 clone 返回前清掉标记（`kernel_pidfd_cloned`）。用标记而不是“指向自己的 pidfd 就关掉”，是因为进程可以合法地持有指向自己的 pidfd。
+- **就绪。** 实例共享内存里有一个唤醒点 `KernelInstanceShared.task_exits`。`kernel_task_exit`（一个线程结束）、`kernel_process_exit`（进程自己结束）和 `kernel_instance_process_gone`（宿主进程被杀或已回收）都会通知它。poll 先 arm，再读进程表（`state_of`，即 Linux 的 `pidfd_poll`）：进程 pidfd 在运行中为 0，僵尸为 `POLLIN`，已回收或 identity 不符为 `POLLIN | POLLHUP`。线程 pidfd 在线程自己结束时就绪：首线程先于其他线程结束（`leader_exited`）或成为僵尸时为 `POLLIN`；其他线程结束即释放记录，读作 `POLLIN | POLLHUP`。epoll 也走同一个等待队列（`KernelWakeWatch`）。
+- **`waitid(P_PIDFD)`。** 把 pidfd 换成调用者看到的 pid，然后按 `P_PID` 等待。非阻塞 pidfd 相当于 `WNOHANG`；调用者自己没有给 `WNOHANG` 时，没有就绪的子进程返回 `EAGAIN`。pidfd 指向已回收的进程时返回 `ECHILD`；线程 pidfd 指向的不是谁的子进程，同样是 `ECHILD`。`waitid` 因此要读描述符表，锁类从 MMR 改为 PATH。
+- **`pidfd_send_signal`。** 参数既可以是 pidfd，也可以是打开的 `/proc/ID` 目录。目录按打开时那次分配的 identity 指名：procfs 打开 `/proc/ID` 时把 identity 记在目录列表上（`kernel_listing_subject`，随共享的打开描述一起走，不进入路径查找），`kernel_procfs_process_directory` 取回 id 和 identity，`named_task` 核对进程表，不符就是 `ESRCH`。`/proc/PID/task/TID` 不算（`EBADF`），与 Linux 一致；`/proc/TID` 算，指名那个线程。支持 `PIDFD_SIGNAL_THREAD`、`_THREAD_GROUP`、`_PROCESS_GROUP`，一次最多一个；都不给时，线程 pidfd 发给那个线程，进程 pidfd 和目录发给整个进程。发给进程或进程组时，线程的 id 换成它的进程（`kernel_signal_pid`）。带 siginfo 时用 `rt_sigqueueinfo` 的规则，另外要求 `si_signo` 与信号相同。目标不在调用者的 pid 命名空间里时返回 `EINVAL`。
+- **`PIDFD_GET_INFO`。** `ioctl` 的 `_IOWR(0xFF, 11, struct pidfd_info)` 是可扩展请求：大小写在请求号里，不小于第一版的 64 字节（`LinuxPidfdInfo`）就都按这一条处理，小于时 `ENOTTY`。`core/fd/sys_file.c` 先读调用者给的 `mask`，文件填好第一版，调用者拿到它的大小能装下的部分，多出的部分清零（Linux 的 `copy_struct_to_user`）；参数为 NULL 时文件收到 NULL，回 `EINVAL`。进程或线程还在（含僵尸）时，总是给出 `PIDFD_INFO_PID` 和 `_CREDS`：调用者看到的 pid、tgid、ppid，以及映射到调用者用户命名空间的八个 id；与 Linux 相同，pid 或 tgid 看不到，或 ppid 为 0 而 pid 不是 1 时为 `ESRCH`。已回收时只有调用者要了 `PIDFD_INFO_EXIT` 才成功：进程表为有 pidfd 指名的进程（`KernelPidRecord.pidfd`，`kernel_ptable_pidfd_made`）在回收时留下等待状态（`KernelPidExit`，按 identity，环形保留最近 `KERNEL_PID_EXITS` 个），查到就给出 `exit_code`。没有 cgroup，所以从不给 `PIDFD_INFO_CGROUPID`。
+- **快照和 exec 交接。** 记录 pid、identity 和标志（含 `PIDFD_THREAD`；`KERNEL_SNAPSHOT_FILE_PIDFD`、`FILE_PIDFD`）。恢复后的进程表沿用快照里的 identity，所以快照里没有的进程读作已回收。重建 pidfd 时会再次标记它指名的进程，但已回收进程留下的等待状态不进快照。
+- **fdinfo。** `/proc/self/fdinfo/N` 在通用行之后给出 `Pid:` 和 `NSpid:`（`KernelFileOps.fdinfo`，任何文件都可以用这个钩子追加自己的行）。值是读者看到的 pid（线程 pidfd 是线程的 id）：不在读者的命名空间里为 0，已回收为 -1，僵尸仍然是它的 pid。glibc 的 `pidfd_getpid` 读的就是这一行。`NSpid:` 只给出读者这一层。
+
+还没有做：`pidfd_getfd`；`NSpid:` 中更深层命名空间的 pid；线程结束后的 `PIDFD_INFO_EXIT`（Linux 也给线程留退出码，这里不留）；超过 `KERNEL_PID_EXITS` 个、或快照之前回收的进程的退出状态。
 
 ## 本阶段完成后的状态
 

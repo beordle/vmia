@@ -10,6 +10,7 @@
 #include "../../core/fs/kernfs.h"
 #include "core/fs/tmpfs.h"
 #include "core/task/sys_process.h"
+#include "core/task/sys_signal.h"
 #include "core/task/task.h"
 
 #include <limits.h>
@@ -61,8 +62,9 @@ static int untouched_pages(void *host, uint64_t start, uint64_t size, unsigned c
     return windows_memory_untouched(start, size, map);
 }
 
-static KernelSnapshotSave capture_state(const WindowsSnapshotProcess *process, const MmSpace *memory) {
+static KernelSnapshotSave capture_state(const WindowsSnapshotProcess *process, const MmSpace *memory, int same_cpu) {
     return (KernelSnapshotSave){
+        .same_cpu_only = same_cpu,
         .process = process->process, .files = process->files, .memory = memory,
         .brk_start = process->image->brk_start, .brk = process->image->brk, .cpu = process->cpu,
         .isa = process->isa, .proc = process->proc, .untouched = untouched_pages,
@@ -78,7 +80,7 @@ static uint64_t description_key(const GuestFdResource *file) {
 static void capture_member(unsigned slot, KernelTask *task) {
     WindowsCheckpointMember *member = &windows_checkpoint->member[slot];
     MmSpace space = windows_memory_space(&participant->image->memory, &participant->image->allocations);
-    KernelSnapshotSave save = capture_state(participant, &space);
+    KernelSnapshotSave save = capture_state(participant, &space, windows_checkpoint->same_cpu);
     if (windows_checkpoint->count > 1) {
         save.session_member = slot ? SNAPSHOT_SESSION_PEER : SNAPSHOT_SESSION_LEADER;
         save.description_key = description_key;
@@ -100,8 +102,9 @@ static void capture_member(unsigned slot, KernelTask *task) {
         }
         if (section) CloseHandle(section);
     }
-    if (error) fprintf(stderr, "elfrun: cannot capture guest %u: %s\n", member->pid,
-                       save.message[0] ? save.message : "cannot retain the captured image");
+    // Why goes to the client that asked, not to the guest's standard error.
+    snprintf(member->message, sizeof(member->message), "%s",
+             !error ? "" : save.message[0] ? save.message : "cannot retain the captured image");
     member->error = error;
     member->size = bytes.size;
     free(bytes.data);
@@ -215,7 +218,8 @@ static int members(int checking) {
     return error;
 }
 
-static int take_session(int (*emit)(void *, const void *, size_t), void *context, char *message, size_t capacity) {
+static int take_session(int same_cpu, int (*emit)(void *, const void *, size_t), void *context, char *message,
+                        size_t capacity) {
     if (phase() == WIN_CHECKPOINT_RUN) InterlockedExchange(&windows_checkpoint->phase, WIN_CHECKPOINT_IDLE);
     if (phase() == WIN_CHECKPOINT_ABORT) {
         unsigned i = 0;
@@ -225,6 +229,7 @@ static int take_session(int (*emit)(void *, const void *, size_t), void *context
     if (phase() != WIN_CHECKPOINT_IDLE)
         return kernel_snapshot_fail(message, capacity, -LINUX_EBUSY, "the previous capture has not thawed");
     memset(windows_checkpoint->member, 0, sizeof(windows_checkpoint->member));
+    windows_checkpoint->same_cpu = same_cpu;
     int error = members(0);
     if (error) return kernel_snapshot_fail(message, capacity, error, "cannot enumerate the session's live workers");
     unsigned count = windows_checkpoint->count;
@@ -241,11 +246,15 @@ static int take_session(int (*emit)(void *, const void *, size_t), void *context
     InterlockedExchange(&windows_checkpoint->capture_index, -1);
     InterlockedExchange(&windows_checkpoint->phase, WIN_CHECKPOINT_CAPTURE);
     SnapshotMember image[SNAPSHOT_SESSION_LIMIT] = {0};
+    const char *return_message = NULL; // a member's own account of why it could not be captured
     for (unsigned i = 0; !error && i < count; ++i) {
         WindowsCheckpointMember *member = &windows_checkpoint->member[i];
         InterlockedExchange(&windows_checkpoint->capture_index, (LONG)i);
         error = wait_member(member, WIN_MEMBER_CAPTURED);
-        if (!error) error = member->error;
+        if (!error && (error = member->error)) {
+            member->message[sizeof(member->message) - 1] = 0;
+            return_message = member->message;
+        }
         int64_t handle;
         if (!error) error = windows_broker_fetch(served->process->instance, member->lease, 1, &handle);
         if (!error) {
@@ -255,7 +264,8 @@ static int take_session(int (*emit)(void *, const void *, size_t), void *context
             if (!data) error = -LINUX_EIO;
             else image[i] = (SnapshotMember){.pid = member->pid, .image = {.data = data, .size = (size_t)member->size}};
         }
-        if (error) kernel_snapshot_fail(message, capacity, error, "cannot capture session guest %u", member->pid);
+        if (error && return_message) kernel_snapshot_fail(message, capacity, error, "%s", return_message);
+        else if (error) kernel_snapshot_fail(message, capacity, error, "cannot capture session guest %u", member->pid);
     }
     if (!error && count == 1) {
         const unsigned char *bytes = image[0].image.data;
@@ -277,14 +287,22 @@ static int take_session(int (*emit)(void *, const void *, size_t), void *context
     return error;
 }
 
-// WindowsControlHost.take
-static int take_snapshot(int (*emit)(void *context, const void *data, size_t size), void *context, char *message,
-                         size_t capacity) {
-    if (participant) return take_session(emit, context, message, capacity);
+// The process ends because a command said so: the client reads its answer first.
+static _Noreturn void end_process(UINT status) {
+    windows_control_flush();
+    windows_record_exit_usage(served->process);
+    ExitProcess(status);
+}
+
+// ControlHost.take
+static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, const void *data, size_t size),
+                         void *context, char *message, size_t capacity) {
+    (void)host;
+    if (participant) return take_session(same_cpu, emit, context, message, capacity);
     kernel_current = &control_task; // what the waits it makes let go of
     WindowsImage *image = served->image;
     MmSpace space = windows_memory_space(&image->memory, &image->allocations);
-    KernelSnapshotSave save = capture_state(served, &space);
+    KernelSnapshotSave save = capture_state(served, &space, same_cpu);
     SnapshotWriter writer;
     snapshot_writer_init(&writer, emit, context);
     int error = kernel_snapshot_take(&control_task, &save, &writer);
@@ -293,8 +311,9 @@ static int take_snapshot(int (*emit)(void *context, const void *data, size_t siz
     return error;
 }
 
-// WindowsControlHost.resume
-static void resume_after_snapshot(int end) {
+// ControlHost.resume
+static void resume_after_snapshot(void *host, int end) {
+    (void)host;
     if (participant) {
         if (phase() != WIN_CHECKPOINT_FREEZE && phase() != WIN_CHECKPOINT_CAPTURE) return;
         InterlockedExchange(&windows_checkpoint->phase, end ? WIN_CHECKPOINT_EXIT : WIN_CHECKPOINT_ABORT);
@@ -308,35 +327,54 @@ static void resume_after_snapshot(int end) {
                 member->lease = 0;
             }
         }
-        if (end) {
-            windows_record_exit_usage(served->process);
-            ExitProcess(0);
-        }
+        if (end) end_process(0);
         return;
     }
-    if (end) {
-        windows_record_exit_usage(served->process);
-        ExitProcess(0);
-    }
+    if (end) end_process(0);
     kernel_snapshot_resume(&control_task);
 }
 
-static int set_camera(bool present) {
-    kernel_current = &control_task;
-    return kernel_camera_set(served->process->instance, present);
+// `stop` is not this process's to answer: the launcher ends the instance (host/win32/control.h).
+//
+// ControlHost.other: the instance's devices.
+static int device_command(void *host, const char *command, char *message, size_t capacity) {
+    (void)host;
+    static const char select[] = "audio-select ";
+    const char *device;
+    int error;
+    if (!strncmp(command, select, sizeof(select) - 1)) {
+        const char *direction = command + sizeof(select) - 1;
+        int input = !strncmp(direction, "input ", 6);
+        if (!input && strncmp(direction, "output ", 7)) return -LINUX_EINVAL;
+        device = input ? "the input device" : "the output device";
+        error = windows_broker_audio_select(input, direction + (input ? 6 : 7));
+    } else {
+        int camera = !strncmp(command, "camera-", 7);
+        if (!camera && strncmp(command, "audio-", 6)) return -LINUX_EINVAL;
+        const char *action = command + (camera ? 7 : 6);
+        int attach = !strcmp(action, "attach");
+        if (!attach && strcmp(action, "detach")) return -LINUX_EINVAL;
+        device = camera ? "the virtual camera" : "host audio";
+        if (camera) {
+            kernel_current = &control_task;
+            error = kernel_camera_set(served->process->instance, attach);
+        } else {
+            error = windows_broker_audio_set_attached(attach);
+        }
+    }
+    if (error) snprintf(message, capacity, "cannot change %s (errno %d)", device, -error);
+    return error;
 }
 
-static const WindowsControlHost control_host = {
-    .take = take_snapshot, .resume = resume_after_snapshot, .camera = set_camera,
-    .audio = windows_broker_audio_set_attached,
-    .select_audio = windows_broker_audio_select,
+static const ControlHost control_host = {
+    .take = take_snapshot, .resume = resume_after_snapshot, .other = device_command,
 };
 
-int windows_snapshot_control(HANDLE pipe, const WindowsSnapshotProcess *process) {
-    if (pipe == INVALID_HANDLE_VALUE) return 0;
+int windows_snapshot_control(HANDLE take, const WindowsSnapshotProcess *process) {
+    if (take == INVALID_HANDLE_VALUE) return 0;
     served = process;
     control_task = (KernelTask){.process = process->process};
-    return windows_control_start(pipe, &control_host);
+    return windows_control_start(take, &control_host);
 }
 
 // The program, as a fork child takes it: its path, its open file and its arguments, which the
@@ -449,6 +487,9 @@ const char *windows_snapshot_restore_member(HANDLE file, unsigned index, const W
         .host_kind_count = sizeof(windows_file_snapshot_kinds) / sizeof(windows_file_snapshot_kinds[0]),
         .remap = remap, .thread = thread, .session = grouped ? &session : NULL,
         .share_file = grouped ? share_description : NULL,
+        // A session's members stage what they share in the instance (WindowsCheckpoint): the host
+        // file kinds' restores find it here (windows_snapshot_session_pipe).
+        .host = grouped ? windows_checkpoint : NULL,
         .process_host = GetCurrentProcessId(),
         .required_pid = grouped ? (int32_t)session.member[index].pid : 0};
     if (grouped && index) {

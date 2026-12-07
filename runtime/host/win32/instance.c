@@ -61,6 +61,7 @@ int windows_instance_open(WindowsInstance *instance, void *section, const char *
     shared->pin_socket = windows_broker_pin_socket;
     shared->export_socket = windows_broker_export_socket;
     shared->fetch_socket = windows_broker_fetch_socket;
+    shared->dial = windows_broker_dial;
     shared->reap_sockets = windows_broker_reap_sockets;
     shared->open_handle = open_handle;
     // /proc/net/tcp and udp list the instance's loopback names; the tmpfs mounts become the

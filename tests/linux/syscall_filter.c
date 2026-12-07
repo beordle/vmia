@@ -1,12 +1,14 @@
 // The Linux worker's system call filter (runtime/host/linux/syscall_filter.h) in a host process: after
 // linux_syscall_filter_install, a 32-bit system call (int 0x80) or an x32 one ends the process with
 // SIGSYS, on the thread that installed it and on one that was already running, while x86-64
-// system calls go on. With ELFRUN_UNSAFE_NO_SECCOMP=1 nothing is filtered.
+// system calls go on. With the debugging switch no-seccomp nothing is filtered.
 //
 //   syscall_filter          prints PASSED
-//   syscall_filter unsafe   checks that ELFRUN_UNSAFE_NO_SECCOMP=1 leaves the filter out; prints PASSED
+//   syscall_filter unsafe   checks that the switch no-seccomp leaves the filter out; prints PASSED
 
 #include "host/linux/syscall_filter.h"
+
+#include "core/util/debug_options.h"
 
 #include <pthread.h>
 #include <signal.h>
@@ -77,10 +79,11 @@ static void expect_child(const char *name, int what, int sigsys) {
 
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "unsafe")) {
-        setenv("ELFRUN_UNSAFE_NO_SECCOMP", "1", 1);
+        const char *settings[] = {"no-seccomp"};
+        const DebugOptionInfo *const tables[] = {linux_syscall_filter_debug_options, NULL};
+        if (debug_options_set(settings, 1, tables)) return 2;
         expect_child("unsafe-int80", 1, 0);
     } else {
-        unsetenv("ELFRUN_UNSAFE_NO_SECCOMP");
         expect_child("x86-64", 0, 0);
         expect_child("int80", 1, 1);
         expect_child("x32", 2, 1);

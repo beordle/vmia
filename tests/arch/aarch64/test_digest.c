@@ -95,11 +95,11 @@ typedef struct {
 } Kind;
 
 static Kind kinds[] = {
-    {"immutable", 1, 0, 0, 0, 0x55281e6af365377du},
-    {"mutable", 0, 0, 0, 0, 0x9efccb30b73ece28u},
-    {"low-window", 1, 1, 0, 0, 0xa62c1958f41adc9au},
-    {"emulated-lse", 1, 0, 0, 1, 0x5f6e4df4009a3092u},
-    {"ahead-of-time", 1, 0, 1, 0, 0x87039e6204254cb3u},
+    {"immutable", 1, 0, 0, 0, 0xbaa248f401542204u},
+    {"mutable", 0, 0, 0, 0, 0x950205a624f5705fu},
+    {"low-window", 1, 1, 0, 0, 0xe86c39bf3039eaf0u},
+    {"emulated-lse", 1, 0, 0, 1, 0x4f01c995b413a152u},
+    {"ahead-of-time", 1, 0, 1, 0, 0x324a5ea848d419b8u},
 };
 
 static uint32_t source[FN_CODE_WORDS];

@@ -1,4 +1,5 @@
 #include "poll_wait.h"
+#include "waiting_call.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
 
@@ -11,25 +12,57 @@
 #include <sys/syscall.h>
 #endif
 
-// A thread polls this pipe alongside native descriptors. Its callback can run late,
-// so the pipe lives for the thread's lifetime. A fork child starts with its own pipe.
-typedef struct {
+// A thread polls this pipe alongside native descriptors. Its callback can run late, so the pipe
+// lives for the thread's lifetime. The module owns every thread's pipe (`wake_pipes`): Linux's fork
+// copies the calling thread alone, and in the child no thread would let go of the others' pipes,
+// their memory and two host descriptors each. The child lets go of all of them, its own thread's
+// too: that one is the parent's pipe as well, whose wakes are not the child's. It makes another
+// when it next waits.
+typedef struct WakePipe {
     int read, write;
-    pid_t owner;
     _Atomic int dirty;
+    struct WakePipe *next, **link; // in wake_pipes
 } WakePipe;
 
 static pthread_key_t wake_key;
 static pthread_once_t wake_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t wake_lock = PTHREAD_MUTEX_INITIALIZER;
+static WakePipe *wake_pipes;
 
-static void wake_pipe_close(void *value) {
-    WakePipe *pipe = value;
+static void wake_pipe_free(WakePipe *pipe) {
     close(pipe->read);
     close(pipe->write);
     free(pipe);
 }
 
-static void wake_key_create(void) { pthread_key_create(&wake_key, wake_pipe_close); }
+// The key's destructor: the thread ends.
+static void wake_pipe_close(void *value) {
+    WakePipe *pipe = value;
+    pthread_mutex_lock(&wake_lock);
+    *pipe->link = pipe->next;
+    if (pipe->next) pipe->next->link = pipe->link;
+    pthread_mutex_unlock(&wake_lock);
+    wake_pipe_free(pipe);
+}
+
+static void before_fork(void) { pthread_mutex_lock(&wake_lock); }
+
+static void after_fork_parent(void) { pthread_mutex_unlock(&wake_lock); }
+
+static void after_fork_child(void) {
+    for (WakePipe *pipe = wake_pipes, *next; pipe; pipe = next) {
+        next = pipe->next;
+        wake_pipe_free(pipe);
+    }
+    wake_pipes = NULL;
+    pthread_setspecific(wake_key, NULL);
+    pthread_mutex_unlock(&wake_lock);
+}
+
+static void wake_key_create(void) {
+    pthread_key_create(&wake_key, wake_pipe_close);
+    pthread_atfork(before_fork, after_fork_parent, after_fork_child);
+}
 
 static int nonblocking_cloexec(int fd) {
     int flags = fcntl(fd, F_GETFL);
@@ -39,21 +72,24 @@ static int nonblocking_cloexec(int fd) {
 static WakePipe *wake_pipe(void) {
     pthread_once(&wake_once, wake_key_create);
     WakePipe *wake = pthread_getspecific(wake_key);
-    if (wake && wake->owner == getpid()) return wake;
-    if (wake) {
-        pthread_setspecific(wake_key, NULL);
-        wake_pipe_close(wake);
-    }
+    if (wake) return wake;
     int ends[2];
     if (pipe(ends)) return NULL;
-    wake = malloc(sizeof(*wake));
+    wake = calloc(1, sizeof(*wake));
     if (!wake || nonblocking_cloexec(ends[0]) || nonblocking_cloexec(ends[1]) || pthread_setspecific(wake_key, wake)) {
         close(ends[0]);
         close(ends[1]);
         free(wake);
         return NULL;
     }
-    *wake = (WakePipe){.read = ends[0], .write = ends[1], .owner = getpid()};
+    wake->read = ends[0];
+    wake->write = ends[1];
+    pthread_mutex_lock(&wake_lock);
+    wake->link = &wake_pipes;
+    wake->next = wake_pipes;
+    if (wake_pipes) wake_pipes->link = &wake->next;
+    wake_pipes = wake;
+    pthread_mutex_unlock(&wake_lock);
     return wake;
 }
 
@@ -100,13 +136,9 @@ static int wait_poll(struct pollfd *entries, nfds_t count, int64_t deadline_ns) 
 #ifdef __linux__
     struct timespec timeout = {.tv_sec = left / 1000000000, .tv_nsec = left % 1000000000};
     struct timespec *limit = left < 0 ? NULL : &timeout;
-    KernelTask *task = kernel_current;
-    if (task && task->process->host && task->process->host->thread && task->process->host->thread->host_call) {
-        // The worker's guarded host call also handles a signal arriving before ppoll sleeps.
-        const uint64_t args[6] = {(uintptr_t)entries, count, (uintptr_t)limit};
-        return (int)task->process->host->thread->host_call(task, SYS_ppoll, args);
-    }
-    return ppoll(entries, count, limit, NULL);
+    // A signal that comes before ppoll sleeps ends it too.
+    const uint64_t args[6] = {(uintptr_t)entries, count, (uintptr_t)limit};
+    return (int)host_posix_waiting_call(SYS_ppoll, args);
 #else
     int64_t ms = left < 0 ? -1 : left / 1000000 + (left % 1000000 != 0);
     return poll(entries, count, ms > INT32_MAX ? INT32_MAX : (int)ms);

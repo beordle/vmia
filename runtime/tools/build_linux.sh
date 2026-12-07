@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the Linux x86-64 worker, which runs x86-64 Linux programs with its shadow engine
+# Builds vmia for an x86-64 Linux host (cli/main.c with the Linux worker), which runs x86-64 Linux programs with its shadow engine
 # (host/linux/engine.h).
 #
 #   sh runtime/tools/build_linux.sh BUILD_DIR
@@ -13,6 +13,11 @@
 # instead would also drop glibc's CPU feature probing, which costs dozens of CPUID instructions in
 # a virtual machine, but it costs more than it saves: threads, mmap and pipes were 5-40% slower
 # measured.
+#
+# SANITIZE=leak builds the leak-checking worker instead (tests/leak/run.sh): LeakSanitizer, which
+# needs no shadow memory, linked as an ordinary PIE (a sanitizer's runtime is not linked
+# statically), and the process's end asks for its check (host/linux/leak_check.h).
+# AddressSanitizer cannot build a worker: its shadow memory lies in the guest's arena.
 set -eu
 
 if [ "$#" -ne 1 ]; then
@@ -27,6 +32,17 @@ cc=${CC:-cc}
 . "$runtime/tools/sources.sh"
 sources=$(runtime_target_sources "$runtime" linux-x86_64-worker)
 cflags="$(runtime_target_cflags "$runtime" linux-x86_64-worker) ${EXTRA_CFLAGS:-}"
+case ${SANITIZE:-} in
+    '') link=-static-pie ;;
+    leak)
+        cflags="$cflags -fsanitize=leak -fno-omit-frame-pointer"
+        link='-pie -fsanitize=leak'
+        ;;
+    *)
+        printf 'build_linux.sh: SANITIZE=%s: only leak is supported\n' "$SANITIZE" >&2
+        exit 2
+        ;;
+esac
 
 # Each source compiles on its own, many at once, through the shared cache of objects
 # (tools/objects.sh), into BUILD_DIR/obj.
@@ -47,4 +63,4 @@ done
 # shellcheck disable=SC2086
 sh "$runtime/tools/check_no_vector.sh" $zone
 # shellcheck disable=SC2086
-"$cc" -static-pie $objects -lpthread -o "$build_dir/elfrun-linux"
+"$cc" $link $objects -lpthread -o "$build_dir/vmia"

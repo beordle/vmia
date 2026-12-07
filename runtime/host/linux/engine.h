@@ -17,6 +17,7 @@
 // There is no engine that runs guest code directly on the host CPU: one would see every
 // instruction unfiltered, so it could enforce no instruction policy and stop at no safe point.
 
+#include "core/util/debug_options.h"
 #include <signal.h>
 #include <stdint.h>
 
@@ -26,6 +27,10 @@
 #include "../../core/guest.h"
 #include "../../engine/shadow/x86_64.h"
 #include "memory.h"
+
+struct Instance;
+struct KernelCodeShare;
+struct KernelProcessTable;
 
 // One guest thread. While it runs, the GS base points here, and translated code finds the engine's
 // thread state through `self` and `engine_state`, at the offsets of arch/x86_64/shadow_abi.h
@@ -82,6 +87,15 @@ typedef struct {
     // The worker's handler for the host signals the engine keeps for faults (SIGSEGV, SIGBUS,
     // SIGILL, SIGFPE, SIGTRAP) when a process sent one rather than a fault raised it.
     void (*sent_signal)(int signal, siginfo_t *info, void *context);
+    // The instance's shared translations (core/instance/code_share.h), their index, and the process
+    // table whose lock words guard them: with the shared banks (linux_shadow_share_reserve), the
+    // engine shares translations with the instance's other processes. NULL: it does not.
+    struct KernelCodeShare *code_share;
+    struct KernelCodeShareArea *code_share_area;
+    struct KernelProcessTable *processes;
+    // The instance, whose image table names the program images whose code is shared
+    // (core/task/image.h, kernel_image_identity).
+    struct Instance *instance;
 } LinuxEngineConfig;
 
 // A program loaded into guest memory, ready to start (worker.c, and execve).
@@ -126,6 +140,11 @@ typedef struct {
     int (*restore)(LinuxGuestThread *thread, const unsigned char *record, size_t size);
     // Releases what attach and clone allocated, once the thread runs no more guest code.
     void (*detach)(LinuxGuestThread *thread);
+    // In the child of a host fork, once the engine's own fork handler has made the calling thread
+    // the only one it runs: `thread` ran on another host thread of the parent, which the child does
+    // not have (Linux's fork copies the calling thread alone). Releases what attach and clone
+    // allocated for it, as detach would, without touching any host thread.
+    void (*forget)(LinuxGuestThread *thread);
     // Brings `thread`, attached on another host thread or this one, to its safe point soon.
     // Async-signal-safe.
     void (*kick)(LinuxGuestThread *thread);
@@ -138,12 +157,44 @@ typedef struct {
 } LinuxEngine;
 
 extern const LinuxEngine linux_shadow_engine;
+// The x86-64 shadow engine of `space` may share the translations of [start, start + size), a private
+// executable mapping of `file` from `offset`, with the instance's other processes (engine/shadow/x86_64.h,
+// x86_shadow_mapped_file).
+void linux_shadow_mapped_file(LinuxEngineSpace *space, uint64_t start, uint64_t size, uint64_t offset,
+                              const X86FileIdentity *file);
+
+// The banks in which the instance's processes share translations (engine/shadow/x86_64.h,
+// X86SharedBanks), made by the instance's first worker before it forks anything, at the same
+// address in every worker that descends from it; LinuxEngineConfig.code_share then shares through
+// them. Not for a restored process, whose memory may need the addresses. --debug shadow-no-share:
+// none, and the processes translate each for itself.
+//
+// With them, what an earlier instance of the same `program` (the instance's first, as the worker was
+// asked to run it) kept of its shared translations goes back into them and into `area`, the
+// instance's index (refactor/30-persistent-translations.md): its processes then adopt those blocks
+// instead of translating them. The file is in `settings->cache_directory`, and is this program's
+// in this root (`settings->root`, the host directory that is the guest's root).
+typedef struct {
+    const char *cache_directory; // NULL: nothing is taken, and nothing kept
+    const char *root;
+} LinuxShadowShare;
+void linux_shadow_share_reserve(const char *program, const LinuxShadowShare *settings, struct KernelCodeShareArea *area);
+
+// The Linux engine's debugging switches (core/util/debug_options.h).
+extern const DebugOptionInfo linux_shadow_debug_options[];
+// The instance's first process ends: it keeps the instance's shared translations for later
+// instances of its program, when it has more than it took (above). Nothing for a process without the
+// shared banks.
+void linux_shadow_share_keep(void);
 
 // Shared by the engines' attach: makes `thread` this host thread's guest thread and gives it a
 // signal stack. Returns 0 or a negative Linux errno.
 int linux_thread_prepare(LinuxGuestThread *thread);
 // Undoes linux_thread_prepare on this host thread; nothing for a thread it did not prepare.
 void linux_thread_release(LinuxGuestThread *thread);
+// Frees what linux_thread_prepare allocated for `thread`, which another host thread prepared and
+// which is not in this process any more (LinuxEngine.forget): this thread's own state is untouched.
+void linux_thread_forget(LinuxGuestThread *thread);
 // The guest thread running on this host thread; NULL on host threads. For C code, which always
 // runs with the host's FS base.
 LinuxGuestThread *linux_thread_current(void);

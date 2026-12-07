@@ -16,6 +16,7 @@
 #include "core/instance/instance.h"
 #include "core/event/kernel_lock.h"
 #include "core/fs/mount_space.h"
+#include "core/task/pidfd.h"
 #include "core/task/signalfd.h"
 #include "core/snapshot/snapshot_process_table.h"
 #include "core/task/sys_cred.h"
@@ -721,16 +722,9 @@ static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
         // A shared mapping of a tmpfs file is the file's, whose bytes its SNAPSHOT_TMPFS holds.
         uint64_t ino = 0;
         KernelTmpFs *tmpfs = tmpfs_of_object(save->files, memory, region.object, &ino);
-        bool sysv = (region.permissions & GUEST_SYSV_SHARED) != 0;
-        if (sysv) {
-            MmSource source;
-            uint64_t offset;
-            if (!save->sysv_source || save->sysv_source(&region, &source, &offset))
-                return FAIL(save, -LINUX_ENOTSUP, "cannot identify the System V mapping at 0x%llx",
-                            (unsigned long long)address);
-        }
-        bool external = (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED && !tmpfs && !sysv;
-        if ((region.permissions & GUEST_SHARED) && !tmpfs && !sysv && !external &&
+        // A System V attach is a shared mapping of its segment's tmpfs file (core/ipc/sysvipc.h).
+        bool external = (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED && !tmpfs;
+        if ((region.permissions & GUEST_SHARED) && !tmpfs && !external &&
             save->session_member != SNAPSHOT_STANDALONE)
             return FAIL(save, -LINUX_ENOTSUP, "a shared anonymous mapping at 0x%llx has no snapshot backing",
                         (unsigned long long)region.start.value);
@@ -769,8 +763,6 @@ static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
             snapshot_put_string(out, kernel_tmpfs_name(tmpfs));
             snapshot_put_u64(out, ino);
             snapshot_put_u64(out, region.offset);
-        } else if (sysv) {
-            snapshot_put_u8(out, REGION_SYSV_SHM);
         } else if (external) {
             snapshot_put_u8(out, REGION_PATH_FILE);
             snapshot_put_string(out, path);
@@ -781,7 +773,7 @@ static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
             snapshot_put_bytes(out, digest, sizeof(digest));
         }
         snapshot_end(out);
-        if (tmpfs || external || sysv) continue;
+        if (tmpfs || external) continue;
         int error = put_pages(save, out, region);
         if (error) return FAIL(save, error, "cannot read guest memory at 0x%llx", (unsigned long long)region.start.value);
     }
@@ -985,6 +977,37 @@ static int put_file(KernelSnapshotSave *save, SnapshotWriter *out, uint32_t inde
     return out->error;
 }
 
+// The advisory locks that description `index` holds, and the process's POSIX locks taken
+// through it (kernel_files_locks_held), when there are any.
+static int put_file_locks(KernelSnapshotSave *save, SnapshotWriter *out, uint32_t index, int fd,
+                          const GuestFileDescription *file) {
+    KernelHeldLock some[16], *held = some;
+    int count = kernel_files_locks_held(save->files, save->process, file, held, 16);
+    if (count > 16) {
+        if (!(held = malloc((size_t)count * sizeof(*held)))) return -LINUX_ENOMEM;
+        int again = kernel_files_locks_held(save->files, save->process, file, held, (size_t)count);
+        count = again > count ? -LINUX_EAGAIN : again; // taken meanwhile: the process runs no more
+    }
+    if (count < 0) {
+        if (held != some) free(held);
+        return FAIL(save, count, "cannot list the locks of descriptor %d", fd);
+    }
+    if (count) {
+        begin_section(out, SNAPSHOT_FILE_LOCK);
+        snapshot_put_u32(out, index);
+        snapshot_put_u32(out, (uint32_t)count);
+        for (int i = 0; i < count; ++i) {
+            snapshot_put_u8(out, held[i].kind);
+            snapshot_put_u8(out, held[i].write);
+            snapshot_put_u64(out, (uint64_t)held[i].start);
+            snapshot_put_u64(out, (uint64_t)held[i].end);
+        }
+        snapshot_end(out);
+    }
+    if (held != some) free(held);
+    return out->error;
+}
+
 static int put_files(KernelSnapshotSave *save, SnapshotWriter *out) {
     GuestFdTable *table = save->files->table;
     const GuestFileDescription **seen = calloc(GUEST_FD_LIMIT, sizeof(*seen));
@@ -998,7 +1021,9 @@ static int put_files(KernelSnapshotSave *save, SnapshotWriter *out) {
         while (index < count && seen[index] != file) ++index;
         if (index == count) {
             seen[count++] = file;
-            if ((error = put_file(save, out, index, fd, guest_file_resource(file)))) break;
+            if ((error = put_file(save, out, index, fd, guest_file_resource(file))) ||
+                (error = put_file_locks(save, out, index, fd, file)))
+                break;
         }
         begin_section(out, SNAPSHOT_DESCRIPTOR);
         snapshot_put_u32(out, (uint32_t)fd);
@@ -1070,9 +1095,10 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     }
     // The files first: the shared mappings and open files of tmpfs files name them.
     error = save->session_member == SNAPSHOT_SESSION_PEER ? 0 : put_tmpfs(save, out);
-    if (!error && save->session_member != SNAPSHOT_SESSION_PEER && save->save_sysv) {
+    // The System V records after the files: a segment's bytes are a tmpfs file.
+    if (!error && save->session_member != SNAPSHOT_SESSION_PEER) {
         begin_section(out, SNAPSHOT_SYSV_IPC);
-        error = save->save_sysv(out);
+        error = kernel_sysv_snapshot_save(process->instance, out);
         if (error || !out->used) snapshot_cancel(out);
         else snapshot_end(out);
         if (error) FAIL(save, error, "cannot save the System V IPC namespace");
@@ -1209,6 +1235,8 @@ typedef struct {
     const KernelSnapshotFileKind *kind;
     uint32_t version;      // its record's
     SnapshotReader record; // after the kind id
+    KernelHeldLock *locks; // what it held (SNAPSHOT_FILE_LOCK), taken again once every file is in
+    size_t lock_count;
 } RestoredFile;
 
 typedef struct {
@@ -1230,6 +1258,10 @@ typedef struct {
     KernelTmpFs **tmpfs; // the tmpfs the snapshot filled, to finish (kernel_tmpfs_snapshot_finish)
     size_t tmpfs_count, tmpfs_capacity;
     char comm[16]; // the process's name (its first thread's), for threads the process table does not name
+    // The mounts (by their index in the mount table) whose file system is another than the
+    // snapshot's: a host directory bound anew (restore_mount), such as the same directory as
+    // another host sees it. Their files' device and inode numbers are another file system's.
+    bool rebound[KERNEL_MOUNT_MAX];
 } RestoreState;
 
 static int grow(void **array, size_t *capacity, size_t count, size_t element) {
@@ -1390,6 +1422,8 @@ static int restore_path_region(KernelSnapshotRestore *restore, RestoreState *sta
     return 0;
 }
 
+// An attach of a version 0 snapshot (restore_sysv): its segment's file, now a tmpfs file, by where
+// the attach was.
 static int restore_sysv_region(KernelSnapshotRestore *restore, RestoreState *state, GuestRegion region) {
     const MmSpace *space = restore->memory;
     GuestMemory *memory = space->memory;
@@ -1397,9 +1431,9 @@ static int restore_sysv_region(KernelSnapshotRestore *restore, RestoreState *sta
     if ((region.permissions & shared) != (GUEST_SYSV_SHARED | GUEST_SHARED) ||
         (region.permissions & (GUEST_WRITE | GUEST_SHARED_NO_WRITE)) == (GUEST_WRITE | GUEST_SHARED_NO_WRITE))
         return FAIL(restore, -LINUX_EINVAL, "a System V shared mapping is damaged");
-    if (!restore->sysv_source) return FAIL(restore, -LINUX_ENOTSUP, "this worker cannot restore System V mappings");
+    region.permissions &= ~(unsigned)GUEST_SYSV_SHARED;
     MmSource source;
-    int error = restore->sysv_source(&region, &source, &region.offset);
+    int error = kernel_sysv_snapshot_legacy_source(restore->process->instance, &region, &source, &region.offset);
     if (error) return FAIL(restore, error, "the snapshot's System V attachment was not restored");
     if (memory->objects) error = kernel_object_get(memory->objects, &source.object, &region.object);
     if (!error) error = space->host->map(space, region.start.value, region.size,
@@ -1410,6 +1444,7 @@ static int restore_sysv_region(KernelSnapshotRestore *restore, RestoreState *sta
         kernel_objects_unlisted(memory, region.object);
         return FAIL(restore, error, "cannot restore the System V shared mapping");
     }
+    kernel_sysv_snapshot_legacy_attached(restore->process->instance, &region);
     error = grow((void **)&state->regions, &state->region_capacity, state->region_count, sizeof(GuestRegion));
     if (error) return FAIL(restore, error, "out of memory");
     state->regions[state->region_count++] = region;
@@ -1587,6 +1622,9 @@ static int restore_process_table(KernelSnapshotRestore *restore, RestoreState *s
     int error = kernel_snapshot_get_process_table(in, version, saved, &why);
     if (!error) {
         memcpy(table->records, saved, sizeof(*saved));
+        // The mappings restored so far hold their objects under the pid the worker had (none yet):
+        // they are the snapshot's process's.
+        kernel_objects_rename_holder(restore->memory->memory->objects, table->self, process->pid);
         table->self = process->pid;
         KernelPidRecord record;
         if (kernel_ptable_get(table, process->pid, &record) || record.kind != KERNEL_PID_PROCESS)
@@ -1657,7 +1695,7 @@ static int restore_camera(KernelSnapshotRestore *restore, RestoreState *state, u
 // bound anew (a host directory); or any file system where the restore remaps it
 // (KernelSnapshotRestore.remap).
 static int restore_mount(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
-    (void)state, (void)version;
+    (void)version;
     char prefix[64];
     snapshot_get_string(in, prefix, sizeof(prefix));
     (void)snapshot_get_u32(in); // its flags
@@ -1674,9 +1712,12 @@ static int restore_mount(KernelSnapshotRestore *restore, RestoreState *state, ui
         KernelFsSnapshot here = {0};
         if (!mount->ops->snapshot || mount->ops->snapshot(mount->fs, &here) || strcmp(here.kind, recorded.kind))
             return FAIL(restore, -LINUX_ENODEV, "%s is not a file system of kind %s here", prefix, recorded.kind);
-        if (!recorded.rebind && strcmp(here.identity, recorded.identity))
-            return FAIL(restore, -LINUX_ENODEV, "%s is another %s file system here (%s, the snapshot's is %s)", prefix,
-                        recorded.kind, here.identity, recorded.identity);
+        if (strcmp(here.identity, recorded.identity)) {
+            if (!recorded.rebind)
+                return FAIL(restore, -LINUX_ENODEV, "%s is another %s file system here (%s, the snapshot's is %s)",
+                            prefix, recorded.kind, here.identity, recorded.identity);
+            state->rebound[i] = true;
+        }
         return 0;
     }
     return FAIL(restore, -LINUX_ENODEV, "the snapshot needs a file system of kind %s at %s%s%s", recorded.kind, prefix,
@@ -1719,6 +1760,7 @@ static const KernelSnapshotFileKind *find_kind(const KernelSnapshotRestore *rest
         &closed_kind, &tmpfs_file_kind, &kernel_eventfd_snapshot_kind, &kernel_timerfd_snapshot_kind, &kernel_epoll_snapshot_kind,
         &kernel_signalfd_snapshot_kind, &kernel_generated_snapshot_kind, &kernel_camera_snapshot_kind,
         &kernel_uevent_snapshot_kind, &kernel_proc_fdinfo_snapshot_kind, &kernel_shared_pipe_snapshot_kind,
+        &kernel_pidfd_snapshot_kind,
     };
     for (size_t i = 0; i < sizeof(core_kinds) / sizeof(core_kinds[0]); ++i)
         if (core_kinds[i]->id == id) return core_kinds[i];
@@ -1731,24 +1773,37 @@ static const KernelSnapshotFileKind *find_kind(const KernelSnapshotRestore *rest
 // itself (restore_path_file); the kind says which version of it this build reads.
 static const KernelSnapshotFileKind path_kind = {KERNEL_SNAPSHOT_FILE_PATH, 0, NULL, NULL};
 
-// An explicit remap may rebind a file. Use the most specific mount containing
-// the path so a remapped root cannot bypass checks for a nested mount.
-static int file_remapped(const KernelSnapshotRestore *restore, const char *path) {
-    const KernelMount *best = NULL;
+// The index of the most specific mount that holds `path`, or -1: so that a remapped or rebound
+// root cannot bypass the checks for a nested mount.
+static int mount_of_path(const KernelSnapshotRestore *restore, const char *path) {
+    int best = -1;
     size_t longest = 0;
     for (unsigned i = 0; i < restore->files->fs->mount_count; ++i) {
         const KernelMount *mount = &restore->files->fs->mounts[i];
         size_t length = strlen(mount->prefix);
         if (length > longest && !strncmp(mount->prefix, path, length) &&
             (length == 1 || path[length] == '/' || !path[length])) {
-            best = mount;
+            best = (int)i;
             longest = length;
         }
     }
-    return best && remapped(restore->remap, best->prefix);
+    return best;
 }
 
-static int restore_path_file(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFileDescription **out) {
+// Whether a file at `path` is known by the device and inode numbers the snapshot recorded: not
+// where an explicit remap may rebind it (outside a session, whose processes must find one file),
+// nor in a file system other than the snapshot's (RestoreState.rebound), whose numbers are its
+// own: the same host directory seen by another host (Linux's st_dev and st_ino, Windows' volume
+// serial and file id) has other numbers for every file.
+static int file_identity_kept(const KernelSnapshotRestore *restore, const RestoreState *state, const char *path) {
+    int mount = mount_of_path(restore, path);
+    if (mount < 0) return 1;
+    if (state->rebound[mount]) return 0;
+    return restore->session || !remapped(restore->remap, restore->files->fs->mounts[mount].prefix);
+}
+
+static int restore_path_file(KernelSnapshotRestore *restore, const RestoreState *state, SnapshotReader *in,
+                             GuestFileDescription **out) {
     char path[KERNEL_PATH_MAX];
     snapshot_get_string(in, path, sizeof(path));
     uint64_t flags = snapshot_get_u64(in);
@@ -1763,7 +1818,7 @@ static int restore_path_file(KernelSnapshotRestore *restore, SnapshotReader *in,
     const GuestFdResource *file = guest_file_resource(*out);
     KernelStat identity;
     if (!file->ops->stat || file->ops->stat(file->metadata, &identity) || (identity.mode & STAT_TYPE) != type ||
-        ((restore->session || !file_remapped(restore, path)) && (identity.dev != device || identity.ino != inode))) {
+        (file_identity_kept(restore, state, path) && (identity.dev != device || identity.ino != inode))) {
         error = FAIL(restore, -LINUX_ESTALE, "the open file %s changed identity", path);
     } else if (offset >= 0 && file->ops->lseek) {
         int64_t at = file->ops->lseek(file->metadata, offset, LINUX_SEEK_SET);
@@ -1802,7 +1857,7 @@ static int restore_description(KernelSnapshotRestore *restore, RestoreState *sta
         }
     }
     if (kind == &path_kind) {
-        if ((error = restore_path_file(restore, in, &restored->file))) return error;
+        if ((error = restore_path_file(restore, state, in, &restored->file))) return error;
     } else {
         GuestFdResource resource;
         if ((error = kind->restore(restore, kind_version, in, &resource))) {
@@ -1858,18 +1913,63 @@ static int restore_descriptor(KernelSnapshotRestore *restore, RestoreState *stat
 }
 
 // The second pass over the files, once every descriptor is there; then the restore's own references go.
+static int restore_file_lock(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version,
+                             SnapshotReader *in) {
+    (void)version;
+    uint32_t index = snapshot_get_u32(in), count = snapshot_get_u32(in);
+    // Each lock takes 18 bytes of the record: a count it cannot hold is damage.
+    if (in->error || index >= state->file_count || !count || count > (in->size - in->position) / 18 ||
+        state->files[index].locks)
+        return FAIL(restore, -LINUX_EINVAL, "the snapshot's file locks are damaged");
+    KernelHeldLock *locks = calloc(count, sizeof(*locks));
+    if (!locks) return -LINUX_ENOMEM;
+    for (uint32_t i = 0; i < count; ++i) {
+        locks[i].kind = snapshot_get_u8(in);
+        locks[i].write = snapshot_get_u8(in) != 0;
+        locks[i].start = (int64_t)snapshot_get_u64(in);
+        locks[i].end = (int64_t)snapshot_get_u64(in);
+    }
+    if (in->error) {
+        free(locks);
+        return FAIL(restore, -LINUX_EINVAL, "the snapshot's file locks are damaged");
+    }
+    state->files[index].locks = locks;
+    state->files[index].lock_count = count;
+    return 0;
+}
+
+// The locks a description held, taken again without waiting: one another process holds now
+// (the process the snapshot was taken of, still running) fails the restore.
+static int retake_file_locks(KernelSnapshotRestore *restore, const RestoredFile *restored, int fd) {
+    for (size_t i = 0; i < restored->lock_count; ++i) {
+        const KernelHeldLock *lock = &restored->locks[i];
+        int error = kernel_files_lock_retake(restore->files, restore->process, restored->file, lock);
+        if (error) {
+            static const char *const kinds[] = {"POSIX", "OFD", "flock"};
+            return FAIL(restore, error,
+                        error == -LINUX_EAGAIN ? "descriptor %d's %s lock is held by another process now"
+                                               : "cannot take descriptor %d's %s lock again",
+                        fd, kinds[lock->kind < 3 ? lock->kind : 0]);
+        }
+    }
+    return 0;
+}
+
 static int finish_files(KernelSnapshotRestore *restore, RestoreState *state) {
     GuestFdTable *table = restore->files->table;
     int error = 0;
     for (size_t i = 0; i < state->file_count; ++i) {
         RestoredFile *restored = &state->files[i];
-        if (!error && restored->kind && restored->kind->link) {
+        if (!error && ((restored->kind && restored->kind->link) || restored->lock_count)) {
             int fd = 0;
             while (fd < GUEST_FD_LIMIT && guest_fd_file(table, fd) != restored->file) ++fd;
-            if (fd < GUEST_FD_LIMIT && (error = restored->kind->link(restore, restored->version, &restored->record, fd)) &&
+            if (restored->kind && restored->kind->link && fd < GUEST_FD_LIMIT &&
+                (error = restored->kind->link(restore, restored->version, &restored->record, fd)) &&
                 !restore->message[0])
                 FAIL(restore, error, "cannot finish restoring descriptor %d", fd);
+            if (!error) error = retake_file_locks(restore, restored, fd);
         }
+        free(restored->locks);
         guest_file_release(restored->file);
     }
     state->file_count = 0;
@@ -1920,11 +2020,14 @@ static int restore_thread(KernelSnapshotRestore *restore, RestoreState *state, u
 // Raise a section's version when its fields change other than by growing at the end, and keep
 // its reader reading every older version (refactor/11-snapshot.md, "兼容").
 
+// 1: the instance's records, the segments' bytes in the tmpfs section (core/ipc/sysvipc.h). 0, a
+// macOS worker's before them: its records, the segments' bytes, and its attaches, which its
+// REGION_SYSV_SHM regions map (kernel_sysv_snapshot_restore_legacy).
 static int restore_sysv(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
     (void)state;
-    (void)version;
-    if (!restore->restore_sysv) return FAIL(restore, -LINUX_ENOTSUP, "this worker cannot restore System V IPC");
-    int error = restore->restore_sysv(in, restore->memory);
+    Instance *instance = restore->process->instance;
+    int error = version ? kernel_sysv_snapshot_restore(instance, in)
+                        : kernel_sysv_snapshot_restore_legacy(instance, restore->memory->memory, in);
     return error ? FAIL(restore, error, "cannot restore the System V IPC namespace") : 0;
 }
 
@@ -1952,7 +2055,8 @@ static const struct {
     {SNAPSHOT_TMPFS, 0, "tmpfs", restore_tmpfs},
     {SNAPSHOT_TMPFS_REFERENCE, 0, "session tmpfs reference", restore_tmpfs_reference},
     {SNAPSHOT_CAMERA, 1, "camera slot", restore_camera},
-    {SNAPSHOT_SYSV_IPC, 0, "System V IPC namespace", restore_sysv},
+    {SNAPSHOT_SYSV_IPC, 1, "System V IPC namespace", restore_sysv},
+    {SNAPSHOT_FILE_LOCK, 0, "file locks", restore_file_lock},
 };
 
 static int section_index(uint32_t type) {
@@ -2000,6 +2104,8 @@ int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, si
     if (!error && more < 0) error = FAIL(restore, more, "the snapshot is truncated");
     int files_error = finish_files(restore, &state);
     if (!error) error = files_error;
+    // Its memory is back: its System V attaches count again (core/ipc/sysvipc.h).
+    if (!error) kernel_sysv_snapshot_attached(restore->process->instance, restore->memory->memory);
     // A later session member may still need an unnamed node that the leader did not open or map.
     if (!restore->session || error)
         for (size_t i = 0; i < state.tmpfs_count; ++i) kernel_tmpfs_snapshot_finish(state.tmpfs[i]);

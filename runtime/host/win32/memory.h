@@ -29,7 +29,7 @@
 // - munmap of part of a view takes the guest's pages out of it: they lose all access, and the
 //   granules left without guest pages are given back, which splits the view (on placeholders,
 //   VirtualAlloc2 and MapViewOfFile3, the address space stays reserved meanwhile; without them,
-//   or with ELFRUN_WINDOWS_PLACEHOLDERS=0, the pieces are mapped into free address space again).
+//   or with --debug no-placeholders, the pieces are mapped into free address space again).
 // - mprotect gives what the section allows (PROT_WRITE needs a file opened for writing: EACCES);
 //   mremap cannot grow or move a shared mapping (ENOMEM; it shrinks); MADV_DONTNEED keeps the
 //   shared contents; msync with MS_SYNC flushes the view and the file (FlushViewOfFile,
@@ -40,11 +40,34 @@
 
 #include "../../core/guest.h"
 #include "core/mm/mm.h"
+#include "core/util/debug_options.h"
 
 typedef struct WindowsAllocation WindowsAllocation;
 
-// The guest's address space as core/mm/mm.h's memory system calls see it, with the arena as its
-// window, for what maps memory at addresses it chooses itself (a snapshot's restore).
+// The placeholder calls (Windows 10 1803 and later, and wine): VirtualAlloc2, MapViewOfFile3 and
+// UnmapViewOfFile2, which map views into address space reserved beforehand and give it back
+// reserved, so that nothing else takes it meanwhile. NULL where the host has none, or with
+// --debug no-placeholders.
+typedef void *(__stdcall *WindowsVirtualAlloc2)(void *process, void *address, size_t size, unsigned long type,
+                                                unsigned long protection, void *parameters, unsigned long count);
+typedef void *(__stdcall *WindowsMapViewOfFile3)(void *section, void *process, void *address, unsigned long long offset,
+                                                 size_t size, unsigned long type, unsigned long protection,
+                                                 void *parameters, unsigned long count);
+typedef int(__stdcall *WindowsUnmapViewOfFile2)(void *process, void *address, unsigned long flags);
+typedef struct {
+    WindowsVirtualAlloc2 reserve;
+    WindowsMapViewOfFile3 map;
+    WindowsUnmapViewOfFile2 unmap;
+} WindowsPlaceholders;
+const WindowsPlaceholders *windows_placeholders(void);
+
+// The debugging switches this file reads (core/util/debug_options.h).
+extern const DebugOptionInfo windows_memory_debug_options[];
+
+// The guest's address space as core/mm/mm.h's memory system calls see it: the window is all a
+// Windows process may allocate, the guest's alone in the arena and shared with the worker below
+// and above it (MmSpace.shared_high, shared_low). For what maps memory at addresses it chooses
+// itself (a snapshot's restore).
 MmSpace windows_memory_space(GuestMemory *memory, WindowsAllocation **allocations);
 // Marks in `map`, one byte per 4 KiB page, the pages of [start, start + size) that were never
 // touched: not committed, so they read as zero (KernelSnapshotSave.untouched). 0 or a negative

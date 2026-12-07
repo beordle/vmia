@@ -152,6 +152,12 @@ typedef struct X86ThreadState {
     // address of the guest's stack pointer, whose guest address GuestContext has
     // (engine/shadow/x86_64.c, x86_shadow_save_context).
     const GuestWindow *window;
+    // The engine's own too: the part of a shared bank the thread translates code every process of the
+    // instance may run into (engine/shadow/x86_64.h, X86SharedBanks), beside `space`.
+    X86CodeSpace shared_space;
+    // The block identity whose next translation is the process's own, not shared: one that ends
+    // where its shared region does (the engine's own too).
+    uint64_t private_rip;
 } X86ThreadState;
 
 // The guest's stack pointer, a guest address (in a window, saved_rsp is the host's), which whatever
@@ -203,6 +209,11 @@ typedef struct {
     // x86_64_shadow_learn_trampoline, or a stub that jumps to it (shadow_emit.c,
     // emit_inline_compare). Only immutable blocks have such sites.
     uintptr_t learn_tramp;
+    // Where a direct exit's and a trap exit's stubs call (emit_handover_stub):
+    // x86_64_shadow_exit_trampoline and x86_64_shadow_trap_exit_trampoline, through stubs that
+    // jump to them, within reach of a `call rel32` from the block.
+    uintptr_t exit_tramp;
+    uintptr_t trap_exit_tramp;
     // The address of 8 bytes holding the lookup table's address (shadow_abi.h), for the inline
     // probe of indirect branches. Like the trampolines, it lies in the block's bank.
     uintptr_t table_slot;
@@ -418,6 +429,10 @@ extern void x86_64_shadow_syscall_trampoline(void);
 extern void x86_64_shadow_syscall_window_trampoline(void); // a guest window's (not on macOS)
 extern void x86_64_shadow_trap_trampoline(void);
 extern void x86_64_shadow_learn_trampoline(void);
+extern void x86_64_shadow_exit_trampoline(void);
+extern void x86_64_shadow_trap_exit_trampoline(void);
+extern void x86_64_shadow_exit_window_trampoline(void);      // a guest window's (not on macOS)
+extern void x86_64_shadow_trap_exit_window_trampoline(void); // a guest window's (not on macOS)
 // Where a thread that the engine stopped in translated code continues (x86_shadow_steer): rbx is
 // its X86ThreadState, rsp its dispatch stack, and the state holds its general registers, RFLAGS and
 // guest RIP; the vector registers are still live. It calls x86_64_shadow_safe_point.

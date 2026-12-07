@@ -581,8 +581,17 @@ static void file_unview(const unsigned char *view, size_t size) {
     host_file_ops.unview(view, size);
 }
 
+// A guest file's bytes are its host file's, for the loader to map them (KernelFileOps.backing).
+static int file_backing(void *object, int64_t *host_file, uint64_t *offset, uint64_t *size) {
+    DarwinFile *file = object;
+    if (file->kind != GUEST_FILE_NATIVE || path_only(file)) return -LINUX_ENODEV;
+    return host_file_ops.backing(inner(file), host_file, offset, size);
+}
+
 const KernelFileOps darwin_file_ops = {
     .scope = KSCOPE_DESCRIPTION,
+    // The stat is the host file's (a serial line's, the one exception, is no regular file).
+    .host_identity = 1,
     .read = file_read,
     .write = file_write,
     .pread = file_pread,
@@ -606,6 +615,7 @@ const KernelFileOps darwin_file_ops = {
     .snapshot = file_snapshot,
     .view = file_view,
     .unview = file_unview,
+    .backing = file_backing,
     .close = file_close,
 };
 
@@ -840,7 +850,7 @@ static int lower_path(const char *path, char *out, size_t cap) {
 }
 
 static int devices_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
-                        KernelOpened *out) {
+                        const KernelNewOwner *owner, KernelOpened *out) {
     (void)dir;
     const KernelMount *root = opaque;
     *out = (KernelOpened){0};
@@ -859,7 +869,7 @@ static int devices_open(void *opaque, KernelFsNode dir, const char *path, uint64
     char lower[KERNEL_PATH_MAX];
     int error = lower_path(path, lower, sizeof(lower));
     if (error || !root || !root->ops->open) return error ? error : -LINUX_ENOENT;
-    return root->ops->open(root->fs, root->root, lower, kflags, mode, out);
+    return root->ops->open(root->fs, root->root, lower, kflags, mode, owner, out);
 }
 
 static int devices_stat(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {

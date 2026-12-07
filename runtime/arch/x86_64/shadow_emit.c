@@ -678,7 +678,7 @@ static void emit_indirect_exit_const(X86Emit *e, uint64_t target_rip) {
     emit_indirect_jump(e, 0, X86_SITE_EXIT);
 }
 
-// Hands rax and rdx to the engine's trampoline (emit_direct_exit_stub, emit_trap_exit): rdx = the
+// Hands rax and rdx to the engine's trampoline (emit_learn_stub, emit_hit_stub): rdx = the
 // thread state, scratch0/1 = guest rax/rdx. Guest rdx waits below the red zone meanwhile, above
 // RSP where the host builds exception frames there (as in emit_indirect_jump).
 static void emit_exit_handover(X86Emit *e) {
@@ -697,6 +697,22 @@ static void emit_exit_handover(X86Emit *e) {
     emit_load_rsp(e, 0, lowering - 136);
     emit_store_mem_disp8(e, 2, X86_SCRATCH1, 0);
     emit_move_rsp(e, lowering);
+}
+
+// The code of a way out to the engine that hands the guest's registers over, the same for every
+// one (refactor/perf-jsc.md, "出口桩"): RSP past the guest's red zone (`lea`, which leaves RFLAGS
+// alone), then a `call` to `tramp`, a stub of the bank that jumps to the trampoline, whose return
+// address is where the way's data follows (what the caller emits next). The trampoline reads the
+// data and goes on from the guest's RSP, never returning: the stub is 10 bytes and its data, where
+// each way out took about 60 bytes of code of its own. Returns where the data starts.
+static size_t emit_handover_stub(X86Emit *e, uintptr_t tramp) {
+    static const unsigned char lower[] = {0x48, 0x8d, 0x64, 0x24, 0x80}; // lea rsp, [rsp - 128]
+    ebytes(e, lower, sizeof lower);
+    int64_t rel = (int64_t)tramp - (int64_t)(e->shadow_base + e->len + 5);
+    if (rel < INT32_MIN || rel > INT32_MAX) e->overflow = 1; // cannot happen: the stub is in the bank
+    eb(e, 0xe8u);
+    eu32(e, (uint32_t)(int32_t)rel);
+    return e->len;
 }
 
 // At a block entry the guest's registers are complete. Poll without changing RFLAGS or writing
@@ -843,23 +859,19 @@ static void emit_direct_exit_stub(X86Emit *e, DirectExit ex) {
         emit_indirect_exit_const(e, ex.target_rip);
         return;
     }
-    uintptr_t patch_site = e->shadow_base + ex.rel_pos;
-    emit_exit_handover(e);
-    emit_movabs(e, 0, patch_site);
-    emit_store_mem_disp8(e, 2, X86_SCRATCH3, 0);
-    emit_movabs(e, 0, ex.target_rip);
-    emit_jmp_abs_via_disp_tramp(e, e->direct_tramp);
+    // The data: the target, then the distance of the exit's rel32 from the data.
+    size_t data = emit_handover_stub(e, e->exit_tramp);
+    eu64(e, ex.target_rip);
+    eu32(e, (uint32_t)(int32_t)((int64_t)ex.rel_pos - (int64_t)data));
 }
 
 // Leaves the block for x86_64_shadow_handle_trap at a policed instruction, with every guest
 // register intact: the same hand-over as a direct exit, with the trap's info in place of the
 // patch site.
 static void emit_trap_exit(X86Emit *e, uint64_t guest_rip, uint64_t info) {
-    emit_exit_handover(e);
-    emit_movabs(e, 0, info);
-    emit_store_mem_disp8(e, 2, X86_SCRATCH3, 0);
-    emit_movabs(e, 0, guest_rip);
-    emit_jmp_abs_via_disp_tramp(e, e->trap_tramp);
+    emit_handover_stub(e, e->trap_exit_tramp);
+    eu64(e, guest_rip);
+    eu64(e, info);
 }
 
 
@@ -1563,7 +1575,7 @@ static int emit_compat(X86Emit *e, const unsigned char *raw, const X86Decoded *d
                        uint64_t next, DirectExit *exits, size_t *exit_count, uint64_t *return_rip) {
     switch (kind) {
     case X86_COMPAT_PUSH_REG:
-        emit_esp32(e, 0x89u, d->opcode & 7u, -4); // PUSH ESP pushes its value before the push
+        emit_esp32(e, 0x89u, d->map == 0 && d->opcode == 0xffu ? d->modrm & 7u : d->opcode & 7u, -4); // PUSH ESP pushes its value before the push
         emit_move_esp(e, -4);
         return 0;
     case X86_COMPAT_PUSH_IMM: {
@@ -1581,7 +1593,7 @@ static int emit_compat(X86Emit *e, const unsigned char *raw, const X86Decoded *d
         emit_move_esp(e, -4);
         return 0;
     case X86_COMPAT_POP_REG: {
-        unsigned reg = d->opcode & 7u;
+        unsigned reg = d->map == 0 && d->opcode == 0x8fu ? d->modrm & 7u : d->opcode & 7u;
         emit_esp32(e, 0x8bu, reg, 0);
         if (reg != 4) emit_move_esp(e, 4); // POP ESP: ESP is the value popped
         return 0;
@@ -1834,6 +1846,8 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .syscall_tramp = req->syscall_tramp,
         .trap_tramp = req->trap_tramp,
         .learn_tramp = req->learn_tramp,
+        .exit_tramp = req->exit_tramp,
+        .trap_exit_tramp = req->trap_exit_tramp,
         .table_slot = req->table_slot,
         .shared_cells_slot = req->shared_cells_slot,
         .cell_top = req->cell_top,

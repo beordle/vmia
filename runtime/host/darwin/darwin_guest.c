@@ -1,4 +1,5 @@
 #include "core/net/egress.h"
+#include "host/posix/kernel_thread.h"
 // The macOS worker's guest process (darwin_guest.h): its signals, threads, memory and processes.
 //
 // Its files are on the mount table (core/fd/files.h), and core/ answers their system calls
@@ -9,6 +10,7 @@
 #include "darwin_guest.h"
 #include "checkpoint_memory.h"
 #include "darwin_file.h"
+#include "../posix/usage.h"
 #include "guest_futex.h"
 #include "guest_services.h"
 #include "instance_jobs.h"
@@ -30,7 +32,6 @@
 #include "core/task/seccomp.h"
 #include "core/task/vfork.h"
 #include "core/net/socket.h"
-#include "core/ipc/sysvipc.h"
 #include "../../core/fs/builtin.h"
 
 #include <errno.h>
@@ -105,7 +106,6 @@ static int configure_egress(Instance *instance) {
     char *setting = getenv("ELFRUN_EGRESS");
     char *proxy = getenv("VMIA_PROXY");
     char *rules = getenv("ELFRUN_DNS");
-    if (!setting && !proxy && !rules) return 0;
     if (setting && proxy) {
         fputs("elfrun: set either ELFRUN_EGRESS or VMIA_PROXY\n", stderr);
         return -1;
@@ -125,6 +125,9 @@ static int configure_egress(Instance *instance) {
     if (!error) error = kernel_egress_set_dns(&darwin_egress, rules, &line);
     unsetenv("ELFRUN_DNS");
     if (!error) error = kernel_egress_attach(&darwin_egress, instance->dns_map);
+    // The supervisor read the same setting and makes every proxied connection (Instance.dial):
+    // the proxy's credentials are its alone.
+    if (!error && instance->dial) kernel_egress_forget_credentials(&darwin_egress);
     if (error) {
         if (line) fprintf(stderr, "elfrun: DNS rule %u: %s\n", line, error);
         else fprintf(stderr, "elfrun: egress: %s\n", error);
@@ -256,7 +259,7 @@ void darwin_guest_thread_detach(DarwinGuestThread *thread) {
         }
     pthread_mutex_unlock(&threads_lock);
     kernel_task_unlink(&thread->task);
-    kernel_seccomp_clear(&thread->task);
+    kernel_task_release(&thread->task);
     kernel_ptable_remove_thread(kernel_process_table(&process), thread->tid);
     if (current_thread == thread) current_thread = NULL;
 }
@@ -386,7 +389,7 @@ static void default_action(int signal) {
 static void interrupt_task(KernelTask *target) { darwin_guest_kick((DarwinGuestThread *)target); }
 
 static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
-                                       .interrupt = interrupt_task};
+                                       .interrupt = interrupt_task, .start = posix_kernel_thread_start};
 static const HostProc host_proc = {.route_signal = route_signal, .default_action = default_action};
 static const Host host_system = {.thread = &host_thread, .proc = &host_proc};
 
@@ -479,7 +482,6 @@ static int64_t job_call(JobRequest request, int argument, int *output) {
 void darwin_guest_on_exec(const KernelExec *program) {
     kernel_process_exec(kernel_current, program);
     guest_fd_close_on_exec(&task.files);
-    kernel_sysvipc_on_exec();
     kernel_signal_on_exec(kernel_current);
     process.vdso_sigreturn = 0; // the new program's vDSO sets it
 }
@@ -517,7 +519,7 @@ static int local_socket_path(enum GuestLocalOperation op, int socket, const char
                                                 &resolved))) {
             error = rootfs_host_error(error);
         } else {
-            const ProxyFs *fs = resolved.mount->ops == &proxy_fs_ops ? resolved.mount->fs : NULL;
+            const ProxyFs *fs = kernel_hostfs_lower_of(resolved.mount->ops, resolved.mount->fs, &proxy_fs_hostfs);
             if (!fs) error = ENOENT; // only the launcher's directories hold sockets
             else {
                 request.nodes[0] = (RootfsNode){(int)(intptr_t)resolved.node.handle, fs->mount};
@@ -648,7 +650,7 @@ void darwin_guest_show_program(const KernelProgram *program) {
 static int mount_file_systems(void) {
     KernelFiles *files = &task.kernel_files;
     if (kernel_files_init(files, &task.files, process.machine, &darwin_io_hooks)) return -1;
-    if (proxy_fs_mount(task.mounts, task.broker, files)) return -1;
+    if (proxy_fs_mount(task.mounts, task.broker, files, process.instance, &darwin_io_hooks)) return -1;
     unsigned builtins = KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE;
     KernelPath udev;
     if (!kernel_path_resolve(files, KERNEL_AT_FDCWD, "/run/udev", 0, &udev)) {
@@ -806,8 +808,6 @@ static int64_t checkpoint_mapping_handle(const GuestFdResource *file, KernelObje
     return fd;
 }
 
-static int restore_sysv_checkpoint(SnapshotReader *in, const MmSpace *space);
-
 void darwin_guest_checkpoint_save(KernelSnapshotSave *save) {
     save->process = &process;
     save->files = &task.kernel_files;
@@ -815,8 +815,6 @@ void darwin_guest_checkpoint_save(KernelSnapshotSave *save) {
     save->brk_start = task.image_base + task.image_size;
     save->brk = task.brk;
     save->mapped_file = checkpoint_mapped_file;
-    save->save_sysv = kernel_sysvipc_snapshot_save;
-    save->sysv_source = kernel_sysvipc_snapshot_source;
 }
 
 void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore) {
@@ -826,8 +824,6 @@ void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore) {
     restore->block = &darwin_io_hooks;
     restore->host_kinds = darwin_snapshot_files(&restore->host_kind_count);
     restore->mapped_file_handle = checkpoint_mapping_handle;
-    restore->restore_sysv = restore_sysv_checkpoint;
-    restore->sysv_source = kernel_sysvipc_snapshot_source;
     restore->epolls = host_events_registry();
     restore->required_pid = process.pid;
     restore->process_host = getpid();
@@ -1012,18 +1008,6 @@ static pid_t fork_host_child(sigset_t *mask) {
     }
     errno = error;
     return pid;
-}
-
-static int copy_guest_rusage(uint64_t address, const struct rusage *ru) {
-    int64_t usage[18] = {
-        ru->ru_utime.tv_sec, ru->ru_utime.tv_usec,
-        ru->ru_stime.tv_sec, ru->ru_stime.tv_usec,
-        ru->ru_maxrss / 1024, ru->ru_ixrss, ru->ru_idrss, ru->ru_isrss,
-        ru->ru_minflt, ru->ru_majflt, ru->ru_nswap,
-        ru->ru_inblock, ru->ru_oublock, ru->ru_msgsnd, ru->ru_msgrcv,
-        ru->ru_nsignals, ru->ru_nvcsw, ru->ru_nivcsw,
-    };
-    return guest_copy_out(task.memory, address, usage, sizeof(usage)) ? -LINUX_EFAULT : 0;
 }
 
 static uint64_t usage_ns(struct timeval time) {
@@ -1559,7 +1543,6 @@ static int64_t fork_guest(KernelTask *caller, const uint64_t args[6]) {
         kernel_files_after_fork(&task.kernel_files, 1);
         darwin_futex_reset_after_fork();
         signals_after_fork(pid, 0, flags);
-        kernel_sysvipc_after_fork();
         pthread_sigmask(SIG_SETMASK, &previous, NULL);
         return 0;
     }
@@ -1630,7 +1613,6 @@ static void become_inline_exec_worker(KernelTask *caller, int32_t guest) {
     kernel_files_after_fork(&task.kernel_files, 1);
     darwin_futex_reset_after_fork();
     signals_after_fork(guest, 1, 0);
-    kernel_sysvipc_after_fork();
     task.engine->forked();
 }
 
@@ -1718,116 +1700,6 @@ void darwin_guest_on_exit(int status) {
     darwin_instance_shared_exited(&shared_instance, getpid(), (status & 255) << 8);
 }
 
-// The backing file of the System V objects, shared by the instance's processes: made with its
-// owner's mode, not the guest's umask, below the guest's /tmp.
-static int sysv_open_backing(size_t total_size) {
-    KernelPath path;
-    int error = kernel_path_resolve(&task.kernel_files, KERNEL_AT_FDCWD, "/tmp/.vmia-sysvipc", KERNEL_PATH_FOLLOW,
-                                    &path);
-    if (error) return error;
-    KernelOpened opened = {0};
-    const KernelMount *mount = path.mount;
-    error = mount->ops->open ? mount->ops->open(mount->fs, path.node, path.rest, KOPEN_RDWR | KOPEN_CREAT, 0600, &opened)
-                             : -LINUX_EROFS;
-    if (!error) kernel_path_changed(&path);
-    kernel_path_release(&path);
-    if (error) return error;
-    int host = darwin_file_mappable(kernel_opened_resource(&opened));
-    int fd = host < 0 ? -1 : fcntl(host, F_DUPFD_CLOEXEC, 0);
-    error = host < 0 ? -LINUX_EIO : fd < 0 ? -darwin_linux_errno(errno) : 0;
-    kernel_opened_release(&opened);
-    if (error) return error;
-    struct stat st;
-    if (fstat(fd, &st) == 0 && (size_t)st.st_size < total_size) {
-        if (ftruncate(fd, (off_t)total_size) < 0) {
-            int e = errno;
-            close(fd);
-            return -darwin_linux_errno(e);
-        }
-    }
-    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
-    return fd;
-}
-
-static void sysv_unlock(void) {
-    exec_host_block(task.memory);
-    pthread_mutex_unlock(task.lock);
-}
-
-static void sysv_lock(void) {
-    pthread_mutex_lock(task.lock);
-    exec_host_unblock(task.memory);
-}
-
-static int sysv_map_add(uint64_t addr, uint64_t size, unsigned perms) {
-    if (task.memory->region_count >= SIZE_MAX / sizeof(GuestRegion) - 1) return -LINUX_ENOMEM;
-    GuestRegion *regions = realloc(task.memory->regions, (task.memory->region_count + 1) * sizeof(*regions));
-    if (!regions) return -LINUX_ENOMEM;
-    task.memory->regions = regions;
-    regions[task.memory->region_count++] = (GuestRegion){.start = {addr}, .size = size, .permissions = perms};
-    return 0;
-}
-
-static int sysv_map_remove(uint64_t addr, uint64_t size) {
-    exec_invalidate(task.memory, addr, size);
-    size_t count = task.memory->region_count;
-    size_t out = 0;
-    uint64_t end = addr + size;
-    for (size_t i = 0; i < count; ++i) {
-        GuestRegion r = task.memory->regions[i];
-        if (r.start.value == addr && r.start.value + r.size == end) continue;
-        task.memory->regions[out++] = r;
-    }
-    task.memory->region_count = out;
-    return 0;
-}
-
-static int64_t map_sysv_checkpoint(size_t size, unsigned perms, int fd, uint64_t offset) {
-    struct stat status;
-    if (fstat(fd, &status)) return -darwin_linux_errno(errno);
-    KernelObjectKey key = {.kind = KERNEL_OBJECT_HOST_FILE, .key = {status.st_dev, status.st_ino}};
-    KernelObjectId object = {0};
-    int error = task.memory->objects ? kernel_object_get(task.memory->objects, &key, &object) : 0;
-    if (error) return error;
-    int protection = PROT_READ | ((perms & GUEST_WRITE) ? PROT_WRITE : 0);
-    void *mapped = darwin_guest_map(NULL, size, protection, MAP_SHARED, fd, (off_t)offset);
-    if (mapped == MAP_FAILED) {
-        error = -darwin_linux_errno(errno);
-    } else {
-        error = mm_record_map_object(task.memory, (uintptr_t)mapped, size, perms, object, offset);
-        if (error) darwin_guest_unmap(mapped, size);
-    }
-    if (error) {
-        kernel_objects_unlisted(task.memory, object);
-        return error;
-    }
-    return (int64_t)(uintptr_t)mapped;
-}
-
-static int unmap_sysv_checkpoint(uint64_t address, uint64_t size) {
-    MmSpace space = darwin_checkpoint_memory_space(task.memory);
-    return mm_unmap(&space, address, size);
-}
-
-static KernelSysvIpcHost sysv_host(void) {
-    bool checkpoint = darwin_checkpoint_memory_active();
-    return (KernelSysvIpcHost){
-        .memory = task.memory,
-        .open_backing = sysv_open_backing,
-        .unlock = sysv_unlock,
-        .lock = sysv_lock,
-        .map_add = sysv_map_add,
-        .map_remove = sysv_map_remove,
-        .map_shared = checkpoint ? map_sysv_checkpoint : NULL,
-        .unmap_shared = checkpoint ? unmap_sysv_checkpoint : NULL,
-    };
-}
-
-static int restore_sysv_checkpoint(SnapshotReader *in, const MmSpace *space) {
-    KernelSysvIpcHost host = sysv_host();
-    return kernel_sysvipc_snapshot_restore(&host, in, space->low, space->high);
-}
-
 static int64_t guest_msync(uint64_t start, uint64_t length, uint64_t flags) {
     // Linux: MS_ASYNC=1, MS_INVALIDATE=2, MS_SYNC=4
     if ((flags & ~UINT64_C(7)) || (flags & 5u) == 5u) return -LINUX_EINVAL;
@@ -1875,12 +1747,11 @@ static int64_t guest_clock_nanosleep(uint64_t clk, uint64_t flags, uint64_t requ
     return !status ? 0 : -darwin_linux_errno(syserr);
 }
 
-static int64_t guest_getrusage(int32_t who, uint64_t addr) {
-    int dwho;
-    if (who == 0) dwho = RUSAGE_SELF;
-    else if (who == -1) dwho = RUSAGE_CHILDREN;
-    else if (who == 1) dwho = RUSAGE_SELF; // RUSAGE_THREAD approximated by RUSAGE_SELF on Darwin
-    else return -LINUX_EINVAL;
+// KernelHostUsage: the host's own; a thread's is the process's (Darwin keeps none per thread here);
+// the children's, in an instance, what core counted of them as well as the host's.
+static int guest_usage(KernelTask *caller, int who, KernelRusage *out) {
+    (void)caller;
+    int dwho = who == KERNEL_RUSAGE_CHILDREN ? RUSAGE_CHILDREN : RUSAGE_SELF;
     struct rusage ru;
     memset(&ru, 0, sizeof(ru));
     if (getrusage(dwho, &ru) < 0) return -darwin_linux_errno(errno);
@@ -1892,7 +1763,8 @@ static int64_t guest_getrusage(int32_t who, uint64_t addr) {
             ru.ru_stime = usage_time(self.children_system_ns);
         }
     }
-    return copy_guest_rusage(addr, &ru);
+    host_rusage_to_kernel(&ru, out);
+    return 0;
 }
 
 // futex, its waiters known by tid, so that a signal for one interrupts its wait (darwin_guest_kick).
@@ -1931,7 +1803,6 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     case GUEST_NANOSLEEP: return guest_nanosleep(args[0], args[1]);
     case GUEST_CLOCK_NANOSLEEP: return guest_clock_nanosleep(args[0], args[1], args[2], args[3]);
     case GUEST_MSYNC: return guest_msync(args[0], args[1], args[2]);
-    case GUEST_GETRUSAGE: return guest_getrusage((int32_t)args[0], args[1]);
     case GUEST_FUTEX: return futex_guest(kernel_task, args);
     case GUEST_YIELD:
         exec_host_block(task.memory);
@@ -1972,36 +1843,6 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
         return fork_guest(kernel_task, args);
     }
     case GUEST_EXECVE: return exec_guest(kernel_task, args);
-    case GUEST_ITIMER: {
-        int is_set = (int)args[0];
-        int which = (int)(int32_t)args[1];
-        if (which < 0 || which > 2) return -LINUX_EINVAL;
-        int dwhich = which == 0 ? ITIMER_REAL : (which == 1 ? ITIMER_VIRTUAL : ITIMER_PROF);
-        struct itimerval cur = {0}, next = {0};
-        if (is_set) {
-            int64_t in[4] = {0};
-            if (args[2] && copy_guest_value(args[2], in, sizeof(in), 0)) return -LINUX_EFAULT;
-            if (in[0] < 0 || in[1] < 0 || in[1] >= 1000000 || in[2] < 0 || in[3] < 0 || in[3] >= 1000000)
-                return -LINUX_EINVAL;
-            next.it_interval.tv_sec = (time_t)in[0];
-            next.it_interval.tv_usec = (suseconds_t)in[1];
-            next.it_value.tv_sec = (time_t)in[2];
-            next.it_value.tv_usec = (suseconds_t)in[3];
-            if (setitimer(dwhich, &next, args[3] ? &cur : NULL) < 0)
-                return -darwin_linux_errno(errno);
-            if (args[3]) {
-                int64_t out[4] = {cur.it_interval.tv_sec, cur.it_interval.tv_usec,
-                                  cur.it_value.tv_sec, cur.it_value.tv_usec};
-                if (copy_guest_value(args[3], out, sizeof(out), 1)) return -LINUX_EFAULT;
-            }
-            return 0;
-        } else {
-            if (getitimer(dwhich, &cur) < 0) return -darwin_linux_errno(errno);
-            int64_t out[4] = {cur.it_interval.tv_sec, cur.it_interval.tv_usec,
-                              cur.it_value.tv_sec, cur.it_value.tv_usec};
-            return copy_guest_value(args[2], out, sizeof(out), 1);
-        }
-    }
     case GUEST_RLIMIT: {
         int32_t pid = (int32_t)args[0];
         uint32_t res = (uint32_t)args[1];
@@ -2026,10 +1867,6 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
         }
         return 0;
     }
-    case GUEST_SYSV_IPC: {
-        KernelSysvIpcHost shost = sysv_host();
-        return kernel_sysvipc_op(&shost, args[0], args + 1);
-    }
     default: return -38;
     }
 }
@@ -2047,8 +1884,20 @@ int64_t darwin_inline_child_operation(KernelTask *caller, GuestOperation op, con
     }
 }
 
+// GuestHost.map_file: shmat's mapping of a System V segment's file, a tmpfs file of the instance
+// (core/ipc/sysvipc.h), which is mapped as a memfd is.
+static int64_t map_file(KernelTask *caller, const GuestFdResource *file, const uint64_t args[6]) {
+    (void)caller;
+    if (!kernel_tmpfs_is_memfd(file)) return -LINUX_ENODEV;
+    if (!darwin_checkpoint_memory_active()) return kernel_tmpfs_memfd_map(file, args, map_guest_backing, &task.files);
+    MmSpace space = darwin_checkpoint_memory_space(task.memory);
+    return kernel_tmpfs_memfd_map(file, args, checkpoint_map, &space);
+}
+
 GuestHost darwin_guest_host = {
+    .usage = guest_usage,
     .files = &task.files, .kernel_files = &task.kernel_files, .operation = operation, .events = &host_events,
+    .map_file = map_file,
 };
 
 const GuestSockets *darwin_guest_sockets(void) { return &sockets; }
