@@ -1073,8 +1073,9 @@ static void emit_scratch_restore(X86Emit *e, const Scratch *s, int32_t rsp_moved
 // tmp2 is back (emit_scratch_restore2) or was never taken: only tmp is set aside.
 static void emit_scratch_fixup(X86Emit *e, const Scratch *s, int with_tmp2) {
     X86FaultFixup *f = emit_fixup(e, s->lowered);
-    fixup_restore(f, s->tmp, s->in_state, s->in_state ? 0 : -s->below);
-    if (with_tmp2) fixup_restore(f, (unsigned)s->tmp2, s->in_state, s->in_state ? 1 : 8 - s->below);
+    fixup_restore(f, s->tmp, s->in_state ? X86_RESTORE_STAGE : X86_RESTORE_STACK, s->in_state ? 0 : -s->below);
+    if (with_tmp2)
+        fixup_restore(f, (unsigned)s->tmp2, s->in_state ? X86_RESTORE_STAGE : X86_RESTORE_STACK, s->in_state ? 1 : 8 - s->below);
 }
 
 // Rewrites an instruction whose operand has an FS or GS prefix to use the guest's base,
@@ -1276,12 +1277,12 @@ static void emit_indirect_target(X86Emit *e, const unsigned char *raw, const X86
         emit_mov_rr(e, reg, held);
         x86_window_chunk_index(e, reg);
         X86FaultFixup *f = emit_fixup(e, lowered);
-        fixup_restore(f, reg, 0, saved_disp);
-        fixup_restore(f, held, 0, held_disp);
+        fixup_restore(f, reg, X86_RESTORE_STACK, saved_disp);
+        fixup_restore(f, held, X86_RESTORE_STACK, held_disp);
         x86_window_chunk_load(e, reg, 0);
         f = emit_fixup(e, lowered);
-        fixup_restore(f, reg, 0, saved_disp);
-        fixup_restore(f, held, 0, held_disp);
+        fixup_restore(f, reg, X86_RESTORE_STACK, saved_disp);
+        fixup_restore(f, held, X86_RESTORE_STACK, held_disp);
         // mov reg, [held + reg]
         eb(e, (uint8_t)(0x48u | (reg >> 3) << 2 | (reg >> 3) << 1 | held >> 3));
         eb(e, 0x8bu);
@@ -1291,7 +1292,7 @@ static void emit_indirect_target(X86Emit *e, const unsigned char *raw, const X86
         emit_load_rsp(e, held, held_disp);
         return;
     }
-    if (mod != 3) fixup_restore(emit_fixup(e, lowered), reg, 0, saved_disp); // see the last movabs below
+    if (mod != 3) fixup_restore(emit_fixup(e, lowered), reg, X86_RESTORE_STACK, saved_disp); // see the last movabs below
     if (d->is_rip_rel) {
         int32_t disp32;
         memcpy(&disp32, raw + d->disp_pos, 4);
@@ -2143,11 +2144,11 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             if (to_staging <= 0) {
                 emit_move_rsp(&e, to_staging);
                 emit_store_rsp(&e, reg, slot);
-                if (!pop_extra) fixup_restore(emit_fixup(&e, -to_staging), reg, 0, slot);
+                if (!pop_extra) fixup_restore(emit_fixup(&e, -to_staging), reg, X86_RESTORE_STACK, slot);
                 emit_load_rsp(&e, reg, -to_staging); // the return address
             } else {
                 emit_store_rsp(&e, reg, to_staging + slot);
-                if (!pop_extra) fixup_restore(emit_fixup(&e, 0), reg, 0, to_staging + slot);
+                if (!pop_extra) fixup_restore(emit_fixup(&e, 0), reg, X86_RESTORE_STACK, to_staging + slot);
                 emit_load_rsp(&e, reg, 0);
                 emit_move_rsp(&e, to_staging);
             }

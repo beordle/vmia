@@ -231,6 +231,7 @@ macOS 和 Windows 上的原地执行（macOS 的原地静态 PIE、双映射 JIT
 
 | 待办 | 现状 | 处理 |
 | --- | --- | --- |
+| ~~x86-64 窗口改写中途的故障不精确（`--debug window`，实验）~~ | 已消除：借着 guest 寄存器的改写（RSP 当值带内存操作数、`push rsp`/`pop rsp`、串指令、`enter`、`leave`、chunked 的 `xlat`/`maskmov`/`mov moffs`）在每次访存前登记故障修复记录，chunked 下这些指令的故障地址由引擎反推（`tests/linux/window_fault.c`，与原生逐行一致）。剩下：chunked 窗口里栈指针设成超出 47 位的值时，查表出故障，进程被结束 | 22-single-process.md 第 13 节"故障的精确性"；arm64 窗口翻译器按契约不借寄存器、不需登记 |
 | wine 下 `jit churn`（代码空间回收，`ELFRUN_SHADOW_BANKS=6:65536`）约 10% 的运行里 guest 以状态 11 退出 | 合并前（0b8e0d8）20 次失败 2 次，合并 ofd-instance、conformance-net 后 10 次失败 1 次，频率相同；Linux worker 上不出现 | 未查。疑与回收时另一个线程仍在旧代码里有关（Windows 上靠 SuspendThread 踢线程）。检查 S 失败时单独重跑确认 |
 | ~~Windows x64 影子构建接入翻译缓存和指令策略~~ | 已完成：`--insn-policy`、`--cpu` 经 `x86_shadow_configure` 与 Linux 同一处读。翻译缓存一半已随 AOT 退役消除（05-engine.md"AOT 退役"）；`--engine` 只接受 `shadow`，`aot`、`aot-wait` 警告后照样运行 | — |
 | ~~Windows 的缓存条目不共享页~~ | 已随 AOT 退役消除（05-engine.md"AOT 退役"）：没有缓存条目了 | — |

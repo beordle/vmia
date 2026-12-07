@@ -61,6 +61,8 @@ sh "$runtime/tools/build_linux.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/compat_fuzz.c" -o "$out/compat_fuzz"
 # Single steps with the guest's TF, in 64-bit and in 32-bit code: fixed-address, below 4 GiB.
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/step.c" -o "$out/step"
+# Faults inside the code a guest window rewrites an instruction into.
+"$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/window_fault.c" -o "$out/window_fault"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
 "${CC:-cc}" -O1 "$here/copy.c" -o "$out/copy"
 "${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
@@ -619,6 +621,22 @@ if selected shadow-step && ! cmp -s "$out/shadow-step-native.out" "$out/shadow-s
     diff "$out/shadow-step-native.out" "$out/shadow-step.out" | head -n 10 | sed 's/^/    /'
     failed="$failed shadow-step-output"
 fi
+
+# Faults inside the code a guest window rewrites an instruction into (tests/linux/window_fault.c,
+# arch/window.h): the guest's handler sees what the host kernel shows, in the ordinary mode and in
+# both windows (which need FSGSBASE).
+expect shadow-window-fault-native 0 "$out/window_fault"
+for mode in plain linear chunked; do
+    test_name=shadow-window-fault-$mode
+    if [ "$mode" = plain ]; then window=; else window="--debug window=$mode"; fi
+    if [ -n "$window" ] && ! grep -qw fsgsbase /proc/cpuinfo; then continue; fi
+    expect "$test_name" 0 $run $window --root / "$out/window_fault"
+    if selected "$test_name" && ! cmp -s "$out/shadow-window-fault-native.out" "$out/$test_name.out"; then
+        printf '%s: FAILED (output differs from the host kernel'"'"'s)\n' "$test_name"
+        diff "$out/shadow-window-fault-native.out" "$out/$test_name.out" | head -n 10 | sed 's/^/    /'
+        failed="$failed $test_name-output"
+    fi
+done
 
 # open(O_TMPFILE) in a host directory and in tmpfs, the file in SCM_RIGHTS, and linkat of its
 # magic link (tests/linux/tmpfile.c), as the host kernel does them.
