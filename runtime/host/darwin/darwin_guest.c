@@ -1758,6 +1758,13 @@ int darwin_guest_file(int fd) {
     return file ? darwin_file_mappable(file) : -1;
 }
 
+int darwin_guest_lower_file(int fd) {
+    const GuestFdResource *file = guest_fd_get(&task.files, fd);
+    return file && darwin_file_owner(file) == &task.mounts[ROOT_MOUNT];
+}
+
+int darwin_guest_trace_fd(void) { return task.trace_fd; }
+
 int darwin_guest_root_device_status(uint64_t *status) {
     RootfsRequest request = {.query = ROOTFS_ROOT_DEVICE_STATUS,
                              .nodes = {{-1, ROOT_MOUNT}, {-1, ROOT_MOUNT}}, .socket = -1};

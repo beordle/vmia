@@ -3,8 +3,11 @@
 #include "darwin_guest.h"
 #include "core/errno_map.h"
 
+#include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <mach/vm_prot.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -16,6 +19,30 @@ typedef struct {
     int fd;
 } CacheSegment;
 
+typedef struct {
+    int enforcing;
+    unsigned files, protected_files;
+} CacheProvenance;
+
+static int host_protects_system_files(void) {
+    enum { ALLOW_UNRESTRICTED_FS = 1u << 1, ALLOW_UNAUTHENTICATED_ROOT = 1u << 11 };
+    int (*configuration)(uint32_t *) = dlsym(RTLD_DEFAULT, "csr_get_active_config");
+    uint32_t flags = UINT32_MAX;
+    return configuration && !configuration(&flags) &&
+           !(flags & (ALLOW_UNRESTRICTED_FS | ALLOW_UNAUTHENTICATED_ROOT));
+}
+
+static int protected_cache_file(int guest_fd, int fd, const struct stat *status,
+                                const DarwinCacheFileHeader *header) {
+    // SIP protects the backing inode. The signature registration reports the signed extent.
+    if (!darwin_guest_lower_file(guest_fd) || status->st_uid || !(status->st_flags & SF_RESTRICTED)) return 0;
+    fsignatures_t signature = {.fs_file_start = 0,
+                               .fs_blob_start = (void *)(uintptr_t)header->signature_offset,
+                               .fs_blob_size = (size_t)header->signature_size};
+    return fcntl(fd, F_ADDFILESIGS_RETURN, &signature) == 0 &&
+           signature.fs_file_start > 0 && (uint64_t)signature.fs_file_start >= header->signature_offset;
+}
+
 static int compare_segments(const void *left, const void *right) {
     uint64_t a = ((const CacheSegment *)left)->mapping.address;
     uint64_t b = ((const CacheSegment *)right)->mapping.address;
@@ -23,7 +50,8 @@ static int compare_segments(const void *left, const void *right) {
 }
 
 static int read_segments(const GuestMemory *memory, const CacheFile *files, size_t file_count,
-                          uint64_t mappings, size_t mapping_count, CacheSegment *segments) {
+                          uint64_t mappings, size_t mapping_count, CacheSegment *segments,
+                          CacheProvenance *provenance) {
     DarwinCacheFileMapping layout[DARWIN_CACHE_MAX_MAPPINGS];
     const uint64_t mask = memory->page_size - 1;
     size_t index = 0;
@@ -48,6 +76,9 @@ static int read_segments(const GuestMemory *memory, const CacheFile *files, size
             if (header.mapping_offset > header.signature_offset ||
                 table_size > header.signature_offset - header.mapping_offset ||
                 pread(fd, layout, table_size, header.mapping_offset) != (ssize_t)table_size) return -LINUX_ENOEXEC;
+            ++provenance->files;
+            if (provenance->enforcing && protected_cache_file(file->fd, fd, &st, &header))
+                ++provenance->protected_files;
         }
         for (uint32_t j = 0; j < file->mapping_count; ++j, ++index) {
             CacheMapping *map = &segments[index].mapping;
@@ -137,7 +168,9 @@ int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t 
                             uint64_t mappings, size_t count, uint64_t *base) {
     CacheSegment *segments = calloc(count, sizeof(*segments));
     if (!segments) return -LINUX_ENOMEM;
-    int error = read_segments(memory, files, file_count, mappings, count, segments);
+    int trace = darwin_guest_trace_fd();
+    CacheProvenance provenance = {.enforcing = trace >= 0 && host_protects_system_files()};
+    int error = read_segments(memory, files, file_count, mappings, count, segments, &provenance);
     unsigned char *mapping = MAP_FAILED;
     uint64_t first = 0, span = 0;
     GuestRegion *regions = NULL;
@@ -179,6 +212,9 @@ int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t 
         memory->regions = regions;
         memory->region_count = used;
         *base = (uintptr_t)mapping;
+        if (trace >= 0)
+            dprintf(trace, "elfrun Darwin shared cache protected files=%u/%u worker=%d\n",
+                    provenance.protected_files, provenance.files, getpid());
     }
     free(segments);
     return error;
