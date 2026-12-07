@@ -11,7 +11,8 @@
 // and AF_UNIX sockets: recv, recvfrom and recvmsg woken, cut by a signal with and without
 // SA_RESTART, timed out by SO_RCVTIMEO, MSG_WAITALL gathered from two sends, accept woken by a
 // connect, and a blocking stream send larger than the socket holds, through write and sendmsg,
-// carrying SCM_RIGHTS, drained slowly, or cut short by a signal.
+// carrying SCM_RIGHTS, drained slowly, or cut short by a signal; and an open that breaks another
+// process's lease, waiting until it lets go, or cut by a signal with and without SA_RESTART.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -1075,6 +1076,61 @@ static void unix_sockets(void) {
     (void)byte;
 }
 
+// ---- Leases ----
+
+// A child holds a read lease on `path` and lets go after `hold_ms`, or when told by a byte on
+// `go` (hold_ms 0).
+static pid_t lease_holder(const char *path, long hold_ms, int ready, int go) {
+    pid_t child = fork();
+    if (child) return child;
+    int fd = open(path, O_RDONLY);
+    signal(SIGIO, SIG_IGN);
+    int set = fcntl(fd, F_SETLEASE, F_RDLCK);
+    char byte = set == 0 ? 'y' : 'n';
+    write(ready, &byte, 1);
+    if (hold_ms) pause_ms(hold_ms);
+    else read(go, &byte, 1);
+    fcntl(fd, F_SETLEASE, F_UNLCK);
+    _exit(0);
+}
+
+static void leases(void) {
+    char path[64];
+    snprintf(path, sizeof(path), "/dev/shm/park-lease-%d", (int)getpid());
+    close(open(path, O_RDWR | O_CREAT | O_TRUNC, 0600));
+    int ready[2], go[2];
+    open_pipe(ready);
+    open_pipe(go);
+    char byte;
+    pid_t child = lease_holder(path, 100, ready[1], go[0]);
+    read(ready[0], &byte, 1);
+    struct timespec began;
+    clock_gettime(CLOCK_MONOTONIC, &began);
+    int fd = open(path, O_WRONLY);
+    long took = elapsed_ms(&began);
+    waitpid(child, NULL, 0);
+    printf("open of a leased file: lease %c, opened %d, %s\n", byte, fd >= 0,
+           took >= 50 && took < 2000 ? "waited for the holder" : "did not wait");
+    if (fd >= 0) close(fd);
+    for (int restart = 0; restart < 2; ++restart) {
+        child = lease_holder(path, 0, ready[1], go[0]);
+        read(ready[0], &byte, 1);
+        catch_alarm(restart);
+        // The signal, then the holder lets go: a restarted open waits for that.
+        Later l = {.fd = go[1], .delay = 50, .length = 1, .target = pthread_self(), .signal_first = 1};
+        pthread_t thread = start(&l);
+        fd = open(path, O_WRONLY);
+        int error = fd < 0 ? errno : 0;
+        pthread_join(thread, NULL);
+        waitpid(child, NULL, 0);
+        printf("open of a leased file with a signal, %s: %s\n", restart ? "SA_RESTART" : "no restart",
+               fd >= 0 ? "opened" : strerror(error));
+        if (fd >= 0) close(fd);
+    }
+    for (int i = 0; i < 2; ++i) close(ready[i]), close(go[i]);
+    unlink(path);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     woken_read();
@@ -1099,5 +1155,6 @@ int main(void) {
     signal_waits();
     sysv();
     unix_sockets();
+    leases();
     return 0;
 }
