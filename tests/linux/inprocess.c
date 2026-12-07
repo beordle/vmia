@@ -20,6 +20,11 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/sendfile.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -423,6 +428,61 @@ static void events_in_child(void) {
     close(gone[1]);
 }
 
+// An internet socket outlives the process that made it: its children use it, waiting in it, after
+// it ended and its parent reaped it. One sends a file through it with sendfile (the socket as an open
+// file), more than the connection holds, so that it waits until the other reads. 0, or where it went
+// wrong.
+enum { SENT = 16 << 20 };
+
+static int socket_maker(void) {
+    struct sockaddr_in name = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t size = sizeof(name);
+    int listener = socket(AF_INET, SOCK_STREAM, 0), client = socket(AF_INET, SOCK_STREAM, 0);
+    if (listener < 0 || client < 0 || bind(listener, (struct sockaddr *)&name, sizeof(name)) || listen(listener, 1) ||
+        getsockname(listener, (struct sockaddr *)&name, &size) || connect(client, (struct sockaddr *)&name, sizeof(name)))
+        return 1;
+    int server = accept(listener, NULL, NULL);
+    if (server < 0) return 2;
+    close(listener);
+    int file = memfd_create("sent", 0);
+    if (file < 0 || ftruncate(file, SENT)) return 3;
+    pid_t reader = fork();
+    if (!reader) {
+        // Reads it all, once the writer waits in sendfile, long after the maker ended.
+        usleep(300000);
+        static char buffer[1 << 16];
+        size_t total = 0;
+        ssize_t got;
+        while (total < SENT && (got = read(client, buffer, sizeof(buffer))) > 0) total += (size_t)got;
+        _exit(!(total == SENT && write(client, "back", 4) == 4));
+    }
+    pid_t writer = fork();
+    if (!writer) {
+        off_t offset = 0;
+        size_t sent = 0;
+        ssize_t done;
+        while (sent < SENT && (done = sendfile(server, file, &offset, SENT - sent)) > 0) sent += (size_t)done;
+        char buffer[8] = {0};
+        _exit(!(sent == SENT && read(server, buffer, sizeof(buffer)) == 4 && !memcmp(buffer, "back", 4)));
+    }
+    return reader < 0 || writer < 0 ? 4 : 0;
+}
+
+static void socket_outlives_maker(void) {
+    // The maker's children come to this process when it ends.
+    check(!prctl(PR_SET_CHILD_SUBREAPER, 1), "PR_SET_CHILD_SUBREAPER");
+    pid_t maker = fork();
+    check(maker >= 0, "fork");
+    if (!maker) _exit(socket_maker());
+    int status = wait_status(maker);
+    check(WIFEXITED(status) && !WEXITSTATUS(status), "socket: the maker exits 0");
+    for (int i = 0; i < 2; ++i) {
+        pid_t pid;
+        while ((pid = wait(&status)) < 0 && errno == EINTR) {}
+        check(pid > 0 && WIFEXITED(status) && !WEXITSTATUS(status), "socket: read and write after the maker ended");
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "child-exec")) {
         printf("exec %s\n", argv[2]);
@@ -440,6 +500,7 @@ int main(int argc, char **argv) {
     many_children();
     pipeline();
     events_in_child();
+    socket_outlives_maker();
     printf("PASSED\n");
     return 0;
 }

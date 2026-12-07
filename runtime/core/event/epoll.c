@@ -215,11 +215,9 @@ static void event_description_created(void *obj, GuestFileDescription *wrapper) 
 
 static void event_close(void *obj) {
     KernelEvent *event = obj;
-    if (event->instance->description_files)
-        guest_description_forget(event->instance->description_files, event->id.index, event->wrapper);
     if (event->epoll_wake.point) kernel_wake_unwatch(event->instance->wake, &event->epoll_wake);
     kernel_wake_unwatch(event->instance->wake, &event->watch);
-    kernel_object_put(event->instance->objects, event->id);
+    guest_description_put(event->instance->description_files, event->instance->objects, event->id, event->wrapper);
     kernel_wake_notify(event->instance->wake, &event->instance->events->changed, GUEST_EVENT_IN);
     free(event);
 }

@@ -533,6 +533,37 @@ core 和登记不看寄存器。架构相关的全在引擎里：
 | keeper、broker 的 watch、zygote | 宿主进程级。多进程时 broker 不是另一个宿主进程，而是这个宿主进程里的一个线程（13-broker.md 第 13 节：broker 是一个角色，core 里一份实现，进程或线程两种传输），所以没有 watch；也不起 keeper（宿主进程结束时没有别的进程要等它留下的 robust futex）和 zygote（execve 不再需要它）。一个实例就是一个宿主进程 |
 | vDSO 时钟页的刷新（`core/task/vdso.c` 的 keeper） | 宿主进程级，一次只管一个进程的页（最后装入程序的那个）；它的进程结束时放开（`guest_vdso_clock_detach`）。别的进程的页不再刷新，时钟照着页里已有的参数走（已知差别：长时间运行时不再校正漂移） |
 
+#### 15.6.1 盘点：一个 guest 进程看得到的宿主进程级资源
+
+按 `tools/globals.txt` 里标 `host` 的全局变量，`GuestHost`、`GuestSockets`、`LinuxSignals`、`WorkerProcess` 的字段，加上经 `dup`/fork 共享的宿主描述符、定时器、资源限制、vDSO 时钟页、signalfd、inotify、`getrusage` 逐项看：今天归谁，按 Linux 该归谁。"打开文件描述"是 Linux 的 open file description：fork、`SCM_RIGHTS`、`dup` 让几个进程共享同一个，它们看到同一个队列、偏移和状态；在这个模式里它是宿主进程里的一个包装（`GuestFileDescription`，`core/fd/fd_table.h` 的 `GuestDescriptionFiles`），实例里的描述持有按宿主进程记（`KernelProcessTable.self`）。凡是 Linux 按打开文件描述共享的，宿主进程级就是对的；凡是 Linux 按进程分的，要在 core 里按 guest 进程分。探针（fork 前后各读一次，原生、普通模式、窗口模式对比）和 `tests/linux/inprocess.c`、`tests/net` 的窗口模式运行是依据。
+
+| 资源 | 今天归谁 | 按 Linux 该归谁 | 状态 |
+| --- | --- | --- | --- |
+| 描述符表、cwd、根、umask、文件状态（`GuestFdTable`、`KernelFiles`） | guest 进程 | guest 进程 | 对 |
+| poll、select、epoll、eventfd 的 registry（`KernelEpollRegistry`，`GuestHost.events`） | 宿主进程，绑着根进程的描述符表：子进程 `poll` 自己的描述符得到 `POLLNVAL`（或者根进程同号的那个），`eventfd`、`epoll_create` 的描述符加进根进程的表 | registry 是宿主进程的（epoll 实例是打开文件描述，一个描述没了，宿主进程里每个 epoll 都要放开它），查找按调用者的表 | 已修：`GuestFdEventOps` 和 `kernel_epoll_*`、`kernel_poll_fds` 带调用者的表（`GuestHost.files`）；macOS 子进程不再置空 `GuestHost.events`。`tests/linux/inprocess.c` 的 `events_in_child`（子进程、孙进程，两种窗口） |
+| registry 的 `sleeping` 表、epoll 实例的链表 | 宿主进程，原来靠"进程的锁"保护 | 宿主进程 | 已修：几个 guest 进程各有各的锁，链表改在 registry 的自旋锁下改（`link_sleep_holds`） |
+| 一个 epoll 实例的本地 watch（`KernelEpoll.watches`，只有没有实例描述的目标才有；有的在实例的共享表里，在 `event_lock` 下） | 打开文件描述 | 打开文件描述 | 语义对；锁不够：两个 guest 进程同时对继承来的同一个 epoll 做 `epoll_ctl`，各自持着自己的 files 锁改同一条链。计划：每个 `KernelEpoll` 一把锁（90-known-defects.md"Process locks"里的同一项） |
+| internet socket 的打开文件描述（`SocketObject`，实例里的 `KernelSocketState`） | 宿主进程的包装加实例的状态 | 打开文件描述 | 对（`tests/net` 的 `udp-fork`、`udp-exec`、`tcp-scm*` 在窗口模式下全过）；两处已修，见下两行 |
+| socket 作为打开文件等待时放锁用的 `GuestSockets`（`SocketObject.sockets`） | 创建它的 guest 进程的（`WorkerProcess.sockets` 的指针） | 不属于任何进程：只要"放开、再拿调用者的锁" | 已修：创建它的进程结束后指针悬空（插桩看到 `sendfile` 进 socket 时读的是已释放的 `WorkerProcess`），现在 socket 只留 `unlock`/`lock` 两个函数（`SocketObject.waits`），从不碰进程的内存和描述符 |
+| 共享描述的宿主进程持有（`kernel_object_put` 一个布尔的持有） | 宿主进程，由正在关闭的包装放掉 | 宿主进程，最后一个包装放掉 | 已修：一个 guest 进程关掉最后一个描述符的同时，另一个 guest 进程经 `SCM_RIGHTS` 收到同一个描述（找不到正在关闭的包装，建了新的），旧包装随后放掉了宿主进程唯一的持有，描述就没了：broker 的拨号被收走，`tcp-scm` 的子进程永远等不到连上（窗口模式约四分之一次失败，`tests/net`）。现在包装在 `adopting` 锁下放持有，宿主进程已有新包装时不放（`guest_description_put`，socket、eventfd/epoll/timerfd、FIFO、netlink、宿主文件、signalfd 和设备的共享状态都用它）。tmpfs（`file_release_locked` 在 store 锁下放持有，和收描述时先 `adopting` 后 store 锁的次序相反）和 Windows 宿主文件（`host/win32/host_file.c`）还是先 forget 后 put：计划把 tmpfs 的放持有挪到 store 锁外再走 `guest_description_put`，Windows 照样换 |
+| UDP association 的执行者（`KernelSocketState.association_owner = processes->self`）、broker 的拨号和 pin | 宿主进程 | 宿主进程（持有按宿主进程记） | 对 |
+| 经 fork 共享的宿主描述符（一个宿主 fd） | 打开文件描述 | 打开文件描述 | 对：偏移、`O_APPEND`、`O_NONBLOCK` 共享，`FD_CLOEXEC` 按描述符（core） |
+| flock、OFD 锁 | 打开文件描述（实例锁表或宿主） | 打开文件描述 | 对 |
+| 宿主文件的 POSIX 记录锁（`fcntl` `F_SETLK`，`host/posix/host_file.c` 的 `file_lock` 交给宿主内核） | 宿主进程：宿主内核按宿主进程记 | guest 进程 | 错，未修。测得：父进程锁住一个字节，进程内 fork 的子进程 `F_GETLK` 看到没锁、`F_SETLK` 拿到冲突的锁（原生和普通模式：`EAGAIN`）；而且一个 guest 进程关掉该文件的任一描述符会放掉同一宿主进程里所有 guest 进程的锁。tmpfs 等实例文件的 POSIX 锁在实例锁表里按 guest pid 记，是对的。计划：多个 guest 进程时，宿主文件的 POSIX 锁也进实例锁表（`KernelFileOps.lock_description` 对宿主文件给出实例描述，`lock_in_instance` 按 guest pid 判冲突），宿主上按锁住的范围留一把 OFD 锁，让实例外的进程看得到 |
+| 资源限制 | core（`get_limit`、进程表） | guest 进程 | 对；宿主的 `RLIMIT_NOFILE`、线程数是合计（上表） |
+| CPU 时间：`getrusage(RUSAGE_SELF)`、`times`、`CLOCK_PROCESS_CPUTIME_ID` | 宿主进程合计 | guest 进程 | 错，未修（已知差别）。测得：fork 前父进程用了 0.4 s CPU，子进程立刻读到 0.40（原生 0）。`RUSAGE_CHILDREN`、`wait4` 的 rusage、`times` 的 `tms_cutime` 和 `SIGCHLD` 的 `si_utime` 里，进程内子进程算 0（`kernel_inprocess_end` 不调 `kernel_ptable_exit_usage`）。计划：`KernelProcess` 累加结束线程各自的 `RUSAGE_THREAD`；活线程的经一个新的宿主原语（`HostThread` 取一个线程的 CPU 时间：Linux `pthread_getcpuclockid` 或 `/proc/self/task/TID/stat`，macOS `thread_info`，Windows `GetThreadTimes`）；`kernel_inprocess_end` 交给进程表 |
+| `ITIMER_REAL`、`alarm`、POSIX 定时器、timerfd | core，每个进程 | guest 进程 | 对（探针：子进程的 `ITIMER_REAL` 不继承，`alarm` 只到子进程）。`ITIMER_VIRTUAL`/`ITIMER_PROF` 在普通模式下也不投递，和本模式无关 |
+| vDSO 时钟页的刷新 | 宿主进程一个 keeper，只刷最后装入的进程的页 | 每个进程的页 | 已知差别（上表） |
+| signalfd | 创建它的进程（`KernelSignalfd.process`） | 读者进程 | 已知差别：继承来的 signalfd 读的是创建它的进程的信号 |
+| inotify | 桩：从不触发，wd 宿主进程内全局递增（`core/sys_misc.c` 的 `next_wd`） | 每个 inotify 实例从 1 起 | 和本模式无关（90-known-defects.md G10） |
+| `setpriority`、nice | 不实现（`ENOSYS`/忽略） | guest 进程 | 和本模式无关（G9） |
+| `sched_setaffinity`、凭据、seccomp | 宿主线程、core 的线程 | 线程 | 对；宿主的系统调用过滤器是整个宿主进程的 |
+| `/proc/self`、`comm` | 当前线程的进程 | guest 进程 | 对（`exe` 见上表） |
+| 共享映射的持有、tmpfs 的可写映射标记 | 宿主进程 | 宿主进程（持有）；guest 进程的映射（标记） | 持有对；标记是已知差别（上表） |
+| 窗口、引擎空间、`brk` | guest 进程（`WorkerProcess.space`、`engine`） | guest 进程 | 对；翻译的 bank 和留着的窗口、引擎空间是宿主进程级的缓存 |
+| keeper、zygote、broker、宿主信号处理函数表 | 宿主进程 | 宿主进程 | 对（上表） |
+| 缓存和编号：dcache、路径解析的备用、`owner.c`、tmpfs/overlayfs 的设备号、System V 的 `own` | 宿主进程 | 宿主进程 | 对：都是缓存或宿主进程内唯一的编号 |
+
 ### 15.7 每个宿主要实现的
 
 - Linux（今天）：`MmHost.share`（`mremap` 旧长度 0），`GuestWindowHost.release`（`munmap`），`LinuxEngine.fork`/`close`，`HostProc.end_alone`，捕获全部信号；`MmHost.file_keep`、`file_drop`（`F_DUPFD_CLOEXEC`、`fstat`、`close`）和 `unwritten`（pagemap 的第 61、62、63 位）。
@@ -634,7 +665,7 @@ fork 加 exec 现在比宿主 fork 快；子 shell 还慢约 20%：子进程的�
 1. **子进程采用块的代价**：按需采用每块要进一次引擎、取一次锁、建一条 `X86Block`（`record_block`）。可以更便宜的：批量采用父进程最近跑过的块（要记下"最近"），或让查找表在没有块记录时也能指向共享块（要处理链接：`link_if_free` 找不到记录就不链接）。
 2. **fork 和结束里剩下的**：关引擎空间（约 150 µs，`x86_shadow_close` 的 `reset_all`）；起宿主线程（约 220 µs，可复用线程）；`mm_fork_copy` 剩下的约 0.2 ms 是匿名内存碰过的页和写过的文件页的拷贝，加每段一次 pagemap 的读（每次 `open` 一次 `/proc/self/pagemap`）。父进程不能读（`PROT_NONE`）的私有页子进程拿不到父进程写的字节（文件映射得到文件的内容，匿名内存得到零）：要临时让宿主页可读，或者用 `process_vm_readv` 一类的宿主原语。
 3. **macOS 和 Windows 的 worker**：填 `KernelInprocessOps`。macOS AArch64 已做，只编译过（第 15.9 节），要在 Apple Silicon 上按那里的清单验证；Windows 的窗口宿主还没有（第 15.7 节）。arm64 引擎的回调已有；arm64 引擎的实例共享翻译已有（27-shared-translations.md 第 15 节），macOS 上只编译过。macOS 和 Windows x64 的 x86-64 引擎拿到了视图和地址无关的翻译（引擎是共用的），但它们的宿主不给视图（只有第一个引擎有共享 bank），只编译过。窗口的复用在那里不用改什么（`guest_window_close` 是 core 的），但留着的窗口占着地址空间（Linux 上一个分块窗口约 97 GiB 的预留，最多 8 个）：地址空间少的宿主（iOS）要让提供者定留几个；私有文件映射在那里要补 `file_keep`、`file_drop`、`unwritten`，不然 fork 照旧全拷。
-4. **已知差别**：`RUSAGE_SELF` 是宿主进程合计；vDSO 页只刷新一个进程的；tmpfs 节点的可写映射标记按持有者记（第 15.6 节）；一个继承来的 signalfd 读的还是创建它的进程的信号。
+4. **已知差别**（第 15.6.1 节的盘点）：CPU 时间（`RUSAGE_SELF`、`times`、`CLOCK_PROCESS_CPUTIME_ID`）是宿主进程合计，进程内子进程不进 `RUSAGE_CHILDREN`；宿主文件的 POSIX 记录锁按宿主进程记；vDSO 页只刷新一个进程的；tmpfs 节点的可写映射标记按持有者记（第 15.6 节）；一个继承来的 signalfd 读的还是创建它的进程的信号；几个 guest 进程同时改继承来的同一个 epoll 的本地 watch 没有共同的锁。
 5. 窗口模式下已有、和本节无关的问题（`30a0bfc` 上就有）：`lea disp(%rsp), %rsp` 翻译错，之后的 `pop` 以 #SS 结束（宿主报 SIGBUS）。最小复现是一个静态程序执行 `push $42; sub $8, %rsp; lea 8(%rsp), %rsp; pop %rax`；`/usr/local/bin/python3.13`（BOLT 过的非 PIE 程序，`visit_decref` 里有这条指令）在窗口模式下直接跑就以 SIGBUS 结束，`bash -c 'python3 ...'` 按 PATH 先找到它。`arch/x86_64/window.c` 对 LEA 只特殊处理了 `lea r, [rsp+…]`（r 不是 RSP，`emit_lea_from_rsp`）和 `lea rsp, [r+disp]`（r 不是 RSP，`emit_rsp_fast`），`lea rsp, [rsp+disp]` 落进 `emit_rsp_value` 的通用路径。按契约，基于 RSP 的地址计算在宿主地址上照原样做就对（和 push/pop 一样），所以 `lea rsp, [rsp+disp]`（没有 index）应该原样发出（`X86_WINDOW_PLAIN`）。翻译器的修正另做，并更新 `test_digest`。
 ### 15.9 macOS AArch64（`ELFRUN_WINDOW=chunked`、`=linear`；只编译过）
 
@@ -661,7 +692,7 @@ fork 加 exec 现在比宿主 fork 快；子 shell 还慢约 20%：子进程的�
 还缺的、已知的差别：
 
 - 宿主的终端信号（^C）只给根进程：macOS worker 没有 Linux 那样的"宿主终端"记录（`kernel_terminal_inherit`、`kernel_process_set_terminal`），前台管道里的进程内子进程收不到。
-- ~~epoll 的 registry 绑着根进程的描述符表，macOS 的进程内子进程因此没有 `epoll_*` 和 `eventfd`（`GuestHost.events` 置空）~~：已修，registry 是宿主进程的，每次调用带调用者的表（`GuestFdEventOps`、`kernel_epoll_*`、`kernel_poll_fds` 的 `files`）；子进程照常用它。
+- ~~epoll 的 registry 绑着根进程的描述符表，macOS 的进程内子进程因此没有 `epoll_*` 和 `eventfd`（`GuestHost.events` 置空）~~：已修（第 15.6.1 节），registry 是宿主进程的，每次调用带调用者的表；子进程照常用它。
 - `start` 失败（起宿主线程失败）时 core 在持锁的线程里调 `kernel_process_set_remove`，若这时 relay 正在等这把锁，会死锁（Linux 的 FINE 模式没有这个问题）；只在 `pthread_create` 失败时发生。
 - vfork 子进程里的 `fatal` 结束的是它跑在其线程上的那个进程（非根时），不是 vfork 子进程自己。
 - arm64 引擎没有实例共享的翻译（第 15.5 节），进程内的子进程都从零翻译。

@@ -366,9 +366,8 @@ static int file_lock_description(void *object, KernelObjectId *id) {
 static void file_close(void *object) {
     FifoFile *file = object;
     Instance *instance = file->instance;
-    if (instance->description_files) guest_description_forget(instance->description_files, file->id.index, file->wrapper);
     kernel_wake_unwatch(instance->wake, &file->watch);
-    kernel_object_put(instance->objects, file->id);
+    guest_description_put(instance->description_files, instance->objects, file->id, file->wrapper);
     kernel_shared_fifo_reap(instance);
     if (!kernel_object_live(instance->objects, file->id)) kernel_instance_file_locks_reap(instance, 0);
     free(file);
