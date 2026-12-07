@@ -124,6 +124,17 @@ int64_t kernel_itimer_guest(KernelTask *task, const uint64_t args[4], KernelReal
     uint32_t which = (uint32_t)args[1];
     if (which > 2) return -LINUX_EINVAL;
     if (which != 0) return -LINUX_ENOSYS;
+    if (args[0] == KERNEL_ITIMER_ALARM) {
+        // alarm(2): ITIMER_REAL set to `seconds` once (0 cancels it); the seconds the old one had
+        // left, rounded to the nearest, and 1 rather than 0 for one that had any, as Linux's
+        // alarm_setitimer returns them.
+        KernelItimerval once = {.value = {.sec = (int64_t)(uint32_t)args[2]}}, old;
+        int error = real_timer(&once, &old);
+        if (error) return error;
+        int64_t left = old.value.sec;
+        if ((!left && old.value.usec) || old.value.usec >= 500000) ++left;
+        return left;
+    }
 
     const GuestMemory *memory = task->process->memory;
     KernelItimerval replacement = {0}, previous;
