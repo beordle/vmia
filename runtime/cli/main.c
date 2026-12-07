@@ -41,6 +41,24 @@ static void print_listed(void *context, const InstanceListed *listed) {
     printf("%-24s %ld\n", listed->name, listed->pid);
 }
 
+// Starts the instance of `spec`, if this host can (run_spec_check): the command line is right
+// either way, so what the host cannot take is the instance's failure, not a usage error.
+static int start(RunSpec *spec, const char *state_dir) {
+    char message[256];
+    spec->state_dir = state_dir;
+    if (run_spec_check(spec, &instance_host, message, sizeof(message))) {
+        fprintf(stderr, "vmia: %s\n", message);
+        return INSTANCE_FAILED;
+    }
+    const char *unknown = debug_options_set(spec->debug.items, spec->debug.count, instance_debug_options);
+    if (unknown) {
+        fprintf(stderr, "vmia: --debug %s: no such switch, or its value is missing or not wanted (--debug help lists them)\n",
+                unknown);
+        return INSTANCE_FAILED;
+    }
+    return instance_run(spec);
+}
+
 int main(int argc, char **argv) {
     VmiaCommand command;
     char error[256];
@@ -64,8 +82,7 @@ int main(int argc, char **argv) {
     switch (command.kind) {
     case VMIA_RUN:
     case VMIA_RESTORE:
-        command.spec.state_dir = state_dir;
-        return instance_run(&command.spec);
+        return start(&command.spec, state_dir);
     case VMIA_SNAPSHOT: {
         char word[32];
         snprintf(word, sizeof(word), "snapshot%s%s", command.exit_after ? "-exit" : "", command.same_cpu ? " same-cpu" : "");

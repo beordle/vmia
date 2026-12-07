@@ -135,6 +135,7 @@ worker/         组装一个 guest 进程；不解析命令行
 
 - `cli/` 今天只在 macOS 构建，而且依赖 Cocoa（`display/`）。把它分成与宿主无关的部分（解析、`RunSpec`、镜像目录、实例目录）和 `--gui` 需要的显示部分；后者仍然只在有显示实现的宿主上链接。
 - `worker/*.c` 不再有 `main` 解析参数的部分。每个宿主的 `main` 在 `cli/vmia.c`，它在"我是被启动成 worker 的"这一种情况下（Windows 的 section 句柄、macOS 的 bundle 内可执行文件）直接进入 worker。
+- **宿主不持有命令行的规则。** 每个宿主只陈述一张能力表（`RunHost`，`core/instance/launch.h` 的 `instance_host`）：guest 平台、可移植的 CPU 基线、`--sandbox` 的取值（第一个是默认）、有没有空根、`cache=`、`-p`、`-d`、显示、音频、串口。由它推出的一切在 `core/instance/run_spec.c`，对所有宿主是同一份：`run_spec_check`（哪个设置这个宿主不接受，报错的措辞也只有一处）、`run_spec_cpu`、`run_spec_trace`、`run_spec_sandbox`、`run_spec_empty_root`、`run_spec_remap`、`run_spec_environment`。`cli/main.c` 在调用 `instance_run` 之前做检查并设置调试开关，所以宿主拿到的 `RunSpec` 已经是它能启动的。宿主自己还要报的只有它才知道的事：路径在不在、基线是不是它这个架构的、文件读不读得了。DNS 规则文件"至多 1 MiB、是文本"的规定在 `core/net/dns.h`（`kernel_dns_rules_file_wrong`），读文件是宿主的。
 - `cli/runtime_locate.c` 删除：没有第二个程序要找。macOS 上 Rosetta 的 x86-64 worker 是同一个通用二进制的另一个切片（`build_rosetta_macos.sh` 今天已经这样做 launcher）。
 - 构建期内嵌（今天的 `--embed`、单文件 Alpine 的尾部载荷、Windows 的 PE 节）统一由 `vmia compile` 产生，运行时只有一处读它（`core/fs/imagefs.h` 的镜像，加一个"载荷在自身文件里的什么位置"的宿主原语）。
 
@@ -203,7 +204,8 @@ $VMIA_HOME/
 - **应答者是第一个 worker，不是 broker**，与第 5 节不同：管道的服务端由启动器创建后交给第一个 worker，它在自己的一个线程上应答全部命令，包括 `stop`（冲刷管道后以 137 结束，job 随之结束整个实例）。所以 guest 的第一个进程卡死在内核里时 `stop` 不保证有应答；把端点移到启动器（它已经是 broker）和 Linux 的多进程快照是同一件事，一起做。整会话快照（多进程）在 Windows 上保留原有实现，经同一条通道。
 - **`vmia device`**（第 8 节第 2 项就此确定）：`vmia device list` 列宿主的设备（Windows 上是音频端点；Linux 上还没有可列的），`vmia device NAME WORDS...` 把词用空格连成一条命令经控制通道交给实例：`camera-attach|detach`、`audio-attach|detach`、`audio-select output|input ID`。命令的含义归实例里拥有那个设备的层，命令行不认识它们。
 - 调试开关：引擎的 `shadow-banks`、`shadow-faults`、`shadow-unchecked`，`host/win32/memory.c` 的 `no-placeholders`，worker 的 `shadow-stats`、`shadow-trace`、`shadow-no-share`。fork 出来的进程经 `ForkProcess` 继承，不重新解析。
-- 在 Windows 上报错的：`-d`、`-p`、`--gui`、`--root` 的 `cache=` 模式、不是本机架构的 `--platform`；`shell`、`exec`、`rm` 与 Linux 相同，还没有。
+- 在 Windows 上报错的：`-d`、`-p`、`--gui`、`--root` 的 `cache=` 模式、不是本机架构的 `--platform`；`shell`、`exec`、`rm` 与 Linux 相同，还没有。这些现在由能力表和 `run_spec_check` 决定（第 4 节），不在启动器里。
+- **两个宿主今天仍然不同、而且该不同的**（能力表里写明的）：Linux 没有空根（`scratch`、不带 `--root` 的恢复）、音频和串口，沙箱只有 `none`；Windows 没有 `-p` 和 `cache=`，默认沙箱是 `appcontainer`。**不该不同、还没收的**：`--root FILE` 是 rootfs 包、目录根上的 `--upper` 只有 Linux 有，这两件事要先看宿主上的路径才能判断，仍在各自的宿主里（"根是什么"成为 `RunSpec` 的概念时一起收）；`WindowsWorkerOptions` 仍是 `RunSpec` 之外的一个结构，等 macOS 的启动通道也摆出来时再定它的形状。
 - **验证情况。** wine 下运行过：检查 S（`wine_smoke.sh`）、N、M、R，以及手工的 `--name`/`ps`/`snapshot`/`stop`/`restore`/`device list`。**只编译过**：ARM64 的 `vmia-arm64.exe`。**没有运行过**：真 Windows 上的任何东西（AppContainer 路径 wine 不走）、`tests/elf-runtime` 里走 Windows 启动器的脚本（`suite.py`、`baseline_probe.py`、`serial_probe.py`、`usb_camera.py`、`windows_audio_hotplug.py`、`windows_session_checkpoint.py`，需要 Windows 或 CrossOver，只改了命令行并通过 `py_compile`）。
 
 ## 8. 没有定的

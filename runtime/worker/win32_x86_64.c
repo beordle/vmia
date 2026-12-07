@@ -1,4 +1,5 @@
 #include "../host/win32/worker.h"
+#include "../core/instance/launch.h"
 #include "../host/win32/memory.h"
 #include "../host/win32/broker.h"
 #include "../host/win32/fd_events.h"
@@ -114,7 +115,11 @@ static const DebugOptionInfo worker_debug_options[] = {
 const DebugOptionInfo *const instance_debug_options[] = {
     x86_shadow_debug_options, windows_memory_debug_options, worker_debug_options, NULL,
 };
-const char windows_worker_portable_cpu[] = "x86-64-v2";
+static const char *const sandboxes[] = {"appcontainer", "none", NULL};
+const RunHost instance_host = {
+    .platform = "linux/amd64", .portable_cpu = "x86-64-v2", .sandboxes = sandboxes,
+    .empty_root = true, .audio = true, .serial = true,
+};
 
 // The switches this process was started with, as its children take them (ForkProcess.debug):
 // each ended by a NUL.

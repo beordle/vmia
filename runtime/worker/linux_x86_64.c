@@ -1222,14 +1222,10 @@ static void mount_file_systems(void) {
 
 // The text of a DNS rules file (--dns rules:FILE); fails the worker when it cannot be read.
 static char *read_dns_rules(const char *path) {
-    enum { RULES_MAX = 1 << 20 };
     FILE *file = fopen(path, "rb");
-    char *text = file ? malloc(RULES_MAX + 1) : NULL;
-    size_t size = text ? fread(text, 1, RULES_MAX + 1, file) : 0;
-    const char *wrong = !text || ferror(file) ? strerror(errno)
-                      : size > RULES_MAX      ? "larger than 1 MiB"
-                      : memchr(text, 0, size) ? "not text"
-                                              : NULL;
+    char *text = file ? malloc(KERNEL_DNS_RULES_FILE_MAX + 1) : NULL;
+    size_t size = text ? fread(text, 1, KERNEL_DNS_RULES_FILE_MAX + 1, file) : 0;
+    const char *wrong = !text || ferror(file) ? strerror(errno) : kernel_dns_rules_file_wrong(text, size);
     if (file) fclose(file);
     if (wrong) {
         fprintf(stderr, "vmia: --dns: cannot read the rules file %s: %s\n", path, wrong);
@@ -1298,7 +1294,7 @@ static void show_cpu(void);
 // restored process is shown the CPU its snapshot recorded instead (restore_snapshot).
 static void configure_engine(LinuxEngineConfig *config, int restore) {
     const char *message = x86_shadow_configure(worker.spec->insn_policy,
-                                               restore ? NULL : run_spec_cpu(worker.spec, "x86-64-v2"),
+                                               restore ? NULL : run_spec_cpu(worker.spec, &instance_host),
                                                &config->insn_policy, &worker.cpu);
     if (message) fail(message);
     show_cpu();
@@ -1475,15 +1471,8 @@ static void restore_snapshot(const char *path, X86InsnPolicy *policy) {
         fprintf(stderr, "vmia: cannot read %s\n", path);
         _exit(EXIT_WORKER_FAILURE);
     }
-    const RunStrings *remaps = &worker.spec->remap;
-    size_t remap_bytes = 1;
-    for (size_t i = 0; i < remaps->count; ++i) remap_bytes += strlen(remaps->items[i]) + 1;
-    char *remap = remaps->count ? calloc(1, remap_bytes) : NULL;
-    if (remaps->count && !remap) fail("cannot allocate the remapped mounts");
-    for (size_t i = 0; i < remaps->count; ++i) {
-        if (i) strcat(remap, ",");
-        strcat(remap, remaps->items[i]);
-    }
+    char *remap;
+    if (run_spec_remap(worker.spec, &remap)) fail("cannot allocate the remapped mounts");
     GuestCpuModel host;
     if (guest_cpu_host(GUEST_X86_64, &host)) fail("cannot read the host CPU's features");
     MmSpace space = linux_memory_view(&worker.space);
@@ -1595,6 +1584,11 @@ const DebugOptionInfo *const instance_debug_options[] = {
     host_file_debug_options,  linux_worker_debug_options, NULL,
 };
 
+static const char *const sandboxes[] = {"none", NULL};
+const RunHost instance_host = {
+    .platform = "linux/amd64", .portable_cpu = "x86-64-v2", .sandboxes = sandboxes, .cache_policy = true, .publish = true,
+};
+
 int instance_list_devices(void) {
     fputs("vmia: this host has no devices to choose from\n", stderr);
     return INSTANCE_FAILED;
@@ -1635,18 +1629,7 @@ static const char *translation_cache(const RunSpec *spec, char *out, size_t size
 int instance_run(const RunSpec *spec) {
     int restore = spec->restore != NULL;
     worker.spec = spec;
-    if (spec->root_kind != RUN_ROOT_DIRECTORY)
-        fail(restore       ? "a restore needs the root the guest ran in: name it with --root DIR"
-             : spec->image ? "this vmia carries no images yet: name the guest's root with --root DIR"
-                           : "this vmia carries no default environment yet: use run with --root DIR");
-    if (!restore && !spec->argv.count) fail("--root needs the program to run in it");
-    if (spec->platform && strcmp(spec->platform, "linux/amd64")) fail_setting("--platform", "this host runs linux/amd64");
-    if (spec->detach) fail_setting("-d", "is not available on this host yet");
-    if (spec->gui || spec->audio || spec->serial_count) fail("this host has no display, audio or serial ports for the guest");
-    if (spec->sandbox && strcmp(spec->sandbox, "none")) fail_setting("--sandbox", "this host has none");
-    const char *unknown = debug_options_set(spec->debug.items, spec->debug.count, instance_debug_options);
-    if (unknown) fail_setting(unknown, "is not a debugging switch as --debug help lists them");
-    linux_trace_set_mask(linux_trace_parse_env(!spec->trace ? NULL : *spec->trace ? spec->trace : "all"));
+    linux_trace_set_mask(linux_trace_parse_env(run_spec_trace(spec)));
     // Who the guest's first process is (--user), and whether execve honors set-ID bits; a restore
     // takes both from its snapshot instead (kernel_cred_adopt).
     if (kernel_identity_setup(spec->user, spec->allow_setuid ? "1" : NULL)) fail_setting("--user", "is not UID or UID:GID");

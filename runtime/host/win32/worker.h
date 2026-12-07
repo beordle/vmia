@@ -80,10 +80,8 @@ typedef struct {
 // The worker's entry points, which the launcher (host/win32/launcher.c) calls. Each worker build
 // links one worker that defines both: worker/win32_x86_64.c for x86-64 guests, worker/win32_aarch64.c
 // for AArch64 guests.
-//
-// The CPU baseline a guest of this worker's architecture is shown when its instance has a name, so
-// that its snapshot resumes on another machine (run_spec_cpu, core/instance/run_spec.h).
-extern const char windows_worker_portable_cpu[];
+// The worker also states what its instances can be started with (instance_host,
+// core/instance/launch.h): the platform and the devices are the worker's.
 
 // Runs the guest `options` describes, in this process. Returns only on failure, with the status
 // the worker exits with.

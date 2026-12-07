@@ -290,16 +290,89 @@ static void test_environment(void) {
     spec.env = (RunStrings){0};
 }
 
+static const char *const one_sandbox[] = {"none", NULL};
+static const char *const two_sandboxes[] = {"appcontainer", "none", NULL};
+// A host with nothing a host may lack, and one with all of it.
+static const RunHost bare_host = {.platform = "linux/amd64", .portable_cpu = "x86-64-v2", .sandboxes = one_sandbox};
+static const RunHost full_host = {
+    .platform = "linux/amd64", .portable_cpu = "x86-64-v2", .sandboxes = two_sandboxes, .empty_root = true,
+    .cache_policy = true, .publish = true, .detach = true, .gui = true, .audio = true, .serial = true,
+};
+
 static void test_cpu_default(void) {
     RunSpec spec = {0};
     // Without a name, the host's own CPU; with one, the baseline a snapshot can resume on elsewhere.
-    CHECK(!run_spec_cpu(&spec, "x86-64-v2"));
+    CHECK(!run_spec_cpu(&spec, &bare_host));
     spec.name = "web";
-    CHECK_STR(run_spec_cpu(&spec, "x86-64-v2"), "x86-64-v2");
+    CHECK_STR(run_spec_cpu(&spec, &bare_host), "x86-64-v2");
     spec.cpu = "host";
-    CHECK(!run_spec_cpu(&spec, "x86-64-v2"));
+    CHECK(!run_spec_cpu(&spec, &bare_host));
     spec.cpu = "x86-64-v3";
-    CHECK_STR(run_spec_cpu(&spec, "x86-64-v2"), "x86-64-v3");
+    CHECK_STR(run_spec_cpu(&spec, &bare_host), "x86-64-v3");
+}
+
+// What run_spec_check says of the command line `line` on `host`: "" when the host can start it.
+static const char *checked(Line line, const RunHost *host) {
+    static char message[256];
+    message[0] = 0;
+    CHECK_EQ(line.result, 0);
+    int result = run_spec_check(&line.command.spec, host, message, sizeof(message));
+    CHECK_EQ(result, message[0] ? -1 : 0);
+    done(&line);
+    return message;
+}
+
+#define CHECK_HOST(line, host, part)                                                              \
+    do {                                                                                          \
+        const char *said = checked(line, host);                                                   \
+        if (*(part) ? !strstr(said, part) : *said) {                                              \
+            fprintf(stderr, "%s:%d: the host said \"%s\", expected \"%s\"\n", __FILE__, __LINE__, said, part); \
+            ++check_failures;                                                                     \
+        }                                                                                         \
+    } while (0)
+
+static void test_host(void) {
+    // What every host takes.
+    CHECK_HOST(parse("run", "--root", "/srv", "/bin/true", NULL), &bare_host, "");
+    CHECK_HOST(parse("run", "--sandbox", "none", "--platform", "linux/amd64", "--root", "/srv", "/bin/true", NULL),
+               &bare_host, "");
+    CHECK_HOST(parse("restore", "--root", "/srv", "app.snap", NULL), &bare_host, "");
+    // What a host may lack is refused by the setting's name, the same on every host.
+    CHECK_HOST(parse("run", "-d", "--root", "/srv", "/bin/true", NULL), &bare_host, "-d: is not available on this host yet");
+    CHECK_HOST(parse("run", "-p", "80:80", "--root", "/srv", "/bin/true", NULL), &bare_host, "-p: is not available");
+    CHECK_HOST(parse("run", "--gui", "--root", "/srv", "/bin/true", NULL), &bare_host, "--gui: is not available");
+    CHECK_HOST(parse("run", "--audio", "--root", "/srv", "/bin/true", NULL), &bare_host, "--audio: is not available");
+    CHECK_HOST(parse("run", "--serial", "COM7", "/dev/ttyUSB0", "--root", "/srv", "/bin/true", NULL), &bare_host,
+               "--serial: is not available");
+    CHECK_HOST(parse("run", "--root", "/srv:cache=none", "/bin/true", NULL), &bare_host, "--root with cache=");
+    CHECK_HOST(parse("run", "-v", "/data:/d:cache=trust", "--root", "/srv", "/bin/true", NULL), &bare_host, "-v with cache=");
+    CHECK_HOST(parse("run", "--platform", "linux/arm64", "--root", "/srv", "/bin/true", NULL), &bare_host,
+               "--platform: this vmia runs linux/amd64");
+    CHECK_HOST(parse("run", "--sandbox", "appcontainer", "--root", "/srv", "/bin/true", NULL), &bare_host,
+               "--sandbox: this host takes none");
+    CHECK_HOST(parse("run", "--sandbox", "jail", "--root", "/srv", "/bin/true", NULL), &full_host,
+               "--sandbox: this host takes appcontainer, none");
+    CHECK_HOST(parse("run", "-d", "-p", "80:80", "--gui", "--audio", "--serial", "COM7", "/dev/ttyUSB0", "--sandbox",
+                     "appcontainer", "-v", "/data:/d:cache=trust", "--root", "/srv:cache=none", "/bin/true", NULL),
+               &full_host, "");
+    // The root: a directory everywhere; the empty one where the host has it; no image yet.
+    CHECK_HOST(parse("run", "scratch", "/t/program", NULL), &full_host, "");
+    CHECK_HOST(parse("run", "scratch", "/t/program", NULL), &bare_host, "scratch: this vmia carries no images yet");
+    CHECK_HOST(parse("run", "alpine", "/bin/true", NULL), &full_host, "alpine: this vmia carries no images yet");
+    CHECK_HOST(parse("restore", "app.snap", NULL), &full_host, "");
+    CHECK_HOST(parse("restore", "app.snap", NULL), &bare_host, "a restore needs the root");
+    // A program: a snapshot has its own, an empty root has none.
+    CHECK_HOST(parse("run", "scratch", NULL), &full_host, "name the program");
+
+    RunSpec spec = {0};
+    CHECK(!run_spec_trace(&spec));
+    spec.trace = "";
+    CHECK_STR(run_spec_trace(&spec), "all");
+    spec.trace = "fs,net";
+    CHECK_STR(run_spec_trace(&spec), "fs,net");
+    CHECK_STR(run_spec_sandbox(&spec, &full_host), "appcontainer");
+    spec.sandbox = "none";
+    CHECK_STR(run_spec_sandbox(&spec, &full_host), "none");
 }
 
 static void test_restore(void) {
@@ -310,8 +383,16 @@ static void test_restore(void) {
     CHECK_STR(line.command.spec.restore, "s3://bucket/app.snap");
     CHECK_EQ(line.command.spec.remap.count, 2);
     CHECK_EQ(line.command.spec.argv.count, 0);
+    char *remap = NULL;
+    CHECK_EQ(run_spec_remap(&line.command.spec, &remap), 0);
+    CHECK_STR(remap ? remap : "", "/,/data");
+    free(remap);
     done(&line);
+    RunSpec none = {0};
+    CHECK_EQ(run_spec_remap(&none, &remap), 0);
+    CHECK(!remap);
 
+    CHECK_REFUSED(parse("restore", "--remap", "/a,/b", "a.snap", NULL), "without a comma");
     CHECK_REFUSED(parse("restore", NULL), "one snapshot");
     CHECK_REFUSED(parse("restore", "a.snap", "b.snap", NULL), "one snapshot");
     CHECK_REFUSED(parse("restore", "--remap", "data", "a.snap", NULL), "absolute guest path");
@@ -442,6 +523,7 @@ int main(void) {
     test_mounts();
     test_settings();
     test_cpu_default();
+    test_host();
     test_environment();
     test_restore();
     test_instances();

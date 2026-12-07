@@ -2,6 +2,7 @@
 #include <windows.h>
 
 #include "../host/win32/worker.h"
+#include "../core/instance/launch.h"
 #include "../host/win32/broker.h"
 #include "../host/win32/fd_events.h"
 #include "../host/win32/host_file.h"
@@ -504,7 +505,10 @@ static const DebugOptionInfo worker_debug_options[] = {
     {NULL, NULL, NULL},
 };
 const DebugOptionInfo *const instance_debug_options[] = {windows_memory_debug_options, worker_debug_options, NULL};
-const char windows_worker_portable_cpu[] = "armv8";
+static const char *const sandboxes[] = {"appcontainer", "none", NULL};
+const RunHost instance_host = {
+    .platform = "linux/arm64", .portable_cpu = "armv8", .sandboxes = sandboxes, .empty_root = true, .serial = true,
+};
 
 static void dump_stats_if_enabled(void) {
     if (!debug_option("shadow-stats")) return;
