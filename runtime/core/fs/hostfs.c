@@ -52,55 +52,120 @@ static _Atomic uint32_t *markers_generation(const KernelHostfs *hostfs) {
     return hostfs->instance && hostfs->instance->fifos ? &hostfs->instance->fifos->host_markers : NULL;
 }
 
-// Whether a marker may be below the mount's root (hostfs.h, "What it costs").
-int kernel_hostfs_markers_possible(KernelHostfs *hostfs) {
-    if (hostfs->markers > 0) return 1;
+// The flags of the mount's root (KERNEL_OWNER_DIR_*), as of the instance's generation it last read
+// them at: they only ever gain bits, and a process that sets one bumps the generation.
+static int root_flags(KernelHostfs *hostfs) {
+    int flags = atomic_load_explicit(&hostfs->markers, memory_order_acquire);
+    const int all = KERNEL_OWNER_DIR_MARKERS | KERNEL_OWNER_DIR_NONLITERAL;
+    if (flags >= 0 && (flags & all) == all) return flags;
     _Atomic uint32_t *generation = markers_generation(hostfs);
     uint32_t now = generation ? atomic_load_explicit(generation, memory_order_acquire) : 0;
-    if (!hostfs->markers && now == hostfs->markers_seen) return 0;
+    if (flags >= 0 && now == atomic_load_explicit(&hostfs->markers_seen, memory_order_relaxed)) return flags;
     KernelOwner root;
     int has = hostfs->lower->read_record ? hostfs->lower->read_record(hostfs->fs, hostfs->root, "", &root) : 0;
-    hostfs->markers = has > 0 && (root.dir_flags & KERNEL_OWNER_DIR_MARKERS);
-    hostfs->markers_seen = now;
-    return hostfs->markers;
+    flags = has > 0 ? (int)(root.dir_flags & (uint32_t)all) : 0;
+    atomic_store_explicit(&hostfs->markers_seen, now, memory_order_relaxed);
+    atomic_store_explicit(&hostfs->markers, flags, memory_order_release);
+    return flags;
 }
 
-// The mount's root says from now on that markers may be below it, and the instance's other processes
-// learn of it. 0, or why the root cannot say it.
-static int allow_markers(KernelHostfs *hostfs) {
-    if (hostfs->markers > 0) return 0;
-    int error = add_to_record(hostfs, hostfs->root, "", 0, KERNEL_OWNER_DIR_MARKERS);
+// Whether a marker may be below the mount's root (hostfs.h, "What it costs").
+int kernel_hostfs_markers_possible(KernelHostfs *hostfs) { return (root_flags(hostfs) & KERNEL_OWNER_DIR_MARKERS) != 0; }
+
+int kernel_hostfs_nonliteral_possible(KernelHostfs *hostfs) { return root_flags(hostfs) != 0; }
+
+// The mount's root gains `flag`, and the instance's other processes learn of it. 0, or why the root
+// cannot take it.
+static int root_gains(KernelHostfs *hostfs, uint32_t flag) {
+    if ((uint32_t)root_flags(hostfs) & flag) return 0;
+    int error = add_to_record(hostfs, hostfs->root, "", 0, flag);
     if (error) return error;
-    hostfs->markers = 1;
+    atomic_fetch_or_explicit(&hostfs->markers, (int)flag, memory_order_release);
     _Atomic uint32_t *generation = markers_generation(hostfs);
     if (generation) atomic_fetch_add_explicit(generation, 1, memory_order_release);
     return 0;
 }
 
+// The mount's root says from now on that markers may be below it.
+static int allow_markers(KernelHostfs *hostfs) { return root_gains(hostfs, KERNEL_OWNER_DIR_MARKERS); }
+
+// ---- Files made with their owner ------------------------------------------------------------
+
+// The record a file that `owner` makes with `mode` (type and permissions) needs, of marker type
+// `type` (0 for none): 1 with *out, or 0 when it needs none (the standard user's file without
+// special bits, which a file without a record is). As Linux gives an inode its owner when it makes
+// it (KernelNewOwner), the record is there from the moment the file has its name.
+static int new_record(const KernelHostfs *hostfs, const KernelNewOwner *owner, uint32_t mode, uint32_t type,
+                      KernelOwner *out) {
+    const KernelIdentity *standard = kernel_identity();
+    uint32_t uid = owner ? owner->uid : standard->uid, gid = owner ? owner->gid : standard->gid;
+    KernelOwner plain;
+    int needed = kernel_owner_record(uid, gid, mode & 07777, 0, &plain) || type;
+    if (!needed) return 0;
+    KernelOwner what = {.type = type};
+    kernel_owner_update(&what, uid, gid, mode & 07777, hostfs->lower->full_mode, out);
+    return 1;
+}
+
+// The lower's create (KernelHostfsLower.create): where it must build the file under a name of its
+// own first, the mount's root, or else the directory itself, says before that it may hold such names
+// (KERNEL_OWNER_DIR_NONLITERAL), so that no listing shows them.
+static int create_with_record(KernelHostfs *hostfs, KernelFsNode dir, const char *path, uint32_t mode, uint64_t kflags,
+                              const KernelOwner *record, KernelOpened *out) {
+    const KernelHostfsLower *lower = hostfs->lower;
+    if (!lower->create) return -LINUX_EOPNOTSUPP;
+    int error = lower->create(hostfs->fs, dir, path, mode, kflags, record, out, KERNEL_HOSTFS_STAGE_NONE);
+    if (error == KERNEL_HOSTFS_STAGES) {
+        error = root_gains(hostfs, KERNEL_OWNER_DIR_NONLITERAL)
+                    ? -LINUX_EXDEV
+                    : lower->create(hostfs->fs, dir, path, mode, kflags, record, out, KERNEL_HOSTFS_STAGE_ROOT);
+    }
+    if (error != -LINUX_EXDEV) return error;
+    // The root is another of the host's file systems than the directory, or cannot say it: the
+    // directory itself.
+    char parent[KERNEL_PATH_MAX];
+    error = parent_of(path, parent, sizeof(parent));
+    if (!error) error = add_to_record(hostfs, dir, parent, 0, KERNEL_OWNER_DIR_NONLITERAL);
+    return error ? -LINUX_EOPNOTSUPP
+                 : lower->create(hostfs->fs, dir, path, mode, kflags, record, out, KERNEL_HOSTFS_STAGE_DIRECTORY);
+}
+
+// A host directory that cannot make a file and its record in one step (no create, or a host file
+// system that has neither unnamed files nor an exclusive rename): the file first, then its record,
+// as every host did before.
+static int record_after(KernelHostfs *hostfs, KernelFsNode dir, const char *path, const KernelOwner *record) {
+    return hostfs->lower->write_record(hostfs->fs, dir, path, record);
+}
+
 // mknod of a FIFO or socket: an empty plain file whose record says what it is, in a directory that
 // says it may hold one. A FIFO without an instance, or in a mount whose root cannot say that it
 // holds markers, is the host's own, where the host has them.
-static int make_marker(KernelHostfs *hostfs, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device) {
+static int make_marker(KernelHostfs *hostfs, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device,
+                       const KernelNewOwner *owner) {
     const KernelFsOps *ops = lower_ops(hostfs);
     int fifo = (mode & KERNEL_S_IFMT) == KERNEL_S_IFIFO;
     int native = fifo && hostfs->lower->native_fifo && ops->mknod;
     if (!ops->open || !ops->stat || !hostfs->lower->read_record || !hostfs->lower->write_record)
-        return native ? ops->mknod(hostfs->fs, dir, path, mode, device) : -LINUX_EPERM;
+        return native ? ops->mknod(hostfs->fs, dir, path, mode, device, owner) : -LINUX_EPERM;
     if (fifo && !markers_generation(hostfs))
-        return native ? ops->mknod(hostfs->fs, dir, path, mode, device) : -LINUX_EPERM;
+        return native ? ops->mknod(hostfs->fs, dir, path, mode, device, owner) : -LINUX_EPERM;
     int error = allow_markers(hostfs);
-    if (error && fifo) return native ? ops->mknod(hostfs->fs, dir, path, mode, device) : error;
+    if (error && fifo) return native ? ops->mknod(hostfs->fs, dir, path, mode, device, owner) : error;
     char parent[KERNEL_PATH_MAX];
     error = parent_of(path, parent, sizeof(parent));
     // The directory first: a reader that sees the entry sees the flag (hostfs.h).
     if (!error) error = add_to_record(hostfs, dir, parent, 0, KERNEL_OWNER_DIR_NONLITERAL);
     if (error) return error;
+    KernelOwner record;
+    new_record(hostfs, owner, mode, mode & KERNEL_S_IFMT, &record);
+    error = create_with_record(hostfs, dir, path, KERNEL_S_IFREG | (mode & 07777), 0, &record, NULL);
+    if (error != -LINUX_EOPNOTSUPP) return error;
     KernelOpened made;
     error = ops->open(hostfs->fs, dir, path, KOPEN_WRONLY | KOPEN_CREAT | KOPEN_EXCL | KOPEN_NOFOLLOW | KOPEN_CLOEXEC,
-                      mode & 07777, &made);
+                      mode & 07777, NULL, &made);
     if (error) return error;
     kernel_opened_release(&made);
-    error = add_to_record(hostfs, dir, path, mode & KERNEL_S_IFMT, 0);
+    error = record_after(hostfs, dir, path, &record);
     // A host that keeps no record cannot have the marker: no plain file is left in its place.
     if (error && ops->unlink) ops->unlink(hostfs->fs, dir, path, 0);
     return error;
@@ -123,10 +188,57 @@ static int open_marker(KernelHostfs *hostfs, uint64_t kflags, KernelOpened *open
 
 // ---- The table ---------------------------------------------------------------------------------
 
-static int hostfs_open(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode, KernelOpened *out) {
+// An open that may make the file (KOPEN_CREAT) for an owner it needs a record for: made with it
+// (create_with_record), or, when the name is taken and the open is not exclusive, the file there.
+static int open_creating(KernelHostfs *hostfs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
+                         const KernelOwner *record, KernelOpened *out) {
+    const KernelFsOps *ops = lower_ops(hostfs);
+    uint64_t existing = kflags & ~(uint64_t)(KOPEN_CREAT | KOPEN_EXCL);
+    // An existing file is opened as it is; the name may come and go meanwhile, so a few times.
+    for (int tries = 0; tries < 8; ++tries) {
+        int error = create_with_record(hostfs, dir, path, KERNEL_S_IFREG | (mode & 07777), kflags, record, out);
+        if (error == -LINUX_EOPNOTSUPP) {
+            // Made first, then given its record (record_after).
+            error = ops->open(hostfs->fs, dir, path, kflags | KOPEN_EXCL, mode, NULL, out);
+            if (!error) {
+                int recorded = record_after(hostfs, dir, path, record);
+                if (recorded) {
+                    kernel_opened_release(out);
+                    *out = (KernelOpened){0};
+                    if (ops->unlink) ops->unlink(hostfs->fs, dir, path, 0);
+                    return recorded;
+                }
+                return 0;
+            }
+        }
+        if (error != -LINUX_EEXIST || (kflags & KOPEN_EXCL)) return error;
+        error = ops->open(hostfs->fs, dir, path, existing, mode, NULL, out);
+        if (error != -LINUX_ENOENT) return error ? error : open_marker(hostfs, existing, out);
+    }
+    return -LINUX_EEXIST;
+}
+
+static int hostfs_open(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
+                       const KernelNewOwner *owner, KernelOpened *out) {
     KernelHostfs *hostfs = of(fs);
-    int error = lower_ops(hostfs)->open(hostfs->fs, dir, path, kflags, mode, out);
+    KernelOwner record;
+    if ((kflags & KOPEN_CREAT) && hostfs->lower->write_record && new_record(hostfs, owner, mode, 0, &record))
+        return open_creating(hostfs, dir, path, kflags, mode, &record, out);
+    int error = lower_ops(hostfs)->open(hostfs->fs, dir, path, kflags, mode, owner, out);
     return error ? error : open_marker(hostfs, kflags, out);
+}
+
+static int hostfs_mkdir(void *fs, KernelFsNode dir, const char *path, uint32_t mode, const KernelNewOwner *owner) {
+    KernelHostfs *hostfs = of(fs);
+    const KernelFsOps *ops = lower_ops(hostfs);
+    KernelOwner record;
+    if (!hostfs->lower->write_record || !new_record(hostfs, owner, mode, 0, &record))
+        return ops->mkdir(hostfs->fs, dir, path, mode, owner);
+    int error = create_with_record(hostfs, dir, path, KERNEL_S_IFDIR | (mode & 07777), 0, &record, NULL);
+    if (error != -LINUX_EOPNOTSUPP) return error;
+    error = ops->mkdir(hostfs->fs, dir, path, mode, owner);
+    if (!error && (error = record_after(hostfs, dir, path, &record)) && ops->unlink) ops->unlink(hostfs->fs, dir, path, 1);
+    return error;
 }
 
 static int hostfs_open_whole(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, KernelOpened *out,
@@ -136,11 +248,12 @@ static int hostfs_open_whole(void *fs, KernelFsNode dir, const char *path, uint6
     return error ? error : open_marker(hostfs, kflags, out);
 }
 
-static int hostfs_mknod(void *fs, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device) {
+static int hostfs_mknod(void *fs, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device,
+                        const KernelNewOwner *owner) {
     KernelHostfs *hostfs = of(fs);
-    if (marker_type(mode)) return make_marker(hostfs, dir, path, mode, device);
+    if (marker_type(mode)) return make_marker(hostfs, dir, path, mode, device, owner);
     const KernelFsOps *ops = lower_ops(hostfs);
-    return ops->mknod ? ops->mknod(hostfs->fs, dir, path, mode, device) : -LINUX_EPERM;
+    return ops->mknod ? ops->mknod(hostfs->fs, dir, path, mode, device, owner) : -LINUX_EPERM;
 }
 
 // A marker moved or linked into another directory: that directory may hold one from now on.
@@ -199,17 +312,15 @@ static int64_t hostfs_readlink(void *fs, KernelFsNode dir, const char *path, cha
     KernelHostfs *h = of(fs);
     return lower_ops(h)->readlink(h->fs, dir, path, out, cap);
 }
-static int hostfs_mkdir(void *fs, KernelFsNode dir, const char *path, uint32_t mode) {
-    KernelHostfs *h = of(fs);
-    return lower_ops(h)->mkdir(h->fs, dir, path, mode);
-}
 static int hostfs_unlink(void *fs, KernelFsNode dir, const char *path, int remove_directory) {
     KernelHostfs *h = of(fs);
     return lower_ops(h)->unlink(h->fs, dir, path, remove_directory);
 }
-static int hostfs_symlink(void *fs, const char *target, KernelFsNode dir, const char *path) {
+// A host's own symbolic link keeps no record: the standard user's (refactor/15-credentials.md).
+static int hostfs_symlink(void *fs, const char *target, KernelFsNode dir, const char *path,
+                          const KernelNewOwner *owner) {
     KernelHostfs *h = of(fs);
-    return lower_ops(h)->symlink(h->fs, target, dir, path);
+    return lower_ops(h)->symlink(h->fs, target, dir, path, owner);
 }
 static int hostfs_link_file(void *fs, const GuestFdResource *file, KernelFsNode dir, const char *path) {
     KernelHostfs *h = of(fs);

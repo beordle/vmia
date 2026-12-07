@@ -446,7 +446,7 @@ static int writer_result = -1;
 static void *open_fifo_writer(void *unused) {
     (void)unused;
     KernelOpened opened;
-    writer_result = kernel_tmpfs_ops.open(&vfs.tmp, (KernelFsNode){0}, "fifo", KOPEN_WRONLY, 0, &opened);
+    writer_result = kernel_tmpfs_ops.open(&vfs.tmp, (KernelFsNode){0}, "fifo", KOPEN_WRONLY, 0, NULL, &opened);
     if (!writer_result) {
         const GuestFdResource *end = kernel_opened_resource(&opened);
         if (kernel_file_write(*end, "ready", 5, NULL) != 5) writer_result = -1;
@@ -508,7 +508,7 @@ static void test_tmpfile_and_fifo(void) {
     pthread_t thread;
     CHECK_EQ(pthread_create(&thread, NULL, open_fifo_writer, NULL), 0);
     KernelOpened opened;
-    CHECK_EQ(kernel_tmpfs_ops.open(&vfs.tmp, (KernelFsNode){0}, "fifo", KOPEN_RDONLY, 0, &opened), 0);
+    CHECK_EQ(kernel_tmpfs_ops.open(&vfs.tmp, (KernelFsNode){0}, "fifo", KOPEN_RDONLY, 0, NULL, &opened), 0);
     char text[8] = {0};
     const GuestFdResource *end = kernel_opened_resource(&opened);
     CHECK_EQ(end->ops->get_flags(end->metadata), KOPEN_LARGEFILE | KOPEN_RDONLY);

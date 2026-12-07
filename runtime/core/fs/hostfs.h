@@ -19,6 +19,11 @@
 // A host without an instance (no shared FIFOs) keeps the host's own FIFOs where it has them
 // (KernelHostfsLower.native_fifo), so that two processes still meet on one.
 //
+// A file is its owner's from the moment it has a name (KernelNewOwner, core/fs/fs.h): one whose owner
+// needs a record (anyone but the standard user, or special bits) is made with it in one step
+// (KernelHostfsLower.create), never named first and given its owner after, which another process
+// would see as the standard user's in between (postgres's backends, making one directory together).
+//
 // What it costs: stat, lookup and getdents read the block they read already. An open looks at what
 // it opened (one fstat, and the record of an empty plain file) only in a mount whose root says that
 // markers may be below it (KERNEL_OWNER_DIR_MARKERS, set before the first is made); a mount that
@@ -38,6 +43,9 @@
 struct Instance;
 struct KernelHostfs;
 
+enum { KERNEL_HOSTFS_STAGE_NONE, KERNEL_HOSTFS_STAGE_ROOT, KERNEL_HOSTFS_STAGE_DIRECTORY };
+enum { KERNEL_HOSTFS_STAGES = 1 }; // KernelHostfsLower.create: it must stage, and was not let
+
 typedef struct KernelHostfsLower {
     const KernelFsOps *ops;
     // The metadata block of `path` below `dir` ("" for `dir` itself), its last component not
@@ -49,6 +57,19 @@ typedef struct KernelHostfsLower {
     // type. Returns the type (KERNEL_S_IFIFO, KERNEL_S_IFSOCK) with the guest's stat of it in
     // *status, or 0 for any other file (a host FIFO of the host's own among them).
     uint32_t (*marker)(void *fs, const GuestFdResource *file, KernelStat *status);
+    // Makes `path` below `dir` (a new name: -LINUX_EEXIST when it is taken, and nothing replaced)
+    // a regular file or a directory, as `mode`'s type says, with permissions `mode` and metadata
+    // block `record`, in one step that no other process sees half done: the name appears with its
+    // record. A regular file is opened with `kflags` (without KOPEN_CREAT and KOPEN_EXCL) into *out,
+    // or closed when `out` is NULL. Where the host must build it under a name of its own first and
+    // rename it into place (a directory on a POSIX host; any file without unnamed files), `stage`
+    // says where: KERNEL_HOSTFS_STAGE_NONE, not at all (it answers KERNEL_HOSTFS_STAGES, and hostfs
+    // flags the root first); _ROOT, in a directory of its mount's root (-LINUX_EXDEV when that is on
+    // another of the host's file systems than `dir`); _DIRECTORY, in `dir` itself. Such names begin
+    // with ".vu~" (core/fs/namecodec.h). -LINUX_EOPNOTSUPP where it cannot do it in one step (no
+    // exclusive rename). Optional.
+    int (*create)(void *fs, KernelFsNode dir, const char *path, uint32_t mode, uint64_t kflags, const KernelOwner *record,
+                  KernelOpened *out, int stage);
     // The host keeps no permission bits (Windows): a record holds them all (KERNEL_OWNER_FULL_MODE).
     unsigned full_mode : 1;
     // The host has FIFOs of its own (mknod), for a process without an instance.
@@ -66,6 +87,8 @@ typedef struct KernelHostfs {
     struct Instance *instance; // whose FIFOs a FIFO marker opens; NULL, or one not joined yet: none
     const KernelBlockHooks *block;
     // KERNEL_OWNER_DIR_MARKERS of the root: -1 not read yet, 0 clear (as of `markers_seen`), 1 set.
+    // The root's KERNEL_OWNER_DIR_MARKERS and KERNEL_OWNER_DIR_NONLITERAL as last read (-1: not yet),
+    // at the instance's generation `markers_seen` (KernelSharedFifos.host_markers).
     _Atomic int markers;
     _Atomic uint32_t markers_seen;
 } KernelHostfs;
@@ -78,6 +101,9 @@ static inline const KernelFsOps *kernel_hostfs_ops(const KernelHostfs *hostfs) {
 // Whether a marker file may be below the mount's root (hostfs.h, "What it costs"): what an open
 // and a listing look at before they look for one.
 int kernel_hostfs_markers_possible(KernelHostfs *hostfs);
+// Whether anything below the mount's root may be other than its name and type say (a marker file, a
+// staging name of create's): what a listing looks at before it reads records (core/fs/listing.h).
+int kernel_hostfs_nonliteral_possible(KernelHostfs *hostfs);
 // The lower file system of a mount that is hostfs's over `lower`, or NULL for any other mount.
 void *kernel_hostfs_lower_of(const KernelFsOps *ops, void *fs, const KernelHostfsLower *lower);
 

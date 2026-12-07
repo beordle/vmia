@@ -21,6 +21,7 @@
 #include "core/fd/files.h"
 #include "core/event/waiter.h"
 
+#include <stdatomic.h>
 #include <sys/types.h>
 
 typedef struct {
@@ -37,6 +38,9 @@ typedef struct {
     // The hostfs over it (core/fs/hostfs.h), which its directories' listings ask whether a marker
     // file may be in them; NULL: none.
     KernelHostfs *hostfs;
+    // The mount's staging directory (".vu~staging" in the root) once a file was made there with its
+    // record (KernelHostfsLower.create); -1 before.
+    _Atomic int staging;
 } DirFs;
 
 extern const KernelFsOps dir_fs_ops;
