@@ -6,14 +6,12 @@
 // writes guest memory and stores the results.
 //
 // A thread's credentials are its process table record's (core/instance/process_table.h); the thread works
-// from its own copy, KernelTask.cred, which kernel_cred_commit keeps equal to the record. A host
-// without a table keeps only the copy.
+// from its own copy, KernelTask.cred, which kernel_cred_commit keeps equal to the record.
 
 #include "core/task/task.h"
 #include "core/instance/user_namespace.h"
 
 struct KernelProcessTable;
-struct KernelProcessTable *kernel_cred_table(const KernelProcess *process);
 int64_t kernel_sys_unshare(KernelTask *task, uint64_t flags);
 uint32_t kernel_cred_guest_id(const KernelTask *task, KernelIdType type, uint32_t canonical);
 uint32_t kernel_cred_canonical_id(const KernelTask *task, KernelIdType type, uint32_t id);

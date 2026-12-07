@@ -172,7 +172,7 @@ void kernel_signal_route_all(KernelProcess *process) {
 }
 
 static void disposition_changed(KernelProcess *process, int signal, LinuxSigAction action) {
-    kernel_ptable_caught_signal(kernel_cred_table(process), process->pid, signal,
+    kernel_ptable_caught_signal(kernel_process_table(process), process->pid, signal,
                                 action.handler != KERNEL_SIG_DFL && action.handler != KERNEL_SIG_IGN);
     if (signal == SIGCHLD_) kernel_process_sigchld_changed(process);
     route(process, signal);

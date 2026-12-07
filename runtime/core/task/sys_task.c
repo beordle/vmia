@@ -63,7 +63,7 @@ int kernel_clone_check_namespaces(const KernelTask *task, uint64_t flags) {
         !kernel_cred_effective_cap(kernel_task_cred(task), KERNEL_CAP_SYS_ADMIN))
         return -LINUX_EPERM;
     if (flags & UNIMPLEMENTED_NAMESPACES) return -LINUX_EINVAL;
-    if ((flags & (KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID)) && !kernel_cred_table(task->process))
+    if ((flags & (KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID)) && !kernel_process_table(task->process))
         return -LINUX_EINVAL;
     return 0;
 }

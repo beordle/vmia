@@ -26,20 +26,15 @@ struct KernelSignalDispositions;
 typedef struct KernelProcess {
     GuestMachine machine;
     // The guest's pid: what getpid returns, and the sender of the signals it sends. It comes from
-    // the instance's process table (core/task/sys_process.h), or from the host where the host
-    // controls its processes (host_process_control: macOS).
+    // the instance's process table (core/task/sys_process.h).
     int32_t pid;
     // The guest architecture's ABI (abi/guest_abi.h) and the host's primitives (core/host.h).
     // Without them, core/ leaves what needs them to the worker's operations: signal delivery,
     // rt_sigreturn, sigaltstack, sigsuspend, pause and rt_sigpending.
     const struct GuestAbi *abi;
     const Host *host;
-    // The instance owns shared objects. The host may still own guest-visible process control
-    // while the instance's membership table tracks object references.
+    // The instance whose process table has the process, and whose objects it shares.
     struct Instance *instance;
-    int host_process_control;
-    // The worker keeps native PIDs and registers their credentials in the shared table.
-    int host_user_namespaces;
     // The address space as the kernel sees it. The host owns the mappings behind it and changes
     // both together (HostMem; host/linux/memory.h, host/win32/memory.c, macOS's execution memory).
     GuestMemory *memory;

@@ -13,6 +13,7 @@
 #include "../net/identity.h"
 #include "../net/loopback.h"
 #include "core/task/sys_cred.h"
+#include "core/task/sys_process.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -264,16 +265,16 @@ static int userns_entry(ProcessEntry entry) {
 }
 
 static int userns_visible(void) {
-    return kernel_current && kernel_cred_table(kernel_current->process);
+    return kernel_current && kernel_process_table(kernel_current->process);
 }
 
 static int userns_target_id(int32_t pid, KernelUserNamespaceId *id) {
-    return userns_visible() ? kernel_ptable_userns_target(kernel_cred_table(kernel_current->process), pid,
+    return userns_visible() ? kernel_ptable_userns_target(kernel_process_table(kernel_current->process), pid,
                                                          kernel_cred_current(), id) : -LINUX_ENOENT;
 }
 
 static int pidns_target_id(int32_t pid, uint32_t *id) {
-    return userns_visible() ? kernel_ptable_pidns_target(kernel_cred_table(kernel_current->process), pid,
+    return userns_visible() ? kernel_ptable_pidns_target(kernel_process_table(kernel_current->process), pid,
                                                         kernel_cred_current(), id) : -LINUX_ENOENT;
 }
 

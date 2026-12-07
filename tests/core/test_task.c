@@ -72,7 +72,6 @@ static void check_clone(void) {
     KernelProcessTable table = {0};
     Instance instance = {.processes = &table};
     process.instance = &instance;
-    process.host_user_namespaces = 1;
     CHECK_EQ(kernel_clone_check_namespaces(&task, KERNEL_CLONE_NEWPID), 0);
     task.cred.cap_effective = 0;
     CHECK_EQ(kernel_clone_check_namespaces(&task, KERNEL_CLONE_NEWPID), -LINUX_EPERM);

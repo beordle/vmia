@@ -182,6 +182,12 @@ static int64_t create_task(KernelTask *task, int kind, const uint64_t args[6], v
 // it finds them written; a new process writes its own CHILD_SETTID.
 int64_t kernel_clone_guest(KernelTask *task, const GuestHost *host, KernelCloneArgs request, int kind) {
     const GuestMemory *memory = task->process->memory;
+    // A host that cannot run a child in the parent's memory (GuestHost.clone_fs_vfork) runs a
+    // vfork as a copy of the process: the child does what a vfork child may do (execve, _exit)
+    // in its copy, and only the parent does not wait for it.
+    const uint64_t vfork = KERNEL_CLONE_VM | KERNEL_CLONE_VFORK;
+    if (kind == KERNEL_TASK_PROCESS && !host->clone_fs_vfork && (request.flags & vfork) == vfork)
+        request.flags &= ~vfork;
     uint64_t flags = request.flags;
     int error = kernel_clone_check_namespaces(task, flags);
     if (error) return error;
@@ -197,7 +203,7 @@ int64_t kernel_clone_guest(KernelTask *task, const GuestHost *host, KernelCloneA
         CloneHost clone = {host};
         return kernel_clone_task(task, &request, kind, create_task, &clone);
     }
-    if ((flags & KERNEL_CLONE_PARENT) && !kernel_cred_table(task->process)) return -LINUX_EINVAL;
+    if ((flags & KERNEL_CLONE_PARENT) && !kernel_process_table(task->process)) return -LINUX_EINVAL;
     const uint64_t args[6] = {flags, request.stack, request.parent_tid, request.child_tid, request.tls};
     int64_t tid = operate(task, host, kind == KERNEL_TASK_THREAD ? GUEST_CLONE_THREAD : GUEST_FORK, args);
     if (tid < 0) return tid;

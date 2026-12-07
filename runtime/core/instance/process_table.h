@@ -14,8 +14,9 @@
 // (core/snapshot/snapshot_process_table.h), so its layout may change from one build to the next. The host
 // provides the memory: Linux maps
 // it MAP_SHARED before the first fork, Windows creates a section that each fork child inherits
-// (host/win32/fork.c), a supervisor keeps it in its own memory (macOS); in a process that is its
-// instance's only one, any memory will do.
+// (host/win32/fork.c), and macOS's supervisor makes a shared memory object that each worker maps
+// (host/darwin/instance_shared.c); in a process that is its instance's only one, any memory will
+// do.
 //
 // Locking. One lock word in the records guards all of them; it is taken by an atomic exchange
 // and held only while records change, never across a host call. It holds the guest pid of the
@@ -129,7 +130,6 @@ typedef struct {
     // the same objects in each ancestor namespace, outermost first, excluding the root.
     uint32_t pid_namespace;
     uint8_t sigchld_policy;
-    uint8_t core_wait; // the host acts as an observer; core owns the guest wait
     uint64_t caught_signals; // guest handlers, used to enforce namespace-init signal rules
     int64_t child_receiver; // native wake target for this process's child signal mailbox
     uint16_t ns_pid[KERNEL_PID_NS_DEPTH];
@@ -137,8 +137,6 @@ typedef struct {
     uint16_t ns_sid[KERNEL_PID_NS_DEPTH];
 } KernelPidRecord;
 
-// Identity retained for a native exit observer after the guest stops owning the process.
-// This runtime-only entry neither reserves the guest PID nor makes it waitable.
 // A SIGCHLD published for a process (KernelProcessTableHost.child_signal_mailbox), and the thread
 // it is for: the child's parent thread (KernelPidRecord.parent_tid, or the leader), which Linux's
 // do_notify_parent signals and complete_signal tries first.
@@ -159,13 +157,6 @@ typedef struct {
 typedef struct {
     uint32_t head, tail;
 } KernelQueuedSignals;
-
-typedef struct {
-    uint64_t identity;
-    int32_t parent, child;
-    uint32_t pid, uid; // as seen by the observing parent
-    uint8_t ignored;
-} KernelNativeExit;
 
 typedef struct {
     uint32_t id, parent;
@@ -215,8 +206,6 @@ typedef struct {
     KernelUserNamespaces user_namespaces; // owned by records, with the same interprocess lock
     uint32_t last_pid_namespace;
     KernelPidNamespace pid_namespaces[KERNEL_PID_NAMESPACES];
-    unsigned native_exits_used;
-    KernelNativeExit native_exits[KERNEL_PID_SLOTS];
     KernelChildSignal child_signals[KERNEL_PID_SLOTS]; // one pending standard SIGCHLD per recipient
     // Signals sent to processes, by the slot of the receiver's process record, from a pool:
     // queued[0..queued_used) have been handed out, the free ones are listed from queued_free.
@@ -231,11 +220,7 @@ enum { KERNEL_PID_TABLE_SETUID = 1 }; // execve honors set-user-ID bits (--allow
 typedef struct {
     int32_t pid;        // the process to tell
     int64_t host;       // its host process
-    int core_wait;     // this notice supplies status and the signal for a core-owned wait
     int mailbox;       // the signal is already pending in the recipient's shared mailbox
-    // The host's own kernel sends the signal (a native child of a host whose table keeps only
-    // core waits' SIGCHLD: KERNEL_CHILD_MAILBOX_CORE_WAIT); the table queues it otherwise.
-    int host_sends;
     int64_t child_receiver; // optional host wake target for SIGCHLD published in the table
     _Atomic uint32_t *events;
     int signal;         // 0: wake only
@@ -244,9 +229,8 @@ typedef struct {
 
 // What the host does for the table. Each member may be NULL where the host has no use for it.
 struct KernelSignalTarget;
-enum { KERNEL_CHILD_MAILBOX_ALL = 1, KERNEL_CHILD_MAILBOX_CORE_WAIT = 2 };
 typedef struct KernelProcessTableHost {
-    // Scope of SIGCHLD publication in the shared mailbox (KernelPidTable.child_signals): a
+    // Whether a child's SIGCHLD goes to the shared mailbox (KernelPidTable.child_signals): a
     // published signal's notice only wakes the recipient (KernelPidNotice.mailbox), whose host
     // hands it over with kernel_signal_receive_children, never as a signal of its own.
     int child_signal_mailbox;
@@ -329,19 +313,12 @@ int32_t kernel_ptable_add_process(KernelProcessTable *table, int32_t pid, int32_
 enum {
     KERNEL_CHILD_CLEAR_SIGHAND = 1, // keep explicit SIG_IGN, clear other dispositions and SIGCHLD flags
     KERNEL_CHILD_INHERIT_PARENT = 2, // inherit the creator's parent, wait owner and exit signal
-    KERNEL_CHILD_CORE_WAIT = 4, // relay host observations into core rather than waiting on the host PID
 };
 // The creator supplies the inherited process state, even if the child has a different parent.
 int32_t kernel_ptable_add_child(KernelProcessTable *table, int32_t pid, int32_t creator_tid, int exit_signal,
                                 int64_t host, unsigned options);
 // A new thread of process `tgid`: its tid, or -EAGAIN, -ESRCH.
 int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int64_t host_thread);
-// Registers collection of a native child's exit identity. The host supplies the status.
-int kernel_ptable_watch_native_exit(KernelProcessTable *table, int32_t parent, int32_t child, int64_t host,
-                                  uint64_t *identity);
-// Takes the identity once. With NULL, cancels the watch. Returns whether to post SIGCHLD.
-int kernel_ptable_take_native_exit(KernelProcessTable *table, int32_t parent, uint64_t identity,
-                                 LinuxSignalfdSiginfo *info);
 enum { KERNEL_SIGCHLD_IGNORE = 1, KERNEL_SIGCHLD_AUTOREAP = 2, KERNEL_SIGCHLD_NOSTOP = 4 };
 void kernel_ptable_sigchld(KernelProcessTable *table, int32_t pid, unsigned policy);
 int kernel_ptable_needs_child_receiver(KernelProcessTable *table, int32_t pid);
@@ -560,14 +537,6 @@ static inline KernelWaitSelector kernel_wait4_selector(int32_t pid) {
 // kernel_ptable_wait.
 int32_t kernel_ptable_wait_once(KernelProcessTable *table, int32_t caller, int32_t pid, int options,
                                 KernelWaitResult *out, uint32_t *events);
-// A host with both native waitable children and inline children can probe for
-// guest children without a host process while it gathers native wait events.
-int32_t kernel_ptable_wait_core(KernelProcessTable *table, int32_t caller, KernelWaitSelector selector,
-                                int options, KernelWaitResult *out);
-// A native status is owned by core even if the child still has a native process.
-static inline int kernel_pid_wait_in_core(const KernelPidRecord *record) {
-    return !record->host || record->core_wait;
-}
 // The same, sleeping until a child is ready unless KERNEL_WNOHANG: -EINTR when a signal `task`
 // can take arrives first. With KERNEL_WNOHANG it still waits for a zombie whose notice is going
 // out, since its SIGCHLD may already have arrived. Before it returns a child, the host hands over
@@ -577,14 +546,11 @@ int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, i
 
 // ---- Process groups, sessions and terminals -----------------------------------------------------
 
-// The job control operations, with the arguments of guest_jobs_apply: setpgid (target, argument
-// = pgid), getpgid and getsid (target, 0 for the caller), setsid; and, for terminal `terminal`,
-// what its ioctls and opens ask (macOS's supervisor: host/darwin/instance_jobs.c).
+// The job control operations: setpgid (target, argument = pgid), getpgid and getsid (target, 0 for
+// the caller), setsid; and, for terminal `terminal`, what its ioctls and opens ask.
 enum GuestJobOperation {
-    JOB_FORK, JOB_EXEC, JOB_GET_PARENT, JOB_GET_GROUP, JOB_GET_SESSION, JOB_SET_GROUP, JOB_SET_SESSION,
-    JOB_TTY_OPEN, JOB_TTY_PEER, JOB_TTY_LOCK, JOB_TTY_ATTACH, JOB_TTY_DETACH,
-    JOB_TTY_GET_GROUP, JOB_TTY_SET_GROUP, JOB_TTY_GET_SESSION, JOB_TTY_CURRENT, JOB_TTY_SET_SIZE,
-    JOB_TTY_GET_MODE, JOB_TTY_SET_MODE, JOB_TTY_BYTES, JOB_TTY_IDENTIFY,
+    JOB_EXEC, JOB_GET_PARENT, JOB_GET_GROUP, JOB_GET_SESSION, JOB_SET_GROUP, JOB_SET_SESSION,
+    JOB_TTY_ATTACH, JOB_TTY_DETACH, JOB_TTY_GET_GROUP, JOB_TTY_SET_GROUP, JOB_TTY_GET_SESSION, JOB_TTY_CURRENT,
 };
 
 // Returns 0 or a negative Linux errno, the answer in *value. JOB_TTY_DETACH (TIOCNOTTY) from the

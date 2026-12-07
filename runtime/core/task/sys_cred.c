@@ -21,14 +21,9 @@ const KernelCredentials *kernel_cred_current(void) { return kernel_task_cred(ker
 uint32_t guest_effective_uid(void) { return kernel_cred_current()->euid; }
 uint32_t guest_effective_gid(void) { return kernel_cred_current()->egid; }
 
-KernelProcessTable *kernel_cred_table(const KernelProcess *process) {
-    if (process && process->host_user_namespaces && process->instance) return process->instance->processes;
-    return kernel_process_table(process);
-}
-
 int64_t kernel_sys_unshare(KernelTask *task, uint64_t flags) {
     if (!flags) return 0;
-    KernelProcessTable *table = kernel_cred_table(task->process);
+    KernelProcessTable *table = kernel_process_table(task->process);
     if (flags != KERNEL_CLONE_NEWUSER || !table || task->tid != task->process->pid) return -LINUX_EINVAL;
     KernelCredentials cred;
     int error = kernel_ptable_new_user_namespace(table, task->tid, &cred);
@@ -39,7 +34,7 @@ int64_t kernel_sys_unshare(KernelTask *task, uint64_t flags) {
 static uint32_t translate_id(const KernelTask *task, KernelIdType type, uint32_t value, int to_guest) {
     KernelUserNamespaceId ns = kernel_task_cred(task)->user_namespace;
     if (!ns || value == UINT32_MAX) return value;
-    KernelProcessTable *table = kernel_cred_table(task->process);
+    KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) return UINT32_MAX;
     kernel_ptable_lock_word(table, &table->records->lock);
     const KernelUserNamespaces *store = &table->records->user_namespaces;
@@ -59,20 +54,20 @@ uint32_t kernel_cred_canonical_id(const KernelTask *task, KernelIdType type, uin
 }
 
 void kernel_cred_commit(KernelTask *task, const KernelCredentials *cred) {
-    KernelProcessTable *table = kernel_cred_table(task->process);
+    KernelProcessTable *table = kernel_process_table(task->process);
     if (table && task->tid > 0) kernel_ptable_set_cred(table, task->tid, cred);
     task->cred = *cred;
     task->has_cred = 1;
 }
 
 void kernel_cred_start(KernelTask *task) {
-    KernelProcessTable *table = kernel_cred_table(task->process);
+    KernelProcessTable *table = kernel_process_table(task->process);
     if (table) kernel_ptable_set_identity(table, kernel_identity());
     kernel_cred_commit(task, kernel_cred_initial());
 }
 
 void kernel_cred_adopt(KernelTask *task) {
-    KernelProcessTable *table = kernel_cred_table(task->process);
+    KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) return;
     KernelIdentity identity;
     kernel_ptable_identity(table, &identity);
@@ -220,7 +215,7 @@ int64_t kernel_sys_setgroups(KernelTask *task, uint64_t size, uint64_t list) {
     const KernelCredentials *current = kernel_task_cred(task);
     if (!kernel_cred_effective_cap(current, KERNEL_CAP_SETGID)) return -LINUX_EPERM;
     if (current->user_namespace) {
-        KernelProcessTable *table = kernel_cred_table(task->process);
+        KernelProcessTable *table = kernel_process_table(task->process);
         if (!table) return -LINUX_EPERM;
         kernel_ptable_lock_word(table, &table->records->lock);
         int allowed = kernel_userns_may_setgroups(&table->records->user_namespaces, current->user_namespace);
@@ -273,7 +268,7 @@ int64_t kernel_sys_capget(KernelTask *task, uint64_t header_address, uint64_t da
     if (header.pid < 0) return -LINUX_EINVAL;
     KernelCredentials cred = *kernel_task_cred(task);
     if (header.pid && header.pid != kernel_gettid(task)) {
-        KernelProcessTable *table = kernel_cred_table(task->process);
+        KernelProcessTable *table = kernel_process_table(task->process);
         KernelPidRecord record;
         int32_t target = kernel_ptable_pid_resolve(table, task->process->pid, header.pid);
         if (!table || !target || kernel_ptable_get(table, target, &record) || record.state == KERNEL_PID_ZOMBIE)

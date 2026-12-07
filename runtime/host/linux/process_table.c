@@ -159,6 +159,6 @@ pid_t linux_process_fork(LinuxProcessHost *process_host, KernelFiles *files, Ker
 }
 
 const KernelProcessTableHost linux_process_table_host = {
-    .child_signal_mailbox = KERNEL_CHILD_MAILBOX_ALL, .yield = yield_host, .alive = linux_host_alive,
+    .child_signal_mailbox = 1, .yield = yield_host, .alive = linux_host_alive,
     .wait = wait_children,
     .collect = reap_host_children, .notify = notify_parent, .receive = receive_children};

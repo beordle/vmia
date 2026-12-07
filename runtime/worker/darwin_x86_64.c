@@ -50,7 +50,6 @@ static struct {
     X86InsnPolicy policy;
     pthread_mutex_t lock; // the process lock
     unsigned threads;     // live guest threads
-    unsigned next_tid;    // the last tid of the process's own (darwin_guest_thread_id)
     int polling;          // the engine checks for safe points (more than one thread ever)
     int exec_pending;     // execve replaced the program: the thread starts it as the call ends
     GuestAddress exec_entry, exec_stack;
@@ -173,8 +172,7 @@ static int exec_program(KernelProgram *program) {
         darwin_x86_memory_destroy(&next_space);
         return error;
     }
-    if (kernel_cred_current()->user_namespace) kernel_process_exec(kernel_current, &program->exec);
-    darwin_guest_on_exec();
+    darwin_guest_on_exec(&program->exec);
     reset_shadow(worker.polling);
     darwin_x86_memory_destroy(&worker.space);
     worker.memory = next_memory;
@@ -236,13 +234,7 @@ static int64_t clone_thread(KernelTask *current, const uint64_t args[6]) {
     child->clear_tid = args[0] & KERNEL_CLONE_CHILD_CLEARTID ? args[3] : 0;
     x86_shadow_thread_clone(&child->state, &parent->state, NULL, args[1]);
     if (args[0] & KERNEL_CLONE_SETTLS) child->state.fs_base = args[4];
-    int32_t tid = darwin_guest_thread_id(&child->thread.task, (int32_t)++worker.next_tid);
-    if (tid < 0) {
-        kernel_seccomp_clear(&child->thread.task);
-        free(child);
-        return tid;
-    }
-    child->thread.tid = tid;
+    child->thread.tid = (int32_t)args[5]; // the table's (kernel_clone_task)
     pthread_t host;
     int error = darwin_guest_create_host_thread(&host, start_thread, child);
     if (error) {
@@ -299,7 +291,6 @@ static void fork_child_returns(X86Thread *thread, const GuestSyscall *call, Gues
     pthread_mutex_init(&worker.lock, NULL);
     pthread_mutex_lock(&worker.lock);
     worker.threads = 1;
-    worker.next_tid = (unsigned)thread->thread.tid;
     reset_shadow(1);
     KernelCloneArgs request = {0};
     if (call->number == 56) kernel_clone_decode(GUEST_X86_64, call->args, &request);
@@ -388,7 +379,6 @@ int main(int argc, char **argv) {
     worker.host = darwin_guest_host;
     worker.host.operation = operation;
     worker.host.mmap_noreplace_collision = mmap_noreplace_collision;
-    worker.next_tid = (unsigned)main_thread.thread.tid;
     KernelProcess *process = darwin_guest_process();
     if (kernel_signal_set_cpu(process, &worker.model)) return report("cannot configure Linux x86-64 signal frames");
 

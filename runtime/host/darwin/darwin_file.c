@@ -8,6 +8,7 @@
 #include "tty_mode.h"
 #include "../../core/errno_map.h"
 #include "core/fd/files.h"
+#include "core/task/sys_process.h"
 #include "../posix/host_file.h"
 
 #include <errno.h>
@@ -163,8 +164,7 @@ static int terminal_flags(int fd, uint64_t kflags) {
 
 static const uint64_t TERMINAL_FLAGS = KOPEN_ACCMODE | KOPEN_NOCTTY | KOPEN_NONBLOCK | KOPEN_LARGEFILE | KOPEN_CLOEXEC;
 
-// A new open file of terminal `number`'s slave side, which becomes the caller's controlling
-// terminal unless it is write-only or KOPEN_NOCTTY says otherwise.
+// A new open file of terminal `number`'s slave side.
 static int open_peer(uint32_t number, uint64_t kflags, GuestFdResource *out) {
     unsigned access = (unsigned)(kflags & KOPEN_ACCMODE);
     if (access > 2 || (kflags & ~TERMINAL_FLAGS)) return -LINUX_EINVAL;
@@ -178,10 +178,8 @@ static int open_peer(uint32_t number, uint64_t kflags, GuestFdResource *out) {
         close(fd);
         return error;
     }
-    if ((error = terminal_file(fd, number, -1, out))) return error;
-    if (access != 1 && !(kflags & KOPEN_NOCTTY))
-        job_call((JobRequest){.operation = JOB_TTY_ATTACH, .terminal = number}, -1, NULL, NULL);
-    return 0;
+    // Whether the caller takes it as its controlling terminal is the kernel's (kernel_terminal_opened).
+    return terminal_file(fd, number, -1, out);
 }
 
 // A new terminal, of which the caller gets the master side.
@@ -199,6 +197,23 @@ static int open_master(uint64_t kflags, GuestFdResource *out) {
         return error;
     }
     return terminal_file(fd, (uint32_t)number, lifetime[1], out);
+}
+
+// The instance's terminals keep their job control in the process table, by the guest's groups and
+// sessions (core/task/sys_process.h, "Terminals"), as a Linux host's do. A terminal's id there is
+// the device number Linux gives /dev/pts/N (new_encode_dev), N the instance's number of it.
+enum { PTS_MAJOR = 136 };
+
+static uint32_t terminal_id(uint32_t number) {
+    return (number & 0xff) | ((uint32_t)PTS_MAJOR << 8) | ((number & ~0xffu) << 12);
+}
+
+static uint32_t terminal_number(uint32_t id) { return (id & 0xff) | ((id >> 12) & ~0xffu); }
+
+static uint32_t file_terminal(void *object, int *master) {
+    const DarwinFile *file = object;
+    *master = file->kind == GUEST_FILE_PTY_MASTER;
+    return file->terminal ? terminal_id(file->terminal) : 0;
 }
 
 static int64_t terminal_ioctl(DarwinFile *file, uint32_t request, void *argument) {
@@ -222,31 +237,13 @@ static int64_t terminal_ioctl(DarwinFile *file, uint32_t request, void *argument
         memcpy(&kflags, argument, sizeof(kflags));
         GuestFdResource peer;
         int error = open_peer(file->terminal, kflags, &peer);
-        return error ? error : guest_fd_add(host.table, peer, kflags & KOPEN_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
+        if (error) return error;
+        if ((kflags & KOPEN_ACCMODE) != KOPEN_WRONLY && !(kflags & KOPEN_NOCTTY))
+            kernel_terminal_opened(kernel_current, &peer);
+        return guest_fd_add(host.table, peer, kflags & KOPEN_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
     }
-    case KERNEL_TIOCSCTTY:
-        if (master) return -LINUX_ENOTTY;
-        if ((fcntl(fd, F_GETFL) & O_ACCMODE) == O_WRONLY) return -LINUX_EPERM;
-        job.operation = JOB_TTY_ATTACH;
-        return job_call(job, -1, NULL, NULL);
-    case KERNEL_TIOCNOTTY:
-        if (master) return -LINUX_ENOTTY;
-        job.operation = JOB_TTY_DETACH;
-        return job_call(job, -1, NULL, NULL);
-    case KERNEL_TIOCGPGRP:
-    case KERNEL_TIOCGSID: {
-        job.operation = request == KERNEL_TIOCGPGRP ? JOB_TTY_GET_GROUP : JOB_TTY_GET_SESSION;
-        int64_t result = job_call(job, -1, NULL, NULL);
-        if (result < 0) return result;
-        value = (int32_t)result;
-        memcpy(argument, &value, sizeof(value));
-        return 0;
-    }
-    case KERNEL_TIOCSPGRP:
-        if (master) return -LINUX_ENOTTY;
-        job.operation = JOB_TTY_SET_GROUP;
-        memcpy(&job.argument, argument, sizeof(job.argument));
-        return job_call(job, -1, NULL, NULL);
+    // TIOCSCTTY, TIOCNOTTY, TIOCGPGRP, TIOCSPGRP and TIOCGSID are the process table's
+    // (file_terminal).
     case KERNEL_TIOCSWINSZ:
         job.operation = JOB_TTY_SET_SIZE;
         memcpy(job.window, argument, sizeof(job.window));
@@ -594,6 +591,7 @@ const KernelFileOps darwin_file_ops = {
     .getdents = file_getdents,
     .ftruncate = file_ftruncate,
     .ioctl = file_ioctl,
+    .terminal = file_terminal,
     .set_flags = file_set_flags,
     .get_flags = file_get_flags,
     .stat = file_stat,
@@ -849,8 +847,9 @@ static int devices_open(void *opaque, KernelFsNode dir, const char *path, uint64
     uint32_t number = 0;
     switch (device_name(path, &number)) {
     case TERMINAL_CURRENT: {
-        int64_t current = job_call((JobRequest){.operation = JOB_TTY_CURRENT}, -1, NULL, NULL);
-        return current < 0 ? (int)current : open_peer((uint32_t)current, kflags | KOPEN_NOCTTY, &out->resource);
+        int64_t current = kernel_terminal_controlling(kernel_current);
+        return current < 0 ? (int)current : open_peer(terminal_number((uint32_t)current), kflags | KOPEN_NOCTTY,
+                                                      &out->resource);
     }
     case TERMINAL_NEW: return open_master(kflags, &out->resource);
     case TERMINAL_PEER: return open_peer(number, kflags, &out->resource);

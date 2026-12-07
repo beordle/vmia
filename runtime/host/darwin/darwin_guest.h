@@ -9,11 +9,14 @@
 #include "core/snapshot/snapshot.h"
 
 extern GuestHost darwin_guest_host;
-void darwin_guest_child_notice(void *context, const KernelPidNotice *notice);
+// The process's children as the instance's table sees them (darwin_guest.c, "Host children"):
+// what the relay does at each service, with the process lock taken; and the table host's
+// collect, wait and receive (core/instance/process_table.h, KernelProcessTableHost), under it.
 void darwin_guest_service_children(void);
+void darwin_guest_collect_children(void);
+int darwin_guest_wait_children(KernelTask *waiter, _Atomic uint32_t *events, uint32_t seen);
+void darwin_guest_receive_child_signals(void);
 void darwin_guest_after_fork_ready(void);
-int darwin_guest_import_child_exit(int32_t pid, int64_t host, uint64_t identity, int status,
-                                    uint64_t user_ns, uint64_t system_ns);
 int64_t darwin_inline_child_operation(KernelTask *caller, GuestOperation op, const uint64_t args[6]);
 const struct GuestSockets *darwin_guest_sockets(void);
 // The engine that runs the process's guest code (fixed_native.c for AArch64 guests, x86_engine.c for
@@ -63,7 +66,8 @@ typedef struct {
 // start with the worker's standard streams, and its files are on the mount table (darwin_file.h,
 // proxy_fs.h), whose host directories the launcher on `broker` holds (-1: the guest has none).
 KernelProcess *darwin_guest_process(void);
-int32_t darwin_guest_thread_id(const KernelTask *task, int32_t candidate);
+// A new thread's tid, from the instance's table, with the credentials of `task`.
+int32_t darwin_guest_thread_id(const KernelTask *task);
 int darwin_guest_init(GuestMemory *memory, int broker, const DarwinGuestEngine *engine,
                       pthread_mutex_t *process_lock, int restoring);
 void darwin_guest_checkpoint_save(KernelSnapshotSave *save);
@@ -98,7 +102,8 @@ DarwinGuestThread *darwin_guest_thread_find(int32_t tid);
 void darwin_guest_kick(DarwinGuestThread *thread);
 
 void darwin_guest_image(uint64_t base, size_t size, uint64_t brk);
-void darwin_guest_on_exec(void);
+// execve replaced the program with `program` (core/task/sys_process.h, kernel_process_exec).
+void darwin_guest_on_exec(const KernelExec *program);
 void darwin_guest_on_exit(int status);
 // A signal's number on the other system, or 0 where it has none.
 int darwin_linux_to_darwin_sig(int lsig);
