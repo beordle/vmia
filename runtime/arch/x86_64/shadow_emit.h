@@ -202,6 +202,16 @@ typedef struct {
     // The instruction set the guest is held to (abi/isa_policy.h); NULL holds it to none.
     const struct GuestIsaPolicy *isa;
     int immutable;              // Non-zero for read-only RX code (allows direct jump patching)
+    // Non-zero for a block translated ahead of time (with `immutable`), whose code nothing writes
+    // once it is placed, as a host that forbids writing code (iOS) requires: its indirect branches
+    // and returns have no inline target site (emit_inline_compare, which the engine learns by
+    // rewriting it) and go straight to the lookup, as a mutable block's do; and the stubs of its
+    // direct exits look the target up as a mutable block's do (emit_indirect_exit_const) instead
+    // of asking the engine to link the exit. The exits are still reported, with their rel32
+    // aligned (X86TranslateResult.exits): whoever lays the translations out links them there,
+    // before anything runs. Decided as the block is translated: the code of a block without it
+    // is the same, byte for byte.
+    int ahead_of_time;
     // Non-zero when the host builds exception frames (for faults and single steps) on the
     // thread's own stack, right below the guest's red zone or even in it (Windows): translated
     // code then keeps nothing it still needs below RSP (x86_64_staging_jump). Elsewhere it keeps

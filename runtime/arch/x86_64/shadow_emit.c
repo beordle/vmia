@@ -38,6 +38,7 @@ typedef struct {
     uintptr_t cell_top;
     size_t cell_count;
     int immutable;
+    int ahead_of_time; // X86TranslateRequest.ahead_of_time
     int frames_on_stack; // X86TranslateRequest.frames_on_stack
     int overflow;
     // 8-byte constants the block reads RIP-relative, placed after its code: where each disp32 is
@@ -247,6 +248,11 @@ enum { STAGE_BYTES = 160, STAGE_TARGET = 0, STAGE_RDX = 8, STAGE_RCX = 16, STAGE
 static int32_t stage_lowering(const X86Emit *e) { return e->frames_on_stack && !e->compat ? STAGE_BYTES : 0; }
 // A staging slot, from RSP meanwhile.
 static int32_t stage_slot(const X86Emit *e, int32_t slot) { return slot - STAGE_BYTES + stage_lowering(e); }
+
+// Whether the block's indirect branch or return compares its target inline first
+// (emit_inline_compare): an immutable block's, unless it is translated ahead of time, whose code
+// the engine never rewrites to learn the site's target (X86TranslateRequest.ahead_of_time).
+static int inline_sites(const X86Emit *e) { return e->immutable && !e->ahead_of_time; }
 
 // Emit: mov dst, src (64-bit).
 static void emit_mov_rr(X86Emit *e, unsigned dst, unsigned src) {
@@ -899,7 +905,7 @@ static void emit_direct_exit_stub(X86Emit *e, DirectExit ex) {
     int32_t rel = (int32_t)((int64_t)e->len - (int64_t)(ex.rel_pos + 4));
     memcpy(e->buf + ex.rel_pos, &rel, 4);
 
-    if (!e->immutable) {
+    if (!e->immutable || e->ahead_of_time) {
         emit_indirect_exit_const(e, ex.target_rip);
         return;
     }
@@ -1238,8 +1244,9 @@ static void emit_indirect_target(X86Emit *e, const unsigned char *raw, const X86
 // `call r/m64` (FF /2) or `jmp r/m64` (FF /4): loads the target (emit_indirect_target), then jumps
 // there. Touches no RFLAGS and nothing in the red zone.
 //
-// In an immutable block the target goes to rcx and is compared with the site's first target
-// inline (emit_inline_compare); otherwise it goes to rax and to the lookup (emit_indirect_jump).
+// Where the block has inline target sites (inline_sites) the target goes to rcx and is compared
+// with the site's first target inline (emit_inline_compare); otherwise it goes to rax and to the
+// lookup (emit_indirect_jump).
 static void emit_indirect_rm(X86Emit *e, const unsigned char *raw, const X86Decoded *d,
                              uint64_t guest_next_rip, int is_call) {
     X86SiteKind kind = is_call ? X86_SITE_CALL : X86_SITE_JMP;
@@ -1249,7 +1256,7 @@ static void emit_indirect_rm(X86Emit *e, const unsigned char *raw, const X86Deco
     int32_t lowered = stage_lowering(e) ? stage_lowering(e) + (is_call ? 8 : 0) : 0;
     int32_t before_push = is_call && !lowered ? 8 : 0;
     emit_move_rsp(e, -lowered);
-    if (e->immutable) {
+    if (inline_sites(e)) {
         emit_store_rsp(e, 1, stage_slot(e, STAGE_RCX) - before_push);
         emit_indirect_target(e, raw, d, guest_next_rip, lowered, 1, stage_slot(e, STAGE_RCX) - before_push);
         if (is_call && lowered) {
@@ -1722,6 +1729,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .shared_cells_slot = req->shared_cells_slot,
         .cell_top = req->cell_top,
         .immutable = req->immutable,
+        .ahead_of_time = req->ahead_of_time,
         .frames_on_stack = req->frames_on_stack,
         .overflow = 0,
         .inline_site = {.narrow = req->guest_rip < X86_INLINE_NARROW_LIMIT},
@@ -1999,11 +2007,12 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             // RSP goes where emit_indirect_jump wants it, stage_lowering below the guest's after
             // the ret, with the return address and the slots above it all along when the
             // host builds exception frames on the stack; the return address is then
-            // stage_lowering - 8 bytes from RSP. An immutable block compares it with the site's
-            // first target in rcx (emit_inline_compare), a mutable one looks it up in rax.
+            // stage_lowering - 8 bytes from RSP. A block with inline target sites (inline_sites)
+            // compares it with the site's first target in rcx (emit_inline_compare), another looks it
+            // up in rax.
             int32_t to_staging = 8 - stage_lowering(&e);
-            unsigned reg = e.immutable ? 1 : 0;
-            int32_t slot = stage_slot(&e, e.immutable ? STAGE_RCX : STAGE_RAX);
+            unsigned reg = inline_sites(&e) ? 1 : 0;
+            int32_t slot = stage_slot(&e, inline_sites(&e) ? STAGE_RCX : STAGE_RAX);
             // Reading the return address faults for the ret (a stack the guest unmapped): its
             // register is back from the slot. After a pop_extra the ret's own first instruction
             // has read it already.
@@ -2018,7 +2027,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
                 emit_load_rsp(&e, reg, 0);
                 emit_move_rsp(&e, to_staging);
             }
-            if (e.immutable) {
+            if (inline_sites(&e)) {
                 emit_inline_compare(&e, X86_SITE_RET);
                 emit_inline_lookup(&e, -to_staging, X86_SITE_RET);
             } else {
