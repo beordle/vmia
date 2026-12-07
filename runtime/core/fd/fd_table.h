@@ -396,7 +396,10 @@ void guest_file_release(GuestFileDescription *file);
 // not yet reached zero (guest_file_try_retain). Finding a description's wrapper or else making
 // one is one step under `adopting` (guest_description_adopt_lock): two receivers of one
 // description would otherwise make two wrappers, the first of which would let go of the
-// process's one hold while the second still needs it.
+// process's one hold while the second still needs it. For the same reason a wrapper lets go of the
+// hold under it too (guest_description_put). "The process" here is the host process: where it
+// runs several guest processes (refactor/22-single-process.md, section 15), the wrappers, the
+// entries and the hold are its, and the guest processes have locks of their own.
 typedef struct {
     GuestFileDescription **entries; // `capacity` of them, by object index
     uint32_t capacity;
@@ -422,6 +425,17 @@ GuestFileDescription *guest_description_peek(const GuestDescriptionFiles *files,
 // the process's locks meanwhile (kernel_block_begin), as guest_file_position_lock does.
 void guest_description_adopt_lock(GuestDescriptionFiles *files);
 void guest_description_adopt_unlock(GuestDescriptionFiles *files);
+struct KernelObjects;
+// `wrapper`, whose last reference has gone, was the process's wrapper of description `id`: it is
+// not any more, and the process lets go of its one hold of the description (kernel_object_put),
+// unless it has made another wrapper of it meanwhile. A finder does not take a wrapper on its way
+// out (guest_file_try_retain), so a right received while the last descriptor of the description
+// closes in another thread makes a new wrapper, which holds the description by the process's same
+// one hold: the old wrapper must not let go of it then. Under `adopting` (or in the thread that
+// holds it, while making a wrapper): either the new wrapper is published by now, or it is made
+// after the hold went, and takes it again. Without `files`, the hold goes. Whether it went.
+int guest_description_put(GuestDescriptionFiles *files, struct KernelObjects *objects, KernelObjectId id,
+                          const GuestFileDescription *wrapper);
 // A reference to `file` unless its last one has gone already: `file`, or NULL. For a finder that
 // keeps `file` from being freed by other means (a lock its release takes).
 GuestFileDescription *guest_file_try_retain(GuestFileDescription *file);

@@ -1269,26 +1269,10 @@ expect bad-cpu 125 $run --cpu armv8 --root / "$out/smoke" insn
 if command -v python3 >/dev/null 2>&1; then
     expect net 0 env ZIG="$zig" sh "$here/../net/run.sh" linux "$vmia" "$out/net"
     # The same with every guest process in one host process, whose broker, a thread of it, makes
-    # the proxied connections (refactor/13-broker.md, section 13). Known to fail there, as they did
-    # with the broker process: an internet socket shared with a child of the same host process
-    # (fork, exec, SCM_RIGHTS) while its datagrams queue or its connection is made
-    # (90-known-defects.md, "Internet sockets shared within one host process"). Any other failure
-    # fails the test.
-    net_window() {
-        env ZIG="$zig" ELFRUN_WINDOW=1 sh "$here/../net/run.sh" linux "$vmia" "$out/net-window" || :
-    }
-    expect net-window 0 net_window
-    # The known failures depend on timing (tcp-scm-direct sometimes passes), so any of them may
-    # fail or pass; nothing else may fail.
-    net_window_known='udp-fork udp-exec tcp-scm-direct tcp-scm http-tcp-scm'
-    net_window_unexpected() {
-        sed -n 's/^net tests (linux) failed: //p' "$out/net-window.out" | tr ' ' '\n' | while read -r name; do
-            case " $net_window_known " in *" $name "*) ;; *) printf 'unexpected: %s\n' "$name" ;; esac
-        done | grep . && return 0
-        grep -v -e '^net-[a-z-]*: FAILED' -e '^net tests (linux) failed: ' -e '^net tests (linux): [0-9]* passed$' \
-            -e '^ ' -e ': ok$' "$out/net-window.out"
-    }
-    expect net-window-unexpected 1 net_window_unexpected
+    # the proxied connections (refactor/13-broker.md, section 13), and where an internet socket
+    # that fork, exec or SCM_RIGHTS shares stays one open file description of that host process
+    # (refactor/22-single-process.md, 15.6).
+    expect net-window 0 env ZIG="$zig" ELFRUN_WINDOW=1 sh "$here/../net/run.sh" linux "$vmia" "$out/net-window"
 else
     printf 'net: skipped (no python3 for the SOCKS5 server)\n'
 fi
