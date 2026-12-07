@@ -451,3 +451,72 @@ x86-64 的翻译器（`arch/x86_64/window.c`）：GS 基址是窗口基址，gue
 2. **x86 的借用寄存器**：在块内做活跃性分析，借用之后会被整体写掉的寄存器，就不必保存和恢复；或者像第 4.2 节的 `reg` 变体那样保留一个寄存器。
 3. **小块的表成本（已做）**：建表和分配落点是与宿主无关的通用模块（`core/mm/guest_window.{h,c}`），宿主只提供几个原语（`GuestWindowHost`）。没有落点的块，表项是 2^63（宿主地址不规范，访问必然出错）。表按页懒建：翻译出的代码读到还没建的页会出错，宿主就把整页在别处建好、原子换入，再重试。16 MiB 块的表原来要 128 MiB，现在比 1 GiB 块只多约 64 KiB；2 MiB 块也能用。落点按组预留（Linux 每次 64 GiB），这样 arena 外相邻的映射在宿主上也连续。
 4. **arm64 翻译器**：同一张表、同一个提供者，翻译成 `ubfx`/`ldr`/`add`。
+
+## 15. 一个宿主进程里的多个 guest 进程：进程内 fork 和 execve（设计）
+
+第 13 节下一步的第 3 步。目标是所有宿主都能用的一套机制：Linux、macOS、Windows x64/ARM64，以后的 iOS（那里根本没有宿主 fork）；x86-64 和 arm64 的 guest 都走它。今天只在 Linux x86-64 的窗口模式（`ELFRUN_WINDOW`）里实现和测试，其余宿主只写到接口能实现为止。
+
+### 15.1 分工
+
+机制在 core，写一次；宿主只给原语；架构的差别只在引擎回调里。
+
+| 层 | 拥有 | 不知道 |
+| --- | --- | --- |
+| core（`core/mm/mm.c` 的 `mm_fork_copy`，`core/task/process_set.{h,c}`，`core/task/sys_process.c`、`sys_signal.c`） | 按区域把一个地址空间拷进另一个（共享映射保持共享）；fork 子进程的进程状态（处理方式、描述符表、文件状态、凭据、信号掩码、seccomp）；一个 guest 进程单独结束（标记、踢线程、最后一个线程拆掉进程、退出状态经进程表交给父进程）；宿主进程里各 guest 进程的登记、信号的分发和 relay 的扇出 | 窗口、宿主、x86 |
+| 宿主原语（`core/mm/guest_window.h` 的 `GuestWindowHost`，`core/mm/mm.h` 的 `MmHost`，`core/host.h` 的 `HostProc`、`HostThread`） | 预留、映射、解除、保护窗口里的一段；把另一个窗口里的共享映射再映射一次（`MmHost.share`）；释放预留（`GuestWindowHost.release`）；起宿主线程；踢线程 | 进程、信号的语义 |
+| 引擎（`LinuxEngine` 和它在别的宿主上的对应物） | 一个地址空间的翻译：`open`、`close`（丢掉翻译、可复用）；`fork`：子线程的状态是父线程的、clone 在子进程里返回 0、跑在子进程的空间里（栈指针按子进程的窗口换算） | 进程 |
+| worker | 把上面三样拼起来：`WorkerProcess` 是一个 guest 进程的 `KernelProcess` 加它的空间、引擎空间、描述符表、信号部分 | |
+
+### 15.2 宿主原语
+
+- `MmHost.share(space, start, size, access, from, from_start)`：`space` 里 `[start, start+size)` 映射成 `from` 的 `[from_start, …)` 那段共享映射的同一份内存。Linux：`mremap(old, 0, size, MREMAP_MAYMOVE|MREMAP_FIXED, new)`（旧长度 0 对共享映射是"再映射一次"）；macOS：`mach_vm_remap(..., copy=FALSE, VM_INHERIT_SHARE)`；Windows：同一个 section 再 `MapViewOfFile3` 进占位预留（`VirtualAlloc2` 的 `MEM_RESERVE_PLACEHOLDER`，先 `VirtualFree(MEM_PRESERVE_PLACEHOLDER)` 拆出那一段）。按窗口分段（`guest_window_each_piece`）调用，两边各自的段可能不一样长，core 取两者较短的。
+- `GuestWindowHost.release(at, size)`：还回一段预留（Linux `munmap`，macOS `mach_vm_deallocate`，Windows `VirtualFree(MEM_RELEASE)`）。`guest_window_destroy` 用它还回窗口：线性窗口一整段；分块窗口每个有落点的块（从 reverse 表找）、表的预留和 `ready`。
+- 私有内存的拷贝不要新原语：`MmHost.map`（匿名、可写）、`memcpy`、`MmHost.protect`。
+- 线程：`HostThread.interrupt`（踢）已有；起线程是 worker 的（Linux：`pthread_create`，Windows：`CreateThread`），不进 core。
+
+### 15.3 core 的部分
+
+- **`mm_fork_copy(child, parent)`**：对父进程的每个区域和栈：`GUEST_DONTFORK` 跳过；`GUEST_SHARED` 用 `MmHost.share`；其余在子进程里映射匿名可写内存，按两边窗口里宿主上连续的段拷贝可读的页（`GUEST_WIPEONFORK` 留零），再保护成区域的权限；区域表照抄（对象和偏移一起，对象的持有按宿主进程记，见 15.6）。这一步只读父进程的内存：调用者持有父进程的地址空间锁（fork 本来就在 `KSYS_LOCK_ALL` 里）。拷贝是 memcpy，没有写时复制：每 100 MB 约 10 ms（第 7.1 节）。
+- **进程状态**（`kernel_process_fork_state`）：和 `kernel_vfork_start` 给 vfork 子进程的一样，只是子进程有自己的地址空间、自己的线程：处理方式（`CLONE_CLEAR_SIGHAND` 清空）、`ignored`、信号帧布局、vDSO 的 sigreturn、描述符表的拷贝（打开文件描述共享，引用计数）、`KernelFiles` 的拷贝（工作目录、umask、mount 表）、子线程的 `KernelTask`（掩码、凭据、seccomp、名字、altstack 来自父线程，没有待处理的信号，没有定时器）。`CLONE_PIDFD` 的描述符在子进程的表里关掉（`KERNEL_PIDFD_CLONING`，宿主 fork 由 `after_fork` 关）。
+- **单独结束一个 guest 进程**：
+  - `HostProc.end_alone(process, signal)`（可选）：信号的默认动作要结束进程时，core 先问它；宿主进程里有别的 guest 进程、而这个不是宿主进程的根时，它返回 1，core 不再结束宿主进程。今天的 `HostProc.default_action` 不变，根进程和普通模式照旧。
+  - `kernel_process_end_request(process, status)`：记下退出状态（第一个赢），敲门铃；异步信号安全，所以信号处理函数里也能调。`kernel_process_end_apply(process)`：在进程的 SIGNAL 锁下把所有线程标成 `exiting`、给它们挂一个 SIGKILL（让阻塞的等待醒来），踢它们。relay、`exit_group`、安全点和系统调用出口都调它。
+  - 线程在系统调用出口和安全点看到 `exiting` 就结束（今天 execve 用的同一条路）。最后一个线程拆掉进程：从登记里拿掉，释放地址空间（对象的持有随映射走），关描述符（管道的另一端看到 EOF），`kernel_process_exit`（进程表记下退出状态，通知父进程，SIGCHLD 经子信号信箱），关引擎空间，释放窗口。
+- **登记和信号**（`KernelProcessSet`，每个宿主进程一份）：宿主进程跑的 guest 进程列表、根进程（宿主进程是为它起的：它结束时宿主进程结束，和今天一样，也就是实例的 1 号进程结束时整个实例结束）。门铃的 relay 扇出到每个进程（`kernel_process_set_relay`，代替单个 `kernel_signal_relay`）。宿主的信号处理表整个宿主进程只有一张：多进程时宿主捕获所有信号（`HostProc.route_signal` 不再设 `SIG_IGN`），core 按目标分发：线程自己引起的（SIGPIPE、SIGXFSZ）给线程所在的 guest 进程；终端的信号记在登记上，relay 交给前台进程组里的每个进程；从实例外面发给宿主进程的（broker 转来的 SIGTERM、SIGHUP）给根进程。实例里进程之间的信号本来就走进程表（`kernel_process_signal`），按 guest pid 排队，relay 把它交给对应的进程，不需要改。
+- **快照**：登记里多于一个进程时拒绝（`no snapshot: ...`）。
+
+### 15.4 execve
+
+普通进程的 execve 本来就是"在同一个宿主进程里换程序"（`exec_program`：结束别的线程、`LinuxEngine.exec` 丢掉翻译、`linux_memory_reset` 解除所有映射、装入新程序），窗口模式下就在调用者自己的窗口里，不需要改。要改的是 vfork 子进程：今天它的 execve 交给 zygote 的干净 worker 或者宿主 fork。多进程时它变成"不拷贝内存的进程内 fork 加 execve"：新的空窗口，vfork 子进程的 `KernelProcess` 状态和描述符表移进新进程，在新窗口里装入程序，起一个宿主线程从入口开始跑，调用线程回到父进程（`kernel_vfork_join` 得到的宿主标识就是本宿主进程）。vfork 子进程的 `_exit` 和被信号杀死用 `kernel_vfork_exit`，只在进程表里结束，不建宿主进程。
+
+### 15.5 x86-64 和 arm64 只差引擎回调
+
+core 和登记不看寄存器。架构相关的全在引擎里：
+
+| 回调 | x86-64（`engine/shadow/x86_64.c`） | arm64（`engine/shadow/aarch64.c`，另一个工作区正在接） |
+| --- | --- | --- |
+| `fork(parent, child, child_space)` | 拷贝 `X86ThreadState`，`saved_rax = 0`，`engine` 和 `window` 换成子空间的，`saved_rsp` 按父窗口换回 guest 地址再按子窗口换成宿主地址（`x86_guest_rsp`/`x86_set_guest_rsp`） | 拷贝 `AArch64ThreadState`，x0 = 0，SP 同样经 `aarch64_guest_sp`/`aarch64_set_guest_sp` 换算 |
+| 线程进入窗口 | `attach` 把 GS 设成窗口基址或 delta 表 | `attach` 把 x27 设成窗口基址或 delta 表 |
+| 安全点的故障地址 | 引擎按 guest 指令重算（第 14 节） | 同 |
+| `close`/`open` | 丢掉翻译、解除 watch，引擎空间留着给下一个进程复用（代码 bank 的预留不必重建） | 同 |
+
+### 15.6 宿主进程级的状态
+
+| 状态 | 处理 |
+| --- | --- |
+| 信号处理方式 | core 里每个进程一份（`KernelProcess.actions`）；宿主那张表多进程时全部捕获 |
+| 当前目录、umask | core 里每个进程一份（`KernelFiles`）；宿主的 umask 是 0，宿主文件只经 `*at` 和根目录的描述符打开（`host/posix/dir_fs.c`），不碰宿主的 cwd |
+| 资源限制 | core 回答（`get_limit`、进程表的 `RLIMIT_CORE`），不调宿主的 `setrlimit`；宿主的 `RLIMIT_NOFILE`、线程数是所有 guest 进程合计 |
+| 凭据 | core 里每个线程一份（`KernelTask.cred`），从不调宿主的 `setuid` |
+| seccomp | core 里每个线程一份；宿主的系统调用过滤器（`--debug syscall-filter`）是整个宿主进程的 |
+| `getrusage(RUSAGE_SELF)` | 宿主进程的，多进程时是所有 guest 进程合计（已知差别） |
+| `/proc/self` | pid、fd、cwd 经当前线程（`kernel_current`）找到自己的进程；`maps` 和 `exe` 还是 vfs 建立时那个进程的（已知差别） |
+| 进程表里的宿主标识 | 每个 guest 进程的 `host` 都是同一个宿主 pid；`kernel_ptable_pid_of_host` 只用来翻译实例外发送者的 pid，对它们没有歧义 |
+| 对象和 unix socket 的持有者（`KernelProcessTable.self`） | 宿主进程的根进程的 pid，和 vfork 子进程一样按宿主进程记：打开文件描述在宿主进程里引用计数，最后一个引用关掉时才放下持有。已知差别：一个 guest 进程解除了某个共享对象的最后一个映射，会放下宿主进程的持有，即使同一宿主进程里别的 guest 进程还映射着它 |
+| keeper、broker 的 watch、zygote | 宿主进程级，多进程时只有根进程的；多进程不起 zygote（execve 不再需要它） |
+
+### 15.7 每个宿主要实现的
+
+- Linux（今天）：`MmHost.share`（`mremap` 旧长度 0），`GuestWindowHost.release`（`munmap`），`LinuxEngine.fork`/`close`，`HostProc.end_alone`，捕获全部信号。
+- macOS：同样的原语用 `mach_vm_remap`、`mach_vm_deallocate`；引擎回调在 `host/darwin/shadow_x86_64.c` 和 arm64 的引擎里。没写，没测。
+- Windows：`MapViewOfFile3` 进占位预留、`VirtualFree`；`CreateThread`；信号本来就是 core 自己分发的（`host/win32/signals.h`），所以 `end_alone` 是最简单的一处。没写，没测。
