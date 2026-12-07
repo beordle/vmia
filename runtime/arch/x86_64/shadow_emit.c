@@ -70,7 +70,7 @@ uint32_t x86_darwin_state_offset;
 
 // Load the thread state from Darwin pthread TSD or the self-referencing host thread block.
 static void emit_load_thread_state(X86Emit *e, unsigned reg) {
-    if (e->window) { // GS is the window's base
+    if (e->window && e->window != X86_WINDOW_SLOT) { // GS is the window's base
         x86_window_load_thread_state(e, reg);
         return;
     }
@@ -795,7 +795,7 @@ static void emit_source_check(X86Emit *e, size_t entry, uint64_t address, const 
     unsigned base_rex = e->compat ? 0x01u : 0, value_rex = e->compat ? 0x04u : 0;
     emit_movabs(e, e->compat ? 8 : 0, address);
     // A chunked window's bytes are at their host address: rax takes it, rcx the delta.
-    if (e->window == X86_WINDOW_CHUNKED) x86_window_to_host(e, 0, 1);
+    if (x86_window_by_delta(e)) x86_window_to_host(e, 0, 1);
     *check_offset = e->len;
     enum { MOST = X86_CHECK_MAX_GUEST_BYTES / 4 + 4 };
     size_t stale[MOST], stale_count = 0;
@@ -917,7 +917,7 @@ static void emit_lea_add(X86Emit *e, unsigned dst, unsigned reg) {
 static void emit_insn_with_base(X86Emit *e, const unsigned char *raw, const X86Decoded *d, unsigned base) {
     if (e->window == X86_WINDOW_LINEAR) eb(e, 0x65u); // the address in `base` is the guest's
     // A chunked window's `base` holds a whole host address: a 32-bit address size would cut it.
-    int whole = e->window == X86_WINDOW_CHUNKED;
+    int whole = x86_window_by_delta(e);
     for (size_t i = 0; i < d->prefix_end; ++i)
         if (raw[i] != 0x64u && raw[i] != 0x65u && !(whole && raw[i] == 0x67u) && x86_is_legacy_prefix(raw[i]))
             eb(e, raw[i]);
@@ -1105,7 +1105,7 @@ static void emit_segment_base(X86Emit *e, const X86Decoded *d, unsigned reg) {
 static void emit_segment_rewritten(X86Emit *e, const unsigned char *raw, const X86Decoded *d,
                                    uint64_t guest_next_rip) {
     // Fast path: mov r64, fs:[disp32]  (64 48/4C 8B [mod=0,rm=4] 25 [disp32])
-    if (e->window != X86_WINDOW_CHUNKED && d->map == 0 && d->opcode == 0x8bu && d->has_rex && (d->ext & 8u) &&
+    if (!x86_window_by_delta(e) && d->map == 0 && d->opcode == 0x8bu && d->has_rex && (d->ext & 8u) &&
         d->has_modrm && (d->modrm >> 6) == 0 && (d->modrm & 7u) == 4 &&
         d->has_sib && d->sib == 0x25u && d->disp_size == 4) {
         unsigned dst = modrm_reg(d);
@@ -1114,7 +1114,7 @@ static void emit_segment_rewritten(X86Emit *e, const unsigned char *raw, const X
         emit_load_thread_state(e, dst);
         emit_segment_base(e, d, dst);
         // mov dst, [dst + disp32]
-        if (e->window) eb(e, 0x65u);
+        if (e->window == X86_WINDOW_LINEAR) eb(e, 0x65u);
         eb(e, 0x48u | ((dst >> 3) << 2) | (dst >> 3));
         eb(e, 0x8bu);
         if ((dst & 7u) == 4) {
@@ -1133,7 +1133,7 @@ static void emit_segment_rewritten(X86Emit *e, const unsigned char *raw, const X
     // fs:[rip + disp32]: the guest address it names goes through a second scratch register; so does
     // the window's base, to take from RSP based on it (window.h: RSP is a host address).
     int rsp_in_window = e->window && base == 4;
-    int chunks = e->window == X86_WINDOW_CHUNKED;
+    int chunks = x86_window_by_delta(e);
     int tmp2 = d->is_rip_rel || rsp_in_window || chunks ? (int)pick_free_tmp(avoid | 1u << tmp, 1) : -1;
     Scratch s = emit_scratch_save(e, d, tmp, tmp2, 1);
     emit_segment_base(e, d, tmp);
@@ -1274,7 +1274,7 @@ static void emit_indirect_target(X86Emit *e, const unsigned char *raw, const X86
                                  uint64_t guest_next_rip, int32_t lowered, unsigned reg, int32_t saved_disp) {
     uint8_t mod = d->modrm >> 6;
     uint8_t rm = d->modrm & 7u;
-    if (e->window == X86_WINDOW_CHUNKED && mod != 3 && mem_base(d) != 4) {
+    if (x86_window_by_delta(e) && mod != 3 && mem_base(d) != 4) {
         // The operand's guest address in a borrowed register (in the slot below reg's while it is
         // borrowed), reg = its chunk's delta, then the load from the host address.
         unsigned held = pick_free_tmp(named_gprs(d) | 1u << reg, 1);
@@ -1312,7 +1312,7 @@ static void emit_indirect_target(X86Emit *e, const unsigned char *raw, const X86
         uint64_t slot_addr = guest_next_rip + (uint64_t)(int64_t)disp32;
         emit_movabs(e, reg, slot_addr);
         if (e->fixups && e->fixup_count) e->fixups[e->fixup_count - 1].shadow_offset = (uint16_t)e->len;
-        if (e->window) eb(e, 0x65u); // a guest address
+        if (e->window == X86_WINDOW_LINEAR) eb(e, 0x65u); // a guest address
         eb(e, 0x48u); eb(e, 0x8bu); eb(e, (uint8_t)(reg << 3 | reg)); // mov reg, [reg]
     } else if (mod == 3) {
         unsigned src = rm | ((d->ext & 1u) << 3);
@@ -1339,7 +1339,7 @@ static void emit_indirect_target(X86Emit *e, const unsigned char *raw, const X86
         eu32(e, (uint32_t)(int32_t)moved);
     } else {
         // Memory operand [mem]: `mov reg, [mem]` with the guest's REX.X and REX.B, mod and rm.
-        if (e->window && mem_base(d) != 4) eb(e, 0x65u); // a guest address (RSP's is the host's)
+        if (e->window == X86_WINDOW_LINEAR && mem_base(d) != 4) eb(e, 0x65u); // a guest address (RSP's is the host's)
         eb(e, 0x48u | (d->ext & 3u));
         eb(e, 0x8bu);
         eb(e, (uint8_t)((d->modrm & 0xc7u) | reg << 3));
@@ -1864,6 +1864,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .window = req->window,
         .window_shift = req->window_shift,
         .position_independent = req->position_independent,
+        .window_slot = req->window_slot,
         .frames_on_stack = req->frames_on_stack,
         .overflow = 0,
         .inline_site = {.narrow = req->guest_rip < X86_INLINE_NARROW_LIMIT},

@@ -34,6 +34,7 @@ typedef struct {
     int window;        // X86TranslateRequest.window
     unsigned window_shift; // X86TranslateRequest.window_shift
     int position_independent; // X86TranslateRequest.position_independent
+    int32_t window_slot;   // X86TranslateRequest.window_slot
     int frames_on_stack; // X86TranslateRequest.frames_on_stack
     int overflow;
     // 8-byte constants the block reads RIP-relative, placed after its code: where each disp32 is

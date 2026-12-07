@@ -71,6 +71,8 @@ typedef struct {
     uint64_t counts; // where a counting build's code counts (shadow_emit.h, x86_64_site_counts)
     uint8_t actions[X86_INSN_CLASS_COUNT];
     GuestIsaPolicy isa;
+    // X86TranslateRequest.window_slot: where a slot window's code finds the base (0: none).
+    int32_t window_slot;
 } X86ShareFingerprint;
 
 // A block: 24 bytes, as there are hundreds of thousands (a region is less than 4 GiB:

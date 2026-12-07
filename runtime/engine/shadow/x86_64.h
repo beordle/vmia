@@ -221,6 +221,12 @@ typedef struct {
     // addresses): the engine translates its code for it (X86TranslateRequest.window), and its
     // threads run with RSP at the host address of the guest's stack (X86ThreadState.window).
     GuestWindow window;
+    // A host whose GS is its own thread block (Windows' TEB), which a linear window cannot have for
+    // its base: where from the GS base each thread holds the window's base instead (a TLS slot of the
+    // TEB, which the host sets on every thread before it runs guest code); its code is translated
+    // for X86_WINDOW_SLOT, and finds the thread's state through GS as outside a window. 0: the
+    // window's base is the GS base (Linux). Chunked windows have no such variant yet.
+    int32_t window_slot;
     // The host's own, the first argument of what it does to that memory and its process
     // (protect_page, write_guest, lock_memory, unlock_memory, fault): which of its guest
     // processes the engine serves.

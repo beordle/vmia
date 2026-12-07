@@ -69,7 +69,8 @@ static void set_rel32(X86ShadowSpace *engine, uintptr_t site, int32_t rel32) { s
 // GS, which is the window's (arch/x86_64/window.h).
 static uintptr_t stub_target(const X86ShadowSpace *engine, size_t which) {
 #ifndef __APPLE__
-    if (guest_window_active(&engine->host.window)) {
+    // A slot window's code finds the state through GS, the host's thread block, as outside one.
+    if (guest_window_active(&engine->host.window) && !engine->host.window_slot) {
         if (which == X86_STUB_SYSCALL) return (uintptr_t)x86_64_shadow_syscall_window_trampoline;
         if (which == X86_STUB_EXIT) return (uintptr_t)x86_64_shadow_exit_window_trampoline;
         if (which == X86_STUB_TRAP_EXIT) return (uintptr_t)x86_64_shadow_trap_exit_window_trampoline;
@@ -1049,7 +1050,8 @@ static void drop_code_locked(void *context, uint64_t start, uint64_t size) {
 // How the engine's code addresses guest memory (X86TranslateRequest.window).
 static int window_mode(const X86ShadowSpace *engine) {
     if (guest_window_chunked(&engine->host.window)) return X86_WINDOW_CHUNKED;
-    return engine->host.window.base ? X86_WINDOW_LINEAR : X86_WINDOW_NONE;
+    if (!engine->host.window.base) return X86_WINDOW_NONE;
+    return engine->host.window_slot ? X86_WINDOW_SLOT : X86_WINDOW_LINEAR;
 }
 
 // What takes an address of bank `bank_idx` to the one its code is translated for (block_request):
@@ -1097,6 +1099,7 @@ static X86TranslateRequest block_request(X86ShadowSpace *engine, size_t bank_idx
         .window = window_mode(engine),
         .window_shift = engine->host.window.shift,
         .position_independent = bank_idx < engine->share.count && engine->share.fingerprint.position_independent,
+        .window_slot = engine->host.window_slot,
         // Code that does not change unlinks instead, where the host can (x86_shadow_divert_threads).
         .divert = divert,
         .poll_safe_points = engine->host.poll_safe_points && !divert,
@@ -1823,6 +1826,7 @@ static void share_fingerprint_set(X86ShadowSpace *engine) {
     f->window = (uint8_t)window_mode(engine);
     f->window_shift = f->window ? (uint8_t)engine->host.window.shift : 0;
     f->position_independent = f->window != X86_WINDOW_NONE;
+    f->window_slot = engine->host.window_slot;
     engine->share.fingerprint_number = 0;
     engine->share.fingerprint_refused = 0;
 }
@@ -3269,8 +3273,13 @@ uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
         // In a chunked guest window the host's fault is at a host address the guest's operand led to,
         // where nothing may be the guest's (the slot that faults, the table's guard): the guest's
         // address is its operand's.
-        if (guest_window_chunked(&engine->host.window) && signal.signal == LINUX_SIGSEGV && signal.precise &&
-            !signal.after)
+        // A slot window's operands address the host through a register too (X86_WINDOW_SLOT).
+        // The host reported a host address, the guest's where the window holds it, and an operand's
+        // guest address in place of that where window_fault_address finds one.
+        int by_delta = guest_window_chunked(&engine->host.window) || engine->host.window_slot;
+        if (engine->host.window_slot && guest_window_holds(&engine->host.window, (uintptr_t)signal.address))
+            signal.address = guest_window_guest(&engine->host.window, (uintptr_t)signal.address);
+        if (by_delta && signal.signal == LINUX_SIGSEGV && signal.precise && !signal.after)
             window_fault_address(engine, state, &signal);
         // In a guest window, what the guest has not mapped is the window's reservation, which the host
         // reports as protected: Linux reports it as not mapped.
@@ -3476,7 +3485,9 @@ static int decode_store(X86ShadowSpace *engine, const GuestContext *regs, const 
     // chunked window's stores address the host (their operands' registers hold host addresses): the
     // store's address is the guest's of that.
     const GuestWindow *window = &engine->host.window;
-    uint64_t base = window->base;
+    // A slot window's stores address the host as a chunked window's do.
+    int by_delta = guest_window_chunked(window) || engine->host.window_slot;
+    uint64_t base = by_delta ? 0 : window->base;
     X86StoreRegs store_regs = {
         .gpr = {regs->rax, regs->rcx, regs->rdx, regs->rbx, regs->rsp - base, regs->rbp, regs->rsi, regs->rdi,
                 regs->r8, regs->r9, regs->r10, regs->r11, regs->r12, regs->r13, regs->r14, regs->r15},
@@ -3485,7 +3496,7 @@ static int decode_store(X86ShadowSpace *engine, const GuestContext *regs, const 
         .window = base != 0,
     };
     int error = x86_store_decode((const unsigned char *)pc, available < 15 ? available : 15, &store_regs, store);
-    if (error || !guest_window_chunked(window)) return error;
+    if (error || !by_delta) return error;
     if (!guest_window_holds(window, (uintptr_t)store->address)) return -1;
     store->address = guest_window_guest(window, (uintptr_t)store->address);
     return 0;

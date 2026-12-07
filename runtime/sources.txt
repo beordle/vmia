@@ -234,6 +234,7 @@ host/win32/serial.c
 host/win32/worker_options.c
 host/win32/fork.c
 host/win32/memory.c
+host/win32/window_memory.c
 host/win32/socket_handoff.c
 host/win32/dialer_host.c
 

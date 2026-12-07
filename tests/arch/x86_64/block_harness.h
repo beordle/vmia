@@ -130,7 +130,9 @@ static struct {
     unsigned char pad[X86_THREAD_BLOCK_STATE];
     X86ThreadState *state;
     void *self;
+    uint64_t window_base; // a slot window's base (X86_WINDOW_SLOT), at HARNESS_WINDOW_SLOT
 } thread_block;
+enum { HARNESS_WINDOW_SLOT = X86_THREAD_BLOCK_SELF + 8 };
 _Static_assert(offsetof(__typeof__(thread_block), self) == X86_THREAD_BLOCK_SELF, "thread block layout");
 
 static X86ThreadState state;
