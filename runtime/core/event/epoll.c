@@ -1867,6 +1867,8 @@ static void shared_epoll_end_wait(KernelEvent *epoll, uint32_t index) {
     event_unlock(epoll);
 }
 
+static void end_shared_wait(void *epoll, uint64_t index) { shared_epoll_end_wait(epoll, (uint32_t)index); }
+
 int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *events,
                           size_t capacity, int64_t user_deadline_ns) {
     const GuestFdResource *ep_res = guest_fd_get(reg->files, epfd);
@@ -1875,8 +1877,15 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
     KernelEpoll *ep = ep_res->metadata;
     GuestFileDescription *ep_ref = guest_fd_acquire(reg->files, epfd);
 
+    // Where the call may, the wait parks (core/event/park.h), as poll's (kernel_poll_fds).
+    KernelTask *task = kernel_current;
+    int parking = kernel_park_may(task);
+#ifdef _WIN32
+    parking = 0;
+#endif
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
+    KernelThreadBlocker *waiting = parking ? kernel_park_blocker(task) : &blocker;
     int64_t result = 0;
 
     for (;;) {
@@ -1975,33 +1984,37 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
         size_t max_subs = 1 + (changed != NULL) + (epoll_wake != NULL) + ep->watch_count * 2;
         SubscribedWaiter stack_subs[64];
         KernelHostWait stack_natives[32];
-        SubscribedWaiter *subs = max_subs <= 64 ? stack_subs : kernel_call_calloc(max_subs, sizeof(*subs));
-        KernelHostWait *natives = ep->watch_count <= 32 ? stack_natives : kernel_call_calloc(ep->watch_count, sizeof(*natives));
+        SubscribedWaiter *subs = parking ? kernel_park_reserve(task, max_subs)
+                               : max_subs <= 64 ? stack_subs : kernel_call_calloc(max_subs, sizeof(*subs));
+        KernelHostWait *natives = parking ? kernel_park_reserve_native(task, ep->watch_count)
+                                : ep->watch_count <= 32 ? stack_natives
+                                                        : kernel_call_calloc(ep->watch_count, sizeof(*natives));
         if (!subs || !natives) {
-            if (subs != stack_subs) kernel_call_free(subs);
-            if (natives != stack_natives) kernel_call_free(natives);
+            if (subs != stack_subs && !parking) kernel_call_free(subs);
+            if (natives != stack_natives && !parking) kernel_call_free(natives);
             result = -LINUX_ENOMEM;
             break;
         }
         size_t nsubs = 0, nnatives = 0;
 
-        kernel_blocker_reset(&blocker);
+        if (!parking) kernel_blocker_reset(&blocker);
 #ifdef _WIN32
         int use_wsapoll = (host_sock_count > 0 && ensure_self_wake_socket(reg) == 0);
         blocker.wake_cb = use_wsapoll ? win_self_wake_cb : NULL;
         blocker.wake_ctx = use_wsapoll ? reg : NULL;
 #endif
-        subscribe(&subs[nsubs++], &ep->ctrl_wq, NULL, &blocker);
+        // A parked wait keeps the epoll, whose queue this is, itself; a sleeping one holds ep_ref.
+        subscribe(&subs[nsubs++], &ep->ctrl_wq, parking ? guest_file_retain(ep_ref) : NULL, waiting);
 
         int any_ready_after_sub = 0;
         {
             KernelWaiterQueue *queue = &ep->shared->epoll_wake.queue;
-            subscribe(&subs[nsubs++], queue, NULL, &blocker);
+            subscribe(&subs[nsubs++], queue, NULL, waiting);
             kernel_wake_arm(ep->shared->instance->wake, epoll_wake);
         }
         if (changed) {
             KernelWaiterQueue *queue = &ep->shared->watch.queue;
-            subscribe(&subs[nsubs++], queue, NULL, &blocker);
+            subscribe(&subs[nsubs++], queue, NULL, waiting);
             kernel_wake_arm(ep->shared->instance->wake, changed);
             any_ready_after_sub = seen_in != atomic_load(&changed->in) || seen_out != atomic_load(&changed->out);
         }
@@ -2016,10 +2029,10 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
                 KernelWaiterQueue *q_rd = res.ops->wait_queue(res.metadata, 0);
                 KernelWaiterQueue *q_wr = res.ops->wait_queue(res.metadata, 1);
                 if (q_rd && nsubs < max_subs) {
-                    subscribe(&subs[nsubs++], q_rd, guest_file_retain(w->file), &blocker);
+                    subscribe(&subs[nsubs++], q_rd, guest_file_retain(w->file), waiting);
                 }
                 if (q_wr && q_wr != q_rd && nsubs < max_subs) {
-                    subscribe(&subs[nsubs++], q_wr, guest_file_retain(w->file), &blocker);
+                    subscribe(&subs[nsubs++], q_wr, guest_file_retain(w->file), waiting);
                 }
                 // Step 2 of race-free 3-step block: re-check after subscribing!
                 if (res.ops->poll_mask) {
@@ -2057,10 +2070,25 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
         if (any_ready_after_sub) {
             shared_epoll_end_wait(ep->shared, shared_wait);
             unsubscribe_all(subs, nsubs);
-            if (subs != stack_subs) kernel_call_free(subs);
-            if (natives != stack_natives) kernel_call_free(natives);
+            if (subs != stack_subs && !parking) kernel_call_free(subs);
+            if (natives != stack_natives && !parking) kernel_call_free(natives);
             continue;
         }
+#ifndef _WIN32
+        // The call parks on what it subscribed to, and the shared instance's record of the wait
+        // goes when the wait ends (kernel_park_finally).
+        if (parking) {
+            int64_t deadline = effective_deadline_ns;
+            if (!nnatives && (has_other_native || host_sock_count > 0)) {
+                int64_t cap = kernel_clock_monotonic_ns() + 5000000LL;
+                if (deadline < 0 || cap < deadline) deadline = cap;
+            }
+            result = kernel_park_hold(task, nsubs, nnatives, reg->host_poll.wait_native, deadline);
+            if (result == KERNEL_PARK) kernel_park_finally(task, end_shared_wait, ep->shared, shared_wait);
+            else shared_epoll_end_wait(ep->shared, shared_wait);
+            break;
+        }
+#endif
 
 #ifdef _WIN32
         if (use_wsapoll) {

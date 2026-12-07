@@ -69,6 +69,10 @@ typedef struct KernelPark {
     int64_t deadline_ns; // monotonic, when the wait ends anyway; < 0 none
     int64_t timeout_ns;  // monotonic, the call's own timeout (kernel_park_timeout); < 0 none
     int64_t progress;    // kernel_park_progress
+    // What else the wait registered, undone when it ends (kernel_park_finally).
+    void (*finish)(void *context, uint64_t value);
+    void *finish_context;
+    uint64_t finish_value;
     unsigned ready : 1;       // blocker initialized
     unsigned open : 1;        // a wait now may park (kernel_park_open)
     unsigned redo : 1;        // the call runs again after a park
@@ -101,6 +105,11 @@ void kernel_park_drop(KernelParkWait *waits, size_t count);
 // ends, the same when it runs again.
 int64_t kernel_park_timeout(struct KernelTask *task, int64_t relative_ns);
 
+// What the parked wait registered besides its waiters (epoll's record of a waiter in a shared
+// instance): finish(context, value) undoes it when the wait ends, before the waiters come off.
+void kernel_park_finally(struct KernelTask *task, void (*finish)(void *context, uint64_t value), void *context,
+                         uint64_t value);
+
 // `object` (an open file, the end of a FIFO the call opened) stays the parked call's until the call
 // is over, or until its run again takes it back (kernel_park_reclaim with the same tag).
 int kernel_park_keep(struct KernelTask *task, void *object, void (*release)(void *object), const void *tag);
@@ -119,7 +128,7 @@ void kernel_park_wait(struct KernelTask *task);
 void kernel_park_settle(struct KernelTask *task);
 // Whether the call has anything of a park to end: what the dispatcher asks after every call.
 static inline int kernel_park_busy(const KernelPark *park) {
-    return park->wait_count || park->kept_count || park->redo || park->has_timeout;
+    return park->wait_count || park->kept_count || park->redo || park->has_timeout || park->finish;
 }
 // The call is over: forgets its progress and timeout, takes off waits a caller left (one that
 // got KERNEL_PARK and did not return it) and lets go of what it kept.
