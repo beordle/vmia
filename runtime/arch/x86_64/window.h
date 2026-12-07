@@ -20,6 +20,11 @@
 //   - 32-bit code, a string instruction with 32-bit addresses (67: EDI cannot hold the host address
 //     of its destination, which takes no prefix) and ENTER with a 16-bit operand (which compilers do
 //     not emit) raise SIGILL.
+//   - Faults (arch/window.h): each access made while the mode has a guest register borrowed, or
+//     made a host address, gets a fault fixup that puts it back (window.c, Held). LEAVE keeps the
+//     guest's RSP in r11 for it, the one rewrite that costs instructions for its fixup. A chunked
+//     window's table load for a stack pointer past the guest's 47 bits (mov rsp, r) faults in the
+//     table's guard with none, and ends the process; the CPU would fault at the stack's first use.
 
 #include <stdint.h>
 
@@ -55,6 +60,10 @@ void x86_window_chunk_entry(X86Emit *e, unsigned r, uint64_t guest);
 // shadow_emit.c: the operand's guest address, then its host address, in borrowed registers, and
 // the instruction with the host address for its operand.
 void x86_emit_chunked_operand(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t guest_next_rip);
+
+// The instruction with `base` (a register it does not name) as the whole address of its memory
+// operand, from shadow_emit.c; a linear window's with gs:.
+void x86_emit_with_base(X86Emit *e, const unsigned char *raw, const X86Decoded *d, unsigned base);
 
 // Emits a guest instruction that does not branch, as the mode wants it: what emit_plain emits
 // otherwise, but for its memory operand, its reads and writes of RSP as a value and its string
