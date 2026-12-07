@@ -300,7 +300,11 @@ describes how those results reach epoll waiters.
 A guest thread blocked in `recv`, `send`, `accept` or `connect` sleeps on its
 `KernelThreadBlocker` with the process locks dropped (`kernel_blocker_wait_interruptible`,
 `EINTR` for a signal, `SO_RCVTIMEO`/`SO_SNDTIMEO` as deadlines): one host primitive serves all
-of blocking, `poll`, `select` and `epoll`. Without a host (`KernelWake.host` NULL: the ARM64
+of blocking, `poll`, `select` and `epoll`. Where the call may park (refactor/34-wasm.md, section
+7), it parks instead: the park's waiter goes on the same watch (or on a borrowed one, kept by the
+park), and the call runs again from the start. A stream send parks with what it sent and goes on
+from there; a receive with what it took only where it writes guest memory directly (`recvmsg`,
+`recvfrom`), keeping what the first part said. Without a host (`KernelWake.host` NULL: the ARM64
 worker's private area), only same-process notification exists, which is all a process that
 cannot fork needs.
 

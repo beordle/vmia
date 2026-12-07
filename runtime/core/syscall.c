@@ -82,6 +82,16 @@ static int64_t operate(KernelTask *task, const GuestHost *host, GuestOperation o
     return host->operation ? host->operation(task, op, args) : -LINUX_ENOSYS;
 }
 
+// connect, accept, accept4 and the single socket sends and receives: until they wait they have
+// done nothing a run again would not redo, so a socket that parks (an AF_UNIX one,
+// core/net/unix_socket.c) may. sendmmsg and recvmmsg do not: a batch may have moved messages.
+static int64_t socket_waits(KernelTask *task, const GuestHost *host, GuestOperation op, const uint64_t args[6]) {
+    int was_open = kernel_park_open(task);
+    int64_t result = operate(task, host, op, args);
+    kernel_park_close(task, was_open);
+    return result;
+}
+
 // nanosleep and clock_nanosleep (`clock_call`): core/'s (core/task/clock.c), on the host's
 // clocks. They have done nothing when they wait, so they park.
 static int64_t sleep_guest(KernelTask *task, const GuestHost *host, const uint64_t args[6], int clock_call) {
@@ -1031,18 +1041,18 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 199: return (GuestSyscallResult){.value = operate(task, host, GUEST_SOCKETPAIR, args)};
     case 200: return (GuestSyscallResult){.value = operate(task, host, GUEST_BIND, args)};
     case 201: return (GuestSyscallResult){.value = operate(task, host, GUEST_LISTEN, args)};
-    case 202: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCEPT4,
+    case 202: return (GuestSyscallResult){.value = socket_waits(task, host, GUEST_ACCEPT4,
         (const uint64_t[6]){args[0], args[1], args[2]})};
-    case 203: return (GuestSyscallResult){.value = operate(task, host, GUEST_CONNECT, args)};
+    case 203: return (GuestSyscallResult){.value = socket_waits(task, host, GUEST_CONNECT, args)};
     case 204: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETSOCKNAME, args)};
     case 205: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETPEERNAME, args)};
-    case 206: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDTO, args)};
-    case 207: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVFROM, args)};
+    case 206: return (GuestSyscallResult){.value = socket_waits(task, host, GUEST_SENDTO, args)};
+    case 207: return (GuestSyscallResult){.value = socket_waits(task, host, GUEST_RECVFROM, args)};
     case 208: return (GuestSyscallResult){.value = operate(task, host, GUEST_SETSOCKOPT, args)};
     case 209: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETSOCKOPT, args)};
     case 210: return (GuestSyscallResult){.value = operate(task, host, GUEST_SHUTDOWN, args)};
-    case 211: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDMSG, args)};
-    case 212: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVMSG, args)};
+    case 211: return (GuestSyscallResult){.value = socket_waits(task, host, GUEST_SENDMSG, args)};
+    case 212: return (GuestSyscallResult){.value = socket_waits(task, host, GUEST_RECVMSG, args)};
     case 243: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVMMSG, args)};
     case 269: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDMMSG, args)};
     case 214: return (GuestSyscallResult){.value = operate(task, host, GUEST_BRK, args)};
@@ -1060,7 +1070,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 233: return (GuestSyscallResult){.value = operate(task, host, GUEST_MADVISE, args)};
     case 240: return (GuestSyscallResult){.value = kernel_rt_tgsigqueueinfo(task, args[0], args[1], args[2], args[3])};
     case 241: return (GuestSyscallResult){.value = kernel_perf_open(task, host->files, args)};
-    case 242: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCEPT4, args)};
+    case 242: return (GuestSyscallResult){.value = socket_waits(task, host, GUEST_ACCEPT4, args)};
     case 260: return (GuestSyscallResult){.value = kernel_wait4(task, args)};
     case 261: {
         if ((uint32_t)args[1] == LINUX_RLIMIT_CORE && kernel_process_table(task->process))
@@ -1152,13 +1162,13 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 38: return (GuestSyscallResult){.value = kernel_sys_setitimer(task, args[0], args[1], args[2])};
     case 39: return (GuestSyscallResult){.value = kernel_getpid(task)};
     case 41: return (GuestSyscallResult){.value = operate(task, host, GUEST_SOCKET, args)};
-    case 42: return (GuestSyscallResult){.value = operate(task, host, GUEST_CONNECT, args)};
-    case 43: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCEPT4,
+    case 42: return (GuestSyscallResult){.value = socket_waits(task, host, GUEST_CONNECT, args)};
+    case 43: return (GuestSyscallResult){.value = socket_waits(task, host, GUEST_ACCEPT4,
         (const uint64_t[6]){args[0], args[1], args[2]})};
-    case 44: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDTO, args)};
-    case 45: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVFROM, args)};
-    case 46: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDMSG, args)};
-    case 47: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVMSG, args)};
+    case 44: return (GuestSyscallResult){.value = socket_waits(task, host, GUEST_SENDTO, args)};
+    case 45: return (GuestSyscallResult){.value = socket_waits(task, host, GUEST_RECVFROM, args)};
+    case 46: return (GuestSyscallResult){.value = socket_waits(task, host, GUEST_SENDMSG, args)};
+    case 47: return (GuestSyscallResult){.value = socket_waits(task, host, GUEST_RECVMSG, args)};
     case 299: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVMMSG, args)};
     case 307: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDMMSG, args)};
     case 48: return (GuestSyscallResult){.value = operate(task, host, GUEST_SHUTDOWN, args)};
@@ -1347,7 +1357,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 285: return (GuestSyscallResult){.value = operate(task, host, GUEST_FALLOCATE, args)};
     case 286: return (GuestSyscallResult){.value = operate(task, host, GUEST_TIMERFD_SET, args)};
     case 287: return (GuestSyscallResult){.value = operate(task, host, GUEST_TIMERFD_GET, args)};
-    case 288: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCEPT4, args)};
+    case 288: return (GuestSyscallResult){.value = socket_waits(task, host, GUEST_ACCEPT4, args)};
     case 289: return (GuestSyscallResult){.value = signalfd_guest(task, host, args, 1)};
     case 290: return (GuestSyscallResult){.value = host->events && host->events->counter
         ? host->events->counter((uint32_t)args[0], (uint32_t)args[1]) : -LINUX_ENOSYS};
