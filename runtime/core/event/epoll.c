@@ -1867,6 +1867,17 @@ static void shared_epoll_end_wait(KernelEvent *epoll, uint32_t index) {
     event_unlock(epoll);
 }
 
+// Whether a wait of epoll_wait or poll parks (core/event/park.h): where the call may, but not on
+// Windows, whose host sleeps in WSAPoll with a wake socket of its own (not yet a wait_native).
+static int may_park(const KernelTask *task) {
+#ifdef _WIN32
+    (void)task;
+    return 0;
+#else
+    return kernel_park_may(task);
+#endif
+}
+
 static void end_shared_wait(void *epoll, uint64_t index) { shared_epoll_end_wait(epoll, (uint32_t)index); }
 
 int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *events,
@@ -1879,10 +1890,7 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
 
     // Where the call may, the wait parks (core/event/park.h), as poll's (kernel_poll_fds).
     KernelTask *task = kernel_current;
-    int parking = kernel_park_may(task);
-#ifdef _WIN32
-    parking = 0;
-#endif
+    int parking = may_park(task);
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
     KernelThreadBlocker *waiting = parking ? kernel_park_blocker(task) : &blocker;
@@ -2074,7 +2082,6 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
             if (natives != stack_natives && !parking) kernel_call_free(natives);
             continue;
         }
-#ifndef _WIN32
         // The call parks on what it subscribed to, and the shared instance's record of the wait
         // goes when the wait ends (kernel_park_finally).
         if (parking) {
@@ -2088,7 +2095,6 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
             else shared_epoll_end_wait(ep->shared, shared_wait);
             break;
         }
-#endif
 
 #ifdef _WIN32
         if (use_wsapoll) {
@@ -2178,12 +2184,9 @@ static KernelHostReadyLocal *refresh_poll_host_ready(KernelEpollRegistry *reg, c
 
 int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count, int64_t *remaining_ns) {
     // Where the call may, the wait parks (core/event/park.h): its waits are the thread's, and its
-    // timeout is fixed when the call first ran. Not where the host sleeps in WSAPoll (Windows).
+    // timeout is fixed when the call first ran.
     KernelTask *task = kernel_current;
-    int parking = kernel_park_may(task);
-#ifdef _WIN32
-    parking = 0;
-#endif
+    int parking = may_park(task);
     int64_t start_ns = kernel_clock_monotonic_ns();
     int64_t user_deadline_ns = -1;
     if (remaining_ns && *remaining_ns >= 0) {
@@ -2302,7 +2305,6 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
             if (natives != stack_natives && !parking) kernel_call_free(natives);
             continue;
         }
-#ifndef _WIN32
         // The call parks on what it subscribed to: kernel_park_wait sleeps as sleep_on would.
         if (parking) {
             int64_t deadline = effective_deadline_ns;
@@ -2313,7 +2315,6 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
             ready_count = kernel_park_hold(task, nsubs, nnatives, reg->host_poll.wait_native, deadline);
             break;
         }
-#endif
 
 #ifdef _WIN32
         if (use_wsapoll) {

@@ -3,6 +3,7 @@
 
 #include "core/instance/process_table.h"
 #include "core/linux_errno.h"
+#include "core/event/park.h"
 #include "core/host_sync.h"
 
 #include <string.h>
@@ -2165,6 +2166,10 @@ int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, i
         // table once after that interrupt before returning it to the guest.
         if (interrupted) return -LINUX_EINTR;
         if (!table->host || !table->host->wait) return -LINUX_ECHILD; // nothing to sleep on
+        // Where the call may, it parks on the word (core/event/park.h) and looks again when it
+        // runs again; a signal then is the next look's to see.
+        if (task && kernel_park_may(task))
+            return (int32_t)kernel_park_hold_word(task, table->host->wait, table->context, events, seen);
         int error = table->host->wait(table->context, task, events, seen);
         if (error && error != -LINUX_EINTR) return error;
         interrupted = (error == -LINUX_EINTR);

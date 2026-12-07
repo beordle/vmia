@@ -4,7 +4,9 @@
 #include "core/fd/fasync.h"
 #include "core/instance/instance.h"
 #include "core/snapshot/snapshot.h"
+#include "core/event/park.h"
 #include "core/task/sys_signal.h"
+#include "core/task/task.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -808,9 +810,66 @@ static int wait_partner(FifoFile *file, unsigned access, uint64_t peers, const K
     return result;
 }
 
+// A blocking open that waits for the other end where the call may park (core/event/park.h): the
+// end it opened stays open, the call's, with the count of the other side's opens it waits to
+// change; the run again takes both back (reclaim_parked).
+static void close_parked(void *file) {
+    guest_resource_close((GuestFdResource){.metadata = file, .ops = &fifo_ops, .kind = GUEST_FILE_KERNEL});
+}
+
+static int park_partner(KernelTask *task, FifoFile *file, unsigned access, uint64_t peers) {
+    int error = kernel_park_keep(task, file, close_parked, &fifo_ops);
+    if (error) return error;
+    KernelParkWait *wait = kernel_park_reserve(task, 1);
+    if (!wait) {
+        close_parked(kernel_park_reclaim(task, &fifo_ops));
+        return -LINUX_ENOMEM;
+    }
+    wait->queue = &file->watch.queue;
+    kernel_wq_add(wait->queue, &wait->waiter);
+    arm(file->instance);
+    lock(file->instance);
+    const KernelSharedFifo *pipe = pipe_of(file);
+    int partnered = access == KOPEN_RDONLY ? pipe->writers || pipe->writer_opens != peers :
+                                             pipe->readers || pipe->reader_opens != peers;
+    unlock(file->instance);
+    int64_t parked = partnered ? 0 : kernel_park_hold(task, 1, 0, NULL, -1);
+    if (parked == KERNEL_PARK) {
+        kernel_park_progress(task, (int64_t)peers + 1);
+        return KERNEL_PARK;
+    }
+    if (!parked) kernel_park_drop(wait, 1);
+    kernel_park_reclaim(task, &fifo_ops);
+    if (parked) close_parked(file);
+    return (int)parked;
+}
+
+// The end a parked open of the FIFO at (device, inode) kept, taken back; NULL if there is none.
+static FifoFile *reclaim_parked(KernelTask *task, uint64_t device, uint64_t inode) {
+    FifoFile *file = kernel_park_may(task) ? kernel_park_reclaim(task, &fifo_ops) : NULL;
+    if (!file) return NULL;
+    lock(file->instance);
+    const KernelSharedFifo *pipe = pipe_of(file);
+    int same = pipe->device == device && pipe->inode == inode;
+    unlock(file->instance);
+    if (same) return file;
+    close_parked(file); // the path names another FIFO now
+    return NULL;
+}
+
 static int open_named(Instance *instance, KernelObjectId id, uint64_t device, uint64_t inode, int named,
                       const KernelStat *marker, unsigned flags, const KernelBlockHooks *block, GuestFdResource *out) {
     unsigned access = flags & KOPEN_ACCMODE;
+    KernelTask *task = kernel_current;
+    FifoFile *again = access == KOPEN_ACCMODE ? NULL : reclaim_parked(task, device, inode);
+    if (again) {
+        // The open parked: its end is open; it waits on for the other side.
+        kernel_object_put(instance->objects, id);
+        uint64_t peers = (uint64_t)kernel_park_redo(task) - 1;
+        int error = park_partner(task, again, access, peers);
+        if (!error) *out = (GuestFdResource){.metadata = again, .ops = &fifo_ops, .kind = GUEST_FILE_KERNEL};
+        return error;
+    }
     FifoFile *file = access == KOPEN_ACCMODE ? NULL : calloc(1, sizeof(*file));
     if (!file) {
         kernel_object_put(instance->objects, id);
@@ -865,7 +924,8 @@ static int open_named(Instance *instance, KernelObjectId id, uint64_t device, ui
     if (wake) kernel_shared_epoll_fifo_changed(instance, queue, wake, 1);
     changed(instance, GUEST_EVENT_IN | GUEST_EVENT_OUT);
     if (!partnered && access != KOPEN_RDWR && !(flags & KOPEN_NONBLOCK))
-        error = wait_partner(file, access, peers, block);
+        error = kernel_park_may(task) ? park_partner(task, file, access, peers) : wait_partner(file, access, peers, block);
+    if (error == KERNEL_PARK) return error; // the park holds the end
     if (error) guest_resource_close(resource);
     else *out = resource;
     return error;

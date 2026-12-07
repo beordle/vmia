@@ -3,7 +3,8 @@
 // SA_RESTART, a large write that a reader drains slowly, the same write cut short by a signal),
 // an eventfd, a timerfd, readv; poll, select and ppoll (woken, timed out, a timeout that wake-ups
 // do not stretch, the temporary signal mask); epoll_wait and epoll_pwait the same; and the blocking open of a FIFO. Prints the same
-// lines natively and under the worker.
+// lines natively and under the worker. Also flock and fcntl F_SETLKW that wait for another holder,
+// woken and cut short by signals, and waitpid for a child that takes its time.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -16,6 +17,8 @@
 #include <poll.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/file.h>
+#include <sys/wait.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
@@ -345,7 +348,7 @@ static void *open_writer(void *arg) {
 }
 
 static void fifo(void) {
-    snprintf(fifo_path, sizeof(fifo_path), "/tmp/park-fifo-%d", (int)getpid());
+    snprintf(fifo_path, sizeof(fifo_path), "/dev/shm/park-fifo-%d", (int)getpid());
     unlink(fifo_path);
     if (mkfifo(fifo_path, 0600)) {
         perror("mkfifo");
@@ -426,6 +429,89 @@ static void epolled(void) {
     close(q[1]);
 }
 
+static char lock_path[64];
+
+static void *hold_flock(void *arg) {
+    int fd = open(lock_path, O_RDWR);
+    flock(fd, LOCK_EX);
+    *(volatile int *)arg = 1;
+    pause_ms(100);
+    close(fd);
+    return NULL;
+}
+
+static void locks(void) {
+    snprintf(lock_path, sizeof(lock_path), "/dev/shm/park-lock-%d", (int)getpid());
+    int fd = open(lock_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    volatile int held = 0;
+    pthread_t thread;
+    pthread_create(&thread, NULL, hold_flock, (void *)&held);
+    while (!held) pause_ms(1);
+    int got = flock(fd, LOCK_EX);
+    pthread_join(thread, NULL);
+    printf("flock waited: %d\n", got);
+    // Held by this description now: another one waits until a signal cuts it short.
+    int other = open(lock_path, O_RDWR);
+    catch_alarm(0);
+    Later l = {.delay = 50, .target = pthread_self(), .signal_first = 1};
+    thread = start(&l);
+    got = flock(other, LOCK_EX);
+    int error = got < 0 ? errno : 0;
+    pthread_join(thread, NULL);
+    printf("flock cut: %d %s\n", got, error ? strerror(error) : "");
+    close(other);
+    flock(fd, LOCK_UN);
+    // A POSIX lock another process holds for a while.
+    int ready[2];
+    open_pipe(ready);
+    pid_t child = fork();
+    if (!child) {
+        struct flock whole = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+        fcntl(fd, F_SETLK, &whole);
+        if (write(ready[1], "x", 1) != 1) _exit(1);
+        pause_ms(100);
+        _exit(0);
+    }
+    char byte;
+    if (read(ready[0], &byte, 1) != 1) perror("ready");
+    struct flock whole = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    got = fcntl(fd, F_SETLKW, &whole);
+    int status;
+    waitpid(child, &status, 0);
+    printf("F_SETLKW waited: %d\n", got);
+    close(ready[0]);
+    close(ready[1]);
+    close(fd);
+    unlink(lock_path);
+}
+
+static void children(void) {
+    pid_t child = fork();
+    if (!child) {
+        pause_ms(50);
+        _exit(7);
+    }
+    int status = 0;
+    pid_t got = waitpid(child, &status, 0);
+    printf("waitpid: %d, exit %d\n", got == child, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    for (int restart = 0; restart < 2; ++restart) {
+        child = fork();
+        if (!child) {
+            pause_ms(200);
+            _exit(3);
+        }
+        catch_alarm(restart);
+        Later l = {.delay = 50, .target = pthread_self(), .signal_first = 1};
+        pthread_t thread = start(&l);
+        got = waitpid(child, &status, 0);
+        int error = got < 0 ? errno : 0;
+        pthread_join(thread, NULL);
+        if (got < 0) got = waitpid(child, &status, 0);
+        printf("waitpid with a signal, %s: %s, exit %d\n", restart ? "SA_RESTART" : "no restart",
+               error ? strerror(error) : "waited", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     woken_read();
@@ -442,5 +528,7 @@ int main(void) {
     ppolled();
     epolled();
     fifo();
+    locks();
+    children();
     return 0;
 }

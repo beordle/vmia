@@ -11,7 +11,8 @@
 // A wait, whatever waits, is the same four things, which the thread's KernelPark holds:
 //   - the queues it waits on, each with a waiter of the thread's (one for a pipe; one or two for
 //     each descriptor of a poll), and what keeps each queue alive (an open file);
-//   - host resources it waits on too (KernelHostWait: a host file, through the host's poller);
+//   - host resources it waits on too (KernelHostWait: a host file, through the host's poller), or
+//     a word in memory the instance shares, until it is no longer what the call saw (wait4's);
 //   - when it ends anyway: the call's own timeout, fixed when the call first ran
 //     (kernel_park_timeout, as Linux's restart_block), and wake-ups of the call's (a timer);
 //   - what it did before it parked (kernel_park_progress), or an object it made that the run
@@ -51,6 +52,10 @@ typedef struct KernelParkWait {
 typedef void (*KernelParkNativeWait)(struct KernelHostWait *waits, size_t count, KernelThreadBlocker *blocker,
                                      int64_t deadline_ns);
 
+// The host's sleep on a word in shared memory until it is not `seen`, or a signal `task` can take
+// (KernelProcessTableHost.wait).
+typedef int (*KernelParkWordWait)(void *context, struct KernelTask *task, _Atomic uint32_t *word, uint32_t seen);
+
 typedef struct KernelParkKept {
     void *object;
     void (*release)(void *object);
@@ -64,6 +69,10 @@ typedef struct KernelPark {
     struct KernelHostWait *natives;
     size_t native_count, native_capacity;
     KernelParkNativeWait wait_native;
+    KernelParkWordWait wait_word;
+    void *word_context;
+    _Atomic uint32_t *word;
+    uint32_t word_seen;
     KernelParkKept *kept;
     size_t kept_count, kept_capacity;
     int64_t deadline_ns; // monotonic, when the wait ends anyway; < 0 none
@@ -98,6 +107,10 @@ struct KernelHostWait *kernel_park_reserve_native(struct KernelTask *task, size_
 // signal now.
 int64_t kernel_park_hold(struct KernelTask *task, size_t waits, size_t natives, KernelParkNativeWait wait_native,
                          int64_t deadline_ns);
+// The call parks until *word is no longer `seen` (wait_word sleeps on it). Returns KERNEL_PARK, or
+// -LINUX_EINTR when the thread can take a signal now.
+int64_t kernel_park_hold_word(struct KernelTask *task, KernelParkWordWait wait_word, void *context,
+                              _Atomic uint32_t *word, uint32_t seen);
 // Takes the reserved waits off their queues and lets go of what they keep.
 void kernel_park_drop(KernelParkWait *waits, size_t count);
 
@@ -128,7 +141,8 @@ void kernel_park_wait(struct KernelTask *task);
 void kernel_park_settle(struct KernelTask *task);
 // Whether the call has anything of a park to end: what the dispatcher asks after every call.
 static inline int kernel_park_busy(const KernelPark *park) {
-    return park->wait_count || park->kept_count || park->redo || park->has_timeout || park->finish;
+    return park->wait_count || park->kept_count || park->redo || park->has_timeout || park->finish ||
+           park->wait_word;
 }
 // The call is over: forgets its progress and timeout, takes off waits a caller left (one that
 // got KERNEL_PARK and did not return it) and lets go of what it kept.
