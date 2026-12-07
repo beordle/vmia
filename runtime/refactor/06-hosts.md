@@ -188,7 +188,7 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
   - `shadow-pidfd`：线程的 pidfd（`thread-poll-ended`、`clone-thread-running`、`clone-thread-ended`）；
   - `shadow-scope-inet-rights`、`shadow-scope-status-rights`、`net`、`net-tcp-scm`、`net-http-tcp-scm`：经 `SCM_RIGHTS` 传的 TCP socket 和 signalfd（`tcp-connected-scm`、`signalfd-scm`）；
   - `syscall-filter-worker`、`-unsafe`：宿主的系统调用过滤器是整个宿主进程的（22 号文档第 15.6 节已知）。
-  这些都是 core 和 Linux 宿主在进程内配置下的语义缺口，iOS 上会同样出现；没有逐个分析，记在 6.4.6。
+  这些都是 core 和 Linux 宿主在进程内配置下的语义缺口，iOS 上会同样出现。之后整个套件在 `--debug window=chunked` 下跑完了一遍（`LINUX_TEST_RUN_OPTIONS`，22 号文档第 15.6.2 节）：signalfd、CPU 时间、`PROT_NONE` 页的 fork、别的进程的内存由谁应答、停住的 tracee 收到 SIGKILL 已修；系统调用过滤器那两项是测试的假设（找 broker 的子进程），过滤器本身是对的；线程的 pidfd 不再失败；剩下的和计划在第 15.6.2 节。
 
 ### 6.4.5 iOS app 外壳要提供的
 
@@ -210,7 +210,7 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 6. 拆掉一个实例而不结束进程（第二个实例）。
 7. 不建进程的宿主上直接挂 `DirFs`，省掉每个文件操作的一次 socket 往返（性能）。
 8. Darwin worker 取 RunSpec 的 `--cpu`、`--insn-policy`、`-w`（macOS 也没有）。
-9. 进程内配置下的语义缺口（6.4.4 的清单：记录锁、线程的 pidfd、经 `SCM_RIGHTS` 传的 TCP socket 和 signalfd）：先在 Linux 的窗口模式下修（那里能跑），再在 iOS 上得到；并把 `tests/linux/run.sh` 在 `ELFRUN_WINDOW=1` 下完整跑一遍。
+9. 进程内配置下剩下的语义缺口（22 号文档第 15.6.2 节）：宿主文件的 POSIX 记录锁（等 34-wasm.md 第 7 节的 park 合并后在它上面做），Windows 的每线程 CPU 时间原语；在 Linux 的窗口模式下修，iOS 上同样得到。
 
 ## 本阶段完成后的状态
 

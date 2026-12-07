@@ -44,6 +44,13 @@ typedef struct HostThread {
     // the host thread that runs it: the host names the calling thread so, so that the host's own
     // tools (top, ps, a debugger, a profiler) show the guest's threads by their names.
     void (*named)(struct KernelTask *task, const char *name);
+    // Optional. The CPU time the host thread that runs `task` has used since it began, in user
+    // and in system mode: of the calling thread or of another of this host process's guest
+    // threads (Linux: the thread's CPU clocks; macOS: thread_info; Windows: GetThreadTimes). A
+    // task that has no host thread yet has used none. 0, or a negative Linux errno. Core sums a
+    // process's CPU time from it (core/task/clock.h, kernel_process_cpu); without it, the host's
+    // count of its whole process is the guest process's.
+    int (*cpu_time)(struct KernelTask *task, uint64_t *user_ns, uint64_t *system_ns);
 } HostThread;
 
 typedef enum {

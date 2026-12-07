@@ -97,6 +97,7 @@ int64_t kernel_inprocess_exec(KernelInprocess *inprocess, KernelTask *task, cons
     // Past the point of no return: the new program replaces the vfork child's.
     KernelItimerState real; // which execve keeps
     kernel_timers_export_real(task->process, &real);
+    kernel_cpu_carry(child.process, task->process); // what the vfork child used is the program's
     kernel_process_exec(child.task, exec);
     guest_fd_close_on_exec(child.files);
     kernel_signal_on_exec(child.task);

@@ -13,7 +13,7 @@
 # build: shadow (the tests named shadow-*) and shared (the others). A test's name says
 # its part, so a new test needs nothing more, as long as it reads only files its own part wrote; a
 # check written out by hand asks `selected NAME` first. LINUX_TEST_PARTS=all runs every test in one
-# process.
+# process. LINUX_TEST_RUN_OPTIONS adds options to every guest's `vmia run` (below, where $run is set).
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -76,6 +76,8 @@ sh "$runtime/tools/build_linux.sh" "$out"
 # Processes that fork, exec, wait, signal and kill each other, natively, with host forks and with
 # the processes of a guest window in one host process (refactor/22-single-process.md, section 15).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/inprocess.c" -o "$out/inprocess"
+# What Linux keeps per process that such a host process has once: CPU time, signalfd readers, memory.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/process_state.c" -o "$out/process_state"
 # What a fork child sees of private file mappings, and what a process sees of one that ended before it.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/fork_file.c" -o "$out/fork_file"
 # Translations shared by the processes of one host process: two builds of one program, fixed at the
@@ -151,8 +153,14 @@ export VMIA_HOME=$out/home
 # as its statistics expect. LINUX_TEST_NO_SHARE=1 runs every guest with --debug shadow-no-share.
 sharing=1
 [ "${LINUX_TEST_NO_SHARE:-}" = 1 ] && sharing=0
+# LINUX_TEST_RUN_OPTIONS: words put before every test's own options of `vmia run`, such as
+# "--debug window=chunked" to run the whole suite with every guest process of an instance in one host
+# process (runtime/refactor/22-single-process.md, section 15); a test's own setting of the same key
+# comes later and holds. Tests that need a host fork or a single process can fail with it; the
+# section lists what does.
+run_options=${LINUX_TEST_RUN_OPTIONS:-}
 # The words that run a guest and restore one; paths contain no spaces.
-run="$vmia run --debug no-translation-cache"
+run="$vmia run $run_options --debug no-translation-cache"
 restore="$vmia restore --debug no-translation-cache"
 [ "$sharing" = 1 ] || run="$run --debug shadow-no-share" restore="$restore --debug shadow-no-share"
 # A root's MODE for a cache policy's name.
@@ -279,6 +287,23 @@ expect shadow-inprocess-window-linear 0 timeout 300 $run --debug window=linear -
 expect_line shadow-inprocess-window-linear stdout PASSED
 expect shadow-inprocess-window-spawn 0 timeout 300 $run --debug window=chunked --root / "$out/spawn"
 expect_line shadow-inprocess-window-spawn stdout PASSED
+# What Linux keeps per process that a host process running several has once (process_state.c; 22-single-
+# process.md, 15.6.1): each process's CPU time (getrusage, times, the CPU clocks, what a parent's wait
+# sees), the signals a signalfd reads (the reader's, inherited or passed with SCM_RIGHTS), the
+# PROT_NONE pages a fork copies, and whose memory /proc/PID/mem reads; natively, in the worker without
+# windows and in both kinds of window. And pidfds of threads and ptrace (a SIGKILL that ends a stopped
+# tracee, /proc/PID/mem read by another process) in both kinds of window.
+expect process-state-host 0 "$out/process_state" "$out/process_state"
+expect_line process-state-host stdout PASSED
+expect shadow-process-state 0 timeout 300 $run --root / "$out/process_state" "$out/process_state"
+expect_line shadow-process-state stdout PASSED
+for window in chunked linear; do
+    expect shadow-process-state-window-$window 0 timeout 300 $run --debug window=$window --root / \
+        "$out/process_state" "$out/process_state"
+    expect_line shadow-process-state-window-$window stdout PASSED
+    expect shadow-pidfd-window-$window 0 timeout 60 $run --debug window=$window --root / "$out/pidfd"
+    expect shadow-ptrace-window-$window 0 timeout 60 $run --debug window=$window --root / "$out/ptrace"
+done
 # A fork child's private file mappings (written, dropped, protected, moved pages, a file written after
 # the fork) and the memory of processes that get the window of one that ended (fork_file.c): natively,
 # and in the worker without windows, in both kinds of window in-process, and with host forks.
@@ -454,7 +479,7 @@ share_check() { # name description condition
 # They are in the state directory, here one of these tests' own.
 cache_home=$out/cache-home
 cache_dir=$cache_home/cache/translations
-cached="$vmia run"
+cached="$vmia run $run_options"
 [ "$sharing" = 1 ] || cached="$cached --debug shadow-no-share"
 cache_run() { # name library
     expect "$1" 0 env VMIA_HOME="$cache_home" $cached --debug shadow-trace --debug shadow-stats --root / "$out/dlopen" "$2"
@@ -697,7 +722,15 @@ expect_line syscall-filter stdout PASSED
 expect syscall-filter-unsafe 0 "$out/syscall_filter" unsafe
 expect_line syscall-filter-unsafe stdout PASSED
 # The filters of the worker's processes, broker and guest, while the guest waits: "2" for each
-# (SECCOMP_MODE_FILTER).
+# (SECCOMP_MODE_FILTER). With a guest window whose processes are all in one host process (the
+# options of $run name one and no window-fork=host) the broker is a thread of it, and the one
+# host process is the instance's: its filter is the filter of every guest process in it, which
+# guest code never sees (each guest thread's seccomp is core's, core/task/seccomp.h).
+host_processes=2
+case "$run_options" in
+    *window-fork=host*) ;;
+    *window=*) host_processes=1 ;;
+esac
 filters() { # expected-mode option...
     mode=$1
     shift
@@ -706,8 +739,15 @@ filters() { # expected-mode option...
     found=
     tries=0
     while [ "$tries" -lt 100 ]; do
-        guest=$(pgrep -P "$broker") && found="$(sed -n 's/^Seccomp:[[:space:]]*//p' "/proc/$broker/status" \
-            "/proc/$guest/status" | tr '\n' ' ')" && [ "$found" = "$mode $mode " ] && break
+        if [ "$host_processes" = 1 ]; then
+            # The guest has started once the process has a thread besides the first (the guest's).
+            [ "$(ls "/proc/$broker/task" 2>/dev/null | wc -l)" -ge 2 ] &&
+                found="$(sed -n 's/^Seccomp:[[:space:]]*//p' "/proc/$broker/status")" &&
+                [ "$found" = "$mode" ] && found="$mode $mode " && break
+        else
+            guest=$(pgrep -P "$broker") && found="$(sed -n 's/^Seccomp:[[:space:]]*//p' "/proc/$broker/status" \
+                "/proc/$guest/status" | tr '\n' ' ')" && [ "$found" = "$mode $mode " ] && break
+        fi
         tries=$((tries + 1))
         sleep 0.1
     done
@@ -1659,7 +1699,7 @@ expect shadow-inprocess-window-snapshot 0 $restore --root / "$out/shadow-inproce
 expect_line shadow-inprocess-window-snapshot stdout 'count 59'
 expect_line shadow-inprocess-window-snapshot stdout done
 expect_line shadow-inprocess-window-snapshot-refused-snapshot stderr \
-    'vmia: no snapshot: the instance has another process in its host process'
+    'vmia: no snapshot: the instance has another process (pid [0-9]*): a snapshot holds one process, alone'
 expect worker-usage 2 "$vmia" run
 expect worker-missing-program 125 $run --root / "$out/does-not-exist"
 

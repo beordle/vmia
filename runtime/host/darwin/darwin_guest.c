@@ -42,6 +42,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <mach/mach.h>
 #include <sys/event.h>
 #include <sys/resource.h>
 #include <sys/time.h>
@@ -455,8 +456,24 @@ static int end_alone(KernelProcess *process, int signal) {
     return inprocess ? kernel_inprocess_end_signal(inprocess, &owner_of(process)->process, signal) : 0;
 }
 
+// HostThread.cpu_time: the Mach thread's basic info, which any thread of the task can ask for.
+static int cpu_time(KernelTask *task, uint64_t *user_ns, uint64_t *system_ns) {
+    const DarwinGuestThread *thread = (const DarwinGuestThread *)task;
+    *user_ns = *system_ns = 0;
+    if (!thread->host) return 0; // not attached yet
+    thread_basic_info_data_t info;
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(pthread_mach_thread_np(thread->host), THREAD_BASIC_INFO, (thread_info_t)&info, &count) !=
+        KERN_SUCCESS)
+        return -LINUX_ESRCH;
+    *user_ns = (uint64_t)info.user_time.seconds * 1000000000 + (uint64_t)info.user_time.microseconds * 1000;
+    *system_ns = (uint64_t)info.system_time.seconds * 1000000000 + (uint64_t)info.system_time.microseconds * 1000;
+    return 0;
+}
+
 static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
-                                       .interrupt = interrupt_task, .start = posix_kernel_thread_start};
+                                       .interrupt = interrupt_task, .start = posix_kernel_thread_start,
+                                       .cpu_time = cpu_time};
 static const HostProc host_proc = {.route_signal = route_signal, .default_action = default_action,
                                    .end_alone = end_alone};
 static const Host host_system = {.thread = &host_thread, .proc = &host_proc};
@@ -529,7 +546,7 @@ static void inherit_ignored_signals(void) {
 static void signals_after_fork(int32_t guest, int exec_handoff, uint64_t flags) {
     root.process.pid = guest;
     // The relay may have held these as the parent forked.
-    atomic_store_explicit(&root.process.signalfds_lock, 0, memory_order_relaxed);
+    kernel_signalfd_forked();
     pthread_mutex_init(&threads_lock, NULL);
     root.threads = current_thread;
     if (current_thread) {

@@ -16,6 +16,7 @@
 #include "core/event/kernel_lock.h"
 #include "core/perf/perf.h"
 #include "core/task/signal.h"
+#include "core/task/clock.h"
 
 struct GuestAbi;
 struct Instance;
@@ -59,9 +60,9 @@ typedef struct KernelProcess {
     // Pending signals and the wake counter belong to this process even if it shares dispositions.
     KernelSignalQueue shared_pending;
     _Atomic uint32_t signal_events;
-    // Its signalfds (core/task/signalfd.h), which take its signals; a spin lock guards the list.
-    struct KernelSignalfd *signalfds;
-    _Atomic uint32_t signalfds_lock;
+    // The signalfds that read its signals (core/task/signalfd.h: those it made, read or polled),
+    // under their own lock.
+    struct KernelSignalfdWatch *signalfds;
     // A vfork child (core/task/vfork.h): what its thread was as the parent, with the parent's process
     // (kernel_vfork_start). NULL otherwise.
     struct KernelVfork *vfork;
@@ -128,6 +129,11 @@ typedef struct KernelProcess {
     int end_applied;
     // The next process of the same host process (core/task/process_set.h).
     struct KernelProcess *set_next;
+    // What the threads that left it used of the CPU (core/task/clock.h, kernel_process_cpu), under
+    // a spin lock that kernel_task_link and kernel_task_unlink also take to change `tasks`, so that
+    // a sum of the threads sees each once.
+    KernelCpuTime cpu_ended;
+    _Atomic uint32_t cpu_lock;
 } KernelProcess;
 
 enum { KERNEL_PROCESS_END_SET = 1u << 31 };
@@ -192,6 +198,9 @@ typedef struct KernelTask {
     // when it has none. Only the thread itself reads or writes them.
     int32_t sleep_tid;
     uint32_t sleep_slot;
+    // What its host thread had used of the CPU as it joined its process (kernel_cpu_join): the
+    // process's is what it used since (core/task/clock.h). Under KernelProcess.cpu_lock.
+    KernelCpuTime cpu_base;
     // The thread's credentials (core/task/sys_cred.h): its own copy of what its process table record
     // holds, which only it changes (kernel_cred_commit). `has_cred` is 0 in a task no one gave
     // any, which then has the instance's initial ones (kernel_task_cred).
