@@ -49,12 +49,23 @@ static void set_code32(X86ShadowSpace *engine, uintptr_t field, int32_t value) {
 // Points the `jmp rel32` at `site` elsewhere while other threads may be running it (set_code32).
 static void set_rel32(X86ShadowSpace *engine, uintptr_t site, int32_t rel32) { set_code32(engine, site + 1, rel32); }
 
+// Where translated code's system calls go: in a guest window, the trampoline that finds the
+// thread's state without GS, which is the window's (arch/x86_64/window.h).
+static void (*syscall_trampoline(const X86ShadowSpace *engine))(void) {
+#ifndef __APPLE__
+    if (engine->host.window.base) return x86_64_shadow_syscall_window_trampoline;
+#else
+    (void)engine;
+#endif
+    return x86_64_shadow_syscall_trampoline;
+}
+
 // The stubs at the start of a bank: `jmp [rip + 0]` followed by the trampoline's address.
 static void write_header(X86ShadowSpace *engine, unsigned char *bank) {
     const uintptr_t targets[X86_STUB_COUNT] = {
         [X86_STUB_INDIRECT] = (uintptr_t)x86_64_shadow_dispatch_indirect,
         [X86_STUB_DIRECT] = (uintptr_t)x86_64_shadow_direct_trampoline,
-        [X86_STUB_SYSCALL] = (uintptr_t)x86_64_shadow_syscall_trampoline,
+        [X86_STUB_SYSCALL] = (uintptr_t)syscall_trampoline(engine),
         [X86_STUB_TRAP] = (uintptr_t)x86_64_shadow_trap_trampoline,
         [X86_STUB_LEARN] = (uintptr_t)x86_64_shadow_learn_trampoline,
     };
@@ -554,7 +565,8 @@ void x86_shadow_thread_init(X86ShadowSpace *engine, X86ThreadState *state, void 
     uint32_t mxcsr = 0x1f80;
     memcpy(x86_xsave_area(state) + 24, &mxcsr, sizeof(mxcsr));
     state->saved_rip = rip;
-    state->saved_rsp = rsp;
+    state->rsp_bias = engine->host.window.base;
+    x86_set_guest_rsp(state, rsp);
     state->pkru = X86_INIT_PKRU;
 }
 
@@ -577,7 +589,7 @@ void x86_shadow_thread_clone(X86ThreadState *child, const X86ThreadState *parent
     memcpy(x86_xsave_area(child), x86_xsave_area((X86ThreadState *)parent), X86_XSAVE_BYTES);
     child->dispatch_sp = dispatch_sp;
     child->saved_rax = 0;
-    if (rsp) child->saved_rsp = rsp;
+    if (rsp) x86_set_guest_rsp(child, rsp); // in the parent's window
     // What the parent was asked to stop for is the parent's, and so is its place in the list.
     child->safe_point = child->stepping = child->diverted = 0;
     child->fault_pc = 0;
@@ -827,7 +839,7 @@ static void forget_block(X86ShadowSpace *engine, X86Block *b) {
     unsigned permissions;
     if (!b->source && exec_region(engine, b->guest_rip, &avail, &permissions) && avail >= b->guest_bytes) {
         b->source = malloc(b->guest_bytes);
-        if (b->source) memcpy(b->source, (const void *)(uintptr_t)block_start(b), b->guest_bytes);
+        if (b->source) memcpy(b->source, guest_memory_data(engine->host.memory, block_start(b)), b->guest_bytes);
     }
     b->forgotten = 1;
     b->next_all = engine->forgotten;
@@ -912,7 +924,7 @@ static X86TranslateRequest block_request(X86ShadowSpace *engine, size_t bank_idx
     int divert = immutable && !engine->host.refresh_code && engine->host.pause_thread;
     return (X86TranslateRequest){
         .guest_rip = guest_rip,
-        .bytes = (const unsigned char *)(uintptr_t)x86_rip_address(guest_rip),
+        .bytes = guest_memory_data(engine->host.memory, x86_rip_address(guest_rip)),
         .max_bytes = avail,
         .shadow_base = shadow_base,
         .indirect_tramp = stub(bank, X86_STUB_INDIRECT),
@@ -929,6 +941,7 @@ static X86TranslateRequest block_request(X86ShadowSpace *engine, size_t bank_idx
         .isa = &engine->host.policy.isa,
         .immutable = immutable && !engine->host.refresh_code,
         .frames_on_stack = engine->host.frames_on_stack,
+        .window = engine->host.window.base != 0,
         // Code that does not change unlinks instead, where the host can (x86_shadow_divert_threads).
         .divert = divert,
         .poll_safe_points = engine->host.poll_safe_points && !divert,
@@ -2468,7 +2481,8 @@ void x86_shadow_save_context(GuestContext *regs, X86ThreadState *state) {
         .r8 = high[0], .r9 = high[1], .r10 = high[2], .r11 = high[3],
         .r12 = high[4], .r13 = high[5], .r14 = high[6], .r15 = high[7],
         .rdi = state->saved_rdi, .rsi = state->saved_rsi, .rbp = state->saved_rbp, .rbx = state->saved_rbx,
-        .rdx = state->saved_rdx, .rax = state->saved_rax, .rcx = state->saved_rcx, .rsp = state->saved_rsp,
+        .rdx = state->saved_rdx, .rax = state->saved_rax, .rcx = state->saved_rcx,
+        .rsp = x86_guest_rsp(state),
         .rip = state->saved_rip, .rflags = state->saved_rflags | (state->guest_tf ? RFLAGS_TF : 0),
         .cs = state->segment_selectors[1], .ss = state->segment_selectors[2],
         .fs = state->segment_selectors[4], .gs = state->segment_selectors[5],
@@ -2493,7 +2507,7 @@ void x86_shadow_load_context(X86ThreadState *state, const GuestContext *regs) {
     state->saved_rdx = regs->rdx;
     state->saved_rax = regs->rax;
     state->saved_rcx = regs->rcx;
-    state->saved_rsp = regs->rsp;
+    x86_set_guest_rsp(state, regs->rsp);
     // A context elsewhere (a signal's handler, a sigreturn) is not after the instruction the guest
     // stepped. TF is the guest's own (guest_tf), which translated code runs without.
     if (regs->rip != state->saved_rip) state->step_pending = 0;

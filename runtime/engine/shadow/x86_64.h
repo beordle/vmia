@@ -30,6 +30,7 @@
 // TEB (arch/x86_64/shadow_abi.h).
 
 #include "../../arch/x86_64/insn_policy.h"
+#include "../../arch/window.h"
 #include "../../arch/x86_64/shadow_emit.h"
 #include "../../abi/x86_64/context.h"
 #include "core/task/clock.h"
@@ -112,6 +113,10 @@ typedef struct {
     // The guest memory the engine runs code from: it sets its ExecHooks there
     // (core/task/exec_hooks.h), through which the memory's changes reach it.
     GuestMemory *memory;
+    // The guest window `memory` is in (arch/window.h; base 0: none, guest addresses are host
+    // addresses): the engine translates its code for it (X86TranslateRequest.window), and its
+    // threads run with RSP at the host address of the guest's stack (X86ThreadState.rsp_bias).
+    GuestWindow window;
     // The host's own, the first argument of what it does to that memory and its process
     // (protect_page, write_guest, lock_memory, unlock_memory, fault): which of its guest
     // processes the engine serves.

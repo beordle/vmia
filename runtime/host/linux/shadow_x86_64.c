@@ -22,6 +22,7 @@
 #include "core/task/task.h"
 #include "../../engine/shadow/x86_64.h"
 
+#include <asm/hwcap2.h>
 #include <asm/prctl.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -37,6 +38,7 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/auxv.h>
 #include <unistd.h>
 
 _Static_assert(offsetof(LinuxGuestThread, engine_state) == X86_THREAD_BLOCK_STATE, "thread block: state");
@@ -68,12 +70,26 @@ static struct {
     LinuxEngineSpace *spaces;
 } engine;
 
-// The space whose guest window holds `address`, or NULL.
+// Where a space's guest memory is on the host: [low, high) of its addresses, at its window's base
+// (arch/window.h; 0 without one).
+static uint64_t host_low(const LinuxEngineSpace *space) { return space->space->window.base + space->space->low; }
+static uint64_t host_high(const LinuxEngineSpace *space) { return space->space->window.base + space->space->high; }
+
+// The space whose guest memory holds host address `address`, or NULL.
 static LinuxEngineSpace *space_holding(uint64_t address) {
     for (LinuxEngineSpace *space = engine.spaces; space; space = space->next)
-        if (address >= space->space->low && address < space->space->high) return space;
+        if (address >= host_low(space) && address < host_high(space)) return space;
     return NULL;
 }
+
+// The guest's address for host address `address` of `space`'s memory.
+static uint64_t guest_of(const LinuxEngineSpace *space, uint64_t address) {
+    return guest_window_guest(&space->space->window, address);
+}
+
+// The state of the thread that runs, for translated code of a guest window (x86_window_state_offset):
+// its GS base is the window's.
+static __thread X86ThreadState *window_state __attribute__((tls_model("initial-exec")));
 
 // Each guest thread's translator state and the top of the host stack its engine code runs on. The
 // state is first: the thread block's engine_state points to both.
@@ -83,6 +99,8 @@ typedef struct {
     LinuxGuestThread *thread; // whose state it is (shadow_kick_state)
     LinuxEngineSpace *space;  // the engine the thread runs in (LinuxEngine.attach)
 } ShadowThread;
+
+static const LinuxEngineSpace *shadow_space_of(X86ThreadState *state) { return ((ShadowThread *)state)->space; }
 
 // ---- Code banks: never writable and executable at once ----------------------------------------
 //
@@ -179,7 +197,8 @@ static void *allocate_code(uintptr_t address, size_t size) {
     // could map over them. Above it, the guest maps only where the worker has nothing
     // (MmSpace.shared_low).
     for (const LinuxEngineSpace *space = engine.spaces; address && space; space = space->next)
-        if (address + size > space->space->low && address < space->space->shared_low) return NULL;
+        if (address + size > host_low(space) && address < space->space->window.base + space->space->shared_low)
+            return NULL;
     if (size > (size_t)BANK_PAGES * PAGE_BYTES) return NULL;
     void *code = mmap((void *)address, size, PROT_NONE,
                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (address ? MAP_FIXED_NOREPLACE : 0), -1, 0);
@@ -301,10 +320,11 @@ static unsigned char *writable_code(void *address, size_t size) {
 }
 
 static int protect_page(void *context, uint64_t page, int writable) {
-    (void)context;
+    const LinuxEngineSpace *space = context;
     // The page keeps its guest permissions apart from write; guest pages are never host-executable
     // (host/linux/memory.c).
-    return mprotect((void *)(uintptr_t)page, PAGE_BYTES, PROT_READ | (writable ? PROT_WRITE : 0)) ? -1 : 0;
+    void *host = (void *)guest_window_host(&space->space->window, page);
+    return mprotect(host, PAGE_BYTES, PROT_READ | (writable ? PROT_WRITE : 0)) ? -1 : 0;
 }
 
 // The view of guest memory the engine replays stores to watched pages through
@@ -327,7 +347,8 @@ static int open_self_mem(void) {
 }
 
 static int write_guest(void *context, uint64_t address, const void *bytes, size_t size) {
-    (void)context;
+    const LinuxEngineSpace *space = context; // NULL: a host address (write_guest_works)
+    if (space) address = guest_window_host(&space->space->window, address);
     if (self_mem.pid != getpid() && open_self_mem()) return -1;
     return pwrite(self_mem.fd, bytes, size, (off_t)address) == (ssize_t)size ? 0 : -1;
 }
@@ -407,7 +428,7 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
         const unsigned char(*xmm)[16] = fp ? (const unsigned char(*)[16])(const void *)fp->_xmm : NULL;
         LinuxEngineSpace *space = space_holding((uintptr_t)info->si_addr);
         int watch = space ? x86_shadow_write_fault(space->shadow, thread_state(linux_thread_current()),
-                                                   (uintptr_t)info->si_addr, &regs, xmm) : 0;
+                                                   guest_of(space, (uintptr_t)info->si_addr), &regs, xmm) : 0;
         if (watch == X86_WRITE_REPLAYED) set_host_registers(context, &regs);
         if (watch) return;
     }
@@ -438,7 +459,11 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
         // The CPU reports traps (#BP, #DB) past the instruction, faults at it.
         // The CPU's exception, as the host kernel's sigcontext names it, is the guest's too.
         const ucontext_t *uc = context;
-        X86ShadowSignal fault = {.signal = signal, .code = info->si_code, .address = (uintptr_t)info->si_addr,
+        // An address in a guest window is the guest's to see (a host PC, SIGILL's and SIGFPE's, is not).
+        uint64_t address = (uintptr_t)info->si_addr;
+        const LinuxEngineSpace *in = shadow_space_of(state);
+        if (in->space->window.base && address >= host_low(in) && address < host_high(in)) address = guest_of(in, address);
+        X86ShadowSignal fault = {.signal = signal, .code = info->si_code, .address = address,
                                  .after = signal == SIGTRAP, .has_trap = 1,
                                  .trapno = (uint32_t)uc->uc_mcontext.gregs[REG_TRAPNO],
                                  .error = (uint32_t)uc->uc_mcontext.gregs[REG_ERR]};
@@ -537,8 +562,15 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
     LinuxEngineSpace *own = calloc(1, sizeof(*own));
     if (!own) return "no memory for the shadow engine";
     own->space = space;
+    // Translated code of a guest window reads its base from GS (arch/x86_64/window.h): rdgsbase in
+    // user mode, which the CPU and the kernel must allow.
+    if (space->window.base && !(getauxval(AT_HWCAP2) & HWCAP2_FSGSBASE)) {
+        free(own);
+        return "a guest window needs FSGSBASE (rdgsbase in user mode)";
+    }
     const X86ShadowHost host = {
         .memory = &space->memory,
+        .window = space->window,
         .context = own,
         .lock_memory = lock_memory,
         .unlock_memory = unlock_memory,
@@ -576,6 +608,10 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
     engine.insn_policy = config->insn_policy;
     engine.print_stats = getenv("ELFRUN_SHADOW_STATS") != NULL;
     engine.write_guest = write_guest_works();
+    // Where window_state is from the FS base, for translated code of guest windows.
+    unsigned long fs_base = 0;
+    if (syscall(SYS_arch_prctl, ARCH_GET_FS, &fs_base)) return "cannot read the FS base";
+    x86_window_state_offset = (int32_t)((intptr_t)&window_state - (intptr_t)fs_base);
     if (getenv("ELFRUN_SHADOW_PERFMAP")) perf_map_open();
     // The worker forks (guest fork): the child must not inherit the engine's lock held. Both
     // processes then share the banks' memfds (writable_code):
@@ -595,6 +631,12 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
 
 static ShadowThread *shadow_of(LinuxGuestThread *thread) { return (ShadowThread *)thread->engine_state; }
 
+// Into translated code at `pc`: a thread of a guest window by the entry that leaves GS alone.
+static _Noreturn void enter_translated(X86ThreadState *state, uintptr_t pc) {
+    if (state->rsp_bias) x86_64_shadow_enter_window_asm(state, pc);
+    x86_64_shadow_enter_asm(state, pc);
+}
+
 static ShadowThread *new_shadow_thread(void) {
     ShadowThread *shadow = aligned_alloc(16, sizeof(*shadow));
     if (shadow) memset(shadow, 0, sizeof(*shadow));
@@ -606,7 +648,10 @@ static int shadow_attach(LinuxGuestThread *thread, LinuxEngineSpace *space, void
     int created = !shadow;
     if (created && !(shadow = new_shadow_thread())) return -LINUX_ENOMEM;
     int error = linux_thread_prepare(thread);
-    if (!error && syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)(uintptr_t)thread)) {
+    // GS: the thread block, or a guest window's base (whose threads find their state in window_state).
+    uintptr_t gs = space->space->window.base ? space->space->window.base : (uintptr_t)thread;
+    window_state = &shadow->state;
+    if (!error && syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)gs)) {
         linux_thread_release(thread);
         error = -LINUX_EPERM;
     }
@@ -628,7 +673,7 @@ static _Noreturn void shadow_enter(LinuxGuestThread *thread, const LinuxProgram 
     x86_shadow_thread_init(shadow->space->shadow, &shadow->state, shadow->dispatch_top, program->entry, program->sp);
     shadow->state.fs_base = thread->guest_fs;
     shadow->state.task = thread->task;
-    x86_64_shadow_enter_asm(&shadow->state, x86_shadow_continue(&shadow->state));
+    enter_translated(&shadow->state, x86_shadow_continue(&shadow->state));
 }
 
 static int shadow_clone(LinuxGuestThread *parent, LinuxGuestThread *child, uint64_t stack) {
@@ -645,7 +690,7 @@ static int shadow_clone(LinuxGuestThread *parent, LinuxGuestThread *child, uint6
 
 static _Noreturn void shadow_resume(LinuxGuestThread *thread) {
     X86ThreadState *state = &shadow_of(thread)->state;
-    x86_64_shadow_enter_asm(state, x86_shadow_continue(state));
+    enter_translated(state, x86_shadow_continue(state));
 }
 
 static int shadow_restore(LinuxGuestThread *thread, const unsigned char *record, size_t size) {
