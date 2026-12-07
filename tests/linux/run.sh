@@ -68,6 +68,9 @@ sh "$runtime/tools/build_linux.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
 # Process creation under load: fork, exec, vfork and posix_spawn, many times over.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/spawn.c" -o "$out/spawn"
+# Processes that fork, exec, wait, signal and kill each other, natively, with host forks and with
+# the processes of a guest window in one host process (refactor/22-single-process.md, section 15).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/inprocess.c" -o "$out/inprocess"
 # Fork while the other threads are blocked in system calls, one of each kind; check K's leak checks
 # see what a call held that the child no longer has an owner for (core/task/call_memory.h).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/fork_blocked.c" -o "$out/fork_blocked"
@@ -242,6 +245,38 @@ for program in smoke smoke_pie smoke_dynamic; do
 done
 expect "shadow-spawn" 0 $run --root / "$out/spawn"
 expect_line "shadow-spawn" stdout PASSED
+
+# Process creation, waits, pipes and signals between processes (inprocess.c), and with guest windows
+# (ELFRUN_WINDOW, chunked and linear), where fork and a vfork child's execve make the child in the
+# same host process: the same, and spawn.c's loops, and a shell's pipelines and subshells.
+expect inprocess-host 0 "$out/inprocess" "$out/inprocess"
+expect_line inprocess-host stdout PASSED
+expect shadow-inprocess 0 timeout 300 $run --root / "$out/inprocess" "$out/inprocess"
+expect_line shadow-inprocess stdout PASSED
+expect shadow-inprocess-window 0 timeout 300 env ELFRUN_WINDOW=1 $run --root / "$out/inprocess" "$out/inprocess"
+expect_line shadow-inprocess-window stdout PASSED
+expect shadow-inprocess-window-linear 0 timeout 300 env ELFRUN_WINDOW=linear $run --root / "$out/inprocess" "$out/inprocess"
+expect_line shadow-inprocess-window-linear stdout PASSED
+expect shadow-inprocess-window-spawn 0 timeout 300 env ELFRUN_WINDOW=1 $run --root / "$out/spawn"
+expect_line shadow-inprocess-window-spawn stdout PASSED
+if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
+    expect shadow-inprocess-window-sh 0 timeout 300 env ELFRUN_WINDOW=1 $run --root "$VMIA_TEST_ROOTFS" /bin/sh -c \
+        'i=0; while [ $i -lt 50 ]; do i=$((i+1)); x=$(echo $i); done; echo $x;
+         echo abc | tr a-z A-Z | cat; (exit 3); echo sub=$?;
+         sleep 5 & kill $!; wait $!; echo killed=$?;
+         for j in 1 2 3 4; do (echo c$j) & done; wait; echo done'
+    expect_line shadow-inprocess-window-sh stdout 50
+    expect_line shadow-inprocess-window-sh stdout ABC
+    expect_line shadow-inprocess-window-sh stdout sub=3
+    expect_line shadow-inprocess-window-sh stdout killed=143
+    expect_line shadow-inprocess-window-sh stdout done
+fi
+if [ -x /bin/bash ]; then
+    expect shadow-inprocess-window-bash 0 timeout 300 env ELFRUN_WINDOW=1 $run --root / /bin/bash -c \
+        'for i in $(seq 1 30); do echo $i; done | sort -n | tail -1; x=$(ls / | wc -l); [ "$x" -gt 0 ] && echo listed'
+    expect_line shadow-inprocess-window-bash stdout 30
+    expect_line shadow-inprocess-window-bash stdout listed
+fi
 
 # POSIX shared memory on the instance's /dev/shm: shm_open, O_EXCL, MAP_SHARED shared with fork
 # children, with processes that open it by name and with exec'd programs, and unlink while mapped.
