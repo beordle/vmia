@@ -140,9 +140,12 @@ static void check_admission(void) {
     bytes[16 + 2 * FILE_UNLINK] = 1;
     bytes[16 + 2 * FILE_CREATE] = 0;
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
-    CHECK_EQ(darwin_sandbox_create_decision(&profile, "/test", 0100600), 0);
-    CHECK_EQ(darwin_sandbox_create_decision(&profile, "/test", 0040700), 1);
-    CHECK_EQ(darwin_sandbox_create_decision(&profile, "/test", 0), 1);
+    CHECK_EQ(darwin_sandbox_file_decision(&profile, DARWIN_SANDBOX_FILE_WRITE_CREATE,
+                                          &(DarwinSandboxFile){.path = "/test", .mode = 0100600}), 0);
+    CHECK_EQ(darwin_sandbox_file_decision(&profile, DARWIN_SANDBOX_FILE_WRITE_CREATE,
+                                          &(DarwinSandboxFile){.path = "/test", .mode = 0040700}), 1);
+    CHECK_EQ(darwin_sandbox_file_decision(&profile, DARWIN_SANDBOX_FILE_WRITE_CREATE,
+                                          &(DarwinSandboxFile){.path = "/test", .mode = 0}), 1);
     bytes[NODE_OFFSET + 2] = 8;
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
     bytes[16 + 2 * FILE_CREATE] = 1;
@@ -425,14 +428,45 @@ static void check_exec_subject(void) {
     DarwinSandboxProfile profile;
     CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
-    CHECK_EQ(darwin_sandbox_exec_decision(&profile, DARWIN_SANDBOX_PROCESS_EXEC, "/bin/test", "/SBIN/DEMO"),
+    const DarwinSandboxFile target = {.path = "/bin/test"};
+    const DarwinSandboxFile other = {.path = "/bin/other"};
+    CHECK_EQ(darwin_sandbox_exec_decision(&profile, DARWIN_SANDBOX_PROCESS_EXEC, &target, "/SBIN/DEMO"),
              DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE);
-    CHECK_EQ(darwin_sandbox_exec_decision(&profile, DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER, "/bin/test", "/sbin/demo"),
+    CHECK_EQ(darwin_sandbox_exec_decision(&profile, DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER, &target, "/sbin/demo"),
              DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE);
-    CHECK_EQ(darwin_sandbox_exec_decision(&profile, DARWIN_SANDBOX_PROCESS_EXEC, "/bin/other", "/sbin/demo"), 0);
-    CHECK_EQ(darwin_sandbox_exec_decision(&profile, DARWIN_SANDBOX_PROCESS_EXEC, "/bin/test", "/sbin/demo2"), 0);
-    CHECK_EQ(darwin_sandbox_exec_decision(&profile, DARWIN_SANDBOX_PROCESS_EXEC, "/bin/test", NULL), -LINUX_EOPNOTSUPP);
+    CHECK_EQ(darwin_sandbox_exec_decision(&profile, DARWIN_SANDBOX_PROCESS_EXEC, &other, "/sbin/demo"), 0);
+    CHECK_EQ(darwin_sandbox_exec_decision(&profile, DARWIN_SANDBOX_PROCESS_EXEC, &target, "/sbin/demo2"), 0);
+    CHECK_EQ(darwin_sandbox_exec_decision(&profile, DARWIN_SANDBOX_PROCESS_EXEC, &target, NULL), -LINUX_EOPNOTSUPP);
     bytes[16 + 2 * DARWIN_SANDBOX_FILE_MAP_EXECUTABLE] = 1;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+}
+
+static void check_mount_relative_path(void) {
+    enum { NODE_OFFSET = 408, OP = DARWIN_SANDBOX_FILE_WRITE_DATA };
+    uint8_t bytes[NODE_OFFSET + 41] = {[2] = 3, [4] = 195};
+    // (deny file-write-data (mount-relative-subpath "/guard"))
+    const uint8_t nodes[] = {
+        0, 2, 0, 0, 1, 0, 2, 0,
+        1, 5, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0,
+        15, 0, 0x45, '/', 'g', 'u', 'a', 'r', 'd', 0x0f, 0x40, '/', 0x80, 0x0a, 0, 0x0f, 0x0a,
+    };
+    for (unsigned op = 0; op < 195; ++op)
+        bytes[16 + 2 * op] = 2;
+    bytes[16 + 2 * OP] = 0;
+    memcpy(bytes + NODE_OFFSET, nodes, sizeof(nodes));
+    DarwinSandboxProfile profile;
+    CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    DarwinSandboxFile file = {.path = "/volume/guard/child", .mount_path = "/GUARD/child"};
+    CHECK_EQ(darwin_sandbox_file_decision(&profile, OP, &file), 1);
+    file.mount_path = file.path;
+    CHECK_EQ(darwin_sandbox_file_decision(&profile, OP, &file), 0);
+    file.mount_path = "/guarded";
+    CHECK_EQ(darwin_sandbox_file_decision(&profile, OP, &file), 0);
+    file.mount_path = NULL;
+    CHECK_EQ(darwin_sandbox_file_decision(&profile, OP, &file), -LINUX_EOPNOTSUPP);
+    bytes[16 + 2 * DARWIN_SANDBOX_NETWORK_BIND] = 0;
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
 }
 
@@ -442,6 +476,7 @@ int main(void) {
     check_platform_attribute();
     check_exec_transition();
     check_exec_subject();
+    check_mount_relative_path();
     check_sysctl_write();
     check_local_socket();
     check_path();

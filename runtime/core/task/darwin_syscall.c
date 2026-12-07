@@ -240,18 +240,19 @@ static int darwin_stat(const GuestHost *host, const GuestMemory *memory, const u
     return guest_copy_out(memory, output, &result, sizeof(result));
 }
 
-static int darwin_check_file_flags(void *context, const char *path) {
+static int darwin_check_file_flags(void *context, const char *path, const char *mount_path) {
     KernelTask *task = context;
-    int access = kernel_ptable_darwin_sandbox_path(kernel_cred_table(task->process), task->process->pid,
-                                                  KERNEL_DARWIN_SANDBOX_FLAGS, path, 0);
+    const DarwinSandboxFile file = {.path = path, .mount_path = mount_path};
+    int access = kernel_ptable_darwin_sandbox_file(kernel_cred_table(task->process), task->process->pid,
+                                                  KERNEL_DARWIN_SANDBOX_FLAGS, &file);
     return access > 0 ? -LINUX_EPERM : access;
 }
 
 static int darwin_fchflags(KernelTask *task, const GuestHost *host, int fd, uint32_t flags) {
     if (flags & ~DARWIN_SF_NOUNLINK) return -LINUX_EOPNOTSUPP;
     if (kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0) return -LINUX_EPERM;
-    int access = kernel_ptable_darwin_sandbox_path(kernel_cred_table(task->process), task->process->pid,
-                                                  KERNEL_DARWIN_SANDBOX_FLAGS, NULL, 0);
+    int access = kernel_ptable_darwin_sandbox_file(kernel_cred_table(task->process), task->process->pid,
+                                                  KERNEL_DARWIN_SANDBOX_FLAGS, NULL);
     if (access < 0) return access;
     return kernel_files_set_dir_attribute(host->kernel_files, fd, KERNEL_DIR_FILE_FLAGS,
                                           flags ? KERNEL_FILE_NOUNLINK : 0,
@@ -2869,7 +2870,7 @@ static int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin, uint
     uint32_t pid = (uint32_t)kernel_getpid(task);
     int decision = kernel_ptable_check_darwin_sandbox(table, task->process->pid, (int32_t)pid, -1,
                                                      DARWIN_SANDBOX_MACH_LOOKUP,
-                                                     DARWIN_SANDBOX_NAME_GLOBAL, name);
+                                                     DARWIN_SANDBOX_NAME_GLOBAL, name, NULL);
     uint32_t endpoint = 0;
     int status = DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
     if (decision && decision != -LINUX_ENOSYS) status = DARWIN_BOOTSTRAP_NOT_PRIVILEGED;
@@ -4982,12 +4983,13 @@ static int darwin_spawn_mac(const GuestMemory *memory, uint64_t address, uint64_
     return 0;
 }
 
-static int darwin_check_storage_scope(void *context, const char *path) {
+static int darwin_check_storage_scope(void *context, const char *path, const char *mount_path) {
     const char *relative = kernel_path_below(path, "/private/var/folders");
     if (!relative || !*relative) return -LINUX_EPERM;
     const KernelProcess *process = context;
-    int access = kernel_ptable_darwin_sandbox_path(kernel_cred_table(process), process->pid,
-                                                  KERNEL_DARWIN_SANDBOX_WRITE_XATTR, path, 0);
+    const DarwinSandboxFile file = {.path = path, .mount_path = mount_path};
+    int access = kernel_ptable_darwin_sandbox_file(kernel_cred_table(process), process->pid,
+                                                  KERNEL_DARWIN_SANDBOX_WRITE_XATTR, &file);
     return access > 0 ? -LINUX_EPERM : access;
 }
 
@@ -5141,18 +5143,19 @@ static int darwin_sandbox_reference_release(KernelTask *task, uint64_t address) 
 }
 
 static int darwin_sandbox_reference_check(KernelTask *task, uint64_t handle, unsigned operation,
-                                           unsigned filter, const char *argument) {
+                                           unsigned filter, const char *argument, const char *mount_path) {
     if (!darwin_sandbox_reference_authorized(task)) return -LINUX_EPERM;
     if (handle == DARWIN_SANDBOX_DENIED_REFERENCE) return 1;
     const DarwinSandboxReference *reference = *darwin_sandbox_reference_slot(&task->process->darwin, handle);
     if (!reference) return -LINUX_ESRCH;
     int result = darwin_sandbox_query_decision(reference->policy.bytes, reference->policy.size,
-        reference->platform ? DARWIN_SANDBOX_PLATFORM : DARWIN_SANDBOX_PLATFORM_UNKNOWN, operation, filter, argument);
+        reference->platform ? DARWIN_SANDBOX_PLATFORM : DARWIN_SANDBOX_PLATFORM_UNKNOWN, operation, filter,
+        argument, mount_path);
     if (result) return result;
     // The same sender can install a policy after connecting. A retained allowance must
     // respect its new policy and cannot authorize a different or unavailable process.
     result = kernel_ptable_check_darwin_sandbox(kernel_cred_table(task->process), task->process->pid,
-        reference->pid, reference->version, operation, filter, argument);
+        reference->pid, reference->version, operation, filter, argument, mount_path);
     return result < 0 ? 1 : result;
 }
 
@@ -5165,6 +5168,7 @@ static int darwin_sandbox_check(KernelTask *task, const GuestHost *host, uint64_
         return -LINUX_ESRCH;
     unsigned operation = 0;
     char argument[DARWIN_PATH_MAX] = "";
+    const char *mount_path = NULL;
     if (request.operation) {
         char operation_name[64];
         int error = guest_copy_string(memory, request.operation, operation_name, sizeof(operation_name));
@@ -5198,6 +5202,7 @@ static int darwin_sandbox_check(KernelTask *task, const GuestHost *host, uint64_
             error = kernel_path_resolve(host->kernel_files, KERNEL_AT_FDCWD, path, KERNEL_PATH_FOLLOW, &resolved);
             if (error) return error;
             error = kernel_path_guest_name(&resolved, argument, sizeof(argument));
+            if (!error) mount_path = kernel_mount_relative_path(resolved.mount, argument);
             kernel_path_release(&resolved);
             if (error) return error;
         } else if (!operation) {
@@ -5214,11 +5219,11 @@ static int darwin_sandbox_check(KernelTask *task, const GuestHost *host, uint64_
     int result;
     if (by_reference) {
         if (request.pid) return -LINUX_EINVAL;
-        result = darwin_sandbox_reference_check(task, request.pid_version, operation, (unsigned)request.filter, name);
+        result = darwin_sandbox_reference_check(task, request.pid_version, operation, (unsigned)request.filter, name, mount_path);
     } else {
         int32_t version = request.flags & DARWIN_SANDBOX_CHECK_AUDIT ? (int32_t)request.pid_version : -1;
         result = kernel_ptable_check_darwin_sandbox(kernel_cred_table(task->process), task->process->pid,
-            (int32_t)request.pid, version, operation, (unsigned)request.filter, name);
+            (int32_t)request.pid, version, operation, (unsigned)request.filter, name, mount_path);
     }
     if (result < 0) return result;
     uint64_t decision = (uint64_t)result;

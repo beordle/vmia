@@ -290,7 +290,7 @@ static int socket_sandbox(unsigned operation, const KernelPath *path, enum Darwi
             // Some filesystems have no stable name for an open directory. A policy
             // that compares names needs a stable name before we dispatch the operation.
             int applied = kernel_ptable_check_darwin_sandbox(table, process->pid, kernel_getpid(kernel_current),
-                                                            -1, 0, 0, NULL);
+                                                            -1, 0, 0, NULL, NULL);
             return applied ? -LINUX_EPERM : 0;
         }
     }

@@ -327,9 +327,13 @@ static int sandbox_named_path_access(enum KernelDarwinSandboxPathOp op, const Ke
         if (error) return error;
     }
     KernelProcessTable *table = kernel_cred_table(process);
-    const char *guest_path = entry ? path : NULL;
-    if (attribute) return kernel_ptable_darwin_sandbox_xattr(table, process->pid, op, guest_path, attribute);
-    return kernel_ptable_darwin_sandbox_path(table, process->pid, op, guest_path, mode);
+    const DarwinSandboxFile file = {
+        .path = entry ? path : NULL,
+        .mount_path = entry ? kernel_mount_relative_path(entry->mount, path) : NULL,
+        .xattr = attribute,
+        .mode = mode,
+    };
+    return kernel_ptable_darwin_sandbox_file(table, process->pid, op, &file);
 }
 
 static int sandbox_path_access(enum KernelDarwinSandboxPathOp op, const KernelPath *entry, uint32_t mode) {
@@ -1093,22 +1097,24 @@ static int sandbox_open_file_access(const KernelFiles *files, enum KernelDarwinS
     if (!file) return -LINUX_EBADF;
     KernelStat status;
     char path[KERNEL_PATH_MAX];
-    const char *resolved = NULL;
+    DarwinSandboxFile resolved = {.xattr = attribute};
     if (access != DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE || !release_policy) {
+        const KernelMount *mount;
         if (!file->ops || !file->ops->stat || file->ops->stat(file->metadata, &status) || !status.nlink ||
-            kernel_files_describe_file(files, file, path, sizeof(path))) return -LINUX_EPERM;
-        resolved = path;
+            kernel_files_describe_file_mount(files, file, path, sizeof(path), &mount)) return -LINUX_EPERM;
+        resolved.path = path;
+        resolved.mount_path = kernel_mount_relative_path(mount, path);
+        resolved.mode = status.mode;
     }
     KernelProcess *process = kernel_current->process;
     KernelProcessTable *table = kernel_cred_table(process);
     if (release_policy) {
         char subject[KERNEL_PATH_MAX];
-        const char *subject_path = resolved ? sandbox_exec_subject(files, subject) : NULL;
+        const char *subject_path = resolved.path ? sandbox_exec_subject(files, subject) : NULL;
         access = kernel_ptable_prepare_darwin_exec(table, process->pid, op == KERNEL_DARWIN_SANDBOX_EXEC_INTERPRETER,
-                                                  resolved, subject_path, release_policy);
+                                                  &resolved, subject_path, release_policy);
     } else {
-        access = attribute ? kernel_ptable_darwin_sandbox_xattr(table, process->pid, op, resolved, attribute)
-                           : kernel_ptable_darwin_sandbox_path(table, process->pid, op, resolved, 0);
+        access = kernel_ptable_darwin_sandbox_file(table, process->pid, op, &resolved);
     }
     return access > 0 ? -LINUX_EPERM : access;
 }

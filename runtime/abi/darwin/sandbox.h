@@ -137,7 +137,7 @@ enum DarwinSandboxPlatform {
     DARWIN_SANDBOX_PLATFORM_UNKNOWN, DARWIN_SANDBOX_NONPLATFORM, DARWIN_SANDBOX_PLATFORM,
 };
 int darwin_sandbox_query_decision(const uint8_t *bytes, size_t size, enum DarwinSandboxPlatform platform,
-                                  unsigned operation, unsigned filter, const char *argument);
+                                  unsigned operation, unsigned filter, const char *argument, const char *mount_path);
 int darwin_sandbox_mach_decision(const DarwinSandboxProfile *profile, unsigned operation,
                                 unsigned filter, const char *name, enum DarwinSandboxPlatform platform);
 // The caller supplies the resolved, absolute guest path. Matching folds ASCII case.
@@ -145,16 +145,20 @@ int darwin_sandbox_mach_decision(const DarwinSandboxProfile *profile, unsigned o
 // Exec decisions may also return DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE.
 int darwin_sandbox_path_decision(const DarwinSandboxProfile *profile, unsigned operation,
                                 const char *path);
+typedef struct DarwinSandboxFile {
+    const char *path;
+    const char *mount_path;
+    const char *xattr;
+    uint32_t mode;
+} DarwinSandboxFile;
+// For creation, mode is the type of the new object. With no stable type (mode 0),
+// every supported vnode type must be allowed at the destination.
+int darwin_sandbox_file_decision(const DarwinSandboxProfile *profile, unsigned operation, const DarwinSandboxFile *file);
 // The subject is the guest executable of the process requesting exec.
 int darwin_sandbox_exec_decision(const DarwinSandboxProfile *profile, unsigned operation,
-                                 const char *path, const char *subject_path);
+                                 const DarwinSandboxFile *file, const char *subject_path);
 int darwin_sandbox_socket_decision(const DarwinSandboxProfile *profile, unsigned operation,
                                    const char *path, enum DarwinSandboxSocket socket);
-int darwin_sandbox_xattr_decision(const DarwinSandboxProfile *profile, unsigned operation,
-                                 const char *path, const char *name);
-// Mode is the type of the object being created. With no stable type (mode 0),
-// every supported vnode type must be allowed at the destination.
-int darwin_sandbox_create_decision(const DarwinSandboxProfile *profile, const char *path, uint32_t mode);
 int darwin_sandbox_fsctl_decision(const DarwinSandboxProfile *profile, uint32_t command);
 int darwin_sandbox_target_decision(const DarwinSandboxProfile *profile, unsigned operation, unsigned target);
 int darwin_sandbox_iokit_open_decision(const DarwinSandboxProfile *profile, const DarwinSandboxIOClient *client);
