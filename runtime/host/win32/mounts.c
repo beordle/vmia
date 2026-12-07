@@ -83,12 +83,25 @@ static KernelMount *mount_root(WindowsMounts *mounts, KernelFiles *files) {
     if (!mounts->rootfs)
         return kernel_files_mount(files, "/", &kernel_tmpfs_ops, &mounts->empty_root, (KernelFsNode){0}, 0);
     LARGE_INTEGER size;
-    HANDLE section = GetFileSizeEx(mounts->rootfs, &size)
-                         ? CreateFileMappingW(mounts->rootfs, NULL, PAGE_READONLY, 0, 0, NULL) : NULL;
+    // A section that may execute where the pack's handle allows it: copy-on-write views of it are what
+    // the loader maps the pack's programs and libraries with (KernelImageFs.host_file, core/mm/image.h).
+    // Without, the loader copies them, as it did before.
+    HANDLE section = NULL;
+    int views = 0;
+    if (GetFileSizeEx(mounts->rootfs, &size)) {
+        SECURITY_ATTRIBUTES inherit = {.nLength = sizeof(inherit), .bInheritHandle = TRUE};
+        section = CreateFileMappingW(mounts->rootfs, &inherit, PAGE_EXECUTE_READ, 0, 0, NULL);
+        views = section != NULL;
+        if (!section) section = CreateFileMappingW(mounts->rootfs, NULL, PAGE_READONLY, 0, 0, NULL);
+    }
     mounts->rootfs_view = section ? MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0) : NULL;
-    if (section) CloseHandle(section);
-    if (!mounts->rootfs_view || kernel_imagefs_init(&mounts->image, mounts->rootfs_view, (size_t)size.QuadPart))
+    if (!views && section) CloseHandle(section);
+    if (!mounts->rootfs_view || kernel_imagefs_init(&mounts->image, mounts->rootfs_view, (size_t)size.QuadPart)) {
+        if (views) CloseHandle(section);
         return NULL;
+    }
+    // Kept open for as long as the worker runs, as the view is.
+    if (views) mounts->image.host_file = (int64_t)(uintptr_t)section;
     KernelFsLayer image = {kernel_indexfs_ops_of(&mounts->image.index), &mounts->image.index,
                            kernel_imagefs_root(&mounts->image)};
     if (!mounts->rootfs_writable)
