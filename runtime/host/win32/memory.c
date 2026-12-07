@@ -156,7 +156,7 @@ static int next_run(uint64_t at, uint64_t end, MEMORY_BASIC_INFORMATION *run, ui
         if (!VirtualQuery((void *)host, run, sizeof(*run))) return -LINUX_ENOMEM;
         uint64_t base = at - (host - (uintptr_t)run->BaseAddress), run_end = base + run->RegionSize;
         run->BaseAddress = (void *)(uintptr_t)base;
-        run->AllocationBase = NULL; // not asked for in a window
+        run->AllocationBase = (void *)(uintptr_t)(at - (host - (uintptr_t)run->AllocationBase));
         *to = run_end < limit ? run_end : limit;
         return 0;
     }
@@ -473,7 +473,10 @@ static int carve(uint64_t low, uint64_t high) {
     MEMORY_BASIC_INFORMATION run;
     uint64_t to;
     if (next_run(low, high, &run, &to)) return -LINUX_ENOMEM;
-    if ((uintptr_t)run.BaseAddress == low && (uintptr_t)run.BaseAddress + run.RegionSize == high) return 0;
+    // A placeholder of its own already (VirtualQuery may show part of a larger one alike).
+    if ((uintptr_t)run.AllocationBase == low && (uintptr_t)run.BaseAddress == low &&
+        (uintptr_t)run.BaseAddress + run.RegionSize == high)
+        return 0;
     return VirtualFree(at_host(low), (SIZE_T)(high - low), MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
            ? 0 : -LINUX_ENOMEM;
 }
@@ -946,16 +949,63 @@ static int host_protect(const MmSpace *space, uint64_t start, uint64_t size, uns
     return error;
 }
 
-static int host_advise(const MmSpace *space, uint64_t start, uint64_t size, uint64_t advice) {
-    enum { MADV_DONTNEED = 4, MADV_FREE = 8, MADV_REMOVE = 9, MADV_DONTNEED_LOCKED = 24 };
-    switch (advice) {
-    case MADV_DONTNEED: case MADV_FREE: case MADV_DONTNEED_LOCKED: return discard(start, start + size);
-    case MADV_REMOVE:
-        // Freeing a shared object's pages (punching a hole in its file) is not something a view
-        // can do; private memory has no backing to remove.
-        return view_at(*(WindowsAllocation **)space->context, start) ? -LINUX_EOPNOTSUPP : -LINUX_EINVAL;
-    default: return 0; // the rest are hints
+// A copy-on-write view's pages in [from, to) read the section again: the view is mapped anew where
+// it was, and what the guest wrote outside the range, and every page's protection, are put back.
+static int refresh_view(const WindowsAllocation *view, uint64_t from, uint64_t to) {
+    size_t count = 0;
+    SavedRun *saved = save_protections(view, &count);
+    if (!saved) return -LINUX_ENOMEM;
+    unsigned char **written = count ? calloc(count, sizeof(*written)) : NULL;
+    int error = count && !written ? -LINUX_ENOMEM : 0;
+    for (size_t at = 0; !error && at < count; ++at) {
+        if (!may_be_written(saved[at].protection)) continue;
+        size_t length = (size_t)(saved[at].end - saved[at].start);
+        if (!(written[at] = malloc(length))) error = -LINUX_ENOMEM;
+        else memcpy(written[at], at_host(saved[at].start), length);
     }
+    const Placeholders *api = windows_placeholders();
+    if (!error) {
+        if (api) api->unmap(GetCurrentProcess(), at_host(view->base), MEM_PRESERVE_PLACEHOLDER);
+        else UnmapViewOfFile(at_host(view->base));
+        error = view_map(view, view_protection(view, view->access));
+    }
+    uint64_t end = view->base + view->mapped;
+    for (size_t at = 0; !error && at < count; ++at) {
+        if (!written[at]) continue;
+        // Outside [from, to) the guest's bytes again: written pages are the process's own.
+        for (uint64_t page = saved[at].start; page < saved[at].end && page < end; page += host_page()) {
+            if (page >= from && page < to) continue;
+            memcpy(at_host(page), written[at] + (page - saved[at].start), (size_t)host_page());
+        }
+    }
+    for (size_t at = 0; !error && at < count; ++at)
+        error = set_protection(saved[at].start, lesser(saved[at].end, end), saved[at].protection, 0);
+    for (size_t at = 0; written && at < count; ++at) free(written[at]);
+    free(written);
+    free(saved);
+    return error;
+}
+
+// mm_advise_discarding's host: private anonymous memory reads as zero again (discard); a private
+// mapping of a memory object, a copy-on-write view, reads its section again (refresh_view); a
+// private file mapping that is a copy of the file's bytes (host_map: an image file's, or a file
+// read with pread) has nothing to read again here, and keeps its bytes.
+static int discard_range(const MmSpace *space, uint64_t start, uint64_t size, unsigned kind, unsigned access,
+                         void *context) {
+    (void)access, (void)context;
+    if (kind == MM_DISCARD_ANONYMOUS) return discard(start, start + size);
+    uint64_t end = start + size;
+    for (const WindowsAllocation *view = *(WindowsAllocation **)space->context; view; view = view->next) {
+        if (!view->copy || view->base >= end || view->base + view->size <= start) continue;
+        int error = refresh_view(view, greater(start, view->base), lesser(end, view->base + view->size));
+        if (error) return error;
+    }
+    return 0;
+}
+
+// Linux's madvise rules are core's (mm_advise_discarding): Windows only gives the discards.
+static int host_advise(const MmSpace *space, uint64_t start, uint64_t size, uint64_t advice) {
+    return mm_advise_discarding(space, start, size, advice, discard_range, NULL);
 }
 
 static int host_sync(const MmSpace *space, uint64_t start, uint64_t size, uint64_t flags) {
