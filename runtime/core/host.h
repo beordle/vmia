@@ -66,12 +66,12 @@ typedef struct HostProc {
     void (*default_action)(int signal);
     // Optional. A host that has it leaves stops to the kernel (core/task/sys_signal.c, "Stops"): the
     // process's threads park at their safe points, holding no lock, until SIGCONT, and no host
-    // stop ever lands on a worker inside a critical section. The kernel calls it as the process
+    // stop ever lands on a worker inside a critical section. The kernel calls it as `process`
     // stops by `signal`, and with 0 as it is continued, for the host's own job control; it returns
     // at once. Such a host must never stop a worker for the guest: a guest's SIGSTOP crosses
     // workers through the process table (kernel_process_signal), and SIGCONT is caught whatever
     // the guest's disposition (HostProc.route_signal is told to catch it).
-    void (*job_stopped)(int signal);
+    void (*job_stopped)(struct KernelProcess *process, int signal);
     // Optional for hosts that keep process state without the instance process table.
     int (*dumpable)(struct KernelTask *task, int set);
     // Optional. Starts a clean worker of the instance, one that has run no guest code, as guest
@@ -84,11 +84,11 @@ typedef struct HostProc {
 
 // Signal-driven I/O (core/fd/fasync.h).
 typedef struct HostAsync {
-    // Watches the host object of `resource` for the process: while `async`, the host tells the
+    // Watches the host object of `resource` for `process`: while `async`, the host tells the
     // kernel each change of its readiness (kernel_fasync_ready); either way, out-of-band data on a
     // socket (kernel_fasync_urgent). Called as an open file gets an owner or O_ASYNC is set or
     // cleared on it. 0, or a negative Linux errno (-ENOTSUP for a file it cannot watch).
-    int (*watch)(const struct GuestFdResource *resource, int async);
+    int (*watch)(struct KernelProcess *process, const struct GuestFdResource *resource, int async);
 } HostAsync;
 
 typedef struct Host {
