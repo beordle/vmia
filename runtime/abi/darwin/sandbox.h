@@ -15,12 +15,16 @@ enum {
     DARWIN_SANDBOX_NAME_GLOBAL = 6,
     DARWIN_SANDBOX_NAME_LOCAL = 7,
     DARWIN_SANDBOX_FSCTL_COMMAND = 15,
+    DARWIN_SANDBOX_APPLEEVENT_DESTINATION = 25,
+    DARWIN_SANDBOX_RIGHT_NAME = 27,
     DARWIN_SANDBOX_SYSCTL_NAME = 38,
     DARWIN_SANDBOX_NAME_XPC = 0x32,
     DARWIN_SANDBOX_MACOS_25A362 = 1,
 };
 // Entries in the operation table for the validated macOS 25A362 compiler.
 enum {
+    DARWIN_SANDBOX_APPLEEVENT_SEND = 1,
+    DARWIN_SANDBOX_AUTHORIZATION_RIGHT = 2,
     DARWIN_SANDBOX_DYNAMIC_CODE_GENERATION = 10,
     DARWIN_SANDBOX_FILE_CHROOT = 12,
     DARWIN_SANDBOX_FILE_IOCTL = 14,
@@ -30,6 +34,7 @@ enum {
     DARWIN_SANDBOX_FILE_READ = 22, DARWIN_SANDBOX_FILE_READ_XATTR = 25,
     DARWIN_SANDBOX_FILE_UNMOUNT = 29, DARWIN_SANDBOX_FILE_WRITE = 30,
     DARWIN_SANDBOX_FILE_WRITE_CREATE = 32, DARWIN_SANDBOX_FILE_WRITE_DATA = 33,
+    DARWIN_SANDBOX_FILE_WRITE_FINDERINFO = 34,
     DARWIN_SANDBOX_FILE_WRITE_FLAGS = 35,
     DARWIN_SANDBOX_FILE_WRITE_MODE = 36, DARWIN_SANDBOX_FILE_WRITE_OWNER = 37,
     DARWIN_SANDBOX_FILE_WRITE_TIMES = 39, DARWIN_SANDBOX_FILE_WRITE_UNLINK = 40,
@@ -38,6 +43,7 @@ enum {
     DARWIN_SANDBOX_SHM = 75, DARWIN_SANDBOX_SHM_READ = 76, DARWIN_SANDBOX_SHM_WRITE = 77,
     DARWIN_SANDBOX_SHM_CREATE = 78, DARWIN_SANDBOX_SHM_WRITE_DATA = 79, DARWIN_SANDBOX_SHM_UNLINK = 80,
     DARWIN_SANDBOX_SYSV_MSG = 82, DARWIN_SANDBOX_SYSV_SEM = 83, DARWIN_SANDBOX_SYSV_SHM = 84,
+    DARWIN_SANDBOX_JOB_CREATION = 85,
     DARWIN_SANDBOX_MACH_LOOKUP = 95, DARWIN_SANDBOX_MACH_REGISTER = 99,
     DARWIN_SANDBOX_PROCESS_EXEC = 120, DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER = 121,
     DARWIN_SANDBOX_SIGNAL = 150,
@@ -73,6 +79,8 @@ int darwin_sandbox_profile_decode(const uint8_t *bytes, size_t size, DarwinSandb
 unsigned darwin_sandbox_mach_operation(const char *name);
 unsigned darwin_sandbox_shm_operation(const char *name);
 unsigned darwin_sandbox_path_operation(const char *name);
+unsigned darwin_sandbox_service_operation(const char *name);
+int darwin_sandbox_service_filter(unsigned operation, uint64_t filter);
 int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsigned schema);
 static inline int darwin_sandbox_is_name_filter(uint64_t type) {
     return type == DARWIN_SANDBOX_NAME_GLOBAL || type == DARWIN_SANDBOX_NAME_LOCAL ||

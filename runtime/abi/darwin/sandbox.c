@@ -275,6 +275,7 @@ unsigned darwin_sandbox_path_operation(const char *name) {
     if (!strcmp(name, "file-ioctl")) return DARWIN_SANDBOX_FILE_IOCTL;
     if (!strcmp(name, "file-read-xattr")) return DARWIN_SANDBOX_FILE_READ_XATTR;
     if (!strcmp(name, "file-write-xattr")) return DARWIN_SANDBOX_FILE_WRITE_XATTR;
+    if (!strcmp(name, "file-write-finderinfo")) return DARWIN_SANDBOX_FILE_WRITE_FINDERINFO;
     if (!strcmp(name, "process-exec")) return DARWIN_SANDBOX_PROCESS_EXEC;
     if (!strcmp(name, "process-exec-interpreter")) return DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER;
     return 0;
@@ -283,6 +284,23 @@ unsigned darwin_sandbox_path_operation(const char *name) {
 static const uint8_t *operation_entry(const DarwinSandboxProfile *profile, unsigned operation) {
     unsigned index = read16(profile->bytes + HEADER_SIZE + 2 * operation);
     return profile->bytes + profile->nodes + index * NODE_SIZE;
+}
+
+unsigned darwin_sandbox_service_operation(const char *name) {
+    if (!strcmp(name, "appleevent-send")) return DARWIN_SANDBOX_APPLEEVENT_SEND;
+    if (!strcmp(name, "authorization-right-obtain")) return DARWIN_SANDBOX_AUTHORIZATION_RIGHT;
+    if (!strcmp(name, "job-creation")) return DARWIN_SANDBOX_JOB_CREATION;
+    return 0;
+}
+
+int darwin_sandbox_service_filter(unsigned operation, uint64_t filter) {
+    if (operation == DARWIN_SANDBOX_APPLEEVENT_SEND)
+        return filter == DARWIN_SANDBOX_APPLEEVENT_DESTINATION || filter == DARWIN_SANDBOX_NO_FILTER;
+    if (operation == DARWIN_SANDBOX_AUTHORIZATION_RIGHT)
+        return filter == DARWIN_SANDBOX_RIGHT_NAME || filter == DARWIN_SANDBOX_NO_FILTER;
+    if (operation == DARWIN_SANDBOX_JOB_CREATION)
+        return filter == DARWIN_SANDBOX_PATH || filter == DARWIN_SANDBOX_NO_FILTER;
+    return 0;
 }
 
 // VMIA exposes a public Darwin guest. The virtual platform has no Apple-internal facilities.
@@ -334,7 +352,10 @@ static int sandbox_unavailable_operation(unsigned operation) {
     case 56:  // fs-snapshot-revert
     case 57:  // generic-issue-extension
     case 62:  // iokit-issue-extension
+    case 92:  // mach-host-exception-port-set
+    case 93:  // mach-host-special-port-set
     case 94:  // mach-issue-extension
+    case 98:  // mach-priv-task-port
     case 138: // process-legacy-codesigning-blob-get
     case 139: // process-legacy-codesigning-cdhash-get
     case 140: // process-legacy-codesigning-entitlements-blob-get
@@ -384,6 +405,9 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         [DARWIN_SANDBOX_FILE_WRITE_UNLINK] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_CREATE] = CREATE_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_DATA] = PATH_RULE,
+        // The xattr API has its own policy. The dedicated FinderInfo attribute
+        // operation is queryable while setattrlist still lacks that bitmap.
+        [DARWIN_SANDBOX_FILE_WRITE_FINDERINFO] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_MODE] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_OWNER] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_TIMES] = PATH_RULE,
@@ -413,6 +437,9 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         if (sandbox_operation_group(i) && action >= 0) continue;
         if (action == 1 && sandbox_unavailable_operation(i)) continue;
         if (action >= 0 && i >= DARWIN_SANDBOX_SYSV_MSG && i <= DARWIN_SANDBOX_SYSV_SHM) continue;
+        // Guest appleeventsd, authd and launchd enforce these rules through
+        // sandbox_check_by_audit_token. Admit complete unconditional rules.
+        if (action >= 0 && darwin_sandbox_service_filter(i, DARWIN_SANDBOX_NO_FILTER)) continue;
         // Every other operation outside the installed hooks must allow unconditionally.
         if (action) return -LINUX_EOPNOTSUPP;
     }
@@ -551,7 +578,8 @@ int darwin_sandbox_iokit_open_decision(const DarwinSandboxProfile *profile, cons
 int darwin_sandbox_name_decision(const DarwinSandboxProfile *profile, unsigned operation,
                                  unsigned filter, const char *name) {
     if (filter != DARWIN_SANDBOX_NO_FILTER && filter != DARWIN_SANDBOX_POSIX_NAME &&
-        filter != DARWIN_SANDBOX_SYSCTL_NAME && !darwin_sandbox_is_name_filter(filter)) return -LINUX_EINVAL;
+        filter != DARWIN_SANDBOX_SYSCTL_NAME && !darwin_sandbox_is_name_filter(filter) &&
+        !darwin_sandbox_service_filter(operation, filter)) return -LINUX_EINVAL;
     const PatternInput input = {(const uint8_t *)name, strlen(name), 0};
     return sandbox_pattern_decision(profile, operation, filter, &input, 0, NULL);
 }
