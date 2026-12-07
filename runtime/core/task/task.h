@@ -215,6 +215,9 @@ typedef struct KernelTask {
 
 // Pending signals for this thread or its process that the thread does not block.
 uint64_t kernel_signal_deliverable(const KernelTask *task);
+// Whether `task` is to end: another thread's execve or exit marked it (KernelTask.exiting), or
+// SIGKILL is pending for it. What ends a killable wait (Linux's fatal_signal_pending).
+int kernel_signal_fatal_pending(const KernelTask *task);
 
 // The task whose system call this host thread runs (Linux's `current`): set as each call enters
 // core/ (linux_*_syscall), for what is not handed the task, such as a signalfd's read.

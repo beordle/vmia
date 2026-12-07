@@ -276,7 +276,7 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 - `sendmmsg`、`recvmmsg`：一批里可能已经收发了几条，重做会重复。
 - 经暂存缓冲的 `read` 已经收到一部分、还在等 `SO_RCVLOWAT` 的情况。
 - `truncate` 等租约被打破。
-- 第 4 类。
+- 第 4 类的其余部分：被停住的线程（安全点上的 `kernel_signal_park`）、ptrace 停止、冻结的发起方。execve 等其他线程结束已改成停下（`35-exec-phases.md` 第 7 节第 2 步）。
 
 另外：
 
@@ -301,7 +301,7 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 
 **规则。**
 
-- **谁可以停下**：知道"这个调用还什么都没做"的地方开窗口（`kernel_park_open`）。今天开的是 `read`、`write`、`readv`、`writev`、`poll`、`ppoll`、`select`、`pselect6`、`epoll_wait`、`epoll_pwait`、`epoll_pwait2`、`open`、`flock`、`fcntl` 的 `F_SETLKW`/`F_OFD_SETLKW`、`wait4`、`waitid`、futex 的 `FUTEX_WAIT`/`FUTEX_WAIT_BITSET`（私有的和共享的），System V 的 `msgsnd`、`msgrcv`、`semop`、`semtimedop`，套接字的 `connect`、`accept`、`accept4`、`sendto`、`recvfrom`、`sendmsg`、`recvmsg`（`sendmmsg`、`recvmmsg` 不开：一批里可能已经收发了几条），`nanosleep`、`clock_nanosleep`，以及 `sigsuspend`、`pause`、`rt_sigtimedwait`（`core/syscall.c`、`core/fd/sys_file.c`）。窗口外的等待照旧原地睡（第 7.2 节的清单）。
+- **谁可以停下**：知道"这个调用还什么都没做"的地方开窗口（`kernel_park_open`）。今天开的是 `read`、`write`、`readv`、`writev`、`poll`、`ppoll`、`select`、`pselect6`、`epoll_wait`、`epoll_pwait`、`epoll_pwait2`、`open`、`flock`、`fcntl` 的 `F_SETLKW`/`F_OFD_SETLKW`、`wait4`、`waitid`、futex 的 `FUTEX_WAIT`/`FUTEX_WAIT_BITSET`（私有的和共享的），System V 的 `msgsnd`、`msgrcv`、`semop`、`semtimedop`，套接字的 `connect`、`accept`、`accept4`、`sendto`、`recvfrom`、`sendmsg`、`recvmsg`（`sendmmsg`、`recvmmsg` 不开：一批里可能已经收发了几条），`nanosleep`、`clock_nanosleep`，`sigsuspend`、`pause`、`rt_sigtimedwait`，以及 `execve`（只在等其他线程结束时停下，`35-exec-phases.md`）（`core/syscall.c`、`core/fd/sys_file.c`）。窗口外的等待照旧原地睡（第 7.2 节的清单）。
 - **停下**：调用把 waiter 直接建在线程的记录里（`kernel_park_reserve`），挂上队列，再看一次，仍然要等就 `kernel_park_hold` 返回 `KERNEL_PARK`。这时如果有能处理的信号就不停下，直接返回 `-EINTR`。
 - **分发器**（`run_call`）：放掉锁，`kernel_park_wait` 等（有宿主资源时经 `wait_native`），重新拿锁，`kernel_park_settle` 摘下 waiter、放掉它们保持的文件，**无论被什么唤醒都整条重做**。信号、超时、已做的部分都由调用自己在重做时判断，和 Linux 的 `-ERESTARTSYS` 一样。宿主能否阻塞的分叉只在 `kernel_park_wait`（第 6 节）。在 `KERNEL_LOCKS_HOST` 的宿主上（macOS、Windows ARM64），宿主自己在整个调用期间拿着进程锁，分发器不跟踪它；停下的等待经 `kernel_block_call_begin` 用 `KernelLocks.host` 放开它，醒来再拿回。字等待例外：宿主的字等待（`KernelProcessTableHost.wait`）本来就自己放开宿主持有的东西。
 - **futex：重做看 waiter，不看字**（`core/event/futex.c`）。唤醒可能发生在字还没变的时候（`FUTEX_WAKE` 不要求改字），所以停下的 waiter 放在堆上、留在桶里，由记录保管（`kernel_park_keep`）；唤醒方照旧把它标成 woken 并发信号给记录的 blocker。重做时取回它，看 woken、截止时间和中断，而不是再比一次字。`FUTEX_REQUEUE` 移走它也照样找得到。fork 后子进程的表重置，`epoch` 加一：子进程放掉父进程其他线程的 waiter 时不会去摘一个已经不存在的队列。共享 futex（`shared_wait`）同理：实例共享表里的记录留在桶里，进程本地的 `ParkedShared` 由 park 保管，带着记录、记录唤醒点的 watch、截止时间和认领它的进程；重做时看记录是否 woken。表满没有记录时最多停 1 ms，重做当作被唤醒（调用方再看字），与睡着的路径一样。fork 子进程放掉父进程其他线程的停下等待时，只放 watch 和堆上的块，不碰实例里的记录（记录属于父进程）。Linux worker 的 futex 交给宿主内核，不走这里；core 的两条路径由 `tests/core/test_futex.c`（唤醒而字不变、REQUEUE 后唤醒、信号、超时、宿主锁）和 `tests/core/test_shared_futex.c`（跨进程唤醒、超时、信号、表满）的停下用例覆盖。

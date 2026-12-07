@@ -36,15 +36,15 @@ vfork 本身不算等待：子进程就在父线程上跑（`core/task/vfork.h`�
 - 拷进参数和环境，找到文件，检查权限，读 ELF 头、程序头和解释器。
 - 凡是可能失败的都在这里做。不改进程的任何状态。
 - 在浏览器上，读文件是异步的（34-wasm.md 第 8.2 节）。这一阶段可以按第 1 类停下：已经读进来的部分随准备好的程序一起保管，重做时接着读。
-- 结束时得到一个**准备好的程序**。宿主给出它的释放函数，core 用 `kernel_park_keep(task, prepared, release, &exec_tag)` 保管它。
+- 结束时得到一个**准备好的程序**，两个宿主的都是 `KernelProgram`，所以由 core 保管：B 停下时 `kernel_exec_end_threads(task, &program)` 把它移进 park（`kernel_park_keep`），重做时 `kernel_exec_prepared(task, &program)` 取回，跳过 A。没有内存保管时就释放它，重做时再准备一次：A 什么都没改，重做是对的。
 
 **B. 结束其他线程**（Linux 的 `de_thread`）：
 - 标记其他线程（`exiting`，挂 SIGKILL）并打断它们。今天的 `stop_others` 本身就是幂等的，已经标记过的不会再标。
 - 然后检查条件：其他线程都离开了线程表，并且 `vfork_children` 为 0。不满足就停下：
-  - 等进程的"线程状态变了"队列。新增 `KernelProcess.stop_changes`，一个 `KernelWaiterQueue`，在今天 `kernel_signal_stop_woken` 唤醒 `stop_waiter` 链的地方一起唤醒。
-  - 截止时间是现在加 `KICK_AGAIN_NS`。到期重做时再打断一次还没停下的线程，与今天的再打断相同。
+  - 等进程的 `signal_events` 字（`kernel_park_hold_word_killable`，宿主的 `HostThread.wait_signal`）。线程离开线程表、跑 vfork 子进程的线程回来时，`kernel_signal_stop_woken` 除了唤醒原地等的 `stop_waiter` 链，也让这个字变一次。没有另设队列：每个 `KernelProcess` 的建立和 fork 都要跟着初始化一个队列，而第 4 节安全点上的等待本来就等这个字。线程停在安全点（冻结用）只唤醒 `stop_waiter` 链。
+  - 截止时间是现在加 `KICK_AGAIN_NS`。每次重做都再标记、再打断一次还没离开的线程，然后再看。
 - 重做时取回准备好的程序，跳过 A，再做一次 B。
-- **只有致命信号能打断**：Linux 的 `de_thread` 是 `TASK_KILLABLE` 的等待，普通信号不会让 execve 返回 `EINTR`，而 `kernel_park_hold` 对任何可递送的信号都返回 `EINTR`。所以加一个只在 `task->exiting` 或 SIGKILL 挂着时才返回 `-EINTR` 的变体：`kernel_park_hold_killable`，或给 hold 加一个标志。普通信号只会唤醒等待，重做后条件仍不满足，就再停下。
+- **只有致命信号能打断**：Linux 的 `de_thread` 是 `TASK_KILLABLE` 的等待，普通信号不会让 execve 返回 `EINTR`，而 `kernel_park_hold` 对任何可递送的信号都返回 `EINTR`。所以加了只在 `task->exiting` 或 SIGKILL 挂着时才返回 `-EINTR` 的变体 `kernel_park_hold_word_killable`（判断是 `kernel_signal_fatal_pending`）。`wait_signal` 本身不看信号能不能递送，所以挂着一个普通信号也不会空转；新信号只会唤醒等待，重做后条件仍不满足，就再停下。
 - **两个线程同时 execve**：先进入 B 的那个把另一个标记为 `exiting`。另一个在它自己的 B 开头（今天在 `kernel_signal_stop_others` 开头）或重做时看到 `exiting`，返回 `-EINTR`，分发器结束它。它保管的程序由 `kernel_park_done` 释放。
 - 被杀时（exit_group、另一个 execve、SIGKILL）也一样：返回 `-EINTR`，park 释放准备好的程序。
 
@@ -100,7 +100,7 @@ core 的策略不分宿主：A、B 能停下，C 不等待；被停住就返回�
 全部先在 Linux worker 上做，本机作为对照（AGENTS.md）。
 
 1. **Linux worker 的 C 改成返回分发器**（已完成）。纯重构。测试：`smoke.c` 的 `execve-threads`、`execve-threads-from-thread`，`spawn.c`，快照的 exec 用例。
-2. **execve 的 B 停下**：
+2. **execve 的 B 停下**（已完成；与设计的出入见第 3 节 A、B）：
    - 准备好的程序交给 park 保管，宿主给释放函数；
    - `stop_changes` 队列；
    - `kernel_park_hold_killable`；

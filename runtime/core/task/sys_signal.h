@@ -182,9 +182,15 @@ typedef enum {
 // return. `task` need not be in the list (a snapshot's freezer). 0 once every other thread has
 // left (KERNEL_STOP_END) or is parked or ending (KERNEL_STOP_PARK); -EINTR when another thread's
 // execve ends `task` meanwhile: the dispatcher then ends it.
+//
+// KERNEL_STOP_END where the call may park (core/event/park.h: execve's, refactor/35-exec-phases.md)
+// parks rather than waits, KERNEL_PARK: on the process's signal_events, which a thread that leaves
+// the list changes, until 10 ms pass, killable (kernel_park_hold_word_killable): the call's run
+// again marks and interrupts the threads still there again and looks again.
 int kernel_signal_stop_others(KernelTask *task, KernelStopHow how);
-// A thread left the list or parked: every kernel_signal_stop_others waiting looks again (two wait
-// at once when an execve's begins during a freeze's). Under the thread list's locks.
+// A thread left the list, or a thread that ran a vfork child is back: every
+// kernel_signal_stop_others waiting looks again (two wait at once when an execve's begins during a
+// freeze's), and a parked execve's. Under the thread list's locks.
 void kernel_signal_stop_woken(KernelProcess *process);
 
 // Snapshots (core/snapshot/snapshot.h): kernel_signal_stop_others(freezer, KERNEL_STOP_PARK), after which

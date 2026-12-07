@@ -133,7 +133,7 @@ static void test_end(void) {
     KernelTask *task = &main_thread.task;
     kernel_lock_acquire(task, KSYS_LOCK_ALL);
     kernel_task_link(task);
-    CHECK_EQ(kernel_exec_end_threads(task), 0);
+    CHECK_EQ(kernel_exec_end_threads(task, &(KernelProgram){0}), 0); // in place: no park window
     CHECK(process.tasks == task && !task->next_task);
     kernel_lock_release(task);
     for (int kind = 0; kind < THREADS; ++kind) {

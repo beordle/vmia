@@ -8,6 +8,7 @@
 
 #include "core/fd/fd_table.h"
 #include "core/instance/process_table.h"
+#include "core/task/program.h"
 #include "core/task/sys_exec.h"
 #include "core/task/sys_task.h"
 #include "core/task/task.h"
@@ -41,12 +42,21 @@ int64_t kernel_clone_task(KernelTask *task, GuestFdTable *files, const KernelClo
                           int64_t (*create)(KernelTask *task, int kind, const uint64_t args[6], void *context),
                           void *context);
 
-// execve, once the new program is known to be loadable: every other thread of the process ends,
-// as Linux's de_thread ends them: kernel_signal_stop_others(task, KERNEL_STOP_END)
-// (core/task/sys_signal.h). The thread holds its call's locks again on return. 0 once `task` is the
-// only thread, or -EINTR when another thread's execve ends `task` first: the dispatcher then ends
-// it.
-int kernel_exec_end_threads(KernelTask *task);
+// execve in phases (refactor/35-exec-phases.md): A prepares `program` (kernel_exec_copy,
+// kernel_program_prepare) and changes nothing; B, once the new program is known to be loadable,
+// ends every other thread of the process, as Linux's de_thread ends them:
+// kernel_signal_stop_others(task, KERNEL_STOP_END) (core/task/sys_signal.h); C, which cannot fail,
+// is the host's: it replaces the image and returns to the dispatcher.
+//
+// B. 0 once `task` is the only thread, or -EINTR when another thread's execve ends `task` first:
+// the dispatcher then ends it. Where the call may park (core/event/park.h), B parks rather than
+// waits, KERNEL_PARK: `program` is then the park's, which keeps it for the call's run again
+// (kernel_exec_prepared), and *program is empty. Otherwise `program` stays the caller's. The thread
+// holds its call's locks again on return.
+int kernel_exec_end_threads(KernelTask *task, KernelProgram *program);
+// A, on execve's run again after B parked: 1 with the program it prepared moved into `program`,
+// else 0, and the call prepares it.
+int kernel_exec_prepared(KernelTask *task, KernelProgram *program);
 
 // Names `task` after the program it starts, as Linux's execve does: the last component of the path
 // it was given (kernel_task_set_comm). kernel_process_start and kernel_process_exec do it; a host
