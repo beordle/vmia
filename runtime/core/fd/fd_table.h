@@ -112,6 +112,13 @@ typedef struct KernelFileOps {
                       size_t count, int64_t *result);
     int64_t (*write)(void *obj, const void *buf, size_t len, unsigned open_flags);
     int64_t (*pread)(void *obj, void *buf, size_t len, int64_t offset);
+    // A read (offset < 0, at the file's position) or pread (offset) that does not let the
+    // caller's locks go while it runs, so that it may be handed guest memory as it is
+    // (core/fd/file_io.c, guest_read_held): for a file whose reads do not wait for long, as a
+    // regular file's. Where the host cannot write the buffer, it returns what it read before
+    // that, or -EFAULT having taken nothing. Returns 0 to decline (this file's reads may wait),
+    // else 1 with the call's result in *result. Optional.
+    int (*read_held)(void *obj, void *buf, size_t len, int64_t offset, int64_t *result);
     int64_t (*pwrite)(void *obj, const void *buf, size_t len, int64_t offset);
     // A file table that also wraps streams can report -ESPIPE for those instances.
     // Called before checking the access direction or reading any guest buffers.

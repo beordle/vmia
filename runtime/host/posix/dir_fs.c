@@ -374,6 +374,50 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
     return error;
 }
 
+#if defined(__linux__) && defined(SYS_openat2)
+// KernelFsOps.open_whole and stat_whole: openat2 walks the whole path and refuses every link
+// (RESOLVE_NO_SYMLINKS: but the last component's with O_PATH | O_NOFOLLOW, which opens the link
+// itself), and never leaves `dir` (RESOLVE_BENEATH, with no ".." in the path nor link to leave by).
+// 0 with the descriptor in *out, or the error as the open's answer (-ENOENT, -ENOTDIR) or
+// KERNEL_FS_WALK.
+static int open_no_links(const DirFs *fs, KernelFsNode dir, const char *path, int flags, int *out) {
+    if (no_openat2 || flags < 0) return KERNEL_FS_WALK;
+    struct {
+        uint64_t flags, mode, resolve;
+    } how = {.flags = (uint64_t)(unsigned)flags,
+             .resolve = 0x08 /* RESOLVE_BENEATH */ | 0x04 /* RESOLVE_NO_SYMLINKS */ | 0x02 /* RESOLVE_NO_MAGICLINKS */};
+    // Opening a FIFO waits for the other end.
+    if (!(flags & O_PATH)) block_begin(fs);
+    int fd = (int)syscall(SYS_openat2, (int)dir.handle, path, &how, sizeof(how));
+    int error = fd < 0 ? errno : 0;
+    if (!(flags & O_PATH)) block_end(fs);
+    if (error == ENOSYS) no_openat2 = 1;
+    if (error) return error == ENOENT || error == ENOTDIR ? -linux_errno_from_posix(error) : KERNEL_FS_WALK;
+    *out = fd;
+    return 0;
+}
+
+static int fs_open_whole(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, KernelOpened *out) {
+    DirFs *fs = opaque;
+    *out = (KernelOpened){0};
+    int fd, error = open_no_links(fs, dir, path, host_open_flags(kflags), &fd);
+    return error ? error : host_file_open(fd, fs, fs->block, &out->resource);
+}
+
+static int fs_stat_whole(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
+    int fd, error = open_no_links(opaque, dir, path, O_PATH | O_CLOEXEC | (nofollow ? O_NOFOLLOW : 0), &fd);
+    if (error) return error;
+    struct stat status;
+    error = fstat(fd, &status) ? failure() : 0;
+    if (!error) {
+        host_stat_to_kernel(&status, out);
+        host_owner_apply_at(fd, ".", 0, out);
+    }
+    close(fd);
+    return error;
+}
+#endif
+
 static int describe_fd(const DirFs *fs, int fd, char *out, size_t cap);
 
 // open(O_TMPFILE): an unnamed file of the host's in the directory `path` names (core/host_unnamed.h).
@@ -689,6 +733,10 @@ static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
 const KernelFsOps dir_fs_ops = {
     .concurrent = 1,
     .open = fs_open,
+#if defined(__linux__) && defined(SYS_openat2)
+    .open_whole = fs_open_whole,
+    .stat_whole = fs_stat_whole,
+#endif
     .stat = fs_stat,
     .lookup = fs_lookup,
     .cache_policy = fs_cache_policy,

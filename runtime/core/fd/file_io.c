@@ -1,4 +1,5 @@
 #include "core/fd/file_io.h"
+#include "core/task/exec_hooks.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -62,11 +63,27 @@ int64_t guest_stream_writev(const GuestMemory *memory, GuestFdResource resource,
     return result;
 }
 
+int guest_read_held(const GuestMemory *memory, GuestFdResource resource, GuestAddress address, size_t length,
+                    int64_t offset, int64_t *result) {
+    if (!length || !resource.ops || !resource.ops->read_held || !exec_plain_stores()) return 0;
+    size_t writable = guest_memory_prefix(memory, address, length, GUEST_WRITE);
+    if (!writable) return 0;
+    if (!resource.ops->read_held(resource.metadata, guest_memory_data(memory, address.value), writable, offset,
+                                 result))
+        return 0;
+    // A page the backend watches (it translated code there): staged, the copy faults and the
+    // backend sees it.
+    return *result != -LINUX_EFAULT;
+}
+
 int64_t guest_stream_readv(const GuestMemory *memory, GuestFdResource resource, const GuestIOVec *vectors,
                            size_t count, GuestStreamTransfer transfer, const void *context) {
     int64_t result;
     if (resource.ops && resource.ops->read_guest &&
         resource.ops->read_guest(resource.metadata, memory, vectors, count, &result)) return result;
+    // One vector: one host read (several would be as many reads, not one readv).
+    if (count == 1 && guest_read_held(memory, resource, vectors[0].base, (size_t)vectors[0].length, -1, &result))
+        return result;
     size_t bytes = 0, limit = guest_stream_limit(resource);
     for (size_t index = 0; index < count && bytes < limit; ++index) {
         size_t remaining = limit - bytes;
