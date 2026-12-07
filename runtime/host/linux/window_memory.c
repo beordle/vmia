@@ -222,9 +222,15 @@ int linux_memory_init_chunked(LinuxAddressSpace *space, size_t page_size, uint64
 void linux_memory_destroy(LinuxAddressSpace *space) {
     if (!guest_window_active(&space->window.view)) return; // none, or given back already
     linux_memory_reset(space);
+    // Kept for the next guest process when the guest has nothing mapped there any more, as the
+    // reset leaves it (core/mm/guest_window.h, guest_window_close); else given back.
+    int empty = !space->memory.region_count && !space->memory.stack.size;
+    // What the host could not unmap leaves the list all the same, with the objects and files it names.
+    if (!empty) mm_record_unmap(&space->memory, space->low, space->high - space->low);
     free(space->memory.regions);
     space->memory.regions = NULL;
     space->memory.region_count = 0;
-    guest_window_destroy(&space->window);
+    if (empty) guest_window_close(&space->window);
+    else guest_window_destroy(&space->window);
     space->memory.window = NULL;
 }

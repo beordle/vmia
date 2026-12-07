@@ -75,7 +75,8 @@ uint64_t linux_memory_brk(LinuxAddressSpace *space, uint64_t request);
 // Unmaps all guest memory, for execve.
 void linux_memory_reset(LinuxAddressSpace *space);
 // A space in a guest window whose guest process ended while its host process goes on: unmaps all
-// guest memory, and gives back the window (guest_window_destroy) and the region list.
+// guest memory, gives back the region list, and closes the window: kept for the next guest process
+// (guest_window_close), or given back (guest_window_destroy) where something stayed mapped.
 void linux_memory_destroy(LinuxAddressSpace *space);
 
 // Whether the guest has a shared mapping (MAP_SHARED), the only memory other processes can see.
