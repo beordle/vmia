@@ -787,7 +787,8 @@ static void force_signal(KernelTask *task, const LinuxSignalfdSiginfo *info) {
 
 void kernel_signal_fault(KernelTask *task, int signal, int32_t code, uint64_t address) {
     LinuxSignalfdSiginfo info = {.ssi_signo = (uint32_t)signal, .ssi_code = code, .ssi_addr = address};
-    if (signal == SIGSEGV_ || signal == SIGBUS_) kernel_perf_fault(task); // a page fault, to perf
+    // A page fault, to perf.
+    if (signal == SIGSEGV_ || signal == SIGBUS_) kernel_perf_fault(kernel_process_perf(task->process), task);
     force_signal(task, &info);
 }
 

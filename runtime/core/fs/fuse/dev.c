@@ -43,7 +43,8 @@ static void attach(FuseDevice *device, uint32_t channel) {
     kernel_mutex_lock(&device->devices->lock);
     device->conn.channel = channel;
     kernel_mutex_unlock(&device->devices->lock);
-    if (device->conn.channels->listener != listener) kernel_channel_listen(device->conn.channels, listener, device->devices);
+    if (device->conn.channels->listener != listener)
+        kernel_channel_listen(device->conn.channels, listener, device->devices);
 }
 
 // ---- KernelFileOps ------------------------------------------------------------------------------

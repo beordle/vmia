@@ -38,9 +38,6 @@ enum {
 // above every tmpfs device's (core/fs/tmpfs.h).
 #define RING_IDENTITY(serial) ((UINT64_C(0xffff) << 48) | ((serial) & ((UINT64_C(1) << 48) - 1)))
 
-static KernelPerfGate idle_gate;
-KernelPerfLocal kernel_perf_local = {.gate = &idle_gate};
-
 // ---- The records --------------------------------------------------------------------------------
 
 static void lock(KernelPerf *perf) { kernel_ptable_lock_word(perf->processes, &perf->shared->lock); }
@@ -173,7 +170,7 @@ static void unmap_retired(KernelPerf *perf) {
 }
 
 static void views_changed(KernelPerf *perf) {
-    if (perf->gate == kernel_perf_local.gate) kernel_perf_local.views = perf->view_count || perf->retired_count;
+    perf->mapped = perf->view_count || perf->retired_count;
 }
 
 // Under the views' lock: the view at `index` stops being used; it is unmapped once no producer of
@@ -587,9 +584,8 @@ void kernel_perf_guest_fault(KernelTask *task) {
 }
 
 void kernel_perf_exec(KernelTask *task) {
-    if (!atomic_load_explicit(&kernel_perf_local.gate->live, memory_order_relaxed)) return;
     KernelPerf *perf = kernel_perf_of(task->process);
-    if (!perf) return;
+    if (!perf || !atomic_load_explicit(&perf->gate->live, memory_order_relaxed)) return;
     KernelPerfTask *list = task_events(perf, task);
     fold(perf, list); // what the old program used is not the new one's
     lock(perf);
@@ -621,9 +617,8 @@ static void end_targets(KernelPerf *perf, int32_t tid, int32_t pid) {
 }
 
 void kernel_perf_task_exit(KernelTask *task) {
-    if (!atomic_load_explicit(&kernel_perf_local.gate->live, memory_order_relaxed)) return;
     KernelPerf *perf = kernel_perf_of(task->process);
-    if (!perf) return;
+    if (!perf || !atomic_load_explicit(&perf->gate->live, memory_order_relaxed)) return;
     KernelPerfTask *list = task_events(perf, task);
     fold(perf, list);
     end_targets(perf, task->tid, 0);
@@ -641,15 +636,9 @@ void kernel_perf_attach(KernelPerf *perf, KernelPerfGate *gate, KernelPerfShared
     perf->processes = processes;
     perf->wake = wake;
     kernel_mutex_init(&perf->views_lock);
-    kernel_perf_local.gate = gate;
-    kernel_perf_local.views = 0;
 }
 
 void kernel_perf_detach(KernelPerf *perf) {
-    if (kernel_perf_local.gate == perf->gate) {
-        kernel_perf_local.gate = &idle_gate;
-        kernel_perf_local.views = 0;
-    }
     kernel_mutex_lock(&perf->views_lock);
     for (unsigned i = 0; perf->view_count && i < KERNEL_PERF_EVENTS; ++i)
         if (atomic_load(&perf->views[i].serial)) view_retire(perf, &perf->views[i]);
@@ -663,7 +652,7 @@ void kernel_perf_forked(KernelPerf *perf) {
     atomic_store(&perf->writers, 0);
 }
 
-KernelPerf *kernel_perf_of(const KernelProcess *process) { return process ? process->instance->perf : NULL; }
+KernelPerf *kernel_perf_of(const KernelProcess *process) { return process ? kernel_process_perf(process) : NULL; }
 
 int kernel_perf_busy(const KernelProcess *process) {
     KernelPerf *perf = kernel_perf_of(process);

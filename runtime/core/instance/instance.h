@@ -174,6 +174,12 @@ struct Instance {
     // macOS worker's signals with its remote implementation, SysV IPC with 7.3.
 };
 
+// The view of the instance's perf events that the hooks of `process` read (core/perf/perf.h):
+// NULL for a process without an instance (a test's).
+static inline KernelPerf *kernel_process_perf(const KernelProcess *process) {
+    return process->instance ? process->instance->perf : NULL;
+}
+
 // ---- The instance in memory its processes map (core/instance/instance_local.c) ---------------------------
 
 // What every process of the instance maps: its process table, and its loopback network's table and
