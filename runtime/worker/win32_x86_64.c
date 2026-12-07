@@ -1130,6 +1130,7 @@ typedef struct {
     GuestContext regs; // its xsave points nowhere: the area follows
     _Alignas(64) unsigned char xsave[FORK_XSAVE_BYTES];
     uint64_t fs_base, clear_tid;
+    uint64_t gs_base; // the guest's (arch_prctl ARCH_SET_GS), which a fork child keeps, as on Linux
     uint64_t set_tid; // CLONE_CHILD_SETTID: where the child writes its tid, or 0
     uint64_t signal_mask;
     LinuxStackT altstack;
@@ -1214,7 +1215,7 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     if (request->flags & KERNEL_CLONE_CLEAR_SIGHAND) kernel_signal_clear_actions(process.actions);
 
     static ForkThread thread;
-    thread = (ForkThread){.regs = *regs, .fs_base = fs_base,
+    thread = (ForkThread){.regs = *regs, .fs_base = fs_base, .gs_base = active->shadow.gs_base,
                           .clear_tid = request->flags & KERNEL_CLONE_CHILD_CLEARTID ? request->child_tid : 0,
                           .set_tid = request->flags & KERNEL_CLONE_CHILD_SETTID ? request->child_tid : 0,
                           .signal_mask = task->signal_mask, .altstack = task->altstack};
@@ -2052,6 +2053,7 @@ int windows_run_fork(HANDLE section) {
     x86_shadow_load_context(&active->shadow, &regs);
     memcpy(x86_xsave_area(&active->shadow), thread->xsave, X86_XSAVE_BYTES);
     active->shadow.fs_base = thread->fs_base;
+    active->shadow.gs_base = thread->gs_base;
     windows_snapshot_close(&view);
     if ((error = start_control(INVALID_HANDLE_VALUE))) return error;
     return enter_guest();
