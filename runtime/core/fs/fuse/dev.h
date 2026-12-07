@@ -15,8 +15,20 @@ struct Instance;
 
 enum { KERNEL_FUSE_DEVICE_MAJOR = 10, KERNEL_FUSE_DEVICE_MINOR = 229 };
 
-// Opens the device for the calling process (devfs's open of "fuse"). `table` is the process's
-// descriptors, which FUSE_DEV_IOC_CLONE looks in.
+// The opens of the device in a process (Instance.fuse_devices), which the listener of its view of
+// the instance's channels looks through (kernel_channel_listen): the processes that view serves
+// share them, as they share the listener.
+typedef struct KernelFuseDevices {
+    KernelMutex lock;
+    struct FuseDevice *first;
+} KernelFuseDevices;
+
+void kernel_fuse_devices_init(KernelFuseDevices *devices);
+void kernel_fuse_devices_destroy(KernelFuseDevices *devices);
+
+// Opens the device for the calling process (devfs's open of "fuse"), among the instance view's
+// opens (Instance.fuse_devices; -ENODEV without them). `table` is the process's descriptors, which
+// FUSE_DEV_IOC_CLONE looks in.
 int kernel_fuse_device_open(struct Instance *instance, GuestFdTable *table, uint64_t kflags, KernelOpened *out);
 
 // The connection of the device open as `resource`: the channel's handle, -EINVAL when `resource`
