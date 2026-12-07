@@ -189,7 +189,7 @@ static X86WindowResult emit_with_window(X86Emit *e, const unsigned char *bytes, 
     if (d->has_rex) out[n + d->opcode_pos - 1] &= (unsigned char)~2u;
     if (d->has_vex == 3 || d->has_vex == 4) out[n + d->prefix_end + 1] |= 0x40u; // inverted X
     n += d->modrm_pos;
-    out[n++] = (unsigned char)((d->modrm & 0x38u) | 4u);
+    out[n++] = (unsigned char)((bytes[d->modrm_pos] & 0x38u) | 4u); // its reg field as `bytes` have it
     out[n++] = 0x25u;
     int32_t absolute = (int32_t)target;
     memcpy(out + n, &absolute, 4);
