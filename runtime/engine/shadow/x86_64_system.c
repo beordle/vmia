@@ -200,11 +200,11 @@ static void far_branch(Insn *insn, int call, unsigned width, uint64_t offset, ui
     if (call) {
         // Pushes CS, then the return address, each `width` bytes.
         unsigned char frame[16];
-        uint64_t cs = state->segment_selectors[1], rsp = stack_address(state, state->saved_rsp - 2 * width);
+        uint64_t cs = state->segment_selectors[1], rsp = stack_address(state, x86_guest_rsp(state) - 2 * width);
         memcpy(frame, &insn->next, width);
         memcpy(frame + width, &cs, width);
         if (access_guest(insn, rsp, frame, 2 * width, 1)) return;
-        state->saved_rsp = rsp;
+        x86_set_guest_rsp(state, rsp);
     }
     set_code_segment(state, (uint16_t)(selector | 3u), offset);
 }
@@ -231,7 +231,7 @@ static void far_pointer(Insn *insn, int call) {
 static void far_return(Insn *insn) {
     X86ThreadState *state = insn->state;
     unsigned width = operand_width(&insn->d);
-    uint64_t rsp = state->saved_rsp, rip, cs;
+    uint64_t rsp = x86_guest_rsp(state), rip, cs;
     if (read_value(insn, rsp, width, &rip) || read_value(insn, rsp + width, width, &cs)) return;
     // A return goes to the same or an outer privilege level: RPL 3.
     if (!valid_code_selector(cs)) {
@@ -240,7 +240,7 @@ static void far_return(Insn *insn) {
     }
     uint16_t release = 0;
     if (insn->d.opcode == 0xca) memcpy(&release, insn->raw + insn->d.imm_pos, 2);
-    state->saved_rsp = stack_address(state, rsp + 2 * width + release);
+    x86_set_guest_rsp(state, stack_address(state, rsp + 2 * width + release));
     set_code_segment(state, (uint16_t)cs, rip);
 }
 
@@ -253,7 +253,7 @@ static void interrupt_return(Insn *insn) {
     unsigned count = compat ? 3 : 5;
     uint64_t frame[5]; // RIP, CS, RFLAGS, RSP, SS
     for (unsigned i = 0; i < count; ++i)
-        if (read_value(insn, stack_address(state, state->saved_rsp + i * width), width, &frame[i])) return;
+        if (read_value(insn, stack_address(state, x86_guest_rsp(state) + i * width), width, &frame[i])) return;
     if (!valid_code_selector(frame[1])) {
         invalid_code_selector(insn, frame[1]);
         return;
@@ -262,11 +262,11 @@ static void interrupt_return(Insn *insn) {
         general_protection(insn);
         return;
     }
-    uint64_t rsp = compat ? stack_address(state, state->saved_rsp + 3 * width) : frame[3];
+    uint64_t rsp = compat ? stack_address(state, x86_guest_rsp(state) + 3 * width) : frame[3];
     state->saved_rflags = (state->saved_rflags & ~(uint64_t)USER_FLAGS) | (frame[2] & USER_FLAGS);
     state->guest_tf = (frame[2] & RFLAGS_TF) != 0;
     set_code_segment(state, (uint16_t)frame[1], frame[0]);
-    state->saved_rsp = rsp;
+    x86_set_guest_rsp(state, rsp);
 }
 
 static void segment_branch(Insn *insn) {
@@ -276,9 +276,9 @@ static void segment_branch(Insn *insn) {
     uint64_t target;
     if (read_value(insn, address, width, &target)) return;
     if (((insn->d.modrm >> 3) & 7u) == 2) {
-        uint64_t rsp = stack_address(state, state->saved_rsp - width);
+        uint64_t rsp = stack_address(state, x86_guest_rsp(state) - width);
         if (access_guest(insn, rsp, &insn->next, width, 1)) return;
-        state->saved_rsp = rsp;
+        x86_set_guest_rsp(state, rsp);
     }
     state->saved_rip = target;
 }
@@ -342,8 +342,8 @@ static void segment(Insn *insn) {
     }
     if (d->opcode == 0xa1 || d->opcode == 0xa9) { // POP FS, POP GS: 64 (32-bit code: 32) bits, or 16 with 66
         unsigned width = d->has_66 ? 2 : in_compat(state) ? 4 : 8;
-        if (read_value(insn, state->saved_rsp, 2, &selector) || load_segment(insn, selector, d->opcode == 0xa9 ? 5 : 4)) return;
-        state->saved_rsp = stack_address(state, state->saved_rsp + width);
+        if (read_value(insn, x86_guest_rsp(state), 2, &selector) || load_segment(insn, selector, d->opcode == 0xa9 ? 5 : 4)) return;
+        x86_set_guest_rsp(state, stack_address(state, x86_guest_rsp(state) + width));
         state->saved_rip = insn->next;
         return;
     }
@@ -697,12 +697,12 @@ static void decimal_adjust(X86ThreadState *state, uint8_t op) {
 // SDM allows that or a zero extension).
 static void push_selector32(Insn *insn, uint16_t selector) {
     X86ThreadState *state = insn->state;
-    uint64_t rsp = stack_address(state, state->saved_rsp - 4);
+    uint64_t rsp = stack_address(state, x86_guest_rsp(state) - 4);
     uint32_t slot;
     if (read_guest(insn, rsp, &slot, 4)) return;
     slot = (slot & 0xffff0000u) | selector;
     if (access_guest(insn, rsp, &slot, 4, 1)) return;
-    state->saved_rsp = rsp;
+    x86_set_guest_rsp(state, rsp);
     state->saved_rip = insn->next;
 }
 
@@ -826,8 +826,8 @@ static void compat_instruction(Insn *insn) {
         return;
     case 0x07: case 0x17: case 0x1f: { // POP ES, SS, DS
         uint64_t selector;
-        if (read_value(insn, state->saved_rsp, 2, &selector) || load_segment(insn, selector, op >> 3)) return;
-        state->saved_rsp = stack_address(state, state->saved_rsp + 4);
+        if (read_value(insn, x86_guest_rsp(state), 2, &selector) || load_segment(insn, selector, op >> 3)) return;
+        x86_set_guest_rsp(state, stack_address(state, x86_guest_rsp(state) + 4));
         state->saved_rip = insn->next;
         return;
     }
@@ -916,7 +916,7 @@ static void compat_instruction(Insn *insn) {
         uint16_t size;
         memcpy(&size, insn->raw + d->imm_pos, 2);
         unsigned level = insn->raw[d->imm_pos + 2] & 31u;
-        uint32_t ebp = (uint32_t)state->saved_rbp, esp = (uint32_t)state->saved_rsp;
+        uint32_t ebp = (uint32_t)state->saved_rbp, esp = (uint32_t)x86_guest_rsp(state);
         uint32_t frame[34];
         unsigned n = 0;
         frame[n++] = ebp;
@@ -930,7 +930,7 @@ static void compat_instruction(Insn *insn) {
         for (unsigned i = 0; i < n; ++i)
             if (access_guest(insn, (uint32_t)(esp - 4 * (i + 1)), &frame[i], 4, 1)) return;
         state->saved_rbp = frame_ptr;
-        state->saved_rsp = (uint32_t)(esp - 4 * n - size);
+        x86_set_guest_rsp(state, (uint32_t)(esp - 4 * n - size));
         state->saved_rip = insn->next;
         return;
     }
@@ -980,17 +980,17 @@ static void push_or_pop_flags(Insn *insn, int pop) {
     unsigned width = insn->d.has_66 ? 2 : in_compat(state) ? 4 : 8;
     uint64_t value = 0;
     if (pop) {
-        if (read_guest(insn, stack_address(state, state->saved_rsp), &value, width)) return;
+        if (read_guest(insn, stack_address(state, x86_guest_rsp(state)), &value, width)) return;
         uint64_t mask = (uint64_t)USER_FLAGS | RFLAGS_TF;
         if (width == 2) mask &= 0xffff;
         state->saved_rflags = (state->saved_rflags & ~mask) | (value & mask & ~(uint64_t)RFLAGS_TF);
         state->guest_tf = (value & RFLAGS_TF) != 0;
-        state->saved_rsp = stack_address(state, state->saved_rsp + width);
+        x86_set_guest_rsp(state, stack_address(state, x86_guest_rsp(state) + width));
     } else {
         value = (state->saved_rflags & ~(uint64_t)(RFLAGS_RF | RFLAGS_VM)) | (state->guest_tf ? RFLAGS_TF : 0);
-        uint64_t rsp = stack_address(state, state->saved_rsp - width);
+        uint64_t rsp = stack_address(state, x86_guest_rsp(state) - width);
         if (access_guest(insn, rsp, &value, width, 1)) return;
-        state->saved_rsp = rsp;
+        x86_set_guest_rsp(state, rsp);
     }
     state->saved_rip = insn->next;
 }
