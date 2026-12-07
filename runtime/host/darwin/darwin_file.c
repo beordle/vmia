@@ -342,7 +342,7 @@ static int64_t stream_ioctl(DarwinFile *file, uint32_t request, void *argument) 
         static const int actions[] = {TCSANOW, TCSADRAIN, TCSAFLUSH};
         int action = (int)(request - KERNEL_TCSETS);
         int error = darwin_tty_set_mode(fd, &mode, actions[action]);
-        if ((error == EPERM || error == EACCES) && host.broker >= 0) {
+        if (error == EPERM || error == EACCES) {
             // The sandbox lets the worker inspect a terminal it was handed, but can deny changing
             // its mode; the launcher changes it on the same open file.
             return job_call((JobRequest){.operation = JOB_TTY_SET_STREAM_MODE, .argument = action, .mode = mode}, fd,
@@ -767,12 +767,10 @@ int darwin_serial_devices(KernelSerialDevices *out) {
 }
 
 int darwin_character_file(int fd, GuestFdResource *out) {
-    if (host.in_instance) {
-        int64_t number = job_call((JobRequest){.operation = JOB_TTY_IDENTIFY}, fd, NULL, NULL);
-        if (number > 0) return terminal_file(fd, (uint32_t)number, -1, out);
-        int64_t port = job_call((JobRequest){.operation = JOB_SERIAL_IDENTIFY}, fd, NULL, NULL);
-        if (port > 0) return serial_file(fd, (unsigned)port, out);
-    }
+    int64_t number = job_call((JobRequest){.operation = JOB_TTY_IDENTIFY}, fd, NULL, NULL);
+    if (number > 0) return terminal_file(fd, (uint32_t)number, -1, out);
+    int64_t port = job_call((JobRequest){.operation = JOB_SERIAL_IDENTIFY}, fd, NULL, NULL);
+    if (port > 0) return serial_file(fd, (unsigned)port, out);
     return darwin_stream_file(fd, out);
 }
 
@@ -849,7 +847,7 @@ static int devices_open(void *opaque, KernelFsNode dir, const char *path, uint64
     const KernelMount *root = opaque;
     *out = (KernelOpened){0};
     uint32_t number = 0;
-    switch (host.in_instance ? device_name(path, &number) : NOT_TERMINAL) {
+    switch (device_name(path, &number)) {
     case TERMINAL_CURRENT: {
         int64_t current = job_call((JobRequest){.operation = JOB_TTY_CURRENT}, -1, NULL, NULL);
         return current < 0 ? (int)current : open_peer((uint32_t)current, kflags | KOPEN_NOCTTY, &out->resource);
@@ -869,7 +867,7 @@ static int devices_stat(void *opaque, KernelFsNode dir, const char *path, int no
     (void)dir;
     const KernelMount *root = opaque;
     uint32_t number = 0;
-    enum DeviceName name = host.in_instance ? device_name(path, &number) : NOT_TERMINAL;
+    enum DeviceName name = device_name(path, &number);
     if (name != NOT_TERMINAL) {
         // Linux's numbers: 5,0 the current terminal, 5,2 the multiplexer, 136,N the slaves.
         uint32_t major = name == TERMINAL_PEER ? 136 : 5;

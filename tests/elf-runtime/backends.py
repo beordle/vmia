@@ -71,6 +71,13 @@ def run(command, payload=b'', environment=None, cwd=None, timeout=30, start_new_
 
 
 @contextmanager
+def macos_program(launcher, binary, *arguments):
+    """The macOS launcher runs every program in an instance over a root directory: `binary` runs
+    from its own directory, which is the root."""
+    binary = Path(binary)
+    return [launcher, 'run', '--rootfs', binary.parent, '/' + binary.name, *arguments]
+
+
 def runtime_launcher(runtime):
     """Builds the macOS worker and launcher for one run (macos/build.sh) and yields the launcher."""
     with tempfile.TemporaryDirectory(prefix='elf-runtime-build-', dir='/private/tmp') as temporary:

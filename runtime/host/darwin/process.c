@@ -35,7 +35,7 @@ int worker_checkpoint_answer(int channel, const WorkerCheckpointPublisher *publi
     return count == 1 ? 0 : count < 0 ? errno : EIO;
 }
 
-int worker_spawn(pid_t *pid, const char *worker, char *const argv[], int elf, int broker, int lifetime,
+int worker_spawn(pid_t *pid, const char *worker, char *const argv[], int broker, int lifetime,
                  int checkpoint, int checkpoint_control, const int streams[3], unsigned options) {
     posix_spawnattr_t attributes;
     posix_spawn_file_actions_t actions;
@@ -49,13 +49,12 @@ int worker_spawn(pid_t *pid, const char *worker, char *const argv[], int elf, in
     sigset_t mask, defaults;
     sigemptyset(&mask);
     sigfillset(&defaults);
-    short flags = POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
-    if (lifetime >= 0) flags |= POSIX_SPAWN_SETPGROUP;
+    short flags = POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETPGROUP;
     if (!(error = posix_spawnattr_setsigmask(&attributes, &mask)))
         error = posix_spawnattr_setsigdefault(&attributes, &defaults);
-    if (!error && lifetime >= 0) error = posix_spawnattr_setpgroup(&attributes, 0);
+    if (!error) error = posix_spawnattr_setpgroup(&attributes, 0);
     if (!error) error = posix_spawnattr_setflags(&attributes, flags);
-    const int sources[WORKER_FIRST_FREE_FD] = {streams[0], streams[1], streams[2], elf, broker, lifetime,
+    const int sources[WORKER_FIRST_FREE_FD] = {streams[0], streams[1], streams[2], broker, lifetime,
                                               checkpoint, checkpoint_control};
     int copies[WORKER_FIRST_FREE_FD];
     for (int fd = 0; fd < WORKER_FIRST_FREE_FD; ++fd) copies[fd] = -1;

@@ -79,7 +79,7 @@ static int64_t operate(KernelTask *task, const GuestHost *host, GuestOperation o
 
 static int64_t memfd_create(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
     Instance *instance = task->process->instance;
-    if (instance && instance->tmpfs_rights_views && host->files && !host->native_memfd)
+    if (instance && instance->tmpfs_rights_views && host->files)
         return kernel_tmpfs_memfd_create(instance, host->files, task->process->memory, args[0], (uint32_t)args[1]);
     return operate(task, host, GUEST_MEMFD_CREATE, args);
 }

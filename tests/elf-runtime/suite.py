@@ -25,7 +25,7 @@ import tempfile
 import time
 import uuid
 
-from backends import MACHINE_ALIASES, CrossOver, clean_environment, run, runtime_launcher
+from backends import MACHINE_ALIASES, CrossOver, clean_environment, macos_program, run, runtime_launcher
 from desktop_dns import run_dns_cache
 from go_fixtures import GO_ENV, GO_PREEMPT, GO_STRESS, GO_WORKLOADS, fixture_path as go_fixture_path
 from provenance import clean_revision, finished_run
@@ -180,7 +180,7 @@ def check_runtime_isolation(case, launcher, control, probe, control_dir, spawn_c
             confined = sandbox_isolation_control(launcher, control, marker.parent)
             expect(run([confined, marker]), 77, b'')
 
-            result = run([launcher, 'run', probe, marker])
+            result = run(macos_program(launcher, probe, marker))
             expect(result, 128 + signal.SIGILL, b'')
             require(re.fullmatch(rb'elfrun: translated ARM64 stopped at 0x[0-9a-f]+ '
                                  rb'\(address 0\): expected Linux SVC\n', result.stderr),
@@ -192,7 +192,7 @@ def check_runtime_isolation(case, launcher, control, probe, control_dir, spawn_c
 
             expect(run(with_extra_fd([control])), 0, b'')
             expect(run(with_extra_fd([spawn_control, control])), 77, b'')
-            expect(run(with_extra_fd([launcher, 'run', probe])), 77, b'')
+            expect(run(with_extra_fd(macos_program(launcher, probe))), 77, b'')
 
 
 def check_x86_static(command):
@@ -909,7 +909,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                             'seccomp_filter.c', '-nostdlib', '-ffreestanding', '-fno-stack-protector',
                             '-fPIE', '-pie', '-Wl,--no-dynamic-linker')
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
-                        command = [worker, 'run', binary] if worker else [binary]
+                        command = macos_program(worker, binary) if worker else [binary]
                         expect(run(command), 0,
                                b'seccomp: allow, errno, SIGSYS, TSYNC, stacking and fork inheritance OK\n')
                     elif case == FD_EVENTS_CASE:
@@ -923,7 +923,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                                                      '-fno-stack-protector', '-fPIE', '-pie',
                                                      '-Wl,--no-dynamic-linker,-z,max-page-size=16384')
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
-                        command = [worker, 'run', binary] if args.backend == 'macos-runtime' else [binary]
+                        command = macos_program(worker, binary) if args.backend == 'macos-runtime' else [binary]
                         expect(run(command), 0, b'epoll/eventfd: wake, timeout, pipes and FD reuse OK\n')
                     elif case == X86_FD_EVENTS_CASE:
                         if windows:
@@ -942,7 +942,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                             command = [*windows, 'run', binary]
                         elif args.backend == 'macos-runtime':
                             binary = args.vdso_elf or cross_compile_pie('vdso.c')
-                            command = [worker, 'run', binary]
+                            command = macos_program(worker, binary)
                         else:
                             binary = args.vdso_elf or compile_fixture(
                                 'vdso.c', '-nostdlib', '-ffreestanding', '-fno-stack-protector', '-fPIE', '-pie',
@@ -956,7 +956,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                             binary = (cross_compile_pie('udp_aarch64.c') if worker else compile_fixture(
                                 'udp_aarch64.c', '-nostdlib', '-ffreestanding', '-fno-stack-protector',
                                 '-fPIE', '-pie', '-Wl,--no-dynamic-linker,-z,max-page-size=16384'))
-                        command = [worker, 'run', binary] if worker else [binary]
+                        command = macos_program(worker, binary) if worker else [binary]
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
                         expect(run(command), 0, b'UDP IPv4/IPv6 datagrams OK\n')
                     elif case == CLAUDE_INSTALL_CASE:
@@ -971,7 +971,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                             command = [*windows, 'run', binary]
                         elif args.backend == 'macos-runtime':
                             binary = args.tcp_elf or cross_compile_pie('tcp_http.c')
-                            command = [worker, 'run', binary]
+                            command = macos_program(worker, binary)
                         else:
                             binary = args.tcp_elf or compile_fixture(
                                 'tcp_http.c', '-nostdlib', '-ffreestanding', '-fno-stack-protector', '-fPIE', '-pie',
@@ -996,7 +996,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                                                      '-Wl,-Ttext-segment=0x200000,-z,max-page-size=16384')
                         check_fixed_binary(binary)
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
-                        command = [worker, 'run', binary] if macos else [binary]
+                        command = macos_program(worker, binary) if macos else [binary]
                         expect(run(command, b'Z'), 0, b'fixed ELF kept its guest addresses\n')
                         stats_env = clean_environment(ELFRUN_SYSCALL_STATS='1')
                         budget = run([*command, 'thread-budget'], environment=stats_env)
@@ -1090,7 +1090,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         if windows:
                             command = [*windows, 'run', binary]
                         elif args.backend == 'macos-runtime':
-                            command = [worker, 'run', binary]
+                            command = macos_program(worker, binary)
                         result = run([*command, '--gtest_color=no'], timeout=180)
                         output = result.stdout.decode('utf-8', errors='replace')
                         passed = re.findall(r'^\[       OK \] (\S+)', output, re.M)
@@ -1178,7 +1178,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         binary = cross_compile_pie(source) if macos else compile_fixture(
                             source, '-nostdlib', '-pie', '-Wl,--no-dynamic-linker,-z,max-page-size=16384')
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
-                        command = [worker, 'run', binary] if macos else [binary]
+                        command = macos_program(worker, binary) if macos else [binary]
                         record.update(check_elf_jit_shadow(command, macos))
                     elif case == ELF_JIT_READBACK:
                         source = 'jit_publish_batch_aarch64.c'
@@ -1204,29 +1204,29 @@ def execute(args, cases, fixture, host_arch, worker=None):
                             source, '-ffreestanding', '-ffixed-x18', '-fno-stack-protector', '-mno-outline-atomics', '-fPIE',
                             '-nostdlib', '-pie', '-Wl,--no-dynamic-linker,-z,max-page-size=16384')
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
-                        command = [worker, 'run', binary] if macos else [binary]
+                        command = macos_program(worker, binary) if macos else [binary]
                         record.update(check_elf_jit_batch(command, macos))
                         growth_defines = ('BATCH_EPOCHS=400', 'BATCH_CALLS=64')
                         growth = cross_compile_pie(source, defines=growth_defines) if macos else compile_fixture(
                             source, '-ffreestanding', '-ffixed-x18', '-fno-stack-protector', '-mno-outline-atomics',
                             '-fPIE', '-nostdlib', '-pie', '-Wl,--no-dynamic-linker,-z,max-page-size=16384',
                             *[f'-D{value}' for value in growth_defines], output='batch-growth')
-                        growth_command = [worker, 'run', growth] if macos else [growth]
+                        growth_command = macos_program(worker, growth) if macos else [growth]
                         record['cache_growth'] = check_elf_jit_batch(growth_command, macos, epochs=400, calls=64)
                         if macos:
                             distant = cross_compile_pie(source, defines=('BATCH_FAR_BSS',))
-                            record['large_bss'] = check_elf_jit_batch([worker, 'run', distant], True)['publisher_modes']
+                            record['large_bss'] = check_elf_jit_batch(macos_program(worker, distant), True)['publisher_modes']
                     elif case == ELF_JIT_RECLAIM:
                         binary = cross_compile_pie('jit_publish_batch_aarch64.c')
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
-                        reclaimed = run([worker, 'run', binary, 'gc'], timeout=30,
+                        reclaimed = run(macos_program(worker, binary, 'gc'), timeout=30,
                                         environment=clean_environment(ELFRUN_SYSCALL_STATS='1'))
                         expect(reclaimed, 0, b'JIT reclaim: rewrites and a running translation OK\n')
                         counts = re.findall(rb'reclaimed JIT banks=(\d+)', reclaimed.stderr)
                         require(counts and max(map(int, counts)) >= 2,
                                 'JIT banks must be reclaimed while another guest thread keeps running')
                         record['reclaimed_banks'] = max(map(int, counts))
-                        regions = run([worker, 'run', binary, 'split'])
+                        regions = run(macos_program(worker, binary, 'split'))
                         expect(regions, 0, b'JIT regions: fallthrough and whole-page write watch OK\n')
                     elif case in ELF_JIT_CASES:
                         source = 'jit_alias_aarch64.S'
@@ -1235,7 +1235,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         else:
                             if args.backend == 'macos-runtime':
                                 binary = cross_compile_pie(source)
-                                command = [worker, 'run', binary]
+                                command = macos_program(worker, binary)
                             else:
                                 binary = compile_fixture(source, '-nostdlib', '-pie',
                                                          '-Wl,--no-dynamic-linker,-z,max-page-size=16384')
@@ -1320,7 +1320,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                                 command += ['--env', f'{name}={value}']
                             command.append(binary)
                         else:
-                            command = [worker, 'run', binary] if worker else [binary]
+                            command = macos_program(worker, binary) if worker else [binary]
                         started = time.monotonic()
                         result = run(command, environment=clean_environment(**GO_ENV), timeout=workload.timeout)
                         record['elapsed_seconds'] = round(time.monotonic() - started, 3)
@@ -1361,7 +1361,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                                                          '-Wl,--no-dynamic-linker,-z,max-page-size=16384',
                                                          output='static_pie.elf')
                             record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
-                            command = [worker, 'run', binary] if args.backend == 'macos-runtime' else [binary]
+                            command = macos_program(worker, binary) if args.backend == 'macos-runtime' else [binary]
                             expect(run([*command, 'ok']), 23, b'static entry ok\n')
                             expect(run([*command, 'bad']), 71, b'')
                     elif case == 'loader.dlopen':

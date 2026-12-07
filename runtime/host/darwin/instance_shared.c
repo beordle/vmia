@@ -267,7 +267,6 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
 }
 
 void darwin_instance_shared_exited(KernelLocalInstance *local, int32_t host, int status) {
-    if (!local->shared) return;
     int32_t reaped = kernel_instance_process_gone(&local->instance, host, status, 0, 0);
     // Keep aliases for native wait results and SIGCHLD until the parent collects the child.
     if (reaped == host && !kernel_ptable_pidns_id(&local->processes, reaped))
@@ -275,7 +274,6 @@ void darwin_instance_shared_exited(KernelLocalInstance *local, int32_t host, int
 }
 
 void darwin_instance_shared_reaped(KernelLocalInstance *local, int32_t host, int status) {
-    if (!local->shared) return;
     int32_t guest = kernel_ptable_pid_of_host(&local->processes, host);
     darwin_instance_shared_exited(local, host, status);
     if (guest) kernel_ptable_discard(&local->processes, guest);
