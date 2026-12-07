@@ -4,8 +4,9 @@
 // host that creates no process, need not generate code, and does not own its process
 // (host_abilities.h):
 //
-// - every guest process runs in this host process, each in a chunked guest window of its own
-//   (window_memory.h; refactor/22-single-process.md, sections 14 and 15): no host fork, ever;
+// - every guest process runs in this host process, each in a guest window of its own, chunked
+//   unless --debug window asks for another (window_memory.h, core/instance/window_setting.h;
+//   refactor/22-single-process.md, sections 14 and 15): no host fork, ever;
 // - the instance's service (host directories, Unix socket names, jobs) is a thread of this process
 //   (instance_service_start), on the same channel the macOS worker uses to its supervisor;
 // - the guest's standard streams are a terminal or pipes the app shell reads and writes through the
@@ -23,6 +24,7 @@
 #include "../host/darwin/instance_service.h"
 #include "../host/darwin/window_memory.h"
 #include "../abi/guest_abi.h"
+#include "core/instance/window_setting.h"
 #include "core/task/cred.h"
 
 #include <errno.h>
@@ -39,12 +41,16 @@
 #include <termios.h>
 #include <unistd.h>
 
+// The guest window every guest process's memory is in without --debug window: a chunked one, with
+// chunks of 1 GiB and an arena of 8 GiB. An app's address space is smaller than a Mac process's:
+// the arena is what the extended virtual addressing entitlement leaves room for (to measure on a
+// device).
+static const char DEFAULT_WINDOW[] = "chunked:8:30";
+
+// The switches this worker takes (core/util/debug_options.h): the guest window's alone.
+static const DebugOptionInfo *const debug_tables[] = {window_debug_options, NULL};
+
 enum {
-    // The chunked window's chunks (2^WINDOW_SHIFT bytes) and its arena, which every guest process's
-    // memory is placed in. An app's address space is smaller than a Mac process's: the arena is
-    // what the extended virtual addressing entitlement leaves room for (to measure on a device).
-    WINDOW_SHIFT = 30,
-    WINDOW_ARENA_GIB = 8,
     ROOT_STACK = 8 << 20,
     LINUX_SIGKILL = 9,
     LINUX_SIGWINCH = 28,
@@ -54,6 +60,7 @@ struct VmiaIosInstance {
     VmiaIosCallbacks callbacks;
     InstanceService service;
     DarwinGuestSettings settings;
+    WindowSetting window; // what the guest window is (check_spec)
     DarwinGuestSpace space;
     DarwinGuestThread main_thread;
     KernelInprocess inprocess;
@@ -113,7 +120,9 @@ static int choose_mounts(const RunSpec *spec, RootfsConfig *config, char *messag
     return 0;
 }
 
-static int check_spec(const RunSpec *spec, char *message, size_t capacity) {
+// Whether this worker can run `spec`, and the guest window it asks for (--debug window, else
+// DEFAULT_WINDOW; core/instance/window_setting.h) into *window. 0, or EINVAL with why in `message`.
+static int check_spec(const RunSpec *spec, WindowSetting *window, char *message, size_t capacity) {
     if (spec->restore) return refuse(message, capacity, "the iOS worker restores no snapshot yet");
     if (!spec->argv.count) return refuse(message, capacity, "no program to run");
     if (!spec->state_dir || !*spec->state_dir) return refuse(message, capacity, "no state directory");
@@ -124,9 +133,17 @@ static int check_spec(const RunSpec *spec, char *message, size_t capacity) {
     if (spec->cpu || spec->insn_policy)
         return refuse(message, capacity, "the Darwin workers take no --cpu or instruction policy yet");
     if (spec->publish.count || spec->detach || spec->gui || spec->audio || spec->serial_count || spec->trace ||
-        spec->debug.count || spec->name)
+        spec->name)
         return refuse(message, capacity, "the iOS worker takes none of -p, -d, --name, a display, audio, serial "
-                                         "ports, --trace or --debug");
+                                         "ports or --trace");
+    // The switches are set once, here, before any thread of the instance runs.
+    if (debug_options_set(spec->debug.items, spec->debug.count, debug_tables))
+        return refuse(message, capacity, "the iOS worker takes no --debug but window");
+    const char *window_error = window_setting_from_debug(window);
+    if (!window_error && window->kind == WINDOW_SETTING_NONE)
+        window_error = window_setting_parse(DEFAULT_WINDOW, NULL, window);
+    if (window_error) return refuse(message, capacity, window_error);
+    if (window->fork_host) return refuse(message, capacity, "the iOS worker has no host fork (--debug window-fork)");
     return 0;
 }
 
@@ -259,7 +276,9 @@ static const char *start_root(VmiaIosInstance *self, GuestAddress *sp, GuestAddr
     size_t page = guest_abi_aarch64.page_size;
     const char *page_error = guest_abi_check_host_page(&guest_abi_aarch64, (size_t)getpagesize());
     if (page_error) return page_error;
-    if (darwin_space_init_chunked(&self->space, page, WINDOW_SHIFT, (uint64_t)WINDOW_ARENA_GIB << 30))
+    const WindowSetting *window = &self->window;
+    if (window->kind == WINDOW_SETTING_LINEAR ? darwin_space_init_linear(&self->space, page, window->bytes)
+                                              : darwin_space_init_chunked(&self->space, page, window->shift, window->bytes))
         return "cannot reserve the guest window";
     // The instance's identity (refactor/15-credentials.md), which its process table keeps.
     if (kernel_identity_setup(spec->user, spec->allow_setuid ? "1" : NULL)) return "--user is not UID or UID:GID";
@@ -317,7 +336,8 @@ int vmia_ios_start(const RunSpec *spec, const VmiaIosCallbacks *callbacks, VmiaI
     char unused[1];
     if (!message || !capacity) message = unused, capacity = sizeof(unused);
     *message = 0;
-    int error = check_spec(spec, message, capacity);
+    WindowSetting window;
+    int error = check_spec(spec, &window, message, capacity);
     RootfsConfig mounts;
     if (!error) error = choose_mounts(spec, &mounts, message, capacity);
     if (error) return error;
@@ -326,6 +346,7 @@ int vmia_ios_start(const RunSpec *spec, const VmiaIosCallbacks *callbacks, VmiaI
     if (!self) return ENOMEM;
     self->callbacks = *callbacks;
     self->spec = spec;
+    self->window = window;
     self->message = message;
     self->capacity = capacity;
     pthread_mutex_init(&self->lock, NULL);

@@ -28,6 +28,10 @@
 #   WINEPREFIX  wine prefix to run in (default: OUT_DIR/wineprefix, created on the first run)
 #   TIMEOUT     seconds the guest may run (default: 300)
 #   CC          host C compiler for the dlopen checks (default: cc; skipped without one)
+#   WINDOW      the experimental guest window every run is in, as --debug window takes it
+#               (linear[:GIB] or chunked[:ARENA_GIB[:SHIFT]]; refactor/22-single-process.md,
+#               section 16); default: none
+#   WINDOW_FORK host or inprocess, as --debug window-fork takes it (with WINDOW)
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -45,16 +49,21 @@ fi
 out=$(CDPATH= cd -- "$out" && pwd)
 prefix=${WINEPREFIX:-$out/wineprefix}
 wine=$(command -v "$wine") || { printf 'wine_smoke: wine not found; set WINE\n' >&2; exit 2; }
-# ELFRUN_WINDOW (and its ELFRUN_WINDOW_* settings), the experimental guest window, reaches the
-# launcher through a wrapper, since every run below starts from an empty environment.
-if [ -n "${ELFRUN_WINDOW:-}" ]; then
+# WINDOW and WINDOW_FORK, the experimental guest window, reach every `vmia run` below as its
+# --debug switches through a wrapper of wine, which puts them after `run`.
+window=${WINDOW:-}
+case $window in
+linear*) window_kind=linear ;;
+'') window_kind= ;;
+*) window_kind=chunked ;;
+esac
+if [ -n "$window" ]; then
     {
-        printf '#!/bin/sh\nexec env'
-        for variable in ELFRUN_WINDOW ELFRUN_WINDOW_SIZE ELFRUN_WINDOW_ARENA ELFRUN_WINDOW_SHIFT ELFRUN_WINDOW_FORK; do
-            eval "value=\${$variable:-}"
-            [ -n "$value" ] && printf " %s='%s'" "$variable" "$value"
-        done
-        printf ' "%s" "$@"\n' "$wine"
+        printf '#!/bin/sh\nprogram=$1\nshift\n'
+        printf 'if [ "${1:-}" = run ]; then\n    shift\n'
+        printf "    exec '%s' \"\$program\" run --debug 'window=%s'%s \"\$@\"\nfi\n" "$wine" "$window" \
+            "${WINDOW_FORK:+ --debug 'window-fork=$WINDOW_FORK'}"
+        printf "exec '%s' \"\$program\" \"\$@\"\n" "$wine"
     } >"$out/wine-window"
     chmod +x "$out/wine-window"
     wine=$out/wine-window
@@ -87,7 +96,7 @@ guest=/t/smoke_pie
 sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$expected_list" | sort -u >"$out/expected"
 # A linear guest window holds the guest's addresses below its size (64 GiB): a mapping the program
 # names high in the address space has no room there (refactor/22-single-process.md, section 13).
-if [ "${ELFRUN_WINDOW:-}" = linear ]; then
+if [ "$window_kind" = linear ]; then
     printf '%s\n' mmap-high-hint mmap-high-noreplace | sort -u - "$out/expected" >"$out/expected.window"
     mv "$out/expected.window" "$out/expected"
 fi
@@ -317,7 +326,7 @@ done
 escape_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
 escape_command="$escape_command '$wine' '$worker' run $programs scratch /t/escape"
 # In a guest window 32-bit code raises SIGILL (arch/x86_64/window.h): its case is left out.
-if [ -n "${ELFRUN_WINDOW:-}" ]; then
+if [ -n "$window" ]; then
     escape_cases=$(cd "$out" && sh -c "$escape_command list" | tr -d '\r' | grep -vx far_jmp_compat | tr '\n' ' ')
     escape_command="$escape_command $escape_cases"
 fi

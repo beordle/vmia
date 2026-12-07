@@ -7,8 +7,9 @@
 // The section holds a Header and then NUL-terminated UTF-8 strings, in this order: the working
 // directory, the trace setting, the egress setting, the CPU baseline, the broker's pipe, the
 // instruction policy, the snapshot's remapped mounts, the DNS rules and the user; then the mounts'
-// guest paths, argv, the environment and the debugging switches. One of the first nine that is
-// absent is written empty, and the flags say which are present.
+// guest paths, argv, the environment and the debugging switches (the guest window among them:
+// --debug window, core/instance/window_setting.h). One of the first nine that is absent is written
+// empty, and the flags say which are present.
 enum {
     OPTION_CWD = 1,
     OPTION_TRACE = 2,
@@ -22,11 +23,10 @@ enum {
     OPTION_ROOTFS_WRITABLE = 512,
     OPTION_ALLOW_SETUID = 1024,
     OPTION_UNSANDBOXED = 2048,
-    OPTION_WINDOW = 4096,
 };
 enum { MOUNT_READ_ONLY = 1, MOUNT_IMMUTABLE = 2 };
 enum { HANDLE_ROOTFS, HANDLE_ROOTFS_UPPER, HANDLE_INSTANCE, HANDLE_SNAPSHOT, HANDLE_CONTROL, HANDLE_COUNT };
-enum { FIXED_STRINGS = 10 };
+enum { FIXED_STRINGS = 9 };
 
 static const char MAGIC[] = "VMIAWOPA"; // the header holds its 8 characters, not the NUL
 
@@ -78,7 +78,7 @@ static HANDLE handle_from(uint64_t value) {
 static int each_string(const WindowsWorkerOptions *options, int (*visit)(void *, const char *), void *context) {
     const char *fixed[FIXED_STRINGS] = {
         options->cwd, options->trace, options->egress, options->cpu, options->broker,
-        options->insn_policy, options->remap, options->dns, options->user, options->window,
+        options->insn_policy, options->remap, options->dns, options->user,
     };
     for (size_t index = 0; index < FIXED_STRINGS; ++index)
         if (!visit(context, fixed[index] ? fixed[index] : "")) return 0;
@@ -135,7 +135,7 @@ HANDLE windows_worker_options_write(const WindowsWorkerOptions *options, DWORD *
                      (options->remap ? OPTION_REMAP : 0) | (options->dns ? OPTION_DNS : 0) |
                      (options->user ? OPTION_USER : 0) | (options->rootfs_writable ? OPTION_ROOTFS_WRITABLE : 0) |
                      (options->allow_setuid ? OPTION_ALLOW_SETUID : 0) |
-                     (options->unsandboxed ? OPTION_UNSANDBOXED : 0) | (options->window ? OPTION_WINDOW : 0),
+                     (options->unsandboxed ? OPTION_UNSANDBOXED : 0),
             .mount_count = (uint32_t)options->mount_count,
             .argc = (uint32_t)options->argc,
             .envc = (uint32_t)options->envc,
@@ -237,7 +237,6 @@ static DWORD read_view(const unsigned char *view, SIZE_T mapped, WindowsWorkerOp
         .snapshot_index = header.snapshot_index,
         .control = handle_from(header.handles[HANDLE_CONTROL]),
         .unsandboxed = (header.flags & OPTION_UNSANDBOXED) != 0,
-        .window = header.flags & OPTION_WINDOW ? fixed[9] : NULL,
     };
     for (size_t index = 0; index < header.mount_count; ++index)
         options->mounts[index] = (WindowsWorkerMount){

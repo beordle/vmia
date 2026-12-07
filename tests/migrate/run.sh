@@ -62,10 +62,13 @@ export VMIA_HOME=$out/home
 # Wine sees the Linux file system as drive Z:.
 windows_path() { printf 'Z:%s' "$1" | tr / '\\'; }
 windows_worker=$(windows_path "$out/windows/vmia-engine-test.exe")
-# The Windows vmia keeps its instances' names apart from the Linux one's.
-on_wine() {
-    env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all ${windows_window:+ELFRUN_WINDOW=$windows_window} \
-        VMIA_HOME="$(windows_path "$out/home-windows")" "$wine" "$windows_worker" "$@"
+# The Windows vmia keeps its instances' names apart from the Linux one's. `vmia run` there is in the
+# window windows_window names (--debug window; none when empty).
+on_wine() { # run [option...] program [argument...]
+    shift
+    env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
+        VMIA_HOME="$(windows_path "$out/home-windows")" "$wine" "$windows_worker" \
+        run ${windows_window:+--debug "window=$windows_window"} "$@"
 }
 
 passed=0
@@ -186,15 +189,15 @@ check_names() { # name
     fi
 }
 
-# The restores, in the window modes windows_window and linux_window name (--debug window on Linux, ELFRUN_WINDOW on Windows; none when
-# empty), with the status in $status.
+# The restores, in the window modes windows_window and linux_window name (--debug window on both
+# hosts; none when empty), with the status in $status.
 try_restore_windows() { # name [option...]
     name=$1
     shift
     status=0
     timeout 120 env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
-        ${windows_window:+ELFRUN_WINDOW=$windows_window} "$wine" "$windows_worker" \
-        restore "$@" --remap / "$(windows_path "$out/$name.snap")" >"$out/$name.out" 2>"$out/$name.err" </dev/null ||
+        "$wine" "$windows_worker" \
+        restore ${windows_window:+--debug "window=$windows_window"} "$@" --remap / "$(windows_path "$out/$name.snap")" >"$out/$name.out" 2>"$out/$name.err" </dev/null ||
         status=$?
 }
 try_restore_linux() { # name [option...]
@@ -573,7 +576,7 @@ else
     printf 'linux-to-windows-alpine: skipped (set MIGRATE_ROOTFS to an Alpine root directory; needs python3)\n'
 fi
 
-# The guest window modes (refactor/22-single-process.md; ELFRUN_WINDOW, off by default) never reach
+# The guest window modes (refactor/22-single-process.md; --debug window, off by default) never reach
 # what migrates: a snapshot holds the guest's registers in their guest form and its memory by guest
 # address, whichever way each worker lays it out on its host and translates it. The Linux worker's
 # modes are none, a linear window (its GS variant) and a chunked one; the Windows worker's are none

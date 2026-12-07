@@ -7,7 +7,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -111,43 +110,13 @@ static const GuestWindowHost window_host = {
 
 // ---- The window ------------------------------------------------------------------------------------
 
-enum { WINDOW_GIB = 64, WINDOW_SHIFT = 30 };
-
-// A number of the setting after `text` (":N"), else `otherwise`; *text moves past it.
-static int number_of(const char **text, uint64_t otherwise, uint64_t *out) {
-    *out = otherwise;
-    if (**text != ':') return **text ? -1 : 0;
-    char *end;
-    *out = strtoull(*text + 1, &end, 10);
-    if (end == *text + 1) return -1;
-    *text = end;
-    return 0;
-}
-
-const char *windows_window_open(WindowsWindow *window, const char *setting) {
-    if (!setting || !*setting || !strcmp(setting, "0")) return NULL;
+const char *windows_window_open(WindowsWindow *window, const WindowSetting *setting) {
+    if (!setting || setting->kind == WINDOW_SETTING_NONE) return NULL;
     if (!windows_placeholders()) return "a guest window needs the placeholder calls (VirtualAlloc2), which this host lacks";
-    if (strlen(setting) >= sizeof(window->setting)) return "the guest window's setting is too long";
-    int error;
-    const char *rest;
-    uint64_t gib, shift;
-    if (!strncmp(setting, "linear", 6)) {
-        rest = setting + 6;
-        if (number_of(&rest, WINDOW_GIB, &gib) || *rest || !gib || gib % 4 || gib > 65536)
-            return "ELFRUN_WINDOW_SIZE is not a multiple of 4 GiB";
-        error = guest_window_linear(&window->tables, &window_host, gib << 30);
-    } else if (!strncmp(setting, "chunked", 7) || !strncmp(setting, "1", 1)) {
-        rest = setting + (setting[0] == '1' ? 1 : 7);
-        if (number_of(&rest, WINDOW_GIB, &gib) || number_of(&rest, WINDOW_SHIFT, &shift) || *rest || !gib ||
-            gib > 65536)
-            return "ELFRUN_WINDOW_ARENA or ELFRUN_WINDOW_SHIFT is not a number";
-        error = guest_window_chunked_init(&window->tables, &window_host, (unsigned)shift, gib << 30);
-    } else {
-        return "ELFRUN_WINDOW is not linear, chunked or 1";
-    }
-    if (error) return "cannot reserve the guest window";
-    memcpy(window->setting, setting, strlen(setting) + 1);
-    return NULL;
+    int error = setting->kind == WINDOW_SETTING_LINEAR
+                    ? guest_window_linear(&window->tables, &window_host, setting->bytes)
+                    : guest_window_chunked_init(&window->tables, &window_host, setting->shift, setting->bytes);
+    return error ? "cannot reserve the guest window" : NULL;
 }
 
 // Whether the loader's memory gone, all of `window` is placeholders again, which a window kept for

@@ -550,8 +550,8 @@ from core (`kernel_broker_inprocess_*`), over the `KernelBroker` that `Instance.
 host gives only its `KernelBrokerHost` with `dup` and `close`, and a wake for the dial loop.
 
 **Chosen at run time.** The Linux worker uses the in-process transport when every member lives in
-its host process: window mode with in-process fork (`multi`: `ELFRUN_WINDOW` without
-`ELFRUN_WINDOW_FORK=host`, and not a restore, which still runs with host forks). Every other run
+its host process: window mode with in-process fork (`multi`: `--debug window` without
+`--debug window-fork=host`, and not a restore, which still runs with host forks). Every other run
 keeps the process broker as it was: normal mode does not change in behaviour or cost (the choice is
 one test in `instance_run`). iOS has only the in-process transport.
 

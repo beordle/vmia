@@ -51,7 +51,7 @@ static void window_kept(uint64_t guest) {
 // A fork into a second window: the child's memory is the parent's copy, but for shared memory,
 // which is the same; the parent's own is untouched by the child's writes; the second window goes
 // whole, and its address space with it.
-static void fork_cases(const char *setting, int chunked) {
+static void fork_cases(const WindowSetting *setting, int chunked) {
     int64_t private = map(0, 2 * UNIT, PROT_RW, MAP_PRIVATE_ANONYMOUS);
     int64_t shared = map(0, UNIT, PROT_RW, MAP_SHARED_ANONYMOUS);
     CHECK(private > 0 && shared > 0);
@@ -96,8 +96,14 @@ static void fork_cases(const char *setting, int chunked) {
     CHECK_EQ(windows_munmap(&memory, &allocations, (uint64_t)shared, UNIT), 0);
 }
 
-static int run_window_cases(const char *setting, int chunked) {
-    const char *failure = windows_window_open(&window, setting);
+// `text` is the window as --debug window names it (core/instance/window_setting.h).
+static int run_window_cases(const char *text, int chunked) {
+    WindowSetting parsed;
+    const char *failure = window_setting_parse(text, NULL, &parsed);
+    CHECK(failure == NULL);
+    if (failure) return check_result();
+    const WindowSetting *setting = &parsed;
+    failure = windows_window_open(&window, setting);
     CHECK(failure == NULL);
     if (failure) return check_result();
     memory.window = windows_window_view(&window);
