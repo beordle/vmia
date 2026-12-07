@@ -1161,6 +1161,18 @@ void darwin_guest_service_children(void) {
 }
 
 void darwin_guest_after_fork_ready(void) {
+    GuestMemory *memory = task.memory;
+    size_t retained = 0;
+    for (size_t i = 0; i < memory->region_count; ++i) {
+        GuestRegion region = memory->regions[i];
+        if (!(region.permissions & GUEST_DONTFORK)) {
+            memory->regions[retained++] = region;
+            continue;
+        }
+        exec_invalidate(region.start.value, region.size);
+        if (darwin_guest_unmap(guest_memory_data(memory, region.start.value), region.size)) _exit(125);
+    }
+    memory->region_count = retained;
     if (task.in_instance) kernel_wake_service_arm(&shared_instance.wake, 1);
 }
 
