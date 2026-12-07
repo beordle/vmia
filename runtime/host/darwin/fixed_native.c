@@ -939,13 +939,14 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
                 message_id, (unsigned)arch->saved_x[3], (unsigned)(arch->saved_x[3] >> 32), getpid());
     // A guest exec can replace the address space once the caller is the only guest thread.
     GuestSyscallResult result = {.value = -LINUX_EOPNOTSUPP};
+    uint64_t second_result = arch->saved_x[1];
     if (number != 59 || fixed_native_exec_ready())
         result = kernel_darwin_syscall(task, &darwin_guest_host, &darwin_guest_primitives,
-                                      number, arch->saved_x, &arch->tls, &continuation);
+                                      number, arch->saved_x, &arch->tls, &second_result, &continuation);
     if (number == 2 && result.value >= 0) {
         if (!result.value) fixed_native_fork_child(0);
         // Darwin's fork wrapper selects the child's zero return using the second result.
-        arch->saved_x[1] = result.value == 0;
+        second_result = result.value == 0;
     }
     if (engine.trace && number == -47)
         dprintf(engine.diagnostic_fd,
@@ -1118,6 +1119,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     } else {
         arch->saved_nzcv &= ~carry;
         arch->saved_x[0] = (uint64_t)result.value;
+        arch->saved_x[1] = second_result;
     }
     if (continuation.pc) {
         darwin_thread_upcall(arch, &continuation);

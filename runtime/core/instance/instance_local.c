@@ -107,6 +107,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     local->unix_sockets.reap_descriptions = reap_unix_descriptions;
     local->unix_sockets.context = &local->instance;
     kernel_objects_attach(&local->objects, &shared->objects, &local->processes);
+    local->channels.objects = &local->objects;
     guest_description_files_init(&local->description_files, local->description_entries, KERNEL_OBJECTS);
     kernel_futex_shared_attach(&local->futexes, &shared->futexes, &local->processes, &local->wake);
     // Attaching writes nothing to the shared records: until the first perf_event_open, its pages
@@ -223,6 +224,7 @@ int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int statu
     if (instance->unix_sockets) kernel_unix_process_gone(instance->unix_sockets, pid);
     kernel_futex_shared_process_gone(instance->futexes, pid);
     kernel_objects_process_gone(instance->objects, pid);
+    kernel_instance_reap_surfaces(instance);
     kernel_perf_process_gone(instance->perf, pid);
     kernel_udp_reap(instance);
     if (instance->reap_sockets) instance->reap_sockets(instance);
@@ -242,4 +244,11 @@ int kernel_instance_process_host(Instance *instance, int32_t pid, int64_t *host)
         return -LINUX_ESRCH;
     *host = record.host;
     return 0;
+}
+
+void kernel_instance_reap_surfaces(Instance *instance) {
+    if (!instance || !instance->release_handle) return;
+    int64_t hold;
+    while ((hold = kernel_object_take_retired_surface(instance->objects)) > 0)
+        instance->release_handle(instance, hold);
 }

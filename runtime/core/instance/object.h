@@ -51,6 +51,7 @@ enum {
     KERNEL_OBJECT_IMAGE = 9, // a program image (core/mm/image.h): key[0] and key[1] are its slot and
                              // the slot's generation; a private mapping's pages started as it
     KERNEL_OBJECT_NETLINK = 10, // a netlink socket's open description, indexed in KernelNetlinkShared
+    KERNEL_OBJECT_DARWIN_SURFACE = 11, // key[0] is the broker's backing hold, key[1] its allocated size
 };
 
 typedef struct {
@@ -98,6 +99,7 @@ typedef struct {
     uint32_t records_used, holds_used; // never used beyond
     uint32_t free_record, free_hold;   // index + 1
     _Atomic uint32_t retired_descriptions; // index + 1, awaiting tmpfs's release of their backing refs
+    uint32_t retired_surfaces; // index + 1, awaiting release of a broker hold
     KernelObjectRecord records[KERNEL_OBJECTS]; // record 0 is never used: index 0 is "none"
     KernelObjectHold holds[KERNEL_OBJECT_HOLDS];
 } KernelObjectTable;
@@ -137,6 +139,8 @@ int kernel_object_has_writable_mapping(KernelObjects *view, KernelObjectId id);
 int kernel_object_inflight_take(KernelObjects *view, KernelObjectId id);
 int kernel_object_inflight_drop(KernelObjects *view, KernelObjectId id); // true if retired
 int kernel_object_receipt_take(KernelObjects *view, KernelObjectId id);
+// Give a surface port its own hold, independently of any views this process has mapped.
+int kernel_object_surface_reference(KernelObjects *view, KernelObjectId id);
 int kernel_object_receipt_drop(KernelObjects *view, KernelObjectId id); // true if retired
 // Private state can coexist with normal holds only. Queued rights and receipts
 // exclude it, as does a completed SCM_RIGHTS installation.
@@ -145,6 +149,7 @@ void kernel_object_right_installed(KernelObjects *view, KernelObjectId id);
 // Removes one unheld description's ID from the table, or returns {0, 0}. Only tmpfs calls
 // this, under its store lock, before releasing the inode and name held by the ID's record.
 KernelObjectId kernel_object_take_retired_description(KernelObjects *view);
+int64_t kernel_object_take_retired_surface(KernelObjects *view);
 // The key of `id`: 0, or -ESTALE.
 int kernel_object_key(KernelObjects *view, KernelObjectId id, KernelObjectKey *out);
 // Process `pid` is gone: its holds go, and the objects only it held.

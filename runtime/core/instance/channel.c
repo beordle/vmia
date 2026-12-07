@@ -169,6 +169,43 @@ int kernel_channel_hold(KernelChannels *channels, uint32_t handle, int32_t pid, 
     return result;
 }
 
+static void drop_slot_objects(KernelChannels *channels, KernelChannelSlot *slot) {
+    while (slot->objects.count)
+        kernel_object_inflight_drop(channels->objects, slot->objects.ids[--slot->objects.count]);
+}
+
+static int hold_slot_objects(KernelChannels *channels, KernelChannelSlot *slot, const KernelChannelObjects *objects) {
+    if (!objects || !objects->count) return 0;
+    if (!channels->objects || objects->count > KERNEL_CHANNEL_OBJECTS) return -LINUX_EINVAL;
+    for (uint32_t i = 0; i < objects->count; ++i) {
+        int error = kernel_object_inflight_take(channels->objects, objects->ids[i]);
+        if (error) {
+            drop_slot_objects(channels, slot);
+            return error;
+        }
+        slot->objects.ids[slot->objects.count++] = objects->ids[i];
+    }
+    return 0;
+}
+
+// Under the channel lock so the queued holds survive until all receipts exist.
+static int receive_slot_objects(KernelChannels *channels, KernelChannelSlot *slot, KernelChannelObjects *objects) {
+    if (!slot->objects.count) return 0;
+    if (!objects) return -LINUX_EOPNOTSUPP;
+    for (uint32_t i = 0; i < slot->objects.count; ++i) {
+        KernelObjectId id = slot->objects.ids[i];
+        int error = kernel_object_receipt_take(channels->objects, id);
+        if (error) {
+            while (objects->count)
+                kernel_object_receipt_drop(channels->objects, objects->ids[--objects->count]);
+            return error;
+        }
+        objects->ids[objects->count++] = id;
+    }
+    drop_slot_objects(channels, slot);
+    return 0;
+}
+
 static void free_if_unused(KernelChannel *channel);
 
 // Ends every call and destroys any receive ends traveling in this queue.
@@ -184,6 +221,7 @@ static void abort_locked(KernelChannels *channels, KernelChannel *channel, uint3
         switch (slot->state) {
         case KERNEL_SLOT_QUEUED:
         case KERNEL_SLOT_TAKEN:
+            drop_slot_objects(channels, slot);
             if (slot->one_way || slot->abandoned) {
                 slot->state = KERNEL_SLOT_FREE;
             } else {
@@ -567,6 +605,16 @@ int kernel_channel_send_moves(KernelChannels *channels, uint32_t carrier, Kernel
         kernel_channel_unlock(channels);
         return error ? error : -LINUX_EAGAIN;
     }
+    size_t staged = 0;
+    for (size_t i = 0; !error && i < count; ++i)
+        for (size_t j = 0; !error && j < moves[i].count; ++j)
+            error = hold_slot_objects(channels, slots[staged++], moves[i].prefix[j].objects);
+    if (!error) error = hold_slot_objects(channels, slots[staged++], message.objects);
+    if (error) {
+        while (staged) drop_slot_objects(channels, slots[--staged]);
+        kernel_channel_unlock(channels);
+        return error;
+    }
     used = 0;
     for (size_t i = 0; i < count; ++i) {
         const KernelChannelMove *move = &moves[i];
@@ -619,8 +667,9 @@ void kernel_channel_discard_move(KernelChannels *channels, uint32_t carrier, uin
     unlock_and_wake(channels, &wakeups);
 }
 
-int64_t kernel_channel_receive(KernelChannels *channels, uint32_t handle, void *buffer, size_t capacity,
-                               int nonblock, struct KernelTask *task) {
+static int64_t receive_message(KernelChannels *channels, uint32_t handle, void *buffer, size_t capacity,
+                               int nonblock, struct KernelTask *task, KernelChannelObjects *objects) {
+    if (objects) objects->count = 0;
     kernel_channel_lock(channels);
     for (;;) {
         KernelChannel *channel = channel_of(channels, handle);
@@ -635,7 +684,12 @@ int64_t kernel_channel_receive(KernelChannels *channels, uint32_t handle, void *
         KernelChannelSlot *slot = next_queued(channels, handle);
         if (slot) {
             Wakeups wakeups = {0};
+            if (slot->objects.count && !exclusive_receiver(channel, self_pid(channels))) {
+                kernel_channel_unlock(channels);
+                return -LINUX_EPERM;
+            }
             if (slot->length > capacity) {
+                drop_slot_objects(channels, slot);
                 // As Linux: the request fails with EIO, the read with EINVAL.
                 if (slot->one_way || slot->abandoned) {
                     slot->state = KERNEL_SLOT_FREE;
@@ -648,11 +702,22 @@ int64_t kernel_channel_receive(KernelChannels *channels, uint32_t handle, void *
                 unlock_and_wake(channels, &wakeups);
                 return -LINUX_EINVAL;
             }
-            slot->state = KERNEL_SLOT_TAKING;
             size_t length = slot->length;
-            kernel_channel_unlock(channels);
-            memcpy(buffer, payload_of(channels, slot), length);
-            kernel_channel_lock(channels);
+            if (slot->objects.count) {
+                int error = receive_slot_objects(channels, slot, objects);
+                if (error) {
+                    kernel_channel_unlock(channels);
+                    return error;
+                }
+                // Attached messages are one-way. Consume their slot without leaving
+                // queued references owned by a worker that might exit during the copy.
+                memcpy(buffer, payload_of(channels, slot), length);
+            } else {
+                slot->state = KERNEL_SLOT_TAKING;
+                kernel_channel_unlock(channels);
+                memcpy(buffer, payload_of(channels, slot), length);
+                kernel_channel_lock(channels);
+            }
             // A posted message (abandoned from the start) waits for its reply like a call, unless
             // the channel was aborted meanwhile.
             if (slot->one_way || (slot->abandoned && channel->state == KERNEL_CHANNEL_ABORTED)) {
@@ -686,6 +751,16 @@ int64_t kernel_channel_receive(KernelChannels *channels, uint32_t handle, void *
             return -LINUX_EINTR;
         }
     }
+}
+
+int64_t kernel_channel_receive(KernelChannels *channels, uint32_t handle, void *buffer, size_t capacity,
+                               int nonblock, struct KernelTask *task) {
+    return receive_message(channels, handle, buffer, capacity, nonblock, task, NULL);
+}
+
+int64_t kernel_channel_receive_objects(KernelChannels *channels, uint32_t handle, void *buffer, size_t capacity,
+                                       struct KernelTask *task, KernelChannelObjects *objects) {
+    return receive_message(channels, handle, buffer, capacity, 1, task, objects);
 }
 
 int kernel_channel_reply(KernelChannels *channels, uint32_t handle, uint64_t id, const KernelChannelPart *parts,

@@ -2,8 +2,14 @@
 #include <IOKit/IOKitLib.h>
 #include <IOSurface/IOSurface.h>
 #include <mach/mach.h>
+#include <fcntl.h>
+#include <spawn.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int verify_iterator(io_iterator_t iterator, uint64_t expected) {
@@ -109,7 +115,134 @@ static int verify_surface_pixels(void) {
     return *replacement != 92 || munmap(replacement, vm_page_size);
 }
 
-int main(void) {
+enum { SURFACE_READY = 21001, SURFACE_TRANSFER = 21002, SURFACE_TIMEOUT = 5000 };
+
+typedef struct {
+    mach_msg_header_t header;
+    mach_msg_body_t body;
+    mach_msg_port_descriptor_t ports[2];
+    mach_msg_trailer_t trailer;
+} SurfaceTransfer;
+
+static int surface_receiver(int gate) {
+    const mach_port_t task = mach_task_self();
+    mach_port_array_t registered;
+    mach_msg_type_number_t count;
+    mach_port_t reply;
+    if (mach_ports_lookup(task, &registered, &count) || !count ||
+        mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &reply)) return 21;
+    mach_msg_header_t ready = {
+        .msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
+        .msgh_size = sizeof(ready), .msgh_remote_port = registered[0], .msgh_local_port = reply,
+        .msgh_id = SURFACE_READY,
+    };
+    if (mach_msg(&ready, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(ready), 0, MACH_PORT_NULL, SURFACE_TIMEOUT,
+                 MACH_PORT_NULL)) return 22;
+    char proceed;
+    if (read(gate, &proceed, 1) != 1 || proceed != 's' || close(gate)) return 23;
+
+    SurfaceTransfer message;
+    if (mach_msg(&message.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(message), reply, SURFACE_TIMEOUT,
+                 MACH_PORT_NULL) || message.header.msgh_id != SURFACE_TRANSFER ||
+        !(message.header.msgh_bits & MACH_MSGH_BITS_COMPLEX) || message.body.msgh_descriptor_count != 2) return 24;
+    IOSurfaceRef surfaces[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        const mach_msg_port_descriptor_t *port = &message.ports[i];
+        if (port->type != MACH_MSG_PORT_DESCRIPTOR || port->disposition != MACH_MSG_TYPE_MOVE_SEND) return 25;
+        surfaces[i] = IOSurfaceLookupFromMachPort(port->name);
+        if (!surfaces[i] || mach_port_deallocate(task, port->name) || IOSurfaceGetWidth(surfaces[i]) != 97) return 26;
+    }
+
+    uint32_t seed;
+    if (IOSurfaceLock(surfaces[1], kIOSurfaceLockReadOnly, &seed) || seed != 1 ||
+        *(const unsigned char *)IOSurfaceGetBaseAddress(surfaces[1]) != 67 ||
+        IOSurfaceUnlock(surfaces[1], kIOSurfaceLockReadOnly, &seed)) return 27;
+    if (IOSurfaceLock(surfaces[0], 0, &seed) || seed != 2) return 28;
+    unsigned char *pixels = IOSurfaceGetBaseAddress(surfaces[0]);
+    if (pixels[0] != 42 || pixels[32 * 512 + 96 * 4] != 73) return 29;
+    pixels[0] = 91;
+    if (IOSurfaceUnlock(surfaces[0], 0, &seed) || seed != 2) return 30;
+    CFRelease(surfaces[1]);
+    CFRelease(surfaces[0]);
+    return mach_port_mod_refs(task, reply, MACH_PORT_RIGHT_RECEIVE, -1) ? 31 : 0;
+}
+
+static int verify_surface_transfer(char *path) {
+    const mach_port_t task = mach_task_self();
+    IOSurfaceRef shared = create_surface(0), queued = create_surface(0);
+    if (!shared || !queued || IOSurfaceLookupFromMachPort(task)) return 1;
+    if (IOSurfaceLock(shared, 0, NULL) || IOSurfaceLock(queued, 0, NULL)) return 2;
+    unsigned char *pixels = IOSurfaceGetBaseAddress(shared);
+    pixels[0] = 42;
+    pixels[32 * 512 + 96 * 4] = 73;
+    *(unsigned char *)IOSurfaceGetBaseAddress(queued) = 67;
+    if (IOSurfaceUnlock(shared, 0, NULL) || IOSurfaceUnlock(queued, 0, NULL)) return 3;
+    const mach_port_t shared_port = IOSurfaceCreateMachPort(shared), queued_port = IOSurfaceCreateMachPort(queued);
+    if (!MACH_PORT_VALID(shared_port) || !MACH_PORT_VALID(queued_port)) return 4;
+    IOSurfaceRef local = IOSurfaceLookupFromMachPort(shared_port);
+    if (!local || IOSurfaceGetID(local) != IOSurfaceGetID(shared) ||
+        *(const unsigned char *)IOSurfaceGetBaseAddress(local) != 42) return 5;
+    CFRelease(local);
+
+    mach_port_t ready_port;
+    int gate[2];
+    if (mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &ready_port) ||
+        mach_port_insert_right(task, ready_port, ready_port, MACH_MSG_TYPE_MAKE_SEND) ||
+        mach_ports_register(task, &ready_port, 1) || pipe(gate) || fcntl(gate[1], F_SETFD, FD_CLOEXEC)) return 6;
+    char fd[24];
+    snprintf(fd, sizeof(fd), "%d", gate[0]);
+    char *const args[] = {path, "surface-receiver", fd, NULL};
+    char *const env[] = {NULL};
+    pid_t child;
+    if (posix_spawn(&child, path, NULL, NULL, args, env)) return 7;
+    close(gate[0]);
+
+    struct {
+        mach_msg_header_t header;
+        mach_msg_audit_trailer_t trailer;
+    } ready;
+    int result = 8;
+    if (!mach_msg(&ready.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT |
+                  MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT), 0, sizeof(ready), ready_port,
+                  SURFACE_TIMEOUT, MACH_PORT_NULL) && ready.header.msgh_id == SURFACE_READY &&
+        ready.trailer.msgh_audit.val[5] == (uint32_t)child) {
+        SurfaceTransfer transfer = {
+            .header = {.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0) | MACH_MSGH_BITS_COMPLEX,
+                       .msgh_size = offsetof(SurfaceTransfer, trailer), .msgh_remote_port = ready.header.msgh_remote_port,
+                       .msgh_id = SURFACE_TRANSFER},
+            .body = {.msgh_descriptor_count = 2},
+            .ports = {
+                {.name = shared_port, .disposition = MACH_MSG_TYPE_COPY_SEND, .type = MACH_MSG_PORT_DESCRIPTOR},
+                {.name = queued_port, .disposition = MACH_MSG_TYPE_MOVE_SEND, .type = MACH_MSG_PORT_DESCRIPTOR},
+            },
+        };
+        if (!mach_msg(&transfer.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, transfer.header.msgh_size, 0, MACH_PORT_NULL,
+                      SURFACE_TIMEOUT, MACH_PORT_NULL)) {
+            mach_port_type_t type;
+            result = 9;
+            if (mach_port_type(task, queued_port, &type) == KERN_INVALID_NAME &&
+                !mach_port_deallocate(task, shared_port)) {
+                CFRelease(queued);
+                if (write(gate[1], "s", 1) == 1) result = 0;
+            }
+        }
+    }
+    close(gate[1]);
+    int status = 0;
+    if (waitpid(child, &status, 0) != child || status || result) {
+        fprintf(stderr, "IOSurface transfer: sender=%d receiver=%d\n", result, status);
+        return 10;
+    }
+    uint32_t seed;
+    if (IOSurfaceLock(shared, kIOSurfaceLockReadOnly, &seed) || seed != 2 || pixels[0] != 91 ||
+        IOSurfaceUnlock(shared, kIOSurfaceLockReadOnly, &seed)) return 11;
+    CFRelease(shared);
+    return mach_ports_register(task, NULL, 0) || mach_port_deallocate(task, ready_port) ||
+           mach_port_mod_refs(task, ready_port, MACH_PORT_RIGHT_RECEIVE, -1);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "surface-receiver")) return surface_receiver(atoi(argv[2]));
     mach_port_t main_port;
     if (IOMainPort(MACH_PORT_NULL, &main_port) || !main_port) return 1;
     io_registry_entry_t root = IORegistryGetRootEntry(main_port);
@@ -149,6 +282,11 @@ int main(void) {
     if (IOServiceGetMatchingService(main_port, resource_match)) return 9;
     if (verify_surface_service(main_port)) return 11;
     if (verify_surface_pixels()) return 12;
+    int transfer = verify_surface_transfer(argv[0]);
+    if (transfer) {
+        fprintf(stderr, "IOSurface transfer verification failed at %d\n", transfer);
+        return 13;
+    }
     if (IOObjectRelease(root) || IOObjectRelease(platform) || IOObjectRelease(path_entry) ||
         mach_port_deallocate(mach_task_self(), main_port)) return 10;
 
