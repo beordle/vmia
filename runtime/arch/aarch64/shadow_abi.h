@@ -8,8 +8,8 @@
 //   x26  the engine's scratch: any sequence of translated code may clobber it, and every entry
 //        into the bank header and the trampolines passes a guest pc in it. The guest's x26 is
 //        virtual (FN_VIRT_X26).
-//   x27  fixed_bias (FN_FIXED_BIAS): where guest addresses below 4 GiB are on the host. Virtual
-//        guest x27.
+//   x27  fixed_bias (FN_FIXED_BIAS): where guest addresses below 4 GiB are on the host, or a guest
+//        window's base (shadow_emit.c, "Guest windows"). Virtual guest x27.
 //   x28  the thread's AArch64ThreadState. Virtual guest x28.
 //
 // A sequence that needs more borrows guest registers and keeps their values in the thread state
