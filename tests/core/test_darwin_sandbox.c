@@ -404,11 +404,44 @@ static void check_exec_transition(void) {
              -LINUX_EOPNOTSUPP);
 }
 
+static void check_exec_subject(void) {
+    enum { NODE_OFFSET = 408 };
+    uint8_t bytes[NODE_OFFSET + 65] = {[2] = 4, [4] = 195};
+    // (allow process-exec (require-all (literal "/bin/test") (process-path "/sbin/demo"))
+    //   (with no-sandbox))
+    const uint8_t nodes[] = {
+        0, 1, 0, 0, 1, 0, 3, 0,
+        0, 39, 2, 0, 2, 0, 3, 0,
+        1, 8, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0,
+        14, 0, 0x48, '/', 'b', 'i', 'n', '/', 't', 'e', 's', 't', 0x0f, 0, 0x0f, 0x0a,
+        15, 0, 0x49, '/', 's', 'b', 'i', 'n', '/', 'd', 'e', 'm', 'o', 0x0f, 0, 0x0f, 0x0a,
+    };
+    for (unsigned op = 0; op < 195; ++op)
+        bytes[16 + 2 * op] = 3;
+    bytes[16 + 2 * DARWIN_SANDBOX_PROCESS_EXEC] = 0;
+    bytes[16 + 2 * DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER] = 0;
+    memcpy(bytes + NODE_OFFSET, nodes, sizeof(nodes));
+    DarwinSandboxProfile profile;
+    CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    CHECK_EQ(darwin_sandbox_exec_decision(&profile, DARWIN_SANDBOX_PROCESS_EXEC, "/bin/test", "/SBIN/DEMO"),
+             DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE);
+    CHECK_EQ(darwin_sandbox_exec_decision(&profile, DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER, "/bin/test", "/sbin/demo"),
+             DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE);
+    CHECK_EQ(darwin_sandbox_exec_decision(&profile, DARWIN_SANDBOX_PROCESS_EXEC, "/bin/other", "/sbin/demo"), 0);
+    CHECK_EQ(darwin_sandbox_exec_decision(&profile, DARWIN_SANDBOX_PROCESS_EXEC, "/bin/test", "/sbin/demo2"), 0);
+    CHECK_EQ(darwin_sandbox_exec_decision(&profile, DARWIN_SANDBOX_PROCESS_EXEC, "/bin/test", NULL), -LINUX_EOPNOTSUPP);
+    bytes[16 + 2 * DARWIN_SANDBOX_FILE_MAP_EXECUTABLE] = 1;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+}
+
 int main(void) {
     check_builtin();
     check_admission();
     check_platform_attribute();
     check_exec_transition();
+    check_exec_subject();
     check_sysctl_write();
     check_local_socket();
     check_path();
