@@ -86,7 +86,9 @@ uint64_t mm_find_free(const GuestMemory *memory, uint64_t low, uint64_t high, ui
 //   the layout puts it. Below the arena a hint is not taken, as Windows has no room there. MAP_32BIT memory goes below 2 GiB instead, where the
 //   worker's window has room for it (Linux; none on Windows).
 // - A position-independent program goes at MM_ARENA_PROGRAMS, when that is free; its heap (brk)
-//   grows from its end.
+//   grows from its end. In a guest window's arena it goes two thirds of the way up the window, as
+//   Linux puts one (ELF_ET_DYN_BASE), its heap growing up into the room that what is placed
+//   top-down leaves (mm_program_hint).
 // - What has an address of its own keeps it: a fixed-address program (ET_EXEC) and MAP_FIXED,
 //   inside the worker's window (MmSpace), which may reach below the arena.
 // - The loader's mappings start on a granule (MM_GRANULE, Windows' allocation granularity), where
@@ -238,5 +240,8 @@ uint64_t mm_brk(const MmSpace *space, uint64_t start, uint64_t *brk, uint64_t re
 // where the layout puts what a loader places (mm_place_with, with `start` for the hint). Returns
 // the address or a negative Linux errno.
 int64_t mm_place(const MmSpace *space, uint64_t start, uint64_t size, unsigned permissions, int fixed);
+// Where the layout puts a position-independent program in `space`, the `start` its loader asks
+// mm_place for (the layout above).
+uint64_t mm_program_hint(const MmSpace *space);
 
 #endif
