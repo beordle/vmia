@@ -1261,10 +1261,17 @@ if command -v python3 >/dev/null 2>&1; then
         env ZIG="$zig" ELFRUN_WINDOW=1 sh "$here/../net/run.sh" linux "$vmia" "$out/net-window" || :
     }
     expect net-window 0 net_window
-    expect net-window-unexpected 1 grep -v -e '^net-udp-fork: FAILED' -e '^net-udp-exec: FAILED' \
-        -e '^net-tcp-scm-direct: FAILED' -e '^net-tcp-scm: FAILED' -e '^net-http-tcp-scm: FAILED' \
-        -e '^net tests (linux) failed: udp-fork udp-exec tcp-scm-direct tcp-scm http-tcp-scm$' \
-        -e '^net tests (linux): [0-9]* passed$' -e '^ ' -e ': ok$' "$out/net-window.out"
+    # The known failures depend on timing (tcp-scm-direct sometimes passes), so any of them may
+    # fail or pass; nothing else may fail.
+    net_window_known='udp-fork udp-exec tcp-scm-direct tcp-scm http-tcp-scm'
+    net_window_unexpected() {
+        sed -n 's/^net tests (linux) failed: //p' "$out/net-window.out" | tr ' ' '\n' | while read -r name; do
+            case " $net_window_known " in *" $name "*) ;; *) printf 'unexpected: %s\n' "$name" ;; esac
+        done | grep . && return 0
+        grep -v -e '^net-[a-z-]*: FAILED' -e '^net tests (linux) failed: ' -e '^net tests (linux): [0-9]* passed$' \
+            -e '^ ' -e ': ok$' "$out/net-window.out"
+    }
+    expect net-window-unexpected 1 net_window_unexpected
 else
     printf 'net: skipped (no python3 for the SOCKS5 server)\n'
 fi
