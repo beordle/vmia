@@ -106,11 +106,11 @@ static void check_memory_high(void) {
     void *want = (void *)(uintptr_t)0x6ffff0000000;
     unsigned char *hinted = mmap(want, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     report("mmap-high-hint", hinted == want, "a free hint high in the address space was not taken");
-    if (hinted != MAP_FAILED) {
+    if (hinted == want) { // what follows is of the mapping at the hint: where it was not taken, nothing
         hinted[size - 1] = 7;
         report("mmap-high-hint-write", hinted[size - 1] == 7, "memory at the hint");
-        munmap(hinted, size);
     }
+    if (hinted != MAP_FAILED) munmap(hinted, size);
     void *fixed_at = (void *)(uintptr_t)0x6fffe0000000;
     unsigned char *fixed = mmap(fixed_at, size, PROT_READ | PROT_WRITE,
                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
