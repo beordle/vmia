@@ -57,6 +57,16 @@ typedef struct KernelFsOps {
     int (*open)(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
                 KernelOpened *out);
     int (*stat)(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out);
+    // open of `path`, one or more components below `dir`, with the host walking all of them in
+    // one call that follows no symbolic link, not even the last (core/fd/files.c, "Whole paths"):
+    // what a deep path costs on a host file system, one call instead of one per component. For an
+    // open that makes nothing (no O_CREAT or O_TMPFILE). 0, -ENOENT and -ENOTDIR are the open's
+    // answer; KERNEL_FS_WALK, or any other error, is not: core/ then walks the path component by
+    // component (a link on the way, which only core/ may follow). Optional.
+    int (*open_whole)(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, KernelOpened *out);
+    // stat of `path` as open_whole opens it: the last component itself with `nofollow` (a link
+    // there is what it describes), else nothing that is a link. Optional, with open_whole.
+    int (*stat_whole)(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out);
     // One step of a walk, as Linux's inode_operations.lookup: what entry `name` of directory `dir`
     // is, without following it (stat with nofollow), and, when `child` is not NULL and the entry
     // is a directory, an owned node of it in *child (given back with node_release). `name` is one
@@ -173,6 +183,8 @@ enum { KERNEL_FS_ACCESS_BY_MODE = 1 };
 // file system cannot know what the open file the link names is, so the caller stats the result
 // of opening the path (KernelOpened.existing) instead.
 enum { KERNEL_FS_STAT_OPENED = 1 };
+// KernelFsOps.open_whole: the path is not one to open in one call.
+enum { KERNEL_FS_WALK = 2 };
 
 enum { KERNEL_UTIME_OMIT = (1 << 30) - 2 }; // Linux UTIME_OMIT
 enum { KERNEL_RENAME_NOREPLACE = 1, KERNEL_RENAME_EXCHANGE = 2 }; // rename's flags, as Linux's

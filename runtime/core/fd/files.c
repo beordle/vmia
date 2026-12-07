@@ -178,6 +178,7 @@ typedef struct {
     char scratch[KERNEL_PATH_MAX]; // sub and one more component, to ask the file system about
     char target[KERNEL_PATH_MAX];  // a link's target
     KernelWalk walk;                // what is left of the path
+    int whole;                      // sub is the rest of the path, for open_whole (take_whole)
 } Resolve;
 
 static void release_level(const KernelMount *mount, ResolveLevel *level) {
@@ -555,6 +556,72 @@ static int follow_link(Resolve *at, const char *name, int by_node) {
     return absolute < 0 ? absolute : absolute ? enter_root(at) : 0;
 }
 
+// ---- Whole paths --------------------------------------------------------------------------------
+//
+// A walk node by node costs a host file system a call for each component it does not know, and on
+// a mount that revalidates (KERNEL_FS_CACHE_REVALIDATE) one for each it does: an open of a path ten
+// directories deep is ten calls or more, where Linux makes none. So where the caller opens a file
+// or stats it (KERNEL_PATH_WHOLE) and the file system can walk a path itself without following
+// links (KernelFsOps.open_whole, stat_whole), the walk leaves the rest of the path to it, one host
+// call; when the host
+// meets a link on the way, the caller walks again component by component (KERNEL_FS_WALK). What
+// core/ would have checked on the way it must not need:
+//   - search permission in each directory: only for a caller whose capabilities grant every search
+//     (kernel_cred_overrides; the instance's default user);
+//   - the mounts on the way: the rest crosses none (mount_at of each prefix), and does not lead into
+//     the mount's fallback (KernelMount.fallback), where a missing name would send the walk;
+//   - "." and "..": the rest has none (Linux paths rarely do; their walk stays by component).
+//   - a cache that keeps its entries without asking (KERNEL_FS_CACHE_TRUST, IMMUTABLE): there a walk
+//     the cache knows asks the host nothing, which is cheaper still, so the walk stays by component
+//     and keeps the cache filled. Whole paths are for the mounts that ask the host anyway (NONE,
+//     REVALIDATE: a host directory others change).
+// The directory entry cache does not learn the directories between: the host's answer is the check
+// that they still lead there, which on a revalidating mount is what the cache would have asked.
+
+// The rest of the path, from component `name` (`length` bytes, where the walk is now: extend has
+// appended it) on, into at->sub for open_whole. 1 when it can be, 0 when the walk goes on by
+// component (sub "" and absolute as extend left it again).
+static int take_whole(Resolve *at, const char *name, size_t length, int *trailing) {
+    size_t used = length, end = at->candidate_length;
+    memcpy(at->sub, name, length);
+    const char *cursor = at->walk.cursor;
+    for (;;) {
+        const char *slashes = cursor;
+        while (*cursor == '/') ++cursor;
+        if (!*cursor) {
+            const KernelMount *fallback = at->mount->fallback;
+            at->absolute[end] = 0;
+            if (fallback && kernel_path_below(at->absolute, fallback->prefix)) break;
+            at->sub[used] = 0;
+            *trailing |= cursor != slashes;
+            return 1;
+        }
+        size_t step = strcspn(cursor, "/");
+        int dots = cursor[0] == '.' && (step == 1 || (step == 2 && cursor[1] == '.'));
+        if (dots || step > KERNEL_NAME_MAX || used + 1 + step >= KERNEL_PATH_MAX || end + 1 + step >= KERNEL_PATH_MAX)
+            break;
+        at->sub[used++] = '/';
+        memcpy(at->sub + used, cursor, step);
+        used += step;
+        at->absolute[end++] = '/';
+        memcpy(at->absolute + end, cursor, step);
+        end += step;
+        if (mount_at(at->files, at->absolute, end)) break;
+        cursor += step;
+    }
+    at->sub[0] = 0;
+    at->absolute[at->candidate_length] = 0;
+    return 0;
+}
+
+// Whether the walk, at a component of a directory it holds as a node, may leave the rest of the
+// path to the file system ("Whole paths" above).
+static int may_take_whole(const Resolve *at, unsigned flags) {
+    return (flags & KERNEL_PATH_WHOLE) && at->mount->ops->open_whole && at->mount->ops->stat_whole && !at->lexical &&
+           (at->policy == KERNEL_FS_CACHE_NONE || at->policy == KERNEL_FS_CACHE_REVALIDATE) && walks_nodes(at) &&
+           !at->sub[0] && kernel_cred_overrides(kernel_cred_current());
+}
+
 // Walks `path` from where `at` is. Returns 0 with `at` at what the path names; sets *trailing
 // when its last component is followed by a slash.
 static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailing) {
@@ -582,6 +649,10 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
             // A mount covers whatever its directory holds, or does not hold.
             if ((error = enter_mount(at, mount))) return error;
             continue;
+        }
+        if (may_take_whole(at, flags) && take_whole(at, name, at->walk.length, trailing)) {
+            at->whole = 1;
+            return 0;
         }
         int follow = !last || (flags & KERNEL_PATH_FOLLOW) || (slash && !(flags & KERNEL_PATH_ENTRY));
         if (at->lexical || !follow) {
@@ -670,7 +741,7 @@ static void resolve_give(Resolve *at) {
 int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigned flags, KernelPath *out) {
     out->mount = NULL;
     out->node = (KernelFsNode){0};
-    out->node_owned = out->trailing_slash = out->has_id = out->has_status = 0;
+    out->node_owned = out->trailing_slash = out->has_id = out->has_status = out->whole = 0;
     out->dentry = NULL;
     out->buffer[0] = 0;
     out->rest = out->buffer;
@@ -692,6 +763,7 @@ int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigne
     at->mount = NULL;
     at->here = (ResolveLevel){0};
     at->depth = 0;
+    at->whole = 0;
     at->sub[0] = at->absolute[0] = 0;
     at->absolute_length = 0;
     int error = 0;
@@ -727,6 +799,7 @@ int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigne
         out->id = at->here.id;
         out->has_id = at->here.has_id;
         out->has_status = at->here.has_status && !at->sub[0];
+        out->whole = at->whole;
         if (out->has_status) out->status = at->here.status;
         at->here.owned = 0; // the result has it
         at->here.dentry = NULL;
