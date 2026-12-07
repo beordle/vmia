@@ -75,7 +75,17 @@ static struct {
     // The engines of the address spaces this process holds, in the order they were opened: only
     // ever added to.
     LinuxEngineSpace *spaces;
+    // --debug window-variant: how translated code of a linear guest window finds its base
+    // (arch/x86_64/window.h): the GS base (Linux's own), or as on Windows, where GS is the thread
+    // block, its window word (X86_WINDOW_SLOT) or r15 (X86_WINDOW_REG).
+    enum { VARIANT_GS, VARIANT_SLOT, VARIANT_REG } window_variant;
 } engine;
+
+// Whether `window`'s code finds the base in the thread block's window words (the slot and reg
+// variants), whose GS base is then the thread block as without a window.
+static int window_by_words(const GuestWindow *window) {
+    return engine.window_variant != VARIANT_GS && guest_window_active(window) && !guest_window_chunked(window);
+}
 
 // Whether host address `address` is of `space`'s guest memory: [low, high) of its addresses, where
 // its window (arch/window.h; none: at the same addresses) has them.
@@ -642,6 +652,7 @@ const DebugOptionInfo linux_shadow_debug_options[] = {
     {"shadow-no-share", NULL, "the instance's processes share no translations, and keep none"},
     {"no-translation-cache", NULL, "take and keep no translations between instances"},
     {"translation-cache-limit", "BYTES", "the most one program's kept translations may take"},
+    {"window-variant", "gs|slot|reg", "with a linear --debug window: how translated code finds its base"},
     {NULL, NULL, NULL},
 };
 
@@ -1069,7 +1080,8 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
     own->space = space;
     // Translated code of a guest window reads its base from GS (arch/x86_64/window.h): rdgsbase in
     // user mode, which the CPU and the kernel must allow.
-    if (guest_window_active(&space->window.view) && !(getauxval(AT_HWCAP2) & HWCAP2_FSGSBASE)) {
+    if (guest_window_active(&space->window.view) && !window_by_words(&space->window.view) &&
+        !(getauxval(AT_HWCAP2) & HWCAP2_FSGSBASE)) {
         free(own);
         return "a guest window needs FSGSBASE (rdgsbase in user mode)";
     }
@@ -1081,9 +1093,15 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
     // The shared banks' headers are this process's: the first engine it opens has them, every other
     // a view of its own.
     const X86SharedBanks *banks = shared_banks_take(space);
+    // A reg window's threads keep their guest r15 in their window words, at this offset from GS
+    // (every space of the process has the same kind of window).
+    if (window_by_words(&space->window.view) && engine.window_variant == VARIANT_REG)
+        x86_window_reg_slot = (int32_t)offsetof(LinuxGuestThread, window_words);
     const X86ShadowHost host = {
         .memory = &space->memory,
         .window = space->window.view,
+        .window_slot = window_by_words(&space->window.view) ? (int32_t)offsetof(LinuxGuestThread, window_words) : 0,
+        .window_reg = window_by_words(&space->window.view) && engine.window_variant == VARIANT_REG,
         .context = own,
         .lock_memory = lock_memory,
         .unlock_memory = unlock_memory,
@@ -1123,6 +1141,10 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
     engine.insn_policy = config->insn_policy;
     engine.print_stats = debug_option("shadow-stats") != NULL;
     engine.write_guest = write_guest_works();
+    const char *variant = debug_option("window-variant");
+    if (variant && !strcmp(variant, "slot")) engine.window_variant = VARIANT_SLOT;
+    else if (variant && !strcmp(variant, "reg")) engine.window_variant = VARIANT_REG;
+    else if (variant && strcmp(variant, "gs")) return "--debug window-variant is not gs, slot or reg";
     // Where window_state is from the FS base, for translated code of guest windows.
     unsigned long fs_base = 0;
     if (syscall(SYS_arch_prctl, ARCH_GET_FS, &fs_base)) return "cannot read the FS base";
@@ -1147,8 +1169,16 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
 
 static ShadowThread *shadow_of(LinuxGuestThread *thread) { return (ShadowThread *)thread->engine_state; }
 
-// Into translated code at `pc`: a thread of a guest window by the entry that leaves GS alone.
+// Into translated code at `pc`: a thread of a guest window by the entry that leaves GS alone, but
+// for a window whose base is in the thread block's words (window_by_words), whose thread block holds
+// the base, and in the reg variant the guest's r15 too while the thread runs.
 static _Noreturn void enter_translated(X86ThreadState *state, uintptr_t pc) {
+    if (state->window && window_by_words(state->window)) {
+        LinuxGuestThread *thread = ((ShadowThread *)state)->thread;
+        thread->window_words[X86_WINDOW_WORD_BASE / 8] = state->window->base;
+        state->window_words = engine.window_variant == VARIANT_REG ? thread->window_words : NULL;
+        x86_64_shadow_enter_asm(state, pc);
+    }
     if (state->window) x86_64_shadow_enter_window_asm(state, pc);
     x86_64_shadow_enter_asm(state, pc);
 }
@@ -1166,8 +1196,11 @@ static int shadow_attach(LinuxGuestThread *thread, LinuxEngineSpace *space, void
     int error = linux_thread_prepare(thread);
     // GS: the thread block, or a guest window's base (whose threads find their state in window_state).
     // GS: the thread block, or a guest window's base, or a chunked one's delta table (arch/window.h).
+    // GS: the thread block for a window whose base is in its words (window_by_words).
     const GuestWindow *window = &space->space->window.view;
-    uintptr_t gs = guest_window_chunked(window) ? (uintptr_t)window->delta : window->base ? window->base : (uintptr_t)thread;
+    uintptr_t gs = guest_window_chunked(window) ? (uintptr_t)window->delta
+                   : window->base && !window_by_words(window) ? window->base
+                                                              : (uintptr_t)thread;
     window_state = &shadow->state;
     if (!error && syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)gs)) {
         linux_thread_release(thread);

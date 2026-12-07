@@ -1050,7 +1050,8 @@ static void drop_code_locked(void *context, uint64_t start, uint64_t size) {
 static int window_mode(const X86ShadowSpace *engine) {
     if (guest_window_chunked(&engine->host.window)) return X86_WINDOW_CHUNKED;
     if (!engine->host.window.base) return X86_WINDOW_NONE;
-    return engine->host.window_slot ? X86_WINDOW_SLOT : X86_WINDOW_LINEAR;
+    if (!engine->host.window_slot) return X86_WINDOW_LINEAR;
+    return engine->host.window_reg ? X86_WINDOW_REG : X86_WINDOW_SLOT;
 }
 
 // What takes an address of bank `bank_idx` to the one its code is translated for (block_request):
@@ -2795,6 +2796,8 @@ static int find_instruction(X86ShadowSpace *engine, X86ThreadState *state, uintp
                 case X86_RESTORE_STAGE: value = state->stage[from->disp]; break;
                 case X86_RESTORE_LESS: value = regs[from->reg] - regs[from->disp & 15]; break;
                 case X86_RESTORE_COPY: value = regs[from->disp & 15]; break;
+                case X86_RESTORE_HOLD: value = state->window_words ? state->window_words[(from->disp / 8) & 3] : 0; break;
+                case X86_RESTORE_UNBASE: value = regs[from->reg] - (state->window ? state->window->base : 0); break;
                 default: memcpy(&value, (const void *)(uintptr_t)(state->saved_rsp + (uint64_t)(int64_t)from->disp), 8);
                 }
                 regs[from->reg] = value;
@@ -3528,8 +3531,10 @@ static void load_host_registers(X86ThreadState *state, const GuestContext *regs)
     uint16_t cs = state->segment_selectors[1];
     GuestContext guest = *regs;
     guest.cs = cs;
-    // The machine's RSP is the host's (X86ThreadState.window).
+    // The machine's RSP is the host's (X86ThreadState.window); in a reg window its r15 the base, the
+    // guest's in its word.
     guest.rsp = state->window ? guest_window_guest(state->window, (uintptr_t)regs->rsp) : regs->rsp;
+    if (state->window_words) guest.r15 = state->window_words[X86_WINDOW_WORD_R15 / 8];
     // The host's TF is the engine's (x86_shadow_steer): the guest's stays.
     guest.rflags = (guest.rflags & ~(uint64_t)RFLAGS_TF) | (state->guest_tf ? RFLAGS_TF : 0);
     if (cs == X86_USER32_CS) memcpy(&guest.r8, state->compat_high, sizeof(state->compat_high));

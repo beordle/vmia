@@ -62,8 +62,10 @@ typedef ShadowCodeSpace X86CodeSpace;
 // The guest window modes (X86TranslateRequest.window, arch/x86_64/window.h). X86_WINDOW_SLOT is a
 // linear window on a host whose GS is its own thread block (Windows' TEB): the base is the 8 bytes
 // at gs:[window_slot] (a TLS slot of the TEB), which each thread holds, and memory operands go
-// through a borrowed register as a chunked window's do.
-enum { X86_WINDOW_NONE = 0, X86_WINDOW_LINEAR = 1, X86_WINDOW_CHUNKED = 2, X86_WINDOW_SLOT = 3 };
+// through a borrowed register as a chunked window's do. X86_WINDOW_REG is a linear window on such a
+// host too, whose code keeps the base in r15 and the guest's r15 in the thread block, beside the
+// base (shadow_abi.h, X86_WINDOW_WORD_*).
+enum { X86_WINDOW_NONE = 0, X86_WINDOW_LINEAR = 1, X86_WINDOW_CHUNKED = 2, X86_WINDOW_SLOT = 3, X86_WINDOW_REG = 4 };
 
 typedef struct X86ThreadState {
     uint64_t fs_base;
@@ -161,6 +163,10 @@ typedef struct X86ThreadState {
     // The block identity whose next translation is the process's own, not shared: one that ends
     // where its shared region does (the engine's own too).
     uint64_t private_rip;
+    // A thread of an X86_WINDOW_REG window: its window words in its thread block (shadow_abi.h,
+    // X86_WINDOW_WORD_*), where its guest r15 is while it runs translated code; NULL otherwise. The
+    // host's to set before the thread enters translated code.
+    uint64_t *window_words;
 } X86ThreadState;
 
 // The guest's stack pointer, a guest address (in a window, saved_rsp is the host's), which whatever
@@ -262,7 +268,8 @@ typedef struct {
     // address absolute. Decided as the block is translated: the code of a block without it is the
     // same, byte for byte.
     int position_independent;
-    // X86_WINDOW_SLOT: where the window's base is from the GS base (the thread block's TLS slot).
+    // X86_WINDOW_SLOT and X86_WINDOW_REG: where the window's words are from the GS base (the thread
+    // block's TLS slots; shadow_abi.h, X86_WINDOW_WORD_*).
     int32_t window_slot;
     // Non-zero when the host builds exception frames (for faults and single steps) on the
     // thread's own stack, right below the guest's red zone or even in it (Windows): translated
@@ -327,12 +334,16 @@ typedef struct X86InsnBoundary {
 // these registers put back. The restores go in order, each on the registers as the ones before
 // left them (RSP the host's, as the machine had it); then guest RSP = host RSP + rsp_adjust. A fault
 // at the start of a translation needs none.
-enum { X86_MAX_BLOCK_FIXUPS = 2 * X86_MAX_BLOCK_INSNS, X86_FIXUP_RESTORES = 4 };
+enum { X86_MAX_BLOCK_FIXUPS = 2 * X86_MAX_BLOCK_INSNS, X86_FIXUP_RESTORES = 6 };
 typedef enum {
     X86_RESTORE_STACK, // reg = [RSP + disp]
     X86_RESTORE_STAGE, // reg = X86ThreadState.stage[disp]
     X86_RESTORE_LESS,  // reg -= register disp: a guest address that was made a host one by adding it
     X86_RESTORE_COPY,  // reg = register disp, which kept it
+    // X86_WINDOW_REG: reg = the thread's window word at byte `disp` (X86ThreadState.window_words),
+    // where the code kept it
+    X86_RESTORE_HOLD,
+    X86_RESTORE_UNBASE, // reg -= the window's base: a guest address made a host one by adding r15
 } X86RestoreKind;
 typedef struct {
     uint8_t reg; // 0 rax ... 15 r15
@@ -443,6 +454,11 @@ extern void x86_64_shadow_enter_asm(X86ThreadState *state, uintptr_t shadow_pc) 
 // thread that runs at this offset from the host's FS base: an initial-exec thread-local the host
 // keeps pointed at it, and sets the offset of before it translates anything for a window.
 extern int32_t x86_window_state_offset;
+// The threads of an X86_WINDOW_REG window keep their window words (shadow_abi.h,
+// X86_WINDOW_WORD_*) at this offset from the GS base, their thread block: the dispatcher's way into
+// translated code puts the guest's r15 in its word and the base in r15, and the ways out take it
+// back into the state. 0: no thread runs code of such a window. The host's to set before one does.
+extern int32_t x86_window_reg_slot;
 // The same for a thread of a guest window, whose GS base is the window's (arch/x86_64/window.h).
 extern void x86_64_shadow_enter_window_asm(X86ThreadState *state, uintptr_t shadow_pc) __attribute__((noreturn));
 extern void x86_64_shadow_dispatch_indirect(void);

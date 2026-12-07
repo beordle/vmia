@@ -56,6 +56,18 @@ static Kind kinds[] = {
      0xd5b7a1b750066374u},
     {"checked", {.immutable = 0, .check_source = 1}, X86_TABLE_HASH_SWAP, 0x9d6b90dfe0e20401u},
     {"ahead-of-time", {.immutable = 1, .ahead_of_time = 1}, X86_TABLE_HASH_SWAP, 0x372cf5573b7efe48u},
+    // The guest window's variants (arch/x86_64/window.h): Linux's GS base, and Windows' TEB slot and
+    // reserved r15.
+    {"window-gs", {.immutable = 1, .window = X86_WINDOW_LINEAR, .position_independent = 1}, X86_TABLE_HASH_SWAP,
+     0x53bde434aa610be9u},
+    {"window-slot",
+     {.immutable = 1, .frames_on_stack = 1, .poll_safe_points = 1, .divert = 1, .window = X86_WINDOW_SLOT,
+      .position_independent = 1, .window_slot = 0x1488},
+     X86_TABLE_HASH_SWAP, 0xfdc08e615d74f2fbu},
+    {"window-reg",
+     {.immutable = 1, .frames_on_stack = 1, .poll_safe_points = 1, .divert = 1, .window = X86_WINDOW_REG,
+      .position_independent = 1, .window_slot = 0x1488},
+     X86_TABLE_HASH_SWAP, 0x00f9629d9cd224e9u},
 };
 
 static unsigned char source[SOURCE_BYTES];

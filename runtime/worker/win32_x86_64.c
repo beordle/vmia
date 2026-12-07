@@ -162,6 +162,7 @@ static const DebugOptionInfo worker_debug_options[] = {
     {"shadow-stats", NULL, "print the engine's counters when a process ends"},
     {"shadow-trace", NULL, "report what the engine translates"},
     {"shadow-no-share", NULL, "the instance's processes share no translations"},
+    {"window-variant", "slot|reg", "with a guest window: how translated code finds its base"},
     {NULL, NULL, NULL},
 };
 const DebugOptionInfo *const instance_debug_options[] = {
@@ -715,13 +716,41 @@ static int shadow_protect_page(void *context, uint64_t page, int writable) {
 // ---- A guest window (host/win32/window_memory.h, --debug window) ------------------------------------
 //
 // GS is the TEB, which Windows' own code needs, and no API sets an FS base: translated code of a
-// linear window finds its base in a TLS slot of the TEB instead (X86_WINDOW_SLOT,
-// X86ShadowHost.window_slot), which every thread that runs guest code sets first, to the base of the
-// window of the process it runs for (window_thread). refactor/22-single-process.md, section 16, has
-// the measurements behind it. Every guest process of the host process has a window of its own, of
-// the same setting (worker.window).
+// linear window finds its base in TLS slots of the TEB instead (X86ShadowHost.window_slot), which
+// every thread that runs guest code sets first, to the base of the window of the process it runs for
+// (window_thread). Two variants (arch/x86_64/window.h, --debug window-variant): the code loads the
+// base from its slot for each access (X86_WINDOW_SLOT), or keeps it in r15 and the guest's r15 in
+// the next slot (X86_WINDOW_REG, the default). refactor/22-single-process.md, section 16, has the
+// measurements behind them. Every guest process of the host process has a window of its own, of the
+// same setting (worker.window).
 
+// The first of the window's slots (arch/x86_64/shadow_abi.h, X86_WINDOW_WORD_*): one, or for the reg
+// variant X86_WINDOW_WORDS next to each other.
 static DWORD window_tls = TLS_OUT_OF_INDEXES;
+static int window_reg;
+
+// `count` TLS slots of the TEB's own 64 (TlsSlots, at 0x1480; the expansion slots are not at a fixed
+// place) next to each other, the first in window_tls. TlsAlloc hands out the lowest free slot: those
+// it hands out past the ones others took are next to each other.
+static const char *take_window_slots(unsigned count) {
+    DWORD taken[64];
+    unsigned n = 0;
+    while (n < 64) {
+        DWORD index = TlsAlloc();
+        if (index == TLS_OUT_OF_INDEXES) break;
+        taken[n++] = index;
+        if (index >= 64) break;
+        unsigned run = 1;
+        while (run < count && run < n && taken[n - 1 - run] + run == index) ++run;
+        if (run == count) {
+            window_tls = taken[n - count];
+            for (unsigned i = 0; i + count < n; ++i) TlsFree(taken[i]);
+            return NULL;
+        }
+    }
+    for (unsigned i = 0; i < n; ++i) TlsFree(taken[i]);
+    return "no TLS slots of the TEB for the guest window";
+}
 
 // `self`'s window, as the worker's setting asks (none without one), before any guest memory. NULL, or
 // why there is none.
@@ -742,20 +771,26 @@ static const char *start_window(WorkerProcess *self) {
     worker.fork_host = worker.window.fork_host;
     failure = open_window(self);
     if (failure || !self->image.memory.window) return failure;
-    // The TEB's own 64 slots (TlsSlots, at 0x1480): the expansion slots are not at a fixed place.
-    window_tls = TlsAlloc();
-    if (window_tls == TLS_OUT_OF_INDEXES || window_tls >= 64) return "no TLS slot of the TEB for the guest window";
+    const char *variant = debug_option("window-variant");
+    if (variant && strcmp(variant, "slot") && strcmp(variant, "reg")) return "--debug window-variant is not slot or reg";
+    window_reg = !variant || !strcmp(variant, "reg");
+    if ((failure = take_window_slots(window_reg ? X86_WINDOW_WORDS : 1))) return failure;
+    // The reg variant's threads keep their guest r15 in its slot, which the dispatcher finds so.
+    if (window_reg) x86_window_reg_slot = (int32_t)(0x1480 + 8 * window_tls);
     return NULL;
 }
 
-// X86ShadowHost.window_slot: the slot's place in the TEB.
+// X86ShadowHost.window_slot: the slots' place in the TEB.
 static int32_t window_slot(void) {
     return window_tls != TLS_OUT_OF_INDEXES ? (int32_t)(0x1480 + 8 * window_tls) : 0;
 }
 
-// The calling thread holds the base of `self`'s window in its slot, before it runs guest code.
-static void window_thread(const WorkerProcess *self) {
-    if (self->image.memory.window) TlsSetValue(window_tls, (void *)self->image.memory.window->base);
+// The calling thread holds the base of `self`'s window in its slot before it runs guest code
+// (`state` its thread state), and in the reg variant its guest r15 in the next slot.
+static void window_thread(const WorkerProcess *self, X86ThreadState *state) {
+    if (!self->image.memory.window) return;
+    TlsSetValue(window_tls, (void *)self->image.memory.window->base);
+    if (window_reg) state->window_words = (uint64_t *)(void *)((unsigned char *)NtCurrentTeb() + window_slot());
 }
 
 // The engine translates guest code under the address space's lock, read side: the lock the
@@ -1182,7 +1217,7 @@ static unsigned __stdcall enter_child(void *argument) {
     if (thread->snapshot_staged && windows_snapshot_wait_release()) ExitProcess(125);
     active = thread;
     WorkerProcess *self = active_process();
-    window_thread(self);
+    window_thread(self, &thread->shadow);
     if (thread->first_of_process) {
         // A new guest process's first thread waits until its creator has listed it
         // (core/task/inprocess.h), and tells the process table its host thread, as
@@ -2165,6 +2200,7 @@ static int open_engine(WorkerProcess *self) {
             // A guest window's (open_window): its code, the RSP of its threads, its faults.
             .window = window ? *window : (GuestWindow){0},
             .window_slot = window_slot(),
+            .window_reg = window_reg,
             .policy = worker.policy,
             .insn = {.random = windows_get_random},
             .trace = worker.trace,
@@ -2221,7 +2257,7 @@ static int start_engine(WorkerProcess *self) {
 
 // Runs the guest on the first thread, from the registers it was given. Returns only if it cannot.
 static int enter_guest(void) {
-    window_thread(active_process());
+    window_thread(active_process(), &active->shadow);
     active->shadow.task = engine_task(active);
     uintptr_t shadow_pc = x86_shadow_continue(&active->shadow);
     x86_64_shadow_enter_asm(&active->shadow, shadow_pc);

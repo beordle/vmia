@@ -70,7 +70,7 @@ uint32_t x86_darwin_state_offset;
 
 // Load the thread state from Darwin pthread TSD or the self-referencing host thread block.
 static void emit_load_thread_state(X86Emit *e, unsigned reg) {
-    if (e->window && e->window != X86_WINDOW_SLOT) { // GS is the window's base
+    if (e->window && e->window != X86_WINDOW_SLOT && e->window != X86_WINDOW_REG) { // GS is the window's base
         x86_window_load_thread_state(e, reg);
         return;
     }
@@ -1168,7 +1168,112 @@ static void emit_segment_rewritten(X86Emit *e, const unsigned char *raw, const X
 // (x86_window_chunk_delta), and tmp = the operand's base + that delta; the instruction runs with tmp
 // for its base, its index and displacement as they are: host address = guest address + delta. A
 // RIP-relative operand's guest address is the translation's to know: tmp = its delta + it.
+// X86_WINDOW_REG's (window.h): the operand at r15 + its guest address. [base + disp] becomes
+// [r15 + base + disp], [index * scale + disp32] and [disp32] take r15 for their base, and a
+// RIP-relative one [r15 + its guest address] where that is a disp32: the instruction as it is
+// otherwise, no instruction more. Others (base and index, a vector index, a 32-bit address size, a
+// RIP-relative guest address beyond a disp32, an instruction that cannot take r15 so) go through a
+// borrowed register, held in a window word: tmp = r15 + the base (or the whole guest address), and
+// the instruction with tmp for its base.
+// Whether the instruction names `base`, its memory operand's base, nowhere else: not in ModRM's reg
+// field (whatever it names there), VEX's vvvv, as the index, or among the registers it uses
+// implicitly (MUL, DIV, shifts by CL, CMPXCHG, CMPXCHG8B, MULX, PCMPxSTRx, MASKMOVQ).
+static int base_alone(const X86Decoded *d, unsigned base) {
+    enum { RAX = 1u << 0, RCX = 1u << 1, RDX = 1u << 2, RBX = 1u << 3, RDI = 1u << 7 };
+    uint32_t named = 1u << modrm_reg(d);
+    if (d->has_vex) named |= 1u << d->vvvv;
+    if (d->has_sib) named |= 1u << (((d->sib >> 3) & 7u) | ((d->ext & 2u) << 2));
+    uint8_t op = d->opcode;
+    unsigned digit = (d->modrm >> 3) & 7u;
+    if (d->map == 0 && !d->has_vex) {
+        if ((op == 0xf6u || op == 0xf7u) && digit >= 4u) named |= RAX | RDX;
+        if (op == 0xd2u || op == 0xd3u) named |= RCX;
+    } else if (d->map == 1) {
+        if (op == 0xa5u || op == 0xadu) named |= RCX;
+        if (op == 0xb0u || op == 0xb1u) named |= RAX;
+        if (op == 0xc7u) named |= RAX | RBX | RCX | RDX;
+        if (op == 0xf7u) named |= RDI;
+    } else if (d->map == 2) {
+        if (op == 0xf6u) named |= RDX;
+    } else if (d->map == 3) {
+        if (op >= 0x60u && op <= 0x63u) named |= RAX | RCX | RDX;
+    }
+    return !(named & 1u << base);
+}
+
+static void emit_reg_operand(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t guest_next_rip) {
+    enum { R15 = 15 };
+    int base = mem_base(d);
+    unsigned index = d->has_sib ? (((d->sib >> 3) & 7u) | ((d->ext & 2u) << 2)) : 4u;
+    int indexed = d->has_sib && (index != 4u || has_vsib(d));
+    uint64_t target = 0;
+    if (d->is_rip_rel) {
+        int32_t disp32;
+        memcpy(&disp32, raw + d->disp_pos, 4);
+        target = guest_next_rip + (uint64_t)(int64_t)disp32;
+    }
+    if (!d->has_67 && !has_vsib(d)) {
+        // At the start of the instruction's translation a fault is the instruction's as it is; past
+        // an enclosing rewrite's start, its fixup puts back what that holds.
+        size_t fixups = e->fixup_count;
+        if (e->held_count) emit_fixup(e, 0);
+        int placed = 0;
+        if (d->is_rip_rel) {
+            if ((uint64_t)(int64_t)(int32_t)target == target)
+                placed = x86_window_emit_operand(e, raw, d, R15, -1, 0, X86_OPERAND_DISP32, (int32_t)target);
+        } else if (base >= 0 && !indexed) {
+            placed = x86_window_emit_operand(e, raw, d, R15, base, 0, X86_OPERAND_KEEP, 0);
+        } else if (base < 0) {
+            placed = x86_window_emit_operand(e, raw, d, R15, indexed ? (int)index : -1, indexed ? d->sib >> 6 : 0,
+                                             X86_OPERAND_KEEP, 0);
+        }
+        if (placed) return;
+        e->fixup_count = fixups;
+        // [base + index * scale + disp], the base nothing else in the instruction: the base made a
+        // host address in place, the instruction as it is, and the base the guest's again by ~r15 + 1.
+        if (base >= 0 && indexed && base_alone(d, (unsigned)base)) {
+            emit_lea_add(e, (unsigned)base, R15);
+            fixup_restore(emit_fixup(e, 0), (unsigned)base, X86_RESTORE_UNBASE, 0);
+            ebytes(e, raw, d->len);
+            eb(e, 0x49u); eb(e, 0xf7u); eb(e, 0xd7u); // not r15
+            // lea base, [base + r15 + 1]
+            eb(e, (uint8_t)(0x4au | ((unsigned)base >> 3) << 2 | (unsigned)base >> 3));
+            eb(e, 0x8du);
+            eb(e, (uint8_t)(0x84u | ((unsigned)base & 7u) << 3));
+            eb(e, (uint8_t)(7u << 3 | ((unsigned)base & 7u)));
+            eu32(e, 1);
+            eb(e, 0x49u); eb(e, 0xf7u); eb(e, 0xd7u); // not r15
+            return;
+        }
+    }
+    unsigned tmp = pick_free_tmp(named_gprs(d), can_use_r8_r15(d));
+    x86_window_word(e, 1, tmp, X86_WINDOW_WORD_HOLD2);
+    if (d->is_rip_rel) {
+        emit_movabs(e, tmp, target);
+        emit_lea_add(e, tmp, R15);
+    } else if (d->has_67) {
+        emit_operand_lea(e, raw, d, tmp, base); // the whole guest address, zero-extended from 32 bits
+        emit_lea_add(e, tmp, R15);
+    } else if (base >= 0) {
+        // lea tmp, [r15 + base]
+        eb(e, (uint8_t)(0x49u | (tmp >> 3) << 2 | ((unsigned)base >> 3) << 1));
+        eb(e, 0x8du);
+        eb(e, (uint8_t)(0x04u | (tmp & 7u) << 3));
+        eb(e, (uint8_t)(((unsigned)base & 7u) << 3 | 7u));
+    } else {
+        emit_mov_rr(e, tmp, R15);
+    }
+    fixup_restore(emit_fixup(e, 0), tmp, X86_RESTORE_HOLD, X86_WINDOW_WORD_HOLD2);
+    if (d->has_67) x86_window_emit_operand(e, raw, d, tmp, -1, 0, X86_OPERAND_NONE, 0); // [tmp] (no REX to add: tmp is no r8 to r15 then)
+    else x86_emit_with_base(e, raw, d, tmp);
+    x86_window_word(e, 0, tmp, X86_WINDOW_WORD_HOLD2);
+}
+
 void x86_emit_chunked_operand(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t guest_next_rip) {
+    if (e->window == X86_WINDOW_REG) {
+        emit_reg_operand(e, raw, d, guest_next_rip);
+        return;
+    }
     uint32_t avoid = named_gprs(d);
     unsigned tmp = pick_free_tmp(avoid, can_use_r8_r15(d));
     if (d->is_rip_rel) {
@@ -1261,6 +1366,8 @@ static void emit_far_rip_rel(X86Emit *e, const unsigned char *raw, const X86Deco
     emit_scratch_restore(e, &s, rsp_change(d));
 }
 
+static void emit_plain(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t guest_next_rip);
+
 // Loads the target of `call r/m64` or `jmp r/m64` into `reg` (rax or rcx) with the instruction's
 // own operand, while every guest register still holds the value it addresses with (RSP as a base
 // counted from `lowered` bytes below the guest's). Touches no RFLAGS.
@@ -1269,6 +1376,43 @@ static void emit_indirect_target(X86Emit *e, const unsigned char *raw, const X86
                                  uint64_t guest_next_rip, int32_t lowered, unsigned reg, int32_t saved_disp) {
     uint8_t mod = d->modrm >> 6;
     uint8_t rm = d->modrm & 7u;
+    if (e->window == X86_WINDOW_REG && mod == 3 && (rm | (d->ext & 1u) << 3) == 15u) {
+        x86_window_word(e, 0, reg, X86_WINDOW_WORD_R15); // the guest's r15
+        return;
+    }
+    if (e->window == X86_WINDOW_REG && mod != 3 && mem_base(d) != 4 && !d->has_fs && !d->has_gs) {
+        // mov reg, the operand: as the mode emits the load (r15 and all), the guest's reg held.
+        unsigned char load[16];
+        size_t n = 0;
+        for (size_t i = 0; i < d->prefix_end; ++i) load[n++] = raw[i];
+        load[n++] = (uint8_t)(0x48u | (d->ext & 3u)); // REX.W, and the guest's X and B
+        load[n++] = 0x8bu;
+        memcpy(load + n, raw + d->modrm_pos, d->len - d->modrm_pos);
+        load[n] = (uint8_t)((load[n] & 0xc7u) | reg << 3);
+        n += d->len - d->modrm_pos;
+        X86Decoded loaded;
+        if (n > 15 || x86_decode(load, n, &loaded) || loaded.len != n) {
+            e->overflow = 1; // (never: one byte longer at most, a REX for FF's none)
+            return;
+        }
+        int32_t bias = e->fixup_rsp_bias;
+        e->fixup_rsp_bias += lowered;
+        emit_hold(e, reg, X86_RESTORE_STACK, saved_disp);
+        emit_plain(e, load, &loaded, guest_next_rip);
+        emit_unhold(e);
+        e->fixup_rsp_bias = bias;
+        return;
+    }
+    // An index r15 with RSP for the base: the guest's r15 in r15 for the load, the base after.
+    if (e->window == X86_WINDOW_REG && mod != 3 && mem_base(d) == 4 && d->has_sib &&
+        ((((d->sib >> 3) & 7u) | ((d->ext & 2u) << 2)) == 15u)) {
+        x86_window_word(e, 0, 15, X86_WINDOW_WORD_R15);
+        e->window = X86_WINDOW_NONE; // RSP's memory is the host's: the load as outside a window
+        emit_indirect_target(e, raw, d, guest_next_rip, lowered, reg, saved_disp);
+        e->window = X86_WINDOW_REG;
+        x86_window_word(e, 0, 15, X86_WINDOW_WORD_BASE);
+        return;
+    }
     if (x86_window_by_delta(e) && mod != 3 && mem_base(d) != 4) {
         // The operand's guest address in a borrowed register (in the slot below reg's while it is
         // borrowed), reg = its chunk's delta, then the load from the host address.
@@ -1392,35 +1536,109 @@ static void emit_indirect_rm(X86Emit *e, const unsigned char *raw, const X86Deco
 // push and pop), with an fs: memory operand rewritten to the guest's fs base, or with a
 // RIP-relative operand kept pointing at the guest address it names. `guest_next_rip` is the
 // address of the guest instruction after it, which a RIP-relative operand counts from.
+static int emit_plain_body(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t guest_next_rip);
+
+// X86_WINDOW_REG (window.h): an instruction that names r15 runs with the guest's r15 from its
+// window word, in r15 itself (x86_window_r15_plan: DIRECT) or in a register that takes its place,
+// whose own value waits in a window word meanwhile (RENAMED); r15 the base, and the guest's r15 in
+// its word, again after. 0 for an instruction that does not name r15.
+static int emit_r15(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t guest_next_rip) {
+    X86R15Plan plan;
+    x86_window_r15_plan(e, raw, d, &plan);
+    if (plan.how == X86_R15_NONE) return 0;
+    size_t start = e->len, fixups = e->fixup_count;
+    int unsupported;
+    if (plan.how == X86_R15_MEMORY) {
+        // Past an enclosing rewrite's start, a fault (a push or pop, a division) puts back what it holds.
+        if (e->held_count) emit_fixup(e, 0);
+        ebytes(e, plan.bytes, plan.length);
+        if (plan.zero_high) { // mov dword ptr gs:[window_slot + X86_WINDOW_WORD_R15 + 4], 0
+            eb(e, 0x65u); eb(e, 0xc7u); eb(e, 0x04u); eb(e, 0x25u);
+            eu32(e, (uint32_t)(e->window_slot + X86_WINDOW_WORD_R15 + 4));
+            eu32(e, 0);
+        }
+        return 1;
+    }
+    if (plan.how == X86_R15_DIRECT) {
+        if (plan.loads) x86_window_word(e, 0, 15, X86_WINDOW_WORD_R15);
+        emit_fixup(e, 0); // a fault (a push, a pop, a division) with every guest register as at the start
+        unsupported = emit_plain_body(e, raw, d, guest_next_rip);
+        if (plan.writes) x86_window_word(e, 1, 15, X86_WINDOW_WORD_R15);
+        x86_window_word(e, 0, 15, X86_WINDOW_WORD_BASE);
+    } else if (plan.base_only) {
+        // r15 in the operand's address alone: [r15 + tmp + disp] where it is the base and there is
+        // no index, else tmp = the whole guest address, and [r15 + tmp].
+        x86_window_word(e, 1, plan.tmp, X86_WINDOW_WORD_HOLD);
+        x86_window_word(e, 0, plan.tmp, X86_WINDOW_WORD_R15);
+        const X86Decoded *rd = &plan.decoded;
+        int indexed = rd->has_sib && (((rd->sib >> 3) & 7u) | ((rd->ext & 2u) << 2)) != 4u;
+        size_t at = e->len, fixups_now = e->fixup_count;
+        fixup_restore(emit_fixup(e, 0), plan.tmp, X86_RESTORE_HOLD, X86_WINDOW_WORD_HOLD);
+        if (indexed || rd->has_67 || !x86_window_emit_operand(e, plan.bytes, rd, 15, (int)plan.tmp, 0, X86_OPERAND_KEEP, 0)) {
+            e->len = at, e->fixup_count = fixups_now;
+            emit_operand_lea(e, plan.bytes, rd, plan.tmp, mem_base(rd)); // (32 bits, zero-extended, with 67)
+            fixup_restore(emit_fixup(e, 0), plan.tmp, X86_RESTORE_HOLD, X86_WINDOW_WORD_HOLD);
+            // (It has a REX for tmp, and [r15 + tmp] is no longer than the operand was.)
+            if (!x86_window_emit_operand(e, plan.bytes, rd, 15, (int)plan.tmp, 0, X86_OPERAND_NONE, 0)) e->overflow = 1;
+        }
+        x86_window_word(e, 0, plan.tmp, X86_WINDOW_WORD_HOLD);
+        unsupported = 0;
+    } else {
+        x86_window_word(e, 1, plan.tmp, X86_WINDOW_WORD_HOLD);
+        if (plan.loads) x86_window_word(e, 0, plan.tmp, X86_WINDOW_WORD_R15);
+        emit_hold(e, plan.tmp, X86_RESTORE_HOLD, X86_WINDOW_WORD_HOLD);
+        unsupported = emit_plain_body(e, plan.bytes, &plan.decoded, guest_next_rip);
+        emit_unhold(e);
+        if (plan.writes) x86_window_word(e, 1, plan.tmp, X86_WINDOW_WORD_R15);
+        x86_window_word(e, 0, plan.tmp, X86_WINDOW_WORD_HOLD);
+    }
+    if (unsupported) {
+        e->len = start;
+        e->fixup_count = fixups;
+        eb(e, 0x0fu); eb(e, 0x0bu); // ud2
+    }
+    return 1;
+}
+
 static void emit_plain(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t guest_next_rip) {
+    if (e->window == X86_WINDOW_REG && emit_r15(e, raw, d, guest_next_rip)) return;
+    emit_plain_body(e, raw, d, guest_next_rip);
+}
+
+// emit_plain, but for r15 in a reg window: 1 where the window mode cannot place the instruction,
+// which then is a ud2 (SIGILL).
+static int emit_plain_body(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t guest_next_rip) {
     // An fs: memory operand. On an instruction without one, the prefix does nothing
     // (has_implicit_memory_operand rejects the ones it would apply to).
     if ((d->has_fs || d->has_gs) && d->has_modrm && (d->modrm >> 6) != 3 &&
         !(d->map == 0 && d->opcode == 0x8d)) {
         emit_segment_rewritten(e, raw, d, guest_next_rip);
-        return;
+        return 0;
     }
     // Code of a guest window (window.h): what the mode emits, or SIGILL where it cannot.
     if (e->window) {
         size_t start = e->len, fixups = e->fixup_count;
         X86WindowResult placed = x86_window_emit(e, raw, d, guest_next_rip);
-        if (placed == X86_WINDOW_EMITTED) return;
+        if (placed == X86_WINDOW_EMITTED) return 0;
         if (placed == X86_WINDOW_CHUNKED_OPERAND) {
             x86_emit_chunked_operand(e, raw, d, guest_next_rip);
-            return;
+            return 0;
         }
         if (placed == X86_WINDOW_FAR) {
             int32_t disp32;
             memcpy(&disp32, raw + d->disp_pos, 4);
             emit_far_rip_rel(e, raw, d, guest_next_rip + (uint64_t)(int64_t)disp32);
-            return;
+            return 0;
         }
         if (placed == X86_WINDOW_UNSUPPORTED) {
             e->len = start;
             e->fixup_count = fixups;
             eb(e, 0x0fu); eb(e, 0x0bu); // ud2
-            return;
+            return 1;
         }
+        // Past an enclosing rewrite's start (a reg window's r15), a fault is the instruction's with
+        // what that holds put back.
+        if (e->held_count) emit_fixup(e, 0);
     }
     // A RIP-relative operand: the disp32 adjusted to the translation's address, or a far
     // rewrite when the guest address is out of its reach.
@@ -1438,9 +1656,10 @@ static void emit_plain(X86Emit *e, const unsigned char *raw, const X86Decoded *d
         } else {
             emit_far_rip_rel(e, raw, d, target);
         }
-        return;
+        return 0;
     }
     ebytes(e, raw, d->len);
+    return 0;
 }
 
 // Emits the instruction without its F3 prefix (GUEST_ISA_LEGACY: LZCNT as BSR, TZCNT as BSF), or,

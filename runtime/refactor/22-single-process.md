@@ -108,6 +108,8 @@
 
 在 Linux 和 Windows x64 上都可行（只要一个通用寄存器），Windows 上的代价见第 6 节。
 
+上面是原型（已删）的做法和数字。`reg` 后来在 `arch/x86_64/window.c` 里重新实现为 `X86_WINDOW_REG`，是 Windows x64 窗口的默认变体，做法和测量见第 16.8 节。与原型的差别：guest 的 r15 和借来寄存器的暂存都在线程块的窗口字里（Windows 是 TEB 的 TLS 槽），不在栈上；`[base+index*s+disp]` 不再用目的寄存器作临时寄存器（那样故障时目的寄存器的原值已经没了，违反 `arch/window.h` 的“故障属于 guest 指令”），而是在指令不再别处用到 base 时把 base 就地换成宿主地址、事后 `not r15; lea base,[base+r15+1]; not r15` 换回，否则暂存一个寄存器；只读或只写 r15 的常见指令直接以它的窗口字为操作数（`mov rax, r15` 变成 `mov rax, gs:[字]`），不必换名。
+
 ### 4.3 aarch64：`[Xbase, Wn, UXTW]`（只分析）
 
 - aarch64 engine 已经虚拟化了 x18、x26、x27、x28（`AArch64ThreadState.virt_x`）：x26 是临时寄存器，x28 是状态指针。窗口基址可以放在 x27，不用再拿 guest 的寄存器。
@@ -764,7 +766,7 @@ fork 加 exec 现在比宿主 fork 快；子 shell 还慢约 20%：子进程的�
 
 ### 16.3 Windows x64：TEB 槽变体（`X86_WINDOW_SLOT`）
 
-GS 是 TEB，没有设置 FS 基址的 API，所以 Linux 的 `gs:` 前缀用不了。第 4.2 节测过的 `reg`（保留 r15）的原型分支已经不在了；这次实现并测量的是 TEB 槽变体：窗口基址放在 TEB 的一个 TLS 槽里（`TlsAlloc` 的前 64 个槽在 `gs:[0x1480 + 8 * index]`），每个跑 guest 代码的线程先 `TlsSetValue`。翻译代码照旧经 GS 找线程状态（普通的 trampoline），内存操作数走分块窗口的那条路：借一个寄存器，delta 是一次 `mov r, gs:[slot]`（不查表，块号是空操作，reverse 是 `-base`）。由 `X86TranslateRequest.window_slot`/`X86ShadowHost.window_slot` 按宿主选择；Linux 的 GS 变体和普通模式的输出逐字节不变（`test_digest`）；`test_window` 的全部用例和 5000 条随机指令在槽模式下都与普通模式一致。共享翻译的指纹带上 `window_slot`，所以不同变体的翻译不会互相复用。分块窗口在 x64 Windows 上还没有：查表需要表基址和块号两个寄存器，现在拒绝（“a chunked guest window has no x86-64 variant on Windows yet”）。
+GS 是 TEB，没有设置 FS 基址的 API，所以 Linux 的 `gs:` 前缀用不了。第 4.2 节测过的 `reg`（保留 r15）的原型分支已经不在了；先实现并测量的是 TEB 槽变体（后来 `reg` 重新实现，测下来更便宜，成了默认，见第 16.8 节；槽变体用 `--debug window-variant=slot` 选）：窗口基址放在 TEB 的一个 TLS 槽里（`TlsAlloc` 的前 64 个槽在 `gs:[0x1480 + 8 * index]`），每个跑 guest 代码的线程先 `TlsSetValue`。翻译代码照旧经 GS 找线程状态（普通的 trampoline），内存操作数走分块窗口的那条路：借一个寄存器，delta 是一次 `mov r, gs:[slot]`（不查表，块号是空操作，reverse 是 `-base`）。由 `X86TranslateRequest.window_slot`/`X86ShadowHost.window_slot` 按宿主选择；Linux 的 GS 变体和普通模式的输出逐字节不变（`test_digest`）；`test_window` 的全部用例和 5000 条随机指令在槽模式下都与普通模式一致。共享翻译的指纹带上 `window_slot`，所以不同变体的翻译不会互相复用。分块窗口在 x64 Windows 上还没有：查表需要表基址和块号两个寄存器，现在拒绝（“a chunked guest window has no x86-64 variant on Windows yet”）。
 
 wine 9.0 下线性窗口（当时的 `ELFRUN_WINDOW=linear`，今天的 `--debug window=linear`）：smoke 279 项通过，失败的是已知的 5 项加上线性窗口固有的 `mmap-high-hint`、`mmap-high-noreplace`；dlopen、statwalk、isa、timers、xstate、fuse、unix、shm、spawn、cred、scope、两种 overlay 都通过；escape 除 `far_jmp_compat`（窗口里 32 位代码是 SIGILL）外都通过。fork、vfork+exec、execve、管道都能用（fork 仍是新宿主进程，窗口随子进程重建）。
 
@@ -813,7 +815,7 @@ Windows x64 worker（wine 下），普通模式对 TEB 槽线性窗口：
 
 - TEB 槽变体在访存密集的代码上贵：CPython +125–156%，qsort +90%，和 Linux 上的分块窗口同一量级（第 14 节，`cpu.py-calls` +190%）。原因相同：每次访问借一个寄存器，要存、取、再取 TEB 槽，三次额外的内存访问压在依赖链上。
 - 第 4.2 节的 `reg`（保留 r15）在 CPython 上是 +20–22%、`cpu.interp` +41%，`[base+disp]` 不多指令。即使考虑到测量条件不同（另一台机器、基址为 0），差距也远大于噪声。**所以 x64 Windows 上更便宜的是 `reg`，TEB 槽不是赢家。** 槽变体留下来作为能跑的实现（正确性、迁移、内存提供者都由它验证过），不是性能上的选择。
-- 下一步，按顺序：(1) 在 x64 上实现 `reg` 变体（r15 保留，改名表，`X86_WINDOW_REG`），与槽变体在 wine 下交错对比，再决定默认；(2) 槽变体的便宜改进：块内活跃性分析，借用的寄存器在后面被整体写掉时不存不取（第 14 节第 2 项），对槽和分块窗口都有用；(3) x64 Windows 的分块窗口（槽里放表基址，需要第二个借用寄存器）。
+- 下一步，按顺序：(1) ~~在 x64 上实现 `reg` 变体（r15 保留，改名表，`X86_WINDOW_REG`），与槽变体在 wine 下交错对比，再决定默认~~ 已做，`reg` 比槽变体便宜，成了默认（第 16.8 节）；(2) 槽变体的便宜改进：块内活跃性分析，借用的寄存器在后面被整体写掉时不存不取（第 14 节第 2 项），对槽和分块窗口都有用；(3) x64 Windows 的分块窗口（槽里放表基址，需要第二个借用寄存器）。
 - 第 12 节的建议不变：Windows 的进程创建先靠 20 的推测和 worker 池；窗口在 Windows x64 上的每条指令税目前高于第 0 节的估计。
 
 ### 16.6 快照跨模式、跨宿主
@@ -834,7 +836,7 @@ Linux 内部三种模式之间的矩阵在 `tests/linux/run.sh`（`shadow-snapsh
 
 ### 16.7 Windows x64：一个宿主进程里的多个 guest 进程（`--debug window=linear`）
 
-和 Linux 一样（第 15 节）：窗口模式下 fork 在本宿主进程里建子进程，vfork 子进程的 execve 在本宿主进程里的新 guest 进程中开始；流程是 core 的（`kernel_inprocess_fork`/`_exec`/`_end`），`worker/win32_x86_64.c` 只填 `KernelInprocessOps`。Windows 上这一步的意义比 Linux 大：宿主 fork 是从快照起一个新 worker（`spawn_child`），Windows 上 26–70 ms，wine 下约 100 ms。`--debug window-fork=host` 保留宿主 fork 作对比（fork 子进程从继承来的调试开关读同一个设置）；从快照恢复的进程也用宿主 fork。只有 TEB 槽线性窗口（第 16.3 节）；分块窗口在 x64 Windows 上本来就没有。
+和 Linux 一样（第 15 节）：窗口模式下 fork 在本宿主进程里建子进程，vfork 子进程的 execve 在本宿主进程里的新 guest 进程中开始；流程是 core 的（`kernel_inprocess_fork`/`_exec`/`_end`），`worker/win32_x86_64.c` 只填 `KernelInprocessOps`。Windows 上这一步的意义比 Linux 大：宿主 fork 是从快照起一个新 worker（`spawn_child`），Windows 上 26–70 ms，wine 下约 100 ms。`--debug window-fork=host` 保留宿主 fork 作对比（fork 子进程从继承来的调试开关读同一个设置）；从快照恢复的进程也用宿主 fork。只有线性窗口（TEB 槽或 reg 变体，第 16.3、16.8 节）；分块窗口在 x64 Windows 上本来就没有。
 
 改了什么：
 
@@ -861,3 +863,72 @@ Linux 内部三种模式之间的矩阵在 `tests/linux/run.sh`（`shadow-snapsh
 限制：wine 不是 Windows。wine 的宿主 fork（新进程、wineserver）和它的虚拟内存（按页的保护表，所以窗口大小影响这么大）都和真 Windows 不同；真 Windows 上宿主 fork 是 26–70 ms，窗口预留不按大小收费，进程内的数字应当更接近 4 GiB 一列或更好，但没有在 Windows 上量过。负载下变异较大（同一格子三轮之间差到 ±30%）。进程内 fork 仍比 Linux 上的同一路径（约 0.8 ms，第 15.8 节）慢得多：子进程从零翻译（没有共享 bank 的视图）、拷贝内存、wine 的每次虚拟内存调用都要进 wineserver。
 
 还没做的：子进程的共享翻译（给 Windows 宿主做第 15.8 节的视图）；signalfd 跟着进程走；引擎内部错误（`X86ShadowHost.fault`）仍结束整个宿主进程，和 Linux 一样；Windows ARM64 worker 的 `KernelInprocessOps`；在真 Windows 上跑一遍。
+
+### 16.8 Windows x64：保留 r15 的变体（`X86_WINDOW_REG`，默认）
+
+第 4.2 节的 `reg` 重新实现在 `arch/x86_64/window.c`（`x86_window_r15_plan`、`x86_window_emit_operand`）和 `shadow_emit.c`（`emit_r15`、`emit_reg_operand`）里，是又一个按宿主选的窗口变体，和槽变体一样由 `X86ShadowHost.window_slot` 给出线程块里窗口字的位置，`window_reg` 选它。Windows x64 worker 默认用它（`--debug window-variant=slot` 回到槽变体）；Linux worker 也能跑它和槽变体（`--debug window=linear --debug window-variant=reg|slot`，GS 是线程块，不需要 FSGSBASE），所以这段与宿主无关的代码在 Linux 上原生测过。
+
+**线程块的窗口字**（`shadow_abi.h`，`X86_WINDOW_WORD_*`）：基址、guest 的 r15、两个暂存字。Windows 上是 TEB 里相邻的 4 个 TLS 槽（`take_window_slots`；槽变体只用第一个），Linux 上是 `LinuxGuestThread.window_words`。翻译代码运行时 r15 是窗口基址，guest 的 r15 在它的字里：调度器进翻译代码时（`shadow_entry.S`，popfq 之前）把 `saved_r15` 写进字、r15 装基址，各个出口的 `x86_save_gprs` 再把字取回 `saved_r15`，所以引擎和 core 看到的线程状态里 r15 总是 guest 的；在翻译代码里被打断的线程（故障、单步、Windows 的 diverter）由 `load_host_registers` 从字里取（`X86ThreadState.window_words`，宿主在线程进翻译代码前设好，diverter 也能读别的线程的 TEB）。汇编按全局 `x86_window_reg_slot`（字在 GS 里的位置，0 为没有）判断，普通模式和 GS 变体多一次不跳的比较。
+
+**内存操作数**（`emit_reg_operand`）：
+
+- `[base+disp]` → `[r15+base*1+disp]`，`[index*s+disp32]`、`[disp32]` 和 guest 地址在 disp32 以内的 RIP 相对操作数 → 以 r15 为 base：都不多一条指令，只重新编码（原来没有 REX 的加一个，AH–BH 的字节指令加不了、走下面的暂存路；两字节 VEX 变三字节；超过 15 字节也走暂存路）。
+- `[base+index*s+disp]`：指令在别处不用 base（reg 字段、vvvv、index、隐式寄存器）时，`lea base,[r15+base]`，原指令照旧，再 `not r15; lea base,[base+r15+1]; not r15` 换回，不访存；否则、以及 VSIB、`67` 前缀、超出 disp32 的 RIP 相对，借一个寄存器暂存在窗口字里，`tmp = r15 + base`（或整个 guest 地址）作 base。
+- 串指令：`lea rdi,[rdi+r15]`、`lea rsi,[rsi+r15]`，之后同样用 `not r15` 换回。RSP 当值、`enter`、`leave`、`xlat`、`moffs` 沿用线性或分块的写法，`rdgsbase` 换成 `mov r, r15`；设 RSP 是一条 `lea rsp,[r15+r+disp]`。
+
+**指名 r15 的指令**（`x86_window_r15_plan`）。先要知道哪些字段指的是通用寄存器：`all_gpr_fields` 按 map、操作码和强制前缀列出 ModRM 的 reg、寄存器形式的 rm、VEX.vvvv 和操作码低三位哪些是 GPR（其余是向量、掩码、x87、段、控制寄存器），内存操作数的 base 和 index 总是 GPR（VSIB 的 index 除外）。然后三种做法，按代价从低到高：
+
+- **以字为操作数**（`MEMORY`）：r15 只在寄存器形式的 rm（或 reg，换成反方向的 ALU/mov 形式）里、而且指令有语义相同的内存形式时，换成 `gs:[字]`，不多指令：`mov rax, r15` → `mov rax, gs:[字]`，`add r15, 8` → `add qword gs:[字], 8`，`push r15`/`pop r15` → `push/pop qword gs:[字]`。32 位写入另加一条 `mov dword gs:[字+4], 0`（寄存器的 32 位结果会清高半）。BT 的寄存器形式（内存形式按位串寻址）、XCHG（内存形式隐含 LOCK）、CMPXCHG 不这样做。
+- **guest 的 r15 放进 r15 本身**（`DIRECT`）：不访问 guest 内存、不把 RSP 当值的指令（`lea r15,[rax+1]`、`imul r15, rax`、`bswap r15`），`mov r15, gs:[字]`、原指令、可能写 r15 时写回、`mov r15, gs:[基址]`；整个覆盖 r15 的不先取。
+- **换名**（`RENAMED`）：其余的把 r15 换成 r8–r11、r14 中指令没用的一个（高位与 r15 相同，前缀不变；不用 r12、r13，它们作 base 时的低三位另有含义），它的原值存进暂存字，guest 的 r15 取进来，换名后的指令照常走窗口模式，最后写回、取回。r15 只出现在地址里时（`mov rax,[r15+0x38]`）直接 `[r15+tmp+disp]`，或 `lea tmp,[地址]` 后 `[r15+tmp]`。
+
+**故障**：两种新的修复记录 `X86_RESTORE_HOLD`（寄存器在暂存字里）和 `X86_RESTORE_UNBASE`（减去窗口基址）；guest 的 r15 在指令做完之前一直是字里的值。外层改写（换名、间接跳转的目标寄存器）的暂存经 `X86Emit.held` 加进内层的每条记录（`X86_FIXUP_RESTORES` 从 4 加到 6）。`tests/linux/window_fault.c` 加了 9 行 r15 和暂存路径的故障（`mov rax,[r15]`、`mov r15,[rbx]`、`add r15,[rbx+rcx*8]`、`mov ah,[rbx]`、远 RIP 相对、`call [r15+8]`、`div r15` 等），Linux worker 的普通、GS、分块、槽、reg 五种模式都与宿主内核逐行一致；wine 下槽和 reg 除 `enter`、`leave` 外一致（这两行是两种变体共有的问题，记在 90-known-defects.md）。
+
+**测试**：`test_window` 的全部用例（加了 78 条 r15、字节寄存器、VEX、暂存路径的用例，共 203 条）、5000 条随机指令，以及另 5000 条偏向 r15 的随机指令（REX 的 R、X、B 多半置位，ModRM 和 SIB 的字段多半是 7）在 reg 模式下都与普通模式一致；`test_digest` 加了 GS、槽、reg 三种变体的摘要，普通模式、GS 和槽变体的摘要在改动前后不变。共享翻译的指纹带上模式（`window`）和 `window_slot`，变体之间不会互用翻译。Linux worker 上 reg 模式跑 `inprocess`（进程内 fork、exec、信号）、`spawn`、smoke（与 GS 变体相同的失败：线性窗口固有的 `mmap-high-*` 和窗口模式已有的 `fork-prot-none`、`fcntl-*`）都通过。wine 9.0 下 `ELFRUN_WINDOW=linear`（reg 默认）跑 `tools/wine_smoke.sh`：282 项通过，失败的 7 项是已知的 6 项加 `fork-prot-none`，另有 ptrace 超时和 scope 的 `signalfd-fork`、`signalfd-scm`（第 16.7 节已知）；`fork-prot-none`、ptrace 超时在槽变体下同样出现（同一个 smoke 程序、同一个 worker 逐一对照，失败一项不差），不是 reg 带来的。
+
+**测量**（交错，`taskset -c 2`，7 轮中位数，ms；Intel Xeon @ 2.10 GHz 4 核虚拟机，同时有别的任务在跑，负载 5 左右；wine 9.0）。程序同第 16.4 节（`membench` 重写过，规模不同，绝对值不能与第 16.4 节比；静态 musl；`tests/perf/calls.c`；宿主 python3.12 跑 `tests/perf/pyloop.py`）。
+
+Windows x64 worker（wine 下）：
+
+| 用例 | 普通 | 槽 | reg | 槽/普通 | reg/普通 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| qsort | 140.4 | 237.8 | 199.0 | +69% | +42% |
+| 链表追逐 | 562.6 | 544.4 | 519.2 | −3% | −8% |
+| 哈希表 | 14.2 | 28.5 | 14.8 | +100% | +4% |
+| memcpy | 39.7 | 58.4 | 48.0 | +47% | +21% |
+| 字节读写 | 50.5 | 149.1 | 75.1 | +195% | +48% |
+| cpu.fib | 31.9 | 36.8 | 28.5 | +15% | −11% |
+| cpu.dispatch | 267.3 | 284.5 | 280.4 | +6% | +5% |
+| cpu.interp | 221.3 | 284.5 | 257.4 | +29% | +16% |
+| cpu.unwind | 93.4 | 102.1 | 84.4 | +9% | −10% |
+| cpu.py-calls | 12.7 | 29.0 | 14.3 | +129% | +13% |
+| cpu.py-dicts | 114.3 | 248.3 | 180.4 | +117% | +58% |
+
+变异系数 0.03–0.42（槽变体的 memcpy、哈希表最大）；第 3 轮有几次 wine 起不来，那几格少一个样本。
+
+Linux x86-64 worker（原生，同一台机器、同一轮交错）：
+
+| 用例 | 原生 | 普通 | GS | 槽 | reg | GS/普通 | 槽/普通 | reg/普通 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| qsort | 110.7 | 134.2 | 187.8 | 223.5 | 179.3 | +40% | +67% | +34% |
+| 链表追逐 | 398.6 | 407.6 | 415.6 | 391.2 | 403.3 | +2% | −4% | −1% |
+| 哈希表 | 12.9 | 12.6 | 12.4 | 15.8 | 13.6 | −2% | +25% | +8% |
+| memcpy | 37.7 | 37.8 | 36.5 | 48.9 | 38.6 | −3% | +29% | +2% |
+| 字节读写 | 43.9 | 44.7 | 44.9 | 115.8 | 59.2 | +0% | +159% | +32% |
+| cpu.fib | 26.1 | 36.6 | 72.5 | 37.2 | 32.4 | +98% | +2% | −11% |
+| cpu.dispatch | 160.3 | 252.8 | 313.9 | 268.6 | 260.8 | +24% | +6% | +3% |
+| cpu.interp | 165.1 | 211.7 | 197.0 | 288.8 | 251.1 | −7% | +36% | +19% |
+| cpu.unwind | 63.5 | 90.4 | 180.7 | 92.8 | 99.3 | +100% | +3% | +10% |
+| cpu.py-calls | 7.1 | 11.6 | 13.7 | 24.4 | 13.5 | +18% | +110% | +16% |
+| cpu.py-dicts | 69.3 | 102.0 | 128.3 | 185.8 | 122.8 | +26% | +82% | +20% |
+
+变异系数 0.03–0.29。
+
+**结论**：
+
+- reg 在 wine 下每一项都比槽变体快：CPython 的两项从 +129%/+117% 降到 +13%/+58%，qsort 从 +69% 到 +42%，字节读写从 +195% 到 +48%。**Windows x64 的默认改成 reg。** 槽变体留着（`--debug window-variant=slot`），作对照，也给不想占 r15 的场合。
+- Linux 上原生的数字（不受 wine 影响）与此一致：reg 比槽变体便宜得多，而且和 Linux 自己的 GS 变体同一量级：访存密集的 qsort、CPython、cpu.interp 上 GS 与 reg 互有胜负（差别多在噪声以内），push/pop/call/ret 多的 fib、unwind 上 reg 明显好，因为 RSP 的访问不带段基址（第 16.4 节说过非零 GS 基址拉长加载链）；带下标的操作数（memcpy、字节读写里 `[base+index]` 和 `[r15+index]`）GS 不花代价，reg 要几条 ALU 指令或两次线程块访问。所以 Linux 的默认不变（GS），这一节不改 Linux。
+- wine 的局限：wine 不是 Windows，但这些用例几乎不进内核，差别主要在翻译出来的代码上；wine 下 TEB 和 Linux 的线程块一样是普通内存。wine 下普通模式本身的数字也和 Linux 不同（wine 的 TLS 和异常分发）。真 Windows 没有跑过。
+- 还贵的地方：r15 作 base 的访问（CPython 把 r15 当常驻指针，每次要存取一个暂存字和取一次 guest 的 r15，3 次线程块访问）、`[base+index]`（4 条 ALU 指令）。可以再做的：块内跟踪"已经是宿主地址"的寄存器，`[rbp+r14*8]` 这种循环里不必每次换算再换回；r15 写得少时在线程块里另存一份 r15 的宿主地址，r15 作 base 的访问省掉暂存。
+
+**x64 Windows 上的分块窗口**：查表要表基址和块号两个寄存器。reg 变体让表基址常驻 r15（`mov r, [r15+r*8]` 代替 Linux 的 `mov r, gs:[r*8]`，reverse 表在 `[r15 + r*8 - reverse_bytes]`，disp32 够用），借用寄存器的数目就和 Linux 的分块窗口一样：没有下标的操作数借一个，有下标的借两个；r15 的换名照旧。所以 reg 让分块窗口在 x64 Windows 上可行；还没有做，代价预计是 Linux 分块窗口（第 14 节）的量级再加 r15 换名的那部分。
