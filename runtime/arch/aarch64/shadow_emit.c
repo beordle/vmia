@@ -92,6 +92,7 @@ typedef struct {
     int immutable;
     int ahead_of_time; // AArch64TranslateRequest.ahead_of_time
     int window;        // AArch64TranslateRequest.window
+    unsigned window_shift;
     int overflow;
     int full; // the code did not fit in `cap` words (part of overflow)
     const GuestCpuModel *cpu;
@@ -898,23 +899,76 @@ static void emit_barrier(EmitCtx *c, uint32_t insn, uint64_t pc) {
 // address. A 32-bit read of WSP is the guest's as it is (the base has no low bits); a 32-bit write
 // of it, which compilers do not emit, traps (FN_TRAP_UNSUPPORTED), as do the instructions of
 // memory tags, SVE and SME, which access memory the translator does not rewrite.
+//
+// AARCH64_WINDOW_CHUNKED: x27 holds the delta table (arch/window.h), and an access adds the delta
+// of its address's chunk, which it reads from the table with the address's 32 bits from bit
+// window_shift up; the reverse table below it gives SP's guest address. The guest address is
+// computed in x26 only to find the chunk, and the access keeps its own offset:
+//
+//      ldr  x0, [x1]               ubfx x26, x1, #shift, #32
+//                                  ldr  x26, [x27, x26, lsl #3]
+//                                  ldr  x0, [x1, x26]
+//      ldr  x0, [x1, #8]           add  x26, x1, #8
+//      ldp  x0, x2, [x1, #16]      ubfx x26, x26, #shift, #32
+//                                  ldr  x26, [x27, x26, lsl #3]
+//                                  add  x26, x26, x1
+//                                  ldr  x0, [x26, #8]
+//      mov  x29, sp                mov  x26, sp
+//                                  lsr  x26, x26, #shift
+//                                  orr  x26, x26, #-2^(47 - shift)  // the reverse table's entry
+//                                  ldr  x26, [x27, x26, lsl #3]
+//                                  add  x26, sp, x26
+//                                  mov  x29, x26
+//
+// Setting SP from a value, an LDR literal and DC ZVA borrow a register as well (FN_SCRATCH3), the
+// LL/SC loop of an atomic one of its own. A 32-bit read of WSP is the guest's through x26 too.
+// Whatever looks an address up faults where no chunk holds it, as an access there would: so does
+// setting SP to one, or a store-exclusive at one, which would fail without an access otherwise.
+
+static int window_chunked(const EmitCtx *c) { return c->window == AARCH64_WINDOW_CHUNKED; }
 
 // The extend of a window access's register offset: UXTX (LSL) for the whole address, UXTW for the
 // low half.
 static uint32_t window_extend(const EmitCtx *c) { return c->window == AARCH64_WINDOW_LINEAR_4G ? 2u : 3u; }
 
-// add x26, x27, x<reg> (w<reg>, uxtw): the host address of guest address x<reg>. (The shifted
-// register form where it can, which some cores run faster than an extend.)
+// add x26, x27, x<reg> (w<reg>, uxtw): the host address of guest address x<reg>, in a linear
+// window. (The shifted register form where it can, which some cores run faster than an extend.)
 static uint32_t window_host_x26(const EmitCtx *c, unsigned reg) {
     if (c->window == AARCH64_WINDOW_LINEAR) return 0x8b000000u | reg << 16 | 27u << 5 | 26u;
     return 0x8b204000u | reg << 16 | 27u << 5 | 26u;
 }
 
-// The register offset form of a load or store of one register: [x27, x<index>] ([x27, w<index>,
-// uxtw]), of the size, kind and register `insn` has.
-static uint32_t window_reg_offset(const EmitCtx *c, uint32_t insn, unsigned index) {
-    return (insn & 0xc4c0001fu) | 0x38200800u | index << 16 | window_extend(c) << 13 | 27u << 5;
+// The register offset form of a load or store of one register, [x<rn>, x<index>] (`extend` 3) or
+// [x<rn>, w<index>, uxtw] (2), of the size, kind and register `insn` has.
+static uint32_t reg_offset_form(uint32_t insn, unsigned rn, unsigned index, unsigned extend) {
+    return (insn & 0xc4c0001fu) | 0x38200800u | index << 16 | extend << 13 | rn << 5;
 }
+
+// The same through a linear window: [x27, x<index>] ([x27, w<index>, uxtw]).
+static uint32_t window_reg_offset(const EmitCtx *c, uint32_t insn, unsigned index) {
+    return reg_offset_form(insn, 27, index, window_extend(c));
+}
+
+// x<dst> = the delta of the chunk of guest address x<reg>, from the table at x27 (chunked).
+static void emit_chunk_delta(EmitCtx *c, unsigned dst, unsigned reg) {
+    emit(c, ubfx64(dst, reg, c->window_shift, 32));
+    emit(c, 0xf8607800u | dst << 16 | 27u << 5 | dst); // ldr x<dst>, [x27, x<dst>, lsl #3]
+}
+
+// x26 = the guest address of SP, a host address, from the reverse table right below the delta
+// table at x27 (chunked).
+static void emit_chunk_guest_sp(EmitCtx *c) {
+    unsigned entries = GUEST_WINDOW_HOST_BITS - c->window_shift; // log2 of the reverse table's
+    emit(c, 0x910003fau);                                         // mov x26, sp
+    emit(c, ubfx64(26, 26, c->window_shift, 64 - c->window_shift)); // lsr x26, x26, #shift
+    // orr x26, x26, #-2^entries: the entry's index from the delta table, below it
+    emit(c, 0xb2000000u | logical_imm64(entries, 64 - entries) | 26u << 5 | 26u);
+    emit(c, 0xf8607800u | 26u << 16 | 27u << 5 | 26u);            // ldr x26, [x27, x26, lsl #3]
+    emit(c, 0x8b206000u | 26u << 16 | 31u << 5 | 26u);            // add x26, sp, x26
+}
+
+// x26 = x<reg> + x<from> (shifted register: x26 is never SP).
+static uint32_t add_x26(unsigned reg, unsigned from) { return 0x8b000000u | from << 16 | reg << 5 | 26u; }
 
 // x<rd> = x<rn> + value, |value| < 2^24, flag-free; nothing for rd == rn and 0. Neither is SP.
 static void emit_add_imm(EmitCtx *c, unsigned rd, unsigned rn, int64_t value) {
@@ -927,20 +981,16 @@ static void emit_add_imm(EmitCtx *c, unsigned rd, unsigned rn, int64_t value) {
     if (magnitude & 0xfff || rn != rd) emit(c, op | (uint32_t)(magnitude & 0xfff) << 10 | rn << 5 | rd);
 }
 
-// A load or store of one register at guest address x<base> + disp.
-static void emit_window_single(EmitCtx *c, uint32_t insn, unsigned base, int64_t disp) {
-    if (!disp) {
-        emit(c, window_reg_offset(c, insn, base));
-        return;
-    }
-    emit_add_imm(c, 26, base, disp);
-    emit(c, window_reg_offset(c, insn, 26));
-}
-
 // x26 = the host address of an access at guest address x<base> + disp. Returns how much of disp
-// the access itself still has to add: all of it in a 64-bit window, whose sum is the same either
-// way; none in a 4 GiB one, which truncates the whole address.
+// the access itself still has to add: all of it in a 64-bit or a chunked window, whose sum is the
+// same either way; none in a 4 GiB one, which truncates the whole address.
 static int64_t emit_window_base(EmitCtx *c, unsigned base, int64_t disp) {
+    if (window_chunked(c)) {
+        if (disp) emit_add_imm(c, 26, base, disp);
+        emit_chunk_delta(c, 26, disp ? 26 : base);
+        emit(c, add_x26(26, base));
+        return disp;
+    }
     if (c->window == AARCH64_WINDOW_LINEAR || !disp) {
         emit(c, window_host_x26(c, base));
         return disp;
@@ -948,6 +998,27 @@ static int64_t emit_window_base(EmitCtx *c, unsigned base, int64_t disp) {
     emit_add_imm(c, 26, base, disp);
     emit(c, window_host_x26(c, 26));
     return 0;
+}
+
+// A load or store of one register, `insn` its form with an unsigned or unscaled offset (or one
+// whose writeback x26 takes), at guest address x<base> + disp, disp its offset.
+static void emit_window_single(EmitCtx *c, uint32_t insn, unsigned base, int64_t disp) {
+    if (!disp) {
+        if (window_chunked(c)) {
+            emit_chunk_delta(c, 26, base);
+            emit(c, reg_offset_form(insn, base, 26, 3));
+        } else {
+            emit(c, window_reg_offset(c, insn, base));
+        }
+        return;
+    }
+    if (window_chunked(c)) {
+        emit_window_base(c, base, disp);
+        emit(c, (insn & ~(31u << 5)) | 26u << 5);
+        return;
+    }
+    emit_add_imm(c, 26, base, disp);
+    emit(c, window_reg_offset(c, insn, 26));
 }
 
 // The bytes an LD1..LD4, ST1..ST4 or LDnR (multiple or single structures) transfers, which its
@@ -1008,7 +1079,10 @@ static void emit_window_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan, Wind
         int64_t imm = sign_ext((rw >> 12) & 0x1ffu, 9);
         unsigned mode = (rw >> 10) & 3u;
         if (mode == 1) { // post-index
-            emit(c, window_reg_offset(c, rw, base));
+            emit_window_single(c, rw, base, 0);
+            emit_add_imm(c, base, base, imm);
+        } else if (mode == 3 && imm && window_chunked(c)) { // pre-index: LDUR, then the writeback
+            emit_window_single(c, rw & ~(3u << 10), base, imm);
             emit_add_imm(c, base, base, imm);
         } else if (mode == 3 && imm) { // pre-index
             emit_add_imm(c, 26, base, imm);
@@ -1023,7 +1097,13 @@ static void emit_window_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan, Wind
         unsigned shift = (rw >> 12) & 1u ? scale : 0;
         // add x26, x<base>, <Rm>, <extend> #shift: the load's own extend, an ADD's as well
         emit(c, 0x8b200000u | (rw & 0x001fe000u) | shift << 10 | base << 5 | 26u);
-        emit(c, window_reg_offset(c, rw, 26));
+        if (window_chunked(c)) { // x26 = x<base> + the delta, and the access adds <Rm> itself
+            emit_chunk_delta(c, 26, 26);
+            emit(c, add_x26(26, base));
+            emit(c, at_x26);
+        } else {
+            emit(c, window_reg_offset(c, rw, 26));
+        }
         break;
     }
     case WINDOW_PAIR: {
@@ -1043,7 +1123,7 @@ static void emit_window_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan, Wind
         break;
     }
     case WINDOW_STRUCT: {
-        emit(c, window_host_x26(c, base));
+        emit_window_base(c, base, 0);
         emit(c, at_x26 & ~(1u << 23 | 31u << 16)); // the form without an offset
         if (rw & 1u << 23) {
             unsigned rm = (rw >> 16) & 31u;
@@ -1053,7 +1133,7 @@ static void emit_window_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan, Wind
         break;
     }
     case WINDOW_PLAIN:
-        emit(c, window_host_x26(c, base));
+        emit_window_base(c, base, 0);
         emit(c, at_x26);
         break;
     }
@@ -1067,16 +1147,34 @@ static int emit_window_sp(EmitCtx *c, uint32_t insn, const RegPlan *plan, int lo
     int reads = !logical && rn == 31;
     int sets = rd == 31 && (logical ? (insn >> 29 & 3u) != 3 : !flags);
     if (reads == sets) return 0; // neither, or arithmetic on SP itself, which holds the host's
-    if (!(insn >> 31)) {         // 32 bits: WSP's value is the guest's
-        if (!sets) return 0;
-        emit_trap_insn(c, pc, FN_TRAP_UNSUPPORTED);
-        return 1;
+    if (!(insn >> 31)) {         // 32 bits: WSP's value is the guest's (a linear window's)
+        if (sets) {
+            emit_trap_insn(c, pc, FN_TRAP_UNSUPPORTED);
+            return 1;
+        }
+        if (!window_chunked(c)) return 0;
     }
     VregWrap wrap;
     int n = prepare_vreg_wrap(plan, &wrap);
     uint32_t rw = n > 0 ? rewrite_vregs(insn, plan, &wrap) : insn;
+    if (window_chunked(c) && sets) {
+        // The value in a register borrowed for it, x26 its chunk's delta, then SP at once.
+        unsigned value = 9;
+        while (wrap.used_mask >> value & 1) ++value;
+        emit(c, str_x28(value, FN_SCRATCH3));
+        if (n > 0) emit_vreg_prologue(c, &wrap);
+        emit(c, (rw & ~31u) | value);
+        if (n > 0) emit_vreg_epilogue(c, &wrap);
+        emit_chunk_delta(c, 26, value);
+        emit(c, 0x8b206000u | 26u << 16 | value << 5 | 31u); // add sp, x<value>, x26
+        emit(c, ldr_x28(value, FN_SCRATCH3));
+        return 1;
+    }
     if (n > 0) emit_vreg_prologue(c, &wrap);
-    if (sets) {
+    if (window_chunked(c)) {
+        emit_chunk_guest_sp(c);
+        emit(c, (rw & ~(31u << 5)) | 26u << 5);
+    } else if (sets) {
         emit(c, (rw & ~31u) | 26u);
         emit(c, 0x8b3b635fu); // add sp, x26, x27
     } else if (!flags) {
@@ -1184,7 +1282,12 @@ static void emit_lse(EmitCtx *c, uint32_t insn) {
         emit(c, 0xb5000040u | status); // cbnz status, 1f
         emit(c, 0x8b1b035au);          // add x26, x26, x27
     }
-    if (c->window && rn != 31) emit(c, window_host_x26(c, 26));
+    if (window_chunked(c) && rn != 31) {
+        emit_chunk_delta(c, status, 26);
+        emit(c, add_x26(26, status));
+    } else if (c->window && rn != 31) {
+        emit(c, window_host_x26(c, 26));
+    }
 
     uint32_t sf = wide ? 0x80000000u : 0;
     size_t loop = c->len;
@@ -1504,7 +1607,14 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
                     emit(c, 0x8b1b035au);
                     emit(c, ldr_x28(9, FN_SCRATCH3));
                 }
-                if (c->window) emit(c, window_host_x26(c, 26));
+                if (window_chunked(c)) {
+                    emit(c, str_x28(9, FN_SCRATCH3));
+                    emit_chunk_delta(c, 9, 26);
+                    emit(c, add_x26(26, 9));
+                    emit(c, ldr_x28(9, FN_SCRATCH3));
+                } else if (c->window) {
+                    emit(c, window_host_x26(c, 26));
+                }
                 emit(c, 0xd50b743au); // dc zva, x26
                 return;
             }
@@ -1595,9 +1705,18 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             };
             uint32_t ldr_op = lit_ldr[vec][opc];
             if (!ldr_op) { emit(c, insn); return; }
-            if (c->window) { // through x27, from the literal's guest address
+            if (window_chunked(c)) { // x26 = its host address, with x9 borrowed for the guest's
+                emit(c, str_x28(9, FN_SCRATCH3));
+                emit_mov_imm64(c, 9, gaddr);
+                emit_chunk_delta(c, 26, 9);
+                emit(c, add_x26(26, 9));
+                emit(c, ldr_x28(9, FN_SCRATCH3));
+                ldr_op |= 26u << 5;
+            } else if (c->window) { // through x27, from the literal's guest address
                 emit_mov_imm64(c, 26, gaddr);
                 ldr_op = window_reg_offset(c, ldr_op, 26);
+            }
+            if (c->window) {
                 int slot = vec ? -1 : vreg_slot(rd);
                 if (slot >= 0) {
                     emit(c, ldr_op | 26u);
@@ -1841,8 +1960,9 @@ static AArch64OffsetMap save_word_offsets(const uint32_t words[FN_CODE_WORDS]) {
 }
 
 int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateResult *out) {
-    if (req->window < AARCH64_WINDOW_NONE || req->window > AARCH64_WINDOW_LINEAR_4G ||
-        (req->window && req->redirect_low_window))
+    if (req->window < AARCH64_WINDOW_NONE || req->window > AARCH64_WINDOW_CHUNKED ||
+        (req->window && req->redirect_low_window) ||
+        (req->window == AARCH64_WINDOW_CHUNKED && (req->window_shift < 12 || req->window_shift > 32)))
         return -1;
     size_t cap = FN_MAX_TRANSLATION_WORDS;
     if (req->max_code_bytes && req->max_code_bytes / 4 < cap) cap = req->max_code_bytes / 4;
@@ -1869,8 +1989,8 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
         .guest_page = req->guest_page, .bank_base = req->bank_base,
         .shadow_base = req->shadow_base, .fixed_bias = req->fixed_bias,
         .redirect_low_window = req->redirect_low_window, .immutable = req->immutable,
-        .ahead_of_time = req->ahead_of_time, .window = req->window, .overflow = 0, .cpu = req->cpu,
-        .isa = req->isa,
+        .ahead_of_time = req->ahead_of_time, .window = req->window, .window_shift = req->window_shift,
+        .overflow = 0, .cpu = req->cpu, .isa = req->isa,
     };
 
     for (size_t w = 0; w < FN_CODE_WORDS; ++w) {

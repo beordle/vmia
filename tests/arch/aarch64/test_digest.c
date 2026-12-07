@@ -103,6 +103,7 @@ static Kind kinds[] = {
     {"ahead-of-time", 1, 0, 1, 0, 0x87039e6204254cb3u, AARCH64_WINDOW_NONE},
     {"window", 1, 0, 0, 0, 0xab75496df86fe2e0u, AARCH64_WINDOW_LINEAR},
     {"window-4g", 0, 0, 0, 1, 0xdf896c1d312471a0u, AARCH64_WINDOW_LINEAR_4G},
+    {"window-chunked", 1, 0, 0, 1, 0x59a187cf0298d5fau, AARCH64_WINDOW_CHUNKED},
 };
 
 static uint32_t source[FN_CODE_WORDS];
@@ -128,6 +129,7 @@ int main(void) {
                 .isa = kind->lse ? &without_lse : NULL,
                 .ahead_of_time = kind->ahead_of_time,
                 .window = kind->window,
+                .window_shift = 24,
             };
             AArch64TranslateResult result;
             memset(&result, 0, sizeof(result));

@@ -192,6 +192,7 @@ enum {
     AARCH64_WINDOW_LINEAR = 1,    // host address = x27 + the guest's 64-bit address: a window of any size
     AARCH64_WINDOW_LINEAR_4G = 2, // x27 + its low 32 bits ([x27, wN, uxtw]): a window of 4 GiB holds
                                   // every access the guest can make
+    AARCH64_WINDOW_CHUNKED = 3,   // the address + the delta of its chunk, from the table at x27
 };
 
 typedef struct {
@@ -217,11 +218,13 @@ typedef struct {
     // translated: the code of a page without it is the same, word for word.
     int ahead_of_time;
     // Code of a guest window (arch/window.h; shadow_emit.c, "Guest windows"), an AARCH64_WINDOW_*
-    // (0: none): x27 holds the window's base (FN_FIXED_BIAS, 4 GiB aligned), every access of guest
-    // memory adds it, and SP is the host address of the guest's stack pointer. Not with
-    // redirect_low_window. Decided as the page is translated: the code of a page without it is the
-    // same, word for word.
+    // (0: none): x27 holds the window's base (FN_FIXED_BIAS, 4 GiB aligned), or a chunked window's
+    // delta table (GuestWindow.delta), every access of guest memory adds what it gives, and SP is
+    // the host address of the guest's stack pointer. A chunked window's chunks are 2^window_shift
+    // bytes, 12 <= window_shift <= 32. Not with redirect_low_window. Decided as the page is
+    // translated: the code of a page without it is the same, word for word.
     int window;
+    unsigned window_shift;
 } AArch64TranslateRequest;
 
 // A direct branch out of a page translated ahead of time: the B at branch_offset bytes from the

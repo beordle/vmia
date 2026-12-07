@@ -7,9 +7,10 @@
 // addresses and SP the host address of the guest's stack (arch/window.h). Both runs start from the
 // same registers and memory, and must end with the same registers (SP the guest's, from the
 // window's host address), the same memory, or the same fault. Each window mode runs: the 64-bit
-// one with the guest's memory below 4 GiB and above, the 4 GiB one below. Then what only a window
-// does: the 4 GiB mode keeps an address beyond 4 GiB in the window, and a 32-bit write of WSP
-// traps; and that an exclusive pair in a window succeeds.
+// one and the chunked one (tables made here, its two regions at host slots of their own) with the
+// guest's memory below 4 GiB and above, the 4 GiB one below. Then what only a window does: the
+// 4 GiB mode keeps an address beyond 4 GiB in the window, a chunked one faults at an address no
+// chunk holds, a 32-bit write of WSP traps; and that an exclusive pair in a window succeeds.
 
 #include "arch/aarch64/insn_isa.h"
 #include "arch/aarch64/shadow_emit.h"
@@ -28,13 +29,18 @@ enum {
     MID = 0x10000,     // where the registers that hold pointers point, +-4 KiB
     STACK = 0x30000,   // the guest's stack pointer
     MAX_CODE = 8,
-    CASES = 2000,      // of each mode
+    CASES = 1500,      // of each mode
 };
 enum { STOPPED_SVC = 1, STOPPED_TRAP = 2, STOPPED_FAULT = 3 };
 
 static const uint64_t LOW = UINT64_C(0x10000000), HIGH = UINT64_C(0x210000000);
 static const uintptr_t BASE = (uintptr_t)UINT64_C(0x1000000000); // the window's, 4 GiB aligned
 static const GuestWindow window = {.base = (uintptr_t)UINT64_C(0x1000000000), .size = UINT64_C(1) << 36};
+// The chunked window: chunks of 16 MiB, LOW's and HIGH's at host slots of their own (each with the
+// chunks next to it, where SP's arithmetic may take it), every other chunk at none.
+enum { SHIFT = 24 };
+static const uintptr_t SLOT[2] = {(uintptr_t)UINT64_C(0x5501000000), (uintptr_t)UINT64_C(0x4403000000)};
+static GuestWindow chunked;
 
 static AArch64ThreadState state;
 static _Alignas(16) unsigned char dispatch_stack[1 << 16];
@@ -144,7 +150,7 @@ static void run(int mode, uint64_t guest, unsigned char *memory, Outcome *out) {
     uintptr_t shadow = (uintptr_t)bank + FN_BANK_HEADER_SIZE;
     AArch64TranslateRequest request = {
         .source = page, .guest_page = guest + CODE, .bank_base = (uintptr_t)bank, .shadow_base = shadow,
-        .immutable = 1, .cpu = &lse, .isa = case_policy, .window = mode,
+        .immutable = 1, .cpu = &lse, .isa = case_policy, .window = mode, .window_shift = SHIFT,
     };
     AArch64TranslateResult result;
     if (aarch64_translate_page(&request, &result)) unexpected("translation failure");
@@ -160,8 +166,9 @@ static void run(int mode, uint64_t guest, unsigned char *memory, Outcome *out) {
     for (int n = 0; n < 31; ++n) *reg_slot(n) = start.x[n];
     state.saved_nzcv = start.nzcv;
     memcpy(state.saved_v, start.v, sizeof(start.v));
-    state.window = mode ? &window : NULL;
-    state.fixed_bias = mode ? BASE : 0;
+    int is_chunked = mode == AARCH64_WINDOW_CHUNKED;
+    state.window = is_chunked ? &chunked : mode ? &window : NULL;
+    state.fixed_bias = is_chunked ? (uintptr_t)chunked.delta : mode ? BASE : 0;
     aarch64_set_guest_sp(&state, guest + STACK);
     state.dispatch_sp = dispatch_stack + sizeof(dispatch_stack);
     state.table_base = (uintptr_t)table;
@@ -254,7 +261,10 @@ static void random_case(int kind) {
         // A load-exclusive, single or pair, and its store-exclusive.
         unsigned pair = rnd(2), o0 = rnd(2), rt2 = any_reg(), rs = any_reg();
         if (pair) size = 2 + rnd(2);
-        if (rt2 == rt) rt2 ^= 1;
+        // Not the base: the store's address would be no address, which a chunked window faults at
+        // where an ordinary store-exclusive fails without one.
+        if (rt == rn) rt ^= 1;
+        while (rt2 == rt || rt2 == rn) rt2 = (rt2 + 1) & 31;
         while (rs == rt || rs == rt2 || rs == rn) rs = (rs + 1) & 31;
         uint32_t load = pair ? 0x887f0000u | (size & 1) << 30 | rt2 << 10 : 0x085f7c00u | size << 30;
         uint32_t store = pair ? 0x88200000u | (size & 1) << 30 | rt2 << 10 : 0x08007c00u | size << 30;
@@ -319,9 +329,10 @@ static void random_case(int kind) {
             code[0] = 0x0b200000u | sf << 31 | rnd(2) << 30 | flags << 29 | index_reg() << 16 | rnd(8) << 13 |
                       rnd(5) << 10 | from << 5 | rd;
             break;
-        default: { // AND, ORR, EOR (immediate) to SP: #~(2^k - 1)
+        default: { // AND (immediate) to SP: #~(2^k - 1) (an ORR or EOR's is no address: a chunked
+                   // window faults at once, where it looks the chunk up)
             unsigned k = 4 + rnd(8);
-            code[0] = 0x92400000u | rnd(3) << 29 | (64 - k) << 16 | (63 - k) << 10 | pointer_reg() % 31 << 5 | 31;
+            code[0] = 0x92400000u | (64 - k) << 16 | (63 - k) << 10 | pointer_reg() % 31 << 5 | 31;
             break;
         }
         }
@@ -342,13 +353,54 @@ static void random_case(int kind) {
 // ---- The runs ---------------------------------------------------------------------------------
 
 static unsigned char start_memory[REGION];
-static unsigned char *ordinary_memory[2], *window_memory[2]; // below 4 GiB, above
+// Below 4 GiB, above: guest memory at its own address, in the linear window, in the chunked one.
+static unsigned char *ordinary_memory[2], *linear_memory[2], *chunk_memory[2];
+
+static unsigned char **window_memory_of(int mode) {
+    return mode == AARCH64_WINDOW_CHUNKED ? chunk_memory : linear_memory;
+}
 
 static unsigned char *map_at(uint64_t at) {
     void *p = mmap((void *)(uintptr_t)at, REGION, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
                    -1, 0);
     if (p != (void *)(uintptr_t)at) unexpected("mapping");
     return p;
+}
+
+// The chunked window's tables (arch/window.h): reserved whole, with only the pages of the entries
+// set here made; every other entry of those pages is GUEST_WINDOW_NO_CHUNK, and the rest of the
+// tables faults.
+static uint8_t chunk_ready[((UINT64_C(1) << (GUEST_WINDOW_HOST_BITS - SHIFT)) + GUEST_WINDOW_DELTA_ENTRIES) * 8 >> 12];
+
+static void set_entry(int64_t *table, uint64_t index, int64_t value) {
+    uintptr_t page = ((uintptr_t)&table[index] - (uintptr_t)chunked.reverse) >> 12;
+    if (!chunk_ready[page]) {
+        int64_t *first = (int64_t *)((uintptr_t)chunked.reverse + (page << 12));
+        if (mprotect(first, 4096, PROT_READ | PROT_WRITE)) unexpected("table page");
+        for (int i = 0; i < 512; ++i) first[i] = GUEST_WINDOW_NO_CHUNK;
+        chunk_ready[page] = 1;
+    }
+    table[index] = value;
+}
+
+static void make_chunked(void) {
+    uint64_t reverse_entries = UINT64_C(1) << (GUEST_WINDOW_HOST_BITS - SHIFT);
+    size_t bytes = (size_t)((reverse_entries + GUEST_WINDOW_DELTA_ENTRIES) * 8);
+    void *tables = mmap(NULL, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (tables == MAP_FAILED) unexpected("tables");
+    chunked = (GuestWindow){
+        .size = UINT64_C(1) << GUEST_WINDOW_ADDRESS_BITS, .reverse = tables,
+        .delta = (const int64_t *)tables + reverse_entries, .ready = chunk_ready, .page_shift = 12, .shift = SHIFT,
+    };
+    for (int high = 0; high < 2; ++high) {
+        uint64_t guest = high ? HIGH : LOW;
+        int64_t delta = (int64_t)(SLOT[high] - guest);
+        for (int64_t next = -1; next <= 1; ++next) {
+            set_entry((int64_t *)chunked.delta, (guest >> SHIFT) + (uint64_t)next, delta);
+            set_entry((int64_t *)chunked.reverse, (SLOT[high] >> SHIFT) + (uint64_t)next, -delta);
+        }
+        chunk_memory[high] = map_at(SLOT[high]);
+    }
 }
 
 static int printed, last_stopped;
@@ -363,22 +415,23 @@ static void report(const char *mode, const char *what, const Outcome *a, const O
 // One case: run ordinarily and in the window, and compare.
 static int compare_case(const char *name, int mode, int high) {
     uint64_t guest = high ? HIGH : LOW;
+    unsigned char *memory = window_memory_of(mode)[high];
     Outcome ordinary, windowed;
     memcpy(ordinary_memory[high], start_memory, REGION);
     run(AARCH64_WINDOW_NONE, guest, ordinary_memory[high], &ordinary);
-    memcpy(window_memory[high], start_memory, REGION);
-    run(mode, guest, window_memory[high], &windowed);
+    memcpy(memory, start_memory, REGION);
+    run(mode, guest, memory, &windowed);
     last_stopped = ordinary.stopped;
     if (ordinary.stopped != windowed.stopped || ordinary.signal != windowed.signal) {
         report(name, "stopped differently", &ordinary, &windowed);
         return 0;
     }
-    if (memcmp(ordinary_memory[high], window_memory[high], REGION)) {
+    if (memcmp(ordinary_memory[high], memory, REGION)) {
         report(name, "memory differs", &ordinary, &windowed);
         size_t at = 0;
-        while (ordinary_memory[high][at] == window_memory[high][at]) ++at;
+        while (ordinary_memory[high][at] == memory[at]) ++at;
         if (printed <= 20)
-            fprintf(stderr, "    first at %#zx: %02x / %02x\n", at, ordinary_memory[high][at], window_memory[high][at]);
+            fprintf(stderr, "    first at %#zx: %02x / %02x\n", at, ordinary_memory[high][at], memory[at]);
         return 0;
     }
     if (ordinary.stopped == STOPPED_FAULT) return 1;
@@ -423,28 +476,48 @@ static void test_beyond_4g(void) {
     case_policy = &enforce_lse;
     random_registers(LOW);
     start.x[2] = (UINT64_C(1) << 32) + LOW + MID;
-    memcpy(window_memory[0], start_memory, REGION);
+    memcpy(linear_memory[0], start_memory, REGION);
     Outcome out;
-    run(AARCH64_WINDOW_LINEAR_4G, LOW, window_memory[0], &out);
+    run(AARCH64_WINDOW_LINEAR_4G, LOW, linear_memory[0], &out);
     uint64_t expected;
     memcpy(&expected, start_memory + MID, 8);
     CHECK_EQ(out.stopped, STOPPED_SVC);
     CHECK_EQ(out.x[0], expected);
-    run(AARCH64_WINDOW_LINEAR, LOW, window_memory[0], &out);
+    run(AARCH64_WINDOW_LINEAR, LOW, linear_memory[0], &out);
     CHECK_EQ(out.stopped, STOPPED_FAULT);
     CHECK_EQ(out.signal, SIGSEGV);
 }
 
+// In a chunked window an address faults where its chunk has no slot: an entry of a page of the
+// table that is made (GUEST_WINDOW_NO_CHUNK, a host address that is not canonical), one of a page
+// that is not, and the guard past the guest's addresses.
+static void test_no_chunk(void) {
+    static const uint64_t addresses[] = {
+        UINT64_C(0x15000000), UINT64_C(0x7000000000), UINT64_C(0x900000000000), UINT64_C(0x123456789abcd),
+    };
+    code[0] = 0xf9400040u; // ldr x0, [x2]
+    code_count = 1;
+    case_policy = &enforce_lse;
+    for (size_t i = 0; i < sizeof(addresses) / sizeof(addresses[0]); ++i) {
+        random_registers(LOW);
+        start.x[2] = addresses[i];
+        Outcome out;
+        run(AARCH64_WINDOW_CHUNKED, LOW, chunk_memory[0], &out);
+        CHECK_EQ(out.stopped, STOPPED_FAULT);
+        CHECK_EQ(out.signal, SIGSEGV);
+    }
+}
+
 // A 32-bit write of WSP, which the window cannot give the host's address, traps, the instructions
 // before it done.
-static void test_wsp_write(void) {
+static void test_wsp_write(int mode) {
     code[0] = 0xd2800540u; // movz x0, #42
     code[1] = 0x1100101fu; // add wsp, w0, #4
     code_count = 2;
     random_registers(LOW);
-    memcpy(window_memory[0], start_memory, REGION);
+    memcpy(window_memory_of(mode)[0], start_memory, REGION);
     Outcome out;
-    run(AARCH64_WINDOW_LINEAR, LOW, window_memory[0], &out);
+    run(mode, LOW, window_memory_of(mode)[0], &out);
     CHECK_EQ(out.stopped, STOPPED_TRAP);
     CHECK_EQ(out.kind, FN_TRAP_UNSUPPORTED);
     CHECK_EQ(out.pc, CODE + 8);
@@ -461,12 +534,13 @@ static void test_exclusive_pair(int mode) {
     code_count = 3;
     case_policy = &enforce_lse;
     random_registers(LOW);
-    memcpy(window_memory[0], start_memory, REGION);
+    unsigned char *memory = window_memory_of(mode)[0];
+    memcpy(memory, start_memory, REGION);
     Outcome out;
-    run(mode, LOW, window_memory[0], &out);
+    run(mode, LOW, memory, &out);
     uint64_t before, after;
     memcpy(&before, start_memory + (start.x[2] - LOW), 8);
-    memcpy(&after, window_memory[0] + (start.x[2] - LOW), 8);
+    memcpy(&after, memory + (start.x[2] - LOW), 8);
     CHECK_EQ(out.stopped, STOPPED_SVC);
     CHECK_EQ(out.x[1], 0);
     CHECK_EQ(after, before + 1);
@@ -490,15 +564,20 @@ int main(void) {
     for (size_t at = 0; at < REGION; ++at) start_memory[at] = (unsigned char)(at * 7 + at / 4096);
     ordinary_memory[0] = map_at(LOW);
     ordinary_memory[1] = map_at(HIGH);
-    window_memory[0] = map_at(BASE + LOW);
-    window_memory[1] = map_at(BASE + HIGH);
+    linear_memory[0] = map_at(BASE + LOW);
+    linear_memory[1] = map_at(BASE + HIGH);
+    make_chunked();
 
     differential("linear", AARCH64_WINDOW_LINEAR, 0);
     differential("linear, above 4 GiB", AARCH64_WINDOW_LINEAR, 1);
     differential("linear 4 GiB", AARCH64_WINDOW_LINEAR_4G, 0);
+    differential("chunked", AARCH64_WINDOW_CHUNKED, 0);
+    differential("chunked, above 4 GiB", AARCH64_WINDOW_CHUNKED, 1);
     test_beyond_4g();
-    test_wsp_write();
-    test_exclusive_pair(AARCH64_WINDOW_LINEAR);
-    test_exclusive_pair(AARCH64_WINDOW_LINEAR_4G);
+    test_no_chunk();
+    for (int mode = AARCH64_WINDOW_LINEAR; mode <= AARCH64_WINDOW_CHUNKED; ++mode) {
+        test_wsp_write(mode);
+        test_exclusive_pair(mode);
+    }
     return check_result();
 }

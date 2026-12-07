@@ -20,7 +20,7 @@ void aarch64_shadow_learn_trampoline(void) { abort(); }
 void aarch64_shadow_syscall_trampoline(void) { abort(); }
 void aarch64_shadow_trap_trampoline(void) { abort(); }
 
-enum { NOP = 0xd503201fu, MAX_WORDS = 8, TRAP = 0 };
+enum { NOP = 0xd503201fu, MAX_WORDS = 8, TRAP = 0 }; // a chunked window's chunks: 2^24 bytes
 
 typedef struct {
     const char *text;
@@ -71,6 +71,21 @@ static const Case cases[] = {
     // Memory tags and SVE.
     {"stgp x0, x1, [x2]", AARCH64_WINDOW_LINEAR, 0x69000440u, {TRAP}},
     {"ld1d {z0.d}, p0/z, [x0]", AARCH64_WINDOW_LINEAR, 0xa5e0a000u, {TRAP}},
+    // A chunked window (chunks of 2^24 bytes): the delta of the address's chunk from the table at x27.
+    {"ldr x0, [x1] (chunked)", AARCH64_WINDOW_CHUNKED, 0xf9400020u, {0xd358dc3au, 0xf87a7b7au, 0xf87a6820u}},
+    {"ldr x0, [x1, #8] (chunked)", AARCH64_WINDOW_CHUNKED, 0xf9400420u,
+     {0x9100203au, 0xd358df5au, 0xf87a7b7au, 0x8b01035au, 0xf9400740u}},
+    {"ldr x0, [x2, #-8]! (chunked)", AARCH64_WINDOW_CHUNKED, 0xf85f8c40u,
+     {0xd100205au, 0xd358df5au, 0xf87a7b7au, 0x8b02035au, 0xf85f8340u, 0xd1002042u}},
+    {"ldr x0, [x2, w3, sxtw #3] (chunked)", AARCH64_WINDOW_CHUNKED, 0xf863d840u,
+     {0x8b23cc5au, 0xd358df5au, 0xf87a7b7au, 0x8b02035au, 0xf863db40u}},
+    {"ldp x2, x3, [x0, #16] (chunked)", AARCH64_WINDOW_CHUNKED, 0xa9410c02u,
+     {0x9100401au, 0xd358df5au, 0xf87a7b7au, 0x8b00035au, 0xa9410f42u}},
+    {"mov x29, sp (chunked)", AARCH64_WINDOW_CHUNKED, 0x910003fdu,
+     {0x910003fau, 0xd358ff5au, 0xb269a35au, 0xf87a7b7au, 0x8b3a63fau, 0x9100035du}},
+    {"mov sp, x5 (chunked)", AARCH64_WINDOW_CHUNKED, 0x910000bfu,
+     {0xf9002389u, 0x910000a9u, 0xd358dd3au, 0xf87a7b7au, 0x8b3a613fu, 0xf9402389u}},
+    {"ldr x0, [sp, #8] (chunked)", AARCH64_WINDOW_CHUNKED, 0xf94007e0u, {0xf94007e0u}},
     // What has no memory operand goes as it is.
     {"add x0, x1, #8", AARCH64_WINDOW_LINEAR, 0x91002020u, {0x91002020u}},
     {"adr x0, .", AARCH64_WINDOW_LINEAR, 0x10000000u, {0}}, // (a MOV of the pc: not checked)
@@ -81,7 +96,7 @@ static uint32_t source[FN_CODE_WORDS];
 static int translate(int window, int redirect, AArch64TranslateResult *result) {
     AArch64TranslateRequest request = {
         .source = source, .guest_page = UINT64_C(0x400000), .bank_base = (uintptr_t)UINT64_C(0x100000000),
-        .shadow_base = (uintptr_t)UINT64_C(0x100010000), .immutable = 1, .window = window,
+        .shadow_base = (uintptr_t)UINT64_C(0x100010000), .immutable = 1, .window = window, .window_shift = 24,
         .redirect_low_window = redirect, .fixed_bias = redirect ? (uintptr_t)UINT64_C(0x7f0000000000) : 0,
     };
     memset(result, 0, sizeof(*result));
@@ -130,7 +145,7 @@ int main(void) {
     for (size_t w = 0; w < FN_CODE_WORDS; ++w) source[w] = NOP;
     AArch64TranslateResult result;
     CHECK_EQ(translate(AARCH64_WINDOW_LINEAR, 1, &result), -1);
-    CHECK_EQ(translate(3, 0, &result), -1);
+    CHECK_EQ(translate(4, 0, &result), -1);
     CHECK_EQ(translate(AARCH64_WINDOW_LINEAR_4G, 0, &result), 0);
     result_free(&result);
     return check_result();
