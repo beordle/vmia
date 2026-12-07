@@ -1,11 +1,12 @@
 #ifndef ELF_RUNTIME_DARWIN_INSTANCE_H
 #define ELF_RUNTIME_DARWIN_INSTANCE_H
 
+#include "rootfs.h"
 #include "serial.h"
 
 #include <sys/types.h>
 
-int instance_serve(const char *worker, const char *rootfs, const char *home, const char *control,
+int instance_serve(const char *worker, const RootfsConfig *rootfs, const char *control,
                    const DarwinSerialConfig *serial);
 int instance_run(const char *control, char *const arguments[]);
 struct WorkerCheckpointPublisher;
@@ -21,7 +22,7 @@ typedef struct {
     char directory[64];
     char control[96];
 } PrivateInstance;
-int instance_private_start(PrivateInstance *instance, const char *worker, const char *rootfs);
+int instance_private_start(PrivateInstance *instance, const char *worker, const RootfsConfig *rootfs);
 // Stops it, once its members have ended, and removes its directory.
 void instance_private_stop(PrivateInstance *instance);
 int instance_camera(const char *control, int present);

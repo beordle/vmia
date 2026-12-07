@@ -15,36 +15,43 @@
 
 static int failure(void) { return -linux_errno_from_posix(errno); }
 
-int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance, const char *scratch_directory) {
+int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_directory) {
     const char *writable_root = getenv("ELFRUN_WRITABLE_ROOT"), *root_cache = getenv("ELFRUN_ROOT_CACHE");
-    int writable = writable_root && !strcmp(writable_root, "1");
+    int writable = config->writable_root || (writable_root && !strcmp(writable_root, "1"));
     *fs = (Rootfs){.mounts = {
         [ROOT_MOUNT] = {.prefix = "/", .writable = writable,
                         .immutable = !writable && root_cache && !strcmp(root_cache, "immutable")},
         [HOME_MOUNT] = {.prefix = "/root", .writable = 1},
         [TMP_MOUNT] = {.prefix = "/tmp", .writable = 1},
+        [VOLUME_MOUNT] = {.prefix = fs->volume, .writable = config->volume_writable},
     }};
-    const char *sources[ROOTFS_MOUNT_COUNT] = {root, home, NULL};
-    char guest_tmp[sizeof(fs->scratch) + sizeof("/tmp")];
-    if (instance) {
-        if (!scratch_directory || !*scratch_directory) {
-            strcpy(fs->scratch, "/private/tmp/elfrun-tmp.XXXXXX");
-            if (!mkdtemp(fs->scratch)) {
-                fs->scratch[0] = 0;
-                return -1;
-            }
-            // The host directory stays private, while every guest UID can use /tmp.
-            snprintf(guest_tmp, sizeof(guest_tmp), "%s/tmp", fs->scratch);
-            if (mkdir(guest_tmp, 0700) || chmod(guest_tmp, 01777)) {
-                int error = errno;
-                rootfs_destroy(fs);
-                errno = error;
-                return -1;
-            }
-            scratch_directory = guest_tmp;
+    const char *sources[ROOTFS_MOUNT_COUNT] = {config->root, config->home, NULL, config->volume};
+    if (config->volume) {
+        size_t length = config->volume_guest ? strlen(config->volume_guest) : 0;
+        if (length < 2 || length >= sizeof(fs->volume) || config->volume_guest[0] != '/') {
+            errno = EINVAL;
+            return -1;
         }
-        sources[TMP_MOUNT] = scratch_directory;
+        memcpy(fs->volume, config->volume_guest, length + 1);
     }
+    char guest_tmp[sizeof(fs->scratch) + sizeof("/tmp")];
+    if (!scratch_directory || !*scratch_directory) {
+        strcpy(fs->scratch, "/private/tmp/elfrun-tmp.XXXXXX");
+        if (!mkdtemp(fs->scratch)) {
+            fs->scratch[0] = 0;
+            return -1;
+        }
+        // The host directory stays private, while every guest UID can use /tmp.
+        snprintf(guest_tmp, sizeof(guest_tmp), "%s/tmp", fs->scratch);
+        if (mkdir(guest_tmp, 0700) || chmod(guest_tmp, 01777)) {
+            int error = errno;
+            rootfs_destroy(fs);
+            errno = error;
+            return -1;
+        }
+        scratch_directory = guest_tmp;
+    }
+    sources[TMP_MOUNT] = scratch_directory;
     for (int mount = 0; mount < ROOTFS_MOUNT_COUNT; ++mount) {
         if (!sources[mount]) continue;
         // The user selects the directories, which may themselves be host symbolic links.

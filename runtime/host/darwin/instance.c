@@ -210,7 +210,7 @@ int instance_stop(const char *control) {
     return transact(control, STOP, NULL, NULL);
 }
 
-int instance_private_start(PrivateInstance *instance, const char *worker, const char *rootfs) {
+int instance_private_start(PrivateInstance *instance, const char *worker, const RootfsConfig *rootfs) {
     *instance = (PrivateInstance){.supervisor = -1};
     strcpy(instance->directory, "/private/tmp/elfrun-run.XXXXXX");
     if (!mkdtemp(instance->directory)) return errno;
@@ -223,7 +223,7 @@ int instance_private_start(PrivateInstance *instance, const char *worker, const 
     }
     if (!supervisor) {
         const DarwinSerialConfig serial = {0};
-        _exit(instance_serve(worker, rootfs, NULL, instance->control, &serial));
+        _exit(instance_serve(worker, rootfs, instance->control, &serial));
     }
     instance->supervisor = supervisor;
     // Ready once its control socket answers; a supervisor that ends first could not start.
@@ -405,10 +405,10 @@ static void terminate_members(Member *members) {
     }
 }
 
-int instance_serve(const char *worker, const char *rootfs, const char *home, const char *path,
+int instance_serve(const char *worker, const RootfsConfig *rootfs, const char *path,
                    const DarwinSerialConfig *serial) {
     Rootfs root;
-    if (rootfs_init(&root, rootfs, home, 1, getenv("ELFRUN_INSTANCE_TMP")))
+    if (rootfs_init(&root, rootfs, getenv("ELFRUN_INSTANCE_TMP")))
         return failure("open instance mounts", errno);
     LocalNamespace local;
     int broker[2] = {-1, -1}, control = -1, stop = -1;

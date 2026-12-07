@@ -22,13 +22,18 @@ static int failed(const char *operation, int error) {
     return 125;
 }
 
+// The worker the instance's processes run in: the x86-64 one next to the launcher (elfrun-worker,
+// which build_rosetta_macos.sh puts there), else the AArch64 one in its sandboxed app bundle.
 static int worker_path(char worker[PATH_MAX]) {
     char executable[PATH_MAX], resolved[PATH_MAX];
     uint32_t capacity = sizeof(executable);
     if (_NSGetExecutablePath(executable, &capacity)) return ENAMETOOLONG;
     if (!realpath(executable, resolved)) return errno;
     *strrchr(resolved, '/') = '\0';
-    int length = snprintf(worker, PATH_MAX, "%s/ELFRuntimeWorker.app/Contents/MacOS/ELFRuntimeWorker", resolved);
+    int length = snprintf(worker, PATH_MAX, "%s/elfrun-worker", resolved);
+    if (length < 0 || length >= PATH_MAX) return ENAMETOOLONG;
+    if (!access(worker, X_OK)) return 0;
+    length = snprintf(worker, PATH_MAX, "%s/ELFRuntimeWorker.app/Contents/MacOS/ELFRuntimeWorker", resolved);
     return length < 0 || length >= PATH_MAX ? ENAMETOOLONG : 0;
 }
 
@@ -147,11 +152,11 @@ int main(int argc, char **argv) {
     if (error) return failed("resolve worker path", error);
     if (argc >= 5 && !strcmp(argv[1], "instance") && !strcmp(argv[2], "--rootfs")) {
         DarwinSerialConfig serial = {0};
-        const char *home = NULL;
+        RootfsConfig rootfs = {.root = argv[3]};
         int index = 4;
         for (; index < argc - 1; ) {
-            if (!strcmp(argv[index], "--home") && !home && index + 1 < argc - 1) {
-                home = argv[index + 1];
+            if (!strcmp(argv[index], "--home") && !rootfs.home && index + 1 < argc - 1) {
+                rootfs.home = argv[index + 1];
                 index += 2;
             } else if (!strcmp(argv[index], "--serial") && index + 2 < argc - 1) {
                 int error = darwin_serial_authorize(&serial, argv[index + 1], argv[index + 2]);
@@ -159,34 +164,52 @@ int main(int argc, char **argv) {
                 index += 3;
             } else break;
         }
-        if (index == argc - 1) return instance_serve(worker, argv[3], home, argv[index], &serial);
+        if (index == argc - 1) return instance_serve(worker, &rootfs, argv[index], &serial);
     }
-    // Every program runs in an instance: --instance names one, and --rootfs makes one of the run's
-    // own, which ends with it.
-    if (argc >= 5 && (!strcmp(argv[2], "--rootfs") || !strcmp(argv[2], "--instance"))) {
-        int run = !strcmp(argv[1], "run");
-        int checkpoint = argc >= 7 && !strcmp(argv[1], "checkpoint") && !strcmp(argv[5], "--");
-        int restore = argc == 5 && !strcmp(argv[1], "restore");
-        if (run || checkpoint || restore) {
-            PrivateInstance own = {.supervisor = -1};
-            const char *control = argv[3];
-            if (!strcmp(argv[2], "--rootfs")) {
-                if ((error = instance_private_start(&own, worker, argv[3])))
-                    return failed("start the run's instance", error);
-                control = own.control;
-            }
-            char *restore_argv[] = {worker, "--restore", NULL};
-            int status = run ? instance_run(control, argv + 4)
-                       : checkpoint_program(control, argv[4], checkpoint ? argv + 5 : restore_argv, checkpoint);
-            instance_private_stop(&own);
-            return status;
+    // Every program runs in an instance: --instance names one, and --rootfs or --rootfs-rw makes
+    // one of the run's own, which ends with it.
+    int run = argc >= 2 && !strcmp(argv[1], "run");
+    int checkpoint = argc >= 2 && !strcmp(argv[1], "checkpoint");
+    int restore = argc >= 2 && !strcmp(argv[1], "restore");
+    if (run || checkpoint || restore) {
+        RootfsConfig rootfs = {0};
+        int index = 2;
+        if (run && index + 2 < argc && (!strcmp(argv[index], "--bind-ro") || !strcmp(argv[index], "--bind-rw"))) {
+            rootfs.volume = argv[index + 1];
+            rootfs.volume_guest = argv[index + 2];
+            rootfs.volume_writable = !strcmp(argv[index], "--bind-rw");
+            index += 3;
         }
+        const char *control = NULL;
+        if (index + 1 < argc && !strcmp(argv[index], "--instance") && !rootfs.volume) control = argv[index + 1];
+        else if (index + 1 < argc && (!strcmp(argv[index], "--rootfs") || !strcmp(argv[index], "--rootfs-rw"))) {
+            rootfs.root = argv[index + 1];
+            rootfs.writable_root = !strcmp(argv[index], "--rootfs-rw");
+        } else goto usage;
+        index += 2;
+        // run: PROGRAM [ARG...]; checkpoint: SNAPSHOT -- PROGRAM [ARG...]; restore: SNAPSHOT
+        if (run ? index >= argc : checkpoint ? index + 2 >= argc || strcmp(argv[index + 1], "--") : index + 1 != argc)
+            goto usage;
+        PrivateInstance own = {.supervisor = -1};
+        if (!control) {
+            if ((error = instance_private_start(&own, worker, &rootfs))) return failed("start the run's instance", error);
+            control = own.control;
+        }
+        char *restore_argv[] = {worker, "--restore", NULL};
+        int status = run ? instance_run(control, argv + index)
+                   : checkpoint_program(control, argv[index], checkpoint ? argv + index + 1 : restore_argv, checkpoint);
+        instance_private_stop(&own);
+        return status;
     }
-    fputs("usage: elfrun run {--rootfs DIRECTORY | --instance CONTROL} PROGRAM [ARG...]\n"
+usage:
+    fputs("usage: elfrun run [--bind-ro HOST GUEST | --bind-rw HOST GUEST] {--rootfs DIRECTORY | --rootfs-rw DIRECTORY}\n"
+          "                  PROGRAM [ARG...]\n"
+          "       elfrun run --instance CONTROL PROGRAM [ARG...]\n"
           "       elfrun instance --rootfs DIRECTORY [--home DIRECTORY] [--serial HOST GUEST]... CONTROL\n"
           "       elfrun serial-list\n"
-          "       elfrun checkpoint {--rootfs DIRECTORY | --instance CONTROL} SNAPSHOT -- PROGRAM [ARG...]\n"
-          "       elfrun restore {--rootfs DIRECTORY | --instance CONTROL} SNAPSHOT\n"
+          "       elfrun checkpoint {--rootfs DIRECTORY | --rootfs-rw DIRECTORY | --instance CONTROL} SNAPSHOT\n"
+          "                         -- PROGRAM [ARG...]\n"
+          "       elfrun restore {--rootfs DIRECTORY | --rootfs-rw DIRECTORY | --instance CONTROL} SNAPSHOT\n"
           "       elfrun instance-camera CONTROL {attach|detach}\n"
           "       elfrun instance-stop CONTROL\n", stderr);
     return 2;
