@@ -19,12 +19,16 @@
 #include "../../core/guest.h"
 #include "../../core/host_sync.h"
 #include "core/mm/mm.h"
+#include "../../arch/window.h"
 
 typedef struct {
     GuestMemory memory;
     uint64_t low, high, shared_low;
     uint64_t brk_start, brk;
     KernelRwLock *lock;
+    // A space in a guest window (arch/window.h; linux_memory_init_window): guest address g is host
+    // address window.base + g. Without one (base 0) guest addresses are host addresses.
+    GuestWindow window;
 } LinuxAddressSpace;
 
 // An empty space with the guest's pages of `page_size` bytes (GuestAbi.page_size) and the window
@@ -32,6 +36,16 @@ typedef struct {
 // KernelLocks.mm) guarding it.
 void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low, uint64_t high, uint64_t shared_low,
                        KernelRwLock *lock);
+
+// An empty space in a guest window of `size` bytes (arch/window.h), which this reserves, aligned to
+// GUEST_WINDOW_ALIGN: the guest's alone, from `low` up, everything the guest leaves to the kernel
+// placed inside it (MmSpace.use_window_arena), its memory reached through GuestMemory's fixed range,
+// which covers it. Host mappings are made at window.base + the guest's addresses
+// (host/linux/window_memory.c). 0, or a negative Linux errno.
+int linux_memory_init_window(LinuxAddressSpace *space, size_t page_size, uint64_t low, uint64_t size,
+                             KernelRwLock *lock);
+// The host's side of core/mm/mm.h for a space in a window (window_memory.c).
+extern const MmHost linux_window_host;
 
 // For readers that do not hold the process lock. Writers (the functions below) must not be
 // called while holding it.
@@ -70,8 +84,8 @@ int64_t linux_memory_reserve(LinuxAddressSpace *space, uint64_t start, uint64_t 
 // restore). The caller holds the process lock, and no other thread runs.
 MmSpace linux_memory_view(LinuxAddressSpace *space);
 
-// Snapshots (KernelSnapshotSave.untouched): marks the pages of [start, start + size) that this
-// process has never touched (neither present nor swapped out, /proc/self/pagemap). 0 or -errno.
-int linux_memory_untouched(uint64_t start, uint64_t size, unsigned char *map);
+// Snapshots (KernelSnapshotSave.untouched): marks the pages of the space's [start, start + size) that
+// this process has never touched (neither present nor swapped out, /proc/self/pagemap). 0 or -errno.
+int linux_memory_untouched(const LinuxAddressSpace *space, uint64_t start, uint64_t size, unsigned char *map);
 
 #endif
