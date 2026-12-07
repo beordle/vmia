@@ -19,6 +19,7 @@
 #include "core/fd/fd_table.h"
 #include "core/fd/file_lock.h"
 #include "core/fs/fuse/conn.h"
+#include "core/fs/fuse/dev.h"
 #include "core/fs/tmpfs.h"
 #include "core/event/futex.h"
 #include "core/perf/perf.h"
@@ -96,6 +97,9 @@ struct Instance {
     KernelChannels *channels;
     KernelMountSpace *mounts;
     KernelFuseShared *fuse;
+    // This process's opens of /dev/fuse (core/fs/fuse/dev.h), which the listener of its view of
+    // the channels wakes. NULL: the device does not open.
+    KernelFuseDevices *fuse_devices;
     // The keepers of the instance's host processes (above).
     KernelKeepers *keepers;
     // The instance's file leases (core/instance/lease.h), under the lock word in the table.
@@ -240,6 +244,7 @@ typedef struct {
     KernelDnsMapAccess dns_map; // Instance.dns_map: shared->dns under shared->dns_lock
     KernelProcessTable processes;
     KernelChannels channels;
+    KernelFuseDevices fuse_devices;
     KernelWake wake;
     KernelUnix unix_sockets;
     KernelObjects objects;

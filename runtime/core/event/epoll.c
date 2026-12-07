@@ -1527,9 +1527,10 @@ static void hold_native(KernelEpollRegistry *reg, GuestFileDescription *file, Gu
 
 #ifndef _WIN32
 // The references epoll_wait or poll holds (its descriptions in `subs`, and the epoll's own),
-// listed while its thread works without the process's locks: a host fork in that time
-// copies them into the child, where the thread that would give them back does not run
-// (kernel_epoll_forked). The list changes only under the process's locks, which the fork holds.
+// listed in its registry (KernelEpollRegistry.sleeping) while its thread works without the
+// process's locks: a host fork in that time copies them into the child, where the thread that
+// would give them back does not run (kernel_epoll_forked). The list changes only under the
+// process's locks, which the fork holds.
 typedef struct SleepHolds {
     struct SleepHolds *next;
     SubscribedWaiter *subs;
@@ -1537,20 +1538,18 @@ typedef struct SleepHolds {
     GuestFileDescription *ep;
 } SleepHolds;
 
-static SleepHolds *sleeping_holds;
-
 void kernel_epoll_forked(KernelEpollRegistry *reg) {
     for (KernelEpoll *ep = reg->epolls; ep; ep = ep->next) kernel_wq_forked(&ep->ctrl_wq);
-    for (SleepHolds *holds = sleeping_holds; holds; holds = holds->next) {
+    for (SleepHolds *holds = reg->sleeping; holds; holds = holds->next) {
         for (size_t i = 0; i < holds->count; ++i)
             if (holds->subs[i].ref) guest_file_release(holds->subs[i].ref);
         if (holds->ep) guest_file_release(holds->ep);
     }
-    sleeping_holds = NULL;
+    reg->sleeping = NULL;
 }
 
-static void unlink_sleep_holds(SleepHolds *holds) {
-    SleepHolds **link = &sleeping_holds;
+static void unlink_sleep_holds(KernelEpollRegistry *reg, SleepHolds *holds) {
+    SleepHolds **link = &reg->sleeping;
     while (*link && *link != holds) link = &(*link)->next;
     if (*link) *link = holds->next;
 }
@@ -1562,8 +1561,8 @@ static void unlink_sleep_holds(SleepHolds *holds) {
 static void sleep_on(KernelEpollRegistry *reg, KernelThreadBlocker *blocker, KernelHostWait *natives,
                      size_t nnatives, int has_native, int64_t deadline_ns, SubscribedWaiter *subs, size_t nsubs,
                      GuestFileDescription *ep) {
-    SleepHolds holds = {sleeping_holds, subs, nsubs, ep};
-    sleeping_holds = &holds;
+    SleepHolds holds = {reg->sleeping, subs, nsubs, ep};
+    reg->sleeping = &holds;
     if (reg->hooks.unlock_before_sleep) reg->hooks.unlock_before_sleep(reg->hooks.ctx);
     if (!nnatives && has_native) {
         int64_t cap = kernel_clock_monotonic_ns() + 5000000LL;
@@ -1572,7 +1571,7 @@ static void sleep_on(KernelEpollRegistry *reg, KernelThreadBlocker *blocker, Ker
     if (reg->host_poll.wait_native) reg->host_poll.wait_native(natives, nnatives, blocker, deadline_ns);
     else kernel_blocker_wait_interruptible(blocker, deadline_ns);
     if (reg->hooks.lock_after_sleep) reg->hooks.lock_after_sleep(reg->hooks.ctx);
-    unlink_sleep_holds(&holds);
+    unlink_sleep_holds(reg, &holds);
 }
 #endif
 
@@ -1586,8 +1585,8 @@ static void refresh_host_ready(KernelEpollRegistry *reg, KernelHostReadyLocal *l
         return;
     }
 #ifndef _WIN32
-    SleepHolds holds = {.next = sleeping_holds, .ep = ep};
-    sleeping_holds = &holds;
+    SleepHolds holds = {.next = reg->sleeping, .ep = ep};
+    reg->sleeping = &holds;
 #else
     (void)ep;
 #endif
@@ -1595,7 +1594,7 @@ static void refresh_host_ready(KernelEpollRegistry *reg, KernelHostReadyLocal *l
     kernel_host_ready_sample_selected(local, targets);
     reg->hooks.lock_after_sleep(reg->hooks.ctx);
 #ifndef _WIN32
-    unlink_sleep_holds(&holds);
+    unlink_sleep_holds(reg, &holds);
 #endif
 }
 

@@ -8,7 +8,6 @@ abi/cpu_model.c reading host  a probe under way
 arch/x86_64/shadow_emit.c ignored host  a sink for discarded bytes
 arch/x86_64/shadow_emit.c x86_table_hash host  the lookup table's hash, chosen for the host CPU
 arch/x86_64/window.c x86_window_state_offset host  where the host's thread-local state pointer is from its FS base
-core/event/epoll.c sleeping_holds process  references of a process's sleeping waits, which its locks guard and its fork copies
 core/fd/file_io.c none host  the byte of an empty write
 core/fd/file_lock.c table process  all of the process's file locks
 core/fd/files.c resolve_spares host  spare path resolutions, a cache
@@ -17,11 +16,9 @@ core/fd/owner.c owners host  a cache of owners' answers
 core/fs/dcache.c cache host  the path cache
 core/fs/dcache.c generation host  the path cache's generation
 core/fs/dcache.c stripes host  the path cache's locks
-core/fs/fuse/dev.c devices process  the process's opens of /dev/fuse
 core/fs/indexfs.c reported host  a diagnostic said once
 core/fs/overlayfs.c next_device host  device numbers this process hands out, unique in it
 core/fs/tmpfs.c next_device host  device numbers this process hands out, unique in it
-core/instance/lease.c mine process  the leases the process holds, and its KernelProcess
 core/perf/perf.c idle_gate process  the process's perf gate while it counts nothing
 core/perf/perf.c kernel_perf_local process  the process's perf counters and views
 core/sys_misc.c next_wd host  inotify watch descriptors, unique in this process
