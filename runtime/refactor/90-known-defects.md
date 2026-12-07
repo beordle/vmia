@@ -68,6 +68,7 @@
 | Windows `fork` 的限制：只有 x64 影子引擎能 `fork`（静态引擎把 guest 栈放在宿主线程栈上；ARM64 已有快照，但 fork 还没有改用它）；子进程只继承管道、宿主文件和标准流，socket、rootfs 镜像里的 fd、eventfd、timerfd、epoll 返回或变成已关闭；`execve` 只能执行 `/proc/self/exe` 和替换程序 | `windows/worker.c` 的 `snapshot_files`、`exec_file`；`windows/children.c` | 阶段 7 的作用域清单（7.1）和实例级对象（7.3）；`execve` 任意程序要等 Windows worker 接入挂载表 |
 | ~~core 的 futex 等待不可中断：等在 futex 上的线程要等超时或被唤醒才看到信号~~ | `core/futex.c` | 已消除：`FUTEX_WAIT`、`FUTEX_WAIT_BITSET` 睡在 `kernel_blocker_wait_interruptible` 上，可投递的信号使其返回 `EINTR`，Windows 的 `windows_thread_interrupt` 经 `kernel_task_interrupt` 也叫醒它们（单元测试 `tests/core/test_futex.c`）。~~`FUTEX_LOCK_PI` 仍不被信号结束~~ Fixed: a signal ends its wait with `-LINUX_ERESTARTNOINTR`, which `kernel_syscall_exit` starts again after the handler whatever its flags (`GUEST_RESTART_ALWAYS`), as Linux does;带相对超时的 `FUTEX_WAIT` 在 `SA_RESTART` 处理函数后以完整超时重启，Linux 返回 `EINTR` |
 | ~~`run --instance` 加 `ELFRUN_FIXED_NATIVE=1` 返回 `EINVAL`~~ | `macos/instance.c:198-200` | 阶段 1.3 已消除（该选项删除） |
+| ~~Linux worker 的 fork 子进程留着父进程其他线程的记录：每个线程的 `WorkerThread`、影子引擎的线程状态和代码空间、256 KiB 的信号栈，子进程里没有那些线程，也就没人释放（多线程 guest 每 fork 一次漏一份）~~ | `worker/linux_x86_64.c` 的 `become_child_process` | 已消除：`forget_other_threads` 在 `kernel_seccomp_after_fork` 之后对每个没跟过来的线程调用 `LinuxEngine.forget`（`x86_shadow_thread_forget` 交还代码空间，`linux_thread_forget` 释放信号栈而不碰当前线程的 `sigaltstack`），再释放堆上的 `WorkerThread`（主线程的是 `worker.main_thread`，不释放），进程的线程表只留调用线程。LeakSanitizer 下跑 L 的 guest 发现。macOS 的 worker 没有查 |
 
 ### The process table (refactor/07-instance.md, 7.5)
 

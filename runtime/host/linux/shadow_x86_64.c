@@ -951,6 +951,13 @@ static void shadow_detach(LinuxGuestThread *thread) {
     thread->engine_state = NULL;
 }
 
+static void shadow_forget(LinuxGuestThread *thread) {
+    if (shadow_of(thread)) x86_shadow_thread_forget(&shadow_of(thread)->state);
+    linux_thread_forget(thread);
+    free(shadow_of(thread));
+    thread->engine_state = NULL;
+}
+
 // The engine's system calls that core/ does not answer itself (engine/shadow/x86_64.h), on the
 // thread's dispatch stack.
 uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
@@ -1002,6 +1009,7 @@ const LinuxEngine linux_shadow_engine = {
     .resume = shadow_resume,
     .restore = shadow_restore,
     .detach = shadow_detach,
+    .forget = shadow_forget,
     .kick = shadow_kick,
     .interrupted = shadow_interrupted,
     .arch_prctl = shadow_arch_prctl,

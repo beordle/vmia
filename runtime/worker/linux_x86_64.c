@@ -732,6 +732,27 @@ static void release_vfork_chain(void *saved, KernelVforkChild *child) {
     release_vfork_child((WorkerVfork *)child);
 }
 
+// In a fork child: the parent's other threads are not in this process (Linux's fork copies the
+// calling thread alone). What the worker and the engine kept for them goes, as their own host
+// threads would have let it go as they ended (thread_main); the main thread's record is the
+// worker's own (worker.main_thread). After kernel_seccomp_after_fork, which lets go of their
+// filters; the process's list keeps only `task`, when it is on it (a vfork child's is not).
+static void forget_other_threads(KernelTask *task) {
+    KernelTask *other = worker.process.tasks;
+    worker.process.tasks = NULL;
+    for (KernelTask *next; other; other = next) {
+        next = other->next_task;
+        if (other == task) {
+            task->next_task = NULL;
+            worker.process.tasks = task;
+            continue;
+        }
+        WorkerThread *thread = task_thread(other);
+        worker.engine->forget(&thread->guest);
+        if (thread != &worker.main_thread) free(thread);
+    }
+}
+
 // The calling thread is now the only one of a new host process, guest process `pid`, in the
 // middle of a system call whose locks it holds. A vfork child's process becomes the host
 // process's own (worker.process, worker.files, worker.kernel_files), which no other thread uses
@@ -769,6 +790,7 @@ static void become_child_process(KernelTask *task, int32_t pid) {
         kernel_files_move(&worker.kernel_files, &child->kernel_files);
     }
     kernel_seccomp_after_fork(&worker.process, task);
+    forget_other_threads(task);
     kernel_vfork_become(task, &worker.process, release_vfork_chain);
     kernel_task_alone(task);
     linux_broker_watch(); // the watch it inherited names its parent
