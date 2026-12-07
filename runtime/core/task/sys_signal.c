@@ -352,7 +352,9 @@ static void signals_changed(KernelProcess *process) {
 // SIGCONT, which may arrive in a host signal handler, only clears the stop (continue_process); a
 // parked thread reports the continue as it wakes, if the stop was reported. As Linux's
 // prepare_signal, a SIGCONT discards a stop signal sent before it that is still pending
-// (stale_stop).
+// (stale_stop), and a stop signal a SIGCONT sent before it, once that has continued the process:
+// its handler does not run (stale_continue). Between processes, the process table's queue keeps
+// the order they were sent in (kernel_ptable_queue_signal).
 
 // A thread may not see an interrupt that comes before its host call starts to sleep: the ones
 // still running are interrupted again after this long, while others wait for them to stop.
@@ -381,6 +383,14 @@ static void continue_process(KernelProcess *process) {
 static int stale_stop(const KernelProcess *process, int signal) {
     return atomic_load_explicit(&process->stop_sent[stop_index(signal)], memory_order_acquire) !=
            atomic_load_explicit(&process->continues, memory_order_acquire);
+}
+
+// Whether a stop signal came after the SIGCONT pending was sent. It continued the process as it
+// arrived; Linux's prepare_signal discards it from the pending ones as the stop is sent, so its
+// handler does not run.
+static int stale_continue(const KernelProcess *process) {
+    return atomic_load_explicit(&process->continue_sent, memory_order_acquire) !=
+           atomic_load_explicit(&process->stops, memory_order_acquire);
 }
 
 // Interrupts the threads of the process but `task` that have not parked yet.
@@ -459,8 +469,11 @@ int kernel_signal_post(KernelProcess *process, KernelTask *task, HostSignalTarge
     if (parks_stops(process)) {
         if (signal == SIGCONT_) {
             continue_process(process);
+            atomic_store_explicit(&process->continue_sent, atomic_load_explicit(&process->stops, memory_order_acquire),
+                                  memory_order_release);
             signals_changed(process); // the parked threads wake
         } else if (stops_by_default(signal)) {
+            atomic_fetch_add_explicit(&process->stops, 1u, memory_order_acq_rel);
             atomic_store_explicit(&process->stop_sent[stop_index(signal)],
                                   atomic_load_explicit(&process->continues, memory_order_acquire),
                                   memory_order_release);
@@ -754,6 +767,7 @@ static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int i
         const LinuxSigAction *action = kernel_signal_action(process, signal);
         int stop = stops_by_default(signal) && parks_stops(process);
         if (stop && stale_stop(process, signal)) continue; // a SIGCONT came after it
+        if (signal == SIGCONT_ && parks_stops(process) && stale_continue(process)) continue; // a stop came after it
         if (action->handler == KERNEL_SIG_IGN) continue;
         if (action->handler == KERNEL_SIG_DFL) {
             if (stop) stop_process(task, signal); // it parks after delivery (kernel_signal_park)
