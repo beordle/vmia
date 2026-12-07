@@ -106,6 +106,7 @@ core/fd/serial.c
 core/task/sys_task.c
 core/task/call_memory.c
 core/task/ptrace.c
+core/task/remote.c
 core/task/observe.c
 core/task/seccomp.c
 core/task/sys_exec.c

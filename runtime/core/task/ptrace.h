@@ -12,8 +12,9 @@
 // signal the tracer's restart passes on, suppresses or replaces; a tracer that ends lets its
 // tracees go. Registers and memory: PEEK/POKE TEXT, DATA and USER, GET/SET REGS and FPREGS,
 // GET/SET REGSET (NT_PRSTATUS, NT_PRFPREG), GET/SET SIGMASK, which the stopped tracee answers
-// itself, in its own host process (KernelPtraceRequest). Not yet (EIO): system call stops, events,
-// single steps, hardware debug registers.
+// itself, in its own host process, but for reads of its memory, which its process's relay answers
+// (core/task/remote.h). Not yet (EIO): system call stops, events, single steps, hardware debug
+// registers.
 
 #include "core/task/cred.h"
 #include "core/task/signal.h"
@@ -42,6 +43,10 @@ KernelPtraceCredentials kernel_ptrace_credentials(const KernelCredentials *creds
 // ptrace_may_access with PTRACE_MODE_ATTACH_REALCREDS: 0, or -EPERM.
 int kernel_ptrace_may_attach(const KernelCredentials *tracer, const KernelPtraceCredentials *target, int dumpable);
 
+// ptrace_may_access with PTRACE_MODE_ATTACH_REALCREDS of thread `target` (canonical tid) by `task`:
+// its real credentials against the target's, and whether the target's process is dumpable. 0,
+// -EPERM, -ESRCH.
+int kernel_ptrace_may_access(struct KernelTask *task, int32_t target);
 // ptrace(2) with the guest's arguments.
 int64_t kernel_sys_ptrace(struct KernelTask *task, const uint64_t args[6]);
 // Whether a tracer traces the thread.

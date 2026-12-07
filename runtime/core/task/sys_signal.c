@@ -1,6 +1,7 @@
 #include "core/task/sys_signal.h"
 #include "core/task/observe.h"
 #include "core/task/ptrace.h"
+#include "core/task/remote.h"
 #include "core/task/timer.h"
 #include "core/errno_map.h"
 #include "core/instance/instance.h"
@@ -600,6 +601,8 @@ void kernel_signal_relay(void *argument) {
     if (process->locks.mode == KERNEL_LOCKS_HOST) kernel_lock_host(&relay);
     else kernel_lock_acquire(&relay, KSYS_LOCK_SIGNAL);
     kernel_signal_receive(process->instance->processes, process);
+    // And reads and writes its memory for another process (core/task/remote.h).
+    kernel_remote_serve(process, &relay);
     kernel_lock_release(&relay);
 }
 
