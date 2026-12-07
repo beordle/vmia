@@ -80,17 +80,36 @@ int rootfs_check_node(const Rootfs *fs, RootfsNode node) {
     return dir_fs_ops.describe(mount_fs(fs, node), fs_node(fs, node), inside, sizeof(inside));
 }
 
-// Opens `path` below `node` for the worker. The launcher answers one request at a time, so a FIFO
-// opens without waiting for its other end; the worker sets the open file's flags as the guest
-// asked. Devices and sockets in a guest's directory are not the host's to hand out.
-static int open_entry(const Rootfs *fs, const RootfsRequest *request, int *file) {
+// A whole path's result (KernelFsOps.open_whole, stat_whole) as the reply carries it.
+static int whole_reply(int result, const KernelFsLink *link, RootfsReply *reply) {
+    if (result != KERNEL_FS_WALK && result != KERNEL_FS_LINK) return result;
+    reply->outcome = result;
+    if (result == KERNEL_FS_LINK) memcpy(reply->path, link->target, link->length + 1);
+    return 0;
+}
+
+// Opens `path` below `node` for the worker (ROOTFS_OPEN, or ROOTFS_OPEN_WHOLE in one call). The
+// launcher answers one request at a time, so a FIFO opens without waiting for its other end; the
+// worker sets the open file's flags as the guest asked. Devices and sockets in a guest's directory
+// are not the host's to hand out.
+static int open_entry(const Rootfs *fs, const RootfsRequest *request, RootfsReply *reply, int *file) {
     uint64_t kflags = request->flags;
-    if (!fs->mounts[request->nodes[0].mount].writable &&
+    RootfsNode node = request->nodes[0];
+    if (!fs->mounts[node.mount].writable &&
         ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY || (kflags & (KOPEN_CREAT | KOPEN_TRUNC))))
         return -LINUX_EROFS;
     KernelOpened opened;
-    int error = dir_fs_ops.open(mount_fs(fs, request->nodes[0]), fs_node(fs, request->nodes[0]), request->paths[0],
-                                kflags | KOPEN_NONBLOCK, request->mode, &opened);
+    int error;
+    if (request->query == ROOTFS_OPEN_WHOLE) {
+        KernelFsLink link;
+        error = !dir_fs_ops.open_whole ? KERNEL_FS_WALK
+                                       : dir_fs_ops.open_whole(mount_fs(fs, node), fs_node(fs, node), request->paths[0],
+                                                               kflags | KOPEN_NONBLOCK, &opened, &link);
+        if (error == KERNEL_FS_WALK || error == KERNEL_FS_LINK) return whole_reply(error, &link, reply);
+    } else {
+        error = dir_fs_ops.open(mount_fs(fs, node), fs_node(fs, node), request->paths[0], kflags | KOPEN_NONBLOCK,
+                                request->mode, &opened);
+    }
     if (error) return error;
     int fd = host_file_fd(&opened.resource);
     struct stat status;
@@ -143,8 +162,15 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
     const char *path = request->paths[0];
     int nonzero = request->flags != 0;
     switch (request->query) {
-    case ROOTFS_OPEN: return open_entry(fs, request, file);
+    case ROOTFS_OPEN:
+    case ROOTFS_OPEN_WHOLE: return open_entry(fs, request, reply, file);
     case ROOTFS_STAT: return dir_fs_ops.stat(dir, at, path, nonzero, &reply->stat);
+    case ROOTFS_STAT_WHOLE: {
+        KernelFsLink link;
+        int result = !dir_fs_ops.stat_whole ? KERNEL_FS_WALK
+                                            : dir_fs_ops.stat_whole(dir, at, path, nonzero, &reply->stat, &link);
+        return whole_reply(result, &link, reply);
+    }
     case ROOTFS_STATFS: return dir_fs_ops.statfs(dir, at, path, &reply->statfs);
     case ROOTFS_READLINK: {
         int64_t length = dir_fs_ops.readlink(dir, at, path, reply->path, sizeof(reply->path) - 1);

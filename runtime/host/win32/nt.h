@@ -66,6 +66,9 @@ int nt_unsupported(NtStatus status);
 
 // A failed NTSTATUS as a positive Linux errno.
 int nt_errno(NtStatus status);
+// Whether a failed open of a path of several components found a component before the last
+// missing or not a directory (STATUS_OBJECT_PATH_NOT_FOUND), which the host does not tell apart.
+int nt_path_not_found(NtStatus status);
 
 // Guest file name component `name` (`length` bytes) as the UTF-16 host name it is stored under.
 // Returns its length in units (`out` is terminated), or a negative Linux errno.

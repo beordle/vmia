@@ -281,9 +281,10 @@ static KernelFsOps whole_ops;
 static char whole_asked[KERNEL_PATH_MAX];
 static int whole_calls;
 
-// 0 when no component of `path` is a link (but the last, with `link_ok`), else KERNEL_FS_WALK, or
-// what the path is (-ENOENT, -ENOTDIR).
-static int no_links(KernelFsNode dir, const char *path, int link_ok) {
+// 0 when no component of `path` is a link, else KERNEL_FS_WALK, or what the path is (-ENOENT,
+// -ENOTDIR). The last may be one: itself with `link_ok`, else KERNEL_FS_LINK with its target in
+// *link (KERNEL_FS_WALK without `link`).
+static int no_links(KernelFsNode dir, const char *path, int link_ok, KernelFsLink *link) {
     ++whole_calls;
     snprintf(whole_asked, sizeof(whole_asked), "%s", path);
     char prefix[KERNEL_PATH_MAX];
@@ -295,19 +296,29 @@ static int no_links(KernelFsNode dir, const char *path, int link_ok) {
         int error = kernel_tmpfs_ops.stat(&whole_fs, dir, prefix, 1, &status);
         if (error) return error;
         uint32_t type = status.mode & 0170000;
-        if (type == 0120000 && !(link_ok && !*end)) return KERNEL_FS_WALK;
+        if (type == 0120000 && !(link_ok && !*end)) {
+            if (*end || !link) return KERNEL_FS_WALK;
+            int64_t length = kernel_tmpfs_ops.readlink(&whole_fs, dir, prefix, link->target, sizeof(link->target) - 1);
+            if (length < 0) return KERNEL_FS_WALK;
+            link->target[length] = 0;
+            link->length = (size_t)length;
+            return KERNEL_FS_LINK;
+        }
         if (!*end) return 0;
         if (type != 0040000) return -LINUX_ENOTDIR;
     }
 }
 
-static int whole_open(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, KernelOpened *out) {
-    int error = no_links(dir, path, (kflags & (KOPEN_PATH | KOPEN_NOFOLLOW)) == (KOPEN_PATH | KOPEN_NOFOLLOW));
+static int whole_open(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, KernelOpened *out,
+                      KernelFsLink *link) {
+    int error = no_links(dir, path, (kflags & (KOPEN_PATH | KOPEN_NOFOLLOW)) == (KOPEN_PATH | KOPEN_NOFOLLOW),
+                         kflags & KOPEN_NOFOLLOW ? NULL : link);
     return error ? error : kernel_tmpfs_ops.open(fs, dir, path, kflags, 0, out);
 }
 
-static int whole_stat(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
-    int error = no_links(dir, path, nofollow);
+static int whole_stat(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out,
+                      KernelFsLink *link) {
+    int error = no_links(dir, path, nofollow, link);
     return error ? error : kernel_tmpfs_ops.stat(fs, dir, path, nofollow, out);
 }
 
@@ -338,6 +349,30 @@ static void test_whole_paths(void) {
     CHECK_EQ(whole_calls, 2);
     // A link on the way: core/ walks by component and follows it.
     CHECK(!strcmp(contents("/whole/a/link/f"), "deep"));
+    // A link at the end: the file system reads it, and core/ follows it from where it is, whole
+    // again, its ".." on the path the file system walked.
+    CHECK_EQ(symlink_at("b/f", "/whole/a/to-f"), 0);
+    CHECK_EQ(symlink_at("../b/f", "/whole/a/b/up-f"), 0);
+    CHECK_EQ(symlink_at("up-f", "/whole/a/b/chain"), 0);
+    CHECK_EQ(symlink_at("/whole/a/b/f", "/whole/a/b/absolute"), 0);
+    CHECK_EQ(symlink_at("../m/g", "/whole/a/b/into-mount"), 0);
+    whole_calls = 0;
+    CHECK(!strcmp(contents("/whole/a/to-f"), "deep"));
+    CHECK_EQ(whole_calls, 2);
+    CHECK(!strcmp(whole_asked, "a/b/f"));
+    whole_calls = 0;
+    CHECK(!strcmp(contents("/whole/a/b/chain"), "deep"));
+    CHECK_EQ(whole_calls, 3);
+    CHECK(!strcmp(contents("/whole/a/b/absolute"), "deep"));
+    CHECK(!strcmp(contents("/whole/a/b/into-mount"), "below"));
+    LinuxStatX86_64 linked;
+    CHECK_EQ(stat_path("/whole/a/b/up-f", &linked), 0);
+    CHECK_EQ(linked.st_mode & 0170000, 0100000);
+    CHECK_EQ(stat_path("/whole/a/b/up-f/", &linked), -LINUX_ENOTDIR);
+    // A link to itself is a loop, found by the walk once the links run out.
+    CHECK_EQ(symlink_at("loop", "/whole/a/loop"), 0);
+    CHECK_EQ(open_path("/whole/a/loop", KOPEN_RDONLY, 0), -LINUX_ELOOP);
+    CHECK_EQ(stat_path("/whole/a/loop", &linked), -LINUX_ELOOP);
     // A mount on the way is never in what the file system is given.
     whole_calls = 0;
     CHECK(!strcmp(contents("/whole/a/m/g"), "below"));

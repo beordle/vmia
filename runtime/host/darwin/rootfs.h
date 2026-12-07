@@ -38,6 +38,12 @@ enum RootfsQuery {
     ROOTFS_DESCRIBE, // node: its path inside the mount
     ROOTFS_LIST,     // node: a snapshot of its entries, as getdents64 records
     ROOTFS_CHMOD_FD, // node, which may be any open file of the mount, mode
+    // KernelFsOps.open_whole and stat_whole (core/fd/files.c, "Whole paths"): as OPEN and STAT, a path
+    // of several components walked in one call that follows no link; the reply's `outcome` says
+    // when it is not the answer (KERNEL_FS_WALK) or names a link to follow (KERNEL_FS_LINK, its
+    // target in the reply's path).
+    ROOTFS_OPEN_WHOLE,
+    ROOTFS_STAT_WHOLE,
     ROOTFS_SOCKET_BIND,    // node, path, the socket
     ROOTFS_SOCKET_CONNECT, // node, path, the socket
     ROOTFS_SOCKET_UNLINK,  // node, path
@@ -70,6 +76,9 @@ typedef struct {
     // A Linux errno for the file system queries, a host errno for the socket queries (socket.c
     // translates those itself), as a positive number; 0 on success.
     int error;
+    // ROOTFS_OPEN_WHOLE and ROOTFS_STAT_WHOLE without an error: 0 for the answer, else
+    // KERNEL_FS_WALK or KERNEL_FS_LINK (the link's target in `path`).
+    int outcome;
     union {
         KernelStat stat;
         KernelStatfs statfs;
