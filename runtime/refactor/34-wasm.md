@@ -268,7 +268,7 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 | **1. 试一次，不行就睡，醒了再试** | 管道和 FIFO（`core/event/pipe.c:548`、`:592`、`:631`）、`shared_pipe.c:801`、socket（`core/net/socket.c:1455`、`:1682`、`:2745`）、Unix socket（`unix_socket.c:191`）、epoll/poll/select（`core/event/epoll.c:1574`、`:2107`、`:2121`、`:2316`、`:2330`）、文件锁（`core/fd/file_lock.c:238`、`:348`）、`core/instance/lease.c:278`、`wait4`（经进程表的 `host->wait`，`core/instance/process_table.c:1903`）、`pause` | 结构本来就是"登记、试一次、睡、注销"，睡前没有副作用。把等待记录从 C 栈（`KernelThreadBlocker blocker;`）搬进 task；睡改成"保持登记、返回停下"，醒来后整条系统调用重做 |
 | **2. 唤醒本身就是结果** | futex（`core/event/futex.c:117`） | **不能重做**：futex 被唤醒时值可能没变，重做会看到值仍相等而再睡，唤醒就丢了；`FUTEX_CMP_REQUEUE` 还会把等待者挪到别的 futex 上。等待记录带上结果，唤醒时填结果，恢复后直接以它结束 |
 | **3. 睡前有副作用或相对时间** | `nanosleep`（`core/task/clock.c:79`）、相对超时的 futex 和 `sigtimedwait`（`core/task/sys_signal.c:1014`）、`sigsuspend`（`sys_signal.c:961`）、`ppoll`、`epoll_pwait` | 截止时间第一次进入时算好存进 task（相当于 restart_block）；换过的信号掩码不再保存第二次（已有 `task->has_saved_mask`） |
-| **4. 内核等别的线程** | `kernel_signal_stop_others`（`sys_signal.c:850`，execve 结束其他线程、快照冻结）、`kernel_signal_park`（`sys_signal.c:891`、`:896`，被停住的线程）、vfork 父进程的等待 | 变成调度器里的状态。被停住的线程就是"不可运行"。**`execve` 要拆阶段**：它执行到一半要等别人停下，而别人要由同一个线程去跑。这是设计量最大的一块 |
+| **4. 内核等别的线程** | `kernel_signal_stop_others`（`sys_signal.c:850`，execve 结束其他线程、快照冻结）、`kernel_signal_park`（`sys_signal.c:891`、`:896`，被停住的线程）、vfork 父进程的等待 | 变成调度器里的状态。被停住的线程就是"不可运行"。**`execve` 要拆阶段**：它执行到一半要等别人停下，而别人要由同一个线程去跑。设计见 `35-exec-phases.md` |
 
 **现状（M1）。** 第 1 至 3 类在 core 里的部分都已改成停下（窗口和每一种的做法见第 7.3.1 节）。还原地睡的有：
 - 宿主的 TCP、UDP 套接字（`core/net/socket.c`）：等 M4 拆套接字时一起改。
