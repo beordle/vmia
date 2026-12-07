@@ -10,6 +10,7 @@
 
 #include "block_harness.h"
 #include "arch/x86_64/window.h"
+#include "arch/x86_64/insn_policy.h"
 
 #include <sys/auxv.h>
 
@@ -21,6 +22,16 @@ enum {
 };
 static const uintptr_t WINDOW = (uintptr_t)UINT64_C(0x7e0000000000); // the window's base
 static unsigned char *ordinary, *windowed;
+
+// What guest memory holds as each run starts: a pattern, and at the top of the stack, which POP RSP
+// and LEAVE take, a stack pointer of the region.
+static unsigned char start_memory[REGION];
+
+static void init_start_memory(void) {
+    for (size_t at = 0; at < REGION; ++at) start_memory[at] = (unsigned char)(at * 7 + at / 4096);
+    uint64_t stack_top = GUEST_SP - 0x1000;
+    memcpy(start_memory + (GUEST_SP - GUEST), &stack_top, 8);
+}
 
 static __thread X86ThreadState *window_state __attribute__((tls_model("initial-exec")));
 
@@ -130,13 +141,9 @@ typedef struct {
     TestRegs regs;
 } Outcome;
 
-// Runs the case in one mode, from the registers and memory every run starts from.
-static void run_case(size_t i, int window, Outcome *out) {
-    unsigned char *memory = window ? windowed : ordinary;
-    for (size_t at = 0; at < REGION; ++at) memory[at] = (unsigned char)(at * 7 + at / 4096);
-    // The top of the stack, which POP RSP and LEAVE take: a stack pointer of the region.
-    uint64_t stack_top = GUEST_SP - 0x1000;
-    memcpy(memory + (GUEST_SP - GUEST), &stack_top, 8);
+// Runs the instruction in one mode, from the registers and memory every run starts from.
+static void run_bytes(const unsigned char *bytes, size_t len, int window, Outcome *out) {
+    memcpy(window ? windowed : ordinary, start_memory, REGION);
     reset();
     for (unsigned r = 0; r < 16; ++r) test_regs_in.gpr[r] = GUEST + 0x40000 + 0x1000 * r;
     test_regs_in.gpr[RCX] = 16; // a count for REP
@@ -145,7 +152,7 @@ static void run_case(size_t i, int window, Outcome *out) {
     test_regs_in.gpr[RSP] = GUEST_SP + (window ? WINDOW : 0);
     state.fs_base = GUEST + 0x90000;
     memset(out, 0, sizeof *out);
-    unsigned char *entry = translate_case(cases[i].bytes, cases[i].len, window);
+    unsigned char *entry = translate_case(bytes, len, window);
     if (!entry) {
         out->faulted = -1;
         return;
@@ -175,8 +182,8 @@ static int same_memory(void) {
 
 static void check_case(size_t i) {
     Outcome plain, window;
-    run_case(i, 0, &plain);
-    run_case(i, 1, &window);
+    run_bytes(cases[i].bytes, cases[i].len, 0, &plain);
+    run_bytes(cases[i].bytes, cases[i].len, 1, &window);
     // A fault's signal frame is on the stack it interrupted: memory is compared when neither did.
     int same = plain.faulted == window.faulted && plain.exit_rip == window.exit_rip &&
                !memcmp(&plain.regs, &window.regs, sizeof plain.regs) && (plain.faulted || same_memory());
@@ -196,6 +203,84 @@ static void check_case(size_t i) {
     ++check_failures;
 }
 
+// ---- Random instructions -------------------------------------------------------------------------
+
+// One instruction of a seeded generator's bytes that runs the same way twice: no branch, no system
+// instruction (the translator's), nothing that reads the time, randomness or the CPU's identity,
+// nothing that names RSP (whose arithmetic has the host's flags in a window: window.h), no STD
+// (the harness's C code runs with the flags the block leaves), and no
+// fs:/gs: (the guest's segment bases are the state's).
+static uint64_t rng = 0x9e3779b97f4a7c15u;
+static uint64_t next_random(void) {
+    rng ^= rng << 13, rng ^= rng >> 7, rng ^= rng << 17;
+    return rng;
+}
+
+static int usable(const unsigned char *b, const X86Decoded *d) {
+    if (d->len > 13 || d->has_fs || d->has_gs || x86_insn_system(d) != X86_SYSTEM_NONE) return 0;
+    // A string instruction with 32-bit addresses: the window mode does not place it (SIGILL).
+    if (d->has_67 && !d->has_vex && d->map == 0 && d->opcode >= 0xa4u && d->opcode <= 0xafu) return 0;
+    if (d->has_modrm && (modrm_reg(d) == 4 || ((d->modrm >> 6) == 3 && ((d->modrm & 7u) | (d->ext & 1u) << 3) == 4u)))
+        return 0;
+    if (d->has_vex && d->vvvv == 4) return 0;
+    if (d->map == 0) {
+        uint8_t op = d->opcode;
+        if ((op >= 0x70u && op <= 0x7fu) || (op >= 0xe0u && op <= 0xe3u) || op == 0xe8u || op == 0xe9u || op == 0xebu ||
+            op == 0xc2u || op == 0xc3u || op == 0xcau || op == 0xcbu || op == 0xcfu || op == 0xc8u || op == 0x9cu ||
+            op == 0x9du || (op >= 0x50u && op <= 0x5fu) || op == 0xffu || op == 0x8fu || op == 0x94u ||
+            op == 0xbcu || op == 0xccu || op == 0xcdu || op == 0xf4u || op == 0x6cu || op == 0x6du || op == 0x6eu ||
+            op == 0x6fu || op == 0x60u || op == 0x61u || op == 0xd6u || op == 0xfdu)
+            return 0;
+        if (op == 0xc7u && d->has_modrm && d->modrm == 0xf8u) return 0; // xbegin
+        if (op == 0xc9u && d->has_66) return 0; // 16-bit LEAVE: not placed (SIGILL)
+        // FLDENV, FLDCW, FRSTOR: x87 control state from memory, whose unmasked exceptions come at the
+        // next x87 instruction, wherever that is.
+        if (d->has_modrm && (d->modrm >> 6) != 3 && ((op == 0xd9u && ((d->modrm >> 3) & 7u) >= 4u &&
+                                                      ((d->modrm >> 3) & 7u) <= 5u) ||
+                                                     (op == 0xddu && ((d->modrm >> 3) & 7u) == 4u)))
+            return 0;
+    }
+    if (d->map == 1) {
+        uint8_t op = d->opcode;
+        if ((op >= 0x80u && op <= 0x8fu) || op == 0x31u || op == 0xa2u || op == 0x05u || op == 0x0bu || op == 0x01u ||
+            op == 0x00u || op == 0xc7u || op == 0xaeu || op == 0x07u || op == 0x34u || op == 0x35u || op == 0x33u ||
+            op == 0x0du || op == 0x18u || op == 0x1eu || op == 0x37u || op == 0xa0u || op == 0xa1u || op == 0xa8u ||
+            op == 0xa9u)
+            return 0;
+    }
+    (void)b;
+    return 1;
+}
+
+static void fuzz(size_t count) {
+    unsigned char bytes[16];
+    size_t tried = 0, run = 0;
+    while (run < count && tried < count * 1000) {
+        ++tried;
+        for (size_t i = 0; i < sizeof bytes; i += 8) {
+            uint64_t word = next_random();
+            memcpy(bytes + i, &word, 8);
+        }
+        X86Decoded d;
+        if (x86_decode(bytes, sizeof bytes, &d) || !usable(bytes, &d)) continue;
+        ++run;
+        // cmp rax, rax and fninit first: the instruction finds the same flags and x87 state in both runs.
+        unsigned char block[5 + sizeof bytes] = {0x48, 0x39, 0xc0, 0xdb, 0xe3};
+        memcpy(block + 5, bytes, d.len);
+        Outcome plain, window;
+        run_bytes(block, 5 + d.len, 0, &plain);
+        run_bytes(block, 5 + d.len, 1, &window);
+        if (plain.faulted == window.faulted && plain.exit_rip == window.exit_rip &&
+            !memcmp(&plain.regs, &window.regs, sizeof plain.regs) && (plain.faulted || same_memory()))
+            continue;
+        fprintf(stderr, "random:");
+        for (size_t i = 0; i < d.len; ++i) fprintf(stderr, " %02x", bytes[i]);
+        fprintf(stderr, ": the window's run differs (fault %d against %d)\n", window.faulted, plain.faulted);
+        ++check_failures;
+    }
+    printf("%zu random instructions\n", run);
+}
+
 int main(void) {
     if (!(getauxval(AT_HWCAP2) & 2)) { // HWCAP2_FSGSBASE
         printf("skipped: no FSGSBASE\n");
@@ -208,7 +293,7 @@ int main(void) {
     struct sigaction action = {.sa_handler = on_fault, .sa_flags = SA_ONSTACK};
     sigemptyset(&action.sa_mask);
     if (sigaltstack(&alternate, NULL) || sigaction(SIGSEGV, &action, NULL) || sigaction(SIGBUS, &action, NULL) ||
-        sigaction(SIGILL, &action, NULL)) {
+        sigaction(SIGILL, &action, NULL) || sigaction(SIGFPE, &action, NULL) || sigaction(SIGTRAP, &action, NULL)) {
         perror("sigaltstack");
         return 1;
     }
@@ -220,8 +305,10 @@ int main(void) {
         perror("mmap");
         return 1;
     }
+    init_start_memory();
     x86_window_state_offset = (int32_t)((intptr_t)&window_state - (intptr_t)rdfsbase());
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) check_case(i);
+    fuzz(5000);
     printf("%zu instructions\n", sizeof(cases) / sizeof(cases[0]));
     return check_result();
 }
