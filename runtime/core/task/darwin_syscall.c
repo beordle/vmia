@@ -844,6 +844,8 @@ static int darwin_receive_port_create(const GuestMemory *memory, DarwinAbiState 
 }
 
 enum {
+    DARWIN_MPO_CONTEXT_AS_GUARD = 1,
+    DARWIN_MPO_STRICT = 0x20,
     DARWIN_MPO_IMMOVABLE_RECEIVE = 0x80,
     DARWIN_MPO_SERVICE_PORT = 0x400,
     DARWIN_MPO_ENFORCE_REPLY_PORT = 0x2000,
@@ -908,6 +910,8 @@ enum {
 typedef struct {
     DarwinMachHeader header;
     uint32_t audit[8], reply_channel;
+    uint32_t backup_name;
+    uint64_t backup_guard;
 } DarwinMachEnvelope;
 
 typedef struct DarwinMachPacket {
@@ -916,6 +920,8 @@ typedef struct DarwinMachPacket {
     int from_channel;
     DarwinMachHeader header;
     uint32_t audit[8];
+    uint32_t backup_name;
+    uint64_t backup_guard;
     KernelChannelObjects objects;
     unsigned char body[];
 } DarwinMachPacket;
@@ -1330,8 +1336,13 @@ static int darwin_port_request_notification(KernelTask *task, const uint64_t arg
     if (type == DARWIN_MPO_SERVICE_PORT) {
         right.pad |= MACH_CHANNEL_SERVICE_RECEIVE | MACH_CHANNEL_SERVICE_RETURN;
         if (port->options & DARWIN_MPO_ENFORCE_REPLY_PORT) right.pad |= MACH_CHANNEL_SERVICE_REPLY;
+        if (port->options & DARWIN_MPO_CONTEXT_AS_GUARD) {
+            envelope.backup_name = port->name;
+            envelope.backup_guard = port->guard;
+        }
     }
     unsigned char packet[sizeof(envelope) + sizeof(count) + sizeof(right)];
+    _Static_assert(sizeof(packet) <= KERNEL_CHANNEL_BACKUP_MAX, "receive backup fits in its channel record");
     memcpy(packet, &envelope, sizeof(envelope));
     memcpy(packet + sizeof(envelope), &count, sizeof(count));
     memcpy(packet + sizeof(envelope) + sizeof(count), &right, sizeof(right));
@@ -1389,6 +1400,12 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
                 result = MACH_RECEIVE_INVALID_DATA;
                 break;
             }
+            if ((descriptor.pad & MACH_CHANNEL_SERVICE_RETURN) &&
+                (!darwin_manages_service_ports(task) ||
+                 (packet->backup_name && (!alias || alias->name != packet->backup_name)))) {
+                result = MACH_RECEIVE_INVALID_DATA;
+                break;
+            }
             uint32_t name = alias ? alias->name : darwin_mach_import(state, descriptor.name, 0);
             if (!name) {
                 result = DARWIN_KERN_NO_SPACE;
@@ -1439,6 +1456,11 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
                 port->options = DARWIN_MPO_SERVICE_PORT;
                 if (!(received[i].metadata & MACH_CHANNEL_SERVICE_RETURN)) port->options |= DARWIN_MPO_IMMOVABLE_RECEIVE;
                 if (received[i].metadata & MACH_CHANNEL_SERVICE_REPLY) port->options |= DARWIN_MPO_ENFORCE_REPLY_PORT;
+                // The returned service right regains its original manager's strict guard.
+                if ((received[i].metadata & MACH_CHANNEL_SERVICE_RETURN) && packet->backup_name) {
+                    port->options |= DARWIN_MPO_CONTEXT_AS_GUARD | DARWIN_MPO_STRICT;
+                    port->guard = packet->backup_guard;
+                }
             }
         }
     }
@@ -1497,6 +1519,8 @@ void kernel_darwin_poll_mach(KernelTask *task, const GuestHost *host, const Darw
                 }
             }
             memcpy(packet->audit, envelope.audit, sizeof(packet->audit));
+            packet->backup_name = envelope.backup_name;
+            packet->backup_guard = envelope.backup_guard;
             memcpy(packet->body, message + sizeof(envelope), body);
             darwin_mach_enqueue(task, host, darwin, port, packet);
         }
@@ -1584,6 +1608,8 @@ static int darwin_mach_prepare_prefix(KernelTask *task, const DarwinPort *port, 
         queued->envelope = (DarwinMachEnvelope){.header = packet->header};
         queued->envelope.header.remote_port = queued->envelope.header.local_port = 0;
         memcpy(queued->envelope.audit, packet->audit, sizeof(packet->audit));
+        queued->envelope.backup_name = packet->backup_name;
+        queued->envelope.backup_guard = packet->backup_guard;
         if (packet->header.remote_port) {
             DarwinPort *reply = darwin_port(&task->process->darwin, packet->header.remote_port);
             if (!reply || !reply->send_once_refs) return MACH_SEND_INVALID_RIGHT;
