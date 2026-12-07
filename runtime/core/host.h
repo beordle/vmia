@@ -14,6 +14,7 @@ struct KernelProcess;
 struct KernelTask;
 struct GuestFdResource;
 struct KernelHandoff;
+struct KernelExecStart;
 
 typedef struct HostThread {
     // Sleeps until process->signal_events is no longer `seen` (a signal was posted to the
@@ -82,7 +83,14 @@ typedef struct HostProc {
     // `record` (core/task/exec_record.h), with the record's handles. Called with the locks of
     // KSYS_LOCK_ALL held. Returns the new worker's host identity, which the process table has for
     // `pid` by then, or a negative errno.
-    int64_t (*start_exec)(struct KernelTask *task, int32_t pid, const struct KernelHandoff *record);
+    // A host that cannot start one at once (a new wasm memory, a module to instantiate) may answer
+    // -LINUX_EINPROGRESS when `start` is not NULL: it goes on with `record` and the handoff host
+    // it names, which stay as they are, and reports the end with kernel_exec_started(start, ...);
+    // the execve parks meanwhile, and the host calls kernel_exec_record_pending first as it runs
+    // the call again (refactor/35-exec-phases.md, vfork children). A host that always answers at
+    // once ignores `start`.
+    int64_t (*start_exec)(struct KernelTask *task, int32_t pid, const struct KernelHandoff *record,
+                          struct KernelExecStart *start);
 } HostProc;
 
 // Signal-driven I/O (core/fd/fasync.h).

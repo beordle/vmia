@@ -193,6 +193,13 @@ int kernel_signal_stop_others(KernelTask *task, KernelStopHow how);
 // kernel_signal_stop_others waiting looks again (two wait at once when an execve's begins during a
 // freeze's), and a parked execve's. Under the thread list's locks.
 void kernel_signal_stop_woken(KernelProcess *process);
+// The waits on the process's signal_events look again (HostThread.signal_posted): a parked wait
+// whose condition changed by other means than a signal (kernel_exec_started).
+void kernel_signal_events_changed(KernelProcess *process);
+// The parked wait's sleep on the process's signal_events (KernelParkWordWait, `context` the
+// KernelProcess): the host's (HostThread.wait_signal), until `deadline_ns`.
+int kernel_signal_word_wait(void *context, KernelTask *task, _Atomic uint32_t *events, uint32_t seen,
+                            int64_t deadline_ns);
 
 // Snapshots (core/snapshot/snapshot.h): kernel_signal_stop_others(freezer, KERNEL_STOP_PARK), after which
 // the process stays frozen until kernel_signal_thaw lets its threads go on.

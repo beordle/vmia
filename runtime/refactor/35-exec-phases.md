@@ -56,7 +56,13 @@ vfork 本身不算等待：子进程就在父线程上跑（`core/task/vfork.h`�
 **vfork 子进程的 execve**：
 - 子进程只有这一个线程，没有 B。
 - C 换成宿主新建一个进程来跑新程序（`kernel_exec_record_start` → `HostProc.start_exec`），之后线程回到父进程（`kernel_vfork_join`）。
-- 在浏览器上，新建进程可能是异步的：要新的 wasm 内存，可能还要实例化模块。所以 `start_exec` 可以回答"已经开始、尚未完成"，同时给出一个完成字。execve 就在这个字上停下，重做时取回保管的交接记录，再问一次。
+- 在浏览器上，新建进程可能是异步的：要新的 wasm 内存，可能还要实例化模块。所以 `start_exec` 可以回答"已经开始、尚未完成"。execve 就停下，重做时取回保管的交接记录，再问一次。
+  - 已实现（core 侧）：能停下时，core 把 `KernelExecStart`（交接记录和回答）交给 `start_exec`，并让 park 保管它。宿主回答 `-EINPROGRESS` 就接着用这份记录，做完时调 `kernel_exec_started(start, 结果)`。
+  - 等的是进程的 `signal_events` 字：`kernel_exec_started` 让它变一次（`kernel_signal_events_changed`），不另设完成字，宿主也不用多给等待原语。
+  - 这个等待已经过了不可回头点，只有它结束才算完（`kernel_park_hold_word_uninterruptible`）：信号只让它重做一次再停下。
+  - 重做时宿主在准备程序之前先调 `kernel_exec_record_pending`：有正在进行的启动，就由它收尾（`exec_started`：描述符、挂着的信号交给新进程，或失败时以 SIGSEGV 结束子进程）。
+  - 所有权：记录由调用（经 park）和宿主（从提问到 `kernel_exec_started`）共同持有，后放手的一方释放。线程先结束时，宿主仍可读完记录，之后不再唤醒谁。
+  - `kernel_exec_started` 在进程运行内核的那个线程上调（M:1 下就是调度器）。原生宿主总是当场回答，不用这一套。测试：`tests/core/test_exec_start.c`。
 - 前提：`start_exec` 开始之前，进程什么都没有提交。今天的 `kernel_exec_record_start` 已经把"可失败的、不需要宿主的"放在前面（它的注释写着 point of no return）。
 
 ## 4. 被停住的线程：安全点上的字等待
@@ -115,7 +121,7 @@ core 的策略不分宿主：A、B 能停下，C 不等待；被停住就返回�
      - 另一个线程正在跑 vfork 子进程时 execve，等子进程 exec 之后才继续；
      - 被 SIGKILL 时没有泄漏，check K 覆盖准备好的程序。
 3. **`kernel_signal_hold` 和 `kernel_ptrace_hold`**（已完成；ptrace 一半见第 4 节，还在投递内部）。纯重构，原生行为不变。测试：作业控制停止（smoke 的 SIGSTOP/SIGCONT 用例）、快照（L、M、`tests/windows/test_thread_stop.c`）、ptrace（`32-ptrace.md` 列出的测试）。
-4. **`start_exec` 的"已开始"回答**：接口和 core 的停下先做好，原生宿主不用。等 wasm 宿主（M4）真正需要时再接上。
+4. **`start_exec` 的"已开始"回答**（core 侧已完成，见第 3 节 vfork 子进程）：接口和 core 的停下先做好，原生宿主不用。等 wasm 宿主（M4）真正需要时再接上。
 
 做完 1 到 3，core 里就不再有"在宿主里睡着等别的线程"的地方。34-wasm.md 第 7.2 节第 4 类和"现状"一段相应更新。
 

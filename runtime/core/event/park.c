@@ -106,6 +106,11 @@ int64_t kernel_park_hold_word_killable(KernelTask *task, KernelParkWordWait wait
     return hold_word(task, wait_word, context, word, seen, deadline_ns);
 }
 
+int64_t kernel_park_hold_word_uninterruptible(KernelTask *task, KernelParkWordWait wait_word, void *context,
+                                              _Atomic uint32_t *word, uint32_t seen, int64_t deadline_ns) {
+    return hold_word(task, wait_word, context, word, seen, deadline_ns);
+}
+
 void kernel_hold_wait(KernelTask *task, const KernelHoldWait *wait) {
     wait->wait(wait->context, task, wait->word, wait->seen, wait->deadline_ns);
 }

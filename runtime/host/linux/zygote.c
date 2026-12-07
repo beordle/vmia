@@ -53,8 +53,9 @@ static int read_all(int fd, void *data, size_t size) {
     return 0;
 }
 
-int64_t linux_zygote_exec(struct KernelTask *task, int32_t pid, const KernelHandoff *record) {
-    (void)task;
+int64_t linux_zygote_exec(struct KernelTask *task, int32_t pid, const KernelHandoff *record,
+                          struct KernelExecStart *start) {
+    (void)task, (void)start; // it answers at once
     int reply[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, reply)) return -linux_errno_from_posix(errno);
     int fds[IPC_FD_LIMIT] = {reply[1]};

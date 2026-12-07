@@ -20,7 +20,8 @@ struct KernelHandoff;
 // holds during a system call, around a wait for signals. 0. `start_exec` is HostProc.start_exec,
 // the worker's clean workers (core/task/exec_record.h), or NULL for a worker without fork.
 int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block,
-                         int64_t (*start_exec)(KernelTask *task, int32_t pid, const struct KernelHandoff *record));
+                         int64_t (*start_exec)(KernelTask *task, int32_t pid, const struct KernelHandoff *record,
+                                              struct KernelExecStart *start));
 
 // The names of what the instance's processes share by name (the process table's events,
 // host/win32/children.h): NAME in the namespace the prefix begins. A worker's is

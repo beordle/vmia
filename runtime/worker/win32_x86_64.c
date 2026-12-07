@@ -1285,8 +1285,8 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
 }
 
 // HostProc.start_exec: a clean worker that runs exec record `record` as guest process `pid`.
-static int64_t start_exec(KernelTask *task, int32_t pid, const KernelHandoff *record) {
-    (void)task;
+static int64_t start_exec(KernelTask *task, int32_t pid, const KernelHandoff *record, KernelExecStart *start) {
+    (void)task, (void)start; // it answers at once
     WindowsSnapshot *snapshot = windows_snapshot_new();
     static ForkProcess process; // as spawn_child's
     int error = snapshot ? snapshot_worker(snapshot, &process, pid) : -LINUX_ENOMEM;

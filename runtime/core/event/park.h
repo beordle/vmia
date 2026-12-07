@@ -139,6 +139,10 @@ int64_t kernel_park_hold_word(struct KernelTask *task, KernelParkWordWait wait_w
 // signal it could take does not end the wait: the call runs again, and parks again.
 int64_t kernel_park_hold_word_killable(struct KernelTask *task, KernelParkWordWait wait_word, void *context,
                                        _Atomic uint32_t *word, uint32_t seen, int64_t deadline_ns);
+// The same for a wait nothing but its end finishes, as Linux's TASK_UNINTERRUPTIBLE (a vfork
+// child's execve past the point of no return, for its new worker): always KERNEL_PARK.
+int64_t kernel_park_hold_word_uninterruptible(struct KernelTask *task, KernelParkWordWait wait_word, void *context,
+                                              _Atomic uint32_t *word, uint32_t seen, int64_t deadline_ns);
 // Takes the reserved waits off their queues and lets go of what they keep.
 void kernel_park_drop(KernelParkWait *waits, size_t count);
 
