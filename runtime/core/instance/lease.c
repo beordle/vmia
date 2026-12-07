@@ -6,6 +6,7 @@
 #include "core/fd/file_lock.h"
 #include "core/instance/instance.h"
 #include "core/event/kernel_lock.h"
+#include "core/event/park.h"
 #include "core/task/sys_cred.h"
 #include "core/event/waiter.h"
 
@@ -268,6 +269,12 @@ int kernel_lease_break(KernelTask *task, const GuestFdResource *resource, uint64
         if (kflags & KOPEN_NONBLOCK) {
             result = -LINUX_EAGAIN; // EWOULDBLOCK, with the break started
             break;
+        }
+        // Where the call may park (an open, core/event/park.h), it parks until the next look and
+        // runs again: the breaks it started stay started, and it sends no notice twice.
+        if (kernel_park_may(task)) {
+            if (!kernel_park_reserve(task, 0)) return -LINUX_ENOMEM;
+            return (int)kernel_park_hold(task, 0, 0, NULL, deadline < now + POLL_NS ? deadline : now + POLL_NS);
         }
         if (!waiting) {
             kernel_blocker_init(&blocker);
