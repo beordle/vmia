@@ -374,46 +374,112 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
     return error;
 }
 
-#if defined(__linux__) && defined(SYS_openat2)
-// KernelFsOps.open_whole and stat_whole: openat2 walks the whole path and refuses every link
-// (RESOLVE_NO_SYMLINKS: but the last component's with O_PATH | O_NOFOLLOW, which opens the link
-// itself), and never leaves `dir` (RESOLVE_BENEATH, with no ".." in the path nor link to leave by).
-// 0 with the descriptor in *out, or the error as the open's answer (-ENOENT, -ENOTDIR) or
-// KERNEL_FS_WALK.
-static int open_no_links(const DirFs *fs, KernelFsNode dir, const char *path, int flags, int *out) {
-    if (no_openat2 || flags < 0) return KERNEL_FS_WALK;
-    struct {
-        uint64_t flags, mode, resolve;
-    } how = {.flags = (uint64_t)(unsigned)flags,
-             .resolve = 0x08 /* RESOLVE_BENEATH */ | 0x04 /* RESOLVE_NO_SYMLINKS */ | 0x02 /* RESOLVE_NO_MAGICLINKS */};
+#if (defined(__linux__) && defined(SYS_openat2)) || defined(O_NOFOLLOW_ANY)
+#define WHOLE_PATHS 1
+#ifdef O_PATH
+#define PATH_ONLY O_PATH
+#else
+#define PATH_ONLY 0
+#endif
+// KernelFsOps.open_whole and stat_whole: the host walks the whole path and refuses every link
+// (Linux: openat2 with RESOLVE_NO_SYMLINKS, but the last component's with O_PATH | O_NOFOLLOW,
+// which opens the link itself; macOS: O_NOFOLLOW_ANY), and so never leaves `dir`: the path has no
+// ".." and no link to leave by (Linux also says so, RESOLVE_BENEATH). The descriptor, or -1 with
+// errno.
+static int open_no_links(const DirFs *fs, int dir, const char *path, int flags) {
     // Opening a FIFO waits for the other end.
-    if (!(flags & O_PATH)) block_begin(fs);
-    int fd = (int)syscall(SYS_openat2, (int)dir.handle, path, &how, sizeof(how));
-    int error = fd < 0 ? errno : 0;
-    if (!(flags & O_PATH)) block_end(fs);
-    if (error == ENOSYS) no_openat2 = 1;
-    if (error) return error == ENOENT || error == ENOTDIR ? -linux_errno_from_posix(error) : KERNEL_FS_WALK;
-    *out = fd;
-    return 0;
+    int waits = !(flags & PATH_ONLY);
+    if (waits) block_begin(fs);
+#ifdef __linux__
+    int fd = -1;
+    if (no_openat2) {
+        errno = ENOSYS;
+    } else {
+        struct {
+            uint64_t flags, mode, resolve;
+        } how = {.flags = (uint64_t)(unsigned)flags,
+                 .resolve = 0x08 /* RESOLVE_BENEATH */ | 0x04 /* RESOLVE_NO_SYMLINKS */ | 0x02 /* RESOLVE_NO_MAGICLINKS */};
+        fd = (int)syscall(SYS_openat2, dir, path, &how, sizeof(how));
+        if (fd < 0 && errno == ENOSYS) no_openat2 = 1;
+    }
+#else
+    int fd = openat(dir, path, flags | O_NOFOLLOW_ANY);
+#endif
+    int error = errno;
+    if (waits) block_end(fs);
+    errno = error;
+    return fd;
 }
 
-static int fs_open_whole(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, KernelOpened *out) {
+// What a whole path's failure `error` (an errno) tells core/: the open's answer, or to walk.
+static int whole_failure(int error) {
+    return error == ENOENT || error == ENOTDIR ? -linux_errno_from_posix(error) : KERNEL_FS_WALK;
+}
+
+// The directory that holds the last component of `path`, in one call: *parent (closed with
+// close_parent) and the last component's name. 0 or whole_failure's.
+static int open_parent(const DirFs *fs, KernelFsNode dir, const char *path, int *parent, const char **last) {
+    const char *slash = strrchr(path, '/');
+    *parent = (int)dir.handle;
+    *last = slash ? slash + 1 : path;
+    if (!slash) return 0;
+    char prefix[KERNEL_PATH_MAX];
+    memcpy(prefix, path, (size_t)(slash - path));
+    prefix[slash - path] = 0;
+    *parent = open_no_links(fs, (int)dir.handle, prefix, DIRECTORY_FLAGS);
+    return *parent < 0 ? whole_failure(errno) : 0;
+}
+
+static void close_parent(KernelFsNode dir, int parent) {
+    if (parent != (int)dir.handle) close(parent);
+}
+
+// KERNEL_FS_LINK with the target of link `last` in `parent`, or KERNEL_FS_WALK.
+static int read_link(int parent, const char *last, KernelFsLink *link) {
+    ssize_t size = link ? readlinkat(parent, last, link->target, sizeof(link->target)) : -1;
+    if (size < 0 || (size_t)size >= sizeof(link->target)) return KERNEL_FS_WALK;
+    link->target[size] = 0;
+    link->length = (size_t)size;
+    return KERNEL_FS_LINK;
+}
+
+static int fs_open_whole(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, KernelOpened *out,
+                         KernelFsLink *link) {
     DirFs *fs = opaque;
     *out = (KernelOpened){0};
-    int fd, error = open_no_links(fs, dir, path, host_open_flags(kflags), &fd);
-    return error ? error : host_file_open(fd, fs, fs->block, &out->resource);
+    int flags = host_open_flags(kflags);
+    if (flags < 0) return KERNEL_FS_WALK;
+    int fd = open_no_links(fs, (int)dir.handle, path, flags);
+    if (fd >= 0) return host_file_open(fd, fs, fs->block, &out->resource);
+    int error = errno;
+    if (error != ELOOP || (flags & O_NOFOLLOW)) return whole_failure(error);
+    // A link: the last component, which the open follows, or one before it (core/ walks).
+    int parent;
+    const char *last;
+    if (open_parent(fs, dir, path, &parent, &last)) return KERNEL_FS_WALK;
+    int result = read_link(parent, last, link);
+    close_parent(dir, parent);
+    return result;
 }
 
-static int fs_stat_whole(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
-    int fd, error = open_no_links(opaque, dir, path, O_PATH | O_CLOEXEC | (nofollow ? O_NOFOLLOW : 0), &fd);
+// The directory first, then the last component in it: a link there is told by its stat, without
+// a failure first.
+static int fs_stat_whole(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out,
+                         KernelFsLink *link) {
+    int parent;
+    const char *last;
+    int error = open_parent(opaque, dir, path, &parent, &last);
     if (error) return error;
     struct stat status;
-    error = fstat(fd, &status) ? failure() : 0;
-    if (!error) {
+    if (fstatat(parent, last, &status, AT_SYMLINK_NOFOLLOW)) {
+        error = whole_failure(errno);
+    } else if (S_ISLNK(status.st_mode) && !nofollow) {
+        error = read_link(parent, last, link);
+    } else {
         host_stat_to_kernel(&status, out);
-        host_owner_apply_at(fd, ".", 0, out);
+        host_owner_apply_at(parent, last, 1, out);
     }
-    close(fd);
+    close_parent(dir, parent);
     return error;
 }
 #endif
@@ -733,7 +799,7 @@ static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
 const KernelFsOps dir_fs_ops = {
     .concurrent = 1,
     .open = fs_open,
-#if defined(__linux__) && defined(SYS_openat2)
+#ifdef WHOLE_PATHS
     .open_whole = fs_open_whole,
     .stat_whole = fs_stat_whole,
 #endif

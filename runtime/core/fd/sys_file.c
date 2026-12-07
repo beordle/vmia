@@ -108,10 +108,13 @@ static int fallback_path(const KernelPath *path, char *out, size_t cap) {
 
 static int read_only(const KernelPath *path) { return (path->mount->flags & KERNEL_MOUNT_READ_ONLY) != 0; }
 
-static int open_resolved(const KernelPath *path, uint64_t kflags, uint32_t mode, KernelOpened *out) {
+// With `link`, a whole path (KernelPath.whole) whose last component is a link to follow answers
+// KERNEL_FS_LINK with its target there; without, the walk by component follows it.
+static int open_resolved_link(const KernelPath *path, uint64_t kflags, uint32_t mode, KernelOpened *out,
+                              KernelFsLink *link) {
     const KernelMount *mount = path->mount;
     *out = (KernelOpened){0};
-    if (path->whole) return mount->ops->open_whole(mount->fs, path->node, path->rest, kflags, out);
+    if (path->whole) return mount->ops->open_whole(mount->fs, path->node, path->rest, kflags, out, link);
     if (!mount->ops->open) return -LINUX_ENOENT;
     int error = mount->ops->open(mount->fs, path->node, path->rest, kflags, mode, out);
     const KernelMount *lower = mount->fallback;
@@ -124,6 +127,10 @@ static int open_resolved(const KernelPath *path, uint64_t kflags, uint32_t mode,
     return error;
 }
 
+static int open_resolved(const KernelPath *path, uint64_t kflags, uint32_t mode, KernelOpened *out) {
+    return open_resolved_link(path, kflags, mode, out, NULL);
+}
+
 static int stat_resource(const GuestFdResource *resource, KernelStat *out) {
     if (resource->ops && resource->ops->stat) return resource->ops->stat(resource->metadata, out);
     // An object without an inode of its own, as Linux reports anonymous inodes.
@@ -131,9 +138,9 @@ static int stat_resource(const GuestFdResource *resource, KernelStat *out) {
     return 0;
 }
 
-static int stat_resolved(const KernelPath *path, int nofollow, KernelStat *out) {
+static int stat_resolved_link(const KernelPath *path, int nofollow, KernelStat *out, KernelFsLink *link) {
     const KernelMount *mount = path->mount;
-    if (path->whole) return mount->ops->stat_whole(mount->fs, path->node, path->rest, nofollow, out);
+    if (path->whole) return mount->ops->stat_whole(mount->fs, path->node, path->rest, nofollow, out, link);
     if (!mount->ops->stat) return -LINUX_ENOENT;
     int result = mount->ops->stat(mount->fs, path->node, path->rest, nofollow, out);
     const KernelMount *lower = mount->fallback;
@@ -155,10 +162,20 @@ static int stat_resolved(const KernelPath *path, int nofollow, KernelStat *out) 
     return result;
 }
 
-// Whether a call on a whole path (KERNEL_PATH_WHOLE) resolves it again by component for `error`,
-// which is then not the call's answer.
-static int walk_instead(const KernelPath *path, int error) {
-    return path->whole && error && error != -LINUX_ENOENT && error != -LINUX_ENOTDIR;
+static int stat_resolved(const KernelPath *path, int nofollow, KernelStat *out) {
+    return stat_resolved_link(path, nofollow, out, NULL);
+}
+
+// After a call on a whole path (KERNEL_PATH_WHOLE) gave `error`: 0 when that is the call's answer;
+// else what the caller resolves next, *name (KERNEL_PATH_MAX bytes) with *whole as it should be
+// (KERNEL_FS_WALK, or a link's target after KERNEL_FS_LINK), and the path is released. `links`
+// counts the links followed so: past KERNEL_LINKS_MAX, the walk by component finds the loop.
+static int resolve_again(KernelPath *path, int error, const KernelFsLink *link, char *name, unsigned *whole,
+                         unsigned *links) {
+    if (!path->whole || !error || error == -LINUX_ENOENT || error == -LINUX_ENOTDIR) return 0;
+    if (error != KERNEL_FS_LINK || ++*links > KERNEL_LINKS_MAX || kernel_path_relink(path, link, name)) *whole = 0;
+    kernel_path_release(path);
+    return 1;
 }
 
 // stat of a path argument, with AT_EMPTY_PATH and a trailing slash. `mount` is where the path
@@ -188,19 +205,16 @@ static int stat_at(KernelFiles *files, const GuestMemory *memory, uint64_t dirfd
         return stat_file(files, (int)dirfd, out);
     }
     KernelPath path;
-    unsigned whole = KERNEL_PATH_WHOLE;
+    KernelFsLink link;
+    unsigned whole = KERNEL_PATH_WHOLE, links = 0;
 again:
     error = kernel_path_resolve(files, (int)dirfd, name,
                                 (flags & KERNEL_AT_EMPTY_PATH ? KERNEL_PATH_EMPTY_OK : 0) |
                                     (flags & KERNEL_AT_SYMLINK_NOFOLLOW ? 0 : KERNEL_PATH_FOLLOW) | whole,
                                 &path);
     if (error) return error;
-    error = stat_resolved(&path, (flags & KERNEL_AT_SYMLINK_NOFOLLOW) && !path.trailing_slash, out);
-    if (walk_instead(&path, error)) {
-        kernel_path_release(&path);
-        whole = 0;
-        goto again;
-    }
+    error = stat_resolved_link(&path, (flags & KERNEL_AT_SYMLINK_NOFOLLOW) && !path.trailing_slash, out, &link);
+    if (resolve_again(&path, error, &link, name, &whole, &links)) goto again;
     if (!error && path.trailing_slash && !is_directory(out)) error = -LINUX_ENOTDIR;
     if (mount) *mount = path.mount;
     kernel_path_release(&path);
@@ -419,8 +433,9 @@ static int64_t sys_openat(KernelFiles *files, const GuestMemory *memory, const u
     int error = guest_copy_string(memory, args[1], name, sizeof(name));
     if (error) return error;
     // An open that makes nothing may leave a deep path to its file system (KERNEL_PATH_WHOLE).
-    unsigned whole = kflags & KOPEN_CREAT ? 0 : KERNEL_PATH_WHOLE;
+    unsigned whole = kflags & KOPEN_CREAT ? 0 : KERNEL_PATH_WHOLE, links = 0;
     KernelPath path;
+    KernelFsLink link;
 again:
     error = kernel_path_resolve(files, (int)args[0], name, follow | whole, &path);
     if (error) return error;
@@ -446,12 +461,8 @@ again:
             return error ? error : kernel_files_install(files->table, &opened, kflags);
         }
     }
-    if (!error) error = open_resolved(&path, kflags, mode, &opened);
-    if (walk_instead(&path, error)) {
-        kernel_path_release(&path);
-        whole = 0;
-        goto again;
-    }
+    if (!error) error = open_resolved_link(&path, kflags, mode, &opened, &link);
+    if (resolve_again(&path, error, &link, name, &whole, &links)) goto again;
     if (!error && creating) stamp_owner(&path, 1, &dir, have_dir);
     if (!error && (kflags & KOPEN_CREAT)) kernel_path_changed(&path);
     kernel_path_release(&path);
