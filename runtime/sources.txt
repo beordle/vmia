@@ -304,6 +304,7 @@ host/darwin/unnamed.c
 [macos-worker]
 worker/darwin_aarch64.c
 host/darwin/fixed_native.c
+host/darwin/shadow_share.c
 
 # The launcher holds the guest's host directories as DirFs (host/darwin/rootfs.h), and is built with the
 # core section for them.
