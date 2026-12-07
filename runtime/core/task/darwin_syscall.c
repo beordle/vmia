@@ -61,6 +61,14 @@ static int64_t darwin_open(KernelTask *task, const GuestHost *host, GuestSyscall
         call->args[2] &= ~(uint64_t)DARWIN_O_NOFOLLOW_ANY;
         if (call->args[2] & DARWIN_O_NOFOLLOW) return -LINUX_EINVAL;
     }
+    if (call->args[2] & DARWIN_O_EXEC) {
+        const uint64_t open_flags = call->args[2];
+        if (!(open_flags & DARWIN_O_DIRECTORY)) return -LINUX_EOPNOTSUPP;
+        if (open_flags & (DARWIN_O_ACCMODE | DARWIN_O_CREAT | DARWIN_O_TRUNC | DARWIN_O_EVTONLY))
+            return -LINUX_EINVAL;
+        flags |= KERNEL_OPEN_SEARCH;
+        call->args[2] = (open_flags & ~DARWIN_O_EXEC) | DARWIN_O_EVTONLY;
+    }
     int error = darwin_open_flags(call->args[2], &call->args[2]);
     if (error) return error;
     if (guard)
@@ -2007,9 +2015,13 @@ static int darwin_task_info(KernelTask *task, uint64_t address, uint32_t local, 
 }
 
 static int64_t darwin_proc_info(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
-    enum { PIDINFO = 2, SETCONTROL = 5, SELFSET_THREADNAME = 2, THREAD_NAME_MAX = 64,
-           BSD_INFO = 3, UNIQUE_ID = 17, BSD_UNIQUE = 18, LP64 = 0x10, INEXIT = 4,
+    enum { PIDINFO = 2, SETCONTROL = 5, DIRTYCONTROL = 8, SELFSET_THREADNAME = 2, THREAD_NAME_MAX = 64,
+           BSD_INFO = 3, BSD_SHORT = 13, UNIQUE_ID = 17, BSD_UNIQUE = 18,
+           LP64 = 0x10, INEXIT = 4, EXECED = 0x4000,
            RUNNING = 2, STOPPED = 4, ZOMBIE = 5 };
+    if (args[0] == DIRTYCONTROL)
+        return kernel_ptable_darwin_dirty(kernel_cred_table(task->process), task->process->pid, (int32_t)args[1],
+                                         kernel_task_cred(task), (uint32_t)args[2], (uint32_t)args[3]);
     if (args[0] == SETCONTROL && args[2] == SELFSET_THREADNAME) {
         if (args[1] != (uint64_t)kernel_getpid(task)) return -LINUX_EINVAL;
         char name[THREAD_NAME_MAX] = {0};
@@ -2019,10 +2031,15 @@ static int64_t darwin_proc_info(KernelTask *task, const GuestHost *host, const u
         kernel_task_set_comm(task, name);
         return 0;
     }
-    if (args[0] != PIDINFO || (args[2] != BSD_INFO && args[2] != UNIQUE_ID && args[2] != BSD_UNIQUE))
-        return -LINUX_ENOSYS;
-    size_t size = args[2] == UNIQUE_ID ? sizeof(DarwinProcUniqueInfo) :
-                  args[2] == BSD_INFO ? sizeof(DarwinProcBsdInfo) : sizeof(DarwinProcBsdUniqueInfo);
+    if (args[0] != PIDINFO) return -LINUX_ENOSYS;
+    size_t size;
+    switch (args[2]) {
+    case BSD_INFO: size = sizeof(DarwinProcBsdInfo); break;
+    case BSD_SHORT: size = sizeof(DarwinProcBsdShortInfo); break;
+    case UNIQUE_ID: size = sizeof(DarwinProcUniqueInfo); break;
+    case BSD_UNIQUE: size = sizeof(DarwinProcBsdUniqueInfo); break;
+    default: return -LINUX_ENOSYS;
+    }
     if (args[5] < size) return -LINUX_ENOMEM;
     if (!args[1] || args[1] > INT32_MAX) return -LINUX_ESRCH;
     int32_t visible = (int32_t)args[1];
@@ -2031,7 +2048,7 @@ static int64_t darwin_proc_info(KernelTask *task, const GuestHost *host, const u
     const KernelCredentials *caller = kernel_task_cred(task);
     KernelPidRecord record = {.id = visible, .state = KERNEL_PID_RUNNING, .cred = *caller};
     if (table) {
-        const KernelCredentials *same_user = self || args[2] == UNIQUE_ID ? NULL : caller;
+        const KernelCredentials *same_user = !self && (args[2] == BSD_INFO || args[2] == BSD_UNIQUE) ? caller : NULL;
         int error = kernel_ptable_visible_process(table, task->process->pid, visible, args[3] != 0, same_user, &record);
         if (error) return error;
     } else if (self) {
@@ -2050,6 +2067,7 @@ static int64_t darwin_proc_info(KernelTask *task, const GuestHost *host, const u
         const KernelCredentials *cred = self ? caller : &record.cred;
         DarwinProcBsdInfo *bsd = &info.bsd;
         bsd->flags = LP64 | (record.exiting || record.state == KERNEL_PID_ZOMBIE ? INEXIT : 0);
+        if (record.flags & KERNEL_PID_EXECED) bsd->flags |= EXECED;
         bsd->status = record.state == KERNEL_PID_STOPPED ? STOPPED : record.state == KERNEL_PID_ZOMBIE ? ZOMBIE : RUNNING;
         if (record.state == KERNEL_PID_ZOMBIE) bsd->exit_status = kernel_darwin_wait_status(record.status);
         bsd->pid = (uint32_t)record.id;
@@ -2060,12 +2078,22 @@ static int64_t darwin_proc_info(KernelTask *task, const GuestHost *host, const u
         bsd->real_gid = kernel_cred_guest_id(task, KERNEL_GID_MAP, cred->gid);
         bsd->saved_uid = kernel_cred_guest_id(task, KERNEL_UID_MAP, cred->suid);
         bsd->saved_gid = kernel_cred_guest_id(task, KERNEL_GID_MAP, cred->sgid);
+        bsd->pgid = (uint32_t)record.pgid;
+        if (args[2] == BSD_SHORT) {
+            DarwinProcBsdShortInfo short_info = {
+                .pid = bsd->pid, .parent_pid = bsd->parent_pid, .pgid = bsd->pgid, .status = bsd->status,
+                .flags = bsd->flags, .uid = bsd->uid, .gid = bsd->gid, .real_uid = bsd->real_uid, .real_gid = bsd->real_gid,
+                .saved_uid = bsd->saved_uid, .saved_gid = bsd->saved_gid,
+            };
+            memcpy(short_info.comm, record.comm, sizeof(short_info.comm));
+            int error = guest_copy_out(task->process->memory, args[4], &short_info, sizeof(short_info));
+            return error ? error : (int64_t)size;
+        }
         bsd->terminal = UINT32_MAX;
         if (self)
             for (int fd = guest_fd_next(host->files, 0); fd >= 0; fd = guest_fd_next(host->files, fd + 1))
                 ++bsd->open_files;
         memcpy(bsd->comm, record.comm, sizeof(bsd->comm));
-        bsd->pgid = (uint32_t)record.pgid;
         if (record.start_ns) {
             int64_t started = kernel_clock_realtime_ns() - (kernel_clock_monotonic_ns() - (int64_t)record.start_ns);
             if (started > 0) {
@@ -3697,6 +3725,17 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         call.args[2] = 0;
         call.number = 35;
         break;
+    case 472: { // unlinkat
+        if (args[2] & ~(uint64_t)(DARWIN_AT_REMOVEDIR | DARWIN_AT_SYMLINK_NOFOLLOW_ANY)) {
+            result.value = -LINUX_EINVAL;
+            break;
+        }
+        if ((int)args[0] == DARWIN_AT_FDCWD) call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
+        call.args[2] = args[2] & DARWIN_AT_REMOVEDIR ? KERNEL_AT_REMOVEDIR : 0;
+        unsigned path_flags = args[2] & DARWIN_AT_SYMLINK_NOFOLLOW_ANY ? KERNEL_PATH_NO_SYMLINKS : 0;
+        result.value = kernel_files_unlinkat(host->kernel_files, memory, call.args, path_flags);
+        break;
+    }
     case 12: call.number = 49; break;          // chdir
     case 16: case 364: // chown, lchown
         call.args[3] = args[2];
@@ -3793,6 +3832,10 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         call.args[2] = args[1];
         call.args[1] = args[0];
         call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
+        call.number = 34;
+        break;
+    case 475: // mkdirat
+        if ((int)args[0] == DARWIN_AT_FDCWD) call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
         call.number = 34;
         break;
     case 147: // setsid has no arguments

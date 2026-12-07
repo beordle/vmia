@@ -995,6 +995,12 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
             dprintf(engine.diagnostic_fd, "elfrun Darwin mkdir path=%s -> %lld worker=%d\n",
                     path, (long long)result.value, getpid());
     }
+    if (engine.trace && number == 381 && result.value == -LINUX_ENOSYS) {
+        char policy[64];
+        if (!guest_copy_string(engine.memory, arch->saved_x[0], policy, sizeof(policy)))
+            dprintf(engine.diagnostic_fd, "elfrun Darwin MAC policy=%s call=%u worker=%d\n",
+                    policy, (uint32_t)arch->saved_x[1], getpid());
+    }
     if (engine.trace && number == 244 && result.value < 0) {
         char path[DARWIN_PATH_MAX];
         uint64_t descriptor[18] = {0};

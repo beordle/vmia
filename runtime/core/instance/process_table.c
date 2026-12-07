@@ -974,6 +974,65 @@ int kernel_ptable_darwin_responsibility(KernelProcessTable *table, int32_t obser
     return error;
 }
 
+static int darwin_dirty_change(KernelPidRecord *process, int self, uint32_t operation, uint32_t flags) {
+    enum {
+        TRACKED = 1, ALLOWS_IDLE_EXIT = 2, DEFER = 4, LAUNCH_IN_PROGRESS = 8, DEFER_ALWAYS = 0x10,
+        SHUTDOWN_ON_CLEAN = 0x20, IS_DIRTY = 0x100, REPORT_DIRTY = 4,
+        DEFERRALS = DEFER | DEFER_ALWAYS,
+    };
+    uint16_t state = process->darwin_dirty_flags;
+    if (operation != KERNEL_DARWIN_DIRTY_GET && process->exiting) return -LINUX_EBUSY;
+    switch (operation) {
+    case KERNEL_DARWIN_DIRTY_TRACK:
+        if (flags & SHUTDOWN_ON_CLEAN) return -LINUX_EOPNOTSUPP; // requires an idle termination policy
+        if (flags & ~(TRACKED | ALLOWS_IDLE_EXIT | DEFERRALS | LAUNCH_IN_PROGRESS) ||
+            ((flags & (ALLOWS_IDLE_EXIT | LAUNCH_IN_PROGRESS)) && !(flags & TRACKED)) ||
+            ((flags & DEFERRALS) && (!(flags & ALLOWS_IDLE_EXIT) || (flags & DEFERRALS) == DEFERRALS)))
+            return -LINUX_EINVAL;
+        process->darwin_dirty_flags = state | flags;
+        return 0;
+    case KERNEL_DARWIN_DIRTY_SET:
+        if (!self) return -LINUX_EOPNOTSUPP; // remote dirty updates participate in shutdown
+        if (!(state & TRACKED)) return -LINUX_EINVAL;
+        if (!!flags == !!(state & IS_DIRTY)) return -LINUX_EALREADY;
+        process->darwin_dirty_flags = flags ? state | IS_DIRTY : state & ~IS_DIRTY;
+        return 0;
+    case KERNEL_DARWIN_DIRTY_GET:
+        return (state & (TRACKED | ALLOWS_IDLE_EXIT | LAUNCH_IN_PROGRESS)) |
+               (state & IS_DIRTY ? REPORT_DIRTY : 0);
+    case KERNEL_DARWIN_DIRTY_CLEAR:
+        if (!(state & TRACKED) || !(flags & (LAUNCH_IN_PROGRESS | DEFERRALS))) return -LINUX_EINVAL;
+        if (flags & DEFERRALS) state &= ~DEFERRALS;
+        if (flags & LAUNCH_IN_PROGRESS) state &= ~LAUNCH_IN_PROGRESS;
+        process->darwin_dirty_flags = state;
+        return 0;
+    default:
+        return -LINUX_EINVAL;
+    }
+}
+
+int kernel_ptable_darwin_dirty(KernelProcessTable *table, int32_t observer, int32_t target,
+                              const KernelCredentials *caller, uint32_t operation, uint32_t flags) {
+    if (!table) return -LINUX_EOPNOTSUPP;
+    lock(table);
+    KernelPidTable *records = table->records;
+    int32_t pid = pidns_resolve(records, pidns_for(records, observer), target);
+    KernelPidRecord *process = find_process(records, pid);
+    int result = -LINUX_ESRCH;
+    if (process && (operation == KERNEL_DARWIN_DIRTY_GET || process->state != KERNEL_PID_ZOMBIE)) {
+        const int self = observer == pid;
+        result = 0;
+        if (!self && operation == KERNEL_DARWIN_DIRTY_TRACK && process->parent != observer &&
+            !kernel_userns_capable(&records->user_namespaces, caller, process->cred.user_namespace, KERNEL_CAP_KILL))
+            result = -LINUX_EPERM;
+        if (!self && (operation == KERNEL_DARWIN_DIRTY_SET || operation == KERNEL_DARWIN_DIRTY_CLEAR))
+            result = kernel_cred_may_signal(caller, process->cred.uid, process->cred.suid, 9, 0);
+        if (!result) result = darwin_dirty_change(process, self, operation, flags);
+    }
+    unlock(table);
+    return result;
+}
+
 static KernelProcessWatch *process_watch(KernelPidTable *records, const KernelPidRecord *owner, unsigned watch) {
     if (!owner || !watch || watch > records->process_watches_used) return NULL;
     KernelProcessWatch *record = &records->process_watches[watch - 1];
