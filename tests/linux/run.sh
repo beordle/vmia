@@ -435,6 +435,11 @@ expect "shadow-jit-burst" 0 timeout 120 "$worker" "$out/jit" burst
 expect_line "shadow-jit-burst" stdout 'ok burst 2000'
 expect "shadow-jit-dual" 0 timeout 120 "$worker" "$out/jit" dual 5000
 expect_line "shadow-jit-dual" stdout 'ok dual 5000'
+# More blocks than the lookup table holds, translated while three threads call ones already run:
+# the misses look in the block buckets without the engine's lock while they double.
+expect "shadow-jit-grow" 0 timeout 120 env ELFRUN_SHADOW_STATS=1 "$worker" "$out/jit" grow
+expect_line "shadow-jit-grow" stdout 'ok grow 200000'
+expect_line "shadow-jit-grow" stderr '.* bucket_bytes=2097152 .*'
 
 # The host's own programs, through its dynamic linker.
 expect "shadow-host-echo" 0 "$worker" /bin/echo dynamic echo

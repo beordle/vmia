@@ -41,6 +41,13 @@
 //                   another: rewrites a function in one through its writable view N times (default
 //                   20000) while threads call it and a function of the other file, and the main
 //                   thread changes the protection of memory of neither now and then.
+//   jit grow [N]    writes N functions (default 200000) into memory it then makes read-execute, and
+//                   runs them one after another, each a block the engine translates, while three
+//                   threads call ones already run, at random and the newest, through one call
+//                   site: more blocks than the lookup table holds, so calls it misses look in the
+//                   engine's block buckets without its lock while they double (engine/shadow/
+//                   x86_64.c, grow_buckets_locked), and each call must return its own function's
+//                   value.
 
 #define _GNU_SOURCE
 #include <pthread.h>
@@ -625,6 +632,50 @@ static int run_dual(long rounds) {
     return 0;
 }
 
+// grow: the value function i returns, and how far the main thread has run them.
+static int grow_value(long i) { return (int)(i * 7 + 3); }
+static unsigned char *grow_code;
+static atomic_long grow_ran, grow_wrong, grow_calls_meanwhile;
+enum { GROW_CALLERS = 3, GROW_STRIDE = 16 };
+
+static void *grow_caller(void *argument) {
+    uint64_t x = 0x9e3779b97f4a7c15u * (uint64_t)((intptr_t)argument + 1);
+    while (!atomic_load_explicit(&stop, memory_order_relaxed)) {
+        long ran = atomic_load_explicit(&grow_ran, memory_order_acquire);
+        if (!ran) continue;
+        x = x * 6364136223846793005u + 1442695040888963407u;
+        long i = (x >> 33) % 2 ? ran - 1 : (long)((x >> 1) % (uint64_t)ran);
+        if (call_site((Generated)(grow_code + i * GROW_STRIDE)) != grow_value(i)) atomic_fetch_add(&grow_wrong, 1);
+        if (atomic_load_explicit(&grow_ran, memory_order_relaxed) == ran)
+            atomic_fetch_add_explicit(&grow_calls_meanwhile, 1, memory_order_relaxed);
+    }
+    return NULL;
+}
+
+static int run_grow(long count) {
+    size_t size = ((size_t)count * GROW_STRIDE + PAGE - 1) / PAGE * PAGE;
+    grow_code = map_code(size);
+    if (!grow_code) return failed("grow", "mmap", 0);
+    for (long i = 0; i < count; ++i) emit_return(grow_code + i * GROW_STRIDE, grow_value(i));
+    if (mprotect(grow_code, size, PROT_READ | PROT_EXEC)) return failed("grow", "mprotect", 0);
+    pthread_t callers[GROW_CALLERS];
+    for (int i = 0; i < GROW_CALLERS; ++i)
+        if (pthread_create(&callers[i], NULL, grow_caller, (void *)(intptr_t)i)) return failed("grow", "pthread_create", i);
+    long wrong = 0;
+    for (long i = 0; i < count; ++i) {
+        if (call_site((Generated)(grow_code + i * GROW_STRIDE)) != grow_value(i) && !wrong++)
+            printf("grow: function %ld returned something else\n", i);
+        atomic_store_explicit(&grow_ran, i + 1, memory_order_release);
+    }
+    atomic_store(&stop, 1);
+    for (int i = 0; i < GROW_CALLERS; ++i) pthread_join(callers[i], NULL);
+    if (wrong) return failed("grow", "the main thread ran wrong code", wrong);
+    if (atomic_load(&grow_wrong)) return failed("grow", "a caller ran wrong code", atomic_load(&grow_wrong));
+    if (!atomic_load(&grow_calls_meanwhile)) return failed("grow", "no caller called while functions were added", 0);
+    printf("ok grow %ld\n", count);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     long count = argc > 2 ? atol(argv[2]) : 20000;
@@ -636,6 +687,7 @@ int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "forms")) return run_forms(count);
     if (argc >= 2 && !strcmp(argv[1], "burst")) return run_burst(argc > 2 ? count : 2000);
     if (argc >= 2 && !strcmp(argv[1], "dual")) return run_dual(count);
-    fprintf(stderr, "usage: jit churn|kicks|smc|relink|neighbour|forms|burst|dual [N]\n");
+    if (argc >= 2 && !strcmp(argv[1], "grow")) return run_grow(argc > 2 ? count : 200000);
+    fprintf(stderr, "usage: jit churn|kicks|smc|relink|neighbour|forms|burst|dual|grow [N]\n");
     return 2;
 }
