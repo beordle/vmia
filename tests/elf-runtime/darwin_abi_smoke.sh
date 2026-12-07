@@ -216,6 +216,7 @@ mach|iokit|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm|laun
     elif [ "$mode" = file-flags ]; then
         "$elfrun" run --instance "$control" /parent /file-flags-child
     elif [ "$mode" = sandbox-files ]; then
+        "$elfrun" instance-camera "$control" attach
         "$elfrun" run --instance "$control" /parent /namespace-child
         "$elfrun" run --instance "$control" /namespace-linux inbound-start
     elif [ "$mode" = sandbox-mmap ]; then

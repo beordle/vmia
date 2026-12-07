@@ -293,7 +293,12 @@ static const uint8_t *operation_entry(const DarwinSandboxProfile *profile, unsig
 unsigned darwin_sandbox_service_operation(const char *name) {
     if (!strcmp(name, "appleevent-send")) return DARWIN_SANDBOX_APPLEEVENT_SEND;
     if (!strcmp(name, "authorization-right-obtain")) return DARWIN_SANDBOX_AUTHORIZATION_RIGHT;
+    if (!strcmp(name, "darwin-notification-post")) return DARWIN_SANDBOX_NOTIFICATION_POST;
+    if (!strcmp(name, "distributed-notification-post")) return DARWIN_SANDBOX_DISTRIBUTED_NOTIFICATION_POST;
     if (!strcmp(name, "job-creation")) return DARWIN_SANDBOX_JOB_CREATION;
+    if (!strcmp(name, "lsopen")) return DARWIN_SANDBOX_LSOPEN;
+    if (!strcmp(name, "opendirectory-user-modify")) return DARWIN_SANDBOX_DIRECTORY_USER_MODIFY;
+    if (!strcmp(name, "system-info")) return DARWIN_SANDBOX_SYSTEM_INFO;
     if (!strcmp(name, "user-preference-read")) return DARWIN_SANDBOX_PREFERENCE_READ;
     if (!strcmp(name, "managed-preference-read")) return DARWIN_SANDBOX_MANAGED_PREFERENCE_READ;
     if (!strcmp(name, "user-preference-write")) return DARWIN_SANDBOX_PREFERENCE_WRITE;
@@ -305,6 +310,10 @@ static int preference_operation(unsigned operation) {
            operation == DARWIN_SANDBOX_PREFERENCE_WRITE;
 }
 
+static int notification_operation(unsigned operation) {
+    return operation == DARWIN_SANDBOX_NOTIFICATION_POST || operation == DARWIN_SANDBOX_DISTRIBUTED_NOTIFICATION_POST;
+}
+
 int darwin_sandbox_service_filter(unsigned operation, uint64_t filter) {
     if (operation == DARWIN_SANDBOX_APPLEEVENT_SEND)
         return filter == DARWIN_SANDBOX_APPLEEVENT_DESTINATION || filter == DARWIN_SANDBOX_NO_FILTER;
@@ -312,8 +321,14 @@ int darwin_sandbox_service_filter(unsigned operation, uint64_t filter) {
         return filter == DARWIN_SANDBOX_RIGHT_NAME || filter == DARWIN_SANDBOX_NO_FILTER;
     if (operation == DARWIN_SANDBOX_JOB_CREATION)
         return filter == DARWIN_SANDBOX_PATH || filter == DARWIN_SANDBOX_NO_FILTER;
+    if (operation == DARWIN_SANDBOX_LSOPEN || operation == DARWIN_SANDBOX_DIRECTORY_USER_MODIFY)
+        return filter == DARWIN_SANDBOX_NO_FILTER;
     if (preference_operation(operation))
         return filter == DARWIN_SANDBOX_PREFERENCE_DOMAIN || filter == DARWIN_SANDBOX_NO_FILTER;
+    if (notification_operation(operation))
+        return filter == DARWIN_SANDBOX_NOTIFICATION_NAME || filter == DARWIN_SANDBOX_NO_FILTER;
+    if (operation == DARWIN_SANDBOX_SYSTEM_INFO)
+        return filter == DARWIN_SANDBOX_INFO_TYPE || filter == DARWIN_SANDBOX_NO_FILTER;
     return 0;
 }
 
@@ -340,6 +355,7 @@ static int sandbox_operation_group(unsigned operation) {
     case 96:  // mach-priv*
     case 100: // mach-task*
     case 109: // network*
+    case 113: // nvram*
     case 118: // process*
     case 123: // process-info*
     case 134: // process-iopolicy*
@@ -372,6 +388,7 @@ static int sandbox_unavailable_operation(unsigned operation) {
     case 56:  // fs-snapshot-revert
     case 57:  // generic-issue-extension
     case 58:  // qtn-user (process quarantine)
+    case 59:  // hid-control (software event injection, distinct from reading a virtual HID report)
     case 62:  // iokit-issue-extension
     case 66:  // iokit-set-properties
     // Darwin named semaphore syscalls have no backend. Mach and SysV semaphores are separate objects.
@@ -387,6 +404,11 @@ static int sandbox_unavailable_operation(unsigned operation) {
     case 102: // mach-task-inspect
     case 103: // mach-task-name
     case 104: // mach-task-read
+    case 114: // nvram-delete
+    case 115: // nvram-get
+    case 116: // nvram-set
+    case 126: // process-info-ledger (per-process Mach ledgers)
+    case 130: // process-info-pidfileportinfo (Mach fileports)
     case 138: // process-legacy-codesigning-blob-get
     case 139: // process-legacy-codesigning-cdhash-get
     case 140: // process-legacy-codesigning-entitlements-blob-get
@@ -403,6 +425,7 @@ static int sandbox_unavailable_operation(unsigned operation) {
     case 174: // system-kext-query
     case 176: // system-mac-label
     case 180: // system-nfssvc
+    case 181: // system-package-check (Darwin F_PATHPKG_CHECK)
     case 183: // system-reboot
     case 185: // system-set-time
     case 187: // system-suspend-resume
@@ -417,11 +440,13 @@ static int sandbox_unavailable_operation(unsigned operation) {
 int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsigned schema) {
     enum { OPERATIONS = 195, MACH_RULE = 1, PATH_RULE = 2, CREATE_RULE = 4,
            SHM_RULE = 8, FSCTL_RULE = 16, IO_OPEN_RULE = 32, TARGET_RULE = 64, SYSCTL_RULE = 128,
-           EXEC_RULE = 256, SOCKET_RULE = 512, PREFERENCE_RULE = 1024 };
+           EXEC_RULE = 256, SOCKET_RULE = 512, PREFERENCE_RULE = 1024, NOTIFICATION_RULE = 2048,
+           SYSTEM_INFO_RULE = 4096 };
     if (schema != DARWIN_SANDBOX_MACOS_25A362 || !profile->bytes || profile->operations != OPERATIONS)
         return -LINUX_EOPNOTSUPP;
     const uint16_t required[OPERATIONS] = {
         [DARWIN_SANDBOX_FILE_CHROOT] = PATH_RULE,
+        [DARWIN_SANDBOX_NOTIFICATION_POST] = NOTIFICATION_RULE,
         [DARWIN_SANDBOX_FILE_IOCTL] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_MAP_EXECUTABLE] = PATH_RULE,
         // Device nodes and mount updates are unavailable. Path queries for those
@@ -464,9 +489,12 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         [DARWIN_SANDBOX_PROCESS_EXEC] = EXEC_RULE,
         [DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER] = EXEC_RULE,
         [DARWIN_SANDBOX_SYSTEM_FSCTL] = FSCTL_RULE,
+        [DARWIN_SANDBOX_SYSTEM_INFO] = SYSTEM_INFO_RULE,
         [DARWIN_SANDBOX_SIGNAL] = TARGET_RULE,
         [DARWIN_SANDBOX_PROCESS_DIRTYCONTROL] = TARGET_RULE,
         [DARWIN_SANDBOX_PROCESS_PIDINFO] = TARGET_RULE,
+        [DARWIN_SANDBOX_PROCESS_PIDFDINFO] = TARGET_RULE,
+        [DARWIN_SANDBOX_PROCESS_RUSAGE] = TARGET_RULE,
         [DARWIN_SANDBOX_PROCESS_SETCONTROL] = TARGET_RULE,
         [DARWIN_SANDBOX_SYSTEM_SCHED] = TARGET_RULE,
         [DARWIN_SANDBOX_SYSCTL] = SYSCTL_RULE,
@@ -483,15 +511,18 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         if (sandbox_unavailable_operation(i)) continue;
         if (action >= 0 && i >= DARWIN_SANDBOX_SYSV_MSG && i <= DARWIN_SANDBOX_SYSV_SHM) continue;
         if (action >= 0 && (i == DARWIN_SANDBOX_HOST_SPECIAL_PORT_SET ||
+                            i == DARWIN_SANDBOX_DEVICE_CAMERA ||
                             i == DARWIN_SANDBOX_SETUGID || i == DARWIN_SANDBOX_PROCESS_FORK ||
                             i == DARWIN_SANDBOX_IOPOLICY_GET || i == DARWIN_SANDBOX_IOPOLICY_SET ||
                             i == DARWIN_SANDBOX_NETWORK_INBOUND || i == DARWIN_SANDBOX_SYSTEM_SOCKET ||
                             i == DARWIN_SANDBOX_PROCESS_LISTPIDS ||
+                            i == DARWIN_SANDBOX_SYSTEM_DEBUG ||
                             i == DARWIN_SANDBOX_SOCKET_OPTION_GET || i == DARWIN_SANDBOX_SOCKET_OPTION_SET ||
                             i == DARWIN_SANDBOX_CS_DER_GET || i == DARWIN_SANDBOX_CS_STATUS_GET)) continue;
-        // Guest appleeventsd, authd and launchd enforce these rules through
-        // sandbox_check_by_audit_token. Admit complete unconditional rules.
-        if (action >= 0 && darwin_sandbox_service_filter(i, DARWIN_SANDBOX_NO_FILTER)) continue;
+        // Admit unconditional decisions for the remaining queries made by guest system services.
+        // distnoted requires retained sandbox references to enforce posting restrictions.
+        if (action >= 0 && i != DARWIN_SANDBOX_DISTRIBUTED_NOTIFICATION_POST &&
+            darwin_sandbox_service_filter(i, DARWIN_SANDBOX_NO_FILTER)) continue;
         // Every other operation outside the installed hooks must allow unconditionally.
         if (action) return -LINUX_EOPNOTSUPP;
     }
@@ -506,7 +537,8 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
             if (action == DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE) coverage[i] = EXEC_RULE;
             else if (action >= 0)
                 coverage[i] = MACH_RULE | PATH_RULE | CREATE_RULE | SHM_RULE | FSCTL_RULE | IO_OPEN_RULE |
-                              TARGET_RULE | SYSCTL_RULE | EXEC_RULE | SOCKET_RULE | PREFERENCE_RULE;
+                              TARGET_RULE | SYSCTL_RULE | EXEC_RULE | SOCKET_RULE | PREFERENCE_RULE |
+                              NOTIFICATION_RULE | SYSTEM_INFO_RULE;
             continue;
         }
         unsigned yes = read16(node + 4), no = read16(node + 6);
@@ -539,6 +571,8 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         unsigned rule = 0;
         if (path) rule = PATH_RULE | CREATE_RULE | EXEC_RULE | SOCKET_RULE;
         else if (domain) rule = PREFERENCE_RULE;
+        else if (node[1] == DARWIN_SANDBOX_NOTIFICATION_NAME) rule = NOTIFICATION_RULE;
+        else if (node[1] == DARWIN_SANDBOX_INFO_TYPE) rule = SYSTEM_INFO_RULE;
         else if (node[1] == SOCKET_CONTROL_NAME) rule = SOCKET_RULE;
         else if (node[1] == DARWIN_SANDBOX_POSIX_NAME) rule = SHM_RULE;
         else if (node[1] == IOKIT_ENTRY_CLASS || node[1] == IOKIT_CONNECTION) rule = IO_OPEN_RULE;
@@ -603,6 +637,10 @@ static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigne
             match = 0; // This endpoint has no filesystem name.
         } else if (!input && preference_operation(operation) && node[1] == DARWIN_SANDBOX_PREFERENCE_DOMAIN) {
             match = 0;
+        } else if (!input && notification_operation(operation) && node[1] == DARWIN_SANDBOX_NOTIFICATION_NAME) {
+            match = 0;
+        } else if (!input && operation == DARWIN_SANDBOX_SYSTEM_INFO && node[1] == DARWIN_SANDBOX_INFO_TYPE) {
+            match = 0;
         } else if (!input) {
             return 1; // A path or vnode is still needed for this operation.
         } else if (node[1] == VNODE_TYPE && filter == DARWIN_SANDBOX_PATH && selector) {
@@ -611,7 +649,8 @@ static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigne
             match = type == selector;
         } else {
             if (filter == DARWIN_SANDBOX_PATH || filter == DARWIN_SANDBOX_POSIX_NAME ||
-                filter == DARWIN_SANDBOX_SYSCTL_NAME || filter == DARWIN_SANDBOX_PREFERENCE_DOMAIN) {
+                filter == DARWIN_SANDBOX_SYSCTL_NAME || filter == DARWIN_SANDBOX_PREFERENCE_DOMAIN ||
+                filter == DARWIN_SANDBOX_NOTIFICATION_NAME || filter == DARWIN_SANDBOX_INFO_TYPE) {
                 if (node[1] != filter) return -LINUX_EOPNOTSUPP;
             } else if (!darwin_sandbox_is_name_filter(node[1])) {
                 return -LINUX_EOPNOTSUPP;
@@ -643,7 +682,8 @@ int darwin_sandbox_name_decision(const DarwinSandboxProfile *profile, unsigned o
     if (filter != DARWIN_SANDBOX_NO_FILTER && filter != DARWIN_SANDBOX_POSIX_NAME &&
         filter != DARWIN_SANDBOX_SYSCTL_NAME && !darwin_sandbox_is_name_filter(filter) &&
         !darwin_sandbox_service_filter(operation, filter)) return -LINUX_EINVAL;
-    if (filter == DARWIN_SANDBOX_NO_FILTER && preference_operation(operation))
+    if (filter == DARWIN_SANDBOX_NO_FILTER &&
+        (preference_operation(operation) || notification_operation(operation) || operation == DARWIN_SANDBOX_SYSTEM_INFO))
         return sandbox_pattern_decision(profile, operation, filter, NULL, 0, NULL);
     const int domain = filter == DARWIN_SANDBOX_PREFERENCE_DOMAIN;
     const PatternInput input = {(const uint8_t *)name, strlen(name), domain};

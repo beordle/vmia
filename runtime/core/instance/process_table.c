@@ -2398,6 +2398,16 @@ int kernel_ptable_darwin_sandbox_fsctl(KernelProcessTable *table, int32_t pid, u
                                   NULL, command, NULL, NULL);
 }
 
+int kernel_ptable_darwin_sandbox_camera(KernelProcessTable *table, int32_t pid) {
+    int access = process_sandbox_access(table, pid, DARWIN_SANDBOX_DEVICE_CAMERA,
+                                        DARWIN_SANDBOX_NO_FILTER, "", 0, NULL, NULL);
+    return access > 0 ? -LINUX_EPERM : access;
+}
+
+int kernel_ptable_darwin_sandbox_info(KernelProcessTable *table, int32_t pid, const char *type) {
+    return process_sandbox_access(table, pid, DARWIN_SANDBOX_SYSTEM_INFO, DARWIN_SANDBOX_INFO_TYPE, type, 0, NULL, NULL);
+}
+
 int kernel_ptable_darwin_sandbox_iokit_open(KernelProcessTable *table, int32_t pid,
                                           const DarwinSandboxIOClient *client) {
     return process_sandbox_access(table, pid, DARWIN_SANDBOX_IO_OPEN_USER_CLIENT, 0, NULL, 0, client, NULL);

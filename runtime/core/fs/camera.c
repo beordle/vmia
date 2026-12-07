@@ -3,6 +3,8 @@
 #include "core/errno_map.h"
 #include "core/fd/fd_events.h"
 #include "core/snapshot/snapshot.h"
+#include "core/task/sys_cred.h"
+#include "core/task/task.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -136,9 +138,17 @@ static bool online(const CameraFile *file) {
     return file->generation && kernel_camera_generation(file->instance) == file->generation;
 }
 
+static int camera_access(void) {
+    KernelTask *task = kernel_current;
+    if (!task || !task->process) return 0;
+    return kernel_ptable_darwin_sandbox_camera(kernel_cred_table(task->process), task->process->pid);
+}
+
 static int64_t camera_read(void *object, void *buffer, size_t size, unsigned open_flags) {
     (void)open_flags;
     CameraFile *file = object;
+    int error = camera_access();
+    if (error) return error;
     KernelCamera *camera = lock_camera(file->instance);
     if (!camera) return -LINUX_ENODEV;
     if (!device_slot_accepts_work(&camera->device, file->generation)) {
@@ -225,7 +235,9 @@ static int camera_file_create(Instance *instance, uint64_t generation, unsigned 
 
 int kernel_camera_open(Instance *instance, unsigned flags, GuestFdResource *out) {
     uint64_t generation = kernel_camera_generation(instance);
-    return generation ? camera_file_create(instance, generation, flags, out) : -LINUX_ENOENT;
+    if (!generation) return -LINUX_ENOENT;
+    int error = camera_access();
+    return error ? error : camera_file_create(instance, generation, flags, out);
 }
 
 static int camera_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, GuestFdResource *out) {

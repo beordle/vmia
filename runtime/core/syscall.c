@@ -1,4 +1,5 @@
 #include "guest.h"
+#include "abi/darwin/sandbox.h"
 #include "abi/guest_abi.h"
 #include "abi_wire.h"
 #include "core/task/clock.h"
@@ -1078,7 +1079,12 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 59: return (GuestSyscallResult){.value = operate(task, host, GUEST_EXECVE, args)};
     case 60: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_THREAD};
     case 61: return (GuestSyscallResult){.value = identity(task, host, GUEST_WAIT, args)};
-    case 101: return (GuestSyscallResult){.value = operate(task, host, GUEST_PTRACE, args)};
+    case 101: {
+        int32_t pid = task->process->pid;
+        int error = kernel_ptable_darwin_proc_access(kernel_cred_table(task->process), pid, 0,
+                                                    DARWIN_SANDBOX_SYSTEM_DEBUG);
+        return (GuestSyscallResult){.value = error ? error : operate(task, host, GUEST_PTRACE, args)};
+    }
     case 62: return (GuestSyscallResult){.value = kernel_kill(task, args[0], args[1])};
     case 63: return (GuestSyscallResult){.value = uname_guest(task, (GuestAddress){args[0]}, "x86_64")};
     case 72: return (GuestSyscallResult){.value = fcntl_guest(task, host, GUEST_X86_64, args)};

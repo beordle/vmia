@@ -115,7 +115,8 @@ typedef enum {
 char *kernel_net_render(KernelNetFile file, size_t *length);
 // /sys/class/net/<interface>/<attribute> (address, mtu, ifindex, flags, type, operstate, carrier),
 // or NULL with *length 0 when there is no such file; NULL with *length 1 without memory.
-char *kernel_net_render_sys(const char *device, const char *attribute, size_t *length);
+char *kernel_net_render_sys(const char *device, const char *attribute, size_t *length, int hide_link_address);
+const uint8_t *kernel_net_link_address(const KernelNetInterface *device, int hidden);
 // The names of the attribute files kernel_net_render_sys knows, NULL-terminated.
 extern const char *const kernel_net_sys_attributes[];
 
@@ -124,6 +125,6 @@ extern const char *const kernel_net_sys_attributes[];
 // Whether `request` is one of the interface ioctls (SIOCGIF*), which any socket answers.
 int kernel_net_ioctl_request(uint32_t request);
 // Answers it: the struct ifreq or ifconf at `argument` in `memory`. 0 or a negative Linux errno.
-int64_t kernel_net_ioctl(const GuestMemory *memory, uint32_t request, uint64_t argument);
+int64_t kernel_net_ioctl(const GuestMemory *memory, uint32_t request, uint64_t argument, int hide_link_address);
 
 #endif
