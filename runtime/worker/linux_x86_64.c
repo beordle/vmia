@@ -108,7 +108,7 @@
 #include "../core/guest.h"
 #include "../core/host.h"
 #include "core/instance/instance.h"
-#include "core/mm/image.h"
+#include "core/task/image.h"
 #include "core/mm/mm.h"
 #include "../core/net/dns.h"
 #include "../core/net/egress.h"
@@ -126,7 +126,8 @@
 #include "../host/posix/dir_fs.h"
 #include "../host/posix/host_events.h"
 #include "../host/posix/host_file.h"
-#include "host/posix/interval_timer.h"
+#include "host/linux/leak_check.h"
+#include "host/posix/usage.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -177,10 +178,14 @@ static const uint64_t GUEST_BASE = 0x10000; // the usual vm.mmap_min_addr
 
 // A guest thread and the host thread that runs it. `guest` is first: the engines know only it;
 // the kernel knows only `task`.
-typedef struct {
+typedef struct WorkerThread {
     LinuxGuestThread guest;
     KernelTask task;
     jmp_buf exit; // where the host thread goes when the guest thread ends (run_thread)
+    // On worker.ending from the moment its task leaves the process's list (exit_thread) until
+    // its host thread has let go of it (run_thread), all under the process's locks.
+    struct WorkerThread *next_ending;
+    int ending;
     // A thread of a restored snapshot: its registers, as the snapshot recorded them, until it
     // starts (LinuxEngine.restore). NULL otherwise.
     unsigned char *restored;
@@ -204,9 +209,11 @@ static struct {
     DirFs root;    // the guest's root file system; with --upper, its lower layer
     KernelIndexFs root_index; // an immutable root: what the guest sees of `root`
     DirFs upper;   // --upper, the overlay's upper layer
+    KernelHostfs root_host, upper_host; // the two as the guest sees them (core/fs/hostfs.h)
     // -v: one host directory each, and what the guest sees of an immutable one.
     struct WorkerVolume {
         DirFs directory;
+        KernelHostfs host;
         KernelIndexFs index;
     } *volumes;
     KernelOverlayFs overlay;
@@ -218,6 +225,9 @@ static struct {
     WorkerThread main_thread;
     unsigned live_threads; // the process ends when the last one does
     LinuxControlName control_name; // --name, until the broker has it (take_name)
+    // The threads whose guest thread ended and whose host thread is letting go of them: a fork
+    // (which holds the same locks) finds each either on the process's list or here.
+    WorkerThread *ending;
     int test_hooks;        // --debug test-hooks: the test-only operation (GUEST_TEST_HANDLE) answers
     // The host's controlling terminal as the table knows it (kernel_terminal_inherit), whose
     // signals reach only its guest foreground group (linux_signals_catch); 0 when the guest does not have it.
@@ -290,19 +300,18 @@ static int writable(uint64_t address, size_t size) {
 // getrusage: the host's numbers for this worker, which is the guest process (its translation
 // included) or the calling thread. Core supplies the CPU time consumed by guest waits.
 // The host is x86-64 Linux, so its struct rusage is the guest's.
-static int64_t resource_usage(KernelTask *task, int32_t who, uint64_t output) {
-    if (who != RUSAGE_SELF && who != RUSAGE_CHILDREN && who != RUSAGE_THREAD) return -LINUX_EINVAL;
-    struct rusage usage;
-    if (getrusage(who, &usage)) return -errno;
-    if (who == RUSAGE_CHILDREN) {
+// KernelHostUsage: the host's own (the worker is the guest's process), but for the children, whose
+// CPU times core counts as it reaps them (the host's would include the processes the worker made
+// for itself).
+static int usage(KernelTask *task, int who, KernelRusage *out) {
+    int error = host_process_usage(who, out);
+    if (!error && who == KERNEL_RUSAGE_CHILDREN) {
         int64_t times[4];
         kernel_children_usage(task->process, times);
-        usage.ru_utime = (struct timeval){times[0], times[1]};
-        usage.ru_stime = (struct timeval){times[2], times[3]};
+        out->utime = (KernelTimeval){times[0], times[1]};
+        out->stime = (KernelTimeval){times[2], times[3]};
     }
-    if (!writable(output, sizeof(usage))) return -LINUX_EFAULT;
-    memcpy(guest_memory_data(memory(), output), &usage, sizeof(usage));
-    return 0;
+    return error;
 }
 
 // The keeper (host/linux/host_process.h) of a process that has a shared mapping, before the guest can
@@ -316,7 +325,7 @@ static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *
 }
 
 // A private mapping of host file `host` at `address` (mmap's `args`): when it is executable and not
-// writable, and the file was settled as it was mapped (core/mm/image.h, kernel_file_settled), the
+// writable, and the file was settled as it was mapped (core/task/image.h, kernel_file_settled), the
 // engine may share its translations with the instance's other processes that map the same file
 // there (engine/shadow/x86_64.h, x86_shadow_mapped_file). Called with the memory locked for writing,
 // as mmap made the change. The identity is the file's now: a write(2) into the file later changes the
@@ -580,9 +589,7 @@ static void *thread_main(void *argument) {
     // The guest thread's name (KernelTask.comm): its creator's, which the host thread has already,
     // or the one a snapshot recorded for it (restore_thread names no host thread).
     if (thread->task.comm[0]) prctl(PR_SET_NAME, thread->task.comm, 0, 0, 0);
-    run_thread(thread, NULL, start);
-    kernel_seccomp_clear(&thread->task);
-    free(thread);
+    run_thread(thread, NULL, start); // which frees it
     return NULL;
 }
 
@@ -602,7 +609,7 @@ static int64_t clone_thread(LinuxGuestThread *parent, const uint64_t args[6]) {
     child->guest.task = &child->task;
     int error = worker.engine->clone(parent, &child->guest, request.stack);
     if (error) {
-        kernel_seccomp_clear(&child->task);
+        kernel_task_release(&child->task);
         free(child);
         return error;
     }
@@ -626,7 +633,7 @@ static int64_t start_thread(WorkerThread *child) {
     }
     if (error) {
         worker.engine->detach(&child->guest);
-        kernel_seccomp_clear(&child->task);
+        kernel_task_release(&child->task);
         free(child);
         return error;
     }
@@ -645,6 +652,7 @@ static _Noreturn void exit_process(int status) {
     if (worker.process.pid == 1) linux_shadow_share_keep();
     kernel_builtin_exit(&worker.vfs);
     kernel_tmpfs_rights_exit(worker.process.instance);
+    host_leak_check(); // a leak-checking build's report (host/linux/leak_check.h)
     _exit(status);
 }
 
@@ -659,14 +667,18 @@ static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
     }
     --worker.live_threads;
     kernel_task_unlink(task);
+    WorkerThread *ended = worker_thread(thread);
+    ended->ending = 1;
+    ended->next_ending = worker.ending;
+    worker.ending = ended;
     // CLONE_CHILD_CLEARTID: what pthread_join waits on, woken as Linux does (a shared futex).
     uint32_t *tid = thread->clear_child_tid;
     if (tid && writable((uintptr_t)tid, sizeof(*tid))) {
         __atomic_store_n(tid, 0, __ATOMIC_RELEASE);
         syscall(SYS_futex, tid, FUTEX_WAKE, 1, NULL, NULL, 0);
     }
-    kernel_lock_release(task);
-    longjmp(worker_thread(thread)->exit, 1);
+    // The locks stay held: run_thread lets go of the thread under them.
+    longjmp(ended->exit, 1);
 }
 
 // vfork (core/task/vfork.h): the child runs in this worker, on the calling thread, as a process of its
@@ -753,6 +765,40 @@ static void release_vfork_chain(void *saved, KernelVforkChild *child) {
     release_vfork_child((WorkerVfork *)child);
 }
 
+// In a fork child: the parent's other threads are not in this process (Linux's fork copies the
+// calling thread alone). What the worker and the engine kept for those on `*tasks` goes, as their
+// own host threads would have let it go as they ended (thread_main); the main thread's record is
+// the worker's own (worker.main_thread). The list keeps only `keep`, when it is on it.
+static void forget_threads(KernelTask **tasks, const KernelTask *keep) {
+    KernelTask *other = *tasks;
+    *tasks = NULL;
+    for (KernelTask *next; other; other = next) {
+        next = other->next_task;
+        if (other == keep) {
+            other->next_task = NULL;
+            *tasks = other;
+            continue;
+        }
+        WorkerThread *thread = task_thread(other);
+        worker.engine->forget(&thread->guest);
+        kernel_task_release(other);
+        if (thread != &worker.main_thread) free(thread);
+    }
+}
+
+// In a fork child: the threads that were ending as the parent forked (worker.ending), as their
+// host threads would have let go of them (run_thread). None had begun to: the fork held the locks.
+static void forget_ending(void) {
+    for (WorkerThread *thread = worker.ending, *next; thread; thread = next) {
+        next = thread->next_ending;
+        worker.engine->forget(&thread->guest);
+        kernel_task_release(&thread->task);
+        if (thread != &worker.main_thread) free(thread);
+        else thread->ending = 0;
+    }
+    worker.ending = NULL;
+}
+
 // The calling thread is now the only one of a new host process, guest process `pid`, in the
 // middle of a system call whose locks it holds. A vfork child's process becomes the host
 // process's own (worker.process, worker.files, worker.kernel_files), which no other thread uses
@@ -766,7 +812,8 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     guest_fd_table_after_fork(&worker.files);
     // What the other threads' sleeping waits held would keep their descriptions open here.
     kernel_epoll_forked(host_events_registry());
-    // The vfork children of the other threads are not in this process: their descriptors go.
+    // The vfork children of the other threads are not in this process: they go, their descriptors
+    // and their parents' saved state with them (kernel_vfork_abandon, as darwin_guest.c's fork).
     // This thread's own (the chain it runs) become this process (kernel_vfork_become).
     pid_t parent_thread = (pid_t)task_thread(task)->guest.tid;
     for (WorkerVfork **link = &running_vforks; *link;) {
@@ -776,10 +823,10 @@ static void become_child_process(KernelTask *task, int32_t pid) {
             continue;
         }
         *link = other->next_running;
-        kernel_signal_unshare_actions(&other->child.process);
+        // The thread that runs it is on its process's list (kernel_vfork_start), not this one's.
+        forget_threads(&other->child.process.tasks, NULL);
         guest_fd_table_after_fork(&other->child.files);
-        kernel_files_release(&other->child.kernel_files);
-        guest_fd_table_close_all(&other->child.files);
+        if (kernel_vfork_abandon(&other->child)) free(other); // else a signalfd still names it
     }
     task_thread(task)->guest.tid = (uint32_t)gettid();
     worker.live_threads = 1;
@@ -790,6 +837,8 @@ static void become_child_process(KernelTask *task, int32_t pid) {
         kernel_files_move(&worker.kernel_files, &child->kernel_files);
     }
     kernel_seccomp_after_fork(&worker.process, task);
+    forget_threads(&worker.process.tasks, task); // after their filters went: a vfork child's task is not on it
+    forget_ending();
     kernel_vfork_become(task, &worker.process, release_vfork_chain);
     kernel_task_alone(task);
     linux_broker_watch(); // the watch it inherited names its parent
@@ -948,14 +997,9 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
         return linux_clock_operation(memory(), op, args, sample_clock);
     case GUEST_NANOSLEEP: return blocking_syscall(task, SYS_nanosleep, args);
     case GUEST_CLOCK_NANOSLEEP: return sleep_until(task, args);
-    case GUEST_ITIMER:
-        // The host process's timer must stay with the parent while a vfork child runs in it.
-        if (task->process != &worker.process) return -LINUX_ENOSYS;
-        return kernel_itimer_guest(task, args, host_real_itimer);
     case GUEST_FUTEX: return futex(task, args);
     case GUEST_GETRANDOM: return blocking_syscall(task, SYS_getrandom, args);
     case GUEST_YIELD: return host_result(sched_yield());
-    case GUEST_GETRUSAGE: return resource_usage(task, (int32_t)args[0], args[1]);
     case GUEST_TEST_HANDLE: return test_handle(files_of(task), args);
     default:
         if (op >= GUEST_SOCKET && op <= GUEST_SENDMMSG) return guest_socket_operation(sockets_of(task), op, args);
@@ -965,6 +1009,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
 
 static const GuestHost host = {
     .files = &worker.files,
+    .usage = usage,
     .events = &host_events,
     .kernel_files = &worker.kernel_files,
     .operation = operation,
@@ -1074,10 +1119,27 @@ static __attribute__((noinline)) _Noreturn void run_on_dispatch_stack(WorkerThre
     abort(); // enter and resume do not return
 }
 
-// Runs `thread` on this host thread until the guest thread ends.
+// Runs `thread` on this host thread until the guest thread ends, then lets go of it: what the
+// engine and the kernel kept for it, and its record unless it is the main thread's
+// (worker.main_thread). A thread that ended (exit_thread) comes back holding the process's locks
+// and on worker.ending, and all of it goes under them, the record last, before the locks do: a
+// fork in between would copy a record half let go of, or one that nobody owns.
 static void run_thread(WorkerThread *thread, const LinuxProgram *program, ThreadStart *start) {
     if (!setjmp(thread->exit)) run_on_dispatch_stack(thread, program, start);
     worker.engine->detach(&thread->guest);
+    kernel_task_release(&thread->task);
+    KernelLockHold hold = {0};
+    if (thread->ending) { // else it never started (run_on_dispatch_stack), and holds nothing
+        for (WorkerThread **link = &worker.ending; *link; link = &(*link)->next_ending)
+            if (*link == thread) {
+                *link = thread->next_ending;
+                break;
+            }
+        thread->ending = 0;
+        hold = kernel_lock_take_off(&thread->task);
+    }
+    if (thread != &worker.main_thread) free(thread);
+    if (hold.locks) kernel_lock_drop(hold);
 }
 
 static void install_standard_streams(void) {
@@ -1154,16 +1216,20 @@ static int cache_policy(const RunMount *mount, int confined) {
 }
 
 // Opens the host directory of `mount` as `directory`, and gives the layer the guest sees of it:
-// the directory itself, or its index (`index`) when nothing changes it. *flags gets the mount's.
-static KernelFsLayer open_directory(const RunMount *mount, const char *option, DirFs *directory, KernelIndexFs *index,
-                                    unsigned *flags) {
+// the directory as a Linux file system (`host`, core/fs/hostfs.h), or its index (`index`) when
+// nothing changes it. *flags gets the mount's.
+static KernelFsLayer open_directory(const RunMount *mount, const char *option, DirFs *directory, KernelHostfs *host,
+                                    KernelIndexFs *index, unsigned *flags) {
     if (dir_fs_init(directory, mount->host, &kernel_block_hooks)) fail_setting(option, "cannot open the host directory");
     directory->cache = cache_policy(mount, directory->confined);
-    KernelFsLayer layer = {&dir_fs_ops, directory, dir_fs_root(directory)};
+    kernel_hostfs_init(host, &dir_fs_hostfs, directory, dir_fs_root(directory), &worker.instance.instance,
+                       &kernel_block_hooks);
+    KernelFsLayer layer = {kernel_hostfs_ops(host), host, dir_fs_root(directory)};
     *flags = mount->read_only ? KERNEL_MOUNT_READ_ONLY : 0;
     if (directory->cache == KERNEL_FS_CACHE_IMMUTABLE) {
         if (kernel_indexfs_init_layer(index, layer)) fail_setting(option, "cannot index the host directory");
         layer = (KernelFsLayer){kernel_indexfs_ops_of(index), index, kernel_indexfs_root(index)};
+        *flags = KERNEL_MOUNT_READ_ONLY;
     }
     return layer;
 }
@@ -1174,13 +1240,15 @@ static void mount_file_systems(void) {
     if (kernel_files_init(files, &worker.files, GUEST_X86_64, &kernel_block_hooks))
         fail("cannot allocate the filesystem context");
     unsigned flags;
-    KernelFsLayer lower = open_directory(&spec->root, "--root", &worker.root, &worker.root_index, &flags);
+    KernelFsLayer lower = open_directory(&spec->root, "--root", &worker.root, &worker.root_host, &worker.root_index, &flags);
     if (spec->upper) {
         if (dir_fs_init(&worker.upper, spec->upper, &kernel_block_hooks))
             fail_setting("--upper", "cannot open the host directory");
         // The instance changes its upper layer, and nothing else does.
         worker.upper.cache = KERNEL_FS_CACHE_TRUST;
-        KernelFsLayer changes = {&dir_fs_ops, &worker.upper, dir_fs_root(&worker.upper)};
+        kernel_hostfs_init(&worker.upper_host, &dir_fs_hostfs, &worker.upper, dir_fs_root(&worker.upper),
+                           &worker.instance.instance, &kernel_block_hooks);
+        KernelFsLayer changes = {kernel_hostfs_ops(&worker.upper_host), &worker.upper_host, dir_fs_root(&worker.upper)};
         if (kernel_overlayfs_init(&worker.overlay, changes, &lower, 1) ||
             !kernel_files_mount(files, "/", &kernel_overlayfs_ops, &worker.overlay,
                                 kernel_overlayfs_root(&worker.overlay), 0))
@@ -1193,7 +1261,7 @@ static void mount_file_systems(void) {
     for (size_t i = 0; i < spec->mount_count; ++i) {
         const RunMount *mount = &spec->mounts[i];
         struct WorkerVolume *volume = &worker.volumes[i];
-        KernelFsLayer layer = open_directory(mount, "-v", &volume->directory, &volume->index, &flags);
+        KernelFsLayer layer = open_directory(mount, "-v", &volume->directory, &volume->host, &volume->index, &flags);
         if (!kernel_files_mount(files, mount->guest, layer.ops, layer.fs, layer.root, flags))
             fail_setting("-v", "cannot mount the host directory at its guest path");
     }
@@ -1286,15 +1354,14 @@ static uint64_t lowest_mapping(void) {
 static void show_cpu(void);
 
 // The engine's settings (x86_shadow_configure): its instruction policy from --insn-policy,
-// and the CPU the guest is shown (abi/cpu_model.h) from --cpu: without it the host's own, or the
-// portable baseline for an instance with a name (run_spec_cpu), which is one that can be
-// snapshot and resumed on another machine. CPUID, XGETBV, the auxiliary vector and /proc/cpuinfo all show
+// and the CPU the guest is shown (abi/cpu_model.h) from --cpu: without it the best named baseline
+// the host has whole, which is one that can be snapshot and resumed on another machine. CPUID, XGETBV, the auxiliary vector and /proc/cpuinfo all show
 // the CPU, and a named baseline is the guest's instruction set: the engine raises SIGILL for what
 // it lacks, and emulates what of it the host lacks where it can (arch/x86_64/insn_isa.h). A
 // restored process is shown the CPU its snapshot recorded instead (restore_snapshot).
 static void configure_engine(LinuxEngineConfig *config, int restore) {
     const char *message = x86_shadow_configure(worker.spec->insn_policy,
-                                               restore ? NULL : run_spec_cpu(worker.spec, &instance_host),
+                                               restore ? NULL : worker.spec->cpu,
                                                &config->insn_policy, &worker.cpu);
     if (message) fail(message);
     show_cpu();
@@ -1586,7 +1653,7 @@ const DebugOptionInfo *const instance_debug_options[] = {
 
 static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {
-    .platform = "linux/amd64", .portable_cpu = "x86-64-v2", .sandboxes = sandboxes, .cache_policy = true, .publish = true,
+    .platform = "linux/amd64", .sandboxes = sandboxes, .cache_policy = true, .publish = true,
 };
 
 int instance_list_devices(void) {

@@ -119,6 +119,7 @@
     BOTH(eventfd2, 290, 19, FD, 0)                                                 \
     BOTH(epoll_create1, 291, 20, FD, 0)                                            \
     BOTH(dup3, 292, 24, FD, 0)                                                     \
+    BOTH(close_range, 436, 436, FD, BLOCK)                                         \
     BOTH(pipe2, 293, 59, FD, 0)                                                    \
     BOTH(inotify_init1, 294, 26, FD, 0)                                            \
     BOTH(preadv, 295, 69, FILE, BLOCK)                                               \
@@ -184,11 +185,16 @@
     A64(setrlimit, 164, MMR, 0)                                                    \
     BOTH(prlimit64, 302, 261, MMR, 0)                                              \
     BOTH(getrusage, 98, 165, MMR, 0)                                               \
+    BOTH(times, 100, 153, MMR, 0)                                                  \
     X86(prctl, 157, SIGNAL, 0)                                                        \
     A64(prctl, 167, SIGNAL, 0)                                                        \
     BOTH(seccomp, 317, 277, SIGNAL, 0)                                              \
     BOTH(sysinfo, 99, 179, MMR, 0)                                                 \
     BOTH(splice, 275, 76, FD, 0)                                                   \
+    BOTH(sendfile, 40, 71, FILE, BLOCK)                                            \
+    BOTH(copy_file_range, 326, 285, FILE, BLOCK)                                   \
+    X86(fadvise64, 221, FILE, 0)                                                   \
+    A64(fadvise64, 223, FILE, 0)                                                   \
     BOTH(tee, 276, 77, FD, 0)                                                      \
     X86(arch_prctl, 158, MMR, 0)                                                   \
     BOTH(set_tid_address, 218, 96, MMR, 0)                                         \
@@ -248,6 +254,12 @@
     BOTH(nanosleep, 35, 101, MMR, BLOCK)                                           \
     BOTH(getitimer, 36, 102, MMR, 0)                                               \
     BOTH(setitimer, 38, 103, MMR, 0)                                               \
+    X86(alarm, 37, MMR, 0)                                                         \
+    BOTH(timer_create, 222, 107, SIGNAL, 0)                                        \
+    BOTH(timer_settime, 223, 110, SIGNAL, 0)                                       \
+    BOTH(timer_gettime, 224, 108, SIGNAL, 0)                                       \
+    BOTH(timer_getoverrun, 225, 109, SIGNAL, 0)                                    \
+    BOTH(timer_delete, 226, 111, SIGNAL, 0)                                        \
     BOTH(gettimeofday, 96, 169, MMR, 0)                                            \
     X86(time, 201, MMR, 0)                                                         \
     BOTH(clock_gettime, 228, 113, MMR, 0)                                          \

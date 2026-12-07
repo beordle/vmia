@@ -64,8 +64,10 @@ const WindowsPlaceholders *windows_placeholders(void);
 // The debugging switches this file reads (core/util/debug_options.h).
 extern const DebugOptionInfo windows_memory_debug_options[];
 
-// The guest's address space as core/mm/mm.h's memory system calls see it, with the arena as its
-// window, for what maps memory at addresses it chooses itself (a snapshot's restore).
+// The guest's address space as core/mm/mm.h's memory system calls see it: the window is all a
+// Windows process may allocate, the guest's alone in the arena and shared with the worker below
+// and above it (MmSpace.shared_high, shared_low). For what maps memory at addresses it chooses
+// itself (a snapshot's restore).
 MmSpace windows_memory_space(GuestMemory *memory, WindowsAllocation **allocations);
 // Marks in `map`, one byte per 4 KiB page, the pages of [start, start + size) that were never
 // touched: not committed, so they read as zero (KernelSnapshotSave.untouched). 0 or a negative

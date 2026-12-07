@@ -435,8 +435,11 @@ static void refresh(KernelPerf *perf, KernelTask *task, uint32_t generation) {
         int32_t target = event->target, cpu = event->cpu;
         unsigned kind = event->kind;
         int ended = atomic_load(&event->ended) != 0;
-        atomic_thread_fence(memory_order_acquire);
-        if (atomic_load_explicit(&event->id, memory_order_relaxed) != id) continue;
+        // The second look must come after the reads above: a read that does not modify, with
+        // release order (Boehm, "Can seqlocks get along with programming language memory
+        // models?"), which ThreadSanitizer understands, where it does not understand a fence. Only
+        // when the table changed, so the write to the event's line costs little.
+        if (atomic_fetch_add_explicit(&event->id, 0, memory_order_acq_rel) != id) continue;
         if (!on_tasks(kind, cpu) || ended || (target && target != task->tid)) continue;
         task_add(&next, i, id, kind, 0);
     }

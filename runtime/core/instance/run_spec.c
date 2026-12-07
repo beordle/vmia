@@ -93,11 +93,6 @@ int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size
     return 0;
 }
 
-const char *run_spec_cpu(const RunSpec *spec, const RunHost *host) {
-    if (spec->cpu) return strcmp(spec->cpu, "host") ? spec->cpu : NULL;
-    return spec->name ? host->portable_cpu : NULL;
-}
-
 const char *run_spec_trace(const RunSpec *spec) {
     return !spec->trace ? NULL : *spec->trace ? spec->trace : "all";
 }

@@ -62,10 +62,15 @@ sh "$runtime/tools/build_linux.sh" "$out"
 # Single steps with the guest's TF, in 64-bit and in 32-bit code: fixed-address, below 4 GiB.
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/step.c" -o "$out/step"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
+"${CC:-cc}" -O1 "$here/copy.c" -o "$out/copy"
+"${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
 # Process creation under load: fork, exec, vfork and posix_spawn, many times over.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/spawn.c" -o "$out/spawn"
+# Fork while the other threads are blocked in system calls, one of each kind; check K's leak checks
+# see what a call held that the child no longer has an owner for (core/task/call_memory.h).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/fork_blocked.c" -o "$out/fork_blocked"
 # A jobserver loop as GNU make's: waits with pselect6's, ppoll's and epoll_pwait's mask.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jobserver.c" -o "$out/jobserver"
 # The vDSO's clocks against the system calls (core/task/vdso.h).
@@ -201,10 +206,14 @@ for program in smoke smoke_pie smoke_dynamic; do
     expect "$program-host" 0 env SMOKE_ENV=yes "$out/$program"
 done
 expect spawn-host 0 "$out/spawn"
+expect fork-blocked-host 0 timeout 60 "$out/fork_blocked"
+expect exec-blocked-host 0 timeout 60 "$out/fork_blocked" exec
 expect proc-fdinfo-host 0 "$out/proc_fdinfo"
 expect poll-normal-readiness-host 0 "$out/poll_normal_readiness"
 
 # The engine (runtime/host/linux/engine.h) runs the programs.
+expect shadow-fork-blocked 0 timeout 60 $run --root / "$out/fork_blocked"
+expect shadow-exec-blocked 0 timeout 60 $run --root / "$out/fork_blocked" exec
 expect shadow-proc-fdinfo 0 $run --root / "$out/proc_fdinfo"
 expect shadow-eventfd-write-size 0 $run --root / "$out/eventfd_write_size"
 expect shadow-epoll-nested-edge 0 $run --root / "$out/epoll_nested_edge"
@@ -443,6 +452,11 @@ expect "shadow-jit-burst" 0 timeout 120 $run --root / "$out/jit" burst
 expect_line "shadow-jit-burst" stdout 'ok burst 2000'
 expect "shadow-jit-dual" 0 timeout 120 $run --root / "$out/jit" dual 5000
 expect_line "shadow-jit-dual" stdout 'ok dual 5000'
+# More blocks than the lookup table holds, translated while three threads call ones already run:
+# the misses look in the block buckets without the engine's lock while they double.
+expect "shadow-jit-grow" 0 timeout 120 $run --debug shadow-stats --root / "$out/jit" grow
+expect_line "shadow-jit-grow" stdout 'ok grow 200000'
+expect_line "shadow-jit-grow" stderr '.* bucket_bytes=2097152 .*'
 
 # The host's own programs, through its dynamic linker.
 expect "shadow-host-echo" 0 $run --root / /bin/echo dynamic echo
@@ -562,7 +576,7 @@ for cpu in '' x86-64-v2; do
 done
 # Random 32-bit code (tests/linux/compat_fuzz.c): registers, flags, x87 and vector state, memory and
 # the signals it raises, against the host kernel's, case by case, with the vector instructions the
-# host's CPU has. Not yet: INT 0x80 system calls other than set_thread_area (int80). Code that writes
+# host's CPU has: the guest is shown the host's CPU (--cpu host), not the default baseline. Not yet: INT 0x80 system calls other than set_thread_area (int80). Code that writes
 # itself also on pages written over and over (slots=4), which would be checked (engine/shadow/watch.h)
 # if it did not write the rest of the block it runs in.
 fuzz_isa=sse
@@ -578,7 +592,7 @@ for fuzz in "shadow-compat-fuzz seed=1 count=400 isa=$fuzz_isa skip=int80,xsave"
     test_name=$1
     shift
     expect "$test_name-native" 0 "$out/compat_fuzz" "$@"
-    expect "$test_name" 0 $run --root / "$out/compat_fuzz" "$@"
+    expect "$test_name" 0 $run --cpu host --root / "$out/compat_fuzz" "$@"
     if selected "$test_name" && ! cmp -s "$out/$test_name-native.out" "$out/$test_name.out"; then
         printf '%s: FAILED (output differs from the host kernel'"'"'s)\n' "$test_name"
         diff "$out/$test_name-native.out" "$out/$test_name.out" | head -n 10 | sed 's/^/    /'
@@ -605,6 +619,32 @@ if selected shadow-tmpfile && ! cmp -s "$out/shadow-tmpfile-native.out" "$out/sh
     diff "$out/shadow-tmpfile-native.out" "$out/shadow-tmpfile.out" | head -n 10 | sed 's/^/    /'
     failed="$failed shadow-tmpfile-output"
 fi
+# copy_file_range, sendfile and posix_fadvise (tests/linux/copy.c) as the host kernel answers them,
+# on a host directory (whose files the host copies between) and on the instance's /tmp (tmpfs).
+rm -rf "$out/copy-native" "$out/copy-host" && mkdir -p "$out/copy-native" "$out/copy-host"
+# The real interval timer (alarm, setitimer, getitimer) and the CPU times (times, getrusage)
+# (tests/linux/timers.c) as the host kernel reports them.
+expect shadow-timers-native 0 "$out/timers"
+expect shadow-timers 0 $run --root / "$out/timers"
+if selected shadow-timers && ! cmp -s "$out/shadow-timers-native.out" "$out/shadow-timers.out"; then
+    printf 'shadow-timers: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/shadow-timers-native.out" "$out/shadow-timers.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed shadow-timers-output"
+fi
+# A fixed-address program (ET_EXEC) changes its own image's protection and grows its brk heap.
+expect shadow-fixed-image-native 0 "$out/smoke" fixed-image
+expect shadow-fixed-image 0 $run --root / "$out/smoke" fixed-image
+expect_line shadow-fixed-image stdout PASSED
+expect shadow-copy-native 0 "$out/copy" "$out/copy-native"
+expect shadow-copy 0 $run --root / "$out/copy" "$out/copy-host"
+expect shadow-copy-tmpfs 0 $run --root / "$out/copy" /tmp
+for name in shadow-copy shadow-copy-tmpfs; do
+    if selected "$name" && ! cmp -s "$out/shadow-copy-native.out" "$out/$name.out"; then
+        printf '%s: FAILED (output differs from the host kernel'"'"'s)\n' "$name"
+        diff "$out/shadow-copy-native.out" "$out/$name.out" | head -n 10 | sed 's/^/    /'
+        failed="$failed $name-output"
+    fi
+done
 
 # A root file system of the guest's own, which its paths, ".." and symbolic links cannot leave.
 root=$out/root
@@ -1139,6 +1179,24 @@ touch "$out/$test_name.go"
 expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
 expect_line "$test_name" stdout 'capacity after restore: read 4096, write 4096'
 expect_line "$test_name" stdout PASSED
+# An open file of a host directory that the restore binds anew, as another host binds the same
+# directory: here a copy, whose files have other device and inode numbers. The file is found by its
+# path, at its offset. In the directory it was taken in, a file replaced since is refused.
+test_name=shadow-snapshot-rebound
+rebound=$out/rebound
+rm -rf "$rebound" && mkdir -p "$rebound/a" && cp "$out/snapshot" "$rebound/a/snapshot"
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root "$rebound/a" /snapshot open-file /log /go
+if selected "$test_name"; then cp -a "$rebound/a" "$rebound/b" && touch "$rebound/b/go"; fi
+expect "$test_name" 0 $restore --root "$rebound/b" "$out/$test_name.snap"
+expect_line "$test_name" stdout PASSED
+if selected "$test_name" && [ "$(cat "$rebound/b/log" 2>/dev/null)" != "$(printf 'before\nafter')" ]; then
+    printf '%s: FAILED (the file holds something else)\n' "$test_name"
+    failed="$failed $test_name-file"
+fi
+test_name=shadow-snapshot-replaced
+if selected "$test_name"; then cp "$rebound/a/log" "$rebound/a/log.new" && mv "$rebound/a/log.new" "$rebound/a/log"; fi
+expect "$test_name" 125 $restore --root "$rebound/a" "$out/shadow-snapshot-rebound.snap"
+expect_line "$test_name" stderr '.*: the open file /log changed identity'
 # A signal frame on the stack at the snapshot: the restored process returns through it with the
 # layout of the CPU it was saved with, not the restoring worker's (the host's).
 if [ "$host_v3" = 1 ]; then
@@ -1175,6 +1233,16 @@ rm -f "$out/$test_name.go"
 snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot" sysv "$out/$test_name.go"
 touch "$out/$test_name.go"
 expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+expect_line "$test_name" stdout PASSED
+# Advisory locks (refactor/11-snapshot.md, "文件锁"): flock, OFD and POSIX locks on a host file
+# (the host's own) and on a /dev/shm file (the instance's) are taken again by the restore.
+test_name=shadow-snapshot-locks
+rm -rf "$out/$test_name.dir" "$out/$test_name.go" && mkdir -p "$out/$test_name.dir"
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot" locks "$out/$test_name.dir" \
+    "$out/$test_name.go"
+touch "$out/$test_name.go"
+expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+expect_line "$test_name" stdout 'locks kept: shm'
 expect_line "$test_name" stdout PASSED
 test_name=snapshot-same-cpu
 snapshot_options=--same-cpu

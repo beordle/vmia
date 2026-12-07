@@ -436,7 +436,8 @@ static const IndexFile *own_directory(const KernelIndexFs *fs, const GuestFdReso
 // ---- KernelFsOps ------------------------------------------------------------------------------
 
 static int indexfs_open(void *instance, KernelFsNode node, const char *path, uint64_t kflags, uint32_t mode,
-                        KernelOpened *out) {
+                        const KernelNewOwner *owner, KernelOpened *out) {
+    (void)owner; // a file system that keeps no owners of its own
     (void)mode;
     KernelIndexFs *fs = instance;
     *out = (KernelOpened){0};
@@ -683,7 +684,7 @@ static int layer_fill(void *object, const char *path, uint64_t cookie, KernelInd
     const KernelFsLayer *layer = &((KernelIndexFs *)object)->layer;
     KernelOpened opened = {0};
     int error = layer->ops->open(layer->fs, layer->root, path, KOPEN_RDONLY | KOPEN_DIRECTORY | KOPEN_NOFOLLOW, 0,
-                                 &opened);
+                                 NULL, &opened);
     if (error) return error;
     const GuestFdResource *directory = kernel_opened_resource(&opened);
     LayerFill context = {.layer = layer, .fill = fill, .path = path};
@@ -706,7 +707,7 @@ static int layer_open(void *object, const char *path, uint64_t cookie, const Ker
                       KernelOpened *out) {
     (void)cookie;
     const KernelFsLayer *layer = &((KernelIndexFs *)object)->layer;
-    int error = layer->ops->open(layer->fs, layer->root, path, kflags, 0, out);
+    int error = layer->ops->open(layer->fs, layer->root, path, kflags, 0, NULL, out);
     if (error) return error;
     const GuestFdResource *file = kernel_opened_resource(out);
     KernelStat now;

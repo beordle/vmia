@@ -72,8 +72,8 @@ typedef struct {
     const char *platform; // linux/amd64 or linux/arm64, or NULL for the host's
 
     // The CPU the guest is shown: a baseline's name, "host" for the host's own, or NULL for the
-    // default, which is the host's own for an instance without a name and the architecture's
-    // portable baseline for one with a name (so that it can be snapshot and resumed elsewhere).
+    // default, the best named baseline the host has whole (abi/cpu_model.h), which is one a
+    // snapshot resumes on elsewhere.
     const char *cpu;
     const char *insn_policy;
 
@@ -115,7 +115,6 @@ int run_spec_add_serial(RunSpec *spec, const RunSerial *serial);
 // alike, so that a host holds no rule of the command line.
 typedef struct {
     const char *platform;         // the guest platform its workers run, as --platform names it
-    const char *portable_cpu;     // that architecture's portable baseline (RunSpec.cpu)
     const char *const *sandboxes; // the values of --sandbox, the default first, ended by NULL
     // An empty root in memory: the image `scratch`, and a restore that names no root.
     bool empty_root;
@@ -133,9 +132,6 @@ extern const char run_image_scratch[];
 // a path is there, whether a baseline is one of its architecture's) is the host's to report.
 int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size_t capacity);
 
-// The CPU setting that holds: spec->cpu, or the default for it (see RunSpec.cpu) given the host's
-// portable baseline. NULL stands for the host's own CPU.
-const char *run_spec_cpu(const RunSpec *spec, const RunHost *host);
 // The system call trace's categories (core/trace.h): NULL without --trace, "all" for all of them.
 const char *run_spec_trace(const RunSpec *spec);
 // The sandbox that holds: spec->sandbox, or the host's default.

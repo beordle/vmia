@@ -830,7 +830,8 @@ int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigne
         out->dentry = at->here.dentry;
         out->id = at->here.id;
         out->has_id = at->here.has_id;
-        out->has_status = at->here.has_status && !at->sub[0];
+        // node's stat, whatever of the path is left below it (rest): stat_parent looks at that.
+        out->has_status = at->here.has_status;
         out->whole = at->whole;
         if (out->has_status) out->status = at->here.status;
         at->here.owned = 0; // the result has it

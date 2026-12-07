@@ -976,6 +976,37 @@ static int put_file(KernelSnapshotSave *save, SnapshotWriter *out, uint32_t inde
     return out->error;
 }
 
+// The advisory locks that description `index` holds, and the process's POSIX locks taken
+// through it (kernel_files_locks_held), when there are any.
+static int put_file_locks(KernelSnapshotSave *save, SnapshotWriter *out, uint32_t index, int fd,
+                          const GuestFileDescription *file) {
+    KernelHeldLock some[16], *held = some;
+    int count = kernel_files_locks_held(save->files, save->process, file, held, 16);
+    if (count > 16) {
+        if (!(held = malloc((size_t)count * sizeof(*held)))) return -LINUX_ENOMEM;
+        int again = kernel_files_locks_held(save->files, save->process, file, held, (size_t)count);
+        count = again > count ? -LINUX_EAGAIN : again; // taken meanwhile: the process runs no more
+    }
+    if (count < 0) {
+        if (held != some) free(held);
+        return FAIL(save, count, "cannot list the locks of descriptor %d", fd);
+    }
+    if (count) {
+        begin_section(out, SNAPSHOT_FILE_LOCK);
+        snapshot_put_u32(out, index);
+        snapshot_put_u32(out, (uint32_t)count);
+        for (int i = 0; i < count; ++i) {
+            snapshot_put_u8(out, held[i].kind);
+            snapshot_put_u8(out, held[i].write);
+            snapshot_put_u64(out, (uint64_t)held[i].start);
+            snapshot_put_u64(out, (uint64_t)held[i].end);
+        }
+        snapshot_end(out);
+    }
+    if (held != some) free(held);
+    return out->error;
+}
+
 static int put_files(KernelSnapshotSave *save, SnapshotWriter *out) {
     GuestFdTable *table = save->files->table;
     const GuestFileDescription **seen = calloc(GUEST_FD_LIMIT, sizeof(*seen));
@@ -989,7 +1020,9 @@ static int put_files(KernelSnapshotSave *save, SnapshotWriter *out) {
         while (index < count && seen[index] != file) ++index;
         if (index == count) {
             seen[count++] = file;
-            if ((error = put_file(save, out, index, fd, guest_file_resource(file)))) break;
+            if ((error = put_file(save, out, index, fd, guest_file_resource(file))) ||
+                (error = put_file_locks(save, out, index, fd, file)))
+                break;
         }
         begin_section(out, SNAPSHOT_DESCRIPTOR);
         snapshot_put_u32(out, (uint32_t)fd);
@@ -1201,6 +1234,8 @@ typedef struct {
     const KernelSnapshotFileKind *kind;
     uint32_t version;      // its record's
     SnapshotReader record; // after the kind id
+    KernelHeldLock *locks; // what it held (SNAPSHOT_FILE_LOCK), taken again once every file is in
+    size_t lock_count;
 } RestoredFile;
 
 typedef struct {
@@ -1222,6 +1257,10 @@ typedef struct {
     KernelTmpFs **tmpfs; // the tmpfs the snapshot filled, to finish (kernel_tmpfs_snapshot_finish)
     size_t tmpfs_count, tmpfs_capacity;
     char comm[16]; // the process's name (its first thread's), for threads the process table does not name
+    // The mounts (by their index in the mount table) whose file system is another than the
+    // snapshot's: a host directory bound anew (restore_mount), such as the same directory as
+    // another host sees it. Their files' device and inode numbers are another file system's.
+    bool rebound[KERNEL_MOUNT_MAX];
 } RestoreState;
 
 static int grow(void **array, size_t *capacity, size_t count, size_t element) {
@@ -1655,7 +1694,7 @@ static int restore_camera(KernelSnapshotRestore *restore, RestoreState *state, u
 // bound anew (a host directory); or any file system where the restore remaps it
 // (KernelSnapshotRestore.remap).
 static int restore_mount(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
-    (void)state, (void)version;
+    (void)version;
     char prefix[64];
     snapshot_get_string(in, prefix, sizeof(prefix));
     (void)snapshot_get_u32(in); // its flags
@@ -1672,9 +1711,12 @@ static int restore_mount(KernelSnapshotRestore *restore, RestoreState *state, ui
         KernelFsSnapshot here = {0};
         if (!mount->ops->snapshot || mount->ops->snapshot(mount->fs, &here) || strcmp(here.kind, recorded.kind))
             return FAIL(restore, -LINUX_ENODEV, "%s is not a file system of kind %s here", prefix, recorded.kind);
-        if (!recorded.rebind && strcmp(here.identity, recorded.identity))
-            return FAIL(restore, -LINUX_ENODEV, "%s is another %s file system here (%s, the snapshot's is %s)", prefix,
-                        recorded.kind, here.identity, recorded.identity);
+        if (strcmp(here.identity, recorded.identity)) {
+            if (!recorded.rebind)
+                return FAIL(restore, -LINUX_ENODEV, "%s is another %s file system here (%s, the snapshot's is %s)",
+                            prefix, recorded.kind, here.identity, recorded.identity);
+            state->rebound[i] = true;
+        }
         return 0;
     }
     return FAIL(restore, -LINUX_ENODEV, "the snapshot needs a file system of kind %s at %s%s%s", recorded.kind, prefix,
@@ -1729,24 +1771,37 @@ static const KernelSnapshotFileKind *find_kind(const KernelSnapshotRestore *rest
 // itself (restore_path_file); the kind says which version of it this build reads.
 static const KernelSnapshotFileKind path_kind = {KERNEL_SNAPSHOT_FILE_PATH, 0, NULL, NULL};
 
-// An explicit remap may rebind a file. Use the most specific mount containing
-// the path so a remapped root cannot bypass checks for a nested mount.
-static int file_remapped(const KernelSnapshotRestore *restore, const char *path) {
-    const KernelMount *best = NULL;
+// The index of the most specific mount that holds `path`, or -1: so that a remapped or rebound
+// root cannot bypass the checks for a nested mount.
+static int mount_of_path(const KernelSnapshotRestore *restore, const char *path) {
+    int best = -1;
     size_t longest = 0;
     for (unsigned i = 0; i < restore->files->fs->mount_count; ++i) {
         const KernelMount *mount = &restore->files->fs->mounts[i];
         size_t length = strlen(mount->prefix);
         if (length > longest && !strncmp(mount->prefix, path, length) &&
             (length == 1 || path[length] == '/' || !path[length])) {
-            best = mount;
+            best = (int)i;
             longest = length;
         }
     }
-    return best && remapped(restore->remap, best->prefix);
+    return best;
 }
 
-static int restore_path_file(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFileDescription **out) {
+// Whether a file at `path` is known by the device and inode numbers the snapshot recorded: not
+// where an explicit remap may rebind it (outside a session, whose processes must find one file),
+// nor in a file system other than the snapshot's (RestoreState.rebound), whose numbers are its
+// own: the same host directory seen by another host (Linux's st_dev and st_ino, Windows' volume
+// serial and file id) has other numbers for every file.
+static int file_identity_kept(const KernelSnapshotRestore *restore, const RestoreState *state, const char *path) {
+    int mount = mount_of_path(restore, path);
+    if (mount < 0) return 1;
+    if (state->rebound[mount]) return 0;
+    return restore->session || !remapped(restore->remap, restore->files->fs->mounts[mount].prefix);
+}
+
+static int restore_path_file(KernelSnapshotRestore *restore, const RestoreState *state, SnapshotReader *in,
+                             GuestFileDescription **out) {
     char path[KERNEL_PATH_MAX];
     snapshot_get_string(in, path, sizeof(path));
     uint64_t flags = snapshot_get_u64(in);
@@ -1761,7 +1816,7 @@ static int restore_path_file(KernelSnapshotRestore *restore, SnapshotReader *in,
     const GuestFdResource *file = guest_file_resource(*out);
     KernelStat identity;
     if (!file->ops->stat || file->ops->stat(file->metadata, &identity) || (identity.mode & STAT_TYPE) != type ||
-        ((restore->session || !file_remapped(restore, path)) && (identity.dev != device || identity.ino != inode))) {
+        (file_identity_kept(restore, state, path) && (identity.dev != device || identity.ino != inode))) {
         error = FAIL(restore, -LINUX_ESTALE, "the open file %s changed identity", path);
     } else if (offset >= 0 && file->ops->lseek) {
         int64_t at = file->ops->lseek(file->metadata, offset, LINUX_SEEK_SET);
@@ -1800,7 +1855,7 @@ static int restore_description(KernelSnapshotRestore *restore, RestoreState *sta
         }
     }
     if (kind == &path_kind) {
-        if ((error = restore_path_file(restore, in, &restored->file))) return error;
+        if ((error = restore_path_file(restore, state, in, &restored->file))) return error;
     } else {
         GuestFdResource resource;
         if ((error = kind->restore(restore, kind_version, in, &resource))) {
@@ -1856,18 +1911,63 @@ static int restore_descriptor(KernelSnapshotRestore *restore, RestoreState *stat
 }
 
 // The second pass over the files, once every descriptor is there; then the restore's own references go.
+static int restore_file_lock(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version,
+                             SnapshotReader *in) {
+    (void)version;
+    uint32_t index = snapshot_get_u32(in), count = snapshot_get_u32(in);
+    // Each lock takes 18 bytes of the record: a count it cannot hold is damage.
+    if (in->error || index >= state->file_count || !count || count > (in->size - in->position) / 18 ||
+        state->files[index].locks)
+        return FAIL(restore, -LINUX_EINVAL, "the snapshot's file locks are damaged");
+    KernelHeldLock *locks = calloc(count, sizeof(*locks));
+    if (!locks) return -LINUX_ENOMEM;
+    for (uint32_t i = 0; i < count; ++i) {
+        locks[i].kind = snapshot_get_u8(in);
+        locks[i].write = snapshot_get_u8(in) != 0;
+        locks[i].start = (int64_t)snapshot_get_u64(in);
+        locks[i].end = (int64_t)snapshot_get_u64(in);
+    }
+    if (in->error) {
+        free(locks);
+        return FAIL(restore, -LINUX_EINVAL, "the snapshot's file locks are damaged");
+    }
+    state->files[index].locks = locks;
+    state->files[index].lock_count = count;
+    return 0;
+}
+
+// The locks a description held, taken again without waiting: one another process holds now
+// (the process the snapshot was taken of, still running) fails the restore.
+static int retake_file_locks(KernelSnapshotRestore *restore, const RestoredFile *restored, int fd) {
+    for (size_t i = 0; i < restored->lock_count; ++i) {
+        const KernelHeldLock *lock = &restored->locks[i];
+        int error = kernel_files_lock_retake(restore->files, restore->process, restored->file, lock);
+        if (error) {
+            static const char *const kinds[] = {"POSIX", "OFD", "flock"};
+            return FAIL(restore, error,
+                        error == -LINUX_EAGAIN ? "descriptor %d's %s lock is held by another process now"
+                                               : "cannot take descriptor %d's %s lock again",
+                        fd, kinds[lock->kind < 3 ? lock->kind : 0]);
+        }
+    }
+    return 0;
+}
+
 static int finish_files(KernelSnapshotRestore *restore, RestoreState *state) {
     GuestFdTable *table = restore->files->table;
     int error = 0;
     for (size_t i = 0; i < state->file_count; ++i) {
         RestoredFile *restored = &state->files[i];
-        if (!error && restored->kind && restored->kind->link) {
+        if (!error && ((restored->kind && restored->kind->link) || restored->lock_count)) {
             int fd = 0;
             while (fd < GUEST_FD_LIMIT && guest_fd_file(table, fd) != restored->file) ++fd;
-            if (fd < GUEST_FD_LIMIT && (error = restored->kind->link(restore, restored->version, &restored->record, fd)) &&
+            if (restored->kind && restored->kind->link && fd < GUEST_FD_LIMIT &&
+                (error = restored->kind->link(restore, restored->version, &restored->record, fd)) &&
                 !restore->message[0])
                 FAIL(restore, error, "cannot finish restoring descriptor %d", fd);
+            if (!error) error = retake_file_locks(restore, restored, fd);
         }
+        free(restored->locks);
         guest_file_release(restored->file);
     }
     state->file_count = 0;
@@ -1954,6 +2054,7 @@ static const struct {
     {SNAPSHOT_TMPFS_REFERENCE, 0, "session tmpfs reference", restore_tmpfs_reference},
     {SNAPSHOT_CAMERA, 1, "camera slot", restore_camera},
     {SNAPSHOT_SYSV_IPC, 1, "System V IPC namespace", restore_sysv},
+    {SNAPSHOT_FILE_LOCK, 0, "file locks", restore_file_lock},
 };
 
 static int section_index(uint32_t type) {

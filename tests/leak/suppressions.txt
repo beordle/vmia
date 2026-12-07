@@ -1,0 +1,3 @@
+# LeakSanitizer suppressions for tests/leak/run.sh. Each entry names the one allocation it covers
+# and why that block has no owner, which a fix of the runtime must give it, removing the entry.
+# None today: an empty list is the goal.

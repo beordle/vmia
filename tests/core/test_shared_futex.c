@@ -319,23 +319,6 @@ static void check_processes(KernelObjectId object) {
     CHECK_EQ(view_b[3], 1);
     CHECK_EQ(child_status(child), 0);
 
-    // A requeue from a private key to a shared one wakes the waiter it would have moved.
-    pthread_t thread;
-    private_words[0] = 0;
-    pthread_create(&thread, NULL, private_waiter, &parent);
-    while (!kernel_futex_has_waiter_in_range(&parent.futex, (uintptr_t)&private_words[0], 4)) usleep(1000);
-    CHECK_EQ(futex_call(&parent, &private_words[0], KERNEL_FUTEX_CMP_REQUEUE, 0, 1, &view_b[5], 0), 1);
-    void *result;
-    pthread_join(thread, &result);
-    CHECK_EQ((intptr_t)result, 0);
-
-    // A timed wait on a shared key times out, and leaves its record free.
-    int64_t timeout[2] = {0, 20 * MS};
-    memcpy(&private_words[8], timeout, sizeof(timeout));
-    CHECK_EQ(futex_call(&parent, &view_b[6], KERNEL_FUTEX_WAIT, 0, (uintptr_t)&private_words[8], NULL, 0),
-             -LINUX_ETIMEDOUT);
-    CHECK(!queued(PARENT));
-
     // A process that dies waiting: its records go free once it is gone, and a wake finds nobody.
     child = start_child(3, object, &view_a[7], 1);
     wait_until_queued(3);
@@ -347,6 +330,25 @@ static void check_processes(KernelObjectId object) {
         left += atomic_load(&shared->futexes.waiters[index].pid) == 3;
     CHECK_EQ(left, 0);
     CHECK_EQ(wake_on(&parent, &view_b[7], 1), 0);
+
+    // The cases within this process come after the last fork: a process that has had threads and
+    // forks one which starts threads is beyond ThreadSanitizer (CFLAGS=-fsanitize=thread).
+    // A timed wait on a shared key times out, and leaves its record free.
+    int64_t timeout[2] = {0, 20 * MS};
+    memcpy(&private_words[8], timeout, sizeof(timeout));
+    CHECK_EQ(futex_call(&parent, &view_b[6], KERNEL_FUTEX_WAIT, 0, (uintptr_t)&private_words[8], NULL, 0),
+             -LINUX_ETIMEDOUT);
+    CHECK(!queued(PARENT));
+
+    // A requeue from a private key to a shared one wakes the waiter it would have moved.
+    pthread_t thread;
+    private_words[0] = 0;
+    pthread_create(&thread, NULL, private_waiter, &parent);
+    while (!kernel_futex_has_waiter_in_range(&parent.futex, (uintptr_t)&private_words[0], 4)) usleep(1000);
+    CHECK_EQ(futex_call(&parent, &private_words[0], KERNEL_FUTEX_CMP_REQUEUE, 0, 1, &view_b[5], 0), 1);
+    void *result;
+    pthread_join(thread, &result);
+    CHECK_EQ((intptr_t)result, 0);
 
     // Without a free record a waiter returns as if woken within a millisecond or so; the caller
     // looks at its word and waits again.

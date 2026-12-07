@@ -51,6 +51,8 @@ sh "$runtime/tools/build_windows.sh" "$out/build" --zig "$zig" --engine-test >"$
     exit 1
 }
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/smoke.c" -o "$out/smoke_pie"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$repository/tests/linux/smoke.c" -o "$out/smoke_fixed"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/timers.c" -o "$out/timers"
 
 # Wine sees the Linux file system as drive Z:.
 windows_path() { printf 'Z:%s' "$1" | tr / '\\'; }
@@ -82,20 +84,24 @@ status=0
 escape=$(printf '\033')
 tr -d '\r' <"$out/smoke.raw" | sed "s/$escape\\[[0-9;?]*[A-Za-z]//g" >"$out/smoke.out"
 
-# A check prints "ok NAME" or "FAIL NAME: DETAIL". Output of the guest's child processes can land
-# inside a FAIL line before its colon (the worker does not keep a guest write in one piece yet);
-# such a line names the longest listed check it starts with.
+# A check prints "ok NAME" or "FAIL NAME: DETAIL", NAME of lowercase letters, digits and hyphens
+# (tests/linux/smoke.c, report). Other output can land inside such a line after the name: the guest's
+# child processes' (the worker does not keep a guest write in one piece yet), or what wine itself
+# prints as it starts the process of a fork (Fontconfig's warnings). A line names what its name's
+# characters spell up to the first other one; where that is not followed by the colon, the longest
+# listed check that run starts with (a child's lowercase output right after the name).
 awk -v list="$out/expected" '
     BEGIN { while ((getline name < list) > 0) known[name] = 1 }
-    /^ok / { print "ok", $2; next }
-    /^FAIL / {
-        name = substr($0, 6)
-        if (index(name, ":")) name = substr(name, 1, index(name, ":") - 1)
-        else for (k in known) if (index(name, k) == 1 && length(k) > length(best)) best = k
-        if (best != "") name = best
+    function name_of(text,    run, best) {
+        match(text, /^[a-z0-9-]+/)
+        run = substr(text, 1, RLENGTH)
+        if (substr(text, RLENGTH + 1, 1) == ":" || substr(text, RLENGTH + 1) == "") return run
         best = ""
-        print "FAIL", name
-    }' "$out/smoke.out" >"$out/results"
+        for (k in known) if (index(run, k) == 1 && length(k) > length(best)) best = k
+        return best != "" ? best : run
+    }
+    /^ok / { print "ok", name_of(substr($0, 4)); next }
+    /^FAIL / { print "FAIL", name_of(substr($0, 6)) }' "$out/smoke.out" >"$out/results"
 sed -n 's/^FAIL //p' "$out/results" | sort -u >"$out/failed"
 sed -n 's/^ok //p' "$out/results" | sort -u >"$out/passed"
 
@@ -209,6 +215,35 @@ for line in 'isa avx2 sigill' 'isa bmi2 sigill' 'isa movbe sigill' 'isa avx512 s
     sed 's/^/    /' "$out/isa.out"
     problems=1
 done
+
+# A fixed-address program (ET_EXEC) at its own addresses, as on Linux: it changes its image's
+# protection and grows its brk heap (host/win32/image.c, map_elf; the window, host/win32/memory.c).
+fixed_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+fixed_command="$fixed_command '$wine' '$worker' run $programs scratch /t/smoke_fixed fixed-image"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$fixed_command") >"$out/fixed-image.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/fixed-image.raw" >"$out/fixed-image.out"
+if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/fixed-image.out"; then
+    printf 'wine smoke: a fixed-address program failed (status %s):\n' "$status"
+    sed 's/^/    /' "$out/fixed-image.out"
+    problems=1
+fi
+
+# The real interval timer and the CPU times (tests/linux/timers.c: core/task/timer.c,
+# host/win32/usage.c) as the host kernel reports them to the same program.
+"$out/timers" >"$out/timers-native.out"
+timers_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+timers_command="$timers_command '$wine' '$worker' run $programs scratch /t/timers"
+status=0
+# Only the guest's standard output is compared: wine writes its own warnings to standard error.
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$timers_command") >"$out/timers.raw" 2>"$out/timers.err" </dev/null || status=$?
+tr -d '\r' <"$out/timers.raw" >"$out/timers.out"
+if [ "$status" -ne 0 ] || ! cmp -s "$out/timers-native.out" "$out/timers.out"; then
+    printf 'wine smoke: the timers differ from the host kernel'"'"'s (status %s):\n' "$status"
+    diff "$out/timers-native.out" "$out/timers.out" | head -n 10 | sed 's/^/    /'
+    grep -v '^Fontconfig' "$out/timers.err" | tail -n 5 | sed 's/^/    /'
+    problems=1
+fi
 
 # The signal frame follows the guest's CPU (abi/signal_layout.h), as tests/linux/run.sh checks
 # with the Linux worker: the fpstate's components, sizes and AT_MINSIGSTKSZ of x86-64-v2 and

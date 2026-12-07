@@ -28,23 +28,14 @@ static void futex_wake(void *context, int64_t host, _Atomic uint32_t *word) {
     syscall(SYS_futex, (uint32_t *)word, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
 }
 
-typedef struct {
-    void (*run)(void *);
-    void *argument;
-} Start;
-
 static void *thread_main(void *argument) {
-    Start start = *(Start *)argument;
-    free(argument);
-    start.run(start.argument);
+    const KernelWakeThread *start = argument;
+    start->run(start->argument);
     return NULL;
 }
 
-static int start_thread(void *context, void (*run)(void *), void *argument) {
+static int start_thread(void *context, const KernelWakeThread *start) {
     (void)context;
-    Start *start = malloc(sizeof(*start));
-    if (!start) return -12;
-    *start = (Start){run, argument};
     // The new thread takes the creator's mask: every signal blocked (rt_sigprocmask directly, as
     // <signal.h> is core's own in some builds).
     uint64_t all = ~(uint64_t)0, saved = 0;
@@ -54,10 +45,9 @@ static int start_thread(void *context, void (*run)(void *), void *argument) {
     pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
     pthread_attr_setstacksize(&attributes, 64 * 1024);
     pthread_t thread;
-    int error = pthread_create(&thread, &attributes, thread_main, start);
+    int error = pthread_create(&thread, &attributes, thread_main, (void *)start);
     pthread_attr_destroy(&attributes);
     syscall(SYS_rt_sigprocmask, 2 /* SIG_SETMASK */, &saved, NULL, sizeof(saved));
-    if (error) free(start);
     return error ? -11 : 0;
 }
 

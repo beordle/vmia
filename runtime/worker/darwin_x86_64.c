@@ -43,7 +43,7 @@
 #include "host/posix/dir_fs.h"
 #include "host/posix/host_events.h"
 #include "host/posix/host_file.h"
-#include "host/posix/interval_timer.h"
+#include "host/posix/usage.h"
 
 extern char **environ;
 
@@ -53,6 +53,9 @@ static GuestFdTable descriptors;
 static KernelFiles files;
 static DirFs root;
 static DirFs volume;
+// The two as the guest sees them (core/fs/hostfs.h). This worker has no instance: FIFOs stay the
+// host's own.
+static KernelHostfs root_host, volume_host;
 static KernelBuiltinMounts builtin;
 static GuestCpuModel model;
 static int vfork_done = -1;
@@ -209,7 +212,7 @@ static void end_guest_thread(KernelTask *current, int status) {
     kernel_task_exit(current);
     darwin_signal_mailbox_exit(process.pid, current->tid, status);
     kernel_task_unlink(current);
-    kernel_seccomp_clear(current);
+    kernel_task_release(current);
 }
 
 static void *start_thread(void *argument) {
@@ -251,7 +254,7 @@ static int64_t clone_thread(KernelTask *current, const uint64_t args[6]) {
     if (args[0] & KERNEL_CLONE_SETTLS) thread->state.fs_base = args[4];
     int error = darwin_signal_mailbox_add(&thread->task, guest_session, guest_group);
     if (error) {
-        kernel_seccomp_clear(&thread->task);
+        kernel_task_release(&thread->task);
         free(thread);
         return error;
     }
@@ -260,7 +263,7 @@ static int64_t clone_thread(KernelTask *current, const uint64_t args[6]) {
     if (error) {
         darwin_signal_mailbox_remove(process.pid, tid);
         kernel_task_unlink(&thread->task);
-        kernel_seccomp_clear(&thread->task);
+        kernel_task_release(&thread->task);
         free(thread);
         return -linux_errno_from_posix(error);
     }
@@ -302,14 +305,15 @@ static int local_socket_path(enum GuestLocalOperation op, int fd, const char *pa
         if (error == -LINUX_EACCES) return EACCES;
         return ENOENT;
     }
-    if (target.mount->ops != &dir_fs_ops || target.trailing_slash || !*target.rest)
+    const DirFs *dir = kernel_hostfs_lower_of(target.mount->ops, target.mount->fs, &dir_fs_hostfs);
+    if (!dir || target.trailing_slash || !*target.rest)
         error = ENOENT;
     else if (op == GUEST_LOCAL_BIND && (target.mount->flags & KERNEL_MOUNT_READ_ONLY))
         error = EROFS;
     else {
         char directory[PATH_MAX];
         if (fcntl((int)target.node.handle, F_GETPATH, directory) < 0) error = errno;
-        else if (!kernel_path_below(directory, ((const DirFs *)target.mount->fs)->host_path)) error = ENOENT;
+        else if (!kernel_path_below(directory, dir->host_path)) error = ENOENT;
         else {
             struct sockaddr_un address = {.sun_family = AF_UNIX};
             int length = snprintf(address.sun_path, sizeof(address.sun_path), "%s/%s", directory, target.rest);
@@ -461,17 +465,6 @@ static int64_t fork_guest(KernelTask *current, const uint64_t args[6]) {
     return child;
 }
 
-enum { RUSAGE_WORDS = 18 };
-
-static int copy_resource_usage(uint64_t address, const struct rusage *usage) {
-    const int64_t values[RUSAGE_WORDS] = {
-        usage->ru_utime.tv_sec, usage->ru_utime.tv_usec, usage->ru_stime.tv_sec, usage->ru_stime.tv_usec,
-        usage->ru_maxrss / 1024, usage->ru_ixrss, usage->ru_idrss, usage->ru_isrss, usage->ru_minflt,
-        usage->ru_majflt, usage->ru_nswap, usage->ru_inblock, usage->ru_oublock, usage->ru_msgsnd,
-        usage->ru_msgrcv, usage->ru_nsignals, usage->ru_nvcsw, usage->ru_nivcsw,
-    };
-    return guest_copy_out(&memory, address, values, sizeof(values));
-}
 
 static int read_thread_usage(pthread_t native, thread_basic_info_data_t *info) {
     mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
@@ -504,29 +497,19 @@ static int proc_cpu_times(int32_t tid, uint64_t *user_ns, uint64_t *system_ns) {
     return 0;
 }
 
-static int resource_usage(int32_t who, uint64_t address) {
-    enum { LINUX_RUSAGE_THREAD = 1 };
-    struct rusage usage = {0};
-    switch (who) {
-    case LINUX_RUSAGE_THREAD: {
-        // Use Mach's per-thread CPU times and preserve rusage's process-wide peak RSS.
-        // Counters unavailable for an individual Darwin thread remain zero.
-        struct rusage process_usage;
-        if (getrusage(RUSAGE_SELF, &process_usage) < 0) return -linux_errno_from_posix(errno);
-        thread_basic_info_data_t info;
-        if (!read_thread_usage(pthread_self(), &info)) return -LINUX_EIO;
-        usage.ru_utime = (struct timeval){info.user_time.seconds, info.user_time.microseconds};
-        usage.ru_stime = (struct timeval){info.system_time.seconds, info.system_time.microseconds};
-        usage.ru_maxrss = process_usage.ru_maxrss;
-        break;
-    }
-    case RUSAGE_SELF:
-    case RUSAGE_CHILDREN:
-        if (getrusage(who, &usage) < 0) return -linux_errno_from_posix(errno);
-        break;
-    default: return -LINUX_EINVAL;
-    }
-    return copy_resource_usage(address, &usage);
+// KernelHostUsage: the host's own (the worker is the guest's process); a thread's from Mach's CPU
+// times, with the process's peak RSS, the counters a Darwin thread does not keep left 0.
+static int usage(KernelTask *task, int who, KernelRusage *out) {
+    (void)task;
+    if (who != KERNEL_RUSAGE_THREAD) return host_process_usage(who, out);
+    int error = host_process_usage(KERNEL_RUSAGE_SELF, out);
+    if (error) return error;
+    thread_basic_info_data_t info;
+    if (!read_thread_usage(pthread_self(), &info)) return -LINUX_EIO;
+    *out = (KernelRusage){.utime = {info.user_time.seconds, info.user_time.microseconds},
+                          .stime = {info.system_time.seconds, info.system_time.microseconds},
+                          .counters = {out->counters[0]}};
+    return 0;
 }
 
 static int64_t wait_guest(KernelTask *task, const uint64_t args[6]) {
@@ -535,7 +518,7 @@ static int64_t wait_guest(KernelTask *task, const uint64_t args[6]) {
     int32_t pid = (int32_t)args[0];
     if (pid == INT32_MIN) return -LINUX_ESRCH;
     int flags = 0, status;
-    size_t usage_size = RUSAGE_WORDS * sizeof(int64_t);
+    size_t usage_size = sizeof(KernelRusage);
     if ((args[1] && guest_memory_prefix(&memory, (GuestAddress){args[1]}, sizeof(status), GUEST_WRITE) != sizeof(status)) ||
         (args[3] && guest_memory_prefix(&memory, (GuestAddress){args[3]}, usage_size, GUEST_WRITE) != usage_size))
         return -LINUX_EFAULT;
@@ -571,7 +554,11 @@ static int64_t wait_guest(KernelTask *task, const uint64_t args[6]) {
             }
         }
         if (args[1]) guest_copy_out(&memory, args[1], &status, sizeof(status));
-        if (args[3]) copy_resource_usage(args[3], &usage);
+        if (args[3]) {
+            KernelRusage linux_usage;
+            host_rusage_to_kernel(&usage, &linux_usage);
+            guest_copy_out(&memory, args[3], &linux_usage, sizeof(linux_usage));
+        }
         return child;
     }
 }
@@ -616,7 +603,6 @@ static int64_t operation(KernelTask *current, GuestOperation op, const uint64_t 
     case GUEST_FORK: return fork_guest(current, args);
     case GUEST_WAIT: return wait_guest(current, args);
     case GUEST_PTRACE: return kernel_ptrace(current, &darwin_ptrace_ops, args);
-    case GUEST_GETRUSAGE: return resource_usage((int32_t)args[0], args[1]);
     case GUEST_YIELD: return sched_yield() < 0 ? -linux_errno_from_posix(errno) : 0;
     case GUEST_PIPE: return pipe_guest(args[0], args[1]);
     case GUEST_TIMERFD_CREATE: return kernel_timerfd_create(&descriptors, (int)(uint32_t)args[0], (unsigned)args[1]);
@@ -624,7 +610,6 @@ static int64_t operation(KernelTask *current, GuestOperation op, const uint64_t 
     case GUEST_TIMERFD_GET: return kernel_timerfd_gettime_guest(&descriptors, &memory, args);
     case GUEST_NANOSLEEP: return kernel_nanosleep_guest(current, args[0], args[1]);
     case GUEST_CLOCK_NANOSLEEP: return kernel_clock_nanosleep_guest(current, args, darwin_sample_clock);
-    case GUEST_ITIMER: return kernel_itimer_guest(current, args, host_real_itimer);
     case GUEST_FUTEX: {
         const KernelFutexHooks hooks = {.unlock_before_sleep = futex_block, .lock_after_sleep = futex_resume,
                                         .ctx = current};
@@ -656,6 +641,7 @@ static int mmap_noreplace_collision(const uint64_t args[6]) {
 }
 
 static const GuestHost host = {
+    .usage = usage,
     .files = &descriptors, .kernel_files = &files, .operation = operation, .events = &host_events,
     .mmap_noreplace_collision = mmap_noreplace_collision,
 };
@@ -778,7 +764,8 @@ static const char *init_files(const char *root_path, int writable) {
     if (!writable) mount_flags |= KERNEL_MOUNT_READ_ONLY;
     if (root_path && *root_path &&
         (dir_fs_init(&root, root_path, &kernel_block_hooks) ||
-         !kernel_files_mount(&files, "/", &dir_fs_ops, &root, dir_fs_root(&root), mount_flags)))
+         (kernel_hostfs_init(&root_host, &dir_fs_hostfs, &root, dir_fs_root(&root), NULL, &kernel_block_hooks),
+          !kernel_files_mount(&files, "/", kernel_hostfs_ops(&root_host), &root_host, dir_fs_root(&root), mount_flags))))
         return "cannot mount the Linux root directory";
     unsigned builtins = KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE;
     if (root_path && *root_path) builtins |= KERNEL_BUILTIN_DEFAULT_HOSTS;
@@ -852,8 +839,10 @@ int main(int argc, char **argv) {
     if (volume_path) {
         unsigned flags = KERNEL_MOUNT_NODEV | KERNEL_MOUNT_NOSUID;
         if (volume_read_only) flags |= KERNEL_MOUNT_READ_ONLY;
-        if (dir_fs_init(&volume, volume_path, &kernel_block_hooks) ||
-            !kernel_files_mount(&files, volume_guest, &dir_fs_ops, &volume, dir_fs_root(&volume), flags)) {
+        if (!dir_fs_init(&volume, volume_path, &kernel_block_hooks))
+            kernel_hostfs_init(&volume_host, &dir_fs_hostfs, &volume, dir_fs_root(&volume), NULL, &kernel_block_hooks);
+        if (!volume_host.fs || !kernel_files_mount(&files, volume_guest, kernel_hostfs_ops(&volume_host), &volume_host,
+                                                   dir_fs_root(&volume), flags)) {
             failure = "cannot bind the Linux volume";
             goto failed;
         }

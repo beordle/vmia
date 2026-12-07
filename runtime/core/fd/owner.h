@@ -15,7 +15,16 @@
 //   8  uint32  gid
 //   12 uint32  mode bits
 //
-// little-endian. A file without the attribute, or with one this code does not read, belongs to
+// and from version 2 (refactor/29-host-files.md, 2.4), 24 bytes:
+//
+//   16 uint32  type: S_IFIFO or S_IFSOCK for a marker file (a plain host file that is the guest's
+//              FIFO or socket), S_IFLNK for a link marker (Windows), 0 for the host's own type
+//   20 uint8   directory flags: KERNEL_OWNER_DIR_NONLITERAL, KERNEL_OWNER_DIR_MIGRATED,
+//              KERNEL_OWNER_DIR_MARKERS
+//   21 uint8[3] 0
+//
+// little-endian. A record with no type and no directory flags is written as version 1, which
+// workers before version 2 read. A file without the attribute, or with one this code does not read, belongs to
 // the instance's standard user (core/task/cred.h, kernel_identity).
 
 #include "core/types.h"
@@ -27,25 +36,40 @@
 #define KERNEL_OWNER_EA "VMIA.OWNER"         // Windows (EA names are upper case)
 
 enum {
-    KERNEL_OWNER_SIZE = 16,
+    KERNEL_OWNER_SIZE = 16,    // version 1
+    KERNEL_OWNER_SIZE_V2 = 24, // version 2
+    KERNEL_OWNER_MAX = 24,     // what a reader's buffer holds
     KERNEL_OWNER_VERSION = 1,
+    KERNEL_OWNER_VERSION_V2 = 2,
     KERNEL_OWNER_FULL_MODE = 1,
     KERNEL_OWNER_SPECIAL_BITS = 07000, // set-user-ID, set-group-ID, sticky
+    // A directory's flags. NONLITERAL: the directory may hold entries whose host name or type is not
+    // the guest's (encoded names, marker files, staging names); set before such an entry is made,
+    // never cleared. MIGRATED: a mount's root whose names were moved off the old wide encoding.
+    // MARKERS: a mount's root below which a marker file may be (core/fs/hostfs.h); set before the
+    // first is made, never cleared. An open in a mount without it looks for none.
+    KERNEL_OWNER_DIR_NONLITERAL = 1,
+    KERNEL_OWNER_DIR_MIGRATED = 2,
+    KERNEL_OWNER_DIR_MARKERS = 4,
 };
 
 typedef struct {
     uint32_t uid, gid;
-    uint32_t mode;  // 07000, or 07777 with KERNEL_OWNER_FULL_MODE
-    uint32_t flags; // KERNEL_OWNER_FULL_MODE
+    uint32_t mode;      // 07000, or 07777 with KERNEL_OWNER_FULL_MODE
+    uint32_t flags;     // KERNEL_OWNER_FULL_MODE
+    uint32_t type;      // a marker file's guest type (S_IFIFO, S_IFSOCK, S_IFLNK), or 0
+    uint32_t dir_flags; // KERNEL_OWNER_DIR_*
 } KernelOwner;
 
-void kernel_owner_encode(const KernelOwner *owner, unsigned char out[KERNEL_OWNER_SIZE]);
+// The record's bytes in `out` (KERNEL_OWNER_MAX of room): returns their length, KERNEL_OWNER_SIZE
+// (version 1) or KERNEL_OWNER_SIZE_V2.
+size_t kernel_owner_encode(const KernelOwner *owner, unsigned char out[KERNEL_OWNER_MAX]);
 // 0, or -LINUX_EINVAL for bytes that are not an owner this code reads.
 int kernel_owner_decode(const void *bytes, size_t size, KernelOwner *out);
 
 // The guest's view of a host file: `status` is what the host reports (its mode, type included,
 // and any owner); `owner` the file's attribute, or NULL when it has none. Sets the owner, group
-// and permission bits.
+// and permission bits, and the type of a marker file (a regular host file whose record has one).
 void kernel_owner_apply(KernelStat *status, const KernelOwner *owner);
 
 // The attribute a host file needs for the guest owner `uid`, group `gid` and permission bits `mode`
@@ -53,6 +77,10 @@ void kernel_owner_apply(KernelStat *status, const KernelOwner *owner);
 // without special bits, on a host that keeps the permission bits). `full_mode` for a host that
 // keeps no mode (Windows).
 int kernel_owner_record(uint32_t uid, uint32_t gid, uint32_t mode, int full_mode, KernelOwner *out);
+// The same for a chown or chmod of a file whose record is `current` (NULL: none): what it is (a
+// marker's type, a directory's flags) stays, and such a file always needs its record.
+int kernel_owner_update(const KernelOwner *current, uint32_t uid, uint32_t gid, uint32_t mode, int full_mode,
+                        KernelOwner *out);
 
 // ---- The owner cache ----------------------------------------------------------------------------
 //

@@ -15,6 +15,7 @@
 #include "core/snapshot/snapshot.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
+#include "core/task/call_memory.h"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -1587,6 +1588,10 @@ static int connect_dialed(const GuestSockets *sockets, SocketObject *socket, con
     int64_t deadline = socket_deadline(socket, 1, 0);
     if (deadline && (error = dial_wait(sockets, socket, deadline)))
         return error == -LINUX_EAGAIN ? -LINUX_EINPROGRESS : error;
+    // A nonblocking connect has only sent its SYN when Linux's returns: EINPROGRESS, even where the
+    // broker's dial has failed already (its thread may answer first), the failure left for SO_ERROR
+    // and EPOLLERR as when it comes later.
+    if (!deadline && dial_state(socket) == KERNEL_SOCKET_DIAL_FAILED) return -LINUX_EINPROGRESS;
     return dial_settle(socket);
 }
 
@@ -1880,14 +1885,14 @@ static int64_t send_along(const GuestSockets *sockets, SocketObject *socket, voi
     int64_t setup_deadline = deadline ? deadline : guest_socket_timeout_deadline(socket->state->send_timeout);
     int error = associate(sockets, socket, route->proxy, setup_deadline);
     if (error) return error;
-    unsigned char *packet = malloc(KERNEL_SOCKS5_UDP_HEADER_MAX + size);
+    unsigned char *packet = kernel_call_alloc(KERNEL_SOCKS5_UDP_HEADER_MAX + size);
     if (!packet) return -LINUX_ENOMEM;
     size_t header = kernel_socks5_udp_header(destination, packet);
     if (size) memcpy(packet + header, data, size);
     struct sockaddr_storage relay;
     SocketLength relay_size = socket_peer_native(&socket->state->relay, &relay);
     int64_t result = send_host_packet(sockets, socket, packet, header + size, &relay, &relay_size, mode, deadline);
-    free(packet);
+    kernel_call_free(packet);
     return result < 0 ? result : (int64_t)size;
 }
 
@@ -2047,7 +2052,7 @@ static int64_t exchanged(const void *query, size_t size, int64_t length, uint8_t
 static int dns_datagram(const GuestSockets *sockets, SocketObject *socket, const KernelEgress *handler,
                         const KernelNetEndpoint *destination, const struct sockaddr_storage *to, SocketLength to_size,
                         void *data, size_t size, int mode, int64_t deadline, int64_t *result) {
-    uint8_t *reply = malloc(DNS_MESSAGE_MAX);
+    uint8_t *reply = kernel_call_alloc(DNS_MESSAGE_MAX);
     if (!reply) {
         *result = -LINUX_ENOMEM;
         return 1;
@@ -2076,7 +2081,7 @@ static int dns_datagram(const GuestSockets *sockets, SocketObject *socket, const
         sent = error ? error : send_along(sockets, socket, data, size, &dns.route, &dns.server, &native, &native_size,
                                           mode, deadline);
     }
-    free(reply);
+    kernel_call_free(reply);
     *result = sent;
     return verdict != KERNEL_EGRESS_DNS_PASS;
 }
@@ -2215,7 +2220,7 @@ static int64_t receive_packet(const GuestSockets *sockets, SocketObject *socket,
         }
         const KernelSocketPeer *relay = atomic_load(&socket->state->association_ready) ? &socket->state->relay : NULL;
         size_t capacity = query ? GUEST_STREAM_CHUNK : relay ? size + KERNEL_SOCKS5_UDP_HEADER_MAX : size;
-        if ((query || relay) && !staging && !(staging = malloc(capacity))) return -LINUX_ENOMEM;
+        if ((query || relay) && !staging && !(staging = kernel_call_alloc(capacity))) return -LINUX_ENOMEM;
         unsigned char *buffer = staging ? staging : data;
         uint32_t length = sizeof(*peer);
         KernelTimespec native_arrival = {.nsec = -1};
@@ -2274,7 +2279,7 @@ static int64_t receive_packet(const GuestSockets *sockets, SocketObject *socket,
             (void)recv(socket->handle, (char *)buffer, 1, 0);
         }
     }
-    free(staging);
+    kernel_call_free(staging);
     kernel_host_ready_refresh(&socket->readiness);
     return result;
 }
@@ -2520,7 +2525,7 @@ static int dns_stream_open(SocketObject *socket, const struct sockaddr_storage *
 
 // One query of the stream: its reply, framed, goes to the guest. 0 or a negative errno.
 static int dns_stream_query(const GuestSockets *sockets, SocketObject *socket, const uint8_t *query, size_t size) {
-    uint8_t *reply = malloc(2 + DNS_MESSAGE_MAX);
+    uint8_t *reply = kernel_call_alloc(2 + DNS_MESSAGE_MAX);
     if (!reply) return -LINUX_ENOMEM;
     const KernelEgress *handler = egress_handler();
     KernelEgressDns dns = {.transport = KERNEL_EGRESS_STREAM, .answer = reply + 2, .capacity = DNS_MESSAGE_MAX};
@@ -2544,7 +2549,7 @@ static int dns_stream_query(const GuestSockets *sockets, SocketObject *socket, c
         reply[1] = (uint8_t)length;
         error = exchange_io(sockets, socket, socket->egress->replies, reply, 2 + (size_t)length, 1);
     }
-    free(reply);
+    kernel_call_free(reply);
     return error;
 }
 
@@ -2562,13 +2567,13 @@ static int64_t dns_stream_write(const GuestSockets *sockets, SocketObject *socke
         egress = socket->egress;
         size_t length = egress->pending_size < 2 ? SIZE_MAX : (size_t)egress->pending[0] << 8 | egress->pending[1];
         if (length == SIZE_MAX || egress->pending_size - 2 < length) break;
-        uint8_t *query = malloc(length + 1);
+        uint8_t *query = kernel_call_alloc(length + 1);
         if (!query) return -LINUX_ENOMEM;
         memcpy(query, egress->pending + 2, length);
         egress->pending_size -= 2 + length;
         memmove(egress->pending, egress->pending + 2 + length, egress->pending_size);
         int error = dns_stream_query(sockets, socket, query, length);
-        free(query);
+        kernel_call_free(query);
         if (error) return error;
     }
     return (int64_t)size;
@@ -2986,7 +2991,7 @@ static int64_t transfer_stream(const GuestSockets *sockets, SocketObject *object
                 }
             }
             if (span > scratch_size) {
-                char *grown = realloc(scratch, span);
+                char *grown = kernel_call_realloc(scratch, span);
                 if (!grown) {
                     result = -LINUX_ENOMEM;
                     break;
@@ -3100,7 +3105,7 @@ static int64_t transfer_stream(const GuestSockets *sockets, SocketObject *object
         moved = socket_read_window(output, scratch, moved);
         if (!moved) result = -LINUX_EFAULT;
     }
-    free(scratch);
+    kernel_call_free(scratch);
     if (moved) result = (int64_t)moved;
     if (result >= 0 && !(mode & MSG_PEEK)) kernel_host_ready_refresh(&object->readiness);
     return result;
@@ -3148,7 +3153,7 @@ static int64_t datagram(const GuestSockets *sockets, SocketObject *socket, const
         if (error) return error;
     }
     size_t staging_size = writing ? size : GUEST_STREAM_CHUNK;
-    unsigned char *staged = malloc(staging_size ? staging_size : 1);
+    unsigned char *staged = kernel_call_alloc(staging_size ? staging_size : 1);
     if (!staged) return -12;
     if (writing && size) memcpy(staged, guest_memory_data(sockets->memory, buffer.value), size);
     int64_t result = transfer_packet(sockets, socket, staged, staging_size, &peer, &peer_size,
@@ -3166,7 +3171,7 @@ static int64_t datagram(const GuestSockets *sockets, SocketObject *socket, const
             if (!(flags & LINUX_MSG_TRUNC)) result = (int64_t)count;
         }
     }
-    free(staged);
+    kernel_call_free(staged);
     return result;
 }
 
@@ -3288,7 +3293,7 @@ static int64_t inet_socket_message(const GuestSockets *sockets, SocketObject *so
     if (!packet && !writing && (flags & LINUX_MSG_OOB) && !size) staging_size = 1;
     SocketReadCursor cursor = {.memory = sockets->memory, .vectors = vectors, .count = count};
     SocketReadCursor *output = stream_read && !discard && size ? &cursor : NULL;
-    unsigned char *staged = discard || output ? NULL : malloc(staging_size ? staging_size : 1);
+    unsigned char *staged = discard || output ? NULL : kernel_call_alloc(staging_size ? staging_size : 1);
     if (!discard && !output && !staged) return -12;
     if (writing) {
         size_t offset = 0;
@@ -3356,7 +3361,7 @@ static int64_t inet_socket_message(const GuestSockets *sockets, SocketObject *so
             if (!packet || !(flags & LINUX_MSG_TRUNC)) result = (int64_t)received;
         }
     }
-    free(staged);
+    kernel_call_free(staged);
     return result;
 }
 
@@ -5327,7 +5332,7 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
             err = read_value(sockets, msg.name, addr, msg.name_length);
             if (err) return err;
         }
-        unsigned char *tmp = malloc(total ? total : 1);
+        unsigned char *tmp = kernel_call_alloc(total ? total : 1);
         if (!tmp) return -LINUX_ENOMEM;
         if (writing) {
             size_t off = 0;
@@ -5337,7 +5342,7 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
             }
             int64_t r = ops->sendto(resource.metadata, tmp, total, (uint32_t)args[2],
                                     msg.name ? addr : NULL, msg.name ? msg.name_length : 0);
-            free(tmp);
+            kernel_call_free(tmp);
             if (info && r >= 0) info->short_send = clipped || (size_t)r < total;
             return r;
         }
@@ -5375,7 +5380,7 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
             memcpy(guest_memory_data(sockets->memory, args[1] + offsetof(GuestSocketMessage, control_length)), &control_size, 8);
             memcpy(guest_memory_data(sockets->memory, args[1] + offsetof(GuestSocketMessage, flags)), &out_flags, 4);
         }
-        free(tmp);
+        kernel_call_free(tmp);
         return n;
     }
     case GUEST_SHUTDOWN:

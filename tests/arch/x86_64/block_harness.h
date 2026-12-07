@@ -32,6 +32,10 @@ typedef struct {
 TestRegs test_regs_in, test_regs_out;
 uint64_t test_host_rsp, test_exit_rip;
 uintptr_t test_entry;
+// Nonzero: test_run_block sets the host's TF before it loads the guest's registers, so that every
+// instruction from there on is a single step (SIGTRAP), the block's among them; the test's handler
+// clears it. Translated code never sets TF itself: a guest's POPF of TF goes to the engine.
+unsigned char test_trap_flag;
 void test_run_block(void);
 void test_exit(void);
 
@@ -43,7 +47,10 @@ __asm__(".text\n"
         ".globl test_run_block\n"
         "test_run_block:\n"
         "    push %rbx\n push %rbp\n push %r12\n push %r13\n push %r14\n push %r15\n"
-        "    mov %rsp, test_host_rsp(%rip)\n"
+        "    cmpb $0, test_trap_flag(%rip)\n"
+        "    je 2f\n"
+        "    pushfq\n orq $0x100, (%rsp)\n popfq\n"
+        "2:  mov %rsp, test_host_rsp(%rip)\n"
         "    lea test_regs_in(%rip), %rax\n"
         "    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n"
         "    movdqu 128+16*\\n(%rax), %xmm\\n\n"

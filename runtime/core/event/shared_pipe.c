@@ -9,10 +9,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+// What a FIFO end's inode is: an anonymous pipe's, a tmpfs node (the instance's fifo_inodes answer
+// for it), or a marker file of a host directory (the pipe record keeps what its stat said).
+enum { FIFO_ANONYMOUS, FIFO_TMPFS, FIFO_HOST };
+
 typedef struct {
     Instance *instance;
     KernelObjectId id;
-    int named;
+    int named; // FIFO_*
     KernelWakeWatch watch;
     GuestFileDescription *wrapper;
 } FifoFile;
@@ -312,7 +316,7 @@ static int64_t file_ioctl(void *object, uint32_t request, void *out) {
 
 static int file_stat(void *object, KernelStat *out) {
     FifoFile *file = object;
-    if (file->named) return file->instance->fifo_inodes->stat(file->instance, file->id, out);
+    if (file->named == FIFO_TMPFS) return file->instance->fifo_inodes->stat(file->instance, file->id, out);
     lock(file->instance);
     const KernelSharedFifo *pipe = pipe_of(file);
     *out = (KernelStat){.dev = pipe->device, .ino = pipe->inode, .mode = 0010000u | pipe->mode, .nlink = 1,
@@ -328,14 +332,14 @@ static int file_describe(void *object, char *out, size_t size) {
 
 static int file_statfs(void *object, KernelStatfs *out) {
     const FifoFile *file = object;
-    if (file->named) return file->instance->fifo_inodes->statfs(file->instance, file->id, out);
+    if (file->named == FIFO_TMPFS) return file->instance->fifo_inodes->statfs(file->instance, file->id, out);
     kernel_pipefs_stat(out);
     return 0;
 }
 
 static int file_chmod(void *object, uint32_t mode) {
     FifoFile *file = object;
-    if (file->named) return file->instance->fifo_inodes->chmod(file->instance, file->id, mode);
+    if (file->named == FIFO_TMPFS) return file->instance->fifo_inodes->chmod(file->instance, file->id, mode);
     lock(file->instance);
     pipe_of(file)->mode = (uint16_t)(mode & 07777u);
     unlock(file->instance);
@@ -476,8 +480,10 @@ int kernel_shared_fifo_adopt(Instance *instance, KernelObjectId id, GuestFdResou
     if (!instance || !instance->fifos || kernel_object_key(instance->objects, id, &key) ||
         !kernel_object_held(instance->objects, id, instance->processes->self))
         return -LINUX_ESTALE;
-    int named = key.kind == KERNEL_OBJECT_TMPFS_FIFO_END;
-    if (named ? !instance->fifo_inodes : key.kind != KERNEL_OBJECT_FIFO_END) return -LINUX_ESTALE;
+    int named = key.kind == KERNEL_OBJECT_TMPFS_FIFO_END ? FIFO_TMPFS
+                : key.kind == KERNEL_OBJECT_HOST_FIFO_END ? FIFO_HOST : FIFO_ANONYMOUS;
+    if (named == FIFO_TMPFS ? !instance->fifo_inodes : named == FIFO_ANONYMOUS && key.kind != KERNEL_OBJECT_FIFO_END)
+        return -LINUX_ESTALE;
     const KernelSharedFifoEnd *end = &instance->fifos->ends[id.index];
     if (!end->pipe || !kernel_object_same(end->id, id)) return -LINUX_ESTALE;
     FifoFile *file = calloc(1, sizeof(*file));
@@ -802,8 +808,8 @@ static int wait_partner(FifoFile *file, unsigned access, uint64_t peers, const K
     return result;
 }
 
-int kernel_shared_fifo_open(Instance *instance, KernelObjectId id, uint64_t device, uint64_t inode, unsigned flags,
-                            const KernelBlockHooks *block, GuestFdResource *out) {
+static int open_named(Instance *instance, KernelObjectId id, uint64_t device, uint64_t inode, int named,
+                      const KernelStat *marker, unsigned flags, const KernelBlockHooks *block, GuestFdResource *out) {
     unsigned access = flags & KOPEN_ACCMODE;
     FifoFile *file = access == KOPEN_ACCMODE ? NULL : calloc(1, sizeof(*file));
     if (!file) {
@@ -827,6 +833,12 @@ int kernel_shared_fifo_open(Instance *instance, KernelObjectId id, uint64_t devi
         if (!pipe->inode) ++pipe->generation;
         pipe->device = device;
         pipe->inode = inode;
+        if (marker) {
+            // A host directory's FIFO: its owner and mode as the marker file says them now.
+            pipe->uid = marker->uid;
+            pipe->gid = marker->gid;
+            pipe->mode = (uint16_t)(marker->mode & 07777u);
+        }
         peers = access == KOPEN_RDONLY ? pipe->writer_opens : pipe->reader_opens;
         partnered = access == KOPEN_RDONLY ? pipe->writers != 0 : pipe->readers != 0;
         if (access != KOPEN_WRONLY) {
@@ -849,7 +861,7 @@ int kernel_shared_fifo_open(Instance *instance, KernelObjectId id, uint64_t devi
         free(file);
         return error;
     }
-    GuestFdResource resource = bind_file(file, instance, id, 1);
+    GuestFdResource resource = bind_file(file, instance, id, named);
     if (wake) kernel_shared_epoll_fifo_changed(instance, queue, wake, 1);
     changed(instance, GUEST_EVENT_IN | GUEST_EVENT_OUT);
     if (!partnered && access != KOPEN_RDWR && !(flags & KOPEN_NONBLOCK))
@@ -857,4 +869,19 @@ int kernel_shared_fifo_open(Instance *instance, KernelObjectId id, uint64_t devi
     if (error) guest_resource_close(resource);
     else *out = resource;
     return error;
+}
+
+int kernel_shared_fifo_open(Instance *instance, KernelObjectId id, uint64_t device, uint64_t inode, unsigned flags,
+                            const KernelBlockHooks *block, GuestFdResource *out) {
+    return open_named(instance, id, device, inode, FIFO_TMPFS, NULL, flags, block, out);
+}
+
+int kernel_host_fifo_open(Instance *instance, const KernelStat *marker, unsigned flags, const KernelBlockHooks *block,
+                          GuestFdResource *out) {
+    if (!instance || !instance->fifos) return -LINUX_ENXIO;
+    const KernelObjectKey key = {.kind = KERNEL_OBJECT_HOST_FIFO_END};
+    KernelObjectId id;
+    int error = kernel_object_get(instance->objects, &key, &id);
+    if (error) return error;
+    return open_named(instance, id, marker->dev, marker->ino, FIFO_HOST, marker, flags, block, out);
 }

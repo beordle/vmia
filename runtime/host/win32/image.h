@@ -44,7 +44,7 @@ typedef struct {
     unsigned char *(*place_fixed)(uint64_t low, size_t size);
     // Fills in a new vDSO page (core/task/vdso.h), such as its clock, before it gets its protection.
     void (*prepare_vdso)(void *page, size_t size);
-    // The instance whose processes share program images (core/mm/image.h); NULL: each process
+    // The instance whose processes share program images (core/task/image.h); NULL: each process
     // copies its images.
     struct Instance *instance;
 } WindowsLoader;

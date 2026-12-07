@@ -17,10 +17,11 @@
 // Files opened here are Windows files (host/win32/host_file.h) owned by the DirFs. A directory node
 // is a directory handle; the root's belongs to the DirFs.
 //
-// Not yet: symbolic links (symlink is EPERM, readlink EINVAL), mknod, and ownership: every file
-// belongs to the guest's default user.
+// The guest sees it through core/fs/hostfs.h: FIFOs and sockets are marker files there. Not yet:
+// symbolic links (symlink is EPERM, readlink EINVAL).
 
 #include "core/fd/files.h"
+#include "core/fs/hostfs.h"
 #include "core/event/waiter.h"
 
 typedef struct {
@@ -32,9 +33,14 @@ typedef struct {
     // open, and a directory below which a handle is open may refuse to be renamed on NTFS, which
     // has not been tried on Windows itself yet.
     int cache;
+    // The hostfs over it (core/fs/hostfs.h), which its directories' listings ask whether a marker
+    // file may be in them; NULL: none.
+    KernelHostfs *hostfs;
 } WindowsDirFs;
 
 extern const KernelFsOps windows_dir_fs_ops;
+// What core/fs/hostfs.h puts over it: the records of its files (the VMIA.OWNER attribute).
+extern const KernelHostfsLower windows_dir_fs_hostfs;
 
 // The access a directory handle needs to be a DirFs root (FILE_LIST_DIRECTORY | FILE_TRAVERSE |
 // FILE_READ_ATTRIBUTES | SYNCHRONIZE): what a launcher opens a directory it hands to a worker with.

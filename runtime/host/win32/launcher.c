@@ -641,7 +641,7 @@ static int read_spec(const RunSpec *spec, Request *request) {
             return fail("cannot open the snapshot %s (0x%lx)", spec->restore, GetLastError());
     } else {
         // The worker checks the name, against its own architecture's baselines.
-        worker->cpu = run_spec_cpu(spec, &instance_host);
+        worker->cpu = spec->cpu;
         if (!(request->caller = caller_environment()) ||
             run_spec_environment(spec, request->caller, &request->environment))
             return fail("out of memory");

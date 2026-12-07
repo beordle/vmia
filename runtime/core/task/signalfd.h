@@ -25,9 +25,5 @@ int kernel_signalfd_adopt(KernelProcess *process, KernelObjectId id, GuestFdReso
 // How a restore makes a signalfd again (core/snapshot/snapshot.h), for KernelSnapshotRestore.process.
 struct KernelSnapshotFileKind;
 extern const struct KernelSnapshotFileKind kernel_signalfd_snapshot_kind;
-#ifndef _WIN32
-// A pipe end that is readable while the signalfd is, for hosts that poll host descriptors.
-int kernel_signalfd_notify_fd(GuestFdResource resource);
-#endif
 
 #endif

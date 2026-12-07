@@ -79,11 +79,7 @@ int kernel_lock_range(const LinuxFlock *request, int64_t base, int64_t *start, i
 
 // ---- Lock sets ----------------------------------------------------------------------------------
 
-typedef enum {
-    KERNEL_LOCK_POSIX, // fcntl F_SETLK: owned by a process
-    KERNEL_LOCK_OFD,   // fcntl F_OFD_SETLK: owned by an open file description
-    KERNEL_LOCK_FLOCK, // flock(2): owned by an open file description, apart from fcntl's locks
-} KernelLockKind;
+// KernelLockKind is fd_table.h's, which KernelFileOps.held_locks reports in.
 
 // A lock as a lock set holds it. It is plain data without pointers, so that a set can live in
 // memory that several processes map at different addresses. Two locks have the same owner when
@@ -146,6 +142,10 @@ int kernel_file_lock(KernelFileId file, const void *owner, int is_flock, KernelL
 // file table calls it as the description is destroyed.
 void kernel_file_locks_release(const void *owner);
 
+// The flock and OFD locks of `owner` that core/ keeps: fills up to `capacity` of `held` and
+// returns how many there are.
+size_t kernel_file_locks_held(const void *owner, KernelHeldLock *held, size_t capacity);
+
 struct Instance;
 
 typedef struct {
@@ -165,6 +165,13 @@ void kernel_instance_file_locks_close(struct Instance *instance, KernelFileId fi
 // With a pid, release its POSIX locks. With zero, reap dead descriptions' locks.
 void kernel_instance_file_locks_reap(struct Instance *instance, int32_t pid);
 void kernel_file_locks_close_fd(GuestFdTable *table, const GuestFdResource *resource);
+// The locks in the instance's table on `file` in `lock_namespace` that open file description
+// `description` (an owner as kernel_lock_description_owner gives it) holds, and with `posix_owner`
+// not zero, that FD table owner's POSIX locks on the file. Fills up to `capacity` of `held` and
+// returns how many there are.
+size_t kernel_instance_file_locks_held(struct Instance *instance, KernelFileId file, KernelLockNamespace lock_namespace,
+                                       uint64_t description, int32_t posix_owner, KernelHeldLock *held,
+                                       size_t capacity);
 
 static inline uint64_t kernel_lock_description_owner(KernelObjectId id) {
     return (uint64_t)id.generation << 32 | id.index;

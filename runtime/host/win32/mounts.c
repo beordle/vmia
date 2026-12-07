@@ -53,7 +53,9 @@ static WindowsHostMount *host_root(WindowsMounts *mounts) {
 // A host directory; an immutable one through an index of it (core/fs/indexfs.h).
 static KernelMount *mount_host(WindowsMounts *mounts, WindowsHostMount *host, KernelFiles *files) {
     if (windows_dir_fs_adopt(&host->fs, host->root, mounts->block)) return NULL;
-    KernelFsLayer layer = {&windows_dir_fs_ops, &host->fs, windows_dir_fs_root(&host->fs)};
+    kernel_hostfs_init(&host->hostfs, &windows_dir_fs_hostfs, &host->fs, windows_dir_fs_root(&host->fs), NULL,
+                       mounts->block);
+    KernelFsLayer layer = {kernel_hostfs_ops(&host->hostfs), &host->hostfs, windows_dir_fs_root(&host->fs)};
     if (host->immutable) {
         if (kernel_indexfs_init_layer(&host->index, layer)) return NULL;
         layer = (KernelFsLayer){kernel_indexfs_ops_of(&host->index), &host->index, kernel_indexfs_root(&host->index)};
@@ -71,7 +73,7 @@ static KernelMount *mount_root(WindowsMounts *mounts, KernelFiles *files) {
         return kernel_files_mount(files, "/", &kernel_tmpfs_ops, &mounts->empty_root, (KernelFsNode){0}, 0);
     LARGE_INTEGER size;
     // A section that may execute where the pack's handle allows it: copy-on-write views of it are what
-    // the loader maps the pack's programs and libraries with (KernelImageFs.host_file, core/mm/image.h).
+    // the loader maps the pack's programs and libraries with (KernelImageFs.host_file, core/task/image.h).
     // Without, the loader copies them, as it did before.
     HANDLE section = NULL;
     int views = 0;
@@ -96,7 +98,10 @@ static KernelMount *mount_root(WindowsMounts *mounts, KernelFiles *files) {
     KernelFsLayer upper = {&kernel_tmpfs_ops, &mounts->empty_root, {0, 0}};
     if (mounts->rootfs_upper) {
         if (windows_dir_fs_adopt(&mounts->upper, mounts->rootfs_upper, mounts->block)) return NULL;
-        upper = (KernelFsLayer){&windows_dir_fs_ops, &mounts->upper, windows_dir_fs_root(&mounts->upper)};
+        kernel_hostfs_init(&mounts->upper_host, &windows_dir_fs_hostfs, &mounts->upper,
+                           windows_dir_fs_root(&mounts->upper), NULL, mounts->block);
+        upper = (KernelFsLayer){kernel_hostfs_ops(&mounts->upper_host), &mounts->upper_host,
+                                windows_dir_fs_root(&mounts->upper)};
     }
     if (kernel_overlayfs_init(&mounts->overlay, upper, &image, 1)) return NULL;
     return kernel_files_mount(files, "/", &kernel_overlayfs_ops, &mounts->overlay,
@@ -104,6 +109,9 @@ static KernelMount *mount_root(WindowsMounts *mounts, KernelFiles *files) {
 }
 
 int windows_mounts_join(WindowsMounts *mounts, struct Instance *instance) {
+    // A FIFO marker of a host directory is the instance's FIFO from now on.
+    mounts->upper_host.instance = instance;
+    for (size_t index = 0; index < mounts->host_count; ++index) mounts->host[index].hostfs.instance = instance;
     int error = kernel_builtin_join(&mounts->vfs, instance);
     if (!error && mounts->empty_root.store) error = kernel_tmpfs_attach(&mounts->empty_root, instance, "/");
     return error;
