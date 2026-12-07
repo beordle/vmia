@@ -385,3 +385,24 @@ strace 显示每个新线程在 `gettid` 和 `sigaltstack` 之间有约 221 µs 
 6. **M:N**：第 11.2 节的数字出现时再做。
 
 决定性的数字：Windows x64 只能用寄存器变体，`cpu.interp` +41%、`cpu.py-calls` +20%（`reg`）到 +60%（`regmask`），两轮测量一致；能用段前缀的 Linux 不需要窗口；Windows 上要省的 26–70 ms 每次 fork，20 加 worker 池能在不加每条指令代价的情况下拿到大部分。
+
+## 13. 实现现状：Linux x86-64 上的窗口实验（`ELFRUN_WINDOW=1`）
+
+目标变了：单进程最终是为 iOS arm64（不能 fork、不能建进程）准备的。先在 Linux x86-64 上把窗口这条路走通，验证的东西（契约、内存提供者、引擎边界、worker 的指针换算）大部分和架构无关，arm64 只换翻译器那一层。实现是实验性的、默认关闭，普通模式的翻译输出逐字节不变（`tests/arch/x86_64/test_digest.c`）。
+
+两个架构共用的部分：
+
+- **契约**（`arch/window.h`）：guest 地址 g 在宿主 `base + g`，`base` 按 4 GiB 对齐。guest 能看见的指针都是 guest 地址，唯一的例外是翻译代码运行时的栈指针寄存器，它放宿主地址。引擎在 `GuestContext` 边界换算（x86-64：`X86ThreadState.rsp_bias`，`x86_guest_rsp`/`x86_set_guest_rsp`）。
+- **内存提供者**（`host/linux/window_memory.c`）：一次预留整个窗口（`PROT_NONE`、`MAP_NORESERVE`），guest 的映射用 `MAP_FIXED` 放进去，解除映射时重新预留。`GuestMemory` 的固定区间覆盖整个窗口，`guest_memory_data` 就是 `base + g`。
+- **worker**：交给宿主内核的 guest 指针（futex、nanosleep、getrandom 等直通调用）在一处换成宿主地址；线程的 `clear_child_tid` 等记录一律存 guest 地址，用的时候才换算。
+
+x86-64 的翻译器（`arch/x86_64/window.c`）：GS 基址是窗口基址，guest 的内存操作数加 `gs:`；RIP 相对的变成绝对 disp32，超出 disp32 的经寄存器（`X86_WINDOW_FAR`）。RSP 当值读写时用 `rdgsbase`、`not`、`lea` 换算，不动标志位。线程状态改经 FS 的 initial-exec TLS 找（`x86_window_state_offset`）。32 位代码、带 `67` 的串指令和 16 位 `ENTER` 仍然是 SIGILL。
+
+现在能在窗口里跑的：静态和动态链接的程序（glibc 的 stdio、ld.so 的惰性绑定）、bash（管道、子 shell、后台任务）、python3。fork 和 execve 目前还是宿主 fork，窗口随进程复制，所以还不是"多个 guest 进程在一个宿主进程里"。
+
+下一步，按顺序：
+
+1. `tests/linux` 的 shadow 部分整体在窗口模式下跑，补齐缺口。
+2. 进程级的全局变量收进进程对象（`tools/globals.txt` 里标 `process` 的那些）。
+3. 进程内的 fork（新窗口加拷贝）和 execve（换掉窗口里的程序），一个宿主进程里同时跑多个 guest 进程。
+4. arm64 的窗口翻译器（`[x27, wN, uxtw]`），共用上面的契约、提供者和 worker 改动，在 qemu-aarch64 下测。
