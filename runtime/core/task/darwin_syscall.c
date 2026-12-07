@@ -3125,7 +3125,6 @@ enum { IO_MAIN, IO_ITERATOR, IO_REGISTRY_ROOT, IO_PLATFORM, IO_RESOURCES, IO_SUR
        IO_ARM_IO, IO_DISPLAY_CONTROLLER, IO_FRAMEBUFFER,
        IO_REGISTRY_END, IO_SURFACE_CLIENT = IO_REGISTRY_END, IO_FRAMEBUFFER_CLIENT, IO_CLOSED_CLIENT };
 enum { IO_SERVICE_PLANE, IO_DEVICE_TREE_PLANE, IO_PLANE_COUNT };
-enum { IO_DISPLAY_WIDTH = 1280, IO_DISPLAY_HEIGHT = 720 };
 
 _Static_assert(IO_REGISTRY_END <= 16, "registry entries fit in the iterator mask");
 
@@ -3457,9 +3456,10 @@ static int darwin_surface_client_rpc(KernelTask *task, const GuestHost *host, co
     return darwin_iokit_reply(memory, address, capacity, header, 0, &body, sizeof(body));
 }
 
-static int darwin_framebuffer_client_rpc(const GuestMemory *memory, DarwinPort *port, uint64_t address,
+static int darwin_framebuffer_client_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *port, uint64_t address,
                                         uint32_t capacity, DarwinMachHeader header, uint32_t id,
                                         const uint8_t *args, size_t size) {
+    const GuestMemory *memory = task->process->memory;
     if (id == DARWIN_IO_SERVICE_CLOSE && !size) {
         int result = darwin_iokit_reply(memory, address, capacity, header, 0, NULL, 0);
         if (!result) port->iokit_object = IO_CLOSED_CLIENT;
@@ -3470,14 +3470,78 @@ static int darwin_framebuffer_client_rpc(const GuestMemory *memory, DarwinPort *
     DarwinIOMethod request;
     if (!darwin_iokit_method(args, size, &request))
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
-    if (request.selector != DARWIN_FRAMEBUFFER_GET_DISPLAY_SIZE)
-        return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
-    if (request.scalar_count || request.input_size || request.output_size || request.output_scalars != 2)
+    uint32_t inputs, outputs;
+    switch (request.selector) {
+    case DARWIN_FRAMEBUFFER_GET_DISPLAY_SIZE: inputs = 0; outputs = 2; break;
+    case DARWIN_FRAMEBUFFER_SWAP_BEGIN: inputs = 0; outputs = 1; break;
+    case DARWIN_FRAMEBUFFER_SWAP_END: inputs = 0; outputs = 0; break;
+    case DARWIN_FRAMEBUFFER_SWAP_WAIT: inputs = 3; outputs = 0; break;
+    case DARWIN_FRAMEBUFFER_COPY_DISPLAYED_SURFACE: inputs = 1; outputs = 1; break;
+    default: return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
+    }
+    if (request.scalar_count != inputs || request.output_scalars != outputs || request.output_size ||
+        (request.selector != DARWIN_FRAMEBUFFER_SWAP_END && request.input_size))
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
-    const struct { uint32_t size, count; uint64_t dimensions[2], ool_size; } body = {
-        .count = 2, .dimensions = {IO_DISPLAY_WIDTH, IO_DISPLAY_HEIGHT},
-    };
-    return darwin_iokit_reply(memory, address, capacity, header, 0, &body, sizeof(body));
+    struct { uint32_t size, count; uint64_t scalars_and_ool_size[3]; } body = {.count = outputs};
+    size_t body_size = 2 * sizeof(uint32_t) + (outputs + 1) * sizeof(uint64_t);
+    size_t reply_size = sizeof(DarwinMachStatusReply) + body_size;
+    if (capacity < reply_size) return MACH_RECEIVE_TOO_LARGE;
+    if (guest_memory_prefix(memory, (GuestAddress){address}, reply_size, GUEST_WRITE) != reply_size)
+        return DARWIN_KERN_INVALID_ADDRESS;
+
+    uint32_t status = 0, surface_port = 0;
+    uint64_t scalars[3];
+    memcpy(scalars, request.scalars, inputs * sizeof(uint64_t));
+    switch (request.selector) {
+    case DARWIN_FRAMEBUFFER_GET_DISPLAY_SIZE:
+        body.scalars_and_ool_size[0] = DARWIN_FRAMEBUFFER_WIDTH;
+        body.scalars_and_ool_size[1] = DARWIN_FRAMEBUFFER_HEIGHT;
+        break;
+    case DARWIN_FRAMEBUFFER_SWAP_BEGIN:
+        if (port->framebuffer_pending_swap) status = DARWIN_IO_RETURN_BUSY;
+        else if (port->framebuffer_completed_swap == UINT32_MAX) status = DARWIN_IO_RETURN_NO_RESOURCES;
+        else body.scalars_and_ool_size[0] = port->framebuffer_completed_swap + 1;
+        break;
+    case DARWIN_FRAMEBUFFER_SWAP_END: {
+        uint32_t surface;
+        status = darwin_iokit_framebuffer_swap(request.input, request.input_size, port->framebuffer_pending_swap, &surface);
+        if (!status) status = kernel_darwin_scanout_present(task, surface);
+        if (!status) {
+            port->framebuffer_completed_swap = port->framebuffer_pending_swap;
+            port->framebuffer_pending_swap = 0;
+        }
+        break;
+    }
+    case DARWIN_FRAMEBUFFER_SWAP_WAIT:
+        if (!scalars[0] || scalars[0] > UINT32_MAX || scalars[1] > UINT32_MAX) status = DARWIN_IO_RETURN_BAD_ARGUMENT;
+        else if (scalars[0] == port->framebuffer_pending_swap) status = DARWIN_IO_RETURN_BUSY;
+        else if (scalars[0] > port->framebuffer_completed_swap) status = DARWIN_IO_RETURN_NOT_FOUND;
+        break;
+    case DARWIN_FRAMEBUFFER_COPY_DISPLAYED_SURFACE: {
+        KernelObjectId surface;
+        status = scalars[0] ? DARWIN_IO_RETURN_UNSUPPORTED : kernel_darwin_scanout_copy(task, &surface);
+        if (!status) {
+            Instance *instance = task->process->instance;
+            surface_port = darwin_surface_port(&task->process->darwin, instance, surface);
+            kernel_object_put(instance->objects, surface);
+            if (!surface_port) {
+                kernel_instance_reap_surfaces(instance);
+                status = DARWIN_IO_RETURN_NO_RESOURCES;
+            }
+            body.scalars_and_ool_size[0] = surface_port;
+        }
+        break;
+    }
+    }
+    if (status) return darwin_iokit_reply(memory, address, capacity, header, status, NULL, 0);
+    int result = darwin_iokit_reply(memory, address, capacity, header, 0, &body, body_size);
+    if (!result && request.selector == DARWIN_FRAMEBUFFER_SWAP_BEGIN)
+        port->framebuffer_pending_swap = (uint32_t)body.scalars_and_ool_size[0];
+    if (result && surface_port) {
+        const uint64_t drop[6] = {DARWIN_TASK_SELF, surface_port, 0, UINT32_MAX};
+        darwin_port_mod_refs(&task->process->darwin, darwin, drop);
+    }
+    return result;
 }
 
 #pragma pack(push, 4)
@@ -3632,7 +3696,7 @@ static int darwin_iokit_rpc(KernelTask *task, const GuestHost *host, const Darwi
     if (object == IO_SURFACE_CLIENT || object == IO_CLOSED_CLIENT)
         return darwin_surface_client_rpc(task, host, darwin, port, address, capacity, header, id, args, arg_size);
     if (object == IO_FRAMEBUFFER_CLIENT)
-        return darwin_framebuffer_client_rpc(memory, port, address, capacity, header, id, args, arg_size);
+        return darwin_framebuffer_client_rpc(task, darwin, port, address, capacity, header, id, args, arg_size);
     uint32_t status = DARWIN_IO_RETURN_BAD_ARGUMENT;
     if (object == IO_MAIN) {
         if (id == DARWIN_IO_GET_ROOT_ENTRY && sent == HEADER)

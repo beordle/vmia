@@ -67,7 +67,64 @@ static int verify_surface_service(mach_port_t main_port) {
            IOSurfaceGetPropertyAlignment(kIOSurfacePlaneOffset) != (size_t)vm_page_size;
 }
 
-static int verify_virtual_display(void) {
+static IOSurfaceRef create_surface(int width, int height, int row);
+
+static int surface_pixel_pair(IOSurfaceRef surface, uint32_t first, uint32_t last, int write) {
+    if (IOSurfaceGetWidth(surface) != 1280 || IOSurfaceGetHeight(surface) != 720 ||
+        IOSurfaceGetBytesPerRow(surface) < 1280 * sizeof(uint32_t)) return 1;
+    IOSurfaceLockOptions options = write ? 0 : kIOSurfaceLockReadOnly;
+    if (IOSurfaceLock(surface, options, NULL)) return 1;
+    uint8_t *base = IOSurfaceGetBaseAddress(surface);
+    uint8_t *last_pixel = base + 719 * IOSurfaceGetBytesPerRow(surface) + 1279 * sizeof(uint32_t);
+    uint32_t actual_first, actual_last;
+    if (write) {
+        memcpy(base, &first, sizeof(first));
+        memcpy(last_pixel, &last, sizeof(last));
+    }
+    memcpy(&actual_first, base, sizeof(actual_first));
+    memcpy(&actual_last, last_pixel, sizeof(actual_last));
+    return IOSurfaceUnlock(surface, options, NULL) || actual_first != first || actual_last != last;
+}
+
+static int verify_frame_submission(void *framework, void *display, const char *path) {
+    IOReturn (*begin)(void *, uint32_t *) = dlsym(framework, "IOMobileFramebufferSwapBegin");
+    IOReturn (*layer)(void *, unsigned, IOSurfaceRef, CGRect, CGRect, unsigned) =
+        dlsym(framework, "IOMobileFramebufferSwapSetLayer");
+    IOReturn (*end)(void *) = dlsym(framework, "IOMobileFramebufferSwapEnd");
+    IOReturn (*wait)(void *, uint32_t, uint32_t) = dlsym(framework, "IOMobileFramebufferSwapWait");
+    IOReturn (*copy)(void *, unsigned, IOSurfaceRef *) = dlsym(framework, "IOMobileFramebufferCopyLayerDisplayedSurface");
+    if (!begin || !layer || !end || !wait || !copy) return 1;
+
+    // Extra row padding exercises source stride independently of the scanout stride.
+    IOSurfaceRef source = create_surface(1280, 720, 5248);
+    if (!source) return 1;
+    IOSurfaceRef first = NULL, second = NULL;
+    uint32_t swap = 0, next = 0;
+    const CGRect bounds = {{0, 0}, {1280, 720}};
+    if (surface_pixel_pair(source, 0xff443322, 0xff112233, 1) || begin(display, &swap) || !swap ||
+        wait(display, swap, 0) != kIOReturnBusy || layer(display, 0, source, bounds, bounds, 0) ||
+        IOSurfaceLock(source, 0, NULL) || end(display) != kIOReturnBusy || IOSurfaceUnlock(source, 0, NULL) ||
+        end(display) || wait(display, swap, 0) || surface_pixel_pair(source, 0xffaabbcc, 0xffccbbaa, 1) ||
+        copy(display, 0, &first) || !first || surface_pixel_pair(first, 0xff443322, 0xff112233, 0) ||
+        begin(display, &next) || next == swap || layer(display, 0, source, bounds, bounds, 0) ||
+        end(display) || wait(display, next, 0)) return 1;
+    CFRelease(source);
+    if (copy(display, 0, &second) || !second || surface_pixel_pair(second, 0xffaabbcc, 0xffccbbaa, 0) ||
+        surface_pixel_pair(first, 0xff443322, 0xff112233, 0)) return 1;
+    CFRelease(first);
+    CFRelease(second);
+
+    pid_t observer;
+    char *args[] = {(char *)path, "framebuffer-observer", NULL};
+    char *env[] = {NULL};
+    int status;
+    if (posix_spawn(&observer, path, NULL, NULL, args, env) ||
+        waitpid(observer, &status, 0) != observer || status) return 1;
+    puts("Original IOMobileFramebuffer submitted and read back two isolated BGRA frames");
+    return 0;
+}
+
+static int verify_virtual_display(const char *path, int observer) {
     void *framework = dlopen("/System/Library/PrivateFrameworks/IOMobileFramebuffer.framework/IOMobileFramebuffer",
                              RTLD_LOCAL | RTLD_NOW);
     if (!framework) return 1;
@@ -85,20 +142,27 @@ static int verify_virtual_display(void) {
     CGSize size = {0};
     int failed = count != 1 || open_main(&display) || !display || get_size(display, &size) ||
                  size.width != 1280 || size.height != 720;
-    dlclose(framework);
-    if (failed)
+    if (failed) {
         fprintf(stderr, "IOMobileFramebuffer: displays=%ld, main display size=%gx%g\n", count, size.width, size.height);
-    else
+    } else if (observer) {
+        IOReturn (*copy)(void *, unsigned, IOSurfaceRef *) =
+            dlsym(framework, "IOMobileFramebufferCopyLayerDisplayedSurface");
+        IOSurfaceRef surface = NULL;
+        failed = !copy || copy(display, 0, &surface) != kIOReturnNotPermitted || surface;
+    } else {
         puts("Original IOMobileFramebuffer opened one 1280x720 guest display");
+        failed = verify_frame_submission(framework, display, path);
+    }
+    dlclose(framework);
     return failed;
 }
 
-static IOSurfaceRef create_surface(int row) {
+static IOSurfaceRef create_surface(int width, int height, int row) {
     const void *keys[] = {
         kIOSurfaceName, kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat,
         kIOSurfaceBytesPerRow,
     };
-    const int data[] = {97, 33, 4, 0x42475241, row}; // BGRA
+    const int data[] = {width, height, 4, 0x42475241, row}; // BGRA
     const void *values[sizeof(keys) / sizeof(keys[0])] = {CFSTR("VMIA pixel buffer")};
     CFIndex count = row ? 6 : 5;
     for (CFIndex i = 1; i < count; ++i) values[i] = CFNumberCreate(NULL, kCFNumberIntType, &data[i - 1]);
@@ -111,13 +175,13 @@ static IOSurfaceRef create_surface(int row) {
 }
 
 static int verify_surface_pixels(void) {
-    IOSurfaceRef surface = create_surface(0), second = create_surface(397);
+    IOSurfaceRef surface = create_surface(97, 33, 0), second = create_surface(97, 33, 397);
     if (!surface || !second || !IOSurfaceGetID(surface) || IOSurfaceGetID(surface) == IOSurfaceGetID(second) ||
         IOSurfaceGetWidth(surface) != 97 || IOSurfaceGetHeight(surface) != 33 ||
         IOSurfaceGetBytesPerRow(surface) != 512 || IOSurfaceGetAllocSize(surface) != 32768 ||
         IOSurfaceGetBytesPerElement(surface) != 4 || IOSurfaceGetPixelFormat(surface) != 0x42475241 ||
         IOSurfaceGetBytesPerRow(second) != 397 || IOSurfaceGetAllocSize(second) != 16384 ||
-        create_surface(387)) return 1;
+        create_surface(97, 33, 387)) return 1;
     uint32_t seed;
     if (IOSurfaceGetSeed(surface) || IOSurfaceLock(surface, 0, &seed) || seed != 1 || IOSurfaceGetSeed(surface) != seed)
         return 1;
@@ -197,7 +261,7 @@ static int surface_receiver(int gate) {
 
 static int verify_surface_transfer(char *path) {
     const mach_port_t task = mach_task_self();
-    IOSurfaceRef shared = create_surface(0), queued = create_surface(0);
+    IOSurfaceRef shared = create_surface(97, 33, 0), queued = create_surface(97, 33, 0);
     if (!shared || !queued || IOSurfaceLookupFromMachPort(task)) return 1;
     if (IOSurfaceLock(shared, 0, NULL) || IOSurfaceLock(queued, 0, NULL)) return 2;
     unsigned char *pixels = IOSurfaceGetBaseAddress(shared);
@@ -270,6 +334,7 @@ static int verify_surface_transfer(char *path) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "framebuffer-observer")) return verify_virtual_display(argv[0], 1);
     if (argc == 3 && !strcmp(argv[1], "surface-receiver")) return surface_receiver(atoi(argv[2]));
     mach_port_t main_port;
     if (IOMainPort(MACH_PORT_NULL, &main_port) || !main_port) return 1;
@@ -308,7 +373,7 @@ int main(int argc, char **argv) {
     if (!resource_match) return 9;
     CFDictionarySetValue(resource_match, CFSTR("IOResourceMatch"), CFSTR("VMIAAbsentResource"));
     if (IOServiceGetMatchingService(main_port, resource_match)) return 9;
-    if (verify_virtual_display()) return 14;
+    if (verify_virtual_display(argv[0], 0)) return 14;
     if (verify_surface_service(main_port)) return 11;
     if (verify_surface_pixels()) return 12;
     int transfer = verify_surface_transfer(argv[0]);

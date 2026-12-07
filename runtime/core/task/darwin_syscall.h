@@ -146,6 +146,7 @@ typedef struct {
     uintptr_t receiver;
     enum DarwinDisplayService service;
     uint16_t iokit_object, iokit_matches, iokit_remaining;
+    uint32_t framebuffer_completed_swap, framebuffer_pending_swap;
     int32_t count;
     struct DarwinSemaphoreWait *waiters;
     struct DarwinMachPacket *messages, *last_message;

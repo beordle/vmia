@@ -22,6 +22,7 @@ enum {
     DARWIN_IO_RETURN_BAD_ARGUMENT = 0xe00002c2u, DARWIN_IO_RETURN_UNSUPPORTED = 0xe00002c7u,
     DARWIN_IO_RETURN_VM_ERROR = 0xe00002c8u, DARWIN_IO_RETURN_NOT_FOUND = 0xe00002f0u,
     DARWIN_IO_RETURN_NOT_PERMITTED = 0xe00002e2u,
+    DARWIN_IO_RETURN_BUSY = 0xe00002d5u, DARWIN_IO_RETURN_NO_RESOURCES = 0xe00002beu,
     DARWIN_IO_NAME_MAX = 128, DARWIN_IO_PATH_MAX = 512, DARWIN_IO_INBAND_MAX = 4096,
 };
 
@@ -38,7 +39,12 @@ typedef struct {
 } DarwinIOProperty;
 
 enum { DARWIN_IO_PROPERTY_STRING = 0x09000000u, DARWIN_IO_PROPERTY_DATA = 0x0a000000u };
-enum { DARWIN_FRAMEBUFFER_GET_DISPLAY_SIZE = 8 };
+enum {
+    DARWIN_FRAMEBUFFER_SWAP_BEGIN = 4, DARWIN_FRAMEBUFFER_SWAP_END = 5,
+    DARWIN_FRAMEBUFFER_SWAP_WAIT = 6, DARWIN_FRAMEBUFFER_GET_DISPLAY_SIZE = 8,
+    DARWIN_FRAMEBUFFER_COPY_DISPLAYED_SURFACE = 83,
+    DARWIN_FRAMEBUFFER_WIDTH = 1280, DARWIN_FRAMEBUFFER_HEIGHT = 720,
+};
 
 typedef struct {
     uint32_t selector, scalar_count, input_size, output_size, output_scalars;
@@ -75,6 +81,7 @@ _Static_assert(sizeof(DarwinSurfaceInfo) == DARWIN_SURFACE_INFO_SIZE, "Darwin IO
 
 int darwin_iokit_match(const uint8_t *bytes, size_t size, DarwinIOMatch *match);
 int darwin_iokit_method(const uint8_t *bytes, size_t size, DarwinIOMethod *method);
+uint32_t darwin_iokit_framebuffer_swap(const uint8_t *bytes, size_t size, uint32_t swap, uint32_t *surface);
 uint32_t darwin_iokit_surface_layout(const uint8_t *bytes, size_t size, uint64_t page, DarwinSurfaceLayout *out);
 size_t darwin_iokit_properties(uint8_t *bytes, size_t capacity, const DarwinIOProperty *properties,
                                size_t count, int dictionary);
