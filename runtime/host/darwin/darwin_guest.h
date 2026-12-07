@@ -30,6 +30,11 @@ typedef struct {
     // In a fork child that goes on running the parent's program (an inline vfork's execve): the
     // engine's state, of which only the calling thread's is left.
     void (*forked)(void);
+    // Around every host fork (optional): the engine makes its state one a fork can copy, and lets
+    // go of it after, in both processes (`child` nonzero in the new one, whose only thread the
+    // calling one is).
+    void (*before_fork)(void);
+    void (*after_fork)(int child);
 } DarwinGuestEngine;
 
 // A guest thread of this process, which an engine embeds in its own thread object: signals sent

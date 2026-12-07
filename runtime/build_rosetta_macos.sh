@@ -1,8 +1,10 @@
 #!/bin/sh
+# Builds the Rosetta runtime: the macOS launcher (host/darwin/launcher.c) at OUTPUT, and next to it
+# the x86-64 worker its instances run (elfrun-worker), which Rosetta runs.
 set -eu
 
-if [ "$#" -ne 1 ] && { [ "$#" -ne 3 ] || [ "${2:-}" != --embed ]; }; then
-    printf '%s\n' 'usage: sh runtime/build_rosetta_macos.sh OUTPUT [--embed ELF]' >&2
+if [ "$#" -ne 1 ]; then
+    printf '%s\n' 'usage: sh runtime/build_rosetta_macos.sh OUTPUT' >&2
     exit 2
 fi
 if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
@@ -15,19 +17,12 @@ output=$1
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 . "$source_dir/tools/sources.sh"
-launcher_sources=$(runtime_target_sources "$source_dir" darwin-rosetta-launcher)
-launcher_cflags=$(runtime_target_cflags "$source_dir" darwin-rosetta-launcher)
+launcher_sources=$(runtime_target_sources "$source_dir" darwin-launcher)
+launcher_cflags=$(runtime_target_cflags "$source_dir" darwin-launcher)
 worker_sources=$(runtime_target_sources "$source_dir" darwin-x86_64-worker)
 worker_cflags=$(runtime_target_cflags "$source_dir" darwin-x86_64-worker)
 
-if [ "$#" -eq 3 ]; then
-    set -- -Xlinker -sectcreate -Xlinker __DATA_CONST -Xlinker __guest_elf -Xlinker "$3"
-else
-    set --
-fi
-
-# shellcheck disable=SC2086 # one path or flag per word; paths contain no spaces
-xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror $launcher_cflags $launcher_sources -o "$stage/arm64"
+set --
 if [ -n "${VMIA_X86_COMPAT_UNICORN:-}" ]; then
     unicorn_archive="$VMIA_X86_COMPAT_UNICORN/lib/libunicorn.a"
     if ! xcrun nm -arch x86_64 -gUj "$unicorn_archive" | grep -Fxq '_uc_vmia_shared_x86_v2'; then
@@ -35,13 +30,19 @@ if [ -n "${VMIA_X86_COMPAT_UNICORN:-}" ]; then
         exit 2
     fi
     set -- "$source_dir/host/darwin/compat_x86.c" -DVMIA_X86_COMPAT_UNICORN \
-        -I "$VMIA_X86_COMPAT_UNICORN/include" "$unicorn_archive" "$@"
+        -I "$VMIA_X86_COMPAT_UNICORN/include" "$unicorn_archive"
 fi
+# shellcheck disable=SC2086 # one path or flag per word; paths contain no spaces
+xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror -I "$source_dir" $launcher_cflags $launcher_sources \
+    -framework IOKit -framework CoreFoundation -o "$stage/elfrun"
 # shellcheck disable=SC2086
 xcrun clang -arch x86_64 -O2 -Wall -Wextra -Werror -I "$source_dir" $worker_cflags $worker_sources \
-    -Wl,-pagezero_size,0x1000 "$@" -o "$stage/x86_64"
-xcrun lipo -create "$stage/arm64" "$stage/x86_64" -output "$stage/elfrun"
-codesign --force --sign - "$stage/elfrun"
-codesign --verify --strict "$stage/elfrun"
-mkdir -p -- "$(dirname -- "$output")"
+    -Wl,-pagezero_size,0x1000 "$@" -o "$stage/elfrun-worker"
+for binary in elfrun elfrun-worker; do
+    codesign --force --sign - "$stage/$binary"
+    codesign --verify --strict "$stage/$binary"
+done
+directory=$(dirname -- "$output")
+mkdir -p -- "$directory"
+mv -f -- "$stage/elfrun-worker" "$directory/elfrun-worker"
 mv -f -- "$stage/elfrun" "$output"
