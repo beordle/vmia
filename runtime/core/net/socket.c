@@ -278,7 +278,7 @@ static int writable(const GuestSockets *sockets, uint64_t address, size_t size) 
     return guest_memory_prefix(sockets->memory, (GuestAddress){address}, size, GUEST_WRITE) == size;
 }
 
-static int socket_sandbox(unsigned operation, const KernelPath *path) {
+static int socket_sandbox(unsigned operation, const KernelPath *path, enum DarwinSandboxSocket transport) {
     if (!kernel_current || !kernel_current->process) return 0;
     KernelProcess *process = kernel_current->process;
     KernelProcessTable *table = kernel_cred_table(process);
@@ -294,16 +294,17 @@ static int socket_sandbox(unsigned operation, const KernelPath *path) {
             return applied ? -LINUX_EPERM : 0;
         }
     }
-    int decision = kernel_ptable_darwin_sandbox_socket(table, process->pid, operation, path ? name : NULL);
+    int decision = kernel_ptable_darwin_sandbox_socket(table, process->pid, operation, path ? name : NULL, transport);
     return decision > 0 ? -LINUX_EPERM : decision;
 }
 
 int guest_socket_sandbox_address(int bind, const KernelPath *path) {
-    return socket_sandbox(bind ? DARWIN_SANDBOX_NETWORK_BIND : DARWIN_SANDBOX_NETWORK_OUTBOUND, path);
+    return socket_sandbox(bind ? DARWIN_SANDBOX_NETWORK_BIND : DARWIN_SANDBOX_NETWORK_OUTBOUND,
+                          path, DARWIN_SANDBOX_SOCKET_OTHER);
 }
 
 int guest_socket_sandbox_inbound(void) {
-    return socket_sandbox(DARWIN_SANDBOX_NETWORK_INBOUND, NULL);
+    return socket_sandbox(DARWIN_SANDBOX_NETWORK_INBOUND, NULL, DARWIN_SANDBOX_SOCKET_OTHER);
 }
 
 static int read_address(const GuestSockets *sockets, uint64_t address, uint32_t length,
@@ -467,6 +468,12 @@ static int socket_is_tcp(const SocketObject *socket) {
 
 static int socket_is_udp(const SocketObject *socket) {
     return socket->type == LINUX_DGRAM && (socket->family == LINUX_AF_INET || socket->family == LINUX_AF_INET6);
+}
+
+static enum DarwinSandboxSocket socket_sandbox_transport(const SocketObject *socket) {
+    if (socket_is_tcp(socket)) return DARWIN_SANDBOX_SOCKET_TCP;
+    if (socket_is_udp(socket)) return DARWIN_SANDBOX_SOCKET_UDP;
+    return DARWIN_SANDBOX_SOCKET_OTHER;
 }
 
 static void configure_udp_timestamp(SocketObject *socket) {
@@ -845,7 +852,7 @@ static int open_inet_handle(unsigned family, unsigned kind, NativeSocket *out) {
 
 static int make_socket(const GuestSockets *sockets, uint32_t family, uint32_t type, uint32_t protocol) {
     if (family == LINUX_AF_NETLINK) {
-        int error = socket_sandbox(DARWIN_SANDBOX_SYSTEM_SOCKET, NULL);
+        int error = socket_sandbox(DARWIN_SANDBOX_SYSTEM_SOCKET, NULL, DARWIN_SANDBOX_SOCKET_OTHER);
         if (error) return error;
         unsigned kind = type & ~(GUEST_EVENT_NONBLOCK | GUEST_EVENT_CLOEXEC);
         if (kind != LINUX_DGRAM && kind != 3u) return -LINUX_ESOCKTNOSUPPORT; // SOCK_DGRAM or SOCK_RAW
@@ -2064,7 +2071,7 @@ static int64_t socket_queued_datagram(SocketObject *socket) {
 enum SocketPacketOperation { PACKET_READ, PACKET_RECV, PACKET_SEND };
 
 static int packet_receive_policy(SocketObject *socket) {
-    int error = guest_socket_sandbox_inbound();
+    int error = socket_sandbox(DARWIN_SANDBOX_NETWORK_INBOUND, NULL, socket_sandbox_transport(socket));
     if (!error || udp_connected(socket)) return 0;
     if (socket->family == LINUX_AF_UNIX) {
         struct sockaddr_storage peer;
@@ -4791,7 +4798,8 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
         }
         error = read_address(sockets, args[1], (uint32_t)args[2], &address, &size);
         if (error) return error;
-        error = guest_socket_sandbox_address(op == GUEST_BIND, NULL);
+        error = op == GUEST_BIND ? socket_sandbox(DARWIN_SANDBOX_NETWORK_BIND, NULL, socket_sandbox_transport(object))
+                                 : guest_socket_sandbox_address(0, NULL);
         if (error) return error;
         if (op == GUEST_CONNECT && socket_is_tcp(object)) {
             error = tcp_connect_retry(object);
@@ -4841,6 +4849,11 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
         if (object->state->connected_stream || object->state->connecting ||
             tcp_refusal_active(atomic_load(&object->state->tcp_refusal)))
             return -LINUX_EINVAL;
+        enum DarwinSandboxSocket transport = socket_sandbox_transport(object);
+        if (transport != DARWIN_SANDBOX_SOCKET_OTHER) {
+            error = socket_sandbox(DARWIN_SANDBOX_NETWORK_INBOUND, NULL, transport);
+            if (error) return error;
+        }
         Instance *instance = loopback_of(object);
         if (instance && (error = loopback_listen(object, instance))) return error;
         error = tcp_activate_transport(object);
@@ -5287,11 +5300,10 @@ int64_t guest_socket_operation(const GuestSockets *sockets, GuestOperation op, c
     int64_t result = guest_fd_use(sockets->files, (int)(uint32_t)args[0], &file);
     if (result) return result;
     GuestFdResource resource = *guest_file_resource(file);
-    unsigned operation = op == GUEST_LISTEN ? DARWIN_SANDBOX_NETWORK_INBOUND :
-        op == GUEST_GETSOCKOPT ? DARWIN_SANDBOX_SOCKET_OPTION_GET :
+    unsigned operation = op == GUEST_GETSOCKOPT ? DARWIN_SANDBOX_SOCKET_OPTION_GET :
         op == GUEST_SETSOCKOPT ? DARWIN_SANDBOX_SOCKET_OPTION_SET : 0;
     if (operation && (guest_socket_resource(resource) || guest_socket_kernel(resource))) {
-        result = socket_sandbox(operation, NULL);
+        result = socket_sandbox(operation, NULL, DARWIN_SANDBOX_SOCKET_OTHER);
         if (result) {
             guest_file_release(file);
             return result;
