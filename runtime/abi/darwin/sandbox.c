@@ -264,6 +264,7 @@ unsigned darwin_sandbox_path_operation(const char *name) {
     if (!strcmp(name, "file-map-executable")) return DARWIN_SANDBOX_FILE_MAP_EXECUTABLE;
     if (!strcmp(name, "file-ioctl")) return DARWIN_SANDBOX_FILE_IOCTL;
     if (!strcmp(name, "file-read-xattr")) return DARWIN_SANDBOX_FILE_READ_XATTR;
+    if (!strcmp(name, "file-write-xattr")) return DARWIN_SANDBOX_FILE_WRITE_XATTR;
     if (!strcmp(name, "process-exec-interpreter")) return DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER;
     return 0;
 }
@@ -297,6 +298,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         [DARWIN_SANDBOX_FILE_WRITE_MODE] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_OWNER] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_TIMES] = PATH_RULE,
+        [DARWIN_SANDBOX_FILE_WRITE_XATTR] = PATH_RULE,
         // The compiler folds the IOKit open family into the user-client operation.
         [DARWIN_SANDBOX_IO_OPEN] = IO_OPEN_RULE,
         [DARWIN_SANDBOX_IO_OPEN_USER_CLIENT] = IO_OPEN_RULE,

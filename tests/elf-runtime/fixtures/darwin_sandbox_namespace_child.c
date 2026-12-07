@@ -60,6 +60,7 @@ static int install_policy(const char *directory) {
         "(deny process-exec-interpreter (literal \"/usr/bin/false\")) "
         "(deny file-read* (literal \"/vmia-xattr-restricted\") (regex #\"/vmia-xattr-pattern$\")) "
         "(allow file-read-data file-read-metadata) "
+        "(deny file-write-xattr (literal \"/vmia-xattr-restricted\") (regex #\"/vmia-xattr-pattern$\")) "
         "(deny signal) (allow signal (target children)) "
         "(deny iokit-open-user-client (iokit-connection \"IOSurfaceRoot\"))",
         directory, directory, directory, directory, directory, directory, directory, directory);
@@ -117,6 +118,12 @@ static int verify_xattrs(int restricted) {
            getxattr("/vmia-xattr-pattern", attribute, NULL, 0, 0, 0) != -1 || errno != EPERM ||
            getxattr("/vmia-xattr-alias", attribute, NULL, 0, 0, 0) != -1 || errno != EPERM ||
            getxattr("/vmia-xattr-alias", attribute, NULL, 0, 0, XATTR_NOFOLLOW) != -1 || errno != ENOATTR ||
+           sandbox_check(getpid(), "file-write-xattr", SANDBOX_FILTER_PATH, "/vmia-xattr-open") ||
+           sandbox_check(getpid(), "file-write-xattr", SANDBOX_FILTER_PATH, "/vmia-xattr-restricted") != 1 ||
+           setxattr("/vmia-xattr-alias", attribute, "x", 1, 0, XATTR_REPLACE) != -1 || errno != EPERM ||
+           removexattr("/vmia-xattr-pattern", attribute, 0) != -1 || errno != EPERM ||
+           fsetxattr(restricted, attribute, "x", 1, 0, XATTR_CREATE) != -1 || errno != EPERM ||
+           fremovexattr(restricted, attribute, 0) != -1 || errno != EPERM ||
            close(restricted);
 }
 
@@ -383,6 +390,12 @@ int main(void) {
     if (getxattr("/vmia-xattr-open", "com.example.vmia.attribute", NULL, 0) != 6 ||
         getxattr("/vmia-xattr-restricted", "com.example.vmia.attribute", NULL, 0) != -1 || errno != EPERM)
         return 3;
+    fd = open("/vmia-xattr-restricted", O_RDONLY);
+    if (fd < 0 ||
+        setxattr("/vmia-xattr-alias", "com.example.vmia.attribute", "x", 1, XATTR_REPLACE) != -1 ||
+        errno != EPERM ||
+        removexattr("/vmia-xattr-pattern", "com.example.vmia.attribute") != -1 || errno != EPERM ||
+        fremovexattr(fd, "com.example.vmia.attribute") != -1 || errno != EPERM || close(fd)) return 3;
     return utimensat(AT_FDCWD, "metadata-blocked/linux-keep", times, 0) != -1 || errno != EPERM ||
            unlink("blocked/keep") != -1 || errno != EPERM ||
            open("create-blocked/linux-new", O_CREAT | O_WRONLY, 0600) != -1 || errno != EPERM ||

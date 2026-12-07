@@ -1997,10 +1997,17 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, GuestOpe
         result = sandbox_open_file_access(files, KERNEL_DARWIN_SANDBOX_READ_XATTR, file);
         if (result) goto finish;
     }
+    const int writing = op == GUEST_SETXATTR || op == GUEST_REMOVEXATTR;
+    const int restricted = writing && sandbox_path_access(KERNEL_DARWIN_SANDBOX_WRITE_XATTR, NULL, 0);
     KernelPath path;
     int nofollow;
-    error = xattr_file(files, memory, args, op == GUEST_GETXATTR, &path, &nofollow);
+    error = xattr_file(files, memory, args, op == GUEST_GETXATTR || restricted, &path, &nofollow);
     if (error) {
+        free(buffer);
+        return error;
+    }
+    if (restricted && (error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_WRITE_XATTR, &path, &nofollow))) {
+        kernel_path_release(&path);
         free(buffer);
         return error;
     }

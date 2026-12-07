@@ -528,6 +528,22 @@ static int64_t darwin_mmap(KernelTask *task, const GuestHost *host, GuestSyscall
     return result;
 }
 
+static int64_t darwin_xattr(const GuestHost *host, const GuestMemory *memory, const uint64_t args[8],
+                            GuestOperation operation, int fd_form) {
+    enum { NOFOLLOW = 1, CREATE = 2, REPLACE = 4 };
+    if (!host->kernel_files) return -LINUX_ENOSYS;
+    int remove = operation == GUEST_REMOVEXATTR;
+    uint64_t options = args[remove ? 2 : 5];
+    uint64_t supported = fd_form ? 0 : NOFOLLOW;
+    if (operation == GUEST_SETXATTR) supported |= CREATE | REPLACE;
+    if ((!remove && args[4]) || (options & ~supported)) return -LINUX_EOPNOTSUPP;
+    if ((options & (CREATE | REPLACE)) == (CREATE | REPLACE)) return -LINUX_EINVAL;
+    uint64_t form = fd_form ? GUEST_XATTR_FD : (options & NOFOLLOW) ? GUEST_XATTR_LINK : GUEST_XATTR_PATH;
+    uint64_t request[6] = {args[0], args[1], remove ? 0 : args[2], remove ? 0 : args[3],
+                           (options & (CREATE | REPLACE)) >> 1, form};
+    return kernel_files_operation(host->kernel_files, memory, operation, request);
+}
+
 static int darwin_madvise(const GuestMemory *memory, uint64_t address, uint64_t length, int advice) {
     enum { ZERO_WIRED_PAGES = 6, FREE_REUSABLE = 7, CAN_REUSE = 9, PAGEOUT = 10 };
     // The supported advice only affects reclamation and paging. Keeping the pages
@@ -4107,9 +4123,12 @@ static int darwin_spawn_mac(const GuestMemory *memory, uint64_t address, uint64_
 }
 
 static int darwin_check_storage_scope(void *context, const char *path) {
-    (void)context;
     const char *relative = kernel_path_below(path, "/private/var/folders");
-    return relative && *relative ? 0 : -LINUX_EPERM;
+    if (!relative || !*relative) return -LINUX_EPERM;
+    const KernelProcess *process = context;
+    int access = kernel_ptable_darwin_sandbox_path(kernel_cred_table(process), process->pid,
+                                                  KERNEL_DARWIN_SANDBOX_WRITE_XATTR, path, 0);
+    return access > 0 ? -LINUX_EPERM : access;
 }
 
 static int darwin_rootless_storage(KernelTask *task, const GuestHost *host, uint64_t address) {
@@ -4124,7 +4143,7 @@ static int darwin_rootless_storage(KernelTask *task, const GuestHost *host, uint
     if (error) return error;
     if (strcmp(label, "folders")) return -LINUX_EOPNOTSUPP;
     return kernel_files_set_dir_attribute(host->kernel_files, (int)request.fd, KERNEL_DIR_STORAGE_LABEL,
-                                          KERNEL_STORAGE_LABEL_FOLDERS, darwin_check_storage_scope, NULL);
+                                          KERNEL_STORAGE_LABEL_FOLDERS, darwin_check_storage_scope, task->process);
 }
 
 static int darwin_sandbox_apply(KernelTask *task, uint64_t address) {
@@ -4866,20 +4885,15 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
     case 221: result.value = darwin_setattrlist_times(host, memory, KERNEL_AT_FDCWD, args[0], args + 1); break;
     case 228: result.value = darwin_fgetattrlist(host, darwin, memory, args); break;
     case 229: result.value = darwin_setattrlist_times(host, memory, (int)args[0], 0, args + 1); break;
-    case 234: case 235: { // getxattr, fgetxattr
-        enum { XATTR_NOFOLLOW = 1 };
-        if (!host->kernel_files) break;
-        int fd_form = number == 235;
-        uint64_t supported = fd_form ? 0 : XATTR_NOFOLLOW;
-        if (args[4] || (args[5] & ~supported)) {
-            result.value = -LINUX_EOPNOTSUPP;
-            break;
-        }
-        uint64_t form = fd_form ? GUEST_XATTR_FD : args[5] ? GUEST_XATTR_LINK : GUEST_XATTR_PATH;
-        uint64_t request[6] = {args[0], args[1], args[2], args[3], 0, form};
-        result.value = kernel_files_operation(host->kernel_files, memory, GUEST_GETXATTR, request);
+    case 234: case 235: // getxattr, fgetxattr
+        result.value = darwin_xattr(host, memory, args, GUEST_GETXATTR, number == 235);
         break;
-    }
+    case 236: case 237: // setxattr, fsetxattr
+        result.value = darwin_xattr(host, memory, args, GUEST_SETXATTR, number == 237);
+        break;
+    case 238: case 239: // removexattr, fremovexattr
+        result.value = darwin_xattr(host, memory, args, GUEST_REMOVEXATTR, number == 239);
+        break;
     case 524: { // setattrlistat
         if (!args[1]) {
             result.value = -LINUX_EFAULT;
