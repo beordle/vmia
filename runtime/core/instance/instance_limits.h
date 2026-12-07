@@ -8,9 +8,10 @@
 
 enum {
     // Shared message channels (core/instance/channel.h) for FUSE connections and exported Mach
-    // receive ports. Darwin boot can have dozens of workers with their own reply channels.
+    // receive ports. Darwin boot publishes system services and opens several reply and logging
+    // ports per active process.
     KERNEL_CHANNEL_USER_SLOTS = 16,
-    KERNEL_CHANNELS = 128,
+    KERNEL_CHANNELS = 2048,
     // Messages in flight across all channels. A caller waits for a free one (Linux's requests
     // wait for the connection's background slots too); never an error.
     KERNEL_CHANNEL_SLOTS = 64,
