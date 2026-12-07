@@ -2055,6 +2055,11 @@ int kernel_ptable_darwin_sandbox_shm(KernelProcessTable *table, int32_t pid,
     return process_sandbox_access(table, pid, operations[op], DARWIN_SANDBOX_POSIX_NAME, name, 0, NULL);
 }
 
+int kernel_ptable_darwin_sandbox_sysctl_write(KernelProcessTable *table, int32_t pid, const char *name) {
+    return process_sandbox_access(table, pid, DARWIN_SANDBOX_SYSCTL_WRITE, DARWIN_SANDBOX_SYSCTL_NAME,
+                                  name, 0, NULL);
+}
+
 int kernel_ptable_darwin_sandbox_fsctl(KernelProcessTable *table, int32_t pid, uint32_t command) {
     return process_sandbox_access(table, pid, DARWIN_SANDBOX_SYSTEM_FSCTL, DARWIN_SANDBOX_FSCTL_COMMAND,
                                   NULL, command, NULL);

@@ -4296,7 +4296,7 @@ static int darwin_sigprocmask(KernelTask *task, const uint64_t args[8]) {
     return 0;
 }
 
-static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t args[6]) {
+static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t args[6], int byname) {
     const GuestMemory *memory = task->process->memory;
     KernelProcessTable *table = kernel_cred_table(task->process);
     enum { BOOTARGS, OSRELEASE, OSVERSION, PAGE_SIZE, MAXPROC, HOSTNAME, NETBOOT, MEMPATH };
@@ -4314,60 +4314,68 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
     };
     int mib[DARWIN_CTL_MAXNAME];
     size_t count = (size_t)args[1];
-    if (!count || count > DARWIN_CTL_MAXNAME) return -LINUX_EINVAL;
-    if (guest_copy_in(memory, args[0], mib, count * sizeof(*mib))) return -LINUX_EFAULT;
-    char output[KERNEL_DARWIN_MEMPATH_BYTES] = {0};
-    char mempath[KERNEL_DARWIN_MEMPATH_BYTES] = {0};
-    int set_mempath = 0;
-    size_t length = 0;
-    int lookup = count == 2 && mib[0] == 0 && mib[1] == 3; // sysctlnametomib
     char name[64] = {0};
+    if (byname) {
+        if (!count || count >= sizeof(name)) return -LINUX_EINVAL;
+        if (guest_copy_in(memory, args[0], name, count)) return -LINUX_EFAULT;
+    } else {
+        if (!count || count > DARWIN_CTL_MAXNAME) return -LINUX_EINVAL;
+        if (guest_copy_in(memory, args[0], mib, count * sizeof(*mib))) return -LINUX_EFAULT;
+    }
+    int lookup = !byname && count == 2 && mib[0] == 0 && mib[1] == 3; // sysctlnametomib
     if (lookup) {
         if (!args[5] || args[5] >= sizeof(name)) return -LINUX_EINVAL;
         if (guest_copy_in(memory, args[4], name, (size_t)args[5])) return -LINUX_EFAULT;
     }
+    char output[KERNEL_DARWIN_MEMPATH_BYTES] = {0};
+    char mempath[KERNEL_DARWIN_MEMPATH_BYTES] = {0};
+    char new_hostname[KERNEL_HOSTNAME_BYTES] = {0};
+    int write_control = -1;
+    size_t length = 0;
     for (size_t i = 0; i < sizeof(supported) / sizeof(supported[0]); ++i) {
-        if (lookup && strcmp(name, supported[i])) continue;
-        int candidate[DARWIN_CTL_MAXNAME];
-        size_t size = DARWIN_CTL_MAXNAME;
-        if (i < sizeof(guest_mibs) / sizeof(guest_mibs[0]) && guest_mibs[i][0]) {
-            size = 2;
-            memcpy(candidate, guest_mibs[i], sizeof(guest_mibs[i]));
-        } else if (!darwin->sysctl_mib || darwin->sysctl_mib(supported[i], candidate, &size)) {
-            continue;
+        if ((byname || lookup) && strcmp(name, supported[i])) continue;
+        if (!byname) {
+            int candidate[DARWIN_CTL_MAXNAME];
+            size_t size = DARWIN_CTL_MAXNAME;
+            if (i < sizeof(guest_mibs) / sizeof(guest_mibs[0]) && guest_mibs[i][0]) {
+                size = 2;
+                memcpy(candidate, guest_mibs[i], sizeof(guest_mibs[i]));
+            } else if (!darwin->sysctl_mib || darwin->sysctl_mib(supported[i], candidate, &size)) {
+                continue;
+            }
+            if (lookup) {
+                length = size * sizeof(*candidate);
+                memcpy(output, candidate, length);
+                break;
+            }
+            if (count != size || memcmp(mib, candidate, size * sizeof(*mib))) continue;
         }
-        if (lookup) {
-            length = size * sizeof(*candidate);
-            memcpy(output, candidate, length);
-            break;
+        if (args[4]) {
+            if (i != HOSTNAME && i != MEMPATH) return -LINUX_EPERM;
+            if (!kernel_cred_capable(kernel_task_cred(task), KERNEL_CAP_SYS_ADMIN)) return -LINUX_EPERM;
+            int access = kernel_ptable_darwin_sandbox_sysctl_write(table, task->process->pid, supported[i]);
+            if (access) return access > 0 ? -LINUX_EPERM : access;
+            write_control = (int)i;
         }
-        if (count != size || memcmp(mib, candidate, size * sizeof(*mib))) continue;
-        if (args[4] && i != HOSTNAME && i != MEMPATH) return -LINUX_EPERM;
         if (i == HOSTNAME) {
             char hostname[KERNEL_HOSTNAME_BYTES] = {0};
             kernel_ptable_hostname(table, hostname, 0);
             const char *previous = hostname[0] ? hostname : kernel_net_identity.hostname;
             length = strlen(previous) + 1;
             memcpy(output, previous, length);
-            if (args[4]) {
-                if (!kernel_cred_capable(kernel_task_cred(task), KERNEL_CAP_SYS_ADMIN)) return -LINUX_EPERM;
-                if (!args[5] || args[5] >= sizeof(hostname)) return -LINUX_EINVAL;
-                memset(hostname, 0, sizeof(hostname));
-                if (guest_copy_in(memory, args[4], hostname, args[5])) return -LINUX_EFAULT;
-                int error = kernel_ptable_hostname(table, hostname, 1);
-                if (error) return error;
+            if (write_control == HOSTNAME) {
+                if (!args[5] || args[5] >= sizeof(new_hostname)) return -LINUX_EINVAL;
+                if (guest_copy_in(memory, args[4], new_hostname, args[5])) return -LINUX_EFAULT;
             }
         } else if (i == MEMPATH) {
             int error = kernel_ptable_darwin_mempath(table, output, 0);
             if (error) return error;
             length = strlen(output) + 1;
-            if (args[4]) {
-                const KernelCredentials *cred = kernel_task_cred(task);
-                if (cred->euid || !kernel_cred_capable(cred, KERNEL_CAP_SYS_ADMIN)) return -LINUX_EPERM;
+            if (write_control == MEMPATH) {
+                if (kernel_task_cred(task)->euid) return -LINUX_EPERM;
                 if (args[5] >= sizeof(mempath)) return -LINUX_EINVAL;
                 if (args[5] && guest_copy_in(memory, args[4], mempath, args[5])) return -LINUX_EFAULT;
                 if (*mempath && *mempath != '/') return -LINUX_EINVAL;
-                set_mempath = 1;
             }
         } else if (i == BOOTARGS) {
             length = 1;
@@ -4385,16 +4393,18 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         break;
     }
     if (!length) return -LINUX_ENOENT;
-    if (!args[3]) return args[2] ? -LINUX_EFAULT :
-        set_mempath ? kernel_ptable_darwin_mempath(table, mempath, 1) : 0;
-    size_t capacity = 0;
-    if (args[2] && guest_copy_in(memory, args[3], &capacity, sizeof(capacity))) return -LINUX_EFAULT;
-    size_t used = args[2] && capacity < length ? capacity : length;
-    if ((args[2] && guest_copy_out(memory, args[2], output, used)) ||
-        guest_copy_out(memory, args[3], &used, sizeof(used)))
-        return -LINUX_EFAULT;
-    if (used < length) return -LINUX_ENOMEM;
-    return set_mempath ? kernel_ptable_darwin_mempath(table, mempath, 1) : 0;
+    if (!args[3] && args[2]) return -LINUX_EFAULT;
+    if (args[3]) {
+        size_t capacity = 0;
+        if (args[2] && guest_copy_in(memory, args[3], &capacity, sizeof(capacity))) return -LINUX_EFAULT;
+        size_t used = args[2] && capacity < length ? capacity : length;
+        if ((args[2] && guest_copy_out(memory, args[2], output, used)) ||
+            guest_copy_out(memory, args[3], &used, sizeof(used))) return -LINUX_EFAULT;
+        if (used < length) return -LINUX_ENOMEM;
+    }
+    if (write_control == HOSTNAME) return kernel_ptable_hostname(table, new_hostname, 1);
+    if (write_control == MEMPATH) return kernel_ptable_darwin_mempath(table, mempath, 1);
+    return 0;
 }
 
 GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host,
@@ -4821,7 +4831,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
     case 199: call.number = 62; break;         // lseek
     case 200: call.number = 45; break;         // truncate
     case 201: call.number = 46; break;         // ftruncate
-    case 202: result.value = darwin_sysctl(task, darwin, call.args); break;
+    case 202: case 274: result.value = darwin_sysctl(task, darwin, call.args, number == 274); break;
     case 220: result.value = darwin_getattrlist(host, memory, args); break;
     case 221: result.value = darwin_setattrlist_times(host, memory, KERNEL_AT_FDCWD, args[0], args + 1); break;
     case 228: result.value = darwin_fgetattrlist(host, darwin, memory, args); break;

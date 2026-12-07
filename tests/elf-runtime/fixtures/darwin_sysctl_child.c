@@ -1,0 +1,67 @@
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+
+extern int __sysctlbyname(const char *name, size_t length, void *old_value, size_t *old_length,
+                          const void *new_value, size_t new_length);
+
+static int install_policy(void) {
+    struct SandboxProfile;
+    void *library = dlopen("/usr/lib/libsandbox.1.dylib", RTLD_LAZY);
+    if (!library) return 1;
+    struct SandboxProfile *(*compile)(const char *, void *, char **) = dlsym(library, "sandbox_compile_string");
+    int (*apply)(struct SandboxProfile *) = dlsym(library, "sandbox_apply");
+    void (*release)(struct SandboxProfile *) = dlsym(library, "sandbox_free_profile");
+    if (!compile || !apply || !release) return 1;
+
+    const char source[] =
+        "(version 1) (allow default) (allow file-write-setugid job-creation system-kas-info) "
+        "(deny sysctl-write) (allow sysctl-write (sysctl-name \"hw.mempath\")) "
+        "(allow sysctl-read) (deny dynamic-code-generation)";
+    char *error = NULL;
+    struct SandboxProfile *profile = compile(source, NULL, &error);
+    if (!profile) {
+        if (error) fprintf(stderr, "%s\n", error);
+        return 1;
+    }
+    int result = apply(profile);
+    release(profile);
+    return result;
+}
+
+int main(void) {
+    const char hostname[] = "vmia-guest";
+    const char hostname_key[] = "kern.hostname";
+    const char new_hostname[] = "vmia-denied";
+    int mib[CTL_MAXNAME];
+    size_t count = sizeof(mib) / sizeof(*mib);
+    if (getuid() || sysctlnametomib(hostname_key, mib, &count) ||
+        sysctl(mib, (unsigned)count, NULL, NULL, (void *)hostname, sizeof(hostname))) return 1;
+
+    if (install_policy()) return 2;
+    if (sysctl(mib, (unsigned)count, NULL, NULL, (void *)new_hostname, sizeof(new_hostname)) != -1 ||
+        errno != EPERM ||
+        __sysctlbyname(hostname_key, sizeof(hostname_key), NULL, NULL, new_hostname, sizeof(new_hostname)) != -1 || errno != EPERM) return 3;
+    char value[128];
+    size_t size = sizeof(value);
+    if (sysctlbyname(hostname_key, value, &size, NULL, 0) || strcmp(value, hostname)) return 4;
+
+    const char mempath[] = "/vmia-test-mempath";
+    const char mempath_key[] = "hw.mempath";
+    if (__sysctlbyname(mempath_key, strlen(mempath_key), NULL, NULL, mempath, sizeof(mempath))) return 5;
+    count = sizeof(mib) / sizeof(*mib);
+    size = sizeof(value);
+    if (sysctlnametomib(mempath_key, mib, &count) ||
+        sysctl(mib, (unsigned)count, value, &size, NULL, 0) || strcmp(value, mempath)) return 6;
+
+    void *jit = mmap(NULL, (size_t)getpagesize(), PROT_READ | PROT_WRITE | PROT_EXEC,
+                    MAP_ANON | MAP_PRIVATE | MAP_JIT, -1, 0);
+    if (jit != MAP_FAILED || errno != EINVAL) return 7;
+
+    static const char message[] = "Darwin child wrote this\n";
+    return write(9, message, sizeof(message) - 1) != sizeof(message) - 1;
+}
