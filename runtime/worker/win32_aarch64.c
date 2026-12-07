@@ -491,13 +491,13 @@ static int64_t clone_thread(WinThread *parent, const uint64_t args[6]) {
 }
 
 // The debugging switches (core/util/debug_options.h): the engine's (engine=threaded), the host's,
-// and this file's.
+// the guest window's (core/instance/window_setting.h) and this file's.
 static const DebugOptionInfo worker_debug_options[] = {
     {"shadow-stats", NULL, "print the engine's counters when a process ends"},
     {NULL, NULL, NULL},
 };
 const DebugOptionInfo *const instance_debug_options[] = {aarch64_shadow_debug_options, windows_memory_debug_options,
-                                                         worker_debug_options, NULL};
+                                                         window_debug_options, worker_debug_options, NULL};
 static const char *const sandboxes[] = {"appcontainer", "none", NULL};
 const RunHost instance_host = {
     .platform = "linux/arm64", .sandboxes = sandboxes, .empty_root = true, .serial = true,
@@ -818,13 +818,12 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     guest_fd_table_init(&win_engine.files);
     windows_events_init(&win_engine.files, &win_engine.lock, NULL);
     const char *failure = windows_image_set_page_size(&win_engine.image, &guest_abi_aarch64);
-    // ELFRUN_WINDOW (window_memory.h), an experiment off by default: the guest's memory in a guest
-    // window, before any of it is mapped. Its fork is the host's whatever the setting's options say
-    // (",fork=host"): this worker runs one guest process.
-    char window[sizeof(win_engine.window.setting)] = "";
-    if (options->window) snprintf(window, sizeof(window), "%s", options->window);
-    if (strchr(window, ',')) *strchr(window, ',') = 0;
-    if (!failure) failure = windows_window_open(&win_engine.window, window);
+    // --debug window (core/instance/window_setting.h, window_memory.h), an experiment off by
+    // default: the guest's memory in a guest window, before any of it is mapped. --debug window-fork
+    // changes nothing: this worker runs one guest process, and forks none.
+    WindowSetting window;
+    if (!failure) failure = window_setting_from_debug(&window);
+    if (!failure) failure = windows_window_open(&win_engine.window, &window);
     win_engine.image.memory.window = windows_window_view(&win_engine.window);
     if (!failure) failure = windows_mounts_from_options(&win_engine.mounts, options);
     if (!failure)

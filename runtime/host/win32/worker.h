@@ -55,9 +55,6 @@ typedef struct {
     // The x86-64 engine's instruction policy (x86_shadow_configure, engine/shadow/x86_64.h); NULL:
     // the default.
     const char *insn_policy;
-    // The guest window the process's memory is in (host/win32/window_memory.h, windows_window_start),
-    // ELFRUN_WINDOW's as the launcher read it; NULL: none.
-    const char *window;
     // The guest's identity (refactor/15-credentials.md): "UID" or "UID:GID" as --user takes it;
     // NULL: root. And whether execve honors set-ID bits (--allow-setuid).
     const char *user;

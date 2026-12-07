@@ -82,6 +82,7 @@ core/fs/namecodec.c
 core/util/sha256.c
 core/util/debug_options.c
 core/instance/run_spec.c
+core/instance/window_setting.c
 core/instance/control.c
 core/fs/builtin.c
 core/fs/kernfs.c

@@ -88,6 +88,7 @@
 #include "core/instance/launch.h"
 #include "core/instance/run_spec.h"
 #include "core/util/debug_options.h"
+#include "core/instance/window_setting.h"
 #include "../host/linux/engine.h"
 #include "../host/linux/host_process.h"
 #include "../host/linux/memory.h"
@@ -178,11 +179,6 @@ enum {
 // ASLR puts it) with its brk heap right after it, and its libraries, thread stacks and other
 // mappings higher still, top-down from below the stack.
 static const uint64_t GUEST_BASE = 0x10000; // the usual vm.mmap_min_addr
-// A guest window's (--debug window): a linear one's size, the most its addresses reach; a chunked
-// one's arena (where what the kernel places goes) and the size of its chunks (2^WINDOW_SHIFT
-// bytes), unless the switch names others.
-static const uint64_t WINDOW_BYTES = UINT64_C(64) << 30;
-static const unsigned WINDOW_SHIFT = 30;
 
 // A guest thread and the host thread that runs it. `guest` is first: the engines know only it;
 // the kernel knows only `task`.
@@ -295,13 +291,11 @@ static struct {
     // (host/linux/signals.h).
     LinuxProcessHost process_host;
     LinuxSignalsHost signals;
-    // --debug window: the guest windows' kind (WINDOW_NONE: none), and a chunked one's arena and chunk
-    // size. With a window, a fork or a vfork child's execve makes a guest process in this host
-    // process (`multi`), each in a window of its own, all of them in `set`
-    // (refactor/22-single-process.md, section 15).
-    enum { WINDOW_NONE, WINDOW_LINEAR, WINDOW_CHUNKED } window;
-    uint64_t window_arena;
-    unsigned window_shift;
+    // --debug window and window-fork (core/instance/window_setting.h): the guest windows' kind
+    // (WINDOW_SETTING_NONE: none), a linear one's size, a chunked one's arena and chunk size. With a
+    // window, a fork or a vfork child's execve makes a guest process in this host process (`multi`),
+    // each in a window of its own, all of them in `set` (refactor/22-single-process.md, section 15).
+    WindowSetting window;
     int multi;
     KernelInprocess inprocess_storage;
     KernelInprocess *inprocess; // &inprocess_storage with `multi`, else NULL
@@ -1040,11 +1034,11 @@ static int ends_alone(const WorkerProcess *self) { return kernel_inprocess_ends_
 
 // A window of the kind the first process has (--debug window), for `self`. 0 or a negative errno.
 static int open_window(WorkerProcess *self) {
-    if (worker.window == WINDOW_LINEAR)
-        return linux_memory_init_window(&self->space, guest_abi_x86_64.page_size, GUEST_BASE, WINDOW_BYTES,
+    if (worker.window.kind == WINDOW_SETTING_LINEAR)
+        return linux_memory_init_window(&self->space, guest_abi_x86_64.page_size, GUEST_BASE, worker.window.bytes,
                                         &self->process.locks.mm);
-    return linux_memory_init_chunked(&self->space, guest_abi_x86_64.page_size, GUEST_BASE, worker.window_arena,
-                                     worker.window_shift, &self->process.locks.mm);
+    return linux_memory_init_chunked(&self->space, guest_abi_x86_64.page_size, GUEST_BASE, worker.window.bytes,
+                                     worker.window.shift, &self->process.locks.mm);
 }
 
 // HostProc.end_alone (host/linux/signals.h).
@@ -2062,14 +2056,12 @@ static WorkerProcess *new_process(void) {
 
 const DebugOptionInfo linux_worker_debug_options[] = {
     {"test-hooks", NULL, "for tests: the guest may ask for a descriptor's host handle"},
-    {"window", "linear|chunked[:ARENA_GIB[:SHIFT]]", "an experiment: each guest process's memory in a guest window"},
-    {"window-fork", "host|inprocess", "with --debug window: a fork as the host's (for comparison), or in this host process"},
     {NULL, NULL, NULL},
 };
 
 const DebugOptionInfo *const instance_debug_options[] = {
     x86_shadow_debug_options, linux_shadow_debug_options, linux_syscall_filter_debug_options,
-    host_file_debug_options,  linux_worker_debug_options, NULL,
+    host_file_debug_options,  linux_worker_debug_options, window_debug_options, NULL,
 };
 
 static const char *const sandboxes[] = {"none", NULL};
@@ -2114,41 +2106,6 @@ static const char *translation_cache(const RunSpec *spec, char *out, size_t size
     return snprintf(out, size, "%s/cache/translations", spec->state_dir) < (int)size ? out : NULL;
 }
 
-// The guest's address space. With --debug window, an experiment (refactor/22-single-process.md):
-// the process's memory in a guest window (arch/window.h), as a host process that holds several
-// guest processes keeps each. linear: one window of WINDOW_BYTES; chunked: a chunked window, the
-// whole of the guest's address space, whose arena (in GiB) and chunk size (a power of two) the
-// switch may name: chunked:ARENA_GIB[:SHIFT].
-// --debug window=linear|chunked[:ARENA_GIB[:SHIFT]], an experiment (refactor/22-single-process.md):
-// every guest process's memory in a guest window of its own (arch/window.h), the windows' kind and a
-// chunked one's arena and chunk size into `worker`. --debug window-fork=host keeps the host's fork
-// for comparison; else a fork makes a guest process in this host process.
-static void parse_window(void) {
-    const char *window = debug_option("window");
-    if (!window) return;
-    if (!strcmp(window, "linear")) {
-        worker.window = WINDOW_LINEAR;
-        return;
-    }
-    uint64_t arena_gib = WINDOW_BYTES >> 30;
-    unsigned long long shift = WINDOW_SHIFT;
-    const char *rest = !strncmp(window, "chunked", 7) ? window + 7 : NULL;
-    char *end = NULL;
-    if (rest && *rest == ':') {
-        arena_gib = strtoull(rest + 1, &end, 10);
-        rest = end != rest + 1 && arena_gib && arena_gib < (UINT64_C(1) << 17) ? end : NULL;
-    }
-    if (rest && *rest == ':') {
-        shift = strtoull(rest + 1, &end, 10);
-        rest = end != rest + 1 && shift >= 21 && shift <= 40 ? end : NULL;
-    }
-    if (!rest || *rest)
-        fail_setting("--debug window", "expected linear, chunked, chunked:ARENA_GIB or chunked:ARENA_GIB:SHIFT (21 to 40)");
-    worker.window = WINDOW_CHUNKED;
-    worker.window_arena = arena_gib << 30;
-    worker.window_shift = (unsigned)shift;
-}
-
 int instance_run(const RunSpec *spec) {
     int restore = spec->restore != NULL;
     worker.spec = spec;
@@ -2162,12 +2119,14 @@ int instance_run(const RunSpec *spec) {
     const char *page_error = guest_abi_check_host_page(&guest_abi_x86_64, (size_t)sysconf(_SC_PAGESIZE));
     if (page_error) fail(page_error);
     WorkerProcess *self = new_process();
-    parse_window();
-    const char *fork_kind = debug_option("window-fork");
-    if (fork_kind && strcmp(fork_kind, "host") && strcmp(fork_kind, "inprocess"))
-        fail_setting("--debug window-fork", "expected host or inprocess");
-    worker.multi = worker.window != WINDOW_NONE && !restore && !(fork_kind && !strcmp(fork_kind, "host"));
-    if (worker.window != WINDOW_NONE) {
+    // The guest's address space. With --debug window, an experiment (refactor/22-single-process.md):
+    // every guest process's memory in a guest window of its own (arch/window.h), as a host process
+    // that holds several guest processes keeps each; --debug window-fork=host keeps the host's fork
+    // for comparison, else a fork makes a guest process in this host process.
+    const char *window_error = window_setting_from_debug(&worker.window);
+    if (window_error) fail(window_error);
+    worker.multi = worker.window.kind != WINDOW_SETTING_NONE && !restore && !worker.window.fork_host;
+    if (worker.window.kind != WINDOW_SETTING_NONE) {
         if (open_window(self)) fail("cannot reserve the guest window");
     } else {
         linux_memory_init(&self->space, guest_abi_x86_64.page_size, GUEST_BASE, guest_abi_x86_64.task_size,

@@ -145,18 +145,19 @@ static struct {
     // under which a closed one is handed out again.
     WindowsEngine *engines;
     SRWLOCK engines_lock;
-    // ELFRUN_WINDOW (start_window): the setting every guest window of the worker is opened with, as
-    // its fork children are told it (",fork=host" included).
-    char window_setting[64];
+    // --debug window (start_window; core/instance/window_setting.h): the setting every guest window
+    // of the worker is opened with, which its fork children read from the switches they inherit.
+    WindowSetting window;
     // With a guest window, a fork or a vfork child's execve makes a guest process in this host
-    // process (`multi`), each in a window of its own, all of them in `inprocess.set`; ELFRUN_WINDOW_FORK
-    // =host (`fork_host`) keeps the host's fork, for comparison.
+    // process (`multi`), each in a window of its own, all of them in `inprocess.set`; --debug
+    // window-fork=host (`fork_host`) keeps the host's fork, for comparison.
     int fork_host, multi;
     KernelInprocess inprocess_storage;
     KernelInprocess *inprocess; // &inprocess_storage with `multi`, else NULL
 } worker = {.engines_lock = SRWLOCK_INIT};
 
-// The debugging switches (core/util/debug_options.h): the engine's, the host's, and this file's.
+// The debugging switches (core/util/debug_options.h): the engine's, the host's, the guest window's
+// (core/instance/window_setting.h) and this file's.
 static const DebugOptionInfo worker_debug_options[] = {
     {"shadow-stats", NULL, "print the engine's counters when a process ends"},
     {"shadow-trace", NULL, "report what the engine translates"},
@@ -164,7 +165,7 @@ static const DebugOptionInfo worker_debug_options[] = {
     {NULL, NULL, NULL},
 };
 const DebugOptionInfo *const instance_debug_options[] = {
-    x86_shadow_debug_options, windows_memory_debug_options, worker_debug_options, NULL,
+    x86_shadow_debug_options, windows_memory_debug_options, window_debug_options, worker_debug_options, NULL,
 };
 static const char *const sandboxes[] = {"appcontainer", "none", NULL};
 const RunHost instance_host = {
@@ -711,25 +712,21 @@ static int shadow_protect_page(void *context, uint64_t page, int writable) {
                           writable ? PAGE_READWRITE : PAGE_READONLY, &old) ? 0 : -1;
 }
 
-// ---- A guest window (host/win32/window_memory.h, ELFRUN_WINDOW) -------------------------------------
+// ---- A guest window (host/win32/window_memory.h, --debug window) ------------------------------------
 //
 // GS is the TEB, which Windows' own code needs, and no API sets an FS base: translated code of a
 // linear window finds its base in a TLS slot of the TEB instead (X86_WINDOW_SLOT,
 // X86ShadowHost.window_slot), which every thread that runs guest code sets first, to the base of the
 // window of the process it runs for (window_thread). refactor/22-single-process.md, section 16, has
 // the measurements behind it. Every guest process of the host process has a window of its own, of
-// the same setting (worker.window_setting).
+// the same setting (worker.window).
 
 static DWORD window_tls = TLS_OUT_OF_INDEXES;
 
 // `self`'s window, as the worker's setting asks (none without one), before any guest memory. NULL, or
 // why there is none.
 static const char *open_window(WorkerProcess *self) {
-    char setting[sizeof(worker.window_setting)];
-    snprintf(setting, sizeof(setting), "%s", worker.window_setting);
-    char *options = strchr(setting, ','); // ",fork=host" (start_window)
-    if (options) *options = 0;
-    const char *failure = windows_window_open(&self->window, setting);
+    const char *failure = windows_window_open(&self->window, &worker.window);
     if (failure) return failure;
     const GuestWindow *window = windows_window_view(&self->window);
     self->image.memory.window = window;
@@ -737,16 +734,13 @@ static const char *open_window(WorkerProcess *self) {
     return NULL;
 }
 
-// The window the launcher's setting asks for (WindowsWorkerOptions.window, "SETTING[,fork=host]"),
-// for the root, before any guest memory. NULL, or why there is none.
-static const char *start_window(WorkerProcess *self, const char *setting) {
-    if (!setting) setting = "";
-    if (strlen(setting) >= sizeof(worker.window_setting)) return "the guest window's setting is too long";
-    snprintf(worker.window_setting, sizeof(worker.window_setting), "%s", setting);
-    const char *options = strchr(setting, ',');
-    worker.fork_host = options && !strcmp(options, ",fork=host");
-    if (options && !worker.fork_host) return "ELFRUN_WINDOW_FORK is not host";
-    const char *failure = open_window(self);
+// The window --debug window and window-fork ask for, for the root or a fork child, once the
+// switches are set and before any guest memory. NULL, or why there is none.
+static const char *start_window(WorkerProcess *self) {
+    const char *failure = window_setting_from_debug(&worker.window);
+    if (failure) return failure;
+    worker.fork_host = worker.window.fork_host;
+    failure = open_window(self);
     if (failure || !self->image.memory.window) return failure;
     // The TEB's own 64 slots (TlsSlots, at 0x1480): the expansion slots are not at a fixed place.
     window_tls = TlsAlloc();
@@ -1324,7 +1318,6 @@ typedef struct {
     uint64_t processes; // the process table's section, inherited (host/win32/children.h)
     int64_t clock_offset; // the instance's (core/task/clock.h), which a restore may have set
     WindowsMountsRecord mounts;
-    char window[64]; // the guest window's setting (worker.window_setting), which the child starts too
     // A fork child's alone, from here on.
     uint64_t brk_start, brk, vdso, vdso_sigreturn;
     char cwd[KERNEL_PATH_MAX];
@@ -1359,7 +1352,6 @@ static int snapshot_worker(WindowsSnapshot *snapshot, ForkProcess *process, int3
         .trace_mask = linux_trace_mask(), .clock_offset = kernel_clock_offset_ns(),
     };
     memcpy(process->debug, debug_text, sizeof(process->debug));
-    snprintf(process->window, sizeof(process->window), "%s", worker.window_setting);
     int error = windows_mounts_inherit(&worker.mounts, snapshot, &process->mounts);
     if (!error) error = windows_snapshot_inherit(snapshot, windows_process_table_section());
     const char *broker = windows_broker_joined();
@@ -1586,7 +1578,7 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
 
 // ---- Guest processes in this host process (refactor/22-single-process.md, section 15) ----------
 //
-// With guest windows (ELFRUN_WINDOW), a fork makes the child in this host process, and a vfork
+// With guest windows (--debug window), a fork makes the child in this host process, and a vfork
 // child's execve starts its program in a new guest process here: core does it
 // (core/task/inprocess.h), with what this worker gives it (inprocess_ops): a WorkerProcess with a
 // window of its own and the engine of it, the engine's fork of a thread, the program's load, a host
@@ -2402,7 +2394,7 @@ static int build_first_program(WorkerProcess *self, GuestAddress *entry, GuestAd
 }
 
 // Several guest processes in this host process (worker.multi): with a guest window, unless
-// ELFRUN_WINDOW_FORK=host asks for the host's fork, the root is the first of them, and a default
+// --debug window-fork=host asks for the host's fork, the root is the first of them, and a default
 // action ends any other alone.
 static void start_inprocess(WorkerProcess *self) {
     worker.multi = self->image.memory.window && !worker.fork_host;
@@ -2507,12 +2499,10 @@ int windows_run_fork(HANDLE section) {
     if (settings && process_size == sizeof(*settings) &&
         set_debug_options(settings->debug, sizeof(settings->debug), settings->debug_count))
         return reject("fork snapshot with malformed debugging switches");
-    // The parent's guest window, before the child's memory (host/win32/window_memory.h).
+    // The parent's guest window, which its switches name, before the child's memory
+    // (host/win32/window_memory.h).
     if (settings && process_size == sizeof(*settings)) {
-        char window[sizeof(settings->window)];
-        memcpy(window, settings->window, sizeof(window));
-        window[sizeof(window) - 1] = 0;
-        const char *window_failure = start_window(self, window);
+        const char *window_failure = start_window(self);
         if (window_failure) return reject(window_failure);
     }
     kernel_futex_init(&self->futex);
@@ -2579,9 +2569,9 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     kernel_futex_init(&self->futex);
     const char *page_error = windows_image_set_page_size(&self->image, &guest_abi_x86_64);
     if (page_error) return reject(page_error);
-    // ELFRUN_WINDOW, an experiment off by default (host/win32/window_memory.h): the guest's memory in
-    // a guest window, before any of it is mapped. A restored process keeps the host's fork.
-    const char *window_failure = start_window(self, options->window);
+    // --debug window, an experiment off by default (host/win32/window_memory.h): the guest's memory
+    // in a guest window, before any of it is mapped. A restored process keeps the host's fork.
+    const char *window_failure = start_window(self);
     if (window_failure) return reject(window_failure);
     if (restoring) worker.fork_host = 1;
 

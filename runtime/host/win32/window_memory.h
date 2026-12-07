@@ -4,7 +4,7 @@
 // A guest address space in a guest window on a Windows host (arch/window.h; core/mm/guest_window.h;
 // refactor/22-single-process.md, sections 13 to 16), as host/linux/window_memory.c and
 // host/darwin/window_memory.c are on theirs. Both Windows workers keep their memory here when the
-// launcher hands them a window (WindowsWorkerOptions.window, from ELFRUN_WINDOW), an experiment
+// command line asks for a window (--debug window, core/instance/window_setting.h), an experiment
 // that is off by default.
 //
 // A window is an object of its own (WindowsWindow), one for each guest address space: a host process
@@ -26,6 +26,7 @@
 //
 // Without the placeholder calls (Windows before 10 1803, --debug no-placeholders) there is no window.
 
+#include "core/instance/window_setting.h"
 #include "core/mm/guest_window.h"
 
 #include <stddef.h>
@@ -39,15 +40,14 @@ typedef struct WindowsWindow {
     // fork child reserves again), which are the guest's as an image's are, though no image lists them
     // (host/win32/memory.c; without a window, the arena holds guest memory only).
     struct WindowsAllocation *loader;
-    char setting[64]; // what it was opened with ("" for none), which a fork child opens its own with
 } WindowsWindow;
 
-// Opens `window` as `setting` asks: "linear[:GIB]" (GIB a multiple of 4, default 64; 4 is the 4 GiB
-// mode, which holds every access on AArch64), or "chunked[:ARENA_GIB[:SHIFT]]" ("1" too: the guest's
-// whole address space in chunks of 2^SHIFT bytes, default 30, with an arena of ARENA_GIB, default 64),
-// reserved once, before anything else of the guest's. NULL or "" or "0": none, and `window` stays
-// closed. NULL, or why there is no window. `window` is zero beforehand.
-const char *windows_window_open(WindowsWindow *window, const char *setting);
+// Opens `window` as `setting` asks (core/instance/window_setting.h): a linear window of its size (4
+// GiB is the 4 GiB mode, which holds every access on AArch64), or a chunked one, the guest's whole
+// address space in chunks of its size with its arena, reserved once, before anything else of the
+// guest's. NULL or WINDOW_SETTING_NONE: none, and `window` stays closed. NULL, or why there is no
+// window. `window` is zero beforehand.
+const char *windows_window_open(WindowsWindow *window, const WindowSetting *setting);
 
 // `window` is the caller's no more: for a guest process that ends while its host process goes on
 // (refactor/22-single-process.md, section 15), once the caller has let go of the guest's own lists
