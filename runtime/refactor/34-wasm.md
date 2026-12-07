@@ -270,6 +270,14 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 | **3. 睡前有副作用或相对时间** | `nanosleep`（`core/task/clock.c:79`）、相对超时的 futex 和 `sigtimedwait`（`core/task/sys_signal.c:1014`）、`sigsuspend`（`sys_signal.c:961`）、`ppoll`、`epoll_pwait` | 截止时间第一次进入时算好存进 task（相当于 restart_block）；换过的信号掩码不再保存第二次（已有 `task->has_saved_mask`） |
 | **4. 内核等别的线程** | `kernel_signal_stop_others`（`sys_signal.c:850`，execve 结束其他线程、快照冻结）、`kernel_signal_park`（`sys_signal.c:891`、`:896`，被停住的线程）、vfork 父进程的等待 | 变成调度器里的状态。被停住的线程就是"不可运行"。**`execve` 要拆阶段**：它执行到一半要等别人停下，而别人要由同一个线程去跑。这是设计量最大的一块 |
 
+**现状（M1）。** 第 1 至 3 类在 core 里的部分都已改成停下（窗口和每一种的做法见第 7.3.1 节）。还原地睡的有：
+- 宿主的 TCP、UDP 套接字（`core/net/socket.c`）：等 M4 拆套接字时一起改。
+- 在宿主里阻塞的文件：宿主目录上的锁、宿主自己的 FIFO、终端。在 wasm 上改成异步 I/O。
+- `sendmmsg`、`recvmmsg`：一批里可能已经收发了几条，重做会重复。
+- 经暂存缓冲的 `read` 已经收到一部分、还在等 `SO_RCVLOWAT` 的情况。
+- `truncate` 等租约被打破。
+- 第 4 类。
+
 另外：
 
 - **定时器线程**（`core/task/timer.c:237`，经 `HostThread.start` 开一个宿主线程）：M:1 下没有额外线程，改由调度器的时间队列驱动。
