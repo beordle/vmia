@@ -154,7 +154,14 @@ static int64_t set_tid_address(KernelTask *task, const GuestHost *host, const ui
 // the host's operation otherwise.
 static int64_t futex_guest(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
     if (kernel_futex_words(task->process) && kernel_futex_is_pi(args[1])) return kernel_futex_pi_call(task, args);
-    return operate(task, host, GUEST_FUTEX, args);
+    // FUTEX_WAIT and FUTEX_WAIT_BITSET have changed nothing when they wait: where core/'s table
+    // keeps the word, the wait parks (core/event/futex.c, private_wait).
+    uint32_t command = (uint32_t)args[1] & 127;
+    int waits = command == KERNEL_FUTEX_WAIT || command == KERNEL_FUTEX_WAIT_BITSET;
+    int was_open = waits ? kernel_park_open(task) : 0;
+    int64_t result = operate(task, host, GUEST_FUTEX, args);
+    if (waits) kernel_park_close(task, was_open);
+    return result;
 }
 
 // set_robust_list and get_robust_list (`op`): core/'s where it keeps the robust lists, the host's
