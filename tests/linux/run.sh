@@ -1162,6 +1162,24 @@ touch "$out/$test_name.go"
 expect "$test_name" 0 "$worker" --restore "$out/$test_name.snap"
 expect_line "$test_name" stdout 'capacity after restore: read 4096, write 4096'
 expect_line "$test_name" stdout PASSED
+# An open file of a host directory that the restore binds anew, as another host binds the same
+# directory: here a copy, whose files have other device and inode numbers. The file is found by its
+# path, at its offset. In the directory it was taken in, a file replaced since is refused.
+test_name=shadow-snapshot-rebound
+rebound=$out/rebound
+rm -rf "$rebound" && mkdir -p "$rebound/a" && cp "$out/snapshot" "$rebound/a/snapshot"
+snapshot_run "$test_name" ready env ELFRUN_CPU=x86-64-v2 ELFRUN_ROOT="$rebound/a" "$worker" /snapshot open-file /log /go
+if selected "$test_name"; then cp -a "$rebound/a" "$rebound/b" && touch "$rebound/b/go"; fi
+expect "$test_name" 0 env ELFRUN_ROOT="$rebound/b" "$worker" --restore "$out/$test_name.snap"
+expect_line "$test_name" stdout PASSED
+if selected "$test_name" && [ "$(cat "$rebound/b/log" 2>/dev/null)" != "$(printf 'before\nafter')" ]; then
+    printf '%s: FAILED (the file holds something else)\n' "$test_name"
+    failed="$failed $test_name-file"
+fi
+test_name=shadow-snapshot-replaced
+if selected "$test_name"; then cp "$rebound/a/log" "$rebound/a/log.new" && mv "$rebound/a/log.new" "$rebound/a/log"; fi
+expect "$test_name" 125 env ELFRUN_ROOT="$rebound/a" "$worker" --restore "$out/shadow-snapshot-rebound.snap"
+expect_line "$test_name" stderr '.*: the open file /log changed identity'
 # A signal frame on the stack at the snapshot: the restored process returns through it with the
 # layout of the CPU it was saved with, not the restoring worker's (the host's).
 if [ "$host_v3" = 1 ]; then
