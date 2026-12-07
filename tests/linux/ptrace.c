@@ -3,10 +3,12 @@
 // does with their signal (suppressed, passed on, replaced); a signal the tracee ignores stops it
 // all the same; PTRACE_KILL; DETACH; the errors of requests that do not apply; a tracer that ends
 // lets its tracees go; a stopped tracee's memory and registers, read and written, and a breakpoint;
-// another process's memory read and written while it runs (process_vm_readv, process_vm_writev).
+// another process's memory read and written while it runs (process_vm_readv, process_vm_writev,
+// /proc/PID/mem).
 // Prints one line per check and PASSED when all pass.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -358,12 +360,108 @@ static void check_remote_memory(void) {
     close(ready[0]), close(ready[1]), close(go[0]), close(go[1]);
 }
 
-int main(void) {
+// /proc/PID/mem: the child's memory at the file's offsets, its code written as a debugger writes
+// it, and nothing once the child has another program.
+static void check_proc_mem(const char *self) {
+    int ready[2], go[2];
+    if (pipe(ready) || pipe(go)) {
+        report("mem-setup", 0, "pipe");
+        return;
+    }
+    pid_t pid = remote_child(ready[1], go[0]);
+    char byte;
+    int up = read(ready[0], &byte, 1) == 1;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/mem", (int)pid);
+    int fd = up ? open(path, O_RDWR) : -1;
+    report("mem-open", fd >= 0, "open /proc/PID/mem");
+    if (fd < 0) return;
+
+    uint64_t word = 0;
+    report("mem-pread", pread(fd, &word, sizeof(word), (off_t)(uintptr_t)&remote_word) == sizeof(word) &&
+                            word == 0x5566778899aabbcc,
+           "pread of the child's word");
+    report("mem-lseek", lseek(fd, (off_t)(uintptr_t)&remote_bytes[100], SEEK_SET) == (off_t)(uintptr_t)&remote_bytes[100] &&
+                            read(fd, &byte, 1) == 1 && (unsigned char)byte == pattern(100) &&
+                            lseek(fd, 0, SEEK_CUR) == (off_t)(uintptr_t)&remote_bytes[101],
+           "read at the offset lseek set, which then moved");
+    errno = 0;
+    report("mem-unmapped", pread(fd, &word, sizeof(word), 16) == -1 && errno == EIO,
+           "a read of unmapped memory was not EIO");
+    // Its code: written all the same, read back, and put back.
+    uint64_t code = 0, changed = 0, back = 0;
+    off_t text = (off_t)(uintptr_t)breakpoint_target;
+    int read_code = pread(fd, &code, sizeof(code), text) == sizeof(code);
+    uint64_t trap = (code & ~(uint64_t)0xff) | 0xcc;
+    int wrote = read_code && pwrite(fd, &trap, sizeof(trap), text) == sizeof(trap);
+    int seen = wrote && pread(fd, &changed, sizeof(changed), text) == sizeof(changed) && changed == trap;
+    int restored = seen && pwrite(fd, &code, sizeof(code), text) == sizeof(code) &&
+                   pread(fd, &back, sizeof(back), text) == sizeof(back) && back == code;
+    report("mem-write-code", restored, "a write into the child's code (FOLL_FORCE)");
+    uint64_t value = 0x0a0b0c0d0e0f1011;
+    report("mem-pwrite", pwrite(fd, &value, sizeof(value), (off_t)(uintptr_t)&remote_word) == sizeof(value),
+           "pwrite of the child's word");
+
+    // Its own.
+    int own = open("/proc/self/mem", O_RDONLY);
+    word = 0;
+    report("mem-self", own >= 0 && pread(own, &word, sizeof(word), (off_t)(uintptr_t)&poked) == sizeof(word) &&
+                           word == 0x1122334455667788,
+           "pread of /proc/self/mem");
+    if (own >= 0) close(own);
+
+    byte = 1;
+    report("mem-seen", write(go[1], &byte, 1) == 1 && exited_with(pid, 0), "the child did not see what was written");
+    close(fd);
+    close(ready[0]), close(ready[1]), close(go[0]), close(go[1]);
+
+    // A child that runs another program: the file opened before reads nothing of the new one.
+    int synced[2];
+    if (pipe(synced)) return;
+    pid = fork();
+    if (pid == 0) {
+        close(synced[0]);
+        char fd_text[16];
+        snprintf(fd_text, sizeof(fd_text), "%d", synced[1]);
+        // It stops while its parent opens its memory, then becomes `self idle FD`, which says so
+        // on FD and sleeps.
+        kill(getpid(), SIGSTOP);
+        execl(self, self, "idle", fd_text, (char *)NULL);
+        _exit(3);
+    }
+    close(synced[1]);
+    int stopped = 0;
+    int status;
+    stopped = waitpid(pid, &status, WUNTRACED) == pid && WIFSTOPPED(status);
+    snprintf(path, sizeof(path), "/proc/%d/mem", (int)pid);
+    fd = stopped ? open(path, O_RDONLY) : -1;
+    int before = fd >= 0 && pread(fd, &word, sizeof(word), (off_t)(uintptr_t)&poked) == sizeof(word);
+    kill(pid, SIGCONT);
+    int execed = read(synced[0], &byte, 1) == 1;
+    errno = 0;
+    ssize_t after = fd >= 0 ? pread(fd, &word, sizeof(word), (off_t)(uintptr_t)&poked) : -1;
+    char detail[96];
+    snprintf(detail, sizeof(detail), "read after execve gave %zd (errno %d)", after, errno);
+    report("mem-after-exec", before && execed && after == 0, detail);
+    if (fd >= 0) close(fd);
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    close(synced[0]);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "idle")) {
+        // Another program in a child (check_proc_mem): says so, then sleeps until it is killed.
+        char byte = 1;
+        if (write(atoi(argv[2]), &byte, 1) != 1) return 2;
+        for (;;) pause();
+    }
     check_signal_stops();
     check_attach();
     check_tracer_exit();
     check_registers();
     check_remote_memory();
+    check_proc_mem(argv[0][0] == '/' ? argv[0] : "/proc/self/exe");
     printf(failures ? "FAILED\n" : "PASSED\n");
     return failures != 0;
 }

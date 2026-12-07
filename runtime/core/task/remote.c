@@ -3,7 +3,9 @@
 #include "core/task/remote.h"
 
 #include "core/errno_map.h"
+#include "core/event/kernel_lock.h"
 #include "core/instance/instance.h"
+#include "core/mm/mm.h"
 #include "core/task/ptrace.h"
 #include "core/task/sys_process.h"
 #include "core/task/task.h"
@@ -33,31 +35,86 @@ int64_t kernel_remote_call(KernelTask *task, KernelRemoteRequest *request, const
     return result;
 }
 
-// One request's worth of memory, at most a transfer block.
-static int64_t remote_memory(KernelTask *task, int32_t pid, unsigned op, uint64_t address, void *buffer,
-                             size_t size) {
-    KernelRemoteRequest request = {.answerer = KERNEL_REMOTE_MEMORY, .op = op, .target = pid,
-                                   .address = address};
-    request.length = size;
+// ---- Memory, wherever it is ---------------------------------------------------------------------
+
+// What Linux's mprotect(2) takes for a region's permissions.
+static uint64_t protection_of(unsigned permissions) {
+    return (permissions & GUEST_READ ? 1u : 0) | (permissions & GUEST_WRITE ? 2u : 0) |
+           (permissions & GUEST_EXEC ? 4u : 0);
+}
+
+// The readable prefix of [address, address + size) of `task`'s process into `out`: the bytes read.
+static size_t read_memory(KernelTask *task, uint64_t address, void *out, size_t size) {
+    const GuestMemory *memory = task->process->memory;
+    size = guest_memory_prefix(memory, (GuestAddress){address}, size, GUEST_READ);
+    return size && guest_copy_in(memory, address, out, size) ? 0 : size;
+}
+
+// `data` into [address, address + size) of `task`'s process, up to the first byte it cannot write:
+// the bytes written. Without `force`, what the guest may write. With it, as Linux's
+// access_process_vm with FOLL_FORCE (a debugger's breakpoint, /proc/PID/mem): a mapped page the guest
+// may not write (its code) takes the store all the same. Such a page is made writable for the
+// store through the worker's mprotect(2), and its protection put back, with the address space
+// locked for writing meanwhile, so that no other thread sees it writable; a page that cannot be made
+// writable (a shared mapping of a file opened read-only) stops it. `task` is the thread whose call
+// it is, or a stand-in of its process (the relay), as GUEST_MPROTECT allows (core/guest.h).
+static size_t write_memory(KernelTask *task, uint64_t address, const unsigned char *data, size_t size, int force) {
+    const GuestMemory *memory = task->process->memory;
+    size_t done = guest_memory_prefix(memory, (GuestAddress){address}, size, GUEST_WRITE);
+    done = guest_copy_out_prefix(memory, (GuestAddress){address}, data, done);
+    const GuestHost *host = task->process->guest_host;
+    if (!force || done == size || !host || !host->operation || !memory->page_size) return done;
+    unsigned held = kernel_lock_widen(task, KSYS_LOCK_ALL);
+    uint64_t page_mask = (uint64_t)memory->page_size - 1;
+    while (done < size) {
+        uint64_t at = address + done, page = at & ~page_mask;
+        size_t count = (size_t)(page + memory->page_size - at), index;
+        if (count > size - done) count = size - done;
+        if (!mm_find_region(memory, at, &index)) break;
+        unsigned permissions = memory->regions[index].permissions;
+        size_t written;
+        if (permissions & GUEST_WRITE) {
+            written = guest_copy_out_prefix(memory, (GuestAddress){at}, data + done, count);
+        } else {
+            uint64_t args[6] = {page, memory->page_size, protection_of(permissions | GUEST_WRITE)};
+            if (host->operation(task, GUEST_MPROTECT, args)) break;
+            written = guest_copy_out_prefix(memory, (GuestAddress){at}, data + done, count);
+            args[2] = protection_of(permissions);
+            host->operation(task, GUEST_MPROTECT, args);
+        }
+        done += written;
+        if (written != count) break;
+    }
+    kernel_lock_narrow(task, held);
+    return done;
+}
+
+// One request's worth, at most a transfer block, of process `pid`'s memory.
+static int64_t remote_memory(KernelTask *task, int32_t pid, uint32_t space, unsigned op, uint64_t address,
+                             void *buffer, size_t size) {
+    KernelRemoteRequest request = {.answerer = KERNEL_REMOTE_MEMORY, .op = op, .target = pid, .space = space,
+                                   .address = address, .length = size};
     if (op == KERNEL_REMOTE_READ) return kernel_remote_call(task, &request, NULL, buffer, size);
     request.size = size;
     return kernel_remote_call(task, &request, buffer, NULL, 0);
 }
 
-static int64_t transfer(KernelTask *task, int32_t pid, uint64_t address, unsigned char *buffer, size_t size,
-                        unsigned op) {
-    const GuestMemory *memory = task->process->memory;
+static int64_t transfer(KernelTask *task, int32_t pid, uint32_t space, uint64_t address, unsigned char *buffer,
+                        size_t size, unsigned op) {
     if (pid == task->process->pid) {
-        // Its own memory: as far as it can be read or written, without asking anyone.
-        unsigned required = op == KERNEL_REMOTE_READ ? GUEST_READ : GUEST_WRITE;
-        size_t done = guest_memory_prefix(memory, (GuestAddress){address}, size, required);
-        if (op == KERNEL_REMOTE_WRITE) return (int64_t)guest_copy_out_prefix(memory, (GuestAddress){address}, buffer, done);
-        return guest_copy_in(memory, address, buffer, done) ? 0 : (int64_t)done;
+        // Its own memory, without asking anyone, if it is still the space asked about.
+        KernelProcessTable *table = kernel_process_table(task->process);
+        uint64_t identity;
+        uint32_t now;
+        if (space && (!table || kernel_ptable_space(table, pid, &identity, &now) || now != space))
+            return -LINUX_ESRCH;
+        if (op == KERNEL_REMOTE_READ) return (int64_t)read_memory(task, address, buffer, size);
+        return (int64_t)write_memory(task, address, buffer, size, op == KERNEL_REMOTE_FORCE_WRITE);
     }
     size_t done = 0;
     while (done < size) {
         size_t piece = size - done < KERNEL_TRANSFER_BLOCK ? size - done : KERNEL_TRANSFER_BLOCK;
-        int64_t result = remote_memory(task, pid, op, address + done, buffer + done, piece);
+        int64_t result = remote_memory(task, pid, space, op, address + done, buffer + done, piece);
         if (result < 0) return done ? (int64_t)done : result;
         done += (size_t)result;
         if ((size_t)result < piece) break;
@@ -65,12 +122,15 @@ static int64_t transfer(KernelTask *task, int32_t pid, uint64_t address, unsigne
     return (int64_t)done;
 }
 
-int64_t kernel_remote_read(KernelTask *task, int32_t pid, uint64_t address, void *buffer, size_t size) {
-    return transfer(task, pid, address, buffer, size, KERNEL_REMOTE_READ);
+int64_t kernel_remote_read(KernelTask *task, int32_t pid, uint32_t space, uint64_t address, void *buffer,
+                           size_t size) {
+    return transfer(task, pid, space, address, buffer, size, KERNEL_REMOTE_READ);
 }
 
-int64_t kernel_remote_write(KernelTask *task, int32_t pid, uint64_t address, const void *buffer, size_t size) {
-    return transfer(task, pid, address, (unsigned char *)(uintptr_t)buffer, size, KERNEL_REMOTE_WRITE);
+int64_t kernel_remote_write(KernelTask *task, int32_t pid, uint32_t space, uint64_t address, const void *buffer,
+                            size_t size, int force) {
+    return transfer(task, pid, space, address, (unsigned char *)(uintptr_t)buffer, size,
+                    force ? KERNEL_REMOTE_FORCE_WRITE : KERNEL_REMOTE_WRITE);
 }
 
 // ---- The relay ----------------------------------------------------------------------------------
@@ -82,7 +142,6 @@ void kernel_remote_serve(KernelProcess *process, KernelTask *relay) {
     if (kernel_ptable_get(table, process->pid, &self) || !self.host) return;
     unsigned char *bytes = malloc(KERNEL_TRANSFER_BLOCK);
     if (!bytes) return;
-    const GuestMemory *memory = process->memory;
     KernelRemoteRequest request;
     uint32_t slot;
     while (kernel_ptable_remote_take(table, KERNEL_REMOTE_MEMORY, self.host, 0, &request, &slot, bytes,
@@ -90,18 +149,16 @@ void kernel_remote_serve(KernelProcess *process, KernelTask *relay) {
         int64_t result = -LINUX_EINVAL;
         size_t out = 0;
         if (request.op == KERNEL_REMOTE_READ && request.length <= KERNEL_TRANSFER_BLOCK) {
-            size_t size = guest_memory_prefix(memory, (GuestAddress){request.address}, (size_t)request.length, GUEST_READ);
-            result = size && guest_copy_in(memory, request.address, bytes, size) ? 0 : (int64_t)size;
-            out = (size_t)result;
-        } else if (request.op == KERNEL_REMOTE_WRITE && request.length == request.size) {
-            // As process_vm_writev: what the guest may write, no further (no FOLL_FORCE).
-            size_t size = guest_memory_prefix(memory, (GuestAddress){request.address}, (size_t)request.size, GUEST_WRITE);
-            result = (int64_t)guest_copy_out_prefix(memory, (GuestAddress){request.address}, bytes, size);
+            out = read_memory(relay, request.address, bytes, (size_t)request.length);
+            result = (int64_t)out;
+        } else if ((request.op == KERNEL_REMOTE_WRITE || request.op == KERNEL_REMOTE_FORCE_WRITE) &&
+                   request.length == request.size) {
+            result = (int64_t)write_memory(relay, request.address, bytes, (size_t)request.size,
+                                           request.op == KERNEL_REMOTE_FORCE_WRITE);
         }
         kernel_ptable_remote_answer(table, slot, &request, result, bytes, out);
     }
     free(bytes);
-    (void)relay;
 }
 
 // ---- process_vm_readv, process_vm_writev --------------------------------------------------------
@@ -177,9 +234,9 @@ int64_t kernel_sys_process_vm(KernelTask *task, const uint64_t args[6], int writ
             int64_t moved;
             if (write) {
                 moved = guest_copy_in(memory, here, buffer, piece) ? -LINUX_EFAULT
-                                                                   : kernel_remote_write(task, target, there, buffer, piece);
+                                                                   : kernel_remote_write(task, target, 0, there, buffer, piece, 0);
             } else {
-                moved = kernel_remote_read(task, target, there, buffer, piece);
+                moved = kernel_remote_read(task, target, 0, there, buffer, piece);
                 if (moved > 0 && guest_copy_out(memory, here, buffer, (size_t)moved)) moved = -LINUX_EFAULT;
             }
             if (moved < 0) {

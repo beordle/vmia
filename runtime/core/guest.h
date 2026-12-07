@@ -198,7 +198,10 @@ typedef struct {
     // The process's files on the mount table: core/ answers every file operation itself
     // (core/fd/sys_file.h). Every worker sets it; without it the file calls fail with ENOSYS.
     struct KernelFiles *kernel_files;
-    // For the calls core/ does not answer itself, on behalf of `task` (core/task/task.h).
+    // For the calls core/ does not answer itself, on behalf of `task` (core/task/task.h). For
+    // GUEST_MPROTECT `task` may be a stand-in of the process that has nothing but `process` (the
+    // relay thread storing into the guest's code for a debugger, core/task/remote.c): the worker
+    // reads nothing else of it for that call, and changes the process's mappings, not a thread's.
     int64_t (*operation)(struct KernelTask *task, GuestOperation operation, const uint64_t args[6]);
     const GuestFdEventOps *events; // each member optional: a NULL one makes its calls ENOSYS
     int (*mmap_noreplace_collision)(const uint64_t args[6]); // called with memory read-locked
