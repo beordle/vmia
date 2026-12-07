@@ -6,7 +6,7 @@
 
 范围：Linux x86-64 worker、Windows x64 worker（Windows ARM64 用同一份宿主代码）、macOS ARM64 worker 和它的 launcher。macOS x86-64 worker（`worker/darwin_x86_64.c`）只做机械替换，不另设计。
 
-本文的行号对应 `5ce6f2b`。第 9 节是已经定下的决定。
+本文的行号对应 `5ce6f2b`。第 9 节是已经定下的决定，第 10 节是独立评审之后的修订。
 
 ## 1. 现状
 
@@ -60,7 +60,11 @@ KernelFsOps / KernelFileOps            core 的接口，不变
       └─ host/posix/hostdir_ipc.c       客户端：把每个原语变成一个请求；服务端在 launcher 里调 hostdir.c
 ```
 
-`hostfs` 对外仍是一个 `KernelFsOps`，所以 overlayfs、indexfs、快照、`/proc/self/fd` 都不用改。管道、终端、标准流仍是各宿主自己的 `host_file`；只有从宿主目录打开的文件改用 `core` 的 `kernel_hostfs_file_ops`。
+`hostfs` 对外仍是一个 `KernelFsOps`，所以 overlayfs、indexfs、快照、`/proc/self/fd` 都不用改。
+
+**`hostfs` 只管三种东西：普通文件、目录、它自己的标记文件（2.4）。** 宿主目录里的其他东西（宿主原生的 FIFO、终端和其他字符设备、块设备、socket 节点）由 `core` 按原语返回的原始类型（`KernelHostStat.type`）交给宿主今天的特殊文件路径：`KernelHostFiles.open_special(handle, kflags, &resource)`，POSIX 上就是 `host_file_open`（ioctl、终端、poll、设备的 mmap 都在那里），Windows 宿主目录里没有原生的特殊文件，macOS 的 launcher 拒绝打开设备和 socket（第 3 节）。管道、终端、标准流也照旧是各宿主的 `host_file`。
+
+**宿主句柄的访问器。** 今天很多调用方直接拿 `host_file_fd()`、`windows_file_handle()` 取描述符或句柄（mmap、O_ASYNC、epoll、FUSE passthrough、测试钩子）。`core` 加 `int64_t kernel_file_host_handle(const GuestFdResource *)`：`hostfs` 的文件给它的句柄，其他文件问宿主登记的 `KernelHostFiles.handle_of`（`host_file_fd`、`windows_file_handle`、`darwin_file_mappable`），都没有给 -1。第 8 节第 1 步列出全部调用方和它们的新写法。
 
 ### 2.2 原语
 
@@ -69,12 +73,12 @@ KernelFsOps / KernelFileOps            core 的接口，不变
 ```c
 typedef struct {
     uint64_t dev, ino, nlink, size, blocks;
-    uint32_t type;          // S_IFREG, S_IFDIR, S_IFLNK（只在宿主有原生链接时）, S_IFIFO, S_IFSOCK, S_IFCHR, S_IFBLK
+    uint64_t rdev;          // 64 位，宿主的原样
+    uint32_t type;          // 原始类型：S_IFREG, S_IFDIR, S_IFLNK（宿主原生链接）, S_IFIFO, S_IFSOCK, S_IFCHR, S_IFBLK
     uint32_t perm;          // 宿主的 07777；没有模式的宿主给 0777 或 0555（只读属性）
-    uint32_t rdev, blksize;
-    uint8_t own_user;       // 宿主文件属于 worker 的宿主用户
+    uint32_t blksize;
+    uint8_t own_uid, own_gid; // 宿主文件的属主、属组分别是不是 worker 的宿主用户、组（今天 host_stat_to_kernel 分开判断）
     int8_t has_blob;        // 1 有、0 没有元数据块，-1 不知道（要读才知道）
-    uint8_t maybe_marker;   // 宿主标记它可能是模拟节点（2.4）
     uint8_t has_btime;
     KernelTimespec atime, mtime, ctime, btime;
 } KernelHostStat;
@@ -83,9 +87,10 @@ typedef struct {
 | 原语 | 契约 | 特有错误 |
 | --- | --- | --- |
 | `probe(root, &caps)` | 挂载时一次：这个卷的能力位（2.3） | |
-| `stat(dir, name, &st)` | 不跟随宿主链接；`name` 为 NULL 是 `dir` 自己 | `ENOENT`、`ENOTDIR` |
+| `stat(dir, name, &st)` | 不跟随宿主链接；`name` 为 NULL 是 `dir` 自己。Linux 用 `fstatat`，不用 `statx`（7.2）；guest 的 `statx` 要 btime 时才走 `stat_btime` | `ENOENT`、`ENOTDIR` |
+| `stat_btime(dir, name 或 h, &st)` | 同上，另取创建时间（Linux `statx(STATX_BTIME)`；Windows、macOS 的 `stat` 本来就有，可以为空） | |
 | `open(dir, name, flags, perm, &h, &st)` | `flags`：`READ`、`WRITE`、`APPEND`、`CREATE`、`EXCL`、`TRUNC`、`DIRECTORY`（只开目录）、`PATH`（不读写，只作节点或 `O_PATH`）、`NONBLOCK`、`LINK_ITSELF`（打开原生链接本身）、`DELETE_ON_CLOSE`（可选）。从不跟随 `name` 处的宿主链接（不带 `LINK_ITSELF` 时遇到链接回 `ELOOP`）；`&st` 非空时同一次返回打开的是什么（Linux 多一次 `fstat`，Windows 本来就有） | `ELOOP`、`EISDIR`、`ENOTDIR`、`EEXIST`、`ETXTBSY` |
-| `open_path(dir, path, flags, &h)` | 可选：多个分量的路径，中途遇到任何链接就失败（Linux `openat2(RESOLVE_BENEATH \| RESOLVE_NO_SYMLINKS)`）。只给 indexfs 那种按根路径打开的场合用；失败时 `core` 逐个分量走 | 任何错误都表示"逐个走" |
+| `open_path(dir, path, flags, &h, &st)`、`stat_path(dir, path, &st)` | 可选：多个分量的宿主路径一次走完，中途遇到任何链接就失败，从不跟随（2.6 的表：Linux `openat2`、macOS `O_NOFOLLOW_ANY`、Windows 核对最终路径）。解析器的快路和 indexfs 按根路径打开都用它 | 任何错误都表示"逐个走" |
 | `read_entries(h, buf, cap)` / `seek_entries(h, cookie)` | 即 `KernelListingSource`（`listing.h:24`），记录里是**宿主名字**和宿主给的 `d_type`、`d_ino`、cookie | |
 | `mkdir(dir, name, perm)` | | `EEXIST` |
 | `mknod(dir, name, type, perm)` | 只建宿主原生支持的 FIFO/socket | `EOPNOTSUPP`：宿主没有 |
@@ -94,32 +99,34 @@ typedef struct {
 | `unlink(dir, name, is_dir)` | 去掉名字；`caps.posix_unlink` 时打开的句柄继续有效、名字立刻消失 | `ENOTEMPTY`、`EISDIR`、`ENOTDIR`、`EBUSY` |
 | `rename(fdir, fname, tdir, tname, mode)` | `mode`：`NOREPLACE`、`REPLACE`、`EXCHANGE`。`REPLACE` 只保证宿主能保证的原子性（`caps.atomic_dir_replace`） | `EOPNOTSUPP`：没有 `EXCHANGE`；`EXDEV` |
 | `link(fdir, fname, tdir, tname)`、`link_handle(h, tdir, tname)` | 硬链接；后者给打开的文件（`linkat` 魔法链接，`O_TMPFILE`）加名字 | `EPERM`：目录；`ENOENT`：已无名字 |
-| `blob_get(dir, name 或 h, buf, cap)`、`blob_set(dir, name 或 h, bytes, len)` | 每个文件**一个**小的元数据块（`user.vmia.owner` xattr、`VMIA.OWNER` EA、IPC 下同 xattr）；`len` 0 删除；不存在返回长度 0 | `EOPNOTSUPP`：卷上没有 |
+| `blob_get(dir, name 或 h, buf, cap)`、`blob_set(dir, name 或 h, bytes, len)` | 每个文件**一个**小的元数据块（`user.vmia.owner` xattr、`VMIA.OWNER` EA、IPC 下同 xattr）；`len` 0 删除；不存在返回长度 0。宿主因为属主自己没有读（写）权限而拒绝（`EACCES`）、而文件属于 worker 的宿主用户时，原语临时补上属主的那一位再试，之后改回（今天 `host_file.c:531`–`571` 的做法，搬进 POSIX 原语）。句柄是 `PATH` 打开的（`O_PATH` 描述符上 `fgetxattr` 是 `EBADF`）时，Linux 用 `getxattrat(fd, "")`，没有这个调用的内核经 `/proc/self/fd/N` 的路径（今天 `owner_name` 的做法，`host_file.c:490`） | `EOPNOTSUPP`：卷上没有 |
 | `set_perm(dir, name 或 h, perm)` | POSIX `fchmodat`；Windows 只读属性 | |
 | `set_times(dir, name 或 h, times[2])` | `KERNEL_UTIME_OMIT` 不改；纳秒按宿主刻度截断 | |
 | `statfs(h)` | | |
-| `unnamed_create(dir, flags, perm, &h)`、`unnamed_staged(h)`、`unnamed_release(h)` | 即 `core/host_unnamed.h` 现有的三个函数，改为表里的成员 | `EOPNOTSUPP` |
-| `handle_path(h, buf, cap)` | 打开的句柄现在在挂载根下的宿主路径（`/proc/self/fd`、`F_GETPATH`、`GetFinalPathNameByHandleW`），`core` 逐段解码后给 `describe`/`describe_file` | `ENOENT`：已移出根 |
+| `unnamed_create(dir, flags, perm, &h)`、`unnamed_link(h, dir, name)`、`unnamed_staged(h)`、`unnamed_release(h)` | 即 `core/host_unnamed.h` 现有的四个函数（`host_unnamed_create`、`_link`、`_staged`、`_release`，`host_unnamed.h:34`–`46`），改为表里的成员；`unnamed_link` 也是 `link_handle` 的实现 | `EOPNOTSUPP` |
+| `lock(h, kind, type, start, end, wait)`、`lock_test(h, kind, type, start, end, &conflict)` | 宿主的劝告锁，作为实例锁表的后备（4.1）：`kind` 是 POSIX/OFD 记录锁或 flock。Linux：OFD 锁（`F_OFD_SETLK[W]`）和 `flock`；macOS：`fcntl` 记录锁（没有 OFD）和 `flock`；Windows：`file_locks.c` 的跨进程锁表。可以为空 | `EAGAIN`、`EINTR` |
+| `handle_path(h, buf, cap)` | 打开的句柄现在在挂载根下的宿主路径（`/proc/self/fd/N`，对 `O_PATH` 描述符也有效；`F_GETPATH`；`GetFinalPathNameByHandleW`），`core` 逐段解码后给 `describe`/`describe_file` | `ENOENT`：已移出根 |
 | 句柄上的 `read`、`write`、`pread`、`pwrite`、`fsync(data_only)`、`truncate`、`fstat`、`dup`、`close` | 与今天 `host_file` 的同名操作相同；等待的调用由原语自己放锁（`KernelBlockHooks`） | |
 
 句柄上的原语**永远在持有句柄的进程里执行**：macOS 上 launcher 把打开的描述符传给 worker（今天就是这样），读写不经过 IPC。
 
 ### 2.3 能力位
 
-`probe` 在挂载时回答一次，存在 `KernelHostFs.caps`；`core` 只看它，不看平台。
+`core` 只看能力位，不看平台。**能力按 `st_dev` 缓存，用到时才问**：一个挂载里可以有几个宿主文件系统（宿主的 `/` 下面挂着 tmpfs、vfat 的 U 盘、NFS），刻度和大小写敏感因此不能按挂载定。`hostfs` 每个挂载有一张按 dev 的小表；原语第一次报出某个 dev 时，用那个文件（或目录）的句柄调 `probe(h, &caps)` 填一行。名字规则用**所在目录**的 dev 的能力。不认识的文件系统取保守值：大小写不敏感、规范化不敏感（名字一律按最严的规则编码），时间刻度未知（-1，`core/mm/image.h` 按 `KERNEL_IMAGE_UNKNOWN_GRANULARITY_NS`，3 秒处理）。
 
 | 能力 | Linux（ext4/xfs/btrfs/tmpfs） | Windows NTFS | macOS APFS | 来源 |
 | --- | --- | --- | --- | --- |
 | `case_sensitive` | 1（vfat/exfat/ntfs3 为 0） | 0 | 0（区分大小写的卷为 1） | `statfs` 的 f_type；`FILE_CASE_SENSITIVE_SEARCH`；`pathconf(_PC_CASE_SENSITIVE)` |
 | `normalization_insensitive` | 0 | 0 | 1 | |
-| `forbidden` | 无 | `<>:"\|?*`、控制字符、结尾的点和空格、`CON` 等设备名 | 无 | 固定表 |
+| `forbidden` | 无 | `<>:"\|?*\`、控制字符、结尾的点和空格、`CON` 等设备名 | 无 | 固定表 |
+| `short_names` | 0 | 1：NTFS 的 8.3 短名，`PROGRA~1` 这样的名字会打开另一个文件 | 0 | 卷信息 |
 | `name_max` | 255 字节 | 255 个 UTF-16 单元 | 255 字节 | `pathconf`、卷信息 |
 | `has_blob` | 试写一次 `user.vmia.owner` | `FILE_SUPPORTS_EXTENDED_ATTRIBUTES` | 试写 | |
 | `native_symlink`、`native_fifo`、`native_socket` | 1、1、1 | 0、0、0（开发者模式下也不建原生链接，第 9 节第 4 条） | 1、1、0 | |
 | `atomic_exchange` | `renameat2` 可用 | 0 | 1 | |
 | `atomic_dir_replace` | 1 | 0 | 1 | |
 | `posix_unlink` | 1 | `FILE_SUPPORTS_POSIX_UNLINK_RENAME` | 1 | |
-| `time_granularity_ns` | 今天的表（`host_file.c:729`） | 今天的表 | 今天的表 | 原来每个文件问一次，改为每个挂载一次 |
+| `time_granularity_ns` | 今天的表（`host_file.c:729`） | 今天的表 | 今天的表 | 原来每个文件问一次，改为每个 dev 一次；不认识的为 -1 |
 | `has_btime` | 1（`statx`） | 1 | 1 | |
 | `pins_ancestors` | 0 | 1：目录下有打开的句柄时目录不能改名 | 0 | |
 | `remote` | 0 | 0 | 1（IPC 客户端） | 决定批处理（第 3 节） |
@@ -127,42 +134,57 @@ typedef struct {
 
 ### 2.4 `core` 怎样补上宿主没有的
 
-**名字：一条规则，由能力位决定。** `core/fs/namecodec.c` 扩成 `kernel_name_policy(caps)`：
+**名字：一条规则，由能力位决定。** `core/fs/namecodec.c` 扩成 `kernel_name_policy(caps)`，决定一个 guest 名字的**规范宿主名**：
 
 | 名字 | 什么时候编码 |
 | --- | --- |
-| 以 `.vx~`、`.vc~`、`.vu~` 开头 | 永远（转义，保证编码可逆、暂存名不可见） |
-| 含 `forbidden` 里的字符、结尾的点或空格、设备名 | 有 `forbidden` 时 |
-| 含大写 ASCII | `!case_sensitive` |
-| 含非 ASCII 字节 | `!case_sensitive || normalization_insensitive`（Unicode 的大小写和规范化折叠都会撞） |
+| 以 `.vx~`、`.vc~`、`.vu~`、`.vm~` 开头 | 永远（转义，保证编码可逆、暂存名和标记文件不会被冒充） |
+| 含 `~` 后面紧跟数字（8.3 短名的样子，如 `foo~1`） | 永远：在任何宿主上写下的名字拿到 Windows 上都不会去碰短名 |
+| 含 `forbidden` 里的字符（Windows 含 `\`）、结尾的点或空格、设备名 | 有 `forbidden` 时 |
+| 含大写 ASCII | 大小写不敏感时 |
+| 含非 ASCII 字节 | 大小写不敏感或规范化不敏感时（Unicode 的大小写和规范化折叠都会撞） |
 | 编码后超过 `name_max` | `ENAMETOOLONG` |
 
-编码格式不变（`.vx~` 十六进制、`.vc~` 14 位 CJK），所以 Windows 上已有的目录照旧可读。Linux 的规则只剩第一行：每个名字比较 4 个字节。
+编码格式不变（`.vx~` 十六进制、`.vc~` 14 位 CJK），Windows 上已有的目录照旧可读。Linux 的规则只剩前两行。
 
-**查名字**（把 `nt_host_name` 的规则搬进 `core`，并去掉多余的打开）：编码后的名字和原名相同 → 直接用。否则先 `stat(编码名)`；不存在再 `stat(原名)`，存在说明是宿主或别的程序建的（Windows 的 `Documents`），就用原名。这一步本身就是 lookup 的 stat，不再像 `nt_host_name` 那样先开一次再开一次。新建永远用编码名。列目录时每个宿主名字解码一次（`namecodec_decode`），解不出的（`.vu~`）不列。所以宿主建的文件按它自己的名字打开，guest 建的文件在任何宿主上都按 guest 的名字出现。
+**同一个名字在宿主上可能有三种写法**：规范宿主名；原样的名字（宿主或别的程序建的，如 Windows 的 `Documents`，或 Linux 上今天原样写下的）；旧的编码（今天 `needs_encoding`，`namecodec.c:38`–`44`，把 `[a-z0-9._-]` 以外的一切都编码：Windows 写下的目录拿到 Linux 上就是这种）。再加上标记文件（下面），一个名字最多四个候选。逐个 stat 会让未命中的 lookup（PATH 搜索、Python 的 import）变成三四次宿主调用，所以 `core` 给每个目录记一份**编码名索引**：
 
-**所有宿主都解码。** Linux 也把 `.vx~` 名字解码、把以这些前缀开头的 guest 名字转义。代价是列目录时每条记录比较前 4 个字节（只有以 `.` 开头的才需要），换来的是一个在 Windows 上写过的目录（`--rootfs-upper` 的上层、拷过来的项目）拿到 Linux 或 macOS 上名字不变（第 6 节）。
+- **索引是什么**：这个目录里所有 `.vx~`、`.vc~`、`.vm~` 宿主名解码后的 guest 名字（集合，带对应的宿主名和"是标记文件"），加一位"有没有"。没有这类名字的目录，索引就是一个空位。
+- **怎么得到**：从列目录得到（guest 的 getdents 顺带记下；`hostfs` 自己需要时列一遍，只看每条记录的前 4 个字节），和在这个目录里建编码名、标记文件时更新。按目录的 (dev, ino, ctime) 记：任何人在目录里建、删、改名都会改目录的 ctime，ctime 变了索引就作废，下次需要时重列。放在挂载的一张 LRU 表里（目录数和每个目录的名字数都有上限；超过名字上限的目录退回"逐个 stat 所有候选"）。
+- **lookup**：目录的索引已知时，直接按它选一个宿主名 stat：索引里有这个 guest 名字 → 它记下的宿主名；没有 → 原样的名字（索引说目录里没有编码名时，规范的编码写法不可能存在，不必试）。索引未知时，先 stat 规范宿主名，命中就完；未命中再列一遍目录建出索引，按上面再试至多一次。所以**索引建好之后，任何 lookup 都是一次宿主调用**，命中也好未命中也好；macOS、Windows 上宿主建的大写名字（`Documents`）在没有编码名的目录里也是一次（第 10 节第 14 条），不是"编码名一次、原样名再一次"。命中的规范名从不需要索引。代价是每个目录的每个版本至多列一次（7.2）。
+- **重名**：一个目录里同时有 `A` 和 `.vx~41`（都是 guest 的 `A`）时，**编码的那个赢**（它是 guest 有意写下的），原样的 `A` 从列表里藏起来：列目录时，原样名字的旧编码在索引里的，就不列。标记文件和同名的普通文件同理，标记文件赢。这条规则和宿主无关，所以同一个目录在各宿主上列出来一样。
+- **短名**：`short_names` 的卷上，样子像短名的名字（`~` 加数字）从不按原样 stat；只走索引里的编码名。宿主建的、真叫 `foo~1` 的长名在列表里看得见，打开时按原样名开、再用 `FileNameInformation` 核对打开的确实是这个长名（只有这种名字多一次调用）。
 
-**属主和模式：元数据块。** `core/fd/owner.h` 的记录升到第 2 版：在第 1 版的 16 字节后加 `type`（`S_IFLNK`/`S_IFIFO`/`S_IFSOCK`/`S_IFCHR`/`S_IFBLK`，0 表示普通）和 `rdev`，共 24 字节；仍读第 1 版。`hostfs` 的 stat：原语的 stat，经 owner 缓存（按 dev、ino、ctime，`owner.h:57`）得到记录，`kernel_owner_apply`。`has_blob == 0`（Windows 从 `FILE_EA_INFORMATION`/目录查询的 `EaSize` 免费得到）时连缓存都不查。没有块的卷：属主是标准用户，`chown` 到别人是 `EPERM`（今天的规则，`fs.h:94`）。
+**建、`O_EXCL`、改名的目标：先找已有的。** 和今天 `nt_host_name` 一样（`nt.c:229`）：先按上面的 lookup 找已有的项（规范名，再按索引是编码名或原样名），找到就用它的宿主名（`O_CREAT` 打开它、`O_EXCL` 报 `EEXIST`、改名替换它）；一个都没有时才用规范宿主名建。**剩下的竞争**：在"找"和"建"之间，宿主上的别的程序可能建了同一个名字的另一种写法，结果目录里两项都在；上面的重名规则让各宿主看到同一个（编码的那个），但这次 `O_EXCL` 可能成功、而 guest 之后打开的却是另一项。只发生在宿主进程和 guest 同时在一个目录里建同一个名字时，写进文档，不加锁（宿主进程不认我们的锁）。
 
-**符号链接、FIFO、socket、设备节点：标记文件。** 宿主没有原生支持（能力位为 0）时，`core` 建一个普通文件，块里记类型；链接的目标是文件内容（不放进块：块保持定长，owner 缓存的条目不变大；宿主工具看到的是一个可读的小文件）。Windows 上另设 `FILE_ATTRIBUTE_SYSTEM`，原语据此报 `maybe_marker`，getdents 对这样的项报 `DT_UNKNOWN`、其他照报宿主的类型。
+**所有宿主都解码。** Linux 也解码 `.vx~` 名字、转义以保留前缀开头的 guest 名字。代价是列目录时每条记录比较前 4 个字节（只有以 `.` 开头的才需要），换来的是一个在 Windows 上写过的目录（`--upper` 的上层、拷过来的项目）拿到 Linux 或 macOS 上名字不变（第 6 节）。
 
-- 读到类型：在 owner 缓存这一步，和读属主是同一次读块，不多花宿主调用。**每个宿主都认标记文件**（Linux 读块本来就做），只在缺原生支持时才建。
-- Windows 一律用标记文件，即使开发者模式允许原生链接：同一个目录在不同机器上不会有两种链接，代码只有一条路径（第 9 节第 4 条）。
+**属主和模式：元数据块。** `core/fd/owner.h` 的记录升到第 2 版：在第 1 版的 16 字节后加 `type`（`S_IFLNK`/`S_IFIFO`/`S_IFSOCK`，0 表示普通），共 20 字节；仍读第 1 版。`hostfs` 的 stat：原语的 stat，经 owner 缓存（按 dev、ino、ctime，`owner.h:57`）得到记录，`kernel_owner_apply`。`has_blob == 0`（Windows 从 `FILE_EA_INFORMATION`/目录查询的 `EaSize` 免费得到）时连缓存都不查。没有块的卷：属主是标准用户，`chown` 到别人是 `EPERM`（今天的规则，`fs.h:94`）。
+
+**符号链接、FIFO、socket：标记文件。** 宿主没有原生支持（能力位为 0）时，`core` 建一个普通文件，宿主名是 `.vm~` 加 guest 名字的编码（与 `.vx~` 同一种编码），块里记类型；链接的目标是文件内容（不放进块：块保持定长，owner 缓存的条目不变大；宿主工具看到的是一个可读的小文件）。名字带前缀，所以列目录不读块就知道哪些是标记文件。
+
+- **类型永远是 `hostfs` 报的类型**：lookup、stat、getdents、dcache 的复核都用它。getdents 对标记文件报真类型（`DT_LNK`、`DT_FIFO`、`DT_SOCK`），类型从块里读，只有标记文件要读，也只读一次（owner 缓存按 ctime 记着）。dcache 的 REVALIDATE 复核比较的是 `hostfs` 报的类型，不是宿主的原始类型（今天 `host/posix/dir_fs.c:676` 比较 `st_mode` 的类型位：标记文件在宿主上是普通文件，照那样比会把每个链接都当成没变或都当成变了）；块的类型经 owner 缓存按 ctime 取，没变时不多花调用。
+- **每个宿主都认标记文件**，只在缺原生支持时才建。Windows 一律用标记文件，即使开发者模式允许原生链接：同一个目录在不同机器上不会有两种链接，代码只有一条路径（第 9 节第 4 条）。
 - 有原生链接的宿主（Linux、macOS）照用原生的，不改成标记文件。这是统一和性能的取舍，取了性能：标记文件的 `readlink` 要开文件读内容（原生的是一次 `readlinkat`），宿主工具和现成的 rootfs 里的链接也都是原生的。统一体现在"缺什么就用同一份标记文件代码补"，不体现在"所有宿主都只用标记文件"。
 - FIFO：打开时用实例 FIFO（`kernel_shared_fifo_open`，按标记文件的 dev、ino；实例对象表加一种键 `KERNEL_OBJECT_HOST_FIFO`），和 tmpfs 的 FIFO 是同一份代码。
 - socket：`core/net/unix_socket.c` 经 `mknod` 建节点、按 inode 登记，标记文件即可，不用改它。
-- 设备节点：只给 overlay 的 whiteout（0:0 字符设备）用，打开一律 `ENXIO`，与今天 `mknod` 的 `EPERM` 相比只放宽 whiteout。
+- **没有设备的标记文件。** 字符设备、块设备的 `mknod` 在没有原生支持的宿主上照旧 `EPERM`。overlay 的 whiteout 不需要它：`core/fs/overlayfs.c` 建的 whiteout 是 `.wh.NAME` 文件（`overlayfs.c:47`、`140` 的 `make_whiteout`），只在读别人做的 lower 层时才认 0:0 字符设备。
 
 **rename 和 unlink。** `EXCHANGE`：宿主没有就 `EINVAL`，这是 Linux 对不支持它的文件系统的回答；不模拟，因为三次改名给不出 Linux 承诺的原子性。目录替换目录：宿主不原子时 `core` 先把目标改成暂存名（`.vu~` 空间，guest 看不见），再改名，再删暂存；失败时把暂存名改回去。中间仍有一个目标名不存在的窗口，写进文档，不假装原子。`!posix_unlink`（Wine、旧 Windows）：`core` 先把文件改成暂存名再删，于是名字立刻消失、句柄照常可用；替换打开着的文件同理。
 
-**`O_TMPFILE`。** 宿主原语就是 `core/host_unnamed.h` 现有的三个函数（Linux 原生、Windows 暂存加关闭即删、macOS 临时项目目录）；调用它们的逻辑（`fs_tmpfile`、`fs_link_file`，今天在 `dir_fs.c:380`、`400` 和 Windows 的 `152`、`167` 各一份，macOS 没有）只在 `hostfs` 里写一次。macOS 由 launcher 创建并把描述符传回。
+**`O_TMPFILE`。** 宿主原语就是 `core/host_unnamed.h` 现有的四个函数（Linux 原生、Windows 暂存加关闭即删、macOS 临时项目目录）；调用它们的逻辑（`fs_tmpfile`、`fs_link_file`，今天在 `dir_fs.c:380`、`400` 和 Windows 的 `152`、`167` 各一份，macOS 没有）只在 `hostfs` 里写一次。macOS 由 launcher 创建并把描述符传回。
 
 **宿主建的 Windows 链接和 junction：只读。** 今天它们不被跟随，按普通文件或目录报告。之后原语读 reparse 数据（`FSCTL_GET_REPARSE_POINT`，只认 `IO_REPARSE_TAG_SYMLINK` 和 `IO_REPARSE_TAG_MOUNT_POINT`），lookup 报 `S_IFLNK`，`readlink` 给目标：相对目标把 `\` 换成 `/`；绝对目标在本挂载的宿主根之下时换成 guest 路径，不在时原样给出（guest 跟随它会在 guest 的名字空间里找不到，`ENOENT`）。跟随由 `core` 在 guest 的名字空间里做，所以出不了挂载；原语仍用 `FILE_OPEN_REPARSE_POINT` 打开，从不让宿主跟随。只读的意思是 guest 不能建也不能改这种链接（guest 的 `symlink` 永远建标记文件）；`unlink` 删掉的是链接本身，与 Linux 相同。
+
+**崩溃后留下的 `.vu~` 暂存名。** 暂存名（无名文件、非原子的目录替换、没有 POSIX unlink 时的删除）在进程或机器崩溃后可能留下。guest 永远看不见它们（解码失败），但它们占着名字、让目录删不掉。
+
+- **清扫**：一个目录第一次被列（建编码名索引的那次，或 guest 的 getdents），以及挂载时的根目录，对其中的 `.vu~` 名字逐个试"独占打开再删"：Windows 上活着的暂存文件开着、带关闭即删，独占打开失败，就留着；没人开着的就删。POSIX 宿主上暂存名只在 macOS 的临时项目目录里（宿主自己清），挂载里不会有，清扫不做事。
+- **rmdir**：目录里只剩 `.vu~` 名字时，`core` 先清扫；还有活着的（别的进程开着的暂存文件）就把它们改名到挂载根下的 `.vu~staging/` 再删目录，与 Linux 上"打开着的已删除文件不妨碍 rmdir"一致。只剩 guest 看不见的名字时不报 `ENOTEMPTY`。
 
 **留给宿主语义的（故意不模拟）**：
 
 - 大小写不敏感的卷上，不需要编码的全小写名字原样传给宿主，所以 guest 查 `foo` 会打开宿主建的 `FOO`。精确比对要每次查名字多一次宿主调用，不值得。
+- 宿主目录里原生的设备节点、FIFO、socket 打开的是宿主的那个对象（经宿主的特殊文件路径，2.1）。
 - 时间戳精度、`statfs` 的数值、配额、宿主 ACL（`EACCES` 照传）。
 - 目录项的 `d_ino` 用宿主的；`st_dev` 是宿主卷的。
 
@@ -172,8 +194,50 @@ typedef struct {
 | --- | --- | --- |
 | Linux | `fstatat` 加（目录）`openat`，owner 缓存未命中时 `getxattrat` | 相同 |
 | Windows，不编码的名字 | 开一次取 stat 和 EA，关；目录再开一次 | 一次 `NtCreateFile`（属性、EA、遍历权限），得到 stat；是目录就留着当节点，不是就关 |
-| Windows，要编码的名字 | `nt_host_name` 多开 1–2 次 | 先 stat 编码名，不存在再 stat 原名：多出的调用只在宿主建的名字上 |
-| macOS | 每个前缀一个 IPC，没有缓存 | 未命中一个 IPC 走完剩下的全部分量（第 3 节）；命中时 TRUST 0 次，REVALIDATE 每条路径一次 |
+| Windows，要编码的名字 | `nt_host_name` 多开 1–2 次 | 先 stat 编码名；不存在时按目录的编码名索引最多再一次（宿主建的名字） |
+| 未命中（PATH 搜索、import） | Linux 1 次 | 1 次；目录的每个版本第一次未命中时列一遍目录（编码名索引） |
+| macOS | 每个前缀一个 IPC，没有缓存 | 每条路径一个 IPC（2.6） |
+
+### 2.6 深路径：整条路径的快路
+
+逐个分量解析（今天三处都是）让一条 10 层的路径花 10 次以上的宿主调用，macOS 上还是 10 个请求。改为：**一个挂载里剩下的几个分量，先一次交给宿主走完**，宿主保证不跟随任何链接；走不通就退回 `core` 逐个分量。链接永远由 `core` 按 guest 的语义跟随，从不交给宿主。
+
+**每个宿主的一次调用（`open_path` 原语，2.2；`stat_path` 同理）：**
+
+| 宿主 | 一次走完的调用 | 遇到链接 | 不支持时 |
+| --- | --- | --- | --- |
+| Linux | `openat2(dir, "a/b/…/f", how)`，`RESOLVE_BENEATH \| RESOLVE_NO_SYMLINKS \| RESOLVE_NO_MAGICLINKS`；stat 用 `O_PATH` 打开再 `fstat` | `ELOOP` | 5.6 之前的内核 `ENOSYS`，记下，以后逐个分量 |
+| macOS（launcher 里） | `openat(dir, "a/b/…/f", flags \| O_NOFOLLOW_ANY)`（macOS 11 起）；stat 用 `fstatat(…, AT_SYMLINK_NOFOLLOW_ANY)` | `ELOOP` | 编译期没有这个标志：逐个分量（`lookup_many`，仍是一个请求） |
+| Windows | `NtCreateFile` 以目录句柄为根、名字是 `a\b\…\f`：NT 的对象管理器一次走完。NTFS 会跟随**中间**的 reparse point，所以打开后用 `GetFinalPathNameByHandleW` 核对最终路径就是挂载根加这几个分量；不是就关掉、退回。会改动文件的打开（`O_CREAT`、`O_TRUNC`、写）只一次打开**父目录**、核对，再相对它开最后一个分量，这样不会经 junction 改到挂载以外的文件 | 核对不符，退回 | 无 |
+
+**什么时候用快路**（`core/fd/files.c` 的解析器决定）：
+
+- 剩下的分量都在同一个挂载里（解析器本来就在挂载点切开路径），至少两个分量，而且 dcache 对下一个分量没有可用的条目。
+- 调用者跳过搜索权限检查（guest 的 root，`CAP_DAC_READ_SEARCH`，默认的身份）。快路不经过中间目录，`core` 拿不到它们的属主和模式，没法替非 root 用户检查 `x` 位；非 root 用户逐个分量，和今天一样。宿主自己的权限照样由宿主检查。
+- 路径由各分量的**规范宿主名**拼成（2.4）。快路失败（`ENOENT`、`ENOTDIR`、`ELOOP`、核对不符）时：先对父目录前缀再走一次快路，成功就只剩最后一个分量按 2.4 的规则查（宿主建的名字、编码名索引都在这里处理）；父目录前缀也失败，就从头逐个分量。中间是标记文件（`ENOTDIR`）、链接（`ELOOP`）或宿主建的名字（`ENOENT`）时就这样落回 `core`。
+
+**dcache 怎样用快路的结果。** 快路只知道终点，不知道中间各层是谁，所以：
+
+- 中间各层**不**进按名字的 dcache（它们的身份要一层一层 stat 才有，那正是要省掉的）。
+- 解析器拿到的是终点所在目录（父目录）的句柄，`fstat` 一次得到它的身份 `KernelNodeId`，于是最后一个分量照常按（父目录身份，名字）查 dcache、记 dcache；终点是目录时（`chdir`、`openat` 的目录描述符）它的句柄就是走下去的节点。
+- TRUST、IMMUTABLE 的挂载上另记一条**前缀捷径**：键是（起点目录身份，前缀的宿主路径的哈希），值是父目录的节点和身份。只有改变目录结构的事件才作废它：目录或链接的删除、改名、替换，目录的 chmod（日志的事件加一个"结构"标志，按挂载记一个结构代数）；建文件、写文件不动它，所以编译这样的写很多的负载里捷径一直有效。没有日志时捷径不记。
+- REVALIDATE 的挂载上不记捷径，每次都走快路：**快路本身就是复核**，一次调用确认整条前缀仍然通到一个目录，比逐层 `fstatat` 便宜。代价是中间目录被外面 chmod 之后，非 root 用户才需要的模式位看不见；非 root 用户本来就逐个分量（下面的 `revalidate_many`）。
+
+**`revalidate_many`**（REVALIDATE 挂载上、非 root 调用者逐个分量时）：没有比逐层 `fstatat` 更便宜的宿主调用（Linux、macOS 都没有批量 stat，Windows 没有）。所以本地宿主不实现它，逐层 `fstatat`；macOS 上它把一条路径上连续的复核放进一个请求，在 launcher 里逐层 `fstatat`（本地系统调用，每次约 1 µs，比一次 IPC 便宜一两个数量级）。
+
+**10 层路径的代价**（`/m/a/…/i/f`：9 层目录加最后一个分量，都在一个宿主目录挂载里，调用者是 root；括号里是今天）：
+
+| | 已缓存，TRUST | 已缓存，REVALIDATE | 未缓存 |
+| --- | --- | --- | --- |
+| Linux，`open` | 1 次系统调用（1） | 1：`openat2` 整条（10：9 次 `fstatat` 复核加 1） | 1：`openat2` 整条（约 19：每层 `fstatat` 加 `openat`，再加 1） |
+| Linux，`stat` | 1（1） | 3：`openat2` 父目录、`fstatat`、`close`（10） | 3，之后 TRUST 上有捷径（约 19） |
+| macOS，`open` | 1 个请求，launcher 1–2 次系统调用（今天没有缓存：10 个请求，launcher 约 55 次） | 1 个请求，launcher 2 次（`openat` 加核对类型的 `fstat`） | 同左 |
+| macOS，`stat` | 1 个请求，1 次 | 1 个请求，1 次（`fstatat` 整条） | 同左 |
+| Windows，`open`（只读） | 1 次 `NtCreateFile`（今天 dcache 关着：约 20–40 次） | 2：整条打开加核对 | 2 |
+| Windows，`open`（建、截短、写） | 1 | 3：父目录、核对、最后一个分量 | 3 |
+| 非 root 调用者 | 同上一行的 TRUST 列 | Linux 10 次；macOS 1 个请求加 launcher 10 次 `fstatat` | 逐个分量：Linux 约 19 次；macOS 1 个请求（`lookup_many`） |
+
+（TRUST 的已缓存列：中间各层在 dcache 里，0 次；最后一个分量永远问文件系统，18-path-resolution.md 第 1 节。）
 
 ## 3. macOS：IPC 只是另一组原语
 
@@ -185,36 +249,46 @@ typedef struct {
 
 - 安全性不靠检查路径：名字只有一个分量、永远 `O_NOFOLLOW`/`AT_SYMLINK_NOFOLLOW`，`..` 由 `core` 的解析栈处理，从不发给 launcher；编号只能是 launcher 自己发出去的。被宿主移出挂载的目录仍可往下走，与 Linux 上持有一个描述符的情况相同。
 - 表的大小由 dcache 的节点上限（256）和打开的目录决定；`node_release` 一个请求放掉一个编号，可以攒到下一个请求里捎带。
+- **编号按进程计数，fork 要告诉 launcher。** worker 用 `fork()` 建子进程（`darwin_guest.c:1212`），子进程继承父进程手里的编号和同一条通道。所以每个请求带发送者的 pid，launcher 给每个编号记各个 pid 的引用数；子进程在跑 guest 代码之前发一个 `FORK(父 pid)` 请求，launcher 把父进程的引用复制一份给它；一个进程的 `node_release` 只放自己的引用；launcher 得知进程结束（它管着实例的进程，`instance_jobs.c`）时放掉这个 pid 的全部引用。pid 只是记账用的：一个撒谎的 worker 只能放掉同一个实例里的编号，碰不到挂载以外的东西。
+- **剩下的 socket 请求也改用编号**：`local_socket_path`（`darwin_guest.c:664`–`668`）今天把解析出的 `resolved.node.handle` 当描述符发给 launcher，改成发编号。
 
-**批处理：一次请求走完剩下的分量。** `KernelFsOps` 加一个可选成员 `lookup_many(fs, dir, names[], n, out[])`：从 `dir` 依次查最多 `n` 个分量，返回每个的 stat 和（目录的）节点，在第一个不存在、不是目录、或是链接的分量处停。`kernel_path_resolve` 在 dcache 连续未命中时，把剩下的分量一次交给它。`hostfs` 在 `caps.remote` 时用一个请求实现它，在本地宿主上就是循环调用 lookup（不实现也行）。同样，`revalidate_many` 把一条路径上连续的 REVALIDATE 命中一次复核。所以：
-
-| 操作（`/a/b/c/d` 的 stat） | 今天 | 之后，冷 | 之后，热（TRUST） | 之后，热（REVALIDATE） |
-| --- | --- | --- | --- | --- |
-| IPC 次数 | 4（每个前缀一个 `ROOTFS_STAT`） | 1（`lookup_many`）+ 1（最后一个分量永远问文件系统） | 1 | 2 |
+**整条路径和批处理。** 深路径在 macOS 上的代价是这里最要紧的事，见 2.6：常见情况一个请求、launcher 里一次系统调用。退回逐个分量时（路径上有链接、标记文件、宿主建的名字，或调用者不能跳过搜索权限检查），`KernelFsOps.lookup_many(fs, dir, names[], n, out[])` 也只花一个请求：launcher 从 `dir` 依次查最多 `n` 个分量，返回每个的 stat 和（目录的）编号，在第一个不存在、不是目录、或是链接的分量处停；`core` 跟随链接之后再接着要。本地宿主上 `lookup_many` 就是循环调用 lookup（可以不实现）。
 
 **缓存策略和 Linux 一样由 `core` 定**（第 5 节）：受限的根是 TRUST，其他 `--mount`（原来的 `--home`）是 REVALIDATE。
+
+**哪些原语在哪里跑。** 沙箱不让 worker 列目录（`rootfs.c:104`），也不让它按路径或在描述符上改元数据（今天才有 `ROOTFS_CHMOD_FD`）：
+
+| 在 launcher 里（一个请求） | 在 worker 里（它持有的描述符上） |
+| --- | --- |
+| `probe`、`stat`、`stat_btime`、`open`、`open_path`、`mkdir`、`mknod`、`symlink`、`readlink`、`unlink`、`rename`、`link`、`handle_path` | `read`、`write`、`pread`、`pwrite`、`fsync`、`truncate`、`fstat`、`fstatfs`、`dup`、`close` |
+| `read_entries`、`seek_entries`：列表的状态（今天 `host_file.c:224`–`286` 的 `readdir` 加每 128 项一个 `telldir` 检查点）跟着目录的编号留在 launcher | `blob_get` 在描述符上（`fgetxattr`） |
+| `blob_get`/`blob_set`/`set_perm`/`set_times`：按名字的；在描述符上的写也在这里，worker 把描述符随请求发过去（今天 `ROOTFS_CHMOD_FD` 的做法） | `lock`、`lock_test`（`flock`、`fcntl` 记录锁）：锁属于持有描述符的进程，必须在 worker 里 |
+| `unnamed_create`、`unnamed_link`（`link_handle`）、`unnamed_release`：暂存文件在 launcher 建，它记着暂存路径，链接按路径做（macOS 没有按描述符建链接的调用） | |
+
+launcher 的 `open` 照旧拒绝设备和 socket（`rootfs.c:97`–`98`，只交出普通文件、目录、FIFO）：这是沙箱的性质，不是 `hostfs` 的策略，`hostfs` 在 macOS 上因此只会遇到 FIFO 这一种特殊文件。
 
 **列目录。** `read_entries` 每次一个请求，launcher 回一批（64 KiB，比本地的 8 KiB 大，摊薄往返）；`seek_entries(0)` 重新读，`rewinddir` 看到最新的内容。临时文件不要了。
 
 **并发。** 今天 `proxy_fs_ops` 没有 `concurrent`，每个文件系统调用都独占进程的表。客户端给每个线程一个请求槽（或带请求号的单通道），`hostfs` 就能是 `concurrent`。
 
-**其余原语照搬。** `blob_get`/`blob_set` 让 macOS 有了 `chown`；`unnamed_create` 让它有了 `O_TMPFILE`；句柄上的锁走实例锁表（第 4 节）。
+**其余原语照搬。** `blob_get`/`blob_set` 让 macOS 有了 `chown`；`unnamed_create` 让它有了 `O_TMPFILE`；锁走实例锁表加 worker 里的宿主后备锁（4.1）。
 
 ## 4. 锁、映射、`O_TMPFILE` 都是 `core` 的策略
 
-### 4.1 文件锁：实例锁表是所有平台的默认，Linux 的宿主锁是选项 `locks=host`
+### 4.1 文件锁：实例锁表是权威，宿主的劝告锁是后备
 
-`kernel_hostfs_file_ops` 有 `lock_description`（今天 Windows 的做法，`host/win32/host_file.c:601`），没有 `flock`/`lock`：`sys_file.c:1323` 的 `lock_in_instance` 先接手，所有宿主上锁都在实例锁表里，Linux 的语义（POSIX 锁属进程、OFD 和 flock 属描述，`file_lock.h:7`）一份代码。
+**权威**：所有平台上都是实例锁表。`kernel_hostfs_file_ops` 有 `lock_description`（今天 Windows 的做法，`host/win32/host_file.c:601`）：`sys_file.c:1323` 的 `lock_in_instance` 先接手，Linux 的语义（POSIX 锁属进程、OFD 和 flock 属描述，`file_lock.h:7`）一份代码。它对 `CLONE_FILES`、vfork、fork 都对（`guest_fd_lock_owner`），宿主的 POSIX 锁属于宿主进程，在这些地方本来就不对。今天 macOS 的锁只在本进程有效（真实的缺陷），之后和另外两处一样。
 
-Linux 也不例外，理由：
+**后备**：宿主有劝告锁时（原语表的 `lock`、`lock_test`），实例表批准之后 `core` 再在宿主上拿同一把锁，让**另一个实例和宿主上的进程**也被排斥：
 
-- **一致**：今天 macOS 的锁只在本进程有效（真实的缺陷），Windows 用实例表，Linux 用宿主内核；默认统一之后三处同一个行为，`tests/linux` 的锁测试就是三处的测试。
-- **性能**：实例表是共享内存里一个锁字加一次表扫描，没有系统调用；宿主锁每次一个 `fcntl`。等待都走 `KernelWakePoint`。
-- **语义**：宿主的 POSIX 锁属于宿主进程，guest 的 `CLONE_FILES`、vfork 子进程与宿主进程不一一对应（`guest_fd_lock_owner`），宿主锁在这些地方本来就不准。
+- 每个锁的属主（POSIX 锁的进程、OFD 和 flock 的描述）对每个文件有一个**后备句柄**：描述的句柄本身，POSIX 属主则是它第一次加锁用的句柄的一份复制，属主在这个文件上的锁全没了才关。实例表改了属主的锁（加、减、拆分、合并、转换）之后，`core` 算出这个属主在宿主上要多拿和要放的区间，在后备句柄上照做。实例里两个属主的锁已经由实例表排好，所以宿主只会因为实例之外的人拒绝。
+- 宿主的锁：Linux 用 OFD 锁（`F_OFD_SETLK`，属于后备句柄的打开文件描述，不属于 worker 进程，所以与 guest 进程怎样对应宿主进程无关）和 `flock`；macOS 用 `fcntl` 记录锁（没有 OFD；属于 worker 进程，在 worker 里调用）和 `flock`；Windows 用 `file_locks.c` 的跨进程锁表。Windows 不用 `LockFileEx`：它是强制锁，会让同一实例里别的句柄的读写失败（`file_locks.h` 开头写了这个理由），与 Linux 的劝告锁不符。
+- 顺序：先实例表（要等就在那里等），再宿主（`TRY` 遇到外人就撤销实例表里刚批准的、报 `EAGAIN`；`WAIT` 就在宿主上等，放开进程的锁，信号来了 `EINTR` 并撤销）。`F_GETLK`：实例表里有冲突就报它，没有再问宿主（`lock_test`），外人的锁报 pid -1。
+- 代价：Linux 每次加锁一次系统调用，和今天一样；实例表在共享内存里，没有系统调用。Windows x64 今天只用实例表，之后多一次 `file_locks.c` 的操作（命名 mutex 加共享内存，约 1–2 µs），取舍见 7.2。
 
-挂载选项 `locks=host`（`--root DIR:locks=host`、`--mount /GUEST=DIR:locks=host`，5.2）让这个挂载的文件改用宿主内核锁，给要和宿主进程互相看见锁的场合（宿主和 guest 同时开一个 SQLite 库）。只有 Linux 宿主的锁就是 Linux 语义，所以只在 Linux 接受；别的平台给这个选项报错，而不是悄悄忽略。
+`locks=host` 这个选项不要了：后备锁默认就让宿主进程看见 guest 的锁。
 
-**没有实例的 worker 保持今天的锁机制，直到它们有实例。** 这指 Windows ARM64 worker（`worker/win32_aarch64.c:330`：它是实例里唯一的进程）和不带 `--instance` 的 macOS worker。单进程的 worker 只需要进程内的锁表（`kernel_file_lock`，`file_lock.h:142`）：锁的持有者和等待者都在这一个进程里，没有别的 guest 进程需要看见它。Windows ARM64 今天另用每个文件一个命名 section（`file_locks.c`），让同一台机器上的几个 worker 互相看见锁；它原样保留，不扩展，也不搬进 `core`，在 ARM64 worker 有了实例时和它一起删掉。所以 `kernel_hostfs_file_ops` 的规则是：有实例用实例表；没有实例时，宿主给了 `flock`/`lock` 就用宿主的（只有 Windows ARM64 的 `file_locks.c`），否则用进程内的表。
+**没有实例的 worker**（Windows ARM64，`worker/win32_aarch64.c:330`；不带 `--instance` 的 macOS）：权威是进程内的锁表（`kernel_file_lock`，`file_lock.h:142`），单进程的 worker 只需要它；后备照样是原语表的 `lock`。Windows ARM64 的原语就是今天的 `file_locks.c`，所以它跨进程的锁原样保留。
 
 ### 4.2 映射：`core` 选映射源，宿主只映射
 
@@ -250,7 +324,7 @@ typedef struct {
     KernelHostDirSource upper_dir;
     int root_read_only;
     int root_cache;                          // -1：按规则（下表）；否则 KernelFsCachePolicy
-    struct { char path[64]; KernelHostDirSource dir; unsigned flags; int cache; int host_locks; } mounts[8];
+    struct { char path[64]; KernelHostDirSource dir; unsigned flags; int cache; } mounts[8];
     struct { char path[64]; KernelFileMount file; } files[2];  // Windows 交给 worker 的解释器、替换程序
     enum { TMP_AUTO, TMP_ROOT, TMP_TMPFS, TMP_HOSTDIR } tmp;
     KernelHostDirSource tmp_dir;             // TMP_HOSTDIR
@@ -268,7 +342,9 @@ typedef struct {
 | `/tmp` | 根可写且是宿主目录：根的 `/tmp`；否则 tmpfs（实例共享） |
 | `/etc` | 永远 `KERNEL_BUILTIN_IDENTITY`；根缺 `/etc/hosts` 时用生成的（`DEFAULT_HOSTS`）；根的 etc 回退 |
 | `/run/udev` | 有实例且根里有这个目录时挂实例的 tmpfs（今天只在 macOS，`darwin_guest.c:810`） |
-| `/dev` | devfs（`null`、`zero`、`full`、`urandom`、`random`、`tty`、`std*`、`fd/`、`net/tun`、`fuse`、串口、摄像头），加上 `ptmx` 和 `pts/`（新，见下）；devfs 没有的名字回退到根目录的 `dev/`（今天 macOS 的做法）。宿主 `/dev` 不再是默认，Linux 上用 `--host-dev` 打开（5.2） |
+| `/dev` | devfs（`null`、`zero`、`full`、`urandom`、`random`、`tty`、`std*`、`fd/`、`net/tun`、`fuse`、串口、摄像头），加上 `ptmx` 和 `pts/`（新，见下）；devfs 没有的名字回退到根目录的 `dev/`（今天 macOS 的做法），那里的设备节点经宿主的特殊文件路径打开（2.1）。宿主 `/dev` 不再是默认，Linux 上用 `--host-dev` 打开（5.2） |
+
+**第 9 节第 5 条的实际效果。** 不加 `--root` 时根就是宿主的 `/`，"根目录的 `dev/`"就是宿主的 `/dev`：Linux 默认配置下 devfs 没有的名字照旧落到宿主的设备上，行为不变。变的只是 `--root DIR`（受限的根，如解开的 rootfs）：devfs 没有的名字今天落到宿主 `/dev`，之后落到 `DIR/dev`。`tests/linux/run.sh:554` 的 `shadow-confined-root` 就是这种配置，所以伪终端必须由 devfs 自己提供：
 
 **`/dev/ptmx` 和 `/dev/pts/`。** 今天 Linux 的伪终端来自宿主 `/dev` 的回退（`posix_openpt` 开的是宿主的 `/dev/ptmx`），macOS 的来自 `darwin_devices_ops`，Windows 没有。去掉宿主 `/dev` 的默认回退之前，devfs 加上这两个名字，后面是一个宿主钩子（`KernelDevFs.open_ptmx`、`open_pts`，和今天的 `open_terminal` 同一种）：Linux 开宿主的 `/dev/ptmx`、`/dev/pts/N`（`host_file`），macOS 把 `darwin_devices_ops` 的终端部分搬过来，Windows 不给钩子（`ENOENT`，与今天相同）。
 
@@ -281,15 +357,15 @@ typedef struct {
 选项只有一套语法，由 `core` 解析（`kernel_mount_plan_option`），每个入口（Linux worker、Windows launcher、macOS launcher、`cli/`）把收到的选项原样交给它。Linux worker 今天只从环境变量读挂载设置，改为和另外两个一样从命令行读（`elfrun-linux [选项] 程序 参数...`，第一个不以 `--` 开头的参数是程序）；挂载相关的环境变量全部去掉，不再有两种机制。
 
 ```
---root DIR[:ro][:immutable][:cache=trust|revalidate|none][:locks=host]   宿主目录作根
+--root DIR[:ro][:immutable][:cache=trust|revalidate|none]               宿主目录作根
 --rootfs PACK                                                            打包的 rootfs（imagefs）作根
 --upper DIR | --upper tmpfs                                              根之上的 overlay 上层
---mount /GUEST=DIR[:ro][:immutable][:cache=...][:locks=host]             再挂一个宿主目录（可重复）
+--mount /GUEST=DIR[:ro][:immutable][:cache=...]                          再挂一个宿主目录（可重复）
 --host-dev                                                               /dev 回退到宿主的 /dev（只在 Linux）
 --remap /GUEST                                                           恢复快照时用这里的挂载代替快照的（可重复）
 ```
 
-不加 `--root` 和 `--rootfs` 时，根是宿主的 `/`（Linux、macOS 今天的默认）或空的 tmpfs（Windows 今天的默认：Windows 没有能当根的宿主 `/`）。这是平台能力，不是选项差别。`:locks=host` 和 `--host-dev` 在 Linux 以外报错。
+不加 `--root` 和 `--rootfs` 时，根是宿主的 `/`（Linux、macOS 今天的默认）或空的 tmpfs（Windows 今天的默认：Windows 没有能当根的宿主 `/`）。这是平台能力，不是选项差别。`--host-dev` 在 Linux 以外报错。
 
 迁移表（旧选项 → 新选项）：
 
@@ -300,7 +376,10 @@ typedef struct {
 | Linux | `ELFRUN_ROOT_CACHE=trust\|revalidate\|none\|immutable` | `--root DIR:cache=...`、`--root DIR:immutable` | 上层仍是 TRUST |
 | Linux | `ELFRUN_SNAPSHOT_REMAP=/a,/b` | `--remap /a --remap /b` | |
 | Linux | 默认回退到宿主 `/dev` | `--host-dev` | 默认改变 |
-| Linux | 宿主目录上默认用宿主内核锁 | `:locks=host` | 默认改变 |
+| Linux | 宿主目录上只用宿主内核锁 | 不需要选项：实例锁表加宿主后备锁（4.1） | 语义改变，宿主进程仍看得见 guest 的锁 |
+| macOS x86-64 | `ELFRUN_ROOT=DIR`（`worker/darwin_x86_64.c:823`） | `--root DIR` | |
+| macOS x86-64 | `--rootfs ROOT`、`--rootfs-rw ROOT`（`darwin_x86_64.c:838`） | `--root ROOT:ro`、`--root ROOT` | |
+| macOS x86-64 | `--bind-ro HOST GUEST`、`--bind-rw HOST GUEST`（`darwin_x86_64.c:830`；`cli/instances.c:405` 传） | `--mount GUEST=HOST:ro`、`--mount GUEST=HOST` | |
 | Windows | `--mount /=DIR` | `--root DIR` | `/` 不再经 `--mount` |
 | Windows | `--rootfs-writable` | `--upper tmpfs` | |
 | Windows | `--rootfs-upper DIR` | `--upper DIR` | |
@@ -312,7 +391,23 @@ typedef struct {
 | macOS | `ELFRUN_ROOT_CACHE=immutable` | `--root DIR:immutable` | |
 | Linux、macOS | — | `--rootfs PACK` | 新增：imagefs 本来就在 `core` |
 
-入口遇到去掉的环境变量时报错并指向新选项，不悄悄忽略。调用这些选项的地方随第 5 步一起改：`cli/instances.c`（`--rootfs`、`ELFRUN_WRITABLE_ROOT`，`instances.c:233`、`242`）、`tests/linux/run.sh`（`ELFRUN_ROOT`、`ELFRUN_ROOT_CACHE`，`run.sh:554` 起）、`tests/perf/runners.py`、`tests/apps/apps.py`、`tests/migrate/run.sh`、`tests/elf-runtime/`、`tests/gui/e2e/macos_app.py`。
+入口遇到去掉的环境变量时报错并指向新选项，不悄悄忽略。
+
+调用方（`grep -rE 'ELFRUN_ROOT(_UPPER|_CACHE)?|ELFRUN_WRITABLE_ROOT|ELFRUN_SNAPSHOT_REMAP|--rootfs-(writable|upper|rw)|--bind-r[ow]|--home|--rootfs|--mount'`，不含 `legacy/`、`archive/`、`tests/external/`；只用 Windows 的 `--rootfs PACK`、`--mount /GUEST=...` 的不用改，也逐个看过），随第 6 步一起改：
+
+| 位置 | 用的旧东西 | 改成 |
+| --- | --- | --- |
+| `runtime/cli/instances.c:233`、`242`、`244`、`405`、`409` | `ELFRUN_WRITABLE_ROOT`、`--rootfs`（macOS 的目录）、`--home`、`--bind-ro`/`--bind-rw`、`--rootfs-rw` | `--root`、`--mount /root=`、`--mount` |
+| `runtime/host/darwin/launcher.c`（`--rootfs`、`--home` 的解析，216–246）、`host/darwin/rootfs.c:19`、`rootfs.h` | 同上，`ELFRUN_WRITABLE_ROOT`、`ELFRUN_ROOT_CACHE` | 交给 `core` 的解析 |
+| `runtime/worker/linux_x86_64.c`（`getenv("ELFRUN_ROOT…")`，1128–1150、1482） | 环境变量 | 命令行 |
+| `runtime/worker/darwin_x86_64.c:823`、`830`–`842`、`907` | `ELFRUN_ROOT`、`--bind-*`、`--rootfs*`、用法文字 | 新选项 |
+| `runtime/host/win32/launcher.c:523`（解析）、`634`、`656`–`669`（帮助文字）、`768`–`875`；`worker/win32_x86_64.c:1810`（注释）；`host/win32/mounts.h` | `--rootfs-writable`、`--rootfs-upper`、`--mount /=` | `--upper`、`--root` |
+| `runtime/tools/wine_smoke.sh:154`、`461`、`478`；`runtime/tools/wine_share.sh`；`tests/snapshot-compat/lib.sh:54`（`--mount '/=Z:\'`）、`add.sh` | `--mount '/=…'`、`--rootfs-writable`、`--rootfs-upper` | `--root`、`--upper tmpfs`、`--upper` |
+| `tests/linux/run.sh`（`ELFRUN_ROOT`、`ELFRUN_ROOT_CACHE`，554 起）、`tests/linux/smoke.c` | 环境变量 | 命令行 |
+| `tests/perf/runners.py`、`bench.py`、`README.md`；`tests/apps/apps.py`、`README.md`；`tests/migrate/run.sh` | `ELFRUN_ROOT*`、`--rootfs-upper` | 新选项 |
+| `tests/elf-runtime/suite.py:454`（`--home`）、`usb_camera.py:84`（`ELFRUN_ROOT`）、`baseline_probe.py:390`、`rosetta_smoke.sh:85`、`macos_x64_wine.py`、`claude_startup.py`、`bun_jsc.py`、`windows_audio_hotplug.py`、`windows_session_checkpoint.py`、`backends.py`、`README.md`、`THREADING.md` | macOS 的 `--rootfs DIR`、`--home`、`ELFRUN_ROOT`、Windows 的 `--mount /=` | 新选项 |
+| `tests/gui/e2e/macos_app.py`、`udev_camera.py:53`、`udev_camera_checkpoint.py:31`、`qt_quick_gpu.py:113`、`qt_quick_hotplug.py:83`、`checkpoint_sysv.py:27`（`--home`） | macOS 的 `--rootfs DIR`、`--home` | `--root`、`--mount /root=` |
+| 文字：`README.md`、`runtime/README.md`、`runtime/PERFORMANCE_HANDOFF.md`、`core/fs/indexfs.h:9`、`refactor/03-files.md`、`06-hosts.md`、`11-snapshot.md`、`18-path-resolution.md`、`90-known-defects.md` | 旧选项名 | 新选项名 |
 
 ## 6. 快照
 
@@ -334,12 +429,12 @@ typedef struct {
 | 热路径 | 今天 | 之后 | 增加的 |
 | --- | --- | --- | --- |
 | lookup | `KernelFsOps.lookup` → `dir_fs` → `fstatat` | → `hostfs` → `ops->stat`（`const` 表里的一个间接调用）→ `fstatat` | 一次可预测的间接调用（约 1 ns），对一次 `fstatat`（约 300 ns）不到 1% |
-| 名字 | 无（Linux） | 4 字节比较 | 同上量级 |
+| 名字 | 无（Linux） | 4 字节比较；未命中时每个目录版本至多列一次（编码名索引） | 命中时同上量级；未命中见 7.2 |
 | stat 的属主 | owner 缓存 | 同一缓存，块里多出类型 | 0 |
 | open | 同 lookup | `open` 原语在同一次返回 stat | Linux 0；Windows 少一到三次 `NtCreateFile` |
 | read/write | `host_file` 的 `KernelFileOps` | `kernel_hostfs_file_ops` → 句柄原语 | 一次间接调用 |
 | getdents | `getdents64` 进批 | 同上，加一遍扫描：以 `.` 开头且是编码前缀的才重写记录 | 每条记录几个 ns |
-| 锁 | Linux 一次 `fcntl` | 实例表，无系统调用 | 负 |
+| 锁 | Linux 一次 `fcntl` | 实例表（无系统调用）加一次宿主 OFD 锁 | Linux 0；Windows x64 多一次 `file_locks.c` 操作 |
 
 函数指针表而不是链接时绑定：同一个 worker 要用两组（macOS launcher 用 POSIX、worker 用 IPC），测试要换上假宿主（下面）；代价是上表的一次间接调用。
 
@@ -349,16 +444,21 @@ typedef struct {
 | --- | --- | --- | --- |
 | `hostfs` 和原语之间 | 一份 `core` 代码加函数指针表 | 每个平台直接调宿主 | 统一：一次间接调用约 1 ns，`io.*` 测不出来；gate 守住 |
 | Linux 上也解码 `.vx~` | 名字规则处处相同，目录跨宿主可读 | Linux 什么都不做 | 统一：每条目录记录比较 4 个字节 |
+| 编码名索引 | 三种写法都能找到（规范名、原样名、旧编码） | 未命中只一次调用 | 两边都要：索引让未命中是一次调用，代价是每个目录版本第一次未命中时列一遍（PATH 里的目录、Python 的包目录，每个进程每个目录一次）；`app.compile`、`app.python`、`io.small-files` 量它 |
+| Linux 的 lookup 用 `fstatat` 而不是 `statx` | 一个调用报全部字段（含 btime） | 不变慢 | 性能：`statx` 在 gate 的 `io.walk`、`io.walk-mt`、`io.small-files`、`io.walk-overlay`、`app.git` 上没有证明不慢之前，只有 guest 要 btime 的 `statx` 才走 `stat_btime` |
+| Windows 的后备锁 | 另一个实例、ARM64 worker 也被排斥 | 只用实例表 | 统一（正确性）：多 1–2 µs 一次；新加的 `io.lock`（`fcntl` 加锁、解锁的循环，加进 `tests/perf/micro.c`）在 wine 下量 |
 | 原生链接 | 所有宿主都用标记文件 | 有原生链接就用原生的 | 性能：标记文件的 `readlink` 多一次打开和读；所有缺原生支持的宿主共用一份标记文件代码 |
-| 只给远程原语的 `lookup_many`/`revalidate_many` | 原语表越小越好 | macOS 每条路径只一个请求 | 性能：不批处理的话冷路径每个分量一个 IPC；机制放在 `core`，对所有远程原语通用 |
+| 整条路径的快路（2.6） | 只有逐个分量一种解析 | 一条路径一次宿主调用 | 性能，但规则统一：快路只是一次走完、不跟随链接，失败就回到同一个逐个分量的 `core` 解析；三个宿主各自给一个调用 |
+| 只给远程原语的 `lookup_many`/`revalidate_many` | 原语表越小越好 | macOS 退回逐个分量时仍只一个请求 | 性能：机制放在 `core`，对所有远程原语通用 |
 | Windows 私有映射用写时复制视图 | 与 Linux 相同的截短语义（拷贝不挡截短） | 不读整个文件 | 性能，但只用在映射时不可写的私有映射上；可写的只拷映射的那一段 |
 | Windows 的 dcache 节点（`pins_ancestors`） | 与 Linux 相同的缓存 | 持有目录句柄省掉重开 | 正确性优先：这样的挂载只缓存条目不缓存节点，代价是走路径时重开目录；要在真的 Windows 上量 |
-| 锁、`/dev`、选项 | | | 两边一致：实例锁表没有系统调用；`/dev` 和选项不在热路径上 |
+| `/dev`、选项 | | | 两边一致：不在热路径上 |
 
 ### 7.3 怎么量
 
-- `tests/perf`（`bench.py`）里文件系统的用例：`io.small-files`（建、stat、开、删）、`io.walk`、`io.walk-mt`（查名字是否在一个进程里串行）、`io.walk-overlay`（根是 overlay）、`io.walk-image`（不可变的根）、`io.read`、`io.write`，以及 `app.git`、`app.compile`、`app.sqlite`。每一步前后在 Linux 上跑这些，`bench.py gate` 对 `baseline/linux-x86_64.json`。
-- Windows：这些 `micro()` 用例今天没标 `wine=True`（`workloads.py:65`），第 3 步把 `io.*` 标上，在 wine 下比较前后（只比相对值）。
+- `tests/perf`（`bench.py`）里文件系统的用例：`io.small-files`（建、stat、开、删）、`io.walk`、`io.walk-mt`（查名字是否在一个进程里串行）、`io.walk-overlay`（根是 overlay）、`io.walk-image`（不可变的根）、`io.read`、`io.write`，以及 `app.git`、`app.compile`、`app.sqlite`、`app.python`；新加 `io.lock`（4.1）。每一步前后在 Linux 上跑这些，`bench.py gate` 对 `baseline/linux-x86_64.json`。
+- Windows：这些 `micro()` 用例今天没标 `wine=True`（`workloads.py:65`），第 4 步把 `io.*` 标上，在 wine 下比较前后（只比相对值）。
+- 2.6 的表本身是测试：`tests/core/test_hostfs.c` 数每种情况下的原语调用（假原语和 IPC 原语都数），`tests/linux` 用 `strace -c` 在一个 10 层的树上核对 Linux 的系统调用数。
 - macOS 在这里跑不了：用请求计数代替时间。IPC 客户端数每个原语的请求，`tests/core/test_hostfs.c` 在 Linux 上用 IPC 原语跑 `io.walk` 同样的树，断言冷走一遍和热走一遍的请求数（第 3 节的表），这个数不许变大。
 - `tests/core/test_dcache.c` 的命中统计、`kernel_owner_cache_stats` 的读块次数，各平台的原语都要在测试里跑一遍。
 
@@ -366,11 +466,31 @@ typedef struct {
 
 每一步结束时：Linux 跑 `tests/linux/run.sh`、`tests/core/run.sh`；Windows 在 wine 下跑 `runtime/tools/wine_smoke.sh`、`runtime/tools/wine_share.sh` 和 `tests/windows/run.sh`；macOS 用 `runtime/tools/check_build.sh` 的 B、G（zig 加 `tools/macos-sdk-stubs`）编译、链接通过。
 
-1. **`core/fs/hostfs.c`、`hostfs_file.c` 和 POSIX 原语。** 新增 `KernelHostDirOps`、`KernelHostStat`、能力位；`host/posix/hostdir.c`（取自 `dir_fs.c` 和 `host_file.c` 的属主部分，Linux 上 stat 改用 `statx` 报 btime）；`core/fs/namecodec.c` 加 `kernel_name_policy`；owner 记录第 2 版；`tests/core/test_hostfs.c` 用一组内存里的假原语，按能力位分别扮演大小写敏感、不敏感、规范化不敏感、没有块、没有原生链接的宿主，Windows 和 macOS 的语义在 Linux 上就能测。Linux worker 的根、上层和 `/dev` 改用 `hostfs`；macOS launcher 的 `rootfs.c` 把 `dir_fs_ops` 换成 `hostfs` 的 `KernelFsOps`（协议不变）；macOS x86-64 worker 机械替换。这一步 Linux 的锁仍走宿主（`kernel_hostfs_file_ops` 暂时带 `flock`/`lock`），行为不变。删除：`host/posix/dir_fs.{h,c}`，`host_file.c` 的属主部分，`tests/core/test_dir_fs.c` 并入新测试。
-2. **映射源和锁。** `kernel_file_map_source` 取代 Linux 的 `map_open_file`；宿主目录上的锁改为实例锁表，`locks=host` 保留宿主锁（这一步选项还经环境变量传，第 5 步改成 `:locks=host`）。`tests/linux` 加宿主目录上的锁和 `O_TMPFILE` 用例（`tests/linux/tmpfile.c` 已有，扩到宿主目录），以及 `locks=host` 下和宿主进程互相看见锁的用例。删除：`host_file.c` 的 `file_flock`、`file_lock` 的默认路径。
-3. **Windows。** `host/win32/hostdir.c`（取自 `dir_fs.c`、`nt.c` 的打开、改名、链接、属性、EA 部分）；Windows 有了链接、FIFO、socket（标记文件）、宿主建的链接和 junction 的只读 `readlink`、TRUST/REVALIDATE 策略、目录替换的暂存法、非 POSIX unlink 的暂存法；私有文件映射改为写时复制视图；`kernel_file_map_source` 取代 `windows_image_map_shared` 的选源部分；`io.*` 加 `wine=True`。删除：`host/win32/dir_fs.{h,c}`，`nt_host_name`、`nt_encode_name`、`nt_decode_name`（规则在 `core`），`host_file.c` 的目录列表；`file_locks.{h,c}` 只留给没有实例的 ARM64 worker（4.1）。
-4. **macOS。** `host/posix/hostdir_ipc.c`（客户端）、launcher 服务端（`rootfs_ipc.c` 改为分发原语）、`KernelFsOps.lookup_many`/`revalidate_many` 和解析器的批处理；IPC 原语在 `tests/core` 里用 `socketpair` 跑全部 hostfs 测试和请求计数。删除：`host/darwin/proxy_fs.{h,c}`、`darwin_file.c` 的目录部分和 `darwin_proxy_file`、`rootfs.c` 的 `answer`/`open_entry`/`list_entries`/`rootfs_check_node`、`RootfsQuery` 里的文件系统请求，`darwin_guest.c` 的 `map_guest_backing` 改走 `MmSpace`。
-5. **挂载表构建器和统一的选项。** `core/fs/mount_plan.c` 和选项解析；三个入口把选项交给 `core`，5.2 迁移表里的调用方一起改。去掉宿主 `/dev` 的默认回退之前先给 devfs 加 `ptmx`、`pts/`（5.1 的 `/dev/ptmx` 一段）。依赖宿主 `/dev` 的测试（逐个查过）：
+1. **`core/fs/hostfs.c`、`hostfs_file.c` 和 POSIX 原语。** 新增 `KernelHostDirOps`、`KernelHostStat`、按 dev 的能力表；`host/posix/hostdir.c`（取自 `dir_fs.c` 和 `host_file.c` 的属主部分，含借权限和 `O_PATH` 的路径）；`core/fs/namecodec.c` 加 `kernel_name_policy` 和编码名索引；owner 记录第 2 版；`tests/core/test_hostfs.c` 用一组内存里的假原语，按能力位分别扮演大小写敏感、不敏感、规范化不敏感、有短名、没有块、没有原生链接的宿主，Windows 和 macOS 的语义在 Linux 上就能测。Linux worker 的根、上层和 `/dev` 改用 `hostfs`；macOS launcher 的 `rootfs.c` 把 `dir_fs_ops` 换成 `hostfs` 的 `KernelFsOps`（协议不变）；macOS x86-64 worker 机械替换。这一步 Linux 的锁仍只走宿主（`kernel_hostfs_file_ops` 暂时带 `flock`/`lock`、没有 `lock_description`），行为不变。
+
+   为了这一步全绿，`host_file` 的调用方在同一步改完。`hostfs` 打开的普通文件和目录不再是 `host_file`，所以：
+
+   | 调用方 | 今天 | 之后 |
+   | --- | --- | --- |
+   | `worker/linux_x86_64.c:324` `map_open_file` | `host_file_fd(host)` | `kernel_file_host_handle(host)`（第 3 步再换成 `kernel_file_map_source`） |
+   | `worker/linux_x86_64.c:834`（exec）、`1535`（新 worker 接手） | `&host_file_handoff` | 调用处不变：`kernel_handoff_put_files`/`kernel_handoff_get`（`core/task/exec_record.c`）先认 `hostfs` 的文件，用 `core` 自己的记录（新的记录标签：挂载前缀、句柄、描述 id、是否无名），其余照旧交给 `host->put`/`get`；`host_file.c:1307`–`1372` 的 `handoff_put` 里"有 owner 的文件"那一半删掉 |
+   | `host/win32/host_file.c:958` `windows_file_handoff`（`worker/win32_x86_64.c:1086` 的 `socket_handoff` 用） | Windows 的目录文件 | 同上，第 4 步：`core` 先认 `hostfs` 的文件 |
+   | `host/darwin/rootfs.c:95` `open_entry` | `host_file_fd(&opened.resource)` | `kernel_file_host_handle(&opened.resource)`（第 5 步整个换成 `open` 原语） |
+   | `host/darwin/memory_x86_64.c:326` | `host_file_fd(guest_resource_host_file(resource))` | `kernel_file_host_handle(guest_resource_host_file(resource))` |
+   | `host/linux/signals.c:370` `async_host_fd`（O_ASYNC） | `host_file_fd(resource)` | `kernel_file_host_handle(resource)` |
+   | `host/posix/host_events.c:206` `host_events_init`（epoll 的宿主描述符） | 传 `host_file_fd` | 传 `kernel_file_host_fd`（`kernel_file_host_handle` 的 `int` 包装） |
+   | `worker/linux_x86_64.c:896` `test_handle` | `host_file_fd(file)` | `kernel_file_host_handle(file)` |
+   | `core/fs/fuse/dev.c:123` `backing_open`（passthrough 的后备文件） | `file->kind == GUEST_FILE_NATIVE`，取 `file->handle` | `kernel_file_host_handle(file)` ≥ 0 且是普通文件；`hostfs` 的普通文件照旧标 `GUEST_FILE_NATIVE`，`handle` 是宿主句柄，保持 `GuestFdResource` 的惯例 |
+   | `worker/linux_x86_64.c:506`、`1071`、`1105`（收到的描述符、标准流、`/dev/tty`） | `host_file_open` | 不变：它们是特殊文件或流，仍是 `host_file` |
+   | `host/win32/image.c:442`、`fd_events.c:69` | `windows_file_handle` | 第 4 步换成 `kernel_file_host_handle` |
+   | `host/darwin/darwin_file.c:46`、`620`、`797` | `host_file_owner`、`host_file_open`、`host_file_fd` | 第 5 步随 `darwin_proxy_file` 删掉或换成访问器 |
+
+   删除：`host/posix/dir_fs.{h,c}`，`host_file.c` 的属主部分和 `host_file_owner`、`host_file_note_unnamed`，`tests/core/test_dir_fs.c` 并入新测试。
+2. **整条路径的快路**（2.6）：`open_path`、`stat_path` 的 Linux 原语，解析器的快路、前缀捷径和日志的"结构"标志；2.6 的调用数测试。随后的编号顺延。
+3. **映射源和锁。** `kernel_file_map_source` 取代 Linux 的 `map_open_file`；宿主目录上的锁改为实例锁表加宿主后备锁（4.1），`lock`、`lock_test` 原语接上 Linux 的 OFD 锁和 `flock`。`tests/linux` 加宿主目录上的锁和 `O_TMPFILE` 用例（`tests/linux/tmpfile.c` 已有，扩到宿主目录），以及两个实例之间、实例和宿主进程之间互相排斥的锁用例；`io.lock` 加进 `micro.c`。删除：`host_file.c` 里宿主目录文件的 `file_flock`、`file_lock`（特殊文件仍用）。
+4. **Windows。** `host/win32/hostdir.c`（取自 `dir_fs.c`、`nt.c` 的打开、改名、链接、属性、EA 部分）；Windows 有了链接、FIFO、socket（标记文件）、宿主建的链接和 junction 的只读 `readlink`、TRUST/REVALIDATE 策略、目录替换的暂存法、非 POSIX unlink 的暂存法；私有文件映射改为写时复制视图；`kernel_file_map_source` 取代 `windows_image_map_shared` 的选源部分；`io.*` 加 `wine=True`。`file_locks.c` 变成 Windows 的 `lock`/`lock_test` 原语（x64 的后备，ARM64 的跨进程锁），`windows_file_handoff` 由 `core` 先认 `hostfs` 的文件。删除：`host/win32/dir_fs.{h,c}`，`nt_host_name`、`nt_encode_name`、`nt_decode_name`（规则在 `core`），`host_file.c` 的目录列表和锁的入口。
+5. **macOS。** `host/posix/hostdir_ipc.c`（客户端）、launcher 服务端（`rootfs_ipc.c` 改为分发原语）、`KernelFsOps.lookup_many`/`revalidate_many` 和解析器的批处理；编号的按进程引用和 `FORK` 请求，socket 请求改用编号；launcher 的 `open_path`/`stat_path`（`O_NOFOLLOW_ANY`）；IPC 原语在 `tests/core` 里用 `socketpair` 跑全部 hostfs 测试、请求计数和 fork 之后的编号引用。删除：`host/darwin/proxy_fs.{h,c}`、`darwin_file.c` 的目录部分和 `darwin_proxy_file`、`rootfs.c` 的 `answer`/`open_entry`/`list_entries`/`rootfs_check_node`、`RootfsQuery` 里的文件系统请求，`darwin_guest.c` 的 `map_guest_backing` 改走 `MmSpace`。
+6. **挂载表构建器和统一的选项。** `core/fs/mount_plan.c` 和选项解析；三个入口把选项交给 `core`，5.2 迁移表里的调用方一起改。去掉宿主 `/dev` 的默认回退之前先给 devfs 加 `ptmx`、`pts/`（5.1 的 `/dev/ptmx` 一段）。依赖宿主 `/dev` 的测试（逐个查过）：
 
    | 测试 | 用到的宿主设备 | 处理 |
    | --- | --- | --- |
@@ -380,8 +500,8 @@ typedef struct {
    | `tests/linux` 各处的 `/dev/tty`、`null`、`zero`、`full`、`urandom`、`std*`、`fd/`、`shm`、`fuse`、`net/tun` | 无：devfs 自己的 | 不变 |
    | `check_build.sh` L 的 LTP 和 gVisor 冒烟子集 | 可能有 `/dev/loop*`、`/dev/kmsg` 之类 | 这一步跑一遍；新失败的用例按名字列进已知失败表并写明原因，或在 runner 里加 `--host-dev` |
 
-   删除：`linux_x86_64.c` 的 `mount_file_systems`/`root_cache_policy`、`host/win32/mounts.c` 的大部分（留选项翻译）、`WindowsMountsRecord`、`darwin_guest.c` 的 `mount_file_systems`、`proxy_fs_mount`（第 4 步已删）、launcher 的 `ROOTFS_MOUNTS`。macOS 得到 `/etc` 身份文件。快照的 `darwin-dir` 别名在这一步加上。
-6. **macOS 的 AF_UNIX 进 `core` 之后**（14-unix-sockets.md）：macOS 的 `/tmp` 改用规则里的 tmpfs，删除 launcher 的 `scratch`。
+   删除：`linux_x86_64.c` 的 `mount_file_systems`/`root_cache_policy`、`host/win32/mounts.c` 的大部分（留选项翻译）、`WindowsMountsRecord`、`darwin_guest.c` 的 `mount_file_systems`、`proxy_fs_mount`（第 5 步已删）、launcher 的 `ROOTFS_MOUNTS`。macOS 得到 `/etc` 身份文件。快照的 `darwin-dir` 别名在这一步加上。
+7. **macOS 的 AF_UNIX 进 `core` 之后**（14-unix-sockets.md）：macOS 的 `/tmp` 改用规则里的 tmpfs，删除 launcher 的 `scratch`。
 
 要改的旧文档：
 
@@ -394,13 +514,13 @@ typedef struct {
 
 | # | 决定 | 理由 |
 | --- | --- | --- |
-| 1 | 实例锁表是所有平台（含 Linux）的默认；Linux 宿主内核锁是挂载选项 `locks=host` | 处处同一个行为；加锁没有系统调用；宿主锁对 `CLONE_FILES` 和 vfork 子进程本来就不对 |
+| 1 | 实例锁表是所有平台（含 Linux）的权威；宿主有劝告锁时 `core` 另拿宿主锁作后备；没有 `locks=host` 选项（评审后修订，第 10 节第 7 条） | 处处同一个行为，对 `CLONE_FILES`、vfork、fork 都对；后备让别的实例和宿主进程也被排斥，Linux 上和今天一样一次系统调用 |
 | 2 | macOS 用和 Windows 相同的名字规则，没有 `names=raw` | 一条规则，目录在各宿主上读起来一样 |
 | 3 | 暂不读写 WSL 的元数据 | 先把自己的一条路径做对 |
 | 4 | 暂不用 Windows 原生符号链接，Windows 上一律标记文件 | 一条代码路径；同一个目录在不同机器上不出现两种链接 |
-| 5 | Linux 默认不再回退到宿主 `/dev`，与其他平台相同；`--host-dev` 打开它 | 默认相同；伪终端改由 devfs 提供，测试的处理见第 8 节第 5 步 |
+| 5 | Linux 默认不再回退到宿主 `/dev`，与其他平台相同；`--host-dev` 打开它 | 默认相同；伪终端改由 devfs 提供，测试的处理见第 8 节第 6 步 |
 | 6 | 宿主建的 Windows 链接和 junction 有只读的 `readlink` | 宿主上现成的链接对 guest 可见，guest 又造不出只有宿主才认的链接 |
-| 7 | 没有实例的 worker（Windows ARM64、不带 `--instance` 的 macOS）保持今天的锁机制，直到有实例 | 单进程的 worker 只需要进程内的锁表 |
+| 7 | 没有实例的 worker（Windows ARM64、不带 `--instance` 的 macOS）以进程内的锁表为权威，宿主后备照旧；Windows ARM64 的 `file_locks.c` 就是它的后备原语 | 单进程的 worker 只需要进程内的锁表 |
 | 8 | 文档编号 29 | 28 已被 `28-sysv-ipc.md` 占用 |
 | 9 | 统一优先于兼容今天的选项和机制，但不以性能为代价 | 旧选项的去留见 5.2，取舍见 7.2 |
 
@@ -414,5 +534,31 @@ typedef struct {
 - **macOS 宿主上的新名字变成 `.vx~...`**：Finder 里难看；已有的原样名字仍按"宿主建的名字"规则打开。
 - **默认改变的选项**（Linux 的锁和 `/dev`、macOS 的可写根、去掉的环境变量）会让没跟着改的脚本出错或换了行为；5.2 列了全部，入口对去掉的环境变量报错。
 - **IPC 批处理改到了解析器**：只有远程原语用，但改的是所有文件系统共用的解析循环；macOS 只能在 Linux 上用 IPC 原语测。
+- **编码名索引的列目录**：每个目录版本第一次未命中时列一遍；很大、又常被外面改的目录（REVALIDATE 挂载上的下载目录）会反复列。
+- **后备锁和实例表的两步**：实例表批准、宿主拒绝时要撤销，撤销之前实例里的别人看见过这把锁（一个短窗口）；macOS 沙箱里的 `fcntl` 记录锁和 `flock` 要在真机上确认。
+- **名字的竞争**：宿主进程和 guest 同时在一个目录里建同一个名字的不同写法时，`O_EXCL` 可能各自成功（2.4）。
 - **标记文件对宿主工具可见**，拷贝时丢了 EA/xattr 就变回普通文件。
 - **快照别名放宽了旧 macOS 记录的挂载检查**（第 6 节）。
+
+## 10. 评审后的修订
+
+对 `cf5dc34` 的独立评审提出的问题，和设计现在的回答：
+
+| # | 问题 | 现在的设计 |
+| --- | --- | --- |
+| 1 | 第 1 步会让依赖 `host_file` 的调用方（mmap、exec 交接、O_ASYNC、epoll、FUSE passthrough、测试钩子、launcher、macOS x86-64 的映射）坏掉 | `core` 加 `kernel_file_host_handle` 和 `hostfs` 文件的交接记录；第 8 节第 1 步的表逐个列出调用方和新写法，同一步改完 |
+| 2 | `hostfs` 遇到宿主的 FIFO、终端、设备、socket 怎么办 | `hostfs` 只管普通文件、目录、标记文件；其他按原始类型交给宿主的特殊文件路径（2.1）；第 9 节第 5 条对默认根（宿主 `/`）没有实际变化，只改 `--root DIR`（5.1） |
+| 3 | 新名字规则读不到今天的旧编码；同一目录 `A` 和 `.vx~41` 会列两次；未命中要多次 stat | 三种写法都找（2.4）；按目录的编码名索引决定要不要试别的写法，没有编码名的目录未命中只一次调用；重名时编码的赢、原样的藏起来 |
+| 4 | 建、`O_EXCL`、改名目标没有先找已有的项 | 先按 lookup 找已有的写法，没有才用规范名建；剩下的竞争写明（2.4） |
+| 5 | Windows 的 `\`；8.3 短名 | `\` 进 `forbidden`；`~` 加数字在每个宿主上都编码，短名的卷上这种名字从不按原样 stat（2.4） |
+| 6 | 一个挂载里能力会变（刻度、大小写） | 能力按 `st_dev` 用到时才问；不认识的文件系统取保守值，刻度未知按 `image.h` 的默认（2.3） |
+| 7 | 只用实例表时别的实例和宿主进程看不见锁 | 实例表是权威，宿主劝告锁作后备（Linux OFD 锁和 `flock`、macOS `fcntl` 和 `flock`、Windows `file_locks.c`）；`locks=host` 删掉（4.1） |
+| 8 | macOS 的编号没有按进程计数、fork 之后会错；socket 请求还在传描述符；列目录和 `link_handle` 在 worker 里跑不了 | 编号按 pid 计数加 `FORK` 请求；socket 请求改用编号；原语在哪里跑见第 3 节的表；launcher 拒绝设备和 socket 作为沙箱性质保留 |
+| 9 | 标记文件让 dcache 复核和 getdents 的类型不对；whiteout 的理由不对 | 复核、getdents 都用 `hostfs` 报的类型；标记文件用 `.vm~` 名字，列目录就认得；没有设备的标记文件，whiteout 是 `.wh.NAME` 文件（2.4） |
+| 10 | 崩溃后留下的 `.vu~` | 第一次列目录和挂载时清扫，`rmdir` 不把它们算作内容（2.4） |
+| 11 | 迁移表漏了调用方 | 5.2 的调用方表，按 grep 重新列全 |
+| 12 | Windows ARM64 的跨进程锁 | `file_locks.c` 就是 Windows 的 `lock` 原语（4.1） |
+| 13 | `host_unnamed` 有四个函数 | 改正（2.2、2.4） |
+| 14 | macOS 宿主建的名字要两次 stat | 编码名索引说目录里没有这个名字的编码写法时，直接 stat 原样名，一次（2.4） |
+| 低 | `KernelHostStat` 的属主、属组分开，`rdev` 64 位；`statx` 要过 gate；借权限和 `O_PATH` 的路径没写进契约 | 都已改（2.2）；Linux 的 lookup 仍用 `fstatat`，`statx` 只给要 btime 的调用，`statx` 换上之前要过 7.2 列的 gate 用例 |
+| 15 | 项目负责人：macOS 上打开一条深路径不能每层一个请求或一次 stat | 整条路径的快路：Linux `openat2`、macOS `O_NOFOLLOW_ANY`、Windows 打开后核对最终路径；常见情况 macOS 一个请求加一次系统调用、Linux 一次系统调用；链接、标记文件、宿主建的名字退回 `core` 逐个分量；dcache 用父目录的身份和前缀捷径接住结果；10 层路径的代价表在 2.6 |
