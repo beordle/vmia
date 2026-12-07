@@ -483,7 +483,7 @@ static int64_t map_new(const MmSpace *space, uint64_t start, uint64_t size, uint
             int claimed = claim_unowned(space, start, size);
             if (claimed) return claimed;
             host_flags |= MM_REPLACE;
-            exec_invalidate(start, (size_t)size);
+            exec_invalidate(space->memory, start, (size_t)size);
         }
         int error = space->host->map(space, start, size, access, host_flags, source, offset);
         if (error && replace) release_unowned(space, start, size);
@@ -500,7 +500,7 @@ static int64_t map_new(const MmSpace *space, uint64_t start, uint64_t size, uint
                             lead_of(permissions, offset), access, host_flags, source, offset);
     if (address < 0) return address;
     // A new view of a shared object can write code the engine translated from another view.
-    if (permissions & GUEST_SHARED) exec_invalidate((uint64_t)address, (size_t)size);
+    if (permissions & GUEST_SHARED) exec_invalidate(space->memory, (uint64_t)address, (size_t)size);
     return record_object(space, (uint64_t)address, size, permissions, object, offset);
 }
 
@@ -564,7 +564,7 @@ int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *sou
 // Unmaps the checked range [start, start + size), which covers the stack wholly or not at all.
 static int unmap_range(const MmSpace *space, uint64_t start, uint64_t size) {
     int stack = stack_overlap(space->memory, start, size);
-    exec_invalidate(start, (size_t)size);
+    exec_invalidate(space->memory, start, (size_t)size);
     int error = host_unmap_guest(space, start, size);
     if (error) return error;
     if (stack) space->memory->stack.size = 0;
@@ -595,7 +595,7 @@ int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t p
     if (stack < 0) return -LINUX_EINVAL;
     unsigned permissions = guest_permissions(protection);
     if ((permissions & GUEST_WRITE) && touches(memory, start, size, GUEST_SHARED_NO_WRITE)) return -LINUX_EACCES;
-    exec_invalidate(start, (size_t)size);
+    exec_invalidate(space->memory, start, (size_t)size);
     int error = space->host->protect(space, start, size, mm_host_access(permissions));
     if (error) return error;
     const unsigned access = GUEST_READ | GUEST_WRITE | GUEST_EXEC;
@@ -619,7 +619,7 @@ static int64_t relocate(const MmSpace *space, uint64_t old, uint64_t old_size, u
         // The old range is the guest's, and the target may overlap it.
         error = claim_unowned(space, target, new_size);
         if (error) return error;
-        exec_invalidate(target, (size_t)new_size);
+        exec_invalidate(space->memory, target, (size_t)new_size);
     }
     if (host->move) {
         // A shared mapping keeps its place in its granule, as one of a file starts in mm_map.
@@ -685,7 +685,7 @@ int64_t mm_remap(const MmSpace *space, const uint64_t args[6]) {
     if (moves && (flags & LINUX_MREMAP_FIXED) &&
         (!in_window(space, target, new_size) || stack_overlap(memory, target, new_size)))
         return -LINUX_EINVAL;
-    exec_invalidate(old, (size_t)old_size);
+    exec_invalidate(space->memory, old, (size_t)old_size);
     if (!moves) {
         uint64_t tail = old + old_size, grow = new_size - old_size;
         if (in_window(space, tail, grow) && mm_range_free(memory, tail, grow)) {
@@ -756,7 +756,7 @@ int mm_advise(const MmSpace *space, uint64_t start, uint64_t length, uint64_t ad
     // Linux keeps locked memory resident: it refuses to drop it, except for MADV_DONTNEED_LOCKED.
     if ((advice == MADV_DONTNEED || advice == MADV_FREE) && touches(space->memory, start, size, GUEST_LOCKED))
         return -LINUX_EINVAL;
-    if (discards(advice)) exec_invalidate(start, (size_t)size);
+    if (discards(advice)) exec_invalidate(space->memory, start, (size_t)size);
     unsigned flag = advice == MADV_DONTFORK || advice == MADV_DOFORK ? GUEST_DONTFORK :
                     advice == MADV_WIPEONFORK || advice == MADV_KEEPONFORK ? GUEST_WIPEONFORK : 0;
     if (!flag) return space->host->advise(space, start, size, advice);

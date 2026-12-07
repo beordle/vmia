@@ -9,7 +9,7 @@ typedef struct {
     void *signals;
 } DarwinX86ThreadStacks;
 
-const char *darwin_x86_shadow_init(const GuestMemory *memory, const X86InsnPolicy *policy);
+const char *darwin_x86_shadow_init(GuestMemory *memory, const X86InsnPolicy *policy);
 const char *darwin_x86_shadow_enter(uint64_t rip, uint64_t rsp);
 int darwin_x86_shadow_thread_stacks(X86ThreadState *state, DarwinX86ThreadStacks *stacks);
 void darwin_x86_shadow_release_stacks(DarwinX86ThreadStacks *stacks);

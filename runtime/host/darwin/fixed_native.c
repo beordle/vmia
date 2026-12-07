@@ -382,7 +382,8 @@ void fixed_native_reset(GuestMemory *memory) {
     darwin_checkpoint_memory_reset(memory);
 }
 
-static void fixed_native_invalidate(uint64_t start, size_t size) {
+static void fixed_native_invalidate(void *backend, uint64_t start, size_t size) {
+    (void)backend;
     if (!engine.active) return;
     aarch64_shadow_invalidate(start, size);
 }
@@ -395,12 +396,20 @@ static void fixed_native_host_leave(void) {
     if (engine.active) aarch64_shadow_host_leave();
 }
 
-static void fixed_native_host_block(void) {
+static void fixed_native_host_block(void *backend) {
+    (void)backend;
     if (engine.active) aarch64_shadow_host_block();
 }
 
-static void fixed_native_host_unblock(void) {
+static void fixed_native_host_unblock(void *backend) {
+    (void)backend;
     if (engine.active) aarch64_shadow_host_unblock();
+}
+
+static size_t fixed_native_copy_out(void *backend, const GuestMemory *memory, const GuestRegion *region,
+                                    GuestAddress dst, const void *src, size_t size) {
+    (void)backend;
+    return aarch64_shadow_copy_out(memory, region, dst, src, size);
 }
 
 static void report_stats(void) {
@@ -1059,9 +1068,9 @@ static int start_engine(GuestMemory *memory, pthread_mutex_t *lock, int diagnost
         .invalidate = fixed_native_invalidate,
         .host_block = fixed_native_host_block,
         .host_unblock = fixed_native_host_unblock,
-        .copy_out = aarch64_shadow_copy_out,
+        .copy_out = fixed_native_copy_out,
     };
-    exec_hooks_set(&hooks);
+    exec_hooks_set(memory, &hooks, NULL);
     const char *watch_env = getenv("ELFRUN_CODE_WRITE_WATCH");
     engine.watch_enabled = !watch_env || strcmp(watch_env, "0") != 0;
     shadow_host.memory = memory;
