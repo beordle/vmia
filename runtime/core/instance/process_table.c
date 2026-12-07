@@ -1957,7 +1957,7 @@ int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observ
             DarwinSandboxProfile profile;
             result = darwin_sandbox_profile_decode(policy->bytes, policy->size, &profile);
             if (!result)
-                result = operation == DARWIN_SANDBOX_FILE_MAP_EXECUTABLE
+                result = operation == DARWIN_SANDBOX_FILE_MAP_EXECUTABLE || operation == DARWIN_SANDBOX_FILE_IOCTL
                     ? darwin_sandbox_path_decision(&profile, operation, argument)
                     : darwin_sandbox_name_decision(&profile, operation, filter, argument);
             if (result < 0) result = 1; // installed policy with an undecidable request remains restrictive
@@ -1968,7 +1968,7 @@ int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observ
 }
 
 static int process_sandbox_access(KernelProcessTable *table, int32_t pid, unsigned operation,
-                                  unsigned filter, const char *argument, uint32_t mode) {
+                                  unsigned filter, const char *argument, uint32_t selector) {
     if (!table || table->records->darwin_sandbox_schema != DARWIN_SANDBOX_MACOS_25A362) return 0;
     KernelPidTable *records = table->records;
     lock(table);
@@ -1982,9 +1982,11 @@ static int process_sandbox_access(KernelProcessTable *table, int32_t pid, unsign
             result = darwin_sandbox_profile_decode(policy->bytes, policy->size, &profile);
             if (!result) {
                 if (operation == DARWIN_SANDBOX_FILE_WRITE_CREATE)
-                    result = darwin_sandbox_create_decision(&profile, argument, mode);
+                    result = darwin_sandbox_create_decision(&profile, argument, selector);
                 else if (filter == DARWIN_SANDBOX_PATH)
                     result = darwin_sandbox_path_decision(&profile, operation, argument);
+                else if (filter == DARWIN_SANDBOX_FSCTL_COMMAND)
+                    result = darwin_sandbox_fsctl_decision(&profile, selector);
                 else
                     result = darwin_sandbox_name_decision(&profile, operation, filter, argument);
             }
@@ -2006,6 +2008,7 @@ int kernel_ptable_darwin_sandbox_path(KernelProcessTable *table, int32_t pid, en
         [KERNEL_DARWIN_SANDBOX_WRITE_OWNER] = DARWIN_SANDBOX_FILE_WRITE_OWNER,
         [KERNEL_DARWIN_SANDBOX_MAP_EXECUTABLE] = DARWIN_SANDBOX_FILE_MAP_EXECUTABLE,
         [KERNEL_DARWIN_SANDBOX_WRITE_TIMES] = DARWIN_SANDBOX_FILE_WRITE_TIMES,
+        [KERNEL_DARWIN_SANDBOX_IOCTL] = DARWIN_SANDBOX_FILE_IOCTL,
     };
     if ((unsigned)op >= sizeof(operations) / sizeof(operations[0])) return -LINUX_EINVAL;
     return process_sandbox_access(table, pid, operations[op], DARWIN_SANDBOX_PATH, path, mode);
@@ -2021,6 +2024,10 @@ int kernel_ptable_darwin_sandbox_shm(KernelProcessTable *table, int32_t pid,
     };
     if ((unsigned)op >= sizeof(operations) / sizeof(operations[0])) return -LINUX_EINVAL;
     return process_sandbox_access(table, pid, operations[op], DARWIN_SANDBOX_POSIX_NAME, name, 0);
+}
+
+int kernel_ptable_darwin_sandbox_fsctl(KernelProcessTable *table, int32_t pid, uint32_t command) {
+    return process_sandbox_access(table, pid, DARWIN_SANDBOX_SYSTEM_FSCTL, DARWIN_SANDBOX_FSCTL_COMMAND, NULL, command);
 }
 
 int kernel_ptable_list(KernelProcessTable *table, int32_t after, int threads, int32_t *ids, int max) {

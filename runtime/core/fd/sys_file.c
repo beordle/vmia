@@ -1840,6 +1840,11 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         return set_open_flags(resource, flags);
     }
     }
+    // Generic descriptor controls and read-only terminal geometry do not require a vnode ioctl grant.
+    if (request != KERNEL_FIONREAD && request != KERNEL_TIOCGWINSZ && resource->kind != GUEST_FILE_SOCKET) {
+        int error = sandbox_file_access(files, KERNEL_DARWIN_SANDBOX_IOCTL, fd);
+        if (error) return error;
+    }
     if (kernel_camera_file(resource)) return kernel_camera_ioctl(resource, memory, request, args[2]);
     // The interface ioctls, which any socket answers, from the guest's network identity.
     if (kernel_net_ioctl_request(request)) {

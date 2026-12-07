@@ -1078,12 +1078,14 @@ int kernel_files_inherit(const KernelFiles *files, KernelFiles *child, GuestFdTa
     const KernelFsContext *source = files->fs;
     if (share) {
         ++files->fs->refs;
-        *child = (KernelFiles){.table = table, .machine = files->machine, .fs = files->fs, .block = files->block};
+        *child = (KernelFiles){.table = table, .machine = files->machine, .fs = files->fs,
+                               .darwin_shm = files->darwin_shm, .block = files->block};
         return 0;
     }
 
     int error = kernel_files_init(child, table, files->machine, files->block);
     if (error) return error;
+    child->darwin_shm = files->darwin_shm;
     KernelFsContext *copy = child->fs;
     copy->umask = source->umask;
     copy->cwd = source->cwd;

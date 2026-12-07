@@ -424,7 +424,7 @@ enum KernelDarwinSandboxPathOp {
     KERNEL_DARWIN_SANDBOX_FLAGS, KERNEL_DARWIN_SANDBOX_UNLINK, KERNEL_DARWIN_SANDBOX_CREATE,
     KERNEL_DARWIN_SANDBOX_WRITE_DATA,
     KERNEL_DARWIN_SANDBOX_WRITE_MODE, KERNEL_DARWIN_SANDBOX_WRITE_OWNER,
-    KERNEL_DARWIN_SANDBOX_MAP_EXECUTABLE, KERNEL_DARWIN_SANDBOX_WRITE_TIMES,
+    KERNEL_DARWIN_SANDBOX_MAP_EXECUTABLE, KERNEL_DARWIN_SANDBOX_WRITE_TIMES, KERNEL_DARWIN_SANDBOX_IOCTL,
 };
 // A NULL path checks whether the operation is unconditionally allowed.
 int kernel_ptable_darwin_sandbox_path(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxPathOp op,
@@ -434,6 +434,7 @@ enum KernelDarwinSandboxShmOp {
 };
 int kernel_ptable_darwin_sandbox_shm(KernelProcessTable *table, int32_t pid,
                                     enum KernelDarwinSandboxShmOp op, const char *name);
+int kernel_ptable_darwin_sandbox_fsctl(KernelProcessTable *table, int32_t pid, uint32_t command);
 static inline uint32_t kernel_darwin_pid_version(uint64_t identity) {
     return identity ? (uint32_t)((identity - 1) % INT32_MAX) + 1 : 0;
 }
