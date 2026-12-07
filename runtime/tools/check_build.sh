@@ -7,7 +7,7 @@
 # below gives the paths changed since the merge base with CHECK_BASE (committed or not, and new
 # files), with one line that says which letters and for which paths; a path the table does not
 # know checks the development level. --all-quick is the development level: everything builds on
-# every host (A B C D G W), the unit tests pass (E X), the Linux worker runs its guests (L), and
+# every host (A B C D G W), core/ compiles for wasm32 (V), the unit tests pass (E X), the Linux worker runs its guests (L), and
 # the golden snapshots restore (R). --full adds the slow checks that run guests under wine (S N M)
 # and the external conformance suites (U), and it is the level for merging into the main branch;
 # CI runs one job --all-quick and one job S N M with wine.
@@ -33,6 +33,8 @@
 # L  Linux x86-64 worker builds and runs guest programs (x86-64 Linux host; zig builds the guest
 #    programs), and tools/globals.txt says whose each of its writable globals is
 #    (tools/check_globals.sh). Skipped on other machines.
+# V  core/ compiles for wasm32 with the WebAssembly host (tools/build_wasm.sh, zig; refactor/34-wasm.md,
+#    M0): every unit of target wasm32-core, with -Werror
 # K  leak checks (tests/leak/run.sh): the Linux x86-64 worker built with LeakSanitizer runs L's guest
 #    programs, and every process it is checks its heap as it ends; fails on a leak. Needs an x86-64
 #    Linux host, zig as L, and LEAK_CC (default: clang) with a LeakSanitizer that survives a fork of
@@ -96,8 +98,8 @@
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-quick=ABCDEGWXLR
-full=ABCDEGWXLKSNMRU
+quick=ABCDEGVWXLR
+full=ABCDEGVWXLKSNMRU
 
 # What a changed path makes the default level check: the first pattern that matches it decides,
 # "*" being the development level (--all-quick) and "-" none. Patterns are the shell's, on paths
@@ -134,6 +136,8 @@ runtime/host/linux/leak_check.*     ALK
 runtime/host/posix/*                ABEGLR
 runtime/host/linux/*                AELR
 runtime/host/darwin/*               BG
+runtime/host/wasm/*                 V
+runtime/tools/build_wasm.sh         V
 runtime/host/win32/snapshot*        CDWSRM
 runtime/host/win32/*                CDWS
 runtime/worker/linux_*              LR
@@ -383,6 +387,16 @@ check_D() {
     else
         sed 's/^/    /' "$out/D.log" | tail -n 30
         fail D "Windows ARM64 worker"
+    fi
+}
+
+check_V() {
+    need_zig V || return 0
+    if ZIG="$zig" sh "$runtime/tools/build_wasm.sh" "$out/V" >"$out/V.log" 2>&1; then
+        pass V
+    else
+        sed 's/^/    /' "$out/V.log" | tail -n 30
+        fail V "core/ for wasm32"
     fi
 }
 
@@ -723,8 +737,8 @@ report_stage() {
 }
 
 started=$(now)
-run_stage A B G C D E W X
-report_stage A B G C D E W X
+run_stage A B G C D V E W X
+report_stage A B G C D V E W X
 run_stage L K S N M
 report_stage L K S N M
 run_stage R

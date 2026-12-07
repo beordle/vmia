@@ -355,19 +355,29 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 
 errno 这一层挡住了后面所有的错误。
 
-第二轮（`09813e0` 之后）：`core/errno_map.h` 拆成 `core/linux_errno.h`（只有 Linux 的 errno 常量，标准 C）和宿主错误码的换算（只剩宿主代码和 `core/net/socket.c` 用）。按 `wasm32-wasi` 逐个编译 `core/` 的 105 个文件，95 个失败，原因只剩两个：94 个找不到 `host_sync_host.h`（每个宿主各自提供锁，还没有 `host/wasm`），1 个用了不在标准 C 里的 `strnlen`（`core/instance/control.c`）。这两层清掉之后才看得到下一层，所以"`core/` 能编译成 wasm"仍未验证。
+第二轮（`09813e0` 之后）：`core/errno_map.h` 拆成 `core/linux_errno.h`（只有 Linux 的 errno 常量，标准 C）和宿主错误码的换算（只剩宿主代码和 `core/net/socket.c` 用）。按 `wasm32-wasi` 逐个编译 `core/` 的 105 个文件，95 个失败，原因只剩两个：94 个找不到 `host_sync_host.h`（每个宿主各自提供锁，还没有 `host/wasm`），1 个用了不在标准 C 里的 `strnlen`（`core/instance/control.c`）。这两层清掉之后才看得到下一层。
+
+第三轮（M0 开始）：有了 `host/wasm`（`host_sync_host.h` 和 `host_sync.c`：M:1 下锁不会被争用，被争用就是 bug，立即停下；条件变量上的等待在"停下、之后重做"做完之前一律停下并说明原因）和 `tools/build_wasm.sh`（目标 `wasm32-core`，与 Linux 构建同样的 `-Wall -Wextra -Werror`），按 `wasm32-wasi` 编译 111 个单元，**110 个通过**。这一轮清掉的 32 位问题：
+
+| 位置 | 问题 | 改法 |
+| --- | --- | --- |
+| `arch/window.h` | 宿主地址按 47 位算，`uintptr_t` 右移 47 位在 32 位宿主上未定义 | `GUEST_WINDOW_HOST_BITS` 在 32 位宿主上是 32，移位先转成 `uint64_t` |
+| `core/fs/fs.h` 的 `KernelFsNode.handle` | `uintptr_t`，tmpfs 把"代数 << 32 \| 下标"放进去，32 位宿主上丢掉代数 | 改成 `uint64_t`，各宿主一样 |
+| `core/fs/procfs.c` | 为了 CPU 数包含宿主的 `<unistd.h>`；wasi-libc 的 `lseek` 是宏，撞上 `ops->lseek(` | CPU 数由宿主给（`host_online_cpus`，`core/host_sync.h`），wasm 宿主是 1；`procfs.c` 不再包含 `<unistd.h>` |
+
+剩下的一个是 `core/net/socket.c`：它就是宿主的 socket 实现（BSD socket、`poll`、WSA），放错了地方，要按 06-hosts 第 6.1 节移到宿主层。**决定放到 M4 再拆**：那时有第三种实现（浏览器经 WebSocket 的中继），接口按三种实现来定。在那之前它在 `sources.txt` 的 `[core-host-sockets]` 一节，除 wasm 之外的目标都带它，`wasm32-core` 不带，所以 M0 按"`core/` 除 socket 外全部编译通过"收尾。编译通过不等于 32 位上行为正确：把指针放进 64 位整数再取回、按 64 位假设的结构体大小，要等能运行之后由测试发现。
 
 ## 13. 顺序
 
-先打通，再求快。每一步都在 Linux 上做、用现有测试验证。
+先打通，再求快。每一步都在 Linux 上做、用现有测试验证。M1 和 M2 互不依赖，并行推进：M2 先用不会阻塞的小程序在 Node 里跑通 `vmia.wasm`。
 
 | 步骤 | 内容 | 完成的标准 |
 | --- | --- | --- |
-| **M0** | `core/` 编译成 wasm32：最小的 `host/wasm`（锁、时钟、内存）；换掉不在标准 C 里的函数；`core/net/socket.c` 的宿主 socket 部分移到宿主层；逐层清掉 32 位指针的问题 | `core/` 全部编译通过，32 位指针问题有一份清单 |
-| **M1** | 阻塞改成"停下、之后重做"，先在 Linux 原生的 1:1 模型里（第 7.4 节第 1 步）；core 访问 guest 内存收口到访问函数（第 4.3 节） | 原生的全部检查照样通过。这一步对单进程的 iOS 方案（22）同样有用 |
+| **M0** | `core/` 编译成 wasm32：最小的 `host/wasm`（锁、时钟）；逐层清掉 32 位问题 | `core/` 除 `socket.c` 外全部编译通过（第 12 节）。完成 |
+| **M1** | 阻塞改成"停下、之后重做"，先在 Linux 原生的 1:1 模型里（第 7.4 节第 1 步），**从 pipe 的读写（重试型）切入**打通机制，再逐类推进；core 访问 guest 内存收口到访问函数（第 4.3 节） | 原生的全部检查照样通过。这一步对单进程的 iOS 方案（22）同样有用 |
 | **M2** | x86-64 前端、IR 和解释器（`x86-64-v2` 加 x87），组成 `vmia.wasm`，先在 Node 里跑；M:1 执行上下文；预载的 rootfs | 随机指令差分测试和原生逐条一致；`busybox sh -c 'ls / \| wc -l'` 的输出和原生一致 |
 | **M3** | wasm 第 1 层（第 5.6 节），翻译结果持久化 | 第一组性能数字：和原生交替运行比较，用 gex 作参考线（只运行它，不用它的代码） |
-| **M4** | 浏览器宿主：终端、中继网络（出网和反向代理）、两档地址空间 | Chrome 和 Safari 里能打开 shell |
+| **M4** | 浏览器宿主：终端、中继网络（出网和反向代理）、两档地址空间；按 06-hosts 第 6.1 节把 `core/net/socket.c` 拆成 core 语义和宿主实现（POSIX、Winsock、中继三种） | Chrome 和 Safari 里能打开 shell |
 | **M5** | 快照从 Linux 原生到浏览器 | 在原生上打的快照在浏览器里恢复，这是 vmia 独有的能力 |
 | **M6** | 32 位兼容模式（`claude/compat32-wip` 的解码和旧指令模拟可以复用）、Wine 命令行程序；然后图形、声音、输入 | Wine 的命令行程序能跑；游戏是展示，不是核心价值 |
 
