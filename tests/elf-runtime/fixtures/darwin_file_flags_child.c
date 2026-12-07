@@ -1,3 +1,4 @@
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -24,6 +25,40 @@ static int verify_other_process(int parent, int directory) {
     return waitpid(child, &status, 0) != child || status != 0;
 }
 
+static int verify_sandbox_flags(int parent, int blocked, int allowed, const char *path) {
+    struct SandboxProfile;
+    void *library = dlopen("/usr/lib/libsandbox.1.dylib", RTLD_LAZY);
+    if (!library) return 1;
+    struct SandboxProfile *(*compile)(const char *, void *, char **) = dlsym(library, "sandbox_compile_string");
+    int (*apply)(struct SandboxProfile *) = dlsym(library, "sandbox_apply");
+    void (*release)(struct SandboxProfile *) = dlsym(library, "sandbox_free_profile");
+    if (!compile || !apply || !release) return 1;
+
+    char alias[128], source[512];
+    snprintf(alias, sizeof(alias), "%s/alias", path);
+    if (symlink("marked", alias)) return 1;
+    snprintf(source, sizeof(source),
+             "(version 1) (allow default) (allow file-write-setugid job-creation system-kas-info) "
+             "(deny file-write-flags (subpath \"%s/marked\"))", path);
+    char *error = NULL;
+    struct SandboxProfile *profile = compile(source, NULL, &error);
+    if (!profile) return 1;
+    int result = apply(profile);
+    release(profile);
+    if (result) return 1;
+
+    int alias_fd = open(alias, O_SEARCH | O_CLOEXEC);
+    struct stat status;
+    if (alias_fd < 0 || fchflags(alias_fd, SF_NOUNLINK) != -1 || errno != EPERM ||
+        fchflags(blocked, SF_NOUNLINK) != -1 || errno != EPERM || fstat(blocked, &status) ||
+        status.st_flags & SF_NOUNLINK) return 1;
+    if (fchflags(allowed, SF_NOUNLINK) || fstat(allowed, &status) || !(status.st_flags & SF_NOUNLINK) ||
+        fchflags(allowed, 0) || renameat(parent, "other", blocked, "moved") ||
+        fchflags(allowed, SF_NOUNLINK) != -1 || errno != EPERM || renameat(blocked, "moved", parent, "other"))
+        return 1;
+    return close(alias_fd) || unlinkat(parent, "alias", 0);
+}
+
 int main(void) {
     char path[] = "/vmia-nounlink.XXXXXX";
     if (!mkdtemp(path)) return 1;
@@ -38,8 +73,10 @@ int main(void) {
     if (renameat(parent, "marked", parent, "renamed") != -1 || errno != EPERM ||
         renameat(parent, "other", parent, "marked") != -1 || errno != EPERM ||
         verify_other_process(parent, directory)) return 4;
-    if (fchflags(directory, 0) || fstat(directory, &status) || (status.st_flags & SF_NOUNLINK) ||
-        renameat(parent, "marked", parent, "renamed") || unlinkat(parent, "renamed", AT_REMOVEDIR) ||
+    if (fchflags(directory, 0) || fstat(directory, &status) || (status.st_flags & SF_NOUNLINK)) return 5;
+    int allowed = openat(parent, "other", O_SEARCH | O_CLOEXEC);
+    if (allowed < 0 || verify_sandbox_flags(parent, directory, allowed, path) || close(allowed)) return 7;
+    if (renameat(parent, "marked", parent, "renamed") || unlinkat(parent, "renamed", AT_REMOVEDIR) ||
         unlinkat(parent, "other", AT_REMOVEDIR) || close(directory) || close(parent) ||
         unlinkat(AT_FDCWD, path, AT_REMOVEDIR)) return 5;
     static const char message[] = "Darwin child wrote this\n";

@@ -1,12 +1,13 @@
 #include "sandbox.h"
 #include "core/errno_map.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 enum {
     HEADER_SIZE = 16, NODE_SIZE = 8, BRANCH = 0, TERMINAL = 1,
     MATCH_END = 0x00, LONG_LITERAL = 0x04, ACCEPT = 0x0a, CONCAT = 0x0f,
-    LITERAL_BASE = 0x40, ALTERNATIVE_BASE = 0x80, MAX_NAME_DEPTH = 16,
+    LITERAL_BASE = 0x40, ALTERNATIVE_BASE = 0x80, MAX_PATTERN_DEPTH = 16,
 };
 
 static unsigned read16(const uint8_t *p) {
@@ -38,14 +39,47 @@ int darwin_sandbox_profile_decode(const uint8_t *bytes, size_t size, DarwinSandb
 typedef struct {
     size_t consumed;
     int matched;
-} NameMatch;
+} PatternMatch;
+
+typedef struct {
+    const uint8_t *bytes;
+    size_t length;
+    int case_insensitive;
+} PatternInput;
+
+static unsigned ascii_lower(unsigned byte) {
+    return byte >= 'A' && byte <= 'Z' ? byte + ('a' - 'A') : byte;
+}
+
+static int match_literal(const uint8_t *code, size_t size, const PatternInput *input, PatternMatch *match) {
+    if (input->case_insensitive) {
+        // Check the entire pattern even after a mismatch. A later branch must not turn
+        // an unsupported comparison into a successful policy decision.
+        for (size_t i = 0; i < size; ++i)
+            if (code[i] & 0x80) return -LINUX_EOPNOTSUPP;
+    }
+    if (!match->matched) return 0;
+    if (size > input->length - match->consumed) {
+        match->matched = 0;
+        return 0;
+    }
+    const uint8_t *start = input->bytes + match->consumed;
+    if (input->case_insensitive) {
+        for (size_t i = 0; i < size; ++i)
+            match->matched &= ascii_lower(code[i]) == ascii_lower(start[i]);
+    } else {
+        match->matched = memcmp(code, start, size) == 0;
+    }
+    if (match->matched) match->consumed += size;
+    return 0;
+}
 
 // A branch tests its suffix after the pending literal. When it falls through to its sibling,
 // the sibling starts from the last prefix committed by CONCAT.
-static int match_name(const uint8_t *code, size_t size, const char *name, size_t length,
-                      NameMatch prefix, unsigned depth) {
-    if (depth >= MAX_NAME_DEPTH) return -LINUX_EOPNOTSUPP;
-    NameMatch pending = prefix;
+static int match_pattern(const uint8_t *code, size_t size, const PatternInput *input,
+                         PatternMatch prefix, unsigned depth) {
+    if (depth >= MAX_PATTERN_DEPTH) return -LINUX_EOPNOTSUPP;
+    PatternMatch pending = prefix;
     int has_pending = 0, matched = 0;
     for (size_t i = 0; i < size;) {
         unsigned opcode = code[i++];
@@ -56,14 +90,14 @@ static int match_name(const uint8_t *code, size_t size, const char *name, size_t
             continue;
         }
         if (opcode == MATCH_END) {
-            pending.matched = pending.matched && pending.consumed == length;
+            pending.matched = pending.matched && pending.consumed == input->length;
             has_pending = 1;
             continue;
         }
         if (opcode >= ALTERNATIVE_BASE) {
             size_t span = opcode - ALTERNATIVE_BASE + 1;
             if (span > size - i) return -LINUX_EINVAL;
-            int result = match_name(code + i, span, name, length, pending, depth + 1);
+            int result = match_pattern(code + i, span, input, pending, depth + 1);
             if (result < 0) return result;
             matched |= result;
             i += span;
@@ -80,12 +114,8 @@ static int match_name(const uint8_t *code, size_t size, const char *name, size_t
             span = opcode - LITERAL_BASE + 1;
         }
         if (span > size - i) return -LINUX_EINVAL;
-        if (pending.matched) {
-            if (span > length - pending.consumed || memcmp(code + i, name + pending.consumed, span))
-                pending.matched = 0;
-            else
-                pending.consumed += span;
-        }
+        int result = match_literal(code + i, span, input, &pending);
+        if (result < 0) return result;
         i += span;
         has_pending = 1;
     }
@@ -99,60 +129,98 @@ static int terminal_decision(const uint8_t *node) {
     return node[1] == 1 || node[1] == 5 ? 1 : -LINUX_EOPNOTSUPP;
 }
 
-static int check_name(const DarwinSandboxProfile *profile, const uint8_t *node, const char *name, size_t length) {
+static int check_pattern(const DarwinSandboxProfile *profile, const uint8_t *node, const PatternInput *input) {
     size_t offset = profile->data + read16(node + 2) * 8;
     if (offset >= profile->size || profile->size - offset < 2) return -LINUX_EINVAL;
     unsigned size = read16(profile->bytes + offset);
     if (size > profile->size - offset - 2) return -LINUX_EINVAL;
-    return match_name(profile->bytes + offset + 2, size, name, length, (NameMatch){0, 1}, 0);
+    return match_pattern(profile->bytes + offset + 2, size, input, (PatternMatch){0, 1}, 0);
 }
 
 unsigned darwin_sandbox_mach_lookup_operation(unsigned schema) {
     return schema == DARWIN_SANDBOX_MACOS_25A362 ? 95 : 0;
 }
 
-int darwin_sandbox_check_mach_profile(const DarwinSandboxProfile *profile, unsigned schema) {
-    enum { STORAGE_CLASS_MAP = 193 };
+unsigned darwin_sandbox_file_flags_operation(unsigned schema) {
+    return schema == DARWIN_SANDBOX_MACOS_25A362 ? 35 : 0;
+}
+
+static const uint8_t *operation_entry(const DarwinSandboxProfile *profile, unsigned operation) {
+    unsigned index = read16(profile->bytes + HEADER_SIZE + 2 * operation);
+    return profile->bytes + profile->nodes + index * NODE_SIZE;
+}
+
+int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsigned schema) {
+    enum { STORAGE_CLASS_MAP = 193, MACH_RULE = 1, PATH_RULE = 2 };
     unsigned lookup = darwin_sandbox_mach_lookup_operation(schema);
+    unsigned flags = darwin_sandbox_file_flags_operation(schema);
     if (!lookup || !profile->bytes || profile->operations != 195 || read16(profile->bytes)) return -LINUX_EOPNOTSUPP;
     for (unsigned i = 0; i < profile->operations; ++i) {
-        if (i == lookup) continue;
-        unsigned node = read16(profile->bytes + HEADER_SIZE + i * 2);
-        int action = terminal_decision(profile->bytes + profile->nodes + node * NODE_SIZE);
+        if (i == lookup || i == flags) continue;
+        int action = terminal_decision(operation_entry(profile, i));
         // The compiler denies this platform-only classifier by default. VMIA cannot assign
         // a vnode the storage classes produced by this mapping, so a plain deny is satisfied.
         if (i == STORAGE_CLASS_MAP && action == 1) continue;
         // Every other operation outside the installed hooks must allow unconditionally.
         if (action) return -LINUX_EOPNOTSUPP;
     }
-    for (unsigned i = 0; i < profile->node_count; ++i) {
+    // Classify each node by the hooks that can enforce its entire forward graph.
+    // A path predicate inside a Mach rule cannot be treated as a name mismatch.
+    uint8_t *coverage = calloc(profile->node_count, sizeof(*coverage));
+    if (!coverage) return -LINUX_ENOMEM;
+    for (unsigned i = profile->node_count; i-- > 0;) {
         const uint8_t *node = profile->bytes + profile->nodes + i * NODE_SIZE;
         if (node[0] == TERMINAL) {
-            if (terminal_decision(node) < 0) return -LINUX_EOPNOTSUPP;
+            if (terminal_decision(node) >= 0) coverage[i] = MACH_RULE | PATH_RULE;
             continue;
         }
-        // The compiler emits these acyclic name graphs in forward order.
-        if (!darwin_sandbox_is_name_filter(node[1]) || read16(node + 4) <= i || read16(node + 6) <= i)
-            return -LINUX_EOPNOTSUPP;
-        int result = check_name(profile, node, "", 0);
-        if (result < 0) return result;
+        unsigned yes = read16(node + 4), no = read16(node + 6);
+        if (yes <= i || no <= i) continue;
+        int path = node[1] == DARWIN_SANDBOX_PATH;
+        if (!path && !darwin_sandbox_is_name_filter(node[1])) continue;
+        const PatternInput empty = {.bytes = (const uint8_t *)"", .case_insensitive = path};
+        if (check_pattern(profile, node, &empty) >= 0)
+            coverage[i] = (path ? PATH_RULE : MACH_RULE) & coverage[yes] & coverage[no];
     }
-    return 0;
+    unsigned lookup_node = read16(profile->bytes + HEADER_SIZE + lookup * 2);
+    unsigned flags_node = read16(profile->bytes + HEADER_SIZE + flags * 2);
+    int supported = (coverage[lookup_node] & MACH_RULE) && (coverage[flags_node] & PATH_RULE);
+    free(coverage);
+    return supported ? 0 : -LINUX_EOPNOTSUPP;
 }
 
-int darwin_sandbox_name_decision(const DarwinSandboxProfile *profile, unsigned operation,
-                                  unsigned filter, const char *name) {
-    if (!profile->bytes || operation >= profile->operations || !darwin_sandbox_is_name_filter(filter))
-        return -LINUX_EINVAL;
+static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigned operation,
+                                    unsigned filter, const PatternInput *input) {
+    if (!profile->bytes || operation >= profile->operations) return -LINUX_EINVAL;
     unsigned index = read16(profile->bytes + HEADER_SIZE + operation * 2);
-    size_t length = strlen(name);
     for (unsigned steps = 0; steps < profile->node_count; ++steps) {
         const uint8_t *node = profile->bytes + profile->nodes + index * NODE_SIZE;
         if (node[0] == TERMINAL) return terminal_decision(node);
-        if (!darwin_sandbox_is_name_filter(node[1])) return -LINUX_EOPNOTSUPP;
-        int match = node[1] == filter ? check_name(profile, node, name, length) : 0;
+        if (filter == DARWIN_SANDBOX_PATH ? node[1] != DARWIN_SANDBOX_PATH : !darwin_sandbox_is_name_filter(node[1]))
+            return -LINUX_EOPNOTSUPP;
+        int match = node[1] == filter ? check_pattern(profile, node, input) : 0;
         if (match < 0) return match;
         index = read16(node + (match ? 4 : 6));
     }
     return -LINUX_EINVAL;
+}
+
+int darwin_sandbox_name_decision(const DarwinSandboxProfile *profile, unsigned operation,
+                                 unsigned filter, const char *name) {
+    if (!darwin_sandbox_is_name_filter(filter)) return -LINUX_EINVAL;
+    const PatternInput input = {(const uint8_t *)name, strlen(name), 0};
+    return sandbox_pattern_decision(profile, operation, filter, &input);
+}
+
+int darwin_sandbox_path_decision(const DarwinSandboxProfile *profile, unsigned operation,
+                                 const char *path) {
+    if (!profile->bytes || operation >= profile->operations) return -LINUX_EINVAL;
+    const uint8_t *entry = operation_entry(profile, operation);
+    if (entry[0] == TERMINAL) return terminal_decision(entry);
+    if (!path) return 1;
+    if (path[0] != '/') return -LINUX_EINVAL;
+    const PatternInput input = {(const uint8_t *)path, strlen(path), 1};
+    for (size_t i = 0; i < input.length; ++i)
+        if (input.bytes[i] & 0x80) return -LINUX_EOPNOTSUPP;
+    return sandbox_pattern_decision(profile, operation, DARWIN_SANDBOX_PATH, &input);
 }

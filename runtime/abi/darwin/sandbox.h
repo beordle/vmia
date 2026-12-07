@@ -9,6 +9,7 @@ enum {
     DARWIN_SANDBOX_CHECK = 2,
     DARWIN_SANDBOX_SET_STORAGE_LABEL = 0x105,
     DARWIN_SANDBOX_PROFILE_MAX = 1024 * 1024,
+    DARWIN_SANDBOX_PATH = 1,
     DARWIN_SANDBOX_NAME_GLOBAL = 6,
     DARWIN_SANDBOX_NAME_LOCAL = 7,
     DARWIN_SANDBOX_NAME_XPC = 0x32,
@@ -33,7 +34,8 @@ typedef struct {
 
 int darwin_sandbox_profile_decode(const uint8_t *bytes, size_t size, DarwinSandboxProfile *profile);
 unsigned darwin_sandbox_mach_lookup_operation(unsigned schema);
-int darwin_sandbox_check_mach_profile(const DarwinSandboxProfile *profile, unsigned schema);
+unsigned darwin_sandbox_file_flags_operation(unsigned schema);
+int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsigned schema);
 static inline int darwin_sandbox_is_name_filter(uint64_t type) {
     return type == DARWIN_SANDBOX_NAME_GLOBAL || type == DARWIN_SANDBOX_NAME_LOCAL ||
            type == DARWIN_SANDBOX_NAME_XPC;
@@ -42,5 +44,9 @@ static inline int darwin_sandbox_is_name_filter(uint64_t type) {
 // or a negative errno if the bytes are malformed or a required predicate is unsupported.
 int darwin_sandbox_name_decision(const DarwinSandboxProfile *profile, unsigned operation,
                                   unsigned filter, const char *name);
+// The caller supplies the resolved, absolute guest path. Matching folds ASCII case.
+// A NULL path tests whether the operation is unconditionally allowed.
+int darwin_sandbox_path_decision(const DarwinSandboxProfile *profile, unsigned operation,
+                                const char *path);
 
 #endif

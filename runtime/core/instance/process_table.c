@@ -1902,7 +1902,7 @@ int kernel_ptable_install_darwin_sandbox(KernelProcessTable *table, int32_t pid,
     KernelPidTable *records = table->records;
     DarwinSandboxProfile profile;
     int result = darwin_sandbox_profile_decode(bytes, size, &profile);
-    if (!result) result = darwin_sandbox_check_mach_profile(&profile, records->darwin_sandbox_schema);
+    if (!result) result = darwin_sandbox_check_guest_profile(&profile, records->darwin_sandbox_schema);
     if (result) return result;
 
     lock(table);
@@ -1960,6 +1960,27 @@ int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observ
                 result = darwin_sandbox_name_decision(&profile,
                     darwin_sandbox_mach_lookup_operation(records->darwin_sandbox_schema), filter, name);
             if (result < 0) result = 1; // installed policy with an undecidable request remains restrictive
+        }
+    }
+    unlock(table);
+    return result;
+}
+
+int kernel_ptable_darwin_sandbox_file_flags(KernelProcessTable *table, int32_t pid, const char *path) {
+    if (!table) return 0;
+    KernelPidTable *records = table->records;
+    lock(table);
+    const KernelPidRecord *process = live_process(records, pid);
+    int result = -LINUX_ESRCH;
+    if (process && !process->exiting) {
+        result = 0;
+        if (process->darwin_sandbox) {
+            const KernelDarwinSandboxPolicy *policy = &records->darwin_sandbox_policies[process->darwin_sandbox - 1];
+            DarwinSandboxProfile profile;
+            result = darwin_sandbox_profile_decode(policy->bytes, policy->size, &profile);
+            if (!result) result = darwin_sandbox_path_decision(&profile,
+                darwin_sandbox_file_flags_operation(records->darwin_sandbox_schema), path);
+            if (result < 0) result = 1;
         }
     }
     unlock(table);
