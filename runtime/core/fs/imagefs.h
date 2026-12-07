@@ -73,6 +73,12 @@ typedef struct {
     size_t size;
     size_t count;       // records
     size_t record_size; // 24 (ELFROOT1), 32 (ELFROOT2) or 40 (ELFROOT3)
+    // The host's handle of the image file (MmSource.host_file: what a private mapping of it maps),
+    // -1 for none (kernel_imagefs_init): with one, a regular file's bytes are that file's from their
+    // offset (KernelFileOps.backing), which the loader maps instead of copying where they lie as its
+    // host maps (core/mm/image.h). The host sets it after kernel_imagefs_init, and keeps it open while
+    // the file system is mounted.
+    int64_t host_file;
 } KernelImageFs;
 
 // Checks the whole image (the format above, every offset and length in bounds) and makes `fs` the

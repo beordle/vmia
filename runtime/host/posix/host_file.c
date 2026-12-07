@@ -1219,9 +1219,13 @@ const KernelSnapshotFileKind host_file_snapshot_kinds[2] = {
 };
 
 // A host file's bytes are its own, from its start (KernelFileOps.backing).
-static int file_backing(void *obj, int64_t *host_file, uint64_t *offset) {
-    *host_file = ((const HostFile *)obj)->fd;
+static int file_backing(void *obj, int64_t *host_file, uint64_t *offset, uint64_t *size) {
+    struct stat status;
+    int fd = ((const HostFile *)obj)->fd;
+    if (fstat(fd, &status) || !S_ISREG(status.st_mode)) return -LINUX_ENODEV;
+    *host_file = fd;
     *offset = 0;
+    *size = (uint64_t)status.st_size;
     return 0;
 }
 
@@ -1230,6 +1234,7 @@ const KernelFileOps host_file_ops = {
     .reopen = reopen_pipe,
 #endif
     .concurrent = 1,
+    .host_identity = 1,
     .scope = KSCOPE_DESCRIPTION,
     .waits = 1,
     .snapshot = file_snapshot,

@@ -6,11 +6,13 @@
 #include "check.h"
 #include "guest_calls.h"
 #include "dir_fs.h"
+#include "core/fs/imagefs.h"
 #include "core/fs/tmpfs.h"
 #include "core/instance/instance.h"
 #include "core/mm/image.h"
 #include "core/mm/mm.h"
 
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -55,6 +57,9 @@ static const MmHost mappings = {.map = host_map, .unmap = host_unmap, .protect =
 // A host that maps a file's pages wherever a page of it starts (MmHost.file_granule), as Linux.
 static const MmHost page_mappings = {.map = host_map, .unmap = host_unmap, .protect = host_protect,
                                      .file_granule = 4096};
+// A host that maps files only in granules of 64 KiB, as Windows.
+static const MmHost granule_mappings = {.map = host_map, .unmap = host_unmap, .protect = host_protect,
+                                        .file_granule = 65536};
 
 // ---- The instance, with a broker that holds a duplicate of each handle --------------------------
 
@@ -161,6 +166,8 @@ static Loaded load_as(const char *path, Instance *with, int change_after_read, i
         uint64_t filled = plan.file_segments[i].size, lead = address & (guest.page_size - 1);
         if (filled && (offset & (guest.page_size - 1)) == lead) address -= lead, offset -= lead, filled += lead;
         uint64_t start = address - low;
+        // Between segments: what the caller unmaps (kernel_image_load); a view shows other bytes there.
+        if (direct) at = start;
         for (; at < start; ++at) CHECK_EQ(memory[at], 0);
         CHECK_EQ(memcmp(memory + start, bytes.data + offset, (size_t)filled), 0);
         at = start + filled;
@@ -291,9 +298,9 @@ int main(void) {
     CHECK(kernel_object_same(direct.object, again.object));
     KernelImageKey key;
     int persistent = 0;
-    KernelObjectKey name;
-    CHECK_EQ(kernel_object_key(instance->objects, direct.object, &name), 0);
-    CHECK_EQ(kernel_image_identity(instance, name.key[0], name.key[1], &key, &persistent), 0);
+    KernelObjectKey name_key_unused;
+    CHECK_EQ(kernel_object_key(instance->objects, direct.object, &name_key_unused), 0);
+    CHECK_EQ(kernel_image_identity(instance, name_key_unused.key[0], name_key_unused.key[1], &key, &persistent), 0);
     CHECK_EQ(persistent, 1);
     // Once no process maps it (`third` still did, from the copy), it is not live.
     CHECK_EQ(mm_unmap(&space, third.base, third.span), 0);
@@ -306,6 +313,59 @@ int main(void) {
     Loaded copied = load_as("/tmp/true", instance, 0, 0);
     CHECK(!file_pages_at(copied.base));
     CHECK_EQ(kind_of(copied.object), KERNEL_OBJECT_IMAGE);
+    space.host = &mappings;
+
+    // An image file system's file, its bytes at 64 KiB into the pack and room after them
+    // (runtime/tools/pack_rootfs.py), through a host that maps files only in granules of 64 KiB: one
+    // view of the pack from the file's start, the segments out of place copied in (ls's writable
+    // data lies a page further in memory than in the file, as linkers lay it out).
+    KernelFileBytes program;
+    CHECK_EQ(kernel_files_load(&files, "/ls", &program, NULL), 0);
+    enum { DATA = 65536 };
+    size_t room = (program.size + 2 * DATA) & ~(size_t)(DATA - 1), pack_size = DATA + room;
+    unsigned char *pack = calloc(1, pack_size);
+    static const char name[] = "/ls";
+    memcpy(pack, "ELFROOT3", 8);
+    uint64_t header[2] = {1, 24 + 40 + sizeof(name)};
+    memcpy(pack + 8, header, sizeof(header));
+    uint64_t record[3] = {24 + 40, DATA, program.size};
+    uint32_t record_mode[4] = {0100755, 0, 0, 0};
+    memcpy(pack + 24, record, sizeof(record));
+    memcpy(pack + 48, record_mode, sizeof(record_mode));
+    memcpy(pack + 64, name, sizeof(name));
+    memcpy(pack + DATA, program.data, program.size);
+    char pack_path[64];
+    snprintf(pack_path, sizeof(pack_path), "%s.pack", scratch_directory);
+    int pack_fd = open(pack_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(pack_fd >= 0 && write(pack_fd, pack, pack_size) == (ssize_t)pack_size);
+    free(pack);
+    kernel_file_bytes_release(&program);
+    unlink(pack_path);
+    const unsigned char *pack_view = mmap(NULL, pack_size, PROT_READ, MAP_SHARED, pack_fd, 0);
+    static KernelImageFs image_fs;
+    CHECK(pack_view != MAP_FAILED && kernel_imagefs_init(&image_fs, pack_view, pack_size) == 0);
+    image_fs.host_file = pack_fd;
+    CHECK(kernel_files_mount(&files, "/pack", kernel_indexfs_ops_of(&image_fs.index), &image_fs.index,
+                             kernel_imagefs_root(&image_fs), KERNEL_MOUNT_READ_ONLY) != NULL);
+    space.host = &granule_mappings;
+    before = views;
+    held = holds;
+    Loaded packed = load_as("/pack/ls", instance, 0, 1);
+    CHECK_EQ(views, before + 1);
+    CHECK_EQ(holds, held);
+    CHECK(file_pages_at(packed.base));
+    CHECK_EQ(kind_of(packed.object), KERNEL_OBJECT_IMAGE);
+    CHECK_EQ(kernel_object_key(instance->objects, packed.object, &name_key_unused), 0);
+    // Not a host file's identity: not kept for later instances.
+    CHECK_EQ(kernel_image_identity(instance, name_key_unused.key[0], name_key_unused.key[1], &key, &persistent), 0);
+    CHECK_EQ(persistent, 0);
+    CHECK_EQ(mm_unmap(&space, packed.base, packed.span), 0);
+    // Without the pack's handle, the file is copied.
+    image_fs.host_file = -1;
+    before = views;
+    Loaded unmapped = load_as("/pack/ls", instance, 0, 0);
+    CHECK(!file_pages_at(unmapped.base));
+    CHECK_EQ(mm_unmap(&space, unmapped.base, unmapped.span), 0);
     space.host = &mappings;
 
     // Without an instance, every load copies.
