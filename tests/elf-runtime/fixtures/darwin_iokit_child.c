@@ -16,6 +16,33 @@ static int verify_iterator(io_iterator_t iterator, uint64_t expected) {
     return IOObjectRelease(iterator) != KERN_SUCCESS;
 }
 
+static int verify_properties(io_registry_entry_t root, io_registry_entry_t resources) {
+    CFTypeRef service = IORegistryEntryCreateCFProperty(resources, CFSTR("IOKit"), NULL, 0);
+    if (!service || !CFEqual(service, CFSTR("IOService"))) return 1;
+    CFRelease(service);
+
+    CFMutableDictionaryRef snapshot;
+    if (IORegistryEntryCreateCFProperties(resources, &snapshot, NULL, 0)) return 1;
+    const void *value = CFDictionaryGetValue(snapshot, CFSTR("IOKit"));
+    if (!value || !CFEqual(value, CFSTR("IOService"))) return 1;
+    CFRelease(snapshot);
+    if (IORegistryEntryCreateCFProperties(root, &snapshot, NULL, 0) || CFDictionaryGetCount(snapshot)) return 1;
+    CFRelease(snapshot);
+
+    IOOptionBits options = kIORegistryIterateRecursively | kIORegistryIterateParents;
+    CFDataRef model = IORegistryEntrySearchCFProperty(resources, kIOServicePlane, CFSTR("model"), NULL, options);
+    if (!model || CFGetTypeID(model) != CFDataGetTypeID() || CFDataGetLength(model) != sizeof("VMIA") ||
+        memcmp(CFDataGetBytePtr(model), "VMIA", sizeof("VMIA"))) return 1;
+    CFRelease(model);
+    service = IORegistryEntrySearchCFProperty(root, kIOServicePlane, CFSTR("IOKit"), NULL, kIORegistryIterateRecursively);
+    if (!service || !CFEqual(service, CFSTR("IOService"))) return 1;
+    CFRelease(service);
+
+    return IORegistryEntryCreateCFProperty(resources, CFSTR("model"), NULL, 0) ||
+           IORegistryEntrySearchCFProperty(resources, "VMIAAbsentPlane", CFSTR("model"), NULL, options) ||
+           IORegistryEntrySearchCFProperty(resources, kIOServicePlane, CFSTR("VMIAAbsentProperty"), NULL, options);
+}
+
 int main(void) {
     mach_port_t main_port;
     if (IOMainPort(MACH_PORT_NULL, &main_port) || !main_port) return 1;
@@ -44,8 +71,18 @@ int main(void) {
         verify_iterator(matching, resources_id) ||
         IORegistryEntryGetParentIterator(path_entry, kIOServicePlane, &parents) ||
         verify_iterator(parents, platform_id)) return 7;
+    if (verify_properties(root, path_entry)) return 8;
+    CFMutableDictionaryRef resource_match = IOServiceMatching("IOResources");
+    if (!resource_match) return 9;
+    CFDictionarySetValue(resource_match, CFSTR("IOResourceMatch"), CFSTR("IOKit"));
+    if (IOServiceGetMatchingServices(main_port, resource_match, &matching) ||
+        verify_iterator(matching, resources_id)) return 9;
+    resource_match = IOServiceMatching("IOResources");
+    if (!resource_match) return 9;
+    CFDictionarySetValue(resource_match, CFSTR("IOResourceMatch"), CFSTR("VMIAAbsentResource"));
+    if (IOServiceGetMatchingService(main_port, resource_match)) return 9;
     if (IOObjectRelease(root) || IOObjectRelease(platform) || IOObjectRelease(path_entry) ||
-        mach_port_deallocate(mach_task_self(), main_port)) return 8;
+        mach_port_deallocate(mach_task_self(), main_port)) return 10;
 
     static const char message[] = "Darwin child wrote this\n";
     return write(9, message, sizeof(message) - 1) != sizeof(message) - 1;

@@ -43,7 +43,7 @@ The core checks `file-map-executable` when a file is first mapped with execute p
 
 Path decisions support literal, prefix and subpath patterns with ASCII case folding. The matcher supports long alternatives and fixed-width byte classes in the compiler's path format. The public Darwin guest evaluates `system-attribute apple-internal` as false. Creation decisions also use the vnode type. A rename or hard link with a pathname source requires the destination rule to allow every supported type because the filesystem may see a different source entry at commit. The core rejects profiles with restrictions outside the operation hooks it supports. The original WindowServer profile still needs additional file, device, and process policy hooks. Guest WindowServer startup and GUI are pending.
 
-Apple's original IOKit framework and `ioreg` can query the VMIA device registry through guest Mach rights. The registry publishes an `IOService` plane with the VMIA platform and `IOResources` entries. It supports path lookup, provider-class matching, parent and child traversal, and stable registry IDs. Display and input drivers have yet to be added to the registry.
+Apple's original IOKit framework and `ioreg` can query the VMIA device registry through guest Mach rights. The registry publishes an `IOService` plane with the VMIA platform and `IOResources` entries. Clients can look up paths, match by provider class or published resource name, traverse the registry, and read binary property snapshots. The platform exposes its model as VMIA and `IOResources` publishes the `IOKit` resource. Display and input drivers have yet to be added to the registry.
 
 ## Native macOS x86-64 worker
 
