@@ -252,5 +252,9 @@ int64_t mm_place(const MmSpace *space, uint64_t start, uint64_t size, unsigned p
 // Where the layout puts a position-independent program in `space`, the `start` its loader asks
 // mm_place for (the layout above).
 uint64_t mm_program_hint(const MmSpace *space);
+// mm_place_with in `space`'s arena, as the layout places what the kernel places there (a guest
+// window's own, MmSpace.use_window_arena): for a loader that maps without the space's host
+// (Windows' in a guest window). MM_ARENA_PROGRAMS for `hint` is the space's mm_program_hint.
+int64_t mm_place_in(const MmSpace *space, uint64_t hint, uint64_t size, MmTake take, void *context);
 
 #endif

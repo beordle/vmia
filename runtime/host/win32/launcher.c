@@ -599,6 +599,30 @@ static int set_serials(Launch *launch, const RunSpec *spec) {
     return 0;
 }
 
+// ELFRUN_WINDOW, an experiment off by default (refactor/22-single-process.md), which the Linux and
+// macOS workers read from their environment: the worker's is empty, so the launcher hands it on as
+// the worker's setting (host/win32/window_memory.h, windows_window_start): "linear:SIZE",
+// "chunked:ARENA:SHIFT", with ELFRUN_WINDOW_SIZE, ELFRUN_WINDOW_ARENA and ELFRUN_WINDOW_SHIFT as
+// those workers take them. NULL: none.
+static const char *window_setting(void) {
+    static char setting[64];
+    char window[16] = "", size[16] = "", arena[16] = "", shift[16] = "";
+    DWORD length = GetEnvironmentVariableA("ELFRUN_WINDOW", window, sizeof(window));
+    if (!length || length >= sizeof(window) || !strcmp(window, "0")) return NULL;
+    if (!strcmp(window, "linear")) {
+        length = GetEnvironmentVariableA("ELFRUN_WINDOW_SIZE", size, sizeof(size));
+        snprintf(setting, sizeof(setting), "linear%s%s", length && length < sizeof(size) ? ":" : "", size);
+        return setting;
+    }
+    if (strcmp(window, "1") && strcmp(window, "chunked")) return window[0] ? strcpy(setting, window) : NULL;
+    DWORD has_arena = GetEnvironmentVariableA("ELFRUN_WINDOW_ARENA", arena, sizeof(arena));
+    DWORD has_shift = GetEnvironmentVariableA("ELFRUN_WINDOW_SHIFT", shift, sizeof(shift));
+    if (!has_arena || has_arena >= sizeof(arena)) strcpy(arena, "64");
+    if (!has_shift || has_shift >= sizeof(shift)) strcpy(shift, "30");
+    snprintf(setting, sizeof(setting), "chunked:%s:%s", arena, shift);
+    return setting;
+}
+
 // Fills `request` from the specification. Returns 0, or the status to exit with.
 static int read_spec(const RunSpec *spec, Request *request) {
     Launch *launch = &request->launch;
@@ -634,6 +658,7 @@ static int read_spec(const RunSpec *spec, Request *request) {
     worker->user = spec->user; // the worker checks the ids (kernel_identity_setup)
     worker->allow_setuid = spec->allow_setuid;
     worker->insn_policy = spec->insn_policy; // and the policy (x86_shadow_configure)
+    worker->window = window_setting();
 
     if (spec->restore) {
         // The snapshot has the program, its arguments, its environment and its CPU.

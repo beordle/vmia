@@ -485,6 +485,13 @@ uint64_t mm_program_hint(const MmSpace *space) {
     return (space->low + (high - space->low) / 3 * 2) & ~(MM_GRANULE - 1);
 }
 
+int64_t mm_place_in(const MmSpace *space, uint64_t hint, uint64_t size, MmTake take, void *context) {
+    uint64_t low, high;
+    arena_of(space, &low, &high);
+    if (hint == MM_ARENA_PROGRAMS) hint = mm_program_hint(space);
+    return seek(space->memory, hint, low, high, size, MM_GRANULE, 0, take, context);
+}
+
 int64_t mm_place(const MmSpace *space, uint64_t start, uint64_t size, unsigned permissions, int fixed) {
     uint64_t low, high, alignment = MM_GRANULE;
     if (fixed) {

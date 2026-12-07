@@ -1,5 +1,6 @@
 #include "fork.h"
 #include "memory.h"
+#include "window_memory.h"
 #include "../../core/errno_map.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -164,10 +165,23 @@ int windows_snapshot_add_memory(WindowsSnapshot *snapshot, const GuestMemory *me
     int error = add_part(snapshot, RESERVATIONS, reservations, reserved * sizeof(*reservations), reservations);
     if (!error) error = add_part(snapshot, REGIONS, regions, count * sizeof(*regions), regions);
     else free(regions);
-    for (size_t index = 0; !error && index < count; ++index)
-        if (copied(regions[index]))
-            error = add_part(snapshot, CONTENTS, (const void *)(uintptr_t)regions[index].start.value,
-                             (size_t)regions[index].size, NULL);
+    // A region's contents where the host has them: in a guest window, in pieces the region may span
+    // (a chunked window's), which a copy puts together.
+    const GuestWindow *window = windows_window();
+    for (size_t index = 0; !error && index < count; ++index) {
+        if (!copied(regions[index])) continue;
+        uint64_t start = regions[index].start.value, size = regions[index].size;
+        if (!window || guest_window_piece(window, start, size) == size) {
+            error = add_part(snapshot, CONTENTS, guest_memory_data(memory, start), (size_t)size, NULL);
+            continue;
+        }
+        unsigned char *copy = malloc((size_t)size);
+        if (!copy || guest_copy_in(memory, start, copy, (size_t)size)) {
+            free(copy);
+            return -LINUX_ENOMEM;
+        }
+        error = add_part(snapshot, CONTENTS, copy, (size_t)size, copy);
+    }
     return error;
 }
 
@@ -339,8 +353,7 @@ int windows_snapshot_restore_memory(const WindowsSnapshotView *view, GuestMemory
     for (size_t index = 0; index < reservations_size / (2 * sizeof(uint64_t)); ++index) {
         uint64_t reservation[2];
         memcpy(reservation, reservations + index * sizeof(reservation), sizeof(reservation));
-        void *base = (void *)(uintptr_t)reservation[0];
-        if (VirtualAlloc(base, (size_t)reservation[1], MEM_RESERVE, PAGE_NOACCESS) != base) return -1;
+        if (windows_reserve_at(reservation[0], reservation[1])) return -1;
     }
     size_t count = regions_size / sizeof(GuestRegion);
     GuestRegion *copy = malloc(count * sizeof(*copy));
@@ -359,15 +372,16 @@ int windows_snapshot_restore_memory(const WindowsSnapshotView *view, GuestMemory
         }
         size_t size;
         contents = next_part(view, contents, CONTENTS, &size);
-        void *start = (void *)(uintptr_t)region.start.value;
         if (!contents || size != region.size || windows_commit(region.start.value, size, PAGE_READWRITE)) {
             free(copy);
             return -1;
         }
-        memcpy(start, contents, size);
+        windows_copy_to_guest(region.start.value, contents, size);
         DWORD native = protection(region.permissions);
+        // Guest code is the engines' to translate: in a guest window nothing runs from its pages.
         if ((native != PAGE_READWRITE && windows_commit(region.start.value, size, native)) ||
-            ((region.permissions & GUEST_EXEC) && !FlushInstructionCache(GetCurrentProcess(), start, size))) {
+            ((region.permissions & GUEST_EXEC) && !windows_window() &&
+             !FlushInstructionCache(GetCurrentProcess(), (void *)(uintptr_t)region.start.value, size))) {
             free(copy);
             return -1;
         }
