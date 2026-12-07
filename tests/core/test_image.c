@@ -315,6 +315,38 @@ int main(void) {
     CHECK_EQ(kind_of(copied.object), KERNEL_OBJECT_IMAGE);
     space.host = &mappings;
 
+    // What a loader that maps memory itself asks (kernel_image_direct): a host file's own bytes from
+    // 0, its length, and no name without an instance; none at all, host_file -1, once a segment's
+    // bytes do not start where its address does on a page, though the file has bytes to map.
+    {
+        KernelFileBytes bytes;
+        GuestFileDescription *file = NULL;
+        CHECK_EQ(kernel_files_load(&files, "/true", &bytes, &file), 0);
+        ElfImage plan = {0};
+        CHECK(elf_plan_executable(bytes.data, bytes.size, GUEST_X86_64, &plan) == NULL);
+        KernelImageFile image = {.bytes = &bytes, .file = file};
+        KernelImageDirect found;
+        CHECK_EQ(kernel_image_direct(&guest, NULL, &image, &plan, guest.page_size, &found), 0);
+        CHECK(found.host_file >= 0);
+        CHECK_EQ(found.at, 0);
+        CHECK_EQ(found.size, bytes.size);
+        CHECK(!kernel_object_valid(found.object));
+        for (size_t i = 0; i < plan.region_count; ++i) {
+            KernelImageSegment segment;
+            kernel_image_segment(&plan, i, guest.page_size, &segment);
+            CHECK_EQ(segment.address & (guest.page_size - 1), 0);
+            CHECK_EQ(segment.end, plan.regions[i].start.value + plan.regions[i].size);
+        }
+        size_t moved = 0;
+        while (!plan.file_segments[moved].size) ++moved;
+        plan.file_segments[moved].offset += 8;
+        CHECK_EQ(kernel_image_direct(&guest, NULL, &image, &plan, guest.page_size, &found), -LINUX_ENOTSUP);
+        CHECK_EQ(found.host_file, -1);
+        elf_plan_destroy(&plan);
+        kernel_file_bytes_release(&bytes);
+        guest_file_release(file);
+    }
+
     // An image file system's file, its bytes at 64 KiB into the pack and room after them
     // (runtime/tools/pack_rootfs.py), through a host that maps files only in granules of 64 KiB: one
     // view of the pack from the file's start, the segments out of place copied in (ls's writable

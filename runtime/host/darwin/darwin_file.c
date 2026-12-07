@@ -584,8 +584,17 @@ static void file_unview(const unsigned char *view, size_t size) {
     host_file_ops.unview(view, size);
 }
 
+// A guest file's bytes are its host file's, for the loader to map them (KernelFileOps.backing).
+static int file_backing(void *object, int64_t *host_file, uint64_t *offset, uint64_t *size) {
+    DarwinFile *file = object;
+    if (file->kind != GUEST_FILE_NATIVE || path_only(file)) return -LINUX_ENODEV;
+    return host_file_ops.backing(inner(file), host_file, offset, size);
+}
+
 const KernelFileOps darwin_file_ops = {
     .scope = KSCOPE_DESCRIPTION,
+    // The stat is the host file's (a serial line's, the one exception, is no regular file).
+    .host_identity = 1,
     .read = file_read,
     .write = file_write,
     .pread = file_pread,
@@ -608,6 +617,7 @@ const KernelFileOps darwin_file_ops = {
     .snapshot = file_snapshot,
     .view = file_view,
     .unview = file_unview,
+    .backing = file_backing,
     .close = file_close,
 };
 
