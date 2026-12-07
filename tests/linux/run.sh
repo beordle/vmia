@@ -104,6 +104,7 @@ sh "$runtime/tools/build_linux.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie -pthread "$fixtures/poll_normal_readiness.c" -o "$out/poll_normal_readiness"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/select_fdset_words.c" -o "$out/select_fdset_words"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/select_timeval.c" -o "$out/select_timeval"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/madvise_discard.c" -o "$out/madvise_discard"
 # Code that changes as it runs, as a JIT compiler's.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
 # The instance broker and the worker's system call filter (host/linux/syscall_filter.h) in real host
@@ -228,6 +229,9 @@ expect shadow-poll-revents-copyout 0 $run --root / "$out/poll_revents_copyout"
 expect shadow-poll-normal-readiness 0 $run --root / "$out/poll_normal_readiness"
 expect shadow-select-fdset-words 0 $run --root / "$out/select_fdset_words"
 expect shadow-select-timeval 0 $run --root / "$out/select_timeval"
+# madvise and mincore as Linux's (core/mm/mm.h, MmHost.advise), natively too: the oracle.
+expect native-madvise-discard 0 "$out/madvise_discard"
+expect shadow-madvise-discard 0 $run --root / "$out/madvise_discard"
 for program in smoke smoke_pie smoke_dynamic; do
     test_name=shadow-$program
     # The broker checks import a sibling's descriptor through the worker's test-only ioctls.
