@@ -255,6 +255,8 @@ static void write_header(unsigned char *bank) {
         [X86_STUB_SYSCALL] = (uintptr_t)x86_64_shadow_syscall_trampoline,
         [X86_STUB_TRAP] = (uintptr_t)x86_64_shadow_trap_trampoline,
         [X86_STUB_LEARN] = (uintptr_t)x86_64_shadow_learn_trampoline,
+        [X86_STUB_EXIT] = (uintptr_t)x86_64_shadow_exit_trampoline,
+        [X86_STUB_TRAP_EXIT] = (uintptr_t)x86_64_shadow_trap_exit_trampoline,
     };
     _Static_assert(X86_BANK_TABLE_SLOT + 8 <= X86_BANK_HEADER_BYTES, "bank header");
     unsigned char header[X86_BANK_HEADER_BYTES] = {0};
@@ -1124,6 +1126,8 @@ static X86TranslateRequest block_request(size_t bank_idx, uintptr_t shadow_base,
         .syscall_tramp = stub(bank, X86_STUB_SYSCALL),
         .trap_tramp = stub(bank, X86_STUB_TRAP),
         .learn_tramp = stub(bank, X86_STUB_LEARN),
+        .exit_tramp = stub(bank, X86_STUB_EXIT),
+        .trap_exit_tramp = stub(bank, X86_STUB_TRAP_EXIT),
         .table_slot = (uintptr_t)bank + X86_BANK_TABLE_SLOT,
         .shared_cells_slot = (uintptr_t)bank + X86_BANK_SHARED_CELLS,
         // Cells in the bank: a translation again for the block's boundaries and exits makes the same
