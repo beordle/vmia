@@ -5,6 +5,7 @@
 // modes of translation in files of their own, which emit some of its instructions their way: the
 // state of a block's translation as it is emitted, and how bytes go into it.
 
+#include "decode.h"
 #include "shadow_emit.h"
 
 #include <stdint.h>
@@ -85,5 +86,49 @@ static inline void ebytes(X86Emit *e, const void *src, size_t n) {
 
 static inline void eu32(X86Emit *e, uint32_t v) { ebytes(e, &v, 4); }
 static inline void eu64(X86Emit *e, uint64_t v) { ebytes(e, &v, 8); }
+
+// ---- What an instruction names --------------------------------------------------------------
+
+// The general register in ModRM's reg field (or the extension of its opcode, for some).
+static inline unsigned modrm_reg(const X86Decoded *d) { return ((d->modrm >> 3) & 7u) | ((d->ext & 4u) << 1); }
+
+// The base register of a memory operand, or -1 when it has none (RIP-relative, or a SIB without
+// a base).
+static inline int mem_base(const X86Decoded *d) {
+    if (d->is_rip_rel) return -1;
+    if (!d->has_sib) return (int)((d->modrm & 7u) | ((d->ext & 1u) << 3));
+    if ((d->modrm >> 6) == 0 && (d->sib & 7u) == 5) return -1;
+    return (int)((d->sib & 7u) | ((d->ext & 1u) << 3));
+}
+
+// The registers a scratch register must not be: RSP, and every general register the instruction
+// names, so that the instruction still sees and sets their guest values. That is the one in
+// ModRM's reg field, the one vvvv names in a VEX or XOP instruction (BMI and TBM have them), and a
+// memory operand's base and index. These may name vector registers instead, which costs nothing
+// but a candidate; registers an instruction uses implicitly are left to pick_free_tmp's order.
+static inline uint32_t named_gprs(const X86Decoded *d) {
+    uint32_t mask = 1u << 4 | 1u << modrm_reg(d);
+    if (d->has_vex) mask |= 1u << d->vvvv;
+    int base = mem_base(d);
+    if (base >= 0) mask |= 1u << (unsigned)base;
+    if (d->has_sib) mask |= 1u << (((d->sib >> 3) & 7u) | ((d->ext & 2u) << 2));
+    return mask;
+}
+
+// A scratch register for addressing a memory operand: the first candidate not in `avoid`. A
+// register from r8 to r15 needs the B bit, which an instruction without REX, or with a two-byte
+// VEX, has no room for (and adding a REX would turn ah, ch, dh and bh into spl, bpl, sil and dil),
+// so those only take rax to rdi. Of those, rsi, rdi and rbp come first: no instruction with a
+// ModRM memory operand uses them implicitly, while CMPXCHG, MUL, DIV, shifts by cl, CMPXCHG8B and
+// MULX use rax, rbx, rcx or rdx. RSP and r12 are never picked, so the register can be a base
+// without a SIB. named_gprs avoids at most five registers, which always leaves a candidate.
+static inline unsigned pick_free_tmp(uint32_t avoid, int allow_r8_r15) {
+    static const unsigned candidates[] = {11, 10, 9, 8, 6, 7, 5, 3, 2, 1, 0};
+    size_t i = allow_r8_r15 ? 0 : 4;
+    while (avoid & (1u << candidates[i])) ++i;
+    return candidates[i];
+}
+
+static inline int can_use_r8_r15(const X86Decoded *d) { return d->has_rex || d->has_vex >= 3; }
 
 #endif
