@@ -2052,14 +2052,20 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, GuestOpe
     }
     const int writing = op == GUEST_SETXATTR || op == GUEST_REMOVEXATTR;
     const int restricted = writing && sandbox_path_access(KERNEL_DARWIN_SANDBOX_WRITE_XATTR, NULL, 0);
+    // These attributes may change an ACL on the filesystem backing the guest path.
+    const int acl = writing && (!strcmp(name, "com.apple.system.Security") ||
+        !strcmp(name, "system.posix_acl_access") || !strcmp(name, "system.posix_acl_default"));
+    const int restricted_acl = acl && sandbox_path_access(KERNEL_DARWIN_SANDBOX_WRITE_ACL, NULL, 0);
     KernelPath path;
     int nofollow;
-    error = xattr_file(files, memory, args, op == GUEST_GETXATTR || restricted, &path, &nofollow);
+    error = xattr_file(files, memory, args, op == GUEST_GETXATTR || restricted || restricted_acl, &path, &nofollow);
     if (error) {
         free(buffer);
         return error;
     }
-    if (restricted && (error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_WRITE_XATTR, &path, &nofollow))) {
+    if (restricted) error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_WRITE_XATTR, &path, &nofollow);
+    if (!error && restricted_acl) error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_WRITE_ACL, &path, &nofollow);
+    if (error) {
         kernel_path_release(&path);
         free(buffer);
         return error;

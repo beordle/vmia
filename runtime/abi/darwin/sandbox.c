@@ -275,6 +275,7 @@ unsigned darwin_sandbox_path_operation(const char *name) {
     if (!strcmp(name, "file-ioctl")) return DARWIN_SANDBOX_FILE_IOCTL;
     if (!strcmp(name, "file-read-xattr")) return DARWIN_SANDBOX_FILE_READ_XATTR;
     if (!strcmp(name, "file-write-xattr")) return DARWIN_SANDBOX_FILE_WRITE_XATTR;
+    if (!strcmp(name, "file-write-acl")) return DARWIN_SANDBOX_FILE_WRITE_ACL;
     if (!strcmp(name, "file-write-finderinfo")) return DARWIN_SANDBOX_FILE_WRITE_FINDERINFO;
     if (!strcmp(name, "process-exec")) return DARWIN_SANDBOX_PROCESS_EXEC;
     if (!strcmp(name, "process-exec-interpreter")) return DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER;
@@ -357,6 +358,12 @@ static int sandbox_unavailable_operation(unsigned operation) {
     case 58:  // qtn-user (process quarantine)
     case 62:  // iokit-issue-extension
     case 66:  // iokit-set-properties
+    // Darwin named semaphore syscalls have no backend. Mach and SysV semaphores are separate objects.
+    case 70:  // ipc-posix-sem-create
+    case 71:  // ipc-posix-sem-open
+    case 72:  // ipc-posix-sem-post
+    case 73:  // ipc-posix-sem-unlink
+    case 74:  // ipc-posix-sem-wait
     case 92:  // mach-host-exception-port-set
     case 94:  // mach-issue-extension
     case 97:  // mach-priv-host-port
@@ -411,6 +418,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         [DARWIN_SANDBOX_FILE_READ] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_READ_XATTR] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE] = PATH_RULE,
+        [DARWIN_SANDBOX_FILE_WRITE_ACL] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_FLAGS] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_UNLINK] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_CREATE] = CREATE_RULE,
