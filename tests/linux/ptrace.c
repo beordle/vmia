@@ -2,7 +2,9 @@
 // and SEIZE; signal-delivery-stops, which the tracer's wait reports, and what the tracer's restart
 // does with their signal (suppressed, passed on, replaced); a signal the tracee ignores stops it
 // all the same; PTRACE_KILL; DETACH; the errors of requests that do not apply; a tracer that ends
-// lets its tracees go; a stopped tracee's memory and registers, read and written, and a breakpoint. Prints one line per check and PASSED when all pass.
+// lets its tracees go; a stopped tracee's memory and registers, read and written, and a breakpoint;
+// another process's memory read and written while it runs (process_vm_readv, process_vm_writev).
+// Prints one line per check and PASSED when all pass.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <signal.h>
@@ -272,11 +274,96 @@ static void check_registers(void) {
     }
 }
 
+// ---- Another process's memory while it runs ---------------------------------------------------
+
+enum { REMOTE_BYTES = 100 * 1024 }; // more than one transfer at a time
+static volatile uint64_t remote_word = 0x5566778899aabbcc;
+static unsigned char remote_bytes[REMOTE_BYTES];
+
+static unsigned char pattern(size_t index) { return (unsigned char)(index * 7 + index / 251); }
+
+// A child that fills remote_bytes, says so on `ready`, waits for a byte on `go` (not stopped: it
+// sleeps in read), and exits 0 when remote_word is what process_vm_writev wrote.
+static pid_t remote_child(int ready, int go) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        for (size_t index = 0; index < REMOTE_BYTES; ++index) remote_bytes[index] = pattern(index);
+        char byte = 1;
+        if (write(ready, &byte, 1) != 1 || read(go, &byte, 1) != 1) _exit(2);
+        _exit(remote_word == 0x0a0b0c0d0e0f1011 ? 0 : 3);
+    }
+    return pid;
+}
+
+static void check_remote_memory(void) {
+    int ready[2], go[2];
+    if (pipe(ready) || pipe(go)) {
+        report("remote-setup", 0, "pipe");
+        return;
+    }
+    pid_t pid = remote_child(ready[1], go[0]);
+    char byte;
+    int up = read(ready[0], &byte, 1) == 1;
+    report("remote-setup", up, "the child did not start");
+    if (!up) return;
+
+    // One read across two local pieces of what remote_bytes holds, in one call.
+    static unsigned char copy[REMOTE_BYTES];
+    struct iovec local[2] = {{copy, 1000}, {copy + 1000, REMOTE_BYTES - 1000}};
+    struct iovec remote = {remote_bytes, REMOTE_BYTES};
+    ssize_t got = process_vm_readv(pid, local, 2, &remote, 1, 0);
+    int same = got == REMOTE_BYTES;
+    for (size_t index = 0; same && index < REMOTE_BYTES; ++index) same = copy[index] == pattern(index);
+    report("vm-readv", same, "process_vm_readv did not read what the child wrote");
+
+    // A read that starts in unmapped memory fails; one that runs into it stops there.
+    struct iovec into = {copy, 64};
+    struct iovec unmapped = {(void *)16, 64};
+    errno = 0;
+    report("vm-readv-unmapped", process_vm_readv(pid, &into, 1, &unmapped, 1, 0) == -1 && errno == EFAULT,
+           "a read of unmapped memory did not fail with EFAULT");
+    // A partial read: the first piece is the child's, the second is not.
+    struct iovec pieces[2] = {{remote_bytes, 32}, {(void *)16, 32}};
+    struct iovec whole = {copy, 64};
+    report("vm-readv-partial", process_vm_readv(pid, &whole, 1, pieces, 2, 0) == 32,
+           "a read that ran into unmapped memory did not stop there");
+
+    // Arguments.
+    errno = 0;
+    report("vm-readv-flags", process_vm_readv(pid, &into, 1, &remote, 1, 1) == -1 && errno == EINVAL,
+           "nonzero flags were not EINVAL");
+    errno = 0;
+    report("vm-readv-nobody", process_vm_readv(999999, &into, 1, &remote, 1, 0) == -1 && errno == ESRCH,
+           "no such process was not ESRCH");
+
+    // Its own memory.
+    uint64_t own = 0;
+    struct iovec own_local = {&own, sizeof(own)}, own_remote = {(void *)&remote_word, sizeof(own)};
+    report("vm-readv-self", process_vm_readv(getpid(), &own_local, 1, &own_remote, 1, 0) == sizeof(own) &&
+                                own == 0x5566778899aabbcc,
+           "process_vm_readv of the caller's own memory");
+
+    // A write the child sees, and none into its code, which it may not write.
+    uint64_t value = 0x0a0b0c0d0e0f1011;
+    struct iovec from = {&value, sizeof(value)}, to = {(void *)&remote_word, sizeof(value)};
+    report("vm-writev", process_vm_writev(pid, &from, 1, &to, 1, 0) == sizeof(value), "process_vm_writev");
+    struct iovec text = {(void *)(uintptr_t)breakpoint_target, sizeof(value)};
+    errno = 0;
+    report("vm-writev-text", process_vm_writev(pid, &from, 1, &text, 1, 0) == -1 && errno == EFAULT,
+           "a write into the child's code was not EFAULT");
+
+    byte = 1;
+    int sent = write(go[1], &byte, 1) == 1;
+    report("vm-writev-seen", sent && exited_with(pid, 0), "the child did not see what was written");
+    close(ready[0]), close(ready[1]), close(go[0]), close(go[1]);
+}
+
 int main(void) {
     check_signal_stops();
     check_attach();
     check_tracer_exit();
     check_registers();
+    check_remote_memory();
     printf(failures ? "FAILED\n" : "PASSED\n");
     return failures != 0;
 }

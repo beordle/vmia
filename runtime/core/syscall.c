@@ -26,6 +26,7 @@
 #include "core/task/seccomp.h"
 #include "core/task/observe.h"
 #include "core/task/ptrace.h"
+#include "core/task/remote.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -872,6 +873,8 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 100: return (GuestSyscallResult){.value = robust_list(task, host, GUEST_GET_ROBUST_LIST, args)};
     case 101: return (GuestSyscallResult){.value = operate(task, host, GUEST_NANOSLEEP, args)};
     case 117: return (GuestSyscallResult){.value = kernel_sys_ptrace(task, args)};
+    case 270: return (GuestSyscallResult){.value = kernel_sys_process_vm(task, args, 0)};
+    case 271: return (GuestSyscallResult){.value = kernel_sys_process_vm(task, args, 1)};
     case 102: return (GuestSyscallResult){.value = kernel_sys_getitimer(task, args[0], args[1])};
     case 103: return (GuestSyscallResult){.value = kernel_sys_setitimer(task, args[0], args[1], args[2])};
     case 107: return (GuestSyscallResult){.value = kernel_sys_timer_create(task, args[0], args[1], args[2])};
@@ -1106,6 +1109,8 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 60: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_THREAD};
     case 61: return (GuestSyscallResult){.value = kernel_wait4(task, args)};
     case 101: return (GuestSyscallResult){.value = kernel_sys_ptrace(task, args)};
+    case 310: return (GuestSyscallResult){.value = kernel_sys_process_vm(task, args, 0)};
+    case 311: return (GuestSyscallResult){.value = kernel_sys_process_vm(task, args, 1)};
     case 62: return (GuestSyscallResult){.value = kernel_kill(task, args[0], args[1])};
     case 63: return (GuestSyscallResult){.value = uname_guest(memory, (GuestAddress){args[0]}, "x86_64")};
     case 72: return (GuestSyscallResult){.value = fcntl_guest(task, host, GUEST_X86_64, args)};

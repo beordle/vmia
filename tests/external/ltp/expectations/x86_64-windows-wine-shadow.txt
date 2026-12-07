@@ -244,9 +244,6 @@ fail  preadv02  -- baseline 2026-12-04: TFAIL: preadv() failed unexpectedly, exp
 fail  preadv02_64  -- baseline 2026-12-04: TFAIL: preadv() failed unexpectedly, expected EINVAL: SUCCESS (N)
 fail  preadv202  -- baseline 2026-12-04: TFAIL: preadv2() failed unexpectedly, expected EINVAL: SUCCESS (N)
 fail  preadv202_64  -- baseline 2026-12-04: TFAIL: preadv2() failed unexpectedly, expected EINVAL: SUCCESS (N)
-fail  process_vm_readv02  -- baseline 2026-12-04: syscall(N) __NR_process_vm_readv not supported on your arch
-fail  process_vm_readv03  -- baseline 2026-12-04: syscall(N) __NR_process_vm_readv not supported on your arch
-fail  process_vm_writev02  -- baseline 2026-12-04: syscall(N) __NR_process_vm_writev not supported on your arch
 fail  ptrace07  -- baseline 2026-12-07: TCONF: NT_X86_XSTATE is unsupported
 fail  ptrace08  -- baseline 2026-12-07: TBROK: ptrace() failed: EIO (N)
 fail  ptrace09  -- baseline 2026-12-07: TBROK: ptrace() failed: EIO (N)
