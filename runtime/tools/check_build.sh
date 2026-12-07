@@ -127,7 +127,7 @@ runtime/arch/aarch64/*              BDGX
 runtime/engine/*.h                  *
 runtime/engine/shadow/aarch64*      BDGX
 runtime/engine/*                    CLR
-runtime/host/posix/leak_check.h     ALK
+runtime/host/linux/leak_check.*     ALK
 runtime/host/posix/*                ABEGLR
 runtime/host/linux/*                AELR
 runtime/host/darwin/*               BG

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Leak checks of the Linux x86-64 worker: the worker built with LeakSanitizer
 # (runtime/tools/build_linux.sh, SANITIZE=leak) runs every guest program of tests/linux/run.sh, and
-# each host process the worker is checks its heap as it ends (runtime/host/posix/leak_check.h). A
+# each host process the worker is checks its heap as it ends (runtime/host/linux/leak_check.h). A
 # heap block that nothing points to any more is a leak; what the process keeps until its end
 # (its tables, its file systems) is reachable and no leak.
 #
@@ -34,13 +34,26 @@ fi
 out=$(CDPATH= cd -- "$out" && pwd)
 cc=${CC:-clang}
 
-probe=$out/probe
-printf 'int main(void) { return 0; }\n' >"$probe.c"
-if ! "$cc" -fsanitize=leak "$probe.c" -o "$probe" >"$probe.log" 2>&1; then
+# The instrument first: the worker's check (host/linux/leak_check.h), in the child of a fork by a
+# second thread, must find a leak and must not take what the calling thread's stack holds for one.
+probe=$out/fork_probe
+runtime=$(CDPATH= cd -- "$here/../../runtime" && pwd)
+. "$runtime/tools/sources.sh"
+# shellcheck disable=SC2046 # one path per word; paths contain no spaces
+if ! "$cc" -std=c11 -D_GNU_SOURCE -g -Wall -Wextra -Werror -fsanitize=leak -I "$runtime" \
+    "$here/fork_probe.c" $(runtime_target_sources "$runtime" leak-check-probe) -o "$probe" -lpthread >"$probe.log" 2>&1; then
     sed 's/^/    /' "$probe.log"
     printf 'leak checks: %s cannot build with LeakSanitizer (CC; clang needs its compiler-rt)\n' "$cc"
     exit 1
 fi
+status=0
+LSAN_OPTIONS=log_path=$out/fork_probe.lsan "$probe" || status=$?
+case $status in
+    0) rm -f "$out"/fork_probe.lsan.* ;;
+    1) printf 'leak checks: the check misses a leak in a fork child (%s)\n' "$out/fork_probe.lsan.*"; exit 1 ;;
+    2) printf 'leak checks: the check reports what the stack of a fork child holds (%s)\n' "$out/fork_probe.lsan.*"; exit 1 ;;
+    *) printf 'leak checks: the fork probe failed (status %s)\n' "$status"; exit 1 ;;
+esac
 
 # Every run starts without the reports of an earlier one.
 reports=$out/reports
@@ -51,7 +64,8 @@ options="log_path=$reports/lsan:suppressions=$here/suppressions.txt:print_suppre
 CC=$cc SANITIZE=leak LSAN_OPTIONS="$options${LSAN_OPTIONS:+:$LSAN_OPTIONS}" \
     sh "$here/../linux/run.sh" "$out/linux" >"$out/linux.log" 2>&1 || guests=1
 # A report without a leak only says that a thread its process inherited from a fork could not be
-# stopped (the thread is not in the child): not a leak.
+# stopped (the thread is not in the child): not a leak. That the calling thread is among them is
+# what host_leak_check makes up for (the probe above).
 
 leaked=
 for report in "$reports"/lsan.*; do
