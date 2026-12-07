@@ -24,7 +24,7 @@ static DarwinGuestThread main_thread;
 static pthread_mutex_t process_lock;
 
 static struct {
-    GuestMemory memory;
+    DarwinGuestSpace space; // the guest's address space and its memory (window_memory.h)
     int broker; // the instance's channel (process.h)
     int trace;
     int diagnostic_fd;
@@ -48,24 +48,25 @@ enum { WINDOW_GIB = 64, WINDOW_SHIFT = 30 };
 // reservation, any other in the host's own memory. A window is checkpointed as the reservation is: a
 // snapshot records guest addresses, and restores in either where its mappings fit. NULL, or why the
 // memory is not.
-static const char *start_memory(GuestMemory *memory, int checkpoint) {
+static const char *start_memory(DarwinGuestSpace *space, int checkpoint) {
+    size_t page = guest_abi_aarch64.page_size;
     const char *window = getenv("ELFRUN_WINDOW");
     if (!window || !*window || !strcmp(window, "0")) {
-        if (checkpoint >= 0 && darwin_window_init_reserved()) return "cannot reserve guest checkpoint memory";
+        if (checkpoint < 0) darwin_space_init(space, page);
+        else if (darwin_space_init_reserved(space, page)) return "cannot reserve guest checkpoint memory";
         return NULL;
     }
     const char *size = getenv("ELFRUN_WINDOW_SIZE"), *arena = getenv("ELFRUN_WINDOW_ARENA");
     const char *shift = getenv("ELFRUN_WINDOW_SHIFT");
     int error;
     if (!strcmp(window, "linear"))
-        error = darwin_window_init_linear((size ? strtoull(size, NULL, 10) : WINDOW_GIB) << 30);
+        error = darwin_space_init_linear(space, page, (size ? strtoull(size, NULL, 10) : WINDOW_GIB) << 30);
     else if (!strcmp(window, "1") || !strcmp(window, "chunked"))
-        error = darwin_window_init_chunked(shift ? (unsigned)atoi(shift) : WINDOW_SHIFT,
+        error = darwin_space_init_chunked(space, page, shift ? (unsigned)atoi(shift) : WINDOW_SHIFT,
                                            (arena ? strtoull(arena, NULL, 10) : WINDOW_GIB) << 30);
     else
         return "ELFRUN_WINDOW is not linear, chunked or 1";
     if (error) return "cannot reserve the guest window";
-    memory->window = darwin_window();
     return NULL;
 }
 
@@ -84,12 +85,12 @@ static int replace_program(KernelProgram *program) {
         if (execution.trace) dprintf(execution.diagnostic_fd, "elfrun exec %s: %s\n", program->exec.path, error);
         return -LINUX_ENOEXEC;
     }
-    fixed_native_reset(&execution.memory);
+    fixed_native_reset(&execution.space);
     darwin_guest_on_exec(&program->exec);
     GuestAddress sp = {0}, entry = {0};
     KernelImageFile program_file = kernel_program_image(program);
     KernelImageFile interpreter_file = kernel_program_interpreter_image(program);
-    error = fixed_native_install(&execution.memory, &program->image, &program_file, &program->interpreter,
+    error = fixed_native_install(&execution.space, &program->image, &program_file, &program->interpreter,
                                  program->interpreter_contents.data ? &interpreter_file : NULL, program->exec.path,
                                  program->exec.argc,
                                  program->exec.argv, program->exec.envc, program->exec.envp, &sp, &entry);
@@ -116,7 +117,6 @@ int main(int argc, char **argv) {
     if (lock_error) return report("cannot initialize fair guest process lock");
     const char *page_error = guest_abi_check_host_page(&guest_abi_aarch64, (size_t)getpagesize());
     if (page_error) return report(page_error);
-    execution.memory.page_size = guest_abi_aarch64.page_size;
     // Every process is one of an instance (host/darwin/instance.c), whose supervisor started it.
     if (fcntl(WORKER_BROKER_FD, F_GETFD) < 0 || fcntl(WORKER_LIFETIME_FD, F_GETFD) < 0)
         return report("worker requires its instance");
@@ -124,7 +124,7 @@ int main(int argc, char **argv) {
     int checkpoint = fcntl(WORKER_CHECKPOINT_FD, F_GETFD) < 0 ? -1 : WORKER_CHECKPOINT_FD;
     int restoring = checkpoint >= 0 && argc == 2 && !strcmp(argv[1], "--restore");
     if (checkpoint >= 0) darwin_guest_set_checkpointable();
-    const char *memory_error = start_memory(&execution.memory, checkpoint);
+    const char *memory_error = start_memory(&execution.space, checkpoint);
     if (memory_error) return report(memory_error);
     // The instance's identity (refactor/15-credentials.md), which its process table keeps.
     if (kernel_identity_setup(getenv("ELFRUN_USER"), getenv("ELFRUN_ALLOW_SETUID")))
@@ -142,11 +142,12 @@ int main(int argc, char **argv) {
     darwin_guest_thread_attach(&main_thread, pthread_self());
     darwin_guest_thread_enter(&main_thread);
     pthread_mutex_lock(&process_lock);
-    if (darwin_guest_init(&execution.memory, execution.broker, &engine, &process_lock, restoring))
+    if (darwin_guest_init(&execution.space.memory, &execution.space, execution.broker, &engine, &process_lock,
+                          restoring))
         return report("cannot initialize guest descriptors");
     if (restoring) {
         pthread_mutex_unlock(&process_lock);
-        return fixed_native_restore(&execution.memory, &process_lock, execution.diagnostic_fd, execution.trace, checkpoint);
+        return fixed_native_restore(&execution.space, &process_lock, execution.diagnostic_fd, execution.trace, checkpoint);
     }
     const char *host_term = getenv("TERM");
     char term_env[128] = "TERM=xterm-256color";
@@ -172,7 +173,7 @@ int main(int argc, char **argv) {
         darwin_guest_show_program(&program);
         KernelImageFile program_file = kernel_program_image(&program);
         KernelImageFile interpreter_file = kernel_program_interpreter_image(&program);
-        error = fixed_native_install(&execution.memory, &program.image, &program_file, &program.interpreter,
+        error = fixed_native_install(&execution.space, &program.image, &program_file, &program.interpreter,
                                      program.interpreter_contents.data ? &interpreter_file : NULL, program.exec.path,
                                      program.exec.argc, program.exec.argv,
                                      program.exec.envc, program.exec.envp, &sp, &entry);
@@ -180,5 +181,5 @@ int main(int argc, char **argv) {
     if (!failure) kernel_program_release(&program);
     pthread_mutex_unlock(&process_lock);
     if (error) return report(error);
-    return fixed_native_run(&execution.memory, sp, entry, &process_lock, execution.diagnostic_fd, execution.trace, checkpoint);
+    return fixed_native_run(&execution.space, sp, entry, &process_lock, execution.diagnostic_fd, execution.trace, checkpoint);
 }
