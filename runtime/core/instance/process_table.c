@@ -769,7 +769,10 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             .identity = identity, .group_identity = identity,
             .core_limit = KERNEL_PID_CORE_LIMIT_DEFAULT, .dumpable = KERNEL_PID_DUMPABLE_DEFAULT,
             .darwin_parent_identity = parent ? parent->identity : 0,
+            .darwin_parent_version = parent ? kernel_darwin_process_version(parent) : 0,
         };
+        KernelDarwinEntitlements *entitlements = &records->darwin_entitlements[record - records->records];
+        entitlements->size = 0;
         if (creator) {
             record->pgid = creator->pgid;
             record->group_identity = creator->group_identity;
@@ -780,6 +783,10 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             record->darwin_responsible_identity = creator->darwin_responsible_identity;
             record->darwin_sandbox = creator->darwin_sandbox;
             record->darwin_platform_binary = creator->darwin_platform_binary;
+            const KernelDarwinEntitlements *inherited = &records->darwin_entitlements[creator - records->records];
+            entitlements->size = inherited->size;
+            if (inherited->size && inherited->size <= sizeof(entitlements->bytes))
+                memcpy(entitlements->bytes, inherited->bytes, inherited->size);
             if (record->darwin_sandbox) ++records->darwin_sandbox_policies[record->darwin_sandbox - 1].references;
             memcpy(record->darwin_executable_uuid, creator->darwin_executable_uuid,
                    sizeof(record->darwin_executable_uuid));
@@ -2007,6 +2014,32 @@ void kernel_ptable_set_darwin_platform(KernelProcessTable *table, int32_t pid, i
     unlock(table);
 }
 
+int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t version,
+                                  uint32_t *status, KernelDarwinEntitlements *entitlements) {
+    enum { CS_VALID = 1, CS_ENTITLEMENTS_VALIDATED = 0x4000, CS_PLATFORM_BINARY = 0x04000000, CS_SIGNED = 0x20000000 };
+    if (!table) return -LINUX_ENOSYS;
+    KernelPidTable *records = table->records;
+    lock(table);
+    const KernelPidRecord *process = live_process(records, pidns_resolve(records, pidns_for(records, observer), pid));
+    int result = -LINUX_ESRCH;
+    if (process && !process->exiting && (!version || version == kernel_darwin_process_version(process))) {
+        const KernelDarwinEntitlements *source = &records->darwin_entitlements[process - records->records];
+        if (status) {
+            *status = process->darwin_platform_binary ? CS_VALID | CS_SIGNED | CS_PLATFORM_BINARY : 0;
+            if (*status && source->size && source->size <= sizeof(source->bytes)) *status |= CS_ENTITLEMENTS_VALIDATED;
+            result = 0;
+        } else if (!process->darwin_platform_binary) result = -LINUX_EINVAL;
+        else if (source->size > sizeof(source->bytes)) result = -LINUX_EOVERFLOW;
+        else {
+            entitlements->size = source->size;
+            memcpy(entitlements->bytes, source->bytes, source->size);
+            result = 0;
+        }
+    }
+    unlock(table);
+    return result;
+}
+
 int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, int32_t version,
                                      unsigned operation, unsigned filter, const char *argument) {
     if (!table) return -LINUX_ENOSYS;
@@ -2014,7 +2047,7 @@ int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observ
     lock(table);
     const KernelPidRecord *process = live_process(records, pidns_resolve(records, pidns_for(records, observer), pid));
     int result = -LINUX_ESRCH;
-    if (process && !process->exiting && (version < 0 || (uint32_t)version == kernel_darwin_pid_version(process->identity))) {
+    if (process && !process->exiting && (version < 0 || (uint32_t)version == kernel_darwin_process_version(process))) {
         if (!argument) {
             result = process->darwin_sandbox != 0;
         } else if (!process->darwin_sandbox) {
@@ -2084,12 +2117,19 @@ int kernel_ptable_prepare_darwin_exec(KernelProcessTable *table, int32_t pid, in
     return process_sandbox_access(table, pid, operation, DARWIN_SANDBOX_PATH, path, 0, NULL, release_policy);
 }
 
-void kernel_ptable_finish_darwin_exec(KernelProcessTable *table, int32_t pid, uint16_t release_policy) {
-    if (!table || !release_policy) return;
+void kernel_ptable_finish_darwin_exec(KernelProcessTable *table, int32_t pid, uint16_t release_policy,
+                                     const void *entitlements, uint32_t size) {
+    if (!table) return;
     lock(table);
     KernelPidRecord *process = live_process(table->records, pid);
-    if (process && !process->exiting && process->darwin_sandbox == release_policy)
-        drop_darwin_sandbox(table->records, process);
+    if (process && !process->exiting) {
+        if (process->darwin_sandbox == release_policy) drop_darwin_sandbox(table->records, process);
+        process->darwin_platform_binary = 0;
+        process->darwin_audit_version = kernel_darwin_pid_version(++table->records->last_identity);
+        KernelDarwinEntitlements *record = &table->records->darwin_entitlements[process - table->records->records];
+        record->size = size;
+        if (size && size <= sizeof(record->bytes)) memcpy(record->bytes, entitlements, size);
+    }
     unlock(table);
 }
 
@@ -2165,6 +2205,11 @@ int kernel_ptable_darwin_sandbox_sysv(KernelProcessTable *table, int32_t pid, en
 int kernel_ptable_darwin_sandbox_host_port(KernelProcessTable *table, int32_t pid) {
     return process_sandbox_access(table, pid, DARWIN_SANDBOX_HOST_SPECIAL_PORT_SET,
                                   DARWIN_SANDBOX_NO_FILTER, "", 0, NULL, NULL);
+}
+
+int kernel_ptable_darwin_sandbox_codesign(KernelProcessTable *table, int32_t pid, int entitlements) {
+    unsigned operation = entitlements ? DARWIN_SANDBOX_CS_DER_GET : DARWIN_SANDBOX_CS_STATUS_GET;
+    return process_sandbox_access(table, pid, operation, DARWIN_SANDBOX_NO_FILTER, "", 0, NULL, NULL);
 }
 
 int kernel_ptable_darwin_sandbox_sysctl_write(KernelProcessTable *table, int32_t pid, const char *name) {

@@ -52,34 +52,55 @@ static uint32_t word(const unsigned char *data) {
     return value;
 }
 
-static int code_directory_hash(const unsigned char *data, size_t size, uint8_t hash[DARWIN_CDHASH_BYTES]) {
-    enum { CODE_DIRECTORY = 0xfade0c02u, EMBEDDED_SIGNATURE = 0xfade0cc0u };
-    enum { SUPER_HEADER = 12, SLOT_BYTES = 8, HASH_TYPE = 37, SHA256_HASH = 2, SHA256_TRUNCATED = 3 };
-    if (size < SUPER_HEADER || __builtin_bswap32(word(data)) != EMBEDDED_SIGNATURE) return 0;
+static void code_signature(const unsigned char *data, size_t size, size_t file_offset, DarwinExecutable *executable) {
+    enum { CODE_DIRECTORY = 0xfade0c02u, EMBEDDED_SIGNATURE = 0xfade0cc0u, DER_ENTITLEMENTS = 0xfade7172u };
+    enum { SUPER_HEADER = 12, SLOT_BYTES = 8, HASH_TYPE = 37, SHA256_HASH = 2, SHA256_TRUNCATED = 3,
+           DER_SLOT = 7, BLOB_HEADER = 8, DIRECTORY_HEADER = 44 };
+    if (size < SUPER_HEADER || __builtin_bswap32(word(data)) != EMBEDDED_SIGNATURE) return;
     uint32_t length = __builtin_bswap32(word(data + 4));
     uint32_t count = __builtin_bswap32(word(data + 8));
-    if (length < SUPER_HEADER || length > size || count > (length - SUPER_HEADER) / SLOT_BYTES) return 0;
+    if (length < SUPER_HEADER || length > size || count > (length - SUPER_HEADER) / SLOT_BYTES) return;
     const unsigned char *best = NULL;
-    uint32_t best_size = 0;
+    uint32_t best_size = 0, der_offset = 0, der_size = 0;
+    unsigned der_slots = 0;
     for (uint32_t i = 0; i < count; ++i) {
         const unsigned char *slot = data + SUPER_HEADER + i * SLOT_BYTES;
         uint32_t type = __builtin_bswap32(word(slot)), offset = __builtin_bswap32(word(slot + 4));
-        if ((type && (type < 0x1000 || type >= 0x1005)) || offset < SUPER_HEADER + count * SLOT_BYTES ||
-            !in_file(offset, HASH_TYPE + 1, length)) continue;
+        if (type == DER_SLOT) ++der_slots;
+        if (offset < SUPER_HEADER + count * SLOT_BYTES || !in_file(offset, BLOB_HEADER, length)) continue;
         const unsigned char *directory = data + offset;
         uint32_t directory_size = __builtin_bswap32(word(directory + 4));
-        if (__builtin_bswap32(word(directory)) != CODE_DIRECTORY || directory_size <= HASH_TYPE ||
-            !in_file(offset, directory_size, length)) continue;
+        if (type == DER_SLOT) {
+            if (__builtin_bswap32(word(directory)) == DER_ENTITLEMENTS &&
+                directory_size >= BLOB_HEADER && in_file(offset, directory_size, length)) {
+                der_offset = offset;
+                der_size = directory_size;
+            }
+            continue;
+        }
+        if ((type && (type < 0x1000 || type >= 0x1005)) || __builtin_bswap32(word(directory)) != CODE_DIRECTORY ||
+            directory_size <= HASH_TYPE || !in_file(offset, directory_size, length)) continue;
         if (directory[HASH_TYPE] != SHA256_HASH && directory[HASH_TYPE] != SHA256_TRUNCATED) continue;
+        if (best && best[HASH_TYPE] == SHA256_HASH) continue;
         best = directory;
         best_size = directory_size;
-        if (directory[HASH_TYPE] == SHA256_HASH) break;
     }
-    if (!best) return 0;
+    if (!best) return;
     unsigned char digest[SHA256_DIGEST_BYTES];
     sha256(best, best_size, digest);
-    memcpy(hash, digest, DARWIN_CDHASH_BYTES);
-    return 1;
+    memcpy(executable->cdhash, digest, DARWIN_CDHASH_BYTES);
+    executable->has_cdhash = 1;
+    if (der_slots != 1 || !der_size || best_size < DIRECTORY_HEADER ||
+        __builtin_bswap32(word(best + 24)) < DER_SLOT) return;
+    unsigned hash_size = best[HASH_TYPE] == SHA256_HASH ? SHA256_DIGEST_BYTES : DARWIN_CDHASH_BYTES;
+    uint32_t hash_offset = __builtin_bswap32(word(best + 16));
+    if (best[36] != hash_size || hash_offset < DIRECTORY_HEADER + DER_SLOT * hash_size ||
+        hash_offset > best_size) return;
+    sha256(data + der_offset, der_size, digest);
+    if (!memcmp(best + hash_offset - DER_SLOT * hash_size, digest, hash_size)) {
+        executable->der_entitlements_offset = file_offset + der_offset;
+        executable->der_entitlements_size = der_size;
+    }
 }
 
 int darwin_macho_candidate(const unsigned char *bytes, size_t length) {
@@ -223,7 +244,7 @@ int darwin_macho_plan(const unsigned char *bytes, size_t length, unsigned type, 
     const unsigned char *cursor = data + sizeof(header);
     const unsigned char *end = cursor + header.sizeofcmds;
     uint64_t previous_end = 0, entry_offset = 0;
-    int have_header = 0, have_entry = 0, entry_in_file = 0;
+    int have_header = 0, have_entry = 0, entry_in_file = 0, have_signature = 0;
     for (uint32_t i = 0; i < header.ncmds; ++i) {
         LoadCommand lc;
         if ((size_t)(end - cursor) < sizeof(lc)) return -LINUX_ENOEXEC;
@@ -256,10 +277,12 @@ int darwin_macho_plan(const unsigned char *bytes, size_t length, unsigned type, 
         } else if (lc.cmd == 0x1b) { // LC_UUID
             if (lc.cmdsize != sizeof(lc) + 16) return -LINUX_ENOEXEC;
             if (executable) memcpy(executable->uuid, cursor + sizeof(lc), sizeof(executable->uuid));
-        } else if (lc.cmd == LC_CODE_SIGNATURE && executable && lc.cmdsize == 16) {
+        } else if (lc.cmd == LC_CODE_SIGNATURE && executable) {
+            if (have_signature || lc.cmdsize != 16) return -LINUX_ENOEXEC;
+            have_signature = 1;
             uint32_t signature = word(cursor + 8), length = word(cursor + 12);
             if (in_file(signature, length, size))
-                executable->has_cdhash = code_directory_hash(data + signature, length, executable->cdhash);
+                code_signature(data + signature, length, offset + signature, executable);
         } else if (lc.cmd == LC_MAIN) {
             EntryCommand entry;
             if (lc.cmdsize < sizeof(entry) || have_entry || type != DARWIN_MH_EXECUTE) return -LINUX_ENOEXEC;

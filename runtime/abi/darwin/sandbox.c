@@ -358,9 +358,7 @@ static int sandbox_unavailable_operation(unsigned operation) {
     case 138: // process-legacy-codesigning-blob-get
     case 139: // process-legacy-codesigning-cdhash-get
     case 140: // process-legacy-codesigning-entitlements-blob-get
-    case 141: // process-legacy-codesigning-entitlements-der-blob-get
     case 142: // process-legacy-codesigning-identity-get
-    case 144: // process-legacy-codesigning-status-get
     case 145: // process-legacy-codesigning-status-set
     case 146: // process-legacy-codesigning-teamid-get
     case 147: // process-legacy-codesigning-text-offset-get
@@ -436,7 +434,8 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         if (sandbox_operation_group(i) && action >= 0) continue;
         if (action == 1 && sandbox_unavailable_operation(i)) continue;
         if (action >= 0 && i >= DARWIN_SANDBOX_SYSV_MSG && i <= DARWIN_SANDBOX_SYSV_SHM) continue;
-        if (action >= 0 && i == DARWIN_SANDBOX_HOST_SPECIAL_PORT_SET) continue;
+        if (action >= 0 && (i == DARWIN_SANDBOX_HOST_SPECIAL_PORT_SET ||
+                            i == DARWIN_SANDBOX_CS_DER_GET || i == DARWIN_SANDBOX_CS_STATUS_GET)) continue;
         // Guest appleeventsd, authd and launchd enforce these rules through
         // sandbox_check_by_audit_token. Admit complete unconditional rules.
         if (action >= 0 && darwin_sandbox_service_filter(i, DARWIN_SANDBOX_NO_FILTER)) continue;

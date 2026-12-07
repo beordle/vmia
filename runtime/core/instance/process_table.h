@@ -51,12 +51,13 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 23,
+    KERNEL_PID_TABLE_VERSION = 24,
     KERNEL_PROC_WATCHES = 1024,
     KERNEL_DARWIN_COALITION_TYPES = 2,
     KERNEL_DARWIN_COALITIONS = 4096,
     KERNEL_DARWIN_SANDBOX_SLOTS = 64,
     KERNEL_DARWIN_SANDBOX_BYTES = 16384,
+    KERNEL_DARWIN_ENTITLEMENTS_BYTES = 16384,
     KERNEL_PID_NS_DEPTH = 32,
     KERNEL_PID_NAMESPACES = 128,
 };
@@ -164,11 +165,18 @@ typedef struct {
     int32_t darwin_responsible_pid;
     uint64_t darwin_responsible_identity; // attribution survives exit without aliasing a recycled PID
     uint64_t darwin_parent_identity; // original parent, even after reparenting
+    uint32_t darwin_audit_version;
+    uint32_t darwin_parent_version;
     uint8_t darwin_executable_uuid[16];
     uint16_t darwin_dirty_flags; // activity tracking options and current dirty state
     uint16_t darwin_sandbox; // one-based immutable policy slot shared with fork descendants
     uint8_t darwin_platform_binary;
 } KernelPidRecord;
+
+typedef struct {
+    uint32_t size;
+    uint8_t bytes[KERNEL_DARWIN_ENTITLEMENTS_BYTES];
+} KernelDarwinEntitlements;
 
 // Identity retained for a native exit observer after the guest stops owning the process.
 // This runtime-only entry neither reserves the guest PID nor makes it waitable.
@@ -269,6 +277,7 @@ typedef struct {
     int32_t darwin_init;
     uint64_t darwin_init_identity;
     KernelDarwinSandboxPolicy darwin_sandbox_policies[KERNEL_DARWIN_SANDBOX_SLOTS];
+    KernelDarwinEntitlements darwin_entitlements[KERNEL_PID_SLOTS]; // indexed by process record slot
 } KernelPidTable;
 
 enum {
@@ -424,7 +433,10 @@ int kernel_ptable_install_darwin_sandbox(KernelProcessTable *table, int32_t pid,
 void kernel_ptable_set_darwin_platform(KernelProcessTable *table, int32_t pid, int verified);
 int kernel_ptable_prepare_darwin_exec(KernelProcessTable *table, int32_t pid, int interpreter,
                                      const char *path, uint16_t *release_policy);
-void kernel_ptable_finish_darwin_exec(KernelProcessTable *table, int32_t pid, uint16_t release_policy);
+void kernel_ptable_finish_darwin_exec(KernelProcessTable *table, int32_t pid, uint16_t release_policy,
+                                     const void *entitlements, uint32_t size);
+int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t version,
+                                  uint32_t *status, KernelDarwinEntitlements *entitlements);
 // A negative version selects a PID-only query. A NULL argument queries whether a policy is installed.
 int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, int32_t version,
                                      unsigned operation, unsigned filter, const char *argument);
@@ -451,6 +463,7 @@ enum KernelDarwinSandboxSysVOp {
 };
 int kernel_ptable_darwin_sandbox_sysv(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxSysVOp op);
 int kernel_ptable_darwin_sandbox_host_port(KernelProcessTable *table, int32_t pid);
+int kernel_ptable_darwin_sandbox_codesign(KernelProcessTable *table, int32_t pid, int entitlements);
 int kernel_ptable_darwin_sandbox_sysctl_write(KernelProcessTable *table, int32_t pid, const char *name);
 int kernel_ptable_darwin_sandbox_fsctl(KernelProcessTable *table, int32_t pid, uint32_t command);
 struct DarwinSandboxIOClient;
@@ -458,6 +471,9 @@ int kernel_ptable_darwin_sandbox_iokit_open(KernelProcessTable *table, int32_t p
                                           const struct DarwinSandboxIOClient *client);
 static inline uint32_t kernel_darwin_pid_version(uint64_t identity) {
     return identity ? (uint32_t)((identity - 1) % INT32_MAX) + 1 : 0;
+}
+static inline uint32_t kernel_darwin_process_version(const KernelPidRecord *process) {
+    return process->darwin_audit_version ? process->darwin_audit_version : kernel_darwin_pid_version(process->identity);
 }
 // A watch binds to the process currently visible as `pid`, and survives its removal until the
 // observer consumes the event. Updating a watch keeps its target. Return a positive watch number.
