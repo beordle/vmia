@@ -1,4 +1,5 @@
 #include "core/fd/file_io.h"
+#include "core/task/call_memory.h"
 #include "core/task/task.h"
 
 #include <stdlib.h>
@@ -10,8 +11,8 @@ enum { LINUX_ENOMEM = 12, LINUX_EFAULT = 14 };
 // else one of this call's. A transfer may block, and a thread blocked in one is not in the child
 // when another thread forks: a buffer only its stack frame knew of would have no owner there. The
 // task's has one, which lets go of it (kernel_task_release). Tasks keep at most GUEST_STREAM_CHUNK
-// bytes; a larger transfer, one without a task (a unit test, a host thread) and one nested in
-// another of the same task (the buffer is in use) take a buffer of their own.
+// bytes; a larger transfer and one nested in another of the same task (the buffer is in use) take
+// a buffer of the call's, which is the task's too (core/task/call_memory.h).
 typedef struct {
     unsigned char *bytes;
     KernelTask *owner; // the task whose buffer it is, or NULL
@@ -33,12 +34,12 @@ static TransferBuffer take_buffer(size_t size) {
         task->transfer_busy = 1;
         return (TransferBuffer){task->transfer_buffer, task};
     }
-    return (TransferBuffer){malloc(size), NULL};
+    return (TransferBuffer){kernel_call_alloc(size), NULL};
 }
 
 static void give_back(TransferBuffer buffer) {
     if (buffer.owner) buffer.owner->transfer_busy = 0;
-    else free(buffer.bytes);
+    else kernel_call_free(buffer.bytes);
 }
 
 size_t guest_stream_limit(GuestFdResource resource) {

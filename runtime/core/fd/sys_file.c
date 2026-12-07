@@ -18,6 +18,7 @@
 #include "core/task/sys_cred.h"
 #include "core/event/kernel_lock.h"
 #include "core/task/task.h"
+#include "core/task/call_memory.h"
 #include "core/task/clock.h"
 
 #include <stdlib.h>
@@ -1822,7 +1823,7 @@ static int64_t copy_between(const KernelFiles *files, const CopyEnd *from, const
         if (copied != -LINUX_EXDEV) return copied;
     }
     size_t chunk = length < COPY_CHUNK ? length : COPY_CHUNK, done = 0;
-    unsigned char *buffer = malloc(chunk);
+    unsigned char *buffer = kernel_call_alloc(chunk);
     if (!buffer) return -LINUX_ENOMEM;
     int64_t error = 0;
     while (done < length) {
@@ -1849,7 +1850,7 @@ static int64_t copy_between(const KernelFiles *files, const CopyEnd *from, const
         }
         if ((size_t)got < want) break;
     }
-    free(buffer);
+    kernel_call_free(buffer);
     return done ? (int64_t)done : error;
 }
 

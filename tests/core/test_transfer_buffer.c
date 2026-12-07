@@ -1,6 +1,7 @@
 // The buffer reads and writes copy through belongs to the calling task (KernelTask.transfer_buffer,
 // core/fd/file_io.c): one call after another reuse it, a call nested in another of the same task
-// and one larger than GUEST_STREAM_CHUNK take their own, and kernel_task_release frees it. Under
+// and one larger than GUEST_STREAM_CHUNK take one of the call's (the task's too, call_memory.h),
+// and kernel_task_release frees it. Under
 // AddressSanitizer (tests/core/run.sh, CFLAGS) a buffer freed twice or never fails the test.
 
 #include "check.h"
@@ -22,6 +23,7 @@ typedef struct {
     void *seen;        // the buffer the transfer was given
     void *nested_seen; // the buffer a transfer nested in it was given
     int nest;          // the transfer starts another of the same task
+    int held;          // the task held a block of the call's (core/task/call_memory.h) meanwhile
 } Probe;
 
 static int64_t nested_transfer(const void *context, GuestFdResource resource, void *buffer, size_t count,
@@ -37,6 +39,7 @@ static int64_t nested_transfer(const void *context, GuestFdResource resource, vo
 static int64_t transfer(const void *context, GuestFdResource resource, void *buffer, size_t count, int writing) {
     Probe *probe = (Probe *)context;
     probe->seen = buffer;
+    probe->held = probe->task && probe->task->call_memory;
     if (probe->nest) {
         // As a file whose read reads another file of the same task would.
         Probe inner = {.task = probe->task};
@@ -98,6 +101,7 @@ int main(void) {
     Probe huge = {.task = &task};
     CHECK_EQ(guest_stream_rw(&memory, big, at(0), 2 * GUEST_STREAM_CHUNK, 0, transfer, &huge), 2 * GUEST_STREAM_CHUNK);
     CHECK(huge.seen && huge.seen != task.transfer_buffer);
+    CHECK(huge.held && !task.call_memory); // the task's while the call held it, given back after
     CHECK_EQ(task.transfer_capacity, GUEST_STREAM_CHUNK);
 
     // Without a task (a host thread): the call's own.

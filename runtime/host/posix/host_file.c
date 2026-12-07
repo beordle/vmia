@@ -15,6 +15,7 @@
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
 #include "ipc.h"
+#include "waiting_call.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -81,30 +82,11 @@ static void block_end(const HostFile *file) {
     if (file->block && file->block->lock_after_sleep) file->block->lock_after_sleep(file->block->ctx);
 }
 
-// A host call that may sleep for long (a read of an empty pipe, a lock that waits): one that an
-// interrupt of the calling thread ends with EINTR wherever it comes, before the call begins to
-// sleep too, where the host has such calls (HostThread.host_call). Returns as the C library's
-// would: -1 with errno for a failure.
+// A host call that may sleep for long (a read of an empty pipe, a lock that waits): one that a
+// guest signal ends (waiting_call.h).
 static long waiting_call(long number, uint64_t a0, uint64_t a1, uint64_t a2) {
-    KernelTask *task = kernel_current;
-    const Host *host = task && task->process ? task->process->host : NULL;
-    if (host && host->thread && host->thread->host_call) {
-        const uint64_t args[6] = {a0, a1, a2};
-        long result = host->thread->host_call(task, number, args);
-        if (result >= 0) return result;
-        errno = (int)-result;
-        return -1;
-    }
-#ifdef __linux__
-    return syscall(number, a0, a1, a2);
-#else
-    switch (number) {
-    case SYS_read: return read((int)a0, (void *)(uintptr_t)a1, (size_t)a2);
-    case SYS_write: return write((int)a0, (const void *)(uintptr_t)a1, (size_t)a2);
-    case SYS_flock: return flock((int)a0, (int)a1);
-    default: return fcntl((int)a0, (int)a1, (void *)(uintptr_t)a2);
-    }
-#endif
+    const uint64_t args[6] = {a0, a1, a2};
+    return host_posix_waiting_call(number, args);
 }
 
 enum { WAIT_READ = SYS_read, WAIT_WRITE = SYS_write, WAIT_FLOCK = SYS_flock, WAIT_FCNTL = SYS_fcntl };

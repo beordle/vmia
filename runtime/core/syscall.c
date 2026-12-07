@@ -21,6 +21,7 @@
 #include "syscall_table.h"
 #include "core/task/vfork.h"
 #include "core/task/task.h"
+#include "core/task/call_memory.h"
 #include "core/task/seccomp.h"
 
 #include <stdatomic.h>
@@ -618,18 +619,18 @@ static int64_t epoll_wait_guest(KernelTask *task, const GuestHost *host, const u
     GuestAddress address = {args[1]};
     if (guest_memory_prefix(memory, address, size, GUEST_WRITE) != size) return -LINUX_EFAULT;
     GuestFdEvent stack_events[64];
-    GuestFdEvent *events = (size_t)limit <= 64 ? stack_events : malloc((size_t)limit * sizeof(*events));
+    GuestFdEvent *events = (size_t)limit <= 64 ? stack_events : kernel_call_alloc((size_t)limit * sizeof(*events));
     if (!events) return -LINUX_ENOMEM;
     if (set_mask) kernel_signal_wait_mask_begin(task, mask);
     int64_t count = host->events->wait((int)(uint32_t)args[0], events, (size_t)limit, deadline_ns);
     if (set_mask) kernel_signal_wait_mask_end(task, count);
     if (count <= 0) {
-        if (events != stack_events) free(events);
+        if (events != stack_events) kernel_call_free(events);
         return count;
     }
     // The host wait can release the FD and memory locks. Check the output again.
     if (guest_memory_prefix(memory, address, (size_t)count * size, GUEST_WRITE) != (size_t)count * size) {
-        if (events != stack_events) free(events);
+        if (events != stack_events) kernel_call_free(events);
         return -LINUX_EFAULT;
     }
     for (int64_t index = 0; index < count; ++index) {
@@ -642,7 +643,7 @@ static int64_t epoll_wait_guest(KernelTask *task, const GuestHost *host, const u
             break;
         }
     }
-    if (events != stack_events) free(events);
+    if (events != stack_events) kernel_call_free(events);
     return count;
 }
 
@@ -672,11 +673,11 @@ static int64_t poll_guest(KernelTask *task, const GuestHost *host,
     GuestAddress address = {args[0]};
     size_t bytes = count * sizeof(GuestPollFd);
     GuestPollFd stack_fds[64];
-    GuestPollFd *fds = count <= 64 ? stack_fds : malloc(bytes);
+    GuestPollFd *fds = count <= 64 ? stack_fds : kernel_call_alloc(bytes);
     if (!fds) return -LINUX_ENOMEM;
     if (bytes) {
         if (guest_memory_prefix(memory, address, bytes, GUEST_READ) != bytes) {
-            if (fds != stack_fds) free(fds);
+            if (fds != stack_fds) kernel_call_free(fds);
             return -LINUX_EFAULT;
         }
         memcpy(fds, guest_memory_data(memory, address.value), bytes);
@@ -701,7 +702,7 @@ static int64_t poll_guest(KernelTask *task, const GuestHost *host,
             }
         }
     }
-    if (fds != stack_fds) free(fds);
+    if (fds != stack_fds) kernel_call_free(fds);
     if (update_timeout) write_relative_timeout(memory, timeout_address, WAIT_TIMESPEC, remaining);
     return result;
 }
@@ -728,7 +729,7 @@ static int64_t select_fds(KernelTask *task, const GuestHost *host, const uint64_
     }
 
     GuestPollFd stack_fds[64];
-    GuestPollFd *fds = nfds <= 64 ? stack_fds : malloc((size_t)nfds * sizeof(*fds));
+    GuestPollFd *fds = nfds <= 64 ? stack_fds : kernel_call_alloc((size_t)nfds * sizeof(*fds));
     if (!fds) return -LINUX_ENOMEM;
     uint32_t count = 0;
     for (int32_t fd = 0; fd < nfds; ++fd) {
@@ -745,14 +746,14 @@ static int64_t select_fds(KernelTask *task, const GuestHost *host, const uint64_
     int64_t result = host->events->poll(fds, count, remaining_ns);
     if (mask) kernel_signal_wait_mask_end(task, result);
     if (result < 0) {
-        if (fds != stack_fds) free(fds);
+        if (fds != stack_fds) kernel_call_free(fds);
         return result;
     }
 
     int64_t ready_bits = 0;
     for (uint32_t i = 0; i < count; ++i) {
         if (fds[i].revents & 0x020) {
-            if (fds != stack_fds) free(fds);
+            if (fds != stack_fds) kernel_call_free(fds);
             return -LINUX_EBADF; // POLLNVAL
         }
         int32_t fd = fds[i].fd;
@@ -771,7 +772,7 @@ static int64_t select_fds(KernelTask *task, const GuestHost *host, const uint64_
             ++ready_bits;
         }
     }
-    if (fds != stack_fds) free(fds);
+    if (fds != stack_fds) kernel_call_free(fds);
     for (int s = 0; s < 3; ++s) {
         if (!args[1 + s] || !set_bytes) continue;
         int error = guest_copy_out(memory, args[1 + s], out_sets[s], set_bytes);
