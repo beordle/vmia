@@ -1025,6 +1025,11 @@ static const KernelFileOps epoll_ops = {
     .fork_prepare = epoll_fork_prepare,
 };
 
+GuestFdTable *kernel_epoll_files(const KernelEpollRegistry *reg) {
+    const KernelTask *task = kernel_current;
+    return task && task->syscall_host && task->syscall_host->files ? task->syscall_host->files : reg->files;
+}
+
 void kernel_epoll_registry_init(KernelEpollRegistry *reg, GuestFdTable *files,
                                 KernelBlockHooks hooks, KernelHostPollOps host_poll) {
     memset(reg, 0, sizeof(*reg));
@@ -1085,7 +1090,7 @@ int64_t kernel_epoll_create(KernelEpollRegistry *reg, unsigned flags) {
         event_close(shared);
         return -LINUX_ENOMEM;
     }
-    int fd = guest_fd_add(reg->files,
+    int fd = guest_fd_add(kernel_epoll_files(reg),
                           (GuestFdResource){.metadata = ep, .kind = GUEST_FILE_KERNEL, .ops = &epoll_ops},
                           (flags & KOPEN_CLOEXEC) ? GUEST_FD_CLOEXEC : 0);
     return fd;
@@ -1289,10 +1294,10 @@ static int shared_epoll_ctl(KernelEvent *ep, int op, int fd, GuestFdResource res
 }
 
 int64_t kernel_epoll_ctl(KernelEpollRegistry *reg, int epfd, int op, int fd, GuestFdEvent event) {
-    const GuestFdResource *ep_res = guest_fd_get(reg->files, epfd);
+    const GuestFdResource *ep_res = guest_fd_get(kernel_epoll_files(reg), epfd);
     if (!ep_res) return -LINUX_EBADF;
 
-    GuestFileDescription *target_file = guest_fd_file(reg->files, fd);
+    GuestFileDescription *target_file = guest_fd_file(kernel_epoll_files(reg), fd);
     if (!target_file) return -LINUX_EBADF;
     GuestFdResource target_res = *guest_file_resource(target_file);
     if (!resource_can_epoll(reg, target_res)) return -LINUX_EPERM;
@@ -1865,11 +1870,11 @@ static void shared_epoll_end_wait(KernelEvent *epoll, uint32_t index) {
 
 int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *events,
                           size_t capacity, int64_t user_deadline_ns) {
-    const GuestFdResource *ep_res = guest_fd_get(reg->files, epfd);
+    const GuestFdResource *ep_res = guest_fd_get(kernel_epoll_files(reg), epfd);
     if (!ep_res) return -LINUX_EBADF;
     if (ep_res->kind != GUEST_FILE_KERNEL || ep_res->ops != &epoll_ops) return -LINUX_EINVAL;
     KernelEpoll *ep = ep_res->metadata;
-    GuestFileDescription *ep_ref = guest_fd_acquire(reg->files, epfd);
+    GuestFileDescription *ep_ref = guest_fd_acquire(kernel_epoll_files(reg), epfd);
 
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
@@ -2145,7 +2150,7 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
 static KernelHostReadyLocal *refresh_poll_host_ready(KernelEpollRegistry *reg, const GuestPollFd *fds,
                                                     size_t count) {
     for (size_t i = 0; i < count; ++i) {
-        const GuestFdResource *res = guest_fd_get(reg->files, fds[i].fd);
+        const GuestFdResource *res = guest_fd_get(kernel_epoll_files(reg), fds[i].fd);
         if (!res || res->ops != &epoll_ops) continue;
         const KernelEpoll *ep = res->metadata;
         KernelHostReadyLocal *local = ep->shared->instance->host_ready;
@@ -2177,7 +2182,7 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
         for (size_t i = 0; i < count; ++i) {
             fds[i].revents = 0;
             if (fds[i].fd < 0) continue;
-            const GuestFdResource *res = guest_fd_get(reg->files, fds[i].fd);
+            const GuestFdResource *res = guest_fd_get(kernel_epoll_files(reg), fds[i].fd);
             if (!res) {
                 fds[i].revents = LINUX_POLLNVAL;
                 ++ready_count;
@@ -2237,23 +2242,23 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
         int any_ready_after_sub = 0, recheck_host = 0;
         for (size_t i = 0; i < count; ++i) {
             if (fds[i].fd < 0) continue;
-            const GuestFdResource *res = guest_fd_get(reg->files, fds[i].fd);
+            const GuestFdResource *res = guest_fd_get(kernel_epoll_files(reg), fds[i].fd);
             uint32_t interest = fds[i].events;
-            if (res) hold_native(reg, guest_fd_file(reg->files, fds[i].fd), *res, interest,
+            if (res) hold_native(reg, guest_fd_file(kernel_epoll_files(reg), fds[i].fd), *res, interest,
                                  subs, &nsubs, natives, &nnatives, &recheck_host);
             if (!res || !res->ops || !res->ops->wait_queue) continue;
             KernelWaiterQueue *q_rd = res->ops->wait_queue(res->metadata, 0);
             KernelWaiterQueue *q_wr = res->ops->wait_queue(res->metadata, 1);
             if (q_rd && nsubs < max_subs) {
                 subs[nsubs].q = q_rd;
-                subs[nsubs].ref = guest_fd_acquire(reg->files, fds[i].fd);
+                subs[nsubs].ref = guest_fd_acquire(kernel_epoll_files(reg), fds[i].fd);
                 subs[nsubs].w = (KernelWaiter){.blocker = &blocker, .interest_mask = 0};
                 kernel_wq_add(q_rd, &subs[nsubs].w);
                 ++nsubs;
             }
             if (q_wr && q_wr != q_rd && nsubs < max_subs) {
                 subs[nsubs].q = q_wr;
-                subs[nsubs].ref = guest_fd_acquire(reg->files, fds[i].fd);
+                subs[nsubs].ref = guest_fd_acquire(kernel_epoll_files(reg), fds[i].fd);
                 subs[nsubs].w = (KernelWaiter){.blocker = &blocker, .interest_mask = 0};
                 kernel_wq_add(q_wr, &subs[nsubs].w);
                 ++nsubs;
