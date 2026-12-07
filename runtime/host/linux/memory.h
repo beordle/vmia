@@ -26,9 +26,16 @@ typedef struct {
     uint64_t low, high, shared_low;
     uint64_t brk_start, brk;
     KernelRwLock *lock;
-    // A space in a guest window (arch/window.h; linux_memory_init_window): guest address g is host
-    // address window.base + g. Without one (base 0) guest addresses are host addresses.
+    // A space in a guest window (arch/window.h; linux_memory_init_window, linux_memory_init_chunked):
+    // guest address g is host address window.base + g, or g + its chunk's delta. Without one guest
+    // addresses are host addresses.
     GuestWindow window;
+    // A chunked window's: its tables (window.delta and window.reverse, which this space writes), the
+    // host slot every chunk without one of its own leads to, and the end of the arena, where what
+    // the kernel places goes (MmSpace.arena_end).
+    int64_t *chunk_delta, *chunk_reverse;
+    uintptr_t fault_slot;
+    uint64_t arena_end;
 } LinuxAddressSpace;
 
 // An empty space with the guest's pages of `page_size` bytes (GuestAbi.page_size) and the window
@@ -44,6 +51,13 @@ void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low,
 // (host/linux/window_memory.c). 0, or a negative Linux errno.
 int linux_memory_init_window(LinuxAddressSpace *space, size_t page_size, uint64_t low, uint64_t size,
                              KernelRwLock *lock);
+// An empty space in a chunked guest window (arch/window.h) of chunks of 2^shift bytes: the guest's
+// whole address space ([low, 2^GUEST_WINDOW_ADDRESS_BITS)), with what the kernel places in [low,
+// arena), whose chunks the host holds in one piece from the start; every other chunk gets a host
+// slot of its own as the guest first maps in it (host/linux/window_memory.c). 0, or a negative
+// Linux errno.
+int linux_memory_init_chunked(LinuxAddressSpace *space, size_t page_size, uint64_t low, uint64_t arena,
+                              unsigned shift, KernelRwLock *lock);
 // The host's side of core/mm/mm.h for a space in a window (window_memory.c).
 extern const MmHost linux_window_host;
 
