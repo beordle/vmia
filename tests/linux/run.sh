@@ -25,7 +25,8 @@ if [ "$#" -gt 0 ]; then
     mkdir -p "$out"
 else
     out=$(mktemp -d)
-    trap 'rm -rf "$out"' EXIT
+    # Gone when every test passed; kept, with every log, when one failed.
+    trap 'status=$?; if [ "$status" = 0 ]; then rm -rf "$out"; else printf "logs and outputs of the tests kept in %s\n" "$out"; fi' EXIT
 fi
 out=$(CDPATH= cd -- "$out" && pwd)
 
