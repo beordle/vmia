@@ -1,5 +1,6 @@
 #include "core/task/sys_task.h"
 #include "core/task/seccomp.h"
+#include "core/task/call_memory.h"
 #include "core/errno_map.h"
 #include "core/mm/mm.h"
 #include "core/task/sys_cred.h"
@@ -154,6 +155,7 @@ void kernel_task_release(KernelTask *task) {
     task->transfer_buffer = NULL;
     task->transfer_capacity = 0;
     task->transfer_busy = 0;
+    kernel_call_memory_release(task);
 }
 
 void kernel_task_link(KernelTask *task) {

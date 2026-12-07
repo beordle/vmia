@@ -4,7 +4,8 @@
 // not linked, so that the Windows worker's tables are held to it on a Linux machine too, and a
 // new table cannot be forgotten. A table of scope KSCOPE_PROCESS without an after_fork is a copy
 // after fork where Linux may share it: each one is listed below with the reason that is right
-// for now. Then kernel_files_after_fork is checked with a table of the test's own.
+// for now. One with a wait queue has an after_fork whatever its scope's reason: the child's copy
+// of the queue loses the waiters of the parent's threads (kernel_wq_forked). Then kernel_files_after_fork is checked with a table of the test's own.
 
 #include "check.h"
 #include "errno_map.h"
@@ -24,8 +25,6 @@ static const char *const skipped_directories[][2] = {
 
 // Tables of scope KSCOPE_PROCESS without after_fork, as "path:table", with the reason.
 static const char *const exemptions[][2] = {
-    {"core/task/signalfd.c:signalfd_ops", "it takes the signals of the process that reads it; the child's copy is on "
-                                     "the child's KernelProcess, which is what Linux does"},
     {"core/fs/procfs.c:fd_path_ops", "an O_PATH locator of a /proc/PID/fd link or of a socket inode, fixed at open: "
                                    "a copy names the same pid, descriptor and inode; the child's copy still names "
                                    "the parent's table"},
@@ -38,8 +37,6 @@ static const char *const exemptions[][2] = {
     {"core/fs/indexfs.c:serial_directory_ops", "the same, of an index whose source does not allow threads at once"},
     {"core/fs/overlayfs.c:directory_ops", "an open directory of an overlay is its path and a listing taken at the "
                                           "first read: a copy lists the same tree; only the offset is not shared"},
-    {"core/event/pipe.c:pipe_ops", "the in-memory pipe (tmpfs FIFOs, socketpair-less hosts); guest pipes of forking "
-                             "workers are host pipes (decision D2, 7.3)"},
 };
 
 enum { EXEMPTIONS = sizeof(exemptions) / sizeof(exemptions[0]) };
@@ -51,6 +48,24 @@ static const char *exemption(const char *key) {
         if (!strcmp(exemptions[index][0], key)) {
             exemption_used[index] = 1;
             return exemptions[index][1];
+        }
+    return NULL;
+}
+
+// Tables of scope KSCOPE_PROCESS with a wait queue and no after_fork, whose queue something else
+// gives the child new, as "path:table", with what.
+static const char *const queues_forgotten[][2] = {
+    {"core/fs/camera.c:camera_ops", "its queue is its KernelWakeWatch's, which kernel_wake_forked makes new"},
+};
+
+enum { QUEUES_FORGOTTEN = sizeof(queues_forgotten) / sizeof(queues_forgotten[0]) };
+static int queue_forgotten_used[QUEUES_FORGOTTEN];
+
+static const char *queue_forgotten(const char *key) {
+    for (size_t index = 0; index < QUEUES_FORGOTTEN; ++index)
+        if (!strcmp(queues_forgotten[index][0], key)) {
+            queue_forgotten_used[index] = 1;
+            return queues_forgotten[index][1];
         }
     return NULL;
 }
@@ -95,9 +110,16 @@ static void check_source(const char *path, const char *relative) {
             continue;
         }
         int process = !strncmp(scope + strlen(".scope = KSCOPE_"), "PROCESS,", 8);
-        if (process && !strstr(body, ".after_fork =") && !exemption(key)) {
+        int forks = strstr(body, ".after_fork =") != NULL;
+        if (process && !forks && !exemption(key)) {
             fprintf(stderr, "%s: scope KSCOPE_PROCESS, no after_fork and no exemption\n", key);
             CHECK(!"a process-scope table without after_fork is on the exemption list");
+        }
+        if (process && !forks && strstr(body, ".wait_queue =") && !queue_forgotten(key)) {
+            // A thread of the parent that waited on the object as it forked is not in the child,
+            // but its waiter, on that thread's stack, would stay on the child's copy of the queue.
+            fprintf(stderr, "%s: scope KSCOPE_PROCESS and a wait queue, no after_fork\n", key);
+            CHECK(!"a process-scope table with a wait queue forgets the parent's waiters in after_fork");
         }
     }
     free(text);
@@ -148,6 +170,12 @@ static void check_tables(void) {
         if (!exemption_used[index]) {
             fprintf(stderr, "exemption %s names no process-scope table without after_fork\n", exemptions[index][0]);
             CHECK(!"every exemption is still needed");
+        }
+    for (size_t index = 0; index < QUEUES_FORGOTTEN; ++index)
+        if (!queue_forgotten_used[index]) {
+            fprintf(stderr, "%s names no process-scope table with a wait queue and no after_fork\n",
+                    queues_forgotten[index][0]);
+            CHECK(!"every table whose queue something else forgets is still one");
         }
 }
 

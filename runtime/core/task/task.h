@@ -190,6 +190,9 @@ typedef struct KernelTask {
     void *transfer_buffer;
     size_t transfer_capacity;
     int transfer_busy;
+    // What the thread's system call in progress holds while it may sleep (core/task/call_memory.h),
+    // for the same reason. Only the thread itself uses it; kernel_task_release frees it.
+    struct KernelCallBlock *call_memory;
 } KernelTask;
 
 // Pending signals for this thread or its process that the thread does not block.

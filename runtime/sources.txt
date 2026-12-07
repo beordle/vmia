@@ -97,6 +97,7 @@ core/fs/dcache.c
 core/fd/sys_file.c
 core/fd/serial.c
 core/task/sys_task.c
+core/task/call_memory.c
 core/task/ptrace.c
 core/task/seccomp.c
 core/task/sys_exec.c
@@ -169,6 +170,7 @@ host/posix/kernel_thread.c
 host/posix/host_memory.c
 host/posix/host_socket.c
 host/posix/poll_wait.c
+host/posix/waiting_call.c
 
 [host-linux]
 include host/posix
@@ -178,6 +180,7 @@ host/linux/host_wake.c
 host/posix/host_memory.c
 host/posix/host_socket.c
 host/posix/poll_wait.c
+host/posix/waiting_call.c
 host/posix/host_file.c
 host/posix/host_events.c
 host/posix/usage.c

@@ -2,6 +2,7 @@
 
 #include "dir_fs.h"
 #include "host_file.h"
+#include "waiting_call.h"
 #include "../../core/errno_map.h"
 #include "../../core/host_unnamed.h"
 
@@ -14,9 +15,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
-#ifdef __linux__
 #include <sys/syscall.h>
-#endif
 
 // How a walk opens the directories it passes through: without needing read permission where the
 // host can.
@@ -27,6 +26,37 @@
 #endif
 
 static int failure(void) { return -linux_errno_from_posix(errno); }
+
+// What may wait for long when it opens a file: the open of a FIFO, until its other end is open too.
+// A guest signal ends that wait (waiting_call.h); an open with O_PATH opens nothing, and does not.
+#ifdef O_PATH
+#define OPEN_WAITS(flags) (!((flags) & O_PATH))
+#else
+#define OPEN_WAITS(flags) 1
+#endif
+
+// After a waiting open that a signal ended (EINTR): whether what `path` names is a file whose open
+// waits, so that Linux's would end with EINTR too. A signal may end the call before it begins,
+// whatever the file; Linux's open of a regular file or a directory does not wait and is not ended,
+// and is made again as a call that does not wait.
+static int open_interrupted(int dir, const char *path) {
+    struct stat status;
+    int waits = fstatat(dir, path, &status, 0) || S_ISFIFO(status.st_mode) || S_ISCHR(status.st_mode);
+    errno = EINTR;
+    return waits;
+}
+
+// openat, as a call that may wait; where the host's headers number no openat, as the C library's.
+static int open_at(int dir, const char *path, int flags, mode_t mode) {
+#ifdef SYS_openat
+    if (OPEN_WAITS(flags)) {
+        const uint64_t args[6] = {(uint64_t)(int64_t)dir, (uint64_t)(uintptr_t)path, (uint64_t)(unsigned)flags, mode};
+        int fd = (int)host_posix_waiting_call(SYS_openat, args);
+        if (fd >= 0 || errno != EINTR || open_interrupted(dir, path)) return fd;
+    }
+#endif
+    return openat(dir, path, flags, mode);
+}
 
 static void block_begin(const DirFs *fs) {
     if (fs->block && fs->block->unlock_before_sleep) fs->block->unlock_before_sleep(fs->block->ctx);
@@ -179,7 +209,11 @@ static int open_beneath(const DirFs *fs, int dir, const char *path, uint64_t fla
     } how = {.flags = flags, .mode = mode,
              .resolve = (dir == fs->root ? 0x10 /* RESOLVE_IN_ROOT */ : 0x08 /* RESOLVE_BENEATH */) |
                         0x02 /* RESOLVE_NO_MAGICLINKS */};
-    int fd = (int)syscall(SYS_openat2, dir, path, &how, sizeof(how));
+    const uint64_t args[6] = {(uint64_t)(int64_t)dir, (uint64_t)(uintptr_t)path, (uint64_t)(uintptr_t)&how,
+                              sizeof(how)};
+    int fd = OPEN_WAITS(flags) ? (int)host_posix_waiting_call(SYS_openat2, args) : -1;
+    if (!OPEN_WAITS(flags) || (fd < 0 && errno == EINTR && !open_interrupted(dir, path)))
+        fd = (int)syscall(SYS_openat2, dir, path, &how, sizeof(how));
     if (fd < 0 && errno == ENOSYS) no_openat2 = 1;
     return fd;
 }
@@ -359,7 +393,7 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
         int nofollow = walk.nofollow ? O_NOFOLLOW : 0;
         // Opening a FIFO waits for the other end.
         block_begin(fs);
-        int fd = openat(walk_top(&walk), walk.name, flags | nofollow, (mode_t)(mode & 07777));
+        int fd = open_at(walk_top(&walk), walk.name, flags | nofollow, (mode_t)(mode & 07777));
         error = fd < 0 ? failure() : 0;
         block_end(fs);
         if (error == -LINUX_ELOOP && walk.unresolved && !again) {
@@ -376,19 +410,13 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
 
 #if (defined(__linux__) && defined(SYS_openat2)) || defined(O_NOFOLLOW_ANY)
 #define WHOLE_PATHS 1
-#ifdef O_PATH
-#define PATH_ONLY O_PATH
-#else
-#define PATH_ONLY 0
-#endif
 // KernelFsOps.open_whole and stat_whole: the host walks the whole path and refuses every link
 // (Linux: openat2 with RESOLVE_NO_SYMLINKS, but the last component's with O_PATH | O_NOFOLLOW,
 // which opens the link itself; macOS: O_NOFOLLOW_ANY), and so never leaves `dir`: the path has no
 // ".." and no link to leave by (Linux also says so, RESOLVE_BENEATH). The descriptor, or -1 with
 // errno.
 static int open_no_links(const DirFs *fs, int dir, const char *path, int flags) {
-    // Opening a FIFO waits for the other end.
-    int waits = !(flags & PATH_ONLY);
+    int waits = OPEN_WAITS(flags);
     if (waits) block_begin(fs);
 #ifdef __linux__
     int fd = -1;
@@ -399,11 +427,15 @@ static int open_no_links(const DirFs *fs, int dir, const char *path, int flags) 
             uint64_t flags, mode, resolve;
         } how = {.flags = (uint64_t)(unsigned)flags,
                  .resolve = 0x08 /* RESOLVE_BENEATH */ | 0x04 /* RESOLVE_NO_SYMLINKS */ | 0x02 /* RESOLVE_NO_MAGICLINKS */};
-        fd = (int)syscall(SYS_openat2, dir, path, &how, sizeof(how));
+        const uint64_t args[6] = {(uint64_t)(int64_t)dir, (uint64_t)(uintptr_t)path, (uint64_t)(uintptr_t)&how,
+                                  sizeof(how)};
+        fd = waits ? (int)host_posix_waiting_call(SYS_openat2, args) : -1;
+        if (!waits || (fd < 0 && errno == EINTR && !open_interrupted(dir, path)))
+            fd = (int)syscall(SYS_openat2, dir, path, &how, sizeof(how));
         if (fd < 0 && errno == ENOSYS) no_openat2 = 1;
     }
 #else
-    int fd = openat(dir, path, flags | O_NOFOLLOW_ANY);
+    int fd = open_at(dir, path, flags | O_NOFOLLOW_ANY, 0);
 #endif
     int error = errno;
     if (waits) block_end(fs);
