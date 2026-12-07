@@ -121,6 +121,7 @@ static void relay_main(void *argument) {
     KernelWakeDoorbell *bell = &wake->area->doorbells[index];
     for (;;) {
         uint32_t seen = atomic_load(&bell->ring);
+        if (wake->receive) wake->receive(wake->receive_context);
         fan_out(wake, NULL, index);
         int timeout = wake->service ? wake->service(wake->service_context) : -1;
         atomic_store(&bell->sleeping, 1);
@@ -182,6 +183,29 @@ static void ring_doorbell(KernelWake *wake, int index) {
     atomic_fetch_add(&bell->ring, 1);
     if (atomic_load(&bell->sleeping) && wake->host && wake->host->wake)
         wake->host->wake(wake->context, bell->host, &bell->ring);
+}
+
+void kernel_wake_set_receiver(KernelWake *wake, void (*receive)(void *), void *context) {
+    wake->receive_context = context;
+    wake->receive = receive;
+    int index = doorbell(wake);
+    if (index >= 0) ring_doorbell(wake, index);
+}
+
+void kernel_wake_ring_self(KernelWake *wake) {
+    int index = atomic_load(&wake->doorbell);
+    if (wake->area && index >= 0) ring_doorbell(wake, index);
+}
+
+void kernel_wake_ring_host(KernelWake *wake, int64_t host) {
+    if (!wake->area || !host) return;
+    for (int slot = 0; slot < KERNEL_WAKE_DOORBELLS; ++slot) {
+        KernelWakeDoorbell *bell = &wake->area->doorbells[slot];
+        if (atomic_load(&bell->pid) && bell->host == host) {
+            ring_doorbell(wake, slot);
+            return;
+        }
+    }
 }
 
 void kernel_wake_service_arm(KernelWake *wake, int enabled) {

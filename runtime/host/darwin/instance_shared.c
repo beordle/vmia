@@ -215,12 +215,6 @@ static int relay_thread(void *context, void (*run)(void *), void *argument) {
 
 static const KernelWakeHost wake_host = {.wait = wait_word, .wake = wake_word, .thread = relay_thread};
 
-static void signal_process(void *context, int64_t host, int64_t thread, int signal) {
-    (void)context;
-    (void)thread;
-    (void)kill((pid_t)host, darwin_linux_to_darwin_sig(signal));
-}
-
 static void notify_parent(void *context, const KernelPidNotice *notice) {
     KernelLocalInstance *local = context;
     darwin_guest_child_notice(context, notice);
@@ -229,7 +223,7 @@ static void notify_parent(void *context, const KernelPidNotice *notice) {
 
 static const KernelProcessTableHost process_host = {
     .child_signal_mailbox = KERNEL_CHILD_MAILBOX_CORE_WAIT,
-    .yield = yield, .alive = alive, .signal = signal_process, .notify = notify_parent,
+    .yield = yield, .alive = alive, .notify = notify_parent,
 };
 
 int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {

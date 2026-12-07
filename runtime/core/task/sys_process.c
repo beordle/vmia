@@ -5,6 +5,7 @@
 #include "core/instance/instance.h"
 #include "core/task/signal.h"
 #include "core/task/sys_signal.h"
+#include "core/task/vfork.h"
 #include "core/task/sys_exec.h"
 #include "core/task/sys_task.h"
 #include "core/fd/sys_file.h"
@@ -97,11 +98,10 @@ int64_t kernel_clone_task(KernelTask *task, const KernelCloneArgs *request, int 
         kernel_ptable_set_host(table, id, 0, made);
     } else if (flags & KERNEL_CLONE_VM) {
         // A vfork child, which runs on this thread in this host process until it calls execve or
-        // exits (core/task/vfork.h), as a process of its own, which the task moved to: a signal for it
-        // goes to this thread as its process's (KERNEL_PID_VFORK).
+        // exits (core/task/vfork.h), as a process of its own, which the task moved to: this host
+        // process is its host, whose relay takes what is sent to it (kernel_signal_receive).
         KernelPidRecord self;
         if (!kernel_ptable_get(table, task->tid, &self)) kernel_ptable_set_host(table, id, self.host, self.host_thread);
-        kernel_ptable_flag(table, id, KERNEL_PID_VFORK, 1);
         task->process->pid = task->tid = id;
     } else {
         kernel_ptable_set_host(table, id, made, 0); // its first thread tells its own (kernel_process_forked)
@@ -286,6 +286,16 @@ int kernel_waitid_selector(uint64_t type, int32_t id, KernelWaitSelector *select
     }
 }
 
+// A wait found a child: the signal its change sent this process is pending before the wait
+// returns, as on Linux. It went to the table before the child became waitable (deliver).
+static int32_t waited(KernelTask *task, KernelProcessTable *table, int32_t found) {
+    if (found > 0) {
+        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+        kernel_signal_receive(table, task->process);
+    }
+    return found;
+}
+
 int64_t kernel_wait4(KernelTask *task, const uint64_t args[6]) {
     KernelProcess *process = task->process;
     int32_t pid = (int32_t)args[0];
@@ -296,8 +306,9 @@ int64_t kernel_wait4(KernelTask *task, const uint64_t args[6]) {
     if (pid == INT32_MIN) return -LINUX_ESRCH;
     KernelWaitResult got;
     int32_t caller = options & KERNEL_WNOTHREAD ? task->tid : process->pid;
-    int32_t found = kernel_ptable_wait(kernel_cred_table(process), task, caller, kernel_wait4_selector(pid),
-                                       options | KERNEL_WEXITED, &got);
+    KernelProcessTable *table = kernel_cred_table(process);
+    int32_t found = waited(task, table,
+                           kernel_ptable_wait(table, task, caller, kernel_wait4_selector(pid), options | KERNEL_WEXITED, &got));
     return found <= 0 ? found : kernel_wait4_output(process->memory, args[1], args[3], &got);
 }
 
@@ -314,7 +325,8 @@ int64_t kernel_waitid(KernelTask *task, const uint64_t args[6]) {
     if (error) return error;
     KernelWaitResult got;
     int32_t caller = options & KERNEL_WNOTHREAD ? task->tid : process->pid;
-    int32_t found = kernel_ptable_wait(kernel_cred_table(process), task, caller, selector, options, &got);
+    KernelProcessTable *table = kernel_cred_table(process);
+    int32_t found = waited(task, table, kernel_ptable_wait(table, task, caller, selector, options, &got));
     return found < 0 ? found : kernel_waitid_output(process->memory, args[2], args[4], found ? &got : NULL);
 }
 
@@ -327,10 +339,35 @@ static int may_signal(const KernelTask *sender, int32_t session, const KernelSig
                                   session && target->sid == session);
 }
 
+// The process at the root of `process`'s vfork chain: the one its host process is.
+static KernelProcess *host_root(KernelProcess *process) {
+    for (KernelProcess *parent = kernel_vfork_parent(process); parent; parent = kernel_vfork_parent(parent))
+        process = parent;
+    return process;
+}
+
+int64_t kernel_process_queue_signal(KernelProcessTable *table, KernelTask *sender, const KernelSignalTarget *target,
+                                    int32_t tid, const LinuxSignalfdSiginfo *info) {
+    LinuxSignalfdSiginfo delivery = *info;
+    if (sender) delivery.ssi_pid = (uint32_t)kernel_ptable_pid_visible(table, target->tgid, (int32_t)info->ssi_pid);
+    int error = kernel_ptable_queue_signal(table, target->tgid, tid, &delivery);
+    // A sender that let go of its locks for a sleep (signal-driven I/O sends with the FD locks let
+    // go of) leaves it to the relay, whose doorbell rang.
+    if (error || !sender || sender->block_depth) return error;
+    // One for a process this host process runs is taken at once: Linux makes a signal to oneself
+    // pending before kill returns.
+    KernelProcess *root = host_root(sender->process);
+    KernelPidRecord self;
+    if (!kernel_ptable_get(table, root->pid, &self) && self.host == target->host) {
+        kernel_lock_acquire(sender, KSYS_LOCK_SIGNAL);
+        kernel_signal_receive(table, root);
+    }
+    return 0;
+}
+
 int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
                               const LinuxSignalfdSiginfo *info) {
-    KernelProcessTable *table = kernel_process_table(sender->process);
-    const HostProc *proc = sender->process->host->proc;
+    KernelProcessTable *table = sender->process->instance->processes;
     KernelPidRecord self;
     int32_t session = kernel_ptable_get(table, sender->process->pid, &self) ? 0 : self.sid;
     int signal = (int)info->ssi_signo;
@@ -344,14 +381,10 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
         if (error) return error;
         if (!kernel_ptable_init_signal_allowed(table, sender->process->pid, thread.tgid, signal)) return 0;
         // Nothing left to signal, or not started yet: as if it had arrived and been dropped.
-        if (thread.zombie || !thread.host || !thread.host_thread) return 0;
-        // A vfork child's one thread, on a thread of its parent's host process.
-        LinuxSignalfdSiginfo delivery = *info;
-        delivery.ssi_pid = (uint32_t)kernel_ptable_pid_visible(table, thread.tgid, (int32_t)info->ssi_pid);
-        error = proc->send_signal(sender, thread.vfork ? HOST_SIGNAL_VFORK_THREAD : kind, (int32_t)thread.host_thread,
-                                  (int32_t)thread.host, &delivery);
-        // A thread whose host thread is gone is dying: Linux's do_send_specific pretends it died
-        // after the signal came.
+        if (thread.zombie || !thread.host) return 0;
+        error = (int)kernel_process_queue_signal(table, sender, &thread, thread.id, info);
+        // A thread that is gone is dying: Linux's do_send_specific pretends it died after the
+        // signal came.
         return error == -LINUX_ESRCH ? 0 : error;
     }
     // One process, or a group or everyone (a table's worth).
@@ -368,19 +401,12 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
         // A group or everyone: those the sender may not signal are left out, and EPERM only when
         // that is all of them.
         int64_t error = may_signal(sender, session, &targets[index], signal);
-        // A vfork child that runs on a thread of its parent's host process: that thread takes it.
         if (!error && !targets[index].zombie && targets[index].host &&
-            kernel_ptable_init_signal_allowed(table, sender->process->pid, targets[index].tgid, signal)) {
-            LinuxSignalfdSiginfo delivery = *info;
-            delivery.ssi_pid = (uint32_t)kernel_ptable_pid_visible(table, targets[index].tgid, (int32_t)info->ssi_pid);
-            error = targets[index].vfork ? proc->send_signal(sender, HOST_SIGNAL_VFORK, (int32_t)targets[index].host_thread,
-                                                               (int32_t)targets[index].host, &delivery)
-                                         : proc->send_signal(sender, kind, (int32_t)targets[index].host, 0, &delivery);
-        }
-        // The table still has the process, but its host process is gone: it is ending, and the
-        // table hears of it once its reaper does (kernel_ptable_host_exited). Linux's kill
-        // finds a process until its parent reaps it, and a signal to one that is exiting, or a
-        // zombie, succeeds and does nothing.
+            kernel_ptable_init_signal_allowed(table, sender->process->pid, targets[index].tgid, signal))
+            error = kernel_process_queue_signal(table, sender, &targets[index], 0, info);
+        // The table still has the process, but it is ending: Linux's kill finds a process until
+        // its parent reaps it, and a signal to one that is exiting, or a zombie, succeeds and
+        // does nothing.
         if (error == -LINUX_ESRCH) error = 0;
         if (!error) sent = 1;
         else result = error;

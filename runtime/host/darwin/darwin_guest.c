@@ -375,7 +375,6 @@ static void post_child_signal(const LinuxSignalfdSiginfo *info) {
 void darwin_guest_child_notice(void *context, const KernelPidNotice *notice) {
     (void)context;
     if (notice->pid != process.pid || notice->host != getpid()) return;
-    if (notice->signal && notice->core_wait && !notice->mailbox) post_child_signal(&notice->info);
     // Wake mixed waits even when the guest ignores the signal.
     atomic_fetch_add_explicit(&process.signal_events, 1, memory_order_release);
     signal_posted(&process);
@@ -435,88 +434,11 @@ static void default_action(int signal) {
     sigaction(host, &previous, NULL);
 }
 
-// Darwin's kill: the standard signals, to another process or a process group. Of a real-time
-// signal only whether the receiver exists is known.
-static int64_t host_kill(int32_t target, int signal) {
-    return kill(target, darwin_linux_to_darwin_sig(signal)) ? -darwin_linux_errno(errno) : 0;
-}
-
-static int64_t send_signal_canonical(KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
-                                     const LinuxSignalfdSiginfo *info) {
-    KernelProcessTable *table = kernel_cred_table(&process);
-    if (kind != HOST_SIGNAL_THREAD && target > 0 &&
-        !kernel_ptable_init_signal_allowed(table, process.pid, target, (int)info->ssi_signo)) return 0;
-    if (kind == HOST_SIGNAL_THREAD) {
-        if (!group || group == process.pid) {
-            DarwinGuestThread *thread = darwin_guest_thread_find(target);
-            if (thread) return info->ssi_signo ? kernel_signal_post(&process, &thread->task, kind, info) : 0;
-            if (group) return -LINUX_ESRCH;
-        }
-        // A thread of another process: Darwin signals only processes, whose first thread's tid is
-        // their pid.
-        target = group ? group : target;
-    } else if (target == process.pid) {
-        return info->ssi_signo ? kernel_signal_post(&process, sender, kind, info) : 0;
-    }
-    const KernelCredentials *cred = kernel_task_cred(sender);
-    if (cred->user_namespace) {
-        KernelPidRecord member;
-        if (target <= 0 || !table || kernel_ptable_get(table, target, &member) || member.kind != KERNEL_PID_PROCESS)
-            return -LINUX_ESRCH;
-        int permission = kernel_cred_may_signal(cred, member.cred.uid, member.cred.suid, (int)info->ssi_signo, 0);
-        if (permission) return permission;
-    }
-    KernelPidRecord member;
-    if (target > 0 && table && !kernel_ptable_get(table, target, &member)) {
-        if (!member.host) {
-            for (DarwinGuestThread *thread = threads; thread; thread = thread->next)
-                if (thread->task.process->pid == target)
-                    return info->ssi_signo ? kernel_signal_post(thread->task.process, &thread->task, kind, info) : 0;
-            return -LINUX_ESRCH;
-        }
-        target = (int32_t)member.host;
-    }
-    return host_kill(target, (int)info->ssi_signo);
-}
-
-static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
-                           const LinuxSignalfdSiginfo *info) {
-    KernelProcessTable *table = kernel_cred_table(&process);
-    if (!kernel_ptable_pidns_id(table, process.pid))
-        return send_signal_canonical(sender, kind, target, group, info);
-    if (kind == HOST_SIGNAL_THREAD) {
-        if (group > 0 && !(group = kernel_ptable_pid_resolve(table, process.pid, group))) return -LINUX_ESRCH;
-        target = kernel_ptable_pid_resolve(table, process.pid, target);
-        KernelSignalTarget thread;
-        if (!target || kernel_ptable_thread_target(table, group, target, &thread)) return -LINUX_ESRCH;
-        if (!kernel_ptable_init_signal_allowed(table, process.pid, thread.tgid, (int)info->ssi_signo)) return 0;
-        return send_signal_canonical(sender, kind, target, thread.tgid, info);
-    }
-    KernelSignalTarget one, *targets = &one;
-    int capacity = 1;
-    if (target <= 0) {
-        targets = malloc(KERNEL_PID_SLOTS * sizeof(*targets));
-        if (!targets) return -LINUX_ENOMEM;
-        capacity = KERNEL_PID_SLOTS;
-    }
-    int count = kernel_ptable_kill_targets(table, process.pid, target, targets, capacity);
-    int64_t result = count < 0 ? count : -LINUX_ESRCH;
-    int sent = 0;
-    for (int i = 0; i < count; ++i) {
-        int64_t error = targets[i].zombie ? 0 : send_signal_canonical(sender, kind, targets[i].id, 0, info);
-        if (error) result = error;
-        else sent = 1;
-    }
-    if (targets != &one) free(targets);
-    return sent ? 0 : result;
-}
-
 static void interrupt_task(KernelTask *target) { darwin_guest_kick((DarwinGuestThread *)target); }
 
 static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
                                        .interrupt = interrupt_task};
-static const HostProc host_proc = {
-    .route_signal = route_signal, .send_signal = send_signal, .default_action = default_action};
+static const HostProc host_proc = {.route_signal = route_signal, .default_action = default_action};
 static const Host host_system = {.thread = &host_thread, .proc = &host_proc};
 
 void darwin_guest_set_signal_engine(const DarwinSignalEngine *engine) {
@@ -593,6 +515,7 @@ static void signals_after_fork(int32_t guest, int exec_handoff, uint64_t flags) 
         kernel_signal_route_all(&process);
     }
     if (start_relay()) _exit(125);
+    kernel_wake_set_receiver(&shared_instance.wake, kernel_signal_relay, &process);
 }
 
 void darwin_guest_image(uint64_t base, size_t size, uint64_t brk) {
@@ -826,8 +749,8 @@ static int install_standard_streams(void) {
     return 0;
 }
 
-static void checkpoint_lock(void *context) { pthread_mutex_lock(context); }
-static void checkpoint_unlock(void *context) { pthread_mutex_unlock(context); }
+static void process_lock_take(void *context) { pthread_mutex_lock(context); }
+static void process_unlock(void *context) { pthread_mutex_unlock(context); }
 
 int darwin_guest_init(GuestMemory *memory, int broker, const DarwinGuestEngine *engine,
                       pthread_mutex_t *process_lock, int restoring) {
@@ -838,13 +761,13 @@ int darwin_guest_init(GuestMemory *memory, int broker, const DarwinGuestEngine *
     task.engine = engine;
     task.lock = process_lock;
     task.initial_pid = getpid();
-    if (darwin_checkpoint_memory_active()) {
-        static KernelBlockHooks hooks;
-        hooks = (KernelBlockHooks){.unlock_before_sleep = checkpoint_unlock, .lock_after_sleep = checkpoint_lock,
-                                   .ctx = process_lock};
-        kernel_locks_init(&process.locks, KERNEL_LOCKS_HOST);
-        process.locks.host = &hooks;
-    }
+    // The process lock, which a thread that runs no system call takes as a tracked lock
+    // (kernel_lock_host): a checkpoint's control thread, the relay of the instance's doorbell.
+    static KernelBlockHooks hooks;
+    hooks = (KernelBlockHooks){.unlock_before_sleep = process_unlock, .lock_after_sleep = process_lock_take,
+                               .ctx = process_lock};
+    kernel_locks_init(&process.locks, KERNEL_LOCKS_HOST);
+    process.locks.host = &hooks;
     // The worker attached its bootstrap thread before choosing the guest identity.
     if (current_thread) kernel_task_alone(&current_thread->task);
     for (size_t i = 0; i < 16; ++i)
@@ -872,6 +795,8 @@ int darwin_guest_init(GuestMemory *memory, int broker, const DarwinGuestEngine *
     kernel_process_sigchld_changed(&process);
     kernel_signal_route_all(&process);
     if (start_relay()) return -1;
+    // What other processes send it waits in the table, for the doorbell's relay to take.
+    kernel_wake_set_receiver(&shared_instance.wake, kernel_signal_relay, &process);
     sockets = (GuestSockets){.memory = memory, .files = &task.files, .unlock = unlock_sockets, .lock = lock_sockets,
                              .local_path = local_socket_path, .local_inode = local_socket_inode,
                              .kernel_files = &task.kernel_files};
@@ -1024,11 +949,14 @@ static void reap_core_child(pid_t pid) {
     }
 }
 
-// The SIGCHLD the table published for this process, handed over by core as on the Linux worker.
+// The SIGCHLD the table published for this process, handed over by core as on the Linux worker,
+// and what else it queued for it (a core wait's child with another exit signal): pending before
+// the wait that found the child returns. Under the process lock.
 static void receive_child_signals(void) {
     enum { LINUX_SIGCHLD = 17 };
     pthread_mutex_lock(&threads_lock);
     kernel_signal_receive_children(&shared_instance.processes, &process, child_signal_recipient(LINUX_SIGCHLD));
+    kernel_signal_receive(&shared_instance.processes, &process);
     pthread_mutex_unlock(&threads_lock);
 }
 

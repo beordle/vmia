@@ -17,8 +17,9 @@
 //     interpreter by path, as execve does
 //   its file state: working directory, umask, and the descriptors that survive execve
 //   its signals: the dispositions and the mask (execve's own changes the new worker makes:
-//     kernel_signal_on_exec). What is pending when it starts follows by HostProc.send_signal,
-//     once the table has the new worker as the pid's host.
+//     kernel_signal_on_exec). What is pending when it starts waits in the table
+//     (kernel_ptable_queue_signal) for the new worker, the pid's host now, which takes it as it
+//     starts.
 // Its robust list and clear_child_tid end with the old program (kernel_process_exec), as on Linux.
 //
 // ---- Descriptors ------------------------------------------------------------------------------

@@ -70,6 +70,13 @@ typedef struct KernelProcess {
     // of another thread, or a snapshot's freeze, waits for them to be back (they share memory).
     // Under the locks of the SIGNAL class.
     unsigned vfork_children;
+    // Those children, through vfork_next: processes this host process runs as well, which the
+    // signals queued for them reach here (kernel_signal_receive). Under the same locks.
+    struct KernelProcess *vfork_first, *vfork_next;
+    // Signals the host's controlling terminal sent, by bit (kernel_signal_from_terminal), and the
+    // terminal's id, which the relay takes over.
+    _Atomic uint64_t terminal_signals;
+    _Atomic uint32_t terminal;
     // Dumpability for workers without a shared process-table record.
     int nondumpable;
     // A vfork child's process runs in its parent's memory, under its parent's locks: these, which

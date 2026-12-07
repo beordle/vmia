@@ -569,20 +569,30 @@ static void check_terminals(void) {
     free(records);
 }
 
-// What the table's own signals (KernelProcessTableHost.signal) went to, in order.
+// What the table's own signals went to, in order: each is queued for its receiver
+// (kernel_ptable_queue_signal), whose host process's doorbell rings (KernelProcessTable.ring);
+// the ring takes what was queued.
 static struct {
-    int64_t hosts[16], threads[16];
+    int64_t hosts[16];
+    int32_t pids[16];
     int signals[16];
     unsigned count;
 } sent;
 
-static void record_signal(void *context, int64_t host, int64_t vfork_thread, int signal) {
-    (void)context;
-    if (sent.count < 16)
-        sent.hosts[sent.count] = host, sent.threads[sent.count] = vfork_thread, sent.signals[sent.count++] = signal;
+static void record_signal(KernelProcessTable *table, int64_t host) {
+    for (int32_t pid = 1; pid < 2048; ++pid) {
+        int32_t tid;
+        LinuxSignalfdSiginfo info;
+        while (kernel_ptable_take_signal(table, pid, &tid, &info)) {
+            CHECK_EQ(tid, 0);
+            if (info.ssi_code != 0x80) continue; // a child's SIGCHLD; the table's own are SI_KERNEL
+            if (sent.count < 16)
+                sent.hosts[sent.count] = host, sent.pids[sent.count] = pid, sent.signals[sent.count++] = (int)info.ssi_signo;
+        }
+    }
 }
 
-static const KernelProcessTableHost signalling = {.alive = host_alive, .notify = record_notice, .signal = record_signal};
+static const KernelProcessTableHost signalling = {.alive = host_alive, .notify = record_notice};
 
 // A session leader on terminal `terminal` (host 100 * terminal + 1) with a job in a group of its
 // own (host 100 * terminal + 2) in the foreground. Returns the leader; the job in *job.
@@ -602,6 +612,7 @@ static int32_t session_with_job(KernelProcessTable *table, uint32_t terminal, in
 static void check_terminal_signals(void) {
     KernelProcessTable table;
     KernelPidTable *records = new_table(&table, &signalling);
+    table.ring = record_signal;
     sent.count = 0;
     kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 0, 0, NULL);
     int32_t foreground, value, leader = session_with_job(&table, 7, &foreground);
@@ -613,19 +624,18 @@ static void check_terminal_signals(void) {
     kernel_ptable_signal_foreground(&table, 8, 2); // no session's
     CHECK_EQ(sent.count, 1u);
     CHECK_EQ(sent.hosts[0], 702);
-    CHECK_EQ(sent.threads[0], 0);
+    CHECK_EQ(sent.pids[0], foreground);
     CHECK_EQ(sent.signals[0], 2);
-    // A vfork child of the job runs on thread 7021 of the job's host process (KERNEL_PID_VFORK):
-    // that thread takes the signal for the child, and the host process its own.
+    // A vfork child of the job runs on a thread of the job's host process, which is its host too:
+    // the signal for each is queued for it, and that host process's doorbell rings for both.
     int32_t vforked = fork_of(&table, foreground);
     kernel_ptable_set_host(&table, vforked, 702, 7021);
-    kernel_ptable_flag(&table, vforked, KERNEL_PID_VFORK, 1);
     sent.count = 0;
     kernel_ptable_signal_foreground(&table, 7, 3);
     CHECK_EQ(sent.count, 2u);
     CHECK_EQ(sent.hosts[0], 702);
     CHECK_EQ(sent.hosts[1], 702);
-    CHECK_EQ(sent.threads[0] + sent.threads[1], 7021);
+    CHECK_EQ(sent.pids[0] + sent.pids[1], foreground + vforked);
     CHECK_EQ(sent.signals[0] + sent.signals[1], 6);
     kernel_ptable_discard(&table, vforked);
     // The background: the leader's group is orphaned (its parent is in another session); a job

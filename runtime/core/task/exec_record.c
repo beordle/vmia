@@ -436,13 +436,15 @@ int64_t kernel_exec_record_start(KernelTask *task, const KernelProgram *program,
         kernel_vfork_exit(task, KERNEL_SIGSEGV);
         return 0;
     }
-    // What is pending for the child, which the new worker, the pid's host now, gets as Linux keeps it
-    // across execve.
+    // What is pending for the child goes to the new worker, the pid's host now, as Linux keeps it
+    // across execve: the thread's for the thread, which is the process's first now, the process's
+    // for the process. The table holds them until the new worker takes them as it starts.
+    KernelProcessTable *table = kernel_process_table(process);
     LinuxSignalfdSiginfo info;
     while (kernel_signal_queue_take(&task->pending, ~UINT64_C(0), &info))
-        proc->send_signal(task, HOST_SIGNAL_PROCESS, (int32_t)started, 0, &info);
+        kernel_ptable_queue_signal(table, pid, pid, &info);
     while (kernel_signal_queue_take(&process->shared_pending, ~UINT64_C(0), &info))
-        proc->send_signal(task, HOST_SIGNAL_PROCESS, (int32_t)started, 0, &info);
+        kernel_ptable_queue_signal(table, pid, 0, &info);
     return started;
 }
 

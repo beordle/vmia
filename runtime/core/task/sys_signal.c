@@ -1,5 +1,6 @@
 #include "core/task/sys_signal.h"
 #include "core/errno_map.h"
+#include "core/instance/instance.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_task.h"
@@ -496,6 +497,80 @@ int kernel_signal_receive_children(KernelProcessTable *table, KernelProcess *pro
     return 1;
 }
 
+// The thread `tid` of `process`, also while it runs a vfork child (then its task's process is the
+// child's), or NULL when it is not there.
+static KernelTask *thread_of(KernelProcess *process, int32_t tid) {
+    for (KernelTask *task = process->tasks; task; task = task->next_task)
+        if (task->tid == tid) return task;
+    for (KernelProcess *child = process->vfork_first; child; child = child->vfork_next)
+        if (kernel_vfork_parent_tid(child) == tid) return child->tasks;
+    return NULL;
+}
+
+// The thread a process-directed `signal` goes to: one that does not block it, else any.
+static KernelTask *receiver_of(KernelProcess *process, int signal) {
+    KernelTask *any = NULL;
+    for (KernelTask *task = process->tasks; task; task = task->next_task) {
+        if (task->exiting) continue;
+        if (!(task->signal_mask & signal_bit(signal))) return task;
+        if (!any) any = task;
+    }
+    return any;
+}
+
+static void receive_for(KernelProcessTable *table, KernelProcess *process) {
+    int32_t tid;
+    LinuxSignalfdSiginfo info;
+    while (kernel_ptable_take_signal(table, process->pid, &tid, &info)) {
+        KernelTask *task = tid ? thread_of(process, tid) : receiver_of(process, (int)info.ssi_signo);
+        // A thread that is gone: as if it had ended after the signal came.
+        if (tid && !task) continue;
+        kernel_signal_post(process, task, tid ? HOST_SIGNAL_THREAD : HOST_SIGNAL_PROCESS, &info);
+        kernel_signalfd_wake(process);
+    }
+    for (KernelProcess *child = process->vfork_first; child; child = child->vfork_next) receive_for(table, child);
+}
+
+// `info` from the host's terminal `terminal` to `process` and the vfork children it runs, each that
+// is in the terminal's foreground group.
+static void post_terminal(KernelProcess *process, uint32_t terminal, const LinuxSignalfdSiginfo *info) {
+    if (kernel_terminal_signal_reaches(process, terminal)) {
+        kernel_signal_post(process, receiver_of(process, (int)info->ssi_signo), HOST_SIGNAL_PROCESS, info);
+        kernel_signalfd_wake(process);
+    }
+    for (KernelProcess *child = process->vfork_first; child; child = child->vfork_next)
+        post_terminal(child, terminal, info);
+}
+
+void kernel_signal_receive(KernelProcessTable *table, KernelProcess *process) {
+    uint64_t typed = atomic_load_explicit(&process->terminal_signals, memory_order_acquire)
+                         ? atomic_exchange_explicit(&process->terminal_signals, 0, memory_order_acq_rel)
+                         : 0;
+    uint32_t terminal = atomic_load_explicit(&process->terminal, memory_order_acquire);
+    for (int signal = 1; typed; ++signal, typed >>= 1) {
+        if (!(typed & 1)) continue;
+        LinuxSignalfdSiginfo info = {.ssi_signo = (uint32_t)signal, .ssi_code = LINUX_SI_KERNEL};
+        post_terminal(process, terminal, &info);
+    }
+    if (table) receive_for(table, process);
+}
+
+void kernel_signal_from_terminal(KernelProcess *process, uint32_t terminal, int signal) {
+    if (signal < 1 || signal > 64) return;
+    atomic_store_explicit(&process->terminal, terminal, memory_order_release);
+    atomic_fetch_or_explicit(&process->terminal_signals, UINT64_C(1) << (signal - 1), memory_order_acq_rel);
+    if (process->instance && process->instance->wake) kernel_wake_ring_self(process->instance->wake);
+}
+
+void kernel_signal_relay(void *argument) {
+    KernelProcess *process = argument;
+    KernelTask relay = {.process = process};
+    if (process->locks.mode == KERNEL_LOCKS_HOST) kernel_lock_host(&relay);
+    else kernel_lock_acquire(&relay, KSYS_LOCK_SIGNAL);
+    kernel_signal_receive(process->instance->processes, process);
+    kernel_lock_release(&relay);
+}
+
 void kernel_signal_broken_pipe(KernelTask *task) {
     if (!task || !task->process || !task->process->host) return;
     LinuxSignalfdSiginfo info = {.ssi_signo = SIGPIPE_, .ssi_code = LINUX_SI_USER,
@@ -935,19 +1010,13 @@ int64_t kernel_sigtimedwait(KernelTask *task, uint64_t set, uint64_t info, uint6
     }
 }
 
-// Sends signal `signal` with `info` through the host (HostProc.send_signal): to the host identities
-// the process table gives the guest's ids (kernel_process_signal), or, without a table, to the
-// ids as they are.
+// Sends signal `signal` with `info` to the guest's ids (kernel_process_signal).
 static int64_t send_from(KernelTask *task, HostSignalTarget kind, int64_t target, int64_t group, uint64_t signal,
                          LinuxSignalfdSiginfo *info) {
-    const Host *host = task->process->host;
     if (signal > 64) return -LINUX_EINVAL;
     if (kind == HOST_SIGNAL_PROCESS && target == INT32_MIN) return -LINUX_ESRCH; // no process group
-    if (!host || !host->proc || !host->proc->send_signal) return -LINUX_ENOSYS;
     info->ssi_signo = (uint32_t)signal;
-    if (kernel_process_table(task->process))
-        return kernel_process_signal(task, kind, (int32_t)target, (int32_t)group, info);
-    return host->proc->send_signal(task, kind, (int32_t)target, (int32_t)group, info);
+    return kernel_process_signal(task, kind, (int32_t)target, (int32_t)group, info);
 }
 
 // What kill and tkill send: who sent it.

@@ -9,7 +9,8 @@
 // Signals come in through kernel_signal_post, which a host signal handler may call: the host
 // catches every signal the guest does not ignore or a thread blocks (HostProc.route_signal), and
 // the kernel decides as they arrive what they do, by the disposition and the receiving thread's
-// mask. Signals the guest sends go out through the host (HostProc.send_signal). They are
+// mask. Signals one process sends another wait in the process table for the host process that runs
+// the receiver (kernel_process_signal, kernel_signal_receive). They are
 // delivered at the end of a system call (kernel_syscall_exit), where the engine hands core/ the guest's registers:
 // the call is restarted or fails with EINTR, and a frame for each handler goes on the guest's
 // stack (GuestAbi.signal_frame_push), which rt_sigreturn takes off again.
@@ -101,6 +102,24 @@ void kernel_signal_post_child(KernelProcess *process, KernelTask *fallback, cons
 // taker has it does not return before the signal is pending, as Linux makes it pending before
 // the child can be waited for.
 int kernel_signal_receive_children(KernelProcessTable *table, KernelProcess *process, KernelTask *fallback);
+// Posts the signals other processes queued in the table (kernel_ptable_queue_signal) for the
+// processes this host process runs: `process`, its own, and the vfork children its threads run
+// (KernelProcess.vfork_first). One for a thread goes to that thread, as the thread of the process it
+// was sent to; one for a process to a thread that does not block it, as Linux's complete_signal
+// picks one. Under the process's SIGNAL locks (or the host's own, KERNEL_LOCKS_HOST), which keep
+// the thread lists.
+void kernel_signal_receive(KernelProcessTable *table, KernelProcess *process);
+// The same from a host thread that runs no task (the relay of the instance's doorbell,
+// KernelWake.receive): it takes the process's SIGNAL locks, or KernelLocks.host, for the time.
+// `process` is the KernelProcess *.
+void kernel_signal_relay(void *process);
+// The host's controlling terminal sent the host process `process` is (the root of its vfork
+// chain) `signal` (SI_KERNEL: a typed ^C, ^\ or ^Z, or SIGWINCH), as it sends every worker of the
+// instance (core/task/sys_process.h, "Terminals"): the relay posts it to each process this host
+// process runs that is in the foreground group of terminal `terminal`
+// (kernel_terminal_signal_reaches). Async-signal-safe: it only marks the signal and rings the
+// process's doorbell.
+void kernel_signal_from_terminal(KernelProcess *process, uint32_t terminal, int signal);
 // Posts SIGPIPE for a guest write whose provider observed a broken pipe.
 void kernel_signal_broken_pipe(KernelTask *task);
 // The process is shown `model` (abi/cpu_model.h): its signal frames are laid out as on that CPU
@@ -185,8 +204,8 @@ int64_t kernel_sigpending(KernelTask *task, uint64_t set, uint64_t sigsetsize);
 // one until `timeout` (a struct timespec; 0 for no limit) passes.
 int64_t kernel_sigtimedwait(KernelTask *task, uint64_t set, uint64_t info, uint64_t timeout, uint64_t sigsetsize);
 
-// kill, tkill, tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo: signals the guest sends, which the
-// host takes where they go (HostProc.send_signal), this process included.
+// kill, tkill, tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo: signals the guest sends, which go
+// through the process table (kernel_process_signal), this process's included.
 int64_t kernel_kill(KernelTask *task, int64_t pid, uint64_t signal);
 int64_t kernel_tkill(KernelTask *task, int64_t tid, uint64_t signal);
 int64_t kernel_tgkill(KernelTask *task, int64_t tgid, int64_t tid, uint64_t signal);

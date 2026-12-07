@@ -60,6 +60,9 @@ static int64_t local_dns_map(const KernelDnsMapAccess *access, KernelDnsMapOpera
     return result;
 }
 
+// KernelProcessTable.ring: through the instance's doorbells (core/event/wake.h).
+static void ring_host(KernelProcessTable *table, int64_t host) { kernel_wake_ring_host(table->ring_context, host); }
+
 int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared *shared, int format,
                                const KernelProcessTableHost *host, const KernelWakeHost *wake, void *context) {
     if (format) {
@@ -98,6 +101,8 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     kernel_ptable_attach(&local->processes, &shared->processes, host, context);
     kernel_channels_attach(&local->channels, &shared->channels, &shared->payloads, &local->processes);
     kernel_wake_init(&local->wake, &shared->wake, &local->processes, wake, context);
+    local->processes.ring = ring_host;
+    local->processes.ring_context = &local->wake;
     kernel_host_ready_init(&local->host_ready, &local->instance);
     kernel_unix_attach(&local->unix_sockets, &shared->unix_sockets, &shared->unix_data, &local->processes, &local->wake);
     local->unix_sockets.epoll_wake = &shared->events.changed;
