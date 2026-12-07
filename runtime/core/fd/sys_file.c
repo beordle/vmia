@@ -82,7 +82,8 @@ static int resolve_at(KernelFiles *files, const GuestMemory *memory, uint64_t di
 }
 
 // Where `path` falls in its mount's fallback (KernelMount.fallback): the path below the fallback's
-// prefix. -LINUX_ENOENT when the fallback does not cover it.
+// prefix. -LINUX_ENOENT when the fallback does not cover it, KERNEL_RESTART_EXCLUSIVE when it does
+// and the call may not use its file system (kernel_files_may_use).
 static int fallback_path(const KernelPath *path, char *out, size_t cap) {
     const KernelMount *mount = path->mount;
     char absolute[KERNEL_PATH_MAX];
@@ -102,7 +103,7 @@ static int fallback_path(const KernelPath *path, char *out, size_t cap) {
     if (!below) return -LINUX_ENOENT;
     if (strlen(below) >= cap) return -LINUX_ENAMETOOLONG;
     strcpy(out, below);
-    return 0;
+    return kernel_files_may_use(mount->fallback->ops);
 }
 
 static int read_only(const KernelPath *path) { return (path->mount->flags & KERNEL_MOUNT_READ_ONLY) != 0; }
@@ -115,8 +116,9 @@ static int open_resolved(const KernelPath *path, uint64_t kflags, uint32_t mode,
     const KernelMount *lower = mount->fallback;
     if (error == -LINUX_ENOENT && lower && lower->ops->open && !(kflags & KOPEN_CREAT)) {
         char inside[KERNEL_PATH_MAX];
-        if (!fallback_path(path, inside, sizeof(inside)))
-            error = lower->ops->open(lower->fs, lower->root, inside, kflags, mode, out);
+        int where = fallback_path(path, inside, sizeof(inside));
+        if (!where) error = lower->ops->open(lower->fs, lower->root, inside, kflags, mode, out);
+        else if (where == KERNEL_RESTART_EXCLUSIVE) error = where;
     }
     return error;
 }
@@ -135,8 +137,9 @@ static int stat_resolved(const KernelPath *path, int nofollow, KernelStat *out) 
     const KernelMount *lower = mount->fallback;
     if (result == -LINUX_ENOENT && lower && lower->ops->stat) {
         char inside[KERNEL_PATH_MAX];
-        if (!fallback_path(path, inside, sizeof(inside)))
-            result = lower->ops->stat(lower->fs, lower->root, inside, nofollow, out);
+        int where = fallback_path(path, inside, sizeof(inside));
+        if (!where) result = lower->ops->stat(lower->fs, lower->root, inside, nofollow, out);
+        else if (where == KERNEL_RESTART_EXCLUSIVE) result = where;
     }
     if (result == KERNEL_FS_STAT_OPENED) {
         // A magic link: what it names is the open file opening it yields.
@@ -344,6 +347,7 @@ static int check_open(const KernelPath *path, uint64_t kflags, int nofollow, int
         *creating = 1;
         return check_create(path, dir, have_dir);
     }
+    if (error == KERNEL_RESTART_EXCLUSIVE) return error;
     if (error) return 0; // the open reports it
     if ((kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL)) return 0; // EEXIST
     unsigned access = open_access(kflags);
@@ -369,8 +373,9 @@ static int64_t open_tmpfile(KernelFiles *files, const GuestMemory *memory, const
     KernelOpened opened;
     // A directory (O_TMPFILE has O_DIRECTORY), and making a file in it: write and search there.
     KernelStat dir;
-    int have_dir = !stat_resolved(&path, 0, &dir);
-    if (have_dir && !is_directory(&dir)) error = -LINUX_ENOTDIR;
+    int status = stat_resolved(&path, 0, &dir), have_dir = !status;
+    if (status == KERNEL_RESTART_EXCLUSIVE) error = status;
+    else if (have_dir && !is_directory(&dir)) error = -LINUX_ENOTDIR;
     else if (have_dir && !unchecked(&path, 0))
         error = kernel_cred_permission(caller(), dir.mode, dir.uid, dir.gid, KERNEL_MAY_WRITE | KERNEL_MAY_EXECUTE);
     if (error) {

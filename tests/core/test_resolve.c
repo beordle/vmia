@@ -1,10 +1,13 @@
 // Path resolution across mounts (core/fd/files.c, kernel_path_resolve) through the file system calls:
 // symbolic links whose targets lead into another mount, ".." across mount boundaries, loops,
 // O_NOFOLLOW, AT_SYMLINK_NOFOLLOW, trailing slashes and magic links. The root and /data are two
-// tmpfs instances; /proc is procfs.
+// tmpfs instances; /proc is procfs. Then which calls that hold the tables only for reading reach a
+// file system that is not KernelFsOps.concurrent (core/fd/files.h, kernel_files_may_use).
 
 #include "guest_calls.h"
 #include "fs/builtin.h"
+#include "core/event/kernel_lock.h"
+#include "core/task/task.h"
 
 #include <stdio.h>
 
@@ -183,6 +186,92 @@ static void test_magic_links(void) {
     close_fd(fd);
 }
 
+// A file system that is not concurrent: tmpfs's operations, without the flag. /serial is one, and
+// /serial/inner a tmpfs again in it.
+static KernelTmpFs serial_fs, inner_fs;
+static KernelFsOps serial_ops;
+static KernelProcess process;
+static KernelTask task = {.process = &process};
+
+// Runs as a KSYS_LOCK_PATH call does, holding the tables only for reading, or no longer.
+static void shared(int on) {
+    if (on) {
+        kernel_current = &task;
+        kernel_lock_acquire(&task, KSYS_LOCK_PATH);
+        CHECK(kernel_lock_files_shared(&task));
+    } else {
+        kernel_lock_release(&task);
+        kernel_current = NULL;
+    }
+}
+
+static void test_shared_calls(void) {
+    serial_ops = kernel_tmpfs_ops;
+    serial_ops.concurrent = 0;
+    kernel_locks_init(&process.locks, KERNEL_LOCKS_FINE);
+    CHECK_EQ(kernel_tmpfs_init(&serial_fs), 0);
+    CHECK_EQ(kernel_tmpfs_init(&inner_fs), 0);
+    CHECK(kernel_files_mount(&files, "/serial", &serial_ops, &serial_fs, (KernelFsNode){0}, 0) != NULL);
+    CHECK(kernel_files_mount(&files, "/serial/inner", &kernel_tmpfs_ops, &inner_fs, (KernelFsNode){0}, 0) != NULL);
+    make_file("/serial/file", "serial");
+    make_file("/serial/inner/file", "inner");
+    CHECK_EQ(symlink_at("/serial/file", "/data/to-serial"), 0);
+    CHECK_EQ(symlink_at("../file", "/serial/inner/up"), 0);
+    int64_t serial_dir = open_path("/serial", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
+    int64_t data_dir = open_path("/data", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
+    int64_t inner_dir = open_path("/serial/inner", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
+    int64_t serial_file = open_path("/serial/file", KOPEN_RDONLY, 0);
+    CHECK(serial_dir >= 0 && data_dir >= 0 && inner_dir >= 0 && serial_file >= 0);
+
+    shared(1);
+    LinuxStatX86_64 status;
+    // What does not reach /serial runs, mounted beside it or below it.
+    CHECK_EQ(stat_path("/etc/conf", &status), 0);
+    CHECK_EQ(stat_path("/data/file", &status), 0);
+    CHECK_EQ(stat_path("/serial/inner/file", &status), KERNEL_RESTART_EXCLUSIVE); // the walk passes /serial
+    CHECK_EQ(stat_at(data_dir, "file", 0, &status), 0);
+    CHECK_EQ(stat_at(inner_dir, "file", 0, &status), 0);
+    // Its path leads in, or a link's target, a ".." out of a mount below it, a directory of it.
+    CHECK_EQ(stat_path("/serial/file", &status), KERNEL_RESTART_EXCLUSIVE);
+    CHECK_EQ(stat_path("/data/to-serial", &status), KERNEL_RESTART_EXCLUSIVE);
+    CHECK_EQ(lstat_path("/data/to-serial", &status), 0); // the link itself is /data's
+    CHECK_EQ(stat_at(inner_dir, "up", 0, &status), KERNEL_RESTART_EXCLUSIVE);
+    CHECK_EQ(stat_at(inner_dir, "../file", 0, &status), KERNEL_RESTART_EXCLUSIVE);
+    CHECK_EQ(open_at(serial_dir, "file", KOPEN_RDONLY, 0), KERNEL_RESTART_EXCLUSIVE);
+    CHECK_EQ(open_path("/serial/new", KOPEN_WRONLY | KOPEN_CREAT, 0644), KERNEL_RESTART_EXCLUSIVE);
+    // The name of an open file of it, which only its file system knows.
+    char link[32];
+    int64_t result;
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", (int)serial_file);
+    read_link(link, &result);
+    CHECK_EQ(result, KERNEL_RESTART_EXCLUSIVE);
+    // Nothing was made on the way.
+    shared(0);
+    CHECK_EQ(stat_path("/serial/new", &status), -LINUX_ENOENT);
+
+    // Holding the tables alone, as the dispatcher runs them again, they do.
+    CHECK_EQ(stat_path("/serial/file", &status), 0);
+    CHECK_EQ(stat_path("/data/to-serial", &status), 0);
+    CHECK(!strcmp(contents("/serial/inner/up"), "serial"));
+    int64_t fd = open_at(serial_dir, "file", KOPEN_RDONLY, 0);
+    CHECK(fd >= 0 && !strcmp(read_text(fd, 16), "serial"));
+    close_fd(fd);
+    CHECK(!strcmp(read_link(link, &result), "/serial/file"));
+
+    // A working directory in it sends back every relative path, and getcwd only when it must ask.
+    CHECK_EQ(change_dir("/serial"), 0);
+    shared(1);
+    CHECK_EQ(stat_path("file", &status), KERNEL_RESTART_EXCLUSIVE);
+    CHECK_EQ(stat_path("/etc/conf", &status), 0);
+    CHECK(!strcmp(cwd(), "/serial"));
+    shared(0);
+    CHECK_EQ(change_dir("/"), 0);
+    close_fd(serial_file);
+    close_fd(inner_dir);
+    close_fd(data_dir);
+    close_fd(serial_dir);
+}
+
 int main(void) {
     setup();
     test_links_across_mounts();
@@ -190,6 +279,7 @@ int main(void) {
     test_directories();
     test_loops();
     test_magic_links();
+    test_shared_calls();
     guest_fd_table_close_all(&table);
     return check_result();
 }

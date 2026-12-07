@@ -1006,13 +1006,35 @@ def gate_compare(baseline, records):
         predicted = native * base if case.better == 'lower' else native / base
         text = f'{key[0]} {key[1]}: ratio {now_ratio:.2f}, baseline {base:.2f} (x{factor:.2f})'
         if factor > GATE_FAIL and abs(record['median'] - predicted) > workloads.GATE[key[0]]:
-            failures.append(text)
+            failures.append(f'{text}, above {GATE_FAIL}x the baseline ratio')
             failing.add(key[0])
         elif factor > GATE_WARN:
             warnings.append(text)
         elif factor < GATE_IMPROVED:
             improved.append(text)
+    for text, cases in gate_scaling(records):
+        failures.append(text)
+        failing.update(cases)
     return failures, warnings, improved, failing
+
+
+def gate_scaling(records):
+    """The gate's cases that run on several threads against their single-threaded reference
+    (workloads.GATE_SCALING): a list of (text, the two cases) for each that does not scale."""
+    passed = {(r['case'], r['label']): r for r in records if r['result'] == 'PASS'}
+    found = []
+    for case, (reference, wanted) in workloads.GATE_SCALING.items():
+        for (name, label), threads in sorted(passed.items()):
+            single = passed.get((reference, label))
+            if name != case or label == 'native' or not single:
+                continue
+            native = single['native_median'] / threads['native_median']
+            speedup = single['median'] / threads['median']
+            needed = min(wanted, native) / GATE_WARN
+            if speedup < needed:
+                found.append((f'{case} {label}: {speedup:.2f}x as fast per entry as {reference}, needs '
+                              f'{needed:.2f}x (native {native:.2f}x)', {case, reference}))
+    return found
 
 
 def gate(args):
@@ -1041,7 +1063,7 @@ def gate(args):
     for text in improved:
         print(f'gate: improved: {text}; take it in with bench.py gate --update')
     for text in failures:
-        print(f'gate: FAIL: {text}, above {GATE_FAIL}x the baseline ratio after a retry')
+        print(f'gate: FAIL: {text}, after a retry')
     print(f'gate: {len(results)} results, {len(failures)} failures, {len(warnings)} warnings; '
           f'load average {load()["loadavg"]}')
     return 1 if failures else 0
