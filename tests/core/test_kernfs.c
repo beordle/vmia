@@ -3,6 +3,7 @@
 
 #include "abi_wire.h"
 #include "check.h"
+#include "instance.h"
 #include "errno_map.h"
 #include "core/event/epoll.h"
 #include "core/event/pipe.h"
@@ -468,6 +469,8 @@ static void check_sysfs_and_etc(KernelBuiltinMounts *vfs, GuestFdTable *table) {
 }
 
 int main(void) {
+    static TestInstance instance;
+    test_instance_start(&instance, 1);
     GuestFdTable table;
     guest_fd_table_init(&table);
     // Standard streams that are host files, which no kernel file system knows how to stat.

@@ -22,8 +22,6 @@ core/fs/indexfs.c reported host  a diagnostic said once
 core/fs/overlayfs.c next_device host  device numbers this process hands out, unique in it
 core/fs/tmpfs.c next_device host  device numbers this process hands out, unique in it
 core/instance/lease.c mine process  the leases the process holds, and its KernelProcess
-core/instance/lease.c own_table process  the lease table of a process without an instance
-core/net/netlink.c private_table process  the netlink table of a process without an instance
 core/perf/perf.c idle_gate process  the process's perf gate while it counts nothing
 core/perf/perf.c kernel_perf_local process  the process's perf counters and views
 core/sys_misc.c next_wd host  inotify watch descriptors, unique in this process

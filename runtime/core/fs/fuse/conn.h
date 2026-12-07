@@ -93,7 +93,7 @@ typedef struct {
     uint32_t channel;
 } KernelFuseConn;
 
-// The instance's FUSE state, or -ENODEV when the instance has none (no shared memory).
+// The instance's FUSE state (-ENODEV for no instance).
 int kernel_fuse_conn_view(struct Instance *instance, uint32_t channel, KernelFuseConn *out);
 
 // ---- The daemon side ----------------------------------------------------------------------------

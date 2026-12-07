@@ -17,8 +17,7 @@
 // become. Removing a lease (F_UNLCK) clears the description's owner and F_SETSIG signal.
 //
 // The leases of an instance live in its shared memory (KernelInstanceShared), so they hold
-// between its processes; where the instance has none (macOS), a process keeps its own, which
-// its other processes do not see. The signal goes through the process table as kill's do
+// between its processes. The signal goes through the process table as kill's do
 // (core/fd/fasync.h, kernel_fasync_send).
 //
 // Not covered: when a write lease is set, only the caller's own process is searched for other
@@ -89,7 +88,7 @@ void kernel_lease_release(const GuestFileDescription *file);
 // Process `pid` of the instance is gone: its leases go.
 void kernel_lease_process_gone(KernelLeaseTable *table, struct KernelProcessTable *processes, int32_t pid);
 
-// lease-break-time of the instance `instance` (NULL: this process's own table), in seconds.
+// lease-break-time of the instance `instance` (NULL: the default), in seconds.
 uint32_t kernel_lease_break_time(struct Instance *instance);
 
 #endif

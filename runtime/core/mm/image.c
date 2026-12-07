@@ -193,8 +193,10 @@ static int build(const KernelImageFile *file, const ElfImage *plan, uint64_t low
 int kernel_image_acquire(GuestMemory *memory, Instance *instance, const KernelImageFile *file, const ElfImage *plan,
                          int64_t *handle, KernelObjectId *object) {
     *object = (KernelObjectId){0};
-    if (!instance || !instance->images || !instance->objects || memory->objects != instance->objects ||
-        !instance->hold_handle || !instance->fetch_handle || !instance->release_handle || !file->file)
+    // Shared only through a broker that holds the images (Instance.hold_handle), and only by a
+    // memory whose shared mappings are the instance's objects.
+    if (memory->objects != instance->objects || !instance->hold_handle || !instance->fetch_handle ||
+        !instance->release_handle || !file->file)
         return -LINUX_ENOTSUP;
     uint64_t low, high;
     int error = kernel_image_span(plan, memory->page_size, &low, &high);

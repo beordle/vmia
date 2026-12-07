@@ -860,9 +860,9 @@ static void put_dns_pool(SnapshotWriter *out, const KernelDnsPool *pool) {
 }
 
 static int put_dns_map(KernelSnapshotSave *save, SnapshotWriter *out) {
-    const KernelDnsMapAccess *map = save->process->instance ? save->process->instance->dns_map : NULL;
+    const KernelDnsMapAccess *map = save->process->instance->dns_map;
     KernelDnsMapping mapping = {0};
-    if (!map || map->apply(map, KERNEL_DNS_MAP_POOLS, &mapping)) return 0;
+    if (map->apply(map, KERNEL_DNS_MAP_POOLS, &mapping)) return 0;
     begin_section(out, SNAPSHOT_DNS_MAP);
     for (int i = 0; i < 2; ++i) put_dns_pool(out, &mapping.pools[i]);
     while (!map->apply(map, KERNEL_DNS_MAP_NEXT, &mapping)) {
@@ -1615,7 +1615,7 @@ static int remapped(const char *remap, const char *prefix) {
 // instance the same pools.
 static int restore_dns_map(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
     (void)state, (void)version;
-    const KernelDnsMapAccess *map = restore->process->instance ? restore->process->instance->dns_map : NULL;
+    const KernelDnsMapAccess *map = restore->process->instance->dns_map;
     KernelDnsMapping saved = {0}, here = {0};
     for (int i = 0; i < 2; ++i) {
         KernelDnsPool *pool = &saved.pools[i];
@@ -1626,7 +1626,7 @@ static int restore_dns_map(KernelSnapshotRestore *restore, RestoreState *state, 
     }
     if (in->error) return FAIL(restore, -LINUX_EINVAL, "the snapshot's fake-ip names are damaged");
     // Configured here, then the same: CONFIGURE only checks a table that has pools.
-    if (!map || map->apply(map, KERNEL_DNS_MAP_POOLS, &here) || map->apply(map, KERNEL_DNS_MAP_CONFIGURE, &saved))
+    if (map->apply(map, KERNEL_DNS_MAP_POOLS, &here) || map->apply(map, KERNEL_DNS_MAP_CONFIGURE, &saved))
         return FAIL(restore, -LINUX_ENOTSUP,
                     "the guest holds fake-ip addresses: restore it with the DNS setting it ran with (the same fake-ip pools)");
     for (;;) {

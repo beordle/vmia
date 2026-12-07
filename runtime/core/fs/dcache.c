@@ -230,10 +230,11 @@ static void release_loose(LooseNode *loose, size_t count) {
         if (loose[index].ops->node_release) loose[index].ops->node_release(loose[index].fs, loose[index].node);
 }
 
-// The instance's journal of changes to cached entries, or NULL.
+// The calling thread's instance's journal of changes to cached entries; NULL on a thread that runs
+// no task.
 KernelDcacheJournal *kernel_dcache_current_journal(void) {
     KernelTask *task = kernel_current;
-    return task && task->process && task->process->instance ? task->process->instance->dcache : NULL;
+    return task ? task->process->instance->dcache : NULL;
 }
 
 // ---- Policy -------------------------------------------------------------------------------------

@@ -1,6 +1,7 @@
 // eventfd, epoll and readiness refreshes in core/event/epoll.c.
 
 #include "check.h"
+#include "instance.h"
 #include "core/event/epoll.h"
 #include "core/event/host_ready.h"
 #include "errno_map.h"
@@ -413,6 +414,7 @@ static void check_epoll_queue_lifetime(void) {
     local.processes.self = 1;
     KernelProcess process = {.pid = 1, .instance = &local.instance};
     KernelTask task = {.process = &process};
+    KernelTask *previous = kernel_current;
     kernel_current = &task;
 
     guest_fd_table_init(&table);
@@ -476,29 +478,26 @@ static void check_epoll_queue_lifetime(void) {
     check_timerfd_cancellation(&table, &reg, &local.instance);
     check_epoll_refresh_lifetime(&table, &reg);
     guest_fd_table_close_all(&table);
-    kernel_current = NULL;
+    kernel_current = previous;
     kernel_local_instance_destroy(&local);
 }
 
 typedef struct {
     KernelEpollRegistry *reg;
+    KernelLocalInstance *instance;
     int epfd, efd;
 } ForkWaitTest;
 
+// A host fork while the epoll sleeps: the child, whose only thread the forking one is, lets go of
+// what the sleep held (kernel_epoll_forked) and of the parent's wake-ups (kernel_local_instance_forked),
+// and changes the epoll; the parent's wait still ends when the counter becomes readable.
 static void fork_after_epoll_subscribe(void *context) {
     const ForkWaitTest *test = context;
-    const GuestFdResource *counter = guest_fd_get(&files, test->efd);
-    KernelWaiterQueue *counter_queue = counter->ops->wait_queue(counter->metadata, 0);
-    CHECK(counter_queue->head);
-    uint64_t generation = kernel_wq_gen(counter_queue, 0);
-
     pid_t child = fork();
     CHECK(child >= 0);
     if (!child) {
-        CHECK_EQ(counter->ops->after_fork(counter->metadata, 1), 0);
+        kernel_local_instance_forked(test->instance);
         kernel_epoll_forked(test->reg);
-        CHECK(!counter_queue->head && !counter_queue->tail);
-        CHECK_EQ(kernel_wq_gen(counter_queue, 0), generation);
         CHECK_EQ(kernel_epoll_ctl(test->reg, test->epfd, GUEST_EVENT_MOD, test->efd,
                                   (GuestFdEvent){.flags = GUEST_EVENT_IN}), 0);
         _exit(check_result());
@@ -508,12 +507,11 @@ static void fork_after_epoll_subscribe(void *context) {
         CHECK_EQ(waitpid(child, &status, 0), child);
         CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     }
-    CHECK(counter_queue->head);
     CHECK_EQ(add(1, test->efd), 8);
 }
 
-static void check_fork_waiters(KernelEpollRegistry *reg, int epfd, int efd) {
-    ForkWaitTest test = {.reg = reg, .epfd = epfd, .efd = efd};
+static void check_fork_waiters(KernelEpollRegistry *reg, KernelLocalInstance *instance, int epfd, int efd) {
+    ForkWaitTest test = {.reg = reg, .instance = instance, .epfd = epfd, .efd = efd};
     CHECK_EQ(kernel_epoll_ctl(reg, epfd, GUEST_EVENT_ADD, efd, (GuestFdEvent){.flags = GUEST_EVENT_IN}), 0);
     reg->hooks = (KernelBlockHooks){.unlock_before_sleep = fork_after_epoll_subscribe, .ctx = &test};
     GuestFdEvent event;
@@ -526,6 +524,8 @@ static void check_fork_waiters(KernelEpollRegistry *reg, int epfd, int efd) {
 }
 
 int main(void) {
+    static TestInstance instance;
+    test_instance_start(&instance, 1);
     guest_fd_table_init(&files);
     KernelEpollRegistry reg;
     kernel_epoll_registry_init(&reg, &files, (KernelBlockHooks){0},
@@ -536,7 +536,7 @@ int main(void) {
     int epfd = (int)kernel_epoll_create(&reg, 0);
     CHECK(efd >= 0 && epfd >= 0);
     check_epoll_exclusive_validation(&reg, epfd, efd);
-    check_fork_waiters(&reg, epfd, efd);
+    check_fork_waiters(&reg, &instance.local, epfd, efd);
 
     uint64_t value = 0;
     CHECK_EQ(kernel_file_read(at(efd), &value, sizeof(value), NULL), -LINUX_EAGAIN);
