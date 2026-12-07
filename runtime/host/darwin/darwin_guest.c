@@ -290,7 +290,7 @@ void darwin_guest_thread_attach(DarwinGuestThread *thread, pthread_t host) {
     pthread_mutex_lock(&threads_lock);
     thread->next = self->threads;
     self->threads = thread;
-    thread->task.tid = thread->tid;
+    kernel_task_set_tid(&thread->task, thread->tid);
     kernel_task_link(&thread->task);
     pthread_mutex_unlock(&threads_lock);
 }
@@ -535,7 +535,8 @@ static void signals_after_fork(int32_t guest, int exec_handoff, uint64_t flags) 
     if (current_thread) {
         current_thread->next = NULL;
         current_thread->host = pthread_self();
-        current_thread->task.tid = current_thread->tid = root.process.pid;
+        current_thread->tid = root.process.pid;
+        kernel_task_set_tid(&current_thread->task, root.process.pid);
         kernel_cred_adopt(&current_thread->task);
         atomic_store_explicit(&current_thread->kicked, 0, memory_order_relaxed);
         if (!exec_handoff) kernel_signal_on_fork(&current_thread->task, flags);
@@ -810,7 +811,7 @@ static KernelBlockHooks process_lock_hooks;
 int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, const DarwinGuestEngine *engine,
                       pthread_mutex_t *process_lock, int restoring) {
     root.process = (KernelProcess){.machine = engine->machine, .abi = engine->abi, .host = &host_system,
-                                   .memory = memory};
+                                   .memory = memory, .guest_host = &darwin_guest_host};
     root.memory = memory;
     root.space = space;
     task.broker = broker;
@@ -832,7 +833,7 @@ int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, 
     root.process.instance = &shared_instance.instance;
     root.process.pid = shared_instance.processes.self;
     if (current_thread) {
-        current_thread->task.tid = root.process.pid;
+        kernel_task_set_tid(&current_thread->task, root.process.pid);
         kernel_cred_start(&current_thread->task);
     }
     memory->objects = root.process.instance->objects;
@@ -2078,7 +2079,7 @@ int darwin_guest_process_new(const KernelProcess *creator, GuestMemory *memory, 
     DarwinGuestProcess *self = calloc(1, sizeof(*self));
     if (!self) return -LINUX_ENOMEM;
     self->process = (KernelProcess){.machine = model->machine, .abi = model->abi, .host = &host_system,
-                                    .memory = memory, .instance = model->instance};
+                                    .memory = memory, .instance = model->instance, .guest_host = &self->host};
     kernel_locks_init(&self->process.locks, KERNEL_LOCKS_HOST);
     self->process.locks.host = &process_lock_hooks;
     memory->objects = model->instance->objects;

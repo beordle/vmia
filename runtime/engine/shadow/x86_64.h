@@ -378,6 +378,9 @@ int x86_shadow_thread_restore(X86ShadowSpace *engine, X86ThreadState *state, voi
 // Linux answers them (engine/shadow/x86_64_system.c); EINVAL for other codes. Every worker's
 // arch_prctl goes here.
 int64_t x86_shadow_arch_prctl(X86ThreadState *state, uint64_t code, uint64_t argument);
+// The thread's FS and GS bases, read into `base` or (`set`) set from it, as ptrace's registers
+// show them (GUEST_THREAD_BASES).
+void x86_shadow_thread_bases(X86ThreadState *state, int set, uint64_t base[2]);
 // The engine's lock, which translation and invalidation hold. A host that forks holds it across
 // the fork, so the child does not inherit it held by a thread the child does not have.
 void x86_shadow_lock(X86ShadowSpace *engine);

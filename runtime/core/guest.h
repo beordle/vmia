@@ -136,11 +136,11 @@ typedef enum {
     GUEST_MMAP, GUEST_MPROTECT, GUEST_MUNMAP, GUEST_MREMAP, GUEST_BRK, GUEST_GETRANDOM,
     GUEST_CLOCK_GETTIME, GUEST_CLOCK_GETRES, GUEST_GETTIMEOFDAY, GUEST_TIME,
     GUEST_NANOSLEEP, GUEST_CLOCK_NANOSLEEP, GUEST_MADVISE, GUEST_MINCORE,
-    GUEST_PIPE, GUEST_FORK, GUEST_EXECVE, GUEST_PTRACE, GUEST_SIGNALFD,
+    GUEST_PIPE, GUEST_FORK, GUEST_EXECVE, GUEST_SIGNALFD,
     GUEST_SET_ROBUST_LIST, GUEST_GET_ROBUST_LIST, GUEST_RLIMIT,
     GUEST_FCHOWN, GUEST_FCHOWNAT, GUEST_MSYNC,
     GUEST_GETCWD, GUEST_CHDIR, GUEST_GETDENTS, GUEST_ACCESSAT,
-    GUEST_ARCH_PRCTL, GUEST_CLONE_THREAD, GUEST_SET_TID_ADDRESS, GUEST_FUTEX, GUEST_YIELD,
+    GUEST_ARCH_PRCTL, GUEST_THREAD_BASES, GUEST_CLONE_THREAD, GUEST_SET_TID_ADDRESS, GUEST_FUTEX, GUEST_YIELD,
     GUEST_TIMERFD_CREATE, GUEST_TIMERFD_SET, GUEST_TIMERFD_GET,
     GUEST_MEMFD_CREATE, GUEST_FTRUNCATE, GUEST_FALLOCATE, GUEST_FLOCK, GUEST_POLL_NOW, GUEST_UNLINKAT,
     GUEST_MKDIRAT, GUEST_MKNODAT, GUEST_UMASK, GUEST_RENAMEAT, GUEST_LINKAT, GUEST_SYMLINKAT, GUEST_READLINKAT,
@@ -161,6 +161,9 @@ typedef enum {
     // (Instance.import_handle) as a new descriptor. A worker that does not enable it answers
     // -ENOSYS, and the ioctl goes to the file as any other.
     GUEST_TEST_HANDLE,
+    // GUEST_THREAD_BASES: the calling thread's thread pointer registers that a GuestContext does not
+    // hold, x86-64's FS and GS bases: args[0] 0 reads them into, 1 sets them from, the two words at
+    // host address args[1] (core/task/ptrace.c). 0, or -ENOSYS where the worker has none.
 } GuestOperation;
 
 enum { GUEST_XATTR_PATH, GUEST_XATTR_LINK, GUEST_XATTR_FD };
@@ -202,7 +205,10 @@ typedef struct {
     // The process's files on the mount table: core/ answers every file operation itself
     // (core/fd/sys_file.h). Every worker sets it; without it the file calls fail with ENOSYS.
     struct KernelFiles *kernel_files;
-    // For the calls core/ does not answer itself, on behalf of `task` (core/task/task.h).
+    // For the calls core/ does not answer itself, on behalf of `task` (core/task/task.h). For
+    // GUEST_MPROTECT `task` may be a stand-in of the process that has nothing but `process` (the
+    // relay thread storing into the guest's code for a debugger, core/task/remote.c): the worker
+    // reads nothing else of it for that call, and changes the process's mappings, not a thread's.
     int64_t (*operation)(struct KernelTask *task, GuestOperation operation, const uint64_t args[6]);
     const GuestFdEventOps *events; // each member optional: a NULL one makes its calls ENOSYS
     int (*mmap_noreplace_collision)(const uint64_t args[6]); // called with memory read-locked
@@ -251,9 +257,6 @@ int64_t linux_clock_operation(const GuestMemory *memory, GuestOperation op, cons
 unsigned linux_trace_parse_env(const char *env_value);
 void linux_trace_set_mask(unsigned mask);
 unsigned linux_trace_mask(void);
-// Set once the mask is known (linux_trace_set_mask, or the first linux_trace_mask) when it traces
-// nothing: what code that answers a call without linux_trace_syscall reads (core/syscall_fast.h).
-extern _Atomic int linux_trace_silent;
 // The effective uid and gid of the thread whose system call runs now (core/task/sys_cred.h).
 uint32_t guest_effective_uid(void);
 uint32_t guest_effective_gid(void);

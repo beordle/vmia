@@ -2002,7 +2002,7 @@ static int restore_thread(KernelSnapshotRestore *restore, RestoreState *state, u
         if (!restore->message[0]) FAIL(restore, error, "cannot make a thread again");
         return error;
     }
-    task->tid = (int32_t)record.tid; // the process table's (restore_process_table)
+    kernel_task_set_tid(task, (int32_t)record.tid); // the process table's (restore_process_table)
     kernel_cred_adopt(task);          // its credentials, and the instance's identity, likewise
     // Its name likewise, where the table keeps one; the process's otherwise. The host thread that
     // will run it takes the name as it starts (not this one, which restores every thread).

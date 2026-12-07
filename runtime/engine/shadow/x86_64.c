@@ -2791,8 +2791,12 @@ static int find_instruction(X86ShadowSpace *engine, X86ThreadState *state, uintp
             for (unsigned r = 0; r < f->restore_count; ++r) {
                 const X86FixupRestore *from = &f->restore[r];
                 uint64_t value;
-                if (from->in_stage) value = state->stage[from->disp];
-                else memcpy(&value, (const void *)(uintptr_t)(state->saved_rsp + (uint64_t)(int64_t)from->disp), 8);
+                switch (from->kind) {
+                case X86_RESTORE_STAGE: value = state->stage[from->disp]; break;
+                case X86_RESTORE_LESS: value = regs[from->reg] - regs[from->disp & 15]; break;
+                case X86_RESTORE_COPY: value = regs[from->disp & 15]; break;
+                default: memcpy(&value, (const void *)(uintptr_t)(state->saved_rsp + (uint64_t)(int64_t)from->disp), 8);
+                }
                 regs[from->reg] = value;
             }
             state->saved_rsp += (uint64_t)(int64_t)f->rsp_adjust;
@@ -3027,6 +3031,46 @@ int x86_shadow_divert_threads(X86ShadowSpace *engine) {
     return again;
 }
 
+// The address an instruction without a ModRM memory operand faulted at, in a chunked window, from
+// the guest's registers (the fault's fixup put back those the translation had set aside): its
+// first operand the guest has not mapped, in the order it accesses them, or else the last (one it
+// may not write). String instructions (where a REP one got to), XLAT, MOV moffs, MASKMOVDQU,
+// ENTER's frame pointers and LEAVE's [rbp]. 0: not one of them.
+static int implicit_operand_address(X86ShadowSpace *engine, const X86Decoded *d, const unsigned char *raw,
+                                    const X86ThreadState *state, uint64_t *address) {
+    uint64_t candidates[31];
+    unsigned count = 0;
+    uint8_t op = d->opcode;
+    if (d->map == 1 && op == 0xf7u) { // MASKMOVQ, (V)MASKMOVDQU
+        candidates[count++] = state->saved_rdi;
+    } else if (d->has_vex || d->map != 0) {
+        return 0;
+    } else if (op >= 0xa4u && op <= 0xafu && op != 0xa8u && op != 0xa9u) { // MOVS .. SCAS
+        if (op <= 0xa7u || op == 0xacu || op == 0xadu) candidates[count++] = state->saved_rsi;
+        if (op != 0xacu && op != 0xadu) candidates[count++] = state->saved_rdi;
+    } else if (op == 0xd7u) { // XLAT
+        candidates[count++] = state->saved_rbx + (state->saved_rax & 0xffu);
+    } else if (op >= 0xa0u && op <= 0xa3u) { // MOV moffs
+        uint64_t at = 0;
+        memcpy(&at, raw + d->imm_pos, d->imm_size < 8 ? d->imm_size : 8);
+        candidates[count++] = at;
+    } else if (op == 0xc8u) { // ENTER: the frame pointers it pushes, below rbp
+        unsigned level = raw[d->imm_pos + 2] & 31u;
+        for (unsigned i = 1; i < level; ++i) candidates[count++] = state->saved_rbp - 8 * i;
+    } else if (op == 0xc9u) { // LEAVE
+        candidates[count++] = state->saved_rbp;
+    } else {
+        return 0;
+    }
+    if (!count) return 0;
+    if (engine->host.lock_memory) engine->host.lock_memory(engine->host.context);
+    unsigned at = 0;
+    while (at + 1 < count && guest_mapped(engine, candidates[at])) ++at;
+    if (engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);
+    *address = candidates[at];
+    return 1;
+}
+
 // A chunked window's page fault (or #GP) at the instruction at state->saved_rip, whose registers the
 // state holds: the address its ModRM memory operand names, as the guest computes it (one based on
 // RSP, or none such: the host's, which the host converted). An address no chunk can have (past the
@@ -3040,11 +3084,15 @@ static void window_fault_address(X86ShadowSpace *engine, X86ThreadState *state, 
     if (length) memcpy(raw, guest_memory_data(memory, state->saved_rip), length);
     if (engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);
     X86Decoded d;
-    if (!length || x86_decode(raw, length, &d) || !d.has_modrm || (d.modrm >> 6) == 3) return;
-    int base = d.is_rip_rel ? -1 : !d.has_sib ? (int)((d.modrm & 7u) | (d.ext & 1u) << 3)
-                                 : (d.modrm >> 6) == 0 && (d.sib & 7u) == 5 ? -1 : (int)((d.sib & 7u) | (d.ext & 1u) << 3);
-    if (base == 4) return;
-    uint64_t address = x86_insn_operand_address(&d, raw, state, state->saved_rip + d.len);
+    if (!length || x86_decode(raw, length, &d)) return;
+    uint64_t address;
+    if (!implicit_operand_address(engine, &d, raw, state, &address)) {
+        if (!d.has_modrm || (d.modrm >> 6) == 3) return;
+        int base = d.is_rip_rel ? -1 : !d.has_sib ? (int)((d.modrm & 7u) | (d.ext & 1u) << 3)
+                                     : (d.modrm >> 6) == 0 && (d.sib & 7u) == 5 ? -1 : (int)((d.sib & 7u) | (d.ext & 1u) << 3);
+        if (base == 4) return;
+        address = x86_insn_operand_address(&d, raw, state, state->saved_rip + d.len);
+    }
     uint64_t top = address >> (GUEST_WINDOW_ADDRESS_BITS - 1);
     if (top && top != (UINT64_MAX >> (GUEST_WINDOW_ADDRESS_BITS - 1))) {
         *signal = (X86ShadowSignal){.signal = LINUX_SIGSEGV, .code = LINUX_SI_KERNEL, .precise = 1, .has_trap = 1,

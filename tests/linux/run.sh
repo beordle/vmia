@@ -62,6 +62,10 @@ sh "$runtime/tools/build_linux.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/compat_fuzz.c" -o "$out/compat_fuzz"
 # Single steps with the guest's TF, in 64-bit and in 32-bit code: fixed-address, below 4 GiB.
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/step.c" -o "$out/step"
+# Faults inside the code a guest window rewrites an instruction into: fixed-address, and a static
+# PIE, which the worker places where its RIP-relative operands are beyond a disp32 in a window.
+"$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/window_fault.c" -o "$out/window_fault"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/window_fault.c" -o "$out/window_fault_pie"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
 "${CC:-cc}" -O1 "$here/copy.c" -o "$out/copy"
 "${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
@@ -84,6 +88,9 @@ sh "$runtime/tools/build_linux.sh" "$out"
 # pidfds: pidfd_open, CLONE_PIDFD, poll, waitid(P_PIDFD), pidfd_send_signal, PIDFD_THREAD and
 # PIDFD_GET_INFO (core/task/pidfd.h).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/pidfd.c" -o "$out/pidfd"
+# ptrace: tracing set up and let go, signal-delivery-stops and what a restart passes on
+# (core/task/ptrace.h).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/ptrace.c" -o "$out/ptrace"
 # A jobserver loop as GNU make's: waits with pselect6's, ppoll's and epoll_pwait's mask.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jobserver.c" -o "$out/jobserver"
 # The vDSO's clocks against the system calls (core/task/vdso.h).
@@ -223,6 +230,7 @@ expect spawn-host 0 "$out/spawn"
 expect fork-blocked-host 0 timeout 60 "$out/fork_blocked"
 expect exec-blocked-host 0 timeout 60 "$out/fork_blocked" exec
 expect pidfd-host 0 timeout 60 "$out/pidfd"
+expect ptrace-host 0 timeout 60 "$out/ptrace"
 expect proc-fdinfo-host 0 "$out/proc_fdinfo"
 expect poll-normal-readiness-host 0 "$out/poll_normal_readiness"
 
@@ -230,6 +238,7 @@ expect poll-normal-readiness-host 0 "$out/poll_normal_readiness"
 expect shadow-fork-blocked 0 timeout 60 $run --root / "$out/fork_blocked"
 expect shadow-exec-blocked 0 timeout 60 $run --root / "$out/fork_blocked" exec
 expect shadow-pidfd 0 timeout 60 $run --root / "$out/pidfd"
+expect shadow-ptrace 0 timeout 60 $run --root / "$out/ptrace"
 expect shadow-proc-fdinfo 0 $run --root / "$out/proc_fdinfo"
 expect shadow-eventfd-write-size 0 $run --root / "$out/eventfd_write_size"
 expect shadow-epoll-nested-edge 0 $run --root / "$out/epoll_nested_edge"
@@ -258,17 +267,17 @@ expect "shadow-spawn" 0 $run --root / "$out/spawn"
 expect_line "shadow-spawn" stdout PASSED
 
 # Process creation, waits, pipes and signals between processes (inprocess.c), and with guest windows
-# (ELFRUN_WINDOW, chunked and linear), where fork and a vfork child's execve make the child in the
+# (--debug window=chunked and =linear), where fork and a vfork child's execve make the child in the
 # same host process: the same, and spawn.c's loops, and a shell's pipelines and subshells.
 expect inprocess-host 0 "$out/inprocess" "$out/inprocess"
 expect_line inprocess-host stdout PASSED
 expect shadow-inprocess 0 timeout 300 $run --root / "$out/inprocess" "$out/inprocess"
 expect_line shadow-inprocess stdout PASSED
-expect shadow-inprocess-window 0 timeout 300 env ELFRUN_WINDOW=1 $run --root / "$out/inprocess" "$out/inprocess"
+expect shadow-inprocess-window 0 timeout 300 $run --debug window=chunked --root / "$out/inprocess" "$out/inprocess"
 expect_line shadow-inprocess-window stdout PASSED
-expect shadow-inprocess-window-linear 0 timeout 300 env ELFRUN_WINDOW=linear $run --root / "$out/inprocess" "$out/inprocess"
+expect shadow-inprocess-window-linear 0 timeout 300 $run --debug window=linear --root / "$out/inprocess" "$out/inprocess"
 expect_line shadow-inprocess-window-linear stdout PASSED
-expect shadow-inprocess-window-spawn 0 timeout 300 env ELFRUN_WINDOW=1 $run --root / "$out/spawn"
+expect shadow-inprocess-window-spawn 0 timeout 300 $run --debug window=chunked --root / "$out/spawn"
 expect_line shadow-inprocess-window-spawn stdout PASSED
 # A fork child's private file mappings (written, dropped, protected, moved pages, a file written after
 # the fork) and the memory of processes that get the window of one that ended (fork_file.c): natively,
@@ -279,14 +288,15 @@ expect_line fork-file-host stdout PASSED
 expect shadow-fork-file 0 timeout 300 $run --root / "$out/fork_file" "$out/fork-file-shadow" "$out/fork_file"
 expect_line shadow-fork-file stdout PASSED
 for window in 1 linear host; do
-    settings="ELFRUN_WINDOW=$window"
-    [ "$window" = host ] && settings="ELFRUN_WINDOW=1 ELFRUN_WINDOW_FORK=host"
-    expect shadow-fork-file-window-$window 0 timeout 300 env $settings $run --root / "$out/fork_file" \
+    settings="--debug window=$window"
+    [ "$window" = 1 ] && settings="--debug window=chunked"
+    [ "$window" = host ] && settings="--debug window=chunked --debug window-fork=host"
+    expect shadow-fork-file-window-$window 0 timeout 300 $run $settings --root / "$out/fork_file" \
         "$out/fork-file-shadow" "$out/fork_file"
     expect_line shadow-fork-file-window-$window stdout PASSED
 done
 if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
-    expect shadow-inprocess-window-sh 0 timeout 300 env ELFRUN_WINDOW=1 $run --root "$VMIA_TEST_ROOTFS" /bin/sh -c \
+    expect shadow-inprocess-window-sh 0 timeout 300 $run --debug window=chunked --root "$VMIA_TEST_ROOTFS" /bin/sh -c \
         'i=0; while [ $i -lt 50 ]; do i=$((i+1)); x=$(echo $i); done; echo $x;
          echo abc | tr a-z A-Z | cat; (exit 3); echo sub=$?;
          sleep 5 & kill $!; wait $!; echo killed=$?;
@@ -310,14 +320,15 @@ for mode in patch jit files programs; do
     expect shadow-share-fork-$mode 0 timeout 300 $run --root / "$out/share_fork" $mode $argument
     expect_line shadow-share-fork-$mode stdout PASSED
     for window in 1 linear host; do
-        settings="ELFRUN_WINDOW=$window"
-        [ "$window" = host ] && settings="ELFRUN_WINDOW=1 ELFRUN_WINDOW_FORK=host"
-        expect shadow-share-fork-$mode-window-$window 0 timeout 300 env $settings $run --root / "$out/share_fork" $mode $argument
+        settings="--debug window=$window"
+        [ "$window" = 1 ] && settings="--debug window=chunked"
+        [ "$window" = host ] && settings="--debug window=chunked --debug window-fork=host"
+        expect shadow-share-fork-$mode-window-$window 0 timeout 300 $run $settings --root / "$out/share_fork" $mode $argument
         expect_line shadow-share-fork-$mode-window-$window stdout PASSED
     done
 done
 if [ -x /bin/bash ]; then
-    expect shadow-inprocess-window-bash 0 timeout 300 env ELFRUN_WINDOW=1 $run --root / /bin/bash -c \
+    expect shadow-inprocess-window-bash 0 timeout 300 $run --debug window=chunked --root / /bin/bash -c \
         'for i in $(seq 1 30); do echo $i; done | sort -n | tail -1; x=$(ls / | wc -l); [ "$x" -gt 0 ] && echo listed'
     expect_line shadow-inprocess-window-bash stdout 30
     expect_line shadow-inprocess-window-bash stdout listed
@@ -348,19 +359,19 @@ host_processes() { # command...: prints the most seen at once, then the command'
 }
 if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
     # (env runs vmia in its own place: the launched pid is the instance's.)
-    expect shadow-inprocess-window-one-host-process 0 host_processes env ELFRUN_WINDOW=1 \
-        $run --root "$VMIA_TEST_ROOTFS" /bin/sh -c \
+    expect shadow-inprocess-window-one-host-process 0 host_processes \
+        $run --debug window=chunked --root "$VMIA_TEST_ROOTFS" /bin/sh -c \
         'sleep 1 & sleep 1 & echo a | tr a b | cat; seq 1 500 | sort -n | tail -1; wait; sleep 1 | cat; exit 3'
     expect_line shadow-inprocess-window-one-host-process stdout 'host processes 1'
     expect_line shadow-inprocess-window-one-host-process stdout 'status 3'
     # The instance's status is pid 1's, a signal's too.
-    expect shadow-inprocess-window-killed 143 env ELFRUN_WINDOW=1 timeout 120 $run --root "$VMIA_TEST_ROOTFS" \
+    expect shadow-inprocess-window-killed 143 timeout 120 $run --debug window=chunked --root "$VMIA_TEST_ROOTFS" \
         /bin/sh -c 'echo a | cat; sleep 5 & kill -TERM $$'
     # The caller's shell sees its job stop on ^Z, as the one host process stops with pid 1, and fg
     # continues every guest process the ^Z stopped.
     if command -v python3 >/dev/null 2>&1 && [ -x /bin/bash ]; then
         expect shadow-inprocess-window-job 0 python3 "$here/pty_expect.py" 60 'expect:[$#] ' \
-            "send:ELFRUN_WINDOW=1 $run --root $VMIA_TEST_ROOTFS /bin/sh -c 'echo re\"\"ady; sleep 2 | cat; echo af\"\"ter; exit 7'\\n" \
+            "send:$run --debug window=chunked --root $VMIA_TEST_ROOTFS /bin/sh -c 'echo re\"\"ady; sleep 2 | cat; echo af\"\"ter; exit 7'\\n" \
             expect:ready 'send:\x1a' expect:Stopped 'expect:[$#] ' 'send:fg\n' expect:after 'expect:[$#] ' \
             'send:echo st=$?\n' expect:st=7 'send:exit\n' -- /bin/bash --norc --noprofile -i
     fi
@@ -558,7 +569,7 @@ share_total() { # name field
 }
 for test in adopt "hazard strict" "patch strict" "reload strict" "fixed strict" "rejoin first" forkspace fault linked; do
     name=shadow-share-window-${test%% *}
-    expect $name 0 timeout 300 env ELFRUN_WINDOW=1 $run --debug shadow-stats --root / "$out/share" $test
+    expect $name 0 timeout 300 $run --debug window=chunked --debug shadow-stats --root / "$out/share" $test
     expect_line $name stdout PASSED
 done
 if [ "$sharing" = 1 ]; then
@@ -765,6 +776,25 @@ if selected shadow-step && ! cmp -s "$out/shadow-step-native.out" "$out/shadow-s
     diff "$out/shadow-step-native.out" "$out/shadow-step.out" | head -n 10 | sed 's/^/    /'
     failed="$failed shadow-step-output"
 fi
+
+# Faults inside the code a guest window rewrites an instruction into (tests/linux/window_fault.c,
+# arch/window.h): the guest's handler sees what the host kernel shows, in the ordinary mode and in
+# both windows (which need FSGSBASE).
+for program in window_fault window_fault_pie; do
+    base=shadow-$(echo "$program" | tr _ -)
+    expect "$base-native" 0 "$out/$program"
+    for mode in plain linear chunked; do
+        test_name=$base-$mode
+        if [ "$mode" = plain ]; then window=; else window="--debug window=$mode"; fi
+        if [ -n "$window" ] && ! grep -qw fsgsbase /proc/cpuinfo; then continue; fi
+        expect "$test_name" 0 $run $window --root / "$out/$program"
+        if selected "$test_name" && ! cmp -s "$out/$base-native.out" "$out/$test_name.out"; then
+            printf '%s: FAILED (output differs from the host kernel'"'"'s)\n' "$test_name"
+            diff "$out/$base-native.out" "$out/$test_name.out" | head -n 10 | sed 's/^/    /'
+            failed="$failed $test_name-output"
+        fi
+    done
+done
 
 # open(O_TMPFILE) in a host directory and in tmpfs, the file in SCM_RIGHTS, and linkat of its
 # magic link (tests/linux/tmpfile.c), as the host kernel does them.
@@ -1272,7 +1302,7 @@ if command -v python3 >/dev/null 2>&1; then
     # the proxied connections (refactor/13-broker.md, section 13), and where an internet socket
     # that fork, exec or SCM_RIGHTS shares stays one open file description of that host process
     # (refactor/22-single-process.md, 15.6).
-    expect net-window 0 env ZIG="$zig" ELFRUN_WINDOW=1 sh "$here/../net/run.sh" linux "$vmia" "$out/net-window"
+    expect net-window 0 env ZIG="$zig" NET_RUN_OPTIONS="--debug window=chunked" sh "$here/../net/run.sh" linux "$vmia" "$out/net-window"
 else
     printf 'net: skipped (no python3 for the SOCKS5 server)\n'
 fi
@@ -1323,13 +1353,12 @@ for program in snapshot snapshot_dynamic; do
     fi
 done
 # A snapshot holds the guest's state only, never how its memory lies on the host: one taken without
-# a guest window, in a linear one or in a chunked one (refactor/22-single-process.md, ELFRUN_WINDOW)
-# goes on in each of the three, from where it was.
+# a guest window, in a linear one or in a chunked one (refactor/22-single-process.md, --debug
+# window) goes on in each of the three, from where it was. window_mode sets $window: the options.
 window_mode() { # normal | linear | chunked
     case $1 in
-    normal) unset ELFRUN_WINDOW ;;
-    linear) ELFRUN_WINDOW=1 && export ELFRUN_WINDOW ;;
-    chunked) ELFRUN_WINDOW=chunked && export ELFRUN_WINDOW ;;
+    normal) window= ;;
+    *) window="--debug window=$1" ;;
     esac
 }
 # RSP's own arithmetic (LEA from RSP into RSP among it) and its reads as a value, natively and in
@@ -1337,18 +1366,17 @@ window_mode() { # normal | linear | chunked
 expect stack-pointer-host 0 "$out/smoke" stack-pointer
 for mode in normal linear chunked; do
     window_mode "$mode"
-    expect "shadow-stack-pointer-$mode" 0 $run --root / "$out/smoke" stack-pointer
-    window_mode normal
+    expect "shadow-stack-pointer-$mode" 0 $run $window --root / "$out/smoke" stack-pointer
     expect_line "shadow-stack-pointer-$mode" stdout 'stack-pointer ok'
 done
 for from in normal linear chunked; do
     for to in normal linear chunked; do
         test_name=shadow-snapshot-window-$from-$to
         window_mode "$from"
-        snapshot_run "$test_name" 'count 10' --cpu x86-64-v2 --root / "$out/snapshot_dynamic" counter 60
+        # shellcheck disable=SC2086 # options without spaces
+        snapshot_run "$test_name" 'count 10' $window --cpu x86-64-v2 --root / "$out/snapshot_dynamic" counter 60
         window_mode "$to"
-        expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
-        window_mode normal
+        expect "$test_name" 0 $restore $window --root / "$out/$test_name.snap"
         expect_line "$test_name" stdout 'count 59'
         expect_line "$test_name" stdout done
         if selected "$test_name" && grep -qx 'count 0' "$out/$test_name.out"; then
@@ -1361,9 +1389,9 @@ done
 # address space holds them, and a linear window too small for them refuses it, saying where.
 test_name=shadow-snapshot-fits-window
 snapshot_run "$test_name" 'count 10' --cpu x86-64-v2 --root / "$out/snapshot" counter 200
-expect "$test_name" 0 env ELFRUN_WINDOW=chunked $restore --root / "$out/$test_name.snap"
+expect "$test_name" 0 $restore --debug window=chunked --root / "$out/$test_name.snap"
 expect_line "$test_name" stdout 'count 199'
-expect "$test_name-linear" 125 env ELFRUN_WINDOW=linear $restore --root / "$out/$test_name.snap"
+expect "$test_name-linear" 125 $restore --debug window=linear --root / "$out/$test_name.snap"
 expect_line "$test_name-linear" stderr \
     ".*: a mapping of the snapshot lies outside the guest's window: 0x[0-9a-f]* ([0-9]* bytes), where this worker's guest addresses are \[0x10000, 0x1000000000)"
 # A pipe with bytes in it, an eventfd, a timerfd, an epoll instance and a thread blocked in read().
@@ -1506,12 +1534,12 @@ expect_line "shadow-unix-pingpong" stdout 'latency [0-9]* ns'
 # The same between guest processes of one host process (a guest window, in-process fork), whose
 # broker is a thread of it (refactor/13-broker.md, section 13): the files in flight in SCM_RIGHTS
 # are its holds. And the instance's loopback network between them.
-expect "shadow-inprocess-window-unix" 0 env ELFRUN_WINDOW=1 $run --root / "$out/unix" all
+expect "shadow-inprocess-window-unix" 0 $run --debug window=chunked --root / "$out/unix" all
 for line in stream seqpacket dgram names fork rights cycle credentials blocking; do
     expect_line "shadow-inprocess-window-unix" stdout "check $line"
 done
 expect_line "shadow-inprocess-window-unix" stdout PASSED
-expect shadow-inprocess-window-loopback 0 env ELFRUN_WINDOW=1 $run --root / "$out/loopback" all
+expect shadow-inprocess-window-loopback 0 $run --debug window=chunked --root / "$out/loopback" all
 expect_line shadow-inprocess-window-loopback stdout 'udp done'
 expect_line shadow-inprocess-window-loopback stdout 'tcp6 done'
 # Python's socket module over them, from an Alpine root file system with python3 installed
@@ -1582,7 +1610,7 @@ expect_line stop-named stderr 'vmia: no running instance is named stop-named'
 # pid that was launched, the one host process; a silent client is in nobody's way; stop ends it as
 # SIGKILL ends pid 1.
 inprocess_named() {
-    ELFRUN_WINDOW=1 $run --name inprocess-named --root / "$out/smoke" pause &
+    $run --debug window=chunked --name inprocess-named --root / "$out/smoke" pause &
     named=$!
     tries=0
     until "$vmia" ps | grep -q '^inprocess-named '; do
@@ -1615,12 +1643,11 @@ expect_line shadow-inprocess-window-named stdout 'ended 137'
 expect_line shadow-inprocess-window-named stdout '0'
 # A snapshot of an instance that holds one guest process in its one host process goes on in a new
 # instance (without a window); one that holds more is refused, and the instance goes on.
-ELFRUN_WINDOW=1 && export ELFRUN_WINDOW
 test_name=shadow-inprocess-window-snapshot
-snapshot_run "$test_name" 'count 10' --cpu x86-64-v2 --root / "$out/snapshot" counter 60
+snapshot_run "$test_name" 'count 10' --debug window=chunked --cpu x86-64-v2 --root / "$out/snapshot" counter 60
 test_name=shadow-inprocess-window-snapshot-refused
-snapshot_run "$test_name" 'count 10' --cpu x86-64-v2 --root / /bin/sh -c "sleep 30 & exec $out/snapshot counter 600"
-unset ELFRUN_WINDOW
+snapshot_run "$test_name" 'count 10' --debug window=chunked --cpu x86-64-v2 --root / /bin/sh -c \
+    "sleep 30 & exec $out/snapshot counter 600"
 expect shadow-inprocess-window-snapshot 0 $restore --root / "$out/shadow-inprocess-window-snapshot.snap"
 expect_line shadow-inprocess-window-snapshot stdout 'count 59'
 expect_line shadow-inprocess-window-snapshot stdout done

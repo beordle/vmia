@@ -1,5 +1,5 @@
 // What a fork child sees of its parent's private file mappings, and of the memory a guest process that
-// ended before it had: with guest windows (ELFRUN_WINDOW, refactor/22-single-process.md, section
+// ended before it had: with guest windows (--debug window, refactor/22-single-process.md, section
 // 15.8) a fork child in the same host process maps the pages its parent never wrote from the file
 // again rather than copying them, and a new process gets the window an ended one had. Run natively
 // first: every check passes there.

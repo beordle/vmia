@@ -129,6 +129,14 @@ void kernel_lock_acquire(struct KernelTask *task, KernelLockClass cls);
 // already; the dispatcher never takes it (the host takes it itself around a system call).
 void kernel_lock_host(struct KernelTask *task);
 
+// For a call that needs more than it holds where the order forbids taking the rest now (a write
+// lock of what it holds for reading): lets go of what `task` holds and takes the locks of `cls`,
+// returning what it held, which kernel_lock_narrow takes back. What the locks kept may change
+// between the two. Nothing is let go of when `task` holds what `cls` needs already. Not between
+// kernel_block_begin and kernel_block_end.
+unsigned kernel_lock_widen(struct KernelTask *task, KernelLockClass cls);
+void kernel_lock_narrow(struct KernelTask *task, unsigned held);
+
 // Lets go of every lock `task` holds, in reverse order, and clears the record. Not between
 // kernel_block_begin and kernel_block_end.
 void kernel_lock_release(struct KernelTask *task);

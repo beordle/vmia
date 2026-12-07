@@ -7,6 +7,7 @@ abi/cpu_model.c host_cpu host  the host CPU, probed once
 abi/cpu_model.c probed host  whether host_cpu is probed
 abi/cpu_model.c reading host  a probe under way
 arch/x86_64/shadow_emit.c ignored host  a sink for discarded bytes
+arch/x86_64/window.c ignored host  the same sink, emit_fixup's, for the fixups of window.c
 arch/x86_64/shadow_emit.c x86_table_hash host  the lookup table's hash, chosen for the host CPU
 arch/x86_64/window.c x86_window_state_offset host  where the host's thread-local state pointer is from its FS base
 cli/main.c command host  the command line this host process was started with
@@ -32,7 +33,6 @@ core/task/clock.c offset instance  the guest clock's offset from the host's, as 
 core/task/cred.c identity instance  the instance's identity
 core/task/cred.c initial instance  the credentials of the instance's identity
 core/task/vdso.c keeper host  the vDSO clock page's refresh: one guest process's page (refactor/22-single-process.md, 15.6)
-core/trace.c linux_trace_silent host  tracing settings, from the environment
 core/trace.c trace_active_mask host  tracing settings, from the environment
 core/trace.c trace_initialized host  tracing settings, from the environment
 core/util/debug_options.c set_count host  how many --debug switches this host process was given

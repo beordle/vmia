@@ -100,7 +100,7 @@ freeze_linux() { # name ready [option...] program [argument...]
     shift 2
     # A run.out left by an earlier run must not answer wait_line before this guest starts.
     rm -f "$out/$name.snap" "$out/$name-run.out" "$out/$name-run.err"
-    env ${linux_window:+ELFRUN_WINDOW=$linux_window} "$linux_worker" run --name "$name" ${cpu:+--cpu "$cpu"} "$@" \
+    "$linux_worker" run ${linux_window:+--debug window=$linux_window} --name "$name" ${cpu:+--cpu "$cpu"} "$@" \
         >"$out/$name-run.out" 2>"$out/$name-run.err" </dev/null &
     guest=$!
     wait_line "$out/$name-run.out" "$ready" &&
@@ -186,7 +186,7 @@ check_names() { # name
     fi
 }
 
-# The restores, in the window modes windows_window and linux_window name (ELFRUN_WINDOW; none when
+# The restores, in the window modes windows_window and linux_window name (--debug window on Linux, ELFRUN_WINDOW on Windows; none when
 # empty), with the status in $status.
 try_restore_windows() { # name [option...]
     name=$1
@@ -201,7 +201,7 @@ try_restore_linux() { # name [option...]
     name=$1
     shift
     status=0
-    timeout 60 env ${linux_window:+ELFRUN_WINDOW=$linux_window} "$linux_worker" restore --root / --remap / "$@" \
+    timeout 60 "$linux_worker" restore ${linux_window:+--debug window=$linux_window} --root / --remap / "$@" \
         "$out/$name.snap" >"$out/$name.out" 2>"$out/$name.err" </dev/null || status=$?
 }
 

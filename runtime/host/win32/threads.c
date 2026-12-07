@@ -32,7 +32,7 @@ static void link_thread(WindowsGuestThread *thread) {
 
 void windows_threads_start(WindowsGuestThread *main, KernelProcess *process) {
     main->task.process = process;
-    main->task.tid = process->pid;
+    kernel_task_set_tid(&main->task, process->pid);
     main->tid = (uint32_t)process->pid;
     AcquireSRWLockExclusive(&registry.lock);
     if (main->tid > registry.last_tid) registry.last_tid = main->tid;

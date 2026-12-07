@@ -87,6 +87,7 @@ core/fs/builtin.c
 core/fs/kernfs.c
 core/fs/listing.c
 core/fs/procfs.c
+core/fs/proc_mem.c
 core/fs/proc_userns.c
 core/fs/devfs.c
 core/fs/camera.c
@@ -116,6 +117,8 @@ core/fd/serial.c
 core/task/sys_task.c
 core/task/call_memory.c
 core/task/ptrace.c
+core/task/remote.c
+core/task/observe.c
 core/task/seccomp.c
 core/task/sys_exec.c
 core/task/sys_signal.c
@@ -179,6 +182,7 @@ core/instance/user_namespace.c
 core/event/waiter.c
 core/event/wake.c
 core/task/sys_task.c
+core/task/observe.c
 core/task/seccomp.c
 
 # Exactly one host section goes into every build that compiles core/: the host's primitives for
@@ -266,9 +270,11 @@ arch/aarch64/threaded_exec.S
 # sets KernelProcess.abi.
 [abi-x86_64]
 abi/x86_64/signal_frame.c
+abi/x86_64/ptrace.c
 
 [abi-aarch64]
 abi/aarch64/signal_frame.c
+abi/aarch64/ptrace.c
 
 [macos-x86_64-compat]
 host/darwin/compat_x86.c

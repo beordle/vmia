@@ -604,6 +604,16 @@ int64_t x86_shadow_arch_prctl(X86ThreadState *state, uint64_t code, uint64_t arg
     }
 }
 
+void x86_shadow_thread_bases(X86ThreadState *state, int set, uint64_t base[2]) {
+    if (set) {
+        state->fs_base = base[0];
+        state->gs_base = base[1];
+    } else {
+        base[0] = state->fs_base;
+        base[1] = state->gs_base;
+    }
+}
+
 int64_t x86_shadow_compat_syscall(X86ThreadState *state) {
     if ((uint32_t)state->saved_rax == 243)
         return set_thread_area(state, (uint32_t)state->saved_rbx);

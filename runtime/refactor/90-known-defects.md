@@ -153,7 +153,7 @@
 | --- | --- | --- |
 | 资源和计时 | `setrlimit`（`getitimer`、`setitimer`、`alarm` 和两个架构的 `timer_create` 一族已在 core，31-timers.md；`getrusage`、`sysinfo`、`getpriority`、`setpriority` 已路由，见"应用矩阵"） | `times`、`clock_settime`、`clock_adjtime`、`settimeofday`、`adjtimex` |
 | 调度和内存 | `mlock`、`munlock`、`mlockall`、`munlockall`、`modify_ldt`、`set_thread_area`、`get_thread_area` | `sched_rr_get_interval`、`sched_setattr`、`sched_getattr`、`mlock2`、`mbind`、`set_mempolicy`、`get_mempolicy`、`migrate_pages`、`move_pages`、`remap_file_pages`、`pkey_*`、`mseal`、`map_shadow_stack` |
-| 线程和进程 | `set_robust_list`、`get_robust_list`、`capget`、`capset` | `execveat`、`pidfd_getfd`、`process_vm_readv`、`process_vm_writev`、`kcmp`、`unshare`、`setns`、`futex_waitv`、`futex_wait`、`futex_wake`、`futex_requeue`、`restart_syscall`、`ptrace`、`seccomp`、`setfsuid`、`setfsgid`、`personality`；aarch64 另缺 `setregid` |
+| 线程和进程 | `set_robust_list`、`get_robust_list`、`capget`、`capset` | `execveat`、`pidfd_getfd`、`kcmp`、`unshare`、`setns`、`futex_waitv`、`futex_wait`、`futex_wake`、`futex_requeue`、`restart_syscall`、`seccomp`、`setfsuid`、`setfsgid`、`personality`；aarch64 另缺 `setregid` |
 | 文件 | — | `sendfile`、`vmsplice`、`copy_file_range`、`close_range`、`sync`、`syncfs`、`sync_file_range`、`readahead`、`fadvise64`、`name_to_handle_at`、`open_by_handle_at`、`fanotify_*`、`*xattrat`、`cachestat` |
 | I/O 和事件 | — | `epoll_pwait2`、`io_setup` 一族、`io_uring_*` |
 | IPC | SysV 的 `shm*`、`sem*`、`msg*` | `mq_*` |
@@ -190,7 +190,7 @@ Rosetta worker 和 AArch64 worker 一样是实例的进程，内核层同为 `ho
 
 | 问题 | 位置 | 处理 |
 | --- | --- | --- |
-| `ptrace` 返回 `ENOSYS`（原来只在 Rosetta worker 上、靠家族信箱实现） | `core/task/ptrace.h` 的宿主部分 | 被跟踪者的状态移进实例（core），各宿主共用后再接上 |
+| `ptrace` 只到第 2 步：跟踪关系、信号投递停止、等待、读写寄存器和内存，`process_vm_readv/writev`、`/proc/PID/mem`（`core/task/ptrace.c`、`core/task/remote.c`、`core/fs/proc_mem.c`，所有 worker 共用）；系统调用停止、事件、单步、调试寄存器、`NT_X86_XSTATE` 返回 `EIO` | `core/task/ptrace.c` | 32-ptrace.md 第 5 节的第 3、4 步 |
 | 不能保存、恢复快照（`--restore` 拒绝） | `worker/darwin_x86_64.c` | 接 `core/snapshot` |
 | 一个进程锁包住每个系统调用（`KERNEL_LOCKS_HOST`，与 AArch64 worker 相同），原来是细粒度锁 | `host/darwin/darwin_guest.c` | `darwin_guest.c` 改用 `KERNEL_LOCKS_FINE` 时两个 worker 一起改 |
 | `/proc/PID/task/TID/stat` 的线程 CPU 时间和 `RUSAGE_THREAD` 不再按线程计 | `host/darwin/darwin_guest.c` | 把原 Rosetta worker 的 Mach 线程计时移进 `darwin_guest.c` |
@@ -234,6 +234,7 @@ macOS 和 Windows 上的原地执行（macOS 的原地静态 PIE、双映射 JIT
 
 | 待办 | 现状 | 处理 |
 | --- | --- | --- |
+| ~~x86-64 窗口改写中途的故障不精确（`--debug window`，实验）~~ | 已消除：借着 guest 寄存器的改写（RSP 当值带内存操作数、`push rsp`/`pop rsp`、串指令、`enter`、`leave`、chunked 的 `xlat`/`maskmov`/`mov moffs`）在每次访存前登记故障修复记录，chunked 下这些指令的故障地址由引擎反推（`tests/linux/window_fault.c`，与原生逐行一致）。剩下（与 aarch64 共有）：分块窗口里查表的地址超出 47 位时（设栈指针），表的保护区当场出故障，进程被结束 | 22-single-process.md 第 13 节"故障的精确性"的"尚缺"：保护区改成按需建、填"没有块"的值，等 `claude/stress-sweep` 进 main 后两种架构一起做 |
 | wine 下 `jit churn`（代码空间回收，`ELFRUN_SHADOW_BANKS=6:65536`）约 10% 的运行里 guest 以状态 11 退出 | 合并前（0b8e0d8）20 次失败 2 次，合并 ofd-instance、conformance-net 后 10 次失败 1 次，频率相同；Linux worker 上不出现 | 未查。疑与回收时另一个线程仍在旧代码里有关（Windows 上靠 SuspendThread 踢线程）。检查 S 失败时单独重跑确认 |
 | ~~Windows x64 影子构建接入翻译缓存和指令策略~~ | 已完成：`--insn-policy`、`--cpu` 经 `x86_shadow_configure` 与 Linux 同一处读。翻译缓存一半已随 AOT 退役消除（05-engine.md"AOT 退役"）；`--engine` 只接受 `shadow`，`aot`、`aot-wait` 警告后照样运行 | — |
 | ~~Windows 的缓存条目不共享页~~ | 已随 AOT 退役消除（05-engine.md"AOT 退役"）：没有缓存条目了 | — |
@@ -265,6 +266,9 @@ macOS 和 Windows 上的原地执行（macOS 的原地静态 PIE、双映射 JIT
 | tmpfs：只映射着、已关闭并删除的文件不进快照 | 节点在最后一个打开文件关闭时释放，映射还在用对象，但快照找不到这个文件，拍摄失败（恢复时 "does not hold"）（`core/fs/tmpfs.c`、`core/snapshot/snapshot.c`） | 映射也持有节点的引用 |
 | 宿主目录里的标记 FIFO、socket 的余下差异 | `core/fs/hostfs.c`、`core/event/shared_pipe.c`（29-host-files.md 7.4）：打开的标记 FIFO 的 `fchmod` 只改实例管道记录里的模式，不写回标记文件（下次打开又按文件的记录）；`/proc/self/fd` 显示 `pipe:[ino]` 而不是路径；`fstatfs` 是 pipefs 的；根写不上 `MARKERS` 的挂载里 `open` 一个 socket 不是 `ENXIO`；根有 `MARKERS` 的挂载每次 `open` 多一个 fstat；macOS aarch64 的 AF_UNIX 仍是宿主的 socket（launcher 的 `local_namespace`），那里只有 FIFO 是标记文件；Windows 宿主目录里的标记文件没在真的 Windows 上运行过（Wine 没有 EA） | 记录挂在管道的 inode 操作上（`KernelFifoInodeOps` 的宿主版本，按 dev、ino 找回标记文件）；按目录的门槛随 29-host-files.md 第 8 节第 1 步；macOS 的 AF_UNIX 进 core（14-unix-sockets.md） |
 | `tests/migrate/run.sh` 的 `windows-snapshot-publication` 偶发失败 | `elfrun control: cannot reach the worker (0x2)`：控制命令有时在 worker 的控制命名管道建好之前就去连（四次里约一次，在 hostfs 之前的提交上也一样） | 查清控制管道建立和 guest 打印 `ready` 的先后：worker 先建管道再起 guest，或客户端在 `ERROR_FILE_NOT_FOUND` 时短暂重试 |
+| ~~`tests/migrate/run.sh` 的 `linux-to-windows-pipe-async` 失败~~ | ~~Windows worker 恢复后等不到恢复的 SIGIO 订阅~~ | 已消除：恢复出来的 Windows 进程从来没有登记信号接收者（`windows_instance_receive`），别的进程发给它的信号排在进程表里，没有人取 |
+| ~~wine 下 smoke.c 的 `sigchld-once` 偶发失败~~ | ~~40 轮里有一轮没收到 SIGCHLD~~ | 已消除：接收进程级信号时优先选 pid 对应的线程（`kernel_signal_receiver`，33-task-observe.md 2.4） |
+| wine 下 `tools/wine_share.sh` 的 `patch-unshared`、`rejoin-unshared` 失败 | `the thread never ran the patched code`：不共享翻译时，另一个线程一直在跑旧代码。a58c3819 上两次里出现过一次；容器换了一台机器之后，b52149a7 和之后的版本每次都复现，所以和机器有关（CPU 或 wine 的调度），与那之后的代码改动无关 | 查轮询安全点（`poll_safe_points`）的线程在这台机器上为什么看不到请求 |
 | CPU 时间的定时器 | `ITIMER_VIRTUAL`、`ITIMER_PROF` 是 `ENOSYS`，`CLOCK_PROCESS_CPUTIME_ID`、`CLOCK_THREAD_CPUTIME_ID` 的 `timer_create` 是 `EINVAL`（`core/task/timer.c`）；macOS worker 原来借宿主 `setitimer` 有前两种，随定时器进 core 一起没有了 | 31-timers.md 2.5：`HostProc.cpu_time` 采样，定时器线程按最早可能到期的墙钟时间醒来 |
 | tmpfs：容量 | 一个实例所有 tmpfs 共 16384 个节点、16384 个名字（`KERNEL_TMPFS_NODES`、`KERNEL_TMPFS_ENTRIES`），超过时 `ENOSPC`；记录放在实例共享内存里（约 7 MiB，按需分页）（`core/fs/tmpfs.h`） | 按需扩展的记录区 |
 | overlayfs：属主和权限 | 运行时没有 `chown`，复制上提的文件和目录属于 guest 的用户；之后对它们的检查按副本的属主，所以非 root 的 guest 可以在复制上提过的 root 目录里建文件。以写方式打开下层文件时按下层文件的权限检查 | 有 `chown` 之后复制属主 |

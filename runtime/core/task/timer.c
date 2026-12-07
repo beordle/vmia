@@ -172,18 +172,6 @@ static int64_t expire_locked(KernelTimers *timers, Firing *firings, size_t *coun
     return *count == FIRING_BATCH ? 0 : wait;
 }
 
-// The thread a process-directed signal goes to, as Linux's complete_signal picks one: the first
-// that does not block it, else the first (kernel_signal_post passes it on from there); NULL for a
-// process with no thread left. Under the SIGNAL locks.
-static KernelTask *receiver(KernelProcess *process, int signo) {
-    KernelTask *any = NULL;
-    for (KernelTask *task = process->tasks; task; task = task->next_task) {
-        if (task->exiting) continue;
-        if (!(task->signal_mask & (UINT64_C(1) << (signo - 1)))) return task;
-        if (!any) any = task;
-    }
-    return any;
-}
 
 static int pending_in(const KernelSignalQueue *queue, int signo) {
     return (kernel_signal_queue_pending(queue) & (UINT64_C(1) << (signo - 1))) != 0;
@@ -204,7 +192,7 @@ static void post_all(KernelTimers *timers, const Firing *firings, size_t count) 
             for (KernelTask *task = process->tasks; task && !to; task = task->next_task)
                 if (task->tid == firing->tid && !task->exiting) to = task;
         } else {
-            to = receiver(process, signo);
+            to = kernel_signal_receiver(process, signo);
         }
         int pending = 0;
         if (to || !firing->tid) {

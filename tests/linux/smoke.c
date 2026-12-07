@@ -44,13 +44,16 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/filter.h>
 #include <linux/futex.h>
+#include <linux/seccomp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1562,6 +1565,25 @@ static void check_fork_beside_vfork(void) {
            "a fork while another thread's vfork child runs");
 }
 
+// A fork copies every private page, also one the guest may not read (PROT_NONE): the child sees what
+// was there once it makes the page readable. (The Windows worker's fork left such regions out.)
+static void check_fork_prot_none(void) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    unsigned char *hidden = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (hidden == MAP_FAILED) {
+        report("fork-prot-none", 0, "mmap");
+        return;
+    }
+    hidden[0] = 0x5a;
+    hidden[page + 7] = 0xa5;
+    mprotect(hidden, 2 * page, PROT_NONE);
+    pid_t pid = fork();
+    if (pid == 0) _exit(!mprotect(hidden, 2 * page, PROT_READ) && hidden[0] == 0x5a && hidden[page + 7] == 0xa5 &&
+                                !hidden[1] ? 5 : 1);
+    report("fork-prot-none", exit_status(pid) == 5, "a fork child's PROT_NONE page did not hold its parent's bytes");
+    munmap(hidden, 2 * page);
+}
+
 // A thread asleep in epoll_wait on a pipe's write end while another starts children: they must
 // not keep the write end open once the parent closes its own, or the reader sees no EOF. (The
 // vmia worker's sleeping wait held the end's description, which the host fork copied.)
@@ -1676,6 +1698,7 @@ static void check_processes(void) {
     report("posix-spawn-missing", spawned == ENOENT, "posix_spawn did not report ENOENT");
     check_concurrent_vfork_exec();
     check_fork_beside_vfork();
+    check_fork_prot_none();
     check_epoll_sleep_fork();
 
     // sigqueue names its sender by the pid the receiver knows it by. (SIGUSR2 is ignored here.)
@@ -3107,6 +3130,101 @@ static void check_special_files(void) {
     report("special-socket-open", !(failed & SPECIAL_SOCKET_OPEN), "open of a socket is ENXIO");
     report("special-dirent-types", !(failed & SPECIAL_DIRENT_TYPES), "getdents says FIFO and socket");
     rmdir(base);
+}
+
+// A signal no thread can take waits; the thread that unblocks it takes it as that call returns, as
+// Linux delivers it on the way out of sigprocmask (core/task/observe.h, KERNEL_EXIT_SIGNAL).
+static volatile sig_atomic_t unblock_taken;
+static _Atomic int unblock_ready, unblock_go;
+static void unblock_handler(int signo) { (void)signo; unblock_taken = (int)syscall(SYS_gettid); }
+
+static void *unblock_thread(void *argument) {
+    (void)argument;
+    atomic_store(&unblock_ready, 1);
+    while (!atomic_load(&unblock_go)) sched_yield();
+    sigset_t usr1;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    pthread_sigmask(SIG_UNBLOCK, &usr1, NULL);
+    // Taken already, before the call returned: not after a later one.
+    return (void *)(intptr_t)(unblock_taken == (int)syscall(SYS_gettid));
+}
+
+static void check_unblock_delivery(void) {
+    struct sigaction action = {.sa_handler = unblock_handler}, old;
+    sigaction(SIGUSR1, &action, &old);
+    sigset_t usr1, previous;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &usr1, &previous);
+    unblock_taken = 0;
+    pthread_t thread;
+    pthread_create(&thread, NULL, unblock_thread, NULL); // it starts with the signal blocked too
+    while (!atomic_load(&unblock_ready)) sched_yield();
+    kill(getpid(), SIGUSR1); // for the process, which no thread can take yet
+    atomic_store(&unblock_go, 1);
+    void *took = NULL;
+    pthread_join(thread, &took);
+    int own = took != NULL;
+    // The main thread's own unblock takes one sent to it alone, before its call returns.
+    unblock_taken = 0;
+    syscall(SYS_tgkill, getpid(), syscall(SYS_gettid), SIGUSR1);
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    int main_took = unblock_taken == (int)syscall(SYS_gettid);
+    sigaction(SIGUSR1, &old, NULL);
+    report("signal-unblock-return", own && main_took, "a waiting signal is taken as the unblocking call returns");
+}
+
+// A seccomp filter takes effect at the next system call of each thread it reaches, in this process
+// or (copied) in a child, and a vfork child's own stays its own (core/task/observe.h).
+static _Atomic int filter_sibling_denied, filter_sibling_quit;
+
+// Fails `number` with EPERM, lets everything else through.
+static int deny_call(long number, unsigned flags) {
+    struct sock_filter code[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0), // seccomp_data.nr
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)number, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog program = {sizeof(code) / sizeof(code[0]), code};
+    return (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, flags, &program);
+}
+
+static void *filter_sibling(void *argument) {
+    (void)argument;
+    // Busy in system calls the whole time: the filter reaches it between two of them.
+    while (!atomic_load(&filter_sibling_quit))
+        if (syscall(SYS_getppid) < 0 && errno == EPERM) atomic_store(&filter_sibling_denied, 1);
+    return NULL;
+}
+
+static void check_seccomp_reach(void) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        pthread_t sibling;
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || pthread_create(&sibling, NULL, filter_sibling, NULL)) _exit(2);
+        struct timespec pause_ = {0, 20000000};
+        nanosleep(&pause_, NULL);
+        if (deny_call(SYS_getppid, SECCOMP_FILTER_FLAG_TSYNC)) _exit(3);
+        if (syscall(SYS_getppid) != -1 || errno != EPERM) _exit(4);
+        for (int i = 0; i < 500 && !atomic_load(&filter_sibling_denied); ++i) nanosleep(&pause_, NULL);
+        atomic_store(&filter_sibling_quit, 1);
+        pthread_join(sibling, NULL);
+        if (!atomic_load(&filter_sibling_denied)) _exit(5);
+        pid_t child = fork(); // a fork child has the filter
+        if (child == 0) _exit(syscall(SYS_getppid) == -1 && errno == EPERM ? 0 : 6);
+        int status = 0;
+        if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) _exit(7);
+        child = vfork(); // a vfork child's own filter is not its parent's
+        if (child == 0) _exit(deny_call(SYS_getuid, 0) ? 8 : syscall(SYS_getuid) == -1 && errno == EPERM ? 0 : 9);
+        if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) _exit(10);
+        _exit(syscall(SYS_getuid) >= 0 ? 0 : 11);
+    }
+    int status = exit_status(pid);
+    char detail[128];
+    snprintf(detail, sizeof(detail), "a filter reaches a busy sibling (TSYNC) and a fork child, not a vfork child's parent (step %d)", status);
+    report("seccomp-reach", status == 0, detail);
 }
 
 static void check_timers(void) {
@@ -4711,6 +4829,8 @@ int main(int argc, char **argv) {
     check_close_range();
     check_alarm();
     check_timers();
+    check_seccomp_reach();
+    check_unblock_delivery();
     check_special_files();
     check_create_owner_race();
     check_shared_mappings();

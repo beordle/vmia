@@ -791,7 +791,8 @@ static int64_t start_inline_vfork(DarwinThread *state, GuestContext *regs, const
         return error;
     }
     state_save->child.host.operation = darwin_inline_child_operation;
-    task->process->pid = task->tid = pid;
+    task->process->pid = pid;
+    kernel_task_set_tid(task, pid);
     if (request->stack) parent->abi->set_stack_pointer(regs, request->stack);
     if (request->flags & KERNEL_CLONE_SETTLS) state->arch.tls = request->tls;
     state->clear_tid = state->robust_list_head = 0;
@@ -1107,8 +1108,8 @@ syscall_exit:
 
     // The engine answers some calls itself: the registers go to core/ whoever answered.
     task->regs = &regs;
-    kernel_syscall_exit(task, call.number, result.value);
-    kernel_signal_park(task, &regs); // the process is frozen (kernel_signal_freeze)
+    if (kernel_syscall_exit(task, call.number, result.value))
+        kernel_signal_park(task, &regs); // the process is frozen (kernel_signal_freeze)
     task->regs = NULL;
     // A signal's default action ended its process alone (kernel_process_end_apply), or another
     // thread's execve ends it.

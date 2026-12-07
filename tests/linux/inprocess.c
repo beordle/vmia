@@ -1,5 +1,5 @@
 // Processes that fork, exec, wait, signal and kill each other: what a host process that runs several
-// guest processes (ELFRUN_WINDOW, refactor/22-single-process.md, section 15) must keep as Linux has
+// guest processes (--debug window, refactor/22-single-process.md, section 15) must keep as Linux has
 // it, and what the host's fork does already. Run natively first: every check passes there.
 //
 //   inprocess [EXEC_PATH]    EXEC_PATH: this program, run again as "inprocess child-exec CODE"

@@ -271,6 +271,9 @@ static void end_thread(X86Thread *thread, int status) {
 static int64_t operation(KernelTask *current, GuestOperation op, const uint64_t args[6]) {
     switch (op) {
     case GUEST_ARCH_PRCTL: return x86_shadow_arch_prctl(&running()->state, args[0], args[1]);
+    case GUEST_THREAD_BASES:
+        x86_shadow_thread_bases(&running()->state, (int)args[0], (uint64_t *)(uintptr_t)args[1]);
+        return 0;
     case GUEST_CLONE_THREAD: return clone_thread(current, args);
     case GUEST_SET_TID_ADDRESS:
         running()->clear_tid = args[0];

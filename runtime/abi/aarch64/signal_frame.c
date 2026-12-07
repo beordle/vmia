@@ -2,6 +2,7 @@
 // signal frame, laid out as Linux's struct rt_sigframe (arch/arm64/kernel/signal.c) with the
 // frame record above it, and the records of the guest's CPU model in it (abi/signal_layout.h).
 
+#include "abi/aarch64/ptrace.h"
 #include "context.h"
 #include "../guest_abi.h"
 #include "../../core/errno_map.h"
@@ -234,4 +235,10 @@ const GuestAbi guest_abi_aarch64 = {
     .signal_frame_pop = frame_pop,
     .context_encode = context_encode,
     .context_decode = context_decode,
+    .ptrace_regs_bytes = LINUX_AARCH64_REGS_BYTES,
+    .ptrace_fpregs_bytes = LINUX_AARCH64_FPREGS_BYTES,
+    .ptrace_regs_get = guest_aarch64_ptrace_regs_get,
+    .ptrace_regs_set = guest_aarch64_ptrace_regs_set,
+    .ptrace_fpregs_get = guest_aarch64_ptrace_fpregs_get,
+    .ptrace_fpregs_set = guest_aarch64_ptrace_fpregs_set,
 };

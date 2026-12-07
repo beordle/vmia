@@ -582,7 +582,7 @@ static int shared_map(unsigned char *base, size_t count) {
 
 // The index of the instance's translations (KernelCodeShareArea), which the instance's memory holds
 // reserved (host/win32/broker.c): committed, in the process's view of it, by each process that
-// shares, as pipe buffers are (commit_pipe_payload). Committing pages another process committed
+// shares, as pipe buffers are (Instance.commit_reserved). Committing pages another process committed
 // keeps what they hold.
 static int shared_commit_index(void) {
     KernelCodeShareArea *index = &worker.instance.local.shared->code_share_area;
@@ -1791,7 +1791,7 @@ static const char *restore_worker(WorkerProcess *self, const WindowsSnapshotView
     if (failure) return failure;
 
     self->process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &self->image.memory,
-                                    .vdso_sigreturn = process->vdso_sigreturn};
+                                    .vdso_sigreturn = process->vdso_sigreturn, .guest_host = &self->host};
     if (kernel_signal_set_cpu(&self->process, &worker.cpu)) return "the fork snapshot's CPU has no signal frame layout";
     const char *egress = windows_snapshot_find(view, PART_EGRESS, &size);
     if (egress && (!size || egress[size - 1])) return "fork snapshot with a malformed egress setting";
@@ -1926,6 +1926,11 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_FORK: return fork_process(task, args);
     case GUEST_EXECVE: return exec_guest(task, args);
     case GUEST_ARCH_PRCTL: return arch_prctl(args[0], args[1]);
+    case GUEST_THREAD_BASES:
+        active->shadow.fs_base = active->fs_base;
+        x86_shadow_thread_bases(&active->shadow, (int)args[0], (uint64_t *)(uintptr_t)args[1]);
+        active->fs_base = active->shadow.fs_base;
+        return 0;
     case GUEST_CLONE_THREAD: return clone_thread(args);
     case GUEST_FUTEX: return futex_guest(self, args);
     case GUEST_MMAP: {
@@ -2077,8 +2082,7 @@ static int handle_syscall(GuestContext *regs) {
                 (unsigned long long)call.args[5], (long long)result.value, origin);
     }
     int replaced = call.number == 59 && result.value == 0 && !result.seccomp_blocked;
-    if (!result.exited && !replaced) {
-        kernel_syscall_exit(task, call.number, result.value);
+    if (!result.exited && !replaced && kernel_syscall_exit(task, call.number, result.value)) {
         if (kernel_vfork_killed(task->process)) end_killed_vfork(task, regs);
         kernel_signal_park(task, regs); // the process is frozen (kernel_signal_freeze)
         // A signal's default action ended this guest process alone (kernel_process_end_apply).
@@ -2118,6 +2122,7 @@ static int open_process(WorkerProcess *self, unsigned char *dispatch_end) {
     windows_threads_start(&active->guest, &self->process);
     kernel_task_link(&active->guest.task);
     set_dispatch_stack(active, dispatch_end);
+    windows_instance_receive(&worker.instance, &self->process); // what was sent meanwhile too
     return 0;
 }
 
@@ -2322,7 +2327,8 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
 // Mirror: worker/win32_aarch64.c:restore_guest
 static int restore_guest(WorkerProcess *self, const WindowsWorkerOptions *options) {
     _Alignas(16) unsigned char dispatch_stack[DISPATCH_STACK_BYTES];
-    self->process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &self->image.memory};
+    self->process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &self->image.memory,
+                                    .guest_host = &self->host};
     // The process table comes from the snapshot: the process keeps its pid, its threads their tids.
     const WindowsInstanceMember member = {
         .process = &self->process, .memory = &self->image.memory, .futex = &self->futex,
@@ -2370,6 +2376,8 @@ static int restore_guest(WorkerProcess *self, const WindowsWorkerOptions *option
         kernel_ptable_set_host(table, (int32_t)thread->guest.tid, host, thread->guest.tid);
         if (!SetEvent(ready)) return reject("cannot start a thread of the snapshot");
     }
+    // Its threads are in place: what other processes send it reaches it, and what they sent before.
+    windows_instance_receive(&worker.instance, &self->process);
     kernel_snapshot_threads_release(&restoring);
     if ((error = start_control(options->control))) return error;
     error = windows_snapshot_ready(options->snapshot_index);
@@ -2425,7 +2433,8 @@ static int run_first_program(WorkerProcess *self, GuestAddress entry, GuestAddre
 static int start_guest(WorkerProcess *self, const WindowsWorkerOptions *options) {
     _Alignas(16) unsigned char dispatch_stack[DISPATCH_STACK_BYTES];
     GuestAddress entry, sp;
-    self->process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &self->image.memory};
+    self->process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &self->image.memory,
+                                    .guest_host = &self->host};
     if (kernel_signal_set_cpu(&self->process, &worker.cpu)) return reject("the guest's CPU has no signal frame layout");
     // The instance first: its processes share the program's image (core/task/image.h), and the
     // translations of its code, in banks this process makes (shared_banks).
