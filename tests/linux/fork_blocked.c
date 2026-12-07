@@ -11,6 +11,9 @@
 // Then a signal without SA_RESTART ends every call: each returns EINTR, or how much it wrote
 // first, as Linux's do; with SA_RESTART, the open of a FIFO goes on waiting. Prints "ok NAME" or
 // "FAIL NAME: DETAIL", then "DONE"; exit 0 when all passed.
+//
+// With the argument "exec", the main thread calls execve instead, with the threads still blocked:
+// Linux ends them, and the new program reports "ok exec-ends-blocked-threads".
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -494,7 +497,52 @@ static void *forking_thread(void *result) {
     return NULL;
 }
 
-int main(void) {
+static void clean_up(void) {
+    if (sleeper > 0) {
+        kill(sleeper, SIGKILL);
+        waitpid(sleeper, NULL, 0);
+    }
+    if (msg_queue >= 0) msgctl(msg_queue, IPC_RMID, NULL);
+    if (semaphores >= 0) semctl(semaphores, 0, IPC_RMID);
+    static const char *const made[] = {"listener", "fifo", "fifo2", "lock", "ofd", "source", "restart"};
+    for (size_t i = 0; i < sizeof(made) / sizeof(made[0]); ++i) {
+        char path[64];
+        snprintf(path, sizeof(path), "%s/%s", directory, made[i]);
+        unlink(path);
+    }
+    rmdir(directory);
+}
+
+// "exec": the blocked threads end with the process's execve (Linux kills them), and the new program
+// cleans up after the old one with what it was handed.
+static int exec_blocked(int started) {
+    char sleeper_text[16], queue_text[16], semaphores_text[16];
+    snprintf(sleeper_text, sizeof(sleeper_text), "%d", (int)sleeper);
+    snprintf(queue_text, sizeof(queue_text), "%d", msg_queue);
+    snprintf(semaphores_text, sizeof(semaphores_text), "%d", semaphores);
+    char *const argv[] = {"fork_blocked", "after-exec", directory, sleeper_text, queue_text, semaphores_text, NULL};
+    printf("exec with %d blocked calls\n", started);
+    fflush(stdout);
+    alarm(30); // kept across execve: an exec that waits for the threads ends the test
+    execv("/proc/self/exe", argv);
+    report("exec-ends-blocked-threads", 0, strerror(errno));
+    return 1;
+}
+
+static int after_exec(char **argv) {
+    alarm(0);
+    snprintf(directory, sizeof(directory), "%s", argv[2]);
+    sleeper = atoi(argv[3]);
+    msg_queue = atoi(argv[4]);
+    semaphores = atoi(argv[5]);
+    clean_up();
+    report("exec-ends-blocked-threads", 1, "");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 6 && !strcmp(argv[1], "after-exec")) return after_exec(argv);
+    int exec_mode = argc == 2 && !strcmp(argv[1], "exec");
     if (!mkdtemp(directory)) {
         report("setup", 0, "mkdtemp");
         return 1;
@@ -526,6 +574,7 @@ int main(void) {
     for (int i = 0; i < BLOCKERS; ++i)
         while (blockers[i].name && !blockers[i].entered) sleep_ms(1);
     sleep_ms(300);
+    if (exec_mode) return exec_blocked(started);
 
     report("fork-main-thread", fork_children(), "a child did not end as it should");
     int from_thread = 0;
@@ -547,20 +596,7 @@ int main(void) {
     }
 
     check_restarted_open();
-
-    if (sleeper > 0) {
-        kill(sleeper, SIGKILL);
-        waitpid(sleeper, NULL, 0);
-    }
-    if (msg_queue >= 0) msgctl(msg_queue, IPC_RMID, NULL);
-    if (semaphores >= 0) semctl(semaphores, 0, IPC_RMID);
-    static const char *const made[] = {"listener", "fifo", "fifo2", "lock", "ofd", "source", "restart"};
-    for (size_t i = 0; i < sizeof(made) / sizeof(made[0]); ++i) {
-        char path[64];
-        snprintf(path, sizeof(path), "%s/%s", directory, made[i]);
-        unlink(path);
-    }
-    rmdir(directory);
+    clean_up();
     printf("DONE %d blocked calls\n", started);
     return failures != 0;
 }

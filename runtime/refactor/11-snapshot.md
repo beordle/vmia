@@ -359,6 +359,8 @@ u32 个数, 然后每个进程和线程一条嵌套记录：
 
 Linux 用 `tee()` 复制宿主管道的内容，Windows 用 `PeekNamedPipe`。两者共用 HOST_PIPE 记录，以字节流表示未读数据。Linux 和 Windows x86-64 worker 新建的匿名管道使用实例共享队列。core 用 PIPE 记录保存创建者的文件系统 UID/GID、权限和缓冲槽，恢复时各端按队列键关联，各打开描述恢复自己的状态标志。异步接收者在恢复后的 guest 进程表里按编号和生命周期身份匹配，身份已经消失的接收者会被清除。读取第 3 版时按快照进程表中的编号补齐身份。即使原注册 FD 已关闭也保留 `si_fd`。恢复先去掉用来重建队列的临时对端，再启用订阅。早期共享管道写出的 HOST_PIPE 第 2 版仍由原有恢复路径读取。缺少快照钩子的文件（设备、procfs 的目录等）会让快照失败，错误信息给出 fd 号和名字。
 
+**文件锁。** 打开文件描述持有的 flock 锁和 OFD 锁、进程经它取得的 POSIX 锁，在描述的 FILE 节后面写一个 FILE_LOCK 节（20）：描述的序号、锁的个数，每把锁的种类（`KernelLockKind`：0 POSIX、1 OFD、2 flock）、读或写、起止字节（含两端，`INT64_MAX` 表示到文件末尾）。没有锁的描述不写这一节，所以没有锁的快照旧构建照样读得了；有锁的快照旧构建不认识这一节，拒绝恢复，而不是悄悄丢掉锁。锁从它所在的地方列出（`core/fd/sys_file.c` 的 `kernel_files_locks_held`）：实例的锁表（tmpfs、共享管道、Windows 的宿主文件）、宿主内核（`KernelFileOps.held_locks`：Linux 读 `/proc/self/fdinfo/FD` 的 `lock:` 行，等待者和租约不算）、core 自己的表。恢复在所有文件就位之后经同一条路径不等待地重新加锁（`kernel_files_lock_retake`）；锁被别的进程占着（拍摄时的进程还在运行、还持有宿主文件的锁）时恢复失败："descriptor N's flock lock is held by another process now"。macOS 的宿主不能列出锁（`held_locks` 为 `-ENOSYS`），宿主文件上的锁在那里不保存（90-known-defects.md）。测试：`tests/linux/run.sh` 的 `shadow-snapshot-locks`（宿主文件和 `/dev/shm` 文件上的三种锁，恢复后由子进程检查）。
+
 core 恢复自己的种类，宿主种类由 worker 交给恢复的 `host_kinds` 表恢复（`host/posix/host_file.c` 的 `host_file_snapshot_kinds`，`windows/host_file.c` 的 `windows_file_snapshot_kinds`）。
 
 ## 时钟
@@ -394,6 +396,7 @@ guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿�
 - **`vfork` 子进程正在运行。**
 - **宿主自己的 CPU。** guest 以 `host` 基线运行时拒绝，除非设置 `ELFRUN_SNAPSHOT_SAME_CPU=1`：此时快照只能在 CPU 特性不少于记录的机器上恢复。跨机器请用具名基线（`ELFRUN_CPU=x86-64-v2` 等）。
 - 共享文件映射、tmpfs、不能保存的文件（见上）。
+- **命名 FIFO。** 打开着的命名 FIFO（tmpfs 里的，和宿主目录里经标记文件转到实例 FIFO 的）不保存：它的队列可以被实例里别的进程从名字打开，单个进程的快照恢复不出它的另一端。拒绝时消息指明描述符。
 
 恢复时检查：
 
