@@ -34,7 +34,8 @@ int kernel_process_start(KernelTask *task, int64_t host, int64_t host_thread, co
     if (!table) return -LINUX_ENOSYS;
     int32_t pid = kernel_ptable_add_process(table, 0, 0, LINUX_SIGCHLD, host, host_thread, NULL);
     if (pid < 0) return pid;
-    process->pid = task->tid = table->self = pid;
+    process->pid = table->self = pid;
+    kernel_task_set_tid(task, pid);
     kernel_cred_start(task);
     if (program) {
         kernel_process_show(process, program);
@@ -52,7 +53,8 @@ void kernel_process_show(KernelProcess *process, const KernelExec *program) {
 void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t host_thread) {
     KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) return;
-    task->process->pid = task->tid = table->self = pid;
+    task->process->pid = table->self = pid;
+    kernel_task_set_tid(task, pid);
     kernel_ptable_set_host(table, pid, host, host_thread);
     kernel_cred_adopt(task);
 }
@@ -137,7 +139,8 @@ int64_t kernel_clone_task(KernelTask *task, GuestFdTable *files, const KernelClo
         // process is its host, whose relay takes what is sent to it (kernel_signal_receive).
         KernelPidRecord self;
         if (!kernel_ptable_get(table, task->tid, &self)) kernel_ptable_set_host(table, id, self.host, self.host_thread);
-        task->process->pid = task->tid = id;
+        task->process->pid = id;
+        kernel_task_set_tid(task, id);
     } else {
         kernel_ptable_set_host(table, id, made, 0); // its first thread tells its own (kernel_process_forked)
     }
@@ -172,7 +175,7 @@ void kernel_process_exec(KernelTask *task, const KernelExec *program) {
     robust_exit(task); // in the old program's memory, still there
     kernel_ptable_exec(table, task->process->pid, task->tid, program->path);
     kernel_process_show(task->process, program);
-    task->tid = task->process->pid;
+    kernel_task_set_tid(task, task->process->pid);
     exec_credentials(task, program);
     kernel_task_name_after(task, program);
 }

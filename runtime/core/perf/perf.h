@@ -261,17 +261,15 @@ int kernel_perf_busy(const struct KernelProcess *process);
 // perf_event_open(2), with the guest's arguments: a descriptor in `files`.
 int64_t kernel_perf_open(struct KernelTask *task, struct GuestFdTable *files, const uint64_t args[6]);
 
-// The hooks. A system call reads the gate (kernel_perf_tasks); only when it is set does it look
-// at its task's list (kernel_perf_counted, of the task whose list is `list` and tid `tid`), and
-// only when that may count it calls the enter and exit hooks, which sample it. A list up to date
-// and empty counts nothing, unless this process has a view of a ring to let go of.
+// The hooks. A system call goes their way only when its thread's work word says so
+// (KERNEL_WORK_PERF, core/task/observe.h): an event made or gone has every thread of the instance
+// look again (kernel_ptable_observe), and so does a change of whether this process maps rings, and
+// the thread asks kernel_perf_observes, which makes its list as of now.
 static inline uint32_t kernel_perf_tasks(void) {
     return atomic_load_explicit(&kernel_perf_local.gate->tasks, memory_order_relaxed) | kernel_perf_local.views;
 }
-static inline int kernel_perf_counted(const KernelPerfTask *list, int32_t tid) {
-    return list->count || list->tid != tid || kernel_perf_local.views ||
-           list->generation != atomic_load_explicit(&kernel_perf_local.gate->generation, memory_order_relaxed);
-}
+// Whether events count the thread, or its process maps rings it lets go of at its calls.
+int kernel_perf_observes(struct KernelTask *task);
 void kernel_perf_syscall_enter(struct KernelTask *task, const GuestSyscall *call);
 void kernel_perf_syscall_exit(struct KernelTask *task, const GuestSyscall *call, int64_t result);
 // The task is about to sleep in the host (kernel_block_begin): a context switch.

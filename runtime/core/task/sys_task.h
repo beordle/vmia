@@ -86,6 +86,9 @@ void kernel_task_set_comm(KernelTask *task, const char *name);
 // interrupted and leaves before it ends, which wakes a kernel_signal_stop_others waiting for it
 // (core/task/sys_signal.h). kernel_task_alone makes `task` the only one, as in a fork child.
 void kernel_task_link(KernelTask *task);
+// The thread's tid is `tid` now (execve, fork, a vfork child and back, a restore): what its system
+// calls have to do is looked at again, in its new record (kernel_observe_bind).
+void kernel_task_set_tid(KernelTask *task, int32_t tid);
 void kernel_task_unlink(KernelTask *task);
 void kernel_task_alone(KernelTask *task);
 

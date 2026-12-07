@@ -1,4 +1,5 @@
 #include "core/task/sys_task.h"
+#include "core/task/observe.h"
 #include "core/task/seccomp.h"
 #include "core/task/call_memory.h"
 #include "core/errno_map.h"
@@ -173,6 +174,12 @@ void kernel_task_release(KernelTask *task) {
 void kernel_task_link(KernelTask *task) {
     task->next_task = task->process->tasks;
     task->process->tasks = task;
+    kernel_observe_bind(task);
+}
+
+void kernel_task_set_tid(KernelTask *task, int32_t tid) {
+    task->tid = tid;
+    kernel_observe_bind(task);
 }
 
 void kernel_task_unlink(KernelTask *task) {
@@ -188,4 +195,5 @@ void kernel_task_unlink(KernelTask *task) {
 void kernel_task_alone(KernelTask *task) {
     task->next_task = NULL;
     task->process->tasks = task;
+    kernel_observe_bind(task);
 }

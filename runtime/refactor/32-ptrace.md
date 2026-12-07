@@ -65,13 +65,7 @@ typedef struct {
 - 停止点调用 `kernel_ptrace_stop(task, regs, point, signal, message)`：在表里发布状态、通知 tracer（第 3.4 节），然后像停靠一样放开锁，在 `process->signal_events` 上睡，直到表里自己的 `phase` 回到 RUNNING，或收到 SIGKILL；
 - 醒来后读回 tracer 可能改过的寄存器（停靠时它们就在 `task->regs`），以及要注入的信号。
 
-**和 perf 共用观察层，不碰 perf 的性能。** perf（`core/perf/`，perf-events.md）已经在同样的点上观察任务：系统调用进入、返回，exec，线程结束。两者只在"看到之后做什么"上不同：perf 异步、单向（写样本，任务不停），ptrace 同步、双向（任务停下，等 tracer 读写、决定信号）。所以 ptrace 不建在 perf 事件之上，而是和 perf 共用它的闸门和每任务列表：
-
-- **闸门**：一个被跟踪的线程和一个计数任务的 perf 事件一样，算进 `KernelPerfGate.tasks`，并推进 `generation`。热路径仍是 `linux_*_syscall` 里读一个字（`kernel_perf_tasks`），`run_syscall` 的代码不变，不加第二个判断；
-- **每任务列表**：`KernelPerfTask` 按 `generation` 重建时，顺带记下这个线程是否被跟踪（一个位，和 `count` 在同一条缓存行）。`kernel_perf_counted` 的判断式不变；它为真时进 `run_checked(counted)`，那里在调用 perf 的钩子之外，多一个"是否被跟踪"的分支。这个分支只出现在已经被计数或被跟踪的任务上（perf-events.md 里约 139 ns 那一档），不出现在没有观察者、或有观察者但本任务不被计数的路径上；
-- **观察点**：exec、线程结束等处已有的 `kernel_perf_*` 调用旁边加 ptrace 的调用，各自只在自己的闸门（`software`、任务列表）打开时才进去，互不经过对方的代码。
-
-验收（每一步都做，结果写进本节）：在同一台机器上交错测量改动前后，复现 perf-events.md"测量"表的五档 getpid（无事件；他人被计数；本进程被计数不采样；本进程采样进环）和 `sys.pipe-rw`，每一档都要在噪声以内；并对比 `run_syscall` 的反汇编，应当逐字节相同。任何一档变慢，就改实现，不放宽验收。
+**建在任务观察层上**（33-task-observe.md）。ptrace 和 perf、seccomp、`--trace` 一样，是"看着线程的系统调用"的观察者之一，它们共用每线程一个的工作字（进程表记录里的 `work`）和同一个慢路径：tracer attach、`PTRACE_SYSCALL`、`PTRACE_INTERRUPT` 都是给 tracee 的字加 REFRESH，tracee 下一次系统调用时算出自己要停在哪里。进入停止在 seccomp 之前，返回停止在 perf 之后，顺序同 Linux。没有被跟踪的线程不付任何代价；perf 的性能按 33 号文档第 5 节验收。
 
 停止点全部在 core：
 

@@ -1,0 +1,89 @@
+# 33. 任务观察层：系统调用要做的事，一个字说清
+
+状态：第一步已做（进入字，seccomp、perf、`--trace` 迁过来）；返回字、生命周期事件、CPU 记账、ptrace 在后面。
+
+## 1. 问题
+
+core 里有好几样东西要"看着"一个线程的系统调用：seccomp 的过滤器、perf 的 tracepoint 和软件计数器、`--trace`，以后还有 ptrace（32-ptrace.md）。原来它们各管各的：
+
+| | 每次系统调用的检查 |
+| --- | --- |
+| seccomp | 读 `task->seccomp` 指针（`run_checked`） |
+| perf | 读全局 `kernel_perf_local.gate`，再读共享内存里的 `gate->tasks`，再读 `kernel_perf_local.views`；不为零时进冷路径，再按 `generation` 比对每任务列表 |
+| `--trace` | 每次调用都经过 `linux_trace_syscall` 一层，读全局掩码 |
+
+快路径（`core/syscall_fast.c`）的 `unwatched()` 要分别查这三样。perf 的开关是整个实例共用的：同一实例里**任何**任务被计数，所有进程的所有系统调用都要进冷路径再判断，getpid 从快路径的约 25 ns 变成约 139 ns（见第 4 节）。再加 ptrace 就是第四套。
+
+Linux 早就把这件事统一了：5.11 起的 generic entry（`kernel/entry/common.c`）给每个任务一个 `syscall_work` 位字（`SYSCALL_WORK_SECCOMP`、`SYSCALL_WORK_SYSCALL_TRACEPOINT`、`SYSCALL_WORK_SYSCALL_TRACE`……），入口只读这一个字，非零才进慢路径，慢路径按固定顺序处理。这里照它做。
+
+## 2. 结构
+
+### 2.1 每线程一个工作字，放在进程表记录里
+
+`KernelPidRecord.work`（`core/instance/process_table.h`）：线程的系统调用除了执行本身还要做什么，0 表示什么都不做。
+
+- **为什么放在进程表里**：观察者常常在另一个宿主进程里（perf 计数另一个进程；以后 tracer 跟踪另一个进程）。进程表在实例的共享内存里，别的进程可以**同步**地改这个字：`perf_event_open` 返回之前目标线程就已经被标记，它的下一次系统调用一定会看到，和 Linux 的语义一样。如果字放在 `KernelTask` 里，跨进程只能按门铃异步通知，事件打开后的头几个系统调用可能漏掉。
+- **线程怎么找到它**：`KernelTask.work` 指向自己记录里的字；没有进程表（单元测试）时指向自己的 `own_work`。线程加入进程（`kernel_task_link`、`kernel_task_alone`）或 tid 改变（`kernel_task_set_tid`：execve、fork、vfork 子进程进出、恢复快照）时重新绑定（`kernel_observe_bind`）。tid 的赋值因此都改走 `kernel_task_set_tid`。
+
+### 2.2 谁可以写
+
+| 位 | 含义 |
+| --- | --- |
+| `KERNEL_WORK_REFRESH` | 有东西变了，下一次系统调用重新算一遍 |
+| `KERNEL_WORK_SECCOMP` | 有过滤器 |
+| `KERNEL_WORK_PERF` | 有 perf 事件计数这个线程，或本进程映射着要回收的环 |
+| `KERNEL_WORK_TRACE` | `--trace` 打开 |
+
+规则只有一条：**只有线程自己设、清 SECCOMP/PERF/TRACE；别人只能加 REFRESH**（`kernel_ptable_observe`、`kernel_observe_mark`）。线程在下一次系统调用时先清 REFRESH、再读各来源、再写回（`kernel_observe_refresh`）；期间别人加的 REFRESH 会保留，下次再算。这样没有丢更新的竞争，也不需要锁。新记录生来带 REFRESH（`KERNEL_PID_WORK_NEW`）。
+
+谁加 REFRESH：
+
+| 变化 | 标记谁 |
+| --- | --- |
+| perf 事件建立、释放（`publish`、`event_free`） | 实例里所有线程（`kernel_ptable_observe(table, 0)`）；事件的建立和释放很少，代价是每个线程多算一次 |
+| 本进程开始或不再映射环（`views_changed`） | 本进程的线程 |
+| seccomp 装过滤器（含 TSYNC 给兄弟线程） | 拿到过滤器的那个线程 |
+| 线程加入进程、tid 改变 | 自己（`kernel_observe_bind`） |
+
+### 2.3 入口和慢路径
+
+```c
+// core/syscall.c
+if (__builtin_expect(kernel_observe_work(task) != 0, 0)) return run_observed(...);  // 冷路径
+return run_syscall(...);  // 只执行调用本身
+```
+
+`run_observed` 按 Linux `syscall_trace_enter` / `syscall_exit_work` 的顺序：REFRESH 先重算；seccomp 过滤；perf `sys_enter`；执行；perf `sys_exit`；`--trace` 打印。以后 ptrace 的进入停止排在 seccomp 之前（tracer 改过的调用号要过过滤器），返回停止排在 perf 之后。
+
+`run_syscall` 不再含 seccomp 检查，也不再被 `linux_trace_syscall` 包一层；`syscall_fast.c` 的 `unwatched()` 变成读这一个字。`linux_trace_silent`、`kernel_perf_counted`、`run_gated` 删除。perf 的开关 `KernelPerfGate` 和每任务列表保留，只在慢路径里用（`kernel_perf_observes` 重建列表并回答"是否计数我"）。
+
+## 3. 后面的步骤
+
+1. **返回字**：快路径的 `quiet()` 现在查十来个字段（退出中、保存的掩码、不重启、seccomp 陷阱、`debug_stop_requested`、vfork、转发信号、冻结、job 停止、继续、挂起信号）。改成和进入字同样的规则：投递信号、停靠、恢复掩码等在发生时给线程加位，返回时读一个字。涉及信号投递的所有路径，单独一步，同样按第 4 节验收。
+2. **ptrace**：32-ptrace.md。跟踪状态和工作字在同一个记录里，attach、`PTRACE_SYSCALL`、`INTERRUPT` 都是给 tracee 的字加位，tracee 下一次系统调用或安全点就停。
+3. **生命周期事件**：clone、exec、exit、信号投递、缺页、阻塞各一个入口，按固定顺序交给 perf、ptrace、CPU 记账。
+4. **CPU 记账**：perf 的 task-clock、`ITIMER_VIRTUAL`/`ITIMER_PROF` 和 CPU 时钟定时器（31-timers.md 2.5）、`RLIMIT_CPU`、`getrusage`/`times` 共用一个采样器。
+
+## 4. 测量
+
+Linux x86-64 worker，同一台 4 核容器，改动前（a58c3819）与改动后交错运行。程序在 guest 里打开 `raw_syscalls:sys_enter` 和 `sys_exit`。getpid 取每轮 5 次里最好的一次，再取 3 到 6 轮里最好的；pipe 往返取各轮的中位数。单位 ns/op：
+
+| 场景 | getpid 改动前 | getpid 改动后 | pipe 往返 改动前 | pipe 往返 改动后 |
+| --- | ---: | ---: | ---: | ---: |
+| 没有观察者 | 24.7 | 24.5 | 487 | 475 |
+| 同实例另一个进程被计数 | 139.3 | **25.1** | 490 | 474 |
+| 本进程被计数，不采样 | 152.8 | 150.5 | 527 | 524 |
+| 本进程两个 tracepoint 都采样进环 | 341.9 | 341.2 | 880 | 882 |
+| seccomp 过滤器放行一切 | 142.6 | 138.6 | 499 | 498 |
+
+- "另一个进程被计数"时，本进程重新走上快路径；
+- 没有观察者时 pipe 快了约 2%：`run_syscall` 不再含 seccomp 检查，也不再经过 `linux_trace_syscall`；
+- 其余各档在噪声以内。采样那一档重复了 6 轮：改动前 pipe 为 874–1011（中位 880），改动后为 877–964（中位 882）。
+
+教训：`run_observed` 最初标了 `cold`。GCC 会把 cold 函数按体积优化，连同内联进去的 `run_call` 和分派一起，被观察的三档 pipe 因此慢了约 7 ns。被观察的线程每次调用都走这条路，对它来说并不"冷"。所以只标 `noinline`，不标 `cold`。
+
+perf 的完整用例（`tests/elf-runtime/fixtures/perf_events.c`：计数器、tracepoint、过滤器、环、唤醒、继承、fork、另一个进程上的事件）在改动前后都通过。
+
+## 5. 验收
+
+每一步都在同一台机器上交错测量改动前后的第 4 节各档，每一档都不能变慢；perf、seccomp（smoke.c `seccomp-reach`：TSYNC 到正在做系统调用的兄弟线程、fork 继承、vfork 子进程的过滤器不影响父进程）、`--trace` 的行为不变。
