@@ -2,16 +2,23 @@
 #include <errno.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 #include <util.h>
 
 #include "cli.h"
 #include "../display/wayland.h"
+#include "../host/darwin/instance_control.h"
 
 static volatile sig_atomic_t g_winch = 0;
 
@@ -136,6 +143,93 @@ void *gui_runner_thread_fn(void *arg) {
     else g->rc = run_wait(g->run_argv, 0);
     cocoa_display_stop(g->disp);
     return NULL;
+}
+
+typedef struct {
+    CocoaDisplay *display;
+    HostDisplayHal hal;
+    int control, error;
+    _Atomic int closed;
+} InstanceDisplay;
+
+static void instance_display_close(void *context, uint32_t window) {
+    (void)window;
+    InstanceDisplay *viewer = context;
+    atomic_store(&viewer->closed, 1);
+}
+
+static int present_instance_frame(InstanceDisplay *viewer, int file, const DarwinInstanceFrame *frame, int first) {
+    struct stat st;
+    if (fstat(file, &st)) return errno;
+    uint64_t pixels_size = (uint64_t)frame->stride * frame->height;
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || !frame->serial || !frame->width || !frame->height ||
+        frame->width > INT32_MAX / 4 || frame->height > INT32_MAX || frame->stride > INT32_MAX ||
+        frame->stride < frame->width * 4 || frame->pixel_offset > (uint64_t)st.st_size ||
+        pixels_size > (uint64_t)st.st_size - frame->pixel_offset || pixels_size > SIZE_MAX - frame->pixel_offset)
+        return EPROTO;
+    size_t size = (size_t)(frame->pixel_offset + pixels_size);
+    const uint8_t *view = mmap(NULL, size, PROT_READ, MAP_PRIVATE, file, 0);
+    if (view == MAP_FAILED) return errno;
+    HostDisplayHal *hal = &viewer->hal;
+    if (first && hal->win_create(hal->ctx, 1, (int32_t)frame->width, (int32_t)frame->height,
+                                "VMIA macOS", 0, (HostPopupPlacement){0}, (HostWindowPolicy){0})) {
+        munmap((void *)view, size);
+        return EIO;
+    }
+    hal->win_present_argb(hal->ctx, 1, view + frame->pixel_offset, (int32_t)frame->width, (int32_t)frame->height,
+                          (int32_t)frame->stride, 1, 0);
+    munmap((void *)view, size);
+    return 0;
+}
+
+static void *instance_display_run(void *context) {
+    InstanceDisplay *viewer = context;
+    uint64_t previous = 0;
+    const struct timespec refresh_interval = {.tv_nsec = 33000000};
+    while (!atomic_load(&viewer->closed)) {
+        DarwinInstanceFrame frame;
+        int file;
+        int error = darwin_instance_display_frame(viewer->control, previous, &frame, &file);
+        if (!error) {
+            error = present_instance_frame(viewer, file, &frame, !previous);
+            close(file);
+            if (!error) previous = frame.serial;
+        }
+        if (error == ECONNRESET || error == ECONNREFUSED || error == EPIPE) break;
+        if (error && error != EAGAIN && error != ENOBUFS) {
+            viewer->error = error;
+            break;
+        }
+        nanosleep(&refresh_interval, NULL);
+    }
+    cocoa_display_stop(viewer->display);
+    return NULL;
+}
+
+int cmd_display(int argc, char **argv) {
+    if (argc != 1) die("usage: vmia display CONTROL");
+    int control = darwin_instance_control_socket(argv[0], 0);
+    if (control < 0) die("connect to instance display: %s", strerror(errno));
+    CocoaDisplay *display = cocoa_display_create();
+    if (!display) {
+        close(control);
+        die("create instance display");
+    }
+    InstanceDisplay viewer = {.display = display, .hal = cocoa_display_hal(display), .control = control};
+    HostDisplayCallbacks callbacks = {.ctx = &viewer, .on_close = instance_display_close};
+    cocoa_display_set_callbacks(display, &callbacks);
+    pthread_t thread;
+    int error = pthread_create(&thread, NULL, instance_display_run, &viewer);
+    if (!error) {
+        cocoa_display_run(display);
+        atomic_store(&viewer.closed, 1);
+        pthread_join(thread, NULL);
+        error = viewer.error;
+    }
+    cocoa_display_destroy(display);
+    close(control);
+    if (error) die("instance display: %s", strerror(error));
+    return 0;
 }
 
 int cmd_screenshot(int argc, char **argv) {

@@ -132,15 +132,21 @@ static void camera_wake(void *context, int64_t host, _Atomic uint32_t *word) {
         os_sync_wake_by_address_all(word, sizeof(*word), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
 }
 
-static void camera_yield(void) { sched_yield(); }
+static void shared_table_yield(void) { sched_yield(); }
 static int member_host(InstanceJobs *jobs, int64_t host) {
     return host == getpid() || kernel_ptable_pid_of_host(&jobs->table, host) != 0;
 }
 
-static int camera_alive(void *context, int64_t host) {
+static int shared_table_alive(void *context, int64_t host) {
     InstanceJobs *jobs = context;
     instance_jobs_reap(jobs);
     return member_host(jobs, host);
+}
+
+static void attach_shared_table(InstanceJobs *jobs, KernelInstanceShared *shared, KernelProcessTable *table) {
+    static const KernelProcessTableHost host = {.yield = shared_table_yield, .alive = shared_table_alive};
+    kernel_ptable_attach(table, &shared->processes, &host, jobs);
+    table->lock_host = getpid();
 }
 
 int instance_jobs_camera(InstanceJobs *jobs, int present) {
@@ -148,11 +154,9 @@ int instance_jobs_camera(InstanceJobs *jobs, int present) {
     KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
     if (!shared) return ENOMEM;
     static const KernelWakeHost wake_host = {.wake = camera_wake};
-    static const KernelProcessTableHost process_host = {.yield = camera_yield, .alive = camera_alive};
     KernelProcessTable table;
     KernelWake wake;
-    kernel_ptable_attach(&table, &shared->processes, &process_host, jobs);
-    table.lock_host = getpid();
+    attach_shared_table(jobs, shared, &table);
     kernel_wake_init(&wake, &shared->wake, &table, &wake_host, NULL);
     Instance view = {.processes = &table, .camera = &shared->camera, .uevents = &shared->uevents, .wake = &wake};
     int error = kernel_camera_set(&view, present != 0);
@@ -242,6 +246,40 @@ static void broker_drop(void *context, int64_t own) {
 static const KernelBrokerHost broker_host = {
     .member = broker_member, .take = broker_take, .give = broker_give, .drop = broker_drop,
 };
+
+int instance_jobs_display_frame(InstanceJobs *jobs, uint64_t previous, DarwinInstanceFrame *frame, int *file) {
+    *file = -1;
+    KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
+    if (!shared) return ENOMEM;
+    KernelProcessTable table;
+    KernelObjects objects;
+    attach_shared_table(jobs, shared, &table);
+    kernel_objects_attach(&objects, &shared->objects, &table);
+
+    // Replacement retires the previous backing. Duplicate the descriptor while the
+    // scanout still owns it so the viewer can map it after we unlock.
+    KernelDarwinScanout *scanout = &shared->darwin_scanout;
+    kernel_ptable_lock_word(&table, &scanout->lock);
+    KernelObjectId surface = scanout->surface;
+    uint64_t serial = ((uint64_t)surface.generation << 32) | surface.index;
+    int error = EAGAIN;
+    if (kernel_object_valid(surface) && serial != previous) {
+        KernelObjectKey key;
+        int64_t handle;
+        if (kernel_object_key(&objects, surface, &key) || key.kind != KERNEL_OBJECT_DARWIN_SURFACE ||
+            kernel_broker_hold_fetch(jobs->holds, &broker_host, jobs, getpid(), (int64_t)key.key[0], 0, &handle)) {
+            error = EIO;
+        } else {
+            *frame = (DarwinInstanceFrame){.serial = serial, .pixel_offset = scanout->pixel_offset,
+                                           .width = scanout->width, .height = scanout->height, .stride = scanout->stride};
+            *file = (int)handle;
+            error = 0;
+        }
+    }
+    kernel_ptable_unlock_word(&scanout->lock);
+    host_memory_unmap(shared, sizeof(*shared));
+    return error;
+}
 
 static InstanceGuardedHold **guarded_hold(InstanceJobs *jobs, int64_t id) {
     InstanceGuardedHold **entry = &jobs->guarded_holds;

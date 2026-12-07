@@ -23,6 +23,15 @@ elfrun boot-darwin --rootfs /path/to/macos-rootfs
 
 Pass a mounted macOS root with its matching dyld cache and system files. On the validation Mac, `/` selects its installed macOS root. The launcher mounts the root read-only, creates a temporary upper layer, and loads the supplied root's original `/sbin/launchd` as PID 1 in the VMIA core. Ctrl+C stops the instance and removes its temporary layer.
 
+To view the virtual display, start the instance with a control socket. Run the viewer in another terminal.
+
+```sh
+elfrun boot-darwin --rootfs /path/to/macos-rootfs --instance /path/to/control.sock
+vmia display /path/to/control.sock
+```
+
+The host window appears after the first guest frame. Closing it disconnects the viewer. Use `elfrun instance-stop /path/to/control.sock` to shut down the instance.
+
 Use `ELFRUN_TRACE=1` to trace guest system calls and child program loads. On the installed macOS root, `com.apple.nfsconf` ran the original `/sbin/mount_nfs configupdate` and exited successfully. The original `syslogd` activated `com.apple.system.logger`. The original `dirhelper` daemon registers with guest `launchd` after setting up activity tracking in the VMIA process table.
 
 On macOS build `25A362` the boot smoke test checks that the original Mach-O `launchd` starts as guest PID 1 and launches `com.apple.xpc.smd` from the same root.
@@ -53,7 +62,7 @@ The shared exec loader checks `process-exec` on the initial executable and `proc
 
 Path decisions support literal, prefix and subpath patterns with ASCII case folding. The matcher supports long alternatives, fixed-width byte classes and groups that combine anchored and unanchored alternatives. The public Darwin guest evaluates `system-attribute apple-internal` as false. Creation decisions also use the vnode type. A rename or hard link with a pathname source requires the destination rule to allow every supported type because the filesystem may see a different source entry at commit. The core rejects profiles with restrictions outside the operation hooks it supports. The original WindowServer profile still needs additional file, device, and process policy hooks. Guest WindowServer startup and GUI are pending.
 
-Apple's original IOKit framework and `ioreg` can query the VMIA device registry through guest Mach rights. The registry publishes `IOService` and `IODeviceTree` planes. Clients can look up paths, match by provider class or published resource name, traverse the registry, and read binary property snapshots. The original `IOMobileFramebuffer` framework discovers one guest display through the device tree and the initial matching notification, opens its user client, and reads its 1280 by 720 pixel size. It can submit one full-screen BGRA layer from an IOSurface. VMIA copies the pixels into the instance's scanout buffer before completing the swap. The submitting process can read the frame back into a separate IOSurface. Host presentation and input are pending.
+Apple's original IOKit framework and `ioreg` can query the VMIA device registry through guest Mach rights. The registry publishes `IOService` and `IODeviceTree` planes. Clients can look up paths, match by provider class or published resource name, traverse the registry, and read binary property snapshots. The original `IOMobileFramebuffer` framework discovers one guest display through the device tree and the initial matching notification, opens its user client, and reads its 1280 by 720 pixel size. It can submit one full-screen BGRA layer from an IOSurface. VMIA copies the pixels into the instance's scanout buffer before completing the swap. The submitting process can read the frame back into a separate IOSurface. The macOS viewer presents the scanout through the existing Cocoa display adapter. Guest input is pending.
 
 The registry also publishes `IOSurfaceRoot`. The original IOSurface framework finds it by service name, opens a VMIA-managed Mach connection and queries dimension limits, row stride and alignment. The core applies the guest's `iokit-open-user-client` rules to the client and service class hierarchies. Inside a VMIA instance, `IOSurfaceCreate` can allocate a packed pixel buffer and a control page through the core VM. The core handles the framework's lock, unlock and release traps. `IOSurfaceCreateMachPort` exports a guest send right and `IOSurfaceLookupFromMachPort` maps the same VMIA backing in the receiving process. The Mach queue retains the backing while the right is in transit. The `iokit` smoke test checks pixel and seed changes in two original framework clients, release after the guest replaces a page at the buffer address, and import after the creating process releases its references. Multi-plane surfaces are pending.
 
