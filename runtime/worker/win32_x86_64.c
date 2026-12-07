@@ -264,7 +264,8 @@ static void shadow_clear_tables(void *address, size_t size) {
         ExitProcess(125);
 }
 
-static int shadow_protect_page(uint64_t page, int writable) {
+static int shadow_protect_page(void *process, uint64_t page, int writable) {
+    (void)process;
     DWORD old;
     return VirtualProtect((void *)(uintptr_t)page, 4096, writable ? PAGE_READWRITE : PAGE_READONLY, &old) ? 0 : -1;
 }
@@ -279,16 +280,16 @@ static int shadow_holds_memory(void) {
     return task && (task->locks_held & KERNEL_HELD_MEMORY);
 }
 
-static void shadow_lock_memory(void) {
-    if (!shadow_holds_memory()) kernel_rwlock_read_lock(&worker.process.locks.mm);
+static void shadow_lock_memory(void *process) {
+    if (!shadow_holds_memory()) kernel_rwlock_read_lock(&((KernelProcess *)process)->locks.mm);
 }
 
-static void shadow_unlock_memory(void) {
-    if (!shadow_holds_memory()) kernel_rwlock_read_unlock(&worker.process.locks.mm);
+static void shadow_unlock_memory(void *process) {
+    if (!shadow_holds_memory()) kernel_rwlock_read_unlock(&((KernelProcess *)process)->locks.mm);
 }
 
-static _Noreturn void shadow_fault(uint64_t guest_rip, X86ShadowFault fault) {
-    (void)guest_rip;
+static _Noreturn void shadow_fault(void *process, uint64_t guest_rip, X86ShadowFault fault) {
+    (void)process, (void)guest_rip;
     // The exit statuses of the signals Linux would kill the process with.
     crash(fault == X86_SHADOW_FAULT_INTERNAL ? 125 : fault == X86_SHADOW_FAULT_ILLEGAL ? 132 : 139);
 }
@@ -1394,6 +1395,7 @@ static int start_engine(void) {
         .clear_tables = shadow_clear_tables,
         .commit_code = shadow_commit_code,
         .writable_code = shadow_writable_code,
+        .context = &worker.process, // the process whose memory it is (shadow_lock_memory)
         .protect_page = shadow_protect_page,
         .lock_memory = shadow_lock_memory,
         .unlock_memory = shadow_unlock_memory,

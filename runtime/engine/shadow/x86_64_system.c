@@ -126,10 +126,12 @@ static void set_code_segment(X86ThreadState *state, uint16_t cs, uint64_t rip) {
 }
 
 static void lock_memory(const X86ThreadState *state) {
-    if (x86_shadow_host(state)->lock_memory) x86_shadow_host(state)->lock_memory();
+    const X86ShadowHost *host = x86_shadow_host(state);
+    if (host->lock_memory) host->lock_memory(host->context);
 }
 static void unlock_memory(const X86ThreadState *state) {
-    if (x86_shadow_host(state)->unlock_memory) x86_shadow_host(state)->unlock_memory();
+    const X86ShadowHost *host = x86_shadow_host(state);
+    if (host->unlock_memory) host->unlock_memory(host->context);
 }
 
 // Copies `size` bytes of guest memory at `address` from (to, `writing`) `buffer`, as the CPU

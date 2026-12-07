@@ -77,9 +77,6 @@ typedef void (*LinuxSafePoint)(LinuxGuestThread *thread, GuestContext *regs, con
 
 typedef struct {
     LinuxSyscallHandler handler;
-    // The guest's memory, which the engine reads under its read lock when it translates code.
-    // Guest memory lies in [space->low, space->high); host memory lies above it.
-    LinuxAddressSpace *space;
     X86InsnPolicy insn_policy;
     LinuxSafePoint safe_point;
     // The worker's handler for the host signals the engine keeps for faults (SIGSEGV, SIGBUS,
@@ -92,6 +89,10 @@ typedef struct {
     uint64_t entry, sp;
 } LinuxProgram;
 
+// The engine of one guest address space (LinuxEngine.open): what it made of the code in that
+// memory. Every guest thread runs in one (attach), and a clone runs in its parent's.
+typedef struct LinuxEngineSpace LinuxEngineSpace;
+
 // Each guest thread runs on a host thread. Engine code and the kernel layer run on a dispatch
 // stack the worker gives the thread (attach), not on the guest's stack.
 typedef struct {
@@ -99,13 +100,17 @@ typedef struct {
     // Checks that the host supports the engine and installs its signal handlers. Returns NULL or
     // a message saying what is missing.
     const char *(*init)(const LinuxEngineConfig *config);
-    // Makes the calling host thread run `thread`, with its engine code on the 16-byte aligned
-    // stack ending at `dispatch_top`. Returns 0 or a negative Linux errno.
-    int (*attach)(LinuxGuestThread *thread, void *dispatch_top);
-    // At execve, once the calling thread is the process's only one and before the old program's
-    // memory goes: drops everything the engine made of the old program, at once rather than as
-    // its memory goes.
-    void (*exec)(void);
+    // Starts the engine of `space`, the memory of a guest process, which the engine reads under its
+    // read lock when it translates code; guest memory lies in [space->low, space->high), host
+    // memory above it. Returns NULL with the engine's in *engine, or a message saying what failed.
+    const char *(*open)(LinuxAddressSpace *space, LinuxEngineSpace **engine);
+    // Makes the calling host thread run `thread` in `engine`, with its engine code on the 16-byte
+    // aligned stack ending at `dispatch_top`. Returns 0 or a negative Linux errno.
+    int (*attach)(LinuxGuestThread *thread, LinuxEngineSpace *engine, void *dispatch_top);
+    // At execve, once the calling thread is its process's only one and before the old program's
+    // memory goes: drops everything `engine` made of the old program, at once rather than as its
+    // memory goes.
+    void (*exec)(LinuxEngineSpace *engine);
     // Starts `program` on `thread`, in the state Linux starts a process. Also execve's: the
     // thread's earlier state is dropped. Does not return.
     void (*enter)(LinuxGuestThread *thread, const LinuxProgram *program);
