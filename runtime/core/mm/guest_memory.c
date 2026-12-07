@@ -13,6 +13,18 @@ static uint64_t available(GuestRegion region, uint64_t address, unsigned require
 }
 
 static size_t linear_size(const GuestMemory *memory, uint64_t address, size_t requested) {
+    if (memory->chunk_delta) {
+        // Up to the first chunk whose delta differs: what lies on the host in one piece.
+        uint64_t chunk = address >> memory->chunk_shift;
+        if (chunk >= memory->chunk_count) return 0;
+        uint64_t end = (chunk + 1) << memory->chunk_shift;
+        while (end - address < requested && chunk + 1 < memory->chunk_count &&
+               memory->chunk_delta[chunk + 1] == memory->chunk_delta[chunk]) {
+            ++chunk;
+            end += UINT64_C(1) << memory->chunk_shift;
+        }
+        return end - address < requested ? (size_t)(end - address) : requested;
+    }
     if (memory->fixed_backing && address < memory->fixed_end) {
         uint64_t limit = address < memory->fixed_start ? memory->fixed_start : memory->fixed_end;
         if (requested > limit - address) requested = (size_t)(limit - address);
@@ -58,16 +70,33 @@ size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t
     return count;
 }
 
-int guest_copy_in(const GuestMemory *memory, uint64_t address, void *out, size_t size) {
-    if (guest_memory_prefix(memory, (GuestAddress){address}, size, GUEST_READ) != size) return -LINUX_EFAULT;
-    if (size) memcpy(out, guest_memory_data(memory, address), size);
+// Each piece of [address, address + size) that lies on the host in one piece (linear_size), all of
+// them accessible first.
+static int each_piece(const GuestMemory *memory, uint64_t address, size_t size, unsigned required,
+                      void (*copy)(void *host, void *buffer, size_t size), unsigned char *buffer) {
+    for (size_t done = 0; done < size;) {
+        size_t piece = linear_size(memory, address + done, size - done);
+        if (!piece || guest_memory_prefix(memory, (GuestAddress){address + done}, piece, required) != piece)
+            return -LINUX_EFAULT;
+        done += piece;
+    }
+    for (size_t done = 0; done < size;) {
+        size_t piece = linear_size(memory, address + done, size - done);
+        copy(guest_memory_data(memory, address + done), buffer + done, piece);
+        done += piece;
+    }
     return 0;
 }
 
+static void copy_from_host(void *host, void *buffer, size_t size) { memcpy(buffer, host, size); }
+static void copy_to_host(void *host, void *buffer, size_t size) { memcpy(host, buffer, size); }
+
+int guest_copy_in(const GuestMemory *memory, uint64_t address, void *out, size_t size) {
+    return each_piece(memory, address, size, GUEST_READ, copy_from_host, out);
+}
+
 int guest_copy_out(const GuestMemory *memory, uint64_t address, const void *data, size_t size) {
-    if (guest_memory_prefix(memory, (GuestAddress){address}, size, GUEST_WRITE) != size) return -LINUX_EFAULT;
-    if (size) memcpy(guest_memory_data(memory, address), data, size);
-    return 0;
+    return each_piece(memory, address, size, GUEST_WRITE, copy_to_host, (unsigned char *)(uintptr_t)data);
 }
 
 size_t guest_copy_out_prefix(const GuestMemory *memory, GuestAddress start, const void *data, size_t size) {

@@ -205,6 +205,9 @@ struct MmSpace {
     uint64_t map_32bit_limit; // where MAP_32BIT mappings must end, or 0 when the ABI has no MAP_32BIT
     // The whole window is a host reservation for the guest, including automatic placements.
     int use_window_arena;
+    // With use_window_arena: where what the kernel places goes, [low, arena_end) (0: to high). A
+    // hint is taken anywhere in [low, high) where it is free, as Linux takes one.
+    uint64_t arena_end;
     const MmHost *host;
     void *context;            // the host's
 };
