@@ -240,6 +240,7 @@ host/win32/socket_handoff.c
 host/win32/dialer_host.c
 
 [arch-aarch64]
+arch/aarch64/decode.c
 arch/aarch64/shadow_emit.c
 arch/aarch64/insn_isa.c
 arch/aarch64/store_decode.c
