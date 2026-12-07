@@ -325,7 +325,7 @@ static int verify_peer_process(pid_t pid, const audit_token_t *audit) {
     static const uint8_t no_uuid[16];
     audit_token_t stale = *audit;
     stale.val[7] = stale.val[7] == 1 ? 2 : 1;
-    if (sandbox_check_by_audit_token(*audit, "mach-lookup", 2, "org.vmia.test") != -1 || errno != ENOSYS ||
+    if (sandbox_check_by_audit_token(*audit, "mach-lookup", 2, "org.vmia.test") != 0 ||
         sandbox_check_by_audit_token(stale, "mach-lookup", 2, "org.vmia.test") != -1 || errno != ESRCH)
         return 1;
     return peer.bsd.pid != (uint32_t)pid || peer.bsd.parent_pid != (uint32_t)getpid() ||
