@@ -145,6 +145,9 @@ int darwin_sandbox_mach_decision(const DarwinSandboxProfile *profile, unsigned o
 // Exec decisions may also return DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE.
 int darwin_sandbox_path_decision(const DarwinSandboxProfile *profile, unsigned operation,
                                 const char *path);
+// The subject is the guest executable of the process requesting exec.
+int darwin_sandbox_exec_decision(const DarwinSandboxProfile *profile, unsigned operation,
+                                 const char *path, const char *subject_path);
 int darwin_sandbox_socket_decision(const DarwinSandboxProfile *profile, unsigned operation,
                                    const char *path, enum DarwinSandboxSocket socket);
 int darwin_sandbox_xattr_decision(const DarwinSandboxProfile *profile, unsigned operation,

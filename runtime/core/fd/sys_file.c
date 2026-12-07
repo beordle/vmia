@@ -13,6 +13,7 @@
 #include "core/net/identity.h"
 #include "core/event/pipe.h"
 #include "core/event/shared_pipe.h"
+#include "core/fs/kernfs.h"
 #include "core/fs/sys_mount.h"
 #include "core/fd/owner.h"
 #include "core/task/sys_cred.h"
@@ -1068,6 +1069,22 @@ static int sandbox_metadata_path(enum KernelDarwinSandboxPathOp op, const Kernel
     return 0;
 }
 
+// Use the executable held by the kernel, even if the caller arrived through another name.
+static const char *sandbox_exec_subject(const KernelFiles *files, char path[KERNEL_PATH_MAX]) {
+    for (unsigned i = 0; i < files->fs->mount_count; ++i) {
+        const KernelMount *mount = &files->fs->mounts[i];
+        if (mount->ops != &kernel_procfs_ops) continue;
+        const KernelProcFs *proc = mount->fs;
+        if (!proc->exe_file) break;
+        const GuestFdResource *file = guest_file_resource(proc->exe_file);
+        KernelStat status;
+        if (!kernel_file_stat(proc->exe_file, &status) && status.nlink &&
+            !kernel_files_describe_file(files, file, path, KERNEL_PATH_MAX)) return path;
+        break;
+    }
+    return NULL;
+}
+
 static int sandbox_open_file_access(const KernelFiles *files, enum KernelDarwinSandboxPathOp op,
                                     const GuestFdResource *file, uint16_t *release_policy, const char *attribute) {
     int access = sandbox_named_path_access(op, NULL, 0, attribute);
@@ -1084,11 +1101,15 @@ static int sandbox_open_file_access(const KernelFiles *files, enum KernelDarwinS
     }
     KernelProcess *process = kernel_current->process;
     KernelProcessTable *table = kernel_cred_table(process);
-    access = release_policy
-        ? kernel_ptable_prepare_darwin_exec(table, process->pid, op == KERNEL_DARWIN_SANDBOX_EXEC_INTERPRETER,
-                                           resolved, release_policy)
-        : attribute ? kernel_ptable_darwin_sandbox_xattr(table, process->pid, op, resolved, attribute)
-                    : kernel_ptable_darwin_sandbox_path(table, process->pid, op, resolved, 0);
+    if (release_policy) {
+        char subject[KERNEL_PATH_MAX];
+        const char *subject_path = resolved ? sandbox_exec_subject(files, subject) : NULL;
+        access = kernel_ptable_prepare_darwin_exec(table, process->pid, op == KERNEL_DARWIN_SANDBOX_EXEC_INTERPRETER,
+                                                  resolved, subject_path, release_policy);
+    } else {
+        access = attribute ? kernel_ptable_darwin_sandbox_xattr(table, process->pid, op, resolved, attribute)
+                           : kernel_ptable_darwin_sandbox_path(table, process->pid, op, resolved, 0);
+    }
     return access > 0 ? -LINUX_EPERM : access;
 }
 

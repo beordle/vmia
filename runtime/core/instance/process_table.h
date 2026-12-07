@@ -441,7 +441,7 @@ int kernel_ptable_darwin_disk_policy(KernelProcessTable *table, int32_t pid, int
 int kernel_ptable_install_darwin_sandbox(KernelProcessTable *table, int32_t pid, const uint8_t *bytes, size_t size);
 void kernel_ptable_set_darwin_platform(KernelProcessTable *table, int32_t pid, int verified);
 int kernel_ptable_prepare_darwin_exec(KernelProcessTable *table, int32_t pid, int interpreter,
-                                     const char *path, uint16_t *release_policy);
+                                     const char *path, const char *subject_path, uint16_t *release_policy);
 void kernel_ptable_finish_darwin_exec(KernelProcessTable *table, int32_t pid, uint16_t release_policy,
                                      const void *entitlements, uint32_t size);
 int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t version,

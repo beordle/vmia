@@ -2241,10 +2241,10 @@ int kernel_ptable_capture_darwin_sandbox(KernelProcessTable *table, int32_t obse
     return result;
 }
 
-static int process_sandbox_access_with_xattr(KernelProcessTable *table, int32_t pid, unsigned operation,
-                                             unsigned filter, const char *argument, uint32_t selector,
-                                             const DarwinSandboxIOClient *client, uint16_t *release_policy,
-                                             const char *xattr) {
+static int process_sandbox_access_context(KernelProcessTable *table, int32_t pid, unsigned operation,
+                                          unsigned filter, const char *argument, uint32_t selector,
+                                          const DarwinSandboxIOClient *client, uint16_t *release_policy,
+                                          const char *xattr, const char *subject_path) {
     if (!table || table->records->darwin_sandbox_schema != DARWIN_SANDBOX_MACOS_25A362) return 0;
     KernelPidTable *records = table->records;
     lock(table);
@@ -2262,6 +2262,8 @@ static int process_sandbox_access_with_xattr(KernelProcessTable *table, int32_t 
                 else if (operation == DARWIN_SANDBOX_NETWORK_BIND || operation == DARWIN_SANDBOX_NETWORK_INBOUND ||
                          operation == DARWIN_SANDBOX_NETWORK_OUTBOUND)
                     result = darwin_sandbox_socket_decision(&profile, operation, argument, selector);
+                else if (release_policy)
+                    result = darwin_sandbox_exec_decision(&profile, operation, argument, subject_path);
                 else if (operation == DARWIN_SANDBOX_FILE_WRITE_CREATE)
                     result = darwin_sandbox_create_decision(&profile, argument, selector);
                 else if (filter == DARWIN_SANDBOX_PATH)
@@ -2285,15 +2287,16 @@ static int process_sandbox_access_with_xattr(KernelProcessTable *table, int32_t 
 static int process_sandbox_access(KernelProcessTable *table, int32_t pid, unsigned operation,
                                   unsigned filter, const char *argument, uint32_t selector,
                                   const DarwinSandboxIOClient *client, uint16_t *release_policy) {
-    return process_sandbox_access_with_xattr(table, pid, operation, filter, argument, selector,
-                                             client, release_policy, NULL);
+    return process_sandbox_access_context(table, pid, operation, filter, argument, selector,
+                                          client, release_policy, NULL, NULL);
 }
 
 int kernel_ptable_prepare_darwin_exec(KernelProcessTable *table, int32_t pid, int interpreter,
-                                     const char *path, uint16_t *release_policy) {
+                                     const char *path, const char *subject_path, uint16_t *release_policy) {
     unsigned operation = interpreter ? DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER : DARWIN_SANDBOX_PROCESS_EXEC;
     *release_policy = 0;
-    return process_sandbox_access(table, pid, operation, DARWIN_SANDBOX_PATH, path, 0, NULL, release_policy);
+    return process_sandbox_access_context(table, pid, operation, DARWIN_SANDBOX_PATH, path, 0, NULL,
+                                          release_policy, NULL, subject_path);
 }
 
 void kernel_ptable_finish_darwin_exec(KernelProcessTable *table, int32_t pid, uint16_t release_policy,
@@ -2362,8 +2365,8 @@ int kernel_ptable_darwin_sandbox_xattr(KernelProcessTable *table, int32_t pid, e
     if (op != KERNEL_DARWIN_SANDBOX_READ_XATTR && op != KERNEL_DARWIN_SANDBOX_WRITE_XATTR) return -LINUX_EINVAL;
     unsigned operation = op == KERNEL_DARWIN_SANDBOX_READ_XATTR ?
                          DARWIN_SANDBOX_FILE_READ_XATTR : DARWIN_SANDBOX_FILE_WRITE_XATTR;
-    return process_sandbox_access_with_xattr(table, pid, operation, DARWIN_SANDBOX_PATH, path, 0,
-                                             NULL, NULL, name);
+    return process_sandbox_access_context(table, pid, operation, DARWIN_SANDBOX_PATH, path, 0,
+                                          NULL, NULL, name, NULL);
 }
 
 int kernel_ptable_darwin_sandbox_socket(KernelProcessTable *table, int32_t pid, unsigned operation,
