@@ -22,7 +22,7 @@
 #include "core/instance/code_share.h"
 #include "core/instance/process_table.h"
 #include "core/task/image.h"
-#include "../../engine/shadow/x86_64_cache.h"
+#include "../../engine/shadow/share_cache.h"
 #include "core/mm/mm.h"
 #include "core/task/task.h"
 #include "core/util/debug_options.h"
@@ -387,7 +387,7 @@ static struct {
     KernelProcessTable *processes;
     struct Instance *instance;
     // The file this instance's shared translations are kept in for later ones (refactor/30), "" for
-    // none; how many entries it gave the index; what made it (x86_64_cache.h, X86CacheBanks.build).
+    // none; how many entries it gave the index; what made it (share_cache.h, ShadowCacheBanks.build).
     char cache[4096];
     long loaded;
     uint64_t build[4];
@@ -567,9 +567,16 @@ static int write_all(void *context, const void *from, size_t size) {
 
 static void no_lock(void) {}
 
-static X86CacheBanks cache_banks(void *area, void (*lock)(void), void (*unlock)(void)) {
-    X86CacheBanks banks = {.base = (uintptr_t)shared.base, .count = shared.count, .code = shared.code,
-                           .cells = shared.cells, .area = area, .lock = lock, .unlock = unlock};
+static ShadowCacheBanks cache_banks(void *area, void (*lock)(void), void (*unlock)(void)) {
+    // The x86-64 engine's layout of a shared bank (engine/shadow/x86_64.c, share_layout), and the
+    // empty block header its cells hold the address of (X86_BANK_EMPTY_HEADER: the stubs, then the
+    // table's address).
+    ShadowCacheBanks banks = {
+        .base = (uintptr_t)shared.base, .count = shared.count,
+        .layout = {.code_end = X86_SHARED_CODE_END, .cell_bytes = X86_SHARED_CELL_BYTES},
+        .empty_cell = X86_SHADOW_EMPTY_HEADER,
+        .code = shared.code, .cells = shared.cells, .area = area, .lock = lock, .unlock = unlock,
+    };
     memcpy(banks.build, shared.build, sizeof(banks.build));
     return banks;
 }
@@ -591,8 +598,8 @@ static void cache_load(const char *program, const LinuxShadowShare *settings, Ke
     struct stat status;
     if (fd < 0) return;
     if (!fstat(fd, &status)) {
-        X86CacheBanks banks = cache_banks(area->bytes, no_lock, no_lock);
-        shared.loaded = x86_cache_load(&banks, read_all, &fd, (uint64_t)status.st_size);
+        ShadowCacheBanks banks = cache_banks(area->bytes, no_lock, no_lock);
+        shared.loaded = shadow_cache_load(&banks, read_all, &fd, (uint64_t)status.st_size);
         if (shared.loaded >= 0) futimens(fd, NULL); // taken now (cache_sweep)
         else unlink(shared.cache); // not one this build can take: it never will
         if (debug_option("shadow-trace"))
@@ -610,17 +617,17 @@ void linux_shadow_share_keep(void) {
     snprintf(temporary, sizeof(temporary), "%s.tmp.%ld", shared.cache, (long)getpid());
     int fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) return;
-    X86CacheBanks banks = cache_banks(shared.banks.area, shared_lock, shared_unlock);
-    X86CacheSaved saved = x86_cache_save(&banks, shared.loaded, limit, write_all, &fd);
+    ShadowCacheBanks banks = cache_banks(shared.banks.area, shared_lock, shared_unlock);
+    ShadowCacheSaved saved = shadow_cache_save(&banks, shared.loaded, limit, write_all, &fd);
     close(fd);
     // Renamed whole, or not at all: a reader sees an old file, a new one, or none.
-    if (saved != X86_CACHE_SAVED || rename(temporary, shared.cache)) unlink(temporary);
-    if (saved == X86_CACHE_TOO_LARGE) unlink(shared.cache);
+    if (saved != SHADOW_CACHE_SAVED || rename(temporary, shared.cache)) unlink(temporary);
+    if (saved == SHADOW_CACHE_TOO_LARGE) unlink(shared.cache);
     if (debug_option("shadow-trace"))
         fprintf(stderr, "vmia-x86-shadow: translations kept in %s: %s\n", shared.cache,
-                saved == X86_CACHE_SAVED ? "saved" : saved == X86_CACHE_UNCHANGED ? "nothing new"
-                                         : saved == X86_CACHE_TOO_LARGE ? "too large, dropped" : "failed");
-    if (saved == X86_CACHE_SAVED) {
+                saved == SHADOW_CACHE_SAVED ? "saved" : saved == SHADOW_CACHE_UNCHANGED ? "nothing new"
+                                         : saved == SHADOW_CACHE_TOO_LARGE ? "too large, dropped" : "failed");
+    if (saved == SHADOW_CACHE_SAVED) {
         char *slash = strrchr(shared.cache, '/');
         *slash = 0;
         cache_sweep(shared.cache);

@@ -377,7 +377,7 @@ share_check() { # name description condition
     fi
 }
 # Translations kept for later instances of the same program (runtime/refactor/30-persistent-translations.md;
-# runtime/engine/shadow/x86_64_cache.h): the first run keeps them, the second takes them and
+# runtime/engine/shadow/share_cache.h): the first run keeps them, the second takes them and
 # translates next to nothing, and a library that changed in between, renamed over or rewritten in
 # place, runs as it is now. A file cut short is not taken. With LINUX_TEST_NO_SHARE=1 nothing is kept.
 # They are in the state directory, here one of these tests' own.
