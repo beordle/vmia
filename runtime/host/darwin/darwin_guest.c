@@ -9,6 +9,7 @@
 
 #include "darwin_guest.h"
 #include "checkpoint_memory.h"
+#include "window_memory.h"
 #include "darwin_file.h"
 #include "../posix/usage.h"
 #include "guest_futex.h"
@@ -1802,7 +1803,12 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
         return linux_clock_operation(task.memory, op, args, darwin_sample_clock);
     case GUEST_NANOSLEEP: return guest_nanosleep(args[0], args[1]);
     case GUEST_CLOCK_NANOSLEEP: return guest_clock_nanosleep(args[0], args[1], args[2], args[3]);
-    case GUEST_MSYNC: return guest_msync(args[0], args[1], args[2]);
+    case GUEST_MSYNC:
+        if (darwin_window()) { // piece by piece, where the window lays the range out
+            MmSpace space = darwin_window_space(task.memory);
+            return mm_sync(&space, args[0], args[1], args[2]);
+        }
+        return guest_msync(args[0], args[1], args[2]);
     case GUEST_FUTEX: return futex_guest(kernel_task, args);
     case GUEST_YIELD:
         exec_host_block(task.memory);
@@ -1813,12 +1819,12 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
         return 0;
     case GUEST_PIPE: return pipe_guest(kernel_task->syscall_host->files, args[0], args[1]);
     case GUEST_MMAP:
-        return darwin_checkpoint_memory_active() ? map_checkpoint_guest(args)
+        return darwin_guest_memory_managed() ? map_checkpoint_guest(args)
                                                  : map_guest(kernel_task->syscall_host->files, args);
     case GUEST_MADVISE: return guest_madvise(args[0], args[1], args[2]);
     case GUEST_MINCORE: return guest_mincore(args[0], args[1], args[2]);
     case GUEST_MPROTECT: case GUEST_MUNMAP: case GUEST_MREMAP: {
-        if (darwin_checkpoint_memory_active()) {
+        if (darwin_guest_memory_managed()) {
             MmSpace space = darwin_checkpoint_memory_space(task.memory);
             if (op == GUEST_MPROTECT) return mm_protect(&space, args[0], args[1], args[2]);
             if (op == GUEST_MUNMAP) return mm_unmap(&space, args[0], args[1]);
@@ -1889,7 +1895,7 @@ int64_t darwin_inline_child_operation(KernelTask *caller, GuestOperation op, con
 static int64_t map_file(KernelTask *caller, const GuestFdResource *file, const uint64_t args[6]) {
     (void)caller;
     if (!kernel_tmpfs_is_memfd(file)) return -LINUX_ENODEV;
-    if (!darwin_checkpoint_memory_active()) return kernel_tmpfs_memfd_map(file, args, map_guest_backing, &task.files);
+    if (!darwin_guest_memory_managed()) return kernel_tmpfs_memfd_map(file, args, map_guest_backing, &task.files);
     MmSpace space = darwin_checkpoint_memory_space(task.memory);
     return kernel_tmpfs_memfd_map(file, args, checkpoint_map, &space);
 }
