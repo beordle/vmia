@@ -12,6 +12,7 @@ enum {
     LITERAL_BASE = 0x40, ALTERNATIVE_BASE = 0x80, MAX_PATTERN_DEPTH = 16,
     SYSTEM_ATTRIBUTE = 26, APPLE_INTERNAL = 0, VNODE_TYPE = 29, LAST_VNODE_TYPE = 7,
     PROCESS_TARGET = 14, IOKIT_ENTRY_CLASS = 17, IOKIT_CONNECTION = 19,
+    PROCESS_ATTRIBUTE = 43, IS_PLATFORM_BINARY = 4,
     DISABLE_CALLOUTS = 1,
 };
 
@@ -359,6 +360,10 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
                 coverage[i] = SIGNAL_RULE & coverage[yes] & coverage[no];
             continue;
         }
+        if (node[1] == PROCESS_ATTRIBUTE) {
+            if (read16(node + 2) == IS_PLATFORM_BINARY) coverage[i] = MACH_RULE & coverage[yes] & coverage[no];
+            continue;
+        }
         if (node[1] == DARWIN_SANDBOX_FSCTL_COMMAND) {
             coverage[i] = FSCTL_RULE & coverage[yes] & coverage[no];
             continue;
@@ -405,6 +410,11 @@ static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigne
         int match;
         if (apple_internal_filter(node)) {
             match = 0;
+        } else if (node[1] == PROCESS_ATTRIBUTE) {
+            if ((operation != DARWIN_SANDBOX_MACH_LOOKUP && operation != DARWIN_SANDBOX_MACH_REGISTER) ||
+                read16(node + 2) != IS_PLATFORM_BINARY || selector == DARWIN_SANDBOX_PLATFORM_UNKNOWN)
+                return -LINUX_EOPNOTSUPP;
+            match = selector == DARWIN_SANDBOX_PLATFORM;
         } else if (client) {
             if (node[1] != IOKIT_ENTRY_CLASS && node[1] != IOKIT_CONNECTION) return -LINUX_EOPNOTSUPP;
             match = matches_iokit_classes(profile, node, client->client_classes);
@@ -457,6 +467,24 @@ int darwin_sandbox_name_decision(const DarwinSandboxProfile *profile, unsigned o
         filter != DARWIN_SANDBOX_SYSCTL_NAME && !darwin_sandbox_is_name_filter(filter)) return -LINUX_EINVAL;
     const PatternInput input = {(const uint8_t *)name, strlen(name), 0};
     return sandbox_pattern_decision(profile, operation, filter, &input, 0, NULL);
+}
+
+int darwin_sandbox_mach_decision(const DarwinSandboxProfile *profile, unsigned operation,
+                                unsigned filter, const char *name, enum DarwinSandboxPlatform platform) {
+    if (operation != DARWIN_SANDBOX_MACH_LOOKUP && operation != DARWIN_SANDBOX_MACH_REGISTER)
+        return -LINUX_EINVAL;
+    if (filter != DARWIN_SANDBOX_NO_FILTER && !darwin_sandbox_is_name_filter(filter)) return -LINUX_EINVAL;
+    const PatternInput input = {(const uint8_t *)name, strlen(name), 0};
+    int direct = sandbox_pattern_decision(profile, operation, filter, &input, platform, NULL);
+    if (platform != DARWIN_SANDBOX_PLATFORM_UNKNOWN || direct != -LINUX_EOPNOTSUPP) return direct;
+
+    // With no platform evidence, use a decision only if it holds for either identity.
+    // In particular, an inverse platform test cannot become an allowance by default.
+    int ordinary = sandbox_pattern_decision(profile, operation, filter, &input, DARWIN_SANDBOX_NONPLATFORM, NULL);
+    if (ordinary < 0) return ordinary;
+    int apple = sandbox_pattern_decision(profile, operation, filter, &input, DARWIN_SANDBOX_PLATFORM, NULL);
+    if (apple < 0) return apple;
+    return apple == ordinary ? apple : -LINUX_EOPNOTSUPP;
 }
 
 static int path_decision(const DarwinSandboxProfile *profile, unsigned operation,

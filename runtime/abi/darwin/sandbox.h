@@ -76,6 +76,11 @@ static inline int darwin_sandbox_is_name_filter(uint64_t type) {
 // or a negative errno if the bytes are malformed or a required predicate is unsupported.
 int darwin_sandbox_name_decision(const DarwinSandboxProfile *profile, unsigned operation,
                                   unsigned filter, const char *name);
+enum DarwinSandboxPlatform {
+    DARWIN_SANDBOX_PLATFORM_UNKNOWN, DARWIN_SANDBOX_NONPLATFORM, DARWIN_SANDBOX_PLATFORM,
+};
+int darwin_sandbox_mach_decision(const DarwinSandboxProfile *profile, unsigned operation,
+                                unsigned filter, const char *name, enum DarwinSandboxPlatform platform);
 // The caller supplies the resolved, absolute guest path. Matching folds ASCII case.
 // A NULL path tests whether the operation is unconditionally allowed.
 int darwin_sandbox_path_decision(const DarwinSandboxProfile *profile, unsigned operation,

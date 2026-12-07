@@ -1956,10 +1956,15 @@ int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observ
             const KernelDarwinSandboxPolicy *policy = &records->darwin_sandbox_policies[process->darwin_sandbox - 1];
             DarwinSandboxProfile profile;
             result = darwin_sandbox_profile_decode(policy->bytes, policy->size, &profile);
-            if (!result)
-                result = filter == DARWIN_SANDBOX_PATH
-                    ? darwin_sandbox_path_decision(&profile, operation, argument)
-                    : darwin_sandbox_name_decision(&profile, operation, filter, argument);
+            if (!result) {
+                if (operation == DARWIN_SANDBOX_MACH_LOOKUP || operation == DARWIN_SANDBOX_MACH_REGISTER)
+                    result = darwin_sandbox_mach_decision(&profile, operation, filter, argument,
+                                                          DARWIN_SANDBOX_PLATFORM_UNKNOWN);
+                else if (filter == DARWIN_SANDBOX_PATH)
+                    result = darwin_sandbox_path_decision(&profile, operation, argument);
+                else
+                    result = darwin_sandbox_name_decision(&profile, operation, filter, argument);
+            }
             if (result < 0) result = 1; // installed policy with an undecidable request remains restrictive
         }
     }
