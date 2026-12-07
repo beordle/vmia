@@ -1,5 +1,6 @@
 #include "core/task/darwin_syscall.h"
 #include "abi/darwin/iokit.h"
+#include "abi/darwin/macho.h"
 #include "abi/darwin/sandbox.h"
 #include "core/task/darwin_surface.h"
 #include "core/task/darwin_workqueue.h"
@@ -4818,11 +4819,111 @@ static int darwin_sysv_ipc(KernelTask *task, enum KernelDarwinSandboxSysVOp kind
     return -LINUX_ENOSYS;
 }
 
+typedef struct DarwinSandboxReference {
+    struct DarwinSandboxReference *next;
+    uint64_t handle;
+    int32_t pid, version;
+    int platform;
+    KernelDarwinSandboxPolicy policy;
+} DarwinSandboxReference;
+
+// distnoted treats a negative reference as permission to omit the check.
+// Reserve a usable handle whose decision stays restrictive when we cannot retain a subject.
+#define DARWIN_SANDBOX_DENIED_REFERENCE ((uint64_t)INT64_MAX)
+
+static int darwin_sandbox_reference_authorized(KernelTask *task) {
+    static const char entitlement[] = "com.apple.private.security.sandbox-reference";
+    KernelDarwinEntitlements entitlements;
+    int result = kernel_ptable_darwin_signature(kernel_cred_table(task->process), task->process->pid,
+                                                kernel_getpid(task), 0, NULL, &entitlements);
+    return !result && darwin_der_entitlement_enabled(entitlements.bytes, entitlements.size, entitlement);
+}
+
+static DarwinSandboxReference **darwin_sandbox_reference_slot(DarwinAbiState *state, uint64_t handle) {
+    DarwinSandboxReference **slot = &state->sandbox_references;
+    while (*slot && (*slot)->handle != handle) slot = &(*slot)->next;
+    return slot;
+}
+
+static void darwin_sandbox_references_clear(DarwinAbiState *state) {
+    while (state->sandbox_references) {
+        DarwinSandboxReference *reference = state->sandbox_references;
+        state->sandbox_references = reference->next;
+        free(reference);
+    }
+    state->sandbox_reference_count = 0;
+}
+
+static int darwin_sandbox_reference_retain(KernelTask *task, uint64_t address) {
+    if (!darwin_sandbox_reference_authorized(task)) return -LINUX_EPERM;
+    const GuestMemory *memory = task->process->memory;
+    struct { uint64_t pid, version, output; } request;
+    if (guest_copy_in(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
+    DarwinAbiState *state = &task->process->darwin;
+    uint64_t handle = DARWIN_SANDBOX_DENIED_REFERENCE;
+    DarwinSandboxReference *reference = NULL;
+    if (request.pid && request.pid <= INT32_MAX && request.version && request.version <= INT32_MAX &&
+        state->sandbox_reference_count < KERNEL_PID_SLOTS && state->last_sandbox_reference < handle - 1) {
+        reference = malloc(sizeof(*reference));
+        if (reference && kernel_ptable_capture_darwin_sandbox(kernel_cred_table(task->process), task->process->pid,
+                (int32_t)request.pid, (uint32_t)request.version, &reference->policy, &reference->platform)) {
+            free(reference);
+            reference = NULL;
+        }
+        if (reference) handle = ++state->last_sandbox_reference;
+    }
+    int result = guest_copy_out(memory, request.output, &handle, sizeof(handle));
+    if (result || !reference) {
+        free(reference);
+        return result;
+    }
+    reference->handle = handle;
+    reference->pid = (int32_t)request.pid;
+    reference->version = (int32_t)request.version;
+    reference->next = state->sandbox_references;
+    state->sandbox_references = reference;
+    ++state->sandbox_reference_count;
+    return 0;
+}
+
+static int darwin_sandbox_reference_release(KernelTask *task, uint64_t address) {
+    if (!darwin_sandbox_reference_authorized(task)) return -LINUX_EPERM;
+    uint64_t handle;
+    if (guest_copy_in(task->process->memory, address, &handle, sizeof(handle))) return -LINUX_EFAULT;
+    if (handle == DARWIN_SANDBOX_DENIED_REFERENCE) return 0;
+    DarwinAbiState *state = &task->process->darwin;
+    DarwinSandboxReference **slot = darwin_sandbox_reference_slot(state, handle);
+    if (!*slot) return -LINUX_ESRCH;
+    DarwinSandboxReference *reference = *slot;
+    *slot = reference->next;
+    free(reference);
+    --state->sandbox_reference_count;
+    return 0;
+}
+
+static int darwin_sandbox_reference_check(KernelTask *task, uint64_t handle, unsigned operation,
+                                           unsigned filter, const char *argument) {
+    if (!darwin_sandbox_reference_authorized(task)) return -LINUX_EPERM;
+    if (handle == DARWIN_SANDBOX_DENIED_REFERENCE) return 1;
+    const DarwinSandboxReference *reference = *darwin_sandbox_reference_slot(&task->process->darwin, handle);
+    if (!reference) return -LINUX_ESRCH;
+    int result = darwin_sandbox_query_decision(reference->policy.bytes, reference->policy.size,
+        reference->platform ? DARWIN_SANDBOX_PLATFORM : DARWIN_SANDBOX_PLATFORM_UNKNOWN, operation, filter, argument);
+    if (result) return result;
+    // The same sender can install a policy after connecting. A retained allowance must
+    // respect its new policy and cannot authorize a different or unavailable process.
+    result = kernel_ptable_check_darwin_sandbox(kernel_cred_table(task->process), task->process->pid,
+        reference->pid, reference->version, operation, filter, argument);
+    return result < 0 ? 1 : result;
+}
+
 static int darwin_sandbox_check(KernelTask *task, const GuestHost *host, uint64_t address) {
     const GuestMemory *memory = task->process->memory;
     DarwinSandboxQuery request;
     if (guest_copy_in(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
-    if (!request.pid || request.pid > INT32_MAX || request.pid_version > INT32_MAX) return -LINUX_ESRCH;
+    int by_reference = (request.flags & DARWIN_SANDBOX_CHECK_REFERENCE) != 0;
+    if (!by_reference && (!request.pid || request.pid > INT32_MAX || request.pid_version > INT32_MAX))
+        return -LINUX_ESRCH;
     unsigned operation = 0;
     char argument[DARWIN_PATH_MAX] = "";
     if (request.operation) {
@@ -4870,9 +4971,16 @@ static int darwin_sandbox_check(KernelTask *task, const GuestHost *host, uint64_
     } else if (request.filter || request.argument) {
         return -LINUX_EINVAL;
     }
-    int32_t version = request.flags & DARWIN_SANDBOX_CHECK_AUDIT ? (int32_t)request.pid_version : -1;
-    int result = kernel_ptable_check_darwin_sandbox(kernel_cred_table(task->process), task->process->pid,
-        (int32_t)request.pid, version, operation, (unsigned)request.filter, operation ? argument : NULL);
+    const char *name = operation ? argument : NULL;
+    int result;
+    if (by_reference) {
+        if (request.pid) return -LINUX_EINVAL;
+        result = darwin_sandbox_reference_check(task, request.pid_version, operation, (unsigned)request.filter, name);
+    } else {
+        int32_t version = request.flags & DARWIN_SANDBOX_CHECK_AUDIT ? (int32_t)request.pid_version : -1;
+        result = kernel_ptable_check_darwin_sandbox(kernel_cred_table(task->process), task->process->pid,
+            (int32_t)request.pid, version, operation, (unsigned)request.filter, name);
+    }
     if (result < 0) return result;
     uint64_t decision = (uint64_t)result;
     return guest_copy_out(memory, request.decision, &decision, sizeof(decision));
@@ -4888,6 +4996,8 @@ static int darwin_mac_syscall(KernelTask *task, const GuestHost *host, const uin
         switch (args[1]) {
         case DARWIN_SANDBOX_APPLY_PROFILE: return darwin_sandbox_apply(task, args[2]);
         case DARWIN_SANDBOX_CHECK: return darwin_sandbox_check(task, host, args[2]);
+        case DARWIN_SANDBOX_REFERENCE_RETAIN: return darwin_sandbox_reference_retain(task, args[2]);
+        case DARWIN_SANDBOX_REFERENCE_RELEASE: return darwin_sandbox_reference_release(task, args[2]);
         case DARWIN_SANDBOX_SET_STORAGE_LABEL: return darwin_rootless_storage(task, host, args[2]);
         default: return -LINUX_ENOSYS;
         }
@@ -5720,6 +5830,7 @@ void kernel_darwin_fork(DarwinAbiState *state) {
     int storage_folders = state->storage_folders;
     enum DarwinPlatformCode platform_code = state->platform_code;
     uint64_t shared_cache_base = state->shared_cache_base;
+    darwin_sandbox_references_clear(state);
     // The child does not own the parent's receive queues or host display attachments.
     darwin_restore_registered(state, state->channels, handles);
     state->bootstrap = bootstrap;
@@ -5743,6 +5854,7 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int pr
     DarwinBootstrapPort bootstrap = preserve_registered ? state->bootstrap : (DarwinBootstrapPort){0};
     uint32_t access = preserve_registered ? state->task_access_channel : 0;
     if (preserve_registered) darwin_inherit_registered(state, handles);
+    darwin_sandbox_references_clear(state);
     for (size_t i = 0; i < state->port_slots; ++i) {
         DarwinPort *port = darwin_port_at(state, i);
         if (port->channel_owner || port->messages || port->receiver || port->receivers || port->members || port->sets)

@@ -378,6 +378,7 @@ static int sandbox_operation_group(unsigned operation) {
 static int sandbox_unavailable_operation(unsigned operation) {
     switch (operation) {
     case 3:   // boot-arg-set
+    case 7:   // device-microphone (the Darwin guest has no capture device or transport)
     case DARWIN_SANDBOX_DYNAMIC_CODE_GENERATION: // guest MAP_JIT
     case 15:  // file-issue-extension
     case 26:  // file-revoke
@@ -447,6 +448,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
     const uint16_t required[OPERATIONS] = {
         [DARWIN_SANDBOX_FILE_CHROOT] = PATH_RULE,
         [DARWIN_SANDBOX_NOTIFICATION_POST] = NOTIFICATION_RULE,
+        [DARWIN_SANDBOX_DISTRIBUTED_NOTIFICATION_POST] = NOTIFICATION_RULE,
         [DARWIN_SANDBOX_FILE_IOCTL] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_MAP_EXECUTABLE] = PATH_RULE,
         // Device nodes and mount updates are unavailable. Path queries for those
@@ -520,9 +522,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
                             i == DARWIN_SANDBOX_SOCKET_OPTION_GET || i == DARWIN_SANDBOX_SOCKET_OPTION_SET ||
                             i == DARWIN_SANDBOX_CS_DER_GET || i == DARWIN_SANDBOX_CS_STATUS_GET)) continue;
         // Admit unconditional decisions for the remaining queries made by guest system services.
-        // distnoted requires retained sandbox references to enforce posting restrictions.
-        if (action >= 0 && i != DARWIN_SANDBOX_DISTRIBUTED_NOTIFICATION_POST &&
-            darwin_sandbox_service_filter(i, DARWIN_SANDBOX_NO_FILTER)) continue;
+        if (action >= 0 && darwin_sandbox_service_filter(i, DARWIN_SANDBOX_NO_FILTER)) continue;
         // Every other operation outside the installed hooks must allow unconditionally.
         if (action) return -LINUX_EOPNOTSUPP;
     }
@@ -710,6 +710,22 @@ int darwin_sandbox_mach_decision(const DarwinSandboxProfile *profile, unsigned o
     int apple = sandbox_pattern_decision(profile, operation, filter, &input, DARWIN_SANDBOX_PLATFORM, NULL);
     if (apple < 0) return apple;
     return apple == ordinary ? apple : -LINUX_EOPNOTSUPP;
+}
+
+int darwin_sandbox_query_decision(const uint8_t *bytes, size_t size, enum DarwinSandboxPlatform platform,
+                                  unsigned operation, unsigned filter, const char *argument) {
+    if (!argument) return size != 0;
+    int mach = operation == DARWIN_SANDBOX_MACH_LOOKUP || operation == DARWIN_SANDBOX_MACH_REGISTER;
+    if (!size) return mach || darwin_sandbox_service_filter(operation, filter) ? 0 : -LINUX_ENOSYS;
+    DarwinSandboxProfile profile;
+    int result = darwin_sandbox_profile_decode(bytes, size, &profile);
+    if (!result) {
+        if (mach) result = darwin_sandbox_mach_decision(&profile, operation, filter, argument, platform);
+        else if (filter == DARWIN_SANDBOX_PATH) result = darwin_sandbox_path_decision(&profile, operation, argument);
+        else result = darwin_sandbox_name_decision(&profile, operation, filter, argument);
+    }
+    if (result == DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE) return 0;
+    return result < 0 ? 1 : result;
 }
 
 static int path_decision(const DarwinSandboxProfile *profile, unsigned operation,

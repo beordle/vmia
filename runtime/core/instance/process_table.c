@@ -2210,27 +2210,32 @@ int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observ
     const KernelPidRecord *process = live_process(records, pidns_resolve(records, pidns_for(records, observer), pid));
     int result = -LINUX_ESRCH;
     if (process && !process->exiting && (version < 0 || (uint32_t)version == kernel_darwin_process_version(process))) {
-        if (!argument) {
-            result = process->darwin_sandbox != 0;
-        } else if (!process->darwin_sandbox) {
-            result = operation == DARWIN_SANDBOX_MACH_LOOKUP || operation == DARWIN_SANDBOX_MACH_REGISTER ||
-                     darwin_sandbox_service_filter(operation, filter) ? 0 : -LINUX_ENOSYS;
-        } else {
+        const KernelDarwinSandboxPolicy *policy = process->darwin_sandbox
+            ? &records->darwin_sandbox_policies[process->darwin_sandbox - 1] : NULL;
+        result = darwin_sandbox_query_decision(policy ? policy->bytes : NULL, policy ? policy->size : 0,
+            process->darwin_platform_binary ? DARWIN_SANDBOX_PLATFORM : DARWIN_SANDBOX_PLATFORM_UNKNOWN,
+            operation, filter, argument);
+    }
+    unlock(table);
+    return result;
+}
+
+int kernel_ptable_capture_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t version,
+                                        KernelDarwinSandboxPolicy *snapshot, int *platform) {
+    if (!table) return -LINUX_ENOSYS;
+    lock(table);
+    KernelPidTable *records = table->records;
+    const KernelPidRecord *process = live_process(records, pidns_resolve(records, pidns_for(records, observer), pid));
+    int result = -LINUX_ESRCH;
+    if (process && !process->exiting && version && version == kernel_darwin_process_version(process)) {
+        *platform = process->darwin_platform_binary;
+        snapshot->size = 0;
+        if (process->darwin_sandbox) {
             const KernelDarwinSandboxPolicy *policy = &records->darwin_sandbox_policies[process->darwin_sandbox - 1];
-            DarwinSandboxProfile profile;
-            result = darwin_sandbox_profile_decode(policy->bytes, policy->size, &profile);
-            if (!result) {
-                if (operation == DARWIN_SANDBOX_MACH_LOOKUP || operation == DARWIN_SANDBOX_MACH_REGISTER)
-                    result = darwin_sandbox_mach_decision(&profile, operation, filter, argument,
-                        process->darwin_platform_binary ? DARWIN_SANDBOX_PLATFORM : DARWIN_SANDBOX_PLATFORM_UNKNOWN);
-                else if (filter == DARWIN_SANDBOX_PATH)
-                    result = darwin_sandbox_path_decision(&profile, operation, argument);
-                else
-                    result = darwin_sandbox_name_decision(&profile, operation, filter, argument);
-            }
-            if (result == DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE) result = 0;
-            if (result < 0) result = 1; // installed policy with an undecidable request remains restrictive
+            snapshot->size = policy->size;
+            memcpy(snapshot->bytes, policy->bytes, policy->size);
         }
+        result = 0;
     }
     unlock(table);
     return result;

@@ -7,6 +7,8 @@
 enum {
     DARWIN_SANDBOX_APPLY_PROFILE = 0,
     DARWIN_SANDBOX_CHECK = 2,
+    DARWIN_SANDBOX_REFERENCE_RETAIN = 0x1c,
+    DARWIN_SANDBOX_REFERENCE_RELEASE = 0x1d,
     DARWIN_SANDBOX_SET_STORAGE_LABEL = 0x105,
     DARWIN_SANDBOX_PROFILE_MAX = 1024 * 1024,
     DARWIN_SANDBOX_NO_FILTER = 0,
@@ -77,6 +79,7 @@ enum {
     DARWIN_SANDBOX_PREFERENCE_WRITE = 192,
 };
 #define DARWIN_SANDBOX_CHECK_AUDIT UINT64_C(0x40000000)
+#define DARWIN_SANDBOX_CHECK_REFERENCE UINT64_C(0x80000000)
 
 enum { DARWIN_SANDBOX_TARGET_SELF = 1, DARWIN_SANDBOX_TARGET_CHILD = 4 };
 enum { DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE = 2 };
@@ -119,6 +122,8 @@ int darwin_sandbox_name_decision(const DarwinSandboxProfile *profile, unsigned o
 enum DarwinSandboxPlatform {
     DARWIN_SANDBOX_PLATFORM_UNKNOWN, DARWIN_SANDBOX_NONPLATFORM, DARWIN_SANDBOX_PLATFORM,
 };
+int darwin_sandbox_query_decision(const uint8_t *bytes, size_t size, enum DarwinSandboxPlatform platform,
+                                  unsigned operation, unsigned filter, const char *argument);
 int darwin_sandbox_mach_decision(const DarwinSandboxProfile *profile, unsigned operation,
                                 unsigned filter, const char *name, enum DarwinSandboxPlatform platform);
 // The caller supplies the resolved, absolute guest path. Matching folds ASCII case.

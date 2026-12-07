@@ -15,6 +15,7 @@ struct KernelChannels;
 struct KernelProcess;
 struct DarwinMutexWait;
 struct DarwinSurface;
+struct DarwinSandboxReference;
 struct MmSource;
 struct KernelThreadBlocker;
 enum { DARWIN_PORT_PAGE = 64, DARWIN_PORT_PAGES = 64, DARWIN_PORTS = DARWIN_PORT_PAGE * DARWIN_PORT_PAGES,
@@ -180,6 +181,9 @@ typedef struct {
     uint32_t last_activity_id;
     struct Instance *memory_instance;
     struct DarwinSurface *surfaces;
+    struct DarwinSandboxReference *sandbox_references;
+    uint64_t last_sandbox_reference;
+    unsigned sandbox_reference_count;
     int storage_folders;
     uint8_t executable_uuid[16];
     DarwinRestartableRange restartable[64];

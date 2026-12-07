@@ -73,7 +73,8 @@ static int install_policy(const char *directory) {
     int length = snprintf(source, sizeof(source),
         "(version 1) (allow default) (allow file-write-setugid) "
         "(deny ipc-sysv* file-search system-kas-info appleevent-send authorization-right-obtain job-creation pseudo-tty) "
-        "(deny lsopen opendirectory-user-modify device-camera darwin-notification-post) "
+        "(deny lsopen opendirectory-user-modify device-camera device-microphone "
+        "darwin-notification-post distributed-notification-post) "
         "(allow darwin-notification-post (notification-name \"com.vmia.notify\")) "
         "(deny system-info (info-type \"net.link.addr\")) "
         "(deny user-preference*) "
@@ -162,6 +163,13 @@ static int verify_service_policy(void) {
         sandbox_check_by_audit_token(token, "system-info", FILTER_INFO_TYPE, "hw.uuid") ||
         sandbox_check_by_audit_token(token, "lsopen", FILTER_NONE) != 1 ||
         sandbox_check_by_audit_token(token, "opendirectory-user-modify", FILTER_NONE) != 1) return 1;
+    if (sandbox_check_by_audit_token(token, "distributed-notification-post", FILTER_NONE) != 1) return 1;
+    int64_t (*retain)(const audit_token_t *) = dlsym(RTLD_DEFAULT, "sandbox_reference_retain_by_audit_token");
+    int (*check)(int64_t, const char *, int, ...) = dlsym(RTLD_DEFAULT, "sandbox_check_by_reference");
+    int (*release)(int64_t) = dlsym(RTLD_DEFAULT, "sandbox_reference_release");
+    if (!retain || !check || !release || retain(&token) != -1 || errno != EPERM ||
+        check(1, "distributed-notification-post", FILTER_NONE) != -1 || errno != EPERM ||
+        release(1) != -1 || errno != EPERM) return 1;
     if (sandbox_check_by_audit_token(token, "user-preference-read", FILTER_PREFERENCE_DOMAIN, "com.vmia.read") ||
         sandbox_check_by_audit_token(token, "user-preference-read", FILTER_PREFERENCE_DOMAIN, "com.vmia.managed") != 1 ||
         sandbox_check_by_audit_token(token, "managed-preference-read", FILTER_PREFERENCE_DOMAIN, "com.vmia.managed") ||

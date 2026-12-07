@@ -8,6 +8,21 @@
 static void word(unsigned char *at, uint32_t value) { memcpy(at, &value, sizeof(value)); }
 static void big_word(unsigned char *at, uint32_t value) { word(at, __builtin_bswap32(value)); }
 
+static void check_boolean_entitlement(void) {
+    unsigned char blob[] = {
+        0xfa, 0xde, 0x71, 0x72, 0, 0, 0, 23,
+        0x70, 13, 2, 1, 1, 0xb0, 8, 0x30, 6, 0x0c, 1, 'k', 1, 1, 0xff,
+    };
+    CHECK(darwin_der_entitlement_enabled(blob, sizeof(blob), "k"));
+    CHECK(!darwin_der_entitlement_enabled(blob, sizeof(blob), "kk"));
+    CHECK(!darwin_der_entitlement_enabled(blob, sizeof(blob) - 1, "k"));
+    blob[sizeof(blob) - 1] = 0;
+    CHECK(!darwin_der_entitlement_enabled(blob, sizeof(blob), "k"));
+    blob[sizeof(blob) - 1] = 0xff;
+    blob[18] = 2; // A key claiming two bytes must not consume the boolean's tag.
+    CHECK(!darwin_der_entitlement_enabled(blob, sizeof(blob), "k"));
+}
+
 static void check_der_entitlements(void) {
     enum { PAGE = 4096, SEGMENT = 32, SIGNATURE = SEGMENT + 72, ENTRY = SIGNATURE + 16,
            SUPER_HEADER = 28, DIRECT = PAGE + SUPER_HEADER, HASH_OFFSET = 44 + 7 * SHA256_DIGEST_BYTES,
@@ -61,6 +76,7 @@ static void check_der_entitlements(void) {
 }
 
 int main(void) {
+    check_boolean_entitlement();
     enum { PAGE = 4096, SEGMENT = 32, SIGNATURE = SEGMENT + 72, DIRECT = PAGE + 20, DIR_SIZE = 80 };
     unsigned char file[DIRECT + DIR_SIZE] = {0};
     word(file, 0xfeedfacf);
