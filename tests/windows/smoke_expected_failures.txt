@@ -1,16 +1,12 @@
 # Checks of tests/linux/smoke.c that fail with the Windows x64 worker under wine
 # (runtime/tools/wine_smoke.sh). One check name per line; "#" starts a comment. Take a check off
 # the list in the commit that makes it pass: wine_smoke.sh names the listed checks that pass.
-# Windows cannot stop a process (host/win32/signals.c default_action): SIGSTOP does nothing, so the
-# child never reads T.
-proc-child-stopped
 # The program a Windows worker runs is a host file that no guest mount names: a program exec'd
 # through /proc/self/exe is shown by that path, not by the file it leads to.
 proc-child-exe
 # Signal-driven I/O (core/fd/fasync.h): the Windows workers have no HostAsync yet, so fcntl keeps the
-# owner, the signal and O_ASYNC (async-owner passes), but no file sends SIGIO or SIGURG.
-async-pipe
-async-other-owner
+# owner, the signal and O_ASYNC (async-owner passes), and core's own pipes send SIGIO (async-pipe,
+# async-other-owner), but no host socket sends SIGIO or SIGURG.
 async-socket
 async-socket-rt
 async-urgent
@@ -18,8 +14,6 @@ async-urgent-ahead
 # The Windows x64 worker's guest window is core's arena (host/win32/memory.c): addresses the guest
 # names above it are refused, where the Linux worker shares the rest of the user address space with
 # the guest (core/mm/mm.h, MmSpace.shared_low).
+# What follows them (mmap-high-hint-write, mmap-high-fixed, munmap-high) runs only where they pass.
 mmap-high-hint
-mmap-high-hint-write
 mmap-high-noreplace
-mmap-high-fixed
-munmap-high
