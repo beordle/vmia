@@ -5,7 +5,7 @@ set -eu
 unset ELFRUN_WRITABLE_ROOT
 
 if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
-    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|notify|screens|appkit|appkit-auto|overlay|launchd|launchd-external [MACOS_ROOTFS]" >&2
+    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|notify|screens|appkit|appkit-auto|overlay|file-flags|launchd|launchd-external [MACOS_ROOTFS]" >&2
     exit 2
 fi
 elfrun=$1
@@ -91,11 +91,13 @@ appkit|appkit-auto)
         -o "$out/root/appkit-child"
     exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/appkit-child"
     ;;
-mach|overlay|launchd)
+mach|overlay|file-flags|launchd)
     if [ "$mode" = mach ]; then
         xcrun clang -arch arm64 -O2 "$fixtures/darwin_mach_child.c" -o "$out/root/mach-child"
     elif [ "$mode" = overlay ]; then
         xcrun clang -arch arm64 -O2 "$fixtures/darwin_workqueue_child.c" -o "$out/root/workqueue-child"
+    elif [ "$mode" = file-flags ]; then
+        xcrun clang -arch arm64 -O2 "$fixtures/darwin_file_flags_child.c" -o "$out/root/file-flags-child"
     else
         # PID 1 tries the system cache path before the OS Cryptex has been set up in the guest.
         cache=/System/Library/dyld
@@ -115,7 +117,7 @@ mach|overlay|launchd)
     control="$instance/control"
     set -- "$elfrun" instance --rootfs "$macos_root"
     if [ "$external_root" -eq 1 ]; then set -- "$@" --darwin-external-root; fi
-    if [ "$mode" = launchd ]; then
+    if [ "$mode" = launchd ] || [ "$mode" = file-flags ]; then
         ELFRUN_USER=0:0 ELFRUN_ROOT_UPPER="$out/root" "$@" "$control" &
     else
         ELFRUN_ROOT_UPPER="$out/root" "$@" "$control" &
@@ -140,6 +142,8 @@ mach|overlay|launchd)
         "$elfrun" run --instance "$control" /parent
     elif [ "$mode" = mach ]; then
         "$elfrun" run --instance "$control" /parent /mach-child
+    elif [ "$mode" = file-flags ]; then
+        "$elfrun" run --instance "$control" /parent /file-flags-child
     else
         "$elfrun" run --instance "$control" /bin/sh -c 'printf "Apple shell entered\n" > /vmia-boot-ok'
         [ "$(cat "$out/root/vmia-boot-ok")" = "Apple shell entered" ]

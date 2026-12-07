@@ -163,6 +163,7 @@ typedef struct {
     uint32_t mode;
     uint32_t uid;
     uint32_t gid;
+    uint32_t file_flags;
     uint64_t rdev;
     int64_t  size;
     int64_t  blksize;
@@ -175,6 +176,8 @@ typedef struct {
     uint32_t dev_major, dev_minor;
     uint32_t rdev_major, rdev_minor;
 } KernelStat;
+
+enum { KERNEL_FILE_NOUNLINK = 1 };
 
 typedef struct {
     int64_t f_type;

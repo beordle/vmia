@@ -997,9 +997,18 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     }
     if (engine.trace && number == 381 && result.value == -LINUX_ENOSYS) {
         char policy[64];
-        if (!guest_copy_string(engine.memory, arch->saved_x[0], policy, sizeof(policy)))
+        if (!guest_copy_string(engine.memory, arch->saved_x[0], policy, sizeof(policy))) {
             dprintf(engine.diagnostic_fd, "elfrun Darwin MAC policy=%s call=%u worker=%d\n",
                     policy, (uint32_t)arch->saved_x[1], getpid());
+            if (!strcmp(policy, "Sandbox") && arch->saved_x[1] == 0x105) {
+                struct { uint64_t fd, label; } request;
+                char label[64];
+                if (!guest_copy_in(engine.memory, arch->saved_x[2], &request, sizeof(request)) &&
+                    !guest_copy_string(engine.memory, request.label, label, sizeof(label)))
+                    dprintf(engine.diagnostic_fd, "elfrun Darwin rootless storage fd=%llu label=\"%s\" worker=%d\n",
+                            (unsigned long long)request.fd, label, getpid());
+            }
+        }
     }
     if (engine.trace && number == 244 && result.value < 0) {
         char path[DARWIN_PATH_MAX];

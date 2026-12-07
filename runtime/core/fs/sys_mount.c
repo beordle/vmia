@@ -82,6 +82,7 @@ int64_t kernel_sys_mount(KernelFiles *files, const GuestMemory *memory, const ui
                                   : -LINUX_ENOENT;
     kernel_path_release(&path);
     if (error) return error < 0 ? error : -LINUX_ENOENT;
+    if (status.file_flags & KERNEL_FILE_NOUNLINK) return -LINUX_EPERM;
 
     char source[KERNEL_PATH_MAX] = "";
     if (args[0] && (error = guest_copy_string(memory, args[0], source, sizeof(source)))) return error;

@@ -104,6 +104,23 @@ static void release_node(const KernelMount *mount, KernelFsNode node) {
     if (mount->ops->node_release) mount->ops->node_release(mount->fs, node);
 }
 
+int kernel_files_set_dir_file_flags(KernelFiles *files, int fd, uint32_t flags) {
+    const KernelMount *mount;
+    KernelFsNode node;
+    int error = directory_of(files, fd, &mount, &node);
+    if (error) return error;
+    if (mount->flags & KERNEL_MOUNT_READ_ONLY) error = -LINUX_EROFS;
+    else if (!mount->ops->set_dir_file_flags) error = -LINUX_EOPNOTSUPP;
+    else {
+        KernelStat status;
+        error = mount->ops->stat(mount->fs, node, "", 1, &status);
+        if (!error) error = mount->ops->set_dir_file_flags(mount->fs, node, flags);
+        if (!error) kernel_files_file_changed(&status);
+    }
+    release_node(mount, node);
+    return error;
+}
+
 // The absolute guest path of a directory: the mount's prefix joined with the file system's path.
 static int absolute_path(const KernelMount *mount, KernelFsNode node, char *out, size_t cap) {
     char inside[KERNEL_PATH_MAX];
