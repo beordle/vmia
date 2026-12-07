@@ -20,6 +20,45 @@ static int decision(const DarwinSandboxProfile *profile, const char *name) {
     return darwin_sandbox_name_decision(profile, 0, DARWIN_SANDBOX_NAME_GLOBAL, name);
 }
 
+static void check_builtin(void) {
+    // Two records share the same nodes. Only the first applies the name predicate.
+    enum { ROOTS = 18, RECORD_BYTES = 10, NODES = 40, DATA = NODES + 24,
+           SIZE = DATA + 16 + sizeof(bytecode) - 48 };
+    uint8_t collection[SIZE] = {
+        [1] = 0x80, [2] = 3, [4] = 1, [5] = 1, [10] = 2,
+        [ROOTS + RECORD_BYTES] = 1, [ROOTS + RECORD_BYTES + 8] = 2,
+        [DATA] = 4, [DATA + 2] = 'o', [DATA + 3] = 'n', [DATA + 4] = 'e',
+        [DATA + 8] = 4, [DATA + 10] = 't', [DATA + 11] = 'w', [DATA + 12] = 'o',
+    };
+    memcpy(collection + NODES, bytecode + 24, 24);
+    collection[NODES + 2] = 2; // The pattern is after the two names.
+    memcpy(collection + DATA + 16, bytecode + 48, sizeof(bytecode) - 48);
+    CHECK_EQ(darwin_sandbox_builtin_profile(collection, SIZE, "one", NULL, NULL), 0);
+    CHECK_EQ(darwin_sandbox_builtin_profile(collection, SIZE, "on", NULL, NULL), -LINUX_ENOENT);
+    uint8_t output[SIZE];
+    size_t size = 16;
+    CHECK_EQ(darwin_sandbox_builtin_profile(collection, SIZE, "one", output, &size), -LINUX_E2BIG);
+    size = sizeof(output);
+    CHECK_EQ(darwin_sandbox_builtin_profile(collection, SIZE, "one", output, &size), 0);
+    DarwinSandboxProfile profile;
+    CHECK_EQ(darwin_sandbox_profile_decode(output, size, &profile), 0);
+    CHECK_EQ(decision(&profile, "svc.a"), 0);
+    CHECK_EQ(decision(&profile, "svc.c"), 1);
+    size = sizeof(output);
+    CHECK_EQ(darwin_sandbox_builtin_profile(collection, SIZE, "two", output, &size), 0);
+    CHECK_EQ(darwin_sandbox_profile_decode(output, size, &profile), 0);
+    CHECK_EQ(decision(&profile, "svc.a"), 1);
+    collection[ROOTS + 2] = 1; // Preserve the compiler's disable-callouts flag.
+    size = sizeof(output);
+    CHECK_EQ(darwin_sandbox_builtin_profile(collection, SIZE, "one", output, &size), 0);
+    CHECK_EQ(output[0], 1);
+    collection[ROOTS + 2] = 2; // Unknown record flags do not hide an existing name.
+    CHECK_EQ(darwin_sandbox_builtin_profile(collection, SIZE, "one", NULL, NULL), 0);
+    CHECK_EQ(darwin_sandbox_builtin_profile(collection, SIZE, "one", output, &size), -LINUX_EOPNOTSUPP);
+    collection[ROOTS + RECORD_BYTES] = 0; // Duplicate name.
+    CHECK_EQ(darwin_sandbox_builtin_profile(collection, SIZE, "one", NULL, NULL), -LINUX_EINVAL);
+}
+
 static void check_admission(void) {
     enum { NODE_OFFSET = 408, FILE_CREATE = 32, FILE_DATA = 33, FILE_FLAGS = 35, FILE_UNLINK = 40, MACH_LOOKUP = 95,
            MACH_REGISTER = 99,
@@ -329,6 +368,7 @@ static void check_exec_transition(void) {
 }
 
 int main(void) {
+    check_builtin();
     check_admission();
     check_platform_attribute();
     check_exec_transition();

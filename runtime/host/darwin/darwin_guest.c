@@ -19,6 +19,8 @@
 #include "unix_message.h"
 #include "../posix/host_events.h"
 #include "../../abi/guest_abi.h"
+#include "abi/darwin/macho.h"
+#include "abi/darwin/sandbox.h"
 #include "../../core/errno_map.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
@@ -1792,6 +1794,35 @@ int darwin_guest_root_device_status(uint64_t *status) {
     int error = rootfs_call(task.broker, &request, &reply, &file);
     if (!error) *status = reply.root_device_status;
     return -error;
+}
+
+int darwin_guest_sandbox_builtin(const char *name, uint8_t *output, size_t *size) {
+    // Open the configured lower root directly, even if the guest has an overlay.
+    const RootfsRequest request = {
+        .query = ROOTFS_OPEN, .nodes = {{-1, ROOT_MOUNT}, {-1, ROOT_MOUNT}}, .socket = -1,
+        .paths = {"System/Library/KernelCollections/BootKernelExtensions.kc", ""},
+        .flags = KOPEN_NOFOLLOW | KOPEN_NONBLOCK,
+    };
+    RootfsReply reply;
+    int fd;
+    int error = rootfs_call(task.broker, &request, &reply, &fd);
+    if (error) return -error;
+    struct stat status;
+    void *mapped = MAP_FAILED;
+    size_t length = 0;
+    if (fd >= 0 && !fstat(fd, &status) && S_ISREG(status.st_mode) && status.st_size > 0 &&
+        (uint64_t)status.st_size <= SIZE_MAX) {
+        length = (size_t)status.st_size;
+        mapped = mmap(NULL, length, PROT_READ, MAP_PRIVATE, fd, 0);
+    }
+    if (fd >= 0) close(fd);
+    if (mapped == MAP_FAILED) return -LINUX_EIO;
+    const uint8_t *collection;
+    size_t collection_size;
+    int result = darwin_macho_sandbox_collection(mapped, length, &collection, &collection_size);
+    if (!result) result = darwin_sandbox_builtin_profile(collection, collection_size, name, output, size);
+    munmap(mapped, length);
+    return result;
 }
 
 static int64_t map_guest_backing(void *context, const uint64_t args[6], const MmSource *source) {

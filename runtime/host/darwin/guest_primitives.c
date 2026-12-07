@@ -317,6 +317,7 @@ const DarwinHost darwin_guest_primitives = {
     .validate_library = host_validate_library,
     .file_volume = host_file_volume,
     .root_device_status = darwin_guest_root_device_status,
+    .sandbox_builtin = darwin_guest_sandbox_builtin,
     .map_shared_cache = darwin_shared_cache_map,
     .map_shared_object = darwin_guest_map_shared_object,
     .unlock_before_wait = darwin_guest_unlock_for_wait,

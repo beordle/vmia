@@ -5025,6 +5025,30 @@ static int darwin_sandbox_apply(KernelTask *task, uint64_t address) {
     return result;
 }
 
+static int darwin_sandbox_builtin(KernelTask *task, const DarwinHost *darwin, uint64_t address, int install) {
+    KernelProcessTable *table = kernel_cred_table(task->process);
+    if (!darwin->sandbox_builtin || !table || table->records->darwin_sandbox_schema != DARWIN_SANDBOX_MACOS_25A362)
+        return install ? -LINUX_EINVAL : -LINUX_ENOENT;
+    struct { uint64_t name, container, container_size; } request = {0};
+    const GuestMemory *memory = task->process->memory;
+    size_t size = install ? sizeof(request) : sizeof(request.name);
+    if (guest_copy_in(memory, address, &request, size)) return -LINUX_EFAULT;
+    if (!!request.container != !!request.container_size || request.container_size > DARWIN_PATH_MAX)
+        return -LINUX_EINVAL;
+    if (request.container) return -LINUX_EOPNOTSUPP;
+    char name[128];
+    int result = guest_copy_string(memory, request.name, name, sizeof(name));
+    if (result) return result;
+    if (!install) return darwin->sandbox_builtin(name, NULL, NULL);
+    size = KERNEL_DARWIN_SANDBOX_BYTES;
+    uint8_t *bytes = malloc(size);
+    if (!bytes) return -LINUX_ENOMEM;
+    result = darwin->sandbox_builtin(name, bytes, &size);
+    if (!result) result = kernel_ptable_install_darwin_sandbox(table, task->process->pid, bytes, size);
+    free(bytes);
+    return result == -LINUX_ENOENT ? -LINUX_EINVAL : result;
+}
+
 static int darwin_sysv_ipc(KernelTask *task, enum KernelDarwinSandboxSysVOp kind) {
     KernelProcess *process = task->process;
     int denied = kernel_ptable_darwin_sandbox_sysv(kernel_cred_table(process), process->pid, kind);
@@ -5201,7 +5225,8 @@ static int darwin_sandbox_check(KernelTask *task, const GuestHost *host, uint64_
     return guest_copy_out(memory, request.decision, &decision, sizeof(decision));
 }
 
-static int darwin_mac_syscall(KernelTask *task, const GuestHost *host, const uint64_t args[8]) {
+static int darwin_mac_syscall(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
+                              const uint64_t args[8]) {
     enum { RESPONSIBILITY_GET = 180 };
     const GuestMemory *memory = task->process->memory;
     char policy[128];
@@ -5210,6 +5235,8 @@ static int darwin_mac_syscall(KernelTask *task, const GuestHost *host, const uin
     if (!strcmp(policy, "Sandbox")) {
         switch (args[1]) {
         case DARWIN_SANDBOX_APPLY_PROFILE: return darwin_sandbox_apply(task, args[2]);
+        case DARWIN_SANDBOX_APPLY_BUILTIN: case DARWIN_SANDBOX_QUERY_BUILTIN:
+            return darwin_sandbox_builtin(task, darwin, args[2], args[1] == DARWIN_SANDBOX_APPLY_BUILTIN);
         case DARWIN_SANDBOX_CHECK: return darwin_sandbox_check(task, host, args[2]);
         case DARWIN_SANDBOX_REFERENCE_RETAIN: return darwin_sandbox_reference_retain(task, args[2]);
         case DARWIN_SANDBOX_REFERENCE_RELEASE: return darwin_sandbox_reference_release(task, args[2]);
@@ -5981,7 +6008,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         break;
     }
     case 372: result.value = kernel_gettid(task); break;
-    case 381: result.value = darwin_mac_syscall(task, host, args); break;
+    case 381: result.value = darwin_mac_syscall(task, host, darwin, args); break;
     case 360: case 366: case 367: case 368: case 374: case 375: case 478:
         result.value = kernel_darwin_workqueue(task, host, darwin, number, args, continuation);
         break;
