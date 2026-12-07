@@ -44,6 +44,16 @@ static void check_admission(void) {
     bytes[16] = 2; // the default record never substitutes for an operation root
     bytes[16 + 2 * DARWIN_SANDBOX_DYNAMIC_CODE_GENERATION] = 2; // guest MAP_JIT is unavailable
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    bytes[16 + 2 * 11] = 2; // file* has independent entries for its concrete operations
+    bytes[16 + 2 * DARWIN_SANDBOX_FILE_CHROOT] = 2;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, DARWIN_SANDBOX_FILE_CHROOT, "/test"), 1);
+    bytes[16 + 2 * 27] = 2; // A real operation without an enforcement route still prevents admission.
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    bytes[16 + 2 * 27] = 1;
+    bytes[16 + 2 * DARWIN_SANDBOX_FILE_CHROOT] = 0;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    bytes[16 + 2 * DARWIN_SANDBOX_FILE_CHROOT] = 1;
     bytes[16 + 2] = 2; // unsupported appleevent-send must still be rejected
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
     bytes[16 + 2] = 1;

@@ -4987,6 +4987,10 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         break;
     }
     case 12: call.number = 49; break;          // chdir
+    case 61:                                  // chroot
+        result.value = kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid)
+            ? -LINUX_EPERM : kernel_files_chroot(host->kernel_files, memory, args[0]);
+        break;
     case 15: // chmod
         call.args[2] = args[1];
         call.args[1] = args[0];
