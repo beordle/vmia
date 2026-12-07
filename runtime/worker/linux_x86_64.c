@@ -620,6 +620,8 @@ static int64_t start_thread(WorkerThread *child) {
 // The process ends: what it holds of the instance's tmpfs goes first (a host exit closes no guest
 // file).
 static _Noreturn void exit_process(int status) {
+    // The instance ends with its first process (host/linux/broker.h): what it shared is complete now.
+    if (worker.process.pid == 1) linux_shadow_share_keep();
     kernel_builtin_exit(&worker.vfs);
     kernel_tmpfs_rights_exit(worker.process.instance);
     _exit(status);
@@ -1618,6 +1620,7 @@ int main(int argc, char **argv) {
         .code_share = &worker.instance.shared->code_share,
         .code_share_area = &worker.instance.shared->code_share_area,
         .processes = &worker.instance.processes,
+        .instance = &worker.instance.instance,
     };
     configure_engine(&config, restore);
     GuestVdsoCounter counter = x86_shadow_vdso_counter(&config.insn_policy, NULL, host_keeps_time_on_tsc());
@@ -1628,7 +1631,7 @@ int main(int argc, char **argv) {
     if (!restore) install_standard_streams();
     // The banks the instance's processes share translations in, before anything forks (not for a
     // restored process, whose memory may need their addresses).
-    if (!restore) linux_shadow_share_reserve();
+    if (!restore) linux_shadow_share_reserve(argv[1], &worker.instance.shared->code_share_area);
     const LinuxZygoteStart *started = linux_zygote_start(processes(), zygote_fork);
     if (started) restore = 0;
     if (restore) {

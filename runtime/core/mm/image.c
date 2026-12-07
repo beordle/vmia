@@ -147,7 +147,7 @@ static int lookup(Instance *instance, const KernelImageKey *key, KernelObjectId 
 // (*object; none when the object table is full: the image is published all the same). Images no
 // process maps make room. 0, or -LINUX_EEXIST when another process published it first, or
 // -LINUX_ENOSPC when every slot's image is mapped.
-static int publish(Instance *instance, const KernelImageKey *key, int64_t hold, KernelObjectId *object) {
+static int publish(Instance *instance, const KernelImageKey *key, int persistent, int64_t hold, KernelObjectId *object) {
     KernelImageTable *table = instance->images;
     int64_t released[KERNEL_IMAGES];
     size_t released_count = 0;
@@ -168,7 +168,7 @@ static int publish(Instance *instance, const KernelImageKey *key, int64_t hold, 
     if (!error && !slot) error = -LINUX_ENOSPC;
     if (!error) {
         *slot = (KernelImageSlot){.used = 1, .generation = slot->generation + 1, .handle = hold,
-                                  .last_use = ++table->clock, .key = *key};
+                                  .last_use = ++table->clock, .persistent = (uint32_t)persistent, .key = *key};
         KernelObjectKey object_name = object_key(table, slot);
         if (kernel_object_get(instance->objects, &object_name, object)) *object = (KernelObjectId){0};
     }
@@ -219,8 +219,24 @@ int kernel_image_acquire(GuestMemory *memory, Instance *instance, const KernelIm
         !kernel_file_settled(&status, file->bytes->read_ns, granularity(file->file)) ||
         instance->hold_handle(instance, *handle, &hold))
         return 0;
-    if (publish(instance, &key, hold, object)) instance->release_handle(instance, hold);
+    const GuestFdResource *resource = guest_file_resource(file->file);
+    int persistent = resource && guest_resource_host_file(resource);
+    if (publish(instance, &key, persistent, hold, object)) instance->release_handle(instance, hold);
     return 0;
+}
+
+int kernel_image_identity(Instance *instance, uint64_t slot, uint64_t generation, KernelImageKey *key,
+                          int *persistent) {
+    if (!instance || !instance->images || slot >= KERNEL_IMAGES) return -LINUX_ENOENT;
+    lock(instance);
+    const KernelImageSlot *found = &instance->images->slots[slot];
+    int error = found->used && found->generation == generation ? 0 : -LINUX_ENOENT;
+    if (!error) {
+        *key = found->key;
+        *persistent = (int)found->persistent;
+    }
+    unlock(instance);
+    return error;
 }
 
 int kernel_image_fill(const MmSpace *space, Instance *instance, const KernelImageFile *file, const ElfImage *plan,
