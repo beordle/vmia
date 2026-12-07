@@ -1975,7 +1975,10 @@ static int64_t map_file(KernelTask *task, const GuestFdResource *file, const uin
 static WorkerProcess *make_process(void) {
     WorkerProcess *self = calloc(1, sizeof(*self));
     if (!self) return NULL;
-    self->process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &self->image.memory};
+    // Its own GuestHost: what core asks of this process for another (a tracee's registers, a
+    // debugger's forced read of its memory: core/task/ptrace.c, core/task/remote.c) is its own.
+    self->process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &self->image.memory,
+                                    .guest_host = &self->host};
     kernel_locks_init(&self->process.locks, KERNEL_LOCKS_FINE);
     self->host = (GuestHost){.usage = windows_usage, .files = &self->files, .kernel_files = &self->kernel_files,
                              .operation = operation, .clone_fs_vfork = 1, .events = &windows_fd_events,

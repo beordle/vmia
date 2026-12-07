@@ -146,6 +146,8 @@ int (*ptrace_fpregs_set)(GuestContext *regs, const void *in);
 
 x86-64 的 FS、GS 基址在引擎的线程状态里，不在 `GuestContext` 里：worker 操作 `GUEST_THREAD_BASES`（`core/guest.h`，读或写调用线程的两个基址；Linux、Windows x64、Rosetta worker 接了，引擎侧是 `x86_shadow_thread_bases`）。AArch64 的 `tpidr_el0` 在 `GuestContext` 里，worker 返回 `ENOSYS` 即可。`orig_rax` 是停止所在的系统调用号（信号投递停止在系统调用返回时是它，其他时候 -1），由 `deliver` 传给 `kernel_ptrace_signal`；tracer 改它暂时不影响重启（第 3 步的系统调用停止才用到）。
 
+`GUEST_THREAD_BASES` 和强制读写内存时的 `GUEST_MPROTECT`（`core/task/remote.c`）都经过 tracee 进程自己的 `KernelProcess.guest_host`。窗口模式下进程内 fork 出来的 guest 进程（22 号文档第 15 节）由 worker 的 `make_process` 建，它也必须填上自己的 `guest_host`：Windows x64 worker 原来只在启动、恢复和宿主 fork 的路径上填，进程内的子进程是 NULL，于是 `GETREGS` 读出的 FS 基址是 0、`SETREGS` 返回 `EIO`（wine 下 `--debug window=linear` 的 `getregs`、`breakpoint`、`setregs-resume`）。
+
 ### 3.6 引擎
 
 - **改代码**：`POKETEXT` 经 `exec_copy_out` 写入，引擎已有的写监视和 `invalidate` 会丢掉旧翻译，下次执行看到 `int3`（代码页的写法见 3.3）。不需要新接口；

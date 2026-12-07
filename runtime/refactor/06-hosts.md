@@ -169,13 +169,13 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 
 从一个 RunSpec 在 app 自己的进程里拼出实例，没有 launcher、没有 supervisor、不建进程、不读环境：
 
-- 内存：每个 guest 进程一个窗口，默认是分块窗口（`chunked:8:30`，`darwin_space_init_chunked`）；`RunSpec` 的 `--debug window` 可以换成别的（和其他宿主同一个解析，`core/instance/window_setting.h`），`--debug window-fork=host` 拒绝；fork 和 vfork 子进程的 execve 总是进程内的（`aarch64_guest_start_inprocess`）。
+- 内存：只有分块窗口（`darwin_space_init_chunked`），每个 guest 进程一个窗口；fork 和 vfork 子进程的 execve 总是进程内的（`aarch64_guest_start_inprocess`）。
 - 实例的服务：`instance_service_init` 加 `instance_service_start(getpid())`，一个阻塞了全部宿主信号的线程；worker 用通道的另一端，和 macOS worker 用 fd 3 一样。
 - 标准流：`--tty` 且运行时 `posix_openpt` 成功时是终端（replica 的三个描述符给 guest，master 给外壳），否则三条管道。`darwin_guest_set_settings` 把它们和 egress、DNS 规则交给内核层。
 - 结束：`darwin_host_end` 的钩子记下状态；读输出的线程把剩下的输出读完后调 `exited`。
 - 两个 AArch64 worker 共用的部分（引擎在内核层眼中的样子、进程内操作、第一个程序）移到了 `host/darwin/aarch64_guest.{h,c}`；macOS worker 只剩它自己的：supervisor 给的描述符、从环境读的设置、窗口和宿主 fork 的选择、快照。
 - 给外壳的 C 接口（`worker/ios_aarch64.h`；`runtime/` 里没有 Objective-C 或 Swift）：`vmia_ios_start`（RunSpec 加回调，第一个程序装好后返回）、`vmia_ios_write`、`vmia_ios_close_input`、`vmia_ios_set_terminal_size`（`TIOCSWINSZ` 加 `SIGWINCH`，经 `darwin_guest_terminal_signal`）、`vmia_ios_signal`、`vmia_ios_stop`（SIGKILL）、`vmia_ios_wait`；输出和结束经 `VmiaIosCallbacks`。
-- 从 RunSpec 取：`--root`（只读与否）、`/root` 和另一个 `-v`、程序和参数、`-e`（没有调用者的环境可传；有终端时给 `TERM`）、`--user`、`--egress`、`--dns`、`--tty`、`state_dir`（容器里的短路径）。拒绝其余（`-w`、`--cpu`、`--upper`、快照、`-p`、显示、音频、串口、`--trace`、`--debug window` 以外的调试开关、`--name`），各有一句原因。
+- 从 RunSpec 取：`--root`（只读与否）、`/root` 和另一个 `-v`、程序和参数、`-e`（没有调用者的环境可传；有终端时给 `TERM`）、`--user`、`--egress`、`--dns`、`--tty`、`state_dir`（容器里的短路径）。拒绝其余（`-w`、`--cpu`、`--upper`、快照、`-p`、显示、音频、串口、`--trace`、`--debug`、`--name`），各有一句原因。
 - 代码生成：能力按探测。设备上没有 `MAP_JIT`，引擎走线程化层（32 号文档 M1）；它还没有安全点和快照（M2），速度是 M1 的通用 gadget（M3 之前）。模拟器里 `MAP_JIT` 可能可用，那时走今天的 JIT。
 
 ### 6.4.4 验证了什么、没验证什么
@@ -183,7 +183,7 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 - **编译**：检查 G 把 `ios-aarch64-worker` 的每个文件用 `zig cc -target aarch64-ios -std=c11 -O2 -Wall -Wextra -Werror` 编译。zig 不带 iOS SDK（`-target aarch64-ios` 连 `stdio.h` 都找不到）：G 用 zig 自带的 Darwin（macOS）头文件（`lib/libc/include/any-darwin-any`）加 `tools/macos-sdk-stubs`，目标仍是 iOS，所以头文件里的 iOS 可用性标注生效（`pthread_jit_write_protect_np` 就是这样发现的，也是唯一一处），目标文件的 `LC_BUILD_VERSION` 是 iOS（platform 2，最低 18.0）。没有用"`-target aarch64-macos` 加一个宏"的退路。全部目标文件归档成 `libvmia-ios.a`。设了 `IOS_SDK` 时改用真的 SDK（这里没有，**没有跑过**）。
 - **链接**：zig 没有 iOS 的 libSystem，不能链接 iOS 可执行文件。G 把同一组文件加一个调用接口每个函数的 `main` 链接成 aarch64-macos 的可执行文件，证明库里不缺运行时自己的符号（不证明 iOS 的 libSystem 有库要的每个符号）。
 - **没有运行**：iOS 设备、模拟器、Mac 上都没有跑过任何一行。
-- **Linux 上的进程内配置**：Linux worker 的窗口模式（`--debug window=chunked`：分块窗口、进程内 fork 和 execve、进程内 broker 线程）就是 iOS 要的配置；`tests/linux/run.sh` 已有的窗口测试（`shadow-inprocess-window*`、`fork_file`、busybox sh 的管道和子 shell）在检查 L 里通过。为看共享的 core 还有哪些地方依赖"另一个宿主进程"，把整个 `tests/linux/run.sh` 在分块窗口（当时的 `ELFRUN_WINDOW=1`）下跑了一部分（机器过载，跑到 118 个通过后停下，**不完整**），不通过的（不带窗口时检查 L 全部通过）：
+- **Linux 上的进程内配置**：Linux worker 的窗口模式（`ELFRUN_WINDOW=1`：分块窗口、进程内 fork 和 execve、进程内 broker 线程）就是 iOS 要的配置；`tests/linux/run.sh` 已有的窗口测试（`shadow-inprocess-window*`、`fork_file`、busybox sh 的管道和子 shell）在检查 L 里通过。为看共享的 core 还有哪些地方依赖"另一个宿主进程"，把整个 `tests/linux/run.sh` 在 `ELFRUN_WINDOW=1` 下跑了一部分（机器过载，跑到 118 个通过后停下，**不完整**），不通过的（不带窗口时检查 L 全部通过）：
   - `shadow-smoke`、`_pie`、`_dynamic`：`fcntl-getlk`、`fcntl-setlkw`（另一个 guest 进程的记录锁看不见、`F_SETLKW` 不等：锁的持有者按宿主进程记），`sigchld-wnohang`（子进程丢了，可能是负载下的时序）；
   - `shadow-pidfd`：线程的 pidfd（`thread-poll-ended`、`clone-thread-running`、`clone-thread-ended`）；
   - `shadow-scope-inet-rights`、`shadow-scope-status-rights`、`net`、`net-tcp-scm`、`net-http-tcp-scm`：经 `SCM_RIGHTS` 传的 TCP socket 和 signalfd（`tcp-connected-scm`、`signalfd-scm`）；
