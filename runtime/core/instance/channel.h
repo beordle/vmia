@@ -99,7 +99,7 @@ typedef struct {
     _Atomic uint32_t event; // receivers sleep on it
     uint32_t references;  // holds that are not processes (a FUSE mount)
     int32_t shut_error;   // what receive answers once shut or aborted and empty; 0 while open
-    uint32_t reserved;
+    uint32_t receive_in;  // carrier channel while a message holds this channel's receive right
     KernelChannelHolder holders[KERNEL_CHANNEL_HOLDERS];
 } KernelChannel;
 
@@ -142,7 +142,18 @@ typedef struct {
     size_t length;
 } KernelChannelPart;
 
-enum { KERNEL_CHANNEL_AREA_MAGIC = 0x4e48434b, KERNEL_CHANNEL_AREA_VERSION = 2 }; // "KCHN"
+typedef struct {
+    const KernelChannelPart *parts;
+    size_t count;
+} KernelChannelMessage;
+
+typedef struct {
+    uint32_t channel;
+    const KernelChannelMessage *prefix; // messages already read into the sender's private queue
+    size_t count;
+} KernelChannelMove;
+
+enum { KERNEL_CHANNEL_AREA_MAGIC = 0x4e48434b, KERNEL_CHANNEL_AREA_VERSION = 3 }; // "KCHN"
 
 // Formats zeroed memory as an empty area: writes the header only (core/instance/instance.h, "Zeroed is
 // empty").
@@ -195,6 +206,15 @@ int kernel_channel_send(KernelChannels *channels, uint32_t channel, uint64_t id,
                         const KernelChannelPart *parts, size_t count);
 // The same one-way send without waiting for a slot. Returns -EAGAIN if all slots are in use.
 int kernel_channel_try_send(KernelChannels *channels, uint32_t channel, const KernelChannelPart *parts, size_t count);
+// Atomically queue a message and transfer the named receive holds from this
+// process to that message. Each private prefix precedes the channel's existing
+// shared queue. On error the receive holds and both queues are unchanged.
+int kernel_channel_send_moves(KernelChannels *channels, uint32_t carrier, KernelChannelMessage message,
+                              const KernelChannelMove *moves, size_t count);
+// Claim all the message's receive holds, or none. Only the process receiving on
+// the carrier may claim or discard a hold. Discarding destroys its receive end.
+int kernel_channel_claim_moves(KernelChannels *channels, uint32_t carrier, const uint32_t *handles, size_t count);
+void kernel_channel_discard_move(KernelChannels *channels, uint32_t carrier, uint32_t handle);
 // A message whose receiver replies, with nobody waiting for the reply: it frees the slot (FUSE's
 // RELEASE, which Linux sends in the background). 0, -ENOTCONN, -EMSGSIZE. Never sleeps on the
 // receiver, only for a free slot.

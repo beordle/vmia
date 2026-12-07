@@ -949,7 +949,8 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
             dprintf(engine.diagnostic_fd, "elfrun Mach lookup ports=%u,%u,%u worker=%d\n",
                     reply.ports[0].name, reply.ports[1].name, reply.ports[2].name, getpid());
     }
-    if (engine.trace && number == -47 && result.value && (arch->saved_x[2] & UINT64_C(0x80000000)) &&
+    if (engine.trace && number == -47 && (result.value || (arch->saved_x[1] & 3u) == 1u) &&
+        (arch->saved_x[2] & UINT64_C(0x80000000)) &&
         !(arch->saved_x[1] & UINT64_C(0x100000000))) {
         struct {
             DarwinMachHeader header;
@@ -957,9 +958,10 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
             DarwinMachPortDescriptor first;
         } message;
         if ((arch->saved_x[2] >> 32) >= sizeof(message) &&
-            !guest_copy_in(engine.memory, arch->saved_x[0], &message, sizeof(message)) && message.count)
-            dprintf(engine.diagnostic_fd, "elfrun Mach send descriptors=%u first_type=%u disposition=%u worker=%d\n",
-                    message.count, message.first.type, message.first.disposition, getpid());
+            !guest_copy_in(engine.memory, arch->saved_x[0], &message, sizeof(message)) && message.count &&
+            (result.value || (!message.first.type && message.first.disposition == 16)))
+            dprintf(engine.diagnostic_fd, "elfrun Mach send descriptors=%u first_type=%u disposition=%u result=%lld worker=%d\n",
+                    message.count, message.first.type, message.first.disposition, (long long)result.value, getpid());
     }
     if (engine.trace && number == -24 && result.value) {
         uint32_t options[2];
