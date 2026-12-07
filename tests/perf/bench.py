@@ -419,7 +419,8 @@ def measure_memory(case, runner, ctx, argv, env, profile):
         raise CaseFailed(f'exit status {statuses}')
     return {'value': sums['Pss'] / case.processes,
             'extra': {'rss_kib': sums['Rss'], 'pss_kib': sums['Pss'], 'private_kib': sums['Private'],
-                      'commit_kib': sums['Commit'], 'host_processes': sums['processes']},
+                      'commit_kib': sums['Commit'], 'host_processes': sums['processes'],
+                      'address_spaces': sums['address_spaces']},
             'stderr': ''}
 
 

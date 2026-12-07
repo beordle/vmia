@@ -38,7 +38,8 @@
 execve 时引擎一次丢掉旧程序的全部翻译（`x86_shadow_reset_all`），不逐块淘汰，也不写旧程序留下的页：在宿主 fork 出来的子进程里，写一页就要复制一页。Windows 在装入新程序之前调用它，Linux 在 `linux_memory_reset` 之前经 `LinuxEngine.exec` 调用，所以随后的内存复位在引擎里什么也找不到（以前 Linux 不复位，由内存复位逐块淘汰：写块头、撤销链接、清表项，posix_spawn 的约 20% 花在这上面，见 perf-process.md）。
 
 - **查找表的空项是 0。** 表项存块头相对表地址的距离；表地址处是一个空块头（键 `X86_TABLE_EMPTY_KEY`），表项从它之后 `X86_TABLE_ENTRIES` 字节开始（`arch/x86_64/shadow_abi.h`）。于是空表就是全零的页，翻译代码的探测多一条 `lea`（不碰 RFLAGS）。
-- **引擎的表在宿主给的内存里**（`X86ShadowHost.allocate_tables`）：查找表和块的哈希桶，各 512 KiB。`clear_tables` 不写就把它们清零：Linux 用 `MADV_DONTNEED`（私有匿名页），Windows 先 decommit 再 commit。启动时也不再写满整张表。
+- **引擎的表在宿主给的内存里**（`X86ShadowHost.allocate_tables`）：查找表（1 MiB）和块的哈希桶（最多 2 MiB）。`clear_tables` 不写就把它们清零：Linux 用 `MADV_DONTNEED`（私有匿名页），Windows 先 decommit 再 commit。启动时也不再写满整张表。
+- **块的哈希桶按块数增长**（`grow_buckets_locked`）。查找表（2^16 个下标 × 2 路 × 8 字节，1 MiB）的大小编进了翻译代码，固定不变；块的哈希桶只在表没命中时查，不在热路径上。宿主照旧给出最多 2^18 个桶（2 MiB）的零内存，引擎先用 2^12 个，块数超过桶数时翻倍，只有用到的桶所在的页被写过。以前桶数固定为 2^18：斐波那契哈希把几千个块均匀撒到每一页，python 这样的程序也让 2 MiB 全部驻留。翻倍在锁内原地进行：取乘积高位作下标，多一位就把桶 i 拆成 2i 和 2i + 1，从最后一个桶往前拆，落点要么是新桶，要么是已经拆过的桶。不需要新数组，也就没有要等纪元回收的旧数组。无锁查找（`find_block_unlocked`）同时进行：链表按插入从新到旧排，拆开的两半保持这个顺序，所以任何时刻的任何链接（包括读者手里的旧链接）都指向更早插入的块或空，链总会走完；读者最多找不到块，转去加锁的路径，与块刚发布时一样。测试：`tests/linux/jit.c` 的 `grow`（20 万个块，三个线程在翻倍期间经同一调用点随机调用）。实测（本容器，冷缓存，4 个 python3 实例）：每进程 PSS 少 1.9 MB（18.2 → 16.3 MB）；冷启动交替各跑 20–40 次，python（import 十个模块，约 2.7 万个块，翻倍 3 次）三轮中位数之比 0.94、0.99、1.01，最小值相同；node 0.98–1.01；`jit grow`（20 万个块，翻倍 6 次）0.99。
 - **银行整块归还**（`release_code`：Linux `munmap` 两个视图并关掉 memfd，Windows `UnmapViewOfFile`），新程序在自己的代码附近重新开银行。两个宿主的银行表都复用释放了的槽，所以 execve 再多也用不完。
 - 块和链接的记录仍逐条 `free`：它们是堆上的小块，程序越大越多，fork+exec 的测试程序只有几百个。
 
