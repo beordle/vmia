@@ -10,6 +10,10 @@
 #include <unistd.h>
 #include <sys/xattr.h>
 
+enum {
+    INBOUND_LISTENER = 20, INBOUND_UNCONNECTED, INBOUND_CONNECTED, INBOUND_LOCAL_PAIR,
+};
+
 static int verify_sysv_denied(void) {
     return msgget(IPC_PRIVATE, 0600) != -1 || errno != EPERM ||
            semget(IPC_PRIVATE, 1, 0600) != -1 || errno != EPERM ||
@@ -46,7 +50,7 @@ static int create_script(const char *path, const char *source) {
     return close(file) || written != (ssize_t)size;
 }
 
-static int install_policy(const char *directory) {
+static int apply_policy(const char *source) {
     struct SandboxProfile;
     void *library = dlopen("/usr/lib/libsandbox.1.dylib", RTLD_LAZY);
     if (!library) return 1;
@@ -54,6 +58,15 @@ static int install_policy(const char *directory) {
     int (*apply)(struct SandboxProfile *) = dlsym(library, "sandbox_apply");
     void (*release)(struct SandboxProfile *) = dlsym(library, "sandbox_free_profile");
     if (!compile || !apply || !release) return 1;
+    char *error = NULL;
+    struct SandboxProfile *profile = compile(source, NULL, &error);
+    if (!profile) return 1;
+    int result = apply(profile);
+    release(profile);
+    return result;
+}
+
+static int install_policy(const char *directory) {
     char source[4096];
     int length = snprintf(source, sizeof(source),
         "(version 1) (allow default) (allow file-write-setugid) "
@@ -90,12 +103,7 @@ static int install_policy(const char *directory) {
         directory, directory, directory, directory, directory, directory, directory, directory, directory, directory,
         directory, directory, directory, directory, directory);
     if (length < 0 || (size_t)length >= sizeof(source)) return 1;
-    char *error = NULL;
-    struct SandboxProfile *profile = compile(source, NULL, &error);
-    if (!profile) return 1;
-    int result = apply(profile);
-    release(profile);
-    return result;
+    return apply_policy(source);
 }
 
 enum { EXEC_DENIED = 43, SANDBOX_FILTER_PATH = 1 };
@@ -346,6 +354,13 @@ static int verify_process_signals(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "inbound-policy")) {
+        if (apply_policy("(version 1) (allow default) "
+                         "(deny network-inbound socket-option* socket-option-get socket-option-set syscall* system-socket)"))
+            return 1;
+        execl("/namespace-linux", "namespace-linux", "inbound-check", (char *)NULL);
+        return 2;
+    }
     if (argc >= 2 && !strcmp(argv[1], "sandbox-expect-drop")) return sandbox_check(getpid(), NULL, 0) != 0;
     if (argc >= 2 && !strcmp(argv[1], "sandbox-expect-keep")) return sandbox_check(getpid(), NULL, 0) != 1;
     char scratch[] = "/tmp/vmia-namespace.XXXXXX";
@@ -451,12 +466,65 @@ int main(int argc, char **argv) {
 
 #else
 
+#include <linux/netlink.h>
 #include <netinet/in.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+
+static int prepare_inbound_sockets(void) {
+    int listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    int unconnected = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    int connected = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    int routing = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    int pair[2];
+    if (listener < 0 || client < 0 || unconnected < 0 || connected < 0 || routing < 0 ||
+        socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) || close(routing)) return 1;
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t length = sizeof(address);
+    if (bind(listener, (const void *)&address, length) || getsockname(listener, (void *)&address, &length) ||
+        listen(listener, 2) || connect(client, (const void *)&address, length) || write(client, "t", 1) != 1)
+        return 1;
+    address.sin_port = 0;
+    if (bind(unconnected, (const void *)&address, length) || getsockname(unconnected, (void *)&address, &length) ||
+        connect(connected, (const void *)&address, length) || send(connected, "u", 1, 0) != 1 ||
+        getsockname(connected, (void *)&address, &length) ||
+        sendto(unconnected, "c", 1, 0, (const void *)&address, length) != 1 || send(pair[0], "l", 1, 0) != 1)
+        return 1;
+    if (dup2(listener, INBOUND_LISTENER) < 0 || dup2(unconnected, INBOUND_UNCONNECTED) < 0 ||
+        dup2(connected, INBOUND_CONNECTED) < 0 || dup2(pair[1], INBOUND_LOCAL_PAIR) < 0)
+        return 1;
+    execl("/namespace-child", "namespace-child", "inbound-policy", (char *)NULL);
+    return 1;
+}
+
+static int verify_inbound_policy(void) {
+    if (listen(INBOUND_LISTENER, 2) != -1 || errno != EPERM ||
+        socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE) != -1 || errno != EPERM)
+        return 1;
+    int option = 1;
+    socklen_t option_size = sizeof(option);
+    if (setsockopt(INBOUND_CONNECTED, SOL_SOCKET, SO_REUSEADDR, &option, sizeof(option)) != -1 || errno != EPERM ||
+        getsockopt(INBOUND_CONNECTED, SOL_SOCKET, SO_REUSEADDR, &option, &option_size) != -1 || errno != EPERM)
+        return 1;
+    char byte;
+    struct iovec iov = {.iov_base = &byte, .iov_len = 1};
+    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
+    if (recv(INBOUND_UNCONNECTED, &byte, 1, MSG_PEEK) != -1 || errno != EPERM ||
+        recvmsg(INBOUND_UNCONNECTED, &msg, MSG_PEEK) != -1 || errno != EPERM ||
+        read(INBOUND_UNCONNECTED, &byte, 1) != 1 || byte != 'u' ||
+        recv(INBOUND_CONNECTED, &byte, 1, 0) != 1 || byte != 'c' ||
+        recv(INBOUND_LOCAL_PAIR, &byte, 1, 0) != 1 || byte != 'l')
+        return 1;
+    int accepted = accept(INBOUND_LISTENER, NULL, NULL);
+    if (accepted < 0 || read(accepted, &byte, 1) != 1 || byte != 't' || close(accepted)) return 1;
+    puts("Inherited sockets preserve Darwin receive rules through Linux exec");
+    return 0;
+}
 
 static int verify_network_policy(void) {
     struct sockaddr_un allowed = {.sun_family = AF_UNIX, .sun_path = "policy-listen"};
@@ -515,7 +583,9 @@ static int verify_mounts(void) {
            umount2("unmount-blocked", MNT_DETACH) != -1 || errno != EPERM || close(fd);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "inbound-start")) return prepare_inbound_sockets();
+    if (argc >= 2 && !strcmp(argv[1], "inbound-check")) return verify_inbound_policy();
     if (verify_network_policy()) {
         perror("Darwin sandbox on Linux sockets");
         return 7;

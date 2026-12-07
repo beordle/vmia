@@ -2283,9 +2283,10 @@ int kernel_ptable_darwin_sandbox_path(KernelProcessTable *table, int32_t pid, en
     return process_sandbox_access(table, pid, operations[op], DARWIN_SANDBOX_PATH, path, mode, NULL, NULL);
 }
 
-int kernel_ptable_darwin_sandbox_socket(KernelProcessTable *table, int32_t pid, int bind, const char *path) {
-    unsigned operation = bind ? DARWIN_SANDBOX_NETWORK_BIND : DARWIN_SANDBOX_NETWORK_OUTBOUND;
-    return process_sandbox_access(table, pid, operation, DARWIN_SANDBOX_PATH, path, 0, NULL, NULL);
+int kernel_ptable_darwin_sandbox_socket(KernelProcessTable *table, int32_t pid, unsigned operation, const char *path) {
+    if (operation == DARWIN_SANDBOX_NETWORK_BIND || operation == DARWIN_SANDBOX_NETWORK_OUTBOUND)
+        return process_sandbox_access(table, pid, operation, DARWIN_SANDBOX_PATH, path, 0, NULL, NULL);
+    return process_sandbox_access(table, pid, operation, DARWIN_SANDBOX_NO_FILTER, "", 0, NULL, NULL);
 }
 
 int kernel_ptable_darwin_sandbox_shm(KernelProcessTable *table, int32_t pid,

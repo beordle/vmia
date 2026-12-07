@@ -45,6 +45,7 @@ typedef struct GuestSockets {
 
 // A NULL path denotes an endpoint with no filesystem name.
 int guest_socket_sandbox_address(int bind, const struct KernelPath *path);
+int guest_socket_sandbox_inbound(void);
 
 // Linux SOL_SOCKET queries for the open socket's domain and protocol.
 int guest_socket_identity_option(const GuestSockets *sockets, const uint64_t args[6], int reading,
