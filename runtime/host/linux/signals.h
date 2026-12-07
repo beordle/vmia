@@ -15,6 +15,7 @@
 
 #include <pthread.h>
 #include <semaphore.h>
+#include <stdatomic.h>
 #include <signal.h>
 #include <sys/types.h>
 
@@ -30,6 +31,9 @@ typedef struct LinuxSignals {
     pthread_mutex_t watch_lock;
     pid_t watch_tid; // the watch thread's host tid, 0 before it starts
     sem_t watch_started;
+    // linux_signals_close: the watch thread is to end, and ended.
+    _Atomic int closing;
+    sem_t watch_ended;
 } LinuxSignals;
 
 // What the worker hands the host's signals: the instance's process table, the host terminal as
@@ -46,6 +50,12 @@ typedef struct {
     LinuxSignals *(*signals)(const KernelProcess *process);
     LinuxSignals *own;
     void (*receive_child_signals)(LinuxSignals *signals); // with the worker's signal locks held
+    // A host process that runs several guest processes (refactor/22-single-process.md, section 15;
+    // core/task/process_set.h), or NULL: the host catches every signal, its terminal's go to each
+    // process of the set, and what comes from outside the instance to `own`'s process, the root.
+    struct KernelProcessSet *set;
+    // HostProc.end_alone, with `set`.
+    int (*end_alone)(KernelProcess *process, int signal);
 } LinuxSignalsHost;
 
 extern const Host linux_host_system;
@@ -65,6 +75,9 @@ void linux_signals_catch(int signal, siginfo_t *info, void *context);
 _Noreturn void linux_signals_die(int signal);
 // In a fork child, for its copy of `signals`: the watch thread did not survive the fork.
 void linux_signals_forked(LinuxSignals *signals);
+// The guest process of `signals` ended while its host process goes on: its watch thread ends, and
+// `signals` holds nothing more.
+void linux_signals_close(LinuxSignals *signals);
 // Binds the instance's child notifications of `process` to the watch thread of the guest process
 // it runs in.
 int linux_signals_watch_children(KernelProcess *process);

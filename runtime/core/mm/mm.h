@@ -193,6 +193,18 @@ typedef struct {
     // mapping: what was written there reaches the file, and with MS_SYNC in `flags` (Linux's
     // MS_* values) the file's storage, before it returns.
     int (*sync)(const MmSpace *space, uint64_t start, uint64_t size, uint64_t flags);
+    // Optional (NULL: a fork into another space, mm_fork_copy, fails with -LINUX_ENOSYS for a shared
+    // mapping). Maps [start, start + size) of `space`, where the region list shows nothing, to the
+    // same memory as [from_start, from_start + size) of `from`, a shared mapping there, with
+    // `access`: what one process writes the other sees. Linux: mremap with an old size of 0; macOS:
+    // mach_vm_remap without copy; Windows: the same section's view in the placeholder.
+    int (*share)(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, const MmSpace *from,
+                 uint64_t from_start);
+    // Optional (NULL: every page counts as touched). For mm_fork_copy, which copies only what anonymous
+    // memory holds: marks in map[i] (1) each page i of [start, start + size), which lies in one piece
+    // on the host, that was never touched (neither present nor swapped out), and reads as zero. 0, or
+    // a negative Linux errno (the caller then copies every page).
+    int (*untouched)(const MmSpace *space, uint64_t start, uint64_t size, unsigned char *map);
     // What `map` of a private file mapping takes: the offset and the address a multiple of this many
     // bytes (a page on a host that maps files page by page; 64 KiB on Windows). 0: none at all.
     uint64_t file_granule;
@@ -275,5 +287,15 @@ int64_t mm_place(const MmSpace *space, uint64_t start, uint64_t size, unsigned p
 // Where the layout puts a position-independent program in `space`, the `start` its loader asks
 // mm_place for (the layout above).
 uint64_t mm_program_hint(const MmSpace *space);
+
+// A fork into another address space, where no host fork copies memory (refactor/22-single-process.md,
+// section 15): `child`, empty, gets a copy of `parent`'s mappings, its stack and its region list.
+// Each private mapping is new anonymous memory with the bytes of the parent's readable pages (zero
+// for madvise(MADV_WIPEONFORK) memory, and for pages the parent cannot read), then the parent's
+// permissions; each shared one is the same memory (MmHost.share); madvise(MADV_DONTFORK) memory is
+// left out. The objects the regions name are held as the parent holds them (core/instance/object.h:
+// the holder is the host process). The caller keeps both spaces from changing meanwhile. 0, or a
+// negative Linux errno with what was copied still in `child` (the caller discards it).
+int mm_fork_copy(const MmSpace *child, const MmSpace *parent);
 
 #endif
