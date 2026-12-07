@@ -93,6 +93,27 @@ static int64_t sleep_guest(KernelTask *task, const GuestHost *host, const uint64
     return result;
 }
 
+// sigsuspend, pause and rt_sigtimedwait: they have done nothing when they wait (sigsuspend's mask
+// is set once, kernel_signal_wait_mask_begin), so they park.
+static int64_t signal_wait(KernelTask *task, int64_t (*wait)(KernelTask *, const uint64_t args[6]),
+                           const uint64_t args[6]) {
+    int was_open = kernel_park_open(task);
+    int64_t result = wait(task, args);
+    kernel_park_close(task, was_open);
+    return result;
+}
+
+static int64_t sigsuspend_guest(KernelTask *task, const uint64_t args[6]) {
+    return kernel_sigsuspend(task, args[0], args[1]);
+}
+static int64_t pause_guest(KernelTask *task, const uint64_t args[6]) {
+    (void)args;
+    return kernel_pause(task);
+}
+static int64_t sigtimedwait_guest(KernelTask *task, const uint64_t args[6]) {
+    return kernel_sigtimedwait(task, args[0], args[1], args[2], args[3]);
+}
+
 // System V IPC (core/ipc/sysvipc.h): shmat maps the segment's file through the worker
 // (GuestHost.map_file), shmdt unmaps through its munmap.
 typedef struct {
@@ -937,11 +958,11 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 130: return (GuestSyscallResult){.value = kernel_tkill(task, args[0], args[1])};
     case 131: return (GuestSyscallResult){.value = kernel_tgkill(task, args[0], args[1], args[2])};
     case 132: return (GuestSyscallResult){.value = kernel_sigaltstack(task, args[0], args[1])};
-    case 133: return (GuestSyscallResult){.value = kernel_sigsuspend(task, args[0], args[1])};
+    case 133: return (GuestSyscallResult){.value = signal_wait(task, sigsuspend_guest, args)};
     case 134: return (GuestSyscallResult){.value = kernel_sigaction(task, args[0], args[1], args[2], args[3])};
     case 135: return (GuestSyscallResult){.value = kernel_sigprocmask(task, args[0], args[1], args[2], args[3])};
     case 136: return (GuestSyscallResult){.value = kernel_sigpending(task, args[0], args[1])};
-    case 137: return (GuestSyscallResult){.value = kernel_sigtimedwait(task, args[0], args[1], args[2], args[3])};
+    case 137: return (GuestSyscallResult){.value = signal_wait(task, sigtimedwait_guest, args)};
     case 138: return (GuestSyscallResult){.value = kernel_rt_sigqueueinfo(task, args[0], args[1], args[2])};
     case 139: return (GuestSyscallResult){.value = kernel_sigreturn(task)};
     case 140: return (GuestSyscallResult){.value = 0}; // setpriority
@@ -1117,7 +1138,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 28: return (GuestSyscallResult){.value = operate(task, host, GUEST_MADVISE, args)};
     case 32: return (GuestSyscallResult){.value = guest_fd_dup(host->files, (int)(uint32_t)args[0], 0, 0)};
     case 33: return (GuestSyscallResult){.value = dup2_guest(host->files, args)};
-    case 34: return (GuestSyscallResult){.value = kernel_pause(task)};
+    case 34: return (GuestSyscallResult){.value = signal_wait(task, pause_guest, args)};
     case 35: return (GuestSyscallResult){.value = sleep_guest(task, host, args, 0)};
     case 36: return (GuestSyscallResult){.value = kernel_sys_getitimer(task, args[0], args[1])};
     case 37: return (GuestSyscallResult){.value = kernel_sys_alarm(task, args[0])};
@@ -1225,9 +1246,9 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 121: return (GuestSyscallResult){.value = job_control(task, JOB_GET_GROUP, args)};
     case 124: return (GuestSyscallResult){.value = job_control(task, JOB_GET_SESSION, args)};
     case 127: return (GuestSyscallResult){.value = kernel_sigpending(task, args[0], args[1])};
-    case 128: return (GuestSyscallResult){.value = kernel_sigtimedwait(task, args[0], args[1], args[2], args[3])};
+    case 128: return (GuestSyscallResult){.value = signal_wait(task, sigtimedwait_guest, args)};
     case 129: return (GuestSyscallResult){.value = kernel_rt_sigqueueinfo(task, args[0], args[1], args[2])};
-    case 130: return (GuestSyscallResult){.value = kernel_sigsuspend(task, args[0], args[1])};
+    case 130: return (GuestSyscallResult){.value = signal_wait(task, sigsuspend_guest, args)};
     case 131: return (GuestSyscallResult){.value = kernel_sigaltstack(task, args[0], args[1])};
     case 132: return (GuestSyscallResult){.value = operate(task, host, GUEST_UTIMENSAT,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], args[1], 0, KERNEL_TIMES_UTIMBUF})}; // utime

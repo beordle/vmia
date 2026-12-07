@@ -84,13 +84,14 @@ int64_t kernel_park_hold(KernelTask *task, size_t waits, size_t natives, KernelP
 }
 
 int64_t kernel_park_hold_word(KernelTask *task, KernelParkWordWait wait_word, void *context, _Atomic uint32_t *word,
-                              uint32_t seen) {
+                              uint32_t seen, int64_t deadline_ns) {
     if (kernel_signal_deliverable(task)) return -LINUX_EINTR;
     KernelPark *park = &task->park;
     park->wait_word = wait_word;
     park->word_context = context;
     park->word = word;
     park->word_seen = seen;
+    park->deadline_ns = deadline_ns;
     return KERNEL_PARK;
 }
 
@@ -147,7 +148,7 @@ void kernel_park_wait(KernelTask *task) {
     // lets go of what the host holds itself (KernelProcessTableHost.wait).
     if (park->wait_word) {
         kernel_block_begin(task);
-        park->wait_word(park->word_context, task, park->word, park->word_seen);
+        park->wait_word(park->word_context, task, park->word, park->word_seen, park->deadline_ns);
         kernel_block_end(task);
         return;
     }

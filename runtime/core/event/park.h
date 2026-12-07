@@ -52,9 +52,11 @@ typedef struct KernelParkWait {
 typedef void (*KernelParkNativeWait)(struct KernelHostWait *waits, size_t count, KernelThreadBlocker *blocker,
                                      int64_t deadline_ns);
 
-// The host's sleep on a word in shared memory until it is not `seen`, or a signal `task` can take
-// (KernelProcessTableHost.wait).
-typedef int (*KernelParkWordWait)(void *context, struct KernelTask *task, _Atomic uint32_t *word, uint32_t seen);
+// The host's sleep on a word until it is not `seen`, a signal `task` can take, or the monotonic time
+// `deadline_ns` (< 0: none): KernelProcessTableHost.wait, HostThread.wait_signal. It lets go of
+// what the host holds during a system call itself.
+typedef int (*KernelParkWordWait)(void *context, struct KernelTask *task, _Atomic uint32_t *word, uint32_t seen,
+                                  int64_t deadline_ns);
 
 typedef struct KernelParkKept {
     void *object;
@@ -107,10 +109,10 @@ struct KernelHostWait *kernel_park_reserve_native(struct KernelTask *task, size_
 // signal now.
 int64_t kernel_park_hold(struct KernelTask *task, size_t waits, size_t natives, KernelParkNativeWait wait_native,
                          int64_t deadline_ns);
-// The call parks until *word is no longer `seen` (wait_word sleeps on it). Returns KERNEL_PARK, or
-// -LINUX_EINTR when the thread can take a signal now.
+// The call parks until *word is no longer `seen` (wait_word sleeps on it), or `deadline_ns`
+// (monotonic; < 0: none). Returns KERNEL_PARK, or -LINUX_EINTR when the thread can take a signal now.
 int64_t kernel_park_hold_word(struct KernelTask *task, KernelParkWordWait wait_word, void *context,
-                              _Atomic uint32_t *word, uint32_t seen);
+                              _Atomic uint32_t *word, uint32_t seen, int64_t deadline_ns);
 // Takes the reserved waits off their queues and lets go of what they keep.
 void kernel_park_drop(KernelParkWait *waits, size_t count);
 

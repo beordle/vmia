@@ -4,8 +4,8 @@
 // an eventfd, a timerfd, readv; poll, select and ppoll (woken, timed out, a timeout that wake-ups
 // do not stretch, the temporary signal mask); epoll_wait and epoll_pwait the same; and the blocking open of a FIFO. Prints the same
 // lines natively and under the worker. Also flock and fcntl F_SETLKW that wait for another holder,
-// woken and cut short by signals, waitpid for a child that takes its time, and nanosleep and
-// clock_nanosleep.
+// woken and cut short by signals, waitpid for a child that takes its time, nanosleep and
+// clock_nanosleep, and sigsuspend, pause and sigtimedwait.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -22,6 +22,7 @@
 #include <sys/wait.h>
 #include <sys/select.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -177,6 +178,89 @@ static void sleeps(void) {
     printf("clock_nanosleep bad clock: %s\n", strerror(clock_nanosleep(99, 0, &request, NULL)));
     request = (struct timespec){0, 1000000000};
     printf("nanosleep bad time: %d %s\n", nanosleep(&request, NULL), strerror(errno));
+}
+
+// Waits for signals: sigsuspend and pause end with EINTR once a handler ran, sigsuspend's mask in
+// force until then and the thread's own after; sigtimedwait takes a blocked signal sent later,
+// times out when it should even while other blocked signals keep coming, and a signal it does not
+// wait for that the thread takes ends it with EINTR.
+static _Atomic int caught_usr1;
+static void count_usr1(int sig) {
+    (void)sig;
+    ++caught_usr1;
+}
+
+static void signal_waits(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = count_usr1;
+    sigaction(SIGUSR1, &sa, NULL);
+    sigset_t usr1, none, after;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    sigemptyset(&none);
+    pthread_sigmask(SIG_BLOCK, &usr1, NULL);
+
+    caught_usr1 = 0;
+    Later l = {.delay = 50, .target = pthread_self(), .signal_first = 1, .signal = SIGUSR1};
+    pthread_t thread = start(&l);
+    int result = sigsuspend(&none);
+    int error = errno;
+    pthread_join(thread, NULL);
+    pthread_sigmask(SIG_BLOCK, NULL, &after);
+    printf("sigsuspend: %d %s, caught %d, blocked after %d\n", result, strerror(error), (int)caught_usr1,
+           sigismember(&after, SIGUSR1));
+
+    catch_alarm(1);
+    Later a = {.delay = 50, .target = pthread_self(), .signal_first = 1};
+    thread = start(&a);
+    result = pause();
+    error = errno;
+    pthread_join(thread, NULL);
+    printf("pause: %d %s\n", result, strerror(error));
+
+    caught_usr1 = 0;
+    thread = start(&l);
+    struct timespec limit = {2, 0};
+    siginfo_t info;
+    result = sigtimedwait(&usr1, &info, &limit);
+    pthread_join(thread, NULL);
+    printf("sigtimedwait taken: %d, code tkill %d, caught %d\n", result, info.si_code == SI_TKILL, (int)caught_usr1);
+
+    struct timespec began;
+    clock_gettime(CLOCK_MONOTONIC, &began);
+    limit = (struct timespec){0, 50000000};
+    result = sigtimedwait(&usr1, &info, &limit);
+    error = errno;
+    printf("sigtimedwait timed out: %d %s, at least 50 ms %d\n", result, strerror(error), elapsed_ms(&began) >= 50);
+
+    sigset_t usr2;
+    sigemptyset(&usr2);
+    sigaddset(&usr2, SIGUSR2);
+    pthread_sigmask(SIG_BLOCK, &usr2, NULL);
+    Kicker k = {.target = pthread_self()};
+    pthread_create(&thread, NULL, kick, &k);
+    clock_gettime(CLOCK_MONOTONIC, &began);
+    limit = (struct timespec){0, 200000000};
+    result = sigtimedwait(&usr1, &info, &limit);
+    error = errno;
+    long took = elapsed_ms(&began);
+    k.stop = 1;
+    pthread_join(thread, NULL);
+    int taken;
+    sigwait(&usr2, &taken);
+    pthread_sigmask(SIG_UNBLOCK, &usr2, NULL);
+    printf("sigtimedwait with other blocked signals: %d %s, 200 to 350 ms %d\n", result, strerror(error),
+           took >= 200 && took < 350);
+
+    // musl's sigtimedwait calls again after EINTR: the call itself.
+    thread = start(&a);
+    limit = (struct timespec){2, 0};
+    result = (int)syscall(SYS_rt_sigtimedwait, &usr1, &info, &limit, (size_t)8);
+    error = errno;
+    pthread_join(thread, NULL);
+    printf("sigtimedwait cut: %d %s\n", result, strerror(error));
+    pthread_sigmask(SIG_UNBLOCK, &usr1, NULL);
 }
 
 static void woken_read(void) {
@@ -634,5 +718,6 @@ int main(void) {
     locks();
     children();
     sleeps();
+    signal_waits();
     return 0;
 }
