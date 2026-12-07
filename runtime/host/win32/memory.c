@@ -1195,6 +1195,11 @@ int windows_allocations_adopt(const WindowsAllocationRecord *list, size_t count,
 static int take_window(void *context, uint64_t start, uint64_t size) {
     LoaderAllocation *allocation = context;
     MmSpace space = {.host = &windows_host, .context = &loader_allocations};
+    // Memory of its own, as VirtualAlloc's is: not in a reservation the loader has already (one of
+    // the image an execve builds beside, whose regions the new one's layout does not see).
+    for (const WindowsAllocation *loader = loader_allocations; loader; loader = loader->next)
+        if (loader->base < granule_up(start + size) && loader->base + loader->size > granule_down(start))
+            return -LINUX_EEXIST;
     int error = give_slots(start, size);
     if (!error) error = reserve(&space, start, start + size);
     if (!error && (allocation->type & MEM_COMMIT)) {

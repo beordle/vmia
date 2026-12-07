@@ -45,6 +45,20 @@ fi
 out=$(CDPATH= cd -- "$out" && pwd)
 prefix=${WINEPREFIX:-$out/wineprefix}
 wine=$(command -v "$wine") || { printf 'wine_smoke: wine not found; set WINE\n' >&2; exit 2; }
+# ELFRUN_WINDOW (and its ELFRUN_WINDOW_* settings), the experimental guest window, reaches the
+# launcher through a wrapper, since every run below starts from an empty environment.
+if [ -n "${ELFRUN_WINDOW:-}" ]; then
+    {
+        printf '#!/bin/sh\nexec env'
+        for variable in ELFRUN_WINDOW ELFRUN_WINDOW_SIZE ELFRUN_WINDOW_ARENA ELFRUN_WINDOW_SHIFT; do
+            eval "value=\${$variable:-}"
+            [ -n "$value" ] && printf " %s='%s'" "$variable" "$value"
+        done
+        printf ' "%s" "$@"\n' "$wine"
+    } >"$out/wine-window"
+    chmod +x "$out/wine-window"
+    wine=$out/wine-window
+fi
 
 sh "$runtime/tools/build_windows.sh" "$out/build" --zig "$zig" --engine-test >"$out/build.log" 2>&1 || {
     tail -n 30 "$out/build.log" >&2
@@ -70,6 +84,12 @@ guest=/t/smoke_pie
 # SMOKE_TEST_HOOKS=1 tells the guest that the worker's test-only ioctls must answer (the
 # engine-test build has them), so that the broker checks run rather than skip.
 sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$expected_list" | sort -u >"$out/expected"
+# A linear guest window holds the guest's addresses below its size (64 GiB): a mapping the program
+# names high in the address space has no room there (refactor/22-single-process.md, section 13).
+if [ "${ELFRUN_WINDOW:-}" = linear ]; then
+    printf '%s\n' mmap-high-hint mmap-high-noreplace | sort -u - "$out/expected" >"$out/expected.window"
+    mv "$out/expected.window" "$out/expected"
+fi
 problems=0
 rm -rf "$out/shared"
 mkdir -p "$out/shared"
@@ -281,6 +301,11 @@ done
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repository/tests/linux/escape.c" -o "$out/escape"
 escape_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
 escape_command="$escape_command '$wine' '$worker' run $programs scratch /t/escape"
+# In a guest window 32-bit code raises SIGILL (arch/x86_64/window.h): its case is left out.
+if [ -n "${ELFRUN_WINDOW:-}" ]; then
+    escape_cases=$(cd "$out" && sh -c "$escape_command list" | tr -d '\r' | grep -vx far_jmp_compat | tr '\n' ' ')
+    escape_command="$escape_command $escape_cases"
+fi
 status=0
 (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$escape_command") >"$out/escape.raw" 2>&1 </dev/null ||
     status=$?
