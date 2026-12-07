@@ -71,6 +71,14 @@ int nt_errno(NtStatus status);
 // Returns its length in units (`out` is terminated), or a negative Linux errno.
 int nt_encode_name(const char *name, size_t length, wchar_t out[NT_NAME_MAX]);
 
+// The host name guest name `name` (`length` bytes) is found under in directory `root`, in `out`
+// as nt_encode_name gives it: its encoded name, unless that differs from the name itself, no
+// entry has it, and an entry has the name as it is: a file the host or another program made (a
+// "Documents" Windows made, which no guest encoding names). A name to be created is encoded. The
+// one place that decides which of the two a name is; nt_decode_name lists both as the guest name.
+// Returns the length in units, or a negative Linux errno.
+int nt_host_name(HANDLE root, const char *name, size_t length, wchar_t out[NT_NAME_MAX]);
+
 // The guest name of host name `name` (`length` UTF-16 units), terminated, at most 255 bytes.
 // Returns its length, or a negative Linux errno for a name the guest cannot see.
 int nt_decode_name(const wchar_t *name, size_t length, char out[256]);

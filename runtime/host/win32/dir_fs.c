@@ -40,7 +40,7 @@ static int walk_path(KernelFsNode dir, const char *path, Walk *walk) {
     *walk = (Walk){.parent = (HANDLE)dir.handle};
     while (*path) {
         size_t count = strcspn(path, "/");
-        int length = nt_encode_name(path, count, walk->leaf);
+        int length = nt_host_name(walk->parent, path, count, walk->leaf);
         if (length < 0) return length;
         walk->length = (size_t)length;
         if (!path[count]) break;
@@ -192,10 +192,10 @@ static int fs_stat(void *opaque, KernelFsNode dir, const char *path, int nofollo
 // NtCreateFile takes it, and kept open when it is a directory the walk goes on in.
 static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
     (void)opaque;
-    wchar_t leaf[NT_NAME_MAX];
-    int length = nt_encode_name(name, strlen(name), leaf);
-    if (length < 0) return length;
     HANDLE parent = (HANDLE)dir.handle, handle;
+    wchar_t leaf[NT_NAME_MAX];
+    int length = nt_host_name(parent, name, strlen(name), leaf);
+    if (length < 0) return length;
     NtStatus status = nt_open(parent, leaf, (size_t)length, FILE_READ_ATTRIBUTES | FILE_READ_EA, 0, NT_FILE_OPEN, 0,
                               &handle);
     if (status < 0 && nt_errno(status) == LINUX_EACCES)
@@ -221,7 +221,7 @@ static int fs_cache_policy(void *opaque) { return ((const WindowsDirFs *)opaque)
 static int fs_revalidate(void *opaque, KernelFsNode dir, const char *name, const KernelStat *cached) {
     (void)opaque;
     wchar_t leaf[NT_NAME_MAX];
-    int length = nt_encode_name(name, strlen(name), leaf);
+    int length = nt_host_name((HANDLE)dir.handle, name, strlen(name), leaf);
     HANDLE handle;
     if (length < 0 ||
         nt_open((HANDLE)dir.handle, leaf, (size_t)length, FILE_READ_ATTRIBUTES, 0, NT_FILE_OPEN, 0, &handle) < 0)
