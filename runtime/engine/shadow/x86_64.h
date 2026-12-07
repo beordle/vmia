@@ -115,7 +115,7 @@ typedef struct {
     GuestMemory *memory;
     // The guest window `memory` is in (arch/window.h; base 0: none, guest addresses are host
     // addresses): the engine translates its code for it (X86TranslateRequest.window), and its
-    // threads run with RSP at the host address of the guest's stack (X86ThreadState.rsp_bias).
+    // threads run with RSP at the host address of the guest's stack (X86ThreadState.window).
     GuestWindow window;
     // The host's own, the first argument of what it does to that memory and its process
     // (protect_page, write_guest, lock_memory, unlock_memory, fault): which of its guest

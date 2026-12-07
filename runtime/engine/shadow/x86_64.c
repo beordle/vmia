@@ -53,7 +53,7 @@ static void set_rel32(X86ShadowSpace *engine, uintptr_t site, int32_t rel32) { s
 // thread's state without GS, which is the window's (arch/x86_64/window.h).
 static void (*syscall_trampoline(const X86ShadowSpace *engine))(void) {
 #ifndef __APPLE__
-    if (engine->host.window.base) return x86_64_shadow_syscall_window_trampoline;
+    if (guest_window_active(&engine->host.window)) return x86_64_shadow_syscall_window_trampoline;
 #else
     (void)engine;
 #endif
@@ -565,7 +565,7 @@ void x86_shadow_thread_init(X86ShadowSpace *engine, X86ThreadState *state, void 
     uint32_t mxcsr = 0x1f80;
     memcpy(x86_xsave_area(state) + 24, &mxcsr, sizeof(mxcsr));
     state->saved_rip = rip;
-    state->rsp_bias = engine->host.window.base;
+    state->window = guest_window_active(&engine->host.window) ? &engine->host.window : NULL;
     x86_set_guest_rsp(state, rsp);
     state->pkru = X86_INIT_PKRU;
 }
@@ -941,7 +941,10 @@ static X86TranslateRequest block_request(X86ShadowSpace *engine, size_t bank_idx
         .isa = &engine->host.policy.isa,
         .immutable = immutable && !engine->host.refresh_code,
         .frames_on_stack = engine->host.frames_on_stack,
-        .window = engine->host.window.base != 0,
+        .window = guest_window_chunked(&engine->host.window) ? X86_WINDOW_CHUNKED
+                  : engine->host.window.base                    ? X86_WINDOW_LINEAR
+                                                                : X86_WINDOW_NONE,
+        .window_shift = engine->host.window.shift,
         // Code that does not change unlinks instead, where the host can (x86_shadow_divert_threads).
         .divert = divert,
         .poll_safe_points = engine->host.poll_safe_points && !divert,
@@ -2161,6 +2164,39 @@ int x86_shadow_divert_threads(X86ShadowSpace *engine) {
     return again;
 }
 
+// A chunked window's page fault (or #GP) at the instruction at state->saved_rip, whose registers the
+// state holds: the address its ModRM memory operand names, as the guest computes it (one based on
+// RSP, or none such: the host's, which the host converted). An address no chunk can have (past the
+// guest's 47 bits, not canonical) is Linux's #GP: SI_KERNEL, at no address.
+static void window_fault_address(X86ShadowSpace *engine, X86ThreadState *state, X86ShadowSignal *signal) {
+    const GuestMemory *memory = engine->host.memory;
+    unsigned char raw[15];
+    size_t length = 0;
+    if (engine->host.lock_memory) engine->host.lock_memory(engine->host.context);
+    length = guest_memory_prefix(memory, (GuestAddress){state->saved_rip}, sizeof raw, GUEST_EXEC);
+    if (length) memcpy(raw, guest_memory_data(memory, state->saved_rip), length);
+    if (engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);
+    X86Decoded d;
+    if (!length || x86_decode(raw, length, &d) || !d.has_modrm || (d.modrm >> 6) == 3) return;
+    int base = d.is_rip_rel ? -1 : !d.has_sib ? (int)((d.modrm & 7u) | (d.ext & 1u) << 3)
+                                 : (d.modrm >> 6) == 0 && (d.sib & 7u) == 5 ? -1 : (int)((d.sib & 7u) | (d.ext & 1u) << 3);
+    if (base == 4) return;
+    uint64_t address = x86_insn_operand_address(&d, raw, state, state->saved_rip + d.len);
+    uint64_t top = address >> (GUEST_WINDOW_ADDRESS_BITS - 1);
+    if (top && top != (UINT64_MAX >> (GUEST_WINDOW_ADDRESS_BITS - 1))) {
+        *signal = (X86ShadowSignal){.signal = LINUX_SIGSEGV, .code = LINUX_SI_KERNEL, .precise = 1, .has_trap = 1,
+                                    .trapno = 13};
+        return;
+    }
+    if (engine->host.lock_memory) engine->host.lock_memory(engine->host.context);
+    int mapped = guest_mapped(engine, address);
+    if (engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);
+    signal->address = address;
+    signal->code = mapped ? LINUX_SEGV_ACCERR : LINUX_SEGV_MAPERR;
+    if (signal->has_trap && signal->trapno == 14) signal->error = (signal->error & ~1u) | (mapped ? 1u : 0u);
+    else signal->has_trap = 0;
+}
+
 uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
     X86ShadowSpace *engine = state->engine;
     x86_shadow_guest_fip(state); // as a signal frame the host may build shows it
@@ -2175,9 +2211,16 @@ uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
         // A fault whose si_addr is its instruction's address (SIGILL, SIGFPE) was reported with
         // the host's: the guest's is the one it sees.
         if (signal.precise && !signal.after && signal.address == pc) signal.address = state->saved_rip;
+        // In a chunked guest window the host's fault is at a host address the guest's operand led to,
+        // where nothing may be the guest's (the slot that faults, the table's guard): the guest's
+        // address is its operand's.
+        if (guest_window_chunked(&engine->host.window) && signal.signal == LINUX_SIGSEGV && signal.precise &&
+            !signal.after)
+            window_fault_address(engine, state, &signal);
         // In a guest window, what the guest has not mapped is the window's reservation, which the host
         // reports as protected: Linux reports it as not mapped.
-        if (engine->host.window.base && signal.signal == LINUX_SIGSEGV && signal.code == LINUX_SEGV_ACCERR) {
+        if (guest_window_active(&engine->host.window) && signal.signal == LINUX_SIGSEGV &&
+            signal.code == LINUX_SEGV_ACCERR) {
             if (engine->host.lock_memory) engine->host.lock_memory(engine->host.context);
             int mapped = guest_mapped(engine, signal.address);
             if (engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);
@@ -2363,8 +2406,11 @@ static int decode_store(X86ShadowSpace *engine, const GuestContext *regs, const 
     size_t used = engine->spaces.banks[bank].used;
     if (offset >= used) return -1;
     size_t available = used - offset;
-    // In a guest window the machine's RSP is the host's, and a gs: operand the guest's address.
-    uint64_t base = engine->host.window.base;
+    // In a linear window the machine's RSP is the host's, and a gs: operand the guest's address. A
+    // chunked window's stores address the host (their operands' registers hold host addresses): the
+    // store's address is the guest's of that.
+    const GuestWindow *window = &engine->host.window;
+    uint64_t base = window->base;
     X86StoreRegs store_regs = {
         .gpr = {regs->rax, regs->rcx, regs->rdx, regs->rbx, regs->rsp - base, regs->rbp, regs->rsi, regs->rdi,
                 regs->r8, regs->r9, regs->r10, regs->r11, regs->r12, regs->r13, regs->r14, regs->r15},
@@ -2372,7 +2418,11 @@ static int decode_store(X86ShadowSpace *engine, const GuestContext *regs, const 
         .xmm = xmm,
         .window = base != 0,
     };
-    return x86_store_decode((const unsigned char *)pc, available < 15 ? available : 15, &store_regs, store);
+    int error = x86_store_decode((const unsigned char *)pc, available < 15 ? available : 15, &store_regs, store);
+    if (error || !guest_window_chunked(window)) return error;
+    if (!guest_window_holds(window, (uintptr_t)store->address)) return -1;
+    store->address = guest_window_guest(window, (uintptr_t)store->address);
+    return 0;
 }
 
 // Whether a write at `address` lands in the guest code of the block the thread runs at host PC `pc`:
@@ -2539,7 +2589,8 @@ static void load_host_registers(X86ThreadState *state, const GuestContext *regs)
     uint16_t cs = state->segment_selectors[1];
     GuestContext guest = *regs;
     guest.cs = cs;
-    guest.rsp = regs->rsp - state->rsp_bias; // the machine's RSP is the host's (X86ThreadState.rsp_bias)
+    // The machine's RSP is the host's (X86ThreadState.window).
+    guest.rsp = state->window ? guest_window_guest(state->window, (uintptr_t)regs->rsp) : regs->rsp;
     // The host's TF is the engine's (x86_shadow_steer): the guest's stays.
     guest.rflags = (guest.rflags & ~(uint64_t)RFLAGS_TF) | (state->guest_tf ? RFLAGS_TF : 0);
     if (cs == X86_USER32_CS) memcpy(&guest.r8, state->compat_high, sizeof(state->compat_high));

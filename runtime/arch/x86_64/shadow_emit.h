@@ -1,6 +1,7 @@
 #ifndef ELF_RUNTIME_ARCH_X86_64_SHADOW_EMIT_H
 #define ELF_RUNTIME_ARCH_X86_64_SHADOW_EMIT_H
 
+#include "../window.h"
 #include "../code_space.h"
 #include "../inline_site.h"
 #include "shadow_abi.h"
@@ -57,6 +58,9 @@ static inline size_t x86_table_slot(uint64_t rip, unsigned way) { return x86_tab
 // The part of a code bank one thread translates into (arch/code_space.h; engine/shadow/x86_64.c,
 // "Translating outside the lock"): code upward, the blocks' cells downward.
 typedef ShadowCodeSpace X86CodeSpace;
+
+// The guest window modes (X86TranslateRequest.window, arch/x86_64/window.h).
+enum { X86_WINDOW_NONE = 0, X86_WINDOW_LINEAR = 1, X86_WINDOW_CHUNKED = 2 };
 
 typedef struct X86ThreadState {
     uint64_t fs_base;
@@ -144,16 +148,20 @@ typedef struct X86ThreadState {
     // and the engine runs the guest's instructions one at a time while it is set, with a SIGTRAP
     // after each (step_pending: one ran since TF was set at its start).
     uint32_t guest_tf, step_pending;
-    // The base of the guest window the thread runs in (arch/window.h), 0 for none: saved_rsp is the
-    // host address of the guest's stack pointer, this much above the guest's, which GuestContext has
+    // The guest window the thread runs in (arch/window.h), NULL for none: saved_rsp is then the host
+    // address of the guest's stack pointer, whose guest address GuestContext has
     // (engine/shadow/x86_64.c, x86_shadow_save_context).
-    uint64_t rsp_bias;
+    const GuestWindow *window;
 } X86ThreadState;
 
-// The guest's stack pointer, a guest address (in a window, saved_rsp is the host's: rsp_bias), which
-// whatever reads or sets the guest's RSP outside translated code goes through.
-static inline uint64_t x86_guest_rsp(const X86ThreadState *state) { return state->saved_rsp - state->rsp_bias; }
-static inline void x86_set_guest_rsp(X86ThreadState *state, uint64_t rsp) { state->saved_rsp = rsp + state->rsp_bias; }
+// The guest's stack pointer, a guest address (in a window, saved_rsp is the host's), which whatever
+// reads or sets the guest's RSP outside translated code goes through.
+static inline uint64_t x86_guest_rsp(const X86ThreadState *state) {
+    return state->window ? guest_window_guest(state->window, (uintptr_t)state->saved_rsp) : state->saved_rsp;
+}
+static inline void x86_set_guest_rsp(X86ThreadState *state, uint64_t rsp) {
+    state->saved_rsp = state->window ? guest_window_host(state->window, rsp) : rsp;
+}
 
 _Static_assert(offsetof(X86ThreadState, fs_base) == X86_FS_BASE, "X86_FS_BASE");
 _Static_assert(offsetof(X86ThreadState, dispatch_sp) == X86_DISPATCH_SP, "X86_DISPATCH_SP");
@@ -224,10 +232,12 @@ typedef struct {
     // before anything runs. Decided as the block is translated: the code of a block without it
     // is the same, byte for byte.
     int ahead_of_time;
-    // Non-zero for code of a guest window (arch/window.h; arch/x86_64/window.h): its memory operands
-    // address the window, and RSP is the host address of the guest's stack pointer. Decided as the
-    // block is translated: the code of a block without it is the same, byte for byte.
+    // Code of a guest window (arch/window.h; arch/x86_64/window.h), X86_WINDOW_LINEAR or
+    // X86_WINDOW_CHUNKED (0: none): its memory operands address the window, and RSP is the host
+    // address of the guest's stack pointer. A chunked window's chunks are 2^window_shift bytes.
+    // Decided as the block is translated: the code of a block without it is the same, byte for byte.
     int window;
+    unsigned window_shift;
     // Non-zero when the host builds exception frames (for faults and single steps) on the
     // thread's own stack, right below the guest's red zone or even in it (Windows): translated
     // code then keeps nothing it still needs below RSP (x86_64_staging_jump). Elsewhere it keeps

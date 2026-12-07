@@ -33,8 +33,28 @@ void x86_window_load_thread_state(X86Emit *e, unsigned reg);
 // reg = the guest's stack pointer + disp, from RSP (reg is not RSP); touches no flags.
 void x86_window_guest_rsp(X86Emit *e, unsigned reg, int32_t disp);
 
-// reg -= the window's base, with `scratch` (neither is RSP) taken for it; touches no flags.
+// reg = the guest's address of host address reg, with `scratch` (neither is RSP) taken for it;
+// touches no flags.
 void x86_window_subtract_base(X86Emit *e, unsigned reg, unsigned scratch);
+
+// reg = the host address of guest address reg, the same way.
+void x86_window_to_host(X86Emit *e, unsigned reg, unsigned scratch);
+
+// A chunked window's tables (arch/window.h), which GS points to: r = the delta of the chunk of the
+// address in r (r is not RSP), from the delta table, or with `reverse` from the reverse table (r a
+// host address). Touches no flags; a guest address no chunk has faults in the table's guard.
+void x86_window_chunk_delta(X86Emit *e, unsigned r, int reverse);
+// The same in its two steps: r = the chunk (its index in the table), then r = the table's entry,
+// the instruction that may fault.
+void x86_window_chunk_index(X86Emit *e, unsigned r);
+void x86_window_chunk_load(X86Emit *e, unsigned r, int reverse);
+// r = the delta of the chunk of `guest`, an address the translation knows.
+void x86_window_chunk_entry(X86Emit *e, unsigned r, uint64_t guest);
+
+// A chunked window's instruction with a guest memory operand (X86_WINDOW_CHUNKED_OPERAND), from
+// shadow_emit.c: the operand's guest address, then its host address, in borrowed registers, and
+// the instruction with the host address for its operand.
+void x86_emit_chunked_operand(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t guest_next_rip);
 
 // Emits a guest instruction that does not branch, as the mode wants it: what emit_plain emits
 // otherwise, but for its memory operand, its reads and writes of RSP as a value and its string
@@ -44,6 +64,8 @@ typedef enum {
     X86_WINDOW_EMITTED,
     X86_WINDOW_FAR,         // a RIP-relative operand beyond a disp32: the caller addresses it through a
                             // register, with gs: (emit_far_rip_rel)
+    X86_WINDOW_CHUNKED_OPERAND, // a chunked window's memory operand: the caller emits it with
+                            // x86_emit_chunked_operand
     X86_WINDOW_UNSUPPORTED, // the caller raises SIGILL at it
 } X86WindowResult;
 X86WindowResult x86_window_emit(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t guest_next_rip);
