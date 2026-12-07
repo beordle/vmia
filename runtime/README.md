@@ -25,6 +25,12 @@ Pass a mounted macOS root with its matching dyld cache and system files. On the 
 
 Use `ELFRUN_TRACE=1` to trace guest system calls and child program loads. On the installed macOS root, `com.apple.nfsconf` ran the original `/sbin/mount_nfs configupdate` and exited successfully. The original `syslogd` activated `com.apple.system.logger`. The original `dirhelper` daemon registers with guest `launchd` after setting up activity tracking in the VMIA process table.
 
+On macOS build `25A362` the boot smoke test checks that the original Mach-O `launchd` starts as guest PID 1 and launches `com.apple.xpc.smd` from the same root.
+
+```sh
+sh tests/elf-runtime/darwin_abi_smoke.sh /absolute/path/to/elfrun work/darwin-boot boot-darwin /path/to/macos-rootfs
+```
+
 Each boot starts with an empty `/private/var/folders` in the upper layer. On the installed macOS root, the original `dirhelper` creates the boot user's cache tree with its `folders` storage label and `SF_NOUNLINK` flags. The macOS launcher verifies the Apple signatures of `dirhelper` and dyld and supplies their digests to the core. The core matches the actual executable and interpreter loaded from the read-only root and limits label assignment to descendants of `/private/var/folders`. The protection prevents guest deletion, renaming or replacement of the marked directories.
 
 Guest `launchd` loads the original WindowServer service definition. On macOS build `25A362`, the core can install compiled profiles that restrict Mach lookup and registration by name and file changes by path. The core supplies the `mach-lookup` and `mach-register` decisions for guest `launchd` through `sandbox_check`, including a guest PID generation check for audit-token queries. The common VFS enforces `file-write-create` before creating entries, `file-write-flags` on the retained directory, and `file-write-unlink` before removing or replacing entries. Process policies survive `fork` and `exec`, including a transition from a Darwin Mach-O to a Linux ELF.

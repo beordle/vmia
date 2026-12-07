@@ -5,7 +5,7 @@ set -eu
 unset ELFRUN_WRITABLE_ROOT
 
 if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
-    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|iokit|notify|screens|appkit|appkit-auto|overlay|file-flags|sandbox-files|sandbox-mmap|launchd|launchd-external [MACOS_ROOTFS]" >&2
+    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|iokit|notify|screens|appkit|appkit-auto|overlay|file-flags|sandbox-files|sandbox-mmap|launchd|launchd-external|boot-darwin [MACOS_ROOTFS]" >&2
     exit 2
 fi
 elfrun=$1
@@ -19,20 +19,53 @@ if [ "$mode" = launchd-external ]; then
 fi
 if [ "$#" -eq 4 ]; then
     case "$mode" in
-        overlay|launchd|sandbox-mmap)
+        overlay|launchd|sandbox-mmap|boot-darwin)
             if [ ! -d "$macos_root" ]; then
                 echo "macOS rootfs directory not found: $macos_root" >&2
                 exit 2
             fi
             ;;
         *)
-            echo "MACOS_ROOTFS is supported by overlay, launchd and sandbox-mmap" >&2
+            echo "MACOS_ROOTFS is supported by overlay, launchd, sandbox-mmap and boot-darwin" >&2
             exit 2
             ;;
     esac
 fi
 mkdir -p "$2"
 out=$(cd "$2" && pwd -P)
+if [ "$mode" = boot-darwin ]; then
+    log="$out/boot.log"
+    ELFRUN_TRACE=1 "$elfrun" boot-darwin --rootfs "$macos_root" </dev/null >"$log" 2>&1 &
+    launcher=$!
+    stop_boot() {
+        kill -TERM "$launcher" 2>/dev/null || :
+        wait "$launcher" || :
+    }
+    trap stop_boot EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    attempt=0
+    while kill -0 "$launcher" 2>/dev/null && [ "$attempt" -lt 60 ]; do
+        if grep -qxF 'elfrun Darwin init pid=1 path=/sbin/launchd' "$log" &&
+           grep -qF 'Mach-O path=/usr/libexec/smd ' "$log" &&
+           grep -qE '\(system/com\.apple\.xpc\.smd \[[0-9]+\]\).*Successfully spawned smd\[' "$log"; then
+            printf 'Stock guest launchd[1] started com.apple.xpc.smd. See %s\n' "$log"
+            exit 0
+        fi
+        attempt=$((attempt + 1))
+        sleep 1
+    done
+    if kill -0 "$launcher" 2>/dev/null; then
+        printf 'Timed out waiting for com.apple.xpc.smd. See %s\n' "$log" >&2
+    else
+        boot_status=0
+        wait "$launcher" || boot_status=$?
+        trap - EXIT
+        printf 'Darwin boot exited (%s) before starting com.apple.xpc.smd. See %s\n' "$boot_status" "$log" >&2
+    fi
+    exit 1
+fi
+
 here=$(cd "$(dirname "$0")" && pwd -P)
 fixtures="$here/fixtures"
 mkdir -p "$out/root"

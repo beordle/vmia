@@ -137,6 +137,9 @@ int main(int argc, char **argv) {
     if (!error) {
         darwin_guest_show_program(&program);
         error = fixed_native_install(&execution.memory, &program, &sp, &entry);
+        if (!error && execution.trace && boot_darwin && program.darwin_macho)
+            dprintf(execution.diagnostic_fd, "elfrun Darwin init pid=%lld path=%s\n",
+                    (long long)kernel_getpid(&main_thread.task), program.exec.path);
     }
     if (!failure) kernel_program_release(&program);
     pthread_mutex_unlock(&process_lock);
