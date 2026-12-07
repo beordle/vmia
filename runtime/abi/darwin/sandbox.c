@@ -267,6 +267,10 @@ unsigned darwin_sandbox_shm_operation(const char *name) {
 
 unsigned darwin_sandbox_path_operation(const char *name) {
     if (!strcmp(name, "file-map-executable")) return DARWIN_SANDBOX_FILE_MAP_EXECUTABLE;
+    if (!strcmp(name, "file-mknod")) return DARWIN_SANDBOX_FILE_MKNOD;
+    if (!strcmp(name, "file-mount")) return DARWIN_SANDBOX_FILE_MOUNT;
+    if (!strcmp(name, "file-mount-update")) return DARWIN_SANDBOX_FILE_MOUNT_UPDATE;
+    if (!strcmp(name, "file-unmount")) return DARWIN_SANDBOX_FILE_UNMOUNT;
     if (!strcmp(name, "file-ioctl")) return DARWIN_SANDBOX_FILE_IOCTL;
     if (!strcmp(name, "file-read-xattr")) return DARWIN_SANDBOX_FILE_READ_XATTR;
     if (!strcmp(name, "file-write-xattr")) return DARWIN_SANDBOX_FILE_WRITE_XATTR;
@@ -294,6 +298,12 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
     const uint16_t required[OPERATIONS] = {
         [DARWIN_SANDBOX_FILE_IOCTL] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_MAP_EXECUTABLE] = PATH_RULE,
+        // Device nodes and mount updates are unavailable. Path queries for those
+        // operations still evaluate the profile, including rules inherited from file-mount.
+        [DARWIN_SANDBOX_FILE_MKNOD] = PATH_RULE,
+        [DARWIN_SANDBOX_FILE_MOUNT_UPDATE] = PATH_RULE,
+        [DARWIN_SANDBOX_FILE_MOUNT] = PATH_RULE,
+        [DARWIN_SANDBOX_FILE_UNMOUNT] = PATH_RULE,
         // The compiler also applies the family rule to data, metadata and xattr reads.
         // Data and metadata rules still require unconditional allowance.
         [DARWIN_SANDBOX_FILE_READ] = PATH_RULE,

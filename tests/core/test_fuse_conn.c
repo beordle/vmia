@@ -404,10 +404,15 @@ static void check_mount_space(void) {
     for (int i = 0; i < KERNEL_RUNTIME_MOUNTS; ++i) {
         char prefix[64];
         snprintf(prefix, sizeof(prefix), "/mnt/%d", i);
-        CHECK_EQ(kernel_mount_space_remove(instance, prefix, &found), 0);
+        CHECK_EQ(kernel_mount_space_find(instance, prefix, &found), 0);
+        CHECK_EQ(kernel_mount_space_remove(instance, &found), 0);
     }
-    CHECK_EQ(kernel_mount_space_remove(instance, "/mnt/0", &found), -LINUX_EINVAL);
+    CHECK_EQ(kernel_mount_space_remove(instance, &found), -LINUX_EINVAL);
     CHECK_EQ(kernel_mount_space_any(instance, &found), -LINUX_ENOENT);
+    CHECK(kernel_mount_space_add(instance, &found) > 0);
+    CHECK_EQ(kernel_mount_space_remove(instance, &found), -LINUX_EINVAL);
+    CHECK_EQ(kernel_mount_space_find(instance, found.prefix, &found), 0);
+    CHECK_EQ(kernel_mount_space_remove(instance, &found), 0);
 }
 
 int main(void) {
