@@ -1057,10 +1057,13 @@ static int shadow_attach(LinuxGuestThread *thread, LinuxEngineSpace *space, void
 
 // In execve, inside the call: the state is the thread's own until the call returns
 // (x86_shadow_host_syscall), which loads `regs` back into it, and its dispatch stack is the one
-// the call runs on, at the same top.
+// the call runs on, at the same top. A kick not yet answered by a safe point (thread->interrupted,
+// which only the safe point clears) is still the new program's to answer: every host call would
+// fail with EINTR until it is.
 static void shadow_start(LinuxGuestThread *thread, const LinuxProgram *program, GuestContext *regs) {
     ShadowThread *shadow = shadow_of(thread);
     x86_shadow_thread_init(shadow->space->shadow, &shadow->state, shadow->dispatch_top, program->entry, program->sp);
+    if (atomic_load(&thread->interrupted)) x86_shadow_request_safe_point(&shadow->state);
     shadow->state.fs_base = thread->guest_fs;
     shadow->state.task = thread->task;
     if (regs) worker_context(regs, thread, &shadow->state);
@@ -1123,7 +1126,10 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
     return x86_shadow_continue(state);
 }
 
+// The host thread's mark first, then the engine's request: a state set up again meanwhile
+// (shadow_start) either keeps the request or sees the mark.
 static void shadow_kick(LinuxGuestThread *thread) {
+    atomic_store(&thread->interrupted, 1);
     X86ThreadState *state = thread_state(thread);
     if (state) x86_shadow_request_safe_point(state);
     linux_thread_kick(thread);

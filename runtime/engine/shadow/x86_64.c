@@ -610,13 +610,15 @@ X86ShadowSpace *x86_shadow_init(const X86ShadowHost *host) {
 
 void x86_shadow_thread_init(X86ShadowSpace *engine, X86ThreadState *state, void *dispatch_sp, uint64_t rip,
                             uint64_t rsp) {
-    // A state the engine lists (execve) stays listed.
+    // A state the engine lists (execve) stays listed, and a safe point asked of it stays asked.
     X86ThreadState *next = state->next_thread;
     int listed = state->listed;
+    int safe_point = __atomic_load_n(&state->safe_point, __ATOMIC_SEQ_CST);
     X86CodeSpace space = state->space, shared_space = state->shared_space;
     memset(state, 0, sizeof(*state));
     state->next_thread = next;
     state->listed = listed;
+    if (safe_point) x86_shadow_request_safe_point(state);
     state->space = space;
     state->engine = engine;
     state->shared_space = shared_space;
