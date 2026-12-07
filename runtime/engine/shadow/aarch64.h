@@ -234,6 +234,22 @@ static inline void aarch64_shadow_defer_fault(AArch64ThreadState *state, int sig
 }
 // A new program (execve): retire every translation and release the banks after their last user.
 void aarch64_shadow_reset(AArch64ShadowSpace *engine);
+
+// Several guest processes in one host process (refactor/22-single-process.md, section 15), the same
+// three as engine/shadow/x86_64.h's, with the host's lock held:
+// - aarch64_shadow_thread_fork: the first thread of a fork child in another address space takes the
+//   guest state of `parent` at its system call, x0 0 (fork's result in the child), SP `sp` (the
+//   parent's when 0), and runs in `engine`, the child's: its window and x27 are the child's
+//   (aarch64_shadow_thread_attach), and SP the child window's host address. Where it goes on (the
+//   pc after the call) is the host's, as for a clone.
+// - aarch64_shadow_close: the guest process of `engine` ended: everything it translated goes
+//   (aarch64_shadow_reset). No thread runs in it.
+// - aarch64_shadow_rebind: the closed `engine` becomes the engine of host->memory and host->window,
+//   another process's, as aarch64_shadow_init would make one, keeping what it allocated.
+void aarch64_shadow_thread_fork(AArch64ThreadState *child, const AArch64ThreadState *parent,
+                                AArch64ShadowSpace *engine, uint64_t sp);
+void aarch64_shadow_close(AArch64ShadowSpace *engine);
+void aarch64_shadow_rebind(AArch64ShadowSpace *engine, const AArch64ShadowHost *host);
 // In the child of a fork whose banks did not survive it (macOS's MAP_JIT): the engine starts over,
 // in a host write scope when `host_writes`.
 void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes);

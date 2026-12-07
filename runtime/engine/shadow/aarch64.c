@@ -1147,6 +1147,28 @@ void aarch64_shadow_reset(AArch64ShadowSpace *engine) {
     drop_return_stacks(engine);
 }
 
+void aarch64_shadow_thread_fork(AArch64ThreadState *child, const AArch64ThreadState *parent,
+                                AArch64ShadowSpace *engine, uint64_t sp) {
+    if (!sp) sp = aarch64_guest_sp(parent); // through the parent's window
+    memcpy(child->virt_x, parent->virt_x, sizeof(child->virt_x));
+    memcpy(child->saved_x, parent->saved_x, sizeof(child->saved_x));
+    memcpy(child->saved_v, parent->saved_v, sizeof(child->saved_v));
+    child->saved_x[0] = 0;
+    child->saved_nzcv = parent->saved_nzcv;
+    child->saved_fpcr = parent->saved_fpcr;
+    child->saved_fpsr = parent->saved_fpsr;
+    child->tls = parent->tls;
+    aarch64_shadow_thread_attach(engine, child);
+    aarch64_set_guest_sp(child, sp); // in the child's window
+}
+
+void aarch64_shadow_close(AArch64ShadowSpace *engine) { aarch64_shadow_reset(engine); }
+
+void aarch64_shadow_rebind(AArch64ShadowSpace *engine, const AArch64ShadowHost *host) {
+    engine->host = host;
+    engine->watch.memory = host->memory;
+}
+
 void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes) {
     // Shared mappings stay what they were across the fork: their watches are undone. The child's
     // private memory has the guest's own protection.
