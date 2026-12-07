@@ -8,7 +8,9 @@
 // Paths are walked one component at a time with NtCreateFile relative to a directory handle, so
 // neither MAX_PATH nor the host's current directory matters, and every component is opened
 // without following reparse points (FILE_OPEN_REPARSE_POINT): the guest cannot leave the
-// directory through a host link. core/ resolves "." and ".." before a path gets here. Names are
+// directory through a host link. A deep path is opened in one call where it can (KernelFsOps.open_whole:
+// one NtCreateFile, its final path checked to have passed no reparse point). core/ resolves "." and
+// ".." before a path gets here. Names are
 // stored with core/fs/namecodec.h, so case-sensitive Linux names, and names Windows forbids, survive
 // on NTFS.
 //

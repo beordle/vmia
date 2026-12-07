@@ -1,10 +1,66 @@
 # VMIA
 
-VMIA runs Linux ELF programs through user-mode runtime workers. The Apple Silicon macOS worker supports fixed-address AArch64 ELF translation, guest JIT code, and Alpine rootfs workloads. The Windows worker has an x86-64 execution path. The regression suite can also run fixtures directly on Linux for comparison.
+**Run unmodified Linux programs on macOS, Windows and Linux as ordinary processes: no virtual machine, no Docker, no administrator rights.**
 
-Build and test the shared runtime using the [runtime build guide](runtime/README.md) and the [ELF regression suite](tests/elf-runtime/README.md). The [platform baseline](tests/elf-runtime/BASELINE.md) records the latest shared results.
+VMIA is a user-mode Linux runtime. A worker process translates the program's machine code and implements Linux's system calls itself on top of the host, so a Linux ELF, its dynamic linker and its whole root file system run as they are. Because the runtime owns all of the program's Linux state, a running process can be saved to a file and resumed elsewhere, including on another operating system.
 
-The desktop and Linux checkpoint workflows below use the compatibility runtime under `runtime/legacy/`.
+- **One file, nothing to install.** `vmia.exe` on Windows and `vmia` on Linux carry an Alpine root file system inside the executable and start a shell on first launch. On macOS the same thing is a signed `.app` that opens Linux GUI programs in native windows.
+- **Works where virtualization does not.** Nothing needs Hyper-V, WSL 2, a hypervisor entitlement or a driver. The worker is a normal process with the current user's permissions.
+- **Close to native where it matters.** CPU-bound code runs at 1.1–2× native and a system call costs about 2× (table below).
+- **Snapshots that cross hosts.** The Linux and Windows x64 workers write the same snapshot format and resume each other's processes. The packaged Linux build also restores a saved session lazily, page by page, from a local file or from S3.
+- **Linux's own interfaces, inside the guest.** An unmodified FUSE daemon runs as a guest process and serves a mount to the others, with no FUSE on the host (Linux and Windows x64 workers); `epoll`, `AF_UNIX` with descriptor passing, `/proc` and POSIX record locks follow Linux.
+- **Controlled egress.** One setting routes or denies all of an instance's network traffic and DNS.
+
+## Try it
+
+On an x86-64 Linux machine with a C compiler:
+
+```sh
+sh runtime/tools/build_linux.sh /tmp/vmia
+curl -fsSL https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz \
+  | (mkdir /tmp/alpine && tar -xz -C /tmp/alpine)
+ELFRUN_ROOT=/tmp/alpine /tmp/vmia/elfrun-linux /bin/busybox cat /etc/alpine-release   # 3.21.3
+```
+
+The build takes about 20 seconds. Packaged builds for [macOS](#finder-app-on-apple-silicon-macos), [Windows](#standalone-alpine-on-windows-x86-64) and [Linux](#standalone-alpine-on-linux) are described below. Coding agents should start with [AGENTS.md](AGENTS.md), which also shows a snapshot and restore.
+
+## Where it stands
+
+| Host | Guest programs | State |
+| --- | --- | --- |
+| macOS, Apple Silicon | Linux AArch64; x86-64 through Rosetta | The most complete host: shell, `apk`, GUI through Wayland, audio, app bundle |
+| Windows x64 | Linux x86-64 | Single-file Alpine with persistent home and packages. Regression results so far come from Wine and CrossOver, not from Windows itself |
+| Linux x86-64 | Linux x86-64 | The reference worker: snapshots, FUSE, the benchmark suite |
+| Windows ARM64 | Linux AArch64 | Builds; not yet run |
+
+The [platform baseline](tests/elf-runtime/BASELINE.md) lists every capability by host. iOS and Android hosts are not implemented.
+
+## Performance
+
+Ratios to native on one x86-64 Linux host, median of 10 interleaved runs; lower is better. The host was a shared 4-CPU container, and the report marks most cells as noisy. [Full report with the machine, noise and every case](tests/perf/results/f457797-linux-x86_64.md) · [how to rerun it](tests/perf/README.md)
+
+| | VMIA | QEMU user mode | gVisor (systrap) |
+| --- | ---: | ---: | ---: |
+| CPU: recursive calls (`cpu.fib`) | 1.7× | 6.5× | 1.1× |
+| CPU: interpreter loop (`cpu.interp`) | 1.1× | 4.1× | 1.1× |
+| System call (`sys.getpid`) | 2.2× | 2.6× | 108× |
+| Start a dynamically linked program | 3.7× | 8.6× | 60× |
+| TCP round trip | 1.2× | 1.0× | 4.0× |
+| SQLite workload | 2.2× | 3.8× | 3.6× |
+| Python workload | 2.4× | 7.0× | 3.1× |
+| `git` workload | 2.8× | n/a | 22× |
+| Compile a C project | 4.6× | n/a | 7.9× |
+
+Process creation is the weak spot: `fork` costs about 10× native and `fork`+`exec` about 21×, which shell-heavy workloads feel. A four-way parallel compile did not finish within the suite's time limit in this run. There are no measurements against WSL 2 or Docker Desktop yet.
+
+## Documentation
+
+- [AGENTS.md](AGENTS.md): build, run and change the runtime, in order
+- [Runtime build guide](runtime/README.md) and [architecture](runtime/refactor/ARCHITECTURE.md)
+- [ELF regression suite](tests/elf-runtime/README.md)
+- [Snapshots and cross-host migration](runtime/refactor/11-snapshot.md) · [FUSE in the guest](runtime/refactor/12-fuse.md) · [network egress](runtime/refactor/10-network.md)
+
+The packaged desktop builds and Linux checkpoint workflows below use the compatibility runtime under `runtime/legacy/`.
 
 ## Finder app on Apple Silicon macOS
 
