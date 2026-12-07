@@ -176,6 +176,7 @@ host/posix/poll_wait.c
 host/posix/host_file.c
 host/posix/host_events.c
 host/posix/interval_timer.c
+host/posix/usage.c
 host/posix/dir_fs.c
 host/linux/unnamed.c
 host/posix/ipc.c
@@ -205,6 +206,8 @@ host/win32/unnamed.c
 host/win32/host_pipe.c
 host/win32/threads.c
 host/win32/signals.c
+host/win32/interval_timer.c
+host/win32/usage.c
 host/win32/children.c
 host/win32/wake.c
 host/win32/broker.c
@@ -253,6 +256,7 @@ host/darwin/unix_message.c
 host/posix/host_file.c
 host/posix/host_events.c
 host/posix/interval_timer.c
+host/posix/usage.c
 host/posix/dir_fs.c
 host/darwin/unnamed.c
 host/posix/ipc.c
@@ -287,6 +291,8 @@ host/darwin/instance_jobs.c
 host/darwin/tty_mode.c
 host/darwin/serial_broker.c
 host/posix/host_file.c
+host/posix/interval_timer.c
+host/posix/usage.c
 host/posix/dir_fs.c
 host/darwin/unnamed.c
 

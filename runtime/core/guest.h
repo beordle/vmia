@@ -122,7 +122,7 @@ typedef enum {
     GUEST_PIPE, GUEST_FORK, GUEST_EXECVE, GUEST_WAIT, GUEST_WAITID, GUEST_PTRACE,
     GUEST_GETPPID, GUEST_SIGNALFD,
     GUEST_SET_ROBUST_LIST, GUEST_GET_ROBUST_LIST, GUEST_RLIMIT, GUEST_ITIMER,
-    GUEST_FCHOWN, GUEST_FCHOWNAT, GUEST_GETRUSAGE, GUEST_MSYNC,
+    GUEST_FCHOWN, GUEST_FCHOWNAT, GUEST_MSYNC,
     GUEST_GETCWD, GUEST_CHDIR, GUEST_GETDENTS, GUEST_ACCESSAT,
     GUEST_SETPGID, GUEST_GETPGID, GUEST_GETSID, GUEST_SETSID,
     GUEST_ARCH_PRCTL, GUEST_CLONE_THREAD, GUEST_GETTID, GUEST_SET_TID_ADDRESS, GUEST_FUTEX, GUEST_YIELD,
@@ -180,6 +180,7 @@ enum {
 
 struct KernelFiles;
 struct KernelTask;
+struct KernelRusage;
 
 typedef struct {
     GuestFdTable *files;
@@ -191,6 +192,9 @@ typedef struct {
     const GuestFdEventOps *events; // each member optional: a NULL one makes its calls ENOSYS
     int native_memfd; // the host still supplies this syscall even with a shared instance
     int (*mmap_noreplace_collision)(const uint64_t args[6]); // called with memory read-locked
+    // The host's resource usage (KernelHostUsage, core/task/clock.h): what getrusage(2) and times(2)
+    // report. NULL: they fail with ENOSYS.
+    int (*usage)(struct KernelTask *task, int who, struct KernelRusage *out);
     int clone_fs_vfork; // this worker can run a synchronous child sharing its filesystem context
     // Maps open file `file` as mmap(2) (`args`, whose descriptor is unused) maps a descriptor's:
     // what shmat does with a System V segment's file (core/ipc/sysvipc.h). Called with the address

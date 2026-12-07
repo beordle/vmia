@@ -53,6 +53,7 @@ sh "$runtime/tools/build_windows.sh" "$out/build" --zig "$zig" --engine-test >"$
 }
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/smoke.c" -o "$out/smoke_pie"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$repository/tests/linux/smoke.c" -o "$out/smoke_fixed"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/timers.c" -o "$out/timers"
 
 # Wine sees the Linux file system as drive Z:.
 windows_path() { printf 'Z:%s' "$1" | tr / '\\'; }
@@ -232,6 +233,20 @@ tr -d '\r' <"$out/fixed-image.raw" >"$out/fixed-image.out"
 if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/fixed-image.out"; then
     printf 'wine smoke: a fixed-address program failed (status %s):\n' "$status"
     sed 's/^/    /' "$out/fixed-image.out"
+    problems=1
+fi
+
+# The real interval timer and the CPU times (tests/linux/timers.c: host/win32/interval_timer.c,
+# host/win32/usage.c) as the host kernel reports them to the same program.
+"$out/timers" >"$out/timers-native.out"
+timers_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+timers_command="$timers_command '$wine' '$worker' run '$(windows_path "$out/timers")'"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$timers_command") >"$out/timers.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/timers.raw" >"$out/timers.out"
+if [ "$status" -ne 0 ] || ! cmp -s "$out/timers-native.out" "$out/timers.out"; then
+    printf 'wine smoke: the timers differ from the host kernel'"'"'s (status %s):\n' "$status"
+    diff "$out/timers-native.out" "$out/timers.out" | head -n 10 | sed 's/^/    /'
     problems=1
 fi
 

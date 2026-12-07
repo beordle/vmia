@@ -928,7 +928,8 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
         int64_t r = operate(task, host, GUEST_RLIMIT, (const uint64_t[6]){0, args[0], args[1], 0});
         return (GuestSyscallResult){.value = r == -LINUX_ENOSYS ? 0 : r};
     }
-    case 165: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETRUSAGE, args)};
+    case 165: return (GuestSyscallResult){.value = kernel_getrusage_guest(task, host->usage, (int32_t)args[0], args[1])};
+    case 153: return (GuestSyscallResult){.value = kernel_times_guest(task, host->usage, args[0])};
     case 166: return (GuestSyscallResult){.value = operate(task, host, GUEST_UMASK, args)};
     case 167: return (GuestSyscallResult){.value = prctl_task(task, args)};
     case 277: return (GuestSyscallResult){.value = kernel_seccomp(task, (uint32_t)args[0], (uint32_t)args[1], args[2])};
@@ -1071,6 +1072,8 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
         (const uint64_t[6]){0, args[0], args[1], 0})}; // getitimer
     case 38: return (GuestSyscallResult){.value = operate(task, host, GUEST_ITIMER,
         (const uint64_t[6]){1, args[0], args[1], args[2]})}; // setitimer
+    case 37: return (GuestSyscallResult){.value = operate(task, host, GUEST_ITIMER,
+        (const uint64_t[6]){KERNEL_ITIMER_ALARM, args[0]})}; // alarm
     case 39: return (GuestSyscallResult){.value = identity(task, host, GUEST_GETPID, args)};
     case 41: return (GuestSyscallResult){.value = operate(task, host, GUEST_SOCKET, args)};
     case 42: return (GuestSyscallResult){.value = operate(task, host, GUEST_CONNECT, args)};
@@ -1143,7 +1146,8 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
         int64_t r = (uint32_t)args[0] == LINUX_RLIMIT_CORE ? core_limit(task, 0, args[1]) : -LINUX_ENOSYS;
         return (GuestSyscallResult){.value = r == -LINUX_ENOSYS ? get_limit(memory, (uint32_t)args[0], args[1]) : r};
     }
-    case 98: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETRUSAGE, args)};
+    case 98: return (GuestSyscallResult){.value = kernel_getrusage_guest(task, host->usage, (int32_t)args[0], args[1])};
+    case 100: return (GuestSyscallResult){.value = kernel_times_guest(task, host->usage, args[0])};
     case 160: { // setrlimit: RLIMIT_CORE is kept, the others ignored (prlimit_guest)
         const uint64_t limits[6] = {0, args[0], args[1], 0};
         return (GuestSyscallResult){.value = prlimit_guest(task, host, limits)};

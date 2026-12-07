@@ -63,6 +63,7 @@ sh "$runtime/tools/build_linux.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/step.c" -o "$out/step"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
 "${CC:-cc}" -O1 "$here/copy.c" -o "$out/copy"
+"${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
 # Process creation under load: fork, exec, vfork and posix_spawn, many times over.
@@ -600,6 +601,15 @@ fi
 # copy_file_range, sendfile and posix_fadvise (tests/linux/copy.c) as the host kernel answers them,
 # on a host directory (whose files the host copies between) and on the instance's /tmp (tmpfs).
 rm -rf "$out/copy-native" "$out/copy-host" && mkdir -p "$out/copy-native" "$out/copy-host"
+# The real interval timer (alarm, setitimer, getitimer) and the CPU times (times, getrusage)
+# (tests/linux/timers.c) as the host kernel reports them.
+expect shadow-timers-native 0 "$out/timers"
+expect shadow-timers 0 "$worker" "$out/timers"
+if selected shadow-timers && ! cmp -s "$out/shadow-timers-native.out" "$out/shadow-timers.out"; then
+    printf 'shadow-timers: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/shadow-timers-native.out" "$out/shadow-timers.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed shadow-timers-output"
+fi
 # A fixed-address program (ET_EXEC) changes its own image's protection and grows its brk heap.
 expect shadow-fixed-image-native 0 "$out/smoke" fixed-image
 expect shadow-fixed-image 0 "$worker" "$out/smoke" fixed-image

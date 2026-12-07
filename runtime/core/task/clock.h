@@ -72,8 +72,30 @@ typedef struct {
     KernelTimeval interval, value;
 } KernelItimerval;
 
-// A non-null replacement sets the process timer. A non-null previous returns its old value.
+// The host's real interval timer (ITIMER_REAL) of the process: on expiry the host sends the process
+// SIGALRM, as Linux does. A non-null replacement sets it (a zero value disarms it); a non-null
+// previous returns what it was, its value the time left. 0 or a negative Linux errno.
 typedef int (*KernelRealItimer)(const KernelItimerval *replacement, KernelItimerval *previous);
+// getrusage(2)'s struct rusage, as x86-64 and aarch64 Linux lay it out: ru_utime and ru_stime, then
+// its 14 counters in order (ru_maxrss in KiB, ru_ixrss, ..., ru_nivcsw).
+typedef struct KernelRusage {
+    KernelTimeval utime, stime;
+    int64_t counters[14];
+} KernelRusage;
+enum { KERNEL_RUSAGE_SELF = 0, KERNEL_RUSAGE_CHILDREN = -1, KERNEL_RUSAGE_THREAD = 1 }; // Linux's `who`
+// The host's resource usage (GuestHost.usage) of the calling process (KERNEL_RUSAGE_SELF), its
+// calling thread (KERNEL_RUSAGE_THREAD) or its children waited for (KERNEL_RUSAGE_CHILDREN). 0 or
+// a negative Linux errno.
+typedef int (*KernelHostUsage)(struct KernelTask *task, int who, KernelRusage *out);
+// getrusage(who, address) and times(address), with Linux's semantics, on the host's usage (NULL:
+// ENOSYS). times returns the guest's monotonic clock in clock ticks (USER_HZ, 100 a second).
+int64_t kernel_getrusage_guest(struct KernelTask *task, KernelHostUsage usage, int32_t who, uint64_t address);
+int64_t kernel_times_guest(struct KernelTask *task, KernelHostUsage usage, uint64_t address);
+
+// GUEST_ITIMER's args[0]: getitimer (args[1] which, args[2] the value), setitimer (args[1] which,
+// args[2] the new value, args[3] the old), or alarm (args[1] the seconds), all with Linux's
+// semantics; ITIMER_REAL only, on the host's timer.
+enum { KERNEL_ITIMER_GET = 0, KERNEL_ITIMER_SET = 1, KERNEL_ITIMER_ALARM = 2 };
 int64_t kernel_itimer_guest(struct KernelTask *task, const uint64_t args[4], KernelRealItimer real_timer);
 
 // A time of the guest's `clock` in nanoseconds as the host's same clock tells it, for an absolute

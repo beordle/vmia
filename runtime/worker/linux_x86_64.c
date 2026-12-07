@@ -120,6 +120,7 @@
 #include "../host/posix/host_events.h"
 #include "../host/posix/host_file.h"
 #include "host/posix/interval_timer.h"
+#include "host/posix/usage.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -270,19 +271,18 @@ static int writable(uint64_t address, size_t size) {
 // getrusage: the host's numbers for this worker, which is the guest process (its translation
 // included) or the calling thread. Core supplies the CPU time consumed by guest waits.
 // The host is x86-64 Linux, so its struct rusage is the guest's.
-static int64_t resource_usage(KernelTask *task, int32_t who, uint64_t output) {
-    if (who != RUSAGE_SELF && who != RUSAGE_CHILDREN && who != RUSAGE_THREAD) return -LINUX_EINVAL;
-    struct rusage usage;
-    if (getrusage(who, &usage)) return -errno;
-    if (who == RUSAGE_CHILDREN) {
+// KernelHostUsage: the host's own (the worker is the guest's process), but for the children, whose
+// CPU times core counts as it reaps them (the host's would include the processes the worker made
+// for itself).
+static int usage(KernelTask *task, int who, KernelRusage *out) {
+    int error = host_process_usage(who, out);
+    if (!error && who == KERNEL_RUSAGE_CHILDREN) {
         int64_t times[4];
         kernel_children_usage(task->process, times);
-        usage.ru_utime = (struct timeval){times[0], times[1]};
-        usage.ru_stime = (struct timeval){times[2], times[3]};
+        out->utime = (KernelTimeval){times[0], times[1]};
+        out->stime = (KernelTimeval){times[2], times[3]};
     }
-    if (!writable(output, sizeof(usage))) return -LINUX_EFAULT;
-    memcpy(guest_memory_data(memory(), output), &usage, sizeof(usage));
-    return 0;
+    return error;
 }
 
 // The keeper (host/linux/host_process.h) of a process that has a shared mapping, before the guest can
@@ -940,7 +940,6 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_FUTEX: return futex(task, args);
     case GUEST_GETRANDOM: return blocking_syscall(task, SYS_getrandom, args);
     case GUEST_YIELD: return host_result(sched_yield());
-    case GUEST_GETRUSAGE: return resource_usage(task, (int32_t)args[0], args[1]);
     case GUEST_TEST_HANDLE: return test_handle(files_of(task), args);
     default:
         if (op >= GUEST_SOCKET && op <= GUEST_SENDMMSG) return guest_socket_operation(sockets_of(task), op, args);
@@ -950,6 +949,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
 
 static const GuestHost host = {
     .files = &worker.files,
+    .usage = usage,
     .events = &host_events,
     .kernel_files = &worker.kernel_files,
     .operation = operation,
