@@ -413,6 +413,8 @@ x86-64 的翻译器（`arch/x86_64/window.c`）：GS 基址是窗口基址，gue
 3. 进程内的 fork（新窗口加拷贝）和 execve（换掉窗口里的程序），一个宿主进程里同时跑多个 guest 进程。
 4. arm64 的窗口翻译器（`[x27, wN, uxtw]`），共用上面的契约、提供者和 worker 改动，在 qemu-aarch64 下测。
 
+   现状（第 4 步，线性窗口）：翻译器部分已做（`AArch64TranslateRequest.window`，`arch/aarch64/shadow_emit.c` 的 "Guest windows" 一节），还没接进 engine 和 worker（`AArch64ThreadState` 已有 `window` 和 `aarch64_guest_sp`/`aarch64_set_guest_sp`，供 engine 在边界换算 SP）。x27 放窗口基址（沿用 `FN_FIXED_BIAS`，trampoline 本来就装载它）。两种模式：`AARCH64_WINDOW_LINEAR` 加完整的 64 位 guest 地址（任意大小的窗口，和 x86-64 一样），`AARCH64_WINDOW_LINEAR_4G` 只加低 32 位（`[x27, wN, uxtw]`，4 GiB 的窗口自带限制）。单寄存器的 LDR/STR 一律改成寄存器偏移形式：`[Xn]` 不多指令，`[Xn,#imm]`、`[Xn,Xm,ext]`、后变址多 1 条，前变址多 2 条；成对、独占、acquire/release、LSE（原生和 LL/SC 模拟）、LDAPUR、SIMD 结构、DC ZVA 先在 x26 算出宿主地址，多 1–2 条；LDR literal 经 x27 读 guest 地址。写回放在访问之后，访问出错时基址寄存器不变。SP 是宿主地址（契约），基于 SP 的访问和 SP 自己的算术照旧；读 SP 的值减 x27，用 guest 值设 SP 时一条 `add sp, x26, x27`。32 位写 WSP、MTE（STGP 等）、SVE/SME 是 `FN_TRAP_UNSUPPORTED`。不开窗口时输出逐字节不变（`test_digest`）。测试：`tests/arch/aarch64/test_window.c` 查每种形式的指令字；`guest_window.c` 在 qemu-aarch64 的 cortex-a57、neoverse-n1、max 上，每种模式 2000 个随机用例和普通模式逐一比较寄存器、内存和故障，全部一致（qemu 8.2 的 LDAPUR 负偏移有错，用例只取非负偏移）。分块窗口的 arm64 形式（`ubfx`、表加载、`add`）还没做。
+
 ## 14. 分块窗口（原型）：guest 看到完整的 47 位地址空间
 
 线性窗口要求宿主为每个 guest 进程预留与其地址空间一样大的一段，在 iOS 上不现实（第 13 节的数字：不加 entitlement 时可用地址空间只有几 GiB）。分块窗口把 guest 地址空间切成 2^k 字节的块，每块有自己的 delta（宿主地址 = guest 地址 + delta），只有 guest 用到的块才占宿主地址空间。线性窗口是所有 delta 相同的特例，契约、core、引擎、worker 共用一套（`arch/window.h`）。
