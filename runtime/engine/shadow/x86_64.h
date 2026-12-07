@@ -131,7 +131,19 @@ enum { X86_CODE_COMMIT_STEP = 64 * 1024 };
 // The banks and the index are the instance's, and every engine that shares points to the same
 // (X86ShadowHost.shared); what an engine keeps of them, its records of shared blocks and regions,
 // is its own (X86ShadowSpace). The headers are the host process's, at one address in all of them:
-// in a host process, one engine at a time has the shared banks.
+// in a host process, one engine at a time has the shared banks at `base`.
+//
+// A host process that runs several guest processes, an engine each (refactor/22-single-process.md,
+// section 15), gives every engine but the first a view of the banks (`view`): the same code
+// mapped again, at another address, with a header and cells of the engine's own there. Code runs
+// the same in every view only when nothing in it names a host address absolutely, so the engine
+// translates shared code position independent (X86TranslateRequest.position_independent) and for
+// `base`, wherever it writes it: the entry address in a block's header is base's, which the engine
+// maps to its view where it reads one. It does so in a guest window, the only place a host gives
+// views; the fingerprint says so, and the code of the two kinds is never mixed.
+//
+// The banks the engine runs are at view (when nonzero) or base; the rest of this structure is the
+// same for every view. Each callback that takes an address takes one of the engine's banks.
 enum {
     X86_SHARED_BANK_BYTES = 64 << 20,
     X86_SHARED_HEADER_BYTES = X86_CODE_COMMIT_STEP,
@@ -146,6 +158,8 @@ typedef struct {
     // process of the instance.
     uintptr_t base;
     size_t count;
+    // Where this engine has them, 0 for at `base` (above): `count` banks there too.
+    uintptr_t view;
     // A random number the host drew as it made the banks: the index takes only banks of the same.
     uint64_t token;
     // The instance's index (core/instance/code_share.h, KernelCodeShareArea) and its size, and its
@@ -418,6 +432,15 @@ void x86_shadow_thread_clone(X86ThreadState *child, const X86ThreadState *parent
 // is now in.
 void x86_shadow_thread_fork(X86ThreadState *child, const X86ThreadState *parent, X86ShadowSpace *engine,
                             uint64_t rsp);
+// `child`, the engine of a fork child's address space (a copy of `parent`'s, just made, which no
+// thread runs yet), starts from what `parent` shares with the instance: the code it may share, as it
+// recorded it (the program's images, the files it mapped, and what changed since: the same in the
+// copy), so that the child adopts from the index what the parent shares there; or, where the parent
+// no longer shares (it changed code it shared, or does not share at all), the child shares nothing
+// either, until its next program (x86_shadow_reset_all). The parent's own translations stay its
+// own. Called before the child's first thread
+// (x86_shadow_thread_fork), with the parent's memory locked, as a fork holds it.
+void x86_shadow_fork_space(X86ShadowSpace *child, X86ShadowSpace *parent);
 
 // A guest process ended while its host process goes on: the engine of its memory drops everything
 // it made of it (x86_shadow_reset_all), and lets its memory be. x86_shadow_rebind then makes it the

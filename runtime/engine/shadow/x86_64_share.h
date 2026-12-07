@@ -29,7 +29,7 @@
 #include <stdint.h>
 
 enum {
-    X86_SHARE_FORMAT = 1,
+    X86_SHARE_FORMAT = 2, // 2: the fingerprint has position_independent
     X86_SHARE_FINGERPRINTS = 16, // fewer than 2^8 (X86ShareEntry.fingerprint)
     X86_SHARE_REGIONS = 8192, // fewer than 2^24 (X86ShareEntry.region)
     X86_SHARE_REGION_BUCKETS = 4096,
@@ -64,6 +64,9 @@ typedef struct {
     // The guest window code is translated for (X86TranslateRequest.window, window_shift): 0 for none,
     // as the bytes held before there were windows.
     uint8_t window, window_shift;
+    // The code runs in every view of the banks (X86TranslateRequest.position_independent; x86_64.h,
+    // X86SharedBanks.view), as code of a guest window is.
+    uint8_t position_independent;
     uint32_t table_size;
     uint64_t counts; // where a counting build's code counts (shadow_emit.h, x86_64_site_counts)
     uint8_t actions[X86_INSN_CLASS_COUNT];
