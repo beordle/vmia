@@ -385,7 +385,7 @@ static void report_continued(KernelProcess *process) {
     if (!atomic_exchange_explicit(&process->stop_reported, 0u, memory_order_acq_rel)) return;
     KernelProcessTable *table = kernel_process_table(process);
     if (table) kernel_ptable_stopped(table, process->pid, 0);
-    process->host->proc->job_stopped(0);
+    process->host->proc->job_stopped(process, 0);
 }
 
 // The process's stop, once every one of its threads has parked (or is ending): reported to the
@@ -400,7 +400,7 @@ static int report_stopped(KernelProcess *process) {
     atomic_store_explicit(&process->stop_reported, signal, memory_order_release);
     KernelProcessTable *table = kernel_process_table(process);
     if (table) kernel_ptable_stopped(table, process->pid, (int)signal);
-    process->host->proc->job_stopped((int)signal);
+    process->host->proc->job_stopped(process, (int)signal);
     return 1;
 }
 

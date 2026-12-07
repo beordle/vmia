@@ -73,7 +73,7 @@ int64_t linux_zygote_exec(struct KernelTask *task, int32_t pid, const KernelHand
 }
 
 // The zygote: one request at a time. Returns in each child it forks, with its start.
-static const LinuxZygoteStart *serve(pid_t (*fork_child)(int32_t pid)) {
+static const LinuxZygoteStart *serve(pid_t (*fork_child)(void *context, int32_t pid), void *context) {
     static LinuxZygoteStart start;
     for (;;) {
         Request request;
@@ -88,7 +88,7 @@ static const LinuxZygoteStart *serve(pid_t (*fork_child)(int32_t pid)) {
         if ((size_t)got != sizeof(request) || count != (size_t)request.handle_count + 1) result = -LINUX_EINVAL;
         else if (!(record = malloc(request.size ? request.size : 1))) result = -LINUX_ENOMEM;
         else if (read_all(fds[0], record, request.size)) result = -linux_errno_from_posix(errno);
-        pid_t child = result ? -1 : fork_child(request.pid);
+        pid_t child = result ? -1 : fork_child(context, request.pid);
         if (!child) {
             close(zygote_end);
             close(fds[0]);
@@ -104,7 +104,8 @@ static const LinuxZygoteStart *serve(pid_t (*fork_child)(int32_t pid)) {
     }
 }
 
-const LinuxZygoteStart *linux_zygote_start(KernelProcessTable *processes, pid_t (*fork_child)(int32_t pid)) {
+const LinuxZygoteStart *linux_zygote_start(KernelProcessTable *processes,
+                                           pid_t (*fork_child)(void *context, int32_t pid), void *context) {
     int ends[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ends)) fail("cannot make its socket");
     zygote_end = ends[0];
@@ -123,7 +124,7 @@ const LinuxZygoteStart *linux_zygote_start(KernelProcessTable *processes, pid_t 
     }
     processes->lock_host = getpid();
     linux_broker_watch(); // the watch it inherited names its parent
-    const LinuxZygoteStart *start = serve(fork_child);
+    const LinuxZygoteStart *start = serve(fork_child, context);
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
     return start;
 }

@@ -1,7 +1,8 @@
 # The writable globals of the Linux x86-64 worker and whose each is (tools/check_globals.sh, which
-# says what the scopes mean). "SOURCE SYMBOL SCOPE  reason" a line. The `process` ones are what a host
-# process that runs several guest processes (refactor/22-single-process.md) must keep per guest
-# process: each is work left before it can.
+# says what the scopes mean). "SOURCE SYMBOL SCOPE  reason" a line. A `process` one would be what a
+# host process that runs several guest processes (refactor/22-single-process.md) must keep per
+# guest process, work left before it can: there is none, a guest process's own state is in objects
+# it reaches (KernelProcess, the worker's WorkerProcess), and a new one goes there too.
 abi/cpu_model.c host_cpu host  the host CPU, probed once
 abi/cpu_model.c probed host  whether host_cpu is probed
 abi/cpu_model.c reading host  a probe under way
@@ -39,9 +40,7 @@ host/linux/shadow_x86_64.c engine host  the engine's settings and its spaces
 host/linux/shadow_x86_64.c forks host  host forks while a bank is shared
 host/linux/shadow_x86_64.c perf_map host  perf's map of translated code
 host/linux/shadow_x86_64.c self_mem host  /proc/self/mem, the view that write_guest writes through
-host/linux/signals.c async_task process  the task the process's asynchronous signals run as
-host/linux/signals.c async_watch process  the thread that takes the process's asynchronous signals
-host/linux/signals.c host process  the process whose signals these are (LinuxSignalsHost)
+host/linux/signals.c host host  the worker's side of the host's signals (LinuxSignalsHost), which a signal handler, taking no context, reaches the guest through
 host/linux/window_memory.c window_host host  what guest windows ask of this host (its page size, read once)
 host/linux/zygote.c start host  the zygote's start of a worker
 host/linux/zygote.c worker_end host  the zygote's pipe ends
@@ -53,12 +52,6 @@ host/posix/host_file.c known host  host facts probed once
 host/posix/host_file.c missing host  host facts probed once
 host/posix/poll_wait.c wake_key host  the wake-ups of host waits
 host/posix/poll_wait.c wake_once host  the wake-ups of host waits
-worker/linux_x86_64.c control_task process  the control thread's task in the process
-worker/linux_x86_64.c current_program process  the program the process runs
 worker/linux_x86_64.c guest_isa instance  the instruction set the guest is held to
 worker/linux_x86_64.c host_words host  futex words of host memory
-worker/linux_x86_64.c process_host process  the process's identity in the process table
-worker/linux_x86_64.c restoring process  the process's threads a snapshot restores
-worker/linux_x86_64.c running_vforks process  the process's vfork children that run on its threads
-worker/linux_x86_64.c self process  the guest process the worker runs (WorkerProcess)
 worker/linux_x86_64.c worker instance  what the worker's guest processes share
