@@ -13,18 +13,7 @@ static uint64_t available(GuestRegion region, uint64_t address, unsigned require
 }
 
 static size_t linear_size(const GuestMemory *memory, uint64_t address, size_t requested) {
-    if (memory->chunk_delta) {
-        // Up to the first chunk whose delta differs: what lies on the host in one piece.
-        uint64_t chunk = address >> memory->chunk_shift;
-        if (chunk >= memory->chunk_count) return 0;
-        uint64_t end = (chunk + 1) << memory->chunk_shift;
-        while (end - address < requested && chunk + 1 < memory->chunk_count &&
-               memory->chunk_delta[chunk + 1] == memory->chunk_delta[chunk]) {
-            ++chunk;
-            end += UINT64_C(1) << memory->chunk_shift;
-        }
-        return end - address < requested ? (size_t)(end - address) : requested;
-    }
+    if (memory->window) return (size_t)guest_window_piece(memory->window, address, requested);
     if (memory->fixed_backing && address < memory->fixed_end) {
         uint64_t limit = address < memory->fixed_start ? memory->fixed_start : memory->fixed_end;
         if (requested > limit - address) requested = (size_t)(limit - address);

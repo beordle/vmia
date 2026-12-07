@@ -74,9 +74,9 @@ static struct {
 // its window (arch/window.h; none: at the same addresses) has them.
 static int holds(const LinuxEngineSpace *space, uint64_t address) {
     const LinuxAddressSpace *own = space->space;
-    if (!guest_window_active(&own->window)) return address >= own->low && address < own->high;
-    if (!guest_window_holds(&own->window, (uintptr_t)address)) return 0;
-    uint64_t guest = guest_window_guest(&own->window, (uintptr_t)address);
+    if (!guest_window_active(&own->window.view)) return address >= own->low && address < own->high;
+    if (!guest_window_holds(&own->window.view, (uintptr_t)address)) return 0;
+    uint64_t guest = guest_window_guest(&own->window.view, (uintptr_t)address);
     return guest >= own->low && guest < own->high;
 }
 
@@ -89,7 +89,7 @@ static LinuxEngineSpace *space_holding(uint64_t address) {
 
 // The guest's address for host address `address` of `space`'s memory.
 static uint64_t guest_of(const LinuxEngineSpace *space, uint64_t address) {
-    return guest_window_guest(&space->space->window, address);
+    return guest_window_guest(&space->space->window.view, address);
 }
 
 // The state of the thread that runs, for translated code of a guest window (x86_window_state_offset):
@@ -202,7 +202,7 @@ static void *allocate_code(uintptr_t address, size_t size) {
     // could map over them. Above it, the guest maps only where the worker has nothing
     // (MmSpace.shared_low).
     for (const LinuxEngineSpace *space = engine.spaces; address && space; space = space->next)
-        if (!guest_window_active(&space->space->window) && address + size > space->space->low &&
+        if (!guest_window_active(&space->space->window.view) && address + size > space->space->low &&
             address < space->space->shared_low)
             return NULL;
     if (size > (size_t)BANK_PAGES * PAGE_BYTES) return NULL;
@@ -329,7 +329,7 @@ static int protect_page(void *context, uint64_t page, int writable) {
     const LinuxEngineSpace *space = context;
     // The page keeps its guest permissions apart from write; guest pages are never host-executable
     // (host/linux/memory.c).
-    void *host = (void *)guest_window_host(&space->space->window, page);
+    void *host = (void *)guest_window_host(&space->space->window.view, page);
     return mprotect(host, PAGE_BYTES, PROT_READ | (writable ? PROT_WRITE : 0)) ? -1 : 0;
 }
 
@@ -354,7 +354,7 @@ static int open_self_mem(void) {
 
 static int write_guest(void *context, uint64_t address, const void *bytes, size_t size) {
     const LinuxEngineSpace *space = context; // NULL: a host address (write_guest_works)
-    if (space) address = guest_window_host(&space->space->window, address);
+    if (space) address = guest_window_host(&space->space->window.view, address);
     if (self_mem.pid != getpid() && open_self_mem()) return -1;
     return pwrite(self_mem.fd, bytes, size, (off_t)address) == (ssize_t)size ? 0 : -1;
 }
@@ -425,6 +425,11 @@ static X86ThreadState *thread_state(LinuxGuestThread *thread) {
 
 static void on_fault(int signal, siginfo_t *info, void *context) {
     enum { RFLAGS_TF = 0x100, RFLAGS_AC = 0x40000 };
+    // A page of a chunked window's tables that translated code reads first: made, and the read goes
+    // again (arch/window.h).
+    if (signal == SIGSEGV)
+        for (LinuxEngineSpace *space = engine.spaces; space; space = space->next)
+            if (guest_window_table_fault(&space->space->window, (uintptr_t)info->si_addr)) return;
     if (signal == SIGSEGV && info->si_code == SEGV_ACCERR) {
         // A write watch: the engine did the store (the thread goes on after it), or the write is
         // retried on a writable page.
@@ -468,7 +473,7 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
         // An address in a guest window is the guest's to see (a host PC, SIGILL's and SIGFPE's, is not).
         uint64_t address = (uintptr_t)info->si_addr;
         const LinuxEngineSpace *in = shadow_space_of(state);
-        const GuestWindow *window = &in->space->window;
+        const GuestWindow *window = &in->space->window.view;
         if (guest_window_holds(window, (uintptr_t)address)) address = guest_window_guest(window, address);
         X86ShadowSignal fault = {.signal = signal, .code = info->si_code, .address = address,
                                  .after = signal == SIGTRAP, .has_trap = 1,
@@ -571,18 +576,18 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
     own->space = space;
     // Translated code of a guest window reads its base from GS (arch/x86_64/window.h): rdgsbase in
     // user mode, which the CPU and the kernel must allow.
-    if (guest_window_active(&space->window) && !(getauxval(AT_HWCAP2) & HWCAP2_FSGSBASE)) {
+    if (guest_window_active(&space->window.view) && !(getauxval(AT_HWCAP2) & HWCAP2_FSGSBASE)) {
         free(own);
         return "a guest window needs FSGSBASE (rdgsbase in user mode)";
     }
     // A chunked one's code finds the chunk with rorx (arch/x86_64/window.c).
-    if (guest_window_chunked(&space->window) && !__builtin_cpu_supports("bmi2")) {
+    if (guest_window_chunked(&space->window.view) && !__builtin_cpu_supports("bmi2")) {
         free(own);
         return "a chunked guest window needs BMI2";
     }
     const X86ShadowHost host = {
         .memory = &space->memory,
-        .window = space->window,
+        .window = space->window.view,
         .context = own,
         .lock_memory = lock_memory,
         .unlock_memory = unlock_memory,
@@ -662,7 +667,7 @@ static int shadow_attach(LinuxGuestThread *thread, LinuxEngineSpace *space, void
     int error = linux_thread_prepare(thread);
     // GS: the thread block, or a guest window's base (whose threads find their state in window_state).
     // GS: the thread block, or a guest window's base, or a chunked one's delta table (arch/window.h).
-    const GuestWindow *window = &space->space->window;
+    const GuestWindow *window = &space->space->window.view;
     uintptr_t gs = guest_window_chunked(window) ? (uintptr_t)window->delta : window->base ? window->base : (uintptr_t)thread;
     window_state = &shadow->state;
     if (!error && syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)gs)) {

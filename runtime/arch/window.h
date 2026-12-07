@@ -32,7 +32,15 @@
 //     from bit `shift` up, and an address the guest cannot have faults there.
 //   - reverse[h] right below delta, for the 2^(GUEST_WINDOW_HOST_BITS - shift) chunks of the host's
 //     own address space: guest - host for a host chunk that holds a guest chunk, which translated
-//     code takes the guest's RSP from (and GUEST_WINDOW_NO_CHUNK for any other).
+//     code takes the guest's RSP from.
+//   - An entry of a chunk the host holds nothing for is GUEST_WINDOW_NO_CHUNK, 2^63: the host
+//     address it gives is not canonical, and faults.
+//   - The tables are made a page at a time, as they are first used (the host holds only the pages
+//     of the chunks it has slots for, and of those translated code has read): a page not made yet
+//     faults when translated code reads it, and the host makes it then, every entry
+//     GUEST_WINDOW_NO_CHUNK, and has the access run again. C reads an entry with
+//     guest_window_entry, which takes a page not made for one of GUEST_WINDOW_NO_CHUNK entries,
+//     and never faults.
 
 #include <stdint.h>
 
@@ -46,31 +54,39 @@
 // The entries of a chunked window's delta table with its guard (the table and its guard are this
 // many 8-byte entries).
 #define GUEST_WINDOW_DELTA_ENTRIES (UINT64_C(1) << 32)
-// reverse[] of a host chunk that holds no guest chunk.
+// A table entry of a chunk the host holds nothing for.
 #define GUEST_WINDOW_NO_CHUNK INT64_MIN
 
 typedef struct {
     uintptr_t base;         // linear: the base (0: no window, guest addresses are host addresses)
     uint64_t size;          // linear: the window's size; chunked: 2^GUEST_WINDOW_ADDRESS_BITS
     const int64_t *delta;   // chunked: the delta of each chunk (NULL: linear, or none)
-    const int64_t *reverse; // chunked: guest - host of each host chunk
+    const int64_t *reverse; // chunked: guest - host of each host chunk; the tables start here
+    // chunked: whether each page of the tables, from `reverse` on, is made (nonzero), and the pages'
+    // size, 2^page_shift bytes
+    const uint8_t *ready;
+    unsigned page_shift;
     unsigned shift;         // chunked: a chunk is 2^shift bytes
 } GuestWindow;
+
+// A chunked window's table entry, GUEST_WINDOW_NO_CHUNK where its page is not made yet. (core/guest.h
+// has the same for GuestMemory, which core reads.)
+static inline int64_t guest_window_entry(const GuestWindow *window, const int64_t *table, uint64_t index) {
+    uintptr_t page = ((uintptr_t)&table[index] - (uintptr_t)window->reverse) >> window->page_shift;
+    if (!__atomic_load_n(&window->ready[page], __ATOMIC_ACQUIRE)) return GUEST_WINDOW_NO_CHUNK;
+    return __atomic_load_n(&table[index], __ATOMIC_RELAXED);
+}
 
 static inline int guest_window_chunked(const GuestWindow *window) { return window->delta != 0; }
 static inline int guest_window_active(const GuestWindow *window) { return window->base || window->delta; }
 
-// The chunk a guest address is in, the table index; past the guest's addresses, an index of the
-// delta table's guard.
-static inline uint64_t guest_window_chunk(const GuestWindow *window, uint64_t guest) {
-    uint64_t chunk = guest >> window->shift;
-    uint64_t chunks = UINT64_C(1) << (GUEST_WINDOW_ADDRESS_BITS - window->shift);
-    return chunk < chunks ? chunk : chunks;
-}
-
+// The host address of guest address `guest`; in a chunked window, one of a chunk the host holds
+// nothing for is not canonical.
 static inline uintptr_t guest_window_host(const GuestWindow *window, uint64_t guest) {
     if (!window->delta) return window->base + guest;
-    return (uintptr_t)(guest + (uint64_t)window->delta[guest_window_chunk(window, guest)]);
+    int64_t delta = guest >> GUEST_WINDOW_ADDRESS_BITS ? GUEST_WINDOW_NO_CHUNK
+                                                         : guest_window_entry(window, window->delta, guest >> window->shift);
+    return (uintptr_t)(guest + (uint64_t)delta);
 }
 
 // The guest address of a host address of the window's (one that guest_window_host gives). A
@@ -78,7 +94,7 @@ static inline uintptr_t guest_window_host(const GuestWindow *window, uint64_t gu
 static inline uint64_t guest_window_guest(const GuestWindow *window, uintptr_t host) {
     if (!window->delta) return host - window->base;
     if (host >> GUEST_WINDOW_HOST_BITS) return host;
-    int64_t reverse = window->reverse[host >> window->shift];
+    int64_t reverse = guest_window_entry(window, window->reverse, host >> window->shift);
     return reverse == GUEST_WINDOW_NO_CHUNK ? host : host + (uint64_t)reverse;
 }
 
@@ -86,7 +102,39 @@ static inline uint64_t guest_window_guest(const GuestWindow *window, uintptr_t h
 static inline int guest_window_holds(const GuestWindow *window, uintptr_t host) {
     if (!window->delta) return window->base && host - window->base < window->size;
     if (host >> GUEST_WINDOW_HOST_BITS) return 0;
-    return window->reverse[host >> window->shift] != GUEST_WINDOW_NO_CHUNK;
+    return guest_window_entry(window, window->reverse, host >> window->shift) != GUEST_WINDOW_NO_CHUNK;
+}
+
+// How much of [guest, guest + size) lies on the host in one piece from `guest` on: in a chunked
+// window, up to the first chunk whose delta differs (chunks next to each other with the same delta are
+// next to each other on the host); all of it in a linear one.
+// (Chunks with no slot, whose entries are all GUEST_WINDOW_NO_CHUNK, make one piece too: the host has
+// nothing there.)
+static inline uint64_t guest_window_piece(const GuestWindow *window, uint64_t guest, uint64_t size) {
+    if (!window->delta || !size) return size;
+    uint64_t chunk = UINT64_C(1) << window->shift, end = (guest | (chunk - 1)) + 1;
+    uint64_t per_page = (UINT64_C(1) << window->page_shift) / 8; // entries a page of the table holds
+    int64_t delta = guest_window_entry(window, window->delta, guest >> window->shift);
+    while (end - guest < size && !(end >> GUEST_WINDOW_ADDRESS_BITS)) {
+        uint64_t index = end >> window->shift;
+        int64_t next = guest_window_entry(window, window->delta, index);
+        if (next != delta) break;
+        uint64_t at = (uint64_t)(&window->delta[index] - window->reverse); // entries from the tables' start
+        if (delta == GUEST_WINDOW_NO_CHUNK && !__atomic_load_n(&window->ready[at / per_page], __ATOMIC_ACQUIRE)) {
+            // A page not made: none of its chunks has a slot. On to the next page's first.
+            end = (index + per_page - at % per_page) << window->shift;
+        } else {
+            end += chunk;
+        }
+    }
+    return end - guest < size ? end - guest : size;
+}
+
+// Whether `guest` is in a chunk the host holds a slot for (always, in a linear window).
+static inline int guest_window_has_slot(const GuestWindow *window, uint64_t guest) {
+    if (!window->delta) return 1;
+    return !(guest >> GUEST_WINDOW_ADDRESS_BITS) &&
+           guest_window_entry(window, window->delta, guest >> window->shift) != GUEST_WINDOW_NO_CHUNK;
 }
 
 #endif

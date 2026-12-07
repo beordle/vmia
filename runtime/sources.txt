@@ -27,6 +27,7 @@ target arch-aarch64-engine-tests: arch-aarch64 abi shadow-common shadow-aarch64 
 [core]
 core/task/elf.c
 core/mm/guest_memory.c
+core/mm/guest_window.c
 core/mm/pager.c
 core/task/exec_hooks.c
 core/syscall.c
