@@ -297,7 +297,8 @@ static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *
 static int64_t map_file(GuestFdTable *table, const uint64_t args[6]) {
     const GuestFdResource *file = guest_fd_get(table, (int)(uint32_t)args[4]);
     if (!file) return -LINUX_EBADF;
-    if (kernel_tmpfs_is_memfd(file)) return kernel_tmpfs_memfd_map(file, args, map_memfd, &worker.space);
+    if (kernel_tmpfs_is_memfd(file) || kernel_tmpfs_is_darwin_shm(file))
+        return kernel_tmpfs_object_map(file, args, map_memfd, &worker.space);
     // The host file holds the pages (a FUSE passthrough open's is its backing file).
     const GuestFdResource *host = guest_resource_host_file(file);
     MmSource source = {.host_file = host_file_fd(host)};

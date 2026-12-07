@@ -11,6 +11,7 @@ enum {
     DARWIN_SANDBOX_PROFILE_MAX = 1024 * 1024,
     DARWIN_SANDBOX_NO_FILTER = 0,
     DARWIN_SANDBOX_PATH = 1,
+    DARWIN_SANDBOX_POSIX_NAME = 5,
     DARWIN_SANDBOX_NAME_GLOBAL = 6,
     DARWIN_SANDBOX_NAME_LOCAL = 7,
     DARWIN_SANDBOX_NAME_XPC = 0x32,
@@ -23,6 +24,8 @@ enum {
     DARWIN_SANDBOX_FILE_WRITE_FLAGS = 35,
     DARWIN_SANDBOX_FILE_WRITE_MODE = 36, DARWIN_SANDBOX_FILE_WRITE_OWNER = 37,
     DARWIN_SANDBOX_FILE_WRITE_TIMES = 39, DARWIN_SANDBOX_FILE_WRITE_UNLINK = 40,
+    DARWIN_SANDBOX_SHM = 75, DARWIN_SANDBOX_SHM_READ = 76, DARWIN_SANDBOX_SHM_WRITE = 77,
+    DARWIN_SANDBOX_SHM_CREATE = 78, DARWIN_SANDBOX_SHM_WRITE_DATA = 79, DARWIN_SANDBOX_SHM_UNLINK = 80,
     DARWIN_SANDBOX_MACH_LOOKUP = 95, DARWIN_SANDBOX_MACH_REGISTER = 99,
 };
 #define DARWIN_SANDBOX_CHECK_AUDIT UINT64_C(0x40000000)
@@ -44,6 +47,7 @@ typedef struct {
 
 int darwin_sandbox_profile_decode(const uint8_t *bytes, size_t size, DarwinSandboxProfile *profile);
 unsigned darwin_sandbox_mach_operation(const char *name);
+unsigned darwin_sandbox_shm_operation(const char *name);
 int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsigned schema);
 static inline int darwin_sandbox_is_name_filter(uint64_t type) {
     return type == DARWIN_SANDBOX_NAME_GLOBAL || type == DARWIN_SANDBOX_NAME_LOCAL ||

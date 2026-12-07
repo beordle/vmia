@@ -7,6 +7,7 @@
 #include "core/event/futex.h"
 #include "core/fd/sys_file.h"
 #include "core/fs/overlayfs.h"
+#include "core/fs/tmpfs.h"
 #include "core/instance/instance.h"
 #include "core/instance/process_table.h"
 #include "core/mm/mm.h"
@@ -127,6 +128,9 @@ static int darwin_stat(const GuestHost *host, const GuestMemory *memory, const u
         GuestFileDescription *file = guest_fd_acquire(files->table, (int)args[0]);
         if (!file) return -LINUX_EBADF;
         error = kernel_file_stat(file, &st);
+        if (!error && kernel_tmpfs_is_darwin_shm(guest_file_resource(file))) {
+            st = (KernelStat){.mode = st.mode & 07777, .uid = st.uid, .gid = st.gid, .size = st.size};
+        }
         guest_file_release(file);
     } else if (syscall == 470) { // fstatat, fstatat64
         int dirfd = (int)args[0] == DARWIN_AT_FDCWD ? KERNEL_AT_FDCWD : (int)args[0];
@@ -425,6 +429,31 @@ static int darwin_fgetattrlist(const GuestHost *host, const DarwinHost *darwin, 
         reply.volume.size = reported;
     }
     return guest_copy_out(memory, args[2], &reply, copied);
+}
+
+static int darwin_shm(KernelTask *task, const GuestHost *host, const uint64_t args[8], int unlink) {
+    enum { SHM_NAME_MAX = 31 };
+    const GuestMemory *memory = task->process->memory;
+    char name[SHM_NAME_MAX + 1];
+    int error = guest_copy_string(memory, args[0], name, sizeof(name));
+    if (error) return unlink && error == -LINUX_ENAMETOOLONG ? -LINUX_EINVAL : error;
+    if (!*name) return -LINUX_EINVAL;
+    KernelFiles *files = host->kernel_files;
+    if (!files || !files->darwin_shm) return -LINUX_ENOSYS;
+    KernelTmpFs *shm = files->darwin_shm;
+    if (!shm->store) {
+        error = kernel_tmpfs_attach(shm, task->process->instance, KERNEL_TMPFS_DARWIN_SHM);
+        if (error) return error;
+        shm->track_regular_opens = 1;
+    }
+    if (unlink) return kernel_tmpfs_darwin_shm_unlink(shm, name);
+    uint64_t flags;
+    error = darwin_open_flags(args[1], &flags);
+    if (error) return error;
+    const uint64_t supported = KOPEN_ACCMODE | KOPEN_CREAT | KOPEN_EXCL | KOPEN_TRUNC |
+                               KOPEN_CLOEXEC | KOPEN_NONBLOCK | KOPEN_APPEND;
+    if ((flags & ~supported) || (flags & KOPEN_ACCMODE) == KOPEN_ACCMODE) return -LINUX_EINVAL;
+    return kernel_tmpfs_darwin_shm_open(shm, files->table, name, flags, (uint32_t)args[2]);
 }
 
 static int64_t darwin_mmap(KernelTask *task, const GuestHost *host, GuestSyscall *call) {
@@ -3759,7 +3788,13 @@ static int darwin_sandbox_check(KernelTask *task, const GuestHost *host, uint64_
         int error = guest_copy_string(memory, request.operation, operation_name, sizeof(operation_name));
         if (error) return error;
         operation = darwin_sandbox_mach_operation(operation_name);
-        if (!strcmp(operation_name, "file-map-executable")) {
+        unsigned shm_operation = darwin_sandbox_shm_operation(operation_name);
+        if (shm_operation) {
+            if (request.filter != DARWIN_SANDBOX_POSIX_NAME) return -LINUX_ENOSYS;
+            operation = shm_operation;
+            error = guest_copy_string(memory, request.argument, argument, 256);
+            if (error) return error;
+        } else if (!strcmp(operation_name, "file-map-executable")) {
             if (request.filter != DARWIN_SANDBOX_PATH || !host->kernel_files) return -LINUX_ENOSYS;
             operation = DARWIN_SANDBOX_FILE_MAP_EXECUTABLE;
             char path[DARWIN_PATH_MAX];
@@ -4428,6 +4463,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         break;
     }
     case 244: result.value = darwin_spawn(task, darwin, args); break;
+    case 266: case 267: result.value = darwin_shm(task, host, args, number == 267); break;
     case 242: {                               // fsctl
         if (args[1] != DARWIN_FSCTL_ROOT_DEVICE_STATUS || args[3] || !darwin->root_device_status) break;
         char path[2];

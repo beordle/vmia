@@ -821,7 +821,8 @@ static int mount_file_systems(void) {
     KernelFiles *files = &task.kernel_files;
     if (kernel_files_init(files, &task.files, GUEST_AARCH64, &darwin_io_hooks)) return -1;
     if (proxy_fs_mount(task.mounts, task.broker, files, &task.root_overlay, &task.boot_code)) return -1;
-    unsigned builtins = KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE;
+    unsigned builtins = KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE |
+                        KERNEL_BUILTIN_DARWIN_SHM;
     KernelPath udev;
     if (process.instance && !kernel_path_resolve(files, KERNEL_AT_FDCWD, "/run/udev", 0, &udev)) {
         kernel_path_release(&udev);
@@ -1689,7 +1690,8 @@ static int64_t map_checkpoint_guest(const uint64_t args[6]) {
     if (args[3] & LINUX_MAP_ANONYMOUS) return mm_map(&space, args, NULL);
     const GuestFdResource *resource = guest_fd_get(&task.files, (int)(uint32_t)args[4]);
     if (!resource) return -LINUX_EBADF;
-    if (kernel_tmpfs_is_memfd(resource)) return kernel_tmpfs_memfd_map(resource, args, checkpoint_map, &space);
+    if (kernel_tmpfs_is_memfd(resource) || kernel_tmpfs_is_darwin_shm(resource))
+        return kernel_tmpfs_object_map(resource, args, checkpoint_map, &space);
     int fd = darwin_file_mappable(resource);
     if (fd < 0) return -LINUX_ENODEV;
     struct stat status;
@@ -1827,8 +1829,8 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
 static int64_t map_guest(GuestFdTable *files, const uint64_t args[6]) {
     const GuestFdResource *resource = args[3] & LINUX_MAP_ANONYMOUS ? NULL :
                                       guest_fd_get(files, (int)(uint32_t)args[4]);
-    if (resource && kernel_tmpfs_is_memfd(resource))
-        return kernel_tmpfs_memfd_map(resource, args, map_guest_backing, files);
+    if (resource && (kernel_tmpfs_is_memfd(resource) || kernel_tmpfs_is_darwin_shm(resource)))
+        return kernel_tmpfs_object_map(resource, args, map_guest_backing, files);
     return map_guest_backing(files, args, NULL);
 }
 

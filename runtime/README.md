@@ -45,6 +45,8 @@ Path decisions support literal, prefix and subpath patterns with ASCII case fold
 
 Apple's original IOKit framework and `ioreg` can query the VMIA device registry through guest Mach rights. The registry publishes an `IOService` plane with the VMIA platform and `IOResources` entries. Clients can look up paths, match by provider class or published resource name, traverse the registry, and read binary property snapshots. The platform exposes its model as VMIA and `IOResources` publishes the `IOKit` resource. Display and input drivers have yet to be added to the registry.
 
+Darwin's named POSIX shared memory uses the instance's tmpfs objects and FD table. Names are distinct from filesystem paths. The core checks the guest's Sandbox rules on creation, reopening, sizing, mapping and removal. The `shm` smoke test shares a mapping across a Darwin fork and exec and checks the rules for the name used by WindowServer's watchdog. Checkpointing Darwin shared-memory objects is pending.
+
 ## Native macOS x86-64 worker
 
 `darwin-x86_64` is the macOS x86-64 host platform for Linux x86-64 guests. It shares the Linux ELF planner, initial stack, guest ABI, syscall dispatcher and x86-64 shadow engine with the other x86-64 workers. The Darwin adapter supplies guest mappings, executable code banks, pthread thread state and the host vector-state probe. On Apple Silicon, Rosetta runs the x86-64 worker directly as a macOS process.

@@ -79,6 +79,7 @@ int kernel_builtin_mount(KernelBuiltinMounts *vfs, KernelFiles *files) {
         }
     }
     vfs->tmp.block = vfs->shm.block = vfs->udev.block = files->block;
+    if (vfs->mount_flags & KERNEL_BUILTIN_DARWIN_SHM) files->darwin_shm = &vfs->darwin_shm;
     // /proc/self/fd describes files by the table they were opened from: the last one mounted.
     vfs->proc.mounts = files;
     return 0;
@@ -96,5 +97,6 @@ int kernel_builtin_join(KernelBuiltinMounts *vfs, struct Instance *instance) {
 void kernel_builtin_exit(KernelBuiltinMounts *vfs) {
     kernel_tmpfs_process_exit(&vfs->tmp);
     kernel_tmpfs_process_exit(&vfs->shm);
+    kernel_tmpfs_process_exit(&vfs->darwin_shm);
     kernel_tmpfs_process_exit(&vfs->udev);
 }

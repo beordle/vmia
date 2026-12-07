@@ -65,6 +65,7 @@ typedef struct {
     uint32_t seals;
     uint8_t memfd;
     uint8_t linkable;        // open(O_TMPFILE) without O_EXCL made it, and no link yet (I_LINKABLE)
+    uint8_t shm_allocated;   // a Darwin shared memory object has been sized, even if its size is zero
     KernelObjectId mapping;  // a memfd's shared memory object
     uint64_t ino;            // unique in the store, never reused
     int64_t next_cookie;     // a directory's next getdents position
@@ -178,6 +179,10 @@ void kernel_tmpfs_rights_destroy(struct Instance *instance);
 int kernel_tmpfs_memfd_create(struct Instance *instance, GuestFdTable *files, const struct GuestMemory *memory,
                               uint64_t name, uint32_t flags);
 int kernel_tmpfs_is_memfd(const GuestFdResource *resource);
+#define KERNEL_TMPFS_DARWIN_SHM "Darwin POSIX shm"
+int kernel_tmpfs_darwin_shm_open(KernelTmpFs *fs, GuestFdTable *files, const char *name, uint64_t flags, uint32_t mode);
+int kernel_tmpfs_darwin_shm_unlink(KernelTmpFs *fs, const char *name);
+int kernel_tmpfs_is_darwin_shm(const GuestFdResource *resource);
 // An unnamed, sealed regular file of the instance's tmpfs that holds `size` bytes of `text`, open
 // with status flags `flags` (read-only, say: the bytes are in it already) at `offset`, whose open
 // description is the instance's at once (*id): the text of a generated file another process reads
@@ -187,7 +192,7 @@ int kernel_tmpfs_text_create(struct Instance *instance, const void *text, size_t
                              int64_t offset, GuestFdResource *out, KernelObjectId *id);
 struct MmSource;
 typedef int64_t (*KernelTmpfsMap)(void *context, const uint64_t args[6], const struct MmSource *source);
-int64_t kernel_tmpfs_memfd_map(const GuestFdResource *resource, const uint64_t args[6],
+int64_t kernel_tmpfs_object_map(const GuestFdResource *resource, const uint64_t args[6],
                                KernelTmpfsMap map, void *context);
 void kernel_tmpfs_note_mapping(KernelTmpFs *fs, uint64_t ino, KernelObjectId mapping);
 
