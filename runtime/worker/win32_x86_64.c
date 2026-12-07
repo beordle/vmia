@@ -724,36 +724,7 @@ static DWORD window_tls = TLS_OUT_OF_INDEXES;
 
 // `self`'s window, as the worker's setting asks (none without one), before any guest memory. NULL, or
 // why there is none.
-// The windows of guest processes that ended (windows_window_empty), which the next ones take: under
-// wine a window costs as much to reserve as it is big.
-enum { IDLE_WINDOWS = 4 };
-static struct {
-    SRWLOCK lock;
-    WindowsWindow windows[IDLE_WINDOWS];
-    unsigned count;
-} idle_windows = {.lock = SRWLOCK_INIT};
-
-// `self`'s window goes, for another process to take when it can be had empty.
-static void give_back_window(WorkerProcess *self) {
-    int kept = 0;
-    if (!windows_window_empty(&self->window)) {
-        AcquireSRWLockExclusive(&idle_windows.lock);
-        if ((kept = idle_windows.count < IDLE_WINDOWS)) idle_windows.windows[idle_windows.count++] = self->window;
-        ReleaseSRWLockExclusive(&idle_windows.lock);
-    }
-    if (!kept) windows_window_close(&self->window);
-    self->window = (WindowsWindow){0};
-}
-
 static const char *open_window(WorkerProcess *self) {
-    AcquireSRWLockExclusive(&idle_windows.lock);
-    int idle = idle_windows.count > 0;
-    if (idle) self->window = idle_windows.windows[--idle_windows.count];
-    ReleaseSRWLockExclusive(&idle_windows.lock);
-    if (idle) {
-        self->image.memory.window = windows_window_view(&self->window);
-        return NULL;
-    }
     char setting[sizeof(worker.window_setting)];
     snprintf(setting, sizeof(setting), "%s", worker.window_setting);
     char *options = strchr(setting, ','); // ",fork=host" (start_window)
@@ -1765,7 +1736,7 @@ static void process_release(void *context, KernelInprocessChild *child) {
     WorkerProcess *self = child->host;
     close_engine(self);
     windows_image_release(&self->image);
-    give_back_window(self);
+    windows_window_close(&self->window); // kept for the next process (guest_window_close)
     kernel_program_release(&self->program);
     if (!self->process.signalfds) free(self);
 }

@@ -26,6 +26,7 @@ core/ipc/sysvipc.c claimed host  who makes the host process's own System V recor
 core/ipc/sysvipc.c legacy process  the attaches of a restored macOS snapshot, until its memory maps them
 core/ipc/sysvipc.c legacy_count process  how many of those
 core/ipc/sysvipc.c own host  the System V records of a host process whose instance shares no memory
+core/mm/guest_window.c kept host  closed guest windows this host process keeps for its next guest process, a cache of its reservations
 core/sys_misc.c next_wd host  inotify watch descriptors, unique in this process
 core/task/clock.c offset instance  the guest clock's offset from the host's, as a snapshot restores it
 core/task/cred.c identity instance  the instance's identity
@@ -37,15 +38,17 @@ core/trace.c trace_initialized host  tracing settings, from the environment
 core/util/debug_options.c set_count host  how many --debug switches this host process was given
 core/util/debug_options.c set_settings host  the --debug switches this host process was given
 core/util/sha256.c sha host  the instructions SHA-256 runs with, probed once
-engine/shadow/x86_64_share.c renumbered host  scratch of an export of the shared index, under its lock
+engine/shadow/share.c renumbered host  scratch of an export of the shared index, under its lock
 host/linux/broker.c broker host  this process's connection to the instance's broker
 host/linux/broker.c channel host  this process's connection to the instance's broker
 host/linux/broker.c control_clients host  the broker's connections to the instance's control socket
 host/linux/broker.c control_pair host  the broker's end of the control socket pair
 host/linux/broker.c dials host  the connections the broker dials for the instance's members
-host/linux/broker.c followed host  this process's connection to the instance's broker
+host/linux/broker.c inprocess_wake host  the in-process broker thread's wake
 host/linux/broker.c order host  the order the broker polls its descriptors in
 host/linux/broker.c pollers host  the broker's poll set
+host/linux/broker.c role instance  the instance broker role (core/instance/broker_role.h), in the broker process or the one host process that runs it as a thread
+host/linux/broker.c stop_host host  how the in-process broker stops its host process as a job
 host/linux/broker.c watch host  this process's connection to the instance's broker
 host/linux/host_process.c keeper host  the keeper of this host process's address space, which the instance knows by host pid (KernelKeepers)
 host/linux/leak_check.c forked_stack host  the stack of the thread that forked, for the child's leak scan
@@ -76,4 +79,5 @@ host/posix/poll_wait.c wake_once host  the wake-ups of host waits
 host/posix/poll_wait.c wake_pipes host  the pipes that wake this host process's polls
 worker/linux_x86_64.c guest_isa instance  the instruction set the guest is held to
 worker/linux_x86_64.c host_words host  futex words of host memory
+worker/linux_x86_64.c serving host  the in-process control channel carries out one command at a time
 worker/linux_x86_64.c worker instance  what the worker's guest processes share

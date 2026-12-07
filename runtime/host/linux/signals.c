@@ -2,6 +2,7 @@
 // for the x86-64 worker (worker/linux_x86_64.c): the host's handlers post the guest's signals to
 // the kernel, and the guest's dispositions route the host's. See signals.h.
 #include "signals.h"
+#include "broker.h"
 #include "host/posix/kernel_thread.h"
 #include "zygote.h"
 #include "../../core/errno_map.h"
@@ -117,6 +118,14 @@ void linux_signals_catch(int signal, siginfo_t *info, void *context) {
     SignalFor to;
     LinuxSignalfdSiginfo record = guest_record(info, &to);
     KernelProcess *running = task ? task->process : process;
+    // Several guest processes: a SIGCONT from outside continues the job the caller's shell stopped
+    // with this host process (fg; host/linux/broker.h, linux_broker_first_stopped), which is the
+    // guest foreground group of the host's terminal, as the terminal's signals reach it.
+    if (host->set && signal == SIGCONT && to != FOR_RUNNING && *host->host_terminal) {
+        kernel_process_set_terminal(host->set, process, *host->host_terminal, signal);
+        errno = saved_errno;
+        return;
+    }
     // Several guest processes: what came from outside the instance for the host process is the
     // root's, whichever thread the host gave it to.
     if (host->set && to != FOR_RUNNING && process != host->own->process) {
@@ -252,12 +261,23 @@ static const HostThread host_thread = {.wait_signal = wait_signal, .signal_poste
                                        .interrupt = interrupt_task, .host_call = host_call,
                                        .start = posix_kernel_thread_start, .named = named};
 // `process` stopped by `signal`, or continued (0), in the kernel (core/task/sys_signal.c, "Stops"):
-// in the host process of guest pid 1, it tells the broker, its host parent, which follows a stop
-// of the terminal's (^Z) so that the caller's shell sees its job stop (host/linux/broker.c,
-// follow_first).
+// for guest pid 1, it tells the broker, which follows a stop of the terminal's (^Z) so that the
+// caller's shell sees its job stop (host/linux/broker.h, linux_broker_first_stopped).
 static void job_stopped(KernelProcess *process, int signal) {
     (void)signal;
-    if (host->signals(process)->process->pid == 1) kill(getppid(), SIGCHLD);
+    if (host->signals(process)->process->pid == 1) linux_broker_first_stopped();
+}
+
+void linux_signals_stop_host(void) {
+    HostSigaction action = {.handler = SIG_DFL}, previous;
+    host_sigaction(SIGTSTP, &action, &previous);
+    // Raised at this thread, which alone takes it: the host stops the whole process before the
+    // call returns, and goes on when it is continued.
+    uint64_t unblock = UINT64_C(1) << (SIGTSTP - 1), mask;
+    syscall(SYS_rt_sigprocmask, SIG_UNBLOCK, &unblock, &mask, sizeof(mask));
+    syscall(SYS_tgkill, getpid(), gettid(), SIGTSTP);
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, &mask, NULL, sizeof(mask));
+    host_sigaction(SIGTSTP, &previous, NULL);
 }
 
 static int end_alone(KernelProcess *process, int signal) {

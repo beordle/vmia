@@ -49,19 +49,13 @@ typedef struct WindowsWindow {
 // closed. NULL, or why there is no window. `window` is zero beforehand.
 const char *windows_window_open(WindowsWindow *window, const char *setting);
 
-// Gives back everything `window` holds: its reservation and whatever the guest still maps there, its
-// tables, the loader's list. For a guest process that ends while its host process goes on
-// (refactor/22-single-process.md, section 15). The caller has let go of the guest's own lists of
-// it (windows_image_release). `window` is closed afterwards.
+// `window` is the caller's no more: for a guest process that ends while its host process goes on
+// (refactor/22-single-process.md, section 15), once the caller has let go of the guest's own lists
+// of it (windows_image_release). The loader's memory goes; when all of it is placeholders again,
+// core keeps it for the next process's window (guest_window_close: under wine a reservation costs
+// as much as the window is big, its table of page protections), else everything it holds is given
+// back (guest_window_destroy). `window` is closed afterwards.
 void windows_window_close(WindowsWindow *window);
-
-// Makes `window`, whose guest memory the caller gave back (windows_image_release), empty again for
-// another guest address space to take: the loader's memory goes, and every part of it must be a
-// placeholder again. Reserving a window costs as much as it is big under wine (its table of page
-// protections), and a guest process that ends while the host process goes on leaves one that the
-// next can take. 0, or -1 when it cannot be reused (a chunked window, whose slots stay where they
-// were given; something left in it): the caller closes it.
-int windows_window_empty(WindowsWindow *window);
 
 // The view of `window` (GuestMemory.window), NULL when it is closed.
 const GuestWindow *windows_window_view(const WindowsWindow *window);

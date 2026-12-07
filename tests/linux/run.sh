@@ -72,6 +72,8 @@ sh "$runtime/tools/build_linux.sh" "$out"
 # Processes that fork, exec, wait, signal and kill each other, natively, with host forks and with
 # the processes of a guest window in one host process (refactor/22-single-process.md, section 15).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/inprocess.c" -o "$out/inprocess"
+# What a fork child sees of private file mappings, and what a process sees of one that ended before it.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/fork_file.c" -o "$out/fork_file"
 # Translations shared by the processes of one host process: two builds of one program, fixed at the
 # same address, that differ in a value.
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie -DSHARE_FORK_VALUE=1 "$here/share_fork.c" -o "$out/share_fork"
@@ -268,6 +270,21 @@ expect shadow-inprocess-window-linear 0 timeout 300 env ELFRUN_WINDOW=linear $ru
 expect_line shadow-inprocess-window-linear stdout PASSED
 expect shadow-inprocess-window-spawn 0 timeout 300 env ELFRUN_WINDOW=1 $run --root / "$out/spawn"
 expect_line shadow-inprocess-window-spawn stdout PASSED
+# A fork child's private file mappings (written, dropped, protected, moved pages, a file written after
+# the fork) and the memory of processes that get the window of one that ended (fork_file.c): natively,
+# and in the worker without windows, in both kinds of window in-process, and with host forks.
+mkdir -p "$out/fork-file-native" "$out/fork-file-shadow"
+expect fork-file-host 0 "$out/fork_file" "$out/fork-file-native" "$out/fork_file"
+expect_line fork-file-host stdout PASSED
+expect shadow-fork-file 0 timeout 300 $run --root / "$out/fork_file" "$out/fork-file-shadow" "$out/fork_file"
+expect_line shadow-fork-file stdout PASSED
+for window in 1 linear host; do
+    settings="ELFRUN_WINDOW=$window"
+    [ "$window" = host ] && settings="ELFRUN_WINDOW=1 ELFRUN_WINDOW_FORK=host"
+    expect shadow-fork-file-window-$window 0 timeout 300 env $settings $run --root / "$out/fork_file" \
+        "$out/fork-file-shadow" "$out/fork_file"
+    expect_line shadow-fork-file-window-$window stdout PASSED
+done
 if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
     expect shadow-inprocess-window-sh 0 timeout 300 env ELFRUN_WINDOW=1 $run --root "$VMIA_TEST_ROOTFS" /bin/sh -c \
         'i=0; while [ $i -lt 50 ]; do i=$((i+1)); x=$(echo $i); done; echo $x;
@@ -304,6 +321,49 @@ if [ -x /bin/bash ]; then
         'for i in $(seq 1 30); do echo $i; done | sort -n | tail -1; x=$(ls / | wc -l); [ "$x" -gt 0 ] && echo listed'
     expect_line shadow-inprocess-window-bash stdout 30
     expect_line shadow-inprocess-window-bash stdout listed
+fi
+# With every guest process in one host process, the broker is a thread of it (refactor/13-broker.md,
+# section 13): an instance is exactly one host process. host_processes runs a command and samples
+# the host processes in the tree of the pid it launched, through /proc's parent links, while it runs.
+host_processes() { # command...: prints the most seen at once, then the command's status
+    "$@" >/dev/null 2>&1 </dev/null &
+    launched=$! most=0
+    while kill -0 "$launched" 2>/dev/null; do
+        seen=$(for stat in /proc/[0-9]*/stat; do
+                   line=$(cat "$stat" 2>/dev/null) || continue
+                   pid=${stat#/proc/} && pid=${pid%/stat}
+                   fields=${line##*) }
+                   echo "$pid ${fields#* }"
+               done | awk -v root="$launched" '{ parent[$1] = $2 }
+                   END { count = 0
+                         for (pid in parent) for (at = pid; at != "" && at > 1; at = parent[at]) if (at == root) { ++count; break }
+                         print count }')
+        [ "$seen" -gt "$most" ] && most=$seen
+        sleep 0.05
+    done
+    ended=0 # not $status, which is expect's
+    wait "$launched" || ended=$?
+    echo "host processes $most"
+    echo "status $ended"
+}
+if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
+    # (env runs vmia in its own place: the launched pid is the instance's.)
+    expect shadow-inprocess-window-one-host-process 0 host_processes env ELFRUN_WINDOW=1 \
+        $run --root "$VMIA_TEST_ROOTFS" /bin/sh -c \
+        'sleep 1 & sleep 1 & echo a | tr a b | cat; seq 1 500 | sort -n | tail -1; wait; sleep 1 | cat; exit 3'
+    expect_line shadow-inprocess-window-one-host-process stdout 'host processes 1'
+    expect_line shadow-inprocess-window-one-host-process stdout 'status 3'
+    # The instance's status is pid 1's, a signal's too.
+    expect shadow-inprocess-window-killed 143 env ELFRUN_WINDOW=1 timeout 120 $run --root "$VMIA_TEST_ROOTFS" \
+        /bin/sh -c 'echo a | cat; sleep 5 & kill -TERM $$'
+    # The caller's shell sees its job stop on ^Z, as the one host process stops with pid 1, and fg
+    # continues every guest process the ^Z stopped.
+    if command -v python3 >/dev/null 2>&1 && [ -x /bin/bash ]; then
+        expect shadow-inprocess-window-job 0 python3 "$here/pty_expect.py" 60 'expect:[$#] ' \
+            "send:ELFRUN_WINDOW=1 $run --root $VMIA_TEST_ROOTFS /bin/sh -c 'echo re\"\"ady; sleep 2 | cat; echo af\"\"ter; exit 7'\\n" \
+            expect:ready 'send:\x1a' expect:Stopped 'expect:[$#] ' 'send:fg\n' expect:after 'expect:[$#] ' \
+            'send:echo st=$?\n' expect:st=7 'send:exit\n' -- /bin/bash --norc --noprofile -i
+    fi
 fi
 
 # POSIX shared memory on the instance's /dev/shm: shm_open, O_EXCL, MAP_SHARED shared with fork
@@ -377,7 +437,7 @@ share_check() { # name description condition
     fi
 }
 # Translations kept for later instances of the same program (runtime/refactor/30-persistent-translations.md;
-# runtime/engine/shadow/x86_64_cache.h): the first run keeps them, the second takes them and
+# runtime/engine/shadow/share_cache.h): the first run keeps them, the second takes them and
 # translates next to nothing, and a library that changed in between, renamed over or rewritten in
 # place, runs as it is now. A file cut short is not taken. With LINUX_TEST_NO_SHARE=1 nothing is kept.
 # They are in the state directory, here one of these tests' own.
@@ -1208,6 +1268,27 @@ expect bad-cpu 125 $run --cpu armv8 --root / "$out/smoke" insn
 # server (tests/net/run.sh).
 if command -v python3 >/dev/null 2>&1; then
     expect net 0 env ZIG="$zig" sh "$here/../net/run.sh" linux "$vmia" "$out/net"
+    # The same with every guest process in one host process, whose broker, a thread of it, makes
+    # the proxied connections (refactor/13-broker.md, section 13). Known to fail there, as they did
+    # with the broker process: an internet socket shared with a child of the same host process
+    # (fork, exec, SCM_RIGHTS) while its datagrams queue or its connection is made
+    # (90-known-defects.md, "Internet sockets shared within one host process"). Any other failure
+    # fails the test.
+    net_window() {
+        env ZIG="$zig" ELFRUN_WINDOW=1 sh "$here/../net/run.sh" linux "$vmia" "$out/net-window" || :
+    }
+    expect net-window 0 net_window
+    # The known failures depend on timing (tcp-scm-direct sometimes passes), so any of them may
+    # fail or pass; nothing else may fail.
+    net_window_known='udp-fork udp-exec tcp-scm-direct tcp-scm http-tcp-scm'
+    net_window_unexpected() {
+        sed -n 's/^net tests (linux) failed: //p' "$out/net-window.out" | tr ' ' '\n' | while read -r name; do
+            case " $net_window_known " in *" $name "*) ;; *) printf 'unexpected: %s\n' "$name" ;; esac
+        done | grep . && return 0
+        grep -v -e '^net-[a-z-]*: FAILED' -e '^net tests (linux) failed: ' -e '^net tests (linux): [0-9]* passed$' \
+            -e '^ ' -e ': ok$' "$out/net-window.out"
+    }
+    expect net-window-unexpected 1 net_window_unexpected
 else
     printf 'net: skipped (no python3 for the SOCKS5 server)\n'
 fi
@@ -1438,6 +1519,17 @@ done
 expect_line "shadow-unix" stdout PASSED
 expect "shadow-unix-pingpong" 0 $run --root / "$out/unix" pingpong 5000
 expect_line "shadow-unix-pingpong" stdout 'latency [0-9]* ns'
+# The same between guest processes of one host process (a guest window, in-process fork), whose
+# broker is a thread of it (refactor/13-broker.md, section 13): the files in flight in SCM_RIGHTS
+# are its holds. And the instance's loopback network between them.
+expect "shadow-inprocess-window-unix" 0 env ELFRUN_WINDOW=1 $run --root / "$out/unix" all
+for line in stream seqpacket dgram names fork rights cycle credentials blocking; do
+    expect_line "shadow-inprocess-window-unix" stdout "check $line"
+done
+expect_line "shadow-inprocess-window-unix" stdout PASSED
+expect shadow-inprocess-window-loopback 0 env ELFRUN_WINDOW=1 $run --root / "$out/loopback" all
+expect_line shadow-inprocess-window-loopback stdout 'udp done'
+expect_line shadow-inprocess-window-loopback stdout 'tcp6 done'
 # Python's socket module over them, from an Alpine root file system with python3 installed
 # (VMIA_TEST_PYROOTFS; skipped without one).
 # The script goes on the command line, so that the parts write nothing into the root file system.
@@ -1501,6 +1593,55 @@ expect_line stop-named stderr 'vmia: --name: an instance named stop-named is run
 expect_line stop-named stdout 'ended 137'
 expect_line stop-named stdout '0'
 expect_line stop-named stderr 'vmia: no running instance is named stop-named'
+# The same against an instance whose every guest process is in one host process: the instance's
+# first process answers at the name itself (refactor/13-broker.md, section 13). vmia ps names the
+# pid that was launched, the one host process; a silent client is in nobody's way; stop ends it as
+# SIGKILL ends pid 1.
+inprocess_named() {
+    ELFRUN_WINDOW=1 $run --name inprocess-named --root / "$out/smoke" pause &
+    named=$!
+    tries=0
+    until "$vmia" ps | grep -q '^inprocess-named '; do
+        tries=$((tries + 1))
+        [ "$tries" -le 100 ] || return 1
+        sleep 0.05
+    done
+    "$vmia" ps | awk -v launched=$named '$1 == "inprocess-named" { print ($2 == launched ? "listed launched" : "listed " $2) }'
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import socket, sys, time
+silent = socket.socket(socket.AF_UNIX)
+silent.connect(sys.argv[1])
+time.sleep(30)' "$VMIA_HOME/run/inprocess-named" &
+        silent=$!
+        sleep 0.2
+    fi
+    "$vmia" snapshot inprocess-named "$out/inprocess-named.snap" && echo snapshot
+    "$vmia" stop inprocess-named || return 1
+    ended=0 # not $status, which is expect's
+    wait "$named" || ended=$?
+    echo "ended $ended"
+    [ -z "${silent:-}" ] || kill "$silent"
+    "$vmia" ps | grep -c '^inprocess-named ' || :
+    ls "$VMIA_HOME/run" | grep -c '^inprocess-named$' || :
+}
+expect shadow-inprocess-window-named 0 inprocess_named
+expect_line shadow-inprocess-window-named stdout 'listed launched'
+expect_line shadow-inprocess-window-named stdout snapshot
+expect_line shadow-inprocess-window-named stdout 'ended 137'
+expect_line shadow-inprocess-window-named stdout '0'
+# A snapshot of an instance that holds one guest process in its one host process goes on in a new
+# instance (without a window); one that holds more is refused, and the instance goes on.
+ELFRUN_WINDOW=1 && export ELFRUN_WINDOW
+test_name=shadow-inprocess-window-snapshot
+snapshot_run "$test_name" 'count 10' --cpu x86-64-v2 --root / "$out/snapshot" counter 60
+test_name=shadow-inprocess-window-snapshot-refused
+snapshot_run "$test_name" 'count 10' --cpu x86-64-v2 --root / /bin/sh -c "sleep 30 & exec $out/snapshot counter 600"
+unset ELFRUN_WINDOW
+expect shadow-inprocess-window-snapshot 0 $restore --root / "$out/shadow-inprocess-window-snapshot.snap"
+expect_line shadow-inprocess-window-snapshot stdout 'count 59'
+expect_line shadow-inprocess-window-snapshot stdout done
+expect_line shadow-inprocess-window-snapshot-refused-snapshot stderr \
+    'vmia: no snapshot: the instance has another process in its host process'
 expect worker-usage 2 "$vmia" run
 expect worker-missing-program 125 $run --root / "$out/does-not-exist"
 

@@ -150,21 +150,30 @@ const char *windows_window_open(WindowsWindow *window, const char *setting) {
     return NULL;
 }
 
-int windows_window_empty(WindowsWindow *window) {
+// Whether the loader's memory gone, all of `window` is placeholders again, which a window kept for
+// the next process must be (core/mm/guest_window.h, guest_window_close). A chunked window's chunks
+// outside its arena are core's to give back, and it is not checked.
+static int emptied(WindowsWindow *window) {
     const GuestWindow *view = windows_window_view(window);
-    if (!view || guest_window_chunked(view)) return -1;
+    if (!view) return 0;
     windows_release_allocations(&(GuestMemory){.window = view}, window->loader);
     window->loader = NULL;
+    if (guest_window_chunked(view)) return 0;
     MEMORY_BASIC_INFORMATION run;
-    for (uintptr_t at = view->base, end = view->base + view->size; at < end; at = (uintptr_t)run.BaseAddress + run.RegionSize)
+    for (uintptr_t at = view->base, end = view->base + view->size; at < end;
+         at = (uintptr_t)run.BaseAddress + run.RegionSize)
         if (!VirtualQuery((void *)at, &run, sizeof(run)) || run.State != MEM_RESERVE || run.Type != MEM_PRIVATE)
-            return -1;
-    return 0;
+            return 0;
+    return 1;
 }
 
 void windows_window_close(WindowsWindow *window) {
-    windows_allocations_free(window->loader);
-    guest_window_destroy(&window->tables);
+    if (emptied(window)) {
+        guest_window_close(&window->tables);
+    } else {
+        windows_allocations_free(window->loader);
+        guest_window_destroy(&window->tables);
+    }
     *window = (WindowsWindow){0};
 }
 

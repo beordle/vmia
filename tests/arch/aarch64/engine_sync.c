@@ -105,7 +105,7 @@ static void race(uint64_t function, unsigned first, unsigned last, uint64_t patc
 int main(void) {
     engine_host_map(CODE_BYTES);
     static GuestRegion region;
-    region = (GuestRegion){{(uintptr_t)code}, CODE_BYTES, GUEST_READ | GUEST_WRITE | GUEST_EXEC, {0, 0}, 0};
+    region = (GuestRegion){{(uintptr_t)code}, CODE_BYTES, GUEST_READ | GUEST_WRITE | GUEST_EXEC, {0, 0}, 0, NULL, 0};
     memcpy(code + PATCH_SAY, patch_say, sizeof(patch_say));
     memcpy(code + PATCH_SILENT, patch_silent, sizeof(patch_silent));
     memcpy(code + SAY_ONLY, say_only, sizeof(say_only));

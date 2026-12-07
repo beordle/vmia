@@ -31,6 +31,7 @@
 #include "core/event/kernel_lock.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
+#include "share.h"
 
 // ---- The engine (aarch64.c) and what its host provides ---------------------------------------
 //
@@ -115,7 +116,53 @@ typedef struct {
     // (aarch64_shadow_fault_address): the worker raises it in the guest. A worker that defers none
     // leaves it NULL.
     void (*fault)(AArch64ThreadState *state, int signal, int code, uint64_t guest_address);
+    // The instance's shared banks (engine/shadow/share.h, ShadowSharedBanks), NULL where the engine
+    // does not share translations ("Shared translations" below). Read as the engine starts: an
+    // engine keeps the banks it started with (aarch64_shadow_rebind does not change them). The
+    // banks' code is written through write_code and patch_code as a bank's own is, which the host
+    // makes reach the one copy every view runs; a bank's header (its first
+    // SHADOW_SHARED_HEADER_BYTES) is the engine's own, there.
+    const ShadowSharedBanks *shared;
+    // Optional: the thread is to end (KernelTask.exiting: another thread's execve ends it, or its
+    // process ends alone, refactor/22-single-process.md, section 15), found at its safe point with
+    // the host's lock held: the host ends it there, as a system call's GUEST_EXIT_THREAD would, and
+    // does not return. NULL: the thread runs on until it next reaches the kernel.
+    void (*ended)(AArch64ThreadState *state) __attribute__((noreturn));
 } AArch64ShadowHost;
+
+// ---- Shared translations (aarch64.c, "Shared translations"; refactor/27-shared-translations.md,
+// section 15) ---------------------------------------------------------------------------------------
+//
+// The guest processes of an instance share the translations of 1 KiB units of code that is the same
+// in all of them: a program image or a file mapped privately, executable and not writable, unchanged
+// since it was mapped (share.h, "What an engine keeps"). Such a unit is translated once, into the
+// instance's shared banks, and published in the instance's index (the same one, and the same keys,
+// as the x86-64 engine's: share.h), with what the engine needs to keep it (its offsets, its stubs'
+// guest pcs, its digest) after its code; an engine that misses the unit adopts it from there. Units
+// are shared only where their code names no host address: in a guest window (whose code keeps
+// guest addresses and relative branches only), or without one where the guest's addresses are the
+// host's (no low window of fixed programs); and in a view of the banks only in a window. The
+// fingerprint says which (the window's mode and chunk size, the CPU model and the instruction set
+// the guest is held to).
+//
+// A direct branch or an inline target site of shared code is linked only to a shared unit of the
+// same region, which is the same translation at the same offset of every view; nothing else is
+// ever written into shared code for one process. A process that changes code of a region it joined
+// (mprotect and a write, a new mapping over it) leaves sharing until its next program, its other
+// processes not affected.
+//
+// - aarch64_shadow_mapped_file, aarch64_shadow_mapped_images: what a worker reports of the guest's
+//   mappings, as engine/shadow/x86_64.h's x86_shadow_mapped_file and x86_shadow_mapped_images say,
+//   with the host's lock held.
+// - aarch64_shadow_fork_space: `child`, the engine of a fork child's address space (a copy of
+//   `parent`'s, which no thread runs yet), starts from what `parent` recorded of the code it may
+//   share, as x86_shadow_fork_space does; the child adopts the parent's units from the index as it
+//   runs them. With the host's lock held, before the child's first thread.
+typedef struct AArch64ShadowSpace AArch64ShadowSpace;
+void aarch64_shadow_mapped_file(AArch64ShadowSpace *engine, uint64_t start, uint64_t size, uint64_t offset,
+                                const ShadowFileIdentity *file);
+void aarch64_shadow_mapped_images(AArch64ShadowSpace *engine, uint64_t start, uint64_t size);
+void aarch64_shadow_fork_space(AArch64ShadowSpace *child, AArch64ShadowSpace *parent);
 
 // The AARCH64_WINDOW_* mode code of guest window `window` is translated for: none for NULL or no
 // window; AARCH64_WINDOW_CHUNKED for a chunked one; AARCH64_WINDOW_LINEAR_4G for a linear one of
@@ -141,6 +188,8 @@ typedef struct {
     // The counting build's counts (AARCH64_SHADOW_COUNTERS), of the threads that left translated
     // code since.
     uint64_t counts[AARCH64_COUNT_KINDS];
+    // Shared translations (share.h): units adopted and published, exits, and the rest.
+    ShadowShareStats share;
 } AArch64ShadowStats;
 
 // The engine of one guest address space: what it translated of the guest code in host->memory, and
@@ -251,7 +300,8 @@ void aarch64_shadow_thread_fork(AArch64ThreadState *child, const AArch64ThreadSt
 void aarch64_shadow_close(AArch64ShadowSpace *engine);
 void aarch64_shadow_rebind(AArch64ShadowSpace *engine, const AArch64ShadowHost *host);
 // In the child of a fork whose banks did not survive it (macOS's MAP_JIT): the engine starts over,
-// in a host write scope when `host_writes`.
+// in a host write scope when `host_writes`. It shares no translations any more: the host gives a
+// new process's engine its banks.
 void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes);
 
 // regs->v points at state->saved_v: the vector registers are not copied. SP is the guest's (in a
