@@ -47,7 +47,9 @@ enum RootfsQuery {
     ROOTFS_QUERY_COUNT,
 };
 
-enum { ROOT_MOUNT, HOME_MOUNT, TMP_MOUNT, ROOTFS_MOUNT_COUNT };
+enum { ROOT_MOUNT, HOME_MOUNT, TMP_MOUNT, VOLUME_MOUNT, ROOTFS_MOUNT_COUNT };
+// The longest guest path a mount of the launcher's is at (ProxyFs.prefix, with its NUL).
+enum { ROOTFS_PREFIX_MAX = 64 };
 
 // A directory of one launcher mount: a host descriptor of it, or -1 for the mount's root. The
 // descriptor is borrowed for the request.
@@ -76,6 +78,7 @@ typedef struct {
         char path[ROOTFS_PATH_MAX]; // READLINK, DESCRIBE and SOCKET_NAME, NUL-terminated
         struct {
             unsigned present, writable, immutable; // one bit per mount
+            char volume[ROOTFS_PREFIX_MAX];        // where VOLUME_MOUNT is, when it is present
         } mounts;
     };
 } RootfsReply;
@@ -106,14 +109,23 @@ typedef struct {
 typedef struct {
     RootfsMount mounts[ROOTFS_MOUNT_COUNT];
     char scratch[64]; // broker-owned /tmp, removed at teardown
+    char volume[ROOTFS_PREFIX_MAX]; // VOLUME_MOUNT's prefix
 } Rootfs;
 
-// Mount the guest root, optional /root, and in an instance, /tmp. A supplied scratch directory
-// belongs to the launcher. Otherwise the broker creates and removes its own scratch directory.
-// The root is writable only with ELFRUN_WRITABLE_ROOT=1; with
-// ELFRUN_ROOT_CACHE=immutable instead, nothing changes it while the guest runs. Returns 0, or
-// -1 with errno set.
-int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance, const char *scratch_directory);
+// What an instance's guest sees of the host's directories: its root, /root (NULL: none), and one
+// more directory at a guest path of its own (NULL: none).
+typedef struct {
+    const char *root, *home;
+    int writable_root; // also with ELFRUN_WRITABLE_ROOT=1
+    const char *volume, *volume_guest;
+    int volume_writable;
+} RootfsConfig;
+
+// Mount the guest root, optional /root and volume, and /tmp. A supplied scratch directory belongs
+// to the launcher. Otherwise the broker creates and removes its own scratch directory. The root
+// is writable only as `config` says; with ELFRUN_ROOT_CACHE=immutable instead, nothing changes
+// it while the guest runs. Returns 0, or -1 with errno set.
+int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_directory);
 void rootfs_destroy(Rootfs *fs);
 
 // Answers the file system queries; `nodes` are checked already. Returns 0 or a negative Linux errno.

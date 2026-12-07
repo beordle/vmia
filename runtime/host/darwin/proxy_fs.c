@@ -196,7 +196,7 @@ const KernelFsOps proxy_fs_ops = {
 };
 
 int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *files) {
-    static const char *const prefixes[ROOTFS_MOUNT_COUNT] = {"/", "/root", "/tmp"};
+    static const char *const prefixes[ROOTFS_MOUNT_COUNT] = {"/", "/root", "/tmp", NULL};
     RootfsReply reply = {0};
     int unused;
     RootfsRequest request = {.query = ROOTFS_MOUNTS, .nodes = {{-1, 0}, {-1, 0}}, .socket = -1};
@@ -204,7 +204,9 @@ int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *fil
     for (int mount = 0; mount < ROOTFS_MOUNT_COUNT; ++mount) {
         if (!(reply.mounts.present & (1u << mount))) continue;
         fs[mount] = (ProxyFs){.channel = channel, .mount = mount};
-        strcpy(fs[mount].prefix, prefixes[mount]);
+        const char *prefix = mount == VOLUME_MOUNT ? reply.mounts.volume : prefixes[mount];
+        if (strnlen(prefix, sizeof(fs[mount].prefix)) == sizeof(fs[mount].prefix)) return -LINUX_EIO;
+        strcpy(fs[mount].prefix, prefix);
         unsigned flags = reply.mounts.writable & (1u << mount) ? 0 : KERNEL_MOUNT_READ_ONLY;
         KernelFsLayer layer = {&proxy_fs_ops, &fs[mount], ROOT_NODE};
         if (reply.mounts.immutable & (1u << mount)) {
@@ -213,7 +215,7 @@ int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *fil
             layer = (KernelFsLayer){&kernel_indexfs_ops, &fs[mount].index, kernel_indexfs_root(&fs[mount].index)};
             flags = KERNEL_MOUNT_READ_ONLY;
         }
-        if (!kernel_files_mount(files, prefixes[mount], layer.ops, layer.fs, layer.root, flags))
+        if (!kernel_files_mount(files, fs[mount].prefix, layer.ops, layer.fs, layer.root, flags))
             return -LINUX_ENOMEM;
     }
     return 0;
