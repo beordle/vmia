@@ -255,6 +255,30 @@ static void check_path_groups(void) {
     CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/sample/segment"), -LINUX_EINVAL);
 }
 
+static void check_path_component(void) {
+    // The native compiler uses opcode 2 for the delimiter after [^/]+.
+    enum { PATTERN_OFFSET = 50 };
+    static const uint8_t pattern[] = {
+        0x44, '/', 'f', 'o', 'o', '/', 0x0f, 0x0b, 1, 0x30, 0xff, 0, 0x2e, 0x0f,
+        0x02, '/', 0x0f, 0x45, 's', 'e', 'c', 'r', 'e', 't', 0x0f, 0, 0x0f, 0x0a,
+    };
+    uint8_t bytes[PATTERN_OFFSET + sizeof(pattern)] = {0};
+    memcpy(bytes, bytecode, PATTERN_OFFSET - 2);
+    bytes[25] = DARWIN_SANDBOX_PATH;
+    bytes[PATTERN_OFFSET - 2] = sizeof(pattern);
+    memcpy(bytes + PATTERN_OFFSET, pattern, sizeof(pattern));
+    DarwinSandboxProfile profile;
+    CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/foo/a/secret"), 0);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/foo/Long.One/SECRET"), 0);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/foo/a/b/secret"), 1);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/foo//secret"), 1);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/foo/secret"), 1);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/foo/a/secret-more"), 1);
+    bytes[PATTERN_OFFSET - 2] = 15; // Missing the delimiter operand.
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/elsewhere"), -LINUX_EINVAL);
+}
+
 static void check_platform_attribute(void) {
     enum { NODE_OFFSET = 408, PROCESS_ATTRIBUTE = 43, IS_PLATFORM_BINARY = 4 };
     uint8_t bytes[NODE_OFFSET + 24] = {[2] = 3, [4] = 195};
@@ -313,6 +337,7 @@ int main(void) {
     check_wide_alternative();
     check_byte_class();
     check_path_groups();
+    check_path_component();
     DarwinSandboxProfile profile;
     CHECK_EQ(darwin_sandbox_profile_decode(bytecode, sizeof(bytecode), &profile), 0);
     CHECK_EQ(decision(&profile, "svc.a"), 0);
