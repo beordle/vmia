@@ -791,7 +791,8 @@ static int64_t finish_vfork(KernelTask *task, int64_t pid) {
 // A signal's default action ended the vfork child the thread runs (kernel_vfork_killed), as the
 // thread delivered it with the guest's registers at `regs`: the child becomes a host process only
 // to die of it, and the thread goes on as the parent, its clone returning the child's pid, with
-// its own signals delivered (and stopped for, kernel_signal_park). Called with the delivery's locks held, which grow to all of them.
+// its own signals delivered (and stopped for, kernel_signal_park). Called with the delivery's
+// locks held, which grow to all of them.
 static void end_killed_vfork(KernelTask *task, GuestContext *regs) {
     int signal = kernel_vfork_killed(task->process);
     kernel_lock_release(task);
