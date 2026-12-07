@@ -1000,3 +1000,30 @@ int64_t kernel_rt_tgsigqueueinfo(KernelTask *task, int64_t tgid, int64_t tid, ui
     if ((int32_t)tid <= 0 || (int32_t)tgid <= 0) return -LINUX_EINVAL;
     return queue_info(task, HOST_SIGNAL_THREAD, tgid, tid, signal, info);
 }
+
+int64_t kernel_signal_pid(KernelTask *task, int32_t pid, KernelSignalScope scope, uint64_t signal, uint64_t info) {
+    KernelProcess *process = task->process;
+    int32_t visible = kernel_ptable_pid_visible(kernel_cred_table(process), process->pid, pid);
+    if (!visible) return -LINUX_ESRCH;
+    LinuxSignalfdSiginfo queued;
+    if (info) {
+        LinuxSigInfo in;
+        if (guest_copy_in(process->memory, info, &in, sizeof(in))) return -LINUX_EFAULT;
+        if (in.signo != (int32_t)signal) return -LINUX_EINVAL;
+        // Only the kernel sends the codes from 0 up, and tkill's, to another thread or to a group.
+        if ((pid != task->tid || scope == KERNEL_SIGNAL_TO_GROUP) && (in.code >= 0 || in.code == LINUX_SI_TKILL))
+            return -LINUX_EPERM;
+        kernel_siginfo_decode(&in, &queued, 0);
+    } else {
+        queued = sent_by(task, scope == KERNEL_SIGNAL_TO_THREAD ? LINUX_SI_TKILL : LINUX_SI_USER);
+    }
+    switch (scope) {
+    case KERNEL_SIGNAL_TO_THREAD: return send_from(task, HOST_SIGNAL_THREAD, visible, visible, signal, &queued);
+    case KERNEL_SIGNAL_TO_GROUP: {
+        int64_t group = kernel_job_control(task, JOB_GET_GROUP, visible, 0);
+        if (group <= 0) return group < 0 ? group : -LINUX_ESRCH;
+        return send_from(task, HOST_SIGNAL_PROCESS, -group, 0, signal, &queued);
+    }
+    default: return send_from(task, HOST_SIGNAL_PROCESS, visible, 0, signal, &queued);
+    }
+}

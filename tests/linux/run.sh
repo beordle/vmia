@@ -71,6 +71,8 @@ sh "$runtime/tools/build_linux.sh" "$out"
 # Fork while the other threads are blocked in system calls, one of each kind; check K's leak checks
 # see what a call held that the child no longer has an owner for (core/task/call_memory.h).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/fork_blocked.c" -o "$out/fork_blocked"
+# pidfds: pidfd_open, CLONE_PIDFD, poll, waitid(P_PIDFD), pidfd_send_signal (core/task/pidfd.h).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/pidfd.c" -o "$out/pidfd"
 # A jobserver loop as GNU make's: waits with pselect6's, ppoll's and epoll_pwait's mask.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jobserver.c" -o "$out/jobserver"
 # The vDSO's clocks against the system calls (core/task/vdso.h).
@@ -199,12 +201,14 @@ done
 expect spawn-host 0 "$out/spawn"
 expect fork-blocked-host 0 timeout 60 "$out/fork_blocked"
 expect exec-blocked-host 0 timeout 60 "$out/fork_blocked" exec
+expect pidfd-host 0 timeout 60 "$out/pidfd"
 expect proc-fdinfo-host 0 "$out/proc_fdinfo"
 expect poll-normal-readiness-host 0 "$out/poll_normal_readiness"
 
 # The engine (runtime/host/linux/engine.h) runs the programs.
 expect shadow-fork-blocked 0 timeout 60 "$worker" "$out/fork_blocked"
 expect shadow-exec-blocked 0 timeout 60 "$worker" "$out/fork_blocked" exec
+expect shadow-pidfd 0 timeout 60 "$worker" "$out/pidfd"
 expect shadow-proc-fdinfo 0 "$worker" "$out/proc_fdinfo"
 expect shadow-eventfd-write-size 0 "$worker" "$out/eventfd_write_size"
 expect shadow-epoll-nested-edge 0 "$worker" "$out/epoll_nested_edge"

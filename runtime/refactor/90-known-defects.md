@@ -150,7 +150,7 @@
 | --- | --- | --- |
 | 资源和计时 | `setrlimit`（`getitimer`、`setitimer`、`alarm` 和两个架构的 `timer_create` 一族已在 core，31-timers.md；`getrusage`、`sysinfo`、`getpriority`、`setpriority` 已路由，见"应用矩阵"） | `times`、`clock_settime`、`clock_adjtime`、`settimeofday`、`adjtimex` |
 | 调度和内存 | `mlock`、`munlock`、`mlockall`、`munlockall`、`modify_ldt`、`set_thread_area`、`get_thread_area` | `sched_rr_get_interval`、`sched_setattr`、`sched_getattr`、`mlock2`、`mbind`、`set_mempolicy`、`get_mempolicy`、`migrate_pages`、`move_pages`、`remap_file_pages`、`pkey_*`、`mseal`、`map_shadow_stack` |
-| 线程和进程 | `set_robust_list`、`get_robust_list`、`capget`、`capset` | `execveat`、`pidfd_open`、`pidfd_send_signal`、`pidfd_getfd`、`process_vm_readv`、`process_vm_writev`、`kcmp`、`unshare`、`setns`、`futex_waitv`、`futex_wait`、`futex_wake`、`futex_requeue`、`restart_syscall`、`ptrace`、`seccomp`、`setfsuid`、`setfsgid`、`personality`；aarch64 另缺 `setregid` |
+| 线程和进程 | `set_robust_list`、`get_robust_list`、`capget`、`capset` | `execveat`、`pidfd_getfd`、`process_vm_readv`、`process_vm_writev`、`kcmp`、`unshare`、`setns`、`futex_waitv`、`futex_wait`、`futex_wake`、`futex_requeue`、`restart_syscall`、`ptrace`、`seccomp`、`setfsuid`、`setfsgid`、`personality`；aarch64 另缺 `setregid` |
 | 文件 | — | `sendfile`、`vmsplice`、`copy_file_range`、`close_range`、`sync`、`syncfs`、`sync_file_range`、`readahead`、`fadvise64`、`name_to_handle_at`、`open_by_handle_at`、`fanotify_*`、`*xattrat`、`cachestat` |
 | I/O 和事件 | — | `epoll_pwait2`、`io_setup` 一族、`io_uring_*` |
 | IPC | SysV 的 `shm*`、`sem*`、`msg*` | `mq_*` |
@@ -405,7 +405,7 @@ Objects whose state Linux shares between processes but a worker keeps per proces
 | tmpfs open file descriptions and FIFOs (G3) | Linux x86-64 and Windows x64 share regular descriptions and FIFO buffers across processes. macOS ARM64 shares regular descriptions on /dev/shm and passes them through AF_UNIX socketpairs | Attach macOS FIFO buffers to the shared instance |
 | Locks core keeps (G4) | tmpfs locks share the instance table on Linux x86-64 and Windows x64, as do Windows x64 disk locks. macOS OFD locks are still process-local | Give macOS a shared instance (G11) |
 | No SysV IPC or POSIX message queues on the Linux and Windows workers (G7) | `ENOSYS` | `core/ipc/sysvipc.c` in the instance |
-| Other processes' attributes and per-process limits (G9) | `prlimit` of another pid `EPERM`, `setpriority` `ENOSYS`, `setrlimit` keeps only `RLIMIT_CORE`, no pidfd, `/proc/PID/fd` of another process `EACCES` | rlimits and priorities in the process table |
+| Other processes' attributes and per-process limits (G9) | `prlimit` of another pid `EPERM`, `setpriority` `ENOSYS`, `setrlimit` keeps only `RLIMIT_CORE`, `/proc/PID/fd` of another process `EACCES`; pidfds (04-kernel.md, 4f "pidfd") have no `PIDFD_GET_INFO`, `pidfd_getfd` or `PIDFD_THREAD`, and a `/proc/PID` directory used as one names its pid by number alone | rlimits and priorities in the process table |
 | inotify never fires (G10) | `core/sys_misc.c` `inotify_init_guest` | A watch table by object identity beside the dcache journal |
 
 ## Process locks (23-roadmap.md 1.2)

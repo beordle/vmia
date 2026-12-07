@@ -17,6 +17,7 @@
 #include "core/task/timer.h"
 #include "core/task/sys_task.h"
 #include "core/task/sys_signal.h"
+#include "core/task/pidfd.h"
 #include "core/task/signalfd.h"
 #include "syscall_table.h"
 #include "core/task/vfork.h"
@@ -179,7 +180,8 @@ static int64_t robust_list(KernelTask *task, const GuestHost *host, GuestOperati
 }
 
 static int64_t waitid_guest(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
-    return kernel_process_table(task->process) ? kernel_waitid(task, args) : operate(task, host, GUEST_WAITID, args);
+    return kernel_process_table(task->process) ? kernel_waitid(task, host->files, args)
+                                               : operate(task, host, GUEST_WAITID, args);
 }
 
 // A tid word clone writes: 4 bytes, aligned, writable.
@@ -214,14 +216,17 @@ int64_t kernel_clone_guest(KernelTask *task, const GuestHost *host, KernelCloneA
     if ((flags & KERNEL_CLONE_PARENT_SETTID) && !tid_word(memory, request.parent_tid)) return -LINUX_EFAULT;
     if ((flags & (KERNEL_CLONE_CHILD_SETTID | KERNEL_CLONE_CHILD_CLEARTID)) && !tid_word(memory, request.child_tid))
         return -LINUX_EFAULT;
+    if ((flags & KERNEL_CLONE_PIDFD) && !tid_word(memory, request.pidfd)) return -LINUX_EFAULT;
     // x86-64 CLONE_SETTLS sets FS.base. Reject an address outside the guest's
     // low canonical range before reserving a task or creating a host child.
     if ((flags & KERNEL_CLONE_SETTLS) && task->process->machine == GUEST_X86_64 &&
         request.tls >= (UINT64_C(1) << 47)) return -LINUX_EPERM;
     if (kernel_process_table(task->process)) {
         CloneHost clone = {host};
-        return kernel_clone_task(task, &request, kind, create_task, &clone);
+        return kernel_clone_task(task, host->files, &request, kind, create_task, &clone);
     }
+    // A pidfd needs the instance's process table (core/task/pidfd.h).
+    if (flags & KERNEL_CLONE_PIDFD) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_PARENT) && !kernel_cred_table(task->process)) return -LINUX_EINVAL;
     const uint64_t args[6] = {flags, request.stack, request.parent_tid, request.child_tid, request.tls};
     int64_t tid = operate(task, host, kind == KERNEL_TASK_THREAD ? GUEST_CLONE_THREAD : GUEST_FORK, args);
@@ -1029,6 +1034,9 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 278: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETRANDOM, args)};
     case 279: return (GuestSyscallResult){.value = memfd_create(task, host, args)};
     case 291: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATX, args)};
+    case 424: return (GuestSyscallResult){.value = kernel_pidfd_send_signal(task, host->files, args[0], args[1], args[2],
+                                                                            args[3])};
+    case 434: return (GuestSyscallResult){.value = kernel_pidfd_open(task, host->files, args[0], args[1])};
     case 435: return (GuestSyscallResult){.value = clone3_syscall(task, host, args)};
     case 436: return (GuestSyscallResult){.value = close_range_guest(task, host, args)};
     case 439: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCESSAT, args)};
@@ -1319,6 +1327,9 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 327: return (GuestSyscallResult){.value = io_vectors_at(task, host, args, 0, 1)};
     case 328: return (GuestSyscallResult){.value = io_vectors_at(task, host, args, 1, 1)};
     case 332: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATX, args)};
+    case 424: return (GuestSyscallResult){.value = kernel_pidfd_send_signal(task, host->files, args[0], args[1], args[2],
+                                                                            args[3])};
+    case 434: return (GuestSyscallResult){.value = kernel_pidfd_open(task, host->files, args[0], args[1])};
     case 435: return (GuestSyscallResult){.value = clone3_syscall(task, host, args)};
     case 436: return (GuestSyscallResult){.value = close_range_guest(task, host, args)};
     case 222: return (GuestSyscallResult){.value = kernel_sys_timer_create(task, args[0], args[1], args[2])};

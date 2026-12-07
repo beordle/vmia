@@ -248,6 +248,10 @@ typedef struct KernelFileOps {
     // kernel_file_anon_name). Returns 0 or a negative Linux errno; NULL or an error leaves the
     // file without a name of its own.
     int (*describe)(void *obj, char *out, size_t cap);
+    // The lines of its own that /proc/PID/fdinfo/N shows for the file after Linux's common ones (a
+    // pidfd's "Pid:" and "NSpid:"), as process `observer` (canonical) sees them: written
+    // NUL-terminated, each line ending in a newline. Returns 0 or a negative Linux errno. Optional.
+    int (*fdinfo)(void *obj, int32_t observer, char *out, size_t cap);
     // The host file that does this file's I/O, for a kernel file that keeps one (a FUSE
     // passthrough open, core/fs/fuse/fusefs.c): what a mapping of the file maps
     // (guest_resource_host_file). Optional: NULL, or NULL returned, when there is none.
