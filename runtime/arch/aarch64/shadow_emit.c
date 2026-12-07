@@ -90,6 +90,7 @@ typedef struct {
     uintptr_t fixed_bias;
     int redirect_low_window;
     int immutable;
+    int ahead_of_time; // AArch64TranslateRequest.ahead_of_time
     int overflow;
     int full; // the code did not fit in `cap` words (part of overflow)
     const GuestCpuModel *cpu;
@@ -98,6 +99,13 @@ typedef struct {
 
 uint32_t aarch64_encode_b(int64_t delta_words) {
     return 0x14000000u | ((uint32_t)delta_words & 0x03ffffffu);
+}
+
+int aarch64_link_direct_exit(uint32_t *branch, uintptr_t at, uintptr_t target) {
+    int64_t delta = ((int64_t)target - (int64_t)at) / 4;
+    if ((target - at) % 4 || delta < -(INT64_C(1) << 25) || delta >= INT64_C(1) << 25) return -1;
+    *branch = aarch64_encode_b(delta);
+    return 0;
 }
 
 static void emit_bank_stub(uint32_t *out, unsigned save_reg, unsigned scratch_off, uintptr_t target) {
@@ -647,7 +655,7 @@ static void emit_ret_pop(EmitCtx *c, unsigned reg) {
 // the guest can write, whose branches the engine does not link.
 
 static int inline_site_wanted(const EmitCtx *c, const SiteStub *site) {
-    return c->immutable && (site->kind == SITE_BR || site->kind == SITE_BLR) && site->target.slot < 0 &&
+    return c->immutable && !c->ahead_of_time && (site->kind == SITE_BR || site->kind == SITE_BLR) && site->target.slot < 0 &&
            site->target.reg != 31;
 }
 
@@ -1481,7 +1489,9 @@ static void emit_cross_stubs(EmitCtx *c) {
         CrossStub stub = c->cross[i];
         size_t stub_idx = c->len;
         c->out[stub.hot_branch_idx] = aarch64_encode_b((int64_t)stub_idx - (int64_t)stub.hot_branch_idx);
-        if (c->immutable) {
+        // A page translated ahead of time: its branch is linked as it is laid out, or looks its
+        // target up here, as a writable page's (AArch64TranslateRequest.ahead_of_time).
+        if (c->immutable && !c->ahead_of_time) {
             emit(c, str_x28(16, FN_SCRATCH0));
             emit(c, adr_x16(c, stub.hot_branch_idx));
             emit_mov_imm64(c, 26, stub.target_guest_pc);
@@ -1594,7 +1604,7 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
         .guest_page = req->guest_page, .bank_base = req->bank_base,
         .shadow_base = req->shadow_base, .fixed_bias = req->fixed_bias,
         .redirect_low_window = req->redirect_low_window, .immutable = req->immutable,
-        .overflow = 0, .cpu = req->cpu, .isa = req->isa,
+        .ahead_of_time = req->ahead_of_time, .overflow = 0, .cpu = req->cpu, .isa = req->isa,
     };
 
     for (size_t w = 0; w < FN_CODE_WORDS; ++w) {
@@ -1609,20 +1619,28 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
     emit_cross_stubs(&ctx);
     emit_low_mem_stubs(&ctx);
 
+    AArch64DirectExit *exits = NULL;
+    if (req->ahead_of_time && !ctx.overflow && ctx.cross_count) {
+        exits = malloc(ctx.cross_count * sizeof(*exits));
+        if (!exits) ctx.overflow = 1;
+        for (size_t i = 0; exits && i < ctx.cross_count; ++i)
+            exits[i] = (AArch64DirectExit){.branch_offset = ctx.cross[i].hot_branch_idx * 4,
+                                           .target_pc = ctx.cross[i].target_guest_pc};
+    }
     free(intra);
     free(cross);
     free(low_mem);
     free(sites);
     free(misses);
     if (ctx.overflow) {
-        free(buf); free(stub_pcs_tmp);
+        free(buf); free(stub_pcs_tmp); free(exits);
         return ctx.full && cap < FN_MAX_TRANSLATION_WORDS ? 1 : -1;
     }
 
     AArch64OffsetMap offsets = save_word_offsets(ctx.word_offsets);
     AArch64LowStubPC *stub_pcs = ctx.stub_pc_count ? malloc(ctx.stub_pc_count * sizeof(AArch64LowStubPC)) : NULL;
     if ((!offsets.compact && !offsets.words16 && !offsets.words32) || (ctx.stub_pc_count && !stub_pcs)) {
-        aarch64_offset_map_free(offsets); free(stub_pcs); free(buf); free(stub_pcs_tmp);
+        aarch64_offset_map_free(offsets); free(stub_pcs); free(buf); free(stub_pcs_tmp); free(exits);
         return -1;
     }
     if (ctx.stub_pc_count) memcpy(stub_pcs, stub_pcs_tmp, ctx.stub_pc_count * sizeof(AArch64LowStubPC));
@@ -1631,6 +1649,7 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
     *out = (AArch64TranslateResult){
         .code = buf, .code_bytes = ctx.len * 4, .main_code_bytes = main_code_bytes,
         .offsets = offsets, .stub_pcs = stub_pcs, .stub_pc_count = ctx.stub_pc_count,
+        .exits = exits, .exit_count = exits ? ctx.cross_count : 0,
     };
     return 0;
 }

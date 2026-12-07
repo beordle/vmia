@@ -183,7 +183,24 @@ typedef struct {
     // The bytes of code there is room for at shadow_base; 0: FN_MAX_TRANSLATION_WORDS words, what
     // any page fits in.
     size_t max_code_bytes;
+    // Non-zero for a page translated ahead of time (with `immutable`), whose code nothing writes
+    // once it is placed, as a host that forbids writing code (iOS) requires: its BR and BLR have no
+    // inline target site (shadow_emit.c, "Inline target sites", which the engine learns by
+    // rewriting it), and the stub of each direct branch out of the page looks its target up, as a
+    // writable page's does, instead of asking the engine to link the branch (FN_BANK_DIRECT). The
+    // branches out are reported (AArch64TranslateResult.exits): whoever lays the translations out
+    // links them there (aarch64_link_direct_exit), before anything runs. Decided as the page is
+    // translated: the code of a page without it is the same, word for word.
+    int ahead_of_time;
 } AArch64TranslateRequest;
+
+// A direct branch out of a page translated ahead of time: the B at branch_offset bytes from the
+// translation's start, which goes to the branch's stub until it is linked, and the guest pc it goes
+// to.
+typedef struct {
+    uint32_t branch_offset;
+    uint64_t target_pc;
+} AArch64DirectExit;
 
 typedef struct {
     uint32_t *code;              // caller frees with free()
@@ -192,6 +209,10 @@ typedef struct {
     AArch64OffsetMap offsets; // FN_CODE_WORDS entries; caller frees with aarch64_offset_map_free()
     AArch64LowStubPC *stub_pcs;  // sorted cold stub guest-word map; caller frees with free()
     size_t stub_pc_count;
+    // The page's direct branches out, when it was translated ahead of time
+    // (AArch64TranslateRequest.ahead_of_time); NULL otherwise. Caller frees with free().
+    AArch64DirectExit *exits;
+    size_t exit_count;
 } AArch64TranslateResult;
 
 // Assembly entrypoints provided by shadow_entry.S
@@ -219,6 +240,12 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *state, uint64_t next
 uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_pc, uint64_t kind);
 
 uint32_t aarch64_encode_b(int64_t delta_words);
+
+// Links a direct branch out of a page translated ahead of time (AArch64DirectExit): `branch` is
+// its B, which lies at host address `at` once placed, and `target` the translation of its target
+// pc. 0 when linked; -1 when the target is out of the B's ±128 MiB, and the branch keeps going to
+// its stub, which looks the target up.
+int aarch64_link_direct_exit(uint32_t *branch, uintptr_t at, uintptr_t target);
 
 // ---- Inline target sites (shadow_emit.c, "Inline target sites"; ../inline_site.h) ----------------
 //
