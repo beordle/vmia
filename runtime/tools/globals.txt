@@ -6,6 +6,7 @@ abi/cpu_model.c host_cpu host  the host CPU, probed once
 abi/cpu_model.c probed host  whether host_cpu is probed
 abi/cpu_model.c reading host  a probe under way
 arch/x86_64/shadow_emit.c ignored host  a sink for discarded bytes
+arch/x86_64/window.c ignored host  the same sink, emit_fixup's, for the fixups of window.c
 arch/x86_64/shadow_emit.c x86_table_hash host  the lookup table's hash, chosen for the host CPU
 arch/x86_64/window.c x86_window_state_offset host  where the host's thread-local state pointer is from its FS base
 cli/main.c command host  the command line this host process was started with

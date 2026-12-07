@@ -25,6 +25,19 @@
 //     the guest's, like every other register: the engines convert as a thread leaves and enters.
 //   - A translation made for a window is made for that mode only: what the translators emit
 //     without it is the same, byte for byte (tests/arch/*/test_digest.c).
+//   - Faults are the guest instruction's: a fault anywhere in the code a translator emits for one
+//     guest instruction is that instruction's, with the guest's registers as they were at its start
+//     (and what a string instruction had done by then). The engine has one mechanism for it, the
+//     fault fixups of the translation (x86-64: X86FaultFixup), which say where a guest register the
+//     code set aside is. A translator meets the rule the cheapest way its architecture allows:
+//       aarch64: the code works in the engine's own registers (x26..x28), and a guest register
+//                changes only after the instruction's last access, so there is nothing to record;
+//       x86-64:  no register is free, so the code borrows guest registers, and records a fixup
+//                at each access it makes while one is borrowed. Probing an access first instead
+//                would not do: a store cannot be probed without writing (and a write of the same
+//                value races with other threads), nor a REP string instruction, which may fault
+//                part of the way through.
+//     tests/linux/window_fault.c checks it against the host kernel.
 //
 // A chunked window's tables, which translated code reads (x86-64: GS holds `delta`):
 //   - delta[c] for chunk c, and after the 2^(GUEST_WINDOW_ADDRESS_BITS - shift) chunks a guard that

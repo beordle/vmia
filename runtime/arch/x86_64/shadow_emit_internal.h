@@ -55,6 +55,11 @@ typedef struct {
     // Added to each fixup's rsp_adjust (emit_fixup): where the translation of a 32-bit instruction
     // has moved RSP already when it emits a rewritten access.
     int32_t fixup_rsp_bias;
+    // A guest register an enclosing rewrite of the instruction (window.c) has set aside while it
+    // emits one that addresses memory itself (x86_emit_chunked_operand): each fixup emit_fixup
+    // records restores it too, from [RSP + disp] as the instruction's translation started.
+    struct { uint8_t reg; int32_t disp; } held;
+    int held_count;
 } X86Emit;
 
 // Records that the host instruction emitted next may fault for the guest instruction being
@@ -66,12 +71,15 @@ static inline X86FaultFixup *emit_fixup(X86Emit *e, int32_t rsp_adjust) {
     X86FaultFixup *f = &e->fixups[e->fixup_count++];
     *f = (X86FaultFixup){.guest_offset = e->guest_offset, .shadow_offset = (uint16_t)e->len,
                          .rsp_adjust = rsp_adjust + e->fixup_rsp_bias};
+    if (e->held_count)
+        f->restore[f->restore_count++] = (X86FixupRestore){.reg = e->held.reg, .kind = X86_RESTORE_STACK,
+                                                           .disp = e->held.disp + rsp_adjust};
     return f;
 }
 
-static inline void fixup_restore(X86FaultFixup *f, unsigned reg, int in_stage, int32_t disp) {
+static inline void fixup_restore(X86FaultFixup *f, unsigned reg, X86RestoreKind kind, int32_t disp) {
     if (f->restore_count == X86_FIXUP_RESTORES) return;
-    f->restore[f->restore_count++] = (X86FixupRestore){.reg = (uint8_t)reg, .in_stage = (uint8_t)in_stage, .disp = disp};
+    f->restore[f->restore_count++] = (X86FixupRestore){.reg = (uint8_t)reg, .kind = (uint8_t)kind, .disp = disp};
 }
 
 static inline void eb(X86Emit *e, uint8_t b) {

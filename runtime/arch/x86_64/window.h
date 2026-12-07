@@ -20,6 +20,11 @@
 //   - 32-bit code, a string instruction with 32-bit addresses (67: EDI cannot hold the host address
 //     of its destination, which takes no prefix) and ENTER with a 16-bit operand (which compilers do
 //     not emit) raise SIGILL.
+//   - Faults (arch/window.h): each access made while the mode has a guest register borrowed, or
+//     made a host address, gets a fault fixup that puts it back (window.c, Held). LEAVE keeps the
+//     guest's RSP in r11 for it, the one rewrite that costs instructions for its fixup. A chunked
+//     window's table load for a stack pointer past the guest's 47 bits (mov rsp, r) faults in the
+//     table's guard with none, and ends the process; the CPU would fault at the stack's first use.
 
 #include <stdint.h>
 
