@@ -161,11 +161,45 @@ static void check_byte_class(void) {
     CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/foo/3.txt"), -LINUX_EOPNOTSUPP);
 }
 
+static void check_path_groups(void) {
+    // Compiled by macOS for (subpath "/sample/segment"), (literal "/other/tag"),
+    // and (regex #"/needle$") in the same allow rule.
+    enum { PATTERN_OFFSET = 50 };
+    static const uint8_t pattern[] = {
+        0x06, 0x40, '/', 0xa4,
+        0x4d, 's', 'a', 'm', 'p', 'l', 'e', '/', 's', 'e', 'g', 'm', 'e', 'n', 't',
+        0x86, 0x40, '/', 0x80, 0x0a, 0, 0x8e, 0x0a,
+        0x48, 'o', 't', 'h', 'e', 'r', '/', 't', 'a', 'g', 0x82, 0, 0x80, 0x0a,
+        0x05, 0x03, '/', 0x0f, 0x45, 'n', 'e', 'e', 'd', 'l', 'e', 0x0f, 0, 0x0f, 0x0a,
+    };
+    uint8_t bytes[PATTERN_OFFSET + sizeof(pattern)] = {0};
+    memcpy(bytes, bytecode, PATTERN_OFFSET - 2);
+    bytes[25] = DARWIN_SANDBOX_PATH;
+    bytes[PATTERN_OFFSET - 2] = sizeof(pattern);
+    memcpy(bytes + PATTERN_OFFSET, pattern, sizeof(pattern));
+    DarwinSandboxProfile profile;
+    CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/sample/segment"), 0);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/sample/segment/test"), 0);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/sample/segments"), 1);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/other/tag"), 0);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/other/tag/test"), 1);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/needle/subdir/NEEDLE"), 0);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/needle/subdir/needles"), 1);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/subdir/preneedle"), 1);
+    bytes[sizeof(bytes) - 1] = 0x07; // A successful earlier group cannot hide an unsupported opcode.
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/other/tag"), -LINUX_EOPNOTSUPP);
+    bytes[sizeof(bytes) - 1] = 0x0a;
+    bytes[PATTERN_OFFSET + 25] = 0xff; // Branch target past the end of the group.
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/sample/segment"), -LINUX_EINVAL);
+}
+
 int main(void) {
     check_admission();
     check_path();
     check_wide_alternative();
     check_byte_class();
+    check_path_groups();
     DarwinSandboxProfile profile;
     CHECK_EQ(darwin_sandbox_profile_decode(bytecode, sizeof(bytecode), &profile), 0);
     CHECK_EQ(decision(&profile, "svc.a"), 0);

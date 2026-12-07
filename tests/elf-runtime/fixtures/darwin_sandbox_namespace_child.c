@@ -56,7 +56,7 @@ static int install_policy(const char *directory) {
         "(literal \"%s/metadata-blocked/script\")) "
         "(allow process-exec-interpreter (literal \"/usr/bin/true\")) "
         "(deny process-exec-interpreter (literal \"/usr/bin/false\")) "
-        "(deny file-read* (literal \"/vmia-xattr-restricted\")) "
+        "(deny file-read* (literal \"/vmia-xattr-restricted\") (regex #\"/vmia-xattr-pattern$\")) "
         "(allow file-read-data file-read-metadata)",
         directory, directory, directory, directory, directory, directory, directory, directory);
     if (length < 0 || (size_t)length >= sizeof(source)) return 1;
@@ -110,6 +110,7 @@ static int verify_xattrs(int restricted) {
            sandbox_check(getpid(), "file-read-xattr", SANDBOX_FILTER_PATH, "/vmia-xattr-restricted") != 1 ||
            fgetxattr(restricted, attribute, NULL, 0, 0, 0) != -1 || errno != EPERM ||
            getxattr("/vmia-xattr-restricted", attribute, NULL, 0, 0, 0) != -1 || errno != EPERM ||
+           getxattr("/vmia-xattr-pattern", attribute, NULL, 0, 0, 0) != -1 || errno != EPERM ||
            getxattr("/vmia-xattr-alias", attribute, NULL, 0, 0, 0) != -1 || errno != EPERM ||
            getxattr("/vmia-xattr-alias", attribute, NULL, 0, 0, XATTR_NOFOLLOW) != -1 || errno != ENOATTR ||
            close(restricted);
