@@ -374,7 +374,7 @@ int main(int argc, char **argv) {
     kernel_current = &main_thread.thread.task;
     worker.threads = 1;
     lock_process();
-    if (darwin_guest_init(&worker.memory, WORKER_BROKER_FD, &engine, &worker.lock, 0))
+    if (darwin_guest_init(&worker.memory, NULL, WORKER_BROKER_FD, &engine, &worker.lock, 0))
         return report("cannot initialize the guest process");
     worker.host = darwin_guest_host;
     worker.host.operation = operation;

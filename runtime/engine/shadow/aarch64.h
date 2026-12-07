@@ -123,6 +123,11 @@ typedef struct {
     // makes reach the one copy every view runs; a bank's header (its first
     // SHADOW_SHARED_HEADER_BYTES) is the engine's own, there.
     const ShadowSharedBanks *shared;
+    // Optional: the thread is to end (KernelTask.exiting: another thread's execve ends it, or its
+    // process ends alone, refactor/22-single-process.md, section 15), found at its safe point with
+    // the host's lock held: the host ends it there, as a system call's GUEST_EXIT_THREAD would, and
+    // does not return. NULL: the thread runs on until it next reaches the kernel.
+    void (*ended)(AArch64ThreadState *state) __attribute__((noreturn));
 } AArch64ShadowHost;
 
 // ---- Shared translations (aarch64.c, "Shared translations"; refactor/27-shared-translations.md,
