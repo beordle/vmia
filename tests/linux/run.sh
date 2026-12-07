@@ -1215,6 +1215,15 @@ window_mode() { # normal | linear | chunked
     chunked) ELFRUN_WINDOW=chunked && export ELFRUN_WINDOW ;;
     esac
 }
+# RSP's own arithmetic (LEA from RSP into RSP among it) and its reads as a value, natively and in
+# each guest window mode, where RSP is the host's address of the guest's stack (arch/window.h).
+expect stack-pointer-host 0 "$out/smoke" stack-pointer
+for mode in normal linear chunked; do
+    window_mode "$mode"
+    expect "shadow-stack-pointer-$mode" 0 $run --root / "$out/smoke" stack-pointer
+    window_mode normal
+    expect_line "shadow-stack-pointer-$mode" stdout 'stack-pointer ok'
+done
 for from in normal linear chunked; do
     for to in normal linear chunked; do
         test_name=shadow-snapshot-window-$from-$to
