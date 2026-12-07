@@ -4,6 +4,7 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/xattr.h>
 
 #if defined(__APPLE__)
 
@@ -54,7 +55,9 @@ static int install_policy(const char *directory) {
         "(deny process-exec (literal \"/usr/bin/true\") (literal \"/parent\") "
         "(literal \"%s/metadata-blocked/script\")) "
         "(allow process-exec-interpreter (literal \"/usr/bin/true\")) "
-        "(deny process-exec-interpreter (literal \"/usr/bin/false\"))",
+        "(deny process-exec-interpreter (literal \"/usr/bin/false\")) "
+        "(deny file-read* (literal \"/vmia-xattr-restricted\")) "
+        "(allow file-read-data file-read-metadata)",
         directory, directory, directory, directory, directory, directory, directory, directory);
     if (length < 0 || (size_t)length >= sizeof(source)) return 1;
     char *error = NULL;
@@ -94,6 +97,22 @@ static int verify_controls(int fd, int root) {
     uint64_t status;
     return fsctl("/", ROOT_DEVICE_STATUS, &status, 0) != -1 || errno != EPERM ||
            ffsctl(root, ROOT_DEVICE_STATUS, &status, 0) != -1 || errno != EPERM || close(root);
+}
+
+static int verify_xattrs(int restricted) {
+    const char *attribute = "com.example.vmia.attribute";
+    char value[12];
+    return getxattr("/vmia-xattr-open", attribute, NULL, 0, 0, 0) != 6 ||
+           getxattr("/vmia-xattr-open", attribute, value, sizeof(value), 0, 0) != 6 ||
+           memcmp(value, "sample", 6) ||
+           getxattr("/vmia-xattr-open", attribute, value, 1, 0, 0) != -1 || errno != ERANGE ||
+           getxattr("/vmia-xattr-open", "user.vmia.vfs-fixture", NULL, 0, 0, 0) != -1 || errno != ENOATTR ||
+           sandbox_check(getpid(), "file-read-xattr", SANDBOX_FILTER_PATH, "/vmia-xattr-restricted") != 1 ||
+           fgetxattr(restricted, attribute, NULL, 0, 0, 0) != -1 || errno != EPERM ||
+           getxattr("/vmia-xattr-restricted", attribute, NULL, 0, 0, 0) != -1 || errno != EPERM ||
+           getxattr("/vmia-xattr-alias", attribute, NULL, 0, 0, 0) != -1 || errno != EPERM ||
+           getxattr("/vmia-xattr-alias", attribute, NULL, 0, 0, XATTR_NOFOLLOW) != -1 || errno != ENOATTR ||
+           close(restricted);
 }
 
 static int verify_creation(int parent, int restricted) {
@@ -245,7 +264,10 @@ int main(void) {
         create_script("restricted-interpreter", "#!/usr/bin/false\n") ||
         create_script("metadata-blocked/script", "#!/usr/bin/true\n")) return 3;
 
-    if (install_policy(directory)) return 4;
+    int with_xattr = open("/vmia-xattr-restricted", O_RDONLY | O_CLOEXEC);
+    if (with_xattr < 0 || fgetxattr(with_xattr, "com.example.vmia.attribute", NULL, 0, 0, 0) != 10 ||
+        install_policy(directory)) return 4;
+    if (verify_xattrs(with_xattr)) return 29;
     if (verify_controls(metadata, root)) return 27;
     if (sandbox_check(getpid(), "process-exec-interpreter", SANDBOX_FILTER_PATH, "/usr/bin/true") ||
         sandbox_check(getpid(), "process-exec-interpreter", SANDBOX_FILTER_PATH, "/usr/bin/false") != 1 ||
@@ -309,6 +331,9 @@ int main(void) {
     if (fd < 0 || futimens(fd, times) != -1 || errno != EPERM ||
         ioctl(fd, TIOCSWINSZ, &size) != -1 || errno != EPERM || close(fd)) return 1;
     if (execl("/parent", "parent", (char *)NULL) != -1 || errno != EPERM) return 2;
+    if (getxattr("/vmia-xattr-open", "com.example.vmia.attribute", NULL, 0) != 6 ||
+        getxattr("/vmia-xattr-restricted", "com.example.vmia.attribute", NULL, 0) != -1 || errno != EPERM)
+        return 3;
     return utimensat(AT_FDCWD, "metadata-blocked/linux-keep", times, 0) != -1 || errno != EPERM ||
            unlink("blocked/keep") != -1 || errno != EPERM ||
            open("create-blocked/linux-new", O_CREAT | O_WRONLY, 0600) != -1 || errno != EPERM ||

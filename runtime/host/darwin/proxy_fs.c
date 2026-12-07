@@ -33,6 +33,7 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
     int error = call(fs, ROOTFS_OPEN, dir, path, kflags & ~(uint64_t)KOPEN_CLOEXEC, mode, &reply, &fd);
     if (error) return error;
     if (fd < 0) return -LINUX_EIO;
+    if (kflags & KOPEN_PATH) return darwin_proxy_file(fd, fs, kflags, &out->resource);
     // The launcher opened it without waiting; the open file is shared with it, and takes the
     // guest's flag now.
     int flags = fcntl(fd, F_GETFL);
@@ -317,4 +318,25 @@ int proxy_fs_file_utimens(const ProxyFs *fs, int fd, const KernelTimespec times[
     RootfsReply reply;
     int unused;
     return -rootfs_call(fs->channel, &request, &reply, &unused);
+}
+
+int64_t proxy_fs_file_getxattr(const ProxyFs *fs, int fd, const char *name, void *out, size_t capacity) {
+    RootfsReply reply;
+    int value;
+    int error = call(fs, ROOTFS_GETXATTR_FD, (KernelFsNode){.handle = (uintptr_t)(intptr_t)fd}, name,
+                     capacity, 0, &reply, &value);
+    if (error) return error;
+    if (!capacity || !reply.xattr_size) {
+        if (value >= 0) close(value);
+        return (int64_t)reply.xattr_size;
+    }
+    if (value < 0) return -LINUX_EIO;
+    if (reply.xattr_size > capacity) {
+        close(value);
+        return -LINUX_EIO;
+    }
+    ssize_t size;
+    do { size = pread(value, out, (size_t)reply.xattr_size, 0); } while (size < 0 && errno == EINTR);
+    close(value);
+    return size == (ssize_t)reply.xattr_size ? size : -LINUX_EIO;
 }

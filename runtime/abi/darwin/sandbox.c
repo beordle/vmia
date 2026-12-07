@@ -195,6 +195,7 @@ unsigned darwin_sandbox_shm_operation(const char *name) {
 unsigned darwin_sandbox_path_operation(const char *name) {
     if (!strcmp(name, "file-map-executable")) return DARWIN_SANDBOX_FILE_MAP_EXECUTABLE;
     if (!strcmp(name, "file-ioctl")) return DARWIN_SANDBOX_FILE_IOCTL;
+    if (!strcmp(name, "file-read-xattr")) return DARWIN_SANDBOX_FILE_READ_XATTR;
     if (!strcmp(name, "process-exec-interpreter")) return DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER;
     return 0;
 }
@@ -217,6 +218,10 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
     uint8_t required[OPERATIONS] = {
         [DARWIN_SANDBOX_FILE_IOCTL] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_MAP_EXECUTABLE] = PATH_RULE,
+        // The compiler also applies the family rule to data, metadata and xattr reads.
+        // Data and metadata rules still require unconditional allowance.
+        [DARWIN_SANDBOX_FILE_READ] = PATH_RULE,
+        [DARWIN_SANDBOX_FILE_READ_XATTR] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_FLAGS] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_UNLINK] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_CREATE] = CREATE_RULE,

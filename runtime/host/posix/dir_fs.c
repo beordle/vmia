@@ -357,6 +357,14 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
     int error = walk_lazily(fs, dir, path, follow, !(kflags & KOPEN_PATH), &walk);
     for (int again = 0; !error; again = 1) {
         int nofollow = walk.nofollow ? O_NOFOLLOW : 0;
+#ifdef __APPLE__
+        if (kflags & KOPEN_PATH) {
+            flags |= O_EVTONLY;
+            // O_SYMLINK opens the link itself. The host rejects it combined with O_NOFOLLOW.
+            if (nofollow) nofollow = O_SYMLINK;
+            flags &= ~O_NOFOLLOW;
+        }
+#endif
         // Opening a FIFO waits for the other end.
         block_begin(fs);
         int fd = openat(walk_top(&walk), walk.name, flags | nofollow, (mode_t)(mode & 07777));

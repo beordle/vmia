@@ -168,6 +168,8 @@ typedef struct KernelFileOps {
     int (*chown)(void *obj, uint32_t uid, uint32_t gid, uint32_t mode);
     // As KernelFsOps.utimens: UTIME_NOW already replaced, KERNEL_UTIME_OMIT kept.
     int (*utimens)(void *obj, const KernelTimespec times[2]);
+    // Read the attribute of this open file. Size zero queries the value's length.
+    int64_t (*getxattr)(void *obj, const char *name, void *out, size_t size);
     // Advisory locks that the file takes in the host, so that other processes see them: flock(2)
     // with LINUX_LOCK_* `operation`, and the fcntl lock commands LINUX_F_GETLK .. LINUX_F_OFD_SETLKW
     // with a Linux struct flock (core/fd/file_lock.h), which a GETLK command fills in. A wait drops
