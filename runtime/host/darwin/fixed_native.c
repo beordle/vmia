@@ -989,6 +989,12 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
             dprintf(engine.diagnostic_fd, "elfrun Darwin abort: %s\n", reason);
         trace_darwin_frames("abort", arch->saved_x[29]);
     }
+    if (engine.trace && number == 136) {
+        char path[DARWIN_PATH_MAX];
+        if (!guest_copy_string(engine.memory, arch->saved_x[0], path, sizeof(path)))
+            dprintf(engine.diagnostic_fd, "elfrun Darwin mkdir path=%s -> %lld worker=%d\n",
+                    path, (long long)result.value, getpid());
+    }
     if (engine.trace && number == 244 && result.value < 0) {
         char path[DARWIN_PATH_MAX];
         uint64_t descriptor[18] = {0};

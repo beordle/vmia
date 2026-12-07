@@ -41,7 +41,7 @@ int kernel_process_start(KernelTask *task, int64_t host, int64_t host_thread, co
 void kernel_process_show(KernelProcess *process, const KernelExec *program) {
     KernelProcessTable *table = kernel_process_table(process);
     if (table && process->pid > 0)
-        kernel_ptable_set_program(table, process->pid, program->path, program->program, program->argc, program->argv);
+        kernel_ptable_set_program(table, process->pid, program->path, program->program, program->argc, program->argv, NULL);
 }
 
 void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t host_thread) {

@@ -46,6 +46,7 @@ enum RootfsQuery {
     ROOTFS_SOCKET_CONNECT_INODE, // guest sockaddr, inode key, socket
     ROOTFS_LOOKUP,   // one component and, if requested, an owned directory node
     ROOTFS_ROOT_DEVICE_STATUS, // read-only boot volume query on the configured lower root
+    ROOTFS_CHOWN,    // node, path, guest owner, mode, flags (nonzero: do not follow)
     ROOTFS_QUERY_COUNT,
 };
 
@@ -63,7 +64,7 @@ typedef struct {
     RootfsNode nodes[2];
     const char *paths[2];
     uint64_t flags;
-    uint32_t mode;
+    uint32_t mode, uid, gid;
     KernelTimespec times[2];
     int socket; // ROOTFS_SOCKET_BIND and ROOTFS_SOCKET_CONNECT; -1 otherwise
 } RootfsRequest;

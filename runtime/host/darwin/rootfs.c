@@ -229,6 +229,7 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
     }
     case ROOTFS_SYMLINK: return dir_fs_ops.symlink(dir, request->paths[1], at, path);
     case ROOTFS_CHMOD: return dir_fs_ops.chmod(dir, at, path, request->mode, nonzero);
+    case ROOTFS_CHOWN: return dir_fs_ops.chown(dir, at, path, request->uid, request->gid, request->mode, nonzero);
     case ROOTFS_TIMES: return dir_fs_ops.utimens(dir, at, path, request->times, nonzero);
     case ROOTFS_CHMOD_FD:
         if (node.fd < 0) return -LINUX_EBADF;

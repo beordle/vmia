@@ -798,7 +798,8 @@ void darwin_guest_show_program(const KernelProgram *program) {
     kernel_program_show(&vfs, program);
     if (process.host_user_namespaces)
         kernel_ptable_set_program(kernel_cred_table(&process), process.pid, program->exec.path,
-                                  program->exec.program, program->exec.argc, program->exec.argv);
+                                  program->exec.program, program->exec.argc, program->exec.argv,
+                                  program->darwin_macho ? program->darwin_executable.uuid : NULL);
 }
 
 // The guest's mount table: the launcher's host directories, the kernel's file systems over them,

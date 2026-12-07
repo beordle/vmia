@@ -759,6 +759,7 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             .host = host, .host_thread = host_thread, .start_ns = (uint64_t)kernel_clock_monotonic_ns(),
             .identity = identity, .group_identity = identity,
             .core_limit = KERNEL_PID_CORE_LIMIT_DEFAULT, .dumpable = KERNEL_PID_DUMPABLE_DEFAULT,
+            .darwin_parent_identity = parent ? parent->identity : 0,
         };
         if (creator) {
             record->pgid = creator->pgid;
@@ -768,6 +769,8 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             memcpy(record->darwin_coalitions.id, creator->darwin_coalitions.id, sizeof(record->darwin_coalitions.id));
             record->darwin_responsible_pid = creator->darwin_responsible_pid;
             record->darwin_responsible_identity = creator->darwin_responsible_identity;
+            memcpy(record->darwin_executable_uuid, creator->darwin_executable_uuid,
+                   sizeof(record->darwin_executable_uuid));
             record->terminal = creator->terminal;
             record->cred = creator->cred;
             record->pid_namespace = creator->pid_namespace;
@@ -1149,7 +1152,7 @@ static void remove_threads(KernelPidTable *records, int32_t pid) {
 }
 
 int kernel_ptable_set_program(KernelProcessTable *table, int32_t pid, const char *comm, const char *exe,
-                              size_t argc, char *const argv[]) {
+                              size_t argc, char *const argv[], const uint8_t *darwin_uuid) {
     KernelPidProgram program = {0};
     size_t length = exe ? strlen(exe) : 0;
     if (length < sizeof(program.exe)) memcpy(program.exe, exe, length);
@@ -1167,6 +1170,8 @@ int kernel_ptable_set_program(KernelProcessTable *table, int32_t pid, const char
     if (process) {
         *program_of(table->records, process) = program;
         if (comm) copy_comm(process->comm, comm);
+        if (darwin_uuid) memcpy(process->darwin_executable_uuid, darwin_uuid, sizeof(process->darwin_executable_uuid));
+        else memset(process->darwin_executable_uuid, 0, sizeof(process->darwin_executable_uuid));
     }
     int published = process ? publish_process_event(table->records, process, KERNEL_PROC_EXEC, 0) : 0;
     unlock(table);
@@ -1803,6 +1808,29 @@ int kernel_ptable_get(KernelProcessTable *table, int32_t id, KernelPidRecord *ou
     if (record) memcpy(out, record, sizeof(*out));
     unlock(table);
     return record ? 0 : -LINUX_ESRCH;
+}
+
+int kernel_ptable_visible_process(KernelProcessTable *table, int32_t observer, int32_t pid, int include_zombie,
+                                  const KernelCredentials *same_user, KernelPidRecord *out) {
+    if (pid <= 0) return -LINUX_ESRCH;
+    KernelPidTable *records = table->records;
+    lock(table);
+    const KernelPidNamespace *ns = pidns_for(records, observer);
+    const KernelPidRecord *record = find_process(records, pidns_resolve(records, ns, pid));
+    int result = -LINUX_ESRCH;
+    if (record && (include_zombie || record->state != KERNEL_PID_ZOMBIE)) {
+        result = -LINUX_EPERM;
+        if (!same_user || same_user->euid == record->cred.euid ||
+            kernel_userns_capable(&records->user_namespaces, same_user, record->cred.user_namespace, KERNEL_CAP_SYS_PTRACE)) {
+            memcpy(out, record, sizeof(*out));
+            out->id = pid;
+            out->parent = pidns_visible(records, ns, record->parent);
+            out->pgid = pidns_group(records, ns, record->pgid, 0, 0);
+            result = 0;
+        }
+    }
+    unlock(table);
+    return result;
 }
 
 int kernel_ptable_list(KernelProcessTable *table, int32_t after, int threads, int32_t *ids, int max) {

@@ -51,7 +51,7 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 18,
+    KERNEL_PID_TABLE_VERSION = 19,
     KERNEL_PROC_WATCHES = 1024,
     KERNEL_DARWIN_COALITION_TYPES = 2,
     KERNEL_DARWIN_COALITIONS = 4096,
@@ -161,6 +161,8 @@ typedef struct {
     KernelDarwinCoalitionMembership darwin_coalitions;
     int32_t darwin_responsible_pid;
     uint64_t darwin_responsible_identity; // attribution survives exit without aliasing a recycled PID
+    uint64_t darwin_parent_identity; // original parent, even after reparenting
+    uint8_t darwin_executable_uuid[16];
 } KernelPidRecord;
 
 // Identity retained for a native exit observer after the guest stops owning the process.
@@ -425,7 +427,7 @@ void kernel_ptable_remove_thread(KernelProcessTable *table, int32_t tid);
 // executable's path `exe`, and its arguments, kept as far as they fit (KernelPidProgram).
 // 0 or -ESRCH.
 int kernel_ptable_set_program(KernelProcessTable *table, int32_t pid, const char *comm, const char *exe,
-                              size_t argc, char *const argv[]);
+                              size_t argc, char *const argv[], const uint8_t *darwin_uuid);
 // Thread or process `id` took the name `name` (PR_SET_NAME), cut to KERNEL_PID_COMM - 1 bytes.
 int kernel_ptable_set_comm(KernelProcessTable *table, int32_t id, const char *name);
 // Thread `tid` of process `pid` called execve, which ended the other threads: the process takes
@@ -486,6 +488,9 @@ int32_t kernel_ptable_parent(KernelProcessTable *table, int32_t pid);
 void kernel_ptable_children_cpu(KernelProcessTable *table, int32_t pid, uint64_t *user_ns, uint64_t *system_ns);
 // A copy of the record of `id`: 0, or -ESRCH.
 int kernel_ptable_get(KernelProcessTable *table, int32_t id, KernelPidRecord *out);
+// Resolve and read a process in the observer's namespace. Returned id, parent and pgid are visible IDs.
+int kernel_ptable_visible_process(KernelProcessTable *table, int32_t observer, int32_t pid, int include_zombie,
+                                  const KernelCredentials *same_user, KernelPidRecord *out);
 // The ids of the processes (threads too with `threads`) from `after` up, in order, at most `max`:
 // how many. For /proc.
 int kernel_ptable_list(KernelProcessTable *table, int32_t after, int threads, int32_t *ids, int max);
