@@ -117,6 +117,16 @@ static int fs_chmod(void *opaque, KernelFsNode dir, const char *path, uint32_t m
     return call(opaque, ROOTFS_CHMOD, dir, path, nofollow != 0, mode, &reply, NULL);
 }
 
+static int fs_chown(void *opaque, KernelFsNode dir, const char *path, uint32_t uid, uint32_t gid, uint32_t mode, int nofollow) {
+    const ProxyFs *fs = opaque;
+    RootfsRequest request = {.query = ROOTFS_CHOWN, .nodes = {node_at(fs, dir), {-1, fs->mount}},
+                             .paths = {path, ""}, .flags = nofollow != 0, .mode = mode, .uid = uid, .gid = gid,
+                             .socket = -1};
+    RootfsReply reply;
+    int file;
+    return -rootfs_call(fs->channel, &request, &reply, &file);
+}
+
 static int fs_utimens(void *opaque, KernelFsNode dir, const char *path, const KernelTimespec times[2],
                       int nofollow) {
     const ProxyFs *fs = opaque;
@@ -202,6 +212,7 @@ const KernelFsOps proxy_fs_ops = {
     .link = fs_link,
     .symlink = fs_symlink,
     .chmod = fs_chmod,
+    .chown = fs_chown,
     .utimens = fs_utimens,
     .describe = fs_describe,
     .describe_file = fs_describe_file,

@@ -419,6 +419,29 @@ static int darwin_set_audit_info(KernelTask *task, uint64_t address, uint64_t le
     return 0;
 }
 
+static int darwin_set_effective_id(KernelTask *task, KernelIdType type, uint32_t id) {
+    uint32_t wanted = kernel_cred_canonical_id(task, type, id);
+    if (wanted == UINT32_MAX) return -LINUX_EINVAL;
+    KernelCredentials cred = *kernel_task_cred(task);
+    uint32_t root = kernel_cred_canonical_id(task, KERNEL_UID_MAP, 0);
+    uint32_t real = type == KERNEL_UID_MAP ? cred.uid : cred.gid;
+    uint32_t saved = type == KERNEL_UID_MAP ? cred.suid : cred.sgid;
+    if (wanted != real && wanted != saved && cred.euid != root) return -LINUX_EPERM;
+    int error = type == KERNEL_UID_MAP ? kernel_cred_setresuid(&cred, UINT32_MAX, wanted, UINT32_MAX, root) :
+                                       kernel_cred_setresgid(&cred, UINT32_MAX, wanted, UINT32_MAX);
+    if (error) return error;
+    if (!memcmp(&cred, kernel_task_cred(task), sizeof(cred))) return 0;
+    for (KernelTask *thread = task->process->tasks; thread; thread = thread->next_task) {
+        kernel_cred_commit(thread, &cred);
+        thread->secure_exec = 1;
+    }
+    return 0;
+}
+
+static int darwin_display_bridge_allowed(const KernelTask *task) {
+    return !kernel_ptable_darwin_external_root(kernel_cred_table(task->process));
+}
+
 static DarwinAuditInfo darwin_audit_query(KernelTask *task, const DarwinHost *darwin) {
     enum { HEADLESS = 1, GRAPHICS = 2, HAS_GRAPHICS_ACCESS = 0x10 };
     DarwinAbiState *state = &task->process->darwin;
@@ -426,7 +449,7 @@ static DarwinAuditInfo darwin_audit_query(KernelTask *task, const DarwinHost *da
     if (!state->audit_graphics) {
         uint32_t endpoint = 0;
         state->audit_graphics = HEADLESS;
-        if (darwin->display_service_lookup && darwin->service_release &&
+        if (darwin_display_bridge_allowed(task) && darwin->display_service_lookup && darwin->service_release &&
             !darwin->display_service_lookup(DARWIN_DISPLAY_WINDOWSERVER_ACTIVE, &endpoint) && endpoint) {
             darwin->service_release(endpoint);
             state->audit_graphics = GRAPHICS;
@@ -1985,7 +2008,8 @@ static int darwin_task_info(KernelTask *task, uint64_t address, uint32_t local, 
 
 static int64_t darwin_proc_info(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
     enum { PIDINFO = 2, SETCONTROL = 5, SELFSET_THREADNAME = 2, THREAD_NAME_MAX = 64,
-           BSD_INFO = 3, UNIQUE_ID = 17, BSD_UNIQUE = 18, LP64 = 0x10, RUNNING = 2 };
+           BSD_INFO = 3, UNIQUE_ID = 17, BSD_UNIQUE = 18, LP64 = 0x10, INEXIT = 4,
+           RUNNING = 2, STOPPED = 4, ZOMBIE = 5 };
     if (args[0] == SETCONTROL && args[2] == SELFSET_THREADNAME) {
         if (args[1] != (uint64_t)kernel_getpid(task)) return -LINUX_EINVAL;
         char name[THREAD_NAME_MAX] = {0};
@@ -1997,24 +2021,39 @@ static int64_t darwin_proc_info(KernelTask *task, const GuestHost *host, const u
     }
     if (args[0] != PIDINFO || (args[2] != BSD_INFO && args[2] != UNIQUE_ID && args[2] != BSD_UNIQUE))
         return -LINUX_ENOSYS;
-    if (args[1] != (uint64_t)kernel_getpid(task)) return -LINUX_ESRCH;
+    size_t size = args[2] == UNIQUE_ID ? sizeof(DarwinProcUniqueInfo) :
+                  args[2] == BSD_INFO ? sizeof(DarwinProcBsdInfo) : sizeof(DarwinProcBsdUniqueInfo);
+    if (args[5] < size) return -LINUX_ENOMEM;
+    if (!args[1] || args[1] > INT32_MAX) return -LINUX_ESRCH;
+    int32_t visible = (int32_t)args[1];
+    const int self = visible == kernel_getpid(task);
     KernelProcessTable *table = kernel_cred_table(task->process);
-    int32_t pid = task->process->pid;
-    int32_t parent = table ? kernel_ptable_parent(table, pid) : 0;
-    DarwinProcBsdUniqueInfo info = {.unique = {.identity = darwin_process_identity(table, pid)}};
-    if (parent > 0 && kernel_getppid(task) > 0)
-        info.unique.parent_identity = darwin_process_identity(table, parent);
+    const KernelCredentials *caller = kernel_task_cred(task);
+    KernelPidRecord record = {.id = visible, .state = KERNEL_PID_RUNNING, .cred = *caller};
+    if (table) {
+        const KernelCredentials *same_user = self || args[2] == UNIQUE_ID ? NULL : caller;
+        int error = kernel_ptable_visible_process(table, task->process->pid, visible, args[3] != 0, same_user, &record);
+        if (error) return error;
+    } else if (self) {
+        record.identity = (uint32_t)task->process->pid;
+        memcpy(record.darwin_executable_uuid, task->process->darwin.executable_uuid, sizeof(record.darwin_executable_uuid));
+    } else {
+        return -LINUX_ESRCH;
+    }
+    DarwinProcBsdUniqueInfo info = {.unique = {.identity = record.identity}};
+    if (record.parent || visible != 1) info.unique.parent_identity = record.darwin_parent_identity;
     info.unique.version = (int32_t)darwin_pid_version(info.unique.identity);
     info.unique.parent_version = (int32_t)darwin_pid_version(info.unique.parent_identity);
-    memcpy(info.unique.executable_uuid, task->process->darwin.executable_uuid, sizeof(info.unique.executable_uuid));
+    memcpy(info.unique.executable_uuid, record.darwin_executable_uuid, sizeof(info.unique.executable_uuid));
 
     if (args[2] != UNIQUE_ID) {
-        const KernelCredentials *cred = kernel_task_cred(task);
+        const KernelCredentials *cred = self ? caller : &record.cred;
         DarwinProcBsdInfo *bsd = &info.bsd;
-        bsd->flags = LP64;
-        bsd->status = RUNNING;
-        bsd->pid = (uint32_t)kernel_getpid(task);
-        bsd->parent_pid = (uint32_t)kernel_getppid(task);
+        bsd->flags = LP64 | (record.exiting || record.state == KERNEL_PID_ZOMBIE ? INEXIT : 0);
+        bsd->status = record.state == KERNEL_PID_STOPPED ? STOPPED : record.state == KERNEL_PID_ZOMBIE ? ZOMBIE : RUNNING;
+        if (record.state == KERNEL_PID_ZOMBIE) bsd->exit_status = kernel_darwin_wait_status(record.status);
+        bsd->pid = (uint32_t)record.id;
+        bsd->parent_pid = (uint32_t)record.parent;
         bsd->uid = kernel_cred_guest_id(task, KERNEL_UID_MAP, cred->euid);
         bsd->gid = kernel_cred_guest_id(task, KERNEL_GID_MAP, cred->egid);
         bsd->real_uid = kernel_cred_guest_id(task, KERNEL_UID_MAP, cred->uid);
@@ -2022,12 +2061,12 @@ static int64_t darwin_proc_info(KernelTask *task, const GuestHost *host, const u
         bsd->saved_uid = kernel_cred_guest_id(task, KERNEL_UID_MAP, cred->suid);
         bsd->saved_gid = kernel_cred_guest_id(task, KERNEL_GID_MAP, cred->sgid);
         bsd->terminal = UINT32_MAX;
-        for (int fd = guest_fd_next(host->files, 0); fd >= 0; fd = guest_fd_next(host->files, fd + 1))
-            ++bsd->open_files;
-        KernelPidRecord record;
-        if (table && !kernel_ptable_get(table, pid, &record)) {
-            memcpy(bsd->comm, record.comm, sizeof(bsd->comm));
-            bsd->pgid = (uint32_t)kernel_ptable_group_visible(table, pid, record.pgid, 0);
+        if (self)
+            for (int fd = guest_fd_next(host->files, 0); fd >= 0; fd = guest_fd_next(host->files, fd + 1))
+                ++bsd->open_files;
+        memcpy(bsd->comm, record.comm, sizeof(bsd->comm));
+        bsd->pgid = (uint32_t)record.pgid;
+        if (record.start_ns) {
             int64_t started = kernel_clock_realtime_ns() - (kernel_clock_monotonic_ns() - (int64_t)record.start_ns);
             if (started > 0) {
                 bsd->start_seconds = (uint64_t)started / 1000000000;
@@ -2036,8 +2075,6 @@ static int64_t darwin_proc_info(KernelTask *task, const GuestHost *host, const u
         }
     }
     const void *data = args[2] == UNIQUE_ID ? (const void *)&info.unique : &info;
-    size_t size = args[2] == UNIQUE_ID ? sizeof(info.unique) : args[2] == BSD_INFO ? sizeof(info.bsd) : sizeof(info);
-    if (args[5] < size) return -LINUX_ENOMEM;
     int error = guest_copy_out(task->process->memory, args[4], data, size);
     return error ? error : (int64_t)size;
 }
@@ -2086,7 +2123,7 @@ static int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin, uint
 
     uint32_t endpoint = 0;
     int status = DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
-    if (service && darwin->display_service_lookup && darwin->service_release)
+    if (service && darwin_display_bridge_allowed(task) && darwin->display_service_lookup && darwin->service_release)
         status = darwin->display_service_lookup(service, &endpoint);
     DarwinPort *port = NULL;
     if (!status) {
@@ -3661,6 +3698,23 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         call.number = 35;
         break;
     case 12: call.number = 49; break;          // chdir
+    case 16: case 364: // chown, lchown
+        call.args[3] = args[2];
+        call.args[2] = args[1];
+        call.args[1] = args[0];
+        call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
+        call.args[4] = number == 364 ? KERNEL_AT_SYMLINK_NOFOLLOW : 0;
+        call.number = 54;
+        break;
+    case 468: // fchownat
+        if (args[4] & ~(uint64_t)DARWIN_AT_SYMLINK_NOFOLLOW) {
+            result.value = -LINUX_EINVAL;
+            break;
+        }
+        if ((int)args[0] == DARWIN_AT_FDCWD) call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
+        call.args[4] = args[4] & DARWIN_AT_SYMLINK_NOFOLLOW ? KERNEL_AT_SYMLINK_NOFOLLOW : 0;
+        call.number = 54;
+        break;
     case 20: call.number = 172; break;         // getpid
     case 24: call.number = 174; break;         // getuid
     case 25: call.number = 175; break;         // geteuid
@@ -3735,11 +3789,20 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
             call.number = 25;
         }
         break;
+    case 136: // mkdir
+        call.args[2] = args[1];
+        call.args[1] = args[0];
+        call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
+        call.number = 34;
+        break;
     case 147: // setsid has no arguments
         call.args[0] = call.args[1] = 0;
         call.number = 157;
         break;
     case 153: case 414: call.number = 67; break; // pread, pread_nocancel
+    case 182: case 183: // setegid, seteuid
+        result.value = darwin_set_effective_id(task, number == 182 ? KERNEL_GID_MAP : KERNEL_UID_MAP, (uint32_t)args[0]);
+        break;
     case 194: case 195:                       // getrlimit, setrlimit
         result.value = darwin_resource_limit(task, host, &call, number == 195);
         call.number = 0;

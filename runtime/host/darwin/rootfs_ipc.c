@@ -25,7 +25,7 @@ typedef struct {
     uint32_t node_fds; // bit i: node i comes with a descriptor
     uint32_t lengths[2];
     uint64_t flags;
-    uint32_t mode;
+    uint32_t mode, uid, gid;
     KernelTimespec times[2];
 } RootfsPacket;
 
@@ -107,7 +107,8 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
         .magic = ROOTFS_REQUEST_MAGIC, .query = query,
         .mounts = {request->nodes[0].mount, request->nodes[1].mount},
         .lengths = {(uint32_t)first_length, (uint32_t)next_length},
-        .flags = request->flags, .mode = request->mode, .times = {request->times[0], request->times[1]},
+        .flags = request->flags, .mode = request->mode, .uid = request->uid, .gid = request->gid,
+        .times = {request->times[0], request->times[1]},
     }};
     int fds[4];
     size_t count = 0;
@@ -165,7 +166,8 @@ static int unpack(const Rootfs *fs, const RootfsMessage *message, size_t bytes, 
         memchr(payload + first, 0, second - 1))
         return EINVAL;
     *request = (RootfsRequest){.query = query, .paths = {payload, payload + first}, .flags = packet->flags,
-                               .mode = packet->mode, .times = {packet->times[0], packet->times[1]}, .socket = -1};
+                               .mode = packet->mode, .uid = packet->uid, .gid = packet->gid,
+                               .times = {packet->times[0], packet->times[1]}, .socket = -1};
     size_t used = 1;
     // Only the queries of two paths take a second node.
     int by_inode = query == ROOTFS_SOCKET_BIND_INODE || query == ROOTFS_SOCKET_CONNECT_INODE;

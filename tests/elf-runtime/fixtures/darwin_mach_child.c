@@ -1,6 +1,7 @@
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <libproc.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/mach_vm.h>
@@ -16,6 +17,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "../../../runtime/abi/darwin/wire.h"
+
 extern mach_port_t mk_timer_create(void);
 extern kern_return_t mk_timer_destroy(mach_port_t port);
 extern kern_return_t mk_timer_arm(mach_port_t port, uint64_t deadline);
@@ -25,7 +28,7 @@ extern int responsibility_spawnattrs_setdisclaim(posix_spawnattr_t *attr, int di
 extern pid_t responsibility_get_pid_responsible_for_pid(pid_t pid);
 
 // The public Mach headers omit TASK_ACCESS_PORT.
-enum { TASK_ACCESS_PORT_SELECTOR = 9 };
+enum { TASK_ACCESS_PORT_SELECTOR = 9, PROC_PID_BSD_WITH_UNIQUE_ID = 18 };
 
 static int verify_guarded_descriptors(void) {
     const uint64_t guard = 121, wrong = 122;
@@ -252,6 +255,18 @@ static int bootstrap_proxy(char *path) {
     return 1;
 }
 
+static int verify_peer_process(pid_t pid, const audit_token_t *audit) {
+    DarwinProcBsdUniqueInfo own, peer;
+    if (proc_pidinfo(getpid(), PROC_PID_BSD_WITH_UNIQUE_ID, 0, &own, sizeof(own)) != sizeof(own) ||
+        proc_pidinfo(pid, PROC_PID_BSD_WITH_UNIQUE_ID, 0, &peer, sizeof(peer)) != sizeof(peer)) return 1;
+    static const uint8_t no_uuid[16];
+    return peer.bsd.pid != (uint32_t)pid || peer.bsd.parent_pid != (uint32_t)getpid() ||
+           peer.unique.identity == own.unique.identity || peer.unique.parent_identity != own.unique.identity ||
+           (uint32_t)peer.unique.version != audit->val[7] || peer.unique.parent_version != own.unique.version ||
+           !memcmp(peer.unique.executable_uuid, no_uuid, sizeof(no_uuid)) ||
+           memcmp(peer.unique.executable_uuid, own.unique.executable_uuid, sizeof(no_uuid));
+}
+
 static int verify_port_exec(char *path, int bootstrap) {
     mach_port_t task = mach_task_self(), port;
     if (mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &port) ||
@@ -273,6 +288,7 @@ static int verify_port_exec(char *path, int bootstrap) {
     if (!result && request.header.msgh_id == REGISTERED_PORT_REQUEST && request.value == 42 &&
         request.trailer.msgh_audit.val[5] == (uint32_t)child && request.body.msgh_descriptor_count == 1 &&
         request.port.disposition == MACH_MSG_TYPE_MOVE_SEND && MACH_PORT_VALID(request.port.name)) {
+        int identity_error = verify_peer_process(child, &request.trailer.msgh_audit);
         RegisteredPortMessage reply = {
             .header = {.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
                        .msgh_size = offsetof(RegisteredPortMessage, trailer),
@@ -281,6 +297,7 @@ static int verify_port_exec(char *path, int bootstrap) {
         };
         result = mach_msg(&reply.header, MACH_SEND_MSG, reply.header.msgh_size, 0, MACH_PORT_NULL, 0, MACH_PORT_NULL);
         if (!result) result = move_receive_to(request.port.name);
+        if (!result && identity_error) result = KERN_FAILURE;
     } else {
         result = KERN_FAILURE;
     }
