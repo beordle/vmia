@@ -27,6 +27,8 @@ enum {
     // Linux's si_codes of a signal from a process (kill) and from the kernel, and its first
     // real-time signal.
     SI_USER_ = 0, SI_KERNEL_ = 0x80, SIGRTMIN_ = 32,
+    // The job control signals: the stops, which a SIGCONT cancels (and the other way round).
+    SIGSTOP_ = 19, SIGTSTP_ = 20, SIGTTIN_ = 21, SIGTTOU_ = 22,
     // A pass over the records queues for this many processes at most (signal_group).
     SIGNAL_BATCH = 64,
     // Spins before the lock's holder is checked: each yields once spinning has not been enough.
@@ -1964,6 +1966,10 @@ int kernel_ptable_job(KernelProcessTable *table, int32_t caller_id, enum GuestJo
 
 // ---- Signals between processes ------------------------------------------------------------------
 
+static int stop_signal(int signal) {
+    return signal == SIGSTOP_ || signal == SIGTSTP_ || signal == SIGTTIN_ || signal == SIGTTOU_;
+}
+
 static KernelQueuedSignal *queued_at(KernelPidTable *records, uint32_t link) { return &records->queued[link - 1]; }
 
 // Under the lock: the signals queued for the process of slot `slot` go back to the pool.
@@ -1988,6 +1994,25 @@ int kernel_ptable_queue_signal(KernelProcessTable *table, int32_t pid, int32_t t
     int error = process ? 0 : -LINUX_ESRCH;
     if (process && process->state == KERNEL_PID_ZOMBIE) error = 1; // as if it arrived and was dropped
     KernelQueuedSignals *list = process ? &records->queued_lists[process - records->records] : NULL;
+    // As Linux's prepare_signal decides as a signal is sent: a SIGCONT discards the stops still
+    // on their way, a stop the SIGCONTs, so that what arrives last wins.
+    if (!error && (signal == LINUX_SIGCONT || stop_signal(signal))) {
+        uint32_t *link = &list->head, previous = 0;
+        while (*link) {
+            KernelQueuedSignal *entry = queued_at(records, *link);
+            int other = (int)entry->info.ssi_signo;
+            if (signal == LINUX_SIGCONT ? stop_signal(other) : other == LINUX_SIGCONT) {
+                uint32_t gone = *link;
+                *link = entry->next;
+                entry->next = records->queued_free;
+                records->queued_free = gone;
+            } else {
+                previous = *link;
+                link = &entry->next;
+            }
+        }
+        list->tail = previous;
+    }
     if (!error && signal < SIGRTMIN_) {
         // A standard signal is pending once: one already queued for the same receiver stays.
         for (uint32_t link = list->head; link && !error; link = queued_at(records, link)->next)
