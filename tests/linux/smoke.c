@@ -41,13 +41,16 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/filter.h>
 #include <linux/futex.h>
+#include <linux/seccomp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -3106,6 +3109,58 @@ static void check_special_files(void) {
     rmdir(base);
 }
 
+// A seccomp filter takes effect at the next system call of each thread it reaches, in this process
+// or (copied) in a child, and a vfork child's own stays its own (core/task/observe.h).
+static _Atomic int filter_sibling_denied, filter_sibling_quit;
+
+// Fails `number` with EPERM, lets everything else through.
+static int deny_call(long number, unsigned flags) {
+    struct sock_filter code[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0), // seccomp_data.nr
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)number, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog program = {sizeof(code) / sizeof(code[0]), code};
+    return (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, flags, &program);
+}
+
+static void *filter_sibling(void *argument) {
+    (void)argument;
+    // Busy in system calls the whole time: the filter reaches it between two of them.
+    while (!atomic_load(&filter_sibling_quit))
+        if (syscall(SYS_getppid) < 0 && errno == EPERM) atomic_store(&filter_sibling_denied, 1);
+    return NULL;
+}
+
+static void check_seccomp_reach(void) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        pthread_t sibling;
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || pthread_create(&sibling, NULL, filter_sibling, NULL)) _exit(2);
+        struct timespec pause_ = {0, 20000000};
+        nanosleep(&pause_, NULL);
+        if (deny_call(SYS_getppid, SECCOMP_FILTER_FLAG_TSYNC)) _exit(3);
+        if (syscall(SYS_getppid) != -1 || errno != EPERM) _exit(4);
+        for (int i = 0; i < 500 && !atomic_load(&filter_sibling_denied); ++i) nanosleep(&pause_, NULL);
+        atomic_store(&filter_sibling_quit, 1);
+        pthread_join(sibling, NULL);
+        if (!atomic_load(&filter_sibling_denied)) _exit(5);
+        pid_t child = fork(); // a fork child has the filter
+        if (child == 0) _exit(syscall(SYS_getppid) == -1 && errno == EPERM ? 0 : 6);
+        int status = 0;
+        if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) _exit(7);
+        child = vfork(); // a vfork child's own filter is not its parent's
+        if (child == 0) _exit(deny_call(SYS_getuid, 0) ? 8 : syscall(SYS_getuid) == -1 && errno == EPERM ? 0 : 9);
+        if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) _exit(10);
+        _exit(syscall(SYS_getuid) >= 0 ? 0 : 11);
+    }
+    int status = exit_status(pid);
+    char detail[128];
+    snprintf(detail, sizeof(detail), "a filter reaches a busy sibling (TSYNC) and a fork child, not a vfork child's parent (step %d)", status);
+    report("seccomp-reach", status == 0, detail);
+}
+
 static void check_timers(void) {
     sigset_t blocked, mask;
     sigemptyset(&blocked);
@@ -4601,6 +4656,7 @@ int main(int argc, char **argv) {
     check_close_range();
     check_alarm();
     check_timers();
+    check_seccomp_reach();
     check_special_files();
     check_create_owner_race();
     check_shared_mappings();

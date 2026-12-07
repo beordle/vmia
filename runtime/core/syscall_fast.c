@@ -3,17 +3,13 @@
 #include "core/syscall_fast.h"
 
 #include "core/instance/instance.h"
-#include "core/perf/perf.h"
+#include "core/task/observe.h"
 #include "core/task/task.h"
 
 #include <stdatomic.h>
 
-// Whether the call's way in has nothing to do: no seccomp filter (kernel_seccomp_check), no perf
-// event counting tasks (core/perf/perf.h), no --trace (linux_trace_syscall).
-static int unwatched(const KernelTask *task) {
-    return !atomic_load_explicit(&task->seccomp, memory_order_relaxed) && !kernel_perf_tasks() &&
-           atomic_load_explicit(&linux_trace_silent, memory_order_relaxed);
-}
+// Whether the call's way in has nothing to do: its thread's work word is 0 (core/task/observe.h).
+static int unwatched(const KernelTask *task) { return !kernel_observe_work(task); }
 
 // Whether the call's end has nothing to do. kernel_syscall_exit: a seccomp trap to raise, the flag
 // of a restart to clear, a signal to deliver (one the thread does not block, or a freeze or stop,

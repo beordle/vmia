@@ -137,6 +137,7 @@ static void publish(KernelPerf *perf, KernelPerfEvent *event, unsigned index) {
     if (atomic_load(&shared->used) <= index) atomic_store(&shared->used, index + 1);
     atomic_fetch_add_explicit(&perf->gate->generation, 1, memory_order_release);
     gate_add(perf, event, 1);
+    kernel_ptable_observe(perf->processes, 0); // every thread looks for it (core/task/observe.h)
 }
 
 // The event goes (under the lock): *ring is its ring's name for the host, or -1.
@@ -147,6 +148,7 @@ static void event_free(KernelPerf *perf, KernelPerfEvent *event, int64_t *ring, 
     gate_add(perf, event, -1);
     atomic_store_explicit(&event->id, 0, memory_order_release);
     atomic_fetch_add_explicit(&perf->gate->generation, 1, memory_order_release);
+    kernel_ptable_observe(perf->processes, 0); // the threads it counted no longer go its way
     uint32_t used = atomic_load(&shared->used);
     while (used && !atomic_load(&shared->events[used - 1].id)) --used;
     atomic_store(&shared->used, used);
@@ -173,7 +175,12 @@ static void unmap_retired(KernelPerf *perf) {
 }
 
 static void views_changed(KernelPerf *perf) {
-    if (perf->gate == kernel_perf_local.gate) kernel_perf_local.views = perf->view_count || perf->retired_count;
+    uint32_t views = perf->view_count || perf->retired_count;
+    if (perf->gate == kernel_perf_local.gate && kernel_perf_local.views != views) {
+        kernel_perf_local.views = views;
+        // The process's threads let go of the views at their calls while it has any.
+        if (perf->processes) kernel_ptable_observe(perf->processes, perf->processes->self);
+    }
 }
 
 // Under the views' lock: the view at `index` stops being used; it is unmapped once no producer of
@@ -555,6 +562,14 @@ static void trace(KernelPerf *perf, KernelTask *task, KernelPerfTask *list, cons
         if (period && !(count % period))
             sample(perf, task, event, list->slot[i], call, kind == KERNEL_PERF_SYS_ENTER, result);
     }
+}
+
+int kernel_perf_observes(KernelTask *task) {
+    if (!kernel_perf_tasks()) return 0;
+    KernelPerf *perf = kernel_perf_of(task->process);
+    if (!perf) return 0;
+    KernelPerfTask *list = task_events(perf, task);
+    return list->count || perf->view_count || perf->retired_count;
 }
 
 void kernel_perf_syscall_enter(KernelTask *task, const GuestSyscall *call) {

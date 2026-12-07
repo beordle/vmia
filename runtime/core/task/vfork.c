@@ -211,7 +211,7 @@ void *kernel_vfork_join(KernelTask *task, int64_t *result) {
     // What the child left pending for itself is gone with it; the parent's is the thread's again.
     kernel_signal_queue_clear(&task->pending);
     move_pending(&record->pending, &task->pending);
-    task->tid = record->tid;
+    kernel_task_set_tid(task, record->tid);
     if (memcmp(task->comm, record->comm, sizeof(record->comm))) kernel_task_set_comm(task, record->comm);
     task->signal_mask = record->signal_mask;
     task->altstack = record->altstack;

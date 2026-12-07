@@ -1,4 +1,5 @@
 #include "core/task/seccomp.h"
+#include "core/task/observe.h"
 #include "abi/guest_abi.h"
 #include "core/errno_map.h"
 #include "core/task/sys_cred.h"
@@ -231,6 +232,7 @@ static void set_filter(KernelTask *task, KernelSeccompFilter *filter, int nnp) {
     if (nnp) atomic_store_explicit(&task->seccomp_sync_nnp, 1, memory_order_release);
     kernel_seccomp_retain(filter);
     kernel_seccomp_release(atomic_exchange_explicit(&task->seccomp, filter, memory_order_acq_rel));
+    kernel_observe_mark(task); // its calls go through the filter from the next one on
 }
 
 int64_t kernel_seccomp(KernelTask *task, uint32_t operation, uint32_t flags, uint64_t address) {

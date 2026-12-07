@@ -652,7 +652,8 @@ static int64_t start_inline_vfork(DarwinThread *state, GuestContext *regs, const
     // private table runs its file syscalls through core's descriptor view.
     if (state_save->child.host.files != darwin_guest_host.files)
         state_save->child.host.events = NULL;
-    task->process->pid = task->tid = pid;
+    task->process->pid = pid;
+    kernel_task_set_tid(task, pid);
     if (request->stack) parent->abi->set_stack_pointer(regs, request->stack);
     if (request->flags & KERNEL_CLONE_SETTLS) state->arch.tls = request->tls;
     state->clear_tid = state->robust_list_head = 0;

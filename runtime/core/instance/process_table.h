@@ -52,7 +52,7 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 14,
+    KERNEL_PID_TABLE_VERSION = 15,
     KERNEL_PID_NS_DEPTH = 32,
     KERNEL_PID_NAMESPACES = 128,
     KERNEL_PID_EXITS = 64,        // reaped processes whose wait status pidfds can still read
@@ -85,6 +85,10 @@ enum {
     KERNEL_PID_NOTICE_PENDING = 64,
 };
 
+// What a new record's thread has to do at its first system call, and what kernel_ptable_observe adds:
+// look again at everything (KERNEL_WORK_REFRESH of core/task/observe.h).
+enum { KERNEL_PID_WORK_NEW = 1 };
+
 // One process or thread. A process record stands for the thread group and for its first
 // thread (whose tid is the pid); the other threads have records of their own.
 typedef struct {
@@ -103,6 +107,11 @@ typedef struct {
     // 1 while the thread sleeps in an interruptible wait (kernel_task_sleeping): what /proc shows
     // as S, where a running thread shows R. Only the thread itself writes it, without the lock.
     _Atomic uint32_t sleeping;
+    // What the thread's system calls have to do on the way in and out besides running
+    // (KERNEL_WORK_*, core/task/observe.h): the word the thread reads before each call. Its owner
+    // thread sets and clears the bits; anyone else, in any host process of the instance, only adds
+    // KERNEL_WORK_REFRESH (kernel_ptable_observe), which the thread acts on at its next call.
+    _Atomic uint32_t work;
     // What the host needs to reach it: for a process, its host process; for a thread, its host
     // process and its host thread. Opaque to core/ (a host pid, a Windows process id...).
     int64_t host, host_thread;
@@ -420,6 +429,16 @@ enum { KERNEL_PID_DUMPABLE_DEFAULT = 1 };
 // which it looks for again (and keeps in `*slot`) when that is not its own; KERNEL_PID_SLOTS
 // there says it has none, and it does nothing.
 void kernel_ptable_set_sleeping(KernelProcessTable *table, int32_t tid, uint32_t *slot, int sleeping);
+
+// ---- What system calls have to do (core/task/observe.h) -----------------------------------------
+
+// The work word of thread `tid`'s record (KernelPidRecord.work), or NULL when it has none. Takes no
+// lock: the record stays in its slot while its thread lives.
+_Atomic uint32_t *kernel_ptable_work(KernelProcessTable *table, int32_t tid);
+// Something that decides what system calls have to do changed: each thread of process `pid` (0:
+// of every process of the instance) looks again at its next call (KERNEL_WORK_REFRESH). Takes no
+// lock: a record that comes or goes meanwhile looks again in any case.
+void kernel_ptable_observe(KernelProcessTable *table, int32_t pid);
 
 // ---- Questions ----------------------------------------------------------------------------------
 

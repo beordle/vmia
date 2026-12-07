@@ -244,9 +244,6 @@ int64_t linux_clock_operation(const GuestMemory *memory, GuestOperation op, cons
 unsigned linux_trace_parse_env(const char *env_value);
 void linux_trace_set_mask(unsigned mask);
 unsigned linux_trace_mask(void);
-// Set once the mask is known (linux_trace_set_mask, or the first linux_trace_mask) when it traces
-// nothing: what code that answers a call without linux_trace_syscall reads (core/syscall_fast.h).
-extern _Atomic int linux_trace_silent;
 // The effective uid and gid of the thread whose system call runs now (core/task/sys_cred.h).
 uint32_t guest_effective_uid(void);
 uint32_t guest_effective_gid(void);

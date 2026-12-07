@@ -555,6 +555,7 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             .host = host, .host_thread = host_thread, .start_ns = (uint64_t)kernel_clock_monotonic_ns(),
             .identity = identity, .group_identity = identity,
             .core_limit = KERNEL_PID_CORE_LIMIT_DEFAULT, .dumpable = KERNEL_PID_DUMPABLE_DEFAULT,
+            .work = KERNEL_PID_WORK_NEW,
         };
         if (creator) {
             record->pgid = creator->pgid;
@@ -616,7 +617,7 @@ int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int64_
     if (record)
         *record = (KernelPidRecord){.id = tid, .tgid = tgid, .state = KERNEL_PID_RUNNING, .kind = KERNEL_PID_THREAD,
                                     .host = process->host, .host_thread = host_thread, .cred = process->cred,
-                                    .identity = ++records->last_identity,
+                                    .identity = ++records->last_identity, .work = KERNEL_PID_WORK_NEW,
                                     .start_ns = (uint64_t)kernel_clock_monotonic_ns()};
     if (record) {
         record->pid_namespace = process->pid_namespace;
@@ -930,6 +931,31 @@ void kernel_ptable_set_sleeping(KernelProcessTable *table, int32_t tid, uint32_t
         if (*slot == KERNEL_PID_SLOTS) return;
     }
     atomic_store_explicit(&records[*slot].sleeping, (uint32_t)sleeping, memory_order_release);
+}
+
+// ---- What system calls have to do -----------------------------------------------------------------
+
+_Atomic uint32_t *kernel_ptable_work(KernelProcessTable *table, int32_t tid) {
+    KernelPidRecord *records = table->records->records;
+    unsigned used = used_slots(table->records);
+    for (unsigned index = 0; index < used; ++index) {
+        KernelPidRecord *record = &records[probe(tid, index, used)];
+        if (__atomic_load_n(&record->id, __ATOMIC_RELAXED) == tid &&
+            __atomic_load_n(&record->state, __ATOMIC_RELAXED) != KERNEL_PID_FREE)
+            return &record->work;
+    }
+    return NULL;
+}
+
+void kernel_ptable_observe(KernelProcessTable *table, int32_t pid) {
+    KernelPidRecord *records = table->records->records;
+    unsigned used = used_slots(table->records);
+    for (unsigned index = 0; index < used; ++index) {
+        KernelPidRecord *record = &records[index];
+        if (__atomic_load_n(&record->state, __ATOMIC_RELAXED) == KERNEL_PID_FREE) continue;
+        if (pid && __atomic_load_n(&record->tgid, __ATOMIC_RELAXED) != pid) continue;
+        atomic_fetch_or_explicit(&record->work, KERNEL_PID_WORK_NEW, memory_order_release);
+    }
 }
 
 // ---- Terminals ----------------------------------------------------------------------------------

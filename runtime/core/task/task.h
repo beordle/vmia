@@ -118,7 +118,13 @@ typedef struct KernelProcess {
 typedef struct KernelTask {
     KernelProcess *process;
     // The guest's tid (gettid), from the process table: the pid for a process's first thread.
+    // Once the task is in its process (kernel_task_link), changed only through kernel_task_set_tid.
     int32_t tid;
+    // What its system calls have to do besides running (core/task/observe.h): the word of its
+    // process table record, or `own_work` without one. Bound as it joins a process or its tid
+    // changes (kernel_observe_bind); read before each call.
+    _Atomic uint32_t *work;
+    _Atomic uint32_t own_work;
     // The thread's name, as Linux's task->comm (TASK_COMM_LEN, NUL-terminated): a new thread's is
     // its creator's, execve makes it the program's file name, prctl(PR_SET_NAME) sets it. Changed
     // only through kernel_task_set_comm, by the thread itself; read by it alone.
