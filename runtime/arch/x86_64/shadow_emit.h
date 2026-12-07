@@ -189,6 +189,11 @@ typedef struct {
     // x86_64_shadow_learn_trampoline, or a stub that jumps to it (shadow_emit.c,
     // emit_inline_compare). Only immutable blocks have such sites.
     uintptr_t learn_tramp;
+    // Where a direct exit's and a trap exit's stubs call (emit_handover_stub):
+    // x86_64_shadow_exit_trampoline and x86_64_shadow_trap_exit_trampoline, through stubs that
+    // jump to them, within reach of a `call rel32` from the block.
+    uintptr_t exit_tramp;
+    uintptr_t trap_exit_tramp;
     // The address of 8 bytes holding the lookup table's address (shadow_abi.h), for the inline
     // probe of indirect branches. Like the trampolines, it lies in the block's bank.
     uintptr_t table_slot;
@@ -381,6 +386,8 @@ extern void x86_64_shadow_direct_trampoline(void);
 extern void x86_64_shadow_syscall_trampoline(void);
 extern void x86_64_shadow_trap_trampoline(void);
 extern void x86_64_shadow_learn_trampoline(void);
+extern void x86_64_shadow_exit_trampoline(void);
+extern void x86_64_shadow_trap_exit_trampoline(void);
 // Where a thread that the engine stopped in translated code continues (x86_shadow_steer): rbx is
 // its X86ThreadState, rsp its dispatch stack, and the state holds its general registers, RFLAGS and
 // guest RIP; the vector registers are still live. It calls x86_64_shadow_safe_point.
