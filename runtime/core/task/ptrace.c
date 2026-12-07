@@ -155,12 +155,15 @@ static int64_t answer(Stop *stop, const KernelRemoteRequest *request, unsigned c
 
 // Sleeps until the tracer restarts the thread or lets it go (it is no longer stopped), answering
 // the tracer's requests meanwhile; its locks are let go of while it sleeps
-// (KernelProcessTableHost.wait). A SIGKILL ends the process meanwhile (its default action is the
-// host's, at once).
+// (KernelProcessTableHost.wait). A SIGKILL ends the process meanwhile: where its default action is
+// the host's, at once; where the process ends alone in its host process (refactor/22-single-process.md,
+// section 15), its threads are told to end (KernelTask.exiting) and woken (kernel_ptrace_end), and
+// the thread leaves the stop to end, as Linux's ptrace_stop is left for a fatal signal.
 static void stay_stopped(Stop *stop, KernelProcessTable *table, KernelPtraceRecord *trace, uint32_t seen) {
     KernelTask *current = kernel_current;
     kernel_current = stop->task;
-    while (__atomic_load_n(&trace->stopped, __ATOMIC_ACQUIRE)) {
+    while (__atomic_load_n(&trace->stopped, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&stop->task->exiting, __ATOMIC_ACQUIRE)) {
         KernelRemoteRequest request;
         uint32_t slot;
         unsigned char data[REGS_CAPACITY];
@@ -176,6 +179,11 @@ static void stay_stopped(Stop *stop, KernelProcessTable *table, KernelPtraceReco
         seen = atomic_load_explicit(&trace->wake, memory_order_acquire);
     }
     kernel_current = current;
+}
+
+void kernel_ptrace_end(KernelTask *task) {
+    KernelProcessTable *table;
+    if (trace_of(task, &table)) kernel_ptable_ptrace_wake(table, task->tid);
 }
 
 int kernel_ptrace_signal(KernelTask *task, struct GuestContext *regs, int64_t syscall, LinuxSignalfdSiginfo *info) {
