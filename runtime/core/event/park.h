@@ -6,7 +6,8 @@
 // waits for and returns KERNEL_PARK; the dispatcher (core/syscall.c, run_call) lets go of the
 // call's locks, waits (kernel_park_wait), takes the locks again and runs the whole call again.
 // Nothing of the call's stays on a C stack while it waits, which is what a host that cannot block
-// a thread needs (M:1, wasm): there kernel_park_wait is where the scheduler runs another thread.
+// a thread needs (M:1, wasm): there the dispatcher returns KERNEL_PARK instead of waiting, and the
+// scheduler (core/sched/sched.h) runs another thread until the wait is over.
 //
 // A wait, whatever waits, is the same four things, which the thread's KernelPark holds:
 //   - the queues it waits on, each with a waiter of the thread's (one for a pipe; one or two for
@@ -109,6 +110,9 @@ typedef struct KernelPark {
     unsigned open : 1;        // a wait now may park (kernel_park_open)
     unsigned redo : 1;        // the call runs again after a park
     unsigned has_timeout : 1; // timeout_ns is the call's
+    // The call parked out of the dispatcher (M:1, core/sched/sched.h): the scheduler waits for it,
+    // and its next run settles the park first (kernel_park_resume).
+    unsigned away : 1;
 } KernelPark;
 
 // Opens and closes the window in which a wait of the current thread parks rather than sleeps.
@@ -174,10 +178,18 @@ int kernel_park_again(const struct KernelTask *task);
 // again, takes the waiters off and lets go of what they kept: the call then runs again.
 void kernel_park_wait(struct KernelTask *task);
 void kernel_park_settle(struct KernelTask *task);
+// M:1 (core/sched/sched.h, refactor/36-scheduler.md): instead of kernel_park_wait, the dispatcher
+// returns KERNEL_PARK with no lock held and the scheduler runs other threads; the host calls the
+// same system call again once the scheduler finds the wait over, and kernel_park_resume, with the
+// call's locks, settles it then, as kernel_park_settle after kernel_park_wait. Inline: the
+// dispatcher asks on every call.
+static inline void kernel_park_resume(KernelPark *park, struct KernelTask *task) {
+    if (__builtin_expect(park->away, 0)) kernel_park_settle(task); // clears `away`
+}
 // Whether the call has anything of a park to end: what the dispatcher asks after every call.
 static inline int kernel_park_busy(const KernelPark *park) {
     return park->wait_count || park->kept_count || park->redo || park->has_timeout || park->finish ||
-           park->wait_word;
+           park->wait_word || park->away;
 }
 // The call is over: forgets its progress and timeout, takes off waits a caller left (one that
 // got KERNEL_PARK and did not return it) and lets go of what it kept.

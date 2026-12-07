@@ -198,7 +198,9 @@ void kernel_park_settle(KernelTask *task) {
     park->word = NULL;
     park->deadline_ns = -1;
     park->redo = 1;
+    park->away = 0;
 }
+
 
 void kernel_park_done(KernelTask *task) {
     KernelPark *park = &task->park;
