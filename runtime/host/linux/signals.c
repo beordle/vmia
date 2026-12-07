@@ -3,6 +3,7 @@
 // the kernel, the guest's dispositions route the host's, and signals between workers carry the
 // guest's siginfo (linux_signals_queue). See signals.h.
 #include "signals.h"
+#include "host/posix/kernel_thread.h"
 #include "zygote.h"
 #include "../../core/errno_map.h"
 #include "core/fd/fasync.h"
@@ -296,7 +297,8 @@ static void named(KernelTask *task, const char *name) {
 }
 
 static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
-                                       .interrupt = interrupt_task, .host_call = host_call, .named = named};
+                                       .interrupt = interrupt_task, .host_call = host_call,
+                                       .start = posix_kernel_thread_start, .named = named};
 // Queues the guest's signal `info` for host process `target`, or for its thread `target` of
 // process `group` (GUEST_SIGINFO_TAG). Every guest signal one worker sends a worker goes this way.
 long linux_signals_queue(HostSignalTarget kind, pid_t target, pid_t group, const LinuxSignalfdSiginfo *info) {

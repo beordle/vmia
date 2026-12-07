@@ -68,6 +68,7 @@
 #include <sys/statfs.h>
 #include <sys/sysinfo.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -2894,6 +2895,162 @@ static void check_alarm(void) {
     report("alarm-rings", rang, "SIGALRM a second later");
 }
 
+// ---- Timers (refactor/31-timers.md) ------------------------------------------------------------
+//
+// ITIMER_REAL and the POSIX timers, through the system calls themselves (the C libraries' timer_t
+// differ): their signals and siginfo, overruns, SIGEV_NONE, SIGEV_THREAD_ID, absolute times, and
+// what fork and execve do to them.
+
+typedef struct {
+    uint64_t value;
+    int32_t signo, notify, tid;
+    int32_t pad[11];
+} KernelSigevent;
+
+static long timer_make(clockid_t clock, int notify, int signo, uint64_t value, int32_t tid) {
+    KernelSigevent event = {.value = value, .signo = signo, .notify = notify, .tid = tid};
+    int32_t id = -1;
+    return syscall(SYS_timer_create, clock, &event, &id) ? -1 : id;
+}
+
+static int timer_arm(long id, int flags, long value_ns, long interval_ns) {
+    struct itimerspec spec = {.it_interval = {interval_ns / 1000000000, interval_ns % 1000000000},
+                              .it_value = {value_ns / 1000000000, value_ns % 1000000000}};
+    return (int)syscall(SYS_timer_settime, id, flags, &spec, NULL);
+}
+
+// The signal `signo` within `seconds`, with its siginfo; it is blocked meanwhile.
+static int wait_signal_info(int signo, int seconds, siginfo_t *info) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, signo);
+    struct timespec patience = {seconds, 0};
+    return sigtimedwait(&set, info, &patience) == signo;
+}
+
+static long monotonic_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+// In the program execve started: ITIMER_REAL is still running, the POSIX timers are gone.
+static int run_itimer_exec(void) {
+    struct itimerval current;
+    struct itimerspec spec;
+    errno = 0;
+    int gone = syscall(SYS_timer_gettime, 0, &spec) == -1 && errno == EINVAL;
+    return getitimer(ITIMER_REAL, &current) == 0 && current.it_value.tv_sec >= 20 && gone ? 0 : 1;
+}
+
+static void check_timers(void) {
+    sigset_t blocked, mask;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGALRM);
+    sigaddset(&blocked, SIGRTMIN);
+    sigaddset(&blocked, SIGRTMIN + 1);
+    sigprocmask(SIG_BLOCK, &blocked, &mask);
+    siginfo_t info;
+
+    // ITIMER_REAL: periodic, SIGALRM from the kernel each period; what is left, to the microsecond.
+    struct itimerval every = {.it_interval = {0, 20000}, .it_value = {0, 20000}}, current;
+    long started = monotonic_ms();
+    int periodic = setitimer(ITIMER_REAL, &every, NULL) == 0 && wait_signal_info(SIGALRM, 2, &info) &&
+                   info.si_code == SI_KERNEL && wait_signal_info(SIGALRM, 2, &info);
+    long took = monotonic_ms() - started;
+    report("itimer-real-periodic", periodic && took >= 30 && took < 1000, "two SIGALRMs, 20 ms apart");
+    int left = getitimer(ITIMER_REAL, &current) == 0 && current.it_interval.tv_usec == 20000 &&
+               current.it_value.tv_sec == 0 && current.it_value.tv_usec > 0 && current.it_value.tv_usec <= 20000;
+    struct itimerval stop = {0};
+    left = left && setitimer(ITIMER_REAL, &stop, &current) == 0 && current.it_interval.tv_usec == 20000 &&
+           getitimer(ITIMER_REAL, &current) == 0 && !current.it_value.tv_sec && !current.it_value.tv_usec;
+    report("itimer-real-get", left, "getitimer of a running and a stopped ITIMER_REAL");
+    errno = 0;
+    struct itimerval bad = {.it_value = {0, 1000000}};
+    report("itimer-einval", setitimer(ITIMER_REAL, &bad, NULL) == -1 && errno == EINVAL, "a microsecond count of a second");
+    while (wait_signal_info(SIGALRM, 0, &info)) {} // one the stop raced with
+
+    // A POSIX timer: its signal says SI_TIMER, its id and value.
+    long id = timer_make(CLOCK_MONOTONIC, SIGEV_SIGNAL, SIGRTMIN, 0x1234, 0);
+    int fired = id >= 0 && timer_arm(id, 0, 10000000, 0) == 0 && wait_signal_info(SIGRTMIN, 2, &info) &&
+                info.si_code == SI_TIMER && info.si_value.sival_int == 0x1234 && info.si_timerid == id &&
+                info.si_overrun == 0;
+    report("posix-timer-signal", fired, "SI_TIMER, si_timerid and si_value");
+    struct itimerspec spec;
+    report("posix-timer-oneshot", syscall(SYS_timer_gettime, id, &spec) == 0 && !spec.it_value.tv_sec &&
+                                      !spec.it_value.tv_nsec, "a one-shot timer that fired is stopped");
+
+    // Overruns: a 1 ms timer whose signal waits 60 ms is posted once, and counts what it missed.
+    int overrun = timer_arm(id, 0, 1000000, 1000000) == 0;
+    usleep(60000);
+    overrun = overrun && wait_signal_info(SIGRTMIN, 2, &info) && info.si_overrun > 10 &&
+              syscall(SYS_timer_getoverrun, id) == info.si_overrun;
+    timer_arm(id, 0, 0, 0);
+    sigset_t pending;
+    sigpending(&pending);
+    report("posix-timer-overrun", overrun && !sigismember(&pending, SIGRTMIN), "one signal, si_overrun the rest");
+
+    // timer_delete: no more expiries; the id is no timer then.
+    timer_arm(id, 0, 5000000, 0);
+    errno = 0;
+    int deleted = syscall(SYS_timer_delete, id) == 0 && !wait_signal_info(SIGRTMIN, 0, &info);
+    usleep(20000);
+    deleted = deleted && !wait_signal_info(SIGRTMIN, 0, &info) && syscall(SYS_timer_delete, id) == -1 && errno == EINVAL;
+    report("posix-timer-delete", deleted, "a deleted timer fires no more, and is EINVAL");
+
+    // SIGEV_NONE: no signal, the time left counts down.
+    long quiet = timer_make(CLOCK_MONOTONIC, SIGEV_NONE, 0, 0, 0);
+    int none = quiet >= 0 && timer_arm(quiet, 0, 500000000, 0) == 0 &&
+               syscall(SYS_timer_gettime, quiet, &spec) == 0 && spec.it_value.tv_sec == 0 && spec.it_value.tv_nsec > 0;
+    syscall(SYS_timer_delete, quiet);
+    report("posix-timer-none", none, "SIGEV_NONE counts down");
+
+    // Absolute on CLOCK_REALTIME, to this thread (SIGEV_THREAD_ID).
+    long mine = timer_make(CLOCK_REALTIME, SIGEV_THREAD_ID, SIGRTMIN + 1, 7, (int32_t)syscall(SYS_gettid));
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    long when = (now.tv_sec * 1000000000L + now.tv_nsec) + 20000000;
+    int threaded = mine >= 0 && timer_arm(mine, TIMER_ABSTIME, when, 0) == 0 && wait_signal_info(SIGRTMIN + 1, 2, &info) &&
+                   info.si_value.sival_int == 7;
+    syscall(SYS_timer_delete, mine);
+    report("posix-timer-thread-absolute", threaded, "TIMER_ABSTIME on CLOCK_REALTIME, SIGEV_THREAD_ID");
+    errno = 0;
+    report("posix-timer-bad-thread", timer_make(CLOCK_MONOTONIC, SIGEV_THREAD_ID, SIGRTMIN, 0, 999999) == -1 && errno == EINVAL,
+           "SIGEV_THREAD_ID of no thread of the process");
+    errno = 0;
+    report("posix-timer-bad-clock", timer_make(CLOCK_MONOTONIC_RAW, SIGEV_SIGNAL, SIGRTMIN, 0, 0) == -1 && errno == EOPNOTSUPP,
+           "CLOCK_MONOTONIC_RAW has no timers");
+
+    // fork: the child has no timers; execve keeps ITIMER_REAL and ends the POSIX timers.
+    long kept = timer_make(CLOCK_MONOTONIC, SIGEV_SIGNAL, SIGRTMIN, 0, 0);
+    struct itimerval long_one = {.it_value = {30, 0}};
+    setitimer(ITIMER_REAL, &long_one, NULL);
+    timer_arm(kept, 0, 30000000000L, 0);
+    pid_t pid = fork();
+    if (pid == 0) {
+        struct itimerval seen;
+        struct itimerspec gone;
+        errno = 0;
+        int empty = getitimer(ITIMER_REAL, &seen) == 0 && !seen.it_value.tv_sec && !seen.it_value.tv_usec &&
+                    syscall(SYS_timer_gettime, kept, &gone) == -1 && errno == EINVAL;
+        _exit(empty ? 0 : 1);
+    }
+    report("timers-fork", exit_status(pid) == 0, "a fork child has none of its parent's timers");
+    char *again[] = {"smoke", "itimer-exec", NULL};
+    pid = fork();
+    if (pid == 0) {
+        setitimer(ITIMER_REAL, &long_one, NULL);
+        timer_make(CLOCK_MONOTONIC, SIGEV_SIGNAL, SIGRTMIN, 0, 0);
+        execve("/proc/self/exe", again, environ);
+        _exit(2);
+    }
+    report("timers-exec", exit_status(pid) == 0, "execve keeps ITIMER_REAL, ends the POSIX timers");
+    setitimer(ITIMER_REAL, &stop, NULL);
+    syscall(SYS_timer_delete, kept);
+    while (wait_signal_info(SIGRTMIN, 0, &info)) {}
+    sigprocmask(SIG_SETMASK, &mask, NULL);
+}
+
 // F_SETLEASE and F_GETLEASE (core/instance/lease.h): which opens a lease allows, and how another process's
 // open breaks it: the holder gets SIGIO, or the F_SETSIG signal with si_code POLL_MSG and the
 // descriptor, and the opener waits until the holder lets go (or fails at once with O_NONBLOCK).
@@ -4173,6 +4330,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "insn")) return run_policed_instructions();
     if (argc == 3 && !strcmp(argv[1], "child")) return run_child(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "pause")) return pause();
+    if (argc == 2 && !strcmp(argv[1], "itimer-exec")) return run_itimer_exec();
     if (argc == 3 && !strcmp(argv[1], "overlay-lower")) return make_overlay_lower(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "overlay")) {
         check_overlay();
@@ -4226,6 +4384,7 @@ int main(int argc, char **argv) {
     check_inherited_directories();
     check_close_range();
     check_alarm();
+    check_timers();
     check_shared_mappings();
     check_signals();
     check_sigchld_wnohang();

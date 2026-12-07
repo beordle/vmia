@@ -13,7 +13,6 @@
 #include "../host/win32/snapshot.h"
 #include "../host/win32/threads.h"
 #include "../host/win32/win_hal.h"
-#include "../host/win32/interval_timer.h"
 #include "../host/win32/usage.h"
 #include "../abi/guest_abi.h"
 #include "core/task/cred.h"
@@ -377,7 +376,6 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
         return kernel_futex_op(&win_engine.futex, memory, args, &win_arm64_hooks);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY:
         return linux_clock_operation(memory, op, args, windows_sample_clock);
-    case GUEST_ITIMER: return kernel_itimer_guest(task, args, windows_real_itimer);
     case GUEST_NANOSLEEP:
         return windows_nanosleep_guest(memory, args[0], args[1], &win_arm64_hooks);
     case GUEST_CLOCK_NANOSLEEP:

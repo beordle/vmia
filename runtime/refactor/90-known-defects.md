@@ -137,7 +137,7 @@
 
 | 类别 | 只缺 x86-64 | 两个架构都缺 |
 | --- | --- | --- |
-| 资源和计时 | `setrlimit`、`getitimer`、`setitimer`、`alarm`（`getrusage`、`sysinfo`、`getpriority`、`setpriority` 已路由，见"应用矩阵"） | `times`、`timer_create` 一族、`clock_settime`、`clock_adjtime`、`settimeofday`、`adjtimex` |
+| 资源和计时 | `setrlimit`（`getitimer`、`setitimer`、`alarm` 和两个架构的 `timer_create` 一族已在 core，31-timers.md；`getrusage`、`sysinfo`、`getpriority`、`setpriority` 已路由，见"应用矩阵"） | `times`、`clock_settime`、`clock_adjtime`、`settimeofday`、`adjtimex` |
 | 调度和内存 | `mlock`、`munlock`、`mlockall`、`munlockall`、`modify_ldt`、`set_thread_area`、`get_thread_area` | `sched_rr_get_interval`、`sched_setattr`、`sched_getattr`、`mlock2`、`mbind`、`set_mempolicy`、`get_mempolicy`、`migrate_pages`、`move_pages`、`remap_file_pages`、`pkey_*`、`mseal`、`map_shadow_stack` |
 | 线程和进程 | `set_robust_list`、`get_robust_list`、`capget`、`capset` | `execveat`、`pidfd_open`、`pidfd_send_signal`、`pidfd_getfd`、`process_vm_readv`、`process_vm_writev`、`kcmp`、`unshare`、`setns`、`futex_waitv`、`futex_wait`、`futex_wake`、`futex_requeue`、`restart_syscall`、`ptrace`、`seccomp`、`setfsuid`、`setfsgid`、`personality`；aarch64 另缺 `setregid` |
 | 文件 | — | `sendfile`、`vmsplice`、`copy_file_range`、`close_range`、`sync`、`syncfs`、`sync_file_range`、`readahead`、`fadvise64`、`name_to_handle_at`、`open_by_handle_at`、`fanotify_*`、`*xattrat`、`cachestat` |
@@ -238,6 +238,7 @@ macOS 和 Windows 上的原地执行（macOS 的原地静态 PIE、双映射 JIT
 | tmpfs：Windows 的对象容量固定 | Windows 的 section 容量在创建时固定（至少 1 MiB，按需要的两倍）；文件长过容量时字节搬到一个新的对象，搬之前的 `MAP_SHARED` 映射还是旧对象，此后看不到新的写入。提交的页在文件缩小时不退还（`host_memory_trim` 在 Windows 上是 `ENOTSUP`）；映射时把映射覆盖到的页一起提交，文件长度不变（`host/win32/host_memory.c`、`core/fs/tmpfs.c`） | 按需要的上限预留大容量的 `SEC_RESERVE` section；用 `VirtualFree(MEM_DECOMMIT)` 的视图退还 |
 | ~~tmpfs：Windows `fork` 的描述符不共享偏移~~ | 普通文件已通过实例对象号共享偏移和状态标志（`core/fs/tmpfs.c`、`core/task/exec_record.c`） | `scope` 的 `ofd-offset-fork-tmpfs`、`ofd-flags-fork-tmpfs` |
 | tmpfs：只映射着、已关闭并删除的文件不进快照 | 节点在最后一个打开文件关闭时释放，映射还在用对象，但快照找不到这个文件，拍摄失败（恢复时 "does not hold"）（`core/fs/tmpfs.c`、`core/snapshot/snapshot.c`） | 映射也持有节点的引用 |
+| CPU 时间的定时器 | `ITIMER_VIRTUAL`、`ITIMER_PROF` 是 `ENOSYS`，`CLOCK_PROCESS_CPUTIME_ID`、`CLOCK_THREAD_CPUTIME_ID` 的 `timer_create` 是 `EINVAL`（`core/task/timer.c`）；macOS worker 原来借宿主 `setitimer` 有前两种，随定时器进 core 一起没有了 | 31-timers.md 2.5：`HostProc.cpu_time` 采样，定时器线程按最早可能到期的墙钟时间醒来 |
 | tmpfs：容量 | 一个实例所有 tmpfs 共 16384 个节点、16384 个名字（`KERNEL_TMPFS_NODES`、`KERNEL_TMPFS_ENTRIES`），超过时 `ENOSPC`；记录放在实例共享内存里（约 7 MiB，按需分页）（`core/fs/tmpfs.h`） | 按需扩展的记录区 |
 | overlayfs：属主和权限 | 运行时没有 `chown`，复制上提的文件和目录属于 guest 的用户；之后对它们的检查按副本的属主，所以非 root 的 guest 可以在复制上提过的 root 目录里建文件。以写方式打开下层文件时按下层文件的权限检查 | 有 `chown` 之后复制属主 |
 | overlayfs：复制上提 | 一次复制整个文件（大文件也是）；之前以只读打开的描述符继续读旧数据；非目录的 `st_ino` 在复制上提后改变；下层的硬链接复制上提后不再共享 | 按需：元数据先上提、数据延迟复制，见 overlayfs 的 `metacopy` |
@@ -392,7 +393,7 @@ Objects whose state Linux shares between processes but a worker keeps per proces
 | tmpfs open file descriptions and FIFOs (G3) | Linux x86-64 and Windows x64 share regular descriptions and FIFO buffers across processes. macOS ARM64 shares regular descriptions on /dev/shm and passes them through AF_UNIX socketpairs | Attach macOS FIFO buffers to the shared instance |
 | Locks core keeps (G4) | tmpfs locks share the instance table on Linux x86-64 and Windows x64, as do Windows x64 disk locks. macOS OFD locks are still process-local | Give macOS a shared instance (G11) |
 | No SysV IPC or POSIX message queues on the Linux and Windows workers (G7) | `ENOSYS` | `core/ipc/sysvipc.c` in the instance |
-| Other processes' attributes and per-process limits (G9) | `prlimit` of another pid `EPERM`, `setpriority` and `setitimer` `ENOSYS`, `setrlimit` keeps only `RLIMIT_CORE`, no pidfd, `/proc/PID/fd` of another process `EACCES` | rlimits and priorities in the process table |
+| Other processes' attributes and per-process limits (G9) | `prlimit` of another pid `EPERM`, `setpriority` `ENOSYS`, `setrlimit` keeps only `RLIMIT_CORE`, no pidfd, `/proc/PID/fd` of another process `EACCES` | rlimits and priorities in the process table |
 | inotify never fires (G10) | `core/sys_misc.c` `inotify_init_guest` | A watch table by object identity beside the dcache journal |
 
 ## Process locks (23-roadmap.md 1.2)
@@ -443,7 +444,7 @@ The Linux x86-64, Windows x64 and macOS x86-64 workers run `KERNEL_LOCKS_FINE` (
 | 缺口 | 需要的应用 | 现象 | 处理 |
 | --- | --- | --- | --- |
 | `sendfile` | nginx（默认配置 `sendfile on`）；任何用 sendfile 发文件的服务器 | nginx 的响应体为空，日志 `sendfile() failed (38: Function not implemented)`；`sendfile off` 时 nginx 全部通过（含 reload） | 在 core 里以 pread + write 实现（in_fd 限普通文件，按写出的字节推进偏移）；单独立项 |
-| ~~SysV IPC（`shm*`、`sem*`、`msg*`）~~和 itimer | postgres（`initdb` 的 `shmget`） | `could not create shared memory segment: Function not implemented` | SysV IPC 已在 core（28-sysv-ipc.md），三个 worker 共用；itimer 仍只有 macOS worker 有（`GUEST_ITIMER`）；应用矩阵没有复跑 postgres |
+| ~~SysV IPC（`shm*`、`sem*`、`msg*`）和 itimer~~ | postgres（`initdb` 的 `shmget`） | `could not create shared memory segment: Function not implemented` | SysV IPC 已在 core（28-sysv-ipc.md），`ITIMER_REAL` 和 POSIX 定时器也在 core（31-timers.md），三个 worker 共用；`ITIMER_VIRTUAL`、`ITIMER_PROF` 未做（31-timers.md，2.5） |
 | `io_setup` 一族（Linux AIO） | nginx（只记日志） | `io_setup() failed (38)`，nginx 照常工作 | 不需要 |
 | tmpfs 挂载 | Go 的 `os/exec` 测试 `TestFindExecutableVsNoexec`（矩阵里跳过） | `mount("tmpfs")` 失败 | 随挂载的工作 |
 | 真正的 `splice`/`tee`/`vmsplice` | 无（调用方在 `EINVAL` 后自己复制） | — | 需要时再做 |
