@@ -12,9 +12,9 @@ enum {
     // ports per active process.
     KERNEL_CHANNEL_USER_SLOTS = 16,
     KERNEL_CHANNELS = 2048,
-    // Messages in flight across all channels. A caller waits for a free one (Linux's requests
-    // wait for the connection's background slots too); never an error.
-    KERNEL_CHANNEL_SLOTS = 64,
+    // Messages in flight across all channels. Darwin boot starts many services concurrently,
+    // and their Mach requests, notifications, and replies share this pool.
+    KERNEL_CHANNEL_SLOTS = 256,
     // Processes holding one channel's receiving end (/dev/fuse descriptions, which fork passes on):
     // ENFILE beyond.
     KERNEL_CHANNEL_HOLDERS = 16,
