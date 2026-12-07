@@ -42,6 +42,7 @@ enum {
 #define DARWIN_SANDBOX_CHECK_AUDIT UINT64_C(0x40000000)
 
 enum { DARWIN_SANDBOX_TARGET_SELF = 1, DARWIN_SANDBOX_TARGET_CHILD = 4 };
+enum { DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE = 2 };
 
 typedef struct {
     uint64_t bytecode, size, container, container_size;
@@ -83,6 +84,7 @@ int darwin_sandbox_mach_decision(const DarwinSandboxProfile *profile, unsigned o
                                 unsigned filter, const char *name, enum DarwinSandboxPlatform platform);
 // The caller supplies the resolved, absolute guest path. Matching folds ASCII case.
 // A NULL path tests whether the operation is unconditionally allowed.
+// Exec decisions may also return DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE.
 int darwin_sandbox_path_decision(const DarwinSandboxProfile *profile, unsigned operation,
                                 const char *path);
 // Mode is the type of the object being created. With no stable type (mode 0),

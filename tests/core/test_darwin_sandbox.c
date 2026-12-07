@@ -256,9 +256,29 @@ static void check_platform_attribute(void) {
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
 }
 
+static void check_exec_transition(void) {
+    enum { NODE_OFFSET = 408, NO_SANDBOX = 8 };
+    uint8_t bytes[NODE_OFFSET + 16] = {[2] = 2, [4] = 195,
+                                     [NODE_OFFSET] = 1, [NODE_OFFSET + 8] = 1, [NODE_OFFSET + 9] = NO_SANDBOX};
+    bytes[16 + 2 * DARWIN_SANDBOX_PROCESS_EXEC] = 1;
+    bytes[16 + 2 * DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER] = 1;
+    DarwinSandboxProfile profile;
+    CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, DARWIN_SANDBOX_PROCESS_EXEC, "/bin/sh"),
+             DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER, "/bin/sh"),
+             DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE);
+    bytes[16 + 2 * DARWIN_SANDBOX_FILE_MAP_EXECUTABLE] = 1;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, DARWIN_SANDBOX_FILE_MAP_EXECUTABLE, "/bin/sh"),
+             -LINUX_EOPNOTSUPP);
+}
+
 int main(void) {
     check_admission();
     check_platform_attribute();
+    check_exec_transition();
     check_sysctl_write();
     check_path();
     check_wide_alternative();
