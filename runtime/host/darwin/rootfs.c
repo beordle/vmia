@@ -299,31 +299,3 @@ int rootfs_answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
     return error;
 }
 
-int rootfs_socket_key(const Rootfs *fs, RootfsNode node, const char *path, char key[ROOTFS_PATH_MAX]) {
-    const char *slash = strrchr(path, '/');
-    const char *name = slash ? slash + 1 : path;
-    if (!*name || !strcmp(name, ".") || !strcmp(name, "..")) return EINVAL;
-    char parent[ROOTFS_PATH_MAX];
-    size_t length = slash ? (size_t)(slash - path) : 0;
-    memcpy(parent, path, length);
-    parent[length] = 0;
-    KernelOpened opened;
-    const RootfsMount *mount = &fs->mounts[node.mount];
-    int error = dir_fs_ops.open(mount_fs(fs, node), fs_node(fs, node), parent, KOPEN_RDONLY | KOPEN_DIRECTORY, 0,
-                                NULL, &opened);
-    if (error) return rootfs_host_error(error);
-    char inside[ROOTFS_PATH_MAX];
-    error = dir_fs_ops.describe_file((void *)&mount->dir, &opened.resource, inside, sizeof(inside));
-    guest_resource_close(opened.resource);
-    if (error) return rootfs_host_error(error);
-    const char *head = strcmp(mount->prefix, "/") ? mount->prefix : "";
-    const char *middle = strcmp(inside, "/") ? inside : "";
-    int size = snprintf(key, ROOTFS_PATH_MAX, "%s%s/%s", head, middle, name);
-    return size < 0 || size >= ROOTFS_PATH_MAX ? ENAMETOOLONG : 0;
-}
-
-int rootfs_exists(const Rootfs *fs, RootfsNode node, const char *path) {
-    KernelStat status;
-    int error = dir_fs_ops.stat(mount_fs(fs, node), fs_node(fs, node), path, 1, &status);
-    return error ? rootfs_host_error(error) : 0;
-}

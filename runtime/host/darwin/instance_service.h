@@ -3,8 +3,7 @@
 
 // An instance's service on a Darwin host (refactor/06-hosts.md, section 6.4): what its workers ask
 // on their broker channel (process.h, WORKER_BROKER_FD) because they do not do it themselves: the
-// guest's host directories (rootfs.h), the names of its Unix sockets (local_namespace.h), and its
-// jobs (instance_jobs.h): the instance's shared records, its terminals and serial ports, the
+// guest's host directories (rootfs.h) and its jobs (instance_jobs.h): the instance's shared records, its terminals and serial ports, the
 // handles it holds, the connections it makes through the proxy.
 //
 // Two transports, one service. On macOS the supervisor (instance.c) serves it in its own process,
@@ -14,7 +13,6 @@
 // code is the same either way.
 
 #include "instance_jobs.h"
-#include "local_namespace.h"
 #include "rootfs.h"
 #include "serial.h"
 
@@ -25,8 +23,6 @@
 
 typedef struct InstanceService {
     Rootfs root;
-    LocalNamespace local;
-    int local_ready; // the guest's Unix sockets have their host directory
     InstanceJobs jobs;
     // The broker channel: [0] the service's end, [1] its members' (the workers'), which a supervisor
     // hands each worker it spawns and an in-process worker uses itself.
@@ -41,14 +37,11 @@ typedef struct InstanceService {
 } InstanceService;
 
 // What the service holds: the guest's root and the other host directories `rootfs` names, with
-// /tmp in `scratch` (NULL: a private directory the service makes and removes), the guest's Unix
-// socket names below a private directory in `sockets` (NULL: /tmp), the serial ports `serial`
-// authorized (NULL: none), and the proxy of egress setting `egress` (core/net/egress.h; NULL: no
-// proxy, the service dials nothing). Without the sockets' directory the guest binds no Unix
-// socket to a path, when `sockets_optional`; else it fails. 0, or a host errno.
+// /tmp in `scratch` (NULL: a private directory the service makes and removes), the serial ports
+// `serial` authorized (NULL: none), and the proxy of egress setting `egress` (core/net/egress.h;
+// NULL: no proxy, the service dials nothing). 0, or a host errno.
 int instance_service_init(InstanceService *service, const RootfsConfig *rootfs, const char *scratch,
-                          const char *sockets, int sockets_optional, const HostSerialConfig *serial,
-                          const char *egress);
+                          const HostSerialConfig *serial, const char *egress);
 void instance_service_destroy(InstanceService *service);
 
 // One round of the service's waiting loop, for a loop that also waits on more: the descriptors

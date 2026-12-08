@@ -794,7 +794,7 @@ Egress:
 - UDP associations are made synchronously (above). FRAG ≠ 0 datagrams are dropped.
 - A failed proxied TCP connection replaces the host socket; options set before are lost.
 - `AF_UNIX` sockets are the instance's own on the Linux and Windows workers, in its shared
-  memory, named in the guest's mounts (14-unix-sockets.md); macOS still uses host sockets.
+  memory, named in the guest's mounts (14-unix-sockets.md), on every worker, macOS included.
 - The macOS ARM64 worker accepts egress rules in instance mode. Its POSIX event adapter can
   wait for a SOCKS5 handshake through the core socket's readiness provider.
 - The Windows ARM64 worker has no `Instance` and no egress yet.

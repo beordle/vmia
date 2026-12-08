@@ -316,11 +316,9 @@ host/darwin/instance_shared.c
 host/darwin/darwin_file.c
 host/darwin/proxy_fs.c
 host/posix/host_events.c
-host/darwin/unix_message.c
 host/darwin/guest_futex.c
 host/darwin/rootfs.c
 host/darwin/rootfs_ipc.c
-host/darwin/local_namespace.c
 host/posix/ipc.c
 host/posix/dialer_host.c
 host/darwin/instance_jobs.c
@@ -360,7 +358,6 @@ host/darwin/instance.c
 host/darwin/process.c
 host/darwin/rootfs.c
 host/darwin/rootfs_ipc.c
-host/darwin/local_namespace.c
 host/darwin/instance_jobs.c
 host/darwin/instance_service.c
 host/darwin/tty_mode.c

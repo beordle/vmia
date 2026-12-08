@@ -158,7 +158,6 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 | `sysctlbyname("hw.ncpu"、"hw.memsize"、"kern.clockrate")` | `fixed_native.c`、`host/posix/host_socket.c` | 共用 | iOS 允许 |
 | `sysctl.proc_translated`、`mach_vm_region_recurse` 等 | `shadow_x86_64.c`、`memory_x86_64.c` | 仅 macOS | x86-64（Rosetta）worker，不在 iOS 目标里 |
 | `/private/tmp/elfrun-tmp.XXXXXX`（guest 的 `/tmp`） | `rootfs.c` | 共用，路径由调用者给 | iOS worker 给 `<state_dir>/tmp` |
-| `/tmp/elfrun-sockets.XXXXXX`（guest 的 Unix socket 的宿主名字） | `local_namespace.c` | iOS 要替代 | iOS worker 给 `state_dir`；但 `sockaddr_un` 只有 104 字节，app 容器的路径约 80 字节，放不下时服务照常运行，只是 guest 不能把 socket 绑到路径上。要么相对路径的 bind（没有查 `bindat`、`connectat` 能否用），要么 core 的 Unix socket（Linux worker 用的 `core/net/unix.c`） |
 | `/private/tmp/elfrun-run.XXXXXX`（控制 socket） | `instance.c` | 仅 macOS | — |
 | `confstr(_CS_DARWIN_USER_TEMP_DIR)`（memfd 的文件）、`TMPDIR` | `darwin_guest.c`、`host/posix/host_memory.c` | 共用 | iOS 上都是容器的 `tmp/` |
 | IOKit（串口枚举）、串口 | `serial_discovery.c`、`serial_control.c`（打开与认端口在 `host/posix/serial.c`，与 Linux 共用） | 仅 macOS | iOS worker 拒绝串口；`serial_control.c` 在 `[darwin-guest]` 里，但 iOS 上没有端口 |

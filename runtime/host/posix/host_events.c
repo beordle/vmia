@@ -107,11 +107,7 @@ static void poll_batch(KernelHostPollSample *samples, size_t count) {
         GuestFdResource *resource = &samples[i].resource;
         int fd = -1;
         short events = native_poll_events(samples[i].events);
-        if (guest_socket_is_local(*resource)) {
-            fd = (int)guest_socket_handle(*resource);
-            uint32_t interest = guest_socket_wait_events(*resource, samples[i].events, NULL);
-            events = (short)(interest & (POLLIN | POLLOUT)) | (interest & GUEST_EVENT_RDHUP ? POLLIN : 0);
-        } else if (resource->kind != GUEST_FILE_KERNEL && !guest_socket_resource(*resource)) {
+        if (resource->kind != GUEST_FILE_KERNEL && !guest_socket_resource(*resource)) {
             fd = file_fd(resource);
         }
         entries[i] = (struct pollfd){.fd = fd, .events = events};
@@ -120,10 +116,7 @@ static void poll_batch(KernelHostPollSample *samples, size_t count) {
     if (native && poll(entries, (nfds_t)count, 0) >= 0) {
         for (size_t i = 0; i < count; ++i) {
             if (entries[i].fd < 0) continue;
-            if (guest_socket_is_local(samples[i].resource))
-                samples[i].ready = guest_socket_poll_local_result(samples[i].resource, samples[i].events,
-                                                                  entries[i].revents);
-            else samples[i].ready = poll_mask(entries[i].fd, entries[i].revents);
+            samples[i].ready = poll_mask(entries[i].fd, entries[i].revents);
         }
     }
     if (entries != local) free(entries);
@@ -157,11 +150,7 @@ static void wait_native(KernelHostWait *waits, size_t count, KernelThreadBlocker
             GuestFdResource resource = waits[i].resource;
             if (entry->fd < 0) continue;
             short direct = POLLIN | POLLOUT;
-            if (guest_socket_resource(resource)) {
-                if (!guest_socket_is_local(resource)) continue;
-                // A writable socket may need to finish a pending connect.
-                direct = POLLIN;
-            }
+            if (guest_socket_resource(resource)) continue;
             // Aliases, EOF and errors go through the full readiness query.
             if (!(waits[i].events & (GUEST_EVENT_RDNORM | GUEST_EVENT_WRNORM)) && !(entry->revents & ~direct))
                 waits[i].ready = (uint32_t)entry->revents;

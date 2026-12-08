@@ -340,9 +340,8 @@ int vmia_ios_start(const RunSpec *spec, const VmiaIosCallbacks *callbacks, VmiaI
                                            .dns = spec->dns, .publish = spec->publish.items,
                                            .publish_count = spec->publish.count};
     self->diagnostic_fd = fcntl(guest[2], F_DUPFD_CLOEXEC, 0);
-    // The instance's service, a thread of this process (instance_service.h). Without a short enough
-    // state directory the guest's Unix sockets have no host names (local_namespace.h).
-    error = instance_service_init(&self->service, &mounts, scratch, spec->state_dir, 1, NULL, spec->egress);
+    // The instance's service, a thread of this process (instance_service.h).
+    error = instance_service_init(&self->service, &mounts, scratch, NULL, spec->egress);
     if (!error) error = instance_service_start(&self->service, getpid());
     if (error) {
         snprintf(message, capacity, "cannot start the instance's service: %s", strerror(error));

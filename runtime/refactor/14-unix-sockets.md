@@ -1,6 +1,6 @@
 # AF_UNIX sockets in the kernel
 
-Status: implemented on the Linux worker and the Windows x64 worker; see section 12, "State".
+Status: implemented on every worker (Linux, Windows, macOS); see section 12, "State".
 
 Every `AF_UNIX` socket of an instance is kernel state in the instance's shared memory
 (`KernelInstanceShared`, core/instance.h): its queues, its names, the files in flight in it and
@@ -11,8 +11,9 @@ a snapshot and moved to another host. The model is gVisor's (`pkg/sentry/socket/
 an endpoint has a receive queue, and a connected endpoint's send queue is its peer's receive
 queue.
 
-macOS keeps its host sockets (`macos/unix_message.c`, `macos/local_namespace.c`) until it has
-`KernelInstanceShared` (90-known-defects.md, "AF_UNIX").
+The macOS worker used host sockets (`unix_message.c`, `local_namespace.c`, a launcher directory
+of their host names) until it had the instance's shared memory; they are gone, and macOS's
+`AF_UNIX` is this module's as everywhere else.
 
 ## 1. Modules
 
@@ -49,8 +50,8 @@ macOS keeps its host sockets (`macos/unix_message.c`, `macos/local_namespace.c`)
 
 `core/net/socket.c` keeps internet and netlink sockets. For `AF_UNIX` it calls
 `kernel_unix_socket`/`kernel_unix_socketpair` when the process has a `KernelUnix`
-(`GuestSockets.unix`), the macOS host path when it has `GuestSockets.local_path`, and answers
-`EAFNOSUPPORT` otherwise. A socket call on an open file whose `KernelFileOps` has the new slot
+(`Instance.unix_sockets`), and answers `EAFNOSUPPORT` otherwise: no host `AF_UNIX` socket is
+ever a guest socket. A socket call on an open file whose `KernelFileOps` has the new slot
 `socket_call` goes to it whole (guest arguments as they came); netlink keeps the older slots.
 
 `core/pipe.c`'s `UnixPairEnd` and `Instance.local_bind` with the name list of
@@ -294,7 +295,7 @@ describes how those results reach epoll waiters.
 
 | | Linux | Windows | macOS |
 | --- | --- | --- | --- |
-| wait / wake | `FUTEX_WAIT`/`FUTEX_WAKE` on the doorbell's `ring` (a shared futex) | a named auto-reset event per process (`elfrun-wake-<pid>`); the relay is its only waiter; `wake` opens it once per process and keeps the handle | NULL: no `KernelInstanceShared` |
+| wait / wake | `FUTEX_WAIT`/`FUTEX_WAKE` on the doorbell's `ring` (a shared futex) | a named auto-reset event per process (`elfrun-wake-<pid>`); the relay is its only waiter; `wake` opens it once per process and keeps the handle | `os_sync_wait_on_address`/`os_sync_wake_by_address_all`, shared, on the doorbell (`host/darwin/instance_shared.c`, macOS 14.4) |
 | thread | `pthread`, every signal blocked | `CreateThread` | |
 
 A guest thread blocked in `recv`, `send`, `accept` or `connect` sleeps on its
@@ -386,7 +387,7 @@ restore, and a refusal while a host file is in flight (its broker copy does not 
 | Linux worker (both engines) | everything in sections 2 to 9: stream, seqpacket and dgram; pathname names on tmpfs, overlay and host directory mounts (the host's `mknod(S_IFSOCK)`), abstract names and autobind; connect and accept across fork; `SCM_RIGHTS` of host files, host pipes and sockets, the sender gone before the receive; `MSG_CTRUNC`, `MSG_PEEK`, `MSG_CMSG_CLOEXEC`; `SO_PEERCRED`, `SO_PASSCRED`/`SCM_CREDENTIALS`; cycles collected; `poll`, `select` and `epoll` woken from another process (`tests/linux/unix.c`; python3's `socket`, `send_fds`/`recv_fds` and `socketserver` with `tests/linux/unix_demo.py`) |
 | Windows x64 worker (wine) | the same, but pathname sockets only in a file system that can hold a socket node: the process's own tmpfs (`/tmp`), not a host directory mount (`windows/dir_fs.c` has no `mknod`; `bind` there is `EPERM`). Abstract names work across processes. `wine_smoke.sh` runs `tests/linux/unix.c` with its pathname sockets in `/tmp` and `tests/linux/scope.c --inet-rights` for TCP and UDP socket transfer |
 | Windows ARM64 worker | the same worker as x64 (06-hosts.md 6.5): linked only, never run |
-| macOS | unchanged: host sockets (`macos/unix_message.c`, `macos/local_namespace.c`), until it has `KernelInstanceShared` |
+| macOS | the same module on the instance's shared memory, its doorbells and its broker holds (`host/darwin/instance_shared.c`); pathname sockets in host directories are hostfs marker files (29-host-files.md 7.4). Compiled only: no Mac has run `tests/linux/unix.c` |
 
 Performance (`tests/linux/unix.c pingpong 20000`, a socketpair stream between two processes,
 1-byte round trips, then 64 KiB writes; x86-64 Linux host): native Linux 3.6 µs per round trip
