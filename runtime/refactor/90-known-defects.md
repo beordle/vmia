@@ -229,6 +229,18 @@ macOS 和 Windows 上的原地执行（macOS 的原地静态 PIE、双映射 JIT
 - `PERFORMANCE_HANDOFF.md:60` 把 `build_aarch64.sh` 写成了 `build_aarch64.py`。阶段 0.6。
 - ~~native rebase 在代码里不依赖 Unicorn，但 `README.md` 和 `suite.py` 说它依赖~~：native rebase 已随原地执行一起删除（01-engines.md"退役的进度"）。
 
+## 快照的随机数（待办，未验证）
+
+同一个快照恢复成多个副本（或恢复两次）时，guest 用户态缓存的随机数状态会在各副本里相同。以下是读代码和设计得出的，没有运行验证；修之前先写 guest 测试（原生上用 `MADV_WIPEONFORK` 的语义作对照）确认。
+
+| 问题 | 位置 | 处理 |
+| --- | --- | --- |
+| 恢复时不清零 `MADV_WIPEONFORK` 的内存。Linux 的 fork 和虚拟机克隆（vmgenid、`add_vmfork_randomness`）都让这类内存变成零，用户态随机数生成器（OpenSSL 的 DRBG、glibc 的 `vgetrandom` 状态等）据此知道要重新播种；我们的恢复照原样装回，两个副本产生相同的随机流 | `core/snapshot/` 的恢复路径；`GUEST_WIPEONFORK` 在 `core/mm/mm.c` 只用于 fork | 单独修：恢复时按 `GUEST_WIPEONFORK` 清零这些区间，放在 core，对所有宿主一样 |
+| `getrandom` 系统调用每次从宿主取熵，恢复后不会重复，没有问题；但 vDSO 没有 `vgetrandom`，将来加上时它的代数计数也要在恢复时推进 | `core/task/vdso.h` | 加 `vgetrandom` 时一并处理 |
+| 程序自己在内存里缓存、又不用 `MADV_WIPEONFORK` 的熵（只靠 `getpid` 变化判断 fork），恢复后 pid 不变，不会重新播种。Linux 的虚拟机克隆也有同样的问题，只能由程序自己处理 | — | 记录，不修；在 11-snapshot.md 的使用说明里写明"一个快照恢复多份时的随机数" |
+
+参照：unkernel 恢复时调用 `add_vmfork_randomness` 并清零 `MADV_WIPEONFORK` 区间（它的 `.agents/kernel/parking.md`），只借思路。
+
 ## 引擎待办
 
 这些是已知没做完的部分，不是缺陷回归。
