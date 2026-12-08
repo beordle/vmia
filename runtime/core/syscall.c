@@ -83,6 +83,26 @@ static int64_t operate(KernelTask *task, const GuestHost *host, GuestOperation o
     return host->operation ? host->operation(task, op, args) : -LINUX_ENOSYS;
 }
 
+// mlock, munlock, mlock2, mlockall and munlockall: the arguments as Linux checks them, then core's
+// marks on the process's memory (core/mm/mm.h, mm_lock), which the table holds for writing.
+enum { MLOCK, MUNLOCK, MLOCK2, MLOCKALL, MUNLOCKALL };
+static int64_t lock_memory(KernelTask *task, int call, const uint64_t args[6]) {
+    GuestMemory *memory = task->process->memory;
+    enum { MLOCK_ONFAULT = 1 };
+    switch (call) {
+    case MLOCK2: if (args[2] & ~(uint64_t)MLOCK_ONFAULT) return -LINUX_EINVAL; // fall through
+    case MLOCK: return mm_lock(memory, args[0], args[1], 1);
+    case MUNLOCK: return mm_lock(memory, args[0], args[1], 0);
+    case MLOCKALL: {
+        const uint64_t all = MM_LOCK_CURRENT | MM_LOCK_FUTURE | MM_LOCK_ONFAULT;
+        if (!args[0] || (args[0] & ~all) || args[0] == MM_LOCK_ONFAULT) return -LINUX_EINVAL;
+        mm_lock_all(memory, args[0]);
+        return 0;
+    }
+    default: mm_lock_all(memory, 0); return 0;
+    }
+}
+
 // clock_gettime and clock_getres: the process's own CPU clocks are core's (core/task/clock.h,
 // kernel_cpu_clock), the rest the host's.
 static int64_t clock_call(KernelTask *task, const GuestHost *host, GuestOperation op, const uint64_t args[6]) {
@@ -996,11 +1016,13 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 222: return (GuestSyscallResult){.value = operate(task, host, GUEST_MMAP, args)};
     case 226: return (GuestSyscallResult){.value = operate(task, host, GUEST_MPROTECT, args)};
     case 227: return (GuestSyscallResult){.value = operate(task, host, GUEST_MSYNC, args)};
-    case 228: case 229: return (GuestSyscallResult){.value = 0}; // mlock, munlock
-    case 230: return (GuestSyscallResult){.value = (args[0] == 0 || (args[0] & ~UINT64_C(7))) ? -LINUX_EINVAL : 0}; // mlockall
-    case 231: return (GuestSyscallResult){.value = 0}; // munlockall
+    case 228: return (GuestSyscallResult){.value = lock_memory(task, MLOCK, args)};
+    case 229: return (GuestSyscallResult){.value = lock_memory(task, MUNLOCK, args)};
+    case 230: return (GuestSyscallResult){.value = lock_memory(task, MLOCKALL, args)};
+    case 231: return (GuestSyscallResult){.value = lock_memory(task, MUNLOCKALL, args)};
     case 232: return (GuestSyscallResult){.value = operate(task, host, GUEST_MINCORE, args)};
     case 233: return (GuestSyscallResult){.value = operate(task, host, GUEST_MADVISE, args)};
+    case 284: return (GuestSyscallResult){.value = lock_memory(task, MLOCK2, args)};
     case 240: return (GuestSyscallResult){.value = kernel_rt_tgsigqueueinfo(task, args[0], args[1], args[2], args[3])};
     case 241: return (GuestSyscallResult){.value = kernel_perf_open(task, host->files, args)};
     case 242: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCEPT4, args)};
@@ -1086,6 +1108,11 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 26: return (GuestSyscallResult){.value = operate(task, host, GUEST_MSYNC, args)};
     case 27: return (GuestSyscallResult){.value = operate(task, host, GUEST_MINCORE, args)};
     case 28: return (GuestSyscallResult){.value = operate(task, host, GUEST_MADVISE, args)};
+    case 149: return (GuestSyscallResult){.value = lock_memory(task, MLOCK, args)};
+    case 150: return (GuestSyscallResult){.value = lock_memory(task, MUNLOCK, args)};
+    case 151: return (GuestSyscallResult){.value = lock_memory(task, MLOCKALL, args)};
+    case 152: return (GuestSyscallResult){.value = lock_memory(task, MUNLOCKALL, args)};
+    case 325: return (GuestSyscallResult){.value = lock_memory(task, MLOCK2, args)};
     case 32: return (GuestSyscallResult){.value = guest_fd_dup(host->files, (int)(uint32_t)args[0], 0, 0)};
     case 33: return (GuestSyscallResult){.value = dup2_guest(host->files, args)};
     case 34: return (GuestSyscallResult){.value = kernel_pause(task)};

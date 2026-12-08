@@ -646,7 +646,8 @@ int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *sou
         return -LINUX_EOVERFLOW;
     }
     unsigned permissions = guest_permissions(protection) | (anonymous ? GUEST_ANONYMOUS : 0) |
-                           (type == MAP_PRIVATE ? 0 : GUEST_SHARED) | (flags & MAP_LOCKED ? GUEST_LOCKED : 0);
+                           (type == MAP_PRIVATE ? 0 : GUEST_SHARED) | (flags & MAP_LOCKED ? GUEST_LOCKED : 0) |
+                           memory->default_flags;
     if ((permissions & GUEST_SHARED) && source && source->shared_no_write) {
         if (permissions & GUEST_WRITE) return -LINUX_EPERM;
         permissions |= GUEST_SHARED_NO_WRITE;
@@ -887,6 +888,41 @@ int mm_advise(const MmSpace *space, uint64_t start, uint64_t length, uint64_t ad
                        advice == MADV_DONTFORK || advice == MADV_WIPEONFORK ? flag : 0);
 }
 
+// ---- Locked memory (mlock, mlockall) ------------------------------------------------------------
+
+// Every mapping's GUEST_LOCKED becomes `set` (GUEST_LOCKED or 0).
+static void mark_all_locked(GuestMemory *memory, unsigned set) {
+    for (size_t i = 0; i < memory->region_count; ++i)
+        memory->regions[i].permissions = (memory->regions[i].permissions & ~(unsigned)GUEST_LOCKED) | set;
+    memory->stack.permissions = (memory->stack.permissions & ~(unsigned)GUEST_LOCKED) | set;
+}
+
+int mm_lock(GuestMemory *memory, uint64_t start, uint64_t length, int lock) {
+    uint64_t mask = memory->page_size - 1, first = start & ~mask, extra = start - first;
+    if (length > UINT64_MAX - extra - mask) return -LINUX_EINVAL;
+    uint64_t size = (length + extra + mask) & ~mask;
+    if (size > UINT64_MAX - first) return -LINUX_EINVAL;
+    if (!size) return 0;
+    if (guest_memory_prefix(memory, (GuestAddress){first}, (size_t)size, 0) != size) return -LINUX_ENOMEM;
+    unsigned set = lock ? GUEST_LOCKED : 0;
+    int error = record(memory, first, size, RECORD_FLAGS, set, GUEST_LOCKED, no_object, 0, NULL, 0);
+    if (!error && stack_overlap(memory, first, size) > 0)
+        memory->stack.permissions = (memory->stack.permissions & ~(unsigned)GUEST_LOCKED) | set;
+    return error;
+}
+
+void mm_lock_all(GuestMemory *memory, uint64_t flags) {
+    memory->default_flags = (memory->default_flags & ~(unsigned)GUEST_LOCKED) |
+                            (flags & MM_LOCK_FUTURE ? GUEST_LOCKED : 0);
+    if (flags == MM_LOCK_FUTURE) return;
+    mark_all_locked(memory, flags & MM_LOCK_CURRENT ? GUEST_LOCKED : 0);
+}
+
+void mm_forked(GuestMemory *memory) {
+    memory->default_flags = 0;
+    mark_all_locked(memory, 0);
+}
+
 // The mapping at `at` (a region, or the stack, private anonymous memory): its permissions and
 // where it ends. 0 where nothing is mapped.
 static int mapping_at(const GuestMemory *memory, uint64_t at, unsigned *permissions, uint64_t *end) {
@@ -987,7 +1023,7 @@ uint64_t mm_brk(const MmSpace *space, uint64_t start, uint64_t *brk, uint64_t re
         uint64_t size = wanted_end - current_end;
         if (!in_window(space, current_end, size) || !mm_range_free(space->memory, current_end, size))
             return *brk;
-        const unsigned permissions = GUEST_READ | GUEST_WRITE | GUEST_ANONYMOUS;
+        const unsigned permissions = GUEST_READ | GUEST_WRITE | GUEST_ANONYMOUS | space->memory->default_flags;
         if (space->host->map(space, current_end, size, mm_host_access(permissions), 0, NULL, 0) ||
             record_new(space, current_end, size, permissions) < 0)
             return *brk;
@@ -1119,6 +1155,7 @@ static int share_region(const MmSpace *child, const MmSpace *parent, uint64_t st
 
 // One region of the parent's, or its stack (`stack`), into the child.
 static int fork_region(const MmSpace *child, const MmSpace *parent, GuestRegion region, int stack) {
+    region.permissions &= ~(unsigned)GUEST_LOCKED; // a fork child has no locked memory (mm_forked)
     uint64_t start = region.start.value, size = region.size;
     unsigned access = mm_host_access(region.permissions);
     int error;

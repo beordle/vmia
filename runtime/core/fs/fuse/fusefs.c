@@ -660,13 +660,9 @@ static int64_t file_lseek(void *object, int64_t offset, int whence) {
         case 0: position = offset; break;
         case 1: position = shared.offset + offset; break;
         case 2: position = size + offset; break;
-        case 3: // SEEK_DATA: everything is data
-            if (offset >= size) return -LINUX_ENXIO;
-            position = offset;
-            break;
-        default: // SEEK_HOLE: the end
-            if (offset >= size) return -LINUX_ENXIO;
-            position = size;
+        default: // SEEK_DATA, SEEK_HOLE: FUSE's LSEEK is not asked; every byte is data
+            position = kernel_seek_data_hole(size, offset, whence);
+            if (position < 0) return position;
             break;
         }
         if (position < 0) return -LINUX_EINVAL;

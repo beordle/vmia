@@ -2316,11 +2316,12 @@ static WindowsThread *thread_of(KernelTask *task) {
     return (WindowsThread *)((char *)guest - offsetof(WindowsThread, guest));
 }
 
-static void thread_state(void *host, KernelTask *task, uint64_t *tls, uint64_t *clear_child_tid) {
+static void thread_state(void *host, KernelTask *task, KernelSnapshotThread *out) {
     (void)host;
     WindowsThread *thread = thread_of(task);
-    *tls = thread->fs_base;
-    *clear_child_tid = thread->guest.clear_tid;
+    out->tls = thread->fs_base;
+    out->gs_base = thread->shadow.gs_base; // the engine's: the thread is stopped
+    out->clear_child_tid = thread->guest.clear_tid;
 }
 
 // WindowsSnapshotProcess.busy: a snapshot holds one guest process, the root, and its host process
@@ -2360,7 +2361,7 @@ static KernelSnapshotRestoredThreads restoring;
 // Mirror: worker/win32_aarch64.c:restore_thread
 static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotThreadRecord *record, KernelTask **task) {
     (void)restore;
-    if (record->tls >= MM_ARENA_END) return -LINUX_EINVAL;
+    if (record->tls >= MM_ARENA_END || record->gs_base >= MM_ARENA_END) return -LINUX_EINVAL;
     int first = !restoring.count;
     WindowsThread *thread = first ? &worker.root->main_thread : calloc(1, sizeof(*thread));
     if (!thread) return -LINUX_ENOMEM;
@@ -2440,6 +2441,7 @@ static int restore_guest(WorkerProcess *self, const WindowsWorkerOptions *option
         if (x86_shadow_thread_restore(self->engine->shadow, &thread->shadow, NULL, restoring.threads[index].regs,
                                       restoring.threads[index].regs_size, thread->fs_base))
             return reject("cannot restore the snapshot: a thread's registers do not fit this CPU");
+        thread->shadow.gs_base = restoring.threads[index].gs_base;
     }
     set_dispatch_stack(main_thread, dispatch_stack + sizeof(dispatch_stack));
     KernelProcessTable *table = &worker.instance.local.processes;

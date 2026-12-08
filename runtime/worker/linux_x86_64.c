@@ -200,6 +200,7 @@ typedef struct WorkerThread {
     // starts (LinuxEngine.restore). NULL otherwise.
     unsigned char *restored;
     size_t restored_size;
+    uint64_t restored_gs; // and its GS base
     // The first thread of a guest process this host process started for another's fork or a vfork
     // child's execve (refactor/22-single-process.md, section 15): it tells the process table its
     // host thread, and starts `start` when it is set (start_child).
@@ -1428,6 +1429,8 @@ static __attribute__((noinline)) _Noreturn void run_on_dispatch_stack(WorkerThre
                                       dispatch + sizeof(dispatch));
     if (!error && thread->restored) {
         error = worker.engine->restore(&thread->guest, thread->restored, thread->restored_size);
+        uint64_t bases[2] = {thread->guest.guest_fs, thread->restored_gs};
+        if (!error) worker.engine->thread_bases(&thread->guest, 1, bases);
         free(thread->restored);
         thread->restored = NULL;
     }
@@ -1817,11 +1820,14 @@ static int untouched_pages(void *host, uint64_t start, uint64_t size, unsigned c
     return linux_memory_untouched(&self->space, start, size, map);
 }
 
-static void thread_state(void *host, KernelTask *task, uint64_t *tls, uint64_t *clear_child_tid) {
+static void thread_state(void *host, KernelTask *task, KernelSnapshotThread *out) {
     (void)host;
     LinuxGuestThread *thread = &task_thread(task)->guest;
-    *tls = thread->guest_fs;
-    *clear_child_tid = thread->clear_child_tid;
+    uint64_t bases[2];
+    worker.engine->thread_bases(thread, 0, bases); // the thread is stopped: its state holds still
+    out->tls = bases[0];
+    out->gs_base = bases[1];
+    out->clear_child_tid = thread->clear_child_tid;
 }
 
 // ControlHost.take: stops the process and writes its snapshot through `emit`.
@@ -2027,7 +2033,7 @@ static void start_control(WorkerProcess *self) {
 
 static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotThreadRecord *record, KernelTask **task) {
     WorkerProcess *self = restore->host;
-    if (record->tls >= self->space.high) return -LINUX_EINVAL;
+    if (record->tls >= self->space.high || record->gs_base >= self->space.high) return -LINUX_EINVAL;
     WorkerThread **threads = realloc(self->restoring.threads, (self->restoring.count + 1) * sizeof(*threads));
     if (!threads) return -LINUX_ENOMEM;
     self->restoring.threads = threads;
@@ -2042,6 +2048,7 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
     thread->restored = regs;
     thread->restored_size = record->regs_size;
     thread->guest.guest_fs = record->tls;
+    thread->restored_gs = record->gs_base;
     thread->guest.clear_child_tid = record->clear_child_tid;
     thread->task = (KernelTask){.process = &self->process};
     threads[self->restoring.count++] = thread;

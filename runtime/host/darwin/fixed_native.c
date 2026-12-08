@@ -1472,11 +1472,11 @@ static _Noreturn void run_main(DarwinThread *thread, uint64_t pc) {
     aarch64_shadow_enter_asm(&thread->arch, shadow);
 }
 
-static void checkpoint_thread_state(void *opaque, KernelTask *task, uint64_t *tls, uint64_t *clear_tid) {
+static void checkpoint_thread_state(void *opaque, KernelTask *task, KernelSnapshotThread *out) {
     (void)opaque;
     DarwinThread *thread = engine_thread((DarwinGuestThread *)task);
-    *tls = thread->arch.tls;
-    *clear_tid = thread->clear_tid;
+    out->tls = thread->arch.tls;
+    out->clear_child_tid = thread->clear_tid;
 }
 
 // DarwinSnapshotEngine.prepare: the root process's memory, of which core/mm keeps all but that of a

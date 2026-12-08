@@ -139,9 +139,9 @@ elfrun run --mount /=C:\vm\root --restore C:\vm\app.snap
 | --- | --- | --- | --- | --- |
 | HEADER | 1 | 是 | guest 架构、guest 页大小、CPU 模型（`GuestCpuModel`：格式、架构、基线、u32 特性字个数和特性字）、指令集是否强制执行（`X86IsaPolicy.enforced`）。读者遇到本构建没有的非零特性字时拒绝 | 约 100 字节 |
 | CLOCK | 2 | 是 | 拍摄时 guest 的单调时间和实时时间 | 16 字节 |
-| PROCESS | 3 | 是 | pid、vDSO 的 sigreturn 地址、信号处置表、进程级待决信号（siginfo 逐字段写）、umask、cwd、brk 的起点和当前值、comm、exe、cmdline、fd 软上限、worker 维护的 vDSO 页的基址和版本（没有则为 0） | 几 KB（处置表 64 项、cmdline） |
+| PROCESS | 3 | 是 | pid、vDSO 的 sigreturn 地址、信号处置表、进程级待决信号（siginfo 逐字段写）、umask、cwd、brk 的起点和当前值、comm、exe、cmdline、fd 软上限、worker 维护的 vDSO 页的基址和版本（没有则为 0）、新映射的默认权限（`GuestMemory.default_flags`：`mlockall(MCL_FUTURE)` 后的 `GUEST_LOCKED`）；后两项是追加的，没有则读作 0 | 几 KB（处置表 64 项、cmdline） |
 | PROCESS_TABLE | 4 | 是 | 实例的进程表，逐记录写（见"进程表和身份"，格式在 `core/snapshot/snapshot_process_table.h`，就是今天的第 1 版） | 几百字节 |
-| THREADS | 5 | 是 | 每个线程一条：tid、TLS、`clear_child_tid`、寄存器记录（自带格式号，见"线程"）、信号掩码、备用栈、线程级待决信号。主线程在前 | 每线程约 1–3 KB（x86-64 带 AVX-512 的 XSAVE 分量约 2.7 KB） |
+| THREADS | 5 | 是 | 每个线程一条：tid、TLS（FS 基址）、`clear_child_tid`、寄存器记录（自带格式号，见"线程"）、信号掩码、备用栈、线程级待决信号，版本 1 起末尾加 GS 基址（版本 0 的记录读作 0；aarch64 恒为 0）。主线程在前 | 每线程约 1–3 KB（x86-64 带 AVX-512 的 XSAVE 分量约 2.7 KB） |
 | REGIONS | 6 | 是 | 每个映射一条：起点、大小、权限（`GUEST_*` 位）、是否栈、映射的是什么：0 内存（内容在 DATA 的空间 0 里）；1 tmpfs 文件的共享映射（挂载名、inode 号、区域起点在文件里的偏移） | 每条约 30–60 字节；几十到几万条 |
 | MOUNTS | 7 | 是 | 每个挂载点一条：前缀、文件系统种类、身份 | 几百字节 |
 | TMPFS | 8 | 是 | 每个 tmpfs 一条：挂载名，然后各节点（同今天：inode 号、模式、属主、三个时间、大小、符号链接的目标）和各名字。普通文件的内容不在这里：节点带一个空间号，内容是 DATA 里那个空间的块 | 每节点约 70 字节加名字 |

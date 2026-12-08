@@ -907,10 +907,7 @@ static int64_t file_lseek(void *object, int64_t offset, int whence) {
     if (is_directory(node) && whence != SET && whence != CURRENT) {
         result = -LINUX_EINVAL;
     } else if (whence == DATA || whence == HOLE) {
-        // Every byte of a file is data, and a hole is at its end.
-        if (offset < 0) result = -LINUX_EINVAL;
-        else if (offset >= size) result = -LINUX_ENXIO;
-        else result = next = whence == DATA ? offset : size;
+        result = next = kernel_seek_data_hole(size, offset, whence);
     } else if (whence >= SET && whence <= END) {
         int64_t base = whence == SET ? 0 : whence == CURRENT ? state->offset : size;
         if (!__builtin_add_overflow(base, offset, &next) && next >= 0) result = next;

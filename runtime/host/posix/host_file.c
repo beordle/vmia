@@ -28,6 +28,7 @@
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/xattr.h>
@@ -359,7 +360,20 @@ static int64_t file_lseek(void *object, int64_t offset, int whence) {
         return result;
 #endif
     }
-    if (whence > SEEK_END) return -LINUX_EINVAL; // SEEK_DATA and SEEK_HOLE
+    // SEEK_DATA and SEEK_HOLE are the host's, which knows the file's holes; their numbers are
+    // Linux's (3, 4) on Linux, the other way round on Darwin.
+    if (whence == KERNEL_SEEK_DATA || whence == KERNEL_SEEK_HOLE) {
+#if defined(SEEK_DATA) && defined(SEEK_HOLE)
+        whence = whence == KERNEL_SEEK_DATA ? SEEK_DATA : SEEK_HOLE;
+#else
+        struct stat status;
+        if (fstat(file->fd, &status)) return result_of(-1);
+        int64_t found = kernel_seek_data_hole((int64_t)status.st_size, offset, whence);
+        return found < 0 ? found : result_of(lseek(file->fd, (off_t)found, SEEK_SET));
+#endif
+    } else if (whence > SEEK_END) {
+        return -LINUX_EINVAL;
+    }
     int64_t result = result_of(lseek(file->fd, (off_t)offset, whence));
 #ifdef __linux__
     // Where a listing that starts later starts: the host's position, which is its cookie.
