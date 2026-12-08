@@ -1,7 +1,11 @@
 // The Web Worker of the page (page.mjs; refactor/39-terminals.md, section 6): fetches vmia.wasm
 // and rootfs.pack beside it, and runs `vmia run -t -w /root rootfs /bin/sh -l` through the
 // embedder every JavaScript host shares (vmia.mjs), with the guest's console as the terminal.
+// Or, for a desktop (refactor/40-display.md), `vmia run --gui -w /root rootfs COMMAND...` with the
+// page's canvas, which the worker draws on itself (desktop.mjs, screen.mjs).
 import {Vmia} from './vmia.mjs';
+import {Desktop} from './desktop.mjs';
+import {createScreen} from './screen.mjs';
 
 // The bytes of `name`, telling the page how far it got.
 async function fetchBytes(name, label) {
@@ -28,6 +32,7 @@ async function fetchBytes(name, label) {
 }
 
 let vmia = null;
+let desktop = null;
 const early = []; // input and sizes that came before the instance started
 
 onmessage = async ({data}) => {
@@ -42,10 +47,12 @@ onmessage = async ({data}) => {
       fetchBytes('rootfs.pack', 'the root file system'),
     ]);
     postMessage({type: 'status', text: 'Starting…'});
-    vmia = await Vmia.load(wasm, {
+    const output = {
       stdout: bytes => postMessage({type: 'output', bytes}, [bytes.buffer]),
       stderr: bytes => postMessage({type: 'output', bytes}, [bytes.buffer]),
-    });
+    };
+    if (data.gui) return await startDesktop(wasm, pack, output, data);
+    vmia = await Vmia.load(wasm, output);
     vmia.image('rootfs', pack);
     let size = {cols: data.cols, rows: data.rows};
     for (const message of early.splice(0)) {
@@ -60,7 +67,27 @@ onmessage = async ({data}) => {
   }
 };
 
+// The desktop: the guest's windows on the page's canvas, the page's input to them.
+async function startDesktop(wasm, pack, output, data) {
+  const screen = await createScreen(data.canvas, data.prefer);
+  let instance = null;
+  // The display's calls come while the module runs, so the desktop exists before it: it reaches
+  // the instance through `instance` once Vmia.load gave it.
+  const proxy = new Proxy({}, {get: (_, name) => (...args) => instance[name](...args)});
+  desktop = new Desktop(screen, proxy);
+  vmia = instance = await Vmia.load(wasm, {...output, display: desktop});
+  vmia.image('rootfs', pack);
+  for (const message of early.splice(0)) desktop.input(message);
+  desktop.input({type: 'screen', width: data.width, height: data.height, ratio: data.ratio});
+  vmia.screen(data.width, data.height);
+  const running = vmia.run(['run', '--gui', '-w', '/root', 'rootfs', ...data.gui]);
+  postMessage({type: 'ready', text: `Alpine Linux in vmia.wasm: ${data.gui.join(' ')} (drawn with ${screen.kind})`,
+               screen: screen.kind});
+  postMessage({type: 'exit', status: await running});
+}
+
 function apply(message) {
+  if (desktop) return desktop.input(message);
   if (message.type === 'input') vmia.input(message.bytes);
   else if (message.type === 'resize') vmia.resize(message.cols, message.rows);
 }

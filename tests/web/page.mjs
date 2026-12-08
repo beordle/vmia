@@ -5,9 +5,15 @@
 //
 //   node tests/web/page.mjs PLAYWRIGHT_DIR SITE_DIR OUT_DIR
 //
-// Exits 0 when every step passed, 1 when one failed; writes OUT_DIR/page.png.
+// The desktop (?gui, refactor/40-display.md section 5) with each of the page's renderers: the
+// guest's Wayland client tests/web/wl_window (at /usr/local/bin in SITE_DIR's root file system)
+// shows its window, a click on it reaches it and changes its colour, keys reach it.
+//
+// Exits 0 when every step passed, 1 when one failed; writes OUT_DIR/page.png and
+// OUT_DIR/desktop-RENDERER.png.
 import {spawn} from 'node:child_process';
 import {join} from 'node:path';
+import {inflateSync} from 'node:zlib';
 import {pathToFileURL, fileURLToPath} from 'node:url';
 
 const [playwrightDir, site, out] = process.argv.slice(2);
@@ -95,6 +101,72 @@ async function openShell(browser, url, name) {
   return {context, page};
 }
 
+// One pixel of the page as a person sees it: [r, g, b].
+async function pixel(page, x, y) {
+  const png = await page.screenshot({clip: {x, y, width: 1, height: 1}});
+  const chunks = [];
+  for (let at = 8; at < png.length;) {
+    const length = png.readUInt32BE(at), type = png.toString('latin1', at + 4, at + 8);
+    if (type === 'IDAT') chunks.push(png.subarray(at + 8, at + 8 + length));
+    at += 12 + length;
+  }
+  // One pixel has no neighbours: whatever its row's filter, its bytes are the raw ones.
+  const row = inflateSync(Buffer.concat(chunks));
+  return [row[1], row[2], row[3]];
+}
+const near = (got, want) => got.every((value, i) => Math.abs(value - want[i]) <= 8);
+
+// wl_window's colours (tests/web/wl_window.c), its size, and where the page puts a first window.
+const BLUE = [0x20, 0x60, 0xc0], GREEN = [0x20, 0xc0, 0x60];
+const WINDOW = {x: 48, y: 48, width: 240, height: 160};
+
+async function desktop(browser, url, kind) {
+  const context = await browser.newContext({viewport: {width: 900, height: 640}, deviceScaleFactor: 1});
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const name = `desktop ${kind}`;
+  try {
+    await page.goto(`${url}?gui=/usr/local/bin/wl_window&screen=${kind}`);
+    await page.waitForFunction(() => globalThis.vmiaDrawnWith, null, {timeout: 120000});
+    const drawn = await page.evaluate(() => globalThis.vmiaDrawnWith);
+    if (drawn !== kind) {
+      console.log(`web: ${name}: skipped, this browser has none (drew with ${drawn})`);
+      return;
+    }
+    await waitFor(page, text => text.includes('wl_window: shown'), 120000, 'wl_window: shown');
+    const box = await page.locator('#screen').boundingBox();
+    const x = box.x + WINDOW.x + WINDOW.width / 2, y = box.y + WINDOW.y + WINDOW.height / 2;
+    const colour = async (want, what) => {
+      let got;
+      for (const until = Date.now() + 10000; Date.now() < until; await page.waitForTimeout(100)) {
+        got = await pixel(page, x, y);
+        if (near(got, want)) return ok(`${name}: ${what}`);
+      }
+      failed(`${name}: ${what}`, `the window's middle is ${got}, want ${want}`);
+    };
+    await colour(BLUE, 'window drawn');
+    await page.mouse.click(x, y);
+    await waitFor(page, text => text.includes('wl_window: button 272'), 30000, 'wl_window: button 272');
+    await colour(GREEN, 'click');
+    await page.keyboard.press('a');
+    await waitFor(page, text => text.includes('wl_window: key 30'), 30000, 'wl_window: key 30');
+    ok(`${name}: key`);
+    await page.screenshot({path: join(out, `desktop-${kind}.png`)});
+    await page.keyboard.press('Escape');
+    await waitFor(page, text => text.includes('wl_window: done'), 30000, 'wl_window: done');
+    ok(`${name}: Escape ends it`);
+  } catch (error) {
+    failed(name, `${error.message}\n${errors.join('\n')}`);
+  } finally {
+    await context.close();
+  }
+}
+
+// WebGPU in headless Chromium: SwiftShader's Vulkan under ANGLE and Dawn. Without these Chromium
+// may give an adapter whose canvas never presents (refactor/40-display.md, section 5).
+const WEBGPU = ['--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-angle=vulkan',
+                '--use-vulkan=swiftshader', '--use-webgpu-adapter=swiftshader'];
 const browser = await chromium.launch();
 const servers = [];
 try {
@@ -160,6 +232,13 @@ try {
     else failed('not isolated', 'crossOriginIsolated without the headers');
     await expectOutput(second.page, 'not isolated: ls / | wc -l', 'ls / | wc -l', '17');
     await second.context.close();
+  }
+
+  const gpu = await chromium.launch({args: WEBGPU});
+  try {
+    for (const kind of ['webgpu', 'webgl2', '2d']) await desktop(gpu, isolated.url, kind);
+  } finally {
+    await gpu.close();
   }
 } catch (error) {
   failed('page', error.stack);

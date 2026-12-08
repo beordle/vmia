@@ -46,6 +46,10 @@ node runtime/embed/web/serve.mjs /tmp/web                                # http:
 
 The page runs `vmia.wasm` in a Web Worker with a login shell on a terminal (xterm.js); any static
 web server will do. `runtime/refactor/39-terminals.md` section 6 says what it is and what was tried.
+`?gui=COMMAND` (words split at spaces; the default is a nested weston) makes the page a desktop
+instead: the guest's Wayland windows on a canvas, drawn with WebGPU, WebGL2 or a 2D canvas,
+whichever the browser has first (`runtime/refactor/40-display.md` section 4). The root file system
+needs the program: Alpine's minirootfs has no Wayland client.
 
 ### Snapshot a running process and resume it
 
