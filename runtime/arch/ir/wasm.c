@@ -291,8 +291,10 @@ static void leave(Fn *f, IrExitKind kind) {
     op(f, OP_RETURN);
 }
 
-// Looks the guest address in i64 local `pc` up in the jump cache: a tail call to what is there, else
-// on (the stack as it was).
+// Looks the guest address in i64 local `pc` up in the jump cache: a tail call to what is there when
+// it is a block of this module, else on (the stack as it was). Never a tail call into another
+// instance: JavaScriptCore on iOS dies on return_call_indirect across instances (refactor/39-aot.md,
+// section 10.7); the caller goes on there instead (the block leaves, IR_EXIT_JUMP).
 static void lookup(Fn *f, uint32_t pc) {
     uint32_t slot = f->t32[0];
     get(f, L_CONTEXT);
@@ -315,13 +317,22 @@ static void lookup(Fn *f, uint32_t pc) {
     get(f, pc);
     op(f, OP_I64_EQ);
     if_(f, T_EMPTY);
+    get(f, slot);
+    mem(f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmJump, function));
+    tee(f, slot); // the function from now on
+    op(f, OP_GLOBAL_GET);
+    uleb(f->b, 0); // "vmia" "base"
+    op(f, OP_I32_SUB);
+    i32c(f, (int32_t)f->count);
+    op(f, OP_I32_LT_U);
+    if_(f, T_EMPTY);
     get(f, L_CONTEXT);
     get(f, L_FUEL);
     get(f, slot);
-    mem(f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmJump, function));
     op(f, OP_RETURN_CALL_INDIRECT);
     uleb(f->b, TYPE_BLOCK);
     uleb(f->b, 0); // table 0
+    op(f, OP_END);
     op(f, OP_END);
 }
 

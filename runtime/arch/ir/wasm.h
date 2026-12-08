@@ -41,8 +41,9 @@
 //     left into the context's exit (IrWasmContext.exit, as IrExit says it), then the block returns
 //     the exit's kind. A jump to a block of the same module is a tail call (return_call) instead;
 //     any other jump (to a constant elsewhere, or indirect) looks its target up in the context's
-//     jump cache (IrWasmJump) and tail-calls what it finds there (return_call_indirect), or
-//     leaves.
+//     jump cache (IrWasmJump) and tail-calls what it finds there (return_call_indirect) when it is
+//     a block of the same module (its function is within base and the module's count), or leaves:
+//     a tail call never goes into another instance (JavaScriptCore on iOS dies on one).
 //   - Atomics: none. ATOMIC_RMW and CMPXCHG are a read and a write: one wasm thread runs every
 //     guest thread (34-wasm.md section 6), so nothing comes between.
 
@@ -53,7 +54,7 @@
 #include <stdint.h>
 
 enum {
-    IR_WASM_ABI = 3,             // this contract's version: part of every fingerprint of the back end's code
+    IR_WASM_ABI = 4,             // this contract's version: part of every fingerprint of the back end's code
     IR_WASM_CHUNK_SHIFT = 16,    // the paged window's chunk (wasm.h, "Memory")
     IR_WASM_ACCESS_STORE = 1 << 30, // in the import "access"'s size: a write (or read-modify-write)
     IR_WASM_MODULE_BLOCKS = 2048, // the most blocks a module holds (refactor/39-aot.md, section 3)
