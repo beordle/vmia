@@ -1,6 +1,7 @@
 #include "fixed_native.h"
 #include "../../arch/aarch64/insn_isa.h"
 #include "../../engine/shadow/aarch64.h"
+#include "../../engine/shadow/gdb_rsp.h"
 #include "core/task/exec_hooks.h"
 #include "host/posix/errno_map.h"
 #include "core/task/sys_signal.h"
@@ -1099,6 +1100,7 @@ syscall_exit:
         if (result.exited == GUEST_EXIT_PROCESS && ends_alone(task->process))
             end_alone(state, (status & 0xff) << 8); // exit_group of a process that ends alone
         if (result.exited == GUEST_EXIT_PROCESS) {
+            gdb_rsp_on_exit(status);
             darwin_guest_on_exit(status);
             report_stats();
             darwin_host_end(status);
@@ -1252,6 +1254,11 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
             }
             LinuxSignalfdSiginfo fault = {.ssi_signo = (uint32_t)linux_sig, .ssi_code = code, .ssi_addr = guest_addr};
             kernel_signal_post(task->process, task, HOST_SIGNAL_THREAD, &fault);
+            divert_to_signals(state, uc, guest_pc);
+            return;
+        }
+        if (gdb_rsp_active()) {
+            gdb_rsp_arm_fault(linux_sig);
             divert_to_signals(state, uc, guest_pc);
             return;
         }
@@ -1431,6 +1438,14 @@ static int start_engine(DarwinGuestSpace *space, pthread_mutex_t *lock, int diag
     shadow_host.shared = generates_code ? shared_banks_start(space) : NULL;
     init_host(self);
     if (!(self->shadow = aarch64_shadow_init(&self->host))) return 125;
+    const char *gdb_env = getenv("ELFRUN_GDB");
+    if (gdb_env && *gdb_env) {
+        int gdb_port = atoi(gdb_env);
+        if (gdb_port > 0 && aarch64_shadow_gdb_init(self->shadow, gdb_port, engine.diagnostic_fd) != 0) {
+            dprintf(engine.diagnostic_fd, "vdebug: failed to bind 127.0.0.1:%d\n", gdb_port);
+            return 125;
+        }
+    }
     exec_hooks_set(&space->memory, &hooks, self->shadow);
 
     static const DarwinSignalEngine signal_engine = {.interrupt = interrupt_guest};
@@ -1446,6 +1461,10 @@ static int start_engine(DarwinGuestSpace *space, pthread_mutex_t *lock, int diag
 static _Noreturn void run_main(DarwinThread *thread, uint64_t pc) {
     enter_thread(thread);
     pthread_mutex_lock(engine.lock);
+    if (gdb_rsp_active()) {
+        aarch64_shadow_gdb_stop_locked(engine.root.shadow, &thread->arch, &pc, 5, 0,
+                                       kernel_gettid(&thread->thread.task));
+    }
     uintptr_t shadow = aarch64_shadow_enter_locked(engine.root.shadow, &thread->arch, pc);
     pthread_mutex_unlock(engine.lock);
     if (!shadow) {

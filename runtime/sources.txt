@@ -218,6 +218,7 @@ host/darwin/host_sync.c
 host/posix/kernel_thread.c
 host/posix/host_memory.c
 host/posix/host_net.c
+host/posix/gdb_rsp_host.c
 host/posix/poll_wait.c
 host/posix/waiting_call.c
 
@@ -228,6 +229,7 @@ host/posix/kernel_thread.c
 host/linux/host_wake.c
 host/posix/host_memory.c
 host/posix/host_net.c
+host/posix/gdb_rsp_host.c
 host/posix/poll_wait.c
 host/posix/waiting_call.c
 host/posix/host_file.c
@@ -254,6 +256,7 @@ include host/win32
 host/win32/host_sync.c
 host/win32/host_memory.c
 host/win32/host_net.c
+host/win32/gdb_rsp_host.c
 
 # A host's services that need no engine, which its tests (tests/linux, tests/windows) build with
 # core/ alone: the instance broker (and the audio it serves), host processes, files, pipes, threads
@@ -660,6 +663,7 @@ engine/shadow/x86_64_syscall.c
 engine/shadow/watch.c
 engine/shadow/translation.c
 engine/shadow/code_space.c
+engine/shadow/gdb_rsp.c
 engine/shadow/share.c
 engine/shadow/share_cache.c
 engine/shadow/share_aot.c

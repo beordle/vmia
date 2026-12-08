@@ -1,0 +1,494 @@
+// Architecture-neutral, host-independent GDB/LLDB Remote Serial Protocol (RSP) server (vdebug).
+// Host TCP transport is provided by host/posix/gdb_rsp_host.c or host/win32/gdb_rsp_host.c.
+#include "gdb_rsp.h"
+
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Host transport hooks (host/posix/gdb_rsp_host.c, host/win32/gdb_rsp_host.c).
+int gdb_rsp_host_listen(int port, int diagnostic_fd);
+int gdb_rsp_host_connected(void);
+int gdb_rsp_host_accept(void);
+int gdb_rsp_host_recv_byte(unsigned char *out);
+int gdb_rsp_host_send_all(const void *buf, size_t len);
+void gdb_rsp_host_close_client(void);
+_Noreturn void gdb_rsp_host_kill(void);
+
+enum {
+    VDEBUG_MAX_BREAKPOINTS = 256,
+    VDEBUG_PACKET_CAP = 8192,
+};
+
+typedef enum {
+    VDEBUG_RUN = 0,
+    VDEBUG_STEP_ARMED,
+    VDEBUG_STEP_EXECUTED,
+    VDEBUG_OVER_BP_ARMED,
+    VDEBUG_OVER_BP_EXECUTED,
+} VdebugMode;
+
+static struct {
+    _Atomic int active;
+    _Atomic int step_active;
+    _Atomic int pending_fault;
+    int no_ack;
+    uint64_t page_size;
+    const GuestMemory *memory;
+    const GdbRspArchOps *arch;
+    GdbRspInvalidateFn invalidate_locked;
+    VdebugMode mode;
+    uint64_t step_pc;
+    uint64_t breakpoints[VDEBUG_MAX_BREAKPOINTS];
+    size_t breakpoint_count;
+} g_rsp = {
+    .page_size = 4096,
+};
+
+static int hex_val(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+static char hex_digit(unsigned v) {
+    return (char)(v < 10 ? ('0' + v) : ('a' + (v - 10)));
+}
+
+static void encode_hex_bytes(char *out, const unsigned char *data, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        out[i * 2] = hex_digit((data[i] >> 4) & 0xfu);
+        out[i * 2 + 1] = hex_digit(data[i] & 0xfu);
+    }
+    out[len * 2] = '\0';
+}
+
+static int decode_hex_bytes(const char *hex, unsigned char *out, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        int hi = hex_val(hex[i * 2]);
+        int lo = hex_val(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return -1;
+        out[i] = (unsigned char)((hi << 4) | lo);
+    }
+    return 0;
+}
+
+void gdb_rsp_encode_le64(char *out, uint64_t v) {
+    unsigned char buf[8];
+    for (int i = 0; i < 8; ++i) buf[i] = (unsigned char)((v >> (i * 8)) & 0xffu);
+    encode_hex_bytes(out, buf, 8);
+}
+
+void gdb_rsp_encode_le32(char *out, uint32_t v) {
+    unsigned char buf[4];
+    for (int i = 0; i < 4; ++i) buf[i] = (unsigned char)((v >> (i * 8)) & 0xffu);
+    encode_hex_bytes(out, buf, 4);
+}
+
+int gdb_rsp_decode_le64(const char *hex, uint64_t *out) {
+    unsigned char buf[8];
+    if (decode_hex_bytes(hex, buf, 8)) return -1;
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= ((uint64_t)buf[i]) << (i * 8);
+    *out = v;
+    return 0;
+}
+
+int gdb_rsp_decode_le32(const char *hex, uint32_t *out) {
+    unsigned char buf[4];
+    if (decode_hex_bytes(hex, buf, 4)) return -1;
+    uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) v |= ((uint32_t)buf[i]) << (i * 8);
+    *out = v;
+    return 0;
+}
+
+static int send_packet(const char *payload) {
+    if (!gdb_rsp_host_connected()) return -1;
+    size_t len = strlen(payload);
+    unsigned char sum = 0;
+    for (size_t i = 0; i < len; ++i) sum = (unsigned char)(sum + (unsigned char)payload[i]);
+    char hdr = '$';
+    char trl[3] = {'#', hex_digit((sum >> 4) & 0xfu), hex_digit(sum & 0xfu)};
+    if (gdb_rsp_host_send_all(&hdr, 1)) return -1;
+    if (len && gdb_rsp_host_send_all(payload, len)) return -1;
+    if (gdb_rsp_host_send_all(trl, 3)) return -1;
+    return 0;
+}
+
+static int recv_packet(char *buf, size_t cap) {
+    if (!gdb_rsp_host_connected()) return -1;
+    unsigned char ch;
+    for (;;) {
+        if (gdb_rsp_host_recv_byte(&ch)) return -1;
+        if (ch == 0x03) {
+            buf[0] = 0x03;
+            buf[1] = '\0';
+            return 1;
+        }
+        if (ch == '$') break;
+    }
+    size_t len = 0;
+    unsigned char sum = 0;
+    for (;;) {
+        if (gdb_rsp_host_recv_byte(&ch)) return -1;
+        if (ch == '#') break;
+        sum = (unsigned char)(sum + ch);
+        if (ch == '}') {
+            if (gdb_rsp_host_recv_byte(&ch)) return -1;
+            sum = (unsigned char)(sum + ch);
+            ch ^= 0x20u;
+        }
+        if (len + 1 < cap) buf[len++] = (char)ch;
+    }
+    buf[len] = '\0';
+    unsigned char c1, c2;
+    if (gdb_rsp_host_recv_byte(&c1) || gdb_rsp_host_recv_byte(&c2)) return -1;
+    int h1 = hex_val((char)c1), h2 = hex_val((char)c2);
+    unsigned char expected = (h1 >= 0 && h2 >= 0) ? (unsigned char)((h1 << 4) | h2) : (unsigned char)(sum ^ 1u);
+    if (!g_rsp.no_ack) {
+        char ack = (expected == sum) ? '+' : '-';
+        if (gdb_rsp_host_send_all(&ack, 1)) return -1;
+    }
+    return (int)len;
+}
+
+static void invalidate_page_of(uint64_t pc) {
+    if (g_rsp.invalidate_locked) {
+        uint64_t mask = g_rsp.page_size - 1;
+        g_rsp.invalidate_locked(pc & ~mask, (size_t)g_rsp.page_size);
+    }
+}
+
+int gdb_rsp_has_breakpoint(uint64_t addr) {
+    for (size_t i = 0; i < g_rsp.breakpoint_count; ++i) {
+        if (g_rsp.breakpoints[i] == addr) return 1;
+    }
+    return 0;
+}
+
+void gdb_rsp_breakpoints(const uint64_t **breakpoints, size_t *breakpoint_count) {
+    if (gdb_rsp_active() && g_rsp.breakpoint_count > 0) {
+        *breakpoints = g_rsp.breakpoints;
+        *breakpoint_count = g_rsp.breakpoint_count;
+    } else {
+        *breakpoints = NULL;
+        *breakpoint_count = 0;
+    }
+}
+
+static int add_breakpoint(uint64_t addr) {
+    if (gdb_rsp_has_breakpoint(addr)) return 0;
+    if (g_rsp.breakpoint_count >= VDEBUG_MAX_BREAKPOINTS) return -1;
+    g_rsp.breakpoints[g_rsp.breakpoint_count++] = addr;
+    invalidate_page_of(addr);
+    return 0;
+}
+
+static int remove_breakpoint(uint64_t addr) {
+    for (size_t i = 0; i < g_rsp.breakpoint_count; ++i) {
+        if (g_rsp.breakpoints[i] == addr) {
+            g_rsp.breakpoints[i] = g_rsp.breakpoints[--g_rsp.breakpoint_count];
+            invalidate_page_of(addr);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void set_step_mode(VdebugMode mode, uint64_t pc) {
+    g_rsp.mode = mode;
+    g_rsp.step_pc = pc;
+    atomic_store_explicit(&g_rsp.step_active, mode != VDEBUG_RUN ? 1 : 0, memory_order_release);
+}
+
+static void format_stop_reply(char *out, size_t cap, int signal_num, int is_swbreak, int32_t tid) {
+    unsigned sig = (unsigned)(signal_num > 0 ? signal_num : 5);
+    if (is_swbreak) {
+        snprintf(out, cap, "T%02xswbreak:;thread:%x;", sig, (unsigned)tid);
+    } else {
+        snprintf(out, cap, "T%02xthread:%x;", sig, (unsigned)tid);
+    }
+}
+
+int gdb_rsp_init(int port, const GuestMemory *memory, const GdbRspArchOps *arch,
+                 GdbRspInvalidateFn invalidate_locked, uint64_t page_size, int diagnostic_fd) {
+    if (port <= 0 || port > 65535 || !arch) return -1;
+    if (gdb_rsp_host_listen(port, diagnostic_fd) != 0) return -1;
+    g_rsp.no_ack = 0;
+    g_rsp.memory = memory;
+    g_rsp.arch = arch;
+    g_rsp.invalidate_locked = invalidate_locked;
+    g_rsp.page_size = page_size ? page_size : 4096;
+    g_rsp.mode = VDEBUG_RUN;
+    g_rsp.step_pc = 0;
+    g_rsp.breakpoint_count = 0;
+    atomic_store_explicit(&g_rsp.step_active, 0, memory_order_release);
+    atomic_store_explicit(&g_rsp.active, 1, memory_order_release);
+    return 0;
+}
+
+int gdb_rsp_active(void) {
+    return atomic_load_explicit(&g_rsp.active, memory_order_acquire);
+}
+
+int gdb_rsp_step_active(void) {
+    return atomic_load_explicit(&g_rsp.step_active, memory_order_acquire);
+}
+
+void gdb_rsp_translate_params(uint64_t unit, const uint64_t **breakpoints, size_t *breakpoint_count,
+                              int *single_step, uint64_t *single_step_pc) {
+    *breakpoints = NULL;
+    *breakpoint_count = 0;
+    *single_step = 0;
+    *single_step_pc = 0;
+    if (!gdb_rsp_active()) return;
+    uint64_t mask = g_rsp.page_size - 1;
+    if ((g_rsp.mode == VDEBUG_STEP_ARMED || g_rsp.mode == VDEBUG_OVER_BP_ARMED) &&
+        (g_rsp.step_pc & ~mask) == unit) {
+        *single_step = 1;
+        *single_step_pc = g_rsp.step_pc;
+        return;
+    }
+    if (g_rsp.breakpoint_count > 0) {
+        *breakpoints = g_rsp.breakpoints;
+        *breakpoint_count = g_rsp.breakpoint_count;
+    }
+}
+
+int gdb_rsp_before_enter_context(void *ctx, uint64_t *pc, int32_t tid) {
+    if (!gdb_rsp_active()) return 0;
+    if (g_rsp.mode == VDEBUG_STEP_EXECUTED) {
+        uint64_t old_step_pc = g_rsp.step_pc;
+        set_step_mode(VDEBUG_RUN, 0);
+        invalidate_page_of(old_step_pc);
+        gdb_rsp_stop_context(ctx, pc, 5, 0, tid);
+        return 1;
+    }
+    if (g_rsp.mode == VDEBUG_OVER_BP_EXECUTED) {
+        uint64_t old_step_pc = g_rsp.step_pc;
+        set_step_mode(VDEBUG_RUN, 0);
+        invalidate_page_of(old_step_pc);
+    }
+    return 0;
+}
+
+void gdb_rsp_after_enter_locked(void) {
+    if (!gdb_rsp_active()) return;
+    if (g_rsp.mode == VDEBUG_STEP_ARMED) {
+        g_rsp.mode = VDEBUG_STEP_EXECUTED;
+    } else if (g_rsp.mode == VDEBUG_OVER_BP_ARMED) {
+        g_rsp.mode = VDEBUG_OVER_BP_EXECUTED;
+    }
+}
+
+void gdb_rsp_stop_context(void *ctx, uint64_t *pc, int signal_num, int is_swbreak, int32_t tid) {
+    if (!gdb_rsp_active() || !g_rsp.arch) return;
+    if (g_rsp.mode != VDEBUG_RUN) {
+        uint64_t old_step_pc = g_rsp.step_pc;
+        set_step_mode(VDEBUG_RUN, 0);
+        invalidate_page_of(old_step_pc);
+    }
+    int was_connected = gdb_rsp_host_connected();
+    if (!was_connected) {
+        if (gdb_rsp_host_accept() < 0) return;
+        g_rsp.no_ack = 0;
+    }
+
+    char pkt[VDEBUG_PACKET_CAP];
+    char reply[VDEBUG_PACKET_CAP];
+
+    if (was_connected) {
+        format_stop_reply(reply, sizeof(reply), signal_num, is_swbreak, tid);
+        if (send_packet(reply) < 0) {
+            gdb_rsp_host_close_client();
+            return;
+        }
+    }
+
+    const GdbRspArchOps *arch = g_rsp.arch;
+    for (;;) {
+        int n = recv_packet(pkt, sizeof(pkt));
+        if (n < 0) {
+            gdb_rsp_host_close_client();
+            return;
+        }
+        if (n == 0) {
+            send_packet("");
+            continue;
+        }
+        if (pkt[0] == '?') {
+            format_stop_reply(reply, sizeof(reply), signal_num, is_swbreak, tid);
+            send_packet(reply);
+        } else if (!strcmp(pkt, "QStartNoAckMode")) {
+            g_rsp.no_ack = 1;
+            send_packet("OK");
+        } else if (!strncmp(pkt, "qSupported", 10)) {
+            send_packet("PacketSize=2000;QStartNoAckMode+;qXfer:features:read+;swbreak+;vContSupported+");
+        } else if (!strcmp(pkt, "qHostInfo")) {
+            send_packet(arch->host_info);
+        } else if (!strcmp(pkt, "qProcessInfo")) {
+            arch->format_process_info(reply, sizeof(reply), tid);
+            send_packet(reply);
+        } else if (!strncmp(pkt, "qXfer:features:read:target.xml:", 31)) {
+            unsigned long off = 0, len = 0;
+            if (sscanf(pkt + 31, "%lx,%lx", &off, &len) == 2 && arch->target_xml) {
+                size_t total = strlen(arch->target_xml);
+                if (off >= total) {
+                    send_packet("l");
+                } else {
+                    size_t avail = total - off;
+                    size_t chunk = avail < len ? avail : len;
+                    if (chunk + 2 > sizeof(reply)) chunk = sizeof(reply) - 2;
+                    reply[0] = (off + chunk < total) ? 'm' : 'l';
+                    memcpy(reply + 1, arch->target_xml + off, chunk);
+                    reply[1 + chunk] = '\0';
+                    send_packet(reply);
+                }
+            } else {
+                send_packet("E01");
+            }
+        } else if (!strncmp(pkt, "qRegisterInfo", 13)) {
+            unsigned regno = (unsigned)strtoul(pkt + 13, NULL, 16);
+            arch->format_register_info(regno, reply, sizeof(reply));
+            send_packet(reply);
+        } else if (!strcmp(pkt, "qC")) {
+            snprintf(reply, sizeof(reply), "QC%x", (unsigned)tid);
+            send_packet(reply);
+        } else if (!strcmp(pkt, "qfThreadInfo")) {
+            snprintf(reply, sizeof(reply), "m%x", (unsigned)tid);
+            send_packet(reply);
+        } else if (!strcmp(pkt, "qsThreadInfo")) {
+            send_packet("l");
+        } else if (pkt[0] == 'H') {
+            send_packet("OK");
+        } else if (!strcmp(pkt, "g")) {
+            arch->read_all_regs(ctx, reply, sizeof(reply));
+            send_packet(reply);
+        } else if (pkt[0] == 'G') {
+            if (arch->write_all_regs(ctx, pkt + 1) == 0) {
+                *pc = arch->get_pc(ctx);
+                send_packet("OK");
+            } else {
+                send_packet("E01");
+            }
+        } else if (pkt[0] == 'p') {
+            unsigned regno = (unsigned)strtoul(pkt + 1, NULL, 16);
+            if (arch->read_reg(ctx, regno, reply, sizeof(reply)) == 0) send_packet(reply);
+            else send_packet("E01");
+        } else if (pkt[0] == 'P') {
+            char *eq = strchr(pkt + 1, '=');
+            if (!eq) {
+                send_packet("E01");
+            } else {
+                unsigned regno = (unsigned)strtoul(pkt + 1, NULL, 16);
+                if (arch->write_reg(ctx, regno, eq + 1) == 0) {
+                    *pc = arch->get_pc(ctx);
+                    send_packet("OK");
+                } else {
+                    send_packet("E01");
+                }
+            }
+        } else if (pkt[0] == 'm') {
+            unsigned long long addr = 0;
+            unsigned long len = 0;
+            if (sscanf(pkt + 1, "%llx,%lx", &addr, &len) == 2 && g_rsp.memory) {
+                if (len * 2 + 1 > sizeof(reply)) len = (sizeof(reply) - 1) / 2;
+                unsigned char tmp[VDEBUG_PACKET_CAP / 2];
+                if (len == 0) {
+                    send_packet("");
+                } else if (guest_memory_prefix(g_rsp.memory, (GuestAddress){addr}, len, GUEST_READ) == len) {
+                    memcpy(tmp, guest_memory_data(g_rsp.memory, addr), len);
+                    encode_hex_bytes(reply, tmp, len);
+                    send_packet(reply);
+                } else {
+                    send_packet("E01");
+                }
+            } else {
+                send_packet("E01");
+            }
+        } else if (pkt[0] == 'M') {
+            unsigned long long addr = 0;
+            unsigned long len = 0;
+            char *colon = strchr(pkt + 1, ':');
+            if (colon && sscanf(pkt + 1, "%llx,%lx", &addr, &len) == 2 && g_rsp.memory &&
+                len <= VDEBUG_PACKET_CAP / 2 && strlen(colon + 1) >= len * 2) {
+                unsigned char tmp[VDEBUG_PACKET_CAP / 2];
+                if (decode_hex_bytes(colon + 1, tmp, len) == 0 &&
+                    guest_memory_prefix(g_rsp.memory, (GuestAddress){addr}, len, GUEST_WRITE) == len) {
+                    memcpy(guest_memory_data(g_rsp.memory, addr), tmp, len);
+                    if (g_rsp.invalidate_locked && len > 0) g_rsp.invalidate_locked(addr, len);
+                    send_packet("OK");
+                } else {
+                    send_packet("E01");
+                }
+            } else {
+                send_packet("E01");
+            }
+        } else if (pkt[0] == 'Z' && pkt[1] == '0' && pkt[2] == ',') {
+            unsigned long long addr = 0;
+            unsigned long kind = 0;
+            if (sscanf(pkt + 3, "%llx,%lx", &addr, &kind) >= 1) {
+                (void)kind;
+                send_packet(add_breakpoint(addr) == 0 ? "OK" : "E01");
+            } else {
+                send_packet("E01");
+            }
+        } else if (pkt[0] == 'z' && pkt[1] == '0' && pkt[2] == ',') {
+            unsigned long long addr = 0;
+            unsigned long kind = 0;
+            if (sscanf(pkt + 3, "%llx,%lx", &addr, &kind) >= 1) {
+                (void)kind;
+                send_packet(remove_breakpoint(addr) == 0 ? "OK" : "E01");
+            } else {
+                send_packet("E01");
+            }
+        } else if (!strcmp(pkt, "vCont?")) {
+            send_packet("vCont;c;C;s;S");
+        } else if (pkt[0] == 's' || !strncmp(pkt, "vCont;s", 7) || !strncmp(pkt, "vCont;S", 7)) {
+            *pc = arch->get_pc(ctx);
+            set_step_mode(VDEBUG_STEP_ARMED, *pc);
+            invalidate_page_of(*pc);
+            return;
+        } else if (pkt[0] == 'c' || !strncmp(pkt, "vCont;c", 7) || !strncmp(pkt, "vCont;C", 7)) {
+            *pc = arch->get_pc(ctx);
+            if (gdb_rsp_has_breakpoint(*pc)) {
+                set_step_mode(VDEBUG_OVER_BP_ARMED, *pc);
+                invalidate_page_of(*pc);
+            } else {
+                set_step_mode(VDEBUG_RUN, 0);
+            }
+            return;
+        } else if (pkt[0] == 'D') {
+            send_packet("OK");
+            gdb_rsp_host_close_client();
+            while (g_rsp.breakpoint_count > 0) remove_breakpoint(g_rsp.breakpoints[0]);
+            set_step_mode(VDEBUG_RUN, 0);
+            atomic_store_explicit(&g_rsp.active, 0, memory_order_release);
+            return;
+        } else if (pkt[0] == 'k') {
+            (void)send_packet("X09");
+            gdb_rsp_host_kill();
+        } else {
+            send_packet("");
+        }
+    }
+}
+
+void gdb_rsp_on_exit(int status) {
+    if (!gdb_rsp_active() || !gdb_rsp_host_connected()) return;
+    char reply[16];
+    snprintf(reply, sizeof(reply), "W%02x", (unsigned)(status & 0xff));
+    (void)send_packet(reply);
+    gdb_rsp_host_close_client();
+}
+
+void gdb_rsp_arm_fault(int linux_sig) {
+    atomic_store_explicit(&g_rsp.pending_fault, linux_sig, memory_order_release);
+}
+
+int gdb_rsp_take_fault(void) {
+    return atomic_exchange_explicit(&g_rsp.pending_fault, 0, memory_order_acq_rel);
+}
