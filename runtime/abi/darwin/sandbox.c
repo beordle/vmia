@@ -7,13 +7,16 @@
 enum {
     HEADER_SIZE = 16, NODE_SIZE = 8, BRANCH = 0, TERMINAL = 1,
     MATCH_END = 0x00, THROUGH_BYTE = 0x02, SEARCH_BYTE = 0x03, LONG_LITERAL = 0x04,
-    NEXT_GROUP = 0x05, GROUPS = 0x06, LONG_ALTERNATIVE = 0x08, ACCEPT = 0x0a,
+    NEXT_GROUP = 0x05, GROUPS = 0x06, END_GROUPS = 0x07, LONG_ALTERNATIVE = 0x08, ACCEPT = 0x0a,
     BYTE_CLASS = 0x0b, CONCAT = 0x0f, VAR_BASE = 0x10, CLASS_REPEAT = 0x80,
-    LITERAL_BASE = 0x40, ALTERNATIVE_BASE = 0x80, MAX_PATTERN_DEPTH = 16,
+    LITERAL_BASE = 0x40, ALTERNATIVE_BASE = 0x80, MAX_PATTERN_DEPTH = 64,
     SYSTEM_ATTRIBUTE = 26, APPLE_INTERNAL = 0, VNODE_TYPE = 29, LAST_VNODE_TYPE = 7,
     PROCESS_TARGET = 14, IOKIT_ENTRY_CLASS = 17, IOKIT_CONNECTION = 19,
     PROCESS_PATH = 39, PROCESS_ATTRIBUTE = 43, IS_PLATFORM_BINARY = 4,
     MOUNT_RELATIVE_PATH = 2, XATTR_NAME = 3, SOCKET_LOCAL = 8, SOCKET_CONTROL_NAME = 10,
+    REGEX_FILTER_BIT = 0x80,
+    PATH_REGEX = DARWIN_SANDBOX_PATH | REGEX_FILTER_BIT,
+    MOUNT_RELATIVE_REGEX = MOUNT_RELATIVE_PATH | REGEX_FILTER_BIT,
     SANDBOX_EXTENSION = 23,
     BITMAP_SYSCALL_UNIX = 193, BITMAP_SYSCALL_MACH = 203, BITMAP_SYSCALL_MIG = 204,
     BITMAP_FCNTL = 206, BITMAP_MAC_SYSCALL = 210,
@@ -47,7 +50,8 @@ int darwin_sandbox_profile_decode(const uint8_t *bytes, size_t size, DarwinSandb
     if ((read16(bytes) & ~DISABLE_CALLOUTS) || memcmp(bytes + 6, no_tables, sizeof(no_tables)) || read16(bytes + 14))
         return -LINUX_EOPNOTSUPP;
     unsigned operations = bytes[4], vars = bytes[5], count = read16(bytes + 2), instructions = read16(bytes + 12);
-    size_t operations_offset = HEADER_SIZE + (size_t)vars * 2 + (size_t)instructions * 2;
+    size_t regex_offset = HEADER_SIZE + (size_t)vars * 2;
+    size_t operations_offset = regex_offset + (size_t)instructions * 2;
     size_t nodes = (operations_offset + (size_t)operations * 2 + 7) & ~(size_t)7;
     size_t data = nodes + (size_t)count * NODE_SIZE;
     if (!operations || !count || data > size) return -LINUX_EINVAL;
@@ -65,7 +69,8 @@ int darwin_sandbox_profile_decode(const uint8_t *bytes, size_t size, DarwinSandb
         if (node[0] != BRANCH) return -LINUX_EOPNOTSUPP;
         if (read16(node + 4) >= count || read16(node + 6) >= count) return -LINUX_EINVAL;
     }
-    *profile = (DarwinSandboxProfile){bytes, size, operations_offset, nodes, data, operations, count, vars};
+    *profile = (DarwinSandboxProfile){
+        bytes, size, regex_offset, operations_offset, nodes, data, operations, count, vars, instructions};
     return 0;
 }
 
@@ -234,7 +239,8 @@ static int pattern_instruction(const uint8_t *code, const uint8_t *end, PatternI
         size = 1 + 2 * ((*code & ~CLASS_REPEAT) + 1);
     } else if (opcode == THROUGH_BYTE || opcode == SEARCH_BYTE) {
         size = 1;
-    } else if (opcode != MATCH_END && opcode != CONCAT && opcode != ACCEPT && opcode != NEXT_GROUP) {
+    } else if (opcode != MATCH_END && opcode != CONCAT && opcode != ACCEPT &&
+               opcode != NEXT_GROUP && opcode != GROUPS && opcode != END_GROUPS) {
         return -LINUX_EOPNOTSUPP;
     }
     if (size > (size_t)(end - code)) return -LINUX_EINVAL;
@@ -322,6 +328,24 @@ static int match_pattern(const uint8_t *code, const uint8_t *end, const uint8_t 
                 pending.matched = pending.consumed < input->length;
                 if (pending.matched) ++pending.consumed;
             }
+        } else if (opcode == GROUPS) {
+            if (!input->case_insensitive) return -LINUX_EOPNOTSUPP;
+            PatternMatch base = has_pending ? pending : prefix;
+            for (const uint8_t *group = code;;) {
+                if (group < end && *group == END_GROUPS) return matched;
+                const uint8_t *next = group;
+                while (next < end && *next != NEXT_GROUP) {
+                    PatternInstruction scan;
+                    int scan_err = pattern_instruction(next, end, &scan);
+                    if (scan_err) return scan_err;
+                    next = scan.next;
+                }
+                int sub = match_pattern(group, next, next, input, base, depth + 1);
+                if (sub < 0) return sub;
+                matched |= sub;
+                if (next == end) return matched;
+                group = next + 1;
+            }
         } else if (opcode == LITERAL_BASE) {
             error = match_literal(step.operand, (size_t)(code - step.operand), input, &pending);
         } else if (opcode >= VAR_BASE && opcode < LITERAL_BASE) {
@@ -396,6 +420,117 @@ static int check_pattern(const DarwinSandboxProfile *profile, const uint8_t *nod
     PatternInput with_profile = *input;
     with_profile.profile = profile;
     return match_pattern_program(profile->bytes + offset + 2, size, &with_profile);
+}
+
+static uint8_t regex_fold(uint8_t c, int ci) {
+    return (ci && c >= 'A' && c <= 'Z') ? (uint8_t)(c + ('a' - 'A')) : c;
+}
+
+static int regex_validate(const uint8_t *code, size_t len) {
+    for (size_t pc = 0; pc < len;) {
+        uint8_t op = code[pc];
+        if (op == 0x02) {
+            if (pc + 2 > len) return -LINUX_EINVAL;
+            pc += 2;
+        } else if (op == 0x09 || op == 0x19 || op == 0x29) {
+            pc += 1;
+        } else if (op == 0x15) {
+            if (pc + 2 > len) return -LINUX_EINVAL;
+            pc += 2;
+        } else if (op == 0x0a || op == 0x2f) {
+            if (pc + 3 > len || read16(code + pc + 1) >= len) return -LINUX_EINVAL;
+            pc += 3;
+        } else if ((op & 0x0f) == 0x0b && (op >> 4) > 0) {
+            size_t step = 1 + (size_t)(op >> 4) * 2;
+            if (pc + step > len) return -LINUX_EINVAL;
+            pc += step;
+        } else {
+            return -LINUX_EOPNOTSUPP;
+        }
+    }
+    return 0;
+}
+
+static int check_regex(const DarwinSandboxProfile *profile, const uint8_t *node, const PatternInput *input) {
+    unsigned index = read16(node + 2);
+    if (index >= profile->regex_count) return -LINUX_EINVAL;
+    unsigned data_index = read16(profile->bytes + profile->regex_offset + (size_t)index * 2);
+    size_t offset = profile->data + (size_t)data_index * 8;
+    if (offset >= profile->size || profile->size - offset < 8) return -LINUX_EINVAL;
+    unsigned total = read16(profile->bytes + offset);
+    if (total < 6 || total > profile->size - offset - 2) return -LINUX_EINVAL;
+    const uint8_t *hdr = profile->bytes + offset + 2;
+    if (hdr[0] != 0 || hdr[1] != 0 || hdr[2] != 0 || hdr[3] != 3) return -LINUX_EOPNOTSUPP;
+    size_t len = read16(hdr + 4);
+    if (len == 0 || len + 6 > total || len > 4096) return -LINUX_EINVAL;
+    const uint8_t *code = hdr + 6;
+    int valid = regex_validate(code, len);
+    if (valid < 0) return valid;
+
+    uint8_t cur_buf[512], next_buf[512];
+    uint8_t *cur = len <= sizeof(cur_buf) ? cur_buf : malloc(len);
+    uint8_t *next = len <= sizeof(next_buf) ? next_buf : malloc(len);
+    if (!cur || !next) {
+        if (cur != cur_buf) free(cur);
+        if (next != next_buf) free(next);
+        return -LINUX_ENOMEM;
+    }
+    memset(cur, 0, len);
+    int matched = 0;
+    for (size_t pos = 0; pos <= input->length && !matched; ++pos) {
+        cur[0] = 1;
+        // Epsilon closure at current input position.
+        int changed = 1;
+        while (changed) {
+            changed = 0;
+            for (size_t pc = 0; pc < len; ++pc) {
+                if (!cur[pc]) continue;
+                uint8_t op = code[pc];
+                if (op == 0x15) {
+                    matched = 1;
+                    break;
+                } else if (op == 0x19) {
+                    if (pos == 0 && pc + 1 < len && !cur[pc + 1]) { cur[pc + 1] = 1; changed = 1; }
+                } else if (op == 0x29) {
+                    if (pos == input->length && pc + 1 < len && !cur[pc + 1]) { cur[pc + 1] = 1; changed = 1; }
+                } else if (op == 0x0a) {
+                    size_t target = read16(code + pc + 1);
+                    if (!cur[target]) { cur[target] = 1; changed = 1; }
+                } else if (op == 0x2f) {
+                    size_t target = read16(code + pc + 1);
+                    if (pc + 3 < len && !cur[pc + 3]) { cur[pc + 3] = 1; changed = 1; }
+                    if (!cur[target]) { cur[target] = 1; changed = 1; }
+                }
+            }
+            if (matched) break;
+        }
+        if (matched || pos == input->length) break;
+        memset(next, 0, len);
+        uint8_t ch = regex_fold(input->bytes[pos], input->case_insensitive);
+        for (size_t pc = 0; pc < len; ++pc) {
+            if (!cur[pc]) continue;
+            uint8_t op = code[pc];
+            if (op == 0x02) {
+                if (ch == regex_fold(code[pc + 1], input->case_insensitive) && pc + 2 < len)
+                    next[pc + 2] = 1;
+            } else if (op == 0x09) {
+                if (pc + 1 < len) next[pc + 1] = 1;
+            } else if ((op & 0x0f) == 0x0b && (op >> 4) > 0) {
+                unsigned pairs = op >> 4;
+                int hit = 0;
+                for (unsigned p = 0; p < pairs; ++p) {
+                    uint8_t lo = regex_fold(code[pc + 1 + p * 2], input->case_insensitive);
+                    uint8_t hi = regex_fold(code[pc + 2 + p * 2], input->case_insensitive);
+                    if (lo <= hi ? (ch >= lo && ch <= hi) : (ch >= lo || ch <= hi)) { hit = 1; break; }
+                }
+                if (hit && pc + 1 + pairs * 2 < len) next[pc + 1 + pairs * 2] = 1;
+            }
+        }
+        memcpy(cur, next, len);
+    }
+    if (cur != cur_buf) free(cur);
+    if (next != next_buf) free(next);
+    return matched;
 }
 
 static int local_socket_match(const DarwinSandboxProfile *profile, const uint8_t *node,
@@ -621,6 +756,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         return -LINUX_EOPNOTSUPP;
     const uint32_t required[OPERATIONS] = {
         [DARWIN_SANDBOX_AUTHORIZATION_RIGHT] = RIGHT_NAME_RULE,
+        [11] = PATH_RULE, // file* group
         [DARWIN_SANDBOX_FILE_CHROOT] = PATH_RULE,
         [DARWIN_SANDBOX_NOTIFICATION_POST] = NOTIFICATION_RULE,
         [DARWIN_SANDBOX_DISTRIBUTED_NOTIFICATION_POST] = NOTIFICATION_RULE,
@@ -789,9 +925,9 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
                 coverage[i] = (SOCKET_BIND_RULE | SOCKET_INBOUND_RULE) & coverage[yes] & coverage[no];
             continue;
         }
-        int path = node[1] == DARWIN_SANDBOX_PATH;
+        int path = node[1] == DARWIN_SANDBOX_PATH || node[1] == PATH_REGEX;
         int process_path = node[1] == PROCESS_PATH;
-        int mount_path = node[1] == MOUNT_RELATIVE_PATH;
+        int mount_path = node[1] == MOUNT_RELATIVE_PATH || node[1] == MOUNT_RELATIVE_REGEX;
         int domain = node[1] == DARWIN_SANDBOX_PREFERENCE_DOMAIN;
         unsigned rule = 0;
         if (path) rule = PATH_RULE | CREATE_RULE | EXEC_RULE | SOCKET_RULE | SOCKET_BIND_RULE | XATTR_RULE;
@@ -808,7 +944,8 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         else if (node[1] == DARWIN_SANDBOX_SYSCTL_NAME) rule = SYSCTL_RULE;
         else if (darwin_sandbox_is_name_filter(node[1])) rule = MACH_RULE;
         const PatternInput empty = {.bytes = (const uint8_t *)"", .case_insensitive = path || mount_path || domain || process_path};
-        if (rule && check_pattern(profile, node, &empty) >= 0) coverage[i] = rule & coverage[yes] & coverage[no];
+        int ok = (node[1] & REGEX_FILTER_BIT) ? check_regex(profile, node, &empty) : check_pattern(profile, node, &empty);
+        if (rule && ok >= 0) coverage[i] = rule & coverage[yes] & coverage[no];
     }
     int result = 0;
     for (unsigned i = 0; i < profile->operations; ++i) {
@@ -883,7 +1020,7 @@ static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigne
         } else if ((operation == DARWIN_SANDBOX_NETWORK_BIND || operation == DARWIN_SANDBOX_NETWORK_INBOUND) &&
                    node[1] == SOCKET_LOCAL) {
             match = local_socket_match(profile, node, selector);
-        } else if (!input && socket_address && node[1] == DARWIN_SANDBOX_PATH) {
+        } else if (!input && socket_address && (node[1] == DARWIN_SANDBOX_PATH || node[1] == PATH_REGEX)) {
             match = 0; // This endpoint has no filesystem name.
         } else if (!input && preference_operation(operation) && node[1] == DARWIN_SANDBOX_PREFERENCE_DOMAIN) {
             match = 0;
@@ -893,11 +1030,16 @@ static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigne
             match = 0;
         } else if (!input) {
             return 1; // A path or vnode is still needed for this operation.
-        } else if (node[1] == MOUNT_RELATIVE_PATH && filter == DARWIN_SANDBOX_PATH && !socket_address) {
+        } else if ((node[1] == MOUNT_RELATIVE_PATH || node[1] == MOUNT_RELATIVE_REGEX) &&
+                   filter == DARWIN_SANDBOX_PATH && !socket_address) {
             if (!context || !context->file || !context->file->mount_path) return -LINUX_EOPNOTSUPP;
             PatternInput relative;
             match = path_input(context->file->mount_path, &relative);
-            if (!match) match = check_pattern(profile, node, &relative);
+            if (!match)
+                match = node[1] == MOUNT_RELATIVE_REGEX ? check_regex(profile, node, &relative)
+                                                        : check_pattern(profile, node, &relative);
+        } else if (node[1] == PATH_REGEX && filter == DARWIN_SANDBOX_PATH) {
+            match = check_regex(profile, node, input);
         } else if (node[1] == PROCESS_PATH &&
                    (operation == DARWIN_SANDBOX_PROCESS_EXEC || operation == DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER)) {
             if (!context || !context->subject_path) return -LINUX_EOPNOTSUPP;
