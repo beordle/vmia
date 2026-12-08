@@ -265,6 +265,25 @@ profile 只来自开发者自己录制的负载（32 第 8 节决定 5），不�
 
 同一组 busybox 计算（`md5sum /bin/busybox` 4 次、`sha256sum` 1 次），从开始键入命令到下一个提示符（含 Playwright 键入约 100 个字符），交替 3 次：用映像 340、480、560 ms，`?aot=off` 5250、5555、5783 ms，中位数之比 11.6 倍（合并前的一组：452–544 对 5982–6271 ms，12.2 倍）；在 check H 的负载上约 10 到 14 倍。
 
+### 10.7 iOS：不在实例之间尾调用
+
+2026-12-08，iPhone（iOS 27.2.1，Safari 和微信内置浏览器）打开带 AOT 的页面就自己刷新，`?aot=off`
+不会，桌面 Safari 和 Chromium 都正常，更早的版本也一样刷新。页面的 trail（39-terminals.md 6.4 节）
+说它停在 shell 的第一个时间片里、模块实例化之后；`?preload=off` 时 shell 启动是解释器跑完的，一输入
+命令就刷新。所以是映像里的代码在跑时把 WebContent 进程弄死了。
+
+`tests/web/wasm-probe/` 一项一项试，崩了就记下、刷新后接着试下一项。在 Worker 里：`return_call` 调自己、
+同一实例里的 `return_call_indirect`、两个实例之间普通的 `call_indirect` 都没事；**两个实例之间的
+`return_call_indirect`，2 层就崩**（与深度无关）。页面主线程上普通调用 4096 层是干净的 `RangeError`。
+映像的块跳到另一个模块的块正是这个：查跳转缓存，`return_call_indirect` 到别的模块（别的实例）的函数。
+
+改法在生成的代码里（`arch/ir/wasm.c` 的 `lookup`，契约 `IR_WASM_ABI` 3 → 4）：跳转缓存里找到的函数在
+本模块之内（`function - base < 模块的块数`，`base` 是导入的全局）才尾调用，否则块离开
+（`IR_EXIT_JUMP`，目标 pc 在状态里），由 vmia.wasm 的循环（`worker/wasm_x86_64.c`）再查一次、经
+`aot_call` 调过去。每个浏览器用同一份代码，不按浏览器分。代价是跨模块的跳转多一次返回：headless
+Chromium 里 busybox 的一组命令（3 万次 shell 循环、`ls -la /usr/bin`、`seq | sort`），交错各 3 次，
+改前 3.87、3.37、4.32 秒，改后 4.02、3.87、3.69 秒，在噪声里。iPhone 上改后的结果还没有。
+
 ### 10.6 没有验证的
 
 - Safari、Firefox、手机和平板都没有跑过，只在 headless Chromium 里。嵌套的专用 Worker、经 `postMessage` 传 `WebAssembly.Module`、`compileStreaming` 在它们里面应该都有，没有测；Firefox 是否允许把 `Module` 存进 IndexedDB 也没有测（代码两种都处理）。

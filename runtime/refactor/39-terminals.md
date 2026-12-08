@@ -181,6 +181,8 @@ IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运�
 可以带 `aotModule(name, functions, state)`，每个模块实例化之前和之后各说一次，记进 trail；
 `vmia.run` 之前记 “starting the shell”。
 
+结果和改法见 39-aot.md 10.7 节：JavaScriptCore 在 iOS 上死在实例之间的 `return_call_indirect`。
+
 再加两个开关把可疑的部分一个个拿掉：`?preload=off` 不在 shell 开始前取、编译全部发布的模块
 （块第一次要跑时再按模块取，`vmia.mjs` 本来就会），`?translate=off` 不开翻译器（第二个
 `vmia.wasm` 实例）。本地 Chromium 三种都 0.5 秒到提示符。iPhone 上的结果还没有。
