@@ -107,10 +107,10 @@ int darwin_worker_main(const WorkerStart *start) {
     if (fcntl(WORKER_BROKER_FD, F_GETFD) < 0 || fcntl(WORKER_LIFETIME_FD, F_GETFD) < 0)
         return report("worker requires its instance");
     execution.broker = WORKER_BROKER_FD;
-    // The first process of an instance with a name can be snapshotted: it has the stream and the gate.
-    int checkpoint = fcntl(WORKER_CHECKPOINT_FD, F_GETFD) < 0 || fcntl(WORKER_CHECKPOINT_CONTROL_FD, F_GETFD) < 0
-                         ? -1 : WORKER_CHECKPOINT_FD;
     int restoring = start->restore;
+    // The first process of an instance with a name can be snapshotted: it has the gate and the
+    // stream (snapshot_gate.h).
+    int snapshots = fcntl(WORKER_CHECKPOINT_FD, F_GETFD) >= 0 && fcntl(WORKER_CHECKPOINT_CONTROL_FD, F_GETFD) >= 0;
     if (restoring && fcntl(WORKER_RESTORE_FD, F_GETFD) < 0) return report("a restore needs its snapshot");
     if (start->insn_policy) return report("this worker takes no instruction policy yet");
     // A restored process is shown the CPU its snapshot recorded.
@@ -154,7 +154,7 @@ int darwin_worker_main(const WorkerStart *start) {
     if (restoring) {
         pthread_mutex_unlock(&process_lock);
         return fixed_native_restore(&execution.space, &process_lock, execution.diagnostic_fd, execution.trace,
-                                    WORKER_RESTORE_FD, checkpoint, say_ready, start);
+                                    WORKER_RESTORE_FD, snapshots, say_ready, start);
     }
     if (start->cwd && darwin_guest_chdir(start->cwd)) {
         pthread_mutex_unlock(&process_lock);
@@ -168,5 +168,6 @@ int darwin_worker_main(const WorkerStart *start) {
     pthread_mutex_unlock(&process_lock);
     if (error) return report(error);
     worker_start_ready(start);
-    return fixed_native_run(&execution.space, sp, entry, &process_lock, execution.diagnostic_fd, execution.trace, checkpoint);
+    return fixed_native_run(&execution.space, sp, entry, &process_lock, execution.diagnostic_fd, execution.trace,
+                            snapshots);
 }

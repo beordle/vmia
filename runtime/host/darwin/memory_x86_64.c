@@ -342,6 +342,8 @@ static MmSpace guest_address_window(const DarwinX86Memory *address_space) {
     return full;
 }
 
+MmSpace darwin_x86_memory_view(const DarwinX86Memory *address_space) { return guest_address_window(address_space); }
+
 int darwin_x86_mmap_noreplace_collision(const DarwinX86Memory *address_space, const uint64_t args[6]) {
     MmSpace full = guest_address_window(address_space);
     return mm_mmap_noreplace_collision(&full, args);

@@ -24,6 +24,9 @@ typedef enum {
 // DarwinX86ShadowHost.lock_memory takes).
 DarwinPrivateFault darwin_x86_private_write_fault(struct KernelTask *task, uint64_t address);
 int darwin_x86_watch_protect(uint64_t page, size_t size, int writable);
+// The whole of the guest's address space, as a fixed mapping sees it: what a snapshot is taken and
+// restored through (core/snapshot/snapshot.h), at the guest's own addresses.
+MmSpace darwin_x86_memory_view(const DarwinX86Memory *address_space);
 int darwin_x86_mmap_noreplace_collision(const DarwinX86Memory *address_space, const uint64_t args[6]);
 int64_t darwin_x86_memory_call(DarwinX86Memory *address_space, const GuestFdTable *files,
                               GuestOperation op, const uint64_t args[6]);

@@ -24,16 +24,15 @@ const char *fixed_native_install(DarwinGuestSpace *space, const ElfImage *progra
 // The CPU the guest is shown (abi/cpu_model.h): the baseline `name` names (--cpu), or NULL for the
 // default one. Once, before the first program is installed. NULL, or why not.
 const char *fixed_native_choose_cpu(const char *name);
-// Runs the guest; registers this backend's ExecHooks (core/task/exec_hooks.h). `checkpoint`, unless
-// -1, is the image stream of a process that can be snapshotted (process.h, WORKER_CHECKPOINT_FD,
-// with its gate): a thread of its own answers the gate.
+// Runs the guest; registers this backend's ExecHooks (core/task/exec_hooks.h). With `snapshots`
+// (the worker has the gate, snapshot_gate.h), the process can be snapshotted.
 int fixed_native_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entry,
-                     pthread_mutex_t *lock, int diagnostic_fd, int trace, int checkpoint);
-// The process of the snapshot `image` (a file, which it closes) goes on, and can be snapshotted
-// again as fixed_native_run's with `checkpoint`. `resumed` (unless NULL) is called with `context`
-// once the snapshot is in place, before the guest goes on.
+                     pthread_mutex_t *lock, int diagnostic_fd, int trace, int snapshots);
+// The process of the snapshot `image` (a file, which it closes) goes on, and with `snapshots` can be
+// snapshotted again. `resumed` (unless NULL) is called with `context` once the snapshot is in
+// place, before the guest goes on.
 int fixed_native_restore(DarwinGuestSpace *space, pthread_mutex_t *lock, int diagnostic_fd, int trace, int image,
-                         int checkpoint, void (*resumed)(const void *context), const void *context);
+                         int snapshots, void (*resumed)(const void *context), const void *context);
 
 void fixed_native_reset(DarwinGuestSpace *space);
 // The address space of the guest process whose memory `process` runs in.
