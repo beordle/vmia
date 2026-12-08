@@ -1659,7 +1659,7 @@ static void share_fingerprint_set(X86ShadowSpace *engine) {
     memset(f, 0, sizeof(*f));
     memset(&own, 0, sizeof(own));
     f->format = SHADOW_SHARE_FORMAT;
-    f->arch = SHADOW_SHARE_X86_64;
+    f->translator_id = SHADOW_SHARE_X86_64;
     f->version = X86_SHARE_VERSION;
     // As block_request makes them for shared code, which is immutable.
     own.immutable = !engine->host.refresh_code;
