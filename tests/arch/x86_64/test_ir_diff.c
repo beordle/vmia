@@ -753,7 +753,7 @@ static X86CpuEnv env;
 
 static int lift(IrBlock *b, uint64_t pc) {
     X86LiftSource src = {NULL, fetch};
-    X86LiftOptions options = {&policy, program_count, 0};
+    X86LiftOptions options = {.policy = &policy, .max_insns = program_count};
     char why[200];
     if (x86_lift_block(b, pc, &src, &options) || ir_check(b, why, sizeof why)) {
         fprintf(stderr, "lift failed: %s\n", b->oom ? "out of memory" : why);

@@ -19,7 +19,9 @@
 // leaves early, the state is exactly that before the instruction, whose address is
 // insn_pc[insn]. Writes to the state's scratch (IrGuest) do not count: nothing outlives an
 // instruction there. The one exception is a locked read-modify-write's retry: after its CMPXCHG
-// found another value, which wrote nothing, an EXIT_IF goes back to the instruction itself.
+// found another value, which wrote nothing, an EXIT_IF goes back to the instruction itself. And an
+// EXIT_IF to an address (IR_TRAP_NONE) that is the last operation of its instruction leaves with
+// the instruction done, so it may follow the instruction's PUTs (a branch within a superblock).
 
 #include <stddef.h>
 #include <stdint.h>
@@ -143,8 +145,22 @@ typedef struct IrOp {
     uint8_t aux;  // memory flags (IR_MEM_*), lane size, IrTrapKind
     uint32_t insn; // the guest instruction (IrBlock.insn_pc) it belongs to
     IrValue a, b, c;
+    uint8_t flags; // IR_OP_*: hints of the optimizer, which a tier may ignore
     uint64_t imm;
 } IrOp;
+
+// IrOp.flags.
+enum {
+    // Cold: what the operation does matters only where the block leaves early (ir_op_exits), never
+    // on the way through it. A cold PUT writes bytes that a later PUT of the same bytes (its
+    // killer, the first later operation that writes any of them) overwrites before anything reads
+    // them, with exit points in between; a cold value is pure (no GET, no memory, no CALL) and only
+    // cold operations use it. A tier may run cold operations as any other (that is correct, only
+    // slower), or skip them on the way through and, where the block leaves early at operation k,
+    // compute the cold values before k and apply each cold PUT before k whose killer is not
+    // before k (ir_op_cold_put_applies).
+    IR_OP_COLD = 1,
+};
 
 typedef enum {
     IR_TERM_NONE = 0,
@@ -183,10 +199,19 @@ typedef struct IrGuest {
     uint32_t helper_count;
 } IrGuest;
 
+enum { IR_BLOCK_RANGES = 8 };
+
 typedef struct IrBlock {
     const IrGuest *guest;
     uint64_t pc;      // the guest address of the first instruction
-    uint32_t len;     // the guest bytes the block covers, from pc
+    uint32_t len;     // the guest bytes the block covers, from pc: ranges[0].len
+    // The runs of guest code it was made from, in the order it lifted them, the first at pc: one
+    // but for a block that goes on at another address (a front end's superblock).
+    struct {
+        uint64_t pc;
+        uint32_t len;
+    } ranges[IR_BLOCK_RANGES];
+    uint32_t nranges;
     uint32_t ninsns;  // guest instructions
     uint64_t *insn_pc; // their addresses
     IrOp *ops;
@@ -260,9 +285,14 @@ int ir_check(const IrBlock *b, char *why, size_t why_size);
 // The block as text, one operation a line.
 void ir_print(const IrBlock *b, FILE *out);
 
+// Whether cold PUT `put` (IR_OP_COLD) is part of the state where the block leaves early at
+// operation `at` (> put): its killer is not before `at`.
+int ir_op_cold_put_applies(const IrBlock *b, uint32_t put, uint32_t at);
+
 // Removes PUTs that a later PUT of the same bytes overwrites before anything can see them (a GET of
 // them, an exit point, a helper that reads the state, the block's end), then operations whose value
-// nothing uses, and compacts the block. Returns how many operations it removed.
+// nothing uses, and compacts the block; then marks the cold operations (IR_OP_COLD). Returns how
+// many operations it removed.
 uint32_t ir_optimize(IrBlock *b);
 
 #endif

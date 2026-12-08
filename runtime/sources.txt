@@ -324,6 +324,7 @@ host/darwin/shadow_x86_64.c
 # The IR, its checker, optimizer and interpreter (refactor/37-ir.md): no host, no guest.
 [ir]
 arch/ir/ir.c
+arch/ir/ir_cache.c
 arch/ir/ir_check.c
 arch/ir/ir_interp.c
 arch/ir/ir_print.c

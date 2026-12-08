@@ -49,7 +49,10 @@ int ir_check(const IrBlock *b, char *why, size_t why_size) {
             return fail(why, why_size, i, "instruction %u out of order", op->insn);
         if (op->insn != insn) insn = op->insn, put = stored = 0, swapped = IR_NONE;
         if (ir_op_exits(op)) {
-            if (put) return fail(why, why_size, i, "an exit point after a PUT of its instruction");
+            // An EXIT_IF to an address that is its instruction's last operation leaves with the
+            // instruction done (a superblock's conditional branch): it may follow the PUTs.
+            int last = op->op == IR_EXIT_IF && op->aux == IR_TRAP_NONE && (i + 1 == b->nops || b->ops[i + 1].insn != insn);
+            if (put && !last) return fail(why, why_size, i, "an exit point after a PUT of its instruction");
             // After a store only one exit: back to the instruction itself when its CMPXCHG found
             // another value than it expected, which wrote nothing (a locked instruction's retry).
             if (stored && !(swapped != IR_NONE && op->op == IR_EXIT_IF && op->aux == IR_TRAP_NONE &&

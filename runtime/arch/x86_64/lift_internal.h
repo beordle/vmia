@@ -23,6 +23,7 @@ typedef struct Lift {
     uint8_t lock;  // an F0 prefix
     uint8_t rep;   // the last of the F2 and F3 prefixes (0xf2, 0xf3), or 0
     uint8_t ended; // the instruction set the block's terminator
+    uint8_t direct; // the terminator is a direct jump or conditional branch (jump, branch): a superblock may go on
     uint8_t legacy; // guest_isa_action said GUEST_ISA_LEGACY (LZCNT and TZCNT run as BSR and BSF)
     // What the current instruction writes to the state, put when it ends (the precise-state
     // order, ir.h), and what the block's earlier ones left in a slot: reads of a slot see both.

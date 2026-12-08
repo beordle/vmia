@@ -12,7 +12,7 @@
 // A block ends at the first instruction that leaves it (a jump, a call, a return, a system call, a
 // trap), before a REP string instruction that is not its first (which is a block of its own: one
 // iteration, then a branch back to itself), at max_insns, and before an instruction that starts
-// on another page than the first. The flags are explicit (each instruction writes what it sets)
+// on another page than the first (a superblock goes on: X86LiftOptions.superblock). The flags are explicit (each instruction writes what it sets)
 // and the block is optimized (ir_optimize) before it is returned.
 
 #include "decode.h"
@@ -38,6 +38,10 @@ typedef struct X86LiftOptions {
     const GuestIsaPolicy *policy; // what the guest's CPU model allows; NULL: every instruction
     unsigned max_insns;           // 0: X86_LIFT_MAX_INSNS
     int no_optimize;              // leave the block as lifted (tests of the optimizer)
+    // A superblock: the block goes on across direct jumps and calls, and past conditional branches,
+    // which leave it by an EXIT_IF to their target; across pages too. Its code is then several
+    // runs (IrBlock.ranges), up to max_insns instructions in all, and no instruction twice.
+    int superblock;
 } X86LiftOptions;
 
 // Lifts the block at `pc` into `b` (whose guest is x86_ir_guest; reset first). 0, or -1 when

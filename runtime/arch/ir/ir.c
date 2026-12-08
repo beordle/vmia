@@ -34,6 +34,9 @@ void ir_block_destroy(IrBlock *b) {
 void ir_block_reset(IrBlock *b, uint64_t pc) {
     b->pc = pc;
     b->len = 0;
+    b->nranges = 1;
+    b->ranges[0].pc = pc;
+    b->ranges[0].len = 0;
     b->ninsns = 0;
     b->nops = 0;
     b->oom = 0;

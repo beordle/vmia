@@ -592,7 +592,7 @@ static int run_x86_cases(unsigned count, const char *path) {
     guest_isa_policy_init(&policy, &model, &host, &x86_isa_translator);
     env.cpu = &model;
     X86LiftSource src = {NULL, fetch};
-    X86LiftOptions options = {&policy, 0, 0};
+    X86LiftOptions options = {.policy = &policy};
     IrBlock blocks[MAX_BLOCKS];
     const IrBlock *list[MAX_BLOCKS];
     for (unsigned i = 0; i < MAX_BLOCKS; ++i) ir_block_init(&blocks[i], &x86_ir_guest), list[i] = &blocks[i];
@@ -603,6 +603,7 @@ static int run_x86_cases(unsigned count, const char *path) {
         uint64_t todo[4 * MAX_BLOCKS];
         unsigned ntodo = 0, n = 0;
         todo[ntodo++] = code_place();
+        options.superblock = rn(2); // half the cases in superblocks, as the interpreting engines lift
         while (ntodo && n < (unsigned)(1 + rn(MAX_BLOCKS))) {
             uint64_t pc = todo[--ntodo];
             if (block_of(list, n, pc) >= 0 || pc < text_addr || pc >= text_addr + text_size) continue;
