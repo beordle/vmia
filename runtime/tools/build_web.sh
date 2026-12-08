@@ -73,6 +73,9 @@ if [ -n "$relay" ]; then
 else
     rm -f "$out/site.json"
 fi
+mkdir -p "$out/probe"
+cp "$runtime/embed/web/probe/index.html" "$runtime/embed/web/probe/probe.mjs" "$runtime/embed/web/probe/worker.mjs" \
+    "$out/probe/"
 mkdir -p "$out/wisp"
 cp "$runtime/embed/wisp/client.mjs" "$runtime/embed/wisp/protocol.mjs" "$out/wisp/"
 mkdir -p "$out/vendor/xterm"
