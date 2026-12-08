@@ -19,13 +19,15 @@
 struct KernelTask;
 struct KernelProcess;
 
-// What a request asks (KernelRemoteRequest.op). The relay answers the memory ones; the others are
-// the stopped thread's (core/task/ptrace.c).
+// What a request asks (KernelRemoteRequest.op). The relay answers the memory ones, and makes a
+// thread of its process look at a trap; the others are the stopped thread's (core/task/ptrace.c).
 enum {
     KERNEL_REMOTE_READ = 1,   // `length` bytes at `address`: as many as can be read from there
     KERNEL_REMOTE_WRITE,      // the input to `address`: as many as the guest may write there
     KERNEL_REMOTE_FORCE_READ,  // as a debugger reads (FOLL_FORCE): what the guest may not read too
     KERNEL_REMOTE_FORCE_WRITE, // as a debugger writes (FOLL_FORCE): its code too
+    KERNEL_REMOTE_TRAP,        // thread `address` of the process looks at the trap its tracer set
+                               // (kernel_signal_trap): PTRACE_INTERRUPT
     KERNEL_REMOTE_THREAD_OPS = 16,
 };
 

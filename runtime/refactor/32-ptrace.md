@@ -1,6 +1,6 @@
 # 32. ptrace：在 core 里做一次，所有宿主共用
 
-状态：第 1 步已做（见第 5 节）：跟踪关系、信号投递停止、等待、tracer 退出时解除跟踪，在所有 worker 上是同一份代码。寄存器、内存、系统调用停止、事件和单步在后面几步。
+状态：第 1 到 3 步已做（见第 5 节）：跟踪关系、信号投递停止、等待、tracer 退出时解除跟踪；寄存器和内存；系统调用停止、事件、自动跟踪、`INTERRUPT`/`LISTEN`、组停止、`TRACESECCOMP`。在所有 worker 上是同一份代码；真实的 `strace -f` 在 Linux worker 上与原生逐行相同（第 5 节第 3 步）。单步和 gdb 在第 4 步。
 
 ## 1. 为什么重做
 
@@ -72,10 +72,11 @@ typedef struct {
 | 停止 | 位置 |
 | --- | --- |
 | 信号投递停止 | `sys_signal.c` 的 `deliver`：取到一个信号、执行动作之前 |
-| 系统调用进入、返回 | `core/syscall.c` 的 `run_checked`，在 seccomp 之后、分派之前；`kernel_syscall_exit` 里返回值写回之后。和 perf 的 `run_gated` 一样另走一条冷路径，未被跟踪的线程不受影响 |
-| fork/vfork/clone 事件 | `kernel_clone_task` 成功之后（父线程停，消息是新 pid）；新任务出生即带跟踪 |
-| exec 事件 | `kernel_process_exec` 之后、新程序第一条指令之前 |
-| exit 事件 | `kernel_task_exit` 之前（`PTRACE_O_TRACEEXIT`） |
+| 系统调用进入、返回 | 进入：`core/syscall.c` 的 `run_observed`，在 seccomp 之前（`KERNEL_WORK_PTRACE`，`kernel_ptrace_syscall_enter`）；返回：`kernel_syscall_exit` 的 `exit_work`，返回值写回之后（`kernel_ptrace_after_call`）。未被跟踪的线程不受影响 |
+| seccomp 事件 | `kernel_seccomp_check` 的 `SECCOMP_RET_TRACE`（`kernel_ptrace_seccomp`），在过滤器之后、调用之前 |
+| fork/vfork/clone 事件 | `kernel_clone_task` 成功之后（父线程在返回路上停，消息是新 pid；vfork 的父线程的停止立即发布，子进程跑完它再接上）；新任务出生即带跟踪 |
+| exec 事件 | `kernel_process_exec` 之后：事件和它所在的 `execve` 一起记在进程表里，在新程序第一条指令之前（新 worker 里也一样）停 |
+| exit 事件 | `exit`、`exit_group` 过了 seccomp 之后、执行之前（`kernel_ptrace_syscall_run`，`PTRACE_O_TRACEEXIT`） |
 | `PTRACE_INTERRUPT`、ATTACH 的 SIGSTOP | 线程被打断（`HostThread.interrupt`），在下一个安全点（系统调用边界或引擎安全点）进入停止，和 job control 停止的到达方式相同 |
 | 单步 | 引擎在一条指令后产生 SIGTRAP（`TRAP_TRACE`），走信号投递停止 |
 
@@ -191,7 +192,7 @@ x86-64 的 FS、GS 基址在引擎的线程状态里，不在 `GuestContext` 里
 
    测试：`tests/linux/ptrace.c`（15 项，原生和 Linux worker 都通过，`tests/linux/run.sh` 的 `shadow-ptrace`；Windows worker 在 wine 下与原生逐行对比，`tools/wine_smoke.sh`）。LTP 的 ptrace01、03、05、06 在 Linux worker 上通过（原来是 ENOSYS）；ptrace07 到 10 要寄存器和硬件断点。
 
-   没做的：`PTRACE_INTERRUPT`、`LISTEN` 和 job control 的组停止在被跟踪时的报告方式；tracer 不是父进程时，tracee 的退出先报给 tracer（现在只报给父进程）；`PTRACE_O_EXITKILL`。
+   没做的：`PTRACE_O_EXITKILL`（接受，不起作用）。`PTRACE_INTERRUPT`、`LISTEN`、组停止的报告方式和"tracer 不是父进程时退出先报给 tracer"在第 3 步做了。
 2. **寄存器和内存**（已做）：对另一个进程的请求（3.3）；`PEEKTEXT/DATA/USER`、`POKETEXT/DATA/USER`、`GETREGS/SETREGS`、`GETFPREGS/SETFPREGS`、`GETREGSET/SETREGSET`（`NT_PRSTATUS`、`NT_PRFPREG`）、`GETSIGMASK/SETSIGMASK`；写代码页按 `FOLL_FORCE`；强制信号（断点的 SIGTRAP）先停给 tracer；`process_vm_readv/writev`（目标不必停着，权限同 `PTRACE_MODE_ATTACH_REALCREDS`，部分完成返回已完成的字节数）。
 
    测试：`tests/linux/ptrace.c` 共 49 项（读写数据、读未映射地址 `EIO`、`GETREGS` 的 `orig_rax`/`rax`/`fs_base`、`PEEKUSER`、`GETREGSET`、`GETFPREGS` 的 MXCSR、`GETSIGMASK`、改 `rax`、写 `int3`、命中后 `rip` 是断点加一、改回代码并退回 `rip` 继续；对一个在 `read` 里睡着的子进程 `process_vm_readv` 100 KiB（跨多个传输块、分两段本地缓冲）、读未映射地址 `EFAULT`、读到一半遇到未映射返回部分字节数、`flags` 非零 `EINVAL`、不存在的进程 `ESRCH`、读自己、`process_vm_writev` 后子进程看到新值、写子进程的代码 `EFAULT`；一次投递里的两次停止、停在被信号打断的 `read` 里（放行和吞掉两种，之后 `read` 重启）），原生、Linux worker 和 wine 下逐行相同。LTP 的 ptrace01、03、05、06 和 process_vm_readv02、03、process_vm_writev02 在 Linux worker 和 wine 下都通过；ptrace07 要 `NT_X86_XSTATE`，08 到 10 要调试寄存器。
@@ -199,7 +200,27 @@ x86-64 的 FS、GS 基址在引擎的线程状态里，不在 `GuestContext` 里
    `/proc/PID/mem`（见 3.3）：测试加了 11 项（`pread`、`lseek` 后 `read`、未映射地址 `EIO`、写子进程代码再读回并改回、`pwrite`、`PROT_NONE` 的页 `process_vm_readv` 是 `EFAULT` 而它读得出、fork 子进程的 `read` 移动父进程的位置、`/proc/self/mem`、子进程看到写入、子进程 `execve` 之后旧描述符读到 0）。`FSCREDS` 没有测试：测试以 root 运行，`CAP_SYS_PTRACE` 让两种身份都通过。`PROT_NONE` 那一项在 wine 下暴露了 Windows worker 的 fork 不复制不可读私有页的内容（子进程看到的是 0），已在 `host/win32/fork.c` 修正，并有独立的 smoke 检查 `fork-prot-none`。
 
    没做的：`NT_X86_XSTATE` 和 AArch64 的 `NT_ARM_TLS` 等其他寄存器组；`PEEKSIGINFO`。
-3. **系统调用停止和事件**：`PTRACE_SYSCALL`、`TRACESYSGOOD`、`GET_SYSCALL_INFO`、跳过系统调用；fork/vfork/clone/exec/exit 事件和自动跟踪；`TRACESECCOMP`。测试：`ptrace_syscalls_x86_64.c`、LTP 其余 ptrace 用例、真实的 strace（`strace -f sh -c ...` 的输出与原生逐行对比，去掉地址和时间）。
+3. **系统调用停止和事件**（已做）：`PTRACE_SYSCALL`、`TRACESYSGOOD`、`GET_SYSCALL_INFO`（入口 80 字节、出口 33 字节、seccomp 84 字节，同 Linux 只在停止的 siginfo 是 `SIGTRAP|0x80` 或 seccomp 事件时给出 op）、跳过（`orig_rax` 改成 -1，返回 tracer 写的 `rax`）和替换系统调用；fork/vfork/clone/exec/vfork 结束/exit 事件和自动跟踪（`TRACEFORK/VFORK/CLONE`，新任务出生停在 SIGSTOP，SEIZE 的是 `PTRACE_EVENT_STOP`；`CLONE_UNTRACED`）；非 SEIZE 且没有 `TRACEEXEC` 时 exec 后的 SIGTRAP；`PTRACE_INTERRUPT`、`LISTEN`，被跟踪线程的组停止（SEIZE 的报 `PTRACE_EVENT_STOP`，否则报停止信号、没有 siginfo；`LISTEN` 之后组停止结束时再报一次 SIGTRAP 的陷阱）；tracer 不是父进程时退出先报给 tracer，父进程在 tracer 收走之后才看到；被跟踪的非主线程退出后留下记录，直到 tracer 收走；`TRACESECCOMP`：`SECCOMP_RET_TRACE` 停在 `PTRACE_EVENT_SECCOMP`（消息是过滤器的数据），tracer 放行后过滤器再看一次、`RET_TRACE` 即放行（Linux 的 `recheck_after_trace`），可以跳过或换掉调用；没有要它的 tracer 时调用返回 `ENOSYS`。
+
+   **停止不在 C 栈上等。** 进入停止和调用之前的事件（新任务的 SIGSTOP、`EVENT_EXIT`、`EVENT_SECCOMP`）不执行调用：分派返回 `-ENOSYS`，调用的返回路（`exit_work` → `kernel_ptrace_before_call`）把 `rax` 摆成 Linux 入口的样子（`GuestAbi.syscall_entry_view`），在进程表里发布停止，返回宿主；宿主在 `kernel_signal_hold` 里停靠，tracer 放行后把指令指针退回 `syscall` 指令、调用号换成 tracer 留下的 `orig_rax`（`GuestAbi.syscall_rerun`），整个调用重新执行。重新执行不再停入口（`KernelTraceStop.in_call`），seccomp 的过滤器按 `KernelPtraceFilters` 看第二次或不看。返回停止和调用之后的事件（fork/clone/exec/vfork 结束）在返回路上做（`kernel_ptrace_after_call`）。每个被跟踪的调用都让返回路运行（`KERNEL_EXIT_STATE`），所以 tracer 中途打开 `PTRACE_SYSCALL` 也能看到返回停止。
+
+   **事件记在进程表里。** 还没停的事件（`KernelPtraceRecord.event`、`event_message`、`event_call`）跟着线程走，不管下一个停的地方在哪个宿主进程：vfork 子进程的 `execve` 在新 worker 里跑新程序（zygote 起的 exec record，或窗口模式下进程内的 exec：那里新进程的任务先接过旧任务所在的调用，`kernel_ptrace_take_over`），`EVENT_EXEC` 和它所在的 `execve` 调用号一起交过去；新程序的线程在第一条指令之前就去看（`kernel_ptrace_program_started` 置 `KernelTask.trapped`，worker 在程序开始时按 `kernel_signal_deliverable` 先进安全点，同 Linux 从 `execve` 返回用户态时处理挂起的信号），先停 `EVENT_EXEC`，再停 `execve` 的返回停止，返回值 0。fork 出的子进程从父进程的 `KernelTask` 复制而来，`kernel_process_forked` 把它的停止状态清掉（Linux 的 `copy_process` 清掉子进程的 `SYSCALL_TRACE`），它的第一个系统调用停止是入口。
+
+   **`PTRACE_INTERRUPT`** 置记录的 `trap`，经 tracee 进程的中继线程（`KERNEL_REMOTE_TRAP`，`kernel_signal_trap`）置 `KernelTask.trapped` 并打断线程：`kernel_signal_deliverable` 把它当作一个不可阻塞的 SIGSTOP，线程在下一个安全点或系统调用边界取走它，停为 `PTRACE_EVENT_STOP`。ATTACH 和 SEIZE 到一个已经在组停止里的线程也这样做。
+
+   测试：`tests/linux/ptrace_syscall.c`（62 项，含每组的准备：入口和出口停止交替、`rax` 入口 -ENOSYS、出口是结果，`GETSIGINFO`、`GET_SYSCALL_INFO` 三种 op 和大小（有无 `TRACESYSGOOD`），信号投递停止上 op 为 NONE，跳过和替换，fork/exec/exit 事件、`GETEVENTMSG`，tracer 先看到退出、父进程后看到，exec 后的 SIGTRAP，clone 和线程的退出，vfork 和 `VFORK_DONE`，fork 和 vfork 子进程各自的 `execve` 的入口、`EVENT_EXEC`（或 SIGTRAP）、返回 0 的出口停止、新程序第一个入口，`SECCOMP_RET_TRACE` 的事件、放行/跳过/替换、入口-seccomp-出口的顺序、没有 tracer 时 `ENOSYS`），原生和 Linux worker 都通过（`tests/linux/run.sh` 的 `ptrace-syscall-host`、`shadow-ptrace-syscall`，加窗口模式 `chunked`、`linear`），去掉 worker 在程序开始时先进安全点那一行后 vfork 的两项失败；`tests/elf-runtime/fixtures/ptrace_syscalls_x86_64.c` 原生和 Linux worker 都通过。
+
+   真实的 strace（Ubuntu 的 strace 6.x，在 `--root /` 下跑宿主自己的程序；对照是同样环境变量下的原生 strace）：`strace -f -qq sh -c 'echo a; (echo b; /bin/true) | cat; exit 3'` 每个进程的系统调用序列（拼起 `unfinished`/`resumed`，pid 按出现顺序编号，去掉地址、时间、随机数）与原生逐行相同，只差三行 `rseq`（vmia 返回 `ENOSYS`，与 ptrace 无关）；同一命令加 `--seccomp-bpf -e trace=process,%file`（走 `TRACESECCOMP`）完全相同；`strace -f python3 -c '...'`（一个线程、一个 `posix_spawn` 即 vfork 加 exec）1083 行，差的都是 guest 环境而非 ptrace：CPU 基线（原生多探测 `x86-64-v4` 的库目录）、`rseq`、`/proc/sys/vm/overcommit_memory` 不存在、`/proc/self/maps` 的地址宽度、`/proc/self/fd` 少一项、Python 推出的 `._pth` 路径。
+
+   不同于 Linux 的地方（已知，留在这里）：
+   - 被跟踪的非主线程退出时报给 tracer 的状态总是 0；
+   - `PTRACE_EVENT_EXIT` 只在 `exit`、`exit_group` 调用时有，被信号杀死时没有；被 `exit_group` 带走的其他被跟踪线程不单独报退出；
+   - 给 vfork 父线程的请求（寄存器等）要等子进程 exec 或退出之后才得到回答：父线程此时在跑子进程；
+   - 新线程在出生停止之前可能已经执行了几条指令（但没有系统调用）：线程开始时不先进安全点，只有新程序开始时才进；
+   - 返回停止时被打断的调用显示为 `EINTR`，Linux 显示内部的 `ERESTART*`；
+   - 非主线程 `execve` 后跟踪关系不随 tid 改变而保留；
+   - `PTRACE_O_EXITKILL` 接受但不起作用；
+   - AArch64 的入口视图、重新执行（`pc-=4`、`orig_x0`）和 `audit_arch` 只编译过；Windows worker 程序开始先进安全点那一行只编译过（这里没有 wine）；macOS 只编译。
 4. **单步和 gdb**：`SINGLESTEP`；gdb 的 `break`、`step`、`info registers`、`x`、`set var`、多线程。测试：gdb 批处理脚本，原生对照。
 5. 性能：`strace -f` 相对原生的倍数，按 `tests/perf/README.md` 交错测量并提交结果。
 

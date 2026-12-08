@@ -1,5 +1,6 @@
 #include "core/tty/pty.h"
 #include "core/task/sys_process.h"
+#include "core/task/ptrace.h"
 #include "core/task/timer.h"
 #include "core/task/sys_cred.h"
 #include "core/task/signalfd.h"
@@ -100,6 +101,7 @@ void kernel_process_show(KernelProcess *process, const KernelExec *program) {
 
 void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t host_thread) {
     kernel_cpu_forked(task->process);
+    kernel_ptrace_forked(task);
     KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) return;
     task->process->pid = table->self = pid;
@@ -140,6 +142,11 @@ int64_t kernel_clone_task(KernelTask *task, GuestFdTable *files, const KernelClo
     int32_t id = thread ? kernel_ptable_add_thread(table, process->pid, 0)
                         : kernel_ptable_add_child(table, 0, task->tid, (int)(flags & KERNEL_CSIGNAL), 0, child_options);
     if (id < 0) return id;
+    // Traced from its start when the caller's tracer asks for the event (Linux's ptrace_init_task),
+    // which the caller stops with once the child is made.
+    int32_t parent_tid = task->tid;
+    int event = kernel_ptrace_clone_event(thread ? flags & ~(uint64_t)KERNEL_CSIGNAL : flags);
+    if (!kernel_ptrace_inherit(task, id, event)) event = 0;
     // The child's credentials are the calling thread's, which may differ from its process's.
     int error = kernel_ptable_set_cred(table, id, kernel_task_cred(task));
     if (!error && (flags & KERNEL_CLONE_NEWUSER)) {
@@ -193,6 +200,9 @@ int64_t kernel_clone_task(KernelTask *task, GuestFdTable *files, const KernelClo
     } else {
         kernel_ptable_set_host(table, id, made, 0); // its first thread tells its own (kernel_process_forked)
     }
+    // A vfork's stop is made now: the thread runs the child first, and the tracer sees the parent
+    // stopped meanwhile, as Linux's does.
+    if (event) kernel_ptrace_cloned(task, parent_tid, id, event, (flags & KERNEL_CLONE_VM) && !thread);
     if (flags & KERNEL_CLONE_PARENT_SETTID) store_tid(memory, request->parent_tid, visible);
     if ((flags & KERNEL_CLONE_CHILD_SETTID) && (thread || (flags & KERNEL_CLONE_VM)))
         store_tid(memory, request->child_tid, visible);
@@ -251,9 +261,11 @@ void kernel_process_exec(KernelTask *task, const KernelExec *program) {
         return;
     }
     robust_exit(task); // in the old program's memory, still there
+    int32_t former = task->tid;
     kernel_ptable_exec(table, task->process->pid, task->tid, program->path);
     kernel_process_show(task->process, program);
     kernel_task_set_tid(task, task->process->pid);
+    kernel_ptrace_exec(task, former);
     exec_credentials(task, program);
     kernel_task_name_after(task, program);
 }

@@ -82,6 +82,17 @@ static void syscall_restart(GuestContext *regs, uint64_t number) {
     regs->x[0] = regs->orig_x0;
 }
 
+// Linux's arm64 shows the registers as the call found them: x0 is its first argument.
+static void syscall_entry_view(GuestContext *regs) { (void)regs; }
+
+// The instruction again, with x0 as the tracer left it (not orig_x0, as a restart has it); x8, the
+// number, is the register's.
+static void syscall_rerun(GuestContext *regs, uint64_t number) {
+    (void)number;
+    regs->pc -= SVC_BYTES;
+    regs->orig_x0 = regs->x[0];
+}
+
 static GuestContext *context_save(const GuestContext *regs) {
     GuestContext *saved = malloc(sizeof(*saved) + GUEST_AARCH64_VECTOR_BYTES);
     if (!saved) return NULL;
@@ -243,4 +254,7 @@ const GuestAbi guest_abi_aarch64 = {
     .ptrace_regs_set = guest_aarch64_ptrace_regs_set,
     .ptrace_fpregs_get = guest_aarch64_ptrace_fpregs_get,
     .ptrace_fpregs_set = guest_aarch64_ptrace_fpregs_set,
+    .syscall_entry_view = syscall_entry_view,
+    .syscall_rerun = syscall_rerun,
+    .audit_arch = 0xc00000b7, // AUDIT_ARCH_AARCH64
 };

@@ -1550,8 +1550,16 @@ static __attribute__((noinline)) GuestSyscallResult run_observed(KernelTask *tas
     task->regs = call->regs;
     kernel_current = task;
     GuestSyscallResult result;
+    // A traced thread's call may stop for its tracer, or take a signal, before anything runs it,
+    // seccomp included (as Linux's syscall_trace_enter), and again once seccomp let it run
+    // (PTRACE_EVENT_EXIT, as Linux's do_exit): its way out does that, and the guest runs the call
+    // again (core/task/ptrace.h).
+    if ((work & KERNEL_WORK_PTRACE) && call->regs && kernel_ptrace_syscall_enter(task, call->number, call->args))
+        return (GuestSyscallResult){.value = -LINUX_ENOSYS};
     if ((work & KERNEL_WORK_SECCOMP) && !call->seccomp_checked && kernel_seccomp_check(task, machine, call, &result)) {
         result.seccomp_blocked = 1;
+    } else if ((work & KERNEL_WORK_PTRACE) && call->regs && kernel_ptrace_syscall_run(task, call->number, call->args)) {
+        return (GuestSyscallResult){.value = -LINUX_ENOSYS}; // stops first, and runs again
     } else {
         int counted = (work & KERNEL_WORK_PERF) != 0;
         if (counted) kernel_perf_syscall_enter(task, call);

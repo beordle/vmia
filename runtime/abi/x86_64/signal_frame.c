@@ -77,6 +77,12 @@ static void syscall_restart(GuestContext *regs, uint64_t number) {
     regs->rax = number;
 }
 
+static void syscall_entry_view(GuestContext *regs) { regs->rax = (uint64_t)-LINUX_ENOSYS; }
+
+// The instruction again, with rax the number (the tracer's orig_rax): the other registers are the
+// arguments as the tracer left them.
+static void syscall_rerun(GuestContext *regs, uint64_t number) { syscall_restart(regs, number); }
+
 static GuestContext *context_save(const GuestContext *regs) {
     GuestContext *saved = malloc(sizeof(*saved) + 63 + regs->xsave_size);
     if (!saved) return NULL;
@@ -427,4 +433,7 @@ const GuestAbi guest_abi_x86_64 = {
     .ptrace_regs_set = guest_x86_ptrace_regs_set,
     .ptrace_fpregs_get = guest_x86_ptrace_fpregs_get,
     .ptrace_fpregs_set = guest_x86_ptrace_fpregs_set,
+    .syscall_entry_view = syscall_entry_view,
+    .syscall_rerun = syscall_rerun,
+    .audit_arch = 0xc000003e, // AUDIT_ARCH_X86_64
 };
