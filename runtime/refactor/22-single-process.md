@@ -351,6 +351,10 @@ Linux 上可以让 guest 原生运行、用 Syscall User Dispatch 或 seccomp �
 
 第一步仍是第 12 节第 4 项：在有 `/dev/kvm` 的物理机上测 VM exit 往返和 ring 切换，再测 `sys.getpid`、`io.walk`、`cpu.*`。
 
+### 10.5 评估过、不做：用 Darwin 内核作 guest 内核
+
+要跑 macOS 的用户态程序，内核只能是真正的 XNU：它会顶替 `core/`，与 10.1 节"core 是唯一的语义实现"相冲突，所以不进路线图。记下评估的结果：不用虚拟化时，内核代码也由 arm64 影子引擎执行，内核的高地址经 x27 加一个固定偏移（每次访存多一条 `add`），每个进程一个窗口，"物理内存"是 memfd，按 `MAP_FIXED` 映射进窗口；估计 2–3 千行重定基加 3–5 千行宿主原语，缺页最可能是瓶颈，只适用于 arm64 宿主。内核不独占 CPU 时，锁超时、IPI 应答超时和时基（用户态写死 24 MHz）都要放宽或接管。x86 版要模拟整台 PC 加影子页表，而 Intel 版 macOS 已是最后一版。macOS 的许可只允许在 Apple 硬件上运行，真要做需要项目负责人决定。
+
 ## 11. 执行上下文：先 1:1，M:N 以后
 
 ### 11.1 线程创建：先修我们自己的开销
@@ -604,6 +608,7 @@ core 和登记不看寄存器。架构相关的全在引擎里：
 
 - Linux（今天）：`MmHost.share`（`mremap` 旧长度 0），`GuestWindowHost.release`（`munmap`），`LinuxEngine.fork`/`close`，`HostProc.end_alone`，捕获全部信号；`MmHost.file_keep`、`file_drop`（`F_DUPFD_CLOEXEC`、`fstat`、`close`）和 `unwritten`（pagemap 的第 61、62、63 位）。
 - macOS AArch64（已做，只编译过，第 15.9 节）：提供者按地址空间分（`DarwinGuestSpace`，`host/darwin/window_memory.{h,c}`）；`MmHost.share` 是 `mach_vm_remap(copy=FALSE, VM_FLAGS_OVERWRITE, VM_INHERIT_SHARE)`，`MmHost.untouched` 是 `mincore`（`MINCORE_INCORE`、`MINCORE_PAGED_OUT` 都没有的页），`GuestWindowHost.release` 是 `mach_vm_deallocate`；arm64 引擎的 fork/close/rebind；`pthread_create`；宿主捕获全部信号、core 分发；worker 只填 `KernelInprocessOps`。
+- iOS：同一个 Darwin 提供者，但只能用公开的 `vm_*` 调用（06 第 6.4.6 节第 5 条）。进程内 fork 的写时复制可以试 `vm_map(copy=TRUE)` 或 `vm_remap(copy=TRUE)`（推断，没有验证），不行就退回今天的整块拷贝。
 - macOS x86-64（Rosetta，`worker/darwin_x86_64.c`）：没做。它没有窗口（guest 内存是 `host/darwin/memory_x86_64.c` 自己管的、在宿主地址上的 `DarwinX86Space`，不经 core/mm），所以先要第 13 节那样的窗口：x86-64 翻译器的 `gs:` 窗口变体在 Rosetta 下能不能用（Rosetta 是否保留 GS 基址、`rdgsbase` 是否可用）没有查过，不行就要第 16.3 节那样的槽变体；内存提供者可以直接用 `window_memory.c`（`DarwinGuestSpace`，和 AArch64 共用）。之后要的和 AArch64 一样：x86-64 引擎的 `x86_shadow_thread_fork`/`close`/`rebind`（引擎共用，已有），`host/darwin/shadow_x86_64.c` 的宿主回调按进程找内存（今天也是静态的一个），worker 的线程对象按进程（像 `FixedProcess`），`darwin_guest.c` 那一层已经按进程分好了，直接用 `darwin_guest_process_new` 等。实例共享翻译的视图（第 15.8 节"共享翻译"）在 macOS 上也还没有宿主实现。
 - Windows x64（第 16.7 节，wine 下测过）：窗口每个地址空间一份（`WindowsWindow`，`host/win32/window_memory.h`；`host/win32/memory.c` 从 `GuestMemory.window` 找到它）；`MmHost.share`（同一个 section 用 `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)` 映射进子进程窗口的占位符）；`MmHost.untouched`（没提交的页，和读出来全零的页；见第 16.7 节为什么不用 `QueryWorkingSetEx`）；`GuestWindowHost.release`（先列出窗口里的每个分配，再逐个 `UnmapViewOfFile`/`VirtualFree(MEM_RELEASE)`）；线程 `_beginthreadex`；踢线程用已有的 `windows_thread_interrupt` 和 diverter；`HostProc.end_alone`（`windows_signals_set_end_alone`）。Windows ARM64 worker 只跟着改了窗口的接口（每个地址空间一份），没有填 `KernelInprocessOps`，只编译过。
 

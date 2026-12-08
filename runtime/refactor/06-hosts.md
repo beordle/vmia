@@ -201,6 +201,10 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 - **沙盒里的路径**：rootfs 放在 app 容器里（随 app 带的只读镜像在 bundle 里；可写的放 `Library/Application Support/`，并标记不进备份）；`state_dir` 用 `tmp/` 或 `Library/Caches/` 下尽量短的路径（guest 的 `/tmp` 和 Unix socket 的名字都在它下面，见 6.4.2 的长度限制）。
 - **信号和崩溃报告**：worker 捕获整个进程的全部信号（guest 的信号、写监视的 `SIGSEGV`、踢线程的 `SIGURG`）。外壳的崩溃报告工具要在实例启动前装好、之后不替换处理函数；app 自己不能再用这些信号。
 - **签名的代码**：没有 JIT；线程化层和 AOT 集合（32 号文档第 4.8 节）随 app 签名发布。App Store 的边界见 32 号文档第 4.9、8 节。
+- **地址空间和内存预算**（查的资料，没有在真机上验证）：默认约 7 GB 的虚拟地址空间，有 `com.apple.developer.kernel.extended-virtual-addressing` 后约 63 GB，iOS worker 的 8 GiB arena 不申请就放不下。物理内存没有公开的上限，各设备实测约 3–6 GB：guest 的总内存按 `os_proc_available_memory()` 定预算。
+- **故障走信号，不走 Mach 异常**：iOS 上进程内的 Mach 异常处理不可行，`SIGSEGV`/`SIGBUS` 的处理函数可用。Darwin worker 今天就走信号，以后也不要改成异常端口。
+- **privacy manifest**：`stat`、开机时间、磁盘空间是 required-reason API，要在 privacy manifest 里声明理由。
+- **挂起的时间**：切到后台约 5 秒就被挂起。
 
 ### 6.4.6 还没做的
 
@@ -208,7 +212,7 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 2. `__ulock_*` 换成 `os_sync_wait_on_address`（App Store 不收私有符号）。
 3. core 的伪终端，或确认 iOS 允许 `posix_openpt`。
 4. Unix socket 的宿主名字放不进容器路径（core 的 Unix socket，或相对路径的 bind）。
-5. 用真 iOS SDK 编译（`IOS_SDK`），特别是 `<libproc.h>`、`<mach/mach_vm.h>`、`<removefile.h>`。
+5. 用真 iOS SDK 编译（`IOS_SDK`），特别是 `<libproc.h>`、`<mach/mach_vm.h>`、`<removefile.h>`。 已知的一条：iOS SDK 里没有 `mach_vm_*`（`mach_vm.h` 直接 `#error`），`window_memory.c` 和 `fixed_native.c` 用的 `mach_vm_remap`、`mach_vm_copy` 要换成公开的 `vm_remap`、`vm_copy`、`vm_map`、`mach_make_memory_entry_64`。
 6. 拆掉一个实例而不结束进程（第二个实例）。
 7. 不建进程的宿主上直接挂 `DirFs`，省掉每个文件操作的一次 socket 往返（性能）。
 8. Darwin worker 取 RunSpec 的 `--cpu`、`--insn-policy`、`-w`（macOS 也没有）。
