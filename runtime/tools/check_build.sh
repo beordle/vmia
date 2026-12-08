@@ -292,9 +292,10 @@ check_A() {
         return
     fi
     files="$(find "$runtime/core" -type f -name '*.c' | LC_ALL=C sort) $(runtime_sources "$runtime" host-linux)"
+    # core/fetch includes Mbed TLS through the [fetch] section's include path.
     # shellcheck disable=SC2046 # "-I DIR" pairs; paths contain no spaces
     if compile_each A "$out/A" "$cc" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
-            $(runtime_cflags "$runtime" host-linux); then
+            $(runtime_cflags "$runtime" host-linux fetch); then
         pass A
     else
         fail A "core/ does not compile on Linux"
@@ -304,7 +305,7 @@ check_A() {
 check_B() {
     need_zig B || return 0
     # Select the AArch64 host programs so the x86_64 Darwin worker stays out of this compile.
-    darwin_files=$(runtime_target_sources "$runtime" darwin-worker darwin-launcher) || {
+    darwin_files=$(runtime_target_sources "$runtime" darwin-worker darwin-launcher darwin-fetch) || {
         fail B "macOS source manifest"
         return
     }
@@ -315,7 +316,7 @@ check_B() {
     files=$(printf '%s\n' "$files" | LC_ALL=C sort -u)
     # shellcheck disable=SC2046
     set -- "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" \
-        $(runtime_cflags "$runtime" host-darwin)
+        $(runtime_cflags "$runtime" host-darwin fetch)
     if [ -n "${MACOS_SDK:-}" ]; then
         set -- "$@" -isysroot "$MACOS_SDK" -isystem "$MACOS_SDK/usr/include"
     else

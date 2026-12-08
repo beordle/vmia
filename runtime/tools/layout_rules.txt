@@ -33,6 +33,8 @@ from core/perf: core/perf core/event core/fd/fd_events.h core/fd/fd_table.h core
 # table's.
 from core/ipc: core/ipc core/errno_map.h core/guest.h core/types.h core/event/kernel_lock.h core/event/waiter.h core/event/wake.h core/fd/fd_table.h core/fs/tmpfs.h core/instance core/mm/mm.h core/snapshot/snapshot.h core/task/clock.h core/task/sys_cred.h core/task/task.h
 from core/util: core/util third_party/zstd/lib/zstd.h
+# Fetching (refactor/34-fetch.md) uses Mbed TLS, vendored unchanged.
+from core/fetch: core/fetch core/util/byte_stream.h third_party/mbedtls/include
 # Code vendored unchanged from upstream (UPSTREAM.txt in each), built as its own units.
 from third_party: third_party
 vendored third_party/zstd/lib
@@ -47,7 +49,7 @@ from host/darwin: host/darwin host/posix core abi arch engine
 from host/win32: host/win32 core abi arch engine
 from worker: worker host core abi arch engine
 # The command line fills in the instance's specification, which a host starts it from.
-from cli: cli display core/instance/run_spec.h core/instance/launch.h core/instance/control.h core/util/debug_options.h core/util/sha256.h core/util/archive.h core/util/tar.h core/util/byte_stream.h
+from cli: cli display core/instance/run_spec.h core/instance/launch.h core/instance/control.h core/util/debug_options.h core/util/sha256.h core/util/archive.h core/util/tar.h core/util/byte_stream.h core/fetch/fetch.h
 from display: display
 
 standard-only core abi arch engine

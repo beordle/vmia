@@ -1,6 +1,6 @@
 // The state directory's files on Windows (core/instance/launch.h, refactor/31-cli.md section
-// 6.1). Directories are made here; fetching the default environment's image and writing an image's
-// files are not there yet: the image is put at $VMIA_HOME\images\default\rootfs by hand, a rootfs pack
+// 6.1). Directories and downloads (refactor/34-fetch.md) are made here; writing an image's files
+// is not there yet: the image is put at $VMIA_HOME\images\default\rootfs by hand, a rootfs pack
 // (tools/pack_rootfs.py), until vmia compile embeds it.
 
 #include "core/instance/launch.h"
@@ -41,10 +41,67 @@ int instance_make_directory(const char *path) {
     return 0;
 }
 
-int instance_fetch(const char *url, const char *file) {
-    (void)file;
-    fprintf(stderr, "vmia: fetching %s is not available on this host yet\n", url);
-    return INSTANCE_FAILED;
+struct InstanceFile {
+    HANDLE handle;
+    wchar_t *path, *partial;
+};
+
+static void file_free(InstanceFile *file) {
+    free(file->path);
+    free(file->partial);
+    free(file);
+}
+
+InstanceFile *instance_file_begin(const char *path) {
+    InstanceFile *file = calloc(1, sizeof(*file));
+    char partial[4096];
+    if (!file || snprintf(partial, sizeof(partial), "%s.partial-%lu", path, (unsigned long)GetCurrentProcessId()) >=
+                     (int)sizeof(partial)) {
+        fprintf(stderr, "vmia: cannot write %s\n", path);
+        free(file);
+        return NULL;
+    }
+    file->path = windows_wide_from_utf8(path);
+    file->partial = windows_wide_from_utf8(partial);
+    file->handle = file->partial ? CreateFileW(file->partial, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL)
+                                 : INVALID_HANDLE_VALUE;
+    if (!file->path || file->handle == INVALID_HANDLE_VALUE) {
+        fprintf(stderr, "vmia: cannot write %s (error %lu)\n", partial, (unsigned long)GetLastError());
+        file_free(file);
+        return NULL;
+    }
+    return file;
+}
+
+int instance_file_write(InstanceFile *file, const void *data, size_t size) {
+    const char *bytes = data;
+    while (size) {
+        DWORD written = 0, chunk = size > (1u << 30) ? (1u << 30) : (DWORD)size;
+        if (!WriteFile(file->handle, bytes, chunk, &written, NULL) || !written) {
+            fprintf(stderr, "vmia: cannot write a download (error %lu)\n", (unsigned long)GetLastError());
+            return INSTANCE_FAILED;
+        }
+        bytes += written;
+        size -= written;
+    }
+    return 0;
+}
+
+int instance_file_commit(InstanceFile *file) {
+    int failed = !CloseHandle(file->handle) || !MoveFileExW(file->partial, file->path, MOVEFILE_REPLACE_EXISTING);
+    if (failed) {
+        fprintf(stderr, "vmia: cannot write a download (error %lu)\n", (unsigned long)GetLastError());
+        DeleteFileW(file->partial);
+    }
+    file_free(file);
+    return failed ? INSTANCE_FAILED : 0;
+}
+
+void instance_file_abort(InstanceFile *file) {
+    if (!file) return;
+    CloseHandle(file->handle);
+    DeleteFileW(file->partial);
+    file_free(file);
 }
 
 // Writing an image's files into a directory is not there yet: Windows' --root takes a rootfs pack
