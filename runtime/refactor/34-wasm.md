@@ -225,7 +225,7 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 
 ## 6. 执行上下文：M:1
 
-**调度策略在 `core/`，宿主只报能力。** 宿主给的是原语和两项能力：`can_block`（这个线程能不能阻塞等待：原生宿主能，浏览器里有跨源隔离的 Worker 用 `Atomics.wait` 能，普通页面和微信 iOS 不能）和 `shared_memory`（有没有能在线程间共享的内存）。`core/` 按这两项选：能阻塞就 1:1（或 M:N），不能就 M:1。分叉只在一处：系统调用"停下"之后怎么等（分发器 `run_call`，第 7.3 节），就地阻塞（`kernel_park_wait`），或者带着 `KERNEL_PARK` 回到 `core/` 的调度器换别的 guest 线程跑（`36-scheduler.md`）。所以浏览器只有一个 worker（`worker/wasm32_x86_64.c`），页面隔离不隔离只是能力不同，不写两份。
+**调度策略在 `core/`，宿主只报能力。** 宿主给的是原语和两项能力：`can_block`（这个线程能不能阻塞等待：原生宿主能，浏览器里有跨源隔离的 Worker 用 `Atomics.wait` 能，普通页面和微信 iOS 不能）和 `shared_memory`（有没有能在线程间共享的内存）。`core/` 按这两项选：能阻塞就 1:1（或 M:N），不能就 M:1。分叉只在一处：系统调用"停下"之后怎么等（分发器 `run_call`，第 7.3 节），就地阻塞（`kernel_park_wait`），或者带着 `KERNEL_PARK` 回到 `core/` 的调度器换别的 guest 线程跑（`36-scheduler.md`）。所以浏览器只有一个 worker（`worker/wasm_x86_64.c`），页面隔离不隔离只是能力不同，不写两份。
 
 ### 6.1 一个 wasm 线程跑一个实例的全部 guest 线程
 
@@ -283,14 +283,14 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 
 另外：
 
-- **定时器线程**（`core/task/timer.c:237`，经 `HostThread.start` 开一个宿主线程）：M:1 下没有额外线程，改由调度器的时间队列驱动。时间队列已有（`KernelSchedTimer`），`timer.c` 还没改过去（M2）。
+- **定时器线程**（`core/task/timer.c`，1:1 下经 `HostThread.start` 开一个宿主线程）：M:1 下没有额外线程，由调度器的时间队列驱动（`KernelTimers.due`，`36-scheduler.md` 第 3 节）。实例的中继线程（`core/event/wake.c`）同样变成调度器的字监视。已做。
 - **锁**（`KernelMutex`）：单线程下没有竞争，前提是没有线程拿着锁停下。"停下、之后重做"天然满足：停下时调用栈已经全部退回去了。
 
 ### 7.3 公共部分
 
 只做一次：task 里的等待记录（重做型、带结果型）；系统调用分发器认识"停下"这个返回值；调度器（运行队列、时间队列、空闲时等宿主 I/O）。
 
-三样都已做。前两样见第 7.3.1 节。调度器在 `core/sched/sched.{h,c}`，设计在 `36-scheduler.md`：core 按宿主能力（`can_block`、`shared_memory`）选 1:1 或 M:1；M:1 下分发器遇到停下就带着 `KERNEL_PARK` 返回（`KernelTask.sched`），调度器记下线程等什么，扫等待表、按时间队列叫醒，没有可跑的线程时调宿主唯一的原语 `idle`（等宿主 I/O 或下一个截止时间）；快照的冻结也由它发起。`tests/core/test_sched.c` 在一个宿主线程上跑多个线程，系统调用经真的分发器，宿主的就地等待一被调用就失败。还没有接进任何 worker：原生宿主保持 1:1，wasm worker 是 M2。
+三样都已做。前两样见第 7.3.1 节。调度器在 `core/sched/sched.{h,c}`，设计在 `36-scheduler.md`：core 按宿主能力（`can_block`、`shared_memory`）选 1:1 或 M:1；M:1 下分发器遇到停下就带着 `KERNEL_PARK` 返回（`KernelTask.sched`），调度器记下线程等什么，扫等待表、按时间队列叫醒，没有可跑的线程时调宿主唯一的原语 `idle`（等宿主 I/O 或下一个截止时间）；快照的冻结也由它发起。`tests/core/test_sched.c` 在一个宿主线程上跑多个线程，系统调用经真的分发器，宿主的就地等待一被调用就失败。原生宿主保持 1:1；wasm worker（`worker/wasm_x86_64.c`）是第一个用 M:1 的（第 13.1 节）。
 
 ### 7.3.1 已做：统一的等待模型，和第一批调用点
 
@@ -350,6 +350,8 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 | 编译一个模块 | 否 | 没有就只用解释器 |
 | 线程、等待和唤醒 | 否 | 即能力 `can_block`、`shared_memory`（第 6 节）：有则 `core/` 用 M:N，无则 M:1 |
 
+第一版（M2）实际导入的比这张表少：`vmia.wasm` 是 WASI reactor，只导入 `wasi_snapshot_preview1` 的 9 个函数（`fd_write`、`fd_close`、`fd_seek`、`fd_fdstat_get`、`environ_get`、`environ_sizes_get`、`clock_time_get`、`random_get`、`proc_exit`），时间和随机数经 wasi-libc 的 `clock_gettime` 和 `getentropy` 走到嵌入方的 `performance.now`/`performance.timeOrigin` 和 `crypto.getRandomValues`；没有异步 I/O，也不编译模块。反过来，模块导出 `vmia_alloc`/`vmia_free`、`vmia_image`（登记一个 ELFROOT 包）、`vmia_main`（`vmia` 的命令行，只收 `run`，启动实例后返回，`cli/embed.c`）、`vmia_step`（跑一步，`core/instance/launch.h` 的 `instance_step`）和 `vmia_stdin`/`vmia_stdin_end`。嵌入方在 `runtime/embed/js/`：`vmia.mjs` 只用每个 JS 宿主都有的东西（页面和 Node 共用），`node.mjs` 是 Node 的命令行，Node 专有的部分都在这里。
+
 | 嵌入方 | 能力 | 用途 |
 | --- | --- | --- |
 | wasmtime、Node | 同步 I/O、真网络 | 开发和 CI，能在 Linux 容器里跑 |
@@ -358,8 +360,8 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 
 ### 8.2 文件
 
-- **第一版：rootfs 整个预载进内存。**`core/fs/imagefs` 读的就是内存里的 ELFROOT 包（"imagefs reads them in place, never copies or changes them and does no I/O of its own"，`core/fs/imagefs.h`）；Alpine 的 minirootfs 压缩后约 3 MB。可写的部分用 core 已有的 tmpfs 加 overlayfs。这样文件路径全部同步，不用"停下、之后重做"。
-- **第二版：异步文件。**rootfs 按块流式读取（WebVM 按 128 KB 一块从网上取，缓存进 IndexedDB，[WebVM 2.0](https://labs.leaningtech.com/blog/webvm-20)），和挂载本机文件夹（第 2 节）一起做，用的是同一个机制：文件路径上的"停下、之后重做"，以及 `indexfs` 填目录、打开文件时的异步来源。
+- **第一版：rootfs 整个预载进内存。已做。**`core/fs/imagefs` 经数据源 `KernelImageSource`（`core/fs/imagefs.h`，18-path-resolution 第 9 节）读 ELFROOT 包；第一种源就是整个包在 wasm 内存里（嵌入方用 `runtime/tools/pack_rootfs.py` 打包，加载时拷进 `vmia.wasm` 的内存，`kernel_imagefs_open`），原生宿主照旧把映射的包作源（`kernel_imagefs_init`）。头、记录表和字符串池常驻内存，文件内容和链接目标经源读。Alpine 的 minirootfs 打成包约 8 MB。可写的部分用 core 已有的 tmpfs 加 overlayfs：根是 overlay，下层 imagefs，上层一个 tmpfs，guest 的改动在实例活着的时候留在上层（`worker/wasm_x86_64.c` 的 `mount_file_systems`；上层根目录取镜像根的属主、权限和时间）。这样文件路径全部同步，不用"停下、之后重做"。
+- **第二版：异步文件。**rootfs 按块流式读取（WebVM 按 128 KB 一块从网上取，缓存进 IndexedDB，[WebVM 2.0](https://labs.leaningtech.com/blog/webvm-20)），和挂载本机文件夹（第 2 节）一起做，用的是同一个机制：文件路径上的"停下、之后重做"，以及 `indexfs` 填目录、打开文件时的异步来源。对 imagefs 来说接口已经是这一版的：一个按块取的源实现 `KernelImageSource.read`，对没到的块回 `-EAGAIN` 并给等待队列；还要做的是让文件读和装载器的读在这里停下（第 7 节），以及开头部分（记录表和字符串池）先整段取到。
 - 本机文件夹是 `core/fs/hostfs` 下层的又一个"目录文件系统"实现，和 `host/posix/dir_fs.h`、`host/win32/dir_fs.h` 并列；属主、权限、FIFO 和 socket 的标记文件都由 hostfs 补，不用重写。
 - 持久化：tmpfs 和 overlay 的内容定期存进 OPFS，或者整个实例拍快照（第 9 节）。
 
@@ -427,7 +429,7 @@ errno 这一层挡住了后面所有的错误。
 | --- | --- | --- |
 | **M0** | `core/` 编译成 wasm32：最小的 `host/wasm`（锁、时钟）；逐层清掉 32 位问题 | `core/` 除 `socket.c` 外全部编译通过（第 12 节）。完成 |
 | **M1** | 阻塞改成"停下、之后重做"，先在 Linux 原生的 1:1 模型里（第 7.4 节第 1 步），**从 pipe 的读写（重试型）切入**打通机制，再逐类推进；core 访问 guest 内存收口到访问函数（第 4.3 节） | 原生的全部检查照样通过。这一步对单进程的 iOS 方案（22）同样有用 |
-| **M2** | x86-64 前端、IR 和解释器（`x86-64-v2` 加 x87），组成 `vmia.wasm`，先在 Node 里跑；M:1 执行上下文；预载的 rootfs | 随机指令差分测试和原生逐条一致；`busybox sh -c 'ls / \| wc -l'` 的输出和原生一致。进行中：IR、前端（`x86-64-v2` 除 x87、MMX、`PCMPxSTRx`、`FXSAVE`）和解释器已做，差分测试一致；解释器作为 Linux worker 的调试引擎（`--debug interp`）跑通了 `ls / \| wc -l`（37 第 9 节）；`vmia.wasm` 未开始，剩下的见第 13.1 节 |
+| **M2** | x86-64 前端、IR 和解释器（`x86-64-v2` 加 x87），组成 `vmia.wasm`，先在 Node 里跑；M:1 执行上下文；预载的 rootfs | 随机指令差分测试和原生逐条一致；`busybox sh -c 'ls / \| wc -l'` 的输出和原生一致。进行中：IR、前端（`x86-64-v2` 除 x87、MMX、`PCMPxSTRx`、`FXSAVE`）和解释器已做，差分测试一致；解释器作为 Linux worker 的调试引擎（`--debug interp`）跑通了 `ls / \| wc -l`（37 第 9 节）；`vmia.wasm` 在 Node 里跑通了 `ls / \| wc -l`（17，和原生一致，检查 V）；x87 未做，剩下的见第 13.1 节 |
 | **M3** | wasm 第 1 层（第 5.6 节），翻译结果持久化 | 第一组性能数字：和原生交替运行比较，用 gex 作参考线（只运行它，不用它的代码） |
 | **M4** | 浏览器宿主：终端、中继网络（出网和反向代理）、两档地址空间；按 06-hosts 第 6.1 节把 `core/net/socket.c` 拆成 core 语义和宿主实现（POSIX、Winsock、中继三种） | Chrome 和 Safari 里能打开 shell |
 | **M5** | 快照从 Linux 原生到浏览器 | 在原生上打的快照在浏览器里恢复，这是 vmia 独有的能力 |
@@ -439,14 +441,20 @@ errno 这一层挡住了后面所有的错误。
 
 ### 13.1 M2 还剩什么
 
-M2 停在这里：前端和解释器已经和 CPU 逐条对照过（37 第 8 节），并在 Linux worker 里作为调试引擎跑通了真程序（37 第 9 节）；`vmia.wasm` 本身还没有开始。按依赖顺序，剩下的是：
+`vmia.wasm` 已经在 Node 里跑通验收命令：`node runtime/embed/js/node.mjs --image alpine=PACK run alpine /bin/busybox sh -c 'ls / | wc -l'` 输出 17，和原生一致；检查 V（`tests/wasm/run.sh`）每次构建模块，有 Node 和 `VMIA_TEST_ROOTFS` 时把这条命令、读文件、`md5sum`、标准输入加退出码、找不到程序这几项和原生的答案对比。逐项：
 
-1. **x87**（37 第 10 节）。Alpine 的 busybox 一遇到浮点就用它：musl 的 `printf`/`strtod` 用 `long double`，`sleep 0.2`、`printf %.3f`、awk 的数字、`dd` 今天在解释器下以 SIGILL 结束（`FILD`、`FLD m64`、`FMULP`、`FSTP`、`FISTP`、`FLDCW`/`FNSTCW`、`FUCOMI` 一类）。要 80 位扩展精度的软件实现（按控制字的精度和舍入），加进差分测试的模板；`ls / | wc -l` 本身用不到。
-2. **wasm 的 worker**（`worker/wasm32_x86_64.c`，读 `RunSpec`，不读命令行）：一个 guest 线程的执行循环就是 `host/linux/interp_x86_64.c` 的 `interp_resume` 去掉宿主信号——wasm 里访存不会出宿主错，内存走 `IrMemory` 的回调或带界检查的直通区（guest 地址按第 4.1 节放进 wasm 内存的低 4 GiB，`delta` 是 wasm 内存里的基址）；系统调用经分发器返回 `KernelSliceEnd`，由 `kernel_sched_run`（`core/sched/sched.h`）在一个宿主线程上轮转全部 guest 线程，停下的调用之后重做（第 7 节）。
-3. **`host/wasm` 的其余原语**：今天只有锁和时钟（`host_sync.c`）。还要地址空间提供者（第 4 节）、`KernelSchedHost.idle`、文件（第 8.2 节）、标准输入输出和退出码，按第 8.1 节的导入接口由嵌入方实现（Node 里是一小段 JS）。
-4. **定时器线程**：`core/task/timer.c` 今天开宿主线程，M:1 下改成调度器的时间队列（第 7.2 节）。
-5. **预载的 rootfs**：嵌入方把 Alpine minirootfs 的 tar 交给 worker，在 core 的内存文件系统（tmpfs 或 indexfs）里展开成只读的根；不经宿主文件系统。
-6. **一个宿主进程里的多个 guest 进程**（`ls / | wc -l` 的管道就要 fork 两次）：`tools/globals.txt` 里 scope 为 `process` 的全局（`epoll.c` 的 `sleeping_holds`、`file_lock.c` 的 `table`、`fuse/dev.c` 的 `devices`、`lease.c` 的 `mine`、`perf.c` 的两个、`sysvipc.c` 的 `legacy`）要改成每个 guest 进程一份（22-single-process；全表在 `tools/globals.txt`）；fork 在 wasm 里没有写时复制，是把父进程的 guest 内存拷进新的一块（另一个实例的内存，或同一块内存里的另一个区域），进程表、管道和等待表留在共享的 core 里。
-7. **Node 里的验收**：`node vmia.mjs --root alpine.tar busybox sh -c 'ls / | wc -l'` 输出和原生的 17 一致，作为检查（像检查 V 一样，需要 zig 0.15.2 和 node）。
+1. **x87**（37 第 10 节）：**未做**。Alpine 的 busybox 一遇到浮点就用它：musl 的 `printf`/`strtod` 用 `long double`，`sleep 0.2`、`printf %.3f`、awk 的数字、`dd` 在 `vmia.wasm` 里和在解释器下一样以 SIGILL 结束（awk 退出码 132）。要 80 位扩展精度的软件实现（按控制字的精度和舍入），加进差分测试的模板；`ls / | wc -l` 本身用不到。
+2. **wasm 的 worker**：**已做**，`worker/wasm_x86_64.c`（读 `RunSpec`，不读命令行）。一个 wasm 线程上，core 的 M:1 调度器（`kernel_sched_step`）轮转全部 guest 进程的全部线程；一片最多 4096 个块，经 IR 的 x86-64 前端和解释器；系统调用要等就停下（`KERNEL_PARK`），下一片原样重做；信号在安全点投递（`kernel_signal_hold`/`kernel_signal_deliver`）。guest 地址空间不按 4 GiB 对齐：`GuestWindow` 的 `base` 直接是 wasm 内存里的地址，`IrMemory.delta` 就是它，界是窗口大小（第 4.1 节的恒等映射留给以后）。嵌入方用 `instance_step(budget)` 一步步地跑（`core/instance/launch.h` 新增的 `instance_start`/`instance_step`，原生宿主仍是 `instance_run`）：返回 0 是还有活，`INSTANCE_STEP_WAIT` 是等外部事件，正数是下一个定时器的单调时钟期限，`INSTANCE_STEP_DONE` 是结束。
+3. **`host/wasm` 的其余原语**：**已做**。`memory.c`（每个进程一块 128 MiB 的线性窗口，`MmHost` 的映射是拷贝；没有页保护、没有共享映射，`MAP_SHARED` 当私有）、`host_memory.c`（tmpfs 的内存对象：模块内存里固定容量的一块，所有进程看到同一份字节）、`host_system.c`（`Host` 表：就地等待是 bug，直接停下；中断是"下一个安全点停下"；CPU 时间是各片之和）、`events.c`（epoll/eventfd/poll 用 core 的实现）、`guest_stdio.c`（标准输入输出是 core 的管道，worker 每步把输出管道倒到 WASI 的 fd 1/2，标准输入由嵌入方推进来）、`host_net.c`（空网络：只能绑通配和回环地址，连接一律不可达）、`wake.c`（M:1 下唤醒由调度器的字监视做，宿主的唤醒为空）。`KernelSchedHost.idle` 为空：没事可做时 `instance_step` 返回，由嵌入方的事件循环等。
+4. **定时器线程**：已做。`core/task/timer.c` 在 M:1 下是调度器时间队列的条目，中继是字监视（`36-scheduler.md` 第 3 节），1:1 照旧开线程，到期和投递是同一份代码。
+5. **预载的 rootfs**：**已做**，方式改了：不在 core 里展开 tar，而是嵌入方把 ELFROOT 包（`runtime/tools/pack_rootfs.py`）交给模块（`vmia_image`），imagefs 经数据源直接读它（第 8.2 节），上面叠一层 tmpfs。ELFROOT3 不记修改时间，目录的大小是 0，所以 `ls -l` 的时间（1970-01-01）和大小与原生不同；内容、权限、属主相同。
+6. **一个宿主进程里的多个 guest 进程**：**已做**，用的是 `core/task/inprocess.c`：fork 把父进程的地址空间拷进新的一块（`mm_fork_copy`，没有写时复制）；`CLONE_VM`/`CLONE_VFORK` 的子进程也拿一份拷贝（POSIX 允许，正确的程序分不出来）；execve 在进程自己的那块里换程序。`/proc/self/cmdline` 原来对同一宿主进程里的每个 guest 进程都给出文件系统建立时那个进程的参数，现在只有那个进程自己这样读，别的进程读它们发布的（`core/fs/procfs.c`）。
+7. **Node 里的验收**：**已做**，见本节开头和检查 V。
 
-1、2 和 4 都可以先在 Linux 上做和测：x87 进差分测试；执行循环和定时器可以在 Linux worker 里用 `--debug interp` 加 M:1 调度器（`can_block` 为假）跑现有的 `tests/linux`，再搬到 wasm。
+还没做、发现的问题：
+- `sendfile`、`splice`、`copy_file_range` 写到满了的管道还在就地等（`core/fd/sys_file.c` 的 `copy_between`），M:1 下会停下实例（例：`tar -cf - /etc | wc -c`）。要让它们在一字节没拷时停下重做、拷了一部分时返回已拷的数，而且停下前不能从管道里读走数据。
+- 第一个进程给自己发停止信号（`kill -STOP $$`）不会停：没有父进程来继续它，原生的 Linux worker 会一直停着。
+- 一个模块只跑一个实例；`vmia exec`、快照、`-p`、终端都没有。
+- 每个进程固定 128 MiB 的窗口，内存按 4 GiB 的 wasm32 上限计，大约 30 个进程同时活着就满。
+
+1、2 和 4 都可以先在 Linux 上做和测：x87 进差分测试；执行循环和定时器可以在 Linux worker 里用 `--debug interp` 加 M:1 调度器（`can_block` 为假）跑现有的 `tests/linux`，再搬到 wasm。worker 本身也能在 Linux 上用宿主的编译器编译（`wasm32-x86_64-worker` 的全部单元加一个小的 `main`），开发时就是这样排错的，ASan/UBSan 下跑过验收命令和几条管道。

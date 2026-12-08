@@ -24,9 +24,10 @@ target darwin-x86_64-compat: macos-x86_64-compat
 
 # Tests: tests/linux (the instance broker, the system call filter), tests/windows (the Windows host
 # layer), tests/arch (each translator with the CPU model it shows the guest).
-# core/ built for wasm32 with the WebAssembly host (tools/build_wasm.sh; refactor/34-wasm.md, M0),
-# with the IR and its x86-64 front end (refactor/37-ir.md).
-target wasm32-core: core abi host-wasm abi-x86_64 ir ir-x86_64
+# vmia.wasm (tools/build_wasm.sh): core/ with the WebAssembly host, the IR and its x86-64 front end
+# (refactor/37-ir.md), the worker that runs every guest process in one wasm instance, and the
+# command line an embedder steps (runtime/embed/js/; refactor/34-wasm.md, M2).
+target wasm32-x86_64-worker: core abi host-wasm abi-x86_64 ir ir-x86_64 wasm-x86_64 cli cli-embed
 target linux-host-tests: core abi host-linux host-linux-services abi-x86_64
 target win32-host-tests: core abi host-win32 host-win32-services abi-x86_64
 target arch-x86_64-tests: arch-x86_64 ir ir-x86_64 abi shadow-common test-support
@@ -225,6 +226,13 @@ host/posix/dialer_host.c
 [host-wasm]
 include host/wasm
 host/wasm/host_sync.c
+host/wasm/memory.c
+host/wasm/host_net.c
+host/wasm/wake.c
+host/wasm/events.c
+host/wasm/guest_stdio.c
+host/wasm/host_memory.c
+host/wasm/host_system.c
 
 [host-win32]
 include host/win32
@@ -402,6 +410,10 @@ cli/environment.c
 cli/main.c
 cli/install.c
 
+# The command line of an embedded `vmia` (vmia.wasm): entry points an embedder calls, not main.
+[cli-embed]
+cli/embed.c
+
 [cli-test-support]
 core/instance/run_spec.c
 core/util/debug_options.c
@@ -476,6 +488,13 @@ tools/aot_build.c
 # AArch64 worker on the AArch64 shadow engine (tools/build_windows.sh --arch aarch64).
 [windows-arm64]
 worker/win32_aarch64.c
+
+# The WebAssembly worker (tools/build_wasm.sh): the IR interpreter under the M:1 scheduler, with the
+# x86-64 decoder and instruction sets the lifter uses, which arch-x86_64 lists for the shadow engine.
+[wasm-x86_64]
+worker/wasm_x86_64.c
+arch/x86_64/decode.c
+arch/x86_64/insn_isa.c
 
 # Linux x86-64 worker on the x86-64 shadow engine (tools/build_linux.sh), built together with
 # arch-x86_64 and shadow-x86_64: the worker and the host parts only it uses.

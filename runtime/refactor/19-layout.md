@@ -82,6 +82,7 @@ cli/ ─► display/          （与上面互不引用）
 | `host/<os>/` | 自己、`core/`、`abi/`、`arch/`、`engine/`；`linux`、`darwin` 另可引用 `host/posix/` | 别的 `host/<os>/`、`worker/` |
 | `worker/` | 以上全部 | `cli/`、`display/` |
 | `cli/` | `cli/`、`display/` | 其他 |
+| `embed/` | 不是 C：`embed/js/` 是 `vmia.wasm` 的 JavaScript 嵌入方（34-wasm 第 8.1 节），只经模块的导入导出和 worker 交互 | |
 
 `core/` 和 `abi/` 现在互相引用（`core/task/task.h:12` 引用 `abi/signal_layout.h`，`abi/guest_abi.h:12` 引用 `core/guest.h`），构建上它们也在同一个 `[core]` 段里。本文把它们当作同一层，只限定互相能引用哪些头，不去拆这个环。
 

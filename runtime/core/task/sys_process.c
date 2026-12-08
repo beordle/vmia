@@ -778,6 +778,7 @@ int kernel_process_fork_state(KernelTask *task, const GuestHost *host, KernelPro
     child->abi = parent->abi;
     child->host = parent->host;
     child->instance = parent->instance;
+    child->sched = parent->sched; // the same host process, on the same scheduler
     // A host that keeps a process's futex words with its own futex table gave the child its own.
     if (!child->futex_words) child->futex_words = parent->futex_words;
     child->vdso_sigreturn = parent->vdso_sigreturn;

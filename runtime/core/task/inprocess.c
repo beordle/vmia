@@ -131,6 +131,9 @@ void kernel_inprocess_end(KernelInprocess *inprocess, KernelInprocessChild *chil
     kernel_process_fork_release(process, child->files, child->kernel_files); // its descriptors first
     kernel_process_exit(process, status);
     kernel_lock_release(&holder);
+    // Its timers go with its memory: what drives them stopped (the timer thread ended, or the time
+    // queue's entry left the scheduler).
+    kernel_timers_end(process, NULL);
     kernel_current = caller;
     guest_vdso_clock_detach(process->memory);
     kernel_task_release(child->task);

@@ -1,13 +1,16 @@
 #!/bin/sh
-# Compiles core/ for wasm32 with the WebAssembly host (target wasm32-core in sources.txt;
-# refactor/34-wasm.md, milestone M0). It links nothing yet: it says which units do not compile
-# for a 32-bit wasm target, and why.
+# Builds vmia.wasm, the WebAssembly worker (target wasm32-x86_64-worker in sources.txt;
+# refactor/34-wasm.md, M2): core/ with the WebAssembly host, the IR interpreter and its x86-64 front
+# end, worker/wasm_x86_64.c and the embedded command line (cli/embed.c), for wasm32-wasi. The module
+# is a WASI reactor: the embedder (runtime/embed/js/) calls _initialize, then the entry points
+# cli/embed.c and the worker export.
 #
 #   sh runtime/tools/build_wasm.sh BUILD_DIR
 #
-# Needs zig 0.15.2 (ZIG, default: zig), whose clang and wasi-libc it uses. Prints, for each unit
-# that did not compile, what the compiler said, then how many of how many compiled, and exits 1
-# when one did not. EXTRA_CFLAGS adds options to every compilation.
+# Needs zig 0.15.2 (ZIG, default: zig), whose clang, wasi-libc and wasm-ld it uses. Writes
+# BUILD_DIR/vmia.wasm. Prints, for each unit that did not compile, what the compiler said, then
+# how many of how many compiled, and exits 1 when one did not or the link failed. EXTRA_CFLAGS adds
+# options to every compilation.
 set -eu
 
 if [ "$#" -ne 1 ]; then
@@ -20,16 +23,17 @@ runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 zig=${ZIG:-zig}
 
 . "$runtime/tools/sources.sh"
-sources=$(runtime_target_sources "$runtime" wasm32-core)
-cflags="$(runtime_target_cflags "$runtime" wasm32-core) ${EXTRA_CFLAGS:-}"
+sources=$(runtime_target_sources "$runtime" wasm32-x86_64-worker)
+cflags="$(runtime_target_cflags "$runtime" wasm32-x86_64-worker) ${EXTRA_CFLAGS:-}"
 
 . "$runtime/tools/objects.sh"
 objects_init "$runtime"
 # The same language as the Linux build (build_linux.sh): C11 with the C library's extensions;
 # wasi-libc keeps clock() behind _WASI_EMULATED_PROCESS_CLOCKS (host_thread_cpu_ns).
+target="-target wasm32-wasi"
 status=0
 # shellcheck disable=SC2086 # one path per word; paths contain no spaces
-objects=$(objects_compile "$build_dir/obj" "$zig" cc -target wasm32-wasi -std=c11 -D_GNU_SOURCE -D_WASI_EMULATED_PROCESS_CLOCKS -O2 \
+objects=$(objects_compile "$build_dir/obj" "$zig" cc $target -std=c11 -D_GNU_SOURCE -D_WASI_EMULATED_PROCESS_CLOCKS -O2 \
     -Wall -Wextra -Werror -I "$runtime" $cflags -- $sources) || status=1
 total=$(printf '%s\n' $sources | wc -l)
 compiled=$(printf '%s\n' $objects | grep -c . || :)
@@ -38,4 +42,16 @@ if [ "$status" -ne 0 ]; then
     objects_failed "$build_dir/obj" $sources >&2
 fi
 printf 'wasm32: %s of %s units compiled\n' "$compiled" "$total"
-exit "$status"
+[ "$status" -eq 0 ] || exit 1
+
+# The link. Each guest process's address space is a block of the module's memory
+# (host/wasm/memory.h), so the memory may grow to wasm32's 4 GiB, less the last 64 KiB page, which
+# the linker's 32-bit setting cannot name. The module's own stack, which the interpreter and core's
+# system calls run on, is 8 MiB.
+# shellcheck disable=SC2086
+if ! "$zig" cc $target -mexec-model=reactor -O2 -o "$build_dir/vmia.wasm" $objects \
+    -lwasi-emulated-process-clocks -Wl,--max-memory=4294901760 -Wl,-z,stack-size=8388608; then
+    printf '%s\n' 'wasm32: the link failed' >&2
+    exit 1
+fi
+printf 'wasm32: %s\n' "$build_dir/vmia.wasm"

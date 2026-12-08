@@ -92,6 +92,52 @@ static void fire_due(KernelSched *sched, int64_t now) {
     }
 }
 
+// ---- Word watches ---------------------------------------------------------------------------------
+
+void kernel_sched_watch_cancel(KernelSched *sched, KernelSchedWatch *watch) {
+    if (!watch->queued) return;
+    for (KernelSchedWatch **link = &sched->watches; *link; link = &(*link)->next) {
+        if (*link != watch) continue;
+        *link = watch->next;
+        break;
+    }
+    watch->next = NULL;
+    watch->queued = 0;
+}
+
+void kernel_sched_watch_add(KernelSched *sched, KernelSchedWatch *watch, _Atomic uint32_t *word, uint32_t seen,
+                            void (*fire)(KernelSchedWatch *watch)) {
+    kernel_sched_watch_cancel(sched, watch);
+    watch->word = word;
+    watch->seen = seen;
+    watch->fire = fire;
+    watch->next = sched->watches;
+    sched->watches = watch;
+    watch->queued = 1;
+}
+
+// Fires the watches whose word moved; one that a callback adds again waits for the next step.
+static void fire_moved(KernelSched *sched) {
+    KernelSchedWatch *moved = NULL;
+    for (KernelSchedWatch **link = &sched->watches; *link;) {
+        KernelSchedWatch *watch = *link;
+        if (atomic_load_explicit(watch->word, memory_order_acquire) == watch->seen) {
+            link = &watch->next;
+            continue;
+        }
+        *link = watch->next;
+        watch->queued = 0;
+        watch->next = moved;
+        moved = watch;
+    }
+    while (moved) {
+        KernelSchedWatch *watch = moved;
+        moved = watch->next;
+        watch->next = NULL;
+        watch->fire(watch); // may add watches again, this one among them
+    }
+}
+
 static void thread_due(KernelSchedTimer *timer) {
     KernelSchedThread *thread = (KernelSchedThread *)((char *)timer - offsetof(KernelSchedThread, timer));
     thread->due = 1;
@@ -194,13 +240,18 @@ static void end_freeze(KernelSched *sched) {
 
 int kernel_sched_step(KernelSched *sched, int64_t *deadline_ns) {
     if (!sched->threads) return -1;
-    // What may wake a thread first (a timer, the end of a freeze, which may thaw), then the look.
+    // What may wake a thread first (a timer, a watch, the end of a freeze, which may thaw), then the
+    // look.
     fire_due(sched, kernel_clock_monotonic_ns());
+    fire_moved(sched);
     end_freeze(sched);
     wake_ready(sched);
     KernelSchedThread *thread = sched->runnable;
     if (!thread) {
         *deadline_ns = sched->timers ? sched->timers->deadline_ns : -1;
+        // A word that moved since the look (a callback's change of another's): the host only looks.
+        for (KernelSchedWatch *watch = sched->watches; watch; watch = watch->next)
+            if (atomic_load_explicit(watch->word, memory_order_acquire) != watch->seen) *deadline_ns = 0;
         return 0;
     }
     unlink_thread(&sched->runnable, &sched->runnable_tail, thread);
