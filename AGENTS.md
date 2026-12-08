@@ -139,7 +139,7 @@ those.
 | `cli/` | the `vmia` command: `command.c` parses the arguments into a `RunSpec` (`core/instance/run_spec.h`), the same on every host | know a host |
 | `display/` | the macOS Wayland compositor | be part of a worker |
 | `embed/js/` | the JavaScript embedder of `vmia.wasm`: `vmia.mjs` for any JavaScript host, `node.mjs` for Node | hold anything but loading the module and wiring its streams |
-| `embed/web/` | the browser page: `page.mjs` (the terminal, on the main thread), `worker.mjs` (vmia in a Web Worker), `serve.mjs` (a development server, Node only) | hold what `vmia.mjs` can do for every JavaScript host |
+| `embed/web/` | the browser page: `page.mjs` (the terminal, on the main thread), `worker.mjs` (vmia in a Web Worker), `translator.mjs` and `store.mjs` (code made ahead of time translated in the page and kept in IndexedDB, `refactor/39-aot.md` section 10), `serve.mjs` (a development server, Node only) | hold what `vmia.mjs` can do for every JavaScript host |
 | `third_party/` | code of others as published, with its license: a subset of SoftFloat 3e (`arch/x86_64`'s x87), xterm.js (the page's terminal; `xterm/UPSTREAM.txt` pins it) | be changed by hand |
 
 The command line is being made one program on every host (`runtime/refactor/31-cli.md`): the

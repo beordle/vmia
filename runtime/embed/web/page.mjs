@@ -45,13 +45,17 @@ worker.onmessage = ({data}) => {
     say(`The shell ended with status ${data.status}. Reload the page for a new one.`);
     break;
   case 'error': say(data.text, true); break;
+  case 'aot': globalThis.vmiaAot = data.aot; break;
   }
 };
 worker.onerror = event => say(`vmia: ${event.message || 'the worker failed to start'}`, true);
 
 say('Loading vmia.wasm and the root file system…');
-worker.postMessage({type: 'start', cols: terminal.cols, rows: terminal.rows, isolated: self.crossOriginIsolated});
-// For the test (tests/web): the terminal's text, as a person reads it.
+// ?aot=off: every block in the interpreter (worker.mjs), to compare.
+worker.postMessage({type: 'start', cols: terminal.cols, rows: terminal.rows, isolated: self.crossOriginIsolated,
+  aot: new URLSearchParams(location.search).get('aot')});
+// For the test (tests/web): the terminal's text, as a person reads it; and vmiaAot, what became of
+// the code made ahead of time (worker.mjs).
 globalThis.vmiaScreen = () => {
   const buffer = terminal.buffer.active, lines = [];
   for (let i = 0; i < buffer.length; ++i) lines.push(buffer.getLine(i).translateToString(true));
