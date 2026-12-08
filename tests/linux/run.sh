@@ -1268,7 +1268,7 @@ expect_line net-loopback stdout 'tcp accepted 127.0.0.1:32768 from 127.0.0.1:327
 expect_line net-loopback stdout 'udp done'
 expect_line net-loopback stdout 'tcp6 done'
 expect net-inet-local-host 0 "$out/inet_local_host" all
-expect net-inet-local 0 $run --debug loopback-transport --root / "$out/inet_local" all
+expect net-inet-local 0 $run --root / "$out/inet_local" all
 expect_line net-inet-local stdout 'tcp done'
 # Two instances each have port 8080 of their own 127.0.0.1, at the same time.
 expect net-two-instances 0 sh -c '"$@" & first=$!; "$@" || exit 1; wait $first' \

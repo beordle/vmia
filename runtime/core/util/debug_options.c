@@ -3,19 +3,10 @@
 #include <string.h>
 
 static const char *const *set_settings;
-
-// core's own switches, which every program has (the other layers' come in `tables`).
-static const DebugOptionInfo core_options[] = {
-    {"loopback-transport", NULL,
-     "TCP between the instance's own sockets on the instance's transport (refactor/38-loopback.md)"},
-    {NULL, NULL, NULL},
-};
 static size_t set_count;
 
 // The entry of `tables` for the key that is the first `length` bytes of `key`.
 static const DebugOptionInfo *find(DebugOptionTables tables, const char *key, size_t length) {
-    for (const DebugOptionInfo *info = core_options; info->key; ++info)
-        if (strlen(info->key) == length && !memcmp(info->key, key, length)) return info;
     for (; tables && *tables; ++tables)
         for (const DebugOptionInfo *info = *tables; info->key; ++info)
             if (strlen(info->key) == length && !memcmp(info->key, key, length)) return info;
@@ -46,15 +37,11 @@ const char *debug_option(const char *key) {
     return NULL;
 }
 
-static void print_table(FILE *out, const DebugOptionInfo *info) {
-    for (; info->key; ++info) {
-        char name[64];
-        snprintf(name, sizeof(name), "%s%s%s", info->key, info->value ? "=" : "", info->value ? info->value : "");
-        fprintf(out, "  %-34s %s\n", name, info->help);
-    }
-}
-
 void debug_options_print(FILE *out, DebugOptionTables tables) {
-    print_table(out, core_options);
-    for (; tables && *tables; ++tables) print_table(out, *tables);
+    for (; tables && *tables; ++tables)
+        for (const DebugOptionInfo *info = *tables; info->key; ++info) {
+            char name[64];
+            snprintf(name, sizeof(name), "%s%s%s", info->key, info->value ? "=" : "", info->value ? info->value : "");
+            fprintf(out, "  %-34s %s\n", name, info->help);
+        }
 }
