@@ -1,0 +1,131 @@
+#ifndef ELF_RUNTIME_ARCH_X86_64_CPU_STATE_H
+#define ELF_RUNTIME_ARCH_X86_64_CPU_STATE_H
+
+// The x86-64 guest's state as the IR tiers keep it (refactor/37-ir.md, "guest 状态"): the structure
+// the IR's GET and PUT read and write at fixed offsets (x86_ir_guest), private to those tiers like
+// the shadow engine's X86ThreadState is to it. Both meet at GuestContext (abi/x86_64/context.h),
+// the one form of the registers at a safe point that signal frames and snapshots use: this file
+// is the only conversion between it and the IR's state.
+//
+// Each arithmetic flag is a slot of its own holding 0 or 1, so that the IR computes and reads
+// them as ordinary values; RFLAGS is put together only where the guest sees it whole (PUSHF,
+// SYSCALL's R11, GuestContext). The x87 and SSE state is FXSAVE's layout, which is also the
+// legacy region of an XSAVE area.
+
+#include "../ir/ir.h"
+#include "../ir/ir_interp.h"
+#include "../../abi/cpu_model.h"
+#include "../../abi/x86_64/context.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+enum { X86_RAX, X86_RCX, X86_RDX, X86_RBX, X86_RSP, X86_RBP, X86_RSI, X86_RDI };
+
+// RFLAGS bits.
+enum {
+    X86_FLAG_CF = 1u << 0,
+    X86_FLAG_PF = 1u << 2,
+    X86_FLAG_AF = 1u << 4,
+    X86_FLAG_ZF = 1u << 6,
+    X86_FLAG_SF = 1u << 7,
+    X86_FLAG_TF = 1u << 8,
+    X86_FLAG_IF = 1u << 9,
+    X86_FLAG_DF = 1u << 10,
+    X86_FLAG_OF = 1u << 11,
+    X86_FLAG_AC = 1u << 18,
+    X86_FLAG_ID = 1u << 21,
+    X86_FLAGS_ARITH = X86_FLAG_CF | X86_FLAG_PF | X86_FLAG_AF | X86_FLAG_ZF | X86_FLAG_SF | X86_FLAG_OF,
+    // What of RFLAGS user code sets (POPF) beyond the slots and keeps: AC and ID. TF is not
+    // emulated (the IR tiers do not single-step): refactor/37-ir.md.
+    X86_FLAGS_KEPT = X86_FLAG_AC | X86_FLAG_ID,
+    // Always set in user mode: bit 1 and IF.
+    X86_FLAGS_FIXED = 0x2u | X86_FLAG_IF,
+};
+
+// What the guest's helpers need of the engine (CPUID, RDTSC): no host is behind the IR.
+typedef struct X86CpuEnv {
+    const GuestCpuModel *cpu; // what CPUID shows (guest_cpu_x86_cpuid); NULL: the host's as it is
+    // The host's CPUID, or NULL for zeros (then filtered by `cpu`); the time stamp counter, or NULL for 0.
+    void (*host_cpuid)(void *ctx, uint32_t leaf, uint32_t subleaf, uint32_t regs[4]);
+    uint64_t (*tsc)(void *ctx);
+    void *ctx;
+} X86CpuEnv;
+
+// How a block left, for the engine (x86_cpu_run_block).
+typedef enum {
+    X86_EXIT_MISS = 0,    // the guest goes on at rip, which may have no block yet
+    X86_EXIT_SYSCALL,     // a system call: rip is after the instruction, RCX and R11 set as SYSCALL sets them
+    X86_EXIT_TRAP,        // a signal: exit_info[0] the signal, [1] si_code, [2] si_addr, [3] trapno | error << 32
+    X86_EXIT_PREEMPT,     // the engine asked the thread to stop between blocks (preempt)
+    X86_EXIT_INVALIDATED, // the block was invalidated while it ran (code written)
+} X86ExitKind;
+
+typedef struct X86CpuState {
+    uint64_t gpr[16]; // in the hardware's order: rax rcx rdx rbx rsp rbp rsi rdi r8 .. r15
+    uint64_t rip;
+    uint32_t cf, pf, af, zf, sf, of, df; // 0 or 1 each
+    uint32_t reserved;
+    uint64_t rflags_rest; // RFLAGS without the slots' bits: X86_FLAGS_FIXED and what of X86_FLAGS_KEPT is set
+    uint64_t fs_base, gs_base;
+    _Alignas(16) unsigned char fx[512]; // FXSAVE's layout: FCW at 0, MXCSR at 24, ST at 32, XMM at 160
+    // Not the guest's: where an instruction puts a memory or general-register operand for the SSE
+    // helper (x86_sse_helper) to read it from. Nothing outlives the instruction that puts it.
+    _Alignas(16) unsigned char xtmp[16];
+    uint32_t exit_kind;                 // X86ExitKind
+    uint32_t preempt;                   // nonzero: stop between blocks
+    uint64_t exit_info[4];
+    const X86CpuEnv *env;
+} X86CpuState;
+
+enum {
+    X86_FX_FCW = 0,
+    X86_FX_MXCSR = 24,
+    X86_FX_ST = 32,
+    X86_FX_XMM = 160,
+};
+
+// Offsets of the IR's slots.
+#define X86_SLOT_GPR(r) ((uint32_t)(offsetof(X86CpuState, gpr) + 8u * (unsigned)(r)))
+#define X86_SLOT_RIP ((uint32_t)offsetof(X86CpuState, rip))
+#define X86_SLOT_CF ((uint32_t)offsetof(X86CpuState, cf))
+#define X86_SLOT_PF ((uint32_t)offsetof(X86CpuState, pf))
+#define X86_SLOT_AF ((uint32_t)offsetof(X86CpuState, af))
+#define X86_SLOT_ZF ((uint32_t)offsetof(X86CpuState, zf))
+#define X86_SLOT_SF ((uint32_t)offsetof(X86CpuState, sf))
+#define X86_SLOT_OF ((uint32_t)offsetof(X86CpuState, of))
+#define X86_SLOT_DF ((uint32_t)offsetof(X86CpuState, df))
+#define X86_SLOT_RFLAGS_REST ((uint32_t)offsetof(X86CpuState, rflags_rest))
+#define X86_SLOT_FS_BASE ((uint32_t)offsetof(X86CpuState, fs_base))
+#define X86_SLOT_GS_BASE ((uint32_t)offsetof(X86CpuState, gs_base))
+#define X86_SLOT_MXCSR ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_MXCSR))
+#define X86_SLOT_XMM(r) ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_XMM + 16u * (unsigned)(r)))
+#define X86_SLOT_XTMP ((uint32_t)offsetof(X86CpuState, xtmp))
+
+// The layout for the IR (IrGuest).
+extern const IrGuest x86_ir_guest;
+
+// A state as a new thread's would be: registers 0, the x87 and SSE control words at their reset
+// values (FCW 0x37f, MXCSR 0x1f80), RFLAGS 0x202.
+void x86_cpu_state_init(X86CpuState *s, const X86CpuEnv *env);
+
+uint64_t x86_cpu_state_rflags(const X86CpuState *s);
+void x86_cpu_state_set_rflags(X86CpuState *s, uint64_t rflags);
+
+// The state to and from GuestContext: the general registers, RIP and RFLAGS, and the x87 and SSE
+// state from and to the legacy region of ctx->xsave (when it has one of at least 512 bytes;
+// saving also marks both components present in its XSAVE header). The segment bases are not in
+// GuestContext: the engine keeps them with the thread (arch_prctl).
+void x86_cpu_state_save(const X86CpuState *s, GuestContext *ctx);
+void x86_cpu_state_load(X86CpuState *s, const GuestContext *ctx);
+
+// Runs one block with the interpreter and says how it left (exit_kind, exit_info; rip is where the
+// guest goes on, or the faulting instruction's). Returns an X86ExitKind, or -1 when the
+// interpreter has no memory for the block.
+int x86_cpu_run_block(X86CpuState *s, IrInterp *in, const IrBlock *b, const IrMemory *mem);
+
+// The same for a block that left by `exit` (ir_interp_run's, or ir_interp_abandon's when the
+// direct path faulted on the host).
+int x86_cpu_exit(X86CpuState *s, const IrExit *exit);
+
+#endif

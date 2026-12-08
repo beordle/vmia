@@ -1,0 +1,810 @@
+// The IR front end and interpreter (runtime/arch/x86_64/lift.h, runtime/arch/ir/ir_interp.h)
+// against this CPU (refactor/34-wasm.md 5.5, the M2 criterion): random instructions of the
+// x86-64-v2 baseline, each run once natively and once lifted and interpreted, from the same
+// registers, flags, XMM registers, MXCSR and memory; both must end with the same of all of them, at
+// the same next instruction, or with the same signal. Compared: the 16 general registers, RIP, the
+// arithmetic flags and DF (but the ones the instruction leaves undefined, x86_lift_undefined_flags),
+// the 16 XMM registers, MXCSR without its exception flags (not modeled, sse.h), and the memory the
+// instruction can reach.
+//
+// Not generated (what the interpreter does not model, or what differs by design): x87, MMX, SSE4.2's
+// string comparisons, RCPPS and RSQRTPS (approximations), CPUID, RDTSC, SYSCALL, segment
+// overrides, RIP-relative operands, LZCNT and TZCNT (beyond x86-64-v2: BSR and BSF there), SHLD and
+// SHRD of 16 bits (undefined results), and rounding modes other than to-nearest for SSE arithmetic.
+//
+// IR_DIFF_SEED and IR_DIFF_COUNT set the seed and the number of instructions; IR_DIFF_VERBOSE=1
+// prints each.
+
+#include "../../core/check.h"
+#include "arch/ir/ir_interp.h"
+#include "arch/x86_64/cpu_state.h"
+#include "arch/x86_64/lift.h"
+#include "arch/x86_64/insn_isa.h"
+#include "abi/isa_policy.h"
+
+#include <setjmp.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <ucontext.h>
+
+enum {
+    CODE = 0x20000000,       // the instruction, then the two exits
+    DATA = 0x20010000,       // memory the instruction reaches
+    DATA_BYTES = 3 * 4096,   // followed by a page that cannot be accessed
+    GUARD = DATA + DATA_BYTES,
+};
+
+// What both runs start from and end with. The layout is the trampoline's (below).
+typedef struct {
+    uint64_t gpr[16];
+    uint64_t rflags;
+    uint32_t mxcsr, pad;
+    unsigned char xmm[16][16];
+} Regs;
+
+static Regs native_in;
+static volatile int exit_which;
+uint64_t ir_diff_saved_rsp, ir_diff_ctx;
+int ir_diff_which;
+
+// ir_diff_enter(Regs *in_out, void *code): loads *in_out, jumps to code, whose exits
+// (ir_diff_exit0, ir_diff_exit1) save the registers back into *in_out and return.
+void ir_diff_enter(Regs *regs, void *code);
+void ir_diff_exit0(void);
+void ir_diff_exit1(void);
+__asm__(".intel_syntax noprefix\n"
+        ".text\n"
+        ".globl ir_diff_enter\n"
+        "ir_diff_enter:\n"
+        "  push rbx\n push rbp\n push r12\n push r13\n push r14\n push r15\n"
+        "  mov [rip + ir_diff_saved_rsp], rsp\n"
+        "  mov [rip + ir_diff_ctx], rdi\n"
+        "  push rsi\n" // the code's address, for the jump
+        "  ldmxcsr [rdi + 136]\n"
+        "  movdqu xmm0, [rdi + 144 + 0*16]\n movdqu xmm1, [rdi + 144 + 1*16]\n"
+        "  movdqu xmm2, [rdi + 144 + 2*16]\n movdqu xmm3, [rdi + 144 + 3*16]\n"
+        "  movdqu xmm4, [rdi + 144 + 4*16]\n movdqu xmm5, [rdi + 144 + 5*16]\n"
+        "  movdqu xmm6, [rdi + 144 + 6*16]\n movdqu xmm7, [rdi + 144 + 7*16]\n"
+        "  movdqu xmm8, [rdi + 144 + 8*16]\n movdqu xmm9, [rdi + 144 + 9*16]\n"
+        "  movdqu xmm10, [rdi + 144 + 10*16]\n movdqu xmm11, [rdi + 144 + 11*16]\n"
+        "  movdqu xmm12, [rdi + 144 + 12*16]\n movdqu xmm13, [rdi + 144 + 13*16]\n"
+        "  movdqu xmm14, [rdi + 144 + 14*16]\n movdqu xmm15, [rdi + 144 + 15*16]\n"
+        "  pop rax\n"
+        "  mov [rip + ir_diff_code], rax\n"
+        "  push qword ptr [rdi + 128]\n popfq\n"
+        "  mov rax, [rdi + 0]\n mov rcx, [rdi + 8]\n mov rdx, [rdi + 16]\n mov rbx, [rdi + 24]\n"
+        "  mov rsp, [rdi + 32]\n mov rbp, [rdi + 40]\n mov rsi, [rdi + 48]\n"
+        "  mov r8, [rdi + 64]\n mov r9, [rdi + 72]\n mov r10, [rdi + 80]\n mov r11, [rdi + 88]\n"
+        "  mov r12, [rdi + 96]\n mov r13, [rdi + 104]\n mov r14, [rdi + 112]\n mov r15, [rdi + 120]\n"
+        "  mov rdi, [rdi + 56]\n"
+        "  jmp [rip + ir_diff_code]\n"
+        ".globl ir_diff_exit0\n"
+        "ir_diff_exit0:\n"
+        "  mov dword ptr [rip + ir_diff_which], 0\n"
+        "  jmp ir_diff_save\n"
+        ".globl ir_diff_exit1\n"
+        "ir_diff_exit1:\n"
+        "  mov dword ptr [rip + ir_diff_which], 1\n"
+        "ir_diff_save:\n"
+        "  mov [rip + ir_diff_rax], rax\n"
+        "  mov rax, [rip + ir_diff_ctx]\n"
+        "  mov [rax + 8], rcx\n mov [rax + 16], rdx\n mov [rax + 24], rbx\n"
+        "  mov [rax + 32], rsp\n mov [rax + 40], rbp\n mov [rax + 48], rsi\n mov [rax + 56], rdi\n"
+        "  mov [rax + 64], r8\n mov [rax + 72], r9\n mov [rax + 80], r10\n mov [rax + 88], r11\n"
+        "  mov [rax + 96], r12\n mov [rax + 104], r13\n mov [rax + 112], r14\n mov [rax + 120], r15\n"
+        "  mov rsp, [rip + ir_diff_saved_rsp]\n"
+        "  pushfq\n pop qword ptr [rax + 128]\n"
+        "  cld\n"
+        "  stmxcsr [rax + 136]\n"
+        "  movdqu [rax + 144 + 0*16], xmm0\n movdqu [rax + 144 + 1*16], xmm1\n"
+        "  movdqu [rax + 144 + 2*16], xmm2\n movdqu [rax + 144 + 3*16], xmm3\n"
+        "  movdqu [rax + 144 + 4*16], xmm4\n movdqu [rax + 144 + 5*16], xmm5\n"
+        "  movdqu [rax + 144 + 6*16], xmm6\n movdqu [rax + 144 + 7*16], xmm7\n"
+        "  movdqu [rax + 144 + 8*16], xmm8\n movdqu [rax + 144 + 9*16], xmm9\n"
+        "  movdqu [rax + 144 + 10*16], xmm10\n movdqu [rax + 144 + 11*16], xmm11\n"
+        "  movdqu [rax + 144 + 12*16], xmm12\n movdqu [rax + 144 + 13*16], xmm13\n"
+        "  movdqu [rax + 144 + 14*16], xmm14\n movdqu [rax + 144 + 15*16], xmm15\n"
+        "  mov rcx, [rip + ir_diff_rax]\n mov [rax + 0], rcx\n"
+        "  mov eax, 0x1f80\n push rax\n ldmxcsr [rsp]\n pop rax\n"
+        "  pop r15\n pop r14\n pop r13\n pop r12\n pop rbp\n pop rbx\n"
+        "  ret\n"
+        ".data\n"
+        "ir_diff_code: .quad 0\n"
+        "ir_diff_rax: .quad 0\n"
+        ".text\n"
+        ".att_syntax prefix\n");
+
+_Static_assert(offsetof(Regs, rflags) == 128 && offsetof(Regs, mxcsr) == 136 && offsetof(Regs, xmm) == 144, "layout");
+
+// ---- Native faults ---------------------------------------------------------------------------
+
+static sigjmp_buf fault_jump;
+static volatile int fault_signal, fault_code;
+static volatile uint64_t fault_rip;
+
+static Regs fault_regs;
+
+// The interpreter's direct path faults on this host, too: back to run_ir, which abandons the block.
+static sigjmp_buf interp_jump;
+static volatile int in_interp;
+static volatile uint64_t interp_fault_addr;
+static unsigned abandoned;
+
+static void on_fault(int sig, siginfo_t *info, void *context) {
+    ucontext_t *uc = context;
+    if (in_interp) {
+        in_interp = 0;
+        fault_signal = sig;
+        fault_code = info->si_code;
+        interp_fault_addr = (uint64_t)(uintptr_t)info->si_addr;
+        siglongjmp(interp_jump, 1);
+    }
+    const greg_t *g = uc->uc_mcontext.gregs;
+    static const int order[16] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
+                                  REG_R8,  REG_R9,  REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
+    fault_signal = sig;
+    fault_code = info->si_code;
+    fault_rip = (uint64_t)g[REG_RIP];
+    for (int i = 0; i < 16; ++i) fault_regs.gpr[i] = (uint64_t)g[order[i]];
+    fault_regs.rflags = (uint64_t)g[REG_EFL];
+    fault_regs.mxcsr = uc->uc_mcontext.fpregs->mxcsr;
+    memcpy(fault_regs.xmm, uc->uc_mcontext.fpregs->_xmm, sizeof fault_regs.xmm);
+    // Back on the host's own stack, with the host's MXCSR and DF.
+    uint32_t mxcsr = 0x1f80;
+    __asm__ volatile("ldmxcsr %0\n cld" ::"m"(mxcsr));
+    siglongjmp(fault_jump, 1);
+}
+
+// ---- Random state ----------------------------------------------------------------------------
+
+static uint64_t rng_state;
+static uint64_t rnd(void) {
+    rng_state ^= rng_state << 13;
+    rng_state ^= rng_state >> 7;
+    rng_state ^= rng_state << 17;
+    return rng_state;
+}
+static unsigned rn(unsigned n) { return (unsigned)(rnd() % n); }
+
+static uint64_t interesting(void) {
+    static const uint64_t values[] = {0, 1, 2, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x80000000,
+                                      0xffffffff, UINT64_C(0x100000000), UINT64_C(0x7fffffffffffffff),
+                                      UINT64_C(0x8000000000000000), UINT64_MAX, 63, 64, 31, 32, 15, 16, 7, 8};
+    switch (rn(4)) {
+    case 0: return values[rn(sizeof values / sizeof values[0])];
+    case 1: return rnd() & 0xff;
+    case 2: return (uint64_t)(int64_t)(int32_t)rnd();
+    default: return rnd();
+    }
+}
+
+static void random_float_lane(unsigned char *p, unsigned size) {
+    static const uint32_t f32s[] = {0, 0x80000000, 0x3f800000, 0xbf800000, 0x7f800000, 0xff800000, 0x7fc00000,
+                                    0x7fa00000, 0xffc00000, 0x00000001, 0x007fffff, 0x00800000, 0x4b000000, 0x4f000000,
+                                    0xcf000000, 0x3f000000, 0x3fc00000, 0x40200000, 0x5f000000, 0xdf000000};
+    static const uint64_t f64s[] = {0, UINT64_C(0x8000000000000000), UINT64_C(0x3ff0000000000000),
+                                    UINT64_C(0xbff0000000000000), UINT64_C(0x7ff0000000000000),
+                                    UINT64_C(0xfff0000000000000), UINT64_C(0x7ff8000000000000),
+                                    UINT64_C(0x7ff4000000000000), UINT64_C(0x0000000000000001),
+                                    UINT64_C(0x000fffffffffffff), UINT64_C(0x0010000000000000),
+                                    UINT64_C(0x41e0000000000000), UINT64_C(0xc1e0000000000000),
+                                    UINT64_C(0x43e0000000000000), UINT64_C(0x3fe0000000000000),
+                                    UINT64_C(0x3ff8000000000000), UINT64_C(0x4004000000000000),
+                                    UINT64_C(0x4330000000000000)};
+    if (size == 4) {
+        uint32_t v = rn(3) ? f32s[rn(sizeof f32s / 4)] : (uint32_t)rnd();
+        if (rn(4) == 0) v = (uint32_t)((rnd() & 0x3ff) << 20) ^ 0x3f800000u ^ (uint32_t)(rnd() & 0xfffff);
+        memcpy(p, &v, 4);
+    } else {
+        uint64_t v = rn(3) ? f64s[rn(sizeof f64s / 8)] : rnd();
+        if (rn(4) == 0) v = ((rnd() & 0x3ff) << 52) ^ UINT64_C(0x3ff0000000000000) ^ (rnd() & UINT64_C(0xfffffffffffff));
+        memcpy(p, &v, 8);
+    }
+}
+
+static void random_xmm(unsigned char *x) {
+    switch (rn(3)) {
+    case 0:
+        for (unsigned i = 0; i < 16; ++i) x[i] = (unsigned char)rnd();
+        break;
+    case 1:
+        for (unsigned i = 0; i < 16; i += 4) random_float_lane(x + i, 4);
+        break;
+    default:
+        for (unsigned i = 0; i < 16; i += 8) random_float_lane(x + i, 8);
+        break;
+    }
+}
+
+// ---- Instructions ----------------------------------------------------------------------------
+
+enum {
+    G_MODRM = 1,   // has ModRM (the decoder knows; this says the generator picks one)
+    G_FLOAT = 2,   // floating point: XMM registers and memory hold floats
+    G_ROUND = 4,   // depends on MXCSR's rounding control (conversions, ROUND)
+    G_NO66 = 8,    // no 66 prefix
+    G_NOREX_W = 16,
+    G_REG = 32,    // register form only
+    G_MEM = 64,    // memory form only
+    G_BRANCH = 128, // its target, if taken, is the second exit
+    G_STACK_FLAGS = 256, // POPF: the stack's top is flags it may load
+};
+
+typedef struct {
+    uint8_t map, opcode;
+    uint8_t pp;      // 0 none, 0x66, 0xf3, 0xf2: the mandatory prefix
+    uint16_t flags;
+    int8_t reg;      // ModRM.reg, or -1 for any
+} Spec;
+
+#define ANY -1
+static const Spec specs[] = {
+    // ALU
+    {0, 0x00, 0, 0, ANY}, {0, 0x01, 0, 0, ANY}, {0, 0x02, 0, 0, ANY}, {0, 0x03, 0, 0, ANY}, {0, 0x04, 0, 0, ANY},
+    {0, 0x05, 0, 0, ANY}, {0, 0x08, 0, 0, ANY}, {0, 0x09, 0, 0, ANY}, {0, 0x0b, 0, 0, ANY}, {0, 0x0d, 0, 0, ANY},
+    {0, 0x10, 0, 0, ANY}, {0, 0x11, 0, 0, ANY}, {0, 0x13, 0, 0, ANY}, {0, 0x15, 0, 0, ANY}, {0, 0x18, 0, 0, ANY},
+    {0, 0x19, 0, 0, ANY}, {0, 0x1b, 0, 0, ANY}, {0, 0x1c, 0, 0, ANY}, {0, 0x20, 0, 0, ANY}, {0, 0x21, 0, 0, ANY},
+    {0, 0x23, 0, 0, ANY}, {0, 0x25, 0, 0, ANY}, {0, 0x28, 0, 0, ANY}, {0, 0x29, 0, 0, ANY}, {0, 0x2b, 0, 0, ANY},
+    {0, 0x2c, 0, 0, ANY}, {0, 0x30, 0, 0, ANY}, {0, 0x31, 0, 0, ANY}, {0, 0x33, 0, 0, ANY}, {0, 0x35, 0, 0, ANY},
+    {0, 0x38, 0, 0, ANY}, {0, 0x39, 0, 0, ANY}, {0, 0x3a, 0, 0, ANY}, {0, 0x3b, 0, 0, ANY}, {0, 0x3d, 0, 0, ANY},
+    {0, 0x80, 0, 0, ANY}, {0, 0x81, 0, 0, ANY}, {0, 0x83, 0, 0, ANY}, {0, 0x84, 0, 0, ANY}, {0, 0x85, 0, 0, ANY},
+    {0, 0x86, 0, 0, ANY}, {0, 0x87, 0, 0, ANY}, {0, 0x88, 0, 0, ANY}, {0, 0x89, 0, 0, ANY}, {0, 0x8a, 0, 0, ANY},
+    {0, 0x8b, 0, 0, ANY}, {0, 0x8d, 0, G_MEM, ANY}, {0, 0x63, 0, 0, ANY}, {0, 0x69, 0, 0, ANY}, {0, 0x6b, 0, 0, ANY},
+    {0, 0xa8, 0, 0, ANY}, {0, 0xa9, 0, 0, ANY}, {0, 0xb0, 0, 0, ANY}, {0, 0xb3, 0, 0, ANY}, {0, 0xb8, 0, 0, ANY},
+    {0, 0xbd, 0, 0, ANY}, {0, 0xc6, 0, 0, 0}, {0, 0xc7, 0, 0, 0},
+    // stack
+    {0, 0x50, 0, G_NO66, ANY}, {0, 0x53, 0, G_NO66, ANY}, {0, 0x58, 0, G_NO66, ANY}, {0, 0x5d, 0, G_NO66, ANY},
+    {0, 0x68, 0, G_NO66, ANY}, {0, 0x6a, 0, G_NO66, ANY}, {0, 0x8f, 0, G_NO66, 0}, {0, 0xff, 0, G_NO66, 6},
+    {0, 0x9c, 0, G_NO66, ANY}, {0, 0x9d, 0, G_NO66 | G_STACK_FLAGS, ANY}, {0, 0xc9, 0, G_NO66, ANY},
+    // misc
+    {0, 0x90, 0, 0, ANY}, {0, 0x91, 0, 0, ANY}, {0, 0x97, 0, 0, ANY}, {0, 0x98, 0, 0, ANY}, {0, 0x99, 0, 0, ANY},
+    {0, 0x9e, 0, 0, ANY}, {0, 0x9f, 0, 0, ANY}, {0, 0xd7, 0, 0, ANY}, {0, 0xf5, 0, 0, ANY}, {0, 0xf8, 0, 0, ANY},
+    {0, 0xf9, 0, 0, ANY}, {0, 0xfc, 0, 0, ANY}, {0, 0xfd, 0, 0, ANY},
+    // shifts and rotates
+    {0, 0xc0, 0, 0, ANY}, {0, 0xc1, 0, 0, ANY}, {0, 0xd0, 0, 0, ANY}, {0, 0xd1, 0, 0, ANY}, {0, 0xd2, 0, 0, ANY},
+    {0, 0xd3, 0, 0, ANY},
+    // group 3, 4, 5
+    {0, 0xf6, 0, 0, ANY}, {0, 0xf7, 0, 0, ANY}, {0, 0xfe, 0, 0, 0}, {0, 0xfe, 0, 0, 1}, {0, 0xff, 0, 0, 0},
+    {0, 0xff, 0, 0, 1},
+    // strings, with and without REP
+    {0, 0xa4, 0, 0, ANY}, {0, 0xa5, 0, 0, ANY}, {0, 0xa6, 0, 0, ANY}, {0, 0xa7, 0, 0, ANY}, {0, 0xaa, 0, 0, ANY},
+    {0, 0xab, 0, 0, ANY}, {0, 0xac, 0, 0, ANY}, {0, 0xad, 0, 0, ANY}, {0, 0xae, 0, 0, ANY}, {0, 0xaf, 0, 0, ANY},
+    {0, 0xa4, 0xf3, 0, ANY}, {0, 0xa5, 0xf3, 0, ANY}, {0, 0xa6, 0xf3, 0, ANY}, {0, 0xa7, 0xf2, 0, ANY},
+    {0, 0xaa, 0xf3, 0, ANY}, {0, 0xab, 0xf3, 0, ANY}, {0, 0xae, 0xf2, 0, ANY}, {0, 0xaf, 0xf3, 0, ANY},
+    // control flow: the target, when taken, is the second exit
+    {0, 0x70, 0, G_BRANCH, ANY}, {0, 0x72, 0, G_BRANCH, ANY}, {0, 0x74, 0, G_BRANCH, ANY}, {0, 0x76, 0, G_BRANCH, ANY},
+    {0, 0x78, 0, G_BRANCH, ANY}, {0, 0x7a, 0, G_BRANCH, ANY}, {0, 0x7c, 0, G_BRANCH, ANY}, {0, 0x7e, 0, G_BRANCH, ANY},
+    {0, 0x7f, 0, G_BRANCH, ANY}, {0, 0x7d, 0, G_BRANCH, ANY}, {0, 0xeb, 0, G_BRANCH, ANY}, {0, 0xe3, 0, G_BRANCH, ANY},
+    {0, 0xe2, 0, G_BRANCH, ANY}, {0, 0xe1, 0, G_BRANCH, ANY}, {1, 0x85, 0, G_BRANCH, ANY}, {1, 0x8c, 0, G_BRANCH, ANY},
+    // traps
+    {0, 0xcc, 0, 0, ANY}, {0, 0xf4, 0, 0, ANY}, {1, 0x0b, 0, 0, ANY},
+    // 0F
+    {1, 0x40, 0, 0, ANY}, {1, 0x42, 0, 0, ANY}, {1, 0x44, 0, 0, ANY}, {1, 0x47, 0, 0, ANY}, {1, 0x4a, 0, 0, ANY},
+    {1, 0x4c, 0, 0, ANY}, {1, 0x4f, 0, 0, ANY}, {1, 0x90, 0, 0, ANY}, {1, 0x93, 0, 0, ANY}, {1, 0x95, 0, 0, ANY},
+    {1, 0x96, 0, 0, ANY}, {1, 0x9a, 0, 0, ANY}, {1, 0x9c, 0, 0, ANY}, {1, 0x9f, 0, 0, ANY},
+    {1, 0xa3, 0, G_REG, ANY}, {1, 0xab, 0, G_REG, ANY}, {1, 0xb3, 0, G_REG, ANY}, {1, 0xbb, 0, G_REG, ANY},
+    {1, 0xba, 0, 0, 4}, {1, 0xba, 0, 0, 5}, {1, 0xba, 0, 0, 6}, {1, 0xba, 0, 0, 7},
+    {1, 0xa4, 0, G_NO66, ANY}, {1, 0xa5, 0, G_NO66, ANY}, {1, 0xac, 0, G_NO66, ANY}, {1, 0xad, 0, G_NO66, ANY},
+    {1, 0xaf, 0, 0, ANY}, {1, 0xb0, 0, 0, ANY}, {1, 0xb1, 0, 0, ANY}, {1, 0xb6, 0, 0, ANY}, {1, 0xb7, 0, 0, ANY},
+    {1, 0xbe, 0, 0, ANY}, {1, 0xbf, 0, 0, ANY}, {1, 0xb8, 0xf3, 0, ANY}, {1, 0xbc, 0, 0, ANY}, {1, 0xbd, 0, 0, ANY},
+    {1, 0xc0, 0, 0, ANY}, {1, 0xc1, 0, 0, ANY}, {1, 0xc7, 0, G_MEM | G_NO66, 1}, {1, 0xc8, 0, G_NO66, ANY},
+    {1, 0xcb, 0, G_NO66, ANY}, {1, 0x1f, 0, 0, 0}, {1, 0xae, 0, G_MEM | G_NO66 | G_NOREX_W, 3},
+    // SSE: moves
+    {1, 0x10, 0, G_FLOAT, ANY}, {1, 0x10, 0x66, G_FLOAT, ANY}, {1, 0x10, 0xf3, G_FLOAT, ANY}, {1, 0x10, 0xf2, G_FLOAT, ANY},
+    {1, 0x11, 0, G_FLOAT, ANY}, {1, 0x11, 0xf3, G_FLOAT, ANY}, {1, 0x11, 0xf2, G_FLOAT, ANY}, {1, 0x12, 0, 0, ANY},
+    {1, 0x12, 0xf3, 0, ANY}, {1, 0x12, 0xf2, 0, ANY}, {1, 0x13, 0, G_MEM, ANY}, {1, 0x14, 0, 0, ANY},
+    {1, 0x15, 0x66, 0, ANY}, {1, 0x16, 0, 0, ANY}, {1, 0x16, 0xf3, 0, ANY}, {1, 0x17, 0x66, G_MEM, ANY},
+    {1, 0x28, 0, 0, ANY}, {1, 0x29, 0x66, 0, ANY}, {1, 0x2b, 0, G_MEM, ANY}, {1, 0x6e, 0x66, 0, ANY},
+    {1, 0x6f, 0x66, 0, ANY}, {1, 0x6f, 0xf3, 0, ANY}, {1, 0x7e, 0x66, 0, ANY}, {1, 0x7e, 0xf3, 0, ANY},
+    {1, 0x7f, 0x66, 0, ANY}, {1, 0x7f, 0xf3, 0, ANY}, {1, 0xd6, 0x66, 0, ANY}, {1, 0xe7, 0x66, G_MEM, ANY},
+    {1, 0xc3, 0, G_MEM, ANY}, {1, 0x50, 0, G_REG | G_FLOAT, ANY}, {1, 0x50, 0x66, G_REG | G_FLOAT, ANY},
+    {1, 0xd7, 0x66, G_REG, ANY}, {1, 0xf0, 0xf2, G_MEM, ANY},
+    // SSE: floating point
+    {1, 0x51, 0, G_FLOAT, ANY}, {1, 0x51, 0x66, G_FLOAT, ANY}, {1, 0x51, 0xf3, G_FLOAT, ANY}, {1, 0x51, 0xf2, G_FLOAT, ANY},
+    {1, 0x54, 0, G_FLOAT, ANY}, {1, 0x55, 0x66, G_FLOAT, ANY}, {1, 0x56, 0, G_FLOAT, ANY}, {1, 0x57, 0x66, G_FLOAT, ANY},
+    {1, 0x58, 0, G_FLOAT, ANY}, {1, 0x58, 0x66, G_FLOAT, ANY}, {1, 0x58, 0xf3, G_FLOAT, ANY}, {1, 0x58, 0xf2, G_FLOAT, ANY},
+    {1, 0x59, 0, G_FLOAT, ANY}, {1, 0x59, 0x66, G_FLOAT, ANY}, {1, 0x59, 0xf3, G_FLOAT, ANY}, {1, 0x59, 0xf2, G_FLOAT, ANY},
+    {1, 0x5c, 0, G_FLOAT, ANY}, {1, 0x5c, 0x66, G_FLOAT, ANY}, {1, 0x5c, 0xf3, G_FLOAT, ANY}, {1, 0x5c, 0xf2, G_FLOAT, ANY},
+    {1, 0x5d, 0, G_FLOAT, ANY}, {1, 0x5d, 0x66, G_FLOAT, ANY}, {1, 0x5d, 0xf3, G_FLOAT, ANY}, {1, 0x5d, 0xf2, G_FLOAT, ANY},
+    {1, 0x5e, 0, G_FLOAT, ANY}, {1, 0x5e, 0x66, G_FLOAT, ANY}, {1, 0x5e, 0xf3, G_FLOAT, ANY}, {1, 0x5e, 0xf2, G_FLOAT, ANY},
+    {1, 0x5f, 0, G_FLOAT, ANY}, {1, 0x5f, 0x66, G_FLOAT, ANY}, {1, 0x5f, 0xf3, G_FLOAT, ANY}, {1, 0x5f, 0xf2, G_FLOAT, ANY},
+    {1, 0xc2, 0, G_FLOAT, ANY}, {1, 0xc2, 0x66, G_FLOAT, ANY}, {1, 0xc2, 0xf3, G_FLOAT, ANY}, {1, 0xc2, 0xf2, G_FLOAT, ANY},
+    {1, 0x2e, 0, G_FLOAT, ANY}, {1, 0x2e, 0x66, G_FLOAT, ANY}, {1, 0x2f, 0, G_FLOAT, ANY}, {1, 0x2f, 0x66, G_FLOAT, ANY},
+    {1, 0x7c, 0x66, G_FLOAT, ANY}, {1, 0x7c, 0xf2, G_FLOAT, ANY}, {1, 0x7d, 0x66, G_FLOAT, ANY}, {1, 0xd0, 0xf2, G_FLOAT, ANY},
+    {1, 0xd0, 0x66, G_FLOAT, ANY}, {1, 0xc6, 0, G_FLOAT, ANY}, {1, 0xc6, 0x66, G_FLOAT, ANY},
+    // SSE: conversions
+    {1, 0x2a, 0xf3, G_ROUND, ANY}, {1, 0x2a, 0xf2, G_ROUND, ANY}, {1, 0x2c, 0xf3, G_FLOAT, ANY}, {1, 0x2c, 0xf2, G_FLOAT, ANY},
+    {1, 0x2d, 0xf3, G_FLOAT | G_ROUND, ANY}, {1, 0x2d, 0xf2, G_FLOAT | G_ROUND, ANY}, {1, 0x5a, 0, G_FLOAT, ANY},
+    {1, 0x5a, 0x66, G_FLOAT | G_ROUND, ANY}, {1, 0x5a, 0xf3, G_FLOAT, ANY}, {1, 0x5a, 0xf2, G_FLOAT | G_ROUND, ANY},
+    {1, 0x5b, 0, G_ROUND, ANY}, {1, 0x5b, 0x66, G_FLOAT | G_ROUND, ANY}, {1, 0x5b, 0xf3, G_FLOAT, ANY},
+    {1, 0xe6, 0x66, G_FLOAT, ANY}, {1, 0xe6, 0xf3, 0, ANY}, {1, 0xe6, 0xf2, G_FLOAT | G_ROUND, ANY},
+    {3, 0x08, 0x66, G_FLOAT | G_ROUND, ANY}, {3, 0x09, 0x66, G_FLOAT | G_ROUND, ANY}, {3, 0x0a, 0x66, G_FLOAT | G_ROUND, ANY},
+    {3, 0x0b, 0x66, G_FLOAT | G_ROUND, ANY}, {3, 0x40, 0x66, G_FLOAT, ANY}, {3, 0x41, 0x66, G_FLOAT, ANY},
+    // SSE: integers
+    {1, 0x60, 0x66, 0, ANY}, {1, 0x61, 0x66, 0, ANY}, {1, 0x62, 0x66, 0, ANY}, {1, 0x63, 0x66, 0, ANY},
+    {1, 0x64, 0x66, 0, ANY}, {1, 0x65, 0x66, 0, ANY}, {1, 0x66, 0x66, 0, ANY}, {1, 0x67, 0x66, 0, ANY},
+    {1, 0x68, 0x66, 0, ANY}, {1, 0x69, 0x66, 0, ANY}, {1, 0x6a, 0x66, 0, ANY}, {1, 0x6b, 0x66, 0, ANY},
+    {1, 0x6c, 0x66, 0, ANY}, {1, 0x6d, 0x66, 0, ANY}, {1, 0x70, 0x66, 0, ANY}, {1, 0x70, 0xf2, 0, ANY},
+    {1, 0x70, 0xf3, 0, ANY}, {1, 0x71, 0x66, G_REG, 2}, {1, 0x71, 0x66, G_REG, 4}, {1, 0x71, 0x66, G_REG, 6},
+    {1, 0x72, 0x66, G_REG, 2}, {1, 0x72, 0x66, G_REG, 4}, {1, 0x72, 0x66, G_REG, 6}, {1, 0x73, 0x66, G_REG, 2},
+    {1, 0x73, 0x66, G_REG, 3}, {1, 0x73, 0x66, G_REG, 6}, {1, 0x73, 0x66, G_REG, 7}, {1, 0x74, 0x66, 0, ANY},
+    {1, 0x75, 0x66, 0, ANY}, {1, 0x76, 0x66, 0, ANY}, {1, 0xc4, 0x66, 0, ANY}, {1, 0xc5, 0x66, G_REG, ANY},
+    {1, 0xd1, 0x66, 0, ANY}, {1, 0xd2, 0x66, 0, ANY}, {1, 0xd3, 0x66, 0, ANY}, {1, 0xd4, 0x66, 0, ANY},
+    {1, 0xd5, 0x66, 0, ANY}, {1, 0xd8, 0x66, 0, ANY}, {1, 0xd9, 0x66, 0, ANY}, {1, 0xda, 0x66, 0, ANY},
+    {1, 0xdb, 0x66, 0, ANY}, {1, 0xdc, 0x66, 0, ANY}, {1, 0xdd, 0x66, 0, ANY}, {1, 0xde, 0x66, 0, ANY},
+    {1, 0xdf, 0x66, 0, ANY}, {1, 0xe0, 0x66, 0, ANY}, {1, 0xe1, 0x66, 0, ANY}, {1, 0xe2, 0x66, 0, ANY},
+    {1, 0xe3, 0x66, 0, ANY}, {1, 0xe4, 0x66, 0, ANY}, {1, 0xe5, 0x66, 0, ANY}, {1, 0xe8, 0x66, 0, ANY},
+    {1, 0xe9, 0x66, 0, ANY}, {1, 0xea, 0x66, 0, ANY}, {1, 0xeb, 0x66, 0, ANY}, {1, 0xec, 0x66, 0, ANY},
+    {1, 0xed, 0x66, 0, ANY}, {1, 0xee, 0x66, 0, ANY}, {1, 0xef, 0x66, 0, ANY}, {1, 0xf1, 0x66, 0, ANY},
+    {1, 0xf2, 0x66, 0, ANY}, {1, 0xf3, 0x66, 0, ANY}, {1, 0xf4, 0x66, 0, ANY}, {1, 0xf5, 0x66, 0, ANY},
+    {1, 0xf6, 0x66, 0, ANY}, {1, 0xf8, 0x66, 0, ANY}, {1, 0xf9, 0x66, 0, ANY}, {1, 0xfa, 0x66, 0, ANY},
+    {1, 0xfb, 0x66, 0, ANY}, {1, 0xfc, 0x66, 0, ANY}, {1, 0xfd, 0x66, 0, ANY}, {1, 0xfe, 0x66, 0, ANY},
+    {2, 0x00, 0x66, 0, ANY}, {2, 0x01, 0x66, 0, ANY}, {2, 0x02, 0x66, 0, ANY}, {2, 0x03, 0x66, 0, ANY},
+    {2, 0x04, 0x66, 0, ANY}, {2, 0x05, 0x66, 0, ANY}, {2, 0x06, 0x66, 0, ANY}, {2, 0x07, 0x66, 0, ANY},
+    {2, 0x08, 0x66, 0, ANY}, {2, 0x09, 0x66, 0, ANY}, {2, 0x0a, 0x66, 0, ANY}, {2, 0x0b, 0x66, 0, ANY},
+    {2, 0x10, 0x66, 0, ANY}, {2, 0x14, 0x66, G_FLOAT, ANY}, {2, 0x15, 0x66, G_FLOAT, ANY}, {2, 0x17, 0x66, 0, ANY},
+    {2, 0x1c, 0x66, 0, ANY}, {2, 0x1d, 0x66, 0, ANY}, {2, 0x1e, 0x66, 0, ANY}, {2, 0x20, 0x66, 0, ANY},
+    {2, 0x21, 0x66, 0, ANY}, {2, 0x22, 0x66, 0, ANY}, {2, 0x23, 0x66, 0, ANY}, {2, 0x24, 0x66, 0, ANY},
+    {2, 0x25, 0x66, 0, ANY}, {2, 0x28, 0x66, 0, ANY}, {2, 0x29, 0x66, 0, ANY}, {2, 0x2a, 0x66, G_MEM, ANY},
+    {2, 0x2b, 0x66, 0, ANY}, {2, 0x30, 0x66, 0, ANY}, {2, 0x31, 0x66, 0, ANY}, {2, 0x32, 0x66, 0, ANY},
+    {2, 0x33, 0x66, 0, ANY}, {2, 0x34, 0x66, 0, ANY}, {2, 0x35, 0x66, 0, ANY}, {2, 0x37, 0x66, 0, ANY},
+    {2, 0x38, 0x66, 0, ANY}, {2, 0x39, 0x66, 0, ANY}, {2, 0x3a, 0x66, 0, ANY}, {2, 0x3b, 0x66, 0, ANY},
+    {2, 0x3c, 0x66, 0, ANY}, {2, 0x3d, 0x66, 0, ANY}, {2, 0x3e, 0x66, 0, ANY}, {2, 0x3f, 0x66, 0, ANY},
+    {2, 0x40, 0x66, 0, ANY}, {2, 0x41, 0x66, 0, ANY}, {2, 0xf0, 0xf2, 0, ANY}, {2, 0xf1, 0xf2, 0, ANY},
+    {3, 0x0c, 0x66, G_FLOAT, ANY}, {3, 0x0d, 0x66, G_FLOAT, ANY}, {3, 0x0e, 0x66, 0, ANY}, {3, 0x0f, 0x66, 0, ANY},
+    {3, 0x14, 0x66, 0, ANY}, {3, 0x15, 0x66, 0, ANY}, {3, 0x16, 0x66, 0, ANY}, {3, 0x17, 0x66, G_FLOAT, ANY},
+    {3, 0x20, 0x66, 0, ANY}, {3, 0x21, 0x66, G_FLOAT, ANY}, {3, 0x22, 0x66, 0, ANY}, {3, 0x42, 0x66, 0, ANY},
+};
+enum { SPEC_COUNT = sizeof specs / sizeof specs[0] };
+
+typedef struct {
+    unsigned char bytes[16];
+    size_t len;
+    X86Decoded d;
+    const Spec *spec;
+} Insn;
+
+// Builds an instruction of `spec`: prefixes, opcode, ModRM (a register, or memory through a base
+// and maybe an index, never RIP-relative), displacement and immediate, all random.
+static int make(const Spec *spec, Insn *out) {
+    unsigned char *p = out->bytes;
+    size_t n = 0;
+    if (!(spec->flags & G_NO66) && spec->pp != 0x66 && spec->map == 0 && rn(5) == 0) p[n++] = 0x66;
+    if (spec->pp) p[n++] = spec->pp;
+    if (rn(3) == 0 && spec->map == 0 && spec->opcode >= 0xa4 && spec->opcode <= 0xaf && !spec->pp) p[n++] = rn(2) ? 0xf3 : 0xf2;
+    if (rn(2)) {
+        unsigned rex = 0x40 | rn(16);
+        if ((spec->flags & G_NOREX_W) || ((spec->flags & G_NO66) && spec->opcode == 0x9c)) rex &= ~8u;
+        p[n++] = (unsigned char)rex;
+    }
+    if (spec->map >= 1) p[n++] = 0x0f;
+    if (spec->map == 2) p[n++] = 0x38;
+    if (spec->map == 3) p[n++] = 0x3a;
+    p[n++] = spec->opcode;
+    // The rest: enough random bytes for any ModRM, SIB, displacement and immediate; the decoder
+    // says how many belong to the instruction.
+    size_t body = n;
+    for (size_t i = body; i < 16; ++i) p[i] = (unsigned char)rnd();
+    X86Decoded d;
+    if (x86_decode(p, 15, &d) != 0) return -1;
+    if (d.has_modrm) {
+        unsigned char modrm = p[d.modrm_pos];
+        unsigned mod = modrm >> 6;
+        if (spec->flags & G_REG) mod = 3;
+        else if (spec->flags & G_MEM) mod = rn(3);
+        else if (mod != 3 && rn(2)) mod = 3;
+        if (spec->reg >= 0) modrm = (unsigned char)((modrm & ~0x38u) | (unsigned)spec->reg << 3);
+        modrm = (unsigned char)((modrm & 0x3fu) | mod << 6);
+        if (mod == 0 && (modrm & 7) == 5) modrm = (unsigned char)((modrm & ~7u) | 4); // SIB, not RIP-relative
+        p[d.modrm_pos] = modrm;
+        if (mod != 3 && (modrm & 7) == 4 && x86_decode(p, 15, &d) == 0 && d.has_sib) {
+            unsigned char sib = p[d.sib ? d.modrm_pos + 1 : d.modrm_pos + 1];
+            if ((sib & 7) == 5 && mod == 0) sib = (unsigned char)((sib & ~7u) | 3); // a base, not disp32
+            p[d.modrm_pos + 1] = sib;
+        }
+    }
+    if (x86_decode(p, 15, &d) != 0) return -1;
+    if (spec->flags & G_BRANCH) {
+        // rel8 or rel32 to the second exit, 16 bytes after the first
+        uint64_t rel = 16;
+        for (unsigned i = 0; i < d.imm_size; ++i) p[d.imm_pos + i] = (unsigned char)(rel >> (8 * i));
+    }
+    out->len = d.len;
+    out->d = d;
+    out->spec = spec;
+    return 0;
+}
+
+// Registers that the instruction's memory operand uses get values that put it in DATA, mostly well
+// inside, sometimes at the end (where the guard page faults); RSP, RSI and RDI point into DATA; RCX
+// is small for the string instructions and loops.
+static void aim(const Insn *in, Regs *r) {
+    const X86Decoded *d = &in->d;
+    r->gpr[4] = DATA + 0x800 + (rn(0x400) & ~7u);
+    r->gpr[6] = DATA + 0x400 + rn(0x800);
+    r->gpr[7] = DATA + 0x1000 + rn(0x800);
+    if (rn(2)) r->gpr[1] = rn(6);
+    if (in->spec->flags & G_STACK_FLAGS) {
+        uint64_t f = rnd() & 0xcd5;
+        memcpy((void *)(uintptr_t)r->gpr[4], &f, 8);
+    }
+    if (!d->has_modrm || (d->modrm >> 6) == 3) return;
+    unsigned mod = d->modrm >> 6;
+    int64_t disp = 0;
+    if (d->disp_size == 1) disp = (int8_t)in->bytes[d->disp_pos];
+    if (d->disp_size == 4) disp = (int32_t)(in->bytes[d->disp_pos] | in->bytes[d->disp_pos + 1] << 8 |
+                                            in->bytes[d->disp_pos + 2] << 16 | (uint32_t)in->bytes[d->disp_pos + 3] << 24);
+    int base = -1, index = -1, scale = 0;
+    if (d->has_sib) {
+        unsigned b = (d->sib & 7u) | ((d->ext & 1u) << 3), x = ((d->sib >> 3) & 7u) | ((d->ext & 2u) << 2);
+        if (!((d->sib & 7u) == 5 && mod == 0)) base = (int)b;
+        if (x != 4) index = (int)x;
+        scale = d->sib >> 6;
+    } else {
+        base = (int)((d->modrm & 7u) | ((d->ext & 1u) << 3));
+    }
+    uint64_t want = DATA + 0x200 + rn(DATA_BYTES - 0x400);
+    if (rn(16) == 0) want = GUARD - 1 - rn(16);
+    if (index >= 0) r->gpr[index] = rn(32);
+    uint64_t rest = (uint64_t)disp + (index >= 0 ? r->gpr[index] << scale : 0);
+    if (base >= 0) {
+        if (base == index) {
+            // base + index * scale = x * (1 + 2^scale)
+            r->gpr[base] = (want - (uint64_t)disp) / (1 + (UINT64_C(1) << scale));
+        } else {
+            r->gpr[base] = want - rest;
+        }
+    }
+    if (d->has_67) { // 32-bit addresses wrap at 4 GiB: keep the parts small enough
+        for (int i = 0; i < 16; ++i)
+            if (i == base || i == index) r->gpr[i] &= 0xffffffffu;
+    }
+}
+
+// Whether an instruction can come before another in a block of the test: it leaves no flag
+// undefined (the next could read it), and it neither ends the block nor runs as one of its own.
+static int plain(const Insn *in) {
+    const X86Decoded *d = &in->d;
+    if (in->spec->flags & (G_BRANCH | G_STACK_FLAGS)) return 0;
+    if (d->map == 0 && ((d->opcode >= 0xa4 && d->opcode <= 0xaf) || d->opcode == 0xcc || d->opcode == 0xf4)) return 0;
+    if (d->map == 1 && (d->opcode == 0x0b || d->opcode == 0xae)) return 0; // UD2; STMXCSR stores the exception flags
+    return x86_lift_undefined_flags(in->bytes, d) == 0;
+}
+
+// ---- Running --------------------------------------------------------------------------------
+
+static unsigned char *code, *data;
+// What runs: one instruction, or a few in one block (the last is `in` where one is passed).
+static unsigned char program[64];
+static size_t program_len;
+static unsigned program_count;
+static unsigned char data_start[DATA_BYTES];
+
+static void write_exit(unsigned char *at, void (*target)(void)) {
+    // jmp [rip + 0]; .quad target
+    at[0] = 0xff, at[1] = 0x25, at[2] = at[3] = at[4] = at[5] = 0;
+    uint64_t t = (uint64_t)(uintptr_t)target;
+    memcpy(at + 6, &t, 8);
+}
+
+typedef struct {
+    Regs regs;
+    int signal, code; // 0: no signal
+    uint64_t rip;
+    unsigned char memory[DATA_BYTES];
+} Outcome;
+
+static void run_native(const Regs *start, Outcome *out) {
+    mprotect(code, 4096, PROT_READ | PROT_WRITE); // and no writes while the instructions run, which may hit it
+    memset(code, 0xcc, 4096);
+    memcpy(code, program, program_len);
+    write_exit(code + program_len, ir_diff_exit0);
+    write_exit(code + program_len + 16, ir_diff_exit1);
+    __builtin___clear_cache((char *)code, (char *)code + 4096);
+    mprotect(code, 4096, PROT_READ | PROT_EXEC);
+    memcpy(data, data_start, DATA_BYTES);
+    native_in = *start;
+    fault_signal = 0;
+    if (sigsetjmp(fault_jump, 1) == 0) {
+        ir_diff_enter(&native_in, code);
+        out->regs = native_in;
+        out->signal = 0;
+        out->rip = CODE + program_len + (ir_diff_which ? 16 : 0);
+    } else {
+        out->regs = fault_regs;
+        out->signal = fault_signal;
+        out->code = fault_code;
+        out->rip = fault_rip;
+    }
+    memcpy(out->memory, data, DATA_BYTES);
+}
+
+static size_t fetch(void *ctx, uint64_t pc, unsigned char *buf, size_t max) {
+    (void)ctx;
+    if (pc < CODE || pc >= CODE + 4096) return 0;
+    size_t n = CODE + 4096 - pc < max ? (size_t)(CODE + 4096 - pc) : max;
+    memcpy(buf, code + (pc - CODE), n);
+    return n;
+}
+
+// The callbacks see what the native run sees: DATA, the guard page after it, and the code's page
+// (readable, not writable: run_native).
+static int mem_access(uint64_t addr, size_t size, int write) {
+    if (addr + size < addr) return IR_FAULT_MAPERR;
+    if (addr >= DATA && addr + size <= DATA + DATA_BYTES) return 0;
+    if (addr + size > GUARD && addr < GUARD + 4096) return IR_FAULT_ACCERR;
+    if (addr >= CODE && addr + size <= CODE + 4096) return write ? IR_FAULT_ACCERR : 0;
+    return IR_FAULT_MAPERR;
+}
+static int mem_read(void *ctx, uint64_t addr, void *out, size_t size) {
+    (void)ctx;
+    int f = mem_access(addr, size, 0);
+    if (!f) memcpy(out, (void *)(uintptr_t)addr, size);
+    return f;
+}
+static int mem_write(void *ctx, uint64_t addr, const void *in, size_t size) {
+    (void)ctx;
+    int f = mem_access(addr, size, 1);
+    if (!f) memcpy((void *)(uintptr_t)addr, in, size);
+    return f;
+}
+
+static GuestIsaPolicy policy;
+static GuestCpuModel model;
+static X86CpuEnv env;
+
+static int lift(IrBlock *b, uint64_t pc) {
+    X86LiftSource src = {NULL, fetch};
+    X86LiftOptions options = {&policy, program_count, 0};
+    char why[200];
+    if (x86_lift_block(b, pc, &src, &options) || ir_check(b, why, sizeof why)) {
+        fprintf(stderr, "lift failed: %s\n", b->oom ? "out of memory" : why);
+        ir_print(b, stderr);
+        ++check_failures;
+        return -1;
+    }
+    return 0;
+}
+
+static void run_ir(const Regs *start, Outcome *out, IrBlock *b, IrInterp *interp, int direct_path) {
+    memcpy(data, data_start, DATA_BYTES);
+    static X86CpuState s; // not a register variable: siglongjmp comes back here
+    x86_cpu_state_init(&s, &env);
+    memcpy(s.gpr, start->gpr, sizeof s.gpr);
+    x86_cpu_state_set_rflags(&s, start->rflags);
+    s.rip = CODE;
+    memcpy(s.fx + X86_FX_MXCSR, &start->mxcsr, 4);
+    memcpy(s.fx + X86_FX_XMM, start->xmm, sizeof start->xmm);
+    if (lift(b, CODE)) return;
+    // Through the callbacks, or directly: guest addresses are this process's own (delta 0) below
+    // the guard page's end, and the host's faults there end the block (ir_interp_abandon).
+    IrMemory mem = {NULL, 0, direct_path ? GUARD + 4096 : 0, mem_read, mem_write};
+    // A REP string instruction is a block that runs one iteration and goes back to itself.
+    volatile int kind = -1;
+    volatile unsigned rounds = 0;
+    if (sigsetjmp(interp_jump, 1) == 0) {
+        do {
+            // A block ends before a REP string instruction, which is a block of its own that
+            // runs one iteration and goes back to itself.
+            if (s.rip != b->pc && lift(b, s.rip)) break;
+            in_interp = 1;
+            kind = x86_cpu_run_block(&s, interp, b, &mem);
+            in_interp = 0;
+        } while (kind == X86_EXIT_MISS && s.rip >= CODE && s.rip < CODE + program_len && ++rounds < 100000);
+    } else {
+        IrExit exit;
+        int fault = fault_signal == SIGSEGV && fault_code == SEGV_ACCERR ? IR_FAULT_ACCERR : IR_FAULT_MAPERR;
+        if (fault_signal != SIGSEGV && fault_signal != SIGBUS) {
+            fprintf(stderr, "the interpreter got signal %d\n", fault_signal);
+            ++check_failures;
+        }
+        ++abandoned;
+        ir_interp_abandon(interp, b, &s, fault, interp_fault_addr, &exit);
+        kind = x86_cpu_exit(&s, &exit);
+    }
+    memcpy(out->regs.gpr, s.gpr, sizeof s.gpr);
+    out->regs.rflags = x86_cpu_state_rflags(&s);
+    memcpy(&out->regs.mxcsr, s.fx + X86_FX_MXCSR, 4);
+    memcpy(out->regs.xmm, s.fx + X86_FX_XMM, sizeof out->regs.xmm);
+    out->rip = s.rip;
+    out->signal = kind == X86_EXIT_TRAP ? (int)s.exit_info[0] : 0;
+    out->code = kind == X86_EXIT_TRAP ? (int)s.exit_info[1] : 0;
+    memcpy(out->memory, data, DATA_BYTES);
+}
+
+static void print_program(void) {
+    for (size_t i = 0; i < program_len; ++i) fprintf(stderr, "%02x ", program[i]);
+}
+
+static int compare(const Insn *in, const Regs *start, const Outcome *n, const Outcome *v, int verbose) {
+    int bad = 0;
+    char what[400];
+    what[0] = 0;
+    size_t at = 0;
+#define DIFF(...) (bad = 1, at += (size_t)snprintf(what + at, at < sizeof what ? sizeof what - at : 0, __VA_ARGS__))
+    if (n->signal != v->signal || (n->signal && n->code != v->code)) DIFF(" signal %d/%d vs %d/%d", n->signal, n->code, v->signal, v->code);
+    if (n->signal == v->signal) {
+        uint32_t undefined = n->signal ? 0 : x86_lift_undefined_flags(in->bytes, &in->d);
+        // A fault in the middle of REPE or REPNE CMPS or SCAS: this CPU reports the flags of
+        // before the instruction, the interpreter those of the last comparison (the instruction
+        // resumes with a comparison either way; refactor/37-ir.md).
+        if (n->signal && in->d.map == 0 && (in->d.opcode & 0xf6) == 0xa6 &&
+            (memchr(in->bytes, 0xf2, in->d.prefix_end) || memchr(in->bytes, 0xf3, in->d.prefix_end)))
+            undefined = X86_FLAGS_ARITH;
+        uint64_t m = (X86_FLAGS_ARITH | X86_FLAG_DF) & ~(uint64_t)undefined;
+        if (n->rip != v->rip) DIFF(" rip %#lx vs %#lx", (unsigned long)n->rip, (unsigned long)v->rip);
+        for (int i = 0; i < 16; ++i)
+            if (n->regs.gpr[i] != v->regs.gpr[i])
+                DIFF(" r%d %#lx vs %#lx", i, (unsigned long)n->regs.gpr[i], (unsigned long)v->regs.gpr[i]);
+        if ((n->regs.rflags & m) != (v->regs.rflags & m))
+            DIFF(" flags %#lx vs %#lx (from %#lx)", (unsigned long)(n->regs.rflags & m), (unsigned long)(v->regs.rflags & m),
+                 (unsigned long)(start->rflags & m));
+        if ((n->regs.mxcsr & ~0x3fu) != (v->regs.mxcsr & ~0x3fu)) DIFF(" mxcsr %#x vs %#x", n->regs.mxcsr, v->regs.mxcsr);
+        for (int i = 0; i < 16; ++i)
+            if (memcmp(n->regs.xmm[i], v->regs.xmm[i], 16)) {
+                uint64_t a[2], c[2];
+                memcpy(a, n->regs.xmm[i], 16);
+                memcpy(c, v->regs.xmm[i], 16);
+                DIFF(" xmm%d %016lx%016lx vs %016lx%016lx", i, (unsigned long)a[1], (unsigned long)a[0], (unsigned long)c[1],
+                     (unsigned long)c[0]);
+            }
+    }
+    if (memcmp(n->memory, v->memory, DATA_BYTES)) {
+        size_t k = 0;
+        while (n->memory[k] == v->memory[k]) ++k;
+        DIFF(" memory at %#lx: %02x vs %02x", (unsigned long)(DATA + k), n->memory[k], v->memory[k]);
+    }
+#undef DIFF
+    if (bad || verbose) {
+        print_program();
+        fprintf(stderr, "%s%s\n", bad ? "MISMATCH" : "ok", what);
+    }
+    return bad;
+}
+
+int main(void) {
+    const char *seed = getenv("IR_DIFF_SEED"), *count_text = getenv("IR_DIFF_COUNT");
+    int verbose = getenv("IR_DIFF_VERBOSE") ? atoi(getenv("IR_DIFF_VERBOSE")) : 0; // 2: each before it runs
+    rng_state = seed ? strtoull(seed, NULL, 0) : UINT64_C(0x9e3779b97f4a7c15);
+    if (!rng_state) rng_state = 1;
+    unsigned count = count_text ? (unsigned)strtoul(count_text, NULL, 0) : 200000;
+
+    code = mmap((void *)CODE, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    data = mmap((void *)DATA, DATA_BYTES + 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (code != (void *)CODE || data != (void *)DATA) {
+        fprintf(stderr, "cannot map the test's memory\n");
+        return 1;
+    }
+    mprotect(data + DATA_BYTES, 4096, PROT_NONE);
+
+    static char alt[65536];
+    stack_t ss = {.ss_sp = alt, .ss_size = sizeof alt};
+    sigaltstack(&ss, NULL);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_fault;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGILL, &sa, NULL);
+    sigaction(SIGFPE, &sa, NULL);
+    sigaction(SIGTRAP, &sa, NULL);
+
+    // The guest's CPU is x86-64-v2, which the interpreter implements: what the policy forbids is
+    // what this host may run but the guest's CPU lacks.
+    GuestCpuModel host;
+    if (guest_cpu_model_init(&model, GUEST_X86_64, GUEST_CPU_X86_64_V2, NULL, NULL)) {
+        fprintf(stderr, "no x86-64-v2 model\n");
+        return 1;
+    }
+    host = model;
+    guest_isa_policy_init(&policy, &model, &host, &x86_isa_translator);
+    env.cpu = &model;
+
+    // IR_DIFF_ONLY=MAP:OPCODE[,...] (hex): only those instructions.
+    unsigned only[SPEC_COUNT], only_count = 0;
+    for (const char *o = getenv("IR_DIFF_ONLY"); o && *o;) {
+        char *end;
+        unsigned map = (unsigned)strtoul(o, &end, 16);
+        unsigned opcode = *end == ':' ? (unsigned)strtoul(end + 1, &end, 16) : 0;
+        for (unsigned k = 0; k < SPEC_COUNT; ++k)
+            if (specs[k].map == map && specs[k].opcode == opcode) only[only_count++] = k;
+        o = *end == ',' ? end + 1 : end + strlen(end);
+    }
+
+    IrBlock b;
+    ir_block_init(&b, &x86_ir_guest);
+    IrInterp interp;
+    ir_interp_init(&interp);
+    static Outcome native, ir;
+    unsigned run = 0, mismatches = 0, faults = 0;
+    unsigned per_spec_runs[SPEC_COUNT] = {0}, per_spec_bad[SPEC_COUNT] = {0};
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned k = rn(SPEC_COUNT);
+        if (only_count) k = only[rn(only_count)];
+        const Spec *spec = &specs[k];
+        Insn in;
+        if (make(spec, &in)) continue;
+        // Sometimes a block of a few instructions: what the front end keeps between them (the
+        // values of the state it knows, the writes it has not put, the dead ones it drops) has to
+        // be right too. Only instructions that leave no flag undefined come before the last, and
+        // none that ends a block.
+        Insn seq[4];
+        unsigned n = 1;
+        seq[0] = in;
+        if (rn(4) == 0 && plain(&in))
+            for (unsigned want = 2 + rn(3); n < want;) {
+                Insn next;
+                if (make(&specs[rn(SPEC_COUNT)], &next) || !plain(&next)) continue;
+                seq[n++] = next;
+            }
+        if (n > 1 && rn(2)) { // the last may be anything
+            Insn last;
+            if (!make(&specs[rn(SPEC_COUNT)], &last) && !(last.spec->flags & (G_BRANCH | G_STACK_FLAGS)) &&
+                !(last.d.map == 1 && last.d.opcode == 0xae))
+                seq[n++] = last;
+        }
+        program_len = 0;
+        for (unsigned j = 0; j < n; ++j) {
+            memcpy(program + program_len, seq[j].bytes, seq[j].len);
+            program_len += seq[j].len;
+        }
+        program_count = n;
+        in = seq[n - 1];
+        Regs start;
+        memset(&start, 0, sizeof start);
+        for (int r = 0; r < 16; ++r) start.gpr[r] = interesting();
+        start.rflags = 0x202 | (rnd() & (X86_FLAGS_ARITH | (rn(8) == 0 ? X86_FLAG_DF : 0)));
+        start.mxcsr = 0x1f80 | (rn(4) == 0 ? 0x40 : 0) | (rn(4) == 0 ? 0x8000 : 0);
+        if ((spec->flags & G_ROUND) && n == 1) start.mxcsr |= (uint32_t)rn(4) << 13;
+        for (int r = 0; r < 16; ++r) random_xmm(start.xmm[r]);
+        for (unsigned j = 0; j < DATA_BYTES; j += 8) {
+            if (spec->flags & G_FLOAT) random_float_lane(data_start + j, rn(2) ? 4 : 8);
+            else {
+                uint64_t v = interesting();
+                memcpy(data_start + j, &v, 8);
+            }
+        }
+        memcpy(data, data_start, DATA_BYTES);
+        for (unsigned j = n; j-- > 0;) aim(&seq[j], &start); // the first one's aim wins
+        memcpy(data_start, data, DATA_BYTES); // POPF's flags, written by aim
+        if (verbose > 1) {
+            print_program();
+            fprintf(stderr, "...\n");
+        }
+        run_native(&start, &native);
+        run_ir(&start, &ir, &b, &interp, (int)(i & 1));
+        ++run;
+        ++per_spec_runs[k];
+        if (native.signal) ++faults;
+        if (compare(&in, &start, &native, &ir, verbose)) {
+            if (getenv("IR_DIFF_PRINT")) {
+                fprintf(stderr, "  rflags %#lx mxcsr %#x; native rip %#lx, interpreter's %#lx\n", (unsigned long)start.rflags,
+                        start.mxcsr, (unsigned long)native.rip, (unsigned long)ir.rip);
+                for (int r = 0; r < 16; ++r)
+                    fprintf(stderr, "  r%d %#lx -> %#lx, %#lx\n", r, (unsigned long)start.gpr[r], (unsigned long)native.regs.gpr[r],
+                            (unsigned long)ir.regs.gpr[r]);
+                for (int r = 0; r < 16; ++r) {
+                    uint64_t x[2];
+                    memcpy(x, start.xmm[r], 16);
+                    fprintf(stderr, "  xmm%d %016lx%016lx\n", r, (unsigned long)x[1], (unsigned long)x[0]);
+                }
+                ir_print(&b, stderr);
+            }
+            ++mismatches;
+            ++per_spec_bad[k];
+        }
+    }
+    for (unsigned k = 0; k < SPEC_COUNT; ++k)
+        if (per_spec_bad[k])
+            fprintf(stderr, "map %u opcode %02x pp %02x reg %d: %u of %u differ\n", specs[k].map, specs[k].opcode, specs[k].pp,
+                    specs[k].reg, per_spec_bad[k], per_spec_runs[k]);
+    printf("%u instructions (%u kinds) against this CPU, %u faulted natively (%u of the interpreter's on the host), %u differ\n",
+           run, SPEC_COUNT, faults, abandoned, mismatches);
+    if (mismatches) ++check_failures;
+    ir_interp_destroy(&interp);
+    ir_block_destroy(&b);
+    return check_result();
+}

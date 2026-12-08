@@ -1,0 +1,82 @@
+#ifndef ELF_RUNTIME_ARCH_IR_IR_INTERP_H
+#define ELF_RUNTIME_ARCH_IR_IR_INTERP_H
+
+// The IR interpreter: runs one block (ir.h) against a guest state and guest memory, operation by
+// operation, with each operation's semantics from ir_ops.h. It is the first tier of the
+// WebAssembly host (refactor/34-wasm.md, M2) and the reference every other tier is compared with
+// (refactor/37-ir.md). It knows no guest architecture and no host: memory is a table of callbacks
+// (IrMemory), and the guest's architecture makes signals of how a block left (IrExit).
+
+#include "ir.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+// Why a guest memory access failed (IrMemory's callbacks).
+typedef enum {
+    IR_FAULT_NONE = 0,
+    IR_FAULT_MAPERR, // nothing is mapped there
+    IR_FAULT_ACCERR, // it is mapped without the access
+    IR_FAULT_GENERAL, // the address itself is wrong (not canonical, or misaligned for IR_MEM_ALIGNED)
+    IR_FAULT_BUS,     // the page is mapped, but what is behind it is gone (a file mapped past its end)
+} IrFault;
+
+// Guest memory. An access of `size` bytes at guest address `addr` either happens whole or fails
+// without having changed anything (a store that crosses into a page it may not write changes
+// neither page). The direct path: an access that lies wholly below `limit` is at host address
+// addr + delta, by the interpreter itself, and atomic where the IR says so (ATOMIC_RMW, CMPXCHG);
+// where such an access can fault on the host, the host catches the fault and abandons the block
+// (ir_interp_abandon), and the interpreter records before each access which operation it is
+// (IrInterp.at). Everything else goes through the callbacks, which return 0 or an
+// IrFault.
+typedef struct IrMemory {
+    void *ctx;
+    uintptr_t delta;
+    uint64_t limit; // 0: no direct path
+    int (*read)(void *ctx, uint64_t addr, void *out, size_t size);
+    int (*write)(void *ctx, uint64_t addr, const void *in, size_t size);
+} IrMemory;
+
+typedef enum {
+    IR_EXIT_JUMP,    // the guest goes on at pc (a jump, a branch, an indirect jump, EXIT_IF to an address)
+    IR_EXIT_SYSCALL, // a system call; the guest goes on at pc afterwards
+    IR_EXIT_TRAP,    // trap `trap` with `info`
+    IR_EXIT_FAULT,   // a memory access of instruction `insn` failed: `fault` at address `info`
+} IrExitKind;
+
+// How a block left. The state is precise: up to instruction `insn` exclusive for a trap of an
+// EXIT_IF and for a fault, everything for the others; its program counter (IrGuest.pc_offset) is
+// `pc`.
+typedef struct IrExit {
+    uint8_t kind;  // IrExitKind
+    uint8_t trap;  // IR_EXIT_TRAP: IrTrapKind
+    uint8_t hint;  // IR_EXIT_JUMP from an indirect jump: IrJumpHint
+    uint8_t fault; // IR_EXIT_FAULT: IrFault
+    uint8_t write; // IR_EXIT_FAULT: the access was a write
+    uint8_t stack; // IR_EXIT_FAULT: the access was IR_MEM_STACK
+    uint32_t insn;
+    uint64_t pc;
+    uint64_t info;
+} IrExit;
+
+// The interpreter's own memory: the values of a block while it runs. One per thread.
+typedef struct IrInterp {
+    void *values;
+    uint32_t capacity;
+    volatile uint32_t at; // the operation of the block that accesses memory now (IrMemory, direct path)
+} IrInterp;
+
+void ir_interp_init(IrInterp *in);
+void ir_interp_destroy(IrInterp *in);
+
+// Runs block `b` against `state` (of the layout b->guest) and `mem`. 0, or -1 when the
+// interpreter's memory for the block cannot be had (nothing ran).
+int ir_interp_run(IrInterp *in, const IrBlock *b, void *state, const IrMemory *mem, IrExit *exit);
+
+// The host caught a fault of a direct access of the block that `in` ran (operation in->at), which
+// it left without returning: fills `exit` as that access's IR_EXIT_FAULT (`fault` at guest address
+// `addr`; a write unless the operation is a LOAD) and sets the state's program counter to its instruction's. The
+// state is precise there (ir.h), as the interpreter writes the state in the IR's order.
+void ir_interp_abandon(const IrInterp *in, const IrBlock *b, void *state, int fault, uint64_t addr, IrExit *exit);
+
+#endif
