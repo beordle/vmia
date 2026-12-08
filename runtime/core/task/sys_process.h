@@ -7,6 +7,7 @@
 // Windows process id, a host tid) and gets them back only to reach host processes and threads.
 
 #include "core/fd/fd_table.h"
+#include "core/instance/control.h"
 #include "core/instance/process_table.h"
 #include "core/task/program.h"
 #include "core/task/sys_exec.h"
@@ -22,6 +23,31 @@ KernelProcessTable *kernel_process_table(const KernelProcess *process);
 // negative errno.
 int kernel_process_start(KernelTask *task, int64_t host, int64_t host_thread, const KernelExec *program);
 
+// A process that comes into the instance from outside it (vmia exec, core/instance/control.h),
+// before its worker exists: its pid, with no parent in the instance and in a session of its own, as
+// the first process has, which is how Linux shows a process that nsenter brings into a pid
+// namespace. Its worker takes the pid as a fork child does (kernel_process_forked); a host that
+// cannot start one lets go of it (kernel_ptable_discard). The pid, or a negative errno (-EAGAIN:
+// the table is full).
+int32_t kernel_process_reserve_outside(KernelProcessTable *table);
+
+// vmia exec's request (`request`, `size`: ControlExec's bytes), in the instance that takes it,
+// before the host starts the process's worker: the request is checked (kernel_control_exec_decode,
+// and its --user) and the process's pid reserved (kernel_process_reserve_outside). The pid, or a
+// negative errno with why in `message`, for the client.
+int32_t kernel_process_admit_outside(KernelProcessTable *table, const void *request, size_t size, char *message,
+                                     size_t capacity);
+
+// In the worker of that process, once it is guest process task->process->pid (kernel_process_forked)
+// with its mounts and standard streams, before its program: the request's credentials (--user's,
+// else the instance's first process's, kernel_cred_initial), its working directory (-w, else the
+// root), and its program, found in the request's PATH as execvp finds one (kernel_exec_search) into *program for
+// kernel_program_prepare. 0, or a negative errno with what failed in `message` ("-w DIR", or
+// "cannot run PROGRAM"): the worker reports it with the errno on its standard error, which is the
+// client's, and ends with status 125, as a first process whose program cannot run does.
+int kernel_process_enter_outside(KernelTask *task, KernelFiles *files, const ControlExec *exec, KernelExec *program,
+                                 char *message, size_t capacity);
+
 // The process runs `program` now: its name, executable and arguments go to the table, where
 // other processes' /proc/PID reads them (kernel_ptable_set_program); its own /proc/self shows
 // them from its own memory (kernel_program_show). kernel_process_start and kernel_process_exec
@@ -32,6 +58,25 @@ void kernel_process_show(KernelProcess *process, const KernelExec *program);
 // In a new process that fork made of its parent, which handed it `pid` (the clone's
 // KernelCloneArgs.pid): `task`, the thread that forked, is its only thread now.
 void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t host_thread);
+
+// A fork child that runs in the host process that forks, in an address space of its own
+// (refactor/22-single-process.md, section 15; the caller copies the memory, mm_fork_copy): `child`,
+// zeroed but for its memory, its locks and its futex words (KernelProcess.futex_words: the
+// parent's when the host gives none), becomes a copy of the process of `task` as Linux's fork makes
+// one, as kernel_vfork_start makes a vfork child's: the dispositions (cleared with
+// KERNEL_CLONE_CLEAR_SIGHAND), what the host ignores, the signal frames; a copy of the descriptor
+// table of `host` (the calls of `task`: its open file descriptions are shared, as fork shares them)
+// in `table`, without the pidfd the clone made (KERNEL_PIDFD_CLONING), and of its file state (working
+// directory, umask, mounts) in `files`. `child_task`, zeroed, becomes its first thread: the calling
+// thread's mask, credentials, seccomp filters, name and alternate stack; nothing pending, no timers.
+// The pid is the caller's to set (kernel_clone_task's). 0, or a negative Linux errno with nothing to
+// release.
+int kernel_process_fork_state(KernelTask *task, const GuestHost *host, KernelProcess *child, KernelTask *child_task,
+                              GuestFdTable *table, KernelFiles *files, uint64_t flags);
+// What a fork child kernel_process_fork_state made holds, when it never ran or once it ended: its
+// file state, descriptor table and dispositions. The descriptors close first: what the child holds
+// of a pipe, its other end sees closed.
+void kernel_process_fork_release(KernelProcess *child, GuestFdTable *table, KernelFiles *files);
 
 // clone, fork and vfork with the table (sys_task.h). `create` is the host's GUEST_CLONE_THREAD
 // or GUEST_FORK, with the KernelCloneArgs in args[0..4] and the new task's id in args[5]: it

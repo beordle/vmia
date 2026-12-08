@@ -13,7 +13,7 @@
 # build: shadow (the tests named shadow-*) and shared (the others). A test's name says
 # its part, so a new test needs nothing more, as long as it reads only files its own part wrote; a
 # check written out by hand asks `selected NAME` first. LINUX_TEST_PARTS=all runs every test in one
-# process.
+# process. LINUX_TEST_RUN_OPTIONS adds options to every guest's `vmia run` (below, where $run is set).
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -25,7 +25,8 @@ if [ "$#" -gt 0 ]; then
     mkdir -p "$out"
 else
     out=$(mktemp -d)
-    trap 'rm -rf "$out"' EXIT
+    # Gone when every test passed; kept, with every log, when one failed.
+    trap 'status=$?; if [ "$status" = 0 ]; then rm -rf "$out"; else printf "logs and outputs of the tests kept in %s\n" "$out"; fi' EXIT
 fi
 out=$(CDPATH= cd -- "$out" && pwd)
 
@@ -61,6 +62,10 @@ sh "$runtime/tools/build_linux.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/compat_fuzz.c" -o "$out/compat_fuzz"
 # Single steps with the guest's TF, in 64-bit and in 32-bit code: fixed-address, below 4 GiB.
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/step.c" -o "$out/step"
+# Faults inside the code a guest window rewrites an instruction into: fixed-address, and a static
+# PIE, which the worker places where its RIP-relative operands are beyond a disp32 in a window.
+"$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/window_fault.c" -o "$out/window_fault"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/window_fault.c" -o "$out/window_fault_pie"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
 "${CC:-cc}" -O1 "$here/copy.c" -o "$out/copy"
 "${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
@@ -73,6 +78,17 @@ sh "$runtime/tools/build_linux.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
 # Process creation under load: fork, exec, vfork and posix_spawn, many times over.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/spawn.c" -o "$out/spawn"
+# Processes that fork, exec, wait, signal and kill each other, natively, with host forks and with
+# the processes of a guest window in one host process (refactor/22-single-process.md, section 15).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/inprocess.c" -o "$out/inprocess"
+# What Linux keeps per process that such a host process has once: CPU time, signalfd readers, memory.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/process_state.c" -o "$out/process_state"
+# What a fork child sees of private file mappings, and what a process sees of one that ended before it.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/fork_file.c" -o "$out/fork_file"
+# Translations shared by the processes of one host process: two builds of one program, fixed at the
+# same address, that differ in a value.
+"$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie -DSHARE_FORK_VALUE=1 "$here/share_fork.c" -o "$out/share_fork"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie -DSHARE_FORK_VALUE=2 "$here/share_fork.c" -o "$out/share_fork2"
 # Fork while the other threads are blocked in system calls, one of each kind; check K's leak checks
 # see what a call held that the child no longer has an owner for (core/task/call_memory.h).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/fork_blocked.c" -o "$out/fork_blocked"
@@ -112,6 +128,7 @@ sh "$runtime/tools/build_linux.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie -pthread "$fixtures/poll_normal_readiness.c" -o "$out/poll_normal_readiness"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/select_fdset_words.c" -o "$out/select_fdset_words"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/select_timeval.c" -o "$out/select_timeval"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/madvise_discard.c" -o "$out/madvise_discard"
 # Code that changes as it runs, as a JIT compiler's.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
 # The instance broker and the worker's system call filter (host/linux/syscall_filter.h) in real host
@@ -141,8 +158,14 @@ export VMIA_HOME=$out/home
 # as its statistics expect. LINUX_TEST_NO_SHARE=1 runs every guest with --debug shadow-no-share.
 sharing=1
 [ "${LINUX_TEST_NO_SHARE:-}" = 1 ] && sharing=0
+# LINUX_TEST_RUN_OPTIONS: words put before every test's own options of `vmia run`, such as
+# "--debug window=chunked" to run the whole suite with every guest process of an instance in one host
+# process (runtime/refactor/22-single-process.md, section 15); a test's own setting of the same key
+# comes later and holds. Tests that need a host fork or a single process can fail with it; the
+# section lists what does.
+run_options=${LINUX_TEST_RUN_OPTIONS:-}
 # The words that run a guest and restore one; paths contain no spaces.
-run="$vmia run --debug no-translation-cache"
+run="$vmia run $run_options --debug no-translation-cache"
 restore="$vmia restore --debug no-translation-cache"
 [ "$sharing" = 1 ] || run="$run --debug shadow-no-share" restore="$restore --debug shadow-no-share"
 # A root's MODE for a cache policy's name.
@@ -238,6 +261,9 @@ expect shadow-poll-revents-copyout 0 $run --root / "$out/poll_revents_copyout"
 expect shadow-poll-normal-readiness 0 $run --root / "$out/poll_normal_readiness"
 expect shadow-select-fdset-words 0 $run --root / "$out/select_fdset_words"
 expect shadow-select-timeval 0 $run --root / "$out/select_timeval"
+# madvise and mincore as Linux's (core/mm/mm.h, MmHost.advise), natively too: the oracle.
+expect native-madvise-discard 0 "$out/madvise_discard"
+expect shadow-madvise-discard 0 $run --root / "$out/madvise_discard"
 for program in smoke smoke_pie smoke_dynamic; do
     test_name=shadow-$program
     # The broker checks import a sibling's descriptor through the worker's test-only ioctls.
@@ -252,6 +278,138 @@ for program in smoke smoke_pie smoke_dynamic; do
 done
 expect "shadow-spawn" 0 $run --root / "$out/spawn"
 expect_line "shadow-spawn" stdout PASSED
+
+# Process creation, waits, pipes and signals between processes (inprocess.c), and with guest windows
+# (--debug window=chunked and =linear), where fork and a vfork child's execve make the child in the
+# same host process: the same, and spawn.c's loops, and a shell's pipelines and subshells.
+expect inprocess-host 0 "$out/inprocess" "$out/inprocess"
+expect_line inprocess-host stdout PASSED
+expect shadow-inprocess 0 timeout 300 $run --root / "$out/inprocess" "$out/inprocess"
+expect_line shadow-inprocess stdout PASSED
+expect shadow-inprocess-window 0 timeout 300 $run --debug window=chunked --root / "$out/inprocess" "$out/inprocess"
+expect_line shadow-inprocess-window stdout PASSED
+expect shadow-inprocess-window-linear 0 timeout 300 $run --debug window=linear --root / "$out/inprocess" "$out/inprocess"
+expect_line shadow-inprocess-window-linear stdout PASSED
+# The same with the base in r15, Windows' variant (--debug window-variant=reg, arch/x86_64/window.h).
+expect shadow-inprocess-window-reg 0 timeout 300 $run --debug window=linear --debug window-variant=reg --root / \
+    "$out/inprocess" "$out/inprocess"
+expect_line shadow-inprocess-window-reg stdout PASSED
+expect shadow-inprocess-window-spawn 0 timeout 300 $run --debug window=chunked --root / "$out/spawn"
+expect_line shadow-inprocess-window-spawn stdout PASSED
+# What Linux keeps per process that a host process running several has once (process_state.c; 22-single-
+# process.md, 15.6.1): each process's CPU time (getrusage, times, the CPU clocks, what a parent's wait
+# sees), the signals a signalfd reads (the reader's, inherited or passed with SCM_RIGHTS), the
+# PROT_NONE pages a fork copies, and whose memory /proc/PID/mem reads; natively, in the worker without
+# windows and in both kinds of window. And pidfds of threads and ptrace (a SIGKILL that ends a stopped
+# tracee, /proc/PID/mem read by another process) in both kinds of window.
+expect process-state-host 0 "$out/process_state" "$out/process_state"
+expect_line process-state-host stdout PASSED
+expect shadow-process-state 0 timeout 300 $run --root / "$out/process_state" "$out/process_state"
+expect_line shadow-process-state stdout PASSED
+for window in chunked linear; do
+    expect shadow-process-state-window-$window 0 timeout 300 $run --debug window=$window --root / \
+        "$out/process_state" "$out/process_state"
+    expect_line shadow-process-state-window-$window stdout PASSED
+    expect shadow-pidfd-window-$window 0 timeout 60 $run --debug window=$window --root / "$out/pidfd"
+    expect shadow-ptrace-window-$window 0 timeout 60 $run --debug window=$window --root / "$out/ptrace"
+done
+# A fork child's private file mappings (written, dropped, protected, moved pages, a file written after
+# the fork) and the memory of processes that get the window of one that ended (fork_file.c): natively,
+# and in the worker without windows, in both kinds of window in-process, and with host forks.
+mkdir -p "$out/fork-file-native" "$out/fork-file-shadow"
+expect fork-file-host 0 "$out/fork_file" "$out/fork-file-native" "$out/fork_file"
+expect_line fork-file-host stdout PASSED
+expect shadow-fork-file 0 timeout 300 $run --root / "$out/fork_file" "$out/fork-file-shadow" "$out/fork_file"
+expect_line shadow-fork-file stdout PASSED
+for window in 1 linear host; do
+    settings="--debug window=$window"
+    [ "$window" = 1 ] && settings="--debug window=chunked"
+    [ "$window" = host ] && settings="--debug window=chunked --debug window-fork=host"
+    expect shadow-fork-file-window-$window 0 timeout 300 $run $settings --root / "$out/fork_file" \
+        "$out/fork-file-shadow" "$out/fork_file"
+    expect_line shadow-fork-file-window-$window stdout PASSED
+done
+if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
+    expect shadow-inprocess-window-sh 0 timeout 300 $run --debug window=chunked --root "$VMIA_TEST_ROOTFS" /bin/sh -c \
+        'i=0; while [ $i -lt 50 ]; do i=$((i+1)); x=$(echo $i); done; echo $x;
+         echo abc | tr a-z A-Z | cat; (exit 3); echo sub=$?;
+         sleep 5 & kill $!; wait $!; echo killed=$?;
+         for j in 1 2 3 4; do (echo c$j) & done; wait; echo done'
+    expect_line shadow-inprocess-window-sh stdout 50
+    expect_line shadow-inprocess-window-sh stdout ABC
+    expect_line shadow-inprocess-window-sh stdout sub=3
+    expect_line shadow-inprocess-window-sh stdout killed=143
+    expect_line shadow-inprocess-window-sh stdout done
+fi
+# With guest windows every engine of the host process shares the instance's translations, through a
+# view of the shared banks of its own, and a fork child starts from what its parent shares
+# (refactor/22-single-process.md, section 15.8; share_fork.c): whatever a process does to its code
+# (patches its image, rewrites code it wrote, maps other files over it, runs another program at the
+# same address), neither it nor its children run another process's code. Natively, in the worker,
+# and in both kinds of window, in-process and with host forks.
+for mode in patch jit files programs; do
+    argument=
+    [ "$mode" = programs ] && argument="$out/share_fork2"
+    expect share-fork-$mode-host 0 "$out/share_fork" $mode $argument
+    expect shadow-share-fork-$mode 0 timeout 300 $run --root / "$out/share_fork" $mode $argument
+    expect_line shadow-share-fork-$mode stdout PASSED
+    for window in 1 linear host; do
+        settings="--debug window=$window"
+        [ "$window" = 1 ] && settings="--debug window=chunked"
+        [ "$window" = host ] && settings="--debug window=chunked --debug window-fork=host"
+        expect shadow-share-fork-$mode-window-$window 0 timeout 300 $run $settings --root / "$out/share_fork" $mode $argument
+        expect_line shadow-share-fork-$mode-window-$window stdout PASSED
+    done
+done
+if [ -x /bin/bash ]; then
+    expect shadow-inprocess-window-bash 0 timeout 300 $run --debug window=chunked --root / /bin/bash -c \
+        'for i in $(seq 1 30); do echo $i; done | sort -n | tail -1; x=$(ls / | wc -l); [ "$x" -gt 0 ] && echo listed'
+    expect_line shadow-inprocess-window-bash stdout 30
+    expect_line shadow-inprocess-window-bash stdout listed
+fi
+# With every guest process in one host process, the broker is a thread of it (refactor/13-broker.md,
+# section 13): an instance is exactly one host process. host_processes runs a command and samples
+# the host processes in the tree of the pid it launched, through /proc's parent links, while it runs.
+host_processes() { # command...: prints the most seen at once, then the command's status
+    "$@" >/dev/null 2>&1 </dev/null &
+    launched=$! most=0
+    while kill -0 "$launched" 2>/dev/null; do
+        seen=$(for stat in /proc/[0-9]*/stat; do
+                   line=$(cat "$stat" 2>/dev/null) || continue
+                   pid=${stat#/proc/} && pid=${pid%/stat}
+                   fields=${line##*) }
+                   echo "$pid ${fields#* }"
+               done | awk -v root="$launched" '{ parent[$1] = $2 }
+                   END { count = 0
+                         for (pid in parent) for (at = pid; at != "" && at > 1; at = parent[at]) if (at == root) { ++count; break }
+                         print count }')
+        [ "$seen" -gt "$most" ] && most=$seen
+        sleep 0.05
+    done
+    ended=0 # not $status, which is expect's
+    wait "$launched" || ended=$?
+    echo "host processes $most"
+    echo "status $ended"
+}
+if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
+    # (env runs vmia in its own place: the launched pid is the instance's.)
+    expect shadow-inprocess-window-one-host-process 0 host_processes \
+        $run --debug window=chunked --root "$VMIA_TEST_ROOTFS" /bin/sh -c \
+        'sleep 1 & sleep 1 & echo a | tr a b | cat; seq 1 500 | sort -n | tail -1; wait; sleep 1 | cat; exit 3'
+    expect_line shadow-inprocess-window-one-host-process stdout 'host processes 1'
+    expect_line shadow-inprocess-window-one-host-process stdout 'status 3'
+    # The instance's status is pid 1's, a signal's too.
+    expect shadow-inprocess-window-killed 143 timeout 120 $run --debug window=chunked --root "$VMIA_TEST_ROOTFS" \
+        /bin/sh -c 'echo a | cat; sleep 5 & kill -TERM $$'
+    # The caller's shell sees its job stop on ^Z, as the one host process stops with pid 1, and fg
+    # continues every guest process the ^Z stopped.
+    if command -v python3 >/dev/null 2>&1 && [ -x /bin/bash ]; then
+        expect shadow-inprocess-window-job 0 python3 "$here/pty_expect.py" 60 'expect:[$#] ' \
+            "send:$run --debug window=chunked --root $VMIA_TEST_ROOTFS /bin/sh -c 'echo re\"\"ady; sleep 2 | cat; echo af\"\"ter; exit 7'\\n" \
+            expect:ready 'send:\x1a' expect:Stopped 'expect:[$#] ' 'send:fg\n' expect:after 'expect:[$#] ' \
+            'send:echo st=$?\n' expect:st=7 'send:exit\n' -- /bin/bash --norc --noprofile -i
+    fi
+fi
 
 # POSIX shared memory on the instance's /dev/shm: shm_open, O_EXCL, MAP_SHARED shared with fork
 # children, with processes that open it by name and with exec'd programs, and unlink while mapped.
@@ -324,13 +482,13 @@ share_check() { # name description condition
     fi
 }
 # Translations kept for later instances of the same program (runtime/refactor/30-persistent-translations.md;
-# runtime/engine/shadow/x86_64_cache.h): the first run keeps them, the second takes them and
+# runtime/engine/shadow/share_cache.h): the first run keeps them, the second takes them and
 # translates next to nothing, and a library that changed in between, renamed over or rewritten in
 # place, runs as it is now. A file cut short is not taken. With LINUX_TEST_NO_SHARE=1 nothing is kept.
 # They are in the state directory, here one of these tests' own.
 cache_home=$out/cache-home
 cache_dir=$cache_home/cache/translations
-cached="$vmia run"
+cached="$vmia run $run_options"
 [ "$sharing" = 1 ] || cached="$cached --debug shadow-no-share"
 cache_run() { # name library
     expect "$1" 0 env VMIA_HOME="$cache_home" $cached --debug shadow-trace --debug shadow-stats --root / "$out/dlopen" "$2"
@@ -363,15 +521,20 @@ cache_run shadow-cache-cut "$out/libcache.so"
 expect_line shadow-cache-cut stdout 'value 2'
 [ "$sharing" = 0 ] ||
     share_check shadow-cache-cut "a file cut short is not taken" '[ "$(cache_taken shadow-cache-cut)" = -1 ]'
-# Two instances at once keep theirs each: the file is one of them, whole.
+# Instances at once keep theirs each: the file is one of them, whole. Which of the three find a file
+# depends on how they interleave (one that starts after another has kept its own takes that one,
+# design section 4.2), so each writes its own log; none of them may find a file that is not whole,
+# and the fourth, alone in the test's log, takes a whole one.
 rm -rf "$cache_home"
 expect shadow-cache-concurrent 0 env VMIA_HOME="$cache_home" sh -c '
     each=$1; shift
-    for i in 1 2 3; do "$@" >"$each.$i" & done; wait
+    for i in 1 2 3; do "$@" >"$each.$i.out" 2>"$each.$i.err" & done; wait
     "$@"' - "$out/shadow-cache-concurrent.each" $cached --debug shadow-trace --root / "$out/dlopen" "$out/libcache.so"
 expect_line shadow-cache-concurrent stdout 'value 2'
 [ "$sharing" = 0 ] ||
-    share_check shadow-cache-concurrent "the file is whole" '[ "$(cache_taken shadow-cache-concurrent)" -ge 500 ]'
+    share_check shadow-cache-concurrent "the file is whole" \
+        '! cat "$out"/shadow-cache-concurrent.each.*.err | grep -q "^vmia-x86-shadow: -1 kept translations taken" &&
+         [ "$(cache_taken shadow-cache-concurrent)" -ge 500 ]'
 
 # Two processes run the same dynamic program one after the other (forked and exec'd by a third): the
 # second finds the blocks the first one translated in the index, and translates next to none of its own.
@@ -431,6 +594,29 @@ expect shadow-share-linked 0 $run --debug shadow-stats --root / "$out/share" lin
 expect_line shadow-share-linked stdout PASSED
 share_check shadow-share-linked "the second process left sharing" \
     "[ \$(share_stat shadow-share-linked 2 shared_exits) = $sharing ]"
+# The same in a guest window, where fork makes the processes in one host process, each engine with a
+# view of the instance's shared banks of its own (refactor/22-single-process.md, section 15.8). The
+# processes that change code may end in another order there: the checks count over all of them.
+# Statistic FIELD summed over the processes of test NAME.
+share_total() { # name field
+    sed -n 's/^vmia-x86-shadow: stats //p' "$out/$1.err" | tr ' ' '\n' | sed -n "s/^$2=//p" | awk '{n += $1} END {print n + 0}'
+}
+for test in adopt "hazard strict" "patch strict" "reload strict" "fixed strict" "rejoin first" forkspace fault linked; do
+    name=shadow-share-window-${test%% *}
+    expect $name 0 timeout 300 $run --debug window=chunked --debug shadow-stats --root / "$out/share" $test
+    expect_line $name stdout PASSED
+done
+if [ "$sharing" = 1 ]; then
+    share_check shadow-share-window-adopt "the second process adopted the first one's blocks" \
+        '[ $(( $(share_stat shadow-share-window-adopt 2 shared_adopted) - $(share_stat shadow-share-window-adopt 3 shared_adopted) )) -ge 200 ] &&
+         [ $(( $(share_stat shadow-share-window-adopt 2 blocks) - $(share_stat shadow-share-window-adopt 3 blocks) )) -le 50 ]'
+fi
+for change in patch reload fixed linked; do
+    share_check shadow-share-window-$change "one process left sharing, once" \
+        "[ \$(share_total shadow-share-window-$change shared_exits) = $sharing ]"
+done
+share_check shadow-share-window-rejoin "the process left sharing in both programs" \
+    "[ \$(share_total shadow-share-window-rejoin shared_exits) = $((2 * sharing)) ]"
 
 # Code space is reused once full (engine/shadow/x86_64.c, recycle_locked): with six banks of 64 KiB
 # of code (of the process's own: the program's own code goes to the instance's shared banks, unless
@@ -545,7 +731,15 @@ expect_line syscall-filter stdout PASSED
 expect syscall-filter-unsafe 0 "$out/syscall_filter" unsafe
 expect_line syscall-filter-unsafe stdout PASSED
 # The filters of the worker's processes, broker and guest, while the guest waits: "2" for each
-# (SECCOMP_MODE_FILTER).
+# (SECCOMP_MODE_FILTER). With a guest window whose processes are all in one host process (the
+# options of $run name one and no window-fork=host) the broker is a thread of it, and the one
+# host process is the instance's: its filter is the filter of every guest process in it, which
+# guest code never sees (each guest thread's seccomp is core's, core/task/seccomp.h).
+host_processes=2
+case "$run_options" in
+    *window-fork=host*) ;;
+    *window=*) host_processes=1 ;;
+esac
 filters() { # expected-mode option...
     mode=$1
     shift
@@ -554,8 +748,15 @@ filters() { # expected-mode option...
     found=
     tries=0
     while [ "$tries" -lt 100 ]; do
-        guest=$(pgrep -P "$broker") && found="$(sed -n 's/^Seccomp:[[:space:]]*//p' "/proc/$broker/status" \
-            "/proc/$guest/status" | tr '\n' ' ')" && [ "$found" = "$mode $mode " ] && break
+        if [ "$host_processes" = 1 ]; then
+            # The guest has started once the process has a thread besides the first (the guest's).
+            [ "$(ls "/proc/$broker/task" 2>/dev/null | wc -l)" -ge 2 ] &&
+                found="$(sed -n 's/^Seccomp:[[:space:]]*//p' "/proc/$broker/status")" &&
+                [ "$found" = "$mode" ] && found="$mode $mode " && break
+        else
+            guest=$(pgrep -P "$broker") && found="$(sed -n 's/^Seccomp:[[:space:]]*//p' "/proc/$broker/status" \
+                "/proc/$guest/status" | tr '\n' ' ')" && [ "$found" = "$mode $mode " ] && break
+        fi
         tries=$((tries + 1))
         sleep 0.1
     done
@@ -624,6 +825,30 @@ if selected shadow-step && ! cmp -s "$out/shadow-step-native.out" "$out/shadow-s
     diff "$out/shadow-step-native.out" "$out/shadow-step.out" | head -n 10 | sed 's/^/    /'
     failed="$failed shadow-step-output"
 fi
+
+# Faults inside the code a guest window rewrites an instruction into (tests/linux/window_fault.c,
+# arch/window.h): the guest's handler sees what the host kernel shows, in the ordinary mode, in both
+# windows (which need FSGSBASE), and in the linear window's slot and reg variants (Windows', which
+# do not).
+for program in window_fault window_fault_pie; do
+    base=shadow-$(echo "$program" | tr _ -)
+    expect "$base-native" 0 "$out/$program"
+    for mode in plain linear chunked slot reg; do
+        test_name=$base-$mode
+        case $mode in
+        plain) window= ;;
+        slot | reg) window="--debug window=linear --debug window-variant=$mode" ;;
+        *) window="--debug window=$mode" ;;
+        esac
+        if [ "$mode" = linear ] || [ "$mode" = chunked ] && ! grep -qw fsgsbase /proc/cpuinfo; then continue; fi
+        expect "$test_name" 0 $run $window --root / "$out/$program"
+        if selected "$test_name" && ! cmp -s "$out/$base-native.out" "$out/$test_name.out"; then
+            printf '%s: FAILED (output differs from the host kernel'"'"'s)\n' "$test_name"
+            diff "$out/$base-native.out" "$out/$test_name.out" | head -n 10 | sed 's/^/    /'
+            failed="$failed $test_name-output"
+        fi
+    done
+done
 
 # open(O_TMPFILE) in a host directory and in tmpfs, the file in SCM_RIGHTS, and linkat of its
 # magic link (tests/linux/tmpfile.c), as the host kernel does them.
@@ -981,6 +1206,40 @@ if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
     expect_line "shadow-rootfs-network" stdout ' *inet addr:10.0.2.15  Bcast:10.0.2.255  Mask:255.255.255.0'
 fi
 
+# vmia shell, the default environment (runtime/refactor/31-cli.md, section 2.1), in a state
+# directory of its own whose image is the test rootfs: no network. A command without a slash is
+# found in the guest's PATH; the guest starts in home (/root); home and what it changes elsewhere
+# (here under /usr) outlive the instance, and the image stays as it was.
+if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
+    shell_home=$out/shell-home
+    rm -rf "$shell_home"
+    mkdir -p "$shell_home/images/default"
+    ln -s "$VMIA_TEST_ROOTFS" "$shell_home/images/default/rootfs"
+    shell="env VMIA_HOME=$shell_home $(echo "$run" | sed 's/ run / shell /')"
+    expect shell-command 0 $shell -- sh -c \
+        'pwd; echo "$HOME"; echo memo > note; mkdir -p /usr/local/share/vmia-test; echo kept > /usr/local/share/vmia-test/file'
+    expect_line shell-command stdout /root
+    expect shell-persist 0 $shell -- cat /root/note /usr/local/share/vmia-test/file
+    expect_line shell-persist stdout memo
+    expect_line shell-persist stdout kept
+    expect shell-layers 0 sh -c 'test -f "$1/home/note" && test -f "$1/packages/usr/local/share/vmia-test/file" &&
+        ! test -e "$2/usr/local/share/vmia-test"' sh "$shell_home" "$VMIA_TEST_ROOTFS"
+    # Without a command: a login shell (Alpine's /etc/profile sets PS1) reading standard input.
+    expect shell-login 3 sh -c 'printf "%s\n" "echo \"[\$PS1]\"; pwd; exit 3" | "$@"' sh $shell
+    expect_line shell-login stdout '\[\\h:\\w\\$ \]'
+    expect_line shell-login stdout /root
+    expect shell-not-found 125 $shell -- vmia-no-such-program
+    expect shell-root-refused 2 $shell --root / -- true
+    # vmia import: the image from an archive the caller has, once.
+    import_home=$out/shell-import
+    rm -rf "$import_home"
+    expect shell-import-archive 0 tar -C "$VMIA_TEST_ROOTFS" -cf "$out/shell-rootfs.tar" .
+    expect shell-import 0 env VMIA_HOME="$import_home" "$vmia" import "$out/shell-rootfs.tar"
+    expect shell-import-run 0 env VMIA_HOME="$import_home" "$vmia" shell -- cat /etc/alpine-release
+    expect_line shell-import-run stdout '[0-9][0-9.]*'
+    expect shell-import-again 125 env VMIA_HOME="$import_home" "$vmia" import "$out/shell-rootfs.tar"
+fi
+
 # The instance broker (refactor/13-broker.md): a member imports a sibling's descriptor; another
 # instance's member cannot, and dies with its broker; the members still running when the first
 # process ends end with the instance.
@@ -1155,6 +1414,11 @@ expect bad-cpu 125 $run --cpu armv8 --root / "$out/smoke" insn
 # server (tests/net/run.sh).
 if command -v python3 >/dev/null 2>&1; then
     expect net 0 env ZIG="$zig" sh "$here/../net/run.sh" linux "$vmia" "$out/net"
+    # The same with every guest process in one host process, whose broker, a thread of it, makes
+    # the proxied connections (refactor/13-broker.md, section 13), and where an internet socket
+    # that fork, exec or SCM_RIGHTS shares stays one open file description of that host process
+    # (refactor/22-single-process.md, 15.6).
+    expect net-window 0 env ZIG="$zig" NET_RUN_OPTIONS="--debug window=chunked" sh "$here/../net/run.sh" linux "$vmia" "$out/net-window"
 else
     printf 'net: skipped (no python3 for the SOCKS5 server)\n'
 fi
@@ -1204,6 +1468,55 @@ for program in snapshot snapshot_dynamic; do
         failed="$failed $test_name-continued"
     fi
 done
+# A snapshot holds the guest's state only, never how its memory lies on the host: one taken without
+# a guest window, in a linear one or in a chunked one (refactor/22-single-process.md, --debug
+# window) goes on in each of the three, from where it was, but one taken without a window in a
+# linear window, too small for its mappings, which refuses it. window_mode sets $window: the options.
+window_mode() { # normal | linear | chunked
+    case $1 in
+    normal) window= ;;
+    *) window="--debug window=$1" ;;
+    esac
+}
+# RSP's own arithmetic (LEA from RSP into RSP among it) and its reads as a value, natively and in
+# each guest window mode, where RSP is the host's address of the guest's stack (arch/window.h).
+expect stack-pointer-host 0 "$out/smoke" stack-pointer
+for mode in normal linear chunked; do
+    window_mode "$mode"
+    expect "shadow-stack-pointer-$mode" 0 $run $window --root / "$out/smoke" stack-pointer
+    expect_line "shadow-stack-pointer-$mode" stdout 'stack-pointer ok'
+done
+for from in normal linear chunked; do
+    for to in normal linear chunked; do
+        test_name=shadow-snapshot-window-$from-$to
+        window_mode "$from"
+        # shellcheck disable=SC2086 # options without spaces
+        snapshot_run "$test_name" 'count 10' $window --cpu x86-64-v2 --root / "$out/snapshot_dynamic" counter 60
+        window_mode "$to"
+        if [ "$from" = normal ] && [ "$to" = linear ]; then
+            # Without a window the guest's mappings lie above a linear window's 64 GiB: refused, saying where.
+            expect "$test_name" 125 $restore $window --root / "$out/$test_name.snap"
+            expect_line "$test_name" stderr ".*: a mapping of the snapshot lies outside the guest's window: .*"
+            continue
+        fi
+        expect "$test_name" 0 $restore $window --root / "$out/$test_name.snap"
+        expect_line "$test_name" stdout 'count 59'
+        expect_line "$test_name" stdout done
+        if selected "$test_name" && grep -qx 'count 0' "$out/$test_name.out"; then
+            printf '%s: FAILED (the restored process started over)\n' "$test_name"
+            failed="$failed $test_name-continued"
+        fi
+    done
+done
+# A snapshot records guest addresses: one taken without a guest window goes on in a chunked one, whose
+# address space holds them, and a linear window too small for them refuses it, saying where.
+test_name=shadow-snapshot-fits-window
+snapshot_run "$test_name" 'count 10' --cpu x86-64-v2 --root / "$out/snapshot" counter 200
+expect "$test_name" 0 $restore --debug window=chunked --root / "$out/$test_name.snap"
+expect_line "$test_name" stdout 'count 199'
+expect "$test_name-linear" 125 $restore --debug window=linear --root / "$out/$test_name.snap"
+expect_line "$test_name-linear" stderr \
+    ".*: a mapping of the snapshot lies outside the guest's window: 0x[0-9a-f]* ([0-9]* bytes), where this worker's guest addresses are \[0x10000, 0x1000000000)"
 # A pipe with bytes in it, an eventfd, a timerfd, an epoll instance and a thread blocked in read().
 test_name=shadow-snapshot-state
 rm -f "$out/$test_name.go"
@@ -1341,6 +1654,17 @@ done
 expect_line "shadow-unix" stdout PASSED
 expect "shadow-unix-pingpong" 0 $run --root / "$out/unix" pingpong 5000
 expect_line "shadow-unix-pingpong" stdout 'latency [0-9]* ns'
+# The same between guest processes of one host process (a guest window, in-process fork), whose
+# broker is a thread of it (refactor/13-broker.md, section 13): the files in flight in SCM_RIGHTS
+# are its holds. And the instance's loopback network between them.
+expect "shadow-inprocess-window-unix" 0 $run --debug window=chunked --root / "$out/unix" all
+for line in stream seqpacket dgram names fork rights cycle credentials blocking; do
+    expect_line "shadow-inprocess-window-unix" stdout "check $line"
+done
+expect_line "shadow-inprocess-window-unix" stdout PASSED
+expect shadow-inprocess-window-loopback 0 $run --debug window=chunked --root / "$out/loopback" all
+expect_line shadow-inprocess-window-loopback stdout 'udp done'
+expect_line shadow-inprocess-window-loopback stdout 'tcp6 done'
 # Python's socket module over them, from an Alpine root file system with python3 installed
 # (VMIA_TEST_PYROOTFS; skipped without one).
 # The script goes on the command line, so that the parts write nothing into the root file system.
@@ -1404,6 +1728,113 @@ expect_line stop-named stderr 'vmia: --name: an instance named stop-named is run
 expect_line stop-named stdout 'ended 137'
 expect_line stop-named stdout '0'
 expect_line stop-named stderr 'vmia: no running instance is named stop-named'
+# The same against an instance whose every guest process is in one host process: the instance's
+# first process answers at the name itself (refactor/13-broker.md, section 13). vmia ps names the
+# pid that was launched, the one host process; a silent client is in nobody's way; stop ends it as
+# SIGKILL ends pid 1.
+inprocess_named() {
+    $run --debug window=chunked --name inprocess-named --root / "$out/smoke" pause &
+    named=$!
+    tries=0
+    until "$vmia" ps | grep -q '^inprocess-named '; do
+        tries=$((tries + 1))
+        [ "$tries" -le 100 ] || return 1
+        sleep 0.05
+    done
+    "$vmia" ps | awk -v launched=$named '$1 == "inprocess-named" { print ($2 == launched ? "listed launched" : "listed " $2) }'
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import socket, sys, time
+silent = socket.socket(socket.AF_UNIX)
+silent.connect(sys.argv[1])
+time.sleep(30)' "$VMIA_HOME/run/inprocess-named" &
+        silent=$!
+        sleep 0.2
+    fi
+    "$vmia" snapshot inprocess-named "$out/inprocess-named.snap" && echo snapshot
+    "$vmia" stop inprocess-named || return 1
+    ended=0 # not $status, which is expect's
+    wait "$named" || ended=$?
+    echo "ended $ended"
+    [ -z "${silent:-}" ] || kill "$silent"
+    "$vmia" ps | grep -c '^inprocess-named ' || :
+    ls "$VMIA_HOME/run" | grep -c '^inprocess-named$' || :
+}
+expect shadow-inprocess-window-named 0 inprocess_named
+expect_line shadow-inprocess-window-named stdout 'listed launched'
+expect_line shadow-inprocess-window-named stdout snapshot
+expect_line shadow-inprocess-window-named stdout 'ended 137'
+expect_line shadow-inprocess-window-named stdout '0'
+# A snapshot of an instance that holds one guest process in its one host process goes on in a new
+# instance (without a window); one that holds more is refused, and the instance goes on.
+test_name=shadow-inprocess-window-snapshot
+snapshot_run "$test_name" 'count 10' --debug window=chunked --cpu x86-64-v2 --root / "$out/snapshot" counter 60
+test_name=shadow-inprocess-window-snapshot-refused
+snapshot_run "$test_name" 'count 10' --debug window=chunked --cpu x86-64-v2 --root / /bin/sh -c \
+    "sleep 30 & exec $out/snapshot counter 600"
+expect shadow-inprocess-window-snapshot 0 $restore --root / "$out/shadow-inprocess-window-snapshot.snap"
+expect_line shadow-inprocess-window-snapshot stdout 'count 59'
+expect_line shadow-inprocess-window-snapshot stdout done
+expect_line shadow-inprocess-window-snapshot-refused-snapshot stderr \
+    'vmia: no snapshot: the instance has another process (pid [0-9]*): a snapshot holds one process, alone'
+# vmia exec (refactor/31-cli.md, section 5.1): one more process in a running instance, as nsenter
+# or `docker exec` brings one into a container: it has no parent there (ppid 0) and a session of
+# its own, sees the instance's files, takes -w, -e, --user and, with -i, the caller's input, and
+# its status is the command's. A program that is not there is vmia's failure (125), a process
+# killed inside is 128 + the signal, and an instance that ends first ends the command.
+exec_named() {
+    $run --name exec-named --root / "$out/smoke" pause &
+    named=$!
+    tries=0
+    until "$vmia" ps | grep -q '^exec-named '; do
+        tries=$((tries + 1))
+        [ "$tries" -le 100 ] || return 1
+        sleep 0.05
+    done
+    "$vmia" exec exec-named /bin/sh -c 'echo "ppid $PPID"; [ "$(cut -d" " -f6 /proc/$$/stat)" = $$ ] && echo "own session"; exit 7'
+    echo "status $?"
+    echo hello | "$vmia" exec -i exec-named /bin/cat
+    echo hello | "$vmia" exec exec-named /bin/cat
+    echo "no input $?"
+    "$vmia" exec -w /tmp -e EXEC_TEST=bar --user 1000:1000 exec-named /bin/sh -c 'echo "$(pwd) $EXEC_TEST $(id -u):$(id -g)"'
+    "$vmia" exec exec-named true
+    echo "searched $?"
+    "$vmia" exec exec-named "$out/does-not-exist"
+    echo "missing $?"
+    "$vmia" exec exec-named /bin/sh -c 'kill -9 $$'
+    echo "killed $?"
+    execs=
+    for i in 1 2 3 4; do
+        "$vmia" exec exec-named /bin/sh -c "sleep 0.$i; exit $i" &
+        execs="$execs $!"
+    done
+    together=0
+    for job in $execs; do
+        wait "$job" || together=$((together + $?))
+    done
+    echo "together $together"
+    "$vmia" exec nobody-has-this-name /bin/true
+    echo "unknown $?"
+    (sleep 0.5; "$vmia" stop exec-named) &
+    "$vmia" exec exec-named /bin/sleep 30
+    echo "outlived $?"
+    wait "$named" || :
+}
+expect exec-named 0 exec_named
+expect_line exec-named stdout 'ppid 0'
+expect_line exec-named stdout 'own session'
+expect_line exec-named stdout 'status 7'
+expect_line exec-named stdout hello
+expect_line exec-named stdout 'no input 0'
+expect_line exec-named stdout '/tmp bar 1000:1000'
+expect_line exec-named stderr "vmia: cannot run $out/does-not-exist: No such file or directory"
+expect_line exec-named stdout 'searched 0'
+expect_line exec-named stdout 'missing 125'
+expect_line exec-named stdout 'killed 137'
+expect_line exec-named stdout 'together 10'
+expect_line exec-named stderr 'vmia: no running instance is named nobody-has-this-name'
+expect_line exec-named stdout 'unknown 125'
+expect_line exec-named stderr 'vmia: the instance ended before the process did'
+expect_line exec-named stdout 'outlived 125'
 expect worker-usage 2 "$vmia" run
 expect worker-missing-program 125 $run --root / "$out/does-not-exist"
 

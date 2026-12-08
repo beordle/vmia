@@ -110,7 +110,7 @@ int windows_image_exec_overlaps(const KernelProgram *program, const WindowsImage
 void windows_image_exec_clear(WindowsImage *image);
 
 // execve's end, after the engine dropped what it derived from `image`: `candidate` replaces
-// `image`, `next` replaces `program` (/proc/self shows it in `vfs`), the descriptors marked
+// `image`, `next` replaces `program` (/proc/self shows it in `vfs`, unless NULL), the descriptors marked
 // close-on-exec close, and the signal dispositions of `task`'s process reset.
 void windows_image_exec_commit(WindowsImage *image, WindowsImage *candidate, KernelProgram *program,
                                KernelProgram *next, KernelBuiltinMounts *vfs, GuestFdTable *files, KernelTask *task);

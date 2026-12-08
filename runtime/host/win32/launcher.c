@@ -11,6 +11,7 @@
 #include "dir_fs.h"
 #include "fork.h"
 #include "snapshot.h"
+#include "../../core/errno_map.h"
 #include "../../core/instance/launch.h"
 #include "../../core/net/dns.h"
 #include "../../core/net/egress.h"
@@ -283,12 +284,21 @@ static int spawn_worker(PSID sid, wchar_t *folder, wchar_t *program, const Launc
     return 0;
 }
 
-// `vmia stop`: the instance ends as it does when SIGKILL ends its first process.
-static void stop_instance(void) { windows_broker_end(128 + 9); }
+// The instance's first worker, once it runs and the name is answered.
+static HANDLE first_worker;
+
+// `vmia stop`: the instance ends as it does when SIGKILL ends its first process. That one ends
+// first, so that the clients it answers for vmia exec's processes hear that the instance ended,
+// not that their processes were killed; then every other member.
+static void stop_instance(void) {
+    if (TerminateProcess(first_worker, 128 + 9)) WaitForSingleObject(first_worker, 5000);
+    windows_broker_end(128 + 9);
+}
 
 // Starts answering the instance's name, now that `first`, its first worker, runs.
 static int serve_control(const Launch *launch, HANDLE first) {
     if (!launch || !launch->name) return 0;
+    first_worker = first;
     if (!windows_control_serve(launch->name, first, launch->give, stop_instance)) return 0;
     return report("start the control channel", GetLastError());
 }
@@ -696,6 +706,46 @@ int instance_request(const char *state_dir, const char *name, const char *comman
 
 int instance_list(const char *state_dir, void (*each)(void *context, const InstanceListed *listed), void *context) {
     return windows_control_list(state_dir, each, context);
+}
+
+// vmia exec (refactor/31-cli.md, section 5.1): the request and this process's standard handles go
+// to the instance, whose first worker starts the process and answers when it ends
+// (windows_control_exec). The environment is made here, from the caller's in UTF-8, as
+// instance_run makes the first process's.
+int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) {
+    char **caller = caller_environment();
+    RunStrings environment = {0};
+    if (!caller || run_spec_environment(spec, caller, &environment)) {
+        for (char **entry = caller; entry && *entry; ++entry) free(*entry);
+        free(caller);
+        return fail("cannot allocate the process's environment");
+    }
+    const ControlExec exec = {.argv = spec->argv.items, .argc = spec->argv.count, .env = environment.items,
+                              .envc = environment.count, .cwd = spec->cwd, .user = spec->user};
+    unsigned char *request;
+    size_t size;
+    int error = kernel_control_exec_encode(&exec, &request, &size);
+    free(environment.items);
+    for (char **entry = caller; *entry; ++entry) free(*entry);
+    free(caller);
+    if (error) return fail("exec: %s", error == -LINUX_E2BIG ? "the arguments and environment are too long"
+                                                             : "the request cannot be made");
+    // Without -i the process reads nothing: an empty standard input, as `docker exec` gives one.
+    HANDLE input = spec->interactive ? GetStdHandle(STD_INPUT_HANDLE)
+                                     : CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                                   OPEN_EXISTING, 0, NULL);
+    if (!spec->interactive && input == INVALID_HANDLE_VALUE) {
+        free(request);
+        return fail("exec: cannot open NUL (0x%lx)", GetLastError());
+    }
+    HANDLE streams[3] = {input, GetStdHandle(STD_OUTPUT_HANDLE), GetStdHandle(STD_ERROR_HANDLE)};
+    char message[CONTROL_MESSAGE_BYTES + 64];
+    int32_t status = 0;
+    int result = windows_control_exec_request(state_dir, name, request, size, streams, &status, message, sizeof(message));
+    if (!spec->interactive) CloseHandle(input);
+    free(request);
+    if (result == CONTROL_OK) return kernel_control_shell_status(status);
+    return fail("%s", message);
 }
 
 int instance_list_devices(void) { return windows_audio_list_devices(); }

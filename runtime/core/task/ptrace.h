@@ -13,8 +13,9 @@
 // signal the tracer's restart passes on, suppresses or replaces; a tracer that ends lets its
 // tracees go. Registers and memory: PEEK/POKE TEXT, DATA and USER, GET/SET REGS and FPREGS,
 // GET/SET REGSET (NT_PRSTATUS, NT_PRFPREG), GET/SET SIGMASK, which the stopped tracee answers
-// itself, in its own host process (KernelPtraceRequest). Not yet (EIO): system call stops, events,
-// single steps, hardware debug registers.
+// itself, in its own host process, but for its memory, which its process's relay reads and writes
+// (core/task/remote.h). Not yet (EIO): system call stops, events, single steps, hardware debug
+// registers.
 
 #include "core/task/cred.h"
 #include "core/event/park.h"
@@ -41,9 +42,18 @@ typedef enum {
 } KernelPtraceEvent;
 
 KernelPtraceCredentials kernel_ptrace_credentials(const KernelCredentials *creds);
-// ptrace_may_access with PTRACE_MODE_ATTACH_REALCREDS: 0, or -EPERM.
-int kernel_ptrace_may_attach(const KernelCredentials *tracer, const KernelPtraceCredentials *target, int dumpable);
+// Which of the caller's identities ptrace_may_access compares with the target's: its real one
+// (PTRACE_MODE_REALCREDS: ptrace, process_vm_readv, perf) or its file system one (PTRACE_MODE_FSCREDS:
+// what a file of /proc opens, /proc/PID/mem).
+enum { KERNEL_PTRACE_REALCREDS = 0, KERNEL_PTRACE_FSCREDS = 1 };
+// ptrace_may_access with PTRACE_MODE_ATTACH and `creds` (KERNEL_PTRACE_*): 0, or -EPERM.
+int kernel_ptrace_may_attach(const KernelCredentials *tracer, const KernelPtraceCredentials *target, int dumpable,
+                             int creds);
 
+// ptrace_may_access with PTRACE_MODE_ATTACH and `creds` (KERNEL_PTRACE_*) of thread `target`
+// (canonical tid) by `task`: its credentials against the target's, and whether the target's process
+// is dumpable. 0, -EPERM, -ESRCH.
+int kernel_ptrace_may_access(struct KernelTask *task, int32_t target, int creds);
 // ptrace(2) with the guest's arguments.
 int64_t kernel_sys_ptrace(struct KernelTask *task, const uint64_t args[6]);
 // Whether a tracer traces the thread.
@@ -67,5 +77,8 @@ int kernel_ptrace_hold(struct KernelTask *task, struct GuestContext *regs, Kerne
 // Once kernel_ptrace_hold returned 0: the stop is over. Returns the signal to deliver now (0:
 // none), with *info as the tracer left it.
 int kernel_ptrace_resume(struct KernelTask *task, LinuxSignalfdSiginfo *info);
+// The thread is to end (KernelTask.exiting, set before): a stop for its tracer it is held in ends
+// (kernel_process_end_apply, a process that ends alone in its host process).
+void kernel_ptrace_end(struct KernelTask *task);
 
 #endif

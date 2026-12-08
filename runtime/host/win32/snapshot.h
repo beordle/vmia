@@ -13,6 +13,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include "control.h"
 #include "image.h"
 #include "host_file.h"
 #include "../../abi/isa_policy.h"
@@ -79,13 +80,17 @@ typedef struct WindowsSnapshotProcess {
     const GuestIsaPolicy *isa; // the instruction set the engine holds the guest to
     // KernelSnapshotSave.thread_state: the TLS and clear_child_tid of a thread of the process.
     void (*thread_state)(void *host, KernelTask *task, uint64_t *tls, uint64_t *clear_child_tid);
+    // Optional: why no snapshot can be taken now (a host process that runs other guest processes
+    // beside this one, refactor/22-single-process.md, section 15), or NULL.
+    const char *(*busy)(void);
 } WindowsSnapshotProcess;
 
 // Answers the commands the launcher hands this worker from the control channel of an instance
 // that has a name (host/win32/control.h), on `take` (INVALID_HANDLE_VALUE: none), for `process`,
-// which must stay: snapshots, and the instance's devices (camera-attach, camera-detach,
-// audio-attach, audio-detach, audio-select output|input ID). 0, or -1 when its thread cannot start.
-int windows_snapshot_control(HANDLE take, const WindowsSnapshotProcess *process);
+// which must stay: snapshots, the instance's devices (camera-attach, camera-detach, audio-attach,
+// audio-detach, audio-select output|input ID), and with `spawn` (NULL: none) vmia exec
+// (windows_control_exec). 0, or -1 when its thread cannot start.
+int windows_snapshot_control(HANDLE take, const WindowsSnapshotProcess *process, WindowsControlSpawn spawn);
 
 // Restores member `index` of the snapshot in `file` (which this closes; 0 for a snapshot of one
 // process) into the empty process: set up as for a new program, with its mounts, signals and its

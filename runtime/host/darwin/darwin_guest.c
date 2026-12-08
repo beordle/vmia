@@ -8,11 +8,12 @@
 // (darwin_file.h).
 
 #include "darwin_guest.h"
-#include "checkpoint_memory.h"
+#include "window_memory.h"
 #include "darwin_file.h"
 #include "../posix/usage.h"
 #include "guest_futex.h"
 #include "guest_services.h"
+#include "host_abilities.h"
 #include "instance_jobs.h"
 #include "instance_shared.h"
 #include "proxy_fs.h"
@@ -31,6 +32,7 @@
 #include "core/task/sys_task.h"
 #include "core/task/seccomp.h"
 #include "core/task/vfork.h"
+#include "core/task/inprocess.h"
 #include "core/net/socket.h"
 #include "../../core/fs/builtin.h"
 
@@ -40,6 +42,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <mach/mach.h>
 #include <sys/event.h>
 #include <sys/resource.h>
 #include <sys/time.h>
@@ -60,7 +63,50 @@ enum {
     LINUX_MAP_NORESERVE = 0x4000, LINUX_MAP_STACK = 0x20000,
 };
 
-static KernelProcess process;
+// One guest process this host process runs (darwin_guest.h): its kernel process and what is its own
+// beside it. The first, `root`, is the one the worker was started for; with guest processes in the
+// host process (darwin_guest_set_inprocess), its forks and vfork children's execve make the others
+// (darwin_guest_process_new). A task's process is one of them, or a vfork child's that runs on one of
+// their threads (owner_of).
+typedef struct DarwinGuestProcess {
+    KernelProcess process; // first
+    GuestMemory *memory;
+    DarwinGuestSpace *space; // where `memory` is, when window_memory.h keeps it (NULL: the host's own)
+    GuestFdTable files;
+    KernelFiles kernel_files;
+    GuestHost host;        // what its calls use: darwin_guest_host's, over its own files (not the root's)
+    GuestSockets sockets;  // over its memory and files
+    uint64_t brk;
+    uint64_t image_base;
+    size_t image_size;
+    uint64_t rlimits[16][2];
+    // Its live threads. Changes take the process lock and threads_lock, so that either is enough to
+    // read them: the process lock for system calls, threads_lock for the relay, which never takes
+    // the process lock (a fork child's may be a copy still held).
+    struct DarwinGuestThread *threads;
+    // The thread that relays its signals (relay_signals), until `relay_stop`.
+    pthread_t relay;
+    int relay_started;
+    _Atomic int relay_stop;
+    struct DarwinGuestProcess *next; // the host process's processes, under threads_lock
+} DarwinGuestProcess;
+
+static DarwinGuestProcess root;
+// The host process's guest processes, root first (under threads_lock).
+static DarwinGuestProcess *processes = &root;
+// Guest processes in this host process (darwin_guest_set_inprocess), or NULL.
+static KernelInprocess *inprocess;
+
+// The guest process whose memory, descriptors and file state `process` uses: its own, or the one a
+// vfork child runs on a thread of (core/task/vfork.h).
+static DarwinGuestProcess *owner_of(const KernelProcess *process) {
+    for (KernelProcess *parent; process && (parent = kernel_vfork_parent(process)); process = parent) {}
+    return process ? (DarwinGuestProcess *)(void *)process : &root;
+}
+
+// The guest process of the system call this host thread runs (kernel_current), or the root's: what
+// setting up the root and its first program use.
+static DarwinGuestProcess *current(void) { return kernel_current ? owner_of(kernel_current->process) : &root; }
 
 // A host child of this worker: a guest process of the instance (`guest`, whose record has
 // `identity`) that runs in native process `host`. The table owns its wait status: the supervisor
@@ -74,38 +120,36 @@ typedef struct DarwinHostChild {
     uint64_t identity;
 } DarwinHostChild;
 
-// What the macOS worker still keeps for the process itself; moves into `process` as its system
-// calls move into core/ (refactor/02-context.md, 2.2).
+// What the macOS worker keeps for the host process, whichever guest processes it runs: the mount
+// table's host directories, the instance's channel, the engine, the process lock (one for all of its
+// guest processes: KERNEL_LOCKS_HOST), its host children.
 static struct {
-    GuestMemory *memory;
-    GuestFdTable files;
-    KernelFiles kernel_files;
     ProxyFs mounts[ROOTFS_MOUNT_COUNT];
     KernelMount devices; // the lower layer of the kernel's /dev (darwin_devices_ops)
     int broker;
-    uint64_t brk;
-    uint64_t image_base;
-    size_t image_size;
     const DarwinGuestEngine *engine;
     pthread_mutex_t *lock;
     DarwinHostChild *host_children;
     int child_events; // the kqueue that watches them, -1 until the first fork
-    uint64_t rlimits[16][2];
 } task = {.child_events = -1};
-static GuestSockets sockets;
 static KernelBuiltinMounts vfs;
 static KernelLocalInstance shared_instance;
 
 static KernelEgressConfig darwin_egress;
+
+// What a worker that reads no environment gives instead (darwin_guest_set_settings), or NULL.
+static const DarwinGuestSettings *given;
+
+void darwin_guest_set_settings(const DarwinGuestSettings *settings) { given = settings; }
 
 static void clear_egress_setting(volatile char *text) {
     for (; text && *text; ++text) *text = 0;
 }
 
 static int configure_egress(Instance *instance) {
-    char *setting = getenv("ELFRUN_EGRESS");
-    char *proxy = getenv("VMIA_PROXY");
-    char *rules = getenv("ELFRUN_DNS");
+    char *setting = given ? NULL : getenv("ELFRUN_EGRESS");
+    char *proxy = given ? NULL : getenv("VMIA_PROXY");
+    const char *rules = given ? given->dns : getenv("ELFRUN_DNS");
     if (setting && proxy) {
         fputs("elfrun: set either ELFRUN_EGRESS or VMIA_PROXY\n", stderr);
         return -1;
@@ -114,16 +158,18 @@ static int configure_egress(Instance *instance) {
     // the core SOCKS5 client sends names to the proxy anyway (fake-ip's, by default).
     if (proxy && !setting && !strncmp(proxy, "socks5h://", 10))
         memmove(proxy + 6, proxy + 7, strlen(proxy + 7) + 1);
-    const char *spec = setting ? setting : proxy;
+    const char *spec = given ? given->egress : setting ? setting : proxy;
     const char *error = kernel_egress_parse(spec, &darwin_egress);
-    clear_egress_setting(setting);
-    clear_egress_setting(proxy);
-    unsetenv("ELFRUN_EGRESS");
-    unsetenv("VMIA_PROXY");
+    if (!given) {
+        clear_egress_setting(setting);
+        clear_egress_setting(proxy);
+        unsetenv("ELFRUN_EGRESS");
+        unsetenv("VMIA_PROXY");
+    }
 
     unsigned line = 0;
     if (!error) error = kernel_egress_set_dns(&darwin_egress, rules, &line);
-    unsetenv("ELFRUN_DNS");
+    if (!given) unsetenv("ELFRUN_DNS");
     if (!error) error = kernel_egress_attach(&darwin_egress, instance->dns_map);
     // The supervisor read the same setting and makes every proxied connection (Instance.dial):
     // the proxy's credentials are its alone.
@@ -156,7 +202,7 @@ static int open_held_handle(Instance *instance, int64_t handle, uint64_t flags, 
         close(fd);
         return -darwin_linux_errno(error);
     }
-    if (S_ISSOCK(info.st_mode)) return guest_socket_wrap_native(&sockets, (uintptr_t)fd, (unsigned)flags, out);
+    if (S_ISSOCK(info.st_mode)) return guest_socket_wrap_native(&current()->sockets, (uintptr_t)fd, (unsigned)flags, out);
     if (S_ISREG(info.st_mode)) return darwin_native_file(fd, out);
     if (S_ISFIFO(info.st_mode)) return darwin_stream_file(fd, out);
     if (S_ISCHR(info.st_mode)) return darwin_character_file(fd, out);
@@ -169,19 +215,20 @@ static int darwin_vfs_random(void *buf, size_t len) {
     return 0;
 }
 
-static int64_t darwin_vfs_pid(void) { return process.pid; }
+// The pid /proc/self shows, the calling process's, as Linux's (its parent's, of the instance's table).
+static int64_t darwin_vfs_pid(void) { return kernel_current ? kernel_current->process->pid : root.process.pid; }
 static int64_t darwin_vfs_ppid(void) {
-    int32_t parent = kernel_ptable_parent(kernel_process_table(&process), process.pid);
+    int32_t parent = kernel_ptable_parent(kernel_process_table(&root.process), (int32_t)darwin_vfs_pid());
     return parent > 0 ? parent : 0;
 }
 
 static void unlock_sockets(void) {
-    exec_host_block(task.memory);
+    exec_host_block(current()->memory);
     pthread_mutex_unlock(task.lock);
 }
 static void lock_sockets(void) {
     pthread_mutex_lock(task.lock);
-    exec_host_unblock(task.memory);
+    exec_host_unblock(current()->memory);
 }
 static void darwin_block_unlock(void *ctx) {
     (void)ctx;
@@ -201,7 +248,7 @@ int darwin_linux_errno(int error) {
     return linux_errno_from_posix(error);
 }
 
-KernelProcess *darwin_guest_process(void) { return &process; }
+KernelProcess *darwin_guest_process(void) { return &root.process; }
 
 // ---- Signals (core/host.h) ----------------------------------------------------------------------
 //
@@ -223,16 +270,14 @@ extern int __ulock_wake(uint32_t operation, void *address, uint64_t wake_value);
 enum { FAULT_SIGNALS = 1u << (SIGSEGV - 1) | 1u << (SIGBUS - 1) | 1u << (SIGILL - 1) | 1u << (SIGTRAP - 1) };
 
 static const DarwinSignalEngine *signal_engine;
-// The live threads. Changes take the process lock and threads_lock, so that either is enough to
-// read them: the process lock for system calls, threads_lock for the relay, which never takes
-// the process lock (a fork child's may be a copy still held).
-static DarwinGuestThread *threads;
+// What changes the processes' lists of threads (DarwinGuestProcess.threads) and the list of
+// processes takes, with the process lock.
 static pthread_mutex_t threads_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local DarwinGuestThread *current_thread;
 
 int32_t darwin_guest_thread_id(const KernelTask *thread) {
-    KernelProcessTable *table = kernel_process_table(&process);
-    int32_t tid = kernel_ptable_add_thread(table, process.pid, 0);
+    KernelProcessTable *table = kernel_process_table(thread->process);
+    int32_t tid = kernel_ptable_add_thread(table, thread->process->pid, 0);
     if (tid < 0) return tid;
     int error = kernel_ptable_set_cred(table, tid, kernel_task_cred(thread));
     if (error) kernel_ptable_remove_thread(table, tid);
@@ -242,17 +287,19 @@ int32_t darwin_guest_thread_id(const KernelTask *thread) {
 void darwin_guest_thread_attach(DarwinGuestThread *thread, pthread_t host) {
     thread->host = host;
     atomic_store_explicit(&thread->kicked, 0, memory_order_relaxed);
+    DarwinGuestProcess *self = owner_of(thread->task.process);
     pthread_mutex_lock(&threads_lock);
-    thread->next = threads;
-    threads = thread;
+    thread->next = self->threads;
+    self->threads = thread;
     kernel_task_set_tid(&thread->task, thread->tid);
     kernel_task_link(&thread->task);
     pthread_mutex_unlock(&threads_lock);
 }
 
 void darwin_guest_thread_detach(DarwinGuestThread *thread) {
+    DarwinGuestProcess *self = owner_of(thread->task.process);
     pthread_mutex_lock(&threads_lock);
-    for (DarwinGuestThread **link = &threads; *link; link = &(*link)->next)
+    for (DarwinGuestThread **link = &self->threads; *link; link = &(*link)->next)
         if (*link == thread) {
             *link = thread->next;
             break;
@@ -260,7 +307,7 @@ void darwin_guest_thread_detach(DarwinGuestThread *thread) {
     pthread_mutex_unlock(&threads_lock);
     kernel_task_unlink(&thread->task);
     kernel_task_release(&thread->task);
-    kernel_ptable_remove_thread(kernel_process_table(&process), thread->tid);
+    kernel_ptable_remove_thread(kernel_process_table(&self->process), thread->tid);
     if (current_thread == thread) current_thread = NULL;
 }
 
@@ -274,7 +321,7 @@ void darwin_guest_thread_enter(DarwinGuestThread *thread) {
 DarwinGuestThread *darwin_guest_thread_current(void) { return current_thread; }
 
 DarwinGuestThread *darwin_guest_thread_find(int32_t tid) {
-    for (DarwinGuestThread *thread = threads; thread; thread = thread->next)
+    for (DarwinGuestThread *thread = current()->threads; thread; thread = thread->next)
         if (thread->tid == tid) return thread;
     return NULL;
 }
@@ -301,7 +348,7 @@ static LinuxSignalfdSiginfo guest_siginfo(int host, const siginfo_t *info) {
     } else if (info->si_code >= SI_USER) { // kill, and Darwin's other codes from a process
         record.ssi_code = LINUX_SI_USER;
     } else if (signal == LINUX_SIGCHLD && info->si_code > 0) { // CLD_*, which Linux numbers alike
-        int32_t guest = kernel_ptable_pid_of_host(kernel_process_table(&process), info->si_pid);
+        int32_t guest = kernel_ptable_pid_of_host(kernel_process_table(&root.process), info->si_pid);
         if (guest) record.ssi_pid = (uint32_t)guest;
         record.ssi_code = info->si_code;
         record.ssi_status = info->si_code == CLD_EXITED ? info->si_status : darwin_darwin_to_linux_sig(info->si_status);
@@ -313,7 +360,11 @@ static LinuxSignalfdSiginfo guest_siginfo(int host, const siginfo_t *info) {
 
 // The host's handler for the signals the guest catches: posts them to the kernel, for the thread
 // it interrupted (or the process, on a thread that runs no guest thread), and lets the engine
-// stop guest code for them. A SIGURG the worker sent is only a kick.
+// stop guest code for them. A SIGURG the worker sent is only a kick. Several guest processes in
+// the host process (darwin_guest_set_inprocess): what this very host process sent itself is the
+// interrupted thread's process's; anything else came from outside the instance for the host
+// process, and is the root's (as on Linux, host/linux/signals.c), whichever thread the host gave
+// it to.
 static void catch_signal(int host, siginfo_t *info, void *context) {
     // A host child's own SIGCHLD: the table sends the guest parent the child's (darwin_guest.c,
     // "Host children").
@@ -322,7 +373,11 @@ static void catch_signal(int host, siginfo_t *info, void *context) {
     DarwinGuestThread *thread = current_thread;
     if (host != SIGURG || !thread || !atomic_exchange_explicit(&thread->kicked, 0, memory_order_acq_rel)) {
         LinuxSignalfdSiginfo record = guest_siginfo(host, info);
-        kernel_signal_post(&process, thread ? &thread->task : NULL, HOST_SIGNAL_PROCESS, &record);
+        DarwinGuestProcess *self = thread ? owner_of(thread->task.process) : &root;
+        if (inprocess && self != &root && info->si_pid != getpid())
+            kernel_signal_post(&root.process, NULL, HOST_SIGNAL_PROCESS, &record);
+        else
+            kernel_signal_post(&self->process, thread ? &thread->task : NULL, HOST_SIGNAL_PROCESS, &record);
     }
     if (thread && signal_engine && signal_engine->interrupt) signal_engine->interrupt(context);
     errno = saved_errno;
@@ -331,13 +386,13 @@ static void catch_signal(int host, siginfo_t *info, void *context) {
 static int wait_signal(KernelProcess *waiting, uint32_t seen, int64_t *timeout_ns) {
     if (timeout_ns && *timeout_ns <= 0) return -LINUX_ETIMEDOUT;
     int64_t start = kernel_clock_monotonic_ns();
-    exec_host_block(task.memory);
+    exec_host_block(waiting->memory);
     pthread_mutex_unlock(task.lock);
     int result = __ulock_wait2(UL_COMPARE_AND_WAIT, &waiting->signal_events, seen,
                                timeout_ns ? (uint64_t)*timeout_ns : 0, 0);
     int error = errno;
     pthread_mutex_lock(task.lock);
-    exec_host_unblock(task.memory);
+    exec_host_unblock(waiting->memory);
     if (timeout_ns) *timeout_ns -= kernel_clock_monotonic_ns() - start;
     return result < 0 && error == ETIMEDOUT ? -LINUX_ETIMEDOUT : 0;
 }
@@ -346,13 +401,13 @@ static void signal_posted(KernelProcess *posted) {
     __ulock_wake(UL_COMPARE_AND_WAIT | ULF_WAKE_ALL, &posted->signal_events, 0);
 }
 
-// The thread a child's signal `signo` falls back to (kernel_signal_post_child): one that blocks it,
-// else the running one. Under threads_lock.
-static KernelTask *child_signal_recipient(uint32_t signo) {
+// The thread of `self` a child's signal `signo` falls back to (kernel_signal_post_child): one that
+// blocks it, else the running one when it is one of `self`'s. Under threads_lock.
+static KernelTask *child_signal_recipient(DarwinGuestProcess *self, uint32_t signo) {
     uint64_t bit = UINT64_C(1) << (signo - 1);
-    for (DarwinGuestThread *thread = threads; thread; thread = thread->next)
-        if (kernel_vfork_thread_mask(&thread->task, &process) & bit) return &thread->task;
-    return current_thread ? &current_thread->task : NULL;
+    for (DarwinGuestThread *thread = self->threads; thread; thread = thread->next)
+        if (kernel_vfork_thread_mask(&thread->task, &self->process) & bit) return &thread->task;
+    return current_thread && owner_of(current_thread->task.process) == self ? &current_thread->task : NULL;
 }
 
 static void route_signal(int signal, HostSignalRoute route) {
@@ -362,8 +417,9 @@ static void route_signal(int signal, HostSignalRoute route) {
     // whether the guest's call does too. The worker's kicks come as SIGURG: it stays caught.
     struct sigaction action = {.sa_sigaction = catch_signal, .sa_flags = SA_SIGINFO | SA_ONSTACK};
     sigfillset(&action.sa_mask);
-    // Nor SIGCHLD: ignored, XNU would reap the host children itself (collect_host_children).
-    if (route == HOST_SIGNAL_IGNORE && host != SIGURG && host != SIGCHLD)
+    // Nor SIGCHLD: ignored, XNU would reap the host children itself (collect_host_children). Nor
+    // where the host process runs several guest processes: one's disposition is not another's.
+    if (route == HOST_SIGNAL_IGNORE && host != SIGURG && host != SIGCHLD && !inprocess)
         action = (struct sigaction){.sa_handler = SIG_IGN};
     sigaction(host, &action, NULL);
 }
@@ -373,6 +429,12 @@ static void route_signal(int signal, HostSignalRoute route) {
 // was to stop it. Async-signal-safe.
 static void default_action(int signal) {
     int host = darwin_linux_to_darwin_sig(signal);
+    if (!darwin_host_abilities()->owns_process) {
+        // The host process is not the instance's (an app's): the instance ends with the signal, and
+        // a stop stops nothing, as nothing outside the instance waits for it.
+        if (signal >= 19 && signal <= 22) return; // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU
+        darwin_host_end(128 + signal);
+    }
     if (!host) _exit(128 + signal);
     struct sigaction action = {.sa_handler = SIG_DFL}, previous;
     sigemptyset(&action.sa_mask);
@@ -388,29 +450,55 @@ static void default_action(int signal) {
 
 static void interrupt_task(KernelTask *target) { darwin_guest_kick((DarwinGuestThread *)target); }
 
+// HostProc.end_alone: a guest process of the host process other than the root ends alone
+// (kernel_inprocess_end_signal).
+static int end_alone(KernelProcess *process, int signal) {
+    return inprocess ? kernel_inprocess_end_signal(inprocess, &owner_of(process)->process, signal) : 0;
+}
+
+// HostThread.cpu_time: the Mach thread's basic info, which any thread of the task can ask for.
+static int cpu_time(KernelTask *task, uint64_t *user_ns, uint64_t *system_ns) {
+    const DarwinGuestThread *thread = (const DarwinGuestThread *)task;
+    *user_ns = *system_ns = 0;
+    if (!thread->host) return 0; // not attached yet
+    thread_basic_info_data_t info;
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(pthread_mach_thread_np(thread->host), THREAD_BASIC_INFO, (thread_info_t)&info, &count) !=
+        KERN_SUCCESS)
+        return -LINUX_ESRCH;
+    *user_ns = (uint64_t)info.user_time.seconds * 1000000000 + (uint64_t)info.user_time.microseconds * 1000;
+    *system_ns = (uint64_t)info.system_time.seconds * 1000000000 + (uint64_t)info.system_time.microseconds * 1000;
+    return 0;
+}
+
 static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
-                                       .interrupt = interrupt_task, .start = posix_kernel_thread_start};
-static const HostProc host_proc = {.route_signal = route_signal, .default_action = default_action};
+                                       .interrupt = interrupt_task, .start = posix_kernel_thread_start,
+                                       .cpu_time = cpu_time};
+static const HostProc host_proc = {.route_signal = route_signal, .default_action = default_action,
+                                   .end_alone = end_alone};
 static const Host host_system = {.thread = &host_thread, .proc = &host_proc};
 
 void darwin_guest_set_signal_engine(const DarwinSignalEngine *engine) {
     signal_engine = engine;
-    kernel_signal_route_all(&process);
+    kernel_signal_route_all(&root.process);
 }
 
-// The relay: after every signal posted, the signalfds look again and the threads that can take a
-// signal are kicked out of their waits. It reads their masks without the process lock: a kick too
-// many is harmless, and a thread that unblocks a signal takes it where that call ends.
+// The relay of a guest process: after every signal posted to it, its signalfds look again and its
+// threads that can take a signal are kicked out of their waits. It reads their masks without the
+// process lock: a kick too many is harmless, and a thread that unblocks a signal takes it where that
+// call ends. Each guest process of the host process has its own, which ends with it
+// (darwin_guest_process_free).
 static void *relay_signals(void *argument) {
-    (void)argument;
-    for (;;) {
-        uint32_t seen = atomic_load_explicit(&process.signal_events, memory_order_acquire);
-        kernel_signalfd_wake(&process);
+    DarwinGuestProcess *self = argument;
+    while (!atomic_load_explicit(&self->relay_stop, memory_order_acquire)) {
+        uint32_t seen = atomic_load_explicit(&self->process.signal_events, memory_order_acquire);
+        kernel_signalfd_wake(&self->process);
         pthread_mutex_lock(&threads_lock);
-        for (DarwinGuestThread *thread = threads; thread; thread = thread->next)
+        for (DarwinGuestThread *thread = self->threads; thread; thread = thread->next)
             if (kernel_signal_deliverable(&thread->task)) darwin_guest_kick(thread);
         pthread_mutex_unlock(&threads_lock);
-        __ulock_wait2(UL_COMPARE_AND_WAIT, &process.signal_events, seen, 0, 0);
+        if (atomic_load_explicit(&self->relay_stop, memory_order_acquire)) break;
+        __ulock_wait2(UL_COMPARE_AND_WAIT, &self->process.signal_events, seen, 0, 0);
     }
     return NULL;
 }
@@ -424,11 +512,23 @@ int darwin_guest_create_host_thread(pthread_t *thread, void *(*start)(void *), v
     return error;
 }
 
-static int start_relay(void) {
-    pthread_t relay;
-    int error = darwin_guest_create_host_thread(&relay, relay_signals, NULL);
-    if (!error) pthread_detach(relay);
+// The relay of the root runs as long as the host process does; another process's is joined as the
+// process goes (stop_relay).
+static int start_relay(DarwinGuestProcess *self) {
+    atomic_store_explicit(&self->relay_stop, 0, memory_order_relaxed);
+    int error = darwin_guest_create_host_thread(&self->relay, relay_signals, self);
+    if (!error && self == &root) pthread_detach(self->relay);
+    self->relay_started = !error && self != &root;
     return error;
+}
+
+static void stop_relay(DarwinGuestProcess *self) {
+    if (!self->relay_started) return;
+    atomic_store_explicit(&self->relay_stop, 1, memory_order_release);
+    atomic_fetch_add_explicit(&self->process.signal_events, 1, memory_order_acq_rel);
+    __ulock_wake(UL_COMPARE_AND_WAIT | ULF_WAKE_ALL, &self->process.signal_events, 0);
+    pthread_join(self->relay, NULL);
+    self->relay_started = 0;
 }
 
 // The guest starts with the signals ignored that the host ignored, as after execve.
@@ -438,37 +538,37 @@ static void inherit_ignored_signals(void) {
         struct sigaction action;
         if (!host || host == SIGKILL || host == SIGSTOP || (engine_signals() & 1u << (host - 1))) continue;
         if (!sigaction(host, NULL, &action) && action.sa_handler == SIG_IGN)
-            process.actions[signal - 1].handler = KERNEL_SIG_IGN;
+            root.process.actions[signal - 1].handler = KERNEL_SIG_IGN;
     }
 }
 
 // A fork child: the thread that forked is the process's only one, and nothing is pending.
 static void signals_after_fork(int32_t guest, int exec_handoff, uint64_t flags) {
-    process.pid = guest;
+    root.process.pid = guest;
     // The relay may have held these as the parent forked.
-    atomic_store_explicit(&process.signalfds_lock, 0, memory_order_relaxed);
+    kernel_signalfd_forked();
     pthread_mutex_init(&threads_lock, NULL);
-    threads = current_thread;
+    root.threads = current_thread;
     if (current_thread) {
         current_thread->next = NULL;
         current_thread->host = pthread_self();
-        current_thread->tid = process.pid;
-        kernel_task_set_tid(&current_thread->task, process.pid);
+        current_thread->tid = root.process.pid;
+        kernel_task_set_tid(&current_thread->task, root.process.pid);
         kernel_cred_adopt(&current_thread->task);
         atomic_store_explicit(&current_thread->kicked, 0, memory_order_relaxed);
         if (!exec_handoff) kernel_signal_on_fork(&current_thread->task, flags);
-        kernel_seccomp_after_fork(&process, &current_thread->task);
+        kernel_seccomp_after_fork(&root.process, &current_thread->task);
         kernel_task_alone(&current_thread->task);
     }
-    if (flags & KERNEL_CLONE_CLEAR_SIGHAND) kernel_signal_route_all(&process);
-    if (start_relay()) _exit(125);
-    kernel_wake_set_receiver(&shared_instance.wake, kernel_signal_relay, &process);
+    if (flags & KERNEL_CLONE_CLEAR_SIGHAND) kernel_signal_route_all(&root.process);
+    if (start_relay(&root)) _exit(125);
+    kernel_wake_set_receiver(&shared_instance.wake, kernel_signal_relay, &root.process);
 }
 
 void darwin_guest_image(uint64_t base, size_t size, uint64_t brk) {
-    task.brk = brk;
-    task.image_base = base;
-    task.image_size = size;
+    current()->brk = brk;
+    current()->image_base = base;
+    current()->image_size = size;
 }
 
 static int64_t job_call(JobRequest request, int argument, int *output) {
@@ -482,18 +582,20 @@ static int64_t job_call(JobRequest request, int argument, int *output) {
 
 void darwin_guest_on_exec(const KernelExec *program) {
     kernel_process_exec(kernel_current, program);
-    guest_fd_close_on_exec(&task.files);
+    guest_fd_close_on_exec(&current()->files);
     kernel_signal_on_exec(kernel_current);
-    process.vdso_sigreturn = 0; // the new program's vDSO sets it
+    kernel_current->process->vdso_sigreturn = 0; // the new program's vDSO sets it
 }
 
 // ---- Files ----------------------------------------------------------------------------------------
 
 // A write found no reader: Linux's SIGPIPE goes to the writer (darwin_file.h).
 static void broken_pipe(void) {
-    LinuxSignalfdSiginfo info = {.ssi_signo = 13, .ssi_code = LINUX_SI_USER, .ssi_pid = (uint32_t)process.pid,
+    KernelProcess *process = &current()->process;
+    LinuxSignalfdSiginfo info = {.ssi_signo = 13, .ssi_code = LINUX_SI_USER,
+                                 .ssi_pid = (uint32_t)(kernel_current ? kernel_current->process : process)->pid,
                                  .ssi_uid = guest_effective_uid()};
-    kernel_signal_post(&process, kernel_current, HOST_SIGNAL_THREAD, &info);
+    kernel_signal_post(process, kernel_current, HOST_SIGNAL_THREAD, &info);
 }
 
 // The host name of a Unix socket's guest path (GuestSockets.local_path), which the launcher keeps
@@ -515,7 +617,7 @@ static int local_socket_host_path(enum GuestLocalOperation op, int socket, const
         KernelPath resolved;
         if (path[0] == '@') {
             error = rootfs_call(task.broker, &request, &reply, &file);
-        } else if ((error = kernel_path_resolve(&task.kernel_files, KERNEL_AT_FDCWD, path,
+        } else if ((error = kernel_path_resolve(&current()->kernel_files, KERNEL_AT_FDCWD, path,
                                                 op == GUEST_LOCAL_BIND ? KERNEL_PATH_ENTRY : KERNEL_PATH_FOLLOW,
                                                 &resolved))) {
             error = rootfs_host_error(error);
@@ -561,7 +663,7 @@ static int local_socket_inode(enum GuestLocalOperation op, int socket, const cha
 static int pipe_guest(GuestFdTable *files, uint64_t address, uint64_t flags) {
     if (flags & ~(LINUX_O_NONBLOCK | LINUX_O_CLOEXEC)) return -22;
     int fds[2];
-    if (guest_memory_prefix(task.memory, (GuestAddress){address}, sizeof(fds), GUEST_WRITE) != sizeof(fds))
+    if (guest_memory_prefix(current()->memory, (GuestAddress){address}, sizeof(fds), GUEST_WRITE) != sizeof(fds))
         return -14;
     int pipes[2];
     if (pipe(pipes)) return -darwin_linux_errno(errno);
@@ -588,7 +690,7 @@ static int pipe_guest(GuestFdTable *files, uint64_t address, uint64_t flags) {
         guest_fd_close(files, fds[0]);
         return fds[1];
     }
-    memcpy(guest_memory_data(task.memory, address), fds, sizeof(fds));
+    memcpy(guest_memory_data(current()->memory, address), fds, sizeof(fds));
     return 0;
 }
 
@@ -596,7 +698,7 @@ static int memfd_create_guest(uint64_t name_addr, uint64_t flags) {
     // Allow MFD_CLOEXEC(1) | MFD_ALLOW_SEALING(2) | MFD_NOEXEC_SEAL(8) | MFD_EXEC(16).
     if (flags & ~UINT64_C(0x1b)) return -LINUX_EINVAL;
     char label[250];
-    int err = guest_copy_string(task.memory, name_addr, label, sizeof(label));
+    int err = guest_copy_string(current()->memory, name_addr, label, sizeof(label));
     if (err) return err;
     char path[PATH_MAX];
     const char suffix[] = "vmia-memfd.XXXXXX";
@@ -617,19 +719,32 @@ static int memfd_create_guest(uint64_t name_addr, uint64_t flags) {
     if (flags & 8u) seals |= DARWIN_SEAL_EXEC;
     GuestFdResource resource;
     err = darwin_memfd_file(fd, label, seals, &resource);
-    return err ? err : guest_fd_add(&task.files, resource, (flags & 1u) ? GUEST_FD_CLOEXEC : 0);
+    return err ? err : guest_fd_add(&current()->files, resource, (flags & 1u) ? GUEST_FD_CLOEXEC : 0);
 }
 
 // execve: the program read through the mount table, with its interpreter (core/task/program.h), and
 // loaded by the engine's exec, which replaces the old program only once everything else is done.
+// A vfork child's starts in a new guest process of this host process when it runs several
+// (kernel_inprocess_exec: the engine's DarwinGuestEngine.load takes `program` over); else in a host
+// fork of this worker (fork_inline_exec).
 static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *ready);
 
 static int64_t exec_guest(KernelTask *caller, const uint64_t args[6]) {
     KernelProgram program = {0};
     KernelFiles *files = caller->syscall_host->kernel_files;
-    int64_t result = kernel_exec_copy(files, task.memory, args[0], args[1], args[2], &program.exec);
-    if (!result) result = kernel_program_prepare(files, process.machine, &program);
+    int64_t result = kernel_exec_copy(files, current()->memory, args[0], args[1], args[2], &program.exec);
+    if (!result) result = kernel_program_prepare(files, root.process.machine, &program);
     if (!result && task.engine->check && task.engine->check(&program)) result = -LINUX_ENOEXEC;
+    if (!result && kernel_vfork_active(caller->process) && inprocess) {
+        int64_t started = kernel_inprocess_exec(inprocess, caller, caller->syscall_host, &program.exec, &program);
+        if (started < 0) {
+            kernel_program_release(&program);
+            return started;
+        }
+        // The vfork child became the new process, or ended in the table (kernel_vfork_exit): either
+        // way the thread is its parent's again as the call returns (the engine's join).
+        return inprocess->host;
+    }
     int ready = -1;
     if (!result && kernel_vfork_active(caller->process)) result = fork_inline_exec(caller, files, &ready);
     if (!result) result = task.engine->exec(&program);
@@ -649,31 +764,34 @@ static int64_t exec_guest(KernelTask *caller, const uint64_t args[6]) {
 int darwin_guest_first_program(size_t argc, char *const argv[], size_t envc, char *const envp[],
                                KernelProgram *program) {
     *program = (KernelProgram){0};
-    int error = kernel_exec_open(&task.kernel_files, argv[0], argc, argv, envc, envp, &program->exec);
-    return error ? error : kernel_program_prepare(&task.kernel_files, process.machine, program);
+    int error = kernel_exec_search(&root.kernel_files, argv[0], argc, argv, envc, envp, &program->exec);
+    return error ? error : kernel_program_prepare(&root.kernel_files, root.process.machine, program);
 }
 
+// The file systems are the host process's, built for the root: they show the root's program; another
+// guest process shows what the process table has of it (core/fs/procfs.c).
 void darwin_guest_show_program(const KernelProgram *program) {
-    kernel_program_show(&vfs, program);
-    kernel_process_show(&process, &program->exec);
+    DarwinGuestProcess *self = current();
+    if (self == &root) kernel_program_show(&vfs, program);
+    kernel_process_show(&self->process, &program->exec);
 }
 
 // The guest's mount table: the launcher's host directories, the kernel's file systems over them,
 // and the lower layers below / (the default /etc files) and /dev (darwin_devices_ops).
 static int mount_file_systems(void) {
-    KernelFiles *files = &task.kernel_files;
-    if (kernel_files_init(files, &task.files, process.machine, &darwin_io_hooks)) return -1;
-    if (proxy_fs_mount(task.mounts, task.broker, files, process.instance, &darwin_io_hooks)) return -1;
+    KernelFiles *files = &root.kernel_files;
+    if (kernel_files_init(files, &root.files, root.process.machine, &darwin_io_hooks)) return -1;
+    if (proxy_fs_mount(task.mounts, task.broker, files, root.process.instance, &darwin_io_hooks)) return -1;
     unsigned builtins = KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE;
     KernelPath udev;
     if (!kernel_path_resolve(files, KERNEL_AT_FDCWD, "/run/udev", 0, &udev)) {
         kernel_path_release(&udev);
         builtins |= KERNEL_BUILTIN_UDEV;
     }
-    kernel_builtin_init(&vfs, process.machine, builtins,
-                        task.memory, &task.files, darwin_vfs_random, darwin_vfs_pid, darwin_vfs_ppid);
-    if (kernel_builtin_join(&vfs, process.instance)) return -1;
-    vfs.proc.instance = process.instance;
+    kernel_builtin_init(&vfs, root.process.machine, builtins,
+                        root.memory, &root.files, darwin_vfs_random, darwin_vfs_pid, darwin_vfs_ppid);
+    if (kernel_builtin_join(&vfs, root.process.instance)) return -1;
+    vfs.proc.instance = root.process.instance;
     if (darwin_serial_devices(&vfs.dev.serial)) return -1;
     // Fork inherits these wrappers before the host assigns a child pid. Keeping the description
     // from open also lets the instance reap it after an abrupt exit.
@@ -682,23 +800,31 @@ static int mount_file_systems(void) {
     if (kernel_builtin_mount(&vfs, files)) return -1;
     // The table is complete, so its entries stay where they are.
     const char *rest;
-    KernelMount *root = (KernelMount *)kernel_files_find_mount(files, "/", &rest);
-    task.devices = (KernelMount){.prefix = "/dev", .ops = &darwin_devices_ops, .fs = root};
+    KernelMount *root_mount = (KernelMount *)kernel_files_find_mount(files, "/", &rest);
+    task.devices = (KernelMount){.prefix = "/dev", .ops = &darwin_devices_ops, .fs = root_mount};
     for (unsigned i = 0; i < files->fs->mount_count; ++i) {
         KernelMount *mount = &files->fs->mounts[i];
-        if (mount == root) mount->fallback = &vfs.etc;
+        if (mount == root_mount) mount->fallback = &vfs.etc;
         else if (!strcmp(mount->prefix, task.devices.prefix)) mount->fallback = &task.devices;
     }
     return 0;
 }
 
-// The worker's standard streams are the guest's; a closed one stays closed.
+static int checkpointable;
+
+void darwin_guest_set_checkpointable(void) { checkpointable = 1; }
+
+int darwin_guest_checkpointable(void) { return checkpointable; }
+
+// The worker's standard streams, or the ones it gave (darwin_guest_set_settings), are the guest's; a
+// closed one stays closed.
 static int install_standard_streams(void) {
     for (int fd = 0; fd < 3; ++fd) {
-        if (fcntl(fd, F_GETFD) < 0) continue;
+        int host = given ? given->streams[fd] : fd;
+        if (host < 0 || fcntl(host, F_GETFD) < 0) continue;
         GuestFdResource stream;
-        int error = darwin_checkpoint_memory_active() ? darwin_standard_file(fd, &stream) : darwin_stream_file(fd, &stream);
-        if (error || guest_fd_install(&task.files, fd, stream, 0) < 0) return -1;
+        int error = checkpointable ? darwin_standard_file(host, &stream) : darwin_stream_file(host, &stream);
+        if (error || guest_fd_install(&root.files, fd, stream, 0) < 0) return -1;
     }
     return 0;
 }
@@ -706,54 +832,57 @@ static int install_standard_streams(void) {
 static void process_lock_take(void *context) { pthread_mutex_lock(context); }
 static void process_unlock(void *context) { pthread_mutex_unlock(context); }
 
-int darwin_guest_init(GuestMemory *memory, int broker, const DarwinGuestEngine *engine,
+// The process lock, which a thread that runs no system call takes as a tracked lock
+// (kernel_lock_host): a checkpoint's control thread, the relay of the instance's doorbell. One for
+// every guest process of the host process.
+static KernelBlockHooks process_lock_hooks;
+
+int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, const DarwinGuestEngine *engine,
                       pthread_mutex_t *process_lock, int restoring) {
-    process = (KernelProcess){.machine = engine->machine, .abi = engine->abi, .host = &host_system,
-                              .memory = memory, .guest_host = &darwin_guest_host};
-    task.memory = memory;
+    root.process = (KernelProcess){.machine = engine->machine, .abi = engine->abi, .host = &host_system,
+                                   .memory = memory, .guest_host = &darwin_guest_host};
+    root.memory = memory;
+    root.space = space;
     task.broker = broker;
     task.engine = engine;
     task.lock = process_lock;
-    // The process lock, which a thread that runs no system call takes as a tracked lock
-    // (kernel_lock_host): a checkpoint's control thread, the relay of the instance's doorbell.
-    static KernelBlockHooks hooks;
-    hooks = (KernelBlockHooks){.unlock_before_sleep = process_unlock, .lock_after_sleep = process_lock_take,
-                               .ctx = process_lock};
-    kernel_locks_init(&process.locks, KERNEL_LOCKS_HOST);
-    process.locks.host = &hooks;
+    process_lock_hooks = (KernelBlockHooks){.unlock_before_sleep = process_unlock,
+                                            .lock_after_sleep = process_lock_take, .ctx = process_lock};
+    kernel_locks_init(&root.process.locks, KERNEL_LOCKS_HOST);
+    root.process.locks.host = &process_lock_hooks;
     // The worker attached its bootstrap thread before choosing the guest identity.
     if (current_thread) kernel_task_alone(&current_thread->task);
     for (size_t i = 0; i < 16; ++i)
-        task.rlimits[i][0] = task.rlimits[i][1] = UINT64_MAX;
-    task.rlimits[3][0] = memory->stack.size;
-    task.rlimits[7][0] = task.rlimits[7][1] = GUEST_FD_LIMIT;
-    guest_fd_table_init(&task.files);
+        root.rlimits[i][0] = root.rlimits[i][1] = UINT64_MAX;
+    root.rlimits[3][0] = memory->stack.size;
+    root.rlimits[7][0] = root.rlimits[7][1] = GUEST_FD_LIMIT;
+    guest_fd_table_init(&root.files);
     if (darwin_instance_shared_attach(&shared_instance, broker)) return -1;
     shared_instance.unix_sockets.block = &darwin_io_hooks;
-    process.instance = &shared_instance.instance;
-    process.pid = shared_instance.processes.self;
+    root.process.instance = &shared_instance.instance;
+    root.process.pid = shared_instance.processes.self;
     if (current_thread) {
-        kernel_task_set_tid(&current_thread->task, process.pid);
+        kernel_task_set_tid(&current_thread->task, root.process.pid);
         kernel_cred_start(&current_thread->task);
     }
-    memory->objects = process.instance->objects;
-    process.instance->unix_host_handle = unix_host_handle;
-    process.instance->open_handle = open_held_handle;
+    memory->objects = root.process.instance->objects;
+    root.process.instance->unix_host_handle = unix_host_handle;
+    root.process.instance->open_handle = open_held_handle;
     // The instance shares open socket descriptions. Addresses still use host loopback.
-    process.instance->loopback = NULL;
+    root.process.instance->loopback = NULL;
     if (!restoring) kernel_wake_service_arm(&shared_instance.wake, 1);
-    if (configure_egress(process.instance)) return -1;
+    if (configure_egress(root.process.instance)) return -1;
     inherit_ignored_signals();
-    kernel_process_sigchld_changed(&process);
-    kernel_signal_route_all(&process);
-    if (start_relay()) return -1;
+    kernel_process_sigchld_changed(&root.process);
+    kernel_signal_route_all(&root.process);
+    if (start_relay(&root)) return -1;
     // What other processes send it waits in the table, for the doorbell's relay to take.
-    kernel_wake_set_receiver(&shared_instance.wake, kernel_signal_relay, &process);
-    sockets = (GuestSockets){.memory = memory, .files = &task.files, .unlock = unlock_sockets, .lock = lock_sockets,
-                             .local_path = local_socket_path, .local_inode = local_socket_inode,
-                             .kernel_files = &task.kernel_files};
-    host_events_init_with_fd(&task.files, &darwin_io_hooks, darwin_file_poll_fd);
-    darwin_files_init(&(DarwinFileHost){.table = &task.files, .block = &darwin_io_hooks, .broker = broker,
+    kernel_wake_set_receiver(&shared_instance.wake, kernel_signal_relay, &root.process);
+    root.sockets = (GuestSockets){.memory = memory, .files = &root.files, .unlock = unlock_sockets, .lock = lock_sockets,
+                                  .local_path = local_socket_path, .local_inode = local_socket_inode,
+                                  .kernel_files = &root.kernel_files};
+    host_events_init_with_fd(&root.files, &darwin_io_hooks, darwin_file_poll_fd);
+    darwin_files_init(&(DarwinFileHost){.table = &root.files, .block = &darwin_io_hooks, .broker = broker,
                                         .broken_pipe = broken_pipe});
     return mount_file_systems() || (!restoring && install_standard_streams()) ? -1 : 0;
 }
@@ -772,7 +901,7 @@ static void remember_snapshot_mapping(const GuestFdResource *file, KernelObjectI
     while (*entry) {
         SnapshotMapping *mapping = *entry;
         if (kernel_object_same(mapping->object, object)) return;
-        if (!kernel_object_live(task.memory->objects, mapping->object)) {
+        if (!kernel_object_live(current()->memory->objects, mapping->object)) {
             *entry = mapping->next;
             free(mapping);
         } else {
@@ -780,7 +909,7 @@ static void remember_snapshot_mapping(const GuestFdResource *file, KernelObjectI
         }
     }
     char path[KERNEL_PATH_MAX];
-    if (kernel_files_describe_file(&task.kernel_files, file, path, sizeof(path))) return;
+    if (kernel_files_describe_file(&current()->kernel_files, file, path, sizeof(path))) return;
     size_t length = strlen(path) + 1;
     SnapshotMapping *mapping = malloc(sizeof(*mapping) + length);
     if (!mapping) return;
@@ -800,11 +929,11 @@ static int checkpoint_mapped_file(void *host, const GuestRegion *region, char *p
         msync((void *)(uintptr_t)region->start.value, region->size, MS_SYNC))
         return -darwin_linux_errno(errno);
     GuestFileDescription *description;
-    int error = kernel_files_open(&task.kernel_files, mapping->path, KOPEN_RDONLY | KOPEN_NONBLOCK, &description);
+    int error = kernel_files_open(&current()->kernel_files, mapping->path, KOPEN_RDONLY | KOPEN_NONBLOCK, &description);
     if (error) return error;
     const GuestFdResource *file = guest_file_resource(description);
     KernelObjectKey key;
-    error = kernel_object_key(task.memory->objects, region->object, &key);
+    error = kernel_object_key(current()->memory->objects, region->object, &key);
     if (!error) error = file->ops->stat ? file->ops->stat(file->metadata, status) : -LINUX_ENOTSUP;
     guest_file_release(description);
     if (error) return error;
@@ -822,23 +951,23 @@ static int64_t checkpoint_mapping_handle(const GuestFdResource *file, KernelObje
 }
 
 void darwin_guest_checkpoint_save(KernelSnapshotSave *save) {
-    save->process = &process;
-    save->files = &task.kernel_files;
+    save->process = &root.process;
+    save->files = &root.kernel_files;
     save->proc = &vfs.proc;
-    save->brk_start = task.image_base + task.image_size;
-    save->brk = task.brk;
+    save->brk_start = root.image_base + root.image_size;
+    save->brk = root.brk;
     save->mapped_file = checkpoint_mapped_file;
 }
 
 void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore) {
-    restore->process = &process;
-    restore->files = &task.kernel_files;
+    restore->process = &root.process;
+    restore->files = &root.kernel_files;
     restore->proc = &vfs.proc;
     restore->block = &darwin_io_hooks;
     restore->host_kinds = darwin_snapshot_files(&restore->host_kind_count);
     restore->mapped_file_handle = checkpoint_mapping_handle;
     restore->epolls = host_events_registry();
-    restore->required_pid = process.pid;
+    restore->required_pid = root.process.pid;
     restore->process_host = getpid();
 }
 
@@ -907,12 +1036,13 @@ static void collect_child_jobs(void) {
     }
 }
 
-// The SIGCHLD the table published for this process (KernelProcessTableHost.receive). Under the
-// process lock.
-static void receive_child_signals(void) {
+// The SIGCHLD the table published for `self` (KernelProcessTableHost.receive). Under the process
+// lock.
+static void receive_child_signals(DarwinGuestProcess *self) {
     enum { LINUX_SIGCHLD = 17 };
     pthread_mutex_lock(&threads_lock);
-    kernel_signal_receive_children(&shared_instance.processes, &process, child_signal_recipient(LINUX_SIGCHLD));
+    kernel_signal_receive_children(&shared_instance.processes, &self->process,
+                                   child_signal_recipient(self, LINUX_SIGCHLD));
     pthread_mutex_unlock(&threads_lock);
 }
 
@@ -922,12 +1052,15 @@ void darwin_guest_collect_children(void) {
     darwin_instance_shared_import(&shared_instance);
 }
 
-void darwin_guest_receive_child_signals(void) { receive_child_signals(); }
+// A wait of the calling process found a child (process_table.h, receive).
+void darwin_guest_receive_child_signals(void) { receive_child_signals(current()); }
 
+// The doorbell's relay: for each guest process of the host process (the list changes under the
+// process lock, which this holds).
 void darwin_guest_service_children(void) {
     pthread_mutex_lock(task.lock);
     darwin_guest_collect_children();
-    receive_child_signals();
+    for (DarwinGuestProcess *self = processes; self; self = self->next) receive_child_signals(self);
     pthread_mutex_unlock(task.lock);
 }
 
@@ -1006,6 +1139,10 @@ static int watch_host_child(pid_t host, int32_t guest, uint64_t identity) {
 // once it is set up) and the engine's state made one a fork can copy. In the child, the kqueue
 // and the watches are the parent's: it has no host children.
 static pid_t fork_host_child(sigset_t *mask) {
+    if (!darwin_host_abilities()->create_processes) {
+        errno = ENOSYS;
+        return -1;
+    }
     sigset_t all;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, mask);
@@ -1032,9 +1169,9 @@ static struct timeval usage_time(uint64_t ns) {
 }
 
 static int copy_guest_value(uint64_t address, void *value, size_t size, int writing) {
-    if (guest_memory_prefix(task.memory, (GuestAddress){address}, size, writing ? GUEST_WRITE : GUEST_READ) != size)
+    if (guest_memory_prefix(current()->memory, (GuestAddress){address}, size, writing ? GUEST_WRITE : GUEST_READ) != size)
         return -14;
-    void *guest = guest_memory_data(task.memory, address);
+    void *guest = guest_memory_data(current()->memory, address);
     if (writing) memcpy(guest, value, size);
     else memcpy(value, guest, size);
     return 0;
@@ -1068,16 +1205,20 @@ typedef struct {
 static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t protection, enum MemoryChange change,
                                    const DarwinMapping *mapping);
 
-static int64_t checkpoint_map(void *space, const uint64_t args[6], const MmSource *source) {
+// Whether core/mm keeps the guest's memory (window_memory.h), and its MmSpace then.
+static int memory_managed(void) { return current()->space && darwin_space_managed(current()->space); }
+static MmSpace memory_space(void) { return darwin_space_mm(current()->space); }
+
+static int64_t managed_map(void *space, const uint64_t args[6], const MmSource *source) {
     return mm_map(space, args, source);
 }
 
-static int64_t map_checkpoint_guest(const uint64_t args[6]) {
-    MmSpace space = darwin_checkpoint_memory_space(task.memory);
+static int64_t map_managed_guest(const uint64_t args[6]) {
+    MmSpace space = memory_space();
     if (args[3] & LINUX_MAP_ANONYMOUS) return mm_map(&space, args, NULL);
-    const GuestFdResource *resource = guest_fd_get(&task.files, (int)(uint32_t)args[4]);
+    const GuestFdResource *resource = guest_fd_get(&current()->files, (int)(uint32_t)args[4]);
     if (!resource) return -LINUX_EBADF;
-    if (kernel_tmpfs_is_memfd(resource)) return kernel_tmpfs_memfd_map(resource, args, checkpoint_map, &space);
+    if (kernel_tmpfs_is_memfd(resource)) return kernel_tmpfs_memfd_map(resource, args, managed_map, &space);
     int fd = darwin_file_mappable(resource);
     if (fd < 0) return -LINUX_ENODEV;
     struct stat status;
@@ -1090,23 +1231,23 @@ static int64_t map_checkpoint_guest(const uint64_t args[6]) {
     if ((args[3] & 0x0f) == 2) return mm_map(&space, args, &source);
     if (!source.writable && (args[2] & 2)) return -LINUX_EACCES;
     source.shared_no_write = !source.writable;
-    if (task.memory->objects)
+    if (current()->memory->objects)
         source.object = (KernelObjectKey){.kind = KERNEL_OBJECT_HOST_FILE, .key = {status.st_dev, status.st_ino}};
     int64_t mapped = mm_map(&space, args, &source);
-    if (mapped >= 0 && task.memory->objects)
-        remember_snapshot_mapping(resource, kernel_object_lookup(task.memory->objects, &source.object));
+    if (mapped >= 0 && current()->memory->objects)
+        remember_snapshot_mapping(resource, kernel_object_lookup(current()->memory->objects, &source.object));
     return mapped;
 }
 
 int darwin_guest_file(int fd) {
-    const GuestFdResource *file = guest_fd_get(&task.files, fd);
+    const GuestFdResource *file = guest_fd_get(&current()->files, fd);
     return file ? darwin_file_mappable(file) : -1;
 }
 
 static int64_t map_guest_backing(void *context, const uint64_t args[6], const MmSource *source) {
     GuestFdTable *files = context;
     DarwinMapping mapping = {.fd = -1};
-    size_t mask = task.memory->page_size - 1;
+    size_t mask = current()->memory->page_size - 1;
     if (!args[1] || args[1] > SIZE_MAX - mask) return -LINUX_EINVAL;
     uint64_t raw_flags = args[3];
     uint64_t sharing = raw_flags & 3u;
@@ -1163,42 +1304,42 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
             mapping.restrictions = GUEST_SHARED_NO_WRITE;
     }
 
-    if (is_fixed_noreplace && !mm_range_free(task.memory, args[0], size)) return -LINUX_EEXIST;
-    if (source && is_shared && task.memory->objects) {
-        int error = kernel_object_get(task.memory->objects, &source->object, &mapping.object);
+    if (is_fixed_noreplace && !mm_range_free(current()->memory, args[0], size)) return -LINUX_EEXIST;
+    if (source && is_shared && current()->memory->objects) {
+        int error = kernel_object_get(current()->memory->objects, &source->object, &mapping.object);
         if (error) return error;
     }
     if (is_fixed || is_fixed_noreplace) {
         enum MemoryChange mc = is_shared ? MEMORY_REPLACE_SHARED : MEMORY_REPLACE;
         int64_t result = change_guest_memory(args[0], size, args[2], mc, &mapping);
-        if (result) kernel_objects_unlisted(task.memory, mapping.object);
+        if (result) kernel_objects_unlisted(current()->memory, mapping.object);
         return result ? result : (int64_t)args[0];
     }
 
     int flags = (is_shared ? MAP_SHARED : MAP_PRIVATE) | (is_anon ? MAP_ANON : 0);
-    GuestRegion *regions = task.memory->region_count < SIZE_MAX / sizeof(GuestRegion) - 1
-        ? realloc(task.memory->regions, (task.memory->region_count + 1) * sizeof(*regions)) : NULL;
+    GuestRegion *regions = current()->memory->region_count < SIZE_MAX / sizeof(GuestRegion) - 1
+        ? realloc(current()->memory->regions, (current()->memory->region_count + 1) * sizeof(*regions)) : NULL;
     if (!regions) {
-        kernel_objects_unlisted(task.memory, mapping.object);
+        kernel_objects_unlisted(current()->memory, mapping.object);
         return -LINUX_ENOMEM;
     }
-    task.memory->regions = regions;
+    current()->memory->regions = regions;
     void *hint = is_anon ? (void *)(uintptr_t)args[0] : NULL;
-    void *address = darwin_guest_map(hint, size, darwin_protection(args[2]), flags, mapping.fd, (off_t)mapping.offset);
+    void *address = mmap(hint, size, darwin_protection(args[2]), flags, mapping.fd, (off_t)mapping.offset);
     if (address == MAP_FAILED) {
         int error = errno;
-        kernel_objects_unlisted(task.memory, mapping.object);
+        kernel_objects_unlisted(current()->memory, mapping.object);
         return -darwin_linux_errno(error);
     }
     unsigned permissions = guest_permissions(args[2]) | mapping.restrictions |
                            (is_anon ? GUEST_ANONYMOUS : 0) | (is_shared ? GUEST_SHARED : 0);
-    regions[task.memory->region_count++] = (GuestRegion){
+    regions[current()->memory->region_count++] = (GuestRegion){
         .start = {(uintptr_t)address}, .size = size, .permissions = permissions,
         .object = mapping.object, .offset = mapping.offset,
     };
-    kernel_object_mapping_added(task.memory, mapping.object, permissions);
+    kernel_object_mapping_added(current()->memory, mapping.object, permissions);
     // A new view of a shared object can write code the engine translated from another view.
-    if (is_shared) exec_invalidate(task.memory, (uintptr_t)address, size);
+    if (is_shared) exec_invalidate(current()->memory, (uintptr_t)address, size);
     return (intptr_t)address;
 }
 
@@ -1219,36 +1360,36 @@ static GuestRegion region_slice(GuestRegion region, uint64_t start, uint64_t siz
 
 static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t protection, enum MemoryChange change,
                                    const DarwinMapping *mapping) {
-    size_t mask = task.memory->page_size - 1;
+    size_t mask = current()->memory->page_size - 1;
     if ((start & mask) || size > SIZE_MAX - mask) return -22;
     if (!size) return change == MEMORY_PROTECT ? 0 : -22;
     if (!can_protect(protection)) return -13;
     size = (size + mask) & ~mask;
     if (size > UINT64_MAX - start) return -22;
     uint64_t end = start + size;
-    if (start < task.image_base + task.image_size && task.image_base < end) {
+    if (start < current()->image_base + current()->image_size && current()->image_base < end) {
         if (change != MEMORY_PROTECT) return -22;
     }
     int is_replace = (change == MEMORY_REPLACE || change == MEMORY_REPLACE_SHARED);
-    GuestMemory without_stack = *task.memory;
+    GuestMemory without_stack = *current()->memory;
     without_stack.stack.size = 0;
     if (is_replace) {
         if (!start) return -LINUX_EINVAL;
-        if (task.memory->stack.size &&
-            start < task.memory->stack.start.value + task.memory->stack.size &&
-            end > task.memory->stack.start.value)
+        if (current()->memory->stack.size &&
+            start < current()->memory->stack.start.value + current()->memory->stack.size &&
+            end > current()->memory->stack.start.value)
             return -LINUX_ENOMEM;
     } else {
         if (guest_memory_prefix(&without_stack, (GuestAddress){start}, size, 0) != size)
             return -12;
     }
-    size_t count = task.memory->region_count;
+    size_t count = current()->memory->region_count;
     if (count >= SIZE_MAX / sizeof(GuestRegion) - 3) return -12;
     GuestRegion *updated = malloc((count + 3) * sizeof(*updated));
     if (!updated) return -12;
     size_t used = 0;
     for (size_t index = 0; index < count; ++index) {
-        GuestRegion region = task.memory->regions[index];
+        GuestRegion region = current()->memory->regions[index];
         uint64_t low = region.start.value, high = low + region.size;
         if (low >= end || high <= start) {
             updated[used++] = region;
@@ -1277,16 +1418,16 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
         updated[used++] = (GuestRegion){.start = {start}, .size = size, .permissions = permissions,
                                         .object = mapping->object, .offset = mapping->offset};
     }
-    void *address = guest_memory_data(task.memory, start);
-    exec_invalidate(task.memory, start, size);
+    void *address = guest_memory_data(current()->memory, start);
+    exec_invalidate(current()->memory, start, size);
     int result;
     if (is_replace) {
         int mflags = MAP_FIXED | (change == MEMORY_REPLACE_SHARED ? MAP_SHARED : MAP_PRIVATE) |
                      (mapping->fd < 0 ? MAP_ANON : 0);
-        result = darwin_guest_map(address, (size_t)size, darwin_protection(protection), mflags,
+        result = mmap(address, (size_t)size, darwin_protection(protection), mflags,
                                  mapping->fd, (off_t)mapping->offset) == MAP_FAILED ? -1 : 0;
     } else if (change == MEMORY_UNMAP)
-        result = darwin_guest_unmap(address, (size_t)size);
+        result = munmap(address, (size_t)size);
     else
         result = mprotect(address, (size_t)size, darwin_protection(protection));
     if (result) {
@@ -1294,13 +1435,13 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
         free(updated);
         return -darwin_linux_errno(error);
     }
-    GuestRegion *old = task.memory->regions;
-    task.memory->regions = updated;
-    task.memory->region_count = used;
-    if (is_replace) kernel_object_mapping_added(task.memory, mapping->object, permissions);
+    GuestRegion *old = current()->memory->regions;
+    current()->memory->regions = updated;
+    current()->memory->region_count = used;
+    if (is_replace) kernel_object_mapping_added(current()->memory, mapping->object, permissions);
     for (size_t i = 0; change != MEMORY_PROTECT && i < count; ++i)
         if (old[i].start.value < end && old[i].start.value + old[i].size > start)
-            kernel_objects_unlisted(task.memory, old[i].object);
+            kernel_objects_unlisted(current()->memory, old[i].object);
     free(old);
     return 0;
 }
@@ -1309,10 +1450,10 @@ static int64_t mremap_guest(const uint64_t args[6]) {
     uint64_t old_addr = args[0], old_size = args[1], new_size = args[2], flags = args[3], new_addr = args[4];
     uint64_t a_old = 0, a_new = 0;
     unsigned perms = 0;
-    int err = mm_validate_mremap(task.memory, old_addr, old_size, new_size, flags, new_addr,
+    int err = mm_validate_mremap(current()->memory, old_addr, old_size, new_size, flags, new_addr,
                                  &a_old, &a_new, &perms);
     if (err) return err;
-    if (old_addr < task.image_base + task.image_size && task.image_base < old_addr + a_old)
+    if (old_addr < current()->image_base + current()->image_size && current()->image_base < old_addr + a_old)
         return -LINUX_EINVAL;
 
     unsigned prot = mm_linux_prot_from_perms(perms);
@@ -1329,19 +1470,19 @@ static int64_t mremap_guest(const uint64_t args[6]) {
     if (!fixed && a_new > a_old) {
         uint64_t tail = old_addr + a_old;
         uint64_t grow = a_new - a_old;
-        if (!darwin_checkpoint_memory_active() && mm_range_free(task.memory, tail, grow) &&
-            task.memory->region_count < SIZE_MAX / sizeof(GuestRegion) - 1) {
+        if (mm_range_free(current()->memory, tail, grow) &&
+            current()->memory->region_count < SIZE_MAX / sizeof(GuestRegion) - 1) {
             void *ext = mmap((void *)(uintptr_t)tail, (size_t)grow, darwin_protection(prot),
                              MAP_ANON | MAP_PRIVATE, -1, 0);
             if (ext == (void *)(uintptr_t)tail) {
-                GuestRegion *regions = realloc(task.memory->regions,
-                                               (task.memory->region_count + 1) * sizeof(*regions));
+                GuestRegion *regions = realloc(current()->memory->regions,
+                                               (current()->memory->region_count + 1) * sizeof(*regions));
                 if (!regions) {
                     munmap(ext, (size_t)grow);
                     return -LINUX_ENOMEM;
                 }
-                task.memory->regions = regions;
-                regions[task.memory->region_count++] =
+                current()->memory->regions = regions;
+                regions[current()->memory->region_count++] =
                     (GuestRegion){.start = {tail}, .size = grow, .permissions = guest_permissions(prot) | GUEST_ANONYMOUS};
                 return (int64_t)old_addr;
             }
@@ -1353,21 +1494,21 @@ static int64_t mremap_guest(const uint64_t args[6]) {
     uint64_t copy_len = a_old < a_new ? a_old : a_new;
     void *dest_ptr = MAP_FAILED;
     if (fixed) {
-        if (new_addr < task.image_base + task.image_size && task.image_base < new_addr + a_new)
+        if (new_addr < current()->image_base + current()->image_size && current()->image_base < new_addr + a_new)
             return -LINUX_EINVAL;
-        if (task.memory->stack.size &&
-            new_addr < task.memory->stack.start.value + task.memory->stack.size &&
-            new_addr + a_new > task.memory->stack.start.value)
+        if (current()->memory->stack.size &&
+            new_addr < current()->memory->stack.start.value + current()->memory->stack.size &&
+            new_addr + a_new > current()->memory->stack.start.value)
             return -LINUX_EINVAL;
         // Split/remove any overlapping regions at [new_addr, new_addr + a_new) and insert new region.
-        size_t count = task.memory->region_count;
+        size_t count = current()->memory->region_count;
         if (count >= SIZE_MAX / sizeof(GuestRegion) - 3) return -LINUX_ENOMEM;
         GuestRegion *updated = malloc((count + 3) * sizeof(*updated));
         if (!updated) return -LINUX_ENOMEM;
         size_t used = 0;
         uint64_t d_end = new_addr + a_new;
         for (size_t i = 0; i < count; ++i) {
-            GuestRegion r = task.memory->regions[i];
+            GuestRegion r = current()->memory->regions[i];
             uint64_t rl = r.start.value, rh = rl + r.size;
             if (rl >= d_end || rh <= new_addr) {
                 updated[used++] = r;
@@ -1380,46 +1521,46 @@ static int64_t mremap_guest(const uint64_t args[6]) {
             if (rl < new_addr) updated[used++] = (GuestRegion){.start = {rl}, .size = new_addr - rl, .permissions = r.permissions};
             if (rh > d_end) updated[used++] = (GuestRegion){.start = {d_end}, .size = rh - d_end, .permissions = r.permissions};
         }
-        exec_invalidate(task.memory, new_addr, a_new);
-        dest_ptr = darwin_guest_map((void *)(uintptr_t)new_addr, (size_t)a_new, PROT_READ | PROT_WRITE,
+        exec_invalidate(current()->memory, new_addr, a_new);
+        dest_ptr = mmap((void *)(uintptr_t)new_addr, (size_t)a_new, PROT_READ | PROT_WRITE,
                                    MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0);
         if (dest_ptr == MAP_FAILED) {
             int e = errno;
             free(updated);
             return -darwin_linux_errno(e);
         }
-        mm_copy_readable(task.memory, dest_ptr, old_addr, copy_len);
+        mm_copy_readable(current()->memory, dest_ptr, old_addr, copy_len);
         if (darwin_protection(prot) != (PROT_READ | PROT_WRITE))
             mprotect(dest_ptr, (size_t)a_new, darwin_protection(prot));
         updated[used++] = (GuestRegion){.start = {new_addr}, .size = a_new, .permissions = guest_permissions(prot) | GUEST_ANONYMOUS};
-        free(task.memory->regions);
-        task.memory->regions = updated;
-        task.memory->region_count = used;
+        free(current()->memory->regions);
+        current()->memory->regions = updated;
+        current()->memory->region_count = used;
         change_guest_memory(old_addr, a_old, 0, MEMORY_UNMAP, NULL);
         return (int64_t)new_addr;
     }
 
-    if (task.memory->region_count >= SIZE_MAX / sizeof(GuestRegion) - 1) return -LINUX_ENOMEM;
-    GuestRegion *regions = realloc(task.memory->regions, (task.memory->region_count + 1) * sizeof(*regions));
+    if (current()->memory->region_count >= SIZE_MAX / sizeof(GuestRegion) - 1) return -LINUX_ENOMEM;
+    GuestRegion *regions = realloc(current()->memory->regions, (current()->memory->region_count + 1) * sizeof(*regions));
     if (!regions) return -LINUX_ENOMEM;
-    task.memory->regions = regions;
-    dest_ptr = darwin_guest_map(NULL, (size_t)a_new, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    current()->memory->regions = regions;
+    dest_ptr = mmap(NULL, (size_t)a_new, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     if (dest_ptr == MAP_FAILED) return -darwin_linux_errno(errno);
-    mm_copy_readable(task.memory, dest_ptr, old_addr, copy_len);
+    mm_copy_readable(current()->memory, dest_ptr, old_addr, copy_len);
     if (darwin_protection(prot) != (PROT_READ | PROT_WRITE) &&
         mprotect(dest_ptr, (size_t)a_new, darwin_protection(prot))) {
         int e = errno;
-        darwin_guest_unmap(dest_ptr, (size_t)a_new);
+        munmap(dest_ptr, (size_t)a_new);
         return -darwin_linux_errno(e);
     }
-    task.memory->regions[task.memory->region_count++] =
+    current()->memory->regions[current()->memory->region_count++] =
         (GuestRegion){.start = {(uintptr_t)dest_ptr}, .size = a_new, .permissions = guest_permissions(prot) | GUEST_ANONYMOUS};
     change_guest_memory(old_addr, a_old, 0, MEMORY_UNMAP, NULL);
     return (int64_t)(uintptr_t)dest_ptr;
 }
 
 static int64_t guest_madvise(uint64_t start, uint64_t size, uint64_t advice) {
-    size_t mask = task.memory->page_size - 1;
+    size_t mask = current()->memory->page_size - 1;
     if ((start & mask) || size > SIZE_MAX - mask) return -22;
     if (advice != 4) {
         switch (advice) {
@@ -1445,11 +1586,11 @@ static int64_t guest_madvise(uint64_t start, uint64_t size, uint64_t advice) {
     }
     size = (size + mask) & ~mask;
     if (size > UINT64_MAX - start) return -22;
-    if (guest_memory_prefix(task.memory, (GuestAddress){start}, size, GUEST_ANONYMOUS) != size)
+    if (guest_memory_prefix(current()->memory, (GuestAddress){start}, size, GUEST_ANONYMOUS) != size)
         return -12;
     uint64_t end = start + size;
-    for (size_t index = 0; index < task.memory->region_count; ++index) {
-        GuestRegion region = task.memory->regions[index];
+    for (size_t index = 0; index < current()->memory->region_count; ++index) {
+        GuestRegion region = current()->memory->regions[index];
         uint64_t low = region.start.value, high = low + region.size;
         if (low >= end || high <= start) continue;
         uint64_t from = low > start ? low : start;
@@ -1458,8 +1599,8 @@ static int64_t guest_madvise(uint64_t start, uint64_t size, uint64_t advice) {
                          (region.permissions & GUEST_WRITE ? PROT_WRITE : 0);
         // The range is private anonymous memory owned by this worker. Replace
         // it with zero-fill pages while preserving its existing access rights.
-        exec_invalidate(task.memory, from, to - from);
-        if (mmap(guest_memory_data(task.memory, from), to - from, protection,
+        exec_invalidate(current()->memory, from, to - from);
+        if (mmap(guest_memory_data(current()->memory, from), to - from, protection,
                  MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED)
             return -darwin_linux_errno(errno);
     }
@@ -1467,7 +1608,7 @@ static int64_t guest_madvise(uint64_t start, uint64_t size, uint64_t advice) {
 }
 
 static int64_t guest_mincore(uint64_t start, uint64_t length, uint64_t vec_addr) {
-    size_t page = task.memory->page_size;
+    size_t page = current()->memory->page_size;
     size_t mask = page - 1;
     if (start & mask) return -22;
     if (!length) return 0;
@@ -1475,12 +1616,12 @@ static int64_t guest_mincore(uint64_t start, uint64_t length, uint64_t vec_addr)
     size_t aligned = (length + mask) & ~mask;
     if (aligned > UINT64_MAX - start) return -12;
     size_t npages = aligned / page;
-    if (guest_memory_prefix(task.memory, (GuestAddress){vec_addr}, npages, GUEST_WRITE) != npages)
+    if (guest_memory_prefix(current()->memory, (GuestAddress){vec_addr}, npages, GUEST_WRITE) != npages)
         return -14;
-    if (guest_memory_prefix(task.memory, (GuestAddress){start}, aligned, 0) != aligned)
+    if (guest_memory_prefix(current()->memory, (GuestAddress){start}, aligned, 0) != aligned)
         return -12;
-    char *vec = guest_memory_data(task.memory, vec_addr);
-    if (mincore(guest_memory_data(task.memory, start), aligned, vec) != 0)
+    char *vec = guest_memory_data(current()->memory, vec_addr);
+    if (mincore(guest_memory_data(current()->memory, start), aligned, vec) != 0)
         return -darwin_linux_errno(errno);
     for (size_t i = 0; i < npages; ++i)
         vec[i] = (char)(vec[i] & 1);
@@ -1507,12 +1648,15 @@ static int prepare_fork_poll_descriptions(GuestFdTable *files) {
 // inherits, registers it with the supervisor, which watches its end, and only then lets it go on:
 // the child waits for that before it takes the pid (kernel_process_forked).
 static int64_t fork_guest(KernelTask *caller, const uint64_t args[6]) {
+    // A host that creates no process runs every guest process in this one (darwin_guest_set_inprocess),
+    // and never comes here; without that, it has no fork to give.
+    if (!darwin_host_abilities()->create_processes) return -LINUX_ENOSYS;
     uint64_t flags = args[0];
     int32_t pid = (int32_t)args[5];
     KernelProcessTable *table = &shared_instance.processes;
     KernelPidRecord record;
     int64_t result = kernel_ptable_get(table, pid, &record);
-    if (!result) result = prepare_fork_poll_descriptions(&task.files);
+    if (!result) result = prepare_fork_poll_descriptions(&current()->files);
     if (result) return result;
     int ready[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, ready)) return -darwin_linux_errno(errno);
@@ -1529,7 +1673,7 @@ static int64_t fork_guest(KernelTask *caller, const uint64_t args[6]) {
         kernel_local_instance_forked(&shared_instance);
         kernel_process_forked(caller, pid, getpid(), 0);
         kernel_epoll_forked(host_events_registry());
-        kernel_files_after_fork(&task.kernel_files, 1);
+        kernel_files_after_fork(&current()->kernel_files, 1);
         darwin_futex_reset_after_fork();
         signals_after_fork(pid, 0, flags);
         pthread_sigmask(SIG_SETMASK, &previous, NULL);
@@ -1539,8 +1683,8 @@ static int64_t fork_guest(KernelTask *caller, const uint64_t args[6]) {
     close(ready[0]);
     result = child < 0 ? -darwin_linux_errno(error) : 0;
     int files = 0, objects = 0;
-    if (!result) files = !(result = kernel_files_fork_prepare(&task.kernel_files, pid, 0));
-    if (!result) objects = !(result = kernel_objects_fork(task.memory, pid, 0));
+    if (!result) files = !(result = kernel_files_fork_prepare(&current()->kernel_files, pid, 0));
+    if (!result) objects = !(result = kernel_objects_fork(current()->memory, pid, 0));
     if (!result) result = kernel_ptable_set_host(table, pid, child, 0);
     if (!result) result = watch_host_child(child, pid, record.identity);
     if (!result)
@@ -1563,8 +1707,8 @@ static int64_t fork_guest(KernelTask *caller, const uint64_t args[6]) {
                 break;
             }
         while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
-        if (objects) kernel_objects_fork(task.memory, pid, 1);
-        if (files) kernel_files_fork_prepare(&task.kernel_files, pid, 1);
+        if (objects) kernel_objects_fork(current()->memory, pid, 1);
+        if (files) kernel_files_fork_prepare(&current()->kernel_files, pid, 1);
     }
     return result < 0 ? result : child;
 }
@@ -1580,9 +1724,9 @@ static void become_inline_exec_worker(KernelTask *caller, int32_t guest) {
     shared_instance.processes.lock_host = getpid();
     kernel_local_instance_forked(&shared_instance);
     kernel_epoll_forked(host_events_registry());
-    guest_fd_table_after_fork(&task.files);
+    guest_fd_table_after_fork(&root.files);
 
-    for (DarwinGuestThread *thread = threads; thread; thread = thread->next) {
+    for (DarwinGuestThread *thread = root.threads; thread; thread = thread->next) {
         if (&thread->task == caller) continue;
         KernelVforkChild *other = kernel_vfork_child(thread->task.process);
         if (other) {
@@ -1593,13 +1737,13 @@ static void become_inline_exec_worker(KernelTask *caller, int32_t guest) {
     }
     KernelVforkChild *child = kernel_vfork_child(caller->process);
     kernel_vfork_unshare_files(child);
-    guest_fd_table_restore(&task.files, &child->files);
-    kernel_files_move(&task.kernel_files, &child->kernel_files);
-    kernel_seccomp_after_fork(&process, caller);
-    kernel_vfork_become(caller, &process, release_inline_copy);
+    guest_fd_table_restore(&root.files, &child->files);
+    kernel_files_move(&root.kernel_files, &child->kernel_files);
+    kernel_seccomp_after_fork(&root.process, caller);
+    kernel_vfork_become(caller, &root.process, release_inline_copy);
     caller->syscall_host = &darwin_guest_host;
 
-    kernel_files_after_fork(&task.kernel_files, 1);
+    kernel_files_after_fork(&root.kernel_files, 1);
     darwin_futex_reset_after_fork();
     signals_after_fork(guest, 1, 0);
     task.engine->forked();
@@ -1608,6 +1752,7 @@ static void become_inline_exec_worker(KernelTask *caller, int32_t guest) {
 // The guest has resolved execve in its old image. A native child waits behind
 // a gate while the parent binds the existing guest PID to its host PID.
 static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *installed) {
+    if (!darwin_host_abilities()->create_processes) return -LINUX_ENOSYS; // as fork_guest
     int32_t guest = caller->process->pid;
     int error = prepare_fork_poll_descriptions(files->table);
     if (error) return error;
@@ -1615,7 +1760,7 @@ static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *ins
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, ready)) return -darwin_linux_errno(errno);
     error = kernel_files_fork_prepare(files, guest, 0);
     int files_prepared = !error;
-    if (!error) error = kernel_objects_fork(task.memory, guest, 0);
+    if (!error) error = kernel_objects_fork(current()->memory, guest, 0);
     int memory_prepared = !error;
     KernelProcessTable *table = &shared_instance.processes;
     KernelPidRecord record;
@@ -1652,7 +1797,7 @@ static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *ins
                 }
             while (waitpid(host, NULL, 0) < 0 && errno == EINTR) {}
         }
-        if (memory_prepared) kernel_objects_fork(task.memory, guest, 1);
+        if (memory_prepared) kernel_objects_fork(current()->memory, guest, 1);
         if (files_prepared) kernel_files_fork_prepare(files, guest, 1);
         return error;
     }
@@ -1672,17 +1817,19 @@ static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *ins
     return host;
 }
 
+void darwin_guest_terminal_signal(int signal) { kernel_signal_from_terminal(&root.process, 0, signal); }
+
 void darwin_guest_on_exit(int status) {
     kernel_builtin_exit(&vfs);
-    kernel_tmpfs_rights_exit(process.instance);
+    kernel_tmpfs_rights_exit(root.process.instance);
     // A forked process's end is the supervisor's to attest, and its parent's worker imports it
     // (darwin_instance_shared_import): it leaves its CPU times. The first process, which the
     // supervisor started, reports its own.
     KernelPidRecord self;
-    if (!kernel_ptable_get(&shared_instance.processes, process.pid, &self) && self.parent) {
+    if (!kernel_ptable_get(&shared_instance.processes, root.process.pid, &self) && self.parent) {
         struct rusage own;
         if (!getrusage(RUSAGE_SELF, &own))
-            kernel_ptable_exit_usage(&shared_instance.processes, process.pid, usage_ns(own.ru_utime),
+            kernel_ptable_exit_usage(&shared_instance.processes, root.process.pid, usage_ns(own.ru_utime),
                                      usage_ns(own.ru_stime));
         return;
     }
@@ -1692,25 +1839,24 @@ void darwin_guest_on_exit(int status) {
 static int64_t guest_msync(uint64_t start, uint64_t length, uint64_t flags) {
     // Linux: MS_ASYNC=1, MS_INVALIDATE=2, MS_SYNC=4
     if ((flags & ~UINT64_C(7)) || (flags & 5u) == 5u) return -LINUX_EINVAL;
-    size_t mask = task.memory->page_size - 1;
+    size_t mask = current()->memory->page_size - 1;
     if (start & mask) return -LINUX_EINVAL;
     if (!length) return 0;
     if (length > SIZE_MAX - mask) return -LINUX_ENOMEM;
     size_t aligned = (length + mask) & ~mask;
     if (aligned > UINT64_MAX - start) return -LINUX_ENOMEM;
-    if (guest_memory_prefix(task.memory, (GuestAddress){start}, aligned, 0) != aligned)
+    if (guest_memory_prefix(current()->memory, (GuestAddress){start}, aligned, 0) != aligned)
         return -LINUX_ENOMEM;
     int dflags = ((flags & 1u) ? MS_ASYNC : 0) |
                  ((flags & 2u) ? MS_INVALIDATE : 0) |
                  ((flags & 4u) ? MS_SYNC : 0);
     if (!dflags) return 0;
-    return msync(guest_memory_data(task.memory, start), aligned, dflags) ? -darwin_linux_errno(errno) : 0;
+    return msync(guest_memory_data(current()->memory, start), aligned, dflags) ? -darwin_linux_errno(errno) : 0;
 }
 
 // KernelHostUsage: the host's own; a thread's is the process's (Darwin keeps none per thread here);
 // the children's, in an instance, what core counted of them as well as the host's.
 static int guest_usage(KernelTask *caller, int who, KernelRusage *out) {
-    (void)caller;
     int dwho = who == KERNEL_RUSAGE_CHILDREN ? RUSAGE_CHILDREN : RUSAGE_SELF;
     struct rusage ru;
     memset(&ru, 0, sizeof(ru));
@@ -1718,7 +1864,7 @@ static int guest_usage(KernelTask *caller, int who, KernelRusage *out) {
     if (dwho == RUSAGE_CHILDREN) {
         // The children the process waited for, as the table counts them.
         KernelPidRecord self;
-        if (!kernel_ptable_get(&shared_instance.processes, process.pid, &self)) {
+        if (!kernel_ptable_get(&shared_instance.processes, caller->process->pid, &self)) {
             ru.ru_utime = usage_time(self.children_user_ns);
             ru.ru_stime = usage_time(self.children_system_ns);
         }
@@ -1733,7 +1879,7 @@ static int64_t futex_guest(KernelTask *caller, const uint64_t args[6]) {
     uint32_t command = (uint32_t)args[1] & ~(uint32_t)(KERNEL_FUTEX_PRIVATE_FLAG | KERNEL_FUTEX_CLOCK_REALTIME);
     if ((command == KERNEL_FUTEX_WAIT || command == KERNEL_FUTEX_WAIT_BITSET) && kernel_signal_deliverable(caller))
         return -LINUX_EINTR;
-    return darwin_futex_tid(task.memory, task.lock, args, thread ? (uint32_t)thread->tid : 0);
+    return darwin_futex_tid(current()->memory, task.lock, args, thread ? (uint32_t)thread->tid : 0);
 }
 
 static int import_unix_file(int fd, mode_t mode, GuestFdResource *resource) {
@@ -1746,38 +1892,49 @@ static int import_unix_file(int fd, mode_t mode, GuestFdResource *resource) {
 
 static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint64_t args[6]) {
     if (op == GUEST_SENDMSG || op == GUEST_RECVMSG) {
-        const GuestFdResource *resource = guest_fd_get(&task.files, (int)(uint32_t)args[0]);
-        if (resource && guest_socket_is_local(*resource)) return darwin_unix_message(&sockets, op, args, import_unix_file);
+        const GuestFdResource *resource = guest_fd_get(&current()->files, (int)(uint32_t)args[0]);
+        if (resource && guest_socket_is_local(*resource)) return darwin_unix_message(&current()->sockets, op, args, import_unix_file);
     }
-    if (op >= GUEST_SOCKET && op <= GUEST_SENDMMSG) return guest_socket_operation(&sockets, op, args);
+    if (op >= GUEST_SOCKET && op <= GUEST_SENDMMSG) return guest_socket_operation(&current()->sockets, op, args);
     switch (op) {
     case GUEST_TIMERFD_CREATE:
-        return kernel_timerfd_create(&task.files, (int)(uint32_t)args[0], (unsigned)args[1]);
+        return kernel_timerfd_create(&current()->files, (int)(uint32_t)args[0], (unsigned)args[1]);
     case GUEST_TIMERFD_SET:
-        return kernel_timerfd_settime_guest(&task.files, task.memory, args);
+        return kernel_timerfd_settime_guest(&current()->files, current()->memory, args);
     case GUEST_TIMERFD_GET:
-        return kernel_timerfd_gettime_guest(&task.files, task.memory, args);
-    case GUEST_GETRANDOM: return darwin_guest_random(task.memory, args);
+        return kernel_timerfd_gettime_guest(&current()->files, current()->memory, args);
+    case GUEST_GETRANDOM: return darwin_guest_random(current()->memory, args);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY:
-        return linux_clock_operation(task.memory, op, args, darwin_sample_clock);
-    case GUEST_MSYNC: return guest_msync(args[0], args[1], args[2]);
+        return linux_clock_operation(current()->memory, op, args, darwin_sample_clock);
+    case GUEST_MSYNC:
+        if (memory_managed()) { // core/mm's, on the host's pieces of the range
+            MmSpace space = memory_space();
+            return mm_sync(&space, args[0], args[1], args[2]);
+        }
+        return guest_msync(args[0], args[1], args[2]);
     case GUEST_FUTEX: return futex_guest(kernel_task, args);
     case GUEST_YIELD:
-        exec_host_block(task.memory);
+        exec_host_block(current()->memory);
         pthread_mutex_unlock(task.lock);
         sched_yield();
         pthread_mutex_lock(task.lock);
-        exec_host_unblock(task.memory);
+        exec_host_unblock(current()->memory);
         return 0;
     case GUEST_PIPE: return pipe_guest(kernel_task->syscall_host->files, args[0], args[1]);
     case GUEST_MMAP:
-        return darwin_checkpoint_memory_active() ? map_checkpoint_guest(args)
+        return memory_managed() ? map_managed_guest(args)
                                                  : map_guest(kernel_task->syscall_host->files, args);
-    case GUEST_MADVISE: return guest_madvise(args[0], args[1], args[2]);
-    case GUEST_MINCORE: return guest_mincore(args[0], args[1], args[2]);
+    case GUEST_MADVISE: case GUEST_MINCORE:
+        if (memory_managed()) { // core/mm's, on the host's pieces of the range (guest_advice.h)
+            MmSpace space = memory_space();
+            if (op == GUEST_MADVISE) return mm_advise(&space, args[0], args[1], args[2]);
+            return mm_mincore(&space, args[0], args[1], args[2]);
+        }
+        if (op == GUEST_MADVISE) return guest_madvise(args[0], args[1], args[2]);
+        return guest_mincore(args[0], args[1], args[2]);
     case GUEST_MPROTECT: case GUEST_MUNMAP: case GUEST_MREMAP: {
-        if (darwin_checkpoint_memory_active()) {
-            MmSpace space = darwin_checkpoint_memory_space(task.memory);
+        if (memory_managed()) {
+            MmSpace space = memory_space();
             if (op == GUEST_MPROTECT) return mm_protect(&space, args[0], args[1], args[2]);
             if (op == GUEST_MUNMAP) return mm_unmap(&space, args[0], args[1]);
             return mm_remap(&space, args);
@@ -1787,40 +1944,48 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
         return mremap_guest(args);
     }
     case GUEST_MEMFD_CREATE: return memfd_create_guest(args[0], args[1]);
-    case GUEST_BRK: return (int64_t)task.brk;
+    case GUEST_BRK: return (int64_t)current()->brk;
     case GUEST_FORK: {
-        if (darwin_checkpoint_memory_active()) return -LINUX_ENOTSUP;
+        if (checkpointable) return -LINUX_ENOTSUP;
         // A copy of the process: core runs a vfork as one here (GuestHost.clone_fs_vfork).
         const uint64_t fork_flags = KERNEL_CLONE_PARENT_SETTID | KERNEL_CLONE_CHILD_SETTID |
                                     KERNEL_CLONE_CHILD_CLEARTID | KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID |
                                     KERNEL_CSIGNAL | KERNEL_CLONE_PARENT | KERNEL_CLONE_CLEAR_SIGHAND;
         if (args[0] & ~fork_flags) return -LINUX_EINVAL;
         if (args[1] && ((args[1] & 15) || args[1] < 16 ||
-            guest_memory_prefix(task.memory, (GuestAddress){args[1] - 16}, 16, GUEST_WRITE) != 16))
+            guest_memory_prefix(current()->memory, (GuestAddress){args[1] - 16}, 16, GUEST_WRITE) != 16))
             return -LINUX_EFAULT;
+        // The child in this host process (refactor/22-single-process.md, section 15), the pid
+        // core made for it in args[5].
+        if (inprocess) {
+            KernelCloneArgs request = {.flags = args[0], .stack = args[1], .parent_tid = args[2],
+                                       .child_tid = args[3], .tls = args[4]};
+            return kernel_inprocess_fork(inprocess, kernel_task, kernel_task->syscall_host, &request,
+                                         (int32_t)args[5]);
+        }
         return fork_guest(kernel_task, args);
     }
     case GUEST_EXECVE: return exec_guest(kernel_task, args);
     case GUEST_RLIMIT: {
         int32_t pid = (int32_t)args[0];
         uint32_t res = (uint32_t)args[1];
-        if (pid && pid != process.pid) return -LINUX_EPERM;
+        if (pid && pid != kernel_task->process->pid) return -LINUX_EPERM;
         if (res >= 16) return -LINUX_EINVAL;
         if (args[3]) {
-            if (copy_guest_value(args[3], task.rlimits[res], sizeof(task.rlimits[res]), 1))
+            if (copy_guest_value(args[3], current()->rlimits[res], sizeof(current()->rlimits[res]), 1))
                 return -LINUX_EFAULT;
         }
         if (args[2]) {
             uint64_t lim[2];
             if (copy_guest_value(args[2], lim, sizeof(lim), 0)) return -LINUX_EFAULT;
             if (lim[0] > lim[1]) return -LINUX_EINVAL;
-            if (lim[1] > task.rlimits[res][1] && !kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_SYS_RESOURCE))
+            if (lim[1] > current()->rlimits[res][1] && !kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_SYS_RESOURCE))
                 return -LINUX_EPERM;
-            task.rlimits[res][0] = lim[0];
-            task.rlimits[res][1] = lim[1];
+            current()->rlimits[res][0] = lim[0];
+            current()->rlimits[res][1] = lim[1];
             if (res == 7) { // RLIMIT_NOFILE
                 int cap = lim[0] >= GUEST_FD_LIMIT ? GUEST_FD_LIMIT : (int)lim[0];
-                guest_fd_set_limit(&task.files, cap);
+                guest_fd_set_limit(&current()->files, cap);
             }
         }
         return 0;
@@ -1846,16 +2011,97 @@ int64_t darwin_inline_child_operation(KernelTask *caller, GuestOperation op, con
 static int64_t map_file(KernelTask *caller, const GuestFdResource *file, const uint64_t args[6]) {
     (void)caller;
     if (!kernel_tmpfs_is_memfd(file)) return -LINUX_ENODEV;
-    if (!darwin_checkpoint_memory_active()) return kernel_tmpfs_memfd_map(file, args, map_guest_backing, &task.files);
-    MmSpace space = darwin_checkpoint_memory_space(task.memory);
-    return kernel_tmpfs_memfd_map(file, args, checkpoint_map, &space);
+    if (!memory_managed()) return kernel_tmpfs_memfd_map(file, args, map_guest_backing, &current()->files);
+    MmSpace space = memory_space();
+    return kernel_tmpfs_memfd_map(file, args, managed_map, &space);
 }
 
 GuestHost darwin_guest_host = {
     .usage = guest_usage,
     .clock = darwin_sample_clock,
-    .files = &task.files, .kernel_files = &task.kernel_files, .operation = operation, .events = &host_events,
+    .files = &root.files, .kernel_files = &root.kernel_files, .operation = operation, .events = &host_events,
     .map_file = map_file,
 };
 
-const GuestSockets *darwin_guest_sockets(void) { return &sockets; }
+// ---- Guest processes in this host process (refactor/22-single-process.md, section 15) ------------
+//
+// The machinery is core's (core/task/inprocess.h); the worker fills KernelInprocessOps from these and
+// its engine's. A process here is what darwin_guest_init makes of the root, for another guest process:
+// its KernelProcess (core fills its state, kernel_process_fork_state), its descriptors and file state
+// over the same file systems, its GuestHost and sockets over them, its signals' relay. Its memory and
+// its threads are the engine's. All of them share the host process's lock (KERNEL_LOCKS_HOST): the
+// engine's lock, which each system call holds.
+
+const GuestHost *darwin_guest_host_of(const KernelProcess *process) {
+    DarwinGuestProcess *self = owner_of(process);
+    return self == &root ? &darwin_guest_host : &self->host;
+}
+
+const GuestSockets *darwin_guest_sockets_of(const KernelProcess *process) { return &owner_of(process)->sockets; }
+
+void darwin_guest_set_inprocess(KernelInprocess *set) {
+    inprocess = set;
+    // Each process takes what the table queued for it, and the host's signals are caught whatever
+    // the root does with them (route_signal).
+    kernel_wake_set_receiver(&shared_instance.wake, kernel_process_set_relay, &set->set);
+    kernel_signal_route_all(&root.process);
+}
+
+int darwin_guest_process_new(const KernelProcess *creator, GuestMemory *memory, DarwinGuestSpace *space,
+                             KernelProcess **out, GuestFdTable **files, KernelFiles **kernel_files) {
+    const KernelProcess *model = &owner_of(creator)->process;
+    DarwinGuestProcess *self = calloc(1, sizeof(*self));
+    if (!self) return -LINUX_ENOMEM;
+    self->process = (KernelProcess){.machine = model->machine, .abi = model->abi, .host = &host_system,
+                                    .memory = memory, .instance = model->instance, .guest_host = &self->host};
+    kernel_locks_init(&self->process.locks, KERNEL_LOCKS_HOST);
+    self->process.locks.host = &process_lock_hooks;
+    memory->objects = model->instance->objects;
+    self->memory = memory;
+    self->space = space;
+    // Its limits are the creator's, as a fork's and an execve's are.
+    memcpy(self->rlimits, owner_of(creator)->rlimits, sizeof(self->rlimits));
+    self->host = darwin_guest_host;
+    self->host.files = &self->files;
+    self->host.kernel_files = &self->kernel_files;
+    self->sockets = root.sockets;
+    self->sockets.memory = memory;
+    self->sockets.files = &self->files;
+    self->sockets.kernel_files = &self->kernel_files;
+    if (start_relay(self)) {
+        free(self);
+        return -LINUX_EAGAIN;
+    }
+    pthread_mutex_lock(&threads_lock);
+    self->next = root.next;
+    root.next = self;
+    pthread_mutex_unlock(&threads_lock);
+    *out = &self->process;
+    *files = &self->files;
+    *kernel_files = &self->kernel_files;
+    return 0;
+}
+
+void darwin_guest_process_forked(KernelProcess *child, const KernelProcess *parent) {
+    DarwinGuestProcess *self = owner_of(child), *from = owner_of(parent);
+    self->brk = from->brk;
+    self->image_base = from->image_base;
+    self->image_size = from->image_size;
+}
+
+void darwin_guest_process_free(KernelProcess *process) {
+    DarwinGuestProcess *self = owner_of(process);
+    if (self == &root) return;
+    stop_relay(self);
+    pthread_mutex_lock(&threads_lock);
+    for (DarwinGuestProcess **link = &root.next; *link; link = &(*link)->next)
+        if (*link == self) {
+            *link = self->next;
+            break;
+        }
+    pthread_mutex_unlock(&threads_lock);
+    // A signalfd another process inherited may still name the process (core/task/signalfd.h).
+    if (!self->process.signalfds) free(self);
+}
+
+

@@ -4,7 +4,7 @@
 // The memory the processes of an instance share for the execution engine's translations
 // (refactor/27-shared-translations.md): which blocks are translated already, where their code is
 // in the banks every process has at the same address, and how much of those banks is handed out.
-// Its layout is the engine's (engine/shadow/x86_64_share.h); core only keeps it in the instance's
+// Its layout is the engine's (engine/shadow/share.h, ShadowShareArea); core only keeps it in the instance's
 // shared memory (core/instance/instance.h, KernelInstanceShared) with the lock word that guards its
 // changes, and knows nothing of what it holds.
 //

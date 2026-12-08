@@ -3,6 +3,7 @@
 // branch/call/return, so no temporary register is borrowed to take snapshots.
 
 #define ENGINE_TEST_NAME "engine_control_flow_diff"
+#include "engine_tier.h"
 #include "engine_reference.h"
 
 enum { SLOT_BYTES = FN_PAGE_SIZE * 3, MODE_SLOTS = 192, MODE_BYTES = SLOT_BYTES * MODE_SLOTS };
@@ -208,6 +209,7 @@ static void seed_program(const Program *p, unsigned seed) {
 }
 
 int main(void) {
+    engine_tier_start();
     engine_host_map(2 * MODE_BYTES);
     init_programs();
     GuestRegion regions[] = {

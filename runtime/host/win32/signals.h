@@ -23,6 +23,11 @@ int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block,
                          int64_t (*start_exec)(KernelTask *task, int32_t pid, const struct KernelHandoff *record,
                                               struct KernelExecStart *start));
 
+// HostProc.end_alone, for a host process that runs several guest processes
+// (refactor/22-single-process.md, section 15): `end_alone` says whether a default action that ends
+// `process` ends it alone, and ends it so. Every guest process of the worker has the same host.
+void windows_signals_set_end_alone(int (*end_alone)(KernelProcess *process, int signal));
+
 // The names of what the instance's processes share by name (the process table's events,
 // host/win32/children.h): NAME in the namespace the prefix begins. A worker's is
 // "Local\", which Windows puts in the namespace of the worker's AppContainer; the broker, which
@@ -38,6 +43,12 @@ enum { WINDOWS_SIGNAL_EXIT = 0x4c000000 };
 static inline unsigned windows_signal_exit_code(int signal) { return WINDOWS_SIGNAL_EXIT | (unsigned)signal; }
 static inline int windows_exit_signal(unsigned code) {
     return (code & ~0x7fu) == WINDOWS_SIGNAL_EXIT ? (int)(code & 0x7f) : 0;
+}
+// The Linux wait status of a worker that ended with exit code `code`: the signal that ended it, or
+// the status its guest exited with (which a worker's exit code is, kept to eight bits).
+static inline int windows_wait_status(unsigned code) {
+    int signal = windows_exit_signal(code);
+    return signal ? signal : (int)((code & 0xff) << 8);
 }
 
 #endif

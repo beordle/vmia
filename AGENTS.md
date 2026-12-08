@@ -62,7 +62,7 @@ same file restores in the Windows x64 worker (`runtime/refactor/11-snapshot.md`,
 | `--upper DIR` | writable upper directory over a read-only root (overlay) |
 | `-v HOST:GUEST[:ro]` | a host directory inside the guest |
 | `-w DIR`, `-e NAME[=VALUE]`, `--user UID[:GID]` | working directory, environment, identity |
-| `--name NAME` | the name `vmia snapshot` and `vmia stop` find the instance by |
+| `--name NAME` | the name `vmia exec`, `vmia snapshot` and `vmia stop` find the instance by |
 | `--cpu BASELINE\|host` | CPU the guest sees: `x86-64-v2`, `x86-64-v3-crypto`, …; default: the best named one the host has; `host` cannot be snapshotted for another machine |
 | `--egress SETTING` | `deny`, `socks5://HOST:PORT` or `http://HOST:PORT`; default is direct |
 | `-p HOST_PORT:GUEST_PORT` | publish a guest port on the host |
@@ -72,8 +72,28 @@ same file restores in the Windows x64 worker (`runtime/refactor/11-snapshot.md`,
 The only environment variable vmia reads is `VMIA_HOME`, its state directory (default `~/.vmia`):
 the sockets of named instances and the translations kept between runs.
 
-`vmia ps` lists the running instances that have a name, and `vmia stop NAME` ends one. On Linux,
-`shell`, `exec`, images and `-d` are not there yet: vmia says so and exits.
+`vmia ps` lists the running instances that have a name, and `vmia stop NAME` ends one.
+`vmia exec [-i] [-w DIR] [-e ...] [--user ...] NAME PROGRAM [ARG...]` starts one more process in a
+named instance, as `docker exec` does: it has no parent there and a session of its own, its
+environment is built as `vmia run` builds one (not the instance's), stdin is `/dev/null` unless
+`-i`, and its exit status is vmia's. `-t` is not there yet, nor is `exec` on macOS; on Windows
+it has run under wine only (`runtime/refactor/31-cli.md`, section 5.1). On Linux, images (but the
+default environment's) and `-d` are not there yet: vmia says so and exits.
+
+### The default environment: `vmia shell`
+
+```sh
+/tmp/vmia/vmia                                   # a login shell (/bin/sh -l) in /root
+/tmp/vmia/vmia shell -- apk add tree             # a command; names are looked up in the guest's PATH
+/tmp/vmia/vmia shell tree --version              # the package is still there
+```
+
+`vmia shell` is `vmia run --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/packages
+-v $VMIA_HOME/home:/root -w /root` and takes `run`'s options but `--root` and `--upper`
+(`runtime/refactor/31-cli.md` section 2.1). On first use it fetches the Alpine 3.21.3 minirootfs
+with the host's `curl`, checks its SHA-256 and unpacks it with the host's `tar`. Offline, install
+the image from a file instead: `vmia import /tmp/alpine.tar.gz`. Tests do not use the network:
+they point `images/default/rootfs` at `VMIA_TEST_ROOTFS`. On Windows the image is not fetched yet.
 
 ## What runs where
 
@@ -83,8 +103,11 @@ the sockets of named instances and the translations kept between runs.
 | macOS Apple Silicon | AArch64, and x86-64 through Rosetta | `runtime/build.sh`, `runtime/macos/build_cli.sh` (needs Xcode) | runs on a Mac only; from Linux it can be compiled, not run |
 | Windows x64 | x86-64 | `runtime/tools/build_windows.sh` (zig) | runs under wine from Linux; native Windows results are not recorded yet |
 | Windows ARM64 | AArch64 | `runtime/tools/build_windows.sh --arch aarch64` | links; has not been run |
+| iOS (in an app) | AArch64 | check G (`ios-aarch64-worker`, a static library; `worker/ios_aarch64.h`) | compiles for aarch64-ios against zig's Darwin headers; has not been run, and needs the threaded tier to run on a device (`runtime/refactor/06-hosts.md` section 6.4) |
 
-Per-capability results: `tests/elf-runtime/BASELINE.md`. There is no iOS or Android host.
+Per-capability results: `tests/elf-runtime/BASELINE.md`. There is no Android host. macOS and iOS are one
+Darwin host (`host/darwin/`): what differs is what the host lets the worker do (create processes,
+generate code), decided at run time (`host/darwin/host_abilities.h`), not `#if TARGET_OS_*`.
 
 Two trees exist. `runtime/` is the current runtime, and all new work goes there. `runtime/legacy/`
 is the compatibility runtime behind the packaged desktop builds in `README.md` (the `vmia`

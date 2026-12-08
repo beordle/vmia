@@ -1,8 +1,9 @@
 #ifndef ELF_RUNTIME_CORE_FD_SHARED_STATUS_H
 #define ELF_RUNTIME_CORE_FD_SHARED_STATUS_H
 
-// The open file description of a file that is nothing but what it is and its status flags: a
-// device of /dev (core/fs/devfs.c), a signalfd (core/task/signalfd.c).
+// The open file description of a file that is nothing but what it is and its status flags (and,
+// for one that has it, its position): a device of /dev (core/fs/devfs.c), a signalfd
+// (core/task/signalfd.c), /proc/PID/mem (core/fs/proc_mem.c).
 //
 // fork, SCM_RIGHTS and exec give another process the description itself, which Linux keeps as
 // one: a change of its flags (F_SETFL O_NONBLOCK) is seen through every descriptor of it, and a
@@ -25,6 +26,7 @@ struct Instance;
 typedef struct {
     unsigned flags;     // until shared
     uint64_t identity;  // until shared
+    uint64_t position;  // until shared
     KernelObjects *objects;
     KernelObjectId id;  // once shared, the description
     KernelDescriptionStatus *status;
@@ -39,6 +41,9 @@ unsigned kernel_shared_status_flags(const KernelSharedStatus *status);
 void kernel_shared_status_set_flags(KernelSharedStatus *status, unsigned mask, unsigned flags);
 uint64_t kernel_shared_status_identity(const KernelSharedStatus *status);
 void kernel_shared_status_set_identity(KernelSharedStatus *status, uint64_t identity);
+// The description's position, for a file that has one (KernelDescriptionStatus.position).
+uint64_t kernel_shared_status_position(const KernelSharedStatus *status);
+void kernel_shared_status_set_position(KernelSharedStatus *status, uint64_t position);
 
 // KernelFileOps.share: the description, made with `create` when it is not shared yet. 1 with *id,
 // 0 when it is not shared and `create` is 0 (or the process has no instance to share it in), or a

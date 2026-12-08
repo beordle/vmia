@@ -99,6 +99,9 @@ struct Instance {
     KernelChannels *channels;
     KernelMountSpace *mounts;
     KernelFuseShared *fuse;
+    // This process's opens of /dev/fuse (core/fs/fuse/dev.h), which the listener of its view of
+    // the channels wakes. NULL: the device does not open.
+    KernelFuseDevices *fuse_devices;
     // The keepers of the instance's host processes (above).
     KernelKeepers *keepers;
     // The instance's file leases (core/instance/lease.h), under the lock word in the table.
@@ -177,16 +180,28 @@ struct Instance {
     // Native transports retained by the broker for an open socket description's lifetime.
     int (*pin_socket)(Instance *instance, KernelObjectId description, uintptr_t socket);
     void (*reap_sockets)(Instance *instance);
+    // The broker this host process runs itself, where every process of the instance lives in it
+    // (core/instance/broker_role.h, the in-process transport): what the members above reach. NULL
+    // where the broker is a host process of its own, or there is none.
+    struct KernelBroker *broker;
     KernelSharedFifos *fifos;
     // This process's view of the instance's perf events (core/perf/perf.h).
     KernelPerf *perf;
     const KernelFifoInodeOps *fifo_inodes;
     KernelPipePayloads *pipe_payloads;
-    // Optional host commitment of newly used pages in a reserved pipe payload.
-    int (*commit_pipe_payload)(void *bytes, size_t size);
+    // Optional: makes [bytes, bytes + size) of the instance's memory usable, where the host reserves
+    // the part after KernelInstanceShared.payloads and commits it as it is used (Windows): the pipe
+    // buffers, the transfer blocks (KernelTransferBlocks). Committing what is committed keeps it.
+    int (*commit_reserved)(void *bytes, size_t size);
     // signal_send (ARCHITECTURE.md) joins when its caller moves here: the macOS worker's signals
     // with its remote implementation.
 };
+
+// The view of the instance's perf events that the hooks of `process` read (core/perf/perf.h):
+// NULL for a process without an instance (a test's).
+static inline KernelPerf *kernel_process_perf(const KernelProcess *process) {
+    return process->instance ? process->instance->perf : NULL;
+}
 
 // ---- The instance in memory its processes map (core/instance/instance_local.c) ---------------------------
 
@@ -255,6 +270,9 @@ typedef struct {
     KernelChannelPayloads payloads;
     // Last so a Windows instance can commit everything before the pipe buffers at startup.
     KernelPipePayloads pipe_payloads;
+    // Transient too, reserved as the pipe buffers: the bytes of requests to another process
+    // (core/instance/process_table.h, KernelRemoteRequest), committed a block at a time.
+    KernelTransferBlocks transfers;
     // Host state, after the pipe buffers so that a Windows instance leaves it reserved, and commits
     // it only when its processes share translations: their index (core/instance/code_share.h).
     KernelCodeShareArea code_share_area;
@@ -269,6 +287,7 @@ typedef struct {
     KernelDnsMapAccess dns_map; // Instance.dns_map: shared->dns under shared->dns_lock
     KernelProcessTable processes;
     KernelChannels channels;
+    KernelFuseDevices fuse_devices;
     KernelWake wake;
     KernelUnix unix_sockets;
     KernelObjects objects;

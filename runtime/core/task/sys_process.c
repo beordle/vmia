@@ -1,6 +1,7 @@
 #include "core/task/sys_process.h"
 #include "core/task/timer.h"
 #include "core/task/sys_cred.h"
+#include "core/task/signalfd.h"
 #include "core/linux_errno.h"
 #include "core/event/futex.h"
 #include "core/instance/instance.h"
@@ -15,6 +16,7 @@
 #include "core/event/park.h"
 #include "core/task/vfork.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -45,6 +47,50 @@ int kernel_process_start(KernelTask *task, int64_t host, int64_t host_thread, co
     return 0;
 }
 
+int32_t kernel_process_reserve_outside(KernelProcessTable *table) {
+    return kernel_ptable_add_process(table, 0, 0, LINUX_SIGCHLD, 0, 0, NULL);
+}
+
+int32_t kernel_process_admit_outside(KernelProcessTable *table, const void *request, size_t size, char *message,
+                                     size_t capacity) {
+    ControlExec exec;
+    KernelIdentity identity;
+    int32_t error = kernel_control_exec_decode(request, size, &exec);
+    if (error) {
+        snprintf(message, capacity, "the request is not one");
+        return error;
+    }
+    if (exec.user && kernel_identity_parse(exec.user, &identity)) {
+        snprintf(message, capacity, "--user %s is not UID or UID:GID", exec.user);
+        error = -LINUX_EINVAL;
+    }
+    kernel_control_exec_free(&exec);
+    if (error) return error;
+    int32_t pid = kernel_process_reserve_outside(table);
+    if (pid < 0) snprintf(message, capacity, "the instance has no room for another process");
+    return pid;
+}
+
+int kernel_process_enter_outside(KernelTask *task, KernelFiles *files, const ControlExec *exec, KernelExec *program,
+                                 char *message, size_t capacity) {
+    KernelIdentity identity;
+    KernelCredentials cred = *kernel_cred_initial();
+    if (exec->user && !kernel_identity_parse(exec->user, &identity)) cred = kernel_cred_make(identity.uid, identity.gid);
+    kernel_cred_commit(task, &cred);
+    KernelTask *was = kernel_current;
+    kernel_current = task; // the credentials that look up the directory and open the program
+    const char *cwd = exec->cwd ? exec->cwd : "/";
+    int error = kernel_files_chdir(files, cwd);
+    if (error) {
+        snprintf(message, capacity, "-w %s", cwd);
+    } else if ((error = kernel_exec_search(files, exec->argv[0], exec->argc, (char *const *)exec->argv, exec->envc,
+                                         (char *const *)exec->env, program))) {
+        snprintf(message, capacity, "cannot run %s", exec->argv[0]);
+    }
+    kernel_current = was;
+    return error;
+}
+
 void kernel_process_show(KernelProcess *process, const KernelExec *program) {
     KernelProcessTable *table = kernel_process_table(process);
     if (table && process->pid > 0)
@@ -52,6 +98,7 @@ void kernel_process_show(KernelProcess *process, const KernelExec *program) {
 }
 
 void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t host_thread) {
+    kernel_cpu_forked(task->process);
     KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) return;
     task->process->pid = table->self = pid;
@@ -229,6 +276,9 @@ void kernel_process_exit(KernelProcess *process, int32_t status) {
     kernel_timers_release(process);
     KernelProcessTable *table = kernel_process_table(process);
     if (table) {
+        // What it used, for its parent (RUSAGE_CHILDREN, wait4, SIGCHLD), before it is waitable.
+        KernelCpuTime used;
+        if (!kernel_process_cpu(process, &used)) kernel_ptable_exit_usage(table, process->pid, used.user_ns, used.system_ns);
         kernel_instance_file_locks_reap(process->instance, process->pid);
         kernel_sysv_process_exit(process->instance, process->pid);
         kernel_ptable_exit(table, process->pid, status);
@@ -709,4 +759,40 @@ void kernel_terminal_typed(KernelTask *task, const GuestFdResource *resource, co
 int kernel_terminal_signal_reaches(const KernelProcess *process, uint32_t terminal) {
     const KernelProcessTable *table = kernel_process_table(process);
     return !table || !terminal || kernel_ptable_in_foreground(table, process->pid, terminal);
+}
+
+// ---- A fork child in the host process that forks (refactor/22-single-process.md, section 15) -----
+
+int kernel_process_fork_state(KernelTask *task, const GuestHost *host, KernelProcess *child, KernelTask *child_task,
+                              GuestFdTable *table, KernelFiles *files, uint64_t flags) {
+    KernelProcess *parent = task->process;
+    guest_fd_table_init(table);
+    int error = kernel_files_inherit(host->kernel_files, files, table, 0);
+    if (error) return error;
+    guest_fd_table_copy(host->files, table);
+    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1))
+        if (kernel_pidfd_cloning(guest_fd_get(table, fd))) guest_fd_close(table, fd);
+    kernel_signal_inherit_actions(child, parent);
+    if (flags & KERNEL_CLONE_CLEAR_SIGHAND) kernel_signal_clear_actions(child->actions);
+    child->machine = parent->machine;
+    child->abi = parent->abi;
+    child->host = parent->host;
+    child->instance = parent->instance;
+    // A host that keeps a process's futex words with its own futex table gave the child its own.
+    if (!child->futex_words) child->futex_words = parent->futex_words;
+    child->vdso_sigreturn = parent->vdso_sigreturn;
+    child->signal_layout = parent->signal_layout;
+    atomic_store(&child->ignored, atomic_load(&parent->ignored));
+    atomic_store(&child->ignored_caught, atomic_load(&parent->ignored_caught));
+    kernel_task_clone(child_task, task);
+    child_task->process = child;
+    child_task->altstack = task->altstack;
+    return 0;
+}
+
+void kernel_process_fork_release(KernelProcess *child, GuestFdTable *table, KernelFiles *files) {
+    guest_fd_table_close_all(table);
+    kernel_files_release(files);
+    kernel_signal_unshare_actions(child);
+    kernel_signalfd_process_end(child); // no signalfd reads for it now
 }

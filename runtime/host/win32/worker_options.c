@@ -7,8 +7,9 @@
 // The section holds a Header and then NUL-terminated UTF-8 strings, in this order: the working
 // directory, the trace setting, the egress setting, the CPU baseline, the broker's pipe, the
 // instruction policy, the snapshot's remapped mounts, the DNS rules and the user; then the mounts'
-// guest paths, argv, the environment and the debugging switches. One of the first nine that is
-// absent is written empty, and the flags say which are present.
+// guest paths, argv, the environment and the debugging switches (the guest window among them:
+// --debug window, core/instance/window_setting.h). One of the first nine that is absent is written
+// empty, and the flags say which are present.
 enum {
     OPTION_CWD = 1,
     OPTION_TRACE = 2,

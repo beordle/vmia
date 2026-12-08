@@ -433,4 +433,6 @@ errno 这一层挡住了后面所有的错误。
 | **M5** | 快照从 Linux 原生到浏览器 | 在原生上打的快照在浏览器里恢复，这是 vmia 独有的能力 |
 | **M6** | 32 位兼容模式（`claude/compat32-wip` 的解码和旧指令模拟可以复用）、Wine 命令行程序；然后图形、声音、输入 | Wine 的命令行程序能跑；游戏是展示，不是核心价值 |
 
+已有的前提：一个宿主进程里放多个 guest 进程，也就是进程内的 fork 和 execve（22 第 15 节，`core/task/inprocess.c`），Linux 和 Windows worker 都已做好，浏览器里多个 guest 进程共用一个 `vmia.wasm` 实例就靠它；跨进程的请求（ptrace 读写寄存器等）走 `core/task/remote.h`，正好适合 M:1 下用"问一次"的方式回答。
+
 以后：离线层（等 M3 的数字说明值得做）、热区域重新翻译、`x86-64-v3`、AArch64 前端、异步文件（流式 rootfs、本机文件夹）、页面跨源隔离时的 M:N。

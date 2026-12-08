@@ -8,15 +8,17 @@
 // requests, writes give replies and notifications; neither is split (KernelFileOps.transfer_limit).
 
 #include "core/fs/fs.h"
+#include "core/fs/fuse/conn.h"
 
 #include <stdint.h>
 
 struct Instance;
-
 enum { KERNEL_FUSE_DEVICE_MAJOR = 10, KERNEL_FUSE_DEVICE_MINOR = 229 };
 
-// Opens the device for the calling process (devfs's open of "fuse"). `table` is the process's
-// descriptors, which FUSE_DEV_IOC_CLONE looks in.
+
+// Opens the device for the calling process (devfs's open of "fuse"), among the instance view's
+// opens (Instance.fuse_devices; -ENODEV without them). `table` is the process's descriptors, which
+// FUSE_DEV_IOC_CLONE looks in.
 int kernel_fuse_device_open(struct Instance *instance, GuestFdTable *table, uint64_t kflags, KernelOpened *out);
 
 // The connection of the device open as `resource`: the channel's handle, -EINVAL when `resource`

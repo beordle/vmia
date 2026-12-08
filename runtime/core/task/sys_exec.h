@@ -24,6 +24,12 @@ typedef struct {
 // From host strings: the first program of a process.
 int kernel_exec_open(KernelFiles *files, const char *path, size_t argc, char *const argv[], size_t envc,
                      char *const envp[], KernelExec *out);
+// The same, with `name` found as execvp(3) finds a program: a name without a slash is looked for
+// in each directory of the PATH that `envp` sets (an empty entry is the working directory), or of
+// "/bin:/usr/bin" when it sets none. The first program of an instance is named this way
+// (refactor/31-cli.md, section 2): `vmia run ... ls` runs /bin/ls.
+int kernel_exec_search(KernelFiles *files, const char *name, size_t argc, char *const argv[], size_t envc,
+                       char *const envp[], KernelExec *out);
 // From an open file, as execveat(fd, "", AT_EMPTY_PATH) runs one: a program a host was handed
 // open. Takes the reference to `file` in every case; `path` is what AT_EXECFN and /proc/self/exe
 // show.
