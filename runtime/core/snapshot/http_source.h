@@ -8,6 +8,7 @@
 // on Linux, macOS and Windows.
 
 #include "core/fetch/fetch.h"
+#include "core/host_sync.h"
 #include "core/snapshot/lazy.h"
 
 #include <stddef.h>
@@ -15,6 +16,8 @@
 
 typedef struct {
     FetchSettings settings;
+    FetchRangeSession *session; // HTTP/1.1 Keep-Alive connection reused across Range reads
+    KernelMutex lock;
     char *url;
     char etag[256];
     uint64_t size;

@@ -143,7 +143,8 @@ int snapshot_lazy_add(SnapshotLazy *lazy, uint64_t start, uint64_t length,
                       uint8_t codec, int shared, const uint8_t sha256[32]) {
     if (!lazy || !lazy->source || !length) return -LINUX_EINVAL;
     if (codec != SNAPSHOT_LAZY_CODEC_RAW) {
-        if (!lazy->ops || !lazy->ops->decompress || !stored_length) return -LINUX_ENOTSUP;
+        if (!stored_length) return -LINUX_EINVAL;
+        if (codec != SNAPSHOT_LAZY_CODEC_LZ4 && (!lazy->ops || !lazy->ops->decompress)) return -LINUX_ENOTSUP;
     } else if (stored_length != length) {
         return -LINUX_EINVAL;
     }
@@ -270,7 +271,10 @@ static int fetch_and_fill_locked(SnapshotLazy *lazy, size_t idx, int reason, int
             } else {
                 err = lazy->source->read(lazy->source->context, snap.source_offset, (size_t)snap.stored_length, raw);
                 if (!err) {
-                    if (!lazy->ops || !lazy->ops->decompress) {
+                    if (snap.codec == SNAPSHOT_LAZY_CODEC_LZ4) {
+                        err = snapshot_lz4_decompress(raw, (size_t)snap.stored_length, buf, (size_t)snap.length);
+                        if (err) why = "decompression failed";
+                    } else if (!lazy->ops || !lazy->ops->decompress) {
                         err = -LINUX_ENOTSUP;
                         why = "no decompressor";
                     } else {
@@ -493,17 +497,36 @@ int snapshot_lazy_fill_from_buffer(SnapshotLazy *lazy, const unsigned char *buf,
     for (size_t i = 0; i < lazy->count; ++i) {
         SnapshotLazyChunk *c = &lazy->chunks[i];
         if (c->state != SNAPSHOT_CHUNK_MISSING) continue;
-        if (c->codec != SNAPSHOT_LAZY_CODEC_RAW) continue;
+        if (c->codec != SNAPSHOT_LAZY_CODEC_RAW && c->codec != SNAPSHOT_LAZY_CODEC_LZ4 &&
+            (!lazy->ops || !lazy->ops->decompress)) continue;
         if (c->source_offset < range_start || c->source_offset >= range_end ||
             c->stored_length > range_end - c->source_offset) continue;
-        const unsigned char *payload = buf + (c->source_offset - buf_start);
+        const unsigned char *raw_payload = buf + (c->source_offset - buf_start);
+        unsigned char *decoded = NULL;
+        const unsigned char *payload = raw_payload;
+        if (c->codec != SNAPSHOT_LAZY_CODEC_RAW) {
+            decoded = malloc((size_t)c->length);
+            if (!decoded) continue;
+            int derr = (c->codec == SNAPSHOT_LAZY_CODEC_LZ4)
+                           ? snapshot_lz4_decompress(raw_payload, (size_t)c->stored_length, decoded, (size_t)c->length)
+                           : lazy->ops->decompress(lazy->host, c->codec, raw_payload, (size_t)c->stored_length,
+                                                   decoded, (size_t)c->length);
+            if (derr) {
+                free(decoded);
+                continue;
+            }
+            payload = decoded;
+        }
         if (c->has_sha256) {
             uint8_t digest[SHA256_DIGEST_BYTES];
             Sha256 hash;
             sha256_init(&hash);
-            sha256_update(&hash, payload, (size_t)c->stored_length);
+            sha256_update(&hash, payload, (size_t)c->length);
             sha256_final(&hash, digest);
-            if (memcmp(digest, c->sha256, SHA256_DIGEST_BYTES) != 0) continue;
+            if (memcmp(digest, c->sha256, SHA256_DIGEST_BYTES) != 0) {
+                free(decoded);
+                continue;
+            }
         }
         if (lazy->ops && lazy->ops->fill) {
             uint64_t cur_end = c->start + c->length;
@@ -525,6 +548,7 @@ int snapshot_lazy_fill_from_buffer(SnapshotLazy *lazy, const unsigned char *buf,
                 at = reg_end;
             }
         }
+        free(decoded);
         if (err < 0) break;
         c->state = SNAPSHOT_CHUNK_READY;
         lazy->stats.chunks_filled++;
@@ -954,4 +978,169 @@ void snapshot_block_cache_destroy(SnapshotBlockCache *cache) {
         free(cache->slots);
     }
     memset(cache, 0, sizeof(*cache));
+}
+
+// ---- Built-in zero-dependency LZ4 raw block codec (SNAPSHOT_LAZY_CODEC_LZ4) ---------------------
+
+static uint32_t lz4_read32(const unsigned char *p) {
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static size_t lz4_write_len(unsigned char *out, size_t out_pos, size_t out_cap, size_t len) {
+    while (len >= 255) {
+        if (out_pos >= out_cap) return (size_t)-1;
+        out[out_pos++] = 255;
+        len -= 255;
+    }
+    if (out_pos >= out_cap) return (size_t)-1;
+    out[out_pos++] = (unsigned char)len;
+    return out_pos;
+}
+
+int snapshot_lz4_compress(const void *src_ptr, size_t src_len, void *dst_ptr, size_t dst_cap, size_t *out_len) {
+    if (!src_ptr || !dst_ptr || !out_len) return -LINUX_EINVAL;
+    const unsigned char *src = src_ptr;
+    unsigned char *dst = dst_ptr;
+    if (!src_len) {
+        *out_len = 0;
+        return 0;
+    }
+    enum { HASH_BITS = 12, HASH_SIZE = 1 << HASH_BITS, MIN_MATCH = 4, MFLIMIT = 12, LAST_LITERALS = 5 };
+    uint32_t *table = calloc(HASH_SIZE, sizeof(*table));
+    if (!table) return -LINUX_ENOMEM;
+
+    size_t ip = 0, anchor = 0, op = 0;
+    size_t match_limit = src_len > LAST_LITERALS ? src_len - LAST_LITERALS : 0;
+    size_t mf_limit = src_len > MFLIMIT ? src_len - MFLIMIT : 0;
+
+    if (src_len >= MFLIMIT) {
+        table[(lz4_read32(src) * 2654435761u) >> (32 - HASH_BITS)] = 0;
+        ip = 1;
+        while (ip <= mf_limit) {
+            uint32_t h = (lz4_read32(src + ip) * 2654435761u) >> (32 - HASH_BITS);
+            uint32_t ref = table[h];
+            table[h] = (uint32_t)ip;
+            if (ip > ref && ip - ref <= 65535u && lz4_read32(src + ref) == lz4_read32(src + ip)) {
+                size_t lit_len = ip - anchor;
+                if (op >= dst_cap) {
+                    free(table);
+                    return -LINUX_ENOSPC;
+                }
+                size_t token_pos = op++;
+                if (lit_len >= 15) {
+                    dst[token_pos] = 0xf0;
+                    op = lz4_write_len(dst, op, dst_cap, lit_len - 15);
+                    if (op == (size_t)-1) {
+                        free(table);
+                        return -LINUX_ENOSPC;
+                    }
+                } else {
+                    dst[token_pos] = (unsigned char)(lit_len << 4);
+                }
+                if (op + lit_len + 2 > dst_cap) {
+                    free(table);
+                    return -LINUX_ENOSPC;
+                }
+                if (lit_len) memcpy(dst + op, src + anchor, lit_len);
+                op += lit_len;
+                uint16_t offset = (uint16_t)(ip - ref);
+                dst[op++] = (unsigned char)(offset & 0xffu);
+                dst[op++] = (unsigned char)(offset >> 8);
+
+                size_t mlen = MIN_MATCH;
+                while (ip + mlen < match_limit && src[ref + mlen] == src[ip + mlen]) ++mlen;
+                size_t extra = mlen - MIN_MATCH;
+                if (extra >= 15) {
+                    dst[token_pos] |= 0x0f;
+                    op = lz4_write_len(dst, op, dst_cap, extra - 15);
+                    if (op == (size_t)-1) {
+                        free(table);
+                        return -LINUX_ENOSPC;
+                    }
+                } else {
+                    dst[token_pos] |= (unsigned char)extra;
+                }
+                ip += mlen;
+                anchor = ip;
+                if (ip <= mf_limit) {
+                    table[(lz4_read32(src + ip - 2) * 2654435761u) >> (32 - HASH_BITS)] = (uint32_t)(ip - 2);
+                }
+                continue;
+            }
+            ++ip;
+        }
+    }
+
+    // Emit final literals.
+    size_t last_lit = src_len - anchor;
+    if (op >= dst_cap) {
+        free(table);
+        return -LINUX_ENOSPC;
+    }
+    if (last_lit >= 15) {
+        dst[op++] = 0xf0;
+        op = lz4_write_len(dst, op, dst_cap, last_lit - 15);
+        if (op == (size_t)-1) {
+            free(table);
+            return -LINUX_ENOSPC;
+        }
+    } else {
+        dst[op++] = (unsigned char)(last_lit << 4);
+    }
+    if (op + last_lit > dst_cap) {
+        free(table);
+        return -LINUX_ENOSPC;
+    }
+    if (last_lit) memcpy(dst + op, src + anchor, last_lit);
+    op += last_lit;
+
+    free(table);
+    *out_len = op;
+    return 0;
+}
+
+int snapshot_lz4_decompress(const void *src_ptr, size_t src_len, void *dst_ptr, size_t dst_len) {
+    if (!src_ptr || !dst_ptr) return -LINUX_EINVAL;
+    const unsigned char *src = src_ptr;
+    unsigned char *dst = dst_ptr;
+    size_t ip = 0, op = 0;
+    while (ip < src_len) {
+        unsigned token = src[ip++];
+        size_t lit_len = token >> 4;
+        if (lit_len == 15) {
+            unsigned b;
+            do {
+                if (ip >= src_len) return -LINUX_EINVAL;
+                b = src[ip++];
+                lit_len += b;
+            } while (b == 255);
+        }
+        if (lit_len > src_len - ip || lit_len > dst_len - op) return -LINUX_EINVAL;
+        if (lit_len) {
+            memcpy(dst + op, src + ip, lit_len);
+            ip += lit_len;
+            op += lit_len;
+        }
+        if (ip >= src_len) break; // end of block after last literals
+        if (src_len - ip < 2) return -LINUX_EINVAL;
+        size_t offset = (size_t)src[ip] | ((size_t)src[ip + 1] << 8);
+        ip += 2;
+        if (!offset || offset > op) return -LINUX_EINVAL;
+        size_t match_len = (token & 0x0f) + 4;
+        if ((token & 0x0f) == 15) {
+            unsigned b;
+            do {
+                if (ip >= src_len) return -LINUX_EINVAL;
+                b = src[ip++];
+                match_len += b;
+            } while (b == 255);
+        }
+        if (match_len > dst_len - op) return -LINUX_EINVAL;
+        // Byte-by-byte copy handles overlapping RLE matches (offset < match_len) safely.
+        size_t ref = op - offset;
+        for (size_t k = 0; k < match_len; ++k) dst[op++] = dst[ref + k];
+    }
+    return op == dst_len ? 0 : -LINUX_EINVAL;
 }

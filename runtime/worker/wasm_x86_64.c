@@ -1881,6 +1881,7 @@ WASM_EXPORT("vmia_snapshot_take") void *vmia_snapshot_take(uint32_t *out_size) {
         .threads = threads,
         .thread_count = count,
         .host = self,
+        .compress_blocks = 1,
     };
     snapshot_heat_static_init(&static_heat, &save, &heat_policy);
     for (KernelTask *tk = self->process.tasks; tk; tk = tk->next_task) {

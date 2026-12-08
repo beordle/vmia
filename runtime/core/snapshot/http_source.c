@@ -8,7 +8,7 @@
 
 static int http_source_read(void *context, uint64_t offset, size_t length, void *out) {
     SnapshotHttpSource *src = context;
-    if (!src || !src->url || offset > src->size || length > src->size - offset) return -LINUX_EINVAL;
+    if (!src || !src->session || offset > src->size || length > src->size - offset) return -LINUX_EINVAL;
     if (!length) return 0;
 
     FetchRangeRequest req = {
@@ -18,7 +18,10 @@ static int http_source_read(void *context, uint64_t offset, size_t length, void 
         .allow_http = src->allow_http,
     };
     FetchRangeResult res = {0};
-    if (fetch_range(&src->settings, src->url, &req, out, &res, src->last_error, sizeof(src->last_error)) != 0) {
+    kernel_mutex_lock(&src->lock);
+    int rc = fetch_range_session_read(src->session, &req, out, &res, src->last_error, sizeof(src->last_error));
+    kernel_mutex_unlock(&src->lock);
+    if (rc != 0) {
         if (res.status == 412) return -LINUX_ESTALE;
         return -LINUX_EIO;
     }
@@ -36,6 +39,16 @@ int snapshot_source_http_init(SnapshotSource *source, SnapshotHttpSource *backin
     backing->url = malloc(ulen + 1);
     if (!backing->url) return -LINUX_ENOMEM;
     memcpy(backing->url, url, ulen + 1);
+    kernel_mutex_init(&backing->lock);
+
+    backing->session = fetch_range_session_new(&backing->settings, backing->url, backing->allow_http,
+                                               backing->last_error, sizeof(backing->last_error));
+    if (!backing->session) {
+        kernel_mutex_destroy(&backing->lock);
+        free(backing->url);
+        backing->url = NULL;
+        return -LINUX_EIO;
+    }
 
     unsigned char probe = 0;
     FetchRangeRequest req = {
@@ -45,16 +58,14 @@ int snapshot_source_http_init(SnapshotSource *source, SnapshotHttpSource *backin
         .allow_http = backing->allow_http,
     };
     FetchRangeResult res = {0};
-    if (fetch_range(&backing->settings, backing->url, &req, &probe, &res,
-                    backing->last_error, sizeof(backing->last_error)) != 0) {
-        free(backing->url);
-        backing->url = NULL;
+    if (fetch_range_session_read(backing->session, &req, &probe, &res,
+                                 backing->last_error, sizeof(backing->last_error)) != 0) {
+        snapshot_source_http_destroy(backing);
         return -LINUX_EIO;
     }
     if (!res.total_size) {
         snprintf(backing->last_error, sizeof(backing->last_error), "server did not report total size in Content-Range");
-        free(backing->url);
-        backing->url = NULL;
+        snapshot_source_http_destroy(backing);
         return -LINUX_ENOTSUP;
     }
     backing->size = res.total_size;
@@ -68,6 +79,9 @@ int snapshot_source_http_init(SnapshotSource *source, SnapshotHttpSource *backin
 
 void snapshot_source_http_destroy(SnapshotHttpSource *backing) {
     if (!backing) return;
+    fetch_range_session_free(backing->session);
+    backing->session = NULL;
+    kernel_mutex_destroy(&backing->lock);
     free(backing->url);
     backing->url = NULL;
 }

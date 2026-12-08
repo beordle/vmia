@@ -680,6 +680,20 @@ static int put_pages_tier(KernelSnapshotSave *save, SnapshotWriter *out, GuestRe
     }
     unsigned access = region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC);
     int unreadable = !(access & GUEST_READ), opened = 0, error = 0;
+    unsigned char *run_buf = NULL, *comp_buf = NULL;
+    size_t run_cap_pages = save->compress_blocks ? (65536u / page) : 0;
+    if (run_cap_pages) {
+        if (run_cap_pages > PAGES_PER_SECTION) run_cap_pages = PAGES_PER_SECTION;
+        run_buf = malloc(run_cap_pages * page);
+        comp_buf = malloc(run_cap_pages * page);
+        if (!run_buf || !comp_buf) {
+            free(run_buf);
+            free(comp_buf);
+            run_buf = comp_buf = NULL;
+            run_cap_pages = 0;
+        }
+    }
+    uint64_t run_start = 0;
     uint64_t run_pages = 0;
     for (uint64_t chunk = 0; chunk < pages && !error; chunk += UNTOUCHED_CHUNK) {
         uint64_t count = pages - chunk < UNTOUCHED_CHUNK ? pages - chunk : UNTOUCHED_CHUNK;
@@ -707,19 +721,50 @@ static int put_pages_tier(KernelSnapshotSave *save, SnapshotWriter *out, GuestRe
                 }
                 zero = all_zero(contents, page);
             }
-            if (!zero) {
-                if (!run_pages) {
-                    begin_section(out, SNAPSHOT_PAGES);
-                    snapshot_put_u64(out, address);
+            if (run_cap_pages) {
+                if (!zero) {
+                    if (!run_pages) run_start = address;
+                    memcpy(run_buf + run_pages * page, contents, page);
+                    ++run_pages;
+                    if (emitted_pages) ++(*emitted_pages);
                 }
-                snapshot_put_bytes(out, contents, page);
-                ++run_pages;
-                if (emitted_pages) ++(*emitted_pages);
-            }
-            if (run_pages && (zero || run_pages == PAGES_PER_SECTION || address + page == region.start.value + region.size)) {
-                // u64 start, then the pages; their number is the payload's size.
-                snapshot_end(out);
-                run_pages = 0;
+                if (run_pages && (zero || run_pages == run_cap_pages || address + page == region.start.value + region.size)) {
+                    size_t raw_len = (size_t)(run_pages * page);
+                    size_t comp_len = 0;
+                    if (snapshot_lz4_compress(run_buf, raw_len, comp_buf, raw_len, &comp_len) == 0 &&
+                        comp_len + 16 < raw_len) {
+                        begin_section(out, SNAPSHOT_PAGES_COMPRESSED);
+                        snapshot_put_u64(out, run_start);
+                        snapshot_put_u32(out, (uint32_t)raw_len);
+                        snapshot_put_u8(out, SNAPSHOT_LAZY_CODEC_LZ4);
+                        snapshot_put_u8(out, 0);
+                        snapshot_put_u8(out, 0);
+                        snapshot_put_u8(out, 0);
+                        snapshot_put_bytes(out, comp_buf, comp_len);
+                        snapshot_end(out);
+                    } else {
+                        begin_section(out, SNAPSHOT_PAGES);
+                        snapshot_put_u64(out, run_start);
+                        snapshot_put_bytes(out, run_buf, raw_len);
+                        snapshot_end(out);
+                    }
+                    run_pages = 0;
+                }
+            } else {
+                if (!zero) {
+                    if (!run_pages) {
+                        begin_section(out, SNAPSHOT_PAGES);
+                        snapshot_put_u64(out, address);
+                    }
+                    snapshot_put_bytes(out, contents, page);
+                    ++run_pages;
+                    if (emitted_pages) ++(*emitted_pages);
+                }
+                if (run_pages && (zero || run_pages == PAGES_PER_SECTION || address + page == region.start.value + region.size)) {
+                    // u64 start, then the pages; their number is the payload's size.
+                    snapshot_end(out);
+                    run_pages = 0;
+                }
             }
         }
     }
@@ -727,6 +772,8 @@ static int put_pages_tier(KernelSnapshotSave *save, SnapshotWriter *out, GuestRe
         int restored = space->host->protect(space, region.start.value, region.size, access);
         if (!error) error = restored;
     }
+    free(run_buf);
+    free(comp_buf);
     free(untouched);
     free(staging);
     return error ? error : out->error;
@@ -1403,7 +1450,7 @@ static uint64_t shared_run_end(const SnapshotReader *stream, uint64_t end) {
     SnapshotReader ahead = *stream, in;
     uint32_t type, flags;
     while (snapshot_next(&ahead, &type, &flags, &in) > 0) {
-        if (type == SNAPSHOT_PAGES) continue;
+        if (type == SNAPSHOT_PAGES || type == SNAPSHOT_PAGES_COMPRESSED) continue;
         if (type != SNAPSHOT_REGION) break;
         uint64_t start = snapshot_get_u64(&in), size = snapshot_get_u64(&in);
         uint32_t permissions = snapshot_get_u32(&in);
@@ -1623,6 +1670,49 @@ static int restore_pages(KernelSnapshotRestore *restore, RestoreState *state, ui
                 return 0;
             }
             guest_memory_write(restore->memory->memory, start, snapshot_get_view(in, bytes), bytes);
+            return 0;
+        }
+    }
+    return FAIL(restore, -LINUX_EINVAL, "the snapshot has memory at 0x%llx outside its mappings",
+                (unsigned long long)start);
+}
+
+static int restore_pages_compressed(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version,
+                                    SnapshotReader *in) {
+    (void)version;
+    uint64_t start = snapshot_get_u64(in);
+    uint32_t raw_len = snapshot_get_u32(in);
+    uint8_t codec = snapshot_get_u8(in);
+    (void)snapshot_get_u8(in);
+    (void)snapshot_get_u8(in);
+    (void)snapshot_get_u8(in);
+    size_t page = restore->memory->memory->page_size;
+    size_t comp_len = in->size - in->position;
+    if (in->error || !raw_len || (raw_len % page) || !comp_len)
+        return FAIL(restore, -LINUX_EINVAL, "the snapshot's compressed memory is damaged");
+    for (size_t i = 0; i < state->region_count; ++i) {
+        GuestRegion region = state->regions[i];
+        if (start >= region.start.value && raw_len <= region.size - (start - region.start.value)) {
+            if (restore->lazy) {
+                uint64_t payload_offset = restore->source_base +
+                    (uint64_t)((in->data + in->position) - state->stream->data);
+                int shared = (region.permissions & GUEST_SHARED) != 0;
+                int err = snapshot_lazy_add(restore->lazy, start, raw_len, payload_offset, comp_len,
+                                            codec, shared, NULL);
+                if (err) return FAIL(restore, err, "cannot register lazy compressed memory at 0x%llx",
+                                     (unsigned long long)start);
+                return 0;
+            }
+            const void *comp = snapshot_get_view(in, comp_len);
+            unsigned char *buf = malloc(raw_len);
+            if (!buf) return FAIL(restore, -LINUX_ENOMEM, "out of memory");
+            int err = (codec == SNAPSHOT_LAZY_CODEC_LZ4)
+                          ? snapshot_lz4_decompress(comp, comp_len, buf, raw_len)
+                          : -LINUX_ENOTSUP;
+            if (!err) guest_memory_write(restore->memory->memory, start, buf, raw_len);
+            free(buf);
+            if (err) return FAIL(restore, err, "cannot decompress snapshot memory at 0x%llx",
+                                 (unsigned long long)start);
             return 0;
         }
     }
@@ -2152,6 +2242,7 @@ static const struct {
     {SNAPSHOT_CLOCK, 0, "clock", restore_clock},
     {SNAPSHOT_REGION, 0, "region", restore_region},
     {SNAPSHOT_PAGES, 0, "pages", restore_pages},
+    {SNAPSHOT_PAGES_COMPRESSED, 0, "compressed pages", restore_pages_compressed},
     {SNAPSHOT_PROCESS, 0, "process", restore_process},
     // 2 adds user namespaces to version 1's process and thread records.
     {SNAPSHOT_PROCESS_TABLE, SNAPSHOT_PROCESS_TABLE_VERSION, "process table", restore_process_table},
@@ -2366,6 +2457,46 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
             error = FAIL(restore, -LINUX_ENOTSUP, "the snapshot's %s section is of version %u, newer than this worker reads (%u)",
                          sections[index].name, version, sections[index].version);
             break;
+        }
+        if (type == SNAPSHOT_PAGES_COMPRESSED && restore->lazy && length >= 16) {
+            unsigned char cbuf[16];
+            error = source_buf_read(&sb, pos, sizeof(cbuf), cbuf);
+            if (error) {
+                error = FAIL(restore, error, "cannot read compressed page header");
+                break;
+            }
+            uint64_t start = read_le64(cbuf);
+            uint32_t raw_len = read_le32(cbuf + 8);
+            uint8_t codec = cbuf[12];
+            uint64_t comp_len = length - 16;
+            size_t page = restore->memory->memory->page_size;
+            if (!raw_len || (raw_len % page) || !comp_len) {
+                error = FAIL(restore, -LINUX_EINVAL, "the snapshot's compressed memory is damaged");
+                break;
+            }
+            int found = 0;
+            for (size_t i = 0; i < state.region_count; ++i) {
+                GuestRegion region = state.regions[i];
+                if (start >= region.start.value && raw_len <= region.size - (start - region.start.value)) {
+                    int shared = (region.permissions & GUEST_SHARED) != 0;
+                    uint64_t payload_off = restore->source_base + pos + 16;
+                    if (!saw_hot_boundary) {
+                        if (payload_off < hot_start) hot_start = payload_off;
+                        if (payload_off + comp_len > hot_end) hot_end = payload_off + comp_len;
+                    }
+                    error = snapshot_lazy_add(restore->lazy, start, raw_len, payload_off, comp_len,
+                                              codec, shared, NULL);
+                    if (error) error = FAIL(restore, error, "cannot register lazy compressed memory at 0x%llx",
+                                            (unsigned long long)start);
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found)
+                error = FAIL(restore, -LINUX_EINVAL, "the snapshot has memory at 0x%llx outside its mappings",
+                             (unsigned long long)start);
+            pos += length;
+            continue;
         }
         if (type == SNAPSHOT_PAGES && restore->lazy && length >= 8) {
             unsigned char sbuf[8];
