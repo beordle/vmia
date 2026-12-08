@@ -105,11 +105,11 @@
 
 enum {
     SLICE_BLOCKS = 4096,   // the most blocks of guest code a thread runs in one slice
-    CACHE_BITS = 14,       // a process keeps 2^14 blocks, by guest address
-    // What a process's interpreted blocks hold at most (arch/ir/ir_cache.h): the memory never
-    // shrinks, and apk's blocks alone came to 38 MiB without one. 4, 8 and 16 MiB ran apk, a
-    // shell loop and awk as fast as no limit (refactor/34-wasm.md, section 4.5.1).
-    CACHE_BUDGET = 8 << 20,
+    CACHE_BITS = 15,       // the module keeps 2^15 blocks, by guest address
+    // What the interpreted blocks of every process hold at most (arch/ir/ir_cache.h): the memory
+    // never shrinks, and apk's blocks alone came to 38 MiB without one; for one process 4, 8 and
+    // 16 MiB ran apk, a shell loop and awk as fast as no limit (refactor/34-wasm.md, 4.5.1).
+    CACHE_BUDGET = 16 << 20,
     JUMP_SLOTS = 1 << 12,  // a process's jump cache of blocks made ahead of time (IrWasmJump)
     XSAVE_BYTES = 512 + 64, // the legacy area and the XSAVE header: x87 and SSE
     XSAVE_X87_SSE = 3,
@@ -151,7 +151,7 @@ struct WasmProcess {
     GuestHost host;
     GuestSockets sockets;
     KernelFutexTable futexes; // its private futexes
-    IrCache cache;            // its threads' blocks (one wasm thread runs them: no lock)
+    uint64_t serial;          // which process it is to the block cache (IrCacheHost.owner)
     _Atomic uint64_t generation; // the changes of its mappings (exec_invalidate), for the blocks kept
     // Its code that the image made ahead of time has (or a profile records): mappings of files
     // known by their content, and where the blocks of the image are in the table (the jump cache).
@@ -183,6 +183,11 @@ static struct {
     X86CpuEnv env;
     WasmProcess *first;
     WasmThread *gone; // threads whose last slice ended them, let go of after the step
+    // The interpreted blocks of every process (one wasm thread runs them all: no lock). A block is
+    // made from code bytes alone, so a process uses one another lifted (a forked shell, a program
+    // that another process runs too) once its own code there is the same (IrCacheHost.owner).
+    IrCache cache;
+    uint64_t processes_made; // for WasmProcess.serial
     int started, finished, status;
 } worker;
 
@@ -846,8 +851,8 @@ static int lift(void *ctx, IrBlock *b, uint64_t pc) {
 
 // The block at `pc`, kept while its code is unchanged (arch/ir/ir_cache.h). NULL without memory.
 static const IrInterpCode *block_at(WasmProcess *self, uint64_t pc) {
-    const IrCacheHost host = {self, &x86_ir_guest, fetch, NULL, lift, &self->generation, writable};
-    return ir_cache_block(&self->cache, &host, pc);
+    const IrCacheHost host = {self, &x86_ir_guest, fetch, NULL, lift, &self->generation, writable, self->serial};
+    return ir_cache_block(&worker.cache, &host, pc);
 }
 
 // Outside the window nothing is the guest's.
@@ -1289,14 +1294,12 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     }
     kernel_process_exec(task, &prepared.exec);
     wasm_space_reset(&self->space);
-    ir_cache_destroy(&self->cache);
-    int no_cache = ir_cache_init(&self->cache, CACHE_BITS, CACHE_BUDGET);
     guest_fd_close_on_exec(&self->files);
     kernel_signal_on_exec(task);
     t->clear_child_tid = 0;
     kernel_program_release(&self->program);
     self->program = prepared;
-    if (no_cache || install_program(self, t)) {
+    if (install_program(self, t)) {
         // Past the point of no return: the process ends as Linux's execve ends it then.
         kernel_process_end_request(task->process, SIGSEGV_);
         kernel_process_end_apply(task->process);
@@ -1317,14 +1320,13 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
 static WasmProcess *make_process(void) {
     WasmProcess *self = calloc(1, sizeof(*self));
     if (!self) return NULL;
-    if (wasm_space_init(&self->space, guest_abi_x86_64.page_size) ||
-        ir_cache_init(&self->cache, CACHE_BITS, CACHE_BUDGET) || aot_process_init(self)) {
+    if (wasm_space_init(&self->space, guest_abi_x86_64.page_size) || aot_process_init(self)) {
         aot_process_destroy(self);
-        ir_cache_destroy(&self->cache);
         wasm_space_destroy(&self->space);
         free(self);
         return NULL;
     }
+    self->serial = ++worker.processes_made;
     self->space.memory.objects = worker.instance.instance.objects;
     exec_hooks_set(&self->space.memory, &exec_hooks, self);
     self->process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .host = wasm_host_system(&host_worker),
@@ -1344,7 +1346,6 @@ static WasmProcess *make_process(void) {
 }
 
 static void free_process(WasmProcess *self) {
-    ir_cache_destroy(&self->cache);
     aot_process_destroy(self);
     wasm_space_destroy(&self->space);
     kernel_program_release(&self->program);
@@ -1684,6 +1685,7 @@ int instance_start(const RunSpec *spec) {
     kernel_sched_init(&worker.sched, &sched_host, run_slice, NULL);
     kernel_wake_use_sched(&worker.instance.wake, &worker.sched);
 
+    if (ir_cache_init(&worker.cache, CACHE_BITS, CACHE_BUDGET)) return fail("no memory for the block cache");
     WasmProcess *self = make_process();
     if (!self) return fail("no memory for the first process");
     worker.first = self;
