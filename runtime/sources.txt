@@ -628,6 +628,7 @@ cli/instances.c
 cli/runtime_locate.c
 cli/gui.c
 display/wayland.c
+display/wayland_posix.c
 display/display_cocoa.m
 
 # Both Windows workers: the launcher (host/win32/worker.h, which a worker build's own windows_run_worker
