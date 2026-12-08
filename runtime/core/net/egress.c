@@ -334,12 +334,8 @@ void kernel_egress_release(KernelEgressConfig *config) {
 // localhost stays the guest's own.
 static const char proxied_default_rules[] = "localhost answer:127.0.0.1,::1; fake-ip";
 // Through a Wisp relay (the WebAssembly host's way out) the guest sees real addresses: its queries
-// go to a public name server over a TCP stream of the relay (refactor/40-wisp.md, section 4). AAAA
-// queries have no records: Wisp v1 cannot say whether the relay reaches IPv6 addresses, and the
-// Cloudflare relay reaches none, so the guest resolves and connects as on a host without an IPv6
-// route; a relay with IPv6 is told so with --dns.
-static const char relayed_default_rules[] =
-    "localhost answer:127.0.0.1,::1; type=AAAA nodata; remote:8.8.8.8/tcp";
+// go to a public name server over a TCP stream of the relay (refactor/40-wisp.md, section 4).
+static const char relayed_default_rules[] = "localhost answer:127.0.0.1,::1; remote:8.8.8.8/tcp";
 
 int kernel_egress_reaches_outside(const KernelEgressConfig *config) {
     return config->action != KERNEL_EGRESS_REFUSE;
