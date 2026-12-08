@@ -351,6 +351,7 @@ static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *
 // what another process translated from the bytes before (x86_64.h, X86FileIdentity).
 static void mapped_code(const GuestFdResource *host, uint64_t address, const uint64_t args[6]) {
     if ((args[2] & (PROT_EXEC | PROT_WRITE)) != PROT_EXEC || !host->ops->stat) return;
+    if (!worker.engine || !worker.engine->mapped_file) return;
     struct timespec now;
     KernelStat status;
     if (clock_gettime(CLOCK_REALTIME, &now) || host->ops->stat(host->metadata, &status)) return;
@@ -360,7 +361,7 @@ static void mapped_code(const GuestFdResource *host, uint64_t address, const uin
                             .mtime_sec = status.mtime.sec, .mtime_nsec = status.mtime.nsec,
                             .ctime_sec = status.ctime.sec, .ctime_nsec = status.ctime.nsec};
     uint64_t mask = guest_abi_x86_64.page_size - 1;
-    linux_shadow_mapped_file(self.engine, address, (args[1] + mask) & ~mask, args[5], &file);
+    worker.engine->mapped_file(self.engine, address, (args[1] + mask) & ~mask, args[5], &file);
 }
 
 // mmap of open file `file` (args[4], its descriptor, unused here).
@@ -1431,12 +1432,18 @@ static void configure_engine(LinuxEngineConfig *config, int restore) {
     show_cpu();
 }
 
+// The engine: the shadow engine, or with --debug interp the IR's interpreter (refactor/37-ir.md).
+static const LinuxEngine *chosen_engine(void) {
+    return debug_option("interp") ? &linux_interp_engine : &linux_shadow_engine;
+}
+
 // Starts the engine, and its engine of the process's memory, before the guest does.
 static const LinuxEngine *start_engine(const LinuxEngineConfig *config) {
-    const char *error = linux_shadow_engine.init(config);
-    if (!error) error = linux_shadow_engine.open(&self.space, &self.engine);
+    const LinuxEngine *engine = chosen_engine();
+    const char *error = engine->init(config);
+    if (!error) error = engine->open(&self.space, &self.engine);
     if (error) fail(error);
-    return &linux_shadow_engine;
+    return engine;
 }
 
 // What the auxiliary vector, /proc/cpuinfo and the signal frames show of worker.cpu.
@@ -1713,7 +1720,7 @@ const DebugOptionInfo linux_worker_debug_options[] = {
 };
 
 const DebugOptionInfo *const instance_debug_options[] = {
-    x86_shadow_debug_options, linux_shadow_debug_options, linux_syscall_filter_debug_options,
+    x86_shadow_debug_options, linux_shadow_debug_options, linux_interp_debug_options, linux_syscall_filter_debug_options,
     host_file_debug_options,  linux_worker_debug_options, NULL,
 };
 
@@ -1833,7 +1840,7 @@ int instance_run(const RunSpec *spec) {
     char cache[KERNEL_PATH_MAX];
     const LinuxShadowShare share = {.cache_directory = translation_cache(spec, cache, sizeof(cache)),
                                     .root = spec->root.host};
-    if (!restore) linux_shadow_share_reserve(spec->argv.items[0], &share, &worker.instance.shared->code_share_area);
+    if (!restore && chosen_engine() == &linux_shadow_engine) linux_shadow_share_reserve(spec->argv.items[0], &share, &worker.instance.shared->code_share_area);
     const LinuxZygoteStart *started = linux_zygote_start(processes(), zygote_fork);
     if (started) restore = 0;
     if (restore) {
