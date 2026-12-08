@@ -49,6 +49,9 @@ sh "$runtime/tools/build_linux.sh" "$out"
 # Terminal job control on pseudo-terminals, for the guest and, to check its expectations, the host.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tty.c" -o "$out/tty"
 "${CC:-cc}" -O1 "$here/tty.c" -o "$out/tty_host"
+# The line discipline of the instance's pseudo-terminals (core/tty), for the guest and the host.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/pty.c" -o "$out/pty"
+"${CC:-cc}" -O1 "$here/pty.c" -o "$out/pty_host"
 # Stops and continues of a process group that forks, for the guest and the host.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/stop_stress.c" -o "$out/stop_stress"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/x87.c" -o "$out/x87"
@@ -742,6 +745,14 @@ if command -v python3 >/dev/null 2>&1; then
         expect_line "shadow-tty-terminal" stdout ".*ok $check" # after the echo of what was typed
     done
 fi
+
+# The pseudo-terminals the guest makes are the instance's (core/tty/pty.h, refactor/39-terminals.md):
+# their modes, canonical editing, echo, VMIN and VTIME, signals, window size, flow control and
+# hangups (tests/linux/pty.c). Linux's answers first.
+expect pty-host 0 "$out/pty_host"
+expect_line pty-host stdout PASSED
+expect "shadow-pty" 0 $run --root / "$out/pty"
+expect_line "shadow-pty" stdout PASSED
 
 # A guest stop takes effect only where the stopped worker holds no lock of the kernel's
 # (core/task/sys_signal.c, "Stops"): a process group that forks is stopped and continued again and

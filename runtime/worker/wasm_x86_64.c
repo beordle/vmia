@@ -872,15 +872,22 @@ WASM_EXPORT("vmia_image") int vmia_image(const char *name, void *bytes, size_t s
     return 0;
 }
 
-// Standard input from the embedder: how many of `size` bytes it took (fewer when the pipe is full:
-// the embedder offers the rest after a step), or a negative Linux errno when nobody reads it now.
+// Standard input from the embedder, or what is typed at the terminal with -t: how many of `size`
+// bytes it took (fewer when the pipe or the terminal's input is full: the embedder offers the rest
+// after a step), or a negative Linux errno when nobody reads it now.
 WASM_EXPORT("vmia_stdin") int vmia_stdin(const void *data, size_t size) {
     int64_t taken = wasm_stdio_push(&worker.stdio, data, size);
     return (int)taken;
 }
 
-// The end of standard input.
+// The end of standard input (nothing with a terminal, at which an end of file is typed).
 WASM_EXPORT("vmia_stdin_end") void vmia_stdin_end(void) { wasm_stdio_close_input(&worker.stdio); }
+
+// With a terminal (-t): its window's new size, which its foreground group hears of (SIGWINCH).
+// 0, or a negative Linux errno (-ENOTTY without a terminal).
+WASM_EXPORT("vmia_resize") int vmia_resize(unsigned cols, unsigned rows) {
+    return wasm_stdio_resize(&worker.stdio, cols, rows);
+}
 
 static const WasmImage *find_image(const char *name) {
     for (const WasmImage *image = images; image; image = image->next)
@@ -917,7 +924,7 @@ static const char *mount_file_systems(WasmProcess *self) {
                             kernel_overlayfs_root(&worker.root), 0))
         return "cannot mount the root";
     kernel_builtin_init(&worker.vfs, GUEST_X86_64,
-                        KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_IDENTITY,
+                        KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_PTS | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_IDENTITY,
                         &self->space.memory, &self->files, random_bytes, process_id, parent_process_id);
     worker.vfs.proc.instance = &worker.instance.instance;
     if (kernel_builtin_join(&worker.vfs, &worker.instance.instance) ||
@@ -989,7 +996,10 @@ int instance_start(const RunSpec *spec) {
     guest_fd_table_init(&self->files);
     const char *mount_error = mount_file_systems(self);
     if (mount_error) return fail(mount_error);
-    if (wasm_stdio_open(&worker.stdio, &self->files)) return fail("cannot make the standard streams");
+    if (spec->tty ? wasm_stdio_open_console(&worker.stdio, &self->main_thread.task, &self->files, spec->tty_cols,
+                                            spec->tty_rows)
+                  : wasm_stdio_open(&worker.stdio, &self->files))
+        return fail(spec->tty ? "cannot make the terminal" : "cannot make the standard streams");
 
     RunStrings environment;
     char *no_environment[] = {NULL};

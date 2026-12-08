@@ -71,4 +71,28 @@ check 'stdin and status' 7 "$out/want" "$out/input" -- run alpine /bin/busybox s
 printf '%s\n' 'vmia: cannot run /bin/missing: No such file or directory' >"$out/want"
 check 'no program' 125 "$out/want" /dev/null -- run alpine /bin/missing
 
+# A terminal (-t; refactor/39-terminals.md, section 4): the guest's standard streams are a
+# pseudo-terminal of the module's, of the size asked, that is the session's controlling terminal;
+# what the embedder hands over is typed at it. Its output modes end lines with CR LF, as Linux's;
+# the echo of what was typed comes as it is typed, maybe before the guest starts, so it is left out.
+printf '%s\n' '30 100' /dev/pts/0 'a terminal' '[hello]' >"$out/want"
+printf 'hello\n' >"$out/input"
+check_tty() {
+    name=$1
+    shift
+    status=0
+    "$node" "$runtime/embed/js/node.mjs" --wasm "$out/vmia.wasm" --image alpine="$out/rootfs.pack" "$@" \
+        <"$out/input" >"$out/got.raw" 2>&1 || status=$?
+    tr -d '\r' <"$out/got.raw" | grep -vx hello >"$out/got" || :
+    if [ "$status" -ne 0 ] || ! cmp -s "$out/got" "$out/want" || [ "$(grep -c "$(printf '\r$')" "$out/got.raw")" -ne 5 ]; then
+        printf 'wasm: %s: status %s\n' "$name" "$status"
+        od -c "$out/got.raw" | sed 's/^/    /' | head -n 20
+        failures=$((failures + 1))
+    else
+        printf 'wasm: %s ok\n' "$name"
+    fi
+}
+check_tty 'terminal' run -t --tty-size 100x30 alpine /bin/busybox sh -c \
+    'stty size; tty; [ -t 1 ] && echo a terminal; read x; echo "[$x]"'
+
 [ "$failures" -eq 0 ]
