@@ -1371,9 +1371,19 @@ static void darwin_mach_pop(DarwinAbiState *state, const DarwinHost *darwin, Dar
     free(packet);
 }
 
-static void darwin_mach_drop_reply(DarwinAbiState *state, const DarwinMachHeader *header) {
+static void darwin_mach_send_once_notify(DarwinAbiState *state, DarwinPort *port) {
+    if (!port || !state->channels || port->kind != DARWIN_PORT_REMOTE || !port->channel) return;
+    DarwinMachEnvelope notify = {
+        .header = {.bits = 18u << 8, .size = sizeof(DarwinMachHeader), .id = 71 /* MACH_NOTIFY_SEND_ONCE */},
+    };
+    KernelChannelPart part = {&notify, sizeof(notify)};
+    (void)kernel_channel_try_send(state->channels, port->channel, &part, 1);
+}
+
+static void darwin_mach_drop_reply(DarwinAbiState *state, const DarwinMachHeader *header, int notify) {
     DarwinPort *reply = darwin_port(state, header->remote_port);
     if (reply && (header->bits & 255) == MACH_MOVE_SEND_ONCE && reply->send_once_refs) {
+        if (notify) darwin_mach_send_once_notify(state, reply);
         --reply->send_once_refs;
         darwin_mach_forget_unreferenced(state, reply);
     }
@@ -1403,7 +1413,7 @@ static void darwin_mach_discard_packet(DarwinAbiState *state, const DarwinHost *
     DarwinMachPacket *packet = port->messages;
     if (packet->from_channel && (packet->header.bits & 0x80000000u))
         darwin_mach_discard_moves(state, port->channel, packet->body, packet->header.size - sizeof(packet->header));
-    darwin_mach_drop_reply(state, &packet->header);
+    darwin_mach_drop_reply(state, &packet->header, 1);
     darwin_mach_pop(state, darwin, port);
 }
 
@@ -2343,7 +2353,7 @@ static void darwin_mach_finish_move(DarwinAbiState *state, const DarwinHost *dar
     // the old private packet wrappers and task-local reply references.
     port->channel_owner = 0;
     while (port->messages) {
-        darwin_mach_drop_reply(state, &port->messages->header);
+        darwin_mach_drop_reply(state, &port->messages->header, 0);
         darwin_mach_pop(state, darwin, port);
     }
     darwin_mach_clear(state, darwin, port);
@@ -2836,6 +2846,7 @@ static int darwin_port_mod_refs(DarwinAbiState *state, const DarwinHost *darwin,
         return delta == -1 || !delta ? DARWIN_KERN_SUCCESS : DARWIN_KERN_INVALID_ARGUMENT;
     }
     if (args[2] == 2 && delta == -1 && port && port->send_once_refs) {
+        darwin_mach_send_once_notify(state, port);
         --port->send_once_refs;
         darwin_mach_forget_unreferenced(state, port);
         return DARWIN_KERN_SUCCESS;
