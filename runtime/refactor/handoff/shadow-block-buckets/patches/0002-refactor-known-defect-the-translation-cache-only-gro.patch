@@ -1,0 +1,34 @@
+From fcee31a6883cf2f7a2bce2be675515c90de3d51f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 06:42:36 +0000
+Subject: [PATCH 2/2] refactor: known defect, the translation cache only grows
+ and loads whole
+
+The persistent translation cache of a program is the union of its runs,
+never trimmed, and a new instance reads all of it into the shared banks.
+Measured here: python3's cache holds 7.06 MB of code where an empty run
+translates 4.59 MB, about 3 MB more per warm process. Records why lazy
+loading by region and per-block LRU do not help, and the two ways that
+would, for later.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Y38KYMWurdQvDgUPc2o5Lx
+---
+ runtime/refactor/90-known-defects.md | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/runtime/refactor/90-known-defects.md b/runtime/refactor/90-known-defects.md
+index eb02d50a..184b06a1 100644
+--- a/runtime/refactor/90-known-defects.md
++++ b/runtime/refactor/90-known-defects.md
+@@ -217,6 +217,7 @@ macOS 和 Windows 上的原地执行（macOS 的原地静态 PIE、双映射 JIT
+ | 信号帧和 CPU 模型的剩余差异 | 信号帧的 fpstate、`AT_MINSIGSTKSZ` 和备用栈溢出已按 guest 的 CPU 模型（`abi/signal_layout.h`）。尚不一致的：(1) guest 自己执行的 `XSAVE`/`FXSAVE` 是原生指令，按宿主真实的 XCR0 和宿主的分量位置写，所以 CPUID 0xd.0 的 EBX、ECX 仍取宿主值与 2696 中较大者，不是模型的大小；(2) 分量位置不是 Intel 标准格式的宿主（如部分 AMD CPU）上，具名基线的帧和 CPUID 用标准位置，guest 原生 `XSAVE` 写宿主位置，两者不同；(3) `host` 基线的帧报宿主的 PKRU、XTILECFG 分量，但引擎不保存它们（帧里 `xstate_bv` 对应位为 0，`rt_sigreturn` 不恢复）；(4) 帧不含 AMX 的 XTILEDATA，`arch_prctl(ARCH_REQ_XCOMP_PERM)` 未实现，guest 用不了 AMX；(5) aarch64 的 `esr_context` 由 core 写，但还没有 worker 把同步故障投递给处理函数时带上 ESR（`KernelTask.fault_esr` 无人设置）；aarch64 模型有 SVE、SME 时没有布局（worker 拒绝启动，目前没有这样的模型） | (1)(2) 需要在 guest 的 XSAVE 类指令上陷入或改写；(3) 引擎的 XSAVE 掩码加上 PKRU，或从 `host` 帧去掉它；(5) 随 aarch64 worker 的故障投递 |
+ | 快照：guest 看得到的接口尚未全部冻结 | 11-snapshot.md"兼容"第 3 条要求 guest 看得到的接口冻结并带版本。快照的节和文件记录已带版本，寄存器记录有格式号，信号帧和 auxv 跟随记录的 CPU 模型和凭据；(1)–(3) 已部分做到：vDSO 带版本（`VDSO_VERSION`，数据页的 `version` 字，原来的保留字），PROCESS 末尾记下 x86-64 worker 维护的 vDSO 页的基址和版本（11-snapshot.md"vDSO 的时钟页"），恢复时只维护认识的版本。尚未做到的：(1) aarch64 宿主（macOS、Windows ARM64）不记录页的版本，把时钟写进快照带来的旧页，仍只靠 `core/task/vdso.c` 的静态断言保持布局不变；(2) 恢复的构建仍按自己的常量找存根（`OFFSET(code)`、每个存根 16 字节、最多 4 个、aarch64 的 sigreturn 是第 3 个；`guest_vdso_trap`、`guest_vdso_arm64_sigreturn`），记下的版本还没有用来选旧布局，所以存根的位置仍不能动；(3) 恢复的 worker 的 `image.vdso` 仍来自它自己的装入，不来自 PROCESS 记下的基址，按基址认出 vDSO 里系统调用的路径（`windows/worker.c` 的 `vdso_syscall`、macOS worker）在恢复的进程里认不出；(4) `/proc` 的格式没有版本，也没有黄金测试；(5) 恢复时路径文件和 cwd 以恢复的 worker 的身份重新打开，不以快照里进程的凭据 | 改动 (1)、(2) 前先给 vDSO 加版本（数据页用 `reserved` 字，代码页记在 PROCESS 里），恢复时按记录的版本处理；(3) 把 vDSO 基址加到 PROCESS 末尾；(4) 给 `/proc` 的文件加黄金输出测试 |
+ | x86-64 miss and fault paths serialise | A lookup that misses the table and cell takes the engine lock and a full XSAVEOPT/XRSTOR even when the block exists; `find_instruction` (a fault in translated code) scans every block, then translates again. With libpython's 155k blocks a SIGSEGV used as a null check costs about 100 us | Lock-free reads of the block hash (blocks are freed only once an epoch has passed, which code-space reuse already tracks); an index of blocks by bank offset (image blocks are already sorted by RIP, not by code offset); measured before and after, since both are on hot paths |
++| 持久翻译缓存只增不减，且整份载入 | 缓存按程序路径分文件（30-persistent-translations.md 第 4.3 节），一个程序历次运行的翻译取并集存盘，从不淘汰；新实例启动时把整份代码读进共享银行（`engine/shadow/x86_64_cache.c` 的 `x86_cache_load`），用不用到都常驻。实测（Linux worker，本容器）：跑过几种 python 脚本后，`/usr/bin/python3` 的缓存有 27 679 个块、7.06 MB 代码，其中主程序一个区域 4.68 MB，散在 122 个 64 KiB 单元上；空跑的 `python3 -S -c pass` 自己翻译出来的只有 4.59 MB（15 105 个块）。每个热缓存进程因此多占约 3 MB（4 个实例各 18.6 → 22 MB）。只有 Linux 有持久缓存；Windows x64 的存取未做，aarch64 引擎没有共享翻译 | 已讨论，未做。(1) 按区域懒载入收益小：大头在主程序一个区域里；(2) 按块的 LRU 不可行：共享代码里的直接链接让块不经引擎就被执行，"采用"的统计会漏（上例冷跑执行 15 105 块，热跑只采用 5 821），被漏掉的块删了会让链接悬空，而代码依赖在银行里的位置，删了也无法压紧；(3) 可行的有两条：存盘时并集超过首次冷跑代码量的 1.5 倍就删掉文件、下次冷跑重建（引擎层，跨宿主，代价是一次冷启动）；按 64 KiB 单元在执行到时缺页载入（要 Linux、Windows 各一条银行代码的缺页路径，宜在 Windows 的持久缓存做好后一起设计）。都与页大小（单元是 4K、16K 的倍数）和快照（恢复的进程不共享，缓存不进快照）无关 |
+ | x86-64 write watch failures are untested | A page whose protection the host cannot change makes its block transient (05-engine.md "Engine audit fixes"), but no test makes `mprotect` or `VirtualProtect` fail | A host hook for failure injection, or a guest that reaches `vm.max_map_count` |
+ | SMC in the running block | A store into the block that is running faults and drops it, but the thread finishes the old translation up to its exit; x86 sees the change at the next instruction | Rare (packers, hand-written patchers); end the block after a store to its own page when it is mutable |
+ | 间接分支的剩余开销 | 内联查表、8 字节压返回地址、每个跳转点的格子之后（05-engine.md，翻译器第 5 版），qsort 是宿主的 1.5 倍，函数指针调用约 2 倍，直接调用加返回约 2 倍。剩下的是每次 `ret` 和间接跳转十几条指令，以及经内存的 `jmp [rsp - 160]` | (1) 返回地址栈：针对多态的 `ret`（被很多地方调用的函数），`call` 时记下（guest 返回地址，影子返回点），`ret` 先比对栈顶；(2) 改写代码的内联缓存（命中时直接 `jmp rel32`）：要处理跨核改写代码的同步，收益只在单一目标的跳转点，先用真实负载（rootfs 里的 busybox、python）的 perf 数据确认值得再做 |
+-- 
+2.43.0
+
