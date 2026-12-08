@@ -18,7 +18,9 @@
 //                              leaves to ir_ops.h (128-by-64-bit division beyond its fast paths)
 //             "vmia" "access"  (i32 context, i64 address, i32 size) -> i32: an access the window's
 //                              tables do not allow at once, by its pages (ir_wasm_access)
-//   functions one per block, of type IrWasmBlockFn: (i32 context, i32 fuel) -> i32
+//   functions one per block, of type IrWasmBlockFn: (i32 context, i32 fuel) -> i32; then the
+//             module's own leave, which the blocks' seldom taken ways out (no fuel, a fault, a trap,
+//             a system call) tail-call to write the exit (refactor/39-aot.md, section 5)
 //   elements  the blocks, into the table at base (instantiation puts them there; nothing exported)
 //
 // A block (the contract every IR back end keeps, 39-aot.md section 5):
