@@ -208,6 +208,13 @@ void kernel_signal_default_mask(KernelTask *task, uint64_t mask) {
     }
 }
 
+int kernel_signal_set_action(KernelProcess *process, int signal, LinuxSigAction update) {
+    if (signal < 1 || signal > 64 || signal == KERNEL_SIGKILL || signal == KERNEL_SIGSTOP) return -LINUX_EINVAL;
+    update.mask &= ~KERNEL_SIGNAL_UNBLOCKABLE;
+    set_action(process, signal, update);
+    return 0;
+}
+
 int64_t kernel_sigaction(KernelTask *task, uint64_t signal, uint64_t act, uint64_t oldact, uint64_t sigsetsize) {
     const GuestMemory *memory = task->process->memory;
     if (sigsetsize != sizeof(uint64_t) || signal < 1 || signal > 64) return -LINUX_EINVAL;

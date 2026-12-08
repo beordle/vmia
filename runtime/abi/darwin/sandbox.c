@@ -41,11 +41,13 @@ int darwin_sandbox_profile_decode(const uint8_t *bytes, size_t size, DarwinSandb
     if (!bytes || size < HEADER_SIZE || size > DARWIN_SANDBOX_PROFILE_MAX) return -LINUX_EINVAL;
     // VMIA policy decisions have no callouts. The compiler's disable-callouts bit is
     // therefore already satisfied. Other headers can change the operation-table offset.
-    static const uint8_t no_tables[10] = {0};
-    if ((read16(bytes) & ~DISABLE_CALLOUTS) || memcmp(bytes + 6, no_tables, sizeof(no_tables)))
+    // bytes[12..13] holds the optional telemetry/instructions table count (2 bytes per entry)
+    // placed between the var table and the operation table.
+    static const uint8_t no_tables[6] = {0};
+    if ((read16(bytes) & ~DISABLE_CALLOUTS) || memcmp(bytes + 6, no_tables, sizeof(no_tables)) || read16(bytes + 14))
         return -LINUX_EOPNOTSUPP;
-    unsigned operations = bytes[4], vars = bytes[5], count = read16(bytes + 2);
-    size_t operations_offset = HEADER_SIZE + (size_t)vars * 2;
+    unsigned operations = bytes[4], vars = bytes[5], count = read16(bytes + 2), instructions = read16(bytes + 12);
+    size_t operations_offset = HEADER_SIZE + (size_t)vars * 2 + (size_t)instructions * 2;
     size_t nodes = (operations_offset + (size_t)operations * 2 + 7) & ~(size_t)7;
     size_t data = nodes + (size_t)count * NODE_SIZE;
     if (!operations || !count || data > size) return -LINUX_EINVAL;
@@ -371,14 +373,15 @@ static int match_pattern_program(const uint8_t *code, size_t size, const Pattern
 }
 
 static int terminal_decision(const uint8_t *node, unsigned operation) {
-    enum { NO_SANDBOX = 8 };
+    enum { DENY = 1, REPORT = 4, NO_SANDBOX = 8, TELEMETRY = 0x80 };
     if (node[0] != TERMINAL || read16(node + 2) || read16(node + 4) || read16(node + 6))
         return -LINUX_EOPNOTSUPP;
-    if (!node[1]) return 0;
-    if (node[1] == NO_SANDBOX &&
+    uint8_t action = node[1] & ~(uint8_t)(REPORT | TELEMETRY);
+    if (!action) return 0;
+    if (action == NO_SANDBOX &&
         (operation == DARWIN_SANDBOX_PROCESS_EXEC || operation == DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER))
         return DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE;
-    return node[1] == 1 || node[1] == 5 ? 1 : -LINUX_EOPNOTSUPP;
+    return action == DENY ? 1 : -LINUX_EOPNOTSUPP;
 }
 
 static int check_pattern(const DarwinSandboxProfile *profile, const uint8_t *node, const PatternInput *input) {
@@ -690,7 +693,10 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
     };
     for (unsigned i = 0; i < profile->operations; ++i) {
         if (required[i]) continue;
-        int action = terminal_decision(operation_entry(profile, i), i);
+        const uint8_t *entry = operation_entry(profile, i);
+        for (unsigned hops = 0; hops < profile->node_count && entry[0] == BRANCH && apple_internal_filter(entry); ++hops)
+            entry = profile->bytes + profile->nodes + (size_t)read16(entry + 6) * NODE_SIZE;
+        int action = terminal_decision(entry, i);
         if (sandbox_operation_group(i) && action >= 0) continue;
         if (sandbox_unavailable_operation(i)) continue;
         if (action >= 0 && i >= DARWIN_SANDBOX_SYSV_MSG && i <= DARWIN_SANDBOX_SYSV_SHM) continue;
