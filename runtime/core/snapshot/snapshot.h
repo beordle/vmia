@@ -481,4 +481,14 @@ void kernel_snapshot_drop(KernelSnapshotRestore *restore, uint64_t key);
 int kernel_snapshot_fail(char *message, size_t capacity, int error, const char *format, ...)
     __attribute__((format(printf, 4, 5)));
 
+// Normalizes a parked M:1 thread's register context for checkpointing using the guest ABI's
+// syscall restart table (abi->restart_kind / abi->syscall_restart / abi->syscall_return):
+//   - GUEST_RESTART_NEVER returns -LINUX_EINTR;
+//   - a parked sleep whose monotonic timeout (`task->park.timeout_ns`) has already expired
+//     completes immediately with 0;
+//   - all other restartable syscalls rewind PC onto the syscall instruction with the syscall
+//     number restored so any restoring host (x86-64 or AArch64) transparently re-enters the call.
+int kernel_snapshot_prepare_parked(const KernelTask *task, const struct GuestAbi *abi,
+                                   GuestContext *regs, uint64_t syscall_number);
+
 #endif

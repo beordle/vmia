@@ -15,6 +15,7 @@
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 typedef struct {
     int fd;
@@ -34,6 +35,7 @@ typedef struct PosixSnapshotLazyHost {
     int req_pipe[2];      // async-signal-safe fault request channel -> service thread
     int ack_pipe[2];      // service thread -> faulting thread reply channel
     pthread_t service;
+    pid_t service_pid;    // host PID that owns `service` and `mem_fd` (detects post-fork child)
     int service_running;
     int background_fetch; // nonzero: service thread also prefetches remaining chunks while idle
     int fatal_exit;       // nonzero (default): ops->fatal prints and _exit(125); 0: record only (tests)

@@ -22,6 +22,7 @@ enum {
     SNAPSHOT_LAZY_DEFAULT_CHUNK = 256u * 1024u, // 256 KiB: 64 x86-64 pages, 16 aarch64 pages, 4 Win64 granules
     SNAPSHOT_LAZY_RETRIES = 3,
     SNAPSHOT_LAZY_CODEC_RAW = 0,
+    SNAPSHOT_LAZY_CODEC_ZSTD = 1,
 };
 
 // A random-access byte source for snapshot contents.
@@ -32,6 +33,36 @@ typedef struct SnapshotSource {
     int (*read)(void *context, uint64_t offset, size_t length, void *out);
     void *context;
 } SnapshotSource;
+
+// Host-independent fixed-size block cache wrapping any SnapshotSource (e.g. COS HTTP Range).
+// Shared across parent and zero-pull forked children so a cold chunk faulted by one process is
+// served from memory if another process (or snapshot drain) reads the same source range later.
+enum {
+    SNAPSHOT_BLOCK_CACHE_DEFAULT_BLOCK = 64u * 1024u,
+    SNAPSHOT_BLOCK_CACHE_DEFAULT_SLOTS = 256u, // up to 16 MiB cached blocks
+};
+
+typedef struct SnapshotBlockCacheSlot {
+    uint64_t block_idx;
+    unsigned char *data;
+    size_t valid;
+    uint64_t stamp;
+} SnapshotBlockCacheSlot;
+
+typedef struct SnapshotBlockCache {
+    const SnapshotSource *backing;
+    size_t block_size;
+    size_t max_slots;
+    SnapshotBlockCacheSlot *slots;
+    uint64_t clock;
+    uint64_t hits;
+    uint64_t misses;
+    SnapshotSource source; // pass &cache.source to SnapshotLazy / kernel_snapshot_restore_source
+} SnapshotBlockCache;
+
+int snapshot_block_cache_init(SnapshotBlockCache *cache, const SnapshotSource *backing,
+                              size_t block_size, size_t max_slots);
+void snapshot_block_cache_destroy(SnapshotBlockCache *cache);
 
 // Built-in in-memory SnapshotSource (wraps a byte buffer or mmap'd file).
 typedef struct {
@@ -63,6 +94,10 @@ typedef struct SnapshotLazyOps {
     // Optional: called when a chunk cannot be fetched or fails integrity checks after retries
     // while the guest is already running.
     void (*fatal)(void *host, uint64_t address, const char *reason);
+    // Optional: pluggable decompressor for non-RAW chunks (e.g. SNAPSHOT_LAZY_CODEC_ZSTD).
+    // Decompresses `src[0..src_len)` into `dst[0..dst_len)`. Returns 0 or negative Linux errno.
+    int (*decompress)(void *host, uint8_t codec, const void *src, size_t src_len,
+                      void *dst, size_t dst_len);
 } SnapshotLazyOps;
 
 typedef enum {
@@ -210,6 +245,13 @@ void snapshot_lazy_drop(SnapshotLazy *lazy, uint64_t start, uint64_t size);
 
 // Drops all remaining missing chunks (e.g. on execve).
 void snapshot_lazy_drop_all(SnapshotLazy *lazy);
+
+// Zero-pull fork: clones only the remaining MISSING chunk metadata descriptors from `src` into
+// `dst` (pointing at the same SnapshotSource, 0 bytes fetched) for ranges present in `child_memory`
+// (excluding MADV_DONTFORK and MADV_WIPEONFORK regions). Returns 1 if `dst` has missing chunks
+// (caller should set child_memory->lazy = dst), 0 if nothing remains lazy, or negative errno.
+int snapshot_lazy_fork(SnapshotLazy *dst, SnapshotLazy *src, const GuestMemory *child_memory,
+                       const SnapshotLazyOps *ops, void *host);
 
 // Re-arms any still-missing chunks overlapping [start, start + size) after mm_protect changes
 // host page permissions.

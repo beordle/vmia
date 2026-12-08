@@ -9,8 +9,9 @@
 //
 // Listens on 127.0.0.1:8080 by default. Only for development: it serves every file below DIR.
 import {createServer} from 'node:http';
-import {createReadStream, statSync} from 'node:fs';
-import {extname, join, resolve, sep} from 'node:path';
+import {createHash} from 'node:crypto';
+import {createReadStream, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync} from 'node:fs';
+import {basename, extname, join, resolve, sep} from 'node:path';
 
 const types = {
   '.html': 'text/html; charset=utf-8',
@@ -25,13 +26,14 @@ const types = {
   '.ico': 'image/x-icon',
 };
 
-const usage = 'usage: node serve.mjs DIR [--port PORT] [--host HOST] [--no-isolation]';
+const usage = 'usage: node serve.mjs DIR [--port PORT] [--host HOST] [--cos DIR] [--no-isolation]';
 const args = process.argv.slice(2);
-let root = null, port = 8080, host = '127.0.0.1', isolation = true;
+let root = null, cosDir = null, port = 8080, host = '127.0.0.1', isolation = true;
 while (args.length) {
   const word = args.shift();
   if (word === '--port') port = Number(args.shift());
   else if (word === '--host') host = args.shift();
+  else if (word === '--cos') cosDir = resolve(args.shift());
   else if (word === '--no-isolation') isolation = false;
   else if (!word.startsWith('-') && root === null) root = resolve(word);
   else root = undefined;
@@ -40,6 +42,53 @@ if (!root || !Number.isInteger(port) || !host) {
   process.stderr.write(`${usage}\n`);
   process.exit(2);
 }
+if (!cosDir) cosDir = join(root, 'cos');
+
+const etagOf = (file, size, mtimeMs) => {
+  if (size <= 16 * 1024 * 1024) {
+    return `"${createHash('sha256').update(readFileSync(file)).digest('hex').slice(0, 32)}"`;
+  }
+  return `"${size.toString(16)}-${Math.floor(mtimeMs).toString(16)}"`;
+};
+
+const serveFileWithRange = (request, response, headers, file, stat, contentType) => {
+  const etag = etagOf(file, stat.size, stat.mtimeMs);
+  const baseHeaders = {
+    ...headers,
+    'Content-Type': contentType,
+    'Accept-Ranges': 'bytes',
+    'ETag': etag,
+  };
+  const ifMatch = request.headers['if-match'];
+  if (ifMatch && ifMatch !== '*' && ifMatch !== etag) {
+    response.writeHead(412, {...baseHeaders, 'Content-Type': 'text/plain; charset=utf-8'});
+    return response.end('Precondition Failed\n');
+  }
+  const range = request.headers.range;
+  if (range) {
+    const m = /^bytes=(\d+)-(\d*)$/.exec(range.trim());
+    if (!m) {
+      response.writeHead(416, {...baseHeaders, 'Content-Range': `bytes */${stat.size}`});
+      return response.end();
+    }
+    const start = Number(m[1]);
+    const end = m[2] ? Math.min(Number(m[2]), stat.size - 1) : stat.size - 1;
+    if (start > end || start >= stat.size) {
+      response.writeHead(416, {...baseHeaders, 'Content-Range': `bytes */${stat.size}`});
+      return response.end();
+    }
+    response.writeHead(206, {
+      ...baseHeaders,
+      'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+      'Content-Length': end - start + 1,
+    });
+    if (request.method === 'HEAD') return response.end();
+    return createReadStream(file, {start, end}).pipe(response);
+  }
+  response.writeHead(200, {...baseHeaders, 'Content-Length': stat.size});
+  if (request.method === 'HEAD') return response.end();
+  return createReadStream(file).pipe(response);
+};
 
 const server = createServer((request, response) => {
   const headers = {'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff'};
@@ -52,13 +101,57 @@ const server = createServer((request, response) => {
     response.writeHead(code, {...headers, 'Content-Type': 'text/plain; charset=utf-8'});
     response.end(`${text}\n`);
   };
-  if (request.method !== 'GET' && request.method !== 'HEAD') return fail(405, 'GET or HEAD');
   let path;
   try {
     path = decodeURIComponent(new URL(request.url, 'http://host').pathname);
   } catch {
     return fail(400, 'bad path');
   }
+
+  // Built-in /cos/* object store endpoint for live snapshot migration (PUT, GET/HEAD with 206 Range + ETag).
+  if (path === '/cos' || path.startsWith('/cos/')) {
+    const key = path.slice(5);
+    if (!key) {
+      if (request.method !== 'GET') return fail(405, 'GET');
+      let items = [];
+      try {
+        items = readdirSync(cosDir).map(name => {
+          const full = join(cosDir, name);
+          const st = statSync(full);
+          return st.isFile() ? {key: name, size: st.size, mtime: st.mtimeMs} : null;
+        }).filter(Boolean);
+      } catch {}
+      response.writeHead(200, {...headers, 'Content-Type': 'application/json'});
+      return response.end(JSON.stringify({cosDir, items}));
+    }
+    const clean = basename(key);
+    if (!clean || clean !== key || clean.startsWith('.')) return fail(400, 'invalid cos key');
+    const target = join(cosDir, clean);
+    if (request.method === 'PUT') {
+      const chunks = [];
+      request.on('data', c => chunks.push(c));
+      request.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        mkdirSync(cosDir, {recursive: true});
+        writeFileSync(target, buf);
+        const etag = `"${createHash('sha256').update(buf).digest('hex').slice(0, 32)}"`;
+        response.writeHead(200, {...headers, 'Content-Type': 'application/json', 'ETag': etag});
+        response.end(JSON.stringify({ok: true, key: clean, size: buf.length, etag, path: target}));
+      });
+      return;
+    }
+    if (request.method !== 'GET' && request.method !== 'HEAD') return fail(405, 'GET, HEAD, or PUT');
+    let st;
+    try {
+      st = statSync(target);
+    } catch {
+      return fail(404, 'not found');
+    }
+    if (!st.isFile()) return fail(404, 'not found');
+    return serveFileWithRange(request, response, headers, target, st, 'application/octet-stream');
+  }
+
+  if (request.method !== 'GET' && request.method !== 'HEAD') return fail(405, 'GET or HEAD');
   let file = resolve(join(root, path));
   if (file !== root && !file.startsWith(root + sep)) return fail(403, 'outside the directory');
   let stat;
@@ -69,15 +162,10 @@ const server = createServer((request, response) => {
     return fail(404, 'not found');
   }
   if (!stat.isFile()) return fail(404, 'not found');
-  response.writeHead(200, {
-    ...headers,
-    'Content-Type': types[extname(file)] || 'application/octet-stream',
-    'Content-Length': stat.size,
-  });
-  if (request.method === 'HEAD') return response.end();
-  createReadStream(file).pipe(response);
+  return serveFileWithRange(request, response, headers, file, stat,
+                            types[extname(file)] || 'application/octet-stream');
 });
 server.listen(port, host, () => {
   const {port: bound} = server.address();
-  process.stdout.write(`vmia: serving ${root} at http://${host}:${bound}/${isolation ? '' : ' (not cross-origin isolated)'}\n`);
+  process.stdout.write(`vmia: serving ${root} (cos: ${cosDir}) at http://${host}:${bound}/${isolation ? '' : ' (not cross-origin isolated)'}\n`);
 });

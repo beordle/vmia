@@ -167,6 +167,9 @@ struct WasmProcess {
     unsigned live_threads;
     KernelProgram program; // the program it runs, prepared, until loaded
     int ended, exit_code;  // its last thread ended (a process that ends alone), with this status
+    SnapshotLazy *fork_lazy; // zero-pull lazy chunk descriptors inherited on fork (freed on exit/exec)
+    WasmSnapshotLazyHost fork_lazy_host;
+    SnapshotLazyOps fork_lazy_ops;
 };
 
 static struct {
@@ -197,6 +200,8 @@ static struct {
     int started, finished, status;
     SnapshotLazy lazy;
     SnapshotSource lazy_source;
+    SnapshotBlockCache lazy_cache;
+    int lazy_cache_ready;
     SnapshotLazyOps lazy_ops;
     WasmSnapshotLazyHost lazy_host;
     WasmSnapshotImportSource lazy_src;
@@ -1110,12 +1115,11 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
     int end = -1;
     if (t->parked) end = system_call(t);
     else if (t->held || wasm_host_kicked(&t->host) || t->task.exiting) end = safe_point(t, NULL, 0);
-    const IrMemory memory = {self, 0, 0, memory_read, memory_write,
-                             snapshot_lazy_active(self->space.memory.lazy) ? NULL : &self->space.paged.view};
+    // GuestPaged marks unmaterialized lazy chunks with GUEST_WINDOW_PAGE_LAZY (load[c]=store[c]=0),
+    // so hot/filled chunks stay on the direct-table & AOT fast path even while cold chunks remain on COS.
+    const IrMemory memory = {self, 0, 0, memory_read, memory_write, &self->space.paged.view};
     for (int blocks = 0; end < 0 && blocks < SLICE_BLOCKS && !worker.finished; ++blocks) {
-        uint32_t function = (aot.image_count && !aot.off && !snapshot_lazy_active(self->space.memory.lazy))
-                                ? aot_function(self, t->s.rip)
-                                : 0;
+        uint32_t function = (aot.image_count && !aot.off) ? aot_function(self, t->s.rip) : 0;
         int kind = AOT_INTERPRET;
         if (function) {
             int ran = 1;
@@ -1366,6 +1370,11 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
     WasmThread *t = thread_of(task);
     WasmProcess *self = t->process;
     wasm_space_reset(&self->space);
+    if (self->fork_lazy) {
+        snapshot_lazy_destroy(self->fork_lazy);
+        free(self->fork_lazy);
+        self->fork_lazy = NULL;
+    }
     t->clear_child_tid = 0;
     kernel_program_release(&self->program);
     self->program = *program;
@@ -1421,6 +1430,12 @@ static WasmProcess *make_process(void) {
 }
 
 static void free_process(WasmProcess *self) {
+    if (self->fork_lazy) {
+        self->space.memory.lazy = NULL;
+        snapshot_lazy_destroy(self->fork_lazy);
+        free(self->fork_lazy);
+        self->fork_lazy = NULL;
+    }
     aot_process_destroy(self);
     wasm_space_destroy(&self->space);
     kernel_program_release(&self->program);
@@ -1447,6 +1462,21 @@ static void space_forked(void *context, KernelInprocessChild *child, KernelProce
     WasmProcess *self = child->host, *from = process_of(parent);
     self->space.brk_start = from->space.brk_start;
     self->space.brk = from->space.brk;
+    // Zero-pull fork: inherit only the remaining MISSING chunk descriptors (0 bytes fetched).
+    if (snapshot_lazy_active(from->space.memory.lazy)) {
+        SnapshotLazy *fl = calloc(1, sizeof(*fl));
+        if (fl) {
+            wasm_snapshot_lazy_host_init(&self->fork_lazy_host, &self->space.memory, &self->fork_lazy_ops);
+            if (snapshot_lazy_fork(fl, from->space.memory.lazy, &self->space.memory,
+                                   &self->fork_lazy_ops, &self->fork_lazy_host) == 1) {
+                self->fork_lazy = fl;
+                self->space.memory.lazy = fl;
+                (void)snapshot_lazy_arm_all(fl);
+            } else {
+                free(fl);
+            }
+        }
+    }
     aot_process_forked(self, from); // without memory: the child interprets
 }
 
@@ -1827,6 +1857,7 @@ WASM_EXPORT("vmia_snapshot_take") void *vmia_snapshot_take(uint32_t *out_size) {
     for (KernelTask *tk = self->process.tasks; tk; tk = tk->next_task) {
         WasmThread *t = thread_of(tk);
         save_regs(t);
+        if (t->parked) kernel_snapshot_prepare_parked(tk, self->process.abi, &t->regs, t->call.number);
         threads[idx++] = (KernelSnapshotThread){
             .task = tk,
             .regs = &t->regs,
@@ -1946,11 +1977,16 @@ static int restore_wasm_snapshot(WasmProcess *self, const RunSpec *spec) {
     // Enable 47-bit core address layout so 64-bit snapshots (Rosetta, Linux, Windows) restore natively.
     wasm_space_enable_64bit(&self->space);
     wasm_snapshot_source_import_init(&worker.lazy_source, &worker.lazy_src, snap_size, wasm_snapshot_import_read_cb, NULL);
+    const SnapshotSource *snap_source = &worker.lazy_source;
+    if (snapshot_block_cache_init(&worker.lazy_cache, &worker.lazy_source, 0, 0) == 0) {
+        worker.lazy_cache_ready = 1;
+        snap_source = &worker.lazy_cache.source;
+    }
 
     SnapshotLazy *lazy = NULL;
     if (spec->restore_lazy) {
         wasm_snapshot_lazy_host_init(&worker.lazy_host, &self->space.memory, &worker.lazy_ops);
-        snapshot_lazy_init(&worker.lazy, &self->space.memory, &worker.lazy_source, &worker.lazy_ops, &worker.lazy_host, 0);
+        snapshot_lazy_init(&worker.lazy, &self->space.memory, snap_source, &worker.lazy_ops, &worker.lazy_host, 0);
         worker.lazy_active = 1;
         lazy = &worker.lazy;
     }
@@ -1977,7 +2013,7 @@ static int restore_wasm_snapshot(WasmProcess *self, const RunSpec *spec) {
         .lazy = lazy,
         .source_base = 0,
     };
-    int err = kernel_snapshot_restore_source(&restore, &worker.lazy_source);
+    int err = kernel_snapshot_restore_source(&restore, snap_source);
     free(remap);
     if (err || !ctx.threads.count) {
         fprintf(stderr, "vmia: restore failed (%d): %s\n", err, restore.message);
@@ -2147,7 +2183,16 @@ int64_t instance_step(int64_t budget_ns, int *status) {
             *status = worker.finished ? worker.status : 0;
             return INSTANCE_STEP_DONE;
         }
-        if (ran == 0 && !moved && !sockets_moved()) return deadline < 0 ? INSTANCE_STEP_WAIT : deadline;
+        if (ran == 0 && !moved && !sockets_moved()) {
+            if (deadline < 0) return INSTANCE_STEP_WAIT;
+            // Convert guest monotonic deadline (which carries restored SNAPSHOT_CLOCK offset) to
+            // the host's WASI monotonic clock so the JS embedder computes the right setTimeout.
+            int64_t wait_ns = deadline - kernel_clock_monotonic_ns();
+            if (wait_ns <= 0) return 0;
+            struct timespec host_now;
+            clock_gettime(CLOCK_MONOTONIC, &host_now);
+            return (int64_t)host_now.tv_sec * INT64_C(1000000000) + host_now.tv_nsec + wait_ns;
+        }
         if (kernel_clock_monotonic_ns() >= until) return 0;
     }
 }
