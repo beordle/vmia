@@ -13,7 +13,7 @@
 //
 // Built against core/ and the broker by tests/linux/run.sh; exit status 0 means it passed.
 
-#include "../../runtime/core/errno_map.h"
+#include "../../runtime/core/linux_errno.h"
 #include "core/instance/instance.h"
 #include "../../runtime/host/linux/broker.h"
 

@@ -17,7 +17,7 @@
 #include "../../abi/guest_abi.h"
 #include "../../abi/x86_64/context.h"
 #include "../../arch/x86_64/shadow_abi.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/event/kernel_lock.h"
 #include "core/instance/code_share.h"
 #include "core/instance/process_table.h"

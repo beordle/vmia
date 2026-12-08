@@ -6,7 +6,7 @@
 // (tests/windows/run.sh).
 
 #include "../core/check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/mm/mm.h"
 #include "host/win32/memory.h"
 

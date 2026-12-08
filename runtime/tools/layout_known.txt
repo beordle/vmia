@@ -8,6 +8,4 @@ abi/cpu_model.c <sys/sysctl.h>
 abi/cpu_model.c <windows.h>
 core/event/epoll.c <ws2tcpip.h>
 core/event/epoll.h <winsock2.h>
-core/errno_map.h <winerror.h>
-core/errno_map.h <winsock2.h>
 core/fs/sysfs.c <unistd.h>

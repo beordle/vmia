@@ -1,7 +1,7 @@
 // The host's sockets on Windows: the backend of core/net/host_net.h over Winsock. Linux's
 // numbers, layouts and errors at the boundary.
 #include "core/net/host_net.h"
-#include "core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "core/event/epoll.h"
 #include "core/event/waiter.h"
 #include "core/fd/fd_events.h"

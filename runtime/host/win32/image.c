@@ -2,7 +2,7 @@
 #include "host_file.h"
 #include "memory.h"
 #include "../../abi/cpu_model.h"
-#include "../../core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "core/task/exec_hooks.h"
 #include "../../core/fs/imagefs.h"
 #include "core/fd/sys_file.h"

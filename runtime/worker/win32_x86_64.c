@@ -25,7 +25,7 @@
 #include "core/task/sys_cred.h"
 #include "core/event/epoll.h"
 #include "core/task/exec_record.h"
-#include "../core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "core/task/exec_hooks.h"
 #include "core/fd/file_io.h"
 #include "core/event/futex.h"

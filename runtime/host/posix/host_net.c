@@ -1,7 +1,7 @@
 // The host's sockets on POSIX (Linux and macOS): the backend of core/net/host_net.h. Linux's
 // numbers, layouts and errors at the boundary; BSD sockets inside.
 #include "core/net/host_net.h"
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/event/epoll.h"
 #include "core/fd/fd_events.h"
 #include "core/net/socket.h"

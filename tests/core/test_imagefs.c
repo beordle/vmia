@@ -2,7 +2,7 @@
 // mounted on core's mount table.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/fd/files.h"
 #include "fs/imagefs.h"
 #include "fs/kernfs.h"

@@ -3,7 +3,7 @@
 // signals themselves go through the process table: smoke.c's async-* checks send them.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/fd/fasync.h"
 #include "core/instance/instance.h"
 #include "core/instance/process_table.h"

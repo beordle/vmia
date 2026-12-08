@@ -100,7 +100,7 @@
 #include "../core/abi_wire.h"
 #include "core/task/clock.h"
 #include "core/event/epoll.h"
-#include "../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/task/exec_record.h"
 #include "core/fd/fasync.h"
 #include "../core/fs/indexfs.h"

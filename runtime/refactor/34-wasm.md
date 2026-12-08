@@ -407,7 +407,7 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 
 errno 这一层挡住了后面所有的错误。
 
-第二轮（`09813e0` 之后）：`core/errno_map.h` 拆成 `core/linux_errno.h`（只有 Linux 的 errno 常量，标准 C）和宿主错误码的换算（只剩宿主代码和 `core/net/socket.c` 用）。按 `wasm32-wasi` 逐个编译 `core/` 的 105 个文件，95 个失败，原因只剩两个：94 个找不到 `host_sync_host.h`（每个宿主各自提供锁，还没有 `host/wasm`），1 个用了不在标准 C 里的 `strnlen`（`core/instance/control.c`）。这两层清掉之后才看得到下一层。
+第二轮（`09813e0` 之后）：`core/errno_map.h` 拆成 `core/linux_errno.h`（只有 Linux 的 errno 常量，标准 C）和宿主错误码的换算（只剩宿主代码和 `core/net/socket.c` 用；M4 拆开套接字之后换算移到了 `host/posix/errno_map.h`、`host/win32/errno_map.h`，06-hosts 6.2）。按 `wasm32-wasi` 逐个编译 `core/` 的 105 个文件，95 个失败，原因只剩两个：94 个找不到 `host_sync_host.h`（每个宿主各自提供锁，还没有 `host/wasm`），1 个用了不在标准 C 里的 `strnlen`（`core/instance/control.c`）。这两层清掉之后才看得到下一层。
 
 第三轮（M0 开始）：有了 `host/wasm`（`host_sync_host.h` 和 `host_sync.c`：M:1 下锁不会被争用，被争用就是 bug，立即停下；条件变量上的等待在"停下、之后重做"做完之前一律停下并说明原因）和 `tools/build_wasm.sh`（目标 `wasm32-core`，与 Linux 构建同样的 `-Wall -Wextra -Werror`），按 `wasm32-wasi` 编译 111 个单元，**110 个通过**。这一轮清掉的 32 位问题：
 

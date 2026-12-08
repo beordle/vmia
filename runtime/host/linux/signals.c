@@ -4,7 +4,7 @@
 #include "signals.h"
 #include "host/posix/kernel_thread.h"
 #include "zygote.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/fd/fasync.h"
 #include "core/instance/process_table.h"
 #include "core/net/socket.h"

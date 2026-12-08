@@ -19,7 +19,7 @@
 #include "unix_message.h"
 #include "../posix/host_events.h"
 #include "../../abi/guest_abi.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
 #include "core/task/exec_hooks.h"
