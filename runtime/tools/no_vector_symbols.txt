@@ -14,3 +14,4 @@ __stack_chk_fail
 x86_table_hash
 kernel_perf_local
 linux_trace_silent
+gdb_rsp_enabled

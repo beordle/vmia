@@ -3,6 +3,7 @@
 
 #include "core/guest.h"
 
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -30,8 +31,13 @@ int gdb_rsp_decode_le32(const char *hex, uint32_t *out);
 int gdb_rsp_init(int port, const GuestMemory *memory, const GdbRspArchOps *arch,
                  GdbRspInvalidateFn invalidate_locked, uint64_t page_size, int diagnostic_fd);
 
-// Non-zero when a vdebug RSP session is enabled (ELFRUN_GDB=<port>).
-int gdb_rsp_active(void);
+// Non-zero when a vdebug RSP session is enabled (ELFRUN_GDB=<port>). Data, read inline: the
+// x86-64 engine's no-vector zone asks it (x86_64_syscall.c), and the zone calls nothing it does
+// not own (core/no_vector.h, tools/no_vector_symbols.txt).
+extern _Atomic int gdb_rsp_enabled;
+static inline int gdb_rsp_active(void) {
+    return atomic_load_explicit(&gdb_rsp_enabled, memory_order_acquire);
+}
 
 // Non-zero while executing a single-step (either user `s` or stepping over a breakpoint).
 int gdb_rsp_step_active(void);
