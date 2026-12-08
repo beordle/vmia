@@ -41,6 +41,8 @@ core/trace.c trace_initialized host  tracing settings, from the environment
 core/util/debug_options.c set_count host  how many --debug switches this host process was given
 core/util/debug_options.c set_settings host  the --debug switches this host process was given
 core/util/sha256.c sha host  the instructions SHA-256 runs with, probed once
+engine/shadow/gdb_rsp.c g_rsp host  the one debugger session of this host process (ELFRUN_GDB), on the guest process that opened it and its engine (gdb_rsp_set_engine)
+engine/shadow/gdb_rsp.c gdb_rsp_enabled host  whether that session is open, read inline in the no-vector zone
 engine/shadow/share.c renumbered host  scratch of an export of the shared index, under its lock
 host/linux/broker.c broker host  this process's connection to the instance's broker
 host/linux/broker.c channel host  this process's connection to the instance's broker
@@ -74,6 +76,8 @@ host/linux/zygote.c worker_end host  the zygote's pipe ends
 host/linux/zygote.c zygote_end host  the zygote's pipe ends
 host/posix/dir_fs.c no_openat2 host  whether the host has openat2
 host/posix/dir_fs.c staging_serial host  names of staged files, unique in this host process
+host/posix/gdb_rsp_host.c g_client_fd host  the debugger's connection, a host descriptor
+host/posix/gdb_rsp_host.c g_listen_fd host  the debugger's listening socket, a host descriptor
 host/posix/host_events.c file_fd host  how host events find a descriptor's host file
 host/posix/host_events.c registry host  the epoll instances of this host process, which every guest process's descriptor table names (KernelEpollRegistry); each call names its caller's table
 host/posix/host_file.c known host  host facts probed once

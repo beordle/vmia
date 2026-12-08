@@ -7,7 +7,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef void (*GdbRspInvalidateFn)(uint64_t start, size_t size);
+// Drops the engine's translations of [start, start + size), with the engine's lock held.
+typedef void (*GdbRspInvalidateFn)(void *engine, uint64_t start, size_t size);
 
 typedef struct {
     const char *target_xml;
@@ -29,7 +30,11 @@ int gdb_rsp_decode_le32(const char *hex, uint32_t *out);
 
 // Starts listening on 127.0.0.1:port when port > 0. Returns 0 on success, -1 on error.
 int gdb_rsp_init(int port, const GuestMemory *memory, const GdbRspArchOps *arch,
-                 GdbRspInvalidateFn invalidate_locked, uint64_t page_size, int diagnostic_fd);
+                 GdbRspInvalidateFn invalidate_locked, void *engine, uint64_t page_size, int diagnostic_fd);
+
+// The engine whose translations invalidate_locked drops from now on: the one that stops or enters
+// translated code (an execve gives the guest process a new one).
+void gdb_rsp_set_engine(void *engine);
 
 // Non-zero when a vdebug RSP session is enabled (ELFRUN_GDB=<port>). Data, read inline: the
 // x86-64 engine's no-vector zone asks it (x86_64_syscall.c), and the zone calls nothing it does
