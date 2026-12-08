@@ -7,11 +7,6 @@ __pycache__/
 *.py[cod]
 *.o
 
-# Outputs from the archived probe's build script.
-/experiments/macos-native-poc/run
-/experiments/macos-native-poc/interrupt.elf
-/experiments/macos-native-poc/x18_patches.h
-
 # Local builds and runtime test outputs.
 /vmia
 /dist/
