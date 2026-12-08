@@ -1,44 +1,62 @@
 # VMIA
 
-**Run unmodified Linux programs on macOS, Windows and Linux as ordinary processes: no virtual machine, no container runtime, no administrator rights.**
+**Run unmodified Linux programs on Linux, macOS, Windows and in a browser as ordinary processes: no virtual machine, no container runtime, no administrator rights.**
 
 VMIA is a user-mode Linux runtime. A worker process translates the program's machine code and implements Linux's system calls itself on top of the host, so a Linux ELF, its dynamic linker and its whole root file system run as they are. Because the runtime owns all of the program's Linux state, a running process can be saved to a file and resumed elsewhere, including on another operating system.
 
-- **One file, nothing to install.** `vmia.exe` on Windows and `vmia` on Linux carry an Alpine root file system inside the executable and start a shell on first launch. On macOS the same thing is a signed `.app` that opens Linux GUI programs in native windows.
+- **Nothing to install.** `vmia` is one executable. `vmia shell` fetches Alpine's minirootfs on first use and opens its login shell with a persistent `/root` and package set.
 - **Works where virtualization does not.** Nothing needs a hypervisor, a hypervisor entitlement or a driver. The worker is a normal process with the current user's permissions.
-- **Close to native where it matters.** CPU-bound code runs at 1.1–2× native and a system call costs about 2× (table below).
-- **Snapshots that cross hosts.** The Linux and Windows x64 workers write the same snapshot format and resume each other's processes. The packaged Linux build also restores a saved session lazily, page by page, from a local file or from S3.
-- **Linux's own interfaces, inside the guest.** An unmodified FUSE daemon runs as a guest process and serves a mount to the others, with no FUSE on the host (Linux and Windows x64 workers); `epoll`, `AF_UNIX` with descriptor passing, `/proc` and POSIX record locks follow Linux.
-- **Controlled egress.** One setting routes or denies all of an instance's network traffic and DNS.
+- **Close to native where it matters.** CPU-bound code runs at 1.1–2× native and a system call costs about 2× ([Performance](#performance)).
+- **Snapshots that cross hosts.** `vmia snapshot` saves a running instance to a file and `vmia restore` resumes it; the Linux and Windows x64 workers read each other's snapshots.
+- **Linux's own interfaces, inside the guest.** `epoll`, `AF_UNIX` with descriptor passing, `/proc`, POSIX record locks, terminals and job control, `ptrace` (a real `strace -f` matches native on the Linux worker), and a FUSE daemon running as a guest process with no FUSE on the host.
+- **Controlled egress.** One option routes or denies all of an instance's network traffic and DNS.
 
 ## Try it
 
-On an x86-64 Linux machine with a C compiler for musl (vmia is linked static against musl): zig
-0.15.2 (`pip install ziglang==0.15.2` or a release tarball; `ZIG=.../zig`), else Alpine's `cc` or
-musl-gcc (`apt install musl-tools`):
+On an x86-64 Linux machine. The worker links static against musl, so the build needs a compiler for it: zig 0.15.2 (`pip install ziglang==0.15.2`, then `ZIG=.../ziglang/zig`), Alpine's `cc`, or musl-gcc (`apt install musl-tools`). `CC=cc` builds against glibc instead, which stays supported.
 
 ```sh
-sh runtime/tools/build_linux.sh /tmp/vmia
-curl -fsSL https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz \
-  | (mkdir /tmp/alpine && tar -xz -C /tmp/alpine)
-/tmp/vmia/vmia run --root /tmp/alpine /bin/busybox cat /etc/alpine-release   # 3.21.3
-/tmp/vmia/vmia shell     # Alpine's login shell in /root; /root and installed packages persist in ~/.vmia
+ZIG=/path/to/zig sh runtime/tools/build_linux.sh /tmp/vmia     # writes /tmp/vmia/vmia; 20-60 s
+
+/tmp/vmia/vmia shell cat /etc/alpine-release                   # 3.21.3; fetches Alpine on first use
+/tmp/vmia/vmia shell                                           # Alpine's login shell; /root and packages persist
 ```
 
-`vmia shell` fetches and checks the Alpine minirootfs on first use; `vmia import /tmp/alpine.tar.gz` installs it from a file instead.
+`vmia import /tmp/alpine.tar.gz` installs the default environment from a file instead of the network. State lives in `$VMIA_HOME` (default `~/.vmia`).
 
-The build takes about 20 seconds. Packaged builds for [macOS](#finder-app-on-apple-silicon-macos), [Windows](#standalone-alpine-on-windows-x86-64) and [Linux](#standalone-alpine-on-linux) are described below. Coding agents should start with [AGENTS.md](AGENTS.md), which also shows a snapshot and restore.
+Run a program from a root directory of your own, keep the root unchanged, and snapshot a running instance:
+
+```sh
+curl -fsSL -o /tmp/alpine.tar.gz \
+  https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz
+echo "1a694899e406ce55d32334c47ac0b2efb6c06d7e878102d1840892ad44cd5239  /tmp/alpine.tar.gz" | sha256sum -c -
+mkdir /tmp/alpine && tar -xzf /tmp/alpine.tar.gz -C /tmp/alpine
+
+vmia run --root /tmp/alpine /bin/busybox cat /etc/alpine-release
+vmia run --root /tmp/alpine:ro --upper /tmp/changes /bin/sh -c 'echo hi > /etc/marker'   # writes land in /tmp/changes
+vmia run --egress deny --root /tmp/alpine /bin/busybox wget -O- http://example.com         # no network, no DNS
+
+vmia run -d --name counter --cpu x86-64-v2 --root /tmp/alpine /bin/sh -c 'i=0; while :; do i=$((i+1)); done'
+vmia snapshot --exit counter /tmp/counter.snap     # the instance saves itself and ends
+vmia restore --root /tmp/alpine /tmp/counter.snap  # and goes on from where it stopped
+```
+
+`vmia --help` lists every command (`run`, `shell`, `exec`, `ps`, `stop`, `rm`, `snapshot`, `restore`, `compile`, `import`, `images`). Exit status 125 is vmia's own failure; any other status is the guest's. A snapshot needs a named CPU baseline (`--cpu`) so that it can resume on another machine. `--debug gdb=PORT` serves GDB or LLDB to the guest; `--trace` prints its system calls.
+
+If your `tar` cannot create symbolic links (some sandboxes), Alpine's commands, which are links to `/bin/busybox`, fail with `Permission denied`; call `/bin/busybox APPLET` directly.
 
 ## Where it stands
 
 | Host | Guest programs | State |
 | --- | --- | --- |
-| macOS, Apple Silicon | Linux AArch64; x86-64 through Rosetta | The most complete host: shell, `apk`, GUI through Wayland, audio, app bundle |
-| Windows x64 | Linux x86-64 | Single-file Alpine with persistent home and packages. Regression results so far come from Wine and CrossOver, not from Windows itself |
-| Linux x86-64 | Linux x86-64 | The reference worker: snapshots, FUSE, the benchmark suite |
+| Linux x86-64 | Linux x86-64 | The reference worker: every check runs here; snapshots, FUSE, ptrace, the benchmark suite |
+| macOS, Apple Silicon | Linux AArch64; x86-64 through Rosetta | Shell, `apk`, GUI through Wayland, audio, app bundle. Runs on a Mac only; from Linux it is compiled, not run |
+| Windows x64 | Linux x86-64 | Single-file Alpine with persistent home and packages; fork, snapshots. Results come from Wine and CrossOver, not from Windows itself |
+| WebAssembly (`vmia.wasm`) | Linux x86-64 | A worker for Node and the browser, with paged guest memory and translation ahead of time. Run in Node and headless Chromium; not yet in Safari |
 | Windows ARM64 | Linux AArch64 | Builds; not yet run |
+| iOS | Linux AArch64 | Builds; not yet run on a device |
 
-The [platform baseline](tests/elf-runtime/BASELINE.md) lists every capability by host. iOS and Android hosts are not implemented.
+The [platform baseline](tests/elf-runtime/BASELINE.md) lists every capability by host, and [TODO.md](runtime/refactor/TODO.md) what is compiled but not yet run. There is no Android host.
 
 ## Performance
 
@@ -58,16 +76,46 @@ Ratios to native on one x86-64 Linux host, median of 10 interleaved runs; lower 
 
 Process creation is the weak spot: `fork` costs about 10× native and `fork`+`exec` about 21×, which shell-heavy workloads feel. A four-way parallel compile did not finish within the suite's time limit in this run.
 
+## How it works
+
+A Linux program runs in a **worker**, an ordinary host process. The worker's **engine** translates the guest's machine code block by block into host code (the shadow engines; ahead-of-time translation for WebAssembly), and every system call lands in **core**, one implementation of Linux's semantics shared by all hosts: tasks and signals, descriptors and file systems, sockets, memory, terminals, snapshots and FUSE. A host supplies primitives (memory, threads, files, sockets), never policy, so a fix to Linux behaviour is made once and holds everywhere. The processes of one instance share its file systems, sockets and process table, as on one Linux machine. [Architecture](runtime/refactor/ARCHITECTURE.md)
+
+| Directory | Owns |
+| --- | --- |
+| `runtime/core/` | Linux's semantics; includes no host header |
+| `runtime/abi/` | guest ABIs (x86-64, AArch64): structures, signal frames, CPU model |
+| `runtime/arch/` | instruction decoders and translators |
+| `runtime/engine/shadow/` | the translation engines, host primitives behind callbacks |
+| `runtime/host/` | everything host-specific: `posix`, `linux`, `darwin`, `win32`, `wasm`, `virgl` |
+| `runtime/worker/` | one file per worker build |
+| `runtime/cli/` | the `vmia` command |
+| `runtime/display/` | the Wayland compositor every host shares |
+| `runtime/embed/` | `vmia.wasm` in JavaScript: Node, the browser page, the Wisp network relay |
+| `runtime/refactor/` | designs (mostly in Chinese), known defects, the TODO list and handoffs |
+| `runtime/legacy/` | the compatibility runtime behind the packaged desktop builds below |
+| `tests/` | unit tests, guest programs, gVisor and LTP suites, performance |
+
+`runtime/tools/check_layout.sh` enforces the include directions.
+
+## Limits
+
+- **Not a security boundary.** The guest runs with the invoking user's permissions; the Linux worker is for trusted programs.
+- **Not all of Linux.** Gaps are listed with their causes in [90-known-defects.md](runtime/refactor/90-known-defects.md); external suites (gVisor, LTP) keep per-host lists of expected failures in [tests/external](tests/external/README.md).
+- **Process creation is slow** (above), and a snapshot is refused while an instance has a FUSE mount or without `--cpu`.
+
 ## Documentation
 
-- [AGENTS.md](AGENTS.md): build, run and change the runtime, in order
-- [Runtime build guide](runtime/README.md) and [architecture](runtime/refactor/ARCHITECTURE.md)
-- [ELF regression suite](tests/elf-runtime/README.md)
-- [Snapshots and cross-host migration](runtime/refactor/11-snapshot.md) · [FUSE in the guest](runtime/refactor/12-fuse.md) · [network egress](runtime/refactor/10-network.md)
+- [AGENTS.md](AGENTS.md): rules for changing the code, and the checks
+- [Runtime guide](runtime/README.md), [architecture](runtime/refactor/ARCHITECTURE.md) and [roadmap](runtime/refactor/23-roadmap.md)
+- [TODO](runtime/refactor/TODO.md) and [work handed off from unmerged branches](runtime/refactor/handoff/README.md)
+- [Snapshots and cross-host migration](runtime/refactor/11-snapshot.md) · [FUSE in the guest](runtime/refactor/12-fuse.md) · [network egress](runtime/refactor/10-network.md) · [WebAssembly](runtime/refactor/34-wasm.md) · [ptrace and debugging](runtime/refactor/32-ptrace.md)
+- [ELF regression suite](tests/elf-runtime/README.md) · [performance](tests/perf/README.md)
 
-The packaged desktop builds and Linux checkpoint workflows below use the compatibility runtime under `runtime/legacy/`.
+## Packaged desktop builds (compatibility runtime)
 
-## Finder app on Apple Silicon macOS
+The builds in this section, the macOS app, the standalone desktop `vmia`, the single-file Windows `vmia.exe` and the Linux checkpoint template with S3 restore, are still made from the compatibility runtime in `runtime/legacy/`, which the current runtime has not replaced for them yet. Their environment variables (`VMIA_PROXY`, `VMIA_TZ`, ...) are those builds', not options of the `vmia` built above.
+
+### Finder app on Apple Silicon macOS
 
 Build a locally signed application bundle from an Alpine ARM64 rootfs that contains Thunar, a font, and keyboard data.
 
@@ -80,13 +128,13 @@ The second argument can also be a prepared rootfs directory. Double-clicking the
 
 Run `python3 tests/gui/e2e/macos_app.py work/VMIA.app` from a logged-in Mac desktop to verify signing, the Launch Services entry point, and persistence across two launches.
 
-### Desktop audio on macOS
+#### Desktop audio on macOS
 
 Prepare the Alpine rootfs with `apk add pulseaudio pulseaudio-utils pulseaudio-alsa` before building the app. The builder includes the audio service in the signed bundle. PulseAudio clients use the instance's audio socket automatically. macOS asks for microphone access when a guest application starts recording.
 
 Run `VMIA.app/Contents/MacOS/vmia audio devices` on the Mac to list its Core Audio inputs and outputs. Each direction follows the macOS default. For a running instance, pass its control socket to `vmia audio --instance SOCKET` with `select output ID`, `detach all`, or `attach all`. During a detach, the PulseAudio streams remain open, playback is discarded, and recording receives silence.
 
-## Desktop shell on Apple Silicon macOS
+### Desktop shell on Apple Silicon macOS
 
 Build the standalone `vmia` executable with `sh runtime/legacy/build_standalone_macos.sh dist/vmia-desktop`. Run `./dist/vmia-desktop` to open the default Alpine login shell. VMIA uses an existing ARM64 `alpine` image when available and downloads the Alpine minirootfs on first use otherwise.
 
@@ -105,7 +153,7 @@ On macOS, BusyBox `top` lists the live guest processes in its VMIA instance. CPU
 
 Use `sh tests/legacy/elf-runtime/desktop.sh ./dist/vmia-desktop` to verify first launch, package installation, persistence, `top`, and interactive terminal behavior with temporary VMIA state. The test uses Python 3 and downloads Alpine and the `tree` package.
 
-### Record runtime performance
+#### Record runtime performance
 
 On Apple Silicon, prefix a foreground `shell`, `run`, or `exec` invocation with `vmia perf -o TRACE.jsonl`. The trace file is created separately from guest output. A GUI recording includes Wayland resize and Cocoa presentation events.
 
@@ -117,7 +165,7 @@ python3 runtime/legacy/perf/report.py vmia-perf.jsonl --pid PID --tid TID --seri
 
 See [VMIA perf measurements](runtime/legacy/README.md#vmia-perf) for the event clock and measurement boundaries.
 
-## Standalone Alpine on Windows x86-64
+### Standalone Alpine on Windows x86-64
 
 Build with Zig, Python 3, and an unpacked Alpine x86-64 minirootfs on a host with a POSIX shell.
 
@@ -139,7 +187,7 @@ The shell starts in `/root`. Files there persist under `%LOCALAPPDATA%\VMIA\home
 
 The shell supports pipelines such as `ls | wc -l`. Child workers start from the same executable path and pass guest memory through an anonymous Windows mapping. BusyBox `top` lists processes in the current desktop session.
 
-## Instance SOCKS5 egress
+### Instance SOCKS5 egress
 
 Set `VMIA_PROXY` at launch to route outbound TCP and DNS over HTTPS through the same SOCKS5 proxy. Use a numeric proxy address and an explicit port. The proxy must accept unauthenticated SOCKS5 connections.
 
@@ -157,7 +205,7 @@ When `VMIA_PROXY` is unset, `VMIA_DNS_PROXY` remains available for DNS-only rout
 
 The macOS build uses the system libcurl. On Linux, build with `VMIA_DOH=1` and a target static libcurl and dependencies available through `pkg-config --static`. For the Windows desktop template, use `--curl-prefix` and `--openssl-prefix` with target static libcurl built against OpenSSL and target static OpenSSL. DNS runs inside the VMIA distribution on all three platforms.
 
-## Set the guest timezone
+### Set the guest timezone
 
 Set `VMIA_TZ` before launching a guest session. VMIA passes the value to guest programs as `TZ`. Named zones such as `Asia/Shanghai` require `tzdata` in the guest rootfs. You can install it once with `apk add tzdata`.
 
@@ -167,7 +215,7 @@ VMIA_TZ=Asia/Shanghai ./vmia shell date '+%Z %z'
 
 On Windows PowerShell, set `$env:VMIA_TZ = 'Asia/Shanghai'` before running `./vmia.exe shell date '+%Z %z'`. The setting applies to the session and the programs it starts.
 
-## Standalone Alpine on Linux
+### Standalone Alpine on Linux
 
 The Linux launcher is one static ELF per architecture, with an uncompressed Alpine archive appended to it. VMIA's shared ELF loader loads the program and its interpreter from the mapped archive. Guest file access goes through the shared VFS and descriptor table. Startup runs as an ordinary user with Linux seccomp syscall dispatch and requires neither rootfs extraction nor filesystem mounts or namespaces. This runtime is for trusted packages.
 
@@ -180,7 +228,7 @@ The shell starts in `/root`. VMIA stores home files and package changes in `home
 
 Build a native template with `sh runtime/legacy/linux/build.sh work/vmia-template`. To cross-build it, set `ZIG` to a Zig executable and pass `aarch64` or `x86_64` as the second argument.
 
-### Local session checkpoint
+#### Local session checkpoint
 
 On the same Linux host, the session supervisor saves the guest process tree on receipt of `SIGUSR2`. Send it to the PID of the `checkpoint --session` command once the application is running. The guest needs no checkpoint syscall. A successful save exits the source workers. A failed save reports an error on stderr and lets the source session continue.
 
@@ -196,7 +244,7 @@ wait "$supervisor"
 
 The session format supports private anonymous memory, shared memfd mappings, internal pipes, verified read-only files in the persistent layer and explicitly rebound standard streams. The current format faults private pages in from the local snapshot by default. Keep the snapshot contents unchanged while workers use its mappings. Each shared memfd is copied once into a backing object before guest execution. Pending internal pipe reads and futex waits are rebuilt before guest execution, including futex bitsets and absolute deadlines within the same host boot. Other blocking syscalls need to finish before the freeze deadline. Snapshots on noexec mounts and restores with the eager option copy all private pages before resuming. Older Linux snapshot formats must be recreated. [Linux session checkpoint regression and benchmark](tests/legacy/elf-runtime/README.md#linux-本地会话快照)
 
-### Restore a session from a local S3 server
+#### Restore a session from a local S3 server
 
 Build the Linux template with `VMIA_S3=1` and static libcurl with SigV4 support. Save a session snapshot with the bundled executable and upload the file to a local S3-compatible server. Set `VMIA_S3_ENDPOINT`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` for the host process. The signing region defaults to `us-east-1`; `AWS_REGION`, `AWS_DEFAULT_REGION` and `AWS_SESSION_TOKEN` are supported.
 
@@ -207,7 +255,7 @@ VMIA_S3_ENDPOINT=http://127.0.0.1:9000 ./vmia restore --session --pager=userfaul
 
 Use the original bundled executable and `VMIA_HOME` on the same Linux host. S3 restore requires explicitly selecting a pager. The `userfaultfd` option needs a descriptor that handles kernel-originated faults, such as access to `/dev/userfaultfd`. Local restore defaults to mapping the snapshot file. S3 restore reads object metadata and rebuilds shared resources before releasing workers. Private pages come from conditional Range requests using the original ETag. A failed page fetch stops the restored worker group.
 
-### Local single-thread checkpoint
+#### Local single-thread checkpoint
 
 A Linux ELF can cooperate by issuing `VMIA_LINUX_CHECKPOINT_SYSCALL` from [`checkpoint_abi.h`](runtime/legacy/linux/checkpoint_abi.h). The armed worker saves to a new local file and exits. The same bundle and `VMIA_HOME` can restore it in a new worker, where the syscall returns zero and execution resumes at the instruction after the trap.
 
@@ -223,7 +271,7 @@ On Linux with a musl toolchain, `python3 tests/legacy/elf-runtime/linux_checkpoi
 
 `python3 tests/legacy/elf-runtime/linux_checkpoint_sqlite.py work/vmia-template /path/to/sqlite-amalgamation-3540100` runs the same restore comparison with the SQLite 3.54.1 CLI. It builds from the official amalgamation, saves a 250,000-row in-memory database via a test SQL function, and times the first verified response to a primary-key lookup or a table scan sent over stdin. The cold run evicts and checks the snapshot's Linux file page cache before starting each worker. [SQLite source archive](https://sqlite.org/2026/sqlite-amalgamation-3540100.zip)
 
-## Compile or replace a rootfs payload
+### Compile or replace a rootfs payload
 
 `vmia compile` combines a VMIA template and an uncompressed rootfs. The command is available on Linux, macOS, and Windows. A Linux or Windows template chooses the output format and architecture. On macOS, specify the Linux or Windows template explicitly.
 
