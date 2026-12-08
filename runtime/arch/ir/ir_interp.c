@@ -922,6 +922,22 @@ int ir_interp_prepare(IrInterpCode *code, const IrBlock *b) {
     return 0;
 }
 
+// As ir.c's: an array of `*cap` elements down to `need` of them, its contents kept.
+static void fit(void **p, uint32_t *cap, uint32_t need, size_t size) {
+    if (!need || need >= *cap) return;
+    void *fitted = realloc(*p, (size_t)need * size);
+    if (fitted) *p = fitted, *cap = need;
+}
+
+void ir_interp_code_fit(IrInterpCode *code) {
+    fit((void **)&code->insns, &code->insn_cap, code->ninsns, sizeof *code->insns);
+    fit((void **)&code->slot, &code->slot_cap, code->block->nops + 1, sizeof *code->slot);
+}
+
+size_t ir_interp_code_bytes(const IrInterpCode *code) {
+    return (size_t)code->insn_cap * sizeof *code->insns + (size_t)code->slot_cap * sizeof *code->slot;
+}
+
 void ir_interp_code_destroy(IrInterpCode *code) {
     free(code->insns);
     free(code->slot);

@@ -36,14 +36,33 @@ typedef struct IrCacheHost {
 
 typedef struct IrCacheEntry IrCacheEntry;
 
+enum {
+    IR_CACHE_SHARES = 4, // a generation ends when it holds this part of the budget (ir_cache_init)
+    IR_CACHE_EPOCHS = 8, // the most generations whose blocks are kept
+};
+
 typedef struct IrCache {
     IrCacheEntry *entries;
-    uint32_t bits; // 2^bits entries, in sets of two by a hash of the address
+    uint32_t bits;  // 2^bits entries, in sets of two by a hash of the address
+    size_t budget;  // about the most bytes its blocks hold (0: no limit)
+    size_t bytes;   // what its blocks hold now: the blocks, their code and every array of theirs
+    uint32_t epoch; // the current generation
+    size_t epoch_bytes[IR_CACHE_EPOCHS]; // what the blocks of each generation hold, by epoch % EPOCHS
     uint64_t lifts, changed; // blocks lifted, and of them where a kept block's code had changed
+    uint64_t aged;           // generations that went, the oldest each time
 } IrCache;
 
-// 0, or -1 without memory.
-int ir_cache_init(IrCache *cache, unsigned bits);
+// A cache of 2^bits entries whose blocks hold about `budget` bytes at most (0: as many as the
+// entries take). A block is some kilobytes (its operations, their prepared form), so the entries
+// alone would let a process of large programs keep tens of megabytes, which a host whose memory
+// never shrinks (WebAssembly) keeps for good. Under a budget the blocks are counted in
+// generations, as a translator's sectors (Valgrind's): a block belongs to the one it was lifted or
+// last used in, a new one begins when the current one holds a quarter of the budget, and past the
+// budget the oldest go. What keeps running is used in each generation, so it stays; what ran a
+// while ago goes, and is lifted again if it runs again. A process whose running code needs more
+// than the budget lifts it again and again: the budget is the host's to size. 0, or -1 without
+// memory.
+int ir_cache_init(IrCache *cache, unsigned bits, size_t budget);
 void ir_cache_destroy(IrCache *cache);
 
 // The block at `pc`, prepared for ir_interp_exec: the kept one when its code is unchanged, else

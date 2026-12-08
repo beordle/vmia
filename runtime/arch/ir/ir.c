@@ -31,6 +31,23 @@ void ir_block_destroy(IrBlock *b) {
     memset(b, 0, sizeof *b);
 }
 
+// An array of `*cap` elements down to `need` of them. A smaller realloc may move it, or fail and
+// leave it as it was: either way what it holds stays.
+static void fit(void **p, uint32_t *cap, uint32_t need, size_t size) {
+    if (!need || need >= *cap) return;
+    void *fitted = realloc(*p, (size_t)need * size);
+    if (fitted) *p = fitted, *cap = need;
+}
+
+void ir_block_fit(IrBlock *b) {
+    fit((void **)&b->ops, &b->op_cap, b->nops, sizeof *b->ops);
+    fit((void **)&b->insn_pc, &b->insn_cap, b->ninsns, sizeof *b->insn_pc);
+}
+
+size_t ir_block_bytes(const IrBlock *b) {
+    return (size_t)b->op_cap * sizeof *b->ops + (size_t)b->insn_cap * sizeof *b->insn_pc;
+}
+
 void ir_block_reset(IrBlock *b, uint64_t pc) {
     b->pc = pc;
     b->len = 0;

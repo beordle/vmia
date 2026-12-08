@@ -291,7 +291,7 @@ static InterpThread *new_thread(void) {
     InterpThread *it = aligned_alloc(64, (sizeof(InterpThread) + 63) & ~(size_t)63);
     if (!it) return NULL;
     memset(it, 0, sizeof(*it));
-    if (ir_cache_init(&it->cache, CACHE_BITS)) {
+    if (ir_cache_init(&it->cache, CACHE_BITS, 0)) {
         free(it);
         return NULL;
     }
