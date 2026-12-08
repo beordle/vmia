@@ -18,6 +18,7 @@ typedef struct {
     uint64_t total_size;
     uint32_t range_requests;
     uint64_t bytes_read;
+    uint64_t read_ns;
     char last_error[128];
 } Esp32HttpSource;
 

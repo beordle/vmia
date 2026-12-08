@@ -2373,29 +2373,39 @@ static uint64_t read_le64(const unsigned char *p) {
 
 typedef struct {
     const SnapshotSource *source;
+    const unsigned char *head;
+    uint64_t head_end;
     unsigned char *buf;
     size_t cap;
     uint64_t start, end;
 } SourceBuf;
 
-// Buffered read over SnapshotSource: coalesces small section-header & metadata reads (and the
-// initial Tier-0 Hot Bundle) into 1 MiB HTTP 206 Range fetches instead of ~100 tiny 16B reads.
+// Buffered read over SnapshotSource: serves [0..head_end) directly from the single initial fetch
+// (metadata + Hot Bundle in 1 Range RTT without duplicating the buffer), and coalesces any later
+// section-header reads past head_end into small 4 KiB fetches so cold pages are never over-fetched.
 static int source_buf_read(SourceBuf *sb, uint64_t offset, size_t length, void *out) {
     if (!length) return 0;
     if (offset > sb->source->size || length > sb->source->size - offset) return -LINUX_EINVAL;
+    if (sb->head && offset <= sb->head_end && length <= (size_t)(sb->head_end - offset)) {
+        memcpy(out, sb->head + offset, length);
+        return 0;
+    }
     if (sb->buf && offset >= sb->start && offset <= sb->end && length <= (size_t)(sb->end - offset)) {
         memcpy(out, sb->buf + (offset - sb->start), length);
         return 0;
     }
-    if (sb->buf && length <= sb->cap) {
-        size_t want = sb->cap;
-        if (want > sb->source->size - offset) want = (size_t)(sb->source->size - offset);
-        int err = sb->source->read(sb->source->context, offset, want, sb->buf);
-        if (err) return err;
-        sb->start = offset;
-        sb->end = offset + want;
-        memcpy(out, sb->buf, length);
-        return 0;
+    if (length <= sb->cap) {
+        if (!sb->buf) sb->buf = malloc(sb->cap);
+        if (sb->buf) {
+            size_t want = sb->cap;
+            if (want > sb->source->size - offset) want = (size_t)(sb->source->size - offset);
+            int err = sb->source->read(sb->source->context, offset, want, sb->buf);
+            if (err) return err;
+            sb->start = offset;
+            sb->end = offset + want;
+            memcpy(out, sb->buf, length);
+            return 0;
+        }
     }
     return sb->source->read(sb->source->context, offset, length, out);
 }
@@ -2408,25 +2418,35 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
     if (!restore->process->abi || !restore->process->abi->context_decode || !restore->thread)
         return FAIL(restore, -LINUX_ENOTSUP, "this worker cannot restore a guest's registers");
 
-    size_t buf_cap = 1024u * 1024u; // 1 MiB COS-aligned metadata + Hot Bundle buffer
-    if (buf_cap > source->size) buf_cap = (size_t)source->size;
-    SourceBuf sb = {.source = source, .buf = malloc(buf_cap), .cap = buf_cap, .start = 0, .end = 0};
-    // Keep a snapshot of the initial [0..first_end) fetch so Hot Bundle pages already fetched at
-    // offset 0 can be installed with 0 extra HTTP Range requests even if metadata later refills sb.
-    unsigned char *head_buf = NULL;
+    size_t head_cap = restore->head_read_cap ? restore->head_read_cap : (1024u * 1024u);
+    if (head_cap < 4096u) head_cap = 4096u;
+    if (head_cap > source->size) head_cap = (size_t)source->size;
+    unsigned char *head_buf = malloc(head_cap);
     uint64_t head_end = 0;
-
     unsigned char hdr[16];
-    int error = source_buf_read(&sb, 0, sizeof(hdr), hdr);
+    int error = 0;
+    if (head_buf) {
+        error = source->read(source->context, 0, head_cap, head_buf);
+        if (!error) {
+            head_end = head_cap;
+            memcpy(hdr, head_buf, sizeof(hdr));
+        }
+    } else {
+        error = source->read(source->context, 0, sizeof(hdr), hdr);
+    }
     if (error) {
-        free(sb.buf);
+        free(head_buf);
         return FAIL(restore, error, "cannot read snapshot header");
     }
-    if (sb.buf && sb.start == 0 && sb.end > 0) {
-        head_end = sb.end;
-        head_buf = malloc((size_t)head_end);
-        if (head_buf) memcpy(head_buf, sb.buf, (size_t)head_end);
-    }
+    SourceBuf sb = {
+        .source = source,
+        .head = head_buf,
+        .head_end = head_end,
+        .buf = NULL,
+        .cap = 4096u,
+        .start = 0,
+        .end = 0,
+    };
     SnapshotReader check;
     error = snapshot_reader_init(&check, hdr, sizeof(hdr));
     if (error) {

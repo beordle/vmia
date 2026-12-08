@@ -1,5 +1,6 @@
 #include "host/esp32/http_source.h"
 #include "core/linux_errno.h"
+#include "core/task/clock.h"
 
 #include <errno.h>
 #include <netdb.h>
@@ -224,13 +225,24 @@ static int http_range_once(Esp32HttpSource *src, uint64_t offset, size_t length,
 static int esp32_http_read(void *ctx, uint64_t offset, size_t length, void *out) {
     Esp32HttpSource *src = ctx;
     if (!src || !length) return 0;
+    int64_t t0 = host_clock_monotonic_ns();
     for (int attempt = 0; attempt < 4; ++attempt) {
         int status = 0;
         int err = http_range_once(src, offset, length, out, &status);
-        if (err == 0) return 0;
-        if (status == 412) return -LINUX_ESTALE;
-        if (status != 503 && status != 0) return err;
+        if (err == 0) {
+            src->read_ns += (uint64_t)(host_clock_monotonic_ns() - t0);
+            return 0;
+        }
+        if (status == 412) {
+            src->read_ns += (uint64_t)(host_clock_monotonic_ns() - t0);
+            return -LINUX_ESTALE;
+        }
+        if (status != 503 && status != 0) {
+            src->read_ns += (uint64_t)(host_clock_monotonic_ns() - t0);
+            return err;
+        }
     }
+    src->read_ns += (uint64_t)(host_clock_monotonic_ns() - t0);
     return -LINUX_EIO;
 }
 

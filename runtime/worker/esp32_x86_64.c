@@ -52,8 +52,9 @@
 enum {
     HOST_PROCESS = 1,
     SLICE_BLOCKS = 64,
-    CACHE_BITS = 9,               // 512 IR cache entries
-    CACHE_BUDGET = 512 * 1024,    // 512 KiB max IR cache in PSRAM
+    CACHE_BITS = 11,                   // 2048 IR cache entries
+    CACHE_BUDGET = 2 * 1024 * 1024,    // 2 MiB max IR cache in PSRAM
+    ESP32_SNAP_HEAD_CAP = 64 * 1024,   // 64 KiB initial COS metadata read (avoids 1 MiB cold prefetch)
     ESP32_STACK_BYTES = 256 * 1024,
     USER_CS = 0x33,
     USER_SS = 0x2b,
@@ -120,6 +121,8 @@ static struct {
     Esp32Process *first;
     Esp32Thread *gone;
     uint64_t processes_made;
+    uint64_t lift_ns;
+    uint64_t blocks_run;
     int finished;
     int status;
 } worker;
@@ -170,9 +173,15 @@ static void no_op_hook(void *backend) { (void)backend; }
 static const ExecHooks exec_hooks = {.invalidate = invalidate_code, .host_block = no_op_hook, .host_unblock = no_op_hook};
 
 static int lift_block(void *ctx, IrBlock *b, uint64_t pc) {
+    int64_t t0 = host_clock_monotonic_ns();
+    uint64_t http0 = worker.lazy_http.read_ns;
     X86LiftSource source = {ctx, fetch_code};
-    X86LiftOptions options = {.policy = &worker.isa, .superblock = 1};
-    return x86_lift_block(b, pc, &source, &options) ? -1 : 0;
+    X86LiftOptions options = {.policy = &worker.isa, .superblock = 0};
+    int r = x86_lift_block(b, pc, &source, &options) ? -1 : 0;
+    uint64_t dt = (uint64_t)(host_clock_monotonic_ns() - t0);
+    uint64_t http_dt = worker.lazy_http.read_ns - http0;
+    worker.lift_ns += dt > http_dt ? dt - http_dt : 0;
+    return r;
 }
 
 static const IrInterpCode *block_at(Esp32Process *self, uint64_t pc) {
@@ -360,6 +369,7 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             break;
         }
         IrExit exit;
+        ++worker.blocks_run;
         int kind = ir_interp_exec(&t->interp, code, &t->s, &memory, &exit);
         if (kind == 0) kind = x86_cpu_exit(&t->s, &exit);
         if (kind == X86_EXIT_SYSCALL) {
@@ -794,13 +804,16 @@ static int esp32_restore_thread_cb(KernelSnapshotRestore *restore, const KernelS
 
 int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const char *snapshot_url, int lazy) {
     memset(&worker, 0, sizeof(worker));
+    kernel_clock_set_offset_ns(0);
     if (!rootfs_pack || !rootfs_size || !snapshot_url) return 125;
 
+    int64_t t_start = host_clock_monotonic_ns();
     // Probe COS URL first before allocating 1.6 MiB KernelInstanceShared, so fallback costs 0 RAM.
     if (esp32_http_source_init(&worker.lazy_source, &worker.lazy_http, snapshot_url) < 0) {
         fprintf(stderr, "vmia-esp32: http open failed: %s\n", worker.lazy_http.last_error);
         return 125;
     }
+    int64_t t_probe = host_clock_monotonic_ns();
 
     const char *msg = guest_cpu_model_init(&worker.cpu, GUEST_X86_64, GUEST_CPU_X86_64_V2, NULL, NULL);
     if (msg) { fprintf(stderr, "vmia-esp32: cpu: %s\n", msg); return 125; }
@@ -857,6 +870,7 @@ int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const ch
         .remap = "/,/tmp",
         .thread = esp32_restore_thread_cb,
         .host = &ctx,
+        .head_read_cap = ESP32_SNAP_HEAD_CAP,
     };
     if (lazy) {
         wasm_snapshot_lazy_host_init(&worker.lazy_host, &self->space.memory, &worker.lazy_ops);
@@ -868,6 +882,7 @@ int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const ch
         restore.lazy = &worker.lazy;
     }
 
+    int64_t t_init = host_clock_monotonic_ns();
     int err = kernel_snapshot_restore_source(&restore, &worker.lazy_source);
     if (err || !ctx.threads.count) {
         fprintf(stderr, "vmia-esp32: restore failed (%d): %s\n", err, restore.message);
@@ -875,6 +890,10 @@ int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const ch
         kernel_snapshot_restore_release(&restore);
         return 125;
     }
+    int64_t t_restore = host_clock_monotonic_ns();
+    uint64_t http_restore_ns = worker.lazy_http.read_ns;
+    uint32_t http_restore_reqs = worker.lazy_http.range_requests;
+    uint64_t http_restore_bytes = worker.lazy_http.bytes_read;
     self->space.brk_start = restore.brk_start;
     self->space.brk = restore.brk;
     worker.cpu = restore.cpu;
@@ -898,6 +917,7 @@ int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const ch
     kernel_snapshot_threads_release(&ctx.threads);
     kernel_snapshot_restore_release(&restore);
 
+    int64_t t_run0 = host_clock_monotonic_ns();
     while (!worker.finished) {
         int64_t deadline = -1;
         int ran = kernel_sched_step(&worker.sched, &deadline);
@@ -905,8 +925,40 @@ int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const ch
         wasm_stdio_flush(&worker.stdio);
         if (worker.finished || ran < 0) break;
     }
+    int64_t t_end = host_clock_monotonic_ns();
     wasm_stdio_flush(&worker.stdio);
     esp32_http_source_close(&worker.lazy_http);
+    uint64_t http_fault_ns = worker.lazy_http.read_ns - http_restore_ns;
+    uint32_t http_fault_reqs = worker.lazy_http.range_requests - http_restore_reqs;
+    uint64_t http_fault_bytes = worker.lazy_http.bytes_read - http_restore_bytes;
+    int64_t run_ms = (t_end - t_run0) / 1000000;
+    int64_t lift_ms = (int64_t)(worker.lift_ns / 1000000);
+    int64_t fault_http_ms = (int64_t)(http_fault_ns / 1000000);
+    int64_t pure_exec_ms = run_ms - lift_ms - fault_http_ms;
+    printf("[vmia-esp32] profile: probe=%lldms init=%lldms restore=%lldms(http=%lldms reqs=%u bytes=%lluB) "
+           "run=%lldms[fault_http=%lldms(%u reqs,%lluB) lift=%lldms(%llu lifts) exec=%lldms(%llu blocks)]\n",
+           (long long)((t_probe - t_start) / 1000000),
+           (long long)((t_init - t_probe) / 1000000),
+           (long long)((t_restore - t_init) / 1000000),
+           (long long)(http_restore_ns / 1000000),
+           (unsigned)http_restore_reqs,
+           (unsigned long long)http_restore_bytes,
+           (long long)run_ms,
+           (long long)fault_http_ms,
+           (unsigned)http_fault_reqs,
+           (unsigned long long)http_fault_bytes,
+           (long long)lift_ms,
+           (unsigned long long)worker.cache.lifts,
+           (long long)pure_exec_ms,
+           (unsigned long long)worker.blocks_run);
+    printf("[vmia-esp32] ir-cache: lifts=%llu changed=%llu aged=%llu epoch=%u bytes=%zuB/%zuB gen=%llu\n",
+           (unsigned long long)worker.cache.lifts,
+           (unsigned long long)worker.cache.changed,
+           (unsigned long long)worker.cache.aged,
+           (unsigned)worker.cache.epoch,
+           worker.cache.bytes,
+           worker.cache.budget,
+           (unsigned long long)atomic_load_explicit(&self->generation, memory_order_relaxed));
     printf("[vmia-esp32] cos-lazy stats: snap=%lluB range_reqs=%u bytes_read=%lluB\n",
            (unsigned long long)worker.lazy_http.total_size,
            (unsigned)worker.lazy_http.range_requests,
@@ -917,6 +969,7 @@ int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const ch
 
 int vmia_esp32_run(const void *rootfs_pack, size_t rootfs_size, int argc, const char *const *argv) {
     memset(&worker, 0, sizeof(worker));
+    kernel_clock_set_offset_ns(0);
     if (!rootfs_pack || !rootfs_size || argc <= 0 || !argv || !argv[0]) return 125;
 
     const char *msg = guest_cpu_model_init(&worker.cpu, GUEST_X86_64, GUEST_CPU_X86_64_V2, NULL, NULL);
