@@ -27,7 +27,9 @@ target darwin-x86_64-compat: macos-x86_64-compat
 # vmia.wasm (tools/build_wasm.sh): core/ with the WebAssembly host, the IR and its x86-64 front end
 # (refactor/37-ir.md), the worker that runs every guest process in one wasm instance, and the
 # command line an embedder steps (runtime/embed/js/; refactor/34-wasm.md, M2).
-target wasm32-x86_64-worker: core abi host-wasm abi-x86_64 ir ir-x86_64 softfloat3 wasm-x86_64 cli cli-embed
+target wasm32-x86_64-worker: core abi host-wasm abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode wasm-x86_64 cli cli-embed
+# tests/wasm/ir_diff.sh: the IR's WebAssembly back end against the interpreter, in Node.
+target wasm32-ir-tests: abi ir ir-x86_64 softfloat3 x86_64-decode wasm-test-support
 target linux-host-tests: core abi host-linux host-linux-services abi-x86_64
 target win32-host-tests: core abi host-win32 host-win32-services abi-x86_64
 target arch-x86_64-tests: arch-x86_64 ir ir-x86_64 softfloat3 abi shadow-common test-support
@@ -173,6 +175,10 @@ abi/signal_layout.c
 include host/posix
 core/util/sha256.c
 
+# What a test built for wasm32 needs beyond the sections it tests (tests/wasm/ir_diff.sh).
+[wasm-test-support]
+include host/wasm
+
 # What a test of a whole shadow engine needs of core/ (tests/arch/aarch64/engine_*.c); the rest of
 # what the engine calls, the test provides.
 [engine-test-support]
@@ -316,6 +322,7 @@ arch/ir/ir_check.c
 arch/ir/ir_interp.c
 arch/ir/ir_print.c
 arch/ir/opt.c
+arch/ir/wasm.c
 
 # The x86-64 front end of the IR: the guest's state, the lifter and what SSE and the x87 compute.
 [ir-x86_64]
@@ -583,10 +590,13 @@ tools/aot_build.c
 [windows-arm64]
 worker/win32_aarch64.c
 
-# The WebAssembly worker (tools/build_wasm.sh): the IR interpreter under the M:1 scheduler, with the
-# x86-64 decoder and instruction sets the lifter uses, which arch-x86_64 lists for the shadow engine.
+# The WebAssembly worker (tools/build_wasm.sh): the IR interpreter under the M:1 scheduler.
 [wasm-x86_64]
 worker/wasm_x86_64.c
+
+# The x86-64 decoder and instruction sets the lifter uses where no shadow engine is built
+# (arch-x86_64 lists them for it): vmia.wasm and the back end's tests.
+[x86_64-decode]
 arch/x86_64/decode.c
 arch/x86_64/insn_isa.c
 

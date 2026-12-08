@@ -850,4 +850,4 @@ static uint64_t helper(void *state, uint64_t desc, uint64_t src_offset, uint64_t
     return ret;
 }
 
-const IrHelper x86_sse_helper = {"sse", helper, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE};
+const IrHelper x86_sse_helper = {"sse", helper, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, X86_HELPER_SSE, 1};
