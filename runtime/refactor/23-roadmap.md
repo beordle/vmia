@@ -10,7 +10,7 @@
 - **剩下的建模改动可以归成五条线**，每条都改核心数据结构：
   1. **对象作用域**（[21-object-scope.md](21-object-scope.md)）：作用域比进程宽的对象，规范状态放进实例共享内存，按对象号找。已做第一步（对象表和共享 futex）。
   2. **并发**：每个 syscall 持有的进程级大锁拆开，按对象加锁。
-  3. **worker 瘦身**（[19-layout.md](19-layout.md) 第 17–22 步，[ARCHITECTURE.md](ARCHITECTURE.md)）：宿主服务下沉到 `host/<os>/`，语义收进 `core/`，最终删掉 `GuestHost`、`GuestOperation`。
+  3. **worker 瘦身**（[19-layout.md](19-layout.md) 第 17–22 步，[ARCHITECTURE.md](ARCHITECTURE.md)）：宿主服务下沉到 `host/<os>/`，语义收进 `core/`，最终删掉 `GuestHost`、`GuestOperation`（已删）。
   4. **地址空间和执行上下文作为接口**（[22-single-process.md](22-single-process.md) 第 2 节）：engine 的状态从"每个宿主进程一份全局变量"改成"每个地址空间一个对象"，给 hypervisor 提供者留位置。
   5. **快照格式 1**（[11-snapshot.md](11-snapshot.md)，[21-object-scope.md](21-object-scope.md) 第 7.3 节）：多进程、共享对象存一次、按区间读。
 - **顺序的约束只有两条**：快照格式 1 必须在对象作用域的描述和锁之后（否则共享对象存两份）；macOS 的修复都要先有实例共享内存（G11）。其余各线可以并行。
@@ -59,7 +59,7 @@
 | 21 | 实例接入和 egress | — | 推迟，见 19-layout 5.4 |
 | 22 | core 直接回答 timerfd、时钟、socket 区间、内核 socketpair | `GuestOperation` 的成员变少 | 时钟、`time`、`gettimeofday`、`nanosleep`、`clock_nanosleep`、`getrandom`、`pipe`/`pipe2`、timerfd、`sched_yield` 已由 core 回答（04-kernel.md 4a），宿主只给 `core/host_sync.h` 的原语；socket 区间和 socketpair 未做。macOS、Windows ARM64 只编译过 |
 | 23 | guest 线程在两次运行 guest 代码之间做的事收进 core | `core/task/guest_thread.h`：`KernelThreadHost`、`KernelGuestFault` | 已做：系统调用的收尾（vfork 子进程结束、信号投递、被信号杀死的 vfork 子进程、停驻、`exit_group`）、安全点、`kernel_thread_die` 由 core 决定，Linux、Windows（x64 和 ARM64）、macOS（AArch64 和 x86-64）的 worker 只给结束线程、进程、宿主进程和 vfork 子进程的原语；两个引擎都把安全点交给宿主（`X86ShadowHost.safe_point`、`AArch64ShadowHost.safe_point`），引擎里不再有信号。macOS、Windows ARM64 只编译过 |
-| — | 删 `GuestHost`、`GuestOperation`，两个 `switch` 并进描述表 | `core/guest.h` 删掉这两个类型 | 未做 |
+| — | 删 `GuestHost`、`GuestOperation`，两个 `switch` 并进描述表 | `core/guest.h` 删掉这两个类型 | 完成：剩下的宿主动作是 `core/host.h` 的 `HostMem`、`HostTask` 两张表，Linux、Windows x64、Darwin 三处 worker 各填一份 |
 | — | macOS 改用 core 的进程表 | 依赖 G11 | 未做，**真机** |
 | — | 两个 Windows worker 合成一个，按 ELF 头选架构 | 引擎表 `engines[]`（`host/win32/guest.c`） | 已做：一份 worker 源码；构建按宿主处理器链接它能运行的引擎（x64：x86-64；ARM64：AArch64），worker 按 guest 的机器选：第一个程序的 ELF 头（`elf_machine`），快照的头（`kernel_snapshot_machine`），fork 记录里父进程的机器。进程的文件上下文和 /proc 的机器在选定时设上（`kernel_files_set_machine`，如 Linux 在 execve 时设 personality）。宿主处理器不能运行的程序是 125（"not a program the guest can run"）。Windows ARM64 只编译过 |
 

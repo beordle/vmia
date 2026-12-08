@@ -172,7 +172,7 @@ int64_t kernel_clone_task(KernelTask *task, GuestFdTable *files, const KernelClo
         kernel_pidfd_cloned(guest_fd_get(files, pidfd));
         // A vfork child runs now, with a copy of the table unless CLONE_FILES shares it.
         KernelVforkChild *child = (flags & KERNEL_CLONE_VM) ? kernel_vfork_child(task->process) : NULL;
-        if (child && child->host.files != files) guest_fd_close(child->host.files, pidfd);
+        if (child && child->kernel_files.table != files) guest_fd_close(child->kernel_files.table, pidfd);
         // The parent's word, written once the child's memory is its own, as Linux writes it: a fork
         // child finds the word as it was (kernel_clone_guest checked that it can be written).
         if (!thread) store_tid(memory, request->pidfd, pidfd);
@@ -728,13 +728,13 @@ int kernel_terminal_signal_reaches(const KernelProcess *process, uint32_t termin
 
 // ---- A fork child in the host process that forks (refactor/22-single-process.md, section 15) -----
 
-int kernel_process_fork_state(KernelTask *task, const GuestHost *host, KernelProcess *child, KernelTask *child_task,
+int kernel_process_fork_state(KernelTask *task, KernelProcess *child, KernelTask *child_task,
                               GuestFdTable *table, KernelFiles *files, uint64_t flags) {
     KernelProcess *parent = task->process;
     guest_fd_table_init(table);
-    int error = kernel_files_inherit(host->kernel_files, files, table, 0);
+    int error = kernel_files_inherit(parent->files, files, table, 0);
     if (error) return error;
-    guest_fd_table_copy(host->files, table);
+    guest_fd_table_copy(parent->files->table, table);
     for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1))
         if (kernel_pidfd_cloning(guest_fd_get(table, fd))) guest_fd_close(table, fd);
     kernel_signal_inherit_actions(child, parent);

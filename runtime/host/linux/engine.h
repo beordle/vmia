@@ -156,7 +156,7 @@ typedef struct {
     // afterwards. Returns what the call returns.
     int64_t (*arch_prctl)(LinuxGuestThread *thread, uint64_t code, uint64_t argument);
     // The FS and GS bases of `thread`, the calling one, read into `base` or (`set`) set from it
-    // (GUEST_THREAD_BASES); the FS base set is its guest_fs afterwards.
+    // (HostTask.thread_bases); the FS base set is its guest_fs afterwards.
     void (*thread_bases)(LinuxGuestThread *thread, int set, uint64_t base[2]);
 } LinuxEngine;
 

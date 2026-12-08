@@ -68,7 +68,7 @@ enum {
     MAX_INDEX_BITS = 15, // IPCMNI_SHIFT
 };
 
-// Linux's mmap flags and protections, which shmat asks of GuestHost.map_file.
+// Linux's mmap flags and protections, which shmat asks of HostMem.map_file (core/host.h).
 enum {
     PROT_READ_ = 1, PROT_WRITE_ = 2, PROT_EXEC_ = 4,
     MAP_SHARED_ = 1, MAP_FIXED_ = 0x10, MAP_FIXED_NOREPLACE_ = 0x100000,

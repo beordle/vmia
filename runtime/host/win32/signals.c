@@ -139,22 +139,20 @@ static int sleep_until(KernelTask *task, int64_t deadline_ns) {
     return result;
 }
 
-static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
-                                       .interrupt = windows_thread_interrupt, .start = start_kernel_thread,
-                                       .named = named, .sleep_until = sleep_until};
-static HostProc host_proc = {.default_action = default_action, .job_stopped = job_stopped}; // and start_exec
-static const Host host = {.thread = &host_thread, .proc = &host_proc};
+const HostThread windows_host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
+                                        .interrupt = windows_thread_interrupt, .start = start_kernel_thread,
+                                        .named = named, .sleep_until = sleep_until};
+HostProc windows_host_proc = {.default_action = default_action, .job_stopped = job_stopped}; // and start_exec
 
 void windows_signals_set_end_alone(int (*end_alone)(KernelProcess *process, int signal)) {
-    host_proc.end_alone = end_alone;
+    windows_host_proc.end_alone = end_alone;
 }
 
-int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block,
+int windows_signals_init(const KernelBlockHooks *block,
                          int64_t (*start_exec)(KernelTask *task, int32_t pid, const struct KernelHandoff *record)) {
-    host_proc.start_exec = start_exec;
+    windows_host_proc.start_exec = start_exec;
     signals.block = *block;
     kernel_mutex_init(&signals.lock);
     kernel_cond_init(&signals.changed);
-    process->host = &host;
     return 0;
 }

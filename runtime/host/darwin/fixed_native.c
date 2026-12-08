@@ -926,15 +926,13 @@ static int64_t start_inline_vfork(DarwinThread *state, GuestContext *regs, const
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
     if (!error)
-        error = kernel_vfork_start(task, &state_save->child, darwin_guest_host_of(parent),
-                                   darwin_guest_sockets_of(parent), request->flags, NULL);
+        error = kernel_vfork_start(task, &state_save->child, request->flags, NULL);
     if (error) {
         pthread_sigmask(SIG_SETMASK, &previous, NULL);
         if (pid > 0) kernel_ptable_discard(table, pid);
         free(state_save);
         return error;
     }
-    state_save->child.host.operation = darwin_inline_child_operation;
     task->process->pid = pid;
     kernel_task_set_tid(task, pid);
     if (request->stack) parent->abi->set_stack_pointer(regs, request->stack);
@@ -1074,11 +1072,10 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     kernel_current = task;
     FixedProcess *self = process_of(task->process);
     GuestMemory *memory = &self->space->memory;
-    const GuestHost *own_host = darwin_guest_host_of(task->process);
     state->syscall_pc = next_pc;
     if (!kernel_seccomp_mode(task) && call.number == 113 && call.args[0] <= 7 && call.args[1]) {
         __atomic_add_fetch(&engine.syscalls, 1, __ATOMIC_RELAXED);
-        GuestSyscallResult res = linux_aarch64_syscall(task, own_host, &call);
+        GuestSyscallResult res = linux_aarch64_syscall(task, &call);
         kernel_lock_release(task);
         arch_state->saved_x[0] = (uint64_t)res.value;
         return enter_guest(self, arch_state, next_pc);
@@ -1090,7 +1087,6 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     call.regs = &regs;
     task->regs = &regs;
 
-    const GuestHost *guest_host = kernel_vfork_host(task->process, own_host);
     __atomic_add_fetch(&engine.syscalls, 1, __ATOMIC_RELAXED);
     GuestSyscallResult result = {0};
     if (kernel_seccomp_check(task, GUEST_AARCH64, &call, &result)) {
@@ -1136,10 +1132,10 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     case 63: // read
     case 65: // readv
         // Kernel files stage these reads and use the exact writeback hook after any blocking.
-        host_writes = !guest_host->kernel_files;
+        host_writes = !task->process->files;
         break;
     case 73: // ppoll
-        host_writes = !guest_host->events || !guest_host->events->poll;
+        host_writes = !task->process->host->events || !task->process->host->events->poll;
         break;
     default:
         break;
@@ -1151,7 +1147,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         if (call.args[1] == 0 && !call.args[2] && kernel_signal_deliverable(task)) {
             result.value = -LINUX_EINTR;
         } else {
-            result = linux_aarch64_syscall(task, guest_host, &call);
+            result = linux_aarch64_syscall(task, &call);
         }
         break;
     case 96:
@@ -1218,7 +1214,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
             result.value = fn_clone_thread(state, next_pc, &request);
             break;
         }
-        result.value = kernel_clone_guest(task, guest_host, request, kind);
+        result.value = kernel_clone_guest(task, request, kind);
         // A fork into this host process (fixed_native_thread_fork) returns here in the parent only.
         if (result.value != 0 || engine.inprocess) break;
         fixed_native_fork_child(host_writes);
@@ -1227,7 +1223,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         break;
     }
     default:
-        result = linux_aarch64_syscall(task, guest_host, &call);
+        result = linux_aarch64_syscall(task, &call);
         break;
     }
 

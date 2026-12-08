@@ -135,6 +135,13 @@ int64_t guest_socket_writev(const GuestSockets *sockets, GuestFdResource resourc
                             const GuestIOVec *vectors, size_t count);
 int64_t guest_socket_readv(const GuestSockets *sockets, GuestFdResource resource,
                            const GuestIOVec *vectors, size_t count);
-int64_t guest_socket_operation(const GuestSockets *sockets, GuestOperation op, const uint64_t args[6]);
+// The socket calls, by what guest_socket_operation does; Linux's arguments.
+typedef enum {
+    KSOCK_SOCKET, KSOCK_BIND, KSOCK_LISTEN, KSOCK_CONNECT, KSOCK_ACCEPT4, KSOCK_GETSOCKNAME,
+    KSOCK_GETPEERNAME, KSOCK_SENDTO, KSOCK_RECVFROM, KSOCK_SHUTDOWN, KSOCK_SETSOCKOPT, KSOCK_GETSOCKOPT,
+    KSOCK_SOCKETPAIR, KSOCK_SENDMSG, KSOCK_RECVMSG, KSOCK_RECVMMSG, KSOCK_SENDMMSG,
+} KernelSocketCall;
+
+int64_t guest_socket_operation(const GuestSockets *sockets, KernelSocketCall op, const uint64_t args[6]);
 
 #endif

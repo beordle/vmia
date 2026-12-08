@@ -49,7 +49,7 @@ static inline uint64_t guest_string(const char *text) {
 
 static inline void *host(uint64_t address) { return (void *)(uintptr_t)address; }
 
-static inline int64_t call(GuestOperation op, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
+static inline int64_t call(KernelFileCall op, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
     const uint64_t args[6] = {a0, a1, a2, a3, a4, 0};
     return kernel_files_operation(&files, &memory, op, args);
 }
@@ -57,7 +57,7 @@ static inline int64_t call(GuestOperation op, uint64_t a0, uint64_t a1, uint64_t
 static const uint64_t CWD = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
 
 static inline int64_t open_at(int64_t dirfd, const char *path, uint64_t flags, uint32_t mode) {
-    return call(GUEST_OPENAT, (uint64_t)dirfd, guest_string(path), flags, mode, 0);
+    return call(KFILE_OPENAT, (uint64_t)dirfd, guest_string(path), flags, mode, 0);
 }
 
 static inline int64_t open_path(const char *path, uint64_t flags, uint32_t mode) {
@@ -89,14 +89,14 @@ static inline const char *read_text(int64_t fd, size_t size) {
 
 static inline int64_t pread_text(int64_t fd, char *out, size_t size, int64_t offset) {
     uint64_t buffer = guest_alloc(size);
-    int64_t count = call(GUEST_PREAD, (uint64_t)fd, buffer, size, (uint64_t)offset, 0);
+    int64_t count = call(KFILE_PREAD, (uint64_t)fd, buffer, size, (uint64_t)offset, 0);
     if (count > 0) memcpy(out, host(buffer), (size_t)count);
     return count;
 }
 
 static inline int64_t stat_at(int64_t dirfd, const char *path, unsigned flags, LinuxStatX86_64 *out) {
     uint64_t buffer = guest_alloc(sizeof(*out));
-    int64_t result = call(GUEST_STATAT, (uint64_t)dirfd, guest_string(path), buffer, flags, 0);
+    int64_t result = call(KFILE_STATAT, (uint64_t)dirfd, guest_string(path), buffer, flags, 0);
     memcpy(out, host(buffer), sizeof(*out));
     return result;
 }
@@ -111,58 +111,58 @@ static inline int64_t lstat_path(const char *path, LinuxStatX86_64 *out) {
 
 static inline int64_t stat_fd(int64_t fd, LinuxStatX86_64 *out) {
     uint64_t buffer = guest_alloc(sizeof(*out));
-    int64_t result = call(GUEST_FSTAT, (uint64_t)fd, buffer, 0, 0, 0);
+    int64_t result = call(KFILE_FSTAT, (uint64_t)fd, buffer, 0, 0, 0);
     memcpy(out, host(buffer), sizeof(*out));
     return result;
 }
 
 static inline int64_t seek(int64_t fd, int64_t offset, int whence) {
-    return call(GUEST_LSEEK, (uint64_t)fd, (uint64_t)offset, (uint64_t)whence, 0, 0);
+    return call(KFILE_LSEEK, (uint64_t)fd, (uint64_t)offset, (uint64_t)whence, 0, 0);
 }
 
 static inline int64_t make_dir(const char *path, uint32_t mode) {
-    return call(GUEST_MKDIRAT, CWD, guest_string(path), mode, 0, 0);
+    return call(KFILE_MKDIRAT, CWD, guest_string(path), mode, 0, 0);
 }
 
 static inline int64_t unlink_at(const char *path, uint64_t flags) {
-    return call(GUEST_UNLINKAT, CWD, guest_string(path), flags, 0, 0);
+    return call(KFILE_UNLINKAT, CWD, guest_string(path), flags, 0, 0);
 }
 
 static inline int64_t remove_dir(const char *path) { return unlink_at(path, KERNEL_AT_REMOVEDIR); }
 
 static inline int64_t rename_at(const char *from, const char *to, unsigned flags) {
-    return call(GUEST_RENAMEAT, CWD, guest_string(from), CWD, guest_string(to), flags);
+    return call(KFILE_RENAMEAT, CWD, guest_string(from), CWD, guest_string(to), flags);
 }
 
 static inline int64_t link_at(const char *from, const char *to, unsigned flags) {
-    return call(GUEST_LINKAT, CWD, guest_string(from), CWD, guest_string(to), flags);
+    return call(KFILE_LINKAT, CWD, guest_string(from), CWD, guest_string(to), flags);
 }
 
 static inline int64_t symlink_at(const char *target, const char *path) {
-    return call(GUEST_SYMLINKAT, guest_string(target), CWD, guest_string(path), 0, 0);
+    return call(KFILE_SYMLINKAT, guest_string(target), CWD, guest_string(path), 0, 0);
 }
 
 // What readlink returns, as a string ("" on failure; *result is the call's result).
 static inline const char *read_link(const char *path, int64_t *result) {
     static char text[KERNEL_PATH_MAX];
     uint64_t buffer = guest_alloc(sizeof(text));
-    *result = call(GUEST_READLINKAT, CWD, guest_string(path), buffer, sizeof(text) - 1, 0);
+    *result = call(KFILE_READLINKAT, CWD, guest_string(path), buffer, sizeof(text) - 1, 0);
     text[0] = 0;
     if (*result > 0) memcpy(text, host(buffer), (size_t)*result), text[*result] = 0;
     return text;
 }
 
 static inline int64_t access_path(const char *path, unsigned mode) {
-    return call(GUEST_ACCESSAT, CWD, guest_string(path), mode, 0, 0);
+    return call(KFILE_ACCESSAT, CWD, guest_string(path), mode, 0, 0);
 }
 
-static inline int64_t change_dir(const char *path) { return call(GUEST_CHDIR, guest_string(path), 0, 0, 0, 0); }
+static inline int64_t change_dir(const char *path) { return call(KFILE_CHDIR, guest_string(path), 0, 0, 0, 0); }
 
 static inline const char *cwd(void) {
     static char text[KERNEL_PATH_MAX];
     uint64_t buffer = guest_alloc(sizeof(text));
     text[0] = 0;
-    if (call(GUEST_GETCWD, buffer, sizeof(text), 0, 0, 0) > 0) strcpy(text, host(buffer));
+    if (call(KFILE_GETCWD, buffer, sizeof(text), 0, 0, 0) > 0) strcpy(text, host(buffer));
     return text;
 }
 
@@ -170,7 +170,7 @@ static inline int64_t set_times(const char *path, int64_t atime, int64_t mtime, 
     uint64_t times = guest_alloc(4 * sizeof(int64_t));
     int64_t values[4] = {atime, 0, mtime, mtime_nsec};
     memcpy(host(times), values, sizeof(values));
-    return call(GUEST_UTIMENSAT, CWD, guest_string(path), times, 0, 0);
+    return call(KFILE_UTIMENSAT, CWD, guest_string(path), times, 0, 0);
 }
 
 static inline void close_fd(int64_t fd) {
@@ -183,7 +183,7 @@ static inline int list_dir(int64_t fd, char *names, size_t cap, size_t buffer_si
     int count = 0;
     names[0] = 0;
     for (;;) {
-        int64_t length = call(GUEST_GETDENTS, (uint64_t)fd, buffer, buffer_size, 0, 0);
+        int64_t length = call(KFILE_GETDENTS, (uint64_t)fd, buffer, buffer_size, 0, 0);
         if (length <= 0) return length < 0 ? (int)length : count;
         for (int64_t offset = 0; offset < length;) {
             const unsigned char *record = (const unsigned char *)host(buffer) + offset;

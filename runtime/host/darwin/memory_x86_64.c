@@ -349,55 +349,56 @@ int darwin_x86_mmap_noreplace_collision(const DarwinX86Memory *address_space, co
     return mm_mmap_noreplace_collision(&full, args);
 }
 
-int64_t darwin_x86_memory_call(DarwinX86Memory *address_space, const GuestFdTable *files,
-                              GuestOperation op, const uint64_t args[6]) {
-    const MmSpace *space = &address_space->space;
-    MmSpace full = guest_address_window(address_space);
-    // Keep the ELF arena close to the shadow code banks. Larger non-fixed mappings can use
-    // another part of the address space, reserved from the host as each mapping is placed.
-    MmSpace overflow = full;
-    overflow.low = space->high + (UINT64_C(1) << 31);
+// Where a mapping that names no place goes: the ELF arena close to the shadow code banks, and larger
+// ones in another part of the address space, reserved from the host as each mapping is placed.
+static MmSpace overflow_window(const DarwinX86Memory *address_space) {
+    MmSpace overflow = guest_address_window(address_space);
+    overflow.low = address_space->space.high + (UINT64_C(1) << 31);
     uint64_t overflow_end = overflow.low + (UINT64_C(1) << 36);
     if (overflow_end < overflow.high) overflow.high = overflow_end;
-    switch (op) {
-    case GUEST_MMAP: {
-        enum { MAP_FIXED_LINUX = 0x10, MAP_32BIT_LINUX = 0x40 };
-        if (args[3] & (MAP_FIXED_LINUX | LINUX_MAP_FIXED_NOREPLACE)) return map_guest(&full, files, args);
-        if (args[3] & MAP_32BIT_LINUX) {
-            MmSpace low = full;
-            low.low = UINT64_C(0x40000000);
-            low.high = low.map_32bit_limit;
-            return map_guest(&low, files, args);
-        }
+    return overflow;
+}
+
+int64_t darwin_x86_map(DarwinX86Memory *address_space, const GuestFdTable *files, const uint64_t args[6]) {
+    const MmSpace *space = &address_space->space;
+    MmSpace full = guest_address_window(address_space);
+    enum { MAP_FIXED_LINUX = 0x10, MAP_32BIT_LINUX = 0x40 };
+    if (args[3] & (MAP_FIXED_LINUX | LINUX_MAP_FIXED_NOREPLACE)) return map_guest(&full, files, args);
+    if (args[3] & MAP_32BIT_LINUX) {
+        MmSpace low = full;
+        low.low = UINT64_C(0x40000000);
+        low.high = low.map_32bit_limit;
+        return map_guest(&low, files, args);
+    }
 #ifdef VMIA_X86_COMPAT_UNICORN
-        // A 64-bit loader can use an unconstrained anonymous allocation to reserve a
-        // 32-bit image. Prefer guest addresses representable by either execution mode.
-        if (!args[0] && (args[3] & LINUX_MAP_ANONYMOUS)) {
-            MmSpace low = full;
-            low.low = UINT64_C(0x10000000);
-            low.high = low.map_32bit_limit;
-            int64_t result = map_guest(&low, files, args);
-            if (result != -LINUX_ENOMEM) return result;
-        }
+    // A 64-bit loader can use an unconstrained anonymous allocation to reserve a
+    // 32-bit image. Prefer guest addresses representable by either execution mode.
+    if (!args[0] && (args[3] & LINUX_MAP_ANONYMOUS)) {
+        MmSpace low = full;
+        low.low = UINT64_C(0x10000000);
+        low.high = low.map_32bit_limit;
+        int64_t result = map_guest(&low, files, args);
+        if (result != -LINUX_ENOMEM) return result;
+    }
 #endif
-        int64_t result = map_guest(space, files, args);
-        if (result == -LINUX_ENOMEM) result = map_guest(&overflow, files, args);
-        return result;
+    int64_t result = map_guest(space, files, args);
+    if (result == -LINUX_ENOMEM) {
+        MmSpace overflow = overflow_window(address_space);
+        result = map_guest(&overflow, files, args);
     }
-    case GUEST_MUNMAP: return mm_unmap(&full, args[0], args[1]);
-    case GUEST_MPROTECT: return mm_protect(&full, args[0], args[1], args[2]);
-    case GUEST_MREMAP: {
-        enum { MREMAP_FIXED_LINUX = 2 };
-        if (args[3] & MREMAP_FIXED_LINUX) return mm_remap(&full, args);
-        int low_mapping = args[0] < full.map_32bit_limit;
-        MmSpace resize = low_mapping ? full : *space;
-        resize.high = low_mapping ? full.map_32bit_limit : overflow.high;
-        return mm_remap(&resize, args);
-    }
-    case GUEST_MSYNC: return mm_sync(&full, args[0], args[1], args[2]);
-    case GUEST_MADVISE: return mm_advise(&full, args[0], args[1], args[2]);
-    case GUEST_MINCORE: return mm_mincore(&full, args[0], args[1], args[2]);
-    case GUEST_BRK: return (int64_t)mm_brk(space, address_space->heap_start, &address_space->brk, args[0]);
-    default: return -LINUX_ENOSYS;
-    }
+    return result;
+}
+
+int64_t darwin_x86_remap(DarwinX86Memory *address_space, const uint64_t args[6]) {
+    MmSpace full = guest_address_window(address_space);
+    enum { MREMAP_FIXED_LINUX = 2 };
+    if (args[3] & MREMAP_FIXED_LINUX) return mm_remap(&full, args);
+    int low_mapping = args[0] < full.map_32bit_limit;
+    MmSpace resize = low_mapping ? full : address_space->space;
+    resize.high = low_mapping ? full.map_32bit_limit : overflow_window(address_space).high;
+    return mm_remap(&resize, args);
+}
+
+uint64_t darwin_x86_brk(DarwinX86Memory *address_space, uint64_t address) {
+    return mm_brk(&address_space->space, address_space->heap_start, &address_space->brk, address);
 }

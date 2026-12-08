@@ -473,7 +473,14 @@ static int watch_async(KernelProcess *process, const GuestFdResource *resource, 
 }
 
 static const HostAsync host_async = {.watch = watch_async};
-const Host linux_host_system = {.thread = &host_thread, .proc = &host_proc, .async = &host_async};
+static Host host_system = {.thread = &host_thread, .proc = &host_proc, .async = &host_async};
+
+const Host *linux_host_system(const HostMem *mem, const HostTask *task, const GuestFdEventOps *events) {
+    host_system.mem = mem;
+    host_system.task = task;
+    host_system.events = events;
+    return &host_system;
+}
 
 // The guest starts with the host's ignored signals ignored, as a program execve starts does, and
 // the host with the guest's dispositions.

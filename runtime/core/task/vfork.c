@@ -39,16 +39,6 @@ KernelVforkChild *kernel_vfork_child(const KernelProcess *process) {
     return process->vfork ? (KernelVforkChild *)process : NULL;
 }
 
-const GuestHost *kernel_vfork_host(const KernelProcess *process, const GuestHost *own) {
-    KernelVforkChild *child = kernel_vfork_child(process);
-    return child ? &child->host : own;
-}
-
-const GuestSockets *kernel_vfork_sockets(const KernelProcess *process, const GuestSockets *own) {
-    KernelVforkChild *child = kernel_vfork_child(process);
-    return child ? &child->sockets : own;
-}
-
 KernelProcess *kernel_vfork_parent(const KernelProcess *process) {
     return process->vfork ? process->vfork->parent : NULL;
 }
@@ -90,13 +80,12 @@ static void *release_record(KernelVfork *record) {
 }
 
 static void use_descriptors(KernelVforkChild *child, GuestFdTable *table) {
-    child->host.files = table;
     child->sockets.files = table;
     child->kernel_files.table = table;
 }
 
 GuestFdTable *kernel_vfork_unshare_files(KernelVforkChild *child) {
-    GuestFdTable *shared = child->host.files;
+    GuestFdTable *shared = child->kernel_files.table;
     if (shared == &child->files) return NULL;
     guest_fd_table_copy(shared, &child->files);
     use_descriptors(child, &child->files);
@@ -109,9 +98,10 @@ void kernel_vfork_rejoin_files(KernelVforkChild *child, GuestFdTable *shared) {
     use_descriptors(child, shared);
 }
 
-int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, const GuestHost *host, const GuestSockets *sockets,
-                       uint64_t flags, void *saved) {
+int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, uint64_t flags, void *saved) {
     KernelProcess *parent = task->process;
+    KernelFiles *files = parent->files;
+    if (!files || !parent->sockets) return -LINUX_ENOSYS;
     KernelProcess *process = &child->process;
     KernelVfork *record = save_parent(task, saved);
     if (!record) return -LINUX_ENOMEM;
@@ -126,8 +116,8 @@ int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, const GuestHos
         if (flags & KERNEL_CLONE_CLEAR_SIGHAND) kernel_signal_clear_actions(process->actions);
     }
     // FD slots and filesystem context have independent lifetimes and sharing rules.
-    GuestFdTable *table = flags & KERNEL_CLONE_FILES ? host->files : &child->files;
-    int error = kernel_files_inherit(host->kernel_files, &child->kernel_files, table, !!(flags & KERNEL_CLONE_FS));
+    GuestFdTable *table = flags & KERNEL_CLONE_FILES ? files->table : &child->files;
+    int error = kernel_files_inherit(files, &child->kernel_files, table, !!(flags & KERNEL_CLONE_FS));
     if (error) {
         kernel_signal_unshare_actions(process);
         release_record(record);
@@ -136,13 +126,13 @@ int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, const GuestHos
     if (flags & KERNEL_CLONE_FILES) {
         table->shared_owner_pid = guest_fd_lock_owner(table, parent->pid);
     } else {
-        guest_fd_table_copy(host->files, table);
+        guest_fd_table_copy(files->table, table);
     }
-    child->sockets = *sockets;
+    child->sockets = *parent->sockets;
     child->sockets.kernel_files = &child->kernel_files;
-    child->host = *host;
-    child->host.kernel_files = &child->kernel_files;
     use_descriptors(child, table);
+    process->files = &child->kernel_files;
+    process->sockets = &child->sockets;
     // The child shares the parent's address space and retains its own process identity.
     process->machine = parent->machine;
     process->pid = parent->pid; // the table's own once kernel_clone_task has it

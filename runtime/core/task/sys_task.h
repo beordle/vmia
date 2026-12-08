@@ -64,7 +64,7 @@ int kernel_clone3_decode(const GuestMemory *memory, uint64_t task_size, uint64_t
 // Check namespace permissions and availability before allocating a child or calling its host.
 int kernel_clone_check_namespaces(const KernelTask *task, uint64_t flags);
 // Creates a task from a validated request while the caller holds the clone locks.
-int64_t kernel_clone_guest(KernelTask *task, const GuestHost *host, KernelCloneArgs request, int kind);
+int64_t kernel_clone_guest(KernelTask *task, KernelCloneArgs request, int kind);
 
 // fork and vfork (x86-64 57 and 58) as clone requests.
 KernelCloneArgs kernel_clone_fork(int vfork);

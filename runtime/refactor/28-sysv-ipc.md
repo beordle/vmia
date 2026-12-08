@@ -44,7 +44,7 @@ IPC id 与 Linux 相同：`序号 × 32768 + 下标`（`ipc_buildid`，`IPCMNI_S
 
 Linux 的 SysV 共享内存就是 shmem（`shmem_kernel_file_setup`）。这里同样：段是实例 tmpfs 里一个没有名字的普通文件节点（`/dev/shm` 那个 store 里，像 memfd 的分离标签，`/proc/<pid>/maps` 里名为 `/SYSV%08x (deleted)`），登记记下节点号，并持有节点的一个引用（`kernel_tmpfs_segment_*`）。于是字节已经是 broker 保管的宿主内存对象，各进程 `MAP_SHARED` 映射同一个对象，Windows 和 fork、exec 出来的进程都一样；快照随 tmpfs 保存（2.6）。
 
-`shmat` 打开这个节点（不进 fd 表），经 worker 新增的 `GuestHost.map_file`（"把一个打开的文件映射进来"，三个 worker 把各自 `mmap(fd)` 的实现拆出这一段）映射到 guest：地址 0 由内核选，非 0 时按 `SHM_RND` 对齐到 `SHMLBA`（x86-64 和 aarch64 都是页大小），`SHM_REMAP` 即 `MAP_FIXED`，否则 `MAP_FIXED_NOREPLACE`；`SHM_RDONLY` 只读，`SHM_EXEC` 可执行。之后文件关闭，映射持有对象，与 Linux 的 shm vma 持有 `shm_file` 相同。
+`shmat` 打开这个节点（不进 fd 表），经宿主的 `HostMem.map_file`（"把一个打开的文件映射进来"，三个 worker 把各自 `mmap(fd)` 的实现拆出这一段）映射到 guest：地址 0 由内核选，非 0 时按 `SHM_RND` 对齐到 `SHMLBA`（x86-64 和 aarch64 都是页大小），`SHM_REMAP` 即 `MAP_FIXED`，否则 `MAP_FIXED_NOREPLACE`；`SHM_RDONLY` 只读，`SHM_EXEC` 可执行。之后文件关闭，映射持有对象，与 Linux 的 shm vma 持有 `shm_file` 相同。
 
 `shmdt(addr)` 找起点正是 `addr`、偏移为 0、对象是某个段的区域，解除从 `addr` 起、段长度之内、同一对象同一起点的所有区域（Linux 的 `do_shmdt`）；找不到时 `EINVAL`。
 
@@ -68,7 +68,7 @@ Linux 的 `shm_nattch` 由 shm vma 的 open/close 维护：fork 复制、munmap�
 
 core 不再调用任何宿主的 POSIX 接口；`KernelSysvIpcHost` 删除。各 worker 需要的只有：
 
-- `GuestHost.map_file`（2.3）；
+- `HostMem.map_file`（2.3，原为 `GuestHost.map_file`）；
 - 实例共享内存里多了一段（三处格式化、三处挂载不变，`kernel_local_instance_init` 里多一个格式化和一个视图）；
 - 退出钩子（2.5）已在 core。
 

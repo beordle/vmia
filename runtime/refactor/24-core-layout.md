@@ -114,7 +114,7 @@ from core/task:     core core/task core/mm core/fd core/event core/instance abi/
 | `worker/darwin_aarch64.c` | 126（主体在 `host/darwin/darwin_guest.c` 1401 行） | 约 1000：编排从 `darwin_guest.c` 搬回来，宿主部分留在 `host/darwin/` |
 | `worker/common.c`（新） | — | 约 400：快照恢复的线程循环等共用编排 |
 
-删掉 `GuestHost`、`GuestOperation` 之后，worker 只剩装配：建 `Host` 表、建 `KernelProcess`、接实例、选引擎、启动第一个线程。
+`GuestHost`、`GuestOperation` 已删掉，worker 只剩装配：建 `Host` 表、建 `KernelProcess`、接实例、选引擎、启动第一个线程。
 
 ## 5. 不动的
 

@@ -84,7 +84,7 @@
 | 执行 | `linux/shadow.c`，`engine/shadow/` | 影子引擎（05-engine.md；AOT 模式已退役）。翻译器在 `syscall` 处结束块，经跳板交给 `linux_x86_64_syscall`。早先的原地引擎（Syscall User Dispatch + FSGSBASE）已退役，理由和测量见 05-engine.md |
 | 线程指针 | 同上 | FS 基址留给宿主，guest 的 FS 基址在 `X86ThreadState` 里，翻译后的代码从那里读。GS 基址指向线程块 `LinuxGuestThread`，形状同 Windows TEB |
 | 地址空间 | `linux/memory.c`，`core/mm/mm.c` 的 `mm_record_*`、`mm_find_free` | guest 地址就是宿主地址。宿主先改映射，再把结果记进 `GuestMemory`；区域记账是宿主无关的，有单元测试（`tests/core/test_mm.c`），以后 Windows 的 `memory.c` 也可以改用它。布局同 Linux：栈在顶端，PIE 主程序在 2/3 处，`brk` 在它上方增长，其他映射自顶向下 |
-| 进程 | `linux/worker.c` | `GuestHost` 的实现。标准流和管道是宿主描述符，阻塞调用（读写、futex、睡眠）把 guest 的指针直接交给宿主内核：地址相同，坏指针由宿主内核报 `EFAULT`，与 Linux 一致 |
+| 进程 | `linux/worker.c` | `Host.mem`、`Host.task` 的实现。标准流和管道是宿主描述符，阻塞调用（读写、futex、睡眠）把 guest 的指针直接交给宿主内核：地址相同，坏指针由宿主内核报 `EFAULT`，与 Linux 一致 |
 | 验证 | `tests/linux/run.sh`，`check_build.sh` 的检查 L | 同一个测试程序编成 `ET_EXEC` 和静态 PIE，先在宿主内核上原生运行确认预期就是 Linux 的行为，再经 worker 运行 |
 
 **根文件系统和动态链接（已完成）。** 第 2 条的目录文件系统是 `host/posix/dir_fs.c`，打开的宿主文件是 `host/posix/host_file.c`（`KernelFileOps`）；Linux 与 macOS 共用，现在只有 Linux worker 用它。没有用 `openat2` 的 `RESOLVE_IN_ROOT`：macOS 没有它，而且它把绝对符号链接解析到宿主目录本身，与挂载表无关。解析逐级进行：目录描述符组成栈，`..` 出栈而不问宿主，符号链接由这里读出展开，绝对目标回到根；起点被宿主移出根之外时，往上走之前先确认它仍在根内。根就是宿主 `/` 时不做逐级解析，整个路径交给宿主。

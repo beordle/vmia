@@ -37,8 +37,8 @@
 // kernel_vfork_start and kernel_vfork_join move the thread (Linux: the thread blocks the host's
 // signals; Windows: the thread registry's lock):
 //   kernel_vfork_start                     the child starts
-//   kernel_vfork_child (process)           the child's descriptors, file state, GuestHost and
-//                                          sockets, for the calls the thread makes as the child
+//   kernel_vfork_child (process)           the child's descriptors, file state and sockets
+//                                          (KernelProcess.files, .sockets), for its calls
 //   kernel_vfork_exit, or a host process   the child ends: in the table alone, or as a host
 //   of its own (execve, exit, a signal)    process of its own that the host made
 //   kernel_vfork_join                      the thread is the parent again
@@ -57,7 +57,6 @@ typedef struct KernelVforkChild {
     GuestFdTable files;
     KernelFiles kernel_files; // the mount table, working directory and umask over `files`
     GuestSockets sockets;     // the parent's, over the child's descriptors and file state
-    GuestHost host;           // likewise
 } KernelVforkChild;
 
 // Whether `process` is a vfork child that runs on a thread of its parent now.
@@ -66,10 +65,6 @@ int kernel_vfork_active(const KernelProcess *process);
 // The vfork child `process` is (kernel_vfork_start), or NULL.
 KernelVforkChild *kernel_vfork_child(const KernelProcess *process);
 
-// What the calls of `process` use: a vfork child's GuestHost and GuestSockets, over its own
-// descriptors and file state, or the host process's own, `own`.
-const GuestHost *kernel_vfork_host(const KernelProcess *process, const GuestHost *own);
-const GuestSockets *kernel_vfork_sockets(const KernelProcess *process, const GuestSockets *own);
 
 // The process whose thread the vfork child `process` runs on, or NULL.
 KernelProcess *kernel_vfork_parent(const KernelProcess *process);
@@ -80,13 +75,12 @@ int32_t kernel_vfork_parent_tid(const KernelProcess *process);
 // The calling thread's clone(CLONE_VM | CLONE_VFORK): the task moves to `child`, zeroed storage,
 // which becomes the child's process with its own pending queue and dispositions copied or shared
 // according to `flags`,
-// and its file state, with `host` and `sockets` over it. CLONE_FILES borrows the parent's FD
+// and its file state, with the parent's sockets over it (KernelProcess.files, .sockets). CLONE_FILES borrows the parent's FD
 // table for the lifetime of the synchronous child. The registers, signal mask
 // and credentials of the thread are saved for the parent, with `saved`, the host's own state,
 // which kernel_vfork_join hands back. The thread goes on as the child: its stack and TLS are the
 // caller's to set. 0 or -ENOMEM, with nothing left to release.
-int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, const GuestHost *host, const GuestSockets *sockets,
-                       uint64_t flags, void *saved);
+int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, uint64_t flags, void *saved);
 // Give a child its own FD slots before exec closes FD_CLOEXEC descriptors, or while installing
 // its file state after a native fork. Returns the previously shared table, if any, for rollback
 // when exec handoff preparation fails. The descriptions keep their existing identity.

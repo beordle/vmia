@@ -209,7 +209,7 @@ static inline int32_t kernel_sysv_id(uint32_t index, uint16_t seq) {
 
 // The System V IPC system calls of `task`'s process, by the aarch64 numbers less 186 (msgget 0 ...
 // shmdt 11; core/syscall.c maps x86-64's onto them). `memory` is the guest's; shmat and shmdt map
-// through `map` (GuestHost.map_file) and `unmap` (munmap of the range). The result, or a negative
+// through `map` (HostMem.map_file) and `unmap` (munmap of the range). The result, or a negative
 // Linux errno.
 enum {
     KERNEL_SYSV_MSGGET, KERNEL_SYSV_MSGCTL, KERNEL_SYSV_MSGRCV, KERNEL_SYSV_MSGSND,

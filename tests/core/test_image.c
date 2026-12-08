@@ -155,7 +155,7 @@ static Loaded load_as(const char *path, Instance *with, int change_after_read, i
         CHECK(fd >= 0);
         uint64_t byte = guest_alloc(1);
         *(unsigned char *)host(byte) = 0x7f;
-        CHECK_EQ(call(GUEST_PWRITE, (uint64_t)fd, byte, 1, 0, 0), 1);
+        CHECK_EQ(call(KFILE_PWRITE, (uint64_t)fd, byte, 1, 0, 0), 1);
         close_fd(fd);
     }
     ElfImage plan = {0};

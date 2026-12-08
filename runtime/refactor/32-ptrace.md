@@ -144,9 +144,9 @@ int (*ptrace_fpregs_set)(GuestContext *regs, const void *in);
 
 实际的成员是 `ptrace_regs_bytes`、`ptrace_fpregs_bytes` 和上面四个函数（`abi/x86_64/ptrace.c`、`abi/aarch64/ptrace.c`），外加 `ptrace_user_bytes`、`ptrace_user_debug`：x86-64 的 `struct user` 的大小（912）和调试寄存器的偏移（848），`PEEKUSER/POKEUSER` 按它把偏移映射到同一组寄存器（调试寄存器读为 0，只能写 0，其他位置读为 0、写返回 `EIO`，同 Linux 的 `arch_ptrace`）；AArch64 为 0，它的 Linux 没有 `PEEKUSER` 和 `GETREGS` 这一族，都返回 `EIO`。
 
-x86-64 的 FS、GS 基址在引擎的线程状态里，不在 `GuestContext` 里：worker 操作 `GUEST_THREAD_BASES`（`core/guest.h`，读或写调用线程的两个基址；Linux、Windows x64、Rosetta worker 接了，引擎侧是 `x86_shadow_thread_bases`）。AArch64 的 `tpidr_el0` 在 `GuestContext` 里，worker 返回 `ENOSYS` 即可。`orig_rax` 是停止所在的系统调用号（信号投递停止在系统调用返回时是它，其他时候 -1），由 `deliver` 传给 `kernel_ptrace_signal`；tracer 改它暂时不影响重启（第 3 步的系统调用停止才用到）。
+x86-64 的 FS、GS 基址在引擎的线程状态里，不在 `GuestContext` 里：宿主经 `HostTask.thread_bases`（`core/host.h`，读或写调用线程的两个基址；没有它时读出 0、写返回 `EIO`；Linux、Windows x64、Rosetta worker 接了，引擎侧是 `x86_shadow_thread_bases`）。AArch64 的 `tpidr_el0` 在 `GuestContext` 里，worker 返回 `ENOSYS` 即可。`orig_rax` 是停止所在的系统调用号（信号投递停止在系统调用返回时是它，其他时候 -1），由 `deliver` 传给 `kernel_ptrace_signal`；tracer 改它暂时不影响重启（第 3 步的系统调用停止才用到）。
 
-`GUEST_THREAD_BASES` 和强制读写内存时的 `GUEST_MPROTECT`（`core/task/remote.c`）都经过 tracee 进程自己的 `KernelProcess.guest_host`。窗口模式下进程内 fork 出来的 guest 进程（22 号文档第 15 节）由 worker 的 `make_process` 建，它也必须填上自己的 `guest_host`：Windows x64 worker 原来只在启动、恢复和宿主 fork 的路径上填，进程内的子进程是 NULL，于是 `GETREGS` 读出的 FS 基址是 0、`SETREGS` 返回 `EIO`（wine 下 `--debug window=linear` 的 `getregs`、`breakpoint`、`setregs-resume`）。
+`thread_bases` 和强制读写内存时的 `HostMem.protect`（`core/task/remote.c`）都经过 tracee 进程自己的 `KernelProcess.host`。窗口模式下进程内 fork 出来的 guest 进程（22 号文档第 15 节）由 worker 的 `make_process` 建，它也必须填上自己的 `host`：Windows x64 worker 原来只在启动、恢复和宿主 fork 的路径上填（当时还是 `guest_host`），进程内的子进程是 NULL，于是 `GETREGS` 读出的 FS 基址是 0、`SETREGS` 返回 `EIO`（wine 下 `--debug window=linear` 的 `getregs`、`breakpoint`、`setregs-resume`）。
 
 ### 3.6 引擎
 

@@ -1093,14 +1093,12 @@ static void thread_fork(WindowsEngineSpace *engine, WindowsEngineThread *child, 
     child->shadow.fs_base = tls;
 }
 
-static int64_t operation(WindowsEngineThread *thread, GuestOperation op, const uint64_t args[6]) {
-    switch (op) {
-    case GUEST_ARCH_PRCTL: return x86_shadow_arch_prctl(&thread->shadow, args[0], args[1]);
-    case GUEST_THREAD_BASES:
-        x86_shadow_thread_bases(&thread->shadow, (int)args[0], (uint64_t *)(uintptr_t)args[1]);
-        return 0;
-    default: return -LINUX_ENOSYS;
-    }
+static int64_t arch_prctl(WindowsEngineThread *thread, uint64_t code, uint64_t address) {
+    return x86_shadow_arch_prctl(&thread->shadow, code, address);
+}
+
+static void thread_bases(WindowsEngineThread *thread, int set, uint64_t bases[2]) {
+    x86_shadow_thread_bases(&thread->shadow, set, bases);
 }
 
 // Whether munmap ends the thread: musl's __unmapself unmaps the thread's own stack, then issues
@@ -1146,7 +1144,7 @@ const WindowsGuestEngine windows_guest_engine_x86_64 = {
     .thread_snapshot = thread_snapshot, .run = run, .thread_exit = thread_exit, .kick = kick_thread,
     .fork_thread_bytes = sizeof(ForkRegisters), .fork_thread_save = fork_thread_save,
     .fork_thread_load = fork_thread_load, .space_fork = space_fork, .thread_fork = thread_fork,
-    .operation = operation, .call_exits_thread = call_exits_thread,
+    .arch_prctl = arch_prctl, .thread_bases = thread_bases, .call_exits_thread = call_exits_thread,
 };
 
 // The debugging switches (core/util/debug_options.h): the engine's, the host's, the guest window's

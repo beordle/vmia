@@ -34,10 +34,11 @@ typedef struct KernelProcess {
     // rt_sigreturn, sigaltstack, sigsuspend, pause and rt_sigpending.
     const struct GuestAbi *abi;
     const Host *host;
-    // The worker's calls for the process (core/guest.h): what core/ asks of it outside a system call
-    // that hands it one (a tracee serving its tracer, core/task/ptrace.c). A vfork child's are its
-    // own (kernel_vfork_host). NULL where the worker sets none: those requests fail (EIO).
-    const GuestHost *guest_host;
+    // Its files: the descriptor table (files->table), the mount table, working directory and umask
+    // over it (core/fd/files.h), and its sockets over them (core/net/socket.h). A vfork child has
+    // its own (core/task/vfork.h). The worker keeps them; NULL files make the file calls ENOSYS.
+    struct KernelFiles *files;
+    const struct GuestSockets *sockets;
     // The instance whose process table has the process, and whose objects it shares.
     struct Instance *instance;
     // The address space as the kernel sees it. The host owns the mappings behind it and changes
@@ -157,8 +158,6 @@ typedef struct KernelTask {
     char comm[16];
     // During a system call, its GuestSyscall.regs: the guest's registers, or NULL.
     struct GuestContext *regs;
-    // The caller's active descriptor table and filesystem view during syscall dispatch.
-    const GuestHost *syscall_host;
     int syscall_no_restart; // an interrupted operation with a finite socket timeout
     // Signals (core/task/sys_signal.h): the ones this thread blocks, the ones sent to it, and its
     // alternate stack. A call that runs with a temporary mask (sigsuspend, ppoll) keeps the

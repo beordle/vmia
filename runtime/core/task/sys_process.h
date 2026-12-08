@@ -64,13 +64,13 @@ void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t 
 // parent's when the host gives none), becomes a copy of the process of `task` as Linux's fork makes
 // one, as kernel_vfork_start makes a vfork child's: the dispositions (cleared with
 // KERNEL_CLONE_CLEAR_SIGHAND), what the host ignores, the signal frames; a copy of the descriptor
-// table of `host` (the calls of `task`: its open file descriptions are shared, as fork shares them)
+// table of `task`'s process (its open file descriptions are shared, as fork shares them)
 // in `table`, without the pidfd the clone made (KERNEL_PIDFD_CLONING), and of its file state (working
 // directory, umask, mounts) in `files`. `child_task`, zeroed, becomes its first thread: the calling
 // thread's mask, credentials, seccomp filters, name and alternate stack; nothing pending, no timers.
 // The pid is the caller's to set (kernel_clone_task's). 0, or a negative Linux errno with nothing to
 // release.
-int kernel_process_fork_state(KernelTask *task, const GuestHost *host, KernelProcess *child, KernelTask *child_task,
+int kernel_process_fork_state(KernelTask *task, KernelProcess *child, KernelTask *child_task,
                               GuestFdTable *table, KernelFiles *files, uint64_t flags);
 // What a fork child kernel_process_fork_state made holds, when it never ran or once it ended: its
 // file state, descriptor table and dispositions. The descriptors close first: what the child holds

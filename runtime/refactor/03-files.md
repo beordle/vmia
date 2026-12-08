@@ -503,7 +503,7 @@ macOS 的实现返回两个宿主管道 fd 包成的流对象（取自 `pipe_gue
 2. 删除 `GuestOperation` 枚举、`GuestHost.operation`、三个平台的 `operation()`。
 3. `GuestHost` 此时只剩 `files` 和 `events`。`files` 已在 `KernelProcess` 里；`events`（`GuestFdEventOps`）改为 `Host.events`。删除 `GuestHost`。
 
-这一小节要等阶段 4 完成才能做，列在这里是因为它收的是本阶段开的头。
+**已完成。** socket 调用以 `KernelSocketCall`（`core/net/socket.h`）、文件调用以 `KernelFileCall`（`core/fd/sys_file.h`）在 core 内部分发；`events` 是 `Host.events`，描述符表和 sockets 是 `KernelProcess.files`、`KernelProcess.sockets`；内存、clone、fork、execve 等剩下的宿主动作进了 `Host.mem`、`Host.task`。
 
 **完成标准。** `grep -rn 'GuestOperation\|GuestHost\|GUEST_OPENAT' runtime/` 无结果（归档目录除外）。
 
