@@ -39,6 +39,7 @@
 #include "core/snapshot/snapshot.h"
 #include "host/esp32/http_source.h"
 #include "host/esp32/memory.h"
+#include "host/esp32/net_wait.h"
 #include "host/nommu/events.h"
 #include "host/nommu/guest_stdio.h"
 #include "host/nommu/host_system.h"
@@ -48,6 +49,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 enum {
     HOST_PROCESS = 1,
@@ -423,7 +425,33 @@ static const KernelProcessTableHost table_host = {
 };
 
 static void sched_idle(void *ctx, const KernelSchedNative *n, size_t c, int64_t deadline) {
-    (void)ctx; (void)n; (void)c; (void)deadline;
+    (void)ctx;
+    int64_t wait_us = 20000; // 20 ms default cap when no timer deadline
+    if (deadline >= 0) {
+        int64_t now = kernel_clock_monotonic_ns();
+        if (deadline <= now) {
+            wait_us = 0;
+        } else {
+            int64_t diff_us = (deadline - now + 999) / 1000;
+            wait_us = diff_us > 50000 ? 50000 : diff_us;
+        }
+    }
+    if (esp32_net_wait(n, c, wait_us) < 0 && wait_us > 0) usleep((useconds_t)wait_us);
+}
+
+static void run_sched_loop(void) {
+    while (!worker.finished) {
+        int64_t deadline = -1;
+        int ran = kernel_sched_step(&worker.sched, &deadline);
+        let_go();
+        wasm_stdio_flush(&worker.stdio);
+        if (worker.finished || ran < 0) break;
+        if (!ran) {
+            size_t ncount = 0;
+            const KernelSchedNative *natives = kernel_sched_natives(&worker.sched, &ncount);
+            sched_idle(NULL, natives, ncount, deadline);
+        }
+    }
 }
 
 static const KernelSchedHost sched_host = {.caps = {0}, .idle = sched_idle};
@@ -918,13 +946,7 @@ int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const ch
     kernel_snapshot_restore_release(&restore);
 
     int64_t t_run0 = host_clock_monotonic_ns();
-    while (!worker.finished) {
-        int64_t deadline = -1;
-        int ran = kernel_sched_step(&worker.sched, &deadline);
-        let_go();
-        wasm_stdio_flush(&worker.stdio);
-        if (worker.finished || ran < 0) break;
-    }
+    run_sched_loop();
     int64_t t_end = host_clock_monotonic_ns();
     wasm_stdio_flush(&worker.stdio);
     esp32_http_source_close(&worker.lazy_http);
@@ -1049,13 +1071,7 @@ int vmia_esp32_run(const void *rootfs_pack, size_t rootfs_size, int argc, const 
     kernel_task_link(&self->main_thread.task);
     kernel_sched_add(&worker.sched, &self->main_thread.sched, &self->main_thread.task);
 
-    while (!worker.finished) {
-        int64_t deadline = -1;
-        int ran = kernel_sched_step(&worker.sched, &deadline);
-        let_go();
-        wasm_stdio_flush(&worker.stdio);
-        if (worker.finished || ran < 0) break;
-    }
+    run_sched_loop();
     wasm_stdio_flush(&worker.stdio);
     return worker.status;
 }
