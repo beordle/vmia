@@ -196,7 +196,7 @@ typedef struct {
     uint32_t rdev_major, rdev_minor;
 } KernelStat;
 
-enum { KERNEL_FILE_NOUNLINK = 1 };
+enum { KERNEL_FILE_NOUNLINK = 1, KERNEL_FILE_DATAVAULT = 2 };
 
 typedef struct {
     int64_t f_type;

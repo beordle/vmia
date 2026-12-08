@@ -35,7 +35,7 @@ static int read_dir_flags(int fd, uint32_t *flags) {
     if (size < 0) {
         if (errno != ENOATTR && errno != ENOTSUP && errno != EOPNOTSUPP) return failure();
         value = 0;
-    } else if (size != (ssize_t)sizeof(value) || (value & ~KERNEL_FILE_NOUNLINK)) {
+    } else if (size != (ssize_t)sizeof(value) || (value & ~(KERNEL_FILE_NOUNLINK | KERNEL_FILE_DATAVAULT))) {
         return -LINUX_EIO;
     }
     *flags = value;
@@ -43,7 +43,7 @@ static int read_dir_flags(int fd, uint32_t *flags) {
 }
 
 static int write_dir_flags(int fd, uint32_t value) {
-    if (value & ~KERNEL_FILE_NOUNLINK) return -LINUX_EINVAL;
+    if (value & ~(KERNEL_FILE_NOUNLINK | KERNEL_FILE_DATAVAULT)) return -LINUX_EINVAL;
     if (value) return fsetxattr(fd, DIRECTORY_FLAGS_ATTRIBUTE, &value, sizeof(value), 0, 0) ? failure() : 0;
     // A guest root process may clear a plain flag. A storage-labelled directory is protected.
     if (fgetxattr(fd, STORAGE_LABEL_ATTRIBUTE, NULL, 0, 0, 0) >= 0) return -LINUX_EPERM;
@@ -629,7 +629,8 @@ static int write_dir_attribute(const Rootfs *fs, RootfsNode node, const RootfsRe
     if (!S_ISDIR(status.st_mode)) return -LINUX_ENOTDIR;
     if (!status.st_nlink) return -LINUX_ENOENT;
     if (request->mode == KERNEL_DIR_FILE_FLAGS) return write_dir_flags(node.fd, (uint32_t)request->flags);
-    if (request->mode != KERNEL_DIR_STORAGE_LABEL || request->flags != KERNEL_STORAGE_LABEL_FOLDERS)
+    if (request->mode != KERNEL_DIR_STORAGE_LABEL ||
+        (request->flags != KERNEL_STORAGE_LABEL_FOLDERS && request->flags != KERNEL_STORAGE_LABEL_DATAVAULT))
         return -LINUX_EOPNOTSUPP;
     if (!fs->boot_code.verified) return -LINUX_EPERM;
     char inside[ROOTFS_PATH_MAX];
@@ -637,8 +638,8 @@ static int write_dir_attribute(const Rootfs *fs, RootfsNode node, const RootfsRe
     if (error) return error;
     const char *directory = kernel_path_below(inside, "/private/var/folders");
     if (!directory || !*directory) return -LINUX_EPERM;
-    static const char label[] = "folders";
-    return fsetxattr(node.fd, STORAGE_LABEL_ATTRIBUTE, label, sizeof(label) - 1, 0, 0) ? failure() : 0;
+    const char *label = request->flags == KERNEL_STORAGE_LABEL_FOLDERS ? "folders" : "datavault";
+    return fsetxattr(node.fd, STORAGE_LABEL_ATTRIBUTE, label, strlen(label), 0, 0) ? failure() : 0;
 }
 
 static int dir_flags_at(const Rootfs *fs, RootfsNode node, const char *path, int nofollow, uint32_t *flags) {
