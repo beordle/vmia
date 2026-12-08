@@ -3,6 +3,7 @@
 // instructions are in x86_64_system.c.
 
 #include "x86_64_internal.h"
+#include "gdb_rsp.h"
 #include "../../abi/guest_abi.h"
 #include "../../arch/x86_64/store_decode.h"
 #include "core/task/clock.h"
@@ -545,6 +546,227 @@ static const ShadowLockOps lock_ops = {
     .wake = wake_engine,
 };
 
+static const char X86_64_TARGET_XML[] =
+    "<?xml version=\"1.0\"?>"
+    "<!DOCTYPE target SYSTEM \"gdb-target.dtd\">"
+    "<target version=\"1.0\">"
+    "<architecture>i386:x86-64</architecture>"
+    "<feature name=\"org.gnu.gdb.i386.core\">"
+    "<reg name=\"rax\" bitsize=\"64\" regnum=\"0\"/>"
+    "<reg name=\"rbx\" bitsize=\"64\" regnum=\"1\"/>"
+    "<reg name=\"rcx\" bitsize=\"64\" regnum=\"2\"/>"
+    "<reg name=\"rdx\" bitsize=\"64\" regnum=\"3\"/>"
+    "<reg name=\"rsi\" bitsize=\"64\" regnum=\"4\"/>"
+    "<reg name=\"rdi\" bitsize=\"64\" regnum=\"5\"/>"
+    "<reg name=\"rbp\" bitsize=\"64\" regnum=\"6\" generic=\"fp\"/>"
+    "<reg name=\"rsp\" bitsize=\"64\" regnum=\"7\" type=\"data_ptr\" generic=\"sp\"/>"
+    "<reg name=\"r8\" bitsize=\"64\" regnum=\"8\"/>"
+    "<reg name=\"r9\" bitsize=\"64\" regnum=\"9\"/>"
+    "<reg name=\"r10\" bitsize=\"64\" regnum=\"10\"/>"
+    "<reg name=\"r11\" bitsize=\"64\" regnum=\"11\"/>"
+    "<reg name=\"r12\" bitsize=\"64\" regnum=\"12\"/>"
+    "<reg name=\"r13\" bitsize=\"64\" regnum=\"13\"/>"
+    "<reg name=\"r14\" bitsize=\"64\" regnum=\"14\"/>"
+    "<reg name=\"r15\" bitsize=\"64\" regnum=\"15\"/>"
+    "<reg name=\"rip\" bitsize=\"64\" regnum=\"16\" type=\"code_ptr\" generic=\"pc\"/>"
+    "<reg name=\"eflags\" bitsize=\"32\" regnum=\"17\" generic=\"flags\"/>"
+    "<reg name=\"cs\" bitsize=\"32\" regnum=\"18\"/>"
+    "<reg name=\"ss\" bitsize=\"32\" regnum=\"19\"/>"
+    "<reg name=\"ds\" bitsize=\"32\" regnum=\"20\"/>"
+    "<reg name=\"es\" bitsize=\"32\" regnum=\"21\"/>"
+    "<reg name=\"fs\" bitsize=\"32\" regnum=\"22\"/>"
+    "<reg name=\"gs\" bitsize=\"32\" regnum=\"23\"/>"
+    "</feature>"
+    "</target>";
+
+static void x86_gdb_process_info(char *out, size_t cap, int32_t tid) {
+    snprintf(out, cap, "pid:%x;cputype:1000007;cpusubtype:3;ostype:linux;vendor:unknown;endian:little;ptrsize:8;",
+             (unsigned)tid);
+}
+
+static void x86_gdb_reg_info(unsigned regno, char *out, size_t cap) {
+    static const char *const names[24] = {
+        "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
+        "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15",
+        "rip", "eflags", "cs", "ss", "ds", "es", "fs", "gs",
+    };
+    static const int dwarf[17] = {0, 3, 2, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    if (regno < 17) {
+        const char *generic = regno == 6 ? "generic:fp;" : regno == 7 ? "generic:sp;" : regno == 16 ? "generic:pc;" : "";
+        snprintf(out, cap,
+                 "name:%s;bitsize:64;offset:%u;encoding:uint;format:hex;set:General Purpose Registers;gcc:%d;dwarf:%d;%s",
+                 names[regno], regno * 8u, dwarf[regno], dwarf[regno], generic);
+    } else if (regno < 24) {
+        const char *generic = regno == 17 ? "generic:flags;" : "";
+        snprintf(out, cap,
+                 "name:%s;bitsize:32;offset:%u;encoding:uint;format:hex;set:General Purpose Registers;%s",
+                 names[regno], 136u + (regno - 17u) * 4u, generic);
+    } else {
+        snprintf(out, cap, "E45");
+    }
+}
+
+static uint64_t *x86_gdb_reg64(GuestContext *r, unsigned regno) {
+    switch (regno) {
+    case 0: return &r->rax;
+    case 1: return &r->rbx;
+    case 2: return &r->rcx;
+    case 3: return &r->rdx;
+    case 4: return &r->rsi;
+    case 5: return &r->rdi;
+    case 6: return &r->rbp;
+    case 7: return &r->rsp;
+    case 8: return &r->r8;
+    case 9: return &r->r9;
+    case 10: return &r->r10;
+    case 11: return &r->r11;
+    case 12: return &r->r12;
+    case 13: return &r->r13;
+    case 14: return &r->r14;
+    case 15: return &r->r15;
+    case 16: return &r->rip;
+    default: return NULL;
+    }
+}
+
+static uint32_t x86_gdb_reg32_get(const GuestContext *r, unsigned regno) {
+    switch (regno) {
+    case 17: return (uint32_t)r->rflags;
+    case 18: return r->cs;
+    case 19: return r->ss;
+    case 22: return r->fs;
+    case 23: return r->gs;
+    default: return 0;
+    }
+}
+
+static void x86_gdb_reg32_set(GuestContext *r, unsigned regno, uint32_t v) {
+    if (regno == 17) r->rflags = v;
+    else if (regno == 18) r->cs = (uint16_t)v;
+    else if (regno == 19) r->ss = (uint16_t)v;
+    else if (regno == 22) r->fs = (uint16_t)v;
+    else if (regno == 23) r->gs = (uint16_t)v;
+}
+
+static size_t x86_gdb_read_all(void *ctx, char *out, size_t cap) {
+    GuestContext *r = ctx;
+    if (cap < 17 * 16 + 7 * 8 + 1) return 0;
+    char *p = out;
+    for (unsigned i = 0; i < 17; ++i) { gdb_rsp_encode_le64(p, *x86_gdb_reg64(r, i)); p += 16; }
+    for (unsigned i = 17; i < 24; ++i) { gdb_rsp_encode_le32(p, x86_gdb_reg32_get(r, i)); p += 8; }
+    *p = '\0';
+    return (size_t)(p - out);
+}
+
+static int x86_gdb_write_all(void *ctx, const char *hex) {
+    GuestContext *r = ctx;
+    if (strlen(hex) < 17 * 16 + 7 * 8) return -1;
+    const char *p = hex;
+    for (unsigned i = 0; i < 17; ++i) {
+        if (gdb_rsp_decode_le64(p, x86_gdb_reg64(r, i))) return -1;
+        p += 16;
+    }
+    for (unsigned i = 17; i < 24; ++i) {
+        uint32_t v = 0;
+        if (gdb_rsp_decode_le32(p, &v)) return -1;
+        x86_gdb_reg32_set(r, i, v);
+        p += 8;
+    }
+    return 0;
+}
+
+static int x86_gdb_read_reg(void *ctx, unsigned regno, char *out, size_t cap) {
+    GuestContext *r = ctx;
+    if (cap < 17) return -1;
+    uint64_t *p64 = x86_gdb_reg64(r, regno);
+    if (p64) { gdb_rsp_encode_le64(out, *p64); return 0; }
+    if (regno >= 17 && regno < 24) { gdb_rsp_encode_le32(out, x86_gdb_reg32_get(r, regno)); return 0; }
+    return -1;
+}
+
+static int x86_gdb_write_reg(void *ctx, unsigned regno, const char *hex) {
+    GuestContext *r = ctx;
+    uint64_t *p64 = x86_gdb_reg64(r, regno);
+    if (p64) return gdb_rsp_decode_le64(hex, p64);
+    if (regno >= 17 && regno < 24) {
+        uint32_t v = 0;
+        if (gdb_rsp_decode_le32(hex, &v)) return -1;
+        x86_gdb_reg32_set(r, regno, v);
+        return 0;
+    }
+    return -1;
+}
+
+static uint64_t x86_gdb_get_pc(void *ctx) { return ((GuestContext *)ctx)->rip; }
+
+static const GdbRspArchOps x86_64_gdb_ops = {
+    .target_xml = X86_64_TARGET_XML,
+    .host_info = "cputype:16777223;cpusubtype:3;ostype:linux;vendor:unknown;endian:little;ptrsize:8;",
+    .format_process_info = x86_gdb_process_info,
+    .format_register_info = x86_gdb_reg_info,
+    .read_all_regs = x86_gdb_read_all,
+    .write_all_regs = x86_gdb_write_all,
+    .read_reg = x86_gdb_read_reg,
+    .write_reg = x86_gdb_write_reg,
+    .get_pc = x86_gdb_get_pc,
+};
+
+static X86ShadowSpace *g_x86_gdb_engine;
+static int x86_gdb_entry_pending;
+static void invalidate_range(void *opaque, uint64_t start, size_t size);
+
+static void x86_gdb_invalidate(uint64_t start, size_t size) {
+    if (g_x86_gdb_engine) invalidate_range(g_x86_gdb_engine, start, size);
+}
+
+static int x86_gdb_init(X86ShadowSpace *engine, int port) {
+    g_x86_gdb_engine = engine;
+    if (gdb_rsp_init(port, engine->host.memory, &x86_64_gdb_ops, x86_gdb_invalidate, X86_PAGE_SIZE, 2) != 0)
+        return -1;
+    x86_gdb_entry_pending = 1;
+    return 0;
+}
+
+static void x86_gdb_stop(X86ShadowSpace *engine, X86ThreadState *state, int sig, int is_swbreak) {
+    g_x86_gdb_engine = engine;
+    GuestContext regs = {0};
+    x86_shadow_save_context(&regs, state);
+    uint64_t rip = regs.rip;
+    gdb_rsp_stop_context(&regs, &rip, sig, is_swbreak, 1);
+    regs.rip = rip;
+    x86_shadow_load_context(state, &regs);
+    if (gdb_rsp_step_active()) {
+        state->single_rip = thread_block_id(state);
+        gdb_rsp_after_enter_locked();
+    }
+}
+
+static void x86_gdb_before_continue(X86ShadowSpace *engine, X86ThreadState *state) {
+    if (x86_gdb_entry_pending) {
+        x86_gdb_entry_pending = 0;
+        x86_gdb_stop(engine, state, 5, 0);
+        return;
+    }
+    if (gdb_rsp_step_active()) {
+        g_x86_gdb_engine = engine;
+        GuestContext regs = {0};
+        x86_shadow_save_context(&regs, state);
+        uint64_t rip = regs.rip;
+        if (gdb_rsp_before_enter_context(&regs, &rip, 1)) {
+            regs.rip = rip;
+            x86_shadow_load_context(state, &regs);
+        }
+        if (gdb_rsp_step_active()) {
+            state->single_rip = thread_block_id(state);
+            gdb_rsp_after_enter_locked();
+        }
+        return;
+    }
+    if (gdb_rsp_has_breakpoint(state->saved_rip)) {
+        x86_gdb_stop(engine, state, 5, 1);
+    }
+}
+
 X86ShadowSpace *x86_shadow_init(const X86ShadowHost *host) {
     enum { XSAVEOPT = 1 }; // CPUID leaf 0xd, subleaf 1, EAX bit 0
     X86ShadowHost with = *host;
@@ -605,6 +827,11 @@ X86ShadowSpace *x86_shadow_init(const X86ShadowHost *host) {
         .host_unblock = no_op,
     };
     exec_hooks_set(engine->host.memory, &hooks, engine);
+    const char *gdb_env = getenv("ELFRUN_GDB");
+    if (gdb_env && *gdb_env && !gdb_rsp_active()) {
+        int gdb_port = atoi(gdb_env);
+        if (gdb_port > 0 && x86_gdb_init(engine, gdb_port) != 0) return NULL;
+    }
     return engine;
 }
 
@@ -1077,7 +1304,7 @@ static X86TranslateRequest block_request(X86ShadowSpace *engine, size_t bank_idx
     uintptr_t shift = share_shift(engine, bank_idx);
     const unsigned char *bank = (const unsigned char *)((uintptr_t)engine->banks[bank_idx] + shift);
     int divert = immutable && !engine->host.refresh_code && engine->host.pause_thread;
-    return (X86TranslateRequest){
+    X86TranslateRequest req = (X86TranslateRequest){
         .guest_rip = guest_rip,
         .bytes = guest_memory_data(engine->host.memory, x86_rip_address(guest_rip)),
         .max_bytes = avail,
@@ -1096,7 +1323,7 @@ static X86TranslateRequest block_request(X86ShadowSpace *engine, size_t bank_idx
         .cell_top = (uintptr_t)bank + X86_BANK_BYTES - engine->spaces.banks[bank_idx].cells,
         .insn_actions = engine->host.policy.actions,
         .isa = &engine->host.policy.isa,
-        .immutable = immutable && !engine->host.refresh_code,
+        .immutable = immutable && !engine->host.refresh_code && !gdb_rsp_active(),
         .frames_on_stack = engine->host.frames_on_stack,
         .window = window_mode(engine),
         .window_shift = engine->host.window.shift,
@@ -1107,6 +1334,8 @@ static X86TranslateRequest block_request(X86ShadowSpace *engine, size_t bank_idx
         .poll_safe_points = engine->host.poll_safe_points && !divert,
         .check_source = checked,
     };
+    gdb_rsp_breakpoints(&req.breakpoints, &req.breakpoint_count);
+    return req;
 }
 
 static void invalidate_range_locked(X86ShadowSpace *engine, uint64_t start, uint64_t size, int fixed);
@@ -2151,6 +2380,11 @@ static int guest_mapped(X86ShadowSpace *engine, uint64_t address) {
 static void raise_guest_signal(X86ShadowSpace *engine, X86ThreadState *state, X86ShadowSignal signal) {
     signal.precise = 1;
     x86_shadow_guest_fip(state); // as the signal frame shows it
+    if (gdb_rsp_active() &&
+        (signal.signal == LINUX_SIGSEGV || signal.signal == LINUX_SIGILL ||
+         signal.signal == LINUX_SIGTRAP || signal.signal == LINUX_SIGFPE || signal.signal == LINUX_SIGBUS)) {
+        x86_gdb_stop(engine, state, signal.signal, 0);
+    }
     engine->host.safe_point(state, &signal);
 }
 
@@ -2407,7 +2641,11 @@ static uintptr_t continue_learning(X86ShadowSpace *engine, X86ThreadState *state
         state->single_rip = thread_block_id(state);
         patch_site = learn_jump = 0;
     }
-    if (!on_compat_cpu(engine, state) && !state->single_rip) {
+    if (gdb_rsp_active() && !on_compat_cpu(engine, state)) {
+        x86_gdb_before_continue(engine, state);
+        patch_site = learn_jump = 0;
+    }
+    if (!on_compat_cpu(engine, state) && !state->single_rip && !gdb_rsp_active()) {
         uintptr_t pc = continue_unlocked(engine, state);
         if (pc && (patch_site || learn_jump))
             link_if_free(engine, ran, thread_block_id(state), pc, patch_site, learn_jump, link_jump);
@@ -3153,6 +3391,7 @@ uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
             }
         }
         if (engine->trace_faults) trace_fault(engine, state, pc, &signal);
+        if (gdb_rsp_active()) x86_gdb_stop(engine, state, signal.signal, 0);
         engine->host.safe_point(state, &signal);
     } else {
         __atomic_store_n(&state->safe_point, 0, __ATOMIC_SEQ_CST);

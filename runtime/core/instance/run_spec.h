@@ -96,6 +96,7 @@ typedef struct {
     const char *sandbox; // the host's sandbox for the workers, or NULL for the host's default
 
     const char *trace; // system call trace categories, or NULL; "" for all
+    const char *gdb;   // vdebug GDB/LLDB RSP port on 127.0.0.1, or NULL
     RunStrings debug;  // "KEY" or "KEY=VALUE" (core/util/debug_options.h)
 
     // A restore: the snapshot to go on from, in place of a program.

@@ -166,6 +166,8 @@
 #define FN_TRAP_UNSUPPORTED 3 // an instruction the translator cannot carry
 #define FN_TRAP_ILLEGAL 4     // one the guest's CPU model lacks (insn_isa.h): SIGILL, ILL_ILLOPN
 #define FN_TRAP_SYNC 5        // a DSB or ISB with code named (FN_SYNC_HI): the engine drops it
+#define FN_TRAP_DEBUG_BREAK 6 // software breakpoint set by vdebug (GDB/LLDB RSP)
+#define FN_TRAP_DEBUG_STEP 7  // single-step completion trap for vdebug (GDB/LLDB RSP)
 
 #ifdef __ASSEMBLER__
 // Save guest registers into AArch64ThreadState pointed to by x28.

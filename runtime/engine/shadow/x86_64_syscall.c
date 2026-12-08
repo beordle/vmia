@@ -9,6 +9,7 @@
 // before: the host's handler (x86_shadow_host_syscall) and the engine's lookup.
 
 #include "x86_64_internal.h"
+#include "gdb_rsp.h"
 #include "core/syscall_fast.h"
 
 // The translation of the block at guest RIP `rip` the lookup table of the thread's engine has, or 0:
@@ -46,7 +47,9 @@ uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip)
         state->saved_rax = (uint64_t)value;
         state->saved_rip = next_rip;
         // Compatibility-mode code is found by the engine's lookup alone (x86_64.c, continue_learning).
-        uintptr_t pc = state->segment_selectors[1] != X86_USER32_CS && !state->guest_tf ? lookup(state, next_rip) : 0;
+        uintptr_t pc = state->segment_selectors[1] != X86_USER32_CS && !state->guest_tf && !gdb_rsp_active()
+                           ? lookup(state, next_rip)
+                           : 0;
         if (pc) return pc;
         leave_zone(state);
         return x86_shadow_continue(state);
