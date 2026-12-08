@@ -19,6 +19,9 @@ int gdb_rsp_host_recv_byte(unsigned char *out);
 // All of buf to the debugger. 0, or -1 when it went away.
 int gdb_rsp_host_send_all(const void *buf, size_t len);
 void gdb_rsp_host_close_client(void);
+// In the child of a host fork: closes this process's copies of the socket and the connection,
+// sending nothing.
+void gdb_rsp_host_forget(void);
 // Ends the process at the debugger's request.
 _Noreturn void gdb_rsp_host_kill(void);
 

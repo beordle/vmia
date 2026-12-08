@@ -1,20 +1,25 @@
 #!/bin/sh
 # The GDB/LLDB server of the Linux x86-64 worker (--debug gdb=PORT, engine/shadow/gdb_rsp.h;
-# refactor/40-vdebug.md), driven by lldb as a user drives it. Part of check L.
+# refactor/40-vdebug.md), driven by gdb and lldb as a user drives them. Part of check L.
 #
 #   sh tests/vdebug/run.sh WORKER ROOTFS OUT_DIR
 #
 #   WORKER  this build's Linux vmia
 #   ROOTFS  an x86-64 Alpine root file system (VMIA_TEST_ROOTFS)
 #
-# 1. attach before the first instruction, step twice (rip moves on each time), continue: the
-#    guest's output is the native one;
-# 2. a breakpoint in a static program stops it with the registers it has there, and the fault
-#    after it stops it with SIGSEGV at the faulting instruction.
+# With gdb (GDB, else gdb on PATH):
+#   step              attach before the first instruction, step twice (rip moves on each time),
+#                     continue: the guest's output is the native one, and gdb sees it exit (W)
+#   breakpoint-fault  a breakpoint stops a static program with the registers it has there; the
+#                     fault after it stops it with SIGSEGV at the faulting instruction
+#   registers         at a breakpoint, xmm0 and st0 hold what the program put there (the SSE and
+#                     x87 state, from the XSAVE area), fctrl is FNINIT's; rdi set by gdb is the
+#                     exit code the program then exits with
+#   fork              a shell forks and runs a program that exits 1: the child does not take the
+#                     session (gdb sees the shell's exit 0, not the child's), the output is native
+# With lldb (LLDB, else lldb on PATH): step, as lldb does it.
 #
-# Needs lldb (LLDB, else lldb on PATH): exits 77 without it. GDB itself does not attach yet: the
-# x86-64 target description lacks the x87 and SSE registers GDB requires (refactor/40-vdebug.md).
-# Prints a line per case; exits 0 when all pass.
+# Exits 77 when neither is there. Prints a line per case; exits 0 when all pass.
 set -eu
 
 if [ "$#" -ne 3 ]; then
@@ -24,20 +29,22 @@ fi
 worker=$1 rootfs=$2
 mkdir -p "$3"
 out=$(CDPATH= cd -- "$3" && pwd)
+gdb=$(command -v "${GDB:-gdb}" || true)
 lldb=$(command -v "${LLDB:-lldb}" || true)
-if [ -z "$lldb" ]; then
-    echo "vdebug: skipped (no lldb; set LLDB)"
+if [ -z "$gdb" ] && [ -z "$lldb" ]; then
+    echo "vdebug: skipped (neither gdb nor lldb; set GDB or LLDB)"
     exit 77
 fi
+[ -n "$gdb" ] || echo "vdebug: the gdb cases skipped (no gdb; set GDB)"
+[ -n "$lldb" ] || echo "vdebug: the lldb case skipped (no lldb; set LLDB)"
 export VMIA_HOME="$out/home"
 failed=0
 
-# A free port on 127.0.0.1.
 free_port() {
     python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
 }
 
-# Starts the guest NAME under the server and waits until it listens. Sets port and pid.
+# Starts the guest of case NAME under the server and waits until it listens. Sets port and pid.
 start() { # name vmia-arguments...
     name=$1
     shift
@@ -50,49 +57,54 @@ start() { # name vmia-arguments...
         if [ "$i" -gt 100 ] || ! kill -0 "$pid" 2>/dev/null; then
             echo "$name: FAILED (the server did not listen)"
             sed 's/^/    /' "$out/$name.err"
+            failed=1
             return 1
         fi
         sleep 0.1
     done
 }
 
-# Runs lldb's commands against the server; its transcript is OUT/NAME.lldb.
-attach() { # lldb-arguments...
-    timeout 120 "$lldb" -b -o "gdb-remote 127.0.0.1:$port" "$@" </dev/null >"$out/$name.lldb" 2>&1 || true
+# gdb's commands against the server; its transcript is OUT/NAME.log.
+with_gdb() { # gdb -ex arguments...
+    timeout 120 "$gdb" -batch -nx -ex "target remote 127.0.0.1:$port" "$@" </dev/null >"$out/$name.log" 2>&1 || true
     wait "$pid" || true
 }
 
-verdict() { # name condition-status detail
-    if [ "$2" -eq 0 ]; then
-        echo "$1: ok"
-    else
-        echo "$1: FAILED ($3)"
-        sed 's/^/    /' "$out/$1.lldb" | tail -n 30
-        failed=1
-    fi
+with_lldb() { # lldb -o/-k arguments...
+    timeout 120 "$lldb" -b -o "gdb-remote 127.0.0.1:$port" "$@" </dev/null >"$out/$name.log" 2>&1 || true
+    wait "$pid" || true
 }
 
-# 1. Steps from the first instruction.
-if start step --root "$rootfs" /bin/busybox echo vdebug-ok; then
-    attach -o "register read rip" -o "si" -o "register read rip" -o "si" -o "register read rip" -o "c"
-    status=0
-    python3 - "$out/step.lldb" <<'EOF' || status=1
+# Each LINE must be in OUT/NAME.log.
+expect() { # name detail line...
+    case_name=$1 detail=$2
+    shift 2
+    for line in "$@"; do
+        if ! grep -qF -- "$line" "$out/$case_name.log"; then
+            echo "$case_name: FAILED ($detail: no \"$line\")"
+            sed 's/^/    /' "$out/$case_name.log" | tail -n 30
+            failed=1
+            return 1
+        fi
+    done
+    echo "$case_name: ok"
+}
+
+# rip read three times, each different. $1: the log.
+rips_move() {
+    python3 - "$1" <<'EOF'
 import re, sys
-rips = [int(v, 16) for v in re.findall(r'^\s*rip = (0x[0-9a-f]+)', open(sys.argv[1]).read(), re.M)]
+text = open(sys.argv[1]).read()
+rips = [int(v, 16) for v in re.findall(r'(?:^\$\d+ = |^\s*rip = )(0x[0-9a-f]+)', text, re.M)]
 sys.exit(0 if len(rips) == 3 and rips[0] != rips[1] != rips[2] else 1)
 EOF
-    grep -q 'stop reason = instruction step into' "$out/step.lldb" || status=1
-    [ "$(cat "$out/step.out")" = vdebug-ok ] || status=1
-    verdict step "$status" "rip did not move on each step, or the output is not the native one"
-else
-    failed=1
-fi
+}
 
-# 2. A breakpoint, then a fault. The program (at 0x400000000, entry 0x400000078):
-#   mov eax, 0x42; xor ebx, ebx; mov rcx, [rbx] (faults at 0x40000007f); ud2
-python3 - "$out/crash" <<'EOF'
+# A static program at 0x400000000 (entry 0x400000078) made of CODE's bytes. $1: the file, $2: hex.
+program() {
+    python3 - "$1" "$2" <<'EOF'
 import struct, sys
-code = bytes([0xb8, 0x42, 0x00, 0x00, 0x00, 0x31, 0xdb, 0x48, 0x8b, 0x0b, 0x0f, 0x0b])
+code = bytes.fromhex(sys.argv[2])
 base, ehdr, phdr = 0x400000000, 64, 56
 size = ehdr + phdr + len(code)
 header = struct.pack('<16sHHIQQQIHHHHHH', b'\x7fELF\x02\x01\x01' + b'\x00' * 9,
@@ -101,18 +113,64 @@ segment = struct.pack('<IIQQQQQQ', 1, 5, 0, base, base, size, size, 0x1000)
 with open(sys.argv[1], 'wb') as f:
     f.write(header + segment + code)
 EOF
-chmod +x "$out/crash"
-if start breakpoint-fault --root "$rootfs" -v "$out:/vdebug:ro" /vdebug/crash; then
-    attach -o "br set -a 0x40000007d" -o "c" -o "register read rip rax" -o "c" \
-        -k "register read rip" -k "process kill"
-    status=0
-    for line in 'stop reason = breakpoint 1.1' 'rip = 0x000000040000007d' 'rax = 0x0000000000000042' \
-            'stop reason = signal SIGSEGV' 'rip = 0x000000040000007f'; do
-        grep -q "$line" "$out/breakpoint-fault.lldb" || status=1
-    done
-    verdict breakpoint-fault "$status" "no stop at the breakpoint with rax 0x42, or none at the fault"
-else
-    failed=1
+    chmod +x "$1"
+}
+
+mkdir -p "$out/bin"
+# mov eax, 0x42; xor ebx, ebx; mov rcx, [rbx] (faults at 0x40000007f); ud2
+program "$out/bin/crash" b84200000031db488b0b0f0b
+# movabs rax, 0x1122334455667788; movq xmm0, rax; fld1; xor edi, edi;
+# mov eax, 60 (at 0x40000008b); syscall: exit(rdi)
+program "$out/bin/registers" 48b8887766554433221166480f6ec0d9e831ffb83c0000000f05
+
+if [ -n "$gdb" ]; then
+    if start step --root "$rootfs" /bin/busybox echo vdebug-ok; then
+        with_gdb -ex 'p/x $rip' -ex 'si' -ex 'p/x $rip' -ex 'si' -ex 'p/x $rip' -ex 'c'
+        if ! rips_move "$out/step.log"; then
+            echo "step: FAILED (rip did not move on each step)"
+            failed=1
+        elif [ "$(cat "$out/step.out")" != vdebug-ok ]; then
+            echo "step: FAILED (the output is not the native one)"
+            failed=1
+        else
+            expect step "the exit" '[Inferior 1 (Remote target) exited normally]' || :
+        fi
+    fi
+
+    if start breakpoint-fault --root "$rootfs" -v "$out/bin:/vdebug:ro" /vdebug/crash; then
+        with_gdb -ex 'break *0x40000007d' -ex 'c' -ex 'p/x $rip' -ex 'p/x $rax' -ex 'c' -ex 'p/x $rip' -ex 'kill'
+        expect breakpoint-fault "a stop" 'Breakpoint 1, 0x000000040000007d' '= 0x42' \
+            'Program received signal SIGSEGV' '= 0x40000007f' || :
+    fi
+
+    if start registers --root "$rootfs" -v "$out/bin:/vdebug:ro" /vdebug/registers; then
+        with_gdb -ex 'break *0x40000008b' -ex 'c' -ex 'p/x $xmm0.v2_int64[0]' -ex 'p $st0' -ex 'p/x $fctrl' \
+            -ex 'set $rdi = 7' -ex 'c'
+        expect registers "the registers" '= 0x1122334455667788' '= 1' '= 0x37f' \
+            '[Inferior 1 (Remote target) exited with code 07]' || :
+    fi
+
+    if start fork --root "$rootfs" /bin/busybox sh -c '/bin/busybox false; echo forked-ok'; then
+        with_gdb -ex 'c'
+        if [ "$(cat "$out/fork.out")" != forked-ok ]; then
+            echo "fork: FAILED (the output is not the native one)"
+            sed 's/^/    /' "$out/fork.err" | tail -n 10
+            failed=1
+        else
+            expect fork "the exit" '[Inferior 1 (Remote target) exited normally]' || :
+        fi
+    fi
+fi
+
+if [ -n "$lldb" ] && start lldb-step --root "$rootfs" /bin/busybox echo vdebug-ok; then
+    with_lldb -o "register read rip" -o "si" -o "register read rip" -o "si" -o "register read rip" -o "c"
+    if ! rips_move "$out/lldb-step.log" || [ "$(cat "$out/lldb-step.out")" != vdebug-ok ]; then
+        echo "lldb-step: FAILED (rip did not move on each step, or the output is not the native one)"
+        sed 's/^/    /' "$out/lldb-step.log" | tail -n 30
+        failed=1
+    else
+        expect lldb-step "the exit" 'exited with status = 0' || :
+    fi
 fi
 
 exit "$failed"

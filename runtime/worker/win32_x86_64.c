@@ -1669,6 +1669,7 @@ static int end_alone_signal(KernelProcess *process, int signal) {
 // old program is gone or a fault the guest cannot take: the host process with it, unless the process
 // ends alone. Called with the thread's locks held (the SIGNAL class at least).
 static _Noreturn void die(KernelTask *task, int signal) {
+    gdb_rsp_on_exit(signal); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
     if (!ends_alone(worker_process(task->process))) task->process->host->proc->default_action(signal);
     kernel_process_end_request(task->process, signal);
     kernel_process_end_apply(task->process);
@@ -2066,6 +2067,7 @@ static void dump_shadow_stats_if_enabled(WorkerProcess *self) {
 // together with the final CPU times when the job reports that this process has ended.
 static _Noreturn void exit_process(KernelTask *task, unsigned status) {
     WorkerProcess *self = worker_process(task->process);
+    gdb_rsp_on_exit((int)(status & 0xff) << 8);
     dump_shadow_stats_if_enabled(self);
     kernel_lock_acquire(task, KSYS_LOCK_ALL);
     kernel_ptable_begin_exit(&worker.instance.local.processes, self->process.pid);
@@ -2608,6 +2610,7 @@ int windows_run_fork(HANDLE section) {
     _Alignas(16) unsigned char dispatch_stack[DISPATCH_STACK_BYTES];
     WorkerProcess *self = new_root();
     WindowsSnapshotView view;
+    gdb_rsp_fork_child(); // a debugger's session stays with the parent, whose switches name its port
     if (windows_snapshot_open(section, &view)) return reject("invalid fork snapshot");
     worker.share = WORKER_SHARE_JOIN; // the instance's banks, where its first process made them
     // The parent's switches, before anything reads one.
@@ -2678,7 +2681,7 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
         used += length;
     }
     if (set_debug_options(switches, used, (uint32_t)options->debugc)) return reject("unknown debugging switch");
-    linux_trace_set_mask(linux_trace_parse_env(options->trace));
+    linux_trace_set_mask(linux_trace_parse(options->trace));
     // The instance's identity, which its process table keeps for the processes it starts.
     if (kernel_identity_setup(options->user, options->allow_setuid ? "1" : NULL))
         return reject("--user takes UID or UID:GID");

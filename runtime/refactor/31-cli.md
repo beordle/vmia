@@ -135,8 +135,8 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 | `ELFRUN_CONTROL` | `--name` |
 | `ELFRUN_SNAPSHOT_REMAP` | `restore --remap` |
 | `ELFRUN_SNAPSHOT_SAME_CPU` | `snapshot --same-cpu` |
-| `ELFRUN_TRACE` | `--trace` |
-| `ELFRUN_GDB` | `--debug gdb=PORT`（`40-vdebug.md`；macOS 的启动器在它的那一步之前仍传 `ELFRUN_GDB`） |
+| `ELFRUN_TRACE` | `--trace`（`core/trace.c` 只解析给它的文本；macOS 的两个 worker 在它们那一步之前仍从 `ELFRUN_TRACE` 取这段文本） |
+| `ELFRUN_GDB` | `--debug gdb=PORT`（`40-vdebug.md`；macOS 的启动器在它的那一步之前仍读 `ELFRUN_GDB`，换成 worker 的 `--debug=gdb=PORT`） |
 | `VMIA_TZ` | `-e TZ=…` |
 | `VMIA_SCALE`、`VMIA_GUI_GEOMETRY`、`VMIA_NO_XWAYLAND`、`VMIA_XVFB_SCREEN`、`VMIA_WINE_LEGACY_POPUPS` | `--gui` 的参数：`--gui[=scale=N,geometry=WxH,xwayland=off,…]` |
 | `VMIA_GUI_DUMP_PNG`、`VMIA_WL_DEBUG` | `--debug gui-dump-png=FILE`、`--debug wayland` |
@@ -146,7 +146,9 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 | `ELFRUN_WAYLAND_SOCK`、`ELFRUN_VIRGL_SOCK`、`ELFRUN_TRAY_SOCK` | 不再是用户可见的配置：`--gui` 时由 `cli/` 放进 `RunSpec` |
 | `ELFRUN_SHADOW_STATS`、`_TRACE`、`_SHARE`、`_BANKS`、`_CHECKED`、`_FAULTS`、`_PERFMAP`，`ELFRUN_SYSCALL_STATS`、`ELFRUN_SECCOMP_TRACE`、`ELFRUN_COMPAT_TRACE`、`ELFRUN_CODE_WRITE_WATCH`、`ELFRUN_TRANSLATION_CACHE_LIMIT`、`ELFRUN_TEST_HOOKS`、`ELFRUN_UNSAFE_NO_SECCOMP` | `--debug shadow-stats`、`--debug translation-cache-limit=N` 等 |
 
-**调试开关的所有权。** 今天每个开关由用它的那个文件自己 `getenv`，没有一处能列出全部。改为：`RunSpec` 带一张 `KEY=VALUE` 的表，读开关的代码向一个注册表声明自己的键、类型和一行说明（`core/util/` 里一个小接口，引擎和宿主的开关在各自的层里注册）。`vmia run --debug help` 打印这张表；未知的键是错误。`check_layout.sh` 加一条规则：`runtime/` 里除 `cli/` 读 `VMIA_HOME` 外不得出现 `getenv`。
+**调试开关的所有权。** 今天每个开关由用它的那个文件自己 `getenv`，没有一处能列出全部。改为：`RunSpec` 带一张 `KEY=VALUE` 的表，读开关的代码向一个注册表声明自己的键、类型和一行说明（`core/util/` 里一个小接口，引擎和宿主的开关在各自的层里注册）。`vmia run --debug help` 打印这张表；未知的键是错误。`check_layout.sh` 的第 7 条规则：`runtime/` 里每一处读环境变量（`getenv`、`secure_getenv`、`_wgetenv`、`GetEnvironmentVariable`）都要在 `tools/environment_known.txt` 里有一行，那里也不能有没有对应调用的行。表里有两类：宿主的事实（`VMIA_HOME`、`HOME`、`TMPDIR`、`LOCALAPPDATA`、代理和证书的变量），可以加，要写理由；macOS 的启动器、显示和 worker 在第 4 步之前读的设置，只删不加。第 4 步做完时表里只剩第一类。
+
+**macOS 的 worker 怎样拿到开关。** 在第 4 步之前，macOS 的启动器（`host/darwin/process.c` 的 `worker_debug_arguments`）把 `ELFRUN_SHADOW_BANKS`、`_FAULTS`、`_CHECKED=0`、`ELFRUN_GDB`、`ELFRUN_WINDOW` 及其 `_SIZE`、`_ARENA`、`_SHIFT`、`_FORK` 换成 worker 命令行前面的 `--debug=SETTING`；两个 macOS worker 用 `core/util/debug_options.h` 的 `debug_options_take` 收下，各自只列自己的表（x86-64：引擎和调试器的；AArch64：客机窗口和调试器的），不认识的开关拒绝启动。第 4 步之后这些参数来自 `RunSpec` 的 `--debug`，启动器的翻译删除，worker 这一侧不变。
 
 `RunSpec` 怎样到达 worker：Linux 上 launcher、broker 和第一个 worker 是同一个进程 fork 出来的，直接在内存里；Windows 已经有只读 section（`host/win32/worker_options.h`），把 `WindowsWorkerOptions` 里与宿主无关的部分换成 `RunSpec`；macOS 经启动 worker 的那条通道。fork 和 `execve` 出来的进程从实例继承，不重新解析。
 
@@ -249,8 +251,8 @@ $VMIA_HOME/
 
 - 快照仍由第一个进程自己拍，所以仍只对单进程实例成立。多进程快照是 broker 经成员通道让各 worker 冻结并交出状态（[13-broker.md](13-broker.md) 第 11 节），端点已经在 broker，客户端和协议不用再变。
 - `vmia rm`、`-d`。`vmia exec` 在 Linux 上已实现（5.1）：第一个进程收下请求，由 zygote fork，标准流经控制通道用 `SCM_RIGHTS` 传进去；Windows 后来也实现了（第 3 步）；`-t` 还没有。
-- `core/trace.c` 还有一处 `getenv("ELFRUN_TRACE")` 的惰性回退，macOS worker 在用，第 4 步删除；`check_layout.sh` 的"`runtime/` 里不得出现 `getenv`"规则等三个宿主都迁完再加。
-- macOS 的 worker 经 `worker/unmigrated_debug.h` 把 `ELFRUN_SHADOW_BANKS`、`_FAULTS`、`_CHECKED` 三个环境变量转成调试开关，因为引擎已经只认开关；第 4 步删掉这座桥。这部分**只编译过**。
+- `core/` 不再读环境：`core/trace.c` 的 `ELFRUN_TRACE` 回退已删除，`linux_trace_parse` 只解析给它的文本。读环境的地方都列在 `tools/environment_known.txt`，`check_layout.sh` 检查（第 3 节）；macOS 的那些行在第 4 步删掉。
+- macOS 的 worker 不再从环境读调试开关：启动器把 `ELFRUN_SHADOW_*`、`ELFRUN_GDB`、`ELFRUN_WINDOW*` 换成 worker 命令行上的 `--debug=`（第 3 节）。原来做这件事的 `worker/unmigrated_debug.h` 在 Windows 那一步之后已经没有调用者，macOS x86-64 worker 上这三个开关因此一直不起作用，`tests/elf-runtime/rosetta_smoke.sh` 依赖的 `ELFRUN_SHADOW_BANKS` 也在其中；这个头文件已删除。这部分**只编译过**（检查 B、G）。
 - 其余设计文档里凡是写 Linux、Windows worker 的 `ELFRUN_*` 变量和旧选项的地方，按第 3 节的表读；各篇在下次改到它们时更新。
 
 **第 5 步的第一项（`shell` 的默认环境和持久层）在 Linux 上已完成**（设计见第 2.1 节）：

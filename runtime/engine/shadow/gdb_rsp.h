@@ -79,8 +79,17 @@ void gdb_rsp_after_enter_locked(void);
 // Updates *pc on resume.
 void gdb_rsp_stop_context(void *ctx, uint64_t *pc, int signal_num, int is_swbreak, int32_t tid);
 
-// Notifies the connected debugger that the guest exited with `status`.
+// The guest process ends with Linux's wait status `status` ((code << 8) for an exit, the signal
+// for a death by one): the debugger is told (W or X) and the connection closed. Each worker calls
+// it where its process ends.
 void gdb_rsp_on_exit(int status);
+
+// In the child of a fork, before it runs guest code: the session is the parent's, as a debugger
+// that does not follow forks sees it. Lets go of the copies of the parent's socket, and from then
+// on gdb_rsp_port() is 0 in this process, its execve's engines too. The engine's host-fork hook
+// calls it (x86_shadow_thread_alone), and a worker that starts a fork child in a host process of
+// its own (Windows).
+void gdb_rsp_fork_child(void);
 
 // Async-signal-safe: records a fatal guest signal so the safe-point trampoline stops in RSP.
 void gdb_rsp_arm_fault(int linux_sig);

@@ -84,6 +84,12 @@ void gdb_rsp_host_close_client(void) {
     }
 }
 
+void gdb_rsp_host_forget(void) {
+    if (g_client_fd >= 0) close(g_client_fd);
+    if (g_listen_fd >= 0) close(g_listen_fd);
+    g_client_fd = g_listen_fd = -1;
+}
+
 _Noreturn void gdb_rsp_host_kill(void) {
     gdb_rsp_host_close_client();
     _exit(0);

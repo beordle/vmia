@@ -13,6 +13,8 @@
 #include "../host/darwin/program_x86_64.h"
 #include "../host/darwin/shadow_x86_64.h"
 #include "../abi/guest_abi.h"
+#include "../engine/shadow/gdb_rsp.h"
+#include "core/util/debug_options.h"
 #include "host/posix/errno_map.h"
 #include "core/task/cred.h"
 #include "core/task/signal.h"
@@ -104,6 +106,7 @@ static void unlock_memory(void *context) {
 
 // Ends the process as killed by Linux signal `signal`.
 static _Noreturn void terminate_by_signal(int signal) {
+    gdb_rsp_on_exit(signal); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
     darwin_guest_process()->host->proc->default_action(signal);
     _exit(128 + signal);
 }
@@ -259,6 +262,7 @@ static void end_thread(X86Thread *thread, int status) {
         darwin_futex_wake_word(&worker.memory, address, 1);
     darwin_guest_thread_detach(&thread->thread);
     if (!--worker.threads) {
+        gdb_rsp_on_exit((status & 0xff) << 8);
         darwin_guest_on_exit(status);
         _exit(status);
     }
@@ -327,6 +331,7 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
     }
     if (result.exited) {
         if (result.exited == GUEST_EXIT_PROCESS) {
+            gdb_rsp_on_exit((int)(result.value & 0xff) << 8);
             darwin_guest_on_exit((int)result.value);
             _exit((int)result.value);
         }
@@ -350,7 +355,16 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
 
 // ---- The process's first program ----------------------------------------------------------------
 
+// The switches this worker takes (core/util/debug_options.h): the engine's and the debugger's. Its
+// launcher (host/darwin/process.c) puts them in front of its command line.
+static const DebugOptionInfo *const debug_tables[] = {x86_shadow_debug_options, gdb_rsp_debug_options, NULL};
+
 int main(int argc, char **argv) {
+    const char *refused = debug_options_take(&argc, &argv, debug_tables);
+    if (refused) {
+        fprintf(stderr, "elfrun: --debug %s: not a switch of this worker\n", refused);
+        return 125;
+    }
     if (argc < 2) return report("worker requires a guest program");
     if (argc == 2 && !strcmp(argv[1], "--restore")) return report("the x86-64 worker does not restore snapshots");
     // Every process is one of an instance (host/darwin/instance.c), whose supervisor started it.
@@ -402,7 +416,7 @@ int main(int argc, char **argv) {
     if (!failure) darwin_guest_show_program(&program);
     kernel_program_release(&program);
     if (failure) return report(failure);
-    linux_trace_set_mask(linux_trace_parse_env(getenv("ELFRUN_TRACE")));
+    linux_trace_set_mask(linux_trace_parse(getenv("ELFRUN_TRACE")));
     if ((failure = darwin_x86_shadow_init(&worker.memory, &worker.policy, &shadow_host, &worker.shadow)))
         return report(failure);
     darwin_guest_set_signal_engine(&signal_engine);

@@ -35,6 +35,49 @@ int worker_checkpoint_answer(int channel, const WorkerCheckpointPublisher *publi
     return count == 1 ? 0 : count < 0 ? errno : EIO;
 }
 
+// The worker's debugging switches (core/util/debug_options.h), as this launcher's environment names
+// them until macOS's command line is the shared one (refactor/31-cli.md, section 3, step 4): then
+// they are the RunSpec's --debug settings, and this function goes. Each is one argument
+// "--debug=SETTING" in `out`, which holds WORKER_DEBUG_LIMIT of them in `text`; `*count` is how
+// many. Returns 0, or E2BIG for a value too long for `text`.
+// The worker refuses a switch it has not (the window on x86-64, the engine's on AArch64).
+//   ELFRUN_SHADOW_BANKS=COUNT[:BYTES] shadow-banks, ELFRUN_SHADOW_FAULTS shadow-faults,
+//   ELFRUN_SHADOW_CHECKED=0 shadow-unchecked, ELFRUN_GDB=PORT gdb;
+//   ELFRUN_WINDOW: "linear" (with ELFRUN_WINDOW_SIZE GiB), "chunked" or "1" (with ELFRUN_WINDOW_ARENA
+//   GiB and chunks of 2^ELFRUN_WINDOW_SHIFT bytes), or a setting as --debug window takes it; unset,
+//   "" or "0": none. ELFRUN_WINDOW_FORK=host|inprocess window-fork.
+enum { WORKER_DEBUG_LIMIT = 6, WORKER_DEBUG_BYTES = 128 };
+static int worker_debug_arguments(char *out[WORKER_DEBUG_LIMIT], char text[WORKER_DEBUG_LIMIT][WORKER_DEBUG_BYTES],
+                                  size_t *count) {
+    int error = 0;
+    *count = 0;
+#define ADD(...) \
+    do { \
+        if (snprintf(text[*count], WORKER_DEBUG_BYTES, "--debug=" __VA_ARGS__) >= WORKER_DEBUG_BYTES) error = E2BIG; \
+        out[*count] = text[*count]; \
+        ++*count; \
+    } while (0)
+    const char *banks = getenv("ELFRUN_SHADOW_BANKS"), *checked = getenv("ELFRUN_SHADOW_CHECKED");
+    const char *gdb = getenv("ELFRUN_GDB");
+    if (banks && *banks) ADD("shadow-banks=%s", banks);
+    if (getenv("ELFRUN_SHADOW_FAULTS")) ADD("shadow-faults");
+    if (checked && !strcmp(checked, "0")) ADD("shadow-unchecked");
+    if (gdb && *gdb) ADD("gdb=%s", gdb);
+    const char *window = getenv("ELFRUN_WINDOW"), *fork = getenv("ELFRUN_WINDOW_FORK");
+    const char *size = getenv("ELFRUN_WINDOW_SIZE"), *arena = getenv("ELFRUN_WINDOW_ARENA");
+    const char *shift = getenv("ELFRUN_WINDOW_SHIFT");
+    if (window && *window && strcmp(window, "0")) {
+        if (!strcmp(window, "linear") && size) ADD("window=linear:%s", size);
+        else if (!strcmp(window, "1") || (!strcmp(window, "chunked") && (arena || shift)))
+            ADD("window=chunked%s%s%s%s", arena || shift ? ":" : "", arena ? arena : shift ? "64" : "",
+                shift ? ":" : "", shift ? shift : "");
+        else ADD("window=%s", window);
+    }
+    if (fork && *fork) ADD("window-fork=%s", fork);
+#undef ADD
+    return error;
+}
+
 int worker_spawn(pid_t *pid, const char *worker, char *const argv[], int broker, int lifetime,
                  int checkpoint, int checkpoint_control, const int streams[3], unsigned options) {
     posix_spawnattr_t attributes;
@@ -84,14 +127,10 @@ int worker_spawn(pid_t *pid, const char *worker, char *const argv[], int broker,
     }
     if (options & WORKER_SYSCALL_STATS) environment[envc++] = "ELFRUN_SYSCALL_STATS=1";
     if (options & WORKER_NO_WRITE_WATCH) environment[envc++] = "ELFRUN_CODE_WRITE_WATCH=0";
-    // The instance's network, the engines' settings (engine/shadow/x86_64.h, arch/x86_64/), and the
-    // guest window the AArch64 worker keeps the guest's memory in (worker/darwin_aarch64.c).
+    // The instance's network and the engines' settings (engine/shadow/x86_64.h, arch/x86_64/); the
+    // debugging switches are on the command line (worker_debug_arguments).
     const char *const settings[] = {"ELFRUN_EGRESS", "ELFRUN_DNS", "VMIA_PROXY", "ELFRUN_SECCOMP_TRACE",
-                                    "ELFRUN_GDB",
-                                    "ELFRUN_INSN_POLICY", "ELFRUN_CPU", "ELFRUN_SHADOW_BANKS", "ELFRUN_SHADOW_TRACE",
-                                    "ELFRUN_SHADOW_CHECKED", "ELFRUN_SHADOW_FAULTS", "ELFRUN_WINDOW",
-                                    "ELFRUN_WINDOW_SIZE", "ELFRUN_WINDOW_ARENA", "ELFRUN_WINDOW_SHIFT",
-                                    "ELFRUN_WINDOW_FORK"};
+                                    "ELFRUN_INSN_POLICY", "ELFRUN_CPU", "ELFRUN_SHADOW_TRACE"};
     char *host_settings[sizeof(settings) / sizeof(settings[0])] = {0};
     for (size_t i = 0; !error && i < sizeof(settings) / sizeof(settings[0]); ++i) {
         const char *value = getenv(settings[i]);
@@ -103,7 +142,20 @@ int worker_spawn(pid_t *pid, const char *worker, char *const argv[], int broker,
         environment[envc++] = host_settings[i];
     }
     environment[envc] = NULL;
-    if (!error) error = posix_spawn(pid, worker, &actions, &attributes, argv, environment);
+    // The command line: the worker's name, its switches, then the rest.
+    char *debug[WORKER_DEBUG_LIMIT], debug_text[WORKER_DEBUG_LIMIT][WORKER_DEBUG_BYTES];
+    size_t debugc = 0, argc = 0;
+    if (!error) error = worker_debug_arguments(debug, debug_text, &debugc);
+    while (argv[argc]) ++argc;
+    char **arguments = error ? NULL : calloc(argc + debugc + 1, sizeof(*arguments));
+    if (!error && !arguments) error = ENOMEM;
+    if (!error) {
+        arguments[0] = argv[0];
+        memcpy(arguments + 1, debug, debugc * sizeof(*debug));
+        if (argc > 1) memcpy(arguments + 1 + debugc, argv + 1, (argc - 1) * sizeof(*argv));
+        error = posix_spawn(pid, worker, &actions, &attributes, arguments, environment);
+    }
+    free(arguments);
     for (size_t i = 0; i < sizeof(host_settings) / sizeof(host_settings[0]); ++i) {
         char *value = host_settings[i];
         for (volatile char *byte = value; byte && *byte; ++byte) *byte = 0;

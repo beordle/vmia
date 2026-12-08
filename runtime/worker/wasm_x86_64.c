@@ -1289,7 +1289,7 @@ int instance_start(const RunSpec *spec) {
     if (worker.started) return fail("one instance per module");
     worker.started = 1;
     worker.spec = spec;
-    linux_trace_set_mask(linux_trace_parse_env(run_spec_trace(spec)));
+    linux_trace_set_mask(linux_trace_parse(run_spec_trace(spec)));
     if (kernel_identity_setup(spec->user, spec->allow_setuid ? "1" : NULL)) return fail("--user is not UID or UID:GID");
     // The guest's CPU: x86-64-v2, what the interpreter has (refactor/37-ir.md).
     GuestCpuBaseline baseline = GUEST_CPU_X86_64_V2;

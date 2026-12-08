@@ -13,7 +13,9 @@
 #include "../host/darwin/rootfs.h"
 #include "../host/darwin/window_memory.h"
 #include "../abi/guest_abi.h"
+#include "../engine/shadow/gdb_rsp.h"
 #include "core/instance/window_setting.h"
+#include "core/util/debug_options.h"
 #include "core/task/cred.h"
 #include "core/task/inprocess.h"
 #include "core/task/sys_cred.h"
@@ -45,30 +47,9 @@ static int report(const char *what) {
     return 125;
 }
 
-// The guest window (core/instance/window_setting.h), as the launcher's environment names it: the
-// one step of the window switch this worker has left (refactor/31-cli.md). The macOS command line
-// is not the shared one yet, and its launcher (host/darwin/process.c) passes ELFRUN_WINDOW and its
-// ELFRUN_WINDOW_* settings through to this worker; this makes of them the text of --debug window
-// and window-fork, which every other worker reads from its switches, and parses it as they do.
-// ELFRUN_WINDOW: "linear" (with ELFRUN_WINDOW_SIZE GiB), "chunked" or "1" (with
-// ELFRUN_WINDOW_ARENA GiB and chunks of 2^ELFRUN_WINDOW_SHIFT bytes), or a setting as --debug window
-// takes it; unset, "" or "0": none. ELFRUN_WINDOW_FORK: host or inprocess. Once this worker takes a
-// RunSpec, the switches replace this function. NULL, or what is wrong.
-static const char *window_from_environment(WindowSetting *setting) {
-    const char *window = getenv("ELFRUN_WINDOW"), *fork = getenv("ELFRUN_WINDOW_FORK");
-    const char *size = getenv("ELFRUN_WINDOW_SIZE"), *arena = getenv("ELFRUN_WINDOW_ARENA");
-    const char *shift = getenv("ELFRUN_WINDOW_SHIFT");
-    char text[96];
-    if (!window || !*window || !strcmp(window, "0")) window = NULL;
-    else if (!strcmp(window, "linear") && size)
-        window = snprintf(text, sizeof(text), "linear:%s", size) < (int)sizeof(text) ? text : "";
-    else if (!strcmp(window, "1") || (!strcmp(window, "chunked") && (arena || shift)))
-        window = snprintf(text, sizeof(text), "chunked%s%s%s%s", arena || shift ? ":" : "",
-                          arena ? arena : shift ? "64" : "", shift ? ":" : "", shift ? shift : "") < (int)sizeof(text)
-                     ? text
-                     : "";
-    return window_setting_parse(window, fork, setting);
-}
+// The switches this worker takes (core/util/debug_options.h): the guest window's and the
+// debugger's. Its launcher (host/darwin/process.c) puts them in front of its command line.
+static const DebugOptionInfo *const debug_tables[] = {window_debug_options, gdb_rsp_debug_options, NULL};
 
 // Where the process's memory is (host/darwin/window_memory.h). A guest window, an experiment
 // (refactor/22-single-process.md, sections 13 and 14), off by default: the process's memory in one
@@ -104,6 +85,11 @@ static int inprocess_wanted(const DarwinGuestSpace *space, const WindowSetting *
 }
 
 int main(int argc, char **argv) {
+    const char *refused = debug_options_take(&argc, &argv, debug_tables);
+    if (refused) {
+        fprintf(stderr, "elfrun: --debug %s: not a switch of this worker\n", refused);
+        return 125;
+    }
     if (argc < 2) return report("worker requires a guest program");
     pthread_mutexattr_t lock_attributes;
     if (pthread_mutexattr_init(&lock_attributes)) return report("cannot initialize guest process lock attributes");
@@ -121,14 +107,17 @@ int main(int argc, char **argv) {
     int restoring = checkpoint >= 0 && argc == 2 && !strcmp(argv[1], "--restore");
     if (checkpoint >= 0) darwin_guest_set_checkpointable();
     WindowSetting window;
-    const char *memory_error = window_from_environment(&window);
+    const char *memory_error = window_setting_from_debug(&window);
     if (!memory_error) memory_error = start_memory(&execution.space, &window, checkpoint);
     if (memory_error) return report(memory_error);
     // The instance's identity (refactor/15-credentials.md), which its process table keeps.
     if (kernel_identity_setup(getenv("ELFRUN_USER"), getenv("ELFRUN_ALLOW_SETUID")))
         return report("ELFRUN_USER is not UID or UID:GID");
+    // macOS's launcher passes --trace as ELFRUN_TRACE until it takes a RunSpec (refactor/31-cli.md,
+    // section 3): "1" this worker's own trace, a list of categories core's (core/trace.c).
     const char *trace_env = getenv("ELFRUN_TRACE");
     execution.trace = trace_env != NULL && !strcmp(trace_env, "1");
+    linux_trace_set_mask(linux_trace_parse(trace_env));
     execution.diagnostic_fd = STDERR_FILENO;
     if (execution.trace || getenv("ELFRUN_SYSCALL_STATS")) {
         // Guest dup2 and close may replace standard error after a fork.
