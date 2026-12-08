@@ -16,6 +16,7 @@
 #include "core/fs/hostfs.h"
 #include "core/snapshot/snapshot.h"
 #include "core/event/waiter.h"
+#include "host/posix/serial.h"
 
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -48,6 +49,14 @@ int host_file_fd(const GuestFdResource *resource);
 // for a file that is no such one now), and the description's last reference removes the name.
 void host_file_note_unnamed(GuestFdResource *resource, const char *origin);
 int host_file_unnamed_describe(const GuestFdResource *resource, char *out, size_t cap);
+
+// Serial ports (host/posix/serial.h). host_serial_file makes `fd`, which host_serial_open gave, guest
+// port `port`'s open file: it is the guest's device of that name (stat, its terminal number), its
+// requests the host's. Takes `fd` in every case. host_file_set_serials names the ports of the
+// instance, by which a serial port that comes from another process (host_file_handoff) is one
+// again; set before any is handed over, and never changed.
+int host_serial_file(int fd, unsigned port, const KernelBlockHooks *block, GuestFdResource *out);
+void host_file_set_serials(const HostSerialConfig *config);
 
 // What an exec record's descriptors (core/task/exec_record.h) need of host files: the descriptor, which
 // travels in SCM_RIGHTS (as many as one message takes beside a reply socket: host/posix/ipc.h),

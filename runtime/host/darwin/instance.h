@@ -20,7 +20,7 @@ extern const DebugOptionInfo darwin_launch_debug_options[];
 // What the supervisor holds besides the guest's directories.
 typedef struct {
     const char *egress; // the instance's egress setting (core/net/egress.h), for its dials; NULL: direct
-    const DarwinSerialConfig *serial; // the host's serial ports it may give the guest; NULL: none
+    const HostSerialConfig *serial; // the host's serial ports it may give the guest; NULL: none
 } InstanceSettings;
 
 // The supervisor: serves the instance at the control socket `control` until it is stopped.
@@ -43,9 +43,10 @@ typedef struct {
 // Starts a member of the instance at `control` with the start record `record` of `size` bytes
 // (worker_start.h) and the standard streams `streams` (open descriptors), and waits for it to end:
 // 0 with its wait status, as Linux's wait reports it, in *status; or 125 with why on stderr.
-// `checkpoint` is NULL for a plain member.
+// `checkpoint` is NULL for a plain member. `ready`, unless -1, is a descriptor the member gets as
+// WORKER_READY_FD (process.h), which its record must name (worker_start.h, `ready`).
 int instance_member(const char *control, const char *record, size_t size, const int streams[3],
-                    const InstanceCheckpoint *checkpoint, int32_t *status);
+                    const InstanceCheckpoint *checkpoint, int ready, int32_t *status);
 
 // Stops the instance: its members are killed. 0, or 125 with why on stderr.
 int instance_stop(const char *control);

@@ -84,6 +84,9 @@ typedef struct {
     bool interactive; // the guest reads the caller's standard input
     bool tty;         // the guest gets a terminal
     bool detach;      // the command returns once the instance runs
+    // -d: the file the guest's standard output and error go to (its standard input is empty). The
+    // command line fills it in ($VMIA_HOME/logs/NAME.log), and the name, when -d has none.
+    const char *log;
     bool remove;      // the instance's writable layer goes when it ends
 
     const char *gui; // NULL without a display; "" or the display's settings with one

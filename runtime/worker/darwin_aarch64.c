@@ -56,7 +56,7 @@ const DebugOptionInfo *const instance_debug_options[] = {
 };
 static const char *const sandboxes[] = {"app-sandbox", NULL};
 const RunHost instance_host = {.platform = "linux/arm64", .sandboxes = sandboxes, .serial = true,
-                               .exec = true};
+                               .detach = true, .exec = true};
 
 // Where the process's memory is (host/darwin/window_memory.h). A guest window, an experiment
 // (refactor/22-single-process.md, sections 13 and 14), off by default: the process's memory in one
@@ -90,6 +90,8 @@ static const char *start_memory(DarwinGuestSpace *space, const WindowSetting *wi
 static int inprocess_wanted(const DarwinGuestSpace *space, const WindowSetting *window, int checkpoint) {
     return darwin_space_window(space) && checkpoint < 0 && !window->fork_host;
 }
+
+static void say_ready(const void *start) { worker_start_ready(start); }
 
 int darwin_worker_main(const WorkerStart *start) {
     pthread_mutexattr_t lock_attributes;
@@ -144,7 +146,12 @@ int darwin_worker_main(const WorkerStart *start) {
         aarch64_guest_start_inprocess(&execution.inprocess);
     if (restoring) {
         pthread_mutex_unlock(&process_lock);
-        return fixed_native_restore(&execution.space, &process_lock, execution.diagnostic_fd, execution.trace, checkpoint);
+        return fixed_native_restore(&execution.space, &process_lock, execution.diagnostic_fd, execution.trace, checkpoint,
+                                    say_ready, start);
+    }
+    if (start->cwd && darwin_guest_chdir(start->cwd)) {
+        pthread_mutex_unlock(&process_lock);
+        return report("-w is not a directory of the guest");
     }
     GuestAddress sp, entry;
     char message[256];
@@ -153,5 +160,6 @@ int darwin_worker_main(const WorkerStart *start) {
                                                     message, sizeof(message));
     pthread_mutex_unlock(&process_lock);
     if (error) return report(error);
+    worker_start_ready(start);
     return fixed_native_run(&execution.space, sp, entry, &process_lock, execution.diagnostic_fd, execution.trace, checkpoint);
 }

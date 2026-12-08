@@ -106,8 +106,6 @@ static int check_spec(const RunSpec *spec, WindowSetting *window, char *message,
     if (spec->restore) return refuse(message, capacity, "the iOS worker restores no snapshot yet");
     if (!spec->argv.count) return refuse(message, capacity, "no program to run");
     if (!spec->state_dir || !*spec->state_dir) return refuse(message, capacity, "no state directory");
-    if (spec->upper) return refuse(message, capacity, "the iOS worker has no --upper");
-    if (spec->cwd) return refuse(message, capacity, "the Darwin workers take no -w yet");
     if (spec->platform && strcmp(spec->platform, "linux/arm64"))
         return refuse(message, capacity, "the iOS worker runs linux/arm64 programs");
     if (spec->cpu || spec->insn_policy)
@@ -283,6 +281,7 @@ static const char *start_root(VmiaIosInstance *self, GuestAddress *sp, GuestAddr
     const char *result = NULL;
     if (run_spec_environment(spec, self->terminal >= 0 ? terminal_environment : no_environment, &environment))
         result = "out of memory";
+    if (!result && spec->cwd && darwin_guest_chdir(spec->cwd)) result = "-w is not a directory of the guest";
     if (!result)
         result = aarch64_guest_first_program(&self->space, spec->argv.count, (char *const *)spec->argv.items,
                                              environment.count, (char *const *)environment.items, sp, entry,

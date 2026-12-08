@@ -76,7 +76,7 @@ typedef struct InstanceJobs {
     unsigned exit_watch_count;
     uint32_t death_epoch;
     int32_t restoring;
-    const DarwinSerialConfig *serial;
+    const HostSerialConfig *serial;
     InstanceDials *dials; // the connections it makes through the proxy; NULL: it does not dial
 } InstanceJobs;
 

@@ -16,6 +16,8 @@
 #include "../../core/net/dns.h"
 #include "../../core/net/egress.h"
 
+#include <bcrypt.h>
+#include <limits.h>
 #include <objbase.h>
 #include <sddl.h>
 #include <userenv.h>
@@ -199,10 +201,11 @@ static int spawn_worker(PSID sid, wchar_t *folder, wchar_t *program, const Launc
     const DWORD stream_names[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
     // The worker inherits these handles and no others: its options, the files and the instance they
     // name, and the standard streams.
-    HANDLE allowed[1 + 5 + WINDOWS_WORKER_MOUNTS + 3];
+    HANDLE allowed[1 + 6 + WINDOWS_WORKER_MOUNTS + 3];
     size_t count = 0;
     if (launch) {
-        const HANDLE named[] = {worker.rootfs, worker.instance, worker.snapshot, worker.control, worker.rootfs_upper};
+        const HANDLE named[] = {worker.rootfs, worker.instance, worker.snapshot, worker.control, worker.rootfs_upper,
+                                worker.ready};
         allowed[count++] = options;
         for (size_t index = 0; index < sizeof(named) / sizeof(named[0]); ++index)
             if (named[index] != INVALID_HANDLE_VALUE) allowed[count++] = named[index];
@@ -365,7 +368,7 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
     int status = 0;
     for (unsigned i = 0; i < session.members && !status; ++i) {
         worker.snapshot_index = i;
-        if (i) worker.control = INVALID_HANDLE_VALUE;
+        if (i) worker.control = worker.ready = INVALID_HANDLE_VALUE;
         status = spawn_worker(sid, folder, program, launch, &worker, probe, &children[i]);
         if (!status) status = wait_restorer(children[i], &checkpoint->member[i]);
         if (worker.trace) fprintf(stderr, "vmia: session member %u preparation status %d\n", i, status);
@@ -482,6 +485,7 @@ static void close_request(Request *request) {
     for (size_t index = 0; index < worker->mount_count; ++index) close_handle(worker->mounts[index].root);
     close_handle(worker->snapshot);
     close_handle(worker->control);
+    close_handle(worker->ready);
     windows_control_release(&request->name);
     close_handle(request->launch.give);
     free(request->environment.items);
@@ -615,7 +619,7 @@ static int read_spec(const RunSpec *spec, Request *request) {
     WindowsWorkerOptions *worker = &launch->worker;
     *worker = (WindowsWorkerOptions){
         .rootfs = INVALID_HANDLE_VALUE, .rootfs_upper = INVALID_HANDLE_VALUE, .instance = INVALID_HANDLE_VALUE,
-        .snapshot = INVALID_HANDLE_VALUE, .control = INVALID_HANDLE_VALUE,
+        .snapshot = INVALID_HANDLE_VALUE, .control = INVALID_HANDLE_VALUE, .ready = INVALID_HANDLE_VALUE,
     };
     request->name = (WindowsControlName){.pipe = INVALID_HANDLE_VALUE, .record = INVALID_HANDLE_VALUE};
     launch->give = INVALID_HANDLE_VALUE;
@@ -680,9 +684,119 @@ static int run_unsandboxed(const Launch *launch) {
     return launch_worker(NULL, NULL, program, launch, NULL);
 }
 
+// ---- vmia run -d (core/instance/launch.h) --------------------------------------------------------
+//
+// Windows has no fork: the process the instance stays with is a copy of this executable, started
+// as `vmia.exe --detached READY NAME WORD...` with the words of this command line, out of the
+// caller's console and process group, its standard input NUL and its output the log. READY is the
+// inherited write end of a pipe that the first worker says it runs on (WindowsWorkerOptions.ready);
+// NAME is the instance's, which the copy would otherwise choose anew (instance_detached_name).
+
+// In the copy: what its role's words said. INVALID_HANDLE_VALUE and NULL elsewhere.
+static struct {
+    HANDLE ready;
+    char *name;
+} detached = {INVALID_HANDLE_VALUE, NULL};
+// This command line's words, for the copy's.
+static int command_count;
+static wchar_t **command_words;
+
+const char *instance_detached_name(void) { return detached.name; }
+
+int instance_random(void *buffer, size_t size) {
+    return size > ULONG_MAX || BCryptGenRandom(NULL, buffer, (ULONG)size, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0 ? -1 : 0;
+}
+
+// What the copy wrote to the log, to this process's standard error.
+static void show_log(HANDLE log) {
+    char buffer[4096];
+    DWORD count;
+    if (SetFilePointer(log, 0, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER) return;
+    while (ReadFile(log, buffer, sizeof(buffer), &count, NULL) && count) fwrite(buffer, 1, count, stderr);
+    fflush(stderr);
+}
+
+static int start_detached(const RunSpec *spec) {
+    SECURITY_ATTRIBUTES inherit = {.nLength = sizeof(inherit), .bInheritHandle = TRUE};
+    HANDLE wait_end = NULL, ready_end = NULL;
+    if (!CreatePipe(&wait_end, &ready_end, &inherit, 0) || !SetHandleInformation(wait_end, HANDLE_FLAG_INHERIT, 0))
+        return report("-d: make the pipe the instance says it runs on", GetLastError());
+    wchar_t *path = windows_wide_from_utf8(spec->log), *name = windows_wide_from_utf8(spec->name);
+    HANDLE log = path ? CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit,
+                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL)
+                      : INVALID_HANDLE_VALUE;
+    DWORD error = path && name ? ERROR_SUCCESS : ERROR_NO_UNICODE_TRANSLATION;
+    if (!error && log == INVALID_HANDLE_VALUE) error = GetLastError();
+    HANDLE empty = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, NULL);
+    if (!error && empty == INVALID_HANDLE_VALUE) error = GetLastError();
+    CommandLine *command = calloc(1, sizeof(*command));
+    wchar_t program[ARGUMENT_LIMIT];
+    DWORD length = GetModuleFileNameW(NULL, program, ARGUMENT_LIMIT);
+    if (!error && (!length || length == ARGUMENT_LIMIT)) error = GetLastError();
+    int ok = !error && command && quote(command, program) && quote(command, L"--detached") &&
+             quote_handle(command, ready_end) && quote(command, name);
+    for (int index = 1; ok && index < command_count; ++index) ok = quote(command, command_words[index]);
+    if (!error && !ok) error = command ? ERROR_BUFFER_OVERFLOW : ERROR_NOT_ENOUGH_MEMORY;
+    // It inherits these handles and no others.
+    HANDLE allowed[] = {ready_end, log, empty};
+    STARTUPINFOEXW startup = {.StartupInfo = {.cb = sizeof(startup), .dwFlags = STARTF_USESTDHANDLES,
+                                              .hStdInput = empty, .hStdOutput = log, .hStdError = log}};
+    SIZE_T bytes = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &bytes);
+    startup.lpAttributeList = !error ? malloc(bytes) : NULL;
+    int initialized = startup.lpAttributeList && InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &bytes);
+    if (!error && (!initialized || !UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                                          allowed, sizeof(allowed), NULL, NULL)))
+        error = GetLastError();
+    PROCESS_INFORMATION child = {0};
+    DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    if (!error) {
+        // Out of the caller's job too, where it lets go (a terminal's job may end every process of it).
+        if (!CreateProcessW(program, command->value, NULL, NULL, TRUE, flags | CREATE_BREAKAWAY_FROM_JOB, NULL, NULL,
+                            &startup.StartupInfo, &child) &&
+            !CreateProcessW(program, command->value, NULL, NULL, TRUE, flags, NULL, NULL, &startup.StartupInfo, &child))
+            error = GetLastError();
+    }
+    if (initialized) DeleteProcThreadAttributeList(startup.lpAttributeList);
+    free(startup.lpAttributeList);
+    free(command);
+    free(path);
+    free(name);
+    CloseHandle(ready_end);
+    if (empty != INVALID_HANDLE_VALUE) CloseHandle(empty);
+    int status = 0;
+    if (error) {
+        status = report("-d: start the instance's process", error);
+    } else {
+        CloseHandle(child.hThread);
+        char byte;
+        DWORD count = 0;
+        if (ReadFile(wait_end, &byte, 1, &count, NULL) && count == 1) {
+            printf("%s\n", spec->name);
+        } else {
+            // It ended, or every process that held the pipe did, before it ran.
+            DWORD code = INSTANCE_FAILED;
+            WaitForSingleObject(child.hProcess, INFINITE);
+            GetExitCodeProcess(child.hProcess, &code);
+            show_log(log);
+            status = code ? (int)code : INSTANCE_FAILED;
+        }
+        CloseHandle(child.hProcess);
+    }
+    CloseHandle(wait_end);
+    if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
+    return status;
+}
+
 int instance_run(const RunSpec *spec) {
+    if (spec->detach && detached.ready == INVALID_HANDLE_VALUE) return start_detached(spec);
     Request request = {0};
     int result = read_spec(spec, &request);
+    // The copy -d started: its first worker says when it runs.
+    if (!result && detached.ready != INVALID_HANDLE_VALUE &&
+        !DuplicateHandle(GetCurrentProcess(), detached.ready, GetCurrentProcess(), &request.launch.worker.ready, 0, TRUE,
+                         DUPLICATE_SAME_ACCESS))
+        result = report("-d: hand the worker its pipe", GetLastError());
 #ifdef ELF_RUNTIME_ENGINE_TEST
     if (!result) result = run_unsandboxed(&request.launch);
 #else
@@ -793,6 +907,16 @@ int wmain(int argc, wchar_t **argv) {
         if (probe_file(argv[2])) return report("unsandboxed control cannot read marker", ERROR_ACCESS_DENIED);
         return run_sandbox(NULL, argv[2]);
     }
+    // The copy of `vmia run -d` (start_detached): its role's words, then the command's.
+    if (argc >= 4 && !wcscmp(argv[1], L"--detached")) {
+        if (!read_handle(argv[2], &detached.ready) || !(detached.name = windows_utf8_from_wide(argv[3])))
+            return report("invalid detached arguments", ERROR_INVALID_PARAMETER);
+        argv[3] = argv[0];
+        argv += 3;
+        argc -= 3;
+    }
+    command_count = argc;
+    command_words = argv;
     // The command (cli/main.c), whose words are UTF-8 on every host.
     char **words = calloc((size_t)argc + 1, sizeof(*words));
     for (int index = 0; words && index < argc; ++index)

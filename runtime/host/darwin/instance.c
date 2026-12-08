@@ -26,6 +26,9 @@
 
 enum { REQUEST_MAGIC = 0x31464c45, START = 1, STOP = 2, CAMERA_ATTACH = 3, CAMERA_DETACH = 4,
        START_CHECKPOINT = 5, START_RESTORE = 6, START_FDS = 7, MEMBER_LIMIT = 64 };
+// Request.options of a start: the last descriptor is where the member says it is ready
+// (WORKER_READY_FD).
+enum { OPTION_READY = 1u };
 
 typedef struct { uint32_t magic, operation, options; } Request;
 // The supervisor's answer: a host errno, else for a member its end as Linux's wait reports it.
@@ -126,7 +129,7 @@ static int wait_for_reply(int peer, Reply *reply, const InstanceCheckpoint *chec
 // member's standard streams, and waits for the reply: 0 with the member's wait status in *status
 // (when `status` is not NULL), or 125 with why on stderr.
 static int transact(const char *control, unsigned op, int record, const int streams[3],
-                    const InstanceCheckpoint *checkpoint, int32_t *status) {
+                    const InstanceCheckpoint *checkpoint, int ready, int32_t *status) {
     int fd = control_socket(control, 0);
     if (fd < 0) return failure("connect to instance", errno);
     int peer[2];
@@ -135,12 +138,13 @@ static int transact(const char *control, unsigned op, int record, const int stre
         close(fd);
         return failure("create instance reply channel", error);
     }
-    Request request = {REQUEST_MAGIC, op, 0};
+    Request request = {REQUEST_MAGIC, op, ready >= 0 ? OPTION_READY : 0};
     int image = checkpoint ? checkpoint->image : -1;
     int gate = checkpoint ? checkpoint->worker_gate : -1;
-    const int files[] = {peer[1], record, streams ? streams[0] : -1, streams ? streams[1] : -1,
-                         streams ? streams[2] : -1, image, gate};
+    int files[START_FDS + 1] = {peer[1], record, streams ? streams[0] : -1, streams ? streams[1] : -1,
+                                streams ? streams[2] : -1, image, gate};
     size_t count = record < 0 ? 1 : !checkpoint ? 5 : gate < 0 ? 6 : START_FDS;
+    if (ready >= 0) files[count++] = ready;
     int error = ipc_send(fd, &request, sizeof(request), files, count, 0) ? errno : 0;
     close(fd);
     close(peer[1]);
@@ -158,20 +162,20 @@ static int transact(const char *control, unsigned op, int record, const int stre
 }
 
 int instance_member(const char *control, const char *record, size_t size, const int streams[3],
-                    const InstanceCheckpoint *checkpoint, int32_t *status) {
+                    const InstanceCheckpoint *checkpoint, int ready, int32_t *status) {
     // The record goes as a file, which the supervisor hands the worker (WORKER_START_FD).
     FILE *file = tmpfile();
     if (!file) return failure("prepare the worker's start record", errno);
     int error = fwrite(record, 1, size, file) != size || fflush(file) ? errno : 0;
     unsigned op = !checkpoint ? START : checkpoint->publisher ? START_CHECKPOINT : START_RESTORE;
     int result = error ? failure("prepare the worker's start record", error)
-                       : transact(control, op, fileno(file), streams, checkpoint, status);
+                       : transact(control, op, fileno(file), streams, checkpoint, ready, status);
     fclose(file);
     return result;
 }
 
 int instance_stop(const char *control) {
-    return transact(control, STOP, -1, NULL, NULL, NULL);
+    return transact(control, STOP, -1, NULL, NULL, -1, NULL);
 }
 
 int instance_private_start(PrivateInstance *instance, const char *worker, const RootfsConfig *rootfs,
@@ -207,7 +211,7 @@ int instance_private_start(PrivateInstance *instance, const char *worker, const 
 
 void instance_private_stop(PrivateInstance *instance) {
     if (instance->supervisor > 0) {
-        if (transact(instance->control, STOP, -1, NULL, NULL, NULL)) kill(instance->supervisor, SIGTERM);
+        if (transact(instance->control, STOP, -1, NULL, NULL, -1, NULL)) kill(instance->supervisor, SIGTERM);
         while (waitpid(instance->supervisor, NULL, 0) < 0 && errno == EINTR) {}
     }
     instance->supervisor = -1;
@@ -216,7 +220,7 @@ void instance_private_stop(PrivateInstance *instance) {
 }
 
 int instance_camera(const char *control, int present) {
-    return transact(control, present ? CAMERA_ATTACH : CAMERA_DETACH, -1, NULL, NULL, NULL);
+    return transact(control, present ? CAMERA_ATTACH : CAMERA_DETACH, -1, NULL, NULL, -1, NULL);
 }
 
 static int snapshot_pid(int fd, pid_t *pid) {
@@ -241,8 +245,8 @@ static int snapshot_pid(int fd, pid_t *pid) {
     return error;
 }
 
-static int start_member(Member *member, const char *worker, int broker, int fds[START_FDS], const Request *request,
-                        InstanceJobs *jobs) {
+static int start_member(Member *member, const char *worker, int broker, int fds[START_FDS], int ready,
+                        const Request *request, InstanceJobs *jobs) {
     // The start record is the worker's to read (worker_start.h): here only that it is a file of one.
     struct stat info;
     if (fstat(fds[1], &info)) return errno;
@@ -256,7 +260,7 @@ static int start_member(Member *member, const char *worker, int broker, int fds[
     int lifetime[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, lifetime)) return errno;
     pid_t pid;
-    error = worker_spawn(&pid, worker, broker, lifetime[1], fds[1], image, gate, fds + 2);
+    error = worker_spawn(&pid, worker, broker, lifetime[1], fds[1], image, gate, ready, fds + 2);
     close(lifetime[1]);
     if (!error) {
         error = instance_jobs_start(jobs, pid, guest);
@@ -272,9 +276,9 @@ static int start_member(Member *member, const char *worker, int broker, int fds[
 
 static void request_member(int control, const char *worker, int broker, Member *members, int *stop, InstanceJobs *jobs) {
     Request request;
-    int fds[START_FDS];
+    int fds[START_FDS + 1];
     size_t count;
-    ssize_t size = ipc_receive(control, &request, sizeof(request), fds, START_FDS, &count, MSG_DONTWAIT);
+    ssize_t size = ipc_receive(control, &request, sizeof(request), fds, START_FDS + 1, &count, MSG_DONTWAIT);
     if (size < 0 || !count) return;
     uid_t uid;
     gid_t gid;
@@ -296,10 +300,12 @@ static void request_member(int control, const char *worker, int broker, Member *
         }
         size_t expected = request.operation == START ? 5 : request.operation == START_RESTORE ? 6 :
                           request.operation == START_CHECKPOINT ? START_FDS : 0;
-        if (expected == count && !request.options) {
+        int ready = request.options == OPTION_READY && expected && count == expected + 1 ? fds[expected] : -1;
+        if (expected && count == expected + (ready >= 0) && !(request.options & ~OPTION_READY)) {
             size_t index = 0;
             while (index < MEMBER_LIMIT && members[index].leader) ++index;
-            error = index < MEMBER_LIMIT ? start_member(&members[index], worker, broker, fds, &request, jobs) : EAGAIN;
+            error = index < MEMBER_LIMIT ? start_member(&members[index], worker, broker, fds, ready, &request, jobs)
+                                         : EAGAIN;
         }
     }
     if (error) reply_and_close(fds[0], error, 0);
@@ -351,7 +357,7 @@ static void terminate_members(Member *members) {
 int instance_serve(const char *worker, const RootfsConfig *rootfs, const InstanceSettings *settings,
                    const char *path) {
     InstanceService service;
-    static const DarwinSerialConfig no_serial;
+    static const HostSerialConfig no_serial;
     int error = instance_service_init(&service, rootfs, NULL, NULL, 0, settings->serial ? settings->serial : &no_serial,
                                       settings->egress);
     if (error) return failure("start the instance's service", error);

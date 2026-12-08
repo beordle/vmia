@@ -42,6 +42,31 @@ static void print_listed(void *context, const InstanceListed *listed) {
     printf("%-24s %ld\n", listed->name, listed->pid);
 }
 
+// What -d needs of the command line: a name to find the instance by (one of its own, "vmia-" and
+// 12 hex digits, when --name gives none) and the file its output goes to, $VMIA_HOME/logs/NAME.log.
+static int detach_paths(RunSpec *spec, const char *state_dir) {
+    static char name[32], log[4096 + 64];
+    if (!spec->name) spec->name = instance_detached_name();
+    if (!spec->name) {
+        unsigned char bytes[6];
+        if (instance_random(bytes, sizeof(bytes))) {
+            fputs("vmia: -d: no random bytes for the instance's name: give it --name\n", stderr);
+            return INSTANCE_FAILED;
+        }
+        int used = snprintf(name, sizeof(name), "vmia-");
+        for (size_t i = 0; i < sizeof(bytes); ++i) used += snprintf(name + used, sizeof(name) - used, "%02x", bytes[i]);
+        spec->name = name;
+    }
+    if (snprintf(log, sizeof(log), "%s/logs", state_dir) >= (int)sizeof(log) || instance_make_directory(log))
+        return INSTANCE_FAILED;
+    if (snprintf(log, sizeof(log), "%s/logs/%s.log", state_dir, spec->name) >= (int)sizeof(log)) {
+        fputs("vmia: -d: the log's path is too long\n", stderr);
+        return INSTANCE_FAILED;
+    }
+    spec->log = log;
+    return 0;
+}
+
 // Starts the instance of `spec`, if this host can (run_spec_check): the command line is right
 // either way, so what the host cannot take is the instance's failure, not a usage error.
 static int start(RunSpec *spec, const char *state_dir) {
@@ -57,6 +82,7 @@ static int start(RunSpec *spec, const char *state_dir) {
                 unknown);
         return INSTANCE_FAILED;
     }
+    if (spec->detach && detach_paths(spec, state_dir)) return INSTANCE_FAILED;
     return instance_run(spec);
 }
 

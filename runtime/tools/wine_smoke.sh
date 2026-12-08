@@ -549,6 +549,33 @@ for line in 'ppid 0' 'own session' 'status 7' hello 'no input 0' '/tmp bar 1000:
     break
 done
 
+# vmia run -d (refactor/31-cli.md, section 5.2), as tests/linux/run.sh's detached checks it: the
+# command prints the name and returns 0 once the first worker is about to run the program (a copy of
+# vmia.exe, out of the console, stays with the instance); the instance answers ps, exec and stop;
+# a program that is not there is the command's own failure, with the worker's message from the log.
+detached() {
+    on_named run -d --name detached -v "$(windows_path "$out"):/t" scratch /t/exec pause
+    echo "detached $?"
+    on_named ps | grep -q '^detached ' && echo listed
+    on_named exec detached /t/exec self 5
+    echo "exec $?"
+    on_named stop detached
+    echo "stop $?"
+    on_named run -d -v "$(windows_path "$out"):/t" scratch /t/does-not-exist
+    echo "missing $?"
+}
+status=0
+(cd "$out" && detached) >"$out/detached.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/detached.raw" >"$out/detached.out"
+for line in detached 'detached 0' listed 'exec 5' 'stop 0' \
+    'vmia: cannot run /t/does-not-exist: no such file in the guest' 'missing 125'; do
+    grep -qx -- "$line" "$out/detached.out" && continue
+    printf 'wine smoke: detached did not print "%s" (status %s):\n' "$line" "$status"
+    tail -n 20 "$out/detached.out" | sed 's/^/    /'
+    problems=1
+    break
+done
+
 # Code space is reused once full (engine/shadow/x86_64.c, recycle_locked), as tests/linux/run.sh
 # checks with the Linux worker: here the thread that never makes a system call is kicked with
 # SuspendThread and SetThreadContext.

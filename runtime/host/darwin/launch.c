@@ -18,6 +18,7 @@
 #include "serial.h"
 #include "worker_start.h"
 #include "host/posix/control.h"
+#include "host/posix/detach.h"
 
 #include "core/errno_map.h"
 #include "core/instance/control.h"
@@ -188,12 +189,12 @@ static int publish_snapshot(void *context) {
 // The start record (worker_start.h) of a member of the instance `spec` starts, into *record and
 // *size: its program `argv`, environment `env` and identity `user`, or the snapshot's process
 // (`restore`); the rest, the instance's.
-static int member_record(const RunSpec *spec, RunStrings argv, RunStrings env, const char *user, bool restore,
-                         char **record, size_t *size) {
+static int member_record(const RunSpec *spec, RunStrings argv, RunStrings env, const char *cwd, const char *user,
+                         bool restore, bool ready, char **record, size_t *size) {
     const WorkerStart start = {
-        .argv = argv, .env = env, .debug = spec->debug, .user = user, .trace = run_spec_trace(spec),
+        .argv = argv, .env = env, .debug = spec->debug, .cwd = cwd, .user = user, .trace = run_spec_trace(spec),
         .cpu = spec->cpu, .insn_policy = spec->insn_policy, .egress = spec->egress, .dns = spec->dns,
-        .allow_setuid = spec->allow_setuid, .restore = restore,
+        .allow_setuid = spec->allow_setuid, .restore = restore, .ready = ready,
     };
     return worker_start_encode(&start, record, size);
 }
@@ -255,7 +256,7 @@ static void *run_exec(void *opaque) {
     int32_t status = 0;
     // A process that cannot start its program says why on the client's standard error, as the
     // first one does; a worker that cannot start at all is said on the run's, and ends with 125.
-    if (instance_member(channel->supervisor, exec->record, exec->size, exec->streams, NULL, &status))
+    if (instance_member(channel->supervisor, exec->record, exec->size, exec->streams, NULL, -1, &status))
         status = INSTANCE_FAILED << 8;
     ControlStream stream = posix_control_stream(&exec->client);
     (void)kernel_control_exited(&stream, status); // a client that went away leaves the process be
@@ -295,14 +296,9 @@ static int exec_command(void *host, const ControlStream *stream, char *message, 
         goto fail;
     }
     decoded = 1;
-    if (asked.cwd) {
-        snprintf(message, capacity, "-w is not available on macOS yet: the process starts in /");
-        error = -LINUX_ENOTSUP;
-        goto fail;
-    }
     const RunStrings argv = {(const char **)asked.argv, asked.argc}, env = {(const char **)asked.env, asked.envc};
-    error = member_record(channel->spec, argv, env, asked.user ? asked.user : channel->spec->user, false,
-                          &exec->record, &exec->size);
+    error = member_record(channel->spec, argv, env, asked.cwd, asked.user ? asked.user : channel->spec->user, false,
+                          false, &exec->record, &exec->size);
     if (error) {
         snprintf(message, capacity, "%s", error == E2BIG ? "the arguments and environment are too long" : "out of memory");
         error = error == E2BIG ? -LINUX_E2BIG : -LINUX_ENOMEM;
@@ -528,8 +524,6 @@ static void terminal_end(Terminal *terminal) {
 
 // Whether macOS can start `spec` beyond what instance_host says. NULL, or why not.
 static const char *unsupported(const RunSpec *spec) {
-    if (spec->upper) return "--upper is not available on macOS yet";
-    if (spec->cwd) return "-w is not available on macOS yet: the guest starts in /";
     if (spec->restore && spec->argv.count) return "a restore takes no program";
     if (debug_option("checkpointable") && (!spec->name || spec->restore))
         return "--debug checkpointable needs --name, and a program to start";
@@ -540,7 +534,8 @@ static const char *unsupported(const RunSpec *spec) {
 static int start_record(const RunSpec *spec, char **record, size_t *size) {
     RunStrings environment = {0};
     if (!spec->restore && run_spec_environment(spec, environ, &environment)) return ENOMEM;
-    int error = member_record(spec, spec->argv, environment, spec->user, spec->restore != NULL, record, size);
+    int error = member_record(spec, spec->argv, environment, spec->cwd, spec->user, spec->restore != NULL, spec->detach,
+                              record, size);
     free(environment.items);
     return error;
 }
@@ -548,10 +543,17 @@ static int start_record(const RunSpec *spec, char **record, size_t *size) {
 int instance_run(const RunSpec *spec) {
     const char *refused = unsupported(spec);
     if (refused) return fail("%s", refused);
+    // -d: the instance is the child's; this process waits until its first worker says it runs
+    // (host/posix/detach.h, WORKER_READY_FD).
+    int detached;
+    if (spec->detach) {
+        int ran = posix_detach(spec, &detached);
+        if (ran) return ran < 0 ? INSTANCE_FAILED : detached;
+    }
     char message[256];
     RootfsConfig rootfs;
     if (rootfs_config_from_spec(spec, &rootfs, message, sizeof(message))) return fail("%s", message);
-    static DarwinSerialConfig serial;
+    static HostSerialConfig serial;
     for (size_t i = 0; i < spec->serial_count; ++i) {
         int error = darwin_serial_authorize(&serial, spec->serials[i].host, spec->serials[i].guest);
         if (error) return fail("--serial %s:%s: %s", spec->serials[i].host, spec->serials[i].guest, strerror(error));
@@ -624,7 +626,7 @@ int instance_run(const RunSpec *spec) {
     }
     int32_t ended;
     status = instance_member(own.control, record, size, streams, spec->restore || channel.checkpoint ? &member : NULL,
-                             &ended);
+                             posix_detach_end(), &ended);
     if (!status) status = kernel_control_shell_status(ended);
     terminal_end(&terminal);
 

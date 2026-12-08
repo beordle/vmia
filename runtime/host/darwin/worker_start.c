@@ -1,4 +1,5 @@
 #include "worker_start.h"
+#include "process.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -52,6 +53,7 @@ int worker_start_encode(const WorkerStart *start, char **data, size_t *size) {
     each(&out, "arg", &start->argv);
     each(&out, "env", &start->env);
     each(&out, "debug", &start->debug);
+    pair(&out, "cwd", start->cwd);
     pair(&out, "user", start->user);
     pair(&out, "trace", start->trace);
     pair(&out, "cpu", start->cpu);
@@ -60,6 +62,7 @@ int worker_start_encode(const WorkerStart *start, char **data, size_t *size) {
     pair(&out, "dns", start->dns);
     pair(&out, "allow-setuid", start->allow_setuid ? "1" : NULL);
     pair(&out, "restore", start->restore ? "1" : NULL);
+    pair(&out, "ready", start->ready ? "1" : NULL);
     if (out.error) {
         free(out.data);
         return out.error;
@@ -111,6 +114,7 @@ int worker_start_read(int fd, char **bytes, WorkerStart *start) {
         if (!strcmp(key, "arg")) error = run_strings_add(&start->argv, value) ? ENOMEM : 0;
         else if (!strcmp(key, "env")) error = run_strings_add(&start->env, value) ? ENOMEM : 0;
         else if (!strcmp(key, "debug")) error = run_strings_add(&start->debug, value) ? ENOMEM : 0;
+        else if (!strcmp(key, "cwd")) error = once(&start->cwd, value);
         else if (!strcmp(key, "user")) error = once(&start->user, value);
         else if (!strcmp(key, "trace")) error = once(&start->trace, value);
         else if (!strcmp(key, "cpu")) error = once(&start->cpu, value);
@@ -119,6 +123,7 @@ int worker_start_read(int fd, char **bytes, WorkerStart *start) {
         else if (!strcmp(key, "dns")) error = once(&start->dns, value);
         else if (!strcmp(key, "allow-setuid") && !strcmp(value, "1")) start->allow_setuid = true;
         else if (!strcmp(key, "restore") && !strcmp(value, "1")) start->restore = true;
+        else if (!strcmp(key, "ready") && !strcmp(value, "1")) start->ready = true;
         else error = EINVAL;
     }
     if (!error && !start->restore && !start->argv.count) error = EINVAL;
@@ -136,4 +141,13 @@ void worker_start_free(WorkerStart *start) {
     free(start->env.items);
     free(start->debug.items);
     *start = (WorkerStart){0};
+}
+
+void worker_start_ready(const WorkerStart *start) {
+    static bool said;
+    if (!start->ready || said) return;
+    said = true;
+    static const char ready = 1;
+    while (write(WORKER_READY_FD, &ready, 1) < 0 && errno == EINTR) {}
+    close(WORKER_READY_FD);
 }

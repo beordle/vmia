@@ -47,7 +47,7 @@ typedef struct InstanceService {
 // proxy, the service dials nothing). Without the sockets' directory the guest binds no Unix
 // socket to a path, when `sockets_optional`; else it fails. 0, or a host errno.
 int instance_service_init(InstanceService *service, const RootfsConfig *rootfs, const char *scratch,
-                          const char *sockets, int sockets_optional, const DarwinSerialConfig *serial,
+                          const char *sockets, int sockets_optional, const HostSerialConfig *serial,
                           const char *egress);
 void instance_service_destroy(InstanceService *service);
 

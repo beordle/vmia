@@ -366,7 +366,7 @@ const DebugOptionInfo *const instance_debug_options[] = {x86_shadow_debug_option
 // Rosetta's process has no App Sandbox: the worker is this executable itself.
 static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .serial = true,
-                               .exec = true};
+                               .detach = true, .exec = true};
 
 int darwin_worker_main(const WorkerStart *start) {
     if (start->restore) return report("the x86-64 worker does not restore snapshots");
@@ -410,6 +410,7 @@ int darwin_worker_main(const WorkerStart *start) {
     KernelProcess *process = darwin_guest_process();
     if (kernel_signal_set_cpu(process, &worker.model)) return report("cannot configure Linux x86-64 signal frames");
 
+    if (start->cwd && darwin_guest_chdir(start->cwd)) return report("-w is not a directory of the guest");
     KernelProgram program;
     int error = darwin_guest_first_program(start->argv.count, (char *const *)start->argv.items, start->env.count,
                                            (char *const *)start->env.items, &program);
@@ -422,6 +423,7 @@ int darwin_worker_main(const WorkerStart *start) {
     if (!failure) darwin_guest_show_program(&program);
     kernel_program_release(&program);
     if (failure) return report(failure);
+    worker_start_ready(start);
     linux_trace_set_mask(linux_trace_parse_env(start->trace));
     if ((failure = darwin_x86_shadow_init(&worker.memory, &worker.policy, &shadow_host, &worker.shadow)))
         return report(failure);

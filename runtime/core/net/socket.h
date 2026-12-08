@@ -24,6 +24,8 @@ typedef struct {
 
 _Static_assert(sizeof(GuestSocketMessage) == 56, "Linux socket message ABI");
 
+struct KernelMount;
+
 typedef struct GuestSockets {
     GuestMemory *memory;
     GuestFdTable *files;
@@ -38,6 +40,11 @@ typedef struct GuestSockets {
     int (*local_path)(enum GuestLocalOperation op, int socket, const char *path, char *name);
     // Carry a native connection for a socket inode on a core-owned filesystem.
     int (*local_inode)(enum GuestLocalOperation op, int socket, const char *path, uint64_t device, uint64_t inode);
+    // With local_inode: whether a socket at a path of `mount` is the host's by that path
+    // (local_path). Otherwise core makes the socket's node in the mount's file system and the host
+    // keeps it by its inode (local_inode), as for tmpfs or an overlay. NULL: tmpfs's by inode, the
+    // rest by path.
+    int (*local_by_path)(const struct KernelMount *mount);
 } GuestSockets;
 
 // Linux SOL_SOCKET queries for the open socket's domain and protocol.

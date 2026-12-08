@@ -129,6 +129,9 @@ int darwin_guest_first_program(size_t argc, char *const argv[], size_t envc, cha
                                KernelProgram *program);
 // Makes the program that now runs what /proc/self shows.
 void darwin_guest_show_program(const KernelProgram *program);
+// Makes guest directory `path` the first process's working directory (-w), before its program is
+// looked up. 0 or a negative Linux errno.
+int darwin_guest_chdir(const char *path);
 // The engine that runs guest code from now on (at start, or execve into another); `engine` must
 // stay valid.
 void darwin_guest_set_signal_engine(const DarwinSignalEngine *engine);

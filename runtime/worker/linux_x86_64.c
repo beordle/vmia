@@ -83,6 +83,7 @@
 
 #include "../host/linux/broker.h"
 #include "../host/posix/control.h"
+#include "../host/posix/detach.h"
 #include "../host/linux/syscall_filter.h"
 #include "core/instance/control.h"
 #include "core/instance/launch.h"
@@ -135,6 +136,7 @@
 #include "host/posix/usage.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <linux/futex.h>
@@ -280,6 +282,7 @@ static struct {
     KernelOverlayFs overlay;
     DirFs devices; // the host's /dev, below the kernel's devices
     KernelMount host_devices;
+    HostSerialConfig serial; // --serial: the host's ports the guest has as its own (open_serial)
     GuestCpuModel cpu; // what the guest is shown of its CPU (configure_engine)
     GuestCpuAux cpu_aux;
     char cpu_features[1024];
@@ -1473,6 +1476,14 @@ static void install_standard_streams(WorkerProcess *self) {
     }
 }
 
+// A serial port the instance gives the guest (KernelSerialDevices.open).
+static int open_serial(const void *context, unsigned port, uint64_t kflags, GuestFdResource *out) {
+    if ((kflags & KOPEN_ACCMODE) == KOPEN_ACCMODE) return -LINUX_EINVAL;
+    int fd, error = host_serial_open(context, port, (unsigned)kflags, &fd);
+    if (error) return -(int)linux_errno_from_posix(error);
+    return host_serial_file(fd, port, &kernel_block_hooks, out);
+}
+
 // /dev/tty (KernelDevFs.open_terminal): the guest's controlling terminal `terminal`, a device
 // number as file_terminal (host/posix/host_file.c) gives it. A pseudo-terminal replica opens by
 // its name; any other terminal only when it is the host's own controlling terminal.
@@ -1481,6 +1492,14 @@ static int open_terminal(uint32_t terminal, uint64_t kflags, KernelOpened *out) 
     unsigned major_number = (terminal >> 8) & 0xfff, minor_number = (terminal & 0xff) | ((terminal >> 12) & 0xfff00);
     int flags = host_open_flags(kflags);
     if (flags < 0) return -LINUX_EINVAL;
+    for (unsigned port = 1; port <= KERNEL_SERIAL_PORTS; ++port) {
+        KernelStat status;
+        if (!kernel_serial_has(worker.serial.ports, port)) continue;
+        kernel_serial_stat(port, &status);
+        if (status.rdev != terminal) continue;
+        *out = (KernelOpened){0};
+        return open_serial(&worker.serial, port, kflags, &out->resource);
+    }
     int fd;
     if (major_number >= PTS_MAJOR && major_number < PTS_MAJOR + PTS_MAJORS) {
         char path[32];
@@ -1499,6 +1518,26 @@ static int open_terminal(uint32_t terminal, uint64_t kflags, KernelOpened *out) 
     if (fd < 0) return errno == ENOENT ? -LINUX_ENXIO : (int)host_result(-1);
     *out = (KernelOpened){0};
     return host_file_open(fd, NULL, &kernel_block_hooks, &out->resource);
+}
+
+// --serial HOST GUEST: HOST may be a link to the device (/dev/serial/by-id/...); the port is the
+// device it names now, by its number (host/posix/serial.h).
+static void give_serial_ports(const RunSpec *spec) {
+    worker.serial.by_number = 1;
+    for (size_t i = 0; i < spec->serial_count; ++i) {
+        const RunSerial *serial = &spec->serials[i];
+        char device[PATH_MAX];
+        int error = realpath(serial->host, device) ? host_serial_authorize(&worker.serial, device, serial->guest, 0) : errno;
+        if (error) {
+            char what[2 * PATH_MAX];
+            snprintf(what, sizeof(what), "--serial %s %s", serial->host, serial->guest);
+            fail_setting(what, error == EINVAL ? "the guest's port is /dev/ttyUSBn or /dev/ttyACMn"
+                               : error == ENOTTY ? "is no character device"
+                               : error == EEXIST ? "the guest's port, or the host's device, is given already" : strerror(error));
+        }
+    }
+    host_file_set_serials(&worker.serial);
+    worker.vfs.dev.serial = (KernelSerialDevices){.ports = worker.serial.ports, .open = open_serial, .context = &worker.serial};
 }
 
 static int random_bytes(void *buffer, size_t length) {
@@ -1589,6 +1628,7 @@ static void mount_file_systems(WorkerProcess *self) {
                         &self->space.memory, &self->files, random_bytes, process_id, parent_process_id);
     worker.vfs.proc.instance = &worker.instance.instance;
     worker.vfs.dev.open_terminal = open_terminal;
+    give_serial_ports(spec);
     if (kernel_builtin_mount(&worker.vfs, files)) fail("cannot mount the kernel's file systems");
     // /dev/shm is the instance's: every process of it sees the same files.
     if (kernel_builtin_join(&worker.vfs, &worker.instance.instance)) fail("cannot mount /dev/shm");
@@ -2148,7 +2188,8 @@ const DebugOptionInfo *const instance_debug_options[] = {
 
 static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {
-    .platform = "linux/amd64", .sandboxes = sandboxes, .cache_policy = true, .publish = true, .exec = true,
+    .platform = "linux/amd64", .sandboxes = sandboxes, .cache_policy = true, .publish = true, .detach = true,
+    .exec = true, .serial = true,
 };
 
 // The worker is a fork of this process (host/linux/zygote.h), never this executable started anew.
@@ -2171,6 +2212,12 @@ static const char *translation_cache(const RunSpec *spec, char *out, size_t size
 }
 
 int instance_run(const RunSpec *spec) {
+    // -d: the instance is the child's; this process waits until it runs (host/posix/detach.h).
+    int detached;
+    if (spec->detach) {
+        int ran = posix_detach(spec, &detached);
+        if (ran) return ran < 0 ? INSTANCE_FAILED : detached;
+    }
     int restore = spec->restore != NULL;
     worker.spec = spec;
     linux_trace_set_mask(linux_trace_parse_env(run_spec_trace(spec)));
@@ -2262,6 +2309,7 @@ int instance_run(const RunSpec *spec) {
         worker.engine = start_engine(self, &config);
         start_restored_threads(self);
         start_control(self);
+        posix_detach_ready();
         run_thread(&self->main_thread, NULL, NULL);
         pthread_exit(NULL);
     }
@@ -2292,6 +2340,7 @@ int instance_run(const RunSpec *spec) {
             fprintf(stderr, "vmia: cannot load %s: %s\n", path, strerror(-error));
             _exit(EXIT_WORKER_FAILURE);
         }
+        posix_detach_ready();
     }
     set_process_info(self);
     worker.engine = start_engine(self, &config);

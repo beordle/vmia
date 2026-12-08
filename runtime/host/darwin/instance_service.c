@@ -10,7 +10,7 @@
 #include <unistd.h>
 
 int instance_service_init(InstanceService *service, const RootfsConfig *rootfs, const char *scratch,
-                          const char *sockets, int sockets_optional, const DarwinSerialConfig *serial,
+                          const char *sockets, int sockets_optional, const HostSerialConfig *serial,
                           const char *egress) {
     *service = (InstanceService){.jobs = {.events = -1, .shared_fd = -1}, .broker = {-1, -1}, .stop = {-1, -1}};
     if (rootfs_init(&service->root, rootfs, scratch)) return errno;

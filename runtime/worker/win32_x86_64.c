@@ -171,7 +171,7 @@ const DebugOptionInfo *const instance_debug_options[] = {
 static const char *const sandboxes[] = {"appcontainer", "none", NULL};
 const RunHost instance_host = {
     .platform = "linux/amd64", .sandboxes = sandboxes,
-    .empty_root = true, .audio = true, .serial = true, .exec = true,
+    .empty_root = true, .detach = true, .audio = true, .serial = true, .exec = true,
 };
 
 // The switches this process was started with, as its children take them (ForkProcess.debug):
@@ -2446,6 +2446,7 @@ static int restore_guest(WorkerProcess *self, const WindowsWorkerOptions *option
     error = windows_snapshot_ready(options->snapshot_index);
     if (!options->snapshot_index) kernel_snapshot_finish_session_tmpfs(&self->kernel_files);
     if (error) return reject("session restore was aborted");
+    windows_worker_ready(options->ready);
     return enter_guest();
 }
 
@@ -2513,6 +2514,7 @@ static int start_guest(WorkerProcess *self, const WindowsWorkerOptions *options)
     if (error == -LINUX_E2BIG) return reject("guest arguments exceed stack capacity");
     if (error) return reject("cannot load the program into the x86-64 guest");
     if ((error = open_process(self, dispatch_stack + sizeof(dispatch_stack)))) return error;
+    windows_worker_ready(options->ready);
     return run_first_program(self, entry, sp, options->control);
 }
 

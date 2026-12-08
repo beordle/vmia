@@ -500,7 +500,7 @@ const DebugOptionInfo *const instance_debug_options[] = {aarch64_shadow_debug_op
                                                          window_debug_options, worker_debug_options, NULL};
 static const char *const sandboxes[] = {"appcontainer", "none", NULL};
 const RunHost instance_host = {
-    .platform = "linux/arm64", .sandboxes = sandboxes, .empty_root = true, .serial = true,
+    .platform = "linux/arm64", .sandboxes = sandboxes, .empty_root = true, .detach = true, .serial = true,
 };
 
 static void dump_stats_if_enabled(void) {
@@ -681,6 +681,7 @@ static int run_main_thread(WinThread *main_thread, const WindowsWorkerOptions *o
         return reject("cannot join the session checkpoint coordinator");
     if (windows_snapshot_control(options->control, &snapshot_process, NULL)) return reject("cannot start the control channel");
     win_engine.started = 1;
+    windows_worker_ready(options->ready);
     uint64_t pc = main_thread->start_pc;
     uintptr_t shadow_entry = aarch64_shadow_enter_locked(win_engine.shadow, &main_thread->arch, pc);
     ReleaseSRWLockExclusive(&win_engine.lock);

@@ -123,7 +123,8 @@ Everything here is compiled only: nothing of the shared `vmia` has run on a Mac 
 
 | Gap | Now | Handling |
 | --- | --- | --- |
-| `--upper`, `-w` (also `exec -w`), a second `-v`, `-p`, `-d`, images, `vmia shell` | Refused with a message (`launch.c` `unsupported`, `run_spec_check`): the supervisor's mounts are the root, a writable `/root` and one more directory (`rootfs_config_from_spec`) | Give the Darwin supervisor core's mount table (overlay, any number of volumes) as the Linux broker has; then images and `vmia shell` follow |
+| `-p` | Refused with a message (`run_spec_check`) | — |
+| Every file system call is a round trip to the supervisor | The sandboxed worker cannot open host directories, so `proxy_fs` asks the supervisor's `DirFs` for each lookup, stat and open; with `--upper` the overlay asks each layer it merges (refactor/31-cli.md, "挂载") | Hand the worker directory descriptors it may walk itself, where the sandbox allows it (29-host-files.md) |
 | `--gui`, `--audio` | Refused. `display/` (the Wayland compositor) is kept but not linked; the packaged VMIA.app (`runtime/legacy/`) still has both | Link the compositor into `vmia` behind `--gui` |
 | Snapshots need `--debug checkpointable` | A process that can be snapshotted cannot fork on Darwin (`darwin_guest_set_checkpointable`), so only a first process started that way can be; it makes no other process and takes no `exec` | Lift the fork restriction of checkpointable processes |
 | The x86-64 `vmia` does not restore | `worker/darwin_x86_64.c` refuses `restore` | — |

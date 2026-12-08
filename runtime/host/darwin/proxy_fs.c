@@ -215,6 +215,21 @@ static void fs_node_release(void *opaque, KernelFsNode node) {
 
 static const KernelFsNode ROOT_NODE = {.handle = (uintptr_t)(intptr_t)-1};
 
+static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
+    RootfsReply reply;
+    int fd = -1;
+    int error = call(opaque, ROOTFS_LOOKUP, dir, name, child != NULL, 0, &reply, &fd);
+    if (error) return error;
+    *out = reply.stat;
+    if (child && (out->mode & KERNEL_S_IFMT) == KERNEL_S_IFDIR) {
+        if (fd < 0) return -LINUX_EIO;
+        *child = (KernelFsNode){.handle = (uintptr_t)(intptr_t)fd};
+    } else if (fd >= 0) {
+        close(fd);
+    }
+    return 0;
+}
+
 static int fs_describe_file(void *opaque, const GuestFdResource *file, char *out, size_t cap) {
     if (darwin_file_owner(file) != opaque) return -LINUX_ENOENT;
     return fs_describe(opaque, (KernelFsNode){.handle = file->handle}, out, cap);
@@ -228,13 +243,14 @@ static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
     strcpy(out->kind, "darwin-dir");
     snprintf(out->identity, sizeof(out->identity), "%llu:%llu",
              (unsigned long long)status.dev, (unsigned long long)status.ino);
-    out->rebind = fs->mount == TMP_MOUNT;
+    out->rebind = (fs->flags & ROOTFS_SCRATCH) != 0;
     return 0;
 }
 
 const KernelFsOps proxy_fs_ops = {
     .open = fs_open,
     .open_whole = fs_open_whole,
+    .lookup = fs_lookup,
     .stat = fs_stat,
     .stat_whole = fs_stat_whole,
     .statfs = fs_statfs,
@@ -253,6 +269,9 @@ const KernelFsOps proxy_fs_ops = {
     .node_of = fs_node_of,
     .node_release = fs_node_release,
     .snapshot = fs_snapshot,
+    // Each request has a reply channel of its own, and the broker channel takes whole datagrams:
+    // the threads of a process ask at once, and the launcher answers in turn.
+    .concurrent = 1,
 };
 
 // ---- What hostfs needs (core/fs/hostfs.h) ------------------------------------------------------
@@ -323,31 +342,50 @@ const KernelHostfsLower proxy_fs_hostfs = {
     .native_fifo = 1,
 };
 
-int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *files, struct Instance *instance,
+_Static_assert(ROOTFS_PREFIX_MAX == sizeof(((KernelMount *)0)->prefix), "a launcher mount's prefix is a mount table's");
+
+int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, KernelFiles *files, struct Instance *instance,
                    const KernelBlockHooks *block) {
-    static const char *const prefixes[ROOTFS_MOUNT_COUNT] = {"/", "/root", "/tmp", NULL};
-    RootfsReply reply = {0};
-    int unused;
-    RootfsRequest request = {.query = ROOTFS_MOUNTS, .nodes = {{-1, 0}, {-1, 0}}, .socket = -1};
-    if (rootfs_call(channel, &request, &reply, &unused)) return -LINUX_EIO;
-    for (int mount = 0; mount < ROOTFS_MOUNT_COUNT; ++mount) {
-        if (!(reply.mounts.present & (1u << mount))) continue;
-        fs[mount] = (ProxyFs){.channel = channel, .mount = mount};
-        const char *prefix = mount == VOLUME_MOUNT ? reply.mounts.volume : prefixes[mount];
-        if (strnlen(prefix, sizeof(fs[mount].prefix)) == sizeof(fs[mount].prefix)) return -LINUX_EIO;
-        strcpy(fs[mount].prefix, prefix);
-        unsigned flags = reply.mounts.writable & (1u << mount) ? 0 : KERNEL_MOUNT_READ_ONLY;
+    KernelFsLayer layers[ROOTFS_MOUNT_MAX];
+    unsigned flags[ROOTFS_MOUNT_MAX];
+    unsigned count = 1;
+    for (unsigned mount = 0; mount < count; ++mount) {
+        RootfsReply reply = {0};
+        int unused;
+        RootfsRequest request = {.query = ROOTFS_MOUNTS, .nodes = {{-1, 0}, {-1, 0}}, .flags = mount, .socket = -1};
+        if (rootfs_call(channel, &request, &reply, &unused)) return -LINUX_EIO;
+        count = reply.mounts.count;
+        if (!count || count > ROOTFS_MOUNT_MAX) return -LINUX_EIO;
+        unsigned given = reply.mounts.flags;
+        int upper = (given & ROOTFS_UPPER) != 0;
+        if (reply.mounts.prefix[0] != '/' || !memchr(reply.mounts.prefix, 0, sizeof(reply.mounts.prefix)) ||
+            (upper && (!mount || strcmp(reply.mounts.prefix, fs[mount - 1].prefix))))
+            return -LINUX_EIO;
+        fs[mount] = (ProxyFs){.channel = channel, .mount = (int)mount, .flags = given};
+        strcpy(fs[mount].prefix, reply.mounts.prefix);
         kernel_hostfs_init(&fs[mount].host, &proxy_fs_hostfs, &fs[mount], ROOT_NODE, instance, block);
-        KernelFsLayer layer = {kernel_hostfs_ops(&fs[mount].host), &fs[mount].host, ROOT_NODE};
-        if (reply.mounts.immutable & (1u << mount)) {
-            int error = kernel_indexfs_init_layer(&fs[mount].index, layer);
+        layers[mount] = (KernelFsLayer){kernel_hostfs_ops(&fs[mount].host), &fs[mount].host, ROOT_NODE};
+        flags[mount] = given & ROOTFS_WRITABLE ? 0 : KERNEL_MOUNT_READ_ONLY;
+        if (given & ROOTFS_IMMUTABLE) {
+            int error = kernel_indexfs_init_layer(&fs[mount].index, layers[mount]);
             if (error) return error;
-            // The proxy's requests share one channel: the index of it is the serial one.
-            layer = (KernelFsLayer){kernel_indexfs_ops_of(&fs[mount].index), &fs[mount].index,
-                                    kernel_indexfs_root(&fs[mount].index)};
-            flags = KERNEL_MOUNT_READ_ONLY;
+            layers[mount] = (KernelFsLayer){kernel_indexfs_ops_of(&fs[mount].index), &fs[mount].index,
+                                            kernel_indexfs_root(&fs[mount].index)};
+            flags[mount] = KERNEL_MOUNT_READ_ONLY;
         }
-        if (!kernel_files_mount(files, fs[mount].prefix, layer.ops, layer.fs, layer.root, flags))
+        if (upper) {
+            if (!(given & ROOTFS_WRITABLE)) return -LINUX_EIO;
+            int error = kernel_overlayfs_init(&fs[mount].overlay, layers[mount], &layers[mount - 1], 1);
+            if (error) return error;
+            layers[mount] = (KernelFsLayer){&kernel_overlayfs_ops, &fs[mount].overlay,
+                                            kernel_overlayfs_root(&fs[mount].overlay)};
+        }
+    }
+    // Each mount but a lower layer, which its upper one stands for.
+    for (unsigned mount = 0; mount < count; ++mount) {
+        if (mount + 1 < count && (fs[mount + 1].flags & ROOTFS_UPPER)) continue;
+        if (!kernel_files_mount(files, fs[mount].prefix, layers[mount].ops, layers[mount].fs, layers[mount].root,
+                                flags[mount]))
             return -LINUX_ENOMEM;
     }
     return 0;

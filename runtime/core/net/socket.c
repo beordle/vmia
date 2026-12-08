@@ -875,7 +875,8 @@ static int local_path_operation(const GuestSockets *sockets, SocketObject *objec
     KernelPath path;
     int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, name, bind ? KERNEL_PATH_ENTRY : KERNEL_PATH_FOLLOW, &path);
     if (error) return error;
-    if (path.mount->ops == &kernel_tmpfs_ops) {
+    int by_path = sockets->local_by_path ? sockets->local_by_path(path.mount) : path.mount->ops != &kernel_tmpfs_ops;
+    if (!by_path) {
         KernelStat status;
         error = kernel_unix_path_node(&path, kernel_files_umask(files), bind, &status);
         if (!error) {

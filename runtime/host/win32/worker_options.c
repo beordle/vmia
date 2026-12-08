@@ -25,7 +25,7 @@ enum {
     OPTION_UNSANDBOXED = 2048,
 };
 enum { MOUNT_READ_ONLY = 1, MOUNT_IMMUTABLE = 2 };
-enum { HANDLE_ROOTFS, HANDLE_ROOTFS_UPPER, HANDLE_INSTANCE, HANDLE_SNAPSHOT, HANDLE_CONTROL, HANDLE_COUNT };
+enum { HANDLE_ROOTFS, HANDLE_ROOTFS_UPPER, HANDLE_INSTANCE, HANDLE_SNAPSHOT, HANDLE_CONTROL, HANDLE_READY, HANDLE_COUNT };
 enum { FIXED_STRINGS = 9 };
 
 static const char MAGIC[] = "VMIAWOPA"; // the header holds its 8 characters, not the NUL
@@ -127,7 +127,7 @@ HANDLE windows_worker_options_write(const WindowsWorkerOptions *options, DWORD *
             .size = writer.size,
             .handles = {
                 handle_value(options->rootfs), handle_value(options->rootfs_upper), handle_value(options->instance),
-                handle_value(options->snapshot), handle_value(options->control),
+                handle_value(options->snapshot), handle_value(options->control), handle_value(options->ready),
             },
             .flags = (options->cwd ? OPTION_CWD : 0) | (options->trace ? OPTION_TRACE : 0) |
                      (options->egress ? OPTION_EGRESS : 0) | (options->cpu ? OPTION_CPU : 0) |
@@ -237,6 +237,7 @@ static DWORD read_view(const unsigned char *view, SIZE_T mapped, WindowsWorkerOp
         .snapshot_index = header.snapshot_index,
         .control = handle_from(header.handles[HANDLE_CONTROL]),
         .unsandboxed = (header.flags & OPTION_UNSANDBOXED) != 0,
+        .ready = handle_from(header.handles[HANDLE_READY]),
     };
     for (size_t index = 0; index < header.mount_count; ++index)
         options->mounts[index] = (WindowsWorkerMount){
@@ -264,4 +265,13 @@ void windows_worker_options_free(WindowsWorkerOptions *options) {
     free(options->argv);
     options->argv = options->environment = options->debug = NULL;
     options->argc = options->envc = options->debugc = 0;
+}
+
+void windows_worker_ready(HANDLE ready) {
+    static LONG said;
+    if (ready == INVALID_HANDLE_VALUE || InterlockedExchange(&said, 1)) return;
+    static const char byte = 1;
+    DWORD written;
+    WriteFile(ready, &byte, 1, &written, NULL);
+    CloseHandle(ready);
 }

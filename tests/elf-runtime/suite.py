@@ -91,7 +91,7 @@ WINDOWS_ALPINE_CASES = ABI_CASES + ('loader.interpreter-handle-x86-64', 'thread.
 X86_MUSL_PATH = '/lib/ld-musl-x86_64.so.1'
 ALPINE_CASES = ('rootfs.release', 'rootfs.shell', 'rootfs.pipe', 'rootfs.fd-exec',
                 'rootfs.directory', 'rootfs.exit-status')
-ALPINE_MAC_ONLY = ('rootfs.broker-boundary', 'rootfs.missing-interpreter')
+ALPINE_MAC_ONLY = ('rootfs.broker-boundary', 'rootfs.missing-interpreter', 'rootfs.mounts')
 THREAD_CASES = {
     'thread.pthread-tls-join': ('pthread_tls.c', None, b'pthread TLS and join OK\n'),
     'thread.clone-set-clear-tid': ('clone_tid.c', None, b'clone set and clear TID OK\n'),
@@ -400,18 +400,53 @@ def check_elf_jit(case, command, macos):
         expect(run([*command, 'threaded']), 0, b'ELF JIT threads: in-flight 41, new 42, 600 updates OK\n')
 
 
+def busybox_root(root, fixture):
+    """A root of BusyBox alone, with its interpreter; returns the interpreter's host path."""
+    (root / 'bin').mkdir(parents=True)
+    shutil.copy2(fixture.binary, root / 'bin/busybox')
+    (root / 'bin/cat').symlink_to('/bin/busybox')
+    (root / 'bin/sh').symlink_to('/bin/busybox')
+    interpreter = root / fixture.guest_interpreter.relative_to('/')
+    interpreter.parent.mkdir(parents=True)
+    shutil.copy2(fixture.interpreter, interpreter)
+    return interpreter
+
+
+def check_rootfs_mounts(launcher, fixture, control_dir):
+    """The mount table as vmia run builds it from its options: a read-only root under an upper
+    layer (--upper), two more host directories (-v, one read-only) and a working directory (-w)."""
+    with tempfile.TemporaryDirectory(prefix='elf-rootfs-test-', dir=control_dir) as temporary:
+        base = Path(temporary)
+        root, upper, data, shelf = base / 'rootfs', base / 'upper', base / 'data', base / 'shelf'
+        busybox_root(root, fixture)
+        (root / 'etc').mkdir()
+        (root / 'etc/motd').write_bytes(b'lower\n')
+        (root / 'gone').write_bytes(b'lower\n')
+        for directory in (upper, data, shelf):
+            directory.mkdir()
+        (shelf / 'book').write_bytes(b'shelf\n')
+        script = ('pwd; echo upper > /etc/motd; cat /etc/motd; rm /gone; test ! -e /gone && echo removed; '
+                  'echo here > note; cat /shelf/book; echo no > /shelf/book 2>/dev/null || echo read-only; '
+                  'echo tmp > /tmp/x && cat /tmp/x')
+        result = run([launcher, 'run', '--root', f'{root}:ro', '--upper', upper, '-v', f'{data}:/data',
+                      '-v', f'{shelf}:/shelf:ro', '-w', '/data', '/bin/sh', '-c', script])
+        expect(result, 0, b'/data\nupper\nremoved\nshelf\nread-only\ntmp\n')
+        require((root / 'etc/motd').read_bytes() == b'lower\n' and (root / 'gone').exists(),
+                'the guest changed the read-only lower layer')
+        require((upper / 'etc/motd').read_bytes() == b'upper\n', 'the change is not in the upper layer')
+        require((data / 'note').read_bytes() == b'here\n', '-w is not the -v directory')
+        require((shelf / 'book').read_bytes() == b'shelf\n', 'the guest changed a read-only -v')
+        # The upper layer keeps the root's changes for the next run.
+        expect(run([launcher, 'run', '--root', f'{root}:ro', '--upper', upper, '/bin/sh', '-c',
+                    'cat /etc/motd; test -e /gone || echo still-removed']), 0, b'upper\nstill-removed\n')
+
+
 def check_rootfs_boundary(case, launcher, fixture, control_dir):
     with tempfile.TemporaryDirectory(prefix='elf-rootfs-test-', dir=control_dir) as temporary:
         base = Path(temporary)
         root = base / 'rootfs'
-        (root / 'bin').mkdir(parents=True)
-        shutil.copy2(fixture.binary, root / 'bin/busybox')
-        (root / 'bin/cat').symlink_to('/bin/busybox')
-        (root / 'bin/sh').symlink_to('/bin/busybox')
+        interpreter = busybox_root(root, fixture)
         command = [launcher, 'run', '--root', f'{root}:ro']
-        interpreter = root / fixture.guest_interpreter.relative_to('/')
-        interpreter.parent.mkdir(parents=True)
-        shutil.copy2(fixture.interpreter, interpreter)
         if case == 'rootfs.missing-interpreter':
             busybox = [*command, '/bin/busybox', 'true']
             expect(run(busybox), 0, b'')
@@ -1220,6 +1255,8 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         command = ([worker, 'run', '--root', f'{args.rootfs}:ro'] if args.backend == 'macos-runtime'
                                    else ['chroot', args.rootfs])
                         check_alpine(case, command, (args.rootfs / 'etc/alpine-release').read_bytes())
+                    elif case == 'rootfs.mounts':
+                        check_rootfs_mounts(worker, fixture, args.control_dir)
                     elif case in ALPINE_MAC_ONLY:
                         check_rootfs_boundary(case, worker, fixture, args.control_dir)
                     elif case in ('loader.static-pie-x86-64', 'process.exec-x86-64'):

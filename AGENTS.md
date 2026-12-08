@@ -69,6 +69,7 @@ same file restores in the Windows x64 worker (`runtime/refactor/11-snapshot.md`,
 | `--cpu BASELINE\|host` | CPU the guest sees: `x86-64-v2`, `x86-64-v3-crypto`, …; default: the best named one the host has; `host` cannot be snapshotted for another machine |
 | `--egress SETTING` | `deny`, `socks5://HOST:PORT` or `http://HOST:PORT`; default is direct |
 | `-p HOST_PORT:GUEST_PORT` | publish a guest port on the host |
+| `--serial HOST GUEST` | a host serial port (Linux `/dev/tty*`, macOS `/dev/cu.*`, Windows `COMn`) as the guest's `/dev/ttyUSBn` or `/dev/ttyACMn` |
 | `--trace[=LIST]` | system call trace on stderr: all, or a list of `fs`, `net`, `mem`, `proc`, `sig`, `sync` |
 | `--debug KEY[=VALUE]` | a debugging switch; `--debug help` lists them |
 
@@ -81,7 +82,12 @@ named instance, as `docker exec` does: it has no parent there and a session of i
 environment is built as `vmia run` builds one (not the instance's), stdin is `/dev/null` unless
 `-i`, and its exit status is vmia's. `-t` is not there yet; on Windows it has run under wine
 only, and on macOS it is compiled only (`runtime/refactor/31-cli.md`, section 5.1). On Linux, images (but the
-default environment's) and `-d` are not there yet: vmia says so and exits.
+default environment's) are not there yet: vmia says so and exits.
+
+`vmia run -d` returns once the first process is about to run its program, printing the instance's
+name (`vmia-` and 12 hex digits without `--name`); the guest's stdin is empty and its output, with
+vmia's own, goes to `$VMIA_HOME/logs/NAME.log`. A failure before that is the command's: the log
+goes to stderr with the status (section 5.2). Windows: under wine only; macOS: compiled only.
 
 ### The default environment: `vmia shell`
 

@@ -131,7 +131,7 @@
 | rlimit | 进程，`fork` 继承 | 否：`setrlimit` 只保留 `RLIMIT_CORE`（在进程表里），其余忽略（`rlimit-fork`）；`prlimit` 别的进程是 `EPERM`（`prlimit-other`，`core/syscall.c:381`） | 同左 | 码：同左 | fd 软上限存；其余取新 worker 的 | `ThreadGroup.limits` |
 | 别的进程的属性（`setpriority`、`/proc/PID/fd`） | 实例 | 否：`setpriority` 是 `ENOSYS`（`priority-other`），`/proc/PID/fd` 是 `EACCES`（`proc-other-fd`） | 同左 | 码 | — | 有 |
 | 间隔定时器（`setitimer`、`alarm`、POSIX 定时器） | 进程，`fork` 不继承，`execve` 保留 `ITIMER_REAL`、删 POSIX 定时器 | `KernelProcess.timers`，core 的定时器线程（31-timers.md），是（`timers-fork`、`timers-exec`）；`ITIMER_VIRTUAL`、`ITIMER_PROF` 未做 | 同左 | 同左（core，未运行） | 不存 | `ThreadGroup.itimerRealTimer` |
-| pidfd | 描述（指向进程） | 否：`ENOSYS`（`pidfd`） | 同左 | 码 | — | `pidfd.go` |
+| pidfd | 描述（指向进程） | 是：core 的描述，引用进程表记录（d0b69b32） | 同左 | 码 | — | `pidfd.go` |
 | cwd、root、umask | 进程（`CLONE_FS` 可共享） | `KernelFiles`，`fork` 复制，是 | `fork` 交接，是 | 是（码） | PROCESS 记录 | `FSContext` |
 | 挂载命名空间 | 实例（一个命名空间） | `KernelMountSpace`，实例共享内存，是（`tests/linux/fuse.c`） | 是 | 否（码）：`mount(2)` 是 `EPERM` | 运行时挂载存在时拍摄拒绝 | `vfs.MountNamespace` |
 | `/proc/<pid>` | 实例 | 进程表里的记录，是（smoke 的 `proc-child-*`） | 是 | 码 | 生成的文件存文本 | `proc` |
