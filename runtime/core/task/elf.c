@@ -121,6 +121,16 @@ static const char *plan_image(const unsigned char *bytes, size_t size, GuestMach
     return error;
 }
 
+int elf_machine(const unsigned char *bytes, size_t size, GuestMachine *machine) {
+    ElfHeader header;
+    if (size < sizeof(header)) return -1;
+    memcpy(&header, bytes, sizeof(header));
+    if (memcmp(header.ident, "\177ELF\2\1\1", 7) || header.version != 1) return -1;
+    if (header.machine != GUEST_X86_64 && header.machine != GUEST_AARCH64) return -1;
+    *machine = (GuestMachine)header.machine;
+    return 0;
+}
+
 const char *elf_plan(const unsigned char *bytes, size_t size, GuestMachine machine, ElfImage *image) {
     return plan_image(bytes, size, machine, image, 0, 0);
 }

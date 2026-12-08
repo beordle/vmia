@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <string.h>
 
+void kernel_builtin_set_machine(KernelBuiltinMounts *vfs, GuestMachine machine) { vfs->proc.machine = machine; }
+
 void kernel_builtin_init(KernelBuiltinMounts *vfs, GuestMachine machine, unsigned mount_flags,
                          const GuestMemory *memory, GuestFdTable *files,
                          int64_t (*get_pid)(void), int64_t (*get_ppid)(void)) {

@@ -407,6 +407,9 @@ struct KernelSnapshotRestore {
 // restore->message saying why; what the restore made by then is the worker's to throw away (it
 // exits).
 int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, size_t size);
+// The guest machine of the snapshot `data` (one process's image), from its header: what picks the
+// engine a worker restores it with. 0, or a negative errno for data that is not a snapshot.
+int kernel_snapshot_machine(const void *data, size_t size, GuestMachine *machine);
 // The threads a restore made (KernelSnapshotRestore.thread), in the snapshot's order (the
 // process's first thread first), each with a copy of its register record: what a worker keeps
 // until its engine takes the registers (x86_shadow_thread_restore, aarch64_shadow_thread_restore)

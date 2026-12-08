@@ -356,7 +356,7 @@ int worker_main(const WorkerConfig *config) {          // worker/main.c
 1. 新增 `worker/main.c`，内容如上。
 2. 每个宿主提供 `host/<name>/worker_entry.c`：解析启动参数和环境变量，填好 `WorkerConfig`（rootfs 的位置、挂载列表、标准输入输出、是否在实例里），调用 `worker_main`。沙箱相关的初始化（macOS 上与 launcher 的握手，Windows 上 AppContainer 内的初始化）留在这里。
 3. `macos/worker.c`、`windows/worker.c`、`windows/aarch64_worker.c` 删除。
-4. **Windows 的两个 worker 合并成一个可执行文件的源码**：guest 架构由 ELF 头决定，不再由"编译的是哪个 worker"决定。一个宿主架构的构建产物只链接它能运行的翻译器（ARM64 宿主链接 `arch/aarch64`，x64 宿主链接 `arch/x86_64`）。跨架构翻译不在本计划范围内，但到这时它只是"再链接一个翻译器"。
+4. **Windows 的两个 worker 合并成一个可执行文件的源码**（已做，见 06-hosts.md 6.5）：guest 架构由 ELF 头决定，不再由"编译的是哪个 worker"决定。一个宿主架构的构建产物只链接它能运行的翻译器（ARM64 宿主链接 `arch/aarch64`，x64 宿主链接 `arch/x86_64`）。跨架构翻译不在本计划范围内，但到这时它只是"再链接一个翻译器"。
 
 **这一步自然消除的差异。** Windows ARM64 的 worker 现在缺少大量功能（没有信号处置表，创建线程时不保存 `CLONE_CHILD_CLEARTID`，阻塞读取时持有全局锁）。合并后它与 x64 走同一份代码，这些差异不再存在。
 

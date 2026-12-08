@@ -131,13 +131,12 @@ int64_t windows_image_mmap(const WindowsLoader *loader, WindowsImage *image, Gue
                            const uint64_t args[6]);
 
 // The program a worker starts with (WindowsWorkerOptions.argv, whose first word is its path in
-// the guest), opened in the working directory the options name, planned for the loader's machine
-// and shown in /proc/self. Returns 0, -LINUX_ENOTDIR when the working directory is none of the
-// guest's, or the errno of opening and planning the program; the caller releases `program`
-// either way.
-int windows_image_open_program(const WindowsLoader *loader, const WindowsWorkerOptions *options, KernelFiles *files,
-                               KernelBuiltinMounts *vfs, KernelProgram *program);
-// Why windows_image_open_program failed, for the user; `buffer` holds what has no words here.
+// the guest, looked up in its PATH), opened in the working directory the options name: its file,
+// whose ELF header says the guest's machine, not planned yet. Returns 0, -LINUX_ENOTDIR when the
+// working directory is none of the guest's, or the errno of opening the program; the caller
+// releases `program` either way.
+int windows_image_find_program(const WindowsWorkerOptions *options, KernelFiles *files, KernelProgram *program);
+// Why the first program could not start, for the user; `buffer` holds what has no words here.
 const char *windows_image_open_failure(int error, char buffer[48]);
 
 #endif

@@ -586,7 +586,7 @@ static int fork_thread_load(WindowsEngineSpace *space, WindowsEngineThread *thre
     return 0;
 }
 
-const WindowsGuestEngine windows_guest_engine = {
+const WindowsGuestEngine windows_guest_engine_aarch64 = {
     .name = "AArch64", .machine = GUEST_AARCH64, .abi = &guest_abi_aarch64,
     .syscall = linux_aarch64_syscall, .execve = 221, .vdso_trap = 0xd4000001u, // svc #0
     .place_fixed = place_fixed, .prepare_vdso = calibrate_vdso, .vdso_sigreturn = vdso_sigreturn,

@@ -60,8 +60,20 @@ enum {
     ENGINE_FORK_THREAD_BYTES = 8192,
 };
 
-// The worker's engine, by a shorter name.
-static const WindowsGuestEngine *const engine = &windows_guest_engine;
+// The engines this build has: those the host's processor runs translated code of
+// (refactor/05-engine.md, section 5.3). The guest's machine picks one (choose_engine): its first
+// program's ELF header, a snapshot's header, or a fork record's.
+static const WindowsGuestEngine *const engines[] = {
+#if defined(__x86_64__) || defined(_M_X64)
+    &windows_guest_engine_x86_64,
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+    &windows_guest_engine_aarch64,
+#endif
+};
+
+// The worker's engine, the guest machine's (choose_engine), before anything else reads it.
+static const WindowsGuestEngine *engine;
 
 static _Thread_local WindowsThread *active;
 
@@ -173,13 +185,37 @@ static WindowsLoader loader;
 
 // The worker's start: what it knows of its engine. 0, or the worker's failure.
 static int start_worker(void) {
-    if (engine->settings_bytes > ENGINE_SETTINGS_BYTES || engine->fork_thread_bytes > ENGINE_FORK_THREAD_BYTES)
-        return reject("the engine's fork records do not fit the worker's");
-    loader = (WindowsLoader){
-        .machine = engine->machine, .cpu = &worker.cpu, .vdso_trap = engine->vdso_trap,
-        .place_fixed = engine->place_fixed, .prepare_vdso = engine->prepare_vdso,
-        .instance = &worker.instance.local.instance,
-    };
+    for (size_t index = 0; index < sizeof(engines) / sizeof(engines[0]); ++index)
+        if (engines[index]->settings_bytes > ENGINE_SETTINGS_BYTES ||
+            engines[index]->fork_thread_bytes > ENGINE_FORK_THREAD_BYTES)
+            return reject("the engine's fork records do not fit the worker's");
+    return 0;
+}
+
+// The engine of guest `machine`, which this worker runs from here on, and how it loads programs.
+// -LINUX_ENOEXEC where this build has none: the host's processor cannot run it.
+static int choose_engine(GuestMachine machine) {
+    for (size_t index = 0; index < sizeof(engines) / sizeof(engines[0]); ++index) {
+        if (engines[index]->machine != machine) continue;
+        engine = engines[index];
+        loader = (WindowsLoader){
+            .machine = engine->machine, .cpu = &worker.cpu, .vdso_trap = engine->vdso_trap,
+            .place_fixed = engine->place_fixed, .prepare_vdso = engine->prepare_vdso,
+            .instance = &worker.instance.local.instance,
+        };
+        return 0;
+    }
+    return -LINUX_ENOEXEC;
+}
+
+// The machine of the guest a worker starts without a snapshot: its first program's, which a
+// process's files and /proc are of (as Linux's personality, which execve sets).
+static int choose_program_engine(WorkerProcess *self, const KernelProgram *program) {
+    GuestMachine machine;
+    if (elf_machine(program->exec.contents.data, program->exec.contents.size, &machine) || choose_engine(machine))
+        return -LINUX_ENOEXEC;
+    kernel_files_set_machine(&self->kernel_files, machine);
+    kernel_builtin_set_machine(&worker.mounts.vfs, machine);
     return 0;
 }
 
@@ -428,10 +464,10 @@ static int64_t clone_thread(const uint64_t args[6]) {
 static int64_t win_vfs_pid(void) { return kernel_current ? kernel_current->process->pid : worker.root->process.pid; }
 static int64_t win_vfs_ppid(void) { return windows_instance_parent(&worker.instance, (int32_t)win_vfs_pid()); }
 
-// The guest's file systems, from the sources in worker.mounts, for the root `self`, with the CPU
-// /proc/cpuinfo shows (show_cpu).
-static const char *mount_file_systems(WorkerProcess *self) {
-    const char *failure = windows_mounts_mount(&worker.mounts, &self->kernel_files, &self->files, engine->machine,
+// The guest's file systems, from the sources in worker.mounts, for the root `self` of guest
+// `machine`, with the CPU /proc/cpuinfo shows (show_cpu).
+static const char *mount_file_systems(WorkerProcess *self, GuestMachine machine) {
+    const char *failure = windows_mounts_mount(&worker.mounts, &self->kernel_files, &self->files, machine,
                                                &self->image.memory, win_vfs_pid, win_vfs_ppid, &kernel_block_hooks);
     if (!failure) worker.mounts.vfs.proc.cpu_features = worker.cpu_features;
     return failure;
@@ -489,6 +525,7 @@ static KernelHandoffFiles socket_handoff(const WindowsSnapshotView *view) {
 
 typedef struct {
     int32_t pid;        // the child's guest pid
+    uint32_t machine;   // the guest's (GuestMachine): the child's engine is the parent's
     uint32_t trace_mask;
     uint32_t debug_count; // the debugging switches, each ended by a NUL
     char debug[DEBUG_BYTES];
@@ -524,7 +561,7 @@ typedef struct {
 // the instance it joins.
 static int snapshot_worker(WindowsSnapshot *snapshot, ForkProcess *process, int32_t pid) {
     *process = (ForkProcess){
-        .pid = pid, .processes = (uintptr_t)windows_process_table_section(),
+        .pid = pid, .machine = engine->machine, .processes = (uintptr_t)windows_process_table_section(),
         .debug_count = debug_count, .cpu = worker.cpu,
         .trace_mask = linux_trace_mask(), .clock_offset = kernel_clock_offset_ns(),
     };
@@ -952,7 +989,7 @@ static const char *restore_worker(WorkerProcess *self, const WindowsSnapshotView
     kernel_clock_set_offset_ns(process->clock_offset);
     open_descriptor_table(self);
     windows_mounts_adopt(&worker.mounts, &process->mounts);
-    const char *failure = mount_file_systems(self);
+    const char *failure = mount_file_systems(self, engine->machine);
     if (failure) return failure;
 
     self->process = (KernelProcess){.machine = engine->machine, .abi = engine->abi, .memory = &self->image.memory,
@@ -1651,15 +1688,17 @@ int windows_run_fork(HANDLE section) {
     // The parent's switches, before anything reads one.
     size_t process_size;
     const ForkProcess *settings = windows_snapshot_find(&view, PART_PROCESS, &process_size);
-    if (settings && process_size == sizeof(*settings) &&
-        set_debug_options(settings->debug, sizeof(settings->debug), settings->debug_count))
+    if (!settings || process_size != sizeof(*settings)) return reject("fork snapshot without its process");
+    // The parent's engine: the guest's machine is the parent's, whose program this one ran or whose
+    // vfork child's execve planned its program for it.
+    if (choose_engine((GuestMachine)settings->machine))
+        return reject("fork snapshot of a guest architecture this host cannot run");
+    if (set_debug_options(settings->debug, sizeof(settings->debug), settings->debug_count))
         return reject("fork snapshot with malformed debugging switches");
     // The parent's guest window, which its switches name, before the child's memory
     // (host/win32/window_memory.h).
-    if (settings && process_size == sizeof(*settings)) {
-        const char *window_failure = start_window(self);
-        if (window_failure) return reject(window_failure);
-    }
+    const char *window_failure = start_window(self);
+    if (window_failure) return reject(window_failure);
     kernel_futex_init(&self->futex);
     const ForkThread *thread;
     const char *failure = windows_image_set_page_size(&self->image, engine->abi);
@@ -1716,32 +1755,49 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     if (kernel_identity_setup(options->start.user, options->start.allow_setuid ? "1" : NULL))
         return reject("--user takes UID or UID:GID");
     const char *setting_error = windows_instance_configure(&worker.instance, options->start.egress, options->start.dns);
-    if (!setting_error) setting_error = configure_engine(options);
     if (setting_error) return reject(setting_error);
+    // A snapshot's guest machine is in its header; a first program's, in its ELF header, which its
+    // file shows once the file systems are there: until then they are of the host's own machine's
+    // guest, which most programs are.
+    GuestMachine machine = engines[0]->machine;
+    if (restoring && windows_snapshot_machine(options->snapshot, options->snapshot_index, &machine))
+        return reject("cannot read the snapshot");
+    if (restoring && choose_engine(machine)) return reject("the snapshot is of a guest architecture this host cannot run");
     kernel_futex_init(&self->futex);
-    const char *page_error = windows_image_set_page_size(&self->image, engine->abi);
-    if (page_error) return reject(page_error);
-    // --debug window, an experiment off by default (host/win32/window_memory.h): the guest's memory
-    // in a guest window, before any of it is mapped. A restored process keeps the host's fork.
-    const char *window_failure = start_window(self);
-    if (window_failure) return reject(window_failure);
-    if (restoring) worker.fork_host = 1;
-
     const char *failure = windows_mounts_from_options(&worker.mounts, options);
     open_descriptor_table(self);
-    if (!failure) failure = mount_file_systems(self);
+    if (!failure) failure = mount_file_systems(self, machine);
     if (failure) return reject(failure);
-    // The snapshot has the descriptors, the standard streams among them.
-    if (restoring) return restore_guest(self, options);
-    if (windows_files_install_standard(&self->files, &kernel_block_hooks))
-        return reject("cannot duplicate worker standard streams");
-
-    error = windows_image_open_program(&loader, options, &self->kernel_files, &worker.mounts.vfs, &self->program);
+    if (!restoring) {
+        if (windows_files_install_standard(&self->files, &kernel_block_hooks))
+            return reject("cannot duplicate worker standard streams");
+        error = windows_image_find_program(options, &self->kernel_files, &self->program);
+        if (!error) error = choose_program_engine(self, &self->program);
+        if (error) {
+            char words[48];
+            fprintf(stderr, "vmia: cannot run %s: %s\n", options->start.argv.items[0],
+                    windows_image_open_failure(error, words));
+            return 125;
+        }
+    }
+    // The engine is the guest's now: its settings, the guest's page size, and the window
+    // (--debug window, an experiment off by default, host/win32/window_memory.h) before any of the
+    // guest's memory is mapped. A restored process keeps the host's fork.
+    setting_error = configure_engine(options);
+    if (!setting_error) setting_error = windows_image_set_page_size(&self->image, engine->abi);
+    if (!setting_error) setting_error = start_window(self);
+    if (setting_error) return reject(setting_error);
+    if (restoring) {
+        worker.fork_host = 1;
+        return restore_guest(self, options); // the snapshot has the descriptors, the standard streams among them
+    }
+    error = kernel_program_prepare(&self->kernel_files, engine->machine, &self->program);
     if (error) {
         char words[48];
         fprintf(stderr, "vmia: cannot run %s: %s\n", options->start.argv.items[0], windows_image_open_failure(error, words));
         return 125;
     }
+    kernel_program_show(&worker.mounts.vfs, &self->program);
     return start_guest(self, options);
 }
 

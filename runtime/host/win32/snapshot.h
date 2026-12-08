@@ -98,6 +98,10 @@ int windows_snapshot_control(HANDLE take, const WindowsSnapshotProcess *process,
 // (KernelSnapshotRestore.thread) and adds it to `threads`, which must then hold one at least;
 // `translator` is the engine's (abi/isa_policy.h), and *isa the instruction set to hold the guest
 // to, as it was held. NULL, or what failed (in `message` when it is the snapshot's).
+// The guest machine of member `index` of the snapshot `file` (the only one of a snapshot of one
+// process), from its header, without restoring anything: what picks the worker's engine. The file
+// stays open. 0, or a negative errno.
+int windows_snapshot_machine(HANDLE file, unsigned index, GuestMachine *machine);
 const char *windows_snapshot_restore_member(HANDLE file, unsigned index, const WindowsSnapshotProcess *process,
                                      const char *remap, const GuestIsaTranslator *translator,
                                      int (*thread)(KernelSnapshotRestore *, const KernelSnapshotThreadRecord *, KernelTask **),
