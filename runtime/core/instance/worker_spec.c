@@ -13,6 +13,8 @@ int worker_spec_from_run(const RunSpec *spec, char *const *caller, WorkerSpec *o
         if (run_strings_add(&out->debug, spec->debug.items[i])) goto fail;
     for (size_t i = 0; i < spec->argv.count; ++i)
         if (run_strings_add(&out->argv, spec->argv.items[i])) goto fail;
+    for (size_t i = 0; out->restore && i < spec->remap.count; ++i)
+        if (run_strings_add(&out->remap, spec->remap.items[i])) goto fail;
     if (!out->restore && run_spec_environment(spec, caller, &out->env)) goto fail;
     return 0;
 fail:
@@ -71,6 +73,7 @@ int worker_spec_encode(const WorkerSpec *spec, char **out, size_t *size) {
     put_all(&bytes, "env", &spec->env);
     put_all(&bytes, "arg", &spec->argv);
     if (spec->restore) put(&bytes, "restore", NULL);
+    put_all(&bytes, "remap", &spec->remap);
     if (bytes.failed) {
         free(bytes.data);
         return -1;
@@ -102,7 +105,8 @@ int worker_spec_decode(char *data, size_t size, WorkerSpec *out, char *message, 
                               : !strcmp(entry, "dns") ? &out->dns : NULL;
         RunStrings *list = !strcmp(entry, "debug") ? &out->debug
                            : !strcmp(entry, "env") ? &out->env
-                           : !strcmp(entry, "arg") ? &out->argv : NULL;
+                           : !strcmp(entry, "arg") ? &out->argv
+                           : !strcmp(entry, "remap") ? &out->remap : NULL;
         bool *flag = !strcmp(entry, "allow-setuid") ? &out->allow_setuid : !strcmp(entry, "restore") ? &out->restore : NULL;
         int wrong;
         if (single) wrong = !value || *single;
@@ -127,6 +131,10 @@ int worker_spec_decode(char *data, size_t size, WorkerSpec *out, char *message, 
         worker_spec_free(out);
         return refuse(message, capacity, out->restore ? "a restore with a program" : "no program to run", NULL);
     }
+    if (out->remap.count && !out->restore) {
+        worker_spec_free(out);
+        return refuse(message, capacity, "a remap without a restore", NULL);
+    }
     return 0;
 }
 
@@ -134,5 +142,6 @@ void worker_spec_free(WorkerSpec *spec) {
     free(spec->debug.items);
     free(spec->env.items);
     free(spec->argv.items);
-    spec->debug = spec->env = spec->argv = (RunStrings){0};
+    free(spec->remap.items);
+    spec->debug = spec->env = spec->argv = spec->remap = (RunStrings){0};
 }

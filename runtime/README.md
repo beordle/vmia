@@ -135,7 +135,7 @@ Linux uses the same guest ABI and test ELF against the native tty driver as a re
 
 ### Simulated USB camera
 
-The simulated capture slot starts empty. `vmia device NAME camera-attach` and `vmia device NAME camera-detach` reach the instance that `vmia run --name NAME` started, on Linux x86-64 and Windows; macOS's instances have no names yet (refactor/31-cli.md, section 7, step 4). Attaching publishes the guest's `/dev/video0` and its sysfs entries, then sends a kernel-subsystem `video4linux` event through netlink. The device exposes V4L2 `read()` capture of generated YUYV frames. A guest's udev service is responsible for processing rules and publishing its own userspace events.
+The simulated capture slot starts empty. `vmia device NAME camera-attach` and `vmia device NAME camera-detach` reach the instance that `vmia run --name NAME` started, on Linux x86-64, macOS and Windows. Attaching publishes the guest's `/dev/video0` and its sysfs entries, then sends a kernel-subsystem `video4linux` event through netlink. The device exposes V4L2 `read()` capture of generated YUYV frames. A guest's udev service is responsible for processing rules and publishing its own userspace events.
 
 On Windows x86-64 the commands are the same: name the instance and send them from a second terminal.
 

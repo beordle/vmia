@@ -82,64 +82,34 @@ int darwin_x86_watch_protect(uint64_t page, size_t size, int writable) {
     return mprotect((void *)(uintptr_t)page, size, PROT_READ | (writable ? PROT_WRITE : 0));
 }
 
-// A reservation may be reused by its guest, including holes left by munmap.
-static int reserved(uint64_t start, uint64_t end, uint64_t low, uint64_t high) {
-    if (end <= low || start >= high || low == high) return 0;
-    return start >= low && end <= high ? 1 : -1;
-}
+// ---- The host's side of core/mm/mm.h: guest mappings are host mappings at the same addresses -------
+//
+// The space follows core's layout (core/mm/mm.h), as the Linux and Windows workers' do, so that a
+// snapshot restores here what they took and they what this worker took: guest memory goes in the
+// arena, which is the guest's alone; below it and above it the host shares the window (dyld,
+// Rosetta's runtime, the worker's heap and stacks: MmSpace.shared_high, shared_low), where core
+// claims each piece the guest has nothing in before it replaces anything, and unmaps only the guest's
+// own mappings. What is left here are the three primitives: a mapping that replaces nothing, one
+// that replaces what the guest had, and an unmap.
 
-// A fixed replacement can cover both guest mappings and holes. Reserve each hole without
-// overwriting any host allocation before the single MAP_FIXED call touches existing mappings.
-static int visit_holes(const GuestMemory *memory, uint64_t start, uint64_t end, int reserve,
-                       uint64_t *stopped) {
-    while (start < end) {
-        size_t index;
-        if (mm_find_region(memory, start, &index)) {
-            GuestRegion region = memory->regions[index];
-            start = region.start.value + region.size;
-            continue;
-        }
-        uint64_t next = end;
-        for (size_t i = 0; i < memory->region_count; ++i) {
-            uint64_t region_start = memory->regions[i].start.value;
-            if (region_start > start && region_start < next) next = region_start;
-        }
-        if (reserve) {
-            mach_vm_address_t address = start;
-            kern_return_t status = mach_vm_allocate(mach_task_self(), &address, next - start, VM_FLAGS_FIXED);
-            if (status != KERN_SUCCESS || address != start) {
-                if (status == KERN_SUCCESS) mach_vm_deallocate(mach_task_self(), address, next - start);
-                *stopped = start;
-                return -LINUX_EEXIST;
-            }
-        } else {
-            mach_vm_deallocate(mach_task_self(), start, next - start);
-        }
-        start = next;
-    }
-    return 0;
+// [start, start + size) taken for the guest without replacing anything: -LINUX_EEXIST where anything,
+// the host's or the guest's, is mapped there.
+static int claim(uint64_t start, uint64_t size) {
+    mach_vm_address_t address = start;
+    kern_return_t status = mach_vm_allocate(mach_task_self(), &address, size, VM_FLAGS_FIXED);
+    if (status == KERN_SUCCESS && address == start) return 0;
+    if (status == KERN_SUCCESS) mach_vm_deallocate(mach_task_self(), address, size);
+    return status == KERN_NO_SPACE || status == KERN_SUCCESS ? -LINUX_EEXIST : -LINUX_ENOMEM;
 }
 
 static int map(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
                const MmSource *source, uint64_t offset) {
     if (start < space->low || start >= space->high || size > space->high - start) return -LINUX_ENOMEM;
     if (offset > INT64_MAX) return -LINUX_EOVERFLOW;
-    const DarwinX86Memory *address_space = space->context;
-    const MmSpace *arena = &address_space->space;
-    uint64_t end = start + size;
-    int arena_range = reserved(start, end, arena->low, arena->high);
-    int fixed_range = reserved(start, end, address_space->fixed_start,
-                               address_space->fixed_start + address_space->fixed_size);
-    if (arena_range < 0 || fixed_range < 0) return -LINUX_ENOMEM;
-    int outside = !arena_range && !fixed_range;
-    if (outside) {
-        if (!(flags & MM_REPLACE) && !mm_range_free(space->memory, start, size)) return -LINUX_EEXIST;
-        uint64_t stopped;
-        int error = visit_holes(space->memory, start, end, 1, &stopped);
-        if (error) {
-            visit_holes(space->memory, start, stopped, 0, NULL);
-            return error;
-        }
+    int claimed = !(flags & MM_REPLACE);
+    if (claimed) {
+        int error = claim(start, size);
+        if (error) return error;
     }
     int live_file = source && !(flags & MM_SHARED);
     int map_flags = MAP_FIXED | (flags & MM_SHARED || live_file ? MAP_SHARED : MAP_PRIVATE) |
@@ -150,7 +120,7 @@ static int map(const MmSpace *space, uint64_t start, uint64_t size, unsigned acc
                         source ? (int)source->host_file : -1, (off_t)offset);
     if (mapped == MAP_FAILED) {
         int error = -linux_errno_from_posix(errno);
-        if (outside) visit_holes(space->memory, start, end, 0, NULL);
+        if (claimed) mach_vm_deallocate(mach_task_self(), start, size);
         return error;
     }
     if (live_file && mach_vm_protect(mach_task_self(), start, size, TRUE, VM_PROT_READ) != KERN_SUCCESS) {
@@ -160,29 +130,10 @@ static int map(const MmSpace *space, uint64_t start, uint64_t size, unsigned acc
     return 0;
 }
 
+// core passes only what is the guest's (core/mm/mm.c, unmap_guest).
 static int unmap(const MmSpace *space, uint64_t start, uint64_t size) {
-    const DarwinX86Memory *address_space = space->context;
-    const MmSpace *arena = &address_space->space;
-    uint64_t end = start + size;
-    int arena_range = reserved(start, end, arena->low, arena->high);
-    int fixed_range = reserved(start, end, address_space->fixed_start,
-                               address_space->fixed_start + address_space->fixed_size);
-    if (arena_range < 0 || fixed_range < 0) return -LINUX_EINVAL;
-    if (arena_range || fixed_range) return map(space, start, size, 0, 0, NULL, 0);
-    for (size_t i = 0; i < space->memory->region_count; ++i) {
-        GuestRegion region = space->memory->regions[i];
-        uint64_t low = region.start.value, high = low + region.size;
-        if (low >= end) break;
-        if (high <= start) continue;
-        if (low < start) low = start;
-        if (high > end) high = end;
-        if (munmap((void *)(uintptr_t)low, high - low)) return -linux_errno_from_posix(errno);
-    }
-    GuestRegion stack = space->memory->stack;
-    if (stack.size && start <= stack.start.value && end >= stack.start.value + stack.size)
-        munmap((void *)(uintptr_t)(stack.start.value - space->memory->page_size),
-               stack.size + space->memory->page_size);
-    return 0;
+    (void)space;
+    return munmap((void *)(uintptr_t)start, size) ? -linux_errno_from_posix(errno) : 0;
 }
 
 static int protect(const MmSpace *space, uint64_t start, uint64_t size, unsigned access) {
@@ -233,6 +184,9 @@ static int advise(const MmSpace *space, uint64_t start, uint64_t size, uint64_t 
 
 static const MmHost darwin_host = {.map = map, .unmap = unmap, .protect = protect, .advise = advise};
 
+// The lowest guest address, as Linux's usual vm.mmap_min_addr (the Linux worker's too).
+#define GUEST_LOW UINT64_C(0x10000)
+
 // Discover the translated task's shared region to keep fixed-address allocation probes
 // within the virtual address space available to the guest.
 static uint64_t guest_address_limit(void) {
@@ -255,65 +209,40 @@ static uint64_t guest_address_limit(void) {
 }
 
 int darwin_x86_memory_init(DarwinX86Memory *address_space, GuestMemory *memory) {
-    // Leave room near the image for the shadow engine's code banks.
-    const size_t size = 512u << 20;
-    uint64_t start = 0;
-    for (size_t i = 0; i < 32; ++i) {
-        mach_vm_address_t candidate = MM_ARENA_PROGRAMS + i * (UINT64_C(1) << 30);
-        if (!mach_vm_allocate(mach_task_self(), &candidate, size, VM_FLAGS_FIXED)) {
-            start = candidate;
-            break;
-        }
-    }
-    if (!start) return -LINUX_ENOMEM;
-    if (mprotect((void *)(uintptr_t)start, size, PROT_NONE)) {
-        int error = -linux_errno_from_posix(errno);
-        munmap((void *)(uintptr_t)start, size);
-        return error;
-    }
+    uint64_t high = guest_address_limit();
+    if (high <= MM_ARENA_END) return -LINUX_ENOMEM;
     *address_space = (DarwinX86Memory){
-        .user_limit = guest_address_limit(),
-        .space = {.memory = memory, .low = start, .high = start + size, .use_window_arena = 1,
-                  .map_32bit_limit = UINT64_C(0x80000000), .host = &darwin_host, .context = address_space},
+        .space = {.memory = memory, .low = GUEST_LOW, .high = high, .shared_high = MM_ARENA,
+                  .shared_low = MM_ARENA_END, .map_32bit_limit = UINT64_C(0x80000000), .host = &darwin_host,
+                  .context = address_space},
     };
     return 0;
 }
 
 void darwin_x86_memory_destroy(DarwinX86Memory *address_space) {
-    const MmSpace *space = &address_space->space;
-    GuestMemory *memory = space->memory;
+    GuestMemory *memory = address_space->space.memory;
     if (!memory) return;
-    if (memory->stack.size) {
-        uint64_t guard = memory->stack.start.value - memory->page_size;
-        munmap((void *)(uintptr_t)guard, memory->stack.size + memory->page_size);
-    }
-    uint64_t fixed_start = address_space->fixed_start;
-    uint64_t fixed_end = fixed_start + address_space->fixed_size;
-    unsigned fixed_index = fixed_start > space->low;
-    uint64_t reserved_start[2], reserved_end[2];
-    reserved_start[fixed_index] = fixed_start;
-    reserved_end[fixed_index] = fixed_end;
-    reserved_start[!fixed_index] = space->low;
-    reserved_end[!fixed_index] = space->high;
-    for (size_t i = 0; i < memory->region_count; ++i) {
-        GuestRegion region = memory->regions[i];
-        uint64_t start = region.start.value, end = start + region.size;
-        // Region bookkeeping can coalesce adjacent mappings across reservation boundaries.
-        for (size_t j = 0; j < 2 && start < end; ++j) {
-            if (!reserved(start, end, reserved_start[j], reserved_end[j])) continue;
-            if (start < reserved_start[j])
-                munmap((void *)(uintptr_t)start, reserved_start[j] - start);
-            start = reserved_end[j];
-        }
-        if (start < end) munmap((void *)(uintptr_t)start, end - start);
-    }
-    if (address_space->fixed_size)
-        munmap((void *)(uintptr_t)address_space->fixed_start, address_space->fixed_size);
-    if (space->high > space->low)
-        munmap((void *)(uintptr_t)space->low, space->high - space->low);
+    for (size_t i = 0; i < memory->region_count; ++i)
+        munmap((void *)(uintptr_t)memory->regions[i].start.value, memory->regions[i].size);
+    if (memory->stack.size) munmap((void *)(uintptr_t)memory->stack.start.value, memory->stack.size);
     free(memory->regions);
-    *memory = (GuestMemory){.page_size = memory->page_size};
+    *memory = (GuestMemory){.page_size = memory->page_size, .objects = memory->objects};
     *address_space = (DarwinX86Memory){0};
+}
+
+int64_t darwin_x86_memory_map_stack(DarwinX86Memory *address_space, uint64_t size) {
+    const MmSpace *space = &address_space->space;
+    const unsigned permissions = GUEST_READ | GUEST_WRITE;
+    int64_t address = mm_place(space, 0, size, permissions, 0);
+    if (address < 0) return address;
+    // GuestMemory keeps the stack apart from the region list.
+    int error = mm_record_unmap(space->memory, (uint64_t)address, size);
+    if (error) {
+        munmap((void *)(uintptr_t)address, size);
+        return error;
+    }
+    space->memory->stack = (GuestRegion){.start = {(uint64_t)address}, .size = size, .permissions = permissions};
+    return address;
 }
 
 static int64_t map_guest(const MmSpace *space, const GuestFdTable *files, const uint64_t given[6]) {
@@ -337,67 +266,32 @@ static int64_t map_guest(const MmSpace *space, const GuestFdTable *files, const 
     return mm_map(space, args, &source);
 }
 
-static MmSpace guest_address_window(const DarwinX86Memory *address_space) {
-    MmSpace full = address_space->space;
-    full.low = UINT64_C(0x1000);
-    full.high = address_space->user_limit;
-    return full;
-}
-
 int darwin_x86_mmap_noreplace_collision(const DarwinX86Memory *address_space, const uint64_t args[6]) {
-    MmSpace full = guest_address_window(address_space);
-    return mm_mmap_noreplace_collision(&full, args);
+    return mm_mmap_noreplace_collision(&address_space->space, args);
 }
 
 int64_t darwin_x86_memory_call(DarwinX86Memory *address_space, const GuestFdTable *files,
                               GuestOperation op, const uint64_t args[6]) {
     const MmSpace *space = &address_space->space;
-    MmSpace full = guest_address_window(address_space);
-    // Keep the ELF arena close to the shadow code banks. Larger non-fixed mappings can use
-    // another part of the address space, reserved from the host as each mapping is placed.
-    MmSpace overflow = full;
-    overflow.low = space->high + (UINT64_C(1) << 31);
-    uint64_t overflow_end = overflow.low + (UINT64_C(1) << 36);
-    if (overflow_end < overflow.high) overflow.high = overflow_end;
     switch (op) {
-    case GUEST_MMAP: {
-        enum { MAP_FIXED_LINUX = 0x10, MAP_32BIT_LINUX = 0x40 };
-        if (args[3] & (MAP_FIXED_LINUX | LINUX_MAP_FIXED_NOREPLACE)) return map_guest(&full, files, args);
-        if (args[3] & MAP_32BIT_LINUX) {
-            MmSpace low = full;
-            low.low = UINT64_C(0x40000000);
-            low.high = low.map_32bit_limit;
-            return map_guest(&low, files, args);
-        }
+    case GUEST_MMAP:
 #ifdef VMIA_X86_COMPAT_UNICORN
         // A 64-bit loader can use an unconstrained anonymous allocation to reserve a
         // 32-bit image. Prefer guest addresses representable by either execution mode.
-        if (!args[0] && (args[3] & LINUX_MAP_ANONYMOUS)) {
-            MmSpace low = full;
-            low.low = UINT64_C(0x10000000);
-            low.high = low.map_32bit_limit;
-            int64_t result = map_guest(&low, files, args);
+        if (!args[0] && (args[3] & LINUX_MAP_ANONYMOUS) && !(args[3] & (0x10 | LINUX_MAP_FIXED_NOREPLACE))) {
+            uint64_t low_args[6] = {args[0], args[1], args[2], args[3] | 0x40 /* MAP_32BIT */, args[4], args[5]};
+            int64_t result = map_guest(space, files, low_args);
             if (result != -LINUX_ENOMEM) return result;
         }
 #endif
-        int64_t result = map_guest(space, files, args);
-        if (result == -LINUX_ENOMEM) result = map_guest(&overflow, files, args);
-        return result;
-    }
-    case GUEST_MUNMAP: return mm_unmap(&full, args[0], args[1]);
-    case GUEST_MPROTECT: return mm_protect(&full, args[0], args[1], args[2]);
-    case GUEST_MREMAP: {
-        enum { MREMAP_FIXED_LINUX = 2 };
-        if (args[3] & MREMAP_FIXED_LINUX) return mm_remap(&full, args);
-        int low_mapping = args[0] < full.map_32bit_limit;
-        MmSpace resize = low_mapping ? full : *space;
-        resize.high = low_mapping ? full.map_32bit_limit : overflow.high;
-        return mm_remap(&resize, args);
-    }
-    case GUEST_MSYNC: return mm_sync(&full, args[0], args[1], args[2]);
-    case GUEST_MADVISE: return mm_advise(&full, args[0], args[1], args[2]);
-    case GUEST_MINCORE: return mm_mincore(&full, args[0], args[1], args[2]);
-    case GUEST_BRK: return (int64_t)mm_brk(space, address_space->heap_start, &address_space->brk, args[0]);
+        return map_guest(space, files, args);
+    case GUEST_MUNMAP: return mm_unmap(space, args[0], args[1]);
+    case GUEST_MPROTECT: return mm_protect(space, args[0], args[1], args[2]);
+    case GUEST_MREMAP: return mm_remap(space, args);
+    case GUEST_MSYNC: return mm_sync(space, args[0], args[1], args[2]);
+    case GUEST_MADVISE: return mm_advise(space, args[0], args[1], args[2]);
+    case GUEST_MINCORE: return mm_mincore(space, args[0], args[1], args[2]);
+    case GUEST_BRK: return (int64_t)mm_brk(space, address_space->brk_start, &address_space->brk, args[0]);
     default: return -LINUX_ENOSYS;
     }
 }

@@ -151,6 +151,8 @@ bool run_spec_empty_root(const RunSpec *spec);
 // (KernelSnapshotRestore.remap): one list with commas between, in *out, which the caller frees;
 // NULL for none. Returns 0, or -1 when memory runs out.
 int run_spec_remap(const RunSpec *spec, char **out);
+// The same of any such list (a WorkerSpec's, core/instance/worker_spec.h).
+int run_strings_remap(const RunStrings *remap, char **out);
 
 // Where a guest with a display finds it, where the instance makes it (a host whose guests' sockets
 // are the instance's: refactor/40-display.md): the Wayland socket $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY,

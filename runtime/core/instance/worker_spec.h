@@ -11,6 +11,7 @@
 // keys, in any order but `arg`'s, `env`'s and `debug`'s among themselves:
 //   user=UID[:GID]   allow-setuid   trace=CATEGORIES   cpu=BASELINE   insn-policy=POLICY
 //   egress=SETTING   dns=RULES      debug=KEY[=VALUE]  env=NAME=VALUE arg=WORD   restore
+//   remap=/GUEST (a restore's only)
 // A value is everything after the first "="; it may hold more of them. Nothing but the launcher
 // writes these bytes, but a worker refuses what it does not know rather than guess.
 
@@ -28,6 +29,7 @@ typedef struct {
     RunStrings env;   // NAME=VALUE: the first program's whole environment
     RunStrings argv;  // the first program and its arguments; empty for a restore
     bool restore;     // the process goes on from the snapshot the worker is handed
+    RunStrings remap; // a restore's: the mounts it takes whatever the snapshot recorded (RunSpec.remap)
 } WorkerSpec;
 
 // The worker's part of `spec`, with the first program's environment made from `caller` (the

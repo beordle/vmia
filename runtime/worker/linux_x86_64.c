@@ -6,7 +6,7 @@
 // which the command line filled in (cli/command.h). It reads no environment variable.
 //
 // A name (--name) puts the instance's control channel at STATE_DIR/run/NAME
-// (host/linux/control.h), on which it takes commands such as "snapshot"; a snapshot continues in
+// (host/posix/control.h), on which it takes commands such as "snapshot"; a snapshot continues in
 // another instance with `vmia restore` (see "Snapshots" below).
 //
 // --insn-policy sets what the engine does with host-revealing instructions
@@ -82,7 +82,7 @@
 // at a system call (exit_thread) or a safe point (end_thread).
 
 #include "../host/linux/broker.h"
-#include "../host/linux/control.h"
+#include "host/posix/control.h"
 #include "../host/linux/syscall_filter.h"
 #include "core/instance/control.h"
 #include "core/instance/launch.h"
@@ -284,7 +284,7 @@ static struct {
     GuestCpuModel cpu; // what the guest is shown of its CPU (configure_engine)
     GuestCpuAux cpu_aux;
     char cpu_features[1024];
-    LinuxControlName control_name; // --name, until the broker has it (take_name)
+    PosixControlName control_name; // --name, until the broker has it (take_name)
     int test_hooks;        // --debug test-hooks: the test-only operation (GUEST_TEST_HANDLE) answers
     // The host's controlling terminal as the table knows it (kernel_terminal_inherit), whose
     // signals reach only its guest foreground group (linux_signals_catch); 0 when the guest does not have it.
@@ -776,7 +776,7 @@ static _Noreturn void exit_process(WorkerProcess *self, int status) {
     // The instance ends with its first process (host/linux/broker.h): what it shared is complete now.
     if (self->process.pid == 1) linux_shadow_share_keep();
     // The in-process broker's name goes with the host process (the broker process removes its own).
-    linux_control_release(&worker.control_name);
+    posix_control_release(&worker.control_name);
     kernel_builtin_exit(&worker.mounts.vfs);
     kernel_tmpfs_rights_exit(&worker.instance.instance);
     host_leak_check(); // a leak-checking build's report (host/linux/leak_check.h)
@@ -1774,7 +1774,7 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
 static void resume_snapshot(void *host, int end) {
     WorkerProcess *self = host;
     if (end) {
-        linux_control_release(&worker.control_name); // the in-process broker's name (take_name)
+        posix_control_release(&worker.control_name); // the in-process broker's name (take_name)
         _exit(0);
     }
     kernel_snapshot_resume(&self->control_task);
@@ -1784,7 +1784,7 @@ static void resume_snapshot(void *host, int end) {
 // as SIGKILL ends pid 1. The client has its answer.
 static void stop_instance(void *host) {
     (void)host;
-    linux_control_release(&worker.control_name);
+    posix_control_release(&worker.control_name);
     kill(getpid(), SIGKILL);
 }
 
@@ -1812,7 +1812,7 @@ static int exec_command(void *host, const ControlStream *stream, char *message, 
     void *request;
     size_t size;
     int streams[3];
-    int error = linux_control_take_request(client, &request, &size, streams);
+    int error = posix_control_take_request(client, &request, &size, streams);
     if (error) {
         snprintf(message, capacity, "cannot read the request (%d)", error);
         return error;
@@ -1844,8 +1844,8 @@ static void *control_main(void *argument) {
     for (;;) {
         int client;
         char line[CONTROL_LINE_BYTES];
-        if (linux_control_take(pair, &client, line)) return NULL;
-        ControlStream stream = linux_control_stream(&client);
+        if (posix_control_take(pair, &client, line)) return NULL;
+        ControlStream stream = posix_control_stream(&client);
         kernel_control_serve_command(&stream, line, &host);
         close(client);
     }
@@ -1855,10 +1855,10 @@ static void *control_main(void *argument) {
 // (host/linux/broker.h).
 static void take_name(void) {
     const RunSpec *spec = worker.spec;
-    worker.control_name = (LinuxControlName){.listener = -1, .directory = -1};
+    worker.control_name = (PosixControlName){.listener = -1, .directory = -1};
     if (!spec->name) return;
     char message[256];
-    if (linux_control_listen(spec->state_dir, spec->name, &worker.control_name, message, sizeof(message)))
+    if (posix_control_listen(spec->state_dir, spec->name, &worker.control_name, message, sizeof(message)))
         fail_setting("--name", message);
 }
 
@@ -1879,7 +1879,7 @@ static void *control_client_main(void *argument) {
     const ControlHost host = {take_snapshot, resume_snapshot, stop_instance, other_command, self, exec_command};
     struct timeval patience = {.tv_sec = 30}, forever = {0};
     setsockopt(client.client, SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof(patience));
-    ControlStream stream = linux_control_stream(&client.client);
+    ControlStream stream = posix_control_stream(&client.client);
     char line[CONTROL_LINE_BYTES];
     if (!kernel_control_read_command(&stream, line)) {
         setsockopt(client.client, SOL_SOCKET, SO_RCVTIMEO, &forever, sizeof(forever));
@@ -1896,7 +1896,7 @@ static void *control_client_main(void *argument) {
 static void *control_listen_main(void *argument) {
     WorkerProcess *self = argument;
     for (;;) {
-        int fd = accept4(worker.control_name.listener, NULL, NULL, SOCK_CLOEXEC);
+        int fd = posix_control_accept(worker.control_name.listener);
         if (fd < 0) {
             if (errno == EINTR || errno == ECONNABORTED || errno == EAGAIN) continue;
             if (errno != EMFILE && errno != ENFILE) return NULL;
@@ -2164,25 +2164,7 @@ int instance_list_devices(void) {
     return INSTANCE_FAILED;
 }
 
-typedef struct {
-    void (*each)(void *context, const InstanceListed *listed);
-    void *context;
-} Listing;
-
-static void list_one(void *context, const LinuxControlListed *listed) {
-    const Listing *listing = context;
-    listing->each(listing->context, &(InstanceListed){.name = listed->name, .pid = listed->pid});
-}
-
-int instance_list(const char *state_dir, void (*each)(void *context, const InstanceListed *listed), void *context) {
-    Listing listing = {each, context};
-    return linux_control_list(state_dir, list_one, &listing) ? CONTROL_BROKEN : CONTROL_OK;
-}
-
-int instance_request(const char *state_dir, const char *name, const char *command, const char *file, char *message,
-                     size_t capacity) {
-    return linux_control_request(state_dir, name, command, file, message, capacity);
-}
+// instance_list and instance_request are host/posix/instance_control.c's.
 
 int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) {
     RunStrings environment;
@@ -2210,7 +2192,7 @@ int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) 
     const int streams[3] = {input, STDOUT_FILENO, STDERR_FILENO};
     char message[CONTROL_MESSAGE_BYTES + 64];
     int32_t status = 0;
-    int result = linux_control_exec(state_dir, name, request, size, streams, &status, message, sizeof(message));
+    int result = posix_control_exec(state_dir, name, request, size, streams, &status, message, sizeof(message));
     if (!spec->interactive) close(input);
     free(request);
     if (result == CONTROL_OK) return kernel_control_shell_status(status);

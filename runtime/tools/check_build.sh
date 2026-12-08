@@ -35,7 +35,9 @@
 # L  Linux x86-64 worker builds and runs guest programs (x86-64 Linux host; zig builds the guest
 #    programs), tools/globals.txt says whose each of its writable globals is
 #    (tools/check_globals.sh), and gdb and lldb debug guests through --debug gdb=PORT
-#    (tests/vdebug/run.sh; with VMIA_TEST_ROOTFS and either, else it says it skipped). Skipped on
+#    (tests/vdebug/run.sh; with VMIA_TEST_ROOTFS and either, else it says it skipped); and the
+#    by-hand migration between hosts (tests/migrate/hosts.sh) freezes and restores its guests with
+#    this worker on both sides, as a Mac carries them to and from the Rosetta worker. Skipped on
 #    other machines.
 # V  vmia.wasm builds (tools/build_wasm.sh, zig; refactor/34-wasm.md, M2), with -Werror, and runs guest
 #    commands of VMIA_TEST_ROOTFS in Node through runtime/embed/js/ with the native answers
@@ -188,6 +190,7 @@ tests/linux/known_failures.sh       LS
 tests/linux/*                       LK
 tests/leak/*                        K
 tests/net/*                         LN
+tests/migrate/hosts.sh              L
 tests/migrate/*                     M
 tests/snapshot-compat/*             R
 tests/external/*                    U
@@ -577,6 +580,11 @@ check_L() {
         elif ! sh "$runtime/tools/check_globals.sh" "$out/L/obj" >>"$out/L.log" 2>&1; then
             grep '^check_globals' "$out/L.log" | sed 's/^/    /'
             fail L "the scope of the worker's globals (tools/globals.txt)"
+        elif ! { rm -rf "$out/L/hosts" && ZIG="$zig" sh "$runtime/../tests/migrate/hosts.sh" prepare "$out/L/hosts" &&
+                 sh "$runtime/../tests/migrate/hosts.sh" freeze "$out/L/vmia" "$out/L/hosts" &&
+                 sh "$runtime/../tests/migrate/hosts.sh" restore "$out/L/vmia" "$out/L/hosts"; } >"$out/L.hosts.log" 2>&1; then
+            sed 's/^/    /' "$out/L.hosts.log" | tail -n 40
+            fail L "migration between hosts, by hand (tests/migrate/hosts.sh)"
         elif [ -z "${VMIA_TEST_ROOTFS:-}" ]; then
             echo "    vdebug: skipped (no VMIA_TEST_ROOTFS)"
             pass L
