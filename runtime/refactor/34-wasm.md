@@ -145,6 +145,33 @@ wasm 没有 `mprotect`。恒等映射还带来两个额外的问题：地址 0 �
 
 V8 用 `mprotect` 在可写和可执行之间切换代码页，这给了作废翻译的明确时机。原生 vmia 已经在跑 Bun（JavaScriptCore，`perf-jsc.md`）和 Electron（26-shared-images 开头）。
 
+### 4.5.1 页：只增不减的内存里怎么申请和复用（已做）
+
+wasm 内存只有 `memory.grow`，没有退还：一页被碰过，浏览器就一直算它，直到页面关掉。iOS（Safari、微信里的
+WKWebView）按页面碰过的内存结束页面（"此网页已刷新，因为出现问题"）。所以在 wasm 上，**成本是同一时刻碰过的页**，
+不是映射了多少、也不是线性内存有多长（V8 里长出来没碰的页不算 RSS；JSC 应当一样，没在 iOS 上验证）。
+
+现在的实现不是第 4.1 节的"每进程一块 wasm 内存"，而是一块内存里每个进程一个 `WASM_SPACE_BYTES`（128 MiB）的窗口
+（`host/wasm/memory.h`）。在这个模型里，申请和复用是这样的：
+
+- **申请：不碰就不花钱。**新的页从 `memory.grow` 拿（`wasm_memory_fresh`），保证是零，不再 `calloc`（它会把整块
+  写一遍零）。实例的共享状态（`KernelInstanceShared`）就是这样拿的："全零即为空"本来就是它的约定（`instance.h`）。
+- **复用：一个逻辑页池。**结束的进程的窗口不还给 malloc，而是进窗口池，下一个进程直接拿，连同每页"是不是零"的位图
+  （`WasmSpace.zero`）。映射零页时只清零不是零的页；fork 只复制不是零的页（`MmHost.untouched`，判据就是内容全零：
+  孩子的映射在那里本来就是零）。浏览器算的，跟着 guest 真正写过的页走。
+- **池子按宿主定大小**（`host/<os>/host_instance_limits.h`）：原生宿主的共享内存是碰到才提交，pipe、socket 数据
+  的池子按 Linux 的量给；wasm 上它们是线性内存的一部分，给一个人用的 shell 的量（pipe 16 MiB 等）。满了就是 Linux
+  自己的资源用尽时的行为（`ENOBUFS`、pipe 写等待）。
+
+实测（Node 22，x86-64 Linux，进程 RSS；Node 自己空载 36 MiB）：`busybox true` 416 → 111 MiB，六次 `ls / | wc -l`
+482 → 159 MiB，`md5sum /bin/busybox` 418 → 105 MiB。降下来的主要是实例共享状态不再被 `calloc` 整块写零（314 MiB，
+其中 pipe 池 128 MiB、loopback/unix 数据 80 MiB、wasm 用不到的共享翻译索引 32 MiB）。
+
+**没做到的是真正的退还**：碰过的页留在窗口里，只能给下一个进程用；同时活着的进程多，窗口就多（每个 128 MiB 地址，
+碰过多少算多少）。真正的退还要第 4.1 节的形状：每个进程一块自己的 `WebAssembly.Memory`，进程结束整块丢掉，浏览器
+回收；加上第 4.4 节的软件页保护，guest 页经表映射到池里任意一页，munmap 和 `MADV_DONTNEED` 才能把页还回池子，
+fork 才能写时复制。那一步要改翻译出的代码的访存（multi-memory 或查表），是这里之后的方向。
+
 ### 4.6 编译成 wasm 的 guest 库（不在本期）
 
 gex 把 Wine、Mesa、Xwayland 直接编译成 wasm，只翻译 Windows 程序自己的代码。这是性能上最大的杠杆，前提有两个：

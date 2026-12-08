@@ -48,15 +48,24 @@ typedef struct {
     unsigned char *base;
     uint64_t low, high;
     uint64_t brk_start, brk;
+    uint64_t *zero;             // a bit a 4 KiB page of the window: it is zero (memory.c, "The windows' pages")
     const WasmCodeWatch *watch; // NULL: nobody
     void *watch_context;
 } WasmSpace;
 
-// An empty space of WASM_SPACE_BYTES with the guest's pages of `page_size` bytes. 0 or -ENOMEM.
+// `bytes` of fresh memory, zeroed and never touched: new pages of the module's memory (memory.grow),
+// which a wasm memory gives zeroed, as the instance's shared memory must be (core/instance/instance.h,
+// "Zeroed is empty"): a page then costs the browser nothing until something is put in it, where
+// calloc's memset would touch every page. Never given back, as the module's memory never is. NULL
+// when the memory cannot grow so far.
+void *wasm_memory_fresh(size_t bytes);
+// An empty space of WASM_SPACE_BYTES with the guest's pages of `page_size` bytes: a window an ended
+// process gave back (wasm_space_destroy), or fresh pages. 0 or -ENOMEM.
 int wasm_space_init(WasmSpace *space, size_t page_size);
 // Unmaps everything (execve), keeping the window.
 void wasm_space_reset(WasmSpace *space);
-// Gives the window back, with the region list.
+// Gives the window back, with the region list: to the pool the next process's comes from; a wasm
+// memory never shrinks, so the window's pages are used again (memory.c, "The windows' pages").
 void wasm_space_destroy(WasmSpace *space);
 // The space as core/mm/mm.h changes it.
 MmSpace wasm_space_view(WasmSpace *space);

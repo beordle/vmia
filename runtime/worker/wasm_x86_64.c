@@ -1667,7 +1667,7 @@ int instance_start(const RunSpec *spec) {
     guest_cpu_features_text(&worker.cpu, worker.cpu_features, sizeof(worker.cpu_features));
 
     // The instance: its state is this module's alone (zeroed is empty), and every process is here.
-    worker.shared = calloc(1, sizeof(*worker.shared));
+    worker.shared = wasm_memory_fresh(sizeof(*worker.shared));
     if (!worker.shared) return fail("no memory for the instance");
     if (kernel_local_instance_init(&worker.instance, worker.shared, 1, &table_host, kernel_wake_host(), NULL))
         return fail("cannot make the instance");
