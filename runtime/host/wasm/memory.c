@@ -11,13 +11,19 @@ static WasmSpace *space_of(const MmSpace *view) { return view->context; }
 
 static unsigned char *at(const MmSpace *view, uint64_t guest) { return space_of(view)->base + guest; }
 
+// What of [start, start + size) the code watch knew is no longer so (memory.h).
+static void changed(const MmSpace *view, uint64_t start, uint64_t size) {
+    const WasmSpace *space = space_of(view);
+    if (space->watch) space->watch->changed(space->watch_context, start, size);
+}
+
 // New memory: zeroes, or the file's bytes from `offset` on (zero past its end). The window is the
 // guest's alone, so there is never memory of the host's to keep (-EEXIST).
 static int host_map(const MmSpace *view, uint64_t start, uint64_t size, unsigned access, unsigned flags,
                     const MmSource *source, uint64_t offset) {
-    (void)access;
     if (source && (flags & MM_SHARED)) return -LINUX_ENODEV; // no shared file mappings (memory.h)
     if (source && !source->contents) return -LINUX_ENODEV;   // no host files to map
+    changed(view, start, size);
     unsigned char *to = at(view, start);
     uint64_t copied = 0;
     if (source && offset < source->length) {
@@ -25,16 +31,21 @@ static int host_map(const MmSpace *view, uint64_t start, uint64_t size, unsigned
         memcpy(to, (const unsigned char *)source->contents + offset, (size_t)copied);
     }
     memset(to + copied, 0, (size_t)(size - copied));
+    const WasmSpace *space = space_of(view);
+    // Execute permission is not the host's to see (mm_host_access): every private mapping of a file's
+    // bytes that cannot be written may be code.
+    if (source && space->watch && !(access & GUEST_WRITE))
+        space->watch->mapped(space->watch_context, start, size, source->contents, source->length, offset);
     return 0;
 }
 
 static int host_unmap(const MmSpace *view, uint64_t start, uint64_t size) {
-    (void)view, (void)start, (void)size; // no page protection: nothing to take away (memory.h)
+    changed(view, start, size); // no page protection: nothing else to take away (memory.h)
     return 0;
 }
 
 static int host_protect(const MmSpace *view, uint64_t start, uint64_t size, unsigned access) {
-    (void)view, (void)start, (void)size, (void)access;
+    if (access & GUEST_WRITE) changed(view, start, size); // code that may be written is not known
     return 0;
 }
 
@@ -42,6 +53,7 @@ static int host_protect(const MmSpace *view, uint64_t start, uint64_t size, unsi
 // host copied, as well: it keeps no file to read again).
 static int discard(const MmSpace *view, uint64_t start, uint64_t size, unsigned kind, unsigned access, void *context) {
     (void)kind, (void)access, (void)context;
+    changed(view, start, size);
     memset(at(view, start), 0, (size_t)size);
     return 0;
 }
@@ -52,6 +64,8 @@ static int host_advise(const MmSpace *view, uint64_t start, uint64_t size, uint6
 
 static int host_move(const MmSpace *view, uint64_t old, uint64_t old_size, uint64_t to, uint64_t new_size,
                      unsigned flags) {
+    changed(view, old, old_size);
+    if (to != old) changed(view, to, new_size);
     unsigned char *from = at(view, old), *into = at(view, to);
     uint64_t kept = old_size < new_size ? old_size : new_size;
     if (to != old) memmove(into, from, (size_t)kept);
