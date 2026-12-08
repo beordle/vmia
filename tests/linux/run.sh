@@ -74,6 +74,7 @@ sh "$runtime/tools/build_linux.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/window_fault.c" -o "$out/window_fault"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/window_fault.c" -o "$out/window_fault_pie"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/rw_whole.c" -o "$out/rw_whole"
 "${CC:-cc}" -O1 "$here/copy.c" -o "$out/copy"
 "${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
 # Blocking reads and writes that wait and are woken (runtime/refactor/34-wasm.md, section 7).
@@ -896,6 +897,15 @@ if selected shadow-tmpfile && ! cmp -s "$out/shadow-tmpfile-native.out" "$out/sh
     printf 'shadow-tmpfile: FAILED (output differs from the host kernel'"'"'s)\n'
     diff "$out/shadow-tmpfile-native.out" "$out/shadow-tmpfile.out" | head -n 10 | sed 's/^/    /'
     failed="$failed shadow-tmpfile-output"
+fi
+# How much one read or write moves where Linux moves it all (tests/linux/rw_whole.c): devices,
+# regular files and a blocking pipe write, against the host kernel's answer.
+expect shadow-rw-whole-native 0 "$out/rw_whole"
+expect shadow-rw-whole 0 $run --root / "$out/rw_whole"
+if selected shadow-rw-whole && ! cmp -s "$out/shadow-rw-whole-native.out" "$out/shadow-rw-whole.out"; then
+    printf 'shadow-rw-whole: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/shadow-rw-whole-native.out" "$out/shadow-rw-whole.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed shadow-rw-whole-output"
 fi
 # copy_file_range, sendfile and posix_fadvise (tests/linux/copy.c) as the host kernel answers them,
 # on a host directory (whose files the host copies between) and on the instance's /tmp (tmpfs).

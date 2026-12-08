@@ -2227,8 +2227,9 @@ static int64_t transfer_at_position(KernelFiles *files, GuestFdResource resource
     int64_t done = resumed > 0 ? resumed
         : writing ? guest_stream_writev(memory, resource, vectors, count, stream_transfer, files)
                   : guest_stream_readv(memory, resource, vectors, count, stream_transfer, files);
-    // The staging limit is not a short I/O result for regular files or blocking pipe writes.
-    // A blocking pipe write can also fill the available space partway through a staging chunk.
+    // The staging limit is not a short I/O result for regular files, for files that move all they
+    // are asked for (KernelFileOps.whole_transfers) or for blocking pipe writes. A blocking pipe
+    // write can also fill the available space partway through a staging chunk.
     size_t limit = guest_stream_limit(resource), wanted = 0;
     for (size_t index = 0; index < count; ++index) wanted += (size_t)vectors[index].length;
     KernelStat status;
@@ -2238,14 +2239,15 @@ static int64_t transfer_at_position(KernelFiles *files, GuestFdResource resource
     unsigned type = status.mode & MODE_TYPE;
     int blocking_pipe = writing && (type == MODE_FIFO || kernel_pty_file(&resource)) &&
                         !(guest_resource_open_flags(&resource) & KOPEN_NONBLOCK);
-    if (!blocking_pipe && (done != (int64_t)limit || type != MODE_REGULAR))
+    int whole = resource.ops && resource.ops->whole_transfers;
+    if (!blocking_pipe && (done != (int64_t)limit || (type != MODE_REGULAR && !whole)))
         return done;
     GuestIOVec *rest = malloc(count * sizeof(*rest));
     if (!rest) return done;
     memcpy(rest, vectors, count * sizeof(*rest));
     size_t first = 0, moved = (size_t)done;
     for (int64_t pass = done; pass > 0 && moved < wanted && (blocking_pipe || pass == (int64_t)limit);) {
-        if (blocking_pipe && kernel_current && kernel_signal_deliverable(kernel_current)) break;
+        if ((blocking_pipe || whole) && kernel_current && kernel_signal_deliverable(kernel_current)) break;
         // Skip what the last pass moved.
         for (size_t skip = (size_t)pass; skip && first < count; ++first) {
             if (rest[first].length > skip) {

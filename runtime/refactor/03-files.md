@@ -178,7 +178,10 @@ int (*host_mapping)(void *obj, HostMapSource *out);         // 阶段 4e 的 mem
 | win 宿主挂载的目录 | `windows/host_dir.c` | 给 `host_dir_file_ops` 补 `getdents` |
 | socket | `core/net/socket.c` | 现有函数，包装成 `KernelFileOps` 加 `KernelSocketOps` |
 
-4. 每张表里读写函数的缓冲区是**宿主内存**。guest 内存的校验和分块拷贝由 `core/` 负责（`core/file_io.c:8-69` 已有分块，上限 64 KiB）。
+4. 每张表里读写函数的缓冲区是**宿主内存**。guest 内存的校验和分块拷贝由 `core/` 负责（`core/file_io.c:8-69` 已有分块，上限 64 KiB）。分块是中转缓冲区的事，不是 guest 看到的短读写：普通文件、阻塞的 pipe 写，以及声明
+   `KernelFileOps.whole_transfers` 的文件（`/dev/zero`、`/dev/null`、`/dev/urandom`，Linux 的 `read_iter_zero`、
+   `write_null` 一次读写完，只因信号提前停）在一块满了之后接着下一块（`core/fd/sys_file.c`，
+   `transfer_at_position`；`tests/linux/rw_whole.c` 对照原生）。
 
 **不改行为。** `operation()` 里的 `case` 这一步还在，只是函数体改为调用新表里的函数。
 

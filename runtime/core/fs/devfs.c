@@ -199,6 +199,7 @@ static void device_close(void *object) {
 
 static const KernelFileOps device_ops = {
     .concurrent = 1,
+    .whole_transfers = 1,
     .scope = KSCOPE_PROCESS,
     .read = device_read,
     .write = device_write,
