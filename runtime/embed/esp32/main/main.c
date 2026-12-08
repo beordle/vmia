@@ -138,6 +138,10 @@ void app_main(void) {
             "echo -n 'uname: '; uname -a; "
             "echo -n 'date: '; date -u; "
             "echo -n 'root entries: '; ls / | wc -l; "
+            "echo -n 'net(http://example.com): '; "
+            "wget -T 8 -S -O - http://example.com/ 2>&1 | head -n 6; "
+            "echo -n 'net(http://1.1.1.1): '; "
+            "wget -T 8 -S -O /dev/null http://1.1.1.1/ 2>&1 | head -n 6; "
             "i=1; sum=0; while [ $i -le 10 ]; do sum=$((sum + i)); i=$((i + 1)); done; "
             "echo \"sum(1..10)=$sum\"; "
             "echo 'VMIA_ESP32_S3_PASS'",

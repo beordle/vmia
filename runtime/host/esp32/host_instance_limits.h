@@ -58,6 +58,9 @@
 #define HOST_SYSV_MSGMNI 16
 #define HOST_SYSV_SEMMNI 16
 #define HOST_SYSV_SHMMNI 16
+
+// Compact execve() argument/env scratch buffer (64 KiB vs 2 MiB desktop; saves ~3.9 MiB peak PSRAM).
+#define HOST_EXEC_ARG_BYTES (64u << 10)
 #define HOST_SYSV_SEMS 64
 #define HOST_SYSV_UNDO_VALUES 64
 #define HOST_SYSV_UNDOS 16
