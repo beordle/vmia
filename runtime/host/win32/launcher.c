@@ -43,7 +43,7 @@ typedef enum { SANDBOX_APPCONTAINER, SANDBOX_NONE } SandboxMode;
 typedef struct {
     WindowsWorkerOptions worker;
     SandboxMode sandbox;
-    int network; // the AppContainer's network capabilities: unless the egress setting is deny
+    int network; // the AppContainer's network capabilities: unless the egress setting is deny and no port is published
     int audio;
     int audio_stats; // --debug shadow-stats: host audio reports its counters too
     WindowsSerialConfig serial;
@@ -584,16 +584,17 @@ static int set_dns(Request *request, const char *setting) {
 }
 
 // The egress setting (--egress), and with it the AppContainer's network capabilities, which the
-// setting alone decides (kernel_egress_reaches_outside), as it does on every host: the guest
-// reaches the network directly unless told otherwise, and deny keeps the worker off it as well. A
-// restore without --egress keeps the snapshot's setting, which the worker applies.
-static int set_egress(Request *request, const char *setting) {
+// setting decides (kernel_egress_reaches_outside), as it does on every host: the guest reaches the
+// network directly unless told otherwise, and deny keeps the worker off it as well, but for the
+// ports it publishes (-p), which host clients connect to. A restore without --egress keeps the
+// snapshot's setting, which the worker applies.
+static int set_egress(Request *request, const char *setting, int publishes) {
     if (setting && !(request->egress = _strdup(setting))) return fail("out of memory");
     request->launch.worker.egress = request->egress;
     KernelEgressConfig egress;
     const char *message = kernel_egress_parse(request->egress, &egress);
     if (message) return fail("--egress: %s", message);
-    request->launch.network = kernel_egress_reaches_outside(&egress);
+    request->launch.network = kernel_egress_reaches_outside(&egress) || publishes;
     SecureZeroMemory(&egress.proxy, sizeof(egress.proxy));
     return 0;
 }
@@ -626,13 +627,15 @@ static int read_spec(const RunSpec *spec, Request *request) {
     launch->sandbox = strcmp(run_spec_sandbox(spec, &instance_host), "none") ? SANDBOX_APPCONTAINER : SANDBOX_NONE;
     worker->debugc = spec->debug.count;
     worker->debug = (char **)spec->debug.items;
+    worker->publishc = spec->publish.count; // the worker checks each (kernel_loopback_parse_publish)
+    worker->publish = (char **)spec->publish.items;
     launch->audio = spec->audio;
     launch->audio_stats = debug_option("shadow-stats") != NULL;
 
     int error = set_root(worker, spec);
     for (size_t index = 0; !error && index < spec->mount_count; ++index) error = add_mount(worker, &spec->mounts[index]);
     if (!error) error = set_serials(launch, spec);
-    if (!error) error = set_egress(request, spec->egress);
+    if (!error) error = set_egress(request, spec->egress, spec->publish.count != 0);
     if (!error && spec->dns) error = set_dns(request, spec->dns);
     if (!error && run_spec_remap(spec, &request->remap)) error = fail("out of memory");
     if (error) return error;
