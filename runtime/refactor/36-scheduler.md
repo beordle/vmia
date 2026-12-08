@@ -34,8 +34,9 @@
 ## 3. 运行队列和时间队列
 
 - **运行队列**：先进先出。每一步取队首跑一个时间片（`KernelSchedRun`，worker 实现）；时间片结束时按结果放回队尾、放进等待表，或者移除（`KERNEL_SLICE_GONE`：线程已经 `kernel_task_unlink`）。时间片多长由 worker 定（翻译代码里的回边计数，34-wasm 第 6.2 节）；公平性就是轮转。
-- **时间队列**（`KernelSchedTimer`，按截止时间排序的链表）：停下线程的 `deadline_ns`（调用自己的超时、`KICK_AGAIN_NS` 的再打断、`CLOCK_REALTIME` 睡眠的复查点），以及内核自己的定时器。到时的条目在两个时间片之间触发。`core/task/timer.c` 今天用 `HostThread.start` 开一个宿主线程，M:1 下改成时间队列的条目（第 7 节）。
-- **一步**（`kernel_sched_step`）的顺序：触发到时的条目 → 看冻结是否完成（完成回调可能解冻）→ 扫等待表，就绪的放进运行队列 → 跑队首。顺序不能换：前两件事都会让线程就绪，放在扫描之后，这一步就会以为没有可跑的线程而去空闲，没有截止时间时永远等下去。
+- **时间队列**（`KernelSchedTimer`，按截止时间排序的链表）：停下线程的 `deadline_ns`（调用自己的超时、`KICK_AGAIN_NS` 的再打断、`CLOCK_REALTIME` 睡眠的复查点），以及内核自己的定时器。到时的条目在两个时间片之间触发。进程的定时器（`core/task/timer.c`，31-timers 第 2.2 节）在 1:1 下是 `HostThread.start` 开的一个宿主线程，M:1 下（`KernelProcess.sched` 不为空）是时间队列的一个条目（`KernelTimers.due`）：设置定时器时放在"现在"，触发时投递到期的信号，再按最早的到期时间放回。到期和投递是两种模型共用的一份代码，只有"怎么等"不同。
+- **字监视**（`KernelSchedWatch`）：内核自己的、在 1:1 下由一个宿主线程睡在某个字上的东西，M:1 下变成"字不再是 `seen` 时在两个时间片之间触发一次"。现在只有一个：实例的中继（`core/event/wake.c` 的 relay，等门铃的 `ring`；`kernel_wake_use_sched`）。别的进程排给这个宿主进程的信号（进程内 fork 出来的子进程退出时给父进程的 `SIGCHLD`、`kill`）就是经它交到各进程手里的（`kernel_process_set_relay`）。中继的 service 要求定时再跑时，另放一个时间队列条目。
+- **一步**（`kernel_sched_step`）的顺序：触发到时的条目 → 触发字变了的监视 → 看冻结是否完成（完成回调可能解冻）→ 扫等待表，就绪的放进运行队列 → 跑队首。顺序不能换：前三件事都会让线程就绪，放在扫描之后，这一步就会以为没有可跑的线程而去空闲，没有截止时间时永远等下去。没有可跑的线程、却有监视的字在这一步里又变了（一个回调改了另一个监视的字）时，交给宿主的截止时间是"只看一眼"。
 
 ## 4. 空闲：一个宿主原语
 
@@ -76,12 +77,13 @@ worker 实现 `KernelSchedRun`：把一个线程跑一个时间片，按 1:1 线
 ## 7. 现状和留下的
 
 已做：
-- `core/sched/sched.{h,c}`：能力、模型选择、运行队列、时间队列、等待表的判定、`idle`、冻结。
+- `core/sched/sched.{h,c}`：能力、模型选择、运行队列、时间队列、字监视、等待表的判定、`idle`、冻结。
+- 内核自己的线程在 M:1 下都是调度器的条目：进程的定时器（`core/task/timer.c`，时间队列），实例的中继（`core/event/wake.c`，字监视）。原生宿主（1:1）照旧各开一个宿主线程，共用同一份到期、投递和中继的代码。
 - 分发器的分叉（`core/syscall.c`，`KernelTask.sched`、`KernelPark.away`、`kernel_park_resume`）；`kernel_signal_freeze_begin`、`kernel_signal_frozen`（`core/task/sys_signal.c`）。
-- `tests/core/test_sched.c`：一个宿主线程上的多个模拟线程，系统调用经真的分发器（`linux_x86_64_syscall`）。宿主的就地等待（`HostThread.wait_signal`、`wait_native`）一被调用测试就失败。覆盖：管道式等待被写者唤醒；futex 等待被 `FUTEX_WAKE` 唤醒（字没变）；`nanosleep` 和 futex 超时由时间队列结束；宿主资源由 `idle` 完成；信号让停着的等待以 `EINTR` 结束；调度器发起冻结，停着的调用以 `EINTR` 结束后重做，三个线程都停在安全点，`frozen` 恰好一次，解冻后全部完成；execve 停下，等在 guest 代码里、futex 里、管道里的线程结束后完成，它们的 waiter 一个不剩。所有线程都在等的 30 ms 里只有 `idle` 睡，时间片数有上限（没有空转）。
+- `tests/core/test_sched.c`：一个宿主线程上的多个模拟线程，系统调用经真的分发器（`linux_x86_64_syscall`）。宿主的就地等待（`HostThread.wait_signal`、`wait_native`）一被调用测试就失败。覆盖：管道式等待被写者唤醒；futex 等待被 `FUTEX_WAKE` 唤醒（字没变）；`nanosleep` 和 futex 超时由时间队列结束；宿主资源由 `idle` 完成；信号让停着的等待以 `EINTR` 结束；调度器发起冻结，停着的调用以 `EINTR` 结束后重做，三个线程都停在安全点，`frozen` 恰好一次，解冻后全部完成；execve 停下，等在 guest 代码里、futex 里、管道里的线程结束后完成，它们的 waiter 一个不剩。所有线程都在等的 30 ms 里只有 `idle` 睡，时间片数有上限（没有空转）。定时器：`setitimer` 的 `SIGALRM` 以 `EINTR` 结束 `pause`；周期 5 ms 的 POSIX 定时器的信号被 `sigtimedwait` 连取三次（`si_code` 为 `SI_TIMER`）；删掉之后不再来，条目触发一次后离开队列；进程结束后时间队列里没有它的条目；整个过程没有宿主线程（测试的宿主没有 `HostThread.start`）。字监视：字变了才触发，只触发一次。
 
 留下的：
-- **M2**：wasm worker（`worker/wasm32_x86_64.c`）实现第 6 节；解释器的时间片计数。`core/task/timer.c` 改成时间队列的条目。
+- **M2**：wasm worker（`worker/wasm_x86_64.c`）实现第 6 节；解释器的时间片计数。
 - **M4**：浏览器的 `idle` 是 JS 的事件循环，宿主资源是异步请求（`natives` 的含义从"可读可写"变成"请求已完成"）；宿主文件上的阻塞进入停下的窗口。宿主套接字已经拆开（06-hosts 6.1），主要的等待（`accept`、`connect`、`send`、还没收到字节的 `recv`）停在宿主 socket 的就绪上，交给调度器的 `natives`；浏览器里由中继的后端把它们变成请求。
 - **窗口外的等待**在 M:1 下仍会就地等（34-wasm 第 7.2 节"现状"的清单：宿主 TCP/UDP 剩下的几处、宿主锁、经暂存缓冲读到一半的 `read`）。wasm 的 `host_sync` 在锁被争用、条件变量被等待时立即停下并说明原因，所以这些地方在 M:1 下是响亮的失败，不是死锁。
 - **ptrace 停止**已拆成停前、停后两段（35 第 4 节）：停住的线程经 `kernel_signal_hold` 交回一个 `trace->wake` 上的字等待，调度器和别的停住的线程一样处理。

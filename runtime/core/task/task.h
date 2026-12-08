@@ -125,6 +125,11 @@ typedef struct KernelProcess {
     KernelLocks locks;
     // Its timers (core/task/timer.h): ITIMER_REAL and the POSIX timers, from their first use.
     struct KernelTimers *timers;
+    // The scheduler that runs its threads, all on one host thread (M:1, core/sched/sched.h), whose
+    // time queue then drives its timers; NULL where each thread has a host thread of its own (1:1),
+    // and the timers one too. The worker sets it for the processes it makes; a fork child in the
+    // same host process has its parent's (kernel_process_fork_state).
+    struct KernelSched *sched;
     // A guest process that ends while its host process goes on (refactor/22-single-process.md,
     // section 15; HostProc.end_alone): its wait status with KERNEL_PROCESS_END_SET once its end is
     // asked for (kernel_process_end_request), and whether its threads were told

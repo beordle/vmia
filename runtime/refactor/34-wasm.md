@@ -283,7 +283,7 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 
 另外：
 
-- **定时器线程**（`core/task/timer.c:237`，经 `HostThread.start` 开一个宿主线程）：M:1 下没有额外线程，改由调度器的时间队列驱动。时间队列已有（`KernelSchedTimer`），`timer.c` 还没改过去（M2）。
+- **定时器线程**（`core/task/timer.c`，1:1 下经 `HostThread.start` 开一个宿主线程）：M:1 下没有额外线程，由调度器的时间队列驱动（`KernelTimers.due`，`36-scheduler.md` 第 3 节）。实例的中继线程（`core/event/wake.c`）同样变成调度器的字监视。已做。
 - **锁**（`KernelMutex`）：单线程下没有竞争，前提是没有线程拿着锁停下。"停下、之后重做"天然满足：停下时调用栈已经全部退回去了。
 
 ### 7.3 公共部分
@@ -444,7 +444,7 @@ M2 停在这里：前端和解释器已经和 CPU 逐条对照过（37 第 8 节
 1. **x87**（37 第 10 节）。Alpine 的 busybox 一遇到浮点就用它：musl 的 `printf`/`strtod` 用 `long double`，`sleep 0.2`、`printf %.3f`、awk 的数字、`dd` 今天在解释器下以 SIGILL 结束（`FILD`、`FLD m64`、`FMULP`、`FSTP`、`FISTP`、`FLDCW`/`FNSTCW`、`FUCOMI` 一类）。要 80 位扩展精度的软件实现（按控制字的精度和舍入），加进差分测试的模板；`ls / | wc -l` 本身用不到。
 2. **wasm 的 worker**（`worker/wasm32_x86_64.c`，读 `RunSpec`，不读命令行）：一个 guest 线程的执行循环就是 `host/linux/interp_x86_64.c` 的 `interp_resume` 去掉宿主信号——wasm 里访存不会出宿主错，内存走 `IrMemory` 的回调或带界检查的直通区（guest 地址按第 4.1 节放进 wasm 内存的低 4 GiB，`delta` 是 wasm 内存里的基址）；系统调用经分发器返回 `KernelSliceEnd`，由 `kernel_sched_run`（`core/sched/sched.h`）在一个宿主线程上轮转全部 guest 线程，停下的调用之后重做（第 7 节）。
 3. **`host/wasm` 的其余原语**：今天只有锁和时钟（`host_sync.c`）。还要地址空间提供者（第 4 节）、`KernelSchedHost.idle`、文件（第 8.2 节）、标准输入输出和退出码，按第 8.1 节的导入接口由嵌入方实现（Node 里是一小段 JS）。
-4. **定时器线程**：`core/task/timer.c` 今天开宿主线程，M:1 下改成调度器的时间队列（第 7.2 节）。
+4. **定时器线程**：已做。`core/task/timer.c` 在 M:1 下是调度器时间队列的条目，中继是字监视（`36-scheduler.md` 第 3 节），1:1 照旧开线程，到期和投递是同一份代码。
 5. **预载的 rootfs**：嵌入方把 Alpine minirootfs 的 tar 交给 worker，在 core 的内存文件系统（tmpfs 或 indexfs）里展开成只读的根；不经宿主文件系统。
 6. **一个宿主进程里的多个 guest 进程**（`ls / | wc -l` 的管道就要 fork 两次）：`tools/globals.txt` 里 scope 为 `process` 的全局（`epoll.c` 的 `sleeping_holds`、`file_lock.c` 的 `table`、`fuse/dev.c` 的 `devices`、`lease.c` 的 `mine`、`perf.c` 的两个、`sysvipc.c` 的 `legacy`）要改成每个 guest 进程一份（22-single-process；全表在 `tools/globals.txt`）；fork 在 wasm 里没有写时复制，是把父进程的 guest 内存拷进新的一块（另一个实例的内存，或同一块内存里的另一个区域），进程表、管道和等待表留在共享的 core 里。
 7. **Node 里的验收**：`node vmia.mjs --root alpine.tar busybox sh -c 'ls / | wc -l'` 输出和原生的 17 一致，作为检查（像检查 V 一样，需要 zig 0.15.2 和 node）。
