@@ -1,7 +1,8 @@
 #include "core/task/sys_exec.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fd/sys_file.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -135,6 +136,35 @@ static int load(KernelFiles *files, KernelExec *exec) {
 int kernel_exec_open(KernelFiles *files, const char *path, size_t argc, char *const argv[], size_t envc,
                      char *const envp[], KernelExec *out) {
     return kernel_exec_file(files, NULL, path, argc, argv, envc, envp, out);
+}
+
+int kernel_exec_search(KernelFiles *files, const char *name, size_t argc, char *const argv[], size_t envc,
+                       char *const envp[], KernelExec *out) {
+    if (!*name) return -LINUX_ENOENT;
+    if (strchr(name, '/')) return kernel_exec_open(files, name, argc, argv, envc, envp, out);
+    const char *search = "/bin:/usr/bin";
+    for (size_t i = 0; i < envc; ++i)
+        if (!strncmp(envp[i], "PATH=", 5)) {
+            search = envp[i] + 5;
+            break;
+        }
+    // As execvp: a directory that does not hold the name, or that cannot be searched, is passed
+    // over; EACCES is the answer when no directory had it and one refused.
+    int denied = 0;
+    for (const char *directory = search;;) {
+        size_t length = strcspn(directory, ":");
+        char candidate[KERNEL_PATH_MAX];
+        int size = snprintf(candidate, sizeof(candidate), "%.*s%s%s", (int)length, directory, length ? "/" : "", name);
+        if (size > 0 && (size_t)size < sizeof(candidate)) {
+            int error = kernel_exec_open(files, candidate, argc, argv, envc, envp, out);
+            if (!error) return 0;
+            if (error == -LINUX_EACCES) denied = 1;
+            else if (error != -LINUX_ENOENT && error != -LINUX_ENOTDIR) return error;
+        }
+        if (!directory[length]) break;
+        directory += length + 1;
+    }
+    return denied ? -LINUX_EACCES : -LINUX_ENOENT;
 }
 
 int kernel_exec_file(KernelFiles *files, GuestFileDescription *file, const char *path, size_t argc,

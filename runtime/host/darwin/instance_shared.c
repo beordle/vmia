@@ -3,7 +3,7 @@
 #include "instance_jobs.h"
 #include "../posix/host_events.h"
 #include "../posix/ipc.h"
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/host_memory.h"
 #include "core/net/dialer.h"
 
@@ -167,7 +167,11 @@ void darwin_instance_shared_import(KernelLocalInstance *local) {
         for (int i = 0; i < count; ++i) {
             if (ids[i] == local->processes.self) continue;
             KernelPidRecord record;
-            if (kernel_ptable_get(&local->processes, ids[i], &record) || !record.host) continue;
+            // A process of this host process (a vfork child on one of its threads, or one it runs
+            // beside its own: refactor/22-single-process.md, section 15) ends in it, not as a host
+            // process the supervisor watches.
+            if (kernel_ptable_get(&local->processes, ids[i], &record) || !record.host || record.host == getpid())
+                continue;
             int error = import_child_exit(local, &record);
             if (error == ESRCH) {
                 // Not watched: gone once the supervisor no longer has it.

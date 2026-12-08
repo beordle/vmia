@@ -3,6 +3,8 @@
 
 // The guest threads of a Windows worker's process: each one's kernel task and tid, in a registry
 // that hands out tids and counts the threads. Each worker embeds a WindowsGuestThread in its own thread object.
+// A host process may run several guest processes (refactor/22-single-process.md, section 15): the
+// registry holds the threads of all of them, and counts them by the memory they run in.
 
 #include "core/event/futex.h"
 #include "core/task/task.h"
@@ -24,8 +26,8 @@ typedef struct WindowsGuestThread {
     struct WindowsGuestThread *next; // in the registry
 } WindowsGuestThread;
 
-// The process's first thread, whose tid is the pid: the registry's only one. What its task holds
-// already (the credentials and name kernel_process_start or kernel_process_forked gave it) stays;
+// A process's first thread, whose tid is the pid. What its task holds already (the credentials and
+// name kernel_process_start, kernel_process_forked or a fork in the host process gave it) stays;
 // the rest of `main` is the caller's to have zeroed.
 void windows_threads_start(WindowsGuestThread *main, KernelProcess *process);
 
@@ -35,7 +37,7 @@ void windows_threads_start(WindowsGuestThread *main, KernelProcess *process);
 uint32_t windows_thread_add(WindowsGuestThread *child, const WindowsGuestThread *parent, uint32_t tid);
 
 // `thread` leaves the registry, as when it exits or could not be started. Returns the number of
-// threads left; 0 means the process is over.
+// threads left that run in its process's memory; 0 means the process is over.
 unsigned windows_thread_remove(WindowsGuestThread *thread);
 
 // How many threads the process has.

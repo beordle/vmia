@@ -13,14 +13,19 @@ VMIA is a user-mode Linux runtime. A worker process translates the program's mac
 
 ## Try it
 
-On an x86-64 Linux machine with a C compiler:
+On an x86-64 Linux machine with a C compiler for musl (vmia is linked static against musl): zig
+0.15.2 (`pip install ziglang==0.15.2` or a release tarball; `ZIG=.../zig`), else Alpine's `cc` or
+musl-gcc (`apt install musl-tools`):
 
 ```sh
 sh runtime/tools/build_linux.sh /tmp/vmia
 curl -fsSL https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz \
   | (mkdir /tmp/alpine && tar -xz -C /tmp/alpine)
 /tmp/vmia/vmia run --root /tmp/alpine /bin/busybox cat /etc/alpine-release   # 3.21.3
+/tmp/vmia/vmia shell     # Alpine's login shell in /root; /root and installed packages persist in ~/.vmia
 ```
+
+`vmia shell` fetches and checks the Alpine minirootfs on first use; `vmia import /tmp/alpine.tar.gz` installs it from a file instead.
 
 The build takes about 20 seconds. Packaged builds for [macOS](#finder-app-on-apple-silicon-macos), [Windows](#standalone-alpine-on-windows-x86-64) and [Linux](#standalone-alpine-on-linux) are described below. Coding agents should start with [AGENTS.md](AGENTS.md), which also shows a snapshot and restore.
 

@@ -7,7 +7,9 @@
 // Windows process id, a host tid) and gets them back only to reach host processes and threads.
 
 #include "core/fd/fd_table.h"
+#include "core/instance/control.h"
 #include "core/instance/process_table.h"
+#include "core/task/program.h"
 #include "core/task/sys_exec.h"
 #include "core/task/sys_task.h"
 #include "core/task/task.h"
@@ -21,6 +23,31 @@ KernelProcessTable *kernel_process_table(const KernelProcess *process);
 // negative errno.
 int kernel_process_start(KernelTask *task, int64_t host, int64_t host_thread, const KernelExec *program);
 
+// A process that comes into the instance from outside it (vmia exec, core/instance/control.h),
+// before its worker exists: its pid, with no parent in the instance and in a session of its own, as
+// the first process has, which is how Linux shows a process that nsenter brings into a pid
+// namespace. Its worker takes the pid as a fork child does (kernel_process_forked); a host that
+// cannot start one lets go of it (kernel_ptable_discard). The pid, or a negative errno (-EAGAIN:
+// the table is full).
+int32_t kernel_process_reserve_outside(KernelProcessTable *table);
+
+// vmia exec's request (`request`, `size`: ControlExec's bytes), in the instance that takes it,
+// before the host starts the process's worker: the request is checked (kernel_control_exec_decode,
+// and its --user) and the process's pid reserved (kernel_process_reserve_outside). The pid, or a
+// negative errno with why in `message`, for the client.
+int32_t kernel_process_admit_outside(KernelProcessTable *table, const void *request, size_t size, char *message,
+                                     size_t capacity);
+
+// In the worker of that process, once it is guest process task->process->pid (kernel_process_forked)
+// with its mounts and standard streams, before its program: the request's credentials (--user's,
+// else the instance's first process's, kernel_cred_initial), its working directory (-w, else the
+// root), and its program, found in the request's PATH as execvp finds one (kernel_exec_search) into *program for
+// kernel_program_prepare. 0, or a negative errno with what failed in `message` ("-w DIR", or
+// "cannot run PROGRAM"): the worker reports it with the errno on its standard error, which is the
+// client's, and ends with status 125, as a first process whose program cannot run does.
+int kernel_process_enter_outside(KernelTask *task, KernelFiles *files, const ControlExec *exec, KernelExec *program,
+                                 char *message, size_t capacity);
+
 // The process runs `program` now: its name, executable and arguments go to the table, where
 // other processes' /proc/PID reads them (kernel_ptable_set_program); its own /proc/self shows
 // them from its own memory (kernel_program_show). kernel_process_start and kernel_process_exec
@@ -32,6 +59,25 @@ void kernel_process_show(KernelProcess *process, const KernelExec *program);
 // KernelCloneArgs.pid): `task`, the thread that forked, is its only thread now.
 void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t host_thread);
 
+// A fork child that runs in the host process that forks, in an address space of its own
+// (refactor/22-single-process.md, section 15; the caller copies the memory, mm_fork_copy): `child`,
+// zeroed but for its memory, its locks and its futex words (KernelProcess.futex_words: the
+// parent's when the host gives none), becomes a copy of the process of `task` as Linux's fork makes
+// one, as kernel_vfork_start makes a vfork child's: the dispositions (cleared with
+// KERNEL_CLONE_CLEAR_SIGHAND), what the host ignores, the signal frames; a copy of the descriptor
+// table of `host` (the calls of `task`: its open file descriptions are shared, as fork shares them)
+// in `table`, without the pidfd the clone made (KERNEL_PIDFD_CLONING), and of its file state (working
+// directory, umask, mounts) in `files`. `child_task`, zeroed, becomes its first thread: the calling
+// thread's mask, credentials, seccomp filters, name and alternate stack; nothing pending, no timers.
+// The pid is the caller's to set (kernel_clone_task's). 0, or a negative Linux errno with nothing to
+// release.
+int kernel_process_fork_state(KernelTask *task, const GuestHost *host, KernelProcess *child, KernelTask *child_task,
+                              GuestFdTable *table, KernelFiles *files, uint64_t flags);
+// What a fork child kernel_process_fork_state made holds, when it never ran or once it ended: its
+// file state, descriptor table and dispositions. The descriptors close first: what the child holds
+// of a pipe, its other end sees closed.
+void kernel_process_fork_release(KernelProcess *child, GuestFdTable *table, KernelFiles *files);
+
 // clone, fork and vfork with the table (sys_task.h). `create` is the host's GUEST_CLONE_THREAD
 // or GUEST_FORK, with the KernelCloneArgs in args[0..4] and the new task's id in args[5]: it
 // returns the host identity of what it made (a host thread; a host process in the parent), 0 in
@@ -41,12 +87,21 @@ int64_t kernel_clone_task(KernelTask *task, GuestFdTable *files, const KernelClo
                           int64_t (*create)(KernelTask *task, int kind, const uint64_t args[6], void *context),
                           void *context);
 
-// execve, once the new program is known to be loadable: every other thread of the process ends,
-// as Linux's de_thread ends them: kernel_signal_stop_others(task, KERNEL_STOP_END)
-// (core/task/sys_signal.h). The thread holds its call's locks again on return. 0 once `task` is the
-// only thread, or -EINTR when another thread's execve ends `task` first: the dispatcher then ends
-// it.
-int kernel_exec_end_threads(KernelTask *task);
+// execve in phases (refactor/35-exec-phases.md): A prepares `program` (kernel_exec_copy,
+// kernel_program_prepare) and changes nothing; B, once the new program is known to be loadable,
+// ends every other thread of the process, as Linux's de_thread ends them:
+// kernel_signal_stop_others(task, KERNEL_STOP_END) (core/task/sys_signal.h); C, which cannot fail,
+// is the host's: it replaces the image and returns to the dispatcher.
+//
+// B. 0 once `task` is the only thread, or -EINTR when another thread's execve ends `task` first:
+// the dispatcher then ends it. Where the call may park (core/event/park.h), B parks rather than
+// waits, KERNEL_PARK: `program` is then the park's, which keeps it for the call's run again
+// (kernel_exec_prepared), and *program is empty. Otherwise `program` stays the caller's. The thread
+// holds its call's locks again on return.
+int kernel_exec_end_threads(KernelTask *task, KernelProgram *program);
+// A, on execve's run again after B parked: 1 with the program it prepared moved into `program`,
+// else 0, and the call prepares it.
+int kernel_exec_prepared(KernelTask *task, KernelProgram *program);
 
 // Names `task` after the program it starts, as Linux's execve does: the last component of the path
 // it was given (kernel_task_set_comm). kernel_process_start and kernel_process_exec do it; a host
@@ -187,10 +242,13 @@ void kernel_process_robust_gone(KernelProcess *process, int64_t host, int64_t ke
 // The signals a terminal generates. The host's line discipline stays in charge of the characters
 // (echo, flushing, canonical input), so its modes are the guest's as they are; only where the
 // signal goes is the table's: the terminal's foreground group, in guest ids.
-//   - A pseudo-terminal the guest made controls no host session, so the host signals nobody when
-//     ^C, ^\ or ^Z reaches its replica. Its master is the guest's, and what a guest process writes
-//     to it passes kernel_terminal_typed, which sends the signal the replica's modes give each
-//     character (ISIG, VINTR, VQUIT, VSUSP) to the foreground group (kernel_ptable_signal_foreground).
+//   - A pseudo-terminal the guest made is core's on the Linux and WebAssembly workers
+//     (core/tty/pty.h): its line discipline is core's, and sends the signals itself. On a host
+//     whose pseudo-terminals the guest still gets (macOS), the host's controls no host session,
+//     so the host signals nobody when ^C, ^\ or ^Z reaches its replica: what a guest process
+//     writes to the master passes kernel_terminal_typed, which sends the signal the replica's
+//     modes give each character (ISIG, VINTR, VQUIT, VSUSP) to the foreground group
+//     (kernel_ptable_signal_foreground).
 //   - The host's own controlling terminal, which the instance's first session inherits
 //     (kernel_terminal_inherit), signals the host's foreground group: every worker of the
 //     instance. Each worker takes such a signal (SI_KERNEL) only when its process is in the

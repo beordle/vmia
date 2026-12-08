@@ -92,14 +92,18 @@ typedef struct {
     const char *name;
     int immutable, redirect_low_window, ahead_of_time, lse;
     uint64_t expected;
+    int window; // AArch64TranslateRequest.window
 } Kind;
 
 static Kind kinds[] = {
-    {"immutable", 1, 0, 0, 0, 0xbaa248f401542204u},
-    {"mutable", 0, 0, 0, 0, 0x950205a624f5705fu},
-    {"low-window", 1, 1, 0, 0, 0xe86c39bf3039eaf0u},
-    {"emulated-lse", 1, 0, 0, 1, 0x4f01c995b413a152u},
-    {"ahead-of-time", 1, 0, 1, 0, 0x324a5ea848d419b8u},
+    {"immutable", 1, 0, 0, 0, 0xbaa248f401542204u, AARCH64_WINDOW_NONE},
+    {"mutable", 0, 0, 0, 0, 0x950205a624f5705fu, AARCH64_WINDOW_NONE},
+    {"low-window", 1, 1, 0, 0, 0xe86c39bf3039eaf0u, AARCH64_WINDOW_NONE},
+    {"emulated-lse", 1, 0, 0, 1, 0x4f01c995b413a152u, AARCH64_WINDOW_NONE},
+    {"ahead-of-time", 1, 0, 1, 0, 0x324a5ea848d419b8u, AARCH64_WINDOW_NONE},
+    {"window", 1, 0, 0, 0, 0x79f22dc217c7cc19u, AARCH64_WINDOW_LINEAR},
+    {"window-4g", 0, 0, 0, 1, 0xa56662959e4a8eb6u, AARCH64_WINDOW_LINEAR_4G},
+    {"window-chunked", 1, 0, 0, 1, 0xbc9809a45205c437u, AARCH64_WINDOW_CHUNKED},
 };
 
 static uint32_t source[FN_CODE_WORDS];
@@ -124,6 +128,8 @@ int main(void) {
                 .immutable = kind->immutable,
                 .isa = kind->lse ? &without_lse : NULL,
                 .ahead_of_time = kind->ahead_of_time,
+                .window = kind->window,
+                .window_shift = 24,
             };
             AArch64TranslateResult result;
             memset(&result, 0, sizeof(result));

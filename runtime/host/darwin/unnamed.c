@@ -11,7 +11,7 @@
 // named.
 
 #include "core/host_unnamed.h"
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "../posix/host_file.h"
 
 #include <errno.h>

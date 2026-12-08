@@ -108,8 +108,25 @@ int kernel_handoff_get_files(const void *data, size_t size, KernelFiles *files, 
 // (kernel_vfork_join) with what this returns, the new worker's host identity; or 0 when the host
 // could not start one, and the child ended as killed by SIGSEGV (kernel_vfork_exit), as Linux ends a
 // process whose execve fails past that point. With the locks of KSYS_LOCK_ALL held.
+//
+// Where the call may park (core/event/park.h), the host may answer that the start goes on
+// (HostProc.start_exec, -LINUX_EINPROGRESS): past the point of no return already, this returns
+// KERNEL_PARK then, with the start kept by the park, and the call is run again once it is over.
+// A wait only its end finishes, as Linux's own past that point: a signal does not end it.
 int64_t kernel_exec_record_start(KernelTask *task, const KernelProgram *program, const KernelHandoffFiles *host,
                                  unsigned how);
+// The run again of an execve whose start went on: what the host calls before anything else of
+// the call, the program not prepared again. 0 when there is none; otherwise 1 with in *started
+// what kernel_exec_record_start returns, which may be KERNEL_PARK again while the start goes on.
+int kernel_exec_record_pending(KernelTask *task, int64_t *started);
+
+// A start of a clean worker that went on after HostProc.start_exec answered. Opaque to the host.
+typedef struct KernelExecStart KernelExecStart;
+// The host: the start is over, with `result` as start_exec would have returned it (the new
+// worker's host identity, or a negative errno). The thread that waits for it looks again. Called
+// in the process, on the thread that runs its kernel, before that thread ends; a host that runs
+// guest threads M:1 calls it from its scheduler.
+void kernel_exec_started(KernelExecStart *start, int64_t result);
 
 // In the new worker, which is guest process task->process->pid (kernel_process_forked) with its
 // mounts: the record's process state, descriptors and program. `exec` gets the program, its file

@@ -2,7 +2,7 @@
 // F_GETLK's report, waiting until a release, and a signal ending the wait.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/fd/file_lock.h"
 #include "core/task/sys_signal.h"
 

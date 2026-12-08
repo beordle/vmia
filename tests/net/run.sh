@@ -49,7 +49,8 @@ guest() {
     if [ "$kind" = linux ]; then
         set -- --root / "$@"
         [ "$dns" = default ] || set -- --dns "$dns" "$@"
-        timeout 60 "$worker" run --egress "$setting" "$@" >"$out/$name.out" 2>&1 </dev/null || status=$?
+        # shellcheck disable=SC2086 # NET_RUN_OPTIONS: options without spaces (--debug window=1)
+        timeout 60 "$worker" run ${NET_RUN_OPTIONS:-} --egress "$setting" "$@" >"$out/$name.out" 2>&1 </dev/null || status=$?
     else
         # As tools/wine_smoke.sh runs the worker: on a terminal, with only what the run needs.
         command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='${WINEPREFIX:-$out/wineprefix}' WINEDEBUG=-all"

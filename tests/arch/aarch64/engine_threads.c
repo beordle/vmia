@@ -19,6 +19,7 @@
 // lookups without the lock.
 
 #define ENGINE_TEST_NAME "engine_threads"
+#include "engine_tier.h"
 #include "engine_host.h"
 
 #include <stdatomic.h>
@@ -139,6 +140,7 @@ static void *patch_code_of_b(void *unused) {
 }
 
 int main(void) {
+    engine_tier_start();
     engine_host_map(A_BYTES + B_BYTES);
     region_a = (uintptr_t)code;
     region_b = region_a + A_BYTES;
@@ -148,8 +150,8 @@ int main(void) {
         memcpy((void *)(uintptr_t)patched_at(j), function, sizeof(function));
     }
     static GuestRegion regions[2];
-    regions[0] = (GuestRegion){{region_a}, A_BYTES, GUEST_READ | GUEST_EXEC, {0, 0}, 0};
-    regions[1] = (GuestRegion){{region_b}, B_BYTES, GUEST_READ | GUEST_WRITE | GUEST_EXEC, {0, 0}, 0};
+    regions[0] = (GuestRegion){{region_a}, A_BYTES, GUEST_READ | GUEST_EXEC, {0, 0}, 0, NULL, 0};
+    regions[1] = (GuestRegion){{region_b}, B_BYTES, GUEST_READ | GUEST_WRITE | GUEST_EXEC, {0, 0}, 0, NULL, 0};
     engine_host_start(regions, 2);
 
     pthread_t threads[RUNNERS], patching;
@@ -174,6 +176,6 @@ int main(void) {
     unlock();
     printf("drops of region A: %u\n%s\n", drops, line);
     CHECK(engine_stat(line, "pages=") > A_UNITS);
-    CHECK(engine_stat(line, " direct_patches=") > 0);
+    if (!ENGINE_THREADED) CHECK(engine_stat(line, " direct_patches=") > 0); // the translator's links
     return check_result();
 }

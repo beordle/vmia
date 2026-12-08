@@ -38,6 +38,7 @@
 #include "core/instance/image_table.h"
 #include "core/instance/process_table.h"
 #include "core/event/wake.h"
+#include "core/tty/pty.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -99,6 +100,9 @@ struct Instance {
     KernelChannels *channels;
     KernelMountSpace *mounts;
     KernelFuseShared *fuse;
+    // This process's opens of /dev/fuse (core/fs/fuse/dev.h), which the listener of its view of
+    // the channels wakes. NULL: the device does not open.
+    KernelFuseDevices *fuse_devices;
     // The keepers of the instance's host processes (above).
     KernelKeepers *keepers;
     // The instance's file leases (core/instance/lease.h), under the lock word in the table.
@@ -177,7 +181,13 @@ struct Instance {
     // Native transports retained by the broker for an open socket description's lifetime.
     int (*pin_socket)(Instance *instance, KernelObjectId description, uintptr_t socket);
     void (*reap_sockets)(Instance *instance);
+    // The broker this host process runs itself, where every process of the instance lives in it
+    // (core/instance/broker_role.h, the in-process transport): what the members above reach. NULL
+    // where the broker is a host process of its own, or there is none.
+    struct KernelBroker *broker;
     KernelSharedFifos *fifos;
+    // Its pseudo-terminals (core/tty/pty.h).
+    KernelPtyArea *ptys;
     // This process's view of the instance's perf events (core/perf/perf.h).
     KernelPerf *perf;
     const KernelFifoInodeOps *fifo_inodes;
@@ -189,6 +199,12 @@ struct Instance {
     // signal_send (ARCHITECTURE.md) joins when its caller moves here: the macOS worker's signals
     // with its remote implementation.
 };
+
+// The view of the instance's perf events that the hooks of `process` read (core/perf/perf.h):
+// NULL for a process without an instance (a test's).
+static inline KernelPerf *kernel_process_perf(const KernelProcess *process) {
+    return process->instance ? process->instance->perf : NULL;
+}
 
 // ---- The instance in memory its processes map (core/instance/instance_local.c) ---------------------------
 
@@ -246,6 +262,7 @@ typedef struct {
     KernelInstanceLocks file_locks;
     KernelSharedEvents events;
     KernelSharedFifos fifos;
+    KernelPtyArea ptys; // transient: a snapshot refuses while a terminal is open
     KernelSharedSockets inet_sockets;
     KernelCamera camera;
     KernelUevents uevents;
@@ -274,6 +291,7 @@ typedef struct {
     KernelDnsMapAccess dns_map; // Instance.dns_map: shared->dns under shared->dns_lock
     KernelProcessTable processes;
     KernelChannels channels;
+    KernelFuseDevices fuse_devices;
     KernelWake wake;
     KernelUnix unix_sockets;
     KernelObjects objects;

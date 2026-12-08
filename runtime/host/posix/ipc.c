@@ -1,4 +1,5 @@
 #include "ipc.h"
+#include "control_message.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -23,7 +24,7 @@ ssize_t ipc_send_some(int socket, const void *data, size_t size, const int *fds,
     if (count) {
         message.msg_control = control.bytes;
         message.msg_controllen = CMSG_SPACE(count * sizeof(*fds));
-        struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+        struct cmsghdr *header = (struct cmsghdr *)control.bytes;
         header->cmsg_level = SOL_SOCKET;
         header->cmsg_type = SCM_RIGHTS;
         header->cmsg_len = CMSG_LEN(count * sizeof(*fds));
@@ -54,7 +55,7 @@ static ssize_t receive(int socket, void *data, size_t size, int *fds, size_t cap
     do { received = recvmsg(socket, &message, flags); } while (received < 0 && errno == EINTR);
     if (received < 0) return received;
     *message_flags = message.msg_flags;
-    for (struct cmsghdr *header = CMSG_FIRSTHDR(&message); header; header = CMSG_NXTHDR(&message, header)) {
+    for (struct cmsghdr *header = posix_control_first(&message); header; header = posix_control_next(&message, header)) {
 #ifdef __linux__
         if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_CREDENTIALS &&
             header->cmsg_len >= CMSG_LEN(sizeof(struct ucred))) {

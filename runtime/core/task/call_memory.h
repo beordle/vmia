@@ -40,7 +40,24 @@ void *kernel_call_calloc(size_t count, size_t size);
 void *kernel_call_realloc(void *block, size_t size);
 void kernel_call_free(void *block);
 
-// Frees every block `task` still holds (kernel_task_release).
+// Frees every block `task` still holds, and its transfer buffer (kernel_task_release).
 void kernel_call_memory_release(struct KernelTask *task);
+
+// The buffer a call copies through on its way between the guest and the host (a read's, a
+// write's, a socket's staging), which the task keeps from one call to the next
+// (KernelTask.transfer_buffer). Taking and giving back a fresh block on every call costs what the
+// C library's allocator makes of it: musl's gives a block of this size back to the host at once,
+// a munmap and a fresh mmap on every call. The task keeps at most KERNEL_TRANSFER_KEPT bytes; a
+// larger transfer, one nested in another of the same task (the buffer is in use) and one with no
+// task take a block of the call's instead (kernel_call_alloc). What the buffer held before is not
+// kept. `bytes` is NULL when there is no memory.
+enum { KERNEL_TRANSFER_KEPT = 64 * 1024 };
+typedef struct {
+    unsigned char *bytes;
+    struct KernelTask *owner; // the task whose buffer it is, or NULL: a block of the call's
+} KernelTransfer;
+
+KernelTransfer kernel_transfer_take(size_t size);
+void kernel_transfer_give(KernelTransfer transfer);
 
 #endif

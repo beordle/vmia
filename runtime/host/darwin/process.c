@@ -67,7 +67,7 @@ int worker_spawn(pid_t *pid, const char *worker, char *const argv[], int broker,
             error = posix_spawn_file_actions_adddup2(&actions, copy, target);
         }
     }
-    char *environment[22], trace_environment[128], user_environment[64];
+    char *environment[24], trace_environment[128], user_environment[64];
     size_t envc = 0;
     // The guest's identity (refactor/15-credentials.md), as the worker's start-up reads it.
     const char *user = getenv("ELFRUN_USER");
@@ -84,10 +84,14 @@ int worker_spawn(pid_t *pid, const char *worker, char *const argv[], int broker,
     }
     if (options & WORKER_SYSCALL_STATS) environment[envc++] = "ELFRUN_SYSCALL_STATS=1";
     if (options & WORKER_NO_WRITE_WATCH) environment[envc++] = "ELFRUN_CODE_WRITE_WATCH=0";
-    // The instance's network, and the engines' settings (engine/shadow/x86_64.h, arch/x86_64/).
+    // The instance's network, the engines' settings (engine/shadow/x86_64.h, arch/x86_64/), and the
+    // guest window the AArch64 worker keeps the guest's memory in (worker/darwin_aarch64.c).
     const char *const settings[] = {"ELFRUN_EGRESS", "ELFRUN_DNS", "VMIA_PROXY", "ELFRUN_SECCOMP_TRACE",
+                                    "ELFRUN_GDB",
                                     "ELFRUN_INSN_POLICY", "ELFRUN_CPU", "ELFRUN_SHADOW_BANKS", "ELFRUN_SHADOW_TRACE",
-                                    "ELFRUN_SHADOW_CHECKED", "ELFRUN_SHADOW_FAULTS"};
+                                    "ELFRUN_SHADOW_CHECKED", "ELFRUN_SHADOW_FAULTS", "ELFRUN_WINDOW",
+                                    "ELFRUN_WINDOW_SIZE", "ELFRUN_WINDOW_ARENA", "ELFRUN_WINDOW_SHIFT",
+                                    "ELFRUN_WINDOW_FORK"};
     char *host_settings[sizeof(settings) / sizeof(settings[0])] = {0};
     for (size_t i = 0; !error && i < sizeof(settings) / sizeof(settings[0]); ++i) {
         const char *value = getenv(settings[i]);

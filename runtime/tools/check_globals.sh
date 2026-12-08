@@ -7,8 +7,9 @@
 #
 # OBJ_DIR holds the worker's objects, as runtime/tools/build_linux.sh leaves them (OUT/obj). A
 # writable global is an object in .data or .bss (thread-local ones are a thread's, and
-# .data.rel.ro is written only as the program loads); a static of a function counts as its own,
-# without the compiler's suffix (`.N`).
+# .data.rel.ro is written only as the program loads); a static of a function counts as its own
+# name, without what the compiler adds to it: GCC's suffix (`var.N`), clang's prefix
+# (`function.var`, as zig cc names it for the musl worker).
 #
 # Scopes:
 #   host      the host process's own, right whatever guest processes it runs: a cache, a probe
@@ -38,6 +39,7 @@ for object in "$objects"/*.o; do
         $3 == "O" && $4 ~ /^\.(data|bss)/ && $4 !~ /^\.data\.rel\.ro/ {
             symbol = $NF
             sub(/\.[0-9]+$/, "", symbol)
+            sub(/^.*\./, "", symbol)
             print source, symbol
         }'
 done | sort -u >"$tmp/found"

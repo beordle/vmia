@@ -1,7 +1,7 @@
 // Host files of a POSIX host as guest open files (host_file.h).
 
 #include "host_file.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/event/pipe.h"
 #include "core/task/exec_record.h"
 #include "core/fd/file_lock.h"
@@ -1165,11 +1165,10 @@ static void file_close(void *object) {
 #endif
     if (file->unnamed && (!kernel_object_valid(file->poll_id) || kernel_object_exclusive(file->objects, file->poll_id)))
         host_unnamed_release(file->fd);
-    if (file->wrapper && file->wrappers && kernel_object_valid(file->poll_id))
-        guest_description_forget(file->wrappers, file->poll_id.index, file->wrapper);
     free(file->origin);
     close(file->fd);
-    kernel_object_put(file->objects, file->poll_id);
+    // Not before the host descriptor is closed: the last wrapper's put lets the description go.
+    guest_description_put(file->wrapper ? file->wrappers : NULL, file->objects, file->poll_id, file->wrapper);
     kernel_shared_epoll_host_closed(instance, file->poll_id);
     free(file);
 }

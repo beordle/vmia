@@ -1,7 +1,7 @@
 // The directory entry cache (dcache.h).
 
 #include "core/fs/dcache.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fd/files.h"
 #include "core/fd/owner.h"
 #include "core/instance/instance.h"

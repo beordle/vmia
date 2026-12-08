@@ -1,6 +1,6 @@
 // core/host_sync.h for Windows.
 
-#include "../../core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "../../core/host_sync.h"
 
 enum { HOST_SYNC_NSEC_PER_SEC = 1000000000 };
@@ -57,6 +57,9 @@ int64_t host_thread_cpu_ns(void) {
 // Windows counts page faults per process, not per thread: perf's fault counters see the guest's
 // own only.
 void host_thread_faults(uint64_t *minor, uint64_t *major) { (void)minor, (void)major; }
+
+// Four, as the guest has always been told on Windows; the processor count is not asked for yet.
+int host_online_cpus(void) { return 4; }
 
 int64_t host_clock_realtime_ns(void) {
     FILETIME ft;

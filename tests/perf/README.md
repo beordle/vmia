@@ -115,6 +115,11 @@ address space in its own `smaps`, and is counted in `host_processes` but not aga
 `refactor/perf-shadow.md` describes them. These isolate the translated code itself: returns,
 indirect branches, code layout, block linking. Self-timed in the guest.
 
+`rsb.c` is not a case: it runs natively, without vmia, and measures only branch shapes (a host
+`call`/`ret`, today's `jmp *` return, and the two host-return designs of
+`runtime/refactor/perf-shadow.md` step 2), to find out on a machine with a PMU whether the host's
+return-stack predictor survives them (`cc -O2 -o rsb tests/perf/rsb.c && ./rsb`).
+
 `calls.c` also has mechanism benchmarks, each of which isolates one kind of branch, so that the
 difference between two that differ in one respect measures that respect (a mispredicted target
 against a predicted one, say):

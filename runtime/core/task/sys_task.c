@@ -2,7 +2,7 @@
 #include "core/task/observe.h"
 #include "core/task/seccomp.h"
 #include "core/task/call_memory.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/mm/mm.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_signal.h"
@@ -164,16 +164,16 @@ void kernel_task_set_comm(KernelTask *task, const char *name) {
 
 void kernel_task_release(KernelTask *task) {
     kernel_seccomp_clear(task);
-    free(task->transfer_buffer);
-    task->transfer_buffer = NULL;
-    task->transfer_capacity = 0;
-    task->transfer_busy = 0;
+    kernel_park_release(task);
     kernel_call_memory_release(task);
 }
 
 void kernel_task_link(KernelTask *task) {
+    kernel_cpu_lock(task->process);
     task->next_task = task->process->tasks;
     task->process->tasks = task;
+    kernel_cpu_join(task);
+    kernel_cpu_unlock(task->process);
     kernel_observe_bind(task);
 }
 
@@ -185,8 +185,11 @@ void kernel_task_set_tid(KernelTask *task, int32_t tid) {
 void kernel_task_unlink(KernelTask *task) {
     for (KernelTask **link = &task->process->tasks; *link; link = &(*link)->next_task) {
         if (*link != task) continue;
+        kernel_cpu_lock(task->process);
         *link = task->next_task;
         task->next_task = NULL;
+        kernel_cpu_leave(task);
+        kernel_cpu_unlock(task->process);
         kernel_signal_stop_woken(task->process);
         kernel_signal_retarget(task->process); // what it was to take, another takes
         return;
@@ -194,7 +197,10 @@ void kernel_task_unlink(KernelTask *task) {
 }
 
 void kernel_task_alone(KernelTask *task) {
+    kernel_cpu_lock(task->process);
     task->next_task = NULL;
     task->process->tasks = task;
+    kernel_cpu_join(task);
+    kernel_cpu_unlock(task->process);
     kernel_observe_bind(task);
 }

@@ -19,7 +19,7 @@
 
 #include "host/win32/broker.h"
 #include "host/win32/children.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 
 #include <stdio.h>
 #include <stdlib.h>

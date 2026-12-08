@@ -65,7 +65,7 @@ x86-64 只剩一个引擎：影子引擎，guest 第一次到达一个基本块�
 - Windows fork 快照的 `PART_IMAGES`（父子是同一个构建，快照格式不对外）；
 - 测试：`tests/linux/run.sh` 的 aot 部分、`tools/wine_smoke.sh` 的第二遍和缓存检查、`tests/perf` 的 AOT 配置（基线里的 `vmia-aot-*` 行一并删去）。
 
-**留下了什么**，都是影子引擎自己要的：指令策略表（`arch/x86_64/insn_policy.c`）、CPU 模型和指令集策略（`abi/cpu_model.h`、`abi/isa_policy.h`）、W^X 的双视图银行、写监视、共享可执行代码的失效、安全点和回收、快照。远处的 RIP 相对操作数照旧经寄存器改写（`emit_far_rip_rel`）：Windows 的银行总在 guest 代码 ±2 GiB 之外，这是运行时的路径，不是位置无关翻译的一部分。SHA-256（`core/util/sha256.c`）留给 imagefs 的快照身份、macOS 和 Windows ARM64 的按页摘要。快照从来不含翻译（`core/snapshot/snapshot.h`），格式不变，黄金快照照样恢复（检查 R）。
+**留下了什么**，都是影子引擎自己要的：指令策略表（`arch/x86_64/insn_policy.c`）、CPU 模型和指令集策略（`abi/cpu_model.h`、`abi/isa_policy.h`）、W^X 的双视图银行、写监视、共享可执行代码的失效、安全点和回收、快照。远处的 RIP 相对操作数照旧经寄存器改写（`emit_far_rip_rel`）：Windows 的银行总在 guest 代码 ±2 GiB 之外，这是运行时的路径，不是位置无关翻译的一部分。设整个通用寄存器的加载（`mov r, [rip+X]`、`movzx`/`movsx`）用目的寄存器本身作地址，它的 guest 值先像临时寄存器那样存起来（`emit_scratch_save`：红区下方，`frames_on_stack` 时 RSP 先降过去）并给访存登记修复记录，所以故障在指令边界上（`tests/linux/window_fault.c` 的 `load_rip`）；比不登记多一次存，加载本身就设了目的寄存器，不用取回。SHA-256（`core/util/sha256.c`）留给 imagefs 的快照身份、macOS 和 Windows ARM64 的按页摘要。快照从来不含翻译（`core/snapshot/snapshot.h`），格式不变，黄金快照照样恢复（检查 R）。
 
 **兼容**：`ELFRUN_ENGINE` 和 `elfrun run --engine` 接受 `shadow`；`aot`、`aot-wait` 打印一行警告后照样用影子引擎运行，旧脚本不必改；其他名字报错（Linux worker 退出码 125）。Windows x64 worker 不再收到这个选项，由启动器处理。
 

@@ -3,7 +3,7 @@
 // signals themselves go through the process table: smoke.c's async-* checks send them.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/fd/fasync.h"
 #include "core/instance/instance.h"
 #include "core/instance/process_table.h"
@@ -16,7 +16,8 @@ static void close_nothing(GuestFdResource resource) { (void)resource; }
 static int watches, watched_async;
 static uintptr_t watched_handle;
 static int refuse;
-static int watch(const GuestFdResource *resource, int async) {
+static int watch(KernelProcess *process, const GuestFdResource *resource, int async) {
+    (void)process;
     if (refuse) return refuse;
     ++watches;
     watched_async = async;

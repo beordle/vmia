@@ -1,7 +1,7 @@
 // The HTTP CONNECT client state machine (http_connect.h).
 
 #include "http_connect.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 
 #include <stdio.h>
 #include <string.h>

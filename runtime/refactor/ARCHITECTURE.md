@@ -87,7 +87,7 @@ flowchart LR
 
 **fork 只带走调用线程。** 进程内存整份拷进子进程，线程只有调用 `fork` 的那一个。所以只有某个线程自己知道的东西——它栈帧上指着的堆块、它挂在队列上的等待者、它每线程的宿主资源——在子进程里没有主人。规则是：这类状态必须挂在一个子进程里仍有主人的地方。
 
-- 系统调用持有、可能跨睡眠的内存归任务（`core/task/call_memory.h`：`kernel_call_alloc` 等），没跟过来的线程的任务由 worker 的 `kernel_task_release` 收走。
+- 系统调用持有、可能跨睡眠的内存归任务（`core/task/call_memory.h`：`kernel_call_alloc` 等），没跟过来的线程的任务由 worker 的 `kernel_task_release` 收走。读写和 socket 收发经过的中转缓冲是任务自己的一块（`kernel_transfer_take`/`kernel_transfer_give`，最多 `KERNEL_TRANSFER_KEPT`），在线程的调用之间复用：每次调用取还新块的代价取决于 C 库的分配器，musl 的会把这么大的块当场还给宿主，每次调用多一对 `munmap`/`mmap`。
 - 进程内对象的等待队列由对象的 `after_fork` 在子进程里清空（`kernel_wq_forked`）；`tests/core/test_scope.c` 要求有 `wait_queue` 的进程级表都有它。
 - 宿主侧每线程的资源由拥有它的模块登记，在 `pthread_atfork` 的子进程处理里放下（`host/posix/poll_wait.c` 的唤醒管道）。
 

@@ -3,7 +3,7 @@
 // system call through the x86-64 signal frame (abi/x86_64/signal_frame.c) and back.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/task/sys_signal.h"
 #include "core/instance/instance.h"
 #include "core/instance/process_table.h"

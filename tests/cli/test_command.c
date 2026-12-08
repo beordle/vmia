@@ -4,6 +4,7 @@
 #include "check.h"
 
 #include "cli/command.h"
+#include "cli/environment.h"
 #include "core/util/debug_options.h"
 
 #include <stdarg.h>
@@ -84,6 +85,76 @@ static void test_shell(void) {
     done(&line);
 
     CHECK_REFUSED(parse("shell", "--root", "/srv", NULL), "default environment");
+    CHECK_REFUSED(parse("shell", "--upper", "/srv", NULL), "default environment");
+}
+
+// `vmia shell` is the run of the default environment (cli/environment.h).
+static void test_default_environment(void) {
+    DefaultEnvironment environment;
+    CHECK_EQ(default_environment_paths("/home/u/.vmia", &environment), 0);
+    CHECK_STR(environment.image, "/home/u/.vmia/images/default");
+    CHECK_STR(environment.root, "/home/u/.vmia/images/default/rootfs");
+    CHECK_STR(environment.home, "/home/u/.vmia/home");
+    CHECK_STR(environment.layer, "/home/u/.vmia/packages");
+    CHECK_STR(environment.downloads, "/home/u/.vmia/cache/downloads");
+    char *long_path = malloc(ENVIRONMENT_PATH_MAX);
+    memset(long_path, 'a', ENVIRONMENT_PATH_MAX - 1);
+    long_path[ENVIRONMENT_PATH_MAX - 1] = 0;
+    DefaultEnvironment too_long;
+    CHECK_EQ(default_environment_paths(long_path, &too_long), -1);
+    free(long_path);
+
+    const DefaultArchive *archive = default_environment_archive("linux/amd64");
+    CHECK(archive && strstr(archive->url, archive->name) && strlen(archive->sha256) == 64);
+    CHECK(!strncmp(archive->url, "https://", 8));
+    CHECK(default_environment_archive("linux/arm64"));
+    CHECK(!default_environment_archive("linux/riscv64"));
+
+    static const RunHost with_cache = {.platform = "linux/amd64", .cache_policy = true};
+    static const RunHost without_cache = {.platform = "linux/amd64"};
+
+    // No command: a login shell in home, on the caller's terminal.
+    Line line = parse(NULL);
+    RunSpec *spec = &line.command.spec;
+    CHECK_EQ(default_environment_spec(spec, &environment, &with_cache), 0);
+    CHECK_EQ(spec->root_kind, RUN_ROOT_DIRECTORY);
+    CHECK_STR(spec->root.host, environment.root);
+    CHECK_STR(spec->root.guest, "/");
+    CHECK(spec->root.read_only);
+    CHECK_STR(spec->upper, environment.layer);
+    CHECK_EQ(spec->mount_count, 1);
+    CHECK_STR(spec->mounts[0].host, environment.home);
+    CHECK_STR(spec->mounts[0].guest, "/root");
+    CHECK_EQ(spec->mounts[0].cache, RUN_CACHE_REVALIDATE);
+    CHECK_STR(spec->cwd, "/root");
+    CHECK_EQ(spec->argv.count, 2);
+    CHECK_STR(spec->argv.items[0], "/bin/sh");
+    CHECK_STR(spec->argv.items[1], "-l");
+    CHECK(spec->interactive && spec->tty);
+    char message[160];
+    CHECK_EQ(run_spec_check(spec, &with_cache, message, sizeof(message)), 0);
+    done(&line);
+
+    // A command runs as run runs it; the user's settings stay, and a -v at /root takes home's place.
+    line = parse("shell", "-w", "/tmp", "-v", "/srv/data:/data", "--", "apk", "add", "tree", NULL);
+    spec = &line.command.spec;
+    CHECK_EQ(default_environment_spec(spec, &environment, &without_cache), 0);
+    CHECK_STR(spec->cwd, "/tmp");
+    CHECK_EQ(spec->mount_count, 2);
+    CHECK_STR(spec->mounts[1].guest, "/root");
+    CHECK_EQ(spec->mounts[1].cache, RUN_CACHE_DEFAULT);
+    CHECK_EQ(spec->argv.count, 3);
+    CHECK_STR(spec->argv.items[0], "apk");
+    CHECK(!spec->interactive && !spec->tty);
+    CHECK_EQ(run_spec_check(spec, &without_cache, message, sizeof(message)), 0);
+    done(&line);
+
+    line = parse("shell", "-v", "/srv/me:/root", "true", NULL);
+    spec = &line.command.spec;
+    CHECK_EQ(default_environment_spec(spec, &environment, &with_cache), 0);
+    CHECK_EQ(spec->mount_count, 1);
+    CHECK_STR(spec->mounts[0].host, "/srv/me");
+    done(&line);
 }
 
 static void test_run_image(void) {
@@ -98,7 +169,17 @@ static void test_run_image(void) {
     CHECK_EQ(spec->argv.count, 3);
     CHECK_STR(spec->argv.items[0], "sh");
     CHECK_STR(spec->argv.items[2], "echo hi");
+    CHECK(!spec->tty_cols && !spec->tty_rows);
     done(&line);
+
+    // The size of the terminal vmia makes.
+    line = parse("run", "-t", "--tty-size", "132x43", "alpine", "sh", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK(line.command.spec.tty && line.command.spec.tty_cols == 132 && line.command.spec.tty_rows == 43);
+    done(&line);
+    CHECK_REFUSED(parse("run", "--tty-size", "80", "alpine", NULL), "--tty-size");
+    CHECK_REFUSED(parse("run", "--tty-size", "0x24", "alpine", NULL), "--tty-size");
+    CHECK_REFUSED(parse("run", "--tty-size", "80x24x", "alpine", NULL), "--tty-size");
 
     // An image alone runs its default command.
     line = parse("run", "alpine", NULL);
@@ -294,6 +375,8 @@ static const char *const one_sandbox[] = {"none", NULL};
 static const char *const two_sandboxes[] = {"appcontainer", "none", NULL};
 // A host with nothing a host may lack, and one with all of it.
 static const RunHost bare_host = {.platform = "linux/amd64", .sandboxes = one_sandbox};
+// A host with images by name (the WebAssembly host's, which its embedder hands it).
+static const RunHost image_host = {.platform = "linux/amd64", .sandboxes = one_sandbox, .images = true};
 static const RunHost full_host = {
     .platform = "linux/amd64", .sandboxes = two_sandboxes, .empty_root = true,
     .cache_policy = true, .publish = true, .detach = true, .gui = true, .audio = true, .serial = true,
@@ -343,10 +426,14 @@ static void test_host(void) {
     CHECK_HOST(parse("run", "-d", "-p", "80:80", "--gui", "--audio", "--serial", "COM7", "/dev/ttyUSB0", "--sandbox",
                      "appcontainer", "-v", "/data:/d:cache=trust", "--root", "/srv:cache=none", "/bin/true", NULL),
                &full_host, "");
-    // The root: a directory everywhere; the empty one where the host has it; no image yet.
+    // The root: a directory everywhere; the empty one where the host has it; an image by name where
+    // the host has images.
     CHECK_HOST(parse("run", "scratch", "/t/program", NULL), &full_host, "");
     CHECK_HOST(parse("run", "scratch", "/t/program", NULL), &bare_host, "scratch: this vmia carries no images yet");
     CHECK_HOST(parse("run", "alpine", "/bin/true", NULL), &full_host, "alpine: this vmia carries no images yet");
+    CHECK_HOST(parse("run", "alpine", "/bin/true", NULL), &image_host, "");
+    CHECK_HOST(parse("run", "alpine", NULL), &image_host, "name the program");
+    CHECK_HOST(parse("restore", "app.snap", NULL), &image_host, "a restore needs the root");
     CHECK_HOST(parse("restore", "app.snap", NULL), &full_host, "");
     CHECK_HOST(parse("restore", "app.snap", NULL), &bare_host, "a restore needs the root");
     // A program: a snapshot has its own, an empty root has none.
@@ -506,6 +593,7 @@ static void test_debug_options(void) {
 
 int main(void) {
     test_shell();
+    test_default_environment();
     test_run_image();
     test_run_root();
     test_mounts();

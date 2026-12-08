@@ -3,7 +3,8 @@
 #include "host_events.h"
 #include "host_file.h"
 #include "poll_wait.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
+#include "core/net/host_net.h"
 #include "core/net/socket.h"
 
 #include <errno.h>
@@ -121,8 +122,9 @@ static void poll_batch(KernelHostPollSample *samples, size_t count) {
         for (size_t i = 0; i < count; ++i) {
             if (entries[i].fd < 0) continue;
             if (guest_socket_is_local(samples[i].resource))
-                samples[i].ready = guest_socket_poll_local_result(samples[i].resource, samples[i].events,
-                                                                  entries[i].revents);
+                samples[i].ready = guest_socket_poll_local_result(
+                    samples[i].resource, samples[i].events,
+                    ((uint32_t)entries[i].revents & POLL_SHARED) | (entries[i].revents & POLLNVAL ? KERNEL_NET_POLL_NVAL : 0));
             else samples[i].ready = poll_mask(entries[i].fd, entries[i].revents);
         }
     }
@@ -174,20 +176,23 @@ static void wait_native(KernelHostWait *waits, size_t count, KernelThreadBlocker
 
 static void on_file_destroy(const GuestFileDescription *file) { kernel_epoll_on_file_destroy(&registry, file); }
 
-static int64_t create(unsigned flags) { return kernel_epoll_create(&registry, flags); }
+// The calling process's descriptors are `files`; the registry is the host process's.
+static int64_t create(GuestFdTable *files, unsigned flags) { return kernel_epoll_create(&registry, files, flags); }
 
-static int64_t counter(uint32_t initial, unsigned flags) { return kernel_eventfd_create(registry.files, initial, flags); }
-
-static int64_t control(int epfd, int operation, int fd, GuestFdEvent event) {
-    return kernel_epoll_ctl(&registry, epfd, operation, fd, event);
+static int64_t counter(GuestFdTable *files, uint32_t initial, unsigned flags) {
+    return kernel_eventfd_create(files, initial, flags);
 }
 
-static int64_t wait_events(int epfd, GuestFdEvent *events, size_t capacity, int64_t deadline_ns) {
-    return kernel_epoll_wait(&registry, epfd, events, capacity, deadline_ns);
+static int64_t control(GuestFdTable *files, int epfd, int operation, int fd, GuestFdEvent event) {
+    return kernel_epoll_ctl(&registry, files, epfd, operation, fd, event);
 }
 
-static int64_t poll_files(GuestPollFd *fds, size_t count, int64_t *remaining_ns) {
-    return kernel_poll_fds(&registry, fds, count, remaining_ns);
+static int64_t wait_events(GuestFdTable *files, int epfd, GuestFdEvent *events, size_t capacity, int64_t deadline_ns) {
+    return kernel_epoll_wait(&registry, files, epfd, events, capacity, deadline_ns);
+}
+
+static int64_t poll_files(GuestFdTable *files, GuestPollFd *fds, size_t count, int64_t *remaining_ns) {
+    return kernel_poll_fds(&registry, files, fds, count, remaining_ns);
 }
 
 const GuestFdEventOps host_events = {

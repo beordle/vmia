@@ -3,6 +3,7 @@
 // does with their signal (suppressed, passed on, replaced); a signal the tracee ignores stops it
 // all the same; PTRACE_KILL; DETACH; the errors of requests that do not apply; a tracer that ends
 // lets its tracees go; a stopped tracee's memory and registers, read and written, and a breakpoint;
+// two stops in one delivery, a stop in a system call the signal interrupted, which starts again;
 // another process's memory read and written while it runs (process_vm_readv, process_vm_writev,
 // /proc/PID/mem).
 // Prints one line per check and PASSED when all pass.
@@ -13,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/ptrace.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -114,6 +116,72 @@ static void check_signal_stops(void) {
     stopped = stopped_with(pid, SIGUSR1);
     report("sigkill-stopped", stopped && !kill(pid, SIGKILL) && killed_by(pid, SIGKILL),
            "SIGKILL did not end a stopped tracee");
+}
+
+// Two signals that become deliverable at once stop the tracee one after the other, the lower
+// first, each restart going on with the delivery: SIGUSR1 passed on, SIGUSR2 suppressed.
+static void check_two_stops(void) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        signal(SIGUSR1, on_usr1);
+        signal(SIGUSR2, on_usr2);
+        sigset_t both;
+        sigemptyset(&both);
+        sigaddset(&both, SIGUSR1);
+        sigaddset(&both, SIGUSR2);
+        sigprocmask(SIG_BLOCK, &both, NULL);
+        if (request(PTRACE_TRACEME, 0, 0, 0)) _exit(2);
+        raise(SIGUSR2);
+        raise(SIGUSR1);
+        sigprocmask(SIG_UNBLOCK, &both, NULL);
+        _exit(10 + handled);
+    }
+    int first = stopped_with(pid, SIGUSR1) && !request(PTRACE_CONT, pid, 0, SIGUSR1);
+    int second = first && stopped_with(pid, SIGUSR2) && !request(PTRACE_CONT, pid, 0, 0);
+    report("two-stops", second && exited_with(pid, 11), "two pending signals did not stop the tracee in turn");
+    if (!second) {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+    }
+}
+
+// A signal that interrupts a read stops the tracee at the read's return (orig_rax is the read);
+// the read starts again after the stop: after the handler with SA_RESTART when the signal is
+// passed on (`pass`), at once when it is suppressed. The child exits with 10 + what its handler
+// saw once the read got the byte its tracer writes.
+static void check_stop_in_call(int pass) {
+    int ready[2], data[2];
+    if (pipe(ready) || pipe(data)) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        struct sigaction action = {.sa_handler = on_usr1, .sa_flags = SA_RESTART};
+        sigaction(SIGUSR1, &action, NULL);
+        if (request(PTRACE_TRACEME, 0, 0, 0)) _exit(2);
+        if (write(ready[1], "r", 1) != 1) _exit(4);
+        char byte;
+        long got = syscall(SYS_read, data[0], &byte, 1);
+        _exit(got == 1 && byte == 'd' ? 10 + handled : 3);
+    }
+    char byte;
+    int started = read(ready[0], &byte, 1) == 1;
+    sleep_ms(100); // the child is in its read by then
+    int stopped = started && !kill(pid, SIGUSR1) && stopped_with(pid, SIGUSR1);
+    struct user_regs_struct regs;
+    int in_read = stopped && !request(PTRACE_GETREGS, pid, 0, (long)&regs) && regs.orig_rax == SYS_read;
+    int resumed = stopped && !request(PTRACE_CONT, pid, 0, pass ? SIGUSR1 : 0);
+    sleep_ms(20);
+    int wrote = resumed && write(data[1], "d", 1) == 1;
+    report(pass ? "stop-in-read-pass" : "stop-in-read-suppress",
+           in_read && wrote && exited_with(pid, pass ? 11 : 10),
+           "the read the stop interrupted did not start again as the restart said");
+    if (!wrote) {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+    }
+    close(ready[0]);
+    close(ready[1]);
+    close(data[0]);
+    close(data[1]);
 }
 
 // A child that waits for SIGUSR1 (its handler) and exits 0 once it came, 3 after 10 seconds.
@@ -368,6 +436,12 @@ static void check_proc_mem(const char *self) {
         report("mem-setup", 0, "pipe");
         return;
     }
+    // A page nobody may read, which the child has too: a debugger reads it all the same.
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    unsigned char *hidden = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (hidden == MAP_FAILED) return;
+    memset(hidden, 0x5a, page);
+    mprotect(hidden, page, PROT_NONE);
     pid_t pid = remote_child(ready[1], go[0]);
     char byte;
     int up = read(ready[0], &byte, 1) == 1;
@@ -401,6 +475,21 @@ static void check_proc_mem(const char *self) {
     uint64_t value = 0x0a0b0c0d0e0f1011;
     report("mem-pwrite", pwrite(fd, &value, sizeof(value), (off_t)(uintptr_t)&remote_word) == sizeof(value),
            "pwrite of the child's word");
+    word = 0;
+    struct iovec into = {&word, sizeof(word)}, none = {hidden, sizeof(word)};
+    errno = 0;
+    int vm_refused = process_vm_readv(pid, &into, 1, &none, 1, 0) == -1 && errno == EFAULT;
+    report("mem-prot-none", vm_refused && pread(fd, &word, sizeof(word), (off_t)(uintptr_t)hidden) == sizeof(word) &&
+                                word == 0x5a5a5a5a5a5a5a5a,
+           "a PROT_NONE page: process_vm_readv EFAULT, /proc/PID/mem reads it");
+
+    // A fork child's descriptor is the same open file: its read moves the parent's position.
+    off_t start = (off_t)(uintptr_t)&remote_bytes[200];
+    int placed = lseek(fd, start, SEEK_SET) == start;
+    pid_t reader = fork();
+    if (reader == 0) _exit(read(fd, &byte, 1) == 1 && (unsigned char)byte == pattern(200) ? 0 : 1);
+    report("mem-fork-position", placed && exited_with(reader, 0) && lseek(fd, 0, SEEK_CUR) == start + 1,
+           "the fork child's read did not move the parent's position");
 
     // Its own.
     int own = open("/proc/self/mem", O_RDONLY);
@@ -412,6 +501,7 @@ static void check_proc_mem(const char *self) {
 
     byte = 1;
     report("mem-seen", write(go[1], &byte, 1) == 1 && exited_with(pid, 0), "the child did not see what was written");
+    munmap(hidden, page);
     close(fd);
     close(ready[0]), close(ready[1]), close(go[0]), close(go[1]);
 
@@ -457,6 +547,9 @@ int main(int argc, char **argv) {
         for (;;) pause();
     }
     check_signal_stops();
+    check_two_stops();
+    check_stop_in_call(1);
+    check_stop_in_call(0);
     check_attach();
     check_tracer_exit();
     check_registers();

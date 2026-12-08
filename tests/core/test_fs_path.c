@@ -2,7 +2,7 @@
 // nodes are their paths.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/fd/files.h"
 
 #include <stdlib.h>

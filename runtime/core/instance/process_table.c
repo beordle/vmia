@@ -2,7 +2,8 @@
 // fork, exit, wait, reparenting, process groups, sessions and controlling terminals.
 
 #include "core/instance/process_table.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
+#include "core/event/park.h"
 #include "core/host_sync.h"
 
 #include <string.h>
@@ -1077,6 +1078,15 @@ int kernel_ptable_ptrace_resume(KernelProcessTable *table, int32_t tracer, int32
     return result;
 }
 
+void kernel_ptable_ptrace_wake(KernelProcessTable *table, int32_t tid) {
+    Notices notices = {.count = 0};
+    lock(table);
+    KernelPidRecord *tracee = find(table->records, tid);
+    if (tracee && trace_at(table->records, tracee)->stopped) wake_tracee(table->records, &notices, tracee);
+    unlock(table);
+    deliver(table, &notices);
+}
+
 // ---- Requests to another process (core/task/remote.h) ----------------------------------------
 
 // The requests made of thread `tid` or of process `tgid` (0: none) fail: their target is gone.
@@ -1208,7 +1218,9 @@ int kernel_ptable_remote_take(KernelProcessTable *table, unsigned kind, int64_t 
     for (unsigned index = 0; index < used && !taken; ++index) {
         KernelRemoteRequest *request = &records->remote[index];
         if (request->state != KERNEL_REMOTE_POSTED || request->answerer != kind) continue;
-        if (kind == KERNEL_REMOTE_MEMORY ? request->target_host != host : request->target != tid) continue;
+        if (kind == KERNEL_REMOTE_MEMORY ? request->target_host != host || (tid && request->target != tid)
+                                         : request->target != tid)
+            continue;
         request->state = KERNEL_REMOTE_TAKEN;
         *out = *request;
         *slot = index;
@@ -1378,6 +1390,19 @@ void kernel_ptable_hangup(KernelProcessTable *table, uint32_t terminal) {
     lock(table);
     hangup(table->records, terminal);
     unlock(table);
+}
+
+void kernel_ptable_hangup_session(KernelProcessTable *table, uint32_t terminal) {
+    if (!terminal || !table) return;
+    lock(table);
+    const KernelPidTerminal *bound = bound_terminal(table->records, terminal);
+    int32_t leader = bound ? bound->sid : 0;
+    hangup(table->records, terminal);
+    unlock(table);
+    if (leader <= 0) return;
+    const LinuxSignalfdSiginfo hup = {.ssi_signo = 1, .ssi_code = SI_KERNEL_}, cont = {.ssi_signo = 18, .ssi_code = SI_KERNEL_};
+    kernel_ptable_queue_signal(table, leader, 0, &hup);
+    kernel_ptable_queue_signal(table, leader, 0, &cont);
 }
 
 // Sends `signal` from the kernel to every live process of group `pgid`: a pass takes the pids of a
@@ -2236,6 +2261,13 @@ int32_t kernel_ptable_wait_once(KernelProcessTable *table, int32_t caller, int32
     return look(table, caller, kernel_wait4_selector(pid), options, out, NULL, events, NULL);
 }
 
+// The parked wait's sleep (KernelParkWordWait): the host's, which has no deadline of its own.
+static int park_wait(void *context, struct KernelTask *task, _Atomic uint32_t *events, uint32_t seen, int64_t deadline_ns) {
+    (void)deadline_ns;
+    KernelProcessTable *table = context;
+    return table->host->wait(table->context, task, events, seen);
+}
+
 int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, int32_t caller, KernelWaitSelector selector,
                            int options, KernelWaitResult *out) {
     int interrupted = 0;
@@ -2264,6 +2296,10 @@ int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, i
         // table once after that interrupt before returning it to the guest.
         if (interrupted) return -LINUX_EINTR;
         if (!table->host || !table->host->wait) return -LINUX_ECHILD; // nothing to sleep on
+        // Where the call may, it parks on the word (core/event/park.h) and looks again when it
+        // runs again; a signal then is the next look's to see.
+        if (task && kernel_park_may(task))
+            return (int32_t)kernel_park_hold_word(task, park_wait, table, events, seen, -1);
         int error = table->host->wait(table->context, task, events, seen);
         if (error && error != -LINUX_EINTR) return error;
         interrupted = (error == -LINUX_EINTR);
@@ -2417,13 +2453,15 @@ int kernel_ptable_queue_signal(KernelProcessTable *table, int32_t pid, int32_t t
     if (process && process->state == KERNEL_PID_ZOMBIE) error = 1; // as if it arrived and was dropped
     KernelQueuedSignals *list = process ? &records->queued_lists[process - records->records] : NULL;
     // As Linux's prepare_signal decides as a signal is sent: a SIGCONT discards the stops still
-    // on their way, a stop the SIGCONTs, so that what arrives last wins.
-    if (!error && (signal == LINUX_SIGCONT || stop_signal(signal))) {
+    // on their way. A stop keeps the SIGCONTs before it: a SIGCONT continues the process as it
+    // arrives (core/task/sys_signal.c, "Stops"), which Linux does as it is sent, so the stop that
+    // follows it in the queue must find the process continued; the receiver drops the SIGCONT's
+    // delivery instead (stale_continue). What was sent last wins.
+    if (!error && signal == LINUX_SIGCONT) {
         uint32_t *link = &list->head, previous = 0;
         while (*link) {
             KernelQueuedSignal *entry = queued_at(records, *link);
-            int other = (int)entry->info.ssi_signo;
-            if (signal == LINUX_SIGCONT ? stop_signal(other) : other == LINUX_SIGCONT) {
+            if (stop_signal((int)entry->info.ssi_signo)) {
                 uint32_t gone = *link;
                 *link = entry->next;
                 entry->next = records->queued_free;

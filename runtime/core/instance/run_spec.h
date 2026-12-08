@@ -83,6 +83,9 @@ typedef struct {
 
     bool interactive; // the guest reads the caller's standard input
     bool tty;         // the guest gets a terminal
+    // The size of the terminal -t gives where the host makes it (the WebAssembly host's console),
+    // or 0 for 80 x 24; where the guest's terminal is the caller's own, it keeps that one's size.
+    unsigned tty_cols, tty_rows;
     bool detach;      // the command returns once the instance runs
     bool remove;      // the instance's writable layer goes when it ends
 
@@ -93,6 +96,7 @@ typedef struct {
     const char *sandbox; // the host's sandbox for the workers, or NULL for the host's default
 
     const char *trace; // system call trace categories, or NULL; "" for all
+    const char *gdb;   // vdebug GDB/LLDB RSP port on 127.0.0.1, or NULL
     RunStrings debug;  // "KEY" or "KEY=VALUE" (core/util/debug_options.h)
 
     // A restore: the snapshot to go on from, in place of a program.
@@ -118,9 +122,13 @@ typedef struct {
     const char *const *sandboxes; // the values of --sandbox, the default first, ended by NULL
     // An empty root in memory: the image `scratch`, and a restore that names no root.
     bool empty_root;
+    // Images by name (`vmia run IMAGE ...`): the host finds the image the name gives, and says when
+    // it has none of that name. The WebAssembly host's are what its embedder hands it.
+    bool images;
     bool cache_policy; // --root and -v take cache=
     bool publish;      // -p
     bool detach;       // -d
+    bool exec;         // vmia exec: one more process in a running instance (instance_exec)
     bool gui, audio, serial;
 } RunHost;
 

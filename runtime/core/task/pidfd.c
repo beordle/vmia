@@ -1,6 +1,6 @@
 #include "core/task/pidfd.h"
 #include "core/abi_wire.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "core/fs/kernfs.h"
 #include "core/instance/instance.h"
@@ -318,3 +318,7 @@ static int pidfd_restore(KernelSnapshotRestore *restore, uint32_t version, Snaps
 }
 
 const KernelSnapshotFileKind kernel_pidfd_snapshot_kind = {KERNEL_SNAPSHOT_FILE_PIDFD, 0, pidfd_restore, NULL};
+
+int kernel_pidfd_cloning(const GuestFdResource *resource) {
+    return resource && resource->ops == &pidfd_ops && ((const PidFile *)resource->metadata)->cloning;
+}

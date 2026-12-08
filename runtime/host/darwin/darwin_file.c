@@ -6,7 +6,7 @@
 #include "process.h"
 #include "proxy_fs.h"
 #include "tty_mode.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/fd/files.h"
 #include "core/task/sys_process.h"
 #include "../posix/host_file.h"
@@ -240,7 +240,10 @@ static int64_t terminal_ioctl(DarwinFile *file, uint32_t request, void *argument
         if (error) return error;
         if ((kflags & KOPEN_ACCMODE) != KOPEN_WRONLY && !(kflags & KOPEN_NOCTTY))
             kernel_terminal_opened(kernel_current, &peer);
-        return guest_fd_add(host.table, peer, kflags & KOPEN_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
+        // The calling process's table (several guest processes may run in this host process).
+        GuestFdTable *table =
+            kernel_current && kernel_current->syscall_host ? kernel_current->syscall_host->files : host.table;
+        return guest_fd_add(table, peer, kflags & KOPEN_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
     }
     // TIOCSCTTY, TIOCNOTTY, TIOCGPGRP, TIOCSPGRP and TIOCGSID are the process table's
     // (file_terminal).

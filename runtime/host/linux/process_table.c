@@ -2,7 +2,7 @@
 #include "host/linux/host_process.h"
 #include "host/linux/leak_check.h"
 #include "host/linux/signals.h"
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/event/kernel_lock.h"
 #include "core/fd/files.h"
 #include "core/instance/instance.h"
@@ -83,9 +83,11 @@ static void reap_host_children(void *context) {
         if (WIFSTOPPED(status) || WIFCONTINUED(status))
             kernel_ptable_stopped(table, kernel_ptable_pid_of_host(table, pid),
                                   WIFSTOPPED(status) ? WSTOPSIG(status) : 0);
-        else
+        else {
+            if (host->ended) host->ended(instance, pid, status);
             kernel_instance_process_gone(instance, pid, status, time_ns(usage.ru_utime),
                                          time_ns(usage.ru_stime));
+        }
     }
     pthread_mutex_unlock(&reaper.lock);
 }

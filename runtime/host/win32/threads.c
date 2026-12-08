@@ -1,5 +1,5 @@
 #include "threads.h"
-#include "../../core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "core/task/sys_signal.h"
 #include "core/task/sys_task.h"
 #include "core/task/seccomp.h"
@@ -35,7 +35,7 @@ void windows_threads_start(WindowsGuestThread *main, KernelProcess *process) {
     kernel_task_set_tid(&main->task, process->pid);
     main->tid = (uint32_t)process->pid;
     AcquireSRWLockExclusive(&registry.lock);
-    registry.last_tid = main->tid;
+    if (main->tid > registry.last_tid) registry.last_tid = main->tid;
     link_thread(main);
     ReleaseSRWLockExclusive(&registry.lock);
 }
@@ -50,7 +50,17 @@ uint32_t windows_thread_add(WindowsGuestThread *child, const WindowsGuestThread 
     return child->tid;
 }
 
+// The threads of the registry that run in `memory`: those of one guest process (its vfork children's
+// among them), of which a host process may run several.
+static unsigned count_of(const GuestMemory *memory) {
+    unsigned count = 0;
+    for (const WindowsGuestThread *other = registry.threads; other; other = other->next)
+        if (other->task.process && other->task.process->memory == memory) ++count;
+    return count;
+}
+
 unsigned windows_thread_remove(WindowsGuestThread *thread) {
+    const GuestMemory *memory = thread->task.process ? thread->task.process->memory : NULL;
     AcquireSRWLockExclusive(&registry.lock);
     WindowsGuestThread **link = &registry.threads;
     while (*link && *link != thread) link = &(*link)->next;
@@ -62,7 +72,7 @@ unsigned windows_thread_remove(WindowsGuestThread *thread) {
         if (thread->io) CloseHandle(thread->io);
         thread->io = NULL;
     }
-    unsigned left = registry.count;
+    unsigned left = count_of(memory);
     ReleaseSRWLockExclusive(&registry.lock);
     kernel_task_release(&thread->task);
     return left;

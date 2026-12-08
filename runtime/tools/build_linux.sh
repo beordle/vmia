@@ -4,15 +4,24 @@
 #
 #   sh runtime/tools/build_linux.sh BUILD_DIR
 #
-# CC selects the compiler (default: cc); EXTRA_CFLAGS adds options to every compilation (such as
-# -DX86_SHADOW_COUNTERS=1, the engine's counting build: tests/perf/README.md). The worker must be
-# a position-independent executable: every host mapping stays above the guest's address range.
-# It is linked static-pie against the C library: a process's start then maps one file and runs no
-# dynamic linker (its loading and relocations were about a twentieth of a start,
-# refactor/08-periphery.md "启动预算"), and a fork copies fewer dirty pages. Linking against musl
-# instead would also drop glibc's CPU feature probing, which costs dozens of CPUID instructions in
-# a virtual machine, but it costs more than it saves: threads, mmap and pipes were 5-40% slower
-# measured.
+# The worker is linked static-pie against musl, by any C compiler that builds for it (below: zig
+# cc first, an Alpine cc, musl-gcc). CC builds with another compiler and its own C library instead:
+# CC=cc is glibc's static-pie, which stays a supported build.
+# EXTRA_CFLAGS adds options to every compilation (such as -DX86_SHADOW_COUNTERS=1, the engine's
+# counting build: tests/perf/README.md). The worker must be a position-independent executable:
+# every host mapping stays above the guest's address range. Static-pie, a process's start maps
+# one file and runs no dynamic linker (its loading and relocations were about a twentieth of a
+# start, refactor/08-periphery.md "启动预算"), and a fork copies fewer dirty pages.
+#
+# Why musl (refactor/08-periphery.md): one small C library, with no NSS and nothing loaded at run
+# time, the same binary on every x86-64 Linux whatever its distribution's libc. Measured
+# 2026-12-08 against glibc's worker (tests/perf, interleaved, 4-vCPU Xeon 2.1 GHz VM; ratio musl
+# to glibc), once a task's socket staging was its kept transfer buffer (core/task/call_memory.h)
+# and no longer a block musl's malloc gave back to the host on every receive: most cases within
+# noise, start 0.89, tcp-throughput 1.02, mmap-munmap 1.08, thread creation 1.29 (musl maps a
+# host thread's stack and its signal stack afresh for each guest thread; glibc keeps them).
+# mimalloc linked over musl's malloc gained nothing more and made start 1.27 and posix-spawn
+# 1.44-2.14 slower.
 #
 # SANITIZE=leak builds the leak-checking worker instead (tests/leak/run.sh): LeakSanitizer, which
 # needs no shadow memory, linked as an ordinary PIE (a sanitizer's runtime is not linked
@@ -27,11 +36,55 @@ fi
 mkdir -p "$1"
 build_dir=$(CDPATH= cd -- "$1" && pwd)
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-cc=${CC:-cc}
+# The compiler: CC; else one that builds for musl, the first of:
+# - zig cc (ZIG, or zig on PATH): one pinned toolchain (0.15.2) whatever the distribution, which
+#   carries musl and the kernel's headers, and the one that builds every other host's worker;
+#   a release tarball or `pip install ziglang==0.15.2`, nothing to install system-wide;
+# - cc when its own C library is musl (Alpine);
+# - musl-gcc (musl-tools on Debian and Ubuntu).
+if [ -n "${CC:-}" ]; then
+    cc=$CC
+elif zig_path=$(command -v "${ZIG:-zig}"); then
+    # One word for the compiler, as every other CC is; its name starts with zig, so the object
+    # cache leaves it to zig's own (tools/objects.sh).
+    cc=$build_dir/zig-cc-x86_64-linux-musl
+    printf '#!/bin/sh\nexec %s cc -target x86_64-linux-musl "$@"\n' "'$zig_path'" >"$cc.tmp"
+    chmod +x "$cc.tmp"
+    mv "$cc.tmp" "$cc"
+elif cc -dumpmachine 2>/dev/null | grep -q musl; then
+    cc=cc
+elif command -v musl-gcc >/dev/null 2>&1; then
+    cc=musl-gcc
+else
+    printf '%s\n' 'build_linux.sh: no C compiler for musl: zig (ZIG; pip install ziglang==0.15.2, or a release' \
+        '  tarball), musl-gcc (apt install musl-tools), CC=... for another, or CC=cc for a glibc build' >&2
+    exit 1
+fi
 
 . "$runtime/tools/sources.sh"
 sources=$(runtime_target_sources "$runtime" linux-x86_64-worker)
 cflags="$(runtime_target_cflags "$runtime" linux-x86_64-worker) ${EXTRA_CFLAGS:-}"
+# The kernel's own headers (linux/, asm/, asm-generic/): glibc's compilers and zig cc have them,
+# but a C library that is not the system's own may come without, as musl leaves them to the
+# system (musl-gcc of musl-tools has musl's headers alone). Then the system's three, and nothing
+# else of /usr/include: glibc's headers must not mix with musl's.
+if ! printf '#include <linux/futex.h>\n#include <asm/hwcap2.h>\n' | "$cc" -E -x c - >/dev/null 2>&1; then
+    asm=
+    for directory in "/usr/include/$(uname -m)-linux-gnu/asm" /usr/include/asm; do
+        if [ -d "$directory" ]; then asm=$directory; break; fi
+    done
+    if [ -z "$asm" ] || [ ! -d /usr/include/linux ] || [ ! -d /usr/include/asm-generic ]; then
+        printf 'build_linux.sh: %s has no Linux kernel headers, nor has the system (linux-libc-dev, linux-headers)\n' "$cc" >&2
+        exit 1
+    fi
+    kernel_headers=$build_dir/kernel-headers
+    rm -rf "$kernel_headers"
+    mkdir "$kernel_headers"
+    ln -s /usr/include/linux "$kernel_headers/linux"
+    ln -s /usr/include/asm-generic "$kernel_headers/asm-generic"
+    ln -s "$asm" "$kernel_headers/asm"
+    cflags="$cflags -isystem $kernel_headers"
+fi
 case ${SANITIZE:-} in
     '') link=-static-pie ;;
     leak)
@@ -63,4 +116,5 @@ done
 # shellcheck disable=SC2086
 sh "$runtime/tools/check_no_vector.sh" $zone
 # shellcheck disable=SC2086
-"$cc" $link $objects -lpthread -o "$build_dir/vmia"
+# -fPIE again at the link: zig cc links -static-pie as a fixed-address executable without it.
+"$cc" -fPIE $link $objects -lpthread -o "$build_dir/vmia"

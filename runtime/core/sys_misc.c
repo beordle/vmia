@@ -3,7 +3,7 @@
 // arguments, and inotify's stand-in (sys_misc.h).
 #include "sys_misc.h"
 #include "core/task/seccomp.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "fs/kernfs.h"
 #include "net/identity.h"
 #include "core/instance/process_table.h"
@@ -191,7 +191,7 @@ int64_t inotify_init_guest(const GuestHost *host, uint32_t flags) {
     if (!host->events || !host->events->counter) return -LINUX_ENOSYS;
     // Reuse a zero-count eventfd: pollable/epollable, read returns EAGAIN when nonblocking,
     // and cleanly satisfies Chromium's FilePathWatcher / DnsConfigServicePosix watch setup.
-    return host->events->counter(0, flags);
+    return host->events->counter(host->files, 0, flags);
 }
 
 int64_t inotify_add_watch_guest(const GuestHost *host, int fd) {

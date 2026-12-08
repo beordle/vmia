@@ -13,7 +13,7 @@
 #include "../host/darwin/program_x86_64.h"
 #include "../host/darwin/shadow_x86_64.h"
 #include "../abi/guest_abi.h"
-#include "../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/task/cred.h"
 #include "core/task/signal.h"
 #include "core/task/sys_cred.h"
@@ -138,6 +138,7 @@ static void deliver_signal(X86ThreadState *state, const X86ShadowSignal *event) 
     } else {
         kernel_signal_deliver(task);
     }
+    kernel_signal_park(task, &regs); // a tracer's stop
     task->regs = NULL;
     unlock_process();
     x86_shadow_load_context(state, &regs);
@@ -332,7 +333,7 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
         end_thread(thread, (int)result.value);
     }
     task->regs = &regs;
-    kernel_syscall_exit(task, call.number, result.value);
+    if (kernel_syscall_exit(task, call.number, result.value)) kernel_signal_park(task, &regs); // a tracer's stop
     kernel_lock_release(task);
     task->regs = NULL;
     if (worker.exec_pending) {
@@ -377,7 +378,7 @@ int main(int argc, char **argv) {
     kernel_current = &main_thread.thread.task;
     worker.threads = 1;
     lock_process();
-    if (darwin_guest_init(&worker.memory, WORKER_BROKER_FD, &engine, &worker.lock, 0))
+    if (darwin_guest_init(&worker.memory, NULL, WORKER_BROKER_FD, &engine, &worker.lock, 0))
         return report("cannot initialize the guest process");
     worker.host = darwin_guest_host;
     worker.host.operation = operation;

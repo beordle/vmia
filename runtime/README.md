@@ -7,9 +7,10 @@ The Apple Silicon macOS worker runs AArch64 Linux code through its shadow transl
 - `core/fd/fd_table.c` owns guest descriptor numbers, close-on-exec flags and reference-counted open file descriptions. Each resource provider supplies the operation that releases its backing resource.
 - The layout (refactor/19-layout.md): `core/` is Linux's semantics, `abi/` the guest ABIs, `arch/` the translators, `engine/shadow/` the shadow engines (`x86_64.c`, `aarch64.c`) with their host primitives behind a table of callbacks, `host/<os>/` everything that depends on a host (`posix/`, `linux/`, `darwin/`, `win32/`), and `worker/` one file per worker build that assembles a guest process. `tools/check_layout.sh` (check A) checks which directory may include which. `sources.txt` lists every compilation unit by section and every program by target.
 - `worker/linux_x86_64.c` with `host/linux/` is the Linux x86-64 worker (below), built by `tools/build_linux.sh`.
-- `host/darwin/` provides the launcher and rootfs broker, worker sandbox, native mapping and code publication, ARM64 trap and resume paths, and the Darwin implementation of guest file and process operations; `worker/darwin_aarch64.c` is the macOS worker.
+- `host/darwin/` provides the launcher and rootfs broker, worker sandbox, native mapping and code publication, ARM64 trap and resume paths, and the Darwin implementation of guest file and process operations; `worker/darwin_aarch64.c` is the macOS worker, and `worker/ios_aarch64.c` the iOS one (a static library an app links; compiled only), the same Darwin host with what the host lets it do decided at run time (`host/darwin/host_abilities.h`, refactor/06-hosts.md section 6.4).
 - `host/win32/` provides the Windows launcher, AppContainer sandbox and host services; `worker/win32_x86_64.c` and `worker/win32_aarch64.c` are the x86-64 and ARM64 workers.
 - `cli/` is the `vmia` command for macOS. `images.c` manages images, `instances.c` manages runs and instances, `runtime_locate.c` locates or builds runtime workers including the native Rosetta worker, and `gui.c` manages terminals and displays. `vmia.c` provides the entry point and common helpers.
+- `embed/js/` loads `vmia.wasm` (the WebAssembly worker, `worker/wasm_x86_64.c` with `host/wasm/`, built by `tools/build_wasm.sh`) in a JavaScript host: `vmia.mjs` gives it the few WASI calls it imports, hands it a root file system pack and runs the instance a step at a time from the event loop; `node.mjs` is the command line for Node ([refactor/34-wasm.md](refactor/34-wasm.md), section 13.1).
 - `display/` holds the host-side display stack of the `vmia` command: the Wayland compositor (`wayland.c`), the display interface it draws through (`display_hal.h`), and its Cocoa implementation (`display_cocoa.m`). It is not part of any worker.
 - The independent [ELF runtime suite](../tests/elf-runtime/README.md) contains the fixtures and adapters for all backends.
 
@@ -266,7 +267,7 @@ Each guest thread is a host thread (`clone` with the flags `pthread_create` pass
 Guest memory lives below the lowest host mapping, so the worker must be a position-independent executable. There is no engine that runs guest instructions directly on the host CPU: it would see them unfiltered, so it could enforce no instruction policy and stop at no safe point. Translation costs nothing measurable on straight-line code. Indirect jumps, calls through pointers and returns check the block their site last went to, then the engine's table, inline and without switching stacks or saving RFLAGS; they remain 1.5 to 2 times slower than on the host ([measurements](refactor/05-engine.md), [what is left](refactor/90-known-defects.md#引擎待办)).
 
 ```sh
-sh runtime/tools/build_linux.sh "$build"
+sh runtime/tools/build_linux.sh "$build"          # static-pie against musl (zig cc, or musl-gcc); CC=cc: glibc
 "$build/vmia" run --root / /bin/ls -la                  # a host program, dynamically linked
 "$build/vmia" run --root "$rootfs" /bin/busybox ls /    # a program of another root file system
 sh tests/linux/run.sh            # builds vmia and the guest programs (needs zig), and runs them

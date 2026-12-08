@@ -1,7 +1,7 @@
 // One file mounted at a path (filemount.h).
 
 #include "filemount.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 
 #include <string.h>
 

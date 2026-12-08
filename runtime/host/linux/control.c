@@ -1,6 +1,6 @@
 #include "control.h"
 
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -8,6 +8,7 @@
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -214,8 +215,9 @@ static int sink_publish(void *context) {
     return 0;
 }
 
-int linux_control_request(const char *state_dir, const char *name, const char *command, const char *file,
-                          char *message, size_t capacity) {
+// Connects to the instance `name` of `state_dir`: the descriptor, or -1 with the reason in `message`
+// and what it means in *result (CONTROL_REJECTED: no instance has the name; CONTROL_BROKEN).
+static int connect_instance(const char *state_dir, const char *name, int *result, char *message, size_t capacity) {
     int directory = open_run_directory(state_dir, 0);
     int fd = directory < 0 ? -1 : connect_to(directory, name);
     if (fd < 0) {
@@ -223,10 +225,17 @@ int linux_control_request(const char *state_dir, const char *name, const char *c
         int gone = errno == ENOENT || errno == ECONNREFUSED;
         snprintf(message, capacity, gone ? "no running instance is named %s%s" : "cannot reach the instance %s: %s", name,
                  gone ? "" : strerror(errno));
-        if (directory >= 0) close(directory);
-        return gone ? CONTROL_REJECTED : CONTROL_BROKEN;
+        *result = gone ? CONTROL_REJECTED : CONTROL_BROKEN;
     }
-    close(directory);
+    if (directory >= 0) close(directory);
+    return fd;
+}
+
+int linux_control_request(const char *state_dir, const char *name, const char *command, const char *file,
+                          char *message, size_t capacity) {
+    int result;
+    int fd = connect_instance(state_dir, name, &result, message, capacity);
+    if (fd < 0) return result;
     FileSink sink = {.fd = -1, .path = file};
     if (file) {
         if (snprintf(sink.partial, sizeof(sink.partial), "%s.partial", file) < (int)sizeof(sink.partial))
@@ -239,9 +248,83 @@ int linux_control_request(const char *state_dir, const char *name, const char *c
     }
     ControlStream stream = linux_control_stream(&fd);
     ControlSink control_sink = {sink_write, sink_publish, &sink};
-    int result = kernel_control_request(&stream, command, file ? &control_sink : NULL, message, capacity);
+    result = kernel_control_request(&stream, command, file ? &control_sink : NULL, message, capacity);
     if (sink.fd >= 0) close(sink.fd);
     if (sink.partial[0]) unlink(sink.partial);
+    close(fd);
+    return result;
+}
+
+int linux_control_take_request(int fd, void **data, size_t *size, int streams[3]) {
+    unsigned char header[CONTROL_HEADER_BYTES];
+    union {
+        struct cmsghdr header;
+        char space[CMSG_SPACE(3 * sizeof(int))];
+    } control;
+    struct iovec bytes = {header, sizeof(header)};
+    struct msghdr message = {.msg_iov = &bytes, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof(control)};
+    ssize_t got;
+    do got = recvmsg(fd, &message, MSG_WAITALL | MSG_CMSG_CLOEXEC);
+    while (got < 0 && errno == EINTR);
+    if (got < 0) return -linux_errno_from_posix(errno);
+    // The streams came with the frame's first bytes, all three, or the request is no request.
+    struct cmsghdr *rights = CMSG_FIRSTHDR(&message);
+    int whole = rights && rights->cmsg_level == SOL_SOCKET && rights->cmsg_type == SCM_RIGHTS;
+    size_t count = whole ? (rights->cmsg_len - CMSG_LEN(0)) / sizeof(int) : 0;
+    int received[3] = {-1, -1, -1};
+    if (whole) memcpy(received, CMSG_DATA(rights), (count < 3 ? count : 3) * sizeof(int));
+    int error = got != (ssize_t)sizeof(header) ? -LINUX_EPIPE
+              : count != 3 || (message.msg_flags & MSG_CTRUNC) ? -LINUX_EPROTO
+              : kernel_control_request_size(header, size);
+    void *bytes_in = NULL;
+    if (!error && !(bytes_in = malloc(*size ? *size : 1))) error = -LINUX_ENOMEM;
+    if (!error) {
+        ControlStream stream = linux_control_stream(&fd);
+        error = stream.read(stream.stream, bytes_in, *size);
+    }
+    if (error) {
+        free(bytes_in);
+        for (size_t i = 0; i < 3 && i < count; ++i) close(received[i]);
+        return error;
+    }
+    *data = bytes_in;
+    memcpy(streams, received, sizeof(received));
+    return 0;
+}
+
+int linux_control_exec(const char *state_dir, const char *name, const void *request, size_t size,
+                       const int streams[3], int32_t *status, char *message, size_t capacity) {
+    int result;
+    int fd = connect_instance(state_dir, name, &result, message, capacity);
+    if (fd < 0) return result;
+    // The line, then the frame with the streams on its first bytes: the broker reads the line and
+    // no further, and hands the connection on.
+    unsigned char header[CONTROL_HEADER_BYTES];
+    kernel_control_frame_header(header, CONTROL_REQUEST, size);
+    union {
+        struct cmsghdr header;
+        char space[CMSG_SPACE(3 * sizeof(int))];
+    } control = {0};
+    control.header = (struct cmsghdr){.cmsg_len = CMSG_LEN(3 * sizeof(int)), .cmsg_level = SOL_SOCKET,
+                                      .cmsg_type = SCM_RIGHTS};
+    memcpy(CMSG_DATA(&control.header), streams, 3 * sizeof(int));
+    struct iovec bytes = {header, sizeof(header)};
+    struct msghdr frame = {.msg_iov = &bytes, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof(control)};
+    ControlStream stream = linux_control_stream(&fd);
+    int error = write_all(fd, "exec\n", 5);
+    if (!error) {
+        ssize_t sent;
+        do sent = sendmsg(fd, &frame, MSG_NOSIGNAL);
+        while (sent < 0 && errno == EINTR);
+        error = sent == (ssize_t)sizeof(header) ? 0 : -linux_errno_from_posix(sent < 0 ? errno : EPIPE);
+    }
+    if (!error) error = write_all(fd, request, size);
+    if (error) {
+        snprintf(message, capacity, "cannot send the request (%d)", error);
+        close(fd);
+        return CONTROL_BROKEN;
+    }
+    result = kernel_control_exec_wait(&stream, status, message, capacity);
     close(fd);
     return result;
 }

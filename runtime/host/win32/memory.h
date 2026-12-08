@@ -72,14 +72,24 @@ MmSpace windows_memory_space(GuestMemory *memory, WindowsAllocation **allocation
 // Marks in `map`, one byte per 4 KiB page, the pages of [start, start + size) that were never
 // touched: not committed, so they read as zero (KernelSnapshotSave.untouched). 0 or a negative
 // Linux errno.
-int windows_memory_untouched(uint64_t start, uint64_t size, unsigned char *map);
+int windows_memory_untouched(const GuestMemory *memory, uint64_t start, uint64_t size, unsigned char *map);
 
 // New guest memory for the loader, where core/mm/mm.h's layout puts it given what `memory` holds
 // (mm_place_with; `hint`: MM_ARENA_PROGRAMS for the program, 0 for the rest), skipping address
 // space that is not free. VirtualAlloc's `type` and `protection`, and its result; the
-// reservation spans whole units of the allocation granularity.
+// reservation spans whole units of the allocation granularity. The result is a guest address:
+// in a guest window (window_memory.h) the memory is in the window's arena, and the caller reaches
+// it through guest_memory_data.
 void *windows_guest_alloc(const GuestMemory *memory, uint64_t hint, size_t size, unsigned long type,
                           unsigned long protection);
+// Gives back what windows_guest_alloc reserved at guest address `guest`, `size` bytes of it.
+void windows_guest_free(const GuestMemory *memory, void *guest, size_t size);
+// A fork child's reservation of [base, base + size) at the parent's guest addresses, as
+// windows_guest_alloc's are (in a guest window, of its placeholders). 0, or -LINUX_EEXIST.
+int windows_reserve_at(const GuestMemory *memory, uint64_t base, uint64_t size);
+// `size` bytes into guest memory at `guest`, which the guest's mappings hold (piece by piece in a
+// guest window).
+void windows_copy_to_guest(const GuestMemory *memory, uint64_t guest, const void *bytes, uint64_t size);
 
 // mmap(2) of anonymous memory with Linux's x86-64 argument order; -LINUX_ENODEV for a file, which
 // the caller maps with windows_mmap_file. Returns the address or a negative Linux errno.
@@ -101,7 +111,11 @@ int windows_mincore(GuestMemory *memory, uint64_t start, uint64_t size, uint64_t
 // brk(2) (core/mm/mm.h's mm_brk): the heap is [start, *brk).
 uint64_t windows_brk(GuestMemory *memory, WindowsAllocation **allocations, uint64_t start, uint64_t *brk,
                      uint64_t request);
-void windows_release_allocations(WindowsAllocation *allocations);
+// Gives back what `allocations` of `memory` hold, and frees them.
+void windows_release_allocations(const GuestMemory *memory, WindowsAllocation *allocations);
+// Frees the records of `allocations` and closes their handles, leaving the address space alone: what
+// a guest window that goes whole holds (windows_window_close).
+void windows_allocations_free(WindowsAllocation *allocations);
 
 // An allocation as a fork child receives it (host/win32/fork.h): a reservation, or a shared mapping's
 // granules (`shared`) with the handles of its section and file, which are inheritable and which
@@ -128,14 +142,15 @@ int windows_allocations_adopt(const WindowsAllocationRecord *list, size_t count,
 // as the process does, as the loader's own do (windows_guest_alloc), and an execve does not
 // release them. For the stack of a restored process (refactor/11-snapshot.md), which the new
 // program takes over.
-void windows_allocations_keep(WindowsAllocation **allocations, uint64_t start, uint64_t size);
+void windows_allocations_keep(const GuestMemory *memory, WindowsAllocation **allocations, uint64_t start,
+                              uint64_t size);
 
-// The host reservation (VirtualAlloc's allocation) that holds `address`, as {base, size}.
-// Returns 0 when the address is free.
-int windows_reservation_of(uint64_t address, uint64_t reservation[2]);
+// The host reservation (VirtualAlloc's allocation) that holds `address`, as {base, size}, in guest
+// addresses. Returns 0 when the address is free.
+int windows_reservation_of(const GuestMemory *memory, uint64_t address, uint64_t reservation[2]);
 
 // Commits [start, start + size) with `protection` (PAGE_*) and sets that protection on pages
 // already committed, across as many reservations as the range spans. 0 or a negative Linux errno.
-int windows_commit(uint64_t start, uint64_t size, unsigned long protection);
+int windows_commit(const GuestMemory *memory, uint64_t start, uint64_t size, unsigned long protection);
 
 #endif

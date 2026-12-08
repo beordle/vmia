@@ -3,7 +3,7 @@
 #include "core/fd/owner.h"
 #include "core/task/clock.h"
 #include "core/task/cred.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>

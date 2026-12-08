@@ -29,8 +29,25 @@
 void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHost *table_host, char *egress,
                         LinuxControlName *control);
 
+// The broker as a thread of this host process (the in-process transport, refactor/13-broker.md,
+// section 13), where every guest process of the instance runs in it (guest windows with in-process
+// fork): no second host process. Makes `instance`, the host process's view, which the worker
+// formatted, reach the broker directly (kernel_broker_inprocess_install), installs the system call
+// filter and starts the thread, which steps the proxied dials of `egress` (RunSpec.egress, read
+// here before the worker wipes it), hears of the realtime clock's changes and follows pid 1's
+// terminal stops (linux_broker_first_stopped) with `stop`, which stops this host process as a job
+// (linux_signals_stop_host). There is no channel, no watch and no subreaper: the
+// host process ending is the instance ending. The control name is the first process's to answer at
+// itself. Ends the process with a message when the host refuses.
+void linux_broker_start_inprocess(Instance *instance, const char *egress, void (*stop)(void));
+
+// Pid 1 stopped or went on in the kernel (HostProc.job_stopped): the broker follows a terminal stop
+// so that the caller's shell sees its job stop. The broker process hears of it as its host child's
+// SIGCHLD; the in-process broker's thread is woken.
+void linux_broker_first_stopped(void);
+
 // In the instance's first process: the descriptor it takes the control channel's commands at
-// (linux_control_take), or -1 when the instance has no name.
+// (linux_control_take), or -1 when the instance has no name or the broker is in-process.
 int linux_broker_control(void);
 
 // Arms this member's watch of the broker: the process ends (SIGKILL) when the broker does. The
