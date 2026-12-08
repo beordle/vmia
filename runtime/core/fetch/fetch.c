@@ -429,3 +429,260 @@ done:
     free(next);
     return result;
 }
+
+// ---- HTTP/HTTPS Range fetch (RFC 9110, section 14) ----------------------------------------------
+
+typedef struct {
+    unsigned char *out;
+    size_t capacity;
+    size_t written;
+    int over;
+} RangeBufferSink;
+
+static int range_sink_write(void *context, const void *data, size_t size) {
+    RangeBufferSink *b = context;
+    if (size > b->capacity - b->written) {
+        b->over = 1;
+        return -1;
+    }
+    if (size) memcpy(b->out + b->written, data, size);
+    b->written += size;
+    return 0;
+}
+
+// Parses "bytes START-END/TOTAL" from Content-Range. Returns 1 on match.
+static int parse_content_range(const char *value, uint64_t *start_out, uint64_t *end_out, uint64_t *total_out) {
+    if (!value) return 0;
+    const char *p = value;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (strncmp(p, "bytes ", 6) != 0) return 0;
+    p += 6;
+    while (*p == ' ' || *p == '\t') ++p;
+    char *after = NULL;
+    unsigned long long s = strtoull(p, &after, 10);
+    if (!after || after == p || *after != '-') return 0;
+    p = after + 1;
+    unsigned long long e = strtoull(p, &after, 10);
+    if (!after || after == p || *after != '/') return 0;
+    p = after + 1;
+    unsigned long long t = 0;
+    if (*p != '*') {
+        t = strtoull(p, &after, 10);
+        if (!after || after == p) return 0;
+    }
+    *start_out = (uint64_t)s;
+    *end_out = (uint64_t)e;
+    *total_out = (uint64_t)t;
+    return 1;
+}
+
+static int send_all_plain(FetchSocket *sock, const void *data, size_t size, char *why, size_t why_cap) {
+    const unsigned char *p = (const unsigned char *)data;
+    size_t sent = 0;
+    while (sent < size) {
+        long n = fetch_socket_send(sock, p + sent, size - sent, why, why_cap);
+        if (n <= 0) return -1;
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+static int range_once(TlsClient *client, const FetchSettings *settings, const Url *url,
+                      const FetchRangeRequest *req, RangeBufferSink *body, FetchRangeResult *res,
+                      char *location, size_t location_capacity, char *message, size_t capacity) {
+    Exchange exchange = {0};
+    Url *proxy = malloc(sizeof(*proxy));
+    exchange.buffer = malloc(RECEIVE_BYTES);
+    int result = -1;
+    char why[512];
+    if (!proxy || !exchange.buffer) {
+        fail(message, capacity, "out of memory");
+        goto done;
+    }
+    int is_https = strcmp(url->scheme, "https") == 0;
+    int proxied = is_https ? choose_proxy(settings, url, proxy, message, capacity) : 0;
+    if (proxied < 0) goto done;
+    exchange.socket = fetch_socket_connect(proxied ? proxy->host : url->host, proxied ? proxy->port : url->port,
+                                           why, sizeof(why));
+    if (!exchange.socket) {
+        fail(message, capacity, "%s%s: %s", proxied ? "the proxy " : "", proxied ? proxy->host : url->host, why);
+        goto done;
+    }
+    if (proxied && open_tunnel(&exchange, proxy, url, message, capacity)) goto done;
+    if (is_https) {
+        exchange.tls = tls_connect(client, exchange.socket, exchange.pending, exchange.pending_size,
+                                   url->host, why, sizeof(why));
+        if (!exchange.tls) {
+            fail(message, capacity, "%s: %s", url->host, why);
+            goto done;
+        }
+    }
+
+    char authority[URL_HOST_MAX + 16];
+    url_authority(url, 0, authority, sizeof(authority));
+    size_t req_cap = URL_TARGET_MAX + sizeof(authority) + 512;
+    char *request = malloc(req_cap);
+    if (!request) {
+        fail(message, capacity, "out of memory");
+        goto done;
+    }
+    uint64_t end_byte = req->offset + (uint64_t)req->length - 1;
+    int len;
+    if (req->if_match && *req->if_match) {
+        len = snprintf(request, req_cap,
+                       "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: vmia\r\nAccept: */*\r\n"
+                       "Accept-Encoding: identity\r\nRange: bytes=%llu-%llu\r\nIf-Match: %s\r\n"
+                       "Connection: close\r\n\r\n",
+                       url->target, authority, (unsigned long long)req->offset,
+                       (unsigned long long)end_byte, req->if_match);
+    } else {
+        len = snprintf(request, req_cap,
+                       "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: vmia\r\nAccept: */*\r\n"
+                       "Accept-Encoding: identity\r\nRange: bytes=%llu-%llu\r\n"
+                       "Connection: close\r\n\r\n",
+                       url->target, authority, (unsigned long long)req->offset,
+                       (unsigned long long)end_byte);
+    }
+    int sent = is_https ? tls_send(exchange.tls, request, (size_t)len, why, sizeof(why))
+                        : send_all_plain(exchange.socket, request, (size_t)len, why, sizeof(why));
+    free(request);
+    if (sent) {
+        fail(message, capacity, "%s: %s", url->host, why);
+        goto done;
+    }
+
+    body->written = 0;
+    body->over = 0;
+    ByteSink sink = {range_sink_write, body};
+    exchange.reader = http_reader_new(HTTP_FOR_GET, &sink);
+    if (!exchange.reader) {
+        fail(message, capacity, "out of memory");
+        goto done;
+    }
+    while (!http_reader_complete(exchange.reader)) {
+        long got = is_https ? tls_receive(exchange.tls, exchange.buffer, RECEIVE_BYTES, why, sizeof(why))
+                            : fetch_socket_receive(exchange.socket, exchange.buffer, RECEIVE_BYTES, why, sizeof(why));
+        if (got < 0) {
+            fail(message, capacity, "%s: %s", url->host, why);
+            goto done;
+        }
+        if (!got) {
+            if (http_reader_close(exchange.reader)) {
+                fail(message, capacity, "%s: %s", url->host, http_reader_error(exchange.reader));
+                goto done;
+            }
+            if (is_https && !tls_closed_cleanly(exchange.tls)) {
+                fail(message, capacity, "%s: connection ended without TLS close_notify", url->host);
+                goto done;
+            }
+            break;
+        }
+        if (http_reader_feed(exchange.reader, exchange.buffer, (size_t)got) < 0) {
+            if (body->over) fail(message, capacity, "%s: range response exceeded %zu bytes", url->host, req->length);
+            else fail(message, capacity, "%s: %s", url->host, http_reader_error(exchange.reader));
+            goto done;
+        }
+        int st = http_reader_status(exchange.reader);
+        if (http_reader_headers_complete(exchange.reader) && st != 206) break;
+    }
+
+    int status = http_reader_status(exchange.reader);
+    if (res) res->status = status;
+    if (status == 206) {
+        const char *cr = http_reader_field(exchange.reader, "Content-Range");
+        uint64_t r_start = 0, r_end = 0, r_total = 0;
+        if (!parse_content_range(cr, &r_start, &r_end, &r_total) ||
+            r_start != req->offset || r_end != end_byte || body->written != req->length) {
+            fail(message, capacity, "%s: unexpected Content-Range (%s) or body length (%zu)",
+                 url->host, cr ? cr : "missing", body->written);
+            goto done;
+        }
+        if (res) {
+            res->total_size = r_total;
+            res->bytes_read = body->written;
+            const char *etag = http_reader_field(exchange.reader, "ETag");
+            if (etag) snprintf(res->etag, sizeof(res->etag), "%s", etag);
+            else res->etag[0] = 0;
+        }
+        result = 0;
+    } else if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+        const char *where = http_reader_field(exchange.reader, "Location");
+        if (!where || !*where) fail(message, capacity, "%s answered %d with no Location", url->host, status);
+        else if ((size_t)snprintf(location, location_capacity, "%s", where) >= location_capacity)
+            fail(message, capacity, "%s: Location is too long", url->host);
+        else result = 1;
+    } else {
+        fail(message, capacity, "%s answered %d (expected 206)", url->host, status);
+    }
+done:
+    exchange_end(&exchange);
+    free(proxy);
+    return result;
+}
+
+int fetch_range(const FetchSettings *settings, const char *url_text, const FetchRangeRequest *req,
+                void *out, FetchRangeResult *res, char *message, size_t capacity) {
+    if (!req || !req->length || !out) return fail(message, capacity, "invalid range request");
+    if (res) memset(res, 0, sizeof(*res));
+    FetchSettings defaults = {0};
+    if (!settings) settings = &defaults;
+
+    Url *url = malloc(sizeof(*url)), *next = malloc(sizeof(*next));
+    char *location = malloc(HTTP_LINE_MAX);
+    TlsClient *client = NULL;
+    int result = -1;
+    char why[512];
+    if (!url || !next || !location) {
+        fail(message, capacity, "out of memory");
+        goto done;
+    }
+    if (url_parse(url_text, url, why, sizeof(why))) {
+        fail(message, capacity, "%s: %s", url_text, why);
+        goto done;
+    }
+    int is_https = strcmp(url->scheme, "https") == 0;
+    int is_http = strcmp(url->scheme, "http") == 0;
+    if ((!is_https && !(is_http && req->allow_http)) || url->has_user) {
+        fail(message, capacity, "%s: unsupported URL scheme or user info", url_text);
+        goto done;
+    }
+    if (is_https) {
+        client = tls_client_new(settings->roots_file, settings->roots_directory, message, capacity);
+        if (!client) goto done;
+    }
+    RangeBufferSink body = {(unsigned char *)out, req->length, 0, 0};
+    for (int hops = 0;; ++hops) {
+        int status = range_once(client, settings, url, req, &body, res, location, HTTP_LINE_MAX, message, capacity);
+        if (status <= 0) {
+            result = status;
+            break;
+        }
+        if (hops == FETCH_REDIRECTS_MAX) {
+            fail(message, capacity, "more than %d redirections", FETCH_REDIRECTS_MAX);
+            break;
+        }
+        if (url_resolve(url, location, next, why, sizeof(why))) {
+            fail(message, capacity, "%s redirected to %.200s: %s", url->host, location, why);
+            break;
+        }
+        int next_https = strcmp(next->scheme, "https") == 0;
+        int next_http = strcmp(next->scheme, "http") == 0;
+        if (!next_https && !(next_http && req->allow_http)) {
+            fail(message, capacity, "%s redirected to unsupported scheme", url->host);
+            break;
+        }
+        if (next_https && !client) {
+            client = tls_client_new(settings->roots_file, settings->roots_directory, message, capacity);
+            if (!client) break;
+        }
+        Url *swap = url;
+        url = next;
+        next = swap;
+    }
+done:
+    tls_client_free(client);
+    free(location);
+    free(url);
+    free(next);
+    return result;
+}

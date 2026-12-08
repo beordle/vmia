@@ -379,4 +379,8 @@ int64_t mm_place_in(const MmSpace *space, uint64_t hint, uint64_t size, MmTake t
 // negative Linux errno with what was copied still in `child` (the caller discards it).
 int mm_fork_copy(const MmSpace *child, const MmSpace *parent);
 
+// Tears down all guest mappings in `space` (regions and stack) and detaches any attached lazy
+// snapshot table so execve/process teardown cannot leave stale lazy stack or region chunks.
+void mm_reset(const MmSpace *space);
+
 #endif

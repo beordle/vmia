@@ -34,6 +34,8 @@
 #include "core/task/seccomp.h"
 #include "core/task/task.h"
 #include "core/snapshot/snapshot.h"
+#include "core/snapshot/lazy.h"
+#include "host/posix/snapshot_lazy.h"
 #include "arch/x86_64/insn_isa.h"
 
 #include <errno.h>
@@ -69,6 +71,11 @@ static struct {
     GuestAddress exec_entry, exec_stack;
     GuestMemory exec_memory;    // the new program's, built (build_program) and not yet the process's
     DarwinX86Memory exec_space;
+    SnapshotLazy *lazy;
+    SnapshotSource lazy_source;
+    SnapshotLazyOps lazy_ops;
+    PosixSnapshotLazyHost *lazy_host;
+    PosixSnapshotFileSource *lazy_file;
 } worker;
 
 static _Alignas(64) X86Thread main_thread;
@@ -504,29 +511,69 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
 // The snapshot at WORKER_RESTORE_FD into the empty process: its memory, files and threads, and the
 // CPU it recorded, which the guest is shown and held to. Into *threads, the threads, the first one
 // first. NULL, or why not (before any other thread of the guest runs).
-static const char *restore_snapshot(KernelSnapshotRestoredThreads *threads, char *message, size_t capacity) {
+static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRestoredThreads *threads, char *message,
+                                    size_t capacity) {
     struct stat status;
     if (fstat(WORKER_RESTORE_FD, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0)
         return "the snapshot is not a file";
     size_t size = (size_t)status.st_size;
+    int lazy_fd = start->restore_lazy ? dup(WORKER_RESTORE_FD) : -1;
+    if (start->restore_lazy && lazy_fd < 0) return "cannot duplicate snapshot descriptor for lazy restore";
     void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, WORKER_RESTORE_FD, 0);
     close(WORKER_RESTORE_FD);
-    if (data == MAP_FAILED) return "cannot read the snapshot";
+    if (data == MAP_FAILED) {
+        if (lazy_fd >= 0) close(lazy_fd);
+        return "cannot read the snapshot";
+    }
     GuestCpuModel host;
     if (guest_cpu_host(GUEST_X86_64, &host)) {
         munmap(data, size);
+        if (lazy_fd >= 0) close(lazy_fd);
         return "cannot read the host CPU's features";
     }
     MmSpace memory = darwin_x86_memory_view(&worker.space);
     KernelSnapshotRestore restore = {.memory = &memory, .host_cpu = &host, .translator = &x86_isa_translator,
-                                    .thread = restore_thread, .host = threads};
+                                    .remap = start->remap, .thread = restore_thread, .host = threads};
+    if (lazy_fd >= 0) {
+        SnapshotLazy *lazy = calloc(1, sizeof(*lazy));
+        PosixSnapshotLazyHost *lazy_host = calloc(1, sizeof(*lazy_host));
+        PosixSnapshotFileSource *lazy_file = calloc(1, sizeof(*lazy_file));
+        if (!lazy || !lazy_host || !lazy_file) {
+            free(lazy); free(lazy_host); free(lazy_file);
+            close(lazy_fd); munmap(data, size);
+            return "out of memory for lazy snapshot restore";
+        }
+        if (posix_snapshot_source_file_init(&worker.lazy_source, lazy_file, lazy_fd) < 0 ||
+            posix_snapshot_lazy_host_init(lazy_host, &worker.memory, &worker.lazy_ops) < 0) {
+            posix_snapshot_lazy_host_destroy(lazy_host);
+            free(lazy); free(lazy_host); free(lazy_file);
+            close(lazy_fd); munmap(data, size);
+            return "cannot initialize lazy snapshot pager";
+        }
+        snapshot_lazy_init(lazy, &worker.memory, &worker.lazy_source, &worker.lazy_ops, lazy_host, 0);
+        worker.lazy = lazy;
+        worker.lazy_host = lazy_host;
+        worker.lazy_file = lazy_file;
+        restore.lazy = lazy;
+        restore.source_base = 0;
+    }
     darwin_guest_checkpoint_restore(&restore);
     int error = kernel_snapshot_restore(&restore, data, size);
     munmap(data, size);
     if (error || !threads->count) {
+        if (worker.lazy) {
+            snapshot_lazy_destroy(worker.lazy);
+            posix_snapshot_lazy_host_destroy(worker.lazy_host);
+            close(worker.lazy_file->fd);
+            free(worker.lazy); free(worker.lazy_host); free(worker.lazy_file);
+            worker.lazy = NULL; worker.lazy_host = NULL; worker.lazy_file = NULL;
+            worker.memory.lazy = NULL;
+        }
         snprintf(message, capacity, "cannot restore the snapshot: %s", error ? restore.message : "it has no thread");
         return message;
     }
+    if (worker.lazy && posix_snapshot_lazy_start(worker.lazy_host, worker.lazy, 0) < 0)
+        return "cannot start lazy snapshot pager thread";
     kernel_snapshot_restore_release(&restore);
     worker.model = restore.cpu;
     x86_insn_policy_set_cpu(&worker.policy, &worker.model, &restore.isa);
@@ -567,7 +614,7 @@ static const char *restore_threads(KernelSnapshotRestoredThreads *threads, X86Th
 static int restore_main(const WorkerStart *start, int snapshots) {
     KernelSnapshotRestoredThreads threads = {0};
     char message[320];
-    const char *failure = restore_snapshot(&threads, message, sizeof(message));
+    const char *failure = restore_snapshot(start, &threads, message, sizeof(message));
     if (!failure && kernel_signal_set_cpu(darwin_guest_process(), &worker.model))
         failure = "cannot configure Linux x86-64 signal frames";
     if (!failure) failure = darwin_x86_shadow_init(&worker.memory, &worker.policy, &shadow_host, &worker.shadow);

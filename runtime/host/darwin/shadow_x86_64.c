@@ -27,6 +27,7 @@
 #include "core/event/kernel_lock.h"
 #include "core/host_sync.h"
 #include "core/host.h"
+#include "core/snapshot/lazy.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
 #include "engine/shadow/x86_64_internal.h"
@@ -220,9 +221,15 @@ static void on_fault(int signal_number, siginfo_t *info, void *context) {
     _STRUCT_X86_THREAD_STATE64 *ts = &uc->uc_mcontext->__ss;
     X86ThreadState *current = pthread_getspecific(state_key);
     if (!current) goto fatal;
-    if (signal_number == SIGTRAP && info->si_code == TRAP_TRACE) {
-        // A step toward a safe point (darwin_x86_shadow_interrupted). The guest itself cannot
-        // single-step here: a trap flag it set is dropped, as on Linux (host/linux/shadow_x86_64.c).
+    if ((signal_number == SIGSEGV || signal_number == SIGBUS) && current->engine &&
+        current->engine->host.memory && snapshot_lazy_active(current->engine->host.memory->lazy)) {
+        if (snapshot_lazy_fault(current->engine->host.memory->lazy, (uintptr_t)info->si_addr) == 1)
+            return;
+    }
+    if (signal_number == SIGTRAP && (info->si_code == TRAP_TRACE || (ts->__rflags & 0x100))) {
+        // A step toward a safe point (darwin_x86_shadow_interrupted). On Rosetta 2, a TF
+        // single-step trap can arrive with si_code != TRAP_TRACE while RFLAGS.TF is set.
+        // The guest itself cannot single-step here: a trap flag it set is dropped, as on Linux.
         GuestContext regs;
         host_registers(&regs, ts);
         if (!x86_shadow_steer(current, &regs)) regs.rflags &= ~(uint64_t)0x100; // RFLAGS.TF

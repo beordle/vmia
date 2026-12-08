@@ -87,7 +87,9 @@
 #include "engine/aot/ir_wasm.h"
 #include "engine/shadow/share_aot.h"
 #include "host/wasm/events.h"
+#include "core/snapshot/snapshot.h"
 #include "host/wasm/memory.h"
+#include "host/wasm/snapshot_lazy.h"
 #include "host/wasm/guest_stdio.h"
 #include "host/wasm/host_system.h"
 #include "host/wasm/net_look.h"
@@ -165,6 +167,9 @@ struct WasmProcess {
     unsigned live_threads;
     KernelProgram program; // the program it runs, prepared, until loaded
     int ended, exit_code;  // its last thread ended (a process that ends alone), with this status
+    SnapshotLazy *fork_lazy; // zero-pull lazy chunk descriptors inherited on fork (freed on exit/exec)
+    WasmSnapshotLazyHost fork_lazy_host;
+    SnapshotLazyOps fork_lazy_ops;
 };
 
 static struct {
@@ -173,6 +178,8 @@ static struct {
     KernelLocalInstance instance;
     KernelMountTable mounts; // the guest's mount table, core's (core/fs/mount_plan.h)
     KernelImageFs image;
+    KernelImageBlockCache image_cache;
+    int image_lazy;
     KernelInprocess inprocess;
     KernelEgressConfig egress; // where the guest's traffic outside goes (Instance.egress)
     KernelSched sched;
@@ -191,6 +198,14 @@ static struct {
     IrCache cache;
     uint64_t processes_made; // for WasmProcess.serial
     int started, finished, status;
+    SnapshotLazy lazy;
+    SnapshotSource lazy_source;
+    SnapshotBlockCache lazy_cache;
+    int lazy_cache_ready;
+    SnapshotLazyOps lazy_ops;
+    WasmSnapshotLazyHost lazy_host;
+    WasmSnapshotImportSource lazy_src;
+    int lazy_active;
 } worker;
 
 static WasmThread *thread_of(KernelTask *task) {
@@ -400,14 +415,32 @@ WASM_EXPORT("vmia_aot_op") uint64_t vmia_aot_op(uint32_t opcode, uint64_t a, uin
 // A write to memory that is not the process's own yet (copy on write) is made its own here, and the
 // access then goes on, without leaving the image's code.
 static WasmProcess *aot_running; // the process whose code runs now (aot_run)
+static void aot_cache_band(IrWasmContext *wasm, const WasmSpace *space, uint64_t address) {
+    uint64_t base = 0;
+    const uintptr_t *load = NULL, *store = NULL;
+    if (!wasm_space_find_high_band(space, address, &base, &load, &store)) return;
+    // Slot 1 holds stack/mmap near MM_ARENA_END (0x4fff...), slot 0 holds program/data.
+    unsigned slot = base >= UINT64_C(0x4f0000000000) ? 1 : 0;
+    wasm->bands[slot].base = base;
+    wasm->bands[slot].load = (uint32_t)(uintptr_t)load;
+    wasm->bands[slot].store = (uint32_t)(uintptr_t)store;
+}
+
 WASM_EXPORT("vmia_aot_access") uint32_t vmia_aot_access(uint32_t context, uint64_t address, uint32_t size) {
-    const IrWasmContext *wasm = (const IrWasmContext *)(uintptr_t)context;
-    uint32_t host = ir_wasm_access(wasm, address, size);
+    IrWasmContext *wasm = (IrWasmContext *)(uintptr_t)context;
     size_t bytes = size & ~(uint32_t)IR_WASM_ACCESS_STORE;
-    if (host || !(size & IR_WASM_ACCESS_STORE) || !aot_running) return host;
-    const GuestMemory *memory = &aot_running->space.memory;
-    if (guest_memory_prefix(memory, (GuestAddress){address}, bytes, GUEST_READ | GUEST_WRITE) != bytes) return 0;
-    return ir_wasm_access(wasm, address, size);
+    if (aot_running && snapshot_lazy_active(aot_running->space.memory.lazy)) {
+        if (guest_memory_ready(&aot_running->space.memory, address, bytes) < 0) return 0;
+    }
+    uint32_t host = ir_wasm_access(wasm, address, size);
+    if (!host && (size & IR_WASM_ACCESS_STORE) && aot_running) {
+        const GuestMemory *memory = &aot_running->space.memory;
+        if (guest_memory_prefix(memory, (GuestAddress){address}, bytes, GUEST_READ | GUEST_WRITE) == bytes)
+            host = ir_wasm_access(wasm, address, size);
+    }
+    if (host && aot_running && address >= WASM_SPACE_BYTES)
+        aot_cache_band(wasm, &aot_running->space, address);
+    return host;
 }
 
 // The translator's digest (engine/aot/ir_wasm.h) into `out` (32 bytes): what an image this module
@@ -815,6 +848,19 @@ static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
         .store = (uint32_t)(uintptr_t)window->store, .window = (uint32_t)(uintptr_t)window,
         .jumps = (uint32_t)(uintptr_t)self->jumps, .jump_mask = JUMP_SLOTS - 1,
     };
+    if (self->space.full_64bit) {
+        for (size_t i = 0; i < 4; ++i) {
+            uint64_t b = 0;
+            const uintptr_t *ld = NULL, *st = NULL;
+            if (!wasm_space_high_band_at(&self->space, i, &b, &ld, &st)) break;
+            unsigned slot = b >= UINT64_C(0x4f0000000000) ? 1 : 0;
+            if (!context.bands[slot].base) {
+                context.bands[slot].base = b;
+                context.bands[slot].load = (uint32_t)(uintptr_t)ld;
+                context.bands[slot].store = (uint32_t)(uintptr_t)st;
+            }
+        }
+    }
     aot_running = self;
     aot_call_import(function, &context, fuel);
     aot_running = NULL;
@@ -1069,9 +1115,11 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
     int end = -1;
     if (t->parked) end = system_call(t);
     else if (t->held || wasm_host_kicked(&t->host) || t->task.exiting) end = safe_point(t, NULL, 0);
+    // GuestPaged marks unmaterialized lazy chunks with GUEST_WINDOW_PAGE_LAZY (load[c]=store[c]=0),
+    // so hot/filled chunks stay on the direct-table & AOT fast path even while cold chunks remain on COS.
     const IrMemory memory = {self, 0, 0, memory_read, memory_write, &self->space.paged.view};
     for (int blocks = 0; end < 0 && blocks < SLICE_BLOCKS && !worker.finished; ++blocks) {
-        uint32_t function = aot.image_count && !aot.off ? aot_function(self, t->s.rip) : 0;
+        uint32_t function = (aot.image_count && !aot.off) ? aot_function(self, t->s.rip) : 0;
         int kind = AOT_INTERPRET;
         if (function) {
             int ran = 1;
@@ -1322,6 +1370,11 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
     WasmThread *t = thread_of(task);
     WasmProcess *self = t->process;
     wasm_space_reset(&self->space);
+    if (self->fork_lazy) {
+        snapshot_lazy_destroy(self->fork_lazy);
+        free(self->fork_lazy);
+        self->fork_lazy = NULL;
+    }
     t->clear_child_tid = 0;
     kernel_program_release(&self->program);
     self->program = *program;
@@ -1377,6 +1430,12 @@ static WasmProcess *make_process(void) {
 }
 
 static void free_process(WasmProcess *self) {
+    if (self->fork_lazy) {
+        self->space.memory.lazy = NULL;
+        snapshot_lazy_destroy(self->fork_lazy);
+        free(self->fork_lazy);
+        self->fork_lazy = NULL;
+    }
     aot_process_destroy(self);
     wasm_space_destroy(&self->space);
     kernel_program_release(&self->program);
@@ -1384,9 +1443,11 @@ static void free_process(WasmProcess *self) {
 }
 
 static int process_new(void *context, KernelTask *creator, KernelInprocessChild *out) {
-    (void)context, (void)creator;
+    (void)context;
     WasmProcess *child = make_process();
     if (!child) return -LINUX_ENOMEM;
+    if (creator && thread_of(creator)->process->space.full_64bit)
+        wasm_space_enable_64bit(&child->space);
     *out = child_of(child);
     return 0;
 }
@@ -1401,6 +1462,21 @@ static void space_forked(void *context, KernelInprocessChild *child, KernelProce
     WasmProcess *self = child->host, *from = process_of(parent);
     self->space.brk_start = from->space.brk_start;
     self->space.brk = from->space.brk;
+    // Zero-pull fork: inherit only the remaining MISSING chunk descriptors (0 bytes fetched).
+    if (snapshot_lazy_active(from->space.memory.lazy)) {
+        SnapshotLazy *fl = calloc(1, sizeof(*fl));
+        if (fl) {
+            wasm_snapshot_lazy_host_init(&self->fork_lazy_host, &self->space.memory, &self->fork_lazy_ops);
+            if (snapshot_lazy_fork(fl, from->space.memory.lazy, &self->space.memory,
+                                   &self->fork_lazy_ops, &self->fork_lazy_host) == 1) {
+                self->fork_lazy = fl;
+                self->space.memory.lazy = fl;
+                (void)snapshot_lazy_arm_all(fl);
+            } else {
+                free(fl);
+            }
+        }
+    }
     aot_process_forked(self, from); // without memory: the child interprets
 }
 
@@ -1570,7 +1646,8 @@ static WasmImage *images;
 static int in_image(const void *contents, uint64_t length) {
     const unsigned char *at = contents;
     for (const WasmImage *image = images; image; image = image->next)
-        if (at >= image->bytes && at <= image->bytes + image->size && length <= (uint64_t)(image->bytes + image->size - at))
+        if (image->bytes && at >= image->bytes && at <= image->bytes + image->size &&
+            length <= (uint64_t)(image->bytes + image->size - at))
             return 1;
     return 0;
 }
@@ -1578,6 +1655,27 @@ static int in_image(const void *contents, uint64_t length) {
 // The embedder's memory for what it hands over (an image, standard input): `size` bytes, or 0.
 WASM_EXPORT("vmia_alloc") void *vmia_alloc(size_t size) { return malloc(size ? size : 1); }
 WASM_EXPORT("vmia_free") void vmia_free(void *pointer) { free(pointer); }
+
+WASM_IMPORT("image_read") int32_t wasm_image_read_import(uint64_t offset, uint32_t length, void *dst);
+
+static int wasm_image_range_read_cb(void *ctx, uint64_t offset, size_t length, void *out) {
+    (void)ctx;
+    return wasm_image_read_import(offset, (uint32_t)length, out);
+}
+
+// Registers a lazy random-access rootfs image (bytes == NULL; fetched on demand via image_read).
+WASM_EXPORT("vmia_image_source") int vmia_image_source(const char *name, uint64_t size) {
+    WasmImage *image = calloc(1, sizeof(*image));
+    if (!image || !(image->name = strdup(name))) {
+        free(image);
+        return -1;
+    }
+    image->bytes = NULL;
+    image->size = (size_t)size;
+    image->next = images;
+    images = image;
+    return 0;
+}
 
 // The embedder registers the root file system image `name` (NUL-terminated), an ELFROOT pack
 // (runtime/tools/pack_rootfs.py) of `size` bytes at `bytes` (vmia_alloc's), which the module keeps.
@@ -1626,9 +1724,18 @@ static int fail(const char *message) {
 // The root: the image, under a tmpfs that takes what the guest changes; around it, core's
 // (core/fs/mount_plan.h).
 static const char *mount_file_systems(WasmProcess *self) {
-    const WasmImage *image = worker.spec->image ? find_image(worker.spec->image) : NULL;
+    const char *img_name = worker.spec->image ? worker.spec->image : worker.spec->root.host;
+    const WasmImage *image = img_name ? find_image(img_name) : NULL;
     if (!image) return "no such image: the embedder registers it first (vmia_image)";
-    if (kernel_imagefs_init(&worker.image, image->bytes, image->size)) return "the image is not an ELFROOT pack";
+    if (image->bytes) {
+        if (kernel_imagefs_init(&worker.image, image->bytes, image->size)) return "the image is not an ELFROOT pack";
+    } else {
+        KernelImageSource src;
+        kernel_image_block_cache_init(&worker.image_cache, (uint64_t)image->size, 1024u * 1024u,
+                                      wasm_image_range_read_cb, NULL, &src);
+        worker.image_lazy = 1;
+        if (kernel_imagefs_open(&worker.image, &src)) return "the lazy image is not an ELFROOT pack";
+    }
     if (kernel_files_init(&self->kernel_files, &self->files, GUEST_X86_64, NULL)) return "no memory for the files";
     const KernelMountPlan plan = {
         .root = {kernel_indexfs_ops_of(&worker.image.index), &worker.image.index, kernel_imagefs_root(&worker.image)},
@@ -1715,6 +1822,245 @@ static const char *start_gpu(void) {
     return NULL;
 }
 
+// ---- Snapshots and lazy restore in vmia.wasm ------------------------------------------------------
+
+WASM_IMPORT("snapshot_size") uint64_t wasm_snapshot_size_import(void);
+WASM_IMPORT("snapshot_read") int32_t wasm_snapshot_read_import(uint64_t offset, uint32_t length, void *dst);
+
+static int wasm_snapshot_import_read_cb(void *ctx, uint64_t offset, size_t length, void *out) {
+    (void)ctx;
+    return wasm_snapshot_read_import(offset, (uint32_t)length, out);
+}
+
+static int wasm_stdio_snapshot_restore_cb(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in,
+                                          GuestFdResource *out) {
+    (void)restore;
+    KernelSnapshotHostStream stream;
+    int err = kernel_snapshot_get_host_stream(in, version, &stream);
+    if (err) return err;
+    return wasm_stdio_restore_stream(&worker.stdio, stream.stream, stream.flags, out);
+}
+
+WASM_EXPORT("vmia_snapshot_take") void *vmia_snapshot_take(uint32_t *out_size) {
+    if (out_size) *out_size = 0;
+    if (!worker.started || worker.finished || !worker.first) return NULL;
+    WasmProcess *self = worker.first;
+    if (snapshot_lazy_active(self->space.memory.lazy)) {
+        if (snapshot_lazy_drain(self->space.memory.lazy) < 0) return NULL;
+    }
+    size_t count = 0;
+    for (KernelTask *tk = self->process.tasks; tk; tk = tk->next_task) ++count;
+    if (!count) return NULL;
+    KernelSnapshotThread *threads = calloc(count, sizeof(*threads));
+    if (!threads) return NULL;
+    size_t idx = 0;
+    for (KernelTask *tk = self->process.tasks; tk; tk = tk->next_task) {
+        WasmThread *t = thread_of(tk);
+        save_regs(t);
+        if (t->parked) kernel_snapshot_prepare_parked(tk, self->process.abi, &t->regs, t->call.number);
+        threads[idx++] = (KernelSnapshotThread){
+            .task = tk,
+            .regs = &t->regs,
+            .tls = t->s.fs_base,
+            .gs_base = t->s.gs_base,
+            .clear_child_tid = t->clear_child_tid,
+        };
+    }
+    SnapshotStaticHeat static_heat;
+    SnapshotHeatPolicy heat_policy;
+    MmSpace mm = wasm_space_view(&self->space);
+    KernelSnapshotSave save = {
+        .process = &self->process,
+        .memory = &mm,
+        .files = &self->kernel_files,
+        .proc = &worker.mounts.vfs.proc,
+        .cpu = &worker.cpu,
+        .isa = &worker.isa,
+        .brk_start = self->space.brk_start,
+        .brk = self->space.brk,
+        .threads = threads,
+        .thread_count = count,
+        .host = self,
+    };
+    snapshot_heat_static_init(&static_heat, &save, &heat_policy);
+    for (KernelTask *tk = self->process.tasks; tk; tk = tk->next_task) {
+        WasmThread *t = thread_of(tk);
+        snapshot_heat_static_add(&static_heat, t->s.gpr[X86_RSP], UINT64_C(64) << 10);
+        snapshot_heat_static_add(&static_heat, t->s.rip, UINT64_C(64) << 10);
+    }
+    save.heat = &heat_policy;
+    SnapshotBuffer buf = {0};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, snapshot_collect, &buf);
+    int err = kernel_snapshot_save(&save, &writer);
+    if (!err) err = snapshot_writer_finish(&writer);
+    snapshot_writer_release(&writer);
+    free(threads);
+    if (err || !buf.data) {
+        fprintf(stderr, "vmia: snapshot failed (%d): %s\n", err, save.message);
+        free(buf.data);
+        return NULL;
+    }
+    if (out_size) *out_size = (uint32_t)buf.size;
+    return buf.data;
+}
+
+typedef struct {
+    WasmProcess *process;
+    KernelSnapshotRestoredThreads threads;
+} WasmRestoreCtx;
+
+static int wasm_restore_thread_cb(KernelSnapshotRestore *restore, const KernelSnapshotThreadRecord *record,
+                                  KernelTask **task_out) {
+    WasmRestoreCtx *ctx = restore->host;
+    WasmProcess *self = ctx->process;
+    WasmThread *t = NULL;
+    if (ctx->threads.count == 0) {
+        t = &self->main_thread;
+    } else {
+        t = calloc(1, sizeof(*t));
+        if (!t) return -LINUX_ENOMEM;
+        t->process = self;
+        t->task = (KernelTask){.process = &self->process};
+        ir_interp_init(&t->interp);
+    }
+    t->task.tid = (int32_t)record->tid;
+    t->s.fs_base = record->tls;
+    t->s.gs_base = record->gs_base;
+    t->clear_child_tid = record->clear_child_tid;
+    int err = kernel_snapshot_threads_add(&ctx->threads, t, record);
+    if (err) {
+        if (t != &self->main_thread) free(t);
+        return err;
+    }
+    *task_out = &t->task;
+    return 0;
+}
+
+static void aot_attach_restored(WasmProcess *self) {
+    if (aot.off || !aot.image_count) return;
+    const GuestMemory *mem = &self->space.memory;
+    for (size_t r = 0; r < mem->region_count; ++r) {
+        GuestRegion reg = mem->regions[r];
+        if (!(reg.permissions & GUEST_EXEC) || (reg.permissions & GUEST_WRITE)) continue;
+        uint64_t start = reg.start.value, end = start + reg.size;
+        for (size_t i = 0; i < aot.image_count; ++i) {
+            AotImage *im = &aot.images[i];
+            if (im->retired || !im->fingerprint) continue;
+            for (uint32_t j = 0; j < im->image.header->region_count; ++j) {
+                const ShadowShareRegionKey *k = &im->image.regions[j];
+                if (k->start != start || k->end != end) continue;
+                int dup = 0;
+                for (size_t m = 0; m < self->aot_map_count; ++m)
+                    if (self->aot_maps[m].key.start == start && self->aot_maps[m].key.end == end) dup = 1;
+                if (dup) break;
+                if (self->aot_map_count == self->aot_map_capacity) {
+                    size_t cap = self->aot_map_capacity ? self->aot_map_capacity * 2 : 8;
+                    AotMapping *grown = realloc(self->aot_maps, cap * sizeof(*grown));
+                    if (!grown) return;
+                    self->aot_maps = grown;
+                    self->aot_map_capacity = cap;
+                }
+                self->aot_maps[self->aot_map_count++] = (AotMapping){
+                    .key = *k,
+                    .generation = aot.generation - 1,
+                };
+                break;
+            }
+        }
+    }
+}
+
+static int restore_wasm_snapshot(WasmProcess *self, const RunSpec *spec) {
+    uint64_t snap_size = wasm_snapshot_size_import();
+    if (!snap_size) return fail("restore requires vmia.snapshotSource(size, readRange)");
+    // Enable 47-bit core address layout so 64-bit snapshots (Rosetta, Linux, Windows) restore natively.
+    wasm_space_enable_64bit(&self->space);
+    wasm_snapshot_source_import_init(&worker.lazy_source, &worker.lazy_src, snap_size, wasm_snapshot_import_read_cb, NULL);
+    const SnapshotSource *snap_source = &worker.lazy_source;
+    if (snapshot_block_cache_init(&worker.lazy_cache, &worker.lazy_source, 0, 0) == 0) {
+        worker.lazy_cache_ready = 1;
+        snap_source = &worker.lazy_cache.source;
+    }
+
+    SnapshotLazy *lazy = NULL;
+    if (spec->restore_lazy) {
+        wasm_snapshot_lazy_host_init(&worker.lazy_host, &self->space.memory, &worker.lazy_ops);
+        snapshot_lazy_init(&worker.lazy, &self->space.memory, snap_source, &worker.lazy_ops, &worker.lazy_host, 0);
+        worker.lazy_active = 1;
+        lazy = &worker.lazy;
+    }
+
+    WasmRestoreCtx ctx = {.process = self};
+    KernelSnapshotFileKind host_kinds[] = {
+        {KERNEL_SNAPSHOT_FILE_HOST_STREAM, KERNEL_SNAPSHOT_HOST_STREAM_VERSION,
+         wasm_stdio_snapshot_restore_cb, NULL},
+    };
+    char *remap = NULL;
+    if (run_spec_remap(spec, &remap)) return fail("no memory for --remap");
+    MmSpace mm = wasm_space_view(&self->space);
+    KernelSnapshotRestore restore = {
+        .process = &self->process,
+        .memory = &mm,
+        .files = &self->kernel_files,
+        .host_cpu = &worker.cpu,
+        .translator = &x86_isa_translator,
+        .host_kinds = host_kinds,
+        .host_kind_count = sizeof(host_kinds) / sizeof(host_kinds[0]),
+        .remap = remap,
+        .thread = wasm_restore_thread_cb,
+        .host = &ctx,
+        .lazy = lazy,
+        .source_base = 0,
+    };
+    int err = kernel_snapshot_restore_source(&restore, snap_source);
+    free(remap);
+    if (err || !ctx.threads.count) {
+        fprintf(stderr, "vmia: restore failed (%d): %s\n", err, restore.message);
+        kernel_snapshot_threads_release(&ctx.threads);
+        return INSTANCE_FAILED;
+    }
+    worker.cpu = restore.cpu;
+    guest_isa_policy_init(&worker.isa, &worker.cpu, &worker.cpu, &x86_isa_translator);
+    guest_cpu_auxv(&worker.cpu, &worker.cpu_aux);
+    guest_cpu_features_text(&worker.cpu, worker.cpu_features, sizeof(worker.cpu_features));
+    self->space.brk_start = restore.brk_start;
+    self->space.brk = restore.brk;
+    kernel_signal_set_cpu(&self->process, &worker.cpu);
+
+    for (size_t i = 0; i < ctx.threads.count; ++i) {
+        WasmThread *t = ctx.threads.threads[i].thread;
+        t->regs = (GuestContext){.xsave = t->xsave, .xsave_size = sizeof(t->xsave),
+                                 .xsave_features = XSAVE_X87_SSE, .cs = USER_CS, .ss = USER_SS};
+        int dec_err = guest_abi_x86_64.context_decode(&t->regs, ctx.threads.threads[i].regs,
+                                                      ctx.threads.threads[i].regs_size);
+        if (dec_err == -LINUX_ENOTSUP && ctx.threads.threads[i].regs_size >= 4 + 18 * 8 + 8 + 512) {
+            // Host-side AVX bits in XSTATE_BV on an x86-64-v2 guest snapshot: the guest CPU model
+            // was already verified <= x86-64-v2, so only the 512-byte legacy x87/SSE state applies.
+            unsigned char *trimmed = malloc(ctx.threads.threads[i].regs_size);
+            if (trimmed) {
+                memcpy(trimmed, ctx.threads.threads[i].regs, ctx.threads.threads[i].regs_size);
+                memset(trimmed + 4 + 18 * 8, 0, 8);
+                dec_err = guest_abi_x86_64.context_decode(&t->regs, trimmed, ctx.threads.threads[i].regs_size);
+                free(trimmed);
+            }
+        }
+        if (dec_err) {
+            kernel_snapshot_threads_release(&ctx.threads);
+            return fail("cannot decode snapshot thread registers");
+        }
+        load_regs(t);
+        t->s.gs_base = ctx.threads.threads[i].gs_base;
+        self->live_threads++;
+        kernel_task_link(&t->task);
+        kernel_sched_add(&worker.sched, &t->sched, &t->task);
+    }
+    kernel_snapshot_threads_release(&ctx.threads);
+    kernel_snapshot_restore_release(&restore);
+    aot_attach_restored(self);
+    return 0;
+}
+
 int instance_start(const RunSpec *spec) {
     if (worker.started) return fail("one instance per module");
     worker.started = 1;
@@ -1760,6 +2106,7 @@ int instance_start(const RunSpec *spec) {
 
     WasmProcess *self = make_process();
     if (!self) return fail("no memory for the first process");
+    if (debug_option("core-layout")) wasm_space_enable_64bit(&self->space);
     worker.first = self;
     if (kernel_signal_set_cpu(&self->process, &worker.cpu)) return fail("the guest's CPU has no signal frame layout");
     if (kernel_process_start(&self->main_thread.task, HOST_PROCESS, 1, NULL))
@@ -1774,6 +2121,8 @@ int instance_start(const RunSpec *spec) {
                                             spec->tty_rows)
                   : wasm_stdio_open(&worker.stdio, &self->files))
         return fail(spec->tty ? "cannot make the terminal" : "cannot make the standard streams");
+
+    if (spec->restore) return restore_wasm_snapshot(self, spec);
 
     RunStrings environment;
     char *no_environment[] = {NULL};
@@ -1834,19 +2183,29 @@ int64_t instance_step(int64_t budget_ns, int *status) {
             *status = worker.finished ? worker.status : 0;
             return INSTANCE_STEP_DONE;
         }
-        if (ran == 0 && !moved && !sockets_moved()) return deadline < 0 ? INSTANCE_STEP_WAIT : deadline;
+        if (ran == 0 && !moved && !sockets_moved()) {
+            if (deadline < 0) return INSTANCE_STEP_WAIT;
+            // Convert guest monotonic deadline (which carries restored SNAPSHOT_CLOCK offset) to
+            // the host's WASI monotonic clock so the JS embedder computes the right setTimeout.
+            int64_t wait_ns = deadline - kernel_clock_monotonic_ns();
+            if (wait_ns <= 0) return 0;
+            struct timespec host_now;
+            clock_gettime(CLOCK_MONOTONIC, &host_now);
+            return (int64_t)host_now.tv_sec * INT64_C(1000000000) + host_now.tv_nsec + wait_ns;
+        }
         if (kernel_clock_monotonic_ns() >= until) return 0;
     }
 }
 
 // What the WebAssembly host's instances can be started with.
 static const char *const sandboxes[] = {"none", NULL};
-const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .images = true, .gui = true, .gpu = true,
-                               .relay_egress = true};
+const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .images = true, .snapshot = true,
+                               .gui = true, .gpu = true, .relay_egress = true};
 
 static const DebugOptionInfo wasm_debug_options[] = {
     {"aot", "off|stats", "off: run every block in the interpreter, none of the code made ahead of time (vmia_aot_index); stats: say on stderr how many blocks ran in each"},
     {"aot-profile", NULL, "record which blocks of which files the interpreter ran that no image made ahead of time has, for vmia-aot-build (vmia_aot_profile)"},
+    {"core-layout", NULL, "use 47-bit core address layout (MM_ARENA..MM_ARENA_END) for 64-bit snapshot compatibility"},
     {"wayland", NULL, "with --gui: trace the display's Wayland requests on stderr"},
     {NULL, NULL, NULL},
 };

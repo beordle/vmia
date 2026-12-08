@@ -34,6 +34,26 @@ typedef struct {
 // Fetches `url` into `sink`. 0, or -1 with why in `message`.
 int fetch_url(const FetchSettings *settings, const char *url, const ByteSink *sink, char *message, size_t capacity);
 
+// Options and response metadata for HTTP/HTTPS Range requests (RFC 9110, section 14).
+typedef struct {
+    uint64_t offset;       // inclusive start byte offset
+    size_t length;         // exact number of bytes to read (> 0)
+    const char *if_match;  // optional ETag for conditional If-Match (fails on 412)
+    int allow_http;        // nonzero: allow plain http:// (e.g. local MinIO / loopback)
+} FetchRangeRequest;
+
+typedef struct {
+    uint64_t total_size;   // total object size parsed from Content-Range, or 0 if unknown
+    size_t bytes_read;     // bytes written into `out`
+    int status;            // HTTP status code (206 on success, 412 on ETag mismatch, etc.)
+    char etag[256];        // ETag header returned by server, or ""
+} FetchRangeResult;
+
+// Fetches exact byte range [req->offset, req->offset + req->length) from `url` into `out`.
+// Returns 0 on 206 Partial Content with exact length, or -1 with why in `message`.
+int fetch_range(const FetchSettings *settings, const char *url, const FetchRangeRequest *req,
+                void *out, FetchRangeResult *res, char *message, size_t capacity);
+
 // Whether NO_PROXY's `list` names `host` (a name in lower case, or an address): "*" names every
 // host; an entry names a host that is it or ends in "." and it (a leading "." or "*." of the
 // entry ignored); an address with a prefix length ("10.0.0.0/8", "fd00::/8") names the addresses

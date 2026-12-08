@@ -56,11 +56,20 @@
 #include <stdint.h>
 
 enum {
-    IR_WASM_ABI = 4,             // this contract's version: part of every fingerprint of the back end's code
+    IR_WASM_ABI = 5,             // this contract's version: part of every fingerprint of the back end's code
     IR_WASM_CHUNK_SHIFT = 16,    // the paged window's chunk (wasm.h, "Memory")
+    IR_WASM_BAND_SHIFT = 26,     // 64 MiB high-address band for 47-bit core layout
     IR_WASM_ACCESS_STORE = 1 << 30, // in the import "access"'s size: a write (or read-modify-write)
     IR_WASM_MODULE_BLOCKS = 2048, // the most blocks a module holds (refactor/39-aot.md, section 3)
 };
+
+// Cached 64 MiB high-address band for inline 47-bit paged lookup (base == 0: empty).
+typedef struct IrWasmBand {
+    uint64_t base;  // 64 MiB aligned guest base (>= 4 GiB), or 0 when empty
+    uint32_t load;  // band's GuestWindow.load (1024 entries)
+    uint32_t store; // band's GuestWindow.store (1024 entries)
+} IrWasmBand;
+_Static_assert(sizeof(IrWasmBand) == 16, "IrWasmBand layout is the blocks'");
 
 // What a block's context pointer points at, in the module's memory (the layout is wasm32's: an
 // address is 4 bytes). Written by who calls a block, but for `exit`, which the block writes as it
@@ -82,8 +91,9 @@ typedef struct IrWasmContext {
         uint32_t insn; // IrExit.insn, of the block that left
         uint64_t info; // IR_EXIT_TRAP: its info; IR_EXIT_FAULT: the address
     } exit;
+    IrWasmBand bands[2]; // inline 64 MiB high-address band caches (0: data/code, 1: stack/mmap)
 } IrWasmContext;
-_Static_assert(sizeof(IrWasmContext) == 48, "the context's layout is the blocks'");
+_Static_assert(sizeof(IrWasmContext) == 80, "the context's layout is the blocks'");
 
 enum { IR_WASM_EXIT_WRITE = 1, IR_WASM_EXIT_STACK = 2 };
 

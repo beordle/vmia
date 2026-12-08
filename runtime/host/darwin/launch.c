@@ -194,10 +194,14 @@ static int publish_snapshot(void *context) {
 // or ENOMEM.
 static int member_record(const RunSpec *spec, RunStrings argv, RunStrings env, const char *cwd, const char *user,
                          bool first, bool restore, bool ready, char **record, size_t *size) {
-    WorkerStart start = {.argv = argv, .env = env, .cwd = cwd, .user = user, .restore = restore, .ready = ready};
+    char *remap = NULL;
+    if (restore && run_spec_remap(spec, &remap)) return ENOMEM;
+    WorkerStart start = {.argv = argv, .env = env, .cwd = cwd, .user = user, .restore = restore,
+                         .restore_lazy = restore && spec->restore_lazy, .remap = remap, .ready = ready};
     worker_start_of_instance(spec, &start);
     if (first) start.publish = spec->publish;
     int error = worker_start_encode(&start, record, size);
+    free(remap);
     return !error ? 0 : error == -LINUX_E2BIG ? E2BIG : ENOMEM;
 }
 
