@@ -346,26 +346,12 @@ static int guard_hold(InstanceJobs *jobs, int64_t id, int64_t *lifetime) {
     return 0;
 }
 
-static int replace_guarded_hold(InstanceJobs *jobs, const KernelBrokerRequest *request, pid_t sender, int argument) {
-    if (request->version != KERNEL_BROKER_VERSION || request->reserved) return -LINUX_EINVAL;
-    if (request->process != sender || broker_member(jobs, sender)) return -LINUX_EPERM;
-    if (!*guarded_hold(jobs, request->handle)) return -LINUX_EBADF;
-    int64_t replacement;
-    int error = broker_take(jobs, sender, -1, argument, &replacement);
-    if (error) return error;
-    error = kernel_broker_hold_replace(jobs->holds, &broker_host, jobs, request->handle, replacement);
-    if (error) broker_drop(jobs, replacement);
-    return error;
-}
-
 void instance_jobs_broker(InstanceJobs *jobs, const KernelBrokerRequest *request, int reply, int argument) {
     KernelBrokerReply response = {.error = -LINUX_ENOSYS, .handle = -1};
     int64_t handle = -1;
     pid_t sender;
     socklen_t size = sizeof(sender);
     if (getsockopt(reply, SOL_LOCAL, LOCAL_PEERPID, &sender, &size)) response.error = -LINUX_EPERM;
-    else if (request->operation == KERNEL_BROKER_REPLACE_GUARDED)
-        response.error = replace_guarded_hold(jobs, request, sender, argument);
     else if (request->operation != KERNEL_BROKER_IMPORT) {
         KernelBrokerRequest shared = *request;
         if (shared.operation == KERNEL_BROKER_HOLD_GUARDED) shared.operation = KERNEL_BROKER_HOLD;

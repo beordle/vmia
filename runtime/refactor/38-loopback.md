@@ -113,7 +113,7 @@
 
 ## 5. UDP
 
-- 有名字（绑定或自动绑定）的 UDP 描述有一个 DGRAM 端点（`core/net/inet_local_udp.c`），由描述持有（`kernel_transport_own`），最后一次关闭时放掉；断开、重新绑定都不换端点。发到实例里的数据报进目的端点的接收队列，一个数据报一条消息，带来源名和到达时间（发送端绑通配时是按目的地选的回环地址或 `10.0.2.15`）。名字、已连接时只收对端的过滤、`native_local` 仍是 `KernelSharedSockets.ingress` 的；送达在它的锁（`udp_lock`）里，再进传输的锁，就绪的发布（`kernel_host_ready_input`）和 `changed` 唤醒照旧。
+- 有名字（绑定或自动绑定）的 UDP 描述有一个 DGRAM 端点（`core/net/inet_local_udp.c`），由描述持有（`kernel_transport_own`），最后一次关闭时放掉；断开、重新绑定都不换端点。发到实例里的数据报进目的端点的接收队列，一个数据报一条消息，带来源名和到达时间（发送端绑通配时是按目的地选的回环地址或 `10.0.2.15`）。名字、已连接时只收对端的过滤仍是 `KernelSharedSockets.ingress` 的；送达在它的锁（`udp_lock`）里，再进传输的锁，就绪的发布（`kernel_host_ready_input`）和 `changed` 唤醒照旧。
 - 记账按 Linux：消息记在接收端点自己身上（它的 `sent` 就是 `sk_rmem_alloc`），每个数据报记它在 Linux 回环上的 truesize（`kernel_inet_udp_truesize`：数据加 384 字节头部按 512、1 Ki、2 Ki、4 Ki、8 Ki、16 Ki 分档，各档 840、1290、2360、4400、9000、20000；再大是数据加约 6000）。来的时候已记的超过 `SO_RCVBUF` 读回的值就丢（`__udp_enqueue_schedule_skb`：可以超一个），传输的块或消息用完也丢；发送都算成功，从不等（回环上 `skb_orphan` 之后不占发送方的缓冲），`SIOCOUTQ` 是 0。`SO_RCVBUF` 默认 212992。在本机 Linux 上按 `SO_RCVBUF` 64 KiB 收下的个数量过，各档和 Linux 一样；很小的缓冲（读回 8192）Linux 还按页预分配，能比这里少收一个。
 - 已连接的 UDP 发往没有人绑的端口：这次发送成功，之后的一次发送或接收报 `ECONNREFUSED`（Linux 回环上的 ICMP 端口不可达在 `send` 返回之前就处理了）。没连接的什么也不报。
 - 断开（`connect` 到 `AF_UNSPEC`，`udp_disconnect`）：`bind` 没指定端口的，端口还回去（名字表里的名字删掉，`getsockname` 是保留的地址加端口 0），下一次发送先自动绑一个新端口，哪怕这次发送因为没有地址失败（`EDESTADDRREQ`）；`bind` 没指定地址的，地址回到通配。记在 `KernelInetNames.bind_locks`（Linux 的 `SOCK_BINDADDR_LOCK`、`SOCK_BINDPORT_LOCK`）和 `unhashed`。
@@ -142,7 +142,7 @@
 - `loopback_leave` 的换 socket 只剩绑了发布名字的 TCP socket 往外连时用：私有绑定从不碰宿主 socket。
 - 实例内 UDP 的槽队列（第 5 节，步骤 d）。
 
-留着的：macOS 的"宿主原生地址"特例（`native_loopback_instance`、`kernel_udp_native_*`、`kernel_tcp_reservation_*`、`native_tcp_*`）和它用的拒绝状态机（`tcp_refuse_connect`、`tcp_release_refused_binding`、`tcp_replace_dormant_transport`、`KernelSocketState.tcp_refusal`）：macOS 有实例的回环之后同样走本地传输；在那之前 macOS 照旧用宿主回环（10-network.md 的"Limits"）。
+macOS 的"宿主原生地址"特例（`native_loopback_instance`、`kernel_udp_native_*`、`kernel_tcp_reservation_*`、`native_tcp_*`）和只有它会触发的拒绝状态机（`tcp_refuse_connect`、`tcp_release_refused_binding`、`tcp_replace_dormant_transport`、`KernelSocketState.tcp_refusal`）连同 broker 的 `REPLACE_GUARDED` 都删了：macOS 有实例的回环之后同样走本地传输，这条路不再有宿主走到。把还没有监听或连接的 TCP 传输停在 broker 上（`tcp_park_transport`，只有 macOS）还在，原来的理由之一（拒绝后不让一个进程独占端口）随拒绝状态机没了，是否整个删掉要在 Mac 上看 fork 后的行为再定。
 
 ## 9. 步骤
 
@@ -216,7 +216,7 @@
     来回，原生、改前、本步交替各 5 次，取中位数）：原生 3.6 µs 一个来回；改前 22.4 µs，本步 22.7 µs，
     都是原生的约 6 倍（时间在唤醒上，队列换了不变）。
   - 没做的：组播（第 5 节）；IPv6 这台机器上没有，没有验证；宿主 socket 仍是每个 UDP 描述一个
-    （步骤 e）。macOS 的 `kernel_udp_native_enqueue` 也进端点，只编译过。
+    （步骤 e）。
 - 步骤 e 完成：发布端口的监听者有两个来源（第 6 节），第 8 节的宿主回环代码删了；实例内的 TCP 和 UDP
   不再用宿主 socket。guest 测试：`tests/linux/loopback.c` 的 `serve-both`（检查 L 的
   `net-published-both`：同一个发布端口的监听者先后接受宿主客户端，对端 `10.0.2.2`，和实例里子进程的
