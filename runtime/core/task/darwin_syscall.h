@@ -213,6 +213,12 @@ typedef struct {
     DarwinMutexQueue mutexes[64];
     DarwinCondQueue conds[64];
     struct {
+        int kq;
+        int16_t filter;
+        uint16_t active;
+        uint64_t ident, udata;
+    } kevents[64];
+    struct {
         uint64_t host_base, guest_base, size;
     } host_remaps[128];
     uint32_t host_remap_count;

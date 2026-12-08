@@ -475,6 +475,13 @@ static int prepare_darwin_upper(Rootfs *fs, int upper) {
     const char *sa_parents[] = {"private", "private/var", "private/var/db"};
     if (seed_opaque_if_inaccessible(lower_dir, upper, sa_parents, 3, "private/var/db/securityagent"))
         return -1;
+    // Isolate /private/var/db/mds/system so guest securityd creates its own clean MDS lock/db
+    // instead of colliding with live host .fl* lockfiles on the lower layer.
+    if ((mkdirat(upper, "private/var/db/mds", 0755) && errno != EEXIST) ||
+        (mkdirat(upper, "private/var/db/mds/system", 0755) && errno != EEXIST))
+        return -1;
+    int mds_opq = openat(upper, "private/var/db/mds/system/.wh..wh..opq", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (mds_opq < 0 || close(mds_opq)) return -1;
     return 0;
 }
 
