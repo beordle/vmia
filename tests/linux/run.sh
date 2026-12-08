@@ -276,6 +276,10 @@ for program in smoke smoke_pie smoke_dynamic; do
     # A fault with no guest handler ends the process with SIGSEGV, as on Linux.
     expect "$test_name-fault" 139 sh -c '"$@"; exit $?' sh $run --root / "$out/$program" fault
 done
+# The IR's interpreter as the engine (--debug interp, runtime/refactor/37-ir.md): the same program,
+# threads, fork, exec, signals and faults included, with no translator.
+expect shadow-interp-smoke 0 timeout 120 $run --debug interp --cpu x86-64-v2 -e SMOKE_ENV=yes --root / "$out/smoke"
+expect_line shadow-interp-smoke stdout PASSED
 expect "shadow-spawn" 0 $run --root / "$out/spawn"
 expect_line "shadow-spawn" stdout PASSED
 
@@ -1088,6 +1092,10 @@ if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
     expect "shadow-rootfs-sh" 0 rootfs /bin/sh -c 'cd /etc/../.. && pwd && echo $((6 * 7))'
     expect_line "shadow-rootfs-sh" stdout /
     expect_line "shadow-rootfs-sh" stdout 42
+    # A pipeline of busybox under the interpreter engine counts what the host's ls counts.
+    expect "shadow-interp-rootfs-ls" 0 timeout 120 $run --debug interp --cpu x86-64-v2 --root $VMIA_TEST_ROOTFS \
+        /bin/busybox sh -c 'ls / | wc -l'
+    expect_line "shadow-interp-rootfs-ls" stdout "$(ls "$VMIA_TEST_ROOTFS" | wc -l)"
     # An interactive busybox sh with job control, on the terminal the worker runs on and on a
     # pseudo-terminal the guest makes (tty.c, from an overlay over the rootfs): ^C ends its
     # foreground "sleep 100", and the shell prompts again and runs the next command; ^Z stops it.
