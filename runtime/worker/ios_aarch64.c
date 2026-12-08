@@ -64,7 +64,6 @@ struct VmiaIosInstance {
     DarwinGuestSpace space;
     DarwinGuestThread main_thread;
     KernelInprocess inprocess;
-    pthread_mutex_t process_lock;
     int diagnostic_fd;
     // The shell's side of the guest's streams: the terminal's master, which is all three, or the
     // pipes' ends: standard input's writer, standard output's and error's readers (-1: none).
@@ -245,12 +244,6 @@ static void instance_ended(void *context, int status) {
 
 static const char *start_root(VmiaIosInstance *self, GuestAddress *sp, GuestAddress *entry) {
     const RunSpec *spec = self->spec;
-    pthread_mutexattr_t attributes;
-    if (pthread_mutexattr_init(&attributes)) return "cannot initialize guest process lock attributes";
-    int error = pthread_mutexattr_setpolicy_np(&attributes, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP);
-    if (!error) error = pthread_mutex_init(&self->process_lock, &attributes);
-    pthread_mutexattr_destroy(&attributes);
-    if (error) return "cannot initialize fair guest process lock";
     size_t page = guest_abi_aarch64.page_size;
     const char *page_error = guest_abi_check_host_page(&guest_abi_aarch64, (size_t)getpagesize());
     if (page_error) return page_error;
@@ -264,14 +257,10 @@ static const char *start_root(VmiaIosInstance *self, GuestAddress *sp, GuestAddr
     self->main_thread = (DarwinGuestThread){.task = {.process = darwin_guest_process()}, .tid = (int32_t)getpid()};
     darwin_guest_thread_attach(&self->main_thread, pthread_self());
     darwin_guest_thread_enter(&self->main_thread);
-    pthread_mutex_lock(&self->process_lock);
     aarch64_guest_set_diagnostics(self->diagnostic_fd, 0);
     darwin_guest_set_settings(&self->settings);
-    if (darwin_guest_init(&self->space.memory, &self->space, self->service.broker[1], &aarch64_guest_engine,
-                          &self->process_lock, 0)) {
-        pthread_mutex_unlock(&self->process_lock);
+    if (darwin_guest_init(&self->space.memory, &self->space, self->service.broker[1], &aarch64_guest_engine, 0))
         return "cannot initialize guest descriptors";
-    }
     // Every fork and execve of the instance stays in this host process: there is no other way here.
     aarch64_guest_start_inprocess(&self->inprocess);
     // The guest's environment: its own PATH, HOME and LANG, TERM with a terminal, and what -e sets.
@@ -287,7 +276,6 @@ static const char *start_root(VmiaIosInstance *self, GuestAddress *sp, GuestAddr
                                              environment.count, (char *const *)environment.items, sp, entry,
                                              self->message, self->capacity);
     free((void *)environment.items);
-    pthread_mutex_unlock(&self->process_lock);
     return result;
 }
 
@@ -304,7 +292,7 @@ static void *run_root(void *argument) {
     // Returns only when the engine cannot start (on a host without code generation, until the
     // engine has its threaded tier: refactor/32-no-jit.md); the reason is on the guest's standard
     // error.
-    int status = fixed_native_run(&self->space, sp, entry, &self->process_lock, self->diagnostic_fd, 0, 0);
+    int status = fixed_native_run(&self->space, sp, entry, self->diagnostic_fd, 0, 0);
     darwin_host_end(status);
 }
 

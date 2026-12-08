@@ -18,11 +18,11 @@
 // signal on macOS, SuspendThread on Windows): where its host pc is the start of a guest
 // instruction's translation (aarch64_shadow_guest_pc_exact), it points the thread at
 // aarch64_shadow_async_signal_trampoline with the guest pc in FN_TRAP_ARG, which saves the guest's
-// registers and calls the worker's aarch64_shadow_handle_async_signal; anywhere else it tries
-// again (the thread soon reaches a block entry or the worker itself). There the worker calls
-// aarch64_shadow_safe_point: the thread's signals are delivered and it parks while its process is
-// frozen (kernel_signal_park), the one place both aarch64 workers stop a thread outside a system
-// call.
+// registers and calls aarch64_shadow_handle_async_signal; anywhere else it tries again (the thread
+// soon reaches a block entry or the worker itself). There the engine lets go of the host's lock and
+// calls aarch64_shadow_safe_point under the kernel's (aarch64_shadow_kernel_lock): the thread's
+// signals are delivered and it parks while its process is frozen (kernel_signal_park), the one
+// place both aarch64 workers stop a thread outside a system call.
 
 #include "../../abi/aarch64/context.h"
 #include "../../abi/guest_abi.h"
@@ -89,13 +89,16 @@ typedef struct {
     // mapping. (Windows does not provide it yet; runtime/refactor/19-layout.md 2.1.)
     void (*protect_shared)(uint64_t guest_address, size_t size, int writable);
     // The host's lock, around the entries of translated code; trylock takes it only when it is
-    // free (nonzero: taken). The host's lock keeps guest memory as it is (the hosts' process lock,
-    // KERNEL_LOCKS_HOST): it is the `mm` lock and the engine's lock in one.
+    // free (nonzero: taken). The host's lock keeps guest memory as it is and the engine's state
+    // its own: the process lock of a host in KERNEL_LOCKS_HOST (Windows ARM64), or the read side of
+    // `mm` (unless the thread holds the address space already, KERNEL_HELD_MEMORY) and then the
+    // engine's own mutex in KERNEL_LOCKS_FINE (macOS). The engine takes no kernel lock while it
+    // holds it, and lets go of it before it hands the thread to the kernel (a safe point).
     void (*lock)(void);
     void (*unlock)(void);
     int (*trylock)(void);
-    // Sleeps with the host's lock let go until `wake`, or spuriously, and returns with it held
-    // (a condition variable of the lock); wakes every thread that sleeps so. What a thread that
+    // Sleeps with the host's lock let go (all of it: the read side of `mm` too) until `wake`, or
+    // spuriously, and returns with it held; wakes every thread that sleeps so. What a thread that
     // waits for another's translation of the same code does (engine/shadow/translation.h).
     void (*wait)(void);
     void (*wake)(void);
@@ -116,7 +119,8 @@ typedef struct {
     // *fixed_bias other than 0 (the low window of fixed programs): the window holds them.
     const GuestWindow *window;
     // Optional: a fault a worker left for the thread's safe point (aarch64_shadow_defer_fault),
-    // with the host's lock held and the thread's registers in its state, at the guest's address
+    // with the thread's kernel locks held (aarch64_shadow_kernel_lock), not the host's, and the
+    // thread's registers in its state, at the guest's address
     // (aarch64_shadow_fault_address): the worker raises it in the guest. A worker that defers none
     // leaves it NULL.
     void (*fault)(AArch64ThreadState *state, int signal, int code, uint64_t guest_address);
@@ -129,7 +133,7 @@ typedef struct {
     const ShadowSharedBanks *shared;
     // Optional: the thread is to end (KernelTask.exiting: another thread's execve ends it, or its
     // process ends alone, refactor/22-single-process.md, section 15), found at its safe point with
-    // the host's lock held: the host ends it there, as a system call's GUEST_EXIT_THREAD would, and
+    // its kernel locks held (aarch64_shadow_kernel_lock), not the host's: the host ends it there, as a system call's GUEST_EXIT_THREAD would, and
     // does not return. NULL: the thread runs on until it next reaches the kernel.
     void (*ended)(AArch64ThreadState *state) __attribute__((noreturn));
 } AArch64ShadowHost;
@@ -380,36 +384,44 @@ static inline int aarch64_shadow_thread_restore(AArch64ThreadState *state, const
     return 0;
 }
 
+// The kernel's locks of a thread at a safe point (aarch64_shadow_handle_async_signal,
+// aarch64_shadow_handle_trap), taken once the engine let go of the host's lock: the SIGNAL class
+// (the memory map for a signal frame, the dispositions, the thread list), and in
+// KERNEL_LOCKS_HOST the host's own process lock first (kernel_lock_host). kernel_lock_release lets
+// go of them; a park for a frozen process lets go of them while it waits.
+static inline void aarch64_shadow_kernel_lock(KernelTask *task) {
+    kernel_lock_host(task);
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+}
+
 // The safe point of a thread interrupted in translated code at guest pc `pc` (the async signal
-// trampoline), with the worker's lock held: its signals are delivered as Linux delivers them
-// between two instructions (kernel_signal_deliver), and it stays here while the process is frozen
-// (kernel_signal_park). Returns the pc to go on at.
+// trampoline), with its kernel locks held (aarch64_shadow_kernel_lock) and not the host's: its
+// signals are delivered as Linux delivers them between two instructions (kernel_signal_deliver),
+// and it stays here while the process is frozen (kernel_signal_park). Returns the pc to go on at.
 // Mirror: worker/win32_x86_64.c:shadow_safe_point
 static inline uint64_t aarch64_shadow_safe_point(KernelTask *task, AArch64ThreadState *state, uint64_t pc) {
     GuestContext regs;
     aarch64_shadow_save_context(&regs, state, pc);
-    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
     task->regs = &regs;
     kernel_signal_deliver(task);
     kernel_signal_park(task, &regs);
     task->regs = NULL;
-    kernel_lock_release(task);
     return aarch64_shadow_load_context(state, &regs);
 }
 
 // A trap of translated code (aarch64_shadow_handle_trap) that raises a signal in the guest: the
 // instruction at `pc` is one the guest's CPU model lacks (FN_TRAP_ILLEGAL), so the thread takes
 // SIGILL with ILL_ILLOPN and si_addr at it, its handler entered with the registers as they were
-// before it, as Linux's force_sig_fault does for an undefined instruction. Called with the
-// worker's lock held. Returns 0 and the pc to go on at in *next_pc, or -1 when the trap is of
-// another kind or the worker delivers no signals: the guest cannot go on.
+// before it, as Linux's force_sig_fault does for an undefined instruction. Called with neither the
+// host's lock nor the kernel's held. Returns 0 and the pc to go on at in *next_pc, or -1 when the
+// trap is of another kind or the worker delivers no signals: the guest cannot go on.
 static inline int aarch64_shadow_trap_signal(KernelTask *task, AArch64ThreadState *state, uint64_t pc, uint64_t kind,
                                              uint64_t *next_pc) {
     enum { SIGILL_ = 4, ILL_ILLOPN_ = 2 };
     if (kind != FN_TRAP_ILLEGAL) return -1;
     GuestContext regs;
     aarch64_shadow_save_context(&regs, state, pc);
-    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    aarch64_shadow_kernel_lock(task);
     task->regs = &regs;
     kernel_signal_fault(task, SIGILL_, ILL_ILLOPN_, pc);
     int delivered = task->regs == NULL; // kernel_signal_fault takes the registers when it delivers

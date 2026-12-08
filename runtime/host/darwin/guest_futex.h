@@ -5,8 +5,10 @@
 #include "../../core/guest.h"
 #include "core/event/futex.h"
 
-// Called with the worker's process lock held. Sleep releases it.
-int64_t darwin_futex_tid(const GuestMemory *memory, pthread_mutex_t *lock, const uint64_t args[6], uint32_t tid);
+// futex(2) for the calling task's thread `tid`, with what its system call holds (futex's class
+// holds nothing: core takes the address space for reading where it reads the word); a sleep lets go
+// of what it holds through kernel_block_begin.
+int64_t darwin_futex_tid(const GuestMemory *memory, const uint64_t args[6], uint32_t tid);
 int darwin_futex_wake_word(const GuestMemory *memory, uint64_t address, int count);
 void darwin_futex_interrupt_all(void);
 void darwin_futex_interrupt_tid(uint32_t tid);

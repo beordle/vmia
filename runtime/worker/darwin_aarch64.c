@@ -34,7 +34,6 @@
 #include <unistd.h>
 
 static DarwinGuestThread main_thread;
-static pthread_mutex_t process_lock;
 
 static struct {
     DarwinGuestSpace space; // the first guest process's address space and its memory (window_memory.h)
@@ -98,12 +97,6 @@ static int inprocess_wanted(const DarwinGuestSpace *space, const WindowSetting *
 static void say_ready(const void *start) { worker_start_ready(start); }
 
 int darwin_worker_main(const WorkerStart *start) {
-    pthread_mutexattr_t lock_attributes;
-    if (pthread_mutexattr_init(&lock_attributes)) return report("cannot initialize guest process lock attributes");
-    int lock_error = pthread_mutexattr_setpolicy_np(&lock_attributes, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP);
-    if (!lock_error) lock_error = pthread_mutex_init(&process_lock, &lock_attributes);
-    pthread_mutexattr_destroy(&lock_attributes);
-    if (lock_error) return report("cannot initialize fair guest process lock");
     const char *page_error = guest_abi_check_host_page(&guest_abi_aarch64, (size_t)getpagesize());
     if (page_error) return report(page_error);
     // Every process is one of an instance (host/darwin/instance.c), whose supervisor started it.
@@ -149,30 +142,22 @@ int darwin_worker_main(const WorkerStart *start) {
     main_thread = (DarwinGuestThread){.task = {.process = darwin_guest_process()}, .tid = (int32_t)getpid()};
     darwin_guest_thread_attach(&main_thread, pthread_self());
     darwin_guest_thread_enter(&main_thread);
-    pthread_mutex_lock(&process_lock);
     aarch64_guest_set_diagnostics(execution.diagnostic_fd, execution.trace);
     if (darwin_guest_init(&execution.space.memory, &execution.space, execution.broker, &aarch64_guest_engine,
-                          &process_lock, restoring))
+                          restoring))
         return report("cannot initialize guest descriptors");
     if (!restoring && inprocess_wanted(&execution.space, &window))
         aarch64_guest_start_inprocess(&execution.inprocess);
-    if (restoring) {
-        pthread_mutex_unlock(&process_lock);
-        return fixed_native_restore(&execution.space, &process_lock, execution.diagnostic_fd, execution.trace,
-                                    WORKER_RESTORE_FD, snapshots, say_ready, start);
-    }
-    if (start->cwd && darwin_guest_chdir(start->cwd)) {
-        pthread_mutex_unlock(&process_lock);
-        return report("-w is not a directory of the guest");
-    }
+    if (restoring)
+        return fixed_native_restore(&execution.space, execution.diagnostic_fd, execution.trace, WORKER_RESTORE_FD,
+                                    snapshots, say_ready, start);
+    if (start->cwd && darwin_guest_chdir(start->cwd)) return report("-w is not a directory of the guest");
     GuestAddress sp, entry;
     char message[256];
     const char *error = aarch64_guest_first_program(&execution.space, start->argv.count, (char *const *)start->argv.items,
                                                     start->env.count, (char *const *)start->env.items, &sp, &entry,
                                                     message, sizeof(message));
-    pthread_mutex_unlock(&process_lock);
     if (error) return report(error);
     worker_start_ready(start);
-    return fixed_native_run(&execution.space, sp, entry, &process_lock, execution.diagnostic_fd, execution.trace,
-                            snapshots);
+    return fixed_native_run(&execution.space, sp, entry, execution.diagnostic_fd, execution.trace, snapshots);
 }

@@ -12,8 +12,9 @@
 
 extern GuestHost darwin_guest_host;
 // The process's children as the instance's table sees them (darwin_guest.c, "Host children"):
-// what the relay does at each service, with the process lock taken; and the table host's
-// collect, wait and receive (core/instance/process_table.h, KernelProcessTableHost), under it.
+// what the relay does at each service, which takes what it needs; and the table host's collect,
+// wait and receive (core/instance/process_table.h, KernelProcessTableHost), in a wait's call
+// (receive takes the process's SIGNAL locks, to the end of the call).
 void darwin_guest_service_children(void);
 void darwin_guest_collect_children(void);
 int darwin_guest_wait_children(KernelTask *waiter, _Atomic uint32_t *events, uint32_t seen);
@@ -43,7 +44,7 @@ typedef struct {
 
 // A guest thread of this process, which an engine embeds in its own thread object: signals sent
 // to the thread find it by its tid (tkill), and the worker wakes it for the signals it can take.
-// The process lock guards the list of them.
+// The list of them is under the SIGNAL class's locks and darwin_guest.c's threads_lock.
 typedef struct DarwinGuestThread {
     KernelTask task;
     int32_t tid;
@@ -84,12 +85,12 @@ const struct GuestSockets *darwin_guest_sockets_of(const KernelProcess *process)
 // (HostProc.end_alone). The worker's KernelInprocessOps make and let go of a process with these:
 // - darwin_guest_process_new: a process for `creator`'s fork or execve, with memory `memory` (in
 //   `space`, NULL when window_memory.h does not keep it): zeroed but for its KernelProcess's memory,
-//   locks (the host process's lock) and instance, and the creator's resource limits; its descriptor
+//   locks (core's, KERNEL_LOCKS_FINE) and instance, and the creator's resource limits; its descriptor
 //   table and file state for core to fill (*files, *kernel_files); its relay started. 0 or a
 //   negative Linux errno.
 // - darwin_guest_process_forked: what a fork child keeps of its parent beside its memory (the break).
 // - darwin_guest_process_free: the relay ends, and the process goes, but while a signalfd names it.
-// All with the process lock held.
+// Called as core's inprocess machinery calls the ops (core/task/inprocess.h), with what it holds.
 void darwin_guest_set_inprocess(KernelInprocess *inprocess);
 int darwin_guest_process_new(const KernelProcess *creator, GuestMemory *memory, DarwinGuestSpace *space,
                              KernelProcess **out, GuestFdTable **files, KernelFiles **kernel_files);
@@ -97,8 +98,12 @@ void darwin_guest_process_forked(KernelProcess *child, const KernelProcess *pare
 void darwin_guest_process_free(KernelProcess *process);
 // A new thread's tid in `task`'s process, from the instance's table, with the credentials of `task`.
 int32_t darwin_guest_thread_id(const KernelTask *task);
+// The root's locks are core's (KERNEL_LOCKS_FINE): the dispatcher takes what each system call needs,
+// and a sleep in the host lets go of it (kernel_block_begin). The engine's own lock is the engine's;
+// darwin_guest.c never takes it, and the engine takes it after any of core's (refactor/06-hosts.md,
+// "Darwin 的锁").
 int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, const DarwinGuestEngine *engine,
-                      pthread_mutex_t *process_lock, int restoring);
+                      int restoring);
 // What darwin_guest_init starts the guest with: its standard streams (host descriptors; -1:
 // closed), which without settings are the worker's own 0, 1 and 2; its egress setting and DNS rules
 // (core/net/egress.h; NULL: direct, and the setting's default); and the ports the instance
@@ -137,7 +142,8 @@ int darwin_guest_chdir(const char *path);
 void darwin_guest_set_signal_engine(const DarwinSignalEngine *engine);
 
 // `thread` (its task and tid set) is one of its process's, run by host thread `host`, from now
-// until it is detached. Both with the process lock held.
+// until it is detached. Attach with the creator's clone holding the process's ALL locks, detach with
+// the thread's SIGNAL locks held (the thread list is SIGNAL's in core); neither with the engine's lock.
 void darwin_guest_thread_attach(DarwinGuestThread *thread, pthread_t host);
 void darwin_guest_thread_detach(DarwinGuestThread *thread);
 // pthread_create for the worker: the new thread starts with every host signal blocked, until it
@@ -147,7 +153,8 @@ int darwin_guest_create_host_thread(pthread_t *thread, void *(*start)(void *), v
 void darwin_guest_thread_enter(DarwinGuestThread *thread);
 // The guest thread the calling host thread runs, or NULL.
 DarwinGuestThread *darwin_guest_thread_current(void);
-// The live thread with guest tid `tid` of the calling process, or NULL. With the process lock held.
+// The live thread with guest tid `tid` of the calling process, or NULL. With the process's SIGNAL
+// locks held, which keep it from ending.
 DarwinGuestThread *darwin_guest_thread_find(int32_t tid);
 // Makes `thread` look at its signals soon: a host call it waits in fails with EINTR, and guest
 // code it runs stops where the engine can stop it (DarwinSignalEngine.interrupt).
