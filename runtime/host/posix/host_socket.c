@@ -2,6 +2,7 @@
 #include "core/errno_map.h"
 #include "core/fd/fd_events.h"
 #include "poll_wait.h"
+#include "control_message.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -230,8 +231,8 @@ int64_t host_socket_receive(uintptr_t native, void *buffer, size_t size, int fla
         ssize_t result = recvmsg((int)native, &message, flags);
         if (result < 0) return -linux_errno_from_posix(errno);
         if (peer_size) *peer_size = message.msg_namelen;
-        for (struct cmsghdr *header = CMSG_FIRSTHDR(&message); header;
-                header = CMSG_NXTHDR(&message, header)) {
+        for (struct cmsghdr *header = posix_control_first(&message); header;
+                header = posix_control_next(&message, header)) {
             NativeTimestamp time;
             if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == type &&
                 header->cmsg_len == CMSG_LEN(sizeof(time))) {

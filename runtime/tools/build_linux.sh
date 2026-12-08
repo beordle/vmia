@@ -63,4 +63,5 @@ done
 # shellcheck disable=SC2086
 sh "$runtime/tools/check_no_vector.sh" $zone
 # shellcheck disable=SC2086
-"$cc" $link $objects -lpthread -o "$build_dir/vmia"
+# -fPIE again at the link: zig cc links -static-pie as a fixed-address executable without it.
+"$cc" -fPIE $link $objects -lpthread -o "$build_dir/vmia"

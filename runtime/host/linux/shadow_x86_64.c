@@ -30,6 +30,7 @@
 
 #include <asm/hwcap2.h>
 #include <asm/prctl.h>
+#include <cpuid.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1073,6 +1074,16 @@ static void shadow_close(LinuxEngineSpace *space) {
     pthread_mutex_unlock(&closed_lock);
 }
 
+// BMI2 from CPUID leaf 7 directly: __builtin_cpu_supports needs the compiler runtime's __cpu_model,
+// which a static link against musl does not carry.
+static int host_has_bmi2(void) {
+    unsigned eax, ebx, ecx, edx;
+    if (__get_cpuid_max(0, NULL) < 7) return 0;
+    __cpuid_count(7, 0, eax, ebx, ecx, edx);
+    (void)eax; (void)ecx; (void)edx;
+    return (ebx >> 8) & 1;
+}
+
 static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **opened) {
     if ((*opened = reopen(space))) return NULL;
     LinuxEngineSpace *own = calloc(1, sizeof(*own));
@@ -1086,7 +1097,7 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
         return "a guest window needs FSGSBASE (rdgsbase in user mode)";
     }
     // A chunked one's code finds the chunk with rorx (arch/x86_64/window.c).
-    if (guest_window_chunked(&space->window.view) && !__builtin_cpu_supports("bmi2")) {
+    if (guest_window_chunked(&space->window.view) && !host_has_bmi2()) {
         free(own);
         return "a chunked guest window needs BMI2";
     }
