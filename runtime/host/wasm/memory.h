@@ -7,16 +7,36 @@
 // core/mm/mm.h's on the window; this gives them its MmHost: a mapping writes zeroes or the file's
 // bytes into the window, and unmapping and protecting change nothing in it.
 //
-// The simplest model, and what it leaves out:
+// What the model leaves out:
 //   - No page protection. Guest code (the interpreter's direct path, IrMemory.delta = base) reaches
 //     every byte of the window: an access to an unmapped page or a write to a read-only one does not
 //     fault (34-wasm.md section 4.4 is the software page protection that will). Core's own copies
 //     check the region list as on every host.
-//   - No shared mappings (MmHost.share): a MAP_SHARED mapping of anonymous memory is the process's
-//     own and a fork copies it; a shared file mapping is refused (-ENODEV).
 //   - The window's base is the allocator's, page aligned, not GUEST_WINDOW_ALIGN: the interpreter
 //     adds the base to each address; translated code (a later tier) would need the alignment.
 //   - One size for every process; a guest that needs more address space fails with ENOMEM.
+//
+// Shared mappings. A window is one piece of the module's memory, so a page of it cannot be the page
+// of a memory object (host_memory.c) that another window or the kernel sees too. A shared mapping
+// (MAP_SHARED of a tmpfs file or memfd, and shared anonymous memory once a fork shares it) is
+// therefore a copy in the window, a WasmShare, which the host keeps coherent with the object. The
+// rule that makes the copies exact rather than approximate is M:1 (34-wasm.md section 6): only one
+// guest thread runs at a time, so another space's writes can only be seen after a switch of space,
+// and the kernel's reads and writes of an object happen between guest instructions. So:
+//   - an object has an owner, the space whose mappings may hold bytes newer than the object's;
+//   - before a space's guest code runs (wasm_space_enter, at every slice), each object it maps that
+//     another space owns has that space's writable mappings copied into it, and then its bytes into
+//     this space's mappings, and this space becomes the owner;
+//   - the kernel's reads of an object first copy the owner's mappings of the range into it, and its
+//     writes are copied into every mapping of the range (host_memory_fetch, host_memory_publish);
+//   - unmapping copies the owner's mapping back first, and a fork's shared mapping (MmHost.share) is
+//     the object's bytes, the parent's first copied in. Shared anonymous memory gets its object at
+//     its first fork.
+// What is not coherent: two mappings of one object in the same window at once (Linux shows a write
+// through one in the other at once; here only after it reached the object, at the next switch of
+// space or kernel access). That needs a window whose pages can be another's, the strict tier of
+// 34-wasm.md section 4.2. The cost is a copy of what two spaces share each time they take turns;
+// nothing for memory only one space maps.
 //
 // The window is the process's KernelLocks.mm's, as every host's: the dispatcher serializes the calls
 // that change it.
@@ -42,7 +62,9 @@ typedef struct {
     void (*changed)(void *context, uint64_t start, uint64_t size);
 } WasmCodeWatch;
 
-typedef struct {
+typedef struct WasmShare WasmShare;
+
+typedef struct WasmSpace {
     GuestMemory memory;
     GuestWindow window;
     unsigned char *base;
@@ -50,10 +72,14 @@ typedef struct {
     uint64_t brk_start, brk;
     const WasmCodeWatch *watch; // NULL: nobody
     void *watch_context;
+    WasmShare *shares; // its shared mappings of memory objects ("Shared mappings")
 } WasmSpace;
 
 // An empty space of WASM_SPACE_BYTES with the guest's pages of `page_size` bytes. 0 or -ENOMEM.
 int wasm_space_init(WasmSpace *space, size_t page_size);
+// Before the space's guest code runs: its shared mappings hold the newest bytes of what they map
+// ("Shared mappings").
+void wasm_space_enter(WasmSpace *space);
 // Unmaps everything (execve), keeping the window.
 void wasm_space_reset(WasmSpace *space);
 // Gives the window back, with the region list.

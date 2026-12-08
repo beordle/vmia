@@ -228,6 +228,20 @@ static int view_of(KernelTmpFs *fs, uint32_t index, uint64_t need, unsigned char
     return 0;
 }
 
+// The coherence of node `index`'s object with the guests' shared mappings of it (core/host_memory.h):
+// before reading [offset, offset + length) through a view, and after writing it. Under the lock.
+static void fetch(KernelTmpFs *fs, uint32_t index, uint64_t offset, uint64_t length) {
+    TmpCached *slot;
+    if (length && node_at(fs, index)->object && !handle_of(fs, index, &slot))
+        host_memory_fetch(slot->handle, offset, length);
+}
+
+static void publish(KernelTmpFs *fs, uint32_t index, uint64_t offset, uint64_t length) {
+    TmpCached *slot;
+    if (length && node_at(fs, index)->object && !handle_of(fs, index, &slot))
+        host_memory_publish(slot->handle, offset, length);
+}
+
 // A new object for node `index` that holds `size` bytes, with the bytes of the one it has (if any)
 // copied over, which goes.
 static int new_object(KernelTmpFs *fs, uint32_t index, uint64_t size) {
@@ -252,8 +266,10 @@ static int new_object(KernelTmpFs *fs, uint32_t index, uint64_t size) {
         if (!(fresh.view = host_memory_map(handle, fresh.length))) error = -LINUX_ENOSPC;
         if (!error) error = host_memory_grow(handle, fresh.view, 0, size);
         unsigned char *old;
-        if (!error && node->object && node->size && !(error = view_of(fs, index, node->size, &old)))
+        if (!error && node->object && node->size && !(error = view_of(fs, index, node->size, &old))) {
+            fetch(fs, index, 0, node->size);
             memcpy(fresh.view, old, node->size);
+        }
     }
     TmpCached *slot = error ? NULL : cached(fs, index);
     if (!slot) {
@@ -308,6 +324,7 @@ static int resize(KernelTmpFs *fs, uint32_t index, uint64_t size) {
         if (!error) error = view_of(fs, index, size, &view);
         if (error) return error;
         memset(view + node->size, 0, size - node->size);
+        publish(fs, index, node->size, size - node->size);
     } else if (size < node->size && node->object) {
         // Where the host can, what the file no longer holds goes back to it.
         TmpCached *slot;
@@ -815,6 +832,7 @@ static int64_t file_pread_locked(TmpFile *file, void *buffer, size_t length, int
     unsigned char *view;
     int error = view_of(fs, file->node, (uint64_t)offset + length, &view);
     if (error) return error;
+    fetch(fs, file->node, (uint64_t)offset, length);
     memcpy(buffer, view + offset, length);
     return (int64_t)length;
 }
@@ -834,8 +852,10 @@ static int64_t file_pwrite_locked(TmpFile *file, const void *buffer, size_t leng
     if (!error) error = view_of(fs, file->node, end, &view);
     if (error) return error;
     // What the write leaves between the old end and itself reads as zero.
+    uint64_t from = (uint64_t)offset < node->size ? (uint64_t)offset : node->size;
     if ((uint64_t)offset > node->size) memset(view + node->size, 0, (size_t)((uint64_t)offset - node->size));
     memcpy(view + offset, buffer, length);
+    publish(fs, file->node, from, end - from);
     if (end > node->size) node->size = end;
     changed(node);
     return (int64_t)length;
@@ -2210,7 +2230,10 @@ int kernel_tmpfs_segment_write(Instance *instance, uint32_t mount, uint64_t ino,
     error = !index ? -LINUX_ENOENT : offset > UINT64_MAX - size ? -LINUX_EINVAL
                                                                  : view_of(fs, index, offset + size, &target);
     if (!error && offset + size > node_at(fs, index)->size) error = -LINUX_EINVAL;
-    if (!error) memcpy(target + offset, bytes, (size_t)size);
+    if (!error) {
+        memcpy(target + offset, bytes, (size_t)size);
+        publish(fs, index, offset, size);
+    }
     unlock(&view);
     return error;
 }
@@ -2281,6 +2304,7 @@ static int put_node(KernelTmpFs *fs, SnapshotWriter *out, uint32_t index) {
     unsigned char *view = NULL;
     int error = node->size ? view_of(fs, index, node->size, &view) : 0;
     if (error) return error;
+    fetch(fs, index, 0, node->size);
     if (is_type(node, MODE_LINK)) {
         snapshot_put_bytes(out, view, (size_t)node->size);
         return 0;

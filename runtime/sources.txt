@@ -7,20 +7,20 @@
 # A line "target NAME: SECTION..." names what one program (or one set of tests) builds: build
 # scripts ask for targets (runtime_target_sources), and say how to compile, the manifest what.
 
-target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 ir ir-x86_64 softfloat3 shadow-common shadow-share shadow-x86_64 linux-x86_64 host-linux-leak-check cli cli-main archive fetch fetch-linux
-target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-share shadow-x86_64 windows-common windows-x64 cli cli-main archive fetch
-target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot windows-common windows-arm64 cli cli-main archive fetch
-target darwin-worker: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot darwin-guest darwin-aarch64 macos-worker
+target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 ir ir-x86_64 softfloat3 shadow-common shadow-debug shadow-share shadow-x86_64 linux-x86_64 host-linux-leak-check cli cli-main archive fetch fetch-linux
+target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 windows-common windows-x64 cli cli-main archive fetch
+target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot windows-common windows-arm64 cli cli-main archive fetch
+target darwin-worker: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot darwin-guest darwin-aarch64 macos-worker
 target darwin-launcher: core abi host-darwin macos-launcher
 target darwin-cli: macos-cli
 # Fetching on Darwin: no Darwin program links it until macOS's vmia is the shared command
 # (refactor/31-cli.md, section 6); check B compiles it.
 target darwin-fetch: fetch fetch-darwin
-target darwin-x86_64-worker: core abi host-darwin darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-share shadow-x86_64 darwin-guest macos-x86_64-worker
+target darwin-x86_64-worker: core abi host-darwin darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 darwin-guest macos-x86_64-worker
 # The iOS worker: a static library an app links (worker/ios_aarch64.h is its interface), every guest
 # process in the app's process (refactor/06-hosts.md, section 6.4). Check G compiles it for
 # aarch64-ios.
-target ios-aarch64-worker: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot darwin-guest darwin-aarch64 ios-worker
+target ios-aarch64-worker: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot darwin-guest darwin-aarch64 ios-worker
 # Optional: 32-bit (WoW64) code of that worker run on Unicorn, linked in only with VMIA_X86_COMPAT_UNICORN
 # (build_rosetta_macos.sh).
 target darwin-x86_64-compat: macos-x86_64-compat
@@ -663,10 +663,14 @@ engine/shadow/x86_64_syscall.c
 engine/shadow/watch.c
 engine/shadow/translation.c
 engine/shadow/code_space.c
-engine/shadow/gdb_rsp.c
 engine/shadow/share.c
 engine/shadow/share_cache.c
 engine/shadow/share_aot.c
+
+# The engines' GDB remote protocol stub (engine/shadow/gdb_rsp.h): a worker's, with its host's socket
+# side (host/*/gdb_rsp_host.c); the build tool and the engines' tests have no host.
+[shadow-debug]
+engine/shadow/gdb_rsp.c
 
 # What an engine keeps of the instance's shared translations (engine/shadow/share.h): the regions of
 # guest memory it may share, which needs the guest's memory map (core/mm).

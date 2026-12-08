@@ -677,6 +677,7 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
     WasmThread *t = (WasmThread *)thread;
     WasmProcess *self = t->process;
     kernel_current = &t->task;
+    wasm_space_enter(&self->space);
     int64_t began = kernel_clock_monotonic_ns();
     int end = -1;
     if (t->parked) end = system_call(t);
@@ -798,11 +799,30 @@ static int64_t parent_process_id(void) {
 
 // ---- Memory ---------------------------------------------------------------------------------------
 
-// mmap of open file `file`, privately: the file's bytes copied, from the image in place where it is
-// an image's file, else read. A shared mapping of a file is refused (host/wasm/memory.h).
+static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *source) {
+    MmSpace view = wasm_space_view(context);
+    return mm_map(&view, args, source);
+}
+
+// A shared mapping of open file `file`: of its memory object, a tmpfs file's (host/wasm/memory.h,
+// "Shared mappings"). Other files have none to share: -ENODEV.
+static int64_t map_shared(WasmProcess *self, const GuestFdResource *file, const uint64_t args[6]) {
+    if (kernel_tmpfs_is_memfd(file)) return kernel_tmpfs_memfd_map(file, args, map_memfd, &self->space);
+    if (!file->ops || !file->ops->memory_object) return -LINUX_ENODEV;
+    int64_t handle;
+    uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
+    uint64_t capacity, identity;
+    int error = file->ops->memory_object(file->metadata, end, &handle, &capacity, &identity);
+    if (error) return error;
+    MmSource source = {.host_file = handle, .length = capacity, .object = kernel_object_tmpfs_key(identity)};
+    return map_memfd(&self->space, args, &source);
+}
+
+// mmap of open file `file`: shared (map_shared), or privately: the file's bytes copied, from the image
+// in place where it is an image's file, else read.
 static int64_t map_open_file(WasmProcess *self, const GuestFdResource *file, const uint64_t args[6]) {
     enum { MAP_TYPE = 0xf, MAP_PRIVATE = 2 };
-    if ((args[3] & MAP_TYPE) != MAP_PRIVATE) return -LINUX_ENODEV;
+    if ((args[3] & MAP_TYPE) != MAP_PRIVATE) return map_shared(self, file, args);
     MmSpace view = wasm_space_view(&self->space);
     const void *bytes;
     size_t size;

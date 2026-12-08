@@ -53,3 +53,7 @@ void host_memory_unmap(void *view, uint64_t length) {
 void host_memory_close(int64_t handle) {
     if (handle) CloseHandle((HANDLE)(uintptr_t)handle);
 }
+
+// A guest's shared mapping maps the object itself (core/host_memory.h): nothing to bring or show.
+void host_memory_fetch(int64_t handle, uint64_t offset, uint64_t length) { (void)handle, (void)offset, (void)length; }
+void host_memory_publish(int64_t handle, uint64_t offset, uint64_t length) { (void)handle, (void)offset, (void)length; }
