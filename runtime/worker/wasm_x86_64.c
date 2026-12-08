@@ -814,11 +814,11 @@ static int64_t map_shared(WasmProcess *self, const GuestFdResource *file, const 
     if (!file->ops || !file->ops->memory_object) return -LINUX_ENODEV;
     int64_t handle;
     uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
-    uint64_t capacity, identity;
-    int error = file->ops->memory_object(file->metadata, end, &handle, &capacity, &identity);
+    uint64_t capacity, identity, at[6] = {args[0], args[1], args[2], args[3], args[4], args[5]};
+    int error = file->ops->memory_object(file->metadata, end, &at[5], &handle, &capacity, &identity);
     if (error) return error;
     MmSource source = {.host_file = handle, .length = capacity, .object = kernel_object_tmpfs_key(identity)};
-    return map_memfd(&self->space, args, &source);
+    return map_memfd(&self->space, at, &source);
 }
 
 // mmap of open file `file`: shared (map_shared), or privately: the file's bytes copied, from the image

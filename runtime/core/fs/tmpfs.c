@@ -1090,7 +1090,9 @@ static int memory_object_locked(KernelTmpFs *fs, uint32_t index, uint64_t end, i
     return 0;
 }
 
-static int file_memory_object(void *object, uint64_t end, int64_t *handle, uint64_t *capacity, uint64_t *inode) {
+static int file_memory_object(void *object, uint64_t end, uint64_t *offset, int64_t *handle, uint64_t *capacity,
+                              uint64_t *inode) {
+    (void)offset; // the file's bytes are the object's
     TmpFile *file = object;
     if (is_path_only(file)) return -LINUX_EBADF;
     lock(file->fs);

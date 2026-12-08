@@ -11,6 +11,7 @@
 #include "core/fd/file_lock.h"
 #include "core/instance/lease.h"
 #include "core/instance/instance.h"
+#include "core/gpu/virtgpu.h"
 #include "core/net/identity.h"
 #include "core/event/pipe.h"
 #include "core/event/shared_pipe.h"
@@ -1719,6 +1720,7 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
     }
     }
     if (kernel_camera_file(resource)) return kernel_camera_ioctl(resource, memory, request, args[2]);
+    if (kernel_gpu_file(resource)) return kernel_gpu_ioctl(resource, memory, files->table, request, args[2]);
     // TIOCGPTPEER makes a descriptor: the core's pseudo-terminals answer it with the caller's table.
     if (request == KERNEL_TIOCGPTPEER && kernel_pty_file(resource)) return kernel_pty_open_peer(resource, args[2], files->table);
     // The interface ioctls, which any socket answers, from the guest's network identity.

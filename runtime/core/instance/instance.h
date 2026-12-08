@@ -80,6 +80,9 @@ struct Instance {
     // (host/darwin/instance_jobs.c). On restore the logical PID stays bound to that worker.
     KernelProcessTable *processes;
     KernelCamera *camera;
+    // The GPU (core/gpu/virtgpu.h), host state of this process that the worker made: NULL where the
+    // instance has none, and then there is no /dev/dri.
+    struct KernelGpu *gpu;
     KernelUevents *uevents;
     KernelNetlinkShared *netlink; // its netlink sockets (core/net/uevent.h)
     // One operation on the instance's loopback network (core/net/loopback.h), which the
