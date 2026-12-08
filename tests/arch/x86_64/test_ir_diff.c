@@ -1,25 +1,40 @@
 // The IR front end and interpreter (runtime/arch/x86_64/lift.h, runtime/arch/ir/ir_interp.h)
 // against this CPU (refactor/34-wasm.md 5.5, the M2 criterion): random instructions of the
 // x86-64-v2 baseline, each run once natively and once lifted and interpreted, from the same
-// registers, flags, XMM registers, MXCSR and memory; both must end with the same of all of them, at
-// the same next instruction, or with the same signal. Compared: the 16 general registers, RIP, the
-// arithmetic flags and DF (but the ones the instruction leaves undefined, x86_lift_undefined_flags),
-// the 16 XMM registers, MXCSR without its exception flags (not modeled, sse.h), and the memory the
-// instruction can reach.
+// registers, flags, XMM registers, MXCSR, x87 state and memory; both must end with the same of all
+// of them, at the same next instruction, or with the same signal. Compared: the 16 general
+// registers, RIP, the arithmetic flags and DF (but the ones the instruction leaves undefined,
+// x86_lift_undefined_flags), the 16 XMM registers, MXCSR without its exception flags (not modeled,
+// sse.h), the x87 state as FXSAVE64 stores it (control, status and tag words, FOP, FIP, FDP,
+// ST(0)..ST(7) with their reserved bytes) and the memory the instruction can reach.
 //
-// Not generated (what the interpreter does not model, or what differs by design): x87, MMX, SSE4.2's
+// The x87 (refactor/37-ir.md, "x87"): every opcode D8..DF with every ModRM.reg, memory and register
+// forms, FWAIT, FXSAVE and FXRSTOR, from a random x87 state: every class of value (denormals,
+// pseudo-denormals, unnormals, pseudo-infinities, NaNs, the indefinite, values near the integer and
+// float limits), random TOP and tags (stack faults), control words with every rounding and
+// precision control and random masks (unmasked exceptions, #MF from pending ones), and memory
+// operands of the instruction's type (environments and FXRSTOR images included). Bit for bit but
+// for the transcendental class: FSIN, FCOS, FSINCOS, FPTAN, FPATAN, F2XM1, FYL2X and FYL2XP1
+// compare their results within 2^-60 of their magnitude and not their C1, PE, UE, ES and B (they
+// are not the hardware's bit for bit); F2XM1 and FYL2XP1 only in their domains (outside it the
+// result is undefined). Known difference allowed: this CPU stores an m80 as 8 bytes and then 2, so
+// across into the guard page it stores the first 8 before it faults; the IR stores all or nothing.
+//
+// Not generated (what the interpreter does not model, or what differs by design): MMX, SSE4.2's
 // string comparisons, RCPPS and RSQRTPS (approximations), CPUID, RDTSC, SYSCALL, segment
 // overrides, RIP-relative operands, LZCNT and TZCNT (beyond x86-64-v2: BSR and BSF there), SHLD and
 // SHRD of 16 bits (undefined results), and rounding modes other than to-nearest for SSE arithmetic.
 //
 // IR_DIFF_SEED and IR_DIFF_COUNT set the seed and the number of instructions; IR_DIFF_VERBOSE=1
-// prints each.
+// prints each; IR_DIFF_ONLY=MAP:OPCODE[,...] only those; IR_DIFF_SINGLE no blocks of several;
+// IR_DIFF_PRINT=1 the start of a mismatch (=2 also its IR).
 
 #include "../../core/check.h"
 #include "arch/ir/ir_interp.h"
 #include "arch/x86_64/cpu_state.h"
 #include "arch/x86_64/lift.h"
 #include "arch/x86_64/insn_isa.h"
+#include "arch/x86_64/x87.h"
 #include "abi/isa_policy.h"
 
 #include <setjmp.h>
@@ -42,6 +57,7 @@ typedef struct {
     uint64_t rflags;
     uint32_t mxcsr, pad;
     unsigned char xmm[16][16];
+    _Alignas(16) unsigned char fx[512]; // FXSAVE64's image: the x87 state (FXRSTOR64 loads it first)
 } Regs;
 
 static Regs native_in;
@@ -62,6 +78,7 @@ __asm__(".intel_syntax noprefix\n"
         "  mov [rip + ir_diff_saved_rsp], rsp\n"
         "  mov [rip + ir_diff_ctx], rdi\n"
         "  push rsi\n" // the code's address, for the jump
+        "  fxrstor64 [rdi + 400]\n"
         "  ldmxcsr [rdi + 136]\n"
         "  movdqu xmm0, [rdi + 144 + 0*16]\n movdqu xmm1, [rdi + 144 + 1*16]\n"
         "  movdqu xmm2, [rdi + 144 + 2*16]\n movdqu xmm3, [rdi + 144 + 3*16]\n"
@@ -106,6 +123,7 @@ __asm__(".intel_syntax noprefix\n"
         "  movdqu [rax + 144 + 10*16], xmm10\n movdqu [rax + 144 + 11*16], xmm11\n"
         "  movdqu [rax + 144 + 12*16], xmm12\n movdqu [rax + 144 + 13*16], xmm13\n"
         "  movdqu [rax + 144 + 14*16], xmm14\n movdqu [rax + 144 + 15*16], xmm15\n"
+        "  fxsave64 [rax + 400]\n fninit\n"
         "  mov rcx, [rip + ir_diff_rax]\n mov [rax + 0], rcx\n"
         "  mov eax, 0x1f80\n push rax\n ldmxcsr [rsp]\n pop rax\n"
         "  pop r15\n pop r14\n pop r13\n pop r12\n pop rbp\n pop rbx\n"
@@ -116,7 +134,9 @@ __asm__(".intel_syntax noprefix\n"
         ".text\n"
         ".att_syntax prefix\n");
 
-_Static_assert(offsetof(Regs, rflags) == 128 && offsetof(Regs, mxcsr) == 136 && offsetof(Regs, xmm) == 144, "layout");
+_Static_assert(offsetof(Regs, rflags) == 128 && offsetof(Regs, mxcsr) == 136 && offsetof(Regs, xmm) == 144 &&
+                   offsetof(Regs, fx) == 400,
+               "layout");
 
 // ---- Native faults ---------------------------------------------------------------------------
 
@@ -151,6 +171,20 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
     fault_regs.rflags = (uint64_t)g[REG_EFL];
     fault_regs.mxcsr = uc->uc_mcontext.fpregs->mxcsr;
     memcpy(fault_regs.xmm, uc->uc_mcontext.fpregs->_xmm, sizeof fault_regs.xmm);
+    memcpy(fault_regs.fx, uc->uc_mcontext.fpregs, 512);
+    {
+        // An XSAVE frame whose header says the x87 is in its initial state: FNINIT's.
+        const unsigned char *frame = (const unsigned char *)uc->uc_mcontext.fpregs;
+        uint32_t magic;
+        uint64_t bv;
+        memcpy(&magic, frame + 464, 4);
+        memcpy(&bv, frame + 512, 8);
+        if (magic == 0x46505853u && !(bv & 1)) {
+            memset(fault_regs.fx, 0, 24);
+            memset(fault_regs.fx + 32, 0, 128);
+            fault_regs.fx[0] = 0x7f, fault_regs.fx[1] = 0x03;
+        }
+    }
     // Back on the host's own stack, with the host's MXCSR and DF.
     uint32_t mxcsr = 0x1f80;
     __asm__ volatile("ldmxcsr %0\n cld" ::"m"(mxcsr));
@@ -218,6 +252,82 @@ static void random_xmm(unsigned char *x) {
     }
 }
 
+// ---- x87 values ------------------------------------------------------------------------------
+
+static unsigned char *data; // DATA, mapped
+
+static void put80(unsigned char *p, uint16_t se, uint64_t sig) {
+    memcpy(p, &sig, 8);
+    memcpy(p + 8, &se, 2);
+}
+
+// An extended value: every class the x87 tells apart (zeros, denormals, pseudo-denormals, normals,
+// infinities, NaNs, the indefinite, unnormals, pseudo-infinities and pseudo-NaNs), and normals that
+// round in interesting ways: integers, halves, values near the integer and float limits.
+static void random_ext(unsigned char *p) {
+    uint16_t sign = rn(2) ? 0x8000 : 0;
+    uint64_t r = rnd(), j = UINT64_C(1) << 63;
+    switch (rn(20)) {
+    case 0: put80(p, sign, 0); break;
+    case 1: put80(p, sign, r >> (1 + rn(63))); break;             // denormal
+    case 2: put80(p, sign, j | r); break;                          // pseudo-denormal
+    case 3: put80(p, sign | 0x7fff, j); break;                     // infinity
+    case 4: put80(p, sign | 0x7fff, j | UINT64_C(1) << 62 | (rn(2) ? r >> 2 : 0)); break; // QNaN
+    case 5: put80(p, sign | 0x7fff, j | ((r >> 2) | 1)); break;   // SNaN
+    case 6: put80(p, 0xffff, UINT64_C(0xc000000000000000)); break; // indefinite
+    case 7: put80(p, (uint16_t)(sign | (1 + rn(0x7ffe))), r >> 1); break; // unnormal
+    case 8: put80(p, sign | 0x7fff, r >> 1); break;               // pseudo-infinity, pseudo-NaN
+    case 9: { // an integer, sometimes plus a half
+        unsigned k = rn(63);
+        uint64_t sig = (j | r) & ~((UINT64_C(1) << (63 - k)) - 1);
+        if (rn(2)) sig |= UINT64_C(1) << (62 - k);
+        put80(p, (uint16_t)(sign | (0x3fff + k)), sig);
+        break;
+    }
+    case 10: put80(p, (uint16_t)(sign | (0x3fff + 14 + rn(3))), j | (r & ~UINT64_C(0xffffffffffff) >> rn(2))); break;
+    case 11: put80(p, (uint16_t)(sign | (0x3fff + 30 + rn(3))), j | (r >> rn(64))); break;
+    case 12: put80(p, (uint16_t)(sign | (0x3fff + 61 + rn(4))), j | r); break;
+    case 13: put80(p, (uint16_t)(sign | (rn(2) ? 1 + rn(80) : 0x7ffe - rn(80))), j | r); break; // extremes
+    case 14: put80(p, (uint16_t)(sign | (0x3fff - 126 - rn(30))), j | r); break; // float underflow
+    case 15: put80(p, (uint16_t)(sign | (0x3fff - 1022 - rn(60))), j | r); break;           // double underflow
+    case 16: put80(p, (uint16_t)(sign | (0x3fff + 127 + rn(2))), rn(2) ? ~UINT64_C(0) << rn(40) : j | r); break;
+    case 17: put80(p, (uint16_t)(sign | (0x3fff + 1023 + rn(2))), rn(2) ? ~UINT64_C(0) << rn(11) : j | r); break;
+    case 18: put80(p, (uint16_t)(sign | 0x3fff), j | (rn(2) ? 0 : r >> rn(64))); break;     // 1 and above
+    default: put80(p, (uint16_t)(sign | (0x3fff - 40 + rn(80))), j | r); break;
+    }
+}
+
+// An x87 state in FXSAVE64's layout (around the MXCSR and the XMM registers in `regs`).
+static void random_x87(Regs *regs) {
+    unsigned char *fx = regs->fx;
+    memset(fx, 0, 512);
+    uint16_t fcw = (uint16_t)(0x40 | (rn(6) ? 0x3f : rnd() & 0x3f) | rn(4) << 8 | rn(4) << 10 | (rn(8) ? 0 : 0x1000));
+    if (rn(3) == 0) fcw = (uint16_t)((fcw & ~0x300) | 0x300);
+    uint16_t fsw = (uint16_t)((rn(3) ? 0 : rnd() & 0x7f) | (rnd() & 0x4700) | rn(8) << 11);
+    if (rn(4)) fsw &= (uint16_t)~(fsw & 0x3f & ~fcw); // mostly none pending
+    memcpy(fx, &fcw, 2);
+    memcpy(fx + 2, &fsw, 2);
+    fx[4] = (uint8_t)(rn(3) == 0 ? 0xff : rn(3) == 0 ? 0 : rnd());
+    uint16_t fop = (uint16_t)(rnd() & 0x7ff);
+    uint64_t fip = rnd() & UINT64_C(0x7fffffffffff), fdp = rnd() & UINT64_C(0x7fffffffffff);
+    memcpy(fx + 6, &fop, 2);
+    memcpy(fx + 8, &fip, 8);
+    memcpy(fx + 16, &fdp, 8);
+    memcpy(fx + 24, &regs->mxcsr, 4);
+    for (unsigned i = 0; i < 8; ++i) {
+        random_ext(fx + 32 + 16 * i);
+        uint64_t junk = rnd();
+        memcpy(fx + 32 + 16 * i + 10, &junk, 6);
+    }
+    memcpy(fx + 160, regs->xmm, 256);
+}
+
+static int x87_transcendental(const X86Decoded *d, const unsigned char *bytes) {
+    if (d->map != 0 || d->opcode != 0xd9) return 0;
+    unsigned m = bytes[d->modrm_pos];
+    return m == 0xf0 || m == 0xf1 || m == 0xf2 || m == 0xf3 || m == 0xf9 || m == 0xfb || m == 0xfe || m == 0xff;
+}
+
 // ---- Instructions ----------------------------------------------------------------------------
 
 enum {
@@ -230,6 +340,7 @@ enum {
     G_MEM = 64,    // memory form only
     G_BRANCH = 128, // its target, if taken, is the second exit
     G_STACK_FLAGS = 256, // POPF: the stack's top is flags it may load
+    G_X87 = 512,         // the x87 (and FXSAVE, FXRSTOR): random x87 state, x87 operands in memory
 };
 
 typedef struct {
@@ -356,6 +467,17 @@ static const Spec specs[] = {
     {3, 0x0c, 0x66, G_FLOAT, ANY}, {3, 0x0d, 0x66, G_FLOAT, ANY}, {3, 0x0e, 0x66, 0, ANY}, {3, 0x0f, 0x66, 0, ANY},
     {3, 0x14, 0x66, 0, ANY}, {3, 0x15, 0x66, 0, ANY}, {3, 0x16, 0x66, 0, ANY}, {3, 0x17, 0x66, G_FLOAT, ANY},
     {3, 0x20, 0x66, 0, ANY}, {3, 0x21, 0x66, G_FLOAT, ANY}, {3, 0x22, 0x66, 0, ANY}, {3, 0x42, 0x66, 0, ANY},
+    // x87: every opcode and ModRM.reg, memory and register forms; FWAIT; FXSAVE, FXRSTOR
+#define X87_FORMS(op)                                                                                                  \
+    {0, op, 0, G_X87 | G_MEM, 0}, {0, op, 0, G_X87 | G_MEM, 1}, {0, op, 0, G_X87 | G_MEM, 2},                           \
+        {0, op, 0, G_X87 | G_MEM, 3}, {0, op, 0, G_X87 | G_MEM, 4}, {0, op, 0, G_X87 | G_MEM, 5},                       \
+        {0, op, 0, G_X87 | G_MEM, 6}, {0, op, 0, G_X87 | G_MEM, 7}, {0, op, 0, G_X87 | G_REG, 0},                       \
+        {0, op, 0, G_X87 | G_REG, 1}, {0, op, 0, G_X87 | G_REG, 2}, {0, op, 0, G_X87 | G_REG, 3},                       \
+        {0, op, 0, G_X87 | G_REG, 4}, {0, op, 0, G_X87 | G_REG, 5}, {0, op, 0, G_X87 | G_REG, 6},                       \
+        {0, op, 0, G_X87 | G_REG, 7}
+    X87_FORMS(0xd8), X87_FORMS(0xd9), X87_FORMS(0xda), X87_FORMS(0xdb), X87_FORMS(0xdc), X87_FORMS(0xdd),
+    X87_FORMS(0xde), X87_FORMS(0xdf), {0, 0x9b, 0, G_X87, ANY},
+    {1, 0xae, 0, G_X87 | G_MEM | G_NO66, 0}, {1, 0xae, 0, G_X87 | G_MEM | G_NO66, 1},
 };
 enum { SPEC_COUNT = sizeof specs / sizeof specs[0] };
 
@@ -420,7 +542,7 @@ static int make(const Spec *spec, Insn *out) {
 // Registers that the instruction's memory operand uses get values that put it in DATA, mostly well
 // inside, sometimes at the end (where the guard page faults); RSP, RSI and RDI point into DATA; RCX
 // is small for the string instructions and loops.
-static void aim(const Insn *in, Regs *r) {
+static uint64_t aim(const Insn *in, Regs *r) {
     const X86Decoded *d = &in->d;
     r->gpr[4] = DATA + 0x800 + (rn(0x400) & ~7u);
     r->gpr[6] = DATA + 0x400 + rn(0x800);
@@ -430,7 +552,7 @@ static void aim(const Insn *in, Regs *r) {
         uint64_t f = rnd() & 0xcd5;
         memcpy((void *)(uintptr_t)r->gpr[4], &f, 8);
     }
-    if (!d->has_modrm || (d->modrm >> 6) == 3) return;
+    if (!d->has_modrm || (d->modrm >> 6) == 3) return 0;
     unsigned mod = d->modrm >> 6;
     int64_t disp = 0;
     if (d->disp_size == 1) disp = (int8_t)in->bytes[d->disp_pos];
@@ -447,6 +569,7 @@ static void aim(const Insn *in, Regs *r) {
     }
     uint64_t want = DATA + 0x200 + rn(DATA_BYTES - 0x400);
     if (rn(16) == 0) want = GUARD - 1 - rn(16);
+    else if (d->map == 1 && (in->spec->flags & G_X87) && rn(8)) want &= ~(uint64_t)15; // FXSAVE, FXRSTOR
     if (index >= 0) r->gpr[index] = rn(32);
     uint64_t rest = (uint64_t)disp + (index >= 0 ? r->gpr[index] << scale : 0);
     if (base >= 0) {
@@ -461,6 +584,8 @@ static void aim(const Insn *in, Regs *r) {
         for (int i = 0; i < 16; ++i)
             if (i == base || i == index) r->gpr[i] &= 0xffffffffu;
     }
+    uint64_t ea = (uint64_t)disp + (base >= 0 ? r->gpr[base] : 0) + (index >= 0 ? r->gpr[index] << scale : 0);
+    return d->has_67 ? ea & 0xffffffffu : ea;
 }
 
 // Whether an instruction can come before another in a block of the test: it leaves no flag
@@ -473,11 +598,82 @@ static int plain(const Insn *in) {
     return x86_lift_undefined_flags(in->bytes, d) == 0;
 }
 
+// The operands of the functions whose result outside a domain is undefined (F2XM1, FYL2XP1) in
+// that domain, and those of the others mostly where they are interesting rather than huge.
+static void x87_domain(const Insn *in, Regs *regs) {
+    unsigned m = in->bytes[in->d.modrm_pos];
+    unsigned top = (unsigned)(regs->fx[3] >> 3) & 7;
+    unsigned char *st0 = regs->fx + 32;
+    regs->fx[4] |= (uint8_t)(1u << top | 1u << ((top + 1) & 7));
+    if (rn(8) == 0 && m != 0xf0 && m != 0xf9) return; // anything (outside the domain undefined)
+    uint16_t sign = rn(2) ? 0x8000 : 0;
+    uint64_t sig = UINT64_C(1) << 63 | rnd();
+    switch (m) {
+    case 0xf0: put80(st0, (uint16_t)(sign | (0x3fff - 1 - rn(70))), sig); break; // |x| < 1
+    case 0xf9: put80(st0, (uint16_t)(sign | (0x3fff - 3 - rn(70))), sig); break; // |x| < 1/4
+    case 0xf1: put80(st0, (uint16_t)(0x3fff - 40 + rn(80)), sig); break;        // x > 0
+    default: put80(st0, (uint16_t)(sign | (0x3fff - 40 + rn(62))), sig); break;
+    }
+}
+
+// What an x87 instruction reads from memory, at addr: a value of its type.
+static void x87_operand(const Insn *in, uint64_t addr) {
+    const X86Decoded *d = &in->d;
+    if (addr < DATA || addr + (d->map == 1 ? 512 : 108) > DATA + DATA_BYTES) return;
+    unsigned char *p = data + (addr - DATA);
+    unsigned reg = (in->bytes[d->modrm_pos] >> 3) & 7;
+    if (d->map == 1) { // FXRSTOR's image
+        Regs r;
+        r.mxcsr = rn(16) ? (uint32_t)(0x1f80 | (rnd() & 0xe07f)) & 0xffff : (uint32_t)rnd();
+        for (int i = 0; i < 16; ++i) random_xmm(r.xmm[i]);
+        random_x87(&r);
+        memcpy(p, r.fx, 512);
+        return;
+    }
+    unsigned op = d->opcode & 7;
+    switch (op) {
+    case 0: random_float_lane(p, 4); return;
+    case 4: random_float_lane(p, 8); return;
+    case 2: case 6: { uint64_t v = interesting(); memcpy(p, &v, 8); return; }
+    default: break;
+    }
+    if (op == 1 && reg == 0) random_float_lane(p, 4);
+    else if (op == 5 && reg == 0) random_float_lane(p, 8);
+    else if (op == 3 && reg == 5) random_ext(p);
+    else if (op == 7 && reg == 4) { // packed decimal
+        for (unsigned i = 0; i < 9; ++i) p[i] = (unsigned char)(rn(10) << 4 | rn(10));
+        p[9] = rn(2) ? 0x80 : 0;
+    } else if ((op == 1 && reg == 4) || (op == 5 && reg == 4)) { // FLDENV, FRSTOR
+        Regs r;
+        r.mxcsr = 0x1f80;
+        random_x87(&r);
+        uint32_t env[7];
+        uint16_t fcw, fsw;
+        memcpy(&fcw, r.fx, 2);
+        memcpy(&fsw, r.fx + 2, 2);
+        env[0] = 0xffff0000u | fcw;
+        env[1] = 0xffff0000u | fsw;
+        env[2] = (uint32_t)rnd();
+        env[3] = (uint32_t)rnd();
+        env[4] = (uint32_t)rnd();
+        env[5] = (uint32_t)rnd();
+        env[6] = (uint32_t)rnd();
+        memcpy(p, env, 28);
+        for (unsigned i = 0; i < 8; ++i) random_ext(p + 28 + 10 * i);
+    } else if (op == 1 && reg == 5) { // FLDCW
+        uint16_t cw = (uint16_t)(rn(4) ? (0x7f | rn(4) << 8 | rn(4) << 10) & ~(rn(4) ? 0 : 1u << rn(6)) : rnd());
+        memcpy(p, &cw, 2);
+    } else {
+        uint64_t v = interesting();
+        memcpy(p, &v, 8);
+    }
+}
+
 // ---- Running --------------------------------------------------------------------------------
 
-static unsigned char *code, *data;
+static unsigned char *code;
 // What runs: one instruction, or a few in one block (the last is `in` where one is passed).
-static unsigned char program[64];
+static unsigned char program[80];
 static size_t program_len;
 static unsigned program_count;
 static unsigned char data_start[DATA_BYTES];
@@ -575,6 +771,8 @@ static void run_ir(const Regs *start, Outcome *out, IrBlock *b, IrInterp *interp
     memcpy(s.gpr, start->gpr, sizeof s.gpr);
     x86_cpu_state_set_rflags(&s, start->rflags);
     s.rip = CODE;
+    memcpy(s.fx, start->fx, 512); // as FXRSTOR64 loads it
+    x86_x87_normalize(s.fx);
     memcpy(s.fx + X86_FX_MXCSR, &start->mxcsr, 4);
     memcpy(s.fx + X86_FX_XMM, start->xmm, sizeof start->xmm);
     if (lift(b, CODE)) return;
@@ -608,6 +806,7 @@ static void run_ir(const Regs *start, Outcome *out, IrBlock *b, IrInterp *interp
     out->regs.rflags = x86_cpu_state_rflags(&s);
     memcpy(&out->regs.mxcsr, s.fx + X86_FX_MXCSR, 4);
     memcpy(out->regs.xmm, s.fx + X86_FX_XMM, sizeof out->regs.xmm);
+    memcpy(out->regs.fx, s.fx, 512);
     out->rip = s.rip;
     out->signal = kind == X86_EXIT_TRAP ? (int)s.exit_info[0] : 0;
     out->code = kind == X86_EXIT_TRAP ? (int)s.exit_info[1] : 0;
@@ -616,6 +815,55 @@ static void run_ir(const Regs *start, Outcome *out, IrBlock *b, IrInterp *interp
 
 static void print_program(void) {
     for (size_t i = 0; i < program_len; ++i) fprintf(stderr, "%02x ", program[i]);
+}
+
+// The transcendental class (refactor/37-ir.md, "x87"): FSIN and the like agree with the hardware
+// to an ulp or so, not bit for bit. Their results compare within 2^-60 of their magnitude (and NaNs,
+// infinities and zeros exactly); C1 and the precision and underflow flags (and so ES) do not count.
+static unsigned transcendental_runs, transcendental_inexact;
+static int program_has_x87;
+static int close80(const unsigned char *a, const unsigned char *b) {
+    if (!memcmp(a, b, 10)) return 1;
+    long double x, y;
+    memset(&x, 0, sizeof x), memset(&y, 0, sizeof y);
+    memcpy(&x, a, 10), memcpy(&y, b, 10);
+    uint16_t ea, eb;
+    memcpy(&ea, a + 8, 2), memcpy(&eb, b + 8, 2);
+    if ((ea & 0x7fff) == 0x7fff || (eb & 0x7fff) == 0x7fff || x == 0 || y == 0 || (ea >> 15) != (eb >> 15)) return 0;
+    long double d = x > y ? x - y : y - x, m = x < 0 ? -x : x;
+    ++transcendental_inexact;
+    return d <= m * 0x1p-60L || d < 0x1p-16380L;
+}
+
+static void compare_x87(const Insn *in, const unsigned char *n, const unsigned char *v, char *what, size_t size, size_t *at,
+                        int *bad) {
+#define XDIFF(...) (*bad = 1, *at += (size_t)snprintf(what + *at, *at < size ? size - *at : 0, __VA_ARGS__))
+    int loose = x87_transcendental(&in->d, in->bytes);
+    transcendental_runs += (unsigned)loose;
+    uint16_t fsw_mask = loose ? (uint16_t) ~(0x200 | 0x20 | 0x10 | 0x80 | 0x8000) : 0xffff;
+    uint16_t a16, b16;
+    memcpy(&a16, n, 2), memcpy(&b16, v, 2);
+    if (a16 != b16) XDIFF(" fcw %04x vs %04x", a16, b16);
+    memcpy(&a16, n + 2, 2), memcpy(&b16, v + 2, 2);
+    if ((a16 & fsw_mask) != (b16 & fsw_mask)) XDIFF(" fsw %04x vs %04x", a16, b16);
+    if (n[4] != v[4]) XDIFF(" ftw %02x vs %02x", n[4], v[4]);
+    memcpy(&a16, n + 6, 2), memcpy(&b16, v + 6, 2);
+    if (a16 != b16) XDIFF(" fop %03x vs %03x", a16, b16);
+    uint64_t a64, b64;
+    memcpy(&a64, n + 8, 8), memcpy(&b64, v + 8, 8);
+    if (a64 != b64) XDIFF(" fip %#lx vs %#lx", (unsigned long)a64, (unsigned long)b64);
+    memcpy(&a64, n + 16, 8), memcpy(&b64, v + 16, 8);
+    if (a64 != b64) XDIFF(" fdp %#lx vs %#lx", (unsigned long)a64, (unsigned long)b64);
+    for (int i = 0; i < 8; ++i) {
+        const unsigned char *x = n + 32 + 16 * i, *y = v + 32 + 16 * i;
+        if (memcmp(x, y, 16) && !(loose && !memcmp(x + 10, y + 10, 6) && close80(x, y))) {
+            uint64_t sx, sy;
+            uint16_t ex, ey;
+            memcpy(&sx, x, 8), memcpy(&sy, y, 8), memcpy(&ex, x + 8, 2), memcpy(&ey, y + 8, 2);
+            XDIFF(" st%d %04x:%016lx vs %04x:%016lx", i, ex, (unsigned long)sx, ey, (unsigned long)sy);
+        }
+    }
+#undef XDIFF
 }
 
 static int compare(const Insn *in, const Regs *start, const Outcome *n, const Outcome *v, int verbose) {
@@ -642,6 +890,7 @@ static int compare(const Insn *in, const Regs *start, const Outcome *n, const Ou
             DIFF(" flags %#lx vs %#lx (from %#lx)", (unsigned long)(n->regs.rflags & m), (unsigned long)(v->regs.rflags & m),
                  (unsigned long)(start->rflags & m));
         if ((n->regs.mxcsr & ~0x3fu) != (v->regs.mxcsr & ~0x3fu)) DIFF(" mxcsr %#x vs %#x", n->regs.mxcsr, v->regs.mxcsr);
+        compare_x87(in, n->regs.fx, v->regs.fx, what, sizeof what, &at, &bad);
         for (int i = 0; i < 16; ++i)
             if (memcmp(n->regs.xmm[i], v->regs.xmm[i], 16)) {
                 uint64_t a[2], c[2];
@@ -651,7 +900,12 @@ static int compare(const Insn *in, const Regs *start, const Outcome *n, const Ou
                      (unsigned long)c[0]);
             }
     }
-    if (memcmp(n->memory, v->memory, DATA_BYTES)) {
+    // This CPU stores an m80 (FSTP, FBSTP) as eight bytes and then two: across into the guard page
+    // it stores the first eight before it faults. The IR stores all or nothing (refactor/37-ir.md,
+    // "x87").
+    int split_m80 = n->signal == SIGSEGV && v->signal == SIGSEGV && program_has_x87 &&
+                    !memcmp(n->memory, v->memory, DATA_BYTES - 16);
+    if (!split_m80 && memcmp(n->memory, v->memory, DATA_BYTES)) {
         size_t k = 0;
         while (n->memory[k] == v->memory[k]) ++k;
         DIFF(" memory at %#lx: %02x vs %02x", (unsigned long)(DATA + k), n->memory[k], v->memory[k]);
@@ -714,6 +968,13 @@ int main(void) {
         o = *end == ',' ? end + 1 : end + strlen(end);
     }
 
+    unsigned x87_first = 0, x87_count = 0;
+    for (unsigned k = 0; k < SPEC_COUNT; ++k)
+        if (specs[k].flags & G_X87) {
+            if (!x87_count) x87_first = k;
+            ++x87_count;
+        }
+
     IrBlock b;
     ir_block_init(&b, &x86_ir_guest);
     IrInterp interp;
@@ -731,19 +992,25 @@ int main(void) {
         // values of the state it knows, the writes it has not put, the dead ones it drops) has to
         // be right too. Only instructions that leave no flag undefined come before the last, and
         // none that ends a block.
-        Insn seq[4];
+        Insn seq[5];
         unsigned n = 1;
         seq[0] = in;
-        if (rn(4) == 0 && plain(&in))
-            for (unsigned want = 2 + rn(3); n < want;) {
+        // An x87 instruction mostly comes with others of its kind (and a transcendental one, which
+        // compares loosely, alone).
+        int x87 = (spec->flags & G_X87) != 0;
+        if (rn(4) == 0 && plain(&in) && !x87_transcendental(&in.d, in.bytes) && !getenv("IR_DIFF_SINGLE"))
+            for (unsigned want = 2 + rn(3), tries = 0; n < want && tries < 100; ++tries) {
                 Insn next;
-                if (make(&specs[rn(SPEC_COUNT)], &next) || !plain(&next)) continue;
+                const Spec *other = &specs[rn(SPEC_COUNT)];
+                if (x87 && rn(4) && only_count) other = &specs[only[rn(only_count)]];
+                else if (x87 && rn(4)) other = &specs[x87_first + rn(x87_count)];
+                if (make(other, &next) || !plain(&next) || x87_transcendental(&next.d, next.bytes)) continue;
                 seq[n++] = next;
             }
         if (n > 1 && rn(2)) { // the last may be anything
             Insn last;
             if (!make(&specs[rn(SPEC_COUNT)], &last) && !(last.spec->flags & (G_BRANCH | G_STACK_FLAGS)) &&
-                !(last.d.map == 1 && last.d.opcode == 0xae))
+                !(last.d.map == 1 && last.d.opcode == 0xae) && !x87_transcendental(&last.d, last.bytes))
                 seq[n++] = last;
         }
         program_len = 0;
@@ -760,6 +1027,13 @@ int main(void) {
         start.mxcsr = 0x1f80 | (rn(4) == 0 ? 0x40 : 0) | (rn(4) == 0 ? 0x8000 : 0);
         if ((spec->flags & G_ROUND) && n == 1) start.mxcsr |= (uint32_t)rn(4) << 13;
         for (int r = 0; r < 16; ++r) random_xmm(start.xmm[r]);
+        int any_x87 = 0;
+        for (unsigned j = 0; j < n; ++j) any_x87 |= (seq[j].spec->flags & G_X87) != 0;
+        program_has_x87 = any_x87;
+        if (any_x87) random_x87(&start);
+        else x86_x87_init(start.fx);
+        memcpy(start.fx + 24, &start.mxcsr, 4);
+        if (x87_transcendental(&in.d, in.bytes)) x87_domain(&in, &start);
         for (unsigned j = 0; j < DATA_BYTES; j += 8) {
             if (spec->flags & G_FLOAT) random_float_lane(data_start + j, rn(2) ? 4 : 8);
             else {
@@ -768,7 +1042,11 @@ int main(void) {
             }
         }
         memcpy(data, data_start, DATA_BYTES);
-        for (unsigned j = n; j-- > 0;) aim(&seq[j], &start); // the first one's aim wins
+        uint64_t ea = 0;
+        for (unsigned j = n; j-- > 0;) { // the first one's aim wins
+            ea = aim(&seq[j], &start);
+            if (ea && (seq[j].spec->flags & G_X87)) x87_operand(&seq[j], ea);
+        }
         memcpy(data_start, data, DATA_BYTES); // POPF's flags, written by aim
         if (verbose > 1) {
             print_program();
@@ -791,7 +1069,26 @@ int main(void) {
                     memcpy(x, start.xmm[r], 16);
                     fprintf(stderr, "  xmm%d %016lx%016lx\n", r, (unsigned long)x[1], (unsigned long)x[0]);
                 }
-                ir_print(&b, stderr);
+                if (any_x87) {
+                    uint16_t w[4];
+                    memcpy(w, start.fx, 8);
+                    fprintf(stderr, "  fcw %04x fsw %04x ftw %02x top %u\n", w[0], w[1], start.fx[4], (unsigned)(w[1] >> 11 & 7));
+                    uint16_t nf, vf;
+                    memcpy(&nf, native.regs.fx + 2, 2), memcpy(&vf, ir.regs.fx + 2, 2);
+                    fprintf(stderr, "  after: fsw %04x, the interpreter's %04x\n", nf, vf);
+                    for (int r = 0; r < 8; ++r) {
+                        uint64_t sig;
+                        uint16_t se;
+                        memcpy(&sig, start.fx + 32 + 16 * r, 8), memcpy(&se, start.fx + 40 + 16 * r, 2);
+                        fprintf(stderr, "  st%d %04x:%016lx\n", r, se, (unsigned long)sig);
+                    }
+                }
+                if (ea >= DATA && ea + 16 <= GUARD) {
+                    fprintf(stderr, "  memory at %#lx:", (unsigned long)ea);
+                    for (int j = 0; j < 16; ++j) fprintf(stderr, " %02x", data_start[ea - DATA + (unsigned)j]);
+                    fprintf(stderr, "\n");
+                }
+                if (atoi(getenv("IR_DIFF_PRINT")) > 1) ir_print(&b, stderr);
             }
             ++mismatches;
             ++per_spec_bad[k];
@@ -803,6 +1100,8 @@ int main(void) {
                     specs[k].reg, per_spec_bad[k], per_spec_runs[k]);
     printf("%u instructions (%u kinds) against this CPU, %u faulted natively (%u of the interpreter's on the host), %u differ\n",
            run, SPEC_COUNT, faults, abandoned, mismatches);
+    printf("%u transcendental x87 instructions, %u of their results within 2^-60 but not equal\n", transcendental_runs,
+           transcendental_inexact);
     if (mismatches) ++check_failures;
     ir_interp_destroy(&interp);
     ir_block_destroy(&b);

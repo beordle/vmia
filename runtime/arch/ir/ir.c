@@ -135,6 +135,14 @@ IrValue ir_cmpxchg(IrBlock *b, IrValue addr, IrValue expected, IrValue replaceme
     return emit(b, IR_CMPXCHG, ir_value_type(b, expected), IR_VOID, flags, addr, expected, replacement, 0);
 }
 
+void ir_load_state(IrBlock *b, IrValue addr, uint32_t offset, uint32_t bytes, unsigned flags) {
+    emit(b, IR_LOAD_STATE, IR_VOID, IR_VOID, flags, addr, IR_NONE, IR_NONE, IR_STATE_SPAN(offset, bytes));
+}
+
+void ir_store_state(IrBlock *b, IrValue addr, uint32_t offset, uint32_t bytes, IrValue cond, unsigned flags) {
+    emit(b, IR_STORE_STATE, IR_VOID, IR_VOID, flags, addr, cond, IR_NONE, IR_STATE_SPAN(offset, bytes));
+}
+
 IrValue ir_vec(IrBlock *b, IrOpcode op, unsigned lane_log2, IrValue x, IrValue y) {
     return emit(b, op, IR_V128, IR_VOID, lane_log2, x, y, IR_NONE, 0);
 }

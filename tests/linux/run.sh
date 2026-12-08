@@ -51,6 +51,7 @@ sh "$runtime/tools/build_linux.sh" "$out"
 "${CC:-cc}" -O1 "$here/tty.c" -o "$out/tty_host"
 # Stops and continues of a process group that forks, for the guest and the host.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/stop_stress.c" -o "$out/stop_stress"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/x87.c" -o "$out/x87"
 "${CC:-cc}" -O1 "$here/stop_stress.c" -o "$out/stop_stress_host"
 # The loopback and identity program, for the guest, and for the host to play a host process outside the instance.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/loopback.c" -o "$out/loopback"
@@ -283,6 +284,12 @@ done
 # threads, fork, exec, signals and faults included, with no translator.
 expect shadow-interp-smoke 0 timeout 120 $run --debug interp --cpu x86-64-v2 -e SMOKE_ENV=yes --root / "$out/smoke"
 expect_line shadow-interp-smoke stdout PASSED
+# The x87 (x87.c): natively, as the shadow engine runs it (natively too), and through the IR's
+# helpers (arch/x86_64/x87.h): arithmetic, the transcendental functions, #MF and its frame.
+expect x87-host 0 "$out/x87"
+expect shadow-x87 0 $run --root / "$out/x87"
+expect shadow-interp-x87 0 timeout 120 $run --debug interp --cpu x86-64-v2 --root / "$out/x87"
+expect_line shadow-interp-x87 stdout PASSED
 expect "shadow-spawn" 0 $run --root / "$out/spawn"
 expect_line "shadow-spawn" stdout PASSED
 
@@ -1099,6 +1106,11 @@ if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
     expect "shadow-interp-rootfs-ls" 0 timeout 120 $run --debug interp --cpu x86-64-v2 --root $VMIA_TEST_ROOTFS \
         /bin/busybox sh -c 'ls / | wc -l'
     expect_line "shadow-interp-rootfs-ls" stdout "$(ls "$VMIA_TEST_ROOTFS" | wc -l)"
+    # busybox's floating point is the x87's (long double): printf and awk under the interpreter.
+    expect "shadow-interp-rootfs-x87" 0 timeout 120 $run --debug interp --cpu x86-64-v2 --root $VMIA_TEST_ROOTFS \
+        /bin/busybox sh -c "busybox printf '%.3f\\n' 3.14159; busybox awk 'BEGIN{print 1/3, sqrt(2), exp(1), sin(1)}'"
+    expect_line "shadow-interp-rootfs-x87" stdout 3.142
+    expect_line "shadow-interp-rootfs-x87" stdout "0.333333 1.41421 2.71828 0.841471"
     # An interactive busybox sh with job control, on the terminal the worker runs on and on a
     # pseudo-terminal the guest makes (tty.c, from an overlay over the rootfs): ^C ends its
     # foreground "sleep 100", and the shell prompts again and runs the next command; ^Z stops it.
