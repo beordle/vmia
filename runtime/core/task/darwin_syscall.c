@@ -2026,14 +2026,16 @@ void kernel_darwin_poll_mach(KernelTask *task, const GuestHost *host, const Darw
         state->poll_mach_again = 0;
         for (size_t i = 0; i < state->port_slots; ++i) {
             DarwinPort *port = darwin_port_at(state, i);
-            if (port->channel_owner != task->process->pid || port->message_count >= port->queue_limit ||
+            // XNU allows send-once replies to bypass MACH_PORT_QLIMIT_ZERO (0).
+            uint32_t limit = port->queue_limit ? port->queue_limit : 1;
+            if (port->channel_owner != task->process->pid || port->message_count >= limit ||
                 !kernel_channel_ready(state->channels, port->channel)) continue;
             if (!message) message = malloc(capacity);
             if (!message) {
                 state->poll_mach_again = 0;
                 break;
             }
-            while (port->message_count < port->queue_limit) {
+            while (port->message_count < limit) {
                 KernelChannelObjects objects = {0};
                 int64_t length = kernel_channel_receive_objects(state->channels, port->channel, message, capacity, task,
                                                                  &objects);
