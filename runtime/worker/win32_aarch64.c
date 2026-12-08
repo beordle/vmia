@@ -35,6 +35,7 @@
 #include "core/task/sys_task.h"
 #include "core/task/task.h"
 #include "core/task/vdso.h"
+#include "core/task/execve.h"
 #include "../arch/aarch64/insn_isa.h"
 #include "../engine/shadow/aarch64.h"
 #include "../engine/shadow/gdb_rsp.h"
@@ -153,6 +154,7 @@ static void fatal_signal(uint64_t guest_pc, uint64_t address, int signal, const 
 }
 
 static void raise_window_fault(AArch64ThreadState *state, int signal, int code, uint64_t guest_address);
+static void end_at_safe_point(AArch64ThreadState *state) __attribute__((noreturn));
 
 // Code translated from shared mappings is not watched yet (no protect_shared): pending a run of
 // the aarch64 cases on Windows ARM64 hardware (runtime/refactor/19-layout.md 2.1). A guest window's
@@ -177,6 +179,7 @@ static AArch64ShadowHost shadow_host = {
     .wake = wake_engine,
     .task = task_of_state,
     .fatal = fatal_signal,
+    .ended = end_at_safe_point,
 };
 
 // ---- Kicks: a thread in translated code to its safe point --------------------------------------
@@ -312,38 +315,55 @@ static void set_entry_state(WinThread *thread, GuestAddress entry, GuestAddress 
     thread->arch.tls = 0;
 }
 
-// execve: everything that can fail is done before the old program goes. On success the thread
-// continues at thread->start_pc with the new program's registers.
-static int64_t exec_guest(WinThread *thread, const uint64_t args[6]) {
-    if (windows_thread_count() != 1) return -LINUX_EBUSY; // Linux ends the other threads; this worker cannot yet
-    WindowsImage *image = &win_engine.image;
-    KernelProgram program = {0};
-    int error = kernel_exec_copy(&win_engine.kernel_files, &image->memory, args[0], args[1], args[2], &program.exec);
-    if (!error) error = kernel_program_prepare(&win_engine.kernel_files, GUEST_AARCH64, &program);
+// execve is core's (core/task/execve.h, refactor/35-exec-phases.md): its other threads end at their
+// safe points or as their calls return (end_at_safe_point, aarch64_shadow_handle_syscall); this
+// worker says how the image is built and replaced. On success the thread continues at
+// thread->start_pc with the new program's registers.
+typedef struct WorkerExec {
+    WinThread *thread;
     WindowsImage candidate;
     GuestAddress entry, sp;
     // A program that needs the old one's addresses (a static program linked where this one is) is
     // built once the old one is gone, past the point of no return (windows_image_exec_overlaps).
-    int replace = !error && windows_image_exec_overlaps(&program, image);
-    if (!error && !replace) error = windows_image_exec_build(&win_loader, &program, image, &candidate, &entry, &sp);
-    if (error) {
-        kernel_program_release(&program);
-        return error;
-    }
+    int deferred;
+} WorkerExec;
+
+// KernelExecHost.build: the new image beside the old one, whose stack it takes.
+static int exec_build(void *context, KernelTask *task, KernelProgram *program) {
+    (void)task;
+    WorkerExec *exec = context;
+    WindowsImage *image = &win_engine.image;
+    exec->deferred = windows_image_exec_overlaps(program, image);
+    if (exec->deferred) return 0;
+    return windows_image_exec_build(&win_loader, program, image, &exec->candidate, &exec->entry, &exec->sp);
+}
+
+// KernelExecHost.replace: the engine forgets the old program's code, the new image replaces the old.
+static int exec_replace(void *context, KernelTask *task, KernelProgram *program) {
+    (void)task;
+    WorkerExec *exec = context;
+    WindowsImage *image = &win_engine.image;
     for (size_t index = 0; index < image->memory.region_count; ++index)
         aarch64_shadow_invalidate(win_engine.shadow, image->memory.regions[index].start.value, (size_t)image->memory.regions[index].size);
     aarch64_shadow_invalidate(win_engine.shadow, image->memory.stack.start.value, (size_t)image->memory.stack.size);
-    if (replace) {
+    if (exec->deferred) {
         windows_image_exec_clear(image);
-        // As Linux, a failure from here on ends the process with SIGSEGV.
-        if (windows_image_exec_build(&win_loader, &program, image, &candidate, &entry, &sp)) ExitProcess(139);
+        int error = windows_image_exec_build(&win_loader, program, image, &exec->candidate, &exec->entry, &exec->sp);
+        if (error) return error;
     }
-    windows_image_exec_commit(image, &candidate, &win_engine.program, &program, &win_engine.mounts.vfs,
-                              &win_engine.files, &thread->guest.task);
+    windows_image_exec_commit(image, &exec->candidate, &win_engine.program, program, &win_engine.mounts.table.vfs);
     win_engine.process.vdso_sigreturn = guest_vdso_arm64_sigreturn(image->vdso).value;
-    thread->guest.clear_tid = 0;
-    set_entry_state(thread, entry, sp);
+    exec->thread->guest.clear_tid = 0;
+    set_entry_state(exec->thread, exec->entry, exec->sp);
     return 0;
+}
+
+static const KernelExecHost exec_host = {.build = exec_build, .replace = exec_replace};
+
+static int64_t exec_guest(WinThread *thread, const uint64_t args[6]) {
+    WorkerExec exec = {.thread = thread};
+    return kernel_execve(&thread->guest.task, &win_engine.kernel_files, &win_engine.image.memory, args, &exec_host,
+                         &exec);
 }
 
 // ---- System calls -------------------------------------------------------------------------------
@@ -539,6 +559,12 @@ static _Noreturn void exit_guest(WinThread *thread, GuestSyscallResult result) {
     ExitThread(0);
 }
 
+// AArch64ShadowHost.ended: at its safe point, with win_engine.lock held, the thread's process ends it
+// (another thread's execve).
+static void end_at_safe_point(AArch64ThreadState *state) {
+    exit_guest((WinThread *)state, (GuestSyscallResult){.exited = GUEST_EXIT_THREAD});
+}
+
 // The thread's system call, `next_pc` after its SVC. core/ runs it and ends it
 // (kernel_syscall_exit) in a GuestContext of the thread's state: the result, a restart, signal
 // handlers; the state and the pc to continue at come back from it. A successful execve set the
@@ -560,12 +586,15 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     GuestSyscallResult result = linux_aarch64_syscall(task, &win_guest_host, &call);
     if (result.exited) exit_guest(thread, result);
     uint64_t pc;
-    if (call.number == 221 && result.value == 0 && !result.seccomp_blocked) {
+    if (call.number == 221 && result.value == 0 && !result.seccomp_blocked && !task->exiting) {
         pc = thread->start_pc;
     } else {
         if (kernel_syscall_exit(task, call.number, result.value))
             kernel_signal_park(task, &regs); // the process is frozen (kernel_signal_freeze)
         task->regs = NULL;
+        // Another thread's execve ends this one (kernel_exec_end_threads), or its own failed past
+        // the point of no return.
+        if (task->exiting) exit_guest(thread, (GuestSyscallResult){.exited = GUEST_EXIT_THREAD});
         pc = aarch64_shadow_load_context(arch_state, &regs);
     }
     uintptr_t shadow = aarch64_shadow_enter_locked(win_engine.shadow, arch_state, pc);
@@ -669,7 +698,7 @@ static void thread_state(void *host, KernelTask *task, uint64_t *tls, uint64_t *
 
 static const WindowsSnapshotProcess snapshot_process = {
     .process = &win_engine.process, .files = &win_engine.kernel_files, .image = &win_engine.image,
-    .proc = &win_engine.mounts.vfs.proc, .program = &win_engine.program, .cpu = &win_engine.cpu,
+    .proc = &win_engine.mounts.table.vfs.proc, .program = &win_engine.program, .cpu = &win_engine.cpu,
     .isa = &win_engine.isa, .thread_state = thread_state};
 
 // The process's first thread runs guest code from its start_pc, the others started already
@@ -840,12 +869,12 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
         failure = windows_mounts_mount(&win_engine.mounts, &win_engine.kernel_files, &win_engine.files, GUEST_AARCH64,
                                        &win_engine.image.memory, win_vfs_pid, win_vfs_ppid, &win_arm64_hooks);
     if (failure) return reject(failure);
-    win_engine.mounts.vfs.proc.cpu_features = win_engine.cpu_features;
+    win_engine.mounts.table.vfs.proc.cpu_features = win_engine.cpu_features;
     // The snapshot has the descriptors, the standard streams among them, and the CPU.
     if (restoring_snapshot) return restore_guest(options);
     if (windows_files_install_standard(&win_engine.files, &win_arm64_hooks))
         return reject("cannot duplicate worker standard streams");
-    int error = windows_image_open_program(&win_loader, options, &win_engine.kernel_files, &win_engine.mounts.vfs,
+    int error = windows_image_open_program(&win_loader, options, &win_engine.kernel_files, &win_engine.mounts.table.vfs,
                                            &win_engine.program);
     if (error) {
         char words[48];

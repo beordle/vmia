@@ -50,27 +50,23 @@ static WindowsHostMount *host_root(WindowsMounts *mounts) {
     return NULL;
 }
 
-// A host directory; an immutable one through an index of it (core/fs/indexfs.h).
-static KernelMount *mount_host(WindowsMounts *mounts, WindowsHostMount *host, KernelFiles *files) {
-    if (windows_dir_fs_adopt(&host->fs, host->root, mounts->block)) return NULL;
+// A host directory as a layer, with the flags of its mount; an immutable one through an index of
+// it (core/fs/indexfs.h). 0, or -1 when it cannot be.
+static int open_host(WindowsMounts *mounts, WindowsHostMount *host, KernelFsLayer *layer, unsigned *flags) {
+    if (windows_dir_fs_adopt(&host->fs, host->root, mounts->block)) return -1;
     kernel_hostfs_init(&host->hostfs, &windows_dir_fs_hostfs, &host->fs, windows_dir_fs_root(&host->fs), NULL,
                        mounts->block);
-    KernelFsLayer layer = {kernel_hostfs_ops(&host->hostfs), &host->hostfs, windows_dir_fs_root(&host->fs)};
+    *layer = (KernelFsLayer){kernel_hostfs_ops(&host->hostfs), &host->hostfs, windows_dir_fs_root(&host->fs)};
     if (host->immutable) {
-        if (kernel_indexfs_init_layer(&host->index, layer)) return NULL;
-        layer = (KernelFsLayer){kernel_indexfs_ops_of(&host->index), &host->index, kernel_indexfs_root(&host->index)};
+        if (kernel_indexfs_init_layer(&host->index, *layer)) return -1;
+        *layer = (KernelFsLayer){kernel_indexfs_ops_of(&host->index), &host->index, kernel_indexfs_root(&host->index)};
     }
-    return kernel_files_mount(files, host->path, layer.ops, layer.fs, layer.root,
-                              host->read_only ? KERNEL_MOUNT_READ_ONLY : 0);
+    *flags = host->read_only ? KERNEL_MOUNT_READ_ONLY : 0;
+    return 0;
 }
 
-static KernelMount *mount_root(WindowsMounts *mounts, KernelFiles *files) {
-    if (host_root(mounts)) return mount_host(mounts, host_root(mounts), files);
-    if ((!mounts->rootfs || (mounts->rootfs_writable && !mounts->rootfs_upper)) &&
-        kernel_tmpfs_attach(&mounts->empty_root, NULL, "/"))
-        return NULL;
-    if (!mounts->rootfs)
-        return kernel_files_mount(files, "/", &kernel_tmpfs_ops, &mounts->empty_root, (KernelFsNode){0}, 0);
+// The pack as the root's layer (core/fs/imagefs.h). 0, or -1 when it is not one.
+static int open_pack(WindowsMounts *mounts, KernelFsLayer *layer) {
     LARGE_INTEGER size;
     // A section that may execute where the pack's handle allows it: copy-on-write views of it are what
     // the loader maps the pack's programs and libraries with (KernelImageFs.host_file, core/task/image.h).
@@ -87,61 +83,58 @@ static KernelMount *mount_root(WindowsMounts *mounts, KernelFiles *files) {
     if (!views && section) CloseHandle(section);
     if (!mounts->rootfs_view || kernel_imagefs_init(&mounts->image, mounts->rootfs_view, (size_t)size.QuadPart)) {
         if (views) CloseHandle(section);
-        return NULL;
+        return -1;
     }
     // Kept open for as long as the worker runs, as the view is.
     if (views) mounts->image.host_file = (int64_t)(uintptr_t)section;
-    KernelFsLayer image = {kernel_indexfs_ops_of(&mounts->image.index), &mounts->image.index,
-                           kernel_imagefs_root(&mounts->image)};
-    if (!mounts->rootfs_writable)
-        return kernel_files_mount(files, "/", image.ops, image.fs, image.root, KERNEL_MOUNT_READ_ONLY);
-    KernelFsLayer upper = {&kernel_tmpfs_ops, &mounts->empty_root, {0, 0}};
-    if (mounts->rootfs_upper) {
-        if (windows_dir_fs_adopt(&mounts->upper, mounts->rootfs_upper, mounts->block)) return NULL;
-        kernel_hostfs_init(&mounts->upper_host, &windows_dir_fs_hostfs, &mounts->upper,
-                           windows_dir_fs_root(&mounts->upper), NULL, mounts->block);
-        upper = (KernelFsLayer){kernel_hostfs_ops(&mounts->upper_host), &mounts->upper_host,
-                                windows_dir_fs_root(&mounts->upper)};
-    }
-    if (kernel_overlayfs_init(&mounts->overlay, upper, &image, 1)) return NULL;
-    return kernel_files_mount(files, "/", &kernel_overlayfs_ops, &mounts->overlay,
-                              kernel_overlayfs_root(&mounts->overlay), 0);
+    *layer = (KernelFsLayer){kernel_indexfs_ops_of(&mounts->image.index), &mounts->image.index,
+                             kernel_imagefs_root(&mounts->image)};
+    return 0;
 }
 
 int windows_mounts_join(WindowsMounts *mounts, struct Instance *instance) {
     // A FIFO marker of a host directory is the instance's FIFO from now on.
     mounts->upper_host.instance = instance;
     for (size_t index = 0; index < mounts->host_count; ++index) mounts->host[index].hostfs.instance = instance;
-    int error = kernel_builtin_join(&mounts->vfs, instance);
-    if (!error && mounts->empty_root.store) error = kernel_tmpfs_attach(&mounts->empty_root, instance, "/");
-    return error;
+    return kernel_mount_table_join(&mounts->table, instance);
 }
 
+// The sources as core's plan (core/fs/mount_plan.h), which builds the table around them.
 const char *windows_mounts_mount(WindowsMounts *mounts, KernelFiles *files, GuestFdTable *table, GuestMachine machine,
                                  const GuestMemory *memory, int64_t (*get_pid)(void), int64_t (*get_ppid)(void),
                                  const KernelBlockHooks *block) {
     mounts->block = block;
     if (kernel_files_init(files, table, machine, block)) return "cannot allocate the filesystem context";
-    KernelMount *root = mount_root(mounts, files);
-    if (!root)
-        return host_root(mounts) ? "the root host directory is not a directory"
-               : mounts->rootfs  ? "invalid read-only Linux rootfs pack"
-                                 : "cannot mount the root file system";
-    // /tmp is a tmpfs where the root cannot hold it: a pack, or the root's own tmpfs. A host
-    // directory at "/" holds it, as the Linux worker's root does.
-    kernel_builtin_init(&mounts->vfs, machine,
-                        KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE |
-                        (host_root(mounts) ? 0 : KERNEL_BUILTIN_TMP) | KERNEL_BUILTIN_IDENTITY,
-                        memory, table, windows_get_random, get_pid, get_ppid);
-    if (kernel_builtin_mount(&mounts->vfs, files)) return "cannot mount the kernel's file systems";
-    // kernel_files_mount keeps the table sorted: find the root again.
-    for (unsigned index = 0; index < files->fs->mount_count; ++index)
-        if (!strcmp(files->fs->mounts[index].prefix, "/")) files->fs->mounts[index].fallback = &mounts->vfs.etc;
+    KernelMountPlan plan = {0};
+    KernelMountPlanDir dirs[WINDOWS_WORKER_MOUNTS];
+    WindowsHostMount *root = host_root(mounts);
+    if (root) {
+        if (open_host(mounts, root, &plan.root, &plan.root_flags)) return "the root host directory is not a directory";
+        plan.root_is_host = 1;
+    } else if (mounts->rootfs) {
+        if (open_pack(mounts, &plan.root)) return "invalid read-only Linux rootfs pack";
+        plan.root_flags = KERNEL_MOUNT_READ_ONLY;
+        if (mounts->rootfs_upper) {
+            if (windows_dir_fs_adopt(&mounts->upper, mounts->rootfs_upper, block)) return "cannot open the upper layer";
+            kernel_hostfs_init(&mounts->upper_host, &windows_dir_fs_hostfs, &mounts->upper,
+                               windows_dir_fs_root(&mounts->upper), NULL, block);
+            plan.upper = KERNEL_MOUNT_UPPER_DIR;
+            plan.upper_dir = (KernelFsLayer){kernel_hostfs_ops(&mounts->upper_host), &mounts->upper_host,
+                                             windows_dir_fs_root(&mounts->upper)};
+        } else if (mounts->rootfs_writable) {
+            plan.upper = KERNEL_MOUNT_UPPER_TMPFS;
+        }
+    }
     for (size_t index = 0; index < mounts->host_count; ++index) {
         WindowsHostMount *host = &mounts->host[index];
-        if (host != host_root(mounts) && !mount_host(mounts, host, files)) return "cannot mount a host directory";
+        if (host == root) continue;
+        KernelMountPlanDir *dir = &dirs[plan.dir_count++];
+        dir->path = host->path;
+        if (open_host(mounts, host, &dir->layer, &dir->flags)) return "cannot mount a host directory";
     }
-    return NULL;
+    plan.dirs = dirs;
+    const KernelMountProcess process = {machine, memory, table, windows_get_random, get_pid, get_ppid};
+    return kernel_mount_table_build(&mounts->table, &plan, files, &process, NULL);
 }
 
 int windows_mounts_inherit(const WindowsMounts *mounts, WindowsSnapshot *snapshot, WindowsMountsRecord *record) {

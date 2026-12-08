@@ -1881,7 +1881,9 @@ int kernel_tmpfs_store_check(const KernelTmpStore *store) {
 
 // The mount named `name` of the store, made with an empty root when the store has none: its
 // index, or a negative Linux errno. Under the lock.
-static int find_mount(KernelTmpFs *fs, const char *name, int make, uint32_t device) {
+// The mount of the store named `name`; with `make`, made when there is none, its root `root`'s
+// owner, permissions and times if given (kernel_tmpfs_attach_as), else root's with mode 01777.
+static int find_mount(KernelTmpFs *fs, const char *name, int make, uint32_t device, const KernelStat *root_as) {
     KernelTmpStore *store = fs->store;
     int free_slot = -1;
     for (int index = 0; index < KERNEL_TMPFS_MOUNTS; ++index) {
@@ -1902,28 +1904,37 @@ static int find_mount(KernelTmpFs *fs, const char *name, int make, uint32_t devi
         mount->name[0] = 0;
         return -LINUX_ENOSPC;
     }
-    node_at(fs, root)->uid = node_at(fs, root)->gid = 0;
+    Node *top = node_at(fs, root);
+    top->uid = top->gid = 0;
+    if (root_as) {
+        top->uid = root_as->uid;
+        top->gid = root_as->gid;
+        top->mode = MODE_DIRECTORY | (root_as->mode & 07777);
+        top->atime = root_as->atime;
+        top->mtime = root_as->mtime;
+        top->ctime = root_as->ctime;
+    }
     mount->root = root; // the mount holds the root's reference
     return free_slot;
 }
 
 static int setup(KernelTmpFs *fs, KernelTmpStore *store, Instance *instance, KernelProcessTable *table,
-                 const char *name, uint32_t device) {
+                 const char *name, uint32_t device, const KernelStat *root_as) {
     *fs = (KernelTmpFs){.store = store, .table = table, .instance = instance};
     if (!table) kernel_mutex_init(&fs->lock);
     lock(fs);
-    int mount = find_mount(fs, name, 1, device);
+    int mount = find_mount(fs, name, 1, device, root_as);
     unlock(fs);
     if (mount < 0) return mount;
     fs->mount = (uint32_t)mount;
     return 0;
 }
 
-int kernel_tmpfs_init(KernelTmpFs *fs) {
+static int init_as(KernelTmpFs *fs, const KernelStat *root_as) {
     KernelTmpStore *store = calloc(1, sizeof(*store));
     if (!store) return -LINUX_ENOMEM;
     kernel_tmpfs_store_format(store);
-    int error = setup(fs, store, NULL, NULL, "tmpfs", next_device++);
+    int error = setup(fs, store, NULL, NULL, "tmpfs", next_device++, root_as);
     if (error) {
         free(store);
         return error;
@@ -1931,6 +1942,8 @@ int kernel_tmpfs_init(KernelTmpFs *fs) {
     fs->owns_store = 1;
     return 0;
 }
+
+int kernel_tmpfs_init(KernelTmpFs *fs) { return init_as(fs, NULL); }
 
 // Lets go of a tmpfs of the process's own that nothing is open on.
 static void leave(KernelTmpFs *fs) {
@@ -1956,13 +1969,17 @@ int kernel_tmpfs_destroy(KernelTmpFs *fs) {
 }
 
 int kernel_tmpfs_attach(KernelTmpFs *fs, Instance *instance, const char *name) {
+    return kernel_tmpfs_attach_as(fs, instance, name, NULL);
+}
+
+int kernel_tmpfs_attach_as(KernelTmpFs *fs, Instance *instance, const char *name, const KernelStat *root) {
     const KernelBlockHooks *block = fs->store ? fs->block : NULL;
     int shared = instance && instance->tmpfs && instance->processes;
     if (fs->store && !shared) return 0;
     // Its names are another store's now: the cache knows them by the same file system.
     int error = kernel_tmpfs_destroy(fs);
     if (error) return error;
-    error = shared ? setup(fs, instance->tmpfs, instance, instance->processes, name, 0) : kernel_tmpfs_init(fs);
+    error = shared ? setup(fs, instance->tmpfs, instance, instance->processes, name, 0, root) : init_as(fs, root);
     if (error) return error;
     if (!shared) snprintf(mount_of(fs)->name, sizeof(mount_of(fs)->name), "%s", name);
     fs->block = block;
@@ -1979,7 +1996,7 @@ int kernel_tmpfs_memfd_create(Instance *instance, GuestFdTable *files, const Gue
 
     KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance};
     lock(&view);
-    int mount = find_mount(&view, "/dev/shm", 1, 0);
+    int mount = find_mount(&view, "/dev/shm", 1, 0, NULL);
     GuestFdResource resource = {0};
     if (mount < 0) error = mount;
     else {
@@ -2011,7 +2028,7 @@ int kernel_tmpfs_text_create(Instance *instance, const void *text, size_t size, 
     if (!instance || !instance->tmpfs || !instance->tmpfs_rights_views || !instance->objects) return 0;
     KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance};
     lock(&view);
-    int mount = find_mount(&view, "/dev/shm", 1, 0), error = mount < 0 ? mount : 0;
+    int mount = find_mount(&view, "/dev/shm", 1, 0, NULL), error = mount < 0 ? mount : 0;
     KernelTmpFs *fs = error ? NULL : &instance->tmpfs_rights_views[mount];
     if (fs && !fs->store) {
         *fs = view;
@@ -2065,7 +2082,7 @@ static KernelTmpFs *segment_fs(Instance *instance, KernelTmpFs *view, int mount,
     }
     *view = (KernelTmpFs){.store = instance->tmpfs, .table = instance->processes, .instance = instance};
     lock(view);
-    if (mount < 0) mount = find_mount(view, name, make, 0);
+    if (mount < 0) mount = find_mount(view, name, make, 0, NULL);
     else if (mount >= KERNEL_TMPFS_MOUNTS || !instance->tmpfs->mounts[mount].name[0]) mount = -LINUX_ENOENT;
     if (mount < 0) {
         *error = mount;

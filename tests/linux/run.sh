@@ -1238,6 +1238,22 @@ if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
     expect "shadow-overlay-identity" 0 overlay /bin/sh -c 'cat /etc/hostname; echo x > /etc/hostname || echo refused'
     expect_line "shadow-overlay-identity" stdout vmia
     expect_line "shadow-overlay-identity" stdout refused
+    # The mount table is core's, the same on every host (core/fs/mount_plan.h): a host directory
+    # root keeps its own /tmp (in the upper layer here; read-only on a read-only root), and the
+    # kernel's file systems are there whatever the root.
+    expect "shadow-mount-table" 0 overlay /bin/sh -c '
+        echo t > /tmp/mount-table && echo tmp-written
+        test -c /dev/ptmx && test -d /dev/pts && echo pts
+        test -d /sys/kernel/tracing && echo tracing
+        test -d /dev/shm && test -r /proc/self/status && echo kernel'
+    expect_line "shadow-mount-table" stdout tmp-written
+    expect_line "shadow-mount-table" stdout pts
+    expect_line "shadow-mount-table" stdout tracing
+    expect_line "shadow-mount-table" stdout kernel
+    expect "shadow-mount-table-upper" 0 test -f "$upper/tmp/mount-table"
+    expect "shadow-mount-table-ro" 0 $run --root $VMIA_TEST_ROOTFS:ro /bin/sh -c \
+        'echo t > /tmp/mount-table 2>/dev/null || echo tmp-read-only'
+    expect_line "shadow-mount-table-ro" stdout tmp-read-only
     # Users (refactor/15-credentials.md): root adds one, su becomes it, and it meets the
     # permission bits; the owners stay in the upper layer for the next run.
     expect "shadow-overlay-users" 0 overlay /bin/sh -c '

@@ -65,6 +65,32 @@ vfork 本身不算等待：子进程就在父线程上跑（`core/task/vfork.h`�
   - `kernel_exec_started` 在进程运行内核的那个线程上调（M:1 下就是调度器）。原生宿主总是当场回答，不用这一套。测试：`tests/core/test_exec_start.c`。
 - 前提：`start_exec` 开始之前，进程什么都没有提交。今天的 `kernel_exec_record_start` 已经把"可失败的、不需要宿主的"放在前面（它的注释写着 point of no return）。
 
+### 3.1 一处编排：`kernel_execve`
+
+上面的阶段顺序、每段失败之后怎么办，都是 Linux 的语义，所以只写一次，在 `core/task/execve.c` 的 `kernel_execve` 里。宿主只给 `KernelExecHost` 的四个原语，不再自己排顺序：
+
+| 原语 | 阶段 | 做什么 | 失败时 |
+| --- | --- | --- | --- |
+| `check`（可选） | A 末尾 | 这个宿主能不能跑这个程序（Darwin AArch64 引擎：解释器必须是 ET_DYN） | 返回 errno（ENOEXEC），什么都没变 |
+| `start_elsewhere` | vfork 子进程 | 在别处起新程序：同一宿主进程里的新 guest 进程、zygote 的干净 worker，或者宿主 fork 后由本线程继续（返回 0，并交回这个进程现在的文件表） | 回答就是调用的值；没有这个原语的宿主回 ENOSYS |
+| `build`（可选） | B 之后、C 之前 | 在旧映像旁边造出新映像里可能失败的部分（Windows 的 `windows_image_exec_build`，Darwin x86-64 的新地址空间） | 返回 errno，旧映像原样 |
+| `replace` | C | 引擎丢掉旧翻译，新映像替换旧映像，线程寄存器设成新程序入口 | 进程以 SIGSEGV 结束（`kernel_signal_fatal`；单独结束的 guest 进程由 `kernel_process_end_apply` 收尾，调用返回 0 且 `task->exiting`，分发器结束线程） |
+
+C 里不属于映像的那些——`kernel_process_exec`（robust list、凭据、名字、ptable）、关 close-on-exec 描述符、重置信号处理、清 `vdso_sigreturn`——由 core 在 `replace` 之前做，宿主不再重复（原来 `windows_image_exec_commit` 和 `darwin_guest_on_exec` 各做一遍）。
+
+统一之前各宿主的差异，以及现在的样子：
+
+| 宿主 | 原来 | 现在 |
+| --- | --- | --- |
+| Linux x86-64 | 自己排 A/vfork/B/C；C 失败 `die(SIGSEGV)` | `exec_elsewhere` + `exec_replace` |
+| wasm | 自己排；C 失败 `end_request/apply` | 只有 `replace`（vfork 子进程在这里就是 fork 子进程） |
+| Windows x64 | 自己排；重叠时在 C 里 build，失败 `crash(139)`/`die` | `start_elsewhere` + `build`（重叠时推迟到 `replace`）+ `replace` |
+| Windows ARM64 | 多于一个线程就 `EBUSY`，不调 `kernel_process_exec` | 有 B 了：线程在安全点（`AArch64ShadowHost.ended`）和系统调用返回时看 `task->exiting` 结束 |
+| Darwin AArch64 | 从不结束其他线程；装载失败 `darwin_host_end(125)` | 有 B；装载失败按 Linux 以 SIGSEGV 结束 |
+| Darwin x86-64 | 多于一个线程就 `EBUSY` | 有 B：线程在安全点和系统调用返回时结束；`DarwinGuestEngine.exec` 拆成 `build`/`replace` |
+
+验证：Linux（L）和 wasm（V）在本机跑过；Windows 和 Darwin 只编译过（C、D、B、G），没有运行。多线程 execve 的对照测试是 `tests/linux/exec_wait.c`。
+
 ## 4. 被停住的线程：安全点上的字等待
 
 把 `kernel_signal_park(task, regs)` 拆成"问一次"的接口：
@@ -127,6 +153,8 @@ core 的策略不分宿主：A、B 能停下，C 不等待；被停住就返回�
      - 被 SIGKILL 时没有泄漏，check K 覆盖准备好的程序。
 3. **`kernel_signal_hold` 和 `kernel_ptrace_hold`**（已完成，见第 4 节）。纯重构，原生行为不变。测试：作业控制停止（smoke 的 SIGSTOP/SIGCONT 用例）、快照（L、M、`tests/windows/test_thread_stop.c`）、ptrace（`32-ptrace.md` 列出的测试）。
 4. **`start_exec` 的"已开始"回答**（core 侧已完成，见第 3 节 vfork 子进程）：接口和 core 的停下先做好，原生宿主不用。等 wasm 宿主（M4）真正需要时再接上。
+
+5. **execve 的编排进 core**（已完成，见第 3.1 节）：`kernel_execve` 和 `KernelExecHost`，五个 worker 都用它；Windows ARM64 和 Darwin 两个引擎因此有了 B。
 
 做完 1 到 3，core 里就不再有"在宿主里睡着等别的线程"的地方。34-wasm.md 第 7.2 节第 4 类和"现状"一段相应更新。
 
