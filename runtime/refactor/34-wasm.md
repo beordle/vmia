@@ -367,7 +367,7 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 
 ### 8.3 网络
 
-- **出网**：`core/net` 已有 SOCKS5 和 HTTP CONNECT 的握手状态机（`core/net/tunnel.h`，"Pure: no host calls"），今天由 broker 经宿主 socket 连代理（`core/net/dialer.h`）。浏览器里把这条连接换成连中继的 WebSocket，中继再转成 SOCKS5。中继是任何人都能部署的小服务。
+- **出网：已做，经 Wisp 中继**（40-wisp.md）。`--egress wss://RELAY/` 是 egress 的又一种代理（`KERNEL_PROXY_WISP`）：guest 的 TCP 连接是中继上的 Wisp 流，宿主原语 `KernelHostNet.connect_relay`，`host/wasm/host_net.c` 经导入 `vmia.net_*` 交给嵌入方（`embed/js/net.mjs`，`embed/wisp/client.mjs`）。DNS 默认 `remote:8.8.8.8/tcp`，经中继的 TCP。中继有 Node 的（`embed/wisp/server.mjs`）和 Cloudflare Worker 的（`embed/wisp/cloudflare/`）；页面用 `?wisp=` 打开。UDP（DNS 以外）没有，Wisp v1 没有半关闭。
 - **外部连进来**：中继代表实例开一个公网端口或子域名，外部连接作为子流经同一条 WebSocket 送进来，在 guest 看来就是 `accept` 到一个连接。相当于把 `-p` 端口发布（`KERNEL_LOOPBACK_PUBLISH`）的目标从宿主端口换成中继。页面自己访问 guest 里的服务，也可以由 Service Worker 拦截请求转进去（未验证）。
 - **回环已经在 core 里**（38-loopback.md）：guest 进程之间的 TCP 和 UDP 走实例自己的本地传输（`core/net/transport.h`，和 Unix socket 同一套，14-unix-sockets），名字是实例的名字表，不用宿主 socket。宿主 socket 只剩外面的流量、网关和发布端口的宿主一侧；浏览器里这三样换成中继（上两条）。`socket(AF_INET)` 今天仍会建一个宿主 socket 备用（`host/wasm/host_net.c` 是空网络，建得出来），以后可以等第一次往外发时再建。wasm worker 有实例的名字表和传输（`kernel_local_instance_init`），但还没有在 `vmia.wasm` 里跑过回环的测试。
 

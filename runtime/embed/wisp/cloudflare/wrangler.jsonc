@@ -1,0 +1,13 @@
+// The Wisp relay's Worker (worker.mjs; refactor/40-wisp.md, section 7). deploy.sh names the domain
+// and the origins. WISP_TOKEN, when wanted, is a secret: `npx wrangler@4 secret put WISP_TOKEN`.
+{
+  "name": "vmia-wisp",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-01",
+  "vars": {
+    // The pages whose browsers may use the relay (Origin), separated by commas; "*" for any.
+    "ALLOWED_ORIGINS": "https://wisp.me",
+    // Streams one WebSocket holds at once: Cloudflare opens at most 6 connections per invocation.
+    "MAX_STREAMS": "6"
+  }
+}
