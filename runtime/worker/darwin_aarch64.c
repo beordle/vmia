@@ -130,7 +130,8 @@ int main(int argc, char **argv) {
     const char *trace_env = getenv("ELFRUN_TRACE");
     execution.trace = trace_env != NULL && !strcmp(trace_env, "1");
     execution.diagnostic_fd = STDERR_FILENO;
-    if (execution.trace || getenv("ELFRUN_SYSCALL_STATS") || getenv("ELFRUN_TRACE_PROC")) {
+    if (execution.trace || getenv("ELFRUN_SYSCALL_STATS") || getenv("ELFRUN_TRACE_PROC") ||
+        getenv("ELFRUN_OSLOG_STDERR")) {
         // Guest dup2 and close may replace standard error after a fork.
         int fd = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, WORKER_FIRST_FREE_FD);
         if (fd >= 0) execution.diagnostic_fd = fd;
