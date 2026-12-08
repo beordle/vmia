@@ -482,6 +482,18 @@ static int prepare_darwin_upper(Rootfs *fs, int upper) {
         return -1;
     int mds_opq = openat(upper, "private/var/db/mds/system/.wh..wh..opq", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (mds_opq < 0 || close(mds_opq)) return -1;
+    // Isolate /private/var/protected/{trustd,sfanalytics} so guest trustd (uid 282) creates its own
+    // SQLite caches instead of blocking on host live trustd's WAL locks or SIP-protected private/.
+    if ((mkdirat(upper, "private/var/protected", 0755) && errno != EEXIST) ||
+        (mkdirat(upper, "private/var/protected/trustd", 0777) && errno != EEXIST) ||
+        (mkdirat(upper, "private/var/protected/trustd/private", 0777) && errno != EEXIST) ||
+        (mkdirat(upper, "private/var/protected/trustd/SupplementalsAssets", 0777) && errno != EEXIST) ||
+        (mkdirat(upper, "private/var/protected/sfanalytics", 0777) && errno != EEXIST))
+        return -1;
+    int trustd_opq = openat(upper, "private/var/protected/trustd/.wh..wh..opq", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (trustd_opq < 0 || close(trustd_opq)) return -1;
+    int sfa_opq = openat(upper, "private/var/protected/sfanalytics/.wh..wh..opq", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (sfa_opq < 0 || close(sfa_opq)) return -1;
     return 0;
 }
 
