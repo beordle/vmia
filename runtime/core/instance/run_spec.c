@@ -69,6 +69,7 @@ int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size
                 used += (size_t)snprintf(text + used, sizeof(text) - used, "%s%s", used ? ", " : "this host takes ", *known);
         if (!*known) return refuse(message, capacity, "--sandbox", text);
     }
+    if (spec->restore && !host->snapshot) return unavailable(message, capacity, "vmia restore");
     if (spec->detach && !host->detach) return unavailable(message, capacity, "-d");
     if (spec->publish.count && !host->publish) return unavailable(message, capacity, "-p");
     if (spec->gui && !host->gui) return unavailable(message, capacity, "--gui");

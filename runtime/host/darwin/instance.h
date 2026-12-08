@@ -13,10 +13,6 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-// The debugging switches `vmia` reads as it starts an instance (launch.c), for a worker's tables.
-#include "core/util/debug_options.h"
-extern const DebugOptionInfo darwin_launch_debug_options[];
-
 // What the supervisor holds besides the guest's directories.
 typedef struct {
     const char *egress; // the instance's egress setting (core/net/egress.h), for its dials; NULL: direct
@@ -28,15 +24,15 @@ typedef struct {
 int instance_serve(const char *worker, const RootfsConfig *rootfs, const InstanceSettings *settings,
                    const char *control);
 
-// A member that can be snapshotted or is restored.
+// A member that restores a snapshot, or can be snapshotted (the first process of an instance with a
+// name), or both.
 struct WorkerCheckpointPublisher;
 typedef struct {
-    // A restore: the snapshot, a file. A member that can be snapshotted: the stream its images
-    // come through (checkpoint_channel.h).
-    int image;
-    // A member that can be snapshotted: the gate (process.h, CHECKPOINT_*), the worker's end and
-    // this process's, and what answers once an image is whole. -1, -1 and NULL for a restore.
-    int worker_gate, launcher_gate;
+    int restore; // the snapshot it continues, a file; -1: none
+    // Its snapshots: the stream its images come through (checkpoint_channel.h), the gate (process.h,
+    // CHECKPOINT_*), the worker's end and this process's, and what answers once an image is whole.
+    // -1, -1, -1 and NULL: it takes none.
+    int stream, worker_gate, launcher_gate;
     const struct WorkerCheckpointPublisher *publisher;
 } InstanceCheckpoint;
 

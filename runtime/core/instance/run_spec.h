@@ -125,6 +125,7 @@ typedef struct {
     bool publish;      // -p
     bool detach;       // -d
     bool exec;         // vmia exec: one more process in a running instance (instance_exec)
+    bool snapshot;     // vmia snapshot of its instances, and vmia restore
     bool gui, audio, serial;
 } RunHost;
 
