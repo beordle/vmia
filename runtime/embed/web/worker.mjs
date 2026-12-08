@@ -140,6 +140,8 @@ onmessage = async ({data}) => {
       stdout: bytes => postMessage({type: 'output', bytes}, [bytes.buffer]),
       stderr: bytes => postMessage({type: 'output', bytes}, [bytes.buffer]),
       network: data.wisp ? new WispNetwork() : undefined,
+      aotModule: (name, functions, state) =>
+        trail(`module ${name.slice(0, 8)} ${state} (${functions} blocks)`, state === 'instantiated'),
     });
     const taking = aot.enabled ? takeImages(wasm, manifest) : null;
     trail('vmia.wasm instantiated');
@@ -156,6 +158,7 @@ onmessage = async ({data}) => {
     }
     const egress = data.wisp ? ['--egress', data.wisp, ...(data.dns ? ['--dns', data.dns] : [])] : [];
     const args = ['run', ...egress, ...(aot.enabled ? [] : ['--debug', 'aot=off']), '-w', '/root', 'rootfs', '/bin/sh', '-l'];
+    trail('starting the shell');
     const running = vmia.run(args, {terminal: size});
     trail('shell started');
     aot.startMs = performance.now() - began;

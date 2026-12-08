@@ -92,9 +92,11 @@ const dns = query.get('dns') || undefined;
 say('Loading vmia.wasm and the root file system…');
 if (lastVisit && !lastVisit.ended && lastVisit.steps?.length > 1) {
   const last = lastVisit.steps[lastVisit.steps.length - 1];
+  // The first step (the browser) and the last ten.
+  const steps = lastVisit.steps, shown = steps.length > 11 ? [steps[0], '…', ...steps.slice(-10)] : steps;
   console.warn('vmia: the last visit stopped unfinished:\n' + lastVisit.steps.join('\n'));
   terminal.write(`\x1b[33mThe last visit stopped unfinished after: ${last}\x1b[0m\r\n` +
-    `\x1b[2m${lastVisit.steps.slice(-8).join('\r\n')}\x1b[0m\r\n`);
+    `\x1b[2m${shown.join('\r\n')}\x1b[0m\r\n`);
 }
 globalThis.vmiaLastVisit = lastVisit;
 // ?aot=off: every block in the interpreter (worker.mjs), to compare; ?preload=off, ?translate=off: the
