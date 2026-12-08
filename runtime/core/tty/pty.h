@@ -21,8 +21,14 @@
 
 #include <stdint.h>
 
+#include "core/instance/instance_limits.h"
+
+#ifndef HOST_PTYS
+#define HOST_PTYS 64
+#endif
+
 enum {
-    KERNEL_PTYS = 64, // pseudo-terminals at once in one instance: /dev/ptmx fails with ENOSPC beyond
+    KERNEL_PTYS = HOST_PTYS, // pseudo-terminals at once in one instance: /dev/ptmx fails with ENOSPC beyond
     KERNEL_PTS_MAJOR = 136,
     KERNEL_PTMX_MAJOR = 5,
     KERNEL_PTMX_MINOR = 2,

@@ -37,12 +37,21 @@ struct SnapshotWriter;
 struct SnapshotReader;
 struct GuestMemory;
 
+#include "core/instance/instance_limits.h"
+
+#ifndef HOST_TMPFS_NODES
+#define HOST_TMPFS_NODES 16384
+#endif
+#ifndef HOST_TMPFS_ENTRIES
+#define HOST_TMPFS_ENTRIES 16384
+#endif
+
 enum {
     // Nodes and names of every tmpfs of one instance together: ENOSPC beyond, as Linux's
     // nr_inodes. The default /dev/shm, /tmp on Windows and the Windows rootfs overlay's upper layer
     // share them.
-    KERNEL_TMPFS_NODES = 16384,
-    KERNEL_TMPFS_ENTRIES = 16384,
+    KERNEL_TMPFS_NODES = HOST_TMPFS_NODES,
+    KERNEL_TMPFS_ENTRIES = HOST_TMPFS_ENTRIES,
     // tmpfs mounts of one store, each by its name (kernel_tmpfs_attach).
     KERNEL_TMPFS_MOUNTS = 8,
     KERNEL_TMPFS_MOUNT_NAME = 32,

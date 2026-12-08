@@ -1,4 +1,4 @@
-#include "host/wasm/snapshot_lazy.h"
+#include "host/nommu/snapshot_lazy.h"
 
 #include "core/linux_errno.h"
 

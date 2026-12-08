@@ -441,12 +441,26 @@ static struct {
 } keeper;
 
 static uint64_t scale(uint64_t counts, uint64_t mult) {
+#if defined(__SIZEOF_INT128__)
     return (uint64_t)(((unsigned __int128)counts * mult) >> VDSO_X86_CLOCK_SHIFT);
+#else
+    uint64_t a0 = (uint32_t)counts, a1 = counts >> 32;
+    uint64_t b0 = (uint32_t)mult, b1 = mult >> 32;
+    uint64_t lo = a0 * b0;
+    uint64_t mid = a0 * b1 + a1 * b0 + (lo >> 32);
+    uint64_t hi = a1 * b1 + (mid >> 32);
+    uint64_t low64 = (mid << 32) | (uint32_t)lo;
+    return (hi << (64 - VDSO_X86_CLOCK_SHIFT)) | (low64 >> VDSO_X86_CLOCK_SHIFT);
+#endif
 }
 
 // Nanoseconds per count << VDSO_X86_CLOCK_SHIFT, for `counts` counts in `ns` nanoseconds.
 static uint64_t rate_of(uint64_t ns, uint64_t counts) {
+#if defined(__SIZEOF_INT128__)
     return (uint64_t)(((unsigned __int128)ns << VDSO_X86_CLOCK_SHIFT) / counts);
+#else
+    return (uint64_t)(((double)ns * (double)(UINT64_C(1) << VDSO_X86_CLOCK_SHIFT)) / (double)counts);
+#endif
 }
 
 static void keeper_lock(void) {
@@ -535,7 +549,11 @@ static void publish(VdsoClockData *vvar, uint64_t count, int64_t mono_ns, int64_
             // Ahead of the host: on from where it is, slower until the host catches up.
             int64_t ahead = shown - base < MAX_SLEW_NS ? shown - base : MAX_SLEW_NS;
             base = shown;
+#if defined(__SIZEOF_INT128__)
             mult = (uint64_t)(((unsigned __int128)rate * (uint64_t)(SLEW_HORIZON_NS - ahead)) / SLEW_HORIZON_NS);
+#else
+            mult = (uint64_t)(((double)rate * (double)(SLEW_HORIZON_NS - ahead)) / (double)SLEW_HORIZON_NS);
+#endif
         }
     }
     keeper.published = 1;

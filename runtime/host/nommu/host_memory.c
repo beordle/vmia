@@ -10,7 +10,7 @@
 
 #include "core/host_memory.h"
 #include "core/linux_errno.h"
-#include "host/wasm/memory_object.h"
+#include "host/nommu/memory_object.h"
 
 #include <stdlib.h>
 #include <string.h>
