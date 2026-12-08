@@ -872,8 +872,9 @@ int64_t guest_socket_timeout_deadline(KernelTimeval timeout) {
     if (__builtin_mul_overflow(timeout.sec, INT64_C(1000000000), &duration) ||
         __builtin_add_overflow(duration, timeout.usec * 1000, &duration) ||
         __builtin_add_overflow(now, duration, &deadline))
-        return INT64_MAX;
-    return deadline;
+        deadline = INT64_MAX;
+    // A call that parks runs again: its timeout is the one it began with (Linux's restart_block).
+    return kernel_park_may(kernel_current) ? kernel_park_fixed(kernel_current, deadline) : deadline;
 }
 
 static int64_t socket_deadline(const SocketObject *socket, int writing, int nonblocking) {
@@ -908,6 +909,36 @@ static int wait_socket(NativeSocket handle, int writing, int64_t deadline) {
         if (error) return error;
     } while (!returned);
     return 0;
+}
+
+// The wait of a call on the host socket `handle` for `events` (BAD_SOCKET: none) and on `watch`
+// (NULL: none) for `interest`, until the monotonic `until` (< 0: none), where the call may park
+// (core/event/park.h): KERNEL_PARK, after which the dispatcher lets go of the call's locks, waits,
+// and runs the whole call again; -EINTR for a signal the thread takes first; -EAGAIN when
+// `deadline`, the call's own, has passed. 1 where the call cannot park: the caller sleeps in place.
+// With `pending`, a datagram the instance queued for it meanwhile (before its waiter was armed)
+// ends the wait at once: 0.
+static int64_t socket_park(const SocketObject *socket, NativeSocket handle, uint32_t events, KernelWakeWatch *watch,
+                           uint32_t interest, int64_t deadline, int64_t until, int pending) {
+    KernelTask *task = kernel_current;
+    if (!kernel_park_may(task)) return 1;
+    if (deadline >= 0 && kernel_clock_monotonic_ns() >= deadline) return -LINUX_EAGAIN;
+    KernelParkWait *slot = kernel_park_reserve(task, watch ? 1 : 0); // resets the park's blocker
+    KernelHostWait *native = slot && handle != BAD_SOCKET ? kernel_park_reserve_native(task, 1) : NULL;
+    if (!slot || (handle != BAD_SOCKET && !native)) return 1;
+    if (native)
+        *native = (KernelHostWait){.resource = {.kind = GUEST_FILE_SOCKET, .handle = handle}, .events = events};
+    if (watch) {
+        slot->queue = &watch->queue;
+        slot->waiter.interest_mask = interest;
+        kernel_wq_add(&watch->queue, &slot->waiter);
+        kernel_wake_arm(socket->instance->wake, watch->point);
+        if (pending && kernel_udp_pending(socket->instance, socket->description)) {
+            kernel_park_drop(slot, 1);
+            return 0;
+        }
+    }
+    return kernel_park_hold(task, watch ? 1 : 0, native ? 1 : 0, native ? kernel_host_net.wait : NULL, until);
 }
 
 // ---- Egress (core/net/egress.h) -------------------------------------------------------------------
@@ -1481,6 +1512,17 @@ static int wait_packet_events(const GuestSockets *sockets, SocketObject *socket,
     int udp = socket_is_udp(socket);
     if (udp && !socket->status && share_socket(socket) > 0) socket_state_lock(socket);
     KernelWakeWatch *watch = &socket->watch;
+    uint32_t interest = writing ? GUEST_EVENT_OUT : GUEST_EVENT_IN;
+    int64_t until = deadline;
+    if (!watch->point && udp) {
+        // Without the instance's wake point, what the instance queues for the socket is looked at
+        // again after a while.
+        int64_t recheck = kernel_clock_monotonic_ns() + UDP_RECHECK_MS * INT64_C(1000000);
+        if (until < 0 || recheck < until) until = recheck;
+    }
+    int64_t parked = socket_park(socket, socket->handle, interest, watch->point ? watch : NULL, interest, deadline,
+                                 until, !writing);
+    if (parked != 1) return (int)parked;
     if (!watch->point) {
         NativeSocket handle = socket->handle;
         uint32_t returned;
@@ -1492,7 +1534,6 @@ static int wait_packet_events(const GuestSockets *sockets, SocketObject *socket,
     }
     if (deadline >= 0 && kernel_clock_monotonic_ns() >= deadline) return -LINUX_EAGAIN;
     if (!may_wait()) return -LINUX_EINTR;
-    uint32_t interest = writing ? GUEST_EVENT_OUT : GUEST_EVENT_IN;
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
     KernelWaiter waiter = {.blocker = &blocker, .interest_mask = interest};
@@ -2817,7 +2858,11 @@ static int64_t transfer_stream(const GuestSockets *sockets, SocketObject *object
         if (writing && result == -LINUX_ENOTCONN) result = -LINUX_EPIPE;
         if (!deadline || result != -LINUX_EAGAIN || (staged_read && moved && moved >= target)) break;
         if (tcp && !writing) {
-            result = wait_stream_receive(sockets, object, deadline);
+            // A receive parks before it has taken anything, and only when one byte wakes it: one
+            // that waits for its watermark resamples the queue in place (wait_stream_receive).
+            result = !moved && atomic_load(&object->state->receive_low_water) <= 1
+                   ? socket_park(object, object->handle, stream_read_interest(), NULL, 0, deadline, deadline, 0) : 1;
+            if (result == 1) result = wait_stream_receive(sockets, object, deadline);
             if (result == -LINUX_EAGAIN) {
                 // A timed receive can still copy bytes queued below the watermark at expiry.
                 deadline = 0;
@@ -2825,9 +2870,13 @@ static int64_t transfer_stream(const GuestSockets *sockets, SocketObject *object
             }
         } else {
             handle = object->handle;
-            socket_before_wait(sockets, object);
-            result = wait_socket(handle, writing, deadline);
-            socket_after_wait(sockets, object);
+            result = moved ? 1 : socket_park(object, handle, writing ? GUEST_EVENT_OUT : GUEST_EVENT_IN, NULL, 0,
+                                             deadline, deadline, 0);
+            if (result == 1) {
+                socket_before_wait(sockets, object);
+                result = wait_socket(handle, writing, deadline);
+                socket_after_wait(sockets, object);
+            }
         }
         if (result) break;
     }
@@ -4112,7 +4161,11 @@ static int connect_host(const GuestSockets *sockets, GuestFdResource resource, c
         object->state->connected_stream = 1;
         return 0;
     }
-    if (error != 11 && error != 115) return -error;
+    // A blocking connect while the connection is in progress (one a signal cut short, or a call
+    // that parked and runs again) waits for it, as Linux's (__inet_stream_connect); a nonblocking
+    // one says EALREADY.
+    int pending = error == LINUX_EALREADY && deadline && object->type == LINUX_STREAM && object->state->connecting;
+    if (error != LINUX_EAGAIN && error != LINUX_EINPROGRESS && !pending) return -error;
     if (socket_is_tcp(object)) {
         atomic_store(&object->state->tcp_refusal, 0);
         object->state->tcp_refused_local = (KernelNetSockaddr){0};
@@ -4121,6 +4174,8 @@ static int connect_host(const GuestSockets *sockets, GuestFdResource resource, c
     object->state->reported_error = 0;
     object->state->connecting = object->type == LINUX_STREAM;
     if (!deadline) return -LINUX_EINPROGRESS;
+    int64_t parked = socket_park(object, handle, GUEST_EVENT_OUT, NULL, 0, deadline, deadline, 0);
+    if (parked != 1) return parked == -LINUX_EAGAIN ? -LINUX_EINPROGRESS : (int)parked;
     socket_before_wait(sockets, object);
     int result = wait_socket(handle, 1, deadline);
     if (!result) {
@@ -4164,7 +4219,8 @@ static int accept_guest(const GuestSockets *sockets, GuestFdResource resource, c
             continue;
         }
         if (!deadline || error != -LINUX_EAGAIN) break;
-        error = wait_socket(listener, 0, deadline);
+        int64_t parked = socket_park(object, listener, GUEST_EVENT_IN, NULL, 0, deadline, deadline, 0);
+        error = parked == 1 ? wait_socket(listener, 0, deadline) : (int)parked;
         if (error) break;
     }
     socket_after_wait(sockets, object);
