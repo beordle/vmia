@@ -38,6 +38,10 @@ typedef struct X86LiftOptions {
     const GuestIsaPolicy *policy; // what the guest's CPU model allows; NULL: every instruction
     unsigned max_insns;           // 0: X86_LIFT_MAX_INSNS
     int no_optimize;              // leave the block as lifted (tests of the optimizer)
+    // Scalar SSE floating point as IR operations behind guards, the exact helper behind them
+    // (lift_sse.c): for a tier that compiles the IR, where it is many times faster than the
+    // helper's call; an interpreter runs the one call faster than the guards' operations.
+    int inline_float;
 } X86LiftOptions;
 
 // Lifts the block at `pc` into `b` (whose guest is x86_ir_guest; reset first). 0, or -1 when

@@ -152,7 +152,7 @@ static const IrBlock *block_at(InterpThread *it, uint64_t pc) {
     }
     c->pc = 0;
     X86LiftSource source = {it, fetch};
-    X86LiftOptions options = {&engine.isa, 0, 0};
+    X86LiftOptions options = {&engine.isa, 0, 0, 0};
     if (x86_lift_block(&c->block, pc, &source, &options)) return NULL;
     unsigned char *code = realloc(c->code, c->block.len ? c->block.len : 1);
     if (!code) return NULL;

@@ -758,3 +758,11 @@ static uint64_t helper(void *state, uint64_t desc, uint64_t src_offset, uint64_t
 
 const IrHelper x86_sse_helper = {"sse", helper, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, X86_HELPER_SSE, 2};
 
+// The same with the descriptor and imm8 in one argument (desc | imm << 32), for CALL_IF, whose
+// helper has two.
+static uint64_t helper_packed(void *state, uint64_t desc_imm, uint64_t src_offset, uint64_t unused) {
+    (void)unused;
+    return helper(state, (uint32_t)desc_imm, src_offset, desc_imm >> 32);
+}
+const IrHelper x86_sse_exact_helper = {"sse_exact", helper_packed, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE,
+                                       X86_HELPER_SSE_EXACT, 1};

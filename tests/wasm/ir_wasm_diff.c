@@ -640,7 +640,7 @@ static int run_x86_cases(unsigned count, const char *path) {
     guest_isa_policy_init(&policy, &model, &host, &x86_isa_translator);
     env.cpu = &model;
     X86LiftSource src = {NULL, fetch};
-    X86LiftOptions options = {&policy, 0, 0};
+    X86LiftOptions options = {&policy, 0, 0, 1}; // as vmia-aot-build lifts
     IrBlock blocks[MAX_BLOCKS];
     const IrBlock *list[MAX_BLOCKS];
     for (unsigned i = 0; i < MAX_BLOCKS; ++i) ir_block_init(&blocks[i], &x86_ir_guest), list[i] = &blocks[i];
