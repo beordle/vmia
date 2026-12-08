@@ -70,7 +70,7 @@ const char *kernel_mount_table_build(KernelMountTable *table, const KernelMountP
     // caches (immutable or not) never changes what the guest sees below it.
     if (!has_dir(plan, "/tmp") && !(plan->root.ops && plan->root_is_host)) builtins |= KERNEL_BUILTIN_TMP;
     if (!has_dir(plan, "/run/udev") && root_has(files, "/run/udev")) builtins |= KERNEL_BUILTIN_UDEV;
-    kernel_builtin_init(&table->vfs, process->machine, builtins, process->memory, process->files,
+    kernel_builtin_init(&table->vfs, process->machine, builtins, instance, process->memory, process->files,
                         process->get_pid, process->get_ppid);
     if (kernel_builtin_mount(&table->vfs, files)) return "cannot mount the kernel's file systems";
     if (instance && kernel_mount_table_join(table, instance)) return "cannot join the instance's file systems";

@@ -31,9 +31,29 @@ void ir_block_destroy(IrBlock *b) {
     memset(b, 0, sizeof *b);
 }
 
+// An array of `*cap` elements down to `need` of them. A smaller realloc may move it, or fail and
+// leave it as it was: either way what it holds stays.
+static void fit(void **p, uint32_t *cap, uint32_t need, size_t size) {
+    if (!need || need >= *cap) return;
+    void *fitted = realloc(*p, (size_t)need * size);
+    if (fitted) *p = fitted, *cap = need;
+}
+
+void ir_block_fit(IrBlock *b) {
+    fit((void **)&b->ops, &b->op_cap, b->nops, sizeof *b->ops);
+    fit((void **)&b->insn_pc, &b->insn_cap, b->ninsns, sizeof *b->insn_pc);
+}
+
+size_t ir_block_bytes(const IrBlock *b) {
+    return (size_t)b->op_cap * sizeof *b->ops + (size_t)b->insn_cap * sizeof *b->insn_pc;
+}
+
 void ir_block_reset(IrBlock *b, uint64_t pc) {
     b->pc = pc;
     b->len = 0;
+    b->nranges = 1;
+    b->ranges[0].pc = pc;
+    b->ranges[0].len = 0;
     b->ninsns = 0;
     b->nops = 0;
     b->oom = 0;
@@ -153,6 +173,10 @@ IrValue ir_vec_imm(IrBlock *b, IrOpcode op, IrValue x, uint64_t imm) {
 
 IrValue ir_call(IrBlock *b, const IrHelper *helper, IrType ty, IrValue x, IrValue y, IrValue z) {
     return emit(b, IR_CALL, ty, IR_VOID, 0, x, y, z, (uint64_t)(uintptr_t)helper);
+}
+
+IrValue ir_call_if(IrBlock *b, IrValue cond, const IrHelper *helper, IrType ty, IrValue y, IrValue z) {
+    return emit(b, IR_CALL_IF, ty, IR_VOID, 0, cond, y, z, (uint64_t)(uintptr_t)helper);
 }
 
 void ir_exit_if(IrBlock *b, IrValue cond, IrTrapKind trap, uint64_t info) {

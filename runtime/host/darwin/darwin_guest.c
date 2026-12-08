@@ -151,7 +151,7 @@ static int configure_egress(Instance *instance) {
     const char *error = kernel_egress_parse(given ? given->egress : NULL, &darwin_egress);
     unsigned line = 0;
     if (!error) error = kernel_egress_set_dns(&darwin_egress, rules, &line);
-    if (!error) error = kernel_egress_attach(&darwin_egress, instance->dns_map);
+    if (!error) error = kernel_egress_attach(&darwin_egress, instance->dns_map, instance->dns_cache);
     // The supervisor read the same setting and makes every proxied connection (Instance.dial):
     // the proxy's credentials are its alone.
     if (!error && instance->dial) kernel_egress_forget_credentials(&darwin_egress);
@@ -1099,7 +1099,7 @@ static struct timeval usage_time(uint64_t ns) {
 }
 
 static int copy_guest_value(uint64_t address, void *value, size_t size, int writing) {
-    if (guest_memory_prefix(current()->memory, (GuestAddress){address}, size, writing ? GUEST_WRITE : GUEST_READ) != size)
+    if (guest_memory_piece_prefix(current()->memory, (GuestAddress){address}, size, writing ? GUEST_WRITE : GUEST_READ) != size)
         return -14;
     void *guest = guest_memory_data(current()->memory, address);
     if (writing) memcpy(guest, value, size);
@@ -1312,7 +1312,7 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
             end > current()->memory->stack.start.value)
             return -LINUX_ENOMEM;
     } else {
-        if (guest_memory_prefix(&without_stack, (GuestAddress){start}, size, 0) != size)
+        if (guest_memory_piece_prefix(&without_stack, (GuestAddress){start}, size, 0) != size)
             return -12;
     }
     size_t count = current()->memory->region_count;
@@ -1518,7 +1518,7 @@ static int64_t guest_madvise(uint64_t start, uint64_t size, uint64_t advice) {
     }
     size = (size + mask) & ~mask;
     if (size > UINT64_MAX - start) return -22;
-    if (guest_memory_prefix(current()->memory, (GuestAddress){start}, size, GUEST_ANONYMOUS) != size)
+    if (guest_memory_piece_prefix(current()->memory, (GuestAddress){start}, size, GUEST_ANONYMOUS) != size)
         return -12;
     uint64_t end = start + size;
     for (size_t index = 0; index < current()->memory->region_count; ++index) {
@@ -1548,9 +1548,9 @@ static int64_t guest_mincore(uint64_t start, uint64_t length, uint64_t vec_addr)
     size_t aligned = (length + mask) & ~mask;
     if (aligned > UINT64_MAX - start) return -12;
     size_t npages = aligned / page;
-    if (guest_memory_prefix(current()->memory, (GuestAddress){vec_addr}, npages, GUEST_WRITE) != npages)
+    if (guest_memory_piece_prefix(current()->memory, (GuestAddress){vec_addr}, npages, GUEST_WRITE) != npages)
         return -14;
-    if (guest_memory_prefix(current()->memory, (GuestAddress){start}, aligned, 0) != aligned)
+    if (guest_memory_piece_prefix(current()->memory, (GuestAddress){start}, aligned, 0) != aligned)
         return -12;
     char *vec = guest_memory_data(current()->memory, vec_addr);
     if (mincore(guest_memory_data(current()->memory, start), aligned, vec) != 0)
@@ -1773,7 +1773,7 @@ static int64_t guest_msync(uint64_t start, uint64_t length, uint64_t flags) {
     if (length > SIZE_MAX - mask) return -LINUX_ENOMEM;
     size_t aligned = (length + mask) & ~mask;
     if (aligned > UINT64_MAX - start) return -LINUX_ENOMEM;
-    if (guest_memory_prefix(current()->memory, (GuestAddress){start}, aligned, 0) != aligned)
+    if (guest_memory_piece_prefix(current()->memory, (GuestAddress){start}, aligned, 0) != aligned)
         return -LINUX_ENOMEM;
     int dflags = ((flags & 1u) ? MS_ASYNC : 0) |
                  ((flags & 2u) ? MS_INVALIDATE : 0) |

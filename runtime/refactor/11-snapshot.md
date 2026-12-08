@@ -324,7 +324,7 @@ u32 个数, 然后每个进程和线程一条嵌套记录：
 
 恢复的线程结束时照样走它的 robust list（`kernel_task_exit`），`get_robust_list` 读得到原来的头；`/proc/PID` 照样显示 exe 和 cmdline。
 
-**实例的共享状态。** 实例的进程都映射同一个 `KernelInstanceShared`（`core/instance.h`）：进程表，loopback 网络的表和它的锁字，以及 DNS 的 fake-ip 表和它的锁字（10-network.md）。快照保存其中的进程表和 fake-ip 表。loopback 表不保存：恢复后的 worker 照常格式化一张新表，只含它自己的 `ELFRUN_PUBLISH` 端口。这是正确的，因为 socket 本来就不跨恢复存在（见下面的 CLOSED），表里原先的每一项都属于已经关闭的 socket；guest 关闭的端口在恢复后可以重新绑定（`tests/linux/snapshot.c` 检查这一点）。
+**实例的共享状态。** 实例的进程都映射同一个 `KernelInstanceShared`（`core/instance.h`）：进程表，loopback 网络的表和它的锁字，以及 DNS 的 fake-ip 表和它的锁字（10-network.md）。快照保存其中的进程表和 fake-ip 表。DNS 的应答缓存（10-network.md 的"The answer cache"）也不保存：它的寿命按活实例的单调时钟计，恢复后的实例从空缓存开始，重新去问。loopback 表不保存：恢复后的 worker 照常格式化一张新表，只含它自己的 `ELFRUN_PUBLISH` 端口。这是正确的，因为 socket 本来就不跨恢复存在（见下面的 CLOSED），表里原先的每一项都属于已经关闭的 socket；guest 关闭的端口在恢复后可以重新绑定（`tests/linux/snapshot.c` 检查这一点）。
 
 **fake-ip 名字表。** 共享状态里还有 DNS 的 fake-ip 表（10-network.md 的"DNS 策略"）。它和 loopback 表不同，必须保存：guest 的内存里可能留着解析得到的假地址（例如 glibc 或程序自己的缓存），恢复后连接这些地址时，出口处理要能把地址映射回同一个名字。所以表有地址池时写 DNS_MAP 一节：地址池，加上每个名字和它的编号（编号决定 IPv4 和 IPv6 地址）。恢复时要求这个 worker 的 DNS 设置给实例配置了相同的地址池（`KERNEL_DNS_MAP_POOLS` 取得，`KERNEL_DNS_MAP_CONFIGURE` 比较），再用 `KERNEL_DNS_MAP_INSERT` 把每个名字放回原编号；否则拒绝："the guest holds fake-ip addresses: restore it with the DNS setting it ran with (the same fake-ip pools)"。没有 fake-ip 的实例不写这一节。
 

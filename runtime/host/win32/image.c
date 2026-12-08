@@ -228,7 +228,7 @@ int windows_image_exec_build(const WindowsLoader *loader, KernelProgram *program
     unsigned char *stack = calloc(1, (size_t)memory->stack.size);
     int error = stack ? windows_image_build(loader, program, candidate, stack, entry, sp) : -LINUX_ENOMEM;
     if (error) windows_image_release(candidate);
-    else memcpy(guest_memory_data(memory, memory->stack.start.value), stack, (size_t)memory->stack.size);
+    else guest_memory_write(memory, memory->stack.start.value, stack, (size_t)memory->stack.size);
     free(stack);
     return error;
 }

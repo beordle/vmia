@@ -2,28 +2,29 @@
 #define ELF_RUNTIME_HOST_WASM_MEMORY_OBJECT_H
 
 // A host memory object of the WebAssembly host (core/host_memory.h; host_memory.c), as the guest
-// windows' shared mappings see it (memory.h, "Shared mappings"). Its handle is its address.
+// windows' shared mappings of it see it (memory.h, "Shared mappings of memory objects"). Its handle
+// is its address.
 
-#include <stdalign.h>
 #include <stdint.h>
 
-struct WasmShare;
-struct WasmSpace;
+enum { WASM_OBJECT_ALIGN = 65536 }; // its bytes are at a chunk's place (memory.h's WASM_CHUNK_BYTES)
 
 typedef struct WasmObject {
     uint64_t capacity;
-    int open;       // the handle is not closed yet
-    uint64_t views; // host_memory_map's not unmapped yet
-    // Every guest mapping of it, of every space, and the space whose mappings may hold bytes newer
-    // than `bytes` (NULL: none; every mapping of every other space may be older).
-    struct WasmShare *shares;
-    const struct WasmSpace *owner;
-    alignas(16) unsigned char bytes[];
+    unsigned char *bytes; // `capacity` of them, zeroed when it is made, at a multiple of WASM_OBJECT_ALIGN
+    int open;             // the handle is not closed yet
+    uint64_t views;       // host_memory_map's not unmapped yet
+    uint64_t held;        // the windows' holds of its chunks (wasm_object_hold)
 } WasmObject;
 
 static inline WasmObject *wasm_object(int64_t handle) { return (WasmObject *)(uintptr_t)handle; }
 
-// Frees it when nothing holds it: no handle, view or mapping.
-void wasm_object_release(WasmObject *object);
+// The object whose bytes `address` is in, or NULL: bytes that are no object's (a chunk of the pool's,
+// an image's file).
+WasmObject *wasm_object_at(uintptr_t address);
+// A window holds a chunk of `object`'s bytes, or lets go of it (GuestPagedHost.hold and give): the
+// object goes once nothing holds it.
+void wasm_object_hold(WasmObject *object);
+void wasm_object_give(WasmObject *object);
 
 #endif

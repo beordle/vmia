@@ -32,7 +32,7 @@ const char vmia_usage[] =
     "  --platform linux/amd64|linux/arm64\n"
     "  --cpu BASELINE|host         the CPU the guest is shown\n"
     "  --insn-policy POLICY        what becomes of instructions that reveal the host\n"
-    "  --egress direct|deny|socks5://HOST:PORT|http://HOST:PORT\n"
+    "  --egress direct|deny|socks5://HOST:PORT|http://HOST:PORT|wss://WISP_RELAY/\n"
     "  --dns RULES                 what becomes of the guest's DNS queries\n"
     "  -p [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]\n"
     "  --gui[=SETTINGS], --gpu, --audio, --serial HOST GUEST\n"

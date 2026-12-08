@@ -90,6 +90,11 @@ typedef struct KernelFileOps {
     // No stream-write operation even on an O_RDWR description. As with Linux FMODE_CAN_WRITE
     // clear, write and writev fail with EINVAL before looking at the caller's buffers.
     uint8_t no_stream_write : 1;
+    // A read or write that moved the whole staging limit (core/fd/file_io.h) goes on, as a regular
+    // file's does: the file moves all it is asked for, so the limit is not a short result. For a
+    // device that never waits (/dev/zero, /dev/null, /dev/urandom): Linux's read_iter_zero and
+    // write_null move it all, stopping early only for a signal.
+    uint8_t whole_transfers : 1;
     // Nonzero: read and write use their own open-file flags and handle blocking.
     // kernel_file_read and kernel_file_write pass no extra flags and return -EAGAIN as given.
     uint8_t waits;
@@ -263,7 +268,8 @@ typedef struct KernelFileOps {
     const struct GuestFdResource *(*host_file)(void *obj);
     // The file's first `size` bytes, read-only, for the loader of execve (kernel_file_load): a
     // host file maps them, so the loader reads the page cache instead of a copy, and only the
-    // pages it looks at. NULL, or NULL returned: core/ reads the file instead. `unview` ends a
+    // pages it looks at; an image in memory (core/fs/imagefs.h) gives its own bytes. NULL, or
+    // NULL returned: core/ reads the file instead. `unview` ends a
     // view. Optional.
     const unsigned char *(*view)(void *obj, size_t size);
     void (*unview)(const unsigned char *view, size_t size);

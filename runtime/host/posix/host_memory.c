@@ -41,6 +41,10 @@ static int temporary_file(void) {
     return fd;
 }
 
+int host_memory_capacity_committed(void) {
+    return 0;
+}
+
 int host_memory_create(uint64_t capacity, int64_t *handle) {
     (void)capacity;
     int fd = temporary_file();

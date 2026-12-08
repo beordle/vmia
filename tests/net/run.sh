@@ -164,6 +164,26 @@ logged remote 'UDP 192.0.2.53:53'
 dns='remote:192.0.2.53/tcp'
 net remote-tcp "$proxy" resolved
 logged remote-tcp 'CONNECT 192.0.2.53:53'
+# The instance's answer cache (core/net/dns_cache.h): example.test resolved 12 times, by a process,
+# its child and the process again, reaches the name server once for its A record and once for its
+# AAAA (no data, with an SOA: negative caching), however many name servers resolv.conf lists (musl
+# asks each); without the cache, at least once a lookup. queries TYPE: the queries for
+# example.test of TYPE the name server answered since the log was emptied.
+queries() { grep -cx "QUERY example.test $1" "$out/socks.log" || :; }
+for cache in on off; do
+    dns='remote:192.0.2.53/tcp'
+    if [ "$cache" = off ]; then dns="cache:off; $dns"; fi
+    : >"$out/socks.log"
+    net "cache-$cache" "$proxy" resolved-again 10
+    for type in 1 28; do
+        count=$(queries "$type")
+        if { [ "$cache" = on ] && [ "$count" -ne 1 ]; } || { [ "$cache" = off ] && [ "$count" -lt 12 ]; }; then
+            printf 'net-cache-%s: FAILED (%s queries of type %s for example.test reached the name server)\n' \
+                "$cache" "$count" "$type"
+            failed="$failed cache-$cache-queries-$type"
+        fi
+    done
+done
 # direct: from the host to the fixture name server, never through the proxy.
 dns="direct:127.0.0.1:$dns_port"
 : >"$out/socks.log"

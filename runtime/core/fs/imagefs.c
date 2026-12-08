@@ -297,6 +297,18 @@ static int file_backing(void *object, int64_t *host_file, uint64_t *offset, uint
     return 0;
 }
 
+// The file's bytes in the image, where the image is in memory (KernelImageSource.bytes): the loader
+// of execve reads them there rather than a copy. Nothing to end: the bytes stay while the file is
+// open (imagefs.h).
+static const unsigned char *file_view(void *object, size_t size) {
+    const ImageFile *file = object;
+    if (!file->fs->source.bytes) return NULL;
+    Record record = record_at(file->fs, file->entry.index);
+    return size <= record.length ? file->fs->source.bytes + record.offset : NULL;
+}
+
+static void file_unview(const unsigned char *view, size_t size) { (void)view, (void)size; }
+
 static void file_close(void *object) {
     ImageFile *file = object;
     kernel_mutex_destroy(&file->lock);
@@ -314,6 +326,8 @@ static const KernelFileOps file_ops = {
     .time_granularity = file_time_granularity,
     .statfs = file_statfs,
     .backing = file_backing,
+    .view = file_view,
+    .unview = file_unview,
     .close = file_close,
     // The image's bytes never change, the position is under the file's lock, and the flags
     // change only under the tables alone (F_SETFL).

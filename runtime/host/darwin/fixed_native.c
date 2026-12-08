@@ -709,9 +709,9 @@ static int64_t fn_affinity(const GuestMemory *memory, const uint64_t args[6]) {
     if (sysctlbyname("hw.ncpu", &ncpu, &ncpu_sz, NULL, 0) || ncpu < 1) ncpu = 1;
     uint64_t mask = (ncpu >= 64) ? ~UINT64_C(0) : ((UINT64_C(1) << ncpu) - 1u);
     if (args[1] < sizeof(mask)) return -22;
-    if (guest_memory_prefix(memory, (GuestAddress){args[2]}, sizeof(mask), GUEST_WRITE) != sizeof(mask))
+    if (guest_memory_piece_prefix(memory, (GuestAddress){args[2]}, sizeof(mask), GUEST_WRITE) != sizeof(mask))
         return -14;
-    memcpy(guest_memory_data(memory, args[2]), &mask, sizeof(mask));
+    guest_memory_write(memory, args[2], &mask, sizeof(mask));
     return sizeof(mask);
 }
 
@@ -725,17 +725,17 @@ static int64_t fn_sysinfo(const GuestMemory *memory, uint64_t address) {
     } info = {.uptime = (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000000,
               .processes = 1, .unit = 1};
     _Static_assert(sizeof(info) == 112, "Linux AArch64 sysinfo layout");
-    if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(info), GUEST_WRITE) != sizeof(info))
+    if (guest_memory_piece_prefix(memory, (GuestAddress){address}, sizeof(info), GUEST_WRITE) != sizeof(info))
         return -14;
     size_t size = sizeof(info.total);
     if (sysctlbyname("hw.memsize", &info.total, &size, NULL, 0)) return -darwin_linux_errno(errno);
-    memcpy(guest_memory_data(memory, address), &info, sizeof(info));
+    guest_memory_write(memory, address, &info, sizeof(info));
     return 0;
 }
 
 static int writable_tid(const GuestMemory *memory, uint64_t address) {
     return !(address & 3) &&
-           guest_memory_prefix(memory, (GuestAddress){address}, sizeof(uint32_t), GUEST_WRITE) == sizeof(uint32_t);
+           guest_memory_piece_prefix(memory, (GuestAddress){address}, sizeof(uint32_t), GUEST_WRITE) == sizeof(uint32_t);
 }
 
 static void publish_tid(const GuestMemory *memory, uint64_t address, uint32_t tid) {
@@ -843,7 +843,7 @@ static int64_t fn_clone_thread(DarwinThread *parent, uint64_t next_pc, const Ker
     FixedProcess *self = process_of(parent->thread.task.process);
     const GuestMemory *memory = &self->space->memory;
     if (request->stack < 16 || (request->stack & 15) ||
-        guest_memory_prefix(memory, (GuestAddress){request->stack - 16}, 16, GUEST_WRITE) != 16 ||
+        guest_memory_piece_prefix(memory, (GuestAddress){request->stack - 16}, 16, GUEST_WRITE) != 16 ||
         ((flags & KERNEL_CLONE_PARENT_SETTID) && !writable_tid(memory, request->parent_tid)) ||
         ((flags & (KERNEL_CLONE_CHILD_SETTID | KERNEL_CLONE_CHILD_CLEARTID)) &&
          !writable_tid(memory, request->child_tid)))
@@ -906,7 +906,7 @@ static int64_t start_inline_vfork(DarwinThread *state, GuestContext *regs, const
         kernel_vfork_active(parent))
         return -LINUX_EINVAL;
     if (request->stack && (request->stack < 16 || (request->stack & 15) ||
-        guest_memory_prefix(parent->memory, (GuestAddress){request->stack - 16}, 16, GUEST_WRITE) != 16))
+        guest_memory_piece_prefix(parent->memory, (GuestAddress){request->stack - 16}, 16, GUEST_WRITE) != 16))
         return -LINUX_EFAULT;
 
     DarwinInlineVfork *state_save = calloc(1, sizeof(*state_save));
@@ -1167,13 +1167,13 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         DarwinThread *t = (pid == 0) ? state : (tid > 0 ? find_thread_by_tid_locked(tid) : NULL);
         if (!t) { result.value = -LINUX_ESRCH; break; }
         uint64_t head = t->robust_list_head, len = 24;
-        if (guest_memory_prefix(memory, (GuestAddress){call.args[1]}, 8, GUEST_WRITE) != 8 ||
-            guest_memory_prefix(memory, (GuestAddress){call.args[2]}, 8, GUEST_WRITE) != 8) {
+        if (guest_memory_piece_prefix(memory, (GuestAddress){call.args[1]}, 8, GUEST_WRITE) != 8 ||
+            guest_memory_piece_prefix(memory, (GuestAddress){call.args[2]}, 8, GUEST_WRITE) != 8) {
             result.value = -LINUX_EFAULT;
             break;
         }
-        memcpy(guest_memory_data(memory, call.args[1]), &head, 8);
-        memcpy(guest_memory_data(memory, call.args[2]), &len, 8);
+        guest_memory_write(memory, call.args[1], &head, 8);
+        guest_memory_write(memory, call.args[2], &len, 8);
         result.value = 0;
         break;
     }

@@ -31,6 +31,11 @@
 //                      over TCP to the name server gets the same answers
 //   net resolved       DNS rules that send queries to the fixture name server (remote, direct):
 //                      example.test is 192.0.2.10, example.invalid does not exist
+//   net resolved-again N
+//                      example.test resolved by this process, then by a child, then N times more
+//                      by this process: each the address the first lookup got (the run counts the
+//                      queries the name server saw: one with the instance's answer cache); prints
+//                      "lookup-us U", the mean microseconds of the N lookups
 //   net options        socket options as Linux has them on the instance's loopback (the defaults,
 //                      the ranges, what reads back), SO_RCVTIMEO ending waits, TCP_INFO, sendmsg
 //                      and recvmsg of TCP, sendmmsg and recvmmsg
@@ -640,6 +645,24 @@ static void resolved(void) {
     close(fd);
 }
 
+static void resolved_again(int count) {
+    in_addr_t first = lookup("example.test");
+    check(first == inet("192.0.2.10", 0).sin_addr.s_addr, "again-first");
+    pid_t child = fork();
+    if (!child) _exit(lookup("example.test") == first ? 0 : 1);
+    int status = -1;
+    check(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status),
+          "again-child");
+    struct timespec start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    int same = 1;
+    for (int i = 0; i < count; ++i) same &= lookup("example.test") == first;
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    check(same, "again-same");
+    long long us = ((end.tv_sec - start.tv_sec) * 1000000000LL + (end.tv_nsec - start.tv_nsec)) / 1000;
+    printf("lookup-us %lld\n", count ? us / count : 0);
+}
+
 static void environment(void) {
     check(!getenv("ELFRUN_EGRESS"), "environment-getenv");
     int fd = open("/proc/self/environ", O_RDONLY);
@@ -857,13 +880,14 @@ int main(int argc, char **argv) {
     else if (!strcmp(test, "environment")) environment();
     else if (!strcmp(test, "fake-ip")) fake_ip();
     else if (!strcmp(test, "resolved")) resolved();
+    else if (!strcmp(test, "resolved-again") && argc > 2) resolved_again(atoi(argv[2]));
     else if (!strcmp(test, "default-names")) default_names();
     else if (!strcmp(test, "udp-unreachable")) udp_unreachable();
     else if (!strcmp(test, "options")) options();
     else {
         fprintf(stderr, "usage: net tcp|tcp-fork|tcp6|nonblock|refused|udp|udp-fork|udp-fork-late|udp-exec|udp-scm|"
                         "tcp-scm ADDRESS PORT [RELEASE]|dns-fork|"
-                        "loopback PORT|denied|auth-denied|environment|fake-ip|resolved|default-names|udp-unreachable|options\n");
+                        "loopback PORT|denied|auth-denied|environment|fake-ip|resolved|resolved-again N|default-names|udp-unreachable|options\n");
         return 2;
     }
     printf("PASSED\n");

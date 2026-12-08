@@ -101,10 +101,12 @@ Linux 伪终端给的一样（`\r\n` 结尾，键入的回显）。
 | 文件 | 是什么 |
 | --- | --- |
 | `runtime/embed/web/index.html`、`page.mjs` | 主线程：终端（xterm.js）、一行状态；把按键、粘贴（xterm.js 的 `onData`，guest 要了就加括号粘贴）、窗口大小（`FitAddon` 加 `ResizeObserver`）发给 worker，把 guest 的字节写进终端 |
-| `runtime/embed/web/worker.mjs` | 专用 Web Worker：取 `vmia.wasm` 和 `rootfs.pack`（显示进度），经 `vmia.mjs` 运行 `vmia run -t -w /root rootfs /bin/sh -l`。vmia 不在主线程上跑，guest 再忙页面也不卡 |
+| `runtime/embed/web/worker.mjs` | 专用 Web Worker：取 `vmia.wasm` 和 `rootfs.pack`（显示进度），经 `vmia.mjs` 运行 `vmia run -t -w /root rootfs /bin/sh -l`。vmia 不在主线程上跑，guest 再忙页面也不卡。开始前装上预先翻译的代码（发布的映像和页面以前做的），运行中把解释器跑过的块交给翻译器（[39-aot.md](39-aot.md) 第 10 节）；`?aot=off` 全部解释 |
+| `runtime/embed/web/translator.mjs` | 嵌套的 Web Worker，自己一个 `vmia.wasm` 实例，用里面的翻译器把解释器跑过的块翻译成模块，存下、发回（39-aot 第 10.2 节） |
+| `runtime/embed/web/store.mjs` | IndexedDB 里的存放：模块和页面做的映像，按翻译器的摘要和内容的摘要（39-aot 第 10.3 节） |
 | `runtime/embed/js/vmia.mjs` | 和 Node 共用的嵌入方，没有页面专用的代码 |
 | `runtime/embed/web/serve.mjs` | 开发用的服务器，只用 Node：`application/wasm` 等类型，默认带 COOP/COEP（跨源隔离，`SharedArrayBuffer` 以后要用），`--no-isolation` 不带 |
-| `runtime/tools/build_web.sh ROOTFS OUT` | 把上面几样、xterm.js、`vmia.wasm` 和 ROOTFS 打成的 `rootfs.pack` 放进一个静态目录，任何 web 服务器都能直接服务 |
+| `runtime/tools/build_web.sh ROOTFS OUT` | 把上面几样、xterm.js、`vmia.wasm`（去掉 DWARF 的 `.debug_*` 段，留下函数名，`tools/wasm_strip_debug.py`：8.4 MiB → 1.3 MiB，浏览器不用为调试信息留内存）、ROOTFS 打成的 `rootfs.pack`，和它的预先翻译的代码（`rootfs.aot`、`rootfs.aot.d/*.wasm`、清单 `rootfs.aot.json`，`tools/aot_wasm_image.sh`，要 Node）放进一个静态目录，任何 web 服务器都能直接服务 |
 | `tests/web/` | 检查 H：headless Chromium（Playwright，机器上有才跑） |
 | `runtime/embed/web/cloudflare/` | 放到 Cloudflare 上（6.3）：`deploy.sh WEB_DIR [DOMAIN]`，Worker `site.mjs` 从 R2 桶 `vmia-web` 服务这个静态目录 |
 
@@ -120,7 +122,7 @@ MIT 许可，ES 模块，不依赖别的包。
   里面有 npm 压缩包和每个文件的 SHA-256。
 - **许可证**：MIT，原文在 `LICENSE`（xterm）和 `LICENSE-addon-fit`，随页面一起发布（`vendor/xterm/`）。
 - **大小**：`xterm.mjs` 337 KiB（压缩前；gzip 后约 85 KiB），`xterm.css` 7 KiB，`addon-fit.mjs` 2 KiB。
-  相比 `vmia.wasm`（7.5 MiB）和 Alpine 的 `rootfs.pack`（8.8 MiB）可以忽略。
+  相比 `vmia.wasm`（发布的 1.3 MiB）和 Alpine 的 `rootfs.pack`（7.7 MiB）不算小，但只占页面内存的一小部分。
 - **不用 CDN**：页面离线、在内网、在任何静态服务器上都一样；版本不会在背后变；
   不向第三方泄露谁打开了页面。
 - **新依赖**：只是页面的，不进任何 worker，不进 C 代码。Playwright 只是测试用的机器工具，不进仓库。
@@ -130,18 +132,19 @@ MIT 许可，ES 模块，不依赖别的包。
 `tests/web/run.sh` 构建静态目录，用 `serve.mjs` 服务两次（跨源隔离和不隔离），Playwright 驱动
 headless Chromium（视口 1000x620，`deviceScaleFactor` 1）：等提示符；`ls / | wc -l` 是 17；
 `printf '%.3f\n' 3.14159` 是 3.142；`tty` 是 `/dev/pts/0`；`sleep 10` 后 ^C 立刻回到提示符；
-经剪贴板事件粘贴一行；缩小窗口后 `stty size` 是终端的新大小；最后截图 `OUT/page.png`。
+经剪贴板事件粘贴一行；缩小窗口后 `stty size` 是终端的新大小；最后截图 `OUT/page.png`。然后（不隔离）预先翻译的代码：同一个浏览器上下文访问两次，第一次取发布的模块、在页面里翻译、绝大多数块在映像里跑，第二次全部来自 IndexedDB、不取也不再翻译，再和 `?aot=off` 比一组 busybox 计算的时间（39-aot 第 10.4、10.5 节：约 12 到 14 倍）。
 没有 Node、`VMIA_TEST_ROOTFS`、Playwright 或它的 Chromium 时跳过。
 
 没验证：Safari、Firefox、手机和平板（触屏键盘、iOS 的 WKWebView），真正的 GPU 下的渲染，以及
-在公网上的加载时间（`rootfs.pack` 未压缩，靠服务器的 gzip）。
+在公网上的加载时间（`rootfs.pack` 未压缩，靠服务器的 gzip；本机和 Chromium 模拟限速下的数字在 39-aot 第 10.5 节）。
 
 ### 6.3 部署到 Cloudflare
 
-`sh runtime/embed/web/cloudflare/deploy.sh WEB_DIR [DOMAIN]`：把 `build_web.sh` 的目录逐个文件放进
-R2 桶 `vmia-web`，再部署 Worker `site.mjs`（`wrangler.jsonc`），有 DOMAIN 时挂在这个自定义域名上
-（域名的 zone 要在同一个账户里），没有时在 workers.dev 上。凭据按 wrangler 的方式给
-（`CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`）。
+`sh runtime/embed/web/cloudflare/deploy.sh WEB_DIR [DOMAIN]`：`sync_r2.py` 让 R2 桶 `vmia-web`
+正好装着 `build_web.sh` 目录里的文件（路径里有以点开头的部分的不传，例如 `.build`；对象的 ETag
+已是文件的 MD5 就不再传；构建不再产生的对象删掉），再部署 Worker `site.mjs`（`wrangler.jsonc`），
+有 DOMAIN 时挂在这个自定义域名上（域名的 zone 要在同一个账户里），没有时在 workers.dev 上。
+凭据是 `CLOUDFLARE_API_TOKEN` 和 `CLOUDFLARE_ACCOUNT_ID`（R2 用 REST 接口，Worker 用 wrangler）。
 
 - **为什么是 R2 而不是 Workers 静态资源**：静态资源一个文件最大 25 MiB，`vmia.wasm` 加上以后的 AOT
   映像会超过；静态资源的上传要用一次上传会话发的 JWT，而 R2 的对象接口只用账户的 API token，
@@ -149,11 +152,40 @@ R2 桶 `vmia-web`，再部署 Worker `site.mjs`（`wrangler.jsonc`），有 DOMA
 - **Worker 只做静态服务**：按扩展名给类型（`application/wasm` 是 `compileStreaming` 要的），
   ETag 和条件请求交给 R2（`onlyIf`），`cache-control: no-cache`（文件名不带内容哈希，每次重新验证，
   没变就是 304），拒绝 `..` 和以点开头的路径。不加 COOP/COEP：页面不需要（6 节开头）。
-- **旧文件**：名字固定，所以覆盖即更新；一个旧构建有而新构建没有的文件留在桶里，页面不引用它。
+- **同步，不是追加**：第一版逐个文件 `wrangler r2 object put`，每个文件 3 秒多，而且旧文件留在桶里；
+  一次把构建目录下一个子目录的 `.build`（编译产物）也传了上去，公开可读。现在桶里只有这次构建的文件，
+  没变的不传（AOT 模块的名字是内容哈希，换翻译器才会重传）。
 
 2026-12-08 部署在 `https://wisp.me/`：headless Chromium（经本容器的代理）3.1 秒出提示符
 （含下载约 17 MiB），`cat /etc/alpine-release` 是 3.21.3，`ls / | wc -l` 是 17，`crossOriginIsolated`
 是 false。这时页面还是解释器（AOT 进页面是另一步，39-aot.md）。
+
+同一天带上 AOT（39-aot.md 第 10 节）和 Wisp（40-wisp.md）重新部署，中继在 `wss://proxy.wisp.me/`：
+`https://wisp.me/?wisp=wss://proxy.wisp.me/` 在 headless Chromium（经本容器的代理）4.4 秒出提示符，
+`apk add tree` 经中继取两份 APKINDEX、装上 tree 并返回 0，`tree -L 1 /` 列出 18 个目录。
+
+### 6.4 页面上次停在哪一步
+
+iPhone 的 Safari 打开带 AOT 的页面会自己刷新（“此网页已刷新”），`?aot=off` 不会；桌面 Safari 和
+Chromium 都正常，2026-12-08 之前的版本也一样刷新。手机上没有控制台，所以页面自己记：`page.mjs`
+把每一步（页面载入和 userAgent，`vmia.wasm` 编译和实例化，根文件系统，每个 AOT 模块取到或从
+IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运行中块的计数）连同时间写进
+`localStorage` 的 `vmia.trail`（最多 40 条），`pagehide` 时记下这次访问正常结束。下次打开时，
+上次没结束的，终端上用黄字写 “The last visit stopped unfinished after: …” 和最后 8 步（控制台
+也写，`globalThis.vmiaLastVisit` 是整条记录）。WebContent 进程被杀不会有 `pagehide`，所以最后一步
+就是崩之前做到的地方。
+
+第一次在 iPhone 上（同一天）：每次都停在 “code made ahead of time taken: 6 modules, 0 failed” 之后，
+没到 “shell started”，也就是 shell 的第一个时间片里：模块的实例化（`vmia.mjs` 的 `#aotLoad`，
+同步的 `new WebAssembly.Instance`），或者第一次跑映像里的块。所以 `vmia.mjs` 的 `load` 第二个参数
+可以带 `aotModule(name, functions, state)`，每个模块实例化之前和之后各说一次，记进 trail；
+`vmia.run` 之前记 “starting the shell”。
+
+结果和改法见 39-aot.md 10.7 节：JavaScriptCore 在 iOS 上死在实例之间的 `return_call_indirect`。
+
+再加两个开关把可疑的部分一个个拿掉：`?preload=off` 不在 shell 开始前取、编译全部发布的模块
+（块第一次要跑时再按模块取，`vmia.mjs` 本来就会），`?translate=off` 不开翻译器（第二个
+`vmia.wasm` 实例）。本地 Chromium 三种都 0.5 秒到提示符。iPhone 上的结果还没有。
 
 ## 5. 没做的
 

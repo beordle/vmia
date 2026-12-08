@@ -44,8 +44,11 @@ typedef struct {
     KernelFileMount identity[3];
 } KernelBuiltinMounts;
 
+// The file systems of a process of `instance`: its tmpfs mounts are the instance's from the start
+// (kernel_builtin_join). NULL: a process that joins one later, whose tmpfs mounts are its own until
+// then.
 void kernel_builtin_init(KernelBuiltinMounts *vfs, GuestMachine machine, unsigned mount_flags,
-                         const GuestMemory *memory, GuestFdTable *files,
+                         struct Instance *instance, const GuestMemory *memory, GuestFdTable *files,
                          int64_t (*get_pid)(void), int64_t (*get_ppid)(void));
 
 // The machine of the process the mounts are of (kernel_files_set_machine): what /proc shows of it.
@@ -63,7 +66,8 @@ int kernel_builtin_mount(KernelBuiltinMounts *vfs, KernelFiles *files);
 // The process has joined `instance`: its tmpfs mounts become the instance's of the same name
 // (kernel_tmpfs_attach), which every process of the instance shares, as Linux's /dev/shm is one
 // file system for all. Until then each is a tmpfs of the process's own, empty. Before the process
-// opens anything on them. 0 or a negative Linux errno.
+// opens anything on them; nothing to do where they are the instance's already. 0 or a negative
+// Linux errno.
 int kernel_builtin_join(KernelBuiltinMounts *vfs, struct Instance *instance);
 // The process ends: its open tmpfs files let go of what they hold (kernel_tmpfs_process_exit). For
 // a worker that ends without closing its descriptors.

@@ -7,9 +7,11 @@
 
 enum {
     KERNEL_PIPE_PAGES = KERNEL_PIPE_MAX_CAPACITY / KERNEL_PIPE_BUF,
-    KERNEL_PIPE_POOL_PAGES = 128 * 1024 * 1024 / KERNEL_PIPE_BUF,
+    KERNEL_PIPE_POOL_PAGES = HOST_PIPE_POOL_BYTES / KERNEL_PIPE_BUF, // the host's (instance_limits.h)
 };
 _Static_assert(KERNEL_PIPE_POOL_PAGES <= UINT16_MAX + 1u, "a pipe page index must fit in its buffer");
+_Static_assert(KERNEL_PIPE_POOL_PAGES >= KERNEL_PIPE_PAGES && KERNEL_PIPE_POOL_PAGES % 64 == 0,
+               "the pool holds a pipe of the largest capacity, in whole words of its map");
 
 typedef struct {
     uint16_t page, begin, end;

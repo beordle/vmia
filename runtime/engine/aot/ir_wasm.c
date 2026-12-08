@@ -99,7 +99,7 @@ void x86_64_wasm_translator(unsigned char digest[32]) {
     guest_cpu_model_init(&cpu, GUEST_X86_64, GUEST_CPU_X86_64_V2, NULL, NULL);
     guest_isa_policy_init(&isa, &cpu, &cpu, &x86_isa_translator);
     X86LiftSource source = {NULL, probe_fetch};
-    X86LiftOptions options = {&isa, 0, 0};
+    X86LiftOptions options = {.policy = &isa, .inline_float = 1};
     IrBlock blocks[sizeof(probe_code)];
     const IrBlock *list[sizeof(probe_code)];
     size_t count = 0;
@@ -261,7 +261,7 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
     ShadowShareFingerprint fingerprint;
     x86_64_wasm_fingerprint(&isa, &fingerprint);
     uint32_t fingerprint_number = shadow_aot_writer_fingerprint(&writer, &fingerprint);
-    X86LiftOptions lift = {&isa, 0, 0};
+    X86LiftOptions lift = {.policy = &isa, .inline_float = 1}; // compiled: SSE floating point inline (lift.h)
     IrBlock *blocks = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*blocks));
     const IrBlock **list = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*list));
     int failed = !blocks || !list || !fingerprint_number;

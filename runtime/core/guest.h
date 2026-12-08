@@ -61,6 +61,10 @@ typedef struct GuestMemory {
     // The guest window this memory is in (arch/window.h; core/mm/guest_window.h): guest address a is
     // its host address there. NULL: none.
     const GuestWindow *window;
+    // The tables of `window` where it is paged (core/mm/guest_paged.h), which writes change: a chunk
+    // that is not the process's alone is copied before anything writes it (guest_memory_own). NULL:
+    // the window is not paged, or there is none.
+    struct GuestPaged *paged;
     // What runs guest code from this memory, and its own first argument to each hook
     // (core/task/exec_hooks.h, exec_hooks_set): NULL until one does.
     const struct ExecHooks *exec;
@@ -109,6 +113,12 @@ int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char 
                         const unsigned char random[16],
                         const char *execfn, size_t argc, char *const argv[],
                         size_t envc, char *const envp[], GuestAddress *sp);
+// The same in `memory`, which holds `stack`, wherever its pieces lie on the host.
+int guest_initial_stack_in(const GuestMemory *memory, const ElfImage *image, GuestRegion stack,
+                           size_t page_size, GuestAddress interpreter_base, GuestAddress vdso, const GuestCpuAux *cpu,
+                           const unsigned char random[16],
+                           const char *execfn, size_t argc, char *const argv[],
+                           size_t envc, char *const envp[], GuestAddress *sp);
 
 typedef struct {
     uint64_t number;
@@ -178,7 +188,10 @@ enum {
 
 struct KernelTask;
 
-// Callers validate the guest span and permissions before accessing the backing.
+// The host address of guest address `address`. Guest memory need not lie on the host in one piece
+// (a chunked or paged window, arch/window.h): an access of more than one byte through it is right
+// only within guest_memory_piece; guest_memory_read and the rest below go piece by piece. Callers
+// validate the guest span and permissions before accessing the backing.
 static inline void *guest_memory_data(const GuestMemory *memory, uint64_t address) {
     if (memory->window) return (void *)guest_window_host(memory->window, address);
     if (memory->fixed_backing && address >= memory->fixed_start && address < memory->fixed_end)
@@ -186,7 +199,28 @@ static inline void *guest_memory_data(const GuestMemory *memory, uint64_t addres
     return (void *)(uintptr_t)address;
 }
 
+// How much of [start, start + size) is mapped with the `required` permissions, from start on. With
+// GUEST_WRITE, that much is made the process's own to write (guest_memory_own): a caller may write
+// there through guest_memory_data too. (Where there is no memory left for that, less.)
 size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t size, unsigned required);
+// The same, but no further than [start, start + size) lies on the host in one piece: for a caller
+// that then accesses it through guest_memory_data.
+size_t guest_memory_piece_prefix(const GuestMemory *memory, GuestAddress start, size_t size, unsigned required);
+// How much of [address, address + size) lies on the host in one piece from `address` on.
+size_t guest_memory_piece(const GuestMemory *memory, uint64_t address, size_t size);
+// The host address of [address, address + size) where it lies on the host in one piece, else NULL.
+void *guest_memory_span(const GuestMemory *memory, uint64_t address, size_t size);
+// Makes [address, address + size) of a paged window's memory the process's own to write: each chunk
+// a fork shares, or the chunk of zeroes of memory never written, is copied first (core/mm/guest_paged.h).
+// Nothing to do in other memory. 0, or -ENOMEM. For a writer through guest_memory_data that made no
+// guest_memory_prefix check for GUEST_WRITE.
+int guest_memory_own(const GuestMemory *memory, uint64_t address, size_t size);
+// Copies between guest memory and the host's, piece by piece: the caller checked the access
+// (guest_memory_prefix), or knows it. A write makes the memory the process's own first
+// (guest_memory_own), which a caller that checked has done; there being no memory for it is fatal.
+void guest_memory_read(const GuestMemory *memory, uint64_t address, void *out, size_t size);
+void guest_memory_write(const GuestMemory *memory, uint64_t address, const void *data, size_t size);
+void guest_memory_fill(const GuestMemory *memory, uint64_t address, int byte, size_t size);
 // The region of `memory` that covers `address`, trying the one at *index first, whatever *index
 // holds (out of range, or from a list that changed since): for a caller that asks about addresses
 // near the last one again and again (an engine translating code, block after block of one library)

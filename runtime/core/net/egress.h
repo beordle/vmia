@@ -62,19 +62,29 @@ typedef enum {
 
 // What a proxy speaks: SOCKS5 (RFC 1928; core/net/socks5.h), which carries TCP connections and UDP
 // datagrams, or HTTP's CONNECT (RFC 9110, section 9.3.6; core/net/http_connect.h), which carries
-// TCP connections only.
+// TCP connections only. Or a Wisp relay (refactor/40-wisp.md): TCP connections as streams of one
+// WebSocket, which the host opens itself (KernelHostNet.connect_relay, core/net/host_net.h), so that
+// core speaks no byte of it: what the guest asks for (an address, or the name a fake-ip address
+// stands for) is what the host's stream is opened to. Only a host that has such streams takes it
+// (RunHost.relay_egress): the WebAssembly host, whose embedder speaks Wisp.
 typedef enum {
     KERNEL_PROXY_SOCKS5 = 0,
     KERNEL_PROXY_HTTP = 1,
+    KERNEL_PROXY_WISP = 2,
 } KernelProxyKind;
 
+enum { KERNEL_EGRESS_RELAY_MAX = 1024 };
+
 // A proxy server: what it speaks, its address (an IPv4 or IPv6 address, never a name), and a
-// username and password (RFC 1929's, or HTTP's Basic scheme); an empty username offers none.
+// username and password (RFC 1929's, or HTTP's Basic scheme); an empty username offers none. A
+// Wisp relay has no address of its own here: `relay` is its WebSocket URL, which only the host
+// opens (any token the relay wants is in its query), and `server` is empty.
 typedef struct {
     uint8_t kind; // KernelProxyKind
     KernelNetEndpoint server;
     char username[256];
     char password[256];
+    char relay[KERNEL_EGRESS_RELAY_MAX]; // KERNEL_PROXY_WISP: "ws://..." or "wss://...", NUL-terminated
 } KernelEgressProxy;
 
 typedef struct {
@@ -104,9 +114,28 @@ typedef struct {
     uint8_t *answer;         // in: room for a reply, `capacity` bytes
     size_t capacity;
     size_t size; // ANSWER: the reply's length
+    // The instance's answer cache (core/net/dns_cache.h). In: the monotonic clock (ns); `retry`:
+    // asked again after waiting for another's exchange (not audited again); `alone`: the caller will
+    // not wait (again), so nothing is claimed for it. Out: what the cache made of the query
+    // (KernelEgressDnsCache).
+    int64_t now;
+    uint8_t retry, alone;
+    uint8_t cache;
 } KernelEgressDns;
 
-// The handler. Both functions are called from system calls, with the process locks held, and must
+typedef enum {
+    KERNEL_EGRESS_DNS_UNCACHED, // nothing: report no reply (dns_reply may still be told; it ignores it)
+    KERNEL_EGRESS_DNS_CACHE_HIT, // ANSWER from the cache
+    // FORWARD or PASS: the query is the instance's pending one; report the reply with dns_reply
+    // (a failed exchange too), which wakes waiters when it returns 1.
+    KERNEL_EGRESS_DNS_CACHE_CLAIMED,
+    // FORWARD or PASS over TCP: an identical exchange is in flight. The caller may wait for the
+    // instance's DNS wake point (Instance.dns_settled) and ask again (`retry`), or ask again
+    // `alone`.
+    KERNEL_EGRESS_DNS_CACHE_BUSY,
+} KernelEgressDnsCache;
+
+// The handler. Its functions are called from system calls, with the process locks held, and must
 // not block.
 typedef struct KernelEgress KernelEgress;
 struct KernelEgress {
@@ -121,6 +150,14 @@ struct KernelEgress {
     // KernelEgressDnsVerdict, or a negative Linux errno that the send fails with. NULL: no DNS
     // interception, and port 53 is routed like any other.
     int (*dns_query)(const KernelEgress *egress, const uint8_t *query, size_t size, KernelEgressDns *dns);
+    // The reply to a query the hook passed on or forwarded, for its answer cache: `query` is the
+    // query of an exchange of the kernel's own (over TCP) along dns->route to dns->server, and
+    // reply[0..size) its reply, size 0 when the exchange failed; or `query` is NULL and the reply is
+    // a UDP datagram that came from dns->server's port 53, kept only when the instance sent a query
+    // it answers. dns->now is the monotonic clock. Returns 1 when waiters of the instance's DNS wake
+    // point should look again, else 0. NULL: no cache. Must not block.
+    int (*dns_reply)(const KernelEgress *egress, const uint8_t *query, size_t query_size, const KernelEgressDns *dns,
+                     const uint8_t *reply, size_t size);
 };
 
 // ---- Audit --------------------------------------------------------------------------------------
@@ -146,6 +183,7 @@ typedef struct {
     const KernelNetEndpoint *mapped;
     const KernelNetAddress *addresses; // DNS: the addresses answered
     size_t address_count;
+    uint8_t cached; // DNS: answered from the instance's answer cache
 } KernelEgressAuditEvent;
 
 typedef struct {
@@ -162,6 +200,7 @@ KernelEgressAudit kernel_egress_trace_audit(void);
 
 struct KernelDnsRules;
 struct KernelDnsMapAccess;
+struct KernelDnsCacheAccess;
 
 // The handler a launcher configures: one action for every destination that is not local
 // (kernel_egress_parse), and the DNS strategies (kernel_egress_set_dns, core/net/dns.h).
@@ -174,6 +213,8 @@ typedef struct {
     // replaced as a whole; what they gave out is in the instance's table, `dns_map`.
     struct KernelDnsRules *dns;
     const struct KernelDnsMapAccess *dns_map; // kernel_egress_attach
+    // The instance's answer cache (kernel_egress_attach); NULL: none. Its size is the rules'.
+    const struct KernelDnsCacheAccess *dns_cache;
     KernelEgressAudit audit;   // optional
 } KernelEgressConfig;
 
@@ -187,6 +228,11 @@ typedef struct {
 //   http://[USER[:PASSWORD]@]HOST:PORT      every TCP destination through this HTTP proxy's
 //                                           CONNECT, as HOST and USER above; UDP has no way
 //                                           through it, and is refused with ENETUNREACH
+//   ws://HOST[:PORT]/[PATH]                 every TCP destination as a stream of this Wisp relay
+//   wss://HOST[:PORT]/[PATH]                (refactor/40-wisp.md), which the host opens; UDP
+//                                           refused with ENETUNREACH, as through HTTP. The URL is
+//                                           the host's to read (a name is fine); a token goes in
+//                                           its query, as the relay wants it
 // Returns NULL, or a message saying what is wrong with it. It starts `config` afresh, without DNS
 // rules: set those after it.
 const char *kernel_egress_parse(const char *spec, KernelEgressConfig *config);
@@ -201,9 +247,11 @@ void kernel_egress_strip_credentials(char *spec);
 
 // Reads the DNS setting: the rules of kernel_dns_rules_parse; "": none, and every query is routed
 // as any datagram. NULL: the default of the egress action, the same on every host: none for direct
-// and deny; through a proxy, "localhost answer:127.0.0.1,::1; fake-ip", so that the proxy resolves
-// the guest's names. Checks the rules against the egress action: fake-ip needs a proxy, which
-// resolves its names; remote needs a SOCKS5 server. Returns NULL, or what is wrong, with *line its
+// and deny; through a SOCKS5 or HTTP proxy, "localhost answer:127.0.0.1,::1; fake-ip", so that the
+// proxy resolves the guest's names; through a Wisp relay, "localhost answer:127.0.0.1,::1;
+// remote:8.8.8.8/tcp", real answers over the relay's TCP (refactor/40-wisp.md, section 4). Checks
+// the rules against the egress action: fake-ip needs a proxy, which resolves its names; remote
+// needs a SOCKS5 server, or a Wisp relay with /tcp. Returns NULL, or what is wrong, with *line its
 // statement's line.
 const char *kernel_egress_set_dns(KernelEgressConfig *config, const char *rules, unsigned *line);
 
@@ -214,10 +262,11 @@ const char *kernel_egress_set_dns(KernelEgressConfig *config, const char *rules,
 int kernel_egress_reaches_outside(const KernelEgressConfig *config);
 
 // Gives the handler the instance's name table (Instance.dns_map; NULL where there is none), set to
-// the pools of the rules' fake-ip, and the trace's audit sink (kernel_egress_trace_audit) when it
-// has none. Returns NULL, or what is wrong: fake-ip without a table, or a
-// table another setting set up.
-const char *kernel_egress_attach(KernelEgressConfig *config, const struct KernelDnsMapAccess *map);
+// the pools of the rules' fake-ip, its answer cache (Instance.dns_cache; NULL: none), and the
+// trace's audit sink (kernel_egress_trace_audit) when it has none. Returns NULL, or what is wrong:
+// fake-ip without a table, or a table another setting set up.
+const char *kernel_egress_attach(KernelEgressConfig *config, const struct KernelDnsMapAccess *map,
+                                 const struct KernelDnsCacheAccess *cache);
 
 // The handler of `config` for Instance.egress: NULL when it sends every destination directly and
 // has no DNS rules and no audit.

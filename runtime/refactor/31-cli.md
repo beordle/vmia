@@ -103,7 +103,7 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 | `--user UID[:GID]`、`--allow-setuid` | guest 的身份 | `ELFRUN_USER`、`ELFRUN_ALLOW_SETUID`、`ELFRUN_FAKEROOT` |
 | `--platform linux/amd64\|linux/arm64` | guest 的架构，宿主支持两种时选择 | macOS `--platform` |
 | `--cpu BASELINE`、`--insn-policy POLICY` | guest 看到的 CPU | `ELFRUN_CPU`、`ELFRUN_INSN_POLICY`、Windows 同名选项 |
-| `--egress SETTING`、`--dns RULES` | 网络出口和 DNS | `ELFRUN_EGRESS`、`ELFRUN_DNS`、`VMIA_PROXY` |
+| `--egress SETTING`、`--dns RULES` | 网络出口和 DNS（WebAssembly 上还有 `wss://` 的 Wisp 中继，40-wisp.md） | `ELFRUN_EGRESS`、`ELFRUN_DNS`、`VMIA_PROXY` |
 | `-p [ADDR:]HOST:GUEST[/tcp\|/udp]` | 发布端口 | `ELFRUN_PUBLISH` |
 | `--gui`、`--audio`、`--serial HOST GUEST` | 显示、音频、串口 | macOS `--gui`，Windows `--audio`、`--serial`；`--serial` 三个宿主都有，各宿主的做法见 `runtime/README.md` 的 "Host serial ports" |
 | `--sandbox appcontainer\|none` | 宿主沙箱；宿主没有的取值是错误 | Windows `--sandbox` |

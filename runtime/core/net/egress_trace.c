@@ -3,6 +3,7 @@
 // per decision, on standard error, as core/trace.c writes the system calls:
 //
 //   [trace:egress] dns A example.com @10.0.2.3:53 fake-ip -> 198.18.0.5
+//   [trace:egress] dns A example.com @10.0.2.3:53/udp remote -> cache     (the answer cache's)
 //   [trace:egress] tcp 198.18.0.5:443 (example.com) proxy -> example.com:443
 
 #include "egress.h"
@@ -36,7 +37,7 @@ static void trace_record(void *context, const KernelEgressAuditEvent *event) {
     if (!type) snprintf(number, sizeof(number), "type%u", event->type);
     fprintf(stderr, "[trace:egress] dns %s %s @%s/%s %s -> %s\n", type ? type : number, event->name ? event->name : "",
             destination, transport, event->decision[0] ? event->decision : "(no rule)",
-            mapped[0] ? mapped : answers[0] ? answers : event->address_count ? "" : "-");
+            event->cached ? "cache" : mapped[0] ? mapped : answers[0] ? answers : event->address_count ? "" : "-");
 }
 
 void kernel_egress_trace_dial(const KernelDialEnd *end, int published) {

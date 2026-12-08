@@ -142,6 +142,9 @@ typedef struct {
     bool names;        // --name: other commands reach the instance (vmia snapshot, stop, exec)
     bool exec;         // vmia exec: one more process in a running instance (instance_exec)
     bool snapshot;     // vmia snapshot of its instances, and vmia restore
+    // --egress ws:// and wss://: connections as streams of a Wisp relay, which the host opens
+    // (KernelHostNet.connect_relay; refactor/40-wisp.md).
+    bool relay_egress;
     bool gui, gpu, audio, serial;
 } RunHost;
 

@@ -6,8 +6,15 @@
 // WebAssembly host (refactor/34-wasm.md, M2) and the reference every other tier is compared with
 // (refactor/37-ir.md). It knows no guest architecture and no host: memory is a table of callbacks
 // (IrMemory), and the guest's architecture makes signals of how a block left (IrExit).
+//
+// A block is prepared once (ir_interp_prepare) into the interpreter's own form: compact
+// operations specialized by type and by a constant operand, an address's constant offset folded
+// into its access, the cold operations (IR_OP_COLD) left out; they run threaded (computed goto
+// where the compiler has it, a switch elsewhere). Operations it has no special form for run as
+// the IR has them (ir_ops.h), one function for all.
 
 #include "ir.h"
+#include "arch/window.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -23,18 +30,22 @@ typedef enum {
 
 // Guest memory. An access of `size` bytes at guest address `addr` either happens whole or fails
 // without having changed anything (a store that crosses into a page it may not write changes
-// neither page). The direct path: an access that lies wholly below `limit` is at host address
-// addr + delta, by the interpreter itself, and atomic where the IR says so (ATOMIC_RMW, CMPXCHG);
-// where such an access can fault on the host, the host catches the fault and abandons the block
-// (ir_interp_abandon), and the interpreter records before each access which operation it is
-// (IrInterp.at). Everything else goes through the callbacks, which return 0 or an
-// IrFault.
+// neither page). The direct path, by the interpreter itself, and atomic where the IR says so
+// (ATOMIC_RMW, CMPXCHG), is either
+//   - linear: an access that lies wholly below `limit` is at host address addr + delta; where such
+//     an access can fault on the host, the host catches the fault and abandons the block
+//     (ir_interp_abandon), and the interpreter records before each access which operation it is
+//     (IrInterp.at); or
+//   - paged (`paged`, a paged window, arch/window.h): an access its tables allow, by the window's
+//     rule, which never faults.
+// Everything else goes through the callbacks, which return 0 or an IrFault.
 typedef struct IrMemory {
     void *ctx;
     uintptr_t delta;
-    uint64_t limit; // 0: no direct path
+    uint64_t limit; // 0: no linear direct path
     int (*read)(void *ctx, uint64_t addr, void *out, size_t size);
     int (*write)(void *ctx, uint64_t addr, const void *in, size_t size);
+    const GuestWindow *paged; // NULL: linear
 } IrMemory;
 
 typedef enum {
@@ -59,24 +70,51 @@ typedef struct IrExit {
     uint64_t info;
 } IrExit;
 
+// A block prepared for the interpreter (ir_interp_prepare): its operations in the interpreter's
+// form, kept with the block. What is in it is the interpreter's.
+typedef struct IrInterpCode {
+    const IrBlock *block;
+    struct IrInterpInsn *insns; // what runs on the way through the block, then its end
+    uint32_t ninsns, insn_cap;
+    uint32_t *slot;             // the value of each operation of the block: its first 8-byte slot
+    uint32_t slot_cap;          // operations slot has room for
+    uint32_t nslots;
+    uint8_t cold;               // the block has cold operations: leaving early recovers them
+} IrInterpCode;
+
 // The interpreter's own memory: the values of a block while it runs. One per thread.
 typedef struct IrInterp {
-    void *values;
-    uint32_t capacity;
-    volatile uint32_t at; // the operation of the block that accesses memory now (IrMemory, direct path)
+    uint64_t *values;
+    uint32_t capacity;           // slots
+    volatile uint32_t at;        // the operation of the block that accesses memory now (IrMemory, direct path)
+    const IrInterpCode *running; // what ir_interp_exec ran last, for ir_interp_abandon
+    IrInterpCode scratch;        // ir_interp_run's
 } IrInterp;
 
 void ir_interp_init(IrInterp *in);
 void ir_interp_destroy(IrInterp *in);
 
-// Runs block `b` against `state` (of the layout b->guest) and `mem`. 0, or -1 when the
+// Prepares block `b` (well formed: ir_check) into `code` (zeroed, or prepared before: its memory is
+// used again), which refers to `b` from then on. 0, or -1 without memory.
+int ir_interp_prepare(IrInterpCode *code, const IrBlock *b);
+void ir_interp_code_destroy(IrInterpCode *code);
+// Gives back the room a prepared block does not fill, as ir_block_fit: for one that is kept.
+void ir_interp_code_fit(IrInterpCode *code);
+// The memory a prepared block holds besides its own structure, as ir_block_bytes.
+size_t ir_interp_code_bytes(const IrInterpCode *code);
+
+// Runs a prepared block against `state` (of the layout b->guest) and `mem`. 0, or -1 when the
 // interpreter's memory for the block cannot be had (nothing ran).
+int ir_interp_exec(IrInterp *in, const IrInterpCode *code, void *state, const IrMemory *mem, IrExit *exit);
+
+// Prepares block `b` and runs it (for a block that runs once). 0, or -1 without memory.
 int ir_interp_run(IrInterp *in, const IrBlock *b, void *state, const IrMemory *mem, IrExit *exit);
 
-// The host caught a fault of a direct access of the block that `in` ran (operation in->at), which
-// it left without returning: fills `exit` as that access's IR_EXIT_FAULT (`fault` at guest address
-// `addr`; a write unless the operation is a LOAD) and sets the state's program counter to its instruction's. The
-// state is precise there (ir.h), as the interpreter writes the state in the IR's order.
+// The host caught a fault of a direct access of block `b`, the one that `in` ran last (operation
+// in->at), which it left without returning: fills `exit` as that access's IR_EXIT_FAULT (`fault`
+// at guest address `addr`; a write unless the operation is a LOAD) and sets the state's program
+// counter to its instruction's. The state is precise there (ir.h), as the interpreter writes the
+// state in the IR's order and recovers what is cold before the access.
 void ir_interp_abandon(const IrInterp *in, const IrBlock *b, void *state, int fault, uint64_t addr, IrExit *exit);
 
 #endif

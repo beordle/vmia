@@ -178,7 +178,10 @@ int (*host_mapping)(void *obj, HostMapSource *out);         // 阶段 4e 的 mem
 | win 宿主挂载的目录 | `windows/host_dir.c` | 给 `host_dir_file_ops` 补 `getdents` |
 | socket | `core/net/socket.c` | 现有函数，包装成 `KernelFileOps` 加 `KernelSocketOps` |
 
-4. 每张表里读写函数的缓冲区是**宿主内存**。guest 内存的校验和分块拷贝由 `core/` 负责（`core/file_io.c:8-69` 已有分块，上限 64 KiB）。
+4. 每张表里读写函数的缓冲区是**宿主内存**。guest 内存的校验和分块拷贝由 `core/` 负责（`core/file_io.c:8-69` 已有分块，上限 64 KiB）。分块是中转缓冲区的事，不是 guest 看到的短读写：普通文件、阻塞的 pipe 写，以及声明
+   `KernelFileOps.whole_transfers` 的文件（`/dev/zero`、`/dev/null`、`/dev/urandom`，Linux 的 `read_iter_zero`、
+   `write_null` 一次读写完，只因信号提前停）在一块满了之后接着下一块（`core/fd/sys_file.c`，
+   `transfer_at_position`；`tests/linux/rw_whole.c` 对照原生）。
 
 **不改行为。** `operation()` 里的 `case` 这一步还在，只是函数体改为调用新表里的函数。
 
@@ -417,7 +420,10 @@ Windows 是 `SEC_RESERVE` 的页文件 section，macOS 是删掉的临时文件�
 （13-broker.md"Memory objects"），各进程第一次用到时打开并映射一次（`KernelTmpFs.cache`），`read`、`write`、
 `ftruncate` 都经这个视图，在锁内 `memcpy`，没有额外的系统调用。增长按 1.5 倍预留（Linux `ftruncate` 对象，
 Windows 提交页），缩小时 Linux 把多出的部分还给宿主。Windows 的 section 容量创建时固定（首次至少 1 MiB，按需要的两倍），
-超过时换一个更大的对象并拷贝。
+超过时换一个更大的对象并拷贝。WebAssembly 的对象是模块内存里的一块，容量在创建时整块占下
+（wasm 内存没有只预留不提交的页），所以那里按需要的大小建（`host_memory_capacity_committed`），
+靠 1.5 倍增长让追加很少搬家；否则每个小文件占 2 MiB，`apk add vim`（约 1900 个文件）在 4 GiB
+的模块内存里写到一半就 `ENOSPC`。
 
 **`mmap(MAP_SHARED)`。** `KernelFileOps.memory_object` 给出对象在本进程的句柄：Linux worker 直接 `mmap` 这个 memfd，
 Windows 把 section 的句柄复制一份做视图（`MmSource.object`，`windows/memory.c` 的 `open_section`），macOS 映射那个临时文件。

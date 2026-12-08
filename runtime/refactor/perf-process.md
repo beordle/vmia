@@ -118,7 +118,8 @@ under AOT.
 2. **execve views the program file and lets go once it is loaded** (core/sys_file.h
    `KernelFileBytes`, `KernelFileOps.view`; `kernel_program_loaded`).
    - A host file maps its first bytes read-only, so the loader reads the page cache, and only
-     the pages it looks at. Other files are read as before.
+     the pages it looks at. A file of a rootfs pack held in memory (imagefs: the WebAssembly
+     page's image, a mapped pack) is its bytes in the image. Other files are read as before.
    - The Linux worker releases the bytes as soon as it has installed the program, so no later
      fork copies them. The Windows and macOS workers keep them, since they translate from them
      later; for them, only the names changed.
