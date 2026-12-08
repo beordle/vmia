@@ -446,6 +446,9 @@ int kernel_unix_connect(KernelUnix *view, uint32_t ref, const KernelUnixName *na
             embryo->sndbuf = other->sndbuf;
             embryo->rcvbuf = other->rcvbuf;
             embryo->name = other->name; // getsockname of the accepted socket; it is not in the index
+            // An AF_INET one's says who connected and to what (core/net/socket.c, local_accept),
+            // still there when the connecting socket is gone.
+            if (self->name.kind == KERNEL_UNIX_NAME_INET) embryo->name = self->name;
             embryo->name_next = 0;
             uint32_t index = index_of(&op, embryo) + 1;
             if (other->accept_tail) op.area->endpoints[other->accept_tail - 1].next_embryo = index;

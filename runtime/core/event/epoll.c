@@ -902,6 +902,12 @@ static int watch_target(const GuestFdResource *resource, int create, KernelObjec
         }
         return 0;
     }
+    uint32_t endpoint;
+    if (guest_socket_local_endpoint(resource, &endpoint)) {
+        *kind = KERNEL_EPOLL_UNIX;
+        *id = (KernelObjectId){.index = endpoint};
+        return 1;
+    }
     *kind = KERNEL_EPOLL_HOST;
     return resource->ops && resource->ops->poll_description ?
            resource->ops->poll_description(resource->metadata, create, id) : 0;

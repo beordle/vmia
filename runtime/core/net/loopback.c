@@ -123,7 +123,10 @@ static int64_t bind_name(KernelLoopbackTable *table, KernelLoopbackName *name, K
 static int64_t listen_name(KernelLoopbackTable *table, KernelLoopbackName *name, KernelLoopbackName *other) {
     KernelLoopbackName *slot = find(table, name->id);
     if (!slot) return -LINUX_ENOENT;
-    if (slot->flags & KERNEL_LOOPBACK_LISTENING) return 0;
+    if (slot->flags & KERNEL_LOOPBACK_LISTENING) {
+        *name = *slot;
+        return 0;
+    }
     for (size_t i = 0; i < KERNEL_LOOPBACK_NAMES; ++i) {
         KernelLoopbackName *held = &table->names[i];
         if (held != slot && held->id && (held->flags & KERNEL_LOOPBACK_LISTENING) && held->protocol == slot->protocol &&
@@ -134,6 +137,7 @@ static int64_t listen_name(KernelLoopbackTable *table, KernelLoopbackName *name,
         }
     }
     slot->flags |= KERNEL_LOOPBACK_LISTENING;
+    slot->endpoint = name->endpoint;
     *name = *slot;
     return 0;
 }
@@ -145,7 +149,8 @@ static int64_t connect_name(KernelLoopbackTable *table, const KernelLoopbackName
     int best_exact = 0;
     for (size_t i = 0; i < KERNEL_LOOPBACK_NAMES; ++i) {
         const KernelLoopbackName *held = &table->names[i];
-        if (!held->id || held->protocol != name->protocol || held->guest.port != name->guest.port || !held->host.port)
+        if (!held->id || held->protocol != name->protocol || held->guest.port != name->guest.port ||
+            (!held->host.port && !held->endpoint))
             continue;
         if (held->protocol == KERNEL_LOOPBACK_TCP && !(held->flags & KERNEL_LOOPBACK_LISTENING)) continue;
         if (!covers(&held->guest.address, held->flags, &name->guest.address)) continue;
