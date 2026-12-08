@@ -35,6 +35,10 @@ uint64_t host_memory_capacity(uint64_t requested) {
     return capacity ? capacity : GRANULE;
 }
 
+int host_memory_capacity_committed(void) {
+    return 1;
+}
+
 int host_memory_create(uint64_t capacity, int64_t *handle) {
     capacity = host_memory_capacity(capacity);
     if (capacity > SIZE_MAX - sizeof(Object)) return -LINUX_ENOSPC;

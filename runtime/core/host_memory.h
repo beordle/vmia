@@ -13,6 +13,8 @@
 //   Windows  a section of the paging file made with SEC_RESERVE, of a fixed capacity: its pages
 //            are committed as the object grows, through any view, and every view of every process
 //            sees them (host/win32/memory.h maps such a section as a guest's shared mapping).
+//   WebAssembly  a block of the module's memory, of a fixed capacity taken whole when the object
+//            is made: a wasm memory reserves nothing (host/wasm/host_memory.c).
 //
 // A handle is the host's: a file descriptor (close-on-exec) or a HANDLE (not inheritable). The
 // object holds `capacity` bytes at most; a caller that needs more makes a new object and copies.
@@ -24,6 +26,10 @@
 // The capacity an object made for `requested` bytes has: UINT64_MAX where an object grows as far
 // as it is asked to (POSIX hosts), else `requested` rounded up to the host's allocation granularity.
 uint64_t host_memory_capacity(uint64_t requested);
+// 1 where an object's whole capacity is memory taken when it is made (WebAssembly), so that a
+// caller asks for no more than it will use; 0 where capacity costs nothing until it is grown into
+// (Windows reserves it, POSIX hosts have no limit).
+int host_memory_capacity_committed(void);
 // A new object, holding nothing yet, of host_memory_capacity(capacity) bytes.
 int host_memory_create(uint64_t capacity, int64_t *handle);
 // Makes [from, to) of the object usable, `view` being a view of it in this process
