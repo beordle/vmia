@@ -8,6 +8,9 @@ guest 里没改过的程序用 OpenGL/GLES（以后是 Vulkan），命令序列�
 Metal、Windows 的 D3D、浏览器的 WebGL2/WebGPU、Linux 的 GL/Vulkan。这是虚拟机里 virgl 的做法，只是
 没有虚拟机：
 
+> 路线更新：浏览器上改走 GLES API 转发（guest 里放我们的 `libEGL`/`libGLESv2`），原因和步骤见 `42-gles.md`。
+> 下面"guest 侧不改"是 virgl 那条路的前提；core 的设备、原语表和 `gl.mjs` 两条路共用。
+
 - **guest 侧不改。** Alpine 3.21 的 Mesa 24.2.8 自带 virgl 的 Gallium 驱动（`virtio_gpu_dri.so`，在
   `libgallium-24.2.8.so` 里）和 Venus（Vulkan）驱动的协议。它们只认 Linux 的接口：`/dev/dri/renderD128`
   上 virtio-gpu 的 DRM ioctl，`/sys/dev/char/226:128` 下的设备拓扑。所以 VMIA 要实现的是这个 Linux
@@ -103,7 +106,8 @@ WebGL2 的三个缺口怎么补（都在宿主的 GL 层，virglrenderer 不改�
 | --- | --- |
 | `memory_object` 的偏移 | 做了；所有宿主的调用方都改了 |
 | core 的 virtio-gpu 设备 | 做了：`core/gpu/virtgpu.c`；`/dev/dri/renderD128` 和 `/sys` 的拓扑在实例有 GPU（`Instance.gpu`）时出现；ioctl 在 `core/fd/sys_file.c` 分发。`tests/core/test_virtgpu.c` 用记录调用的假后端测了上表每个 ioctl、`mmap` 的偏移、句柄和 PRIME 的生命周期（ASan 下也过）。fork：Linux 的 GEM 句柄属于打开文件描述，fork 后父子共用；只有 M:1 的宿主有 GPU，那里父子本来就共用描述（`tests/core/test_scope.c` 的豁免） |
-| wasm 后端（virglrenderer + WebGL2） | 进行中 |
+| wasm 后端（virglrenderer + WebGL2） | 编进 `vmia.wasm`，Chromium 里在 WebGL2 上初始化成功；guest 程序经它出图没做成：Alpine 的 Mesa 拖着 154 MB 的 libLLVM，先是 128 MiB 窗口放不下（已修，地址空间按需长大），再是装载在解释器里要几分钟。浏览器改走转发，见 `42-gles.md` |
+| GLES API 转发 | 设计和路线：`42-gles.md` |
 | 合成器收 dmabuf（`zwp_linux_dmabuf_v1`），GPU 资源直接上屏 | 未做 |
 | 多进程宿主（Linux、macOS、Windows 的 worker）上设备的归属：命令要到实例里唯一拿着 GPU 的那一方 | 未做；M:1 的 wasm 没有这个问题 |
-| Venus（Vulkan） | 未做 |
+| Venus（Vulkan） | 未做；只对原生宿主有意义，落不到 WebGPU 上 |
