@@ -688,7 +688,8 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
     int end = -1;
     if (t->parked) end = system_call(t);
     else if (t->held || wasm_host_kicked(&t->host) || t->task.exiting) end = safe_point(t, NULL, 0);
-    const IrMemory memory = {self, (uintptr_t)self->space.base, self->space.high, memory_outside, memory_outside_write};
+    // A system call can move the window (host/wasm/memory.h, "Growing"): read again after each.
+    IrMemory memory = {self, (uintptr_t)self->space.base, self->space.high, memory_outside, memory_outside_write};
     for (int blocks = 0; end < 0 && blocks < SLICE_BLOCKS && !worker.finished; ++blocks) {
         uint32_t function = aot.accepted && !aot.off ? aot_function(self, t->s.rip) : 0;
         int kind;
@@ -709,6 +710,8 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             save_regs(t);
             call_from_regs(t);
             end = system_call(t);
+            memory.delta = (uintptr_t)self->space.base;
+            memory.limit = self->space.high;
         } else if (kind == X86_EXIT_TRAP) {
             int fault[2] = {(int)t->s.exit_info[0], (int32_t)t->s.exit_info[1]};
             end = safe_point(t, fault, t->s.exit_info[2]);

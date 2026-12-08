@@ -14,7 +14,16 @@
 //     check the region list as on every host.
 //   - The window's base is the allocator's, page aligned, not GUEST_WINDOW_ALIGN: the interpreter
 //     adds the base to each address; translated code (a later tier) would need the alignment.
-//   - One size for every process; a guest that needs more address space fails with ENOMEM.
+//
+// Growing. A process's window starts at WASM_SPACE_BYTES, which most programs never fill, so that
+// tens of processes fit in one module's memory; what a process places that finds no room in it
+// makes it larger (MmHost.grow): twice as large, or as large as the mapping needs, up to
+// WASM_SPACE_MOST. The mappings keep their guest addresses; their bytes are copied to a new block
+// and the old one given back, so the window's base moves. Nothing of the host's holds a pointer
+// into the window across a system call: the worker reads the base and `high` again after each
+// (IrMemory, its translations' context), and shared mappings (below) name guest addresses. A fork's
+// child grows to its parent's size before the copy (mm_fork_copy). Each placement's arena is the
+// window's top, so a window that grew places above what was there.
 //
 // Shared mappings. A window is one piece of the module's memory, so a page of it cannot be the page
 // of a memory object (host_memory.c) that another window or the kernel sees too. A shared mapping
@@ -48,7 +57,9 @@
 #include <stdint.h>
 
 enum { WASM_SPACE_LOW = 0x10000 }; // the usual vm.mmap_min_addr
-#define WASM_SPACE_BYTES (UINT64_C(128) << 20)
+#define WASM_SPACE_BYTES (UINT64_C(128) << 20) // where a window starts ("Growing")
+#define WASM_SPACE_MOST (UINT64_C(3) << 30)    // and the most it grows to: a wasm32 memory is 4 GiB
+enum { WASM_SPACE_ALIGN = 65536 };               // a window's base and size are multiples of this
 
 // Who is told of the space's code (worker/wasm_x86_64.c, for translations made ahead of time,
 // refactor/39-aot.md section 6): `mapped`, of a private mapping of a file's bytes (`length` of them
@@ -75,7 +86,7 @@ typedef struct WasmSpace {
     WasmShare *shares; // its shared mappings of memory objects ("Shared mappings")
 } WasmSpace;
 
-// An empty space of WASM_SPACE_BYTES with the guest's pages of `page_size` bytes. 0 or -ENOMEM.
+// An empty space of WASM_SPACE_BYTES (it grows: "Growing") with the guest's pages of `page_size` bytes. 0 or -ENOMEM.
 int wasm_space_init(WasmSpace *space, size_t page_size);
 // Before the space's guest code runs: its shared mappings hold the newest bytes of what they map
 // ("Shared mappings").
