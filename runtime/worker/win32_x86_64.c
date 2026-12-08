@@ -724,8 +724,9 @@ static int shadow_protect_page(void *context, uint64_t page, int writable) {
 // measurements behind them. Every guest process of the host process has a window of its own, of the
 // same setting (worker.window).
 
-// The first of the window's slots (arch/x86_64/shadow_abi.h, X86_WINDOW_WORD_*): one, or for the reg
-// variant X86_WINDOW_WORDS next to each other.
+// The first of the window's slots (arch/x86_64/shadow_abi.h, X86_WINDOW_WORD_*): X86_WINDOW_WORDS next
+// to each other, the base and the words translated code keeps borrowed registers in (and for the reg
+// variant the guest's r15).
 static DWORD window_tls = TLS_OUT_OF_INDEXES;
 static int window_reg;
 
@@ -774,7 +775,7 @@ static const char *start_window(WorkerProcess *self) {
     const char *variant = debug_option("window-variant");
     if (variant && strcmp(variant, "slot") && strcmp(variant, "reg")) return "--debug window-variant is not slot or reg";
     window_reg = !variant || !strcmp(variant, "reg");
-    if ((failure = take_window_slots(window_reg ? X86_WINDOW_WORDS : 1))) return failure;
+    if ((failure = take_window_slots(X86_WINDOW_WORDS))) return failure;
     // The reg variant's threads keep their guest r15 in its slot, which the dispatcher finds so.
     if (window_reg) x86_window_reg_slot = (int32_t)(0x1480 + 8 * window_tls);
     return NULL;
@@ -786,11 +787,12 @@ static int32_t window_slot(void) {
 }
 
 // The calling thread holds the base of `self`'s window in its slot before it runs guest code
-// (`state` its thread state), and in the reg variant its guest r15 in the next slot.
+// (`state` its thread state, whose window_words the engine reads borrowed registers from), and in
+// the reg variant its guest r15 in the next slot.
 static void window_thread(const WorkerProcess *self, X86ThreadState *state) {
     if (!self->image.memory.window) return;
     TlsSetValue(window_tls, (void *)self->image.memory.window->base);
-    if (window_reg) state->window_words = (uint64_t *)(void *)((unsigned char *)NtCurrentTeb() + window_slot());
+    state->window_words = (uint64_t *)(void *)((unsigned char *)NtCurrentTeb() + window_slot());
 }
 
 // The engine translates guest code under the address space's lock, read side: the lock the

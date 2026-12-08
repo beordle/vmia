@@ -178,8 +178,9 @@ typedef struct {
     // A host whose GS is its own thread block (Windows' TEB), which a linear window cannot have for
     // its base: where from the GS base each thread holds the window's words instead (TLS slots of the
     // TEB; arch/x86_64/shadow_abi.h, X86_WINDOW_WORD_*), the base among them, which the host sets on
-    // every thread before it runs guest code; its code is translated for X86_WINDOW_SLOT, or with
-    // `window_reg` for X86_WINDOW_REG, and finds the thread's state through GS as outside a window.
+    // every thread before it runs guest code, pointing its X86ThreadState.window_words at them (where
+    // translated code keeps the registers it borrows); its code is translated for X86_WINDOW_SLOT, or
+    // with `window_reg` for X86_WINDOW_REG, and finds the thread's state through GS as outside a window.
     // 0: the window's base is the GS base (Linux's default). Chunked windows have no such variant yet.
     int32_t window_slot;
     // With window_slot: X86_WINDOW_REG, whose code keeps the base in r15 and the guest's r15 in its
