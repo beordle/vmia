@@ -95,11 +95,13 @@ static int64_t sleep_guest(KernelTask *task, uint32_t clock, int absolute, uint6
         int64_t deadline = clock == KERNEL_CLOCK_MONOTONIC ? target : kernel_clock_recheck_deadline_ns(target, now);
         result = sleep_once(task, &blocker, deadline);
         int error = sleep_clock_now(clock, &now);
-        if (result) break; // a signal: what is left is target - now
+        // The time is up: the sleep is over, whatever ended the wait, as Linux's hrtimer sleep that
+        // a signal finds expired returns 0. Otherwise a signal leaves target - now, more than zero.
         if (error || now >= target) {
             result = error;
             break;
         }
+        if (result) break;
     }
     kernel_block_end(task);
     kernel_blocker_destroy(&blocker);
