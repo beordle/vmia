@@ -15,8 +15,10 @@
 #include "core/guest.h"
 #include "core/host.h"
 #include "core/event/kernel_lock.h"
+#include "core/event/park.h"
 #include "core/perf/perf.h"
 #include "core/task/signal.h"
+#include "core/task/clock.h"
 
 struct GuestAbi;
 struct Instance;
@@ -27,22 +29,19 @@ struct KernelSignalDispositions;
 typedef struct KernelProcess {
     GuestMachine machine;
     // The guest's pid: what getpid returns, and the sender of the signals it sends. It comes from
-    // the instance's process table (core/task/sys_process.h); without one (macOS), the worker keeps it.
+    // the instance's process table (core/task/sys_process.h).
     int32_t pid;
     // The guest architecture's ABI (abi/guest_abi.h) and the host's primitives (core/host.h).
     // Without them, core/ leaves what needs them to the worker's operations: signal delivery,
     // rt_sigreturn, sigaltstack, sigsuspend, pause and rt_sigpending.
     const struct GuestAbi *abi;
     const Host *host;
-    // The instance owns shared objects. The host may still own guest-visible process control
-    // while the instance's membership table tracks object references.
+    // The worker's calls for the process (core/guest.h): what core/ asks of it outside a system call
+    // that hands it one (a tracee serving its tracer, core/task/ptrace.c). A vfork child's are its
+    // own (kernel_vfork_host). NULL where the worker sets none: those requests fail (EIO).
+    const GuestHost *guest_host;
+    // The instance whose process table has the process, and whose objects it shares.
     struct Instance *instance;
-    // The perf events of a process without an instance (core/perf/perf.h): the host's, which
-    // shares them between its processes. NULL with an instance, whose own they are.
-    struct KernelPerf *perf;
-    int host_process_control;
-    // The worker keeps native PIDs and registers their credentials in the shared table.
-    int host_user_namespaces;
     // The address space as the kernel sees it. The host owns the mappings behind it and changes
     // both together (HostMem; host/linux/memory.h, host/win32/memory.c, macOS's execution memory).
     GuestMemory *memory;
@@ -67,9 +66,9 @@ typedef struct KernelProcess {
     // Pending signals and the wake counter belong to this process even if it shares dispositions.
     KernelSignalQueue shared_pending;
     _Atomic uint32_t signal_events;
-    // Its signalfds (core/task/signalfd.h), which take its signals; a spin lock guards the list.
-    struct KernelSignalfd *signalfds;
-    _Atomic uint32_t signalfds_lock;
+    // The signalfds that read its signals (core/task/signalfd.h: those it made, read or polled),
+    // under their own lock.
+    struct KernelSignalfdWatch *signalfds;
     // A vfork child (core/task/vfork.h): what its thread was as the parent, with the parent's process
     // (kernel_vfork_start). NULL otherwise.
     struct KernelVfork *vfork;
@@ -77,6 +76,13 @@ typedef struct KernelProcess {
     // of another thread, or a snapshot's freeze, waits for them to be back (they share memory).
     // Under the locks of the SIGNAL class.
     unsigned vfork_children;
+    // Those children, through vfork_next: processes this host process runs as well, which the
+    // signals queued for them reach here (kernel_signal_receive). Under the same locks.
+    struct KernelProcess *vfork_first, *vfork_next;
+    // Signals the host's controlling terminal sent, by bit (kernel_signal_from_terminal), and the
+    // terminal's id, which the relay takes over.
+    _Atomic uint64_t terminal_signals;
+    _Atomic uint32_t terminal;
     // Dumpability for workers without a shared process-table record.
     int nondumpable;
     // A vfork child's process runs in its parent's memory, under its parent's locks: these, which
@@ -94,6 +100,9 @@ typedef struct KernelProcess {
     // Set when a process-directed signal arrived at a thread that blocks it: the next thread that
     // delivers signals passes it on to one that does not (kernel_signal_post).
     _Atomic uint32_t forward_signals;
+    // KERNEL_EXIT_SIGNAL for whichever thread returns next (core/task/observe.h): a signal for the
+    // process came with no thread chosen to take it.
+    _Atomic uint32_t exit_work;
     // The signals the guest ignores, and those of them the host catches all the same since a
     // thread blocks them (core/task/sys_signal.c, "What the host catches"); a spin lock orders what
     // the host is told (HostProc.route_signal).
@@ -105,7 +114,8 @@ typedef struct KernelProcess {
     // Job control, on a host that leaves stops to the kernel (HostProc.job_stopped;
     // core/task/sys_signal.c, "Stops"): the signal the process is stopped by (0 while it runs), set
     // when a stop is continued until the continue is reported, the SIGCONTs it got so far, and
-    // that count when each stop signal (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) was last sent.
+    // that count when each stop signal (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) was last sent; the
+    // stop signals it got so far, and that count when a SIGCONT was last sent.
     _Atomic uint32_t job_stop;
     _Atomic uint32_t job_continued;
     // The stop signal reported to the process table and the host, once every thread parked (0
@@ -113,16 +123,49 @@ typedef struct KernelProcess {
     _Atomic uint32_t stop_reported;
     _Atomic uint32_t continues;
     _Atomic uint32_t stop_sent[4];
+    _Atomic uint32_t stops;
+    _Atomic uint32_t continue_sent;
     // The locks its system calls take (core/event/kernel_lock.h). Zeroed, they are in
     // KERNEL_LOCKS_HOST mode: the worker locks for itself.
     KernelLocks locks;
+    // Its timers (core/task/timer.h): ITIMER_REAL and the POSIX timers, from their first use.
+    struct KernelTimers *timers;
+    // The scheduler that runs its threads, all on one host thread (M:1, core/sched/sched.h), whose
+    // time queue then drives its timers; NULL where each thread has a host thread of its own (1:1),
+    // and the timers one too. The worker sets it for the processes it makes; a fork child in the
+    // same host process has its parent's (kernel_process_fork_state).
+    struct KernelSched *sched;
+    // A guest process that ends while its host process goes on (refactor/22-single-process.md,
+    // section 15; HostProc.end_alone): its wait status with KERNEL_PROCESS_END_SET once its end is
+    // asked for (kernel_process_end_request), and whether its threads were told
+    // (kernel_process_end_apply), under the locks of the SIGNAL class.
+    _Atomic uint32_t end_status;
+    int end_applied;
+    // The next process of the same host process (core/task/process_set.h).
+    struct KernelProcess *set_next;
+    // What the threads that left it used of the CPU (core/task/clock.h, kernel_process_cpu), under
+    // a spin lock that kernel_task_link and kernel_task_unlink also take to change `tasks`, so that
+    // a sum of the threads sees each once.
+    KernelCpuTime cpu_ended;
+    _Atomic uint32_t cpu_lock;
 } KernelProcess;
+
+enum { KERNEL_PROCESS_END_SET = 1u << 31 };
 
 typedef struct KernelTask {
     KernelProcess *process;
     DarwinAbiThread darwin;
     // The guest's tid (gettid), from the process table: the pid for a process's first thread.
+    // Once the task is in its process (kernel_task_link), changed only through kernel_task_set_tid.
     int32_t tid;
+    // What its system calls have to do besides running (core/task/observe.h): the word of its
+    // process table record, or `own_work` without one. Bound as it joins a process or its tid
+    // changes (kernel_observe_bind); read before each call.
+    _Atomic uint32_t *work;
+    _Atomic uint32_t own_work;
+    // What its system call has to do on the way out besides returning (KERNEL_EXIT_*,
+    // core/task/observe.h): only this host process's threads and signal handlers write it.
+    _Atomic uint32_t exit_work;
     // The thread's name, as Linux's task->comm (TASK_COMM_LEN, NUL-terminated): a new thread's is
     // its creator's, execve makes it the program's file name, prctl(PR_SET_NAME) sets it. Changed
     // only through kernel_task_set_comm, by the thread itself; read by it alone.
@@ -134,8 +177,10 @@ typedef struct KernelTask {
     int syscall_no_restart; // an interrupted operation with a finite socket timeout
     // Signals (core/task/sys_signal.h): the ones this thread blocks, the ones sent to it, and its
     // alternate stack. A call that runs with a temporary mask (sigsuspend, ppoll) keeps the
-    // thread's own in saved_mask until the signals it let in are delivered.
-    uint64_t signal_mask;
+    // thread's own in saved_mask until the signals it let in are delivered. Other threads read the
+    // mask (a disposition's route, a process-wide signal looking for a thread to take it), so it is
+    // atomic, sequentially consistent with KernelProcess.ignored (core/task/sys_signal.c, route).
+    _Atomic uint64_t signal_mask;
     KernelSignalQueue pending;
     LinuxStackT altstack;
     uint64_t saved_mask;
@@ -148,8 +193,13 @@ typedef struct KernelTask {
     // kernel_task_interrupt wakes; a spin lock keeps it alive meanwhile.
     struct KernelThreadBlocker *sleeping;
     _Atomic uint32_t sleeping_lock;
-    // The task must reach a debugger safe point. The worker clears it there.
-    _Atomic unsigned debug_stop_requested;
+    // The call of this thread's that waits without sleeping where it found it had to
+    // (core/event/park.h); zero until its first park.
+    KernelPark park;
+    // The scheduler that runs this thread with others on one host thread (M:1, core/sched/sched.h):
+    // a call that parks returns to it rather than waiting where it is. NULL where the thread has a
+    // host thread of its own and waits in place (1:1, every native host).
+    struct KernelSchedThread *sched;
     // The next thread of the process (KernelProcess.tasks).
     struct KernelTask *next_task;
     // Another thread's execve ends this one (kernel_exec_end_threads): the dispatcher, or the
@@ -159,6 +209,20 @@ typedef struct KernelTask {
     // Stopped for a snapshot, with its registers in `regs` (kernel_signal_park). Under the
     // process lock.
     int parked;
+    // A signal-delivery-stop the thread is in (core/task/ptrace.h): delivery stopped there and
+    // returned to the host, which asks kernel_signal_hold, and goes on from where it stopped once
+    // the tracer restarts the thread. `stopped` and `syscall` (what orig_rax shows, as the tracer
+    // left it) are ptrace.c's; the rest is where delivery goes on (core/task/sys_signal.c): a
+    // forced signal's (kernel_signal_fault) or deliver's, with its system call `number`, whether it
+    // was `interrupted` and how it restarts (GuestRestart). Only the thread itself reads or writes it.
+    struct {
+        int stopped;
+        int64_t syscall;
+        int forced;
+        uint64_t number;
+        int interrupted;
+        int restart;
+    } trace_stop;
     // The process's locks this thread holds (KERNEL_HELD_* of core/event/kernel_lock.h), the ones it
     // let go of for the sleep it is in, and how deeply kernel_block_begin calls nest. Only the
     // thread itself reads or writes them.
@@ -170,6 +234,9 @@ typedef struct KernelTask {
     // when it has none. Only the thread itself reads or writes them.
     int32_t sleep_tid;
     uint32_t sleep_slot;
+    // What its host thread had used of the CPU as it joined its process (kernel_cpu_join): the
+    // process's is what it used since (core/task/clock.h). Under KernelProcess.cpu_lock.
+    KernelCpuTime cpu_base;
     // The thread's credentials (core/task/sys_cred.h): its own copy of what its process table record
     // holds, which only it changes (kernel_cred_commit). `has_cred` is 0 in a task no one gave
     // any, which then has the instance's initial ones (kernel_task_cred).
@@ -184,10 +251,24 @@ typedef struct KernelTask {
     KernelPerfTask perf;
     _Atomic unsigned seccomp_sync_nnp;
     LinuxSignalfdSiginfo seccomp_trap;
+    // The buffer the thread's reads and writes copy through (core/fd/file_io.c), kept from one
+    // call to the next, `transfer_capacity` bytes; `transfer_busy` while a call uses it. The task
+    // owns it, not the call: a thread that another forks away from (it is not in the child) leaves
+    // no block that only its stack frame knew of. Only the thread itself uses it;
+    // kernel_task_release frees it.
+    void *transfer_buffer;
+    size_t transfer_capacity;
+    int transfer_busy;
+    // What the thread's system call in progress holds while it may sleep (core/task/call_memory.h),
+    // for the same reason. Only the thread itself uses it; kernel_task_release frees it.
+    struct KernelCallBlock *call_memory;
 } KernelTask;
 
 // Pending signals for this thread or its process that the thread does not block.
 uint64_t kernel_signal_deliverable(const KernelTask *task);
+// Whether `task` is to end: another thread's execve or exit marked it (KernelTask.exiting), or
+// SIGKILL is pending for it. What ends a killable wait (Linux's fatal_signal_pending).
+int kernel_signal_fatal_pending(const KernelTask *task);
 
 // The task whose system call this host thread runs (Linux's `current`): set as each call enters
 // core/ (linux_*_syscall), for what is not handed the task, such as a signalfd's read.

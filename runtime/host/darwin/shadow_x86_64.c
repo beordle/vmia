@@ -1,8 +1,10 @@
-#include "ptrace.h"
+// The x86-64 shadow engine's host on macOS (shadow_x86_64.h): its code banks, which Rosetta runs,
+// its thread slots and stacks, and the faults of translated code.
+
 #include "shadow_x86_64.h"
+#include "darwin_guest.h"
 #include "guest_services.h"
 #include "memory_x86_64.h"
-#include "signal_mailbox.h"
 
 #include <cpuid.h>
 #include <errno.h>
@@ -20,7 +22,7 @@
 
 #include "abi/guest_abi.h"
 #include "arch/x86_64/shadow_abi.h"
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/event/kernel_lock.h"
 #include "core/host.h"
 #include "core/task/sys_signal.h"
@@ -39,8 +41,9 @@ typedef struct {
 
 static CodeBank banks[X86_MAX_BANKS];
 static pthread_key_t state_key;
-static X86ThreadState state;
+static X86ShadowSpace *shadow; // the engine of the process's memory (darwin_x86_shadow_init)
 static _Thread_local uint64_t private_retry_address, private_retry_pc;
+static const DarwinX86ShadowHost *worker; // darwin_x86_shadow_init
 static sigjmp_buf xsave_probe_return;
 static GuestHostCpu darwin_cpu;
 
@@ -164,11 +167,13 @@ static void clear_tables(void *address, size_t size) {
         abort();
 }
 
-static int protect_page(uint64_t page, int writable) {
+static int protect_page(void *context, uint64_t page, int writable) {
+    (void)context;
     return darwin_x86_watch_protect(page, guest_abi_x86_64.page_size, writable);
 }
 
-static _Noreturn void fault(uint64_t rip, X86ShadowFault kind) {
+static _Noreturn void fault(void *context, uint64_t rip, X86ShadowFault kind) {
+    (void)context;
     int signal = kind == X86_SHADOW_FAULT_ILLEGAL ? SIGILL : SIGSEGV;
     fprintf(stderr, "elfrun: x86_64 guest fault (%s) at 0x%llx\n",
             kind == X86_SHADOW_FAULT_INTERNAL ? "translation failed" : kind == X86_SHADOW_FAULT_ILLEGAL
@@ -187,119 +192,6 @@ static int random_bytes(void *buffer, size_t size) {
     return 0;
 }
 
-_Noreturn void darwin_x86_default_signal(int signal_number) {
-    int native = darwin_linux_to_darwin_sig(signal_number);
-    if (native) {
-        signal(native, SIG_DFL);
-        raise(native);
-    }
-    _exit(128 + signal_number);
-}
-
-enum { UL_COMPARE_AND_WAIT = 1, ULF_WAKE_ALL = 0x100 };
-
-extern int __ulock_wait2(uint32_t operation, void *address, uint64_t value, uint64_t timeout_ns, uint64_t value2);
-extern int __ulock_wake(uint32_t operation, void *address, uint64_t value);
-
-static int wait_signal(KernelProcess *waiting, uint32_t seen, int64_t *timeout_ns) {
-    if (timeout_ns && *timeout_ns <= 0) return -LINUX_ETIMEDOUT;
-    int64_t start = timeout_ns ? kernel_clock_monotonic_ns() : 0;
-    kernel_block_begin_current();
-    int result = __ulock_wait2(UL_COMPARE_AND_WAIT, &waiting->signal_events, seen,
-                               timeout_ns ? (uint64_t)*timeout_ns : 0, 0);
-    int error = errno;
-    kernel_block_end_current();
-    if (timeout_ns) *timeout_ns -= kernel_clock_monotonic_ns() - start;
-    return result < 0 && error == ETIMEDOUT ? -LINUX_ETIMEDOUT : 0;
-}
-
-static void signal_posted(KernelProcess *posted) {
-    __ulock_wake(UL_COMPARE_AND_WAIT | ULF_WAKE_ALL, &posted->signal_events, 0);
-    darwin_signal_mailbox_wake_waiters();
-}
-
-// The signal handler covers the instructions between the last interrupt check
-// and the syscall. After entry, Darwin interrupts the syscall itself.
-static _Thread_local volatile sig_atomic_t host_interrupted;
-_Static_assert(sizeof(host_interrupted) == 4 && EINTR == 4, "Darwin x86-64 syscall guard ABI");
-extern long darwin_x86_host_call(const volatile sig_atomic_t *interrupted, long number, const uint64_t args[6]);
-extern const char darwin_x86_host_call_check[], darwin_x86_host_call_done[], darwin_x86_host_call_cancel[];
-
-__asm__(".text\n"
-        ".private_extern _darwin_x86_host_call, _darwin_x86_host_call_check, "
-        "_darwin_x86_host_call_done, _darwin_x86_host_call_cancel\n"
-        "_darwin_x86_host_call:\n"
-        "    mov %esi, %eax\n"
-        "    or $0x02000000, %eax\n" // Darwin's Unix syscall class
-        "    mov %rdi, %rcx\n"
-        "    mov %rdx, %r11\n"
-        "    mov (%r11), %rdi\n"
-        "    mov 8(%r11), %rsi\n"
-        "    mov 16(%r11), %rdx\n"
-        "    mov 24(%r11), %r10\n"
-        "    mov 32(%r11), %r8\n"
-        "    mov 40(%r11), %r9\n"
-        "_darwin_x86_host_call_check:\n"
-        "    cmpl $0, (%rcx)\n"
-        "    jne _darwin_x86_host_call_cancel\n"
-        "    syscall\n"
-        "_darwin_x86_host_call_done:\n"
-        "    jnc 1f\n"
-        "    neg %rax\n"
-        "1:  ret\n"
-        "_darwin_x86_host_call_cancel:\n"
-        "    mov $-4, %rax\n"
-        "    ret\n");
-
-static long host_call(KernelTask *task, long number, const uint64_t args[6]) {
-    for (;;) {
-        if (task->regs && atomic_load_explicit(&task->debug_stop_requested, memory_order_acquire))
-            darwin_x86_debug_stop(task);
-        host_interrupted = 0;
-        if (kernel_signal_deliverable(task)) return -EINTR;
-        if (task->regs && atomic_load_explicit(&task->debug_stop_requested, memory_order_acquire)) continue;
-        long result = darwin_x86_host_call(&host_interrupted, number, args);
-        if (result != -EINTR || !task->regs || !atomic_load_explicit(&task->debug_stop_requested, memory_order_acquire))
-            return result;
-    }
-}
-
-static void default_signal(int signal_number) {
-    if (signal_number < 19 || signal_number > 22) darwin_x86_default_signal(signal_number);
-    if (darwin_ptrace_active() && darwin_x86_ptrace_initial_signal(signal_number)) return;
-    // The parent sees the native stop via wait4. SIGCONT resumes this worker
-    // before its relay can deliver the guest's queued continue signal.
-    kernel_block_begin_current();
-    raise(darwin_linux_to_darwin_sig(signal_number));
-    kernel_block_end_current();
-}
-
-static const HostProc process_signals = {
-    .default_action = default_signal, .send_signal = darwin_x86_send_signal,
-    .dumpable = darwin_ptrace_dumpable,
-};
-static const HostThread thread_signals = {
-    .wait_signal = wait_signal, .signal_posted = signal_posted, .interrupt = darwin_x86_interrupt_thread,
-    .debug_stop = darwin_x86_debug_stop,
-    .host_call = host_call,
-};
-const Host darwin_x86_signal_host = {.proc = &process_signals, .thread = &thread_signals};
-
-static void on_thread_interrupt(int signal_number, siginfo_t *info, void *context) {
-    (void)signal_number;
-    (void)info;
-    int saved_errno = errno;
-    X86ThreadState *current = pthread_getspecific(state_key);
-    if (current) {
-        host_interrupted = 1;
-        _STRUCT_X86_THREAD_STATE64 *regs = &((ucontext_t *)context)->uc_mcontext->__ss;
-        if (regs->__rip >= (uintptr_t)darwin_x86_host_call_check && regs->__rip < (uintptr_t)darwin_x86_host_call_done)
-            regs->__rip = (uintptr_t)darwin_x86_host_call_cancel;
-        x86_shadow_request_safe_point(current);
-    }
-    errno = saved_errno;
-}
-
 static void on_fault(int signal_number, siginfo_t *info, void *context) {
     ucontext_t *uc = context;
     _STRUCT_X86_THREAD_STATE64 *ts = &uc->uc_mcontext->__ss;
@@ -309,8 +201,10 @@ static void on_fault(int signal_number, siginfo_t *info, void *context) {
                     (uc->uc_mcontext->__es.__err & 2);
     if ((signal_number == SIGSEGV && info->si_code == SEGV_ACCERR) || write_bus) {
         uint64_t address = (uintptr_t)info->si_addr;
-        int watched = x86_shadow_write_fault(NULL, address, NULL, NULL);
+        int watched = x86_shadow_write_fault(current->engine, NULL, address, NULL, NULL);
+        worker->lock_memory(NULL);
         DarwinPrivateFault fault = darwin_x86_private_write_fault(kernel_current, address);
+        worker->unlock_memory(NULL);
         if (fault == DARWIN_PRIVATE_COPIED) {
             private_retry_pc = 0;
             return;
@@ -357,21 +251,20 @@ fatal:;
     raise(signal_number);
 }
 
-void darwin_x86_fault_context(GuestContext *regs, const X86ShadowSignal *event) {
-    x86_shadow_fault_context(regs, event);
-}
-
-const char *darwin_x86_shadow_init(const GuestMemory *memory, const X86InsnPolicy *policy) {
+const char *darwin_x86_shadow_init(GuestMemory *memory, const X86InsnPolicy *policy, const DarwinX86ShadowHost *host_of,
+                                   X86ShadowSpace **engine) {
+    worker = host_of;
     int plain_xsave = check_rosetta_xstate();
-    host_interrupted = 0;
+    static X86ThreadState probe;
     if (pthread_key_create(&state_key, NULL) || state_key > INT32_MAX / sizeof(void *) ||
-        pthread_setspecific(state_key, &state))
+        pthread_setspecific(state_key, &probe))
         return "cannot allocate a Darwin thread state slot";
 
     // Verify that the pthread slot is also visible to generated x86 instructions before entering.
     X86ThreadState *slot;
     __asm__ volatile("movq %%gs:(,%1,8),%0" : "=r"(slot) : "r"(state_key));
-    if (slot != &state) return "Darwin pthread slot is unavailable through x86 GS";
+    pthread_setspecific(state_key, NULL);
+    if (slot != &probe) return "Darwin pthread slot is unavailable through x86 GS";
     x86_darwin_state_offset = (uint32_t)(state_key * sizeof(void *));
     X86ShadowHost host = {
         .memory = memory,
@@ -388,28 +281,21 @@ const char *darwin_x86_shadow_init(const GuestMemory *memory, const X86InsnPolic
 #ifdef VMIA_X86_COMPAT_UNICORN
         .run_compat = darwin_x86_run_compat,
 #endif
-        .safe_point = darwin_x86_deliver_signal,
-        .lock_memory = darwin_x86_lock_memory,
-        .unlock_memory = darwin_x86_unlock_memory,
+        .safe_point = host_of->safe_point,
+        .lock_memory = host_of->lock_memory,
+        .unlock_memory = host_of->unlock_memory,
         .plain_xsave = plain_xsave,
         .policy = *policy,
         .insn = {.random = random_bytes},
         .trace = getenv("ELFRUN_SHADOW_TRACE") != NULL,
     };
-    if (x86_shadow_init(&host)) return "cannot start the x86_64 shadow engine";
+    if (!(shadow = x86_shadow_init(&host))) return "cannot start the x86_64 shadow engine";
+    *engine = shadow;
     const int signals[] = {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE};
     struct sigaction action = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
     sigemptyset(&action.sa_mask);
     for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i)
         if (sigaction(signals[i], &action, NULL)) return "cannot install the x86-64 fault handler";
-    // The host signal wakes a pthread, while the Linux signal and its siginfo stay in the guest queue.
-    struct sigaction kick = {.sa_sigaction = on_thread_interrupt, .sa_flags = SA_SIGINFO | SA_ONSTACK};
-    sigset_t unblock;
-    sigemptyset(&kick.sa_mask);
-    sigemptyset(&unblock);
-    sigaddset(&unblock, SIGURG);
-    if (sigaction(SIGURG, &kick, NULL) || pthread_sigmask(SIG_UNBLOCK, &unblock, NULL))
-        return "cannot install the x86-64 thread interrupt";
     return NULL;
 }
 
@@ -425,9 +311,6 @@ void darwin_x86_shadow_release_stacks(DarwinX86ThreadStacks *stacks) {
 }
 
 int darwin_x86_shadow_thread_stacks(X86ThreadState *current, DarwinX86ThreadStacks *stacks) {
-    // Materialize the thread-local guard before the signal handler can see
-    // this thread's published state.
-    host_interrupted = 0;
     *stacks = (DarwinX86ThreadStacks){.dispatch = allocate_tables(DISPATCH_BYTES),
                                       .signals = allocate_tables(SIGNAL_BYTES)};
     stack_t altstack = {.ss_sp = stacks->signals, .ss_size = SIGNAL_BYTES};
@@ -445,14 +328,8 @@ _Noreturn void darwin_x86_shadow_run_thread(X86ThreadState *current) {
     x86_64_shadow_enter_asm(current, x86_shadow_continue(current));
 }
 
-const char *darwin_x86_shadow_enter(uint64_t rip, uint64_t rsp) {
-    DarwinX86ThreadStacks stacks;
-    x86_shadow_thread_init(&state, NULL, rip, rsp);
-    if (darwin_x86_shadow_thread_stacks(&state, &stacks)) return "cannot allocate the x86-64 thread stacks";
-    darwin_x86_shadow_run_thread(&state);
+void darwin_x86_shadow_start(X86ThreadState *state, uint64_t rip, uint64_t rsp) {
+    x86_shadow_thread_init(shadow, state, NULL, rip, rsp);
 }
 
-int64_t darwin_x86_arch_prctl(const GuestMemory *memory, uint64_t request, uint64_t argument) {
-    (void)memory; // the engine's (X86ShadowHost.memory)
-    return x86_shadow_arch_prctl(pthread_getspecific(state_key), request, argument);
-}
+X86ThreadState *darwin_x86_shadow_current(void) { return pthread_getspecific(state_key); }

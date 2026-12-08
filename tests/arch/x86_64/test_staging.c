@@ -1,7 +1,8 @@
 // Translated code keeps no live value below the guest's RSP, where a host may build an exception
 // frame (Windows dispatches exceptions on the thread's stack; Wine skips only the 128 bytes of the
 // red zone). The translations of indirect branches, of fs: and far RIP-relative operands, and the
-// exits of blocks run here one instruction at a time (the guest sets TF), and each single step
+// exits of blocks run here one instruction at a time (the harness enters them with the host's TF
+// set, test_trap_flag: translated code never runs with the guest's own), and each single step
 // scribbles over the 256 bytes below the red zone, as such a host would. Indirect branches once
 // kept guest rax, rcx and rdx and the target there, and fs: and far RIP-relative operands their
 // scratch register, so a step on the way lost them.
@@ -73,16 +74,21 @@ static uintptr_t make_block(size_t offset, uint64_t rip) {
     return entry;
 }
 
-// Each single step in `code`: as a host that builds its frame right below the red zone.
+// Whether the run (run_block) has reached translated code yet.
+static int entered;
+
+// Each single step in `code`: as a host that builds its frame right below the red zone. The steps
+// of the harness on its way in are let be; once out of translated code, no more steps.
 static void on_step(int signal, siginfo_t *info, void *context) {
     (void)signal;
     (void)info;
     greg_t *regs = ((ucontext_t *)context)->uc_mcontext.gregs;
     uint64_t rip = (uint64_t)regs[REG_RIP], rsp = (uint64_t)regs[REG_RSP];
-    if (rip - (uintptr_t)code >= CODE_BYTES) { // out of translated code: no more steps
-        regs[REG_EFL] &= ~(greg_t)0x100;
+    if (rip - (uintptr_t)code >= CODE_BYTES) {
+        if (entered) regs[REG_EFL] &= ~(greg_t)0x100;
         return;
     }
+    entered = 1;
     ++steps;
     if (x86_64_staging_jump((const unsigned char *)(uintptr_t)rip, &rip, &rsp)) {
         regs[REG_RIP] = (greg_t)rip;
@@ -98,6 +104,12 @@ static void on_step(int signal, siginfo_t *info, void *context) {
 static int wide;
 static uint64_t rip_a, site;
 static uint64_t stepped_rip; // the block under test's (run_stepped)
+
+// Runs the block under test from the harness, single-stepped from its first instruction.
+static void run_block(void) {
+    entered = 0;
+    test_run_block();
+}
 
 // The block left for the stub of its inline target site, whose jumps are at learn_jump and
 // link_jump, with the target in test_exit_rip: settles the site as `learn` says, and runs the block
@@ -117,7 +129,7 @@ static void settle_site(uintptr_t learn_jump, uintptr_t link_jump) {
             // The block has a hit stub (the lookup expects RSP lowered, which B has back up).
             test_learned = 0;
             memcpy(guest_stack, stack_before, sizeof guest_stack);
-            test_run_block();
+            run_block();
             CHECK_EQ(test_learned, 1);
             CHECK_EQ(test_exit_rip, rip_a);
             CHECK_EQ(state.scratch[3], learn_jump);
@@ -126,7 +138,7 @@ static void settle_site(uintptr_t learn_jump, uintptr_t link_jump) {
             memcpy((void *)(link_jump + 1), &link, 4);
             test_learned = 0;
             memcpy(guest_stack, stack_before, sizeof guest_stack);
-            test_run_block();
+            run_block();
             CHECK_EQ(test_learned, 0);
             CHECK_EQ(seen[0], at_stub.gpr[RAX]);
             CHECK_EQ(seen[1], at_stub.gpr[RCX]);
@@ -144,28 +156,24 @@ static void settle_site(uintptr_t learn_jump, uintptr_t link_jump) {
     }
     test_learned = 0;
     memcpy(guest_stack, stack_before, sizeof guest_stack); // what the single steps scribbled over
-    test_run_block();
+    run_block();
     CHECK_EQ(test_learned, 0);
 }
 
-// pushfq; or qword ptr [rsp], TF; popfq: every instruction after it is a single step.
-static const unsigned char SET_TF[] = {0x9c, 0x48, 0x81, 0x0c, 0x24, 0x00, 0x01, 0x00, 0x00, 0x9d};
-
-// Translates SET_TF and then `insn` as a block at guest_rip, copies it to TESTED, and runs it.
+// Translates `insn` as a block at guest_rip, copies it to TESTED, and runs it single-stepped.
 static void run_stepped(const char *what, const unsigned char *insn, size_t len, uint64_t guest_rip, int immutable) {
-    unsigned char bytes[32];
     stepped_rip = guest_rip;
-    memcpy(bytes, SET_TF, sizeof SET_TF);
-    memcpy(bytes + sizeof SET_TF, insn, len);
     X86TranslateRequest req = {
-        .bytes = bytes,
-        .max_bytes = sizeof SET_TF + len,
+        .bytes = insn,
+        .max_bytes = len,
         .guest_rip = guest_rip,
         .shadow_base = (uintptr_t)code + TESTED,
         .indirect_tramp = (uintptr_t)test_exit,
         .direct_tramp = (uintptr_t)test_exit,
         .syscall_tramp = (uintptr_t)test_exit,
         .trap_tramp = (uintptr_t)test_exit,
+        .exit_tramp = harness_exit_tramp(),
+        .trap_exit_tramp = harness_trap_exit_tramp(),
         .learn_tramp = (uintptr_t)test_learn,
         .table_slot = (uintptr_t)code + TABLE_SLOT,
         .shared_cells_slot = (uintptr_t)code + SHARED_CELLS,
@@ -175,7 +183,7 @@ static void run_stepped(const char *what, const unsigned char *insn, size_t len,
     };
     X86TranslateResult result;
     CHECK_EQ(x86_64_translate_block(&req, &result), 0);
-    CHECK_EQ(result.guest_bytes, sizeof SET_TF + len);
+    CHECK_EQ(result.guest_bytes, len);
     memcpy(code + TESTED, result.code, result.code_bytes);
     free(result.code);
     uintptr_t empty = (uintptr_t)code + EMPTY_HEADER;
@@ -190,7 +198,7 @@ static void run_stepped(const char *what, const unsigned char *insn, size_t len,
     }
     test_learned = 0;
     memcpy(stack_before, guest_stack, sizeof guest_stack);
-    test_run_block();
+    run_block();
     if (test_learned) settle_site((uintptr_t)state.scratch[3], (uintptr_t)state.stage[0]);
     if (scribbled == before) {
         fprintf(stderr, "%s: no single step\n", what);
@@ -251,25 +259,25 @@ static void run_cases(void) {
     guest_rsp()[1] = rip_a;
     run_stepped("call [rsp + 8]", BYTES(0xff, 0x54, 0x24, 0x08), site, 1);
     check_seen("call [rsp + 8]", test_regs_in.gpr[RAX]);
-    CHECK_EQ(guest_rsp()[-1], site + sizeof SET_TF + 4);
+    CHECK_EQ(guest_rsp()[-1], site + 4);
     // call r9, whose return address is no sign-extended imm32.
     reset();
     const uint64_t high_rip = 0x7f0000001000;
     test_regs_in.gpr[R9] = rip_a;
     run_stepped("call r9 (high)", BYTES(0x41, 0xff, 0xd1), high_rip, 1);
     check_seen("call r9 (high)", test_regs_in.gpr[RAX]);
-    CHECK_EQ(guest_rsp()[-1], high_rip + sizeof SET_TF + 3);
+    CHECK_EQ(guest_rsp()[-1], high_rip + 3);
 
     // mov fs:[rdi], rsi: r11 addresses it, and a direct exit follows.
     reset();
     test_regs_in.gpr[RDI] = 128;
     run_stepped("mov fs:[rdi], rsi", BYTES(0x64, 0x48, 0x89, 0x37), 0x401000, 1);
-    CHECK_EQ(test_exit_rip, 0x401000 + sizeof SET_TF + 4);
+    CHECK_EQ(test_exit_rip, 0x401000 + 4);
     CHECK_EQ(fs_u64(128), test_regs_in.gpr[RSI]);
     check_kept("mov fs:[rdi], rsi", 0);
     // mov rax, fs:[rip + disp32]: two scratch registers, the second for the guest address.
     reset();
-    int32_t disp = (int32_t)(64 - (0x401000 + sizeof SET_TF + 8));
+    int32_t disp = (int32_t)(64 - (0x401000 + 8));
     unsigned char fs_rip[] = {0x64, 0x48, 0x8b, 0x05, 0, 0, 0, 0};
     memcpy(fs_rip + 4, &disp, 4);
     run_stepped("mov rax, fs:[rip]", fs_rip, sizeof fs_rip, 0x401000, 1);
@@ -290,7 +298,7 @@ static void run_cases(void) {
     if (distance > INT32_MAX || distance < INT32_MIN) {
         reset();
         unsigned char add[] = {0x48, 0x03, 0x35, 0, 0, 0, 0};
-        int32_t far_disp = (int32_t)(far_address - (far_rip + sizeof SET_TF + sizeof add));
+        int32_t far_disp = (int32_t)(far_address - (far_rip + sizeof add));
         memcpy(add + 3, &far_disp, 4);
         run_stepped("add rsi, [far]", add, sizeof add, far_rip, 1);
         CHECK_EQ(test_regs_out.gpr[RSI], test_regs_in.gpr[RSI] + far_value);
@@ -298,7 +306,7 @@ static void run_cases(void) {
         // mov esi, [rip + disp32]: a load through the register it sets.
         reset();
         unsigned char load[] = {0x8b, 0x35, 0, 0, 0, 0};
-        far_disp = (int32_t)(far_address - (far_rip + sizeof SET_TF + sizeof load));
+        far_disp = (int32_t)(far_address - (far_rip + sizeof load));
         memcpy(load + 2, &far_disp, 4);
         run_stepped("mov esi, [far]", load, sizeof load, far_rip, 1);
         CHECK_EQ(test_regs_out.gpr[RSI], (uint32_t)far_value);
@@ -320,7 +328,7 @@ static void run_cases(void) {
             reset();
             unsigned char insn[8];
             memcpy(insn, wide[i].bytes, sizeof insn);
-            far_disp = (int32_t)(far_address - (far_rip + sizeof SET_TF + wide[i].len));
+            far_disp = (int32_t)(far_address - (far_rip + wide[i].len));
             memcpy(insn + wide[i].len - 4, &far_disp, 4);
             run_stepped(wide[i].name, insn, wide[i].len, far_rip, 1);
             CHECK_EQ(test_regs_out.gpr[wide[i].reg], wide[i].value ? (far_value & wide[i].value) : far_value);
@@ -329,7 +337,7 @@ static void run_cases(void) {
         // mov [rip + disp32], rsp: names RSP.
         reset();
         unsigned char store[] = {0x48, 0x89, 0x25, 0, 0, 0, 0};
-        far_disp = (int32_t)(far_address - (far_rip + sizeof SET_TF + sizeof store));
+        far_disp = (int32_t)(far_address - (far_rip + sizeof store));
         memcpy(store + 3, &far_disp, 4);
         uint64_t kept = far_value;
         run_stepped("mov [far], rsp", store, sizeof store, far_rip, 1);
@@ -346,6 +354,7 @@ int main(void) {
     static unsigned char alternate[1 << 16];
     stack_t stack = {.ss_sp = alternate, .ss_size = sizeof alternate};
     if (sigaltstack(&stack, NULL)) return 1;
+    test_trap_flag = 1;
     uintptr_t table_address = (uintptr_t)&table;
     memcpy(code + TABLE_SLOT, &table_address, 8);
     uint64_t empty_key = X86_TABLE_EMPTY_KEY;

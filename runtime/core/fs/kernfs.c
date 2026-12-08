@@ -3,7 +3,7 @@
 
 #include "kernfs.h"
 #include "../abi_wire.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "core/snapshot/snapshot.h"
 #include "core/fd/shared_status.h"
@@ -347,6 +347,7 @@ typedef struct {
     size_t position; // until shared
     uintptr_t tag;
     uint32_t owner[2];
+    uint64_t subject; // what it stands for, which its path does not say (kernel_listing_subject)
     uint64_t ino;
     int64_t fs_magic;
     const KernelFsOps *fs_ops; // the file system that made it (KernelFsOps.owns), or NULL
@@ -359,6 +360,7 @@ typedef struct {
 // The shared text: this header, the path (NUL-terminated, padded to 8 bytes), the entries.
 typedef struct {
     uint64_t tag;
+    uint64_t subject;
     uint32_t owner[2];
     uint32_t count, path_length;
 } ListingHeader;
@@ -468,7 +470,8 @@ static int listing_share(void *object, int create, KernelObjectId *id, uint64_t 
         size_t size = base + listing->count * sizeof(KernelDirEntry);
         unsigned char *text = calloc(1, size);
         if (!text) return -LINUX_ENOMEM;
-        ListingHeader header = {.tag = listing->tag, .owner = {listing->owner[0], listing->owner[1]},
+        ListingHeader header = {.tag = listing->tag, .subject = listing->subject,
+                                .owner = {listing->owner[0], listing->owner[1]},
                                 .count = (uint32_t)listing->count, .path_length = (uint32_t)path_length};
         memcpy(text, &header, sizeof(header));
         memcpy(text + sizeof(header), listing->path, path_length);
@@ -582,6 +585,7 @@ static int listing_adopt(const KernelFsOps *fs_ops, const void *fs, struct Insta
     path[header.path_length] = 0;
     listing->count = header.count;
     listing->tag = (uintptr_t)header.tag;
+    listing->subject = header.subject;
     listing->owner[0] = header.owner[0];
     listing->owner[1] = header.owner[1];
     listing->ino = ino;
@@ -599,6 +603,14 @@ void kernel_listing_tag(KernelOpened *opened, uintptr_t tag, uint32_t uid, uint3
     listing->tag = tag;
     listing->owner[0] = uid;
     listing->owner[1] = gid;
+}
+
+void kernel_listing_subject(KernelOpened *opened, uint64_t subject) {
+    ((Listing *)opened->resource.metadata)->subject = subject;
+}
+
+uint64_t kernel_listing_subject_of(const GuestFdResource *file) {
+    return file->ops == &listing_ops ? ((const Listing *)file->metadata)->subject : 0;
 }
 
 int kernel_generated_owns(const KernelFsOps *fs_ops, const void *fs, const GuestFdResource *file) {

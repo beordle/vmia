@@ -33,7 +33,7 @@ jobs:
           echo "1a694899e406ce55d32334c47ac0b2efb6c06d7e878102d1840892ad44cd5239  $RUNNER_TEMP/alpine.tar.gz" | sha256sum -c -
           mkdir "$RUNNER_TEMP/alpine"
           tar -xzf "$RUNNER_TEMP/alpine.tar.gz" -C "$RUNNER_TEMP/alpine"
-          echo "ELFRUN_TEST_ROOTFS=$RUNNER_TEMP/alpine" >> "$GITHUB_ENV"
+          echo "VMIA_TEST_ROOTFS=$RUNNER_TEMP/alpine" >> "$GITHUB_ENV"
       # Every letter of --full but the ones that run guests under wine (S N M): the wine job runs those.
       - name: Build checks and unit tests
         run: sh runtime/tools/check_build.sh --all-quick "$RUNNER_TEMP/check"
@@ -43,6 +43,12 @@ jobs:
         run: CC=gcc CFLAGS='-fsanitize=address,undefined -fno-sanitize-recover=all' sh tests/core/run.sh "$RUNNER_TEMP/unit-asan"
       - name: Unit tests with ThreadSanitizer
         run: CC=gcc CFLAGS=-fsanitize=thread sh tests/core/run.sh "$RUNNER_TEMP/unit-tsan"
+      # The Linux worker built with LeakSanitizer runs L's guests (tests/leak/run.sh): clang's
+      # runtime, whose LeakSanitizer survives a fork of a process with threads (GCC 13's does not).
+      - name: LeakSanitizer runtime for clang
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-rt-18-dev
+      - name: Leak checks of the Linux worker
+        run: LEAK_CC=clang-18 sh runtime/tools/check_build.sh --only K "$RUNNER_TEMP/leaks"
 
   wine-smoke:
     # The Windows x64 shadow worker (its engine-test build, without the AppContainer) runs the guest

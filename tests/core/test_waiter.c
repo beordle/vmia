@@ -1,7 +1,7 @@
 // KernelThreadBlocker, KernelWaiterQueue and the host_sync.h clocks they sleep on.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "core/task/sys_signal.h"
 #include "core/event/waiter.h"

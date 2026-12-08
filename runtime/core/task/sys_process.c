@@ -1,21 +1,30 @@
+#include "core/tty/pty.h"
 #include "core/task/sys_process.h"
+#include "core/task/timer.h"
 #include "core/task/sys_cred.h"
-#include "core/errno_map.h"
+#include "core/task/signalfd.h"
+#include "core/linux_errno.h"
 #include "core/event/futex.h"
 #include "core/instance/instance.h"
 #include "core/task/signal.h"
 #include "core/task/sys_signal.h"
+#include "core/task/vfork.h"
 #include "core/task/sys_exec.h"
 #include "core/task/sys_task.h"
 #include "core/fd/sys_file.h"
+#include "core/fd/fd_events.h"
+#include "core/task/pidfd.h"
+#include "core/event/park.h"
+#include "core/task/vfork.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-enum { LINUX_SIGCHLD = 17, LINUX_P_ALL = 0, LINUX_P_PID = 1, LINUX_P_PGID = 2, RUSAGE_WORDS = 18 };
+enum { LINUX_SIGCHLD = 17, LINUX_P_ALL = 0, LINUX_P_PID = 1, LINUX_P_PGID = 2, LINUX_P_PIDFD = 3, RUSAGE_WORDS = 18 };
 
 KernelProcessTable *kernel_process_table(const KernelProcess *process) {
-    return process && process->instance && !process->host_process_control ? process->instance->processes : NULL;
+    return process && process->instance ? process->instance->processes : NULL;
 }
 
 void kernel_task_name_after(KernelTask *task, const KernelExec *program) {
@@ -29,13 +38,58 @@ int kernel_process_start(KernelTask *task, int64_t host, int64_t host_thread, co
     if (!table) return -LINUX_ENOSYS;
     int32_t pid = kernel_ptable_add_process(table, 0, 0, LINUX_SIGCHLD, host, host_thread, NULL);
     if (pid < 0) return pid;
-    process->pid = task->tid = table->self = pid;
+    process->pid = table->self = pid;
+    kernel_task_set_tid(task, pid);
     kernel_cred_start(task);
     if (program) {
         kernel_process_show(process, program);
         kernel_task_name_after(task, program);
     }
     return 0;
+}
+
+int32_t kernel_process_reserve_outside(KernelProcessTable *table) {
+    return kernel_ptable_add_process(table, 0, 0, LINUX_SIGCHLD, 0, 0, NULL);
+}
+
+int32_t kernel_process_admit_outside(KernelProcessTable *table, const void *request, size_t size, char *message,
+                                     size_t capacity) {
+    ControlExec exec;
+    KernelIdentity identity;
+    int32_t error = kernel_control_exec_decode(request, size, &exec);
+    if (error) {
+        snprintf(message, capacity, "the request is not one");
+        return error;
+    }
+    if (exec.user && kernel_identity_parse(exec.user, &identity)) {
+        snprintf(message, capacity, "--user %s is not UID or UID:GID", exec.user);
+        error = -LINUX_EINVAL;
+    }
+    kernel_control_exec_free(&exec);
+    if (error) return error;
+    int32_t pid = kernel_process_reserve_outside(table);
+    if (pid < 0) snprintf(message, capacity, "the instance has no room for another process");
+    return pid;
+}
+
+int kernel_process_enter_outside(KernelTask *task, KernelFiles *files, const ControlExec *exec, KernelExec *program,
+                                 char *message, size_t capacity) {
+    KernelIdentity identity;
+    KernelCredentials cred = *kernel_cred_initial();
+    if (exec->user && !kernel_identity_parse(exec->user, &identity)) cred = kernel_cred_make(identity.uid, identity.gid);
+    kernel_cred_commit(task, &cred);
+    KernelTask *was = kernel_current;
+    kernel_current = task; // the credentials that look up the directory and open the program
+    const char *cwd = exec->cwd ? exec->cwd : "/";
+    int error = kernel_files_chdir(files, cwd);
+    if (error) {
+        snprintf(message, capacity, "-w %s", cwd);
+    } else if ((error = kernel_exec_search(files, exec->argv[0], exec->argc, (char *const *)exec->argv, exec->envc,
+                                         (char *const *)exec->env, program))) {
+        snprintf(message, capacity, "cannot run %s", exec->argv[0]);
+    }
+    kernel_current = was;
+    return error;
 }
 
 void kernel_process_show(KernelProcess *process, const KernelExec *program) {
@@ -45,9 +99,11 @@ void kernel_process_show(KernelProcess *process, const KernelExec *program) {
 }
 
 void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t host_thread) {
+    kernel_cpu_forked(task->process);
     KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) return;
-    task->process->pid = task->tid = table->self = pid;
+    task->process->pid = table->self = pid;
+    kernel_task_set_tid(task, pid);
     kernel_ptable_set_host(table, pid, host, host_thread);
     kernel_cred_adopt(task);
 }
@@ -58,7 +114,19 @@ static void store_tid(const GuestMemory *memory, uint64_t address, int32_t tid) 
     __atomic_store_n((uint32_t *)guest_memory_data(memory, address), (uint32_t)tid, __ATOMIC_RELEASE);
 }
 
-int64_t kernel_clone_task(KernelTask *task, const KernelCloneArgs *request, int kind,
+// CLONE_PIDFD: a pidfd of the child `id` in `files`, before the child exists, so that a clone that
+// cannot have one fails; the child does not keep it (KERNEL_PIDFD_CLONING). The descriptor, or a
+// negative errno.
+static int clone_pidfd(KernelProcess *process, KernelProcessTable *table, GuestFdTable *files, int32_t id, int thread) {
+    KernelPidRecord child;
+    GuestFdResource resource;
+    int error = kernel_ptable_get(table, id, &child);
+    unsigned flags = KERNEL_PIDFD_CLONING | (thread ? KERNEL_PIDFD_THREAD : 0);
+    if (!error) error = kernel_pidfd_create(process->instance, id, child.identity, flags, &resource);
+    return error ? error : guest_fd_add(files, resource, GUEST_FD_CLOEXEC);
+}
+
+int64_t kernel_clone_task(KernelTask *task, GuestFdTable *files, const KernelCloneArgs *request, int kind,
                           int64_t (*create)(KernelTask *task, int kind, const uint64_t args[6], void *context),
                           void *context) {
     KernelProcess *process = task->process;
@@ -79,30 +147,49 @@ int64_t kernel_clone_task(KernelTask *task, const KernelCloneArgs *request, int 
         error = kernel_ptable_new_user_namespace(table, id, &child);
     }
     if (!error && (flags & KERNEL_CLONE_NEWPID)) error = kernel_ptable_new_pid_namespace(table, id, process->pid);
+    int pidfd = -1;
+    if (!error && (flags & KERNEL_CLONE_PIDFD)) {
+        pidfd = clone_pidfd(process, table, files, id, thread);
+        if (pidfd < 0) error = pidfd;
+        // A thread shares the memory: it finds the word written as it starts, as Linux's
+        // copy_process writes it before the child runs.
+        else if (thread) store_tid(memory, request->pidfd, pidfd);
+    }
     const uint64_t args[6] = {flags, request->stack, request->parent_tid, request->child_tid, request->tls,
                               (uint64_t)id};
     int64_t made = error ? error : create(task, kind, args, context);
     if (made < 0) {
+        if (pidfd >= 0) guest_fd_close(files, pidfd);
         if (thread) kernel_ptable_remove_thread(table, id);
         else kernel_ptable_discard(table, id);
         return made;
     }
     if (!thread && made == 0 && !(flags & KERNEL_CLONE_VM)) {
-        // The fork child, which kernel_process_forked made `id` already.
+        // The fork child, which kernel_process_forked made `id` already. Its copy of the pidfd
+        // closed as it learned of the fork (KERNEL_PIDFD_CLONING).
         if (flags & KERNEL_CLONE_CHILD_SETTID) store_tid(memory, request->child_tid, (int32_t)kernel_gettid(task));
         return 0;
+    }
+    if (pidfd >= 0) {
+        kernel_pidfd_cloned(guest_fd_get(files, pidfd));
+        // A vfork child runs now, with a copy of the table unless CLONE_FILES shares it.
+        KernelVforkChild *child = (flags & KERNEL_CLONE_VM) ? kernel_vfork_child(task->process) : NULL;
+        if (child && child->host.files != files) guest_fd_close(child->host.files, pidfd);
+        // The parent's word, written once the child's memory is its own, as Linux writes it: a fork
+        // child finds the word as it was (kernel_clone_guest checked that it can be written).
+        if (!thread) store_tid(memory, request->pidfd, pidfd);
     }
     int32_t visible = kernel_ptable_pid_visible(table, process->pid, id);
     if (thread) {
         kernel_ptable_set_host(table, id, 0, made);
     } else if (flags & KERNEL_CLONE_VM) {
         // A vfork child, which runs on this thread in this host process until it calls execve or
-        // exits (core/task/vfork.h), as a process of its own, which the task moved to: a signal for it
-        // goes to this thread as its process's (KERNEL_PID_VFORK).
+        // exits (core/task/vfork.h), as a process of its own, which the task moved to: this host
+        // process is its host, whose relay takes what is sent to it (kernel_signal_receive).
         KernelPidRecord self;
         if (!kernel_ptable_get(table, task->tid, &self)) kernel_ptable_set_host(table, id, self.host, self.host_thread);
-        kernel_ptable_flag(table, id, KERNEL_PID_VFORK, 1);
-        task->process->pid = task->tid = id;
+        task->process->pid = id;
+        kernel_task_set_tid(task, id);
     } else {
         kernel_ptable_set_host(table, id, made, 0); // its first thread tells its own (kernel_process_forked)
     }
@@ -114,7 +201,36 @@ int64_t kernel_clone_task(KernelTask *task, const KernelCloneArgs *request, int 
 
 // ---- execve and exit ----------------------------------------------------------------------------
 
-int kernel_exec_end_threads(KernelTask *task) { return kernel_signal_stop_others(task, KERNEL_STOP_END); }
+// The program a parked execve prepared (kernel_park_keep's tag).
+static const char prepared_tag = 0;
+
+static void release_prepared(void *kept) {
+    kernel_program_release(kept);
+    free(kept);
+}
+
+int kernel_exec_end_threads(KernelTask *task, KernelProgram *program) {
+    int result = kernel_signal_stop_others(task, KERNEL_STOP_END);
+    if (result != KERNEL_PARK) return result;
+    // Without the memory to keep it, the run again prepares the program again: A changed nothing.
+    KernelProgram *kept = malloc(sizeof(*kept));
+    if (kept) {
+        *kept = *program;
+        kernel_park_keep(task, kept, release_prepared, &prepared_tag); // releases it if it cannot
+    } else {
+        kernel_program_release(program);
+    }
+    *program = (KernelProgram){0};
+    return KERNEL_PARK;
+}
+
+int kernel_exec_prepared(KernelTask *task, KernelProgram *program) {
+    KernelProgram *kept = kernel_park_again(task) ? kernel_park_reclaim(task, &prepared_tag) : NULL;
+    if (!kept) return 0;
+    *program = *kept;
+    free(kept);
+    return 1;
+}
 
 static void robust_exit(KernelTask *task);
 
@@ -137,9 +253,15 @@ void kernel_process_exec(KernelTask *task, const KernelExec *program) {
     robust_exit(task); // in the old program's memory, still there
     kernel_ptable_exec(table, task->process->pid, task->tid, program->path);
     kernel_process_show(task->process, program);
-    task->tid = task->process->pid;
+    kernel_task_set_tid(task, task->process->pid);
     exec_credentials(task, program);
     kernel_task_name_after(task, program);
+}
+
+// A thread or a process ended: its pidfds are readable now, in every process of the instance
+// (core/task/pidfd.h).
+static void tell_pidfds(Instance *instance) {
+    if (instance->wake && instance->task_exits) kernel_wake_notify(instance->wake, instance->task_exits, GUEST_EVENT_IN);
 }
 
 void kernel_task_exit(KernelTask *task) {
@@ -148,13 +270,20 @@ void kernel_task_exit(KernelTask *task) {
     if (!table) return;
     robust_exit(task);
     kernel_ptable_remove_thread(table, task->tid);
+    tell_pidfds(task->process->instance);
 }
 
 void kernel_process_exit(KernelProcess *process, int32_t status) {
+    kernel_timers_release(process);
     KernelProcessTable *table = kernel_process_table(process);
     if (table) {
+        // What it used, for its parent (RUSAGE_CHILDREN, wait4, SIGCHLD), before it is waitable.
+        KernelCpuTime used;
+        if (!kernel_process_cpu(process, &used)) kernel_ptable_exit_usage(table, process->pid, used.user_ns, used.system_ns);
         kernel_instance_file_locks_reap(process->instance, process->pid);
+        kernel_sysv_process_exit(process->instance, process->pid);
         kernel_ptable_exit(table, process->pid, status);
+        tell_pidfds(process->instance);
     }
 }
 
@@ -169,7 +298,7 @@ void kernel_task_sleeping(KernelTask *task, int sleeping) {
 }
 
 void kernel_process_sigchld_changed(KernelProcess *process) {
-    KernelProcessTable *table = kernel_cred_table(process);
+    KernelProcessTable *table = kernel_process_table(process);
     if (!table) return;
     const LinuxSigAction *action = kernel_signal_action(process, LINUX_SIGCHLD);
     unsigned policy = 0;
@@ -182,15 +311,15 @@ void kernel_process_sigchld_changed(KernelProcess *process) {
 // ---- Identity -----------------------------------------------------------------------------------
 
 int64_t kernel_getpid(KernelTask *task) {
-    return kernel_ptable_pid_visible(kernel_cred_table(task->process), task->process->pid, task->process->pid);
+    return kernel_ptable_pid_visible(kernel_process_table(task->process), task->process->pid, task->process->pid);
 }
 
 int64_t kernel_gettid(KernelTask *task) {
-    return kernel_ptable_pid_visible(kernel_cred_table(task->process), task->process->pid, task->tid);
+    return kernel_ptable_pid_visible(kernel_process_table(task->process), task->process->pid, task->tid);
 }
 
 int64_t kernel_getppid(KernelTask *task) {
-    KernelProcessTable *table = kernel_cred_table(task->process);
+    KernelProcessTable *table = kernel_process_table(task->process);
     int32_t parent = kernel_ptable_parent(table, task->process->pid);
     return parent <= 0 ? 0 : kernel_ptable_pid_visible(table, task->process->pid, parent);
 }
@@ -205,7 +334,7 @@ int64_t kernel_child_subreaper(KernelTask *task, int set, uint64_t argument) {
 }
 
 int64_t kernel_job_control(KernelTask *task, enum GuestJobOperation operation, int32_t pid, int32_t pgid) {
-    KernelProcessTable *table = kernel_cred_table(task->process);
+    KernelProcessTable *table = kernel_process_table(task->process);
     int32_t caller = task->process->pid;
     if (pid > 0 && !(pid = kernel_ptable_pid_resolve(table, caller, pid))) return -LINUX_ESRCH;
     if (operation == JOB_SET_GROUP && pgid > 0) {
@@ -239,7 +368,7 @@ static void usage_timevals(int64_t dest[4], uint64_t user_ns, uint64_t system_ns
 
 void kernel_children_usage(KernelProcess *process, int64_t timevals[4]) {
     uint64_t user = 0, system = 0;
-    KernelProcessTable *table = kernel_cred_table(process);
+    KernelProcessTable *table = kernel_process_table(process);
     if (table) kernel_ptable_children_cpu(table, process->pid, &user, &system);
     usage_timevals(timevals, user, system);
 }
@@ -286,6 +415,16 @@ int kernel_waitid_selector(uint64_t type, int32_t id, KernelWaitSelector *select
     }
 }
 
+// A wait found a child: the signal its change sent this process is pending before the wait
+// returns, as on Linux. It went to the table before the child became waitable (deliver).
+static int32_t waited(KernelTask *task, KernelProcessTable *table, int32_t found) {
+    if (found > 0) {
+        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+        kernel_signal_receive(table, task->process);
+    }
+    return found;
+}
+
 int64_t kernel_wait4(KernelTask *task, const uint64_t args[6]) {
     KernelProcess *process = task->process;
     int32_t pid = (int32_t)args[0];
@@ -296,12 +435,30 @@ int64_t kernel_wait4(KernelTask *task, const uint64_t args[6]) {
     if (pid == INT32_MIN) return -LINUX_ESRCH;
     KernelWaitResult got;
     int32_t caller = options & KERNEL_WNOTHREAD ? task->tid : process->pid;
-    int32_t found = kernel_ptable_wait(kernel_cred_table(process), task, caller, kernel_wait4_selector(pid),
-                                       options | KERNEL_WEXITED, &got);
+    KernelProcessTable *table = kernel_process_table(process);
+    // A wait for a child parks (core/event/park.h): it has changed nothing until it finds one.
+    int was_open = kernel_park_open(task);
+    int32_t found = waited(task, table,
+                           kernel_ptable_wait(table, task, caller, kernel_wait4_selector(pid), options | KERNEL_WEXITED, &got));
+    kernel_park_close(task, was_open);
     return found <= 0 ? found : kernel_wait4_output(process->memory, args[1], args[3], &got);
 }
 
-int64_t kernel_waitid(KernelTask *task, const uint64_t args[6]) {
+// P_PIDFD: the child the pidfd `fd` names, as the caller sees it. A nonblocking pidfd waits as
+// WNOHANG does (*nonblock).
+static int pidfd_selector(KernelProcess *process, const GuestFdTable *files, int32_t fd, KernelWaitSelector *selector,
+                          int *nonblock) {
+    if (fd < 0) return -LINUX_EINVAL;
+    int32_t pid;
+    int error = kernel_pidfd_target(files, fd, &pid, nonblock);
+    if (error) return error;
+    int32_t visible = pid ? kernel_ptable_pid_visible(kernel_process_table(process), process->pid, pid) : 0;
+    if (!visible) return -LINUX_ECHILD; // reaped, or not in the caller's namespace: no child of it
+    *selector = (KernelWaitSelector){KERNEL_WAIT_PID, visible};
+    return 0;
+}
+
+int64_t kernel_waitid(KernelTask *task, const GuestFdTable *files, const uint64_t args[6]) {
     KernelProcess *process = task->process;
     int32_t id = (int32_t)args[1];
     int options = (int)args[3];
@@ -310,11 +467,19 @@ int64_t kernel_waitid(KernelTask *task, const uint64_t args[6]) {
         return -LINUX_EINVAL;
     if (!(options & (KERNEL_WEXITED | KERNEL_WUNTRACED | KERNEL_WCONTINUED))) return -LINUX_EINVAL;
     KernelWaitSelector selector;
-    int error = kernel_waitid_selector(args[0], id, &selector);
+    int nonblock = 0;
+    int error = args[0] == LINUX_P_PIDFD ? pidfd_selector(process, files, id, &selector, &nonblock)
+                                         : kernel_waitid_selector(args[0], id, &selector);
     if (error) return error;
     KernelWaitResult got;
     int32_t caller = options & KERNEL_WNOTHREAD ? task->tid : process->pid;
-    int32_t found = kernel_ptable_wait(kernel_cred_table(process), task, caller, selector, options, &got);
+    KernelProcessTable *table = kernel_process_table(process);
+    int was_open = kernel_park_open(task);
+    int32_t found = waited(task, table, kernel_ptable_wait(table, task, caller, selector,
+                                                           nonblock ? options | KERNEL_WNOHANG : options, &got));
+    kernel_park_close(task, was_open);
+    // A nonblocking pidfd's child not ready yet, where the caller did not ask for WNOHANG itself.
+    if (!found && nonblock && !(options & KERNEL_WNOHANG)) return -LINUX_EAGAIN;
     return found < 0 ? found : kernel_waitid_output(process->memory, args[2], args[4], found ? &got : NULL);
 }
 
@@ -330,10 +495,35 @@ int kernel_process_may_signal(const KernelTask *sender, KernelProcessTable *tabl
                                   session && target->sid == session);
 }
 
+// The process at the root of `process`'s vfork chain: the one its host process is.
+static KernelProcess *host_root(KernelProcess *process) {
+    for (KernelProcess *parent = kernel_vfork_parent(process); parent; parent = kernel_vfork_parent(parent))
+        process = parent;
+    return process;
+}
+
+int64_t kernel_process_queue_signal(KernelProcessTable *table, KernelTask *sender, const KernelSignalTarget *target,
+                                    int32_t tid, const LinuxSignalfdSiginfo *info) {
+    LinuxSignalfdSiginfo delivery = *info;
+    if (sender) delivery.ssi_pid = (uint32_t)kernel_ptable_pid_visible(table, target->tgid, (int32_t)info->ssi_pid);
+    int error = kernel_ptable_queue_signal(table, target->tgid, tid, &delivery);
+    // A sender that let go of its locks for a sleep (signal-driven I/O sends with the FD locks let
+    // go of) leaves it to the relay, whose doorbell rang.
+    if (error || !sender || sender->block_depth) return error;
+    // One for a process this host process runs is taken at once: Linux makes a signal to oneself
+    // pending before kill returns.
+    KernelProcess *root = host_root(sender->process);
+    KernelPidRecord self;
+    if (!kernel_ptable_get(table, root->pid, &self) && self.host == target->host) {
+        kernel_lock_acquire(sender, KSYS_LOCK_SIGNAL);
+        kernel_signal_receive(table, root);
+    }
+    return 0;
+}
+
 int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
                               const LinuxSignalfdSiginfo *info) {
-    KernelProcessTable *table = kernel_process_table(sender->process);
-    const HostProc *proc = sender->process->host->proc;
+    KernelProcessTable *table = sender->process->instance->processes;
     KernelPidRecord self;
     int32_t session = kernel_ptable_get(table, sender->process->pid, &self) ? 0 : self.sid;
     int signal = (int)info->ssi_signo;
@@ -347,14 +537,10 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
         if (error) return error;
         if (!kernel_ptable_init_signal_allowed(table, sender->process->pid, thread.tgid, signal)) return 0;
         // Nothing left to signal, or not started yet: as if it had arrived and been dropped.
-        if (thread.zombie || !thread.host || !thread.host_thread) return 0;
-        // A vfork child's one thread, on a thread of its parent's host process.
-        LinuxSignalfdSiginfo delivery = *info;
-        delivery.ssi_pid = (uint32_t)kernel_ptable_pid_visible(table, thread.tgid, (int32_t)info->ssi_pid);
-        error = proc->send_signal(sender, thread.vfork ? HOST_SIGNAL_VFORK_THREAD : kind, (int32_t)thread.host_thread,
-                                  (int32_t)thread.host, &delivery);
-        // A thread whose host thread is gone is dying: Linux's do_send_specific pretends it died
-        // after the signal came.
+        if (thread.zombie || !thread.host) return 0;
+        error = (int)kernel_process_queue_signal(table, sender, &thread, thread.id, info);
+        // A thread that is gone is dying: Linux's do_send_specific pretends it died after the
+        // signal came.
         return error == -LINUX_ESRCH ? 0 : error;
     }
     // One process, or a group or everyone (a table's worth).
@@ -371,19 +557,12 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
         // A group or everyone: those the sender may not signal are left out, and EPERM only when
         // that is all of them.
         int64_t error = kernel_process_may_signal(sender, table, session, &targets[index], signal);
-        // A vfork child that runs on a thread of its parent's host process: that thread takes it.
         if (!error && !targets[index].zombie && targets[index].host &&
-            kernel_ptable_init_signal_allowed(table, sender->process->pid, targets[index].tgid, signal)) {
-            LinuxSignalfdSiginfo delivery = *info;
-            delivery.ssi_pid = (uint32_t)kernel_ptable_pid_visible(table, targets[index].tgid, (int32_t)info->ssi_pid);
-            error = targets[index].vfork ? proc->send_signal(sender, HOST_SIGNAL_VFORK, (int32_t)targets[index].host_thread,
-                                                               (int32_t)targets[index].host, &delivery)
-                                         : proc->send_signal(sender, kind, (int32_t)targets[index].host, 0, &delivery);
-        }
-        // The table still has the process, but its host process is gone: it is ending, and the
-        // table hears of it once its reaper does (kernel_ptable_host_exited). Linux's kill
-        // finds a process until its parent reaps it, and a signal to one that is exiting, or a
-        // zombie, succeeds and does nothing.
+            kernel_ptable_init_signal_allowed(table, sender->process->pid, targets[index].tgid, signal))
+            error = kernel_process_queue_signal(table, sender, &targets[index], 0, info);
+        // The table still has the process, but it is ending: Linux's kill finds a process until
+        // its parent reaps it, and a signal to one that is exiting, or a zombie, succeeds and
+        // does nothing.
         if (error == -LINUX_ESRCH) error = 0;
         if (!error) sent = 1;
         else result = error;
@@ -569,6 +748,7 @@ void kernel_terminal_typed(KernelTask *task, const GuestFdResource *resource, co
     unsigned char termios[TERMIOS_SIZE];
     uint32_t local;
     if (!id || !master || !count || terminal_modes(resource, termios, &local) || !(local & LINUX_ISIG)) return;
+    if (kernel_pty_file(resource)) return; // the instance's own: its line discipline signals itself
     const unsigned char *control = termios + TERMIOS_CC, *typed = bytes;
     for (size_t index = 0; index < count; ++index) {
         unsigned char byte = typed[index];
@@ -584,4 +764,41 @@ void kernel_terminal_typed(KernelTask *task, const GuestFdResource *resource, co
 int kernel_terminal_signal_reaches(const KernelProcess *process, uint32_t terminal) {
     const KernelProcessTable *table = kernel_process_table(process);
     return !table || !terminal || kernel_ptable_in_foreground(table, process->pid, terminal);
+}
+
+// ---- A fork child in the host process that forks (refactor/22-single-process.md, section 15) -----
+
+int kernel_process_fork_state(KernelTask *task, const GuestHost *host, KernelProcess *child, KernelTask *child_task,
+                              GuestFdTable *table, KernelFiles *files, uint64_t flags) {
+    KernelProcess *parent = task->process;
+    guest_fd_table_init(table);
+    int error = kernel_files_inherit(host->kernel_files, files, table, 0);
+    if (error) return error;
+    guest_fd_table_copy(host->files, table);
+    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1))
+        if (kernel_pidfd_cloning(guest_fd_get(table, fd))) guest_fd_close(table, fd);
+    kernel_signal_inherit_actions(child, parent);
+    if (flags & KERNEL_CLONE_CLEAR_SIGHAND) kernel_signal_clear_actions(child->actions);
+    child->machine = parent->machine;
+    child->abi = parent->abi;
+    child->host = parent->host;
+    child->instance = parent->instance;
+    child->sched = parent->sched; // the same host process, on the same scheduler
+    // A host that keeps a process's futex words with its own futex table gave the child its own.
+    if (!child->futex_words) child->futex_words = parent->futex_words;
+    child->vdso_sigreturn = parent->vdso_sigreturn;
+    child->signal_layout = parent->signal_layout;
+    atomic_store(&child->ignored, atomic_load(&parent->ignored));
+    atomic_store(&child->ignored_caught, atomic_load(&parent->ignored_caught));
+    kernel_task_clone(child_task, task);
+    child_task->process = child;
+    child_task->altstack = task->altstack;
+    return 0;
+}
+
+void kernel_process_fork_release(KernelProcess *child, GuestFdTable *table, KernelFiles *files) {
+    guest_fd_table_close_all(table);
+    kernel_files_release(files);
+    kernel_signal_unshare_actions(child);
+    kernel_signalfd_process_end(child); // no signalfd reads for it now
 }

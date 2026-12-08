@@ -4,7 +4,7 @@
 // unlinked files that are still open included.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/task/exec_record.h"
 #include "fs/tmpfs.h"
 #include "core/instance/instance.h"
@@ -32,7 +32,7 @@ static int collect(void *context, const void *data, size_t size) {
 
 static GuestFdResource open_file(KernelTmpFs *fs, const char *path, uint64_t flags, uint32_t mode) {
     KernelOpened opened = {0};
-    CHECK_EQ(kernel_tmpfs_ops.open(fs, (KernelFsNode){0}, path, flags, mode, &opened), 0);
+    CHECK_EQ(kernel_tmpfs_ops.open(fs, (KernelFsNode){0}, path, flags, mode, NULL, &opened), 0);
     return opened.resource;
 }
 
@@ -50,7 +50,7 @@ static int same(const GuestFdResource *file, const char *text, int64_t offset) {
 static void test_mapping(KernelTmpFs *fs) {
     GuestFdResource file = open_file(fs, "segment", KOPEN_RDWR | KOPEN_CREAT | KOPEN_EXCL, 0600);
     KernelOpened again;
-    CHECK_EQ(kernel_tmpfs_ops.open(fs, (KernelFsNode){0}, "segment", KOPEN_RDWR | KOPEN_CREAT | KOPEN_EXCL, 0600, &again),
+    CHECK_EQ(kernel_tmpfs_ops.open(fs, (KernelFsNode){0}, "segment", KOPEN_RDWR | KOPEN_CREAT | KOPEN_EXCL, 0600, NULL, &again),
              -LINUX_EEXIST);
     CHECK_EQ(file.ops->ftruncate(file.metadata, 8192), 0);
     int64_t handle;
@@ -84,11 +84,11 @@ static void test_mapping(KernelTmpFs *fs) {
 }
 
 static void test_snapshot(KernelTmpFs *fs, KernelTmpFs *restored) {
-    CHECK_EQ(kernel_tmpfs_ops.mkdir(fs, (KernelFsNode){0}, "dir", 0750), 0);
+    CHECK_EQ(kernel_tmpfs_ops.mkdir(fs, (KernelFsNode){0}, "dir", 0750, NULL), 0);
     GuestFdResource file = open_file(fs, "dir/file", KOPEN_RDWR | KOPEN_CREAT, 0640);
     CHECK_EQ(put(&file, "contents", 0), 8);
     CHECK_EQ(put(&file, "far", 3 * 4096), 3);
-    CHECK_EQ(kernel_tmpfs_ops.symlink(fs, "dir/file", (KernelFsNode){0}, "link"), 0);
+    CHECK_EQ(kernel_tmpfs_ops.symlink(fs, "dir/file", (KernelFsNode){0}, "link", NULL), 0);
     CHECK_EQ(kernel_tmpfs_ops.link(fs, (KernelFsNode){0}, "dir/file", (KernelFsNode){0}, "hard", 0), 0);
     GuestFdResource gone = open_file(fs, "gone", KOPEN_RDWR | KOPEN_CREAT, 0600);
     CHECK_EQ(put(&gone, "unlinked", 0), 8);
@@ -228,6 +228,8 @@ static void test_memfd_snapshot(void) {
     }
     free(stream.data);
     guest_fd_table_close_all(&table);
+    CHECK_EQ(kernel_tmpfs_destroy(&restored), 0);
+    CHECK_EQ(kernel_tmpfs_destroy(&view), 0);
     kernel_local_instance_destroy(&local);
 }
 

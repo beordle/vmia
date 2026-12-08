@@ -33,13 +33,16 @@ typedef struct GuestSockets {
     // leaves them unsupported (ENOENT).
     struct KernelFiles *kernel_files;
     // Called with the guest memory and FD tables held. Blocking operations lease
-    // the open socket and stage data before dropping these locks.
+    // the open socket and stage data before dropping these locks. Required: every send and
+    // receive drops them around the host's call, a blocking one or not.
     void (*unlock)(void);
     void (*lock)(void);
-    // Carry operations on a resolved guest pathname, an abstract name, or a returned host name.
+    // Carry operations on a resolved guest pathname, an abstract name, or a returned host name:
+    // 0 or a positive Linux errno. NULL where the host has no Unix sockets of its own
+    // (AF_UNIX is core's then, core/net/unix_socket.c).
     int (*local_path)(enum GuestLocalOperation op, int socket, const char *path, char *name,
                       const struct KernelPath *resolved);
-    // Carry a native connection for a socket inode on a core-owned filesystem.
+    // Carry a native connection for a socket inode on a core-owned filesystem: 0 or a Linux errno.
     int (*local_inode)(enum GuestLocalOperation op, int socket, const char *path, uint64_t device, uint64_t inode);
 } GuestSockets;
 
@@ -68,6 +71,9 @@ static inline int32_t guest_socket_receive_low_water(int32_t value) {
 }
 
 int guest_socket_resource(GuestFdResource resource);
+// Whether a socket moves its bytes on the instance's transport (a TCP socket on its loopback,
+// refactor/38-loopback.md), with *ref its endpoint: what an epoll watches it by.
+int guest_socket_local_endpoint(const GuestFdResource *resource, uint32_t *ref);
 // Whether a kernel file (GUEST_FILE_KERNEL) is a socket: a netlink socket, an end of a socketpair
 // that core keeps, a socket a snapshot restored closed. Its stat says S_IFSOCK.
 int guest_socket_kernel(GuestFdResource resource);
@@ -95,53 +101,14 @@ int guest_socket_fcntl(GuestFdResource resource, unsigned command, uint64_t valu
 // sends through a proxy (core/net/egress.h) moves its handshake along here, and is not ready
 // until the proxy has answered.
 uint32_t guest_socket_poll(GuestFdResource resource, uint32_t events);
-// Interpret the native poll result of an AF_UNIX socket sampled with other host descriptors.
-uint32_t guest_socket_poll_local_result(GuestFdResource resource, uint32_t events, short returned);
+// Interpret the host's poll result (GUEST_EVENT_*, as KernelHostNet.poll reports it) of an AF_UNIX
+// socket sampled with other host descriptors.
+uint32_t guest_socket_poll_local_result(GuestFdResource resource, uint32_t events, uint32_t returned);
 // The host events (GUEST_EVENT_*) a wait for `requested` sleeps on with the socket's host handle:
 // `requested`, or while a proxy handshake goes on, what the handshake waits for.
 // With a recheck flag, guest-only thresholds can defer native read interest to a timed resample.
 uint32_t guest_socket_wait_events(GuestFdResource resource, uint32_t requested, int *recheck);
-// Host queue facts for FIONREAD and readiness. A negative count is a guest errno. A host
-// whose poll already reports a read half-close with queued data can leave the FIN probe empty.
-int64_t host_socket_stream_queued(uintptr_t native);
-// Payload bytes in the first native datagram, or zero if the queue is empty.
-int64_t host_socket_datagram_queued(uintptr_t native);
-// Native UDP local address, including the wildcard and port zero before binding.
-int host_socket_udp_local(uintptr_t native, int family, void *address, uint32_t capacity);
-// Wait for native socket readiness, a core notification, an interrupt, or the deadline.
-struct KernelThreadBlocker;
-void host_socket_wait(GuestFdResource resource, uint32_t events, struct KernelThreadBlocker *blocker,
-                      int64_t deadline);
-int host_socket_stream_fin(uintptr_t native);
-// A peer FIN can still be observed even when the receive queue contains data.
-int host_socket_stream_received_fin(uintptr_t native);
-#if defined(_WIN32) || defined(__APPLE__)
-// Probe a nonblocking stream without consuming bytes or its error: 1 for peer FIN, a
-// negative Linux errno for an observed reset, or 0 when neither is visible.
-int host_socket_stream_end(uintptr_t native);
-#endif
-#ifdef __APPLE__
-// Darwin poll can report only hangup when the socket also has a pending error.
-int host_socket_stream_hangup_error(uintptr_t native);
-int host_socket_stream_close_wait(uintptr_t native);
-// Darwin can signal a UDP error with read interest. Readiness with no datagrams can
-// be cleared from the sample. Taking the native error requires the description lock.
-int host_socket_udp_poll(uintptr_t native, uint32_t *ready, int take_error);
-int host_socket_udp_has_input(uintptr_t native);
-#endif
-int host_socket_set_linger(uintptr_t native, KernelSocketLinger linger);
-// Program the host queue using the guest request and its normalized receive budget.
-// A Linux host can report the effective guest budget after applying its own limits.
-int host_socket_set_udp_receive_buffer(uintptr_t native, int requested, int *budget);
-// A provider that cannot report arrival timestamps for this transport returns -ENOPROTOOPT.
-int host_socket_set_receive_timestamp(uintptr_t native, int enabled, int datagram);
-// A timestamp, when present, is a native arrival time from the realtime clock.
-// The caller initializes nsec to -1 to distinguish a read with no timestamp.
-int64_t host_socket_receive(uintptr_t native, void *buffer, size_t size, int flags,
-                            void *peer, uint32_t *peer_size, KernelTimespec *timestamp);
-int64_t host_socket_send_packet(uintptr_t native, const void *buffer, size_t size, int flags,
-                                const void *peer, uint32_t peer_size);
-void host_socket_close(uintptr_t native);
+// The host's sockets behind these are core/net/host_net.h's.
 int64_t guest_socket_rw(const GuestSockets *sockets, GuestFdResource resource, GuestAddress address,
                         size_t size, int writing);
 int64_t guest_socket_writev(const GuestSockets *sockets, GuestFdResource resource,

@@ -1,7 +1,7 @@
 // The PROCESS_TABLE section of a snapshot (core/snapshot/snapshot_process_table.h).
 
 #include "core/snapshot/snapshot_process_table.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 
 #include <string.h>
 

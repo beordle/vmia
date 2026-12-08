@@ -4,7 +4,7 @@
 
 #include "check.h"
 #include "core/task/cred.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/fd/owner.h"
 
 #include <string.h>
@@ -348,8 +348,8 @@ static void test_owner_record(void) {
 
     // The encoding round-trips; a wrong size or version is no record.
     owner = (KernelOwner){.uid = 70000, .gid = 42, .mode = 06000, .flags = 0};
-    unsigned char bytes[KERNEL_OWNER_SIZE];
-    kernel_owner_encode(&owner, bytes);
+    unsigned char bytes[KERNEL_OWNER_MAX];
+    CHECK_EQ(kernel_owner_encode(&owner, bytes), KERNEL_OWNER_SIZE);
     CHECK_EQ(bytes[0], KERNEL_OWNER_VERSION);
     KernelOwner decoded;
     CHECK_EQ(kernel_owner_decode(bytes, sizeof(bytes), &decoded), 0);
@@ -359,6 +359,34 @@ static void test_owner_record(void) {
     CHECK_EQ(kernel_owner_decode(bytes, 8, &decoded), -LINUX_EINVAL);
     bytes[0] = 9;
     CHECK_EQ(kernel_owner_decode(bytes, sizeof(bytes), &decoded), -LINUX_EINVAL);
+
+    // Version 2: a marker's type and a directory's flags; only records that have them use it.
+    KernelOwner marker = {.uid = 70, .gid = 70, .type = KERNEL_S_IFSOCK, .dir_flags = KERNEL_OWNER_DIR_NONLITERAL};
+    CHECK_EQ(kernel_owner_encode(&marker, bytes), KERNEL_OWNER_SIZE_V2);
+    CHECK_EQ(bytes[0], KERNEL_OWNER_VERSION_V2);
+    CHECK_EQ(kernel_owner_decode(bytes, KERNEL_OWNER_SIZE_V2, &decoded), 0);
+    CHECK_EQ(decoded.type, KERNEL_S_IFSOCK);
+    CHECK_EQ(decoded.dir_flags, KERNEL_OWNER_DIR_NONLITERAL);
+    CHECK_EQ(decoded.uid, 70);
+    CHECK_EQ(kernel_owner_decode(bytes, KERNEL_OWNER_SIZE, &decoded), -LINUX_EINVAL); // cut short
+    marker.type = KERNEL_S_IFDIR; // not a marker's type: none
+    marker.dir_flags = 0;
+    CHECK_EQ(kernel_owner_encode(&marker, bytes), KERNEL_OWNER_SIZE);
+    // A marker file shows its guest type; a host file of another type keeps its own.
+    KernelOwner fifo = {.uid = 1000, .gid = 1000, .type = KERNEL_S_IFIFO};
+    KernelStat plain = file(0100644, 0, 0);
+    kernel_owner_apply(&plain, &fifo);
+    CHECK_EQ(plain.mode, 0010644);
+    CHECK_EQ(plain.uid, 1000);
+    KernelStat directory = file(0040755, 0, 0);
+    kernel_owner_apply(&directory, &fifo);
+    CHECK_EQ(directory.mode, 0040755);
+    // chown and chmod keep what the file is, and such a file always keeps its record.
+    KernelOwner changed;
+    CHECK_EQ(kernel_owner_update(&fifo, 1000, 1000, 0600, 0, &changed), 1);
+    CHECK_EQ(changed.type, KERNEL_S_IFIFO);
+    CHECK_EQ(kernel_owner_update(NULL, 1000, 1000, 0600, 0, &changed), 0);
+    CHECK_EQ(changed.type, 0);
 
     // Applied to a host stat: the owner, and the special bits over the host's mode.
     KernelStat status = file(0100755, 1000, 1000);

@@ -29,7 +29,7 @@
 | 4 | G2 事件对象 | `KernelEventRecord`（eventfd、timerfd）、实例级 epoll 关注表、tmpfs FIFO 的环形缓冲进实例 | `core/event/` | Linux x86-64 和 Windows x64 已接入。共享 epoll 支持 eventfd、timerfd、AF_UNIX、tmpfs FIFO、继承的宿主管道和已接入交接的 TCP/UDP，等待者可关闭目标 fd。Windows signalfd 可交接 |
 | 5 | G4 锁 | 实例级锁表，按文件身份查找，按 guest pid 或描述号记属主 | `core/fd/file_lock.*` | Linux x86-64 的 tmpfs 和 Windows x64 的 tmpfs、宿主磁盘文件已接入。Linux 宿主文件走原生锁。无共享实例的 Windows worker 走宿主后备实现 |
 | 6 | G6、G8 | `SCM_RIGHTS` 传描述号；memfd 是无名 tmpfs 节点 | `core/net/`、`core/instance/object.c`、`core/fs/tmpfs.c` | Linux x86-64 和 Windows x64 已通过 AF_UNIX 传递 tmpfs 普通文件、eventfd、tmpfs FIFO、timerfd、memfd 和实例级 epoll。Windows x64 还支持 TCP listener、已连接 TCP 和 UDP（含 SOCKS5 关联及 DNS 合成队列） |
-| 7 | G7、G9、G10 | SysV 定长区进实例；rlimit、itimer 进进程表记录；pidfd；inotify 监视表 | `core/ipc/`、`core/instance/`、`core/task/` | 未做 |
+| 7 | G7、G9、G10 | SysV 定长区进实例；rlimit 进进程表记录（itimer 已在 core，31-timers.md）；pidfd；inotify 监视表 | `core/ipc/`、`core/instance/`、`core/task/` | 未做 |
 | 8 | G11 macOS 实例 | sandbox 内的 worker 映射同一个 `KernelInstanceShared`。supervisor 保管 backing FD 并保有可信的宿主进程表 | `host/darwin/`、`core/instance/` | ARM64 的 `/dev/shm` 普通文件和 AF_UNIX socketpair 已接入。具名套接字、实例级事件对象和进程控制的迁移待做 |
 
 ### 1.2 并发：拆进程大锁
@@ -75,6 +75,8 @@
 | hypervisor 提供者原型（KVM，先测 VM exit） | 新的提供者实现 | `host/hv/`（见 24），**有 `/dev/kvm` 的机器** |
 
 `core/sys_*.c` 不改：系统调用逻辑只看见 `KernelProcess.host` 和 `GuestMemory`。M:N 不做（22 第 11 节）。
+
+[34-wasm.md](34-wasm.md) 在这两条轴上各加一个提供者：地址空间 (d) 每个进程一块 wasm 内存，执行上下文 M:1。它要求的结构改动是：`core/` 里会睡的系统调用改成"停下、之后重做"（等待记录从 C 栈进 task），`guest_memory_data()` 的直接指针访问收口到访问函数，窗口契约允许两级表，布局名进快照。
 
 ### 1.5 快照格式 1
 

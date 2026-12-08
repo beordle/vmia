@@ -47,6 +47,9 @@ enum {
     // Their bytes, in chunks: 16 MiB. A send fails with ENOBUFS beyond (a stream's sends part).
     KERNEL_UNIX_CHUNK = 1024,
     KERNEL_UNIX_CHUNKS = 16384,
+    // The bytes of the instance's loopback TCP (core/net/inet_local.h), a pool of their own: 64 MiB.
+    // A send beyond waits for room, as for a full receiver (refactor/38-loopback.md, section 2).
+    KERNEL_INET_CHUNKS = 65536,
     // Files in flight (SCM_RIGHTS): a send fails with ENOBUFS beyond.
     KERNEL_UNIX_RIGHTS = 4096,
     // (socket, process) pairs: open file descriptions of a socket in each process that has one.

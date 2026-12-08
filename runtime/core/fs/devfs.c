@@ -3,14 +3,16 @@
 
 #include "kernfs.h"
 #include "../abi_wire.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "core/fd/shared_status.h"
 #include "core/instance/camera.h"
 #include "core/task/sys_process.h"
 #include "core/task/task.h"
+#include "core/tty/pty.h"
 #include "fuse/dev.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -67,16 +69,37 @@ enum { FUSE_INO = 108 };
 
 static int fuse_path(const char *name) { return !strcmp(name, "fuse"); }
 
-// /dev/tty is the caller's controlling terminal in the process table, where the host can open it
-// (KernelDevFs.open_terminal); otherwise the host's own.
+// /dev/tty is the caller's controlling terminal in the process table: one of the instance's
+// pseudo-terminals, or one the host opens (KernelDevFs.open_terminal); otherwise the host's own.
 static int tty_path(const KernelDevFs *fs, const char *name) {
-    return fs->open_terminal && !strcmp(name, "tty") && kernel_terminal_controlling(kernel_current) != -LINUX_ENOSYS;
+    return (fs->open_terminal || fs->pseudo_terminals) && !strcmp(name, "tty") &&
+           kernel_terminal_controlling(kernel_current) != -LINUX_ENOSYS;
+}
+
+// devpts (KernelDevFs.pseudo_terminals): 1 for ptmx or pts/ptmx, 2 for the directory pts, 3 for
+// pts/N with N in *number; 0 for any other name.
+enum { PTS_DIRECTORY_INO = 110 };
+static int pts_path(const KernelDevFs *fs, const char *name, uint32_t *number) {
+    if (!fs->pseudo_terminals) return 0;
+    if (!strcmp(name, "ptmx") || !strcmp(name, "pts/ptmx")) return 1;
+    if (!strcmp(name, "pts")) return 2;
+    if (strncmp(name, "pts/", 4) || !name[4]) return 0;
+    uint32_t value = 0;
+    for (const char *p = name + 4; *p; ++p) {
+        if (*p < '0' || *p > '9' || value >= KERNEL_PTYS) return 0;
+        value = value * 10 + (uint32_t)(*p - '0');
+    }
+    if (name[4] == '0' && name[5]) return 0;
+    *number = value;
+    return 3;
 }
 
 // Whether devfs defines `name` (a path below /dev) itself. The rest of /dev, terminals among
 // them, are the host's devices.
 static int defines(const KernelDevFs *fs, const char *name) {
-    return !*name || device_index(fs, name) >= 0 || magic_link(name) != -1 || tun_path(name) || fuse_path(name);
+    uint32_t number;
+    return !*name || device_index(fs, name) >= 0 || magic_link(name) != -1 || tun_path(name) || fuse_path(name) ||
+           (pts_path(fs, name, &number) && pts_path(fs, name, &number) != 3);
 }
 
 // ---- Device files -----------------------------------------------------------------------------
@@ -197,7 +220,8 @@ static const KernelFileOps device_ops = {
 // ---- KernelFsOps ------------------------------------------------------------------------------
 
 static int devfs_open(void *instance, KernelFsNode dir, const char *relative, uint64_t kflags, uint32_t mode,
-                      KernelOpened *out) {
+                      const KernelNewOwner *owner, KernelOpened *out) {
+    (void)owner; // a file system that keeps no owners of its own
     (void)mode;
     KernelDevFs *fs = instance;
     char name[KERNEL_PATH_MAX];
@@ -211,14 +235,22 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
             {"fuse", FUSE_INO, KERNEL_DT_CHR},
         };
         size_t count = sizeof(fixed) / sizeof(fixed[0]);
+        int pts = fs->pseudo_terminals ? 2 : 0;
         unsigned serial_count = 0;
         for (unsigned port = 1; port <= KERNEL_SERIAL_PORTS; ++port)
             serial_count += kernel_serial_has(fs->serial.ports, port);
         bool camera = kernel_camera_generation(current_instance()) != 0;
-        KernelDirEntry *entries = malloc((count + serial_count + (unsigned)camera + (fs->write_console != NULL)) * sizeof(*entries));
+        KernelDirEntry *entries = malloc((count + serial_count + (unsigned)camera + (unsigned)pts +
+                                          (fs->write_console != NULL)) * sizeof(*entries));
         if (!entries) return -LINUX_ENOMEM;
         memcpy(entries, fixed, sizeof(fixed));
         if (fs->write_console) entries[count++] = (KernelDirEntry){"console", 109, KERNEL_DT_CHR};
+        if (pts) {
+            KernelStat ptmx;
+            kernel_ptmx_stat(&ptmx);
+            entries[count++] = (KernelDirEntry){"ptmx", ptmx.ino, KERNEL_DT_CHR};
+            entries[count++] = (KernelDirEntry){"pts", PTS_DIRECTORY_INO, KERNEL_DT_DIR};
+        }
         for (unsigned port = 1; port <= KERNEL_SERIAL_PORTS; ++port) {
             if (!kernel_serial_has(fs->serial.ports, port)) continue;
             KernelStat info;
@@ -254,7 +286,44 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         int64_t terminal = kernel_terminal_controlling(kernel_current);
         if (terminal < 0) return (int)terminal;
         if (kflags & KOPEN_PATH) return -LINUX_ENOENT; // the host's /dev/tty itself
-        return fs->open_terminal((uint32_t)terminal, kflags | KOPEN_NOCTTY, out);
+        uint32_t number;
+        if (fs->pseudo_terminals && kernel_pty_number((uint32_t)terminal, &number)) {
+            *out = (KernelOpened){0};
+            int error = kernel_pty_open_replica(current_instance(), number, kflags | KOPEN_NOCTTY, &out->resource);
+            return error == -LINUX_ENOENT ? -LINUX_EIO : error;
+        }
+        return fs->open_terminal ? fs->open_terminal((uint32_t)terminal, kflags | KOPEN_NOCTTY, out) : -LINUX_ENXIO;
+    }
+    uint32_t number;
+    switch (pts_path(fs, name, &number)) {
+    case 1:
+        if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+        if ((kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL)) return -LINUX_EEXIST;
+        *out = (KernelOpened){0};
+        return kernel_pty_open_master(current_instance(), kflags, &out->resource);
+    case 2: {
+        uint32_t numbers[KERNEL_PTYS];
+        size_t ptys = kernel_pty_list(current_instance(), numbers, KERNEL_PTYS);
+        KernelDirEntry *entries = malloc((3 + ptys) * sizeof(*entries));
+        if (!entries) return -LINUX_ENOMEM;
+        KernelStat ptmx;
+        kernel_ptmx_stat(&ptmx);
+        entries[0] = (KernelDirEntry){".", PTS_DIRECTORY_INO, KERNEL_DT_DIR};
+        entries[1] = (KernelDirEntry){"..", 10, KERNEL_DT_DIR};
+        entries[2] = (KernelDirEntry){"ptmx", ptmx.ino, KERNEL_DT_CHR};
+        for (size_t index = 0; index < ptys; ++index) {
+            KernelStat info = {0};
+            kernel_pty_stat(current_instance(), numbers[index], &info);
+            entries[3 + index] = (KernelDirEntry){.ino = info.ino, .type = KERNEL_DT_CHR};
+            snprintf(entries[3 + index].name, sizeof(entries[3 + index].name), "%u", (unsigned)numbers[index]);
+        }
+        return kernel_listing_open(&kernel_devfs_ops, fs, name, entries, 3 + ptys, PTS_DIRECTORY_INO,
+                                   LINUX_DEVPTS_MAGIC, kflags, out);
+    }
+    case 3: // ENOENT for a number that is no terminal of the instance's: the host's, below
+        if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+        *out = (KernelOpened){0};
+        return kernel_pty_open_replica(current_instance(), number, kflags, &out->resource);
     }
     if (fuse_path(name)) {
         if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
@@ -310,6 +379,19 @@ static int devfs_stat(void *instance, KernelFsNode dir, const char *relative, in
     if (index >= 0) {
         device_stat_of(index, out);
         return 0;
+    }
+    uint32_t number;
+    switch (pts_path(fs, name, &number)) {
+    case 1:
+        kernel_ptmx_stat(out);
+        return 0;
+    case 2:
+        out->ino = PTS_DIRECTORY_INO;
+        out->mode = 0040755u;
+        out->nlink = 2;
+        return 0;
+    case 3:
+        return kernel_pty_stat(current_instance(), number, out);
     }
     if (tun_path(name) == 1) {
         out->ino = TUN_DIRECTORY_INO;
@@ -370,7 +452,7 @@ static int64_t devfs_readlink(void *instance, KernelFsNode dir, const char *rela
 
 // A device file's path inside the file system, for /proc/self/fd and snapshots.
 static int devfs_describe_file(void *instance, const GuestFdResource *file, char *out, size_t cap) {
-    (void)instance;
+    if (((KernelDevFs *)instance)->pseudo_terminals && kernel_pty_file(file)) return kernel_pty_describe(file, out, cap);
     if (file->ops != &device_ops) return -LINUX_ENOENT;
     const char *name = devices[((const Device *)file->metadata)->index].name;
     if (strlen(name) + 2 > cap) return -LINUX_ENAMETOOLONG;

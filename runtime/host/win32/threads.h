@@ -2,8 +2,9 @@
 #define ELF_RUNTIME_WINDOWS_THREADS_H
 
 // The guest threads of a Windows worker's process: each one's kernel task and tid, in a registry
-// that hands out tids, counts the threads and visits them (for the signals sent to them,
-// host/win32/signals.c). Each worker embeds a WindowsGuestThread in its own thread object.
+// that hands out tids and counts the threads. Each worker embeds a WindowsGuestThread in its own thread object.
+// A host process may run several guest processes (refactor/22-single-process.md, section 15): the
+// registry holds the threads of all of them, and counts them by the memory they run in.
 
 #include "core/event/futex.h"
 #include "core/task/task.h"
@@ -25,7 +26,9 @@ typedef struct WindowsGuestThread {
     struct WindowsGuestThread *next; // in the registry
 } WindowsGuestThread;
 
-// The process's first thread, whose tid is the pid: the registry's only one.
+// A process's first thread, whose tid is the pid. What its task holds already (the credentials and
+// name kernel_process_start, kernel_process_forked or a fork in the host process gave it) stays;
+// the rest of `main` is the caller's to have zeroed.
 void windows_threads_start(WindowsGuestThread *main, KernelProcess *process);
 
 // A thread `parent` creates (core/task/sys_task.h, kernel_task_clone): registered under `tid`, the
@@ -34,25 +37,11 @@ void windows_threads_start(WindowsGuestThread *main, KernelProcess *process);
 uint32_t windows_thread_add(WindowsGuestThread *child, const WindowsGuestThread *parent, uint32_t tid);
 
 // `thread` leaves the registry, as when it exits or could not be started. Returns the number of
-// threads left; 0 means the process is over.
+// threads left that run in its process's memory; 0 means the process is over.
 unsigned windows_thread_remove(WindowsGuestThread *thread);
 
 // How many threads the process has.
 unsigned windows_thread_count(void);
-
-// The tid a thread was registered with (WindowsGuestThread.tid): what a host signal sender names it
-// by (HostProc.send_signal), which the process table keeps as its host identity.
-int32_t windows_thread_tid(const KernelTask *task);
-
-// Calls `visit` for each registered thread, with the registry locked: `visit` neither adds nor
-// removes threads, and takes no lock a thread holds while it adds or removes one.
-void windows_threads_for_each(void (*visit)(KernelTask *task, void *context), void *context);
-
-// Holds the registry exclusively, which keeps every poster of signals out (host/win32/signals.c posts
-// with it held shared): the calling thread's vfork moves its task between processes meanwhile
-// (core/task/vfork.h, the host's part).
-void windows_threads_lock(void);
-void windows_threads_unlock(void);
 
 // A signal was posted that `task` may take, or it is to end (HostThread.interrupt): its
 // interruptible wait, kernel (core/event/waiter.h) or host (windows_wait_interruptible), ends, and guest

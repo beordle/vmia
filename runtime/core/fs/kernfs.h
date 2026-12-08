@@ -91,6 +91,12 @@ int kernel_listing_open(const KernelFsOps *fs_ops, const void *fs, const char *p
                         size_t count, uint64_t ino, int64_t fs_magic, uint64_t kflags, KernelOpened *out);
 void kernel_listing_tag(KernelOpened *opened, uintptr_t tag, uint32_t uid, uint32_t gid);
 uintptr_t kernel_generated_node_tag(KernelFsNode node);
+// What a directory stands for beyond its path, which its file system gives it at open and every
+// process that shares the open description sees: procfs's /proc/PID, the allocation of the process
+// it was opened on (KernelPidRecord.identity). 0 for none, and for a file that is no generated
+// directory. Lookups below the directory do not see it (unlike kernel_listing_tag's).
+void kernel_listing_subject(KernelOpened *opened, uint64_t subject);
+uint64_t kernel_listing_subject_of(const GuestFdResource *file);
 void kernel_generated_node_owner(KernelFsNode node, uint32_t *uid, uint32_t *gid);
 
 // Node operations of generated file systems, and the path inside fs that (dir, path) names.
@@ -140,6 +146,11 @@ void kernel_procfs_init(KernelProcFs *fs, GuestMachine machine, const GuestMemor
 void kernel_procfs_set_process(KernelProcFs *fs, const char *exe_path, size_t argc, char *const argv[]);
 // Takes a reference to `file`, the executable as it is open, and gives up the previous one.
 void kernel_procfs_set_executable(KernelProcFs *fs, GuestFileDescription *file);
+// The process or thread whose directory /proc/ID `file` is open on (not /proc/PID/task/TID, as
+// Linux's pidfd_send_signal takes only the first): its id, canonical, and in *identity the
+// allocation of that id it was opened on (KernelPidRecord.identity), so that an id used again
+// is not the one it names. 0 for any other file.
+int32_t kernel_procfs_process_directory(const GuestFdResource *file, uint64_t *identity);
 
 // ---- devfs ------------------------------------------------------------------------------------
 
@@ -152,6 +163,9 @@ typedef struct {
     // controlling terminal in the process table, with `kflags` (O_NOCTTY added): 0, or -ENXIO when
     // the host cannot reach it. NULL leaves /dev/tty to the file system below (the host's).
     int (*open_terminal)(uint32_t terminal, uint64_t kflags, KernelOpened *out);
+    // devpts (KERNEL_BUILTIN_PTS): ptmx, pts/ and pts/N are the instance's pseudo-terminals
+    // (core/tty/pty.h); a pts/N that is none of them is left to the file system below.
+    int pseudo_terminals;
 } KernelDevFs;
 
 extern const KernelFsOps kernel_devfs_ops;

@@ -11,13 +11,12 @@
 #include "x86_64_internal.h"
 #include "core/syscall_fast.h"
 
-const unsigned char *x86_shadow_lookup_table;
-
-// The translation of the block at guest RIP `rip` the lookup table has, or 0: as translated code
-// probes it (shadow_emit.c, emit_indirect_jump). While the thread is running, the engine does not
-// reuse the code of the epoch it runs (wait_for_threads_locked), so what the table holds now stays.
-static uintptr_t lookup(uint64_t rip) {
-    const unsigned char *table = x86_shadow_lookup_table;
+// The translation of the block at guest RIP `rip` the lookup table of the thread's engine has, or 0:
+// as translated code probes it (shadow_emit.c, emit_indirect_jump). While the thread is running,
+// the engine does not reuse the code of the epoch it runs (wait_for_threads_locked), so what the
+// table holds now stays.
+static uintptr_t lookup(const X86ThreadState *state, uint64_t rip) {
+    const unsigned char *table = state->engine->table;
     const uintptr_t *entries = (const uintptr_t *)(table + X86_TABLE_ENTRIES);
     for (unsigned way = 0; way < X86_TABLE_WAYS; ++way) {
         uintptr_t entry = __atomic_load_n(&entries[x86_table_slot(rip, way)], __ATOMIC_ACQUIRE);
@@ -47,7 +46,7 @@ uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip)
         state->saved_rax = (uint64_t)value;
         state->saved_rip = next_rip;
         // Compatibility-mode code is found by the engine's lookup alone (x86_64.c, continue_learning).
-        uintptr_t pc = state->segment_selectors[1] != X86_USER32_CS && !state->guest_tf ? lookup(next_rip) : 0;
+        uintptr_t pc = state->segment_selectors[1] != X86_USER32_CS && !state->guest_tf ? lookup(state, next_rip) : 0;
         if (pc) return pc;
         leave_zone(state);
         return x86_shadow_continue(state);

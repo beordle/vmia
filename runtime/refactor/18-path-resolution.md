@@ -177,7 +177,7 @@ overlay 根（`ELFRUN_ROOT` 为 lower，`ELFRUN_ROOT_UPPER` 为空的 upper）�
 
 | 层 | 怎么声明 |
 | --- | --- |
-| rootfs 镜像（`ELFROOT` pack，`core/fs/imagefs.h`） | 总是：镜像就地映射、只读，内容由 sha256 确定 |
+| rootfs 镜像（`ELFROOT` pack，`core/fs/imagefs.h`） | 总是：镜像只读（原生宿主就地映射，wasm 预载进内存，都经数据源读），内容由 sha256 确定 |
 | host 目录 | 调用者承诺：Linux worker 的 `ELFRUN_ROOT_CACHE=immutable`（`ELFRUN_ROOT`）；Windows 的 `--mount /GUEST=DIR:immutable`；macOS launcher 的根加 `ELFRUN_ROOT_CACHE=immutable`（和 `ELFRUN_WRITABLE_ROOT=1` 互斥） |
 
 不可变层的挂载是只读的，或者是 overlay 的 lower 层（Linux：`ELFRUN_ROOT_UPPER`；Windows：`--rootfs-writable`、`--rootfs-upper`），实例的修改只进 upper 层。upper 层、tmpfs、`/dev`、没有声明的 host 目录都不是不可变层。
@@ -232,6 +232,7 @@ overlay 根（`ELFRUN_ROOT` 为 lower，`ELFRUN_ROOT_UPPER` 为空的 upper）�
 
 - `core/fs/indexfs.c`：索引本身和 `KernelFsOps`；一个通用的源 `kernel_indexfs_init_layer`（任何有 `open`、目录的 `getdents`、`lookup` 或 `stat`、`readlink` 的文件系统）。
 - `core/fs/imagefs.c`：原来自己的 walk、lookup、getdents 是一个索引，现在删掉，只剩镜像的源（列目录、填 stat、按 cookie 打开、sha256）和文件读取；`kernel_imagefs_ops` 不再存在，挂载用 `kernel_indexfs_ops` 和 `KernelImageFs.index`。
+- 镜像的字节经数据源 `KernelImageSource`（`core/fs/imagefs.h`，不含宿主头文件）读：`read(context, offset, out, length)`，加上可选的"整个镜像就在内存里"的 `bytes`。头、记录表和字符串池（`pool_end` 之前）在文件系统存在期间常驻内存：源有 `bytes` 就就地用，没有就开头读一次拷进来；文件内容、链接目标、校验和 sha256 都经 `read`。`kernel_imagefs_contents`（装载器免拷贝地取 ELF）只对就地的源成立，其余的源回 `-EINVAL`，调用方照旧读。原生宿主不变：`kernel_imagefs_init(fs, bytes, size)` 就是映射出来的内存做源；wasm 的嵌入方把预载的包交给 `kernel_imagefs_open`（`host/wasm`）。按块取的源（浏览器里的 HTTP Range，34 第 8.2 节）以后对没到的块回 `-EAGAIN` 并给一个等待队列，读停下、块到了重做；今天没有源这样回答，`read` 和装载器的读也还没有开放停下（`KernelImageSource.read` 的注释）。测试：`tests/core/test_imagefs.c` 的 `test_source`（不在内存里的源：stat 跟链接、readlink、pread、源的错误传到读、`contents` 拒绝、同一个镜像的快照身份相同、开头部分或链接读不到时拒绝挂载）。
 - `core/fs/listing.c`：`kernel_fs_list`、`kernel_fs_list_open`，overlay 读各层和索引填目录共用。
 - Linux（`worker/linux_x86_64.c`）：`ELFRUN_ROOT_CACHE=immutable` 用 `kernel_indexfs_init_layer` 包住 `ELFRUN_ROOT` 的 `dir_fs`；`host/posix/dir_fs.c` 加 `open_whole`。
 - Windows（`host/win32/mounts.c`）：`--mount ...:immutable` 经 `OPTION_MOUNT_IMMUTABLE` 和挂载记录传给 worker 和 fork 的子进程，用索引包住 `windows_dir_fs`。
@@ -240,7 +241,7 @@ overlay 根（`ELFRUN_ROOT` 为 lower，`ELFRUN_ROOT_UPPER` 为空的 upper）�
 ### 测试
 
 - `tests/core`：`test_imagefs.c`、`test_overlayfs.c`、`test_overlay_cache.c` 经索引挂载镜像（原来的测试全部照旧通过）。
-- `tests/linux/run.sh` 的 `shadow-immutable*`：`smoke immutable`（`EROFS`、`ENOENT`、`ENOTDIR`、链接、悬空链接、`readlink`、`access`、`statfs` 的只读位、列目录、`openat`、`/proc/self/fd`、`fchdir`/`getcwd`、`..`、fork 的子进程）；`smoke statwalk /` 打印每个条目的 lstat（除 atime）、链接目标和跟随后的 stat、普通文件能否打开且是同一个 inode、目录的列表，加索引和不加（`trust`）的输出必须逐字节相同，在带链接和 FIFO 的树上，有 `ELFRUN_TEST_ROOTFS` 时也在它的一份拷贝上（Alpine：8116 个条目、24884 行，相同）；`smoke overlay` 在索引做 lower 时全部通过；`immutable-changed`：host 在实例运行中改 `/etc/issue`，打开得到 `ESTALE`。
+- `tests/linux/run.sh` 的 `shadow-immutable*`：`smoke immutable`（`EROFS`、`ENOENT`、`ENOTDIR`、链接、悬空链接、`readlink`、`access`、`statfs` 的只读位、列目录、`openat`、`/proc/self/fd`、`fchdir`/`getcwd`、`..`、fork 的子进程）；`smoke statwalk /` 打印每个条目的 lstat（除 atime）、链接目标和跟随后的 stat、普通文件能否打开且是同一个 inode、目录的列表，加索引和不加（`trust`）的输出必须逐字节相同，在带链接和 FIFO 的树上，有 `VMIA_TEST_ROOTFS` 时也在它的一份拷贝上（Alpine：8116 个条目、24884 行，相同）；`smoke overlay` 在索引做 lower 时全部通过；`immutable-changed`：host 在实例运行中改 `/etc/issue`，打开得到 `ESTALE`。
 - `tools/wine_smoke.sh`：dlopen 的检查（本进程和 fork 的子进程）在 `--mount /=DIR:immutable` 下再跑一遍；`statwalk` 比较加不加 `:immutable`，只有 `..` 不同：Windows 的 host 列表把 `..` 的 inode 给成目录自己的（`host_file.c`），索引给父目录的，和 Linux 一样。
 
 ### 测量

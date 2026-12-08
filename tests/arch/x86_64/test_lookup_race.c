@@ -98,6 +98,8 @@ static void race(const char *hash) {
         .direct_tramp = (uintptr_t)test_exit,
         .syscall_tramp = (uintptr_t)test_exit,
         .trap_tramp = (uintptr_t)test_exit,
+        .exit_tramp = harness_exit_tramp(),
+        .trap_exit_tramp = harness_trap_exit_tramp(),
         .table_slot = (uintptr_t)code + TABLE_SLOT,
         .shared_cells_slot = (uintptr_t)code + SHARED_CELLS,
         .cell_top = cell + 8,

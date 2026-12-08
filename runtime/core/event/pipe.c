@@ -1,8 +1,10 @@
 #include "core/event/pipe.h"
 #include "core/event/shared_pipe.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fd/fd_events.h"
+#include "core/event/park.h"
 #include "core/task/sys_signal.h"
+#include "core/task/task.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -378,6 +380,14 @@ static void pipe_close(void *obj) {
     free(end);
 }
 
+// The in-memory pipe (tmpfs FIFOs, socketpair-less hosts) is the process's own: the child has a copy
+// (guest pipes of forking workers are the instance's, decision D2, refactor/07-instance.md 7.3).
+// The parent's threads that waited on it are not in the child.
+static int pipe_after_fork(void *obj, int in_child) {
+    if (in_child) kernel_wq_forked(&((PipeEnd *)obj)->ring->waiters);
+    return 0;
+}
+
 static int pipe_describe(void *obj, char *out, size_t cap) {
     return kernel_file_inode_name(pipe_stat, obj, out, cap);
 }
@@ -386,6 +396,7 @@ static int pipe_describe(void *obj, char *out, size_t cap) {
 static const KernelFileOps pipe_ops = {
     .scope = KSCOPE_PROCESS,
     .concurrent = 1,
+    .after_fork = pipe_after_fork,
     .read = pipe_read,
     .write = pipe_write,
     .ioctl = pipe_ioctl,
@@ -474,9 +485,43 @@ static int fifo_partnered(KernelFifo *fifo, unsigned access, uint64_t opens) {
     return partnered;
 }
 
+// A blocking open that waits for the other end where the call may park (core/event/park.h): the
+// end it opened stays open, the call's (kernel_park_keep), and with it the count of the other
+// side's opens it waits to change; the run again takes both back.
+static int fifo_park(KernelTask *task, KernelFifo *fifo, PipeEnd *end, unsigned access, uint64_t opens) {
+    int error = kernel_park_keep(task, end, pipe_close, fifo);
+    if (error) return error;
+    KernelParkWait *wait = kernel_park_reserve(task, 1);
+    if (!wait) {
+        pipe_close(kernel_park_reclaim(task, fifo));
+        return -LINUX_ENOMEM;
+    }
+    wait->waiter.interest_mask = GUEST_EVENT_IN | GUEST_EVENT_OUT;
+    wait->queue = &end->ring->waiters;
+    kernel_wq_add(wait->queue, &wait->waiter);
+    int64_t parked = fifo_partnered(fifo, access, opens) ? 0 : kernel_park_hold(task, 1, 0, NULL, -1);
+    if (parked != KERNEL_PARK) {
+        if (!parked) kernel_park_drop(wait, 1);
+        kernel_park_reclaim(task, fifo);
+        if (parked) pipe_close(end);
+        return (int)parked;
+    }
+    kernel_park_progress(task, (int64_t)opens + 1);
+    return KERNEL_PARK;
+}
+
 int kernel_fifo_open(KernelFifo *fifo, unsigned open_flags, const KernelBlockHooks *hooks, GuestFdResource *out) {
     unsigned access = open_flags & KOPEN_ACCMODE;
     if (access == KOPEN_ACCMODE) return -LINUX_EINVAL;
+    KernelTask *task = kernel_current;
+    PipeEnd *again = kernel_park_may(task) ? kernel_park_reclaim(task, fifo) : NULL;
+    if (again) {
+        // The open parked: its end is open, and it waits for the other side's opens to change.
+        *out = (GuestFdResource){.metadata = again, .kind = GUEST_FILE_KERNEL, .ops = &pipe_ops};
+        uint64_t opens = (uint64_t)kernel_park_redo(task) - 1;
+        if (fifo_partnered(fifo, access, opens)) return 0;
+        return fifo_park(task, fifo, again, access, opens);
+    }
     PipeEnd *end = calloc(1, sizeof(*end));
     if (!end) return -LINUX_ENOMEM;
     kernel_mutex_lock(&fifo->lock);
@@ -524,6 +569,7 @@ int kernel_fifo_open(KernelFifo *fifo, unsigned open_flags, const KernelBlockHoo
         return 0;
 
     // A blocking open waits for the other end.
+    if (kernel_park_may(task)) return fifo_park(task, fifo, end, access, opens);
     int error = 0;
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
@@ -551,34 +597,58 @@ int kernel_fifo_open(KernelFifo *fifo, unsigned open_flags, const KernelBlockHoo
 
 // ---- Unified blocking/nonblocking read & write over KernelFileOps + WaiterQueue ----
 
-int64_t kernel_file_read(GuestFdResource resource, void *buf, size_t len, const KernelBlockHooks *hooks) {
-    if (!resource.ops || !resource.ops->read) return -LINUX_EBADF;
-    if (resource.ops->waits) return resource.ops->read(resource.metadata, buf, len, 0);
+// One attempt of a read or write: its result, and whether the file does not block.
+static int64_t attempt(GuestFdResource resource, void *buf, size_t len, int writing, int *nonblock) {
     unsigned flags = resource.ops->get_flags ? (unsigned)resource.ops->get_flags(resource.metadata) : 0;
-    int64_t res = resource.ops->read(resource.metadata, buf, len, flags);
-    if (res != -LINUX_EAGAIN || (flags & KOPEN_NONBLOCK)) return res;
+    *nonblock = (flags & KOPEN_NONBLOCK) != 0;
+    return writing ? resource.ops->write(resource.metadata, buf, len, flags)
+                   : resource.ops->read(resource.metadata, buf, len, flags);
+}
 
-    KernelWaiterQueue *wq = resource.ops->wait_queue ? resource.ops->wait_queue(resource.metadata, 0) : NULL;
+// A read or write that blocks until the file's queue says it may go on. Where the current call may
+// park (core/event/park.h), it leaves the thread's waiter on the queue and returns KERNEL_PARK;
+// else it sleeps here, letting go of the locks `hooks` names meanwhile.
+static int64_t blocking_transfer(GuestFdResource resource, void *buf, size_t len, int writing,
+                                 const KernelBlockHooks *hooks) {
+    int nonblock;
+    int64_t res = attempt(resource, buf, len, writing, &nonblock);
+    if (res != -LINUX_EAGAIN || nonblock) return res;
+    KernelWaiterQueue *wq = resource.ops->wait_queue ? resource.ops->wait_queue(resource.metadata, writing) : NULL;
     if (!wq) return -LINUX_EAGAIN;
+    uint32_t interest = writing ? GUEST_EVENT_OUT | GUEST_EVENT_ERR | GUEST_EVENT_HUP
+                                : GUEST_EVENT_IN | GUEST_EVENT_HUP | GUEST_EVENT_RDHUP | GUEST_EVENT_ERR;
+    // A timer file's read ends at its next expiry, which the wait then counts as a wake-up.
+    int64_t deadline = !writing && resource.ops->next_deadline_ns
+                           ? resource.ops->next_deadline_ns(resource.metadata, GUEST_EVENT_IN) : -1;
+
+    KernelTask *task = kernel_current;
+    if (kernel_park_may(task)) {
+        KernelParkWait *wait = kernel_park_reserve(task, 1);
+        if (!wait) return -LINUX_ENOMEM;
+        wait->waiter.interest_mask = interest;
+        wait->queue = wq;
+        kernel_wq_add(wq, &wait->waiter);
+        res = attempt(resource, buf, len, writing, &nonblock);
+        if (res != -LINUX_EAGAIN || nonblock) {
+            kernel_park_drop(wait, 1);
+            return res;
+        }
+        return kernel_park_hold(task, 1, 0, NULL, deadline);
+    }
 
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
     for (;;) {
-        KernelWaiter w = {
-            .blocker = &blocker,
-            .interest_mask = GUEST_EVENT_IN | GUEST_EVENT_HUP | GUEST_EVENT_RDHUP | GUEST_EVENT_ERR,
-        };
+        KernelWaiter w = {.blocker = &blocker, .interest_mask = interest};
         kernel_blocker_reset(&blocker);
         kernel_wq_add(wq, &w);
-        flags = resource.ops->get_flags ? (unsigned)resource.ops->get_flags(resource.metadata) : 0;
-        res = resource.ops->read(resource.metadata, buf, len, flags);
-        if (res != -LINUX_EAGAIN || (flags & KOPEN_NONBLOCK)) {
+        res = attempt(resource, buf, len, writing, &nonblock);
+        if (res != -LINUX_EAGAIN || nonblock) {
             kernel_wq_remove(wq, &w);
             break;
         }
-        int64_t deadline = resource.ops->next_deadline_ns
-                               ? resource.ops->next_deadline_ns(resource.metadata, GUEST_EVENT_IN)
-                               : -1;
+        if (!writing && resource.ops->next_deadline_ns)
+            deadline = resource.ops->next_deadline_ns(resource.metadata, GUEST_EVENT_IN);
         if (hooks && hooks->unlock_before_sleep) hooks->unlock_before_sleep(hooks->ctx);
         int wait_rc = kernel_blocker_wait_interruptible(&blocker, deadline);
         if (hooks && hooks->lock_after_sleep) hooks->lock_after_sleep(hooks->ctx);
@@ -592,41 +662,15 @@ int64_t kernel_file_read(GuestFdResource resource, void *buf, size_t len, const 
     return res;
 }
 
+int64_t kernel_file_read(GuestFdResource resource, void *buf, size_t len, const KernelBlockHooks *hooks) {
+    if (!resource.ops || !resource.ops->read) return -LINUX_EBADF;
+    if (resource.ops->waits) return resource.ops->read(resource.metadata, buf, len, 0);
+    return blocking_transfer(resource, buf, len, 0, hooks);
+}
+
 int64_t kernel_file_write(GuestFdResource resource, const void *buf, size_t len, const KernelBlockHooks *hooks) {
     if (resource.ops && resource.ops->no_stream_write) return -LINUX_EINVAL;
     if (!resource.ops || !resource.ops->write) return -LINUX_EBADF;
     if (resource.ops->waits) return resource.ops->write(resource.metadata, buf, len, 0);
-    unsigned flags = resource.ops->get_flags ? (unsigned)resource.ops->get_flags(resource.metadata) : 0;
-    int64_t res = resource.ops->write(resource.metadata, buf, len, flags);
-    if (res != -LINUX_EAGAIN || (flags & KOPEN_NONBLOCK)) return res;
-
-    KernelWaiterQueue *wq = resource.ops->wait_queue ? resource.ops->wait_queue(resource.metadata, 1) : NULL;
-    if (!wq) return -LINUX_EAGAIN;
-
-    KernelThreadBlocker blocker;
-    kernel_blocker_init(&blocker);
-    for (;;) {
-        KernelWaiter w = {
-            .blocker = &blocker,
-            .interest_mask = GUEST_EVENT_OUT | GUEST_EVENT_ERR | GUEST_EVENT_HUP,
-        };
-        kernel_blocker_reset(&blocker);
-        kernel_wq_add(wq, &w);
-        flags = resource.ops->get_flags ? (unsigned)resource.ops->get_flags(resource.metadata) : 0;
-        res = resource.ops->write(resource.metadata, buf, len, flags);
-        if (res != -LINUX_EAGAIN || (flags & KOPEN_NONBLOCK)) {
-            kernel_wq_remove(wq, &w);
-            break;
-        }
-        if (hooks && hooks->unlock_before_sleep) hooks->unlock_before_sleep(hooks->ctx);
-        int wait_rc = kernel_blocker_wait_interruptible(&blocker, -1);
-        if (hooks && hooks->lock_after_sleep) hooks->lock_after_sleep(hooks->ctx);
-        kernel_wq_remove(wq, &w);
-        if (wait_rc < 0) {
-            res = wait_rc;
-            break;
-        }
-    }
-    kernel_blocker_destroy(&blocker);
-    return res;
+    return blocking_transfer(resource, (void *)buf, len, 1, hooks);
 }

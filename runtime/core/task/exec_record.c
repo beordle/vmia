@@ -1,6 +1,7 @@
 #include "core/task/exec_record.h"
+#include "core/task/timer.h"
 #include "core/task/seccomp.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/event/epoll.h"
 #include "core/task/shared_file.h"
 #include "core/fs/tmpfs.h"
@@ -11,6 +12,7 @@
 #include "core/fd/sys_file.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
+#include "core/task/pidfd.h"
 #include "core/task/signalfd.h"
 #include "core/task/vfork.h"
 
@@ -43,6 +45,7 @@ enum {
     FILE_FIFO,        // a shared FIFO endpoint: u32 index, u32 generation
     FILE_SOCKET,      // a native socket: u32 packet index, then the guest socket state
     FILE_STATUS,      // a shared file (KernelFileOps.share): u32 maker, u32 mount, u32 index, u32 generation, u64 identity
+    FILE_PIDFD,       // a pidfd (core/task/pidfd.h): i32 pid, u64 identity, u32 flags
 };
 
 static int emit(void *context, const void *data, size_t size) {
@@ -151,6 +154,10 @@ static int put_file(KernelHandoff *handoff, const KernelFiles *files, const Gues
             snapshot_put_u32(out, id.generation);
             return result;
         }
+    }
+    if (kernel_pidfd_is_resource(resource)) {
+        snapshot_put_u32(out, FILE_PIDFD);
+        return kernel_pidfd_handoff_put(resource, out);
     }
     if (!kernel_tmpfs_file_identity(resource, mount, sizeof(mount), &ino, &offset, &open_flags)) {
         snapshot_put_u32(out, FILE_TMPFS);
@@ -282,6 +289,8 @@ static int get_file(SnapshotReader *in, KernelFiles *files, KernelProcess *proce
     }
     case FILE_SIGNALFD:
         return process ? kernel_signalfd_handoff_get(process, in, out) : -LINUX_EINVAL;
+    case FILE_PIDFD:
+        return kernel_pidfd_handoff_get(instance, in, out);
     case FILE_STATUS: {
         KernelSharedFile shared;
         shared.maker = snapshot_get_u32(in);
@@ -394,7 +403,97 @@ static void put_process(SnapshotWriter *out, const KernelTask *task, const Kerne
         snapshot_put_u64(out, action->restorer);
         snapshot_put_u64(out, action->mask);
     }
+    // ITIMER_REAL, which execve keeps (core/task/timer.h).
+    KernelItimerState real;
+    kernel_timers_export_real(task->process, &real);
+    snapshot_put_u64(out, (uint64_t)real.value);
+    snapshot_put_u64(out, (uint64_t)real.interval);
     snapshot_end(out);
+}
+
+// A start the host may go on with (HostProc.start_exec): the record it reads meanwhile, and its
+// answer. Held by the call, while the park keeps it (kernel_park_keep), and by the host from the
+// ask until kernel_exec_started: the last to let go frees it.
+struct KernelExecStart {
+    _Atomic uint32_t done;
+    int64_t result;
+    _Atomic uint32_t holders;
+    KernelProcess *process; // the call's, to wake; NULL once the call let go
+    KernelHandoff record;
+};
+
+static const char start_tag;
+
+static void start_put(KernelExecStart *start) {
+    if (atomic_fetch_sub_explicit(&start->holders, 1u, memory_order_acq_rel) != 1) return;
+    kernel_handoff_release(&start->record);
+    free(start);
+}
+
+// The park lets go of the call's hold: the thread ends with the start going on.
+static void start_let_go(void *object) {
+    KernelExecStart *start = object;
+    start->process = NULL;
+    start_put(start);
+}
+
+void kernel_exec_started(KernelExecStart *start, int64_t result) {
+    start->result = result;
+    atomic_store_explicit(&start->done, 1u, memory_order_release);
+    if (start->process) kernel_signal_events_changed(start->process);
+    start_put(start);
+}
+
+// The host has answered `started` (`asked`; otherwise `started` is why it was not asked): the
+// rest of kernel_exec_record_start, as it says. The record is let go of by the caller.
+static int64_t exec_started(KernelTask *task, int asked, int64_t started) {
+    KernelProcess *process = task->process;
+    KernelVforkChild *child = kernel_vfork_child(process);
+    int32_t pid = process->pid;
+    if (started > 0) {
+        kernel_files_after_fork(&child->kernel_files, 0);
+    } else if (asked) {
+        kernel_files_fork_prepare(&child->kernel_files, pid, 1);
+    }
+    if (started <= 0) {
+        kernel_vfork_exit(task, KERNEL_SIGSEGV);
+        return 0;
+    }
+    // What is pending for the child goes to the new worker, the pid's host now, as Linux keeps it
+    // across execve: the thread's for the thread, which is the process's first now, the process's
+    // for the process. The table holds them until the new worker takes them as it starts.
+    KernelProcessTable *table = kernel_process_table(process);
+    LinuxSignalfdSiginfo info;
+    while (kernel_signal_queue_take(&task->pending, ~UINT64_C(0), &info))
+        kernel_ptable_queue_signal(table, pid, pid, &info);
+    while (kernel_signal_queue_take(&process->shared_pending, ~UINT64_C(0), &info))
+        kernel_ptable_queue_signal(table, pid, 0, &info);
+    return started;
+}
+
+// The start the park keeps, which the host goes on with: KERNEL_PARK until it is over (the park
+// has it again then), or what the execve returns.
+static int64_t wait_started(KernelTask *task, KernelExecStart *start) {
+    KernelProcess *process = task->process;
+    uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
+    if (!atomic_load_explicit(&start->done, memory_order_acquire))
+        return kernel_park_hold_word_uninterruptible(task, kernel_signal_word_wait, process, &process->signal_events,
+                                                     seen, -1);
+    kernel_park_reclaim(task, &start_tag);
+    int64_t started = exec_started(task, 1, start->result);
+    start->process = NULL;
+    start_put(start);
+    return started;
+}
+
+int kernel_exec_record_pending(KernelTask *task, int64_t *started) {
+    KernelPark *park = &task->park;
+    for (size_t index = 0; index < park->kept_count; ++index) {
+        if (park->kept[index].tag != &start_tag) continue;
+        *started = wait_started(task, park->kept[index].object);
+        return 1;
+    }
+    return 0;
 }
 
 int64_t kernel_exec_record_start(KernelTask *task, const KernelProgram *program, const KernelHandoffFiles *host,
@@ -405,44 +504,55 @@ int64_t kernel_exec_record_start(KernelTask *task, const KernelProgram *program,
     if (!child || !proc || !proc->start_exec || kernel_seccomp_mode(task)) return -LINUX_ENOTSUP;
     const KernelFsContext *context = child->kernel_files.fs;
     if (context->refs > 1 || context->root.mount || context->root_unavailable) return -LINUX_ENOTSUP;
+    // Where the call may park, the record is a start's, which the park keeps from now on, so that
+    // the host may go on with it (struct KernelExecStart). Without memory the host answers at once.
+    KernelExecStart *start = kernel_park_may(task) ? calloc(1, sizeof(*start)) : NULL;
+    if (start) {
+        atomic_init(&start->holders, 1u);
+        start->process = process;
+        kernel_handoff_init(&start->record, host);
+        if (kernel_park_keep(task, start, start_let_go, &start_tag)) start = NULL; // freed
+    }
+    KernelHandoff local;
+    KernelHandoff *record = start ? &start->record : &local;
+    if (!start) kernel_handoff_init(record, host);
     GuestFdTable *shared = kernel_vfork_unshare_files(child);
-    KernelHandoff record;
-    kernel_handoff_init(&record, host);
     // What can fail without the host comes first: until the point of no return, the host may still
     // carry out the execve its own way.
-    int error = kernel_handoff_put_files(&record, &child->kernel_files, how | KERNEL_HANDOFF_EXEC);
-    if (!error) error = put_program(&record, &child->kernel_files, &program->exec);
+    int error = kernel_handoff_put_files(record, &child->kernel_files, how | KERNEL_HANDOFF_EXEC);
+    if (!error) error = put_program(record, &child->kernel_files, &program->exec);
     if (error) {
-        kernel_handoff_release(&record);
+        if (start) start = kernel_park_reclaim(task, &start_tag);
         kernel_vfork_rejoin_files(child, shared);
+        if (start) start_let_go(start);
+        else kernel_handoff_release(record);
         return error;
     }
     kernel_process_exec(task, &program->exec);
     // The descriptors the child does not keep go now, so that it holds only those it inherits
     // (kernel_files_fork_prepare).
     guest_fd_close_on_exec(&child->files);
-    put_process(&record.writer, task, &child->kernel_files);
+    put_process(&record->writer, task, &child->kernel_files);
     int32_t pid = process->pid;
-    error = kernel_handoff_finish(&record);
+    error = kernel_handoff_finish(record);
     if (!error) error = kernel_files_fork_prepare(&child->kernel_files, pid, 0);
-    int64_t started = error ? error : proc->start_exec(task, pid, &record);
-    if (started > 0) {
-        kernel_files_after_fork(&child->kernel_files, 0);
-    } else if (!error) {
-        kernel_files_fork_prepare(&child->kernel_files, pid, 1);
+    if (error) {
+        if (start) kernel_park_reclaim(task, &start_tag);
+        int64_t started = exec_started(task, 0, error);
+        if (start) start_let_go(start);
+        else kernel_handoff_release(record);
+        return started;
     }
-    kernel_handoff_release(&record);
-    if (started <= 0) {
-        kernel_vfork_exit(task, KERNEL_SIGSEGV);
-        return 0;
+    if (start) atomic_fetch_add_explicit(&start->holders, 1u, memory_order_relaxed); // the host's
+    int64_t started = proc->start_exec(task, pid, record, start);
+    if (start && started == -LINUX_EINPROGRESS) return wait_started(task, start);
+    if (start) {
+        kernel_park_reclaim(task, &start_tag);
+        start_put(start); // the host's: it answered
     }
-    // What is pending for the child, which the new worker, the pid's host now, gets as Linux keeps it
-    // across execve.
-    LinuxSignalfdSiginfo info;
-    while (kernel_signal_queue_take(&task->pending, ~UINT64_C(0), &info))
-        proc->send_signal(task, HOST_SIGNAL_PROCESS, (int32_t)started, 0, &info);
-    while (kernel_signal_queue_take(&process->shared_pending, ~UINT64_C(0), &info))
-        proc->send_signal(task, HOST_SIGNAL_PROCESS, (int32_t)started, 0, &info);
+    started = exec_started(task, 1, started);
+    if (start) start_let_go(start);
+    else kernel_handoff_release(record);
     return started;
 }
 
@@ -506,10 +616,14 @@ static int get_process(SnapshotReader *in, KernelTask *task, KernelFiles *files)
         action->restorer = snapshot_get_u64(in);
         action->mask = snapshot_get_u64(in);
     }
+    KernelItimerState real;
+    real.value = (int64_t)snapshot_get_u64(in);
+    real.interval = (int64_t)snapshot_get_u64(in);
     if (in->error) return in->error;
     // execve's own changes, and the host's dispositions after them.
     kernel_signal_on_exec(task);
     kernel_signal_route_all(process);
+    kernel_timers_import_real(process, &real);
     return kernel_files_chdir(files, cwd);
 }
 
@@ -527,7 +641,7 @@ int kernel_exec_record_adopt(const void *data, size_t size, KernelTask *task, Ke
             error = get_program(&section, files, task->process, host, handles, count, exec);
     }
     if (!error && more < 0) error = more;
-    if (!error && task->process->instance && task->process->instance->file_locks)
+    if (!error)
         files->table->posix_lock_pid = task->process->pid;
     if (!error && program) kernel_task_name_after(task, exec); // the program the record's execve ran
     return error ? error : process && program ? 0 : -LINUX_EINVAL;

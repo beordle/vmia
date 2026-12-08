@@ -7,9 +7,9 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 
-#include "core/errno_map.h"
+#include "darwin_file.h"
+#include "host/posix/errno_map.h"
 #include "core/task/task.h"
-#include "host/posix/host_file.h"
 
 static int protection(unsigned access) {
     return (access & GUEST_READ ? PROT_READ : 0) | (access & GUEST_WRITE ? PROT_WRITE : 0);
@@ -45,8 +45,6 @@ static pthread_mutex_t copy_lock = PTHREAD_MUTEX_INITIALIZER;
 
 DarwinPrivateFault darwin_x86_private_write_fault(KernelTask *task, uint64_t address) {
     if (!task || task->block_depth) return DARWIN_PRIVATE_UNHANDLED;
-    int acquire = !task->locks_held;
-    if (acquire) kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
     const GuestMemory *memory = task->process->memory;
     DarwinPrivateFault fault = DARWIN_PRIVATE_UNHANDLED;
     if (private_file(memory, address, GUEST_WRITE)) {
@@ -73,7 +71,6 @@ DarwinPrivateFault darwin_x86_private_write_fault(KernelTask *task, uint64_t add
         }
         pthread_mutex_unlock(&copy_lock);
     }
-    if (acquire) kernel_lock_release(task);
     return fault;
 }
 
@@ -323,7 +320,7 @@ static int64_t map_guest(const MmSpace *space, const GuestFdTable *files, const 
     if (args[3] & LINUX_MAP_ANONYMOUS) return mm_map(space, args, NULL);
     const GuestFdResource *resource = guest_fd_get(files, (int)(uint32_t)args[4]);
     if (!resource) return -LINUX_EBADF;
-    int fd = host_file_fd(guest_resource_host_file(resource));
+    int fd = darwin_file_mappable(resource);
     // A file whose bytes are a host memory object (a perf event's ring) maps the object.
     if (fd < 0 && resource->ops && resource->ops->memory_object) {
         int64_t handle;

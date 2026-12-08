@@ -1,6 +1,7 @@
 #include "core/task/seccomp.h"
+#include "core/task/observe.h"
 #include "abi/guest_abi.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
@@ -231,6 +232,7 @@ static void set_filter(KernelTask *task, KernelSeccompFilter *filter, int nnp) {
     if (nnp) atomic_store_explicit(&task->seccomp_sync_nnp, 1, memory_order_release);
     kernel_seccomp_retain(filter);
     kernel_seccomp_release(atomic_exchange_explicit(&task->seccomp, filter, memory_order_acq_rel));
+    kernel_observe_mark(task); // its calls go through the filter from the next one on
 }
 
 int64_t kernel_seccomp(KernelTask *task, uint32_t operation, uint32_t flags, uint64_t address) {
@@ -320,6 +322,7 @@ int kernel_seccomp_check(KernelTask *task, GuestMachine machine, const GuestSysc
             .ssi_signo = GUEST_SIGSYS, .ssi_code = SYS_SECCOMP, .ssi_errno = (int32_t)data,
             .ssi_syscall = input.nr, .ssi_arch = input.arch, .ssi_call_addr = input.ip,
         };
+        kernel_observe_exit(task, KERNEL_EXIT_STATE); // raised as the call returns (kernel_syscall_exit)
         // Linux rolls the result register back to its value at the syscall instruction.
         *result = (GuestSyscallResult){.value = machine == GUEST_AARCH64 ? (int64_t)input.args[0] : (int64_t)call->number};
         return 1;

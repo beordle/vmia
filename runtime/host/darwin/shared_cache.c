@@ -1,7 +1,7 @@
 #include "shared_cache.h"
 #include "abi/darwin/cache.h"
 #include "darwin_guest.h"
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 
 #include <dlfcn.h>
 #include <errno.h>

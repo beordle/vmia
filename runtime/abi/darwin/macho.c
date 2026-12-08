@@ -1,6 +1,6 @@
 #include "macho.h"
 #include "wire.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/util/sha256.h"
 
 #include <stdio.h>

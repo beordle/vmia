@@ -1,0 +1,175 @@
+#include "run_spec.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Makes room for one more item of `size` bytes in *items, which holds `count`. Capacities are the
+// powers of two, so the count alone says when to grow.
+static int grow(void **items, size_t count, size_t size) {
+    if (count && (count & (count - 1))) return 0;
+    size_t capacity = count ? count * 2 : 1;
+    void *grown = realloc(*items, capacity * size);
+    if (!grown) return -1;
+    *items = grown;
+    return 0;
+}
+
+int run_strings_add(RunStrings *strings, const char *item) {
+    void *items = strings->items;
+    if (grow(&items, strings->count, sizeof(*strings->items))) return -1;
+    strings->items = items;
+    strings->items[strings->count++] = item;
+    return 0;
+}
+
+int run_spec_add_mount(RunSpec *spec, const RunMount *mount) {
+    void *items = spec->mounts;
+    if (grow(&items, spec->mount_count, sizeof(*spec->mounts))) return -1;
+    spec->mounts = items;
+    spec->mounts[spec->mount_count++] = *mount;
+    return 0;
+}
+
+int run_spec_add_serial(RunSpec *spec, const RunSerial *serial) {
+    void *items = spec->serials;
+    if (grow(&items, spec->serial_count, sizeof(*spec->serials))) return -1;
+    spec->serials = items;
+    spec->serials[spec->serial_count++] = *serial;
+    return 0;
+}
+
+const char run_image_scratch[] = "scratch";
+
+bool run_spec_empty_root(const RunSpec *spec) {
+    return spec->root_kind == RUN_ROOT_UNNAMED ||
+           (spec->root_kind == RUN_ROOT_IMAGE && spec->image && !strcmp(spec->image, run_image_scratch));
+}
+
+static int refuse(char *message, size_t capacity, const char *setting, const char *why) {
+    snprintf(message, capacity, "%s%s%s", setting, *setting ? ": " : "", why);
+    return -1;
+}
+
+static int unavailable(char *message, size_t capacity, const char *setting) {
+    return refuse(message, capacity, setting, "is not available on this host yet");
+}
+
+int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size_t capacity) {
+    char text[160];
+    if (spec->platform && strcmp(spec->platform, host->platform)) {
+        snprintf(text, sizeof(text), "this vmia runs %s", host->platform);
+        return refuse(message, capacity, "--platform", text);
+    }
+    if (spec->sandbox) {
+        size_t used = 0;
+        const char *const *known = host->sandboxes;
+        for (; *known && strcmp(*known, spec->sandbox); ++known)
+            if (used < sizeof(text))
+                used += (size_t)snprintf(text + used, sizeof(text) - used, "%s%s", used ? ", " : "this host takes ", *known);
+        if (!*known) return refuse(message, capacity, "--sandbox", text);
+    }
+    if (spec->detach && !host->detach) return unavailable(message, capacity, "-d");
+    if (spec->publish.count && !host->publish) return unavailable(message, capacity, "-p");
+    if (spec->gui && !host->gui) return unavailable(message, capacity, "--gui");
+    if (spec->audio && !host->audio) return unavailable(message, capacity, "--audio");
+    if (spec->serial_count && !host->serial) return unavailable(message, capacity, "--serial");
+    if (!host->cache_policy) {
+        if (spec->root_kind == RUN_ROOT_DIRECTORY && spec->root.cache != RUN_CACHE_DEFAULT)
+            return unavailable(message, capacity, "--root with cache=");
+        for (size_t i = 0; i < spec->mount_count; ++i)
+            if (spec->mounts[i].cache != RUN_CACHE_DEFAULT) return unavailable(message, capacity, "-v with cache=");
+    }
+    // The root. No host carries an image yet but the empty one, where it has that, and the images
+    // by name of a host that has them.
+    if (spec->root_kind != RUN_ROOT_DIRECTORY && !(host->empty_root && run_spec_empty_root(spec)) &&
+        !(host->images && spec->image && !spec->restore)) {
+        if (spec->restore)
+            return refuse(message, capacity, "", "a restore needs the root the guest ran in: name it with --root");
+        if (!spec->image)
+            return refuse(message, capacity, "", "this vmia carries no default environment yet: name the guest's root with --root");
+        return refuse(message, capacity, spec->image, "this vmia carries no images yet: name the guest's root with --root");
+    }
+    // A snapshot has its program; nothing else that can be a root has a command of its own yet.
+    if (!spec->restore && !spec->argv.count) return refuse(message, capacity, "", "name the program to run in the root");
+    return 0;
+}
+
+const char *run_spec_trace(const RunSpec *spec) {
+    return !spec->trace ? NULL : *spec->trace ? spec->trace : "all";
+}
+
+const char *run_spec_sandbox(const RunSpec *spec, const RunHost *host) {
+    return spec->sandbox ? spec->sandbox : host->sandboxes[0];
+}
+
+int run_spec_remap(const RunSpec *spec, char **out) {
+    const RunStrings *remap = &spec->remap;
+    *out = NULL;
+    if (!remap->count) return 0;
+    size_t size = 1;
+    for (size_t i = 0; i < remap->count; ++i) size += strlen(remap->items[i]) + 1;
+    char *list = calloc(1, size);
+    if (!list) return -1;
+    for (size_t i = 0; i < remap->count; ++i) {
+        if (i) strcat(list, ",");
+        strcat(list, remap->items[i]);
+    }
+    *out = list;
+    return 0;
+}
+
+// The entry of `environment` that sets the name `setting` starts with (up to its "=" or its end).
+static const char *lookup(char *const *environment, const char *setting) {
+    size_t length = strcspn(setting, "=");
+    for (; environment && *environment; ++environment)
+        if (!strncmp(*environment, setting, length) && (*environment)[length] == '=') return *environment;
+    return NULL;
+}
+
+// Sets one variable in `out`, in place of an earlier setting of the same name.
+static int set(RunStrings *out, const char *setting) {
+    size_t length = strcspn(setting, "=");
+    for (size_t i = 0; i < out->count; ++i)
+        if (!strncmp(out->items[i], setting, length) && out->items[i][length] == '=') {
+            out->items[i] = setting;
+            return 0;
+        }
+    return run_strings_add(out, setting);
+}
+
+int run_spec_environment(const RunSpec *spec, char *const *caller, RunStrings *out) {
+    static const char *const own[] = {"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root",
+                                      "LANG=C.UTF-8"};
+    *out = (RunStrings){0};
+    int failed = 0;
+    if (spec->env_host) {
+        for (char *const *entry = caller; entry && *entry && !failed; ++entry) failed = set(out, *entry);
+    } else {
+        for (size_t i = 0; i < sizeof(own) / sizeof(*own) && !failed; ++i) failed = set(out, own[i]);
+        const char *term = lookup(caller, "TERM");
+        if (term && !failed) failed = set(out, term);
+    }
+    for (size_t i = 0; i < spec->env.count && !failed; ++i) {
+        const char *setting = spec->env.items[i];
+        // A bare name passes the caller's value on, and is nothing when the caller has none.
+        if (!strchr(setting, '=')) setting = lookup(caller, setting);
+        if (setting) failed = set(out, setting);
+    }
+    if (failed) {
+        free(out->items);
+        *out = (RunStrings){0};
+    }
+    return failed;
+}
+
+void run_spec_free(RunSpec *spec) {
+    free(spec->mounts);
+    free(spec->serials);
+    free(spec->argv.items);
+    free(spec->env.items);
+    free(spec->publish.items);
+    free(spec->debug.items);
+    free(spec->remap.items);
+    *spec = (RunSpec){0};
+}

@@ -1,0 +1,7 @@
+// The page's Worker (site.mjs). deploy.sh uploads the files into the bucket and names the domain.
+{
+  "name": "vmia-web",
+  "main": "site.mjs",
+  "compatibility_date": "2026-12-01",
+  "r2_buckets": [ { "binding": "SITE", "bucket_name": "vmia-web" } ]
+}

@@ -5,7 +5,7 @@
 
 #include "check.h"
 #include "core/instance/channel.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/instance/process_table.h"
 
 #include <linux/futex.h>

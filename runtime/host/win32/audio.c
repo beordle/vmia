@@ -1,7 +1,7 @@
 #include "audio.h"
 #include "audio_devices.h"
 
-#include "core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "core/event/shared_pipe.h"
 #include "core/fs/kernfs.h"
 #include "core/fs/tmpfs.h"
@@ -71,7 +71,7 @@ static void open_fifo(GuestFdResource *file, const char *name, unsigned directio
     if (file->ops) return;
     KernelOpened opened;
     if (kernel_tmpfs_ops.open(&audio.tmp, (KernelFsNode){0}, name, direction | KOPEN_NONBLOCK | KOPEN_NOFOLLOW,
-                              0, &opened)) return;
+                              0, NULL, &opened)) return;
     KernelObjectId id;
     if (kernel_shared_fifo_file_id(&opened.resource, &id)) *file = opened.resource;
     else kernel_opened_release(&opened);
@@ -129,7 +129,7 @@ static void report_open(bool input, const char *id, UINT index) {
     if (!audio.stats) return;
     char device[16] = "mapper";
     if (index != WAVE_MAPPER) snprintf(device, sizeof(device), "%u", index);
-    fprintf(stderr, "elfrun audio: opened direction=%s id=%s index=%s played_bytes=%llu captured_bytes=%llu\n",
+    fprintf(stderr, "vmia audio: opened direction=%s id=%s index=%s played_bytes=%llu captured_bytes=%llu\n",
             input ? "input" : "output", id, device,
             (unsigned long long)audio.played, (unsigned long long)audio.captured);
 }
@@ -321,7 +321,7 @@ static void apply_route(AudioRoute requested, ULONGLONG now) {
         audio.input_retry = audio.output_retry = 0;
     }
     if (audio.stats)
-        fprintf(stderr, "elfrun audio: route=%s played_bytes=%llu captured_bytes=%llu "
+        fprintf(stderr, "vmia audio: route=%s played_bytes=%llu captured_bytes=%llu "
                         "discarded_bytes=%llu silence_bytes=%llu\n",
                 requested == AUDIO_DETACHED ? "detached" : "attached",
                 (unsigned long long)audio.played, (unsigned long long)audio.captured,
@@ -439,7 +439,7 @@ void windows_audio_stop(void) {
     CloseHandle(audio.thread);
     CloseHandle(audio.stop);
     if (audio.stats)
-        fprintf(stderr, "elfrun audio: played_bytes=%llu captured_bytes=%llu\n",
+        fprintf(stderr, "vmia audio: played_bytes=%llu captured_bytes=%llu\n",
                 (unsigned long long)audio.played, (unsigned long long)audio.captured);
     kernel_tmpfs_process_exit(&audio.tmp);
     audio.thread = NULL;

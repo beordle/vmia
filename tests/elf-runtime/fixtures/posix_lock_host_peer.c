@@ -79,7 +79,7 @@ static int run_peer(const char *worker, const char *path, int fd) {
     if (child < 0) return 1;
     if (!child) {
         if (dup2(control[0], STDIN_FILENO) < 0 || dup2(ready[1], STDOUT_FILENO) < 0) _exit(2);
-        if (worker) execl(worker, worker, binary, "guest", path, (char *)NULL);
+        if (worker) execl(worker, worker, "run", "--root", "/", binary, "guest", path, (char *)NULL);
         else execl(binary, binary, "guest", path, (char *)NULL);
         perror("start POSIX lock peer");
         _exit(2);

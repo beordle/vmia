@@ -1,9 +1,9 @@
 #!/bin/sh
 # Builds a Windows worker: for x86_64 (the default) the x64 worker, which runs x86-64 Linux
-# programs with the shadow engine (engine/shadow/x86_64.h), as BUILD_DIR/elfrun.exe; with
+# programs with the shadow engine (engine/shadow/x86_64.h), as BUILD_DIR/vmia.exe; with
 # --engine-test also the build that runs without the AppContainer (Wine has none) and answers the
 # tests' test-only operation. For aarch64 the ARM64 worker, which runs AArch64 Linux programs with
-# the AArch64 shadow engine (engine/shadow/aarch64.h), as BUILD_DIR/elfrun-arm64.exe.
+# the AArch64 shadow engine (engine/shadow/aarch64.h), as BUILD_DIR/vmia-arm64.exe.
 #
 #   sh runtime/tools/build_windows.sh BUILD_DIR [--arch x86_64|aarch64] [--zig ZIG] [--engine-test]
 set -eu
@@ -29,8 +29,8 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 case $arch in
-    x86_64) target=win32-x86_64-worker exe=elfrun.exe ;;
-    aarch64) target=win32-aarch64-worker exe=elfrun-arm64.exe ;;
+    x86_64) target=win32-x86_64-worker exe=vmia.exe ;;
+    aarch64) target=win32-aarch64-worker exe=vmia-arm64.exe ;;
     *) printf '%s\n' "$usage" >&2; exit 2 ;;
 esac
 if [ "$engine_test" = 1 ] && [ "$arch" != x86_64 ]; then
@@ -51,12 +51,12 @@ set -- "$zig_bin" cc -target "$arch-windows-gnu" -municode \
     -std=c11 -O2 -Wall -Wextra -Werror -Wl,--stack,4194304 \
     -I "$runtime" $cflags \
     $sources \
-    -lbcrypt -luserenv -lole32 -ladvapi32 -lws2_32 -luser32 -lwinmm
+    -lbcrypt -luserenv -lole32 -ladvapi32 -lws2_32 -luser32 -lwinmm -lcrypt32 -lwinhttp
 
 "$@" -o "$build_dir/$exe"
 printf 'Built %s\n' "$build_dir/$exe"
 
 if [ "$engine_test" = 1 ]; then
-    "$@" -DELF_RUNTIME_ENGINE_TEST -o "$build_dir/elfrun-engine-test.exe"
-    printf 'Built %s\n' "$build_dir/elfrun-engine-test.exe"
+    "$@" -DELF_RUNTIME_ENGINE_TEST -o "$build_dir/vmia-engine-test.exe"
+    printf 'Built %s\n' "$build_dir/vmia-engine-test.exe"
 fi

@@ -1,7 +1,7 @@
 // A host directory's listing (listing.h).
 
 #include "listing.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +12,44 @@ static uint16_t record_length(const unsigned char *record) {
     uint16_t length;
     memcpy(&length, record + 16, sizeof(length));
     return length;
+}
+
+enum { DT_REG = 8, DT_LNK = 10, DT_SOCK = 12, DT_FIFO = 1 };
+
+// What a host directory's batch shows the guest (core/fs/hostfs.h), only in a directory whose block
+// says it may hold entries that are not literal (KERNEL_OWNER_DIR_NONLITERAL): a marker file's type
+// (DT_FIFO, DT_SOCK, DT_LNK) for the regular files there, and no staging names (".vu~", which
+// core/fs/namecodec.h keeps for the host's use). Elsewhere the batch stands as the host read it, and
+// no record is read.
+static int staging_name(const char *name) { return !strncmp(name, ".vu~", 4); }
+
+static void host_entries(KernelListing *listing, const KernelListingSource *source, void *object) {
+    size_t kept = 0;
+    for (size_t offset = 0; offset + RECORD_HEADER < listing->length;) {
+        unsigned char *record = listing->batch + offset;
+        uint16_t length = record_length(record);
+        if (length <= RECORD_HEADER || offset + length > listing->length) break;
+        offset += length;
+        const char *name = (const char *)record + RECORD_HEADER;
+        int staging = staging_name(name);
+        if (record[18] == DT_REG || staging) {
+            if (!listing->nonliteral) {
+                KernelOwner directory;
+                listing->nonliteral = source->record(object, "", &directory) > 0 &&
+                                              (directory.dir_flags & KERNEL_OWNER_DIR_NONLITERAL) ? 2 : 1;
+            }
+            if (listing->nonliteral == 2 && staging) continue;
+            KernelOwner entry;
+            if (listing->nonliteral == 2 && !staging && source->record(object, name, &entry) > 0) {
+                if (entry.type == KERNEL_S_IFIFO) record[18] = DT_FIFO;
+                else if (entry.type == KERNEL_S_IFSOCK) record[18] = DT_SOCK;
+                else if (entry.type == KERNEL_S_IFLNK) record[18] = DT_LNK;
+            }
+        }
+        if (kept != offset - length) memmove(listing->batch + kept, record, length);
+        kept += length;
+    }
+    listing->length = kept;
 }
 
 int64_t kernel_listing_read(KernelListing *listing, const KernelListingSource *source, void *object, void *buffer,
@@ -27,6 +65,8 @@ int64_t kernel_listing_read(KernelListing *listing, const KernelListingSource *s
             if (read <= 0) return read;
             listing->length = (size_t)read;
             listing->cursor = 0;
+            if (source->record) host_entries(listing, source, object);
+            if (!listing->length) continue; // all of it staging names: the next batch
         }
         const unsigned char *record = listing->batch + listing->cursor;
         size_t left = listing->length - listing->cursor;
@@ -98,7 +138,7 @@ int kernel_fs_list_open(const GuestFdResource *directory,
 int kernel_fs_list(const KernelFsOps *ops, void *fs, KernelFsNode dir,
                    int (*each)(void *context, const char *name, uint64_t ino, uint8_t type), void *context) {
     KernelOpened opened = {0};
-    int error = ops->open(fs, dir, "", KOPEN_RDONLY | KOPEN_DIRECTORY, 0, &opened);
+    int error = ops->open(fs, dir, "", KOPEN_RDONLY | KOPEN_DIRECTORY, 0, NULL, &opened);
     if (error) return error;
     error = kernel_fs_list_open(kernel_opened_resource(&opened), each, context);
     kernel_opened_release(&opened);

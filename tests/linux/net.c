@@ -6,6 +6,12 @@
 //   net tcp            blocking connect, an HTTP exchange, getpeername
 //   net tcp-fork       the child uses an established SOCKS connection after the parent closes it
 //   net udp-scm        a receiver takes over a UDP association and a queued synthetic DNS reply
+//   net many-epoll     twenty connections in progress at once in one epoll all become writable
+//   net tcp-scm ADDRESS PORT [RELEASE]
+//                      a TCP connection still in progress goes to another process (SCM_RIGHTS),
+//                      which sees it made and talks HTTP over it; with RELEASE, the server at
+//                      ADDRESS:PORT holds the connection back until a request for /release to
+//                      the gateway's port RELEASE (socks5_server.py, its slow listener)
 //   net tcp6           the same over IPv6
 //   net nonblock       nonblocking connect: EINPROGRESS, not writable while the server holds its
 //                      reply back, then writable with SO_ERROR 0; select sees the same
@@ -16,7 +22,7 @@
 //   net loopback PORT  the guest's loopback is the instance's own: 127.0.0.1:PORT, where a host
 //                      server listens, is refused; the gateway 10.0.2.2:PORT reaches it, directly,
 //                      never through the handler
-//   net denied         every destination refused: ENETUNREACH (ELFRUN_EGRESS=deny)
+//   net denied         every destination refused: ENETUNREACH (--egress deny)
 //   net auth-denied    the server refuses the credentials: EACCES
 //   net environment    the egress setting is not in the guest's environment
 //   net fake-ip        DNS rules "blocked.test nxdomain; .test fake-ip": getaddrinfo gives a name
@@ -154,8 +160,7 @@ static void nonblock(void) {
     char byte;
     errno = 0;
     check(read(fd, &byte, 1) == -1 && errno == EAGAIN, "nonblock-read-eagain");
-    check(epoll_wait(queue, &ready, 1, 5000) == 1 && (ready.events & EPOLLOUT) && !(ready.events & EPOLLERR),
-          "nonblock-writable");
+    check(epoll_wait(queue, &ready, 1, 5000) == 1 && ready.events == EPOLLOUT, "nonblock-writable");
     check(socket_error(fd) == 0, "nonblock-so-error");
     check(connect(fd, (struct sockaddr *)&to, sizeof(to)) == 0, "nonblock-connect-completed");
     check(connect(fd, (struct sockaddr *)&to, sizeof(to)) == -1 && errno == EISCONN, "nonblock-connected");
@@ -341,8 +346,8 @@ static void dns_fork(void) {
     close(fd);
 }
 
-// An association and a synthetic DNS reply are already live when the descriptor is sent.
-static int pass_udp_right(int channel, int fd, int send_right) {
+// Sends `fd` on `channel` (send_right), or receives one there and returns it (-1: none).
+static int pass_right(int channel, int fd, int send_right) {
     char byte = 'u';
     struct iovec data = {&byte, 1};
     union {
@@ -379,7 +384,7 @@ static void udp_scm(void) {
         struct pollfd ready = {gate[0], POLLIN, 0};
         char go;
         int fd = poll(&ready, 1, 4000) == 1 && read(gate[0], &go, 1) == 1
-                     ? pass_udp_right(channel[1], -1, 0) : -1;
+                     ? pass_right(channel[1], -1, 0) : -1;
         _exit(!(fd >= 0 && read_blocked_dns(fd, 9, 1) && read_blocked_dns(fd, 9, 0) &&
                 udp_echo_read(fd, "echo:queued") && udp_echo_write(fd, "receiver") &&
                 udp_echo_read(fd, "echo:receiver")));
@@ -388,12 +393,77 @@ static void udp_scm(void) {
     close(gate[0]);
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     check(child > 0 && fd >= 0 && udp_echo_write(fd, "queued") && send_blocked_dns(fd, 9) &&
-          pass_udp_right(channel[0], fd, 1), "udp-scm-send");
+          pass_right(channel[0], fd, 1), "udp-scm-send");
     close(fd);
     check(write(gate[1], "g", 1) == 1, "udp-scm-release");
     close(gate[1]);
     close(channel[0]);
     child_exited(child, "udp-scm-queues-and-association");
+}
+
+static void tcp_scm(const char *address, int port, int release) {
+    int channel[2];
+    check(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, channel) == 0, "tcp-scm-channel");
+    pid_t child = fork();
+    if (child == 0) {
+        close(channel[0]);
+        int fd = pass_right(channel[1], -1, 0);
+        struct pollfd ready = {fd, POLLOUT, 0};
+        _exit(!(fd >= 0 && poll(&ready, 1, 10000) == 1 && (ready.revents & POLLOUT) && socket_error(fd) == 0 &&
+                http_exchange(fd)));
+    }
+    close(channel[1]);
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    struct sockaddr_in to = inet(address, port), peer;
+    socklen_t size = sizeof(peer);
+    errno = 0;
+    check(connect(fd, (struct sockaddr *)&to, sizeof(to)) == -1 && errno == EINPROGRESS, "tcp-scm-einprogress");
+    errno = 0;
+    check(getpeername(fd, (struct sockaddr *)&peer, &size) == -1 && errno == ENOTCONN, "tcp-scm-in-progress");
+    check(pass_right(channel[0], fd, 1), "tcp-scm-send");
+    close(fd);
+    close(channel[0]);
+    if (release) {
+        int gateway = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in server = inet("10.0.2.2", release);
+        static const char request[] = "GET /release HTTP/1.0\r\n\r\n";
+        char answer[64];
+        check(connect(gateway, (struct sockaddr *)&server, sizeof(server)) == 0 &&
+                  write(gateway, request, sizeof(request) - 1) == (ssize_t)sizeof(request) - 1 &&
+                  read(gateway, answer, sizeof(answer)) > 0, "tcp-scm-release");
+        close(gateway);
+    }
+    child_exited(child, "tcp-scm-child-connected");
+}
+
+static long long now_ms(void);
+
+// Many connections in progress at once in one epoll, as a server's event loop has them (Wine's
+// wineserver makes its clients' connections so): each becomes writable when it is made, whichever
+// order they are made in.
+static void many_epoll(void) {
+    enum { COUNT = 20 };
+    int queue = epoll_create1(EPOLL_CLOEXEC), fds[COUNT], made = 0;
+    for (int i = 0; i < COUNT; ++i) {
+        fds[i] = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        struct sockaddr_in to = inet(i % 2 ? "192.0.2.11" : "192.0.2.10", 80); // half of them held back 300 ms
+        connect(fds[i], (struct sockaddr *)&to, sizeof(to));
+        struct epoll_event event = {.events = EPOLLOUT, .data.u32 = (uint32_t)i};
+        epoll_ctl(queue, EPOLL_CTL_ADD, fds[i], &event);
+    }
+    long long deadline = now_ms() + 5000;
+    while (made < COUNT && now_ms() < deadline) {
+        struct epoll_event ready[COUNT];
+        int n = epoll_wait(queue, ready, COUNT, 100);
+        for (int i = 0; i < n; ++i) {
+            if (!(ready[i].events & EPOLLOUT) || socket_error(fds[ready[i].data.u32])) continue;
+            epoll_ctl(queue, EPOLL_CTL_DEL, fds[ready[i].data.u32], NULL);
+            ++made;
+        }
+    }
+    check(made == COUNT, "many-epoll-all-made");
+    for (int i = 0; i < COUNT; ++i) close(fds[i]);
+    close(queue);
 }
 
 static void udp_exec_receiver(int fd, int gate) {
@@ -652,6 +722,16 @@ static void options(void) {
     check(set_int(fd, SOL_IP, IP_MULTICAST_TTL, 3) == -EINVAL && int_option(udp, SOL_IP, IP_MULTICAST_TTL) == 1 &&
               !set_int(udp, SOL_IP, IP_MULTICAST_TTL, 3) && int_option(udp, SOL_IP, IP_MULTICAST_TTL) == 3,
           "options-multicast-ttl");
+    // IP_RECVERR, which glibc's resolver sets on its name server sockets: read back, and an empty
+    // error queue.
+    char none;
+    check(int_option(udp, SOL_IP, IP_RECVERR) == 0 && !set_int(udp, SOL_IP, IP_RECVERR, 1) &&
+              int_option(udp, SOL_IP, IP_RECVERR) == 1 && recv(udp, &none, 1, MSG_ERRQUEUE | MSG_DONTWAIT) == -1 &&
+              errno == EAGAIN, "options-recverr");
+    int udp6 = socket(AF_INET6, SOCK_DGRAM, 0);
+    check(udp6 < 0 || (!set_int(udp6, SOL_IPV6, IPV6_RECVERR, 1) && int_option(udp6, SOL_IPV6, IPV6_RECVERR) == 1),
+          "options-recverr6");
+    if (udp6 >= 0) close(udp6);
     struct in_addr interface = {0};
     size = sizeof(interface);
     check(!getsockopt(udp, SOL_IP, IP_MULTICAST_IF, &interface, &size) && size == sizeof(interface) &&
@@ -767,6 +847,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(test, "udp-fork-late")) udp_fork(1);
     else if (!strcmp(test, "udp-exec")) udp_exec();
     else if (!strcmp(test, "udp-scm")) udp_scm();
+    else if (!strcmp(test, "many-epoll")) many_epoll();
+    else if (!strcmp(test, "tcp-scm") && argc >= 4) tcp_scm(argv[2], atoi(argv[3]), argc > 4 ? atoi(argv[4]) : 0);
     else if (!strcmp(test, "udp-exec-receiver") && argc == 4) udp_exec_receiver(atoi(argv[2]), atoi(argv[3]));
     else if (!strcmp(test, "dns-fork")) dns_fork();
     else if (!strcmp(test, "loopback") && argc > 2) loopback(atoi(argv[2]));
@@ -779,7 +861,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(test, "udp-unreachable")) udp_unreachable();
     else if (!strcmp(test, "options")) options();
     else {
-        fprintf(stderr, "usage: net tcp|tcp-fork|tcp6|nonblock|refused|udp|udp-fork|udp-fork-late|udp-exec|udp-scm|dns-fork|"
+        fprintf(stderr, "usage: net tcp|tcp-fork|tcp6|nonblock|refused|udp|udp-fork|udp-fork-late|udp-exec|udp-scm|"
+                        "tcp-scm ADDRESS PORT [RELEASE]|dns-fork|"
                         "loopback PORT|denied|auth-denied|environment|fake-ip|resolved|default-names|udp-unreachable|options\n");
         return 2;
     }

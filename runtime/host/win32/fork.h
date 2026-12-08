@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_WINDOWS_FORK_H
 
 // fork on Windows, which cannot copy a process: the parent writes a snapshot of itself into an
-// unnamed section, and starts a new worker process (`elfrun --fork SECTION`) that inherits the
+// unnamed section, and starts a new worker process (`vmia.exe --fork SECTION`) that inherits the
 // section and the handles the snapshot names, and rebuilds the parent at the same addresses.
 //
 // A snapshot is a list of tagged parts. The worker chooses what goes in it (its registers, file
@@ -41,6 +41,12 @@ int windows_snapshot_add_memory(WindowsSnapshot *snapshot, const GuestMemory *me
 
 // A handle the child inherits, at the same value: it must be inheritable. The caller keeps it.
 int windows_snapshot_inherit(WindowsSnapshot *snapshot, void *handle);
+
+// The child's standard input, output and error (vmia exec's, which are its client's): handles it
+// inherits, as windows_snapshot_inherit's, and has as its own standard handles, which its guest's
+// descriptors 0, 1 and 2 are then made of. A NULL one it has none of. Without this, the child has
+// the parent's. 0, or a negative Linux errno.
+int windows_snapshot_streams(WindowsSnapshot *snapshot, void *const streams[3]);
 
 // Starts the child, suspended: its process handle (SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
 // and more), the handle of its thread, which the caller resumes and closes, and its pid. 0, or a

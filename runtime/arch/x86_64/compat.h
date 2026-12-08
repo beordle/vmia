@@ -23,10 +23,10 @@
 
 typedef enum {
     X86_COMPAT_PLAIN,       // x86_compat_lower gives its 64-bit form
-    X86_COMPAT_PUSH_REG,    // 50+r
+    X86_COMPAT_PUSH_REG,    // 50+r, FF /6 with a register operand
     X86_COMPAT_PUSH_IMM,    // 68 id, 6A ib
     X86_COMPAT_PUSH_MEM,    // FF /6 with a memory operand
-    X86_COMPAT_POP_REG,     // 58+r
+    X86_COMPAT_POP_REG,     // 58+r, 8F /0 with a register operand
     X86_COMPAT_POP_MEM,     // 8F /0 with a memory operand
     X86_COMPAT_PUSHA,       // 60
     X86_COMPAT_POPA,        // 61

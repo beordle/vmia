@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "core/instance/instance.h"
 #include "core/task/exec_hooks.h"
 #include "core/task/sys_process.h"
 #include "core/task/task.h"
@@ -53,7 +54,7 @@ static unsigned lowest_rank(unsigned locks) {
 }
 
 static _Noreturn void lock_bug(const char *what, unsigned held, unsigned wanted) {
-    fprintf(stderr, "elfrun: kernel lock bug: %s (held %#x, wanted %#x)\n", what, held, wanted);
+    fprintf(stderr, "vmia: kernel lock bug: %s (held %#x, wanted %#x)\n", what, held, wanted);
     abort();
 }
 
@@ -104,6 +105,26 @@ void kernel_lock_acquire(KernelTask *task, KernelLockClass cls) {
     task->locks_held = held | missing;
 }
 
+unsigned kernel_lock_widen(KernelTask *task, KernelLockClass cls) {
+    KernelLocks *locks = locks_of(task);
+    unsigned held = task->locks_held;
+    if (task->block_depth) lock_bug("widen while blocked", held, cls);
+    if (!(class_locks(locks->mode, cls) & ~held)) return held;
+    task->locks_held = 0;
+    drop(locks, held);
+    kernel_lock_acquire(task, cls);
+    return held;
+}
+
+void kernel_lock_narrow(KernelTask *task, unsigned held) {
+    KernelLocks *locks = locks_of(task);
+    if (task->block_depth) lock_bug("narrow while blocked", task->locks_held, held);
+    if (task->locks_held == held) return;
+    drop(locks, task->locks_held);
+    take(locks, held);
+    task->locks_held = held;
+}
+
 int kernel_lock_files_shared(const KernelTask *task) {
     return task && (task->locks_held & KERNEL_HELD_FILES_READ) && !(task->locks_held & KERNEL_HELD_FILES);
 }
@@ -124,10 +145,18 @@ void kernel_locks_after_fork(KernelTask *task) {
 }
 
 void kernel_lock_release(KernelTask *task) {
+    kernel_lock_drop(kernel_lock_take_off(task));
+}
+
+KernelLockHold kernel_lock_take_off(KernelTask *task) {
     if (task->block_depth) lock_bug("release while blocked", task->locks_held, 0);
-    unsigned held = task->locks_held;
+    KernelLockHold hold = {locks_of(task), task->locks_held};
     task->locks_held = 0;
-    drop(locks_of(task), held);
+    return hold;
+}
+
+void kernel_lock_drop(KernelLockHold hold) {
+    drop(hold.locks, hold.held);
 }
 
 // The engine hears of the sleep while the task still holds its locks (ExecHooks.host_block), and
@@ -135,11 +164,12 @@ void kernel_lock_release(KernelTask *task) {
 void kernel_block_begin(KernelTask *task) {
     if (!task || task->block_depth++) return;
     kernel_task_sleeping(task, 1);
-    kernel_perf_block(task); // a context switch, for perf's software counters (core/perf/perf.h)
+    // A context switch, for perf's software counters (core/perf/perf.h).
+    kernel_perf_block(kernel_process_perf(task->process), task);
     unsigned held = task->locks_held;
     task->locks_slept = held;
     if (!held) return;
-    exec_host_block();
+    exec_host_block(task->process->memory);
     task->locks_held = 0;
     drop(locks_of(task), held);
 }
@@ -152,7 +182,28 @@ void kernel_block_end(KernelTask *task) {
     if (!slept) return;
     take(locks_of(task), slept);
     task->locks_held = slept;
-    exec_host_unblock();
+    exec_host_unblock(task->process->memory);
+}
+
+int kernel_block_call_begin(KernelTask *task) {
+    kernel_block_begin(task);
+    if (!task || task->block_depth != 1) return 0;
+    KernelLocks *locks = locks_of(task);
+    if (locks->mode != KERNEL_LOCKS_HOST || !locks->host || !locks->host->unlock_before_sleep ||
+        (task->locks_slept & KERNEL_HELD_HOST))
+        return 0;
+    exec_host_block(task->process->memory);
+    locks->host->unlock_before_sleep(locks->host->ctx);
+    return 1;
+}
+
+void kernel_block_call_end(KernelTask *task, int host_released) {
+    if (host_released) {
+        KernelLocks *locks = locks_of(task);
+        if (locks->host->lock_after_sleep) locks->host->lock_after_sleep(locks->host->ctx);
+        exec_host_unblock(task->process->memory);
+    }
+    kernel_block_end(task);
 }
 
 void kernel_block_begin_current(void) { kernel_block_begin(kernel_current); }

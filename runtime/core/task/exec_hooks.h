@@ -1,50 +1,60 @@
 #ifndef ELF_RUNTIME_CORE_EXEC_HOOKS_H
 #define ELF_RUNTIME_CORE_EXEC_HOOKS_H
 
-// Callbacks that the active execution backend (the code that runs guest instructions) exposes to
-// the kernel layer. The kernel calls them; it never names a backend.
+// Callbacks that the execution backend running guest code from a guest memory (the code that runs
+// guest instructions) exposes to the kernel layer. The kernel calls them; it never names a backend.
 //
-// A backend registers its hooks when it starts running guest code. Until it does, every hook is a
-// no-op.
+// A backend's hooks belong to the memory it runs code from (GuestMemory.exec): every address space
+// has its own backend, with its own state (exec_backend, the first argument of each hook), so that
+// one host process can hold several. Until a backend is set, every hook is a no-op.
 //
 // Every backend runs guest code only from its translations: guest executable memory is data to it,
 // mapped readable on the host and never host-executable (core/mm/mm.c).
 //
-// Registration is not synchronized: it must happen while the process has a single guest thread
+// Setting the hooks is not synchronized: it must happen while the memory has a single guest thread
 // (process start, or execve, which requires that).
-//
-// This is the precursor of the Engine interface (refactor/ARCHITECTURE.md); stage 2.6 moves it
-// from a global into the process and adds task arguments.
 
 #include "core/guest.h"
-
 #include <stddef.h>
 #include <stdint.h>
 
 typedef struct ExecHooks {
     // The contents or permissions of guest memory in [start, start + size) changed. The backend
     // drops whatever it derived from that range (translations, patched sites, write watches).
-    void (*invalidate)(uint64_t start, size_t size);
+    void (*invalidate)(void *backend, uint64_t start, size_t size);
     // The current thread is about to block in the host, and has stopped blocking. Called with the
     // process lock held. Between the two the backend must not rely on host scopes that the
     // blocked thread would otherwise keep open (for example writable code pages).
-    void (*host_block)(void);
-    void (*host_unblock)(void);
+    void (*host_block)(void *backend);
+    void (*host_unblock)(void *backend);
     // Write a validated, writable guest range while holding its process lock. The backend may
     // need to revoke executable translations and temporarily release write watches. Returns the
     // number of bytes copied. A backend without a hook uses an ordinary copy.
-    size_t (*copy_out)(const GuestMemory *memory, const GuestRegion *region, GuestAddress dst,
+    size_t (*copy_out)(void *backend, const GuestMemory *memory, const GuestRegion *region, GuestAddress dst,
                        const void *src, size_t size);
 } ExecHooks;
 
-// hooks must stay valid for the life of the process. NULL restores the no-op hooks.
-void exec_hooks_set(const ExecHooks *hooks);
-const ExecHooks *exec_hooks(void);
+// `hooks` (which must stay valid while they are set), with `backend` as their first argument, run
+// guest code from `memory` from now on. NULL: none does.
+void exec_hooks_set(GuestMemory *memory, const ExecHooks *hooks, void *backend);
 size_t exec_copy_out(const GuestMemory *memory, const GuestRegion *region, GuestAddress dst,
                      const void *src, size_t size);
 
-static inline void exec_invalidate(uint64_t start, size_t size) { exec_hooks()->invalidate(start, size); }
-static inline void exec_host_block(void) { exec_hooks()->host_block(); }
-static inline void exec_host_unblock(void) { exec_hooks()->host_unblock(); }
+// Whether the host may store into writable guest memory as it is, without copy_out: the backend
+// of `memory` has no copy_out hook, and sees the stores it must see (to pages it translated) by
+// faulting on them. A host system call that stores there fails with EFAULT instead of faulting:
+// whoever makes one stores through exec_copy_out after it (core/fd/file_io.c).
+static inline int exec_plain_stores(const GuestMemory *memory) {
+    return !memory || !memory->exec || !memory->exec->copy_out;
+}
+static inline void exec_invalidate(const GuestMemory *memory, uint64_t start, size_t size) {
+    if (memory->exec) memory->exec->invalidate(memory->exec_backend, start, size);
+}
+static inline void exec_host_block(const GuestMemory *memory) {
+    if (memory && memory->exec) memory->exec->host_block(memory->exec_backend);
+}
+static inline void exec_host_unblock(const GuestMemory *memory) {
+    if (memory && memory->exec) memory->exec->host_unblock(memory->exec_backend);
+}
 
 #endif

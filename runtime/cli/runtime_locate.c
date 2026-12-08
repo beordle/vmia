@@ -205,7 +205,7 @@ void ensure_macos_rosetta(char out[PATH_MAX]) {
     snprintf(build, sizeof(build), "%s/runtime/build_rosetta_macos.sh", g_repo_root);
     int stale = access(out, X_OK) != 0;
 #ifndef VMIA_EMBED_RUNTIME
-    static const char *const targets[] = {"darwin-x86_64-worker", "darwin-rosetta-launcher"};
+    static const char *const targets[] = {"darwin-x86_64-worker", "darwin-launcher"};
     stale = stale || file_newer_than(build, out) ||
             targets_newer_than(targets, sizeof(targets) / sizeof(targets[0]), out);
 #endif

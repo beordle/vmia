@@ -5,7 +5,7 @@
 #include "../posix/ipc.h"
 #include "instance_jobs.h"
 #include "local_namespace.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -27,6 +27,8 @@ typedef struct {
     uint64_t flags;
     uint32_t mode, uid, gid;
     KernelTimespec times[2];
+    KernelOwner owner;
+    int32_t stage;
 } RootfsPacket;
 
 typedef struct {
@@ -109,6 +111,7 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
         .lengths = {(uint32_t)first_length, (uint32_t)next_length},
         .flags = request->flags, .mode = request->mode, .uid = request->uid, .gid = request->gid,
         .times = {request->times[0], request->times[1]},
+        .owner = request->owner, .stage = request->stage,
     }};
     int fds[4];
     size_t count = 0;
@@ -167,7 +170,8 @@ static int unpack(const Rootfs *fs, const RootfsMessage *message, size_t bytes, 
         return EINVAL;
     *request = (RootfsRequest){.query = query, .paths = {payload, payload + first}, .flags = packet->flags,
                                .mode = packet->mode, .uid = packet->uid, .gid = packet->gid,
-                               .times = {packet->times[0], packet->times[1]}, .socket = -1};
+                               .times = {packet->times[0], packet->times[1]},
+                               .owner = packet->owner, .stage = packet->stage, .socket = -1};
     size_t used = 1;
     // Only the queries of two paths take a second node.
     int by_inode = query == ROOTFS_SOCKET_BIND_INODE || query == ROOTFS_SOCKET_CONNECT_INODE;
@@ -200,6 +204,7 @@ static int socket_fallback(const Rootfs *fs, LocalNamespace *local, const Rootfs
     int host;
     switch (request->query) {
     case ROOTFS_STAT:
+    case ROOTFS_STAT_WHOLE:
         if (error != LINUX_ENOENT) return error;
         host = local_namespace_stat(local, fs, node, path, &reply->stat);
         break;
@@ -231,6 +236,7 @@ static int received(const Rootfs *fs, const RootfsMessage *message, size_t bytes
             reply->mounts.immutable |= (unsigned)(fs->mounts[mount].present && fs->mounts[mount].immutable) << mount;
         }
         reply->mounts.boot_code = fs->boot_code;
+        if (fs->mounts[VOLUME_MOUNT].present) strcpy(reply->mounts.volume, fs->volume);
         return 0;
     }
     if (socket_query(request.query)) {
@@ -245,7 +251,13 @@ static int received(const Rootfs *fs, const RootfsMessage *message, size_t bytes
 }
 
 void rootfs_serve(const Rootfs *fs, int channel, LocalNamespace *local, InstanceJobs *jobs) {
-    union { RootfsMessage fs; JobRequest job; KernelBrokerRequest broker; uint32_t magic; } packet;
+    union {
+        RootfsMessage fs;
+        JobRequest job;
+        KernelBrokerRequest broker;
+        unsigned char dial[sizeof(KernelBrokerRequest) + sizeof(KernelDialRequest)];
+        uint32_t magic;
+    } packet;
     int fds[5];
     size_t count;
     ssize_t size = ipc_receive(channel, &packet, sizeof(packet), fds, 5, &count, MSG_DONTWAIT);
@@ -253,6 +265,8 @@ void rootfs_serve(const Rootfs *fs, int channel, LocalNamespace *local, Instance
     if (size == sizeof(JobRequest) && packet.magic == INSTANCE_JOB_MAGIC && count <= 2 &&
         (jobs || packet.job.operation == JOB_TTY_SET_STREAM_MODE)) {
         instance_jobs_serve(jobs, &packet.job, fds[0], count == 2 ? fds[1] : -1);
+    } else if (jobs && size == sizeof(packet.dial) && packet.magic == KERNEL_BROKER_MAGIC && count == 1) {
+        instance_jobs_dial(jobs, packet.dial, (size_t)size, fds[0]);
     } else if (jobs && size == sizeof(KernelBrokerRequest) && packet.magic == KERNEL_BROKER_MAGIC && count <= 2) {
         instance_jobs_broker(jobs, &packet.broker, fds[0], count == 2 ? fds[1] : -1);
     } else {

@@ -6,8 +6,9 @@
 #include "process.h"
 #include "proxy_fs.h"
 #include "tty_mode.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/fd/files.h"
+#include "core/task/sys_process.h"
 #include "../posix/host_file.h"
 
 #include <errno.h>
@@ -165,8 +166,7 @@ static int terminal_flags(int fd, uint64_t kflags) {
 static const uint64_t TERMINAL_FLAGS =
     KOPEN_ACCMODE | KOPEN_NOCTTY | KOPEN_NONBLOCK | KOPEN_NOFOLLOW | KOPEN_LARGEFILE | KOPEN_CLOEXEC;
 
-// A new open file of terminal `number`'s slave side, which becomes the caller's controlling
-// terminal unless it is write-only or KOPEN_NOCTTY says otherwise.
+// A new open file of terminal `number`'s slave side.
 static int open_peer(uint32_t number, uint64_t kflags, GuestFdResource *out) {
     unsigned access = (unsigned)(kflags & KOPEN_ACCMODE);
     if (access > 2 || (kflags & ~TERMINAL_FLAGS)) return -LINUX_EINVAL;
@@ -180,10 +180,8 @@ static int open_peer(uint32_t number, uint64_t kflags, GuestFdResource *out) {
         close(fd);
         return error;
     }
-    if ((error = terminal_file(fd, number, -1, out))) return error;
-    if (access != 1 && !(kflags & KOPEN_NOCTTY))
-        job_call((JobRequest){.operation = JOB_TTY_ATTACH, .terminal = number}, -1, NULL, NULL);
-    return 0;
+    // Whether the caller takes it as its controlling terminal is the kernel's (kernel_terminal_opened).
+    return terminal_file(fd, number, -1, out);
 }
 
 // A new terminal, of which the caller gets the master side.
@@ -201,6 +199,23 @@ static int open_master(uint64_t kflags, GuestFdResource *out) {
         return error;
     }
     return terminal_file(fd, (uint32_t)number, lifetime[1], out);
+}
+
+// The instance's terminals keep their job control in the process table, by the guest's groups and
+// sessions (core/task/sys_process.h, "Terminals"), as a Linux host's do. A terminal's id there is
+// the device number Linux gives /dev/pts/N (new_encode_dev), N the instance's number of it.
+enum { PTS_MAJOR = 136 };
+
+static uint32_t terminal_id(uint32_t number) {
+    return (number & 0xff) | ((uint32_t)PTS_MAJOR << 8) | ((number & ~0xffu) << 12);
+}
+
+static uint32_t terminal_number(uint32_t id) { return (id & 0xff) | ((id >> 12) & ~0xffu); }
+
+static uint32_t file_terminal(void *object, int *master) {
+    const DarwinFile *file = object;
+    *master = file->kind == GUEST_FILE_PTY_MASTER;
+    return file->terminal ? terminal_id(file->terminal) : 0;
 }
 
 static int64_t terminal_ioctl(DarwinFile *file, uint32_t request, void *argument) {
@@ -224,31 +239,16 @@ static int64_t terminal_ioctl(DarwinFile *file, uint32_t request, void *argument
         memcpy(&kflags, argument, sizeof(kflags));
         GuestFdResource peer;
         int error = open_peer(file->terminal, kflags, &peer);
-        return error ? error : guest_fd_add(host.table, peer, kflags & KOPEN_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
+        if (error) return error;
+        if ((kflags & KOPEN_ACCMODE) != KOPEN_WRONLY && !(kflags & KOPEN_NOCTTY))
+            kernel_terminal_opened(kernel_current, &peer);
+        // The calling process's table (several guest processes may run in this host process).
+        GuestFdTable *table =
+            kernel_current && kernel_current->syscall_host ? kernel_current->syscall_host->files : host.table;
+        return guest_fd_add(table, peer, kflags & KOPEN_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
     }
-    case KERNEL_TIOCSCTTY:
-        if (master) return -LINUX_ENOTTY;
-        if ((fcntl(fd, F_GETFL) & O_ACCMODE) == O_WRONLY) return -LINUX_EPERM;
-        job.operation = JOB_TTY_ATTACH;
-        return job_call(job, -1, NULL, NULL);
-    case KERNEL_TIOCNOTTY:
-        if (master) return -LINUX_ENOTTY;
-        job.operation = JOB_TTY_DETACH;
-        return job_call(job, -1, NULL, NULL);
-    case KERNEL_TIOCGPGRP:
-    case KERNEL_TIOCGSID: {
-        job.operation = request == KERNEL_TIOCGPGRP ? JOB_TTY_GET_GROUP : JOB_TTY_GET_SESSION;
-        int64_t result = job_call(job, -1, NULL, NULL);
-        if (result < 0) return result;
-        value = (int32_t)result;
-        memcpy(argument, &value, sizeof(value));
-        return 0;
-    }
-    case KERNEL_TIOCSPGRP:
-        if (master) return -LINUX_ENOTTY;
-        job.operation = JOB_TTY_SET_GROUP;
-        memcpy(&job.argument, argument, sizeof(job.argument));
-        return job_call(job, -1, NULL, NULL);
+    // TIOCSCTTY, TIOCNOTTY, TIOCGPGRP, TIOCSPGRP and TIOCGSID are the process table's
+    // (file_terminal).
     case KERNEL_TIOCSWINSZ:
         job.operation = JOB_TTY_SET_SIZE;
         memcpy(job.window, argument, sizeof(job.window));
@@ -344,7 +344,7 @@ static int64_t stream_ioctl(DarwinFile *file, uint32_t request, void *argument) 
         static const int actions[] = {TCSANOW, TCSADRAIN, TCSAFLUSH};
         int action = (int)(request - KERNEL_TCSETS);
         int error = darwin_tty_set_mode(fd, &mode, actions[action]);
-        if ((error == EPERM || error == EACCES) && host.broker >= 0) {
+        if (error == EPERM || error == EACCES) {
             // The sandbox lets the worker inspect a terminal it was handed, but can deny changing
             // its mode; the launcher changes it on the same open file.
             return job_call((JobRequest){.operation = JOB_TTY_SET_STREAM_MODE, .argument = action, .mode = mode}, fd,
@@ -602,8 +602,17 @@ static void file_unview(const unsigned char *view, size_t size) {
     host_file_ops.unview(view, size);
 }
 
+// A guest file's bytes are its host file's, for the loader to map them (KernelFileOps.backing).
+static int file_backing(void *object, int64_t *host_file, uint64_t *offset, uint64_t *size) {
+    DarwinFile *file = object;
+    if (file->kind != GUEST_FILE_NATIVE || path_only(file)) return -LINUX_ENODEV;
+    return host_file_ops.backing(inner(file), host_file, offset, size);
+}
+
 const KernelFileOps darwin_file_ops = {
     .scope = KSCOPE_DESCRIPTION,
+    // The stat is the host file's (a serial line's, the one exception, is no regular file).
+    .host_identity = 1,
     .read = file_read,
     .write = file_write,
     .pread = file_pread,
@@ -612,6 +621,7 @@ const KernelFileOps darwin_file_ops = {
     .getdents = file_getdents,
     .ftruncate = file_ftruncate,
     .ioctl = file_ioctl,
+    .terminal = file_terminal,
     .set_flags = file_set_flags,
     .get_flags = file_get_flags,
     .stat = file_stat,
@@ -628,6 +638,7 @@ const KernelFileOps darwin_file_ops = {
     .snapshot = file_snapshot,
     .view = file_view,
     .unview = file_unview,
+    .backing = file_backing,
     .close = file_close,
 };
 
@@ -787,12 +798,10 @@ int darwin_serial_devices(KernelSerialDevices *out) {
 }
 
 int darwin_character_file(int fd, GuestFdResource *out) {
-    if (host.in_instance) {
-        int64_t number = job_call((JobRequest){.operation = JOB_TTY_IDENTIFY}, fd, NULL, NULL);
-        if (number > 0) return terminal_file(fd, (uint32_t)number, -1, out);
-        int64_t port = job_call((JobRequest){.operation = JOB_SERIAL_IDENTIFY}, fd, NULL, NULL);
-        if (port > 0) return serial_file(fd, (unsigned)port, out);
-    }
+    int64_t number = job_call((JobRequest){.operation = JOB_TTY_IDENTIFY}, fd, NULL, NULL);
+    if (number > 0) return terminal_file(fd, (uint32_t)number, -1, out);
+    int64_t port = job_call((JobRequest){.operation = JOB_SERIAL_IDENTIFY}, fd, NULL, NULL);
+    if (port > 0) return serial_file(fd, (unsigned)port, out);
     return darwin_stream_file(fd, out);
 }
 
@@ -864,15 +873,16 @@ static int lower_path(const char *path, char *out, size_t cap) {
 }
 
 static int devices_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
-                        KernelOpened *out) {
+                        const KernelNewOwner *owner, KernelOpened *out) {
     (void)dir;
     const KernelMount *root = opaque;
     *out = (KernelOpened){0};
     uint32_t number = 0;
-    switch (host.in_instance ? device_name(path, &number) : NOT_TERMINAL) {
+    switch (device_name(path, &number)) {
     case TERMINAL_CURRENT: {
-        int64_t current = job_call((JobRequest){.operation = JOB_TTY_CURRENT}, -1, NULL, NULL);
-        return current < 0 ? (int)current : open_peer((uint32_t)current, kflags | KOPEN_NOCTTY, &out->resource);
+        int64_t current = kernel_terminal_controlling(kernel_current);
+        return current < 0 ? (int)current : open_peer(terminal_number((uint32_t)current), kflags | KOPEN_NOCTTY,
+                                                      &out->resource);
     }
     case TERMINAL_NEW: return open_master(kflags, &out->resource);
     case TERMINAL_PEER: return open_peer(number, kflags, &out->resource);
@@ -883,14 +893,14 @@ static int devices_open(void *opaque, KernelFsNode dir, const char *path, uint64
     char lower[KERNEL_PATH_MAX];
     int error = lower_path(path, lower, sizeof(lower));
     if (error || !root || !root->ops->open) return error ? error : -LINUX_ENOENT;
-    return root->ops->open(root->fs, root->root, lower, kflags, mode, out);
+    return root->ops->open(root->fs, root->root, lower, kflags, mode, owner, out);
 }
 
 static int devices_stat(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
     (void)dir;
     const KernelMount *root = opaque;
     uint32_t number = 0;
-    enum DeviceName name = host.in_instance ? device_name(path, &number) : NOT_TERMINAL;
+    enum DeviceName name = device_name(path, &number);
     if (name != NOT_TERMINAL) {
         // Linux's numbers: 5,0 the current terminal, 5,2 the multiplexer, 136,N the slaves.
         uint32_t major = name == TERMINAL_PEER ? 136 : 5;

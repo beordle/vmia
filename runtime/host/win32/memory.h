@@ -29,7 +29,7 @@
 // - munmap of part of a view takes the guest's pages out of it: they lose all access, and the
 //   granules left without guest pages are given back, which splits the view (on placeholders,
 //   VirtualAlloc2 and MapViewOfFile3, the address space stays reserved meanwhile; without them,
-//   or with ELFRUN_WINDOWS_PLACEHOLDERS=0, the pieces are mapped into free address space again).
+//   or with --debug no-placeholders, the pieces are mapped into free address space again).
 // - mprotect gives what the section allows (PROT_WRITE needs a file opened for writing: EACCES);
 //   mremap cannot grow or move a shared mapping (ENOMEM; it shrinks); MADV_DONTNEED keeps the
 //   shared contents; msync with MS_SYNC flushes the view and the file (FlushViewOfFile,
@@ -40,23 +40,56 @@
 
 #include "../../core/guest.h"
 #include "core/mm/mm.h"
+#include "core/util/debug_options.h"
 
 typedef struct WindowsAllocation WindowsAllocation;
 
-// The guest's address space as core/mm/mm.h's memory system calls see it, with the arena as its
-// window, for what maps memory at addresses it chooses itself (a snapshot's restore).
+// The placeholder calls (Windows 10 1803 and later, and wine): VirtualAlloc2, MapViewOfFile3 and
+// UnmapViewOfFile2, which map views into address space reserved beforehand and give it back
+// reserved, so that nothing else takes it meanwhile. NULL where the host has none, or with
+// --debug no-placeholders.
+typedef void *(__stdcall *WindowsVirtualAlloc2)(void *process, void *address, size_t size, unsigned long type,
+                                                unsigned long protection, void *parameters, unsigned long count);
+typedef void *(__stdcall *WindowsMapViewOfFile3)(void *section, void *process, void *address, unsigned long long offset,
+                                                 size_t size, unsigned long type, unsigned long protection,
+                                                 void *parameters, unsigned long count);
+typedef int(__stdcall *WindowsUnmapViewOfFile2)(void *process, void *address, unsigned long flags);
+typedef struct {
+    WindowsVirtualAlloc2 reserve;
+    WindowsMapViewOfFile3 map;
+    WindowsUnmapViewOfFile2 unmap;
+} WindowsPlaceholders;
+const WindowsPlaceholders *windows_placeholders(void);
+
+// The debugging switches this file reads (core/util/debug_options.h).
+extern const DebugOptionInfo windows_memory_debug_options[];
+
+// The guest's address space as core/mm/mm.h's memory system calls see it: the window is all a
+// Windows process may allocate, the guest's alone in the arena and shared with the worker below
+// and above it (MmSpace.shared_high, shared_low). For what maps memory at addresses it chooses
+// itself (a snapshot's restore).
 MmSpace windows_memory_space(GuestMemory *memory, WindowsAllocation **allocations);
 // Marks in `map`, one byte per 4 KiB page, the pages of [start, start + size) that were never
 // touched: not committed, so they read as zero (KernelSnapshotSave.untouched). 0 or a negative
 // Linux errno.
-int windows_memory_untouched(uint64_t start, uint64_t size, unsigned char *map);
+int windows_memory_untouched(const GuestMemory *memory, uint64_t start, uint64_t size, unsigned char *map);
 
 // New guest memory for the loader, where core/mm/mm.h's layout puts it given what `memory` holds
 // (mm_place_with; `hint`: MM_ARENA_PROGRAMS for the program, 0 for the rest), skipping address
 // space that is not free. VirtualAlloc's `type` and `protection`, and its result; the
-// reservation spans whole units of the allocation granularity.
+// reservation spans whole units of the allocation granularity. The result is a guest address:
+// in a guest window (window_memory.h) the memory is in the window's arena, and the caller reaches
+// it through guest_memory_data.
 void *windows_guest_alloc(const GuestMemory *memory, uint64_t hint, size_t size, unsigned long type,
                           unsigned long protection);
+// Gives back what windows_guest_alloc reserved at guest address `guest`, `size` bytes of it.
+void windows_guest_free(const GuestMemory *memory, void *guest, size_t size);
+// A fork child's reservation of [base, base + size) at the parent's guest addresses, as
+// windows_guest_alloc's are (in a guest window, of its placeholders). 0, or -LINUX_EEXIST.
+int windows_reserve_at(const GuestMemory *memory, uint64_t base, uint64_t size);
+// `size` bytes into guest memory at `guest`, which the guest's mappings hold (piece by piece in a
+// guest window).
+void windows_copy_to_guest(const GuestMemory *memory, uint64_t guest, const void *bytes, uint64_t size);
 
 // mmap(2) of anonymous memory with Linux's x86-64 argument order; -LINUX_ENODEV for a file, which
 // the caller maps with windows_mmap_file. Returns the address or a negative Linux errno.
@@ -78,7 +111,11 @@ int windows_mincore(GuestMemory *memory, uint64_t start, uint64_t size, uint64_t
 // brk(2) (core/mm/mm.h's mm_brk): the heap is [start, *brk).
 uint64_t windows_brk(GuestMemory *memory, WindowsAllocation **allocations, uint64_t start, uint64_t *brk,
                      uint64_t request);
-void windows_release_allocations(WindowsAllocation *allocations);
+// Gives back what `allocations` of `memory` hold, and frees them.
+void windows_release_allocations(const GuestMemory *memory, WindowsAllocation *allocations);
+// Frees the records of `allocations` and closes their handles, leaving the address space alone: what
+// a guest window that goes whole holds (windows_window_close).
+void windows_allocations_free(WindowsAllocation *allocations);
 
 // An allocation as a fork child receives it (host/win32/fork.h): a reservation, or a shared mapping's
 // granules (`shared`) with the handles of its section and file, which are inheritable and which
@@ -105,14 +142,15 @@ int windows_allocations_adopt(const WindowsAllocationRecord *list, size_t count,
 // as the process does, as the loader's own do (windows_guest_alloc), and an execve does not
 // release them. For the stack of a restored process (refactor/11-snapshot.md), which the new
 // program takes over.
-void windows_allocations_keep(WindowsAllocation **allocations, uint64_t start, uint64_t size);
+void windows_allocations_keep(const GuestMemory *memory, WindowsAllocation **allocations, uint64_t start,
+                              uint64_t size);
 
-// The host reservation (VirtualAlloc's allocation) that holds `address`, as {base, size}.
-// Returns 0 when the address is free.
-int windows_reservation_of(uint64_t address, uint64_t reservation[2]);
+// The host reservation (VirtualAlloc's allocation) that holds `address`, as {base, size}, in guest
+// addresses. Returns 0 when the address is free.
+int windows_reservation_of(const GuestMemory *memory, uint64_t address, uint64_t reservation[2]);
 
 // Commits [start, start + size) with `protection` (PAGE_*) and sets that protection on pages
 // already committed, across as many reservations as the range spans. 0 or a negative Linux errno.
-int windows_commit(uint64_t start, uint64_t size, unsigned long protection);
+int windows_commit(const GuestMemory *memory, uint64_t start, uint64_t size, unsigned long protection);
 
 #endif

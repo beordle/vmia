@@ -356,7 +356,6 @@ fail  priority_test:IoprioTest.BasicSetGet  -- baseline 2026-12-04: Value of: _e
 fail  priority_test:IoprioTest.ChildPID  -- baseline 2026-12-04: Value of: ioprio_set(N, pid, ((N << N) | N)) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
 fail  priority_test:IoprioTest.InvalidClassesAndData  -- baseline 2026-12-04: Value of: ioprio_set(N, N, ((N << N) | N)) Expected: -N (failure), with errno PosixError(errno=EINVAL N) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N) priority.cc:N: Failure Value of: ioprio_set(N, N, ((N << N) | N))
 fail  priority_test:IoprioTest.ValidWho  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) ioprio_get() failed
-fail  proc_isolated_test:*  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOENT N) open(msgmni, N, N)
 fail  proc_keys_test:ProcSysKernelKeysMax.Exists  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOENT N) open(maxkeys, N, N)
 fail  proc_net_tcp_test:ProcNetTCP.BindAcceptConnect  -- baseline 2026-12-04: Expected equality of these values: line Which is: " sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode" kProcNetTCPHeader Which is: " sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode "
 fail  proc_net_tcp_test:ProcNetTCP.EntryUID  -- baseline 2026-12-04: Expected equality of these values: line Which is: " sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode" kProcNetTCPHeader Which is: " sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode "
@@ -447,34 +446,6 @@ fail  sched_test:SchedAttrTest.InvalidArgs  -- baseline 2026-12-04: Value of: sc
 fail  sched_test:SchedAttrTest.InvalidPIDReturnsEINVAL  -- baseline 2026-12-04: Value of: sched_setattr(-N, &attr, N) Expected: -N (failure), with errno PosixError(errno=EINVAL N) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
 fail  sched_test:SchedAttrTest.StructSizeE2BIG  -- baseline 2026-12-04: Value of: sched_setattr(N, &fetch_attr, N) Expected: -N (failure), with errno PosixError(errno=E2BIG N) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N) sched.cc:N: Failure Value of: sched_setattr(N, attr, N)
 fail  select_test:SelectTest.NoTimeout  -- baseline 2026-12-04: timeout
-fail  semaphore_test:SemaphoreTest.IpcInfo  -- baseline 2026-12-04: Value of: sem.get() Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemCtlGetPid  -- baseline 2026-12-04: Value of: sem.get() Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemCtlGetPidFork  -- baseline 2026-12-04: Value of: sem.get() Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemCtlIpcStat  -- baseline 2026-12-04: Value of: sem.get() Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemCtlVal  -- baseline 2026-12-04: Value of: sem.get() Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemCtlValAll  -- baseline 2026-12-04: Value of: sem.get() Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemGet  -- baseline 2026-12-04: Value of: sem.get() Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemGetSystemLimits  -- baseline 2026-12-04: Value of: semget(((key_t) N), kSemMsl + N, N) Expected: -N (failure), with errno PosixError(errno=EINVAL N) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N) semaphore.cc:N: Failure Value of: semget(((key_t) N), N, N)
-fail  semaphore_test:SemaphoreTest.SemInfo  -- baseline 2026-12-04: Value of: sem.get() Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemIpcSet  -- baseline 2026-12-04: Value of: sem.get() Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemOpBestFitExecution  -- baseline 2026-12-04: Value of: sem.get() Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemOpBlock  -- baseline 2026-12-04: Value of: sem.get() Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemOpMultiNoBlock  -- baseline 2026-12-04: Value of: sem.get() Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemOpNoBlock  -- baseline 2026-12-04: Value of: sem.get() Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemOpRandom  -- baseline 2026-12-04: Value of: sem.get() Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemOpRemoveWithWaiter  -- baseline 2026-12-04: Value of: sem.get() Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemOpSimple  -- baseline 2026-12-04: Value of: sem.get() Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemOpSingleNoBlock  -- baseline 2026-12-04: Value of: sem.get() Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemTimedOpBlock  -- baseline 2026-12-04: Value of: sem.get() Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemTimedOpSingleNoBlock  -- baseline 2026-12-04: Value of: sem.get() Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemopGetncnt  -- baseline 2026-12-04: Value of: sem.get() Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemopGetncntOnSetRemoval  -- baseline 2026-12-04: Value of: semid Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemopGetncntOnSignal  -- baseline 2026-12-04: Value of: sem.get() Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemopGetzcnt  -- baseline 2026-12-04: Value of: sem.get() Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemopGetzcntOnSetRemoval  -- baseline 2026-12-04: Value of: semid Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SemaphoreTest.SemopGetzcntOnSignal  -- baseline 2026-12-04: Value of: sem.get() Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  semaphore_test:SempahoreTest.RemoveDeletedSemaphore  -- baseline 2026-12-04: Value of: id = semget(((key_t) N), N, N) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N) semaphore.cc:N: Failure Value of: semctl(id, N, N)
-fail  semaphore_test:SempahoreTest.RemoveNonExistentSemaphore  -- baseline 2026-12-04: Value of: semctl(-N, N, N) Expected: -N (failure), with errno PosixError(errno=EINVAL N) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
 fail  sendfile_socket_test:*  -- baseline 2026-12-04: Value of: (*__errno_location()) == N || (*__errno_location()) == N Actual: false Expected: true errno=ENOSYS
 fail  sendfile_test:SendFileTest.AppendCheckOrdering  -- baseline 2026-12-04: Value of: sendfile(append.get(), read.get(), nullptr, kDataSize) Expected: -N (failure), with errno PosixError(errno=EBADF N) Actual: -N (of type long), with errno PosixError(errno=ENOSYS N) sendfile.cc:N: Failure Value of: sendfile(write.get(), write.get(), nullptr, kDataSize)
 fail  sendfile_test:SendFileTest.DoNotSendANegativeNumberOfBytes  -- baseline 2026-12-04: Value of: sendfile(outf.get(), inf.get(), nullptr, -N) Expected: -N (failure), with errno PosixError(errno=EINVAL N) Actual: -N (of type long), with errno PosixError(errno=ENOSYS N)
@@ -496,31 +467,6 @@ fail  sendfile_test:SendFileTest.SendToNotARegularFile  -- baseline 2026-12-04: 
 fail  sendfile_test:SendFileTest.SendTrivially  -- baseline 2026-12-04: Value of: bytes_sent = sendfile(outf.get(), inf.get(), nullptr, kDataSize) Expected: is equal to N Actual: -N (of type int), with errno PosixError(errno=ENOSYS N) sendfile.cc:N: Failure Value of: read(outf.get(), &actual, bytes_sent)
 fail  sendfile_test:SendFileTest.SendTriviallyWithBothFilesReadWrite  -- baseline 2026-12-04: Value of: bytes_sent = sendfile(outf.get(), inf.get(), nullptr, kDataSize) Expected: is equal to N Actual: -N (of type int), with errno PosixError(errno=ENOSYS N) sendfile.cc:N: Failure Value of: read(outf.get(), &actual, bytes_sent)
 fail  sendfile_test:SendFileTest.SendZeroBytes  -- baseline 2026-12-04: Value of: sendfile(outf.get(), inf.get(), nullptr, N) Expected: is equal to N Actual: -N (of type long), with errno PosixError(errno=ENOSYS N)
-fail  shm_test:ShmDeathTest.ReadonlySegment  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) shmget() failed
-fail  shm_test:ShmDeathTest.SegmentNotAccessibleAfterDetach  -- baseline 2026-12-04: Expected equality of these values: ((status) & ADDR) Which is: N N
-fail  shm_test:ShmTest.AllowsAttachToRemovedSegmentWithRefs  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) shmget() failed
-fail  shm_test:ShmTest.AttachDetach  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) shmget() failed
-fail  shm_test:ShmTest.DetachedSegmentsPersist  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) shmget() failed
-fail  shm_test:ShmTest.GracefullyFailOnZeroLenSegmentCreation  -- baseline 2026-12-04: Value of: Shmget(((key_t) N), N, N) Expected: has an errno value that is equal to N, and has an error message that is anything Actual: PosixError(errno=ENOSYS N) shmget() failed
-fail  shm_test:ShmTest.IpcInfo  -- baseline 2026-12-04: Value of: Shmctl(N, N, &info) Expected: is OK Actual: PosixError(errno=ENOSYS N) shmctl() failed
-fail  shm_test:ShmTest.IpcStat  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) shmget() failed
-fail  shm_test:ShmTest.LookupByKey  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) shmget() failed
-fail  shm_test:ShmTest.MprotectWriteOnReadonlySegmentFails  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) shmget() failed
-fail  shm_test:ShmTest.MprotectWriteOnWritableSegmentSucceeds  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) shmget() failed
-fail  shm_test:ShmTest.MultipleDetachFails  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) shmget() failed
-fail  shm_test:ShmTest.NoDestructionOfAttachedSegmentWithMultipleRmid  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) shmget() failed
-fail  shm_test:ShmTest.NonExistentSegmentsAreNotFound  -- baseline 2026-12-04: Value of: Shmget(key, kAllocSize, N) Expected: has an errno value that is equal to N, and has an error message that is anything Actual: PosixError(errno=ENOSYS N) shmget() failed
-fail  shm_test:ShmTest.PartialUnmap  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) shmget() failed
-fail  shm_test:ShmTest.RemovedSegmentsAreDestroyed  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) shmget() failed
-fail  shm_test:ShmTest.RemovedSegmentsAreMarkedDeleted  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) shmget() failed
-fail  shm_test:ShmTest.RemovedSegmentsAreNotDiscoverable  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) shmget() failed
-fail  shm_test:ShmTest.RequestingDuplicateCreationFails  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) shmget() failed
-fail  shm_test:ShmTest.RequestingSegmentLargerThanSHMMAXFails  -- baseline 2026-12-04: Value of: Shmctl(N, N, &info) Expected: is OK Actual: PosixError(errno=ENOSYS N) shmctl() failed
-fail  shm_test:ShmTest.RequestingSegmentSmallerThanSHMMINFails  -- baseline 2026-12-04: Value of: Shmctl(N, N, &info) Expected: is OK Actual: PosixError(errno=ENOSYS N) shmctl() failed
-fail  shm_test:ShmTest.RequestingUnalignedSizeSucceeds  -- baseline 2026-12-04: Value of: Shmget(((key_t) N), N, N | N) Expected: is OK Actual: PosixError(errno=ENOSYS N) shmget() failed
-fail  shm_test:ShmTest.SegmentsSizeFixedOnCreation  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) shmget() failed
-fail  shm_test:ShmTest.ShmCtlSet  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) shmget() failed
-fail  shm_test:ShmTest.ShmInfo  -- baseline 2026-12-04: Value of: Shmctl(N, N, &snap) Expected: is OK Actual: PosixError(errno=ENOSYS N) shmctl() failed
 fail  sigreturn_test:SigIretTest.CheckRcxR11  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) setitimer failed
 fail  sigstop_test:SigstopTest.RestartSyscall  -- baseline 2026-12-04: Value of: (!((status) & ADDR)) Actual: false Expected: true
 fail  sigstop_test:SigstopTest.SIGCONTAbortsSIGSTOP  -- baseline 2026-12-04: Value of: failed.load(std::memory_order_relaxed) Actual: true Expected: false

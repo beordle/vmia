@@ -2,7 +2,7 @@
 // mounted on core's mount table.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/fd/files.h"
 #include "fs/imagefs.h"
 #include "fs/kernfs.h"
@@ -56,6 +56,7 @@ static int init_items(int version, const Item *items, size_t count) {
     unsigned char *image = build(version, items, count, &size);
     KernelImageFs fs;
     int result = kernel_imagefs_init(&fs, image, size);
+    if (!result) kernel_imagefs_destroy(&fs);
     free(image);
     return result;
 }
@@ -96,7 +97,7 @@ static uint64_t ino_of(const char *path) {
 
 static int open_at(KernelFsNode dir, const char *path, uint64_t kflags, KernelOpened *out) {
     *out = (KernelOpened){0};
-    return kernel_indexfs_ops.open(&fs, dir, path, kflags, 0, out);
+    return kernel_indexfs_ops.open(&fs, dir, path, kflags, 0, NULL, out);
 }
 
 static int open_errno(const char *path, uint64_t kflags) {
@@ -369,7 +370,7 @@ static void test_mounted(void) {
     KernelPath path;
     CHECK_EQ(kernel_path_resolve(&files, KERNEL_AT_FDCWD, "/usr/lib/", 0, &path), 0);
     KernelOpened opened;
-    CHECK_EQ(path.mount->ops->open(path.mount->fs, path.node, path.rest, KOPEN_DIRECTORY, 0, &opened), 0);
+    CHECK_EQ(path.mount->ops->open(path.mount->fs, path.node, path.rest, KOPEN_DIRECTORY, 0, NULL, &opened), 0);
     kernel_path_release(&path);
     int lib = kernel_files_install(&table, &opened, 0);
     CHECK(lib >= 0);
@@ -407,6 +408,7 @@ static void test_elfroot1(void) {
     CHECK_EQ(status.mode, T_DIR | 0755);
     CHECK_EQ(kernel_indexfs_ops.stat(&old, root, "d", 0, &status), 0);
     CHECK_EQ(status.size, 3);
+    kernel_imagefs_destroy(&old);
     free(image);
 }
 
@@ -433,12 +435,14 @@ static void test_owners(void) {
     CHECK_EQ(status.uid, 0);
     CHECK_EQ(status.gid, 0);
     // ELFROOT2's files are root's.
+    kernel_imagefs_destroy(&owned);
     free(image);
     image = build(2, items, 3, &size);
     CHECK_EQ(kernel_imagefs_init(&owned, image, size), 0);
     CHECK_EQ(kernel_indexfs_ops.stat(&owned, root, "a/b", 0, &status), 0);
     CHECK_EQ(status.uid, 0);
     CHECK_EQ(status.mode, T_REG | 04755);
+    kernel_imagefs_destroy(&owned);
     free(image);
 }
 
@@ -452,6 +456,7 @@ static void test_malformed(void) {
     KernelStat status;
     CHECK_EQ(kernel_indexfs_ops.stat(&bad, root, "", 0, &status), 0);
     CHECK_EQ(kernel_indexfs_ops.stat(&bad, root, "x", 0, &status), -LINUX_ENOENT);
+    kernel_imagefs_destroy(&bad);
     put64(header + 8, 1);
     CHECK_EQ(kernel_imagefs_init(&bad, header, 32), -LINUX_EINVAL); // count past the end
 
@@ -531,7 +536,7 @@ static void test_flips(void) {
                 KernelStat status;
                 KernelOpened opened;
                 kernel_indexfs_ops.stat(&flipped, root, tree[i].path + 1, 0, &status);
-                if (kernel_indexfs_ops.open(&flipped, root, tree[i].path + 1, 0, 0, &opened)) continue;
+                if (kernel_indexfs_ops.open(&flipped, root, tree[i].path + 1, 0, 0, NULL, &opened)) continue;
                 unsigned char buffer[64];
                 const KernelFileOps *ops = opened.resource.ops;
                 if (ops->getdents) ops->getdents(opened.resource.metadata, buffer, sizeof(buffer));
@@ -542,6 +547,65 @@ static void test_flips(void) {
         }
     }
     free(copy);
+    free(image);
+}
+
+// A source that holds the image elsewhere (KernelImageSource with no bytes): what a source that
+// fetches the image as it is read gives imagefs. Its errors reach the reads that needed the bytes.
+typedef struct {
+    const unsigned char *image;
+    uint64_t refuse_from; // reads at or past this offset fail
+    int reads;
+} Remote;
+
+static int remote_read(void *context, uint64_t offset, void *out, size_t length) {
+    Remote *remote = context;
+    ++remote->reads;
+    if (offset + length > remote->refuse_from) return -LINUX_EIO;
+    memcpy(out, remote->image + offset, length);
+    return 0;
+}
+
+static void test_source(void) {
+    size_t size;
+    unsigned char *image = build(2, tree, TREE, &size);
+    Remote remote = {.image = image, .refuse_from = UINT64_MAX};
+    const KernelImageSource source = {.read = remote_read, .context = &remote, .size = size};
+    KernelImageFs far;
+    CHECK_EQ(kernel_imagefs_open(&far, &source), 0);
+    CHECK(far.bytes && far.bytes != image); // its first part, copied
+    KernelStat status;
+    CHECK_EQ(kernel_indexfs_ops.stat(&far, root, "etc/chain", 0, &status), 0); // two links read
+    CHECK_EQ(status.size, 7);
+    char target[64];
+    CHECK_EQ(kernel_indexfs_ops.readlink(&far, root, "etc/escape", target, sizeof(target)), 23);
+    CHECK(!memcmp(target, "../../../bin//./busybox", 23));
+    KernelOpened opened = {0};
+    CHECK_EQ(kernel_indexfs_ops.open(&far, root, "bin/busybox", KOPEN_RDONLY, 0, NULL, &opened), 0);
+    char buffer[16] = {0};
+    const KernelFileOps *ops = opened.resource.ops;
+    CHECK_EQ(ops->pread(opened.resource.metadata, buffer, sizeof(buffer), 2), 5);
+    CHECK(!memcmp(buffer, "SYBOX", 5));
+    const void *bytes;
+    size_t length;
+    CHECK_EQ(kernel_imagefs_contents(&opened.resource, &bytes, &length), -LINUX_EINVAL); // not in place
+    remote.refuse_from = 0;
+    CHECK_EQ(ops->pread(opened.resource.metadata, buffer, sizeof(buffer), 0), -LINUX_EIO);
+    kernel_opened_release(&opened);
+    // The same image has the same identity, wherever its bytes are.
+    remote.refuse_from = UINT64_MAX;
+    KernelFsSnapshot near_snapshot, far_snapshot;
+    CHECK_EQ(kernel_indexfs_ops.snapshot(&fs, &near_snapshot), 0);
+    CHECK_EQ(kernel_indexfs_ops.snapshot(&far, &far_snapshot), 0);
+    CHECK(!strcmp(near_snapshot.identity, far_snapshot.identity) && !strcmp(near_snapshot.kind, far_snapshot.kind));
+    kernel_imagefs_destroy(&far);
+
+    // A source that fails while imagefs reads the image's first part, or its link targets.
+    remote.refuse_from = 10;
+    CHECK_EQ(kernel_imagefs_open(&far, &source), -LINUX_EIO);
+    remote.refuse_from = 0;
+    for (int i = 0; i < 8; ++i) remote.refuse_from |= (uint64_t)image[16 + i] << (8 * i); // pool_end
+    CHECK_EQ(kernel_imagefs_open(&far, &source), -LINUX_EINVAL); // its links cannot be checked
     free(image);
 }
 
@@ -560,6 +624,7 @@ int main(void) {
     test_owners();
     test_malformed();
     test_flips();
+    test_source();
     free(image);
     return check_result();
 }

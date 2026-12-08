@@ -1,9 +1,11 @@
 #include "core/task/vfork.h"
 #include "core/task/seccomp.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 #include "core/task/sys_task.h"
+#include "core/task/timer.h"
+#include "core/task/signalfd.h"
 #include "abi/guest_abi.h"
 
 #include <stdatomic.h>
@@ -50,6 +52,8 @@ const GuestSockets *kernel_vfork_sockets(const KernelProcess *process, const Gue
 KernelProcess *kernel_vfork_parent(const KernelProcess *process) {
     return process->vfork ? process->vfork->parent : NULL;
 }
+
+int32_t kernel_vfork_parent_tid(const KernelProcess *process) { return process->vfork ? process->vfork->tid : 0; }
 
 // Moves every signal pending in `from` to `to`, each number's in the order they came. Neither
 // queue is posted to meanwhile (the host keeps its posts out: core/task/vfork.h).
@@ -160,6 +164,8 @@ int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, const GuestHos
     task->process = process;
     kernel_task_link(task);
     ++parent->vfork_children;
+    process->vfork_next = parent->vfork_first;
+    parent->vfork_first = process;
     return 0;
 }
 
@@ -176,7 +182,6 @@ void kernel_vfork_exit(KernelTask *task, int32_t status) {
     if (table) kernel_ptable_begin_exit(table, child->process.pid);
     // Private files close before the parent can reap it. A shared table stays with its owner.
     guest_fd_table_close_all(&child->files);
-    if (table) kernel_ptable_flag(table, child->process.pid, KERNEL_PID_VFORK, 0);
     kernel_process_exit(&child->process, status);
     child->process.vfork->exited = 1;
 }
@@ -198,10 +203,16 @@ void *kernel_vfork_join(KernelTask *task, int64_t *result) {
     task->process = parent;
     kernel_task_link(task);
     --parent->vfork_children;
+    for (KernelProcess **link = &parent->vfork_first; *link; link = &(*link)->vfork_next)
+        if (*link == child) {
+            *link = child->vfork_next;
+            break;
+        }
+    child->vfork_next = NULL;
     // What the child left pending for itself is gone with it; the parent's is the thread's again.
     kernel_signal_queue_clear(&task->pending);
     move_pending(&record->pending, &task->pending);
-    task->tid = record->tid;
+    kernel_task_set_tid(task, record->tid);
     if (memcmp(task->comm, record->comm, sizeof(record->comm))) kernel_task_set_comm(task, record->comm);
     task->signal_mask = record->signal_mask;
     task->altstack = record->altstack;
@@ -217,6 +228,8 @@ void *kernel_vfork_join(KernelTask *task, int64_t *result) {
     kernel_signal_route_all(parent);
     kernel_signal_stop_woken(parent); // an execve or a freeze that waits for the thread
     parent->abi->context_load(task->regs, record->regs);
+    // The child's timer thread runs in this host process: it ends before the child's memory can go.
+    kernel_timers_end(child, task);
     return release_record(record);
 }
 
@@ -224,12 +237,14 @@ int kernel_vfork_release(KernelVforkChild *child) {
     kernel_signal_unshare_actions(&child->process);
     kernel_files_release(&child->kernel_files);
     guest_fd_table_close_all(&child->files);
-    return child->process.signalfds == NULL;
+    kernel_signalfd_process_end(&child->process);
+    return 1;
 }
 
 int kernel_vfork_abandon(KernelVforkChild *child) {
     KernelVfork *record = child->process.vfork;
     child->process.vfork = NULL;
+    kernel_timers_forget(&child->process); // no thread of this host process runs them
     release_record(record);
     return kernel_vfork_release(child);
 }
@@ -239,6 +254,7 @@ void kernel_vfork_become(KernelTask *task, KernelProcess *own, void (*release)(v
     // The others' vfork children are gone with their threads.
     int routed = own->vfork_children != 0;
     own->vfork_children = 0;
+    own->vfork_first = NULL;
     kernel_signal_unshare_actions(own);
     if (child == own) {
         if (routed) kernel_signal_route_all(own);
@@ -247,8 +263,7 @@ void kernel_vfork_become(KernelTask *task, KernelProcess *own, void (*release)(v
     own->pid = child->pid;
     kernel_signal_inherit_actions(own, child);
     memcpy(&own->shared_pending, &child->shared_pending, sizeof(own->shared_pending));
-    own->signalfds = child->signalfds;
-    child->signalfds = NULL;
+    kernel_signalfd_process_moved(own, child);
     atomic_store(&own->ignored, atomic_load(&child->ignored));
     atomic_store(&own->ignored_caught, atomic_load(&child->ignored_caught));
     atomic_store(&own->forward_signals, 0u);
@@ -259,6 +274,7 @@ void kernel_vfork_become(KernelTask *task, KernelProcess *own, void (*release)(v
     own->vfork = NULL;
     own->stop_waiter = NULL;
     own->tasks = NULL;
+    kernel_timers_move(own, child); // the child's own: this host process runs them now
     task->process = own;
     kernel_task_link(task);
     // Each record of the chain names the process it was made in; the innermost is the child's.
@@ -268,6 +284,7 @@ void kernel_vfork_become(KernelTask *task, KernelProcess *own, void (*release)(v
         KernelProcess *parent = record->parent;
         KernelVfork *outer = parent != own ? parent->vfork : NULL;
         storage->vfork = NULL;
+        kernel_timers_forget(storage); // an outer one's, which no thread here runs
         void *saved = release_record(record);
         if (release) release(saved, (KernelVforkChild *)storage);
         storage = parent;

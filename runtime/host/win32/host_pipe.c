@@ -1,7 +1,7 @@
 #include "host_pipe.h"
 #include "host_file.h"
 #include "snapshot.h"
-#include "../../core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "core/event/shared_pipe.h"
 #include "core/fd/fd_events.h"
 #include "core/instance/instance.h"
@@ -15,7 +15,7 @@
 
 enum { PIPE_BUFFER_BYTES = 64 * 1024, NAME_ATTEMPTS = 8 };
 
-// A single-instance byte pipe named \\.\pipe\LOCAL\elfrun-<pid>-<n> (LOCAL: usable inside an
+// A single-instance byte pipe named \\.\pipe\LOCAL\vmia-<pid>-<n> (LOCAL: usable inside an
 // AppContainer), both ends overlapped and not inheritable, with room for at least `room` bytes.
 // Its key (windows_file_set_pipe) is <pid, n>.
 static int host_pipe(DWORD room, HANDLE *read_end, HANDLE *write_end, uint64_t *key) {
@@ -23,7 +23,7 @@ static int host_pipe(DWORD room, HANDLE *read_end, HANDLE *write_end, uint64_t *
     for (int attempt = 0; attempt < NAME_ATTEMPTS; ++attempt) {
         wchar_t name[64];
         LONG number = InterlockedIncrement(&counter);
-        _snwprintf(name, sizeof(name) / sizeof(*name), L"\\\\.\\pipe\\LOCAL\\elfrun-%lu-%ld",
+        _snwprintf(name, sizeof(name) / sizeof(*name), L"\\\\.\\pipe\\LOCAL\\vmia-%lu-%ld",
                    GetCurrentProcessId(), number);
         name[sizeof(name) / sizeof(*name) - 1] = 0;
         HANDLE server = CreateNamedPipeW(name,
@@ -136,7 +136,9 @@ int windows_snapshot_session_pipe(KernelSnapshotRestore *restore, const KernelSn
     uint64_t id = record->pipe & (UINT64_MAX >> 1);
     if (record->size || !id || id > restore->session->objects || restore->session->object[id - 1].type != SNAPSHOT_OBJECT_PIPE)
         return -LINUX_EINVAL;
-    WindowsCheckpointPipe *pipe = &windows_checkpoint->pipes[id - 1];
+    WindowsCheckpoint *checkpoint = restore->host; // the session's staging area (windows_snapshot_restore)
+    if (!checkpoint) return -LINUX_EINVAL;
+    WindowsCheckpointPipe *pipe = &checkpoint->pipes[id - 1];
     if (!pipe->restored_key) {
         SnapshotReader payload = restore->session->object[id - 1].record;
         uint32_t size = snapshot_get_u32(&payload);

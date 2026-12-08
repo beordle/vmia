@@ -3,7 +3,7 @@
 // signals themselves go through the process table: smoke.c's async-* checks send them.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/fd/fasync.h"
 #include "core/instance/instance.h"
 #include "core/instance/process_table.h"
@@ -16,7 +16,8 @@ static void close_nothing(GuestFdResource resource) { (void)resource; }
 static int watches, watched_async;
 static uintptr_t watched_handle;
 static int refuse;
-static int watch(const GuestFdResource *resource, int async) {
+static int watch(KernelProcess *process, const GuestFdResource *resource, int async) {
+    (void)process;
     if (refuse) return refuse;
     ++watches;
     watched_async = async;
@@ -30,15 +31,21 @@ static unsigned char guest[64];
 static GuestRegion region;
 static GuestMemory memory;
 
+// The table queues each signal for its receiver and rings the doorbell of the host process that
+// runs it: what was queued, taken at the ring.
 static int posts;
 static int64_t posted_host;
-static int64_t posted_thread;
-static int64_t post_signal(const KernelSignalTarget *target, int to_thread, const LinuxSignalfdSiginfo *info) {
-    CHECK_EQ(info->ssi_signo, 29);
+static int32_t posted_thread;
+static int32_t posted_to;
+// A child's SIGCHLD rings its parent's (this process's) host process too: not a post.
+static void ring(KernelProcessTable *table, int64_t host) {
+    int32_t tid;
+    LinuxSignalfdSiginfo info;
+    if (!kernel_ptable_take_signal(table, posted_to, &tid, &info)) return;
+    CHECK_EQ(info.ssi_signo, 29);
     ++posts;
-    posted_host = target->host;
-    posted_thread = to_thread ? target->host_thread : 0;
-    return 0;
+    posted_host = host;
+    posted_thread = tid;
 }
 
 static void check_reused_owner(void) {
@@ -46,9 +53,10 @@ static void check_reused_owner(void) {
     CHECK(records);
     if (!records) return;
     KernelProcessTable table;
-    const KernelProcessTableHost process_host = {.post_signal = post_signal};
+    const KernelProcessTableHost process_host = {0};
     kernel_ptable_format(records);
     kernel_ptable_attach(&table, records, &process_host, NULL);
+    table.ring = ring;
     table.self = kernel_ptable_add_process(&table, 0, 0, 17, 100, 100, NULL);
     CHECK_EQ(table.self, 1);
     Instance instance = {.processes = &table};
@@ -61,6 +69,7 @@ static void check_reused_owner(void) {
     records->last = KERNEL_PID_MAX - 1;
     int32_t child = kernel_ptable_add_process(&table, 0, table.self, 17, 200, 200, NULL);
     CHECK_EQ(child, 300);
+    posted_to = child;
     CHECK_EQ(kernel_fasync_fcntl(&task, &files, &memory, 3, LINUX_F_SETOWN, child), 0);
     CHECK_EQ(kernel_fasync_set(&task, &files, 3, 1), 0);
     GuestFileAsync *owner = guest_file_async(guest_fd_file(&files, 3));
@@ -96,7 +105,7 @@ static void check_reused_owner(void) {
     CHECK_EQ(kernel_fasync_fcntl(&task, &files, &memory, 3, LINUX_F_SETOWN_EX, at), 0);
     kernel_fasync_notify(&table, owner, 1, 1, 1);
     CHECK_EQ(posts, 3);
-    CHECK_EQ(posted_thread, 400);
+    CHECK_EQ(posted_thread, tid);
     kernel_ptable_remove_thread(&table, tid);
     records->last = tid - 1;
     CHECK_EQ(kernel_ptable_add_thread(&table, child, 500), tid);
@@ -117,6 +126,7 @@ static void check_reused_owner(void) {
     kernel_ptable_exit(&table, leader, 0);
     CHECK_EQ(kernel_ptable_wait_once(&table, table.self, leader, KERNEL_WEXITED, &exited, NULL), leader);
     CHECK_EQ(kernel_fasync_fcntl(&task, &files, &memory, 3, LINUX_F_GETOWN, 0), -leader);
+    posted_to = member;
     kernel_fasync_notify(&table, owner, 1, 1, 1);
     CHECK_EQ(posts, 4);
     CHECK_EQ(posted_host, 700);

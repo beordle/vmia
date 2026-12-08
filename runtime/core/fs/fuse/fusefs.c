@@ -18,7 +18,7 @@
 #include "conn.h"
 #include "dev.h"
 #include "../kernfs.h"
-#include "../../errno_map.h"
+#include "../../linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "../../host_sync.h"
 #include "core/instance/instance.h"
@@ -974,7 +974,8 @@ static int full_path(KernelFsNode dir, const char *path, char *out, size_t cap) 
 }
 
 static int fuse_open(void *instance, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
-                     KernelOpened *out) {
+                     const KernelNewOwner *owner, KernelOpened *out) {
+    (void)owner; // the daemon's: FUSE sends the caller's ids with the request
     FuseFs *fs = instance;
     char inside[KERNEL_PATH_MAX];
     int error = full_path(dir, path, inside, sizeof(inside));
@@ -1049,7 +1050,8 @@ static int made(FuseFs *fs, const Found *parent, int64_t result, const FuseEntry
     return 0;
 }
 
-static int fuse_mkdir(void *instance, KernelFsNode dir, const char *path, uint32_t mode) {
+static int fuse_mkdir(void *instance, KernelFsNode dir, const char *path, uint32_t mode, const KernelNewOwner *owner) {
+    (void)owner; // the daemon's: FUSE sends the caller's ids with the request
     FuseFs *fs = instance;
     Found parent;
     int error = walk_parent(fs, dir, path, &parent, -LINUX_EEXIST);
@@ -1060,7 +1062,9 @@ static int fuse_mkdir(void *instance, KernelFsNode dir, const char *path, uint32
     return made(fs, &parent, result, &entry);
 }
 
-static int fuse_mknod(void *instance, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device) {
+static int fuse_mknod(void *instance, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device,
+                 const KernelNewOwner *owner) {
+    (void)owner; // the daemon's: FUSE sends the caller's ids with the request
     FuseFs *fs = instance;
     Found parent;
     int error = walk_parent(fs, dir, path, &parent, -LINUX_EEXIST);
@@ -1121,7 +1125,8 @@ static int fuse_link(void *instance, KernelFsNode from, const char *from_path, K
     return made(fs, &parent, result, &entry); // the source's link count changes with the parent's times
 }
 
-static int fuse_symlink(void *instance, const char *target, KernelFsNode dir, const char *path) {
+static int fuse_symlink(void *instance, const char *target, KernelFsNode dir, const char *path, const KernelNewOwner *owner) {
+    (void)owner; // the daemon's: FUSE sends the caller's ids with the request
     FuseFs *fs = instance;
     Found parent;
     int error = walk_parent(fs, dir, path, &parent, -LINUX_EEXIST);
@@ -1296,6 +1301,12 @@ static int fuse_snapshot(void *instance, KernelFsSnapshot *out) {
     return -LINUX_ENOTSUP;
 }
 
+// Not KernelFsOps.concurrent, though the connection queues each request with its own reply (the
+// threads of a process could wait on several at once): the entry cache hands its lookups out in
+// two steps under two takings of its lock (lookup, then take_lookup), and another thread's open or
+// eviction between them takes the lookup away, which open, O_PATH and fchdir report as ESTALE. The
+// calls that reach a FUSE mount therefore run holding the process's tables alone; the others do
+// not wait for them.
 static const KernelFsOps fuse_ops = {
     .open = fuse_open,
     .stat = fuse_stat,

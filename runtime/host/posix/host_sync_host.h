@@ -84,6 +84,15 @@ static inline void kernel_rwlock_read_lock(KernelRwLock *l) {
     }
 }
 
+static inline int kernel_rwlock_try_read_lock(KernelRwLock *l) {
+    uint32_t seen = atomic_load_explicit(&l->word, memory_order_relaxed);
+    while (!(seen & (KERNEL_RWLOCK_WRITER | KERNEL_RWLOCK_WAITING)))
+        if (atomic_compare_exchange_weak_explicit(&l->word, &seen, seen + 1, memory_order_acquire,
+                                                  memory_order_relaxed))
+            return 1;
+    return 0;
+}
+
 static inline void kernel_rwlock_read_unlock(KernelRwLock *l) {
     uint32_t left = atomic_fetch_sub_explicit(&l->word, 1, memory_order_release) - 1;
     // The last reader: a writer may be asleep for it.
@@ -130,6 +139,7 @@ static inline void kernel_rwlock_init(KernelRwLock *l) {
 }
 static inline void kernel_rwlock_destroy(KernelRwLock *l) { pthread_rwlock_destroy(l); }
 static inline void kernel_rwlock_read_lock(KernelRwLock *l) { pthread_rwlock_rdlock(l); }
+static inline int kernel_rwlock_try_read_lock(KernelRwLock *l) { return !pthread_rwlock_tryrdlock(l); }
 static inline void kernel_rwlock_read_unlock(KernelRwLock *l) { pthread_rwlock_unlock(l); }
 static inline void kernel_rwlock_write_lock(KernelRwLock *l) { pthread_rwlock_wrlock(l); }
 static inline void kernel_rwlock_write_unlock(KernelRwLock *l) { pthread_rwlock_unlock(l); }

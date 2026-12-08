@@ -36,18 +36,21 @@ macOS x86-64 worker 原来的实现（`host/darwin/perf.c`、`worker/darwin_x86_
 - **事件表** `KernelPerfShared`：256 条 `KernelPerfEvent`，放在实例的共享内存里（`KernelInstanceShared.perf`，macOS x86-64 上放在邮箱末尾）。全零即为空，没有指针，用到之前不会被碰到。每条记录有一个不重复的 `id`，读者先读 `id`，再读字段，最后再读一次 `id`，免锁地确认读到的是同一个事件。分配采用 next-fit，刚释放的槽位不会马上被重用，缩小了这个读法的窗口。
 - **环**：第一次 `mmap` 时才建立的宿主内存对象（一页元数据加 2^n 页数据，最大 64 MiB）。guest 映射它；被计数的进程第一次写样本时，也在宿主侧映射一份（"视图"，`KernelPerf.views`）。
 - **每任务缓存** `KernelPerfTask`：放在 `KernelTask` 里，只有任务自己读写。它记录计数这个任务的事件（最多 16 个），以及建立这份列表时的 `generation` 和 tid。`clone` 会复制创建者的列表，tid 不同就说明是新任务，新任务只保留创建者列表里会继承的那些（相当于 Linux 的 `perf_event_init_task`）。
-- **进程本地**的 `kernel_perf_local`（同样独占一条缓存行）：指向本实例闸门的指针，以及"本进程还持有要释放的视图"这个标志。
+- **进程的视图** `KernelPerf`（`Instance.perf`）的第一条缓存行：指向本实例闸门的指针，以及"本进程还持有要释放的视图"这个标志（`mapped`）。钩子经任务的进程找到它（`kernel_process_perf`），不经全局变量。
 
 ## 代价
 
-**关闭时。** 启动时不建文件，不调用宿主，也不碰新的页。实例共享内存的虚拟大小增加 152 KB，但这些页没有被碰过。每次系统调用多读一次 `kernel_perf_local` 和闸门的 `tasks`：
+**关闭时。** 启动时不建文件，不调用宿主，也不碰新的页。实例共享内存的虚拟大小增加 152 KB，但这些页没有被碰过。每次系统调用多读一次进程视图的闸门指针和闸门的 `tasks`：
 
 ```c
-if (__builtin_expect(kernel_perf_tasks() != 0, 0)) return run_gated(...);  // 冷路径，不内联
+if (__builtin_expect(kernel_perf_tasks(kernel_process_perf(task->process)) != 0, 0))
+    return run_gated(...);  // 冷路径，不内联
 return run_syscall(...);                                                    // 与以前一样
 ```
 
 判断放在 `linux_*_syscall` 这层很薄的包装里，`run_syscall` 的代码与原来完全相同。最初的写法是把判断放在 `run_syscall` 里面，结果改变了它的寄存器分配：锁类别要在 `kernel_lock_acquire` 前后存栈再读回来，getpid 因此慢了 2.6 ns。把判断移出去之后，这个差别就没有了。
+
+**现在（33-task-observe.md）：** 入口不再读闸门，改读线程自己的工作字（进程表记录里的 `work`）。事件建立或释放时，所有线程被标记 REFRESH，各自在下一次系统调用时用 `kernel_perf_observes` 重建列表；只有被计数的线程（或映射着环的进程的线程）保留 `KERNEL_WORK_PERF`。所以下面"同实例另一进程被计数，本进程不被计数"那一档，现在和没有事件时一样走快路径。
 
 **开启后，不被计数的任务。** 进 `run_gated`，比较闸门的 `generation` 和自己列表的 `generation`。如果相同而且列表为空，就直接走 `run_syscall`：不拿锁，也不调用钩子。如果不同，就扫一遍事件表，重建自己的列表，之后的调用又回到前一种情况。
 

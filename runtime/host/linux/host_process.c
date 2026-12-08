@@ -115,7 +115,11 @@ pid_t linux_reap_child(Instance *instance, int *status, struct rusage *usage) {
 
 // ---- The keeper ---------------------------------------------------------------------------------
 
-// What the keeper needs, in the memory it shares with the worker.
+// What the keeper needs, in the memory it shares with the worker. One per host process, whatever
+// guest processes it runs: the instance knows a keeper by the host pid it keeps (KernelKeepers),
+// and the walk takes the robust lists of every guest process of that host pid
+// (kernel_process_robust_gone). `process` is the one that started it, through which it reaches
+// the instance.
 static struct {
     KernelProcess *process;
     pid_t worker;
@@ -139,7 +143,7 @@ static int keeper_main(void *argument) {
     close_all_but(keeper.pidfd);
     atomic_store(&keeper.closed, 1);
     syscall(SYS_futex, &keeper.closed, FUTEX_WAKE, 1, NULL, NULL, 0);
-    prctl(PR_SET_NAME, "elfrun-keeper", 0, 0, 0);
+    prctl(PR_SET_NAME, "vmia-keeper", 0, 0, 0);
     // The worker's pidfd reads as ready once its last thread is gone. Every signal is blocked, so
     // nothing interrupts the wait. The system call itself: the C library's would take part in the
     // lending thread's cancellation state.

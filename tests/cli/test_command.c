@@ -1,0 +1,608 @@
+// The command line's syntax (runtime/cli/command.h) and the debugging switches
+// (runtime/core/util/debug_options.h).
+
+#include "check.h"
+
+#include "cli/command.h"
+#include "cli/environment.h"
+#include "core/util/debug_options.h"
+
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+
+// One command line of at most 63 words, each in memory of its own that the parser may cut.
+typedef struct {
+    char *argv[64];
+    int argc;
+    VmiaCommand command;
+    char error[160];
+    int result;
+} Line;
+
+static Line parse(const char *first, ...) {
+    Line line = {.argv = {strdup("vmia")}, .argc = 1};
+    va_list words;
+    va_start(words, first);
+    for (const char *word = first; word; word = va_arg(words, const char *)) {
+        if (line.argc == 63) abort();
+        line.argv[line.argc++] = strdup(word);
+    }
+    va_end(words);
+    line.result = vmia_command_parse(line.argc, line.argv, &line.command, line.error, sizeof(line.error));
+    return line;
+}
+
+static void done(Line *line) {
+    vmia_command_free(&line->command);
+    for (int i = 0; i < line->argc; ++i) free(line->argv[i]);
+}
+
+#define CHECK_STR(actual, expected)                                                             \
+    do {                                                                                        \
+        const char *check_a_ = (actual), *check_e_ = (expected);                                \
+        if (!check_a_ || strcmp(check_a_, check_e_)) {                                          \
+            fprintf(stderr, "%s:%d: %s is \"%s\", expected \"%s\"\n", __FILE__, __LINE__, #actual, \
+                    check_a_ ? check_a_ : "(null)", check_e_);                                  \
+            ++check_failures;                                                                   \
+        }                                                                                       \
+    } while (0)
+
+// The line is refused, with a message that holds `part`.
+#define CHECK_REFUSED(line, part)                                                                  \
+    do {                                                                                           \
+        Line check_l_ = (line);                                                                    \
+        if (check_l_.result != -1 || !strstr(check_l_.error, (part))) {                            \
+            fprintf(stderr, "%s:%d: result %d, error \"%s\", expected a refusal with \"%s\"\n",    \
+                    __FILE__, __LINE__, check_l_.result, check_l_.error, (part));                  \
+            ++check_failures;                                                                      \
+        }                                                                                          \
+        done(&check_l_);                                                                           \
+    } while (0)
+
+static void test_shell(void) {
+    Line line = parse(NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_RUN);
+    CHECK(line.command.shell);
+    CHECK_EQ(line.command.spec.root_kind, RUN_ROOT_IMAGE);
+    CHECK(!line.command.spec.image);
+    CHECK_EQ(line.command.spec.argv.count, 0);
+    done(&line);
+
+    line = parse("shell", "-e", "A=1", "--", "ls", "-l", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK(line.command.shell);
+    CHECK_EQ(line.command.spec.env.count, 1);
+    CHECK_EQ(line.command.spec.argv.count, 2);
+    CHECK_STR(line.command.spec.argv.items[1], "-l");
+    done(&line);
+
+    // Without "--" the first word that is no setting starts the command, and its own options are its own.
+    line = parse("shell", "tree", "--version", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.spec.argv.count, 2);
+    done(&line);
+
+    CHECK_REFUSED(parse("shell", "--root", "/srv", NULL), "default environment");
+    CHECK_REFUSED(parse("shell", "--upper", "/srv", NULL), "default environment");
+}
+
+// `vmia shell` is the run of the default environment (cli/environment.h).
+static void test_default_environment(void) {
+    DefaultEnvironment environment;
+    CHECK_EQ(default_environment_paths("/home/u/.vmia", &environment), 0);
+    CHECK_STR(environment.image, "/home/u/.vmia/images/default");
+    CHECK_STR(environment.root, "/home/u/.vmia/images/default/rootfs");
+    CHECK_STR(environment.home, "/home/u/.vmia/home");
+    CHECK_STR(environment.layer, "/home/u/.vmia/packages");
+    CHECK_STR(environment.downloads, "/home/u/.vmia/cache/downloads");
+    char *long_path = malloc(ENVIRONMENT_PATH_MAX);
+    memset(long_path, 'a', ENVIRONMENT_PATH_MAX - 1);
+    long_path[ENVIRONMENT_PATH_MAX - 1] = 0;
+    DefaultEnvironment too_long;
+    CHECK_EQ(default_environment_paths(long_path, &too_long), -1);
+    free(long_path);
+
+    const DefaultArchive *archive = default_environment_archive("linux/amd64");
+    CHECK(archive && strstr(archive->url, archive->name) && strlen(archive->sha256) == 64);
+    CHECK(!strncmp(archive->url, "https://", 8));
+    CHECK(default_environment_archive("linux/arm64"));
+    CHECK(!default_environment_archive("linux/riscv64"));
+
+    static const RunHost with_cache = {.platform = "linux/amd64", .cache_policy = true};
+    static const RunHost without_cache = {.platform = "linux/amd64"};
+
+    // No command: a login shell in home, on the caller's terminal.
+    Line line = parse(NULL);
+    RunSpec *spec = &line.command.spec;
+    CHECK_EQ(default_environment_spec(spec, &environment, &with_cache), 0);
+    CHECK_EQ(spec->root_kind, RUN_ROOT_DIRECTORY);
+    CHECK_STR(spec->root.host, environment.root);
+    CHECK_STR(spec->root.guest, "/");
+    CHECK(spec->root.read_only);
+    CHECK_STR(spec->upper, environment.layer);
+    CHECK_EQ(spec->mount_count, 1);
+    CHECK_STR(spec->mounts[0].host, environment.home);
+    CHECK_STR(spec->mounts[0].guest, "/root");
+    CHECK_EQ(spec->mounts[0].cache, RUN_CACHE_REVALIDATE);
+    CHECK_STR(spec->cwd, "/root");
+    CHECK_EQ(spec->argv.count, 2);
+    CHECK_STR(spec->argv.items[0], "/bin/sh");
+    CHECK_STR(spec->argv.items[1], "-l");
+    CHECK(spec->interactive && spec->tty);
+    char message[160];
+    CHECK_EQ(run_spec_check(spec, &with_cache, message, sizeof(message)), 0);
+    done(&line);
+
+    // A command runs as run runs it; the user's settings stay, and a -v at /root takes home's place.
+    line = parse("shell", "-w", "/tmp", "-v", "/srv/data:/data", "--", "apk", "add", "tree", NULL);
+    spec = &line.command.spec;
+    CHECK_EQ(default_environment_spec(spec, &environment, &without_cache), 0);
+    CHECK_STR(spec->cwd, "/tmp");
+    CHECK_EQ(spec->mount_count, 2);
+    CHECK_STR(spec->mounts[1].guest, "/root");
+    CHECK_EQ(spec->mounts[1].cache, RUN_CACHE_DEFAULT);
+    CHECK_EQ(spec->argv.count, 3);
+    CHECK_STR(spec->argv.items[0], "apk");
+    CHECK(!spec->interactive && !spec->tty);
+    CHECK_EQ(run_spec_check(spec, &without_cache, message, sizeof(message)), 0);
+    done(&line);
+
+    line = parse("shell", "-v", "/srv/me:/root", "true", NULL);
+    spec = &line.command.spec;
+    CHECK_EQ(default_environment_spec(spec, &environment, &with_cache), 0);
+    CHECK_EQ(spec->mount_count, 1);
+    CHECK_STR(spec->mounts[0].host, "/srv/me");
+    done(&line);
+}
+
+static void test_run_image(void) {
+    Line line = parse("run", "-it", "--rm", "--name", "web", "alpine", "sh", "-c", "echo hi", NULL);
+    CHECK_EQ(line.result, 0);
+    const RunSpec *spec = &line.command.spec;
+    CHECK_EQ(line.command.kind, VMIA_RUN);
+    CHECK(!line.command.shell);
+    CHECK(spec->interactive && spec->tty && spec->remove && !spec->detach);
+    CHECK_STR(spec->name, "web");
+    CHECK_STR(spec->image, "alpine");
+    CHECK_EQ(spec->argv.count, 3);
+    CHECK_STR(spec->argv.items[0], "sh");
+    CHECK_STR(spec->argv.items[2], "echo hi");
+    CHECK(!spec->tty_cols && !spec->tty_rows);
+    done(&line);
+
+    // The size of the terminal vmia makes.
+    line = parse("run", "-t", "--tty-size", "132x43", "alpine", "sh", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK(line.command.spec.tty && line.command.spec.tty_cols == 132 && line.command.spec.tty_rows == 43);
+    done(&line);
+    CHECK_REFUSED(parse("run", "--tty-size", "80", "alpine", NULL), "--tty-size");
+    CHECK_REFUSED(parse("run", "--tty-size", "0x24", "alpine", NULL), "--tty-size");
+    CHECK_REFUSED(parse("run", "--tty-size", "80x24x", "alpine", NULL), "--tty-size");
+
+    // An image alone runs its default command.
+    line = parse("run", "alpine", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.spec.argv.count, 0);
+    done(&line);
+
+    line = parse("run", "alpine", "--", "-x", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.spec.argv.count, 1);
+    CHECK_STR(line.command.spec.argv.items[0], "-x");
+    done(&line);
+
+    CHECK_REFUSED(parse("run", NULL), "image or --root");
+    CHECK_REFUSED(parse("run", "--upper", "/u", "alpine", NULL), "--upper goes with --root");
+    CHECK_REFUSED(parse("run", "-t", "-d", "alpine", NULL), "-t and -d");
+}
+
+static void test_run_root(void) {
+    Line line = parse("run", "--root", "/srv/alpine", "--upper=/srv/changes", "/bin/busybox", "ls", NULL);
+    CHECK_EQ(line.result, 0);
+    const RunSpec *spec = &line.command.spec;
+    CHECK_EQ(spec->root_kind, RUN_ROOT_DIRECTORY);
+    CHECK_STR(spec->root.host, "/srv/alpine");
+    CHECK_STR(spec->root.guest, "/");
+    CHECK(!spec->root.read_only && !spec->root.immutable);
+    CHECK_EQ(spec->root.cache, RUN_CACHE_DEFAULT);
+    CHECK_STR(spec->upper, "/srv/changes");
+    CHECK(!spec->image);
+    CHECK_EQ(spec->argv.count, 2);
+    CHECK_STR(spec->argv.items[0], "/bin/busybox");
+    done(&line);
+
+    line = parse("run", "--root", "/srv/alpine:immutable", "--", "/bin/true", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_STR(line.command.spec.root.host, "/srv/alpine");
+    CHECK(line.command.spec.root.immutable && line.command.spec.root.read_only);
+    done(&line);
+
+    line = parse("run", "--root", "/srv/alpine:ro,cache=revalidate", "/bin/true", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK(line.command.spec.root.read_only && !line.command.spec.root.immutable);
+    CHECK_EQ(line.command.spec.root.cache, RUN_CACHE_REVALIDATE);
+    done(&line);
+
+    // What follows the last colon is the mode only when it reads as one: a Windows root keeps its drive.
+    line = parse("run", "--root", "C:\\vm\\root", "/bin/true", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_STR(line.command.spec.root.host, "C:\\vm\\root");
+    done(&line);
+    line = parse("run", "--root", "C:\\vm\\root:cache=none", "/bin/true", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_STR(line.command.spec.root.host, "C:\\vm\\root");
+    CHECK_EQ(line.command.spec.root.cache, RUN_CACHE_NONE);
+    done(&line);
+
+    // The host's own root, and a program with no arguments.
+    line = parse("run", "--root", "/", "/bin/echo", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_STR(line.command.spec.root.host, "/");
+    CHECK_EQ(line.command.spec.argv.count, 1);
+    done(&line);
+}
+
+static void test_mounts(void) {
+    Line line = parse("run", "-v", "/data:/mnt/data", "-v", "/etc/ssl:/etc/ssl:ro", "-v", "C:\\work:/work:rw,cache=none",
+                      "-v", "/a:b:/c", "alpine", NULL);
+    CHECK_EQ(line.result, 0);
+    const RunSpec *spec = &line.command.spec;
+    CHECK_EQ(spec->mount_count, 4);
+    if (spec->mount_count == 4) {
+        CHECK_STR(spec->mounts[0].host, "/data");
+        CHECK_STR(spec->mounts[0].guest, "/mnt/data");
+        CHECK(!spec->mounts[0].read_only);
+        CHECK_STR(spec->mounts[1].guest, "/etc/ssl");
+        CHECK(spec->mounts[1].read_only);
+        CHECK_STR(spec->mounts[2].host, "C:\\work");
+        CHECK_STR(spec->mounts[2].guest, "/work");
+        CHECK_EQ(spec->mounts[2].cache, RUN_CACHE_NONE);
+        // The guest path starts at the last colon that a slash follows.
+        CHECK_STR(spec->mounts[3].host, "/a:b");
+        CHECK_STR(spec->mounts[3].guest, "/c");
+    }
+    done(&line);
+
+    CHECK_REFUSED(parse("run", "-v", "/data", "alpine", NULL), "HOST:GUEST");
+    CHECK_REFUSED(parse("run", "-v", "/data:relative", "alpine", NULL), "HOST:GUEST");
+    CHECK_REFUSED(parse("run", "-v", ":/guest", "alpine", NULL), "host directory is empty");
+    // Kept names and a cache policy contradict each other.
+    CHECK_REFUSED(parse("run", "-v", "/data:/d:immutable,cache=none", "alpine", NULL), "immutable");
+    CHECK_REFUSED(parse("run", "--root", "/srv:immutable,cache=trust", "/bin/true", NULL), "immutable");
+    CHECK_REFUSED(parse("run", "-v", "/data:/d:readonly", "alpine", NULL), "unknown mode readonly");
+}
+
+static void test_settings(void) {
+    Line line = parse("run", "--cpu", "x86-64-v3", "--insn-policy=cpuid=emulate,rdtsc=emulate", "--egress",
+                      "socks5://127.0.0.1:1080", "--dns", "*.ads.example nxdomain", "-p", "8080:80", "-p",
+                      "127.0.0.1:5353:53/udp", "--user", "1000:1000", "--allow-setuid", "--platform", "linux/amd64",
+                      "--trace=fs,net", "--debug", "shadow-stats", "--debug", "shadow-banks=4", "--gui", "--audio",
+                      "--serial", "COM7", "/dev/ttyUSB0", "--sandbox", "none", "-w", "/work", "-e", "A=1", "-e", "HOME",
+                      "--env-host", "alpine", NULL);
+    CHECK_EQ(line.result, 0);
+    const RunSpec *spec = &line.command.spec;
+    CHECK_STR(spec->cpu, "x86-64-v3");
+    // Only the first "=" divides a setting from its value.
+    CHECK_STR(spec->insn_policy, "cpuid=emulate,rdtsc=emulate");
+    CHECK_STR(spec->egress, "socks5://127.0.0.1:1080");
+    CHECK_STR(spec->dns, "*.ads.example nxdomain");
+    CHECK_EQ(spec->publish.count, 2);
+    CHECK_STR(spec->user, "1000:1000");
+    CHECK(spec->allow_setuid && spec->audio && spec->env_host);
+    CHECK_STR(spec->platform, "linux/amd64");
+    CHECK_STR(spec->trace, "fs,net");
+    CHECK_EQ(spec->debug.count, 2);
+    CHECK_STR(spec->gui, "");
+    CHECK_EQ(spec->serial_count, 1);
+    if (spec->serial_count == 1) {
+        CHECK_STR(spec->serials[0].host, "COM7");
+        CHECK_STR(spec->serials[0].guest, "/dev/ttyUSB0");
+    }
+    CHECK_STR(spec->sandbox, "none");
+    CHECK_STR(spec->cwd, "/work");
+    CHECK_EQ(spec->env.count, 2);
+    CHECK(!line.command.debug_help);
+    done(&line);
+
+    // --trace and --gui take a value only behind "=": the next word is not theirs.
+    line = parse("run", "--trace", "--gui=scale=2", "alpine", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_STR(line.command.spec.trace, "");
+    CHECK_STR(line.command.spec.gui, "scale=2");
+    CHECK_STR(line.command.spec.image, "alpine");
+    done(&line);
+
+    line = parse("run", "--debug", "help", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK(line.command.debug_help);
+    done(&line);
+
+    CHECK_REFUSED(parse("run", "--frobnicate", "alpine", NULL), "unknown option --frobnicate");
+    CHECK_REFUSED(parse("run", "--cpu", NULL), "--cpu needs a value");
+    CHECK_REFUSED(parse("run", "--serial", "COM7", NULL), "--serial needs two values");
+    CHECK_REFUSED(parse("run", "--audio=yes", "alpine", NULL), "--audio takes no value");
+    CHECK_REFUSED(parse("run", "--platform", "linux/riscv64", "alpine", NULL), "--platform must be");
+    CHECK_REFUSED(parse("run", "--name", "a/b", "alpine", NULL), "--name");
+    CHECK_REFUSED(parse("run", "--name", ".hidden", "alpine", NULL), "--name");
+    CHECK_REFUSED(parse("run", "-e", "=1", "alpine", NULL), "-e");
+    CHECK_REFUSED(parse("run", "-iv", "alpine", NULL), "not a group of flags");
+    // A setting of another command.
+    CHECK_REFUSED(parse("run", "--remap", "/", "alpine", NULL), "run does not take --remap");
+}
+
+static void test_environment(void) {
+    char *caller[] = {"TERM=xterm", "HOME=/home/me", "SECRET=1", "EDITOR=vi", NULL};
+    RunSpec spec = {0};
+    RunStrings env;
+    // The guest's own, and the caller's terminal type.
+    CHECK_EQ(run_spec_environment(&spec, caller, &env), 0);
+    CHECK_EQ(env.count, 4);
+    if (env.count == 4) {
+        CHECK(!strncmp(env.items[0], "PATH=/usr/local/sbin:", 21));
+        CHECK_STR(env.items[1], "HOME=/root");
+        CHECK_STR(env.items[2], "LANG=C.UTF-8");
+        CHECK_STR(env.items[3], "TERM=xterm");
+    }
+    free(env.items);
+
+    // -e sets, passes on, replaces what is there, and is nothing for a name the caller lacks.
+    const char *settings[] = {"A=1", "EDITOR", "HOME=/work", "MISSING", "A=2"};
+    spec.env = (RunStrings){settings, 5};
+    CHECK_EQ(run_spec_environment(&spec, caller, &env), 0);
+    CHECK_EQ(env.count, 6);
+    if (env.count == 6) {
+        CHECK_STR(env.items[1], "HOME=/work");
+        CHECK_STR(env.items[4], "A=2");
+        CHECK_STR(env.items[5], "EDITOR=vi");
+    }
+    free(env.items);
+
+    spec.env_host = true;
+    CHECK_EQ(run_spec_environment(&spec, caller, &env), 0);
+    CHECK_EQ(env.count, 5);
+    if (env.count == 5) {
+        CHECK_STR(env.items[1], "HOME=/work");
+        CHECK_STR(env.items[2], "SECRET=1");
+        CHECK_STR(env.items[4], "A=2");
+    }
+    free(env.items);
+    spec.env = (RunStrings){0};
+}
+
+static const char *const one_sandbox[] = {"none", NULL};
+static const char *const two_sandboxes[] = {"appcontainer", "none", NULL};
+// A host with nothing a host may lack, and one with all of it.
+static const RunHost bare_host = {.platform = "linux/amd64", .sandboxes = one_sandbox};
+// A host with images by name (the WebAssembly host's, which its embedder hands it).
+static const RunHost image_host = {.platform = "linux/amd64", .sandboxes = one_sandbox, .images = true};
+static const RunHost full_host = {
+    .platform = "linux/amd64", .sandboxes = two_sandboxes, .empty_root = true,
+    .cache_policy = true, .publish = true, .detach = true, .gui = true, .audio = true, .serial = true,
+};
+
+// What run_spec_check says of the command line `line` on `host`: "" when the host can start it.
+static const char *checked(Line line, const RunHost *host) {
+    static char message[256];
+    message[0] = 0;
+    CHECK_EQ(line.result, 0);
+    int result = run_spec_check(&line.command.spec, host, message, sizeof(message));
+    CHECK_EQ(result, message[0] ? -1 : 0);
+    done(&line);
+    return message;
+}
+
+#define CHECK_HOST(line, host, part)                                                              \
+    do {                                                                                          \
+        const char *said = checked(line, host);                                                   \
+        if (*(part) ? !strstr(said, part) : *said) {                                              \
+            fprintf(stderr, "%s:%d: the host said \"%s\", expected \"%s\"\n", __FILE__, __LINE__, said, part); \
+            ++check_failures;                                                                     \
+        }                                                                                         \
+    } while (0)
+
+static void test_host(void) {
+    // What every host takes.
+    CHECK_HOST(parse("run", "--root", "/srv", "/bin/true", NULL), &bare_host, "");
+    CHECK_HOST(parse("run", "--sandbox", "none", "--platform", "linux/amd64", "--root", "/srv", "/bin/true", NULL),
+               &bare_host, "");
+    CHECK_HOST(parse("restore", "--root", "/srv", "app.snap", NULL), &bare_host, "");
+    // What a host may lack is refused by the setting's name, the same on every host.
+    CHECK_HOST(parse("run", "-d", "--root", "/srv", "/bin/true", NULL), &bare_host, "-d: is not available on this host yet");
+    CHECK_HOST(parse("run", "-p", "80:80", "--root", "/srv", "/bin/true", NULL), &bare_host, "-p: is not available");
+    CHECK_HOST(parse("run", "--gui", "--root", "/srv", "/bin/true", NULL), &bare_host, "--gui: is not available");
+    CHECK_HOST(parse("run", "--audio", "--root", "/srv", "/bin/true", NULL), &bare_host, "--audio: is not available");
+    CHECK_HOST(parse("run", "--serial", "COM7", "/dev/ttyUSB0", "--root", "/srv", "/bin/true", NULL), &bare_host,
+               "--serial: is not available");
+    CHECK_HOST(parse("run", "--root", "/srv:cache=none", "/bin/true", NULL), &bare_host, "--root with cache=");
+    CHECK_HOST(parse("run", "-v", "/data:/d:cache=trust", "--root", "/srv", "/bin/true", NULL), &bare_host, "-v with cache=");
+    CHECK_HOST(parse("run", "--platform", "linux/arm64", "--root", "/srv", "/bin/true", NULL), &bare_host,
+               "--platform: this vmia runs linux/amd64");
+    CHECK_HOST(parse("run", "--sandbox", "appcontainer", "--root", "/srv", "/bin/true", NULL), &bare_host,
+               "--sandbox: this host takes none");
+    CHECK_HOST(parse("run", "--sandbox", "jail", "--root", "/srv", "/bin/true", NULL), &full_host,
+               "--sandbox: this host takes appcontainer, none");
+    CHECK_HOST(parse("run", "-d", "-p", "80:80", "--gui", "--audio", "--serial", "COM7", "/dev/ttyUSB0", "--sandbox",
+                     "appcontainer", "-v", "/data:/d:cache=trust", "--root", "/srv:cache=none", "/bin/true", NULL),
+               &full_host, "");
+    // The root: a directory everywhere; the empty one where the host has it; an image by name where
+    // the host has images.
+    CHECK_HOST(parse("run", "scratch", "/t/program", NULL), &full_host, "");
+    CHECK_HOST(parse("run", "scratch", "/t/program", NULL), &bare_host, "scratch: this vmia carries no images yet");
+    CHECK_HOST(parse("run", "alpine", "/bin/true", NULL), &full_host, "alpine: this vmia carries no images yet");
+    CHECK_HOST(parse("run", "alpine", "/bin/true", NULL), &image_host, "");
+    CHECK_HOST(parse("run", "alpine", NULL), &image_host, "name the program");
+    CHECK_HOST(parse("restore", "app.snap", NULL), &image_host, "a restore needs the root");
+    CHECK_HOST(parse("restore", "app.snap", NULL), &full_host, "");
+    CHECK_HOST(parse("restore", "app.snap", NULL), &bare_host, "a restore needs the root");
+    // A program: a snapshot has its own, an empty root has none.
+    CHECK_HOST(parse("run", "scratch", NULL), &full_host, "name the program");
+
+    RunSpec spec = {0};
+    CHECK(!run_spec_trace(&spec));
+    spec.trace = "";
+    CHECK_STR(run_spec_trace(&spec), "all");
+    spec.trace = "fs,net";
+    CHECK_STR(run_spec_trace(&spec), "fs,net");
+    CHECK_STR(run_spec_sandbox(&spec, &full_host), "appcontainer");
+    spec.sandbox = "none";
+    CHECK_STR(run_spec_sandbox(&spec, &full_host), "none");
+}
+
+static void test_restore(void) {
+    Line line = parse("restore", "--name", "web", "--root", "/srv/alpine", "--remap", "/", "--remap", "/data",
+                      "s3://bucket/app.snap", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_RESTORE);
+    CHECK_STR(line.command.spec.restore, "s3://bucket/app.snap");
+    CHECK_EQ(line.command.spec.remap.count, 2);
+    CHECK_EQ(line.command.spec.argv.count, 0);
+    char *remap = NULL;
+    CHECK_EQ(run_spec_remap(&line.command.spec, &remap), 0);
+    CHECK_STR(remap ? remap : "", "/,/data");
+    free(remap);
+    done(&line);
+    RunSpec none = {0};
+    CHECK_EQ(run_spec_remap(&none, &remap), 0);
+    CHECK(!remap);
+
+    CHECK_REFUSED(parse("restore", "--remap", "/a,/b", "a.snap", NULL), "without a comma");
+    CHECK_REFUSED(parse("restore", NULL), "one snapshot");
+    CHECK_REFUSED(parse("restore", "a.snap", "b.snap", NULL), "one snapshot");
+    CHECK_REFUSED(parse("restore", "--remap", "data", "a.snap", NULL), "absolute guest path");
+    // The program, its environment and its CPU are the snapshot's.
+    CHECK_REFUSED(parse("restore", "--cpu", "x86-64-v2", "a.snap", NULL), "restore does not take --cpu");
+    CHECK_REFUSED(parse("restore", "-e", "A=1", "a.snap", NULL), "restore does not take -e");
+}
+
+static void test_instances(void) {
+    Line line = parse("exec", "-it", "-w", "/tmp", "-e", "A=1", "web", "sh", "-c", "ls", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_EXEC);
+    CHECK_EQ(line.command.names.count, 1);
+    CHECK_STR(line.command.names.items[0], "web");
+    CHECK_EQ(line.command.spec.argv.count, 3);
+    CHECK(line.command.spec.tty);
+    done(&line);
+    CHECK_REFUSED(parse("exec", "web", NULL), "name and a command");
+    CHECK_REFUSED(parse("exec", "--name", "x", "web", "ls", NULL), "exec does not take --name");
+
+    line = parse("snapshot", "--exit", "web", "/tmp/web.snap", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_SNAPSHOT);
+    CHECK(line.command.exit_after && !line.command.same_cpu);
+    done(&line);
+    line = parse("snapshot", "--same-cpu", "web", "/tmp/web.snap", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK(line.command.same_cpu && !line.command.exit_after);
+    CHECK_STR(line.command.names.items[0], "web");
+    CHECK_STR(line.command.output, "/tmp/web.snap");
+    done(&line);
+    CHECK_REFUSED(parse("snapshot", "web", NULL), "name and a file");
+    CHECK_REFUSED(parse("snapshot", "--quit", "web", "f", NULL), "unknown option --quit");
+
+    line = parse("stop", "a", "b", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_STOP);
+    CHECK_EQ(line.command.names.count, 2);
+    done(&line);
+    CHECK_REFUSED(parse("stop", NULL), "needs an instance's name");
+    CHECK_REFUSED(parse("stop", "-f", "a", NULL), "unknown option -f");
+
+    line = parse("rm", "-f", "a", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_RM);
+    CHECK(line.command.force);
+    done(&line);
+
+    line = parse("ps", "-a", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_PS);
+    CHECK(line.command.all);
+    done(&line);
+    CHECK_REFUSED(parse("ps", "web", NULL), "no names");
+}
+
+static void test_compile_and_others(void) {
+    Line line = parse("compile", "--rootfs", "alpine.tar", "-o", "vmia-next", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_COMPILE);
+    CHECK_STR(line.command.rootfs, "alpine.tar");
+    CHECK_STR(line.command.output, "vmia-next");
+    CHECK(!line.command.template_path && !line.command.snapshot);
+    done(&line);
+    CHECK_REFUSED(parse("compile", "-o", "out", NULL), "one of --rootfs and --snapshot");
+    CHECK_REFUSED(parse("compile", "--rootfs", "a", "--snapshot", "b", "-o", "out", NULL), "one of --rootfs and --snapshot");
+    CHECK_REFUSED(parse("compile", "--rootfs", "a", NULL), "-o NEW_FILE");
+    CHECK_REFUSED(parse("compile", "--rootfs", "a", "--rootfs", "b", "-o", "c", NULL), "given twice");
+
+    line = parse("import", "--platform", "linux/arm64", "alpine.tar", "alpine", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_IMPORT);
+    CHECK_EQ(line.command.rest.count, 4);
+    done(&line);
+
+    line = parse("--help", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_HELP);
+    done(&line);
+
+    CHECK_REFUSED(parse("elfrun", NULL), "unknown command elfrun");
+    // Every option the parser takes is in the usage text.
+    CHECK(strstr(vmia_usage, "--insn-policy") && strstr(vmia_usage, "--same-cpu") && strstr(vmia_usage, "--env-host"));
+}
+
+static const DebugOptionInfo engine_options[] = {
+    {"shadow-stats", NULL, "print the engine's counters when the process ends"},
+    {"shadow-banks", "N", "how many banks of translated code a thread may hold"},
+    {NULL, NULL, NULL},
+};
+static const DebugOptionInfo host_options[] = {
+    {"no-seccomp", NULL, "run without the system call filter"},
+    {NULL, NULL, NULL},
+};
+static const DebugOptionInfo *const tables[] = {engine_options, host_options, NULL};
+
+static void test_debug_options(void) {
+    CHECK(!debug_option("shadow-stats"));
+    static const char *const good[] = {"shadow-stats", "shadow-banks=4", "no-seccomp", "shadow-banks=8"};
+    CHECK(!debug_options_set(good, 4, tables));
+    CHECK_STR(debug_option("shadow-stats"), "");
+    CHECK_STR(debug_option("no-seccomp"), "");
+    // The last setting of a key holds.
+    CHECK_STR(debug_option("shadow-banks"), "8");
+    // A key that another key starts with is another key.
+    CHECK(!debug_option("shadow"));
+    CHECK(!debug_option("shadow-bank"));
+
+    // What is refused names itself, and leaves the settings as they were.
+    static const char *const unknown[] = {"shadow-stats", "shadow-statz"};
+    CHECK_STR(debug_options_set(unknown, 2, tables), "shadow-statz");
+    static const char *const stray_value[] = {"shadow-stats=1"};
+    CHECK_STR(debug_options_set(stray_value, 1, tables), "shadow-stats=1");
+    static const char *const no_value[] = {"shadow-banks"};
+    CHECK_STR(debug_options_set(no_value, 1, tables), "shadow-banks");
+    static const char *const empty_value[] = {"shadow-banks="};
+    CHECK_STR(debug_options_set(empty_value, 1, tables), "shadow-banks=");
+    CHECK_STR(debug_option("shadow-banks"), "8");
+
+    CHECK(!debug_options_set(NULL, 0, tables));
+    CHECK(!debug_option("shadow-stats"));
+}
+
+int main(void) {
+    test_shell();
+    test_default_environment();
+    test_run_image();
+    test_run_root();
+    test_mounts();
+    test_settings();
+    test_host();
+    test_environment();
+    test_restore();
+    test_instances();
+    test_compile_and_others();
+    test_debug_options();
+    return check_result();
+}

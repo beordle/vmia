@@ -1,5 +1,5 @@
 #include "core/fd/fasync.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/event/kernel_lock.h"
 #include "core/instance/lease.h"
 #include "core/instance/process_table.h"
@@ -40,13 +40,21 @@ static int32_t current_owner(KernelProcessTable *table, const GuestFileAsync *ow
     return found && matches_owner(owner, &target) ? owner->owner : 0;
 }
 
+// Whether the file sends its own signals: a core object's (KernelFileOps.async_state), or one that
+// says it does now (KernelFileOps.async_changed).
+static int signals_itself(const GuestFdResource *resource) {
+    if (!resource->ops) return 0;
+    return resource->ops->async_state ||
+           (resource->ops->async_changed && resource->ops->async_changed(resource->metadata, NULL));
+}
+
 // Has the host watch the file as its state says (HostAsync.watch). A host that cannot watch it
 // leaves it as a Linux file without a fasync operation: it never signals.
 static int watch(KernelTask *task, GuestFileDescription *file, int async) {
     const Host *host = task->process->host;
     const GuestFdResource *resource = guest_file_resource(file);
-    if ((resource->ops && resource->ops->async_state) || !host || !host->async || !host->async->watch) return 0;
-    int error = host->async->watch(resource, async);
+    if (signals_itself(resource) || !host || !host->async || !host->async->watch) return 0;
+    int error = host->async->watch(task->process, resource, async);
     return error == -LINUX_ENOTSUP ? 0 : error;
 }
 
@@ -73,6 +81,7 @@ static GuestFileAsync async_state(GuestFileDescription *file, GuestFileAsync sta
     }
     GuestFileAsync *local = guest_file_async(file);
     kernel_fasync_update(local, &state, fields);
+    if (fields && resource->ops && resource->ops->async_changed) resource->ops->async_changed(resource->metadata, local);
     return *local;
 }
 
@@ -196,22 +205,13 @@ static int signal_for(const GuestFileAsync *async, Change change, int32_t code, 
 
 static int64_t post_resolved(KernelProcessTable *table, KernelTask *task, const KernelSignalTarget *target,
                              int to_thread, const LinuxSignalfdSiginfo *info) {
-    const Host *host = task ? task->process->host : NULL;
-    if (host && host->proc && host->proc->send_signal) {
-        HostSignalTarget kind = to_thread ? HOST_SIGNAL_THREAD : HOST_SIGNAL_PROCESS;
-        if (target->vfork) kind = to_thread ? HOST_SIGNAL_VFORK_THREAD : HOST_SIGNAL_VFORK;
-        int thread = to_thread || target->vfork;
-        return host->proc->send_signal(task, kind, (int32_t)(thread ? target->host_thread : target->host),
-                                       thread ? (int32_t)target->host : 0, info);
-    }
-    return table->host && table->host->post_signal ? table->host->post_signal(target, to_thread, info) : 0;
+    return kernel_process_queue_signal(table, task, target, to_thread ? target->id : 0, info);
 }
 
 static void post_async(KernelProcessTable *table, KernelTask *task, const KernelSignalTarget *target,
                        const GuestFileAsync *owner, const LinuxSignalfdSiginfo *info) {
     int to_thread = owner->owner_type == LINUX_F_OWNER_TID;
-    if (!matches_owner(owner, target) || target->zombie || !target->host ||
-        ((to_thread || target->vfork) && !target->host_thread)) return;
+    if (!matches_owner(owner, target) || target->zombie || !target->host) return;
     if (owner->owner_euid && owner->owner_euid != target->uid && owner->owner_euid != target->suid &&
         owner->owner_uid != target->uid && owner->owner_uid != target->suid) return;
     if (post_resolved(table, task, target, to_thread, info) == -LINUX_EAGAIN && owner->signal &&
@@ -239,12 +239,20 @@ static void post_owner(KernelProcessTable *table, KernelTask *task, const GuestF
 
 void kernel_fasync_notify(KernelProcessTable *table, const GuestFileAsync *list, size_t count,
                          int32_t code, int64_t band) {
-    if (!table || !table->host || !table->host->post_signal) return;
+    if (!table) return;
     for (size_t i = 0; i < count; ++i) {
         const GuestFileAsync *owner = &list[i];
         Sending sending;
         if (signal_for(owner, READY, code, band, &sending))
             post_owner(table, NULL, owner, &sending.info);
+    }
+}
+
+void kernel_fasync_urgent_notify(KernelProcessTable *table, const GuestFileAsync *list, size_t count) {
+    if (!table) return;
+    for (size_t i = 0; i < count; ++i) {
+        Sending sending;
+        if (signal_for(&list[i], URGENT, 0, 0, &sending)) post_owner(table, NULL, &list[i], &sending.info);
     }
 }
 
@@ -260,7 +268,7 @@ static void send_changes(KernelTask *task, GuestFdTable *table, KernelFasyncMatc
     for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) {
         GuestFileDescription *file = table->entries[fd].file;
         const GuestFdResource *resource = guest_file_resource(file);
-        if (!resource || (resource->ops && resource->ops->async_state) || (match && !match(resource, context))) continue;
+        if (!resource || signals_itself(resource) || (match && !match(resource, context))) continue;
         int again = 0;
         for (size_t index = 0; index < count && !again; ++index) again = seen[index] == file;
         Sending sending;

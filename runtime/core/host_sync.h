@@ -16,6 +16,9 @@
 //                       void kernel_rwlock_init(KernelRwLock *l);
 //                       void kernel_rwlock_destroy(KernelRwLock *l);
 //                       void kernel_rwlock_read_lock(KernelRwLock *l);
+//                       int kernel_rwlock_try_read_lock(KernelRwLock *l); (nonzero: taken; it
+//                         never waits, for a thread that holds a lock which a writer of `l`
+//                         may want next)
 //                       void kernel_rwlock_read_unlock(KernelRwLock *l);
 //                       void kernel_rwlock_write_lock(KernelRwLock *l);
 //                       void kernel_rwlock_write_unlock(KernelRwLock *l);
@@ -56,5 +59,9 @@ int kernel_cond_wait_guest(KernelCond *c, KernelMutex *m, struct KernelTask *tas
 
 // host_sync.c also provides the host's clocks, host_clock_monotonic_ns and host_clock_realtime_ns
 // (core/task/clock.h), from which core/task/clock.c makes the guest's.
+
+// How many CPUs the host runs the instance's threads on at once, as the host counts them; 0 when
+// it does not know. The guest's count is kernel_online_cpus (core/fs/procfs.c).
+int host_online_cpus(void);
 
 #endif

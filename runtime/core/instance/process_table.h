@@ -14,8 +14,9 @@
 // (core/snapshot/snapshot_process_table.h), so its layout may change from one build to the next. The host
 // provides the memory: Linux maps
 // it MAP_SHARED before the first fork, Windows creates a section that each fork child inherits
-// (host/win32/fork.c), a supervisor keeps it in its own memory (macOS); in a process that is its
-// instance's only one, any memory will do.
+// (host/win32/fork.c), and macOS's supervisor makes a shared memory object that each worker maps
+// (host/darwin/instance_shared.c); in a process that is its instance's only one, any memory will
+// do.
 //
 // Locking. One lock word in the records guards all of them; it is taken by an atomic exchange
 // and held only while records change, never across a host call. It holds the guest pid of the
@@ -47,11 +48,14 @@ enum {
     KERNEL_DARWIN_LOGIN_BYTES = 255,
     KERNEL_HOSTNAME_BYTES = 256,
     KERNEL_DARWIN_MEMPATH_BYTES = 1024,
+    // Signals sent to processes and not taken yet, all together (kernel_ptable_queue_signal): a
+    // queued one (real-time, sigqueue'd) fails with EAGAIN beyond, as past RLIMIT_SIGPENDING.
+    KERNEL_QUEUED_SIGNALS = 1024,
     KERNEL_PID_COMM = 16,         // TASK_COMM_LEN
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 25,
+    KERNEL_PID_TABLE_VERSION = 26,
     KERNEL_PROC_WATCHES = 1024,
     KERNEL_DARWIN_COALITION_TYPES = 2,
     KERNEL_DARWIN_COALITIONS = 4096,
@@ -60,6 +64,7 @@ enum {
     KERNEL_DARWIN_ENTITLEMENTS_BYTES = 16384,
     KERNEL_PID_NS_DEPTH = 32,
     KERNEL_PID_NAMESPACES = 128,
+    KERNEL_PID_EXITS = 64,        // reaped processes whose wait status pidfds can still read
 };
 
 // The values of KernelPidState, KernelPidKind, KERNEL_PID_* and KERNEL_PID_TABLE_* are recorded in
@@ -102,11 +107,11 @@ enum {
     // returns it until the notice is out, as Linux's parent has the signal pending by the time its
     // wait sees the zombie.
     KERNEL_PID_NOTICE_PENDING = 64,
-    // A vfork child that runs on host thread `host_thread` of its parent's host process
-    // (core/task/vfork.h, kernel_vfork_start): a signal for the process goes to that thread. Cleared
-    // when it gets a host process of its own (kernel_ptable_set_host).
-    KERNEL_PID_VFORK = 128,
 };
+
+// What a new record's thread has to do at its first system call, and what kernel_ptable_observe adds:
+// look again at everything (KERNEL_WORK_REFRESH of core/task/observe.h).
+enum { KERNEL_PID_WORK_NEW = 1 };
 
 // One process or thread. A process record stands for the thread group and for its first
 // thread (whose tid is the pid); the other threads have records of their own.
@@ -126,6 +131,11 @@ typedef struct {
     // 1 while the thread sleeps in an interruptible wait (kernel_task_sleeping): what /proc shows
     // as S, where a running thread shows R. Only the thread itself writes it, without the lock.
     _Atomic uint32_t sleeping;
+    // What the thread's system calls have to do on the way in and out besides running
+    // (KERNEL_WORK_*, core/task/observe.h): the word the thread reads before each call. Its owner
+    // thread sets and clears the bits; anyone else, in any host process of the instance, only adds
+    // KERNEL_WORK_REFRESH (kernel_ptable_observe), which the thread acts on at its next call.
+    _Atomic uint32_t work;
     // What the host needs to reach it: for a process, its host process; for a thread, its host
     // process and its host thread. Opaque to core/ (a host pid, a Windows process id...).
     int64_t host, host_thread;
@@ -154,7 +164,7 @@ typedef struct {
     // the same objects in each ancestor namespace, outermost first, excluding the root.
     uint32_t pid_namespace;
     uint8_t sigchld_policy;
-    uint8_t core_wait; // the host acts as an observer; core owns the guest wait
+    uint8_t pidfd;     // process: a pidfd names it, so its wait status outlives its reaping (KernelPidExit)
     uint64_t caught_signals; // guest handlers, used to enforce namespace-init signal rules
     int64_t child_receiver; // native wake target for this process's child signal mailbox
     uint16_t ns_pid[KERNEL_PID_NS_DEPTH];
@@ -180,9 +190,6 @@ typedef struct {
     uint32_t size;
     uint8_t bytes[KERNEL_DARWIN_ENTITLEMENTS_BYTES];
 } KernelDarwinEntitlements;
-
-// Identity retained for a native exit observer after the guest stops owning the process.
-// This runtime-only entry neither reserves the guest PID nor makes it waitable.
 // A SIGCHLD published for a process (KernelProcessTableHost.child_signal_mailbox), and the thread
 // it is for: the child's parent thread (KernelPidRecord.parent_tid, or the leader), which Linux's
 // do_notify_parent signals and complete_signal tries first.
@@ -191,12 +198,18 @@ typedef struct {
     int32_t thread;
 } KernelChildSignal;
 
+// A signal sent to a process of the instance, waiting in the table for the host process that runs
+// the receiver to take it (kernel_ptable_queue_signal): for its thread `tid`, or the process (0).
 typedef struct {
-    uint64_t identity;
-    int32_t parent, child;
-    uint32_t pid, uid; // as seen by the observing parent
-    uint8_t ignored;
-} KernelNativeExit;
+    uint32_t next; // the next one for the same process, by index + 1; 0 for none
+    int32_t tid;
+    LinuxSignalfdSiginfo info;
+} KernelQueuedSignal;
+
+// The signals queued for the process of a record's slot, oldest first, by index + 1.
+typedef struct {
+    uint32_t head, tail;
+} KernelQueuedSignals;
 
 typedef struct {
     uint32_t id, parent;
@@ -221,6 +234,15 @@ typedef struct {
     char cmdline[KERNEL_PID_CMDLINE];
 } KernelPidProgram;
 
+// The wait status of a reaped process that a pidfd names (KernelPidRecord.pidfd), which Linux's
+// pidfd keeps once the process is gone (PIDFD_GET_INFO's PIDFD_INFO_EXIT): by the identity of its
+// pid's allocation. The table keeps the last KERNEL_PID_EXITS; a snapshot keeps none.
+typedef struct {
+    uint64_t identity; // 0 in an unused entry
+    int32_t status;
+    uint32_t pid_namespace; // the process's own (KernelPidRecord.pid_namespace)
+} KernelPidExit;
+
 // A terminal that is some session's controlling terminal, with that session's foreground group.
 typedef struct {
     uint32_t id;
@@ -228,6 +250,64 @@ typedef struct {
     int32_t foreground;
     uint32_t reserved;
 } KernelPidTerminal;
+
+// A request of one thread of the instance to another process (core/task/remote.h): to read or write
+// its memory, which the relay thread of the host process that runs it answers whether the process
+// runs or not, or to read or write the registers of a thread stopped for its tracer, which that
+// thread answers itself. In the slot of the requester's record: a thread has one request at a
+// time, which it makes and waits for. Its bytes, in and out, are in the requester's transfer block
+// (KernelTransferBlocks), which only the answerer writes while the request is its, under the
+// table's lock.
+enum {
+    KERNEL_REMOTE_FREE = 0,
+    KERNEL_REMOTE_POSTED,   // waiting for its answerer
+    KERNEL_REMOTE_TAKEN,    // being answered
+    KERNEL_REMOTE_ANSWERED, // its result is in, for the requester to take
+};
+enum { KERNEL_REMOTE_MEMORY = 1, KERNEL_REMOTE_THREAD = 2 }; // who answers (above)
+typedef struct {
+    uint32_t state;       // KERNEL_REMOTE_*
+    uint32_t answerer;    // KERNEL_REMOTE_MEMORY or KERNEL_REMOTE_THREAD
+    uint32_t op;          // what is asked (core/task/remote.h)
+    uint32_t sequence;    // moves with each request of the slot
+    int32_t requester;    // the requesting thread, and its process, whose waits the answer ends
+    int32_t requester_tgid;
+    int32_t target;       // the process (memory) or thread (registers) asked
+    uint32_t space;       // memory: the address space asked about (kernel_ptable_space); 0 any
+    int64_t target_host;  // the host process that answers a memory request
+    int64_t result;       // bytes done, or a negative Linux errno
+    uint64_t address;     // where in its memory, or which register set
+    uint64_t length;      // how many bytes of its memory are asked for
+    uint64_t size;        // bytes in the transfer block, in and then out
+} KernelRemoteRequest;
+
+// The transfer blocks, one per record slot: in the instance's memory after everything a host commits
+// at once (core/instance/instance.h), so that a host that reserves memory before it commits it
+// (Windows) commits a block only when its slot first makes a request (Instance.commit_reserved).
+enum { KERNEL_TRANSFER_BLOCK = 16 * 1024 };
+typedef struct {
+    unsigned char bytes[KERNEL_PID_SLOTS][KERNEL_TRANSFER_BLOCK];
+} KernelTransferBlocks;
+
+// A thread's tracing (refactor/32-ptrace.md), in the slot of its record: what its tracer, in any host
+// process of the instance, and the thread itself read and change, under the table's lock but for
+// `wake`. A record that goes clears it; a tracer that goes detaches its tracees (they run on).
+typedef struct {
+    int32_t tracer;        // the tracer thread's tid; 0: not traced
+    int32_t tracer_tgid;   // its process, whose waits report the stops
+    uint32_t options;      // PTRACE_O_*
+    uint8_t seized;        // made by PTRACE_SEIZE
+    uint8_t stopped;       // in a ptrace-stop: its tracer may look at it and restart it
+    uint8_t report;        // a stop its tracer's wait has not reported yet
+    uint8_t reserved;
+    int32_t status;        // that stop's wait status
+    int32_t resume;        // the signal the tracer's restart passes on, 0 for none
+    uint64_t message;      // PTRACE_GETEVENTMSG
+    LinuxSignalfdSiginfo siginfo; // the signal of a signal-delivery-stop (PTRACE_GETSIGINFO)
+    // Moves as the tracer restarts the thread or lets it go; the stopped thread sleeps on it
+    // (KernelProcessTableHost.wait), the tracer wakes it (KernelProcessTableHost.notify).
+    _Atomic uint32_t wake;
+} KernelPtraceRecord;
 
 // The table itself: what the shared memory holds.
 enum { KERNEL_PROC_FORK = 1, KERNEL_PROC_EXEC = 2, KERNEL_PROC_EXIT = 4 };
@@ -266,8 +346,6 @@ typedef struct {
     KernelUserNamespaces user_namespaces; // owned by records, with the same interprocess lock
     uint32_t last_pid_namespace;
     KernelPidNamespace pid_namespaces[KERNEL_PID_NAMESPACES];
-    unsigned native_exits_used;
-    KernelNativeExit native_exits[KERNEL_PID_SLOTS];
     KernelChildSignal child_signals[KERNEL_PID_SLOTS]; // one pending standard SIGCHLD per recipient
     uint64_t darwin_boot_salt[2]; // generated on the first Mach-O exec in the instance
     char hostname[KERNEL_HOSTNAME_BYTES]; // optional guest hostname
@@ -281,6 +359,23 @@ typedef struct {
     uint64_t darwin_init_identity;
     KernelDarwinSandboxPolicy darwin_sandbox_policies[KERNEL_DARWIN_SANDBOX_SLOTS];
     KernelDarwinEntitlements darwin_entitlements[KERNEL_PID_SLOTS]; // indexed by process record slot
+    // Signals sent to processes, by the slot of the receiver's process record, from a pool:
+    // queued[0..queued_used) have been handed out, the free ones are listed from queued_free.
+    KernelQueuedSignals queued_lists[KERNEL_PID_SLOTS];
+    uint32_t queued_free, queued_used;
+    KernelQueuedSignal queued[KERNEL_QUEUED_SIGNALS];
+    uint32_t exits_next; // where the next reaped status goes, round the ring
+    uint32_t reserved;
+    KernelPidExit exits[KERNEL_PID_EXITS];
+    KernelPtraceRecord ptrace[KERNEL_PID_SLOTS]; // of the record in the same slot
+    KernelRemoteRequest remote[KERNEL_PID_SLOTS]; // of the thread whose record is in the same slot
+    // Of the process record in the same slot: which of its address spaces it has, moved by each
+    // execve (kernel_ptable_space); 0 until something asks.
+    uint32_t spaces[KERNEL_PID_SLOTS];
+    // Requests posted and not yet answered: answerers look, and ends look for those of a process
+    // that goes, only when there are some.
+    _Atomic uint32_t remote_open;
+    uint32_t reserved_remote;
 } KernelPidTable;
 
 enum {
@@ -293,7 +388,6 @@ enum {
 typedef struct {
     int32_t pid;        // the process to tell
     int64_t host;       // its host process
-    int core_wait;     // this notice supplies status and the signal for a core-owned wait
     int mailbox;       // the signal is already pending in the recipient's shared mailbox
     int64_t child_receiver; // optional host wake target for SIGCHLD published in the table
     _Atomic uint32_t *events;
@@ -303,9 +397,8 @@ typedef struct {
 
 // What the host does for the table. Each member may be NULL where the host has no use for it.
 struct KernelSignalTarget;
-enum { KERNEL_CHILD_MAILBOX_ALL = 1, KERNEL_CHILD_MAILBOX_CORE_WAIT = 2 };
 typedef struct KernelProcessTableHost {
-    // Scope of SIGCHLD publication in the shared mailbox (KernelPidTable.child_signals): a
+    // Whether a child's SIGCHLD goes to the shared mailbox (KernelPidTable.child_signals): a
     // published signal's notice only wakes the recipient (KernelPidNotice.mailbox), whose host
     // hands it over with kernel_signal_receive_children, never as a signal of its own.
     int child_signal_mailbox;
@@ -322,28 +415,18 @@ typedef struct KernelProcessTableHost {
     // Tells the table what the host knows of its child processes and has not told it yet (one
     // that a host signal killed: kernel_ptable_host_exited), before a wait looks.
     void (*collect)(void *context);
-    // Wakes the waits of process `notice->pid` on notice->events and sends it the signal. Called
-    // with the lock released. A child whose end sends a signal becomes waitable once its notice
-    // went out (KERNEL_PID_NOTICE_PENDING).
+    // Wakes the waits of process `notice->pid` on notice->events. Its signal is in the table by
+    // then: queued for the process (kernel_ptable_queue_signal), or in the child mailbox
+    // (notice->mailbox), whose taker the host wakes. Called with the lock released. A child whose
+    // end sends a signal becomes waitable once its notice went out (KERNEL_PID_NOTICE_PENDING).
     void (*notify)(void *context, const KernelPidNotice *notice);
     // Ring the instance relay after a watched lifecycle event is published.
     void (*lifecycle)(void *context);
-    // Hands this process's kernel the signals that other processes sent it and that the host still
-    // holds (the Windows worker's mailbox), or that the table holds for it (child_signal_mailbox:
-    // kernel_signal_receive_children, core/task/sys_signal.h), before a wait returns the child it
-    // found: the child's SIGCHLD, which went out before the child became waitable, is then
-    // pending, as on Linux.
-    // NULL where the host hands signals over as they arrive.
+    // Hands this process's kernel the SIGCHLD the table holds for it in the child mailbox
+    // (child_signal_mailbox: kernel_signal_receive_children, core/task/sys_signal.h), before a
+    // wait returns the child it found: the child's SIGCHLD, which went out before the child
+    // became waitable, is then pending, as on Linux. NULL without a child mailbox.
     void (*receive)(void *context);
-    // Sends `signal` from the kernel (si_code SI_KERNEL, no sender) to host process `host`: what a
-    // terminal sends a group (a typed ^C, ^\ or ^Z; a hangup's SIGHUP and SIGCONT) and what an
-    // orphaned group with stopped members gets. For a vfork child that runs on a thread of its
-    // parent's host process (KERNEL_PID_VFORK), `vfork_thread` is that host thread, which takes
-    // the signal for the child (HOST_SIGNAL_VFORK); 0 otherwise. Called with the lock released.
-    void (*signal)(void *context, int64_t host, int64_t vfork_thread, int signal);
-    // Queues a kernel-generated signal for a resolved target, including from an object reaper.
-    // Called without the process-table or object lock and without a sending guest thread.
-    int64_t (*post_signal)(const struct KernelSignalTarget *target, int to_thread, const LinuxSignalfdSiginfo *info);
 } KernelProcessTableHost;
 
 // A process's view of the table: the shared records, and this host's part.
@@ -357,6 +440,14 @@ typedef struct KernelProcessTable {
     // Hosts with native process IDs can name the lock owner even during registration or after
     // the guest record is removed. Set before taking the first shared lock and reset after fork.
     int32_t lock_host;
+    // Rings the doorbell of host process `host`, whose relay then takes the signals queued for
+    // the processes it runs (kernel_ptable_queue_signal): set by the instance
+    // (kernel_local_instance_init, through its wake-ups, core/event/wake.h). NULL: nothing rings.
+    void (*ring)(struct KernelProcessTable *table, int64_t host);
+    void *ring_context;
+    // The instance's transfer blocks in this process (KernelRemoteRequest), NULL where the table is
+    // not an instance's (requests then fail with ENOSYS).
+    KernelTransferBlocks *transfers;
 } KernelProcessTable;
 
 // ---- Setting up ---------------------------------------------------------------------------------
@@ -395,19 +486,12 @@ int32_t kernel_ptable_add_process(KernelProcessTable *table, int32_t pid, int32_
 enum {
     KERNEL_CHILD_CLEAR_SIGHAND = 1, // keep explicit SIG_IGN, clear other dispositions and SIGCHLD flags
     KERNEL_CHILD_INHERIT_PARENT = 2, // inherit the creator's parent, wait owner and exit signal
-    KERNEL_CHILD_CORE_WAIT = 4, // relay host observations into core rather than waiting on the host PID
 };
 // The creator supplies the inherited process state, even if the child has a different parent.
 int32_t kernel_ptable_add_child(KernelProcessTable *table, int32_t pid, int32_t creator_tid, int exit_signal,
                                 int64_t host, unsigned options);
 // A new thread of process `tgid`: its tid, or -EAGAIN, -ESRCH.
 int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int64_t host_thread);
-// Registers collection of a native child's exit identity. The host supplies the status.
-int kernel_ptable_watch_native_exit(KernelProcessTable *table, int32_t parent, int32_t child, int64_t host,
-                                  uint64_t *identity);
-// Takes the identity once. With NULL, cancels the watch. Returns whether to post SIGCHLD.
-int kernel_ptable_take_native_exit(KernelProcessTable *table, int32_t parent, uint64_t identity,
-                                 LinuxSignalfdSiginfo *info);
 enum { KERNEL_SIGCHLD_IGNORE = 1, KERNEL_SIGCHLD_AUTOREAP = 2, KERNEL_SIGCHLD_NOSTOP = 4 };
 void kernel_ptable_sigchld(KernelProcessTable *table, int32_t pid, unsigned policy);
 int kernel_ptable_needs_child_receiver(KernelProcessTable *table, int32_t pid);
@@ -583,6 +667,77 @@ enum { KERNEL_PID_DUMPABLE_DEFAULT = 1 };
 // there says it has none, and it does nothing.
 void kernel_ptable_set_sleeping(KernelProcessTable *table, int32_t tid, uint32_t *slot, int sleeping);
 
+// ---- What system calls have to do (core/task/observe.h) -----------------------------------------
+
+// The work word of thread `tid`'s record (KernelPidRecord.work), or NULL when it has none. Takes no
+// lock: the record stays in its slot while its thread lives.
+_Atomic uint32_t *kernel_ptable_work(KernelProcessTable *table, int32_t tid);
+// Something that decides what system calls have to do changed: each thread of process `pid` (0:
+// of every process of the instance) looks again at its next call (KERNEL_WORK_REFRESH). Takes no
+// lock: a record that comes or goes meanwhile looks again in any case.
+void kernel_ptable_observe(KernelProcessTable *table, int32_t pid);
+
+// ---- ptrace (refactor/32-ptrace.md) -------------------------------------------------------------
+
+enum { KERNEL_PTRACE_TRACEME, KERNEL_PTRACE_ATTACH, KERNEL_PTRACE_SEIZE };
+// Thread `tracer` (credentials `cred`) traces thread `target` from now on, `how` says how
+// (TRACEME: `target` asks for its parent thread, `tracer` is unused), with `options`. 0, -ESRCH
+// (no such thread), -EPERM (traced already, of the tracer's own process, ending, or not allowed:
+// kernel_ptrace_may_attach). An attach sends the target SIGSTOP (as kernel_ptable_queue_signal).
+int kernel_ptable_ptrace_attach(KernelProcessTable *table, int32_t tracer, int32_t target, int how, uint32_t options,
+                                const KernelCredentials *cred);
+// The tracing of thread `target` by thread `tracer`, for a request on it: 0, or -ESRCH when it is not
+// traced by it, or (`stopped`) not in a ptrace-stop. With `stopped` the record is returned under the
+// table's lock in *out, which kernel_ptable_ptrace_done lets go of; NULL `out` only checks.
+int kernel_ptable_ptrace_get(KernelProcessTable *table, int32_t tracer, int32_t target, int stopped,
+                             KernelPtraceRecord **out);
+void kernel_ptable_ptrace_done(KernelProcessTable *table);
+// Restarts stopped thread `target` of `tracer` with `signal` (0: none) passed on, and lets it go
+// with `detach`: 0, or -ESRCH (kernel_ptable_ptrace_get).
+int kernel_ptable_ptrace_resume(KernelProcessTable *table, int32_t tracer, int32_t target, int detach, int signal);
+// Thread `tid`, when it is stopped for its tracer, looks again whether it is to stay stopped: it is
+// to end (kernel_ptrace_end). It stays stopped for the tracer, as the table sees it, until it ends.
+void kernel_ptable_ptrace_wake(KernelProcessTable *table, int32_t tid);
+// The tracing of the thread whose work word (KernelPidRecord.work) is `work`; NULL for a word that
+// is not one of the table's.
+KernelPtraceRecord *kernel_ptable_trace_of(KernelProcessTable *table, const _Atomic uint32_t *work);
+// Thread `tid` stops for its tracer with wait status `status` (and, for a signal-delivery-stop,
+// `info`; `message` for PTRACE_GETEVENTMSG): its tracer's waits see it, and its process gets
+// SIGCHLD (CLD_TRAPPED). 1 with the value of the record's `wake` as of the stop in *seen, for the
+// thread to sleep on until it moves; 0 when it is not traced (any more).
+int kernel_ptable_ptrace_stop(KernelProcessTable *table, int32_t tid, int32_t status, const LinuxSignalfdSiginfo *info,
+                              uint64_t message, uint32_t *seen);
+
+// ---- Requests to another process (core/task/remote.h) ----------------------------------------
+
+// The transfer block of thread `tid`, for the request it is about to make; NULL when it has no
+// record or the table no blocks.
+unsigned char *kernel_ptable_remote_block(KernelProcessTable *table, int32_t tid);
+// Thread `tid` makes `request` (its answerer, op, target, address and size; the input already in its
+// transfer block) and sleeps until it is answered: the result, with request->size the bytes in the
+// block now. -ESRCH when the target is not there, or (KERNEL_REMOTE_THREAD) not a thread stopped for
+// `tid`, or it goes before it answers. A signal `task` can take ends the wait with -EINTR while
+// nobody has taken the request yet (it is withdrawn); once taken, the wait goes on.
+int64_t kernel_ptable_remote_call(KernelProcessTable *table, struct KernelTask *task, int32_t tid,
+                                  KernelRemoteRequest *request);
+// The address space process `pid` has now, which an execve replaces: its process identity
+// (KernelPidRecord.identity) and the space's number (never 0), for a request of memory that must
+// be of that space and no later one (KernelRemoteRequest.space: /proc/PID/mem). 0, or -ESRCH.
+int kernel_ptable_space(KernelProcessTable *table, int32_t pid, uint64_t *identity, uint32_t *space);
+// Whether some request waits for an answerer. Takes no lock.
+int kernel_ptable_remote_waiting(KernelProcessTable *table);
+// For the answerer of `kind`: the relay of host process `host` (KERNEL_REMOTE_MEMORY; with `tid`,
+// for process `tid` alone, where the host process runs several in memories of their own), or
+// stopped thread `tid` (KERNEL_REMOTE_THREAD). Takes the first request posted for it: 1 with a copy of it
+// in *out, its slot in *slot, and its input (out->size bytes at most `capacity`) copied to `input`;
+// 0 when none waits.
+int kernel_ptable_remote_take(KernelProcessTable *table, unsigned kind, int64_t host, int32_t tid,
+                              KernelRemoteRequest *out, uint32_t *slot, void *input, size_t capacity);
+// Answers the request taken from `slot` (`taken`, as kernel_ptable_remote_take gave it) with `result`
+// and `size` bytes of `output`; nothing when its requester is gone meanwhile.
+void kernel_ptable_remote_answer(KernelProcessTable *table, uint32_t slot, const KernelRemoteRequest *taken,
+                                 int64_t result, const void *output, size_t size);
+
 // ---- Questions ----------------------------------------------------------------------------------
 
 // The parent of process `pid` (getppid): 0 for none, -ESRCH.
@@ -607,6 +762,14 @@ int kernel_ptable_darwin_listpids(KernelProcessTable *table, int32_t observer, u
 // Policy check for guest operations that already resolved their canonical process ids.
 int kernel_ptable_darwin_proc_access(KernelProcessTable *table, int32_t observer, int32_t target,
                                      unsigned operation);
+// pidfds (core/task/pidfd.h). A pidfd names process `pid`, whose allocation is `identity`: once it
+// is reaped, its wait status stays (KernelPidExit). Nothing when `pid` is no longer that process.
+void kernel_ptable_pidfd_made(KernelProcessTable *table, int32_t pid, uint64_t identity);
+// The wait status of the reaped process whose allocation was `identity`, as process `observer`
+// may have it: 0; -EREMOTE when the process was outside the observer's pid namespace; -ESRCH
+// when the table does not have it (not reaped yet, named by no pidfd, or past the last
+// KERNEL_PID_EXITS).
+int kernel_ptable_reaped_status(KernelProcessTable *table, int32_t observer, uint64_t identity, int32_t *status);
 // The ids of the processes (threads too with `threads`) from `after` up, in order, at most `max`:
 // how many. For /proc.
 int kernel_ptable_list(KernelProcessTable *table, int32_t after, int threads, int32_t *ids, int max);
@@ -690,7 +853,6 @@ typedef struct KernelSignalTarget {
     uint32_t uid, suid;
     int32_t sid;
     int32_t tgid; // its process
-    int vfork;    // a process that is a vfork child on host thread `host_thread` (KERNEL_PID_VFORK)
 } KernelSignalTarget;
 
 // The installed Sandbox policy on a caller sending to a resolved process or thread.
@@ -747,14 +909,6 @@ static inline KernelWaitSelector kernel_wait4_selector(int32_t pid) {
 // kernel_ptable_wait.
 int32_t kernel_ptable_wait_once(KernelProcessTable *table, int32_t caller, int32_t pid, int options,
                                 KernelWaitResult *out, uint32_t *events);
-// A host with both native waitable children and inline children can probe for
-// guest children without a host process while it gathers native wait events.
-int32_t kernel_ptable_wait_core(KernelProcessTable *table, int32_t caller, KernelWaitSelector selector,
-                                int options, KernelWaitResult *out);
-// A native status is owned by core even if the child still has a native process.
-static inline int kernel_pid_wait_in_core(const KernelPidRecord *record) {
-    return !record->host || record->core_wait;
-}
 // The same, sleeping until a child is ready unless KERNEL_WNOHANG: -EINTR when a signal `task`
 // can take arrives first. With KERNEL_WNOHANG it still waits for a zombie whose notice is going
 // out, since its SIGCHLD may already have arrived. Before it returns a child, the host hands over
@@ -764,14 +918,11 @@ int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, i
 
 // ---- Process groups, sessions and terminals -----------------------------------------------------
 
-// The job control operations, with the arguments of guest_jobs_apply: setpgid (target, argument
-// = pgid), getpgid and getsid (target, 0 for the caller), setsid; and, for terminal `terminal`,
-// what its ioctls and opens ask (macOS's supervisor: host/darwin/instance_jobs.c).
+// The job control operations: setpgid (target, argument = pgid), getpgid and getsid (target, 0 for
+// the caller), setsid; and, for terminal `terminal`, what its ioctls and opens ask.
 enum GuestJobOperation {
-    JOB_FORK, JOB_EXEC, JOB_GET_PARENT, JOB_GET_GROUP, JOB_GET_SESSION, JOB_SET_GROUP, JOB_SET_SESSION,
-    JOB_TTY_OPEN, JOB_TTY_PEER, JOB_TTY_LOCK, JOB_TTY_ATTACH, JOB_TTY_DETACH,
-    JOB_TTY_GET_GROUP, JOB_TTY_SET_GROUP, JOB_TTY_GET_SESSION, JOB_TTY_CURRENT, JOB_TTY_SET_SIZE,
-    JOB_TTY_GET_MODE, JOB_TTY_SET_MODE, JOB_TTY_BYTES, JOB_TTY_IDENTIFY,
+    JOB_EXEC, JOB_GET_PARENT, JOB_GET_GROUP, JOB_GET_SESSION, JOB_SET_GROUP, JOB_SET_SESSION,
+    JOB_TTY_ATTACH, JOB_TTY_DETACH, JOB_TTY_GET_GROUP, JOB_TTY_SET_GROUP, JOB_TTY_GET_SESSION, JOB_TTY_CURRENT,
 };
 
 // Returns 0 or a negative Linux errno, the answer in *value. JOB_TTY_DETACH (TIOCNOTTY) from the
@@ -781,6 +932,10 @@ int kernel_ptable_job(KernelProcessTable *table, int32_t caller, enum GuestJobOp
                       uint32_t terminal, int32_t argument, int32_t *value);
 // Terminal `terminal` hung up: it is nobody's controlling terminal any more.
 void kernel_ptable_hangup(KernelProcessTable *table, uint32_t terminal);
+// The same for a terminal whose other side went (a pseudo-terminal's master closed): the leader of
+// the session it controls gets SIGHUP and SIGCONT first, as Linux's tty_vhangup sends them
+// (tty_signal_session_leader).
+void kernel_ptable_hangup_session(KernelProcessTable *table, uint32_t terminal);
 // Sends `signal` from the kernel to the foreground group of terminal `terminal`, the controlling
 // terminal of some session (KernelProcessTableHost.signal): what a character typed at it
 // generates. Nothing when no session has it.
@@ -793,10 +948,25 @@ int kernel_ptable_terminal_background(KernelProcessTable *table, int32_t pid, ui
 // Whether process `pid` is in the foreground group of terminal `terminal`, which its session
 // controls. Takes no lock: callable from a signal handler.
 int kernel_ptable_in_foreground(const KernelProcessTable *table, int32_t pid, uint32_t terminal);
-// The vfork children that run on threads of host process `host` (KERNEL_PID_VFORK) and are in the
-// foreground group of terminal `terminal`: the host thread of each, at most `max` of them in
-// `threads`. Returns how many. Takes no lock: callable from a signal handler.
-int kernel_ptable_foreground_vfork(const KernelProcessTable *table, int64_t host, uint32_t terminal, int64_t *threads,
-                                   int max);
+
+// ---- Signals between processes ------------------------------------------------------------------
+//
+// A signal one process sends another goes through the table: it waits there for the receiver,
+// addressed by its guest pid, and the doorbell of the host process that runs the receiver rings
+// (KernelProcessTable.ring); that host process's relay takes what is queued for each process it
+// runs (kernel_signal_receive, core/task/sys_signal.h) and posts it there. The host process is
+// whichever the receiver's record names (KernelPidRecord.host): its own worker, or the worker
+// whose thread runs it as a vfork child (core/task/vfork.h). A signal for a process that moved to
+// another host process meanwhile (a vfork child's execve) waits for the new one, which takes what
+// is queued for it as it starts.
+
+// Queues `info` for guest process `pid`, for its thread `tid` (0: the process), and rings the
+// doorbell of the host process that runs it. A standard signal already queued for the same
+// receiver is not queued twice. 0, -ESRCH (no such live process), or -EAGAIN (no room: a
+// kill(2)'s signal, whose info Linux may lose, then counts as sent).
+int kernel_ptable_queue_signal(KernelProcessTable *table, int32_t pid, int32_t tid, const LinuxSignalfdSiginfo *info);
+// Takes the oldest signal queued for guest process `pid`, and the thread it is for (0: the
+// process): 1, or 0 when there is none.
+int kernel_ptable_take_signal(KernelProcessTable *table, int32_t pid, int32_t *tid, LinuxSignalfdSiginfo *info);
 
 #endif

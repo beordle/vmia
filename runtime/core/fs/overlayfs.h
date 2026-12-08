@@ -67,10 +67,22 @@
 // checks itself again when such a change came since it last did: a node without an upper layer
 // looks for one, a node with one asks the upper layer where the directory is now.
 //
-// Every call is serialized by the caller (core/'s file system calls hold the process's FD lock,
-// core/event/kernel_lock.h); the overlay keeps no lock of its own across the layers' calls, as a layer
-// that blocks drops that lock. Nodes, which the cache shares between threads, change only by
-// atomic steps.
+// ---- Threads ------------------------------------------------------------------------------------
+//
+// The threads of a process use an overlay at once (KernelFsOps.concurrent): the path calls, opening
+// and creating included, run beside each other under the process's tables held for reading
+// (core/event/kernel_lock.h); the other calls that change names hold them alone. Every layer must
+// allow the same (KernelFsOps.concurrent; kernel_overlayfs_init refuses one that does not).
+//
+// The overlay keeps no lock of its own: a layer's call may let go of the process's locks while it
+// waits (a host directory's open does), and a fork may come meanwhile, which a lock held across it
+// would leave held in the child. What the overlay shares between threads changes by atomic steps
+// instead: a node's merged layers, path and generation (installed once or swapped whole), the root's
+// layers when they are first found, and the count that names copies. What it changes in the upper
+// layer is made safe against another writer already, as it must be for processes that share a host
+// directory as their upper layer: a copy is made under a name of its own and renamed into place
+// without replacing (the second copy-up of a file gives way to the first), a directory copied up
+// that is there already is the one wanted, and a whiteout another call took away is gone as asked.
 
 #include "core/fd/files.h"
 
@@ -82,15 +94,20 @@ typedef struct {
     KernelFsLayer layers[KERNEL_OVERLAY_LAYERS_MAX]; // [0] is the upper layer, then the lower ones, top first
     unsigned count;
     uint32_t device;    // st_dev of directories (an anonymous device: major 0, this minor)
-    uint64_t copies;    // copy-ups so far, which name their hidden files
+    _Atomic uint64_t copies; // copy-ups so far, which name their hidden files
     OverlayNode *root_node; // the root directory's, which handle 0 names
 } KernelOverlayFs;
 
 extern const KernelFsOps kernel_overlayfs_ops;
 
 // Stacks `upper`, which must be writable, on `lowers` (top first). Returns 0, or -LINUX_EINVAL
-// for no lower layer or more than KERNEL_OVERLAY_LAYERS_MAX layers. The layers must outlive it.
+// for no lower layer, more than KERNEL_OVERLAY_LAYERS_MAX layers, or a layer without lookup, stat or
+// open or that is not KernelFsOps.concurrent. The layers must outlive it.
 int kernel_overlayfs_init(KernelOverlayFs *fs, KernelFsLayer upper, const KernelFsLayer *lowers, unsigned lower_count);
+// Lets go of what kernel_overlayfs_init made and what the overlay has looked up since; not of its
+// layers, which belong to whoever gave them. Nothing may use the overlay any more: no mount, open
+// file or working directory of it. The directory entry cache forgets its names.
+void kernel_overlayfs_destroy(KernelOverlayFs *fs);
 
 // The root directory, for kernel_files_mount.
 KernelFsNode kernel_overlayfs_root(const KernelOverlayFs *fs);

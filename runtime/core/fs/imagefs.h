@@ -3,13 +3,22 @@
 
 // imagefs: a read-only root file system image ("ELFROOT" pack) as a KernelFsOps (core/fs/fs.h).
 //
-// The host maps the image file and gives imagefs its bytes; imagefs reads them in place, never
-// copies or changes them and does no I/O of its own. The bytes must stay mapped, unchanged,
-// while the file system is mounted or any file of it is open. The file system is an index of the
-// image (core/fs/indexfs.h, kernel_indexfs_ops): its names, stats and link targets are kept in
-// memory once a directory is looked into, and a regular file opened is read from the image's
-// bytes. Everything imagefs keeps about an open file is that file's position, so any number of
-// threads may use the file system and its open files at once.
+// imagefs reads the image through a data source (KernelImageSource) and does no I/O of its own. The
+// first part of the image, its header, record table and string pool (everything before pool_end),
+// is in memory for as long as the file system is: the source's own bytes where it holds the whole
+// image in place (a host's mapping of the image file, a page's preloaded copy), else a copy imagefs
+// reads once as it starts. The rest, the files' contents and the link targets, is read through the
+// source as it is needed. The bytes must stay unchanged while the file system is mounted or any file
+// of it is open. The file system is an index of the image (core/fs/indexfs.h, kernel_indexfs_ops):
+// its names, stats and link targets are kept in memory once a directory is looked into, and a
+// regular file opened is read from the image. Everything imagefs keeps about an open file is that
+// file's position, so any number of threads may use the file system and its open files at once.
+//
+// The sources today hold the whole image in memory (kernel_imagefs_init: the native hosts map the
+// image file, the wasm host is handed it preloaded). The interface is the one a source that fetches
+// the image a block at a time (HTTP Range requests in a browser, refactor/34-wasm.md section 8.2)
+// takes; what such a source will need beyond it, a read that waits for a block that is not there
+// yet, is said at KernelImageSource.read.
 //
 // ---- Image format -----------------------------------------------------------------------------
 //
@@ -65,28 +74,61 @@
 
 #include <stddef.h>
 
+// Where an image's bytes come from. Used from any thread at once (the file system is concurrent).
+typedef struct KernelImageSource {
+    // Copies `length` bytes at image offset `offset` (in bounds: imagefs checked the image) to
+    // `out`. 0, or a negative Linux errno, which the read that needed them returns.
+    //
+    // A source that fetches the image as it is read will answer -LINUX_EAGAIN for bytes it does not
+    // have yet, and give a queue (core/event/waiter.h) it notifies when they come: the read then
+    // parks on it (core/event/park.h) and runs again. Not yet: no source answers so today, and the
+    // file reads that would park (read, the program loader's) are not opened to parking.
+    int (*read)(void *context, uint64_t offset, void *out, size_t length);
+    void *context;
+    // The whole image in place, `size` bytes, or NULL where the source holds it elsewhere. With it
+    // imagefs reads its first part in place, and a loader may take a file's contents without a
+    // copy (kernel_imagefs_contents).
+    const unsigned char *bytes;
+    uint64_t size; // the image's
+} KernelImageSource;
+
 // Starts with its index: a pointer to a KernelImageFs is the file system that kernel_indexfs_ops
 // mounts (KernelIndexFs).
 typedef struct {
     KernelIndexFs index;
+    KernelImageSource source;
+    // The image's first part in memory, its header to pool_end: the source's bytes, or `copy`.
     const unsigned char *bytes;
-    size_t size;
+    unsigned char *copy;
+    size_t size;        // the image's
     size_t count;       // records
     size_t record_size; // 24 (ELFROOT1), 32 (ELFROOT2) or 40 (ELFROOT3)
+    // The host's handle of the image file (MmSource.host_file: what a private mapping of it maps),
+    // -1 for none (kernel_imagefs_init): with one, a regular file's bytes are that file's from their
+    // offset (KernelFileOps.backing), which the loader maps instead of copying where they lie as its
+    // host maps (core/task/image.h). The host sets it after kernel_imagefs_init, and keeps it open while
+    // the file system is mounted.
+    int64_t host_file;
 } KernelImageFs;
 
 // Checks the whole image (the format above, every offset and length in bounds) and makes `fs` the
-// file system it holds. Returns 0, -LINUX_ENOEXEC when `bytes` is not an image, or -LINUX_EINVAL
-// when it is a malformed one.
+// file system it holds, read through `source`, which the caller keeps (and keeps working) while the
+// file system is there. Returns 0, -LINUX_ENOEXEC when the source holds no image, -LINUX_EINVAL
+// when it holds a malformed one, or the source's error.
+int kernel_imagefs_open(KernelImageFs *fs, const KernelImageSource *source);
+// kernel_imagefs_open of a source that is `size` bytes in memory at `bytes` (a host's mapping of
+// the image file, or a copy it was handed).
 int kernel_imagefs_init(KernelImageFs *fs, const void *bytes, size_t size);
-// Lets go of what the index holds; the bytes stay the host's.
+// Lets go of what the index holds, and of imagefs's copy of the first part; the source stays the
+// host's.
 void kernel_imagefs_destroy(KernelImageFs *fs);
 
 // The root directory, for kernel_files_mount with kernel_indexfs_ops.
 KernelFsNode kernel_imagefs_root(const KernelImageFs *fs);
 
-// The contents of `file` when it is an open regular file of an imagefs: a range of the image, so
-// that a host can map or load it without copying. Returns 0, or -LINUX_EINVAL for any other file.
+// The contents of `file` when it is an open regular file of an imagefs whose source holds the image
+// in place: a range of the image, so that a host can map or load it without copying. Returns 0, or
+// -LINUX_EINVAL for any other file (the caller reads it instead).
 int kernel_imagefs_contents(const GuestFdResource *file, const void **bytes, size_t *size);
 
 #endif

@@ -17,6 +17,7 @@
 // There is no engine that runs guest code directly on the host CPU: one would see every
 // instruction unfiltered, so it could enforce no instruction policy and stop at no safe point.
 
+#include "core/util/debug_options.h"
 #include <signal.h>
 #include <stdint.h>
 
@@ -27,6 +28,10 @@
 #include "../../engine/shadow/x86_64.h"
 #include "memory.h"
 
+struct Instance;
+struct KernelCodeShare;
+struct KernelProcessTable;
+
 // One guest thread. While it runs, the GS base points here, and translated code finds the engine's
 // thread state through `self` and `engine_state`, at the offsets of arch/x86_64/shadow_abi.h
 // (X86_THREAD_BLOCK_*). The worker's own fields fill the bytes below them.
@@ -34,7 +39,7 @@ typedef struct LinuxGuestThread {
     union {
         struct {
             uint64_t guest_fs; // the guest's TLS pointer, as arch_prctl(ARCH_SET_FS) last set it
-            uint32_t *clear_child_tid;
+            uint64_t clear_child_tid; // CLONE_CHILD_CLEARTID's word, a guest address; 0 for none
             uint32_t tid;
             // Kicked and not at its safe point yet: host calls fail with EINTR
             // (linux_thread_host_call). Set by linux_thread_kick, cleared at the safe point.
@@ -51,6 +56,9 @@ typedef struct LinuxGuestThread {
     // handler (core/syscall_fast.h): the worker's to set before attach or clone hands the thread
     // to the engine.
     struct KernelTask *task;
+    // A guest window's words (arch/x86_64/shadow_abi.h, X86_WINDOW_WORD_*) in the slot and reg
+    // variants (--debug window-variant), which find them through GS: the engine's.
+    uint64_t window_words[X86_WINDOW_WORDS];
 } LinuxGuestThread;
 
 // Answers one guest system call on the guest thread, on a host stack. The engine hands over the
@@ -77,20 +85,30 @@ typedef void (*LinuxSafePoint)(LinuxGuestThread *thread, GuestContext *regs, con
 
 typedef struct {
     LinuxSyscallHandler handler;
-    // The guest's memory, which the engine reads under its read lock when it translates code.
-    // Guest memory lies in [space->low, space->high); host memory lies above it.
-    LinuxAddressSpace *space;
     X86InsnPolicy insn_policy;
     LinuxSafePoint safe_point;
     // The worker's handler for the host signals the engine keeps for faults (SIGSEGV, SIGBUS,
     // SIGILL, SIGFPE, SIGTRAP) when a process sent one rather than a fault raised it.
     void (*sent_signal)(int signal, siginfo_t *info, void *context);
+    // The instance's shared translations (core/instance/code_share.h), their index, and the process
+    // table whose lock words guard them: with the shared banks (linux_shadow_share_reserve), the
+    // engine shares translations with the instance's other processes. NULL: it does not.
+    struct KernelCodeShare *code_share;
+    struct KernelCodeShareArea *code_share_area;
+    struct KernelProcessTable *processes;
+    // The instance, whose image table names the program images whose code is shared
+    // (core/task/image.h, kernel_image_identity).
+    struct Instance *instance;
 } LinuxEngineConfig;
 
 // A program loaded into guest memory, ready to start (worker.c, and execve).
 typedef struct {
     uint64_t entry, sp;
 } LinuxProgram;
+
+// The engine of one guest address space (LinuxEngine.open): what it made of the code in that
+// memory. Every guest thread runs in one (attach), and a clone runs in its parent's.
+typedef struct LinuxEngineSpace LinuxEngineSpace;
 
 // Each guest thread runs on a host thread. Engine code and the kernel layer run on a dispatch
 // stack the worker gives the thread (attach), not on the guest's stack.
@@ -99,20 +117,34 @@ typedef struct {
     // Checks that the host supports the engine and installs its signal handlers. Returns NULL or
     // a message saying what is missing.
     const char *(*init)(const LinuxEngineConfig *config);
-    // Makes the calling host thread run `thread`, with its engine code on the 16-byte aligned
-    // stack ending at `dispatch_top`. Returns 0 or a negative Linux errno.
-    int (*attach)(LinuxGuestThread *thread, void *dispatch_top);
-    // At execve, once the calling thread is the process's only one and before the old program's
-    // memory goes: drops everything the engine made of the old program, at once rather than as
-    // its memory goes.
-    void (*exec)(void);
-    // Starts `program` on `thread`, in the state Linux starts a process. Also execve's: the
-    // thread's earlier state is dropped. Does not return.
-    void (*enter)(LinuxGuestThread *thread, const LinuxProgram *program);
+    // Starts the engine of `space`, the memory of a guest process, which the engine reads under its
+    // read lock when it translates code; guest memory lies in [space->low, space->high), host
+    // memory above it. Returns NULL with the engine's in *engine, or a message saying what failed.
+    const char *(*open)(LinuxAddressSpace *space, LinuxEngineSpace **engine);
+    // Makes the calling host thread run `thread` in `engine`, with its engine code on the 16-byte
+    // aligned stack ending at `dispatch_top`. Returns 0 or a negative Linux errno.
+    int (*attach)(LinuxGuestThread *thread, LinuxEngineSpace *engine, void *dispatch_top);
+    // At execve, once the calling thread is its process's only one and before the old program's
+    // memory goes: drops everything `engine` made of the old program, at once rather than as its
+    // memory goes.
+    void (*exec)(LinuxEngineSpace *engine);
+    // Gives `thread` the state Linux starts a process in at `program`; its earlier state is
+    // dropped. Before the thread first runs, resume then starts it. In execve, `regs` are those of
+    // the call (GuestSyscall.regs), which the handler returns with: they become the new state too,
+    // and the thread goes on from the call into the new program as from any other call.
+    void (*start)(LinuxGuestThread *thread, const LinuxProgram *program, GuestContext *regs);
     // During a clone system call of `parent`: gives `child` the parent's guest state with clone
     // returning 0 there, on `stack` (the parent's when 0). Returns 0 or a negative Linux errno.
     int (*clone)(LinuxGuestThread *parent, LinuxGuestThread *child, uint64_t stack);
-    // Continues `thread` (attached on this host thread) from the state clone or restore gave it.
+    // During a fork system call of `parent` that makes a child in this host process, in an address
+    // space of its own (refactor/22-single-process.md, section 15): gives `child` the parent's guest
+    // state with fork returning 0 there, on `stack` (the parent's when 0), in `space`, the child's
+    // engine. 0 or a negative Linux errno.
+    int (*fork)(LinuxGuestThread *parent, LinuxGuestThread *child, LinuxEngineSpace *space, uint64_t stack);
+    // The guest process of `space` ended while the host process goes on, and none of its threads
+    // runs: `space` drops what it made, before the memory goes; open may hand it out again.
+    void (*close)(LinuxEngineSpace *space);
+    // Continues `thread` (attached on this host thread) from the state start, clone or restore gave it.
     // Does not return.
     void (*resume)(LinuxGuestThread *thread);
     // A snapshot's restore (core/snapshot/snapshot.h): gives `thread`, attached on this host thread, the
@@ -121,6 +153,11 @@ typedef struct {
     int (*restore)(LinuxGuestThread *thread, const unsigned char *record, size_t size);
     // Releases what attach and clone allocated, once the thread runs no more guest code.
     void (*detach)(LinuxGuestThread *thread);
+    // In the child of a host fork, once the engine's own fork handler has made the calling thread
+    // the only one it runs: `thread` ran on another host thread of the parent, which the child does
+    // not have (Linux's fork copies the calling thread alone). Releases what attach and clone
+    // allocated for it, as detach would, without touching any host thread.
+    void (*forget)(LinuxGuestThread *thread);
     // Brings `thread`, attached on another host thread or this one, to its safe point soon.
     // Async-signal-safe.
     void (*kick)(LinuxGuestThread *thread);
@@ -130,15 +167,59 @@ typedef struct {
     // arch_prctl(2) of `thread`, in its system call: the FS base it sets is the thread's guest_fs
     // afterwards. Returns what the call returns.
     int64_t (*arch_prctl)(LinuxGuestThread *thread, uint64_t code, uint64_t argument);
+    // The FS and GS bases of `thread`, the calling one, read into `base` or (`set`) set from it
+    // (GUEST_THREAD_BASES); the FS base set is its guest_fs afterwards.
+    void (*thread_bases)(LinuxGuestThread *thread, int set, uint64_t base[2]);
+    // Optional: an executable private mapping of a file was made (linux_shadow_mapped_file).
+    void (*mapped_file)(LinuxEngineSpace *engine, uint64_t start, uint64_t size, uint64_t offset,
+                        const X86FileIdentity *file);
 } LinuxEngine;
 
 extern const LinuxEngine linux_shadow_engine;
+// The interpreter (host/linux/interp_x86_64.c; --debug interp): guest code runs through the IR's
+// x86-64 front end and interpreter (refactor/37-ir.md), what the WebAssembly worker runs, so that
+// it can be tried and compared here. For x86-64-v2 guests (--cpu x86-64-v2) at their own addresses
+// (no guest window); it neither shares translations nor restores snapshots.
+extern const LinuxEngine linux_interp_engine;
+// The x86-64 shadow engine of `space` may share the translations of [start, start + size), a private
+// executable mapping of `file` from `offset`, with the instance's other processes (engine/shadow/x86_64.h,
+// x86_shadow_mapped_file).
+void linux_shadow_mapped_file(LinuxEngineSpace *space, uint64_t start, uint64_t size, uint64_t offset,
+                              const X86FileIdentity *file);
+
+// The banks in which the instance's processes share translations (engine/shadow/x86_64.h,
+// X86SharedBanks), made by the instance's first worker before it forks anything, at the same
+// address in every worker that descends from it; LinuxEngineConfig.code_share then shares through
+// them. Not for a restored process, whose memory may need the addresses. --debug shadow-no-share:
+// none, and the processes translate each for itself.
+//
+// With them, what an earlier instance of the same `program` (the instance's first, as the worker was
+// asked to run it) kept of its shared translations goes back into them and into `area`, the
+// instance's index (refactor/30-persistent-translations.md): its processes then adopt those blocks
+// instead of translating them. The file is in `settings->cache_directory`, and is this program's
+// in this root (`settings->root`, the host directory that is the guest's root).
+typedef struct {
+    const char *cache_directory; // NULL: nothing is taken, and nothing kept
+    const char *root;
+} LinuxShadowShare;
+void linux_shadow_share_reserve(const char *program, const LinuxShadowShare *settings, struct KernelCodeShareArea *area);
+
+// The Linux engine's debugging switches (core/util/debug_options.h).
+extern const DebugOptionInfo linux_shadow_debug_options[];
+extern const DebugOptionInfo linux_interp_debug_options[];
+// The instance's first process ends: it keeps the instance's shared translations for later
+// instances of its program, when it has more than it took (above). Nothing for a process without the
+// shared banks.
+void linux_shadow_share_keep(void);
 
 // Shared by the engines' attach: makes `thread` this host thread's guest thread and gives it a
 // signal stack. Returns 0 or a negative Linux errno.
 int linux_thread_prepare(LinuxGuestThread *thread);
 // Undoes linux_thread_prepare on this host thread; nothing for a thread it did not prepare.
 void linux_thread_release(LinuxGuestThread *thread);
+// Frees what linux_thread_prepare allocated for `thread`, which another host thread prepared and
+// which is not in this process any more (LinuxEngine.forget): this thread's own state is untouched.
+void linux_thread_forget(LinuxGuestThread *thread);
 // The guest thread running on this host thread; NULL on host threads. For C code, which always
 // runs with the host's FS base.
 LinuxGuestThread *linux_thread_current(void);

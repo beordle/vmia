@@ -29,8 +29,11 @@
 #include "../../arch/aarch64/shadow_emit.h"
 #include "../../arch/aarch64/store_decode.h"
 #include "core/event/kernel_lock.h"
+#include "core/util/debug_options.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
+#include "share.h"
+#include "share_aot.h"
 
 // ---- The engine (aarch64.c) and what its host provides ---------------------------------------
 //
@@ -64,7 +67,9 @@ typedef struct {
     // mapping (Windows). Zero: the change itself sets the pages' protection (macOS).
     int restore_on_invalidate;
     // `size` bytes of memory for a bank of code, readable, writable and executable (through
-    // write_code), or NULL; and gives it back.
+    // write_code), or NULL; and gives it back. NULL itself for a host that cannot generate code
+    // (iOS, a W^X policy): the engine runs the threaded tier (arch/aarch64/threaded.h), and
+    // calls none of allocate_code, release_code, write_code and patch_code.
     void *(*allocate_code)(size_t size);
     void (*release_code)(void *address, size_t size);
     // Writes `size` bytes of code at `destination` in a bank and makes the CPU see them.
@@ -106,7 +111,95 @@ typedef struct {
     // The guest cannot go on at `guest_pc`: the process dies as of the Linux signal `signal`, with
     // `reason` reported. Does not return.
     void (*fatal)(uint64_t guest_pc, uint64_t address, int signal, const char *reason) __attribute__((noreturn));
+    // The guest window `memory` is in (arch/window.h; refactor/22-single-process.md, sections 13
+    // and 14), NULL for none, as memory->window: the engine translates its code for the window
+    // (AArch64TranslateRequest.window, aarch64_shadow_window_mode), each thread it attaches runs with
+    // x27 (fixed_bias) the window's base, or a chunked window's delta table, and with SP the host
+    // address of the guest's stack pointer, which the engine converts at its boundary
+    // (aarch64_shadow_save_context, aarch64_shadow_load_context; aarch64_guest_sp). Not with
+    // *fixed_bias other than 0 (the low window of fixed programs): the window holds them.
+    const GuestWindow *window;
+    // Optional: a fault a worker left for the thread's safe point (aarch64_shadow_defer_fault),
+    // with the host's lock held and the thread's registers in its state, at the guest's address
+    // (aarch64_shadow_fault_address): the worker raises it in the guest. A worker that defers none
+    // leaves it NULL.
+    void (*fault)(AArch64ThreadState *state, int signal, int code, uint64_t guest_address);
+    // The instance's shared banks (engine/shadow/share.h, ShadowSharedBanks), NULL where the engine
+    // does not share translations ("Shared translations" below). Read as the engine starts: an
+    // engine keeps the banks it started with (aarch64_shadow_rebind does not change them). The
+    // banks' code is written through write_code and patch_code as a bank's own is, which the host
+    // makes reach the one copy every view runs; a bank's header (its first
+    // SHADOW_SHARED_HEADER_BYTES) is the engine's own, there.
+    const ShadowSharedBanks *shared;
+    // Optional: the thread is to end (KernelTask.exiting: another thread's execve ends it, or its
+    // process ends alone, refactor/22-single-process.md, section 15), found at its safe point with
+    // the host's lock held: the host ends it there, as a system call's GUEST_EXIT_THREAD would, and
+    // does not return. NULL: the thread runs on until it next reaches the kernel.
+    void (*ended)(AArch64ThreadState *state) __attribute__((noreturn));
 } AArch64ShadowHost;
+
+// ---- Shared translations (aarch64.c, "Shared translations"; refactor/27-shared-translations.md,
+// section 15) ---------------------------------------------------------------------------------------
+//
+// The guest processes of an instance share the translations of 1 KiB units of code that is the same
+// in all of them: a program image or a file mapped privately, executable and not writable, unchanged
+// since it was mapped (share.h, "What an engine keeps"). Such a unit is translated once, into the
+// instance's shared banks, and published in the instance's index (the same one, and the same keys,
+// as the x86-64 engine's: share.h), with what the engine needs to keep it (its offsets, its stubs'
+// guest pcs, its digest) after its code; an engine that misses the unit adopts it from there. Units
+// are shared only where their code names no host address: in a guest window (whose code keeps
+// guest addresses and relative branches only), or without one where the guest's addresses are the
+// host's (no low window of fixed programs); and in a view of the banks only in a window. The
+// fingerprint says which (the window's mode and chunk size, the CPU model and the instruction set
+// the guest is held to).
+//
+// A direct branch or an inline target site of shared code is linked only to a shared unit of the
+// same region, which is the same translation at the same offset of every view; nothing else is
+// ever written into shared code for one process. A process that changes code of a region it joined
+// (mprotect and a write, a new mapping over it) leaves sharing until its next program, its other
+// processes not affected.
+//
+// - aarch64_shadow_mapped_file, aarch64_shadow_mapped_images: what a worker reports of the guest's
+//   mappings, as engine/shadow/x86_64.h's x86_shadow_mapped_file and x86_shadow_mapped_images say,
+//   with the host's lock held.
+// - aarch64_shadow_fork_space: `child`, the engine of a fork child's address space (a copy of
+//   `parent`'s, which no thread runs yet), starts from what `parent` recorded of the code it may
+//   share, as x86_shadow_fork_space does; the child adopts the parent's units from the index as it
+//   runs them. With the host's lock held, before the child's first thread.
+//
+// Made ahead of time (refactor/32-no-jit.md, M5; share_aot.h). With ShadowSharedBanks.aot, the
+// engine looks a unit up in that image first and runs its translation where the host mapped it,
+// writing nothing into it (aarch64.c, "Shared translations"); its statistics count those units in
+// aot_adopted, and in translated_pages only the units it translated itself.
+// - aarch64_shadow_mapped_content: as aarch64_shadow_mapped_file, of a file the host knows by its
+//   content (share.h, ShadowContentIdentity): the only regions an image made ahead of time has.
+// - aarch64_shadow_profile: the units of such regions the engine keeps now (the code that ran since
+//   its program started, as it translates or adopts a unit as it first runs it), each in out[i]
+//   while i < max; their count. What a profile is made of (share_aot.h, shadow_aot_profile_format).
+typedef struct AArch64ShadowSpace AArch64ShadowSpace;
+void aarch64_shadow_mapped_file(AArch64ShadowSpace *engine, uint64_t start, uint64_t size, uint64_t offset,
+                                const ShadowFileIdentity *file);
+void aarch64_shadow_mapped_content(AArch64ShadowSpace *engine, uint64_t start, uint64_t size, uint64_t offset,
+                                   const ShadowContentIdentity *content);
+void aarch64_shadow_mapped_images(AArch64ShadowSpace *engine, uint64_t start, uint64_t size);
+size_t aarch64_shadow_profile(AArch64ShadowSpace *engine, ShadowAotProfileUnit *out, size_t max);
+void aarch64_shadow_fork_space(AArch64ShadowSpace *child, AArch64ShadowSpace *parent);
+
+// The AARCH64_WINDOW_* mode code of guest window `window` is translated for: none for NULL or no
+// window; AARCH64_WINDOW_CHUNKED for a chunked one; AARCH64_WINDOW_LINEAR_4G for a linear one of
+// exactly 4 GiB, which then holds every access the guest makes; AARCH64_WINDOW_LINEAR for any
+// other linear one.
+static inline int aarch64_shadow_window_mode(const GuestWindow *window) {
+    if (!window || !guest_window_active(window)) return AARCH64_WINDOW_NONE;
+    if (guest_window_chunked(window)) return AARCH64_WINDOW_CHUNKED;
+    return window->size == GUEST_WINDOW_ALIGN ? AARCH64_WINDOW_LINEAR_4G : AARCH64_WINDOW_LINEAR;
+}
+
+// The engine's debugging switches (core/util/debug_options.h), which a worker lists:
+//  (or threaded-only) runs the threaded tier (arch/aarch64/threaded.h) on a host that
+// can generate code, as an engine whose host cannot (allocate_code NULL) always does
+// (refactor/32-no-jit.md, section 4.1). Read as the engine starts.
+extern const DebugOptionInfo aarch64_shadow_debug_options[];
 
 // What the engine counts, for the host's statistics.
 typedef struct {
@@ -122,23 +215,35 @@ typedef struct {
     // The counting build's counts (AARCH64_SHADOW_COUNTERS), of the threads that left translated
     // code since.
     uint64_t counts[AARCH64_COUNT_KINDS];
+    // Shared translations (share.h): units adopted and published, exits, and the rest.
+    ShadowShareStats share;
 } AArch64ShadowStats;
 
-extern AArch64ShadowStats aarch64_shadow_stats;
+// The engine of one guest address space: what it translated of the guest code in host->memory, and
+// the threads that run it (AArch64ThreadState.engine). The host's calls name it, or a thread that
+// runs in it.
+typedef struct AArch64ShadowSpace AArch64ShadowSpace;
+
+// What the engine counted so far.
+const AArch64ShadowStats *aarch64_shadow_stats(const AArch64ShadowSpace *engine);
 // The statistics as one line of `name=value` words, for the hosts' reports: its length (at most
 // size - 1), NUL-terminated in `out`.
-size_t aarch64_shadow_format_stats(char *out, size_t size);
+size_t aarch64_shadow_format_stats(AArch64ShadowSpace *engine, char *out, size_t size);
 
-// Before anything else; `host` stays the host's, and is read as it is when used.
-void aarch64_shadow_init(const AArch64ShadowHost *host);
-// The table translated code looks pages up in, for AArch64ThreadState.table_base.
-uintptr_t aarch64_shadow_table(void);
+// Starts the engine of host->memory, before anything else for it; `host` stays the host's, and
+// is read as it is when used. NULL when there is no memory for it.
+AArch64ShadowSpace *aarch64_shadow_init(const AArch64ShadowHost *host);
+// The thread of `state` runs in `engine` from now on: its table_base is the engine's table, which
+// translated code looks pages up in; in a guest window (AArch64ShadowHost.window) its window and
+// fixed_bias are the window's. Before the thread's SP is set (aarch64_set_guest_sp), which is the
+// window's host address from then on.
+void aarch64_shadow_thread_attach(AArch64ShadowSpace *engine, AArch64ThreadState *state);
 // The translation of guest pc `guest_pc`, translating its page if need be, with the host's lock
 // held; 0 when it is not guest code. With `state`, the thread has seen every translation so far.
 // A translation is made with the host's lock let go (engine/shadow/aarch64.c, "Translating outside
 // the lock"): what the caller found out under the lock before the call is to be found out again
 // after it.
-uintptr_t aarch64_shadow_enter_locked(AArch64ThreadState *state, uint64_t guest_pc);
+uintptr_t aarch64_shadow_enter_locked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t guest_pc);
 // The thread exits, with the host's lock held: the engine takes back what it kept for it (its code
 // spaces). It must not enter translated code again.
 void aarch64_shadow_thread_exit(AArch64ThreadState *state);
@@ -148,10 +253,10 @@ void aarch64_shadow_thread_exit(AArch64ThreadState *state);
 void aarch64_shadow_leave_locked(AArch64ThreadState *state);
 // Guest memory [start, start + size) changes (core/task/exec_hooks.h): its translations, watches and
 // patched branches to it go, and with them all of shared code.
-void aarch64_shadow_invalidate(uint64_t start, size_t size);
+void aarch64_shadow_invalidate(AArch64ShadowSpace *engine, uint64_t start, size_t size);
 // Copy bytes from a host buffer into a validated guest range under the process lock. Only the
 // affected executable pages (including aliases of the same backing object) are unpublished.
-size_t aarch64_shadow_copy_out(const GuestMemory *memory, const GuestRegion *region, GuestAddress dst,
+size_t aarch64_shadow_copy_out(AArch64ShadowSpace *engine, const GuestMemory *memory, const GuestRegion *region, GuestAddress dst,
                                const void *src, size_t size);
 // The store a write fault is at, as the host saw it, for the engine to replay it (write_guest): the
 // instruction at the faulting host pc, the host's registers there (arch/aarch64/store_decode.h;
@@ -172,25 +277,62 @@ typedef struct {
 // the page's translations and makes it writable again (AARCH64_WRITE_RETRY: the host runs the
 // store again). 0: the fault is the guest's.
 enum { AARCH64_WRITE_RETRY = 1, AARCH64_WRITE_REPLAYED = 2 };
-int aarch64_shadow_write_fault(uint64_t guest_addr, AArch64WriteFault *fault);
+int aarch64_shadow_write_fault(AArch64ShadowSpace *engine, uint64_t guest_addr, AArch64WriteFault *fault);
 // Host write scopes (core/task/exec_hooks.h, host_block and host_unblock): while a host thread writes
 // guest memory itself, no page is watched.
-void aarch64_shadow_host_enter(void);
-void aarch64_shadow_host_leave(void);
-void aarch64_shadow_host_block(void);
-void aarch64_shadow_host_unblock(void);
+void aarch64_shadow_host_enter(AArch64ShadowSpace *engine);
+void aarch64_shadow_host_leave(AArch64ShadowSpace *engine);
+void aarch64_shadow_host_block(AArch64ShadowSpace *engine);
+void aarch64_shadow_host_unblock(AArch64ShadowSpace *engine);
 // The guest pc whose translation starts at `host_pc`, if one does (a safe point may interrupt
 // there); *in_bank, when given, is set when `host_pc` is in a bank at all.
-int aarch64_shadow_find_exact(uintptr_t host_pc, uint64_t *guest_pc, int *in_bank);
+int aarch64_shadow_find_exact(AArch64ShadowSpace *engine, uintptr_t host_pc, uint64_t *guest_pc, int *in_bank);
 // The guest pc of the translated code at `host_pc`, if it is translated code.
-int aarch64_shadow_find(uintptr_t host_pc, uint64_t *guest_pc);
+int aarch64_shadow_find(AArch64ShadowSpace *engine, uintptr_t host_pc, uint64_t *guest_pc);
+// The guest address of a fault of the guest instruction at `guest_pc` that the host reported at
+// host address `host_address`, with the thread's registers in `state` as they were before the
+// instruction (a safe point's): without a guest window, `host_address`; in one, the guest address
+// of a host address the window holds (its chunks' slots, its linear reservation), else the address
+// the instruction names (arch/aarch64/access_decode.h), as a chunked window's access of a chunk
+// without a slot faults at an address of the host's (GUEST_WINDOW_NO_CHUNK, the tables' guard), and
+// a 4 GiB one's keeps only the low 32 bits. With the host's lock held.
+uint64_t aarch64_shadow_fault_address(AArch64ShadowSpace *engine, const AArch64ThreadState *state, uint64_t guest_pc,
+                                      uint64_t host_address);
+// A worker's fault handler took a fault of the thread's translated code, whose guest address may not
+// be the host's (a guest window): it leaves the fault for the thread's safe point, where the
+// engine makes its address the guest's (aarch64_shadow_fault_address) and hands it to
+// AArch64ShadowHost.fault, and steers the thread to aarch64_shadow_async_signal_trampoline at the
+// guest pc of the instruction (aarch64_shadow_find), which takes it there. Async-signal-safe.
+static inline void aarch64_shadow_defer_fault(AArch64ThreadState *state, int signal, int code, uint64_t host_address) {
+    state->fault_code = code;
+    state->fault_address = host_address;
+    state->fault_signal = signal;
+}
 // A new program (execve): retire every translation and release the banks after their last user.
-void aarch64_shadow_reset(void);
-// In the child of a fork whose banks did not survive it (macOS's MAP_JIT): the engine starts over,
-// in a host write scope when `host_writes`.
-void aarch64_shadow_forked(int host_writes);
+void aarch64_shadow_reset(AArch64ShadowSpace *engine);
 
-// regs->v points at state->saved_v: the vector registers are not copied.
+// Several guest processes in one host process (refactor/22-single-process.md, section 15), the same
+// three as engine/shadow/x86_64.h's, with the host's lock held:
+// - aarch64_shadow_thread_fork: the first thread of a fork child in another address space takes the
+//   guest state of `parent` at its system call, x0 0 (fork's result in the child), SP `sp` (the
+//   parent's when 0), and runs in `engine`, the child's: its window and x27 are the child's
+//   (aarch64_shadow_thread_attach), and SP the child window's host address. Where it goes on (the
+//   pc after the call) is the host's, as for a clone.
+// - aarch64_shadow_close: the guest process of `engine` ended: everything it translated goes
+//   (aarch64_shadow_reset). No thread runs in it.
+// - aarch64_shadow_rebind: the closed `engine` becomes the engine of host->memory and host->window,
+//   another process's, as aarch64_shadow_init would make one, keeping what it allocated.
+void aarch64_shadow_thread_fork(AArch64ThreadState *child, const AArch64ThreadState *parent,
+                                AArch64ShadowSpace *engine, uint64_t sp);
+void aarch64_shadow_close(AArch64ShadowSpace *engine);
+void aarch64_shadow_rebind(AArch64ShadowSpace *engine, const AArch64ShadowHost *host);
+// In the child of a fork whose banks did not survive it (macOS's MAP_JIT): the engine starts over,
+// in a host write scope when `host_writes`. It shares no translations any more: the host gives a
+// new process's engine its banks.
+void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes);
+
+// regs->v points at state->saved_v: the vector registers are not copied. SP is the guest's (in a
+// window, saved_sp is its host address: aarch64_guest_sp).
 static inline void aarch64_shadow_save_context(GuestContext *regs, AArch64ThreadState *state, uint64_t pc) {
     state->context_pc = pc;
     for (int index = 0; index < 31; ++index) regs->x[index] = state->saved_x[index];
@@ -198,7 +340,7 @@ static inline void aarch64_shadow_save_context(GuestContext *regs, AArch64Thread
     regs->x[26] = state->virt_x[1];
     regs->x[27] = state->virt_x[2];
     regs->x[28] = state->virt_x[3];
-    regs->sp = state->saved_sp;
+    regs->sp = aarch64_guest_sp(state);
     regs->pc = pc;
     regs->pstate = state->saved_nzcv & UINT64_C(0xf0000000);
     regs->orig_x0 = regs->x[0];
@@ -212,14 +354,14 @@ static inline void aarch64_shadow_save_context(GuestContext *regs, AArch64Thread
 // restarted call, a new thread or program) switches the guest's stack or its calls, which the
 // thread's return stack no longer follows: it starts over.
 static inline uint64_t aarch64_shadow_load_context(AArch64ThreadState *state, const GuestContext *regs) {
-    if (regs->pc != state->context_pc || regs->sp != state->saved_sp) aarch64_return_stack_clear(state);
+    if (regs->pc != state->context_pc || regs->sp != aarch64_guest_sp(state)) aarch64_return_stack_clear(state);
     state->context_pc = regs->pc;
     for (int index = 0; index < 31; ++index) state->saved_x[index] = regs->x[index];
     state->virt_x[0] = regs->x[18];
     state->virt_x[1] = regs->x[26];
     state->virt_x[2] = regs->x[27];
     state->virt_x[3] = regs->x[28];
-    state->saved_sp = regs->sp;
+    aarch64_set_guest_sp(state, regs->sp);
     state->saved_nzcv = regs->pstate & UINT64_C(0xf0000000);
     state->saved_fpsr = regs->fpsr;
     state->saved_fpcr = regs->fpcr;
@@ -229,7 +371,7 @@ static inline uint64_t aarch64_shadow_load_context(AArch64ThreadState *state, co
 
 // A thread of a snapshot (core/snapshot/snapshot.h): its registers from `record`, GuestAbi.context_encode's
 // record of them, and its thread pointer (TPIDR_EL0) `tls`. The rest of the state (dispatch stack,
-// table, fixed_bias) is the worker's, set before. Returns 0 and the guest pc to start at in *pc, or
+// table, fixed_bias, a window: aarch64_shadow_thread_attach) is the worker's, set before. Returns 0 and the guest pc to start at in *pc, or
 // a negative Linux errno for a damaged record.
 // Mirror: engine/shadow/x86_64.c:x86_shadow_thread_restore
 static inline int aarch64_shadow_thread_restore(AArch64ThreadState *state, const unsigned char *record, size_t size,
@@ -275,6 +417,7 @@ static inline int aarch64_shadow_trap_signal(KernelTask *task, AArch64ThreadStat
     task->regs = &regs;
     kernel_signal_fault(task, SIGILL_, ILL_ILLOPN_, pc);
     int delivered = task->regs == NULL; // kernel_signal_fault takes the registers when it delivers
+    if (delivered) kernel_signal_park(task, &regs); // a tracer's stop
     task->regs = NULL;
     kernel_lock_release(task);
     if (!delivered) return -1;

@@ -19,10 +19,9 @@
 #include "core/event/waiter.h"
 
 typedef struct {
-    GuestFdTable *table;          // where TIOCGPTPEER puts the terminal it opens
+    GuestFdTable *table;          // where TIOCGPTPEER puts the terminal it opens, for a call of no task
     const KernelBlockHooks *block; // dropped while a host file waits
     int broker;                   // the launcher's channel (process.h), -1 without one
-    int in_instance;              // terminals and job control are the instance's
     void (*broken_pipe)(void);    // posts SIGPIPE to the thread whose write found no reader
 } DarwinFileHost;
 

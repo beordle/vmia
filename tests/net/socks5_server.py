@@ -22,7 +22,9 @@ brackets), so that tests can name addresses no host route reaches and still be s
     192.0.2.53:53, 8.8.8.8:53, 1.1.1.1:53               a name server, over UDP and TCP: every name
                                                         under .test has the A record 192.0.2.10,
                                                         no other name exists
-The name server is also on 127.0.0.1 itself, at the --ready file's fourth port.
+The name server is also on 127.0.0.1 itself, at the --ready file's fourth port. The HTTP server
+is also at the sixth port, slow to accept: a connection there stays in progress until a request
+for /release to the HTTP server (then about a second more, until the client sends its SYN again).
 """
 
 import argparse
@@ -314,22 +316,65 @@ def start_fixtures(server):
     http.bind(('127.0.0.1', 0))
     http.listen(16)
 
-    def serve_http():
-        while True:
-            conn, _ = http.accept()
+    def answer(conn):
+        try:
+            request = b''
+            while b'\r\n\r\n' not in request:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                request += chunk
+            if request.startswith(b'GET /release '):
+                release.set()
+            conn.sendall(b'HTTP/1.0 200 OK\r\nContent-Length: 7\r\n\r\nproxied')
+        finally:
+            conn.close()
 
-            def answer(conn=conn):
+    def serve_http(listener):
+        while True:
+            conn, _ = listener.accept()
+            threading.Thread(target=answer, args=(conn,), daemon=True).start()
+
+    # The same HTTP server, slow to accept: its accept queue is full of connections of its own, so
+    # a client's connection stays in progress (the host drops its SYN) until the HTTP server is
+    # asked for /release: then the queue drains, and the SYN the client sends again gets through.
+    # Two seconds later the queue is full again.
+    slow = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    slow.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    slow.bind(('127.0.0.1', 0))
+    slow.listen(0)
+    release = threading.Event()
+
+    def fill_slow():
+        fillers = []
+        for _ in range(2):
+            filler = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            filler.setblocking(False)
+            filler.connect_ex(slow.getsockname())
+            fillers.append(filler)
+        time.sleep(0.1)
+        return fillers
+
+    def serve_slow():
+        while True:
+            fillers = fill_slow()
+            release.wait()
+            release.clear()
+            names = {filler.getsockname() for filler in fillers}
+            deadline = time.monotonic() + 2
+            slow.settimeout(0.05)
+            while time.monotonic() < deadline:
                 try:
-                    request = b''
-                    while b'\r\n\r\n' not in request:
-                        chunk = conn.recv(4096)
-                        if not chunk:
-                            break
-                        request += chunk
-                    conn.sendall(b'HTTP/1.0 200 OK\r\nContent-Length: 7\r\n\r\nproxied')
-                finally:
+                    conn, peer = slow.accept()
+                except (socket.timeout, BlockingIOError):
+                    continue
+                if peer in names:
                     conn.close()
-            threading.Thread(target=answer, daemon=True).start()
+                else:
+                    conn.settimeout(None)
+                    threading.Thread(target=answer, args=(conn,), daemon=True).start()
+            for filler in fillers:
+                filler.close()
 
     echo = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     echo.bind(('127.0.0.1', 0))
@@ -339,7 +384,8 @@ def start_fixtures(server):
             data, source = echo.recvfrom(65536)
             echo.sendto(b'echo:' + data, source)
 
-    threading.Thread(target=serve_http, daemon=True).start()
+    threading.Thread(target=serve_http, args=(http,), daemon=True).start()
+    threading.Thread(target=serve_slow, daemon=True).start()
     threading.Thread(target=serve_echo, daemon=True).start()
     dns_port = start_dns()
     http_target = ('127.0.0.1', http.getsockname()[1])
@@ -351,7 +397,7 @@ def start_fixtures(server):
     for dest in ('192.0.2.53', '8.8.8.8', '1.1.1.1'):
         server.map[canonical(dest, 53)] = ('127.0.0.1', dns_port)
     server.delay[canonical('192.0.2.11', 80)] = 0.3
-    return http.getsockname()[1], echo.getsockname()[1], dns_port
+    return http.getsockname()[1], echo.getsockname()[1], dns_port, slow.getsockname()[1]
 
 
 def dns_answer(query):
@@ -428,11 +474,11 @@ def main():
     parser.add_argument('--map', action='append', default=[])
     parser.add_argument('--fixtures', action='store_true')
     parser.add_argument('--ready',
-                        help='file to write "SOCKS_PORT HTTP_PORT ECHO_PORT DNS_PORT HTTP_PROXY_PORT" to')
+                        help='file to write "SOCKS_PORT HTTP_PORT ECHO_PORT DNS_PORT HTTP_PROXY_PORT SLOW_PORT" to')
     parser.add_argument('--log')
     args = parser.parse_args()
     server = Server(args)
-    ports = start_fixtures(server) if args.fixtures else (0, 0, 0)
+    ports = start_fixtures(server) if args.fixtures else (0, 0, 0, 0)
     listeners = []
     for _ in range(2):
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -441,7 +487,7 @@ def main():
         listener.listen(64)
         listeners.append(listener)
     socks, http = listeners
-    line = '%d %d %d %d %d\n' % ((socks.getsockname()[1],) + tuple(ports) + (http.getsockname()[1],))
+    line = '%d %d %d %d %d %d\n' % ((socks.getsockname()[1],) + tuple(ports[:3]) + (http.getsockname()[1], ports[3]))
     if args.ready:
         with open(args.ready + '.tmp', 'w') as out:
             out.write(line)

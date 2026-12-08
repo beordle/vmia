@@ -15,9 +15,9 @@
 // (KernelSharedFutexTable), in the memory every process of the instance maps: a bounded array of
 // waiter records queued in buckets, each bucket under a lock word, each record with a wake point
 // that the waking process notifies through the waiting process's doorbell (core/event/wake.h), whose
-// relay wakes the waiting thread. Where the instance has no shared memory (macOS until it has a
-// KernelInstanceShared, Windows ARM64), a table has no shared one (KernelFutexTable.shared) and
-// every key stays in its process's table. The Linux worker leaves all
+// relay wakes the waiting thread. A table that shares none (KernelFutexTable.shared: the macOS
+// workers', whose futexes are host/darwin/guest_futex.c's) keeps every key in its process's table.
+// The Linux worker leaves all
 // of this to the host's futexes, whose keys are its kernel's, the same ones.
 //
 // Across the two tables: FUTEX_WAKE_OP wakes each key in its own table; FUTEX_REQUEUE and
@@ -135,6 +135,9 @@ typedef struct {
     int initialized;
     // Where its shared keys wait (kernel_futex_share); NULL: every key is private.
     KernelFutexShared *shared;
+    // Counts the forks this table was reset after: a parked waiter of the parent's
+    // (core/event/park.h) that its child's copy releases is on no queue of the child's.
+    uint32_t epoch;
 } KernelFutexTable;
 
 // Optional hooks for callers that hold an outer lock (e.g. process/memory lock)
