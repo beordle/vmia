@@ -14,10 +14,27 @@
 // for a command line it does not understand, as `vmia run` exits. stdin(bytes) and stdinEnd() feed
 // the guest's standard input while it runs; without them it reads end of file once stdinEnd is
 // called (run calls it when the caller set no `stdin: true`).
+//
+// Code made ahead of time (refactor/39-aot.md, section 6): before run, aot(index, load) hands the
+// module an image of modules (vmia-aot-build --target wasm32) and the function that gets one of its
+// modules by name (the hex SHA-256 of its bytes): a Uint8Array, or a promise of one, when a block of
+// it is about to run. aotProfile() is the profile `--debug aot-profile` recorded, for vmia-aot-build.
 
 const STEP_WAIT = -1n; // instance_step (core/instance/launch.h): nothing to do until an event
 const STEP_DONE = -2n; // the instance ended
 const SLICE_NS = 20_000_000n; // how long one step may run before the event loop has its turn
+
+// The module through which vmia.wasm calls a block of a module made ahead of time: call(function,
+// context, fuel) is call_indirect of the blocks' table, (i32 context, i32 fuel) -> i32 (the
+// imports "vmia" "aot_call" and "vmia" "table"; runtime/arch/ir/wasm.h).
+const AOT_TRAMPOLINE = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x0e, 0x02, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x01, 0x7f, // types
+  0x02, 0x10, 0x01, 0x04, 0x76, 0x6d, 0x69, 0x61, 0x05, 0x74, 0x61, 0x62, 0x6c, 0x65, 0x01, 0x70, 0x00, 0x00, // import
+  0x03, 0x02, 0x01, 0x01, // one function of type 1
+  0x07, 0x08, 0x01, 0x04, 0x63, 0x61, 0x6c, 0x6c, 0x00, 0x00, // export "call"
+  0x0a, 0x0d, 0x01, 0x0b, 0x00, 0x20, 0x01, 0x20, 0x02, 0x20, 0x00, 0x11, 0x00, 0x00, 0x0b, // its code
+]);
 
 // WASI errno values (wasi_snapshot_preview1).
 const ESUCCESS = 0, EBADF = 8, EINVAL = 28, ESPIPE = 70;
@@ -53,7 +70,14 @@ export class Vmia {
   static async load(module, output = {}) {
     const vmia = new Vmia(output);
     const compiled = module instanceof WebAssembly.Module ? module : await WebAssembly.compile(module);
-    const instance = await WebAssembly.instantiate(compiled, {wasi_snapshot_preview1: vmia.#wasi()});
+    // The blocks' table: slot 0 is no block (arch/ir/wasm.h, IrWasmJump).
+    vmia.#table = new WebAssembly.Table({element: 'anyfunc', initial: 1});
+    const trampoline = await WebAssembly.instantiate(AOT_TRAMPOLINE, {vmia: {table: vmia.#table}});
+    const imports = {wasi_snapshot_preview1: vmia.#wasi(), vmia: {
+      aot_load: (number, sha256, functions) => vmia.#aotLoad(number, sha256, functions),
+      aot_call: trampoline.instance.exports.call,
+    }};
+    const instance = await WebAssembly.instantiate(compiled, imports);
     vmia.#exports = instance.exports;
     vmia.#exports._initialize();
     return vmia;
@@ -61,6 +85,8 @@ export class Vmia {
 
   #exports;
   #output;
+  #table; // the blocks of the modules made ahead of time
+  #aotModule = null; // aot()'s load
   #started = false;
   #wake = null; // resolves the wait of a step that had nothing to do
   #input = []; // standard input not yet taken
@@ -91,6 +117,61 @@ export class Vmia {
     const at = this.#copyIn(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
     if (this.#exports.vmia_image(this.#string(name), at, bytes.byteLength ?? bytes.length))
       throw new Error('vmia: no memory for the image');
+  }
+
+  // The image of modules made ahead of time (`index`, its bytes) and `load(name)`, which gives the
+  // bytes of the module of that name (a Uint8Array, or a promise of one). False when the module does
+  // not take the image (made by another build: it says why on stderr, and interprets).
+  aot(index, load) {
+    const bytes = index instanceof Uint8Array ? index : new Uint8Array(index);
+    if (this.#exports.vmia_aot_index(this.#copyIn(bytes), bytes.length)) return false;
+    this.#aotModule = load;
+    return true;
+  }
+
+  // The profile of the blocks the interpreter ran (`run --debug aot-profile ...`), as text.
+  aotProfile() {
+    const size = this.#exports.vmia_aot_profile(0, 0);
+    const at = this.#exports.vmia_alloc(size + 1);
+    this.#exports.vmia_aot_profile(at, size + 1);
+    const text = new TextDecoder().decode(this.#bytes().subarray(at, at + size));
+    this.#exports.vmia_free(at);
+    return text;
+  }
+
+  // The import "aot_load": module `number`, whose name is the SHA-256 at `sha256`, of `functions`
+  // blocks, into the blocks' table. Where its first block went, or 0 when it comes later
+  // (vmia_aot_ready), or -1.
+  #aotLoad(number, sha256, functions) {
+    if (!this.#aotModule) return -1;
+    const name = Array.from(this.#bytes().subarray(sha256, sha256 + 32), b => b.toString(16).padStart(2, '0')).join('');
+    const place = compiled => {
+      const base = this.#table.grow(functions);
+      new WebAssembly.Instance(compiled, {vmia: {
+        memory: this.#exports.memory, table: this.#table,
+        base: new WebAssembly.Global({value: 'i32', mutable: false}, base),
+        helper: this.#exports.vmia_aot_helper, op: this.#exports.vmia_aot_op,
+      }});
+      return base;
+    };
+    const later = bytes => Promise.resolve(bytes)
+      .then(b => WebAssembly.compile(b))
+      .then(place)
+      .then(base => this.#exports.vmia_aot_ready(number, base), () => this.#exports.vmia_aot_ready(number, 0));
+    try {
+      const got = this.#aotModule(name);
+      if (got instanceof Uint8Array) {
+        try {
+          return place(new WebAssembly.Module(got)); // where compiling at once is allowed
+        } catch (error) {
+          if (!(error instanceof RangeError)) return -1;
+        }
+      }
+      later(got);
+      return 0;
+    } catch {
+      return -1;
+    }
   }
 
   // Standard input for the guest; taken as the guest reads it.

@@ -70,7 +70,7 @@ vmia-aot-build -o OUT [--target ARCH] [--guest ARCH] -p PROFILE... [--cpu BASELI
 | guest | 目标 | 翻译器 | 输出 |
 | --- | --- | --- | --- |
 | aarch64 | aarch64（默认） | arm64 影子翻译器（`aarch64_aot_translator`，`engine/shadow/aarch64_aot.c`） | 一个映像文件，代码就地运行 |
-| x86_64 | wasm32 | x86-64 前端 + IR → wasm 后端（`ir_wasm_aot_translator`，`engine/aot/ir_wasm.c`） | 索引文件 `OUT`，模块在 `OUT.d/<摘要>.wasm` |
+| x86_64 | wasm32 | x86-64 前端 + IR → wasm 后端（`x86_64_wasm_aot`，`engine/aot/ir_wasm.c`） | 索引文件 `OUT`，模块在 `OUT.d/<摘要>.wasm` |
 | x86_64 | x86_64 | 影子翻译器的 AOT：没有（不写代码的银行头，27 第 13 节）；同 ISA 的 x86-64 宿主有持久缓存 | — |
 | x86_64 | aarch64 | IR → AArch64：推迟（第 9 节） | — |
 
@@ -89,7 +89,7 @@ vmia-aot-build -o OUT [--target ARCH] [--guest ARCH] -p PROFILE... [--cpu BASELI
    - **查找**：别的跳转（间接的、跨模块的、模块里没有的目标）查进程的跳转缓存（`IrWasmJump`：guest PC 和函数表的号，2^k 项，按 PC 散列），命中就经函数表尾调用（`return_call_indirect`），否则以"跳转"出口回到引擎。缓存只由引擎写，只含本进程能用的翻译。
    - **抢占**：每进入一个块，燃料减一；用完时以"跳转到本块"出口离开，状态就是块开始时的。燃料是参数，沿尾调用传下去。
 4. **精确故障回到 guest PC**：选**访存前比较界**，出界时写回 PC（那条指令的地址）、出口记录，离开。不选"wasm 的越界陷入 + 每次访存记 PC"：（a）陷入会丢掉整个 wasm 调用栈，包括 `vmia.wasm` 自己在它下面的 C 帧，只能由 JS 重新进入，引擎的状态就不一致了；（b）guest 窗口在模块内存的中间，窗口外的地址多半仍在内存里，根本不会陷入；（c）guest 地址是 64 位，本来就要收窄成 32 位，比较一次的代价与收窄在同一处。IR 的精确状态规则（出口点在本指令的写之前，`STORE` 在别的出口之后）加上后端按 IR 的顺序写状态，所以出口时状态恰好是那条指令之前的。
-5. **自修改代码和失效**：AOT 只覆盖不可写、可执行、按内容认出的文件映射的区域。区域变化（`munmap`、`mprotect` 加写、`MAP_FIXED` 盖上、`mremap`）时引擎退出那个区域的采用、清掉跳转缓存（`ir_wasm_jump_clear`）。wasm worker 没有页保护（34 第 4.4 节），guest 写进只读代码页不会出错，也不会被看见，AOT 的块照旧跑旧的字节：与"写只读页不出错"是同一个已知差异，34 第 4.4 节的写位图做好时一起解决。可写可执行的内存（guest 的 JIT）从不进 AOT，由解释器（以后由运行时的 wasm 翻译）执行，它按代码字节比对。
+5. **自修改代码和失效**：AOT 只覆盖不可写、可执行、按内容认出的文件映射的区域。区域变化（`munmap`、`mprotect` 加写、`MAP_FIXED` 盖上、`mremap`）时引擎退出那个区域的采用（整个映射，不只变了的页）、清掉进程的跳转缓存；之后即使保护改回只读可执行，那个映射也不再用 AOT（只在映射时认区域）。wasm worker 没有页保护（34 第 4.4 节），guest 不经 `mprotect` 写进只读代码页不会出错，也不会被看见，AOT 的块照旧跑旧的字节：与"写只读页不出错"是同一个已知差异，34 第 4.4 节的写位图做好时一起解决。可写可执行的内存（guest 的 JIT）从不进 AOT，由解释器（以后由运行时的 wasm 翻译）执行，它按代码字节比对。
 6. **位置无关、以区域为单元**：模块里没有任何宿主地址：窗口的 `base`、`limit`、状态、跳转缓存都在运行时的上下文里；函数表里的号由实例化时导入的 `base` 定（主动元素段）。模块里写着的只有 guest 地址（跳转目标、指令地址），所以只在区域装在构建时的地址时可用（键里的 `origin`）。
 7. **内存序**：wasm 的 M:1（一个 wasm 线程跑实例的全部 guest 线程，34 第 6 节）下没有并发，x86 的 TSO 白得；带锁的读改写就是普通的读、改、写。AArch64 后端（第 9 节）：单线程的进程用普通访存，多线程时每个 guest 读是 `LDAPR`/`LDAR`、写是 `STLR`（32 第 4.6 节），这个变体进指纹。
 
@@ -104,10 +104,12 @@ guest PC ─┬─ 跳转缓存命中（模块里查，或引擎查）→ 进模
           └─ 解释器（按代码字节比对的块缓存，今天的）
 ```
 
-- **区域**：`host/wasm/memory.c` 映射一个文件的字节时（`MmSource.contents`），若映射可执行而不可写，告诉 worker（`WasmSpace.code`）；取消映射、改保护、移动时也告诉它。worker 在有 AOT 索引、文件大小与索引里某个区域相同时取 SHA-256（同一份镜像文件的摘要只算一次），按键在索引里找区域。fork 的子进程照抄父进程的区域；execve 清掉。
-- **模块**：项说块在哪个模块的第几个函数。模块没装时 worker 经导入 `vmia.aot_load(module)` 请嵌入方装，接着解释；嵌入方（`embed/js/vmia.mjs`）取模块的字节（Node：读文件；页面：`fetch`，按摘要存进 IndexedDB/OPFS，下次不再下载），编译、加长 `vmia.wasm` 导出的函数表、实例化（导入同一块内存、同一张表、分派函数和表的位置），然后调 `vmia_aot_ready(module, base)`。全在两步之间，从不阻塞事件循环。
-- **执行**：worker 的一片里，每块先查跳转缓存/索引；是 AOT 的块就经函数表调用它（`IrWasmBlockFn`），燃料是这片剩下的块数；它返回时读出口记录，与解释器的出口同样处理（`x86_cpu_exit`）。
-- **开关**：有 AOT 索引就用（`node.mjs --aot INDEX`；页面给 `Vmia.load` 的 `aot` 选项）；`--debug aot=off` 关掉它，结果必须相同（检查 V 两种都跑）。
+- **区域**：`host/wasm/memory.c` 映射一个文件的字节（`MmSource.contents`）而映射不可写时，告诉 worker（`WasmSpace.watch->mapped`）；取消映射、加写的改保护、移动、被盖上时也告诉它（`changed`）。不看可执行位：`mm_host_access` 交给宿主的权限里没有 `GUEST_EXEC`（宿主不执行 guest 的字节），而不可写的文件映射里只有代码的区域会在索引里。内核的 ELF 装载（`kernel_image_load`）把段拷进内存、不给宿主源内容，所以 worker 在 `load_elf` 之后按程序头自己登记程序和解释器的不可写可执行段（`watch_image`）。worker 在有索引、文件大小与索引里某个区域相同时（或在录 profile 时）取 SHA-256（最近 16 份内容的摘要记着，同一份镜像文件只算一次），按键在索引里找区域。fork 的子进程照抄父进程的区域；execve 换掉整个空间，区域随之清掉。
+- **模块**：项说块在哪个模块的第几个函数。模块没装时 worker 经导入 `vmia.aot_load(module, sha256, functions)` 请嵌入方装：返回块 0 在表里的号（当场装好）、0（之后装好时调 `vmia_aot_ready(module, base)`；这之间解释）、-1（装不了，这个模块不再用）。嵌入方（`embed/js/vmia.mjs`）从调用方给的 `load(name)` 取字节（`node.mjs`：同步读 `INDEX.d/<摘要>.wasm`；页面：`fetch`），字节当场在手就同步编译（`new WebAssembly.Module`；被拒时，如浏览器主线程的大小限制，改异步），否则异步编译，然后加长**块表**、实例化（导入同一块内存、块表、表里的位置 `base`、`vmia.helper` 和 `vmia.op`，后两个是 `vmia.wasm` 的导出 `vmia_aot_helper`、`vmia_aot_op`）。
+- **块表和蹦床**：块不进 `vmia.wasm` 自己的函数表：wasm-ld 导出的表不能加长（`--growable-table` 经 zig cc 传不进去），导入的表又要改 worker 的整个链接。块表是嵌入方建的第二张表（`anyfunc`，槽 0 空着，所以函数号 0 是"没有"）；`vmia.wasm` 经导入 `vmia.aot_call(function, context, fuel)` 进块，它是嵌入方里手写的一个几十字节的蹦床模块（`call_indirect` 块表）。块之间的尾调用和跳转缓存的号都在块表里，所以一串块在块表里接着跑，只在出口回到 `vmia.wasm`。
+- **执行**：worker 的一片里，每块先查跳转缓存，再查区域和索引（`aot_function`）；是 AOT 的块就经蹦床调用它，燃料是这片剩下的块数；它返回时读出口记录（剩下的燃料也在里面，算出跑了几块），与解释器的出口同样处理（`x86_cpu_exit`）。跳转缓存是每个进程一份（4096 项），由 worker 填、块读。
+- **开关**：有 AOT 索引就用（`node.mjs --aot INDEX`；`Vmia` 的 `aot(index, load)`）；`--debug aot=off` 关掉它，结果必须相同（检查 V 两种都跑）；`--debug aot=stats` 在实例结束时说两边各跑了多少块；`--debug aot-profile` 记下解释器跑过的块（`node.mjs --aot-profile FILE` 在结束时写出，`vmia_aot_profile`）。
+- **翻译器的摘要**（第 2 节"构建身份"）：IR 和后端契约的版本、guest 状态的布局、辅助函数的号和版本，加一段固定的 x86-64 代码在每个字节起点提升出的块：每块的操作的多重集（不是顺序），和它们的模块的大小（不是字节）。不取模块字节，是因为同一份源码被不同的 C 编译器编译时，一个操作的几个操作数在函数实参里按编译器的求值顺序做出，块的操作顺序不同（gcc 编出的构建工具和 clang 编出的 `vmia.wasm` 就是这样），代码等价而字节不同；摘要只取与这个顺序无关的部分，两边才相等。
 
 ## 7. 打包，按目标
 
@@ -118,11 +120,50 @@ guest PC ─┬─ 跳转缓存命中（模块里查，或引擎查）→ 进模
 | macOS、Windows ARM64 | arm64 映像文件，或者直接用持久缓存（30） | 随发行包 | 持久缓存 |
 | x86-64 宿主 | 不需要 AOT：JIT 加持久缓存 | — | 持久缓存 |
 
-profile 只来自开发者自己录制的负载（32 第 8 节决定 5），不从用户的设备收集。
+profile 只来自开发者自己录制的负载（32 第 8 节决定 5），不从用户的设备收集。浏览器的集合由 `tools/aot_wasm_image.sh VMIA_WASM ROOT PACK` 做：在 Node 里用这个构建的 `vmia.wasm` 跑一组固定的命令（shell、busybox 里计算的命令、musl 的字符串和 stdio），每条录一份 profile，再用同一棵树的 `vmia-aot-build` 在 `PACK` 旁边写出 `NAME.aot` 和 `NAME.aot.d/`。集合与做它的构建配套：换了 `vmia.wasm` 就要重做。
 
 ## 8. M3 第一部分做成的样子
 
-（见第 8.1 到 8.5 节；在实现的提交里填写。）
+### 8.1 做成了什么
+
+- **键和工具**（第 2 到 4 节）：翻译器的身份进了指纹的四个字节，arm64 的八个 AOT 映像逐字节不变（检查 X）；`tools/aot_build.c` 按（guest，目标）选翻译器，`engine/shadow/aarch64_aot.c` 和 `engine/aot/ir_wasm.c` 是两个 `AotTranslator`。
+- **后端**（第 5 节）：`arch/ir/wasm.{h,c}`，没有外部工具，自己写模块的字节；所有 IR 操作都有代码，128 位除以 64 位的慢路径和辅助函数经导入回到 `vmia.wasm`。
+- **运行时**（第 6 节）：`worker/wasm_x86_64.c` 的"Code made ahead of time"一节，`host/wasm/memory.c` 的代码观察（`WasmCodeWatch`），`embed/js/vmia.mjs` 的块表、蹦床和模块装载，`node.mjs --aot`、`--aot-profile`。
+- **打包**（第 7 节）：`tools/aot_wasm_image.sh` 用一组固定命令录 profile，在 pack 旁边写出 `rootfs.aot` 和 `rootfs.aot.d/`。对 Alpine 3.21.3 的 minirootfs：busybox 和 musl 两个区域，8445 个块，5 个模块共 4.2 MB（gzip 后 1.0 MB），索引 203 KB；做一次约 50 秒（大半是解释器跑录制的命令）。
+
+### 8.2 检查
+
+- **差分测试**（`tests/wasm/ir_diff.sh`，检查 V）：同一个块分别由 IR 解释器和 wasm 后端的模块执行，比较出口（种类、代码、提示、读写、指令、信息）、整个 guest 状态、窗口的全部字节和剩下的燃料。两种输入：随机 IR（每个种子约 160 万个操作，覆盖全部操作码、窄类型、出口、越界访存、对齐错、辅助函数），和从 busybox 的字节里在随机位置提升的 x86-64 块（每个种子约 61 万个操作，随机的状态和窗口内容）。一个块模块最多 12 个块，块之间互相跳转，跳转缓存也随机填。8 个种子 × 每种 5000 例 × 2 种 = 80000 例，0 个不同（检查 V 每次跑 8 × 3000 × 2）；加上剩下的燃料之后又跑了 2 × 2000 × 2，也都一样。有意改坏后端的几处（`SDIV` 的 -1、`VMAXU`、出错的写标志、`CLZ` 的 i8、`SMULH` 的修正、条件 `STORE_STATE`）都被抓到。
+- **整机**（`tests/wasm/run.sh`，检查 V）：每条命令跑三遍，解释（没有映像）、录 profile、用这些 profile 做出的映像，三遍都要和原生的输出、退出码一样；用映像时 `--debug aot=stats` 要说有块在映像的代码里跑了（`md5sum bin/busybox`：110 万块在映像里，0 块解释）。另有一个改写自己代码的程序（`tests/wasm/aot_code_written.c`：跑过的函数所在页 `mprotect` 成可写，写进别的代码，再跑），三遍都和原生一样，用映像时改写之后跑的是新代码。
+
+### 8.3 速度
+
+在一台 4 个 vCPU 的 Intel Xeon @ 2.30GHz（Firecracker 虚拟机，Linux 6.18）上，Node v22.23.5。三种配置交替运行，各 5 次，取中位数，墙钟时间，包括进程启动（原生 vmia 约 9 ms；Node 加载、编译 `vmia.wasm`、装 pack 约 220 ms）：原生是 Linux 的 `vmia run --root alpine`（Linux worker，影子翻译器），解释是 `vmia.wasm` 加 `--debug aot=off`，AOT 是 `vmia.wasm` 加用这几条命令的小输入录的映像。输出（取 md5）三种都一样。
+
+| 负载（Alpine busybox） | 原生 vmia | 解释 | AOT | AOT / 原生 | 解释 / AOT |
+| --- | --- | --- | --- | --- | --- |
+| `true`（只有启动） | 9 ms | 224 ms | 220 ms | 24× | 1.0 |
+| `md5sum` 16 × busybox（12.9 MB） | 28 ms | 8030 ms | 329 ms | 11.8× | 24 |
+| `sha256sum` 16 × busybox | 59 ms | 36717 ms | 523 ms | 8.9× | 70 |
+| `gzip` 4 × busybox（3.2 MB，写文件） | 226 ms | 70915 ms | 1232 ms | 5.5× | 58 |
+| `awk` 3 万次浮点循环 | 36 ms | 25056 ms | 698 ms | 19.4× | 36 |
+
+减去各自的启动（`true` 的中位数）后，AOT 对原生：`md5sum` 5.7×，`sha256sum` 6.1×，`gzip` 4.7×，`awk` 18×。用 `tools/aot_wasm_image.sh` 做的发布映像（profile 来自它自己的命令，不是这几条）交替再测 5 次，结果相近：8.9× 到 21.6×（`sha256sum` 8.9×，`gzip` 5.7×，`md5sum` 12.3×，`awk` 21.6×）。
+
+读法：AOT 让 `vmia.wasm` 的计算快了 24 到 70 倍，解释器在这台机器上是原生的 300 到 700 倍。剩下与原生的差距主要是：每个块进出都经状态（第 5 节第 1 条，没有寄存器缓存）、每次访存比较界、块之间的跳转出模块时经跳转缓存或回到 worker；`awk` 的浮点经 SSE 辅助函数（每条指令一次调用）。这些是第 9 节的块间状态缓存和以后的运行时层要做的事。
+
+### 8.4 没有验证的
+
+- **浏览器**：没有在任何浏览器里跑过。异步装载的路径（`aot()` 的 `load` 返回 promise，或同步编译被拒时改异步）只读过代码，Node 走的是同步路径。浏览器主线程对同步编译的大小限制、`fetch` 和 IndexedDB/OPFS 的缓存（第 6、7 节）都还没有写。
+- **多线程的 guest**：映像的块和解释器一样在 M:1 下跑，测过的命令都是单线程的。
+- **区域的地址**：键里有区域的地址，`vmia.wasm` 的映射布局是确定的，所以录的和用的一样；布局一变（例如新的 `vmia.wasm` 把文件映射到别处）映像就对不上，安静地退回解释，要重做映像。
+- **大管道**：基准里避开了经管道传几百 KB 以上的命令（写端会等读端，34 第 6 节还没有），与 AOT 无关。
+
+### 8.5 剩下的
+
+- 浏览器里的装载和缓存（第 6、7 节）；`Vmia.load` 的 `aot` 选项。
+- 跨模块、跨区域的直接跳转今天经跳转缓存；工具输出里"direct branches out linked"一直是 0，块链接只在模块内。
+- profile 只记解释器跑过的块的起点；一个模块的块按地址排，模块的划分没有按热度。
 
 ## 9. 推迟的
 

@@ -37,9 +37,11 @@
 #    (tools/check_globals.sh). Skipped on other machines.
 # V  vmia.wasm builds (tools/build_wasm.sh, zig; refactor/34-wasm.md, M2), with -Werror, and runs guest
 #    commands of VMIA_TEST_ROOTFS in Node through runtime/embed/js/ with the native answers
-#    (tests/wasm/run.sh); without Node (NODE, else node on PATH) or a root file system it only builds;
-#    and the IR's WebAssembly back end agrees with the IR interpreter on random IR and on x86-64
-#    blocks lifted from VMIA_TEST_ROOTFS's busybox (tests/wasm/ir_diff.sh; refactor/39-aot.md)
+#    (tests/wasm/run.sh), each again recording a profile and again with the image of code made ahead
+#    of time of those profiles (vmia-aot-build, the host's C compiler); without Node (NODE, else node
+#    on PATH) or a root file system it only builds; and the IR's WebAssembly back end agrees with the
+#    IR interpreter on random IR and on x86-64 blocks lifted from VMIA_TEST_ROOTFS's busybox
+#    (tests/wasm/ir_diff.sh; refactor/39-aot.md)
 # K  leak checks (tests/leak/run.sh): the Linux x86-64 worker built with LeakSanitizer runs L's guest
 #    programs, and every process it is checks its heap as it ends; fails on a leak. Needs an x86-64
 #    Linux host, zig as L, and LEAK_CC (default: clang) with a LeakSanitizer that survives a fork of
