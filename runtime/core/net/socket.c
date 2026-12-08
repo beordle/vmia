@@ -1232,7 +1232,9 @@ static NativeSocket handshake_handle(const SocketObject *socket) {
 }
 
 // Waits until the handshake ends, with the process locks dropped while it sleeps. 0, or -EINTR
-// when the calling thread has a signal to take first; the handshake goes on.
+// when the calling thread has a signal to take first; the handshake goes on. Where the call may
+// park (core/event/park.h), it parks instead (KERNEL_PARK), and finds the handshake where it is
+// when it runs again (connect_routed: a blocking connect waits on for it).
 static int handshake_wait(const GuestSockets *sockets, SocketObject *socket, int64_t deadline) {
     SocketEgress *egress = socket->egress;
     for (;;) {
@@ -1240,6 +1242,8 @@ static int handshake_wait(const GuestSockets *sockets, SocketObject *socket, int
         handshake_step(egress, handle);
         if (egress->state != EGRESS_PENDING) return 0;
         uint32_t events = handshake_events(egress), returned;
+        int64_t parked = socket_park(socket, handle, events, NULL, 0, deadline, deadline, 0);
+        if (parked != 1) return (int)parked;
         socket_before_wait(sockets, socket);
         int error = wait_socket_events(handle, events, deadline, -1, &returned);
         socket_after_wait(sockets, socket);
@@ -1249,18 +1253,26 @@ static int handshake_wait(const GuestSockets *sockets, SocketObject *socket, int
 }
 
 // Connects `handle` (of guest family `family`) to the server of `proxy`, and starts the handshake
-// for `command` there. 0, or the negative errno the connection failed with at once.
+// for `command` there. 0, or the negative errno the connection failed with at once. A Wisp relay's
+// connection is the host's stream to the destination itself (KernelHostNet.connect_relay): its
+// tunnel has no bytes, and it is made once the host's stream is.
 static int handshake_start(SocketEgress *egress, NativeSocket handle, unsigned family, const KernelEgressProxy *proxy,
                            KernelSocks5Command command, const KernelNetEndpoint *destination) {
     KernelSockaddr server;
-    SocketLength size;
-    int error = native_of(&proxy->server, family, &server, &size);
-    if (error) return error;
+    SocketLength size = 0;
+    int relay = proxy->kind == KERNEL_PROXY_WISP, error = 0;
+    if (relay && !kernel_host_net.connect_relay) return -LINUX_ENETUNREACH;
+    if (!relay && (error = native_of(&proxy->server, family, &server, &size))) return error;
     kernel_tunnel_start(&egress->tunnel, proxy, command, destination);
     egress->state = EGRESS_PENDING;
     egress->connecting = 0;
     egress->error = 0;
-    if ((error = -kernel_host_net.connect(handle, &server, size))) {
+    if (relay && kernel_tunnel_want(&egress->tunnel) == KERNEL_TUNNEL_FAILED) {
+        egress->state = EGRESS_FAILED;
+        return -kernel_tunnel_error(&egress->tunnel);
+    }
+    if ((error = relay ? -kernel_host_net.connect_relay(handle, proxy, destination)
+                       : -kernel_host_net.connect(handle, &server, size))) {
         if (error != LINUX_EAGAIN && error != LINUX_EINPROGRESS) {
             egress->state = EGRESS_FAILED;
             return -error;
@@ -1481,6 +1493,8 @@ static int connect_dialed(const GuestSockets *sockets, SocketObject *socket, con
 // connect of a TCP socket whose destination the handler sends through `proxy`. Waits for the
 // handshake as connect waits for a connection: a nonblocking socket returns EINPROGRESS, and is
 // writable (with SO_ERROR set) when the server has answered.
+static int connect_proxied_settle(const GuestSockets *sockets, SocketObject *socket);
+
 static int connect_proxied(const GuestSockets *sockets, SocketObject *socket, const KernelSockaddr *address,
                            const KernelNetEndpoint *destination, const KernelEgressProxy *proxy) {
     SocketEgress *egress = egress_of(socket);
@@ -1489,7 +1503,16 @@ static int connect_proxied(const GuestSockets *sockets, SocketObject *socket, co
     int error = handshake_start(egress, socket->handle, socket->family, proxy, KERNEL_SOCKS5_CONNECT, destination);
     if (error) return error;
     socket->state->connecting = 1;
+    return connect_proxied_settle(sockets, socket);
+}
+
+// Where the handshake of a connect stands, as connect reports it: a blocking one waits for it
+// first (also when it runs again after it parked, or after a signal cut its wait short, as Linux's
+// __inet_stream_connect waits for a connection in progress).
+static int connect_proxied_settle(const GuestSockets *sockets, SocketObject *socket) {
+    SocketEgress *egress = socket->egress;
     int64_t deadline = socket_deadline(socket, 1, 0);
+    int error;
     if (!deadline) handshake_step(egress, socket->handle);
     else if ((error = handshake_wait(sockets, socket, deadline))) return error == -LINUX_EAGAIN ? -LINUX_EINPROGRESS : error;
     if (egress->state == EGRESS_READY) return 0;
@@ -1875,60 +1898,171 @@ static int exchange_io(const GuestSockets *sockets, SocketObject *socket, Native
     return 0;
 }
 
-// Asks `server` over TCP, along `route` (directly, or by a SOCKS5 CONNECT), and waits for its
-// reply. Returns the reply's length in `reply`, or a negative errno.
-static int64_t dns_exchange(const GuestSockets *sockets, SocketObject *socket,
-                            const KernelNetEndpoint *server, const KernelEgressRoute *route,
-                            const void *query, size_t size, uint8_t *reply, size_t capacity) {
-    if (route->action == KERNEL_EGRESS_REFUSE) return -route->error;
+// One exchange of a query over TCP (dns_exchange), kept by its call while the call is parked
+// (core/event/park.h, kernel_park_keep), so that the run again goes on where it stopped rather
+// than asking anew.
+typedef struct DnsExchange {
+    NativeSocket handle;
+    SocketEgress link; // the connection, and the handshake with the proxy when the route has one
+    int direct;        // no proxy: `link` only says whether the connection is made
+    int stage;         // DNS_STAGE_*
+    int64_t deadline;  // monotonic: when the stage it is in has taken too long
+    size_t done;       // bytes of the stage's message moved
+    size_t length;     // of the reply
+    uint8_t *out;      // the query with its 2-byte length in front
+    size_t out_size;
+    uint8_t prefix[2];
+    uint8_t reply[DNS_MESSAGE_MAX];
+} DnsExchange;
+
+enum { DNS_STAGE_CONNECT, DNS_STAGE_SEND, DNS_STAGE_PREFIX, DNS_STAGE_REPLY };
+static const char dns_exchange_tag = 0;
+
+static void dns_exchange_free(void *object) {
+    DnsExchange *exchange = object;
+    if (exchange->handle != BAD_SOCKET) close_socket(exchange->handle);
+    free(exchange->out);
+    free(exchange);
+}
+
+static void dns_exchange_stage(DnsExchange *exchange, int stage) {
+    exchange->stage = stage;
+    exchange->done = 0;
+    exchange->deadline = kernel_clock_monotonic_ns() + (int64_t)DNS_WAIT_MS * 1000000;
+}
+
+// Opens the exchange's connection to `server` along `route`. 0, or a negative errno.
+static int dns_exchange_open(const GuestSockets *sockets, SocketObject *socket, DnsExchange *exchange,
+                             const KernelNetEndpoint *server, const KernelEgressRoute *route) {
     const KernelNetEndpoint *first = route->action == KERNEL_EGRESS_PROXY ? &route->proxy->server : server;
     unsigned family = first->family == KERNEL_NET_INET ? LINUX_AF_INET : LINUX_AF_INET6;
-    NativeSocket handle;
-    int64_t error;
-    int dialed = route->action == KERNEL_EGRESS_PROXY ? kernel_dial(sockets, socket, family, server, &handle)
+    int dialed = route->action == KERNEL_EGRESS_PROXY ? kernel_dial(sockets, socket, family, server, &exchange->handle)
                                                       : CONNECT_IN_PROCESS;
-    if (dialed != CONNECT_IN_PROCESS) {
-        if (dialed) return dialed; // the broker connected it, or could not
-        error = 0;
-    } else if ((error = open_inet_handle(family, LINUX_STREAM, &handle))) {
-        return error;
-    } else if (!(error = configure_handle(handle)) && route->action == KERNEL_EGRESS_PROXY) {
-        SocketEgress link = {.control = BAD_SOCKET, .replies = BAD_SOCKET};
-        error = handshake_start(&link, handle, family, route->proxy, KERNEL_SOCKS5_CONNECT, server);
-        while (!error) {
-            handshake_step(&link, handle);
-            if (link.state != EGRESS_PENDING) {
-                if (link.state == EGRESS_FAILED) error = -egress_take_error(&link);
-                break;
-            }
-            error = exchange_wait(sockets, socket, handle, handshake_events(&link));
-        }
-    } else if (!error) {
-        KernelSockaddr native;
-        SocketLength native_size;
-        error = native_of(server, family, &native, &native_size);
-        int failure = error ? 0 : -kernel_host_net.connect(handle, &native, native_size);
-        if (failure && failure != LINUX_EAGAIN && failure != LINUX_EINPROGRESS) error = -failure;
-        else if (failure && !(error = exchange_wait(sockets, socket, handle, GUEST_EVENT_OUT))) {
-            int value = kernel_host_net.take_error(handle);
-            if (value) error = value < 0 ? value : -value;
+    if (dialed != CONNECT_IN_PROCESS) { // the broker connected it (0), or could not
+        exchange->link.state = EGRESS_READY;
+        return dialed;
+    }
+    int error = open_inet_handle(family, LINUX_STREAM, &exchange->handle);
+    if (!error) error = configure_handle(exchange->handle);
+    if (error) return error;
+    if (route->action == KERNEL_EGRESS_PROXY)
+        return handshake_start(&exchange->link, exchange->handle, family, route->proxy, KERNEL_SOCKS5_CONNECT, server);
+    exchange->direct = 1;
+    KernelSockaddr native;
+    SocketLength native_size;
+    if ((error = native_of(server, family, &native, &native_size))) return error;
+    int failure = -kernel_host_net.connect(exchange->handle, &native, native_size);
+    if (failure && failure != LINUX_EAGAIN && failure != LINUX_EINPROGRESS) return -failure;
+    exchange->link.state = failure ? EGRESS_PENDING : EGRESS_READY;
+    return 0;
+}
+
+// Moves the exchange's connection along; the events it waits for while it is not made, else 0.
+static int dns_exchange_connect(DnsExchange *exchange, uint32_t *events) {
+    SocketEgress *link = &exchange->link;
+    if (!exchange->direct) {
+        handshake_step(link, exchange->handle);
+    } else if (link->state == EGRESS_PENDING) {
+        uint32_t returned;
+        int error = poll_handle(exchange->handle, GUEST_EVENT_OUT, &returned);
+        if (error) return error;
+        if (returned & (GUEST_EVENT_OUT | GUEST_EVENT_ERR | GUEST_EVENT_HUP)) {
+            int value = kernel_host_net.take_error(exchange->handle);
+            if (value) return value < 0 ? value : -value;
+            link->state = EGRESS_READY;
         }
     }
-    uint8_t prefix[2] = {(uint8_t)(size >> 8), (uint8_t)size};
-    if (!error) error = exchange_io(sockets, socket, handle, prefix, sizeof(prefix), 1);
-    if (!error) error = exchange_io(sockets, socket, handle, (uint8_t *)query, size, 1);
-    if (!error) error = exchange_io(sockets, socket, handle, prefix, sizeof(prefix), 0);
-    size_t length = (size_t)prefix[0] << 8 | prefix[1];
-    if (!error && length > capacity) error = -LINUX_EMSGSIZE;
-    if (!error) error = exchange_io(sockets, socket, handle, reply, length, 0);
-    close_socket(handle);
-    return error ? error : (int64_t)length;
+    if (link->state == EGRESS_FAILED) return -egress_take_error(link);
+    *events = link->state != EGRESS_PENDING ? 0 : exchange->direct ? GUEST_EVENT_OUT : handshake_events(link);
+    return 0;
+}
+
+// Asks `server` over TCP, along `route` (directly, or through the proxy), and waits for its reply.
+// Returns the reply's length in `reply`, or a negative errno. With `may_park`, where the call may
+// park, it parks (KERNEL_PARK) with the exchange kept, and its run again goes on with it (a UDP
+// query's send, which has done nothing else yet); otherwise it waits with the process locks
+// dropped (the stream answer path, whose write took the guest's bytes already).
+static int64_t dns_exchange(const GuestSockets *sockets, SocketObject *socket,
+                            const KernelNetEndpoint *server, const KernelEgressRoute *route,
+                            const void *query, size_t size, uint8_t *reply, size_t capacity, int may_park) {
+    if (route->action == KERNEL_EGRESS_REFUSE) return -route->error;
+    KernelTask *task = kernel_current;
+    int parks = may_park && task && kernel_park_may(task);
+    DnsExchange *exchange = parks && kernel_park_again(task) ? kernel_park_reclaim(task, &dns_exchange_tag) : NULL;
+    int64_t error = 0;
+    if (!exchange) {
+        if (!(exchange = calloc(1, sizeof(*exchange))) || !(exchange->out = malloc(2 + size))) {
+            free(exchange);
+            return -LINUX_ENOMEM;
+        }
+        exchange->handle = exchange->link.control = exchange->link.replies = BAD_SOCKET;
+        exchange->out[0] = (uint8_t)(size >> 8);
+        exchange->out[1] = (uint8_t)size;
+        memcpy(exchange->out + 2, query, size);
+        exchange->out_size = 2 + size;
+        dns_exchange_stage(exchange, DNS_STAGE_CONNECT);
+        error = dns_exchange_open(sockets, socket, exchange, server, route);
+    }
+    while (!error) {
+        uint32_t events = 0;
+        if (exchange->stage == DNS_STAGE_CONNECT) {
+            if ((error = dns_exchange_connect(exchange, &events))) break;
+            if (!events) {
+                dns_exchange_stage(exchange, DNS_STAGE_SEND);
+                continue;
+            }
+        } else {
+            int writing = exchange->stage == DNS_STAGE_SEND;
+            uint8_t *bytes = writing ? exchange->out : exchange->stage == DNS_STAGE_PREFIX ? exchange->prefix
+                                                                                         : exchange->reply;
+            size_t want = writing ? exchange->out_size : exchange->stage == DNS_STAGE_PREFIX ? 2 : exchange->length;
+            if (exchange->done == want) {
+                if (exchange->stage == DNS_STAGE_REPLY) break;
+                if (exchange->stage == DNS_STAGE_PREFIX) {
+                    exchange->length = (size_t)exchange->prefix[0] << 8 | exchange->prefix[1];
+                    if (exchange->length > capacity) {
+                        error = -LINUX_EMSGSIZE;
+                        break;
+                    }
+                }
+                dns_exchange_stage(exchange, exchange->stage + 1);
+                continue;
+            }
+            int64_t count = writing ? kernel_host_net.send(exchange->handle, bytes + exchange->done, want - exchange->done,
+                                                           0, NULL, 0)
+                                    : kernel_host_net.receive(exchange->handle, bytes + exchange->done,
+                                                              want - exchange->done, 0, NULL, NULL, NULL);
+            if (count > 0) {
+                exchange->done += (size_t)count;
+                continue;
+            }
+            int failure = count ? (int)-count : LINUX_ECONNRESET; // 0: the peer closed
+            if (failure == LINUX_EINTR) continue;
+            if (failure != LINUX_EAGAIN) {
+                error = -failure;
+                break;
+            }
+            events = writing ? GUEST_EVENT_OUT : GUEST_EVENT_IN;
+        }
+        int64_t parked = parks ? socket_park(socket, exchange->handle, events, NULL, 0, exchange->deadline,
+                                             exchange->deadline, 0)
+                               : 1;
+        if (parked == KERNEL_PARK)
+            return kernel_park_keep(task, exchange, dns_exchange_free, &dns_exchange_tag) ? -LINUX_ENOMEM : KERNEL_PARK;
+        if (parked == 1) error = exchange_wait(sockets, socket, exchange->handle, events);
+        else if (parked == -LINUX_EAGAIN) error = -LINUX_ETIMEDOUT;
+        else error = parked;
+    }
+    int64_t length = error ? error : (int64_t)exchange->length;
+    if (!error) memcpy(reply, exchange->reply, exchange->length);
+    dns_exchange_free(exchange);
+    return length;
 }
 
 // The reply to a query that went on over TCP (`length`, or the errno of the exchange): SERVFAIL
 // when the exchange failed. Returns the reply's length (0: none to give), or EINTR.
 static int64_t exchanged(const void *query, size_t size, int64_t length, uint8_t *reply, size_t capacity) {
-    if (length == -LINUX_EINTR) return length;
+    if (length == -LINUX_EINTR || length == KERNEL_PARK) return length;
     return length >= 0 ? length : (int64_t)kernel_dns_error(query, size, KERNEL_DNS_SERVFAIL, reply, capacity);
 }
 
@@ -1952,7 +2086,7 @@ static int dns_datagram(const GuestSockets *sockets, SocketObject *socket, const
         if (error) sent = error;
     } else if (verdict == KERNEL_EGRESS_DNS_FORWARD && dns.transport == KERNEL_EGRESS_STREAM) {
         int64_t length = exchanged(data, size, dns_exchange(sockets, socket, &dns.server, &dns.route, data, size, reply,
-                                                            DNS_MESSAGE_MAX), reply, DNS_MESSAGE_MAX);
+                                                            DNS_MESSAGE_MAX, 1), reply, DNS_MESSAGE_MAX);
         KernelDnsQuery query;
         if (length > 0 && !kernel_dns_parse_query(data, size, &query))
             length = (int64_t)kernel_dns_truncate(reply, (size_t)length, query.udp_size);
@@ -2378,7 +2512,7 @@ static int dns_stream_query(const GuestSockets *sockets, SocketObject *socket, c
     int64_t length = 0;
     if (verdict == KERNEL_EGRESS_DNS_ANSWER) length = (int64_t)dns.size;
     else if (verdict == KERNEL_EGRESS_DNS_FORWARD)
-        length = exchanged(query, size, dns_exchange(sockets, socket, &dns.server, &dns.route, query, size, reply + 2, DNS_MESSAGE_MAX),
+        length = exchanged(query, size, dns_exchange(sockets, socket, &dns.server, &dns.route, query, size, reply + 2, DNS_MESSAGE_MAX, 0),
                            reply + 2, DNS_MESSAGE_MAX);
     else if (verdict < 0)
         length = (int64_t)kernel_dns_error(query, size, KERNEL_DNS_SERVFAIL, reply + 2, DNS_MESSAGE_MAX);
@@ -2448,7 +2582,8 @@ static int connect_routed(const GuestSockets *sockets, SocketObject *socket, con
         set_routed_peer(socket, address, route.action == KERNEL_EGRESS_DIRECT);
         return 0;
     }
-    if (egress && egress->state == EGRESS_PENDING) return -LINUX_EALREADY;
+    if (egress && egress->state == EGRESS_PENDING)
+        return socket_deadline(socket, 1, 0) ? connect_proxied_settle(sockets, socket) : -LINUX_EALREADY;
     if (egress && egress->state == EGRESS_READY) return -LINUX_EISCONN;
     if (dial_state(socket) == KERNEL_SOCKET_DIAL_PENDING) return -LINUX_EALREADY;
     route = (KernelEgressRoute){.action = KERNEL_EGRESS_DIRECT};

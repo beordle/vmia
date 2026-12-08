@@ -7,12 +7,14 @@
 //
 // Exits 0 when every step passed, 1 when one failed; writes OUT_DIR/page.png.
 import {spawn} from 'node:child_process';
+import {createServer as createHttp} from 'node:http';
 import {join} from 'node:path';
 import {pathToFileURL, fileURLToPath} from 'node:url';
 
 const [playwrightDir, site, out] = process.argv.slice(2);
 const {chromium} = await import(pathToFileURL(join(playwrightDir, 'index.mjs')).href);
 const serve = fileURLToPath(new URL('../../runtime/embed/web/serve.mjs', import.meta.url));
+const {startServer: startRelay} = await import(new URL('../../runtime/embed/wisp/server.mjs', import.meta.url).href);
 
 let failures = 0;
 const ok = name => console.log(`web: ${name} ok`);
@@ -161,6 +163,22 @@ try {
     await expectOutput(second.page, 'not isolated: ls / | wc -l', 'ls / | wc -l', '17');
     await second.context.close();
   }
+
+  // ?wisp= and ?dns= (refactor/40-wisp.md): the shell's network goes through a Wisp relay (the
+  // Node one, here) over the browser's WebSocket, to an HTTP server on this machine by a name only
+  // the relay knows.
+  const web = createHttp((request, response) => response.end(`hello from ${request.url}\n`));
+  await new Promise(resolve => web.listen(0, '127.0.0.1', resolve));
+  const relay = await startRelay({port: 0, token: 'page', allow: ['127.0.0.1'], map: {'web.test': '127.0.0.1'}});
+  const query = `?wisp=${encodeURIComponent(`${relay.url}?token=page`)}&dns=${encodeURIComponent('localhost answer:127.0.0.1,::1; fake-ip')}`;
+  const third = await openShell(browser, plain.url + query, 'wisp');
+  if (third) {
+    await expectOutput(third.page, 'wisp: wget through the relay', `wget -q -O- http://web.test:${web.address().port}/page`,
+                       'hello from /page');
+    await third.context.close();
+  }
+  await relay.close();
+  web.close();
 } catch (error) {
   failed('page', error.stack);
 } finally {

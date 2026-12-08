@@ -1,7 +1,11 @@
 // The Web Worker of the page (page.mjs; refactor/39-terminals.md, section 6): fetches vmia.wasm
 // and rootfs.pack beside it, and runs `vmia run -t -w /root rootfs /bin/sh -l` through the
 // embedder every JavaScript host shares (vmia.mjs), with the guest's console as the terminal.
+// With a Wisp relay (the page's ?wisp=wss://RELAY/; refactor/40-wisp.md), the shell runs with
+// `--egress` that relay, over the browser's WebSocket, and ?dns=RULES as its --dns; without one
+// nothing leaves the page.
 import {Vmia} from './vmia.mjs';
+import {WispNetwork} from './wisp/client.mjs';
 
 // The bytes of `name`, telling the page how far it got.
 async function fetchBytes(name, label) {
@@ -45,6 +49,7 @@ onmessage = async ({data}) => {
     vmia = await Vmia.load(wasm, {
       stdout: bytes => postMessage({type: 'output', bytes}, [bytes.buffer]),
       stderr: bytes => postMessage({type: 'output', bytes}, [bytes.buffer]),
+      network: data.wisp ? new WispNetwork() : undefined,
     });
     vmia.image('rootfs', pack);
     let size = {cols: data.cols, rows: data.rows};
@@ -52,8 +57,10 @@ onmessage = async ({data}) => {
       if (message.type === 'resize') size = {cols: message.cols, rows: message.rows};
       else apply(message);
     }
-    const running = vmia.run(['run', '-w', '/root', 'rootfs', '/bin/sh', '-l'], {terminal: size});
-    postMessage({type: 'ready', text: `Alpine Linux in vmia.wasm${data.isolated ? '' : ' (not cross-origin isolated)'}`});
+    const egress = data.wisp ? ['--egress', data.wisp, ...(data.dns ? ['--dns', data.dns] : [])] : [];
+    const running = vmia.run(['run', ...egress, '-w', '/root', 'rootfs', '/bin/sh', '-l'], {terminal: size});
+    const network = data.wisp ? `, network through ${new URL(data.wisp).host}` : ', no network';
+    postMessage({type: 'ready', text: `Alpine Linux in vmia.wasm${network}${data.isolated ? '' : ' (not cross-origin isolated)'}`});
     postMessage({type: 'exit', status: await running});
   } catch (error) {
     postMessage({type: 'error', text: `vmia: ${error.message}`});

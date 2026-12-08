@@ -49,8 +49,15 @@ worker.onmessage = ({data}) => {
 };
 worker.onerror = event => say(`vmia: ${event.message || 'the worker failed to start'}`, true);
 
+// ?wisp=wss://RELAY/ (refactor/40-wisp.md): the guest's network goes through that Wisp relay;
+// without it the guest has none. Only ws: and wss: URLs are taken. ?dns=RULES is the shell's
+// --dns (core/net/dns.h), in place of the relay's default.
+const query = new URLSearchParams(location.search);
+const wisp = query.get('wisp');
+const relay = wisp && /^wss?:\/\/[^\s]+$/i.test(wisp) ? wisp : undefined;
+const dns = query.get('dns') || undefined;
 say('Loading vmia.wasm and the root file system…');
-worker.postMessage({type: 'start', cols: terminal.cols, rows: terminal.rows, isolated: self.crossOriginIsolated});
+worker.postMessage({type: 'start', cols: terminal.cols, rows: terminal.rows, isolated: self.crossOriginIsolated, wisp: relay, dns});
 // For the test (tests/web): the terminal's text, as a person reads it.
 globalThis.vmiaScreen = () => {
   const buffer = terminal.buffer.active, lines = [];
