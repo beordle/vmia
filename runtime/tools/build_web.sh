@@ -1,6 +1,7 @@
 #!/bin/sh
 # Builds the browser page into one static directory (refactor/39-terminals.md, section 6): the page
-# (runtime/embed/web/), the embedder every JavaScript host shares (runtime/embed/js/vmia.mjs),
+# (runtime/embed/web/), the embedder every JavaScript host shares (runtime/embed/js/vmia.mjs,
+# net.mjs), the Wisp client (runtime/embed/wisp/client.mjs, protocol.mjs; ?wisp=wss://RELAY/),
 # xterm.js (runtime/third_party/xterm/), vmia.wasm (tools/build_wasm.sh) and rootfs.pack, an
 # ELFROOT image of ROOTFS (tools/pack_rootfs.py; an Alpine minirootfs, as AGENTS.md fetches it), and
 # beside it rootfs.aot and rootfs.aot.d/, the code made ahead of time of it for this vmia.wasm
@@ -50,7 +51,10 @@ else
     printf '%s\n' 'build_web: no Node (NODE): no code made ahead of time, the page interprets everything'
 fi
 cp "$runtime/embed/web/index.html" "$runtime/embed/web/page.mjs" "$runtime/embed/web/worker.mjs" \
-    "$runtime/embed/web/translator.mjs" "$runtime/embed/web/store.mjs" "$runtime/embed/js/vmia.mjs" "$out/"
+    "$runtime/embed/web/translator.mjs" "$runtime/embed/web/store.mjs" "$runtime/embed/js/vmia.mjs" \
+    "$runtime/embed/js/net.mjs" "$out/"
+mkdir -p "$out/wisp"
+cp "$runtime/embed/wisp/client.mjs" "$runtime/embed/wisp/protocol.mjs" "$out/wisp/"
 mkdir -p "$out/vendor/xterm"
 cp "$runtime/third_party/xterm/xterm.mjs" "$runtime/third_party/xterm/xterm.css" \
     "$runtime/third_party/xterm/addon-fit.mjs" "$runtime/third_party/xterm/LICENSE" \
