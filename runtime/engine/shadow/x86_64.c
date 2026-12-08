@@ -711,24 +711,16 @@ static const GdbRspArchOps x86_64_gdb_ops = {
     .get_pc = x86_gdb_get_pc,
 };
 
-static X86ShadowSpace *g_x86_gdb_engine;
-static int x86_gdb_entry_pending;
-static void invalidate_range(void *opaque, uint64_t start, size_t size);
-
-static void x86_gdb_invalidate(uint64_t start, size_t size) {
-    if (g_x86_gdb_engine) invalidate_range(g_x86_gdb_engine, start, size);
-}
 
 static int x86_gdb_init(X86ShadowSpace *engine, int port) {
-    g_x86_gdb_engine = engine;
-    if (gdb_rsp_init(port, engine->host.memory, &x86_64_gdb_ops, x86_gdb_invalidate, X86_PAGE_SIZE, 2) != 0)
+    if (gdb_rsp_init(port, engine->host.memory, &x86_64_gdb_ops, invalidate_range, engine, X86_PAGE_SIZE, 2) != 0)
         return -1;
-    x86_gdb_entry_pending = 1;
+    engine->debugged = 1;
+    engine->debug_entry_pending = 1;
     return 0;
 }
 
-static void x86_gdb_stop(X86ShadowSpace *engine, X86ThreadState *state, int sig, int is_swbreak) {
-    g_x86_gdb_engine = engine;
+static void x86_gdb_stop(X86ThreadState *state, int sig, int is_swbreak) {
     GuestContext regs = {0};
     x86_shadow_save_context(&regs, state);
     uint64_t rip = regs.rip;
@@ -742,13 +734,12 @@ static void x86_gdb_stop(X86ShadowSpace *engine, X86ThreadState *state, int sig,
 }
 
 static void x86_gdb_before_continue(X86ShadowSpace *engine, X86ThreadState *state) {
-    if (x86_gdb_entry_pending) {
-        x86_gdb_entry_pending = 0;
-        x86_gdb_stop(engine, state, 5, 0);
+    if (engine->debug_entry_pending) {
+        engine->debug_entry_pending = 0;
+        x86_gdb_stop(state, 5, 0);
         return;
     }
     if (gdb_rsp_step_active()) {
-        g_x86_gdb_engine = engine;
         GuestContext regs = {0};
         x86_shadow_save_context(&regs, state);
         uint64_t rip = regs.rip;
@@ -763,7 +754,7 @@ static void x86_gdb_before_continue(X86ShadowSpace *engine, X86ThreadState *stat
         return;
     }
     if (gdb_rsp_has_breakpoint(state->saved_rip)) {
-        x86_gdb_stop(engine, state, 5, 1);
+        x86_gdb_stop(state, 5, 1);
     }
 }
 
@@ -2383,7 +2374,7 @@ static void raise_guest_signal(X86ShadowSpace *engine, X86ThreadState *state, X8
     if (gdb_rsp_active() &&
         (signal.signal == LINUX_SIGSEGV || signal.signal == LINUX_SIGILL ||
          signal.signal == LINUX_SIGTRAP || signal.signal == LINUX_SIGFPE || signal.signal == LINUX_SIGBUS)) {
-        x86_gdb_stop(engine, state, signal.signal, 0);
+        x86_gdb_stop(state, signal.signal, 0);
     }
     engine->host.safe_point(state, &signal);
 }
@@ -3391,7 +3382,7 @@ uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
             }
         }
         if (engine->trace_faults) trace_fault(engine, state, pc, &signal);
-        if (gdb_rsp_active()) x86_gdb_stop(engine, state, signal.signal, 0);
+        if (gdb_rsp_active()) x86_gdb_stop(state, signal.signal, 0);
         engine->host.safe_point(state, &signal);
     } else {
         __atomic_store_n(&state->safe_point, 0, __ATOMIC_SEQ_CST);
