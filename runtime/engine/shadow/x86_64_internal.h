@@ -177,6 +177,7 @@ struct X86ShadowSpace {
     KernelMutex lock;
     uint64_t xsave_mask; // the guest vector state threads keep (guest_vector_state)
     uint32_t use_xsaveopt;
+    int gdb_entry_pending; // a debugger is attached and the guest has not yet stopped for it (gdb_rsp.h)
 
     unsigned char *table; // the lookup table's address: its empty header
     uintptr_t *table_entries;
