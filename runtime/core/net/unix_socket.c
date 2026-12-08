@@ -19,6 +19,7 @@
 #include "core/event/park.h"
 #include "core/event/shared_pipe.h"
 #include "core/net/socket.h"
+#include "core/net/transport_wait.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
 #include "core/task/call_memory.h"
@@ -148,66 +149,25 @@ int kernel_unix_file_adopt(KernelUnix *view, uint32_t ref, unsigned open_flags, 
 // ---- Waiting ------------------------------------------------------------------------------------
 
 // One try of an operation: its result, or -EAGAIN with *wait the endpoint whose wake point tells
-// when to try again.
+// when to try again (core/net/transport_wait.h).
 typedef int64_t (*Attempt)(UnixFile *file, void *context, uint32_t *wait);
+typedef KernelTransportParkable Parkable;
 
-// Whether the call may park now (core/event/park.h), with what it has done so far: if so, it has
-// recorded that for its run again. NULL: it has done nothing a run again would not redo.
-typedef int (*Parkable)(void *context);
-
-// Another endpoint's wake point a parked call waits on (a full receiver's, a listener's): the park
-// keeps the watch until the call runs again.
 typedef struct {
-    KernelWakeWatch watch;
-    KernelWake *wake;
-} BorrowedWatch;
+    UnixFile *file;
+    Attempt attempt;
+    void *context;
+    Parkable parkable;
+} Waiting;
 
-static void borrowed_release(void *object) {
-    BorrowedWatch *borrowed = object;
-    kernel_wake_unwatch(borrowed->wake, &borrowed->watch);
-    free(borrowed);
+static int64_t attempt_of(void *context, uint32_t *wait) {
+    Waiting *waiting = context;
+    return waiting->attempt(waiting->file, waiting->context, wait);
 }
 
-enum { PARK_DONE = 1, PARK_AGAIN = 0, PARK_SLEEP = -1 };
-
-// One try with the park's waiter on `point`'s watch: PARK_DONE with *result (the try's own, or
-// KERNEL_PARK, or -EINTR: a signal is pending), PARK_AGAIN to look at another endpoint
-// (*wait), or PARK_SLEEP when the call cannot park and sleeps instead.
-static int park_try(UnixFile *file, KernelWakePoint *point, uint32_t *wait, uint32_t interest, Attempt attempt,
-                    void *context, Parkable parkable, int64_t deadline, int64_t *result) {
-    KernelTask *task = kernel_current;
-    KernelUnix *view = file->view;
-    KernelParkWait *slot = kernel_park_reserve(task, 1);
-    if (!slot) return PARK_SLEEP;
-    BorrowedWatch *borrowed = NULL;
-    KernelWaiterQueue *queue = &file->local->watch.queue;
-    if (*wait != file->ref) {
-        if (!(borrowed = malloc(sizeof(*borrowed)))) return PARK_SLEEP;
-        borrowed->wake = view->wake;
-        kernel_wake_watch(view->wake, &borrowed->watch, point);
-        queue = &borrowed->watch.queue;
-    }
-    slot->queue = queue;
-    slot->waiter.interest_mask = interest | GUEST_EVENT_ERR | GUEST_EVENT_HUP | GUEST_EVENT_RDHUP;
-    kernel_wq_add(queue, &slot->waiter);
-    kernel_wake_arm(view->wake, point);
-    uint32_t again = *wait;
-    *result = attempt(file, context, &again);
-    int outcome = *result != -LINUX_EAGAIN ? PARK_DONE : again != *wait ? PARK_AGAIN : PARK_SLEEP;
-    if (outcome == PARK_SLEEP && (!parkable || parkable(context))) {
-        *result = kernel_park_hold(task, 1, 0, NULL, deadline); // -EINTR takes the waiter off
-        if (*result == KERNEL_PARK && borrowed) {
-            slot->kept = borrowed;
-            slot->release = borrowed_release;
-            borrowed = NULL;
-        }
-        outcome = PARK_DONE;
-    } else {
-        kernel_park_drop(slot, 1);
-    }
-    if (borrowed) borrowed_release(borrowed);
-    *wait = again;
-    return outcome;
+static int parkable_of(void *context) {
+    Waiting *waiting = context;
+    return waiting->parkable(waiting->context);
 }
 
 // Tries until completion, an error, a signal, or the socket's deadline. The caller decides
@@ -216,64 +176,10 @@ static int park_try(UnixFile *file, KernelWakePoint *point, uint32_t *wait, uint
 // its deadline the one it began with.
 static int64_t wait_for(UnixFile *file, int nonblock, KernelTimeval timeout, uint32_t interest, Attempt attempt,
                         void *context, Parkable parkable) {
-    int parking = kernel_park_may(kernel_current);
-    int64_t deadline = nonblock ? 0 : guest_socket_timeout_deadline(timeout);
-    if (parking && deadline > 0) deadline = kernel_park_fixed(kernel_current, deadline);
-    uint32_t wait = file->ref;
-    int64_t result = attempt(file, context, &wait);
-    if (result != -LINUX_EAGAIN || !deadline) return result;
-    KernelUnix *view = file->view;
-    KernelThreadBlocker blocker;
-    kernel_blocker_init(&blocker);
-    for (;;) {
-        if (deadline >= 0 && kernel_clock_monotonic_ns() >= deadline) break;
-        KernelWakePoint *point = kernel_unix_point(view, wait);
-        if (!point) { // gone meanwhile: try again
-            result = attempt(file, context, &wait);
-            if (result != -LINUX_EAGAIN) break;
-            continue;
-        }
-        if (parking) {
-            int outcome = park_try(file, point, &wait, interest, attempt, context, parkable, deadline, &result);
-            if (outcome == PARK_DONE) break;
-            if (outcome == PARK_AGAIN) continue;
-            parking = 0;
-            continue;
-        }
-        KernelWakeWatch other;
-        KernelWaiterQueue *queue = &file->local->watch.queue;
-        int borrowed = wait != file->ref; // a full receiver's, or a listener's
-        if (borrowed) {
-            kernel_wake_watch(view->wake, &other, point);
-            queue = &other.queue;
-        }
-        KernelWaiter waiter = {.blocker = &blocker,
-                               .interest_mask = interest | GUEST_EVENT_ERR | GUEST_EVENT_HUP | GUEST_EVENT_RDHUP};
-        kernel_blocker_reset(&blocker);
-        kernel_wq_add(queue, &waiter);
-        kernel_wake_arm(view->wake, point);
-        uint32_t again = wait;
-        result = attempt(file, context, &again);
-        int sleep = result == -LINUX_EAGAIN && again == wait;
-        int woken = 0;
-        if (sleep) {
-            const KernelBlockHooks *block = view->block ? view->block : &kernel_block_hooks;
-            block->unlock_before_sleep(block->ctx);
-            woken = kernel_blocker_wait_interruptible(&blocker, deadline);
-            block->lock_after_sleep(block->ctx);
-        }
-        kernel_wq_remove(queue, &waiter);
-        if (borrowed) kernel_wake_unwatch(view->wake, &other);
-        wait = again;
-        if (result != -LINUX_EAGAIN) break;
-        if (woken == -LINUX_ETIMEDOUT) break; // -EAGAIN
-        if (woken < 0) {
-            result = woken;
-            break;
-        }
-    }
-    kernel_blocker_destroy(&blocker);
-    return result;
+    Waiting waiting = {file, attempt, context, parkable};
+    KernelTransportWaiter waiter = {file->view, file->ref, &file->local->watch};
+    return kernel_transport_wait(&waiter, nonblock, timeout, interest, attempt_of, &waiting,
+                                 parkable ? parkable_of : NULL);
 }
 
 static KernelTimeval timeout_of(UnixFile *file, int writing) {
@@ -1521,41 +1427,4 @@ int64_t kernel_unix_socketpair(const struct GuestSockets *sockets, KernelUnix *v
         return -LINUX_EFAULT;
     }
     return 0;
-}
-
-// ---- AF_INET endpoints --------------------------------------------------------------------------
-// A TCP socket of the instance's loopback (core/net/socket.c, refactor/38-loopback.md) moves its
-// bytes on a stream endpoint of the transport. Its open file description holds the endpoint
-// (kernel_transport_own); each process that uses it borrows an open file of it, which holds nothing.
-
-int kernel_unix_file_borrow(KernelUnix *view, uint32_t ref, GuestFdResource *out) {
-    return make_file(view, ref, 0, out);
-}
-
-void kernel_unix_file_unborrow(const GuestFdResource *resource) {
-    UnixFile *file = resource->metadata;
-    local_put(file->view, file->local);
-    free(file);
-}
-
-// A connect that waits for room on the listener's queue sleeps rather than parks: what it made
-// before it waits (its endpoint, its name) is not made again by a run from the start.
-static int connect_parkable(void *context) {
-    (void)context;
-    return 0;
-}
-
-int64_t kernel_unix_file_connect_name(const GuestFdResource *resource, const KernelUnixName *name, int nonblock) {
-    UnixFile *file = resource->metadata;
-    ConnectTry connect = {.name = name};
-    kernel_unix_credentials(&connect.credentials, 0);
-    return wait_for(file, nonblock, timeout_of(file, 1), GUEST_EVENT_OUT, try_connect, &connect, connect_parkable);
-}
-
-int64_t kernel_unix_file_accept(const GuestFdResource *resource, int nonblock, uint32_t *accepted) {
-    UnixFile *file = resource->metadata;
-    AcceptTry accept = {0};
-    int64_t result = wait_for(file, nonblock, timeout_of(file, 0), GUEST_EVENT_IN, try_accept, &accept, NULL);
-    if (result >= 0) *accepted = accept.accepted;
-    return result;
 }

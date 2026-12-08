@@ -15,6 +15,8 @@
 // waking the waiters of a change (core/event/wake.h) comes after it is released.
 
 #include "core/instance/instance_limits.h"
+#include "core/fd/fd_table.h"
+#include "core/net/identity.h"
 #include "core/net/socket_options.h"
 #include "core/instance/process_table.h"
 #include "core/event/wake.h"
@@ -31,8 +33,16 @@ enum {
     KERNEL_UNIX_PATH = 108,          // sun_path
     KERNEL_UNIX_SCM_MAX = 253,       // SCM_MAX_FD: files in one message
     KERNEL_UNIX_AREA_MAGIC = 0x58554b45, // "EKUX"
-    KERNEL_UNIX_AREA_VERSION = 6,
+    KERNEL_UNIX_AREA_VERSION = 7,
 };
+
+// Which front end an endpoint is of: AF_UNIX (core/net/unix.c) or the instance's TCP
+// (core/net/inet_local.c). Each has a pool of chunks of its own.
+enum { KERNEL_TRANSPORT_UNIX = 0, KERNEL_TRANSPORT_INET = 1, KERNEL_TRANSPORT_POOLS = 2 };
+
+// The reference a waiter for room in the INET pool waits on (kernel_transport_point): it is woken
+// as chunks of that pool are freed.
+#define KERNEL_TRANSPORT_POOL_REF UINT32_C(0xffffffff)
 
 // shutdown(2)'s bits, as Linux keeps them (RCV_SHUTDOWN, SEND_SHUTDOWN).
 enum { KERNEL_UNIX_SHUT_RD = 1, KERNEL_UNIX_SHUT_WR = 2, KERNEL_UNIX_SHUT_BOTH = 3 };
@@ -51,7 +61,26 @@ typedef enum {
     KERNEL_TRANSPORT_CONNECTED,
     KERNEL_TRANSPORT_EMBRYO,  // on a listener's accept queue
     KERNEL_TRANSPORT_CLOSED,  // released: kept only while messages it sent are queued (charged)
+    KERNEL_TRANSPORT_CONNECTING, // INET: on a listener's queue of connections waiting for room
 } KernelTransportState;
+
+// What a TCP endpoint of the instance's loopback keeps (core/net/inet_local.c), besides the
+// transport's: its names, how far its byte stream is, its urgent mark, and its signal-driven I/O.
+// The positions count bytes the way TCP's sequence numbers do, modulo 2^32.
+typedef struct {
+    KernelNetSockaddr local, peer;
+    uint32_t flags;      // KERNEL_INET_* (inet_local.h)
+    uint8_t urgent;      // KERNEL_INET_URGENT_*
+    uint8_t urgent_byte;
+    uint16_t reserved;
+    uint32_t received;   // bytes its peer queued for it (the peer's write_seq)
+    uint32_t visible;    // of those, the ones in its window (rcv_nxt); the rest are still the sender's
+    uint32_t copied;     // read, urgent bytes skipped included (copied_seq)
+    uint32_t urgent_seq; // where the urgent byte is
+    uint32_t maxseg;     // TCP_MAXSEG asked for, 0: the default
+    uint32_t syn_head, syn_tail, syn_count; // a listener's connecting endpoints (index + 1)
+    GuestFileAsync async; // its open file description's owner and signal (fcntl F_SETOWN, O_ASYNC)
+} KernelTransportInet;
 
 // ---- What AF_UNIX's messages carry (core/net/unix.c) ------------------------------------------
 
@@ -60,8 +89,7 @@ typedef struct {
     uint32_t uid, gid;
 } KernelUnixCredentials;
 
-// INET: the name of an AF_INET endpoint (core/net/socket.c), which no AF_UNIX address can spell.
-enum { KERNEL_UNIX_NAME_NONE, KERNEL_UNIX_NAME_PATH, KERNEL_UNIX_NAME_ABSTRACT, KERNEL_UNIX_NAME_INET };
+enum { KERNEL_UNIX_NAME_NONE, KERNEL_UNIX_NAME_PATH, KERNEL_UNIX_NAME_ABSTRACT };
 
 // A socket's name, as sockaddr_un holds it after the family: `length` bytes of `bytes` (an
 // abstract name starts with its NUL; a path name ends with one, as getsockname shows it).
@@ -111,9 +139,11 @@ typedef struct {
     uint8_t passcred;  // SO_PASSCRED
     uint8_t queued;    // an embryo on its listener's accept queue
     uint8_t gc;        // AF_UNIX's collector's marks
+    uint8_t domain;    // KERNEL_TRANSPORT_UNIX or _INET
+    uint8_t reserved_domain[3];
     int32_t error;     // a pending error (positive errno): SO_ERROR, the next read's ECONNRESET
     uint32_t peer;     // a reference, 0 for none
-    uint32_t listener; // EMBRYO: the listener it waits on
+    uint32_t listener; // EMBRYO, CONNECTING: the listener it waits on
     uint32_t peercred; // peer_credentials are set
     KernelUnixCredentials peer_credentials; // SO_PEERCRED
     KernelUnixCredentials credentials;      // its own, captured at socketpair, listen and connect
@@ -126,7 +156,7 @@ typedef struct {
     uint32_t head, tail; // its receive queue (message index + 1)
     uint32_t queue_bytes, queue_count;
     uint32_t accept_head, accept_tail, accept_count, backlog; // embryos (endpoint index + 1)
-    uint32_t next_embryo;
+    uint32_t next_embryo; // the next on its listener's accept queue, or (CONNECTING) connecting queue
     uint32_t holds;    // its first hold (index + 1)
     uint32_t holders;  // the sum of its holds' counts: open file descriptions of it
     uint32_t inflight; // rights in flight that name it
@@ -136,7 +166,10 @@ typedef struct {
     // An AF_INET endpoint's: the open file description that holds it (kernel_transport_own), whose
     // end releases it; {0, 0} for an AF_UNIX one, which its processes hold.
     KernelObjectId owner;
-    KernelUnixName name;
+    union {
+        KernelUnixName name;        // AF_UNIX
+        KernelTransportInet inet;   // INET
+    };
     KernelWakePoint wake;
 } KernelTransportEndpoint;
 
@@ -175,8 +208,12 @@ typedef struct {
     uint32_t magic, version;
     _Atomic uint32_t lock;
     uint32_t autobind;     // the last autobind name handed out
-    uint32_t endpoints_used, messages_used, chunks_used, rights_used, holds_used; // never used beyond
-    uint32_t free_endpoint, free_message, free_chunk, free_right, free_hold;
+    uint32_t endpoints_used, messages_used, rights_used, holds_used; // never used beyond
+    uint32_t free_endpoint, free_message, free_right, free_hold;
+    // The chunks of each pool (KERNEL_TRANSPORT_UNIX, _INET): the AF_UNIX one's are 1 ..
+    // KERNEL_UNIX_CHUNKS, the INET one's the KERNEL_INET_CHUNKS after them.
+    uint32_t chunks_used[KERNEL_TRANSPORT_POOLS], free_chunk[KERNEL_TRANSPORT_POOLS];
+    uint32_t pool_waiting; // a sender waits for chunks of the INET pool (pool_wake)
     uint32_t endpoint_rights; // rights in flight that are endpoints: when the collector may help
     uint32_t release;      // broker holds to let go of, chained through their records (index + 1)
     uint32_t reserved;
@@ -184,14 +221,15 @@ typedef struct {
     KernelUnixUser users[KERNEL_UNIX_USERS];
     KernelTransportEndpoint endpoints[KERNEL_UNIX_ENDPOINTS];
     KernelTransportMessage messages[KERNEL_UNIX_MESSAGES];
-    uint32_t chunk_next[KERNEL_UNIX_CHUNKS];
+    uint32_t chunk_next[KERNEL_UNIX_CHUNKS + KERNEL_INET_CHUNKS];
     KernelUnixRightRecord rights[KERNEL_UNIX_RIGHTS];
     KernelTransportHold hold_records[KERNEL_UNIX_HOLDS];
+    KernelWakePoint pool_wake;
 } KernelTransportArea;
 
 // The queued bytes, in chunks.
 typedef struct {
-    unsigned char chunks[KERNEL_UNIX_CHUNKS][KERNEL_UNIX_CHUNK];
+    unsigned char chunks[KERNEL_UNIX_CHUNKS + KERNEL_INET_CHUNKS][KERNEL_UNIX_CHUNK];
 } KernelTransportData;
 
 // ---- A process's view -------------------------------------------------------------------------
@@ -238,8 +276,13 @@ void kernel_transport_attach(KernelTransport *view, KernelTransportArea *area, K
 int kernel_transport_hold(KernelTransport *view, uint32_t ref, int32_t pid);
 void kernel_transport_drop(KernelTransport *view, uint32_t ref, int32_t pid);
 int kernel_transport_held(KernelTransport *view, uint32_t ref, int32_t pid);
-// Its wake point, for as long as the caller holds it; NULL for a stale reference.
+// Its wake point, for as long as the caller holds it; NULL for a stale reference. That of the INET
+// pool for KERNEL_TRANSPORT_POOL_REF.
 KernelWakePoint *kernel_transport_point(KernelTransport *view, uint32_t ref);
+// Readiness (GUEST_EVENT_*) as its front end says, and the counts of its wake point: 0 when the
+// endpoint is gone (ready is then ERR | HUP).
+int kernel_transport_poll_state(KernelTransport *view, uint32_t ref, uint32_t *ready, uint32_t *read_generation,
+                                uint32_t *write_generation);
 unsigned kernel_transport_type(KernelTransport *view, uint32_t ref);
 // Whether the endpoint `id` names (a reference as an object id) is open.
 int kernel_transport_live(KernelTransport *view, KernelObjectId id);
@@ -260,10 +303,24 @@ void kernel_transport_sweep_owners(KernelTransport *view);
 
 // ---- For the front ends: one operation under the lock -------------------------------------------
 
+// A signal an operation sends once it has let go of the lock (KernelTransportOp.signals): SIGIO or
+// the F_SETSIG signal with si_code `code` and si_band `band`, or (`urgent`) SIGURG.
+typedef struct {
+    GuestFileAsync async;
+    int32_t code;
+    uint32_t band;
+    int urgent;
+} KernelTransportSignal;
+
+enum { KERNEL_TRANSPORT_SIGNALS = 8 };
+
 typedef struct {
     KernelTransport *view;
     KernelTransportArea *area;
     uint64_t in[KERNEL_UNIX_ENDPOINTS / 64], out[KERNEL_UNIX_ENDPOINTS / 64];
+    KernelTransportSignal signals[KERNEL_TRANSPORT_SIGNALS];
+    unsigned signal_count;
+    int pool_freed; // chunks of the INET pool went while a sender waits for them
     uint16_t closing[KERNEL_UNIX_ENDPOINTS]; // endpoints whose last reference went
     unsigned closing_count;
     int collect; // an endpoint closed while endpoints are in flight (AF_UNIX's collector)
@@ -297,6 +354,10 @@ static inline void kernel_transport_wake_out(KernelTransportOp *op, const Kernel
     unsigned index = kernel_transport_index(op, endpoint);
     op->out[index / 64] |= (uint64_t)1 << (index % 64);
 }
+
+// The owner of `endpoint`'s open file description gets a signal once the operation ends (for an
+// endpoint with an owner): `code` (LINUX_POLL_*) for signal-driven I/O, or SIGURG.
+void kernel_transport_signal(KernelTransportOp *op, const KernelTransportEndpoint *endpoint, int32_t code, int urgent);
 
 // Takes a record from its free list, or one never used. 0 when there is none.
 uint32_t kernel_transport_take(uint32_t *free_list, uint32_t *used, uint32_t capacity,
@@ -349,5 +410,14 @@ void kernel_unix_message_freed(KernelTransportOp *op, KernelTransportMessage *me
 void kernel_unix_endpoint_released(KernelTransportOp *op, KernelTransportEndpoint *endpoint);
 // Endpoints that only files in flight refer to are collected (Linux's unix_gc).
 void kernel_unix_collect(KernelTransportOp *op);
+// Its readiness, the lock held (kernel_transport_poll_state).
+uint32_t kernel_unix_ready(KernelTransportArea *area, const KernelTransportEndpoint *endpoint);
+
+// ---- What the transport asks of the instance's TCP (core/net/inet_local.c) ------------------
+
+// The last reference to an INET endpoint went: what Linux's tcp_close does, unless its owner
+// closed it already (kernel_inet_close).
+void kernel_inet_local_released(KernelTransportOp *op, KernelTransportEndpoint *endpoint);
+uint32_t kernel_inet_local_ready(KernelTransportArea *area, const KernelTransportEndpoint *endpoint);
 
 #endif
