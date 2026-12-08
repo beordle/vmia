@@ -457,6 +457,7 @@ host/darwin/host_abilities.c
 host/darwin/window_memory.c
 host/darwin/guest_advice.c
 host/darwin/darwin_guest.c
+host/posix/control.c
 host/darwin/instance_shared.c
 host/darwin/darwin_file.c
 host/darwin/proxy_fs.c
@@ -502,6 +503,8 @@ worker/ios_aarch64.c
 [macos-launcher]
 host/darwin/launch.c
 host/posix/state_dir.c
+host/posix/instance_control.c
+host/posix/control.c
 host/darwin/switches.c
 engine/shadow/switches.c
 host/darwin/instance.c
@@ -732,6 +735,7 @@ arch/x86_64/insn_isa.c
 [linux-x86_64]
 worker/linux_x86_64.c
 host/posix/state_dir.c
+host/posix/instance_control.c
 host/linux/memory.c
 host/linux/window_memory.c
 host/linux/process_table.c

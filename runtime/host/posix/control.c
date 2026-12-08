@@ -177,6 +177,63 @@ int posix_control_take(int pair, int *client, char *line) {
     }
 }
 
+void posix_control_clients_init(PosixControlClients *clients) {
+    *clients = (PosixControlClients){0};
+    for (size_t i = 0; i < POSIX_CONTROL_PENDING; ++i) clients->slots[i].fd = -1;
+}
+
+void posix_control_clients_destroy(PosixControlClients *clients) {
+    for (size_t i = 0; i < POSIX_CONTROL_PENDING; ++i)
+        if (clients->slots[i].fd >= 0) close(clients->slots[i].fd);
+    posix_control_clients_init(clients);
+}
+
+void posix_control_clients_waits(const PosixControlClients *clients, struct pollfd *waits) {
+    for (size_t i = 0; i < POSIX_CONTROL_PENDING; ++i)
+        waits[i] = (struct pollfd){.fd = clients->slots[i].fd, .events = POLLIN};
+}
+
+void posix_control_clients_accept(PosixControlClients *clients, int listener) {
+    int client = posix_control_accept(listener);
+    if (client < 0) return;
+    size_t slot = 0;
+    for (size_t i = 0; i < POSIX_CONTROL_PENDING; ++i) {
+        if (clients->slots[i].fd < 0) {
+            slot = i;
+            break;
+        }
+        if (clients->slots[i].order < clients->slots[slot].order) slot = i;
+    }
+    if (clients->slots[slot].fd >= 0) close(clients->slots[slot].fd); // the one that has waited longest
+    clients->slots[slot].fd = client;
+    clients->slots[slot].order = ++clients->order;
+    clients->slots[slot].used = 0;
+}
+
+int posix_control_clients_read(PosixControlClients *clients, size_t slot, char *out) {
+    int client = clients->slots[slot].fd;
+    char *line = clients->slots[slot].line;
+    size_t used = clients->slots[slot].used;
+    if (client < 0) return -1;
+    ssize_t seen = recv(client, line + used, CONTROL_LINE_BYTES - used, MSG_PEEK | MSG_DONTWAIT);
+    if (seen < 0 && (errno == EAGAIN || errno == EINTR)) return -1;
+    char *end = seen > 0 ? memchr(line + used, '\n', (size_t)seen) : NULL;
+    size_t take = end ? (size_t)(end - (line + used)) + 1 : seen > 0 ? (size_t)seen : 0;
+    if (!take || recv(client, line + used, take, MSG_DONTWAIT) != (ssize_t)take ||
+        (!end && used + take == CONTROL_LINE_BYTES)) {
+        // Gone, or what it sends is no command line.
+        close(client);
+        clients->slots[slot].fd = -1;
+        return -1;
+    }
+    clients->slots[slot].used = used + take;
+    if (!end) return -1;
+    *end = 0;
+    memcpy(out, line, (size_t)(end - line) + 1);
+    clients->slots[slot].fd = -1;
+    return client;
+}
+
 // The process at the other end of the connected socket `fd`, or 0 when the host does not say.
 static long peer_pid(int fd) {
 #ifdef __linux__

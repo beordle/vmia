@@ -6,8 +6,10 @@
 // this program. What the worker runs it is told by a WorkerSpec (core/instance/worker_spec.h),
 // made here from the RunSpec; neither reads an environment variable for a setting.
 //
-// Not here yet: instances with a name (--name, and so vmia snapshot, stop and exec), --upper, -w,
-// a second -v but at /root, images by name, --gui.
+// An instance with a name (--name) is reached by `vmia stop`, `vmia snapshot` and `vmia device` at
+// the same socket as on Linux (host/posix/control.h), which its supervisor answers at.
+//
+// Not here yet: vmia exec, --upper, -w, a second -v but at /root, images by name, --gui.
 
 #include "instance.h"
 #include "serial.h"
@@ -31,14 +33,14 @@ extern char **environ;
 
 #ifdef VMIA_DARWIN_X86_64_WORKER
 static const char *const sandboxes[] = {"none", NULL};
-const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .serial = true};
+const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .serial = true, .names = true};
 const DebugOptionInfo *const instance_debug_options[] = {x86_shadow_debug_options, gdb_rsp_debug_options,
                                                          darwin_x86_debug_options, NULL};
 // Beside this program.
 static const char worker_name[] = "vmia-worker";
 #else
 static const char *const sandboxes[] = {"app-sandbox", NULL};
-const RunHost instance_host = {.platform = "linux/arm64", .sandboxes = sandboxes, .serial = true};
+const RunHost instance_host = {.platform = "linux/arm64", .sandboxes = sandboxes, .serial = true, .names = true};
 const DebugOptionInfo *const instance_debug_options[] = {window_debug_options, gdb_rsp_debug_options,
                                                          fixed_native_debug_options, NULL};
 // The sandboxed app bundle beside this program (build.sh).
@@ -132,10 +134,21 @@ int instance_run(const RunSpec *spec) {
     // The guest reads the caller's standard input only with -i, as on every host.
     int input = status ? -1 : spec->interactive ? STDIN_FILENO : open("/dev/null", O_RDONLY | O_CLOEXEC);
     if (!status && input < 0) status = refuse("/dev/null", strerror(errno));
+    // The name is taken before anything starts, as on every host: a second instance of the name is
+    // refused, and what a dead one left is taken over.
+    PosixControlName name = {.listener = -1, .directory = -1};
+    if (!status && spec->name) {
+        char message[CONTROL_MESSAGE_BYTES];
+        if (posix_control_listen(spec->state_dir, spec->name, &name, message, sizeof(message)))
+            status = refuse("--name", message);
+        else
+            config.name = &name;
+    }
     PrivateInstance own;
     if (!status && (error = instance_private_start(&own, worker, &config))) {
         fprintf(stderr, "vmia: cannot start the instance: %s\n", strerror(error));
         status = INSTANCE_FAILED;
+        posix_control_release(&name);
     }
     if (!status) {
         status = instance_member(own.control, bytes, size, input, image);
@@ -149,23 +162,12 @@ int instance_run(const RunSpec *spec) {
     return status;
 }
 
-// An instance has a name nowhere on macOS yet (instance_host.names), so none is there to reach.
-int instance_request(const char *state_dir, const char *name, const char *command, const char *file, char *message,
-                     size_t capacity) {
-    (void)state_dir, (void)command, (void)file;
-    snprintf(message, capacity, "%s: macOS instances have no names yet", name);
-    return CONTROL_BROKEN;
-}
+// instance_list and instance_request are host/posix/instance_control.c's.
 
 int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) {
     (void)state_dir, (void)name, (void)spec;
     fputs("vmia: exec is not available on this host yet\n", stderr);
     return INSTANCE_FAILED;
-}
-
-int instance_list(const char *state_dir, void (*each)(void *context, const InstanceListed *listed), void *context) {
-    (void)state_dir, (void)each, (void)context;
-    return CONTROL_OK;
 }
 
 // The host's serial ports, which --serial names.

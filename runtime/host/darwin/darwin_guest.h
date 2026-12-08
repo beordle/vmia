@@ -119,15 +119,35 @@ void darwin_guest_set_settings(const DarwinGuestSettings *settings);
 // (kernel_signal_from_terminal, without a terminal to test the foreground group by). From any
 // thread, and from a signal handler.
 void darwin_guest_terminal_signal(int signal);
-// The worker has a checkpoint channel (process.h, WORKER_CHECKPOINT_FD): the process keeps to what a
-// snapshot can hold (no fork, its standard streams as files a snapshot records, a named CPU
-// baseline), whichever memory it is in (window_memory.h). Set once, before darwin_guest_init.
+// The process can be snapshotted (its instance has a name: process.h, WORKER_CONTROL_FD) or was
+// restored from one: it keeps to what a snapshot can record (its standard streams as files a
+// snapshot records, a named CPU baseline), whichever memory it is in (window_memory.h). It may fork;
+// a snapshot is refused while the instance has another process (core/snapshot/snapshot.h). Set
+// once, before darwin_guest_init.
 void darwin_guest_set_checkpointable(void);
 int darwin_guest_checkpointable(void);
 void darwin_guest_checkpoint_save(KernelSnapshotSave *save);
 void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore);
 int darwin_guest_checkpoint_restored(void);
 void darwin_guest_checkpoint_rejected(void);
+
+// What the engine that runs the process's guest code gives a snapshot of it: what it keeps of a
+// thread outside its KernelTask (KernelSnapshotSave.thread_state; `host` is `context`), the
+// process's memory as core sees it, and the CPU the guest is shown and the instruction set it is
+// held to, which stay where they are while the process runs.
+typedef struct {
+    void (*thread_state)(void *context, KernelTask *task, uint64_t *tls, uint64_t *clear_child_tid);
+    MmSpace (*memory)(void *context);
+    const GuestCpuModel *cpu;
+    const GuestIsaPolicy *isa;
+    void *context;
+} DarwinSnapshotEngine;
+// Answers, on a host thread of its own, the commands the supervisor hands over `control` (the
+// worker's WORKER_CONTROL_FD, process.h; core/instance/control.h): snapshot and snapshot-exit, of
+// the process `engine` runs, through core/snapshot; the client publishes the snapshot, and
+// snapshot-exit then ends the process with status 0. `engine` must stay valid. 0, or an errno
+// when the thread cannot start.
+int darwin_guest_serve_control(int control, const DarwinSnapshotEngine *engine);
 // The process's first program, prepared (core/task/program.h): argv[0] through the mount table.
 // Returns 0 or a negative Linux errno; the caller releases `program` either way.
 int darwin_guest_first_program(size_t argc, char *const argv[], size_t envc, char *const envp[],

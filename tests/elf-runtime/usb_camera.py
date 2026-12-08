@@ -48,8 +48,8 @@ def first_cycle(worker, log, change):
 
 
 def darwin(worker, rootfs, out):
-    # The instance is reached by its name, as on Linux; macOS's instances have none yet
-    # (refactor/31-cli.md, section 7, step 4), and vmia says so.
+    # The instance is reached by its name, as on Linux (the supervisor answers at it:
+    # host/darwin/instance.c).
     log = out / "guest.log"
     env = dict(os.environ, VMIA_HOME=str(out / "home"))
     guest = start([worker, "run", "--name", "camera", "--root", f"{rootfs}:ro", "/probe"], log, env)

@@ -2162,25 +2162,7 @@ int instance_list_devices(void) {
     return INSTANCE_FAILED;
 }
 
-typedef struct {
-    void (*each)(void *context, const InstanceListed *listed);
-    void *context;
-} Listing;
-
-static void list_one(void *context, const PosixControlListed *listed) {
-    const Listing *listing = context;
-    listing->each(listing->context, &(InstanceListed){.name = listed->name, .pid = listed->pid});
-}
-
-int instance_list(const char *state_dir, void (*each)(void *context, const InstanceListed *listed), void *context) {
-    Listing listing = {each, context};
-    return posix_control_list(state_dir, list_one, &listing) ? CONTROL_BROKEN : CONTROL_OK;
-}
-
-int instance_request(const char *state_dir, const char *name, const char *command, const char *file, char *message,
-                     size_t capacity) {
-    return posix_control_request(state_dir, name, command, file, message, capacity);
-}
+// instance_list and instance_request are host/posix/instance_control.c's.
 
 int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) {
     RunStrings environment;
