@@ -304,7 +304,7 @@ static void *run_root(void *argument) {
     // Returns only when the engine cannot start (on a host without code generation, until the
     // engine has its threaded tier: refactor/32-no-jit.md); the reason is on the guest's standard
     // error.
-    int status = fixed_native_run(&self->space, sp, entry, &self->process_lock, self->diagnostic_fd, 0, -1);
+    int status = fixed_native_run(&self->space, sp, entry, &self->process_lock, self->diagnostic_fd, 0, 0);
     darwin_host_end(status);
 }
 

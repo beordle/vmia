@@ -13,13 +13,13 @@
 #include "core/host_memory.h"
 #include "core/instance/object.h"
 #include "darwin_guest.h"
-#include "checkpoint_channel.h"
 #include "window_memory.h"
 #include "guest_futex.h"
 #include "host_abilities.h"
 #include "jit_publish.h"
 #include "process.h"
 #include "shadow_share.h"
+#include "snapshot_gate.h"
 #include "core/instance/instance.h"
 #include "core/instance/process_table.h"
 #include "core/util/debug_options.h"
@@ -849,10 +849,7 @@ void fixed_native_fork_child(int host_writes) {
     state->clear_tid = state->robust_list_head = 0;
     stack_t alt = {.ss_sp = state->signal_stack, .ss_size = FN_SIGNAL_STACK_SIZE};
     sigaltstack(&alt, NULL);
-    // A snapshot is of the instance's first process: the child takes none, and its copy of the
-    // gate and the stream (process.h) would keep them open past the parent.
-    close(WORKER_CHECKPOINT_FD);
-    close(WORKER_CHECKPOINT_CONTROL_FD);
+    darwin_snapshot_gate_forked();
     // The instance service takes the process lock rebuilt above.
     darwin_guest_after_fork_ready();
 }
@@ -1473,16 +1470,6 @@ static _Noreturn void run_main(DarwinThread *thread, uint64_t pc) {
     aarch64_shadow_enter_asm(&thread->arch, shadow);
 }
 
-static int write_checkpoint(void *opaque, const void *data, size_t size) {
-    int fd = *(const int *)opaque;
-    if (!size) return 0;
-    if (size >= CHECKPOINT_STREAM_CANCEL) return -LINUX_EOVERFLOW;
-    uint32_t count = (uint32_t)size;
-    int error = checkpoint_channel_send(fd, &count, sizeof(count));
-    if (!error) error = checkpoint_channel_send(fd, data, size);
-    return error ? -darwin_linux_errno(error) : 0;
-}
-
 static void checkpoint_thread_state(void *opaque, KernelTask *task, uint64_t *tls, uint64_t *clear_tid) {
     (void)opaque;
     DarwinThread *thread = engine_thread((DarwinGuestThread *)task);
@@ -1490,102 +1477,30 @@ static void checkpoint_thread_state(void *opaque, KernelTask *task, uint64_t *tl
     *clear_tid = thread->clear_tid;
 }
 
-// The launcher's answer once the image is whole: CHECKPOINT_COMMIT (the snapshot is published and
-// the guest ends), CHECKPOINT_ABORT (the guest goes on: a snapshot that leaves it running), or 0
-// when the gate broke.
-static char checkpoint_published(void) {
-    const char ready = CHECKPOINT_READY;
-    ssize_t count;
-    do { count = send(WORKER_CHECKPOINT_CONTROL_FD, &ready, 1, MSG_NOSIGNAL); } while (count < 0 && errno == EINTR);
-    if (count != 1) return 0;
-    char reply;
-    // A save request can arrive again while the launcher is publishing the first image.
-    do { count = read(WORKER_CHECKPOINT_CONTROL_FD, &reply, 1); }
-    while ((count < 0 && errno == EINTR) ||
-           (count == 1 && (reply == CHECKPOINT_SAVE || reply == CHECKPOINT_SAVE_SAME_CPU)));
-    return count == 1 && (reply == CHECKPOINT_COMMIT || reply == CHECKPOINT_ABORT) ? reply : 0;
-}
-
-// No snapshot: the stream ends with CHECKPOINT_STREAM_CANCEL and why, for the client.
-static void refuse_checkpoint(int image, const char *why) {
-    const uint32_t cancel = CHECKPOINT_STREAM_CANCEL;
-    uint32_t length = (uint32_t)strnlen(why, CHECKPOINT_REASON_MAX);
-    if (!checkpoint_channel_send(image, &cancel, sizeof(cancel)) &&
-        !checkpoint_channel_send(image, &length, sizeof(length)))
-        (void)checkpoint_channel_send(image, why, length);
-}
-
-// A snapshot, asked for on the gate (CHECKPOINT_SAVE, or CHECKPOINT_SAVE_SAME_CPU for one that
-// may only resume on a CPU like this one).
-static void capture_checkpoint(int image, int same_cpu) {
-    // Of memory core/mm keeps: a program at fixed addresses without a window is in the host's own.
-    if (!darwin_space_managed(engine.root.space)) {
-        refuse_checkpoint(image, "the program is at fixed addresses, in the host's own memory: a position-independent "
-                                 "one can be snapshotted, or one in a guest window (--debug window)");
-        return;
-    }
-    MmSpace space = darwin_space_mm(engine.root.space);
-    KernelSnapshotSave save = {.memory = &space, .cpu = &engine.cpu, .isa = &engine.isa, .same_cpu_only = same_cpu,
-                               .thread_state = checkpoint_thread_state, .read_file_page = darwin_guest_read_page};
-    darwin_guest_checkpoint_save(&save);
-    KernelTask control = {.process = save.process};
-    kernel_current = &control;
-    SnapshotWriter writer;
-    snapshot_writer_init(&writer, write_checkpoint, &image);
-    int error = kernel_snapshot_take(&control, &save, &writer);
-    snapshot_writer_release(&writer);
-    if (error) {
-        refuse_checkpoint(image, save.message);
-    } else {
-        const uint32_t end = 0;
-        uint32_t status = 0;
-        int stream_error = checkpoint_channel_send(image, &end, sizeof(end));
-        if (!stream_error) stream_error = checkpoint_channel_read(image, &status, sizeof(status));
-        if (!stream_error && !status) {
-            // The client has the image whole before the launcher answers.
-            char answer = checkpoint_published();
-            if (answer == CHECKPOINT_COMMIT) darwin_host_end(0);
-            if (answer == CHECKPOINT_ABORT) {
-                kernel_snapshot_resume(&control);
-                kernel_current = NULL;
-                return;
-            }
-            dprintf(engine.diagnostic_fd, "vmia: snapshot publication was not confirmed, guest resumed\n");
-        }
-        // Else the launcher told the client why.
-    }
-    kernel_snapshot_resume(&control);
-    kernel_current = NULL;
-    darwin_guest_checkpoint_rejected();
-}
-
-static void *checkpoint_control(void *opaque) {
-    int image = (int)(intptr_t)opaque;
-    for (;;) {
-        char action;
-        ssize_t count = read(WORKER_CHECKPOINT_CONTROL_FD, &action, 1);
-        if (count < 0 && errno == EINTR) continue;
-        if (count != 1) break;
-        if (action == CHECKPOINT_SAVE || action == CHECKPOINT_SAVE_SAME_CPU)
-            capture_checkpoint(image, action == CHECKPOINT_SAVE_SAME_CPU);
-    }
-    close(WORKER_CHECKPOINT_CONTROL_FD);
-    close(image);
+// DarwinSnapshotEngine.prepare: the root process's memory, of which core/mm keeps all but that of a
+// program at fixed addresses without a window (the host's own).
+static const char *prepare_snapshot(KernelSnapshotSave *save, MmSpace *memory) {
+    if (!darwin_space_managed(engine.root.space))
+        return "the program is at fixed addresses, in the host's own memory: a position-independent one can be "
+               "snapshotted, or one in a guest window (--debug window)";
+    *memory = darwin_space_mm(engine.root.space);
+    save->cpu = &engine.cpu;
+    save->isa = &engine.isa;
+    save->thread_state = checkpoint_thread_state;
+    save->read_file_page = darwin_guest_read_page;
     return NULL;
 }
 
-// The thread that answers the gate, for a process that can be snapshotted (`checkpoint`, the
-// stream, not -1). 0, or -1.
-static int start_checkpoint_control(int checkpoint) {
-    if (checkpoint < 0) return 0;
-    pthread_t control;
-    if (darwin_guest_create_host_thread(&control, checkpoint_control, (void *)(intptr_t)checkpoint)) return -1;
-    pthread_detach(control);
-    return 0;
+static DarwinSnapshotEngine snapshot_engine = {.prepare = prepare_snapshot};
+
+static int start_snapshot_gate(int snapshots) {
+    if (!snapshots) return 0;
+    snapshot_engine.diagnostic_fd = engine.diagnostic_fd;
+    return darwin_snapshot_gate_start(&snapshot_engine);
 }
 
 int fixed_native_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entry,
-                     pthread_mutex_t *lock, int diagnostic_fd, int trace, int checkpoint) {
+                     pthread_mutex_t *lock, int diagnostic_fd, int trace, int snapshots) {
     if (start_engine(space, lock, diagnostic_fd, trace)) return 125;
 
     DarwinThread *main_thread = NULL;
@@ -1606,7 +1521,7 @@ int fixed_native_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entr
     }
     darwin_guest_thread_attach(&main_thread->thread, pthread_self());
     pthread_mutex_unlock(lock);
-    if (start_checkpoint_control(checkpoint)) return 125;
+    if (start_snapshot_gate(snapshots)) return 125;
     run_main(main_thread, entry.value);
 }
 
@@ -1625,7 +1540,7 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
 }
 
 int fixed_native_restore(DarwinGuestSpace *memory_space, pthread_mutex_t *lock, int diagnostic_fd, int trace,
-                         int image, int checkpoint, void (*resumed)(const void *context), const void *context) {
+                         int image, int snapshots, void (*resumed)(const void *context), const void *context) {
     struct stat status;
     if (fstat(image, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0) return 125;
     size_t size = (size_t)status.st_size;
@@ -1665,7 +1580,7 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, pthread_mutex_t *lock, 
         ++engine.root.threads;
     }
     kernel_snapshot_threads_release(&threads);
-    if (darwin_guest_checkpoint_restored() || start_checkpoint_control(checkpoint)) return 125;
+    if (darwin_guest_checkpoint_restored() || start_snapshot_gate(snapshots)) return 125;
     if (resumed) resumed(context);
     pthread_mutex_unlock(lock);
     run_main(main_thread, main_thread->start_pc);

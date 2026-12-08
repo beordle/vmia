@@ -6,6 +6,7 @@
 #include <string.h>
 #include <sys/mman.h>
 
+#include "core/errno_map.h"
 #include "core/task/vdso.h"
 
 static const char *load_image(DarwinX86Memory *address_space, ElfImage *image, const unsigned char *bytes,
@@ -85,16 +86,27 @@ static const char *load_vdso(const MmSpace *space, GuestAddress *vdso) {
     return NULL;
 }
 
-static const char *build_stack(GuestMemory *memory, const KernelProgram *program,
+// MmTake: the stack and its guard page at `start`, in the arena the space reserved (no access).
+static int take_stack(void *context, uint64_t start, uint64_t size) {
+    (void)context;
+    void *mapping = mmap((void *)(uintptr_t)start, size, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    return mapping == MAP_FAILED ? -LINUX_ENOMEM : 0;
+}
+
+// The stack goes in the guest's arena, where the layout puts it (core/mm/mm.h), so that a snapshot
+// restores it where it was; its guard page below is a region core/mm knows of, which nothing is
+// placed over and a snapshot has.
+static const char *build_stack(DarwinX86Memory *address_space, const KernelProgram *program,
                                GuestAddress interpreter_base, GuestAddress vdso,
                                const GuestCpuModel *model, GuestAddress *sp) {
-    size_t size = 8 << 20;
+    GuestMemory *memory = address_space->space.memory;
+    size_t size = MM_STACK_BYTES;
     size_t page = memory->page_size;
-    unsigned char *mapping = mmap(NULL, size + page, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (mapping == MAP_FAILED) return "cannot reserve the Linux guest stack";
-    unsigned char *stack = mapping + page;
-    if (mprotect(stack, size, PROT_READ | PROT_WRITE)) {
-        munmap(mapping, size + page);
+    int64_t guard = mm_place_in(&address_space->space, 0, size + page, take_stack, NULL);
+    if (guard < 0) return "cannot reserve the Linux guest stack";
+    unsigned char *stack = (unsigned char *)(uintptr_t)guard + page;
+    if (mprotect(stack, size, PROT_READ | PROT_WRITE) || mm_record_map(memory, (uint64_t)guard, page, GUEST_ANONYMOUS)) {
+        mmap((void *)(uintptr_t)guard, size + page, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
         return "cannot map the Linux guest stack";
     }
     memory->stack = (GuestRegion){.start = {(uintptr_t)stack}, .size = size, .permissions = GUEST_READ | GUEST_WRITE};
@@ -123,5 +135,5 @@ const char *darwin_x86_program_load(DarwinX86Memory *address_space, KernelProgra
         *entry = program->interpreter.entry;
     }
     error = load_vdso(&address_space->space, &vdso);
-    return error ? error : build_stack(address_space->space.memory, program, interpreter_base, vdso, model, sp);
+    return error ? error : build_stack(address_space, program, interpreter_base, vdso, model, sp);
 }

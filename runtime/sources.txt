@@ -309,6 +309,7 @@ host/darwin/host_abilities.c
 host/darwin/window_memory.c
 host/darwin/guest_advice.c
 host/darwin/darwin_guest.c
+host/darwin/snapshot_gate.c
 host/darwin/instance_shared.c
 host/darwin/darwin_file.c
 host/darwin/proxy_fs.c
