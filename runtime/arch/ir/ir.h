@@ -130,6 +130,10 @@ typedef struct IrHelper {
     const char *name;
     uint64_t (*fn)(void *state, uint64_t a, uint64_t b, uint64_t c);
     unsigned effects; // IR_HELPER_*
+    // Its number in its guest's table (IrGuest.helpers), and the version of what it computes: code
+    // made ahead of time calls a helper by number (refactor/39-aot.md, section 5), so a helper
+    // keeps its number, and its version changes when its results do.
+    uint16_t id, version;
 } IrHelper;
 
 typedef struct IrOp {
@@ -174,6 +178,9 @@ typedef struct IrGuest {
     uint32_t scratch_offset, scratch_size;
     // A name for the slot at `offset` (for ir_print), or NULL.
     const char *(*slot_name)(uint32_t offset);
+    // Every helper its front end calls, helpers[h->id] == h (NULL where no helper has the number).
+    const IrHelper *const *helpers;
+    uint32_t helper_count;
 } IrGuest;
 
 typedef struct IrBlock {

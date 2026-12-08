@@ -37,7 +37,9 @@
 #    (tools/check_globals.sh). Skipped on other machines.
 # V  vmia.wasm builds (tools/build_wasm.sh, zig; refactor/34-wasm.md, M2), with -Werror, and runs guest
 #    commands of VMIA_TEST_ROOTFS in Node through runtime/embed/js/ with the native answers
-#    (tests/wasm/run.sh); without Node (NODE, else node on PATH) or a root file system it only builds
+#    (tests/wasm/run.sh); without Node (NODE, else node on PATH) or a root file system it only builds;
+#    and the IR's WebAssembly back end agrees with the IR interpreter on random IR and on x86-64
+#    blocks lifted from VMIA_TEST_ROOTFS's busybox (tests/wasm/ir_diff.sh; refactor/39-aot.md)
 # K  leak checks (tests/leak/run.sh): the Linux x86-64 worker built with LeakSanitizer runs L's guest
 #    programs, and every process it is checks its heap as it ends; fails on a leak. Needs an x86-64
 #    Linux host, zig as L, and LEAK_CC (default: clang) with a LeakSanitizer that survives a fork of
@@ -133,7 +135,7 @@ runtime/core/snapshot/*             *M
 runtime/core/*                      *
 runtime/abi/*                       *
 runtime/arch/*.h                    *
-runtime/arch/x86_64/*               CLRX
+runtime/arch/x86_64/*               CLRVX
 runtime/arch/aarch64/*              BDGX
 runtime/engine/*.h                  *
 runtime/engine/shadow/aarch64*      BDGX
@@ -465,8 +467,9 @@ check_D() {
 
 check_V() {
     need_zig V || return 0
-    if ZIG="$zig" sh "$runtime/../tests/wasm/run.sh" "$out/V" >"$out/V.log" 2>&1; then
-        grep -E '^wasm: no ' "$out/V.log" | sed 's/^/    /' || :
+    if ZIG="$zig" sh "$runtime/../tests/wasm/run.sh" "$out/V" >"$out/V.log" 2>&1 &&
+        ZIG="$zig" sh "$runtime/../tests/wasm/ir_diff.sh" "$out/V-ir" >>"$out/V.log" 2>&1; then
+        grep -E '^(wasm|ir_diff): no ' "$out/V.log" | sed 's/^/    /' || :
         pass V
     else
         sed 's/^/    /' "$out/V.log" | tail -n 30

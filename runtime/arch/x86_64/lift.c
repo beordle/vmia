@@ -9,6 +9,8 @@
 
 #include "lift_internal.h"
 #include "insn_isa.h"
+#include "sse.h"
+#include "x87.h"
 
 #include <string.h>
 
@@ -473,8 +475,8 @@ static uint64_t rcr_fn(void *state, uint64_t a, uint64_t info, uint64_t unused) 
     (void)state, (void)unused;
     return rotate_through_carry(a, info, 0);
 }
-static const IrHelper rcl_helper = {"rcl", rcl_fn, 0};
-static const IrHelper rcr_helper = {"rcr", rcr_fn, 0};
+static const IrHelper rcl_helper = {"rcl", rcl_fn, 0, X86_HELPER_RCL, 1};
+static const IrHelper rcr_helper = {"rcr", rcr_fn, 0, X86_HELPER_RCR, 1};
 
 // SHLD (left) and SHRD of dst by count with bits from src.
 static void double_shift(Lift *l, int left, IrValue count) {
@@ -714,14 +716,22 @@ static uint64_t cpuid_fn(void *state, uint64_t a, uint64_t b, uint64_t c) {
     s->gpr[X86_RAX] = regs[0], s->gpr[X86_RBX] = regs[1], s->gpr[X86_RCX] = regs[2], s->gpr[X86_RDX] = regs[3];
     return 0;
 }
-static const IrHelper cpuid_helper = {"cpuid", cpuid_fn, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE};
+static const IrHelper cpuid_helper = {"cpuid", cpuid_fn, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, X86_HELPER_CPUID,
+                                      1};
 
 static uint64_t rdtsc_fn(void *state, uint64_t a, uint64_t b, uint64_t c) {
     (void)a, (void)b, (void)c;
     const X86CpuState *s = state;
     return s->env && s->env->tsc ? s->env->tsc(s->env->ctx) : 0;
 }
-static const IrHelper rdtsc_helper = {"rdtsc", rdtsc_fn, IR_HELPER_READS_STATE};
+static const IrHelper rdtsc_helper = {"rdtsc", rdtsc_fn, IR_HELPER_READS_STATE, X86_HELPER_RDTSC, 1};
+
+const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT] = {
+    [X86_HELPER_RCL] = &rcl_helper,         [X86_HELPER_RCR] = &rcr_helper,
+    [X86_HELPER_CPUID] = &cpuid_helper,     [X86_HELPER_RDTSC] = &rdtsc_helper,
+    [X86_HELPER_SSE] = &x86_sse_helper,     [X86_HELPER_X87] = &x86_x87_helper,
+    [X86_HELPER_X87_STORE] = &x86_x87_store_helper,
+};
 
 // ---- One instruction -------------------------------------------------------------------------
 
