@@ -5,8 +5,8 @@
 #
 # Needs an x86-64 Linux host, and zig to build the static musl guest programs (ZIG, default: zig on PATH).
 # CC selects the compiler for the dynamically linked guest programs, which use the host's own C
-# library and dynamic linker. The worker is built as runtime/tools/build_linux.sh builds it (musl,
-# with ZIG), or with WORKER_CC (WORKER_CC=cc: glibc's). VMIA_TEST_ROOTFS names an x86-64 Linux root file system
+# library and dynamic linker. The worker is built as runtime/tools/build_linux.sh builds it
+# (against musl), or with WORKER_CC (WORKER_CC=cc: glibc's). VMIA_TEST_ROOTFS names an x86-64 Linux root file system
 # (an unpacked Alpine minirootfs, for one) to also run its programs with it as the root (--root), and
 # as the lower layer of an overlay (--upper).
 #

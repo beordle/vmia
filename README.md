@@ -13,11 +13,10 @@ VMIA is a user-mode Linux runtime. A worker process translates the program's mac
 
 ## Try it
 
-On an x86-64 Linux machine with zig 0.15.2 (`pip install ziglang==0.15.2`; vmia is linked
-static against musl):
+On an x86-64 Linux machine with a C compiler for musl (vmia is linked static against musl:
+`apt install musl-tools` on Debian and Ubuntu; Alpine's `cc` is one):
 
 ```sh
-export ZIG=$(python3 -c 'import os, ziglang; print(os.path.dirname(ziglang.__file__))')/zig
 sh runtime/tools/build_linux.sh /tmp/vmia
 curl -fsSL https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz \
   | (mkdir /tmp/alpine && tar -xz -C /tmp/alpine)
