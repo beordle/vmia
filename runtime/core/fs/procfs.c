@@ -5,7 +5,7 @@
 #include "core/fs/proc_mem.h"
 #include "core/fs/proc_userns.h"
 #include "../abi_wire.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 #include "core/event/kernel_lock.h"
 #include "core/event/pipe.h"
 #include "core/fd/files.h"
@@ -22,7 +22,6 @@
 #include <stdlib.h>
 #include <string.h>
 #if !defined(_WIN32)
-#include <unistd.h>
 #endif
 
 void kernel_procfs_init(KernelProcFs *fs, GuestMachine machine, const GuestMemory *memory, GuestFdTable *files,
@@ -62,14 +61,10 @@ static int64_t pid_of(const KernelProcFs *fs) {
 static int64_t ppid_of(const KernelProcFs *fs) { return fs->get_ppid ? fs->get_ppid() : 0; }
 
 int kernel_online_cpus(void) {
-#if defined(_WIN32)
-    return 4;
-#else
-    long count = sysconf(_SC_NPROCESSORS_ONLN);
+    int count = host_online_cpus();
     if (count < 1) count = 4;
     if (count > 64) count = 64;
-    return (int)count;
-#endif
+    return count;
 }
 
 // ---- File contents ----------------------------------------------------------------------------
@@ -123,11 +118,24 @@ static char *text_finish(Text *text, int failed, size_t *length) {
     return text->data;
 }
 
+// The memory of the calling process: in a host process that runs several guest processes
+// (refactor/22-single-process.md, section 15) the caller's own, not the one the file system was made
+// with; that one without a caller.
+static const GuestMemory *own_memory(const KernelProcFs *fs) {
+    const KernelTask *task = kernel_current;
+    return task && task->process && task->process->memory ? task->process->memory : fs->memory;
+}
+
+// Whether the caller is the process the file system was made with, whose executable it has
+// (kernel_procfs_set_executable); another process of the same host process is known by what it
+// published, as one in another host process.
+static int made_for_caller(const KernelProcFs *fs) { return own_memory(fs) == fs->memory; }
+
 static char *maps(const KernelProcFs *fs, size_t *length) {
     Text text;
     if (!text_start(&text)) return NULL;
     int failed = 0;
-    const GuestMemory *memory = fs->memory;
+    const GuestMemory *memory = own_memory(fs);
     for (size_t i = 0; memory && i < memory->region_count && !failed; ++i) {
         GuestRegion region = memory->regions[i];
         failed = text_append(&text, "%012llx-%012llx %c%c%cp 00000000 00:00 0\n",
@@ -490,9 +498,11 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
         *data = copy_text(line, length);
         break;
     case FILE_CMDLINE:
-        // Its own arguments a process reads whole; another's as it published them. A zombie has
-        // none left, as on Linux.
-        if (target->own)
+        // Its own arguments a process reads whole; another's as it published them, and so does
+        // another process of the same host process (refactor/22-single-process.md, section 15),
+        // for the file system's are the process's it was made with. A zombie has none left, as on
+        // Linux.
+        if (target->own && made_for_caller(fs))
             *data = fs->cmdline_len ? copy_bytes(fs->cmdline, fs->cmdline_len, length) : copy_bytes("vmia", 5, length);
         else if (target->view.process.state == KERNEL_PID_ZOMBIE)
             *data = copy_text("", length);
@@ -514,7 +524,7 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
         // AT_PAGESZ with the guest's page size (GuestAbi.page_size) where there is guest memory,
         // then AT_NULL.
         uint64_t auxv[4] = {0}, *end = auxv;
-        if (fs->memory) *end++ = 6, *end++ = fs->memory->page_size;
+        if (own_memory(fs)) *end++ = 6, *end++ = own_memory(fs)->page_size;
         *data = copy_bytes(auxv, (size_t)(end + 2 - auxv) * sizeof(*auxv), length);
         break;
     }
@@ -1237,7 +1247,7 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
     if (what == DIR_FD && slash) return open_descriptor(fs, id, descriptor_number(slash + 1), kflags, out);
     if (slash) return -LINUX_ENOENT;
     if (what == FILE_MEM)
-        return kernel_proc_mem_open(target.view.process.id, process_ino(id, what), target.view.task.cred.euid,
+        return kernel_proc_mem_open(fs, target.view.process.id, process_ino(id, what), target.view.task.cred.euid,
                                     target.view.task.cred.egid, kflags, out);
     if (what == DIR_NAMESPACES) {
         ino = process_ino(id, what);
@@ -1258,7 +1268,7 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
         if (error) return error;
         return kernel_listing_open(&kernel_procfs_ops, fs, path, entries, count, ino, LINUX_PROC_SUPER_MAGIC, kflags, out);
     }
-    if (what == LINK_EXE && target.own) {
+    if (what == LINK_EXE && target.own && made_for_caller(fs)) {
         // Another magic link: the executable itself, wherever its path now leads.
         if (!fs->exe_file) return -LINUX_ENOENT;
         *out = (KernelOpened){.existing = guest_file_retain(fs->exe_file)};
@@ -1367,7 +1377,7 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
                                          (uint32_t)(2 + target.view.threads)), 0;
     case DIR_NAMESPACES: return directory_stat(out, process_ino(id, what), 0040511u, 2), 0;
     case LINK_EXE:
-        if (!nofollow && target.own && fs->exe_file) return KERNEL_FS_STAT_OPENED;
+        if (!nofollow && target.own && made_for_caller(fs) && fs->exe_file) return KERNEL_FS_STAT_OPENED;
         return directory_stat(out, process_ino(id, what), 0120777u, 1), 0;
     case LINK_CWD: return directory_stat(out, process_ino(id, what), 0120777u, 1), 0;
     case FILE_MEM: return directory_stat(out, process_ino(id, what), 0100600u, 1), 0;
@@ -1437,7 +1447,7 @@ static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *rel
     if (what == LINK_EXE && !slash) {
         // Its own executable a process knows by its open file; another's by the path it published.
         // A zombie has none.
-        if (target.own) return copy_link(fs->exe_path, out, cap);
+        if (target.own && made_for_caller(fs)) return copy_link(fs->exe_path, out, cap);
         if (target.view.process.state == KERNEL_PID_ZOMBIE || !target.view.program.exe[0]) return -LINUX_ENOENT;
         return copy_link(target.view.program.exe, out, cap);
     }
@@ -1489,10 +1499,20 @@ static int procfs_snapshot(void *instance, KernelFsSnapshot *out) {
 // Its files in another process (core/fs/kernfs.c, "Generated files").
 static int procfs_owns(void *fs, const GuestFdResource *file) {
     return kernel_generated_owns(&kernel_procfs_ops, fs, file) ||
-           (file->ops == &fdinfo_ops && ((const ProcFdInfo *)file->metadata)->fs == fs);
+           (file->ops == &fdinfo_ops && ((const ProcFdInfo *)file->metadata)->fs == fs) ||
+           kernel_proc_mem_of(file, fs);
 }
+// A generated file's description says its inode; /proc/PID/mem's has none of its own (its
+// description says which process: core/fs/proc_mem.h).
 static int procfs_adopt(void *fs, struct Instance *instance, KernelObjectId id, uint64_t ino, GuestFdResource *out) {
-    return kernel_generated_adopt(&kernel_procfs_ops, fs, instance, id, ino, LINUX_PROC_SUPER_MAGIC, out);
+    if (ino) return kernel_generated_adopt(&kernel_procfs_ops, fs, instance, id, ino, LINUX_PROC_SUPER_MAGIC, out);
+    int32_t pid = kernel_proc_mem_adopt(fs, instance, id, out);
+    if (pid < 0) return pid;
+    KernelPidView view;
+    int known = !view_of(fs, pid, &view);
+    kernel_proc_mem_owner(out, process_ino(pid, FILE_MEM), known ? view.task.cred.euid : 0,
+                          known ? view.task.cred.egid : 0);
+    return 0;
 }
 
 const KernelFsOps kernel_procfs_ops = {

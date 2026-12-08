@@ -1,8 +1,9 @@
 // Kernel objects with an identity across the processes of an instance (core/instance/object.h).
 
 #include "core/instance/object.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 static void lock(KernelObjects *view) { kernel_ptable_lock_word(view->processes, &view->table->lock); }
@@ -139,7 +140,8 @@ int kernel_object_get(KernelObjects *view, const KernelObjectKey *key, KernelObj
     int unkeyed = key->kind == KERNEL_OBJECT_ANONYMOUS || key->kind == KERNEL_OBJECT_TMPFS_DESCRIPTION ||
                   key->kind == KERNEL_OBJECT_HOST_DESCRIPTION || key->kind == KERNEL_OBJECT_EVENT ||
                   key->kind == KERNEL_OBJECT_FIFO_END || key->kind == KERNEL_OBJECT_TMPFS_FIFO_END ||
-                  key->kind == KERNEL_OBJECT_NETLINK || key->kind == KERNEL_OBJECT_HOST_FIFO_END;
+                  key->kind == KERNEL_OBJECT_NETLINK || key->kind == KERNEL_OBJECT_HOST_FIFO_END ||
+                  key->kind == KERNEL_OBJECT_PTY_END;
     KernelObjectRecord *record = unkeyed ? NULL : find(table, key);
     int made = !record;
     if (made) record = new_record(table, key);
@@ -458,9 +460,61 @@ int kernel_objects_fork(const GuestMemory *memory, int32_t child, int undo) {
     return 0;
 }
 
+static int mapped_elsewhere(KernelObjects *view, const GuestMemory *memory, KernelObjectId id);
+
 void kernel_objects_forget(GuestMemory *memory) {
     for (size_t index = 0; index < memory->region_count; ++index)
-        if (first_of_object(memory, index)) kernel_object_put(memory->objects, memory->regions[index].object);
+        if (first_of_object(memory, index) && !mapped_elsewhere(memory->objects, memory, memory->regions[index].object))
+            kernel_object_put(memory->objects, memory->regions[index].object);
+}
+
+static void lock_mappings(KernelObjects *view) {
+    while (atomic_exchange_explicit(&view->mappings_lock, 1, memory_order_acquire)) {}
+}
+
+static void unlock_mappings(KernelObjects *view) { atomic_store_explicit(&view->mappings_lock, 0, memory_order_release); }
+
+void kernel_objects_listed(const GuestMemory *memory, KernelObjectId id) {
+    KernelObjects *view = memory->objects;
+    if (!view || !kernel_object_valid(id)) return;
+    lock_mappings(view);
+    size_t at = 0;
+    while (at < view->mapping_count &&
+           !(view->mappings[at].memory == memory && kernel_object_same(view->mappings[at].id, id)))
+        ++at;
+    if (at == view->mapping_count) {
+        if (view->mapping_count == view->mapping_capacity) {
+            size_t capacity = view->mapping_capacity ? 2 * view->mapping_capacity : 16;
+            KernelObjectMapping *grown = realloc(view->mappings, capacity * sizeof(*grown));
+            if (grown) {
+                view->mappings = grown;
+                view->mapping_capacity = capacity;
+            }
+        }
+        // Without room the memory goes unlisted: its last unmap lets go as it did with one memory.
+        if (view->mapping_count < view->mapping_capacity)
+            view->mappings[view->mapping_count++] = (KernelObjectMapping){memory, id};
+    }
+    unlock_mappings(view);
+}
+
+// `memory` names `id` no more: whether another memory of the host process still does.
+static int mapped_elsewhere(KernelObjects *view, const GuestMemory *memory, KernelObjectId id) {
+    lock_mappings(view);
+    int elsewhere = 0;
+    for (size_t at = 0; at < view->mapping_count;) {
+        KernelObjectMapping *mapping = &view->mappings[at];
+        if (!kernel_object_same(mapping->id, id)) {
+            ++at;
+        } else if (mapping->memory == memory) {
+            *mapping = view->mappings[--view->mapping_count];
+        } else {
+            elsewhere = 1;
+            ++at;
+        }
+    }
+    unlock_mappings(view);
+    return elsewhere;
 }
 
 void kernel_objects_unlisted(GuestMemory *memory, KernelObjectId id) {
@@ -473,5 +527,5 @@ void kernel_objects_unlisted(GuestMemory *memory, KernelObjectId id) {
         writable = !(region.permissions & GUEST_SHARED_NO_WRITE);
     }
     if (kept) mapping_writable(memory->objects, id, memory->objects->processes->self, writable);
-    else kernel_object_put(memory->objects, id);
+    else if (!mapped_elsewhere(memory->objects, memory, id)) kernel_object_put(memory->objects, id);
 }

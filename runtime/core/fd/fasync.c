@@ -1,5 +1,5 @@
 #include "core/fd/fasync.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/event/kernel_lock.h"
 #include "core/instance/lease.h"
 #include "core/instance/process_table.h"
@@ -40,13 +40,21 @@ static int32_t current_owner(KernelProcessTable *table, const GuestFileAsync *ow
     return found && matches_owner(owner, &target) ? owner->owner : 0;
 }
 
+// Whether the file sends its own signals: a core object's (KernelFileOps.async_state), or one that
+// says it does now (KernelFileOps.async_changed).
+static int signals_itself(const GuestFdResource *resource) {
+    if (!resource->ops) return 0;
+    return resource->ops->async_state ||
+           (resource->ops->async_changed && resource->ops->async_changed(resource->metadata, NULL));
+}
+
 // Has the host watch the file as its state says (HostAsync.watch). A host that cannot watch it
 // leaves it as a Linux file without a fasync operation: it never signals.
 static int watch(KernelTask *task, GuestFileDescription *file, int async) {
     const Host *host = task->process->host;
     const GuestFdResource *resource = guest_file_resource(file);
-    if ((resource->ops && resource->ops->async_state) || !host || !host->async || !host->async->watch) return 0;
-    int error = host->async->watch(resource, async);
+    if (signals_itself(resource) || !host || !host->async || !host->async->watch) return 0;
+    int error = host->async->watch(task->process, resource, async);
     return error == -LINUX_ENOTSUP ? 0 : error;
 }
 
@@ -73,6 +81,7 @@ static GuestFileAsync async_state(GuestFileDescription *file, GuestFileAsync sta
     }
     GuestFileAsync *local = guest_file_async(file);
     kernel_fasync_update(local, &state, fields);
+    if (fields && resource->ops && resource->ops->async_changed) resource->ops->async_changed(resource->metadata, local);
     return *local;
 }
 
@@ -239,6 +248,14 @@ void kernel_fasync_notify(KernelProcessTable *table, const GuestFileAsync *list,
     }
 }
 
+void kernel_fasync_urgent_notify(KernelProcessTable *table, const GuestFileAsync *list, size_t count) {
+    if (!table) return;
+    for (size_t i = 0; i < count; ++i) {
+        Sending sending;
+        if (signal_for(&list[i], URGENT, 0, 0, &sending)) post_owner(table, NULL, &list[i], &sending.info);
+    }
+}
+
 // Sends what `change` of the files `match` names (any with no `match`) sends, each open file
 // description once, with the FD locks `task` holds let go of meanwhile.
 static void send_changes(KernelTask *task, GuestFdTable *table, KernelFasyncMatch match, void *context, Change change,
@@ -251,7 +268,7 @@ static void send_changes(KernelTask *task, GuestFdTable *table, KernelFasyncMatc
     for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) {
         GuestFileDescription *file = table->entries[fd].file;
         const GuestFdResource *resource = guest_file_resource(file);
-        if (!resource || (resource->ops && resource->ops->async_state) || (match && !match(resource, context))) continue;
+        if (!resource || signals_itself(resource) || (match && !match(resource, context))) continue;
         int again = 0;
         for (size_t index = 0; index < count && !again; ++index) again = seen[index] == file;
         Sending sending;

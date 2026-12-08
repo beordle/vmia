@@ -1,7 +1,8 @@
 # The writable globals of the Linux x86-64 worker and whose each is (tools/check_globals.sh, which
-# says what the scopes mean). "SOURCE SYMBOL SCOPE  reason" a line. The `process` ones are what a host
-# process that runs several guest processes (refactor/22-single-process.md) must keep per guest
-# process: each is work left before it can.
+# says what the scopes mean). "SOURCE SYMBOL SCOPE  reason" a line. A `process` one would be what a
+# host process that runs several guest processes (refactor/22-single-process.md) must keep per
+# guest process, work left before it can: there is none, a guest process's own state is in objects
+# it reaches (KernelProcess, the worker's WorkerProcess), and a new one goes there too.
 abi/cpu_model.c host_cpu host  the host CPU, probed once
 abi/cpu_model.c probed host  whether host_cpu is probed
 abi/cpu_model.c reading host  a probe under way
@@ -9,82 +10,93 @@ arch/x86_64/shadow_emit.c ignored host  a sink for discarded bytes
 arch/x86_64/window.c ignored host  the same sink, emit_fixup's, for the fixups of window.c
 arch/x86_64/shadow_emit.c x86_table_hash host  the lookup table's hash, chosen for the host CPU
 arch/x86_64/window.c x86_window_state_offset host  where the host's thread-local state pointer is from its FS base
+arch/x86_64/window.c x86_window_reg_slot host  where a reg window's threads keep their window words from GS (0: none)
 cli/main.c command host  the command line this host process was started with
-core/event/epoll.c sleeping_holds process  references of a process's sleeping waits, which its locks guard and its fork copies
+cli/main.c environment host  where the default environment is, which vmia shell's RunSpec points into
 core/fd/file_io.c none host  the byte of an empty write
-core/fd/file_lock.c table process  all of the process's file locks
+core/fd/file_lock.c table host  the flock and OFD locks of this host process's descriptions, which the guest processes it runs share as Linux's share one table
 core/fd/files.c resolve_spares host  spare path resolutions, a cache
 core/fd/files.c threads host  which spare a thread starts at
 core/fd/owner.c owners host  a cache of owners' answers
 core/fs/dcache.c cache host  the path cache
 core/fs/dcache.c generation host  the path cache's generation
 core/fs/dcache.c stripes host  the path cache's locks
-core/fs/fuse/dev.c devices process  the process's opens of /dev/fuse
 core/fs/indexfs.c reported host  a diagnostic said once
 core/fs/overlayfs.c next_device host  device numbers this process hands out, unique in it
 core/fs/tmpfs.c next_device host  device numbers this process hands out, unique in it
 core/instance/control.c data host  the buffer a control session copies a snapshot's bytes through, one session at a time
-core/instance/lease.c mine process  the leases the process holds, and its KernelProcess
 core/ipc/sysvipc.c claimed host  who makes the host process's own System V records (own)
 core/ipc/sysvipc.c legacy process  the attaches of a restored macOS snapshot, until its memory maps them
 core/ipc/sysvipc.c legacy_count process  how many of those
 core/ipc/sysvipc.c own host  the System V records of a host process whose instance shares no memory
-core/perf/perf.c idle_gate process  the process's perf gate while it counts nothing
-core/perf/perf.c kernel_perf_local process  the process's perf counters and views
+core/mm/guest_window.c kept host  closed guest windows this host process keeps for its next guest process, a cache of its reservations
 core/sys_misc.c next_wd host  inotify watch descriptors, unique in this process
 core/task/clock.c offset instance  the guest clock's offset from the host's, as a snapshot restores it
 core/task/cred.c identity instance  the instance's identity
 core/task/cred.c initial instance  the credentials of the instance's identity
-core/task/vdso.c keeper host  the vDSO clock page's refresh
+core/task/signalfd.c watches_lock host  the lock of the lists that tie the signalfds of this host process to the processes they read for
+core/task/vdso.c keeper host  the vDSO clock page's refresh: one guest process's page (refactor/22-single-process.md, 15.6)
 core/trace.c trace_active_mask host  tracing settings, from the environment
 core/trace.c trace_initialized host  tracing settings, from the environment
 core/util/debug_options.c set_count host  how many --debug switches this host process was given
 core/util/debug_options.c set_settings host  the --debug switches this host process was given
 core/util/sha256.c sha host  the instructions SHA-256 runs with, probed once
-engine/shadow/x86_64_share.c renumbered host  scratch of an export of the shared index, under its lock
+engine/shadow/share.c renumbered host  scratch of an export of the shared index, under its lock
 host/linux/broker.c broker host  this process's connection to the instance's broker
 host/linux/broker.c channel host  this process's connection to the instance's broker
 host/linux/broker.c control_clients host  the broker's connections to the instance's control socket
 host/linux/broker.c control_pair host  the broker's end of the control socket pair
 host/linux/broker.c dials host  the connections the broker dials for the instance's members
-host/linux/broker.c followed host  this process's connection to the instance's broker
+host/linux/broker.c inprocess_wake host  the in-process broker thread's wake
 host/linux/broker.c order host  the order the broker polls its descriptors in
 host/linux/broker.c pollers host  the broker's poll set
+host/linux/broker.c role instance  the instance broker role (core/instance/broker_role.h), in the broker process or the one host process that runs it as a thread
+host/linux/broker.c stop_host host  how the in-process broker stops its host process as a job
 host/linux/broker.c watch host  this process's connection to the instance's broker
-host/linux/host_process.c keeper process  the keeper of the process's open files after it ends
+host/linux/host_process.c keeper host  the keeper of this host process's address space, which the instance knows by host pid (KernelKeepers)
+host/linux/interp_x86_64.c engine host  the interpreter engine's settings
 host/linux/leak_check.c forked_stack host  the stack of the thread that forked, for the child's leak scan
 host/linux/leak_check.c forked_stack_end host  its end
 host/linux/leak_check.c forked_thread host  the thread that forked
 host/linux/process_table.c reaper host  the thread that reaps host children
 host/linux/shadow_x86_64.c banks host  the code banks, host memory of every engine space
+host/linux/shadow_x86_64.c closed_lock host  the engine spaces of guest processes that ended, which the next ones take
 host/linux/shadow_x86_64.c engine host  the engine's settings and its spaces
 host/linux/shadow_x86_64.c forks host  host forks while a bank is shared
 host/linux/shadow_x86_64.c perf_map host  perf's map of translated code
 host/linux/shadow_x86_64.c self_mem host  /proc/self/mem, the view that write_guest writes through
 host/linux/shadow_x86_64.c shared host  the shared translation banks, which one engine of the host process holds
-host/linux/signals.c async_task process  the task the process's asynchronous signals run as
-host/linux/signals.c async_watch process  the thread that takes the process's asynchronous signals
-host/linux/signals.c host process  the process whose signals these are (LinuxSignalsHost)
+host/linux/signals.c host host  the worker's side of the host's signals (LinuxSignalsHost), which a signal handler, taking no context, reaches the guest through
 host/linux/window_memory.c window_host host  what guest windows ask of this host (its page size, read once)
 host/linux/zygote.c start host  the zygote's start of a worker
+host/linux/zygote.c clients host  the zygote's exec clients, each waiting for the end of the process it started
 host/linux/zygote.c worker_end host  the zygote's pipe ends
 host/linux/zygote.c zygote_end host  the zygote's pipe ends
 host/posix/dir_fs.c no_openat2 host  whether the host has openat2
 host/posix/dir_fs.c staging_serial host  names of staged files, unique in this host process
 host/posix/host_events.c file_fd host  how host events find a descriptor's host file
-host/posix/host_events.c registry host  the host descriptors host events watch
+host/posix/host_events.c registry host  the epoll instances of this host process, which every guest process's descriptor table names (KernelEpollRegistry); each call names its caller's table
 host/posix/host_file.c known host  host facts probed once
 host/posix/host_file.c missing host  host facts probed once
 host/posix/poll_wait.c wake_key host  the wake-ups of host waits
 host/posix/poll_wait.c wake_lock host  guards the pipes that wake this host process's polls
 host/posix/poll_wait.c wake_once host  the wake-ups of host waits
 host/posix/poll_wait.c wake_pipes host  the pipes that wake this host process's polls
-worker/linux_x86_64.c control_task process  the control thread's task in the process
-worker/linux_x86_64.c current_program process  the program the process runs
+third_party/mbedtls/library/aesni.c c host  Mbed TLS: whether the CPU has AES-NI, probed once (fetching, refactor/34-fetch.md)
+third_party/mbedtls/library/aesni.c done host  Mbed TLS: that the probe of AES-NI was made
+third_party/mbedtls/library/cipher.c supported_init host  Mbed TLS: that its list of ciphers was made, once
+third_party/mbedtls/library/cipher_wrap.c mbedtls_cipher_supported host  Mbed TLS: its list of ciphers, made once
+third_party/mbedtls/library/ecp.c ecp_supported_grp_id host  Mbed TLS: its list of curves, made once
+third_party/mbedtls/library/ecp.c init_done host  Mbed TLS: that its list of curves was made
+third_party/mbedtls/library/entropy_poll.c mbedtls_platform_dev_random host  Mbed TLS: the name of the random device, which vmia never changes
+third_party/mbedtls/library/psa_crypto.c global_data host  Mbed TLS: PSA cryptography's state, started and ended by each fetch of the command line, before any guest runs
+third_party/mbedtls/library/psa_crypto.c psa_interruptible_max_ops host  Mbed TLS: PSA's operation budget, which vmia never changes
+third_party/mbedtls/library/psa_crypto_slot_management.c global_data host  Mbed TLS: PSA's key slots, a fetch's
+third_party/mbedtls/library/ssl_ciphersuites.c supported_ciphersuites host  Mbed TLS: its list of cipher suites, made once
+third_party/mbedtls/library/ssl_ciphersuites.c supported_init host  Mbed TLS: that its list of cipher suites was made
+third_party/softfloat3/s_mulAddF128.c zero256 host  SoftFloat's 256-bit zero, never written (its subtraction takes no const)
+third_party/zstd/zstd_decoder.c g_debuglevel host  zstd's debugging level (upstream's lib/common/debug.c), which vmia never changes
 worker/linux_x86_64.c guest_isa instance  the instruction set the guest is held to
 worker/linux_x86_64.c host_words host  futex words of host memory
-worker/linux_x86_64.c process_host process  the process's identity in the process table
-worker/linux_x86_64.c restoring process  the process's threads a snapshot restores
-worker/linux_x86_64.c running_vforks process  the process's vfork children that run on its threads
-worker/linux_x86_64.c self process  the guest process the worker runs (WorkerProcess)
+worker/linux_x86_64.c serving host  the in-process control channel carries out one command at a time
 worker/linux_x86_64.c worker instance  what the worker's guest processes share

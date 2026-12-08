@@ -8,7 +8,7 @@
 // has. A test defines ENGINE_TEST_NAME, sets memory's regions over the mapping, and starts.
 
 #include "engine/shadow/aarch64.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/instance/object.h"
 #include "check.h"
 

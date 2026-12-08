@@ -15,11 +15,13 @@ const char vmia_usage[] =
     "       vmia snapshot [--exit] [--same-cpu] NAME FILE\n"
     "       vmia restore [OPTIONS] [--remap /GUEST]... FILE\n"
     "       vmia compile [--template FILE] (--rootfs PAYLOAD | --snapshot FILE) -o NEW_FILE\n"
-    "       vmia images | pull | import | commit | device ...\n"
+    "       vmia import ARCHIVE [default]\n"
+    "       vmia images | pull | commit | device ...\n"
     "\n"
     "Options of run and shell (restore takes those that describe the host, not the program):\n"
     "  --name NAME                 the name exec, snapshot and stop find the instance by\n"
     "  -i, -t, -d, --rm            standard input, a terminal, in the background, remove when it ends\n"
+    "  --tty-size COLUMNSxROWS     the size of the terminal -t gives, where vmia makes it (the browser's)\n"
     "  --root DIR[:MODE]           a host directory as the guest's root\n"
     "  --upper DIR                 a host directory that takes what the guest changes of the root\n"
     "  -v HOST:GUEST[:MODE]        a host directory in the guest\n"
@@ -36,10 +38,17 @@ const char vmia_usage[] =
     "  --gui[=SETTINGS], --audio, --serial HOST GUEST\n"
     "  --sandbox KIND              the host's sandbox for the instance's processes\n"
     "  --trace[=CATEGORIES]        trace system calls: fs, net, mem, proc, sig, sync\n"
+    "  --gdb PORT                  listen for GDB/LLDB remote debugging on 127.0.0.1:PORT\n"
     "  --debug KEY[=VALUE]         a debugging switch; --debug help lists them\n"
     "\n"
     "MODE is a list of ro, rw, immutable and cache=trust|revalidate|none, separated by commas.\n"
-    "The guest starts with PATH, HOME, TERM and LANG of its own, and what -e and --env-host add.\n";
+    "The guest starts with PATH, HOME, TERM and LANG of its own, and what -e and --env-host add.\n"
+    "A COMMAND without a slash is looked for in the guest's PATH.\n"
+    "\n"
+    "shell runs in the default environment: the image in $VMIA_HOME/images/default (Alpine's\n"
+    "minirootfs, fetched on first use, or what vmia import installed), home at /root kept in\n"
+    "$VMIA_HOME/home, every other change, such as installed packages, in $VMIA_HOME/packages.\n"
+    "Without a COMMAND it is a login shell.\n";
 
 // The settings a command takes.
 enum {
@@ -59,6 +68,7 @@ static const Option options[] = {
     {"--name", FOR_RUN | FOR_RESTORE, 1, false},
     {"-i", FOR_RUN | FOR_RESTORE | FOR_EXEC, 0, false},
     {"-t", FOR_RUN | FOR_RESTORE | FOR_EXEC, 0, false},
+    {"--tty-size", FOR_RUN | FOR_RESTORE | FOR_EXEC, 1, false},
     {"-d", FOR_RUN | FOR_RESTORE, 0, false},
     {"--rm", FOR_RUN | FOR_RESTORE, 0, false},
     {"--root", FOR_RUN | FOR_RESTORE, 1, false},
@@ -80,6 +90,7 @@ static const Option options[] = {
     {"--serial", FOR_RUN | FOR_RESTORE, 2, false},
     {"--sandbox", FOR_RUN | FOR_RESTORE, 1, false},
     {"--trace", FOR_RUN | FOR_RESTORE, 1, true},
+    {"--gdb", FOR_RUN | FOR_RESTORE, 1, false},
     {"--debug", FOR_RUN | FOR_RESTORE, 1, false},
     {"--remap", FOR_RESTORE, 1, false},
 };
@@ -156,6 +167,13 @@ static int apply(const Report *report, const Option *option, char **values, RunS
         spec->name = value;
     } else if (!strcmp(name, "-i")) spec->interactive = true;
     else if (!strcmp(name, "-t")) spec->tty = true;
+    else if (!strcmp(name, "--tty-size")) {
+        unsigned cols, rows;
+        char end;
+        if (sscanf(value, "%ux%u%c", &cols, &rows, &end) != 2 || !cols || !rows || cols > 65535 || rows > 65535)
+            return wrong(report, "--tty-size: expected COLUMNSxROWS, such as 80x24");
+        spec->tty_cols = cols, spec->tty_rows = rows;
+    }
     else if (!strcmp(name, "-d")) spec->detach = true;
     else if (!strcmp(name, "--rm")) spec->remove = true;
     else if (!strcmp(name, "--root")) {
@@ -187,6 +205,7 @@ static int apply(const Report *report, const Option *option, char **values, RunS
     else if (!strcmp(name, "--serial")) failed = run_spec_add_serial(spec, &(RunSerial){values[0], values[1]});
     else if (!strcmp(name, "--sandbox")) spec->sandbox = value;
     else if (!strcmp(name, "--trace")) spec->trace = value ? value : "";
+    else if (!strcmp(name, "--gdb")) spec->gdb = value;
     else if (!strcmp(name, "--debug")) {
         if (!strcmp(value, "help")) command->debug_help = true;
         else failed = run_strings_add(&spec->debug, value);
@@ -264,7 +283,8 @@ static int parse_run(const Report *report, bool shell, int argc, char **argv, in
     RunSpec *spec = &command->spec;
     if (command->debug_help) return 0;
     if (shell) {
-        if (spec->root_kind != RUN_ROOT_IMAGE) return wrong(report, "shell runs in the default environment: use run with --root");
+        if (spec->root_kind != RUN_ROOT_IMAGE || spec->upper)
+            return wrong(report, "shell runs in the default environment: use run with --root and --upper");
     } else if (spec->root_kind == RUN_ROOT_IMAGE) {
         // The image is the first word after the settings.
         if (at >= argc) return wrong(report, "run needs an image or --root DIR");

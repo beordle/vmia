@@ -1,11 +1,13 @@
 // The instance's objects (core/instance/object.c) and the futexes of shared mappings (core/event/futex.c): object
 // identity and holds, the keys of futex words, and the shared table between real processes over
 // MAP_SHARED memory, woken through their doorbells (core/event/wake.h), with the word mapped at a
-// different address in each view.
+// different address in each view; a wait that parks (core/event/park.h) as well as one that sleeps.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/event/futex.h"
+#include "core/event/park.h"
+#include "core/task/sys_signal.h"
 #include "host_sync.h"
 #include "core/instance/object.h"
 #include "core/instance/process_table.h"
@@ -80,6 +82,29 @@ static int64_t wait_on(Process *process, uint32_t *word, uint32_t value) {
 
 static int64_t wake_on(Process *process, uint32_t *word, int count) {
     return futex_call(process, word, KERNEL_FUTEX_WAKE, (uint32_t)count, 0, NULL, 0);
+}
+
+// The thread that parks: as the dispatcher runs a call where it may park (core/syscall.c,
+// run_call), it waits for the park and runs the call again until it returns something else.
+static KernelProcess park_process;
+static KernelTask park_task = {.process = &park_process};
+static int child_parks;
+static int park_rounds; // how often the calls parked
+
+static int64_t parked_call(Process *process, uint32_t *word, uint32_t value, uint64_t timeout) {
+    kernel_current = &park_task;
+    int was_open = kernel_park_open(&park_task);
+    int64_t result = futex_call(process, word, KERNEL_FUTEX_WAIT, value, timeout, NULL, 0);
+    while (result == KERNEL_PARK) {
+        ++park_rounds;
+        kernel_park_wait(&park_task);
+        kernel_park_settle(&park_task);
+        result = futex_call(process, word, KERNEL_FUTEX_WAIT, value, timeout, NULL, 0);
+    }
+    kernel_park_close(&park_task, was_open);
+    kernel_park_done(&park_task);
+    kernel_current = NULL;
+    return result;
 }
 
 // Whether a waiter of process `pid` is queued in the shared table.
@@ -265,7 +290,8 @@ static void child_waits(int32_t pid, KernelObjectId object, uint32_t *word, uint
     atomic_store(&shared->ready, 1);
     int64_t result;
     // As libc does: a return without the word's change is spurious.
-    while ((result = wait_on(&process, word, 0)) == 0 && __atomic_load_n(word, __ATOMIC_SEQ_CST) != value) {}
+    while ((result = child_parks ? parked_call(&process, word, 0, 0) : wait_on(&process, word, 0)) == 0 &&
+           __atomic_load_n(word, __ATOMIC_SEQ_CST) != value) {}
     _exit(result == 0 ? 0 : 1);
 }
 
@@ -275,6 +301,10 @@ static pid_t start_child(int32_t pid, KernelObjectId object, uint32_t *word, uin
     if (!child) child_waits(pid, object, word, value);
     for (int tries = 0; !atomic_load(&shared->ready) && tries < 5000; ++tries) usleep(1000);
     return child;
+}
+
+static void *parked_waiter(void *argument) {
+    return (void *)(intptr_t)parked_call(argument, &view_b[9], 0, 0);
 }
 
 static void *private_waiter(void *argument) {
@@ -319,6 +349,17 @@ static void check_processes(KernelObjectId object) {
     CHECK_EQ(view_b[3], 1);
     CHECK_EQ(child_status(child), 0);
 
+    // The same wake reaches a waiter that parked: its run again finds its record woken.
+    child_parks = 1;
+    view_b[0] = 0;
+    child = start_child(2, object, &view_a[0], 1);
+    wait_until_queued(2);
+    __atomic_store_n(&view_b[0], 1, __ATOMIC_SEQ_CST);
+    CHECK_EQ(wake_on(&parent, &view_b[0], 1), 1);
+    CHECK_EQ(child_status(child), 0);
+    CHECK(!queued(2));
+    child_parks = 0;
+
     // A process that dies waiting: its records go free once it is gone, and a wake finds nobody.
     child = start_child(3, object, &view_a[7], 1);
     wait_until_queued(3);
@@ -340,6 +381,29 @@ static void check_processes(KernelObjectId object) {
              -LINUX_ETIMEDOUT);
     CHECK(!queued(PARENT));
 
+    // Parked, the same: its timeout stays the one it began with, and its record goes free.
+    park_rounds = 0;
+    int64_t began = kernel_clock_monotonic_ns();
+    CHECK_EQ(parked_call(&parent, &view_b[6], 0, (uintptr_t)&private_words[8]), -LINUX_ETIMEDOUT);
+    int64_t waited = kernel_clock_monotonic_ns() - began;
+    CHECK(waited >= 20 * MS && waited < 500 * MS);
+    CHECK(park_rounds > 0);
+    CHECK(!queued(PARENT));
+
+    // A signal ends a parked one with EINTR, and its record goes free.
+    view_b[9] = 0;
+    pthread_t parked;
+    pthread_create(&parked, NULL, parked_waiter, &parent);
+    wait_until_queued(PARENT);
+    kernel_signal_queue_post(&park_task.pending, &(LinuxSignalfdSiginfo){.ssi_signo = 10, .ssi_code = LINUX_SI_TKILL});
+    kernel_task_interrupt(&park_task);
+    void *ended;
+    pthread_join(parked, &ended);
+    CHECK_EQ((intptr_t)ended, -LINUX_EINTR);
+    CHECK(!queued(PARENT));
+    LinuxSignalfdSiginfo taken;
+    kernel_signal_queue_take(&park_task.pending, UINT64_MAX, &taken);
+
     // A requeue from a private key to a shared one wakes the waiter it would have moved.
     pthread_t thread;
     private_words[0] = 0;
@@ -356,9 +420,13 @@ static void check_processes(KernelObjectId object) {
     int64_t started = kernel_clock_monotonic_ns();
     CHECK_EQ(wait_on(&parent, &view_b[8], 0), 0);
     CHECK(kernel_clock_monotonic_ns() - started < 500 * MS);
+    started = kernel_clock_monotonic_ns();
+    CHECK_EQ(parked_call(&parent, &view_b[8], 0, 0), 0);
+    CHECK(kernel_clock_monotonic_ns() - started < 500 * MS);
     kernel_futex_shared_process_gone(&parent.futexes, 4);
     CHECK_EQ(atomic_load(&shared->futexes.waiters[0].pid), 0);
     process_close(&parent);
+    kernel_park_release(&park_task);
 }
 
 int main(void) {

@@ -3,8 +3,9 @@
 // command reports.
 
 #include "core/ipc/sysvipc.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/event/kernel_lock.h"
+#include "core/event/park.h"
 #include "core/event/waiter.h"
 #include "core/fd/fd_table.h"
 #include "core/fs/tmpfs.h"
@@ -254,33 +255,90 @@ static void notify(const Space *space, unsigned kind, uint32_t index) {
     kernel_wake_notify(space->wake, point_of(space, kind, index), GUEST_EVENT_IN);
 }
 
+static int32_t pid_of(const KernelTask *task) { return task && task->process ? task->process->pid : 0; }
+
 // One thread's sleep on an object's wake point: watched before the first look, so that a change
 // between the look and the sleep is not missed (core/event/wake.h).
+//
+// Where the call may park (core/event/park.h), the sleep is on the heap and waits through the
+// park's wait, added to its watch before the first look as a sleeping waiter is. Instead of
+// sleeping the call parks, and runs again from the start once woken: these calls look at what they
+// wait for afresh each time. The park keeps the sleep until then, and with it semop's GETNCNT or
+// GETZCNT record, which counts the parked thread meanwhile. The record is the instance's: only the
+// process that made it lets it go (a fork's child lets go of its other threads' parked calls).
 typedef struct {
     KernelWakeWatch watch;
-    KernelWaiter waiter;
+    KernelWaiter waiter; // sleeping: on `blocker`
     KernelThreadBlocker blocker;
     KernelWakePoint *point;
+    Space space;
+    KernelParkWait *wait; // parking: the park's wait on `watch`
+    int parked;           // the park keeps it (sleep_wait returned KERNEL_PARK)
+    uint32_t record;      // semop's waiters[] record (index + 1) while parked, 0 for none
+    int32_t pid;          // the process that made it
 } SysvSleep;
 
-static void sleep_begin(const Space *space, SysvSleep *sleeper, unsigned kind, uint32_t index) {
-    sleeper->point = point_of(space, kind, index);
-    kernel_blocker_init(&sleeper->blocker);
-    kernel_wake_watch(space->wake, &sleeper->watch, sleeper->point);
-    sleeper->waiter = (KernelWaiter){.blocker = &sleeper->blocker, .interest_mask = GUEST_EVENT_IN};
-    kernel_wq_add(&sleeper->watch.queue, &sleeper->waiter);
+// The park lets go of a parked sleep: its record, if the process is the one that made it; its
+// watch; itself.
+static void sleep_release(void *object) {
+    SysvSleep *sleeper = object;
+    const Space *space = &sleeper->space;
+    if (sleeper->record && (!space->table || space->table->self == sleeper->pid)) {
+        lock(space);
+        KernelSysvWaiter *record = &space->area->waiters[sleeper->record - 1];
+        if (record->pid == sleeper->pid) record->set = 0;
+        unlock(space);
+    }
+    kernel_wake_unwatch(space->wake, &sleeper->watch);
+    free(sleeper);
 }
 
-// Before each look at what the sleeper waits for.
+// The sleep of `task`'s call, `stack` where it sleeps.
+static SysvSleep *sleep_begin(const Space *space, KernelTask *task, SysvSleep *stack, unsigned kind, uint32_t index) {
+    SysvSleep *sleeper = stack;
+    KernelParkWait *wait = NULL;
+    if (task && kernel_park_may(task)) {
+        SysvSleep *heap = calloc(1, sizeof(*heap));
+        wait = heap ? kernel_park_reserve(task, 1) : NULL;
+        if (wait) sleeper = heap;
+        else free(heap); // short of memory: it sleeps
+    }
+    *sleeper = (SysvSleep){.point = point_of(space, kind, index), .space = *space, .wait = wait,
+                           .pid = pid_of(task)};
+    kernel_wake_watch(space->wake, &sleeper->watch, sleeper->point);
+    if (wait) {
+        wait->queue = &sleeper->watch.queue;
+        wait->waiter.interest_mask = GUEST_EVENT_IN;
+        kernel_wq_add(wait->queue, &wait->waiter);
+        return sleeper;
+    }
+    kernel_blocker_init(&sleeper->blocker);
+    sleeper->waiter = (KernelWaiter){.blocker = &sleeper->blocker, .interest_mask = GUEST_EVENT_IN};
+    kernel_wq_add(&sleeper->watch.queue, &sleeper->waiter);
+    return sleeper;
+}
+
+// Before each look at what the sleeper waits for. A parking one looks once: the park's blocker
+// was reset when its wait was reserved.
 static void sleep_arm(const Space *space, SysvSleep *sleeper) {
-    kernel_blocker_reset(&sleeper->blocker);
+    if (!sleeper->wait) kernel_blocker_reset(&sleeper->blocker);
     kernel_wake_arm(space->wake, sleeper->point);
 }
 
 // Sleeps until woken (0), `deadline` (monotonic; -1 for none: -EAGAIN after it, as semtimedop
 // says) or a signal (-EINTR: these calls are never restarted, signal(7)). The task's locks go
-// meanwhile.
-static int sleep_wait(SysvSleep *sleeper, KernelTask *task, int64_t deadline) {
+// meanwhile. A parking one parks instead (KERNEL_PARK), with semop's `record` (0 for none).
+static int64_t sleep_wait(SysvSleep *sleeper, KernelTask *task, int64_t deadline, uint32_t record) {
+    if (sleeper->wait) {
+        if (deadline >= 0 && kernel_clock_monotonic_ns() >= deadline) return -LINUX_EAGAIN;
+        int64_t result = kernel_park_hold(task, 1, 0, NULL, deadline);
+        if (result != KERNEL_PARK) return result;
+        sleeper->wait->kept = sleeper;
+        sleeper->wait->release = sleep_release;
+        sleeper->parked = 1;
+        sleeper->record = record;
+        return KERNEL_PARK;
+    }
     kernel_block_begin(task);
     int result = kernel_blocker_wait_interruptible(&sleeper->blocker, deadline);
     kernel_block_end(task);
@@ -288,6 +346,13 @@ static int sleep_wait(SysvSleep *sleeper, KernelTask *task, int64_t deadline) {
 }
 
 static void sleep_end(const Space *space, SysvSleep *sleeper) {
+    if (sleeper->parked) return; // the park lets go of it
+    if (sleeper->wait) {
+        kernel_park_drop(sleeper->wait, 1);
+        kernel_wake_unwatch(space->wake, &sleeper->watch);
+        free(sleeper);
+        return;
+    }
     kernel_wq_remove(&sleeper->watch.queue, &sleeper->waiter);
     kernel_wake_unwatch(space->wake, &sleeper->watch);
     kernel_blocker_destroy(&sleeper->blocker);
@@ -295,7 +360,6 @@ static void sleep_end(const Space *space, SysvSleep *sleeper) {
 
 static int64_t now_seconds(void) { return kernel_clock_realtime_ns() / 1000000000; }
 
-static int32_t pid_of(const KernelTask *task) { return task && task->process ? task->process->pid : 0; }
 
 // ---- Permissions (ipc/util.c) -------------------------------------------------------------------------
 
@@ -557,11 +621,10 @@ static int64_t msgsnd(const Space *space, KernelTask *task, const GuestMemory *m
     if (size && guest_copy_in(memory, pointer + sizeof(type), text, size)) return -LINUX_EFAULT;
     KernelSysvArea *area = space->area;
     int64_t index = index_of(id, KERNEL_SYSV_MSGMNI);
-    SysvSleep sleeper;
-    sleep_begin(space, &sleeper, KIND_QUEUE, index < 0 ? 0 : (uint32_t)index);
+    SysvSleep stack, *sleeper = sleep_begin(space, task, &stack, KIND_QUEUE, index < 0 ? 0 : (uint32_t)index);
     int64_t result;
-    for (int first = 1;; first = 0) {
-        sleep_arm(space, &sleeper);
+    for (int first = !kernel_park_again(task);; first = 0) {
+        sleep_arm(space, sleeper);
         lock(space);
         KernelSysvQueue *queue = queue_of(space, id);
         if (!queue) {
@@ -592,11 +655,11 @@ static int64_t msgsnd(const Space *space, KernelTask *task, const GuestMemory *m
             break;
         }
         unlock(space);
-        if ((result = sleep_wait(&sleeper, task, -1))) goto done;
+        if ((result = sleep_wait(sleeper, task, -1, 0))) goto done;
     }
     unlock(space);
 done:
-    sleep_end(space, &sleeper);
+    sleep_end(space, sleeper);
     return result;
 }
 
@@ -632,11 +695,10 @@ static int64_t msgrcv(const Space *space, KernelTask *task, const GuestMemory *m
     unsigned char text[KERNEL_SYSV_MSGMAX];
     int64_t got_type = 0;
     uint32_t got = 0;
-    SysvSleep sleeper;
-    sleep_begin(space, &sleeper, KIND_QUEUE, index < 0 ? 0 : (uint32_t)index);
+    SysvSleep stack, *sleeper = sleep_begin(space, task, &stack, KIND_QUEUE, index < 0 ? 0 : (uint32_t)index);
     int64_t result;
-    for (int first = 1;; first = 0) {
-        sleep_arm(space, &sleeper);
+    for (int first = !kernel_park_again(task);; first = 0) {
+        sleep_arm(space, sleeper);
         lock(space);
         KernelSysvQueue *queue = queue_of(space, id);
         if (!queue) {
@@ -679,11 +741,11 @@ static int64_t msgrcv(const Space *space, KernelTask *task, const GuestMemory *m
             break;
         }
         unlock(space);
-        if ((result = sleep_wait(&sleeper, task, -1))) goto done;
+        if ((result = sleep_wait(sleeper, task, -1, 0))) goto done;
     }
     unlock(space);
 done:
-    sleep_end(space, &sleeper);
+    sleep_end(space, sleeper);
     return result;
 }
 
@@ -1013,7 +1075,10 @@ static int64_t semop(const Space *space, KernelTask *task, const GuestMemory *me
         int64_t now = kernel_clock_monotonic_ns(), span = time[0] > (INT64_MAX - time[1]) / 1000000000
                                                                 ? INT64_MAX
                                                                 : time[0] * 1000000000 + time[1];
-        deadline = span > INT64_MAX - now ? INT64_MAX : now + span;
+        // A parked call keeps the deadline it began with.
+        deadline = task && kernel_park_may(task) ? kernel_park_timeout(task, span)
+                   : span > INT64_MAX - now      ? INT64_MAX
+                                                 : now + span;
     }
     unsigned largest = 0;
     int undoes = 0, alters = 0;
@@ -1025,12 +1090,11 @@ static int64_t semop(const Space *space, KernelTask *task, const GuestMemory *me
     KernelSysvArea *area = space->area;
     int64_t index = index_of(id, KERNEL_SYSV_SEMMNI);
     int32_t pid = pid_of(task);
-    SysvSleep sleeper;
-    sleep_begin(space, &sleeper, KIND_SET, index < 0 ? 0 : (uint32_t)index);
+    SysvSleep stack, *sleeper = sleep_begin(space, task, &stack, KIND_SET, index < 0 ? 0 : (uint32_t)index);
     uint32_t waiter = 0; // our GETNCNT/GETZCNT record (index + 1)
     int64_t result;
-    for (int first = 1;; first = 0) {
-        sleep_arm(space, &sleeper);
+    for (int first = !kernel_park_again(task);; first = 0) {
+        sleep_arm(space, sleeper);
         lock(space);
         if (waiter) area->waiters[waiter - 1].set = 0;
         KernelSysvSet *set = set_of(space, id);
@@ -1064,7 +1128,8 @@ static int64_t semop(const Space *space, KernelTask *task, const GuestMemory *me
             area->waiters[waiter - 1] = (KernelSysvWaiter){.set = (uint32_t)index + 1, .sem = ops[blocked].sem_num,
                                                            .zero = ops[blocked].sem_op == 0, .pid = pid};
         unlock(space);
-        if ((result = sleep_wait(&sleeper, task, deadline))) {
+        if ((result = sleep_wait(sleeper, task, deadline, waiter))) {
+            if (result == KERNEL_PARK) goto done; // the park lets go of the record
             lock(space);
             if (waiter) area->waiters[waiter - 1].set = 0;
             break;
@@ -1072,7 +1137,7 @@ static int64_t semop(const Space *space, KernelTask *task, const GuestMemory *me
     }
     unlock(space);
 done:
-    sleep_end(space, &sleeper);
+    sleep_end(space, sleeper);
     return result;
 }
 

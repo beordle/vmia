@@ -1,10 +1,11 @@
 #include "core/task/vfork.h"
 #include "core/task/seccomp.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 #include "core/task/sys_task.h"
 #include "core/task/timer.h"
+#include "core/task/signalfd.h"
 #include "abi/guest_abi.h"
 
 #include <stdatomic.h>
@@ -236,7 +237,8 @@ int kernel_vfork_release(KernelVforkChild *child) {
     kernel_signal_unshare_actions(&child->process);
     kernel_files_release(&child->kernel_files);
     guest_fd_table_close_all(&child->files);
-    return child->process.signalfds == NULL;
+    kernel_signalfd_process_end(&child->process);
+    return 1;
 }
 
 int kernel_vfork_abandon(KernelVforkChild *child) {
@@ -261,8 +263,7 @@ void kernel_vfork_become(KernelTask *task, KernelProcess *own, void (*release)(v
     own->pid = child->pid;
     kernel_signal_inherit_actions(own, child);
     memcpy(&own->shared_pending, &child->shared_pending, sizeof(own->shared_pending));
-    own->signalfds = child->signalfds;
-    child->signalfds = NULL;
+    kernel_signalfd_process_moved(own, child);
     atomic_store(&own->ignored, atomic_load(&child->ignored));
     atomic_store(&own->ignored_caught, atomic_load(&child->ignored_caught));
     atomic_store(&own->forward_signals, 0u);

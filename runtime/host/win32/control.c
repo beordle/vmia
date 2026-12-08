@@ -1,8 +1,10 @@
 // The Windows transport of an instance's control channel (control.h).
 
 #include "control.h"
+#include "signals.h"
 #include "worker_options.h"
-#include "../../core/errno_map.h"
+#include "../../core/task/sys_process.h"
+#include "host/win32/errno_map.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -135,9 +137,11 @@ static int stream_read(void *stream, void *data, size_t size) {
 // ---- The launcher's side --------------------------------------------------------------------------
 
 // What the launcher hands the worker for one client: the worker's handle of the client's
-// connection, and the command line the launcher took off it.
+// connection, the command line the launcher took off it, and for exec the worker's handles of the
+// client's standard streams (0: none).
 typedef struct {
     uint64_t connection;
+    uint64_t streams[3];
     char line[CONTROL_LINE_BYTES];
 } Handed;
 
@@ -160,6 +164,38 @@ int windows_control_hand_pipe(HANDLE *take, HANDLE *give) {
     return 0;
 }
 
+// Closes the worker's handles of exec's streams that `streams` names, which it never took.
+static void drop_streams(uint64_t streams[3]) {
+    for (int index = 0; index < 3; ++index)
+        if (streams[index])
+            DuplicateHandle(server.worker, (HANDLE)(uintptr_t)streams[index], NULL, NULL, 0, FALSE,
+                            DUPLICATE_CLOSE_SOURCE);
+}
+
+// exec's standard streams (control.h): their values in the client, which `stream` reads, made
+// the worker's handles of them in `streams`. 0, or a Windows error with none made.
+static DWORD take_streams(HANDLE pipe, const ControlStream *stream, uint64_t streams[3]) {
+    unsigned char values[3 * 8];
+    ULONG pid = 0;
+    if (stream->read(stream->stream, values, sizeof(values))) return ERROR_BROKEN_PIPE;
+    if (!GetNamedPipeClientProcessId(pipe, &pid)) return GetLastError();
+    HANDLE client = OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid);
+    if (!client) return GetLastError();
+    DWORD error = ERROR_SUCCESS;
+    for (int index = 0; index < 3; ++index) {
+        uint64_t value = 0;
+        for (int byte = 0; byte < 8; ++byte) value |= (uint64_t)values[8 * index + byte] << (8 * byte);
+        HANDLE theirs = NULL;
+        if (value && !error &&
+            !DuplicateHandle(client, (HANDLE)(uintptr_t)value, server.worker, &theirs, 0, FALSE, DUPLICATE_SAME_ACCESS))
+            error = GetLastError();
+        streams[index] = (uint64_t)(uintptr_t)theirs;
+    }
+    CloseHandle(client);
+    if (error) drop_streams(streams);
+    return error;
+}
+
 // One client: its command line, then `stop` here or the connection to the worker.
 static DWORD WINAPI client_main(void *argument) {
     HANDLE pipe = argument;
@@ -171,10 +207,13 @@ static DWORD WINAPI client_main(void *argument) {
             FlushFileBuffers(pipe); // the client has its answer before the instance is gone
             server.stop();
         } else {
-            // The worker's handle is its own to close. If the worker is gone, so is the instance.
+            // The worker's handles are its own to close. If the worker is gone, so is the instance.
             HANDLE theirs = NULL;
             DWORD count = 0;
-            int given = DuplicateHandle(GetCurrentProcess(), pipe, server.worker, &theirs, 0, FALSE, DUPLICATE_SAME_ACCESS);
+            memset(handed.streams, 0, sizeof(handed.streams));
+            DWORD streams = strcmp(handed.line, "exec") ? ERROR_SUCCESS : take_streams(pipe, &stream, handed.streams);
+            int given = !streams &&
+                        DuplicateHandle(GetCurrentProcess(), pipe, server.worker, &theirs, 0, FALSE, DUPLICATE_SAME_ACCESS);
             if (given) {
                 handed.connection = (uint64_t)(uintptr_t)theirs;
                 EnterCriticalSection(&server.hand);
@@ -182,7 +221,14 @@ static DWORD WINAPI client_main(void *argument) {
                 LeaveCriticalSection(&server.hand);
             }
             if (!given) {
-                kernel_control_answer(&stream, -LINUX_ESRCH, "the instance is ending");
+                drop_streams(handed.streams);
+                if (streams) {
+                    char message[64];
+                    snprintf(message, sizeof(message), "cannot take the standard streams (0x%lx)", streams);
+                    kernel_control_answer(&stream, -LINUX_EBADF, message);
+                } else {
+                    kernel_control_answer(&stream, -LINUX_ESRCH, "the instance is ending");
+                }
                 FlushFileBuffers(pipe);
             }
         }
@@ -233,8 +279,10 @@ typedef struct {
     const ControlHost *host;
 } Channel;
 
-// The client being answered.
+// The client being answered, and the standard streams that came with its command (exec's) until
+// windows_control_exec takes them.
 static HANDLE answering = INVALID_HANDLE_VALUE;
+static HANDLE streams_handed[3];
 
 static DWORD WINAPI control_main(void *argument) {
     Channel *channel = argument;
@@ -243,11 +291,16 @@ static DWORD WINAPI control_main(void *argument) {
     while (!stream_read(&channel->take, &handed, sizeof(handed))) {
         handed.line[sizeof(handed.line) - 1] = 0;
         answering = (HANDLE)(uintptr_t)handed.connection;
+        for (int index = 0; index < 3; ++index) streams_handed[index] = (HANDLE)(uintptr_t)handed.streams[index];
         ControlStream stream = {stream_read, stream_write, &answering};
         kernel_control_serve_command(&stream, handed.line, channel->host);
         FlushFileBuffers(answering);
         CloseHandle(answering);
         answering = INVALID_HANDLE_VALUE;
+        for (int index = 0; index < 3; ++index) {
+            if (streams_handed[index]) CloseHandle(streams_handed[index]);
+            streams_handed[index] = NULL;
+        }
     }
     return 0;
 }
@@ -267,6 +320,97 @@ int windows_control_start(HANDLE take, const ControlHost *host) {
 
 void windows_control_flush(void) {
     if (answering != INVALID_HANDLE_VALUE) FlushFileBuffers(answering);
+}
+
+// A process vmia exec started, and the worker's own handle of its client's connection, which
+// answer_exited answers once the process ended.
+typedef struct {
+    HANDLE process, client;
+} ExecWaiter;
+
+// The process's end, whatever ended it: its exit code says its wait status (windows_wait_status),
+// as the broker reports it to the process table from the same code. A client that went away is
+// no matter. Without a process (it did not start), only lets go.
+static DWORD WINAPI answer_exited(void *argument) {
+    ExecWaiter *waiter = argument;
+    DWORD code = 0;
+    if (waiter->process && WaitForSingleObject(waiter->process, INFINITE) == WAIT_OBJECT_0 &&
+        GetExitCodeProcess(waiter->process, &code)) {
+        ControlStream stream = {stream_read, stream_write, &waiter->client};
+        if (!kernel_control_exited(&stream, windows_wait_status(code))) FlushFileBuffers(waiter->client);
+    }
+    if (waiter->process) CloseHandle(waiter->process);
+    CloseHandle(waiter->client);
+    free(waiter);
+    return 0;
+}
+
+// The request's frame off `stream`, the connection being answered, into *data (malloc'd) and
+// *size, and the streams that came with it into `streams` (the caller's to close from here). 0, or a
+// negative Linux errno.
+static int take_request(const ControlStream *stream, void **data, size_t *size, HANDLE streams[3]) {
+    unsigned char header[CONTROL_HEADER_BYTES];
+    int error = stream->read(stream->stream, header, sizeof(header));
+    if (!error) error = kernel_control_request_size(header, size);
+    void *bytes = NULL;
+    if (!error && !(bytes = malloc(*size ? *size : 1))) error = -LINUX_ENOMEM;
+    if (!error && *size) error = stream->read(stream->stream, bytes, *size);
+    if (error) {
+        free(bytes);
+        return error;
+    }
+    *data = bytes;
+    memcpy(streams, streams_handed, sizeof(streams_handed));
+    memset(streams_handed, 0, sizeof(streams_handed));
+    return 0;
+}
+
+int windows_control_exec(const ControlStream *stream, KernelProcessTable *table, WindowsControlSpawn spawn,
+                         char *message, size_t capacity) {
+    void *request;
+    size_t size;
+    HANDLE streams[3];
+    int error = take_request(stream, &request, &size, streams);
+    if (error) {
+        snprintf(message, capacity, "cannot read the request (%d)", error);
+        return error;
+    }
+    // Its pid, before it starts.
+    int32_t pid = kernel_process_admit_outside(table, request, size, message, capacity);
+    if (pid < 0) error = pid;
+    // The thread that answers exists before the process does, so that one that runs is answered.
+    ExecWaiter *waiter = error ? NULL : calloc(1, sizeof(*waiter));
+    HANDLE self = GetCurrentProcess(), thread = NULL;
+    if (!error && (!waiter || !DuplicateHandle(self, *(HANDLE *)stream->stream, self, &waiter->client, 0, FALSE,
+                                               DUPLICATE_SAME_ACCESS))) {
+        snprintf(message, capacity, "cannot keep the client");
+        error = -LINUX_ENOMEM;
+    }
+    if (!error && !(thread = CreateThread(NULL, 64 * 1024, answer_exited, waiter, CREATE_SUSPENDED, NULL))) {
+        snprintf(message, capacity, "cannot start the thread that waits for the process");
+        error = -LINUX_EAGAIN;
+    }
+    // The new worker inherits them.
+    for (int index = 0; !error && index < 3; ++index)
+        if (streams[index] && !SetHandleInformation(streams[index], HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
+            snprintf(message, capacity, "cannot pass on the standard streams (0x%lx)", GetLastError());
+            error = -LINUX_EBADF;
+        }
+    if (!error && (error = spawn(pid, request, size, streams, &waiter->process)))
+        snprintf(message, capacity, "cannot start the process (%d)", error);
+    if (error && pid > 0) kernel_ptable_discard(table, pid);
+    if (thread) {
+        if (error) waiter->process = NULL;
+        ResumeThread(thread);
+        CloseHandle(thread);
+    } else if (waiter) {
+        if (waiter->client) CloseHandle(waiter->client);
+        free(waiter);
+    }
+    for (int index = 0; index < 3; ++index)
+        if (streams[index]) CloseHandle(streams[index]);
+    free(request);
+    return error;
 }
 
 // ---- The client's side ----------------------------------------------------------------------------
@@ -336,8 +480,10 @@ static HANDLE connect_pipe(const wchar_t *path) {
     return INVALID_HANDLE_VALUE;
 }
 
-int windows_control_request(const char *state_dir, const char *name, const char *command, const char *file,
-                            char *message, size_t capacity) {
+// Connects to the instance `name` of `state_dir`: the pipe, or INVALID_HANDLE_VALUE with the reason
+// in `message` and what it means in *result (CONTROL_REJECTED: no instance has the name;
+// CONTROL_BROKEN).
+static HANDLE connect_instance(const char *state_dir, const char *name, int *result, char *message, size_t capacity) {
     wchar_t path[PATH_CHARS];
     HANDLE pipe = pipe_path(state_dir, name, path, PATH_CHARS) ? connect_pipe(path) : INVALID_HANDLE_VALUE;
     if (pipe == INVALID_HANDLE_VALUE) {
@@ -345,8 +491,16 @@ int windows_control_request(const char *state_dir, const char *name, const char 
         int gone = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
         if (gone) snprintf(message, capacity, "no running instance is named %s", name);
         else snprintf(message, capacity, "cannot reach the instance %s (0x%lx)", name, error);
-        return gone ? CONTROL_REJECTED : CONTROL_BROKEN;
+        *result = gone ? CONTROL_REJECTED : CONTROL_BROKEN;
     }
+    return pipe;
+}
+
+int windows_control_request(const char *state_dir, const char *name, const char *command, const char *file,
+                            char *message, size_t capacity) {
+    int result;
+    HANDLE pipe = connect_instance(state_dir, name, &result, message, capacity);
+    if (pipe == INVALID_HANDLE_VALUE) return result;
     FileSink sink = {.file = INVALID_HANDLE_VALUE};
     if (file) {
         wchar_t *wide = windows_wide_from_utf8(file);
@@ -362,9 +516,36 @@ int windows_control_request(const char *state_dir, const char *name, const char 
     }
     ControlStream stream = {stream_read, stream_write, &pipe};
     ControlSink control_sink = {sink_write, sink_publish, &sink};
-    int result = kernel_control_request(&stream, command, file ? &control_sink : NULL, message, capacity);
+    result = kernel_control_request(&stream, command, file ? &control_sink : NULL, message, capacity);
     if (sink.file != INVALID_HANDLE_VALUE) CloseHandle(sink.file);
     if (file && sink.partial[0]) DeleteFileW(sink.partial);
+    CloseHandle(pipe);
+    return result;
+}
+
+int windows_control_exec_request(const char *state_dir, const char *name, const void *request, size_t size,
+                                 HANDLE streams[3], int32_t *status, char *message, size_t capacity) {
+    int result;
+    HANDLE pipe = connect_instance(state_dir, name, &result, message, capacity);
+    if (pipe == INVALID_HANDLE_VALUE) return result;
+    // The line, the handles' values, then the frame: the launcher reads the first two.
+    unsigned char values[3 * 8], header[CONTROL_HEADER_BYTES];
+    for (int index = 0; index < 3; ++index) {
+        uint64_t value = streams[index] == INVALID_HANDLE_VALUE ? 0 : (uint64_t)(uintptr_t)streams[index];
+        for (int byte = 0; byte < 8; ++byte) values[8 * index + byte] = (unsigned char)(value >> (8 * byte));
+    }
+    kernel_control_frame_header(header, CONTROL_REQUEST, size);
+    ControlStream stream = {stream_read, stream_write, &pipe};
+    int error = stream_write(&pipe, "exec\n", 5);
+    if (!error) error = stream_write(&pipe, values, sizeof(values));
+    if (!error) error = stream_write(&pipe, header, sizeof(header));
+    if (!error) error = stream_write(&pipe, request, size);
+    if (error) {
+        snprintf(message, capacity, "cannot send the request (%d)", error);
+        result = CONTROL_BROKEN;
+    } else {
+        result = kernel_control_exec_wait(&stream, status, message, capacity);
+    }
     CloseHandle(pipe);
     return result;
 }

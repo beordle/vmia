@@ -2,7 +2,7 @@
 
 #include "core/perf/perf.h"
 #include "abi/guest_abi.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "core/fd/fd_table.h"
 #include "core/fs/kernfs.h"
@@ -37,9 +37,6 @@ enum {
 // Where a ring's identity lives in the space of memory object identities (KernelFileOps.memory_object):
 // above every tmpfs device's (core/fs/tmpfs.h).
 #define RING_IDENTITY(serial) ((UINT64_C(0xffff) << 48) | ((serial) & ((UINT64_C(1) << 48) - 1)))
-
-static KernelPerfGate idle_gate;
-KernelPerfLocal kernel_perf_local = {.gate = &idle_gate};
 
 // ---- The records --------------------------------------------------------------------------------
 
@@ -176,8 +173,8 @@ static void unmap_retired(KernelPerf *perf) {
 
 static void views_changed(KernelPerf *perf) {
     uint32_t views = perf->view_count || perf->retired_count;
-    if (perf->gate == kernel_perf_local.gate && kernel_perf_local.views != views) {
-        kernel_perf_local.views = views;
+    if (perf->mapped != views) {
+        perf->mapped = views;
         // The process's threads let go of the views at their calls while it has any.
         if (perf->processes) kernel_ptable_observe(perf->processes, perf->processes->self);
     }
@@ -565,11 +562,10 @@ static void trace(KernelPerf *perf, KernelTask *task, KernelPerfTask *list, cons
 }
 
 int kernel_perf_observes(KernelTask *task) {
-    if (!kernel_perf_tasks()) return 0;
     KernelPerf *perf = kernel_perf_of(task->process);
-    if (!perf) return 0;
+    if (!kernel_perf_tasks(perf)) return 0;
     KernelPerfTask *list = task_events(perf, task);
-    return list->count || perf->view_count || perf->retired_count;
+    return list->count || perf->mapped;
 }
 
 void kernel_perf_syscall_enter(KernelTask *task, const GuestSyscall *call) {
@@ -605,9 +601,8 @@ void kernel_perf_guest_fault(KernelTask *task) {
 }
 
 void kernel_perf_exec(KernelTask *task) {
-    if (!atomic_load_explicit(&kernel_perf_local.gate->live, memory_order_relaxed)) return;
     KernelPerf *perf = kernel_perf_of(task->process);
-    if (!perf) return;
+    if (!perf || !atomic_load_explicit(&perf->gate->live, memory_order_relaxed)) return;
     KernelPerfTask *list = task_events(perf, task);
     fold(perf, list); // what the old program used is not the new one's
     lock(perf);
@@ -639,9 +634,8 @@ static void end_targets(KernelPerf *perf, int32_t tid, int32_t pid) {
 }
 
 void kernel_perf_task_exit(KernelTask *task) {
-    if (!atomic_load_explicit(&kernel_perf_local.gate->live, memory_order_relaxed)) return;
     KernelPerf *perf = kernel_perf_of(task->process);
-    if (!perf) return;
+    if (!perf || !atomic_load_explicit(&perf->gate->live, memory_order_relaxed)) return;
     KernelPerfTask *list = task_events(perf, task);
     fold(perf, list);
     end_targets(perf, task->tid, 0);
@@ -659,15 +653,9 @@ void kernel_perf_attach(KernelPerf *perf, KernelPerfGate *gate, KernelPerfShared
     perf->processes = processes;
     perf->wake = wake;
     kernel_mutex_init(&perf->views_lock);
-    kernel_perf_local.gate = gate;
-    kernel_perf_local.views = 0;
 }
 
 void kernel_perf_detach(KernelPerf *perf) {
-    if (kernel_perf_local.gate == perf->gate) {
-        kernel_perf_local.gate = &idle_gate;
-        kernel_perf_local.views = 0;
-    }
     kernel_mutex_lock(&perf->views_lock);
     for (unsigned i = 0; perf->view_count && i < KERNEL_PERF_EVENTS; ++i)
         if (atomic_load(&perf->views[i].serial)) view_retire(perf, &perf->views[i]);
@@ -681,7 +669,7 @@ void kernel_perf_forked(KernelPerf *perf) {
     atomic_store(&perf->writers, 0);
 }
 
-KernelPerf *kernel_perf_of(const KernelProcess *process) { return process ? process->instance->perf : NULL; }
+KernelPerf *kernel_perf_of(const KernelProcess *process) { return process ? kernel_process_perf(process) : NULL; }
 
 int kernel_perf_busy(const KernelProcess *process) {
     KernelPerf *perf = kernel_perf_of(process);
@@ -1336,7 +1324,8 @@ static int check_target(KernelPerf *perf, KernelTask *task, int32_t tid, int32_t
                                .cred = kernel_ptrace_credentials(&thread.cred)};
     *pid = target.pid;
     if (target.pid == task->process->pid) return 0;
-    return kernel_ptrace_may_attach(kernel_task_cred(task), &target.cred, target.dumpable) ? -LINUX_EACCES : 0;
+    return kernel_ptrace_may_attach(kernel_task_cred(task), &target.cred, target.dumpable,
+                                    KERNEL_PTRACE_REALCREDS) ? -LINUX_EACCES : 0;
 }
 
 // The attributes the guest passed: at least PERF_ATTR_SIZE_VER0, and zeroes past what this

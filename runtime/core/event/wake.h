@@ -21,6 +21,7 @@
 #include "core/host_sync.h"
 #include "core/instance/process_table.h"
 #include "core/event/waiter.h"
+#include "core/sched/sched.h"
 
 #include <stdatomic.h>
 #include <stdint.h>
@@ -101,8 +102,13 @@ typedef struct {
     void (*receive)(void *context);
     void *receive_context;
     _Atomic int doorbell; // its index, -1 until the first arm
-    int relay;            // the relay thread runs
+    int relay;            // the relay runs: a thread of its own, or the scheduler's watch
     KernelWakeThread relay_start; // what it runs, kept while it does (KernelWakeHost.thread)
+    // M:1 (kernel_wake_use_sched): the scheduler that runs the relay between two slices, as a watch
+    // of the doorbell's ring and, while the service asks for one, a time queue entry.
+    KernelSched *sched;
+    KernelSchedWatch relay_watch;
+    KernelSchedTimer relay_timer;
 } KernelWake;
 
 void kernel_wake_init(KernelWake *wake, KernelWakeArea *area, KernelProcessTable *table, const KernelWakeHost *host,
@@ -121,6 +127,11 @@ void kernel_wake_set_service(KernelWake *wake, KernelWakePoint *point, int (*ser
 // once, for what was sent before the doorbell was there: `receive` runs on the relay, never on
 // the caller, which may hold the locks it takes.
 void kernel_wake_set_receiver(KernelWake *wake, void (*receive)(void *), void *context);
+// The host process runs every guest thread on `sched` (M:1, core/sched/sched.h), and starts no
+// thread: the relay is the scheduler's, a watch of the doorbell's ring that does what the relay
+// thread does each time it wakes, between two slices. Before the doorbell is taken (the first arm,
+// kernel_wake_set_receiver).
+void kernel_wake_use_sched(KernelWake *wake, KernelSched *sched);
 // Rings the doorbell of host process `host`: its relay runs. Nothing when it has none yet (it takes
 // what it was sent as it takes one, kernel_wake_set_receiver).
 void kernel_wake_ring_host(KernelWake *wake, int64_t host);

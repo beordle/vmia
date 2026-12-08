@@ -18,6 +18,7 @@
 // Callers serialize all but kernel_signal_post with the process's SIGNAL locks. Members sharing
 // dispositions use the same locks.
 
+#include "core/event/park.h"
 #include "core/instance/process_table.h"
 #include "core/task/task.h"
 
@@ -47,7 +48,8 @@ uint64_t kernel_signal_swap_mask(KernelTask *task, uint64_t mask);
 // EINTR; then it stays in force until the signals it let in are delivered (kernel_syscall_exit),
 // whose handlers' frames hold the thread's own (restore_saved_sigmask_unless). Given back at once,
 // a signal the wait let in would stay pending and blocked, and the next wait would end at once
-// for it again: GNU make's jobserver loop (pselect6 with SIGCHLD let in) spun so.
+// for it again: GNU make's jobserver loop (pselect6 with SIGCHLD let in) spun so. A call that
+// parks (core/event/park.h) keeps the mask in force while it waits and when it runs again.
 void kernel_signal_wait_mask_begin(KernelTask *task, uint64_t mask);
 void kernel_signal_wait_mask_end(KernelTask *task, int64_t result);
 
@@ -156,6 +158,17 @@ void kernel_signal_deliver(KernelTask *task);
 // delivered as kernel_signal_deliver does; with the default action, the process ends.
 void kernel_signal_fault(KernelTask *task, int signal, int32_t code, uint64_t address);
 void kernel_signal_fatal(KernelProcess *process, int signal);
+
+// A guest process that ends while its host process goes on (refactor/22-single-process.md,
+// section 15). kernel_process_end_request records its wait status `status` (the first one asked
+// for wins) and rings the host process's doorbell, whose relay applies it; async-signal-safe.
+// kernel_process_end_apply, under the locks of the SIGNAL class, marks each of its threads ending
+// (KernelTask.exiting), with a SIGKILL pending to end its waits, and interrupts it: each ends as it
+// reaches the kernel, as another thread's execve ends it. Nothing when no end was asked for, or the
+// threads were told already. kernel_process_ending: the wait status asked for, or -1.
+void kernel_process_end_request(KernelProcess *process, int32_t status);
+void kernel_process_end_apply(KernelProcess *process);
+int32_t kernel_process_ending(const KernelProcess *process);
 // Stopping every thread of a process but one, so that none runs guest code: execve ends them
 // (kernel_exec_end_threads, as Linux's de_thread), a snapshot parks them until they may go on
 // (kernel_signal_freeze). One primitive does both, kernel_signal_stop_others; they differ only in
@@ -181,23 +194,58 @@ typedef enum {
 // return. `task` need not be in the list (a snapshot's freezer). 0 once every other thread has
 // left (KERNEL_STOP_END) or is parked or ending (KERNEL_STOP_PARK); -EINTR when another thread's
 // execve ends `task` meanwhile: the dispatcher then ends it.
+//
+// KERNEL_STOP_END where the call may park (core/event/park.h: execve's, refactor/35-exec-phases.md)
+// parks rather than waits, KERNEL_PARK: on the process's signal_events, which a thread that leaves
+// the list changes, until 10 ms pass, killable (kernel_park_hold_word_killable): the call's run
+// again marks and interrupts the threads still there again and looks again.
 int kernel_signal_stop_others(KernelTask *task, KernelStopHow how);
-// A thread left the list or parked: every kernel_signal_stop_others waiting looks again (two wait
-// at once when an execve's begins during a freeze's). Under the thread list's locks.
+// A thread left the list, or a thread that ran a vfork child is back: every
+// kernel_signal_stop_others waiting looks again (two wait at once when an execve's begins during a
+// freeze's), and a parked execve's. Under the thread list's locks.
 void kernel_signal_stop_woken(KernelProcess *process);
+// The waits on the process's signal_events look again (HostThread.signal_posted): a parked wait
+// whose condition changed by other means than a signal (kernel_exec_started).
+void kernel_signal_events_changed(KernelProcess *process);
+// The parked wait's sleep on the process's signal_events (KernelParkWordWait, `context` the
+// KernelProcess): the host's (HostThread.wait_signal), until `deadline_ns`.
+int kernel_signal_word_wait(void *context, KernelTask *task, _Atomic uint32_t *events, uint32_t seen,
+                            int64_t deadline_ns);
 
 // Snapshots (core/snapshot/snapshot.h): kernel_signal_stop_others(freezer, KERNEL_STOP_PARK), after which
 // the process stays frozen until kernel_signal_thaw lets its threads go on.
 void kernel_signal_freeze(KernelTask *freezer);
 void kernel_signal_thaw(KernelProcess *process);
+// The same freeze where no thread may wait for it (M:1: the scheduler, core/sched/sched.h, which
+// runs between two slices with no lock held): kernel_signal_freeze_begin marks the process freezing
+// and interrupts its threads, and returns; kernel_signal_frozen says whether every thread has
+// parked or is ending, the test kernel_signal_freeze waits for.
+void kernel_signal_freeze_begin(KernelProcess *process);
+int kernel_signal_frozen(const KernelProcess *process);
 // Where the host stops a thread of a freezing process: at the end of a system call, after
 // kernel_syscall_exit when that returned 1 (a freeze or a stop interrupts each thread,
 // KERNEL_EXIT_SIGNAL), and at a safe point, after signal delivery, with the registers the guest
 // continues with (`regs`), before the host lets go of the call's locks (kernel_lock_release).
 // Returns at once when the process is not freezing; otherwise it takes the SIGNAL class's locks,
 // parks, and returns once the process thaws, with the locks dropped meanwhile
-// (HostThread.wait_signal) and `regs` in task->regs for the snapshot.
+// (HostThread.wait_signal) and `regs` in task->regs for the snapshot. A stop signal's stop
+// (job control) parks the same way until SIGCONT. So does a traced thread's signal-delivery-stop
+// (core/task/ptrace.h), first: delivery returns to the host where the thread stops for its tracer,
+// and goes on here once the tracer restarts it; the host calls this after every delivery
+// (kernel_syscall_exit that returned 1, kernel_signal_deliver, kernel_signal_fault), with the
+// registers that delivery had, and after it looks whether a vfork child was ended
+// (kernel_vfork_killed).
 void kernel_signal_park(KernelTask *task, GuestContext *regs);
+// The same stop asked once (refactor/35-exec-phases.md, section 4), for a host that does not
+// sleep in place: 0 when the thread goes on (it is not held, or no longer); 1 when it stays
+// parked, with in *wait what to wait for (core/event/park.h, kernel_hold_wait) before it asks
+// again with the same `regs`. The first call that returns 1 takes the SIGNAL class's locks, as
+// kernel_signal_park; the wait is to let go of them (HostThread.wait_signal lets go of what
+// kernel_current holds) and the host releases them after the 0 (kernel_lock_release).
+// kernel_signal_park is this in a loop. A signal-delivery-stop is asked first
+// (kernel_ptrace_hold); once it is over, delivery goes on here, and may stop again. A vfork child
+// that delivery ended is not held: 0, and the host ends it.
+int kernel_signal_hold(KernelTask *task, GuestContext *regs, KernelHoldWait *wait);
 
 // rt_sigreturn: the registers as the signal frame at the stack pointer saved them, with the mask
 // and alternate stack it saved. Returns what the interrupted code's result register held.

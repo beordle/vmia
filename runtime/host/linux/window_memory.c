@@ -10,11 +10,14 @@
 // goes piece by piece, each piece what lies on the host in one piece (guest_window_each_piece).
 
 #include "memory.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <sched.h>
+#include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #ifndef MREMAP_DONTUNMAP
@@ -57,10 +60,12 @@ static void host_make_page(uintptr_t at, size_t size, int64_t fill) {
 
 static void host_yield(void) { sched_yield(); }
 
+static void host_release(uintptr_t at, uint64_t size) { munmap((void *)at, (size_t)size); }
+
 // Address space Linux's x86-64 host has to spare (128 TiB): slots go 64 GiB of the guest's at a time.
 static GuestWindowHost window_host = {
     .reserve = host_reserve, .reserve_at = host_reserve_at, .zeroed = host_zeroed,
-    .make_page = host_make_page, .yield = host_yield, .group_bytes = UINT64_C(64) << 30,
+    .make_page = host_make_page, .yield = host_yield, .release = host_release, .group_bytes = UINT64_C(64) << 30,
 };
 
 // ---- MmHost --------------------------------------------------------------------------------------
@@ -167,9 +172,54 @@ static int window_move(const MmSpace *space, uint64_t old, uint64_t old_size, ui
     return keep ? 0 : reserve(from, (size_t)old_size);
 }
 
+// MmHost.share: the same pages as `from`'s shared mapping, a second mapping of them (mremap of an old
+// size of 0 maps a shared mapping again, where MREMAP_FIXED puts it, over the window's reservation).
+// mm_fork_copy hands over one piece that lies in one piece on the host in both windows.
+static int window_share(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, const MmSpace *from,
+                        uint64_t from_start) {
+    int error = guest_window_give_slots(&owner(space)->window, start, size);
+    if (error) return error;
+    void *source = (void *)guest_window_host(view_of(from), from_start);
+    void *want = (void *)guest_window_host(view_of(space), start);
+    void *result = mremap(source, 0, (size_t)size, MREMAP_MAYMOVE | MREMAP_FIXED, want);
+    if (result == MAP_FAILED) return -errno;
+    if (result != want) return -LINUX_ENOMEM;
+    return mprotect(want, (size_t)size, host_protection(access)) ? -errno : 0;
+}
+
+// MmHost.untouched: /proc/self/pagemap, as a snapshot reads it (linux_memory_untouched).
+static int window_untouched(const MmSpace *space, uint64_t start, uint64_t size, unsigned char *map) {
+    return linux_memory_untouched(owner(space), start, size, map);
+}
+
+// MmHost.file_keep, file_drop, unwritten: a descriptor of the worker's own on a private mapping's file
+// (its dev and ino say which), which a fork child in another window maps the pages the parent never
+// wrote from again; pagemap says which those are.
+static int window_file_keep(int64_t host_file, int64_t *handle, uint64_t identity[2]) {
+    struct stat status;
+    int fd = fcntl((int)host_file, F_DUPFD_CLOEXEC, 3);
+    if (fd < 0) return -errno;
+    if (fstat(fd, &status)) {
+        int error = -errno;
+        close(fd);
+        return error;
+    }
+    *handle = fd;
+    identity[0] = (uint64_t)status.st_dev;
+    identity[1] = (uint64_t)status.st_ino;
+    return 0;
+}
+
+static void window_file_drop(int64_t handle) { close((int)handle); }
+
+static int window_unwritten(const MmSpace *space, uint64_t start, uint64_t size, unsigned char *map) {
+    return linux_memory_unwritten(owner(space), start, size, map);
+}
+
 const MmHost linux_window_host = {
     .map = window_map, .unmap = window_unmap, .protect = window_protect, .advise = window_advise,
-    .move = window_move, .sync = window_sync,
+    .move = window_move, .sync = window_sync, .share = window_share, .untouched = window_untouched,
+    .file_keep = window_file_keep, .file_drop = window_file_drop, .unwritten = window_unwritten,
 };
 
 // ---- The windows ---------------------------------------------------------------------------------
@@ -194,4 +244,20 @@ int linux_memory_init_chunked(LinuxAddressSpace *space, size_t page_size, uint64
     if (error) return error;
     space->memory.window = &space->window.view;
     return 0;
+}
+
+void linux_memory_destroy(LinuxAddressSpace *space) {
+    if (!guest_window_active(&space->window.view)) return; // none, or given back already
+    linux_memory_reset(space);
+    // Kept for the next guest process when the guest has nothing mapped there any more, as the
+    // reset leaves it (core/mm/guest_window.h, guest_window_close); else given back.
+    int empty = !space->memory.region_count && !space->memory.stack.size;
+    // What the host could not unmap leaves the list all the same, with the objects and files it names.
+    if (!empty) mm_record_unmap(&space->memory, space->low, space->high - space->low);
+    free(space->memory.regions);
+    space->memory.regions = NULL;
+    space->memory.region_count = 0;
+    if (empty) guest_window_close(&space->window);
+    else guest_window_destroy(&space->window);
+    space->memory.window = NULL;
 }

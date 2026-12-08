@@ -4,6 +4,7 @@
 // before crossing the next edge. Neither thread exits the engine at the gate.
 
 #define ENGINE_TEST_NAME "engine_jit_thread_diff"
+#include "engine_tier.h"
 #include "engine_reference.h"
 #include "engine/shadow/watch.h"
 
@@ -202,6 +203,7 @@ static WatchCounts watch_counts(void) {
 }
 
 int main(void) {
+    engine_tier_start();
     enum { CASES = sizeof(names) / sizeof(names[0]) };
     Program programs[CASES];
     GuestRegion regions[CASES * PAGES];

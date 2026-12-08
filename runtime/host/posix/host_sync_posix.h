@@ -3,7 +3,7 @@
 
 // Pieces shared by the Darwin and Linux implementations of core/host_sync.h.
 
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "../../core/host_sync.h"
 
 #include <errno.h>

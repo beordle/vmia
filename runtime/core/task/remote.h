@@ -24,6 +24,7 @@ struct KernelProcess;
 enum {
     KERNEL_REMOTE_READ = 1,   // `length` bytes at `address`: as many as can be read from there
     KERNEL_REMOTE_WRITE,      // the input to `address`: as many as the guest may write there
+    KERNEL_REMOTE_FORCE_READ,  // as a debugger reads (FOLL_FORCE): what the guest may not read too
     KERNEL_REMOTE_FORCE_WRITE, // as a debugger writes (FOLL_FORCE): its code too
     KERNEL_REMOTE_THREAD_OPS = 16,
 };
@@ -39,10 +40,10 @@ int64_t kernel_remote_call(struct KernelTask *task, KernelRemoteRequest *request
 // `size` bytes of process `pid`'s memory (its canonical pid) at `address`, to or from `buffer` in
 // this process: the bytes done, which stop at the first that cannot be, or a negative Linux errno
 // (-ESRCH: no such process, or `space`, when not 0, is no longer its address space:
-// kernel_ptable_space). A process's own memory is copied directly. A write with `force` writes what
-// the guest may not (its code), as Linux's FOLL_FORCE.
+// kernel_ptable_space). A process's own memory is copied directly. With `force`, as a debugger
+// (Linux's FOLL_FORCE): what the guest may not read (PROT_NONE) or write (its code) too.
 int64_t kernel_remote_read(struct KernelTask *task, int32_t pid, uint32_t space, uint64_t address, void *buffer,
-                           size_t size);
+                           size_t size, int force);
 int64_t kernel_remote_write(struct KernelTask *task, int32_t pid, uint32_t space, uint64_t address,
                             const void *buffer, size_t size, int force);
 

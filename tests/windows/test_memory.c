@@ -6,7 +6,7 @@
 // (tests/windows/run.sh).
 
 #include "../core/check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/mm/mm.h"
 #include "host/win32/memory.h"
 
@@ -82,6 +82,6 @@ int main(void) {
     int64_t placed = map(free_below_arena(1), PAGE, GUEST_MAP_PRIVATE_ANONYMOUS);
     CHECK(placed >= (int64_t)MM_ARENA && placed < (int64_t)MM_ARENA_END);
 
-    windows_release_allocations(allocations);
+    windows_release_allocations(&memory, allocations);
     return check_result();
 }

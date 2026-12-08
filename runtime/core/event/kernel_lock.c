@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "core/instance/instance.h"
 #include "core/task/exec_hooks.h"
 #include "core/task/sys_process.h"
 #include "core/task/task.h"
@@ -163,7 +164,8 @@ void kernel_lock_drop(KernelLockHold hold) {
 void kernel_block_begin(KernelTask *task) {
     if (!task || task->block_depth++) return;
     kernel_task_sleeping(task, 1);
-    kernel_perf_block(task); // a context switch, for perf's software counters (core/perf/perf.h)
+    // A context switch, for perf's software counters (core/perf/perf.h).
+    kernel_perf_block(kernel_process_perf(task->process), task);
     unsigned held = task->locks_held;
     task->locks_slept = held;
     if (!held) return;
@@ -181,6 +183,27 @@ void kernel_block_end(KernelTask *task) {
     take(locks_of(task), slept);
     task->locks_held = slept;
     exec_host_unblock(task->process->memory);
+}
+
+int kernel_block_call_begin(KernelTask *task) {
+    kernel_block_begin(task);
+    if (!task || task->block_depth != 1) return 0;
+    KernelLocks *locks = locks_of(task);
+    if (locks->mode != KERNEL_LOCKS_HOST || !locks->host || !locks->host->unlock_before_sleep ||
+        (task->locks_slept & KERNEL_HELD_HOST))
+        return 0;
+    exec_host_block(task->process->memory);
+    locks->host->unlock_before_sleep(locks->host->ctx);
+    return 1;
+}
+
+void kernel_block_call_end(KernelTask *task, int host_released) {
+    if (host_released) {
+        KernelLocks *locks = locks_of(task);
+        if (locks->host->lock_after_sleep) locks->host->lock_after_sleep(locks->host->ctx);
+        exec_host_unblock(task->process->memory);
+    }
+    kernel_block_end(task);
 }
 
 void kernel_block_begin_current(void) { kernel_block_begin(kernel_current); }

@@ -12,7 +12,8 @@ comparator configuration that can run them and writes DIR/results.json (schema v
 fixed subset, native and vmia only, compared by ratio to native with baseline/linux-x86_64.json.
 
 Needs an x86-64 Linux host, root (the native comparator runs rootfs cases in a chroot), zig for the
-static musl guest programs (ZIG) and a host C compiler (CC, default cc).
+static musl guest programs (ZIG) and a host C compiler (CC, default cc);
+WORKER_CC builds the worker with another compiler (runtime/tools/build_linux.sh).
 """
 
 import argparse
@@ -141,8 +142,14 @@ def build(out, zig, cc, rootfs, wine):
     """Builds into OUT and returns the paths the runners need. OUT/root is the bench root (static
     programs at /bench/run); OUT/host the programs linked against the host's C library."""
     out.mkdir(parents=True, exist_ok=True)
+    # The worker as runtime/tools/build_linux.sh builds it (against musl), or with WORKER_CC; CC
+    # is the host programs' compiler.
+    worker_env = {key: value for key, value in os.environ.items() if key != 'CC'}
+    worker_env['ZIG'] = zig
+    if os.environ.get('WORKER_CC'):
+        worker_env['CC'] = os.environ['WORKER_CC']
     subprocess.run(['sh', str(REPOSITORY / 'runtime/tools/build_linux.sh'), str(out / 'build')], check=True,
-                   env={**os.environ, 'CC': cc})
+                   env=worker_env)
     root = out / 'root'
     run_dir = root / 'bench/run'
     for directory in (run_dir, root / 'bench/work', root / 'proc', root / 'dev', root / 'tmp'):

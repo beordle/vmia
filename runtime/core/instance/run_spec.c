@@ -80,8 +80,10 @@ int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size
         for (size_t i = 0; i < spec->mount_count; ++i)
             if (spec->mounts[i].cache != RUN_CACHE_DEFAULT) return unavailable(message, capacity, "-v with cache=");
     }
-    // The root. No host carries an image yet but the empty one, where it has that.
-    if (spec->root_kind != RUN_ROOT_DIRECTORY && !(host->empty_root && run_spec_empty_root(spec))) {
+    // The root. No host carries an image yet but the empty one, where it has that, and the images
+    // by name of a host that has them.
+    if (spec->root_kind != RUN_ROOT_DIRECTORY && !(host->empty_root && run_spec_empty_root(spec)) &&
+        !(host->images && spec->image && !spec->restore)) {
         if (spec->restore)
             return refuse(message, capacity, "", "a restore needs the root the guest ran in: name it with --root");
         if (!spec->image)

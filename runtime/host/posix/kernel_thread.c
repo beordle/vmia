@@ -1,5 +1,5 @@
 #include "host/posix/kernel_thread.h"
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 
 #include <pthread.h>
 #include <signal.h>
@@ -27,6 +27,13 @@ static void *thread_main(void *start) {
     return NULL;
 }
 
+// A host thread of the kernel layer's own (the timer thread, core/task/timer.c) gets a stack whose
+// size is the worker's choice, not the C library's default: glibc's is RLIMIT_STACK (8 MiB here),
+// musl's 128 KiB, Darwin's 512 KiB. It is the size the Linux worker has always run them with; it
+// is address space, committed only as the thread touches it. (Guest threads' host threads are the
+// workers' own, with their own sizes: HOST_THREAD_STACK_BYTES in worker/linux_x86_64.c.)
+enum { KERNEL_THREAD_STACK_BYTES = 8 << 20 };
+
 int posix_kernel_thread_start(void (*run)(void *argument), void *argument) {
     Start start = {.run = run, .argument = argument};
     pthread_mutex_init(&start.lock, NULL);
@@ -38,6 +45,7 @@ int posix_kernel_thread_start(void (*run)(void *argument), void *argument) {
     pthread_attr_t attributes;
     pthread_attr_init(&attributes);
     pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attributes, KERNEL_THREAD_STACK_BYTES);
     pthread_t thread;
     int error = pthread_create(&thread, &attributes, thread_main, &start);
     pthread_attr_destroy(&attributes);

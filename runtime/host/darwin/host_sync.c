@@ -2,6 +2,8 @@
 
 #include "../posix/host_sync_posix.h"
 
+#include <unistd.h>
+
 void kernel_mutex_init_fair(KernelMutex *m) {
     pthread_mutexattr_t attributes;
     pthread_mutexattr_init(&attributes);
@@ -49,6 +51,8 @@ int64_t host_clock_realtime_ns(void) {
 }
 
 int64_t host_thread_cpu_ns(void) { return (int64_t)clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); }
+
+int host_online_cpus(void) { return (int)sysconf(_SC_NPROCESSORS_ONLN); }
 
 // macOS counts faults per task, not per thread: perf's fault counters see the guest's own only.
 void host_thread_faults(uint64_t *minor, uint64_t *major) { (void)minor, (void)major; }

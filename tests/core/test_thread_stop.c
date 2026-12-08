@@ -3,14 +3,20 @@
 // host threads play the guest's; each goes where a worker goes when it reaches the kernel: it
 // ends if it is exiting, and otherwise parks (kernel_signal_park). Neither stopper may spin while
 // it waits: the CPU time they take stays far below the time they wait.
+//
+// Then an execve that parks while the other threads end (refactor/35-exec-phases.md, phase B), as
+// the dispatcher runs it: the prepared program is the park's until the call runs again, a signal
+// with a handler pending meanwhile does not end the wait, and the program comes back whole.
 
 #include "check.h"
 #include "core/task/clock.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/event/kernel_lock.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 #include "core/task/sys_task.h"
+#include "core/task/signal.h"
+#include "core/event/park.h"
 #include "core/event/waiter.h"
 #include "abi/guest_abi.h"
 #include "abi/x86_64/context.h"
@@ -19,6 +25,8 @@
 #include <linux/futex.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -129,7 +137,7 @@ static void test_execve_during_freeze(void) {
     // execve: the parked thread ends.
     kernel_lock_acquire(self, KSYS_LOCK_ALL);
     int64_t cpu = thread_cpu_ms(), start = now_ms();
-    CHECK_EQ(kernel_exec_end_threads(self), 0);
+    CHECK_EQ(kernel_exec_end_threads(self, &(KernelProgram){0}), 0); // in place: no park window
     int64_t exec_cpu_ms = thread_cpu_ms() - cpu;
     CHECK(process.tasks == self && !self->next_task);
     // Loading the new program, with the locks held, as a worker's execve.
@@ -155,6 +163,83 @@ static void test_execve_during_freeze(void) {
     CHECK(kicked < HOLD_MS / 20);
 }
 
+// A thread the parked execve ends: asleep in a kernel wait, as `other` was.
+static KernelTask late = {.process = &process, .tid = 103};
+static _Atomic int late_asleep, late_ended;
+
+static void *run_late(void *argument) {
+    (void)argument;
+    KernelThreadBlocker asleep;
+    kernel_blocker_init(&asleep);
+    kernel_current = &late;
+    for (;;) {
+        atomic_store(&late_asleep, 1);
+        kernel_blocker_wait_interruptible(&asleep, -1);
+        kernel_lock_acquire(&late, KSYS_LOCK_SIGNAL);
+        int exiting = late.exiting;
+        if (exiting) kernel_task_unlink(&late);
+        kernel_lock_release(&late);
+        if (exiting) break;
+    }
+    kernel_blocker_destroy(&asleep);
+    atomic_store(&late_ended, 1);
+    return NULL;
+}
+
+// A prepared program with something of its own to release (kernel_program_release).
+static KernelProgram prepared_program(void) {
+    KernelProgram program = {0};
+    program.exec.argv = calloc(2, sizeof(char *));
+    program.exec.argv[0] = strdup("new");
+    return program;
+}
+
+static void test_execve_parks(void) {
+    KernelTask *self = kernel_current;
+    kernel_lock_acquire(self, KSYS_LOCK_ALL);
+    kernel_task_link(&late);
+    kernel_lock_release(self);
+    pthread_t late_thread;
+    pthread_create(&late_thread, NULL, run_late, NULL);
+    wait_for(&late_asleep);
+    // A signal the thread can take: a plain wait would end with EINTR, this one does not.
+    LinuxSignalfdSiginfo usr1 = {.ssi_signo = 10};
+    kernel_signal_queue_post(&self->pending, &usr1);
+
+    KernelProgram program = prepared_program();
+    char **argv = program.exec.argv;
+    int was_open = kernel_park_open(self);
+    kernel_lock_acquire(self, KSYS_LOCK_ALL);
+    int64_t result = kernel_exec_end_threads(self, &program);
+    CHECK_EQ(result, KERNEL_PARK);
+    CHECK(!program.exec.argv); // the park's now
+    int rounds = 0;
+    int64_t deadline = now_ms() + PATIENCE_MS;
+    while (result == KERNEL_PARK && now_ms() < deadline) {
+        // The dispatcher: lets go of the locks, waits, takes them again, runs the call again.
+        kernel_lock_release(self);
+        kernel_park_wait(self);
+        kernel_lock_acquire(self, KSYS_LOCK_ALL);
+        kernel_park_settle(self);
+        CHECK_EQ(kernel_exec_prepared(self, &program), 1);
+        CHECK(program.exec.argv == argv);
+        result = kernel_exec_end_threads(self, &program);
+        ++rounds;
+    }
+    CHECK_EQ(result, 0);
+    CHECK(rounds >= 1);
+    CHECK(process.tasks == self && !self->next_task);
+    CHECK(program.exec.argv == argv && !strcmp(program.exec.argv[0], "new"));
+    kernel_park_done(self);
+    kernel_lock_release(self);
+    kernel_park_close(self, was_open);
+    kernel_program_release(&program);
+    pthread_join(late_thread, NULL);
+    CHECK(atomic_load(&late_ended));
+    kernel_signal_queue_clear(&self->pending);
+    kernel_park_release(self);
+}
+
 int main(void) {
     process = (KernelProcess){.pid = 100, .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .host = &host};
     kernel_locks_init(&process.locks, KERNEL_LOCKS_FINE);
@@ -165,5 +250,6 @@ int main(void) {
     kernel_task_link(&other);
     kernel_lock_release(&self);
     test_execve_during_freeze();
+    test_execve_parks();
     return check_result();
 }

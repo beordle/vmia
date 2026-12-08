@@ -67,4 +67,32 @@ void kernel_call_memory_release(KernelTask *task) {
         unlink_block(head);
         free(head);
     }
+    free(task->transfer_buffer);
+    task->transfer_buffer = NULL;
+    task->transfer_capacity = 0;
+    task->transfer_busy = 0;
+}
+
+KernelTransfer kernel_transfer_take(size_t size) {
+    KernelTask *task = kernel_current;
+    if (task && !task->transfer_busy && size <= KERNEL_TRANSFER_KEPT) {
+        if (task->transfer_capacity < size) {
+            // Grown by powers of two from a page: the few sizes a thread uses settle soon.
+            size_t capacity = 4096;
+            while (capacity < size) capacity *= 2;
+            unsigned char *grown = malloc(capacity);
+            if (!grown) return (KernelTransfer){0};
+            free(task->transfer_buffer);
+            task->transfer_buffer = grown;
+            task->transfer_capacity = capacity;
+        }
+        task->transfer_busy = 1;
+        return (KernelTransfer){task->transfer_buffer, task};
+    }
+    return (KernelTransfer){kernel_call_alloc(size ? size : 1), NULL};
+}
+
+void kernel_transfer_give(KernelTransfer transfer) {
+    if (transfer.owner) transfer.owner->transfer_busy = 0;
+    else kernel_call_free(transfer.bytes);
 }

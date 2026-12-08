@@ -3,7 +3,7 @@
 #include "core/task/ptrace.h"
 
 #include "abi/guest_abi.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/instance/process_table.h"
 #include "core/task/remote.h"
 #include "core/task/sys_cred.h"
@@ -48,11 +48,15 @@ KernelPtraceCredentials kernel_ptrace_credentials(const KernelCredentials *cred)
     };
 }
 
-int kernel_ptrace_may_attach(const KernelCredentials *tracer, const KernelPtraceCredentials *target, int dumpable) {
+int kernel_ptrace_may_attach(const KernelCredentials *tracer, const KernelPtraceCredentials *target, int dumpable,
+                             int creds) {
     if (tracer->user_namespace != target->user_namespace) return -LINUX_EPERM;
     if (kernel_cred_effective_cap(tracer, KERNEL_CAP_SYS_PTRACE)) return 0;
-    if (!dumpable || tracer->uid != target->uid || tracer->uid != target->euid || tracer->uid != target->suid ||
-        tracer->gid != target->gid || tracer->gid != target->egid || tracer->gid != target->sgid ||
+    // As __ptrace_may_access: the caller's uid and gid of the mode against all three of the target's.
+    uint32_t uid = creds == KERNEL_PTRACE_FSCREDS ? tracer->fsuid : tracer->uid;
+    uint32_t gid = creds == KERNEL_PTRACE_FSCREDS ? tracer->fsgid : tracer->gid;
+    if (!dumpable || uid != target->uid || uid != target->euid || uid != target->suid ||
+        gid != target->gid || gid != target->egid || gid != target->sgid ||
         (target->permitted & ~tracer->cap_permitted)) return -LINUX_EPERM;
     return 0;
 }
@@ -149,14 +153,28 @@ static int64_t answer(Stop *stop, const KernelRemoteRequest *request, unsigned c
     return -LINUX_EIO;
 }
 
-// Sleeps until the tracer restarts the thread or lets it go (it is no longer stopped), answering
-// the tracer's requests meanwhile; its locks are let go of while it sleeps
-// (KernelProcessTableHost.wait). A SIGKILL ends the process meanwhile (its default action is the
-// host's, at once).
-static void stay_stopped(Stop *stop, KernelProcessTable *table, KernelPtraceRecord *trace, uint32_t seen) {
-    KernelTask *current = kernel_current;
-    kernel_current = stop->task;
-    while (__atomic_load_n(&trace->stopped, __ATOMIC_ACQUIRE)) {
+// The stop's sleep on the tracee's `wake` (KernelParkWordWait): the process table host's, which
+// lets go of the locks kernel_current holds. It has no deadline.
+static int wait_wake(void *context, KernelTask *task, _Atomic uint32_t *word, uint32_t seen, int64_t deadline_ns) {
+    (void)task, (void)deadline_ns;
+    KernelProcessTable *table = context;
+    return table->host->wait(table->context, NULL, word, seen);
+}
+
+// The stop asked once (refactor/35-exec-phases.md, section 4): answers the tracer's requests
+// queued so far; 0 once the tracer has restarted the thread or let it go (it is no longer
+// stopped), else 1 with in *wait what to wait for before it asks again. A change of either is
+// made under the table's lock, then `wake` changes, so the look after `seen` is read sees it.
+// A SIGKILL ends the process meanwhile: where its default action is the host's, at once; where
+// the process ends alone in its host process (refactor/22-single-process.md, section 15), its
+// threads are told to end (KernelTask.exiting) and woken (kernel_ptrace_end), and the thread
+// leaves the stop to end, as Linux's ptrace_stop is left for a fatal signal.
+static int hold_stopped(Stop *stop, KernelProcessTable *table, KernelPtraceRecord *trace, KernelHoldWait *wait) {
+    for (;;) {
+        uint32_t seen = atomic_load_explicit(&trace->wake, memory_order_acquire);
+        if (!__atomic_load_n(&trace->stopped, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&stop->task->exiting, __ATOMIC_ACQUIRE))
+            return 0;
         KernelRemoteRequest request;
         uint32_t slot;
         unsigned char data[REGS_CAPACITY];
@@ -167,22 +185,47 @@ static void stay_stopped(Stop *stop, KernelProcessTable *table, KernelPtraceReco
             kernel_ptable_remote_answer(table, slot, &request, result, data, size);
             continue;
         }
-        if (!table->host || !table->host->wait) break;
-        table->host->wait(table->context, NULL, &trace->wake, seen);
-        seen = atomic_load_explicit(&trace->wake, memory_order_acquire);
+        if (!table->host || !table->host->wait) return 0;
+        *wait = (KernelHoldWait){.wait = wait_wake, .context = table, .word = &trace->wake, .seen = seen,
+                                 .deadline_ns = -1};
+        return 1;
     }
-    kernel_current = current;
 }
 
-int kernel_ptrace_signal(KernelTask *task, struct GuestContext *regs, int64_t syscall, LinuxSignalfdSiginfo *info) {
+void kernel_ptrace_end(KernelTask *task) {
+    KernelProcessTable *table;
+    if (trace_of(task, &table)) kernel_ptable_ptrace_wake(table, task->tid);
+}
+
+int kernel_ptrace_stop_signal(KernelTask *task, int64_t syscall, const LinuxSignalfdSiginfo *info) {
     int signal = (int)info->ssi_signo;
     KernelProcessTable *table;
     KernelPtraceRecord *trace = trace_of(task, &table);
-    if (!trace || signal == LINUX_SIGKILL || !__atomic_load_n(&trace->tracer, __ATOMIC_ACQUIRE)) return signal;
-    uint32_t seen;
-    if (!kernel_ptable_ptrace_stop(table, task->tid, (signal << 8) | 0x7f, info, 0, &seen)) return signal;
-    Stop stop = {.task = task, .regs = regs, .syscall = syscall};
-    stay_stopped(&stop, table, trace, seen);
+    if (!trace || signal == LINUX_SIGKILL || !__atomic_load_n(&trace->tracer, __ATOMIC_ACQUIRE)) return 0;
+    uint32_t seen; // hold_stopped reads `wake` again before each look
+    if (!kernel_ptable_ptrace_stop(table, task->tid, (signal << 8) | 0x7f, info, 0, &seen)) return 0;
+    task->trace_stop.stopped = 1;
+    task->trace_stop.syscall = syscall;
+    return 1;
+}
+
+int kernel_ptrace_hold(KernelTask *task, struct GuestContext *regs, KernelHoldWait *wait) {
+    if (!task->trace_stop.stopped) return 0;
+    KernelProcessTable *table;
+    KernelPtraceRecord *trace = trace_of(task, &table);
+    if (!trace) return 0;
+    Stop stop = {.task = task, .regs = regs, .syscall = task->trace_stop.syscall};
+    int held = hold_stopped(&stop, table, trace, wait);
+    task->trace_stop.syscall = stop.syscall; // as SETREGS left it
+    return held;
+}
+
+int kernel_ptrace_resume(KernelTask *task, LinuxSignalfdSiginfo *info) {
+    if (!task->trace_stop.stopped) return (int)info->ssi_signo;
+    task->trace_stop.stopped = 0;
+    KernelProcessTable *table;
+    KernelPtraceRecord *trace = trace_of(task, &table);
+    if (!trace) return 0;
     // As Linux's ptrace_signal: the signal the restart passes on; another than the one that stopped
     // it comes from the tracer, unless the tracer gave its siginfo (PTRACE_SETSIGINFO).
     int resume = __atomic_load_n(&trace->resume, __ATOMIC_ACQUIRE);
@@ -207,21 +250,21 @@ static int32_t target_of(KernelTask *task, KernelProcessTable *table, int64_t vi
     return target > 0 ? target : -LINUX_ESRCH;
 }
 
-int kernel_ptrace_may_access(KernelTask *task, int32_t target) {
+int kernel_ptrace_may_access(KernelTask *task, int32_t target, int creds) {
     KernelProcessTable *table = kernel_process_table(task->process);
     KernelPidRecord thread, process;
     if (!table) return -LINUX_ESRCH;
     if (kernel_ptable_get(table, target, &thread) || kernel_ptable_get(table, thread.tgid, &process))
         return -LINUX_ESRCH;
     KernelPtraceCredentials cred = kernel_ptrace_credentials(&thread.cred);
-    return kernel_ptrace_may_attach(kernel_task_cred(task), &cred, (int)process.dumpable);
+    return kernel_ptrace_may_attach(kernel_task_cred(task), &cred, (int)process.dumpable, creds);
 }
 
 static int64_t attach(KernelTask *task, KernelProcessTable *table, int64_t pid, int how, uint64_t options) {
     int32_t target = target_of(task, table, pid);
     if (target < 0) return target;
     if (how == KERNEL_PTRACE_SEIZE && (options & ~(uint64_t)SUPPORTED_OPTIONS)) return -LINUX_EINVAL;
-    int error = kernel_ptrace_may_access(task, target);
+    int error = kernel_ptrace_may_access(task, target, KERNEL_PTRACE_REALCREDS);
     if (error) return error;
     return kernel_ptable_ptrace_attach(table, task->tid, target, how, (uint32_t)options, kernel_task_cred(task));
 }
@@ -298,12 +341,12 @@ static int64_t inspect(KernelTask *task, KernelProcessTable *table, int32_t targ
     switch (request_number) {
     case LINUX_PTRACE_PEEKTEXT: case LINUX_PTRACE_PEEKDATA: case LINUX_PTRACE_POKETEXT:
     case LINUX_PTRACE_POKEDATA: {
-        // Its process's memory, which its relay reads and writes (core/task/remote.h); a write as a
-        // debugger's, into its code too (FOLL_FORCE).
+        // Its process's memory, which its relay reads and writes (core/task/remote.h), as a debugger
+        // does (FOLL_FORCE): what the guest may not read or write too.
         KernelPidRecord thread;
         if (kernel_ptable_get(table, target, &thread)) return -LINUX_ESRCH;
         int peek = request_number == LINUX_PTRACE_PEEKTEXT || request_number == LINUX_PTRACE_PEEKDATA;
-        int64_t done = peek ? kernel_remote_read(task, thread.tgid, 0, address, &word, sizeof(word))
+        int64_t done = peek ? kernel_remote_read(task, thread.tgid, 0, address, &word, sizeof(word), 1)
                             : kernel_remote_write(task, thread.tgid, 0, address, &word, sizeof(word), 1);
         if (done != (int64_t)sizeof(word)) return done < 0 && done != -LINUX_EFAULT ? done : -LINUX_EIO;
         // The raw PEEK stores the word at `data` (the C library's wrapper returns it).

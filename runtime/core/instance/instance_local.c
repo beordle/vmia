@@ -4,7 +4,7 @@
 
 #include "core/instance/instance.h"
 #include "core/fs/dcache.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/net/unix_socket.h"
 
 #include <stddef.h>
@@ -35,6 +35,9 @@ static void reap_unix_descriptions(void *context, unsigned retired_rights) {
     if (retired_rights & (1u << KERNEL_UNIX_RIGHT_SOCKET)) {
         if (instance->reap_sockets) instance->reap_sockets(instance);
         kernel_udp_reap(instance);
+        // A TCP socket's endpoint is its description's: a description a dropped message carried
+        // ended without a close.
+        if (instance->unix_sockets) kernel_transport_sweep_owners(instance->unix_sockets);
     }
     if (retired_rights & (1u << KERNEL_UNIX_RIGHT_FIFO)) kernel_shared_fifo_reap(instance);
     if (retired_rights & ((1u << KERNEL_UNIX_RIGHT_SOCKET) | (1u << KERNEL_UNIX_RIGHT_EVENT) |
@@ -88,6 +91,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     *local = (KernelLocalInstance){
         .instance = {.processes = &local->processes, .loopback = local_loopback, .dns_map = &local->dns_map,
                      .channels = &local->channels, .mounts = &shared->mounts, .fuse = &shared->fuse,
+                     .fuse_devices = &local->fuse_devices,
                      .unix_sockets = &local->unix_sockets, .wake = &local->wake,
                      .task_exits = &shared->task_exits, .keepers = &shared->keepers,
                      .leases = &shared->leases, .dcache = &shared->dcache,
@@ -96,7 +100,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .objects = &local->objects, .images = &shared->images, .futexes = &local->futexes,
                      .description_files = &local->description_files,
                      .file_locks = &shared->file_locks, .events = &shared->events, .host_ready = &local->host_ready,
-                     .fifos = &shared->fifos, .fifo_inodes = &kernel_tmpfs_fifo_inodes,
+                     .fifos = &shared->fifos, .ptys = &shared->ptys, .fifo_inodes = &kernel_tmpfs_fifo_inodes,
                      .pipe_payloads = &shared->pipe_payloads, .inet_sockets = &shared->inet_sockets,
                      .camera = &shared->camera, .uevents = &shared->uevents,
                      .netlink = &shared->netlink},
@@ -104,6 +108,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
         .dns_map = {.apply = local_dns_map}};
     kernel_ptable_attach(&local->processes, &shared->processes, host, context);
     kernel_channels_attach(&local->channels, &shared->channels, &shared->payloads, &local->processes);
+    kernel_mutex_init(&local->fuse_devices.lock);
     kernel_wake_init(&local->wake, &shared->wake, &local->processes, wake, context);
     local->processes.ring = ring_host;
     local->processes.ring_context = &local->wake;
@@ -132,6 +137,7 @@ void kernel_local_instance_destroy(KernelLocalInstance *local) {
     kernel_perf_detach(&local->perf);
     kernel_wake_destroy(&local->wake);
     kernel_mutex_destroy(&local->host_ready.lock);
+    kernel_mutex_destroy(&local->fuse_devices.lock);
     guest_description_files_destroy(&local->description_files);
 }
 
@@ -236,11 +242,13 @@ int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int statu
     if (instance->unix_sockets) kernel_unix_process_gone(instance->unix_sockets, pid);
     kernel_futex_shared_process_gone(instance->futexes, pid);
     kernel_objects_process_gone(instance->objects, pid);
+    if (instance->unix_sockets) kernel_transport_sweep_owners(instance->unix_sockets);
     kernel_perf_process_gone(instance->perf, pid);
     kernel_udp_reap(instance);
     if (instance->reap_sockets) instance->reap_sockets(instance);
     kernel_shared_epoll_reap(instance);
     kernel_shared_fifo_reap(instance);
+    kernel_pty_reap(instance); // a master its process held hangs its replica up
     kernel_instance_file_locks_reap(instance, 0); // OFD locks follow their description's last reference
     if (instance->events) kernel_wake_notify(instance->wake, &instance->events->changed, GUEST_EVENT_IN);
     if (instance->task_exits) kernel_wake_notify(instance->wake, instance->task_exits, GUEST_EVENT_IN);

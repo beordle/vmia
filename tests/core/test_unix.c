@@ -3,7 +3,7 @@
 // dead holder, the table's capacity, and two real processes over shared memory.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "net/unix.h"
 

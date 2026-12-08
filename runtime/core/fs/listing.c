@@ -1,7 +1,7 @@
 // A host directory's listing (listing.h).
 
 #include "listing.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 
 #include <stdlib.h>
 #include <string.h>

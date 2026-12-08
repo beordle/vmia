@@ -1,5 +1,5 @@
 #include "core/task/image.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fd/sys_file.h"
 #include "core/host_memory.h"
 #include "core/instance/instance.h"
@@ -303,9 +303,9 @@ static int map_segments(const MmSpace *space, const ElfImage *plan, const MmSour
         uint64_t start = base + (segment.address - low), size = (segment.bytes + mask) & ~mask;
         error = space->host->map(space, start, size, mm_host_access(permissions), MM_REPLACE, source,
                                  at + segment.offset);
-        // The process holds the object once; every region of the image names it.
-        if (!error) error = kernel_object_valid(object) ? mm_record_map_object(memory, start, size, permissions, object, start - base)
-                                                        : mm_record_map(memory, start, size, permissions);
+        // The process holds the object once; every region of the image names it, and the file.
+        if (!error)
+            error = mm_record_map_file(space, start, size, permissions, object, start - base, source, at + segment.offset);
         uint64_t end = segment.address + segment.bytes;
         if (!error && segment.end > end && (end & mask))
             memset(guest_memory_data(memory, base + (end - low)), 0, (size_t)(page - (end & mask)));
@@ -427,8 +427,10 @@ int kernel_image_fill(const MmSpace *space, Instance *instance, const KernelImag
     if (!kernel_image_acquire(memory, instance, file, plan, &handle, &object)) {
         MmSource source = {.host_file = handle, .length = span, .writable = 1};
         int mapped = !space->host->map(space, base, span, mm_host_access(permissions), MM_REPLACE, &source, 0);
+        // The region names the copy's memory object as a file (MmFile) where the host keeps one.
+        if (mapped) error = mm_record_map_file(space, base, span, permissions, object, 0, &source, 0);
         host_memory_close(handle);
-        if (mapped && !(error = mm_record_map_object(memory, base, span, permissions, object, 0))) return 0;
+        if (mapped && !error) return 0;
         kernel_objects_unlisted(memory, object); // a hold no region names goes
         if (mapped) return error;
         // A host that maps no private view of a host handle (or not this one): the copy as before,

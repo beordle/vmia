@@ -8,15 +8,18 @@
 // The file system is an index (core/fs/indexfs.h) whose source is the image: the index asks for a
 // directory's entries once, the first time it is looked into (the records below it, found by
 // binary search), and answers names, stats, link targets and listings from then on. The image
-// gives the bytes of the files the index opens.
+// gives the bytes of the files the index opens, through its source (KernelImageSource): the
+// records and paths are read in memory (KernelImageFs.bytes), what lies after pool_end through
+// the source.
 
 #include "imagefs.h"
 #include "kernfs.h"
 #include "../abi_wire.h"
 #include "core/fs/dcache.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 #include "core/util/sha256.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -214,14 +217,20 @@ static Entry entry_of(uint64_t cookie, uint32_t mode) {
 
 // ---- Open files -------------------------------------------------------------------------------
 
+// `length` bytes of the image's data at `offset` (checked to be in it), through the source.
+static int read_data(const KernelImageFs *fs, uint64_t offset, void *out, size_t length) {
+    if (!length) return 0;
+    return fs->source.read(fs->source.context, offset, out, length);
+}
+
 static int64_t file_pread(void *object, void *buffer, size_t length, int64_t offset) {
     ImageFile *file = object;
     if (offset < 0) return -LINUX_EINVAL;
     Record record = record_at(file->fs, file->entry.index);
     if ((uint64_t)offset >= record.length) return 0;
     if (length > record.length - (uint64_t)offset) length = (size_t)(record.length - (uint64_t)offset);
-    memcpy(buffer, file->fs->bytes + record.offset + (uint64_t)offset, length);
-    return (int64_t)length;
+    int error = read_data(file->fs, record.offset + (uint64_t)offset, buffer, length);
+    return error ? error : (int64_t)length;
 }
 
 static int64_t file_read(void *object, void *buffer, size_t length, unsigned open_flags) {
@@ -327,9 +336,12 @@ static int source_fill(void *instance, const char *path, uint64_t cookie, Kernel
         fill_stat(fs, child.entry, &status);
         const char *target = NULL;
         size_t length = 0;
+        char link_target[KERNEL_PATH_MAX];
         if (is_type(child.entry.mode, MODE_LINK)) {
-            Record link = record_at(fs, child.entry.index);
-            target = (const char *)fs->bytes + link.offset;
+            Record link = record_at(fs, child.entry.index); // shorter than KERNEL_PATH_MAX (valid_record)
+            int error = read_data(fs, link.offset, link_target, (size_t)link.length);
+            if (error) return error;
+            target = link_target;
             length = (size_t)link.length;
         }
         int error = kernel_index_add(fill, name, &status, target, length, cookie_of(child.entry));
@@ -373,7 +385,21 @@ static int source_describe_file(void *instance, const GuestFdResource *resource,
 static int source_snapshot(void *instance, KernelFsSnapshot *out) {
     const KernelImageFs *fs = instance;
     unsigned char digest[SHA256_DIGEST_BYTES];
-    sha256(fs->bytes, fs->size, digest);
+    if (fs->source.bytes) {
+        sha256(fs->source.bytes, fs->size, digest);
+    } else {
+        Sha256 hash;
+        sha256_init(&hash);
+        unsigned char chunk[4096];
+        for (uint64_t at = 0; at < fs->size;) {
+            size_t length = fs->size - at < sizeof(chunk) ? (size_t)(fs->size - at) : sizeof(chunk);
+            int error = read_data(fs, at, chunk, length);
+            if (error) return error;
+            sha256_update(&hash, chunk, length);
+            at += length;
+        }
+        sha256_final(&hash, digest);
+    }
     strcpy(out->kind, "imagefs");
     for (size_t i = 0; i < sizeof(digest); ++i) snprintf(out->identity + 2 * i, 3, "%02x", digest[i]);
     return 0;
@@ -394,14 +420,21 @@ KernelFsNode kernel_imagefs_root(const KernelImageFs *fs) { return kernel_indexf
 int kernel_imagefs_contents(const GuestFdResource *resource, const void **bytes, size_t *size) {
     if (resource->ops != &file_ops) return -LINUX_EINVAL;
     const ImageFile *file = resource->metadata;
-    if (!is_type(file->entry.mode, MODE_REGULAR)) return -LINUX_EINVAL;
+    if (!is_type(file->entry.mode, MODE_REGULAR) || !file->fs->source.bytes) return -LINUX_EINVAL;
     Record record = record_at(file->fs, file->entry.index);
-    *bytes = file->fs->bytes + record.offset;
+    *bytes = file->fs->source.bytes + record.offset;
     *size = (size_t)record.length;
     return 0;
 }
 
 // ---- Checking an image ------------------------------------------------------------------------
+
+// The image is not one: what was read of it goes.
+static int refuse(KernelImageFs *fs, int error) {
+    free(fs->copy);
+    fs->copy = NULL;
+    return error;
+}
 
 // Whether `path` is normalized: "/" and then components separated by single slashes, none of them
 // empty, "." or "..".
@@ -422,36 +455,77 @@ static int valid_record(const KernelImageFs *fs, Record record, uint64_t strings
     uint64_t room = pool_end - record.path;
     if (!memchr(path, 0, room < KERNEL_PATH_MAX ? (size_t)room : KERNEL_PATH_MAX) || !normalized(path)) return 0;
     if (record.offset < pool_end || record.offset > fs->size || record.length > fs->size - record.offset) return 0;
-    const void *data = fs->bytes + record.offset;
+    char target[KERNEL_PATH_MAX];
     switch (record.mode & MODE_TYPE) {
     case MODE_REGULAR: break;
     case MODE_DIRECTORY: if (record.length) return 0; break;
     case MODE_LINK:
-        if (!record.length || record.length >= KERNEL_PATH_MAX || memchr(data, 0, (size_t)record.length)) return 0;
+        if (!record.length || record.length >= KERNEL_PATH_MAX) return 0;
+        if (read_data(fs, record.offset, target, (size_t)record.length) || memchr(target, 0, (size_t)record.length))
+            return 0;
         break;
     default: return 0;
     }
     return !(record.mode & ~(uint32_t)(MODE_TYPE | 07777)) && !record.reserved;
 }
 
-int kernel_imagefs_init(KernelImageFs *fs, const void *bytes, size_t size) {
-    *fs = (KernelImageFs){.bytes = bytes, .size = size, .host_file = -1};
+// The image's first part, its header to pool_end, in memory: the source's own bytes, or a copy read
+// through it. 0, or a negative Linux errno.
+static int read_first_part(KernelImageFs *fs, uint64_t *count, uint64_t *pool_end) {
+    unsigned char header[HEADER_SIZE];
+    size_t size = fs->size;
     if (size < HEADER_SIZE) return -LINUX_ENOEXEC;
-    if (!memcmp(bytes, "ELFROOT1", 8)) fs->record_size = 24;
-    else if (!memcmp(bytes, "ELFROOT2", 8)) fs->record_size = 32;
-    else if (!memcmp(bytes, "ELFROOT3", 8)) fs->record_size = 40;
+    int error = read_data(fs, 0, header, sizeof(header));
+    if (error) return error;
+    if (!memcmp(header, "ELFROOT1", 8)) fs->record_size = 24;
+    else if (!memcmp(header, "ELFROOT2", 8)) fs->record_size = 32;
+    else if (!memcmp(header, "ELFROOT3", 8)) fs->record_size = 40;
     else return -LINUX_ENOEXEC;
-    uint64_t count = le64(fs->bytes + 8), pool_end = le64(fs->bytes + 16);
-    if (count > (size - HEADER_SIZE) / fs->record_size) return -LINUX_EINVAL;
+    *count = le64(header + 8);
+    *pool_end = le64(header + 16);
+    if (*count > (size - HEADER_SIZE) / fs->record_size) return -LINUX_EINVAL;
+    uint64_t strings = HEADER_SIZE + *count * fs->record_size;
+    if (*pool_end < strings || *pool_end > size) return -LINUX_EINVAL;
+    if (fs->source.bytes) {
+        fs->bytes = fs->source.bytes;
+        return 0;
+    }
+    if (*pool_end > SIZE_MAX || !(fs->copy = malloc((size_t)*pool_end ? (size_t)*pool_end : 1))) return -LINUX_ENOMEM;
+    error = read_data(fs, 0, fs->copy, (size_t)*pool_end);
+    fs->bytes = fs->copy;
+    return error;
+}
+
+// A source of bytes in memory (kernel_imagefs_init).
+static int memory_read(void *context, uint64_t offset, void *out, size_t length) {
+    memcpy(out, (const unsigned char *)context + offset, length);
+    return 0;
+}
+
+int kernel_imagefs_init(KernelImageFs *fs, const void *bytes, size_t size) {
+    const KernelImageSource source = {.read = memory_read, .context = (void *)bytes, .bytes = bytes, .size = size};
+    return kernel_imagefs_open(fs, &source);
+}
+
+int kernel_imagefs_open(KernelImageFs *fs, const KernelImageSource *source) {
+    *fs = (KernelImageFs){.source = *source, .host_file = -1};
+    if (source->size > SIZE_MAX) return -LINUX_EINVAL;
+    fs->size = (size_t)source->size;
+    uint64_t count, pool_end;
+    int error = read_first_part(fs, &count, &pool_end);
+    if (error) {
+        free(fs->copy);
+        fs->copy = NULL;
+        return error;
+    }
     uint64_t strings = HEADER_SIZE + count * fs->record_size;
-    if (pool_end < strings || pool_end > size) return -LINUX_EINVAL;
     fs->count = (size_t)count;
     const char *previous = NULL;
     for (size_t index = 0; index < fs->count; ++index) {
         Record record = record_at(fs, index);
-        if (!valid_record(fs, record, strings, pool_end)) return -LINUX_EINVAL;
+        if (!valid_record(fs, record, strings, pool_end)) return refuse(fs, -LINUX_EINVAL);
         const char *path = path_at(fs, index);
-        if (previous && strcmp(previous, path) >= 0) return -LINUX_EINVAL;
+        if (previous && strcmp(previous, path) >= 0) return refuse(fs, -LINUX_EINVAL);
         previous = path;
     }
     // Only a directory has records below it. The search needs every path checked first.
@@ -460,9 +534,14 @@ int kernel_imagefs_init(KernelImageFs *fs, const void *bytes, size_t size) {
         size_t length = strlen(path), below = bound(fs, path, length, 1, 0);
         if (!is_type(record_at(fs, index).mode, MODE_DIRECTORY) && below < fs->count &&
             !compare(path_at(fs, below), path, length, 1))
-            return -LINUX_EINVAL;
+            return refuse(fs, -LINUX_EINVAL);
     }
-    return kernel_indexfs_init(&fs->index, &image_source, fs);
+    error = kernel_indexfs_init(&fs->index, &image_source, fs);
+    return error ? refuse(fs, error) : 0;
 }
 
-void kernel_imagefs_destroy(KernelImageFs *fs) { kernel_indexfs_destroy(&fs->index); }
+void kernel_imagefs_destroy(KernelImageFs *fs) {
+    kernel_indexfs_destroy(&fs->index);
+    free(fs->copy);
+    fs->copy = NULL;
+}

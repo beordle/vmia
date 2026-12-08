@@ -33,6 +33,8 @@ typedef struct {
     int ahead_of_time; // X86TranslateRequest.ahead_of_time
     int window;        // X86TranslateRequest.window
     unsigned window_shift; // X86TranslateRequest.window_shift
+    int position_independent; // X86TranslateRequest.position_independent
+    int32_t window_slot;   // X86TranslateRequest.window_slot (the window's words, shadow_abi.h)
     int frames_on_stack; // X86TranslateRequest.frames_on_stack
     int overflow;
     // 8-byte constants the block reads RIP-relative, placed after its code: where each disp32 is
@@ -55,12 +57,23 @@ typedef struct {
     // Added to each fixup's rsp_adjust (emit_fixup): where the translation of a 32-bit instruction
     // has moved RSP already when it emits a rewritten access.
     int32_t fixup_rsp_bias;
-    // A guest register an enclosing rewrite of the instruction (window.c) has set aside while it
-    // emits one that addresses memory itself (x86_emit_chunked_operand): each fixup emit_fixup
-    // records restores it too, from [RSP + disp] as the instruction's translation started.
-    struct { uint8_t reg; int32_t disp; } held;
+    // Guest registers enclosing rewrites of the instruction (window.c, x86_window_emit_r15) have set
+    // aside while they emit one that addresses memory itself (x86_emit_chunked_operand): each fixup
+    // emit_fixup records restores them too, first, from [RSP + disp] as the instruction's
+    // translation started (X86_RESTORE_STACK) or from a window word (X86_RESTORE_HOLD).
+    struct { uint8_t reg; uint8_t kind; int32_t disp; } held[2];
     int held_count;
 } X86Emit;
+
+// Pushes and pops a register an enclosing rewrite holds (X86Emit.held).
+static inline void emit_hold(X86Emit *e, unsigned reg, X86RestoreKind kind, int32_t disp) {
+    if (e->held_count < 2) {
+        e->held[e->held_count].reg = (uint8_t)reg, e->held[e->held_count].kind = (uint8_t)kind;
+        e->held[e->held_count].disp = disp;
+    }
+    ++e->held_count;
+}
+static inline void emit_unhold(X86Emit *e) { --e->held_count; }
 
 // Records that the host instruction emitted next may fault for the guest instruction being
 // translated, with guest RSP at host RSP + rsp_adjust (X86FaultFixup), and returns the record for
@@ -71,9 +84,10 @@ static inline X86FaultFixup *emit_fixup(X86Emit *e, int32_t rsp_adjust) {
     X86FaultFixup *f = &e->fixups[e->fixup_count++];
     *f = (X86FaultFixup){.guest_offset = e->guest_offset, .shadow_offset = (uint16_t)e->len,
                          .rsp_adjust = rsp_adjust + e->fixup_rsp_bias};
-    if (e->held_count)
-        f->restore[f->restore_count++] = (X86FixupRestore){.reg = e->held.reg, .kind = X86_RESTORE_STACK,
-                                                           .disp = e->held.disp + rsp_adjust};
+    for (int i = 0; i < e->held_count && i < 2; ++i)
+        f->restore[f->restore_count++] =
+            (X86FixupRestore){.reg = e->held[i].reg, .kind = e->held[i].kind,
+                              .disp = e->held[i].disp + (e->held[i].kind == X86_RESTORE_STACK ? rsp_adjust : 0)};
     return f;
 }
 

@@ -1,0 +1,383 @@
+// A guest process's memory on a macOS host (window_memory.h): what core/mm/guest_window.h asks of
+// the host, and the host's side of core/mm/mm.h for one address space, piece by piece as its window
+// lays the guest's memory out on the host (guest_window_each_piece). host/linux/window_memory.c is
+// the same on Linux; the differences are the host's calls: mach_vm_map for a reservation (no access,
+// no memory, VM_INHERIT_COPY as a fork copies the rest), mach_vm_remap with VM_FLAGS_OVERWRITE where
+// Linux's mremap puts a page of the tables in place at once, and no move of a mapping (core's
+// mremap maps, copies and unmaps instead).
+
+#include "window_memory.h"
+#include "host/posix/errno_map.h"
+#include "core/instance/object.h"
+
+#include <errno.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <sched.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+// ---- What core/mm/guest_window.h asks of the host ------------------------------------------------
+
+static uintptr_t host_reserve(uint64_t size, uint64_t alignment) {
+    mach_vm_address_t address = 0;
+    if (mach_vm_map(mach_task_self(), &address, size, alignment - 1, VM_FLAGS_ANYWHERE, MEMORY_OBJECT_NULL, 0, FALSE,
+                    VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_COPY) != KERN_SUCCESS)
+        return 0;
+    return (uintptr_t)address;
+}
+
+// VM_FLAGS_FIXED without VM_FLAGS_OVERWRITE: only where nothing is.
+static int host_reserve_at(uintptr_t at, uint64_t size) {
+    mach_vm_address_t address = at;
+    return mach_vm_map(mach_task_self(), &address, size, 0, VM_FLAGS_FIXED, MEMORY_OBJECT_NULL, 0, FALSE,
+                       VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_COPY) == KERN_SUCCESS ? 0 : -1;
+}
+
+static void *host_zeroed(uint64_t size) {
+    void *memory = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    return memory == MAP_FAILED ? NULL : memory;
+}
+
+// A fresh page, filled, put in place at once: mach_vm_remap with VM_FLAGS_OVERWRITE replaces the page
+// that was there whole, as Linux's mremap does.
+static void host_make_page(uintptr_t at, size_t size, int64_t fill) {
+    int64_t *fresh = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (fresh == MAP_FAILED) _exit(70); // no memory for a page of the window's tables
+    for (size_t i = 0; i < size / 8; ++i) fresh[i] = fill;
+    mach_vm_address_t target = at;
+    vm_prot_t current, maximum;
+    if (mach_vm_remap(mach_task_self(), &target, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
+                      (mach_vm_address_t)(uintptr_t)fresh, FALSE, &current, &maximum, VM_INHERIT_COPY) != KERN_SUCCESS)
+        _exit(70);
+    munmap(fresh, size);
+}
+
+static void host_yield(void) { sched_yield(); }
+
+static void host_release(uintptr_t at, uint64_t size) { mach_vm_deallocate(mach_task_self(), at, size); }
+
+// A Mac has address space to spare, but less than Linux's x86-64 (and an iPhone's is a few GiB):
+// slots go 4 GiB of the guest's at a time. The host process's, for every window it has; its page size
+// is set as the first space is made, before any thread but the worker's first runs.
+static GuestWindowHost window_host = {
+    .reserve = host_reserve, .reserve_at = host_reserve_at, .zeroed = host_zeroed,
+    .make_page = host_make_page, .yield = host_yield, .release = host_release,
+    .group_bytes = UINT64_C(4) << 30,
+};
+
+// ---- The kinds of space ----------------------------------------------------------------------------
+
+// A window's guest addresses start where Linux's mmap_min_addr does.
+//
+// The checkpoint reservation is a window whose view is all zero (guest_window_host gives the guest's
+// own address, guest_window_each_piece one piece), at a fixed address so that a snapshot's addresses
+// are the same on every Mac: 0x8000000000 (512 GiB), above where macOS puts a process's image, its
+// libraries and its malloc zones' first memory, below its nano zone (96 TiB). 8 GiB, which is what it
+// takes from the worker's own address space; a guest that needs more runs in a window. One per host
+// process (`reserved_taken`, under its lock).
+enum { WINDOW_LOW = 0x10000 };
+static const uint64_t reserved_base = UINT64_C(0x8000000000), reserved_size = UINT64_C(8) << 30;
+static int reserved_taken;
+
+static int window_host_init(void) {
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return -LINUX_EINVAL;
+    window_host.page_size = (size_t)page;
+    return 0;
+}
+
+static void set_up(DarwinGuestSpace *space, DarwinSpaceKind kind, uint64_t start, uint64_t end, uint64_t placements) {
+    space->kind = kind;
+    space->low = start;
+    space->high = end;
+    space->top = space->next = placements;
+    if (guest_window_active(&space->window.view)) space->memory.window = &space->window.view;
+}
+
+void darwin_space_init(DarwinGuestSpace *space, size_t page_size) {
+    *space = (DarwinGuestSpace){.memory = {.page_size = page_size}, .kind = DARWIN_SPACE_HOST};
+}
+
+int darwin_space_init_reserved(DarwinGuestSpace *space, size_t page_size) {
+    darwin_space_init(space, page_size);
+    int error = window_host_init();
+    if (error) return error;
+    // Only where the host has nothing.
+    if (reserved_taken || host_reserve_at((uintptr_t)reserved_base, reserved_size)) return -LINUX_ENOMEM;
+    reserved_taken = 1;
+    set_up(space, DARWIN_SPACE_RESERVED, reserved_base, reserved_base + reserved_size, reserved_base + reserved_size);
+    return 0;
+}
+
+int darwin_space_init_linear(DarwinGuestSpace *space, size_t page_size, uint64_t size) {
+    darwin_space_init(space, page_size);
+    if (!size || (size & (GUEST_WINDOW_ALIGN - 1))) return -LINUX_EINVAL;
+    int error = window_host_init();
+    if (!error) error = guest_window_linear(&space->window, &window_host, size);
+    if (error) return error;
+    space->size = size;
+    set_up(space, DARWIN_SPACE_LINEAR, WINDOW_LOW, size, size);
+    return 0;
+}
+
+int darwin_space_init_chunked(DarwinGuestSpace *space, size_t page_size, unsigned shift, uint64_t arena) {
+    darwin_space_init(space, page_size);
+    int error = window_host_init();
+    if (!error) error = guest_window_chunked_init(&space->window, &window_host, shift, arena);
+    if (error) return error;
+    space->shift = shift;
+    space->arena = arena;
+    set_up(space, DARWIN_SPACE_CHUNKED, WINDOW_LOW, (UINT64_C(1) << GUEST_WINDOW_ADDRESS_BITS) - window_host.page_size,
+           space->window.arena_end);
+    return 0;
+}
+
+int darwin_space_init_like(DarwinGuestSpace *space, const DarwinGuestSpace *model) {
+    size_t page = model->memory.page_size;
+    switch (model->kind) {
+    case DARWIN_SPACE_LINEAR: return darwin_space_init_linear(space, page, model->size);
+    case DARWIN_SPACE_CHUNKED: return darwin_space_init_chunked(space, page, model->shift, model->arena);
+    default: darwin_space_init(space, page); return -LINUX_ENOTSUP;
+    }
+}
+
+void darwin_space_destroy(DarwinGuestSpace *space) {
+    if (space->kind != DARWIN_SPACE_LINEAR && space->kind != DARWIN_SPACE_CHUNKED) return;
+    // What the guest mapped goes with the window's reservations: only the objects its regions name
+    // are let go of here.
+    kernel_objects_forget(&space->memory);
+    free(space->memory.regions);
+    space->memory.regions = NULL;
+    space->memory.region_count = 0;
+    space->memory.stack = (GuestRegion){0};
+    space->memory.window = NULL;
+    darwin_advice_release(&space->advice);
+    guest_window_destroy(&space->window);
+    space->kind = DARWIN_SPACE_HOST;
+}
+
+int darwin_space_forked(DarwinGuestSpace *child, const DarwinGuestSpace *parent) {
+    child->next = parent->next;
+    return darwin_advice_forked(&child->advice, &parent->advice);
+}
+
+int darwin_space_managed(const DarwinGuestSpace *space) { return space->kind != DARWIN_SPACE_HOST; }
+
+int darwin_space_identity(const DarwinGuestSpace *space) { return space->kind == DARWIN_SPACE_RESERVED; }
+
+const GuestWindow *darwin_space_window(const DarwinGuestSpace *space) {
+    return guest_window_active(&space->window.view) ? &space->window.view : NULL;
+}
+
+int darwin_space_table_fault(DarwinGuestSpace *space, uintptr_t address) {
+    return guest_window_table_fault(&space->window, address);
+}
+
+// ---- Pieces --------------------------------------------------------------------------------------
+
+static int host_protection(unsigned access) {
+    return (access & (GUEST_READ | GUEST_EXEC) ? PROT_READ : 0) | (access & GUEST_WRITE ? PROT_WRITE : 0);
+}
+
+// Back to the reservation: no access, and no memory once the pages it had go.
+static int reserve(void *address, size_t size) {
+    return mmap(address, size, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED
+               ? -linux_errno_from_posix(errno) : 0;
+}
+
+typedef struct {
+    int protection, flags, fd;
+    off_t offset;
+    uint64_t start;
+} MapPiece;
+
+static int map_piece(void *host, uint64_t guest, uint64_t size, void *context) {
+    const MapPiece *map = context;
+    off_t offset = map->fd >= 0 ? map->offset + (off_t)(guest - map->start) : 0;
+    return mmap(host, (size_t)size, map->protection, map->flags | MAP_FIXED, map->fd, offset) == MAP_FAILED
+               ? -linux_errno_from_posix(errno) : 0;
+}
+
+static int unmap_piece(void *host, uint64_t guest, uint64_t size, void *context) {
+    (void)guest, (void)context;
+    return reserve(host, (size_t)size);
+}
+
+// [start, start + size) reserved again.
+static int unmap_range(DarwinGuestSpace *space, uint64_t start, uint64_t size) {
+    darwin_advice_unmapped(&space->advice, start, size);
+    return guest_window_each_piece(&space->window.view, start, size, unmap_piece, NULL);
+}
+
+// [start, start + size) mapped as mmap(2) maps, piece by piece, its chunks given slots first; a
+// private file mapping's file kept for madvise (guest_advice.h).
+static int map_range(DarwinGuestSpace *space, uint64_t start, uint64_t size, int protection, int flags, int fd,
+                     off_t offset) {
+    int error = guest_window_give_slots(&space->window, start, size);
+    if (error) return error;
+    MapPiece map = {protection, flags, fd, offset, start};
+    error = guest_window_each_piece(&space->window.view, start, size, map_piece, &map);
+    if (!error) error = darwin_advice_mapped(&space->advice, start, size, fd, !(flags & MAP_SHARED), (uint64_t)offset);
+    if (error) unmap_range(space, start, size);
+    return error;
+}
+
+static int protect_piece(void *host, uint64_t guest, uint64_t size, void *context) {
+    (void)guest;
+    return mprotect(host, (size_t)size, *(const int *)context) ? -linux_errno_from_posix(errno) : 0;
+}
+
+// Linux's msync flags (MS_ASYNC 1, MS_INVALIDATE 2, MS_SYNC 4) as the host's.
+static int sync_piece(void *host, uint64_t guest, uint64_t size, void *context) {
+    (void)guest;
+    uint64_t flags = *(const uint64_t *)context;
+    int native = (flags & 1 ? MS_ASYNC : 0) | (flags & 2 ? MS_INVALIDATE : 0) | (flags & 4 ? MS_SYNC : 0);
+    return native && msync(host, (size_t)size, native) ? -linux_errno_from_posix(errno) : 0;
+}
+
+// ---- The loader's mappings -------------------------------------------------------------------------
+
+void *darwin_space_map(DarwinGuestSpace *space, void *hint, size_t size, int protection, int flags, int fd,
+                       off_t offset) {
+    if (!darwin_space_managed(space)) return mmap(hint, size, protection, flags, fd, offset);
+    uint64_t mask = window_host.page_size - 1, start = (uintptr_t)hint;
+    if (!size || size > space->high - space->low) {
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
+    if (!(flags & MAP_FIXED)) {
+        uint64_t aligned = (size + mask) & ~mask;
+        if (aligned > space->next - space->low) {
+            errno = ENOMEM;
+            return MAP_FAILED;
+        }
+        start = space->next - aligned;
+    }
+    if (start < space->low || start > space->high - size || (start & mask)) {
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
+    errno = 0;
+    int error = map_range(space, start, size, protection, flags & ~MAP_FIXED, fd, offset);
+    if (error) {
+        if (!errno) errno = error == -LINUX_ENOMEM ? ENOMEM : EINVAL; // else the host's call's own
+        return MAP_FAILED;
+    }
+    if (!(flags & MAP_FIXED)) space->next = start; // a fixed program's segments lie where they are
+    return (void *)(uintptr_t)start;
+}
+
+int darwin_space_unmap(DarwinGuestSpace *space, void *address, size_t size) {
+    if (!darwin_space_managed(space)) return munmap(address, size);
+    return unmap_range(space, (uintptr_t)address, size) ? -1 : 0; // errno the host's
+}
+
+void *darwin_space_at(const DarwinGuestSpace *space, uint64_t guest) {
+    return (void *)guest_window_host(&space->window.view, guest);
+}
+
+void darwin_space_reset(DarwinGuestSpace *space) {
+    if (darwin_space_managed(space) && !space->memory.region_count && !space->memory.stack.size)
+        space->next = space->top;
+}
+
+// ---- MmHost --------------------------------------------------------------------------------------
+
+static DarwinGuestSpace *owner(const MmSpace *space) { return space->context; }
+
+static int window_map(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
+                      const MmSource *source, uint64_t offset) {
+    int fd = source ? (int)source->host_file : -1;
+    if (source && fd < 0) return -LINUX_ENOTSUP;
+    int native = (flags & MM_SHARED ? MAP_SHARED : MAP_PRIVATE) | (fd < 0 ? MAP_ANON : 0);
+    return map_range(owner(space), start, size, host_protection(access), native, fd, (off_t)offset);
+}
+
+static int window_unmap(const MmSpace *space, uint64_t start, uint64_t size) {
+    return unmap_range(owner(space), start, size);
+}
+
+static int window_protect(const MmSpace *space, uint64_t start, uint64_t size, unsigned access) {
+    int protection = host_protection(access);
+    return guest_window_each_piece(&owner(space)->window.view, start, size, protect_piece, &protection);
+}
+
+static int window_sync(const MmSpace *space, uint64_t start, uint64_t size, uint64_t flags) {
+    return guest_window_each_piece(&owner(space)->window.view, start, size, sync_piece, &flags);
+}
+
+static int window_advise(const MmSpace *space, uint64_t start, uint64_t size, uint64_t advice) {
+    DarwinGuestSpace *self = owner(space);
+    return darwin_advice_advise(&self->advice, &self->window.view, space, start, size, advice);
+}
+
+// MmHost.share: the same pages as `from`'s shared mapping, a second mapping of them. mach_vm_remap
+// without a copy (copy FALSE) maps the VM object of the source's entry again where
+// VM_FLAGS_OVERWRITE puts it, over the window's reservation, as Linux's mremap of an old size of 0
+// does; VM_INHERIT_SHARE as MAP_SHARED's own entries have it. mm_fork_copy hands over one piece that
+// lies in one piece on the host in both windows.
+static int window_share(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, const MmSpace *from,
+                        uint64_t from_start) {
+    DarwinGuestSpace *self = owner(space);
+    int error = guest_window_give_slots(&self->window, start, size);
+    if (error) return error;
+    mach_vm_address_t target = guest_window_host(&self->window.view, start);
+    mach_vm_address_t source = guest_window_host(&owner(from)->window.view, from_start);
+    vm_prot_t current, maximum;
+    if (mach_vm_remap(mach_task_self(), &target, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), source,
+                      FALSE, &current, &maximum, VM_INHERIT_SHARE) != KERN_SUCCESS)
+        return -LINUX_ENOMEM;
+    darwin_advice_unmapped(&self->advice, start, size); // a shared mapping keeps no file
+    return mprotect((void *)(uintptr_t)target, (size_t)size, host_protection(access)) ? -linux_errno_from_posix(errno)
+                                                                                       : 0;
+}
+
+// MmHost.untouched: mincore(2), which XNU answers from the same page query as mach_vm_page_query
+// (vm_map_page_range_info): a page is untouched when it is neither resident (MINCORE_INCORE: in the
+// entry's object or one it shadows) nor paged out (MINCORE_PAGED_OUT, which XNU sets for a page in
+// the compressor as well as one in the swap file). Such a page of private anonymous memory reads as
+// zero. The host's pages may be larger than the guest's (16 KiB and 4 KiB): a guest page is
+// untouched when its host page is.
+static int window_untouched(const MmSpace *space, uint64_t start, uint64_t size, unsigned char *map) {
+    enum { MOST = 1024 };
+    uint64_t page = space->memory->page_size, host_page = window_host.page_size;
+    uintptr_t host = guest_window_host(&owner(space)->window.view, start);
+    uintptr_t first = host & ~(uintptr_t)(host_page - 1);
+    uintptr_t end = (host + (uintptr_t)size + (uintptr_t)host_page - 1) & ~(uintptr_t)(host_page - 1);
+    char vector[MOST];
+    if (!page || (end - first) / host_page > MOST) return -LINUX_EINVAL; // the caller copies every page
+    if (mincore((void *)first, end - first, vector)) return -linux_errno_from_posix(errno);
+    for (uint64_t i = 0; i < size / page; ++i) {
+        char state = vector[(host + i * page - first) / host_page];
+        map[i] = !(state & (MINCORE_INCORE | MINCORE_PAGED_OUT));
+    }
+    return 0;
+}
+
+static const MmHost window_mm_host = {.map = window_map, .unmap = window_unmap, .protect = window_protect,
+                                      .advise = window_advise, .sync = window_sync, .share = window_share,
+                                      .untouched = window_untouched};
+
+MmSpace darwin_space_mm(DarwinGuestSpace *space) {
+    return (MmSpace){.memory = &space->memory, .low = space->low, .high = space->high, .use_window_arena = 1,
+                     .arena_end = space->kind == DARWIN_SPACE_CHUNKED ? space->window.arena_end : 0,
+                     .host = &window_mm_host, .context = space};
+}
+
+int darwin_guest_read_page(void *context, const void *address, void *page, size_t size) {
+    (void)context;
+    mach_vm_size_t copied = 0;
+    kern_return_t result = mach_vm_read_overwrite(mach_task_self(), (uintptr_t)address, size,
+                                                  (uintptr_t)page, &copied);
+    if (result == KERN_SUCCESS && copied == size) return 0;
+    // ELF loaders reserve file spans that can extend beyond the last backed page. The core
+    // keeps their address range and subsequent overlays while omitting pages with no backing.
+    if (result == KERN_INVALID_ADDRESS) {
+        memset(page, 0, size);
+        return 0;
+    }
+    return -LINUX_EIO;
+}

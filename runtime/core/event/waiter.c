@@ -1,5 +1,5 @@
 #include "core/event/waiter.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
 

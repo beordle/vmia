@@ -9,7 +9,8 @@
 #   3. tools/layout_known.txt lists what breaks 1 and 2 today, "FILE TARGET" a line (TARGET is the
 #      included path, or <header>). What it does not list fails, and so does a line that no longer
 #      breaks a rule: the list only shrinks;
-#   4. every *.c, *.S and *.m in the shared runtime is in a section of sources.txt, and every
+#   4. every *.c, *.S and *.m in the shared runtime is in a section of sources.txt (but under a
+#      directory layout_rules.txt calls vendored, whose files a unit of its own includes), and every
 #      path sources.txt lists exists, and so does every section a target names; no script under
 #      runtime/ or tests/ writes a compilation unit's path out by hand;
 #   5. the directories of tracked and addable runtime files are listed in layout_rules.txt ("top"),
@@ -132,6 +133,11 @@ fi
 grep -v '^[[:space:]]*\(#\|\[\|include[[:space:]]\|target[[:space:]]\|$\)' sources.txt | awk '{ print $1 }' |
     LC_ALL=C sort -u >"$tmp/listed"
 grep '\.\(c\|S\|m\)$' "$tmp/sources" >"$tmp/units" || :
+# Upstream's files, kept as they are: what is built of them is a unit beside them that includes them.
+for vendored in $(awk '$1 == "vendored" { for (i = 2; i <= NF; i++) print $i }' tools/layout_rules.txt); do
+    grep -v "^$vendored/" "$tmp/units" >"$tmp/units.kept" || :
+    mv "$tmp/units.kept" "$tmp/units"
+done
 LC_ALL=C comm -23 "$tmp/units" "$tmp/listed" >"$tmp/unlisted"
 while read -r path; do
     printf 'check_layout: %s is in no section of sources.txt\n' "$path" >&2

@@ -1,6 +1,6 @@
 #include "signals.h"
 #include "threads.h"
-#include "../../core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "../../core/host_sync.h"
 #include "core/task/sys_signal.h"
 #include "core/event/waiter.h"
@@ -71,8 +71,9 @@ static void default_action(int signal) {
     TerminateProcess(GetCurrentProcess(), windows_signal_exit_code(signal));
 }
 
-static void job_stopped(int signal) {
+static void job_stopped(KernelProcess *process, int signal) {
     // Guest threads park cooperatively. The host broker stays runnable.
+    (void)process;
     (void)signal;
 }
 
@@ -124,8 +125,13 @@ static const HostThread host_thread = {.wait_signal = wait_signal, .signal_poste
 static HostProc host_proc = {.default_action = default_action, .job_stopped = job_stopped}; // and start_exec
 static const Host host = {.thread = &host_thread, .proc = &host_proc};
 
+void windows_signals_set_end_alone(int (*end_alone)(KernelProcess *process, int signal)) {
+    host_proc.end_alone = end_alone;
+}
+
 int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block,
-                         int64_t (*start_exec)(KernelTask *task, int32_t pid, const struct KernelHandoff *record)) {
+                         int64_t (*start_exec)(KernelTask *task, int32_t pid, const struct KernelHandoff *record,
+                                              struct KernelExecStart *start)) {
     host_proc.start_exec = start_exec;
     signals.block = *block;
     kernel_mutex_init(&signals.lock);
