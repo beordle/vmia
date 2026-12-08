@@ -190,11 +190,14 @@ static void value(Fn *f, IrValue v) { get(f, f->local[v]); }
 
 // ---- Leaving --------------------------------------------------------------------------------------------
 
-// The exit's kind, code, hint and flags, and the instruction (IrExit.insn).
+// The exit's kind, code, hint and flags, the instruction (IrExit.insn), and the fuel left.
 static void exit_record(Fn *f, IrExitKind kind, unsigned code, unsigned hint, unsigned flags, uint32_t insn) {
     get(f, L_CONTEXT);
     i64c(f, (uint64_t)kind | (uint64_t)code << 8 | (uint64_t)hint << 16 | (uint64_t)flags << 24 | (uint64_t)insn << 32);
     mem(f, OP_I64_STORE, (uint32_t)offsetof(IrWasmContext, exit.kind));
+    get(f, L_CONTEXT);
+    get(f, L_FUEL);
+    mem(f, OP_I32_STORE, (uint32_t)offsetof(IrWasmContext, fuel));
 }
 
 // The state's program counter: `pc`, or the i64 local `local` when `pc_local` is set.

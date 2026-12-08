@@ -28,6 +28,7 @@
 
 #include "core/util/sha256.h"
 #include "engine/aot/aot.h"
+#include "engine/aot/ir_wasm.h"
 #include "engine/shadow/aarch64_aot.h"
 #include "engine/shadow/share_aot.h"
 
@@ -48,7 +49,7 @@ void aarch64_shadow_learn_trampoline(void) { abort(); }
 void aarch64_shadow_syscall_trampoline(void) { abort(); }
 void aarch64_shadow_trap_trampoline(void) { abort(); }
 
-static const AotTranslator *const translators[] = {&aarch64_shadow_aot};
+static const AotTranslator *const translators[] = {&aarch64_shadow_aot, &x86_64_wasm_aot};
 
 static const struct {
     const char *name;

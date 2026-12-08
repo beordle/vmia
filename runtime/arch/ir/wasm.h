@@ -22,7 +22,8 @@
 // A block (the contract every IR back end keeps, 39-aot.md section 5):
 //
 //   - Fuel: on entry, a block whose `fuel` is 0 leaves at once (IR_EXIT_JUMP to its own pc, the
-//     state as it was); else it goes on with fuel - 1, which it passes to the block it goes to.
+//     state as it was); else it goes on with fuel - 1, which it passes to the block it goes to. The
+//     fuel left goes into the context as the block leaves (IrWasmContext.fuel).
 //   - State: every GET is a load from the state and every PUT a store, in the IR's order, so that
 //     wherever the block leaves the state is precise (ir.h).
 //   - Memory: an access of n bytes at guest address a is at host address base + a when a + n is at
@@ -58,6 +59,8 @@ typedef struct IrWasmContext {
     uint64_t limit;     // guest addresses below it are in the window
     uint32_t jumps;     // the jump cache's address: jump_mask + 1 IrWasmJump
     uint32_t jump_mask; // a power of two less one
+    int32_t fuel;       // written as a block leaves: the fuel it had left (blocks not run)
+    uint32_t reserved;
     struct {
         uint8_t kind;  // IrExitKind
         uint8_t code;  // IR_EXIT_TRAP: IrTrapKind; IR_EXIT_FAULT: IrFault
@@ -67,7 +70,7 @@ typedef struct IrWasmContext {
         uint64_t info; // IR_EXIT_TRAP: its info; IR_EXIT_FAULT: the address
     } exit;
 } IrWasmContext;
-_Static_assert(sizeof(IrWasmContext) == 40, "the context's layout is the blocks'");
+_Static_assert(sizeof(IrWasmContext) == 48, "the context's layout is the blocks'");
 
 enum { IR_WASM_EXIT_WRITE = 1, IR_WASM_EXIT_STACK = 2 };
 
