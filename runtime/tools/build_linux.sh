@@ -12,13 +12,15 @@
 # refactor/08-periphery.md "启动预算"), and a fork copies fewer dirty pages. glibc's static
 # getaddrinfo (host/posix/fetch.c) reads only files and DNS: no NSS module is loaded.
 #
-# CC='zig cc -target x86_64-linux-musl' builds the same worker static-pie against musl. Measured
-# 2026-12-08 (tests/perf, interleaved, 4-vCPU Xeon 2.1 GHz VM, ratios to glibc's worker): most
-# cases within noise; start 0.86-0.91, mmap-munmap 1.24-1.59 (the time is in the host's mmap and
-# munmap themselves), thread 1.14-1.30, tcp-throughput 1.40-1.62. The last is musl's malloc:
-# with mimalloc linked over it it is 1.00, but mimalloc makes start 1.17-1.19 and posix-spawn
-# 1.44-2.14 slower and does not change mmap or threads. So glibc stays the default. The musl
-# worker passes the Linux guest tests (WORKER_CC=... sh tests/linux/run.sh OUT).
+# CC='zig cc -target x86_64-linux-musl' builds the same worker static-pie against musl, and it
+# passes the Linux guest tests (WORKER_CC=... sh tests/linux/run.sh OUT). Measured 2026-12-08
+# (tests/perf, interleaved, 4-vCPU Xeon 2.1 GHz VM, ratios to glibc's worker), once a task's
+# socket staging was its kept transfer buffer (core/task/call_memory.h) and no longer a block
+# musl's malloc gave back to the host on every receive: most cases within noise, start 0.89,
+# tcp-throughput 1.02 (1.40-1.62 before), mmap-munmap 1.08 (1.24-1.59 before), thread 1.29.
+# mimalloc linked over musl's malloc changed nothing more but made start 1.27 and posix-spawn
+# 1.44-2.14. So glibc stays the default; the thread gap is musl's pthread_create (glibc keeps
+# exited threads' stacks for the next).
 #
 # SANITIZE=leak builds the leak-checking worker instead (tests/leak/run.sh): LeakSanitizer, which
 # needs no shadow memory, linked as an ordinary PIE (a sanitizer's runtime is not linked
