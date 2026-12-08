@@ -196,6 +196,7 @@ typedef struct {
     int is_popup;
     int is_csd;
     int maximized;
+    int fullscreen; // xdg_toplevel.set_fullscreen: configured to the screen's size
     int activated;
     int minimized;
     int minimize_on_map;
@@ -653,16 +654,24 @@ static void send_callback_done(WlClient *c, uint32_t cb_id, uint32_t data) {
     obj_remove(c, cb_id, 1);
 }
 
+static void screen_size(const WaylandCompositor *comp, int32_t *width, int32_t *height) {
+    *width = 1920, *height = 1080;
+    if (comp->hal.get_screen_size) comp->hal.get_screen_size(comp->hal.ctx, width, height);
+}
+
 static uint32_t send_xdg_configure(WlClient *c, WlSurface *s, int32_t width, int32_t height,
                                    int activated, int maximized, int resizing) {
     if (s->xdg_toplevel_id) {
+        // A fullscreen window has the screen, whatever else it is asked to be.
+        if (s->fullscreen) screen_size(c->comp, &width, &height);
         WlMsg m;
         msg_begin(&m, s->xdg_toplevel_id, 0); // xdg_toplevel.configure
         msg_i32(&m, width);
         msg_i32(&m, height);
-        uint32_t states[3];
+        uint32_t states[4];
         size_t sc = 0;
         if (maximized) states[sc++] = 1; // XDG_TOPLEVEL_STATE_MAXIMIZED = 1
+        if (s->fullscreen) states[sc++] = 2; // XDG_TOPLEVEL_STATE_FULLSCREEN = 2
         if (resizing)  states[sc++] = 3; // XDG_TOPLEVEL_STATE_RESIZING = 3
         if (activated) states[sc++] = 4; // XDG_TOPLEVEL_STATE_ACTIVATED = 4
         msg_array(&m, states, sc * sizeof(uint32_t));
@@ -944,6 +953,8 @@ static void surface_commit(WlClient *c, WlSurface *s) {
                                                       region.width, region.height, buf->stride, scale, has_alpha);
                     }
                 }
+                if (mapped && target->fullscreen && c->comp->hal.win_set_fullscreen)
+                    c->comp->hal.win_set_fullscreen(c->comp->hal.ctx, target->win_id, 1);
                 if (mapped && target->maximized && c->comp->hal.win_set_maximized)
                     c->comp->hal.win_set_maximized(c->comp->hal.ctx, target->win_id, 1);
                 if (mapped && target->minimize_on_map && c->comp->hal.win_minimize) {
@@ -1090,9 +1101,8 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             } else if (!strcmp(iface, "wl_output")) {
                 obj_add(c, new_id, OBJ_OUTPUT, ver, NULL);
                 if (c->output_count < 4) c->output_ids[c->output_count++] = new_id;
-                int32_t sw = 1920, sh = 1080;
-                if (c->comp->hal.get_screen_size)
-                    c->comp->hal.get_screen_size(c->comp->hal.ctx, &sw, &sh);
+                int32_t sw, sh;
+                screen_size(c->comp, &sw, &sh);
                 int32_t scale = c->comp->hal.get_scale ? c->comp->hal.get_scale(c->comp->hal.ctx) : 1;
                 WlMsg m;
                 msg_begin(&m, new_id, 0); // geometry
@@ -1404,6 +1414,14 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             } else {
                 s->maximized = maximized;
                 if (s->xdg_configured) configure_toplevel(c, s, 0, 0);
+            }
+        } else if ((opcode == 11 || opcode == 12) && s) { // set_fullscreen(output) / unset_fullscreen
+            int fullscreen = opcode == 11;
+            if (s->fullscreen != fullscreen) {
+                s->fullscreen = fullscreen;
+                if (s->has_window && c->comp->hal.win_set_fullscreen)
+                    c->comp->hal.win_set_fullscreen(c->comp->hal.ctx, s->win_id, fullscreen);
+                if (s->xdg_configured && !s->minimized) configure_toplevel(c, s, 0, 0);
             }
         } else if (opcode == 13 && s && c->comp->hal.win_minimize) {
             if (s->has_window) {
@@ -2354,7 +2372,7 @@ int wayland_compositor_add_client(WaylandCompositor *comp, int64_t conn) {
 
 static int flush_due_frame_callbacks(WaylandCompositor *comp) {
     uint32_t t = now_ms();
-    int min_wait = 50;
+    int min_wait = -1; // no frame callback pending
     for (size_t ci = 0; ci < WL_MAX_CLIENTS; ++ci) {
         WlClient *c = comp->clients[ci];
         if (!c || c->dead) continue;
@@ -2373,7 +2391,7 @@ static int flush_due_frame_callbacks(WaylandCompositor *comp) {
             } else {
                 int rem = (int)(8u - elapsed);
                 if (rem < 1) rem = 1;
-                if (rem < min_wait) min_wait = rem;
+                if (min_wait < 0 || rem < min_wait) min_wait = rem;
             }
         }
         if (sent) client_flush(c);

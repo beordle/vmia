@@ -32,4 +32,26 @@ int kernel_unix_file_adopt(KernelUnix *view, uint32_t ref, unsigned open_flags, 
 // thread of the parent may have held at the fork.
 void kernel_unix_forked(KernelUnix *view);
 
+// A service the instance runs beside its guests, on its sockets (the Wayland compositor of a host
+// whose sockets are the instance's, display/wayland_kernel.c): it holds endpoints as no process
+// does, its descriptors are in `files`, and it calls from the instance's own thread, with no task,
+// and never waits: a call that would returns -EAGAIN. Received files are installed in `files`.
+typedef struct {
+    struct Instance *instance;
+    KernelUnix *view;
+    GuestFdTable *files;
+} KernelUnixService;
+
+// A listening stream socket bound to `path`, a name resolved in `names` as its current task would
+// (the node is made there): its descriptor, or a negative Linux errno.
+int64_t kernel_unix_service_listen(const KernelUnixService *service, KernelFiles *names, const char *path);
+// The descriptor of a connection that is waiting on `listener`, or -EAGAIN.
+int64_t kernel_unix_service_accept(const KernelUnixService *service, int listener);
+// sendmsg with `count` descriptors of `files` as SCM_RIGHTS: the bytes taken, or a negative errno.
+int64_t kernel_unix_service_send(const KernelUnixService *service, int fd, const void *buffer, size_t length,
+                                 const int32_t *fds, unsigned count);
+// recvmsg: the bytes (0 at the end), with at most `capacity` descriptors (*count of them) in `files`.
+int64_t kernel_unix_service_receive(const KernelUnixService *service, int fd, void *buffer, size_t length,
+                                    int32_t *fds, unsigned capacity, unsigned *count);
+
 #endif

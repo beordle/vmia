@@ -30,7 +30,7 @@ target darwin-x86_64-compat: macos-x86_64-compat
 # vmia.wasm (tools/build_wasm.sh): core/ with the WebAssembly host, the IR and its x86-64 front end
 # (refactor/37-ir.md), the worker that runs every guest process in one wasm instance, and the
 # command line an embedder steps (runtime/embed/js/; refactor/34-wasm.md, M2).
-target wasm32-x86_64-worker: core abi host-wasm abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode aot-image aot-x86_64-wasm wasm-x86_64 cli cli-embed
+target wasm32-x86_64-worker: core abi host-wasm abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode aot-image aot-x86_64-wasm wasm-x86_64 cli cli-embed display-kernel display-wasm
 # tests/wasm/ir_diff.sh: the IR's WebAssembly back end against the interpreter, in Node.
 target wasm32-ir-tests: abi ir ir-x86_64 softfloat3 x86_64-decode wasm-test-support
 target linux-host-tests: core abi host-linux host-linux-services abi-x86_64
@@ -712,6 +712,16 @@ worker/win32_aarch64.c
 # The WebAssembly worker (tools/build_wasm.sh): the IR interpreter under the M:1 scheduler.
 [wasm-x86_64]
 worker/wasm_x86_64.c
+
+# The Wayland compositor on the instance's own AF_UNIX sockets (refactor/40-display.md), for a host
+# whose guests' sockets are core's: vmia.wasm.
+[display-kernel]
+display/wayland.c
+display/wayland_kernel.c
+
+# The WebAssembly host's display: windows and pixels to the embedder, input from it.
+[display-wasm]
+display/display_wasm.c
 
 # The x86-64 decoder and instruction sets the lifter uses where no shadow engine is built
 # (arch-x86_64 lists them for it): vmia.wasm and the back end's tests.

@@ -144,7 +144,7 @@ those.
 | `host/<os>/` | everything that depends on a host (`posix`, `linux`, `darwin`, `win32`, `wasm`) | hold Linux semantics |
 | `worker/` | one file per host and guest architecture that assembles a guest process from a `RunSpec` | read the command line or the environment |
 | `cli/` | the `vmia` command: `command.c` parses the arguments into a `RunSpec` (`core/instance/run_spec.h`), the same on every host | know a host |
-| `display/` | the macOS Wayland compositor | be part of a worker |
+| `display/` | the Wayland compositor every host shares (`wayland.c`), its runners on a host's sockets (`wayland_posix.c`) or the instance's (`wayland_kernel.c`), and each host's display (`display_cocoa.m`, `display_wasm.c`); `refactor/40-display.md` | hold Linux semantics: the runner on the instance's sockets uses core's |
 | `embed/js/` | the JavaScript embedder of `vmia.wasm`: `vmia.mjs` for any JavaScript host, `node.mjs` for Node | hold anything but loading the module and wiring its streams |
 | `embed/web/` | the browser page: `page.mjs` (the terminal, on the main thread), `worker.mjs` (vmia in a Web Worker), `serve.mjs` (a development server, Node only) | hold what `vmia.mjs` can do for every JavaScript host |
 | `third_party/` | upstream code vendored unchanged, each with an `UPSTREAM.txt` saying where from and how to update it: zstd's decoder, Mbed TLS, a subset of SoftFloat 3e (`arch/x86_64`'s x87), xterm.js (the page's terminal) | be edited: its own unit beside it includes it |

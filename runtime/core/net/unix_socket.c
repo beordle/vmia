@@ -673,9 +673,8 @@ static int collect_description(const GuestSockets *sockets, const GuestFdResourc
 
 // Instance descriptions travel by ID, UNIX endpoints by reference and host files by broker hold.
 // On failure nothing is left held.
-static int collect_rights(UnixFile *self, const GuestSockets *sockets, const int32_t *fds, unsigned count,
-                          KernelUnixRight *rights, GuestFileDescription **source_files) {
-    Instance *instance = instance_of();
+static int collect_rights(UnixFile *self, const GuestSockets *sockets, Instance *instance, const int32_t *fds,
+                          unsigned count, KernelUnixRight *rights, GuestFileDescription **source_files) {
     int error = 0;
     unsigned index = 0;
     for (; index < count && !error; ++index) {
@@ -737,8 +736,7 @@ static int collect_rights(UnixFile *self, const GuestSockets *sockets, const int
     return error;
 }
 
-static void release_rights(const KernelUnixRight *rights, unsigned count) {
-    Instance *instance = instance_of();
+static void release_rights(Instance *instance, const KernelUnixRight *rights, unsigned count) {
     for (unsigned index = 0; index < count; ++index)
         if (rights[index].kind == KERNEL_UNIX_RIGHT_HANDLE && instance && instance->release_handle)
             instance->release_handle(instance, rights[index].hold);
@@ -838,12 +836,11 @@ static int install_host_file(KernelUnix *view, const GuestSockets *sockets, Inst
 
 // A received file as a descriptor of this process: 0 or the descriptor, or an error with the
 // right let go of.
-static int install_right(UnixFile *self, const GuestSockets *sockets, const KernelUnixRight *right, int peek,
-                         int cloexec) {
+static int install_right(UnixFile *self, const GuestSockets *sockets, Instance *instance,
+                         const KernelUnixRight *right, int peek, int cloexec) {
     KernelUnix *view = self->view;
     if (right->kind == KERNEL_UNIX_RIGHT_ENDPOINT)
         return install(view, sockets->files, right->endpoint, right->open_flags, cloexec);
-    Instance *instance = instance_of();
     if (right->kind != KERNEL_UNIX_RIGHT_HANDLE) {
         unsigned flags = cloexec ? GUEST_FD_CLOEXEC : 0;
         int fd;
@@ -970,12 +967,12 @@ static int64_t send_message(UnixFile *file, const GuestSockets *sockets, const G
     GuestFileDescription *source_files[KERNEL_UNIX_SCM_MAX] = {0};
     // A send that parked sent its rights with its first bytes: they are not taken again.
     if (kernel_park_redo(kernel_current) > 0) right_count = 0;
-    if (right_count && (error = collect_rights(file, sockets, fds, right_count, rights, source_files))) return error;
+    if (right_count && (error = collect_rights(file, sockets, instance_of(), fds, right_count, rights, source_files))) return error;
     Transfer transfer = {.memory = sockets->memory, .vectors = vectors, .count = count, .total = total,
                          .flags = flags, .to = has_name ? &address.name : NULL, .rights = rights,
                          .right_count = right_count, .given = given_set ? &given : NULL};
     int64_t result = send_transfer(file, &transfer, nonblocking(file, flags & LINUX_MSG_DONTWAIT ? KOPEN_NONBLOCK : 0));
-    if (!transfer.rights_handed) release_rights(rights, right_count);
+    if (!transfer.rights_handed) release_rights(instance_of(), rights, right_count);
     for (unsigned index = 0; index < right_count; ++index)
         if (source_files[index]) guest_file_release(source_files[index]);
     return result;
@@ -1034,7 +1031,7 @@ static int64_t write_control(UnixFile *file, const GuestSockets *sockets, uint64
         error = -LINUX_EFAULT;
     for (unsigned index = 0; index < given; ++index) {
         if (error) kernel_unix_right_drop(file->view, &transfer->received[index], peek);
-        int fd = error ? error : install_right(file, sockets, &transfer->received[index], peek, cloexec);
+        int fd = error ? error : install_right(file, sockets, instance_of(), &transfer->received[index], peek, cloexec);
         if (fd < 0) {
             if (!error) error = fd;
             *flags |= LINUX_MSG_CTRUNC;
@@ -1427,4 +1424,109 @@ int64_t kernel_unix_socketpair(const struct GuestSockets *sockets, KernelUnix *v
         return -LINUX_EFAULT;
     }
     return 0;
+}
+
+// ---- A service of the instance --------------------------------------------------------------------
+
+static const GuestSockets *service_sockets(const KernelUnixService *service, GuestSockets *out) {
+    *out = (GuestSockets){.files = service->files};
+    return out;
+}
+
+static UnixFile *service_file(const KernelUnixService *service, int fd, GuestFileDescription **description) {
+    *description = guest_fd_acquire(service->files, fd);
+    if (!*description) return NULL;
+    const GuestFdResource *resource = guest_file_resource(*description);
+    uint32_t ref;
+    unsigned flags;
+    if (kernel_unix_file(resource, &ref, &flags) && ((UnixFile *)resource->metadata)->view == service->view)
+        return resource->metadata;
+    guest_file_release(*description);
+    return NULL;
+}
+
+int64_t kernel_unix_service_listen(const KernelUnixService *service, KernelFiles *names, const char *path) {
+    size_t length = strlen(path);
+    if (!length || length >= KERNEL_UNIX_PATH) return -LINUX_ENAMETOOLONG;
+    GuestSockets sockets = {.files = service->files, .kernel_files = names};
+    Address address = {.name.kind = KERNEL_UNIX_NAME_PATH, .name.length = (uint8_t)(length + 1)};
+    memcpy(address.path, path, length);
+    memcpy(address.name.bytes, path, length + 1);
+    uint32_t ref;
+    int error = kernel_unix_open(service->view, KERNEL_UNIX_STREAM, &ref);
+    if (error) return error;
+    int fd = install(service->view, service->files, ref, KOPEN_NONBLOCK, 1);
+    if (fd < 0) return fd;
+    KernelUnixCredentials credentials;
+    kernel_unix_credentials(&credentials, 0);
+    if (!(error = path_node(&sockets, &address, 1))) {
+        error = kernel_unix_bind(service->view, ref, &address.name);
+        if (!error) error = kernel_unix_listen(service->view, ref, 128, &credentials);
+        if (error) path_unmake(&sockets, &address);
+    }
+    if (error) {
+        guest_fd_close(service->files, fd);
+        return error;
+    }
+    return fd;
+}
+
+int64_t kernel_unix_service_accept(const KernelUnixService *service, int listener) {
+    GuestFileDescription *description;
+    UnixFile *file = service_file(service, listener, &description);
+    if (!file) return -LINUX_ENOTSOCK;
+    uint32_t accepted;
+    int64_t result = kernel_unix_accept(file->view, file->ref, &accepted);
+    if (!result) result = install(file->view, service->files, accepted, KOPEN_NONBLOCK, 1);
+    guest_file_release(description);
+    return result;
+}
+
+int64_t kernel_unix_service_send(const KernelUnixService *service, int fd, const void *buffer, size_t length,
+                                 const int32_t *fds, unsigned count) {
+    if (count > KERNEL_UNIX_SCM_MAX) return -LINUX_EINVAL;
+    GuestFileDescription *description;
+    UnixFile *file = service_file(service, fd, &description);
+    if (!file) return -LINUX_ENOTSOCK;
+    GuestSockets sockets;
+    KernelUnixRight rights[KERNEL_UNIX_SCM_MAX];
+    GuestFileDescription *source_files[KERNEL_UNIX_SCM_MAX] = {0};
+    int64_t result = count ? collect_rights(file, service_sockets(service, &sockets), service->instance, fds, count,
+                                            rights, source_files)
+                           : 0;
+    if (!result) {
+        Transfer transfer = {.buffer = (void *)buffer, .total = length, .flags = LINUX_MSG_DONTWAIT,
+                             .rights = rights, .right_count = count};
+        uint32_t wait;
+        result = try_send(file, &transfer, &wait);
+        if (!transfer.rights_handed) release_rights(service->instance, rights, count);
+        for (unsigned index = 0; index < count; ++index)
+            if (source_files[index]) guest_file_release(source_files[index]);
+    }
+    guest_file_release(description);
+    return result;
+}
+
+int64_t kernel_unix_service_receive(const KernelUnixService *service, int fd, void *buffer, size_t length,
+                                    int32_t *fds, unsigned capacity, unsigned *count) {
+    *count = 0;
+    if (capacity > KERNEL_UNIX_SCM_MAX) capacity = KERNEL_UNIX_SCM_MAX;
+    GuestFileDescription *description;
+    UnixFile *file = service_file(service, fd, &description);
+    if (!file) return -LINUX_ENOTSOCK;
+    KernelUnixRight rights[KERNEL_UNIX_SCM_MAX];
+    Transfer transfer = {.buffer = buffer, .total = length, .receive_target = 1, .flags = LINUX_MSG_DONTWAIT,
+                         .received = rights, .capacity = capacity};
+    uint32_t wait;
+    int64_t result = try_receive(file, &transfer, &wait);
+    if (result >= 0) {
+        GuestSockets sockets;
+        service_sockets(service, &sockets);
+        for (unsigned index = 0; index < transfer.info.right_count; ++index) {
+            int installed = install_right(file, &sockets, service->instance, &rights[index], 0, 1);
+            if (installed >= 0) fds[(*count)++] = installed; // one that cannot be had is lost, as MSG_CTRUNC
+        }
+    }
+    guest_file_release(description);
+    return result;
 }
