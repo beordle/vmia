@@ -4005,12 +4005,38 @@ static int darwin_map_anonymous(KernelTask *task, const GuestHost *host, const D
         request->protection == DARWIN_PROT_DEFAULT &&
         (request->maximum == DARWIN_PROT_DEFAULT || request->maximum == DARWIN_PROT_ALL) &&
         request->inheritance == VM_INHERIT_NONE;
+    const int overwrite = (flags == DARWIN_VM_FLAGS_OVERWRITE ||
+                           flags == (DARWIN_VM_FLAGS_OVERWRITE | DARWIN_VM_FLAGS_PURGABLE)) &&
+        !(request->protection & ~DARWIN_PROT_DEFAULT) &&
+        !(request->maximum & ~DARWIN_PROT_ALL) &&
+        (request->protection & ~request->maximum) == 0 &&
+        (request->inheritance == VM_INHERIT_COPY || request->inheritance == VM_INHERIT_NONE);
     const int guard = (!flags || flags == DARWIN_VM_FLAGS_ANYWHERE) && !request->protection &&
         !request->maximum && request->inheritance == VM_INHERIT_COPY;
-    if (request->mask || request->offset || request->copy || (!guard && !no_inherit_rw))
+    if (request->mask || request->offset || request->copy || (!guard && !no_inherit_rw && !overwrite))
         return DARWIN_KERN_NOT_SUPPORTED;
     if (!request->size || request->size > INT64_MAX - mask) return DARWIN_KERN_INVALID_ARGUMENT;
     const uint64_t size = (request->size + mask) & ~mask;
+    if (overwrite) {
+        if (!request->address || (request->address & mask) ||
+            !guest_user_range((GuestAddress){request->address}, size))
+            return DARWIN_KERN_INVALID_ADDRESS;
+        GuestSyscall map = {.number = 222, .args = {request->address, size, request->protection,
+                                    2 | DARWIN_MAP_FIXED | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
+        int64_t mapped = linux_aarch64_syscall(task, host, &map).value;
+        if (mapped < 0) return DARWIN_KERN_NO_SPACE;
+        unsigned restrictions = (request->maximum & 4u) ? 0 : GUEST_NO_EXEC;
+        if (!request->maximum) restrictions |= GUEST_NO_ACCESS;
+        if (request->inheritance == VM_INHERIT_NONE) {
+            int result = darwin_vm_no_inherit(task, host, (uint64_t)mapped, size, restrictions);
+            if (result) {
+                darwin_mach_unmap(task, host, (uint64_t)mapped, size);
+                return result;
+            }
+        }
+        reply->address = (uint64_t)mapped;
+        return DARWIN_KERN_SUCCESS;
+    }
     if (no_inherit_rw) {
         // Fresh anonymous non-inherited RW mappings use a shareable backing so a named entry
         // can expose the same pages later, with independent receive-side protection.
