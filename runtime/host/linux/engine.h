@@ -159,9 +159,17 @@ typedef struct {
     // The FS and GS bases of `thread`, the calling one, read into `base` or (`set`) set from it
     // (GUEST_THREAD_BASES); the FS base set is its guest_fs afterwards.
     void (*thread_bases)(LinuxGuestThread *thread, int set, uint64_t base[2]);
+    // Optional: an executable private mapping of a file was made (linux_shadow_mapped_file).
+    void (*mapped_file)(LinuxEngineSpace *engine, uint64_t start, uint64_t size, uint64_t offset,
+                        const X86FileIdentity *file);
 } LinuxEngine;
 
 extern const LinuxEngine linux_shadow_engine;
+// The interpreter (host/linux/interp_x86_64.c; --debug interp): guest code runs through the IR's
+// x86-64 front end and interpreter (refactor/37-ir.md), what the WebAssembly worker runs, so that
+// it can be tried and compared here. For x86-64-v2 guests (--cpu x86-64-v2) at their own addresses
+// (no guest window); it neither shares translations nor restores snapshots.
+extern const LinuxEngine linux_interp_engine;
 // The x86-64 shadow engine of `space` may share the translations of [start, start + size), a private
 // executable mapping of `file` from `offset`, with the instance's other processes (engine/shadow/x86_64.h,
 // x86_shadow_mapped_file).
@@ -187,6 +195,7 @@ void linux_shadow_share_reserve(const char *program, const LinuxShadowShare *set
 
 // The Linux engine's debugging switches (core/util/debug_options.h).
 extern const DebugOptionInfo linux_shadow_debug_options[];
+extern const DebugOptionInfo linux_interp_debug_options[];
 // The instance's first process ends: it keeps the instance's shared translations for later
 // instances of its program, when it has more than it took (above). Nothing for a process without the
 // shared banks.
