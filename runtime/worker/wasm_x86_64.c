@@ -49,10 +49,8 @@
 #include "core/event/park.h"
 #include "core/event/wake.h"
 #include "core/fd/sys_file.h"
-#include "core/fs/builtin.h"
 #include "core/fs/imagefs.h"
-#include "core/fs/overlayfs.h"
-#include "core/fs/tmpfs.h"
+#include "core/fs/mount_plan.h"
 #include "core/host.h"
 #include "core/instance/instance.h"
 #include "core/linux_errno.h"
@@ -161,10 +159,8 @@ static struct {
     const RunSpec *spec;
     KernelInstanceShared *shared;
     KernelLocalInstance instance;
-    KernelBuiltinMounts vfs;
+    KernelMountTable mounts; // the guest's mount table, core's (core/fs/mount_plan.h)
     KernelImageFs image;
-    KernelTmpFs upper;
-    KernelOverlayFs root;
     KernelInprocess inprocess;
     KernelSched sched;
     WasmStdio stdio;
@@ -922,7 +918,7 @@ static int install_program(WasmProcess *self, WasmThread *t) {
 
 // What /proc shows of the program the first process runs (another's is the process table's).
 static void show_program(WasmProcess *self) {
-    if (self == worker.first) kernel_program_show(&worker.vfs, &self->program);
+    if (self == worker.first) kernel_program_show(&worker.mounts.vfs, &self->program);
 }
 
 // execve (GUEST_EXECVE: path, argv, envp), in the phases of refactor/35-exec-phases.md: what can
@@ -1229,40 +1225,23 @@ static int fail(const char *message) {
     return INSTANCE_FAILED;
 }
 
-// The root: the image, under a tmpfs that takes what the guest changes; then the kernel's file
-// systems.
+// The root: the image, under a tmpfs that takes what the guest changes; around it, core's
+// (core/fs/mount_plan.h).
 static const char *mount_file_systems(WasmProcess *self) {
     const WasmImage *image = worker.spec->image ? find_image(worker.spec->image) : NULL;
     if (!image) return "no such image: the embedder registers it first (vmia_image)";
     if (kernel_imagefs_init(&worker.image, image->bytes, image->size)) return "the image is not an ELFROOT pack";
     if (kernel_files_init(&self->kernel_files, &self->files, GUEST_X86_64, NULL)) return "no memory for the files";
-    if (kernel_tmpfs_attach(&worker.upper, &worker.instance.instance, "/"))
-        return "no memory for the root's upper layer";
-    KernelFsLayer lower = {kernel_indexfs_ops_of(&worker.image.index), &worker.image.index,
-                           kernel_imagefs_root(&worker.image)};
-    KernelFsLayer upper = {&kernel_tmpfs_ops, &worker.upper, {0, 0}};
-    // The root directory is the upper layer's, as an overlay's is: it takes the image root's owner,
-    // mode and times, which a new tmpfs's (root, 01777, now) are not.
-    KernelStat top;
-    if (lower.ops->stat(lower.fs, lower.root, "", 1, &top) ||
-        upper.ops->chown(upper.fs, upper.root, "", top.uid, top.gid, top.mode & 07777, 1) ||
-        upper.ops->utimens(upper.fs, upper.root, "", (KernelTimespec[2]){top.atime, top.mtime}, 1))
-        return "cannot give the root the image's attributes";
-    if (kernel_overlayfs_init(&worker.root, upper, &lower, 1)) return "no memory for the root";
-    if (!kernel_files_mount(&self->kernel_files, "/", &kernel_overlayfs_ops, &worker.root,
-                            kernel_overlayfs_root(&worker.root), 0))
-        return "cannot mount the root";
-    kernel_builtin_init(&worker.vfs, GUEST_X86_64,
-                        KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_PTS | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_IDENTITY,
-                        &self->space.memory, &self->files, random_bytes, process_id, parent_process_id);
-    worker.vfs.proc.instance = &worker.instance.instance;
-    if (kernel_builtin_join(&worker.vfs, &worker.instance.instance) ||
-        kernel_builtin_mount(&worker.vfs, &self->kernel_files))
-        return "cannot mount the kernel's file systems";
-    for (unsigned index = 0; index < self->kernel_files.fs->mount_count; ++index)
-        if (!strcmp(self->kernel_files.fs->mounts[index].prefix, "/"))
-            self->kernel_files.fs->mounts[index].fallback = &worker.vfs.etc;
-    worker.vfs.proc.cpu_features = worker.cpu_features;
+    const KernelMountPlan plan = {
+        .root = {kernel_indexfs_ops_of(&worker.image.index), &worker.image.index, kernel_imagefs_root(&worker.image)},
+        .upper = KERNEL_MOUNT_UPPER_TMPFS,
+    };
+    const KernelMountProcess process = {GUEST_X86_64, &self->space.memory, &self->files, random_bytes, process_id,
+                                        parent_process_id};
+    const char *failed =
+        kernel_mount_table_build(&worker.mounts, &plan, &self->kernel_files, &process, &worker.instance.instance);
+    if (failed) return failed;
+    worker.mounts.vfs.proc.cpu_features = worker.cpu_features;
     return NULL;
 }
 

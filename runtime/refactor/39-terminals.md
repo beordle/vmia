@@ -62,8 +62,8 @@ master 那边边读边收，写一次返回 200000（`pty.c` 的 `bulk-output`�
 | --- | --- | --- |
 | Linux x86-64 | core（`KERNEL_BUILTIN_PTS`） | `tests/linux/pty.c`、`tty.c`（作业控制、busybox sh 的交互模式）都通过。宿主的终端名（`-t` 时的 stdin、`/dev/pts/N` 中 core 没有的编号）仍经 devfs 的退回到宿主。 |
 | wasm | core | 唯一的终端来源。 |
-| Windows x64 | 还是没有 | 没开 `KERNEL_BUILTIN_PTS`：本机没有 wine，没法跑 S、N、M 验证；打开只是一行（`host/win32/mounts.c`）。 |
-| macOS | 宿主的 | `host/darwin` 有自己的伪终端处理，没改，也没法在这里测。 |
+| Windows x64、ARM64 | core | 挂载表由 core 建（`core/fs/mount_plan.h`），`KERNEL_BUILTIN_PTS` 在每个宿主上都开着。只编译过：本机没有 wine，S、N、M 没跑。 |
+| macOS | core | 同上；core 没有的名字仍退回 `darwin_devices_ops`（根的 `dev/` 和实例的终端）。只编译过。 |
 
 原生 worker 用 core 的伪终端，而不是宿主的，理由是第 1 节的三条：同一份语义，guest 的进程组
 看得见，等待能停下。代价：core 的 `/dev/pts/N` 遮住宿主同编号的 `/dev/pts/N`（`-t` 下 guest 的

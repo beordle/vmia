@@ -770,7 +770,7 @@ Every way the kernel tells the guest about its network answers from that one tab
 - `uname` (node and domain name);
 - `/etc/hosts` (`localhost`, and `elfrun` at `10.0.2.15`), `/etc/hostname` and `/etc/resolv.conf`,
   mounted read-only over the root file system's as a container runtime does
-  (`KERNEL_VFS_MOUNT_IDENTITY`: the Linux and Windows workers; macOS keeps its root's);
+  (`KERNEL_BUILTIN_IDENTITY`, which core's mount table has on every host, `core/fs/mount_plan.h`);
 - the names `core/net/socket.c` reports for sockets.
 
 Socket addresses follow it. A socket bound to `10.0.2.15` is in the instance's loopback network

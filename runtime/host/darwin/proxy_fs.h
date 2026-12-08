@@ -13,6 +13,7 @@
 #include "core/fd/files.h"
 #include "../../core/fs/hostfs.h"
 #include "../../core/fs/indexfs.h"
+#include "../../core/fs/mount_plan.h"
 
 struct Instance;
 
@@ -28,12 +29,12 @@ extern const KernelFsOps proxy_fs_ops;
 // What core/fs/hostfs.h puts over it: the records of its files, which the launcher reads and writes.
 extern const KernelHostfsLower proxy_fs_hostfs;
 
-// Mounts the launcher's mounts that exist into `files`, each at its place, through hostfs, read-only
-// where the launcher says so, through an index of it where the launcher says nothing changes it.
-// Without a channel, mounts an empty root. A FIFO marker opens in `instance` (NULL: none, and the
-// host's own FIFOs stay). Returns 0 or a negative Linux errno.
-int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *files, struct Instance *instance,
-                   const KernelBlockHooks *block);
+// The launcher's mounts that exist, each through hostfs, read-only where the launcher says so,
+// through an index of it where the launcher says nothing changes it, as the root of `plan` and its
+// other directories in `dirs` (core/fs/mount_plan.h). A FIFO marker opens in `instance` (NULL:
+// none, and the host's own FIFOs stay). Returns 0 or a negative Linux errno.
+int proxy_fs_open(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, struct Instance *instance, const KernelBlockHooks *block,
+                  KernelMountPlan *plan, KernelMountPlanDir dirs[ROOTFS_MOUNT_COUNT]);
 
 // What the sandbox leaves to the launcher on an open file `fd` of `fs`: its path inside the guest,
 // a snapshot of a directory's entries (rootfs.h, ROOTFS_LIST), and changing its mode. Each returns
