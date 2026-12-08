@@ -11,7 +11,7 @@
 #include <util.h>
 
 #include "cli.h"
-#include "../display/wayland.h"
+#include "../display/wayland_posix.h"
 
 static volatile sig_atomic_t g_winch = 0;
 
@@ -125,7 +125,7 @@ int run_wait_pty(char *const argv[]) {
 }
 
 void *wayland_thread_fn(void *arg) {
-    wayland_compositor_run((WaylandCompositor *)arg);
+    wayland_socket_run((WaylandSocket *)arg);
     return NULL;
 }
 

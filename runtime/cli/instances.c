@@ -15,7 +15,7 @@
 #include <unistd.h>
 
 #include "cli.h"
-#include "../display/wayland.h"
+#include "../display/wayland_posix.h"
 
 static int pid_alive(pid_t pid) {
     return pid > 0 && (kill(pid, 0) == 0 || errno == EPERM);
@@ -304,7 +304,7 @@ static int user_is_valid(const char *text) {
 
 typedef struct {
     CocoaDisplay *cocoa;
-    WaylandCompositor *wayland;
+    WaylandSocket *wayland;
     pthread_t thread;
 } RunDisplay;
 
@@ -312,17 +312,17 @@ static int start_display(RunDisplay *display, const char *socket_path) {
     CocoaDisplay *cocoa = cocoa_display_create();
     if (!cocoa) return -1;
     HostDisplayHal hal = cocoa_display_hal(cocoa);
-    WaylandCompositor *wayland = wayland_compositor_create(socket_path, &hal);
+    WaylandSocket *wayland = wayland_socket_create(socket_path, &hal);
     if (wayland) {
         HostDisplayCallbacks callbacks;
-        wayland_compositor_callbacks(wayland, &callbacks);
+        wayland_compositor_callbacks(wayland_socket_compositor(wayland), &callbacks);
         cocoa_display_set_callbacks(cocoa, &callbacks);
         if (!pthread_create(&display->thread, NULL, wayland_thread_fn, wayland)) {
             display->cocoa = cocoa;
             display->wayland = wayland;
             return 0;
         }
-        wayland_compositor_destroy(wayland);
+        wayland_socket_destroy(wayland);
     }
     cocoa_display_destroy(cocoa);
     return -1;
@@ -341,9 +341,9 @@ static int run_display(RunDisplay *display, char **args, int use_pty, int scoped
 }
 
 static void stop_display(RunDisplay *display) {
-    wayland_compositor_stop(display->wayland);
+    wayland_socket_stop(display->wayland);
     pthread_join(display->thread, NULL);
-    wayland_compositor_destroy(display->wayland);
+    wayland_socket_destroy(display->wayland);
     cocoa_display_destroy(display->cocoa);
 }
 
