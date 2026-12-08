@@ -33,7 +33,7 @@ enum {
     KERNEL_UNIX_PATH = 108,          // sun_path
     KERNEL_UNIX_SCM_MAX = 253,       // SCM_MAX_FD: files in one message
     KERNEL_UNIX_AREA_MAGIC = 0x58554b45, // "EKUX"
-    KERNEL_UNIX_AREA_VERSION = 7,
+    KERNEL_UNIX_AREA_VERSION = 8,
 };
 
 // Which front end an endpoint is of: AF_UNIX (core/net/unix.c) or the instance's TCP
@@ -183,7 +183,13 @@ typedef struct {
     uint32_t rights;   // AF_UNIX: its first right (index + 1)
     uint32_t right_count;
     uint32_t has_credentials;
-    KernelUnixCredentials credentials;
+    union {
+        KernelUnixCredentials credentials; // AF_UNIX
+        struct {                           // a UDP datagram (core/net/inet_local_udp.c)
+            KernelSocketPeer source;
+            KernelTimespec arrival;
+        } datagram;
+    };
 } KernelTransportMessage;
 
 typedef struct {

@@ -278,7 +278,10 @@ static int close_endpoint(Op *op, Endpoint *self) {
     return (in->flags & KERNEL_INET_ACTIVE_CLOSE) != 0;
 }
 
-void kernel_inet_local_released(Op *op, Endpoint *endpoint) { close_endpoint(op, endpoint); }
+void kernel_inet_local_released(Op *op, Endpoint *endpoint) {
+    // A UDP endpoint's queue goes with it (the transport drops it).
+    if (endpoint->type != KERNEL_UNIX_DGRAM) close_endpoint(op, endpoint);
+}
 
 // ---- Connections --------------------------------------------------------------------------------
 
@@ -751,6 +754,7 @@ int64_t kernel_inet_local_receive(KernelTransport *view, uint32_t ref, const Ker
 
 // tcp_poll.
 uint32_t kernel_inet_local_ready(KernelTransportArea *area, const Endpoint *self) {
+    if (self->type == KERNEL_UNIX_DGRAM) return kernel_inet_udp_ready(self);
     const Inet *in = &self->inet;
     if (self->state == LISTENING) return self->accept_head ? GUEST_EVENT_IN : 0;
     uint32_t mask = 0;
