@@ -185,7 +185,7 @@ int32_t kernel_current_pid(void);
 //   - every thread at once, as a signal's default action ends it (core/task/sys_signal.c), in the host's
 //     signal handler of the dying process, before the host's own default action; the Windows
 //     worker's SIGKILL is such a signal (it arrives through the process's mailbox), and so is a
-//     fatal fault of its engine or an exception nothing handles (worker/win32_x86_64.c);
+//     fatal fault of its engine or an exception nothing handles (host/win32/shadow_x86_64.c);
 //   - the process's keeper, for whatever the process left (SIGKILL on the Linux worker, a crash of
 //     the worker): a host process that shares the worker's address space, so the memory outlives
 //     the worker (host/linux/host_process.h). It walks once the worker is gone (kernel_process_robust_gone),

@@ -96,7 +96,7 @@ static void reset_shadow(int polling) {
 // for writing while a system call changes the address space. A thread inside a system call whose
 // class keeps the address space as it is (KERNEL_HELD_MEMORY) takes nothing: a read lock of `mm`
 // after `files` would be out of order. Whether it holds one does not change between a lock and its
-// unlock. As worker/win32_x86_64.c's.
+// unlock. As host/win32/shadow_x86_64.c's.
 static int holds_memory(void) {
     const KernelTask *task = kernel_current;
     return task && (task->locks_held & KERNEL_HELD_MEMORY);

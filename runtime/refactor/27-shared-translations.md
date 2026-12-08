@@ -140,7 +140,7 @@
 
 ## 11. 第二步的实现（Windows x64）
 
-代码：`worker/win32_x86_64.c`（"Shared banks" 一节：`shared_create`、`shared_join`、`shared_map`）、`engine/shadow/x86_64.c`（`stop_in_shared_locked`、`x86_shadow_mapped_images`、`leaving_with_memory`）、`core/instance/code_share.h`、`host/win32/launcher.c`（把 `ELFRUN_SHADOW_SHARE` 交给 worker）。测试：`runtime/tools/wine_share.sh`。Linux 的行为不变。Windows ARM64 用的是另一个引擎，只要求能编译。
+代码：`host/win32/shadow_x86_64.c`（"Shared banks" 一节：`shared_create`、`shared_join`、`shared_map`）、`engine/shadow/x86_64.c`（`stop_in_shared_locked`、`x86_shadow_mapped_images`、`leaving_with_memory`）、`core/instance/code_share.h`、`host/win32/launcher.c`（把 `ELFRUN_SHADOW_SHARE` 交给 worker）。测试：`runtime/tools/wine_share.sh`。Linux 的行为不变。Windows ARM64 用的是另一个引擎，只要求能编译。
 
 与第 8 节的设计不同、或那里没说到的地方：
 

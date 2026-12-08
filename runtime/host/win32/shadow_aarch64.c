@@ -1,16 +1,16 @@
 // The AArch64 Windows worker (Windows on ARM64): the AArch64 shadow engine (engine/shadow/aarch64.h)
 // on Windows, as the engine of the Windows worker (host/win32/guest.h), which does everything else,
-// as it does for the x86-64 one (worker/win32_x86_64.c).
+// as it does for the x86-64 one (host/win32/shadow_x86_64.c).
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
-#include "../host/win32/guest.h"
-#include "../core/instance/launch.h"
-#include "../host/win32/memory.h"
-#include "../host/win32/window_memory.h"
-#include "../host/win32/win_hal.h"
-#include "../abi/aarch64/context.h"
-#include "../core/errno_map.h"
+#include "guest.h"
+#include "core/instance/launch.h"
+#include "memory.h"
+#include "window_memory.h"
+#include "win_hal.h"
+#include "abi/aarch64/context.h"
+#include "core/errno_map.h"
 #include "core/event/kernel_lock.h"
 #include "core/task/exec_hooks.h"
 #include "core/task/signal.h"
@@ -18,8 +18,8 @@
 #include "core/host_sync.h"
 #include "core/task/clock.h"
 #include "core/util/debug_options.h"
-#include "../arch/aarch64/insn_isa.h"
-#include "../engine/shadow/aarch64.h"
+#include "arch/aarch64/insn_isa.h"
+#include "engine/shadow/aarch64.h"
 
 #include <stddef.h>
 #include <stdint.h>

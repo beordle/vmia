@@ -152,7 +152,7 @@
 
 （本节按现在的代码重写；最初的版本写于两套 aarch64 引擎还各自独立、按 16 KiB 页翻译的时候，那里的数字和"offset_map 没有缩小"的结论都已过时。）
 
-现在 macOS（`host/darwin/fixed_native.c`）和 Windows ARM64（`worker/win32_aarch64.c`）共用一个引擎 `engine/shadow/aarch64.c`，翻译单位是 1 KiB 的区域（`FN_CODE_SHIFT` = 10，256 条 guest 指令；页保护仍按宿主页，macOS 上是 16 KiB）。每个翻译区域（`AArch64ShadowPage`）除代码外有：
+现在 macOS（`host/darwin/fixed_native.c`）和 Windows ARM64（`host/win32/shadow_aarch64.c`）共用一个引擎 `engine/shadow/aarch64.c`，翻译单位是 1 KiB 的区域（`FN_CODE_SHIFT` = 10，256 条 guest 指令；页保护仍按宿主页，macOS 上是 16 KiB）。每个翻译区域（`AArch64ShadowPage`）除代码外有：
 
 - **偏移表**（guest 字 → 翻译里的字偏移，`AArch64OffsetMap`）：三种布局只取一种。紧凑布局 `AArch64CompactOffsets` 每 16 个 guest 字一个 `uint16_t` 基址加每字一个 `uint8_t` 组内增量，共 288 字节，只要每组 16 条指令的翻译不超过 255 个字（几乎总是）；否则整表 `uint16_t`（512 字节），翻译超过 65535 个字时 `uint32_t`（1 KiB）。紧凑表直接嵌在 `AArch64ShadowPage` 开头（`aarch64_page_take_offsets`，见第 7 步），翻译代码里的查找按页地址读它，不再多一次指针加载；另两种布局单独分配，由 bank 头里的查找（`shadow_entry.S` 的 `fn_bank_offset`）读取。`aarch64_shadow_guest_pc` 和 `aarch64_shadow_guest_pc_exact` 对三种布局都按 `aarch64_offset_bytes` 二分。
 - **冷桩表** `stub_pcs`：每个冷桩 8 字节（起始偏移、guest 字），故障和信号时把桩里的宿主 pc 映射回 guest 指令。第 7 步之后调用、返回、间接分支、系统调用和陷入的桩也登记在这里。
@@ -873,7 +873,7 @@ x86 专有的只有块记录、单元格与查找表的格式和发射器。
 
 **bank 记录。** `CodeBank.used` 拆成 `slot`（`ShadowCodeSpaces` 中的下标）与 `filled`（实际填入的字节，`bank_is_sparse` 用它）；分配 / 释放 / 退役对应 `shadow_code_bank_add` / `_remove` / `_retire`。reset 把所有在翻翻译标作过时，fork 子进程调用 `shadow_translations_forked`、`shadow_code_spaces_reset` 并清空本线程的空间。
 
-**宿主接口（`AArch64ShadowHost`）新增**，均为必需：`trylock`、`wait`、`wake`（引擎锁上的条件变量）。macOS `host/darwin/fixed_native.c`：`pthread_mutex_trylock` 与 `pthread_cond_t translated`（fork 子进程重新初始化）；Windows `worker/win32_aarch64.c`：`TryAcquireSRWLockExclusive`、`SleepConditionVariableSRW`、`WakeAllConditionVariable`。两者在线程退出时调用 `aarch64_shadow_thread_exit`。
+**宿主接口（`AArch64ShadowHost`）新增**，均为必需：`trylock`、`wait`、`wake`（引擎锁上的条件变量）。macOS `host/darwin/fixed_native.c`：`pthread_mutex_trylock` 与 `pthread_cond_t translated`（fork 子进程重新初始化）；Windows `host/win32/shadow_aarch64.c`：`TryAcquireSRWLockExclusive`、`SleepConditionVariableSRW`、`WakeAllConditionVariable`。两者在线程退出时调用 `aarch64_shadow_thread_exit`。
 
 ### 测试
 

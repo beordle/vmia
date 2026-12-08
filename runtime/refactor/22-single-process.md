@@ -760,7 +760,7 @@ fork 加 exec 现在比宿主 fork 快；子 shell 还慢约 20%：子进程的�
 - loader 的内存（栈、vDSO，`windows_guest_alloc`）放在窗口的 arena 里，位置由 core 的 `mm_place_in` 按窗口布局算；fork 子进程在父进程的 guest 地址上重新预留并填内容（`windows_reserve_at`、`windows_copy_to_guest`）。execve 在旧映像旁边建新映像时，loader 不复用自己已有的预留（新 vDSO 曾落进旧 vDSO 的预留，跟着旧映像一起被释放）。
 - 测试：`tests/windows/test_window_{linear,chunked}.c` 在 wine 9.0 下通过（arena 内放置、mprotect、打洞、固定地址、共享视图、mremap、arena 外的块、loader 内存，以及 guest 交还的地址空间始终不是空闲的）。
 
-### 16.2 Windows ARM64（`worker/win32_aarch64.c`，只编译链接过）
+### 16.2 Windows ARM64（`host/win32/shadow_aarch64.c`，只编译链接过）
 
 和 macOS AArch64 worker 一样：`AArch64ShadowHost.window` 决定翻译模式，x27 放窗口基址或 delta 表，线程 attach 之后才用 `aarch64_set_guest_sp` 设 SP；向量化异常处理补表页、把写监视的宿主地址换成 guest 地址，翻译代码的其他访问错误用 `aarch64_shadow_defer_fault` 留到安全点（x28 是线程状态），由 `raise_window_fault` 按 guest 地址归类为 `SEGV_MAPERR`/`SEGV_ACCERR`。这台机器上没有 Windows ARM64，check D 只能编译链接。
 
@@ -836,7 +836,7 @@ Linux 内部三种模式之间的矩阵在 `tests/linux/run.sh`（`shadow-snapsh
 
 ### 16.7 Windows x64：一个宿主进程里的多个 guest 进程（`--debug window=linear`）
 
-和 Linux 一样（第 15 节）：窗口模式下 fork 在本宿主进程里建子进程，vfork 子进程的 execve 在本宿主进程里的新 guest 进程中开始；流程是 core 的（`kernel_inprocess_fork`/`_exec`/`_end`），`worker/win32_x86_64.c` 只填 `KernelInprocessOps`。Windows 上这一步的意义比 Linux 大：宿主 fork 是从快照起一个新 worker（`spawn_child`），Windows 上 26–70 ms，wine 下约 100 ms。`--debug window-fork=host` 保留宿主 fork 作对比（fork 子进程从继承来的调试开关读同一个设置）；从快照恢复的进程也用宿主 fork。只有线性窗口（TEB 槽或 reg 变体，第 16.3、16.8 节）；分块窗口在 x64 Windows 上本来就没有。
+和 Linux 一样（第 15 节）：窗口模式下 fork 在本宿主进程里建子进程，vfork 子进程的 execve 在本宿主进程里的新 guest 进程中开始；流程是 core 的（`kernel_inprocess_fork`/`_exec`/`_end`），`host/win32/shadow_x86_64.c` 只填 `KernelInprocessOps`。Windows 上这一步的意义比 Linux 大：宿主 fork 是从快照起一个新 worker（`spawn_child`），Windows 上 26–70 ms，wine 下约 100 ms。`--debug window-fork=host` 保留宿主 fork 作对比（fork 子进程从继承来的调试开关读同一个设置）；从快照恢复的进程也用宿主 fork。只有线性窗口（TEB 槽或 reg 变体，第 16.3、16.8 节）；分块窗口在 x64 Windows 上本来就没有。
 
 改了什么：
 
