@@ -30,12 +30,18 @@
 // earliest deadline and the host resources parked calls wait for (kernel_sched_run, or the host's
 // own loop over kernel_sched_step where it cannot block at all: a browser's event loop).
 //
+// What a 1:1 host gives a thread of the kernel's own is an entry here instead: a process's timers
+// (core/task/timer.c) are a time queue entry, and the instance's relay, which waits for its
+// doorbell (core/event/wake.c), a word watch (KernelSchedWatch). Both run between two slices, as
+// their threads would have run beside the guest's.
+//
 // It runs between two slices, when no thread holds a kernel lock: a slice ends only where a 1:1
 // thread would have let go of them or slept without them. Not thread-safe: one host thread runs a
 // scheduler and the threads it has.
 
 #include "core/event/park.h"
 
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -86,6 +92,17 @@ typedef struct KernelSchedTimer {
     int queued;
 } KernelSchedTimer;
 
+// A word watch: fire(watch) runs between two slices once *word is no longer `seen`, and the watch
+// leaves the scheduler (the callback adds it again to go on watching). What a 1:1 host's thread of
+// the kernel's own would sleep on with KernelWakeHost.wait, or a host's futex.
+typedef struct KernelSchedWatch {
+    _Atomic uint32_t *word;
+    uint32_t seen;
+    void (*fire)(struct KernelSchedWatch *watch);
+    struct KernelSchedWatch *next;
+    int queued;
+} KernelSchedWatch;
+
 typedef enum {
     KERNEL_THREAD_RUNNABLE,
     KERNEL_THREAD_PARKED,
@@ -129,6 +146,7 @@ typedef struct KernelSched {
     KernelSchedThread *runnable, *runnable_tail; // the run queue
     KernelSchedThread *waiting;                  // parked and held
     KernelSchedTimer *timers;                    // the time queue, earliest first
+    KernelSchedWatch *watches;                   // the word watches
     size_t threads;
     KernelSchedNative *natives;
     size_t native_capacity;
@@ -146,7 +164,7 @@ void kernel_sched_destroy(KernelSched *sched);
 // (core/syscall.c).
 void kernel_sched_add(KernelSched *sched, KernelSchedThread *thread, struct KernelTask *task);
 
-// One decision: fires the timers that are due, moves the threads whose wait is over to the run
+// One decision: fires the timers that are due and the watches whose word moved, moves the threads whose wait is over to the run
 // queue, ends a freeze whose threads all stopped, and runs the first runnable thread for a slice.
 // 1: a slice ran. 0: no thread can run; *deadline_ns is when one may next (< 0: only the host can
 // tell), and kernel_sched_natives what the host is to watch till then. -1: no thread is left.
@@ -162,6 +180,11 @@ void kernel_sched_run(KernelSched *sched);
 void kernel_sched_timer_add(KernelSched *sched, KernelSchedTimer *timer, int64_t deadline_ns,
                             void (*fire)(KernelSchedTimer *timer));
 void kernel_sched_timer_cancel(KernelSched *sched, KernelSchedTimer *timer);
+
+// Adds `watch` (or moves it) to fire once *word is no longer `seen`, which may be at once; cancels it.
+void kernel_sched_watch_add(KernelSched *sched, KernelSchedWatch *watch, _Atomic uint32_t *word, uint32_t seen,
+                            void (*fire)(KernelSchedWatch *watch));
+void kernel_sched_watch_cancel(KernelSched *sched, KernelSchedWatch *watch);
 
 // A snapshot's freeze of `process`, whose threads this scheduler runs (refactor/35-exec-phases.md
 // section 5): marks the process freezing and returns. The scheduler then runs only threads that
