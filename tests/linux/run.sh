@@ -1898,7 +1898,7 @@ expect_line shadow-inprocess-window-snapshot stdout done
 expect_line shadow-inprocess-window-snapshot-refused-snapshot stderr \
     'vmia: no snapshot: the instance has another process (pid [0-9]*): a snapshot holds one process, alone'
 # vmia exec (refactor/31-cli.md, section 5.1): one more process in a running instance, as nsenter
-# or `docker exec` brings one into a container: it has no parent there (ppid 0) and a session of
+# brings one into a namespace: it has no parent there (ppid 0) and a session of
 # its own, sees the instance's files, takes -w, -e, --user and, with -i, the caller's input, and
 # its status is the command's. A program that is not there is vmia's failure (125), a process
 # killed inside is 128 + the signal, and an instance that ends first ends the command.

@@ -164,7 +164,7 @@ void append_str(char *dst, size_t cap, const char *s) {
 
 static void usage(void) {
     fprintf(stderr,
-            "vmia: Docker-style CLI for VMIA Linux ELF containers (zero Python, Alpine rootfs + bash)\n\n"
+            "vmia: run Linux ELF programs in VMIA containers (zero Python, Alpine rootfs + bash)\n\n"
             "Usage:\n"
             "  vmia images\n"
             "  vmia run [-it] [--rm] [-d] [--user UID[:GID]] [--allow-setuid] [--gdb PORT] [--gui|--xvfb] [--name NAME] [-v HOST:GUEST[:ro|rw]] [-w DIR] [-e K=V] [--platform linux/arm64|linux/amd64] IMAGE [CMD...]\n"

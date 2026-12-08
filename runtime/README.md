@@ -26,7 +26,7 @@ dist/elfrun run --rootfs "$root" /program.elf arg
 dist/elfrun run --bind-rw "$PWD" /work --rootfs-rw "$root" /bin/busybox ls /work
 ```
 
-The build produces the macOS launcher (`dist/elfrun`, arm64) and next to it the x86-64 worker it runs (`dist/elfrun-worker`), both ad-hoc signed. Every run is an instance of its own over the root directory (`--rootfs`, or `--rootfs-rw` to let the guest change it), with one more host directory at a guest path where `--bind-ro` or `--bind-rw` says. Execution requires Rosetta and uses no VM, Docker, or runtime extraction.
+The build produces the macOS launcher (`dist/elfrun`, arm64) and next to it the x86-64 worker it runs (`dist/elfrun-worker`), both ad-hoc signed. Every run is an instance of its own over the root directory (`--rootfs`, or `--rootfs-rw` to let the guest change it), with one more host directory at a guest path where `--bind-ro` or `--bind-rw` says. Execution requires Rosetta and uses no VM, container runtime, or runtime extraction.
 
 The worker starts static x86-64 ELFs and dynamically linked ELFs with a loader from the Linux rootfs. It mounts Linux `/proc`, `/dev` and `/sys`. A successful single-threaded `execve` replaces the program, updates `/proc/self/exe` and keeps the process ID.
 
@@ -69,10 +69,6 @@ Run `sh tests/elf-runtime/macos_arch_smoke.sh` to test both Linux guest architec
 
 The runtime targets trusted Linux applications on general-purpose hosts. Linux defines the contract seen by the ELF. Share the syscall ABI, guest file descriptor semantics, and loader across platforms. Use native host resources for the implementation. On Linux, matching-architecture applications can use the kernel's ELF loader and syscalls directly, including its vDSO. The implemented compatibility workers are the macOS and Windows ones (`worker/darwin_aarch64.c`, `worker/win32_*.c`).
 
-gVisor provides a map of the Linux interfaces an application can observe. Its Platform handles entry and address spaces, the Sentry owns Linux task and resource state, and the Gofer supplies filesystem access. Its source separates `loader`, `syscalls`, `kernel`, `mm`, `vfs`/`fsimpl`, and `socket`. `directfs` and `hostinet` show how to narrow the emulation when host resources are suitable. [Architecture](https://gvisor.dev/docs/architecture_guide/intro/) · [Sentry source](https://github.com/google/gvisor/tree/5b3efba64e90f2845228f40020347220c527f9e8/pkg/sentry) · [Directfs](https://gvisor.dev/docs/user_guide/filesystem/#directfs) · [Host networking](https://gvisor.dev/docs/architecture_guide/networking/)
-
-WSL 1 is the closer reference for delegation. It hosts unmodified ELFs and translates operations into Windows services wherever their semantics are compatible. Linux-specific operations are implemented by its compatibility layer. Its drivers and pico processes have access to NT kernel internals, including process creation primitives used by `fork`. A normal user-mode worker needs its own execution entry and process lifecycle adapter. [Microsoft's WSL 1 architecture](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/cmdline/wsl-architectural-overview)
-
 | Subsystem | Linux state to keep | Host to use |
 | --- | --- | --- |
 | Execution and memory | ELF and TLS ABI, syscall entry, Linux page protections, fixed mappings, JIT visibility | Host threads and virtual memory. Adapt page granularity and executable mappings in each worker. |
@@ -96,7 +92,7 @@ flowchart LR
     R --> H["Darwin / Win32"]
 ```
 
-Changes to trap entry, context switching and code publication belong in the execution backend. Linux register arguments, structures and return values belong in the ABI adapter. The common resource layer owns guest identity and lifetime. A provider receives a validated request and releases its backing object when its open file description dies. gVisor's `FDTable`, `FileDescription`, and address-family providers are concrete examples of these contracts. [gVisor FD table](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/pkg/sentry/kernel/fd_table.go) · [gVisor file descriptions](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/pkg/sentry/vfs/file_description.go) · [gVisor socket providers](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/pkg/sentry/socket/socket.go)
+Changes to trap entry, context switching and code publication belong in the execution backend. Linux register arguments, structures and return values belong in the ABI adapter. The common resource layer owns guest identity and lifetime. A provider receives a validated request and releases its backing object when its open file description dies.
 
 The FD layer uses one `GuestFileDescription` per open. An FD slot contains a reference to it and its own `FD_CLOEXEC` bit. `dup` shares the description and with it the backing offset and status flags. A blocking operation takes a reference before releasing the worker locks. The FD slot can be reused while that operation still owns the original description. `core/fd/file_io.c` stages buffers for native streams and TCP and validates the guest destination again after the locks are restored. The final reference removes epoll interests before closing the backing resource. [Linux close semantics](https://www.man7.org/linux/man-pages/man2/close.2.html) · [Linux epoll identity](https://www.man7.org/linux/man-pages/man7/epoll.7.html)
 
@@ -104,11 +100,10 @@ The FD layer uses one `GuestFileDescription` per open. An FD slot contains a ref
 
 Every guest runs through the shadow engine: guest code pages are data to the host, and each page is translated into a shadow bank and run from there (`fixed_native.c` with `arch/aarch64/`). The image keeps its guest addresses; a 4 GiB reservation backs low fixed addresses. Guest JIT code is caught by write watches on its pages. Code translated from a shared mapping can change through another mapping of the same object (a JIT that writes through an RW alias and runs the RX alias): while the engine holds such code, writable shared mappings are read-only on the host, and a write to one drops the shared code.
 
-In-place execution has been removed on every host ([refactor/01-engines.md](refactor/01-engines.md)). The former Unicorn backend for fixed-address ELF and its load-time AOT are archived in [archive/exec-legacy](../archive/exec-legacy/README.md).
+In-place execution has been removed on every host ([refactor/01-engines.md](refactor/01-engines.md)). The former Unicorn backend for fixed-address ELF and its load-time AOT have been removed.
 
 ### UDP, DNS and the Claude Code installer on macOS
 The guest reaches the network directly by default, on every host. `--egress` changes that (`vmia run` on Linux and Windows; the macOS workers still read `ELFRUN_EGRESS`): `deny` for no network, `socks5://HOST:PORT` to route external TCP and UDP through SOCKS5, or `http://HOST:PORT` to route TCP through an HTTP proxy's `CONNECT` (UDP then has no route). On macOS, `VMIA_PROXY=socks5h://127.0.0.1:1080` is the desktop app's name for the same setting. Through a proxy, the default DNS rules synthesize fake IP addresses for hostnames and send the names to the proxy. A failed proxy connection returns an error to the guest. Guest loopback and Unix sockets stay local. [Network design](refactor/10-network.md)
-
 
 The network-enabled worker uses Darwin IPv4 and IPv6 UDP sockets. The Linux FD layer preserves the datagram boundary, source address and truncation semantics, and passes socket readiness to the same poll and epoll providers. Guest resolvers read the rootfs's `/etc/resolv.conf`. Use nameservers the host can reach. The live regression copies an explicit resolver configuration into a disposable rootfs.
 
@@ -123,7 +118,7 @@ The installation regression starts with an empty home and reaches the official i
 
 ### macOS runtime instances
 
-An instance supervisor owns one VFS mount table and one Unix pathname socket namespace. Each `run` sends the request and its standard streams over a local control socket restricted to the current host user. The supervisor launches a sandboxed worker and returns its exit status to that client. A fork descendant can keep using the instance after the client receives its exit status. On stop, the supervisor terminates the worker trees, waits for their lifetime channels to close and removes the socket namespace. WSL 1's LX Instance and launcher service provide a model for this ownership. [Microsoft's WSL 1 architecture](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/cmdline/wsl-architectural-overview)
+An instance supervisor owns one VFS mount table and one Unix pathname socket namespace. Each `run` sends the request and its standard streams over a local control socket restricted to the current host user. The supervisor launches a sandboxed worker and returns its exit status to that client. A fork descendant can keep using the instance after the client receives its exit status. On stop, the supervisor terminates the worker trees, waits for their lifetime channels to close and removes the socket namespace.
 
 ```sh
 # Run the supervisor in one terminal with a persistent guest home.
@@ -259,7 +254,7 @@ Use the same signed bundle and VMIA home for both launches. A `.vmiasnap` file c
 
 ### Linux vDSO
 
-The common ELF builder publishes a versioned RX image through `AT_SYSINFO_EHDR` on each launch and `execve`. The ARM64 image exports `__kernel_clock_gettime`, `__kernel_clock_getres`, `__kernel_gettimeofday` and `__kernel_rt_sigreturn` under `LINUX_2.6.39`. The x86-64 image exports the corresponding clock functions and `__vdso_time` under `LINUX_2.6`. The clock exports enter the same Linux clock adapter as the raw syscalls. A fast clock can use a host-specific entry or a read-only calibration page, with the syscall route available for unsupported clocks. gVisor maps such a parameter page and publishes calibrated clock values using a sequence counter. [Linux vDSO ABI](https://www.kernel.org/doc/html/latest/admin-guide/abi-stable.html#vdso) · [Linux ARM64 exports](https://github.com/torvalds/linux/blob/master/arch/arm64/kernel/vdso/vdso.lds.S) · [gVisor parameter page](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/pkg/sentry/kernel/vdso.go)
+The common ELF builder publishes a versioned RX image through `AT_SYSINFO_EHDR` on each launch and `execve`. The ARM64 image exports `__kernel_clock_gettime`, `__kernel_clock_getres`, `__kernel_gettimeofday` and `__kernel_rt_sigreturn` under `LINUX_2.6.39`. The x86-64 image exports the corresponding clock functions and `__vdso_time` under `LINUX_2.6`. The clock exports enter the same Linux clock adapter as the raw syscalls. A fast clock can use a host-specific entry or a read-only calibration page, with the syscall route available for unsupported clocks. [Linux vDSO ABI](https://www.kernel.org/doc/html/latest/admin-guide/abi-stable.html#vdso) · [Linux ARM64 exports](https://github.com/torvalds/linux/blob/master/arch/arm64/kernel/vdso/vdso.lds.S)
 
 ## Linux x86-64 host
 

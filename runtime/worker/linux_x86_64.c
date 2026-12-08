@@ -17,8 +17,8 @@
 // --egress is where the guest's network traffic goes (core/net/egress.h): direct (the
 // default), deny, or through a proxy, socks5://[USER[:PASSWORD]@]HOST:PORT or
 // http://[USER[:PASSWORD]@]HOST:PORT. The guest's loopback is the instance's
-// own (core/net/loopback.h); each -p is a port the host reaches it at, as docker -p
-// takes them: [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]. --dns is what
+// own (core/net/loopback.h); each -p is a port the host reaches it at:
+// [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]. --dns is what
 // becomes of the guest's DNS queries (core/net/dns.h), for example
 // --dns '*.ads.example nxdomain; fake-ip:198.18.0.0/15', or rules:FILE; without it, the egress
 // setting's default (kernel_egress_set_dns: through a proxy, fake-ip; otherwise none), and empty,
@@ -1240,7 +1240,7 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     return kernel_execve(task, kernel_files_of(task), task->process->memory, args, &exec_host, NULL);
 }
 
-// Ports the host may reach the guest's sockets at (-p), as docker -p takes them:
+// Ports the host may reach the guest's sockets at (-p):
 // "[ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]".
 static void publish_ports(const RunStrings *ports) {
     for (size_t i = 0; i < ports->count; ++i) {
@@ -2200,7 +2200,7 @@ int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) 
         fprintf(stderr, "vmia: exec: %s\n", error == -LINUX_E2BIG ? "the arguments and environment are too long" : strerror(-error));
         return INSTANCE_FAILED;
     }
-    // Without -i the process reads nothing: an empty standard input, as `docker exec` gives one.
+    // Without -i the process reads nothing: an empty standard input.
     int input = spec->interactive ? STDIN_FILENO : open("/dev/null", O_RDONLY | O_CLOEXEC);
     if (input < 0) {
         free(request);

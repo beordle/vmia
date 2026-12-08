@@ -398,11 +398,12 @@ cannot assemble $assembly"
 }
 
 # The iOS worker (target ios-aarch64-worker, refactor/06-hosts.md section 6.4), part of G. zig ships
-# no iOS SDK: every file is compiled for aarch64-ios against the Darwin headers zig ships for macOS
-# (which carry the iOS availability of each declaration, so what iOS lacks fails to compile), or
-# against IOS_SDK when it is set, and archived into the static library an app links. zig has no
-# iOS libSystem to link with, so the same files are also linked for aarch64-macos with a caller of
-# every call of worker/ios_aarch64.h: nothing the library calls is missing from the runtime.
+# no iOS SDK: every file is compiled for aarch64-ios 18.0 (refactor/06-hosts.md section 6.4) against
+# the Darwin headers zig ships for macOS (which carry the iOS availability of each declaration, so
+# what iOS 18.0 lacks fails to compile), or against IOS_SDK when it is set, and archived into the
+# static library an app links. zig has no iOS libSystem to link with, so the same files are also
+# linked for aarch64-macos with a caller of every call of worker/ios_aarch64.h: nothing the library
+# calls is missing from the runtime.
 # Arguments: the SDK options check_G uses for macOS.
 check_ios() {
     dir="$out/G/ios"
@@ -413,10 +414,19 @@ check_ios() {
         sdk="-isysroot $IOS_SDK"
     else
         zig_lib=$("$zig" env | sed -n 's/.*lib_dir"\{0,1\} *[=:] *"\([^"]*\)".*/\1/p')
-        sdk="-isystem $zig_lib/libc/include/any-darwin-any -isystem $runtime/tools/macos-sdk-stubs"
+        # zig 0.15 keeps the Darwin headers in any-macos-any; later releases name it any-darwin-any.
+        darwin=
+        for name in any-macos-any any-darwin-any; do
+            if [ -d "$zig_lib/libc/include/$name" ]; then darwin="$zig_lib/libc/include/$name"; break; fi
+        done
+        if [ -z "$darwin" ]; then
+            echo "    no Darwin headers under $zig_lib/libc/include"
+            return 1
+        fi
+        sdk="-isystem $darwin -isystem $runtime/tools/macos-sdk-stubs"
     fi
     # shellcheck disable=SC2086 # word lists; paths contain no spaces
-    if ! objects=$(objects_compile "$dir" "$zig" cc -target aarch64-ios -std=c11 -O2 -Wall -Wextra -Werror \
+    if ! objects=$(objects_compile "$dir" "$zig" cc -target aarch64-ios.18.0 -std=c11 -O2 -Wall -Wextra -Werror \
             -I "$runtime" $sdk $cflags -- $files); then
         # shellcheck disable=SC2086
         objects_failed "$dir" $files | tail -n 30

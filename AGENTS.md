@@ -88,7 +88,7 @@ the sockets of named instances and the translations kept between runs.
 
 `vmia ps` lists the running instances that have a name, and `vmia stop NAME` ends one.
 `vmia exec [-i] [-w DIR] [-e ...] [--user ...] NAME PROGRAM [ARG...]` starts one more process in a
-named instance, as `docker exec` does: it has no parent there and a session of its own, its
+named instance: it has no parent there and a session of its own, its
 environment is built as `vmia run` builds one (not the instance's), stdin is `/dev/null` unless
 `-i`, and its exit status is vmia's. `-t` is not there yet, nor is `exec` on macOS; on Windows
 it has run under wine only (`runtime/refactor/31-cli.md`, section 5.1). On Linux, images (but the

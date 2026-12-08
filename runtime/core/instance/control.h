@@ -123,8 +123,8 @@ int kernel_control_request(const ControlStream *stream, const char *command, con
 // ---- exec -------------------------------------------------------------------------------------
 
 // What `vmia exec` asks for: a process that starts on its own, in a session of its own and with no
-// parent in the instance, as a process that nsenter or `docker exec` brings into a container's
-// namespaces has none there. The client says it all, its environment included: what `-e NAME`
+// parent in the instance, as a process that nsenter brings into another
+// process's namespaces has none there. The client says it all, its environment included: what `-e NAME`
 // passes on is the client's, not the instance's.
 typedef struct {
     const char *const *argv; // the program, a guest path, then its arguments: at least one

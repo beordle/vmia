@@ -63,8 +63,8 @@ typedef enum {
     // name: id. Frees it.
     KERNEL_LOOPBACK_UNBIND,
     // name: protocol, guest.port and host. A guest bind of guest.port on the guest's own address
-    // (eth0's or the wildcard) binds the host socket at `host`, which the host can reach: as
-    // docker -p HOST:GUEST. 0, -EEXIST for a port already published, -ENOSPC.
+    // (eth0's or the wildcard) binds the host socket at `host`, which the host can reach.
+    // 0, -EEXIST for a port already published, -ENOSPC.
     KERNEL_LOOPBACK_PUBLISH,
     // name: id, 0 to start. 0 with *other the next name after it in id order, -ENOENT at the end.
     KERNEL_LOOPBACK_NEXT,
@@ -93,7 +93,7 @@ void kernel_loopback_init(KernelLoopbackTable *table);
 int64_t kernel_loopback_apply(KernelLoopbackTable *table, KernelLoopbackOperation operation, KernelLoopbackName *name,
                               KernelLoopbackName *other);
 
-// A port to publish, as docker -p takes it: "[ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]", the
+// A port to publish, as -p takes it: "[ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]", the
 // address an IPv4 one (default 0.0.0.0). Fills name->protocol, guest.port and host. 0 or -EINVAL.
 int kernel_loopback_parse_publish(const char *text, KernelLoopbackName *name);
 

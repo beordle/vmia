@@ -1381,7 +1381,7 @@ static int64_t shmat(const Space *space, KernelTask *task, const GuestMemory *me
     uint64_t node = segment ? segment->node : 0, size = segment ? segment->ds.shm_segsz : 0;
     unlock(space);
     if (result) return result;
-    // A removed segment's node is still there while an attach maps it (gVisor's
+    // A removed segment's node is still there while an attach maps it (shm_test's
     // AllowsAttachToRemovedSegmentWithRefs); gone between the look and the open, so is the segment.
     GuestFdResource file;
     result = kernel_tmpfs_segment_open(space->instance, mount, node, !(flags & SHM_RDONLY), &file);
