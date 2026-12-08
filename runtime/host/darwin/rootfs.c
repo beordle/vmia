@@ -409,6 +409,15 @@ static int seed_darwin_dslocal(DirFs *lower_dir, int upper) {
     return 0;
 }
 
+static int ensure_upper_dir(int upper, const char *path, mode_t mode) {
+    return mkdirat(upper, path, mode) && errno != EEXIST ? -1 : 0;
+}
+
+static int ensure_upper_marker(int upper, const char *path) {
+    int fd = openat(upper, path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+    return fd < 0 || close(fd) ? -1 : 0;
+}
+
 static int seed_opaque_if_inaccessible(DirFs *lower_dir, int upper, const char *const *parents, size_t nparents,
                                        const char *target) {
     KernelOpened opened;
@@ -420,13 +429,11 @@ static int seed_opaque_if_inaccessible(DirFs *lower_dir, int upper, const char *
     }
     if (err != -LINUX_EACCES && err != -LINUX_EPERM) return 0;
     for (size_t i = 0; i < nparents; ++i)
-        if (mkdirat(upper, parents[i], 0755) && errno != EEXIST) return -1;
-    if (mkdirat(upper, target, 0755) && errno != EEXIST) return -1;
+        if (ensure_upper_dir(upper, parents[i], 0755)) return -1;
+    if (ensure_upper_dir(upper, target, 0755)) return -1;
     char marker_path[ROOTFS_PATH_MAX];
     snprintf(marker_path, sizeof(marker_path), "%s/.wh..wh..opq", target);
-    int fd = openat(upper, marker_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (fd < 0 || close(fd)) return -1;
-    return 0;
+    return ensure_upper_marker(upper, marker_path);
 }
 
 static int prepare_darwin_upper(Rootfs *fs, int upper) {
@@ -434,39 +441,39 @@ static int prepare_darwin_upper(Rootfs *fs, int upper) {
     const char cache[] = "System/Library/dyld";
     const char cryptex[] = "/System/Cryptexes/OS/System/Library/dyld";
     if (rootfs_exists(fs, lower, cache) == ENOENT && !rootfs_exists(fs, lower, cryptex + 1)) {
-        if (mkdirat(upper, "System", 0755) || mkdirat(upper, "System/Library", 0755) ||
-            symlinkat(cryptex, upper, cache)) return -1;
+        if (ensure_upper_dir(upper, "System", 0755) || ensure_upper_dir(upper, "System/Library", 0755) ||
+            (symlinkat(cryptex, upper, cache) && errno != EEXIST)) return -1;
     }
     // tzinit needs an upper directory from which to replace its data-volume links.
     const char *directories[] = {"private", "private/var", "private/var/db", "private/var/db/timezone",
                                  "private/var/folders", "private/var/root", "private/var/root/Library",
                                  "private/var/root/Library/Preferences", "private/var/root/Library/Caches"};
     for (size_t i = 0; i < sizeof(directories) / sizeof(directories[0]); ++i)
-        if (mkdirat(upper, directories[i], 0755)) return -1;
+        if (ensure_upper_dir(upper, directories[i], 0755)) return -1;
     // Apple userspace recreates the instance's temporary and cache directories here.
-    int marker = openat(upper, "private/var/folders/.wh..wh..opq", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (marker < 0 || close(marker)) return -1;
+    if (ensure_upper_marker(upper, "private/var/folders/.wh..wh..opq")) return -1;
     // On an unprivileged host rootfs, /private/var/root is mode 0750 root:wheel.
     // Provide an opaque upper directory so root daemons (runningboardd, cfprefsd, loginwindow) can access HOME.
-    int root_marker = openat(upper, "private/var/root/.wh..wh..opq", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (root_marker < 0 || close(root_marker)) return -1;
+    if (ensure_upper_marker(upper, "private/var/root/.wh..wh..opq")) return -1;
     // On an unprivileged host rootfs, /private/var/db/auth.db* is mode 0600 root:wheel.
-    // Whiteout so guest authd can create and manage its own authorization database in the overlay.
-    const char *authdb_wh[] = {"private/var/db/.wh.auth.db", "private/var/db/.wh.auth.db-shm",
-                               "private/var/db/.wh.auth.db-wal"};
-    for (size_t i = 0; i < sizeof(authdb_wh) / sizeof(authdb_wh[0]); ++i) {
-        int wh = openat(upper, authdb_wh[i], O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-        if (wh < 0 || close(wh)) return -1;
+    // Whiteout only if guest authd has not already created its own auth.db in a persistent upper.
+    if (faccessat(upper, "private/var/db/auth.db", F_OK, 0) != 0) {
+        const char *authdb_wh[] = {"private/var/db/.wh.auth.db", "private/var/db/.wh.auth.db-shm",
+                                   "private/var/db/.wh.auth.db-wal"};
+        for (size_t i = 0; i < sizeof(authdb_wh) / sizeof(authdb_wh[0]); ++i)
+            if (ensure_upper_marker(upper, authdb_wh[i])) return -1;
     }
     // On an unprivileged host rootfs, /private/var/db/dslocal/nodes/Default is mode 0600 root:wheel.
     // Provide an opaque upper directory with standard system accounts so opendirectoryd can serve queries.
     DirFs *lower_dir = &fs->mounts[ROOT_MOUNT].dir;
-    KernelOpened dslocal;
-    int dslocal_err = dir_fs_ops.open(lower_dir, dir_fs_root(lower_dir),
-                                      "private/var/db/dslocal/nodes/Default", KOPEN_DIRECTORY | KOPEN_NOFOLLOW, 0,
-                                      NULL, &dslocal);
-    if (!dslocal_err) guest_resource_close(dslocal.resource);
-    else if (dslocal_err == -LINUX_EACCES && seed_darwin_dslocal(lower_dir, upper)) return -1;
+    if (faccessat(upper, "private/var/db/dslocal/nodes/Default/.wh..wh..opq", F_OK, 0) != 0) {
+        KernelOpened dslocal;
+        int dslocal_err = dir_fs_ops.open(lower_dir, dir_fs_root(lower_dir),
+                                          "private/var/db/dslocal/nodes/Default", KOPEN_DIRECTORY | KOPEN_NOFOLLOW, 0,
+                                          NULL, &dslocal);
+        if (!dslocal_err) guest_resource_close(dslocal.resource);
+        else if (dslocal_err == -LINUX_EACCES && seed_darwin_dslocal(lower_dir, upper)) return -1;
+    }
     // Isolate host-restricted system daemon state directories into opaque upper directories
     // so guest tccd and securityagent can manage their own databases cleanly.
     const char *tcc_parents[] = {"Library", "Library/Application Support"};
@@ -477,30 +484,27 @@ static int prepare_darwin_upper(Rootfs *fs, int upper) {
         return -1;
     // Isolate /private/var/db/mds/system so guest securityd creates its own clean MDS lock/db
     // instead of colliding with live host .fl* lockfiles on the lower layer.
-    if ((mkdirat(upper, "private/var/db/mds", 0755) && errno != EEXIST) ||
-        (mkdirat(upper, "private/var/db/mds/system", 0755) && errno != EEXIST))
+    if (ensure_upper_dir(upper, "private/var/db/mds", 0755) ||
+        ensure_upper_dir(upper, "private/var/db/mds/system", 0755) ||
+        ensure_upper_marker(upper, "private/var/db/mds/system/.wh..wh..opq"))
         return -1;
-    int mds_opq = openat(upper, "private/var/db/mds/system/.wh..wh..opq", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (mds_opq < 0 || close(mds_opq)) return -1;
     // Isolate /private/var/protected/{trustd,sfanalytics} so guest trustd (uid 282) creates its own
     // SQLite caches instead of blocking on host live trustd's WAL locks or SIP-protected private/.
-    if ((mkdirat(upper, "private/var/protected", 0755) && errno != EEXIST) ||
-        (mkdirat(upper, "private/var/protected/trustd", 0777) && errno != EEXIST) ||
-        (mkdirat(upper, "private/var/protected/trustd/private", 0777) && errno != EEXIST) ||
-        (mkdirat(upper, "private/var/protected/trustd/SupplementalsAssets", 0777) && errno != EEXIST) ||
-        (mkdirat(upper, "private/var/protected/sfanalytics", 0777) && errno != EEXIST))
+    if (ensure_upper_dir(upper, "private/var/protected", 0755) ||
+        ensure_upper_dir(upper, "private/var/protected/trustd", 0777) ||
+        ensure_upper_dir(upper, "private/var/protected/trustd/private", 0777) ||
+        ensure_upper_dir(upper, "private/var/protected/trustd/SupplementalsAssets", 0777) ||
+        ensure_upper_dir(upper, "private/var/protected/sfanalytics", 0777) ||
+        ensure_upper_marker(upper, "private/var/protected/trustd/.wh..wh..opq") ||
+        ensure_upper_marker(upper, "private/var/protected/sfanalytics/.wh..wh..opq"))
         return -1;
-    int trustd_opq = openat(upper, "private/var/protected/trustd/.wh..wh..opq", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (trustd_opq < 0 || close(trustd_opq)) return -1;
-    int sfa_opq = openat(upper, "private/var/protected/sfanalytics/.wh..wh..opq", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (sfa_opq < 0 || close(sfa_opq)) return -1;
     return 0;
 }
 
 int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_directory) {
     int boot_darwin = config->boot_darwin;
     const char *writable_root = getenv("ELFRUN_WRITABLE_ROOT"), *root_cache = getenv("ELFRUN_ROOT_CACHE");
-    const char *upper = boot_darwin ? NULL : getenv("ELFRUN_ROOT_UPPER");
+    const char *upper = getenv("ELFRUN_ROOT_UPPER");
     int writable = !boot_darwin && (!upper || !*upper) &&
                    (config->writable_root || (writable_root && !strcmp(writable_root, "1")));
     *fs = (Rootfs){.mounts = {
@@ -539,7 +543,7 @@ int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_dire
             return -1;
         }
         scratch_directory = guest_tmp;
-        if (boot_darwin) {
+        if (boot_darwin && (!upper || !*upper)) {
             snprintf(guest_upper, sizeof(guest_upper), "%s/upper", fs->scratch);
             if (mkdir(guest_upper, 0755)) goto failed;
             sources[ROOT_UPPER_MOUNT] = guest_upper;
@@ -558,7 +562,7 @@ int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_dire
         fs->mounts[mount].present = 1;
     }
     if (boot_darwin) {
-        int fd = open(guest_upper, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        int fd = open(sources[ROOT_UPPER_MOUNT], O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (fd < 0) goto failed;
         int error = prepare_darwin_upper(fs, fd) ? errno : 0;
         close(fd);
