@@ -28,7 +28,8 @@ target darwin-x86_64-compat: macos-x86_64-compat
 # vmia.wasm (tools/build_wasm.sh): core/ with the WebAssembly host, the IR and its x86-64 front end
 # (refactor/37-ir.md), the worker that runs every guest process in one wasm instance, and the
 # command line an embedder steps (runtime/embed/js/; refactor/34-wasm.md, M2).
-target wasm32-x86_64-worker: core abi host-wasm abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode aot-image aot-x86_64-wasm wasm-x86_64 cli cli-embed display-kernel display-wasm gpu-wasm virglrenderer virglrenderer-wasi
+target wasm32-x86_64-worker: core abi host-nommu host-wasm abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode aot-image aot-x86_64-wasm wasm-x86_64 cli cli-embed display-kernel display-wasm gpu-wasm virglrenderer virglrenderer-wasi
+target esp32-x86_64-worker: core abi host-nommu host-esp32 abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode esp32-x86_64
 # tests/wasm/ir_diff.sh: the IR's WebAssembly back end against the interpreter, in Node.
 target wasm32-ir-tests: abi ir ir-x86_64 softfloat3 x86_64-decode wasm-test-support
 target linux-host-tests: core abi host-linux host-linux-services abi-x86_64
@@ -256,17 +257,32 @@ host/linux/unnamed.c
 host/posix/ipc.c
 host/posix/dialer_host.c
 
+[host-nommu]
+include host/nommu
+host/nommu/host_sync.c
+host/nommu/wake.c
+host/nommu/events.c
+host/nommu/guest_stdio.c
+host/nommu/snapshot_lazy.c
+host/nommu/host_memory.c
+host/nommu/host_system.c
+
 [host-wasm]
 include host/wasm
-host/wasm/host_sync.c
 host/wasm/memory.c
 host/wasm/host_net.c
-host/wasm/wake.c
-host/wasm/events.c
-host/wasm/guest_stdio.c
-host/wasm/snapshot_lazy.c
-host/wasm/host_memory.c
-host/wasm/host_system.c
+
+[host-esp32]
+include host/esp32
+host/esp32/memory.c
+host/esp32/host_net.c
+host/esp32/http_source.c
+
+[esp32-x86_64]
+worker/esp32_x86_64.c
+
+[embed-esp32]
+embed/esp32/main/main.c
 
 [host-win32]
 include host/win32

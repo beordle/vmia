@@ -13,7 +13,7 @@ typedef struct {
     KernelMutex lock; // Level 5
     KernelWaiterQueue waiters; // Level 7
     KernelPipeData data;
-    uint64_t occupied[KERNEL_PIPE_PAGES / 64];
+    uint64_t occupied[(KERNEL_PIPE_PAGES + 63) / 64];
     uint8_t *bytes;
     // Kept at the high-water mark so shrinking does not move still-occupied page slots.
     uint32_t allocated;
