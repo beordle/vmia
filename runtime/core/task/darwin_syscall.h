@@ -23,7 +23,7 @@ enum { DARWIN_PORT_PAGE = 64, DARWIN_PORT_PAGES = 64, DARWIN_PORTS = DARWIN_PORT
 enum {
     DARWIN_PORT_RECEIVE, DARWIN_PORT_SEMAPHORE, DARWIN_PORT_VOUCHER, DARWIN_PORT_SERVICE,
     DARWIN_PORT_THREAD, DARWIN_PORT_SET, DARWIN_PORT_REMOTE, DARWIN_PORT_IOKIT, DARWIN_PORT_SURFACE, DARWIN_PORT_DEAD,
-    DARWIN_PORT_MEMORY_ENTRY, DARWIN_PORT_TASK_NAME,
+    DARWIN_PORT_MEMORY_ENTRY, DARWIN_PORT_TASK_NAME, DARWIN_PORT_AUDIT_SESSION,
 };
 
 typedef struct {
@@ -76,6 +76,7 @@ typedef struct {
     int set_bootstrap, set_exec, disclaim_responsibility;
     uint16_t flags;
     uint32_t default_signals, signal_mask;
+    int32_t pgroup, audit_session;
     uint32_t file_count;
     DarwinSpawnFileAction *files;
 } DarwinSpawnRequest;

@@ -135,6 +135,7 @@ const GuestFdResource *guest_file_resource(const GuestFileDescription *file) {
 }
 
 unsigned guest_file_guard_flags(const GuestFileDescription *file) { return file ? file->guard_flags : 0; }
+uint64_t guest_file_guard(const GuestFileDescription *file) { return file ? file->guard : 0; }
 
 GuestFileAsync *guest_file_async(GuestFileDescription *file) { return &file->async; }
 

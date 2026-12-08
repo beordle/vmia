@@ -7,8 +7,10 @@
 #include "core/linux_errno.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "core/task/sys_process.h"
 
 static struct {
     int diagnostic_fd;
@@ -19,6 +21,7 @@ void aarch64_guest_set_diagnostics(int diagnostic_fd, int trace) {
     diagnostics.diagnostic_fd = diagnostic_fd;
     diagnostics.trace = trace;
 }
+int vmia_diag_fd(void) { return diagnostics.diagnostic_fd; }
 
 // Checks a program core/ prepared (core/task/program.h). Returns NULL, or what keeps it from running.
 static const char *check_program(const KernelProgram *program) {
@@ -124,6 +127,9 @@ const char *aarch64_guest_first_program(DarwinGuestSpace *space, size_t argc, ch
     if (!error) {
         darwin_guest_show_program(&program);
         error = fixed_native_install_program(space, &program, sp, entry);
+        if (!error && diagnostics.trace && getenv("ELFRUN_DARWIN_INIT") != NULL && program.darwin_macho)
+            dprintf(diagnostics.diagnostic_fd, "elfrun Darwin init pid=%lld path=%s\n",
+                    (long long)kernel_getpid(&darwin_guest_thread_current()->task), program.exec.path);
     }
     kernel_program_release(&program);
     return error;

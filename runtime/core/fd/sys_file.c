@@ -522,7 +522,7 @@ int64_t kernel_files_openat_guarded(KernelFiles *files, const GuestMemory *memor
     int search = (path_flags & KERNEL_OPEN_SEARCH) != 0;
     path_flags &= ~KERNEL_OPEN_SEARCH;
     uint64_t kflags = args[2];
-    if (guard && (kflags & (KOPEN_ACCMODE | KOPEN_CREAT | KOPEN_TRUNC | KOPEN_TMPFILE_BIT)))
+    if (guard && (kflags & KOPEN_TMPFILE_BIT))
         return -LINUX_EOPNOTSUPP;
     if (kflags & KOPEN_TMPFILE_BIT)
         return path_flags ? -LINUX_EOPNOTSUPP : open_tmpfile(files, memory, args);

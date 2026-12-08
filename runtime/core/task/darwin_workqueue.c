@@ -21,7 +21,7 @@ enum {
     WORKQ_MAX_EVENTS = 16,
     KEVENT_IMMEDIATE = 1, KEVENT_ERROR_EVENTS = 2, KEVENT_STACK_DATA = 8, KEVENT_WORKQ = 0x20,
     KEVENT_WORKLOOP = 0x400, KEVENT_MUST_EXIST = 0x20000, KEVENT_MUST_NOT_EXIST = 0x40000,
-    EVFILT_PROC = -5, EVFILT_MACHPORT = -8, EVFILT_USER = -10, EVFILT_MEMORYSTATUS = -14, EVFILT_WORKLOOP = -17,
+    EVFILT_PROC = -5, EVFILT_TIMER = -7, EVFILT_MACHPORT = -8, EVFILT_USER = -10, EVFILT_MEMORYSTATUS = -14, EVFILT_WORKLOOP = -17,
     MEMORY_PRESSURE_NOTES = 7,
     EV_ADD = 1, EV_DELETE = 2, EV_ENABLE = 4, EV_DISABLE = 8, EV_ONESHOT = 0x10, EV_CLEAR = 0x20,
     EV_RECEIPT = 0x40, EV_DISPATCH = 0x80, EV_UDATA_SPECIFIC = 0x100, EV_ERROR = 0x4000,
@@ -479,6 +479,8 @@ static int workqueue_event_change(KernelTask *task, const GuestHost *host, const
         if (!event.ident || event.ident > INT32_MAX) return -LINUX_ESRCH;
         if (event.fflags & ~(NOTE_FORK | NOTE_EXEC | NOTE_EXIT | NOTE_EXITSTATUS)) return -LINUX_EOPNOTSUPP;
         event.flags |= EV_CLEAR;
+    } else if (event.filter == EVFILT_TIMER) {
+        event.flags |= EV_CLEAR;
     } else if (event.filter != EVFILT_USER && event.filter != EVFILT_MEMORYSTATUS) {
         return -LINUX_EOPNOTSUPP;
     }
@@ -547,6 +549,10 @@ static int workqueue_event_change(KernelTask *task, const GuestHost *host, const
             found->subscribed_notes = event.fflags & MEMORY_PRESSURE_NOTES;
             found->event.fflags = 0;
         }
+        return 0;
+    }
+    if (event.filter == EVFILT_TIMER) {
+        if (event.flags & EV_ADD) found->pending = (event.data == 0);
         return 0;
     }
     if (event.fflags & NOTE_TRIGGER) found->pending = 1;
