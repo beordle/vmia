@@ -90,6 +90,7 @@
 #include "core/util/debug_options.h"
 #include "core/instance/window_setting.h"
 #include "../host/linux/engine.h"
+#include "../engine/shadow/gdb_rsp.h"
 #include "../host/linux/host_process.h"
 #include "../host/linux/memory.h"
 #include "../host/linux/process_table.h"
@@ -2152,7 +2153,7 @@ const DebugOptionInfo linux_worker_debug_options[] = {
 };
 
 const DebugOptionInfo *const instance_debug_options[] = {
-    x86_shadow_debug_options, linux_shadow_debug_options, linux_interp_debug_options, linux_syscall_filter_debug_options,
+    x86_shadow_debug_options, gdb_rsp_debug_options, linux_shadow_debug_options, linux_interp_debug_options, linux_syscall_filter_debug_options,
     host_file_debug_options,  linux_worker_debug_options, window_debug_options, NULL,
 };
 

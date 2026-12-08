@@ -57,6 +57,7 @@
 #include <string.h>
 
 #include "../engine/shadow/x86_64.h"
+#include "../engine/shadow/gdb_rsp.h"
 
 enum {
     GUEST_STACK_BYTES = MM_STACK_BYTES, // in the arena, where core/mm/mm.h's layout puts it
@@ -166,7 +167,8 @@ static const DebugOptionInfo worker_debug_options[] = {
     {NULL, NULL, NULL},
 };
 const DebugOptionInfo *const instance_debug_options[] = {
-    x86_shadow_debug_options, windows_memory_debug_options, window_debug_options, worker_debug_options, NULL,
+    x86_shadow_debug_options, gdb_rsp_debug_options, windows_memory_debug_options, window_debug_options,
+    worker_debug_options, NULL,
 };
 static const char *const sandboxes[] = {"appcontainer", "none", NULL};
 const RunHost instance_host = {

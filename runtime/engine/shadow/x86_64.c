@@ -820,11 +820,10 @@ X86ShadowSpace *x86_shadow_init(const X86ShadowHost *host) {
         .host_unblock = no_op,
     };
     exec_hooks_set(engine->host.memory, &hooks, engine);
-    const char *gdb_env = getenv("ELFRUN_GDB");
-    if (gdb_env && *gdb_env && !gdb_rsp_active()) {
-        int gdb_port = atoi(gdb_env);
-        if (gdb_port > 0 && x86_gdb_init(engine, gdb_port) != 0) return NULL;
-    }
+    // A debugger (--debug gdb=PORT): one session for the host process, which a forked child keeps.
+    int gdb_port = gdb_rsp_port();
+    if (gdb_port < 0) fprintf(stderr, "vmia: --debug gdb=%s: not a port\n", debug_option("gdb"));
+    if (gdb_port < 0 || (gdb_port > 0 && !gdb_rsp_active() && x86_gdb_init(engine, gdb_port) != 0)) return NULL;
     return engine;
 }
 

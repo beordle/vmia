@@ -2,6 +2,7 @@
 #define ELF_RUNTIME_ENGINE_SHADOW_GDB_RSP_H
 
 #include "core/guest.h"
+#include "core/util/debug_options.h"
 
 #include <stdatomic.h>
 #include <stddef.h>
@@ -22,6 +23,16 @@ typedef struct {
     uint64_t (*get_pc)(void *ctx);
 } GdbRspArchOps;
 
+// The server's debugging switch (core/util/debug_options.h), which a worker whose engine starts the
+// server lists: gdb=PORT.
+extern const DebugOptionInfo gdb_rsp_debug_options[];
+
+// The port of `--debug gdb=PORT`: 0 when the switch is not set, -1 when PORT is not a port.
+int gdb_rsp_port(void);
+// The same for the text of a setting: macOS's launcher passes ELFRUN_GDB until it takes a RunSpec
+// (refactor/31-cli.md, section 3).
+int gdb_rsp_parse_port(const char *text);
+
 // Little-endian hex helpers for GdbRspArchOps implementations.
 void gdb_rsp_encode_le64(char *out, uint64_t v);
 void gdb_rsp_encode_le32(char *out, uint32_t v);
@@ -36,7 +47,7 @@ int gdb_rsp_init(int port, const GuestMemory *memory, const GdbRspArchOps *arch,
 // translated code (an execve gives the guest process a new one).
 void gdb_rsp_set_engine(void *engine);
 
-// Non-zero when a vdebug RSP session is enabled (ELFRUN_GDB=<port>). Data, read inline: the
+// Non-zero when a vdebug RSP session is enabled (--debug gdb=PORT). Data, read inline: the
 // x86-64 engine's no-vector zone asks it (x86_64_syscall.c), and the zone calls nothing it does
 // not own (core/no_vector.h, tools/no_vector_symbols.txt).
 extern _Atomic int gdb_rsp_enabled;

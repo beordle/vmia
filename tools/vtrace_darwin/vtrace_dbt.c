@@ -227,6 +227,12 @@ static void invalidate_locked(uint64_t start, size_t size) {
     aarch64_return_stack_clear(&g_dbt.main_state);
 }
 
+// The RSP server's callback (engine/shadow/gdb_rsp.h): one translator, no engine object.
+static void invalidate_engine(void *engine, uint64_t start, size_t size) {
+    (void)engine;
+    invalidate_locked(start, size);
+}
+
 void vtrace_dbt_invalidate(uint64_t start, size_t size) {
     pthread_mutex_lock(&g_dbt.lock);
     invalidate_locked(start, size);
@@ -381,7 +387,7 @@ int vtrace_dbt_init(int gdb_port) {
     g_dbt.memory = (GuestMemory){.page_size = 16384, .regions = &g_dbt.full_user_region, .region_count = 1};
 
     if (gdb_port > 0) {
-        if (gdb_rsp_init(gdb_port, &g_dbt.memory, &vtrace_gdb_ops, invalidate_locked, FN_CODE_SIZE, 2) != 0) {
+        if (gdb_rsp_init(gdb_port, &g_dbt.memory, &vtrace_gdb_ops, invalidate_engine, NULL, FN_CODE_SIZE, 2) != 0) {
             fprintf(stderr, "vtrace_darwin: failed to bind --gdb 127.0.0.1:%d\n", gdb_port);
             return -1;
         }
