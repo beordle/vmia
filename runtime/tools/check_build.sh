@@ -621,11 +621,12 @@ check_R() {
         skip R "needs an x86-64 Linux host"
         return
     fi
+    need_zig R || return 0
     # M's workers when M built them (R runs after it), else its own.
     linux=$out/M/linux/vmia windows=$out/M/windows/vmia-engine-test.exe
     if [ ! -x "$linux" ]; then
         linux=$out/R/linux/vmia
-        if ! sh "$runtime/tools/build_linux.sh" "$out/R/linux" >"$out/R.log" 2>&1; then
+        if ! ZIG="$zig" sh "$runtime/tools/build_linux.sh" "$out/R/linux" >"$out/R.log" 2>&1; then
             sed 's/^/    /' "$out/R.log" | tail -n 40
             fail R "Linux worker build"
             return
@@ -677,7 +678,7 @@ check_T() {
         skip T "needs root"
     elif ! command -v python3 >/dev/null 2>&1; then
         skip T "python3 not found"
-    elif CC="$cc" python3 "$runtime/../tests/apps/apps.py" run --out "$out/T" \
+    elif ZIG="$zig" python3 "$runtime/../tests/apps/apps.py" run --out "$out/T" \
             --cache "${APPS_CACHE:-$HOME/.cache/vmia-apps}" >"$out/T.log" 2>&1; then
         pass T
     else

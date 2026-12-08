@@ -58,7 +58,8 @@ Linux worker 跑一个静态 hello 的测法是 `perf stat -r 200`，在 4 核�
   - 没有实例的进程（工具、测试）在第一次用到时自己探测。
 - **系统调用过滤器每个实例只装一次**。Linux broker 在 fork 第一个 worker 之前装上（`host/linux/broker.c`）。过滤器随 fork、clone 继承，所以 worker 和 keeper 不再各装一次。
 - **Linux worker 是静态 PIE**（`tools/build_linux.sh`）。这样就没有 ld.so 的装载和重定位，也没有 ld.so 自己的 CPUID 探测。
-  - 也比较过 musl：线程创建快约 40%，但 fork、exec 的微基准和 glibc 静态 PIE 相当，启动也不更快，还要另一套 libc 的构建链。所以用 glibc。
+  - 当时比较过 musl：线程创建快约 40%，但 fork、exec 的微基准和 glibc 静态 PIE 相当，启动也不更快，还要另一套 libc 的构建链。所以当时用 glibc。
+  - 2026-12-08 改为默认链接 musl（`tools/build_linux.sh`，zig cc，`x86_64-linux-musl`）。理由：一个小 C 库，没有 NSS、运行时不加载任何东西，同一个二进制在任何发行版的 x86-64 Linux 上都一样；zig 本来就是其余检查的构建链，不是新依赖。先修了让 musl 吃亏的地方：socket 收发的暂存改用任务自己保留的中转缓冲（`core/task/call_memory.h` 的 `kernel_transfer_take`），不再每次接收取还一块 musl 会立即还给宿主的内存（每次一对 `munmap`/`mmap`）。之后交错测量（`tests/perf`，4 核 Xeon 2.1 GHz 虚拟机，musl 与 glibc 的比）：多数在噪声内，启动 0.89，tcp 吞吐 1.02，`mmap`/`munmap` 1.08，线程创建 1.29。线程创建慢在 musl 给每个 guest 线程的宿主线程重新映射栈和信号栈，glibc 留着复用；真实程序很少在热路径上创建线程（线程池），所以不在此时处理，需要时的办法是 worker 自己的宿主线程池（原型使两种 libc 都快约 35%）。mimalloc 盖在 musl 的 malloc 之上没有更多收益，反而使启动慢 27%、`posix_spawn` 慢 44% 以上，不用。`CC=cc` 仍构建 glibc 的静态 PIE；检查 K 的泄漏检查 worker 是 glibc 的（LeakSanitizer）。
 
 另外两处小改动：
 - `run_on_dispatch_stack` 的大栈帧去掉了 GCC 的栈冲突探测。那块栈由 worker 自己分配、整块映射，探测只是逐页碰一遍。
