@@ -462,6 +462,9 @@ static int prepare_darwin_upper(Rootfs *fs, int upper) {
                                    "private/var/db/.wh.auth.db-wal"};
         for (size_t i = 0; i < sizeof(authdb_wh) / sizeof(authdb_wh[0]); ++i)
             if (ensure_upper_marker(upper, authdb_wh[i])) return -1;
+    } else {
+        // Remove any stale SQLite dotlock directory left behind if a previous boot was killed.
+        (void)unlinkat(upper, "private/var/db/auth.db.lock", AT_REMOVEDIR);
     }
     // On an unprivileged host rootfs, /private/var/db/dslocal/nodes/Default is mode 0600 root:wheel.
     // Provide an opaque upper directory with standard system accounts so opendirectoryd can serve queries.
