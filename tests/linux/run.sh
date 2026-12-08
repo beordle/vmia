@@ -1321,6 +1321,16 @@ serve_and_connect() { # guest-port host-port [publish [mode]]
         tries=$((tries + 1))
     done
     "$out/loopback_host" connect "$2"
+    # serve-both ends by itself once both connections are served and its child, the instance's
+    # own client, has reported: killing it as soon as the host's client is done can cut the
+    # child's line off. The other modes serve for ever.
+    if [ "${4:-serve}" = serve-both ]; then
+        tries=0
+        while kill -0 "$server" 2>/dev/null && [ "$tries" -lt 100 ]; do
+            sleep 0.1
+            tries=$((tries + 1))
+        done
+    fi
     kill "$server" 2>/dev/null || true
     wait "$server" 2>/dev/null || true
     cat "$out/net-serve.log"
