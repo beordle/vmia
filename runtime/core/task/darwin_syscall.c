@@ -2860,7 +2860,12 @@ static int darwin_port_get_attributes_trap(const GuestMemory *memory, DarwinAbiS
 
 static int darwin_port_set_attributes(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
                                       uint64_t address, uint32_t local, uint32_t sent, uint32_t capacity) {
-    enum { MACH_PORT_LIMITS_INFO = 1, KERN_INVALID_VALUE = 18, MAX_INFO_WORDS = 17 };
+    enum {
+        MACH_PORT_LIMITS_INFO = 1, MACH_PORT_DNREQUESTS_SIZE = 3,
+        MACH_PORT_TEMPOWNER = 4, MACH_PORT_IMPORTANCE_RECEIVER = 5,
+        MACH_PORT_DENAP_RECEIVER = 6,
+        KERN_INVALID_VALUE = 18, MAX_INFO_WORDS = 17,
+    };
     struct PortLimitsRequest {
         DarwinMachHeader header;
         uint8_t ndr[8];
@@ -2879,16 +2884,24 @@ static int darwin_port_set_attributes(KernelTask *task, const GuestHost *host, c
         .ndr = {[4] = 1}, .trailer_size = 8,
     };
     DarwinPort *port = darwin_port(&task->process->darwin, request.name);
-    if (request.flavor != MACH_PORT_LIMITS_INFO) reply.result = DARWIN_KERN_NOT_SUPPORTED;
-    else if (!request.count) reply.result = DARWIN_KERN_FAILURE;
-    else if (guest_copy_in(memory, address + prefix, &request.limit, sizeof(request.limit)))
-        return DARWIN_KERN_INVALID_ADDRESS;
-    else if (request.limit > DARWIN_MACH_PORT_QLIMIT_MAX) reply.result = KERN_INVALID_VALUE;
-    else if (request.name == 0 || request.name == UINT32_MAX) reply.result = DARWIN_KERN_INVALID_RIGHT;
+    if (request.name == 0 || request.name == UINT32_MAX) reply.result = DARWIN_KERN_INVALID_RIGHT;
     else if (!port) reply.result = DARWIN_KERN_INVALID_NAME;
     else if (port->kind != DARWIN_PORT_RECEIVE) reply.result = DARWIN_KERN_INVALID_RIGHT;
+    else if (request.flavor == MACH_PORT_LIMITS_INFO) {
+        if (!request.count) reply.result = DARWIN_KERN_FAILURE;
+        else if (guest_copy_in(memory, address + prefix, &request.limit, sizeof(request.limit)))
+            return DARWIN_KERN_INVALID_ADDRESS;
+        else if (request.limit > DARWIN_MACH_PORT_QLIMIT_MAX) reply.result = KERN_INVALID_VALUE;
+    } else if (request.flavor == MACH_PORT_DNREQUESTS_SIZE ||
+               request.flavor == MACH_PORT_TEMPOWNER ||
+               request.flavor == MACH_PORT_IMPORTANCE_RECEIVER ||
+               request.flavor == MACH_PORT_DENAP_RECEIVER) {
+        reply.result = DARWIN_KERN_SUCCESS;
+    } else {
+        reply.result = DARWIN_KERN_NOT_SUPPORTED;
+    }
     if (guest_copy_out(memory, address, &reply, sizeof(reply))) return DARWIN_KERN_INVALID_ADDRESS;
-    if (!reply.result) {
+    if (!reply.result && request.flavor == MACH_PORT_LIMITS_INFO) {
         // Lowering the limit constrains future sends. It never discards already queued messages.
         port->queue_limit = request.limit;
         if (port->channel_owner) kernel_darwin_poll_mach(task, host, darwin);
