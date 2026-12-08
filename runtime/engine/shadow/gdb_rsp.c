@@ -1,20 +1,12 @@
 // Architecture-neutral, host-independent GDB/LLDB Remote Serial Protocol (RSP) server (vdebug).
 // Host TCP transport is provided by host/posix/gdb_rsp_host.c or host/win32/gdb_rsp_host.c.
 #include "gdb_rsp.h"
+#include "core/host_rsp.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-// Host transport hooks (host/posix/gdb_rsp_host.c, host/win32/gdb_rsp_host.c).
-int gdb_rsp_host_listen(int port, int diagnostic_fd);
-int gdb_rsp_host_connected(void);
-int gdb_rsp_host_accept(void);
-int gdb_rsp_host_recv_byte(unsigned char *out);
-int gdb_rsp_host_send_all(const void *buf, size_t len);
-void gdb_rsp_host_close_client(void);
-_Noreturn void gdb_rsp_host_kill(void);
 
 enum {
     VDEBUG_MAX_BREAKPOINTS = 256,
@@ -29,8 +21,9 @@ typedef enum {
     VDEBUG_OVER_BP_EXECUTED,
 } VdebugMode;
 
+_Atomic int gdb_rsp_enabled;
+
 static struct {
-    _Atomic int active;
     _Atomic int step_active;
     _Atomic int pending_fault;
     int no_ack;
@@ -226,12 +219,8 @@ int gdb_rsp_init(int port, const GuestMemory *memory, const GdbRspArchOps *arch,
     g_rsp.step_pc = 0;
     g_rsp.breakpoint_count = 0;
     atomic_store_explicit(&g_rsp.step_active, 0, memory_order_release);
-    atomic_store_explicit(&g_rsp.active, 1, memory_order_release);
+    atomic_store_explicit(&gdb_rsp_enabled, 1, memory_order_release);
     return 0;
-}
-
-int gdb_rsp_active(void) {
-    return atomic_load_explicit(&g_rsp.active, memory_order_acquire);
 }
 
 int gdb_rsp_step_active(void) {
@@ -466,7 +455,7 @@ void gdb_rsp_stop_context(void *ctx, uint64_t *pc, int signal_num, int is_swbrea
             gdb_rsp_host_close_client();
             while (g_rsp.breakpoint_count > 0) remove_breakpoint(g_rsp.breakpoints[0]);
             set_step_mode(VDEBUG_RUN, 0);
-            atomic_store_explicit(&g_rsp.active, 0, memory_order_release);
+            atomic_store_explicit(&gdb_rsp_enabled, 0, memory_order_release);
             return;
         } else if (pkt[0] == 'k') {
             (void)send_packet("X09");
