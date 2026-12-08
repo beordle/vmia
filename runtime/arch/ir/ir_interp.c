@@ -292,6 +292,17 @@ int ir_interp_run(IrInterp *in, const IrBlock *b, void *state, const IrMemory *m
             r = helper->fn(state, a, bb, c) & ir_mask(ty);
             break;
         }
+        case IR_CALL_IF: {
+            const IrHelper *helper = (const IrHelper *)(uintptr_t)op->imm;
+            r = a ? helper->fn(state, bb, c, 0) & ir_mask(ty) : 0;
+            break;
+        }
+        case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV: r = ir_op_farith((IrOpcode)op->op, ty, a, bb); break;
+        case IR_FSQRT: r = ir_op_fsqrt(ty, a); break;
+        case IR_FEQ: case IR_FLT: case IR_FLE: r = ir_op_fcmp((IrOpcode)op->op, sty, a, bb); break;
+        case IR_FTOSI: r = ir_op_ftosi(ty, sty, a); break;
+        case IR_SITOF: r = ir_op_sitof(ty, sty, a); break;
+        case IR_FCVT: r = ir_op_fcvt(ty, a); break;
         case IR_EXIT_IF:
             if (!a) continue;
             if (op->aux == IR_TRAP_NONE) {

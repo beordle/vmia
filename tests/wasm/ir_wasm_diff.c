@@ -165,10 +165,34 @@ static const IrOpcode lanes[] = {IR_VADD, IR_VSUB, IR_VCMPEQ, IR_VMINU, IR_VMAXU
 static const IrOpcode vshifts[] = {IR_VSHLI, IR_VSHRI, IR_VSARI};
 #define PICK(array) array[rn(sizeof(array) / sizeof(array[0]))]
 
+// A float (FADD ..): the bits of a binary32 (i32) or binary64 (i64), often a special one.
+static IrValue float_value(IrBlock *b, IrType ty) {
+    static const uint64_t doubles[] = {
+        0, UINT64_C(0x8000000000000000), UINT64_C(0x3ff0000000000000), UINT64_C(0xbff8000000000000),
+        UINT64_C(0x7ff0000000000000), UINT64_C(0xfff0000000000000), UINT64_C(0x7ff8000000000000),
+        UINT64_C(0xfff8000000000123), UINT64_C(0x7ff0000000000001), UINT64_C(0x0000000000000001),
+        UINT64_C(0x000fffffffffffff), UINT64_C(0x0010000000000000), UINT64_C(0x7fefffffffffffff),
+        UINT64_C(0x43e0000000000000), UINT64_C(0xc3e0000000000000), UINT64_C(0x41e0000000000000),
+        UINT64_C(0xc1e0000000200000), UINT64_C(0x4340000000000001), UINT64_C(0x3fe0000000000000),
+    };
+    static const uint64_t floats[] = {
+        0, 0x80000000, 0x3f800000, 0xbfc00000, 0x7f800000, 0xff800000, 0x7fc00000, 0xffc00123, 0x7f800001,
+        1, 0x007fffff, 0x00800000, 0x7f7fffff, 0x5f000000, 0xdf000000, 0x4f000000, 0xcf000001, 0x4b800001,
+    };
+    if (rn(3)) return value(b, ty);
+    uint64_t bits;
+    if (rn(3)) bits = ty == IR_I64 ? doubles[rn(sizeof doubles / sizeof doubles[0])] : floats[rn(sizeof floats / sizeof floats[0])];
+    else if (rn(2)) bits = rnd() & ir_mask(ty);
+    else bits = ty == IR_I64 ? (UINT64_C(0x3ff) + rn(80) - 40) << 52 | (rnd() >> 12) : (UINT64_C(0x7f) + rn(60) - 30) << 23 | (rnd() >> 41);
+    IrValue v = ir_const(b, ty, bits);
+    keep(b, v);
+    return v;
+}
+
 // One operation that computes a value, or reads, or may leave (phase 1 of an instruction).
 static void random_op(IrBlock *b, const uint64_t *pcs, unsigned npcs) {
     IrValue v = IR_NONE;
-    switch (rn(24)) {
+    switch (rn(27)) {
     case 0: v = ir_const(b, int_type(), 0), b->ops[v].imm = interesting((IrType)b->ops[v].ty); break;
     case 1: {
         IrType ty = types[rn(5)];
@@ -248,6 +272,28 @@ static void random_op(IrBlock *b, const uint64_t *pcs, unsigned npcs) {
         ir_load_state(b, address(b, bytes), SCRATCH + rn(STATE - SCRATCH - bytes + 1), bytes, rn(4) ? 0 : IR_MEM_STACK);
         return;
     }
+    case 22: { // floating point
+        static const IrOpcode ops[] = {IR_FADD, IR_FSUB, IR_FMUL, IR_FDIV};
+        IrType ty = rn(2) ? IR_I64 : IR_I32;
+        v = rn(6) ? ir_bin(b, PICK(ops), float_value(b, ty), float_value(b, ty)) : ir_un(b, IR_FSQRT, float_value(b, ty));
+        break;
+    }
+    case 23: {
+        static const IrOpcode ops[] = {IR_FEQ, IR_FLT, IR_FLE};
+        IrType ty = rn(2) ? IR_I64 : IR_I32, other = ty == IR_I64 ? IR_I32 : IR_I64;
+        switch (rn(4)) {
+        case 0: v = ir_cmp(b, PICK(ops), float_value(b, ty), float_value(b, ty)); break;
+        case 1: v = ir_conv(b, IR_FTOSI, rn(2) ? IR_I64 : IR_I32, float_value(b, ty)); break;
+        case 2: v = ir_conv(b, IR_SITOF, ty, value(b, rn(2) ? IR_I64 : IR_I32)); break;
+        default: v = ir_conv(b, IR_FCVT, other, float_value(b, ty)); break;
+        }
+        break;
+    }
+    case 24: {
+        IrValue c = ir_cmp(b, IR_LTU, value(b, IR_I32), ir_const(b, IR_I32, 1u << 31));
+        v = ir_call_if(b, c, &mix_helper, rn(5) ? int_type() : IR_VOID, value(b, IR_I64), rn(2) ? value(b, IR_I64) : IR_NONE);
+        break;
+    }
     case 21: { // a rare early exit: a trap, or a jump into the module or out of it
         IrValue c = ir_cmp(b, IR_EQ, value(b, IR_I32), ir_const(b, IR_I32, rn(3)));
         unsigned trap = rn(3) ? IR_TRAP_NONE : 1 + rn(IR_TRAP_COUNT - 1);
@@ -304,6 +350,8 @@ static void random_block(IrBlock *b, const uint64_t *pcs, unsigned npcs, unsigne
             ir_put(b, 8 + rn(STATE - 8 - 16), value(b, ty));
         }
         if (!rn(6)) keep(b, ir_call(b, &bump_helper, IR_I64, value(b, IR_I64), value(b, IR_I64), IR_NONE));
+        else if (!rn(6))
+            keep(b, ir_call_if(b, value(b, IR_I32), &bump_helper, IR_I64, value(b, IR_I64), value(b, IR_I64)));
     }
     uint64_t to = rn(4) ? pcs[rn(npcs)] : rnd();
     switch (rn(8)) {
