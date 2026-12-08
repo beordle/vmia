@@ -499,8 +499,8 @@ static void broken_pipe(void) {
 // The host name of a Unix socket's guest path (GuestSockets.local_path), which the launcher keeps
 // for the instance (local_namespace.h). A path is resolved through the mount table to a directory
 // of one of the launcher's mounts and a path below it; an abstract name ("@name") goes as it is.
-// Returns 0 or a host errno, as socket.c expects.
-static int local_socket_path(enum GuestLocalOperation op, int socket, const char *path, char *name) {
+// Returns 0 or a host errno; GuestSockets has the Linux one (local_socket_path).
+static int local_socket_host_path(enum GuestLocalOperation op, int socket, const char *path, char *name) {
     RootfsRequest request = {.nodes = {{-1, ROOT_MOUNT}, {-1, ROOT_MOUNT}}, .paths = {path, ""}, .socket = socket};
     RootfsReply reply;
     int file = -1, error;
@@ -534,7 +534,8 @@ static int local_socket_path(enum GuestLocalOperation op, int socket, const char
     return error;
 }
 
-static int local_socket_inode(enum GuestLocalOperation op, int socket, const char *path, uint64_t dev, uint64_t ino) {
+static int local_socket_host_inode(enum GuestLocalOperation op, int socket, const char *path, uint64_t dev,
+                                   uint64_t ino) {
     char key[34];
     snprintf(key, sizeof(key), "%016llx:%016llx", (unsigned long long)dev, (unsigned long long)ino);
     RootfsRequest request = {.query = op == GUEST_LOCAL_BIND ? ROOTFS_SOCKET_BIND_INODE : ROOTFS_SOCKET_CONNECT_INODE,
@@ -544,6 +545,17 @@ static int local_socket_inode(enum GuestLocalOperation op, int socket, const cha
     int error = rootfs_call(task.broker, &request, &reply, &file);
     if (file >= 0) close(file);
     return error;
+}
+
+// GuestSockets.local_path and local_inode: 0 or a positive Linux errno.
+static int local_socket_path(enum GuestLocalOperation op, int socket, const char *path, char *name) {
+    int error = local_socket_host_path(op, socket, path, name);
+    return error ? darwin_linux_errno(error) : 0;
+}
+
+static int local_socket_inode(enum GuestLocalOperation op, int socket, const char *path, uint64_t dev, uint64_t ino) {
+    int error = local_socket_host_inode(op, socket, path, dev, ino);
+    return error ? darwin_linux_errno(error) : 0;
 }
 
 static int pipe_guest(GuestFdTable *files, uint64_t address, uint64_t flags) {
