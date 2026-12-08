@@ -8,7 +8,7 @@
 // of the queue loses the waiters of the parent's threads (kernel_wq_forked). Then kernel_files_after_fork is checked with a table of the test's own.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/fd/files.h"
 
 #include <dirent.h>

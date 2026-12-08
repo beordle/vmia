@@ -2,7 +2,8 @@
 #define ELF_RUNTIME_CORE_LINUX_ERRNO_H
 
 // Linux errno numbers (identical on x86-64 and AArch64), as the guest sees them. Standard C only:
-// what a host's own error codes mean in these terms is the host's (errno_map.h).
+// what a host's own error codes mean in these terms is the host's (host/posix/errno_map.h,
+// host/win32/errno_map.h).
 #define LINUX_ERRNO_LIST(X) \
     X(EPERM,           1)   \
     X(ENOENT,          2)   \

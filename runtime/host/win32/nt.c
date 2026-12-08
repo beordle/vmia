@@ -4,7 +4,7 @@
 #include "core/host_unnamed.h"
 #include "../../core/abi_wire.h"
 #include "core/task/cred.h"
-#include "../../core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "core/fs/fs.h"
 #include "core/fs/namecodec.h"
 #include "core/fd/owner.h"

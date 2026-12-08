@@ -2,7 +2,7 @@
 #include "host/linux/host_process.h"
 #include "host/linux/leak_check.h"
 #include "host/linux/signals.h"
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/event/kernel_lock.h"
 #include "core/fd/files.h"
 #include "core/instance/instance.h"

@@ -1,6 +1,6 @@
 // core/host_sync.h for Windows.
 
-#include "../../core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "../../core/host_sync.h"
 
 enum { HOST_SYNC_NSEC_PER_SEC = 1000000000 };

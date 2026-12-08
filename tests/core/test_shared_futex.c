@@ -4,7 +4,7 @@
 // different address in each view; a wait that parks (core/event/park.h) as well as one that sleeps.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/event/futex.h"
 #include "core/event/park.h"
 #include "core/task/sys_signal.h"

@@ -10,7 +10,7 @@
 
 #include "check.h"
 #include "core/task/clock.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/event/kernel_lock.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"

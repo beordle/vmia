@@ -4,7 +4,7 @@
 
 #include "core/instance/broker.h"
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 
 #include <string.h>
 

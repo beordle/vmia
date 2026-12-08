@@ -10,7 +10,7 @@
 #include "../core/check.h"
 #include "abi/guest_abi.h"
 #include "abi/x86_64/context.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/event/kernel_lock.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"

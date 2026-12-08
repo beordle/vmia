@@ -4,7 +4,7 @@
 
 #include "check.h"
 #include "instance.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "host_events.h"
 #include "host_file.h"
 #include "core/event/pipe.h"

@@ -3,7 +3,7 @@
 // whose holder died), and the table as bytes: copied away and back, and shared by real processes.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/instance/process_table.h"
 
 #include <linux/futex.h>

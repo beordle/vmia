@@ -3,7 +3,7 @@
 #include "dir_fs.h"
 #include "host_file.h"
 #include "nt.h"
-#include "../../core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "../../core/fs/namecodec.h"
 #include "../../core/host_unnamed.h"
 

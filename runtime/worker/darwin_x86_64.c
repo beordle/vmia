@@ -13,7 +13,7 @@
 #include "../host/darwin/program_x86_64.h"
 #include "../host/darwin/shadow_x86_64.h"
 #include "../abi/guest_abi.h"
-#include "../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/task/cred.h"
 #include "core/task/signal.h"
 #include "core/task/sys_cred.h"

@@ -6,7 +6,7 @@
 #include "nt.h"
 #include "serial.h"
 #include "threads.h"
-#include "../../core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "core/event/pipe.h"
 #include "core/instance/instance.h"
 #include "core/task/exec_record.h"

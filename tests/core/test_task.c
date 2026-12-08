@@ -1,7 +1,7 @@
 // clone requests (kernel_clone_decode, kernel_clone_fork) and "#!" lines (kernel_exec_shebang).
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/instance/instance.h"
 #include "core/task/sys_exec.h"
 #include "core/task/sys_task.h"

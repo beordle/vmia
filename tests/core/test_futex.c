@@ -3,7 +3,7 @@
 // the process table answers for.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/event/futex.h"
 #include "core/event/park.h"
 #include "core/instance/process_table.h"

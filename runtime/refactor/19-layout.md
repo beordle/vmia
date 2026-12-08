@@ -75,9 +75,9 @@ cli/ ─► display/          （与上面互不引用）
 | 目录 | 可以引用 | 不可以 |
 | --- | --- | --- |
 | `core/` | `core/`；`abi/` 的接口头（`guest_abi.h`、`signal_layout.h`、`isa_policy.h`、`cpu_model.h`）；`host_sync_host.h`（只经 `-I`） | `engine/`、`arch/`、`host/`、`worker/` |
-| `abi/` | `abi/`；`core/` 的规范类型（`guest.h`、`signal.h`、`errno_map.h`、`types.h`） | 其他 |
+| `abi/` | `abi/`；`core/` 的规范类型（`guest.h`、`signal.h`、`linux_errno.h`、`types.h`） | 其他 |
 | `arch/<isa>/` | 同一 `arch/<isa>/`、`arch/*.h`、`abi/` | `core/`、`engine/`、`host/` |
-| `engine/` | `engine/`、`arch/`、`abi/`；`core/` 的入口头（`task.h`、`sys_signal.h`、`kernel_lock.h`、`guest.h`、`clock.h`、`host_sync.h`、`exec_hooks.h`）和 Linux 错误码（`errno_map.h`：引擎自己实现的系统调用，如 `arch_prctl`） | `host/`、`worker/`、`core/` 的其他头 |
+| `engine/` | `engine/`、`arch/`、`abi/`；`core/` 的入口头（`task.h`、`sys_signal.h`、`kernel_lock.h`、`guest.h`、`clock.h`、`host_sync.h`、`exec_hooks.h`）和 Linux 错误码（`linux_errno.h`：引擎自己实现的系统调用，如 `arch_prctl`） | `host/`、`worker/`、`core/` 的其他头 |
 | `host/posix/` | `host/posix/`、`core/`、`abi/` | `host/<os>/`、`engine/`、`worker/` |
 | `host/<os>/` | 自己、`core/`、`abi/`、`arch/`、`engine/`；`linux`、`darwin` 另可引用 `host/posix/` | 别的 `host/<os>/`、`worker/` |
 | `worker/` | 以上全部 | `cli/`、`display/` |
@@ -85,7 +85,7 @@ cli/ ─► display/          （与上面互不引用）
 
 `core/` 和 `abi/` 现在互相引用（`core/task/task.h:12` 引用 `abi/signal_layout.h`，`abi/guest_abi.h:12` 引用 `core/guest.h`），构建上它们也在同一个 `[core]` 段里。本文把它们当作同一层，只限定互相能引用哪些头，不去拆这个环。
 
-宿主系统头文件（`<windows.h>`、`<winsock2.h>`、`<pthread.h>`、`<unistd.h>`、`<sys/*.h>`、`<mach/*.h>`）只能出现在 `host/` 和 `worker/`。现有的例外列进检查的已知清单，只减不增：`core/net/socket.c`、`core/epoll.c`、`core/epoll.h`、`core/errno_map.h`、`core/task/signalfd.c`、`core/ipc/sysvipc.c`、`core/fs/procfs.c`、`core/fs/sysfs.c`、`abi/cpu_model.c`（[06-hosts.md](06-hosts.md) 6.1、6.2 在处理其中大部分）。
+宿主系统头文件（`<windows.h>`、`<winsock2.h>`、`<pthread.h>`、`<unistd.h>`、`<sys/*.h>`、`<mach/*.h>`）只能出现在 `host/` 和 `worker/`。现有的例外列进检查的已知清单，只减不增：~~`core/net/socket.c`~~（6.1 已拆）、`core/epoll.c`、`core/epoll.h`、~~`core/errno_map.h`~~（6.2 已移到 `host/posix/`、`host/win32/`）、`core/task/signalfd.c`、`core/ipc/sysvipc.c`、`core/fs/procfs.c`、`core/fs/sysfs.c`、`abi/cpu_model.c`（[06-hosts.md](06-hosts.md) 6.1、6.2 在处理其中大部分）。
 
 **检查。** 新增 `runtime/tools/check_layout.sh`，由检查 A 在编译之前调用（不需要编译器，一秒以内）：
 

@@ -3,7 +3,7 @@
 #include "host_events.h"
 #include "host_file.h"
 #include "poll_wait.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/net/host_net.h"
 #include "core/net/socket.h"
 

@@ -1,7 +1,7 @@
 // The instance's loopback network table (core/net/loopback.h; refactor/10-network.md, "Loopback").
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "net/loopback.h"
 
 #include <stdlib.h>

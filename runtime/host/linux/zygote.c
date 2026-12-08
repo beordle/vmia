@@ -3,7 +3,7 @@
 #include "zygote.h"
 #include "broker.h"
 #include "../posix/ipc.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 
 #include <errno.h>
 #include <signal.h>

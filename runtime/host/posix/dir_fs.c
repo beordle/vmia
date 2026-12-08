@@ -3,7 +3,7 @@
 #include "dir_fs.h"
 #include "host_file.h"
 #include "waiting_call.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "../../core/host_unnamed.h"
 
 #include <errno.h>

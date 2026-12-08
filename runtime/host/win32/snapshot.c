@@ -6,7 +6,7 @@
 #include "host_file.h"
 #include "memory.h"
 #include "win_hal.h"
-#include "../../core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "../../core/fs/kernfs.h"
 #include "core/fs/tmpfs.h"
 #include "core/task/sys_process.h"
