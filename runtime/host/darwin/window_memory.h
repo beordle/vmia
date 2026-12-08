@@ -12,11 +12,11 @@
 //   fixed-address program runs without a window: its addresses are low, where macOS keeps its own;
 // - the checkpoint reservation (darwin_space_init_reserved): 8 GiB at 0x8000000000, where guest
 //   addresses are the host's (an identity window, which translated code needs no conversion for).
-//   Where a position-independent program runs without --debug window, so that it can be
-//   snapshotted. It is at one address on every Mac, so that a snapshot's addresses are the same
+//   Where a position-independent program of a process that can be snapshotted runs without
+//   --debug window. It is at one address on every Mac, so that a snapshot's addresses are the same
 //   everywhere: a host process has at most one.
-//   Which of these two a process is in follows its program (darwin_space_fit), at its start and at
-//   each execve;
+//   Which of these two a process is in follows the process (DarwinGuestSpace.snapshots) and its
+//   program (darwin_space_fit), at its start and at each execve;
 // - a linear guest window (darwin_space_init_linear) and a chunked one (darwin_space_init_chunked,
 //   arch/window.h; core/mm/guest_window.h), as host/linux/window_memory.c's on Linux: the window's
 //   reservation (mach_vm_map, no access and no memory), the guest's mappings put in it with
@@ -58,6 +58,9 @@ typedef struct DarwinGuestSpace {
     uint64_t size, arena;
     unsigned shift;
     DarwinAdvice advice; // the host files of its private file mappings (guest_advice.h)
+    // The process can be snapshotted (snapshot_gate.h): without a window, its position-independent
+    // programs go in the checkpoint reservation (darwin_space_fit). Its worker's to set.
+    int snapshots;
     void *owner;         // whose space it is (the engine's object of its guest process), for its user
 } DarwinGuestSpace;
 
@@ -72,9 +75,10 @@ int darwin_space_init_reserved(DarwinGuestSpace *space, size_t page_size);
 int darwin_space_init_linear(DarwinGuestSpace *space, size_t page_size, uint64_t size);
 int darwin_space_init_chunked(DarwinGuestSpace *space, size_t page_size, unsigned shift, uint64_t arena);
 // The space, empty (a process's start, or an execve once the old program is gone), made fit for a
-// program at fixed addresses (`fixed`) or not: without a window, a fixed program goes in the host's
-// own memory (the reservation, if the space had it, is let go of), any other in the reservation,
-// where it can be, else in the host's own memory too. A window holds either as it is.
+// program at fixed addresses (`fixed`) or not: without a window, a position-independent program of
+// a process that can be snapshotted (`snapshots`) goes in the reservation, where it can be, any
+// other in the host's own memory (the reservation, if the space had it, is let go of). A window
+// holds either as it is.
 void darwin_space_fit(DarwinGuestSpace *space, int fixed);
 // An empty window of the kind and size of `model`'s, for a guest process the host process makes
 // (refactor/22-single-process.md, section 15). 0, or a negative Linux errno (-LINUX_ENOTSUP for

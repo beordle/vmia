@@ -62,12 +62,12 @@ const RunHost instance_host = {.platform = "linux/arm64", .sandboxes = sandboxes
 // Where the process's memory is (host/darwin/window_memory.h). A guest window, an experiment
 // (refactor/22-single-process.md, sections 13 and 14), off by default: the process's memory in one
 // (arch/window.h), as a host process that holds several guest processes keeps each; a linear one of
-// 4 GiB holds every access the guest makes (AARCH64_WINDOW_LINEAR_4G). Without one, the program
-// decides as it is installed (darwin_space_fit): a position-independent one goes in the checkpoint
-// reservation, where it can be snapshotted, one at fixed addresses in the host's own memory. A
-// restore goes in the reservation. A window is snapshotted as the reservation is: a snapshot records
+// 4 GiB holds every access the guest makes (AARCH64_WINDOW_LINEAR_4G). Without one, the process
+// and its program decide as it is installed (darwin_space_fit): a position-independent program of a
+// process that can be snapshotted (`snapshots`) goes in the checkpoint reservation, any other in the
+// host's own memory. A restore goes in the reservation. A window is snapshotted as the reservation is: a snapshot records
 // guest addresses, and restores in either where its mappings fit. NULL, or why the memory is not.
-static const char *start_memory(DarwinGuestSpace *space, const WindowSetting *window, int restoring) {
+static const char *start_memory(DarwinGuestSpace *space, const WindowSetting *window, int restoring, int snapshots) {
     size_t page = guest_abi_aarch64.page_size;
     int error;
     switch (window->kind) {
@@ -76,8 +76,10 @@ static const char *start_memory(DarwinGuestSpace *space, const WindowSetting *wi
     default:
         if (!restoring) darwin_space_init(space, page);
         else if (darwin_space_init_reserved(space, page)) return "cannot reserve the snapshot's guest memory";
+        space->snapshots = snapshots;
         return NULL;
     }
+    space->snapshots = snapshots;
     return error ? "cannot reserve the guest window" : NULL;
 }
 
@@ -128,7 +130,7 @@ int darwin_worker_main(const WorkerStart *start) {
     darwin_guest_set_settings(&settings);
     WindowSetting window;
     const char *memory_error = window_setting_from_debug(&window);
-    if (!memory_error) memory_error = start_memory(&execution.space, &window, restoring);
+    if (!memory_error) memory_error = start_memory(&execution.space, &window, restoring, snapshots);
     if (memory_error) return report(memory_error);
     // The instance's identity (refactor/15-credentials.md), which its process table keeps.
     if (kernel_identity_setup(start->user, start->allow_setuid ? "1" : NULL))

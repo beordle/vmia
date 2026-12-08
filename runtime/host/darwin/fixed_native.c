@@ -331,8 +331,9 @@ const char *fixed_native_install(DarwinGuestSpace *space, const ElfImage *progra
     GuestMemory *memory = &space->memory;
     size_t page = memory->page_size;
     if (page != FN_PAGE_SIZE) return "fixed native engine requires 16 KiB host pages";
-    // Without a window a fixed-address program goes in the host's own memory (its addresses are low,
-    // where macOS keeps its own), any other in the checkpoint reservation, where a snapshot can take it.
+    // Without a window a program goes in the host's own memory, but a position-independent one of a
+    // process that can be snapshotted: in the checkpoint reservation, where a snapshot can take it
+    // (a fixed-address one's addresses are low, where macOS keeps its own).
     darwin_space_fit(space, program->fixed);
     uint64_t mask = page - 1;
     size_t count = program->region_count + interpreter->region_count;
@@ -850,6 +851,7 @@ void fixed_native_fork_child(int host_writes) {
     stack_t alt = {.ss_sp = state->signal_stack, .ss_size = FN_SIGNAL_STACK_SIZE};
     sigaltstack(&alt, NULL);
     darwin_snapshot_gate_forked();
+    engine.root.space->snapshots = 0; // its next program goes where any other process's does
     // The instance service takes the process lock rebuilt above.
     darwin_guest_after_fork_ready();
 }
