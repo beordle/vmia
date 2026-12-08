@@ -218,7 +218,8 @@ void kernel_egress_strip_credentials(char *spec);
 // as any datagram. NULL: the default of the egress action, the same on every host: none for direct
 // and deny; through a SOCKS5 or HTTP proxy, "localhost answer:127.0.0.1,::1; fake-ip", so that the
 // proxy resolves the guest's names; through a Wisp relay, "localhost answer:127.0.0.1,::1;
-// remote:8.8.8.8/tcp", real answers over the relay's TCP (refactor/40-wisp.md, section 4). Checks
+// type=AAAA nodata; remote:8.8.8.8/tcp", real IPv4 answers over the relay's TCP (refactor/40-wisp.md,
+// section 4). Checks
 // the rules against the egress action: fake-ip needs a proxy, which resolves its names; remote
 // needs a SOCKS5 server, or a Wisp relay with /tcp. Returns NULL, or what is wrong, with *line its
 // statement's line.

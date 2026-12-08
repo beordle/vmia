@@ -7,7 +7,10 @@
 # beside it rootfs.aot and rootfs.aot.d/, the code made ahead of time of it for this vmia.wasm
 # (tools/aot_wasm_image.sh; refactor/39-aot.md, sections 7 and 10).
 #
-#   sh runtime/tools/build_web.sh ROOTFS OUT_DIR
+#   sh runtime/tools/build_web.sh [--wisp wss://RELAY/] ROOTFS OUT_DIR
+#
+# --wisp names the site's default relay (site.json): the page's guest has a network without
+# ?wisp=, and ?wisp=off turns it off. Without --wisp there is no site.json and no default.
 #
 # Needs zig (ZIG) and python3; for the code made ahead of time Node (NODE, default: node on PATH)
 # and a C compiler (CC), without which it says so and the page interprets everything (about a
@@ -16,8 +19,17 @@
 # objects go to OUT_DIR/.build, which the page does not use.
 set -eu
 
+relay=
+if [ "${1:-}" = --wisp ] && [ "$#" -ge 2 ]; then
+    relay=$2
+    shift 2
+    case $relay in
+        ws://*|wss://*) ;;
+        *) printf 'build_web: --wisp takes a ws:// or wss:// URL, not %s\n' "$relay" >&2; exit 2 ;;
+    esac
+fi
 if [ "$#" -ne 2 ]; then
-    printf '%s\n' 'usage: sh runtime/tools/build_web.sh ROOTFS OUT_DIR' >&2
+    printf '%s\n' 'usage: sh runtime/tools/build_web.sh [--wisp wss://RELAY/] ROOTFS OUT_DIR' >&2
     exit 2
 fi
 rootfs=$1
@@ -53,6 +65,11 @@ fi
 cp "$runtime/embed/web/index.html" "$runtime/embed/web/page.mjs" "$runtime/embed/web/worker.mjs" \
     "$runtime/embed/web/translator.mjs" "$runtime/embed/web/store.mjs" "$runtime/embed/js/vmia.mjs" \
     "$runtime/embed/js/net.mjs" "$out/"
+if [ -n "$relay" ]; then
+    python3 -c 'import json, sys; print(json.dumps({"wisp": sys.argv[1]}))' "$relay" >"$out/site.json"
+else
+    rm -f "$out/site.json"
+fi
 mkdir -p "$out/wisp"
 cp "$runtime/embed/wisp/client.mjs" "$runtime/embed/wisp/protocol.mjs" "$out/wisp/"
 mkdir -p "$out/vendor/xterm"

@@ -50,12 +50,14 @@ worker.onmessage = ({data}) => {
 };
 worker.onerror = event => say(`vmia: ${event.message || 'the worker failed to start'}`, true);
 
-// ?wisp=wss://RELAY/ (refactor/40-wisp.md): the guest's network goes through that Wisp relay;
-// without it the guest has none. Only ws: and wss: URLs are taken. ?dns=RULES is the shell's
-// --dns (core/net/dns.h), in place of the relay's default.
+// The guest's network (refactor/40-wisp.md) goes through a Wisp relay: the site's default, which
+// site.json names when the page was built with one (tools/build_web.sh --wisp), or ?wisp=wss://RELAY/
+// in its place; ?wisp=off: none. Without either the guest has no network. Only ws: and wss: URLs
+// are taken. ?dns=RULES is the shell's --dns (core/net/dns.h), in place of the relay's default.
 const query = new URLSearchParams(location.search);
-const wisp = query.get('wisp');
-const relay = wisp && /^wss?:\/\/[^\s]+$/i.test(wisp) ? wisp : undefined;
+const site = await fetch('site.json', {cache: 'no-cache'}).then(r => (r.ok ? r.json() : {})).catch(() => ({}));
+const wisp = query.has('wisp') ? query.get('wisp') : site.wisp;
+const relay = typeof wisp === 'string' && /^wss?:\/\/[^\s]+$/i.test(wisp) ? wisp : undefined;
 const dns = query.get('dns') || undefined;
 say('Loading vmia.wasm and the root file system…');
 // ?aot=off: every block in the interpreter (worker.mjs), to compare.
