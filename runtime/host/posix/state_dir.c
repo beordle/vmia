@@ -1,26 +1,21 @@
 // The state directory's files on a POSIX host (core/instance/launch.h, refactor/31-cli.md
-// section 2.1): directories; an image's files, written as the command line reads them from its
-// archive, never through a symbolic link; and the default environment's image fetched with curl,
-// which a POSIX host has no interface of its own for (HTTPS needs TLS). Embedding the image in the
-// executable (vmia compile) is what replaces the fetch; until then a host without curl is told to
-// fetch the archive itself and import it.
+// section 2.1): directories; a file written whole or not at all (a download, which core/fetch
+// fetches: refactor/34-fetch.md); an image's files, written as the command line reads them from
+// its archive, never through a symbolic link.
 
 #include "core/instance/launch.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
-#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
-extern char **environ;
 
 int instance_path_exists(const char *path) {
     struct stat status;
@@ -52,38 +47,67 @@ int instance_make_directory(const char *path) {
     return 0;
 }
 
-// Runs the host program argv[0], found in the caller's PATH, and waits for it. Returns its exit
-// status, 127 when it cannot be started, or -1 when it died of a signal.
-static int run_tool(char *const argv[]) {
-    pid_t child;
-    int error = posix_spawnp(&child, argv[0], NULL, NULL, argv, environ);
-    if (error) return 127;
-    int status;
-    while (waitpid(child, &status, 0) < 0)
-        if (errno != EINTR) return -1;
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-}
-
 // A name next to `path` for its contents while they are made: this process's own.
 static int partial_name(const char *path, char *out, size_t size) {
     return snprintf(out, size, "%s.partial-%ld", path, (long)getpid()) < (int)size ? 0 : -1;
 }
 
-int instance_fetch(const char *url, const char *file) {
-    char partial[4096];
-    if (partial_name(file, partial, sizeof(partial))) {
-        fprintf(stderr, "vmia: %s: the path is too long\n", file);
-        return INSTANCE_FAILED;
+struct InstanceFile {
+    int fd;
+    char path[4096], partial[4096];
+};
+
+InstanceFile *instance_file_begin(const char *path) {
+    InstanceFile *file = calloc(1, sizeof(*file));
+    if (!file) {
+        fputs("vmia: out of memory\n", stderr);
+        return NULL;
     }
-    char *argv[] = {"curl", "--fail", "--silent", "--show-error", "--location", "--proto", "=https",
-                    "--output", partial, (char *)url, NULL};
-    int status = run_tool(argv);
-    if (!status && !rename(partial, file)) return 0;
-    unlink(partial);
-    if (status == 127)
-        fprintf(stderr, "vmia: cannot fetch %s: curl is not installed. Fetch it yourself and run vmia import FILE\n", url);
-    else fprintf(stderr, "vmia: cannot fetch %s\n", url);
-    return INSTANCE_FAILED;
+    if (snprintf(file->path, sizeof(file->path), "%s", path) >= (int)sizeof(file->path) ||
+        partial_name(path, file->partial, sizeof(file->partial))) {
+        fprintf(stderr, "vmia: %s: the path is too long\n", path);
+        free(file);
+        return NULL;
+    }
+    file->fd = open(file->partial, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (file->fd < 0) {
+        fprintf(stderr, "vmia: cannot write %s: %s\n", file->partial, strerror(errno));
+        free(file);
+        return NULL;
+    }
+    return file;
+}
+
+int instance_file_write(InstanceFile *file, const void *data, size_t size) {
+    const char *bytes = data;
+    while (size) {
+        ssize_t written = write(file->fd, bytes, size);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) {
+            fprintf(stderr, "vmia: cannot write %s: %s\n", file->partial, written < 0 ? strerror(errno) : "no room");
+            return INSTANCE_FAILED;
+        }
+        bytes += written;
+        size -= (size_t)written;
+    }
+    return 0;
+}
+
+int instance_file_commit(InstanceFile *file) {
+    int failed = close(file->fd) || rename(file->partial, file->path);
+    if (failed) {
+        fprintf(stderr, "vmia: cannot write %s: %s\n", file->path, strerror(errno));
+        unlink(file->partial);
+    }
+    free(file);
+    return failed ? INSTANCE_FAILED : 0;
+}
+
+void instance_file_abort(InstanceFile *file) {
+    if (!file) return;
+    close(file->fd);
+    unlink(file->partial);
+    free(file);
 }
 
 static int remove_one(const char *path, const struct stat *status, int kind, struct FTW *walk) {

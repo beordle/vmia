@@ -81,6 +81,18 @@ host/posix/poll_wait.c wake_key host  the wake-ups of host waits
 host/posix/poll_wait.c wake_lock host  guards the pipes that wake this host process's polls
 host/posix/poll_wait.c wake_once host  the wake-ups of host waits
 host/posix/poll_wait.c wake_pipes host  the pipes that wake this host process's polls
+third_party/mbedtls/library/aesni.c c host  Mbed TLS: whether the CPU has AES-NI, probed once (fetching, refactor/34-fetch.md)
+third_party/mbedtls/library/aesni.c done host  Mbed TLS: that the probe of AES-NI was made
+third_party/mbedtls/library/cipher.c supported_init host  Mbed TLS: that its list of ciphers was made, once
+third_party/mbedtls/library/cipher_wrap.c mbedtls_cipher_supported host  Mbed TLS: its list of ciphers, made once
+third_party/mbedtls/library/ecp.c ecp_supported_grp_id host  Mbed TLS: its list of curves, made once
+third_party/mbedtls/library/ecp.c init_done host  Mbed TLS: that its list of curves was made
+third_party/mbedtls/library/entropy_poll.c mbedtls_platform_dev_random host  Mbed TLS: the name of the random device, which vmia never changes
+third_party/mbedtls/library/psa_crypto.c global_data host  Mbed TLS: PSA cryptography's state, started and ended by each fetch of the command line, before any guest runs
+third_party/mbedtls/library/psa_crypto.c psa_interruptible_max_ops host  Mbed TLS: PSA's operation budget, which vmia never changes
+third_party/mbedtls/library/psa_crypto_slot_management.c global_data host  Mbed TLS: PSA's key slots, a fetch's
+third_party/mbedtls/library/ssl_ciphersuites.c supported_ciphersuites host  Mbed TLS: its list of cipher suites, made once
+third_party/mbedtls/library/ssl_ciphersuites.c supported_init host  Mbed TLS: that its list of cipher suites was made
 third_party/zstd/zstd_decoder.c g_debuglevel host  zstd's debugging level (upstream's lib/common/debug.c), which vmia never changes
 worker/linux_x86_64.c guest_isa instance  the instruction set the guest is held to
 worker/linux_x86_64.c host_words host  futex words of host memory

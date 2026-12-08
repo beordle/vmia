@@ -4,11 +4,13 @@
 
 #include "environment.h"
 
+#include "core/fetch/fetch.h"
 #include "core/instance/launch.h"
 #include "core/util/archive.h"
 #include "core/util/sha256.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // Whether the file `path` has the SHA-256 `expected` (hexadecimal). Says why not on stderr.
@@ -73,6 +75,40 @@ static int unpack(const char *path, const char *directory) {
     return instance_tree_commit(tree);
 }
 
+enum { ARCHIVE_BYTES_MAX = 1u << 30 }; // an image's archive, at most
+
+// An environment variable's value, or NULL when it is not set or empty.
+static const char *setting(const char *upper, const char *lower) {
+    const char *value = getenv(lower);
+    if (!value || !*value) value = getenv(upper);
+    return value && *value ? value : NULL;
+}
+
+static int file_write(void *file, const void *data, size_t size) { return instance_file_write(file, data, size); }
+
+// Fetches `url` into the file `path`, which appears whole or not at all. The caller's network
+// settings are the conventional variables (refactor/34-fetch.md, section 5): the proxy (HTTPS_PROXY,
+// NO_PROXY, either case) and the trusted roots (SSL_CERT_FILE, SSL_CERT_DIR); else the host's own.
+static int download(const char *url, const char *path) {
+    InstanceFile *file = instance_file_begin(path);
+    if (!file) return INSTANCE_FAILED;
+    FetchSettings settings = {
+        .https_proxy = setting("HTTPS_PROXY", "https_proxy"),
+        .no_proxy = setting("NO_PROXY", "no_proxy"),
+        .roots_file = setting("SSL_CERT_FILE", "SSL_CERT_FILE"),
+        .roots_directory = setting("SSL_CERT_DIR", "SSL_CERT_DIR"),
+        .max_bytes = ARCHIVE_BYTES_MAX,
+    };
+    ByteSink sink = {file_write, file};
+    char message[1024];
+    if (fetch_url(&settings, url, &sink, message, sizeof(message))) {
+        fprintf(stderr, "vmia: cannot fetch %s: %s\nvmia: fetch the archive yourself and run vmia import FILE\n", url, message);
+        instance_file_abort(file);
+        return INSTANCE_FAILED;
+    }
+    return instance_file_commit(file);
+}
+
 // Fetches the pinned archive of `platform`, checks it, and unpacks it as the image.
 static int fetch_image(const DefaultEnvironment *environment, const char *platform) {
     const DefaultArchive *archive = default_environment_archive(platform);
@@ -86,7 +122,7 @@ static int fetch_image(const DefaultEnvironment *environment, const char *platfo
         return INSTANCE_FAILED;
     }
     fprintf(stderr, "vmia: the default environment is not installed: fetching %s\n", archive->url);
-    if (instance_make_directory(environment->downloads) || instance_fetch(archive->url, file)) return INSTANCE_FAILED;
+    if (instance_make_directory(environment->downloads) || download(archive->url, file)) return INSTANCE_FAILED;
     int status = digest_matches(file, archive->sha256) ? unpack(file, environment->root) : INSTANCE_FAILED;
     remove(file);
     return status;

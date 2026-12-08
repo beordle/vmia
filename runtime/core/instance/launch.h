@@ -61,9 +61,16 @@ const char *instance_default_state_dir(char *buffer, size_t size);
 int instance_path_exists(const char *path);
 // Makes the directory `path` and the ones above it that are missing, private to this user.
 int instance_make_directory(const char *path);
-// Fetches `url` into the file `file`, which appears whole or not at all, with the host's own means
-// (and so the host's network settings, not the guest's --egress). The caller checks what came.
-int instance_fetch(const char *url, const char *file);
+
+// A file written whole or not at all (a download: refactor/34-fetch.md): its bytes go to a name
+// beside `path` that is this process's own, which instance_file_commit renames to `path`, replacing
+// what was there; instance_file_abort removes it. begin returns NULL, and the others
+// INSTANCE_FAILED, with why on stderr; commit and abort free the file either way.
+typedef struct InstanceFile InstanceFile;
+InstanceFile *instance_file_begin(const char *path);
+int instance_file_write(InstanceFile *file, const void *data, size_t size);
+int instance_file_commit(InstanceFile *file);
+void instance_file_abort(InstanceFile *file);
 
 // An image's files written into a directory (refactor/31-cli.md, section 2.1): the command line
 // reads the archive (core/util/archive.h) and gives its entries, one after the other, to the host,
