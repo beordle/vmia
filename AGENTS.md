@@ -143,7 +143,7 @@ those.
 
 The command line is one program on every host (`runtime/refactor/31-cli.md`): `cli/main.c`, with
 each host behind `core/instance/launch.h`. On macOS `vmia` is also the worker of its instances
-(`host/darwin/launch.c`, `instance_role`), started with a start record (`host/darwin/worker_start.h`)
+(`host/darwin/launch.c`, `instance_role`), started with a start record (`core/instance/worker_start.h`)
 and no environment; what macOS does not take yet it refuses, and 31-cli.md lists.
 
 `runtime/sources.txt` lists every compilation unit; a new `.c` file must be added there.

@@ -502,9 +502,10 @@ int64_t windows_image_mmap(const WindowsLoader *loader, WindowsImage *image, Gue
 
 int windows_image_open_program(const WindowsLoader *loader, const WindowsWorkerOptions *options, KernelFiles *files,
                                KernelBuiltinMounts *vfs, KernelProgram *program) {
-    if (options->cwd && kernel_files_chdir(files, options->cwd)) return -LINUX_ENOTDIR;
-    int error = kernel_exec_search(files, options->argv[0], options->argc, options->argv, options->envc,
-                                 options->environment, &program->exec);
+    const WorkerStart *start = &options->start;
+    if (start->cwd && kernel_files_chdir(files, start->cwd)) return -LINUX_ENOTDIR;
+    int error = kernel_exec_search(files, start->argv.items[0], start->argv.count, (char *const *)start->argv.items,
+                                 start->env.count, (char *const *)start->env.items, &program->exec);
     if (!error) error = kernel_program_prepare(files, loader->machine, program);
     if (!error) kernel_program_show(vfs, program);
     return error;

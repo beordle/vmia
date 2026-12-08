@@ -850,6 +850,7 @@ int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, 
         kernel_cred_start(&current_thread->task);
     }
     memory->objects = root.process.instance->objects;
+    darwin_futex_share(root.process.instance->futexes);
     root.process.instance->unix_host_handle = unix_host_handle;
     root.process.instance->open_handle = open_held_handle;
     if (!restoring) kernel_wake_service_arm(&shared_instance.wake, 1);
@@ -1982,7 +1983,14 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
         return mremap_guest(args);
     }
     case GUEST_MEMFD_CREATE: return memfd_create_guest(args[0], args[1]);
-    case GUEST_BRK: return (int64_t)current()->brk;
+    case GUEST_BRK: {
+        // core/mm's heap, from the end of the program's image, in the memory it keeps; a program in
+        // the host's own memory (at fixed addresses, window_memory.h) has a heap that does not move.
+        DarwinGuestProcess *self = current();
+        if (!memory_managed()) return (int64_t)self->brk;
+        MmSpace space = memory_space();
+        return (int64_t)mm_brk(&space, self->image_base + self->image_size, &self->brk, args[0]);
+    }
     case GUEST_FORK: {
         // A copy of the process: core runs a vfork as one here (GuestHost.clone_fs_vfork).
         const uint64_t fork_flags = KERNEL_CLONE_PARENT_SETTID | KERNEL_CLONE_CHILD_SETTID |

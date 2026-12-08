@@ -677,15 +677,15 @@ description generation has retired. UDP cleanup can probe whether the host addre
 them to the instance's first process, which enters each in the instance's loopback table
 (`KERNEL_LOOPBACK_PUBLISH`) before its program runs, and so before any fork; a restore publishes
 what its own command line names, since a snapshot keeps none. A setting it cannot use stops it
-before the guest runs (status 125). The Linux, Windows x64 and macOS workers do this alike: on Windows the
-ports travel in the worker's options (`WindowsWorkerOptions.publish`), and the launcher gives the
-AppContainer its network capabilities when any port is published, even with `--egress deny`, so
-that host clients can connect. Under wine `tests/net/run.sh` (`net-published`) checks it; on a
-real Windows it has not run, and whether a host client on `127.0.0.1` reaches a listener in an
-AppContainer without a loopback exemption is not known (`--sandbox none` does not ask). On macOS
-the ports travel in the start record (`publish`, host/darwin/worker_start.h) of the instance's
-first worker, not of an exec'd one, and `darwin_guest_init` enters them; compiled only, not run on
-a Mac. The Windows ARM64 worker does not publish.
+before the guest runs (status 125). The Linux, Windows x64 and macOS workers do this alike. On
+Windows and macOS the ports travel in the start record of the instance's first worker
+(`WorkerStart.publish`, core/instance/worker_start.h), not of an exec'd one or another member of a
+restored session. The Windows launcher gives the AppContainer its network capabilities when any
+port is published, even with `--egress deny`, so that host clients can connect. Under wine
+`tests/net/run.sh` (`net-published`) checks it; on a real Windows it has not run, and whether a
+host client on `127.0.0.1` reaches a listener in an AppContainer without a loopback exemption is
+not known (`--sandbox none` does not ask). On macOS `darwin_guest_init` enters them; compiled only,
+not run on a Mac. The Windows ARM64 worker does not publish.
 
 A guest socket that binds a published guest port on an address the host reaches (the wildcard or
 eth0's address, not `127.0.0.1`, as with Docker) binds its host socket at the published host
