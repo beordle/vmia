@@ -683,10 +683,19 @@ description generation has retired. UDP cleanup can probe whether the host addre
 
 ### Published ports
 
-A launcher may publish ports, as `docker run -p` does: `[ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]`
-(`kernel_loopback_parse_publish`; the address defaults to `0.0.0.0`). The Linux worker takes a
-comma-separated list in `ELFRUN_PUBLISH`; a setting it cannot use stops it before the guest runs
-(status 125). The Windows launcher has no option for it yet.
+`vmia run -p` publishes ports, as `docker run -p` does: `[ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]`
+(`kernel_loopback_parse_publish`; the address defaults to `0.0.0.0`). `RunSpec.publish` carries
+them to the instance's first process, which enters each in the instance's loopback table
+(`KERNEL_LOOPBACK_PUBLISH`) before its program runs, and so before any fork; a restore publishes
+what its own command line names, since a snapshot keeps none. A setting it cannot use stops it
+before the guest runs (status 125). The Linux and Windows x64 workers do this alike: on Windows the
+ports travel in the worker's options (`WindowsWorkerOptions.publish`), and the launcher gives the
+AppContainer its network capabilities when any port is published, even with `--egress deny`, so
+that host clients can connect. Under wine `tests/net/run.sh` (`net-published`) checks it; on a
+real Windows it has not run, and whether a host client on `127.0.0.1` reaches a listener in an
+AppContainer without a loopback exemption is not known (`--sandbox none` does not ask). The
+Windows ARM64 worker and macOS do not publish: macOS's guest sockets are the host's own, at their
+guest ports (`instance->loopback` is NULL there), so `-p` would need a forwarder or the table.
 
 A guest socket that binds a published guest port on an address the host reaches (the wildcard or
 eth0's address, not `127.0.0.1`, as with Docker) binds its host socket at the published host

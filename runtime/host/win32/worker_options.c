@@ -7,8 +7,8 @@
 // The section holds a Header and then NUL-terminated UTF-8 strings, in this order: the working
 // directory, the trace setting, the egress setting, the CPU baseline, the broker's pipe, the
 // instruction policy, the snapshot's remapped mounts, the DNS rules and the user; then the mounts'
-// guest paths, argv, the environment and the debugging switches (the guest window among them:
-// --debug window, core/instance/window_setting.h). One of the first nine that is absent is written
+// guest paths, argv, the environment, the debugging switches (the guest window among them:
+// --debug window, core/instance/window_setting.h) and the published ports. One of the first nine that is absent is written
 // empty, and the flags say which are present.
 enum {
     OPTION_CWD = 1,
@@ -41,6 +41,7 @@ typedef struct {
     uint32_t argc;
     uint32_t envc;
     uint32_t debugc;
+    uint32_t publishc;
     uint32_t snapshot_index;
 } Header;
 
@@ -90,6 +91,8 @@ static int each_string(const WindowsWorkerOptions *options, int (*visit)(void *,
         if (!visit(context, options->environment[index])) return 0;
     for (size_t index = 0; index < options->debugc; ++index)
         if (!visit(context, options->debug[index])) return 0;
+    for (size_t index = 0; index < options->publishc; ++index)
+        if (!visit(context, options->publish[index])) return 0;
     return 1;
 }
 
@@ -112,6 +115,7 @@ static int write_string(void *context, const char *text) {
 HANDLE windows_worker_options_write(const WindowsWorkerOptions *options, DWORD *error) {
     *error = ERROR_SUCCESS;
     if (options->argc > UINT32_MAX || options->envc > UINT32_MAX || options->debugc > UINT32_MAX ||
+        options->publishc > UINT32_MAX ||
         options->mount_count > WINDOWS_WORKER_MOUNTS) {
         *error = ERROR_INVALID_PARAMETER;
         return NULL;
@@ -140,6 +144,7 @@ HANDLE windows_worker_options_write(const WindowsWorkerOptions *options, DWORD *
             .argc = (uint32_t)options->argc,
             .envc = (uint32_t)options->envc,
             .debugc = (uint32_t)options->debugc,
+            .publishc = (uint32_t)options->publishc,
             .snapshot_index = options->snapshot_index,
         };
         for (size_t index = 0; index < options->mount_count; ++index) {
@@ -180,17 +185,18 @@ static DWORD read_view(const unsigned char *view, SIZE_T mapped, WindowsWorkerOp
     const char *end = (const char *)view + header.size;
     size_t text_bytes = (size_t)(end - strings);
     // Every string takes at least its NUL, so the counts are bounded by the section's size.
-    uint64_t listed = (uint64_t)header.argc + header.envc + header.debugc;
+    uint64_t listed = (uint64_t)header.argc + header.envc + header.debugc + header.publishc;
     if (listed > text_bytes) return ERROR_INVALID_DATA;
     size_t count = FIXED_STRINGS + header.mount_count + (size_t)listed;
 
-    // One allocation: the tables of argv, the environment and the switches, then the strings.
-    size_t tables = ((size_t)listed + 3) * sizeof(char *);
+    // One allocation: the tables of argv, the environment, the switches and the ports, then the strings.
+    size_t tables = ((size_t)listed + 4) * sizeof(char *);
     unsigned char *storage = malloc(tables + text_bytes);
     if (!storage) return ERROR_NOT_ENOUGH_MEMORY;
     char **argv = (char **)storage;
     char **environment = argv + header.argc + 1;
     char **debug = environment + header.envc + 1;
+    char **publish = debug + header.debugc + 1;
     char *text = (char *)storage + tables;
     memcpy(text, strings, text_bytes);
     const char *cursor = text, *text_end = text + text_bytes;
@@ -206,11 +212,13 @@ static DWORD read_view(const unsigned char *view, SIZE_T mapped, WindowsWorkerOp
         else if ((at -= FIXED_STRINGS) < header.mount_count) mount_paths[at] = string;
         else if ((at -= header.mount_count) < header.argc) argv[at] = (char *)string;
         else if ((at -= header.argc) < header.envc) environment[at] = (char *)string;
-        else debug[at - header.envc] = (char *)string;
+        else if ((at -= header.envc) < header.debugc) debug[at] = (char *)string;
+        else publish[at - header.debugc] = (char *)string;
     }
     argv[header.argc] = NULL;
     environment[header.envc] = NULL;
     debug[header.debugc] = NULL;
+    publish[header.publishc] = NULL;
     *options = (WindowsWorkerOptions){
         .rootfs = handle_from(header.handles[HANDLE_ROOTFS]),
         .rootfs_writable = (header.flags & OPTION_ROOTFS_WRITABLE) != 0,
@@ -233,6 +241,8 @@ static DWORD read_view(const unsigned char *view, SIZE_T mapped, WindowsWorkerOp
         .allow_setuid = (header.flags & OPTION_ALLOW_SETUID) != 0,
         .debugc = header.debugc,
         .debug = debug,
+        .publishc = header.publishc,
+        .publish = publish,
         .snapshot = handle_from(header.handles[HANDLE_SNAPSHOT]),
         .snapshot_index = header.snapshot_index,
         .control = handle_from(header.handles[HANDLE_CONTROL]),
@@ -263,8 +273,8 @@ DWORD windows_worker_options_read(HANDLE section, WindowsWorkerOptions *options)
 void windows_worker_options_free(WindowsWorkerOptions *options) {
     // read_view's allocation starts with argv's table.
     free(options->argv);
-    options->argv = options->environment = options->debug = NULL;
-    options->argc = options->envc = options->debugc = 0;
+    options->argv = options->environment = options->debug = options->publish = NULL;
+    options->argc = options->envc = options->debugc = options->publishc = 0;
 }
 
 void windows_worker_ready(HANDLE ready) {

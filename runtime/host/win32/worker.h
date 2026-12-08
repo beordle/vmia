@@ -62,6 +62,10 @@ typedef struct {
     // The debugging switches (--debug, core/util/debug_options.h), each "KEY" or "KEY=VALUE".
     size_t debugc;
     char **debug;
+    // The ports the instance publishes (-p, core/net/loopback.h), each "[ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]"
+    // as kernel_loopback_parse_publish takes it. The first process of the instance publishes them.
+    size_t publishc;
+    char **publish;
     // Snapshots (refactor/11-snapshot.md). `snapshot` is one to continue, read-only, in place of
     // a program: the arguments and environment are then absent, as the snapshot has them. `remap`
     // lists the mounts that stand for the snapshot's whatever they are

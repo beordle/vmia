@@ -38,9 +38,10 @@ proxy="socks5://guest%20user:p%40ss%3Aword@127.0.0.1:$socks_port"
 http_proxy="http://guest%20user:p%40ss%3Aword@127.0.0.1:$http_proxy_port"
 
 # guest NAME SETTING PROGRAM ARG...: runs PROGRAM with egress SETTING, and the DNS rules in $dns
-# (--dns; none when empty, the setting's default when "default"); its output goes to
-# OUT_DIR/NAME.out, and its exit status to $status.
+# (--dns; none when empty, the setting's default when "default") and the options in $options; its
+# output goes to OUT_DIR/NAME.out, and its exit status to $status.
 dns=
+options=
 windows_path() { printf 'Z:%s' "$1" | tr / '\\'; }
 guest() {
     name=$1 setting=$2
@@ -49,12 +50,12 @@ guest() {
     if [ "$kind" = linux ]; then
         set -- --root / "$@"
         [ "$dns" = default ] || set -- --dns "$dns" "$@"
-        # shellcheck disable=SC2086 # NET_RUN_OPTIONS: options without spaces (--debug window=1)
-        timeout 60 "$worker" run ${NET_RUN_OPTIONS:-} --egress "$setting" "$@" >"$out/$name.out" 2>&1 </dev/null || status=$?
+        # shellcheck disable=SC2086 # NET_RUN_OPTIONS and $options: options without spaces (--debug window=1)
+        timeout 60 "$worker" run ${NET_RUN_OPTIONS:-} $options --egress "$setting" "$@" >"$out/$name.out" 2>&1 </dev/null || status=$?
     else
         # As tools/wine_smoke.sh runs the worker: on a terminal, with only what the run needs.
         command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='${WINEPREFIX:-$out/wineprefix}' WINEDEBUG=-all"
-        command="$command '${WINE:-wine}' '$(windows_path "$worker")' run --egress '$setting'"
+        command="$command '${WINE:-wine}' '$(windows_path "$worker")' run $options --egress '$setting'"
         if [ "$dns" != default ]; then command="$command --dns '$dns'"; fi
         # The program is a path of the guest: its directory is the guest's /t, over an empty root.
         program=$1
@@ -115,6 +116,31 @@ net auth-denied "socks5://guest%20user:wrong@127.0.0.1:$socks_port" auth-denied
 # table through the section it inherits with the process table.
 check loopback-fork 'tcp6 done' 0 "$proxy" "$out/loopback" all
 net denied deny denied
+# A published port (-p, refactor/10-network.md): a host process reaches the guest's listener at the
+# host port, and the guest sees it come from the gateway. Each worker has the instance's loopback
+# table publish it; tests/linux/run.sh also checks that an unpublished port is refused.
+"${CC:-cc}" -O1 "$here/../linux/loopback.c" -o "$out/loopback_host"
+host_port=$("$out/loopback_host" free-port)
+options="-p $host_port:8082"
+rm -f "$out/published.out"
+guest published "$proxy" "$out/loopback" serve 8082 &
+serving=$!
+options=
+tries=0
+until grep -q listening "$out/published.out" 2>/dev/null || [ "$tries" -ge 300 ]; do
+    sleep 0.1
+    tries=$((tries + 1))
+done
+connected=$("$out/loopback_host" connect "$host_port" 2>&1 || true)
+wait "$serving" || true
+if [ "$connected" = 'connect: served' ] && grep -q '^served 10\.0\.2\.2:[0-9]*$' "$out/published.out"; then
+    passed=$((passed + 1))
+    printf 'net-published: ok\n'
+else
+    printf 'net-published: FAILED (the host saw "%s")\n' "$connected"
+    sed 's/^/    /' "$out/published.out" | tail -n 20
+    failed="$failed published"
+fi
 
 # DNS strategies (core/net/dns.h). logged NAME LINE: the server must have logged LINE.
 logged() {

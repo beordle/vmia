@@ -47,6 +47,7 @@
 #include "core/task/vdso.h"
 #include "core/task/vfork.h"
 #include "../core/fs/builtin.h"
+#include "core/net/loopback.h"
 #include "core/net/socket.h"
 #include "../core/net/unix_socket.h"
 
@@ -172,7 +173,7 @@ static const char *const sandboxes[] = {"appcontainer", "none", NULL};
 const RunHost instance_host = {
     .platform = "linux/amd64", .sandboxes = sandboxes,
     .empty_root = true, .detach = true, .audio = true, .serial = true, .exec = true,
-    .snapshot = true,
+    .snapshot = true, .publish = true,
 };
 
 // The switches this process was started with, as its children take them (ForkProcess.debug):
@@ -2387,6 +2388,20 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
     return 0;
 }
 
+// The ports the host may reach the guest's sockets at (-p), as docker -p takes them, in the
+// instance's loopback table (core/net/loopback.h), which its every process shares. NULL, or what
+// is wrong.
+static const char *publish_ports(const WindowsWorkerOptions *options) {
+    Instance *instance = &worker.instance.local.instance;
+    for (size_t index = 0; index < options->publishc; ++index) {
+        KernelLoopbackName name;
+        if (kernel_loopback_parse_publish(options->publish[index], &name) ||
+            instance->loopback(instance, KERNEL_LOOPBACK_PUBLISH, &name, &name))
+            return "-p must be [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp], with each guest port once";
+    }
+    return NULL;
+}
+
 // Continues the process the snapshot `options->snapshot` holds. Returns only if it cannot.
 // Mirror: worker/win32_aarch64.c:restore_guest
 static int restore_guest(WorkerProcess *self, const WindowsWorkerOptions *options) {
@@ -2399,6 +2414,9 @@ static int restore_guest(WorkerProcess *self, const WindowsWorkerOptions *option
         .futex_words = &self->futex_words, .mounts = &worker.mounts};
     if (windows_instance_open(&worker.instance, options->instance, options->broker, &member, &kernel_block_hooks))
         return reject("cannot set up the process's instance");
+    // A snapshot keeps no published ports: the restore publishes what its command line names.
+    const char *ports = publish_ports(options);
+    if (ports) return reject(ports);
     const WindowsSnapshotProcess *process = snapshot_of(self);
     if (windows_snapshot_join(options->instance, process, options->control != INVALID_HANDLE_VALUE))
         return reject("cannot join the session checkpoint coordinator");
@@ -2504,6 +2522,8 @@ static int start_guest(WorkerProcess *self, const WindowsWorkerOptions *options)
     // The instance first: its processes share the program's image (core/task/image.h), and the
     // translations of its code, in banks this process makes (shared_banks).
     if (join_instance(self, options->instance, options->broker, 0)) return reject("cannot set up the process's instance");
+    const char *ports = publish_ports(options); // before the program, and so before any fork
+    if (ports) return reject(ports);
     worker.share = WORKER_SHARE_CREATE;
     int error = build_first_program(self, &entry, &sp);
     if (error == -LINUX_ENOMEM) {
