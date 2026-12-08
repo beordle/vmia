@@ -291,16 +291,54 @@ static int host_share(const MmSpace *view, uint64_t start, uint64_t size, unsign
     return 0;
 }
 
+// A window of `size` bytes (a multiple of WASM_SPACE_ALIGN), not zeroed: each mapping writes its own
+// bytes (host_map). NULL without memory.
+static unsigned char *window_new(uint64_t size) {
+    return aligned_alloc(WASM_SPACE_ALIGN, (size_t)size); // at most WASM_SPACE_MOST: a size_t
+}
+
+// The window reaches `high` or more ("Growing"): twice as large, or as large as `high` asks where twice
+// is not enough or there is no memory for it.
+static int grow(WasmSpace *space, uint64_t high) {
+    if (high <= space->high) return 0;
+    const uint64_t mask = WASM_SPACE_ALIGN - 1;
+    if (high > WASM_SPACE_MOST) return -LINUX_ENOMEM;
+    uint64_t least = (high + mask) & ~mask, size = space->high * 2;
+    if (size > WASM_SPACE_MOST) size = WASM_SPACE_MOST;
+    unsigned char *base = size > least ? window_new(size) : NULL;
+    if (!base) base = window_new(size = least);
+    if (!base) return -LINUX_ENOMEM;
+    // What is mapped keeps its bytes; the rest of the window holds nothing yet.
+    const GuestMemory *memory = &space->memory;
+    for (size_t i = 0; i < memory->region_count; ++i)
+        memcpy(base + memory->regions[i].start.value, space->base + memory->regions[i].start.value,
+               (size_t)memory->regions[i].size);
+    if (memory->stack.size)
+        memcpy(base + memory->stack.start.value, space->base + memory->stack.start.value, (size_t)memory->stack.size);
+    free(space->base);
+    space->base = base;
+    space->window = (GuestWindow){.base = (uintptr_t)base, .size = size};
+    space->high = size;
+    return 0;
+}
+
+static int host_grow(const MmSpace *view, uint64_t high, MmSpace *grown) {
+    WasmSpace *space = space_of(view);
+    int error = grow(space, high);
+    if (error) return error;
+    *grown = wasm_space_view(space);
+    return 0;
+}
+
 static const MmHost wasm_host = {
     .map = host_map, .unmap = host_unmap, .protect = host_protect, .advise = host_advise, .move = host_move,
-    .share = host_share,
+    .share = host_share, .grow = host_grow,
     .file_granule = 4096,
 };
 
 int wasm_space_init(WasmSpace *space, size_t page_size) {
     *space = (WasmSpace){0};
-    // Not zeroed: each mapping writes its own bytes (host_map).
-    space->base = aligned_alloc(65536, (size_t)WASM_SPACE_BYTES);
+    space->base = window_new(WASM_SPACE_BYTES);
     if (!space->base) return -LINUX_ENOMEM;
     space->window = (GuestWindow){.base = (uintptr_t)space->base, .size = WASM_SPACE_BYTES};
     space->memory = (GuestMemory){.page_size = page_size, .window = &space->window};
