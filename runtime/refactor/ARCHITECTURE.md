@@ -319,8 +319,9 @@ another thread sent, a fault of the instruction, the end another thread's execve
 when a fault the guest cannot take ends the process, is decided once, in
 `core/task/guest_thread.h` (`kernel_thread_syscall_end`, `kernel_thread_safe_point`,
 `kernel_thread_die`). The host gives only `KernelThreadHost`: end the calling thread, the host
-process, the host process of a signal, and a vfork child with a wait status. The Linux and
-Windows workers call it; the engines report faults as `KernelGuestFault` (`core/guest.h`).
+process, the host process of a signal, and a vfork child with a wait status. Every worker
+calls it (Linux, Windows x64 and ARM64, macOS AArch64 and x86-64); both engines hand their safe
+points to the host with the fault as `KernelGuestFault` (`core/guest.h`) and know no signal.
 
 **The process table.** Every guest-visible process and thread id comes from one table per
 instance (`core/process_table.h`, scope `KSCOPE_INSTANCE`): pids and tids, parents, process

@@ -10,6 +10,7 @@
 #include "core/task/seccomp.h"
 #include "core/task/vdso.h"
 #include "core/task/vfork.h"
+#include "core/task/guest_thread.h"
 #include "core/host_memory.h"
 #include "core/instance/object.h"
 #include "darwin_guest.h"
@@ -76,7 +77,7 @@ typedef struct DarwinThread {
     int fault_host_signal;
     unsigned fault_esr;
     // A fault the guest cannot take, of a process that ends alone: it ends the process at the safe
-    // point it was left for (raise_window_fault).
+    // point it was left for (safe_point).
     int fault_fatal;
     // Where the guest goes on after the system call the thread is in (a fork child's first thread
     // starts there).
@@ -684,7 +685,7 @@ static void report_stats(void) {
     dprintf(engine.diagnostic_fd, "vmia shadow %s\n", line);
 }
 
-static _Noreturn void end_alone(DarwinThread *state, int signal);
+static const KernelThreadHost thread_host;
 
 // The guest cannot go on (AArch64ShadowHost.fatal, called without the engine's lock): the process dies
 // as of `linux_sig`, the host process with it unless the process ends alone.
@@ -695,7 +696,7 @@ static void fatal_guest_stop(uint64_t guest_pc, uint64_t fault_addr, int linux_s
     DarwinThread *state = running_thread();
     if (state && ends_alone(state->thread.task.process)) {
         kernel_lock_acquire(&state->thread.task, KSYS_LOCK_SIGNAL);
-        end_alone(state, linux_sig);
+        kernel_thread_die(&thread_host, &state->thread.task, linux_sig);
     }
     report_stats();
     darwin_host_end(128 + linux_sig);
@@ -1017,28 +1018,39 @@ static _Noreturn void exit_thread(DarwinThread *state, int status) {
     pthread_exit(NULL);
 }
 
-// The guest process of `state` ends alone with `signal` (its wait status), as a fault it cannot
-// take or an exit_group ends it: its other threads end as they reach the kernel, and this one now.
-// With the SIGNAL class's locks held.
-static _Noreturn void end_alone(DarwinThread *state, int signal) {
-    KernelProcess *process = process_of(state->thread.task.process)->process;
-    kernel_process_end_request(process, signal);
-    kernel_process_end_apply(process);
-    exit_thread(state, signal);
+static DarwinThread *thread_of_task(KernelTask *task) {
+    return (DarwinThread *)(void *)((char *)task - offsetof(DarwinThread, thread.task));
 }
 
-// AArch64ShadowHost.ended: at its safe point, under its SIGNAL locks, the thread's process ends it
-// (another thread's execve, or the process's end alone).
-static void end_at_safe_point(AArch64ThreadState *state) __attribute__((noreturn));
-static void end_at_safe_point(AArch64ThreadState *state) { exit_thread((DarwinThread *)state, 0); }
-
-// The calling thread's system call ends it: with what the call held let go of and the SIGNAL class
-// taken, as exit_thread wants.
-static _Noreturn void end_from_syscall(DarwinThread *state, int status) {
-    kernel_lock_release(&state->thread.task);
-    kernel_lock_acquire(&state->thread.task, KSYS_LOCK_SIGNAL);
-    exit_thread(state, status);
+// KernelThreadHost (core/task/guest_thread.h): how a thread of this engine ends, or its process.
+__attribute__((noreturn)) static void thread_exit(KernelTask *task, int status) {
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL); // as exit_thread wants
+    exit_thread(thread_of_task(task), status);
 }
+
+__attribute__((noreturn)) static void process_exit(KernelTask *task, int status) {
+    (void)task;
+    darwin_guest_on_exit(status);
+    report_stats();
+    darwin_host_end(status);
+}
+
+__attribute__((noreturn)) static void process_dies(KernelTask *task, int signal) {
+    (void)task;
+    terminate_by_signal(signal);
+}
+
+// The inline vfork child the thread runs ends with wait status `status`, in the table alone; the
+// thread is its parent's again, with the parent's registers in task->regs.
+static int64_t vfork_end(KernelTask *task, int32_t status) {
+    return finish_inline_vfork(thread_of_task(task), task->regs, 0, status);
+}
+
+static const KernelThreadHost thread_host = {.inprocess = &engine.inprocess,
+                                             .thread_exit = thread_exit,
+                                             .process_exit = process_exit,
+                                             .process_dies = process_dies,
+                                             .vfork_end = vfork_end};
 
 // The thread goes back into translated code at `pc` with no lock held; NULL when there is none.
 static uintptr_t enter_guest(FixedProcess *self, AArch64ThreadState *arch_state, uint64_t pc) {
@@ -1258,42 +1270,13 @@ syscall_exit:
         return shadow;
     }
 
-    int child_signal = kernel_vfork_killed(task->process);
-    // A vfork child that ends gives its parent back the thread under all of the locks: the calls
-    // that end one hold them already (KSYS_ENDS_VFORK), a signal's default action that killed it
-    // not.
-    if (kernel_vfork_active(task->process) && (child_signal || result.exited || call.number == 221))
-        kernel_lock_widen(task, KSYS_LOCK_ALL);
+    // An inline vfork child's execve started its program in a host process of its own (the call's
+    // result): the thread is its parent's again, under all of the locks.
     if (call.number == 221 && result.value > 0 && kernel_vfork_active(task->process)) {
+        kernel_lock_widen(task, KSYS_LOCK_ALL);
         result.value = finish_inline_vfork(state, &regs, result.value, 0);
-    } else if ((result.exited || child_signal) && kernel_vfork_active(task->process)) {
-        result.value = finish_inline_vfork(state, &regs, 0, child_signal ? child_signal : ((int)result.value & 255) << 8);
-        result.exited = 0;
     }
-    if (result.exited) {
-        int status = (int)result.value;
-        if (result.exited == GUEST_EXIT_PROCESS && ends_alone(task->process)) {
-            kernel_lock_release(task);
-            kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
-            end_alone(state, (status & 0xff) << 8); // exit_group of a process that ends alone
-        }
-        if (result.exited == GUEST_EXIT_PROCESS) {
-            darwin_guest_on_exit(status);
-            report_stats();
-            darwin_host_end(status);
-        }
-        end_from_syscall(state, status);
-    }
-
-    // The engine answers some calls itself: the registers go to core/ whoever answered.
-    task->regs = &regs;
-    if (kernel_syscall_exit(task, call.number, result.value))
-        kernel_signal_park(task, &regs); // the process is frozen (kernel_signal_freeze)
-    task->regs = NULL;
-    // A signal's default action ended its process alone (kernel_process_end_apply), or another
-    // thread's execve ends it.
-    if (task->exiting) end_from_syscall(state, 0);
-    kernel_lock_release(task);
+    kernel_thread_syscall_end(&thread_host, task, &call, result, 0);
     next_pc = aarch64_shadow_load_context(arch_state, &regs);
     uintptr_t shadow = enter_guest(self, arch_state, next_pc);
     if (!shadow) fatal_guest_stop(next_pc, next_pc, SIGSEGV, "invalid continuation PC");
@@ -1366,23 +1349,32 @@ static void classify_fault(const GuestMemory *memory, int sig, unsigned esr, uin
     }
 }
 
-// AArch64ShadowHost.fault: a fault of a guest window's thread at its safe point, at the guest's
-// address (aarch64_shadow_fault_address), which says what Linux raises.
-static void raise_window_fault(AArch64ThreadState *arch_state, int signal, int code, uint64_t guest_address) {
+// AArch64ShadowHost.safe_point: core's (kernel_thread_safe_point). A fault of a guest window's
+// thread comes at the guest's address (aarch64_shadow_fault_address), which says what Linux raises
+// (classify_fault, under the SIGNAL class's locks the safe point holds on); one the guest cannot
+// take ends its process, which ends alone (fn_signal_handler).
+static void safe_point(AArch64ThreadState *arch_state, GuestContext *regs, const KernelGuestFault *fault) {
     DarwinThread *state = (DarwinThread *)arch_state;
-    if (state->fault_fatal) { // its process ends alone, and with it this thread, past the safe point
-        KernelProcess *process = process_of(state->thread.task.process)->process;
-        kernel_process_end_request(process, state->fault_fatal);
-        kernel_process_end_apply(process);
-        state->fault_fatal = 0;
-        return;
+    KernelTask *task = &state->thread.task;
+    kernel_current = task;
+    KernelGuestFault raised;
+    if (fault) {
+        raised = *fault;
+        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+        if (state->fault_fatal) {
+            raised.signal = state->fault_fatal;
+            raised.precise = 0;
+        } else if (state->fault_host_signal) {
+            int signal = raised.signal, code = raised.code;
+            classify_fault(&process_of(task->process)->space->memory, state->fault_host_signal, state->fault_esr,
+                           raised.address, &signal, &code);
+            raised.signal = signal;
+            raised.code = code;
+        }
+        state->fault_fatal = state->fault_host_signal = 0;
+        fault = &raised;
     }
-    if (state->fault_host_signal)
-        classify_fault(&process_of(state->thread.task.process)->space->memory, state->fault_host_signal,
-                       state->fault_esr, guest_address, &signal, &code);
-    state->fault_host_signal = 0;
-    LinuxSignalfdSiginfo fault = {.ssi_signo = (uint32_t)signal, .ssi_code = code, .ssi_addr = guest_address};
-    kernel_signal_post(state->thread.task.process, &state->thread.task, HOST_SIGNAL_THREAD, &fault);
+    kernel_thread_safe_point(&thread_host, task, regs, fault);
 }
 
 static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
@@ -1422,7 +1414,7 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
             !(task->signal_mask & UINT64_C(1) << (linux_sig - 1))) {
             if (darwin_space_window(self->space)) {
                 // Its guest address is the engine's to find, from the instruction and the guest's
-                // registers, at the safe point the thread goes to (raise_window_fault).
+                // registers, at the safe point the thread goes to (safe_point).
                 state->fault_host_signal = sig;
                 state->fault_esr = esr;
                 aarch64_shadow_defer_fault(&state->arch, linux_sig, code, raw_addr);
@@ -1569,7 +1561,6 @@ static void init_host(FixedProcess *self) {
     self->host.memory = &self->space->memory;
     self->host.fixed_bias = &self->fixed_bias;
     self->host.window = darwin_space_window(self->space);
-    self->host.fault = self->host.window ? raise_window_fault : NULL;
 }
 
 static int start_engine(DarwinGuestSpace *space, int diagnostic_fd, int trace) {
@@ -1583,7 +1574,7 @@ static int start_engine(DarwinGuestSpace *space, int diagnostic_fd, int trace) {
     engine.active = 1;
     engine.watch_enabled = !debug_option("shadow-unchecked");
     shadow_host.watch = engine.watch_enabled;
-    shadow_host.ended = end_at_safe_point;
+    shadow_host.safe_point = safe_point;
     // A host that cannot generate code (host_abilities.h; iOS, or macOS without allow-jit) gives
     // the engine no code to allocate, write or patch: the one place the engine learns it
     // (refactor/32-no-jit.md, section 4.1): it selects the threaded tier then.

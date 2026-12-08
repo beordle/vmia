@@ -181,27 +181,26 @@ static void fatal_signal(uint64_t guest_pc, uint64_t address, int signal, const 
     fatal_stop(guest_pc, address, 128 + signal, reason);
 }
 
-// AArch64ShadowHost.fault: a fault of a guest window's thread at its safe point, at the guest's
-// address (aarch64_shadow_fault_address), with its kernel locks held: SIGSEGV, SEGV_ACCERR where a
-// mapping of the guest's holds the address, else SEGV_MAPERR, as Linux raises it.
-static void raise_window_fault(AArch64ThreadState *state, int signal, int code, uint64_t guest_address) {
+// AArch64ShadowHost.safe_point: the worker's (windows_guest_safe_point). A fault of a guest
+// window's thread, at the guest's address (aarch64_shadow_fault_address), is SIGSEGV with
+// SEGV_ACCERR where a mapping of the guest's holds the address, else SEGV_MAPERR, as Linux raises
+// it: the mappings are read under the SIGNAL class's locks, which the safe point holds on.
+static void safe_point(AArch64ThreadState *state, GuestContext *regs, const KernelGuestFault *fault) {
     enum { SEGV_MAPERR_ = 1, SEGV_ACCERR_ = 2 };
+    WindowsThread *owner = ((WindowsEngineThread *)state)->owner;
+    KernelGuestFault raised;
     const GuestMemory *memory = arm.space.process->memory;
-    size_t index = 0;
-    if (signal == 11)
-        code = guest_memory_region_near(memory, guest_address, &index) ||
-                       guest_address - memory->stack.start.value < memory->stack.size
-                   ? SEGV_ACCERR_
-                   : SEGV_MAPERR_;
-    LinuxSignalfdSiginfo fault = {.ssi_signo = (uint32_t)signal, .ssi_code = code, .ssi_addr = guest_address};
-    KernelTask *task = task_of_state(state);
-    kernel_signal_post(task->process, task, HOST_SIGNAL_THREAD, &fault);
-}
-
-// AArch64ShadowHost.ended: the thread ends at its safe point (KernelTask.exiting).
-static void thread_ended(AArch64ThreadState *state) __attribute__((noreturn));
-static void thread_ended(AArch64ThreadState *state) {
-    windows_guest_end_thread(((WindowsEngineThread *)state)->owner);
+    if (fault && fault->signal == 11 && memory->window) {
+        kernel_lock_acquire(task_of_state(state), KSYS_LOCK_SIGNAL);
+        size_t index = 0;
+        raised = *fault;
+        raised.code = guest_memory_region_near(memory, fault->address, &index) ||
+                              fault->address - memory->stack.start.value < memory->stack.size
+                          ? SEGV_ACCERR_
+                          : SEGV_MAPERR_;
+        fault = &raised;
+    }
+    windows_guest_safe_point(owner, regs, fault);
 }
 
 // Code translated from shared mappings is not watched yet (no protect_shared): pending a run of
@@ -226,7 +225,7 @@ static AArch64ShadowHost shadow_host = {
     .wake = wake_engine,
     .task = task_of_state,
     .fatal = fatal_signal,
-    .ended = thread_ended,
+    .safe_point = safe_point,
 };
 
 // The engine's side of the kernel's memory calls (core/task/exec_hooks.h): guest code is data to the
@@ -451,7 +450,6 @@ static WindowsEngineSpace *space_open(KernelProcess *process, WindowsInstance *i
     // A guest window's (window_memory.h): its code, its threads' x27 and SP, its faults.
     shadow_host.memory = process->memory;
     shadow_host.window = process->memory->window;
-    shadow_host.fault = shadow_host.window ? raise_window_fault : NULL;
     AArch64ShadowSpace *shadow = aarch64_shadow_init(&shadow_host);
     if (!shadow) return NULL;
     arm.space = (WindowsEngineSpace){.shadow = shadow, .process = process};

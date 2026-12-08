@@ -24,6 +24,7 @@
 #include "core/util/debug_options.h"
 #include "engine/shadow/x86_64.h"
 #include "core/task/cred.h"
+#include "core/task/guest_thread.h"
 #include "core/task/signal.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
@@ -117,24 +118,27 @@ static _Noreturn void terminate_by_signal(int signal) {
     _exit(128 + signal);
 }
 
-// X86ShadowHost.safe_point: the thread takes its signals, or the fault of its guest code.
+static const KernelThreadHost thread_host;
+
+// X86ShadowHost.safe_point: core's (kernel_thread_safe_point), with the fault of the thread's guest
+// code, if any.
 static void deliver_signal(X86ThreadState *state, const X86ShadowSignal *event) {
     X86Thread *thread = of_state(state);
     KernelTask *task = &thread->thread.task;
-    if (event && !event->precise) {
-        fprintf(stderr, "vmia: x86-64 fault inside translated code at address %#llx\n",
-                (unsigned long long)event->address);
-        terminate_by_signal(event->signal);
-    }
     GuestContext regs;
     x86_shadow_save_context(&regs, state);
     kernel_current = task;
-    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL); // the memory map for the frame, the dispositions
-    task->regs = &regs;
+    KernelGuestFault fault = {0};
     if (event) {
-        X86ShadowSignal fault = *event;
-        x86_shadow_fault_context(&regs, &fault);
+        X86ShadowSignal raised = *event;
+        if (raised.precise) x86_shadow_fault_context(&regs, &raised);
+        else
+            fprintf(stderr, "vmia: x86-64 fault inside translated code at address %#llx\n",
+                    (unsigned long long)raised.address);
+        fault = (KernelGuestFault){.signal = raised.signal, .code = raised.code, .address = raised.address,
+                                   .precise = raised.precise};
         size_t index;
+        lock_memory(NULL);
         if (fault.signal == 7 && fault.code == 2 && mm_find_region(&worker.memory, fault.address, &index) &&
             !(worker.memory.regions[index].permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC))) {
             // Darwin can report BUS_ADRERR on a protected mapping, where Linux reports
@@ -143,13 +147,9 @@ static void deliver_signal(X86ThreadState *state, const X86ShadowSignal *event) 
             fault.code = 2;
             regs.error |= 1;
         }
-        kernel_signal_fault(task, fault.signal, fault.code, fault.address);
-    } else {
-        kernel_signal_deliver(task);
+        unlock_memory(NULL);
     }
-    kernel_signal_park(task, &regs); // the process is frozen for a snapshot (kernel_signal_freeze)
-    task->regs = NULL;
-    kernel_lock_release(task);
+    kernel_thread_safe_point(&thread_host, task, &regs, event ? &fault : NULL);
     x86_shadow_load_context(state, &regs);
 }
 
@@ -282,6 +282,36 @@ static void end_thread(X86Thread *thread, int status) {
     siglongjmp(thread->exit, 1);
 }
 
+static X86Thread *thread_of_task(KernelTask *task) {
+    return (X86Thread *)(void *)((char *)task - offsetof(X86Thread, thread.task));
+}
+
+// KernelThreadHost (core/task/guest_thread.h): how a thread of this worker ends, or its process. Its
+// one guest process is the host process's (no KernelInprocess), and a vfork child is a host fork.
+__attribute__((noreturn)) static void thread_exit(KernelTask *task, int status) {
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL); // as end_thread wants
+    end_thread(thread_of_task(task), status);
+    abort(); // end_thread does not return
+}
+
+__attribute__((noreturn)) static void process_exit(KernelTask *task, int status) {
+    (void)task;
+    darwin_guest_on_exit(status);
+    _exit(status);
+}
+
+__attribute__((noreturn)) static void process_dies(KernelTask *task, int signal) {
+    (void)task;
+    terminate_by_signal(signal);
+}
+
+static KernelInprocess *const no_inprocess = NULL;
+
+static const KernelThreadHost thread_host = {.inprocess = &no_inprocess,
+                                             .thread_exit = thread_exit,
+                                             .process_exit = process_exit,
+                                             .process_dies = process_dies};
+
 // ---- System calls -----------------------------------------------------------------------------------
 
 static int64_t operation(KernelTask *current, GuestOperation op, const uint64_t args[6]) {
@@ -338,20 +368,8 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
         forked_child = 0;
         fork_child_returns(thread, &call, &regs);
     }
-    if (result.exited) {
-        if (result.exited == GUEST_EXIT_PROCESS) {
-            darwin_guest_on_exit((int)result.value);
-            _exit((int)result.value);
-        }
-        kernel_lock_release(task);
-        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
-        end_thread(thread, (int)result.value);
-    }
-    task->regs = &regs;
-    if (kernel_syscall_exit(task, call.number, result.value))
-        kernel_signal_park(task, &regs); // the process is frozen for a snapshot (kernel_signal_freeze)
-    kernel_lock_release(task);
-    task->regs = NULL;
+    // An execve replaced the program: the thread starts it, and its signals wait for it there.
+    kernel_thread_syscall_end(&thread_host, task, &call, result, worker.exec_pending);
     if (worker.exec_pending) {
         worker.exec_pending = 0;
         x86_shadow_thread_exit(state);

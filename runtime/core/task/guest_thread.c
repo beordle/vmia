@@ -37,13 +37,22 @@ static void end_killed_vfork(const KernelThreadHost *host, KernelTask *task, Gue
 
 void kernel_thread_syscall_end(const KernelThreadHost *host, KernelTask *task, const GuestSyscall *call,
                                GuestSyscallResult result, int replaced) {
-    // A vfork child's exit holds every lock: it ends, and the thread is the parent's again.
-    if (result.exited && kernel_vfork_active(task->process))
+    // A vfork child's exit: it ends under every lock, and the thread is the parent's again, its
+    // registers the call's.
+    if (result.exited && kernel_vfork_active(task->process)) {
+        kernel_lock_widen(task, KSYS_LOCK_ALL);
+        task->regs = call->regs;
         result = (GuestSyscallResult){.value = host->vfork_end(task, (int32_t)(((uint32_t)result.value & 0xff) << 8))};
-    if (!result.exited && !replaced && kernel_syscall_exit(task, call->number, result.value)) {
-        if (kernel_vfork_killed(task->process)) end_killed_vfork(host, task, call->regs);
-        kernel_signal_park(task, call->regs); // the process is frozen (kernel_signal_freeze)
-        // A signal's default action ended this guest process alone (kernel_process_end_apply).
+    }
+    if (!result.exited && !replaced) {
+        task->regs = call->regs; // whoever answered the call: the dispatcher, or the engine itself
+        if (kernel_syscall_exit(task, call->number, result.value)) {
+            if (kernel_vfork_killed(task->process)) end_killed_vfork(host, task, call->regs);
+            kernel_signal_park(task, call->regs); // the process is frozen (kernel_signal_freeze)
+        }
+        task->regs = NULL;
+        // A signal's default action ended this guest process alone (kernel_process_end_apply), or
+        // another thread's execve ends the thread (kernel_exec_end_threads).
         if (task->exiting) result = (GuestSyscallResult){.exited = GUEST_EXIT_THREAD};
     }
     kernel_lock_release(task);

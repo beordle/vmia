@@ -1219,21 +1219,21 @@ uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t
     }
     lock_engine(engine);
     aarch64_shadow_leave_locked(state);
-    unlock_engine(engine);
-    // Out of translated code, the thread is the kernel's: under its locks, not the engine's.
-    KernelTask *task = engine->host->task(state);
-    aarch64_shadow_kernel_lock(task);
     // A fault the worker left here (aarch64_shadow_defer_fault), with the guest's registers in the
-    // state now: its address the guest's.
-    int fault = state->fault_signal;
-    if (fault) {
+    // state now: its address the guest's, read from guest code under the host's lock.
+    KernelGuestFault fault = {.signal = state->fault_signal};
+    if (fault.signal) {
         state->fault_signal = 0;
-        uint64_t address = aarch64_shadow_fault_address(engine, state, guest_pc, state->fault_address);
-        if (engine->host->fault) engine->host->fault(state, fault, state->fault_code, address);
+        fault.code = state->fault_code;
+        fault.address = aarch64_shadow_fault_address(engine, state, guest_pc, state->fault_address);
+        fault.precise = 1;
     }
-    guest_pc = aarch64_shadow_safe_point(task, state, guest_pc);
-    if (engine->host->ended && task->exiting) engine->host->ended(state);
-    kernel_lock_release(task);
+    unlock_engine(engine);
+    // Out of translated code, the thread is the kernel's.
+    GuestContext regs;
+    aarch64_shadow_save_context(&regs, state, guest_pc);
+    engine->host->safe_point(state, &regs, fault.signal ? &fault : NULL);
+    guest_pc = aarch64_shadow_load_context(state, &regs);
     lock_engine(engine);
     uintptr_t shadow = aarch64_shadow_enter_locked(engine, state, guest_pc);
     engine->host->unlock();
@@ -1246,21 +1246,27 @@ uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_p
     uint64_t pc = guest_pc + 4; // FN_TRAP_SYNC: leaving dropped what the thread named: on after the barrier
     lock_engine(engine);
     aarch64_shadow_leave_locked(state);
-    int resumes = kind == FN_TRAP_SYNC;
-    if (!resumes) {
+    if (kind == FN_TRAP_ILLEGAL) {
+        // An instruction the guest's CPU model lacks: SIGILL with ILL_ILLOPN and si_addr at it, its
+        // handler entered with the registers as they were before it, as Linux's force_sig_fault
+        // does for an undefined instruction.
+        enum { ILL_ILLOPN_ = 2 };
         unlock_engine(engine);
-        resumes = !aarch64_shadow_trap_signal(engine->host->task(state), state, guest_pc, kind, &pc);
+        GuestContext regs;
+        aarch64_shadow_save_context(&regs, state, guest_pc);
+        KernelGuestFault fault = {.signal = LINUX_SIGILL_, .code = ILL_ILLOPN_, .address = guest_pc, .precise = 1};
+        engine->host->safe_point(state, &regs, &fault);
+        pc = aarch64_shadow_load_context(state, &regs);
         lock_engine(engine);
     }
+    int resumes = kind == FN_TRAP_SYNC || kind == FN_TRAP_ILLEGAL;
     uintptr_t shadow = resumes ? aarch64_shadow_enter_locked(engine, state, pc) : 0;
     engine->host->unlock();
     if (shadow) return shadow;
     if (kind == FN_TRAP_SYNC) engine->host->fatal(guest_pc + 4, guest_pc + 4, LINUX_SIGSEGV_, "invalid instruction fetch");
-    if (kind == FN_TRAP_ILLEGAL && resumes) engine->host->fatal(pc, pc, LINUX_SIGSEGV_, "invalid signal handler PC");
+    if (kind == FN_TRAP_ILLEGAL) engine->host->fatal(pc, pc, LINUX_SIGSEGV_, "invalid signal handler PC");
     if (kind == FN_TRAP_RAW_SVC) engine->host->fatal(guest_pc, 0, LINUX_SIGILL_, "expected Linux SVC");
     if (kind == FN_TRAP_BRK) engine->host->fatal(guest_pc, guest_pc, LINUX_SIGTRAP_, "guest BRK");
-    if (kind == FN_TRAP_ILLEGAL)
-        engine->host->fatal(guest_pc, guest_pc, LINUX_SIGILL_, "an instruction the guest's CPU lacks");
     engine->host->fatal(guest_pc, guest_pc, LINUX_SIGILL_, "unsupported instruction");
 }
 
