@@ -3,6 +3,7 @@
 #include "cpu_state.h"
 #include "x87.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 static const char *slot_name(uint32_t offset) {
@@ -56,6 +57,34 @@ void x86_cpu_state_init(X86CpuState *s, const X86CpuEnv *env) {
     memcpy(s->fx + X86_FX_MXCSR, &mxcsr, sizeof mxcsr);
     memcpy(s->fx + X86_FX_MXCSR + 4, &mxcsr_mask, sizeof mxcsr_mask);
     s->env = env;
+}
+
+void x86_cpu_state_set_env(X86CpuState *s, const X86CpuEnv *env) { s->env = env; }
+
+int x86_cpu_state_restore(X86CpuState *s, GuestContext *ctx, unsigned char xsave[576], const X86CpuEnv *env,
+                          const GuestAbi *abi, const unsigned char *encoded, size_t encoded_size,
+                          uint64_t fs_base, uint64_t gs_base) {
+    enum { USER_CS_ = 0x33, USER_SS_ = 0x2b, XSAVE_X87_SSE_ = 3, ENOTSUP_ = 95, XSTATE_HDR_OFF = 4 + 18 * 8 };
+    x86_cpu_state_init(s, env);
+    memset(xsave, 0, 576);
+    *ctx = (GuestContext){.xsave = xsave, .xsave_size = 576, .xsave_features = XSAVE_X87_SSE_,
+                          .cs = USER_CS_, .ss = USER_SS_};
+    int err = abi->context_decode(ctx, encoded, encoded_size);
+    if (err == -ENOTSUP_ && encoded_size >= XSTATE_HDR_OFF + 8 + 512) {
+        // Host-side AVX bits in XSTATE_BV on an x86-64-v2 guest snapshot: trim to legacy x87/SSE.
+        unsigned char *trimmed = malloc(encoded_size);
+        if (trimmed) {
+            memcpy(trimmed, encoded, encoded_size);
+            memset(trimmed + XSTATE_HDR_OFF, 0, 8);
+            err = abi->context_decode(ctx, trimmed, encoded_size);
+            free(trimmed);
+        }
+    }
+    if (err) return err;
+    x86_cpu_state_load(s, ctx);
+    s->fs_base = fs_base;
+    s->gs_base = gs_base;
+    return 0;
 }
 
 uint64_t x86_cpu_state_rflags(const X86CpuState *s) {

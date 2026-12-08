@@ -86,12 +86,12 @@
 #include "host/wasm/gl.h"
 #include "engine/aot/ir_wasm.h"
 #include "engine/shadow/share_aot.h"
-#include "host/wasm/events.h"
+#include "host/nommu/events.h"
 #include "core/snapshot/snapshot.h"
 #include "host/wasm/memory.h"
-#include "host/wasm/snapshot_lazy.h"
-#include "host/wasm/guest_stdio.h"
-#include "host/wasm/host_system.h"
+#include "host/nommu/snapshot_lazy.h"
+#include "host/nommu/guest_stdio.h"
+#include "host/nommu/host_system.h"
 #include "host/wasm/net_look.h"
 
 #include <stdatomic.h>
@@ -2031,27 +2031,13 @@ static int restore_wasm_snapshot(WasmProcess *self, const RunSpec *spec) {
 
     for (size_t i = 0; i < ctx.threads.count; ++i) {
         WasmThread *t = ctx.threads.threads[i].thread;
-        t->regs = (GuestContext){.xsave = t->xsave, .xsave_size = sizeof(t->xsave),
-                                 .xsave_features = XSAVE_X87_SSE, .cs = USER_CS, .ss = USER_SS};
-        int dec_err = guest_abi_x86_64.context_decode(&t->regs, ctx.threads.threads[i].regs,
-                                                      ctx.threads.threads[i].regs_size);
-        if (dec_err == -LINUX_ENOTSUP && ctx.threads.threads[i].regs_size >= 4 + 18 * 8 + 8 + 512) {
-            // Host-side AVX bits in XSTATE_BV on an x86-64-v2 guest snapshot: the guest CPU model
-            // was already verified <= x86-64-v2, so only the 512-byte legacy x87/SSE state applies.
-            unsigned char *trimmed = malloc(ctx.threads.threads[i].regs_size);
-            if (trimmed) {
-                memcpy(trimmed, ctx.threads.threads[i].regs, ctx.threads.threads[i].regs_size);
-                memset(trimmed + 4 + 18 * 8, 0, 8);
-                dec_err = guest_abi_x86_64.context_decode(&t->regs, trimmed, ctx.threads.threads[i].regs_size);
-                free(trimmed);
-            }
-        }
+        int dec_err = x86_cpu_state_restore(&t->s, &t->regs, t->xsave, &worker.env, &guest_abi_x86_64,
+                                            ctx.threads.threads[i].regs, ctx.threads.threads[i].regs_size,
+                                            t->s.fs_base, ctx.threads.threads[i].gs_base);
         if (dec_err) {
             kernel_snapshot_threads_release(&ctx.threads);
             return fail("cannot decode snapshot thread registers");
         }
-        load_regs(t);
-        t->s.gs_base = ctx.threads.threads[i].gs_base;
         self->live_threads++;
         kernel_task_link(&t->task);
         kernel_sched_add(&worker.sched, &t->sched, &t->task);

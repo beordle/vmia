@@ -1,10 +1,11 @@
 // The guest's standard streams on the WebAssembly host (host/wasm/guest_stdio.h).
 
-#include "host/wasm/guest_stdio.h"
+#include "host/nommu/guest_stdio.h"
 #include "core/event/pipe.h"
 #include "core/linux_errno.h"
 #include "core/tty/pty.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -153,12 +154,19 @@ int wasm_stdio_resize(WasmStdio *stdio, unsigned cols, unsigned rows) {
 }
 
 static int write_all(int fd, const char *data, size_t size) {
+#if defined(__wasm__)
     while (size) {
         ssize_t written = write(fd, data, size);
         if (written <= 0) return -1;
         data += written, size -= (size_t)written;
     }
     return 0;
+#else
+    FILE *out = fd == 2 ? stderr : stdout;
+    for (size_t i = 0; i < size; ++i) fputc((unsigned char)data[i], out);
+    fflush(out);
+    return 0;
+#endif
 }
 
 int wasm_stdio_flush(WasmStdio *stdio) {

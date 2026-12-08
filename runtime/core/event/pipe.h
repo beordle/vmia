@@ -3,11 +3,16 @@
 
 #include "core/fd/fd_table.h"
 #include "core/event/waiter.h"
+#include "core/instance/instance_limits.h"
+
+#ifndef HOST_PIPE_MAX_CAPACITY
+#define HOST_PIPE_MAX_CAPACITY (1024 * 1024)
+#endif
 
 enum {
     KERNEL_PIPE_CAP = 65536,
     KERNEL_PIPE_BUF = 4096,
-    KERNEL_PIPE_MAX_CAPACITY = 1024 * 1024,
+    KERNEL_PIPE_MAX_CAPACITY = HOST_PIPE_MAX_CAPACITY,
     KERNEL_PIPE_DEFAULT_MODE = 0600,
     KERNEL_PIPEFS_MAGIC = 0x50495045,
     KERNEL_PIPEFS_MOUNT_ID = INT32_MAX, // Anonymous pipes live outside the path mount table.
