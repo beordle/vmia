@@ -3,10 +3,13 @@
 
 // A process's timers (refactor/31-timers.md): ITIMER_REAL (setitimer, getitimer, alarm) and the
 // POSIX timers (timer_create and the rest), as Linux's kernel/time/itimer.c and posix-timers.c
-// keep them. They are the process's own (KernelProcess.timers), made at the first use. A timer
-// thread of the process (HostThread.start) sleeps until the earliest expiry and posts each
-// timer's signal there, as the kernel would: core picks the receiving thread and interrupts it
-// (kernel_signal_post), as it does for SIGCHLD.
+// keep them. They are the process's own (KernelProcess.timers), made at the first use. What drives
+// them posts each timer's signal at its expiry, as the kernel would: core picks the receiving
+// thread and interrupts it (kernel_signal_post), as it does for SIGCHLD. Under 1:1 that is a timer
+// thread of the process (HostThread.start), which sleeps until the earliest expiry; under M:1
+// (KernelProcess.sched, core/sched/sched.h) an entry of the scheduler's time queue at the earliest
+// expiry, which posts between two slices and needs no thread. The two differ only in how they wait
+// (refactor/36-scheduler.md, section 3).
 //
 // A vfork child is a process of its own, as on Linux (CLONE_VM without CLONE_THREAD): it starts
 // with no timers, may set its own while it runs in its parent's memory, and keeps ITIMER_REAL across
@@ -51,9 +54,10 @@ void kernel_timers_on_exec(struct KernelProcess *process);
 // The process ends: its timers stop, and its timer thread ends.
 void kernel_timers_release(struct KernelProcess *process);
 // The process's memory is about to go while its host process goes on (a vfork child the parent's
-// thread leaves): its timers stop, and once the timer thread has ended they are freed. `waiter`, the
-// thread that waits, lets go of its locks meanwhile (kernel_block_begin): the timer thread may be
-// waiting for them to post.
+// thread leaves, an in-process child that ended, core/task/inprocess.h): its timers stop, and once
+// the timer thread has ended (at once under M:1) they are freed. `waiter`, the thread that waits,
+// lets go of its locks meanwhile (kernel_block_begin): the timer thread may be waiting for them to
+// post. NULL for a caller that holds none.
 void kernel_timers_end(struct KernelProcess *process, struct KernelTask *waiter);
 // In a host process the host's fork made, which has no timer thread: process `from`'s timers
 // become `to`'s, whose own copy goes (kernel_vfork_become: a vfork child becomes the new host

@@ -118,6 +118,9 @@ typedef struct {
     const char *const *sandboxes; // the values of --sandbox, the default first, ended by NULL
     // An empty root in memory: the image `scratch`, and a restore that names no root.
     bool empty_root;
+    // Images by name (`vmia run IMAGE ...`): the host finds the image the name gives, and says when
+    // it has none of that name. The WebAssembly host's are what its embedder hands it.
+    bool images;
     bool cache_policy; // --root and -v take cache=
     bool publish;      // -p
     bool detach;       // -d

@@ -17,6 +17,11 @@
 //           thaw releases them, and they finish.
 //   execve: execve parks while the other threads (in guest code, in a futex wait, in a pipe-like
 //           wait) end, then finishes; nothing they waited with is left.
+//   timers: the process's timers (core/task/timer.h) are an entry of the time queue, with no
+//           thread: ITIMER_REAL ends a pause with EINTR, a periodic POSIX timer's signals are
+//           taken by sigtimedwait in turn, a deleted one posts no more, and none is left queued
+//           as the process ends.
+//   watches: a word watch fires once its word moves, between two slices, and not before.
 
 #include "check.h"
 #include "instance.h"
@@ -32,6 +37,7 @@
 #include "core/task/signal.h"
 #include "core/task/sys_signal.h"
 #include "core/task/sys_task.h"
+#include "core/task/timer.h"
 
 #include <stdatomic.h>
 #include <string.h>
@@ -39,6 +45,9 @@
 
 enum { PID = 300, MS = 1000000, HOST_FD = 7, SIGUSR1_ = 10 };
 enum { NR_SENDTO = 44, NR_RECVFROM = 45, NR_NANOSLEEP = 35, NR_EXECVE = 59, NR_FUTEX = 202 };
+enum { NR_RT_SIGPROCMASK = 14, NR_PAUSE = 34, NR_SETITIMER = 38, NR_RT_SIGTIMEDWAIT = 128, NR_TIMER_CREATE = 222,
+       NR_TIMER_SETTIME = 223, NR_TIMER_DELETE = 226 };
+enum { SIGUSR2_ = 12, SIGALRM_ = 14, SIG_BLOCK_ = 0, CLOCK_MONOTONIC_ = 1, SI_TIMER_ = -2 };
 enum { FUTEX_WAIT_ = 0, FUTEX_WAKE_ = 1, FUTEX_PRIVATE_ = 128 };
 
 // ---- Guest memory ---------------------------------------------------------------------------------
@@ -49,6 +58,14 @@ static struct {
     int64_t timeout[2]; // 20 ms
     char out[4][8];     // what each send sends
     char in[8][8];      // where each receive receives
+    int64_t itimer[4];  // struct itimerval: no interval, 20 ms
+    uint64_t usr2;      // a signal set of SIGUSR2
+    uint64_t blocked;   // SIGUSR2 and SIGALRM
+    int64_t wait[2];    // sigtimedwait's timeout: 200 ms
+    int32_t sigevent[16]; // struct sigevent: SIGUSR2, SIGEV_SIGNAL
+    int32_t timer_id;
+    int64_t itimerspec[4]; // every 5 ms from 5 ms on
+    int32_t info[3][32]; // what each sigtimedwait took
 } guest;
 static GuestRegion region;
 static GuestMemory memory;
@@ -296,11 +313,19 @@ static void start(void) {
     memory = (GuestMemory){.regions = &region, .region_count = 1, .page_size = 4096};
     guest.sleep[1] = 30 * MS;
     guest.timeout[1] = 20 * MS;
+    guest.itimer[3] = 20000; // it_value.tv_usec
+    guest.usr2 = UINT64_C(1) << (SIGUSR2_ - 1);
+    guest.blocked = guest.usr2 | UINT64_C(1) << (SIGALRM_ - 1);
+    guest.wait[1] = 200 * MS;
+    guest.sigevent[2] = SIGUSR2_; // sigev_signo; sigev_notify 0: SIGEV_SIGNAL
+    guest.itimerspec[1] = 5 * MS; // it_interval
+    guest.itimerspec[3] = 5 * MS; // it_value
     test_instance_start(&test, PID);
     test.process.host = &host;
     test.process.abi = &guest_abi_x86_64;
     test.process.machine = GUEST_X86_64;
     test.process.memory = &memory;
+    test.process.sched = &sched; // its timers are the time queue's
     kernel_locks_init(&test.process.locks, KERNEL_LOCKS_FINE);
     kernel_futex_init(&futexes);
     kernel_wq_init(&chan.readers);
@@ -316,6 +341,12 @@ static void start(void) {
 static void finish(void) {
     for (size_t i = 0; i < guest_count; ++i) CHECK(guests[i].ended);
     CHECK(test.process.tasks == NULL);
+    if (test.process.timers) { // the process ends: its timers go, and the time queue holds none of theirs
+        kernel_timers_release(&test.process);
+        kernel_timers_end(&test.process, NULL);
+        CHECK(test.process.timers == NULL);
+    }
+    CHECK(sched.timers == NULL);
     kernel_sched_destroy(&sched);
     kernel_wq_destroy(&chan.readers);
     kernel_local_instance_destroy(&test.local);
@@ -455,6 +486,73 @@ static void test_execve(void) {
     finish();
 }
 
+static void test_timers(void) {
+    start();
+    int64_t began = kernel_clock_monotonic_ns();
+    test.process.actions[SIGALRM_ - 1].handler = 0x1000;
+    // A: ITIMER_REAL in 20 ms, then pause, which SIGALRM ends.
+    Guest *a = guest_new((Step[]){call(NR_SETITIMER, 0, at(guest.itimer), 0, 0), call(NR_PAUSE, 0, 0, 0, 0)}, 2);
+    // B: blocks SIGUSR2 (and SIGALRM, which is A's to take), makes a POSIX timer of it every 5 ms, takes three of its signals with
+    // sigtimedwait, deletes it, and waits 30 ms for one more, which does not come.
+    Step take[3];
+    for (int i = 0; i < 3; ++i)
+        take[i] = call(NR_RT_SIGTIMEDWAIT, at(&guest.usr2), at(guest.info[i]), at(guest.wait), 8);
+    Guest *b = guest_new((Step[]){call(NR_RT_SIGPROCMASK, SIG_BLOCK_, at(&guest.blocked), 0, 8),
+                                  call(NR_TIMER_CREATE, CLOCK_MONOTONIC_, at(guest.sigevent), at(&guest.timer_id), 0),
+                                  call(NR_TIMER_SETTIME, 0, 0, at(guest.itimerspec), 0), take[0], take[1], take[2]}, 6);
+
+    kernel_sched_run(&sched);
+
+    CHECK_EQ(a->results[0], 0);
+    CHECK_EQ(a->results[1], -LINUX_EINTR);
+    CHECK(kernel_clock_monotonic_ns() - began >= 20 * MS);
+    for (int i = 0; i < 3; ++i) {
+        CHECK_EQ(b->results[3 + i], SIGUSR2_);
+        CHECK_EQ(guest.info[i][0], SIGUSR2_); // si_signo
+        CHECK_EQ(guest.info[i][2], SI_TIMER_); // si_code
+    }
+    CHECK(test.process.timers != NULL);
+    CHECK(sched.timers != NULL); // the periodic timer's entry, still queued
+
+    // The same process deletes it: nothing more comes, and the entry leaves the queue once it fires.
+    guest.wait[1] = 30 * MS;
+    Guest *c = guest_new((Step[]){call(NR_TIMER_DELETE, (uint64_t)guest.timer_id, 0, 0, 0),
+                                  call(NR_RT_SIGTIMEDWAIT, at(&guest.usr2), at(guest.info[0]), at(guest.wait), 8)}, 2);
+    c->task->signal_mask = guest.usr2;
+    kernel_signal_queue_clear(&test.process.shared_pending); // what came after B's last take
+    kernel_sched_run(&sched);
+    CHECK_EQ(c->results[0], 0);
+    CHECK_EQ(c->results[1], -LINUX_EAGAIN);
+    CHECK(host_side.slept >= 1); // the waits were the idle primitive's, not spinning
+    finish();
+}
+
+// A word watch fires between two slices once its word moves, and only then.
+static _Atomic uint32_t watched_word;
+static int watch_fired;
+static void watch_fire(KernelSchedWatch *watch) {
+    (void)watch;
+    ++watch_fired;
+}
+static void move_word(KernelSchedTimer *timer) {
+    (void)timer;
+    atomic_fetch_add(&watched_word, 1);
+}
+
+static void test_watches(void) {
+    start();
+    KernelSchedWatch watch = {0};
+    kernel_sched_watch_add(&sched, &watch, &watched_word, atomic_load(&watched_word), watch_fire);
+    KernelSchedTimer timer = {0};
+    kernel_sched_timer_add(&sched, &timer, kernel_clock_monotonic_ns() + 10 * MS, move_word);
+    guest_new((Step[]){call(NR_NANOSLEEP, at(guest.sleep), 0, 0, 0)}, 1); // 30 ms
+    kernel_sched_run(&sched);
+    CHECK_EQ(watch_fired, 1);
+    CHECK(!watch.queued);
+    CHECK(sched.watches == NULL);
+    finish();
+}
+
 // The model is the host's capability: a host that can block keeps 1:1.
 static void test_model(void) {
     CHECK_EQ(kernel_sched_model((KernelSchedCaps){.can_block = 1, .shared_memory = 1}), KERNEL_SCHED_IN_PLACE);
@@ -468,5 +566,7 @@ int main(void) {
     test_waits();
     test_freeze();
     test_execve();
+    test_timers();
+    test_watches();
     return check_result();
 }
