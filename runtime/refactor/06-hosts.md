@@ -161,7 +161,7 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 | `/tmp/elfrun-sockets.XXXXXX`（guest 的 Unix socket 的宿主名字） | `local_namespace.c` | iOS 要替代 | iOS worker 给 `state_dir`；但 `sockaddr_un` 只有 104 字节，app 容器的路径约 80 字节，放不下时服务照常运行，只是 guest 不能把 socket 绑到路径上。要么相对路径的 bind（没有查 `bindat`、`connectat` 能否用），要么 core 的 Unix socket（Linux worker 用的 `core/net/unix.c`） |
 | `/private/tmp/elfrun-run.XXXXXX`（控制 socket） | `instance.c` | 仅 macOS | — |
 | `confstr(_CS_DARWIN_USER_TEMP_DIR)`（memfd 的文件）、`TMPDIR` | `darwin_guest.c`、`host/posix/host_memory.c` | 共用 | iOS 上都是容器的 `tmp/` |
-| IOKit（串口枚举）、串口 | `serial_discovery.c`、`serial_broker.c` | 仅 macOS | iOS worker 拒绝串口；`serial_broker.c` 在 `[darwin-guest]` 里，但 iOS 上没有端口 |
+| IOKit（串口枚举）、串口 | `serial_discovery.c`、`serial_control.c`（打开与认端口在 `host/posix/serial.c`，与 Linux 共用） | 仅 macOS | iOS worker 拒绝串口；`serial_control.c` 在 `[darwin-guest]` 里，但 iOS 上没有端口 |
 | sandbox 的 entitlements（`sandbox.plist`、`codesign`） | `build.sh` | 仅 macOS | iOS 的签名和权限是 app 外壳的 |
 | `getenv("ELFRUN_*")` | `fixed_native.c`、`rootfs.c`、`core/trace.c`、`darwin_guest.c` | 共用 | iOS worker 不设，取默认值；`darwin_guest_set_settings` 给出流和网络设置后，`darwin_guest.c` 不再读环境。其余调试开关等 macOS 的命令行改用 RunSpec 时（31-cli.md）一起换 |
 
@@ -175,7 +175,7 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 - 结束：`darwin_host_end` 的钩子记下状态；读输出的线程把剩下的输出读完后调 `exited`。
 - 两个 AArch64 worker 共用的部分（引擎在内核层眼中的样子、进程内操作、第一个程序）移到了 `host/darwin/aarch64_guest.{h,c}`；macOS worker 只剩它自己的：supervisor 给的描述符、从环境读的设置、窗口和宿主 fork 的选择、快照。
 - 给外壳的 C 接口（`worker/ios_aarch64.h`；`runtime/` 里没有 Objective-C 或 Swift）：`vmia_ios_start`（RunSpec 加回调，第一个程序装好后返回）、`vmia_ios_write`、`vmia_ios_close_input`、`vmia_ios_set_terminal_size`（`TIOCSWINSZ` 加 `SIGWINCH`，经 `darwin_guest_terminal_signal`）、`vmia_ios_signal`、`vmia_ios_stop`（SIGKILL）、`vmia_ios_wait`；输出和结束经 `VmiaIosCallbacks`。
-- 从 RunSpec 取：`--root`（只读与否）、`/root` 和另一个 `-v`、程序和参数、`-e`（没有调用者的环境可传；有终端时给 `TERM`）、`--user`、`--egress`、`--dns`、`--tty`、`state_dir`（容器里的短路径）。拒绝其余（`-w`、`--cpu`、`--upper`、快照、`-p`、显示、音频、串口、`--trace`、`--debug`、`--name`），各有一句原因。
+- 从 RunSpec 取：`--root`（只读与否）、`--upper`、`-v`（与 macOS 同一张挂载表，31-cli.md"挂载"）、`-w`、程序和参数、`-e`（没有调用者的环境可传；有终端时给 `TERM`）、`--user`、`--egress`、`--dns`、`--tty`、`state_dir`（容器里的短路径）。拒绝其余（`--cpu`、快照、`-p`、显示、音频、串口、`--trace`、`--debug`、`--name`），各有一句原因。
 - 代码生成：能力按探测。设备上没有 `MAP_JIT`，引擎走线程化层（32 号文档 M1）；它还没有安全点和快照（M2），速度是 M1 的通用 gadget（M3 之前）。模拟器里 `MAP_JIT` 可能可用，那时走今天的 JIT。
 
 ### 6.4.4 验证了什么、没验证什么

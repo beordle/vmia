@@ -27,7 +27,7 @@ sh runtime/build_rosetta_macos.sh dist/vmia-x86_64   # linux/amd64, run through 
 dist/vmia-x86_64 run --root "$root" /program.elf arg
 ```
 
-The AArch64 worker is the copy of `vmia` in `ELFRuntimeWorker.app` beside it, which alone is signed into the App Sandbox; the x86-64 build is its own worker. Every run is an instance of its own over `--root` (writable unless `:ro`), with a writable `/root` and at most one `-v` volume. What macOS does not take yet (`--upper`, `-w`, `-p`, `-d`, a second `-v`, images and `vmia shell`) vmia refuses with a message, and refactor/31-cli.md lists. `vmia snapshot` needs the instance started with `--name` and `--debug checkpointable` (its first process then makes no other one); the x86-64 build does not restore. Execution requires no VM, Docker, or runtime extraction; the x86-64 build requires Rosetta.
+The AArch64 worker is the copy of `vmia` in `ELFRuntimeWorker.app` beside it, which alone is signed into the App Sandbox; the x86-64 build is its own worker. Every run is an instance of its own over `--root` (writable unless `:ro`), with `--upper`, any `-v` and `-w` as on Linux, so `vmia shell` works too; the supervisor holds the host directories and the sandboxed worker stacks them in core's mount table (refactor/31-cli.md, "挂载"). What macOS does not take yet (`-p`, `--gui`, `--audio`) vmia refuses with a message, and refactor/31-cli.md lists. `vmia snapshot` needs the instance started with `--name` and `--debug checkpointable` (its first process then makes no other one); the x86-64 build does not restore. Execution requires no VM, Docker, or runtime extraction; the x86-64 build requires Rosetta.
 
 `darwin-x86_64` shares the Linux ELF planner, initial stack, guest ABI, syscall dispatcher and x86-64 shadow engine with the other x86-64 workers, and the macOS kernel layer (`host/darwin/darwin_guest.c`) with the AArch64 worker. The Darwin adapter supplies guest mappings, executable code banks, pthread thread state and the host vector-state probe.
 
@@ -159,6 +159,12 @@ The event layer supplies `poll` and `ppoll` readiness for native FDs and eventfd
 The common devfs publishes the selected `/dev/ttyUSB0`–`ttyUSB31` and `/dev/ttyACM0`–`ttyACM31` nodes. Each open asks the instance broker for a host handle and enters the standard open-file-description lifecycle. The worker uses that handle for stream I/O and readiness. The broker opens the port without waiting for carrier and applies the requested blocking mode to subsequent I/O. It applies Linux termios and serial controls supported by the host driver. Authorization binds to the current IOKit device instance. Restart the runtime instance with an explicit mapping after unplugging and reconnecting a USB serial adapter.
 
 Linux uses the same guest ABI and test ELF against the native tty driver as a reference.
+
+The port table, its authorization and the open that checks the device is still the one authorized are `host/posix/serial.c`, shared with Linux; IOKit discovery and the modem controls stay in `host/darwin/`.
+
+### Host serial ports on Linux
+
+`vmia run --serial /dev/ttyUSB3 /dev/ttyUSB0 --root ROOT /app /dev/ttyUSB0` gives the guest the host's port under the guest's name. The host path may be a link (`/dev/serial/by-id/...`): the port is the device it names when the instance starts, known by its device number, so an adapter plugged in again keeps working. The worker opens the port itself (no broker: the Linux worker runs in no sandbox), without waiting for carrier, and the open file is a host file in serial mode (`host_serial_file`, `host/posix/host_file.h`): termios and modem requests go to the host driver unchanged, the ABI being the same, while `stat` and the terminal number are the guest's device of that name (`ttyUSBn` is 188:n, `ttyACMn` 166:n), as `/dev` lists it. A process an `execve` starts, or `vmia exec`, knows the port again by its device (`host_file_set_serials`). `tests/linux/run.sh` checks it with a host pseudo-terminal as the line (`serial_pty.py`), natively first (`serial-host`), then through the worker (`shadow-serial`).
 
 ### Host serial ports on Windows
 

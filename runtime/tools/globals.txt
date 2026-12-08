@@ -13,6 +13,8 @@ arch/x86_64/window.c x86_window_state_offset host  where the host's thread-local
 arch/x86_64/window.c x86_window_reg_slot host  where a reg window's threads keep their window words from GS (0: none)
 cli/main.c command host  the command line this host process was started with
 cli/main.c environment host  where the default environment is, which vmia shell's RunSpec points into
+cli/main.c log host  vmia run -d: the instance's log, which its RunSpec points to
+cli/main.c name host  vmia run -d: the name made for an instance started without --name
 core/fd/file_io.c none host  the byte of an empty write
 core/fd/file_lock.c table host  the flock and OFD locks of this host process's descriptions, which the guest processes it runs share as Linux's share one table
 core/fd/files.c resolve_spares host  spare path resolutions, a cache
@@ -70,12 +72,14 @@ host/linux/zygote.c start host  the zygote's start of a worker
 host/linux/zygote.c clients host  the zygote's exec clients, each waiting for the end of the process it started
 host/linux/zygote.c worker_end host  the zygote's pipe ends
 host/linux/zygote.c zygote_end host  the zygote's pipe ends
+host/posix/detach.c ready_end host  vmia run -d: the pipe that tells the waiting command the instance runs
 host/posix/dir_fs.c no_openat2 host  whether the host has openat2
 host/posix/dir_fs.c staging_serial host  names of staged files, unique in this host process
 host/posix/host_events.c file_fd host  how host events find a descriptor's host file
 host/posix/host_events.c registry host  the epoll instances of this host process, which every guest process's descriptor table names (KernelEpollRegistry); each call names its caller's table
 host/posix/host_file.c known host  host facts probed once
 host/posix/host_file.c missing host  host facts probed once
+host/posix/host_file.c serial_ports instance  the instance's serial ports (--serial), set once before its first process runs
 host/posix/poll_wait.c wake_key host  the wake-ups of host waits
 host/posix/poll_wait.c wake_lock host  guards the pipes that wake this host process's polls
 host/posix/poll_wait.c wake_once host  the wake-ups of host waits

@@ -303,6 +303,7 @@ python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$rootfs" \
 | `rootfs.fd-exec` | shell 打开 FD 3，两次启动原版 `cat` 并从同一个 FD 重定向。第一个子进程读到发行号，第二个读到 EOF | 同上 |
 | `rootfs.directory`、`rootfs.exit-status` | 在子目录读取相对路径，两次列根目录结果一致，子进程和嵌套 shell 的退出码正确 | 同上 |
 | `rootfs.broker-boundary`、`rootfs.missing-interpreter` | 根内绝对软链能解析，越界软链和 `..` 读不到宿主标记，写入失败且原文件未变。BusyBox 能启动，移除 `PT_INTERP` 指定的解释器文件后启动失败 | macOS ARM64 worker |
+| `rootfs.mounts` | 只读根上加 `--upper`、两个 `-v`（一个 `:ro`）和 `-w`：工作目录是 `-v` 的目录，改根的文件和删除都落在上层而下层不变，`:ro` 的卷写不进，`/tmp` 可写，第二次运行仍看到上层的改动 | macOS ARM64 worker |
 | `loader.dlopen`、`memory.shared-alias` | 晚加载的 `.so` 返回 `41`、`42`，共享映射互相可见、私有写入彼此隔离 | Linux 原生对照 |
 | `memory.subpage-protection` | 同一条写指令能写普通页和 16 KiB 范围内可写的 4 KiB 子页，写相邻只读子页时得到 `SIGSEGV`、`SEGV_ACCERR` 和准确的 `si_addr` | Linux 原生对照，要求 4 KiB 客机页 |
 | `memory.revoke-across-threads`、`memory.remap-across-threads` | 写线程继续执行客机代码，另一线程撤销写权限或在原地址换一份映射。写线程随后观测到新权限或新内存内容 | Linux 原生对照 |

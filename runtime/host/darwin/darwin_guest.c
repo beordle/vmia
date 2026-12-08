@@ -124,7 +124,7 @@ typedef struct DarwinHostChild {
 // table's host directories, the instance's channel, the engine, the process lock (one for all of its
 // guest processes: KERNEL_LOCKS_HOST), its host children.
 static struct {
-    ProxyFs mounts[ROOTFS_MOUNT_COUNT];
+    ProxyFs mounts[ROOTFS_MOUNT_MAX];
     KernelMount devices; // the lower layer of the kernel's /dev (darwin_devices_ops)
     int broker;
     const DarwinGuestEngine *engine;
@@ -580,7 +580,7 @@ static void broken_pipe(void) {
 // of one of the launcher's mounts and a path below it; an abstract name ("@name") goes as it is.
 // Returns 0 or a host errno, as socket.c expects.
 static int local_socket_path(enum GuestLocalOperation op, int socket, const char *path, char *name) {
-    RootfsRequest request = {.nodes = {{-1, ROOT_MOUNT}, {-1, ROOT_MOUNT}}, .paths = {path, ""}, .socket = socket};
+    RootfsRequest request = {.nodes = {{-1, 0}, {-1, 0}}, .paths = {path, ""}, .socket = socket};
     RootfsReply reply;
     int file = -1, error;
     if (op == GUEST_LOCAL_NAME) {
@@ -611,6 +611,12 @@ static int local_socket_path(enum GuestLocalOperation op, int socket, const char
     }
     if (file >= 0) close(file);
     return error;
+}
+
+// A socket at a path of the launcher's directories is the launcher's by that path; anywhere else
+// (tmpfs, an overlay of them) it is a node of the guest's own, by its inode.
+static int local_socket_by_path(const KernelMount *mount) {
+    return kernel_hostfs_lower_of(mount->ops, mount->fs, &proxy_fs_hostfs) != NULL;
 }
 
 static int local_socket_inode(enum GuestLocalOperation op, int socket, const char *path, uint64_t dev, uint64_t ino) {
@@ -775,6 +781,8 @@ static int mount_file_systems(void) {
     return 0;
 }
 
+int darwin_guest_chdir(const char *path) { return kernel_files_chdir(&root.kernel_files, path); }
+
 static int checkpointable;
 
 void darwin_guest_set_checkpointable(void) { checkpointable = 1; }
@@ -845,6 +853,7 @@ int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, 
     kernel_wake_set_receiver(&shared_instance.wake, kernel_signal_relay, &root.process);
     root.sockets = (GuestSockets){.memory = memory, .files = &root.files, .unlock = unlock_sockets, .lock = lock_sockets,
                                   .local_path = local_socket_path, .local_inode = local_socket_inode,
+                                  .local_by_path = local_socket_by_path,
                                   .kernel_files = &root.kernel_files};
     host_events_init_with_fd(&root.files, &darwin_io_hooks, darwin_file_poll_fd);
     darwin_files_init(&(DarwinFileHost){.table = &root.files, .block = &darwin_io_hooks, .broker = broker,

@@ -72,7 +72,12 @@ typedef struct {
     // made in, when this process made it.
     int unnamed;
     char *origin;
+    // A serial port the instance gave the guest (host_serial_file): the guest's port, 0 for others.
+    unsigned serial;
 } HostFile;
+
+// The instance's serial ports, by which a file another process hands over is told one (handoff_get).
+static const HostSerialConfig *serial_ports;
 
 static int64_t result_of(int64_t value) { return value < 0 ? -(int64_t)linux_errno_from_posix(errno) : value; }
 
@@ -397,6 +402,13 @@ static int64_t file_ioctl(void *object, uint32_t request, void *argument) {
 // Linux encodes it (new_encode_dev), a pseudo-terminal master's its replica's, /dev/pts/N.
 static uint32_t file_terminal(void *object, int *master) {
     HostFile *file = object;
+    if (file->serial) {
+        // The guest's device number for it, as /dev lists it: the host's may be another.
+        KernelStat status;
+        kernel_serial_stat(file->serial, &status);
+        *master = 0;
+        return (uint32_t)status.rdev;
+    }
 #ifdef __linux__
     if (!__atomic_load_n(&file->terminal_known, __ATOMIC_ACQUIRE)) {
         enum { PTMX_MAJOR = 5, PTMX_MINOR = 2, PTS_MAJOR = 136 };
@@ -797,6 +809,11 @@ static int file_stat(void *object, KernelStat *out) {
     int fd = file->fd;
     struct stat host;
     if (fstat(fd, &host)) return (int)result_of(-1);
+    if (file->serial) {
+        // A serial port is the guest's device of its name (core/fd/serial.h), as /dev says.
+        kernel_serial_stat(file->serial, out);
+        return 0;
+    }
     host_stat_to_kernel(&host, out);
     if (file->unnamed && out->nlink && host_unnamed_staged(fd)) --out->nlink; // the staging name
     if (file->has_pipe_owner) {
@@ -1559,6 +1576,7 @@ static int handoff_get(KernelFiles *files, struct Instance *instance, int64_t ha
     if (error) return error;
     host_file_note_unnamed(out, NULL);
     HostFile *file = out->metadata;
+    if (!owner) file->serial = host_serial_identify(serial_ports, file->fd);
     file->has_pipe_owner = has_pipe_owner;
     file->pipe_uid = pipe_uid;
     file->pipe_gid = pipe_gid;
@@ -1570,6 +1588,14 @@ static int handoff_get(KernelFiles *files, struct Instance *instance, int64_t ha
     }
     return 0;
 }
+
+int host_serial_file(int fd, unsigned port, const KernelBlockHooks *block, GuestFdResource *out) {
+    int error = host_file_open(fd, NULL, block, out);
+    if (!error) ((HostFile *)out->metadata)->serial = port;
+    return error;
+}
+
+void host_file_set_serials(const HostSerialConfig *config) { serial_ports = config; }
 
 const KernelHandoffFiles host_file_handoff = {.put = handoff_put, .get = handoff_get, .handle_limit = IPC_FD_LIMIT - 1};
 

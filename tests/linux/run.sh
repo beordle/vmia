@@ -1833,6 +1833,54 @@ expect_line exec-named stderr 'vmia: no running instance is named nobody-has-thi
 expect_line exec-named stdout 'unknown 125'
 expect_line exec-named stderr 'vmia: the instance ended before the process did'
 expect_line exec-named stdout 'outlived 125'
+# vmia run -d (refactor/31-cli.md, section 5.2): the command prints the instance's name and returns
+# 0 once the first process is about to run; the instance answers ps, exec and stop; what the guest
+# writes is in $VMIA_HOME/logs/NAME.log; a program that is not there is the command's own failure,
+# with vmia's message; without --name the instance has a name of its own.
+detached() {
+    $run -d --name detached --root / /bin/sh -c 'echo to-the-log; exec "$1" pause' sh "$out/smoke"
+    echo "detached $?"
+    "$vmia" ps | grep -q '^detached ' && echo listed
+    "$vmia" exec detached /bin/sh -c 'exit 5'
+    echo "exec $?"
+    tries=0
+    until grep -qx to-the-log "$VMIA_HOME/logs/detached.log"; do
+        tries=$((tries + 1))
+        [ "$tries" -le 100 ] || break
+        sleep 0.05
+    done
+    [ "$tries" -le 100 ] && echo logged
+    "$vmia" stop detached
+    echo "stop $?"
+    $run -d --root / "$out/does-not-exist"
+    echo "missing $?"
+    name=$($run -d --root / /bin/true) && case $name in vmia-????????????) echo named ;; esac
+}
+expect detached 0 detached
+expect_line detached stdout detached
+expect_line detached stdout 'detached 0'
+expect_line detached stdout listed
+expect_line detached stdout 'exec 5'
+expect_line detached stdout logged
+expect_line detached stdout 'stop 0'
+expect_line detached stderr "vmia: cannot run $out/does-not-exist: No such file or directory"
+expect_line detached stdout 'missing 125'
+expect_line detached stdout named
+# --serial HOST GUEST (core/fd/serial.h, host/posix/serial.h): a host pseudo-terminal is the line
+# (serial_pty.py plays the device), the guest's /dev/ttyUSB0 its port. The line takes the same
+# settings and carries the same bytes as it does for a native program; the port is the guest's
+# device of its name (188:0) for /dev and for an open file of it, in a process an exec started too.
+serial_line='stty -F "$1" raw -echo 115200 && stty -F "$1" speed && echo ping > "$1" && head -c 5 < "$1" && stat -L -c %F "$1"'
+if command -v python3 >/dev/null 2>&1 && command -v stty >/dev/null 2>&1; then
+    expect serial-host 0 python3 "$here/serial_pty.py" /bin/sh -c "$serial_line" sh {}
+    expect_line serial-host stdout pong
+    expect shadow-serial 0 python3 "$here/serial_pty.py" $run --root / --serial {} /dev/ttyUSB0 \
+        /bin/sh -c "$serial_line"' && stat -c %t:%T "$1" && stat -L -c %t:%T /proc/self/fd/0 < "$1"' sh /dev/ttyUSB0
+    for line in 115200 pong 'character special file' bc:0; do expect_line shadow-serial stdout "$line"; done
+    expect_line shadow-serial stdout 'bc:0' # (twice: the path and the open file)
+fi
+expect serial-guest-name 125 $run --root / --serial /dev/null /dev/ttyS0 /bin/true
+expect_line serial-guest-name stderr 'vmia: --serial /dev/null /dev/ttyS0: the guest.s port is /dev/ttyUSBn or /dev/ttyACMn'
 expect worker-usage 2 "$vmia" run
 expect worker-missing-program 125 $run --root / "$out/does-not-exist"
 

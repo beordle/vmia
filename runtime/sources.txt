@@ -208,6 +208,7 @@ host/posix/host_socket.c
 host/posix/poll_wait.c
 host/posix/waiting_call.c
 host/posix/host_file.c
+host/posix/serial.c
 host/posix/host_events.c
 host/posix/usage.c
 host/posix/dir_fs.c
@@ -322,7 +323,8 @@ host/posix/dialer_host.c
 host/darwin/instance_jobs.c
 host/darwin/instance_service.c
 host/darwin/tty_mode.c
-host/darwin/serial_broker.c
+host/darwin/serial_control.c
+host/posix/serial.c
 host/posix/host_file.c
 host/posix/usage.c
 host/posix/dir_fs.c
@@ -359,7 +361,8 @@ host/darwin/local_namespace.c
 host/darwin/instance_jobs.c
 host/darwin/instance_service.c
 host/darwin/tty_mode.c
-host/darwin/serial_broker.c
+host/darwin/serial_control.c
+host/posix/serial.c
 host/darwin/serial_discovery.c
 host/posix/ipc.c
 host/posix/dialer_host.c
@@ -373,6 +376,7 @@ host/darwin/unnamed.c
 [launch-posix]
 host/posix/state_dir.c
 host/posix/launch_client.c
+host/posix/detach.c
 
 # The command line every host shares (cli/command.h, refactor/31-cli.md): its syntax alone, with no
 # host in it. tests/cli builds it with what of core/ it fills in.

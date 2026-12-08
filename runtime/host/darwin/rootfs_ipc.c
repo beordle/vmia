@@ -226,12 +226,11 @@ static int received(const Rootfs *fs, const RootfsMessage *message, size_t bytes
     int error = unpack(fs, message, bytes, fds, count, storage, &request);
     if (error) return socket_query(message->header.query) ? error : linux_errno_from_posix(error);
     if (request.query == ROOTFS_MOUNTS) {
-        for (int mount = 0; mount < ROOTFS_MOUNT_COUNT; ++mount) {
-            reply->mounts.present |= (unsigned)fs->mounts[mount].present << mount;
-            reply->mounts.writable |= (unsigned)(fs->mounts[mount].present && fs->mounts[mount].writable) << mount;
-            reply->mounts.immutable |= (unsigned)(fs->mounts[mount].present && fs->mounts[mount].immutable) << mount;
+        reply->mounts.count = fs->count;
+        if (request.flags < fs->count) {
+            reply->mounts.flags = fs->mounts[request.flags].flags;
+            strcpy(reply->mounts.prefix, fs->mounts[request.flags].prefix);
         }
-        if (fs->mounts[VOLUME_MOUNT].present) strcpy(reply->mounts.volume, fs->volume);
         return 0;
     }
     if (socket_query(request.query)) {

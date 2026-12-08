@@ -74,6 +74,9 @@ typedef struct {
     // The launcher started the worker in no AppContainer (--sandbox none), which the worker then
     // does not require of itself or its fork children; 0: it must run in one.
     int unsandboxed;
+    // `vmia run -d` (core/instance/launch.h): the write end of a pipe where the worker says, with
+    // windows_worker_ready, that its first program is about to run or its snapshot to resume.
+    HANDLE ready;
 } WindowsWorkerOptions;
 
 // The worker's entry points, which the launcher (host/win32/launcher.c) calls. Each worker build
@@ -85,6 +88,10 @@ typedef struct {
 // Runs the guest `options` describes, in this process. Returns only on failure, with the status
 // the worker exits with.
 int windows_run_worker(const WindowsWorkerOptions *options);
+
+// One byte on `ready` (WindowsWorkerOptions.ready), which is then closed, unless it is
+// INVALID_HANDLE_VALUE: the guest is about to run. Once; a later call does nothing.
+void windows_worker_ready(HANDLE ready);
 
 // A fork child (host/win32/fork.h): rebuilds the process the snapshot in `section` describes, and
 // goes on as its child. Returns only on failure; a worker that does not fork always fails.

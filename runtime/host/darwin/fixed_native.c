@@ -1592,7 +1592,7 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
 }
 
 int fixed_native_restore(DarwinGuestSpace *memory_space, pthread_mutex_t *lock, int diagnostic_fd, int trace,
-                         int image) {
+                         int image, void (*resumed)(const void *context), const void *context) {
     struct stat status;
     if (fstat(image, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0) return 125;
     size_t size = (size_t)status.st_size;
@@ -1633,6 +1633,7 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, pthread_mutex_t *lock, 
     }
     kernel_snapshot_threads_release(&threads);
     if (darwin_guest_checkpoint_restored()) return 125;
+    if (resumed) resumed(context);
     pthread_mutex_unlock(lock);
     run_main(main_thread, main_thread->start_pc);
 }

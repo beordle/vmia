@@ -24,7 +24,7 @@
 // an open file that the sandbox keeps from the worker; the socket queries serve the guest's Unix
 // socket names (local_namespace.h).
 enum RootfsQuery {
-    ROOTFS_MOUNTS,   // which mounts exist, which of them are writable, which immutable
+    ROOTFS_MOUNTS,   // flags: a mount's index; the reply says how many there are, and that one's prefix and flags
     ROOTFS_OPEN,     // node, path, flags (KOPEN_*), mode: the open file in the reply's descriptor
     ROOTFS_STAT,     // node, path, flags (nonzero: do not follow)
     ROOTFS_STATFS,   // node, path
@@ -46,6 +46,9 @@ enum RootfsQuery {
     // target in the reply's path).
     ROOTFS_OPEN_WHOLE,
     ROOTFS_STAT_WHOLE,
+    // KernelFsOps.lookup: node, path (one name), flags (nonzero: a directory comes back as the
+    // reply's descriptor).
+    ROOTFS_LOOKUP,
     // The metadata block of a file (core/fs/hostfs.h): RECORD_READ of node, path; RECORD_FD of node,
     // which may be any open file of the mount (a marker file the worker opened); RECORD_WRITE of
     // node, path, the request's owner (flags nonzero: remove it). CHOWN: node, path, the owner's uid
@@ -67,9 +70,21 @@ enum RootfsQuery {
     ROOTFS_QUERY_COUNT,
 };
 
-enum { ROOT_MOUNT, HOME_MOUNT, TMP_MOUNT, VOLUME_MOUNT, ROOTFS_MOUNT_COUNT };
-// The longest guest path a mount of the launcher's is at (ProxyFs.prefix, with its NUL).
+// The launcher's mounts, in the order rootfs_config_from_spec makes them: the root, its upper layer
+// (--upper) when there is one, /tmp, then each -v. The worker mounts each at its prefix, but an
+// upper layer: it goes over the mount before it, which has the same prefix, as an overlay
+// (core/fs/overlayfs.h).
+enum { ROOTFS_MOUNT_MAX = 16 };
+// The longest guest path a mount of the launcher's is at (ProxyFs.prefix, with its NUL), as long
+// as a mount table's (KernelMount.prefix).
 enum { ROOTFS_PREFIX_MAX = 64 };
+// What a mount is (RootfsMount.flags, and the ROOTFS_MOUNTS reply).
+enum {
+    ROOTFS_WRITABLE = 1u << 0,
+    ROOTFS_IMMUTABLE = 1u << 1, // nothing changes it while the guest runs: the worker indexes it (core/fs/indexfs.h)
+    ROOTFS_UPPER = 1u << 2,     // the writable layer over the mount before it
+    ROOTFS_SCRATCH = 1u << 3,   // the launcher's own directory: a restore takes another (KernelFsSnapshot.rebind)
+};
 
 // A directory of one launcher mount: a host descriptor of it, or -1 for the mount's root. The
 // descriptor is borrowed for the request.
@@ -107,8 +122,9 @@ typedef struct {
             KernelOwner owner;
         } record; // RECORD_READ, RECORD_FD
         struct {
-            unsigned present, writable, immutable; // one bit per mount
-            char volume[ROOTFS_PREFIX_MAX];        // where VOLUME_MOUNT is, when it is present
+            unsigned count; // how many mounts there are
+            unsigned flags; // the asked one's (ROOTFS_WRITABLE ...), when it is one
+            char prefix[ROOTFS_PREFIX_MAX];
         } mounts;
     };
 } RootfsReply;
@@ -130,34 +146,33 @@ typedef struct LocalNamespace LocalNamespace;
 typedef struct InstanceJobs InstanceJobs;
 
 typedef struct {
-    const char *prefix; // where the guest sees it
+    char prefix[ROOTFS_PREFIX_MAX]; // where the guest sees it
+    unsigned flags;                 // ROOTFS_WRITABLE ...
     DirFs dir;
-    int present, writable;
-    int immutable; // nothing changes it while the guest runs: the worker indexes it (core/fs/indexfs.h)
 } RootfsMount;
 
 typedef struct {
-    RootfsMount mounts[ROOTFS_MOUNT_COUNT];
+    RootfsMount mounts[ROOTFS_MOUNT_MAX];
+    unsigned count;
     char scratch[64]; // broker-owned /tmp, removed at teardown
-    char volume[ROOTFS_PREFIX_MAX]; // VOLUME_MOUNT's prefix
 } Rootfs;
 
-// What an instance's guest sees of the host's directories: its root, /root (NULL: none), and one
-// more directory at a guest path of its own (NULL: none).
+// What an instance's guest sees of the host's directories: each host directory, where, and how.
+// /tmp is not one of them: rootfs_init adds it.
 typedef struct {
-    const char *root, *home;
-    int writable_root;
-    int immutable_root; // nothing changes the root while the guest runs (--root DIR:immutable)
-    const char *volume, *volume_guest;
-    int volume_writable;
+    struct {
+        const char *host, *guest;
+        unsigned flags; // ROOTFS_WRITABLE, ROOTFS_IMMUTABLE, ROOTFS_UPPER
+    } mounts[ROOTFS_MOUNT_MAX - 1];
+    unsigned count;
 } RootfsConfig;
-// The host directories of `spec` (--root, -v) as a Darwin instance holds them: its root, a
-// writable /root, and one more directory. 0, or EINVAL with why in `message`.
+// The host directories of `spec` (--root, --upper, -v) as a Darwin instance holds them. 0, or
+// EINVAL with why in `message`.
 int rootfs_config_from_spec(const RunSpec *spec, RootfsConfig *config, char *message, size_t capacity);
 
-// Mount the guest root, optional /root and volume, and /tmp. A supplied scratch directory belongs
-// to the launcher. Otherwise the broker creates and removes its own scratch directory. The root
-// is writable, or immutable, only as `config` says. Returns 0, or -1 with errno set.
+// Opens the directories of `config`, and /tmp after the root and its upper layer. A supplied
+// scratch directory belongs to the launcher. Otherwise the broker creates and removes its own
+// scratch directory. Returns 0, or -1 with errno set.
 int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_directory);
 void rootfs_destroy(Rootfs *fs);
 

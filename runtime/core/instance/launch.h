@@ -21,8 +21,23 @@ int instance_role(int argc, char **argv);
 // ended with, as a shell reports one (128 plus the signal for a death by signal), or does not
 // return and ends with that status. INSTANCE_FAILED when the instance could not start, with why
 // on stderr.
+//
+// With spec->detach (-d, refactor/31-cli.md section 5.2) the instance goes on without the caller:
+// in a session of its own, its standard input empty and its output and vmia's own in spec->log.
+// instance_run returns once the first process is about to run its program (or a restore its
+// snapshot) and the name answers, having printed the name on standard output, with 0; or, when
+// the instance could not start, what it wrote to the log on stderr, and its status.
 enum { INSTANCE_FAILED = 125 };
 int instance_run(const RunSpec *spec);
+
+// The name of the instance this process runs for -d, where the host started this process anew from
+// the command line (Windows: host/win32/launcher.c, start_detached), which the command line takes
+// over choosing one; NULL elsewhere.
+const char *instance_detached_name(void);
+
+// `size` random bytes from the host into `buffer`, such as for the name of an instance started
+// with -d and no --name. 0, or -1.
+int instance_random(void *buffer, size_t size);
 
 // Sends `command` to the instance `name` of `state_dir` over its control channel
 // (core/instance/control.h); a snapshot command's snapshot goes to `file`, whole or not at all.

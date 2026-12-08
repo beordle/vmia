@@ -24,7 +24,10 @@ const char *fixed_native_install(DarwinGuestSpace *space, const ElfImage *progra
 // Runs the guest; registers this backend's ExecHooks (core/task/exec_hooks.h).
 int fixed_native_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entry,
                      pthread_mutex_t *lock, int diagnostic_fd, int trace, int checkpoint);
-int fixed_native_restore(DarwinGuestSpace *space, pthread_mutex_t *lock, int diagnostic_fd, int trace, int image);
+// `resumed` (unless NULL) is called with `context` once the snapshot is in place, before the guest
+// goes on.
+int fixed_native_restore(DarwinGuestSpace *space, pthread_mutex_t *lock, int diagnostic_fd, int trace, int image,
+                         void (*resumed)(const void *context), const void *context);
 
 void fixed_native_reset(DarwinGuestSpace *space);
 // The address space of the guest process whose memory `process` runs in.

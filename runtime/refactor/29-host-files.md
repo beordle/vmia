@@ -277,7 +277,7 @@ launcher 的 `open` 照旧拒绝设备和 socket（`rootfs.c:97`–`98`，只交
 
 **列目录。** `read_entries` 每次一个请求，launcher 回一批（64 KiB，比本地的 8 KiB 大，摊薄往返）；`seek_entries(0)` 重新读，`rewinddir` 看到最新的内容。临时文件不要了。
 
-**并发。** 今天 `proxy_fs_ops` 没有 `concurrent`，每个文件系统调用都独占进程的表。客户端给每个线程一个请求槽（或带请求号的单通道），`hostfs` 就能是 `concurrent`。
+**并发。** `proxy_fs_ops` 现在是 `concurrent`：每个请求本来就带自己的应答 socketpair，broker 通道是 `SOCK_DGRAM`，所以线程可以同时发（31-cli.md"挂载"，为 `--upper` 的 overlay 而做）。
 
 **其余原语照搬。** `blob_get`/`blob_set` 让 macOS 有了 `chown`；`unnamed_create` 让它有了 `O_TMPFILE`；锁走实例锁表加 worker 里的宿主后备锁（4.1）。
 
@@ -474,7 +474,7 @@ typedef struct {
 3. **overlayfs、indexfs 改成可并发**（各自的状态加自己的锁，与 tmpfs 一样），FUSE 的连接本来按请求排队，也标上。属于迁移的第 1 步之前的独立一步，各平台立刻受益。
 4. `io.walk-mt` 进性能门槛：4 线程每项的时间不得高于单线程 `io.walk` 的一半。
 
-做了的（第 1、3、4 条；第 2 条随迁移第 1 步）：`exclusive_mounts` 和 `kernel_files_concurrent` 删掉，分发器只看挂载命名空间是否过期（`kernel_files_current`）；解析器进入挂载点（根、cwd、dirfd、路径分量、`..`、链接目标）、按打开文件问挂载点（`node_of`、`describe_file`）和问挂载点的 fallback 时都经 `kernel_files_may_use`（`core/fd/files.h`），不可并发的才在改动任何东西之前返回 `KERNEL_RESTART_EXCLUSIVE`；`tests/core/test_resolve.c` 的 `test_shared_calls` 逐条核对。overlayfs 不加锁（层的调用可能放开进程的锁、期间可能 fork），共享的状态都是原子的一步，对上层的改动本来就要经得起共用上层的别的进程（`overlayfs.h` 的 "Threads"），层必须可并发；indexfs 本来就无锁发布，是否可并发取决于来源（`kernel_indexfs_ops_of`：macOS 的 `proxy_fs` 一个 IPC 通道，用不可并发的那一组）；imagefs 的文件和来源标上。FUSE 没有标：条目缓存把 lookup 分两步交给打开的文件（`lookup` 再 `take_lookup`，两次拿锁），中间别的线程会把它拿走，变成 ESTALE。第 4 条字面上在这台 4 核虚拟机上做不到：原生的 `io.walk-mt` 每项只比 `io.walk` 快约 1.2 倍（宿主的 dcache 上互相争），所以门槛要的是 2 倍和原生倍数里较小的那个，再除以门槛的噪声余量 1.25（`workloads.GATE_SCALING`，`tests/perf/README.md`）。
+做了的（第 1、3、4 条；第 2 条随迁移第 1 步）：`exclusive_mounts` 和 `kernel_files_concurrent` 删掉，分发器只看挂载命名空间是否过期（`kernel_files_current`）；解析器进入挂载点（根、cwd、dirfd、路径分量、`..`、链接目标）、按打开文件问挂载点（`node_of`、`describe_file`）和问挂载点的 fallback 时都经 `kernel_files_may_use`（`core/fd/files.h`），不可并发的才在改动任何东西之前返回 `KERNEL_RESTART_EXCLUSIVE`；`tests/core/test_resolve.c` 的 `test_shared_calls` 逐条核对。overlayfs 不加锁（层的调用可能放开进程的锁、期间可能 fork），共享的状态都是原子的一步，对上层的改动本来就要经得起共用上层的别的进程（`overlayfs.h` 的 "Threads"），层必须可并发；indexfs 本来就无锁发布，是否可并发取决于来源（`kernel_indexfs_ops_of`：macOS 的 `proxy_fs` 原来不可并发，用不可并发的那一组；它标上 `concurrent` 后用可并发的）；imagefs 的文件和来源标上。FUSE 没有标：条目缓存把 lookup 分两步交给打开的文件（`lookup` 再 `take_lookup`，两次拿锁），中间别的线程会把它拿走，变成 ESTALE。第 4 条字面上在这台 4 核虚拟机上做不到：原生的 `io.walk-mt` 每项只比 `io.walk` 快约 1.2 倍（宿主的 dcache 上互相争），所以门槛要的是 2 倍和原生倍数里较小的那个，再除以门槛的噪声余量 1.25（`workloads.GATE_SCALING`，`tests/perf/README.md`）。
 
 ### 7.2b ripgrep：整条路径的快路先落在 Linux，读不再经中转缓冲
 

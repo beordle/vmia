@@ -610,12 +610,12 @@ static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request
         reply->serial_ports = instance->serial ? instance->serial->ports : 0;
         return 0;
     case JOB_SERIAL_OPEN:
-        return darwin_serial_open(instance->serial, request->serial_port, (unsigned)request->argument, file);
+        return host_serial_open(instance->serial, request->serial_port, (unsigned)request->argument, file);
     case JOB_SERIAL_IDENTIFY:
-        reply->value = (int32_t)darwin_serial_identify(instance->serial, argument);
+        reply->value = (int32_t)host_serial_identify(instance->serial, argument);
         return 0;
     case JOB_SERIAL_CONTROL: {
-        unsigned port = darwin_serial_identify(instance->serial, argument);
+        unsigned port = host_serial_identify(instance->serial, argument);
         if (!port || port != request->serial_port) return ENOTTY;
         if ((uint32_t)request->argument == KERNEL_TCGETS) return darwin_tty_get_mode(argument, &reply->mode);
         return darwin_serial_control(argument, (uint32_t)request->argument, request->target, &reply->value);
