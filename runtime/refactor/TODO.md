@@ -1,0 +1,51 @@
+# 待办
+
+本文列出以后要做的事：要验证的、要补的、要查的。它们大多不改结构，所以不在 [23-roadmap.md](23-roadmap.md)。已知的错误行为在 [90-known-defects.md](90-known-defects.md)，本文只引用它，不重复它。
+
+做完一项就从本文删掉。如果做出来和这里写的不一样，就去改相应的设计篇。每项都写明需要什么条件：能在 Linux 容器里做的写"本机"，要别的机器的写出是哪种机器。
+
+状态截至 main 的 `c1511f3a`（合并 origin/main 之后）。
+
+## 1. 只编译过、没运行过的
+
+这些代码在 Linux 容器里只经过编译和链接（检查 B、G、D），没有执行过。
+
+- **macOS（要一台 Apple Silicon 的 Mac）。** 先在 Mac 上跑 `tests/elf-runtime`、`tests/vdebug` 的 macOS 脚本和 `tests/gui`，然后逐个看合并带进来的这几处：
+  - execve 改走 core 的 `kernel_execve`：`host/darwin/darwin_guest.c` 的 `DarwinExec`；`host/darwin/fixed_native.c` 的 exec 结束路径；`worker/darwin_x86_64.c` 的 `build_program`、`replace_program`。
+  - 挂载改走 `kernel_mount_table_build`（`proxy_fs_open` 填 `KernelMountPlan`）。`--upper` 落在 `UPPER_DIR` 上。
+  - gdb（`--debug gdb=PORT`）：两个 worker 第一次停住、断点、退出时的通知。
+  - x86-64 的线程拉回：Rosetta 下单步陷阱（`TRAP_TRACE`）能否送到 `x86_shadow_steer`。可以拍一个忙循环的快照来确认，也可以给一个纯计算循环发信号（90-known-defects.md 里"polls for safe points from its start"那一行）。如果送不到，有名字的单线程实例就要恢复每块轮询（`worker/darwin_x86_64.c` 的 `reset_shadow(1)`）。
+  - 删掉原生 loopback 和宿主 `AF_UNIX` 之后，macOS 的 TCP、UDP、`AF_UNIX` 全走实例自己的路径：跑 `tests/linux/loopback.c`、`inet_local.c`、`unix*.c` 这几组。
+- **Windows ARM64（要一台 ARM64 的 Windows 机器）。** 一次都没运行过。合并后它和 x64 是同一个 worker（`host/win32/guest.c`，06-hosts.md 6.5），execve、vfork、fork、`vmia exec` 和 gdb 都有，只是都没跑过。
+- **真 Windows x64（要一台 x64 Windows 机器）。** 只在 wine 下跑过。要确认的有：
+  - 在 AppContainer 里，`-p` 发布的端口能否被 `127.0.0.1` 上的宿主客户端连到（10-network.md）；
+  - gdb；
+  - Go 的异步抢占（90-known-defects.md 末尾那一行）。
+- **iOS（要真机）。** 编译过，没有在设备上运行过。设备上需要线程化层（06-hosts.md 6.4）。
+
+## 2. 要补的代码
+
+- **Windows AArch64 的 `first_safe_point`**（本机，只能编译）。`WindowsGuestEngine.first_safe_point` 只有 x86-64 有。所以 AArch64 上，第一个程序启动前就已经能投递的信号，要等到第一个系统调用才送到；x86-64 在第一条指令前就送到。适配层（`host/win32/shadow_aarch64.c`）要在第一次进入翻译代码前，请引擎停在安全点。
+- **macOS 把 TCP 传输停在 broker 上的那套机制**（要 Mac）。涉及 `tcp_park_transport`、`tcp_attach_transport`、`tcp_borrow_transport`、`KernelSocketState.tcp_native_hold`，以及 `Instance.hold_guarded_handle` 和 `KERNEL_BROKER_HOLD_GUARDED`。它原来的理由之一（拒绝之后不让一个进程独占端口）随拒绝状态机一起删掉了（38-loopback.md）。要先在 Mac 上看一个已绑定、还没监听的 TCP socket 在 fork 之后的行为，再决定整套删掉，还是给它写一个新的理由。
+- **`host/posix/host_net.c` 里剩下的 `AF_UNIX` 分支**（本机）。core 不再打开宿主的 `AF_UNIX` socket，但 `open` 和地址换算里还认它。`pair` 和 `describe` 可能还要用它：先看清每个调用者，再删没人用的。
+- **AArch64 引擎测试里的调试器**（本机）。`tests/arch/aarch64/engine_debugger.h` 只是把调试器的全停打成桩。`gdb_rsp` 的全停（`kernel_debug_stop_others`）在 AArch64 引擎上还没有测试，只有 Linux x86-64 的 `tests/vdebug` 测过。
+
+## 3. 要查的
+
+- **wine 下 `wine_share` 的四个失败**（本机，有 wine 就行）。失败的是 `patch`、`rejoin` 及其 `-unshared`，报 "the thread never ran the patched code"。合并前的两个父提交（本分支和 origin/main）也一样失败，所以不是合并引入的。可能是这台容器的 wine 版本不同，也可能是 Windows 下打补丁后没有让别的线程看到新代码。`runtime/tools/wine_share.sh` 和 `tests/linux/share.c` 能单独重现。
+
+## 4. 还没有的功能
+
+下面这些各宿主现在会明确拒绝，详见 31-cli.md。
+
+- macOS：镜像、`--gui`。
+- Windows：取镜像（`vmia shell` 第一次运行时下载 Alpine）。
+- Linux：默认环境以外的镜像。
+- 所有宿主：`vmia exec -t`。
+- `ptrace` 第 4 步：单步、调试寄存器、`NT_X86_XSTATE`（32-ptrace.md 第 5 节）。
+- 在 `CLOCK_PROCESS_CPUTIME_ID` 和 `CLOCK_TAI` 上的 `clock_nanosleep`（90-known-defects.md）。
+- 实例内的组播回送（38-loopback.md 第 5 节）。
+
+## 5. 性能
+
+- 建进程是最慢的：fork 约为原生的 10 倍，fork+exec 约 20 倍（AGENTS.md "Known sharp edges"）。shell 一多就显出来。量的时候用 `tests/perf/` 交替运行，报告和原生的比值。

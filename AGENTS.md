@@ -179,7 +179,8 @@ refuses, and 31-cli.md lists.
 `tools/check_layout.sh` enforces the include directions above.
 
 Designs live in `runtime/refactor/` (mostly Chinese). Start with `ARCHITECTURE.md` and
-`23-roadmap.md`; `90-known-defects.md` lists what is known to be wrong. Read the design of the
+`23-roadmap.md`; `90-known-defects.md` lists what is known to be wrong, and `TODO.md` what is
+yet to be verified, added or looked into. Read the design of the
 area before changing it, and update it in the same commit when the code departs from it.
 
 ## Checks
