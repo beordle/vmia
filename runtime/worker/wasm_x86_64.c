@@ -917,7 +917,7 @@ static const char *mount_file_systems(WasmProcess *self) {
                             kernel_overlayfs_root(&worker.root), 0))
         return "cannot mount the root";
     kernel_builtin_init(&worker.vfs, GUEST_X86_64,
-                        KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_IDENTITY,
+                        KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_PTS | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_IDENTITY,
                         &self->space.memory, &self->files, random_bytes, process_id, parent_process_id);
     worker.vfs.proc.instance = &worker.instance.instance;
     if (kernel_builtin_join(&worker.vfs, &worker.instance.instance) ||

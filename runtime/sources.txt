@@ -69,6 +69,8 @@ core/event/host_ready.c
 core/event/park.c
 core/event/pipe.c
 core/event/shared_pipe.c
+core/tty/line.c
+core/tty/pty.c
 core/event/epoll.c
 core/mm/mm.c
 core/task/image.c

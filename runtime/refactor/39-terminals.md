@@ -1,0 +1,88 @@
+# 终端：core 的伪终端、行规程，和给嵌入方的控制台
+
+本文是设计加执行记录。代码在 `core/tty/`；guest 测试是 `tests/linux/pty.c`（原生和 Linux worker
+都输出 `PASSED`），单元测试是 `tests/core/test_tty.c`。
+
+## 1. 为什么在 core 里
+
+原来 guest 打开 `/dev/ptmx` 拿到的是宿主的伪终端（devfs 找不到就退回宿主的 `/dev`），行规程是
+宿主内核的。这有三个问题：
+
+- wasm 没有宿主终端，Windows 没有 `posix_openpt`：guest 的 `script`、`expect`、`ssh -t`、带
+  作业控制的 shell 在这两个宿主上都跑不了。
+- 宿主内核不知道 guest 的进程组，所以 ^C 是 worker 看着 master 的写自己发的
+  （`kernel_terminal_typed`），`TIOCSWINSZ` 不发 SIGWINCH，master 最后关闭时也不挂断 guest 的会话
+  （90 号文档里"What terminal job control still leaves out"）。
+- 等待在宿主的 `read` 里：M:1 下会停住整个实例。
+
+Linux 的语义写一份，放在 core：每个宿主都一样，宿主什么也不用提供。
+
+## 2. 结构
+
+| 部分 | 文件 | 是什么 |
+| --- | --- | --- |
+| 行规程 | `core/tty/line.{h,c}` | Linux `n_tty` 里程序看得见的部分：termios，输入模式（`ICRNL`、`INLCR`、`IGNCR`、`ISTRIP`、`IUCLC`），规范模式的编辑（`VERASE`、`VWERASE`、`VKILL`、`VLNEXT`、`VEOF`、`VEOL`、`VEOL2`，按列退格，制表符退它占的列数），`ISIG` 的三个字符，`IXON` 流控，回显（`ECHO`、`ECHOE`、`ECHOK`、`ECHONL`、`ECHOCTL`），输出模式（`OPOST`、`ONLCR`、`OCRNL`、`ONOCR`、`ONLRET`、`XTABS`、`OLCUC`），读什么时候返回（一行，或 `VMIN`/`VTIME`）。纯函数：不加锁、不等待、不发信号，输入要求的信号和唤醒作为 `KernelTtyEffects` 返回给调用方。状态是一个不含指针的记录。 |
+| 伪终端 | `core/tty/pty.{h,c}` | 实例的伪终端，`KernelInstanceShared.ptys`（`KernelPtyArea`）：最多 64 个，每个一个 `KernelTtyLine` 和一个唤醒点。打开的文件描述是实例对象（`KERNEL_OBJECT_PTY_END`），和管道一样跨 fork、execve、`SCM_RIGHTS` 和 worker 进程共享（`KERNEL_REMADE_BY_PTY`）。 |
+| 设备文件 | `core/fs/devfs.c` | `/dev/ptmx`（5:2）、`/dev/pts/ptmx`、`/dev/pts/`（`LINUX_DEVPTS_MAGIC`，列出存在的编号）、`/dev/pts/N`（136:N，属主是打开 ptmx 的人，组 5，0620）、`/dev/tty`（调用者的控制终端是 core 的伪终端时打开它的 replica）。worker 用 `KERNEL_BUILTIN_PTS` 打开这一组。 |
+
+作业控制不在这里：前台进程组、会话和控制终端、SIGTTIN/SIGTTOU、孤儿进程组都在进程表里
+（`core/task/sys_process.h` 的 "Terminals"），按终端 id 找，id 就是 `/dev/pts/N` 的设备号。伪终端
+通过 `KernelFileOps.terminal` 把 id 交出去，所以现有的 `TIOCSCTTY`、`TIOCSPGRP`、`TIOCNOTTY`、
+`setsid` 不用改就适用于它。它自己发的只有：
+
+- 输入里的 `VINTR`、`VQUIT`、`VSUSP`：发给前台进程组（`kernel_ptable_signal_foreground`），
+  `NOFLSH` 没有时清空输入和输出（Linux 一样：master 读到的只有 `^C`）。
+- `TIOCSWINSZ` 尺寸真的变了时，前台进程组收到 SIGWINCH。
+- master 的最后一个描述没了（关闭，或持有它的进程结束，`kernel_pty_reap`）：replica 挂断。
+  被控制的会话首进程收到 SIGHUP 和 SIGCONT（`kernel_ptable_hangup_session`，会话失去终端）；
+  replica 的读返回 0，写和 ioctl 返回 `EIO`，poll 是 `POLLIN|POLLOUT|POLLERR|POLLHUP`。
+- replica 全部关闭后，master 读完剩下的输出再读是 `EIO`，poll 有 `POLLHUP`。
+
+### 2.1 等待
+
+读没有东西、写没有空间、`VTIME` 都是停下（`core/event/park.h`），等在终端的唤醒点上：
+`wait_queue` 和 `poll_mask` 让 poll、select、epoll 和别的内核文件一样处理它；`VTIME` 用
+`kernel_park_timeout` 定下截止时间（重做不会拉长），`next_deadline_ns` 交给调度器。所以 M:1
+（wasm）下也能用。阻塞的写是整块的（和 FIFO 一样，`core/fd/sys_file.c`）：200000 字节写到 replica，
+master 那边边读边收，写一次返回 200000（`pty.c` 的 `bulk-output`）。
+
+### 2.2 ioctl
+
+`TCGETS`、`TCSETS`/`TCSETSW`/`TCSETSF`、`TIOCGWINSZ`/`TIOCSWINSZ`、`FIONREAD`、`TIOCOUTQ`、
+`TCFLSH`、`TCXONC`、`TCSBRK`/`TCSBRKP`/`TIOCSBRK`/`TIOCCBRK`（无事可做）、`TIOCEXCL`/`TIOCNXCL`
+（接受，不排他）、`TIOCGETD`/`TIOCSETD`（只有 `N_TTY`）、master 上的 `TIOCGPTN`、`TIOCSPTLCK`、
+`TIOCGPTLCK`、`TIOCGPTPEER`（`core/fd/sys_file.c` 调 `kernel_pty_open_peer`，会话首进程不带
+`O_NOCTTY` 时取得它作控制终端）。其余是 `ENOTTY`。
+
+信号驱动 I/O（`F_SETOWN`、`F_SETSIG`、`O_ASYNC`，`core/fd/fasync.h`）记在共享的端点里（`KernelPtyEnd.async`）：对端写来可读的东西（replica 的输出、键入成行的输入、回显）时发 `POLL_IN`，读走后有了空间时发 `POLL_OUT`；关闭和挂断不发，和 Linux 的 `pty_close`、`tty_vhangup` 一样（smoke 的 `async-terminal`）。
+
+## 3. 哪个宿主用它
+
+| 宿主 | guest 自己建的伪终端 | 说明 |
+| --- | --- | --- |
+| Linux x86-64 | core（`KERNEL_BUILTIN_PTS`） | `tests/linux/pty.c`、`tty.c`（作业控制、busybox sh 的交互模式）都通过。宿主的终端名（`-t` 时的 stdin、`/dev/pts/N` 中 core 没有的编号）仍经 devfs 的退回到宿主。 |
+| wasm | core | 唯一的终端来源。 |
+| Windows x64 | 还是没有 | 没开 `KERNEL_BUILTIN_PTS`：本机没有 wine，没法跑 S、N、M 验证；打开只是一行（`host/win32/mounts.c`）。 |
+| macOS | 宿主的 | `host/darwin` 有自己的伪终端处理，没改，也没法在这里测。 |
+
+原生 worker 用 core 的伪终端，而不是宿主的，理由是第 1 节的三条：同一份语义，guest 的进程组
+看得见，等待能停下。代价：core 的 `/dev/pts/N` 遮住宿主同编号的 `/dev/pts/N`（`-t` 下 guest 的
+`ttyname(0)` 若恰好是宿主的 `/dev/pts/0`，打开它得到的是 core 的 0 号，如果 core 有 0 号）。
+guest 一般不按名字重新打开宿主终端，这个代价先接受；以后可以把 core 的编号从宿主用不到的
+范围开始。
+
+## 4. 给嵌入方的控制台
+
+计划（下一个提交实现）：`RunSpec.tty` 在没有宿主终端的宿主上，由 core 建一个伪终端，
+replica 作第一个进程的 0、1、2 和控制终端，master 留给宿主：嵌入方的按键写 master，master 读出的
+是屏幕，窗口变了是 `TIOCSWINSZ`。
+
+## 5. 没做的
+
+- 包模式（`TIOCPKT`）、`TIOCSTI`、`TIOCCONS`、`TIOCMGET` 这类 modem 线、`VDISCARD`、`VREPRINT`、
+  `ECHOPRT`、`IMAXBEL`、`IXANY`、`IXOFF`、`IUTF8` 的按字符退格（`IUTF8` 保存，退格按字节）；
+  `O_NONBLOCK` 之外的 `TIOCEXCL` 排他。
+- 经 `sendfile`、`splice` 写到 master 的字节照样进行规程（它们走 `write`），但 `copy_between`
+  在满时仍然就地等（34 第 13.1 节）。
+- 快照：描述符是 core 伪终端的进程不能快照（`vmia snapshot` 说 `descriptor N (/dev/pts/M) cannot be saved`），行规程的状态还没有存的格式。
+- `stat` 的时间是 0。
