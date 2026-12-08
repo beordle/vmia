@@ -84,6 +84,10 @@ typedef struct {
     Instance *instance;
     KernelHostReadySource readiness;
     KernelWakeWatch watch;
+    // The instance's DNS wake point (Instance.dns_settled), watched while a query of the socket
+    // waits for an identical exchange (dns_ask); dns_watching: the instance, NULL until then.
+    KernelWakeWatch dns_watch;
+    Instance *dns_watching;
     KernelWaiterQueue tcp_waiters;
     int64_t tcp_lifetime;
     _Atomic int tcp_attached;
@@ -207,6 +211,7 @@ static void close_socket_description(GuestFdResource resource, int explicit_clos
     GuestDescriptionFiles *wrappers = instance && instance->fetch_socket ? instance->description_files : NULL;
     if (atomic_load(&socket->lo_ref)) kernel_inet_local_file_destroy(&socket->lo);
     if (socket->watch.point) kernel_wake_unwatch(instance->wake, &socket->watch);
+    if (socket->dns_watching) kernel_wake_unwatch(socket->dns_watching->wake, &socket->dns_watch);
     if (socket_is_tcp(socket)) kernel_wq_destroy(&socket->tcp_waiters);
     kernel_host_ready_unregister(&socket->readiness);
     egress_free(socket);
@@ -2066,6 +2071,121 @@ static int64_t exchanged(const void *query, size_t size, int64_t length, uint8_t
     return length >= 0 ? length : (int64_t)kernel_dns_error(query, size, KERNEL_DNS_SERVFAIL, reply, capacity);
 }
 
+// When a call waiting for another's DNS exchange (dns_ask) gives up and goes alone: kept across its
+// runs again after a park (kernel_park_keep), so that each run again waits only for what is left.
+typedef struct {
+    int64_t deadline;
+} DnsWait;
+static const char dns_wait_tag = 0;
+
+// The DNS hook's verdict on `query` (core/net/egress.h), the clock set for its answer cache. When
+// an identical exchange of the instance is in flight (CACHE_BUSY), waits for it to settle, up to
+// DNS_WAIT_MS, asking again each time the instance's DNS wake point rings (the socket's dns_watch);
+// then goes alone. With `may_park`, where the call may park (a UDP query's send, which has done
+// nothing yet), it parks on the wake point (KERNEL_PARK), as an M:1 host needs, and its run again
+// asks anew; otherwise it waits with the process locks dropped. Returns the verdict, KERNEL_PARK,
+// or EINTR when the thread has a signal to take.
+static int dns_ask(const GuestSockets *sockets, SocketObject *socket, const KernelEgress *handler,
+                   const uint8_t *query, size_t size, KernelEgressDns *dns, int may_park) {
+    const KernelEgressDns asked = *dns;
+    KernelTask *task = kernel_current;
+    int parks = may_park && task && kernel_park_may(task);
+    DnsWait *wait = parks && kernel_park_again(task) ? kernel_park_reclaim(task, &dns_wait_tag) : NULL;
+    dns->now = kernel_clock_monotonic_ns();
+    dns->retry = parks && kernel_park_again(task); // audited when it first ran
+    int verdict = handler->dns_query(handler, query, size, dns);
+    int64_t deadline = wait ? wait->deadline : dns->now + (int64_t)DNS_WAIT_MS * 1000000;
+    free(wait);
+    if (verdict < 0 || dns->cache != KERNEL_EGRESS_DNS_CACHE_BUSY) return verdict;
+    Instance *instance = task && task->process ? task->process->instance : NULL;
+    if (instance && instance->dns_settled && instance->wake && dns->now < deadline) {
+        if (socket->dns_watching != instance) {
+            if (socket->dns_watching) kernel_wake_unwatch(socket->dns_watching->wake, &socket->dns_watch);
+            kernel_wake_watch(instance->wake, &socket->dns_watch, instance->dns_settled);
+            socket->dns_watching = instance;
+        }
+        KernelWakeWatch *watch = &socket->dns_watch;
+        if (parks) {
+            // Armed, then asked once more: a settling after the arm rings the parked waiter.
+            KernelParkWait *slot = kernel_park_reserve(task, 1);
+            DnsWait *kept = slot ? malloc(sizeof(*kept)) : NULL;
+            if (kept) {
+                slot->queue = &watch->queue;
+                slot->waiter.interest_mask = GUEST_EVENT_IN;
+                kernel_wq_add(&watch->queue, &slot->waiter);
+                kernel_wake_arm(instance->wake, watch->point);
+                *dns = asked;
+                dns->now = kernel_clock_monotonic_ns();
+                dns->retry = 1;
+                verdict = handler->dns_query(handler, query, size, dns);
+                if (verdict < 0 || dns->cache != KERNEL_EGRESS_DNS_CACHE_BUSY) {
+                    kernel_park_drop(slot, 1);
+                    free(kept);
+                    return verdict;
+                }
+                kept->deadline = deadline;
+                int64_t parked = kernel_park_hold(task, 1, 0, NULL, deadline);
+                if (parked != KERNEL_PARK) {
+                    free(kept);
+                    return (int)parked;
+                }
+                if (kernel_park_keep(task, kept, free, &dns_wait_tag)) free(kept); // goes alone next time
+                return KERNEL_PARK;
+            }
+        }
+        for (;;) {
+            KernelThreadBlocker blocker;
+            kernel_blocker_init(&blocker);
+            KernelWaiter waiter = {.blocker = &blocker, .interest_mask = GUEST_EVENT_IN};
+            kernel_wq_add(&watch->queue, &waiter);
+            kernel_wake_arm(instance->wake, watch->point);
+            *dns = asked;
+            dns->now = kernel_clock_monotonic_ns();
+            dns->retry = 1;
+            verdict = handler->dns_query(handler, query, size, dns);
+            int waiting = verdict >= 0 && dns->cache == KERNEL_EGRESS_DNS_CACHE_BUSY && dns->now < deadline;
+            if (waiting && !may_wait()) verdict = -LINUX_EINTR;
+            else if (waiting) {
+                socket_before_wait(sockets, socket);
+                kernel_blocker_wait_interruptible(&blocker, deadline);
+                socket_after_wait(sockets, socket);
+            }
+            kernel_wq_remove(&watch->queue, &waiter);
+            kernel_blocker_destroy(&blocker);
+            if (verdict < 0 || !waiting) break;
+        }
+        if (verdict < 0 || dns->cache != KERNEL_EGRESS_DNS_CACHE_BUSY) return verdict;
+    }
+    *dns = asked;
+    dns->now = kernel_clock_monotonic_ns();
+    dns->retry = 1;
+    dns->alone = 1;
+    return handler->dns_query(handler, query, size, dns);
+}
+
+// Tells the DNS hook's answer cache the reply of an exchange (`length`, or the errno it failed
+// with), and wakes those of the instance that wait for it.
+static void dns_settle(const KernelEgress *handler, const uint8_t *query, size_t size, KernelEgressDns *dns,
+                       const uint8_t *reply, int64_t length) {
+    if (!handler || !handler->dns_reply || length == KERNEL_PARK) return; // parked: it goes on later
+    dns->now = kernel_clock_monotonic_ns();
+    if (!handler->dns_reply(handler, query, size, dns, reply, length > 0 ? (size_t)length : 0)) return;
+    KernelTask *task = kernel_current;
+    Instance *instance = task && task->process ? task->process->instance : NULL;
+    if (instance && instance->dns_settled && instance->wake)
+        kernel_wake_notify(instance->wake, instance->dns_settled, GUEST_EVENT_IN);
+}
+
+// A UDP reply that came from port 53 of `source`, for the DNS hook's answer cache (which keeps it
+// only when a query of the instance asked for it). It is copied first: `bytes` may be the guest's.
+static void dns_heard(const KernelEgress *handler, const KernelNetEndpoint *source, const void *bytes, size_t size) {
+    if (!handler->dns_reply || size > KERNEL_DNS_CACHE_REPLY_MAX || size < KERNEL_DNS_HEADER) return;
+    uint8_t copy[KERNEL_DNS_CACHE_REPLY_MAX];
+    memcpy(copy, bytes, size);
+    KernelEgressDns dns = {.transport = KERNEL_EGRESS_DATAGRAM, .server = *source};
+    dns_settle(handler, NULL, 0, &dns, copy, (int64_t)size);
+}
+
 // A UDP query to name server `destination` (the host address `to`, as the guest gave it): what the
 // DNS hook makes of it. Returns 0 when it is routed as any datagram, else 1 with *result what the
 // send returns.
@@ -2079,14 +2199,15 @@ static int dns_datagram(const GuestSockets *sockets, SocketObject *socket, const
     }
     KernelEgressDns dns = {.transport = KERNEL_EGRESS_DATAGRAM, .server = *destination, .answer = reply,
                            .capacity = DNS_MESSAGE_MAX};
-    int verdict = handler->dns_query(handler, data, size, &dns);
+    int verdict = dns_ask(sockets, socket, handler, data, size, &dns, 1);
     int64_t sent = verdict < 0 ? verdict : (int64_t)size;
     if (verdict == KERNEL_EGRESS_DNS_ANSWER) {
         int error = queue_answer(socket, to, to_size, reply, dns.size);
         if (error) sent = error;
     } else if (verdict == KERNEL_EGRESS_DNS_FORWARD && dns.transport == KERNEL_EGRESS_STREAM) {
-        int64_t length = exchanged(data, size, dns_exchange(sockets, socket, &dns.server, &dns.route, data, size, reply,
-                                                            DNS_MESSAGE_MAX, 1), reply, DNS_MESSAGE_MAX);
+        int64_t length = dns_exchange(sockets, socket, &dns.server, &dns.route, data, size, reply, DNS_MESSAGE_MAX, 1);
+        dns_settle(handler, data, size, &dns, reply, length);
+        length = exchanged(data, size, length, reply, DNS_MESSAGE_MAX);
         KernelDnsQuery query;
         if (length > 0 && !kernel_dns_parse_query(data, size, &query))
             length = (int64_t)kernel_dns_truncate(reply, (size_t)length, query.udp_size);
@@ -2289,6 +2410,8 @@ static int64_t receive_packet(const GuestSockets *sockets, SocketObject *socket,
             if (arrival) *arrival = native_arrival;
             result -= (int64_t)header;
             if (relay && size) memcpy(data, buffer + header, (size_t)result < size ? (size_t)result : size);
+            if (dns && source.port == 53 && !query && !(mode & LINUX_MSG_PEEK) && (size_t)result <= size)
+                dns_heard(handler, &source, relay ? buffer + header : data, (size_t)result);
             break;
         }
         // A peeked datagram that is dropped still leaves the queue.
@@ -2504,16 +2627,23 @@ static int dns_stream_query(const GuestSockets *sockets, SocketObject *socket, c
     KernelEgressDns dns = {.transport = KERNEL_EGRESS_STREAM, .answer = reply + 2, .capacity = DNS_MESSAGE_MAX};
     const KernelNetSockaddr *peer = &socket->state->routed_peer.address;
     dns.server = kernel_net_endpoint_at(&peer->address, peer->port);
-    int verdict = handler && handler->dns_query ? handler->dns_query(handler, query, size, &dns) : KERNEL_EGRESS_DNS_PASS;
+    int verdict = handler && handler->dns_query ? dns_ask(sockets, socket, handler, query, size, &dns, 0)
+                                                : KERNEL_EGRESS_DNS_PASS;
+    if (verdict == -LINUX_EINTR) {
+        kernel_call_free(reply);
+        return verdict;
+    }
     if (verdict == KERNEL_EGRESS_DNS_PASS) {
         egress_route(KERNEL_EGRESS_STREAM, &dns.server, &dns.route);
         verdict = KERNEL_EGRESS_DNS_FORWARD;
     }
     int64_t length = 0;
     if (verdict == KERNEL_EGRESS_DNS_ANSWER) length = (int64_t)dns.size;
-    else if (verdict == KERNEL_EGRESS_DNS_FORWARD)
-        length = exchanged(query, size, dns_exchange(sockets, socket, &dns.server, &dns.route, query, size, reply + 2, DNS_MESSAGE_MAX, 0),
-                           reply + 2, DNS_MESSAGE_MAX);
+    else if (verdict == KERNEL_EGRESS_DNS_FORWARD) {
+        length = dns_exchange(sockets, socket, &dns.server, &dns.route, query, size, reply + 2, DNS_MESSAGE_MAX, 0);
+        dns_settle(handler, query, size, &dns, reply + 2, length);
+        length = exchanged(query, size, length, reply + 2, DNS_MESSAGE_MAX);
+    }
     else if (verdict < 0)
         length = (int64_t)kernel_dns_error(query, size, KERNEL_DNS_SERVFAIL, reply + 2, DNS_MESSAGE_MAX);
     int error = length < 0 ? (int)length : 0;

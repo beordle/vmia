@@ -4,12 +4,13 @@
 // (runtime/embed/wisp/server.mjs) with a token, 127.0.0.1 allowed (the default policy refuses
 // it), web.test mapped to 127.0.0.1, and streams to 8.8.8.8:53 (the Wisp egress's default name
 // server, core/net/egress.c) sent to the name server here. Writes "RELAY_URL HTTP_PORT ECHO_PORT
-// DNS_PORT" to the file it is given, then runs until it is killed.
+// DNS_PORT" to the file it is given, then runs until it is killed. The name server appends a line
+// "QUERY NAME TYPE" to PORTS_FILE.queries for each query it answers.
 //
 //   node tests/wisp/fixture.mjs PORTS_FILE
 import {createServer} from 'node:net';
 import {createServer as createHttp} from 'node:http';
-import {writeFileSync} from 'node:fs';
+import {appendFileSync, writeFileSync} from 'node:fs';
 import {startServer} from '../../runtime/embed/wisp/server.mjs';
 
 const listening = server => new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
@@ -26,6 +27,9 @@ function answer(query) {
   header[2] = 0x81, header[3] = 0x80;              // a response, recursion desired and available
   header.writeUInt16BE(1, 4), header.writeUInt16BE(1, 6), header.writeUInt32BE(0, 8);
   const record = Buffer.from([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7]);
+  const labels = [];
+  for (let label = 12; query[label]; label += query[label] + 1) labels.push(query.subarray(label + 1, label + 1 + query[label]));
+  appendFileSync(`${process.argv[2]}.queries`, `QUERY ${labels.join('.').toLowerCase()} ${query.readUInt16BE(at + 1)}\n`);
   const wantsA = query.readUInt16BE(at + 1) === 1;
   if (!wantsA) header.writeUInt16BE(0, 6);
   return Buffer.concat([header, question, wantsA ? record : Buffer.alloc(0)]);
