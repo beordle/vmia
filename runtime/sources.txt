@@ -60,6 +60,7 @@ core/sys_misc.c
 core/task/clock.c
 core/task/timer.c
 core/snapshot/snapshot.c
+core/snapshot/lazy.c
 core/snapshot/session_format.c
 core/snapshot/snapshot_process_table.c
 core/sched/sched.c
@@ -231,6 +232,7 @@ host/posix/host_net.c
 host/posix/gdb_rsp_host.c
 host/posix/poll_wait.c
 host/posix/waiting_call.c
+host/posix/snapshot_lazy.c
 
 [host-linux]
 include host/posix
@@ -242,7 +244,10 @@ host/posix/host_net.c
 host/posix/gdb_rsp_host.c
 host/posix/poll_wait.c
 host/posix/waiting_call.c
+host/posix/snapshot_lazy.c
 host/posix/host_file.c
+host/posix/snapshot_lazy.c
+host/linux/snapshot_lazy.c
 host/posix/serial.c
 host/posix/host_events.c
 host/posix/usage.c
@@ -259,6 +264,7 @@ host/wasm/host_net.c
 host/wasm/wake.c
 host/wasm/events.c
 host/wasm/guest_stdio.c
+host/wasm/snapshot_lazy.c
 host/wasm/host_memory.c
 host/wasm/host_system.c
 
@@ -282,6 +288,7 @@ host/linux/zygote.c
 [host-win32-services]
 host/win32/nt.c
 host/win32/host_file.c
+host/win32/snapshot_lazy.c
 host/win32/file_locks.c
 host/win32/dir_fs.c
 host/win32/unnamed.c
@@ -665,6 +672,7 @@ core/fetch/url.c
 core/fetch/http.c
 core/fetch/tls.c
 core/fetch/fetch.c
+core/snapshot/http_source.c
 third_party/mbedtls/library/aes.c
 third_party/mbedtls/library/aesce.c
 third_party/mbedtls/library/aesni.c

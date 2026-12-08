@@ -10,6 +10,7 @@
 // keys, a page's input box) goes into standard input, without the embedder ever blocking.
 
 #include "core/fd/fd_table.h"
+#include "core/snapshot/snapshot.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -46,5 +47,9 @@ int64_t wasm_stdio_push(WasmStdio *stdio, const void *data, size_t size);
 void wasm_stdio_close_input(WasmStdio *stdio);
 // Lets go of the host's ends, after a last flush.
 void wasm_stdio_close(WasmStdio *stdio);
+
+// Snapshot restore handler for KERNEL_SNAPSHOT_FILE_HOST_STREAM (stdin/stdout/stderr), binding
+// restored streams to `stdio` (passed via restore->host or wasm_stdio_restore_bind).
+int wasm_stdio_restore_stream(WasmStdio *stdio, uint32_t stream, uint32_t flags, GuestFdResource *out);
 
 #endif

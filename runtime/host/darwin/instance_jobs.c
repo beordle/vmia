@@ -63,7 +63,7 @@ static void jobs_exit(InstanceJobs *instance, int32_t pid) {
     kernel_ptable_exit(&instance->table, pid, 0);
     kernel_ptable_discard(&instance->table, pid);
     ++instance->death_epoch;
-    if (instance->restoring == pid) instance->restoring = 0;
+    if (instance->restoring == pid || instance->restoring == -1) instance->restoring = 0;
 }
 
 int instance_job_call(int broker, JobRequest request, int argument, JobReply *reply, int *file) {
@@ -451,7 +451,7 @@ int instance_jobs_start(InstanceJobs *instance, pid_t host, int32_t guest) {
         int32_t member;
         if (kernel_ptable_list(&instance->table, 0, 0, &member, 1)) return EBUSY;
     }
-    int error = register_process(instance, host, guest ? guest : host, 0, 0, 0, (struct timeval){0});
+    int error = register_process(instance, host, guest > 0 ? guest : host, 0, 0, 0, (struct timeval){0});
     if (!error && guest) instance->restoring = guest;
     return error;
 }
@@ -586,7 +586,7 @@ static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request
         return 0;
     }
     if (request->operation == JOB_CHECKPOINT_RESTORED) {
-        if (instance->restoring != sender) return EINVAL;
+        if (instance->restoring != -1 && instance->restoring != sender) return EINVAL;
         instance->restoring = 0;
         return 0;
     }

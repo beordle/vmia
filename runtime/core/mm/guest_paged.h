@@ -74,6 +74,8 @@ typedef struct GuestPaged {
     uint8_t *pages;
     uint64_t chunks;         // the tables' entries
     GuestPagedApart *apart;  // its pages apart (guest_paged_apart.h): NULL where it has none
+    // Optional fallback for 47-bit high addresses >= view.size (e.g. WasmSpace 64 MiB bands).
+    struct GuestPaged *(*high_paged)(struct GuestPaged *window, uint64_t guest, uint64_t *base);
 } GuestPaged;
 
 // The bytes of the tables of a paged window of `size` bytes of guest address space (a multiple of

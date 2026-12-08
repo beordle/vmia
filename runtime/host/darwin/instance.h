@@ -29,6 +29,7 @@ int instance_serve(const char *worker, const RootfsConfig *rootfs, const Instanc
 struct WorkerCheckpointPublisher;
 typedef struct {
     int restore; // the snapshot it continues, a file; -1: none
+    int restore_remote; // non-zero when restoring from a remote URL (no local fd; PID comes from snapshot)
     // Its snapshots: the stream its images come through (checkpoint_channel.h), the gate (process.h,
     // CHECKPOINT_*), the worker's end and this process's, and what answers once an image is whole.
     // -1, -1, -1 and NULL: it takes none.

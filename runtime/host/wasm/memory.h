@@ -61,6 +61,8 @@ typedef struct {
     void (*changed)(void *context, uint64_t start, uint64_t size);
 } WasmCodeWatch;
 
+typedef struct WasmHighBand WasmHighBand;
+
 typedef struct WasmSpace {
     GuestMemory memory;
     GuestPaged paged; // memory.window is its view
@@ -68,7 +70,21 @@ typedef struct WasmSpace {
     uint64_t brk_start, brk;
     const WasmCodeWatch *watch; // NULL: nobody
     void *watch_context;
+    WasmHighBand *high_bands; // 64 MiB paged bands for 47-bit core layout (>= 4 GiB)
+    size_t high_band_count, high_band_capacity;
+    int full_64bit; // 1: use 47-bit core MmSpace layout (MM_ARENA / MM_ARENA_END)
 } WasmSpace;
+
+// Enables 47-bit core address layout (MM_ARENA..MM_ARENA_END) on this space so snapshots from
+// 64-bit hosts (Linux, macOS Rosetta, Windows) restore natively and vice versa.
+void wasm_space_enable_64bit(WasmSpace *space);
+// Looks up the 64 MiB high-address band covering `guest` (>= 4 GiB) and returns its base and
+// load/store tables for AOT inline caching. Returns 1 if found, 0 otherwise.
+int wasm_space_find_high_band(const WasmSpace *space, uint64_t guest, uint64_t *base,
+                              const uintptr_t **load, const uintptr_t **store);
+// Returns info for the `index`-th allocated 64 MiB high band (for pre-populating AOT caches).
+int wasm_space_high_band_at(const WasmSpace *space, size_t index, uint64_t *base,
+                            const uintptr_t **load, const uintptr_t **store);
 
 // `bytes` of fresh memory, zeroed and never touched: new pages of the module's memory (memory.grow),
 // which a wasm memory gives zeroed, as the instance's shared memory must be (core/instance/instance.h,

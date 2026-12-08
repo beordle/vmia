@@ -14,6 +14,7 @@
 // registers to x86_shadow_steer, and the single-step traps on the way come here.
 
 #include "engine.h"
+#include "snapshot_lazy.h"
 #include "../../abi/guest_abi.h"
 #include "../../abi/x86_64/context.h"
 #include "../../arch/x86_64/shadow_abi.h"
@@ -900,8 +901,13 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
     // process's space may be closing meanwhile, its address space going.)
     if (signal == SIGSEGV) {
         X86ThreadState *own = thread_state(linux_thread_current());
-        LinuxAddressSpace *space = own ? ((ShadowThread *)own)->space->space : NULL;
+        LinuxEngineSpace *eng = own ? (LinuxEngineSpace *)((ShadowThread *)own)->space : NULL;
+        LinuxAddressSpace *space = eng ? eng->space : NULL;
         if (space && guest_window_table_fault(&space->window, (uintptr_t)info->si_addr)) return;
+        if (space && snapshot_lazy_active(space->memory.lazy) &&
+            linux_snapshot_lazy_fault((LinuxSnapshotLazyHost *)space->memory.lazy->host,
+                                      guest_of(eng, (uintptr_t)info->si_addr)) == 1)
+            return;
     }
     if (signal == SIGSEGV && info->si_code == SEGV_ACCERR) {
         // A write watch: the engine did the store (the thread goes on after it), or the write is

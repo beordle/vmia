@@ -14,6 +14,7 @@
 #include "core/host_sync.h"
 #include "core/mm/mm.h"
 #include "core/event/kernel_lock.h"
+#include "core/snapshot/lazy.h"
 #include "core/util/debug_options.h"
 #include "engine/shadow/x86_64.h"
 
@@ -721,6 +722,13 @@ static LONG WINAPI shadow_exception(EXCEPTION_POINTERS *pointers) {
     CONTEXT *context = pointers->ContextRecord;
     WindowsThread *thread = windows_guest_active();
     GuestContext regs;
+    if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2 &&
+        thread && thread->guest.task.process && thread->guest.task.process->memory &&
+        snapshot_lazy_active(thread->guest.task.process->memory->lazy)) {
+        if (snapshot_lazy_fault(thread->guest.task.process->memory->lazy,
+                                (uint64_t)record->ExceptionInformation[1]) == 1)
+            return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2 &&
         record->ExceptionInformation[0] == 1 && watched_write(thread, (uintptr_t)record->ExceptionInformation[1]))
         return EXCEPTION_CONTINUE_EXECUTION;

@@ -28,20 +28,22 @@ enum { REQUEST_MAGIC = 0x31464c45, START = 1, STOP = 2, CAMERA_ATTACH = 3, CAMER
 // Request.options says, the snapshot it restores (WORKER_RESTORE_FD), the stream and gate of its
 // snapshots (WORKER_CHECKPOINT_FD, WORKER_CHECKPOINT_CONTROL_FD), and where it says it is ready
 // (WORKER_READY_FD).
-enum { OPTION_READY = 1u, OPTION_RESTORE = 2u, OPTION_SNAPSHOTS = 4u,
+enum { OPTION_READY = 1u, OPTION_RESTORE = 2u, OPTION_SNAPSHOTS = 4u, OPTION_RESTORE_REMOTE = 8u,
        START_BASE_FDS = 5, START_FDS = START_BASE_FDS + 4 };
 
 typedef struct {
     int restore, stream, gate, ready;
+    int restore_remote;
 } StartFds;
 
 // Where a start's optional descriptors are among `fds` (`count` of them), as `options` says. 0, or
 // EINVAL when they are not all there.
 static int start_fds(unsigned options, const int *fds, size_t count, StartFds *out) {
-    *out = (StartFds){-1, -1, -1, -1};
-    if (options & ~(OPTION_READY | OPTION_RESTORE | OPTION_SNAPSHOTS)) return EINVAL;
+    *out = (StartFds){-1, -1, -1, -1, 0};
+    if (options & ~(OPTION_READY | OPTION_RESTORE | OPTION_SNAPSHOTS | OPTION_RESTORE_REMOTE)) return EINVAL;
     size_t at = START_BASE_FDS;
     if (options & OPTION_RESTORE) out->restore = at < count ? fds[at++] : -1;
+    out->restore_remote = (options & OPTION_RESTORE_REMOTE) != 0;
     if (options & OPTION_SNAPSHOTS) {
         out->stream = at < count ? fds[at++] : -1;
         out->gate = at < count ? fds[at++] : -1;
@@ -165,6 +167,8 @@ static int transact(const char *control, unsigned op, int record, const int stre
     if (checkpoint && checkpoint->restore >= 0) {
         request.options |= OPTION_RESTORE;
         files[count++] = checkpoint->restore;
+    } else if (checkpoint && checkpoint->restore_remote) {
+        request.options |= OPTION_RESTORE_REMOTE;
     }
     if (checkpoint && checkpoint->worker_gate >= 0) {
         request.options |= OPTION_SNAPSHOTS;
@@ -283,6 +287,7 @@ static int start_member(Member *member, const char *worker, int broker, const in
     pid_t guest = 0;
     int error;
     if (optional->restore >= 0 && (error = snapshot_pid(optional->restore, &guest))) return error;
+    if (optional->restore < 0 && optional->restore_remote) guest = -1;
     // The worker opens the program itself, through the instance's mounts.
     int lifetime[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, lifetime)) return errno;

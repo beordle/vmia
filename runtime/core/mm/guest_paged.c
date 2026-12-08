@@ -120,6 +120,22 @@ static int needs_own(const GuestPaged *window, uint64_t chunk) {
 }
 
 uint64_t guest_paged_own(GuestPaged *window, uint64_t start, uint64_t size) {
+    if (!size) return 0;
+    if (start >= window->view.size) {
+        if (!window->high_paged) return 0;
+        uint64_t done = 0;
+        while (done < size) {
+            uint64_t base = 0;
+            GuestPaged *sub = window->high_paged(window, start + done, &base);
+            if (!sub) break;
+            uint64_t in_band = base + sub->view.size - (start + done);
+            uint64_t piece = size - done < in_band ? size - done : in_band;
+            uint64_t owned = guest_paged_own(sub, start + done - base, piece);
+            done += owned;
+            if (owned < piece) break;
+        }
+        return done;
+    }
     uint64_t shift = window->view.shift;
     for (uint64_t chunk = start >> shift; size && chunk <= (start + size - 1) >> shift; ++chunk)
         if (needs_own(window, chunk) && own(window, chunk)) {

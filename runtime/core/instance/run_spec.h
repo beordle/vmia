@@ -111,6 +111,7 @@ typedef struct {
 
     // A restore: the snapshot to go on from, in place of a program.
     const char *restore;
+    bool restore_lazy; // --lazy: restore memory pages on demand instead of eagerly
     RunStrings remap; // guest mount points taken from this specification whatever the snapshot recorded
 
     // Where the instances of this user keep their state ($VMIA_HOME): the endpoints of the ones
