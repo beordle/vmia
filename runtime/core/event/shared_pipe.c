@@ -41,7 +41,7 @@ static KernelObjectId pipe_source(const KernelSharedFifos *store, const KernelSh
 static KernelPipeStorage pipe_storage(Instance *instance) {
     return (KernelPipeStorage){.bytes = instance->pipe_payloads->bytes, .occupied = instance->fifos->occupied,
                                .pages = KERNEL_PIPE_POOL_PAGES, .committed_bytes = &instance->fifos->committed_bytes,
-                               .commit = instance->commit_pipe_payload};
+                               .commit = instance->commit_reserved};
 }
 
 static int reserve_pages(KernelSharedFifos *store, uint32_t old_capacity, uint32_t new_capacity) {
@@ -368,9 +368,8 @@ static int file_lock_description(void *object, KernelObjectId *id) {
 static void file_close(void *object) {
     FifoFile *file = object;
     Instance *instance = file->instance;
-    if (instance->description_files) guest_description_forget(instance->description_files, file->id.index, file->wrapper);
     kernel_wake_unwatch(instance->wake, &file->watch);
-    kernel_object_put(instance->objects, file->id);
+    guest_description_put(instance->description_files, instance->objects, file->id, file->wrapper);
     kernel_shared_fifo_reap(instance);
     if (!kernel_object_live(instance->objects, file->id)) kernel_instance_file_locks_reap(instance, 0);
     free(file);

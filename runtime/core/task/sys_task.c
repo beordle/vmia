@@ -173,8 +173,11 @@ void kernel_task_release(KernelTask *task) {
 }
 
 void kernel_task_link(KernelTask *task) {
+    kernel_cpu_lock(task->process);
     task->next_task = task->process->tasks;
     task->process->tasks = task;
+    kernel_cpu_join(task);
+    kernel_cpu_unlock(task->process);
     kernel_observe_bind(task);
 }
 
@@ -186,8 +189,11 @@ void kernel_task_set_tid(KernelTask *task, int32_t tid) {
 void kernel_task_unlink(KernelTask *task) {
     for (KernelTask **link = &task->process->tasks; *link; link = &(*link)->next_task) {
         if (*link != task) continue;
+        kernel_cpu_lock(task->process);
         *link = task->next_task;
         task->next_task = NULL;
+        kernel_cpu_leave(task);
+        kernel_cpu_unlock(task->process);
         kernel_signal_stop_woken(task->process);
         kernel_signal_retarget(task->process); // what it was to take, another takes
         return;
@@ -195,7 +201,10 @@ void kernel_task_unlink(KernelTask *task) {
 }
 
 void kernel_task_alone(KernelTask *task) {
+    kernel_cpu_lock(task->process);
     task->next_task = NULL;
     task->process->tasks = task;
+    kernel_cpu_join(task);
+    kernel_cpu_unlock(task->process);
     kernel_observe_bind(task);
 }

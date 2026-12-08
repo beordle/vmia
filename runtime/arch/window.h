@@ -25,6 +25,21 @@
 //     the guest's, like every other register: the engines convert as a thread leaves and enters.
 //   - A translation made for a window is made for that mode only: what the translators emit
 //     without it is the same, byte for byte (tests/arch/*/test_digest.c).
+//   - Faults are the guest instruction's: a fault anywhere in the code a translator emits for one
+//     guest instruction is that instruction's, with the guest's registers as they were at its start
+//     (and what a string instruction had done by then). The engine has one mechanism for it, the
+//     fault fixups of the translation (x86-64: X86FaultFixup), which say where a guest register the
+//     code set aside is. A translator meets the rule the cheapest way its architecture allows:
+//       aarch64: the code works in the engine's own registers (x26..x28) and writes a base back
+//                only after the access, so an ordinary access has nothing to record; where it
+//                borrows a guest register all the same (setting SP from a value, LDR literal,
+//                DC ZVA), an access or table load it makes meanwhile must be recorded as x86-64's;
+//       x86-64:  no register is free, so the code borrows guest registers, and records a fixup
+//                at each access it makes while one is borrowed. Probing an access first instead
+//                would not do: a store cannot be probed without writing (and a write of the same
+//                value races with other threads), nor a REP string instruction, which may fault
+//                part of the way through.
+//     tests/linux/window_fault.c checks it against the host kernel.
 //
 // A chunked window's tables, which translated code reads (x86-64: GS holds `delta`):
 //   - delta[c] for chunk c, and after the 2^(GUEST_WINDOW_ADDRESS_BITS - shift) chunks a guard that
@@ -33,8 +48,12 @@
 //   - reverse[h] right below delta, for the 2^(GUEST_WINDOW_HOST_BITS - shift) chunks of the host's
 //     own address space: guest - host for a host chunk that holds a guest chunk, which translated
 //     code takes the guest's RSP from.
-//   - An entry of a chunk the host holds nothing for is GUEST_WINDOW_NO_CHUNK, 2^63: the host
-//     address it gives is not canonical, and faults.
+//   - An entry of a chunk the host holds nothing for is GUEST_WINDOW_NO_CHUNK, 2^55: the host
+//     address it gives a guest address (below 2^47) faults on every host CPU. On x86-64 it is not
+//     canonical. On AArch64 bit 55 picks the kernel's half of the address space, also where the
+//     CPU ignores an address's top byte (Linux's user space: TBI), which 2^63 would not (the host
+//     would reach its own memory at the guest's address), and it is not canonical where the CPU
+//     does not.
 //   - The tables are made a page at a time, as they are first used (the host holds only the pages
 //     of the chunks it has slots for, and of those translated code has read): a page not made yet
 //     faults when translated code reads it, and the host makes it then, every entry
@@ -59,7 +78,7 @@
 // many 8-byte entries).
 #define GUEST_WINDOW_DELTA_ENTRIES (UINT64_C(1) << 32)
 // A table entry of a chunk the host holds nothing for.
-#define GUEST_WINDOW_NO_CHUNK INT64_MIN
+#define GUEST_WINDOW_NO_CHUNK (INT64_C(1) << 55)
 
 typedef struct {
     uintptr_t base;         // linear: the base (0: no window, guest addresses are host addresses)

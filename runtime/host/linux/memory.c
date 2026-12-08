@@ -106,8 +106,11 @@ static MmSpace view(LinuxAddressSpace *space) {
 
 MmSpace linux_memory_view(LinuxAddressSpace *space) { return view(space); }
 
-int linux_memory_untouched(const LinuxAddressSpace *space, uint64_t start, uint64_t size, unsigned char *map) {
-    enum { PRESENT = 1, SWAPPED = 2, BATCH = 512 };
+// /proc/self/pagemap's entries of the space's [start, start + size): map[i] is 1 for page i when it is
+// neither present nor swapped out, and, with `file`, also when it is present and a page of the file's
+// own (bit 61: a file's page cache, or shared memory), not one the process copied on a write.
+static int pagemap(const LinuxAddressSpace *space, uint64_t start, uint64_t size, unsigned char *map, int file) {
+    enum { FILE_PAGE = 1, PRESENT = 4, SWAPPED = 2, BATCH = 512 };
     int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -errno;
     start = (uint64_t)(uintptr_t)guest_memory_data(&space->memory, start); // the host's pages
@@ -121,11 +124,22 @@ int linux_memory_untouched(const LinuxAddressSpace *space, uint64_t start, uint6
             error = got < 0 ? -errno : -LINUX_EIO;
             break;
         }
-        for (uint64_t i = 0; i < count; ++i) map[done + i] = !((entries[i] >> 62) & (PRESENT | SWAPPED));
+        for (uint64_t i = 0; i < count; ++i) {
+            unsigned bits = (unsigned)(entries[i] >> 61); // 61 file page, 62 swapped, 63 present
+            map[done + i] = !(bits & (PRESENT | SWAPPED)) || (file && bits == (PRESENT | FILE_PAGE));
+        }
         done += count;
     }
     close(fd);
     return error;
+}
+
+int linux_memory_untouched(const LinuxAddressSpace *space, uint64_t start, uint64_t size, unsigned char *map) {
+    return pagemap(space, start, size, map, 0);
+}
+
+int linux_memory_unwritten(const LinuxAddressSpace *space, uint64_t start, uint64_t size, unsigned char *map) {
+    return pagemap(space, start, size, map, 1);
 }
 
 // The interface: each change to the address space happens whole under the write lock, which the

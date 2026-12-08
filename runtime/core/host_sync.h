@@ -16,6 +16,9 @@
 //                       void kernel_rwlock_init(KernelRwLock *l);
 //                       void kernel_rwlock_destroy(KernelRwLock *l);
 //                       void kernel_rwlock_read_lock(KernelRwLock *l);
+//                       int kernel_rwlock_try_read_lock(KernelRwLock *l); (nonzero: taken; it
+//                         never waits, for a thread that holds a lock which a writer of `l`
+//                         may want next)
 //                       void kernel_rwlock_read_unlock(KernelRwLock *l);
 //                       void kernel_rwlock_write_lock(KernelRwLock *l);
 //                       void kernel_rwlock_write_unlock(KernelRwLock *l);

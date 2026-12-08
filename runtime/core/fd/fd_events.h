@@ -33,13 +33,15 @@ typedef struct {
     uint16_t events, revents;
 } GuestPollFd;
 
+// Each works on the descriptors of the calling process, `files` (GuestHost.files): where several
+// guest processes share a host process, they share these operations, not a descriptor table.
 typedef struct {
-    int64_t (*create)(unsigned flags);
-    int64_t (*counter)(uint32_t initial, unsigned flags);
-    int64_t (*control)(int queue, int operation, int fd, GuestFdEvent event);
+    int64_t (*create)(GuestFdTable *files, unsigned flags);
+    int64_t (*counter)(GuestFdTable *files, uint32_t initial, unsigned flags);
+    int64_t (*control)(GuestFdTable *files, int queue, int operation, int fd, GuestFdEvent event);
     // Absolute guest monotonic time in ns, 0 for a nonblocking check or -1 for no deadline.
-    int64_t (*wait)(int queue, GuestFdEvent *events, size_t capacity, int64_t deadline_ns);
-    int64_t (*poll)(GuestPollFd *fds, size_t count, int64_t *remaining_ns);
+    int64_t (*wait)(GuestFdTable *files, int queue, GuestFdEvent *events, size_t capacity, int64_t deadline_ns);
+    int64_t (*poll)(GuestFdTable *files, GuestPollFd *fds, size_t count, int64_t *remaining_ns);
 } GuestFdEventOps;
 
 typedef struct GuestFdWatch {

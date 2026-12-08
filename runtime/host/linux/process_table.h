@@ -12,6 +12,9 @@ struct KernelFiles;
 typedef struct {
     struct Instance *instance;
     int64_t (*blocking_syscall)(struct KernelTask *task, long number, const uint64_t args[6]);
+    // Optional: host child `host` ended with wait status `status`, told before the table hears of
+    // it (the zygote answers the client of a process it started for vmia exec: host/linux/zygote.h).
+    void (*ended)(struct Instance *instance, pid_t host, int status);
 } LinuxProcessHost;
 
 extern const KernelProcessTableHost linux_process_table_host;

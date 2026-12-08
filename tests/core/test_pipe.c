@@ -109,7 +109,7 @@ static void check_pipe_snapshot(Instance *instance, GuestFdResource reader) {
 
 static int commits;
 
-static int commit_pipe_payload(void *bytes, size_t size) {
+static int commit_reserved(void *bytes, size_t size) {
     CHECK(bytes);
     CHECK_EQ(size, KERNEL_PIPE_BUF);
     return ++commits == 1 ? -LINUX_ENOMEM : 0;
@@ -142,7 +142,7 @@ static void check_shared_pipe(void) {
     KernelLocalInstance local;
     CHECK_EQ(kernel_local_instance_init(&local, &shared, 1, NULL, NULL, NULL), 0);
     local.processes.self = 1;
-    local.instance.commit_pipe_payload = commit_pipe_payload;
+    local.instance.commit_reserved = commit_reserved;
     GuestFdTable files;
     guest_fd_table_init(&files);
     int fds[2];

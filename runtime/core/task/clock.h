@@ -87,8 +87,50 @@ enum { KERNEL_RUSAGE_SELF = 0, KERNEL_RUSAGE_CHILDREN = -1, KERNEL_RUSAGE_THREAD
 typedef int (*KernelHostUsage)(struct KernelTask *task, int who, KernelRusage *out);
 // getrusage(who, address) and times(address), with Linux's semantics, on the host's usage (NULL:
 // ENOSYS). times returns the guest's monotonic clock in clock ticks (USER_HZ, 100 a second).
+// RUSAGE_SELF's and times' own CPU times are the process's (kernel_process_cpu) where the host
+// counts its threads' (HostThread.cpu_time), the host's otherwise.
 int64_t kernel_getrusage_guest(struct KernelTask *task, KernelHostUsage usage, int32_t who, uint64_t address);
 int64_t kernel_times_guest(struct KernelTask *task, KernelHostUsage usage, uint64_t address);
+
+// ---- A process's CPU time ------------------------------------------------------------------------
+//
+// Linux counts CPU time per thread, and a process's is its threads': those that ended and those
+// that run. A host process may run several guest processes (refactor/22-single-process.md, section
+// 15), so the host's count of its own process is not a guest process's: core sums it from the
+// threads, with the host's count of each host thread (HostThread.cpu_time, a primitive). A thread
+// counts from the moment it joins a process (kernel_task_link, kernel_task_alone: what the host
+// thread used before, as another process's or as nothing, is not this one's) until it leaves it
+// (kernel_task_unlink), when what it used goes to the process's total of ended threads. A vfork
+// child's thread so counts as the child's until it is its parent's again. The process's total goes
+// to the process table as it ends (kernel_process_exit), for its parent's RUSAGE_CHILDREN, wait4's
+// rusage and SIGCHLD's si_utime. Without the primitive the host's own count of its process is used.
+
+typedef struct KernelCpuTime {
+    uint64_t user_ns, system_ns;
+} KernelCpuTime;
+
+struct KernelProcess;
+// The spin lock (KernelProcess.cpu_lock) under which the process's thread list changes, besides
+// the locks of the SIGNAL class: a sum of its threads takes it alone.
+void kernel_cpu_lock(struct KernelProcess *process);
+void kernel_cpu_unlock(struct KernelProcess *process);
+// `task` joins its process, or leaves it, as it goes on or off its list: under kernel_cpu_lock,
+// from kernel_task_link, kernel_task_alone and kernel_task_unlink.
+void kernel_cpu_join(struct KernelTask *task);
+void kernel_cpu_leave(struct KernelTask *task);
+// A fork child's process, which the host forked (its threads were its parent's): it has used none.
+// On its only thread, before any other runs (kernel_signal_on_fork, kernel_process_forked).
+void kernel_cpu_forked(struct KernelProcess *process);
+// `to` goes on as `from` (an execve that makes a new process, kernel_inprocess_exec): it has used
+// what `from` used so far.
+void kernel_cpu_carry(struct KernelProcess *to, struct KernelProcess *from);
+// The CPU time `process` has used: 0, or -ENOSYS where the host does not count its threads'.
+int kernel_process_cpu(struct KernelProcess *process, KernelCpuTime *out);
+// clock_gettime (resolution 0) and clock_getres (1) of the CPU clocks the kernel answers: the
+// calling process's (CLOCK_PROCESS_CPUTIME_ID, and the clock of its own pid that
+// clock_getcpuclockid makes) and its threads' by tid (pthread_getcpuclockid's). 0 with value[0]
+// seconds and value[1] nanoseconds, a negative errno, or -ENOSYS for a clock the host answers.
+int kernel_cpu_clock(struct KernelTask *task, uint32_t clock, int resolution, int64_t value[2]);
 
 // A time of the guest's `clock` in nanoseconds as the host's same clock tells it, for an absolute
 // deadline handed to the host: monotonic clocks lose the offset, the others stay as they are.

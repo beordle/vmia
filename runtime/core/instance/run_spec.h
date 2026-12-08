@@ -121,6 +121,7 @@ typedef struct {
     bool cache_policy; // --root and -v take cache=
     bool publish;      // -p
     bool detach;       // -d
+    bool exec;         // vmia exec: one more process in a running instance (instance_exec)
     bool gui, audio, serial;
 } RunHost;
 

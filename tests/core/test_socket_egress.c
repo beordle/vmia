@@ -110,7 +110,7 @@ int main(void) {
     // The answer is there to read: the socket is readable, and the answer comes from the server.
     GuestPollFd poll_fd = {.fd = udp, .events = GUEST_EVENT_IN};
     int64_t no_wait = 0;
-    CHECK_EQ(host_events.poll(&poll_fd, 1, &no_wait), 1);
+    CHECK_EQ(host_events.poll(host_events_registry()->files, &poll_fd, 1, &no_wait), 1);
     CHECK_EQ(poll_fd.revents, GUEST_EVENT_IN);
     const GuestFdResource *udp_resource = guest_fd_get(&files, udp);
     CHECK_EQ(udp_resource->ops->socket_error(udp_resource->metadata, LINUX_ECONNREFUSED), 0);

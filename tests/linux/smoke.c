@@ -13,6 +13,9 @@
 //   smoke xstate     check the signal frame's fpstate against CPUID and XGETBV, AT_MINSIGSTKSZ,
 //                    vector registers coming back from the frame, and a small alternate stack;
 //                    print what it found, exit 0 if it is as Linux has it on this CPU
+//   smoke stack-pointer
+//                    RSP's own arithmetic (LEA, AND, XCHG, CMOV, LEAVE, CALL and RET) and reads
+//                    of it as a value, checked against what the CPU gives; exit 0 if all are so
 //   smoke insn       run the instructions an instruction policy covers (CPUID, RDTSC, RDTSCP,
 //                    RDRAND) and print what they return, for tests/linux/run.sh to compare
 //   smoke child X    print "child X" and exit with status 3 when the thread is the process's first
@@ -1562,6 +1565,25 @@ static void check_fork_beside_vfork(void) {
            "a fork while another thread's vfork child runs");
 }
 
+// A fork copies every private page, also one the guest may not read (PROT_NONE): the child sees what
+// was there once it makes the page readable. (The Windows worker's fork left such regions out.)
+static void check_fork_prot_none(void) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    unsigned char *hidden = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (hidden == MAP_FAILED) {
+        report("fork-prot-none", 0, "mmap");
+        return;
+    }
+    hidden[0] = 0x5a;
+    hidden[page + 7] = 0xa5;
+    mprotect(hidden, 2 * page, PROT_NONE);
+    pid_t pid = fork();
+    if (pid == 0) _exit(!mprotect(hidden, 2 * page, PROT_READ) && hidden[0] == 0x5a && hidden[page + 7] == 0xa5 &&
+                                !hidden[1] ? 5 : 1);
+    report("fork-prot-none", exit_status(pid) == 5, "a fork child's PROT_NONE page did not hold its parent's bytes");
+    munmap(hidden, 2 * page);
+}
+
 // A thread asleep in epoll_wait on a pipe's write end while another starts children: they must
 // not keep the write end open once the parent closes its own, or the reader sees no EOF. (The
 // vmia worker's sleeping wait held the end's description, which the host fork copied.)
@@ -1676,6 +1698,7 @@ static void check_processes(void) {
     report("posix-spawn-missing", spawned == ENOENT, "posix_spawn did not report ENOENT");
     check_concurrent_vfork_exec();
     check_fork_beside_vfork();
+    check_fork_prot_none();
     check_epoll_sleep_fork();
 
     // sigqueue names its sender by the pid the receiver knows it by. (SIGUSR2 is ignored here.)
@@ -2165,7 +2188,9 @@ static void check_locks(void) {
     int waited = fcntl(rw, F_SETLKW, &wanted) == 0;
     clock_gettime(CLOCK_MONOTONIC, &end);
     long elapsed_ms = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
-    report("fcntl-setlkw", signalled && waited && elapsed_ms >= 20 && exit_status(pid) == 0, "F_SETLKW did not wait");
+    // The child is waited for whatever the rest says: one left unreaped is a later check's child.
+    int child_ok = exit_status(pid) == 0;
+    report("fcntl-setlkw", signalled && waited && elapsed_ms >= 20 && child_ok, "F_SETLKW did not wait");
     close(rw);
     close(ends[0]);
     close(other);
@@ -4578,6 +4603,112 @@ static int vector_rounds(long number, int signals, long ms) {
     return bad;
 }
 
+// The stack pointer's own arithmetic and reads of it as a value, which a guest window translates
+// apart (runtime/arch/window.h: RSP holds the host's address there); each result is the CPU's,
+// whatever the stack's address. Prints "stack-pointer NAME VALUE" of each one that differs from
+// it, and "stack-pointer ok" when none does.
+static int run_stack_pointer(void) {
+    uint64_t v[10];
+    // Below the red zone first: the compiler may keep something there.
+    __asm__ volatile(
+        "sub $128, %%rsp\n\t"
+        // push 42; sub rsp, 8; lea rsp, [rsp+8]; pop: 42.
+        "push $42\n\t"
+        "sub $8, %%rsp\n\t"
+        "lea 8(%%rsp), %%rsp\n\t"
+        "pop %%rax\n\t"
+        "mov %%rax, 0(%%rdi)\n\t"
+        // lea rsp, [rsp-0x1000] (disp32), and [rsp+rcx*8+disp8] back up: 0x1000 down, 0x1000 up.
+        "mov %%rsp, %%rbx\n\t"
+        "lea -0x1000(%%rsp), %%rsp\n\t"
+        "mov %%rsp, %%rax\n\t"
+        "mov $0x1fe, %%rcx\n\t"
+        "lea 16(%%rsp,%%rcx,8), %%rsp\n\t"
+        "sub %%rax, %%rbx\n\t"
+        "mov %%rbx, 8(%%rdi)\n\t"
+        "mov %%rsp, %%rbx\n\t"
+        "sub %%rax, %%rbx\n\t"
+        "mov %%rbx, 16(%%rdi)\n\t"
+        // lea rsp, [rsp+rcx] (mod 00), lea rsp, [rsp], and [rsp+rcx+8] back: where it was.
+        "mov %%rsp, %%rbx\n\t"
+        "mov $-0x40, %%rcx\n\t"
+        "lea (%%rsp,%%rcx), %%rsp\n\t"
+        "lea (%%rsp), %%rsp\n\t"
+        "neg %%rcx\n\t"
+        "push $9\n\t"
+        "lea 8(%%rsp,%%rcx), %%rsp\n\t"
+        "sub %%rsp, %%rbx\n\t"
+        "mov %%rbx, 24(%%rdi)\n\t"
+        // lea r, [rsp]: the guest's address of the top of the stack, which reads what push wrote.
+        "push $7\n\t"
+        "lea (%%rsp), %%rax\n\t"
+        "mov (%%rax), %%rcx\n\t"
+        "lea 8(%%rsp), %%rsp\n\t"
+        "mov %%rcx, 32(%%rdi)\n\t"
+        // and rsp, -16 as glibc aligns its stack: 16-aligned.
+        "mov %%rsp, %%rbx\n\t"
+        "sub $8, %%rsp\n\t"
+        "and $-16, %%rsp\n\t"
+        "mov %%rsp, %%rax\n\t"
+        "mov %%rbx, %%rsp\n\t"
+        "and $15, %%rax\n\t"
+        "mov %%rax, 40(%%rdi)\n\t"
+        // lea rsp, [rbp-disp] after mov rbp, rsp, and leave: the frame and back.
+        "push %%rbp\n\t"
+        "mov %%rsp, %%rbp\n\t"
+        "push $11\n\t"
+        "sub $40, %%rsp\n\t"
+        "lea -8(%%rbp), %%rsp\n\t"
+        "pop %%rax\n\t"
+        "push %%rax\n\t"
+        "leave\n\t"
+        "mov %%rax, 48(%%rdi)\n\t"
+        // xchg rsp, r twice and cmove rsp, r: a stack that push and pop use, and 64 down.
+        "mov %%rsp, %%rbx\n\t"
+        "lea -64(%%rsp), %%rdx\n\t"
+        "xchg %%rsp, %%rdx\n\t"
+        "push $13\n\t"
+        "pop %%rcx\n\t"
+        "xchg %%rdx, %%rsp\n\t"
+        "cmp %%rax, %%rax\n\t"
+        "cmove %%rdx, %%rsp\n\t"
+        "cmovne %%rbx, %%rsp\n\t"
+        "mov %%rbx, %%rax\n\t"
+        "sub %%rsp, %%rax\n\t"
+        "add %%rcx, %%rax\n\t"
+        "mov %%rbx, %%rsp\n\t"
+        "mov %%rax, 56(%%rdi)\n\t"
+        // lea rsp, [rsp+r8+disp32].
+        "mov %%rsp, %%rbx\n\t"
+        "mov $-0x2000, %%r8\n\t"
+        "lea 0x1000(%%rsp,%%r8), %%rsp\n\t"
+        "push $17\n\t"
+        "pop %%rcx\n\t"
+        "lea 0x1000(%%rsp), %%rsp\n\t"
+        "sub %%rsp, %%rbx\n\t"
+        "add %%rcx, %%rbx\n\t"
+        "mov %%rbx, 64(%%rdi)\n\t"
+        // call and ret around lea rsp, [rsp+8] and back.
+        "call 1f\n\t"
+        "jmp 2f\n\t"
+        "1: lea 8(%%rsp), %%rsp\n\t"
+        "lea -8(%%rsp), %%rsp\n\t"
+        "ret\n\t"
+        "2: movq $19, 72(%%rdi)\n\t"
+        "add $128, %%rsp\n\t"
+        :
+        : "D"(v)
+        : "rax", "rbx", "rcx", "rdx", "r8", "memory", "cc");
+    static const uint64_t expected[10] = {42, 0x1000, 0x1000, 0, 7, 0, 11, 64 + 13, 17, 19};
+    static const char *const names[10] = {"lea-pop", "lea-disp32", "lea-index", "lea-index-mod0", "lea-value",
+                                          "and-align", "leave", "xchg-cmov", "lea-r8", "call-ret"};
+    int bad = 0;
+    for (int i = 0; i < 10; ++i)
+        if (v[i] != expected[i]) printf("stack-pointer %s %#llx\n", names[i], (unsigned long long)v[i]), bad = 1;
+    if (!bad) printf("stack-pointer ok\n");
+    return bad;
+}
+
 static int run_vector_calls(void) {
     unsigned regs[4];
     xstate_cpuid(1, 0, regs);
@@ -4640,6 +4771,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "isa")) return run_isa_instructions();
     if (argc == 2 && !strcmp(argv[1], "xstate")) return run_xstate();
     if (argc == 2 && !strcmp(argv[1], "vectors")) return run_vector_calls();
+    if (argc == 2 && !strcmp(argv[1], "stack-pointer")) return run_stack_pointer();
     if (argc == 2 && !strcmp(argv[1], "insn")) return run_policed_instructions();
     if (argc == 3 && !strcmp(argv[1], "child")) return run_child(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "pause")) return pause();

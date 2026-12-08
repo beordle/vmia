@@ -1461,10 +1461,16 @@ static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, u
     int stack = snapshot_get_u8(in) != 0;
     const MmSpace *space = restore->memory;
     size_t page = space->memory->page_size;
-    if (in->error || !region.size || (region.start.value | region.size) % page ||
-        region.start.value < space->low || region.start.value >= space->high ||
+    if (in->error || !region.size || (region.start.value | region.size) % page)
+        return FAIL(restore, -LINUX_EINVAL, "a mapping of the snapshot is damaged");
+    // A snapshot records guest addresses: it restores where this worker's guest address space holds
+    // them (a guest window of another size or kind, macOS's checkpoint reservation, may not).
+    if (region.start.value < space->low || region.start.value >= space->high ||
         region.size > space->high - region.start.value)
-        return FAIL(restore, -LINUX_EINVAL, "a mapping of the snapshot lies outside the guest's window");
+        return FAIL(restore, -LINUX_EINVAL,
+                    "a mapping of the snapshot lies outside the guest's window: 0x%llx (%llu bytes), where this "
+                    "worker's guest addresses are [0x%llx, 0x%llx)", (unsigned long long)region.start.value,
+                    (unsigned long long)region.size, (unsigned long long)space->low, (unsigned long long)space->high);
     // What the region maps, where the record goes on (REGION_*): absent in older snapshots.
     uint8_t kind = in->position < in->size ? snapshot_get_u8(in) : REGION_MEMORY;
     if (!stack && kind == REGION_PATH_FILE) return restore_path_region(restore, state, in, region);

@@ -47,6 +47,12 @@ static inline void kernel_rwlock_read_lock(KernelRwLock *l) {
     if (l->writer) host_wasm_sync_broken("kernel rwlock read while written");
     l->readers++;
 }
+// One thread: the lock is free unless this thread writes it.
+static inline int kernel_rwlock_try_read_lock(KernelRwLock *l) {
+    if (l->writer) return 0;
+    l->readers++;
+    return 1;
+}
 static inline void kernel_rwlock_read_unlock(KernelRwLock *l) { l->readers--; }
 static inline void kernel_rwlock_write_lock(KernelRwLock *l) {
     if (l->writer || l->readers) host_wasm_sync_broken("kernel rwlock written while held");

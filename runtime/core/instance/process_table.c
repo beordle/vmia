@@ -120,7 +120,8 @@ static void unlock(KernelProcessTable *table) { kernel_ptable_unlock_word(&table
 
 static void signal_group(KernelProcessTable *table, int32_t pgid, int signal);
 static void detach_tracees(KernelPidTable *records, Notices *notices, int32_t tracer, int32_t tgid);
-static void trace_ends(KernelPidTable *records, Notices *notices, KernelPidRecord *record);
+static void trace_ends(KernelPidTable *records, Notices *notices, KernelPidRecord *record, int process_ends);
+static void remote_ends(KernelPidTable *records, Notices *notices, int32_t tid, int32_t tgid);
 
 static void add_hangup(Notices *notices, int32_t pgid, int cont) {
     if (pgid <= 0) return;
@@ -319,6 +320,13 @@ static void release(KernelPidTable *records, KernelPidRecord *record) {
     pidns_put(records, record->pid_namespace);
     records->child_signals[record - records->records].info.ssi_signo = 0;
     memset(program_of(records, record), 0, sizeof(KernelPidProgram));
+    // A request it made goes with it: its answer, if one comes, finds nobody (kernel_ptable_remote_answer).
+    KernelRemoteRequest *request = &records->remote[record - records->records];
+    if (request->state == KERNEL_REMOTE_POSTED || request->state == KERNEL_REMOTE_TAKEN)
+        atomic_fetch_sub_explicit(&records->remote_open, 1, memory_order_relaxed);
+    request->state = KERNEL_REMOTE_FREE;
+    request->sequence++;
+    records->spaces[record - records->records] = 0;
     // Its tracing goes with it; a stopped thread sleeping on `wake` is gone with its process.
     KernelPtraceRecord *trace = &records->ptrace[record - records->records];
     uint32_t wake = atomic_load_explicit(&trace->wake, memory_order_relaxed);
@@ -809,7 +817,7 @@ void kernel_ptable_remove_thread(KernelProcessTable *table, int32_t tid) {
     if (record) {
         int32_t pid = record->tgid;
         detach_tracees(records, &notices, tid, 0); // the thread traced them, not its process
-        trace_ends(records, &notices, record);
+        trace_ends(records, &notices, record, 0);
         if (record->kind == KERNEL_PID_THREAD) release(records, record);
         else record->leader_exited = 1;
         int32_t next = surviving_thread(records, pid);
@@ -830,7 +838,7 @@ static void remove_threads(KernelPidTable *records, Notices *notices, int32_t pi
     for (unsigned index = 0; index < used_slots(records); ++index) {
         KernelPidRecord *record = &records->records[index];
         if (record->state == KERNEL_PID_FREE || record->kind != KERNEL_PID_THREAD || record->tgid != pid) continue;
-        trace_ends(records, notices, record);
+        trace_ends(records, notices, record, 0);
         release(records, record);
     }
 }
@@ -884,6 +892,10 @@ int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, 
             thread->cred.user_namespace = 0;
         }
         remove_threads(records, &notices, pid);
+        // A new address space: what was asked of the old one is not answered from this one.
+        uint32_t *space = &records->spaces[process - records->records];
+        if (*space && !++*space) *space = 1;
+        remote_ends(records, &notices, 0, pid);
         FOR_EACH_PROCESS(records, child)
             if (child->parent == pid) child->parent_tid = 0;
         process->leader_exited = 0;
@@ -978,13 +990,11 @@ static void detach_tracees(KernelPidTable *records, Notices *notices, int32_t tr
     }
 }
 
-// The thread of `record` ends or is no longer stopped for good: a request its tracer waits on is not
-// going to be answered (kernel_ptable_ptrace_request).
-static void trace_ends(KernelPidTable *records, Notices *notices, KernelPidRecord *record) {
-    KernelPtraceRecord *trace = trace_at(records, record);
-    trace->stopped = 0;
-    if (trace->tracer && trace->request.posted != trace->request.served)
-        wake_parent(records, notices, trace->tracer_tgid);
+// The thread of `record` ends (and with `process_ends` its process): it is no longer stopped, and the
+// requests made of it, or of its process, are not going to be answered (kernel_ptable_remote_call).
+static void trace_ends(KernelPidTable *records, Notices *notices, KernelPidRecord *record, int process_ends) {
+    trace_at(records, record)->stopped = 0;
+    remote_ends(records, notices, record->id, process_ends ? record->id : 0);
 }
 
 int kernel_ptable_ptrace_attach(KernelProcessTable *table, int32_t tracer, int32_t target, int how, uint32_t options,
@@ -1068,75 +1078,175 @@ int kernel_ptable_ptrace_resume(KernelProcessTable *table, int32_t tracer, int32
     return result;
 }
 
-// The tracing of `target` if it is a stopped tracee of `tracer`, with request `posted` (0: any)
-// still its own.
-static KernelPtraceRecord *stopped_tracee(KernelPidTable *records, int32_t tracer, int32_t target, uint32_t posted,
-                                          KernelPidRecord **tracee) {
-    *tracee = find(records, target);
-    KernelPtraceRecord *trace = *tracee ? trace_at(records, *tracee) : NULL;
-    if (!trace || trace->tracer != tracer || !trace->stopped) return NULL;
-    return !posted || trace->request.posted == posted ? trace : NULL;
-}
-
-int kernel_ptable_ptrace_request(KernelProcessTable *table, int32_t tracer, int32_t target,
-                                 KernelPtraceRequest *request) {
-    KernelPidTable *records = table->records;
+void kernel_ptable_ptrace_wake(KernelProcessTable *table, int32_t tid) {
     Notices notices = {.count = 0};
     lock(table);
-    KernelPidRecord *tracee;
-    KernelPtraceRecord *trace = stopped_tracee(records, tracer, target, 0, &tracee);
-    KernelPidRecord *own = trace ? live_process(records, trace->tracer_tgid) : NULL;
-    if (!own) {
-        unlock(table);
-        return -LINUX_ESRCH;
-    }
-    uint32_t posted = trace->request.posted + 1;
-    if (!posted) posted = 1; // 0 stands for any (stopped_tracee)
-    trace->request = *request;
-    trace->request.posted = posted;
-    trace->request.served = posted - 1;
-    _Atomic uint32_t *events = &own->events; // the tracee's answer moves it (kernel_ptable_ptrace_answer)
-    uint32_t seen = atomic_load_explicit(events, memory_order_acquire);
-    wake_tracee(records, &notices, tracee);
+    KernelPidRecord *tracee = find(table->records, tid);
+    if (tracee && trace_at(table->records, tracee)->stopped) wake_tracee(table->records, &notices, tracee);
     unlock(table);
     deliver(table, &notices);
-    for (;;) {
-        if (table->host && table->host->wait) table->host->wait(table->context, NULL, events, seen);
-        lock(table);
-        seen = atomic_load_explicit(events, memory_order_acquire);
-        trace = stopped_tracee(records, tracer, target, posted, &tracee);
-        int answered = trace && trace->request.served == posted, result = -LINUX_ESRCH;
-        if (answered) {
-            result = trace->request.result;
-            request->size = trace->request.size;
-            memcpy(request->data, trace->request.data, sizeof(request->data));
-            trace->request.op = 0;
-        }
-        unlock(table);
-        if (!trace || answered) return result;
-        if (!table->host || !table->host->wait) return -LINUX_ESRCH;
+}
+
+// ---- Requests to another process (core/task/remote.h) ----------------------------------------
+
+// The requests made of thread `tid` or of process `tgid` (0: none) fail: their target is gone.
+static void remote_ends(KernelPidTable *records, Notices *notices, int32_t tid, int32_t tgid) {
+    if (!atomic_load_explicit(&records->remote_open, memory_order_relaxed)) return;
+    unsigned used = used_slots(records);
+    for (unsigned index = 0; index < used; ++index) {
+        KernelRemoteRequest *request = &records->remote[index];
+        if (request->state != KERNEL_REMOTE_POSTED && request->state != KERNEL_REMOTE_TAKEN) continue;
+        int mine = request->answerer == KERNEL_REMOTE_THREAD ? request->target == tid
+                                                              : tgid && request->target == tgid;
+        if (!mine) continue;
+        atomic_fetch_sub_explicit(&records->remote_open, 1, memory_order_relaxed);
+        request->state = KERNEL_REMOTE_ANSWERED;
+        request->result = -LINUX_ESRCH;
+        request->size = 0;
+        wake_parent(records, notices, request->requester_tgid);
     }
 }
 
-int kernel_ptable_ptrace_asked(KernelProcessTable *table, KernelPtraceRecord *trace, KernelPtraceRequest *out) {
+unsigned char *kernel_ptable_remote_block(KernelProcessTable *table, int32_t tid) {
+    if (!table->transfers) return NULL;
     lock(table);
-    int asked = trace->tracer && trace->stopped && trace->request.op && trace->request.served != trace->request.posted;
-    if (asked) *out = trace->request;
+    KernelPidRecord *self = find(table->records, tid);
+    unsigned char *block = self ? table->transfers->bytes[self - table->records->records] : NULL;
     unlock(table);
-    return asked;
+    return block;
 }
 
-void kernel_ptable_ptrace_answer(KernelProcessTable *table, KernelPtraceRecord *trace,
-                                 const KernelPtraceRequest *answer) {
+int kernel_ptable_space(KernelProcessTable *table, int32_t pid, uint64_t *identity, uint32_t *space) {
+    lock(table);
+    KernelPidRecord *process = live_process(table->records, pid);
+    if (process) {
+        uint32_t *number = &table->records->spaces[process - table->records->records];
+        if (!*number) *number = 1;
+        *identity = process->identity;
+        *space = *number;
+    }
+    unlock(table);
+    return process ? 0 : -LINUX_ESRCH;
+}
+
+int kernel_ptable_remote_waiting(KernelProcessTable *table) {
+    return atomic_load_explicit(&table->records->remote_open, memory_order_acquire) != 0;
+}
+
+// Who answers `request`, as the table says now: the host process to ring (memory), or the stopped
+// tracee's record (registers). 0, or -ESRCH.
+static int answerer_of(KernelPidTable *records, int32_t tid, KernelRemoteRequest *request, KernelPidRecord **thread) {
+    *thread = NULL;
+    if (request->answerer == KERNEL_REMOTE_MEMORY) {
+        KernelPidRecord *process = live_process(records, request->target);
+        if (!process || process->exiting || !process->host || (process->flags & KERNEL_PID_HOST_GONE))
+            return -LINUX_ESRCH;
+        if (request->space && request->space != records->spaces[process - records->records]) return -LINUX_ESRCH;
+        request->target_host = process->host;
+        return 0;
+    }
+    KernelPidRecord *tracee = find(records, request->target);
+    KernelPtraceRecord *trace = tracee ? trace_at(records, tracee) : NULL;
+    if (!trace || trace->tracer != tid || !trace->stopped) return -LINUX_ESRCH;
+    *thread = tracee;
+    return 0;
+}
+
+int64_t kernel_ptable_remote_call(KernelProcessTable *table, struct KernelTask *task, int32_t tid,
+                                  KernelRemoteRequest *request) {
     KernelPidTable *records = table->records;
     Notices notices = {.count = 0};
+    if (!table->transfers) return -LINUX_ENOSYS;
     lock(table);
-    if (trace->tracer && trace->request.posted == answer->posted) {
-        trace->request.result = answer->result;
-        trace->request.size = answer->size;
-        memcpy(trace->request.data, answer->data, sizeof(answer->data));
-        trace->request.served = answer->posted;
-        wake_parent(records, &notices, trace->tracer_tgid);
+    KernelPidRecord *self = find(records, tid), *own = self ? live_process(records, self->tgid) : NULL, *tracee;
+    int error = own ? answerer_of(records, tid, request, &tracee) : -LINUX_ESRCH;
+    if (error) {
+        unlock(table);
+        return error;
+    }
+    KernelRemoteRequest *slot = &records->remote[self - records->records];
+    uint32_t sequence = slot->sequence + 1;
+    *slot = *request;
+    slot->state = KERNEL_REMOTE_POSTED;
+    slot->sequence = sequence;
+    slot->requester = tid;
+    slot->requester_tgid = own->id;
+    atomic_fetch_add_explicit(&records->remote_open, 1, memory_order_release);
+    _Atomic uint32_t *events = &own->events; // the answer moves it (kernel_ptable_remote_answer)
+    uint32_t seen = atomic_load_explicit(events, memory_order_acquire);
+    int64_t host = slot->target_host;
+    if (tracee) wake_tracee(records, &notices, tracee);
+    unlock(table);
+    deliver(table, &notices);
+    if (!tracee && table->ring) table->ring(table, host);
+    int interrupted = 0;
+    for (;;) {
+        if (!table->host || !table->host->wait) return -LINUX_ENOSYS;
+        if (table->host->wait(table->context, interrupted ? NULL : task, events, seen) == -LINUX_EINTR)
+            interrupted = 1;
+        lock(table);
+        seen = atomic_load_explicit(events, memory_order_acquire);
+        slot = &records->remote[self - records->records];
+        int64_t result = 0;
+        int done = slot->sequence != sequence || slot->requester != tid; // the record went: impossible while it waits
+        if (done) {
+            result = -LINUX_ESRCH;
+        } else if (slot->state == KERNEL_REMOTE_ANSWERED) {
+            done = 1;
+            result = slot->result;
+            request->size = slot->size;
+            slot->state = KERNEL_REMOTE_FREE;
+        } else if (interrupted && slot->state == KERNEL_REMOTE_POSTED) {
+            // Nobody has it yet: it is withdrawn, and the caller takes the signal.
+            done = 1;
+            result = -LINUX_EINTR;
+            slot->state = KERNEL_REMOTE_FREE;
+            atomic_fetch_sub_explicit(&records->remote_open, 1, memory_order_relaxed);
+        }
+        unlock(table);
+        if (done) return result;
+    }
+}
+
+int kernel_ptable_remote_take(KernelProcessTable *table, unsigned kind, int64_t host, int32_t tid,
+                              KernelRemoteRequest *out, uint32_t *slot, void *input, size_t capacity) {
+    KernelPidTable *records = table->records;
+    if (!table->transfers || !kernel_ptable_remote_waiting(table)) return 0;
+    lock(table);
+    unsigned used = used_slots(records);
+    int taken = 0;
+    for (unsigned index = 0; index < used && !taken; ++index) {
+        KernelRemoteRequest *request = &records->remote[index];
+        if (request->state != KERNEL_REMOTE_POSTED || request->answerer != kind) continue;
+        if (kind == KERNEL_REMOTE_MEMORY ? request->target_host != host || (tid && request->target != tid)
+                                         : request->target != tid)
+            continue;
+        request->state = KERNEL_REMOTE_TAKEN;
+        *out = *request;
+        *slot = index;
+        if (out->size > capacity) out->size = capacity;
+        memcpy(input, table->transfers->bytes[index], (size_t)out->size);
+        taken = 1;
+    }
+    unlock(table);
+    return taken;
+}
+
+void kernel_ptable_remote_answer(KernelProcessTable *table, uint32_t slot, const KernelRemoteRequest *taken,
+                                 int64_t result, const void *output, size_t size) {
+    KernelPidTable *records = table->records;
+    Notices notices = {.count = 0};
+    if (slot >= KERNEL_PID_SLOTS || size > KERNEL_TRANSFER_BLOCK) return;
+    lock(table);
+    KernelRemoteRequest *request = &records->remote[slot];
+    if (request->state == KERNEL_REMOTE_TAKEN && request->sequence == taken->sequence &&
+        request->requester == taken->requester) {
+        if (size) memcpy(table->transfers->bytes[slot], output, size);
+        request->result = result;
+        request->size = size;
+        request->state = KERNEL_REMOTE_ANSWERED;
+        atomic_fetch_sub_explicit(&records->remote_open, 1, memory_order_relaxed);
+        wake_parent(records, &notices, request->requester_tgid);
     }
     unlock(table);
     deliver(table, &notices);
@@ -1415,7 +1525,7 @@ static void end_process(KernelProcessTable *table, KernelPidRecord *process, int
     }
     ns_files_exit(records, process->id);
     detach_tracees(records, notices, 0, process->id); // as Linux's exit_ptrace
-    trace_ends(records, notices, process);
+    trace_ends(records, notices, process, 1);
     remove_threads(records, notices, process->id);
     process->state = KERNEL_PID_ZOMBIE;
     process->status = with_core_bit(process, status);
@@ -2338,8 +2448,7 @@ int kernel_ptable_queue_signal(KernelProcessTable *table, int32_t pid, int32_t t
         uint32_t *link = &list->head, previous = 0;
         while (*link) {
             KernelQueuedSignal *entry = queued_at(records, *link);
-            int other = (int)entry->info.ssi_signo;
-            if (stop_signal(other)) {
+            if (stop_signal((int)entry->info.ssi_signo)) {
                 uint32_t gone = *link;
                 *link = entry->next;
                 entry->next = records->queued_free;
