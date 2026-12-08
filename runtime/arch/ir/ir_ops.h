@@ -10,7 +10,9 @@
 
 #include "ir.h"
 
+#include <float.h>
 #include <stdint.h>
+#include <string.h>
 
 typedef struct IrV128 {
     uint64_t lo, hi;
@@ -352,6 +354,137 @@ static inline uint64_t ir_op_vmovmsk8(IrV128 a) {
         m |= ((a.hi >> (8 * i + 7)) & 1) << (i + 8);
     }
     return m;
+}
+
+// ---- Floating point (FADD .. FCVT) ----------------------------------------------------------------
+// The C types are the IEEE formats and every operation is correctly rounded to nearest, as on every
+// host here (C's default floating-point environment, which the runtime never changes); C evaluates
+// each in its own type, one rounding each (FLT_EVAL_METHOD 0), and an operation is one expression,
+// so nothing can be contracted. A NaN result is the positive quiet one, whatever the host makes.
+
+#if !defined(FLT_EVAL_METHOD) || FLT_EVAL_METHOD != 0
+#error "the IR's floating point needs each operation rounded in its own type (FLT_EVAL_METHOD 0)"
+#endif
+
+#define IR_F32_NAN UINT64_C(0x7fc00000)
+#define IR_F64_NAN UINT64_C(0x7ff8000000000000)
+
+static inline float ir_f32_of(uint64_t x) {
+    uint32_t w = (uint32_t)x;
+    float f;
+    memcpy(&f, &w, 4);
+    return f;
+}
+static inline double ir_f64_of(uint64_t x) {
+    double d;
+    memcpy(&d, &x, 8);
+    return d;
+}
+static inline uint64_t ir_f32_bits(float f) {
+    uint32_t w;
+    if (f != f) return IR_F32_NAN;
+    memcpy(&w, &f, 4);
+    return w;
+}
+static inline uint64_t ir_f64_bits(double d) {
+    uint64_t x;
+    if (d != d) return IR_F64_NAN;
+    memcpy(&x, &d, 8);
+    return x;
+}
+
+// FADD .. FDIV of type t (i32: binary32, i64: binary64).
+static inline uint64_t ir_op_farith(IrOpcode op, IrType t, uint64_t a, uint64_t b) {
+    if (t == IR_I32) {
+        float x = ir_f32_of(a), y = ir_f32_of(b), r;
+        switch (op) {
+        case IR_FADD: r = x + y; break;
+        case IR_FSUB: r = x - y; break;
+        case IR_FMUL: r = x * y; break;
+        default: r = x / y; break;
+        }
+        return ir_f32_bits(r);
+    }
+    double x = ir_f64_of(a), y = ir_f64_of(b), r;
+    switch (op) {
+    case IR_FADD: r = x + y; break;
+    case IR_FSUB: r = x - y; break;
+    case IR_FMUL: r = x * y; break;
+    default: r = x / y; break;
+    }
+    return ir_f64_bits(r);
+}
+
+// The square root of a binary64, correctly rounded, in integers (no libm: the Linux worker links
+// none, and its sqrt need not be correctly rounded): the root of the significand scaled to 110
+// bits, digit by digit, then rounded to 53 bits by its last two and what remains.
+static inline uint64_t ir_sqrt64(uint64_t x) {
+    uint64_t e = (x >> 52) & 0x7ff, m = x & ((UINT64_C(1) << 52) - 1);
+    if (e == 0x7ff) return m || (x >> 63) ? IR_F64_NAN : x; // NaN, -inf: NaN; +inf
+    if (!e && !m) return x;                                   // +0, -0
+    if (x >> 63) return IR_F64_NAN;
+    int exp;
+    if (e) {
+        m |= UINT64_C(1) << 52;
+        exp = (int)e - 1075;
+    } else {
+        exp = -1074;
+        while (!(m >> 52)) m <<= 1, --exp;
+    }
+    if (exp % 2 != 0) m <<= 1, --exp; // x = m 2^exp, exp even, m in [2^52, 2^54)
+    uint64_t hi = m >> 8, lo = m << 56, root = 0, rem = 0; // m 2^56, in [2^108, 2^110)
+    for (int i = 0; i < 64; ++i) {
+        rem = rem << 2 | hi >> 62;
+        hi = hi << 2 | lo >> 62;
+        lo <<= 2;
+        uint64_t trial = root << 2 | 1;
+        root <<= 1;
+        if (rem >= trial) rem -= trial, root |= 1;
+    }
+    // root = floor(sqrt(m 2^56)), in [2^54, 2^55): sqrt(x) = root 2^((exp - 56) / 2).
+    uint64_t q = root >> 2, half = (root >> 1) & 1, sticky = (root & 1) | (rem != 0);
+    int k = (exp - 52) / 2; // sqrt(x) ~ q 2^k
+    if (half && (sticky || (q & 1))) ++q;
+    if (q >> 53) q >>= 1, ++k;
+    return (uint64_t)(k + 52 + 1023) << 52 | (q & ((UINT64_C(1) << 52) - 1));
+}
+
+static inline uint64_t ir_op_fsqrt(IrType t, uint64_t a) {
+    if (t == IR_I64) return ir_sqrt64(a);
+    // binary32 by way of binary64: 53 bits are more than 2 * 24 + 2, so rounding twice is exact.
+    return ir_f32_bits((float)ir_f64_of(ir_sqrt64(ir_f64_bits((double)ir_f32_of(a)))));
+}
+
+// FEQ, FLT, FLE of two floats of type t.
+static inline uint64_t ir_op_fcmp(IrOpcode op, IrType t, uint64_t a, uint64_t b) {
+    double x = t == IR_I32 ? (double)ir_f32_of(a) : ir_f64_of(a), y = t == IR_I32 ? (double)ir_f32_of(b) : ir_f64_of(b);
+    return op == IR_FEQ ? x == y : op == IR_FLT ? x < y : x <= y;
+}
+
+// FTOSI: integer `to` of the float of type `from`.
+static inline uint64_t ir_op_ftosi(IrType to, IrType from, uint64_t a) {
+    double x = from == IR_I32 ? (double)ir_f32_of(a) : ir_f64_of(a);
+    if (x != x) return 0;
+    if (to == IR_I64) {
+        if (x >= 9223372036854775808.0) return (uint64_t)INT64_MAX;
+        if (x <= -9223372036854775808.0) return UINT64_C(1) << 63;
+        return (uint64_t)(int64_t)x;
+    }
+    if (x >= 2147483648.0) return 0x7fffffff;
+    if (x <= -2147483648.0) return 0x80000000;
+    return (uint32_t)(int32_t)x;
+}
+
+// SITOF: the float of type `to` of the signed integer of type `from`.
+static inline uint64_t ir_op_sitof(IrType to, IrType from, uint64_t a) {
+    uint64_t u = ir_sext64(from, a);
+    int64_t v = u <= (uint64_t)INT64_MAX ? (int64_t)u : -(int64_t)(~u) - 1;
+    return to == IR_I32 ? ir_f32_bits((float)v) : ir_f64_bits((double)v);
+}
+
+// FCVT: the float of type `to` of the float of the other width.
+static inline uint64_t ir_op_fcvt(IrType to, uint64_t a) {
+    return to == IR_I64 ? ir_f64_bits((double)ir_f32_of(a)) : ir_f32_bits((float)ir_f64_of(a));
 }
 
 #endif

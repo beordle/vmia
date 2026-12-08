@@ -89,8 +89,14 @@ enum {
     OP_I64_AND = 0x83, OP_I64_OR = 0x84, OP_I64_XOR = 0x85, OP_I64_SHL = 0x86, OP_I64_SHR_S = 0x87,
     OP_I64_SHR_U = 0x88, OP_I64_ROTL = 0x89, OP_I64_ROTR = 0x8a,
     OP_I32_WRAP_I64 = 0xa7, OP_I64_EXTEND_I32_S = 0xac, OP_I64_EXTEND_I32_U = 0xad,
-    OP_I32_EXTEND8_S = 0xc0, OP_I32_EXTEND16_S = 0xc1,
-    OP_PREFIX_FC = 0xfc, FC_MEMORY_COPY = 10,
+    OP_I32_EXTEND8_S = 0xc0, OP_I32_EXTEND16_S = 0xc1, OP_I32_GT_U = 0x4b,
+    OP_F32_EQ = 0x5b, OP_F32_LT = 0x5d, OP_F32_LE = 0x5f, OP_F64_EQ = 0x61, OP_F64_LT = 0x63, OP_F64_LE = 0x65,
+    OP_F32_SQRT = 0x91, OP_F32_ADD = 0x92, OP_F64_SQRT = 0x9f, OP_F64_ADD = 0xa0,
+    OP_F32_CONVERT_I32_S = 0xb2, OP_F32_CONVERT_I64_S = 0xb4, OP_F32_DEMOTE_F64 = 0xb6,
+    OP_F64_CONVERT_I32_S = 0xb7, OP_F64_CONVERT_I64_S = 0xb9, OP_F64_PROMOTE_F32 = 0xbb,
+    OP_I32_REINTERPRET_F32 = 0xbc, OP_I64_REINTERPRET_F64 = 0xbd, OP_F32_REINTERPRET_I32 = 0xbe,
+    OP_F64_REINTERPRET_I64 = 0xbf,
+    OP_PREFIX_FC = 0xfc, FC_I32_TRUNC_SAT_F32_S = 0, FC_MEMORY_COPY = 10,
     OP_PREFIX_SIMD = 0xfd,
     V_LOAD = 0x00, V_STORE = 0x0b, V_CONST = 0x0c, V_SHUFFLE = 0x0d, V_I64X2_SPLAT = 0x12, V_I64X2_EXTRACT_LANE = 0x1d,
     V_I64X2_REPLACE_LANE = 0x1e, V_NOT = 0x4d, V_AND = 0x4e, V_ANDNOT = 0x4f, V_OR = 0x50, V_XOR = 0x51,
@@ -187,6 +193,69 @@ static void value_as(Fn *f, IrValue v, IrType as) {
     else if (!wide(ty) && ty != IR_V128 && wide(as)) op(f, OP_I64_EXTEND_I32_U);
 }
 static void value(Fn *f, IrValue v) { get(f, f->local[v]); }
+
+// ---- Floating point -------------------------------------------------------------------------------------
+
+// Float v (the bits of a binary32 in an i32, of a binary64 in an i64) on the stack as an f32 or f64.
+static void float_value(Fn *f, IrValue v, IrType ty) {
+    value_as(f, v, ty);
+    op(f, ty == IR_I64 ? OP_F64_REINTERPRET_I64 : OP_F32_REINTERPRET_I32);
+}
+
+// The f32 or f64 on the stack as the IR's bits: a NaN is the positive quiet one (ir_ops.h), where
+// WebAssembly leaves its sign and payload open.
+static void float_result(Fn *f, IrType ty) {
+    if (ty == IR_I64) {
+        uint32_t t = f->t64[0];
+        op(f, OP_I64_REINTERPRET_F64), set(f, t);
+        i64c(f, UINT64_C(0x7ff8000000000000));
+        get(f, t);
+        get(f, t), i64c(f, INT64_MAX), op(f, OP_I64_AND), i64c(f, UINT64_C(0x7ff0000000000000)), op(f, OP_I64_GT_U);
+    } else {
+        uint32_t t = f->t32[0];
+        op(f, OP_I32_REINTERPRET_F32), set(f, t);
+        i32c(f, 0x7fc00000);
+        get(f, t);
+        get(f, t), i32c(f, 0x7fffffff), op(f, OP_I32_AND), i32c(f, 0x7f800000), op(f, OP_I32_GT_U);
+    }
+    op(f, OP_SELECT);
+}
+
+static void floating(Fn *f, const IrOp *o) {
+    IrType ty = (IrType)o->ty, sty = (IrType)o->sty;
+    int d = ty == IR_I64, sd = sty == IR_I64;
+    switch ((IrOpcode)o->op) {
+    case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV:
+        float_value(f, o->a, ty), float_value(f, o->b, ty);
+        op(f, (unsigned char)((d ? OP_F64_ADD : OP_F32_ADD) + (o->op - IR_FADD))); // add, sub, mul, div in a row
+        float_result(f, ty);
+        break;
+    case IR_FSQRT:
+        float_value(f, o->a, ty);
+        op(f, d ? OP_F64_SQRT : OP_F32_SQRT);
+        float_result(f, ty);
+        break;
+    case IR_FEQ: case IR_FLT: case IR_FLE:
+        float_value(f, o->a, sty), float_value(f, o->b, sty);
+        op(f, o->op == IR_FEQ ? (sd ? OP_F64_EQ : OP_F32_EQ) : o->op == IR_FLT ? (sd ? OP_F64_LT : OP_F32_LT)
+                                                              : (sd ? OP_F64_LE : OP_F32_LE));
+        break;
+    case IR_FTOSI: // trunc_sat: toward zero, saturated, NaN 0, as the IR has it
+        float_value(f, o->a, sty);
+        put(f->b, OP_PREFIX_FC), uleb(f->b, FC_I32_TRUNC_SAT_F32_S + (d ? 4u : 0u) + (sd ? 2u : 0u));
+        break;
+    case IR_SITOF:
+        value_as(f, o->a, sty);
+        op(f, d ? (sd ? OP_F64_CONVERT_I64_S : OP_F64_CONVERT_I32_S) : (sd ? OP_F32_CONVERT_I64_S : OP_F32_CONVERT_I32_S));
+        float_result(f, ty);
+        break;
+    default: // IR_FCVT
+        float_value(f, o->a, sty);
+        op(f, d ? OP_F64_PROMOTE_F32 : OP_F32_DEMOTE_F64);
+        float_result(f, ty);
+        break;
+    }
+}
 
 // ---- Leaving --------------------------------------------------------------------------------------------
 
@@ -907,6 +976,42 @@ static int operation(Fn *f, uint32_t i) {
         }
         break;
     }
+    case IR_CALL_IF: {
+        const IrHelper *helper = (const IrHelper *)(uintptr_t)o->imm;
+        const IrGuest *guest = f->block->guest;
+        if (!helper || helper->id >= guest->helper_count || guest->helpers[helper->id] != helper) {
+            f->why = "a helper not in its guest's table";
+            return -1;
+        }
+        value_as(f, o->a, IR_I32);
+        if_(f, T_I64);
+        i32c(f, helper->id);
+        get(f, f->state);
+        IrValue args[2] = {o->b, o->c};
+        for (int a = 0; a < 2; ++a) {
+            if (args[a] == IR_NONE) i64c(f, 0);
+            else value_as(f, args[a], IR_I64);
+        }
+        i64c(f, 0);
+        op(f, OP_CALL);
+        uleb(f->b, FN_HELPER);
+        op(f, OP_ELSE);
+        i64c(f, 0);
+        op(f, OP_END);
+        if (ty == IR_VOID) {
+            op(f, OP_DROP);
+            return 0;
+        }
+        if (!w) {
+            op(f, OP_I32_WRAP_I64);
+            mask(f, ty);
+        }
+        break;
+    }
+    case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV: case IR_FSQRT: case IR_FEQ: case IR_FLT: case IR_FLE:
+    case IR_FTOSI: case IR_SITOF: case IR_FCVT:
+        floating(f, o);
+        break;
     case IR_EXIT_IF:
         value_as(f, o->a, IR_I32);
         if_(f, T_EMPTY);

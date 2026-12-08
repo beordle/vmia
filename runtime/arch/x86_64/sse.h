@@ -2,16 +2,17 @@
 #define ELF_RUNTIME_ARCH_X86_64_SSE_H
 
 // What the SSE instructions of x86-64-v2 (SSE to SSE4.2) compute, in standard C, for every tier of
-// the IR (refactor/37-ir.md): the front end (lift_sse.c) turns an instruction into one call of
-// x86_sse_helper, whose arguments name the operation, the destination register and where in the
+// the IR (refactor/37-ir.md): the front end (lift_sse.c) turns an instruction that is not IR
+// operations into one call of x86_sse_helper (scalar floating point in the compiled tiers: into
+// IR operations behind guards, and this behind a CALL_IF where they do not hold), whose arguments name the operation, the destination register and where in the
 // state the source operand is (an XMM register, or X86CpuState.xtmp where the instruction put a
 // memory or general-register operand). The results do not depend on the host: floating point is
-// IEEE arithmetic of C's float and double, with x86's NaN rules, MXCSR's DAZ and FTZ and its
-// rounding control for conversions and ROUND made explicit.
+// SoftFloat's (third_party/softfloat3), rounded by MXCSR.RC, with x86's NaN rules, DAZ, FTZ and
+// MXCSR's sticky exception flags, as the CPU has them (tests/linux/sse_float.c).
 //
-// Not modeled (refactor/37-ir.md, "SSE"): MXCSR's exception flags and unmasked floating-point
-// exceptions (SIGFPE); rounding modes other than to-nearest for arithmetic; RCPPS, RCPSS, RSQRTPS
-// and RSQRTSS give the exact quotient rounded, not a CPU's 12-bit approximation.
+// Not modeled (refactor/37-ir.md, "SSE"): unmasked floating-point exceptions (#XM, SIGFPE): the
+// result is the masked one, and the flag is set; RCPPS, RCPSS, RSQRTPS and RSQRTSS give the exact
+// quotient rounded, not a CPU's 12-bit approximation.
 
 #include "../ir/ir.h"
 
@@ -66,6 +67,9 @@ enum {
 // writes the destination register where the operation has one, and returns what goes to a general
 // register (PEXTRW, CVTSD2SI, ...), the flags as RFLAGS bits (COMISS, PTEST), or 0.
 extern const IrHelper x86_sse_helper;
+// x86_sse_helper(state, desc | imm8 << 32, source's offset): the exact path behind the front end's
+// fast floating point (lift_sse.c, refactor/37-ir.md "SSE"), called by CALL_IF.
+extern const IrHelper x86_sse_exact_helper;
 
 const char *x86_sse_op_name(X86SseOp op);
 

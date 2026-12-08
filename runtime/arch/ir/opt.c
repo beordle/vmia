@@ -122,7 +122,7 @@ static uint32_t remove_dead_puts(IrBlock *b) {
     if (!overwritten) return 0;
     for (uint32_t i = b->nops; i-- > 0;) {
         IrOp *op = &b->ops[i];
-        if (ir_op_exits(op) || (op->op == IR_CALL && helper_reads_state(op))) {
+        if (ir_op_exits(op) || ((op->op == IR_CALL || op->op == IR_CALL_IF) && helper_reads_state(op))) {
             floor = i;
             continue;
         }
@@ -151,7 +151,7 @@ static int has_effect(const IrOp *op) {
     switch ((IrOpcode)op->op) {
     case IR_PUT: case IR_LOAD: case IR_STORE: case IR_ATOMIC_RMW: case IR_CMPXCHG: case IR_EXIT_IF:
     case IR_LOAD_STATE: case IR_STORE_STATE: return 1;
-    case IR_CALL: {
+    case IR_CALL: case IR_CALL_IF: {
         const IrHelper *helper = (const IrHelper *)(uintptr_t)op->imm;
         return !helper || (helper->effects & (IR_HELPER_WRITES_STATE | IR_HELPER_WRITES_SCRATCH));
     }
@@ -207,7 +207,8 @@ static void compact(IrBlock *b) {
 static int may_be_cold(const IrOp *op) {
     switch ((IrOpcode)op->op) {
     case IR_NOP: case IR_GET: case IR_PUT: case IR_LOAD: case IR_STORE: case IR_ATOMIC_RMW: case IR_CMPXCHG:
-    case IR_LOAD_STATE: case IR_STORE_STATE: case IR_CALL: case IR_EXIT_IF: case IR_OPCODE_COUNT: return 0;
+    case IR_LOAD_STATE: case IR_STORE_STATE: case IR_CALL: case IR_CALL_IF: case IR_EXIT_IF: case IR_OPCODE_COUNT:
+        return 0;
     default: return 1;
     }
 }
@@ -219,7 +220,7 @@ static int touches(const IrOp *op, uint32_t *offset, uint32_t *bytes) {
         *offset = ir_state_span_offset(op->imm), *bytes = ir_state_span_bytes(op->imm);
         return 1;
     }
-    if (op->op == IR_CALL) {
+    if (op->op == IR_CALL || op->op == IR_CALL_IF) {
         const IrHelper *helper = (const IrHelper *)(uintptr_t)op->imm;
         return !helper || helper->effects ? -1 : 0;
     }
