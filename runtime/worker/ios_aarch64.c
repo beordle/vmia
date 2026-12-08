@@ -349,7 +349,8 @@ int vmia_ios_start(const RunSpec *spec, const VmiaIosCallbacks *callbacks, VmiaI
     error = open_streams(self, spec->tty, guest);
     if (error) return refuse(message, capacity, "cannot make the guest's standard streams"), error;
     self->settings = (DarwinGuestSettings){.streams = {guest[0], guest[1], guest[2]}, .egress = spec->egress,
-                                           .dns = spec->dns};
+                                           .dns = spec->dns, .publish = spec->publish.items,
+                                           .publish_count = spec->publish.count};
     self->diagnostic_fd = fcntl(guest[2], F_DUPFD_CLOEXEC, 0);
     // The instance's service, a thread of this process (instance_service.h). Without a short enough
     // state directory the guest's Unix sockets have no host names (local_namespace.h).

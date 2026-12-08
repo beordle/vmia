@@ -53,6 +53,7 @@ int worker_start_encode(const WorkerStart *start, char **data, size_t *size) {
     each(&out, "arg", &start->argv);
     each(&out, "env", &start->env);
     each(&out, "debug", &start->debug);
+    each(&out, "publish", &start->publish);
     pair(&out, "cwd", start->cwd);
     pair(&out, "user", start->user);
     pair(&out, "trace", start->trace);
@@ -114,6 +115,7 @@ int worker_start_read(int fd, char **bytes, WorkerStart *start) {
         if (!strcmp(key, "arg")) error = run_strings_add(&start->argv, value) ? ENOMEM : 0;
         else if (!strcmp(key, "env")) error = run_strings_add(&start->env, value) ? ENOMEM : 0;
         else if (!strcmp(key, "debug")) error = run_strings_add(&start->debug, value) ? ENOMEM : 0;
+        else if (!strcmp(key, "publish")) error = run_strings_add(&start->publish, value) ? ENOMEM : 0;
         else if (!strcmp(key, "cwd")) error = once(&start->cwd, value);
         else if (!strcmp(key, "user")) error = once(&start->user, value);
         else if (!strcmp(key, "trace")) error = once(&start->trace, value);
@@ -140,6 +142,7 @@ void worker_start_free(WorkerStart *start) {
     free(start->argv.items);
     free(start->env.items);
     free(start->debug.items);
+    free(start->publish.items);
     *start = (WorkerStart){0};
 }
 

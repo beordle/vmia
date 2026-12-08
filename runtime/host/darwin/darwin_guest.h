@@ -101,12 +101,15 @@ int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, 
                       pthread_mutex_t *process_lock, int restoring);
 // What darwin_guest_init starts the guest with: its standard streams (host descriptors; -1:
 // closed), which without settings are the worker's own 0, 1 and 2; its egress setting and DNS rules
-// (core/net/egress.h; NULL: direct, and the setting's default), which the worker's start record
-// says (worker_start.h), or the iOS shell's RunSpec. Set once, before darwin_guest_init; `settings`
-// must stay valid.
+// (core/net/egress.h; NULL: direct, and the setting's default); and the ports the instance
+// publishes (-p, kernel_loopback_parse_publish), which only its first process has. The worker's
+// start record says them (worker_start.h), or the iOS shell's RunSpec. Set once, before
+// darwin_guest_init; `settings` must stay valid.
 typedef struct {
     int streams[3];
     const char *egress, *dns;
+    const char *const *publish;
+    size_t publish_count;
 } DarwinGuestSettings;
 void darwin_guest_set_settings(const DarwinGuestSettings *settings);
 // The guest's terminal sent `signal` (a Linux signal: SIGWINCH as its size changed, SIGINT for a

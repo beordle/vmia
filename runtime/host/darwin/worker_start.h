@@ -7,7 +7,7 @@
 // environment variable, no argument but its role.
 //
 // The record is the bytes "VMIAWS1" and a NUL, then pairs of NUL-ended strings, a key and its
-// value: `arg`, `env` and `debug` once per item, in order; `cwd`, `user`, `trace`, `cpu`,
+// value: `arg`, `env`, `debug` and `publish` once per item, in order; `cwd`, `user`, `trace`, `cpu`,
 // `insn-policy`, `egress` and `dns` at most once; `allow-setuid`, `restore` and `ready` with the
 // value "1".
 
@@ -22,6 +22,9 @@ typedef struct {
     RunStrings argv; // empty for a restore
     RunStrings env;  // NAME=VALUE, as run_spec_environment made them
     RunStrings debug; // KEY or KEY=VALUE, which the worker sets (debug_options_set)
+    // The ports the instance publishes (-p, core/net/loopback.h), which its first process enters in
+    // the instance's loopback table; empty for any other.
+    RunStrings publish;
     const char *cwd; // the guest's working directory (-w); NULL: /
     const char *user, *trace, *cpu, *insn_policy, *egress, *dns; // NULL when not given
     bool allow_setuid, restore;

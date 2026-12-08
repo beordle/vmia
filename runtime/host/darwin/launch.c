@@ -190,11 +190,12 @@ static int publish_snapshot(void *context) {
 
 // The start record (worker_start.h) of a member of the instance `spec` starts, into *record and
 // *size: its program `argv`, environment `env` and identity `user`, or the snapshot's process
-// (`restore`); the rest, the instance's.
+// (`restore`); the rest, the instance's. The `first` member publishes the instance's ports.
 static int member_record(const RunSpec *spec, RunStrings argv, RunStrings env, const char *cwd, const char *user,
-                         bool restore, bool ready, char **record, size_t *size) {
+                         bool first, bool restore, bool ready, char **record, size_t *size) {
     const WorkerStart start = {
-        .argv = argv, .env = env, .debug = spec->debug, .cwd = cwd, .user = user, .trace = run_spec_trace(spec),
+        .argv = argv, .env = env, .debug = spec->debug, .publish = first ? spec->publish : (RunStrings){0},
+        .cwd = cwd, .user = user, .trace = run_spec_trace(spec),
         .cpu = spec->cpu, .insn_policy = spec->insn_policy, .egress = spec->egress, .dns = spec->dns,
         .allow_setuid = spec->allow_setuid, .restore = restore, .ready = ready,
     };
@@ -295,7 +296,7 @@ static int exec_command(void *host, const ControlStream *stream, char *message, 
     }
     decoded = 1;
     const RunStrings argv = {(const char **)asked.argv, asked.argc}, env = {(const char **)asked.env, asked.envc};
-    error = member_record(channel->spec, argv, env, asked.cwd, asked.user ? asked.user : channel->spec->user, false,
+    error = member_record(channel->spec, argv, env, asked.cwd, asked.user ? asked.user : channel->spec->user, false, false,
                           false, &exec->record, &exec->size);
     if (error) {
         snprintf(message, capacity, "%s", error == E2BIG ? "the arguments and environment are too long" : "out of memory");
@@ -530,7 +531,7 @@ static const char *unsupported(const RunSpec *spec) {
 static int start_record(const RunSpec *spec, char **record, size_t *size) {
     RunStrings environment = {0};
     if (!spec->restore && run_spec_environment(spec, environ, &environment)) return ENOMEM;
-    int error = member_record(spec, spec->argv, environment, spec->cwd, spec->user, spec->restore != NULL, spec->detach,
+    int error = member_record(spec, spec->argv, environment, spec->cwd, spec->user, true, spec->restore != NULL, spec->detach,
                               record, size);
     free(environment.items);
     return error;

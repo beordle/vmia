@@ -375,7 +375,8 @@ const DebugOptionInfo *const instance_debug_options[] = {x86_shadow_debug_option
 // Rosetta's process has no App Sandbox: the worker is this executable itself.
 static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .serial = true,
-                               .detach = true, .exec = true, .snapshot = true};
+                               .detach = true, .exec = true, .snapshot = true,
+                               .publish = true};
 
 // ---- Snapshots (core/snapshot/snapshot.h, host/darwin/snapshot_gate.h) ----------------------------
 //
@@ -530,6 +531,8 @@ int darwin_worker_main(const WorkerStart *start) {
     static DarwinGuestSettings settings = {.streams = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}};
     settings.egress = start->egress;
     settings.dns = start->dns;
+    settings.publish = start->publish.items;
+    settings.publish_count = start->publish.count;
     darwin_guest_set_settings(&settings);
     pthread_mutexattr_t attributes;
     if (pthread_mutexattr_init(&attributes)) return report("cannot initialize the process lock");
