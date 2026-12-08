@@ -3,7 +3,7 @@
 #include "host/wasm/memory.h"
 #include "core/linux_errno.h"
 #include "core/mm/mm.h"
-#include "host/wasm/memory_object.h"
+#include "host/nommu/memory_object.h"
 
 #include <stddef.h>
 #include <stdlib.h>

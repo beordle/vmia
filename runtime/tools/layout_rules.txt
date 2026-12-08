@@ -61,7 +61,10 @@ from engine: engine arch abi core/linux_errno.h core/task/task.h core/task/sys_s
 from host/posix: host/posix core abi
 from host/linux: host/linux host/posix core abi arch engine
 from host/darwin: host/darwin host/posix core abi arch engine
-from host/wasm: host/wasm core abi host/virgl third_party/virglrenderer/vmia/epoxy
+from host/nommu: host/nommu core abi
+from host/wasm: host/wasm host/nommu core abi host/virgl third_party/virglrenderer/vmia/epoxy
+from host/esp32: host/esp32 host/nommu core abi
+from embed/esp32: embed/esp32 worker/esp32_x86_64.h host/esp32/memory.h
 # The GPU on virglrenderer (refactor/41-gpu.md), for every host whose GPU is a GLES.
 from host/virgl: host/virgl core/host_gpu.h third_party/virglrenderer/src
 from host/win32: host/win32 core abi arch engine
