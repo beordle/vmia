@@ -164,14 +164,14 @@ static void audit(const KernelEgressConfig *config, const KernelEgressAuditEvent
     if (config->audit.record) config->audit.record(config->audit.context, event);
 }
 
-// Where the configured action sends `destination`, which may stand for a name.
-static void configured_route(const KernelEgress *egress, KernelEgressTransport transport,
-                             KernelNetEndpoint *destination, KernelEgressRoute *route) {
-    const KernelEgressConfig *config = (const KernelEgressConfig *)egress;
+// Where the configured action sends `destination`, which may stand for a name; audited when `audited`.
+static void route_of(const KernelEgressConfig *config, KernelEgressTransport transport, KernelNetEndpoint *destination,
+                     KernelEgressRoute *route, int audited) {
     const KernelNetEndpoint asked = *destination;
     *route = (KernelEgressRoute){.action = config->action, .error = config->error, .proxy = &config->proxy};
-    // An HTTP proxy carries TCP connections only: UDP has no route outside through it.
-    if (route->action == KERNEL_EGRESS_PROXY && config->proxy.kind == KERNEL_PROXY_HTTP &&
+    // An HTTP proxy carries TCP connections only: UDP has no route outside through it. Nor through
+    // a Wisp relay, whose UDP streams the host does not open (refactor/40-wisp.md).
+    if (route->action == KERNEL_EGRESS_PROXY && config->proxy.kind != KERNEL_PROXY_SOCKS5 &&
         transport == KERNEL_EGRESS_DATAGRAM)
         *route = (KernelEgressRoute){.action = KERNEL_EGRESS_REFUSE, .error = LINUX_ENETUNREACH};
     KernelDnsMapping mapping = {.address = kernel_net_endpoint_address(destination)};
@@ -186,9 +186,42 @@ static void configured_route(const KernelEgress *egress, KernelEgressTransport t
         // An address of the pool that stands for no name (any more): it leads nowhere.
         *route = (KernelEgressRoute){.action = KERNEL_EGRESS_REFUSE, .error = LINUX_EHOSTUNREACH};
     }
-    audit(config, &(KernelEgressAuditEvent){
+    if (audited)
+        audit(config, &(KernelEgressAuditEvent){
                       .kind = KERNEL_EGRESS_AUDIT_ROUTE, .transport = transport, .name = found ? NULL : mapping.name,
                       .decision = action_names[route->action], .destination = &asked, .mapped = destination});
+}
+
+static void configured_route(const KernelEgress *egress, KernelEgressTransport transport,
+                             KernelNetEndpoint *destination, KernelEgressRoute *route) {
+    route_of((const KernelEgressConfig *)egress, transport, destination, route, 1);
+}
+
+static uint32_t cache_limit(const KernelEgressConfig *config) {
+    return config->dns && config->dns_cache ? config->dns->cache_entries : 0;
+}
+
+// The answer cache's part in a query that goes to `upstream` along a route of `path` (a
+// KernelEgressAction), over TCP when `stream`: a hit becomes the answer (cut to a UDP client's
+// size when the guest asked over UDP). Returns the cache's KERNEL_DNS_CACHE_* result.
+static int64_t cache_lookup(const KernelEgressConfig *config, const uint8_t *query, size_t size,
+                            const KernelNetEndpoint *upstream, unsigned path, int stream,
+                            KernelEgressTransport asked, const KernelDnsQuery *parsed, KernelEgressDns *dns) {
+    KernelDnsCacheKey key;
+    if (!cache_limit(config) || (path != KERNEL_EGRESS_DIRECT && path != KERNEL_EGRESS_PROXY) ||
+        kernel_dns_cache_key(query, size, upstream, (uint8_t)path, &key))
+        return KERNEL_DNS_CACHE_MISS;
+    KernelDnsCacheRequest request = {.key = &key, .now = dns->now, .limit = cache_limit(config), .id = parsed->id,
+                                     .waitable = (uint8_t)stream, .claim = !dns->alone, .query = query,
+                                     .query_size = size, .reply = dns->answer, .capacity = dns->capacity};
+    int64_t found = config->dns_cache->apply(config->dns_cache, KERNEL_DNS_CACHE_LOOKUP, &request);
+    if (found == KERNEL_DNS_CACHE_BUSY && dns->alone) return KERNEL_DNS_CACHE_MISS;
+    if (found == KERNEL_DNS_CACHE_HIT) {
+        dns->size = asked == KERNEL_EGRESS_DATAGRAM ? kernel_dns_truncate(dns->answer, request.size, parsed->udp_size)
+                                                    : request.size;
+        if (!dns->size) return KERNEL_DNS_CACHE_MISS;
+    }
+    return found;
 }
 
 // The DNS hook: the rules decide, and what they decide becomes where the query goes.
@@ -196,6 +229,7 @@ static int configured_dns(const KernelEgress *egress, const uint8_t *query, size
     const KernelEgressConfig *config = (const KernelEgressConfig *)egress;
     if (!config->dns) return KERNEL_EGRESS_DNS_PASS;
     const KernelNetEndpoint asked = dns->server;
+    const KernelEgressTransport asked_transport = dns->transport;
     const KernelDnsContext context = {.map = config->dns_map};
     KernelDnsOutcome outcome;
     kernel_dns_resolve(config->dns, &context, query, size, &dns->server, dns->transport, dns->answer, dns->capacity,
@@ -220,17 +254,67 @@ static int configured_dns(const KernelEgress *egress, const uint8_t *query, size
         verdict = KERNEL_EGRESS_DNS_FORWARD;
         break;
     }
-    if (outcome.query.has_question) {
+    // The answer cache: for what goes to a name server outside, along a route.
+    dns->cache = KERNEL_EGRESS_DNS_UNCACHED;
+    int64_t cached = KERNEL_DNS_CACHE_MISS;
+    if (verdict == KERNEL_EGRESS_DNS_FORWARD) {
+        cached = cache_lookup(config, query, size, &dns->server, dns->route.action,
+                              dns->transport == KERNEL_EGRESS_STREAM, asked_transport, &outcome.query, dns);
+    } else if (verdict == KERNEL_EGRESS_DNS_PASS && cache_limit(config) && outcome.query.has_question &&
+               !kernel_net_is_local(&asked)) {
+        KernelNetEndpoint upstream = asked;
+        KernelEgressRoute route;
+        route_of(config, asked_transport, &upstream, &route, 0);
+        cached = cache_lookup(config, query, size, &upstream, route.action, asked_transport == KERNEL_EGRESS_STREAM,
+                              asked_transport, &outcome.query, dns);
+    }
+    switch (cached) {
+    case KERNEL_DNS_CACHE_HIT:
+        dns->cache = KERNEL_EGRESS_DNS_CACHE_HIT;
+        dns->server = asked;
+        dns->transport = asked_transport;
+        verdict = KERNEL_EGRESS_DNS_ANSWER;
+        break;
+    case KERNEL_DNS_CACHE_CLAIMED: dns->cache = KERNEL_EGRESS_DNS_CACHE_CLAIMED; break;
+    case KERNEL_DNS_CACHE_BUSY:
+        if (dns->transport == KERNEL_EGRESS_STREAM || asked_transport == KERNEL_EGRESS_STREAM)
+            dns->cache = KERNEL_EGRESS_DNS_CACHE_BUSY;
+        break;
+    }
+    if (outcome.query.has_question && !dns->retry) {
         const KernelEgressAuditEvent event = {
             .kind = KERNEL_EGRESS_AUDIT_DNS, .transport = dns->transport, .name = outcome.query.name,
             .type = outcome.query.type, .decision = outcome.rule ? outcome.rule->strategy->keyword : "",
             .destination = &asked,
             .mapped = verdict == KERNEL_EGRESS_DNS_FORWARD ? &dns->server : NULL,
             .addresses = outcome.action == KERNEL_DNS_REPLY ? outcome.decision.addresses : NULL,
-            .address_count = outcome.action == KERNEL_DNS_REPLY ? outcome.decision.address_count : 0};
+            .address_count = outcome.action == KERNEL_DNS_REPLY ? outcome.decision.address_count : 0,
+            .cached = cached == KERNEL_DNS_CACHE_HIT};
         audit(config, &event);
     }
     return verdict;
+}
+
+// A reply for the answer cache (KernelEgress.dns_reply).
+static int configured_dns_reply(const KernelEgress *egress, const uint8_t *query, size_t query_size,
+                                const KernelEgressDns *dns, const uint8_t *reply, size_t size) {
+    const KernelEgressConfig *config = (const KernelEgressConfig *)egress;
+    KernelDnsCacheKey key;
+    KernelDnsCacheRequest request = {.key = &key, .now = dns->now, .limit = cache_limit(config),
+                                     .reply = (uint8_t *)reply, .size = size};
+    if (!request.limit) return 0;
+    if (query) { // an exchange of the kernel's own
+        if (query_size < 2 || kernel_dns_cache_key(query, query_size, &dns->server, (uint8_t)dns->route.action, &key))
+            return 0;
+        request.id = (uint16_t)(query[0] << 8 | query[1]);
+        request.trusted = 1;
+        if (!size) return (int)config->dns_cache->apply(config->dns_cache, KERNEL_DNS_CACHE_ABANDON, &request);
+    } else if (size < 2 || kernel_dns_cache_reply_key(reply, size, &dns->server, &key)) {
+        return 0;
+    } else {
+        request.id = (uint16_t)(reply[0] << 8 | reply[1]);
+    }
+    return (int)config->dns_cache->apply(config->dns_cache, KERNEL_DNS_CACHE_STORE, &request);
 }
 
 const KernelEgress *kernel_egress_of(const KernelEgressConfig *config) {
@@ -249,6 +333,13 @@ void kernel_egress_release(KernelEgressConfig *config) {
 // queries are answered with fake-ip addresses, which the proxy is asked for by name, and
 // localhost stays the guest's own.
 static const char proxied_default_rules[] = "localhost answer:127.0.0.1,::1; fake-ip";
+// Through a Wisp relay (the WebAssembly host's way out) the guest sees real addresses: its queries
+// go to a public name server over a TCP stream of the relay (refactor/40-wisp.md, section 4). AAAA
+// queries have no records: Wisp v1 cannot say whether the relay reaches IPv6 addresses, and the
+// Cloudflare relay reaches none, so the guest resolves and connects as on a host without an IPv6
+// route; a relay with IPv6 is told so with --dns.
+static const char relayed_default_rules[] =
+    "localhost answer:127.0.0.1,::1; type=AAAA nodata; remote:8.8.8.8/tcp";
 
 int kernel_egress_reaches_outside(const KernelEgressConfig *config) {
     return config->action != KERNEL_EGRESS_REFUSE;
@@ -257,16 +348,21 @@ int kernel_egress_reaches_outside(const KernelEgressConfig *config) {
 const char *kernel_egress_set_dns(KernelEgressConfig *config, const char *text, unsigned *line) {
     kernel_egress_release(config);
     *line = 0;
-    if (!text && config->action == KERNEL_EGRESS_PROXY) text = proxied_default_rules;
+    if (!text && config->action == KERNEL_EGRESS_PROXY)
+        text = config->proxy.kind == KERNEL_PROXY_WISP ? relayed_default_rules : proxied_default_rules;
     if (!text || !*text) return NULL;
     KernelDnsRules *rules = malloc(sizeof(*rules));
     if (!rules) return "out of memory";
     const char *message = kernel_dns_rules_parse(text, rules, line);
     int proxied = config->action == KERNEL_EGRESS_PROXY;
-    if (!message && ((rules->needs_map && !proxied) ||
-                     (rules->needs_proxy && (!proxied || config->proxy.kind != KERNEL_PROXY_SOCKS5)))) {
+    // remote's queries go through the proxy: a SOCKS5 server's UDP ASSOCIATE or CONNECT, or a Wisp
+    // relay's TCP stream (its UDP streams are not used: refactor/40-wisp.md, section 5).
+    int carried = proxied && (config->proxy.kind == KERNEL_PROXY_SOCKS5 ||
+                              (config->proxy.kind == KERNEL_PROXY_WISP && !(rules->needs_proxy & KERNEL_DNS_PROXY_DATAGRAM)));
+    if (!message && ((rules->needs_map && !proxied) || (rules->needs_proxy && !carried))) {
         message = rules->needs_map && !proxied ? "fake-ip needs egress through a proxy, which resolves the names"
-                                               : "remote needs egress through a SOCKS5 server";
+                  : proxied && config->proxy.kind == KERNEL_PROXY_WISP ? "remote through a Wisp relay needs /tcp (remote:SERVER/tcp)"
+                                                                         : "remote needs egress through a SOCKS5 server or a Wisp relay";
         *line = 0;
         kernel_dns_rules_free(rules);
     }
@@ -278,8 +374,10 @@ const char *kernel_egress_set_dns(KernelEgressConfig *config, const char *text, 
     return NULL;
 }
 
-const char *kernel_egress_attach(KernelEgressConfig *config, const KernelDnsMapAccess *map) {
+const char *kernel_egress_attach(KernelEgressConfig *config, const KernelDnsMapAccess *map,
+                                 const KernelDnsCacheAccess *cache) {
     config->dns_map = map;
+    config->dns_cache = cache;
     if (!config->audit.record) config->audit = kernel_egress_trace_audit();
     if (!config->dns || !config->dns->needs_map) return NULL;
     if (!map) return "fake-ip needs the instance's name table, which this worker does not have";
@@ -307,14 +405,37 @@ static const char *decode_credential(const char *text, size_t length, char out[2
     return size ? NULL : "a proxy username or password cannot be empty";
 }
 
+// A Wisp relay's URL (refactor/40-wisp.md): ws:// or wss://, a host, and what follows as it is,
+// which only the host reads. Credentials before the host are refused: a WebSocket has no place for
+// them (a page's cannot send them), so a relay's token goes in the URL's query.
+static const char *parse_relay(const char *spec, KernelEgressProxy *proxy) {
+    size_t length = strlen(spec);
+    const char *host = spec + (spec[2] == 's' ? 6 : 5);
+    if (length >= sizeof(proxy->relay)) return "a relay's URL is at most 1023 bytes";
+    for (size_t i = 0; i < length; ++i)
+        if ((unsigned char)spec[i] <= ' ' || spec[i] == 0x7f) return "a relay's URL has no spaces or control characters";
+    size_t authority = strcspn(host, "/?#");
+    if (!authority || host[0] == ':') return "a relay's URL names its host: ws://HOST[:PORT]/PATH or wss://...";
+    if (memchr(host, '@', authority)) return "a relay's URL has no USER@: put a token in its query";
+    memcpy(proxy->relay, spec, length + 1);
+    proxy->kind = KERNEL_PROXY_WISP;
+    return NULL;
+}
+
 const char *kernel_egress_parse(const char *spec, KernelEgressConfig *config) {
-    *config = (KernelEgressConfig){.egress = {.route = configured_route, .dns_query = configured_dns},
+    *config = (KernelEgressConfig){.egress = {.route = configured_route, .dns_query = configured_dns,
+                                              .dns_reply = configured_dns_reply},
                                    .action = KERNEL_EGRESS_DIRECT};
     if (!spec || !*spec || !strcmp(spec, "direct")) return NULL;
     if (!strcmp(spec, "deny")) {
         config->action = KERNEL_EGRESS_REFUSE;
         config->error = LINUX_ENETUNREACH;
         return NULL;
+    }
+    if (!strncmp(spec, "ws://", 5) || !strncmp(spec, "wss://", 6)) {
+        const char *message = parse_relay(spec, &config->proxy);
+        if (!message) config->action = KERNEL_EGRESS_PROXY;
+        return message;
     }
     static const struct {
         const char *scheme;
@@ -329,7 +450,8 @@ const char *kernel_egress_parse(const char *spec, KernelEgressConfig *config) {
         }
     }
     if (!authority)
-        return "egress must be direct, deny, socks5://[USER[:PASSWORD]@]HOST:PORT or http://[USER[:PASSWORD]@]HOST:PORT";
+        return "egress must be direct, deny, socks5://[USER[:PASSWORD]@]HOST:PORT, http://[USER[:PASSWORD]@]HOST:PORT, "
+               "or a Wisp relay's ws://HOST[:PORT]/PATH or wss://HOST[:PORT]/PATH";
     const char *at = strrchr(authority, '@');
     KernelEgressProxy *proxy = &config->proxy;
     if (at) {

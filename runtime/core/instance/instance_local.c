@@ -63,6 +63,16 @@ static int64_t local_dns_map(const KernelDnsMapAccess *access, KernelDnsMapOpera
     return result;
 }
 
+// The answer cache likewise.
+static int64_t local_dns_cache(const KernelDnsCacheAccess *access, KernelDnsCacheOperation operation,
+                               KernelDnsCacheRequest *request) {
+    KernelLocalInstance *local = (KernelLocalInstance *)((char *)access - offsetof(KernelLocalInstance, dns_cache));
+    kernel_ptable_lock_word(&local->processes, &local->shared->dns_cache_lock);
+    int64_t result = kernel_dns_cache_apply(&local->shared->dns_cache, operation, request);
+    kernel_ptable_unlock_word(&local->shared->dns_cache_lock);
+    return result;
+}
+
 // KernelProcessTable.ring: through the instance's doorbells (core/event/wake.h).
 static void ring_host(KernelProcessTable *table, int64_t host) { kernel_wake_ring_host(table->ring_context, host); }
 
@@ -90,6 +100,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     guest_host_cpu_adopt(&shared->host_cpu);
     *local = (KernelLocalInstance){
         .instance = {.processes = &local->processes, .loopback = local_loopback, .dns_map = &local->dns_map,
+                     .dns_cache = &local->dns_cache, .dns_settled = &shared->dns_settled,
                      .channels = &local->channels, .mounts = &shared->mounts, .fuse = &shared->fuse,
                      .fuse_devices = &local->fuse_devices,
                      .unix_sockets = &local->unix_sockets, .wake = &local->wake,
@@ -105,7 +116,8 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .camera = &shared->camera, .uevents = &shared->uevents,
                      .netlink = &shared->netlink},
         .shared = shared,
-        .dns_map = {.apply = local_dns_map}};
+        .dns_map = {.apply = local_dns_map},
+        .dns_cache = {.apply = local_dns_cache}};
     kernel_ptable_attach(&local->processes, &shared->processes, host, context);
     kernel_channels_attach(&local->channels, &shared->channels, &shared->payloads, &local->processes);
     kernel_mutex_init(&local->fuse_devices.lock);
