@@ -1311,9 +1311,9 @@ expect net-two-instances 0 sh -c '"$@" & first=$!; "$@" || exit 1; wait $first' 
     sh $run --root / "$out/loopback" hold 8080
 expect_line net-two-instances stdout 'held 8080'
 # A host process reaches a guest's listener only at a port it publishes, from the gateway's address.
-serve_and_connect() { # guest-port host-port [publish]
+serve_and_connect() { # guest-port host-port [publish [mode]]
     rm -f "$out/net-serve.log"
-    $run ${3:+-p $3} --root / "$out/loopback" serve "$1" >"$out/net-serve.log" 2>&1 &
+    $run ${3:+-p $3} --root / "$out/loopback" "${4:-serve}" "$1" >"$out/net-serve.log" 2>&1 &
     server=$!
     tries=0
     until grep -q listening "$out/net-serve.log" 2>/dev/null || [ "$tries" -ge 50 ]; do
@@ -1333,6 +1333,13 @@ host_port=$("$out/loopback_host" free-port)
 expect net-published 0 serve_and_connect 8082 "$host_port" "$host_port:8082"
 expect_line net-published stdout 'connect: served'
 expect_line net-published stdout 'served 10\.0\.2\.2:[0-9]*'
+# The published port's listener takes the host's connection and the instance's own alike.
+host_port=$("$out/loopback_host" free-port)
+expect net-published-both 0 serve_and_connect 8083 "$host_port" "$host_port:8083" serve-both
+expect_line net-published-both stdout 'connect: served'
+expect_line net-published-both stdout 'served 10\.0\.2\.2:[0-9]*'
+expect_line net-published-both stdout 'served 127\.0\.0\.1:[0-9]*'
+expect_line net-published-both stdout 'instance connect: served'
 expect net-bad-publish 125 $run -p 8082 --root / "$out/loopback" all
 # The guest's network identity, the same through each of the kernel's ways of telling it.
 expect net-identity 0 $run --root / "$out/loopback" identity

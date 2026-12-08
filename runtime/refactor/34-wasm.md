@@ -369,7 +369,7 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 
 - **出网**：`core/net` 已有 SOCKS5 和 HTTP CONNECT 的握手状态机（`core/net/tunnel.h`，"Pure: no host calls"），今天由 broker 经宿主 socket 连代理（`core/net/dialer.h`）。浏览器里把这条连接换成连中继的 WebSocket，中继再转成 SOCKS5。中继是任何人都能部署的小服务。
 - **外部连进来**：中继代表实例开一个公网端口或子域名，外部连接作为子流经同一条 WebSocket 送进来，在 guest 看来就是 `accept` 到一个连接。相当于把 `-p` 端口发布（`KERNEL_LOOPBACK_PUBLISH`）的目标从宿主端口换成中继。页面自己访问 guest 里的服务，也可以由 Service Worker 拦截请求转进去（未验证）。
-- **回环要放进 core**：今天 guest 的 127.0.0.1 连接是宿主回环上的 socket（`core/net/loopback.h`："A guest socket on these addresses is still a host socket"）。浏览器里没有宿主 socket，guest 进程之间的 TCP/UDP 要完全在 `core/` 里实现。Unix socket 已经是这样做的（14-unix-sockets）。
+- **回环已经在 core 里**（38-loopback.md）：guest 进程之间的 TCP 和 UDP 走实例自己的本地传输（`core/net/transport.h`，和 Unix socket 同一套，14-unix-sockets），名字是实例的名字表，不用宿主 socket。宿主 socket 只剩外面的流量、网关和发布端口的宿主一侧；浏览器里这三样换成中继（上两条）。`socket(AF_INET)` 今天仍会建一个宿主 socket 备用（`host/wasm/host_net.c` 是空网络，建得出来），以后可以等第一次往外发时再建。wasm worker 有实例的名字表和传输（`kernel_local_instance_init`），但还没有在 `vmia.wasm` 里跑过回环的测试。
 
 ## 9. 快照
 

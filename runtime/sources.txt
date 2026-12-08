@@ -116,6 +116,7 @@ core/net/transport.c
 core/net/transport_wait.c
 core/net/inet_local.c
 core/net/inet_local_socket.c
+core/net/inet_local_udp.c
 core/net/unix.c
 core/net/unix_socket.c
 core/net/sockopt.c
