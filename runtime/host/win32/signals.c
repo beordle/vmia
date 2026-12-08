@@ -1,6 +1,6 @@
 #include "signals.h"
 #include "threads.h"
-#include "../../core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "../../core/host_sync.h"
 #include "core/task/sys_signal.h"
 #include "core/event/waiter.h"
@@ -130,7 +130,8 @@ void windows_signals_set_end_alone(int (*end_alone)(KernelProcess *process, int 
 }
 
 int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block,
-                         int64_t (*start_exec)(KernelTask *task, int32_t pid, const struct KernelHandoff *record)) {
+                         int64_t (*start_exec)(KernelTask *task, int32_t pid, const struct KernelHandoff *record,
+                                              struct KernelExecStart *start)) {
     host_proc.start_exec = start_exec;
     signals.block = *block;
     kernel_mutex_init(&signals.lock);

@@ -4,7 +4,7 @@
 
 #include "check.h"
 
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/net/dns.h"
 #include "core/net/dns_map.h"
 #include "core/net/dns_wire.h"

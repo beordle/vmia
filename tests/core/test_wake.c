@@ -3,7 +3,7 @@
 // doorbell going free.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "host_sync.h"
 #include "core/instance/process_table.h"

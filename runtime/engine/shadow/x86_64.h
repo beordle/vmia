@@ -358,7 +358,10 @@ enum { X86_WRITE_RETRY = 1, X86_WRITE_REPLAYED = 2 };
 int x86_shadow_write_fault(X86ShadowSpace *engine, X86ThreadState *state, uint64_t address, GuestContext *regs,
                            const unsigned char (*xmm)[16]);
 // Sets up a thread's state to run in `engine`, starting at `rip` with stack `rsp`. dispatch_sp is
-// the host stack the engine's own code runs on for this thread; it must be 16-byte aligned.
+// the host stack the engine's own code runs on for this thread; it must be 16-byte aligned. A
+// state that is set up again (execve, a restore) keeps a safe point asked of it
+// (x86_shadow_request_safe_point): it is the host thread's, which another thread interrupted, not
+// the program's.
 void x86_shadow_thread_init(X86ShadowSpace *engine, X86ThreadState *state, void *dispatch_sp, uint64_t rip,
                             uint64_t rsp);
 // Guest memory [start, start + size) of `engine`, page aligned, is now a new private mapping of

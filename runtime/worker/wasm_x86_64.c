@@ -1,0 +1,1756 @@
+// Linux x86-64 guest processes in a WebAssembly module (refactor/34-wasm.md, M2): `vmia.wasm`.
+//
+// It is what the WebAssembly build of `vmia run` starts (instance_start, core/instance/launch.h):
+// everything it is told comes in a RunSpec, which the command line filled in (cli/command.h,
+// cli/embed.c); it reads no environment variable. The embedder (runtime/embed/js/) instantiates
+// the module, hands it the root file system's image and runs the instance a step at a time
+// (instance_step) from its own event loop, which never blocks: a page's, or Node's.
+//
+// Execution (34-wasm.md section 6): one wasm thread runs every guest thread of every guest process
+// of the instance, on core's M:1 scheduler (core/sched/sched.h). The host cannot block, and has no
+// threads: KernelSchedCaps is all zero. A thread runs for a slice of at most SLICE_BLOCKS blocks of
+// guest code through the IR's x86-64 front end and its interpreter (arch/x86_64/lift.h,
+// arch/ir/ir_interp.h), the engine host/linux/interp_x86_64.c runs on Linux, and a system call that
+// has to wait parks (core/event/park.h) and is made again, the same, when the scheduler runs the
+// thread next. The kernel's own threads are scheduler entries too: a process's timers are the time
+// queue's, the instance's relay a word watch (36-scheduler.md section 3). A block of a file the
+// embedder has an image of code made ahead of time for (vmia_aot_index; refactor/39-aot.md) runs as
+// that image's WebAssembly function instead of in the interpreter, with the same exits.
+//
+// Processes: every guest process is in this module (core/task/inprocess.h). fork copies the
+// parent's address space into a new one (mm_fork_copy: no copy on write in a wasm memory); execve
+// replaces the program in the process's own; a vfork child is a fork child (CLONE_VM is dropped:
+// the child has its own copy, which POSIX allows and correct programs cannot tell). The instance
+// ends with its first process, whose status is the instance's.
+//
+// Memory (host/wasm/memory.h): each process's address space is a linear guest window in the
+// module's memory, without page protection. Files (refactor/34-wasm.md section 8.2): the root is an
+// ELFROOT image the embedder registered by name (`vmia run IMAGE ...`), read through imagefs's
+// data source from the module's memory, under a tmpfs upper layer that keeps what the guest
+// changes while the instance runs; /proc, /sys and /dev are core's. Standard streams:
+// host/wasm/guest_stdio.h. Network: the instance's loopback is core's; outside, only what the
+// egress setting sends through a Wisp relay (--egress wss://..., refactor/40-wisp.md), whose
+// streams the embedder opens (host/wasm/host_net.c); the guest's names go to a name server through
+// the relay too, unless --dns says otherwise. Without the setting nothing leaves the instance.
+//
+// What it does not do yet: x87, MMX and the rest the front end does not lift (SIGILL); snapshots;
+// shared memory between processes (MAP_SHARED is private); shared futexes between processes;
+// threads' CPU time beyond the slices they ran; translating hot blocks at once (a JIT: 34-wasm.md
+// section 5.6; what ran is translated a region at a time by another module, vmia_aot_build, and
+// handed back as one more image, refactor/39-aot.md section 10).
+
+#include "core/instance/launch.h"
+
+#include "abi/cpu_model.h"
+#include "abi/guest_abi.h"
+#include "abi/isa_policy.h"
+#include "arch/ir/wasm.h"
+#include "arch/x86_64/cpu_state.h"
+#include "arch/x86_64/insn_isa.h"
+#include "arch/x86_64/lift.h"
+#include "core/event/epoll.h"
+#include "core/event/futex.h"
+#include "core/event/kernel_lock.h"
+#include "core/event/park.h"
+#include "core/event/wake.h"
+#include "core/fd/sys_file.h"
+#include "core/fs/builtin.h"
+#include "core/fs/imagefs.h"
+#include "core/fs/overlayfs.h"
+#include "core/fs/tmpfs.h"
+#include "core/host.h"
+#include "core/instance/instance.h"
+#include "core/linux_errno.h"
+#include "core/mm/mm.h"
+#include "core/net/dns.h"
+#include "core/net/egress.h"
+#include "core/net/socket.h"
+#include "core/sched/sched.h"
+#include "core/task/clock.h"
+#include "core/task/inprocess.h"
+#include "core/task/program.h"
+#include "core/task/process_set.h"
+#include "core/task/sys_cred.h"
+#include "core/task/sys_process.h"
+#include "core/task/sys_signal.h"
+#include "core/task/sys_task.h"
+#include "core/task/vdso.h"
+#include "core/task/vfork.h"
+#include "core/util/debug_options.h"
+#include "core/util/sha256.h"
+#include "engine/aot/ir_wasm.h"
+#include "engine/shadow/share_aot.h"
+#include "host/wasm/events.h"
+#include "host/wasm/memory.h"
+#include "host/wasm/guest_stdio.h"
+#include "host/wasm/host_system.h"
+#include "host/wasm/net_look.h"
+
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#if defined(__wasm__)
+#define WASM_EXPORT(name) __attribute__((export_name(name)))
+#define WASM_IMPORT(name) __attribute__((import_module("vmia"), import_name(name)))
+#else
+#define WASM_EXPORT(name)
+#define WASM_IMPORT(name)
+#endif
+
+enum {
+    SLICE_BLOCKS = 4096,   // the most blocks of guest code a thread runs in one slice
+    CACHE_SLOTS = 1 << 12, // blocks a process keeps, by guest address
+    JUMP_SLOTS = 1 << 12,  // a process's jump cache of blocks made ahead of time (IrWasmJump)
+    XSAVE_BYTES = 512 + 64, // the legacy area and the XSAVE header: x87 and SSE
+    XSAVE_X87_SSE = 3,
+    USER_CS = 0x33,
+    USER_SS = 0x2b,
+    HOST_PROCESS = 1, // the one host process, as the process table knows it
+    SIGSEGV_ = 11,
+    SIGKILL_ = 9,
+    NR_EXIT_GROUP = 231,
+};
+
+// ---- Guest threads and processes ------------------------------------------------------------------
+
+typedef struct WasmProcess WasmProcess;
+
+// A guest thread. `sched` is first: the scheduler's record is the thread's.
+typedef struct WasmThread {
+    KernelSchedThread sched;
+    KernelTask task;
+    WasmProcess *process;
+    X86CpuState s;
+    _Alignas(64) unsigned char xsave[XSAVE_BYTES];
+    IrInterp interp;
+    // The system call the last slice parked in (its registers in `regs`), made again next.
+    int parked;
+    GuestSyscall call;
+    GuestContext regs;
+    int held;          // the last slice held at a safe point (kernel_signal_hold): asks again next
+    WasmHostThread host; // interrupted (a safe point before it runs on), and its CPU time
+    uint64_t clear_child_tid;
+    struct WasmThread *next_gone;
+} WasmThread;
+
+typedef struct {
+    uint64_t pc;   // 0: empty
+    uint32_t len;  // guest bytes, as `code` holds them
+    unsigned char *code;
+    IrBlock block;
+    int made;
+} CachedBlock;
+
+struct WasmProcess {
+    KernelProcess process;
+    WasmSpace space;
+    GuestFdTable files;
+    KernelFiles kernel_files;
+    GuestHost host;
+    GuestSockets sockets;
+    KernelFutexTable futexes; // its private futexes
+    CachedBlock *cache;       // its threads' blocks (one wasm thread runs them: no lock)
+    // Its code that the image made ahead of time has (or a profile records): mappings of files
+    // known by their content, and where the blocks of the image are in the table (the jump cache).
+    struct AotMapping *aot_maps;
+    size_t aot_map_count, aot_map_capacity;
+    IrWasmJump *jumps;
+    WasmThread main_thread;
+    unsigned live_threads;
+    KernelProgram program; // the program it runs, prepared, until loaded
+    int ended, exit_code;  // its last thread ended (a process that ends alone), with this status
+};
+
+static struct {
+    const RunSpec *spec;
+    KernelInstanceShared *shared;
+    KernelLocalInstance instance;
+    KernelBuiltinMounts vfs;
+    KernelImageFs image;
+    KernelTmpFs upper;
+    KernelOverlayFs root;
+    KernelInprocess inprocess;
+    KernelEgressConfig egress; // where the guest's traffic outside goes (Instance.egress)
+    KernelSched sched;
+    WasmStdio stdio;
+    GuestCpuModel cpu;
+    GuestCpuAux cpu_aux;
+    char cpu_features[1024];
+    GuestIsaPolicy isa;
+    X86CpuEnv env;
+    WasmProcess *first;
+    WasmThread *gone; // threads whose last slice ended them, let go of after the step
+    int started, finished, status;
+} worker;
+
+static WasmThread *thread_of(KernelTask *task) {
+    return (WasmThread *)((char *)task - offsetof(WasmThread, task));
+}
+
+static WasmProcess *process_of(const KernelProcess *process) {
+    return (WasmProcess *)((char *)process - offsetof(WasmProcess, process));
+}
+
+static void aot_finish(void);
+
+// The instance is over: its first process ended with `status` (as a shell reports it).
+static void finish(int status) {
+    if (worker.finished) return;
+    aot_finish();
+    worker.finished = 1;
+    worker.status = status;
+}
+
+// ---- Code made ahead of time (refactor/39-aot.md, section 6) -----------------------------------------
+//
+// The embedder hands the module images of modules (vmia_aot_index; engine/aot/ir_wasm.h) made for
+// this build: the one shipped beside the root file system (vmia-aot-build), and those the embedder
+// had made since of what ran here (section 10: the page's, made in the browser by this module's
+// own translator, vmia_aot_build), before the instance starts or while it runs. Their modules stay
+// where the embedder keeps them until a block of one is about to run. A process knows which of its
+// mappings are regions of an image (the space's code watch: a file's executable private mapping,
+// known by its content's SHA-256 and its place); a block at an address of such a region with an
+// entry in an image runs as the module's function once the embedder has put the module into the
+// blocks' table (the import "aot_load", at once or later: until then the interpreter runs it). From
+// there the module's blocks go from one to the next themselves (wasm.h), and through the process's
+// jump cache to the other modules' it has seen. A mapping that changes (unmapped, mapped over,
+// made writable) is forgotten, and the jump cache with it.
+//
+// Recording (vmia_aot_record, --debug aot-profile): the blocks the interpreter ran that no image
+// has, by region, for a profile (vmia_aot_profile) or for the embedder to have translated a region
+// at a time (vmia_aot_pending, then vmia_aot_build in a module that need not run anything).
+
+enum {
+    AOT_MAPPING_IMAGES = 4, // the images a mapping looks in: the shipped one, and the page's of it
+};
+
+typedef struct AotMapping {
+    ShadowShareRegionKey key;
+    // Its bytes as the guest maps them, where they stay unchanged while the instance runs (an image
+    // the embedder handed over, or a copy): `source_size` of them, zeros after. NULL: not known.
+    const unsigned char *source;
+    uint64_t source_size;
+    // The images that have it (as of aot.generation): which, and its region's number there.
+    uint32_t generation, found_count;
+    struct {
+        uint32_t image, region;
+    } found[AOT_MAPPING_IMAGES];
+} AotMapping;
+
+enum { MODULE_NONE = 0, MODULE_LOADING, MODULE_READY, MODULE_FAILED };
+
+typedef struct {
+    ShadowAotImage image;
+    void *bytes;      // vmia_alloc's, which the module keeps while the image is in use
+    uint32_t fingerprint; // this worker's in the image (once the instance started), 0: none
+    uint32_t first_module, module_count; // its modules' numbers in the import "aot_load"
+    int retired;      // replaced by the embedder (vmia_aot_retire): nothing is looked up in it
+    struct {
+        uint8_t state;
+        uint32_t base; // MODULE_READY: where its function 0 is in the blocks' table
+    } *modules;
+} AotImage;
+
+// A region of the profile: the offsets of the blocks of it the interpreter ran, in the order they
+// ran first, and a set of them; those before `handed` were handed to the embedder (vmia_aot_pending).
+typedef struct {
+    ShadowShareRegionKey key;
+    const unsigned char *source; // as AotMapping's
+    uint64_t source_size;
+    unsigned char *copy; // the source, when it is the module's copy
+    uint32_t *units;
+    size_t count, capacity, handed;
+    uint32_t *set; // open addressing: offset + 1, 0 empty; set_mask + 1 slots
+    size_t set_mask;
+} AotProfileRegion;
+
+static struct {
+    int off, stats, profiling, started;
+    AotImage *images;
+    size_t image_count;
+    uint32_t module_count; // of every image
+    uint32_t generation;   // bumped when an image comes or goes: mappings look again
+    // Digests of files mapped as code, by their bytes (an image's files stay where they are).
+    struct {
+        const void *contents;
+        uint64_t length;
+        unsigned char sha256[32];
+    } digests[16];
+    unsigned next_digest;
+    AotProfileRegion *regions; // the profile
+    size_t region_count;
+    uint64_t blocks, misses; // blocks entered in the images' code, and how often the interpreter ran instead
+    uint64_t loaded;         // modules put into the blocks' table
+} aot;
+
+// The embedder's: asks for module `module` (`sha256`, its file's name; `functions` blocks) of image
+// `image` (vmia_aot_index's number) to be put into the blocks' table. Returns where its function 0
+// went (at once), 0 (later: vmia_aot_ready), or -1 (it cannot be had).
+WASM_IMPORT("aot_load") int32_t aot_load_import(uint32_t module, const unsigned char *sha256, uint32_t functions,
+                                                uint32_t image);
+// Calls function `function` of the blocks' table (IrWasmBlockFn) with `context` and `fuel`.
+WASM_IMPORT("aot_call") uint32_t aot_call_import(uint32_t function, IrWasmContext *context, int32_t fuel);
+
+#if !defined(__wasm__)
+int32_t aot_load_import(uint32_t module, const unsigned char *sha256, uint32_t functions, uint32_t image) {
+    (void)module, (void)sha256, (void)functions, (void)image;
+    return -1;
+}
+uint32_t aot_call_import(uint32_t function, IrWasmContext *context, int32_t fuel) {
+    (void)function, (void)context, (void)fuel;
+    return IR_EXIT_JUMP;
+}
+#endif
+
+// The fingerprint of this worker's code in image `im`: known once the instance has its CPU.
+static void aot_image_fingerprint(AotImage *im) {
+    ShadowShareFingerprint fingerprint;
+    x86_64_wasm_fingerprint(&worker.isa, &fingerprint);
+    im->fingerprint = shadow_aot_fingerprint(&im->image, &fingerprint); // another baseline's: 0, none runs
+}
+
+// The image of modules of `size` bytes at `bytes` (vmia_alloc's, which the module keeps), before
+// `vmia run` or while it runs: its number (for vmia_aot_retire), or -1 when it is not an image this
+// build made (said on stderr; nothing of it is used then) or without memory.
+WASM_EXPORT("vmia_aot_index") int vmia_aot_index(void *bytes, size_t size) {
+    const char *why = NULL;
+    ShadowAotImage image;
+    if (shadow_aot_open(&image, bytes, size, &why) || !x86_64_wasm_accepts(&image)) {
+        fprintf(stderr, "vmia: the image made ahead of time is not for this build%s%s\n", why ? ": " : "",
+                why ? why : "");
+        return -1;
+    }
+    AotImage *grown = realloc(aot.images, (aot.image_count + 1) * sizeof(*grown));
+    if (!grown) return -1;
+    aot.images = grown;
+    AotImage *im = &aot.images[aot.image_count];
+    *im = (AotImage){.image = image, .bytes = bytes, .first_module = aot.module_count,
+                     .module_count = image.header->module_count};
+    im->modules = calloc(im->module_count ? im->module_count : 1, sizeof(*im->modules));
+    if (!im->modules) return -1;
+    if (aot.started) aot_image_fingerprint(im);
+    aot.module_count += im->module_count;
+    ++aot.generation;
+    return (int)aot.image_count++;
+}
+
+// The embedder replaced image `number` (with one that has all of it and more): nothing more is
+// looked up in it, and its bytes are freed. Code of it already in the blocks' table stays there,
+// and runs where the jump caches have it: it is the same code.
+WASM_EXPORT("vmia_aot_retire") void vmia_aot_retire(int number) {
+    if (number < 0 || (size_t)number >= aot.image_count || aot.images[number].retired) return;
+    AotImage *im = &aot.images[number];
+    im->retired = 1;
+    im->image = (ShadowAotImage){0};
+    free(im->bytes);
+    im->bytes = NULL;
+    ++aot.generation;
+}
+
+// The image module `module` (of every image's) is of, or NULL.
+static AotImage *image_of_module(uint32_t module, uint32_t *local) {
+    for (size_t i = 0; i < aot.image_count; ++i)
+        if (module >= aot.images[i].first_module && module - aot.images[i].first_module < aot.images[i].module_count) {
+            *local = module - aot.images[i].first_module;
+            return &aot.images[i];
+        }
+    return NULL;
+}
+
+// Module `module` (from 0) of image `number`: its SHA-256 into `sha256` (32 bytes, its file's name),
+// and how many blocks it has; -1 when the image has no such module. For an embedder that fetches an
+// image's modules before they are asked for.
+WASM_EXPORT("vmia_aot_module") int64_t vmia_aot_module(int number, uint32_t module, unsigned char *sha256) {
+    if (number < 0 || (size_t)number >= aot.image_count || aot.images[number].retired ||
+        module >= aot.images[number].module_count)
+        return -1;
+    const ShadowAotModule *m = &aot.images[number].image.modules[module];
+    memcpy(sha256, m->sha256, 32);
+    return m->entry_count;
+}
+
+// The embedder has put module `module` into the blocks' table at `base` (0: it could not).
+WASM_EXPORT("vmia_aot_ready") void vmia_aot_ready(uint32_t module, uint32_t base) {
+    uint32_t local;
+    AotImage *im = image_of_module(module, &local);
+    if (!im) return;
+    im->modules[local].state = base ? MODULE_READY : MODULE_FAILED;
+    im->modules[local].base = base;
+    aot.loaded += base != 0;
+}
+
+// The modules' imports "vmia" "helper" and "vmia" "op" (arch/ir/wasm.h).
+WASM_EXPORT("vmia_aot_helper") uint64_t vmia_aot_helper(uint32_t id, uint32_t state, uint64_t a, uint64_t b, uint64_t c) {
+    const IrHelper *helper = id < x86_ir_guest.helper_count ? x86_ir_guest.helpers[id] : NULL;
+    return helper ? helper->fn((void *)(uintptr_t)state, a, b, c) : 0;
+}
+WASM_EXPORT("vmia_aot_op") uint64_t vmia_aot_op(uint32_t opcode, uint64_t a, uint64_t b, uint64_t c) {
+    return ir_wasm_op(opcode, a, b, c);
+}
+
+// The translator's digest (engine/aot/ir_wasm.h) into `out` (32 bytes): what an image this module
+// takes was made by, and what the embedder keys the images it keeps by.
+WASM_EXPORT("vmia_aot_translator") void vmia_aot_translator(unsigned char *out) { x86_64_wasm_translator(out); }
+
+// How many blocks ran in the images' code and in the interpreter, how many modules were put into
+// the blocks' table, and how many blocks the profile has, into `out` (4 of them).
+WASM_EXPORT("vmia_aot_counts") void vmia_aot_counts(uint64_t *out) {
+    uint64_t units = 0;
+    for (size_t r = 0; r < aot.region_count; ++r) units += aot.regions[r].count;
+    out[0] = aot.blocks, out[1] = aot.misses, out[2] = aot.loaded, out[3] = units;
+}
+
+// Records the blocks the interpreter runs that no image has, from now on (as --debug aot-profile).
+WASM_EXPORT("vmia_aot_record") void vmia_aot_record(void) { aot.profiling = 1; }
+
+static int in_image(const void *contents, uint64_t length);
+
+// The SHA-256 of a file's `length` bytes at `contents`. Kept only of a file of an image the embedder
+// handed over, whose bytes never change; another (the upper layer's) may change where it is, or be
+// freed and its memory be another file's.
+static void digest_of(const void *contents, uint64_t length, unsigned char sha256_out[32]) {
+    if (!in_image(contents, length)) {
+        sha256(contents, (size_t)length, sha256_out);
+        return;
+    }
+    for (unsigned i = 0; i < sizeof(aot.digests) / sizeof(aot.digests[0]); ++i)
+        if (aot.digests[i].contents == contents && aot.digests[i].length == length) {
+            memcpy(sha256_out, aot.digests[i].sha256, 32);
+            return;
+        }
+    sha256(contents, (size_t)length, sha256_out);
+    unsigned at = aot.next_digest++ % (sizeof(aot.digests) / sizeof(aot.digests[0]));
+    aot.digests[at].contents = contents;
+    aot.digests[at].length = length;
+    memcpy(aot.digests[at].sha256, sha256_out, 32);
+}
+
+// Whether an image has a region of a file of `length` bytes (before its digest is worth making).
+static int image_has_size(uint64_t length) {
+    for (size_t i = 0; i < aot.image_count; ++i)
+        for (uint32_t r = 0; !aot.images[i].retired && r < aot.images[i].image.header->region_count; ++r)
+            if (aot.images[i].image.regions[r].identity[0] == length) return 1;
+    return 0;
+}
+
+static AotProfileRegion *profile_region(const ShadowShareRegionKey *key) {
+    for (size_t r = 0; r < aot.region_count; ++r)
+        if (!memcmp(&aot.regions[r].key, key, sizeof(*key))) return &aot.regions[r];
+    return NULL;
+}
+
+static AotProfileRegion *profile_region_add(const ShadowShareRegionKey *key) {
+    AotProfileRegion *grown = realloc(aot.regions, (aot.region_count + 1) * sizeof(*grown));
+    if (!grown) return NULL;
+    aot.regions = grown;
+    AotProfileRegion *region = &aot.regions[aot.region_count++];
+    *region = (AotProfileRegion){.key = *key};
+    return region;
+}
+
+static void code_mapped(void *context, uint64_t start, uint64_t size, const void *contents, uint64_t length,
+                        uint64_t offset) {
+    WasmProcess *self = context;
+    if (!aot.profiling && (aot.off || !image_has_size(length))) return;
+    ShadowContentIdentity content = {.size = length};
+    digest_of(contents, length, content.sha256);
+    AotMapping mapping = {.key = shadow_share_content_key(&content, start, size, offset),
+                          .generation = aot.generation - 1};
+    // Its bytes, for a translation of it made while the instance runs: an image's stay where they are;
+    // another file's are copied, once a content and place (a file of the upper layer may change).
+    if (aot.profiling) {
+        uint64_t have = offset < length ? length - offset : 0;
+        if (have > size) have = size;
+        if (in_image(contents, length)) {
+            mapping.source = (const unsigned char *)contents + offset;
+            mapping.source_size = have;
+        } else {
+            AotProfileRegion *region = profile_region(&mapping.key);
+            if (!region && (region = profile_region_add(&mapping.key)) && have &&
+                (region->copy = malloc((size_t)have))) {
+                memcpy(region->copy, (const unsigned char *)contents + offset, (size_t)have);
+                region->source = region->copy;
+                region->source_size = have;
+            }
+            if (region) mapping.source = region->source, mapping.source_size = region->source_size;
+        }
+    }
+    if (self->aot_map_count == self->aot_map_capacity) {
+        size_t capacity = self->aot_map_capacity ? 2 * self->aot_map_capacity : 8;
+        AotMapping *grown = realloc(self->aot_maps, capacity * sizeof(*grown));
+        if (!grown) return; // not known: interpreted
+        self->aot_maps = grown, self->aot_map_capacity = capacity;
+    }
+    self->aot_maps[self->aot_map_count++] = mapping;
+}
+
+static void code_changed(void *context, uint64_t start, uint64_t size) {
+    WasmProcess *self = context;
+    size_t kept = 0;
+    for (size_t i = 0; i < self->aot_map_count; ++i) {
+        const AotMapping *m = &self->aot_maps[i];
+        if (m->key.end <= start || m->key.start >= start + size) self->aot_maps[kept++] = *m;
+    }
+    if (kept == self->aot_map_count) return;
+    self->aot_map_count = kept;
+    if (self->jumps)
+        for (size_t i = 0; i < JUMP_SLOTS; ++i) self->jumps[i] = (IrWasmJump){.pc = ~(uint64_t)0};
+}
+
+static const WasmCodeWatch code_watch = {.mapped = code_mapped, .changed = code_changed};
+
+// The mapping at `pc`, with the images that have its region as they are now.
+static AotMapping *mapping_at(WasmProcess *self, uint64_t pc) {
+    AotMapping *m = NULL;
+    for (size_t i = 0; i < self->aot_map_count && !m; ++i)
+        if (pc >= self->aot_maps[i].key.start && pc < self->aot_maps[i].key.end) m = &self->aot_maps[i];
+    if (!m || m->generation == aot.generation) return m;
+    m->generation = aot.generation;
+    m->found_count = 0;
+    for (size_t i = 0; i < aot.image_count && m->found_count < AOT_MAPPING_IMAGES; ++i) {
+        if (aot.images[i].retired || !aot.images[i].fingerprint) continue;
+        uint32_t region = shadow_aot_region(&aot.images[i].image, &m->key);
+        if (region) m->found[m->found_count++].image = (uint32_t)i, m->found[m->found_count - 1].region = region;
+    }
+    return m;
+}
+
+// The entry of an image for the block at `pc` of mapping `m`: which image's (in *image), NULL when
+// none has it.
+static const ShadowShareEntry *image_entry(const AotMapping *m, uint64_t pc, size_t k, AotImage **image) {
+    AotImage *im = &aot.images[m->found[k].image];
+    *image = im;
+    const ShadowShareEntry *entry = shadow_aot_find(&im->image, m->found[k].region, pc, im->fingerprint);
+    return entry && entry->code < im->module_count ? entry : NULL;
+}
+
+static void unit_set_add(AotProfileRegion *region, uint32_t offset) {
+    size_t slot = ((offset * UINT32_C(0x9e3779b9)) >> 7) & region->set_mask;
+    while (region->set[slot]) slot = (slot + 1) & region->set_mask;
+    region->set[slot] = offset + 1;
+}
+
+static int unit_set_has(const AotProfileRegion *region, uint32_t offset) {
+    if (!region->set) return 0;
+    for (size_t slot = ((offset * UINT32_C(0x9e3779b9)) >> 7) & region->set_mask; region->set[slot];
+         slot = (slot + 1) & region->set_mask)
+        if (region->set[slot] == offset + 1) return 1;
+    return 0;
+}
+
+// A block at `pc` the interpreter is to run, for the profile: unless an image has it.
+static void profile_block(WasmProcess *self, uint64_t pc) {
+    AotMapping *m = mapping_at(self, pc);
+    if (!m) return;
+    for (size_t k = 0; k < m->found_count; ++k) {
+        AotImage *im;
+        if (image_entry(m, pc, k, &im)) return;
+    }
+    uint32_t offset = (uint32_t)(pc - m->key.start);
+    AotProfileRegion *region = profile_region(&m->key);
+    if (!region && !(region = profile_region_add(&m->key))) return;
+    if (!region->source) region->source = m->source, region->source_size = m->source_size;
+    if (unit_set_has(region, offset)) return;
+    if (region->count == region->capacity) {
+        size_t capacity = region->capacity ? 2 * region->capacity : 256;
+        uint32_t *units = realloc(region->units, capacity * sizeof(*units));
+        uint32_t *set = calloc(2 * capacity, sizeof(*set));
+        if (!units || !set) {
+            if (units) region->units = units;
+            free(set);
+            return;
+        }
+        region->units = units;
+        region->capacity = capacity;
+        free(region->set);
+        region->set = set;
+        region->set_mask = 2 * capacity - 1;
+        for (size_t i = 0; i < region->count; ++i) unit_set_add(region, region->units[i]);
+    }
+    region->units[region->count++] = offset;
+    unit_set_add(region, offset);
+}
+
+// The profile's units [from, to) of `region` into `out`: how many.
+static size_t region_units(const AotProfileRegion *region, size_t from, size_t to, ShadowAotProfileUnit *out) {
+    for (size_t i = from; i < to; ++i) out[i - from] = (ShadowAotProfileUnit){.key = region->key, .offset = region->units[i]};
+    return to - from;
+}
+
+static int unit_order(const void *a, const void *b) {
+    const ShadowAotProfileUnit *x = a, *y = b;
+    int c = memcmp(&x->key, &y->key, sizeof(x->key));
+    return c ? c : (x->offset > y->offset) - (x->offset < y->offset);
+}
+
+// The profile of what ran, as vmia-aot-build reads it (engine/shadow/share_aot.h): its length, and
+// the text in `out` when it has room for it (`size` bytes, its NUL included).
+WASM_EXPORT("vmia_aot_profile") size_t vmia_aot_profile(char *out, size_t size) {
+    size_t total = 0;
+    for (size_t r = 0; r < aot.region_count; ++r) total += aot.regions[r].count;
+    ShadowAotProfileUnit *units = malloc((total ? total : 1) * sizeof(*units));
+    if (!units) return 0;
+    size_t count = 0;
+    for (size_t r = 0; r < aot.region_count; ++r) count += region_units(&aot.regions[r], 0, aot.regions[r].count, units + count);
+    // A region's units together, in the order of their addresses.
+    if (count > 1) qsort(units, count, sizeof(*units), unit_order);
+    size_t length = shadow_aot_profile_format(units, count, out, size);
+    free(units);
+    return length;
+}
+
+// What the embedder has translated next (section 10): of the region with the most blocks the
+// interpreter ran that were not handed over yet, if it has `at_least` of them and its bytes are
+// known, into `out` (6 words): the profile of those blocks (text, malloc'ed: the embedder frees it),
+// its length, where the region's bytes are and how many (zeros follow to its end), the region's
+// size, and the name of the CPU baseline the instance runs (vmia_aot_build's `cpu`). They count as
+// handed over. 1, or 0 when no region has that many.
+WASM_EXPORT("vmia_aot_pending") int vmia_aot_pending(uint32_t *out, uint32_t at_least) {
+    AotProfileRegion *best = NULL;
+    for (size_t r = 0; r < aot.region_count; ++r) {
+        AotProfileRegion *region = &aot.regions[r];
+        if (region->source && region->count - region->handed >= (at_least ? at_least : 1) &&
+            (!best || region->count - region->handed > best->count - best->handed))
+            best = region;
+    }
+    if (!best) return 0;
+    size_t count = best->count - best->handed;
+    ShadowAotProfileUnit *units = malloc(count * sizeof(*units));
+    if (!units) return 0;
+    region_units(best, best->handed, best->count, units);
+    qsort(units, count, sizeof(*units), unit_order);
+    size_t length = shadow_aot_profile_format(units, count, NULL, 0);
+    char *text = malloc(length + 1);
+    if (text) shadow_aot_profile_format(units, count, text, length + 1);
+    free(units);
+    if (!text) return 0;
+    best->handed = best->count;
+    out[0] = (uint32_t)(uintptr_t)text;
+    out[1] = (uint32_t)length;
+    out[2] = (uint32_t)(uintptr_t)best->source;
+    out[3] = (uint32_t)best->source_size;
+    out[4] = (uint32_t)(best->key.end - best->key.start);
+    out[5] = (uint32_t)(uintptr_t)guest_cpu_baseline_name((GuestCpuBaseline)worker.cpu.baseline);
+    return 1;
+}
+
+// What vmia_aot_build made, for the embedder to copy out before vmia_aot_build_free.
+typedef struct {
+    uint32_t image, image_size; // the index
+    uint32_t module_count, modules; // AotBuiltModule[module_count]
+    uint32_t units, translated, refused;
+    uint32_t why; // when nothing was made: a NUL-terminated reason
+} AotBuilt;
+typedef struct {
+    unsigned char sha256[32];
+    uint32_t bytes, size;
+} AotBuiltModule;
+
+// Translates in this module, with the translator vmia-aot-build has (x86_64_wasm_aot), the blocks
+// of the profile `profile` (text, `profile_size` bytes; vmia_aot_pending's, several joined) in the
+// region whose bytes are the `size` at `bytes` (as vmia_aot_pending gave them, zeros to the
+// region's end included), for CPU baseline `cpu` (NUL-terminated, NULL: the default). The module
+// need not run an instance: the page has another one do it. What it made, or NULL without memory;
+// free it with vmia_aot_build_free.
+WASM_EXPORT("vmia_aot_build") AotBuilt *vmia_aot_build(const char *profile, size_t profile_size,
+                                                       const unsigned char *bytes, size_t size, const char *cpu) {
+    AotBuilt *built = calloc(1, sizeof(*built));
+    if (!built) return NULL;
+    ShadowAotProfileUnit *units = NULL;
+    size_t count = 0, line = 0;
+    if (shadow_aot_profile_parse(profile, profile_size, &units, &count, &line) || !count) {
+        free(units);
+        built->why = (uint32_t)(uintptr_t)"not a profile, or an empty one";
+        return built;
+    }
+    // The region is the profile's first (vmia_aot_pending's have one): the bytes are its.
+    AotRegion region = {.key = units[0].key, .bytes = bytes};
+    if (size != region.key.end - region.key.start) {
+        free(units);
+        built->why = (uint32_t)(uintptr_t)"the bytes are not the size of the profile's region";
+        return built;
+    }
+    AotOptions options = {.cpu = cpu, .window = NULL};
+    AotOutput made = {0};
+    AotStats stats = {0};
+    const char *why = NULL;
+    int status = x86_64_wasm_aot.build(&options, &region, 1, units, count, &made, &stats, &why);
+    free(units);
+    built->units = (uint32_t)stats.units, built->translated = (uint32_t)stats.translated;
+    built->refused = (uint32_t)stats.refused;
+    if (status != AOT_BUILT) {
+        built->why = (uint32_t)(uintptr_t)(why ? why : "the translator failed");
+        return built;
+    }
+    AotBuiltModule *modules = calloc(made.module_count ? made.module_count : 1, sizeof(*modules));
+    if (!modules) {
+        aot_output_destroy(&made);
+        built->why = (uint32_t)(uintptr_t)"out of memory";
+        return built;
+    }
+    for (size_t m = 0; m < made.module_count; ++m) {
+        memcpy(modules[m].sha256, made.modules[m].sha256, 32);
+        modules[m].bytes = (uint32_t)(uintptr_t)made.modules[m].bytes;
+        modules[m].size = (uint32_t)made.modules[m].size;
+    }
+    built->image = (uint32_t)(uintptr_t)made.image;
+    built->image_size = (uint32_t)made.image_size;
+    built->module_count = (uint32_t)made.module_count;
+    built->modules = (uint32_t)(uintptr_t)modules;
+    free(made.modules); // their bytes are the built's now
+    return built;
+}
+
+WASM_EXPORT("vmia_aot_build_free") void vmia_aot_build_free(AotBuilt *built) {
+    if (!built) return;
+    AotBuiltModule *modules = (AotBuiltModule *)(uintptr_t)built->modules;
+    for (uint32_t m = 0; modules && m < built->module_count; ++m) free((void *)(uintptr_t)modules[m].bytes);
+    free(modules);
+    free((void *)(uintptr_t)built->image);
+    free(built);
+}
+
+// The table's function of an image's block at `pc`, or 0: none, or not loaded yet.
+static uint32_t aot_function(WasmProcess *self, uint64_t pc) {
+    IrWasmJump *slot = &self->jumps[ir_wasm_jump_slot(pc, JUMP_SLOTS - 1)];
+    if (slot->pc == pc) return slot->function;
+    AotMapping *m = mapping_at(self, pc);
+    if (!m) return 0;
+    for (size_t k = 0; k < m->found_count; ++k) {
+        AotImage *im;
+        const ShadowShareEntry *entry = image_entry(m, pc, k, &im);
+        if (!entry) continue;
+        uint32_t module = entry->code;
+        if (im->modules[module].state == MODULE_NONE) {
+            im->modules[module].state = MODULE_LOADING;
+            int32_t base = aot_load_import(im->first_module + module, im->image.modules[module].sha256,
+                                           im->image.modules[module].entry_count, m->found[k].image);
+            if (base) vmia_aot_ready(im->first_module + module, base > 0 ? (uint32_t)base : 0);
+        }
+        if (im->modules[module].state != MODULE_READY) continue; // another image may have it now
+        *slot = (IrWasmJump){.pc = pc, .function = im->modules[module].base + entry->code_bytes};
+        return slot->function;
+    }
+    return 0;
+}
+
+// What the instance is started with: --debug aot=off, --debug aot-profile.
+static void aot_start(void) {
+    const char *setting = debug_option("aot");
+    aot.off = setting && !strcmp(setting, "off");
+    aot.stats = setting && !strcmp(setting, "stats");
+    aot.profiling |= debug_option("aot-profile") != NULL;
+    aot.started = 1;
+    for (size_t i = 0; i < aot.image_count; ++i) aot_image_fingerprint(&aot.images[i]);
+    ++aot.generation;
+}
+
+static int aot_process_init(WasmProcess *self) {
+    self->jumps = malloc(JUMP_SLOTS * sizeof(*self->jumps));
+    if (!self->jumps) return -1;
+    for (size_t i = 0; i < JUMP_SLOTS; ++i) self->jumps[i] = (IrWasmJump){.pc = ~(uint64_t)0};
+    self->space.watch = &code_watch;
+    self->space.watch_context = self;
+    return 0;
+}
+
+static void aot_process_destroy(WasmProcess *self) {
+    self->space.watch = NULL;
+    free(self->aot_maps);
+    free(self->jumps);
+    self->aot_maps = NULL, self->jumps = NULL;
+    self->aot_map_count = self->aot_map_capacity = 0;
+}
+
+// A fork's child has its parent's mappings.
+static int aot_process_forked(WasmProcess *self, const WasmProcess *from) {
+    if (!from->aot_map_count) return 0;
+    AotMapping *maps = malloc(from->aot_map_count * sizeof(*maps));
+    if (!maps) return -1;
+    memcpy(maps, from->aot_maps, from->aot_map_count * sizeof(*maps));
+    free(self->aot_maps);
+    self->aot_maps = maps;
+    self->aot_map_count = self->aot_map_capacity = from->aot_map_count;
+    return 0;
+}
+
+// Runs the images' code from the block at t->s.rip, which is `function`, for at most `fuel` blocks:
+// the X86ExitKind, and in *ran how many blocks ran.
+static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
+    WasmProcess *self = t->process;
+    IrWasmContext context = {
+        .state = (uint32_t)(uintptr_t)&t->s, .base = (uint32_t)(uintptr_t)self->space.base,
+        .limit = self->space.high, .jumps = (uint32_t)(uintptr_t)self->jumps, .jump_mask = JUMP_SLOTS - 1,
+    };
+    aot_call_import(function, &context, fuel);
+    IrExit exit;
+    ir_wasm_exit(&context, t->s.rip, &exit);
+    *ran = fuel - context.fuel;
+    aot.blocks += (uint64_t)*ran;
+    return x86_cpu_exit(&t->s, &exit);
+}
+
+static void aot_finish(void) {
+    if (aot.stats)
+        fprintf(stderr, "vmia: aot: %llu blocks run made ahead of time, %llu in the interpreter\n",
+                (unsigned long long)aot.blocks, (unsigned long long)aot.misses);
+}
+
+// ---- Code ----------------------------------------------------------------------------------------
+
+static size_t read_code(WasmProcess *self, uint64_t pc, unsigned char *out, size_t max) {
+    size_t n = guest_memory_prefix(&self->space.memory, (GuestAddress){pc}, max, GUEST_EXEC);
+    if (n) memcpy(out, guest_memory_data(&self->space.memory, pc), n);
+    return n;
+}
+
+static size_t fetch(void *ctx, uint64_t pc, unsigned char *out, size_t max) { return read_code(ctx, pc, out, max); }
+
+static int still_valid(WasmProcess *self, const CachedBlock *cached) {
+    unsigned char now[X86_LIFT_PAGE + 16];
+    if (cached->len > sizeof now) return 0;
+    return read_code(self, cached->pc, now, cached->len) == cached->len && !memcmp(now, cached->code, cached->len);
+}
+
+// The block at `pc`, kept while its code is unchanged (as host/linux/interp_x86_64.c's). NULL
+// without memory.
+static const IrBlock *block_at(WasmProcess *self, uint64_t pc) {
+    CachedBlock *c = &self->cache[(pc * UINT64_C(0x9e3779b97f4a7c15)) >> (64 - 12)]; // CACHE_SLOTS = 2^12
+    if (c->pc == pc && c->made && still_valid(self, c)) return &c->block;
+    if (aot.profiling) profile_block(self, pc);
+    if (!c->made) {
+        ir_block_init(&c->block, &x86_ir_guest);
+        c->made = 1;
+    }
+    c->pc = 0;
+    X86LiftSource source = {self, fetch};
+    X86LiftOptions options = {&worker.isa, 0, 0};
+    if (x86_lift_block(&c->block, pc, &source, &options)) return NULL;
+    unsigned char *code = realloc(c->code, c->block.len ? c->block.len : 1);
+    if (!code) return NULL;
+    c->code = code;
+    c->len = (uint32_t)read_code(self, pc, c->code, c->block.len);
+    if (c->len == c->block.len) c->pc = pc;
+    return &c->block;
+}
+
+static void drop_cache(WasmProcess *self) {
+    if (!self->cache) return;
+    for (size_t i = 0; i < CACHE_SLOTS; ++i) {
+        if (self->cache[i].made) ir_block_destroy(&self->cache[i].block);
+        free(self->cache[i].code);
+    }
+    free(self->cache);
+    self->cache = NULL;
+}
+
+// Outside the window nothing is the guest's.
+static int memory_outside(void *ctx, uint64_t addr, void *out, size_t size) {
+    (void)ctx, (void)addr, (void)out, (void)size;
+    return IR_FAULT_MAPERR;
+}
+static int memory_outside_write(void *ctx, uint64_t addr, const void *in, size_t size) {
+    (void)ctx, (void)addr, (void)in, (void)size;
+    return IR_FAULT_MAPERR;
+}
+
+static uint64_t read_tsc(void *ctx) {
+    (void)ctx;
+    return (uint64_t)kernel_clock_monotonic_ns();
+}
+
+// ---- Registers ------------------------------------------------------------------------------------
+
+// The thread's registers as core sees them (GuestContext), from the interpreter's state.
+static void save_regs(WasmThread *t) {
+    t->regs = (GuestContext){.xsave = t->xsave, .xsave_size = sizeof t->xsave, .xsave_features = XSAVE_X87_SSE,
+                             .cs = USER_CS, .ss = USER_SS};
+    memset(t->xsave + 512, 0, 64);
+    x86_cpu_state_save(&t->s, &t->regs);
+}
+
+static void load_regs(WasmThread *t) {
+    uint64_t fs = t->s.fs_base, gs = t->s.gs_base;
+    x86_cpu_state_load(&t->s, &t->regs);
+    t->s.fs_base = fs, t->s.gs_base = gs;
+}
+
+// ---- Threads ending -------------------------------------------------------------------------------
+
+// The thread ends: the last of its process ends the process, which is the instance when it is the
+// first. Its record goes once the scheduler is done with it (let_go).
+static KernelSliceEnd end_thread(WasmThread *t, int status) {
+    KernelTask *task = &t->task;
+    WasmProcess *self = t->process;
+    kernel_lock_acquire(task, KSYS_LOCK_ALL);
+    kernel_task_exit(task); // its robust list first, as Linux's mm_release
+    if (self->live_threads == 1) {
+        self->ended = 1;
+        self->exit_code = status;
+        if (!kernel_inprocess_ends_alone(&worker.inprocess, &self->process)) finish(status & 0xff);
+    }
+    --self->live_threads;
+    kernel_task_unlink(task);
+    // CLONE_CHILD_CLEARTID: what pthread_join waits on.
+    uint64_t word = t->clear_child_tid;
+    if (word && guest_memory_prefix(&self->space.memory, (GuestAddress){word}, 4, GUEST_WRITE) == 4) {
+        uint32_t zero = 0;
+        guest_copy_out(&self->space.memory, word, &zero, sizeof zero);
+        const uint64_t wake[6] = {word, 1 /* FUTEX_WAKE */, 1};
+        kernel_futex_op_tid(&self->futexes, &self->space.memory, wake, NULL, (uint32_t)task->tid);
+    }
+    kernel_lock_release(task);
+    t->next_gone = worker.gone;
+    worker.gone = t;
+    return KERNEL_SLICE_GONE;
+}
+
+static KernelInprocessChild child_of(WasmProcess *self) {
+    return (KernelInprocessChild){.process = &self->process, .task = &self->main_thread.task, .files = &self->files,
+                                  .kernel_files = &self->kernel_files, .host = self};
+}
+
+// What the scheduler no longer has: the threads that ended in the last step, and the processes
+// whose last thread they were.
+static void let_go(void) {
+    while (worker.gone) {
+        WasmThread *t = worker.gone;
+        worker.gone = t->next_gone;
+        WasmProcess *self = t->process;
+        ir_interp_destroy(&t->interp);
+        kernel_task_release(&t->task);
+        int last = self->ended && !self->live_threads;
+        if (t != &self->main_thread) free(t);
+        if (last && kernel_inprocess_ends_alone(&worker.inprocess, &self->process)) {
+            KernelInprocessChild child = child_of(self);
+            kernel_inprocess_end(&worker.inprocess, &child, self->exit_code);
+        }
+    }
+}
+
+// ---- System calls ---------------------------------------------------------------------------------
+
+static void call_from_regs(WasmThread *t) {
+    const uint64_t *g = t->s.gpr;
+    t->call = (GuestSyscall){.number = g[X86_RAX], .args = {g[X86_RDI], g[X86_RSI], g[X86_RDX], g[10], g[8], g[9]},
+                             .regs = &t->regs};
+}
+
+// The thread's system call, made or made again: how the slice ends, or -1 when it goes on.
+static int system_call(WasmThread *t) {
+    KernelTask *task = &t->task;
+    GuestSyscallResult result = linux_x86_64_syscall(task, &t->process->host, &t->call);
+    if (result.value == KERNEL_PARK && !result.exited) {
+        t->parked = 1;
+        return KERNEL_SLICE_PARKED;
+    }
+    t->parked = 0;
+    if (!result.exited && kernel_syscall_exit(task, t->call.number, result.value))
+        atomic_store(&t->host.kicked, 1); // a stop or a freeze: asked at the next safe point
+    if (!result.exited && task->exiting) result = (GuestSyscallResult){.exited = GUEST_EXIT_THREAD};
+    kernel_lock_release(task);
+    if (result.exited == GUEST_EXIT_PROCESS && kernel_inprocess_ends_alone(&worker.inprocess, task->process)) {
+        // exit_group of a process that ends alone: its other threads end as they reach the kernel.
+        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+        kernel_process_end_request(task->process, ((int32_t)result.value & 0xff) << 8);
+        kernel_process_end_apply(task->process);
+        kernel_lock_release(task);
+    }
+    if (result.exited == GUEST_EXIT_PROCESS && !kernel_inprocess_ends_alone(&worker.inprocess, task->process)) {
+        finish((int)result.value & 0xff);
+        return end_thread(t, (int)result.value);
+    }
+    if (result.exited) return end_thread(t, (int)result.value);
+    load_regs(t);
+    return -1;
+}
+
+// A safe point: the signals the thread may take delivered, or a stop or a freeze it is held in;
+// a fault of its instruction delivered when `fault` (its signal, si_code and address). How the
+// slice ends, or -1 when it goes on.
+static int safe_point(WasmThread *t, const int fault[2], uint64_t address) {
+    KernelTask *task = &t->task;
+    save_regs(t);
+    if (!t->held) {
+        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+        if (task->exiting) {
+            kernel_lock_release(task);
+            return end_thread(t, 0);
+        }
+        task->regs = &t->regs;
+        if (fault) {
+            t->regs.trapno = t->s.exit_info[3] & 0xffffffffu;
+            t->regs.error = t->s.exit_info[3] >> 32;
+            t->regs.cr2 = fault[0] == SIGSEGV_ || fault[0] == 7 ? address : 0;
+            kernel_signal_fault(task, fault[0], fault[1], address);
+        } else {
+            kernel_signal_deliver(task);
+        }
+    }
+    if (kernel_signal_hold(task, &t->regs, &t->sched.hold)) {
+        t->held = 1;
+        return KERNEL_SLICE_HELD;
+    }
+    t->held = 0;
+    task->regs = NULL;
+    kernel_lock_release(task);
+    if (task->exiting) return end_thread(t, 0);
+    load_regs(t);
+    return -1;
+}
+
+// KernelSchedRun: one slice of the thread.
+static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
+    (void)context;
+    WasmThread *t = (WasmThread *)thread;
+    WasmProcess *self = t->process;
+    kernel_current = &t->task;
+    int64_t began = kernel_clock_monotonic_ns();
+    int end = -1;
+    if (t->parked) end = system_call(t);
+    else if (t->held || wasm_host_kicked(&t->host) || t->task.exiting) end = safe_point(t, NULL, 0);
+    const IrMemory memory = {self, (uintptr_t)self->space.base, self->space.high, memory_outside, memory_outside_write};
+    for (int blocks = 0; end < 0 && blocks < SLICE_BLOCKS && !worker.finished; ++blocks) {
+        uint32_t function = aot.image_count && !aot.off ? aot_function(self, t->s.rip) : 0;
+        int kind;
+        if (function) {
+            int ran = 1;
+            kind = aot_run(t, function, SLICE_BLOCKS - blocks, &ran);
+            blocks += ran > 0 ? ran - 1 : 0;
+        } else {
+            const IrBlock *b = block_at(self, t->s.rip);
+            if (!b) {
+                fprintf(stderr, "vmia: no memory for the interpreter's block at %#llx\n", (unsigned long long)t->s.rip);
+                abort();
+            }
+            ++aot.misses;
+            kind = x86_cpu_run_block(&t->s, &t->interp, b, &memory);
+        }
+        if (kind == X86_EXIT_SYSCALL) {
+            save_regs(t);
+            call_from_regs(t);
+            end = system_call(t);
+        } else if (kind == X86_EXIT_TRAP) {
+            int fault[2] = {(int)t->s.exit_info[0], (int32_t)t->s.exit_info[1]};
+            end = safe_point(t, fault, t->s.exit_info[2]);
+        } else if (kind < 0) {
+            fprintf(stderr, "vmia: no memory for the interpreter\n");
+            abort();
+        }
+        if (end < 0 && wasm_host_kicked(&t->host)) end = safe_point(t, NULL, 0);
+    }
+    if (end != KERNEL_SLICE_GONE) t->host.cpu_ns += (uint64_t)(kernel_clock_monotonic_ns() - began);
+    kernel_current = NULL;
+    return end < 0 ? KERNEL_SLICE_YIELD : (KernelSliceEnd)end;
+}
+
+// ---- What the host asks of the worker (host/wasm/host_system.h) --------------------------------
+
+static WasmHostThread *host_thread_of(KernelTask *task) { return &thread_of(task)->host; }
+
+// The default action of a signal on the first process, whose end is the instance's: killed by it
+// (a stop is not one this host carries out: the instance goes on).
+static void default_action(int signal) {
+    static const int stops[] = {19, 20, 21, 22};
+    for (size_t i = 0; i < sizeof stops / sizeof stops[0]; ++i)
+        if (signal == stops[i]) return;
+    finish(128 + signal);
+}
+
+static int end_alone(KernelProcess *process, int signal) {
+    return kernel_inprocess_end_signal(&worker.inprocess, process, signal);
+}
+
+static const WasmHostWorker host_worker = {
+    .thread_of = host_thread_of, .default_action = default_action, .end_alone = end_alone,
+};
+
+// The process table's host part: one host process, which is always there, and whose waits park.
+static void table_yield(void) {}
+static int table_alive(void *context, int64_t host) {
+    (void)context, (void)host;
+    return 1;
+}
+static int table_wait(void *context, KernelTask *task, _Atomic uint32_t *events, uint32_t seen) {
+    (void)context, (void)task, (void)events, (void)seen;
+    fprintf(stderr, "vmia: a thread waited in place on the process table, which M:1 cannot\n");
+    abort();
+}
+static void table_notify(void *context, const KernelPidNotice *notice) { (void)context, (void)notice; }
+
+static const KernelProcessTableHost table_host = {
+    .yield = table_yield, .alive = table_alive, .wait = table_wait, .notify = table_notify,
+};
+
+// The scheduler's host: the embedder's event loop waits, not this (instance_step returns instead);
+// it only looks at the relay's streams the parked calls wait on.
+static void sched_idle(void *context, const KernelSchedNative *natives, size_t count, int64_t deadline_ns) {
+    (void)context, (void)deadline_ns;
+    wasm_net_look(natives, count);
+}
+
+// Whether a parked call's socket is ready now (instance_step, when no thread could run).
+static int sockets_moved(void) {
+    size_t count;
+    const KernelSchedNative *natives = kernel_sched_natives(&worker.sched, &count);
+    return count && wasm_net_look(natives, count) > 0;
+}
+
+static const KernelSchedHost sched_host = {.caps = {0}, .idle = sched_idle};
+
+// The guest's clocks, as the host's (host/wasm/host_sync.c): realtime, the monotonic ones and
+// boottime; the CPU clocks are core's (kernel_cpu_clock).
+static int sample_clock(uint32_t clock, int resolution, int64_t value[2]) {
+    int64_t ns;
+    switch (clock) {
+    case 0: case 5: case 8: case 11: // REALTIME, _COARSE, _ALARM, TAI
+        ns = host_clock_realtime_ns();
+        break;
+    case 1: case 4: case 6: case 7: case 9: // MONOTONIC, _RAW, _COARSE, BOOTTIME, _ALARM
+        ns = host_clock_monotonic_ns();
+        break;
+    default: return -LINUX_EINVAL;
+    }
+    if (resolution) ns = 1000; // performance.now()'s, at its finest
+    value[0] = ns / 1000000000;
+    value[1] = ns % 1000000000;
+    return 0;
+}
+
+// The embedder's random bytes (WASI random_get: crypto.getRandomValues).
+static int random_bytes(void *buffer, size_t length) {
+    for (size_t done = 0; done < length;) {
+        size_t part = length - done < 256 ? length - done : 256;
+        if (getentropy((unsigned char *)buffer + done, part)) return -LINUX_EIO;
+        done += part;
+    }
+    return 0;
+}
+
+static int64_t process_id(void) { return kernel_current ? kernel_current->process->pid : 1; }
+static int64_t parent_process_id(void) {
+    int32_t parent = kernel_ptable_parent(&worker.instance.processes, (int32_t)process_id());
+    return parent < 0 ? 0 : parent;
+}
+
+// ---- Memory ---------------------------------------------------------------------------------------
+
+// mmap of open file `file`, privately: the file's bytes copied, from the image in place where it is
+// an image's file, else read. A shared mapping of a file is refused (host/wasm/memory.h).
+static int64_t map_open_file(WasmProcess *self, const GuestFdResource *file, const uint64_t args[6]) {
+    enum { MAP_TYPE = 0xf, MAP_PRIVATE = 2 };
+    if ((args[3] & MAP_TYPE) != MAP_PRIVATE) return -LINUX_ENODEV;
+    MmSpace view = wasm_space_view(&self->space);
+    const void *bytes;
+    size_t size;
+    if (!kernel_imagefs_contents(file, &bytes, &size)) {
+        MmSource source = {.host_file = -1, .contents = bytes, .length = size};
+        return mm_map(&view, args, &source);
+    }
+    if (!file->ops || !file->ops->pread || !file->ops->stat) return -LINUX_ENODEV;
+    KernelStat status;
+    int error = file->ops->stat(file->metadata, &status);
+    if (error) return error;
+    uint64_t length = status.size > 0 ? (uint64_t)status.size : 0;
+    unsigned char *copy = malloc(length ? (size_t)length : 1);
+    if (!copy) return -LINUX_ENOMEM;
+    for (uint64_t done = 0; done < length;) {
+        int64_t count = file->ops->pread(file->metadata, copy + done, (size_t)(length - done), (int64_t)done);
+        if (count <= 0) {
+            length = done; // what is past it reads as zero, as past a file's end
+            break;
+        }
+        done += (uint64_t)count;
+    }
+    MmSource source = {.host_file = -1, .contents = copy, .length = length};
+    int64_t address = mm_map(&view, args, &source);
+    free(copy);
+    return address;
+}
+
+static int64_t map(WasmProcess *self, const uint64_t args[6]) {
+    enum { MAP_ANONYMOUS = 0x20 };
+    MmSpace view = wasm_space_view(&self->space);
+    if (args[3] & MAP_ANONYMOUS) return mm_map(&view, args, NULL);
+    const GuestFdResource *file = guest_fd_get(&self->files, (int)(uint32_t)args[4]);
+    return file ? map_open_file(self, file, args) : -LINUX_EBADF;
+}
+
+// GuestHost.map_file: shmat's mapping of a System V segment's file.
+static int64_t map_file(KernelTask *task, const GuestFdResource *file, const uint64_t args[6]) {
+    return map_open_file(process_of(task->process), file, args);
+}
+
+// ---- Programs -------------------------------------------------------------------------------------
+
+// The executable segments of an image the kernel loaded (by copying it: the space's code watch saw
+// no file), to the code watch as the mappings Linux makes of them.
+static void watch_image(WasmProcess *self, const KernelImageFile *file, const ElfImage *plan, int64_t bias) {
+    uint64_t page = self->space.memory.page_size, mask = page - 1;
+    for (size_t i = 0; i < plan->region_count; ++i) {
+        unsigned permissions = plan->regions[i].permissions;
+        if (!(permissions & GUEST_EXEC) || (permissions & GUEST_WRITE)) continue;
+        KernelImageSegment segment;
+        kernel_image_segment(plan, i, page, &segment);
+        if (!segment.bytes) continue;
+        code_mapped(self, (uint64_t)bias + segment.address, (segment.bytes + mask) & ~mask, file->bytes->data,
+                    file->bytes->size, segment.offset);
+    }
+}
+
+static int64_t load_elf(WasmProcess *self, const KernelImageFile *file, ElfImage *image, uint64_t preferred) {
+    MmSpace view = wasm_space_view(&self->space);
+    int64_t bias = kernel_image_load(&view, &worker.instance.instance, file, image, preferred, 0);
+    if (bias >= 0) watch_image(self, file, image, bias);
+    return bias;
+}
+
+// The vDSO, a one-page image whose clock functions make system calls (no clock page here).
+static int64_t install_vdso(WasmProcess *self) {
+    size_t page = self->space.memory.page_size;
+    int64_t address = wasm_space_reserve(&self->space, page);
+    if (address < 0) return address;
+    void *vdso = guest_memory_data(&self->space.memory, (uint64_t)address);
+    if (guest_vdso_build(vdso, page, GUEST_X86_64, GUEST_VDSO_X86_SYSCALL)) return -LINUX_ENOMEM;
+    MmSpace view = wasm_space_view(&self->space);
+    int error = mm_protect(&view, (uint64_t)address, page, 1 | 4); // PROT_READ | PROT_EXEC
+    return error ? error : address;
+}
+
+// Loads self->program into the process's empty address space as Linux lays one out (core/mm/mm.h),
+// and points `t` at its start.
+static int install_program(WasmProcess *self, WasmThread *t) {
+    KernelProgram *program = &self->program;
+    KernelExec *exec = &program->exec;
+    int64_t stack = wasm_space_map_stack(&self->space, MM_STACK_BYTES);
+    if (stack < 0) return (int)stack;
+    KernelImageFile file = kernel_program_image(program);
+    MmSpace layout = wasm_space_view(&self->space);
+    int64_t bias = load_elf(self, &file, &program->image, mm_program_hint(&layout));
+    if (bias < 0) return (int)bias;
+    uint64_t entry = program->image.entry.value;
+    uint64_t mask = self->space.memory.page_size - 1;
+    GuestRegion last = program->image.regions[program->image.region_count - 1];
+    self->space.brk_start = self->space.brk = (last.start.value + last.size + (uint64_t)bias + mask) & ~mask;
+    GuestAddress interpreter_base = {0};
+    if (program->image.interpreter) {
+        KernelImageFile interpreter = kernel_program_interpreter_image(program);
+        int64_t interpreter_bias = load_elf(self, &interpreter, &program->interpreter, 0);
+        if (interpreter_bias < 0) return (int)interpreter_bias;
+        entry = program->interpreter.entry.value;
+        interpreter_base.value = (program->interpreter.regions[0].start.value & ~mask) + (uint64_t)interpreter_bias;
+    }
+    int64_t vdso = install_vdso(self);
+    if (vdso < 0) return (int)vdso;
+    unsigned char random[16];
+    if (random_bytes(random, sizeof random)) return -LINUX_EIO;
+    GuestAddress sp;
+    if (guest_initial_stack(&program->image, self->space.memory.stack,
+                            guest_memory_data(&self->space.memory, (uint64_t)stack), self->space.memory.page_size,
+                            interpreter_base, (GuestAddress){(uint64_t)vdso}, &worker.cpu_aux, random, exec->path,
+                            exec->argc, exec->argv, exec->envc, exec->envp, &sp))
+        return -LINUX_E2BIG;
+    kernel_program_loaded(program);
+    x86_cpu_state_init(&t->s, &worker.env);
+    t->s.rip = entry;
+    t->s.gpr[X86_RSP] = sp.value;
+    return 0;
+}
+
+// What /proc shows of the program the first process runs (another's is the process table's).
+static void show_program(WasmProcess *self) {
+    if (self == worker.first) kernel_program_show(&worker.vfs, &self->program);
+}
+
+// execve (GUEST_EXECVE: path, argv, envp), in the phases of refactor/35-exec-phases.md: what can
+// fail is checked, the other threads end (which may park: the call made again takes back the
+// program it prepared), then the old program goes and the new one starts in the call's registers.
+static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
+    WasmThread *t = thread_of(task);
+    WasmProcess *self = t->process;
+    KernelProgram prepared = {0};
+    int error = 0;
+    if (!kernel_exec_prepared(task, &prepared)) {
+        error = kernel_exec_copy(&self->kernel_files, &self->space.memory, args[0], args[1], args[2], &prepared.exec);
+        if (!error) error = kernel_program_prepare(&self->kernel_files, GUEST_X86_64, &prepared);
+    }
+    if (!error) error = kernel_exec_end_threads(task, &prepared);
+    if (error) {
+        if (error != KERNEL_PARK) kernel_program_release(&prepared);
+        return error;
+    }
+    kernel_process_exec(task, &prepared.exec);
+    wasm_space_reset(&self->space);
+    drop_cache(self);
+    self->cache = calloc(CACHE_SLOTS, sizeof(CachedBlock));
+    guest_fd_close_on_exec(&self->files);
+    kernel_signal_on_exec(task);
+    t->clear_child_tid = 0;
+    kernel_program_release(&self->program);
+    self->program = prepared;
+    if (!self->cache || install_program(self, t)) {
+        // Past the point of no return: the process ends as Linux's execve ends it then.
+        kernel_process_end_request(task->process, SIGSEGV_);
+        kernel_process_end_apply(task->process);
+        return 0;
+    }
+    show_program(self);
+    t->s.fs_base = t->s.gs_base = 0;
+    save_regs(t);
+    *task->regs = t->regs; // the call's registers: the dispatcher returns 0 into the new program
+    return 0;
+}
+
+// ---- Processes in this module ---------------------------------------------------------------------
+
+static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t args[6]);
+
+// A guest process, empty: the first one, or one a fork makes (process_new). NULL without memory.
+static WasmProcess *make_process(void) {
+    WasmProcess *self = calloc(1, sizeof(*self));
+    if (!self) return NULL;
+    if (wasm_space_init(&self->space, guest_abi_x86_64.page_size) ||
+        !(self->cache = calloc(CACHE_SLOTS, sizeof(CachedBlock))) || aot_process_init(self)) {
+        aot_process_destroy(self);
+        free(self->cache);
+        wasm_space_destroy(&self->space);
+        free(self);
+        return NULL;
+    }
+    self->space.memory.objects = worker.instance.instance.objects;
+    self->process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .host = wasm_host_system(&host_worker),
+                                    .memory = &self->space.memory, .guest_host = &self->host,
+                                    .instance = &worker.instance.instance, .sched = &worker.sched};
+    kernel_locks_init(&self->process.locks, KERNEL_LOCKS_FINE);
+    kernel_futex_init(&self->futexes);
+    self->host = (GuestHost){.files = &self->files, .kernel_files = &self->kernel_files, .operation = operation,
+                             .events = &wasm_fd_events, .clock = sample_clock, .map_file = map_file};
+    self->sockets = (GuestSockets){.memory = &self->space.memory, .files = &self->files,
+                                   .kernel_files = &self->kernel_files, .unlock = kernel_block_begin_current,
+                                   .lock = kernel_block_end_current};
+    self->main_thread.process = self;
+    self->main_thread.task = (KernelTask){.process = &self->process};
+    ir_interp_init(&self->main_thread.interp);
+    return self;
+}
+
+static void free_process(WasmProcess *self) {
+    drop_cache(self);
+    aot_process_destroy(self);
+    wasm_space_destroy(&self->space);
+    kernel_program_release(&self->program);
+    free(self);
+}
+
+static int process_new(void *context, KernelTask *creator, KernelInprocessChild *out) {
+    (void)context, (void)creator;
+    WasmProcess *child = make_process();
+    if (!child) return -LINUX_ENOMEM;
+    *out = child_of(child);
+    return 0;
+}
+
+static MmSpace process_space(void *context, KernelProcess *process) {
+    (void)context;
+    return wasm_space_view(&process_of(process)->space);
+}
+
+static void space_forked(void *context, KernelInprocessChild *child, KernelProcess *parent) {
+    (void)context;
+    WasmProcess *self = child->host, *from = process_of(parent);
+    self->space.brk_start = from->space.brk_start;
+    self->space.brk = from->space.brk;
+    aot_process_forked(self, from); // without memory: the child interprets
+}
+
+// The child's first thread is its parent's at the fork, with fork returning 0.
+static int thread_fork(void *context, KernelTask *parent, KernelInprocessChild *child, const KernelCloneArgs *request) {
+    (void)context;
+    WasmThread *from = thread_of(parent), *first = &((WasmProcess *)child->host)->main_thread;
+    first->s = from->s;
+    first->s.gpr[X86_RAX] = 0;
+    if (request->stack) first->s.gpr[X86_RSP] = request->stack;
+    if (request->flags & KERNEL_CLONE_SETTLS) first->s.fs_base = request->tls;
+    first->clear_child_tid = request->flags & KERNEL_CLONE_CHILD_CLEARTID ? request->child_tid : 0;
+    return 0;
+}
+
+// A vfork child's execve: core makes a new process for it (kernel_inprocess_exec). Not reached
+// here, where a vfork child is a fork child (fork_process), but the operation is core's to call.
+static int load_program(void *context, KernelInprocessChild *child, void *program) {
+    (void)context;
+    WasmProcess *self = child->host;
+    self->program = *(KernelProgram *)program;
+    return install_program(self, &self->main_thread);
+}
+
+// The child's first thread joins the scheduler: no host thread.
+static int64_t thread_start(void *context, KernelInprocessChild *child, int at_program) {
+    (void)context, (void)at_program;
+    WasmProcess *self = child->host;
+    self->live_threads = 1;
+    kernel_task_link(&self->main_thread.task);
+    kernel_sched_add(&worker.sched, &self->main_thread.sched, &self->main_thread.task);
+    return HOST_PROCESS;
+}
+
+static void process_release(void *context, KernelInprocessChild *child) {
+    (void)context;
+    free_process(child->host);
+}
+
+static const KernelInprocessOps inprocess_ops = {
+    .process_new = process_new, .space = process_space, .space_forked = space_forked, .thread_fork = thread_fork,
+    .load = load_program, .thread_start = thread_start, .process_release = process_release,
+};
+
+// fork, and vfork as a fork (CLONE_VM dropped: see the top of the file).
+static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
+    KernelCloneArgs request = {.flags = args[0] & ~(uint64_t)(KERNEL_CLONE_VM | KERNEL_CLONE_VFORK),
+                               .stack = args[1], .parent_tid = args[2], .child_tid = args[3], .tls = args[4]};
+    if (!task->regs) return -LINUX_ENOSYS;
+    save_regs(thread_of(task)); // the parent's registers as the call left them
+    return kernel_inprocess_fork(&worker.inprocess, task, &process_of(task->process)->host, &request,
+                                 (int32_t)args[5]);
+}
+
+// clone of a thread: a new scheduler entry with the caller's registers, clone returning 0 on its
+// stack.
+static int64_t clone_thread(KernelTask *task, const uint64_t args[6]) {
+    WasmThread *parent = thread_of(task);
+    WasmProcess *self = parent->process;
+    KernelCloneArgs request = {.flags = args[0], .stack = args[1], .parent_tid = args[2], .child_tid = args[3],
+                               .tls = args[4]};
+    WasmThread *child = aligned_alloc(64, (sizeof(WasmThread) + 63) & ~(size_t)63);
+    if (!child) return -LINUX_ENOMEM;
+    memset(child, 0, sizeof(*child));
+    child->process = self;
+    ir_interp_init(&child->interp);
+    kernel_task_clone(&child->task, task);
+    child->task.tid = (int32_t)args[5]; // the table's (kernel_clone_task)
+    child->s = parent->s;
+    child->s.gpr[X86_RAX] = 0;
+    if (request.stack) child->s.gpr[X86_RSP] = request.stack;
+    if (request.flags & KERNEL_CLONE_SETTLS) child->s.fs_base = request.tls;
+    if (request.flags & KERNEL_CLONE_CHILD_CLEARTID) child->clear_child_tid = request.child_tid;
+    ++self->live_threads;
+    kernel_task_link(&child->task);
+    kernel_sched_add(&worker.sched, &child->sched, &child->task);
+    return HOST_PROCESS;
+}
+
+static int64_t arch_prctl(WasmThread *t, uint64_t code, uint64_t argument) {
+    enum { ARCH_SET_GS = 0x1001, ARCH_SET_FS = 0x1002, ARCH_GET_FS = 0x1003, ARCH_GET_GS = 0x1004 };
+    switch (code) {
+    case ARCH_SET_FS: t->s.fs_base = argument; return 0;
+    case ARCH_SET_GS: t->s.gs_base = argument; return 0;
+    case ARCH_GET_FS: case ARCH_GET_GS: {
+        uint64_t value = code == ARCH_GET_FS ? t->s.fs_base : t->s.gs_base;
+        return guest_copy_out(&t->process->space.memory, argument, &value, sizeof value) ? -LINUX_EFAULT : 0;
+    }
+    default: return -LINUX_EINVAL;
+    }
+}
+
+static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t args[6]) {
+    WasmThread *t = thread_of(task);
+    WasmProcess *self = t->process;
+    GuestMemory *memory = &self->space.memory;
+    MmSpace view = wasm_space_view(&self->space);
+    switch (op) {
+    case GUEST_MMAP: return map(self, args);
+    case GUEST_MUNMAP: return mm_unmap(&view, args[0], args[1]);
+    case GUEST_MPROTECT: return mm_protect(&view, args[0], args[1], args[2]);
+    case GUEST_MREMAP: return mm_remap(&view, args);
+    case GUEST_MADVISE: return mm_advise(&view, args[0], args[1], args[2]);
+    case GUEST_MINCORE: return mm_mincore(&view, args[0], args[1], args[2]);
+    case GUEST_MSYNC: return mm_sync(&view, args[0], args[1], args[2]);
+    case GUEST_BRK: return (int64_t)mm_brk(&view, self->space.brk_start, &self->space.brk, args[0]);
+    case GUEST_ARCH_PRCTL: return arch_prctl(t, args[0], args[1]);
+    case GUEST_THREAD_BASES: {
+        uint64_t *base = (uint64_t *)(uintptr_t)args[1];
+        if (args[0]) t->s.fs_base = base[0], t->s.gs_base = base[1];
+        else base[0] = t->s.fs_base, base[1] = t->s.gs_base;
+        return 0;
+    }
+    case GUEST_SET_TID_ADDRESS: // core answers with the guest tid
+        t->clear_child_tid = args[0];
+        return 0;
+    case GUEST_CLONE_THREAD: return clone_thread(task, args);
+    case GUEST_FORK: return fork_process(task, args);
+    case GUEST_EXECVE: return exec_program(task, args);
+    case GUEST_PIPE: return kernel_files_pipe(task->process->instance, &self->files, memory, args[0], args[1]);
+    case GUEST_TIMERFD_CREATE: return kernel_timerfd_create(&self->files, (int)(uint32_t)args[0], (unsigned)args[1]);
+    case GUEST_TIMERFD_SET: return kernel_timerfd_settime_guest(&self->files, memory, args);
+    case GUEST_TIMERFD_GET: return kernel_timerfd_gettime_guest(&self->files, memory, args);
+    case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
+        return linux_clock_operation(memory, op, args, sample_clock);
+    case GUEST_FUTEX: return kernel_futex_op_tid(&self->futexes, memory, args, NULL, (uint32_t)task->tid);
+    case GUEST_GETRANDOM: {
+        if (guest_memory_prefix(memory, (GuestAddress){args[0]}, (size_t)args[1], GUEST_WRITE) != args[1])
+            return -LINUX_EFAULT;
+        int error = random_bytes(guest_memory_data(memory, args[0]), (size_t)args[1]);
+        return error ? error : (int64_t)args[1];
+    }
+    case GUEST_YIELD: return 0; // the slice goes on; a thread that spins is preempted at its end
+    default:
+        if (op >= GUEST_SOCKET && op <= GUEST_SENDMMSG) return guest_socket_operation(&self->sockets, op, args);
+        return -LINUX_ENOSYS;
+    }
+}
+
+// ---- The instance ---------------------------------------------------------------------------------
+
+typedef struct WasmImage {
+    char *name;
+    unsigned char *bytes;
+    size_t size;
+    struct WasmImage *next;
+} WasmImage;
+
+static WasmImage *images;
+
+static int in_image(const void *contents, uint64_t length) {
+    const unsigned char *at = contents;
+    for (const WasmImage *image = images; image; image = image->next)
+        if (at >= image->bytes && at <= image->bytes + image->size && length <= (uint64_t)(image->bytes + image->size - at))
+            return 1;
+    return 0;
+}
+
+// The embedder's memory for what it hands over (an image, standard input): `size` bytes, or 0.
+WASM_EXPORT("vmia_alloc") void *vmia_alloc(size_t size) { return malloc(size ? size : 1); }
+WASM_EXPORT("vmia_free") void vmia_free(void *pointer) { free(pointer); }
+
+// The embedder registers the root file system image `name` (NUL-terminated), an ELFROOT pack
+// (runtime/tools/pack_rootfs.py) of `size` bytes at `bytes` (vmia_alloc's), which the module keeps.
+// `vmia run NAME PROGRAM ...` runs in it. 0, or -1 without memory.
+WASM_EXPORT("vmia_image") int vmia_image(const char *name, void *bytes, size_t size) {
+    WasmImage *image = calloc(1, sizeof(*image));
+    if (!image || !(image->name = strdup(name))) {
+        free(image);
+        return -1;
+    }
+    image->bytes = bytes;
+    image->size = size;
+    image->next = images;
+    images = image;
+    return 0;
+}
+
+// Standard input from the embedder, or what is typed at the terminal with -t: how many of `size`
+// bytes it took (fewer when the pipe or the terminal's input is full: the embedder offers the rest
+// after a step), or a negative Linux errno when nobody reads it now.
+WASM_EXPORT("vmia_stdin") int vmia_stdin(const void *data, size_t size) {
+    int64_t taken = wasm_stdio_push(&worker.stdio, data, size);
+    return (int)taken;
+}
+
+// The end of standard input (nothing with a terminal, at which an end of file is typed).
+WASM_EXPORT("vmia_stdin_end") void vmia_stdin_end(void) { wasm_stdio_close_input(&worker.stdio); }
+
+// With a terminal (-t): its window's new size, which its foreground group hears of (SIGWINCH).
+// 0, or a negative Linux errno (-ENOTTY without a terminal).
+WASM_EXPORT("vmia_resize") int vmia_resize(unsigned cols, unsigned rows) {
+    return wasm_stdio_resize(&worker.stdio, cols, rows);
+}
+
+static const WasmImage *find_image(const char *name) {
+    for (const WasmImage *image = images; image; image = image->next)
+        if (!strcmp(image->name, name)) return image;
+    return NULL;
+}
+
+static int fail(const char *message) {
+    fprintf(stderr, "vmia: %s\n", message);
+    return INSTANCE_FAILED;
+}
+
+// The root: the image, under a tmpfs that takes what the guest changes; then the kernel's file
+// systems.
+static const char *mount_file_systems(WasmProcess *self) {
+    const WasmImage *image = worker.spec->image ? find_image(worker.spec->image) : NULL;
+    if (!image) return "no such image: the embedder registers it first (vmia_image)";
+    if (kernel_imagefs_init(&worker.image, image->bytes, image->size)) return "the image is not an ELFROOT pack";
+    if (kernel_files_init(&self->kernel_files, &self->files, GUEST_X86_64, NULL)) return "no memory for the files";
+    if (kernel_tmpfs_attach(&worker.upper, &worker.instance.instance, "/"))
+        return "no memory for the root's upper layer";
+    KernelFsLayer lower = {kernel_indexfs_ops_of(&worker.image.index), &worker.image.index,
+                           kernel_imagefs_root(&worker.image)};
+    KernelFsLayer upper = {&kernel_tmpfs_ops, &worker.upper, {0, 0}};
+    // The root directory is the upper layer's, as an overlay's is: it takes the image root's owner,
+    // mode and times, which a new tmpfs's (root, 01777, now) are not.
+    KernelStat top;
+    if (lower.ops->stat(lower.fs, lower.root, "", 1, &top) ||
+        upper.ops->chown(upper.fs, upper.root, "", top.uid, top.gid, top.mode & 07777, 1) ||
+        upper.ops->utimens(upper.fs, upper.root, "", (KernelTimespec[2]){top.atime, top.mtime}, 1))
+        return "cannot give the root the image's attributes";
+    if (kernel_overlayfs_init(&worker.root, upper, &lower, 1)) return "no memory for the root";
+    if (!kernel_files_mount(&self->kernel_files, "/", &kernel_overlayfs_ops, &worker.root,
+                            kernel_overlayfs_root(&worker.root), 0))
+        return "cannot mount the root";
+    kernel_builtin_init(&worker.vfs, GUEST_X86_64,
+                        KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_PTS | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_IDENTITY,
+                        &self->space.memory, &self->files, random_bytes, process_id, parent_process_id);
+    worker.vfs.proc.instance = &worker.instance.instance;
+    if (kernel_builtin_join(&worker.vfs, &worker.instance.instance) ||
+        kernel_builtin_mount(&worker.vfs, &self->kernel_files))
+        return "cannot mount the kernel's file systems";
+    for (unsigned index = 0; index < self->kernel_files.fs->mount_count; ++index)
+        if (!strcmp(self->kernel_files.fs->mounts[index].prefix, "/"))
+            self->kernel_files.fs->mounts[index].fallback = &worker.vfs.etc;
+    worker.vfs.proc.cpu_features = worker.cpu_features;
+    return NULL;
+}
+
+// --egress and --dns (core/net/egress.h), as every host reads them: direct (the default) sends
+// nothing anywhere, there being no host network; deny the same, said so; a Wisp relay (ws://,
+// wss://) carries the guest's TCP connections, and by default its DNS queries over TCP to a public
+// name server (refactor/40-wisp.md, section 4). The rules come
+// as text: this host has no files of its own to read rules:FILE from.
+static const char *configure_egress(void) {
+    const char *message = kernel_egress_parse(worker.spec->egress, &worker.egress);
+    if (message) return message;
+    const char *dns = worker.spec->dns;
+    if (dns && kernel_dns_rules_file(dns)) return "--dns rules:FILE: this host has no files to read rules from";
+    unsigned line = 0;
+    message = kernel_egress_set_dns(&worker.egress, dns, &line);
+    if (!message) message = kernel_egress_attach(&worker.egress, worker.instance.instance.dns_map,
+                                                       worker.instance.instance.dns_cache);
+    if (message) return message;
+    worker.instance.instance.egress = kernel_egress_of(&worker.egress);
+    return NULL;
+}
+
+// What an error of starting the program means, in the words the Linux worker prints (glibc's
+// strerror): wasi-libc numbers its errors otherwise, so a Linux errno cannot go to its strerror.
+static const char *exec_error_text(int error) {
+    switch (-error) {
+    case LINUX_ENOENT: return "No such file or directory";
+    case LINUX_EACCES: return "Permission denied";
+    case LINUX_ENOEXEC: return "Exec format error";
+    case LINUX_ENOTDIR: return "Not a directory";
+    case LINUX_EISDIR: return "Is a directory";
+    case LINUX_ELOOP: return "Too many levels of symbolic links";
+    case LINUX_ENAMETOOLONG: return "File name too long";
+    case LINUX_ENOMEM: return "Cannot allocate memory";
+    case LINUX_E2BIG: return "Argument list too long";
+    case LINUX_ETXTBSY: return "Text file busy";
+    case LINUX_EIO: return "Input/output error";
+    default: return "error";
+    }
+}
+
+int instance_start(const RunSpec *spec) {
+    if (worker.started) return fail("one instance per module");
+    worker.started = 1;
+    worker.spec = spec;
+    linux_trace_set_mask(linux_trace_parse_env(run_spec_trace(spec)));
+    if (kernel_identity_setup(spec->user, spec->allow_setuid ? "1" : NULL)) return fail("--user is not UID or UID:GID");
+    // The guest's CPU: x86-64-v2, what the interpreter has (refactor/37-ir.md).
+    GuestCpuBaseline baseline = GUEST_CPU_X86_64_V2;
+    if (spec->cpu && strcmp(spec->cpu, "x86-64-v2")) {
+        int parsed = guest_cpu_baseline_parse(GUEST_X86_64, spec->cpu);
+        if (parsed != GUEST_CPU_X86_64_V1) return fail("the interpreter runs x86-64-v2 at most: --cpu x86-64-v2");
+        baseline = (GuestCpuBaseline)parsed;
+    }
+    const char *message = guest_cpu_model_init(&worker.cpu, GUEST_X86_64, baseline, NULL, NULL);
+    if (message) return fail(message);
+    guest_isa_policy_init(&worker.isa, &worker.cpu, &worker.cpu, &x86_isa_translator);
+    aot_start();
+    worker.env = (X86CpuEnv){.cpu = &worker.cpu, .tsc = read_tsc};
+    guest_cpu_auxv(&worker.cpu, &worker.cpu_aux);
+    guest_cpu_features_text(&worker.cpu, worker.cpu_features, sizeof(worker.cpu_features));
+
+    // The instance: its state is this module's alone (zeroed is empty), and every process is here.
+    worker.shared = calloc(1, sizeof(*worker.shared));
+    if (!worker.shared) return fail("no memory for the instance");
+    if (kernel_local_instance_init(&worker.instance, worker.shared, 1, &table_host, kernel_wake_host(), NULL))
+        return fail("cannot make the instance");
+    const char *egress_error = configure_egress();
+    if (egress_error) {
+        fprintf(stderr, "vmia: --egress or --dns: %s\n", egress_error);
+        return INSTANCE_FAILED;
+    }
+    kernel_sched_init(&worker.sched, &sched_host, run_slice, NULL);
+    kernel_wake_use_sched(&worker.instance.wake, &worker.sched);
+
+    WasmProcess *self = make_process();
+    if (!self) return fail("no memory for the first process");
+    worker.first = self;
+    if (kernel_signal_set_cpu(&self->process, &worker.cpu)) return fail("the guest's CPU has no signal frame layout");
+    if (kernel_process_start(&self->main_thread.task, HOST_PROCESS, 1, NULL))
+        return fail("cannot enter the process table");
+    kernel_inprocess_init(&worker.inprocess, &self->process, &inprocess_ops, NULL, HOST_PROCESS);
+    kernel_wake_set_receiver(&worker.instance.wake, kernel_process_set_relay, &worker.inprocess.set);
+
+    guest_fd_table_init(&self->files);
+    const char *mount_error = mount_file_systems(self);
+    if (mount_error) return fail(mount_error);
+    if (spec->tty ? wasm_stdio_open_console(&worker.stdio, &self->main_thread.task, &self->files, spec->tty_cols,
+                                            spec->tty_rows)
+                  : wasm_stdio_open(&worker.stdio, &self->files))
+        return fail(spec->tty ? "cannot make the terminal" : "cannot make the standard streams");
+
+    RunStrings environment;
+    char *no_environment[] = {NULL};
+    if (run_spec_environment(spec, no_environment, &environment)) return fail("no memory for the environment");
+    if (spec->cwd && kernel_files_chdir(&self->kernel_files, spec->cwd))
+        return fail("-w is not a directory of the guest");
+    const char *path = spec->argv.count ? spec->argv.items[0] : NULL;
+    if (!path) return fail("no program to run");
+    int error = kernel_exec_search(&self->kernel_files, path, spec->argv.count, (char *const *)spec->argv.items,
+                                   environment.count, (char *const *)environment.items, &self->program.exec);
+    free(environment.items);
+    if (!error) error = kernel_program_prepare(&self->kernel_files, GUEST_X86_64, &self->program);
+    if (error) {
+        fprintf(stderr, "vmia: cannot run %s: %s\n", path, exec_error_text(error));
+        return INSTANCE_FAILED;
+    }
+    kernel_process_show(&self->process, &self->program.exec);
+    kernel_task_name_after(&self->main_thread.task, &self->program.exec);
+    kernel_current = &self->main_thread.task; // the credentials and AT_SECURE the program is shown
+    error = install_program(self, &self->main_thread);
+    kernel_current = NULL;
+    if (error) {
+        fprintf(stderr, "vmia: cannot load %s: %s\n", path, exec_error_text(error));
+        return INSTANCE_FAILED;
+    }
+    show_program(self);
+    self->live_threads = 1;
+    kernel_task_link(&self->main_thread.task);
+    kernel_sched_add(&worker.sched, &self->main_thread.sched, &self->main_thread.task);
+    return 0;
+}
+
+int64_t instance_step(int64_t budget_ns, int *status) {
+    int64_t until = kernel_clock_monotonic_ns() + budget_ns;
+    for (;;) {
+        int64_t deadline = -1;
+        int ran = worker.finished ? -1 : kernel_sched_step(&worker.sched, &deadline);
+        let_go();
+        int moved = wasm_stdio_flush(&worker.stdio);
+        if (worker.finished || ran < 0) {
+            wasm_stdio_flush(&worker.stdio);
+            *status = worker.finished ? worker.status : 0;
+            return INSTANCE_STEP_DONE;
+        }
+        if (ran == 0 && !moved && !sockets_moved()) return deadline < 0 ? INSTANCE_STEP_WAIT : deadline;
+        if (kernel_clock_monotonic_ns() >= until) return 0;
+    }
+}
+
+// What the WebAssembly host's instances can be started with.
+static const char *const sandboxes[] = {"none", NULL};
+const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .images = true, .relay_egress = true};
+
+static const DebugOptionInfo wasm_debug_options[] = {
+    {"aot", "off|stats", "off: run every block in the interpreter, none of the code made ahead of time (vmia_aot_index); stats: say on stderr how many blocks ran in each"},
+    {"aot-profile", NULL, "record which blocks of which files the interpreter ran that no image made ahead of time has, for vmia-aot-build (vmia_aot_profile)"},
+    {NULL, NULL, NULL},
+};
+const DebugOptionInfo *const instance_debug_options[] = {wasm_debug_options, NULL};

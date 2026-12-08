@@ -185,6 +185,27 @@ void kernel_block_end(KernelTask *task) {
     exec_host_unblock(task->process->memory);
 }
 
+int kernel_block_call_begin(KernelTask *task) {
+    kernel_block_begin(task);
+    if (!task || task->block_depth != 1) return 0;
+    KernelLocks *locks = locks_of(task);
+    if (locks->mode != KERNEL_LOCKS_HOST || !locks->host || !locks->host->unlock_before_sleep ||
+        (task->locks_slept & KERNEL_HELD_HOST))
+        return 0;
+    exec_host_block(task->process->memory);
+    locks->host->unlock_before_sleep(locks->host->ctx);
+    return 1;
+}
+
+void kernel_block_call_end(KernelTask *task, int host_released) {
+    if (host_released) {
+        KernelLocks *locks = locks_of(task);
+        if (locks->host->lock_after_sleep) locks->host->lock_after_sleep(locks->host->ctx);
+        exec_host_unblock(task->process->memory);
+    }
+    kernel_block_end(task);
+}
+
 void kernel_block_begin_current(void) { kernel_block_begin(kernel_current); }
 void kernel_block_end_current(void) { kernel_block_end(kernel_current); }
 

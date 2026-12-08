@@ -3,7 +3,8 @@
 #include "host_events.h"
 #include "host_file.h"
 #include "poll_wait.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
+#include "core/net/host_net.h"
 #include "core/net/socket.h"
 
 #include <errno.h>
@@ -121,8 +122,9 @@ static void poll_batch(KernelHostPollSample *samples, size_t count) {
         for (size_t i = 0; i < count; ++i) {
             if (entries[i].fd < 0) continue;
             if (guest_socket_is_local(samples[i].resource))
-                samples[i].ready = guest_socket_poll_local_result(samples[i].resource, samples[i].events,
-                                                                  entries[i].revents);
+                samples[i].ready = guest_socket_poll_local_result(
+                    samples[i].resource, samples[i].events,
+                    ((uint32_t)entries[i].revents & POLL_SHARED) | (entries[i].revents & POLLNVAL ? KERNEL_NET_POLL_NVAL : 0));
             else samples[i].ready = poll_mask(entries[i].fd, entries[i].revents);
         }
     }

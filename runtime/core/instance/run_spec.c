@@ -74,14 +74,19 @@ int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size
     if (spec->gui && !host->gui) return unavailable(message, capacity, "--gui");
     if (spec->audio && !host->audio) return unavailable(message, capacity, "--audio");
     if (spec->serial_count && !host->serial) return unavailable(message, capacity, "--serial");
+    if (spec->egress && (!strncmp(spec->egress, "ws://", 5) || !strncmp(spec->egress, "wss://", 6)) &&
+        !host->relay_egress)
+        return refuse(message, capacity, "--egress", "a Wisp relay is the WebAssembly host's way out; this host's is direct, socks5:// or http://");
     if (!host->cache_policy) {
         if (spec->root_kind == RUN_ROOT_DIRECTORY && spec->root.cache != RUN_CACHE_DEFAULT)
             return unavailable(message, capacity, "--root with cache=");
         for (size_t i = 0; i < spec->mount_count; ++i)
             if (spec->mounts[i].cache != RUN_CACHE_DEFAULT) return unavailable(message, capacity, "-v with cache=");
     }
-    // The root. No host carries an image yet but the empty one, where it has that.
-    if (spec->root_kind != RUN_ROOT_DIRECTORY && !(host->empty_root && run_spec_empty_root(spec))) {
+    // The root. No host carries an image yet but the empty one, where it has that, and the images
+    // by name of a host that has them.
+    if (spec->root_kind != RUN_ROOT_DIRECTORY && !(host->empty_root && run_spec_empty_root(spec)) &&
+        !(host->images && spec->image && !spec->restore)) {
         if (spec->restore)
             return refuse(message, capacity, "", "a restore needs the root the guest ran in: name it with --root");
         if (!spec->image)

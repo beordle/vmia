@@ -210,7 +210,9 @@ cross-process readiness relay, and a guest I/O call or `SO_ERROR` consumes it on
 
 Instance loopback UDP applies the receiver's peer filter before enqueue. Each committed
 packet carries its guest source address and enqueue time in the receive queue owned by the
-destination's open description. Packets accepted before a peer change remain queued. The
+destination's open description: the description's endpoint of the instance's transport
+(`core/net/inet_local_udp.c`, 38-loopback.md section 5), charged with Linux's truesize against
+`SO_RCVBUF`. Packets accepted before a peer change remain queued. The
 sender can close and its port can be reused while the packet still names its original source.
 When the receiver closes, unread packets are reclaimed with that description's generation.
 Blocked receivers and epoll waiters can observe queue readiness through the instance relay.
@@ -224,16 +226,17 @@ use native delivery. Changes to a native binding or peer are made with its insta
 temporarily withdrawn. Enabling reuse retires the entry for that binding. Unread packets
 survive a peer change until consumed or reclaimed.
 
-Loopback datagrams and synthetic DNS answers use one enqueue order with separate storage
-budgets. Each loopback destination is also bounded by its receive buffer. Excess packets can
+Synthetic DNS answers keep slots of their own and are read before the loopback queue. Each
+loopback destination is bounded by its receive buffer as Linux bounds it (a datagram is dropped
+once what is charged exceeds `SO_RCVBUF`), and by the transport's chunks. Excess packets can
 be dropped after a successful UDP send. Native ingress and SOCKS5 traffic still arrive on the
 host socket. The receive path checks committed guest packets and then the native queue.
 
 An explicit UDP `SO_RCVBUF` setting stores the guest receive budget on the open description.
 Core applies the Linux accounting multiplier and minimum. The Linux adapter reads back the
 budget after the kernel applies its limits. Darwin reserves room for the source address and
-timestamp metadata in its native receive buffer. The instance queue can admit an oversized
-first datagram when empty. A native Darwin queue remains subject to its host high-water mark.
+timestamp metadata in its native receive buffer. The instance queue admits a datagram while
+what is charged does not exceed the budget, so one may overshoot it, as on Linux. A native Darwin queue remains subject to its host high-water mark.
 
 `sendmmsg` leases the socket once and uses its `sendmsg` provider for each message, including
 AF_UNIX's control-message handling. Linux caps the send batch at 1024 entries. Core writes
@@ -295,6 +298,9 @@ deny                                    every non-local destination refused (ENE
 socks5://[USER[:PASSWORD]@]HOST:PORT    every non-local destination through this server
 http://[USER[:PASSWORD]@]HOST:PORT      every non-local TCP destination through this HTTP proxy's
                                         CONNECT; UDP refused (ENETUNREACH)
+ws://HOST[:PORT]/[PATH], wss://...      every non-local TCP destination as a stream of this Wisp
+                                        relay; UDP refused (ENETUNREACH); the WebAssembly host's
+                                        only (40-wisp.md)
 ```
 
 `HOST` is a numeric IPv4 address or a bracketed IPv6 one; `USER` and `PASSWORD` may use `%XX`
@@ -309,7 +315,8 @@ AppContainer its network capabilities unless the setting is `deny`
 well as the handler refusing it. Every host reads the same variables, `ELFRUN_EGRESS` and
 `ELFRUN_DNS` (the Windows launcher's `--egress` and `--dns` take precedence over them), and
 without DNS rules a proxy setting gets the same default everywhere (`kernel_egress_set_dns`, DNS
-below): `localhost answer:127.0.0.1,::1; fake-ip`, so the proxy resolves the guest's names; `""`
+below): `localhost answer:127.0.0.1,::1; fake-ip`, so the proxy resolves the guest's names (a Wisp
+relay's default is `localhost answer:127.0.0.1,::1; remote:8.8.8.8/tcp`, 40-wisp.md section 4); `""`
 asks for no rules. A richer handler (per-destination rules) implements `KernelEgress` itself; nothing in
 `core/net/socket.c` assumes the configured one.
 
@@ -642,9 +649,14 @@ instance's shared memory, touched a page at a time as it fills.
 **Coalescing.** A miss claims a pending entry for the caller's exchange. When that is an exchange of
 the kernel's own over TCP (`remote:…/tcp`, `direct:…/tcp`, a query that came over TCP), an
 identical query of any process meanwhile is told `CACHE_BUSY`; the socket waits for the instance's
-wake point `dns_settled` (`KernelWakePoint` in the shared memory, as any shared object's) with the
-locks dropped, as a dial waits, asking again each time it rings, at most `DNS_WAIT_MS` (5 s), and
-then asks alone. The claimant settles the entry when its exchange ends (`KernelEgress.dns_reply`:
+wake point `dns_settled` (`KernelWakePoint` in the shared memory, as any shared object's; the
+socket keeps its watch, `dns_watch`), asking again each time it rings, at most `DNS_WAIT_MS` (5 s,
+kept across runs again), and then asks alone. A UDP query's send, which has done nothing yet,
+parks on it (core/event/park.h: its waiter stays on the watch's queue, and the run again asks
+anew), which an M:1 host (WebAssembly) needs, since the ring reaches a parked waiter as any wait
+queue's; the stream answer path, whose write took the guest's bytes already, waits in place with
+the locks dropped. The claimant's own exchange parks too (`DnsExchange`); its run again finds its
+own pending entry (the same id) still its claim, not `BUSY`, and settles nothing until it ends. The claimant settles the entry when its exchange ends (`KernelEgress.dns_reply`:
 the reply kept, or not kept, or the exchange failed) and rings the point. A claimant that never
 comes back (its process died) is forgotten after 10 s. musl's A and AAAA are two keys and go
 upstream side by side; musl's query to each name server of `resolv.conf` at once is one key when a
@@ -665,8 +677,8 @@ the live instance, and a restored instance asks again. It is in the shared memor
 **Upstream connections.** Each exchange over TCP still opens its own connection (through a proxy:
 the CONNECT and its handshake). Keeping one connection to each upstream and pipelining queries on
 it (RFC 7766) is designed below ("Reusing the upstream connection") and not built. The query and
-its length prefix go out in one write, so an exchange does not wait 40 ms for a delayed ACK
-(Nagle).
+its length prefix go out in one write (`DnsExchange.out`), so an exchange does not wait 40 ms for
+a delayed ACK (Nagle).
 
 ### Reusing the upstream connection (designed, not built)
 
@@ -734,36 +746,65 @@ is wrong stops the worker with its line (status 125).
 The guest's `127.0.0.0/8` and `::1` are the instance's own, as a network namespace's are: two
 processes of an instance talk over them, a host process cannot reach them, and two instances each
 have every port. The same holds for the wildcard and for eth0's address, `10.0.2.15`, which only the
-instance has (Guest network identity). There is still no stack: the data path is the host's.
+instance has (Guest network identity). There is still no stack. TCP and UDP between the instance's
+own sockets are the instance's own, in core, over its transport (38-loopback.md); only a published
+port's listener (which also takes the host's clients) and the gateway use host sockets.
 
 ### Transport
 
+**TCP inside the instance** (38-loopback.md, step c). A TCP socket that listens on the instance's
+addresses gets a stream endpoint of the instance's transport
+(`core/net/transport.h`, the one AF_UNIX uses) instead of a host listener; the table records it
+(`KernelLoopbackName.endpoint`, set by `KERNEL_LOOPBACK_LISTEN`). A `connect` whose destination's
+listener has one connects an endpoint of its own to it, and the listener's `accept` takes the
+connection from the endpoint's queue. The connection is the instance's TCP
+(`core/net/inet_local.c`): its states, backlog, half-closes, resets, `TIME_WAIT`, the stream with
+its window and urgent byte, readiness, buffers and `TCP_INFO` as Linux's TCP shows them; the guest's
+side (memory, waits, signals) is `core/net/inet_local_socket.c`, and `local_*` in
+`core/net/socket.c` dispatch to it. The host socket of such a socket stays idle
+(`guest_socket_handle` has none). The open file
+description holds the endpoint (`kernel_transport_own`): its last close lets it go, and so does a
+process's death that ends the description (`kernel_transport_sweep_owners`). What differs from
+Linux's TCP is listed in 38-loopback.md section 10. A `connect` to a name nothing listens at
+fails as Linux's does against an RST: `ECONNREFUSED`, or for a nonblocking socket `EINPROGRESS`
+and then `SO_ERROR`.
+
+**UDP inside the instance** (38-loopback.md, step d, section 5): each bound UDP description has a
+datagram endpoint, its receive queue; a datagram to a name of the instance goes there, never
+through a host socket. A UDP socket's host socket is only for outside and the gateway.
+
+**Published ports** (38-loopback.md, step e, section 6): a listener on a published port has both
+its endpoint, which the instance's own clients connect to, and a host listener at the published
+host address, which the host's clients reach. Its readiness is the host socket's with the
+endpoint's queue added as the readiness relay's synthetic input (`kernel_listener_queued`), and
+`accept` takes the endpoint's connections first.
+
 The instance table (`core/net/loopback.h`, `KernelLoopbackTable`) records the guest name, protocol,
-binding options, whether it listens, and the host address once the transport has a port. The host
-carries private traffic over `127.0.0.1` or `::1`. `core/net/socket.c` translates the guest and host
-addresses at the socket interface.
+binding options, whether it listens (and its endpoint), the open file description of a UDP name,
+and a published name's host address. `core/net/socket.c` translates guest and host addresses for
+published ports and the gateway at the socket interface.
 
 | Call | What the table does |
 | --- | --- |
 | `bind` | reserves the guest name (`EADDRINUSE` by Linux's rules: wildcards overlap addresses, the IPv6 wildcard overlaps IPv4 unless `IPV6_V6ONLY`, sharing needs `SO_REUSEPORT` on both, or `SO_REUSEADDR` on both and no listener); port 0 takes the next free one of `32768-60999` |
 | `listen` | marks the name listening (`EADDRINUSE` when another listener holds it) |
-| `connect` (TCP) | finds the listener of the destination, an exact address before a wildcard; `ECONNREFUSED` for none; an unbound socket first takes an ephemeral port, as Linux autobinds |
+| `connect` (TCP) | finds the listener of the destination, an exact address before a wildcard; refused for none; an unbound socket first takes an ephemeral port, as Linux autobinds |
 | `connect` (UDP) | records the guest peer; each `send` looks it up again, so the peer may bind later |
-| `sendto`, `sendmsg` | the destination's host address; a datagram to a guest port nobody holds is dropped, as Linux drops one to a closed port |
-| `accept`, `recvfrom`, `recvmsg` | the host peer must be a socket of the instance (`KERNEL_LOOPBACK_PEER`) or come to a published port; any other is closed or dropped. The guest sees its peer's guest name |
+| `sendto`, `sendmsg` | the destination's open file description, whose endpoint takes the datagram; a datagram to a guest port nobody holds is dropped, as Linux drops one to a closed port; the limited broadcast goes to every wildcard name of its port |
+| `accept`, `recvfrom`, `recvmsg` | on the host socket, a host peer comes to a published port, or answers a UDP socket that sent to the gateway; any other is closed or dropped. Its guest name is the gateway's address with its port |
 | `getsockname`, `getpeername` | the guest names |
 | close | frees the name |
 
-The host carries socket data and reports transport events. Core also supplies readiness and
-`SO_ERROR` for refusals produced by the instance table. The table applies the guest's
-`SO_REUSEADDR`, `SO_REUSEPORT` and `IPV6_V6ONLY`. A TCP listener on a POSIX host enables host
-`SO_REUSEADDR` so connections it accepted can enter `TIME_WAIT` and the host port can be reused.
+The table applies the guest's `SO_REUSEADDR`, `SO_REUSEPORT` and `IPV6_V6ONLY`. A published TCP
+listener on a POSIX host enables host `SO_REUSEADDR` so connections it accepted can enter
+`TIME_WAIT` and the host port can be reused.
 
-Private TCP binds attach a host address at `listen` or when `connect` finds a destination. A TCP
-socket that connects outside releases its guest name. If it already carries a host loopback
-address, `loopback_leave` replaces the transport (`dup2` on POSIX or a handle swap on Windows).
-A UDP socket bound to the wildcard or to eth0's address binds the host's wildcard address, so the
-same socket can also send outside; a datagram from outside then reaches it as from any host.
+A private bind never touches the host socket: only a published name binds it, at the published
+host address. A TCP socket that connects outside releases its guest name; one bound to a published
+name has its host socket replaced (`loopback_leave`: `dup2` on POSIX or a handle swap on Windows).
+A UDP socket's host socket binds when it first sends outside; a datagram from outside then reaches
+it as from any host. A name goes when its open file description ends (its last close, or the death
+of the processes that held it: `loopback_sweep` asks the description's liveness).
 
 ### Ownership and sharing
 

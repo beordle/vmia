@@ -62,19 +62,29 @@ typedef enum {
 
 // What a proxy speaks: SOCKS5 (RFC 1928; core/net/socks5.h), which carries TCP connections and UDP
 // datagrams, or HTTP's CONNECT (RFC 9110, section 9.3.6; core/net/http_connect.h), which carries
-// TCP connections only.
+// TCP connections only. Or a Wisp relay (refactor/40-wisp.md): TCP connections as streams of one
+// WebSocket, which the host opens itself (KernelHostNet.connect_relay, core/net/host_net.h), so that
+// core speaks no byte of it: what the guest asks for (an address, or the name a fake-ip address
+// stands for) is what the host's stream is opened to. Only a host that has such streams takes it
+// (RunHost.relay_egress): the WebAssembly host, whose embedder speaks Wisp.
 typedef enum {
     KERNEL_PROXY_SOCKS5 = 0,
     KERNEL_PROXY_HTTP = 1,
+    KERNEL_PROXY_WISP = 2,
 } KernelProxyKind;
 
+enum { KERNEL_EGRESS_RELAY_MAX = 1024 };
+
 // A proxy server: what it speaks, its address (an IPv4 or IPv6 address, never a name), and a
-// username and password (RFC 1929's, or HTTP's Basic scheme); an empty username offers none.
+// username and password (RFC 1929's, or HTTP's Basic scheme); an empty username offers none. A
+// Wisp relay has no address of its own here: `relay` is its WebSocket URL, which only the host
+// opens (any token the relay wants is in its query), and `server` is empty.
 typedef struct {
     uint8_t kind; // KernelProxyKind
     KernelNetEndpoint server;
     char username[256];
     char password[256];
+    char relay[KERNEL_EGRESS_RELAY_MAX]; // KERNEL_PROXY_WISP: "ws://..." or "wss://...", NUL-terminated
 } KernelEgressProxy;
 
 typedef struct {
@@ -218,6 +228,11 @@ typedef struct {
 //   http://[USER[:PASSWORD]@]HOST:PORT      every TCP destination through this HTTP proxy's
 //                                           CONNECT, as HOST and USER above; UDP has no way
 //                                           through it, and is refused with ENETUNREACH
+//   ws://HOST[:PORT]/[PATH]                 every TCP destination as a stream of this Wisp relay
+//   wss://HOST[:PORT]/[PATH]                (refactor/40-wisp.md), which the host opens; UDP
+//                                           refused with ENETUNREACH, as through HTTP. The URL is
+//                                           the host's to read (a name is fine); a token goes in
+//                                           its query, as the relay wants it
 // Returns NULL, or a message saying what is wrong with it. It starts `config` afresh, without DNS
 // rules: set those after it.
 const char *kernel_egress_parse(const char *spec, KernelEgressConfig *config);
@@ -232,9 +247,11 @@ void kernel_egress_strip_credentials(char *spec);
 
 // Reads the DNS setting: the rules of kernel_dns_rules_parse; "": none, and every query is routed
 // as any datagram. NULL: the default of the egress action, the same on every host: none for direct
-// and deny; through a proxy, "localhost answer:127.0.0.1,::1; fake-ip", so that the proxy resolves
-// the guest's names. Checks the rules against the egress action: fake-ip needs a proxy, which
-// resolves its names; remote needs a SOCKS5 server. Returns NULL, or what is wrong, with *line its
+// and deny; through a SOCKS5 or HTTP proxy, "localhost answer:127.0.0.1,::1; fake-ip", so that the
+// proxy resolves the guest's names; through a Wisp relay, "localhost answer:127.0.0.1,::1;
+// remote:8.8.8.8/tcp", real answers over the relay's TCP (refactor/40-wisp.md, section 4). Checks
+// the rules against the egress action: fake-ip needs a proxy, which resolves its names; remote
+// needs a SOCKS5 server, or a Wisp relay with /tcp. Returns NULL, or what is wrong, with *line its
 // statement's line.
 const char *kernel_egress_set_dns(KernelEgressConfig *config, const char *rules, unsigned *line);
 

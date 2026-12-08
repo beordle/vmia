@@ -8,16 +8,4 @@ abi/cpu_model.c <sys/sysctl.h>
 abi/cpu_model.c <windows.h>
 core/event/epoll.c <ws2tcpip.h>
 core/event/epoll.h <winsock2.h>
-core/errno_map.h <winerror.h>
-core/errno_map.h <winsock2.h>
-core/fs/procfs.c <unistd.h>
 core/fs/sysfs.c <unistd.h>
-core/net/socket.c <fcntl.h>
-core/net/socket.c <netinet/in.h>
-core/net/socket.c <netinet/tcp.h>
-core/net/socket.c <poll.h>
-core/net/socket.c <sys/socket.h>
-core/net/socket.c <sys/un.h>
-core/net/socket.c <unistd.h>
-core/net/socket.c <winsock2.h>
-core/net/socket.c <ws2tcpip.h>

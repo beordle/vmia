@@ -106,11 +106,13 @@ typedef struct {
     KernelDnsParams params;
 } KernelDnsRule;
 
+enum { KERNEL_DNS_PROXY_STREAM = 1, KERNEL_DNS_PROXY_DATAGRAM = 2 }; // KernelDnsRules.needs_proxy: over TCP, UDP
+
 struct KernelDnsRules {
     KernelDnsRule *rules;
     size_t count, capacity;
     KernelDnsPool pools[2]; // fake-ip's IPv4 and IPv6 pools: what the instance's table is set to
-    uint8_t needs_proxy;    // a rule sends queries through the egress handler's proxy
+    uint8_t needs_proxy;    // a rule sends queries through the egress handler's proxy: KERNEL_DNS_PROXY_*
     uint8_t needs_map;      // a rule uses the instance's table (fake-ip)
     // The most entries of the instance's answer cache this handler keeps (core/net/dns_cache.h):
     // KERNEL_DNS_CACHE_ENTRIES unless a "cache:" statement says otherwise; 0: no cache.

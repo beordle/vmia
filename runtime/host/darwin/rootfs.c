@@ -1,7 +1,7 @@
 // The launcher's side of the guest's host directories (rootfs.h).
 
 #include "rootfs.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "../posix/host_file.h"
 
 #include <errno.h>

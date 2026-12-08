@@ -1,10 +1,11 @@
 #include "core/event/epoll.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/instance/instance.h"
 #include "core/snapshot/snapshot.h"
 #include "core/net/socket.h"
 #include "core/net/unix_socket.h"
 #include "core/task/call_memory.h"
+#include "core/event/park.h"
 #include "core/task/sys_signal.h"
 
 #include <limits.h>
@@ -901,6 +902,12 @@ static int watch_target(const GuestFdResource *resource, int create, KernelObjec
         }
         return 0;
     }
+    uint32_t endpoint;
+    if (guest_socket_local_endpoint(resource, &endpoint)) {
+        *kind = KERNEL_EPOLL_UNIX;
+        *id = (KernelObjectId){.index = endpoint};
+        return 1;
+    }
     *kind = KERNEL_EPOLL_HOST;
     return resource->ops && resource->ops->poll_description ?
            resource->ops->poll_description(resource->metadata, create, id) : 0;
@@ -1495,18 +1502,20 @@ static short linux_to_wsapoll_events(uint32_t mask) {
 }
 #endif
 
-typedef struct {
-    KernelWaiter w;
-    KernelWaiterQueue *q;
-    GuestFileDescription *ref;
-} SubscribedWaiter;
+// What epoll_wait and poll wait on: a queue each, with the open file that keeps it (the park's
+// record, core/event/park.h, which a wait that parks fills in place).
+typedef KernelParkWait SubscribedWaiter;
 
-static void unsubscribe_all(SubscribedWaiter *subs, size_t count) {
-    for (size_t i = 0; i < count; ++i) {
-        if (subs[i].q) kernel_wq_remove(subs[i].q, &subs[i].w);
-        if (subs[i].ref) guest_file_release(subs[i].ref);
-    }
+static void release_file(void *file) { guest_file_release(file); }
+
+static void subscribe(SubscribedWaiter *sub, KernelWaiterQueue *queue, GuestFileDescription *ref,
+                      KernelThreadBlocker *blocker) {
+    *sub = (SubscribedWaiter){.waiter = {.blocker = blocker}, .queue = queue, .kept = ref,
+                              .release = ref ? release_file : NULL};
+    if (queue) kernel_wq_add(queue, &sub->waiter);
 }
+
+static void unsubscribe_all(SubscribedWaiter *subs, size_t count) { kernel_park_drop(subs, count); }
 
 // Holds the open file description for a wait on its host resource and adds that to `natives`, when
 // the host can sleep on it (KernelHostPollOps.wait_native). A socket waits for what its host
@@ -1518,7 +1527,7 @@ static void hold_native(KernelEpollRegistry *reg, GuestFileDescription *file, Gu
     if (!file || !reg->host_poll.wait_native || res.kind == GUEST_FILE_KERNEL) return;
     uintptr_t sock = 0;
     if (reg->host_poll.is_host_socket && reg->host_poll.is_host_socket(res, &sock)) return;
-    subs[(*nsubs)++] = (SubscribedWaiter){.ref = guest_file_retain(file)};
+    subscribe(&subs[(*nsubs)++], NULL, guest_file_retain(file), NULL);
     natives[(*nnatives)++] = (KernelHostWait){.resource = res, .file = file,
                                             .events = events, .ready = UINT32_MAX};
 }
@@ -1541,7 +1550,7 @@ void kernel_epoll_forked(KernelEpollRegistry *reg) {
     for (KernelEpoll *ep = reg->epolls; ep; ep = ep->next) kernel_wq_forked(&ep->ctrl_wq);
     for (SleepHolds *holds = reg->sleeping; holds; holds = holds->next) {
         for (size_t i = 0; i < holds->count; ++i)
-            if (holds->subs[i].ref) guest_file_release(holds->subs[i].ref);
+            if (holds->subs[i].kept) holds->subs[i].release(holds->subs[i].kept);
         if (holds->ep) guest_file_release(holds->ep);
     }
     reg->sleeping = NULL;
@@ -1862,15 +1871,30 @@ static uint32_t shared_epoll_begin_wait(KernelEvent *epoll, uint32_t generation)
     return index;
 }
 
+// The wait's record goes, in the process that made it: the child of a fork lets go of the other
+// threads' parked waits (core/event/park.h), and one of them is still the parent's.
 static void shared_epoll_end_wait(KernelEvent *epoll, uint32_t index) {
     if (!index) return;
     KernelSharedEvents *events = epoll->instance->events;
     event_lock(epoll);
     uint32_t *link = &epoll->record->wait_head;
     while (*link && *link != index) link = &events->waits[*link - 1].next;
-    if (*link) free_shared_wait(events, link);
+    if (*link && events->waits[index - 1].pid == epoll->instance->processes->self) free_shared_wait(events, link);
     event_unlock(epoll);
 }
+
+// Whether a wait of epoll_wait or poll parks (core/event/park.h): where the call may, but not on
+// Windows, whose host sleeps in WSAPoll with a wake socket of its own (not yet a wait_native).
+static int may_park(const KernelTask *task) {
+#ifdef _WIN32
+    (void)task;
+    return 0;
+#else
+    return kernel_park_may(task);
+#endif
+}
+
+static void end_shared_wait(void *epoll, uint64_t index) { shared_epoll_end_wait(epoll, (uint32_t)index); }
 
 int64_t kernel_epoll_wait(KernelEpollRegistry *reg, GuestFdTable *files, int epfd, GuestFdEvent *events,
                           size_t capacity, int64_t user_deadline_ns) {
@@ -1880,8 +1904,12 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, GuestFdTable *files, int epf
     KernelEpoll *ep = ep_res->metadata;
     GuestFileDescription *ep_ref = guest_fd_acquire(files, epfd);
 
+    // Where the call may, the wait parks (core/event/park.h), as poll's (kernel_poll_fds).
+    KernelTask *task = kernel_current;
+    int parking = may_park(task);
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
+    KernelThreadBlocker *waiting = parking ? kernel_park_blocker(task) : &blocker;
     int64_t result = 0;
 
     for (;;) {
@@ -1980,37 +2008,37 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, GuestFdTable *files, int epf
         size_t max_subs = 1 + (changed != NULL) + (epoll_wake != NULL) + ep->watch_count * 2;
         SubscribedWaiter stack_subs[64];
         KernelHostWait stack_natives[32];
-        SubscribedWaiter *subs = max_subs <= 64 ? stack_subs : kernel_call_calloc(max_subs, sizeof(*subs));
-        KernelHostWait *natives = ep->watch_count <= 32 ? stack_natives : kernel_call_calloc(ep->watch_count, sizeof(*natives));
+        SubscribedWaiter *subs = parking ? kernel_park_reserve(task, max_subs)
+                               : max_subs <= 64 ? stack_subs : kernel_call_calloc(max_subs, sizeof(*subs));
+        KernelHostWait *natives = parking ? kernel_park_reserve_native(task, ep->watch_count)
+                                : ep->watch_count <= 32 ? stack_natives
+                                                        : kernel_call_calloc(ep->watch_count, sizeof(*natives));
         if (!subs || !natives) {
-            if (subs != stack_subs) kernel_call_free(subs);
-            if (natives != stack_natives) kernel_call_free(natives);
+            if (subs != stack_subs && !parking) kernel_call_free(subs);
+            if (natives != stack_natives && !parking) kernel_call_free(natives);
             result = -LINUX_ENOMEM;
             break;
         }
         size_t nsubs = 0, nnatives = 0;
 
-        kernel_blocker_reset(&blocker);
+        if (!parking) kernel_blocker_reset(&blocker);
 #ifdef _WIN32
         int use_wsapoll = (host_sock_count > 0 && ensure_self_wake_socket(reg) == 0);
         blocker.wake_cb = use_wsapoll ? win_self_wake_cb : NULL;
         blocker.wake_ctx = use_wsapoll ? reg : NULL;
 #endif
-        subs[nsubs] = (SubscribedWaiter){.q = &ep->ctrl_wq, .w = {.blocker = &blocker, .interest_mask = 0}};
-        kernel_wq_add(&ep->ctrl_wq, &subs[nsubs].w);
-        ++nsubs;
+        // A parked wait keeps the epoll, whose queue this is, itself; a sleeping one holds ep_ref.
+        subscribe(&subs[nsubs++], &ep->ctrl_wq, parking ? guest_file_retain(ep_ref) : NULL, waiting);
 
         int any_ready_after_sub = 0;
         {
             KernelWaiterQueue *queue = &ep->shared->epoll_wake.queue;
-            subs[nsubs] = (SubscribedWaiter){.q = queue, .w = {.blocker = &blocker}};
-            kernel_wq_add(queue, &subs[nsubs++].w);
+            subscribe(&subs[nsubs++], queue, NULL, waiting);
             kernel_wake_arm(ep->shared->instance->wake, epoll_wake);
         }
         if (changed) {
             KernelWaiterQueue *queue = &ep->shared->watch.queue;
-            subs[nsubs] = (SubscribedWaiter){.q = queue, .w = {.blocker = &blocker}};
-            kernel_wq_add(queue, &subs[nsubs++].w);
+            subscribe(&subs[nsubs++], queue, NULL, waiting);
             kernel_wake_arm(ep->shared->instance->wake, changed);
             any_ready_after_sub = seen_in != atomic_load(&changed->in) || seen_out != atomic_load(&changed->out);
         }
@@ -2025,18 +2053,10 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, GuestFdTable *files, int epf
                 KernelWaiterQueue *q_rd = res.ops->wait_queue(res.metadata, 0);
                 KernelWaiterQueue *q_wr = res.ops->wait_queue(res.metadata, 1);
                 if (q_rd && nsubs < max_subs) {
-                    subs[nsubs].q = q_rd;
-                    subs[nsubs].ref = guest_file_retain(w->file);
-                    subs[nsubs].w = (KernelWaiter){.blocker = &blocker, .interest_mask = 0};
-                    kernel_wq_add(q_rd, &subs[nsubs].w);
-                    ++nsubs;
+                    subscribe(&subs[nsubs++], q_rd, guest_file_retain(w->file), waiting);
                 }
                 if (q_wr && q_wr != q_rd && nsubs < max_subs) {
-                    subs[nsubs].q = q_wr;
-                    subs[nsubs].ref = guest_file_retain(w->file);
-                    subs[nsubs].w = (KernelWaiter){.blocker = &blocker, .interest_mask = 0};
-                    kernel_wq_add(q_wr, &subs[nsubs].w);
-                    ++nsubs;
+                    subscribe(&subs[nsubs++], q_wr, guest_file_retain(w->file), waiting);
                 }
                 // Step 2 of race-free 3-step block: re-check after subscribing!
                 if (res.ops->poll_mask) {
@@ -2074,9 +2094,22 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, GuestFdTable *files, int epf
         if (any_ready_after_sub) {
             shared_epoll_end_wait(ep->shared, shared_wait);
             unsubscribe_all(subs, nsubs);
-            if (subs != stack_subs) kernel_call_free(subs);
-            if (natives != stack_natives) kernel_call_free(natives);
+            if (subs != stack_subs && !parking) kernel_call_free(subs);
+            if (natives != stack_natives && !parking) kernel_call_free(natives);
             continue;
+        }
+        // The call parks on what it subscribed to, and the shared instance's record of the wait
+        // goes when the wait ends (kernel_park_finally).
+        if (parking) {
+            int64_t deadline = effective_deadline_ns;
+            if (!nnatives && (has_other_native || host_sock_count > 0)) {
+                int64_t cap = kernel_clock_monotonic_ns() + 5000000LL;
+                if (deadline < 0 || cap < deadline) deadline = cap;
+            }
+            result = kernel_park_hold(task, nsubs, nnatives, reg->host_poll.wait_native, deadline);
+            if (result == KERNEL_PARK) kernel_park_finally(task, end_shared_wait, ep->shared, shared_wait);
+            else shared_epoll_end_wait(ep->shared, shared_wait);
+            break;
         }
 
 #ifdef _WIN32
@@ -2167,14 +2200,20 @@ static KernelHostReadyLocal *refresh_poll_host_ready(KernelEpollRegistry *reg, G
 
 int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestFdTable *files, GuestPollFd *fds, size_t count,
                         int64_t *remaining_ns) {
+    // Where the call may, the wait parks (core/event/park.h): its waits are the thread's, and its
+    // timeout is fixed when the call first ran.
+    KernelTask *task = kernel_current;
+    int parking = may_park(task);
     int64_t start_ns = kernel_clock_monotonic_ns();
     int64_t user_deadline_ns = -1;
     if (remaining_ns && *remaining_ns >= 0) {
-        user_deadline_ns = (start_ns > INT64_MAX - *remaining_ns) ? INT64_MAX : start_ns + *remaining_ns;
+        user_deadline_ns = parking ? kernel_park_timeout(task, *remaining_ns)
+                         : start_ns > INT64_MAX - *remaining_ns ? INT64_MAX : start_ns + *remaining_ns;
     }
 
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
+    KernelThreadBlocker *waiting = parking ? kernel_park_blocker(task) : &blocker;
     int64_t ready_count = 0;
 
     for (;;) {
@@ -2228,17 +2267,19 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestFdTable *files, GuestPoll
         size_t max_subs = count * 2 + 1;
         SubscribedWaiter stack_subs[64];
         KernelHostWait stack_natives[32];
-        SubscribedWaiter *subs = max_subs <= 64 ? stack_subs : kernel_call_calloc(max_subs, sizeof(*subs));
-        KernelHostWait *natives = count <= 32 ? stack_natives : kernel_call_calloc(count, sizeof(*natives));
+        SubscribedWaiter *subs = parking ? kernel_park_reserve(task, max_subs)
+                               : max_subs <= 64 ? stack_subs : kernel_call_calloc(max_subs, sizeof(*subs));
+        KernelHostWait *natives = parking ? kernel_park_reserve_native(task, count)
+                                : count <= 32 ? stack_natives : kernel_call_calloc(count, sizeof(*natives));
         if (!subs || !natives) {
-            if (subs != stack_subs) kernel_call_free(subs);
-            if (natives != stack_natives) kernel_call_free(natives);
+            if (subs != stack_subs && !parking) kernel_call_free(subs);
+            if (natives != stack_natives && !parking) kernel_call_free(natives);
             ready_count = -LINUX_ENOMEM;
             break;
         }
         size_t nsubs = 0, nnatives = 0;
 
-        kernel_blocker_reset(&blocker);
+        if (!parking) kernel_blocker_reset(&blocker);
 #ifdef _WIN32
         int use_wsapoll = (host_sock_count > 0 && ensure_self_wake_socket(reg) == 0);
         blocker.wake_cb = use_wsapoll ? win_self_wake_cb : NULL;
@@ -2255,18 +2296,10 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestFdTable *files, GuestPoll
             KernelWaiterQueue *q_rd = res->ops->wait_queue(res->metadata, 0);
             KernelWaiterQueue *q_wr = res->ops->wait_queue(res->metadata, 1);
             if (q_rd && nsubs < max_subs) {
-                subs[nsubs].q = q_rd;
-                subs[nsubs].ref = guest_fd_acquire(files, fds[i].fd);
-                subs[nsubs].w = (KernelWaiter){.blocker = &blocker, .interest_mask = 0};
-                kernel_wq_add(q_rd, &subs[nsubs].w);
-                ++nsubs;
+                subscribe(&subs[nsubs++], q_rd, guest_fd_acquire(files, fds[i].fd), waiting);
             }
             if (q_wr && q_wr != q_rd && nsubs < max_subs) {
-                subs[nsubs].q = q_wr;
-                subs[nsubs].ref = guest_fd_acquire(files, fds[i].fd);
-                subs[nsubs].w = (KernelWaiter){.blocker = &blocker, .interest_mask = 0};
-                kernel_wq_add(q_wr, &subs[nsubs].w);
-                ++nsubs;
+                subscribe(&subs[nsubs++], q_wr, guest_fd_acquire(files, fds[i].fd), waiting);
             }
             uint32_t raw = 0;
             if (res->ops == &epoll_ops) {
@@ -2285,9 +2318,19 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestFdTable *files, GuestPoll
         }
         if (any_ready_after_sub) {
             unsubscribe_all(subs, nsubs);
-            if (subs != stack_subs) kernel_call_free(subs);
-            if (natives != stack_natives) kernel_call_free(natives);
+            if (subs != stack_subs && !parking) kernel_call_free(subs);
+            if (natives != stack_natives && !parking) kernel_call_free(natives);
             continue;
+        }
+        // The call parks on what it subscribed to: kernel_park_wait sleeps as sleep_on would.
+        if (parking) {
+            int64_t deadline = effective_deadline_ns;
+            if (!nnatives && (has_other_native || host_sock_count > 0)) {
+                int64_t cap = kernel_clock_monotonic_ns() + 5000000LL;
+                if (deadline < 0 || cap < deadline) deadline = cap;
+            }
+            ready_count = kernel_park_hold(task, nsubs, nnatives, reg->host_poll.wait_native, deadline);
+            break;
         }
 
 #ifdef _WIN32
@@ -2349,9 +2392,9 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestFdTable *files, GuestPoll
         if (natives != stack_natives) kernel_call_free(natives);
     }
 
-    if (remaining_ns && *remaining_ns > 0) {
-        int64_t elapsed = kernel_clock_monotonic_ns() - start_ns;
-        *remaining_ns = elapsed >= *remaining_ns ? 0 : *remaining_ns - elapsed;
+    if (remaining_ns && *remaining_ns > 0 && ready_count != KERNEL_PARK) {
+        int64_t left = user_deadline_ns - kernel_clock_monotonic_ns();
+        *remaining_ns = left <= 0 ? 0 : left;
     }
     kernel_blocker_destroy(&blocker);
     return ready_count;

@@ -3,7 +3,7 @@
 // the end of a record or nested record that grew, keeps a section's version, and refuses a stream that is not one, is newer, or is cut short.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/snapshot/snapshot.h"
 
 #include <stdlib.h>

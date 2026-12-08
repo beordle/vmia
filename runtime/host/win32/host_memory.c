@@ -5,7 +5,7 @@
 // Windows cannot decommit the pages of a mapped view.
 
 #include "../../core/host_memory.h"
-#include "../../core/errno_map.h"
+#include "host/win32/errno_map.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

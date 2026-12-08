@@ -3,7 +3,7 @@
 #include "core/task/ptrace.h"
 
 #include "abi/guest_abi.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/instance/process_table.h"
 #include "core/task/remote.h"
 #include "core/task/sys_cred.h"
@@ -153,17 +153,28 @@ static int64_t answer(Stop *stop, const KernelRemoteRequest *request, unsigned c
     return -LINUX_EIO;
 }
 
-// Sleeps until the tracer restarts the thread or lets it go (it is no longer stopped), answering
-// the tracer's requests meanwhile; its locks are let go of while it sleeps
-// (KernelProcessTableHost.wait). A SIGKILL ends the process meanwhile: where its default action is
-// the host's, at once; where the process ends alone in its host process (refactor/22-single-process.md,
-// section 15), its threads are told to end (KernelTask.exiting) and woken (kernel_ptrace_end), and
-// the thread leaves the stop to end, as Linux's ptrace_stop is left for a fatal signal.
-static void stay_stopped(Stop *stop, KernelProcessTable *table, KernelPtraceRecord *trace, uint32_t seen) {
-    KernelTask *current = kernel_current;
-    kernel_current = stop->task;
-    while (__atomic_load_n(&trace->stopped, __ATOMIC_ACQUIRE) &&
-           !__atomic_load_n(&stop->task->exiting, __ATOMIC_ACQUIRE)) {
+// The stop's sleep on the tracee's `wake` (KernelParkWordWait): the process table host's, which
+// lets go of the locks kernel_current holds. It has no deadline.
+static int wait_wake(void *context, KernelTask *task, _Atomic uint32_t *word, uint32_t seen, int64_t deadline_ns) {
+    (void)task, (void)deadline_ns;
+    KernelProcessTable *table = context;
+    return table->host->wait(table->context, NULL, word, seen);
+}
+
+// The stop asked once (refactor/35-exec-phases.md, section 4): answers the tracer's requests
+// queued so far; 0 once the tracer has restarted the thread or let it go (it is no longer
+// stopped), else 1 with in *wait what to wait for before it asks again. A change of either is
+// made under the table's lock, then `wake` changes, so the look after `seen` is read sees it.
+// A SIGKILL ends the process meanwhile: where its default action is the host's, at once; where
+// the process ends alone in its host process (refactor/22-single-process.md, section 15), its
+// threads are told to end (KernelTask.exiting) and woken (kernel_ptrace_end), and the thread
+// leaves the stop to end, as Linux's ptrace_stop is left for a fatal signal.
+static int hold_stopped(Stop *stop, KernelProcessTable *table, KernelPtraceRecord *trace, KernelHoldWait *wait) {
+    for (;;) {
+        uint32_t seen = atomic_load_explicit(&trace->wake, memory_order_acquire);
+        if (!__atomic_load_n(&trace->stopped, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&stop->task->exiting, __ATOMIC_ACQUIRE))
+            return 0;
         KernelRemoteRequest request;
         uint32_t slot;
         unsigned char data[REGS_CAPACITY];
@@ -174,11 +185,11 @@ static void stay_stopped(Stop *stop, KernelProcessTable *table, KernelPtraceReco
             kernel_ptable_remote_answer(table, slot, &request, result, data, size);
             continue;
         }
-        if (!table->host || !table->host->wait) break;
-        table->host->wait(table->context, NULL, &trace->wake, seen);
-        seen = atomic_load_explicit(&trace->wake, memory_order_acquire);
+        if (!table->host || !table->host->wait) return 0;
+        *wait = (KernelHoldWait){.wait = wait_wake, .context = table, .word = &trace->wake, .seen = seen,
+                                 .deadline_ns = -1};
+        return 1;
     }
-    kernel_current = current;
 }
 
 void kernel_ptrace_end(KernelTask *task) {
@@ -186,15 +197,35 @@ void kernel_ptrace_end(KernelTask *task) {
     if (trace_of(task, &table)) kernel_ptable_ptrace_wake(table, task->tid);
 }
 
-int kernel_ptrace_signal(KernelTask *task, struct GuestContext *regs, int64_t syscall, LinuxSignalfdSiginfo *info) {
+int kernel_ptrace_stop_signal(KernelTask *task, int64_t syscall, const LinuxSignalfdSiginfo *info) {
     int signal = (int)info->ssi_signo;
     KernelProcessTable *table;
     KernelPtraceRecord *trace = trace_of(task, &table);
-    if (!trace || signal == LINUX_SIGKILL || !__atomic_load_n(&trace->tracer, __ATOMIC_ACQUIRE)) return signal;
-    uint32_t seen;
-    if (!kernel_ptable_ptrace_stop(table, task->tid, (signal << 8) | 0x7f, info, 0, &seen)) return signal;
-    Stop stop = {.task = task, .regs = regs, .syscall = syscall};
-    stay_stopped(&stop, table, trace, seen);
+    if (!trace || signal == LINUX_SIGKILL || !__atomic_load_n(&trace->tracer, __ATOMIC_ACQUIRE)) return 0;
+    uint32_t seen; // hold_stopped reads `wake` again before each look
+    if (!kernel_ptable_ptrace_stop(table, task->tid, (signal << 8) | 0x7f, info, 0, &seen)) return 0;
+    task->trace_stop.stopped = 1;
+    task->trace_stop.syscall = syscall;
+    return 1;
+}
+
+int kernel_ptrace_hold(KernelTask *task, struct GuestContext *regs, KernelHoldWait *wait) {
+    if (!task->trace_stop.stopped) return 0;
+    KernelProcessTable *table;
+    KernelPtraceRecord *trace = trace_of(task, &table);
+    if (!trace) return 0;
+    Stop stop = {.task = task, .regs = regs, .syscall = task->trace_stop.syscall};
+    int held = hold_stopped(&stop, table, trace, wait);
+    task->trace_stop.syscall = stop.syscall; // as SETREGS left it
+    return held;
+}
+
+int kernel_ptrace_resume(KernelTask *task, LinuxSignalfdSiginfo *info) {
+    if (!task->trace_stop.stopped) return (int)info->ssi_signo;
+    task->trace_stop.stopped = 0;
+    KernelProcessTable *table;
+    KernelPtraceRecord *trace = trace_of(task, &table);
+    if (!trace) return 0;
     // As Linux's ptrace_signal: the signal the restart passes on; another than the one that stopped
     // it comes from the tracer, unless the tracer gave its siginfo (PTRACE_SETSIGINFO).
     int resume = __atomic_load_n(&trace->resume, __ATOMIC_ACQUIRE);

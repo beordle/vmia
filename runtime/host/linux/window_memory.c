@@ -10,7 +10,7 @@
 // goes piece by piece, each piece what lies on the host in one piece (guest_window_each_piece).
 
 #include "memory.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 
 #include <errno.h>
 #include <fcntl.h>

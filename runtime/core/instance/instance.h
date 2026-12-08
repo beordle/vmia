@@ -39,6 +39,7 @@
 #include "core/instance/image_table.h"
 #include "core/instance/process_table.h"
 #include "core/event/wake.h"
+#include "core/tty/pty.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -192,6 +193,8 @@ struct Instance {
     // where the broker is a host process of its own, or there is none.
     struct KernelBroker *broker;
     KernelSharedFifos *fifos;
+    // Its pseudo-terminals (core/tty/pty.h).
+    KernelPtyArea *ptys;
     // This process's view of the instance's perf events (core/perf/perf.h).
     KernelPerf *perf;
     const KernelFifoInodeOps *fifo_inodes;
@@ -269,6 +272,7 @@ typedef struct {
     KernelInstanceLocks file_locks;
     KernelSharedEvents events;
     KernelSharedFifos fifos;
+    KernelPtyArea ptys; // transient: a snapshot refuses while a terminal is open
     KernelSharedSockets inet_sockets;
     KernelCamera camera;
     KernelUevents uevents;

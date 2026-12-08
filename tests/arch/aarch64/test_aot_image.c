@@ -60,9 +60,9 @@ static ShadowShareRegionKey region_of(const unsigned char *bytes, size_t size, u
     return shadow_share_content_key(&content, start, UNITS * FN_CODE_SIZE - OFFSET, OFFSET);
 }
 
-static int build(const AArch64AotTarget *target, const AArch64AotRegion *regions, size_t count,
+static int build(const AArch64AotTarget *target, const AotRegion *regions, size_t count,
                  const ShadowAotProfileUnit *units, size_t unit_count, unsigned char **image, size_t *size,
-                 AArch64AotStats *stats) {
+                 AotStats *stats) {
     const char *why;
     int made = aarch64_aot_build(target, regions, count, units, unit_count, image, size, stats, &why);
     if (made) fprintf(stderr, "build: %s\n", why);
@@ -82,7 +82,7 @@ int main(void) {
     for (size_t u = first + 1; u < UNITS; ++u) memcpy(file + (u * FN_CODE_WORDS + 100) * 4, &(uint32_t){RET}, 4);
 
     ShadowShareRegionKey key = region_of(file, FILE_BYTES, START);
-    AArch64AotRegion region = {.key = key, .bytes = file + OFFSET};
+    AotRegion region = {.key = key, .bytes = file + OFFSET};
     // The profile: units 0 to 5 of the region, unit 2 twice.
     ShadowAotProfileUnit units[7];
     for (size_t u = 0; u < 6; ++u) units[u] = (ShadowAotProfileUnit){.key = key, .offset = u * FN_CODE_SIZE};
@@ -91,7 +91,7 @@ int main(void) {
 
     unsigned char *image, *again;
     size_t size, again_size;
-    AArch64AotStats stats;
+    AotStats stats;
     CHECK_EQ(build(&target, &region, 1, units, 7, &image, &size, &stats), 0);
     CHECK_EQ(stats.units, 6);
     CHECK_EQ(stats.translated, 6);
@@ -178,7 +178,7 @@ int main(void) {
     CHECK_EQ(shadow_aot_fingerprint(&opened, &ahead), 0);
 
     // A profile of a changed file builds nothing of it.
-    AArch64AotRegion changed_region = {.key = other, .bytes = changed + OFFSET};
+    AotRegion changed_region = {.key = other, .bytes = changed + OFFSET};
     CHECK_EQ(build(&target, &changed_region, 1, units, 7, &again, &again_size, &stats), 0);
     CHECK_EQ(stats.translated, 0);
     CHECK_EQ(stats.missing, 7);

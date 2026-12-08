@@ -5,7 +5,7 @@
 #include "../posix/ipc.h"
 #include "instance_jobs.h"
 #include "local_namespace.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 
 #include <errno.h>
 #include <fcntl.h>

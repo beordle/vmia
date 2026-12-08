@@ -20,7 +20,7 @@
 #include "unix_message.h"
 #include "../posix/host_events.h"
 #include "../../abi/guest_abi.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
 #include "core/task/exec_hooks.h"
@@ -601,8 +601,8 @@ static void broken_pipe(void) {
 // The host name of a Unix socket's guest path (GuestSockets.local_path), which the launcher keeps
 // for the instance (local_namespace.h). A path is resolved through the mount table to a directory
 // of one of the launcher's mounts and a path below it; an abstract name ("@name") goes as it is.
-// Returns 0 or a host errno, as socket.c expects.
-static int local_socket_path(enum GuestLocalOperation op, int socket, const char *path, char *name) {
+// Returns 0 or a host errno; GuestSockets has the Linux one (local_socket_path).
+static int local_socket_host_path(enum GuestLocalOperation op, int socket, const char *path, char *name) {
     RootfsRequest request = {.nodes = {{-1, ROOT_MOUNT}, {-1, ROOT_MOUNT}}, .paths = {path, ""}, .socket = socket};
     RootfsReply reply;
     int file = -1, error;
@@ -636,7 +636,8 @@ static int local_socket_path(enum GuestLocalOperation op, int socket, const char
     return error;
 }
 
-static int local_socket_inode(enum GuestLocalOperation op, int socket, const char *path, uint64_t dev, uint64_t ino) {
+static int local_socket_host_inode(enum GuestLocalOperation op, int socket, const char *path, uint64_t dev,
+                                   uint64_t ino) {
     char key[34];
     snprintf(key, sizeof(key), "%016llx:%016llx", (unsigned long long)dev, (unsigned long long)ino);
     RootfsRequest request = {.query = op == GUEST_LOCAL_BIND ? ROOTFS_SOCKET_BIND_INODE : ROOTFS_SOCKET_CONNECT_INODE,
@@ -646,6 +647,17 @@ static int local_socket_inode(enum GuestLocalOperation op, int socket, const cha
     int error = rootfs_call(task.broker, &request, &reply, &file);
     if (file >= 0) close(file);
     return error;
+}
+
+// GuestSockets.local_path and local_inode: 0 or a positive Linux errno.
+static int local_socket_path(enum GuestLocalOperation op, int socket, const char *path, char *name) {
+    int error = local_socket_host_path(op, socket, path, name);
+    return error ? darwin_linux_errno(error) : 0;
+}
+
+static int local_socket_inode(enum GuestLocalOperation op, int socket, const char *path, uint64_t dev, uint64_t ino) {
+    int error = local_socket_host_inode(op, socket, path, dev, ino);
+    return error ? darwin_linux_errno(error) : 0;
 }
 
 static int pipe_guest(GuestFdTable *files, uint64_t address, uint64_t flags) {
@@ -1616,30 +1628,6 @@ static int64_t guest_mincore(uint64_t start, uint64_t length, uint64_t vec_addr)
     return 0;
 }
 
-static int64_t guest_nanosleep(uint64_t request, uint64_t remainder) {
-    int64_t time[2];
-    if (copy_guest_value(request, time, sizeof(time), 0)) return -14;
-    if (time[0] < 0 || time[1] < 0 || time[1] >= 1000000000) return -22;
-    struct timespec delay = {time[0], time[1]}, left = {0, 0};
-    int status, error;
-    for (;;) {
-        exec_host_block(current()->memory);
-        pthread_mutex_unlock(task.lock);
-        status = nanosleep(&delay, &left);
-        error = errno;
-        pthread_mutex_lock(task.lock);
-        exec_host_unblock(current()->memory);
-        if (!status || error != EINTR || kernel_signal_deliverable(kernel_current)) break;
-        delay = left;
-    }
-    if (!status) return 0;
-    if (error == EINTR && remainder) {
-        int64_t output[] = {left.tv_sec, left.tv_nsec};
-        if (copy_guest_value(remainder, output, sizeof(output), 1)) return -14;
-    }
-    return -darwin_linux_errno(error);
-}
-
 static int prepare_fork_poll_descriptions(GuestFdTable *files) {
     // A host fork copies the wrappers. Promote pipe and socket descriptions before copying
     // the wrappers so both processes use the identity that receives the child's hold.
@@ -1866,35 +1854,6 @@ static int64_t guest_msync(uint64_t start, uint64_t length, uint64_t flags) {
     return msync(guest_memory_data(current()->memory, start), aligned, dflags) ? -darwin_linux_errno(errno) : 0;
 }
 
-static int64_t guest_clock_nanosleep(uint64_t clk, uint64_t flags, uint64_t request, uint64_t remainder) {
-    if (clk != 0 && clk != 1 && clk != 7) return -LINUX_EINVAL; // REALTIME(0), MONOTONIC(1), BOOTTIME(7)
-    if (flags & ~UINT64_C(1)) return -LINUX_EINVAL; // TIMER_ABSTIME(1)
-    if (!(flags & 1u)) return guest_nanosleep(request, remainder);
-    int64_t req[2];
-    if (copy_guest_value(request, req, sizeof(req), 0)) return -LINUX_EFAULT;
-    if (req[0] < 0 || req[1] < 0 || req[1] >= 1000000000) return -LINUX_EINVAL;
-    int64_t now[2];
-    int err = darwin_sample_clock((uint32_t)clk, 0, now);
-    if (err) return err;
-    int64_t ds = req[0] - now[0];
-    int64_t dn = req[1] - now[1];
-    if (dn < 0) { --ds; dn += 1000000000; }
-    if (ds < 0 || (ds == 0 && dn <= 0)) return 0;
-    struct timespec delay = {(time_t)ds, (long)dn}, left = {0, 0};
-    int status, syserr;
-    for (;;) {
-        exec_host_block(current()->memory);
-        pthread_mutex_unlock(task.lock);
-        status = nanosleep(&delay, &left);
-        syserr = errno;
-        pthread_mutex_lock(task.lock);
-        exec_host_unblock(current()->memory);
-        if (!status || syserr != EINTR || kernel_signal_deliverable(kernel_current)) break;
-        delay = left;
-    }
-    return !status ? 0 : -darwin_linux_errno(syserr);
-}
-
 // KernelHostUsage: the host's own; a thread's is the process's (Darwin keeps none per thread here);
 // the children's, in an instance, what core counted of them as well as the host's.
 static int guest_usage(KernelTask *caller, int who, KernelRusage *out) {
@@ -1947,8 +1906,6 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     case GUEST_GETRANDOM: return darwin_guest_random(current()->memory, args);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY:
         return linux_clock_operation(current()->memory, op, args, darwin_sample_clock);
-    case GUEST_NANOSLEEP: return guest_nanosleep(args[0], args[1]);
-    case GUEST_CLOCK_NANOSLEEP: return guest_clock_nanosleep(args[0], args[1], args[2], args[3]);
     case GUEST_MSYNC:
         if (memory_managed()) { // core/mm's, on the host's pieces of the range
             MmSpace space = memory_space();
@@ -2042,7 +1999,6 @@ int64_t darwin_inline_child_operation(KernelTask *caller, GuestOperation op, con
     // Process-level adapters require a way to address the inline child's identity.
     switch (op) {
     case GUEST_PIPE: case GUEST_EXECVE:
-    case GUEST_NANOSLEEP: case GUEST_CLOCK_NANOSLEEP:
     case GUEST_BRK: case GUEST_MMAP: case GUEST_MPROTECT: case GUEST_MUNMAP: case GUEST_MREMAP:
     case GUEST_MADVISE: case GUEST_MINCORE: case GUEST_MSYNC:
         return operation(caller, op, args);
@@ -2062,6 +2018,7 @@ static int64_t map_file(KernelTask *caller, const GuestFdResource *file, const u
 
 GuestHost darwin_guest_host = {
     .usage = guest_usage,
+    .clock = darwin_sample_clock,
     .files = &root.files, .kernel_files = &root.kernel_files, .operation = operation, .events = &host_events,
     .map_file = map_file,
 };

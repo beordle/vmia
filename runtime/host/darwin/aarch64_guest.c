@@ -4,7 +4,7 @@
 #include "host_abilities.h"
 #include "rootfs.h"
 #include "../../abi/guest_abi.h"
-#include "../../core/errno_map.h"
+#include "core/linux_errno.h"
 
 #include <stdio.h>
 #include <string.h>

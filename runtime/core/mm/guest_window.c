@@ -1,7 +1,7 @@
 // The host's side of a guest window, the same for every host (guest_window.h).
 
 #include "guest_window.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 
 static uint64_t chunk_bytes(const GuestWindowTables *window) { return UINT64_C(1) << window->view.shift; }
 static uint64_t chunk_count(const GuestWindowTables *window) {

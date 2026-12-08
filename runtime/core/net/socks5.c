@@ -1,7 +1,7 @@
 // The SOCKS5 client state machine and datagram header codec (socks5.h).
 
 #include "socks5.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 
 #include <string.h>
 

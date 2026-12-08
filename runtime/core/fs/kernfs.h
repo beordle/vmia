@@ -162,6 +162,9 @@ typedef struct {
     // controlling terminal in the process table, with `kflags` (O_NOCTTY added): 0, or -ENXIO when
     // the host cannot reach it. NULL leaves /dev/tty to the file system below (the host's).
     int (*open_terminal)(uint32_t terminal, uint64_t kflags, KernelOpened *out);
+    // devpts (KERNEL_BUILTIN_PTS): ptmx, pts/ and pts/N are the instance's pseudo-terminals
+    // (core/tty/pty.h); a pts/N that is none of them is left to the file system below.
+    int pseudo_terminals;
 } KernelDevFs;
 
 extern const KernelFsOps kernel_devfs_ops;

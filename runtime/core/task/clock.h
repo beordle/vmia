@@ -60,8 +60,14 @@ int kernel_clock_is_monotonic(uint32_t clock);
 int64_t kernel_clock_recheck_deadline_ns(int64_t target, int64_t now);
 
 struct KernelTask;
-int64_t kernel_nanosleep_guest(struct KernelTask *task, uint64_t request, uint64_t remainder);
+// The host's clock `clock` (a Linux clock id) as clock_gettime reads it, or its resolution: the
+// host's own time, without the guest's offset (GuestHost.clock). 0 or a negative Linux errno.
 typedef int (*KernelClockSample)(uint32_t clock, int resolution, int64_t value[2]);
+// nanosleep(req, rem) and clock_nanosleep(clock, flags, req, rem), as Linux's: a signal the thread
+// can take ends them with EINTR, the time left in rem for a relative sleep; an absolute one on
+// CLOCK_REALTIME follows a change of that clock. Where the call may park (core/event/park.h) they
+// park, the end of a relative one fixed when it first ran.
+int64_t kernel_nanosleep_guest(struct KernelTask *task, uint64_t request, uint64_t remainder);
 int64_t kernel_clock_nanosleep_guest(struct KernelTask *task, const uint64_t args[4], KernelClockSample sample);
 
 typedef struct {

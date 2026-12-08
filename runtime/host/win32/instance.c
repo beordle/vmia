@@ -6,7 +6,7 @@
 #include "fd_events.h"
 #include "host_file.h"
 #include "serial.h"
-#include "../../core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "core/task/sys_signal.h"
 
 #include <stddef.h>

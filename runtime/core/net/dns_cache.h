@@ -28,7 +28,8 @@
 //
 // Coalescing: a miss claims a pending entry for the caller's exchange. One that waits for its own
 // reply (a TCP exchange) makes identical queries of others BUSY until it stores or abandons; they
-// may wait for the instance's wake point and ask again. A pending entry of a UDP query only says
+// may wait for the instance's wake point and ask again. The claimant's own query again (the same
+// id: its call parked and runs again) is still CLAIMED. A pending entry of a UDP query only says
 // which reply to expect (its id): a reply that came over UDP is kept only when a query of the
 // instance asked for it. A pending entry is forgotten after KERNEL_DNS_CACHE_PENDING_NS.
 //

@@ -41,20 +41,22 @@
 
 ## 6.1 socket
 
-`core/net/socket.c` 同时包含 Linux 语义（地址结构和选项的编解码、errno）和对宿主 socket API 的直接调用。按约束 1 拆开：
+**已完成（M4 的第一步，34-wasm.md 第 13 节）。** `core/net/socket.c` 只剩 Linux 的语义：选项、标志、`MSG_*` 的行为、复位和对端 FIN 何时报告、部分进度、等待。宿主只提供一张原语表 `KernelHostNet`（`core/net/host_net.h`），链接时由宿主定义 `kernel_host_net`：
 
-- `core/net/socket.c` 保留：`sockaddr` 的 Linux 布局与规范表示的互转、选项号的映射、`msghdr` 的 guest 内存处理、`SOCK_NONBLOCK` 和 `SOCK_CLOEXEC`、errno。
-- `HostNet`（见 [ARCHITECTURE.md](ARCHITECTURE.md)）放宿主调用：`socket`、`bind`、`connect`、`listen`、`accept`、`send`、`recv`、`sendmsg`、`recvmsg`、`shutdown`、`getsockopt`、`setsockopt`、`getsockname`、`getpeername`、`peer_credentials`、`close`、`set_nonblocking`。参数用规范类型（地址用 `core/` 定义的 `KernelSockaddr`）。
-- 实现：`host/posix/host_net.c`（macOS 和 Linux 共用，`peer_credentials` 分别用 `getpeereid` 和 `SO_PEERCRED`）、`host/win32/host_net.c`（Winsock，`WSAStartup` 从 `core/net/socket.c:297` 移到这里）。
-- `GuestSockets.local_path`（`socket.h:26`）是 Unix 域 socket 的路径解析钩子，它属于实例级的名字空间，改为经 `Instance.local_bind`，见阶段 7。
+- **边界上说 Linux 的话。** 地址是 Linux 布局的 `KernelSockaddr`（`sockaddr_in`、`sockaddr_in6`、`sockaddr_un`），选项按 Linux 的层和号（`LINUX_SOL_SOCKET`、`LINUX_SO_*`、`LINUX_TCP_*`），标志是 `LINUX_MSG_*`，就绪是 `GUEST_EVENT_*`，错误是负的 Linux errno。宿主自己换成自己的，再换回来；`SO_SNDBUF`、`SO_RCVBUF` 读回的是请求的大小（Linux 报的两倍由 core 算）。
+- **原语。** `open`（已配置：非阻塞、不被子进程继承、无 `SIGPIPE`，`AF_INET6` 双栈）、`configure`、`close`、`pair`、可选的 `move`（POSIX 的 `dup2`：guest 的宿主句柄不变）；`bind`、`connect`、`disconnect`、`listen`、`accept`、`name`、`shutdown`；`send`、`receive`（可带到达时间）；`get_option`、`set_option`、`apply`（`core/net/sockopt.c` 保管的选项落到宿主上）、`take_error`、可选的 `tcp_info`、`peer_owner`、`describe`；`poll`、`wait`（`KernelParkNativeWait`：停下的调用和原地睡的等待都用它）；队列的事实（`stream_queued`、`datagram_queued`、`stream_fin`、`stream_received_fin`、`stream_end`、`receive_capacity`）和几个设置（`set_linger`、`set_udp_receive_buffer`、`set_receive_timestamp`）。
+- **宿主的差异由 core 补，宿主只声明。** 宿主的 socket 和 Linux 的不同之处（复位只由取走它的那次接收或 `SO_ERROR` 报一次、`SO_ERROR` 不报复位、连接失败的错误读过还在、收发会取走挂着的错误、挂断只在读兴趣下可见、`SO_REUSEADDR` 的含义、fork 是否复制宿主 socket、poll 能否报 `POLLRDHUP`）写成 `quirks` 里的 `KERNEL_NET_*` 位；只有某个宿主才有的原语（Darwin 的 `stream_hangup_error`、`stream_close_wait`、`udp_poll`、`udp_has_input`）在别的宿主上为 NULL。`core/net/socket.c` 里没有 `_WIN32`、`__APPLE__`、`__linux__`，也不含宿主头文件。
+- **实现。** `host/posix/host_net.c`（Linux 和 macOS 共用；对端凭据 Linux 用 `SO_PEERCRED`，BSD 用 `getpeereid`）、`host/win32/host_net.c`（Winsock；`WSAStartup` 在这里，只做一次；没有 socketpair，`pair` 是宿主回环上的一条连接；`move` 为 NULL，换宿主 socket 时 core 关掉旧的、改登记）。第三种是浏览器的中继（34-wasm.md M4），接口已按它留好（句柄是中继那边的号，`wait` 是调度器的 native，缺的选项回 `-ENOPROTOOPT`），还没有写。
+- `GuestSockets.local_path`、`local_inode` 返回 Linux errno（Darwin 宿主在 `host/darwin/darwin_guest.c` 换算）。它们属于实例级的名字空间，改为经 `Instance.local_bind` 仍是阶段 7 的事。
+- `core/net/socket.c` 回到 `sources.txt` 的 `[core]`，`[core-host-sockets]` 一节删除；它也按 wasm32 编译（检查 V）。
 
-**完成标准。** `core/net/socket.c` 不包含 `<sys/socket.h>`、`<winsock2.h>`，`_WIN32` 计数为 0。
+**完成标准（已达到）。** `core/net/socket.c` 不包含 `<sys/socket.h>`、`<winsock2.h>`，`_WIN32` 计数为 0；`tools/layout_known.txt` 里它的条目已删。
 
-**验证用例。** `net.udp-arm64`、`net.tcp-http`、`instance.unix`、`node.*` 里的 HTTP 用例；gVisor 的 socket 相关套件。
+**验证用例。** `net.udp-arm64`、`net.tcp-http`、`instance.unix`、`node.*` 里的 HTTP 用例；gVisor 的 socket 相关套件；`tests/linux/net_park.c`（宿主 TCP、UDP 的等待，和本机 Linux 的输出逐字比较）。macOS 和 Windows 的实现只编译过。
 
 ## 6.2 errno 映射和其余零散项
 
-- `core/errno_map.h` 里的 `linux_errno_from_posix` 和 `linux_errno_from_win32` 是宿主 errno 到 Linux errno 的映射。它们只应被宿主一侧的代码调用。移到宿主目录（`host/posix/errno_map.h`、`host/win32/errno_map.h`）；`core/` 里只留 `LINUX_E*` 常量。阶段 0.7 和 6.1 完成后 `core/` 应当已经没有调用点。
+- ~~`core/errno_map.h` 里的 `linux_errno_from_posix` 和 `linux_errno_from_win32` 移到宿主目录。~~ 已完成：`host/posix/errno_map.h`（`linux_errno_from_posix`，`host/posix`、`host/linux`、`host/darwin` 和 Linux、macOS 的 worker 用）和 `host/win32/errno_map.h`（`linux_errno_from_win32`、`linux_errno_from_wsa`，`host/win32` 和 Windows 的 worker 用）；`core/errno_map.h` 已删，`core/` 和单元测试只用 `core/linux_errno.h` 的 `LINUX_E*`。`tools/layout_known.txt` 里它的两条已删。
 - `core/vfs.c` 的 2 处 `_WIN32`：读代码确认用途后，改为经 `Host` 的现有原语，或下沉到宿主目录。
 - `core/ipc/sysvipc.c`：共享内存段的创建和附着改为调用 `HostIpc` 的两个原语（创建可跨进程共享的内存对象、按名字打开它）和 `HostMem` 的映射原语。Windows 用具名的文件映射对象实现。段的登记属于实例级，见阶段 7。
 - ~~`core/linux.c:981` 用 `getenv("ELFRUN_FAKEROOT")` 决定有效 uid。~~ 已由凭据模型取代（15-credentials.md）：每个 worker 启动时调用 `kernel_identity_setup`（`--user`、`ELFRUN_USER`），`ELFRUN_FAKEROOT` 已删除。

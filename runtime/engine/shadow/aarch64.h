@@ -413,6 +413,7 @@ static inline int aarch64_shadow_trap_signal(KernelTask *task, AArch64ThreadStat
     task->regs = &regs;
     kernel_signal_fault(task, SIGILL_, ILL_ILLOPN_, pc);
     int delivered = task->regs == NULL; // kernel_signal_fault takes the registers when it delivers
+    if (delivered) kernel_signal_park(task, &regs); // a tracer's stop
     task->regs = NULL;
     kernel_lock_release(task);
     if (!delivered) return -1;

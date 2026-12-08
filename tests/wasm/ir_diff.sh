@@ -1,0 +1,63 @@
+#!/bin/sh
+# The IR's WebAssembly back end (runtime/arch/ir/wasm.h) against the IR interpreter
+# (refactor/39-aot.md, section 5): builds tests/wasm/ir_wasm_diff.c for wasm32-wasi with the IR and
+# its x86-64 front end, and runs it in Node: random IR blocks, then x86-64 blocks lifted from
+# VMIA_TEST_ROOTFS's /bin/busybox, each seed's cases run both ways and compared.
+#
+#   sh tests/wasm/ir_diff.sh BUILD_DIR [SEEDS [CASES]]
+#
+# Needs zig (ZIG) and Node (NODE); without Node it builds and says so (exit 0). SEEDS (default 8)
+# seeds of CASES (default 3000) cases in each mode. Exits 1 at the first difference.
+set -eu
+
+if [ "$#" -lt 1 ]; then
+    printf '%s\n' 'usage: sh tests/wasm/ir_diff.sh BUILD_DIR [SEEDS [CASES]]' >&2
+    exit 2
+fi
+mkdir -p "$1"
+out=$(CDPATH= cd -- "$1" && pwd)
+seeds=${2:-8}
+cases=${3:-3000}
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+runtime=$repo/runtime
+zig=${ZIG:-zig}
+
+. "$runtime/tools/sources.sh"
+sources=$(runtime_target_sources "$runtime" wasm32-ir-tests)
+cflags=$(runtime_target_cflags "$runtime" wasm32-ir-tests)
+. "$runtime/tools/objects.sh"
+objects_init "$runtime"
+target="-target wasm32-wasi"
+objects=$(objects_compile "$out/obj" "$zig" cc $target -std=c11 -D_GNU_SOURCE -O2 -msimd128 \
+    -Wall -Wextra -Werror -I "$runtime" $cflags -- $sources) || {
+    objects_failed "$out/obj" $sources >&2
+    exit 1
+}
+"$zig" cc $target -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -I "$runtime" $cflags \
+    -o "$out/ir_wasm_diff.wasm" "$repo/tests/wasm/ir_wasm_diff.c" $objects \
+    -Wl,--import-table -Wl,-z,stack-size=1048576
+
+node=${NODE:-$(command -v node || :)}
+if [ -z "$node" ] || ! "$node" --version >/dev/null 2>&1; then
+    printf '%s\n' 'ir_diff: no Node (NODE): built ir_wasm_diff.wasm, ran nothing'
+    exit 0
+fi
+run() {
+    "$node" --no-warnings "$repo/tests/wasm/ir_wasm_diff.mjs" "$out/ir_wasm_diff.wasm" "$@"
+}
+seed=1
+while [ "$seed" -le "$seeds" ]; do
+    run ir "$seed" "$cases"
+    seed=$((seed + 1))
+done
+busybox=${VMIA_TEST_ROOTFS:+$VMIA_TEST_ROOTFS/bin/busybox}
+if [ -n "$busybox" ] && [ -f "$busybox" ]; then
+    file=$(CDPATH= cd -- "$(dirname -- "$busybox")" && pwd -P)/$(basename -- "$busybox")
+    seed=1
+    while [ "$seed" -le "$seeds" ]; do
+        run x86 "$seed" "$cases" "/host$file"
+        seed=$((seed + 1))
+    done
+else
+    printf '%s\n' 'ir_diff: no VMIA_TEST_ROOTFS with /bin/busybox: no x86-64 blocks'
+fi

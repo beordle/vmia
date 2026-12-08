@@ -51,7 +51,8 @@ const LinuxZygoteStart *linux_zygote_start(KernelProcessTable *processes, LinuxP
                                            pid_t (*fork_child)(void *context, int32_t pid), void *context);
 
 // HostProc.start_exec: asks the zygote for a worker that runs `record` as guest process `pid`.
-int64_t linux_zygote_exec(struct KernelTask *task, int32_t pid, const KernelHandoff *record);
+int64_t linux_zygote_exec(struct KernelTask *task, int32_t pid, const KernelHandoff *record,
+                          struct KernelExecStart *start);
 
 // vmia exec: asks the zygote for a worker that starts guest process `pid`, which has no parent in
 // the instance, from `request` (ControlExec's bytes, core/instance/control.h) with `streams` as its

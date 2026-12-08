@@ -1,7 +1,7 @@
 // The broker's dials on a POSIX host (dialer_host.h).
 
 #include "dialer_host.h"
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 
 #include <errno.h>
 #include <fcntl.h>

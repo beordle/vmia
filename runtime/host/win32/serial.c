@@ -2,7 +2,7 @@
 #include "broker.h"
 #include "host_file.h"
 #include "worker_options.h"
-#include "core/errno_map.h"
+#include "host/win32/errno_map.h"
 
 #include <stdlib.h>
 #include <string.h>

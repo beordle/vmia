@@ -1,7 +1,7 @@
 // The in-memory pipe used by hosts that cannot fork (core/event/pipe.c).
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/event/pipe.h"
 #include "core/event/shared_pipe.h"
 #include "core/instance/instance.h"

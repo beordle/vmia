@@ -5,7 +5,7 @@
 #include "core/fs/proc_mem.h"
 #include "core/fs/proc_userns.h"
 #include "../abi_wire.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 #include "core/event/kernel_lock.h"
 #include "core/event/pipe.h"
 #include "core/fd/files.h"
@@ -22,7 +22,6 @@
 #include <stdlib.h>
 #include <string.h>
 #if !defined(_WIN32)
-#include <unistd.h>
 #endif
 
 void kernel_procfs_init(KernelProcFs *fs, GuestMachine machine, const GuestMemory *memory, GuestFdTable *files,
@@ -62,14 +61,10 @@ static int64_t pid_of(const KernelProcFs *fs) {
 static int64_t ppid_of(const KernelProcFs *fs) { return fs->get_ppid ? fs->get_ppid() : 0; }
 
 int kernel_online_cpus(void) {
-#if defined(_WIN32)
-    return 4;
-#else
-    long count = sysconf(_SC_NPROCESSORS_ONLN);
+    int count = host_online_cpus();
     if (count < 1) count = 4;
     if (count > 64) count = 64;
-    return (int)count;
-#endif
+    return count;
 }
 
 // ---- File contents ----------------------------------------------------------------------------
@@ -503,9 +498,11 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
         *data = copy_text(line, length);
         break;
     case FILE_CMDLINE:
-        // Its own arguments a process reads whole; another's as it published them. A zombie has
-        // none left, as on Linux.
-        if (target->own)
+        // Its own arguments a process reads whole; another's as it published them, and so does
+        // another process of the same host process (refactor/22-single-process.md, section 15),
+        // for the file system's are the process's it was made with. A zombie has none left, as on
+        // Linux.
+        if (target->own && made_for_caller(fs))
             *data = fs->cmdline_len ? copy_bytes(fs->cmdline, fs->cmdline_len, length) : copy_bytes("vmia", 5, length);
         else if (target->view.process.state == KERNEL_PID_ZOMBIE)
             *data = copy_text("", length);

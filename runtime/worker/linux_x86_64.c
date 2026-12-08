@@ -101,7 +101,7 @@
 #include "../core/abi_wire.h"
 #include "core/task/clock.h"
 #include "core/event/epoll.h"
-#include "../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/task/exec_record.h"
 #include "core/fd/fasync.h"
 #include "../core/fs/indexfs.h"
@@ -393,6 +393,7 @@ static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *
 // what another process translated from the bytes before (x86_64.h, X86FileIdentity).
 static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64_t address, const uint64_t args[6]) {
     if ((args[2] & (PROT_EXEC | PROT_WRITE)) != PROT_EXEC || !host->ops->stat) return;
+    if (!worker.engine || !worker.engine->mapped_file) return;
     struct timespec now;
     KernelStat status;
     if (clock_gettime(CLOCK_REALTIME, &now) || host->ops->stat(host->metadata, &status)) return;
@@ -402,7 +403,8 @@ static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64
                             .mtime_sec = status.mtime.sec, .mtime_nsec = status.mtime.nsec,
                             .ctime_sec = status.ctime.sec, .ctime_nsec = status.ctime.nsec};
     uint64_t mask = guest_abi_x86_64.page_size - 1;
-    linux_shadow_mapped_file(self->engine, address, (args[1] + mask) & ~mask, args[5], &file);
+    if (worker.engine->mapped_file)
+        worker.engine->mapped_file(self->engine, address, (args[1] + mask) & ~mask, args[5], &file);
 }
 
 // mmap of open file `file` (args[4], its descriptor, unused here).
@@ -577,12 +579,6 @@ static int host_word_wake(KernelFutexWords *words, const GuestMemory *memory, ui
 }
 
 static KernelFutexWords host_words = {.wait = host_word_wait, .wake = host_word_wake, .interruptible = 1};
-
-static int64_t sleep_until(KernelTask *task, const uint64_t args[6]) {
-    const unsigned pointers = 1u << 2 | 1u << 3; // the time, and what is left of it
-    if (!(args[1] & TIMER_ABSTIME)) return blocking_pointers(task, SYS_clock_nanosleep, args, pointers);
-    return blocking_until(task, SYS_clock_nanosleep, args, pointers, 2, (uint32_t)args[0]);
-}
 
 // ---- The process table (core/instance/process_table.h) -------------------------------------------
 
@@ -878,7 +874,8 @@ static int64_t finish_vfork(KernelTask *task, int64_t pid) {
 // A signal's default action ended the vfork child the thread runs (kernel_vfork_killed), as the
 // thread delivered it with the guest's registers at `regs`: the child becomes a host process only
 // to die of it, and the thread goes on as the parent, its clone returning the child's pid, with
-// its own signals delivered. Called with the delivery's locks held, which grow to all of them.
+// its own signals delivered (and stopped for, kernel_signal_park). Called with the delivery's
+// locks held, which grow to all of them.
 static void end_killed_vfork(KernelTask *task, GuestContext *regs) {
     int signal = kernel_vfork_killed(task->process);
     kernel_lock_release(task);
@@ -896,6 +893,7 @@ static void end_killed_vfork(KernelTask *task, GuestContext *regs) {
     task->process->abi->syscall_return(regs, result);
     task->regs = regs;
     kernel_signal_deliver(task);
+    kernel_signal_park(task, regs);
 }
 
 // In the host process a vfork child became: each vfork child of the chain (core/task/vfork.h,
@@ -1179,18 +1177,23 @@ static _Noreturn void end_thread(LinuxGuestThread *thread) {
     exit_thread(thread, 0);
 }
 
-// execve (GUEST_EXECVE: path, argv, envp). Everything that can fail is checked before the other
-// threads end (kernel_exec_end_threads) and the old program is unmapped; after that, the new
-// program starts on this thread and the call does not return. A vfork child is alone in the
-// process it becomes. When another thread's execve ends this one meanwhile, the dispatcher ends
-// it as the call returns.
+// execve (GUEST_EXECVE: path, argv, envp), in the phases of refactor/35-exec-phases.md.
+// Everything that can fail is checked before the other threads end (kernel_exec_end_threads,
+// which may park; the call's run again takes back the program it prepared, kernel_exec_prepared)
+// and the old program is unmapped; after that, the call's registers become the new program's
+// start (LinuxEngine.start) and it returns 0 to the dispatcher like any other call, which goes on
+// into the new program. A vfork child is alone in the process it becomes. When another thread's
+// execve ends this one meanwhile, the dispatcher ends it as the call returns.
 static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     LinuxGuestThread *thread = &task_thread(task)->guest;
     WorkerProcess *self = worker_process(task->process);
     LinuxPreparedProgram prepared = {0};
     KernelFiles *files = kernel_files_of(task);
-    int error = kernel_exec_copy(files, &self->space.memory, args[0], args[1], args[2], &prepared.program.exec);
-    if (!error) error = kernel_program_prepare(files, GUEST_X86_64, &prepared.program);
+    int error = 0;
+    if (!kernel_exec_prepared(task, &prepared.program)) {
+        error = kernel_exec_copy(files, &self->space.memory, args[0], args[1], args[2], &prepared.program.exec);
+        if (!error) error = kernel_program_prepare(files, GUEST_X86_64, &prepared.program);
+    }
     if (!error && kernel_vfork_active(task->process) && worker.multi) return exec_inprocess(task, &prepared);
     if (!error && kernel_vfork_active(task->process)) {
         // The vfork child becomes a clean worker of the zygote's, which runs the new program; or,
@@ -1213,7 +1216,7 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
             kernel_timers_import_real(task->process, &real);
         }
     }
-    if (!error && !kernel_vfork_active(task->process)) error = kernel_exec_end_threads(task);
+    if (!error && !kernel_vfork_active(task->process)) error = kernel_exec_end_threads(task, &prepared.program);
     if (error) {
         linux_program_release(&prepared);
         return error;
@@ -1233,9 +1236,8 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
                               &program))
         die(thread, SIGSEGV);
     set_process_info(self);
-    kernel_lock_release(task);
-    worker.engine->enter(thread, &program);
-    abort(); // enter does not return
+    worker.engine->start(thread, &program, task->regs);
+    return 0;
 }
 
 // Ports the host may reach the guest's sockets at (-p), as docker -p takes them:
@@ -1297,8 +1299,6 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_TIMERFD_GET: return kernel_timerfd_gettime_guest(files_of(task), memory, args);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
         return linux_clock_operation(memory, op, args, sample_clock);
-    case GUEST_NANOSLEEP: return blocking_pointers(task, SYS_nanosleep, args, 1u << 0 | 1u << 1);
-    case GUEST_CLOCK_NANOSLEEP: return sleep_until(task, args);
     case GUEST_FUTEX: return futex(task, args);
     case GUEST_GETRANDOM: return blocking_pointers(task, SYS_getrandom, args, 1u << 0);
     case GUEST_YIELD: return host_result(sched_yield());
@@ -1344,8 +1344,9 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
         result = (GuestSyscallResult){.value = finish_vfork(task, pid)};
     }
     if (!result.exited && kernel_syscall_exit(task, call->number, result.value)) {
+        // A tracer's stop, a snapshot being taken (take_snapshot), a job-control stop.
+        kernel_signal_park(task, call->regs);
         if (kernel_vfork_killed(task->process)) end_killed_vfork(task, call->regs);
-        kernel_signal_park(task, call->regs); // a snapshot is being taken (take_snapshot)
         // A signal's default action ended this guest process alone (kernel_process_end_apply).
         if (task->exiting) result = (GuestSyscallResult){.exited = GUEST_EXIT_THREAD};
     }
@@ -1380,8 +1381,8 @@ static void safe_point(LinuxGuestThread *thread, GuestContext *regs, const Linux
     if (fatal) kernel_vfork_kill(task->process, fault->signal);
     else if (fault) kernel_signal_fault(task, fault->signal, fault->code, fault->address);
     else kernel_signal_deliver(task);
+    kernel_signal_park(task, regs); // a tracer's stop, a snapshot being taken (take_snapshot)
     if (kernel_vfork_killed(task->process)) end_killed_vfork(task, regs);
-    kernel_signal_park(task, regs); // a snapshot is being taken (take_snapshot)
     task->regs = NULL;
     if (task->exiting) end_thread(thread); // a signal's default action ended its process alone
     kernel_lock_release(task);
@@ -1427,9 +1428,9 @@ static __attribute__((noinline)) _Noreturn void run_on_dispatch_stack(WorkerThre
     // thread waits likewise until its creator has listed it (start_child).
     kernel_lock_acquire(&thread->task, KSYS_LOCK_SIGNAL);
     kernel_lock_release(&thread->task);
-    if (program) worker.engine->enter(&thread->guest, program);
+    if (program) worker.engine->start(&thread->guest, program, NULL);
     worker.engine->resume(&thread->guest);
-    abort(); // enter and resume do not return
+    abort(); // resume does not return
 }
 
 // Runs `thread` on this host thread until the guest thread ends, then lets go of it: what the
@@ -1584,7 +1585,7 @@ static void mount_file_systems(WorkerProcess *self) {
             fail_setting("-v", "cannot mount the host directory at its guest path");
     }
     kernel_builtin_init(&worker.vfs, GUEST_X86_64,
-                        KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE |
+                        KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_PTS | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE |
                             KERNEL_BUILTIN_IDENTITY,
                         &self->space.memory, &self->files, random_bytes, process_id, parent_process_id);
     worker.vfs.proc.instance = &worker.instance.instance;
@@ -1686,12 +1687,18 @@ static void configure_engine(KernelProcess *process, LinuxEngineConfig *config, 
     show_cpu(process);
 }
 
+// The engine: the shadow engine, or with --debug interp the IR's interpreter (refactor/37-ir.md).
+static const LinuxEngine *chosen_engine(void) {
+    return debug_option("interp") ? &linux_interp_engine : &linux_shadow_engine;
+}
+
 // Starts the engine, and its engine of the process's memory, before the guest does.
 static const LinuxEngine *start_engine(WorkerProcess *self, const LinuxEngineConfig *config) {
-    const char *error = linux_shadow_engine.init(config);
-    if (!error) error = linux_shadow_engine.open(&self->space, &self->engine);
+    const LinuxEngine *engine = chosen_engine();
+    const char *error = engine->init(config);
+    if (!error) error = engine->open(&self->space, &self->engine);
     if (error) fail(error);
-    return &linux_shadow_engine;
+    return engine;
 }
 
 // What the auxiliary vector, /proc/cpuinfo and the signal frames show of worker.cpu.
@@ -2117,7 +2124,7 @@ static WorkerProcess *make_process(void) {
         .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .host = &linux_host_system, .memory = &self->space.memory,
         .guest_host = &self->host};
     kernel_locks_init(&self->process.locks, KERNEL_LOCKS_FINE);
-    self->host = (GuestHost){.files = &self->files, .usage = usage, .events = &host_events,
+    self->host = (GuestHost){.files = &self->files, .usage = usage, .clock = sample_clock, .events = &host_events,
                              .kernel_files = &self->kernel_files, .operation = operation, .clone_fs_vfork = 1,
                              .map_file = map_file};
     self->sockets = (GuestSockets){.memory = &self->space.memory, .files = &self->files,
@@ -2143,7 +2150,7 @@ const DebugOptionInfo linux_worker_debug_options[] = {
 };
 
 const DebugOptionInfo *const instance_debug_options[] = {
-    x86_shadow_debug_options, linux_shadow_debug_options, linux_syscall_filter_debug_options,
+    x86_shadow_debug_options, linux_shadow_debug_options, linux_interp_debug_options, linux_syscall_filter_debug_options,
     host_file_debug_options,  linux_worker_debug_options, window_debug_options, NULL,
 };
 
@@ -2302,7 +2309,8 @@ int instance_run(const RunSpec *spec) {
     char cache[KERNEL_PATH_MAX];
     const LinuxShadowShare share = {.cache_directory = translation_cache(spec, cache, sizeof(cache)),
                                     .root = spec->root.host};
-    if (!restore) linux_shadow_share_reserve(spec->argv.items[0], &share, &worker.instance.shared->code_share_area);
+    if (!restore && chosen_engine() == &linux_shadow_engine)
+        linux_shadow_share_reserve(spec->argv.items[0], &share, &worker.instance.shared->code_share_area);
     // Several guest processes in this host process need no clean workers: a vfork child's execve
     // starts its program here (exec_inprocess).
     const LinuxZygoteStart *started =

@@ -1,6 +1,6 @@
 #include "memory.h"
 #include "window_memory.h"
-#include "../../core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "core/mm/mm.h"
 
 #define WIN32_LEAN_AND_MEAN

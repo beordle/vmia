@@ -5,7 +5,7 @@
 #include "syscall_filter.h"
 #include "core/instance/broker.h"
 #include "core/instance/broker_role.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "../posix/ipc.h"
 #include "../posix/dialer_host.h"
 #include "core/net/dialer.h"

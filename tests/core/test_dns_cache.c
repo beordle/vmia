@@ -302,6 +302,8 @@ static void test_coalescing(Fixture *f) {
     CHECK_EQ(lookup(f, "c.test", 7, a, KERNEL_EGRESS_PROXY, now, 1, 1024), KERNEL_DNS_CACHE_CLAIMED);
     CHECK_EQ(lookup(f, "c.test", 8, a, KERNEL_EGRESS_PROXY, now, 1, 1024), KERNEL_DNS_CACHE_BUSY);
     CHECK_EQ(lookup(f, "C.TEST", 9, a, KERNEL_EGRESS_PROXY, now, 1, 1024), KERNEL_DNS_CACHE_BUSY);
+    // The claimant's own query again (its call parked and runs again): still its claim.
+    CHECK_EQ(lookup(f, "c.test", 7, a, KERNEL_EGRESS_PROXY, now, 1, 1024), KERNEL_DNS_CACHE_CLAIMED);
     lookup(f, "c.test", 7, a, KERNEL_EGRESS_PROXY, now, 0, 1024); // the claimant's query again (BUSY)
     CHECK_EQ(store(f, &positive, now + SECOND, 1024), 1);
     CHECK_EQ(lookup(f, "c.test", 8, a, KERNEL_EGRESS_PROXY, now + SECOND, 1, 1024), KERNEL_DNS_CACHE_HIT);
@@ -392,15 +394,23 @@ static void test_handler(KernelDnsCache *cache) {
                            .capacity = sizeof(reply), .now = now};
     CHECK_EQ(egress->dns_query(egress, query, size, &dns), KERNEL_EGRESS_DNS_FORWARD);
     CHECK(dns.transport == KERNEL_EGRESS_STREAM && dns.cache == KERNEL_EGRESS_DNS_CACHE_CLAIMED);
+    // Another process's identical query (another id) is told to wait, or goes alone; the
+    // claimant's own query again (its call parked) is still the claim.
+    uint8_t other[600];
+    size_t other_size = make_query("www.tcp", KERNEL_DNS_A, 0x0909, 0, other);
     KernelEgressDns busy = {.transport = KERNEL_EGRESS_DATAGRAM, .server = server(8, 8, 8, 8), .answer = reply,
                             .capacity = sizeof(reply), .now = now};
-    CHECK_EQ(egress->dns_query(egress, query, size, &busy), KERNEL_EGRESS_DNS_FORWARD);
+    CHECK_EQ(egress->dns_query(egress, other, other_size, &busy), KERNEL_EGRESS_DNS_FORWARD);
     CHECK_EQ(busy.cache, KERNEL_EGRESS_DNS_CACHE_BUSY);
     busy.alone = 1;
     busy.transport = KERNEL_EGRESS_DATAGRAM;
     busy.server = server(8, 8, 8, 8);
-    CHECK_EQ(egress->dns_query(egress, query, size, &busy), KERNEL_EGRESS_DNS_FORWARD);
+    CHECK_EQ(egress->dns_query(egress, other, other_size, &busy), KERNEL_EGRESS_DNS_FORWARD);
     CHECK_EQ(busy.cache, KERNEL_EGRESS_DNS_UNCACHED);
+    KernelEgressDns again = {.transport = KERNEL_EGRESS_DATAGRAM, .server = server(8, 8, 8, 8), .answer = reply,
+                             .capacity = sizeof(reply), .now = now, .retry = 1};
+    CHECK_EQ(egress->dns_query(egress, query, size, &again), KERNEL_EGRESS_DNS_FORWARD);
+    CHECK_EQ(again.cache, KERNEL_EGRESS_DNS_CACHE_CLAIMED);
     size_t length = make_reply(query, size, &(Reply){.ttl = 60, .padding = 600}, upstream);
     CHECK_EQ(egress->dns_reply(egress, query, size, &dns, upstream, length), 1);
     size = make_query("WWW.tcp", KERNEL_DNS_A, 0x0202, 0, query);

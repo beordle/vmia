@@ -1,7 +1,7 @@
 // The credential system calls (sys_cred.h).
 
 #include "core/task/sys_cred.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_task.h"
 #include "core/instance/instance.h"
