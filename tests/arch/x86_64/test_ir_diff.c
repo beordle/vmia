@@ -753,7 +753,10 @@ static X86CpuEnv env;
 
 static int lift(IrBlock *b, uint64_t pc) {
     X86LiftSource src = {NULL, fetch};
-    X86LiftOptions options = {&policy, program_count, 0};
+    static unsigned lifts;
+    // SSE floating point both ways: through the helper as the interpreter lifts it, and inline
+    // behind guards as the compiled tiers do.
+    X86LiftOptions options = {&policy, program_count, 0, (int)(++lifts & 1)};
     char why[200];
     if (x86_lift_block(b, pc, &src, &options) || ir_check(b, why, sizeof why)) {
         fprintf(stderr, "lift failed: %s\n", b->oom ? "out of memory" : why);
