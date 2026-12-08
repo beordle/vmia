@@ -34,6 +34,9 @@ void ir_block_destroy(IrBlock *b) {
 void ir_block_reset(IrBlock *b, uint64_t pc) {
     b->pc = pc;
     b->len = 0;
+    b->nranges = 1;
+    b->ranges[0].pc = pc;
+    b->ranges[0].len = 0;
     b->ninsns = 0;
     b->nops = 0;
     b->oom = 0;
@@ -153,6 +156,10 @@ IrValue ir_vec_imm(IrBlock *b, IrOpcode op, IrValue x, uint64_t imm) {
 
 IrValue ir_call(IrBlock *b, const IrHelper *helper, IrType ty, IrValue x, IrValue y, IrValue z) {
     return emit(b, IR_CALL, ty, IR_VOID, 0, x, y, z, (uint64_t)(uintptr_t)helper);
+}
+
+IrValue ir_call_if(IrBlock *b, IrValue cond, const IrHelper *helper, IrType ty, IrValue y, IrValue z) {
+    return emit(b, IR_CALL_IF, ty, IR_VOID, 0, cond, y, z, (uint64_t)(uintptr_t)helper);
 }
 
 void ir_exit_if(IrBlock *b, IrValue cond, IrTrapKind trap, uint64_t info) {

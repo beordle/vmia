@@ -31,7 +31,7 @@ void ir_print(const IrBlock *b, FILE *out) {
             insn = op->insn;
             fprintf(out, "insn %u @%#" PRIx64 "\n", insn, b->insn_pc[insn]);
         }
-        fprintf(out, "  ");
+        fprintf(out, op->flags & IR_OP_COLD ? "  cold " : "  ");
         if (op->ty != IR_VOID) fprintf(out, "v%u:%s = ", i, ir_type_name((IrType)op->ty));
         fprintf(out, "%s", ir_opcode_name((IrOpcode)op->op));
         if (op->sty != IR_VOID && op->op != IR_PUT && op->op != IR_STORE) fprintf(out, ".%s", ir_type_name((IrType)op->sty));
@@ -42,7 +42,7 @@ void ir_print(const IrBlock *b, FILE *out) {
             print_slot(b, out, op->imm);
             fprintf(out, " v%u", op->a);
             break;
-        case IR_CALL: fprintf(out, " %s", ((const IrHelper *)(uintptr_t)op->imm)->name); break;
+        case IR_CALL: case IR_CALL_IF: fprintf(out, " %s", ((const IrHelper *)(uintptr_t)op->imm)->name); break;
         case IR_LOAD_STATE: case IR_STORE_STATE:
             print_slot(b, out, ir_state_span_offset(op->imm));
             fprintf(out, "+%u", ir_state_span_bytes(op->imm));
