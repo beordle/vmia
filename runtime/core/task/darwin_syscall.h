@@ -23,7 +23,7 @@ enum { DARWIN_PORT_PAGE = 64, DARWIN_PORT_PAGES = 64, DARWIN_PORTS = DARWIN_PORT
 enum {
     DARWIN_PORT_RECEIVE, DARWIN_PORT_SEMAPHORE, DARWIN_PORT_VOUCHER, DARWIN_PORT_SERVICE,
     DARWIN_PORT_THREAD, DARWIN_PORT_SET, DARWIN_PORT_REMOTE, DARWIN_PORT_IOKIT, DARWIN_PORT_SURFACE, DARWIN_PORT_DEAD,
-    DARWIN_PORT_MEMORY_ENTRY,
+    DARWIN_PORT_MEMORY_ENTRY, DARWIN_PORT_TASK_NAME,
 };
 
 typedef struct {
@@ -119,6 +119,14 @@ typedef struct {
     int (*remap_private)(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size);
     int (*remap_shared)(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size,
                         uint32_t *maximum);
+    int (*iokit_open_accelerator)(uint32_t *endpoint);
+    uint32_t (*iokit_trap)(uint32_t endpoint, uint32_t index, uint64_t p1, uint64_t p2,
+                           uint64_t p3, uint64_t p4, uint64_t p5, uint64_t p6);
+    uint32_t (*host_task_port)(void);
+    int (*remap_host_into_guest)(const GuestMemory *memory, uint64_t target, uint64_t host_source,
+                                 uint64_t size, uint32_t *maximum);
+    int (*query_host_iokit_region)(uint64_t host_address, uint64_t *region_base, uint64_t *region_size);
+    void (*unmap_host)(uint64_t host_address, uint64_t size);
     void (*service_release)(uint32_t endpoint);
     int (*thread_start)(struct KernelTask *parent, const DarwinThreadStart *start,
                         const DarwinAbiThread *thread);
@@ -163,6 +171,12 @@ typedef struct {
     uint32_t grant, grants;
 } DarwinMutexQueue;
 
+typedef struct {
+    uint64_t address;
+    struct DarwinCondWait *waiters;
+    uint32_t lword, sword, preposts;
+} DarwinCondQueue;
+
 enum DarwinPlatformCode {
     DARWIN_PLATFORM_CODE_UNKNOWN, DARWIN_PLATFORM_CODE_EXEC, DARWIN_PLATFORM_CODE_VERIFIED,
 };
@@ -176,7 +190,7 @@ typedef struct {
     uint32_t clock_refs[2];
     uint32_t registered_ports[3];
     struct KernelChannels *channels;
-    unsigned polling_mach;
+    unsigned polling_mach, poll_mach_again;
     uint32_t restartable_count, restartable_sync;
     uint32_t audit_graphics, audit_refs;
     uint32_t last_activity_id;
@@ -189,6 +203,11 @@ typedef struct {
     uint8_t executable_uuid[16];
     DarwinRestartableRange restartable[64];
     DarwinMutexQueue mutexes[64];
+    DarwinCondQueue conds[64];
+    struct {
+        uint64_t host_base, guest_base, size;
+    } host_remaps[128];
+    uint32_t host_remap_count;
     uint32_t port_slots;
     DarwinPort *port_pages[DARWIN_PORT_PAGES]; // Stable slots while files, messages and waiters refer to them.
     DarwinWorkqueue workqueue;

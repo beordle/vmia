@@ -99,8 +99,8 @@ typedef struct {
 // View of a single compiled profile, with bytecode owned by the caller.
 typedef struct {
     const uint8_t *bytes;
-    size_t size, nodes, data;
-    unsigned operations, node_count;
+    size_t size, operations_offset, nodes, data;
+    unsigned operations, node_count, vars;
 } DarwinSandboxProfile;
 
 typedef struct DarwinSandboxIOClient {

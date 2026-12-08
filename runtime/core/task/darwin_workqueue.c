@@ -10,14 +10,14 @@ enum {
     PTHREAD_FEATURE_SETSELF = 8, PTHREAD_FEATURE_QOS_MAINTENANCE = 0x10, PTHREAD_FEATURE_KEVENT = 0x40,
     PTHREAD_FEATURE_WORKLOOP = 0x80,
     PTHREAD_FEATURE_QOS_DEFAULT = 0x40000000,
-    SET_SELF = 0x100, SET_SELF_QOS = 1, SET_SELF_VOUCHER = 2,
+    SET_SELF = 0x100, SET_SELF_QOS = 1, SET_SELF_VOUCHER = 2, SET_SELF_WQ_KEVENT_UNBIND = 0x10,
     WORKQ_RETURN = 4, WORKQ_NEW_SPI = 0x10, WORKQ_REQUEST = 0x20, WORKQ_KEVENT_RETURN = 0x40,
     WORKQ_WORKLOOP_RETURN = 0x100, WORKQ_SETUP_DISPATCH = 0x400,
     WORKQ_THREAD_PRIORITY_QOS = 0x4000, WORKQ_THREAD_OVERCOMMIT = 0x10000, WORKQ_THREAD_REUSE = 0x20000,
     WORKQ_THREAD_NEW_SPI = 0x40000, WORKQ_THREAD_KEVENT = 0x80000, WORKQ_THREAD_TSD_BASE_SET = 0x200000,
     WORKQ_THREAD_WORKLOOP = 0x400000,
     PRIORITY_OVERCOMMIT = 0x80000000u, PRIORITY_QOS_MASK = 0x3f00,
-    WORKQ_STACK = 512 * 1024, PTHREAD_OFFSET = 12 * 1024, WORKQ_WORKERS_MAX = 8,
+    WORKQ_STACK = 512 * 1024, PTHREAD_OFFSET = 12 * 1024, WORKQ_WORKERS_MAX = 64,
     WORKQ_MAX_EVENTS = 16,
     KEVENT_IMMEDIATE = 1, KEVENT_ERROR_EVENTS = 2, KEVENT_STACK_DATA = 8, KEVENT_WORKQ = 0x20,
     KEVENT_WORKLOOP = 0x400, KEVENT_MUST_EXIST = 0x20000, KEVENT_MUST_NOT_EXIST = 0x40000,
@@ -78,14 +78,15 @@ static int64_t register_pthread(KernelTask *task, const DarwinHost *darwin, cons
 }
 
 static int64_t create_pthread(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]) {
-    enum { CUSTOM = 0x01000000, QOSCLASS = 0x08000000, TSD_BASE_SET = 0x10000000, QOS_MASK = 0x00ffffff };
+    enum { CUSTOM = 0x01000000, SETSCHED = 0x02000000, DETACHED = 0x04000000,
+           QOSCLASS = 0x08000000, TSD_BASE_SET = 0x10000000, QOS_MASK = 0x00ffffff };
     DarwinAbiState *state = &task->process->darwin;
     const DarwinWorkqueue *queue = &state->workqueue;
     const GuestMemory *memory = task->process->memory;
     uint64_t stack = args[2], pthread = args[3];
     uint32_t flags = (uint32_t)args[4];
     if (!darwin->thread_start) return -LINUX_ENOSYS;
-    if (!queue->pthread_size || !(flags & CUSTOM) || (flags & ~(CUSTOM | QOSCLASS | QOS_MASK)) ||
+    if (!queue->pthread_size || !(flags & CUSTOM) || (flags & ~(CUSTOM | SETSCHED | DETACHED | QOSCLASS | QOS_MASK)) ||
         stack < 16 || ((stack | pthread) & 15) || pthread > UINT64_MAX - queue->pthread_size)
         return -LINUX_EINVAL;
     if (guest_memory_prefix(memory, (GuestAddress){stack - 16}, 16, GUEST_WRITE) != 16 ||
@@ -406,6 +407,7 @@ static int change_sync_waiter(KernelTask *task, const GuestHost *host, const Dar
     }
     if (slot->event.fflags & NOTE_WL_SYNC_WAKE) return 0;
     if (slot->sync_waiter || !darwin->unlock_before_wait || !darwin->lock_after_wait) return -LINUX_EOPNOTSUPP;
+    kernel_darwin_poll_mach(task, host, darwin);
     int result = dispatch_pending_event(task, host, darwin);
     if (result) return result;
     KernelThreadBlocker blocker;
@@ -711,12 +713,14 @@ static int64_t workqueue_kevent(KernelTask *task, const GuestHost *host, const D
             return 1;
         }
     }
+    kernel_darwin_poll_mach(task, host, darwin);
     int result = dispatch_pending_event(task, host, darwin);
     return result ? result : changes;
 }
 
 static int64_t set_thread_self(KernelTask *task, const uint64_t args[6]) {
-    if (args[0] != SET_SELF || args[3] & ~(uint64_t)(SET_SELF_QOS | SET_SELF_VOUCHER))
+    if (args[0] != SET_SELF ||
+        args[3] & ~(uint64_t)(SET_SELF_QOS | SET_SELF_VOUCHER | SET_SELF_WQ_KEVENT_UNBIND))
         return -LINUX_EOPNOTSUPP;
     if ((args[3] & SET_SELF_QOS) && !priority_qos((uint32_t)args[1])) return -LINUX_EINVAL;
     if ((args[3] & SET_SELF_VOUCHER) && !kernel_darwin_voucher_valid(&task->process->darwin, (uint32_t)args[2]))

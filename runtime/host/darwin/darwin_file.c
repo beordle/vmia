@@ -879,6 +879,7 @@ static int devices_open(void *opaque, KernelFsNode dir, const char *path, uint64
     case TERMINALS:
     case NOT_TERMINAL: break;
     }
+    if (!strcmp(path, "oslog") || !strcmp(path, "oslog_stream")) return -LINUX_ENOENT;
     char lower[KERNEL_PATH_MAX];
     int error = lower_path(path, lower, sizeof(lower));
     if (error || !root || !root->ops->open) return error ? error : -LINUX_ENOENT;
@@ -900,6 +901,7 @@ static int devices_stat(void *opaque, KernelFsNode dir, const char *path, int no
                             .rdev = name == TERMINALS ? 0 : ((uint64_t)major << 8 | minor)};
         return 0;
     }
+    if (!strcmp(path, "oslog") || !strcmp(path, "oslog_stream")) return -LINUX_ENOENT;
     char lower[KERNEL_PATH_MAX];
     int error = lower_path(path, lower, sizeof(lower));
     if (error || !root || !root->ops->stat) return error ? error : -LINUX_ENOENT;
