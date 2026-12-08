@@ -1596,10 +1596,10 @@ static const char *mount_file_systems(WasmProcess *self) {
         return "cannot mount the root";
     kernel_builtin_init(&worker.vfs, GUEST_X86_64,
                         KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_PTS | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_IDENTITY,
-                        &self->space.memory, &self->files, random_bytes, process_id, parent_process_id);
+                        &worker.instance.instance, &self->space.memory, &self->files, random_bytes, process_id,
+                        parent_process_id);
     worker.vfs.proc.instance = &worker.instance.instance;
-    if (kernel_builtin_join(&worker.vfs, &worker.instance.instance) ||
-        kernel_builtin_mount(&worker.vfs, &self->kernel_files))
+    if (kernel_builtin_mount(&worker.vfs, &self->kernel_files))
         return "cannot mount the kernel's file systems";
     for (unsigned index = 0; index < self->kernel_files.fs->mount_count; ++index)
         if (!strcmp(self->kernel_files.fs->mounts[index].prefix, "/"))

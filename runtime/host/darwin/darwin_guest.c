@@ -788,9 +788,8 @@ static int mount_file_systems(void) {
         kernel_path_release(&udev);
         builtins |= KERNEL_BUILTIN_UDEV;
     }
-    kernel_builtin_init(&vfs, root.process.machine, builtins,
+    kernel_builtin_init(&vfs, root.process.machine, builtins, root.process.instance,
                         root.memory, &root.files, darwin_vfs_random, darwin_vfs_pid, darwin_vfs_ppid);
-    if (kernel_builtin_join(&vfs, root.process.instance)) return -1;
     vfs.proc.instance = root.process.instance;
     if (darwin_serial_devices(&vfs.dev.serial)) return -1;
     // Fork inherits these wrappers before the host assigns a child pid. Keeping the description
