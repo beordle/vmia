@@ -1442,13 +1442,12 @@ uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_p
         shadow = aarch64_shadow_enter_locked(engine, state, guest_pc);
     } else if (kind == FN_TRAP_SYNC) // leaving dropped what the thread named: on after the barrier
         shadow = aarch64_shadow_enter_locked(engine, state, guest_pc + 4);
-    else if (!aarch64_shadow_trap_signal(engine->host->task(state), state, guest_pc, kind, &pc))
-        shadow = aarch64_shadow_enter_locked(engine, state, pc);
     else if (gdb_rsp_active()) {
         int sig = kind == FN_TRAP_BRK ? LINUX_SIGTRAP_ : LINUX_SIGILL_;
         aarch64_shadow_gdb_stop_locked(engine, state, &guest_pc, sig, 0, engine->host->task(state)->tid);
         shadow = aarch64_shadow_enter_locked(engine, state, guest_pc);
-    }
+    } else if (!aarch64_shadow_trap_signal(engine->host->task(state), state, guest_pc, kind, &pc))
+        shadow = aarch64_shadow_enter_locked(engine, state, pc);
     engine->host->unlock();
     if (shadow) return shadow;
     if (kind == FN_TRAP_SYNC) engine->host->fatal(guest_pc + 4, guest_pc + 4, LINUX_SIGSEGV_, "invalid instruction fetch");

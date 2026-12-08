@@ -459,6 +459,16 @@ static int open_entry(const Rootfs *fs, const RootfsRequest *request, RootfsRepl
     if (!fs->mounts[node.mount].writable &&
         ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY || (kflags & (KOPEN_CREAT | KOPEN_TRUNC))))
         return -LINUX_EROFS;
+    if (request->paths[0] && !strcmp(request->paths[0], "launchd.plist")) {
+        const char *override = getenv("ELFRUN_LAUNCHD_PLIST");
+        if (override && *override) {
+            int fd = open(override, O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                *file = fd;
+                return 0;
+            }
+        }
+    }
     KernelOpened opened;
     int error;
     if (request->query == ROOTFS_OPEN_WHOLE) {
@@ -483,9 +493,32 @@ static int open_entry(const Rootfs *fs, const RootfsRequest *request, RootfsRepl
     return error;
 }
 
+static int allow_list_contains(const char *allow, const char *name) {
+    if (!strcmp(name, ".") || !strcmp(name, "..")) return 1;
+    size_t nlen = strlen(name);
+    for (const char *p = allow; *p;) {
+        const char *comma = strchr(p, ',');
+        size_t tlen = comma ? (size_t)(comma - p) : strlen(p);
+        if (tlen == nlen && !memcmp(p, name, nlen)) return 1;
+        p = comma ? comma + 1 : p + tlen;
+    }
+    return 0;
+}
+
 // A snapshot of the entries of directory `node`, as getdents64 records in a temporary file whose
 // offsets are the records' positions in it: the sandbox keeps the worker from listing a directory.
 static int list_entries(const Rootfs *fs, RootfsNode node, int *file) {
+    const char *allow = getenv("ELFRUN_LAUNCHD_ALLOW");
+    int filter_daemons = 0;
+    if (allow && *allow && node.fd >= 0) {
+        char inside[ROOTFS_PATH_MAX];
+        if (!dir_fs_ops.describe(mount_fs(fs, node), fs_node(fs, node), inside, sizeof(inside))) {
+            size_t len = strlen(inside);
+            const char suffix[] = "LaunchDaemons";
+            size_t slen = sizeof(suffix) - 1;
+            if (len >= slen && !strcmp(inside + len - slen, suffix)) filter_daemons = 1;
+        }
+    }
     KernelOpened opened;
     int error = dir_fs_ops.open(mount_fs(fs, node), fs_node(fs, node), "", KOPEN_RDONLY | KOPEN_DIRECTORY, 0, NULL, &opened);
     if (error) return error;
@@ -502,11 +535,17 @@ static int list_entries(const Rootfs *fs, RootfsNode node, int *file) {
         for (int64_t at = 0; at < size;) {
             uint16_t length;
             memcpy(&length, records + at + 16, sizeof(length));
-            position += length;
-            memcpy(records + at + 8, &position, sizeof(position));
+            const char *name = (const char *)(records + at + 19);
+            if (!filter_daemons || allow_list_contains(allow, name)) {
+                position += length;
+                memcpy(records + at + 8, &position, sizeof(position));
+                if (fwrite(records + at, 1, length, output) != length) {
+                    error = -LINUX_EIO;
+                    break;
+                }
+            }
             at += length;
         }
-        if (fwrite(records, 1, (size_t)size, output) != (size_t)size) error = -LINUX_EIO;
     }
     if (!error && (fflush(output) || (*file = fcntl(fileno(output), F_DUPFD_CLOEXEC, 0)) < 0)) error = failure();
     if (!error && lseek(*file, 0, SEEK_SET) < 0) {
@@ -561,6 +600,19 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
         return error;
     }
     case ROOTFS_STAT: {
+        if (path && !strcmp(path, "launchd.plist")) {
+            const char *override = getenv("ELFRUN_LAUNCHD_PLIST");
+            if (override && *override) {
+                int err = dir_fs_ops.stat(mount_fs(fs, (RootfsNode){-1, ROOT_MOUNT}),
+                                          (KernelFsNode){.handle = (uintptr_t)(intptr_t)-1},
+                                          override, nonzero, &reply->stat);
+                if (!err) {
+                    reply->stat.uid = 0;
+                    reply->stat.gid = 0;
+                }
+                return err;
+            }
+        }
         int error = dir_fs_ops.stat(dir, at, path, nonzero, &reply->stat);
         if (!error && S_ISDIR(reply->stat.mode))
             error = dir_flags_at(fs, node, path, nonzero, &reply->stat.file_flags);
@@ -576,6 +628,19 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
     }
     case ROOTFS_LOOKUP: {
         if (!*path || strchr(path, '/') || !strcmp(path, ".") || !strcmp(path, "..")) return -LINUX_EINVAL;
+        if (!strcmp(path, "launchd.plist")) {
+            const char *override = getenv("ELFRUN_LAUNCHD_PLIST");
+            if (override && *override) {
+                int err = dir_fs_ops.stat(mount_fs(fs, (RootfsNode){-1, ROOT_MOUNT}),
+                                          (KernelFsNode){.handle = (uintptr_t)(intptr_t)-1},
+                                          override, 0, &reply->stat);
+                if (!err) {
+                    reply->stat.uid = 0;
+                    reply->stat.gid = 0;
+                }
+                return err;
+            }
+        }
         KernelFsNode child = {0};
         int error = dir_fs_ops.lookup(dir, at, path, &reply->stat, nonzero ? &child : NULL);
         if (!error && S_ISDIR(reply->stat.mode)) {

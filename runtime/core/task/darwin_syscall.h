@@ -55,7 +55,7 @@ typedef struct {
     unsigned memory_pressure_started;
     uint32_t pending[2][7];
     struct DarwinWorkqueueWait *idle;
-    DarwinWorkqueueEvent events[128];
+    DarwinWorkqueueEvent events[512];
 } DarwinWorkqueue;
 
 typedef struct {
@@ -127,6 +127,13 @@ typedef struct {
                                  uint64_t size, uint32_t *maximum);
     int (*query_host_iokit_region)(uint64_t host_address, uint64_t *region_base, uint64_t *region_size);
     void (*unmap_host)(uint64_t host_address, uint64_t size);
+    int (*surface_create_host)(uint32_t width, uint32_t height, uint32_t bytes_per_element,
+                               uint32_t bytes_per_row, uint32_t pixel_format, uint64_t alloc_size,
+                               uint32_t *host_id, void **host_ref, uint64_t *host_base, uint64_t *host_alloc_size);
+    int (*surface_lookup_host)(uint32_t host_id, void **host_ref, uint64_t *host_base, uint64_t *host_alloc_size);
+    int (*surface_copy_host_pixels)(void *host_ref, uint8_t *dst, uint32_t width, uint32_t height,
+                                    uint32_t dst_stride);
+    void (*surface_release_host)(void *host_ref);
     void (*service_release)(uint32_t endpoint);
     int (*thread_start)(struct KernelTask *parent, const DarwinThreadStart *start,
                         const DarwinAbiThread *thread);

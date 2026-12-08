@@ -14,6 +14,9 @@ enum {
     PROCESS_TARGET = 14, IOKIT_ENTRY_CLASS = 17, IOKIT_CONNECTION = 19,
     PROCESS_PATH = 39, PROCESS_ATTRIBUTE = 43, IS_PLATFORM_BINARY = 4,
     MOUNT_RELATIVE_PATH = 2, XATTR_NAME = 3, SOCKET_LOCAL = 8, SOCKET_CONTROL_NAME = 10,
+    SANDBOX_EXTENSION = 23,
+    BITMAP_SYSCALL_UNIX = 193, BITMAP_SYSCALL_MACH = 203, BITMAP_SYSCALL_MIG = 204,
+    BITMAP_FCNTL = 206, BITMAP_MAC_SYSCALL = 210,
     DISABLE_CALLOUTS = 1,
 };
 
@@ -533,12 +536,15 @@ static int sandbox_unavailable_operation(unsigned operation) {
     case 3:   // boot-arg-set
     case 7:   // device-microphone (the Darwin guest has no capture device or transport)
     case DARWIN_SANDBOX_DYNAMIC_CODE_GENERATION: // guest MAP_JIT
+    case 13:  // file-clone
     case 15:  // file-issue-extension
     case 26:  // file-revoke
     case 27:  // file-search (searchfs)
+    case 42: case 43: case 44: case 45: case 46: case 47: case 48: case 49: case 50: // fs-quota*
     case 51:  // fs-rename (volume labels)
     case 53:  // fs-snapshot-create
     case 54:  // fs-snapshot-delete
+    case 55:  // fs-snapshot-mount
     case 56:  // fs-snapshot-revert
     case 57:  // generic-issue-extension
     case 58:  // qtn-user (process quarantine)
@@ -551,6 +557,7 @@ static int sandbox_unavailable_operation(unsigned operation) {
     case 72:  // ipc-posix-sem-post
     case 73:  // ipc-posix-sem-unlink
     case 74:  // ipc-posix-sem-wait
+    case 89:  // mach-cross-domain-lookup
     case 92:  // mach-host-exception-port-set
     case 94:  // mach-issue-extension
     case 97:  // mach-priv-host-port
@@ -558,6 +565,7 @@ static int sandbox_unavailable_operation(unsigned operation) {
     case 102: // mach-task-inspect
     case 103: // mach-task-name
     case 104: // mach-task-read
+    case 108: // necp-client-open
     case 114: // nvram-delete
     case 115: // nvram-get
     case 116: // nvram-set
@@ -571,6 +579,7 @@ static int sandbox_unavailable_operation(unsigned operation) {
     case 146: // process-legacy-codesigning-teamid-get
     case 147: // process-legacy-codesigning-text-offset-get
     case 148: // pseudo-tty (grant of a sandbox extension for a new PTY slave)
+    case 151: // socket-ioctl
     case 163: // system-acct
     case 165: // system-automount
     case 170: // system-kas-info
@@ -578,6 +587,8 @@ static int sandbox_unavailable_operation(unsigned operation) {
     case 173: // system-kext-unload
     case 174: // system-kext-query
     case 176: // system-mac-label
+    case 178: // system-memorystatus-control
+    case 179: // system-necp-client-action
     case 180: // system-nfssvc
     case 181: // system-package-check (Darwin F_PATHPKG_CHECK)
     case 183: // system-reboot
@@ -596,7 +607,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
            SHM_RULE = 8, FSCTL_RULE = 16, IO_OPEN_RULE = 32, TARGET_RULE = 64, SYSCTL_RULE = 128,
            EXEC_RULE = 256, SOCKET_RULE = 512, PREFERENCE_RULE = 1024, NOTIFICATION_RULE = 2048,
            SYSTEM_INFO_RULE = 4096, IO_PROPERTY_RULE = 8192, XATTR_RULE = 16384,
-           SOCKET_BIND_RULE = 32768, SOCKET_INBOUND_RULE = 65536 };
+           SOCKET_BIND_RULE = 32768, SOCKET_INBOUND_RULE = 65536, BITMAP_RULE = 131072 };
     if (schema != DARWIN_SANDBOX_MACOS_25A362 || !profile->bytes || profile->operations != OPERATIONS)
         return -LINUX_EOPNOTSUPP;
     const uint32_t required[OPERATIONS] = {
@@ -604,6 +615,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         [DARWIN_SANDBOX_NOTIFICATION_POST] = NOTIFICATION_RULE,
         [DARWIN_SANDBOX_DISTRIBUTED_NOTIFICATION_POST] = NOTIFICATION_RULE,
         [DARWIN_SANDBOX_FILE_IOCTL] = PATH_RULE,
+        [DARWIN_SANDBOX_FILE_LINK] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_MAP_EXECUTABLE] = PATH_RULE,
         // Device nodes and mount updates are unavailable. Path queries for those
         // operations still evaluate the profile, including rules inherited from file-mount.
@@ -615,6 +627,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         // Metadata rules still require unconditional allowance.
         [DARWIN_SANDBOX_FILE_READ] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_READ_DATA] = PATH_RULE,
+        [DARWIN_SANDBOX_FILE_READ_METADATA] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_READ_XATTR] = XATTR_RULE,
         [DARWIN_SANDBOX_FILE_WRITE] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_ACL] = PATH_RULE,
@@ -633,6 +646,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         // The compiler folds the IOKit open family into the user-client operation.
         [DARWIN_SANDBOX_IO_OPEN] = IO_OPEN_RULE,
         [DARWIN_SANDBOX_IO_OPEN_USER_CLIENT] = IO_OPEN_RULE,
+        [DARWIN_SANDBOX_IO_OPEN_SERVICE] = IO_OPEN_RULE,
         // The compiler incorporates both family rules into each descendant operation.
         [DARWIN_SANDBOX_SHM] = SHM_RULE,
         [DARWIN_SANDBOX_SHM_READ] = SHM_RULE,
@@ -650,12 +664,18 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         [DARWIN_SANDBOX_SYSTEM_FSCTL] = FSCTL_RULE,
         [DARWIN_SANDBOX_SYSTEM_INFO] = SYSTEM_INFO_RULE,
         [DARWIN_SANDBOX_SIGNAL] = TARGET_RULE,
+        [DARWIN_SANDBOX_PROCESS_CODESIGNATURE] = TARGET_RULE,
         [DARWIN_SANDBOX_PROCESS_DIRTYCONTROL] = TARGET_RULE,
         [DARWIN_SANDBOX_PROCESS_PIDINFO] = TARGET_RULE,
         [DARWIN_SANDBOX_PROCESS_PIDFDINFO] = TARGET_RULE,
         [DARWIN_SANDBOX_PROCESS_RUSAGE] = TARGET_RULE,
         [DARWIN_SANDBOX_PROCESS_SETCONTROL] = TARGET_RULE,
         [DARWIN_SANDBOX_SYSTEM_SCHED] = TARGET_RULE,
+        [DARWIN_SANDBOX_SYSCALL_UNIX] = BITMAP_RULE,
+        [DARWIN_SANDBOX_SYSCALL_MACH] = BITMAP_RULE,
+        [DARWIN_SANDBOX_SYSCALL_MIG] = BITMAP_RULE,
+        [DARWIN_SANDBOX_SYSTEM_FCNTL] = BITMAP_RULE,
+        [DARWIN_SANDBOX_SYSTEM_MAC_SYSCALL] = BITMAP_RULE,
         [DARWIN_SANDBOX_SYSCTL] = SYSCTL_RULE,
         [DARWIN_SANDBOX_SYSCTL_WRITE] = SYSCTL_RULE,
         // The guest preference service checks the client policy using its Mach audit token.
@@ -670,6 +690,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         if (sandbox_unavailable_operation(i)) continue;
         if (action >= 0 && i >= DARWIN_SANDBOX_SYSV_MSG && i <= DARWIN_SANDBOX_SYSV_SHM) continue;
         if (action >= 0 && (i == DARWIN_SANDBOX_HOST_SPECIAL_PORT_SET ||
+                            i == DARWIN_SANDBOX_MACH_BOOTSTRAP ||
                             i == DARWIN_SANDBOX_DEVICE_CAMERA ||
                             i == DARWIN_SANDBOX_SETUGID || i == DARWIN_SANDBOX_PROCESS_FORK ||
                             i == DARWIN_SANDBOX_IOPOLICY_GET || i == DARWIN_SANDBOX_IOPOLICY_SET ||
@@ -697,13 +718,27 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
                 coverage[i] = MACH_RULE | PATH_RULE | CREATE_RULE | SHM_RULE | FSCTL_RULE | IO_OPEN_RULE |
                               TARGET_RULE | SYSCTL_RULE | EXEC_RULE | SOCKET_RULE | PREFERENCE_RULE |
                               NOTIFICATION_RULE | SYSTEM_INFO_RULE | IO_PROPERTY_RULE | XATTR_RULE |
-                              SOCKET_BIND_RULE | SOCKET_INBOUND_RULE;
+                              SOCKET_BIND_RULE | SOCKET_INBOUND_RULE | BITMAP_RULE;
             continue;
         }
         unsigned yes = read16(node + 4), no = read16(node + 6);
         if (yes <= i || no <= i) continue;
         if (apple_internal_filter(node)) {
             coverage[i] = coverage[no];
+            continue;
+        }
+        if (node[1] == SANDBOX_EXTENSION) {
+            // No guest process holds consumed sandbox extensions yet, so extension predicates never match.
+            coverage[i] = (PATH_RULE | CREATE_RULE | XATTR_RULE) & coverage[no];
+            continue;
+        }
+        if (node[1] == BITMAP_SYSCALL_UNIX || node[1] == BITMAP_SYSCALL_MACH ||
+            node[1] == BITMAP_SYSCALL_MIG || node[1] == BITMAP_FCNTL || node[1] == BITMAP_MAC_SYSCALL) {
+            size_t offset = profile->data + (size_t)read16(node + 2) * 8;
+            if (offset <= profile->size && profile->size - offset >= 4 &&
+                read16(profile->bytes + offset) == 1 &&
+                (size_t)read16(profile->bytes + offset + 2) <= profile->size - offset - 4)
+                coverage[i] = BITMAP_RULE & coverage[yes] & coverage[no];
             continue;
         }
         if (node[1] == VNODE_TYPE) {
@@ -804,7 +839,7 @@ static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigne
         const uint8_t *node = profile->bytes + profile->nodes + index * NODE_SIZE;
         if (node[0] == TERMINAL) return terminal_decision(node, operation);
         int match;
-        if (apple_internal_filter(node)) {
+        if (apple_internal_filter(node) || node[1] == SANDBOX_EXTENSION) {
             match = 0;
         } else if (node[1] == XATTR_NAME && filter == DARWIN_SANDBOX_PATH) {
             const char *xattr = context && context->file ? context->file->xattr : NULL;
@@ -986,4 +1021,31 @@ int darwin_sandbox_file_decision(const DarwinSandboxProfile *profile, unsigned o
         if (result) return result;
     }
     return 0;
+}
+
+int darwin_sandbox_bitmap_decision(const DarwinSandboxProfile *profile, unsigned operation, uint64_t value) {
+    if (!profile->bytes || operation >= profile->operations) return -LINUX_EINVAL;
+    unsigned index = read16(profile->bytes + profile->operations_offset + operation * 2);
+    for (unsigned steps = 0; steps < profile->node_count; ++steps) {
+        const uint8_t *node = profile->bytes + profile->nodes + index * NODE_SIZE;
+        if (node[0] == TERMINAL) return terminal_decision(node, operation);
+        int match;
+        if (apple_internal_filter(node)) {
+            match = 0;
+        } else if (node[1] == BITMAP_SYSCALL_UNIX || node[1] == BITMAP_SYSCALL_MACH ||
+                   node[1] == BITMAP_SYSCALL_MIG || node[1] == BITMAP_FCNTL ||
+                   node[1] == BITMAP_MAC_SYSCALL) {
+            size_t offset = profile->data + (size_t)read16(node + 2) * 8;
+            if (offset > profile->size || profile->size - offset < 4) return -LINUX_EINVAL;
+            if (read16(profile->bytes + offset) != 1) return -LINUX_EOPNOTSUPP;
+            size_t length = read16(profile->bytes + offset + 2);
+            if (length > profile->size - offset - 4) return -LINUX_EINVAL;
+            match = value < (uint64_t)length * 8 &&
+                    ((profile->bytes[offset + 4 + (size_t)(value >> 3)] >> (value & 7)) & 1u) != 0;
+        } else {
+            return -LINUX_EOPNOTSUPP;
+        }
+        index = read16(node + (match ? 4 : 6));
+    }
+    return -LINUX_EOPNOTSUPP;
 }

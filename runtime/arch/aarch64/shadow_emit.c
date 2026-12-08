@@ -309,16 +309,19 @@ static void emit_wrapped_plain(EmitCtx *c, uint32_t insn, const RegPlan *plan) {
 }
 
 // Produce zero if address is in the redirected window, without changing NZCV.
+// Ignore the AArch64 TBI top byte [63:56] via UBFX (imms=55) so tagged pointers
+// into the low window (e.g. Objective-C/xzone_malloc pointers with bit 63 set)
+// still take the fixed_bias redirect.
 static void emit_window_test(EmitCtx *c, unsigned result, unsigned address) {
     unsigned shift = c->fixed_window_bits;
     unsigned tail = c->fixed_window_tail_bits;
     if (tail) {
-        emit(c, 0xd340fc00u | (tail << 16) | (address << 5) | result); // lsr
+        emit(c, 0xd340dc00u | (tail << 16) | (address << 5) | result); // ubfx bits [55:tail]
         emit(c, 0x91000400u | (result << 5) | result); // add #1 to exclude the top chunk
         address = result;
         shift -= tail;
     }
-    emit(c, 0xd340fc00u | (shift << 16) | (address << 5) | result); // lsr
+    emit(c, 0xd340dc00u | (shift << 16) | (address << 5) | result); // ubfx bits [55:shift]
 }
 
 static void emit_mem_redirect(EmitCtx *c, uint32_t insn, unsigned rn, int writeback) {
@@ -1517,20 +1520,18 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             }
         }
     }
-    AArch64Decoded d;
-    aarch64_decode(insn, pc, c->isa, c->cpu, &d);
-    unsigned rd = d.rd, rn = d.rn;
-    if (d.kind != AARCH64_DECODED_ILLEGAL) {
+    {
+        unsigned raw_rd = insn & 31u, raw_rn = (insn >> 5) & 31u;
         if (c->darwin_syscalls && emit_authenticated_branch(c, insn, pc)) return;
         if ((insn & 0xff200400u) == 0xf8200400u) {
-            emit_authenticated_load(c, insn, rn, rd);
+            emit_authenticated_load(c, insn, raw_rn, raw_rd);
             return;
         }
         if ((insn & 0xffff8000u) == 0xdac10000u) {
             // PAC, AUT and XPAC modify their destination's existing pointer.
             RegPlan plan = {0};
-            plan_add(&plan, 0, rd, RU_RW);
-            plan_add(&plan, 5, rn, RU_READ);
+            plan_add(&plan, 0, raw_rd, RU_RW);
+            plan_add(&plan, 5, raw_rn, RU_READ);
             emit_wrapped_plain(c, insn, &plan);
             return;
         }
@@ -1540,17 +1541,20 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             return;
         }
         if (c->darwin_syscalls && (insn & ~31u) == 0xd53bd060u) {
-            if (rd == 31) return;
-            int slot = vreg_slot(rd);
+            if (raw_rd == 31) return;
+            int slot = vreg_slot(raw_rd);
             if (slot >= 0) {
                 emit(c, ldr_x28(26, FN_TLS));
                 emit(c, str_x28(26, (unsigned)slot * 8));
             } else {
-                emit(c, ldr_x28(rd, FN_TLS));
+                emit(c, ldr_x28(raw_rd, FN_TLS));
             }
             return;
         }
     }
+    AArch64Decoded d;
+    aarch64_decode(insn, pc, c->isa, c->cpu, &d);
+    unsigned rd = d.rd, rn = d.rn;
     switch (d.kind) {
     case AARCH64_DECODED_ILLEGAL: emit_trap_insn(c, pc, FN_TRAP_ILLEGAL); return;
     case AARCH64_DECODED_LEGACY: emit(c, FN_NOP); return; // a hint the guest's CPU does not have

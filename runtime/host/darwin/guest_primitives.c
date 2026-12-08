@@ -152,6 +152,133 @@ static void host_unmap_host(uint64_t host_address, uint64_t size) {
     if (host_address && size) mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)host_address, size);
 }
 
+typedef struct {
+    io_connect_t conn;
+    uint32_t id;
+    uint32_t bytes_per_row;
+    uint64_t base;
+    uint64_t alloc_size;
+} HostSurfaceHandle;
+
+static io_connect_t host_surface_root_connect(void) {
+    static io_connect_t cached = 0;
+    static pid_t cached_pid = 0;
+    pid_t pid = getpid();
+    if (cached && cached_pid == pid) return cached;
+    cached = 0;
+    cached_pid = pid;
+    CFMutableDictionaryRef matching = IOServiceMatching("IOSurfaceRoot");
+    if (!matching) return 0;
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, matching);
+    if (!svc) return 0;
+    io_connect_t conn = 0;
+    kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
+    IOObjectRelease(svc);
+    if (kr != KERN_SUCCESS) return 0;
+    cached = conn;
+    return cached;
+}
+
+static int host_surface_create(uint32_t width, uint32_t height, uint32_t bytes_per_element,
+                               uint32_t bytes_per_row, uint32_t pixel_format, uint64_t alloc_size,
+                               uint32_t *host_id, void **host_ref, uint64_t *host_base, uint64_t *host_alloc_size) {
+    io_connect_t conn = host_surface_root_connect();
+    if (!conn) return -1;
+    char fmt_tag[64] = "";
+    if (pixel_format) snprintf(fmt_tag, sizeof(fmt_tag), "<key>IOSurfacePixelFormat</key><integer>%u</integer>", pixel_format);
+    char xml[512];
+    int n = snprintf(
+        xml, sizeof(xml),
+        "<dict>"
+        "<key>IOSurfaceWidth</key><integer>%u</integer>"
+        "<key>IOSurfaceHeight</key><integer>%u</integer>"
+        "<key>IOSurfaceBytesPerElement</key><integer>%u</integer>"
+        "<key>IOSurfaceBytesPerRow</key><integer>%u</integer>"
+        "%s"
+        "<key>IOSurfaceAllocSize</key><integer>%llu</integer>"
+        "<key>IOSurfaceIsGlobal</key><true/>"
+        "</dict>",
+        width, height, bytes_per_element, bytes_per_row, fmt_tag,
+        (unsigned long long)alloc_size);
+    if (n <= 0 || (size_t)n >= sizeof(xml)) return -1;
+    uint64_t scalar = 0;
+    uint8_t out[3176] = {0};
+    size_t out_sz = sizeof(out);
+    if (IOConnectCallMethod(conn, 0, &scalar, 1, xml, (size_t)n + 1, NULL, NULL, out, &out_sz) != KERN_SUCCESS)
+        return -1;
+    uint64_t pixels = 0, sz = 0, bpr = 0;
+    uint32_t sid = 0;
+    memcpy(&pixels, out + 0, 8);
+    memcpy(&sid, out + 24, 4);
+    memcpy(&sz, out + 32, 8);
+    memcpy(&bpr, out + 56, 8);
+    if (!pixels || !sid) return -1;
+    HostSurfaceHandle *h = calloc(1, sizeof(*h));
+    if (!h) return -1;
+    h->conn = conn;
+    h->id = sid;
+    h->bytes_per_row = bpr ? (uint32_t)bpr : bytes_per_row;
+    h->base = pixels;
+    h->alloc_size = sz ? sz : alloc_size;
+    *host_id = sid;
+    *host_ref = h;
+    *host_base = pixels;
+    *host_alloc_size = h->alloc_size;
+    return 0;
+}
+
+static int host_surface_lookup(uint32_t host_id, void **host_ref, uint64_t *host_base, uint64_t *host_alloc_size) {
+    io_connect_t conn = host_surface_root_connect();
+    if (!conn || !host_id) return -1;
+    uint64_t scalar = host_id;
+    uint8_t out[3176] = {0};
+    size_t out_sz = sizeof(out);
+    if (IOConnectCallMethod(conn, 4, &scalar, 1, NULL, 0, NULL, NULL, out, &out_sz) != KERN_SUCCESS)
+        return -1;
+    uint64_t pixels = 0, sz = 0, bpr = 0;
+    uint32_t sid = 0;
+    memcpy(&pixels, out + 0, 8);
+    memcpy(&sid, out + 24, 4);
+    memcpy(&sz, out + 32, 8);
+    memcpy(&bpr, out + 56, 8);
+    if (!pixels || !sid) return -1;
+    HostSurfaceHandle *h = calloc(1, sizeof(*h));
+    if (!h) return -1;
+    h->conn = conn;
+    h->id = sid;
+    h->bytes_per_row = (uint32_t)bpr;
+    h->base = pixels;
+    h->alloc_size = sz;
+    *host_ref = h;
+    *host_base = pixels;
+    *host_alloc_size = sz;
+    return 0;
+}
+
+static int host_surface_copy_pixels(void *host_ref, uint8_t *dst, uint32_t width, uint32_t height,
+                                    uint32_t dst_stride) {
+    if (!host_ref || !dst) return -1;
+    const HostSurfaceHandle *h = (const HostSurfaceHandle *)host_ref;
+    uint32_t seed = 0;
+    if (IOConnectTrap6(h->conn, 2, h->id, 1, (uintptr_t)&seed, 0, 0, 0) != KERN_SUCCESS) return -1;
+    const uint8_t *src = (const uint8_t *)(uintptr_t)h->base;
+    size_t row_bytes = (size_t)width * 4;
+    if (src && h->bytes_per_row >= row_bytes && dst_stride >= row_bytes) {
+        for (uint32_t row = 0; row < height; ++row)
+            memcpy(dst + (size_t)row * dst_stride, src + (size_t)row * h->bytes_per_row, row_bytes);
+    }
+    IOConnectTrap6(h->conn, 3, h->id, 1, (uintptr_t)&seed, 0, 0, 0);
+    return src ? 0 : -1;
+}
+
+static void host_surface_release(void *host_ref) {
+    if (!host_ref) return;
+    HostSurfaceHandle *h = (HostSurfaceHandle *)host_ref;
+    IOConnectTrap6(h->conn, 4, h->id, 0, 0, 0, 0, 0);
+    IOConnectTrap6(h->conn, 5, h->id, 0, 0, 0, 0, 0);
+    free(h);
+}
+
 static int host_priorities(int32_t values[8]) {
     host_priority_info_data_t priorities;
     mach_msg_type_number_t count = HOST_PRIORITY_INFO_COUNT;
@@ -422,6 +549,10 @@ const DarwinHost darwin_guest_primitives = {
     .remap_host_into_guest = host_remap_host_into_guest,
     .query_host_iokit_region = host_query_iokit_region,
     .unmap_host = host_unmap_host,
+    .surface_create_host = host_surface_create,
+    .surface_lookup_host = host_surface_lookup,
+    .surface_copy_host_pixels = host_surface_copy_pixels,
+    .surface_release_host = host_surface_release,
     .service_release = host_service_release,
     .thread_start = fixed_native_start_darwin_thread,
     .thread_rendezvous = fixed_native_darwin_rendezvous,

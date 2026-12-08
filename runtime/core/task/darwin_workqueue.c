@@ -591,6 +591,7 @@ static int return_with_changes(KernelTask *task, const GuestHost *host, const Da
         args[2] > WORKQ_MAX_EVENTS) return -LINUX_EINVAL;
     uint64_t address = (thread->pthread - WORKQ_MAX_EVENTS * sizeof(DarwinKevent)) & ~UINT64_C(15);
     int count = workqueue_changes(task, host, darwin, workloop, args[1], args[2], address, WORKQ_MAX_EVENTS);
+    kernel_darwin_poll_mach(task, host, darwin);
     if (count <= 0) return count ? count : return_worker(task, host, darwin, continuation);
     const DarwinWorkqueue *queue = &task->process->darwin.workqueue;
     int result = workqueue_entry(task, host, darwin, queue, thread, 4, WORKQ_THREAD_REUSE, NULL, continuation);
@@ -690,6 +691,7 @@ static int64_t workqueue_kevent(KernelTask *task, const GuestHost *host, const D
     if (polling && task->darwin.workloop != workloop) return -LINUX_EXDEV;
     int changes = workqueue_changes(task, host, darwin, workloop, args[1], args[2], args[3], args[4]);
     if (changes < 0) return changes;
+    kernel_darwin_poll_mach(task, host, darwin);
     if (polling && !changes) {
         const GuestMemory *memory = task->process->memory;
         for (size_t i = 0; i < sizeof(queue->events) / sizeof(queue->events[0]); ++i) {

@@ -47,6 +47,7 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <sys/event.h>
 #include <sys/resource.h>
 #include <sys/time.h>
@@ -1475,7 +1476,25 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
     }
     current()->memory->regions = regions;
     void *hint = is_anon ? (void *)(uintptr_t)args[0] : NULL;
-    void *address = mmap(hint, size, darwin_protection(args[2]), flags, mapping.fd, (off_t)mapping.offset);
+    void *address = MAP_FAILED;
+    if (current()->memory->fixed_backing && current()->memory->fixed_end) {
+        mach_vm_address_t target = (uintptr_t)hint >= current()->memory->fixed_end ? (uintptr_t)hint :
+                                   current()->memory->fixed_end;
+        if (mach_vm_map(mach_task_self(), &target, size, 0, VM_FLAGS_ANYWHERE, MEMORY_OBJECT_NULL, 0,
+                        FALSE, VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_COPY) == KERN_SUCCESS) {
+            address = mmap((void *)(uintptr_t)target, size, darwin_protection(args[2]), flags | MAP_FIXED,
+                           mapping.fd, (off_t)mapping.offset);
+            if (address == MAP_FAILED) {
+                int saved = errno;
+                mach_vm_deallocate(mach_task_self(), target, size);
+                errno = saved;
+            }
+        } else {
+            errno = ENOMEM;
+        }
+    } else {
+        address = mmap(hint, size, darwin_protection(args[2]), flags, mapping.fd, (off_t)mapping.offset);
+    }
     if (address == MAP_FAILED) {
         int error = errno;
         kernel_objects_unlisted(current()->memory, mapping.object);

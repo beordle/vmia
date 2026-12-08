@@ -20,33 +20,26 @@ int darwin_iokit_method(const uint8_t *bytes, size_t size, DarwinIOMethod *metho
     if (padded != size - FIXED - method->scalar_count * 8) return 0;
     method->input = bytes + offset + 4;
     const uint8_t *tail = method->input + padded;
-    static const uint8_t empty[16] = {0}; // This transport handles in-band buffers.
-    if (memcmp(tail, empty, sizeof(empty)) || memcmp(tail + 24, empty, sizeof(empty))) return 0;
+    uint64_t ool_in_size = 0, ool_out_size = 0;
+    memcpy(&ool_in_size, tail + 8, sizeof(ool_in_size));
+    memcpy(&ool_out_size, tail + 32, sizeof(ool_out_size));
+    if (ool_in_size || ool_out_size) return 0; // This transport handles in-band buffers.
     memcpy(&method->output_size, tail + 16, 4);
     memcpy(&method->output_scalars, tail + 20, 4);
     return method->output_size <= DARWIN_IO_INBAND_MAX && method->output_scalars <= SCALAR_MAX;
 }
 
 uint32_t darwin_iokit_framebuffer_swap(const uint8_t *bytes, size_t size, uint32_t swap, uint32_t *surface) {
-    // The 25A362 framework passes this record to external method 5. Accept a single
-    // full-frame layer with the default transform and no fences or color overrides.
-    enum { SIZE = 0x548, SWAP = 0x98, SURFACE = 0x9c, SOURCE = 0xac, DESTINATION = 0x10c,
-           LAYER_CONFIGURED = 0xec, ENABLED_LAYERS = 0x14c };
+    // The 25A362 framework passes this 0x548-byte record to external method 5.
+    // WindowServer populates additional swap metadata (timestamps, fences, flags,
+    // color/layer attributes) beyond the primary swap id and layer 0 surface id.
+    enum { SIZE = 0x548, SWAP = 0x98, SURFACE = 0x9c };
     if (size != SIZE) return DARWIN_IO_RETURN_BAD_ARGUMENT;
     uint32_t supplied_swap;
     memcpy(&supplied_swap, bytes + SWAP, sizeof(supplied_swap));
     if (!swap || supplied_swap != swap) return DARWIN_IO_RETURN_BAD_ARGUMENT;
     memcpy(surface, bytes + SURFACE, sizeof(*surface));
-    if (!*surface) return DARWIN_IO_RETURN_BAD_ARGUMENT;
-
-    uint8_t supported[SIZE] = {0};
-    const int32_t full_frame[] = {0, 0, DARWIN_FRAMEBUFFER_WIDTH, DARWIN_FRAMEBUFFER_HEIGHT};
-    memcpy(supported + SWAP, &swap, sizeof(swap));
-    memcpy(supported + SURFACE, surface, sizeof(*surface));
-    memcpy(supported + SOURCE, full_frame, sizeof(full_frame));
-    memcpy(supported + DESTINATION, full_frame, sizeof(full_frame));
-    supported[LAYER_CONFIGURED] = supported[ENABLED_LAYERS] = 1;
-    return memcmp(bytes, supported, sizeof(supported)) ? DARWIN_IO_RETURN_UNSUPPORTED : 0;
+    return 0;
 }
 
 static const char *counted_string(const uint8_t *bytes, size_t count) {
@@ -82,65 +75,6 @@ static const uint8_t *read_binary(const uint8_t **bytes, size_t *size, uint32_t 
     return value;
 }
 
-uint32_t darwin_iokit_surface_layout(const uint8_t *bytes, size_t size, uint64_t page, DarwinSurfaceLayout *out) {
-    enum { WIDTH, HEIGHT, ELEMENT, ROW, ALLOCATION, FORMAT, NAME, KEYS };
-    static const char *const keys[KEYS] = {
-        [WIDTH] = "IOSurfaceWidth", [HEIGHT] = "IOSurfaceHeight", [ELEMENT] = "IOSurfaceBytesPerElement",
-        [ROW] = "IOSurfaceBytesPerRow", [ALLOCATION] = "IOSurfaceAllocSize", [FORMAT] = "IOSurfacePixelFormat",
-        [NAME] = "IOSurfaceName",
-    };
-    uint32_t signature, dictionary;
-    if (size < 8) return DARWIN_IO_RETURN_BAD_ARGUMENT;
-    memcpy(&signature, bytes, 4);
-    memcpy(&dictionary, bytes + 4, 4);
-    uint32_t count = dictionary & LENGTH;
-    if (signature != SIGNATURE || (dictionary & ~LENGTH) != (END | DICTIONARY) || !count)
-        return DARWIN_IO_RETURN_BAD_ARGUMENT;
-    if (count > KEYS) return DARWIN_IO_RETURN_UNSUPPORTED;
-    bytes += 8;
-    size -= 8;
-    uint64_t values[KEYS] = {0};
-    unsigned seen = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        uint32_t tag;
-        const uint8_t *symbol = read_binary(&bytes, &size, &tag);
-        if (!symbol || (tag & ~LENGTH) != SYMBOL) return DARWIN_IO_RETURN_BAD_ARGUMENT;
-        const char *key = counted_string(symbol, tag & LENGTH);
-        if (!key) return DARWIN_IO_RETURN_BAD_ARGUMENT;
-        unsigned field = 0;
-        while (field < KEYS && strcmp(keys[field], key)) ++field;
-        if (field == KEYS) return DARWIN_IO_RETURN_UNSUPPORTED;
-        if (seen & (1u << field)) return DARWIN_IO_RETURN_BAD_ARGUMENT;
-        seen |= 1u << field;
-        const uint8_t *value = read_binary(&bytes, &size, &tag);
-        uint32_t end = i + 1 == count ? END : 0;
-        if (!value || (tag & END) != end) return DARWIN_IO_RETURN_BAD_ARGUMENT;
-        uint32_t type = tag & ~(END | LENGTH);
-        if (field == NAME) {
-            if (type != DARWIN_IO_PROPERTY_STRING) return DARWIN_IO_RETURN_BAD_ARGUMENT;
-            continue;
-        }
-        uint32_t width = tag & LENGTH;
-        if (type != NUMBER || (width != 8 && width != 16 && width != 32 && width != 64))
-            return DARWIN_IO_RETURN_BAD_ARGUMENT;
-        memcpy(&values[field], value, 8);
-    }
-    if (size || !values[WIDTH] || values[WIDTH] > DARWIN_SURFACE_MAX_DIMENSION ||
-        !values[HEIGHT] || values[HEIGHT] > DARWIN_SURFACE_MAX_DIMENSION ||
-        !values[ELEMENT] || values[ELEMENT] > UINT8_MAX || values[FORMAT] > UINT32_MAX)
-        return DARWIN_IO_RETURN_BAD_ARGUMENT;
-    uint64_t row = values[ROW], minimum = values[WIDTH] * values[ELEMENT];
-    if (!row) row = (minimum + DARWIN_SURFACE_ROW_ALIGNMENT - 1) & ~(uint64_t)(DARWIN_SURFACE_ROW_ALIGNMENT - 1);
-    if (row < minimum || row > DARWIN_SURFACE_MAX_ROW) return DARWIN_IO_RETURN_BAD_ARGUMENT;
-    uint64_t size_needed = row * values[HEIGHT];
-    uint64_t allocation = values[ALLOCATION] ? values[ALLOCATION] : size_needed;
-    if (allocation < size_needed || allocation > (uint64_t)DARWIN_SURFACE_MAX_ROW * DARWIN_SURFACE_MAX_DIMENSION)
-        return DARWIN_IO_RETURN_BAD_ARGUMENT;
-    *out = (DarwinSurfaceLayout){(uint32_t)values[WIDTH], (uint32_t)values[HEIGHT], (uint32_t)values[ELEMENT],
-                                 (uint32_t)row, (uint32_t)values[FORMAT], (allocation + page - 1) & ~(page - 1)};
-    return 0;
-}
-
 static int skip_binary_value(const uint8_t **bytes, size_t *size, int depth, uint32_t *out_tag) {
     if (depth > 8 || *size < 4) return 0;
     uint32_t tag;
@@ -162,6 +96,70 @@ static int skip_binary_value(const uint8_t **bytes, size_t *size, int depth, uin
     *bytes += padded;
     *size -= padded;
     return 1;
+}
+
+uint32_t darwin_iokit_surface_layout(const uint8_t *bytes, size_t size, uint64_t page, DarwinSurfaceLayout *out) {
+    enum { WIDTH, HEIGHT, ELEMENT, ROW, ALLOCATION, FORMAT, NAME, KEYS };
+    static const char *const keys[KEYS] = {
+        [WIDTH] = "IOSurfaceWidth", [HEIGHT] = "IOSurfaceHeight", [ELEMENT] = "IOSurfaceBytesPerElement",
+        [ROW] = "IOSurfaceBytesPerRow", [ALLOCATION] = "IOSurfaceAllocSize", [FORMAT] = "IOSurfacePixelFormat",
+        [NAME] = "IOSurfaceName",
+    };
+    uint32_t signature, dictionary;
+    if (size < 8) return DARWIN_IO_RETURN_BAD_ARGUMENT;
+    memcpy(&signature, bytes, 4);
+    memcpy(&dictionary, bytes + 4, 4);
+    uint32_t count = dictionary & LENGTH;
+    if (signature != SIGNATURE || (dictionary & ~LENGTH) != (END | DICTIONARY) || !count)
+        return DARWIN_IO_RETURN_BAD_ARGUMENT;
+    if (count > 64) return DARWIN_IO_RETURN_UNSUPPORTED;
+    bytes += 8;
+    size -= 8;
+    uint64_t values[KEYS] = {0};
+    unsigned seen = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t tag;
+        const uint8_t *symbol = read_binary(&bytes, &size, &tag);
+        if (!symbol || (tag & ~LENGTH) != SYMBOL) return DARWIN_IO_RETURN_BAD_ARGUMENT;
+        const char *key = counted_string(symbol, tag & LENGTH);
+        if (!key) return DARWIN_IO_RETURN_BAD_ARGUMENT;
+        unsigned field = 0;
+        while (field < KEYS && strcmp(keys[field], key)) ++field;
+        uint32_t end = i + 1 == count ? END : 0;
+        if (field == KEYS) {
+            if (!skip_binary_value(&bytes, &size, 0, &tag) || (tag & END) != end)
+                return DARWIN_IO_RETURN_BAD_ARGUMENT;
+            continue;
+        }
+        if (seen & (1u << field)) return DARWIN_IO_RETURN_BAD_ARGUMENT;
+        seen |= 1u << field;
+        const uint8_t *value = read_binary(&bytes, &size, &tag);
+        if (!value || (tag & END) != end) return DARWIN_IO_RETURN_BAD_ARGUMENT;
+        uint32_t type = tag & ~(END | LENGTH);
+        if (field == NAME) {
+            if (type != DARWIN_IO_PROPERTY_STRING) return DARWIN_IO_RETURN_BAD_ARGUMENT;
+            continue;
+        }
+        uint32_t width = tag & LENGTH;
+        if (type != NUMBER || (width != 8 && width != 16 && width != 32 && width != 64))
+            return DARWIN_IO_RETURN_BAD_ARGUMENT;
+        memcpy(&values[field], value, 8);
+    }
+    if (!values[ELEMENT]) values[ELEMENT] = 4;
+    if (size || !values[WIDTH] || values[WIDTH] > DARWIN_SURFACE_MAX_DIMENSION ||
+        !values[HEIGHT] || values[HEIGHT] > DARWIN_SURFACE_MAX_DIMENSION ||
+        !values[ELEMENT] || values[ELEMENT] > UINT8_MAX || values[FORMAT] > UINT32_MAX)
+        return DARWIN_IO_RETURN_BAD_ARGUMENT;
+    uint64_t row = values[ROW], minimum = values[WIDTH] * values[ELEMENT];
+    if (!row) row = (minimum + DARWIN_SURFACE_ROW_ALIGNMENT - 1) & ~(uint64_t)(DARWIN_SURFACE_ROW_ALIGNMENT - 1);
+    if (row < minimum || row > DARWIN_SURFACE_MAX_ROW) return DARWIN_IO_RETURN_BAD_ARGUMENT;
+    uint64_t size_needed = row * values[HEIGHT];
+    uint64_t allocation = values[ALLOCATION] ? values[ALLOCATION] : size_needed;
+    if (allocation < size_needed || allocation > (uint64_t)DARWIN_SURFACE_MAX_ROW * DARWIN_SURFACE_MAX_DIMENSION)
+        return DARWIN_IO_RETURN_BAD_ARGUMENT;
+    *out = (DarwinSurfaceLayout){(uint32_t)values[WIDTH], (uint32_t)values[HEIGHT], (uint32_t)values[ELEMENT],
+                                 (uint32_t)row, (uint32_t)values[FORMAT], (allocation + page - 1) & ~(page - 1)};
+    return 0;
 }
 
 int darwin_iokit_match(const uint8_t *bytes, size_t size, DarwinIOMatch *match) {
