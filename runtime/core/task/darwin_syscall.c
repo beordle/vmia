@@ -65,7 +65,27 @@ static int darwin_open_flags(uint64_t guest, uint64_t *common) {
     return guest ? -LINUX_EINVAL : 0;
 }
 
+static int64_t darwin_open_fsevents(KernelTask *task, const GuestHost *host, uint64_t open_flags) {
+    if (!host->files || !task->process->instance) return -LINUX_ENOENT;
+    int fds[2] = {-1, -1};
+    uint64_t pflags = (open_flags & DARWIN_O_CLOEXEC ? KOPEN_CLOEXEC : 0) |
+                      (open_flags & DARWIN_O_NONBLOCK ? KOPEN_NONBLOCK : 0);
+    int error = kernel_shared_pipe_create(task->process->instance, host->files, pflags, 0, 0, fds);
+    if (error) return error;
+    // Keep the write end referenced outside the guest FD table so read()/kevent() blocks
+    // cleanly without EOF or busy-spinning (just like an idle /dev/fsevents stream).
+    GuestFileDescription *wfile = guest_fd_file(host->files, fds[1]);
+    if (wfile) guest_file_retain(wfile);
+    guest_fd_close(host->files, fds[1]);
+    return fds[0];
+}
+
 static int64_t darwin_open(KernelTask *task, const GuestHost *host, GuestSyscall *call, uint64_t guard) {
+    char fast_path[32];
+    if (!guard && !guest_copy_string(task->process->memory, call->args[1], fast_path, sizeof(fast_path)) &&
+        !strcmp(fast_path, "/dev/fsevents")) {
+        return darwin_open_fsevents(task, host, call->args[2]);
+    }
     enum { DARWIN_O_SHLOCK = 0x10, DARWIN_O_EXLOCK = 0x20, DARWIN_O_NONBLOCK = 0x04 };
     unsigned flags = 0;
     const uint64_t lock_flags = call->args[2] & (DARWIN_O_SHLOCK | DARWIN_O_EXLOCK);
@@ -119,7 +139,7 @@ static int64_t darwin_file_status(KernelTask *task, const GuestHost *host, Guest
     return (int64_t)(guest & ~DARWIN_O_CLOEXEC);
 }
 
-static int64_t darwin_ioctl(const GuestHost *host, const GuestMemory *memory, const uint64_t args[8]) {
+static int64_t darwin_ioctl(KernelTask *task, const GuestHost *host, const GuestMemory *memory, const uint64_t args[8]) {
     // Only requests with matching argument layouts cross into the shared FD implementation.
     static const struct { uint32_t darwin, common; } commands[] = {
         {0x20006601, KERNEL_FIOCLEX}, {0x20006602, KERNEL_FIONCLEX},
@@ -129,6 +149,30 @@ static int64_t darwin_ioctl(const GuestHost *host, const GuestMemory *memory, co
     };
     if (!host->kernel_files) return -LINUX_ENOSYS;
     if (!guest_fd_get(host->kernel_files->table, (int)args[0])) return -LINUX_EBADF;
+    switch ((uint32_t)args[1]) {
+    case 0x80187301u: { // FSEVENTS_CLONE
+        struct { uint64_t event_list; int32_t num_events; int32_t queue_depth; uint64_t fd_ptr; } req;
+        if (guest_copy_in(memory, args[2], &req, sizeof(req))) return -LINUX_EFAULT;
+        int64_t cfd = darwin_open_fsevents(task, host, DARWIN_O_CLOEXEC);
+        if (cfd < 0) return cfd;
+        int32_t out_fd = (int32_t)cfd;
+        if (guest_copy_out(memory, req.fd_ptr, &out_fd, sizeof(out_fd))) {
+            guest_fd_close(host->files, out_fd);
+            return -LINUX_EFAULT;
+        }
+        return 0;
+    }
+    case 0x80107364u: // FSEVENTS_DEVICE_FILTER
+    case 0x20007365u: // FSEVENTS_WANT_COMPACT_EVENTS
+    case 0x20007366u: // FSEVENTS_WANT_EXTENDED_INFO
+    case 0x80047368u: // FSEVENTS_UNMOUNT_PENDING_ACK
+        return 0;
+    case 0x40087367u: { // FSEVENTS_GET_CURRENT_ID
+        uint64_t id = 1;
+        return guest_copy_out(memory, args[2], &id, sizeof(id)) ? -LINUX_EFAULT : 0;
+    }
+    default: break;
+    }
     for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
         if (args[1] == commands[i].darwin)
             return kernel_files_operation(host->kernel_files, memory, GUEST_IOCTL,
@@ -3188,6 +3232,24 @@ static int darwin_lookup_registered_ports(const GuestMemory *memory, DarwinAbiSt
     return DARWIN_KERN_SUCCESS;
 }
 
+static int darwin_task_identity_token_rpc(KernelTask *task, const DarwinPort *server, uint64_t address,
+                                          uint32_t local, uint32_t id, uint32_t sent, uint32_t capacity) {
+    const GuestMemory *memory = task->process->memory;
+    DarwinAbiState *state = &task->process->darwin;
+    uint32_t expected = id == 3457 ? sizeof(DarwinMachHeader) : sizeof(DarwinMachIntRequest);
+    if (sent != expected || capacity < sizeof(DarwinMachPortReply)) return DARWIN_KERN_INVALID_ARGUMENT;
+    int32_t target_pid = server ? server->watch_pid : kernel_getpid(task);
+    uint32_t name = darwin_receive_port(state, 0, 0, 0);
+    if (!name) return DARWIN_KERN_NO_SPACE;
+    DarwinPort *tp = darwin_port(state, name);
+    tp->kind = DARWIN_PORT_TASK_NAME;
+    tp->watch_pid = target_pid;
+    tp->send_refs = 1;
+    int result = darwin_port_reply(memory, address, local, name, id + 100);
+    if (result) *tp = (DarwinPort){0};
+    return result;
+}
+
 static int darwin_task_special_port(KernelTask *task, uint64_t address,
                                     uint32_t local, uint32_t sent, uint32_t capacity) {
     const GuestMemory *memory = task->process->memory;
@@ -5617,6 +5679,8 @@ static int darwin_mach_rpc(KernelTask *task, const GuestHost *host, const Darwin
         return darwin_iokit_rpc(task, host, darwin, server, args[0], local, id, sent, capacity);
     if (server && server->kind == DARWIN_PORT_TASK_NAME && server->send_refs) {
         if (id == 3405) return darwin_task_info(task, server, args[0], local, sent, capacity);
+        if (id == 3457 || id == 3458)
+            return darwin_task_identity_token_rpc(task, server, args[0], local, id, sent, capacity);
         return DARWIN_KERN_NOT_SUPPORTED;
     }
     if (destination == DARWIN_TASK_SELF && id == 3207)
@@ -5645,6 +5709,8 @@ static int darwin_mach_rpc(KernelTask *task, const GuestHost *host, const Darwin
         return darwin_semaphore_destroy(memory, state, args[0], local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && (id == 3420 || id == 3421))
         return darwin_task_qos(task, args[0], local, sent, capacity, id);
+    if (destination == DARWIN_TASK_SELF && (id == 3457 || id == 3458))
+        return darwin_task_identity_token_rpc(task, NULL, args[0], local, id, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 4811)
         return darwin_memory_entry_rpc(task, host, darwin, send_address, receive_address, local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 4813)
@@ -7887,7 +7953,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         }
         break;
     }
-    case 54: result.value = darwin_ioctl(host, memory, args); break;
+    case 54: result.value = darwin_ioctl(task, host, memory, args); break;
     case 57:                                 // symlink
         call.args[2] = args[1];
         call.args[1] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
