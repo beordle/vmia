@@ -106,6 +106,7 @@ Linux 伪终端给的一样（`\r\n` 结尾，键入的回显）。
 | `runtime/embed/web/serve.mjs` | 开发用的服务器，只用 Node：`application/wasm` 等类型，默认带 COOP/COEP（跨源隔离，`SharedArrayBuffer` 以后要用），`--no-isolation` 不带 |
 | `runtime/tools/build_web.sh ROOTFS OUT` | 把上面几样、xterm.js、`vmia.wasm` 和 ROOTFS 打成的 `rootfs.pack` 放进一个静态目录，任何 web 服务器都能直接服务 |
 | `tests/web/` | 检查 H：headless Chromium（Playwright，机器上有才跑） |
+| `runtime/embed/web/cloudflare/` | 放到 Cloudflare 上（6.3）：`deploy.sh WEB_DIR [DOMAIN]`，Worker `site.mjs` 从 R2 桶 `vmia-web` 服务这个静态目录 |
 
 页面现在不需要跨源隔离：模块是单线程的 M:1，不用 `SharedArrayBuffer`。两种都测（检查 H）。
 
@@ -134,6 +135,25 @@ headless Chromium（视口 1000x620，`deviceScaleFactor` 1）：等提示符；
 
 没验证：Safari、Firefox、手机和平板（触屏键盘、iOS 的 WKWebView），真正的 GPU 下的渲染，以及
 在公网上的加载时间（`rootfs.pack` 未压缩，靠服务器的 gzip）。
+
+### 6.3 部署到 Cloudflare
+
+`sh runtime/embed/web/cloudflare/deploy.sh WEB_DIR [DOMAIN]`：把 `build_web.sh` 的目录逐个文件放进
+R2 桶 `vmia-web`，再部署 Worker `site.mjs`（`wrangler.jsonc`），有 DOMAIN 时挂在这个自定义域名上
+（域名的 zone 要在同一个账户里），没有时在 workers.dev 上。凭据按 wrangler 的方式给
+（`CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`）。
+
+- **为什么是 R2 而不是 Workers 静态资源**：静态资源一个文件最大 25 MiB，`vmia.wasm` 加上以后的 AOT
+  映像会超过；静态资源的上传要用一次上传会话发的 JWT，而 R2 的对象接口只用账户的 API token，
+  在凭据由代理注入的环境里（云端会话）也能用。
+- **Worker 只做静态服务**：按扩展名给类型（`application/wasm` 是 `compileStreaming` 要的），
+  ETag 和条件请求交给 R2（`onlyIf`），`cache-control: no-cache`（文件名不带内容哈希，每次重新验证，
+  没变就是 304），拒绝 `..` 和以点开头的路径。不加 COOP/COEP：页面不需要（6 节开头）。
+- **旧文件**：名字固定，所以覆盖即更新；一个旧构建有而新构建没有的文件留在桶里，页面不引用它。
+
+2026-12-08 部署在 `https://wisp.me/`：headless Chromium（经本容器的代理）3.1 秒出提示符
+（含下载约 17 MiB），`cat /etc/alpine-release` 是 3.21.3，`ls / | wc -l` 是 17，`crossOriginIsolated`
+是 false。这时页面还是解释器（AOT 进页面是另一步，39-aot.md）。
 
 ## 5. 没做的
 
