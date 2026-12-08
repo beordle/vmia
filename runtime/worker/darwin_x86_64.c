@@ -453,9 +453,10 @@ const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes
 // ---- Snapshots (core/snapshot/snapshot.h, host/darwin/snapshot_gate.h) ----------------------------
 //
 // The first process of an instance with a name has the gate. Its threads park where they reach the
-// kernel (kernel_signal_park, at the end of a system call and at a safe point), so translated code
-// polls for safe points in such a process from its start, as it does in one with several threads,
-// besides being steered there by the kick (interrupt_guest). The memory is core/mm's, at the
+// kernel (kernel_signal_park, at the end of a system call and at a safe point): the freeze kicks
+// each of them, and the kick steers one out of translated code (interrupt_guest, x86_shadow_steer),
+// so a thread that makes no system call stops too; translated code polls only where several
+// threads run, as in any process. The memory is core/mm's, at the
 // guest's own addresses (darwin_x86_memory_view); a restore maps it there again, so it fails, saying
 // where, where the restoring process has memory of its own.
 
@@ -571,8 +572,9 @@ static int restore_main(const WorkerStart *start, int snapshots) {
         failure = "cannot configure Linux x86-64 signal frames";
     if (!failure) failure = darwin_x86_shadow_init(&worker.memory, &worker.policy, &shadow_host, &worker.shadow);
     if (failure) return report(failure);
-    // Translated code polls for safe points where several threads, or the gate, may ask for one.
-    if (snapshots || threads.count > 1) reset_shadow(1);
+    // Translated code polls for safe points where several threads run (as Linux's); a lone thread
+    // the gate or a signal asks for one is steered there (interrupt_guest).
+    if (threads.count > 1) reset_shadow(1);
     darwin_guest_set_signal_engine(&signal_engine);
     linux_trace_set_mask(linux_trace_parse(start->trace));
     X86Thread *first;
@@ -644,7 +646,6 @@ int darwin_worker_main(const WorkerStart *start) {
     linux_trace_set_mask(linux_trace_parse(start->trace));
     if ((failure = darwin_x86_shadow_init(&worker.memory, &worker.policy, &shadow_host, &worker.shadow)))
         return report(failure);
-    if (snapshots) reset_shadow(1);
     darwin_guest_set_signal_engine(&signal_engine);
     darwin_x86_shadow_start(&main_thread.state, entry.value, stack.value);
     if (darwin_x86_shadow_thread_stacks(&main_thread.state, &main_thread.stacks))

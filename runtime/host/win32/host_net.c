@@ -373,13 +373,6 @@ static int take_error(KernelHostSocket socket) {
     return linux_errno_from_wsa(value);
 }
 
-static int peer_owner(KernelHostSocket socket, int *same_user, int *same_group) {
-    (void)socket;
-    (void)same_user;
-    (void)same_group;
-    return -LINUX_EOPNOTSUPP;
-}
-
 static int describe(KernelHostSocket socket, unsigned *family, unsigned *type, KernelSocketLinger *linger) {
     (void)socket;
     (void)family;
@@ -575,7 +568,6 @@ const KernelHostNet kernel_host_net = {
     .set_option = set_option,
     .apply = apply_option,
     .take_error = take_error,
-    .peer_owner = peer_owner,
     .describe = describe,
     .poll = poll_socket,
     .wait = wait_sockets,

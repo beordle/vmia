@@ -514,25 +514,6 @@ static int tcp_info(KernelHostSocket socket, void *info, uint32_t *size) {
 }
 #endif
 
-// The effective ids of the peer of a connected Unix socket. getpeereid is the BSD interface;
-// Linux reports the same through SO_PEERCRED.
-static int peer_owner(KernelHostSocket socket, int *same_user, int *same_group) {
-    uid_t uid;
-    gid_t gid;
-#ifdef SO_PEERCRED
-    struct ucred peer;
-    socklen_t size = sizeof(peer);
-    if (getsockopt((int)socket, SOL_SOCKET, SO_PEERCRED, &peer, &size)) return failure();
-    uid = peer.uid;
-    gid = peer.gid;
-#else
-    if (getpeereid((int)socket, &uid, &gid)) return failure();
-#endif
-    *same_user = uid == geteuid();
-    *same_group = gid == getegid();
-    return 0;
-}
-
 static int describe(KernelHostSocket socket, unsigned *family, unsigned *type, KernelSocketLinger *linger) {
     int fd = (int)socket;
     struct sockaddr_storage address;
@@ -806,7 +787,6 @@ const KernelHostNet kernel_host_net = {
 #ifdef __linux__
     .tcp_info = tcp_info,
 #endif
-    .peer_owner = peer_owner,
     .describe = describe,
     .poll = poll_socket,
     .wait = wait_sockets,

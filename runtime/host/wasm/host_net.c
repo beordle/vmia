@@ -168,11 +168,6 @@ static int net_apply(KernelHostSocket socket, const KernelSockApply *apply) {
 
 static int net_take_error(KernelHostSocket socket) { return socket_of(socket) ? 0 : -LINUX_EBADF; }
 
-static int net_peer_owner(KernelHostSocket socket, int *same_user, int *same_group) {
-    (void)socket, (void)same_user, (void)same_group;
-    return -LINUX_EOPNOTSUPP;
-}
-
 static int net_describe(KernelHostSocket socket, unsigned *family, unsigned *type, KernelSocketLinger *linger) {
     NullSocket *s = socket_of(socket);
     if (!s) return -LINUX_EBADF;
@@ -232,7 +227,6 @@ const KernelHostNet kernel_host_net = {
     .set_option = net_set_option,
     .apply = net_apply,
     .take_error = net_take_error,
-    .peer_owner = net_peer_owner,
     .describe = net_describe,
     .poll = net_poll,
     .wait = net_wait,

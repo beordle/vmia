@@ -163,9 +163,6 @@ typedef struct KernelHostNet {
     int (*take_error)(KernelHostSocket socket);
     // Optional: Linux's struct tcp_info, a Linux host's own (at most *size bytes; *size set).
     int (*tcp_info)(KernelHostSocket socket, void *info, uint32_t *size);
-    // Whether the peer of a connected AF_UNIX socket runs as this process's user and group: 0,
-    // -ENOTCONN, or another error (-EOPNOTSUPP where the host has no such sockets).
-    int (*peer_owner)(KernelHostSocket socket, int *same_user, int *same_group);
     // A socket the host had before (inherited): its Linux family, type and SO_LINGER.
     int (*describe)(KernelHostSocket socket, unsigned *family, unsigned *type, KernelSocketLinger *linger);
 

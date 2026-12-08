@@ -52,8 +52,6 @@ enum {
     KERNEL_BROKER_AUDIO_SELECT = 12,
     // HOLD with a second reply handle, whose last close also retires the hold.
     KERNEL_BROKER_HOLD_GUARDED = 13,
-    // Replace the transport of a guarded hold. The new native handle travels with the request.
-    KERNEL_BROKER_REPLACE_GUARDED = 14,
     // Connect the description `handle` (kernel_broker_socket_key) through the instance's proxy:
     // a KernelDialRequest (core/net/dialer.h) follows the request. The reply says the dial
     // started; its end comes in the description's shared socket state.
@@ -155,9 +153,6 @@ int kernel_broker_hold_add(KernelBrokerHolds *holds, int64_t own, int64_t *id);
 // RELEASE served in the broker's own process: what it lets go of when its copy of the instance's
 // state drops a message that carried a hold (a dead process's queue).
 int kernel_broker_hold_release(KernelBrokerHolds *holds, const KernelBrokerHost *host, void *context, int64_t id);
-// Takes ownership of replacement on success and closes the previous handle.
-int kernel_broker_hold_replace(KernelBrokerHolds *holds, const KernelBrokerHost *host, void *context,
-                               int64_t id, int64_t replacement);
 
 // A request as the requester sends it.
 KernelBrokerRequest kernel_broker_request(unsigned operation, int64_t process, int64_t handle);
