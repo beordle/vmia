@@ -15,8 +15,17 @@
 #   registers         at a breakpoint, xmm0 and st0 hold what the program put there (the SSE and
 #                     x87 state, from the XSAVE area), fctrl is FNINIT's; rdi set by gdb is the
 #                     exit code the program then exits with
+#   threads           a program of two threads (one counts in memory, the other waits for it, then
+#                     spins until a flag is set): at a breakpoint in the second, gdb lists both,
+#                     the counting one stands still (all-stop), its registers are its own, a step of
+#                     it is its step (the stop is reported for it, at the next instruction), and
+#                     the flag set by gdb lets the program exit
 #   fork              a shell forks and runs a program that exits 1: the child does not take the
 #                     session (gdb sees the shell's exit 0, not the child's), the output is native
+#   window-fork       in a guest window (--debug window=chunked) a fork makes the child in the same
+#                     host process: a program forks and both run through a breakpoint; only the
+#                     parent stops (fork's result in rbx is the child's pid, never 0), and gdb sees
+#                     the parent, which waits for the child, exit
 # With lldb (LLDB, else lldb on PATH): step, as lldb does it.
 #
 # Exits 77 when neither is there. Prints a line per case; exits 0 when all pass.
@@ -64,15 +73,27 @@ start() { # name vmia-arguments...
     done
 }
 
+# The guest, once its debugger is done: it has 10 s to end, then it is killed (a failed case can
+# leave it running or stopped).
+finish() {
+    i=0
+    while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 100 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    kill -9 "$pid" 2>/dev/null || :
+    wait "$pid" || :
+}
+
 # gdb's commands against the server; its transcript is OUT/NAME.log.
 with_gdb() { # gdb -ex arguments...
     timeout 120 "$gdb" -batch -nx -ex "target remote 127.0.0.1:$port" "$@" </dev/null >"$out/$name.log" 2>&1 || true
-    wait "$pid" || true
+    finish
 }
 
 with_lldb() { # lldb -o/-k arguments...
     timeout 120 "$lldb" -b -o "gdb-remote 127.0.0.1:$port" "$@" </dev/null >"$out/$name.log" 2>&1 || true
-    wait "$pid" || true
+    finish
 }
 
 # Each LINE must be in OUT/NAME.log.
@@ -116,12 +137,25 @@ EOF
     chmod +x "$1"
 }
 
+# The registers and threads cases read gdb's transcript: values printed as "$N = V", one a line.
+values() { # log
+    sed -n 's/^\$[0-9]* = //p' "$1"
+}
+
 mkdir -p "$out/bin"
 # mov eax, 0x42; xor ebx, ebx; mov rcx, [rbx] (faults at 0x40000007f); ud2
 program "$out/bin/crash" b84200000031db488b0b0f0b
 # movabs rax, 0x1122334455667788; movq xmm0, rax; fld1; xor edi, edi;
 # mov eax, 60 (at 0x40000008b); syscall: exit(rdi)
 program "$out/bin/registers" 48b8887766554433221166480f6ec0d9e831ffb83c0000000f05
+# r15 = mmap(64 KiB); clone(CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
+# CLONE_SYSVSEM, r15 + 64 KiB). The new thread: inc qword [r15] (at 0x4000000d8); jmp back. The
+# first: wait until [r15] >= 1000; nop (at 0x4000000c7); spin while [r15 + 8] == 0; exit_group(0).
+program "$out/bin/threads" \
+    31ffbe00000100ba0300000041ba2200000049c7c0ffffffff4531c9b8090000000f054989c7488db000000100bf000f050031d24531d24531c0b8380000000f054885c0741a49813fe803000072f79049837f080074f931ffb8e70000000f0549ff07ebfb
+# rbx = fork(); nop (at 0x400000082); the child: exit(3); the parent: wait4(-1), exit_group(0).
+program "$out/bin/forks" \
+    b8390000000f054889c3904885db750cbf03000000b83c0000000f05bfffffffff31f631d24531d2b83d0000000f0531ffb8e70000000f05
 
 if [ -n "$gdb" ]; then
     if start step --root "$rootfs" /bin/busybox echo vdebug-ok; then
@@ -150,6 +184,35 @@ if [ -n "$gdb" ]; then
             '[Inferior 1 (Remote target) exited with code 07]' || :
     fi
 
+    if start threads --root "$rootfs" -v "$out/bin:/vdebug:ro" /vdebug/threads; then
+        with_gdb -ex 'break *0x4000000c7' -ex 'c' -ex 'info threads' \
+            -ex 'p *(long *)$r15' -ex 'shell sleep 0.3' -ex 'p *(long *)$r15' \
+            -ex 'delete' -ex 'thread 2' -ex 'p/x $rip' -ex 'si' -ex 'p $_thread' -ex 'p/x $rip' \
+            -ex 'thread 1' -ex 'set var *(long *)($r15 + 8) = 1' -ex 'c'
+        # The values: the counter twice, the counting thread's rip, the thread that stepped, its rip.
+        if ! values "$out/threads.log" | python3 -c '
+import sys
+v = sys.stdin.read().split()
+if len(v) != 5: sys.exit("%d values, not 5" % len(v))
+loop = (0x4000000d8, 0x4000000db)
+if int(v[0]) < 1000 or v[0] != v[1]: sys.exit("the counting thread ran on while stopped: %s, %s" % (v[0], v[1]))
+if int(v[2], 16) not in loop: sys.exit("thread 2 is not in its loop: %s" % v[2])
+if v[3] != "2": sys.exit("the step was reported for thread %s" % v[3])
+if int(v[4], 16) not in loop or v[4] == v[2]: sys.exit("thread 2 did not step: %s, then %s" % (v[2], v[4]))
+' 2>"$out/threads.why"; then
+            echo "threads: FAILED ($(cat "$out/threads.why"))"
+            sed 's/^/    /' "$out/threads.log" | tail -n 30
+            failed=1
+        elif [ "$(grep -cE '^[* ] +[0-9]+ +Thread ' "$out/threads.log")" -ne 2 ]; then
+            echo "threads: FAILED (info threads does not list two threads)"
+            sed 's/^/    /' "$out/threads.log" | tail -n 30
+            failed=1
+        else
+            expect threads "the exit" 'Breakpoint 1, 0x00000004000000c7' \
+                '[Inferior 1 (Remote target) exited normally]' || :
+        fi
+    fi
+
     if start fork --root "$rootfs" /bin/busybox sh -c '/bin/busybox false; echo forked-ok'; then
         with_gdb -ex 'c'
         if [ "$(cat "$out/fork.out")" != forked-ok ]; then
@@ -158,6 +221,18 @@ if [ -n "$gdb" ]; then
             failed=1
         else
             expect fork "the exit" '[Inferior 1 (Remote target) exited normally]' || :
+        fi
+    fi
+
+    if start window-fork --debug window=chunked --root "$rootfs" -v "$out/bin:/vdebug:ro" /vdebug/forks; then
+        with_gdb -ex 'break *0x400000082' -ex 'c' -ex 'p $rbx' -ex 'c' -ex 'p $rbx' -ex 'c'
+        if values "$out/window-fork.log" | grep -qx 0; then
+            echo "window-fork: FAILED (the child, in the same host process, stopped)"
+            sed 's/^/    /' "$out/window-fork.log" | tail -n 30
+            failed=1
+        else
+            expect window-fork "the parent's stop and exit" 'Breakpoint 1, 0x0000000400000082' \
+                '[Inferior 1 (Remote target) exited normally]' || :
         fi
     fi
 fi

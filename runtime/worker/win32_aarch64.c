@@ -149,7 +149,7 @@ static KernelTask *task_of_state(AArch64ThreadState *state) { return &((WinThrea
 
 static void fatal_signal(uint64_t guest_pc, uint64_t address, int signal, const char *reason) __attribute__((noreturn));
 static void fatal_signal(uint64_t guest_pc, uint64_t address, int signal, const char *reason) {
-    gdb_rsp_on_exit(signal); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
+    gdb_rsp_on_exit(NULL, signal); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
     fatal_stop(guest_pc, address, 128 + signal, reason);
 }
 
@@ -536,7 +536,7 @@ static void dump_stats_if_enabled(void) {
 // reports that it has ended.
 // Mirror: worker/win32_x86_64.c:exit_process
 static _Noreturn void exit_process(unsigned status) {
-    gdb_rsp_on_exit((int)(status & 0xff) << 8); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
+    gdb_rsp_on_exit(NULL, (int)(status & 0xff) << 8); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
     dump_stats_if_enabled();
     kernel_ptable_begin_exit(&win_engine.instance.local.processes, win_engine.process.pid);
     guest_fd_table_close_all(&win_engine.files);
@@ -718,8 +718,7 @@ static int run_main_thread(WinThread *main_thread, const WindowsWorkerOptions *o
     win_engine.started = 1;
     uint64_t pc = main_thread->start_pc;
     if (gdb_rsp_active()) {
-        aarch64_shadow_gdb_stop_locked(win_engine.shadow, &main_thread->arch, &pc, 5, 0,
-                                       kernel_gettid(&main_thread->guest.task));
+        aarch64_shadow_gdb_stop_locked(win_engine.shadow, &main_thread->arch, &pc, 5, 0, &main_thread->guest.task);
     }
     uintptr_t shadow_entry = aarch64_shadow_enter_locked(win_engine.shadow, &main_thread->arch, pc);
     ReleaseSRWLockExclusive(&win_engine.lock);

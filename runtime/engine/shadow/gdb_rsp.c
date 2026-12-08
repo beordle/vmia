@@ -3,6 +3,9 @@
 #include "gdb_rsp.h"
 #include "core/host_rsp.h"
 #include "core/host_sync.h"
+#include "core/linux_errno.h"
+#include "core/task/sys_signal.h"
+#include "core/task/task.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -24,6 +27,13 @@ typedef enum {
 
 _Atomic int gdb_rsp_enabled;
 
+// A thread of the stopped process as the debugger sees it: its id, and its registers (a
+// GuestContext: the stopping thread's own, or a parked thread's task->regs).
+typedef struct {
+    int32_t tid;
+    void *ctx;
+} StoppedThread;
+
 static struct {
     // One thread talks to the debugger at a time: a thread that stops while another is stopped
     // waits here, and the debugger sees its stop after the first goes on.
@@ -37,10 +47,18 @@ static struct {
     uint64_t page_size;
     const GuestMemory *memory;
     const GdbRspArchOps *arch;
-    GdbRspInvalidateFn invalidate_locked;
+    GdbRspEngineOps ops;
     void *engine;
+    // The guest process the session debugs: the one whose thread stopped first.
+    const struct KernelProcess *process;
+    // The step, and the thread that takes it.
     VdebugMode mode;
     uint64_t step_pc;
+    _Atomic int32_t step_tid;
+    // While stopped: the process's threads, the stopping one first (kernel_debug_threads); the
+    // one whose registers g, G, p and P read and write (Hg), and the one s steps (Hc).
+    StoppedThread *threads;
+    size_t thread_count, thread_capacity, selected, resumed;
     uint64_t breakpoints[VDEBUG_MAX_BREAKPOINTS];
     size_t breakpoint_count;
 } g_rsp = {
@@ -157,9 +175,9 @@ static int recv_packet(char *buf, size_t cap) {
 }
 
 static void invalidate_page_of(uint64_t pc) {
-    if (g_rsp.invalidate_locked) {
+    if (g_rsp.ops.invalidate_locked) {
         uint64_t mask = g_rsp.page_size - 1;
-        g_rsp.invalidate_locked(g_rsp.engine, pc & ~mask, (size_t)g_rsp.page_size);
+        g_rsp.ops.invalidate_locked(g_rsp.engine, pc & ~mask, (size_t)g_rsp.page_size);
     }
 }
 
@@ -199,9 +217,10 @@ static int remove_breakpoint(uint64_t addr) {
     return -1;
 }
 
-static void set_step_mode(VdebugMode mode, uint64_t pc) {
+static void set_step_mode(VdebugMode mode, uint64_t pc, int32_t tid) {
     g_rsp.mode = mode;
     g_rsp.step_pc = pc;
+    atomic_store_explicit(&g_rsp.step_tid, tid, memory_order_relaxed);
     atomic_store_explicit(&g_rsp.step_active, mode != VDEBUG_RUN ? 1 : 0, memory_order_release);
 }
 
@@ -214,8 +233,8 @@ static void format_stop_reply(char *out, size_t cap, int signal_num, int is_swbr
     }
 }
 
-int gdb_rsp_init(int port, const GuestMemory *memory, const GdbRspArchOps *arch,
-                 GdbRspInvalidateFn invalidate_locked, void *engine, uint64_t page_size, int diagnostic_fd) {
+int gdb_rsp_init(int port, const GuestMemory *memory, const GdbRspArchOps *arch, const GdbRspEngineOps *ops,
+                 void *engine, uint64_t page_size, int diagnostic_fd) {
     if (port <= 0 || port > 65535 || !arch) return -1;
     if (g_rsp.forked) return -1;
     if (gdb_rsp_host_listen(port, diagnostic_fd) != 0) return -1;
@@ -226,18 +245,27 @@ int gdb_rsp_init(int port, const GuestMemory *memory, const GdbRspArchOps *arch,
     g_rsp.no_ack = 0;
     g_rsp.memory = memory;
     g_rsp.arch = arch;
-    g_rsp.invalidate_locked = invalidate_locked;
+    g_rsp.ops = ops ? *ops : (GdbRspEngineOps){0};
     g_rsp.engine = engine;
+    g_rsp.process = NULL;
     g_rsp.page_size = page_size ? page_size : 4096;
-    g_rsp.mode = VDEBUG_RUN;
-    g_rsp.step_pc = 0;
+    set_step_mode(VDEBUG_RUN, 0, 0);
     g_rsp.breakpoint_count = 0;
     atomic_store_explicit(&g_rsp.step_active, 0, memory_order_release);
     atomic_store_explicit(&gdb_rsp_enabled, 1, memory_order_release);
     return 0;
 }
 
-void gdb_rsp_set_engine(void *engine) { g_rsp.engine = engine; }
+static int32_t tid_of(const struct KernelTask *task) { return task ? task->tid : 1; }
+
+// Whether `task` is one of the session's process's threads (any, before the first stop).
+static int of_session(const struct KernelTask *task) {
+    return !task || !g_rsp.process || task->process == g_rsp.process;
+}
+
+void gdb_rsp_set_engine(void *engine, const struct KernelTask *task) {
+    if (of_session(task)) g_rsp.engine = engine;
+}
 
 const DebugOptionInfo gdb_rsp_debug_options[] = {
     {"gdb", "PORT", "serve GDB/LLDB on 127.0.0.1:PORT; the guest waits for it before its first instruction"},
@@ -260,12 +288,17 @@ void gdb_rsp_fork_child(void) {
     // and says nothing on them.
     gdb_rsp_host_forget();
     g_rsp.breakpoint_count = 0;
-    set_step_mode(VDEBUG_RUN, 0);
+    set_step_mode(VDEBUG_RUN, 0, 0);
     atomic_store_explicit(&gdb_rsp_enabled, 0, memory_order_release);
 }
 
 int gdb_rsp_step_active(void) {
     return atomic_load_explicit(&g_rsp.step_active, memory_order_acquire);
+}
+
+int gdb_rsp_stepping(const struct KernelTask *task) {
+    return gdb_rsp_step_active() && of_session(task) &&
+           atomic_load_explicit(&g_rsp.step_tid, memory_order_relaxed) == tid_of(task);
 }
 
 void gdb_rsp_translate_params(uint64_t unit, const uint64_t **breakpoints, size_t *breakpoint_count,
@@ -288,25 +321,25 @@ void gdb_rsp_translate_params(uint64_t unit, const uint64_t **breakpoints, size_
     }
 }
 
-int gdb_rsp_before_enter_context(void *ctx, uint64_t *pc, int32_t tid) {
-    if (!gdb_rsp_active()) return 0;
+int gdb_rsp_before_enter_context(void *ctx, uint64_t *pc, struct KernelTask *task) {
+    if (!gdb_rsp_active() || !gdb_rsp_stepping(task)) return 0;
     if (g_rsp.mode == VDEBUG_STEP_EXECUTED) {
         uint64_t old_step_pc = g_rsp.step_pc;
-        set_step_mode(VDEBUG_RUN, 0);
+        set_step_mode(VDEBUG_RUN, 0, 0);
         invalidate_page_of(old_step_pc);
-        gdb_rsp_stop_context(ctx, pc, 5, 0, tid);
+        gdb_rsp_stop_context(ctx, pc, 5, 0, task);
         return 1;
     }
     if (g_rsp.mode == VDEBUG_OVER_BP_EXECUTED) {
         uint64_t old_step_pc = g_rsp.step_pc;
-        set_step_mode(VDEBUG_RUN, 0);
+        set_step_mode(VDEBUG_RUN, 0, 0);
         invalidate_page_of(old_step_pc);
     }
     return 0;
 }
 
-void gdb_rsp_after_enter_locked(void) {
-    if (!gdb_rsp_active()) return;
+void gdb_rsp_after_enter_locked(struct KernelTask *task) {
+    if (!gdb_rsp_active() || !gdb_rsp_stepping(task)) return;
     if (g_rsp.mode == VDEBUG_STEP_ARMED) {
         g_rsp.mode = VDEBUG_STEP_EXECUTED;
     } else if (g_rsp.mode == VDEBUG_OVER_BP_ARMED) {
@@ -314,20 +347,99 @@ void gdb_rsp_after_enter_locked(void) {
     }
 }
 
+// ---- The process's threads, while stopped ----------------------------------------------------------
+
+static void add_thread(int32_t tid, void *ctx) {
+    if (g_rsp.thread_count == g_rsp.thread_capacity) {
+        size_t capacity = g_rsp.thread_capacity ? g_rsp.thread_capacity * 2 : 16;
+        StoppedThread *threads = realloc(g_rsp.threads, capacity * sizeof(*threads));
+        if (!threads) return; // the debugger does not see this one
+        g_rsp.threads = threads;
+        g_rsp.thread_capacity = capacity;
+    }
+    g_rsp.threads[g_rsp.thread_count++] = (StoppedThread){.tid = tid, .ctx = ctx};
+}
+
+// kernel_debug_threads's: the stopping thread's registers are the engine's (`stopping`).
+static void add_parked(void *stopping, struct KernelTask *thread, GuestContext *regs) {
+    add_thread(thread->tid, regs ? (void *)regs : stopping);
+}
+
+// The index of thread `tid` (-1: all, 0: any, as H and vCont name them: the stopping one), or -1.
+static long thread_index(long tid) {
+    if (tid <= 0) return 0;
+    for (size_t i = 0; i < g_rsp.thread_count; ++i)
+        if (g_rsp.threads[i].tid == tid) return (long)i;
+    return -1;
+}
+
 static void stop_locked(void *ctx, uint64_t *pc, int signal_num, int is_swbreak, int32_t tid);
 
-void gdb_rsp_stop_context(void *ctx, uint64_t *pc, int signal_num, int is_swbreak, int32_t tid) {
-    if (!gdb_rsp_active() || !g_rsp.arch) return;
+void gdb_rsp_stop_context(void *ctx, uint64_t *pc, int signal_num, int is_swbreak, struct KernelTask *task) {
+    if (!gdb_rsp_active() || !g_rsp.arch || !of_session(task)) return;
+    // All-stop: the others first, where they next reach the kernel; this thread waits meanwhile for
+    // another's stop (or a snapshot) going on. Without the engine's lock, which they may need.
+    int frozen = 0;
+    if (task) {
+        if (g_rsp.ops.unlock) g_rsp.ops.unlock(g_rsp.engine);
+        int error = kernel_debug_stop_others(task, ctx);
+        if (g_rsp.ops.lock) g_rsp.ops.lock(g_rsp.engine);
+        if (error == -LINUX_EINTR) return; // the thread ends: another's execve or exit_group
+        frozen = !error;
+    }
     kernel_mutex_lock(&g_rsp.stop_lock);
-    // The session may have ended while this thread waited (the debugger detached).
-    if (gdb_rsp_active()) stop_locked(ctx, pc, signal_num, is_swbreak, tid);
+    // The session may have ended while this thread waited (the debugger detached), or the
+    // breakpoint it stopped at gone (the debugger removed it at another thread's stop).
+    if (gdb_rsp_active() && (!is_swbreak || gdb_rsp_has_breakpoint(*pc))) {
+        if (task && !g_rsp.process) g_rsp.process = task->process;
+        g_rsp.thread_count = 0;
+        if (frozen) kernel_debug_threads(task, add_parked, ctx);
+        else add_thread(tid_of(task), ctx);
+        g_rsp.selected = g_rsp.resumed = 0;
+        if (g_rsp.thread_count) stop_locked(ctx, pc, signal_num, is_swbreak, tid_of(task));
+        g_rsp.thread_count = 0;
+    }
     kernel_mutex_unlock(&g_rsp.stop_lock);
+    if (frozen) {
+        if (g_rsp.ops.unlock) g_rsp.ops.unlock(g_rsp.engine);
+        kernel_debug_resume_others(task);
+        if (g_rsp.ops.lock) g_rsp.ops.lock(g_rsp.engine);
+    }
+}
+
+// The debugger's s, c or vCont: every thread goes on; one, if named, takes a step. vCont's
+// actions are each "s", "S sig", "c" or "C sig", for the thread after ':' or, without one, for the
+// rest: a step for a thread steps it (the others continue, as GDB's all-stop asks), and a step
+// without one steps the thread Hc chose (the stopping one unless it chose another). The signal of
+// S and C is not delivered. The stopping thread steps over a breakpoint it stopped at.
+static void resume(void *ctx, uint64_t *pc, const char *pkt) {
+    long step = -1; // the index of the thread that steps
+    if (pkt[0] == 's' || pkt[0] == 'S') step = (long)g_rsp.resumed;
+    for (const char *action = !strncmp(pkt, "vCont;", 6) ? pkt + 5 : NULL; action && *action == ';';
+         action = strchr(action + 1, ';')) {
+        if (action[1] != 's' && action[1] != 'S') continue;
+        const char *colon = strchr(action, ':'), *next = strchr(action + 1, ';');
+        if (!colon || (next && colon > next)) step = (long)g_rsp.resumed;
+        else step = thread_index(strtol(colon + 1, NULL, 16));
+        break;
+    }
+    *pc = g_rsp.arch->get_pc(ctx);
+    if (step >= 0) {
+        uint64_t step_pc = g_rsp.arch->get_pc(g_rsp.threads[step].ctx);
+        set_step_mode(VDEBUG_STEP_ARMED, step_pc, g_rsp.threads[step].tid);
+        invalidate_page_of(step_pc);
+    } else if (gdb_rsp_has_breakpoint(*pc)) {
+        set_step_mode(VDEBUG_OVER_BP_ARMED, *pc, g_rsp.threads[0].tid);
+        invalidate_page_of(*pc);
+    } else {
+        set_step_mode(VDEBUG_RUN, 0, 0);
+    }
 }
 
 static void stop_locked(void *ctx, uint64_t *pc, int signal_num, int is_swbreak, int32_t tid) {
     if (g_rsp.mode != VDEBUG_RUN) {
         uint64_t old_step_pc = g_rsp.step_pc;
-        set_step_mode(VDEBUG_RUN, 0);
+        set_step_mode(VDEBUG_RUN, 0, 0);
         invalidate_page_of(old_step_pc);
     }
     int was_connected = gdb_rsp_host_connected();
@@ -397,17 +509,31 @@ static void stop_locked(void *ctx, uint64_t *pc, int signal_num, int is_swbreak,
             snprintf(reply, sizeof(reply), "QC%x", (unsigned)tid);
             send_packet(reply);
         } else if (!strcmp(pkt, "qfThreadInfo")) {
-            snprintf(reply, sizeof(reply), "m%x", (unsigned)tid);
+            size_t used = 0;
+            reply[used++] = 'm';
+            for (size_t i = 0; i < g_rsp.thread_count && used + 12 < sizeof(reply); ++i)
+                used += (size_t)snprintf(reply + used, sizeof(reply) - used, "%s%x", i ? "," : "",
+                                         (unsigned)g_rsp.threads[i].tid);
+            reply[used] = '\0';
             send_packet(reply);
         } else if (!strcmp(pkt, "qsThreadInfo")) {
             send_packet("l");
-        } else if (pkt[0] == 'H') {
-            send_packet("OK");
+        } else if (pkt[0] == 'H' && (pkt[1] == 'g' || pkt[1] == 'c')) {
+            long index = thread_index(strtol(pkt + 2, NULL, 16));
+            if (index < 0) {
+                send_packet("E01");
+            } else {
+                if (pkt[1] == 'g') g_rsp.selected = (size_t)index;
+                else g_rsp.resumed = (size_t)index;
+                send_packet("OK");
+            }
+        } else if (pkt[0] == 'T') {
+            send_packet(thread_index(strtol(pkt + 1, NULL, 16)) >= 0 ? "OK" : "E01");
         } else if (!strcmp(pkt, "g")) {
-            arch->read_all_regs(ctx, reply, sizeof(reply));
+            arch->read_all_regs(g_rsp.threads[g_rsp.selected].ctx, reply, sizeof(reply));
             send_packet(reply);
         } else if (pkt[0] == 'G') {
-            if (arch->write_all_regs(ctx, pkt + 1) == 0) {
+            if (arch->write_all_regs(g_rsp.threads[g_rsp.selected].ctx, pkt + 1) == 0) {
                 *pc = arch->get_pc(ctx);
                 send_packet("OK");
             } else {
@@ -415,7 +541,7 @@ static void stop_locked(void *ctx, uint64_t *pc, int signal_num, int is_swbreak,
             }
         } else if (pkt[0] == 'p') {
             unsigned regno = (unsigned)strtoul(pkt + 1, NULL, 16);
-            if (arch->read_reg(ctx, regno, reply, sizeof(reply)) == 0) send_packet(reply);
+            if (arch->read_reg(g_rsp.threads[g_rsp.selected].ctx, regno, reply, sizeof(reply)) == 0) send_packet(reply);
             else send_packet("E01");
         } else if (pkt[0] == 'P') {
             char *eq = strchr(pkt + 1, '=');
@@ -423,7 +549,7 @@ static void stop_locked(void *ctx, uint64_t *pc, int signal_num, int is_swbreak,
                 send_packet("E01");
             } else {
                 unsigned regno = (unsigned)strtoul(pkt + 1, NULL, 16);
-                if (arch->write_reg(ctx, regno, eq + 1) == 0) {
+                if (arch->write_reg(g_rsp.threads[g_rsp.selected].ctx, regno, eq + 1) == 0) {
                     *pc = arch->get_pc(ctx);
                     send_packet("OK");
                 } else {
@@ -458,7 +584,7 @@ static void stop_locked(void *ctx, uint64_t *pc, int signal_num, int is_swbreak,
                 if (decode_hex_bytes(colon + 1, tmp, len) == 0 &&
                     guest_memory_prefix(g_rsp.memory, (GuestAddress){addr}, len, GUEST_WRITE) == len) {
                     memcpy(guest_memory_data(g_rsp.memory, addr), tmp, len);
-                    if (g_rsp.invalidate_locked && len > 0) g_rsp.invalidate_locked(g_rsp.engine, addr, len);
+                    if (g_rsp.ops.invalidate_locked && len > 0) g_rsp.ops.invalidate_locked(g_rsp.engine, addr, len);
                     send_packet("OK");
                 } else {
                     send_packet("E01");
@@ -486,25 +612,14 @@ static void stop_locked(void *ctx, uint64_t *pc, int signal_num, int is_swbreak,
             }
         } else if (!strcmp(pkt, "vCont?")) {
             send_packet("vCont;c;C;s;S");
-        } else if (pkt[0] == 's' || !strncmp(pkt, "vCont;s", 7) || !strncmp(pkt, "vCont;S", 7)) {
-            *pc = arch->get_pc(ctx);
-            set_step_mode(VDEBUG_STEP_ARMED, *pc);
-            invalidate_page_of(*pc);
-            return;
-        } else if (pkt[0] == 'c' || !strncmp(pkt, "vCont;c", 7) || !strncmp(pkt, "vCont;C", 7)) {
-            *pc = arch->get_pc(ctx);
-            if (gdb_rsp_has_breakpoint(*pc)) {
-                set_step_mode(VDEBUG_OVER_BP_ARMED, *pc);
-                invalidate_page_of(*pc);
-            } else {
-                set_step_mode(VDEBUG_RUN, 0);
-            }
+        } else if (pkt[0] == 's' || pkt[0] == 'c' || pkt[0] == 'C' || pkt[0] == 'S' || !strncmp(pkt, "vCont;", 6)) {
+            resume(ctx, pc, pkt);
             return;
         } else if (pkt[0] == 'D') {
             send_packet("OK");
             gdb_rsp_host_close_client();
             while (g_rsp.breakpoint_count > 0) remove_breakpoint(g_rsp.breakpoints[0]);
-            set_step_mode(VDEBUG_RUN, 0);
+            set_step_mode(VDEBUG_RUN, 0, 0);
             atomic_store_explicit(&gdb_rsp_enabled, 0, memory_order_release);
             return;
         } else if (pkt[0] == 'k') {
@@ -516,8 +631,8 @@ static void stop_locked(void *ctx, uint64_t *pc, int signal_num, int is_swbreak,
     }
 }
 
-void gdb_rsp_on_exit(int status) {
-    if (!gdb_rsp_active()) return;
+void gdb_rsp_on_exit(const struct KernelProcess *process, int status) {
+    if (!gdb_rsp_active() || (process && g_rsp.process && process != g_rsp.process)) return;
     kernel_mutex_lock(&g_rsp.stop_lock);
     if (gdb_rsp_host_connected()) {
         char reply[16];

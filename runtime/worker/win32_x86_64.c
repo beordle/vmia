@@ -1678,7 +1678,7 @@ static int end_alone_signal(KernelProcess *process, int signal) {
 // old program is gone or a fault the guest cannot take: the host process with it, unless the process
 // ends alone. Called with the thread's locks held (the SIGNAL class at least).
 static _Noreturn void die(KernelTask *task, int signal) {
-    gdb_rsp_on_exit(signal); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
+    gdb_rsp_on_exit(task->process, signal); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
     if (!ends_alone(worker_process(task->process))) task->process->host->proc->default_action(signal);
     kernel_process_end_request(task->process, signal);
     kernel_process_end_apply(task->process);
@@ -2076,7 +2076,7 @@ static void dump_shadow_stats_if_enabled(WorkerProcess *self) {
 // together with the final CPU times when the job reports that this process has ended.
 static _Noreturn void exit_process(KernelTask *task, unsigned status) {
     WorkerProcess *self = worker_process(task->process);
-    gdb_rsp_on_exit((int)(status & 0xff) << 8);
+    gdb_rsp_on_exit(task->process, (int)(status & 0xff) << 8);
     dump_shadow_stats_if_enabled(self);
     kernel_lock_acquire(task, KSYS_LOCK_ALL);
     kernel_ptable_begin_exit(&worker.instance.local.processes, self->process.pid);

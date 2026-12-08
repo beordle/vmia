@@ -288,7 +288,7 @@ int aarch64_shadow_find(AArch64ShadowSpace *engine, uintptr_t host_pc, uint64_t 
 // Starts vdebug GDB/LLDB RSP debugging on 127.0.0.1:port and exposes stop helper.
 int aarch64_shadow_gdb_init(AArch64ShadowSpace *engine, int port, int diagnostic_fd);
 void aarch64_shadow_gdb_stop_locked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t *guest_pc,
-                                    int signal_num, int is_swbreak, int32_t tid);
+                                    int signal_num, int is_swbreak, KernelTask *task);
 // The guest address of a fault of the guest instruction at `guest_pc` that the host reported at
 // host address `host_address`, with the thread's registers in `state` as they were before the
 // instruction (a safe point's): without a guest window, `host_address`; in one, the guest address
