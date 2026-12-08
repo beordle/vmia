@@ -128,6 +128,9 @@ typedef struct {
     bool publish;      // -p
     bool detach;       // -d
     bool exec;         // vmia exec: one more process in a running instance (instance_exec)
+    // --egress ws:// and wss://: connections as streams of a Wisp relay, which the host opens
+    // (KernelHostNet.connect_relay; refactor/40-wisp.md).
+    bool relay_egress;
     bool gui, audio, serial;
 } RunHost;
 

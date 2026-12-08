@@ -298,6 +298,9 @@ deny                                    every non-local destination refused (ENE
 socks5://[USER[:PASSWORD]@]HOST:PORT    every non-local destination through this server
 http://[USER[:PASSWORD]@]HOST:PORT      every non-local TCP destination through this HTTP proxy's
                                         CONNECT; UDP refused (ENETUNREACH)
+ws://HOST[:PORT]/[PATH], wss://...      every non-local TCP destination as a stream of this Wisp
+                                        relay; UDP refused (ENETUNREACH); the WebAssembly host's
+                                        only (40-wisp.md)
 ```
 
 `HOST` is a numeric IPv4 address or a bracketed IPv6 one; `USER` and `PASSWORD` may use `%XX`
@@ -312,7 +315,8 @@ AppContainer its network capabilities unless the setting is `deny`
 well as the handler refusing it. Every host reads the same variables, `ELFRUN_EGRESS` and
 `ELFRUN_DNS` (the Windows launcher's `--egress` and `--dns` take precedence over them), and
 without DNS rules a proxy setting gets the same default everywhere (`kernel_egress_set_dns`, DNS
-below): `localhost answer:127.0.0.1,::1; fake-ip`, so the proxy resolves the guest's names; `""`
+below): `localhost answer:127.0.0.1,::1; fake-ip`, so the proxy resolves the guest's names (a Wisp
+relay's default is `localhost answer:127.0.0.1,::1; remote:8.8.8.8/tcp`, 40-wisp.md section 4); `""`
 asks for no rules. A richer handler (per-destination rules) implements `KernelEgress` itself; nothing in
 `core/net/socket.c` assumes the configured one.
 
