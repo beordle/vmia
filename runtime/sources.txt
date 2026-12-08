@@ -224,6 +224,13 @@ host/posix/dialer_host.c
 [host-wasm]
 include host/wasm
 host/wasm/host_sync.c
+host/wasm/memory.c
+host/wasm/host_net.c
+host/wasm/wake.c
+host/wasm/events.c
+host/wasm/guest_stdio.c
+host/wasm/host_memory.c
+host/wasm/host_system.c
 
 [host-win32]
 include host/win32

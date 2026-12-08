@@ -358,8 +358,8 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 
 ### 8.2 文件
 
-- **第一版：rootfs 整个预载进内存。**`core/fs/imagefs` 读的就是内存里的 ELFROOT 包（"imagefs reads them in place, never copies or changes them and does no I/O of its own"，`core/fs/imagefs.h`）；Alpine 的 minirootfs 压缩后约 3 MB。可写的部分用 core 已有的 tmpfs 加 overlayfs。这样文件路径全部同步，不用"停下、之后重做"。
-- **第二版：异步文件。**rootfs 按块流式读取（WebVM 按 128 KB 一块从网上取，缓存进 IndexedDB，[WebVM 2.0](https://labs.leaningtech.com/blog/webvm-20)），和挂载本机文件夹（第 2 节）一起做，用的是同一个机制：文件路径上的"停下、之后重做"，以及 `indexfs` 填目录、打开文件时的异步来源。
+- **第一版：rootfs 整个预载进内存。**`core/fs/imagefs` 经数据源 `KernelImageSource`（`core/fs/imagefs.h`，18-path-resolution 第 9 节）读 ELFROOT 包；第一种源就是整个包在 wasm 内存里（嵌入方用 `runtime/tools/pack_rootfs.py` 打包，加载时拷进 `vmia.wasm` 的内存），原生宿主照旧把映射的包作源（`kernel_imagefs_init`），不经源的拷贝。头、记录表和字符串池常驻内存，文件内容和链接目标经源读（`kernel_imagefs_open`）。Alpine 的 minirootfs 打成包约 8 MB。可写的部分用 core 已有的 tmpfs 加 overlayfs。这样文件路径全部同步，不用"停下、之后重做"。
+- **第二版：异步文件。**rootfs 按块流式读取（WebVM 按 128 KB 一块从网上取，缓存进 IndexedDB，[WebVM 2.0](https://labs.leaningtech.com/blog/webvm-20)），和挂载本机文件夹（第 2 节）一起做，用的是同一个机制：文件路径上的"停下、之后重做"，以及 `indexfs` 填目录、打开文件时的异步来源。对 imagefs 来说接口已经是这一版的：一个按块取的源实现 `KernelImageSource.read`，对没到的块回 `-EAGAIN` 并给等待队列；还要做的是让文件读和装载器的读在这里停下（第 7 节），以及开头部分（记录表和字符串池）先整段取到。
 - 本机文件夹是 `core/fs/hostfs` 下层的又一个"目录文件系统"实现，和 `host/posix/dir_fs.h`、`host/win32/dir_fs.h` 并列；属主、权限、FIFO 和 socket 的标记文件都由 hostfs 补，不用重写。
 - 持久化：tmpfs 和 overlay 的内容定期存进 OPFS，或者整个实例拍快照（第 9 节）。
 
@@ -443,7 +443,7 @@ M2 停在这里：前端和解释器已经和 CPU 逐条对照过（37 第 8 节
 
 1. **x87**（37 第 10 节）。Alpine 的 busybox 一遇到浮点就用它：musl 的 `printf`/`strtod` 用 `long double`，`sleep 0.2`、`printf %.3f`、awk 的数字、`dd` 今天在解释器下以 SIGILL 结束（`FILD`、`FLD m64`、`FMULP`、`FSTP`、`FISTP`、`FLDCW`/`FNSTCW`、`FUCOMI` 一类）。要 80 位扩展精度的软件实现（按控制字的精度和舍入），加进差分测试的模板；`ls / | wc -l` 本身用不到。
 2. **wasm 的 worker**（`worker/wasm32_x86_64.c`，读 `RunSpec`，不读命令行）：一个 guest 线程的执行循环就是 `host/linux/interp_x86_64.c` 的 `interp_resume` 去掉宿主信号——wasm 里访存不会出宿主错，内存走 `IrMemory` 的回调或带界检查的直通区（guest 地址按第 4.1 节放进 wasm 内存的低 4 GiB，`delta` 是 wasm 内存里的基址）；系统调用经分发器返回 `KernelSliceEnd`，由 `kernel_sched_run`（`core/sched/sched.h`）在一个宿主线程上轮转全部 guest 线程，停下的调用之后重做（第 7 节）。
-3. **`host/wasm` 的其余原语**：今天只有锁和时钟（`host_sync.c`）。还要地址空间提供者（第 4 节）、`KernelSchedHost.idle`、文件（第 8.2 节）、标准输入输出和退出码，按第 8.1 节的导入接口由嵌入方实现（Node 里是一小段 JS）。
+3. **`host/wasm` 的其余原语**：已有锁和时钟（`host_sync.c`）、地址空间（`memory.c`：每个进程一块线性窗口，映射是拷贝，没有页保护和共享映射）、tmpfs 的内存对象（`host_memory.c`）、`Host` 表（`host_system.c`：就地等待即 bug；中断是下一个安全点停下）、epoll/eventfd（`events.c`，core 的实现）、标准输入输出（`guest_stdio.c`：core 的管道，由 worker 倒给嵌入方）、空网络（`host_net.c`）和唤醒（`wake.c`）。还要 worker 把它们接起来，以及嵌入方。
 4. **定时器线程**：已做。`core/task/timer.c` 在 M:1 下是调度器时间队列的条目，中继是字监视（`36-scheduler.md` 第 3 节），1:1 照旧开线程，到期和投递是同一份代码。
 5. **预载的 rootfs**：嵌入方把 Alpine minirootfs 的 tar 交给 worker，在 core 的内存文件系统（tmpfs 或 indexfs）里展开成只读的根；不经宿主文件系统。
 6. **一个宿主进程里的多个 guest 进程**（`ls / | wc -l` 的管道就要 fork 两次）：`tools/globals.txt` 里 scope 为 `process` 的全局（`epoll.c` 的 `sleeping_holds`、`file_lock.c` 的 `table`、`fuse/dev.c` 的 `devices`、`lease.c` 的 `mine`、`perf.c` 的两个、`sysvipc.c` 的 `legacy`）要改成每个 guest 进程一份（22-single-process；全表在 `tools/globals.txt`）；fork 在 wasm 里没有写时复制，是把父进程的 guest 内存拷进新的一块（另一个实例的内存，或同一块内存里的另一个区域），进程表、管道和等待表留在共享的 core 里。
