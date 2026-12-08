@@ -18,7 +18,6 @@
 #include "instance_jobs.h"
 #include "instance_shared.h"
 #include "proxy_fs.h"
-#include "unix_message.h"
 #include "../posix/host_events.h"
 #include "../../abi/guest_abi.h"
 #include "../../core/errno_map.h"
@@ -574,62 +573,6 @@ static void broken_pipe(void) {
     kernel_signal_post(process, kernel_current, HOST_SIGNAL_THREAD, &info);
 }
 
-// The host name of a Unix socket's guest path (GuestSockets.local_path), which the launcher keeps
-// for the instance (local_namespace.h). A path is resolved through the mount table to a directory
-// of one of the launcher's mounts and a path below it; an abstract name ("@name") goes as it is.
-// Returns 0 or a host errno, as socket.c expects.
-static int local_socket_path(enum GuestLocalOperation op, int socket, const char *path, char *name) {
-    RootfsRequest request = {.nodes = {{-1, 0}, {-1, 0}}, .paths = {path, ""}, .socket = socket};
-    RootfsReply reply;
-    int file = -1, error;
-    if (op == GUEST_LOCAL_NAME) {
-        request.query = ROOTFS_SOCKET_NAME;
-        request.socket = -1;
-        error = rootfs_call(task.broker, &request, &reply, &file);
-        if (!error && strlen(reply.path) >= GUEST_UNIX_PATH) error = ENAMETOOLONG;
-        if (!error) strcpy(name, reply.path);
-    } else {
-        request.query = op == GUEST_LOCAL_BIND ? ROOTFS_SOCKET_BIND : ROOTFS_SOCKET_CONNECT;
-        KernelPath resolved;
-        if (path[0] == '@') {
-            error = rootfs_call(task.broker, &request, &reply, &file);
-        } else if ((error = kernel_path_resolve(&current()->kernel_files, KERNEL_AT_FDCWD, path,
-                                                op == GUEST_LOCAL_BIND ? KERNEL_PATH_ENTRY : KERNEL_PATH_FOLLOW,
-                                                &resolved))) {
-            error = rootfs_host_error(error);
-        } else {
-            const ProxyFs *fs = kernel_hostfs_lower_of(resolved.mount->ops, resolved.mount->fs, &proxy_fs_hostfs);
-            if (!fs) error = ENOENT; // only the launcher's directories hold sockets
-            else {
-                request.nodes[0] = (RootfsNode){(int)(intptr_t)resolved.node.handle, fs->mount};
-                request.paths[0] = resolved.rest;
-                error = rootfs_call(task.broker, &request, &reply, &file);
-            }
-            kernel_path_release(&resolved);
-        }
-    }
-    if (file >= 0) close(file);
-    return error;
-}
-
-// A socket at a path of the launcher's directories is the launcher's by that path; anywhere else
-// (tmpfs, an overlay of them) it is a node of the guest's own, by its inode.
-static int local_socket_by_path(const KernelMount *mount) {
-    return kernel_hostfs_lower_of(mount->ops, mount->fs, &proxy_fs_hostfs) != NULL;
-}
-
-static int local_socket_inode(enum GuestLocalOperation op, int socket, const char *path, uint64_t dev, uint64_t ino) {
-    char key[34];
-    snprintf(key, sizeof(key), "%016llx:%016llx", (unsigned long long)dev, (unsigned long long)ino);
-    RootfsRequest request = {.query = op == GUEST_LOCAL_BIND ? ROOTFS_SOCKET_BIND_INODE : ROOTFS_SOCKET_CONNECT_INODE,
-                             .paths = {path, key}, .socket = socket, .nodes = {{-1, 0}, {-1, 0}}};
-    RootfsReply reply;
-    int file;
-    int error = rootfs_call(task.broker, &request, &reply, &file);
-    if (file >= 0) close(file);
-    return error;
-}
-
 static int memfd_create_guest(uint64_t name_addr, uint64_t flags) {
     // Allow MFD_CLOEXEC(1) | MFD_ALLOW_SEALING(2) | MFD_NOEXEC_SEAL(8) | MFD_EXEC(16).
     if (flags & ~UINT64_C(0x1b)) return -LINUX_EINVAL;
@@ -799,8 +742,6 @@ int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, 
     kernel_wake_set_receiver(&shared_instance.wake, kernel_signal_relay, &root.process);
     root.sockets = (GuestSockets){.memory = memory, .files = &root.files, .unlock = kernel_block_begin_current,
                                   .lock = kernel_block_end_current,
-                                  .local_path = local_socket_path, .local_inode = local_socket_inode,
-                                  .local_by_path = local_socket_by_path,
                                   .kernel_files = &root.kernel_files};
     host_events_init_with_fd(&root.files, darwin_io_hooks, darwin_file_poll_fd);
     darwin_files_init(&(DarwinFileHost){.table = &root.files, .block = darwin_io_hooks, .broker = broker,
@@ -1854,19 +1795,7 @@ static int64_t futex_guest(KernelTask *caller, const uint64_t args[6]) {
     return darwin_futex_tid(current()->memory, args, thread ? (uint32_t)thread->tid : 0);
 }
 
-static int import_unix_file(int fd, mode_t mode, GuestFdResource *resource) {
-    if (S_ISCHR(mode)) return darwin_character_file(fd, resource);
-    if (S_ISREG(mode)) return darwin_native_file(fd, resource);
-    if (S_ISFIFO(mode)) return darwin_stream_file(fd, resource);
-    close(fd);
-    return -LINUX_EOPNOTSUPP;
-}
-
 static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint64_t args[6]) {
-    if (op == GUEST_SENDMSG || op == GUEST_RECVMSG) {
-        const GuestFdResource *resource = guest_fd_get(&current()->files, (int)(uint32_t)args[0]);
-        if (resource && guest_socket_is_local(*resource)) return darwin_unix_message(&current()->sockets, op, args, import_unix_file);
-    }
     if (op >= GUEST_SOCKET && op <= GUEST_SENDMMSG) return guest_socket_operation(&current()->sockets, op, args);
     switch (op) {
     case GUEST_MSYNC:
