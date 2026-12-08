@@ -106,6 +106,9 @@ int kernel_files_set_root(KernelFiles *files, const KernelMount *mount, KernelOp
 
 int kernel_files_init(KernelFiles *files, GuestFdTable *table, GuestMachine machine,
                       const KernelBlockHooks *block);
+struct KernelProcess;
+// The descriptor table of `process` (KernelProcess.files), or NULL where it has no files.
+GuestFdTable *kernel_process_fds(const struct KernelProcess *process);
 // The machine of the process `files` is of, which its first program decides once its file is
 // found (as Linux's personality, which load_elf_binary sets): the flags of open and fcntl are that
 // machine's.

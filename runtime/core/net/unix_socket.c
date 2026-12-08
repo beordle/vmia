@@ -1277,10 +1277,10 @@ static int64_t do_accept(UnixFile *file, const GuestSockets *sockets, const uint
 static int64_t unix_socket_call(void *obj, const struct GuestSockets *sockets, unsigned operation,
                                 const uint64_t args[6]) {
     UnixFile *file = obj;
-    switch ((GuestOperation)operation) {
-    case GUEST_BIND: return do_bind(file, sockets, args[1], args[2]);
-    case GUEST_CONNECT: return do_connect(file, sockets, args[1], args[2]);
-    case GUEST_LISTEN: {
+    switch ((KernelSocketCall)operation) {
+    case KSOCK_BIND: return do_bind(file, sockets, args[1], args[2]);
+    case KSOCK_CONNECT: return do_connect(file, sockets, args[1], args[2]);
+    case KSOCK_LISTEN: {
         KernelUnixCredentials credentials;
         kernel_unix_credentials(&credentials, 0);
         int backlog = (int)(int32_t)args[1];
@@ -1290,22 +1290,22 @@ static int64_t unix_socket_call(void *obj, const struct GuestSockets *sockets, u
         }
         return kernel_unix_listen(file->view, file->ref, backlog, &credentials);
     }
-    case GUEST_ACCEPT4: return do_accept(file, sockets, args);
-    case GUEST_GETSOCKNAME: case GUEST_GETPEERNAME: {
+    case KSOCK_ACCEPT4: return do_accept(file, sockets, args);
+    case KSOCK_GETSOCKNAME: case KSOCK_GETPEERNAME: {
         KernelUnixName name;
-        int error = kernel_unix_name(file->view, file->ref, operation == GUEST_GETPEERNAME, &name);
+        int error = kernel_unix_name(file->view, file->ref, operation == KSOCK_GETPEERNAME, &name);
         return error ? error : write_name(sockets, args[1], args[2], &name, 0);
     }
-    case GUEST_SHUTDOWN: return kernel_unix_shutdown(file->view, file->ref, (int)(int32_t)args[1]);
-    case GUEST_SETSOCKOPT: return set_option(file, sockets, args);
-    case GUEST_GETSOCKOPT: return get_option(file, sockets, args);
-    case GUEST_SENDTO: {
+    case KSOCK_SHUTDOWN: return kernel_unix_shutdown(file->view, file->ref, (int)(int32_t)args[1]);
+    case KSOCK_SETSOCKOPT: return set_option(file, sockets, args);
+    case KSOCK_GETSOCKOPT: return get_option(file, sockets, args);
+    case KSOCK_SENDTO: {
         GuestIOVec vector = {.base = {args[1]}, .length = args[2] > INT32_MAX ? INT32_MAX : args[2]};
         return send_message(file, sockets, &vector, 1, (size_t)vector.length, args[4], (uint32_t)args[5], 0, 0,
                             (unsigned)args[3]);
     }
-    case GUEST_SENDMSG: return unix_sendmsg(file, sockets, args[1], (uint32_t)args[2], NULL);
-    case GUEST_RECVFROM: {
+    case KSOCK_SENDMSG: return unix_sendmsg(file, sockets, args[1], (uint32_t)args[2], NULL);
+    case KSOCK_RECVFROM: {
         unsigned flags = (unsigned)args[3];
         if (flags & LINUX_MSG_OOB) return -LINUX_EINVAL;
         GuestIOVec vector = {.base = {args[1]}, .length = args[2] > INT32_MAX ? INT32_MAX : args[2]};
@@ -1321,7 +1321,7 @@ static int64_t unix_socket_call(void *obj, const struct GuestSockets *sockets, u
         if ((flags & LINUX_MSG_TRUNC) && file->type != KERNEL_UNIX_STREAM) return transfer.info.length;
         return result;
     }
-    case GUEST_RECVMSG: return receive_message(file, sockets, args[1], (unsigned)args[2]);
+    case KSOCK_RECVMSG: return receive_message(file, sockets, args[1], (unsigned)args[2]);
     default: return -LINUX_EOPNOTSUPP;
     }
 }

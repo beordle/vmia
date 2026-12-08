@@ -31,12 +31,12 @@ int kernel_inprocess_end_signal(KernelInprocess *inprocess, KernelProcess *proce
 
 // A new process for `task` (its pid `pid`): the host's empty one, with a copy of the state of the
 // process `task` runs for. 0 or a negative errno with nothing left.
-static int new_child(KernelInprocess *inprocess, KernelTask *task, const GuestHost *host, int32_t pid, uint64_t flags,
+static int new_child(KernelInprocess *inprocess, KernelTask *task, int32_t pid, uint64_t flags,
                      KernelInprocessChild *child) {
     const KernelInprocessOps *ops = inprocess->ops;
     int error = ops->process_new(inprocess->context, task, child);
     if (error) return error;
-    error = kernel_process_fork_state(task, host, child->process, child->task, child->files, child->kernel_files, flags);
+    error = kernel_process_fork_state(task, child->process, child->task, child->files, child->kernel_files, flags);
     if (error) {
         ops->process_release(inprocess->context, child);
         return error;
@@ -66,11 +66,11 @@ static int64_t start(KernelInprocess *inprocess, KernelInprocessChild *child, in
     return thread;
 }
 
-int64_t kernel_inprocess_fork(KernelInprocess *inprocess, KernelTask *task, const GuestHost *host,
-                              const KernelCloneArgs *request, int32_t pid) {
+int64_t kernel_inprocess_fork(KernelInprocess *inprocess, KernelTask *task, const KernelCloneArgs *request,
+                              int32_t pid) {
     const KernelInprocessOps *ops = inprocess->ops;
     KernelInprocessChild child = {0};
-    int error = new_child(inprocess, task, host, pid, request->flags, &child);
+    int error = new_child(inprocess, task, pid, request->flags, &child);
     if (error) return error;
     MmSpace from = ops->space(inprocess->context, task->process), to = ops->space(inprocess->context, child.process);
     error = mm_fork_copy(&to, &from);
@@ -88,11 +88,11 @@ int64_t kernel_inprocess_fork(KernelInprocess *inprocess, KernelTask *task, cons
     return inprocess->host;
 }
 
-int64_t kernel_inprocess_exec(KernelInprocess *inprocess, KernelTask *task, const GuestHost *host,
-                              const KernelExec *exec, void *program) {
+int64_t kernel_inprocess_exec(KernelInprocess *inprocess, KernelTask *task, const KernelExec *exec,
+                              void *program) {
     const KernelInprocessOps *ops = inprocess->ops;
     KernelInprocessChild child = {0};
-    int error = new_child(inprocess, task, host, task->process->pid, 0, &child);
+    int error = new_child(inprocess, task, task->process->pid, 0, &child);
     if (error) return error;
     // Past the point of no return: the new program replaces the vfork child's.
     KernelItimerState real; // which execve keeps

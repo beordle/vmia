@@ -377,7 +377,7 @@ worker 和 engine 不再按 syscall 号决定加什么锁。现在 Windows 的 `
 | --- | --- |
 | `core/linux.c` 的两个大 `switch` | `abi/*/syscall_table.c` 的号表，加 `core/sys_*.c` 的处理函数 |
 | `linux_aarch64_syscall`、`linux_x86_64_syscall` | `kernel_syscall` |
-| `GuestHost`、`GuestOperation` | 删除 |
+| `GuestHost`、`GuestOperation` | 删除（已完成：内存类操作进 `Host.mem`（`HostMem`），clone、fork、execve、futex、`arch_prctl`、线程基址、资源限制进 `Host.task`（`HostTask`），`events` 进 `Host.events`；描述符表和 sockets 在 `KernelProcess.files`、`KernelProcess.sockets`） |
 | `HostHal` | `Host` 接口族 |
 | `core/vfs.c` 的 `kernel_vfs_try_*` | `core/fs/` 下的 `KernelFsOps` 实现（已完成；入口暂留给未迁移的宿主） |
 | `macos/darwin_guest.c`（2772 行） | 语义进 `core/sys_*.c`；宿主部分进 `host/darwin/` |

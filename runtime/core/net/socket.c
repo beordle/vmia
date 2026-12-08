@@ -4750,18 +4750,18 @@ static int tcp_connect_retry(SocketObject *socket) {
 }
 
 static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource resource,
-                                NativeSocket handle, GuestOperation op, const uint64_t args[6]) {
+                                NativeSocket handle, KernelSocketCall op, const uint64_t args[6]) {
     SocketObject *object = resource.metadata;
     struct sockaddr_storage address = {0};
     SocketLength size = sizeof(address);
     uint32_t capacity;
     int error;
     switch (op) {
-    case GUEST_BIND: case GUEST_CONNECT: {
+    case KSOCK_BIND: case KSOCK_CONNECT: {
         Instance *instance = loopback_of(object);
         uint16_t family = 0;
         unsigned refusal = object->state->listening ? 0 : atomic_load(&object->state->tcp_refusal);
-        if ((instance || socket_is_udp(object) || refusal) && op == GUEST_CONNECT && args[2] >= sizeof(family) &&
+        if ((instance || socket_is_udp(object) || refusal) && op == KSOCK_CONNECT && args[2] >= sizeof(family) &&
             !read_value(sockets, args[1], &family, sizeof(family)) && family == 0) {
             if (refusal) {
                 tcp_disconnect_refusal(object, instance, refusal);
@@ -4771,16 +4771,16 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
         }
         error = read_address(sockets, args[1], (uint32_t)args[2], &address, &size);
         if (error) return error;
-        if (op == GUEST_CONNECT && socket_is_tcp(object)) {
+        if (op == KSOCK_CONNECT && socket_is_tcp(object)) {
             error = tcp_connect_retry(object);
             if (error != CONNECT_DIRECTLY) return error;
         }
-        if (instance && op == GUEST_BIND) return loopback_bind_guest(object, instance, &address);
+        if (instance && op == KSOCK_BIND) return loopback_bind_guest(object, instance, &address);
         if (instance) {
             error = loopback_connect(sockets, resource, instance, &address);
             if (error != LOOPBACK_OUTSIDE) return error;
         }
-        if (op == GUEST_CONNECT) {
+        if (op == KSOCK_CONNECT) {
             if (socket_is_tcp(object)) {
                 error = tcp_activate_transport(object);
                 if (error) return error;
@@ -4803,7 +4803,7 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
         object->state->tcp_refused_local = (KernelNetSockaddr){0};
         return 0;
     }
-    case GUEST_LISTEN: {
+    case KSOCK_LISTEN: {
         if (object->state->connected_stream || object->state->connecting ||
             tcp_refusal_active(atomic_load(&object->state->tcp_refusal)))
             return -LINUX_EINVAL;
@@ -4819,14 +4819,14 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
         kernel_host_ready_refresh(&object->readiness);
         return 0;
     }
-    case GUEST_ACCEPT4: return accept_guest(sockets, resource, args);
-    case GUEST_GETSOCKNAME: case GUEST_GETPEERNAME: {
+    case KSOCK_ACCEPT4: return accept_guest(sockets, resource, args);
+    case KSOCK_GETSOCKNAME: case KSOCK_GETPEERNAME: {
         error = output_capacity(sockets, args[2], LINUX_INET6_BYTES, &capacity);
         if (error) return error;
-        if (op == GUEST_GETSOCKNAME && object->state->tcp_refused_local.port)
+        if (op == KSOCK_GETSOCKNAME && object->state->tcp_refused_local.port)
             return write_endpoint(sockets, object, args[1], args[2], capacity, &object->state->tcp_refused_local);
         const SocketEgress *egress = object->egress;
-        if (op == GUEST_GETPEERNAME) {
+        if (op == KSOCK_GETPEERNAME) {
             if (udp_zero_peer(object)) return -LINUX_ENOTCONN;
             if (egress && object->type == LINUX_STREAM && egress->state != EGRESS_READY) return -LINUX_ENOTCONN;
             unsigned dial = dial_state(object);
@@ -4847,10 +4847,10 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
         }
         if (loopback_of(object)) {
             KernelNetSockaddr name;
-            error = loopback_name(object, op == GUEST_GETPEERNAME, &name);
+            error = loopback_name(object, op == KSOCK_GETPEERNAME, &name);
             return error ? error : write_endpoint(sockets, object, args[1], args[2], capacity, &name);
         }
-        if (op == GUEST_GETSOCKNAME && socket_is_udp(object)) {
+        if (op == KSOCK_GETSOCKNAME && socket_is_udp(object)) {
             int native_family = object->family == LINUX_AF_INET ? AF_INET : AF_INET6;
             error = host_socket_udp_local((uintptr_t)handle, native_family, &address, sizeof(address));
             if (error < 0) return error;
@@ -4861,24 +4861,24 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
             }
             return write_address(sockets, args[1], args[2], capacity, &address);
         }
-        error = op == GUEST_GETSOCKNAME ? getsockname(handle, (struct sockaddr *)&address, &size)
+        error = op == KSOCK_GETSOCKNAME ? getsockname(handle, (struct sockaddr *)&address, &size)
                                         : getpeername(handle, (struct sockaddr *)&address, &size);
         return error ? -linux_error(net_error()) : write_address(sockets, args[1], args[2], capacity, &address);
     }
-    case GUEST_SHUTDOWN:
+    case KSOCK_SHUTDOWN:
         if (args[1] > 2) return -22;
         if (socket_is_udp(object)) return udp_shutdown(object, (unsigned)args[1]);
         return shutdown(handle, (int)args[1]) ? -linux_error(net_error()) : 0;
-    case GUEST_SETSOCKOPT: case GUEST_GETSOCKOPT:
-        if (loopback_of(object) && loopback_option(sockets, object, args, op == GUEST_GETSOCKOPT, &error)) return error;
-        return socket_option(sockets, object, handle, args, op == GUEST_GETSOCKOPT);
-    case GUEST_SENDMSG: case GUEST_RECVMSG:
+    case KSOCK_SETSOCKOPT: case KSOCK_GETSOCKOPT:
+        if (loopback_of(object) && loopback_option(sockets, object, args, op == KSOCK_GETSOCKOPT, &error)) return error;
+        return socket_option(sockets, object, handle, args, op == KSOCK_GETSOCKOPT);
+    case KSOCK_SENDMSG: case KSOCK_RECVMSG:
         if (object->type != LINUX_DGRAM &&
             (object->type != LINUX_STREAM || (object->family != LINUX_AF_INET && object->family != LINUX_AF_INET6)))
             return -LINUX_EOPNOTSUPP;
-        return inet_socket_message(sockets, object, args, op == GUEST_SENDMSG, NULL);
-    case GUEST_SENDTO: case GUEST_RECVFROM: {
-        int writing = op == GUEST_SENDTO;
+        return inet_socket_message(sockets, object, args, op == KSOCK_SENDMSG, NULL);
+    case KSOCK_SENDTO: case KSOCK_RECVFROM: {
+        int writing = op == KSOCK_SENDTO;
         if (object->type == LINUX_DGRAM) return datagram(sockets, object, args, writing);
         uint64_t flags = args[3];
         // Out-of-band data goes out as the host's, whose receiver's owner gets SIGURG (core/fd/fasync.h),
@@ -4914,21 +4914,21 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
 }
 
 static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource resource,
-                                GuestOperation op, const uint64_t args[6], SocketMessageInfo *info) {
+                                KernelSocketCall op, const uint64_t args[6], SocketMessageInfo *info) {
     const KernelFileOps *ops = resource.ops;
     int flags = guest_resource_open_flags(&resource);
     if (flags >= 0 && (flags & KOPEN_PATH)) return -LINUX_EBADF;
     // A socket call on any other file (a device, a pipe, an eventfd) is ENOTSOCK, as Linux's
     // sockfd_lookup answers; a socket without the operation is EOPNOTSUPP below.
     if (!guest_socket_kernel(resource)) return -LINUX_ENOTSOCK;
-    if ((op == GUEST_GETSOCKOPT || op == GUEST_SETSOCKOPT) && args[1] == LINUX_SOL_SOCKET &&
+    if ((op == KSOCK_GETSOCKOPT || op == KSOCK_SETSOCKOPT) && args[1] == LINUX_SOL_SOCKET &&
         (args[2] == LINUX_SO_DOMAIN || args[2] == LINUX_SO_PROTOCOL)) {
         int protocol = kernel_netlink_protocol(&resource);
         return protocol < 0 ? protocol :
-               guest_socket_identity_option(sockets, args, op == GUEST_GETSOCKOPT, LINUX_AF_NETLINK, protocol);
+               guest_socket_identity_option(sockets, args, op == KSOCK_GETSOCKOPT, LINUX_AF_NETLINK, protocol);
     }
     switch (op) {
-    case GUEST_BIND: {
+    case KSOCK_BIND: {
         if (!ops->bind) return -LINUX_EOPNOTSUPP;
         unsigned char buf[128];
         uint32_t len = (uint32_t)args[2];
@@ -4936,7 +4936,7 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
         int err = read_value(sockets, args[1], buf, len);
         return err ? err : ops->bind(resource.metadata, buf, len);
     }
-    case GUEST_GETSOCKNAME: {
+    case KSOCK_GETSOCKNAME: {
         if (!ops->getsockname) return -LINUX_EOPNOTSUPP;
         uint32_t cap = 0;
         int err = output_capacity(sockets, args[2], 128, &cap);
@@ -4946,7 +4946,7 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
         err = ops->getsockname(resource.metadata, buf, &out_len);
         return err ? err : write_output(sockets, args[1], args[2], cap, buf, out_len);
     }
-    case GUEST_SENDTO: {
+    case KSOCK_SENDTO: {
         if (!ops->sendto) return -LINUX_EOPNOTSUPP;
         size_t len = (size_t)args[2];
         if (len > GUEST_STREAM_CHUNK) return -LINUX_EMSGSIZE;
@@ -4962,7 +4962,7 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
         return ops->sendto(resource.metadata, guest_memory_data(sockets->memory, args[1]),
                            len, (uint32_t)args[3], args[4] ? addr : NULL, alen);
     }
-    case GUEST_RECVFROM: {
+    case KSOCK_RECVFROM: {
         if (!ops->recvfrom) return -LINUX_EOPNOTSUPP;
         size_t len = (size_t)(args[2] > GUEST_STREAM_CHUNK ? GUEST_STREAM_CHUNK : args[2]);
         if (guest_memory_prefix(sockets->memory, (GuestAddress){args[1]}, len, GUEST_WRITE) != len)
@@ -4983,9 +4983,9 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
         }
         return n;
     }
-    case GUEST_SENDMSG:
-    case GUEST_RECVMSG: {
-        int writing = (op == GUEST_SENDMSG);
+    case KSOCK_SENDMSG:
+    case KSOCK_RECVMSG: {
+        int writing = (op == KSOCK_SENDMSG);
         if (writing ? !ops->sendto : !ops->recvfrom) return -LINUX_EOPNOTSUPP;
         GuestSocketMessage msg;
         int err = read_value(sockets, args[1], &msg, sizeof(msg));
@@ -5073,9 +5073,9 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
         kernel_call_free(tmp);
         return n;
     }
-    case GUEST_SHUTDOWN:
+    case KSOCK_SHUTDOWN:
         return ops->shutdown ? ops->shutdown(resource.metadata, (int)args[1]) : -LINUX_EOPNOTSUPP;
-    case GUEST_SETSOCKOPT:
+    case KSOCK_SETSOCKOPT:
         if (args[1] == LINUX_SOL_SOCKET && args[2] == 16 /* SO_PASSCRED */ &&
             kernel_netlink_passcred(&resource, -1) >= 0) {
             int enabled;
@@ -5086,7 +5086,7 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
             return 0;
         }
         return 0; // Tolerate SO_RCVBUF / SO_SNDBUF / NETLINK_EXT_ACK tuning on kernel sockets
-    case GUEST_GETSOCKOPT: {
+    case KSOCK_GETSOCKOPT: {
         int value = args[1] == LINUX_SOL_SOCKET && args[2] == 16 ? kernel_netlink_passcred(&resource, -1) : 0;
         if (value < 0) value = 0;
         uint32_t cap = 0;
@@ -5130,7 +5130,7 @@ static int socket_batch_check(const GuestFdResource *resource, int writing) {
     return ops && ops->socket_error && (native || ops->socket_call) ? 0 : -LINUX_ENOSYS;
 }
 
-static int socket_batch_entry(const GuestSockets *sockets, const GuestFdResource *resource, GuestOperation op,
+static int socket_batch_entry(const GuestSockets *sockets, const GuestFdResource *resource, KernelSocketCall op,
                               const uint64_t args[6], uint32_t index, uint32_t flags, SocketMessageInfo *info) {
     uint64_t address, length_address;
     if (__builtin_add_overflow(args[1], index * (uint64_t)sizeof(GuestSocketBatchEntry), &address) ||
@@ -5141,8 +5141,8 @@ static int socket_batch_entry(const GuestSockets *sockets, const GuestFdResource
     const KernelFileOps *ops = resource->ops;
     int64_t result;
     if (guest_socket_resource(*resource))
-        result = inet_socket_message(sockets, resource->metadata, entry_args, op == GUEST_SENDMSG, info);
-    else if (op == GUEST_RECVMSG)
+        result = inet_socket_message(sockets, resource->metadata, entry_args, op == KSOCK_SENDMSG, info);
+    else if (op == KSOCK_RECVMSG)
         result = ops->socket_call(resource->metadata, sockets, op, entry_args);
     else if (ops->socket_sendmsg)
         result = ops->socket_sendmsg(resource->metadata, sockets, address, flags, &info->short_send);
@@ -5162,7 +5162,7 @@ static int64_t send_socket_batch(const GuestSockets *sockets, const GuestFdResou
     uint32_t sent = 0;
     while (sent < count) {
         SocketMessageInfo info = {0};
-        error = socket_batch_entry(sockets, resource, GUEST_SENDMSG, args, sent, (uint32_t)args[3], &info);
+        error = socket_batch_entry(sockets, resource, KSOCK_SENDMSG, args, sent, (uint32_t)args[3], &info);
         if (error) break;
         ++sent;
         if (info.short_send) break;
@@ -5185,7 +5185,7 @@ static int64_t receive_socket_batch(const GuestSockets *sockets, const GuestFdRe
     KernelTimespec remaining = timeout;
     while (received < capacity) {
         SocketMessageInfo info = {0};
-        result = socket_batch_entry(sockets, resource, GUEST_RECVMSG, args, received,
+        result = socket_batch_entry(sockets, resource, KSOCK_RECVMSG, args, received,
                                     flags & ~(uint32_t)LINUX_MSG_WAITFORONE, &info);
         if (result) break;
         ++received;
@@ -5203,19 +5203,19 @@ static int64_t receive_socket_batch(const GuestSockets *sockets, const GuestFdRe
     return received;
 }
 
-int64_t guest_socket_operation(const GuestSockets *sockets, GuestOperation op, const uint64_t args[6]) {
-    KernelUnix *local = (op == GUEST_SOCKET || op == GUEST_SOCKETPAIR) && args[0] == LINUX_AF_UNIX ? unix_sockets() : NULL;
-    if (op == GUEST_SOCKET) {
+int64_t guest_socket_operation(const GuestSockets *sockets, KernelSocketCall op, const uint64_t args[6]) {
+    KernelUnix *local = (op == KSOCK_SOCKET || op == KSOCK_SOCKETPAIR) && args[0] == LINUX_AF_UNIX ? unix_sockets() : NULL;
+    if (op == KSOCK_SOCKET) {
         if (args[0] == LINUX_AF_UNIX)
             return local ? kernel_unix_socket(sockets, local, (uint32_t)args[1], (uint32_t)args[2]) : -LINUX_EAFNOSUPPORT;
         return make_socket(sockets, args[0], args[1], args[2]);
     }
-    if (op == GUEST_SOCKETPAIR) return local ? kernel_unix_socketpair(sockets, local, args) : -LINUX_EAFNOSUPPORT;
+    if (op == KSOCK_SOCKETPAIR) return local ? kernel_unix_socketpair(sockets, local, args) : -LINUX_EAFNOSUPPORT;
     KernelTimespec timeout = {0};
     int64_t started = 0;
-    if ((op == GUEST_RECVMMSG || op == GUEST_SENDMMSG) && ((uint32_t)args[3] & UINT32_C(0x80000000)))
+    if ((op == KSOCK_RECVMMSG || op == KSOCK_SENDMMSG) && ((uint32_t)args[3] & UINT32_C(0x80000000)))
         return -LINUX_EINVAL; // MSG_CMSG_COMPAT
-    if (op == GUEST_RECVMMSG) {
+    if (op == KSOCK_RECVMMSG) {
         if (args[4]) {
             int error = read_value(sockets, args[4], &timeout, sizeof(timeout));
             if (error) return error;
@@ -5230,22 +5230,22 @@ int64_t guest_socket_operation(const GuestSockets *sockets, GuestOperation op, c
     int64_t result = guest_fd_use(sockets->files, (int)(uint32_t)args[0], &file);
     if (result) return result;
     GuestFdResource resource = *guest_file_resource(file);
-    if (op == GUEST_RECVMMSG) result = receive_socket_batch(sockets, &resource, args, timeout, started);
-    else if (op == GUEST_SENDMMSG) result = send_socket_batch(sockets, &resource, args);
+    if (op == KSOCK_RECVMMSG) result = receive_socket_batch(sockets, &resource, args, timeout, started);
+    else if (op == KSOCK_SENDMMSG) result = send_socket_batch(sockets, &resource, args);
     else if (guest_socket_resource(resource)) {
         SocketObject *socket = resource.metadata;
-        int data = op == GUEST_SENDTO || op == GUEST_RECVFROM || op == GUEST_SENDMSG || op == GUEST_RECVMSG;
+        int data = op == KSOCK_SENDTO || op == KSOCK_RECVFROM || op == KSOCK_SENDMSG || op == KSOCK_RECVMSG;
         if (!data) socket_state_lock(socket);
-        int set_socket_option = op == GUEST_SETSOCKOPT && args[1] == LINUX_SOL_SOCKET;
+        int set_socket_option = op == KSOCK_SETSOCKOPT && args[1] == LINUX_SOL_SOCKET;
         NativeSocket handle = socket->handle;
-        if (op == GUEST_BIND || op == GUEST_GETSOCKNAME || op == GUEST_SETSOCKOPT || op == GUEST_GETSOCKOPT)
+        if (op == KSOCK_BIND || op == KSOCK_GETSOCKNAME || op == KSOCK_SETSOCKOPT || op == KSOCK_GETSOCKOPT)
             result = tcp_borrow_transport(socket, &handle);
         else
             result = data ? 0 : tcp_sync_transport(socket);
         int borrowed = handle != socket->handle;
         if (!result) result = socket_operation(sockets, resource, handle, op, args);
         if (borrowed) close_socket(handle);
-        if (socket_is_udp(socket) && (op == GUEST_CONNECT || (!result && set_socket_option && args[2] == 8)))
+        if (socket_is_udp(socket) && (op == KSOCK_CONNECT || (!result && set_socket_option && args[2] == 8)))
             udp_update_ingress(socket);
         if (!data) socket_state_unlock(socket);
     }

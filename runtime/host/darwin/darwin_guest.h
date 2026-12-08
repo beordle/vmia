@@ -10,7 +10,6 @@
 #include "core/snapshot/snapshot.h"
 #include "window_memory.h"
 
-extern GuestHost darwin_guest_host;
 // The process's children as the instance's table sees them (darwin_guest.c, "Host children"):
 // what the relay does at each service, which takes what it needs; and the table host's collect,
 // wait and receive (core/instance/process_table.h, KernelProcessTableHost), in a wait's call
@@ -20,7 +19,6 @@ void darwin_guest_collect_children(void);
 int darwin_guest_wait_children(KernelTask *waiter, _Atomic uint32_t *events, uint32_t seen);
 void darwin_guest_receive_child_signals(void);
 void darwin_guest_after_fork_ready(void);
-int64_t darwin_inline_child_operation(KernelTask *caller, GuestOperation op, const uint64_t args[6]);
 // The engine that runs the process's guest code (fixed_native.c for AArch64 guests, x86_engine.c for
 // x86-64 ones): the guest's architecture, and what the process asks of the engine.
 typedef struct {
@@ -40,7 +38,23 @@ typedef struct {
     // calling one is).
     void (*before_fork)(void);
     void (*after_fork)(int child);
+    // The engine's memory and task tables of the process's Host (core/host.h), NULL for this
+    // worker's own (darwin_guest_mem, darwin_guest_task), whose members an engine's may take.
+    const HostMem *mem;
+    const HostTask *task;
 } DarwinGuestEngine;
+
+// The worker's memory and task tables (core/host.h): memory in window_memory.h's space or the
+// host's own, a fork, execve, futex, limits and usage of the process; what an engine's tables take.
+extern const HostMem darwin_guest_mem;
+extern const HostTask darwin_guest_task;
+int64_t darwin_guest_memfd_create(KernelTask *task, uint64_t name, uint64_t flags);
+int64_t darwin_guest_map_file(KernelTask *task, const GuestFdResource *file, const uint64_t args[6]);
+int64_t darwin_guest_fork(KernelTask *task, const uint64_t args[6]);
+int64_t darwin_guest_execve(KernelTask *task, const uint64_t args[6]);
+int64_t darwin_guest_futex(KernelTask *task, const uint64_t args[6]);
+int64_t darwin_guest_prlimit(KernelTask *task, const uint64_t args[6]);
+int darwin_guest_usage(KernelTask *task, int who, KernelRusage *out);
 
 // A guest thread of this process, which an engine embeds in its own thread object: signals sent
 // to the thread find it by its tid (tkill), and the worker wakes it for the signals it can take.
@@ -70,10 +84,6 @@ typedef struct {
 // memory is `memory`, in `space` when window_memory.h keeps it (NULL: the engine keeps it itself, in
 // the host's own memory).
 KernelProcess *darwin_guest_process(void);
-// What the calls of `process`'s threads use (a vfork child's are core's: kernel_vfork_host): the
-// GuestHost and the sockets over its descriptors and file state.
-const GuestHost *darwin_guest_host_of(const KernelProcess *process);
-const struct GuestSockets *darwin_guest_sockets_of(const KernelProcess *process);
 
 // Several guest processes in this host process (refactor/22-single-process.md, section 15). From
 // darwin_guest_set_inprocess on (once, before the root's first program runs, with `inprocess` set up

@@ -198,38 +198,39 @@ int64_t getcpu_guest(const GuestMemory *memory, const uint64_t args[6]) {
 // splice and tee: Linux's answer for descriptors it cannot splice (EINVAL), for every pair, after
 // EBADF. Callers then copy by read and write: Go's io.Copy between sockets tries splice first and
 // takes any error but EINVAL as the copy's own (ENOSYS broke every TCP proxy written in Go).
-int64_t splice_guest(const GuestHost *host, uint64_t fd_in, uint64_t fd_out) {
-    if (!guest_fd_get(host->files, (int)(uint32_t)fd_in) || !guest_fd_get(host->files, (int)(uint32_t)fd_out))
+int64_t splice_guest(KernelTask *task, uint64_t fd_in, uint64_t fd_out) {
+    GuestFdTable *files = kernel_process_fds(task->process);
+    if (!guest_fd_get(files, (int)(uint32_t)fd_in) || !guest_fd_get(files, (int)(uint32_t)fd_out))
         return -LINUX_EBADF;
     return -LINUX_EINVAL;
 }
 
-int64_t signalfd_guest(KernelTask *task, const GuestHost *host,
-                       const uint64_t args[6], int has_flags) {
+int64_t signalfd_guest(KernelTask *task, const uint64_t args[6], int has_flags) {
     const GuestMemory *memory = task->process->memory;
     if (args[2] != sizeof(uint64_t)) return -LINUX_EINVAL;
     uint64_t mask;
     if (guest_copy_in(memory, args[1], &mask, sizeof(mask))) return -LINUX_EFAULT;
-    return kernel_signalfd(host->files, task->process, (int)(int32_t)args[0], mask, has_flags ? (unsigned)args[3] : 0);
+    return kernel_signalfd(kernel_process_fds(task->process), task->process, (int)(int32_t)args[0], mask, has_flags ? (unsigned)args[3] : 0);
 }
 
-int64_t inotify_init_guest(const GuestHost *host, uint32_t flags) {
+int64_t inotify_init_guest(KernelTask *task, uint32_t flags) {
     if (flags & ~(uint32_t)(GUEST_EVENT_NONBLOCK | GUEST_EVENT_CLOEXEC)) return -LINUX_EINVAL;
-    if (!host->events || !host->events->counter) return -LINUX_ENOSYS;
+    const GuestFdEventOps *events = task->process->host ? task->process->host->events : NULL;
+    if (!events || !events->counter) return -LINUX_ENOSYS;
     // Reuse a zero-count eventfd: pollable/epollable, read returns EAGAIN when nonblocking,
     // and cleanly satisfies Chromium's FilePathWatcher / DnsConfigServicePosix watch setup.
-    return host->events->counter(host->files, 0, flags);
+    return events->counter(kernel_process_fds(task->process), 0, flags);
 }
 
-int64_t inotify_add_watch_guest(const GuestHost *host, int fd) {
+int64_t inotify_add_watch_guest(KernelTask *task, int fd) {
     static _Atomic int next_wd = 1;
-    if (!guest_fd_get(host->files, fd)) return -LINUX_EBADF;
+    if (!guest_fd_get(kernel_process_fds(task->process), fd)) return -LINUX_EBADF;
     int wd = atomic_fetch_add_explicit(&next_wd, 1, memory_order_relaxed);
     if (wd <= 0) wd = 1;
     return wd;
 }
 
-int64_t inotify_rm_watch_guest(const GuestHost *host, int fd) {
-    if (!guest_fd_get(host->files, fd)) return -LINUX_EBADF;
+int64_t inotify_rm_watch_guest(KernelTask *task, int fd) {
+    if (!guest_fd_get(kernel_process_fds(task->process), fd)) return -LINUX_EBADF;
     return 0;
 }

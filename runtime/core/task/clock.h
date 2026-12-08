@@ -89,7 +89,7 @@ typedef struct KernelRusage {
     int64_t counters[14];
 } KernelRusage;
 enum { KERNEL_RUSAGE_SELF = 0, KERNEL_RUSAGE_CHILDREN = -1, KERNEL_RUSAGE_THREAD = 1 }; // Linux's `who`
-// The host's resource usage (GuestHost.usage) of the calling process (KERNEL_RUSAGE_SELF), its
+// The host's resource usage (HostTask.usage, core/host.h) of the calling process (KERNEL_RUSAGE_SELF), its
 // calling thread (KERNEL_RUSAGE_THREAD) or its children waited for (KERNEL_RUSAGE_CHILDREN). 0 or
 // a negative Linux errno.
 typedef int (*KernelHostUsage)(struct KernelTask *task, int who, KernelRusage *out);

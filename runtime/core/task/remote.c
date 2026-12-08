@@ -58,14 +58,15 @@ static size_t move_plain(const GuestMemory *memory, uint64_t address, unsigned c
 // is given the access through the worker's mprotect(2) for the copy, and its protection put back,
 // with the address space locked for writing meanwhile, so that no other thread sees the change; a
 // page that cannot be given it (a shared mapping of a file opened read-only, for a write) stops it.
-// `task` is the thread whose call it is, or a stand-in of its process (the relay), as GUEST_MPROTECT
-// allows (core/guest.h).
+// `task` is the thread whose call it is, or a stand-in of its process (the relay), as HostMem.protect
+// allows (core/host.h).
 static size_t move_memory(KernelTask *task, uint64_t address, unsigned char *buffer, size_t size, int write,
                           int force) {
     const GuestMemory *memory = task->process->memory;
     size_t done = move_plain(memory, address, buffer, size, write);
-    const GuestHost *host = task->process->guest_host;
-    if (!force || done == size || !host || !host->operation || !memory->page_size) return done;
+    const Host *host = task->process->host;
+    const HostMem *mem = host ? host->mem : NULL;
+    if (!force || done == size || !mem || !mem->protect || !memory->page_size) return done;
     unsigned required = write ? GUEST_WRITE : GUEST_READ;
     unsigned held = kernel_lock_widen(task, KSYS_LOCK_ALL);
     uint64_t page_mask = (uint64_t)memory->page_size - 1;
@@ -79,11 +80,9 @@ static size_t move_memory(KernelTask *task, uint64_t address, unsigned char *buf
         if (permissions & required) {
             moved = move_plain(memory, at, buffer + done, count, write);
         } else {
-            uint64_t args[6] = {page, memory->page_size, protection_of(permissions | required)};
-            if (host->operation(task, GUEST_MPROTECT, args)) break;
+            if (mem->protect(task, page, memory->page_size, protection_of(permissions | required))) break;
             moved = move_plain(memory, at, buffer + done, count, write);
-            args[2] = protection_of(permissions);
-            host->operation(task, GUEST_MPROTECT, args);
+            mem->protect(task, page, memory->page_size, protection_of(permissions));
         }
         done += moved;
         if (moved != count) break;

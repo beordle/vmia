@@ -338,7 +338,7 @@ target win32-host-tests:     core host-win32 abi-x86_64
 
 ## 4. 不在本文范围
 
-- 删除 `GuestHost`、`GuestOperation`，把两个 `switch` 并进描述表（ARCHITECTURE.md、02-context.md 2.9）。本文只做其中 core 回答 timerfd、时钟、socket 的一小步。
+- 删除 `GuestHost`、`GuestOperation`，把两个 `switch` 并进描述表（ARCHITECTURE.md、02-context.md 2.9）。本文只做其中 core 回答 timerfd、时钟、socket 的一小步；其余已在之后完成（`HostMem`、`HostTask`，23-roadmap.md）。
 - macOS 进程改用 core 的进程表（07-instance.md），之后 `worker/darwin_aarch64.c` 里的 rlimit、itimer、rusage、wait 才能删。
 - 两个 Windows worker 合成一个、按 ELF 头选 guest 架构（ARCHITECTURE.md"一个 `worker/main.c`"）。布局上 `host/win32/shadow_x86_64.c` 和 `host/win32/shadow_aarch64.c` 并列，合并时不需要再搬目录。
 - `core/` 和 `abi/` 的互相引用；`core/` 里剩下的 `_WIN32`、`__APPLE__`（06-hosts.md 6.1、6.2）。检查只防止它们变多。

@@ -66,7 +66,6 @@ static struct {
     int polling;          // the engine checks for safe points (more than one thread ever)
     int exec_pending;     // execve replaced the program: the thread starts it as the call ends
     GuestAddress exec_entry, exec_stack;
-    GuestHost host;       // darwin_guest_host, with this engine's operations first
 } worker;
 
 static _Alignas(64) X86Thread main_thread;
@@ -214,9 +213,12 @@ static void after_fork(int child) {
 // An inline vfork's execve is the AArch64 engine's only (fixed_native.c); this one forks.
 static void forked(void) {}
 
+static const HostMem host_mem;
+static const HostTask host_task;
+
 static const DarwinGuestEngine engine = {
     .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .exec = exec_program, .forked = forked,
-    .before_fork = before_fork, .after_fork = after_fork,
+    .before_fork = before_fork, .after_fork = after_fork, .mem = &host_mem, .task = &host_task,
 };
 
 // ---- Threads ----------------------------------------------------------------------------------------
@@ -237,7 +239,7 @@ static void *start_thread(void *argument) {
     return NULL;
 }
 
-// GUEST_CLONE_THREAD (core/task/sys_task.h): core writes the tid words.
+// HostTask.clone_thread (core/host.h): core writes the tid words.
 static int64_t clone_thread(KernelTask *current, const uint64_t args[6]) {
     X86Thread *parent = running();
     if (!parent || !args[1]) return -LINUX_EINVAL;
@@ -314,26 +316,73 @@ static const KernelThreadHost thread_host = {.inprocess = &no_inprocess,
 
 // ---- System calls -----------------------------------------------------------------------------------
 
-static int64_t operation(KernelTask *current, GuestOperation op, const uint64_t args[6]) {
-    switch (op) {
-    case GUEST_ARCH_PRCTL: return x86_shadow_arch_prctl(&running()->state, args[0], args[1]);
-    case GUEST_THREAD_BASES:
-        x86_shadow_thread_bases(&running()->state, (int)args[0], (uint64_t *)(uintptr_t)args[1]);
-        return 0;
-    case GUEST_CLONE_THREAD: return clone_thread(current, args);
-    case GUEST_SET_TID_ADDRESS:
-        running()->clear_tid = args[0];
-        return kernel_gettid(current);
-    case GUEST_MMAP: case GUEST_MUNMAP: case GUEST_MPROTECT: case GUEST_MREMAP: case GUEST_MSYNC:
-    case GUEST_MADVISE: case GUEST_MINCORE: case GUEST_BRK:
-        return darwin_x86_memory_call(&worker.space, darwin_guest_host.files, op, args);
-    default: return darwin_guest_host.operation(current, op, args);
-    }
-}
+// The engine's part of the process's Host (core/host.h, DarwinGuestEngine.mem and .task): its address
+// space (memory_x86_64.h) and its threads' registers; the rest is darwin_guest.c's.
 
-static int mmap_noreplace_collision(const uint64_t args[6]) {
+static MmSpace guest_space(void) { return darwin_x86_memory_view(&worker.space); }
+
+static int64_t mem_map(KernelTask *task, const uint64_t args[6]) {
+    return darwin_x86_map(&worker.space, kernel_process_fds(task->process), args);
+}
+static int64_t mem_unmap(KernelTask *task, uint64_t address, uint64_t size) {
+    (void)task;
+    MmSpace space = guest_space();
+    return mm_unmap(&space, address, size);
+}
+static int64_t mem_protect(KernelTask *task, uint64_t address, uint64_t size, uint64_t prot) {
+    (void)task;
+    MmSpace space = guest_space();
+    return mm_protect(&space, address, size, prot);
+}
+static int64_t mem_remap(KernelTask *task, const uint64_t args[6]) {
+    (void)task;
+    return darwin_x86_remap(&worker.space, args);
+}
+static int64_t mem_advise(KernelTask *task, uint64_t address, uint64_t size, uint64_t advice) {
+    (void)task;
+    MmSpace space = guest_space();
+    return mm_advise(&space, address, size, advice);
+}
+static int64_t mem_mincore(KernelTask *task, uint64_t address, uint64_t size, uint64_t vector) {
+    (void)task;
+    MmSpace space = guest_space();
+    return mm_mincore(&space, address, size, vector);
+}
+static int64_t mem_sync(KernelTask *task, uint64_t address, uint64_t size, uint64_t flags) {
+    (void)task;
+    MmSpace space = guest_space();
+    return mm_sync(&space, address, size, flags);
+}
+static uint64_t mem_brk(KernelTask *task, uint64_t address) {
+    (void)task;
+    return darwin_x86_brk(&worker.space, address);
+}
+static int mem_noreplace_collision(KernelTask *task, const uint64_t args[6]) {
+    (void)task;
     return darwin_x86_mmap_noreplace_collision(&worker.space, args);
 }
+
+static int64_t task_set_tid_address(KernelTask *task, uint64_t address) {
+    thread_of_task(task)->clear_tid = address; // core/ answers with the guest tid
+    return 0;
+}
+static int64_t task_arch_prctl(KernelTask *task, uint64_t code, uint64_t address) {
+    return x86_shadow_arch_prctl(&thread_of_task(task)->state, code, address);
+}
+static void task_thread_bases(KernelTask *task, int set, uint64_t bases[2]) {
+    x86_shadow_thread_bases(&thread_of_task(task)->state, set, bases);
+}
+
+static const HostMem host_mem = {
+    .map = mem_map, .unmap = mem_unmap, .protect = mem_protect, .remap = mem_remap, .advise = mem_advise,
+    .mincore = mem_mincore, .sync = mem_sync, .brk = mem_brk, .noreplace_collision = mem_noreplace_collision,
+    .map_file = darwin_guest_map_file, .memfd_create = darwin_guest_memfd_create,
+};
+static const HostTask host_task = {
+    .clone_thread = clone_thread, .fork = darwin_guest_fork, .execve = darwin_guest_execve,
+    .futex = darwin_guest_futex, .set_tid_address = task_set_tid_address, .arch_prctl = task_arch_prctl,
+    .thread_bases = task_thread_bases, .prlimit = darwin_guest_prlimit, .usage = darwin_guest_usage,
+};
 
 // A fork child goes on where its parent's call returns: with the stack and TLS clone gave it.
 static void fork_child_returns(X86Thread *thread, const GuestSyscall *call, GuestContext *regs) {
@@ -363,7 +412,7 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
         .regs = &regs,
     };
     kernel_current = task;
-    GuestSyscallResult result = linux_x86_64_syscall(task, &worker.host, &call);
+    GuestSyscallResult result = linux_x86_64_syscall(task, &call);
     if (forked_child) {
         forked_child = 0;
         fork_child_returns(thread, &call, &regs);
@@ -570,9 +619,6 @@ int darwin_worker_main(const WorkerStart *start) {
     worker.threads = 1;
     if (darwin_guest_init(&worker.memory, NULL, WORKER_BROKER_FD, &engine, restoring))
         return report("cannot initialize the guest process");
-    worker.host = darwin_guest_host;
-    worker.host.operation = operation;
-    worker.host.mmap_noreplace_collision = mmap_noreplace_collision;
     KernelProcess *process = darwin_guest_process();
     if (restoring) return restore_main(start, snapshots);
     if (kernel_signal_set_cpu(process, &worker.model)) return report("cannot configure Linux x86-64 signal frames");

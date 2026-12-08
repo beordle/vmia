@@ -149,8 +149,7 @@ static void check_classes(void) {
 
 static unsigned held_in_call, held_in_sleep;
 
-static int64_t record_operation(KernelTask *task, GuestOperation op, const uint64_t args[6]) {
-    (void)op, (void)args;
+static int64_t record(KernelTask *task) {
     held_in_call = task->locks_held;
     kernel_block_begin_current();
     held_in_sleep = task->locks_held;
@@ -158,14 +157,25 @@ static int64_t record_operation(KernelTask *task, GuestOperation op, const uint6
     return 0;
 }
 
+static int64_t record_map(KernelTask *task, const uint64_t args[6]) {
+    (void)args;
+    return record(task);
+}
+
+static int64_t record_range(KernelTask *task, uint64_t address, uint64_t size, uint64_t flags) {
+    (void)address, (void)size, (void)flags;
+    return record(task);
+}
+
 static KernelProcess process;
 static GuestMemory memory = {.page_size = 4096};
-static const GuestHost host = {.operation = record_operation};
+static const HostMem mem = {.map = record_map, .protect = record_range, .sync = record_range};
+static const Host host = {.mem = &mem};
 
 static unsigned dispatched(uint64_t number, KernelTask *task) {
     held_in_call = held_in_sleep = 0xff;
     GuestSyscall call = {.number = number};
-    GuestSyscallResult result = linux_x86_64_syscall(task, &host, &call);
+    GuestSyscallResult result = linux_x86_64_syscall(task, &call);
     CHECK_EQ(result.value, 0);
     CHECK_EQ(held_in_sleep, 0);
     CHECK_EQ(task->locks_held, held_in_call);
@@ -174,55 +184,65 @@ static unsigned dispatched(uint64_t number, KernelTask *task) {
     return held_in_call;
 }
 
-static int mmap_collision(const uint64_t args[6]) {
-    CHECK_EQ(kernel_current->locks_held, KERNEL_HELD_MM_READ);
+// The locks a call of a process without files holds as it returns: it fails (ENOSYS), and its
+// class is all that is left to see.
+static unsigned held_failing(uint64_t number, KernelTask *task) {
+    GuestSyscall call = {.number = number};
+    CHECK_EQ(linux_x86_64_syscall(task, &call).value, -LINUX_ENOSYS);
+    unsigned held = task->locks_held;
+    kernel_lock_release(task);
+    return held;
+}
+
+static int mmap_collision(KernelTask *task, const uint64_t args[6]) {
+    CHECK_EQ(task->locks_held, KERNEL_HELD_MM_READ);
     return args[0] == 0x10000;
 }
 
 static void check_noreplace_dispatch(KernelTask *task) {
-    static const GuestHost probe_host = {
-        .operation = record_operation,
-        .mmap_noreplace_collision = mmap_collision,
-    };
+    static const HostMem probe_mem = {.map = record_map, .noreplace_collision = mmap_collision};
+    static const Host probe_host = {.mem = &probe_mem};
+    task->process->host = &probe_host;
     GuestSyscall call = {
         .number = 9,
         .args = {0x10000, 4096, 3, LINUX_MAP_FIXED_NOREPLACE | LINUX_MAP_ANONYMOUS | MAP_PRIVATE},
     };
     held_in_call = 0;
-    CHECK_EQ(linux_x86_64_syscall(task, &probe_host, &call).value, -LINUX_EEXIST);
+    CHECK_EQ(linux_x86_64_syscall(task, &call).value, -LINUX_EEXIST);
     CHECK_EQ(held_in_call, 0);
     CHECK_EQ(task->locks_held, KERNEL_HELD_MM_READ);
     kernel_lock_release(task);
 
     call.args[0] = 0x20000;
-    CHECK_EQ(linux_x86_64_syscall(task, &probe_host, &call).value, 0);
+    CHECK_EQ(linux_x86_64_syscall(task, &call).value, 0);
     CHECK_EQ(held_in_call, KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES | KERNEL_HELD_SIGNALS);
     CHECK_EQ(task->locks_held, held_in_call);
     kernel_lock_release(task);
+    task->process->host = &host;
 }
 
 static void check_dispatch(void) {
-    process = (KernelProcess){.machine = GUEST_X86_64, .memory = &memory};
+    process = (KernelProcess){.machine = GUEST_X86_64, .host = &host, .memory = &memory};
     kernel_locks_init(&process.locks);
     KernelTask task = {.process = &process};
     kernel_task_link(&task); // in its process: what its calls have to do is known (core/task/observe.h)
     // sched_yield is core's alone (a host primitive, core/host_sync.h) and holds nothing.
     GuestSyscall yield = {.number = 24};
-    CHECK_EQ(linux_x86_64_syscall(&task, &host, &yield).value, 0);
+    CHECK_EQ(linux_x86_64_syscall(&task, &yield).value, 0);
     CHECK_EQ(task.locks_held, 0);
     CHECK_EQ(dispatched(26, &task), KERNEL_HELD_MM_READ);                       // msync
     // What changes the address space holds `files` too, which then stands in for `mm` read.
     CHECK_EQ(dispatched(10, &task), KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES);  // mprotect
-    CHECK_EQ(dispatched(73, &task), KERNEL_HELD_FILES);                         // flock
+    CHECK_EQ(held_failing(73, &task), KERNEL_HELD_FILES);                       // flock
     CHECK_EQ(dispatched(9, &task), KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES | KERNEL_HELD_SIGNALS); // mmap
     check_noreplace_dispatch(&task);
     // A number the table does not list fails before anything is locked.
     GuestSyscall unknown = {.number = 500};
-    CHECK_EQ(linux_x86_64_syscall(&task, &host, &unknown).value, -LINUX_ENOSYS);
+    CHECK_EQ(linux_x86_64_syscall(&task, &unknown).value, -LINUX_ENOSYS);
     CHECK_EQ(task.locks_held, 0);
 
     // A PATH call of a host that keeps no mount table of core/'s runs holding the tables alone.
-    CHECK_EQ(dispatched(4, &task), KERNEL_HELD_FILES); // stat
+    CHECK_EQ(held_failing(4, &task), KERNEL_HELD_FILES); // stat
     // The calls that use an open file through a reference hold the tables only for reading.
     CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 0).lock, KSYS_LOCK_FILE);   // read
     CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 47).lock, KSYS_LOCK_FILE);  // recvmsg
@@ -232,7 +252,7 @@ static void check_dispatch(void) {
     task.exiting = 1;
     held_in_call = 0xff;
     GuestSyscall pipe = {.number = 22};
-    GuestSyscallResult ended = linux_x86_64_syscall(&task, &host, &pipe);
+    GuestSyscallResult ended = linux_x86_64_syscall(&task, &pipe);
     CHECK_EQ(ended.exited, GUEST_EXIT_THREAD);
     CHECK_EQ(held_in_call, 0xff);
     kernel_lock_release(&task);

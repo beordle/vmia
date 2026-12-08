@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_HOST_LINUX_SIGNALS_H
 
 // The Linux host's signals for a worker (core/host.h): linux_host_system is the Host of the
-// worker's process. Host signals the guest catches are posted to the kernel (linux_signals_catch);
+// worker's processes. Host signals the guest catches are posted to the kernel (linux_signals_catch);
 // the guest's dispositions route the host's (HostProc.route_signal); a guest signal one process
 // sends another goes through the process table (kernel_process_signal), never as a host signal;
 // a thread of the worker owns the host files the guest asked signal-driven I/O of (HostAsync).
@@ -58,7 +58,10 @@ typedef struct {
     int (*end_alone)(KernelProcess *process, int signal);
 } LinuxSignalsHost;
 
-extern const Host linux_host_system;
+// The Host of the worker's processes: the Linux host's threads, processes and signal-driven I/O,
+// with the worker's memory and task tables and the descriptors' events (core/host.h). The worker's
+// tables are the same for each of its processes.
+const Host *linux_host_system(const HostMem *mem, const HostTask *task, const GuestFdEventOps *events);
 
 // Before any signal is routed or caught; `host` stays the worker's. A signal handler takes no
 // context: the host's signals reach the guest through it.

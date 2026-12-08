@@ -147,42 +147,8 @@ static inline int guest_user_range(GuestAddress address, uint64_t length) {
     return address.value <= INT64_MAX && length <= (uint64_t)INT64_MAX - address.value;
 }
 
-typedef enum {
-    GUEST_OPENAT, GUEST_FSTAT, GUEST_STATAT, GUEST_STATX, GUEST_STATFS, GUEST_FSTATFS,
-    GUEST_PREAD, GUEST_PWRITE, GUEST_FCHMOD, GUEST_LSEEK, GUEST_FCNTL, GUEST_IOCTL,
-    GUEST_MMAP, GUEST_MPROTECT, GUEST_MUNMAP, GUEST_MREMAP, GUEST_BRK, GUEST_MADVISE, GUEST_MINCORE,
-    GUEST_FORK, GUEST_EXECVE, GUEST_SIGNALFD,
-    GUEST_SET_ROBUST_LIST, GUEST_GET_ROBUST_LIST, GUEST_RLIMIT,
-    GUEST_FCHOWN, GUEST_FCHOWNAT, GUEST_MSYNC,
-    GUEST_GETCWD, GUEST_CHDIR, GUEST_GETDENTS, GUEST_ACCESSAT,
-    GUEST_ARCH_PRCTL, GUEST_THREAD_BASES, GUEST_CLONE_THREAD, GUEST_SET_TID_ADDRESS, GUEST_FUTEX,
-    GUEST_MEMFD_CREATE, GUEST_FTRUNCATE, GUEST_FALLOCATE, GUEST_FLOCK, GUEST_POLL_NOW, GUEST_UNLINKAT,
-    GUEST_MKDIRAT, GUEST_MKNODAT, GUEST_UMASK, GUEST_RENAMEAT, GUEST_LINKAT, GUEST_SYMLINKAT, GUEST_READLINKAT,
-    GUEST_FCHMODAT, GUEST_UTIMENSAT, GUEST_FSYNC, GUEST_FCHDIR,
-    GUEST_SOCKET, GUEST_BIND, GUEST_LISTEN, GUEST_CONNECT, GUEST_ACCEPT4, GUEST_GETSOCKNAME,
-    GUEST_GETPEERNAME, GUEST_SENDTO, GUEST_RECVFROM, GUEST_SHUTDOWN, GUEST_SETSOCKOPT, GUEST_GETSOCKOPT,
-    GUEST_SOCKETPAIR, GUEST_SENDMSG, GUEST_RECVMSG, GUEST_RECVMMSG, GUEST_SENDMMSG,
-    GUEST_TRUNCATE,
-    // mount(2) and umount2(2), with Linux's arguments.
-    GUEST_MOUNT, GUEST_UMOUNT,
-    // setxattr, getxattr, listxattr and removexattr with Linux's arguments, and in args[5] how
-    // the file is named (GUEST_XATTR_*): their l* and f* forms are the same operations.
-    GUEST_SETXATTR, GUEST_GETXATTR, GUEST_LISTXATTR, GUEST_REMOVEXATTR,
-    // sendfile(2), copy_file_range(2) and fadvise64(2), with Linux's arguments.
-    GUEST_SENDFILE, GUEST_COPY_FILE_RANGE, GUEST_FADVISE,
-    // Test-only (GUEST_TEST_IOCTL_*): args[0] GUEST_TEST_HOST_HANDLE answers the host handle of
-    // descriptor args[1]; GUEST_TEST_IMPORT imports host handle args[3] of guest process args[2]
-    // (Instance.import_handle) as a new descriptor. A worker that does not enable it answers
-    // -ENOSYS, and the ioctl goes to the file as any other.
-    GUEST_TEST_HANDLE,
-    // GUEST_THREAD_BASES: the calling thread's thread pointer registers that a GuestContext does not
-    // hold, x86-64's FS and GS bases: args[0] 0 reads them into, 1 sets them from, the two words at
-    // host address args[1] (core/task/ptrace.c). 0, or -ENOSYS where the worker has none.
-} GuestOperation;
 
-enum { GUEST_XATTR_PATH, GUEST_XATTR_LINK, GUEST_XATTR_FD };
-
-// The ioctl requests that reach GUEST_TEST_HANDLE, on any descriptor, where the worker enables it
+// The ioctl requests that reach HostTask.test_handle (core/host.h), on any descriptor, where the worker enables it
 // (the Linux worker with --debug test-hooks, the Windows engine-test build): what lets the guest
 // tests reach the instance broker (core/instance/broker.h) before a system call uses it.
 //   ioctl(fd, GUEST_TEST_IOCTL_HOST_HANDLE): fd's host handle (a file descriptor, a HANDLE value)
@@ -210,31 +176,7 @@ enum {
     TRACE_CAT_ALL  = 0x7fu,
 };
 
-struct KernelFiles;
 struct KernelTask;
-struct KernelRusage;
-
-typedef struct {
-    GuestFdTable *files;
-    // The process's files on the mount table: core/ answers every file operation itself
-    // (core/fd/sys_file.h). Every worker sets it; without it the file calls fail with ENOSYS.
-    struct KernelFiles *kernel_files;
-    // For the calls core/ does not answer itself, on behalf of `task` (core/task/task.h). For
-    // GUEST_MPROTECT `task` may be a stand-in of the process that has nothing but `process` (the
-    // relay thread storing into the guest's code for a debugger, core/task/remote.c): the worker
-    // reads nothing else of it for that call, and changes the process's mappings, not a thread's.
-    int64_t (*operation)(struct KernelTask *task, GuestOperation operation, const uint64_t args[6]);
-    const GuestFdEventOps *events; // each member optional: a NULL one makes its calls ENOSYS
-    int (*mmap_noreplace_collision)(const uint64_t args[6]); // called with memory read-locked
-    // The host's resource usage (KernelHostUsage, core/task/clock.h): what getrusage(2) and times(2)
-    // report. NULL: they fail with ENOSYS.
-    int (*usage)(struct KernelTask *task, int who, struct KernelRusage *out);
-    int clone_fs_vfork; // this worker can run a synchronous child sharing its filesystem context
-    // Maps open file `file` as mmap(2) (`args`, whose descriptor is unused) maps a descriptor's:
-    // what shmat does with a System V segment's file (core/ipc/sysvipc.h). Called with the address
-    // space locked for writing. The address, or a negative Linux errno. NULL: shmat fails with ENOSYS.
-    int64_t (*map_file)(struct KernelTask *task, const GuestFdResource *file, const uint64_t args[6]);
-} GuestHost;
 
 // Callers validate the guest span and permissions before accessing the backing.
 static inline void *guest_memory_data(const GuestMemory *memory, uint64_t address) {
@@ -276,10 +218,11 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
 // Traces `call` and its result `res` when --trace asks for its category (core/trace.c), and
 // returns `res`.
 GuestSyscallResult linux_trace_syscall(GuestMachine machine, const GuestSyscall *call, GuestSyscallResult res);
-// A system call of `task`, in its process's memory. It returns holding the locks of the call's
+// A system call of `task`, in its process's memory, with its process's files and host
+// (KernelProcess.files, .host). It returns holding the locks of the call's
 // class (core/event/kernel_lock.h, core/syscall_table.h); the host ends the call (kernel_syscall_exit)
 // and lets go of them with kernel_lock_release, also when the call ended the thread or process.
-GuestSyscallResult linux_aarch64_syscall(struct KernelTask *task, const GuestHost *host, const GuestSyscall *call);
-GuestSyscallResult linux_x86_64_syscall(struct KernelTask *task, const GuestHost *host, const GuestSyscall *call);
+GuestSyscallResult linux_aarch64_syscall(struct KernelTask *task, const GuestSyscall *call);
+GuestSyscallResult linux_x86_64_syscall(struct KernelTask *task, const GuestSyscall *call);
 
 #endif

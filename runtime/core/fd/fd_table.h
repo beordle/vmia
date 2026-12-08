@@ -233,7 +233,7 @@ typedef struct KernelFileOps {
     int (*connect)(void *obj, const void *addr, uint32_t addrlen);
     int (*accept)(void *obj, GuestFdTable *files, unsigned flags, void *addr, uint32_t *addrlen);
     // Every socket call on the file, with the guest's arguments as they came (core/net/socket.h,
-    // guest_socket_operation; `operation` is a GuestOperation): a socket that core/ keeps whole
+    // guest_socket_operation; `operation` is a KernelSocketCall): a socket that core/ keeps whole
     // (AF_UNIX, core/net/unix_socket.c). When set, the slots above are not used.
     int64_t (*socket_call)(void *obj, const struct GuestSockets *sockets, unsigned operation, const uint64_t args[6]);
     // Single sendmsg on a socket that takes socket calls whole, with optional short-send status.

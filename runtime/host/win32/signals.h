@@ -16,10 +16,14 @@
 
 struct KernelHandoff;
 
-// Gives `process` the Windows host (process->host). `block` releases and retakes what the worker
-// holds during a system call, around a wait for signals. 0. `start_exec` is HostProc.start_exec,
-// the worker's clean workers (core/task/exec_record.h), or NULL for a worker without fork.
-int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block,
+// The Windows host's tables (core/host.h), which the worker's Host takes.
+extern const HostThread windows_host_thread;
+extern HostProc windows_host_proc;
+
+// Sets the host's signals up. `block` releases and retakes what the worker holds during a system
+// call, around a wait for signals. 0. `start_exec` is HostProc.start_exec, the worker's clean
+// workers (core/task/exec_record.h), or NULL for a worker without fork.
+int windows_signals_init(const KernelBlockHooks *block,
                          int64_t (*start_exec)(KernelTask *task, int32_t pid, const struct KernelHandoff *record));
 
 // HostProc.end_alone, for a host process that runs several guest processes

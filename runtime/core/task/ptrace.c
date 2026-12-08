@@ -85,13 +85,13 @@ typedef struct {
     int64_t syscall;
 } Stop;
 
-// The worker's FS and GS bases of the thread (GUEST_THREAD_BASES): read with `set` 0, else set.
+// The worker's FS and GS bases of the thread (HostTask.thread_bases): read with `set` 0, else set.
+// A worker without them has none: they read as 0, and setting them fails.
 static int thread_bases(KernelTask *task, int set, uint64_t bases[2]) {
-    const GuestHost *host = task->process->guest_host;
-    if (!host || !host->operation) return set ? -LINUX_EIO : 0;
-    const uint64_t args[6] = {(uint64_t)set, (uint64_t)(uintptr_t)bases};
-    int64_t result = host->operation(task, GUEST_THREAD_BASES, args);
-    return result == -LINUX_ENOSYS && !set ? 0 : (int)result;
+    const Host *host = task->process->host;
+    if (!host || !host->task || !host->task->thread_bases) return set ? -LINUX_EIO : 0;
+    host->task->thread_bases(task, set, bases);
+    return 0;
 }
 
 static int get_regs(Stop *stop, uint64_t set, unsigned char *out, uint64_t *size) {

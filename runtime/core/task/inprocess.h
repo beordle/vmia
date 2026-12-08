@@ -73,12 +73,11 @@ void kernel_inprocess_init(KernelInprocess *inprocess, KernelProcess *root, cons
 // Whether `process` ends alone: a guest process of the host process other than the root.
 int kernel_inprocess_ends_alone(const KernelInprocess *inprocess, const KernelProcess *process);
 
-// fork without CLONE_VM of `task` (in its system call, holding KSYS_LOCK_ALL), whose calls use
-// `host`, for guest process `pid` (kernel_clone_task's): a copy of the caller's process and memory
+// fork without CLONE_VM of `task` (in its system call, holding KSYS_LOCK_ALL), for guest process `pid` (kernel_clone_task's): a copy of the caller's process and memory
 // with its first thread running. What kernel_clone_task's `create` returns: the host's identity, or
 // a negative Linux errno with nothing left.
-int64_t kernel_inprocess_fork(KernelInprocess *inprocess, KernelTask *task, const GuestHost *host,
-                              const KernelCloneArgs *request, int32_t pid);
+int64_t kernel_inprocess_fork(KernelInprocess *inprocess, KernelTask *task, const KernelCloneArgs *request,
+                              int32_t pid);
 
 // execve of the vfork child `task` runs (core/task/vfork.h), with the program checked (`exec`, and the
 // host's prepared `program`): the program starts in a new guest process of the host process, which
@@ -86,8 +85,8 @@ int64_t kernel_inprocess_fork(KernelInprocess *inprocess, KernelTask *task, cons
 // caller still has `program`, and the execve fails); else what kernel_vfork_join is to take: the
 // host's identity of the new process, or 0 when it could not start past the point of no return and
 // ended with SIGSEGV in the process table (kernel_vfork_exit).
-int64_t kernel_inprocess_exec(KernelInprocess *inprocess, KernelTask *task, const GuestHost *host,
-                              const KernelExec *exec, void *program);
+int64_t kernel_inprocess_exec(KernelInprocess *inprocess, KernelTask *task, const KernelExec *exec,
+                              void *program);
 
 // The last thread of `child`, which ends alone, ended and was let go of: the process leaves the host
 // process, its descriptors close, its parent hears of its end with the wait status asked for

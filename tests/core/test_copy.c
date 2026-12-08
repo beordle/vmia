@@ -45,11 +45,11 @@ static int64_t offset_of(uint64_t address) {
 static int64_t copy_range(int64_t in, uint64_t in_offset, int64_t out, uint64_t out_offset, size_t length,
                           unsigned flags) {
     const uint64_t args[6] = {(uint64_t)in, in_offset, (uint64_t)out, out_offset, length, flags};
-    return kernel_files_operation(&files, &memory, GUEST_COPY_FILE_RANGE, args);
+    return kernel_files_operation(&files, &memory, KFILE_COPY_FILE_RANGE, args);
 }
 
 static int64_t send_file(int64_t out, int64_t in, uint64_t offset, size_t count) {
-    return call(GUEST_SENDFILE, (uint64_t)out, (uint64_t)in, offset, count, 0);
+    return call(KFILE_SENDFILE, (uint64_t)out, (uint64_t)in, offset, count, 0);
 }
 
 // copy_file_range between `from` and `to` (one directory or the other).
@@ -112,10 +112,10 @@ static void test_sendfile(void) {
     int64_t write_only = open_path("/t/s", KOPEN_WRONLY, 0);
     CHECK_EQ(send_file(out, write_only, 0, 4), -LINUX_EBADF);
     // fadvise: advice only, with Linux's errors.
-    CHECK_EQ(call(GUEST_FADVISE, (uint64_t)in, 0, 100, 4, 0), 0);
-    CHECK_EQ(call(GUEST_FADVISE, (uint64_t)in, 0, 100, 9, 0), -LINUX_EINVAL);
-    CHECK_EQ(call(GUEST_FADVISE, (uint64_t)in, 0, (uint64_t)-1, 0, 0), -LINUX_EINVAL);
-    CHECK_EQ(call(GUEST_FADVISE, 99, 0, 100, 0, 0), -LINUX_EBADF);
+    CHECK_EQ(call(KFILE_FADVISE, (uint64_t)in, 0, 100, 4, 0), 0);
+    CHECK_EQ(call(KFILE_FADVISE, (uint64_t)in, 0, 100, 9, 0), -LINUX_EINVAL);
+    CHECK_EQ(call(KFILE_FADVISE, (uint64_t)in, 0, (uint64_t)-1, 0, 0), -LINUX_EINVAL);
+    CHECK_EQ(call(KFILE_FADVISE, 99, 0, 100, 0, 0), -LINUX_EBADF);
     close_fd(write_only);
     close_fd(appending);
     close_fd(out);

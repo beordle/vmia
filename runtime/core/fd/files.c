@@ -24,6 +24,10 @@ int kernel_files_may_use(const KernelFsOps *ops) { return may_use(ops); }
 
 void kernel_files_set_machine(KernelFiles *files, GuestMachine machine) { files->machine = machine; }
 
+GuestFdTable *kernel_process_fds(const KernelProcess *process) {
+    return process && process->files ? process->files->table : NULL;
+}
+
 int kernel_files_init(KernelFiles *files, GuestFdTable *table, GuestMachine machine,
                        const KernelBlockHooks *block) {
     KernelFsContext *fs = calloc(1, sizeof(*fs));

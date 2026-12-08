@@ -58,7 +58,7 @@ typedef struct {
     GuestMachine machine;
     const GuestAbi *abi;
     // Its system calls (core/guest.h), and the numbers of execve and munmap among them.
-    GuestSyscallResult (*syscall)(KernelTask *task, const GuestHost *host, const GuestSyscall *call);
+    GuestSyscallResult (*syscall)(KernelTask *task, const GuestSyscall *call);
     uint64_t execve;
     // How its programs load (host/win32/image.h, WindowsLoader): the vDSO's system call, and,
     // optional, where a fixed-address program goes and the vDSO's clock.
@@ -135,10 +135,11 @@ typedef struct {
     void (*thread_fork)(WindowsEngineSpace *space, WindowsEngineThread *child, WindowsEngineThread *parent,
                         uint64_t stack, uint64_t tls);
 
-    // Optional: the engine's operations (GuestOperation: arch_prctl, the thread's bases), -ENOSYS
-    // for the rest; and whether a system call ends the thread (`call`, done with `result`, with its
-    // registers), as musl's __unmapself does with munmap of its own stack.
-    int64_t (*operation)(WindowsEngineThread *thread, GuestOperation op, const uint64_t args[6]);
+    // Optional: the engine's registers that a GuestContext does not hold (HostTask.arch_prctl and
+    // .thread_bases, core/host.h); and whether a system call ends the thread (`call`, done with
+    // `result`, with its registers), as musl's __unmapself does with munmap of its own stack.
+    int64_t (*arch_prctl)(WindowsEngineThread *thread, uint64_t code, uint64_t address);
+    void (*thread_bases)(WindowsEngineThread *thread, int set, uint64_t bases[2]);
     int (*call_exits_thread)(const GuestMemory *memory, const GuestSyscall *call, int64_t result);
 } WindowsGuestEngine;
 

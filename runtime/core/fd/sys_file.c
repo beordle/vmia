@@ -1771,14 +1771,14 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
 
 enum { XATTR_NAME_MAX = 255, XATTR_SIZE_MAX = 65536, XATTR_CREATE = 1, XATTR_REPLACE = 2 };
 
-// The file an xattr call names (args[0] and args[5], GUEST_XATTR_*). A descriptor is named by the
+// The file an xattr call names (args[0] and args[5], KFILE_XATTR_*). A descriptor is named by the
 // path its mount describes it by (KernelFsOps.describe_file): one no mount describes has none.
 static int xattr_file(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6], KernelPath *path,
                       int *nofollow) {
     char name[KERNEL_PATH_MAX];
     int error;
-    *nofollow = args[5] == GUEST_XATTR_LINK;
-    if (args[5] == GUEST_XATTR_FD) {
+    *nofollow = args[5] == KFILE_XATTR_LINK;
+    if (args[5] == KFILE_XATTR_FD) {
         const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
         if (!resource) return -LINUX_EBADF;
         if (kernel_files_describe_file(files, resource, name, sizeof(name))) return -LINUX_EOPNOTSUPP;
@@ -1795,26 +1795,26 @@ static int xattr_name(const GuestMemory *memory, uint64_t address, char *out) {
     return error;
 }
 
-static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, GuestOperation op, const uint64_t args[6]) {
+static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFileCall op, const uint64_t args[6]) {
     char name[XATTR_NAME_MAX + 1] = "";
-    int error = op == GUEST_LISTXATTR ? 0 : xattr_name(memory, args[1], name);
+    int error = op == KFILE_LISTXATTR ? 0 : xattr_name(memory, args[1], name);
     if (error) return error;
     // Where the value or list goes or comes from, and its size.
-    uint64_t address = op == GUEST_LISTXATTR ? args[1] : args[2];
-    size_t size = (size_t)(op == GUEST_LISTXATTR ? args[2] : args[3]);
-    if (op == GUEST_SETXATTR && size > XATTR_SIZE_MAX) return -LINUX_E2BIG;
-    if (op == GUEST_SETXATTR && (args[4] & ~(uint64_t)(XATTR_CREATE | XATTR_REPLACE))) return -LINUX_EINVAL;
-    if (op != GUEST_SETXATTR && size > XATTR_SIZE_MAX) size = XATTR_SIZE_MAX;
-    unsigned char *buffer = op == GUEST_REMOVEXATTR ? NULL : malloc(size ? size : 1);
-    if (op != GUEST_REMOVEXATTR && !buffer) return -LINUX_ENOMEM;
-    if (op == GUEST_SETXATTR && size && get(memory, address, buffer, size)) {
+    uint64_t address = op == KFILE_LISTXATTR ? args[1] : args[2];
+    size_t size = (size_t)(op == KFILE_LISTXATTR ? args[2] : args[3]);
+    if (op == KFILE_SETXATTR && size > XATTR_SIZE_MAX) return -LINUX_E2BIG;
+    if (op == KFILE_SETXATTR && (args[4] & ~(uint64_t)(XATTR_CREATE | XATTR_REPLACE))) return -LINUX_EINVAL;
+    if (op != KFILE_SETXATTR && size > XATTR_SIZE_MAX) size = XATTR_SIZE_MAX;
+    unsigned char *buffer = op == KFILE_REMOVEXATTR ? NULL : malloc(size ? size : 1);
+    if (op != KFILE_REMOVEXATTR && !buffer) return -LINUX_ENOMEM;
+    if (op == KFILE_SETXATTR && size && get(memory, address, buffer, size)) {
         free(buffer);
         return -LINUX_EFAULT;
     }
     // The attribute that records a host file's owner is the kernel's, not the guest's (core/fd/owner.h).
     if (!strcmp(name, KERNEL_OWNER_XATTR)) {
         free(buffer);
-        return op == GUEST_GETXATTR ? -LINUX_ENODATA : -LINUX_EPERM;
+        return op == KFILE_GETXATTR ? -LINUX_ENODATA : -LINUX_EPERM;
     }
     KernelPath path;
     int nofollow;
@@ -1827,14 +1827,14 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, GuestOpe
     void *fs = path.mount->fs;
     int64_t result = -LINUX_EOPNOTSUPP;
     switch (op) {
-    case GUEST_SETXATTR:
+    case KFILE_SETXATTR:
         if (read_only(&path)) result = -LINUX_EROFS;
         else if (ops->setxattr) result = ops->setxattr(fs, path.node, path.rest, nofollow, name, buffer, size, (int)args[4]);
         break;
-    case GUEST_GETXATTR:
+    case KFILE_GETXATTR:
         if (ops->getxattr) result = ops->getxattr(fs, path.node, path.rest, nofollow, name, buffer, size);
         break;
-    case GUEST_LISTXATTR:
+    case KFILE_LISTXATTR:
         if (ops->listxattr) result = ops->listxattr(fs, path.node, path.rest, nofollow, (char *)buffer, size);
         break;
     default:
@@ -1843,7 +1843,7 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, GuestOpe
         break;
     }
     kernel_path_release(&path);
-    if (result > 0 && size && (op == GUEST_GETXATTR || op == GUEST_LISTXATTR)) {
+    if (result > 0 && size && (op == KFILE_GETXATTR || op == KFILE_LISTXATTR)) {
         if ((size_t)result > size) result = -LINUX_ERANGE;
         else if (put(memory, address, buffer, (size_t)result)) result = -LINUX_EFAULT;
     }
@@ -2089,70 +2089,53 @@ static int64_t sys_fadvise(KernelFiles *files, const uint64_t args[6]) {
 
 // ---- Entry points -----------------------------------------------------------------------------------
 
-int kernel_files_handles(GuestOperation op) {
-    switch (op) {
-    case GUEST_OPENAT: case GUEST_FSTAT: case GUEST_STATAT: case GUEST_STATX: case GUEST_STATFS:
-    case GUEST_FSTATFS: case GUEST_PREAD: case GUEST_PWRITE: case GUEST_FCHMOD: case GUEST_LSEEK:
-    case GUEST_FCNTL: case GUEST_IOCTL: case GUEST_GETDENTS: case GUEST_ACCESSAT: case GUEST_GETCWD:
-    case GUEST_CHDIR: case GUEST_FCHDIR: case GUEST_UNLINKAT: case GUEST_MKDIRAT: case GUEST_MKNODAT:
-    case GUEST_UMASK: case GUEST_RENAMEAT: case GUEST_LINKAT: case GUEST_SYMLINKAT: case GUEST_READLINKAT:
-    case GUEST_FCHMODAT: case GUEST_FCHOWN: case GUEST_FCHOWNAT: case GUEST_UTIMENSAT: case GUEST_FSYNC: case GUEST_FTRUNCATE: case GUEST_FALLOCATE:
-    case GUEST_FLOCK: case GUEST_TRUNCATE: case GUEST_MOUNT: case GUEST_UMOUNT: case GUEST_SETXATTR:
-    case GUEST_GETXATTR: case GUEST_LISTXATTR: case GUEST_REMOVEXATTR:
-    case GUEST_SENDFILE: case GUEST_COPY_FILE_RANGE: case GUEST_FADVISE:
-        return 1;
-    default:
-        return 0;
-    }
-}
-
-int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, GuestOperation op,
+int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, KernelFileCall op,
                                const uint64_t args[6]) {
     switch (op) {
-    case GUEST_OPENAT: return sys_openat(files, memory, args);
-    case GUEST_FSTAT: return sys_fstat(files, memory, args);
-    case GUEST_STATAT: return sys_statat(files, memory, args);
-    case GUEST_STATX: return sys_statx(files, memory, args);
-    case GUEST_STATFS: return sys_statfs(files, memory, args);
-    case GUEST_FSTATFS: return sys_fstatfs(files, memory, args);
-    case GUEST_PREAD: return sys_pread_pwrite(files, memory, args, 0);
-    case GUEST_PWRITE: return sys_pread_pwrite(files, memory, args, 1);
-    case GUEST_SENDFILE: return sys_sendfile(files, memory, args);
-    case GUEST_COPY_FILE_RANGE: return sys_copy_file_range(files, memory, args);
-    case GUEST_FADVISE: return sys_fadvise(files, args);
-    case GUEST_FCHMOD: return sys_fchmod(files, args);
-    case GUEST_LSEEK: return sys_lseek(files, args);
-    case GUEST_FCNTL: return sys_fcntl(files, memory, args);
-    case GUEST_IOCTL: return sys_ioctl(files, memory, args);
-    case GUEST_GETDENTS: return sys_getdents(files, memory, args);
-    case GUEST_ACCESSAT: return sys_accessat(files, memory, args);
-    case GUEST_GETCWD: return sys_getcwd(files, memory, args);
-    case GUEST_CHDIR: return sys_chdir(files, memory, args);
-    case GUEST_FCHDIR: return kernel_files_fchdir(files, (int)args[0]);
-    case GUEST_UNLINKAT: return sys_unlinkat(files, memory, args);
-    case GUEST_MKDIRAT: return sys_mkdirat(files, memory, args);
-    case GUEST_MKNODAT: return sys_mknodat(files, memory, args);
-    case GUEST_UMASK: {
+    case KFILE_OPENAT: return sys_openat(files, memory, args);
+    case KFILE_FSTAT: return sys_fstat(files, memory, args);
+    case KFILE_STATAT: return sys_statat(files, memory, args);
+    case KFILE_STATX: return sys_statx(files, memory, args);
+    case KFILE_STATFS: return sys_statfs(files, memory, args);
+    case KFILE_FSTATFS: return sys_fstatfs(files, memory, args);
+    case KFILE_PREAD: return sys_pread_pwrite(files, memory, args, 0);
+    case KFILE_PWRITE: return sys_pread_pwrite(files, memory, args, 1);
+    case KFILE_SENDFILE: return sys_sendfile(files, memory, args);
+    case KFILE_COPY_FILE_RANGE: return sys_copy_file_range(files, memory, args);
+    case KFILE_FADVISE: return sys_fadvise(files, args);
+    case KFILE_FCHMOD: return sys_fchmod(files, args);
+    case KFILE_LSEEK: return sys_lseek(files, args);
+    case KFILE_FCNTL: return sys_fcntl(files, memory, args);
+    case KFILE_IOCTL: return sys_ioctl(files, memory, args);
+    case KFILE_GETDENTS: return sys_getdents(files, memory, args);
+    case KFILE_ACCESSAT: return sys_accessat(files, memory, args);
+    case KFILE_GETCWD: return sys_getcwd(files, memory, args);
+    case KFILE_CHDIR: return sys_chdir(files, memory, args);
+    case KFILE_FCHDIR: return kernel_files_fchdir(files, (int)args[0]);
+    case KFILE_UNLINKAT: return sys_unlinkat(files, memory, args);
+    case KFILE_MKDIRAT: return sys_mkdirat(files, memory, args);
+    case KFILE_MKNODAT: return sys_mknodat(files, memory, args);
+    case KFILE_UMASK: {
         uint32_t previous = files->fs->umask;
         files->fs->umask = (uint32_t)args[0] & 0777;
         return previous;
     }
-    case GUEST_RENAMEAT: return sys_renameat(files, memory, args);
-    case GUEST_LINKAT: return sys_linkat(files, memory, args);
-    case GUEST_SYMLINKAT: return sys_symlinkat(files, memory, args);
-    case GUEST_READLINKAT: return sys_readlinkat(files, memory, args);
-    case GUEST_FCHMODAT: return sys_fchmodat(files, memory, args);
-    case GUEST_FCHOWN: return sys_fchown(files, args);
-    case GUEST_FCHOWNAT: return sys_fchownat(files, memory, args);
-    case GUEST_UTIMENSAT: return sys_utimensat(files, memory, args);
-    case GUEST_FSYNC: return sys_fsync(files, args);
-    case GUEST_FTRUNCATE: return sys_ftruncate(files, args);
-    case GUEST_FALLOCATE: return sys_fallocate(files, args);
-    case GUEST_FLOCK: return sys_flock(files, args);
-    case GUEST_TRUNCATE: return sys_truncate(files, memory, args);
-    case GUEST_MOUNT: return kernel_sys_mount(files, memory, args);
-    case GUEST_UMOUNT: return kernel_sys_umount(files, memory, args);
-    case GUEST_SETXATTR: case GUEST_GETXATTR: case GUEST_LISTXATTR: case GUEST_REMOVEXATTR:
+    case KFILE_RENAMEAT: return sys_renameat(files, memory, args);
+    case KFILE_LINKAT: return sys_linkat(files, memory, args);
+    case KFILE_SYMLINKAT: return sys_symlinkat(files, memory, args);
+    case KFILE_READLINKAT: return sys_readlinkat(files, memory, args);
+    case KFILE_FCHMODAT: return sys_fchmodat(files, memory, args);
+    case KFILE_FCHOWN: return sys_fchown(files, args);
+    case KFILE_FCHOWNAT: return sys_fchownat(files, memory, args);
+    case KFILE_UTIMENSAT: return sys_utimensat(files, memory, args);
+    case KFILE_FSYNC: return sys_fsync(files, args);
+    case KFILE_FTRUNCATE: return sys_ftruncate(files, args);
+    case KFILE_FALLOCATE: return sys_fallocate(files, args);
+    case KFILE_FLOCK: return sys_flock(files, args);
+    case KFILE_TRUNCATE: return sys_truncate(files, memory, args);
+    case KFILE_MOUNT: return kernel_sys_mount(files, memory, args);
+    case KFILE_UMOUNT: return kernel_sys_umount(files, memory, args);
+    case KFILE_SETXATTR: case KFILE_GETXATTR: case KFILE_LISTXATTR: case KFILE_REMOVEXATTR:
         return sys_xattr(files, memory, op, args);
     default: return -LINUX_ENOSYS;
     }
