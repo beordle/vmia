@@ -90,9 +90,8 @@ typedef struct {
     void (*protect_shared)(uint64_t guest_address, size_t size, int writable);
     // The host's lock, around the entries of translated code; trylock takes it only when it is
     // free (nonzero: taken). The host's lock keeps guest memory as it is and the engine's state
-    // its own: the process lock of a host in KERNEL_LOCKS_HOST (Windows ARM64), or the read side of
-    // `mm` (unless the thread holds the address space already, KERNEL_HELD_MEMORY) and then the
-    // engine's own mutex in KERNEL_LOCKS_FINE (macOS). The engine takes no kernel lock while it
+    // its own: the read side of `mm` (unless the thread holds the address space already,
+    // KERNEL_HELD_MEMORY) and then the engine's own mutex (macOS, Windows ARM64). The engine takes no kernel lock while it
     // holds it, and lets go of it before it hands the thread to the kernel (a safe point).
     void (*lock)(void);
     void (*unlock)(void);
@@ -398,7 +397,7 @@ static inline void aarch64_shadow_kernel_lock(KernelTask *task) {
 // trampoline), with its kernel locks held (aarch64_shadow_kernel_lock) and not the host's: its
 // signals are delivered as Linux delivers them between two instructions (kernel_signal_deliver),
 // and it stays here while the process is frozen (kernel_signal_park). Returns the pc to go on at.
-// Mirror: worker/win32_x86_64.c:shadow_safe_point
+// Mirror: host/win32/guest.c:windows_guest_safe_point
 static inline uint64_t aarch64_shadow_safe_point(KernelTask *task, AArch64ThreadState *state, uint64_t pc) {
     GuestContext regs;
     aarch64_shadow_save_context(&regs, state, pc);

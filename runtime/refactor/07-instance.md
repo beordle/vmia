@@ -17,7 +17,7 @@
 | pid 的分配和可见性 | 实例内全局 | macOS：直接用宿主 pid |
 | 信号的跨进程投递 | 实例内全局 | macOS：宿主 `kill`，外加经 supervisor 的进程组投递 |
 | SysV 消息队列、信号量、共享内存 | 系统级全局 | 实例级（已完成，28-sysv-ipc.md）：记录在 `KernelInstanceShared.sysv`，段是实例 tmpfs 的无名文件 |
-| tmpfs 的内容（`/tmp`、`/dev/shm`） | 系统级全局 | 实例级：记录在 `KernelInstanceShared.tmpfs`，字节在 broker 保管的宿主内存对象里（03-files.md"tmpfs"）；每个 worker 都有 `/dev/shm`；macOS 和 Windows ARM64 没有实例共享内存，用进程自己的 |
+| tmpfs 的内容（`/tmp`、`/dev/shm`） | 系统级全局 | 实例级：记录在 `KernelInstanceShared.tmpfs`，字节在 broker 保管的宿主内存对象里（03-files.md"tmpfs"）；每个 worker 都有 `/dev/shm`；macOS 没有实例共享内存，用进程自己的 |
 | `eventfd`、`timerfd`、`epoll` 实例 | `fork` 后父子共享同一个对象 | 进程内对象，`fork` 后变成两份。`eventfd` 在父子间用作通知时会出错（待确认现在是否有用例覆盖） |
 | `flock` 和 `fcntl` 记录锁 | 系统级全局 | 交给宿主文件锁 |
 | futex（`MAP_SHARED` 上的） | 映射同一页的进程共享 | Linux worker 交给宿主 futex，正确；Windows x64 按对象号和偏移在实例的共享 futex 表里配对，正确；macOS 不跨进程（[21-object-scope.md](21-object-scope.md) G1，等 G11） |
@@ -319,7 +319,7 @@ A process that SIGKILL or a crash of its worker ends has its robust lists walked
 
 **Not done.** See 90-known-defects.md, "The process table": terminal job control has the gaps
 listed there (a worker that leads its host session cannot stop, no SIGWINCH from a guest
-pseudo-terminal, none on Windows); Windows ARM64 has no table yet; a Windows worker that another
+pseudo-terminal, none on Windows); a Windows worker that another
 program terminates leaves its robust lists unwalked.
 
 ## 本阶段完成后的状态
@@ -336,7 +336,7 @@ program terminates leaves its robust lists unwalked.
 
 **7.2 的本地部分已完成。** `core/instance.h` 定义 `Instance`（每个函数带实例自身作参数，见 ARCHITECTURE.md）；`KernelProcess.instance`；`core/linux.c` 的 setpgid、getpgid、getpgrp、getsid、setsid 经 `task->process->instance`，进程没有实例时仍交给 worker 的操作（macOS）。`core/instance_local.c` 持有 `GuestJobs`、本地 socket 名字表和 pid 计数器；`core/job_control.c` 因此从 `[core-macos]` 移到 `[core]`。Windows x64 worker 用它：第一个进程有父进程时加入父进程的进程组和会话，没有时自己领导一个会话；fork 子进程以同样的方式建立自己的实例（单进程语义：不认识其他 worker 进程，对它们的操作是 ESRCH）。Linux worker 用 `host/posix/host_instance.c`，作业控制直接是宿主的。Windows ARM64 worker 还没有实例（仍是 ENOSYS）。本地名字表还没有调用方：Windows 没有路径名的 AF_UNIX socket。（后来：`Instance.local_bind` 和这张表已删除，AF_UNIX socket 及其名字是实例共享内存里的内核状态，见 14-unix-sockets.md。）
 
-(Superseded by 7.5 for processes: the pid counter, `GuestJobs` and `host/posix/host_instance.c` are gone; every worker but macOS and Windows ARM64 answers process ids from the instance's process table.)
+(Superseded by 7.5 for processes: the pid counter, `GuestJobs` and `host/posix/host_instance.c` are gone; every worker but macOS answers process ids from the instance's process table.)
 
 **macOS 剩下的步骤**（另一个执行者正在把 macOS worker 迁到挂载表上，合并之后做）：
 

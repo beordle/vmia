@@ -36,7 +36,7 @@
 
 **状态：已做（拆到路径调用并行为止，余下见下表和 90 的 "Process locks"）。** 拆之前 `KernelLocks`（`core/event/kernel_lock.h`）有三种模式：Linux worker 是 `COARSE`，每个 syscall 全程持有 `big`；Windows x64 是 `FINE`，但文件类调用全程持有 `files`；macOS 和 Windows ARM64 是 `HOST`，用宿主自己的锁。量出来的后果：4 个线程同时遍历目录，每项 7042 ns，单线程 1562 ns，原生 1034 ns（[18-path-resolution.md](18-path-resolution.md) 第 10 节）。
 
-现在 `COARSE` 和 `big` 删了，Linux x86-64、Windows x64、macOS x86-64 和 macOS ARM64（及 iOS）是同一个 `FINE`（两个 macOS worker 都没有在真机上验证，只编译过；06-hosts.md "Darwin 的锁"）；Windows ARM64 仍是 `HOST`；新的锁类别 `KSYS_LOCK_PATH`（路径调用、看打开文件的调用、close、fcntl 的描述符命令）只拿 `files` 的读侧，彼此并行；遇到不能并行的（不是 `concurrent` 的文件系统或打开文件、挂载命名空间变了）返回 `KERNEL_RESTART_EXCLUSIVE`，分发器放锁、按 FD 重跑。改地址空间的类别（MM_WRITE、ALL）同时拿 `files` 的写侧，所以持有 `files`（读或写）就等于持有 `mm` 的读侧（`KERNEL_HELD_MEMORY`）：PATH、FD 各只拿一把锁，单线程的系统调用和原来的一把大锁一样只做一对原子操作。Linux 上 `KernelRwLock` 是自己的 futex 读写锁（`host/posix/host_sync_host.h`，写者优先），读侧一次比较交换、一次减法，内联。数字见 18 第 10 节。
+现在 `COARSE` 和 `big` 删了，Linux x86-64、Windows x64、macOS x86-64 和 macOS ARM64（及 iOS）是同一个 `FINE`（两个 macOS worker 都没有在真机上验证，只编译过；06-hosts.md "Darwin 的锁"）；Windows ARM64 也是（与 x64 同一个 Windows worker，06-hosts.md 6.5；只链接过）。没有 worker 再用 `HOST`；新的锁类别 `KSYS_LOCK_PATH`（路径调用、看打开文件的调用、close、fcntl 的描述符命令）只拿 `files` 的读侧，彼此并行；遇到不能并行的（不是 `concurrent` 的文件系统或打开文件、挂载命名空间变了）返回 `KERNEL_RESTART_EXCLUSIVE`，分发器放锁、按 FD 重跑。改地址空间的类别（MM_WRITE、ALL）同时拿 `files` 的写侧，所以持有 `files`（读或写）就等于持有 `mm` 的读侧（`KERNEL_HELD_MEMORY`）：PATH、FD 各只拿一把锁，单线程的系统调用和原来的一把大锁一样只做一对原子操作。Linux 上 `KernelRwLock` 是自己的 futex 读写锁（`host/posix/host_sync_host.h`，写者优先），读侧一次比较交换、一次减法，内联。数字见 18 第 10 节。
 
 | 状态 | 拆之前的保护 | 目标 | 现在 |
 | --- | --- | --- | --- |

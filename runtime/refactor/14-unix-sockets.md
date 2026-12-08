@@ -55,8 +55,8 @@ macOS keeps its host sockets (`macos/unix_message.c`, `macos/local_namespace.c`)
 
 `core/pipe.c`'s `UnixPairEnd` and `Instance.local_bind` with the name list of
 `core/instance_local.c` are deleted: `socketpair` is two endpoints of this module on every
-worker but macOS. The Windows ARM64 worker, which has no instance, keeps a private area in its
-own memory (`kernel_unix_private`), which a process that never forks needs no more than.
+worker but macOS. (The Windows ARM64 worker used to keep a private area, `kernel_unix_private`;
+it is now the same Windows worker as x64, with its instance: refactor/06-hosts.md 6.5.)
 
 ## 2. Shared memory layout and capacities
 
@@ -385,7 +385,7 @@ restore, and a refusal while a host file is in flight (its broker copy does not 
 | --- | --- |
 | Linux worker (both engines) | everything in sections 2 to 9: stream, seqpacket and dgram; pathname names on tmpfs, overlay and host directory mounts (the host's `mknod(S_IFSOCK)`), abstract names and autobind; connect and accept across fork; `SCM_RIGHTS` of host files, host pipes and sockets, the sender gone before the receive; `MSG_CTRUNC`, `MSG_PEEK`, `MSG_CMSG_CLOEXEC`; `SO_PEERCRED`, `SO_PASSCRED`/`SCM_CREDENTIALS`; cycles collected; `poll`, `select` and `epoll` woken from another process (`tests/linux/unix.c`; python3's `socket`, `send_fds`/`recv_fds` and `socketserver` with `tests/linux/unix_demo.py`) |
 | Windows x64 worker (wine) | the same, but pathname sockets only in a file system that can hold a socket node: the process's own tmpfs (`/tmp`), not a host directory mount (`windows/dir_fs.c` has no `mknod`; `bind` there is `EPERM`). Abstract names work across processes. `wine_smoke.sh` runs `tests/linux/unix.c` with its pathname sockets in `/tmp` and `tests/linux/scope.c --inet-rights` for TCP and UDP socket transfer |
-| Windows ARM64 worker | `socketpair` over a private area of the process (`kernel_unix_private`); no fork, so nothing crosses a process |
+| Windows ARM64 worker | the same worker as x64 (06-hosts.md 6.5): linked only, never run |
 | macOS | unchanged: host sockets (`macos/unix_message.c`, `macos/local_namespace.c`), until it has `KernelInstanceShared` |
 
 Performance (`tests/linux/unix.c pingpong 20000`, a socketpair stream between two processes,

@@ -186,10 +186,10 @@ macOS 的两个 worker（AArch64 和 Rosetta 下的 x86-64）和 iOS worker 都�
 - **睡眠。** `darwin_guest.c` 的每个睡眠（socket、管道、futex、nanosleep、`GUEST_YIELD`、等子进程、vfork 子进程 exec 的等待）都经 `kernel_block_hooks` 或 `kernel_block_begin_current/end_current`，`guest_futex.c` 不再收锁参数。
 - **`darwin_guest.c` 自己的锁**，都是叶子，在 core 的锁之后拿：`children_lock`（宿主子进程表和子进程事件）、`threads_lock`（线程链表；改链表还要 SIGNAL，读它找信号接收者只要 `threads_lock`）、`limits_lock`（`setrlimit` 的交换）。顺序是 core → `children_lock` → `threads_lock`。宿主 fork 时 fork 的线程持有调用的 ALL，再拿 `children_lock`、`threads_lock` 跨过 `fork`；子进程里重建它们，并由 `kernel_locks_after_fork` 重建 core 的锁、拿回 fork 调用持有的那些。中继线程投递子进程的信号时按进程拿 SIGNAL（一个临时 `KernelTask` 记录），`darwin_guest_process_free` 等中继放下这个进程（`relaying`）。`instance_shared.c` 的导入有自己的锁（`import_lock`），fork 子进程里重建。
 - **引擎的锁。** `darwin_guest.c` 不拿引擎的锁。x86-64 引擎读 guest 代码时拿 `mm` 的读侧（`lock_memory`；线程已持有 `KERNEL_HELD_MEMORY` 时不拿），引擎状态在它自己的锁下。AArch64 引擎的宿主锁（`AArch64ShadowHost.lock`，`fixed_native.c` 的 `lock_engine`）是 `mm` 的读侧（同样，已持有地址空间时不拿）再加 `engine.lock`（公平互斥锁）。`engine.lock` 是叶子：在 core 的锁之后拿，持有它时不拿 core 的锁。只碰引擎状态、不读 guest 内存的地方（线程挂上和结束、`aarch64_shadow_reset`、结束的进程的引擎空间）只拿 `engine.lock`（`lock_engine_state`），因为调用者可能持有那个地址空间 `mm` 的写侧。等别的线程翻译（`AArch64ShadowHost.wait`）时整个宿主锁都放掉，`mm` 的读侧也放：留着它会挡住一个写者，而正在翻译的线程发布前要重新拿 `mm`，排在那个写者后面。
-- **安全点。** 引擎的两个入口（`aarch64_shadow_handle_async_signal`、`aarch64_shadow_handle_trap` 的信号路径）先在宿主锁下离开翻译代码，放掉宿主锁，再拿内核的锁（`aarch64_shadow_kernel_lock`：`kernel_lock_host` 再 SIGNAL）投递信号、处理推迟的故障（`AArch64ShadowHost.fault`）、结束被结束的线程（`ended`），放掉内核的锁后再拿宿主锁回到翻译代码。原来它们在宿主锁下做这些：`engine.lock` 是叶子以后不能这样，冻结时停在 `kernel_signal_park` 里的线程会一直挡住引擎。Windows ARM64 仍是 `KERNEL_LOCKS_HOST`，`kernel_lock_host` 在那里拿它的进程锁（也是它的宿主锁）并记在任务上，所以停车时也会放掉。
+- **安全点。** 引擎的两个入口（`aarch64_shadow_handle_async_signal`、`aarch64_shadow_handle_trap` 的信号路径）先在宿主锁下离开翻译代码，放掉宿主锁，再拿内核的锁（`aarch64_shadow_kernel_lock`：`kernel_lock_host` 再 SIGNAL）投递信号、处理推迟的故障（`AArch64ShadowHost.fault`）、结束被结束的线程（`ended`），放掉内核的锁后再拿宿主锁回到翻译代码。原来它们在宿主锁下做这些：`engine.lock` 是叶子以后不能这样，冻结时停在 `kernel_signal_park` 里的线程会一直挡住引擎。Windows ARM64 的引擎适配层（`worker/win32_aarch64.c`）用的是同一个形状，见 6.5。
 - **引擎钩子。** `ExecHooks` 的四个（`invalidate`、`copy_out`、`host_block`、`host_unblock`）和写作用域（`host_enter`、`host_leave`）原来靠调用者持有进程锁，现在 `fixed_native.c` 在调用引擎前拿宿主锁。宿主信号处理里的写监视故障也一样。
 
-没有在 Mac 上跑过：检查 B 和 G 编译、链接，检查 D 链接 Windows ARM64（共用 AArch64 引擎的安全点改动）。
+没有在 Mac 上跑过：检查 B 和 G 编译、链接，检查 D 链接 Windows ARM64（共用 AArch64 引擎）。
 
 ### 6.4.4 验证了什么、没验证什么
 
@@ -224,6 +224,20 @@ macOS 的两个 worker（AArch64 和 Rosetta 下的 x86-64）和 iOS worker 都�
 7. 不建进程的宿主上直接挂 `DirFs`，省掉每个文件操作的一次 socket 往返（性能）。
 8. Darwin worker 取 RunSpec 的 `--cpu`、`--insn-policy`、`-w`（macOS 也没有）。
 9. 进程内配置下剩下的语义缺口（22 号文档第 15.6.2 节）：宿主文件的 POSIX 记录锁（等 34-wasm.md 第 7 节的 park 合并后在它上面做），Windows 的每线程 CPU 时间原语；在 Linux 的窗口模式下修，iOS 上同样得到。
+
+## 6.5 Windows：一个 worker，两个引擎
+
+Windows x64 和 Windows ARM64 是同一个宿主（`host/win32/`），差别只在 guest 的指令集：x64 上跑 x86-64 guest（x86-64 影子引擎，代码银行、VEH 和异常分流），ARM64 上跑 AArch64 guest（AArch64 影子引擎，可选的低地址窗口）。所以只有一个 Windows worker：
+
+- **`host/win32/guest.{h,c}`**：与引擎无关的部分。命令行之后的启动（`RunSpec`、实例、挂载、CPU 模型、vDSO、装载）、进程和线程（`KernelProcess`、线程表、clone、vfork、进程内 fork、execve、退出）、系统调用的入口（`windows_guest_syscall`：分发器按类别加锁，`kernel_syscall_exit` 后放锁）、安全点（`windows_guest_safe_point`：信号、推迟的故障、被结束的线程）、快照和经快照的 fork（新 worker 进程）、踢线程。都是 `KERNEL_LOCKS_FINE`。
+- **`WindowsGuestEngine`**（`guest.h`）：引擎适配层交给它的一张表：引擎空间的开、关、exec 时重置，线程的建立、clone、恢复、运行、结束、踢，fork 时线程寄存器的保存和装回，guest ABI（系统调用号、vDSO、`arch_prctl` 之类的 `operation`），CPU 和设置。快照部分不对齐，表里的记录是字节数组，适配层 memcpy 进对齐的局部变量。
+- **`worker/win32_x86_64.c`**、**`worker/win32_aarch64.c`**：两个适配层，各自只有引擎的事。每个构建链接其中一个，表名都是 `windows_guest_engine`。
+
+**ARM64 的锁**和 macOS 的 AArch64 worker 一样（6.4 "Darwin 的锁"）：引擎的宿主锁是 `mm` 的读侧（线程已持有 `KERNEL_HELD_MEMORY` 时不拿）加引擎自己的 SRW 锁，引擎锁是叶子；等别的线程翻译时两把都放，用一个唤醒计数等；线程挂上、结束和 `aarch64_shadow_reset` 只拿引擎锁。引擎自己调用安全点（`aarch64_shadow_kernel_lock`、`fault`、`ended`），适配层把 `ended` 接到 `windows_guest_end_thread`。原来的一把进程锁（`KERNEL_LOCKS_HOST`，每个系统调用从头到尾持有，同时是引擎锁）和 `fd_events.c` 的 `LegacyLocks` 删了。
+
+合并之后 ARM64 得到了原来只有 x64 有的：实例（`--name`、`vmia exec`、进程表）、vfork、execve（包括多线程进程的）、经快照的 fork。低地址窗口（固定地址的程序）下 fork 拒绝（`ENOSYS`），因为新 worker 进程里窗口的位置不能保证相同。x64 的 `/proc/cpuinfo` 现在列出 CPU 特性，和 Linux worker 相同。
+
+**验证**：x64 只在 wine 下跑过（检查 S、N、M）。ARM64 只链接过（检查 D），**没有运行过**。
 
 ## 本阶段完成后的状态
 

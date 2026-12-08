@@ -506,6 +506,7 @@ host/win32/fd_events.c
 host/win32/control.c
 host/win32/snapshot.c
 host/win32/instance.c
+host/win32/guest.c
 
 # x86-64 worker on the x86-64 shadow engine (tools/build_windows.sh).
 [windows-x64]
