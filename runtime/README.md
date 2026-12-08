@@ -24,6 +24,26 @@ elfrun boot-darwin --rootfs /path/to/macos-rootfs
 
 Pass a mounted macOS root with its matching dyld cache and system files. On the validation Mac, `/` selects its installed macOS root. The launcher mounts the root read-only, creates a temporary upper layer, and loads the supplied root's original `/sbin/launchd` as PID 1 in the VMIA core. Ctrl+C stops the instance and removes its temporary layer.
 
+To reuse warm guest state (such as `securityd` MDS databases, `opendirectoryd` local nodes, and `authd` state) across boots, point `ELFRUN_ROOT_UPPER` at a persistent host directory. The launcher keeps existing files in place and leaves the directory on exit.
+
+```sh
+ELFRUN_ROOT_UPPER=/path/to/upper elfrun boot-darwin --rootfs /path/to/macos-rootfs
+```
+
+### Apple Silicon translation cache trade-offs
+
+The shadow engine's cross-process cache index ([engine/shadow/share.c](engine/shadow/share.c)) and on-disk persistence ([engine/shadow/share_cache.c](engine/shadow/share_cache.c)) are platform-independent. On Apple Silicon macOS, however, `MAP_JIT` mappings are enforced as per-thread W^X by hardware APRR and cannot be shared across processes as common physical pages. This leaves two host-backend strategies, both confined entirely to `host/darwin/` with no impact on Linux or Windows portability:
+
+| Aspect | Route A: Dual-mapped RX + RW alias (`host/darwin/shadow_share.c`) | Route B: Pure `MAP_JIT` + `share_cache` |
+| --- | --- | --- |
+| **On-disk cache persistence** | **Supported.** `share_cache` reads cached machine code as plain data into the RW alias; it does not `mmap(PROT_EXEC)` unsigned files. | **Supported.** `share_cache` reads cached machine code into each process's `MAP_JIT` pool under `pthread_jit_write_protect_np`. |
+| **Live cross-process sharing** | **Supported.** All workers in an instance share one set of physical code pages with zero copy. | **Not supported.** `MAP_JIT` pages are private to each worker process; reuse across processes happens via disk cache on launch. |
+| **Memory footprint** | **Low** (1 physical copy shared across all guest daemons). | **Higher** (1 private copy per worker process). |
+| **W^X security** | **Weaker.** Keeps a live host RW alias to executable pages (isolated from the guest by `ELFRUN_WINDOW`, but a broader host attack surface). | **Stronger.** Hardware APRR enforces W^X per thread with no persistent RW alias. |
+| **Distribution & signing** | Works with local ad-hoc signing. Hardened Runtime / Developer ID notarization requires `com.apple.security.cs.allow-unsigned-executable-memory`; disallowed on the Mac App Store and iOS. | Requires only `com.apple.security.cs.allow-jit`, which is standard for Hardened Runtime and Developer ID notarization. |
+
+In short, Route A optimizes multi-daemon memory footprint and live cross-process reuse at the expense of hardware W^X and stricter distribution entitlements, whereas Route B keeps Apple's standard `allow-jit` security model at the expense of per-process code duplication. Both routes support on-disk translation caching without external compilers or shell hooks.
+
 To view the virtual display, start the instance with a control socket. Run the viewer in another terminal.
 
 ```sh
