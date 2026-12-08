@@ -373,7 +373,7 @@ static void run_wasm(const IrBlock *const *blocks, unsigned count, unsigned firs
     context->jumps = (uint32_t)(uintptr_t)jumps;
     context->jump_mask = JUMP_SLOTS - 1;
     memset(&context->exit, 0xa5, sizeof context->exit);
-    for (unsigned i = 0; i < JUMP_SLOTS; ++i) jumps[i].pc = ~(uint64_t)0, jumps[i].function = 0;
+    for (unsigned i = 0; i < JUMP_SLOTS; ++i) jumps[i].pc = ir_wasm_jump_empty(i), jumps[i].function = 0;
     for (unsigned i = 0; i < count; ++i) {
         IrWasmJump *j = &jumps[ir_wasm_jump_slot(blocks[i]->pc, JUMP_SLOTS - 1)];
         j->pc = blocks[i]->pc;
