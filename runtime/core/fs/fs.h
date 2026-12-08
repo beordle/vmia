@@ -10,7 +10,7 @@
 
 enum { KERNEL_PATH_MAX = 4096 };
 enum { KERNEL_DIR_FILE_FLAGS, KERNEL_DIR_STORAGE_LABEL };
-enum { KERNEL_STORAGE_LABEL_FOLDERS = 1 };
+enum { KERNEL_STORAGE_LABEL_FOLDERS = 1, KERNEL_STORAGE_LABEL_DATAVAULT = 2 };
 
 // A directory inside one file system. The file system decides what the fields mean (a host
 // directory descriptor, an in-memory node). Nodes the mount table holds are borrowed; a node a

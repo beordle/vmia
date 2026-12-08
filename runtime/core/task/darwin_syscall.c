@@ -303,7 +303,8 @@ static int darwin_stat(const GuestHost *host, const GuestMemory *memory, const u
         .dev = (int32_t)st.dev, .ino = st.ino, .mode = (uint16_t)st.mode,
         .nlink = (uint16_t)st.nlink, .uid = st.uid, .gid = st.gid, .rdev = (int32_t)st.rdev,
         .size = st.size, .blksize = (int32_t)st.blksize, .blocks = st.blocks,
-        .flags = st.file_flags & KERNEL_FILE_NOUNLINK ? DARWIN_SF_NOUNLINK : 0,
+        .flags = (st.file_flags & KERNEL_FILE_NOUNLINK ? DARWIN_SF_NOUNLINK : 0) |
+                 (st.file_flags & KERNEL_FILE_DATAVAULT ? DARWIN_UF_DATAVAULT : 0),
         .atime = {st.atime.sec, st.atime.nsec}, .mtime = {st.mtime.sec, st.mtime.nsec},
         .ctime = {st.ctime.sec, st.ctime.nsec}, .birthtime = {st.btime.sec, st.btime.nsec},
     };
@@ -319,13 +320,14 @@ static int darwin_check_file_flags(void *context, const char *path, const char *
 }
 
 static int darwin_fchflags(KernelTask *task, const GuestHost *host, int fd, uint32_t flags) {
-    if (flags & ~DARWIN_SF_NOUNLINK) return -LINUX_EOPNOTSUPP;
+    if (flags & ~(DARWIN_SF_NOUNLINK | DARWIN_UF_DATAVAULT)) return -LINUX_EOPNOTSUPP;
     if (kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0) return -LINUX_EPERM;
     int access = kernel_ptable_darwin_sandbox_file(kernel_cred_table(task->process), task->process->pid,
                                                   KERNEL_DARWIN_SANDBOX_FLAGS, NULL);
     if (access < 0) return access;
-    return kernel_files_set_dir_attribute(host->kernel_files, fd, KERNEL_DIR_FILE_FLAGS,
-                                          flags ? KERNEL_FILE_NOUNLINK : 0,
+    uint32_t kflags = (flags & DARWIN_SF_NOUNLINK ? KERNEL_FILE_NOUNLINK : 0) |
+                      (flags & DARWIN_UF_DATAVAULT ? KERNEL_FILE_DATAVAULT : 0);
+    return kernel_files_set_dir_attribute(host->kernel_files, fd, KERNEL_DIR_FILE_FLAGS, kflags,
                                           access ? darwin_check_file_flags : NULL, task);
 }
 
@@ -6421,8 +6423,7 @@ static int darwin_check_storage_scope(void *context, const char *path, const cha
 }
 
 static int darwin_rootless_storage(KernelTask *task, const GuestHost *host, uint64_t address) {
-    if (!task->process->darwin.storage_folders ||
-        kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0) return -LINUX_EPERM;
+    if (kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0) return -LINUX_EPERM;
     const GuestMemory *memory = task->process->memory;
     struct { uint64_t fd, label; } request;
     if (guest_copy_in(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
@@ -6430,9 +6431,17 @@ static int darwin_rootless_storage(KernelTask *task, const GuestHost *host, uint
     char label[64];
     int error = guest_copy_string(memory, request.label, label, sizeof(label));
     if (error) return error;
-    if (strcmp(label, "folders")) return -LINUX_EOPNOTSUPP;
+    uint32_t kind = 0;
+    if (!strcmp(label, "folders")) {
+        if (!task->process->darwin.storage_folders) return -LINUX_EPERM;
+        kind = KERNEL_STORAGE_LABEL_FOLDERS;
+    } else if (*label) {
+        kind = KERNEL_STORAGE_LABEL_DATAVAULT;
+    } else {
+        return -LINUX_EOPNOTSUPP;
+    }
     return kernel_files_set_dir_attribute(host->kernel_files, (int)request.fd, KERNEL_DIR_STORAGE_LABEL,
-                                          KERNEL_STORAGE_LABEL_FOLDERS, darwin_check_storage_scope, task->process);
+                                          kind, darwin_check_storage_scope, task->process);
 }
 
 static int darwin_sandbox_apply(KernelTask *task, uint64_t address) {
