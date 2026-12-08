@@ -140,19 +140,26 @@ mkdir -p "$out/written"
 # Page protection and the kernel's copies across chunks (tests/linux/page_protection.c; refactor/34-wasm.md,
 # section 4.4): what each access did, as Linux does it.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/page_protection.c" -o "$out/written/page_protection"
+# Memory mapped but not written, and what a fork shares (tests/linux/lazy_memory.c; refactor/34-wasm.md,
+# section 4.0): the chunk of zeroes and copy on write, which say nothing but that the bytes are Linux's.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/lazy_memory.c" -o "$out/written/lazy_memory"
+mkdir -p "$out/written/tmp" # where it makes its file
 python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
 pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$out/written" "$out/written.pack"
 image=written pack=$out/written.pack
 if "$out/written/written" >"$out/want" 2>&1 && "$out/written/sse_float" >"$out/want-sse" 2>&1 &&
-    "$out/written/page_protection" >"$out/want-protection" 2>&1; then
+    "$out/written/page_protection" >"$out/want-protection" 2>&1 &&
+    "$out/written/lazy_memory" >"$out/want-lazy" 2>&1; then
     for mode in '' profile; do check 'code written over' 0 "$out/want" /dev/null -- run written /written; done
     check 'sse floating point' 0 "$out/want-sse" /dev/null -- run written /sse_float
     check 'page protection' 0 "$out/want-protection" /dev/null -- run written /page_protection
+    check 'memory not written, copy on write' 0 "$out/want-lazy" /dev/null -- run written /lazy_memory
     build_image written "$out/written"
     mode=aot
     check 'code written over' 0 "$out/want" /dev/null -- run written /written
     check 'sse floating point' 0 "$out/want-sse" /dev/null -- run written /sse_float
     check 'page protection' 0 "$out/want-protection" /dev/null -- run written /page_protection
+    check 'memory not written, copy on write' 0 "$out/want-lazy" /dev/null -- run written /lazy_memory
 else
     printf '%s\n' 'wasm: code written over: does not run natively here, skipped'
 fi

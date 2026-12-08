@@ -753,8 +753,9 @@ static int64_t relocate(const MmSpace *space, uint64_t old, uint64_t old_size, u
             error = placed < 0 ? (int)placed : 0;
             destination = (uint64_t)placed;
         }
+        uint64_t kept = old_size < new_size ? old_size : new_size;
+        if (!error && (error = guest_memory_own(memory, destination, (size_t)kept))) host->unmap(space, destination, new_size);
         if (!error) {
-            uint64_t kept = old_size < new_size ? old_size : new_size;
             for (uint64_t done = 0; done < kept;) { // into the destination piece by piece
                 uint64_t piece = guest_memory_piece(memory, destination + done, (size_t)(kept - done));
                 mm_copy_readable(memory, guest_memory_data(memory, destination + done), old + done, piece);
@@ -1139,7 +1140,9 @@ static int fork_region(const MmSpace *child, const MmSpace *parent, GuestRegion 
     } else {
         error = child->host->map(child, start, size, GUEST_READ | GUEST_WRITE, MM_REPLACE, NULL, 0);
         int kind = stack || (region.permissions & GUEST_ANONYMOUS) ? COPY_TOUCHED : COPY_ALL;
-        if (!error && !(region.permissions & GUEST_WIPEONFORK) && (region.permissions & GUEST_READ))
+        if (!error && !(region.permissions & GUEST_WIPEONFORK) && child->host->copy)
+            error = child->host->copy(child, start, size, parent);
+        else if (!error && !(region.permissions & GUEST_WIPEONFORK) && (region.permissions & GUEST_READ))
             copy_bytes(child, parent, start, size, kind);
         else if (!error && !(region.permissions & GUEST_WIPEONFORK))
             error = copy_hidden(child, parent, region, kind);

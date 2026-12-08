@@ -395,8 +395,17 @@ WASM_EXPORT("vmia_aot_helper") uint64_t vmia_aot_helper(uint32_t id, uint32_t st
 WASM_EXPORT("vmia_aot_op") uint64_t vmia_aot_op(uint32_t opcode, uint64_t a, uint64_t b, uint64_t c) {
     return ir_wasm_op(opcode, a, b, c);
 }
+// A write to memory that is not the process's own yet (copy on write) is made its own here, and the
+// access then goes on, without leaving the image's code.
+static WasmProcess *aot_running; // the process whose code runs now (aot_run)
 WASM_EXPORT("vmia_aot_access") uint32_t vmia_aot_access(uint32_t context, uint64_t address, uint32_t size) {
-    return ir_wasm_access((const IrWasmContext *)(uintptr_t)context, address, size);
+    const IrWasmContext *wasm = (const IrWasmContext *)(uintptr_t)context;
+    uint32_t host = ir_wasm_access(wasm, address, size);
+    size_t bytes = size & ~(uint32_t)IR_WASM_ACCESS_STORE;
+    if (host || !(size & IR_WASM_ACCESS_STORE) || !aot_running) return host;
+    const GuestMemory *memory = &aot_running->space.memory;
+    if (guest_memory_prefix(memory, (GuestAddress){address}, bytes, GUEST_READ | GUEST_WRITE) != bytes) return 0;
+    return ir_wasm_access(wasm, address, size);
 }
 
 // The translator's digest (engine/aot/ir_wasm.h) into `out` (32 bytes): what an image this module
@@ -800,7 +809,9 @@ static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
         .store = (uint32_t)(uintptr_t)window->store, .window = (uint32_t)(uintptr_t)window,
         .jumps = (uint32_t)(uintptr_t)self->jumps, .jump_mask = JUMP_SLOTS - 1,
     };
+    aot_running = self;
     aot_call_import(function, &context, fuel);
+    aot_running = NULL;
     IrExit exit;
     ir_wasm_exit(&context, t->s.rip, &exit);
     *ran = fuel - context.fuel;
@@ -869,11 +880,18 @@ static const IrInterpCode *block_at(WasmProcess *self, uint64_t pc) {
 // The interpreter's way past its direct path (IrMemory): an access the window's tables do not allow
 // at once (one that runs into another chunk, or that the pages do not allow, which faults as Linux's
 // would). 0, or the IrFault.
+// (A write makes the memory the process's own first, guest_memory_prefix: where there is no memory
+// for that, the access the mapping allows fails as one of memory gone, SIGBUS.)
 static int access_fault(const GuestMemory *memory, uint64_t addr, size_t size, unsigned need) {
     size_t allowed = guest_memory_prefix(memory, (GuestAddress){addr}, size, need);
     if (allowed == size) return 0;
+    uint64_t at = addr + allowed;
     size_t index;
-    return mm_find_region(memory, addr + allowed, &index) ? IR_FAULT_ACCERR : IR_FAULT_MAPERR;
+    const GuestRegion *region = at - memory->stack.start.value < memory->stack.size ? &memory->stack
+                                : mm_find_region(memory, at, &index)                 ? &memory->regions[index]
+                                                                                     : NULL;
+    if (!region) return IR_FAULT_MAPERR;
+    return (region->permissions & need) == need ? IR_FAULT_BUS : IR_FAULT_ACCERR;
 }
 
 static int memory_read(void *ctx, uint64_t addr, void *out, size_t size) {

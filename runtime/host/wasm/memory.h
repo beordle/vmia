@@ -4,19 +4,22 @@
 // Guest memory in a WebAssembly memory (refactor/34-wasm.md, section 4): each guest process's
 // address space is a paged guest window (arch/window.h; core/mm/guest_paged.h) of WASM_SPACE_BYTES,
 // in chunks of WASM_CHUNK_BYTES of the module's one linear memory, which a pool of the module's
-// gives and takes back (memory.c, "The chunks"): a process holds the chunks it maps, wherever they
+// gives and takes back (memory.c, "The chunks"): a process holds the chunks it wrote, wherever they
 // are, not a window of its own. The memory system calls are core/mm/mm.h's on the window; this
-// gives them its MmHost: a mapping takes chunks and writes zeroes or the file's bytes into them,
-// unmapping gives back the chunks no mapping holds any more, and protecting changes what each page
-// allows, which the interpreter and translated code keep to (IrMemory.paged; IrWasmContext).
+// gives them its MmHost: a mapping of zeroes is the one chunk of zeroes every process shares until
+// something writes it (then the process gets a chunk of its own), a mapping of a file's bytes has
+// them copied in, unmapping gives back the chunks no mapping holds any more, protecting changes what
+// each page allows, which the interpreter and translated code keep to (IrMemory.paged;
+// IrWasmContext), and a fork shares the parent's chunks with the child until one of them writes
+// (MmHost.copy).
 //
 // What it leaves out:
 //   - No shared mappings (MmHost.share): a MAP_SHARED mapping of anonymous memory is the process's
-//     own and a fork copies it; a shared file mapping is refused (-ENODEV).
-//   - Chunks are taken as a mapping is made, not as it is first touched: a mapping holds memory the
-//     guest never touches (a reservation of PROT_NONE too), which the browser does not count until
-//     it is touched but which the module's memory, at most 4 GiB, must have room for.
+//     own, and a fork gives the child a copy; a shared file mapping is refused (-ENODEV).
+//   - A file mapping's bytes are copied as it is made, not as its pages are first read.
 //   - mremap copies (MmHost.move is NULL), where moving slots would do.
+//   - When there is no memory left for a chunk a write needs, the process cannot go on: a system
+//     call that writes fails with -EFAULT, a guest instruction gets SIGBUS.
 //
 // The window is the process's KernelLocks.mm's, as every host's: the dispatcher serializes the calls
 // that change it.
@@ -75,8 +78,9 @@ MmSpace wasm_space_view(WasmSpace *space);
 // The main thread's stack of `size` bytes where the layout puts it, kept apart from the region list
 // (GuestMemory.stack). The address, or a negative Linux errno.
 int64_t wasm_space_map_stack(WasmSpace *space, uint64_t size);
-// What a loader fills itself: `size` bytes, readable and writable, where the layout puts what the
-// loader places (mm_place). The address, or a negative Linux errno.
+// What a loader fills itself: `size` bytes, readable and writable and the space's own (it may write
+// them through guest_memory_data), where the layout puts what the loader places (mm_place). The
+// address, or a negative Linux errno.
 int64_t wasm_space_reserve(WasmSpace *space, uint64_t size);
 
 #endif

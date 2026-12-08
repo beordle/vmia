@@ -193,6 +193,7 @@ include host/wasm
 include host/posix
 core/util/sha256.c
 core/mm/guest_memory.c
+core/mm/guest_paged.c
 core/mm/guest_window.c
 core/util/debug_options.c
 

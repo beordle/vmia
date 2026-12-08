@@ -111,7 +111,9 @@ void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t 
 // ---- clone --------------------------------------------------------------------------------------
 
 static void store_tid(const GuestMemory *memory, uint64_t address, int32_t tid) {
-    if (address & 3) { // not a word that a futex waits on: it may lie across two pieces
+    // Not a word that a futex waits on (it may lie across two pieces), or memory not the process's
+    // own yet that there is no memory to copy (which guest_memory_write does not survive).
+    if ((address & 3) || guest_memory_own(memory, address, sizeof tid)) {
         guest_memory_write(memory, address, &tid, sizeof tid);
         return;
     }

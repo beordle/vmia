@@ -208,6 +208,12 @@ typedef struct {
     // mach_vm_remap without copy; Windows: the same section's view in the placeholder.
     int (*share)(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, const MmSpace *from,
                  uint64_t from_start);
+    // Optional (NULL: mm_fork_copy copies the bytes, with `untouched` and `unwritten` below). For
+    // mm_fork_copy: [start, start + size) of `space`, a private mapping `map` has just made there,
+    // holds from now on what [start, start + size) of `from` holds, whatever either allows, as a copy
+    // (what either writes afterwards the other does not see), which the host may make as late as it
+    // likes (copy on write). 0, or a negative Linux errno.
+    int (*copy)(const MmSpace *space, uint64_t start, uint64_t size, const MmSpace *from);
     // Optional (NULL: every page counts as touched). For mm_fork_copy, which copies only what anonymous
     // memory holds: marks in map[i] (1) each page i of [start, start + size), which lies in one piece
     // on the host, that was never touched (neither present nor swapped out), and reads as zero. 0, or
