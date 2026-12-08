@@ -426,10 +426,24 @@ errno 这一层挡住了后面所有的错误。
 | --- | --- | --- |
 | **M0** | `core/` 编译成 wasm32：最小的 `host/wasm`（锁、时钟）；逐层清掉 32 位问题 | `core/` 除 `socket.c` 外全部编译通过（第 12 节）。完成 |
 | **M1** | 阻塞改成"停下、之后重做"，先在 Linux 原生的 1:1 模型里（第 7.4 节第 1 步），**从 pipe 的读写（重试型）切入**打通机制，再逐类推进；core 访问 guest 内存收口到访问函数（第 4.3 节） | 原生的全部检查照样通过。这一步对单进程的 iOS 方案（22）同样有用 |
-| **M2** | x86-64 前端、IR 和解释器（`x86-64-v2` 加 x87），组成 `vmia.wasm`，先在 Node 里跑；M:1 执行上下文；预载的 rootfs | 随机指令差分测试和原生逐条一致；`busybox sh -c 'ls / \| wc -l'` 的输出和原生一致。进行中：IR、前端（`x86-64-v2` 除 x87、MMX、`PCMPxSTRx`、`FXSAVE`）和解释器已做，差分测试一致；解释器作为 Linux worker 的调试引擎（`--debug interp`）跑通了 `ls / \| wc -l`（37 第 9 节） |
+| **M2** | x86-64 前端、IR 和解释器（`x86-64-v2` 加 x87），组成 `vmia.wasm`，先在 Node 里跑；M:1 执行上下文；预载的 rootfs | 随机指令差分测试和原生逐条一致；`busybox sh -c 'ls / \| wc -l'` 的输出和原生一致。进行中：IR、前端（`x86-64-v2` 除 x87、MMX、`PCMPxSTRx`、`FXSAVE`）和解释器已做，差分测试一致；解释器作为 Linux worker 的调试引擎（`--debug interp`）跑通了 `ls / \| wc -l`（37 第 9 节）；`vmia.wasm` 未开始，剩下的见第 13.1 节 |
 | **M3** | wasm 第 1 层（第 5.6 节），翻译结果持久化 | 第一组性能数字：和原生交替运行比较，用 gex 作参考线（只运行它，不用它的代码） |
 | **M4** | 浏览器宿主：终端、中继网络（出网和反向代理）、两档地址空间；按 06-hosts 第 6.1 节把 `core/net/socket.c` 拆成 core 语义和宿主实现（POSIX、Winsock、中继三种） | Chrome 和 Safari 里能打开 shell |
 | **M5** | 快照从 Linux 原生到浏览器 | 在原生上打的快照在浏览器里恢复，这是 vmia 独有的能力 |
 | **M6** | 32 位兼容模式（`claude/compat32-wip` 的解码和旧指令模拟可以复用）、Wine 命令行程序；然后图形、声音、输入 | Wine 的命令行程序能跑；游戏是展示，不是核心价值 |
 
 以后：离线层（等 M3 的数字说明值得做）、热区域重新翻译、`x86-64-v3`、AArch64 前端、异步文件（流式 rootfs、本机文件夹）、页面跨源隔离时的 M:N。
+
+### 13.1 M2 还剩什么
+
+M2 停在这里：前端和解释器已经和 CPU 逐条对照过（37 第 8 节），并在 Linux worker 里作为调试引擎跑通了真程序（37 第 9 节）；`vmia.wasm` 本身还没有开始。按依赖顺序，剩下的是：
+
+1. **x87**（37 第 10 节）。Alpine 的 busybox 一遇到浮点就用它：musl 的 `printf`/`strtod` 用 `long double`，`sleep 0.2`、`printf %.3f`、awk 的数字、`dd` 今天在解释器下以 SIGILL 结束（`FILD`、`FLD m64`、`FMULP`、`FSTP`、`FISTP`、`FLDCW`/`FNSTCW`、`FUCOMI` 一类）。要 80 位扩展精度的软件实现（按控制字的精度和舍入），加进差分测试的模板；`ls / | wc -l` 本身用不到。
+2. **wasm 的 worker**（`worker/wasm32_x86_64.c`，读 `RunSpec`，不读命令行）：一个 guest 线程的执行循环就是 `host/linux/interp_x86_64.c` 的 `interp_resume` 去掉宿主信号——wasm 里访存不会出宿主错，内存走 `IrMemory` 的回调或带界检查的直通区（guest 地址按第 4.1 节放进 wasm 内存的低 4 GiB，`delta` 是 wasm 内存里的基址）；系统调用经分发器返回 `KernelSliceEnd`，由 `kernel_sched_run`（`core/sched/sched.h`）在一个宿主线程上轮转全部 guest 线程，停下的调用之后重做（第 7 节）。
+3. **`host/wasm` 的其余原语**：今天只有锁和时钟（`host_sync.c`）。还要地址空间提供者（第 4 节）、`KernelSchedHost.idle`、文件（第 8.2 节）、标准输入输出和退出码，按第 8.1 节的导入接口由嵌入方实现（Node 里是一小段 JS）。
+4. **定时器线程**：`core/task/timer.c` 今天开宿主线程，M:1 下改成调度器的时间队列（第 7.2 节）。
+5. **预载的 rootfs**：嵌入方把 Alpine minirootfs 的 tar 交给 worker，在 core 的内存文件系统（tmpfs 或 indexfs）里展开成只读的根；不经宿主文件系统。
+6. **一个宿主进程里的多个 guest 进程**（`ls / | wc -l` 的管道就要 fork 两次）：`tools/globals.txt` 里 scope 为 `process` 的全局（`epoll.c` 的 `sleeping_holds`、`file_lock.c` 的 `table`、`fuse/dev.c` 的 `devices`、`lease.c` 的 `mine`、`perf.c` 的两个、`sysvipc.c` 的 `legacy`）要改成每个 guest 进程一份（22-single-process；全表在 `tools/globals.txt`）；fork 在 wasm 里没有写时复制，是把父进程的 guest 内存拷进新的一块（另一个实例的内存，或同一块内存里的另一个区域），进程表、管道和等待表留在共享的 core 里。
+7. **Node 里的验收**：`node vmia.mjs --root alpine.tar busybox sh -c 'ls / | wc -l'` 输出和原生的 17 一致，作为检查（像检查 V 一样，需要 zig 0.15.2 和 node）。
+
+1、2 和 4 都可以先在 Linux 上做和测：x87 进差分测试；执行循环和定时器可以在 Linux worker 里用 `--debug interp` 加 M:1 调度器（`can_block` 为假）跑现有的 `tests/linux`，再搬到 wasm。
