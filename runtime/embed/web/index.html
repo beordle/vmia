@@ -11,10 +11,14 @@
   #status { flex: none; padding: 4px 10px; border-bottom: 1px solid #2a2a2a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #status.failed { color: #ff7070; }
   #terminal { flex: 1; min-height: 0; padding: 4px 0 0 6px; }
+  #screen { display: none; }
+  body.desktop #screen { display: block; flex: 1; min-height: 0; width: 100%; outline: none; cursor: default; }
+  body.desktop #terminal { flex: none; height: 8em; border-top: 1px solid #2a2a2a; }
 </style>
 </head>
 <body>
 <div id="status" role="status">Loading…</div>
+<canvas id="screen"></canvas>
 <div id="terminal"></div>
 <script type="module" src="page.mjs"></script>
 </body>
