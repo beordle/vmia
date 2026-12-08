@@ -23,6 +23,7 @@ enum { FILES_PER_MESSAGE = 16, VIEW_SLOTS = 64 };
 typedef struct {
     int64_t file;
     int64_t handle;
+    uint64_t offset; // of the view in the object
     const void *view;
     size_t size;
 } View;
@@ -83,28 +84,35 @@ static const void *io_map(void *ctx, int64_t file, size_t size) {
     if (!description) return NULL;
     const GuestFdResource *resource = guest_file_resource(description);
     int64_t handle = -1;
-    uint64_t capacity = 0, inode = 0;
+    uint64_t capacity = 0, inode = 0, offset = 0;
     int error = resource->ops && resource->ops->memory_object
-                    ? resource->ops->memory_object(resource->metadata, size, &handle, &capacity, &inode)
+                    ? resource->ops->memory_object(resource->metadata, size, &offset, &handle, &capacity, &inode)
                     : -LINUX_ENODEV;
     // The handle is the open file's, valid while it is: the pool keeps the file open as long as
     // the view.
     guest_file_release(description);
-    void *view = !error && capacity >= size ? host_memory_map(handle, size) : NULL;
-    if (view) *slot = (View){.file = file, .handle = handle, .view = view, .size = size};
-    return view;
+    // The pool's bytes from `offset` of the object on (0 for a memfd, the pool every client sends).
+    if (error || offset > capacity || size > capacity - offset) return NULL;
+    unsigned char *mapped = host_memory_map(handle, offset + size);
+    if (!mapped) return NULL;
+    *slot = (View){.file = file, .handle = handle, .offset = offset, .view = mapped + offset, .size = size};
+    return mapped + offset;
 }
 
 static void io_unmap(void *ctx, const void *view, size_t size) {
     WaylandKernel *self = ctx;
     for (size_t index = 0; index < VIEW_SLOTS; ++index)
-        if (self->views[index].view == view) self->views[index] = (View){0};
-    host_memory_unmap((void *)view, size);
+        if (self->views[index].view == view) {
+            const View *slot = &self->views[index];
+            host_memory_unmap((unsigned char *)slot->view - slot->offset, slot->offset + size);
+            self->views[index] = (View){0};
+            return;
+        }
 }
 
 static void io_fetch(void *ctx, int64_t file, size_t offset, size_t length) {
     View *view = view_of_file(ctx, file);
-    if (view) host_memory_fetch(view->handle, offset, length);
+    if (view) host_memory_fetch(view->handle, view->offset + offset, length);
 }
 
 static int64_t io_memory_file(void *ctx, const void *bytes, size_t size) {

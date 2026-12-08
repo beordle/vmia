@@ -105,6 +105,7 @@ core/fs/proc_mem.c
 core/fs/proc_userns.c
 core/fs/devfs.c
 core/fs/camera.c
+core/gpu/virtgpu.c
 core/fs/sysfs.c
 core/fs/tmpfs.c
 core/fs/hostfs.c

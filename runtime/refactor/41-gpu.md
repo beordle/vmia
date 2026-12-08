@@ -1,0 +1,109 @@
+# GPU：virtio-gpu 设备在 core，渲染交给宿主
+
+本文是设计加执行记录，也是 WebGL2 和 WebGPU 的评估。显示（Wayland 合成器）见 `40-display.md`。
+
+## 1. 目标和规矩
+
+guest 里没改过的程序用 OpenGL/GLES（以后是 Vulkan），命令序列化后交给宿主上真正的 GPU 执行：macOS 的
+Metal、Windows 的 D3D、浏览器的 WebGL2/WebGPU、Linux 的 GL/Vulkan。这是虚拟机里 virgl 的做法，只是
+没有虚拟机：
+
+- **guest 侧不改。** Alpine 3.21 的 Mesa 24.2.8 自带 virgl 的 Gallium 驱动（`virtio_gpu_dri.so`，在
+  `libgallium-24.2.8.so` 里）和 Venus（Vulkan）驱动的协议。它们只认 Linux 的接口：`/dev/dri/renderD128`
+  上 virtio-gpu 的 DRM ioctl，`/sys/dev/char/226:128` 下的设备拓扑。所以 VMIA 要实现的是这个 Linux
+  接口，不是某个 GL 库的替身（AGENTS.md："No workarounds for one program"）。
+- **语义在 core，写一次。** DRM 文件、GEM 句柄、资源、后备内存和 `mmap`、PRIME 导入导出、等待，这些是
+  Linux virtio-gpu 驱动的语义（`drivers/gpu/drm/virtio`），放在 `core/gpu/`。
+- **宿主只给原语。** 原语就是 virtio-gpu 设备在 VMM 一侧的那组命令：建/删上下文、建/删资源、挂后备内存、
+  传输（to/from host）、提交命令流、栅栏（`core/host_gpu.h`）。
+
+## 2. guest 看见什么
+
+| 接口 | 内容 |
+| --- | --- |
+| `/dev/dri/renderD128` | 字符设备 226:128，`crw-rw-rw-`（Linux 的渲染节点给 `render` 组；guest 里通常就是 root） |
+| `/sys/dev/char/226:128` | 指向 `devices/pci0000:00/0000:00:02.0/virtio0/drm/renderD128`；`device` 是 `virtio0`（`subsystem` → `bus/virtio`），它的上一级是 PCI 设备 1af4:1050（`subsystem` → `bus/pci`，`vendor`、`device`、`uevent` 的 `PCI_SLOT_NAME`）。libdrm 的 `drmGetDevice2` 和 Mesa 的加载器靠这些认设备 |
+| `DRM_IOCTL_VERSION` | `virtio_gpu` 0.0.0：没有 fence fd（`VIRGL_DRM_VERSION_FENCE_FD` 是 0.1），Mesa 于是用 `VIRTGPU_WAIT` 等资源 |
+| `GET_CAP` / `SET_CLIENT_CAP` | `DRM_CAP_PRIME` = 导入、导出；`DRM_CAP_TIMESTAMP_MONOTONIC` = 1 |
+| `VIRTGPU_GETPARAM` | `3D_FEATURES` 1，`CAPSET_QUERY_FIX` 1，其余 0：没有 blob、host visible、context init（以后做 Venus 时开） |
+| `VIRTGPU_GET_CAPS` | capset 1（v1）和 2（v2），内容是宿主后端给的 |
+| `VIRTGPU_RESOURCE_CREATE` / `RESOURCE_INFO` / `GEM_CLOSE` | 资源是实例的（跨进程、跨 `SCM_RIGHTS`），句柄是打开文件的；后备内存是宿主内存对象（`core/host_memory.h`） |
+| `VIRTGPU_MAP` + `mmap` | `MAP` 给假偏移，`mmap` 时 `KernelFileOps.memory_object` 把它换成那块后备内存对象和对象里的偏移（见第 4 节） |
+| `TRANSFER_TO_HOST` / `TRANSFER_FROM_HOST` | 在后备内存和宿主资源之间搬像素 |
+| `VIRTGPU_EXECBUFFER` | virgl 命令流交给宿主上下文，打开文件第一次用 3D 时建上下文（和 Linux 一样） |
+| `VIRTGPU_WAIT` | 资源上还有没完成的提交就等（`NOWAIT` 返回 `-EBUSY`） |
+| `PRIME_HANDLE_TO_FD` / `FD_TO_HANDLE` | 导出的 fd 是同一设备的文件，指向同一个资源；Wayland 的 `zwp_linux_dmabuf_v1` 以后靠它把资源给合成器 |
+
+## 3. 宿主原语和后端
+
+`core/host_gpu.h`：
+
+```
+capset_info(index) / capset(id, version)          capability sets
+context_create(context, name) / context_destroy    一个打开文件一个 3D 上下文
+resource_create(resource, 参数, 后备内存, 大小) / resource_destroy
+context_attach / context_detach(context, resource) 文件有句柄的资源挂到它的上下文
+transfer(context, resource, 方向, level, box, offset, stride, layer_stride)
+submit(context, 命令, 长度, fence)                  fence 单调递增，由 core 发
+retired()                                          已完成的最大 fence
+```
+
+后备内存在建资源时就给（Linux 的驱动建完资源立刻 `ATTACH_BACKING`，两者之间 guest 碰不到资源），是
+core 用 `host_memory_create` 建、映射在 worker 里的那一块；guest 的 `mmap` 映射同一个对象。传输前 core
+`host_memory_fetch`（guest 写过的要先回到 worker 的视图），传输后 `host_memory_publish`，和合成器读
+`wl_shm` 缓冲同一套一致性（`40-display.md`）。
+
+`VIRTGPU_WAIT` 比较资源最后一次提交的 fence 和 `retired()`。WebGL 的调用是同步的，问的时候已经都完成了；
+真异步的后端（Metal、D3D）以后要给"fence 完成"一个唤醒点，等待改成在它上面停下（park），现在是让出锁
+再问。
+
+后端：
+
+| 宿主 | 后端 | 状态 |
+| --- | --- | --- |
+| 浏览器 | virglrenderer（vendored，不改）编进 `vmia.wasm`，GL 调用是 `vmia.wasm` 的导入，由 JS 落到 **WebGL2** | 本轮做 |
+| macOS | virglrenderer 在 ANGLE（Metal 后端）上；或 Venus 在 MoltenVK 上 | 设计 |
+| Windows | virglrenderer 在 ANGLE（D3D11 后端）上 | 设计 |
+| Linux | virglrenderer 在宿主 EGL 上（`vtest` 协议的服务进程也可以，worker 是静态链接的） | 设计 |
+
+virglrenderer 的 GL 用法只依赖"一个 GLES 3.x 上下文"，所以 macOS、Windows、浏览器共用它，宿主只差在
+GLES 从哪来：ANGLE 或 WebGL2。
+
+## 4. `mmap` 的偏移
+
+原来 `KernelFileOps.memory_object(obj, end, ...)` 假设文件偏移就是对象偏移（tmpfs 文件、perf 环）。DRM
+文件的偏移是 `VIRTGPU_MAP` 发的假偏移，选的是哪块后备内存，和 Linux 的 `vm_pgoff` 一样。于是这个操作多了
+入/出参数 `*offset`：入的是映射的文件偏移，出的是在对象里的偏移；tmpfs 和 perf 原样返回，各宿主的
+调用方（Linux、wasm、Darwin、Windows 的 `mmap`）用返回的偏移去映射。
+
+## 5. WebGL2 和 WebGPU 的评估
+
+本容器里的无头 Chromium（Playwright）实测：
+
+| | WebGL2 | WebGPU |
+| --- | --- | --- |
+| 可用性 | 默认可用：`WebGL 2.0 (OpenGL ES 3.0 Chromium)`，ANGLE → Vulkan（SwiftShader） | 要安全上下文（`http://localhost` 可以，`data:` 不行），无头时要 `--enable-unsafe-webgpu` 等参数；适配器是 SwiftShader |
+| 能力 | GLES 3.0；扩展有 `EXT_color_buffer_float`、`EXT_clip_control`、`EXT_depth_clamp`、`OES_draw_buffers_indexed`、`WEBGL_polygon_mode`、`WEBGL_clip_cull_distance`、`WEBGL_multi_draw`、`EXT_texture_compression_*`；最大纹理 8192，8 个绘制缓冲 | 有 compute、storage buffer（每阶段 10 个）、`clip-distances`、`depth-clip-control`、`texture-compression-bc/etc2/astc`、`float32-blendable`、`subgroups` |
+| 缺的 | 没有几何/细分/计算着色器，没有 SSBO、image、texture buffer；没有 `glMapBufferRange`、`glGetTexImage`；没有共享上下文 | 不吃 GLSL/SPIR-V，只吃 WGSL；没有共享内存、没有任意的内存映射、对象生命周期和校验都更严 |
+| 和 virgl 的距离 | virglrenderer 接受 GLES ≥ 3.0 的宿主，着色器译成 `#version 300 es`；缺的东西它按宿主能力关掉，guest 看到的大约是 GL 3.x/GLES 3.0 | 没有现成的解码器：要写 Gallium 状态 → WebGPU 管线、TGSI → WGSL 的翻译。Venus（Vulkan 序列化）也落不到 WebGPU 上：WebGPU 不是 Vulkan，不吃 SPIR-V |
+| 结论 | **先做这个**：复用 virglrenderer 的 13 000 行状态机和 8 500 行着色器翻译，宿主只补 GL 入口 | 长期方向：compute、GLES 3.1+ 的能力要靠它。路线是同一个 core 设备和同一个原语表，后端换成 virgl → WebGPU（着色器走 TGSI → WGSL），不动 guest 和 core |
+
+WebGL2 的三个缺口怎么补（都在宿主的 GL 层，virglrenderer 不改）：
+
+- `glMapBufferRange`：在 C 侧给一块影子内存，读映射先 `getBufferSubData`，写映射在 `glUnmapBuffer` 时
+  `bufferSubData`。
+- 共享上下文：virglrenderer 每个子上下文要一个与主上下文共享对象的 GL 上下文。JS 层做虚拟上下文：一个
+  WebGL2 上下文，对象名字全局，切换上下文时保存/恢复该上下文设过的状态（ANGLE 的虚拟化上下文同理）。
+- 扩展名：WebGL 的扩展名翻成 GL 的（`EXT_color_buffer_float` → `GL_EXT_color_buffer_float`），版本报
+  `OpenGL ES 3.0`，让 virglrenderer 按 GLES 3.0 宿主初始化。
+
+## 6. 做到哪里了
+
+| 项 | 状态 |
+| --- | --- |
+| `memory_object` 的偏移 | 做了；所有宿主的调用方都改了 |
+| core 的 virtio-gpu 设备 | 做了：`core/gpu/virtgpu.c`；`/dev/dri/renderD128` 和 `/sys` 的拓扑在实例有 GPU（`Instance.gpu`）时出现；ioctl 在 `core/fd/sys_file.c` 分发。`tests/core/test_virtgpu.c` 用记录调用的假后端测了上表每个 ioctl、`mmap` 的偏移、句柄和 PRIME 的生命周期（ASan 下也过）。fork：Linux 的 GEM 句柄属于打开文件描述，fork 后父子共用；只有 M:1 的宿主有 GPU，那里父子本来就共用描述（`tests/core/test_scope.c` 的豁免） |
+| wasm 后端（virglrenderer + WebGL2） | 进行中 |
+| 合成器收 dmabuf（`zwp_linux_dmabuf_v1`），GPU 资源直接上屏 | 未做 |
+| 多进程宿主（Linux、macOS、Windows 的 worker）上设备的归属：命令要到实例里唯一拿着 GPU 的那一方 | 未做；M:1 的 wasm 没有这个问题 |
+| Venus（Vulkan） | 未做 |

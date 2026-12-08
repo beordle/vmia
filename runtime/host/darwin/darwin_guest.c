@@ -1278,9 +1278,11 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
         if (mapping.fd < 0 && res->ops && res->ops->memory_object && res->ops->get_flags) {
             int64_t handle;
             uint64_t capacity, inode;
-            int error = res->ops->memory_object(res->metadata, args[5] + size, &handle, &capacity, &inode);
+            uint64_t at = args[5];
+            int error = res->ops->memory_object(res->metadata, args[5] + size, &at, &handle, &capacity, &inode);
             if (error) return error;
             mapping.fd = (int)handle;
+            mapping.offset = at;
             object_access = res->ops->get_flags(res->metadata) & O_ACCMODE;
         }
         if (mapping.fd < 0) return -LINUX_ENODEV;

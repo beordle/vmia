@@ -1,0 +1,574 @@
+// The instance's virtio-gpu (virtgpu.h), as Linux's drivers/gpu/drm/virtio shows it to a process:
+// a DRM render node whose resources are the host's. A resource's guest copy (its backing, which the
+// guest maps) is a host memory object; the host's backend reads and writes it in transfers, and the
+// device keeps it coherent with the guest's mappings around them (core/host_memory.h).
+//
+// Like Linux: an open file is a DRM file with its own GEM handles; its 3D context is made the first
+// time it renders (execbuffer, a 3D transfer, wait); a handle's resource is attached to its file's
+// context; mmap of the file at a buffer's offset (VIRTGPU_MAP) maps that buffer's backing; a PRIME
+// export is a file of its own (a dma-buf) that another file imports.
+
+#include "virtgpu.h"
+
+#include "core/host_memory.h"
+#include "core/host_sync.h"
+#include "core/instance/instance.h"
+#include "core/linux_errno.h"
+#include "core/types.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+    DRM_TYPE = 0x64, // 'd'
+    // Core DRM ioctls (include/uapi/drm/drm.h).
+    NR_VERSION = 0x00, NR_GEM_CLOSE = 0x09, NR_GET_CAP = 0x0c, NR_SET_CLIENT_CAP = 0x0d,
+    NR_PRIME_HANDLE_TO_FD = 0x2d, NR_PRIME_FD_TO_HANDLE = 0x2e,
+    // virtio-gpu's (include/uapi/drm/virtgpu_drm.h), from DRM_COMMAND_BASE.
+    NR_MAP = 0x41, NR_EXECBUFFER = 0x42, NR_GETPARAM = 0x43, NR_RESOURCE_CREATE = 0x44, NR_RESOURCE_INFO = 0x45,
+    NR_TRANSFER_FROM_HOST = 0x46, NR_TRANSFER_TO_HOST = 0x47, NR_WAIT = 0x48, NR_GET_CAPS = 0x49,
+    NR_RESOURCE_CREATE_BLOB = 0x4a, NR_CONTEXT_INIT = 0x4b,
+    DRM_CAP_DUMB_BUFFER = 1, DRM_CAP_PRIME = 5, DRM_CAP_TIMESTAMP_MONOTONIC = 6, DRM_PRIME_CAP_IMPORT = 1,
+    DRM_PRIME_CAP_EXPORT = 2,
+    PARAM_3D_FEATURES = 1, PARAM_CAPSET_QUERY_FIX = 2,
+    EXECBUF_FENCE_FD_IN = 1, EXECBUF_FENCE_FD_OUT = 2, EXECBUF_RING_IDX = 4,
+    WAIT_NOWAIT = 1,
+    DRM_CLOEXEC = 02000000, DRM_RDWR = 2,
+    PAGE = 4096,
+    COMMANDS_MAX = 16 << 20, // what Linux's virtio_gpu_execbuffer_ioctl takes at most
+    HANDLES_MAX = 1 << 16,
+};
+
+// Where a buffer's backing is in the device file's mapping space: by resource, as Linux's fake
+// offsets name a GEM object.
+#define MAP_SHIFT 32
+// The identity of a mapping of a backing (KernelFileOps.memory_object), above every tmpfs device's
+// and below perf's rings (core/perf/perf.c).
+#define BACKING_IDENTITY(resource) ((UINT64_C(0xfffe) << 48) | (resource))
+
+typedef struct {
+    uint32_t id, refs; // handles of every file, and exported buffers
+    HostGpuResource info;
+    uint64_t size; // of the backing
+    int64_t handle;
+    unsigned char *view;
+    uint64_t busy; // the fence of the last submission that named it
+} Resource;
+
+struct KernelGpu {
+    HostGpu host;
+    KernelMutex lock;
+    Resource **resources; // by id - 1
+    uint32_t resource_count;
+    uint32_t next_context;
+    uint64_t next_fence;
+};
+
+// An open file of the render node: a DRM file.
+typedef struct {
+    KernelGpu *gpu;
+    unsigned flags;
+    uint32_t context; // 0 until it renders
+    uint32_t *handles; // resource ids, by handle - 1; 0 is free
+    uint32_t handle_count;
+} GpuFile;
+
+// A buffer a PRIME export made: holds its resource.
+typedef struct {
+    KernelGpu *gpu;
+    uint32_t resource;
+} GpuBuffer;
+
+static const KernelFileOps gpu_file_ops, gpu_buffer_ops;
+
+KernelGpu *kernel_gpu_new(const HostGpu *host) {
+    KernelGpu *gpu = calloc(1, sizeof(*gpu));
+    if (!gpu) return NULL;
+    gpu->host = *host;
+    kernel_mutex_init(&gpu->lock);
+    return gpu;
+}
+
+void kernel_gpu_free(KernelGpu *gpu) {
+    if (!gpu) return;
+    for (uint32_t index = 0; index < gpu->resource_count; ++index) {
+        Resource *resource = gpu->resources[index];
+        if (!resource) continue;
+        gpu->host.resource_destroy(gpu->host.ctx, resource->id);
+        host_memory_unmap(resource->view, resource->size);
+        host_memory_close(resource->handle);
+        free(resource);
+    }
+    free(gpu->resources);
+    free(gpu);
+}
+
+// ---- Resources (under the lock) ----------------------------------------------------------------
+
+static Resource *resource_of(KernelGpu *gpu, uint32_t id) {
+    return id && id <= gpu->resource_count ? gpu->resources[id - 1] : NULL;
+}
+
+static int resource_new(KernelGpu *gpu, const HostGpuResource *info, uint64_t size, Resource **out) {
+    uint32_t slot = 0;
+    while (slot < gpu->resource_count && gpu->resources[slot]) ++slot;
+    if (slot == gpu->resource_count) {
+        uint32_t count = gpu->resource_count ? gpu->resource_count * 2 : 16;
+        Resource **grown = realloc(gpu->resources, count * sizeof(*grown));
+        if (!grown) return -LINUX_ENOMEM;
+        memset(grown + gpu->resource_count, 0, (count - gpu->resource_count) * sizeof(*grown));
+        gpu->resources = grown;
+        gpu->resource_count = count;
+    }
+    Resource *resource = calloc(1, sizeof(*resource));
+    if (!resource) return -LINUX_ENOMEM;
+    resource->id = slot + 1;
+    resource->info = *info;
+    resource->size = size;
+    int error = host_memory_create(size, &resource->handle);
+    if (!error && !(resource->view = host_memory_map(resource->handle, size))) error = -LINUX_ENOMEM;
+    if (!error) error = host_memory_grow(resource->handle, resource->view, 0, size);
+    if (!error) error = gpu->host.resource_create(gpu->host.ctx, resource->id, info, resource->view, size);
+    if (error) {
+        if (resource->view) host_memory_unmap(resource->view, size);
+        if (resource->handle) host_memory_close(resource->handle);
+        free(resource);
+        return error;
+    }
+    resource->refs = 1;
+    gpu->resources[slot] = resource;
+    *out = resource;
+    return 0;
+}
+
+static void resource_put(KernelGpu *gpu, Resource *resource) {
+    if (--resource->refs) return;
+    gpu->resources[resource->id - 1] = NULL;
+    gpu->host.resource_destroy(gpu->host.ctx, resource->id);
+    host_memory_unmap(resource->view, resource->size);
+    host_memory_close(resource->handle);
+    free(resource);
+}
+
+// ---- Handles (under the lock) ------------------------------------------------------------------
+
+static Resource *handle_resource(GpuFile *file, uint32_t handle) {
+    return handle && handle <= file->handle_count ? resource_of(file->gpu, file->handles[handle - 1]) : NULL;
+}
+
+// A handle of `resource` in `file`, which takes one reference of it: the handle, or a negative errno.
+static int64_t handle_new(GpuFile *file, Resource *resource) {
+    uint32_t slot = 0;
+    while (slot < file->handle_count && file->handles[slot]) ++slot;
+    if (slot == file->handle_count) {
+        if (file->handle_count >= HANDLES_MAX) return -LINUX_ENOSPC;
+        uint32_t count = file->handle_count ? file->handle_count * 2 : 16;
+        uint32_t *grown = realloc(file->handles, count * sizeof(*grown));
+        if (!grown) return -LINUX_ENOMEM;
+        memset(grown + file->handle_count, 0, (count - file->handle_count) * sizeof(*grown));
+        file->handles = grown;
+        file->handle_count = count;
+    }
+    file->handles[slot] = resource->id;
+    if (file->context) file->gpu->host.context_attach(file->gpu->host.ctx, file->context, resource->id);
+    return slot + 1;
+}
+
+// The handle `file` has of `resource` already (as Linux's drm_prime_lookup_buf_handle), or 0.
+static uint32_t handle_find(const GpuFile *file, uint32_t resource) {
+    for (uint32_t slot = 0; slot < file->handle_count; ++slot)
+        if (file->handles[slot] == resource) return slot + 1;
+    return 0;
+}
+
+static int handle_close(GpuFile *file, uint32_t handle) {
+    Resource *resource = handle_resource(file, handle);
+    if (!resource) return -LINUX_EINVAL;
+    file->handles[handle - 1] = 0;
+    if (file->context && !handle_find(file, resource->id))
+        file->gpu->host.context_detach(file->gpu->host.ctx, file->context, resource->id);
+    resource_put(file->gpu, resource);
+    return 0;
+}
+
+// The file's 3D context, made the first time it renders (Linux's virtio_gpu_create_context), with
+// every resource it has a handle of.
+static int context_of(GpuFile *file) {
+    if (file->context) return 0;
+    KernelGpu *gpu = file->gpu;
+    uint32_t context = ++gpu->next_context;
+    char name[32];
+    snprintf(name, sizeof(name), "vmia-%u", context);
+    int error = gpu->host.context_create(gpu->host.ctx, context, name);
+    if (error) return error;
+    file->context = context;
+    for (uint32_t slot = 0; slot < file->handle_count; ++slot)
+        if (file->handles[slot] && handle_find(file, file->handles[slot]) == slot + 1)
+            gpu->host.context_attach(gpu->host.ctx, context, file->handles[slot]);
+    return 0;
+}
+
+// ---- The render node's file --------------------------------------------------------------------
+
+void kernel_gpu_stat(KernelStat *status) {
+    *status = (KernelStat){.ino = 520, .mode = 0020666u, .nlink = 1, .rdev_major = KERNEL_GPU_MAJOR,
+                           .rdev_minor = KERNEL_GPU_MINOR,
+                           .rdev = ((uint64_t)KERNEL_GPU_MAJOR << 8) | KERNEL_GPU_MINOR, .blksize = 4096};
+}
+
+static int gpu_file_stat(void *object, KernelStat *status) {
+    (void)object;
+    kernel_gpu_stat(status);
+    return 0;
+}
+
+static int gpu_file_get_flags(void *object) { return (int)((GpuFile *)object)->flags; }
+static int gpu_file_set_flags(void *object, unsigned flags) {
+    GpuFile *file = object;
+    file->flags = (file->flags & KOPEN_ACCMODE) | (flags & KOPEN_NONBLOCK);
+    return 0;
+}
+
+// A DRM file is readable when it has events (none: no vblank, no fence events) and always writable.
+static uint32_t gpu_file_poll(void *object) {
+    (void)object;
+    return GUEST_EVENT_OUT;
+}
+
+static void gpu_file_close(void *object) {
+    GpuFile *file = object;
+    KernelGpu *gpu = file->gpu;
+    kernel_mutex_lock(&gpu->lock);
+    for (uint32_t handle = 1; handle <= file->handle_count; ++handle)
+        if (file->handles[handle - 1]) handle_close(file, handle);
+    if (file->context) gpu->host.context_destroy(gpu->host.ctx, file->context);
+    kernel_mutex_unlock(&gpu->lock);
+    free(file->handles);
+    free(file);
+}
+
+// mmap at a buffer's offset (VIRTGPU_MAP) maps its backing, of a buffer this file has a handle of.
+static int gpu_file_memory_object(void *object, uint64_t end, uint64_t *offset, int64_t *handle, uint64_t *capacity,
+                                  uint64_t *inode) {
+    GpuFile *file = object;
+    KernelGpu *gpu = file->gpu;
+    uint32_t id = (uint32_t)(*offset >> MAP_SHIFT);
+    uint64_t at = *offset & ((UINT64_C(1) << MAP_SHIFT) - 1);
+    kernel_mutex_lock(&gpu->lock);
+    Resource *resource = handle_find(file, id) ? resource_of(gpu, id) : NULL;
+    int error = !resource ? -LINUX_EACCES : end < *offset || end - *offset > resource->size - at ? -LINUX_EINVAL : 0;
+    if (!error) {
+        *offset = at;
+        *handle = resource->handle;
+        *capacity = resource->size;
+        *inode = BACKING_IDENTITY(id);
+    }
+    kernel_mutex_unlock(&gpu->lock);
+    return error;
+}
+
+static int gpu_file_describe(void *object, char *out, size_t capacity) {
+    (void)object;
+    return snprintf(out, capacity, "/dev/" KERNEL_GPU_NODE) < (int)capacity ? 0 : -LINUX_ENAMETOOLONG;
+}
+
+static const KernelFileOps gpu_file_ops = {
+    .scope = KSCOPE_PROCESS, .poll_mask = gpu_file_poll, .get_flags = gpu_file_get_flags,
+    .set_flags = gpu_file_set_flags, .stat = gpu_file_stat, .memory_object = gpu_file_memory_object,
+    .describe = gpu_file_describe, .close = gpu_file_close,
+};
+
+int kernel_gpu_open(Instance *instance, unsigned flags, GuestFdResource *out) {
+    if (!instance || !instance->gpu) return -LINUX_ENOENT;
+    GpuFile *file = calloc(1, sizeof(*file));
+    if (!file) return -LINUX_ENOMEM;
+    file->gpu = instance->gpu;
+    file->flags = flags & (KOPEN_ACCMODE | KOPEN_NONBLOCK);
+    *out = (GuestFdResource){.metadata = file, .kind = GUEST_FILE_KERNEL, .ops = &gpu_file_ops};
+    return 0;
+}
+
+// ---- Exported buffers (dma-bufs) ----------------------------------------------------------------
+
+static int gpu_buffer_stat(void *object, KernelStat *status) {
+    *status = (KernelStat){.ino = 0x10000u + ((GpuBuffer *)object)->resource, .mode = 0100600u, .nlink = 1,
+                           .blksize = 4096};
+    return 0;
+}
+
+static int gpu_buffer_memory_object(void *object, uint64_t end, uint64_t *offset, int64_t *handle, uint64_t *capacity,
+                                    uint64_t *inode) {
+    GpuBuffer *buffer = object;
+    KernelGpu *gpu = buffer->gpu;
+    kernel_mutex_lock(&gpu->lock);
+    Resource *resource = resource_of(gpu, buffer->resource);
+    int error = !resource ? -LINUX_EBADF : end < *offset || end > resource->size ? -LINUX_EINVAL : 0;
+    if (!error) {
+        *handle = resource->handle;
+        *capacity = resource->size;
+        *inode = BACKING_IDENTITY(buffer->resource);
+    }
+    kernel_mutex_unlock(&gpu->lock);
+    return error;
+}
+
+static void gpu_buffer_close(void *object) {
+    GpuBuffer *buffer = object;
+    kernel_mutex_lock(&buffer->gpu->lock);
+    Resource *resource = resource_of(buffer->gpu, buffer->resource);
+    if (resource) resource_put(buffer->gpu, resource);
+    kernel_mutex_unlock(&buffer->gpu->lock);
+    free(buffer);
+}
+
+static int gpu_buffer_describe(void *object, char *out, size_t capacity) {
+    return snprintf(out, capacity, "/dmabuf:virtio-gpu-%u", ((GpuBuffer *)object)->resource) < (int)capacity
+               ? 0 : -LINUX_ENAMETOOLONG;
+}
+
+static const KernelFileOps gpu_buffer_ops = {
+    .scope = KSCOPE_PROCESS, .stat = gpu_buffer_stat, .memory_object = gpu_buffer_memory_object,
+    .describe = gpu_buffer_describe, .close = gpu_buffer_close,
+};
+
+int kernel_gpu_file(const GuestFdResource *file) { return file->ops == &gpu_file_ops || file->ops == &gpu_buffer_ops; }
+
+// ---- ioctl --------------------------------------------------------------------------------------
+
+static uint32_t u32(const unsigned char *bytes, size_t offset) {
+    uint32_t value;
+    memcpy(&value, bytes + offset, sizeof(value));
+    return value;
+}
+static uint64_t u64(const unsigned char *bytes, size_t offset) {
+    uint64_t value;
+    memcpy(&value, bytes + offset, sizeof(value));
+    return value;
+}
+static void put32(unsigned char *bytes, size_t offset, uint32_t value) { memcpy(bytes + offset, &value, sizeof(value)); }
+static void put64(unsigned char *bytes, size_t offset, uint64_t value) { memcpy(bytes + offset, &value, sizeof(value)); }
+
+// DRM_IOCTL_VERSION: virtio_gpu 0.0.0 (no fence fds: Mesa's virgl waits on resources instead).
+static int drm_version(const GuestMemory *memory, unsigned char *arg) {
+    static const char *const strings[] = {"virtio_gpu", "0", "virtio GPU"};
+    put32(arg, 0, 0), put32(arg, 4, 0), put32(arg, 8, 0);
+    for (int index = 0; index < 3; ++index) {
+        size_t length = strlen(strings[index]);
+        uint64_t capacity = u64(arg, 16 + 16 * index), address = u64(arg, 24 + 16 * index);
+        size_t copied = capacity < length ? (size_t)capacity : length;
+        if (copied && guest_copy_out(memory, address, strings[index], copied)) return -LINUX_EFAULT;
+        put64(arg, 16 + 16 * index, length);
+    }
+    return 0;
+}
+
+static int get_param(const GuestMemory *memory, const unsigned char *arg) {
+    uint64_t value;
+    switch (u64(arg, 0)) {
+    case PARAM_3D_FEATURES: case PARAM_CAPSET_QUERY_FIX: value = 1; break;
+    case 3: case 4: case 5: case 6: case 7: value = 0; break; // blob, host visible, cross device, context init, capset ids
+    default: return -LINUX_EINVAL;
+    }
+    return guest_copy_out(memory, u64(arg, 8), &value, sizeof(value)) ? -LINUX_EFAULT : 0;
+}
+
+// VIRTGPU_GET_CAPS: capability set `id` of a version the host has.
+static int get_caps(KernelGpu *gpu, const GuestMemory *memory, const unsigned char *arg) {
+    uint32_t id = u32(arg, 0), version = u32(arg, 4), size = u32(arg, 16);
+    uint32_t found_id = 0, max_version = 0, max_size = 0;
+    for (uint32_t index = 0;; ++index) {
+        if (gpu->host.capset_info(gpu->host.ctx, index, &found_id, &max_version, &max_size)) return -LINUX_EINVAL;
+        if (found_id == id) break;
+    }
+    if (version > max_version) return -LINUX_EINVAL;
+    if (size > max_size) size = max_size;
+    void *caps = calloc(1, size ? size : 1);
+    if (!caps) return -LINUX_ENOMEM;
+    int error = gpu->host.capset(gpu->host.ctx, id, version, caps, size);
+    if (!error && guest_copy_out(memory, u64(arg, 8), caps, size)) error = -LINUX_EFAULT;
+    free(caps);
+    return error;
+}
+
+static int resource_create(GpuFile *file, unsigned char *arg) {
+    HostGpuResource info = {u32(arg, 0), u32(arg, 4), u32(arg, 8), u32(arg, 12), u32(arg, 16), u32(arg, 20),
+                            u32(arg, 24), u32(arg, 28), u32(arg, 32), u32(arg, 36)};
+    uint64_t size = u32(arg, 48);
+    size = size ? (size + PAGE - 1) & ~(uint64_t)(PAGE - 1) : PAGE; // as Linux's virtio_gpu_resource_create_ioctl
+    if (!info.width || !info.height || !info.depth || !info.array_size) return -LINUX_EINVAL;
+    Resource *resource;
+    int error = resource_new(file->gpu, &info, size, &resource);
+    if (error) return error;
+    int64_t handle = handle_new(file, resource);
+    if (handle < 0) {
+        resource_put(file->gpu, resource);
+        return (int)handle;
+    }
+    put32(arg, 40, (uint32_t)handle);
+    put32(arg, 44, resource->id);
+    return 0;
+}
+
+static int resource_transfer(GpuFile *file, const unsigned char *arg, int to_host) {
+    KernelGpu *gpu = file->gpu;
+    Resource *resource = handle_resource(file, u32(arg, 0));
+    if (!resource) return -LINUX_ENOENT;
+    int error = context_of(file);
+    if (error) return error;
+    HostGpuBox box = {u32(arg, 4), u32(arg, 8), u32(arg, 12), u32(arg, 16), u32(arg, 20), u32(arg, 24)};
+    uint64_t offset = u32(arg, 32);
+    if (offset >= resource->size) return -LINUX_EINVAL;
+    // The guest wrote the backing through its mappings: the host reads it now; or the host writes it,
+    // which the guest's mappings see after.
+    if (to_host) host_memory_fetch(resource->handle, 0, resource->size);
+    error = gpu->host.transfer(gpu->host.ctx, file->context, resource->id, to_host, u32(arg, 28), &box, offset,
+                               u32(arg, 36), u32(arg, 40));
+    if (!to_host) host_memory_publish(resource->handle, 0, resource->size);
+    resource->busy = gpu->next_fence; // the transfer is ordered after what was submitted
+    return error;
+}
+
+static int execbuffer(GpuFile *file, const GuestMemory *memory, const unsigned char *arg) {
+    KernelGpu *gpu = file->gpu;
+    uint32_t flags = u32(arg, 0), size = u32(arg, 4), count = u32(arg, 24);
+    if (flags & ~(uint32_t)(EXECBUF_FENCE_FD_IN | EXECBUF_FENCE_FD_OUT | EXECBUF_RING_IDX)) return -LINUX_EINVAL;
+    if (flags & (EXECBUF_FENCE_FD_IN | EXECBUF_FENCE_FD_OUT)) return -LINUX_EINVAL; // no fence fds (version 0.0)
+    if (size > COMMANDS_MAX || count > HANDLES_MAX) return -LINUX_EINVAL;
+    int error = context_of(file);
+    if (error) return error;
+    uint32_t *handles = count ? malloc(count * sizeof(*handles)) : NULL;
+    void *commands = malloc(size ? size : 1);
+    if ((count && !handles) || !commands) error = -LINUX_ENOMEM;
+    if (!error && count && guest_copy_in(memory, u64(arg, 16), handles, count * sizeof(*handles))) error = -LINUX_EFAULT;
+    if (!error && guest_copy_in(memory, u64(arg, 8), commands, size)) error = -LINUX_EFAULT;
+    for (uint32_t index = 0; index < count && !error; ++index)
+        if (!handle_resource(file, handles[index])) error = -LINUX_ENOENT;
+    if (!error) {
+        uint64_t fence = ++gpu->next_fence;
+        error = gpu->host.submit(gpu->host.ctx, file->context, commands, size, fence);
+        for (uint32_t index = 0; index < count && !error; ++index) handle_resource(file, handles[index])->busy = fence;
+    }
+    free(handles);
+    free(commands);
+    return error;
+}
+
+// VIRTGPU_WAIT: until what was submitted naming the buffer is done. A backend whose GPU calls are
+// synchronous (WebGL) retires every fence by the time it is asked; another one is asked until it has.
+static int resource_wait(GpuFile *file, const unsigned char *arg) {
+    KernelGpu *gpu = file->gpu;
+    Resource *resource = handle_resource(file, u32(arg, 0));
+    if (!resource) return -LINUX_ENOENT;
+    int error = context_of(file);
+    if (error) return error;
+    for (;;) {
+        if (gpu->host.retired(gpu->host.ctx) >= resource->busy) return 0;
+        if (u32(arg, 4) & WAIT_NOWAIT) return -LINUX_EBUSY;
+        kernel_mutex_unlock(&gpu->lock);
+        kernel_mutex_lock(&gpu->lock);
+        if (!(resource = handle_resource(file, u32(arg, 0)))) return -LINUX_ENOENT;
+    }
+}
+
+static int prime_export(GpuFile *file, GuestFdTable *table, unsigned char *arg) {
+    Resource *resource = handle_resource(file, u32(arg, 0));
+    uint32_t flags = u32(arg, 4);
+    if (!resource) return -LINUX_ENOENT;
+    if (flags & ~(uint32_t)(DRM_CLOEXEC | DRM_RDWR)) return -LINUX_EINVAL;
+    GpuBuffer *buffer = malloc(sizeof(*buffer));
+    if (!buffer) return -LINUX_ENOMEM;
+    *buffer = (GpuBuffer){file->gpu, resource->id};
+    ++resource->refs;
+    GuestFdResource opened = {.metadata = buffer, .kind = GUEST_FILE_KERNEL, .ops = &gpu_buffer_ops};
+    int fd = guest_fd_add(table, opened, flags & DRM_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
+    if (fd < 0) {
+        resource_put(file->gpu, resource);
+        free(buffer);
+        return fd;
+    }
+    put32(arg, 8, (uint32_t)fd);
+    return 0;
+}
+
+static int prime_import(GpuFile *file, GuestFdTable *table, unsigned char *arg) {
+    GuestFileDescription *description = guest_fd_acquire(table, (int)u32(arg, 8));
+    if (!description) return -LINUX_EBADF;
+    const GuestFdResource *other = guest_file_resource(description);
+    int error = 0;
+    if (other->ops != &gpu_buffer_ops || ((GpuBuffer *)other->metadata)->gpu != file->gpu) error = -LINUX_EINVAL;
+    Resource *resource = error ? NULL : resource_of(file->gpu, ((GpuBuffer *)other->metadata)->resource);
+    if (!error && !resource) error = -LINUX_EBADF;
+    uint32_t handle = resource ? handle_find(file, resource->id) : 0;
+    if (!error && !handle) {
+        ++resource->refs;
+        int64_t made = handle_new(file, resource);
+        if (made < 0) {
+            resource_put(file->gpu, resource);
+            error = (int)made;
+        } else {
+            handle = (uint32_t)made;
+        }
+    }
+    guest_file_release(description);
+    if (!error) put32(arg, 0, handle);
+    return error;
+}
+
+static int64_t file_ioctl(GpuFile *file, const GuestMemory *memory, GuestFdTable *table, uint32_t nr, unsigned char *arg) {
+    KernelGpu *gpu = file->gpu;
+    switch (nr) {
+    case NR_VERSION: return drm_version(memory, arg);
+    case NR_GET_CAP:
+        switch (u64(arg, 0)) {
+        case DRM_CAP_DUMB_BUFFER: case DRM_CAP_TIMESTAMP_MONOTONIC: put64(arg, 8, 1); return 0;
+        case DRM_CAP_PRIME: put64(arg, 8, DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT); return 0;
+        default: put64(arg, 8, 0); return 0;
+        }
+    case NR_SET_CLIENT_CAP: return -LINUX_EINVAL; // none of the modesetting ones: a render node
+    case NR_GETPARAM: return get_param(memory, arg);
+    case NR_GET_CAPS: return get_caps(gpu, memory, arg);
+    case NR_CONTEXT_INIT: case NR_RESOURCE_CREATE_BLOB: return -LINUX_EINVAL; // not offered (GETPARAM)
+    }
+    kernel_mutex_lock(&gpu->lock);
+    int64_t result;
+    switch (nr) {
+    case NR_GEM_CLOSE: result = handle_close(file, u32(arg, 0)); break;
+    case NR_RESOURCE_CREATE: result = resource_create(file, arg); break;
+    case NR_RESOURCE_INFO: {
+        Resource *resource = handle_resource(file, u32(arg, 0));
+        result = resource ? 0 : -LINUX_ENOENT;
+        if (resource) put32(arg, 4, resource->id), put32(arg, 8, (uint32_t)resource->size), put32(arg, 12, 0);
+        break;
+    }
+    case NR_MAP: {
+        Resource *resource = handle_resource(file, u32(arg, 8));
+        result = resource ? 0 : -LINUX_ENOENT;
+        if (resource) put64(arg, 0, (uint64_t)resource->id << MAP_SHIFT);
+        break;
+    }
+    case NR_TRANSFER_TO_HOST: case NR_TRANSFER_FROM_HOST: result = resource_transfer(file, arg, nr == NR_TRANSFER_TO_HOST); break;
+    case NR_EXECBUFFER: result = execbuffer(file, memory, arg); break;
+    case NR_WAIT: result = resource_wait(file, arg); break;
+    case NR_PRIME_HANDLE_TO_FD: result = prime_export(file, table, arg); break;
+    case NR_PRIME_FD_TO_HANDLE: result = prime_import(file, table, arg); break;
+    default: result = -LINUX_EINVAL; break;
+    }
+    kernel_mutex_unlock(&gpu->lock);
+    return result;
+}
+
+int64_t kernel_gpu_ioctl(const GuestFdResource *resource, const GuestMemory *memory, GuestFdTable *table,
+                         uint32_t request, uint64_t address) {
+    // _IOC: direction (1 written to the kernel, 2 read from it), size, type, number. As Linux's
+    // drm_ioctl, the argument is the caller's size of it, zero-extended to the kernel's.
+    uint32_t nr = request & 0xff, type = (request >> 8) & 0xff, size = (request >> 16) & 0x3fff, direction = request >> 30;
+    if (resource->ops == &gpu_buffer_ops) return -LINUX_ENOTTY; // DMA_BUF_IOCTL_SYNC and the rest: nothing to do
+    if (type != DRM_TYPE) return -LINUX_ENOTTY;
+    unsigned char arg[128] = {0};
+    if (size > sizeof(arg)) return -LINUX_EINVAL;
+    if ((direction & 1) && size && guest_copy_in(memory, address, arg, size)) return -LINUX_EFAULT;
+    int64_t result = file_ioctl(resource->metadata, memory, table, nr, arg);
+    if (!result && (direction & 2) && size && guest_copy_out(memory, address, arg, size)) return -LINUX_EFAULT;
+    return result;
+}

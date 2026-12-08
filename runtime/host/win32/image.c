@@ -449,11 +449,11 @@ int64_t windows_image_map_shared(WindowsImage *image, const GuestFdResource *fil
         if ((open_flags & KOPEN_ACCMODE) == KOPEN_WRONLY) return -LINUX_EACCES;
         uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
         MmSource object = {.writable = (open_flags & KOPEN_ACCMODE) == KOPEN_RDWR};
-        uint64_t identity;
-        int error = file->ops->memory_object(file->metadata, end, &object.host_file, &object.length, &identity);
+        uint64_t identity, at[6] = {args[0], args[1], args[2], args[3], args[4], args[5]};
+        int error = file->ops->memory_object(file->metadata, end, &at[5], &object.host_file, &object.length, &identity);
         if (error) return error;
         object.object = kernel_object_tmpfs_key(identity);
-        return windows_mmap_file(&image->memory, &image->allocations, args, &object);
+        return windows_mmap_file(&image->memory, &image->allocations, at, &object);
     }
     // The host file behind the open file: itself, or a FUSE passthrough open's backing file.
     const GuestFdResource *host = guest_resource_host_file(file);

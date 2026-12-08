@@ -70,8 +70,8 @@ static int read_rights(const GuestSockets *sockets, const GuestSocketMessage *ms
                     return -LINUX_EOPNOTSUPP;
                 }
                 int64_t handle;
-                uint64_t capacity, identity;
-                int error = resource->ops->memory_object(resource->metadata, 0, &handle, &capacity, &identity);
+                uint64_t capacity, identity, offset = 0;
+                int error = resource->ops->memory_object(resource->metadata, 0, &offset, &handle, &capacity, &identity);
                 if (error) { guest_file_release(file); return error; }
                 rights->native[rights->count++] = (int)handle;
             } else {

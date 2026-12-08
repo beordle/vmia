@@ -408,7 +408,9 @@ static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64
 }
 
 // mmap of open file `file` (args[4], its descriptor, unused here).
-static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, const uint64_t args[6]) {
+static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, const uint64_t given[6]) {
+    // The object's offset may be another than the file's (KernelFileOps.memory_object).
+    uint64_t args[6] = {given[0], given[1], given[2], given[3], given[4], given[5]};
     if (kernel_tmpfs_is_memfd(file)) return kernel_tmpfs_memfd_map(file, args, map_memfd, &self->space);
     // The host file holds the pages (a FUSE passthrough open's is its backing file).
     const GuestFdResource *host = guest_resource_host_file(file);
@@ -420,7 +422,7 @@ static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, c
         int64_t handle;
         uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
         uint64_t capacity, identity;
-        int error = file->ops->memory_object(file->metadata, end, &handle, &capacity, &identity);
+        int error = file->ops->memory_object(file->metadata, end, &args[5], &handle, &capacity, &identity);
         if (error) return error;
         source.host_file = handle;
         source.object = kernel_object_tmpfs_key(identity);

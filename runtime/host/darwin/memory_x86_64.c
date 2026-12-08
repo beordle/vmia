@@ -316,7 +316,9 @@ void darwin_x86_memory_destroy(DarwinX86Memory *address_space) {
     *address_space = (DarwinX86Memory){0};
 }
 
-static int64_t map_guest(const MmSpace *space, const GuestFdTable *files, const uint64_t args[6]) {
+static int64_t map_guest(const MmSpace *space, const GuestFdTable *files, const uint64_t given[6]) {
+    // The object's offset may be another than the file's (KernelFileOps.memory_object).
+    uint64_t args[6] = {given[0], given[1], given[2], given[3], given[4], given[5]};
     if (args[3] & LINUX_MAP_ANONYMOUS) return mm_map(space, args, NULL);
     const GuestFdResource *resource = guest_fd_get(files, (int)(uint32_t)args[4]);
     if (!resource) return -LINUX_EBADF;
@@ -326,7 +328,7 @@ static int64_t map_guest(const MmSpace *space, const GuestFdTable *files, const 
         int64_t handle;
         uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
         uint64_t capacity, identity;
-        int error = resource->ops->memory_object(resource->metadata, end, &handle, &capacity, &identity);
+        int error = resource->ops->memory_object(resource->metadata, end, &args[5], &handle, &capacity, &identity);
         if (error) return error;
         fd = (int)handle;
     }
