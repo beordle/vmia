@@ -32,6 +32,7 @@
 #include "core/task/sys_task.h"
 #include "core/task/seccomp.h"
 #include "core/task/vfork.h"
+#include "core/task/execve.h"
 #include "core/task/inprocess.h"
 #include "core/net/socket.h"
 #include "../../core/fs/mount_plan.h"
@@ -580,13 +581,6 @@ static int64_t job_call(JobRequest request, int argument, int *output) {
     return error ? -darwin_linux_errno(error) : reply.value;
 }
 
-void darwin_guest_on_exec(const KernelExec *program) {
-    kernel_process_exec(kernel_current, program);
-    guest_fd_close_on_exec(&current()->files);
-    kernel_signal_on_exec(kernel_current);
-    kernel_current->process->vdso_sigreturn = 0; // the new program's vDSO sets it
-}
-
 // ---- Files ----------------------------------------------------------------------------------------
 
 // A write found no reader: Linux's SIGPIPE goes to the writer (darwin_file.h).
@@ -722,41 +716,71 @@ static int memfd_create_guest(uint64_t name_addr, uint64_t flags) {
     return err ? err : guest_fd_add(&current()->files, resource, (flags & 1u) ? GUEST_FD_CLOEXEC : 0);
 }
 
-// execve: the program read through the mount table, with its interpreter (core/task/program.h), and
-// loaded by the engine's exec, which replaces the old program only once everything else is done.
-// A vfork child's starts in a new guest process of this host process when it runs several
-// (kernel_inprocess_exec: the engine's DarwinGuestEngine.load takes `program` over); else in a host
-// fork of this worker (fork_inline_exec).
+// execve is core's (core/task/execve.h, refactor/35-exec-phases.md); the engine builds and replaces
+// the image (DarwinGuestEngine.build, .replace). A vfork child's program starts in a new guest
+// process of this host process when it runs several (kernel_inprocess_exec: the engine's
+// DarwinGuestEngine.load takes `program` over); else in a host fork of this worker
+// (fork_inline_exec), which goes on to the point of no return as the child.
 static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *ready);
 
-static int64_t exec_guest(KernelTask *caller, const uint64_t args[6]) {
-    KernelProgram program = {0};
-    KernelFiles *files = caller->syscall_host->kernel_files;
-    int64_t result = kernel_exec_copy(files, current()->memory, args[0], args[1], args[2], &program.exec);
-    if (!result) result = kernel_program_prepare(files, root.process.machine, &program);
-    if (!result && task.engine->check && task.engine->check(&program)) result = -LINUX_ENOEXEC;
-    if (!result && kernel_vfork_active(caller->process) && inprocess) {
-        int64_t started = kernel_inprocess_exec(inprocess, caller, caller->syscall_host, &program.exec, &program);
-        if (started < 0) {
-            kernel_program_release(&program);
-            return started;
-        }
+// The socket the parent of a host fork's vfork child waits on (fork_inline_exec), in the child.
+typedef struct DarwinExec {
+    int ready;
+} DarwinExec;
+
+static int exec_check(void *context, const KernelProgram *program) {
+    (void)context;
+    return task.engine->check && task.engine->check(program) ? -LINUX_ENOEXEC : 0;
+}
+
+static int exec_elsewhere(void *context, KernelTask *caller, KernelProgram *program, KernelFiles **files,
+                          int64_t *result) {
+    DarwinExec *exec = context;
+    if (inprocess) {
+        KernelProgram taken = *program;
+        *program = (KernelProgram){0};
+        int64_t started = kernel_inprocess_exec(inprocess, caller, caller->syscall_host, &taken.exec, &taken);
+        if (started < 0) kernel_program_release(&taken);
         // The vfork child became the new process, or ended in the table (kernel_vfork_exit): either
         // way the thread is its parent's again as the call returns (the engine's join).
-        return inprocess->host;
+        *result = started < 0 ? started : inprocess->host;
+        return 1;
     }
-    int ready = -1;
-    if (!result && kernel_vfork_active(caller->process)) result = fork_inline_exec(caller, files, &ready);
-    if (!result) result = task.engine->exec(&program);
-    if (!result) darwin_guest_show_program(&program);
-    kernel_program_release(&program);
-    if (ready >= 0) {
-        // A native child was committed. A failure replacing its mappings ends
-        // that child, while EOF releases the parent's suspended vfork call.
+    int64_t forked = fork_inline_exec(caller, caller->syscall_host->kernel_files, &exec->ready);
+    if (forked) { // the parent's: the child's host pid, or the failure
+        *result = forked;
+        return 1;
+    }
+    *files = &current()->kernel_files; // the vfork child's, which this process now has
+    return 0;
+}
+
+static int exec_build(void *context, KernelTask *caller, KernelProgram *program) {
+    (void)context, (void)caller;
+    return task.engine->build ? task.engine->build(program) : 0;
+}
+
+static int exec_replace(void *context, KernelTask *caller, KernelProgram *program) {
+    (void)context, (void)caller;
+    int error = task.engine->replace(program);
+    if (!error) darwin_guest_show_program(program);
+    return error;
+}
+
+static const KernelExecHost exec_host = {
+    .check = exec_check, .start_elsewhere = exec_elsewhere, .build = exec_build, .replace = exec_replace};
+
+static int64_t exec_guest(KernelTask *caller, const uint64_t args[6]) {
+    DarwinExec exec = {.ready = -1};
+    int64_t result = kernel_execve(caller, caller->syscall_host->kernel_files, current()->memory, args, &exec_host,
+                                   &exec);
+    if (exec.ready >= 0) {
+        // A native child was committed. A failure before its program is there ends that child,
+        // while EOF releases the parent's suspended vfork call.
         if (result) _exit(126);
         char installed = 1;
-        send(ready, &installed, sizeof(installed), MSG_NOSIGNAL);
-        close(ready);
+        send(exec.ready, &installed, sizeof(installed), MSG_NOSIGNAL);
+        close(exec.ready);
     }
     return result;
 }

@@ -53,6 +53,8 @@ static struct {
     int polling;          // the engine checks for safe points (more than one thread ever)
     int exec_pending;     // execve replaced the program: the thread starts it as the call ends
     GuestAddress exec_entry, exec_stack;
+    GuestMemory exec_memory;    // the new program's, built (build_program) and not yet the process's
+    DarwinX86Memory exec_space;
     GuestHost host;       // darwin_guest_host, with this engine's operations first
 } worker;
 
@@ -108,7 +110,10 @@ static _Noreturn void terminate_by_signal(int signal) {
     _exit(128 + signal);
 }
 
-// X86ShadowHost.safe_point: the thread takes its signals, or the fault of its guest code.
+static void end_thread(X86Thread *thread, int status);
+
+// X86ShadowHost.safe_point: the thread takes its signals, or the fault of its guest code; or it ends,
+// when another thread's execve ends it (kernel_exec_end_threads).
 static void deliver_signal(X86ThreadState *state, const X86ShadowSignal *event) {
     X86Thread *thread = of_state(state);
     KernelTask *task = &thread->thread.task;
@@ -140,6 +145,7 @@ static void deliver_signal(X86ThreadState *state, const X86ShadowSignal *event) 
     }
     kernel_signal_park(task, &regs); // a tracer's stop
     task->regs = NULL;
+    if (task->exiting) end_thread(thread, 0); // another thread's execve ends it
     unlock_process();
     x86_shadow_load_context(state, &regs);
 }
@@ -160,30 +166,31 @@ static const DarwinSignalEngine signal_engine = {.host_signals = 1u << (SIGFPE -
 
 // ---- The process's engine (darwin_guest.h) --------------------------------------------------------
 
-// execve: the new program in an address space of its own, which takes the old one's place once
-// it is complete; the calling thread starts it as the call ends.
-static int exec_program(KernelProgram *program) {
-    if (worker.threads > 1) return -LINUX_EBUSY;
-    GuestMemory next_memory = {.page_size = worker.memory.page_size, .objects = worker.memory.objects};
-    DarwinX86Memory next_space = {0};
-    GuestAddress entry, stack;
-    int error = darwin_x86_memory_init(&next_space, &next_memory);
-    if (!error && darwin_x86_program_load(&next_space, program, &worker.model, &entry, &stack)) error = -LINUX_ENOMEM;
-    if (error) {
-        darwin_x86_memory_destroy(&next_space);
-        return error;
-    }
-    darwin_guest_on_exec(&program->exec);
+// execve's (DarwinGuestEngine.build, .replace): the new program in an address space of its own,
+// built once the other threads are gone, which takes the old one's place past the point of no
+// return; the calling thread starts it as the call ends.
+static int build_program(KernelProgram *program) {
+    worker.exec_memory = (GuestMemory){.page_size = worker.memory.page_size, .objects = worker.memory.objects};
+    worker.exec_space = (DarwinX86Memory){0};
+    int error = darwin_x86_memory_init(&worker.exec_space, &worker.exec_memory);
+    if (!error && darwin_x86_program_load(&worker.exec_space, program, &worker.model, &worker.exec_entry,
+                                          &worker.exec_stack))
+        error = -LINUX_ENOMEM;
+    if (error) darwin_x86_memory_destroy(&worker.exec_space);
+    return error;
+}
+
+static int replace_program(KernelProgram *program) {
+    (void)program;
     reset_shadow(worker.polling);
     darwin_x86_memory_destroy(&worker.space);
-    worker.memory = next_memory;
-    worker.space = next_space;
+    worker.memory = worker.exec_memory;
+    worker.space = worker.exec_space;
     worker.space.space.memory = &worker.memory;
     worker.space.space.context = &worker.space;
+    worker.exec_space = (DarwinX86Memory){0};
     X86Thread *thread = running();
     if (thread) thread->clear_tid = 0;
-    worker.exec_entry = entry;
-    worker.exec_stack = stack;
     worker.exec_pending = 1;
     return 0;
 }
@@ -203,7 +210,7 @@ static void after_fork(int child) {
 static void forked(void) {}
 
 static const DarwinGuestEngine engine = {
-    .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .exec = exec_program, .forked = forked,
+    .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .build = build_program, .replace = replace_program, .forked = forked,
     .before_fork = before_fork, .after_fork = after_fork,
 };
 
@@ -336,6 +343,12 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
     if (kernel_syscall_exit(task, call.number, result.value)) kernel_signal_park(task, &regs); // a tracer's stop
     kernel_lock_release(task);
     task->regs = NULL;
+    // Another thread's execve ends this one (kernel_exec_end_threads), or its own failed past the
+    // point of no return.
+    if (task->exiting) {
+        worker.exec_pending = 0;
+        end_thread(thread, 0);
+    }
     if (worker.exec_pending) {
         worker.exec_pending = 0;
         x86_shadow_thread_exit(state);

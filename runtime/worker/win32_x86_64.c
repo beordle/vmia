@@ -46,6 +46,7 @@
 #include "core/task/task.h"
 #include "core/task/vdso.h"
 #include "core/task/vfork.h"
+#include "core/task/execve.h"
 #include "../core/fs/builtin.h"
 #include "core/net/socket.h"
 #include "../core/net/unix_socket.h"
@@ -1135,61 +1136,69 @@ static KernelBuiltinMounts *shown_vfs(const WorkerProcess *self) {
     return self == worker.root ? &worker.mounts.table.vfs : NULL;
 }
 
-// execve: everything that can fail is done before the old program goes. Once the program is
-// prepared, the process's other threads end (kernel_exec_end_threads, which may park: the call's
-// run again takes back the program it prepared, kernel_exec_prepared), as on Linux, and the
-// calling thread, whichever it is, runs the new program as the process's first. When another
-// thread's execve ends this one meanwhile, the dispatcher ends it as the call returns.
-static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
-    WorkerProcess *self = worker_process(task->process);
-    const GuestMemory *memory = &self->image.memory;
-    KernelProgram program = {0};
-    KernelFiles *files = kernel_files_of(task);
-    int error = 0;
-    if (!kernel_exec_prepared(task, &program)) {
-        error = kernel_exec_copy(files, memory, args[0], args[1], args[2], &program.exec);
-        if (!error) error = kernel_program_prepare(files, GUEST_X86_64, &program);
-    }
-    // The vfork child's program starts in a new guest process of this host process.
-    if (!error && kernel_vfork_active(task->process) && worker.multi) return exec_inprocess(task, &program);
-    if (!error && kernel_vfork_active(task->process)) {
-        // The vfork child becomes a clean worker of its own, which runs the program.
-        KernelHandoffFiles handoff = socket_handoff(NULL);
-        int64_t started = kernel_exec_record_start(task, &program, &handoff, 0);
-        kernel_program_release(&program);
-        return started < 0 ? started : finish_vfork(task, started);
-    }
-    // The new image takes the old one's stack, which the other threads must be done with.
-    if (!error) error = kernel_exec_end_threads(task, &program);
+// execve is core's (core/task/execve.h, refactor/35-exec-phases.md); the worker says how a vfork
+// child's program starts elsewhere and how the image is built and replaced. The calling thread,
+// whichever it is, runs the new program as the process's first.
+typedef struct WorkerExec {
+    WorkerProcess *self;
     WindowsImage candidate;
     GuestAddress entry, sp;
     // A program that needs the old one's addresses (a static program linked where this one is) is
     // built once the old one is gone, past the point of no return.
-    int replace = !error && windows_image_exec_overlaps(&program, &self->image);
-    if (!error && !replace) error = windows_image_exec_build(&loader, &program, &self->image, &candidate, &entry, &sp);
-    if (error) {
-        kernel_program_release(&program);
-        return error;
+    int deferred;
+} WorkerExec;
+
+// KernelExecHost.start_elsewhere: in a new guest process of this host process when it runs
+// several; else the vfork child becomes a clean worker of its own, which runs the program.
+static int exec_elsewhere(void *context, KernelTask *task, KernelProgram *program, KernelFiles **files,
+                          int64_t *result) {
+    (void)context, (void)files;
+    if (worker.multi) {
+        KernelProgram taken = *program;
+        *program = (KernelProgram){0};
+        *result = exec_inprocess(task, &taken);
+        return 1;
     }
+    KernelHandoffFiles handoff = socket_handoff(NULL);
+    int64_t started = kernel_exec_record_start(task, program, &handoff, 0);
+    *result = started < 0 ? started : finish_vfork(task, started);
+    return 1;
+}
+
+// KernelExecHost.build: the new image beside the old one, whose stack it takes (the other threads
+// are done with it).
+static int exec_build(void *context, KernelTask *task, KernelProgram *program) {
+    (void)task;
+    WorkerExec *exec = context;
+    exec->deferred = windows_image_exec_overlaps(program, &exec->self->image);
+    if (exec->deferred) return 0;
+    return windows_image_exec_build(&loader, program, &exec->self->image, &exec->candidate, &exec->entry, &exec->sp);
+}
+
+// KernelExecHost.replace: the engine forgets the old program's code, the new image replaces the old.
+static int exec_replace(void *context, KernelTask *task, KernelProgram *program) {
+    (void)task;
+    WorkerExec *exec = context;
+    WorkerProcess *self = exec->self;
     x86_shadow_reset_all(self->engine->shadow);
-    // The point of no return: the robust list goes while the old program's memory is still there.
-    kernel_process_exec(task, &program.exec);
-    if (replace) {
+    if (exec->deferred) {
         windows_image_exec_clear(&self->image);
-        // As Linux, a failure from here on ends the process with SIGSEGV.
-        if (windows_image_exec_build(&loader, &program, &self->image, &candidate, &entry, &sp)) {
-            if (!ends_alone(self)) crash(139);
-            kernel_program_release(&program);
-            die(task, KERNEL_SIGSEGV);
-        }
+        int error = windows_image_exec_build(&loader, program, &self->image, &exec->candidate, &exec->entry, &exec->sp);
+        if (error) return error;
     }
-    windows_image_exec_commit(&self->image, &candidate, &self->program, &program, shown_vfs(self), &self->files,
-                              task);
+    windows_image_exec_commit(&self->image, &exec->candidate, &self->program, program, shown_vfs(self));
     keep_vdso_clock(self);
     active->fs_base = 0;
     active->guest.clear_tid = 0;
-    set_entry_state(self, active, entry, sp);
+    set_entry_state(self, active, exec->entry, exec->sp);
     return 0;
+}
+
+static const KernelExecHost exec_host = {.start_elsewhere = exec_elsewhere, .build = exec_build, .replace = exec_replace};
+
+static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
+    WorkerExec exec = {.self = worker_process(task->process)};
+    return kernel_execve(task, kernel_files_of(task), &exec.self->image.memory, args, &exec_host, &exec);
 }
 
 static void set_fs_base(uint64_t base) {
@@ -2142,7 +2151,7 @@ static int handle_syscall(GuestContext *regs) {
                 (unsigned long long)call.args[3], (unsigned long long)call.args[4],
                 (unsigned long long)call.args[5], (long long)result.value, origin);
     }
-    int replaced = call.number == 59 && result.value == 0 && !result.seccomp_blocked;
+    int replaced = call.number == 59 && result.value == 0 && !result.seccomp_blocked && !task->exiting;
     if (!result.exited && !replaced && kernel_syscall_exit(task, call.number, result.value)) {
         kernel_signal_park(task, regs); // a tracer's stop, a frozen process (kernel_signal_freeze)
         if (kernel_vfork_killed(task->process)) end_killed_vfork(task, regs);
