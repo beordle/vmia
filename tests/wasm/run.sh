@@ -157,4 +157,7 @@ check_tty() {
 check_tty 'terminal' run -t --tty-size 100x30 alpine /bin/busybox sh -c \
     'stty size; tty; [ -t 1 ] && echo a terminal; read x; echo "[$x]"'
 
+# The network through a Wisp relay (refactor/40-wisp.md): tests/wisp/run.sh, on this vmia.wasm.
+NODE=$node sh "$repo/tests/wisp/run.sh" "$out" || failures=$((failures + 1))
+
 [ "$failures" -eq 0 ]
