@@ -10,13 +10,16 @@
 
 #include <string.h>
 
-typedef enum {
-    UNIX_UNCONNECTED = 0,
-    UNIX_LISTENING,
-    UNIX_CONNECTED,
-    UNIX_EMBRYO,  // on a listener's accept queue
-    UNIX_CLOSED,  // released: kept only while messages it sent are queued (KernelUnixEndpoint.charged)
-} UnixState;
+// The transport's records and operations (core/net/transport.h), by the names this file uses.
+typedef KernelTransportOp Op;
+typedef KernelTransportCursor Cursor;
+enum {
+    UNIX_UNCONNECTED = KERNEL_TRANSPORT_UNCONNECTED,
+    UNIX_LISTENING = KERNEL_TRANSPORT_LISTENING,
+    UNIX_CONNECTED = KERNEL_TRANSPORT_CONNECTED,
+    UNIX_EMBRYO = KERNEL_TRANSPORT_EMBRYO,
+    UNIX_CLOSED = KERNEL_TRANSPORT_CLOSED,
+};
 
 enum {
     // Linux's defaults: net.core.wmem_default and rmem_default, wmem_max and rmem_max, the
@@ -35,159 +38,45 @@ enum {
 
 enum { GC_CANDIDATE = 1, GC_ALIVE = 2 };
 
-// ---- One operation: the lock, and what it leaves to do once released ----------------------------
-
-typedef struct {
-    KernelUnix *view;
-    KernelUnixArea *area;
-    uint64_t in[KERNEL_UNIX_ENDPOINTS / 64], out[KERNEL_UNIX_ENDPOINTS / 64];
-    uint16_t closing[KERNEL_UNIX_ENDPOINTS]; // endpoints whose last reference went
-    unsigned closing_count;
-    int collect; // an endpoint closed while endpoints are in flight
-    unsigned retired_rights;
-} Op;
-
-static void begin(Op *op, KernelUnix *view) {
-    op->view = view;
-    op->area = view->area;
-    memset(op->in, 0, sizeof(op->in));
-    memset(op->out, 0, sizeof(op->out));
-    op->closing_count = 0;
-    op->collect = 0;
-    op->retired_rights = 0;
-    kernel_ptable_lock_word(view->table, &view->area->lock);
-}
-
-static void finish_closing(Op *op);
-static void collect(Op *op);
-
-// Releases the lock, then lets go of the broker holds that were dropped and wakes whoever waits
-// for what changed.
-static void end(Op *op) {
-    finish_closing(op);
-    if (op->collect) collect(op);
-    KernelUnixArea *area = op->area;
-    // Whether holds were dropped is looked at before the lock is taken again: an op that drops one
-    // does so under the lock and then comes here itself, so a list seen empty is one this op need
-    // not drain, and the common op takes the instance's lock once.
-    int releasing = __atomic_load_n(&area->release, __ATOMIC_RELAXED) != 0;
-    kernel_ptable_unlock_word(&area->lock);
-    while (releasing) {
-        int64_t hold = -1;
-        kernel_ptable_lock_word(op->view->table, &area->lock);
-        uint32_t index = area->release;
-        if (index) {
-            KernelUnixRightRecord *record = &area->rights[index - 1];
-            area->release = record->next;
-            hold = record->right.hold;
-            record->next = area->free_right;
-            area->free_right = index;
-        }
-        kernel_ptable_unlock_word(&area->lock);
-        if (!index) break;
-        if (op->view->release_hold) op->view->release_hold(op->view->context, hold);
-    }
-    if (op->retired_rights && op->view->reap_descriptions)
-        op->view->reap_descriptions(op->view->context, op->retired_rights);
-    if (!op->view->wake) return;
-    uint32_t epoll_events = 0;
-    for (unsigned word = 0; word < KERNEL_UNIX_ENDPOINTS / 64; ++word) {
-        uint64_t bits = op->in[word] | op->out[word];
-        while (bits) {
-            unsigned bit = (unsigned)__builtin_ctzll(bits);
-            bits &= bits - 1;
-            uint64_t mask = (uint64_t)1 << bit;
-            uint32_t events = ((op->in[word] & mask) ? GUEST_EVENT_IN : 0) | ((op->out[word] & mask) ? GUEST_EVENT_OUT : 0);
-            kernel_wake_notify(op->view->wake, &area->endpoints[word * 64 + bit].wake, events);
-            if (op->view->epoll_changed) op->view->epoll_changed(op->view->context, word * 64 + bit, events);
-            epoll_events |= events;
-        }
-    }
-    if (epoll_events && op->view->epoll_wake)
-        kernel_wake_notify(op->view->wake, op->view->epoll_wake, epoll_events);
-}
-
-static unsigned index_of(const Op *op, const KernelUnixEndpoint *endpoint) {
-    return (unsigned)(endpoint - op->area->endpoints);
-}
-
-static void wake_in(Op *op, const KernelUnixEndpoint *endpoint) {
-    unsigned index = index_of(op, endpoint);
-    op->in[index / 64] |= (uint64_t)1 << (index % 64);
-}
-
-static void wake_out(Op *op, const KernelUnixEndpoint *endpoint) {
-    unsigned index = index_of(op, endpoint);
-    op->out[index / 64] |= (uint64_t)1 << (index % 64);
-}
-
+static void begin(Op *op, KernelUnix *view) { kernel_transport_begin(op, view); }
+static void end(Op *op) { kernel_transport_end(op); }
+static unsigned index_of(const Op *op, const KernelUnixEndpoint *endpoint) { return kernel_transport_index(op, endpoint); }
+static void wake_in(Op *op, const KernelUnixEndpoint *endpoint) { kernel_transport_wake_in(op, endpoint); }
+static void wake_out(Op *op, const KernelUnixEndpoint *endpoint) { kernel_transport_wake_out(op, endpoint); }
 static void wake_both(Op *op, const KernelUnixEndpoint *endpoint) {
     wake_in(op, endpoint);
     wake_out(op, endpoint);
 }
+static uint32_t ref_of(const Op *op, const KernelUnixEndpoint *endpoint) { return kernel_transport_ref(op, endpoint); }
+static KernelUnixEndpoint *lookup(KernelUnixArea *area, uint32_t ref) { return kernel_transport_lookup(area, ref); }
+static KernelUnixEndpoint *live(Op *op, uint32_t ref) { return kernel_transport_open(op, ref); }
+static KernelUnixEndpoint *new_endpoint(Op *op, unsigned type) { return kernel_transport_new_endpoint(op, type); }
+static void free_endpoint(Op *op, KernelUnixEndpoint *endpoint) { kernel_transport_free_endpoint(op, endpoint); }
+static int add_hold(Op *op, KernelUnixEndpoint *endpoint, int32_t pid) { return kernel_transport_add_hold(op, endpoint, pid); }
+static void drop_hold(Op *op, KernelUnixEndpoint *endpoint, int32_t pid, uint32_t count) {
+    kernel_transport_drop_hold(op, endpoint, pid, count);
+}
+static void release_later(Op *op, KernelUnixEndpoint *endpoint) { kernel_transport_release_later(op, endpoint); }
+static void free_message(Op *op, uint32_t index) { kernel_transport_free_message(op, index); }
+static void drop_queue(Op *op, KernelUnixEndpoint *endpoint) { kernel_transport_drop_queue(op, endpoint); }
+static void enqueue(Op *op, KernelUnixEndpoint *receiver, uint32_t index) { kernel_transport_enqueue(op, receiver, index); }
+static void unlink_head(Op *op, KernelUnixEndpoint *self) { kernel_transport_unlink_head(op, self); }
+static size_t append(Op *op, KernelUnixEndpoint *sender, KernelUnixMessage *message, const KernelUnixIovec *vectors,
+                     size_t count, Cursor *cursor, size_t size) {
+    return kernel_transport_append(op, sender, message, vectors, count, cursor, size);
+}
+static size_t copy_out(Op *op, KernelUnixMessage *message, size_t skip, const KernelUnixIovec *vectors, size_t count,
+                       Cursor *cursor, size_t size, int consume) {
+    return kernel_transport_copy_out(op, message, skip, vectors, count, cursor, size, consume);
+}
+static uint32_t take(uint32_t *free_list, uint32_t *used, uint32_t capacity, uint32_t *(*next)(KernelUnixArea *, uint32_t),
+                     KernelUnixArea *area) {
+    return kernel_transport_take(free_list, used, capacity, next, area);
+}
 
 // ---- Records ------------------------------------------------------------------------------------
 
-static uint32_t ref_of(const Op *op, const KernelUnixEndpoint *endpoint) {
-    return (uint32_t)endpoint->generation << 16 | (index_of(op, endpoint) + 1);
-}
-
-static KernelUnixEndpoint *lookup(KernelUnixArea *area, uint32_t ref) {
-    uint32_t index = ref & 0xffff;
-    if (!index || index > KERNEL_UNIX_ENDPOINTS || index > area->endpoints_used) return NULL;
-    KernelUnixEndpoint *endpoint = &area->endpoints[index - 1];
-    return endpoint->type && endpoint->generation == ref >> 16 ? endpoint : NULL;
-}
-
-// A live endpoint: not released.
-static KernelUnixEndpoint *live(Op *op, uint32_t ref) {
-    KernelUnixEndpoint *endpoint = lookup(op->area, ref);
-    return endpoint && endpoint->state != UNIX_CLOSED ? endpoint : NULL;
-}
-
-// Takes a record from its free list, or one never used. 0 when there is none.
-static uint32_t take(uint32_t *free_list, uint32_t *used, uint32_t capacity, uint32_t *(*next)(KernelUnixArea *, uint32_t),
-                     KernelUnixArea *area) {
-    uint32_t index = *free_list;
-    if (index) {
-        *free_list = *next(area, index);
-        return index;
-    }
-    if (*used >= capacity) return 0;
-    return ++*used;
-}
-
-static uint32_t *message_next(KernelUnixArea *area, uint32_t index) { return &area->messages[index - 1].next; }
-static uint32_t *chunk_next(KernelUnixArea *area, uint32_t index) { return &area->chunk_next[index - 1]; }
 static uint32_t *right_next(KernelUnixArea *area, uint32_t index) { return &area->rights[index - 1].next; }
-static uint32_t *hold_next(KernelUnixArea *area, uint32_t index) { return &area->hold_records[index - 1].next; }
-static uint32_t *endpoint_next(KernelUnixArea *area, uint32_t index) { return &area->endpoints[index - 1].next_free; }
-
-static KernelUnixEndpoint *new_endpoint(Op *op, unsigned type) {
-    KernelUnixArea *area = op->area;
-    uint32_t index = take(&area->free_endpoint, &area->endpoints_used, KERNEL_UNIX_ENDPOINTS, endpoint_next, area);
-    if (!index) return NULL;
-    KernelUnixEndpoint *endpoint = &area->endpoints[index - 1];
-    uint16_t generation = (uint16_t)(endpoint->generation + 1);
-    if (!generation) generation = 1;
-    uint32_t in = atomic_load(&endpoint->wake.in), out = atomic_load(&endpoint->wake.out);
-    memset(endpoint, 0, sizeof(*endpoint));
-    atomic_store(&endpoint->wake.in, in + 1); // a stale watch of the slot sees a change
-    atomic_store(&endpoint->wake.out, out + 1);
-    endpoint->generation = generation;
-    endpoint->type = (uint8_t)type;
-    endpoint->state = UNIX_UNCONNECTED;
-    endpoint->sndbuf = UNIX_BUFFER_DEFAULT;
-    endpoint->rcvbuf = UNIX_BUFFER_DEFAULT;
-    return endpoint;
-}
-
-static void free_endpoint(Op *op, KernelUnixEndpoint *endpoint) {
-    endpoint->type = 0;
-    endpoint->state = UNIX_CLOSED;
-    endpoint->next_free = op->area->free_endpoint;
-    op->area->free_endpoint = index_of(op, endpoint) + 1;
-}
 
 static KernelUnixUser *user_of(KernelUnixArea *area, uint32_t uid, int add) {
     KernelUnixUser *empty = NULL;
@@ -269,81 +158,7 @@ static int autobind(Op *op, KernelUnixEndpoint *endpoint) {
     return -LINUX_ENOSPC;
 }
 
-// ---- Holds --------------------------------------------------------------------------------------
-
-static KernelUnixHold *find_hold(Op *op, KernelUnixEndpoint *endpoint, int32_t pid, uint32_t **link_out) {
-    uint32_t *link = &endpoint->holds;
-    while (*link) {
-        KernelUnixHold *hold = &op->area->hold_records[*link - 1];
-        if (hold->pid == pid) {
-            if (link_out) *link_out = link;
-            return hold;
-        }
-        link = &hold->next;
-    }
-    return NULL;
-}
-
-static int add_hold(Op *op, KernelUnixEndpoint *endpoint, int32_t pid) {
-    KernelUnixHold *hold = find_hold(op, endpoint, pid, NULL);
-    if (!hold) {
-        KernelUnixArea *area = op->area;
-        uint32_t index = take(&area->free_hold, &area->holds_used, KERNEL_UNIX_HOLDS, hold_next, area);
-        if (!index) return -LINUX_ENFILE;
-        hold = &area->hold_records[index - 1];
-        *hold = (KernelUnixHold){.next = endpoint->holds, .endpoint = index_of(op, endpoint) + 1, .pid = pid};
-        endpoint->holds = index;
-    }
-    ++hold->count;
-    ++endpoint->holders;
-    return 0;
-}
-
-// Whether nothing refers to it any more: no open file, no file in flight, no listener's queue.
-static int unreferenced(const KernelUnixEndpoint *endpoint) {
-    return endpoint->state != UNIX_CLOSED && !endpoint->holders && !endpoint->inflight && !endpoint->queued;
-}
-
-static void release_later(Op *op, KernelUnixEndpoint *endpoint) {
-    if (unreferenced(endpoint) && op->closing_count < KERNEL_UNIX_ENDPOINTS)
-        op->closing[op->closing_count++] = (uint16_t)index_of(op, endpoint);
-}
-
-// Takes `count` of process `pid`'s holds (all of them when `count` is 0).
-static void drop_hold(Op *op, KernelUnixEndpoint *endpoint, int32_t pid, uint32_t count) {
-    uint32_t *link;
-    KernelUnixHold *hold = find_hold(op, endpoint, pid, &link);
-    if (!hold) return;
-    if (!count || count > hold->count) count = hold->count;
-    hold->count -= count;
-    endpoint->holders -= count;
-    if (!hold->count) {
-        uint32_t index = *link;
-        *link = hold->next;
-        hold->next = op->area->free_hold;
-        op->area->free_hold = index;
-    }
-    // Only files in flight refer to it now: it may be in a cycle that nothing else reaches.
-    if (!endpoint->holders && endpoint->inflight) op->collect = 1;
-    release_later(op, endpoint);
-}
-
 // ---- Messages -----------------------------------------------------------------------------------
-
-static void uncharge(Op *op, uint32_t sender_ref, uint32_t bytes, int message) {
-    KernelUnixEndpoint *sender = lookup(op->area, sender_ref);
-    if (!sender) return;
-    sender->sent = sender->sent > bytes ? sender->sent - bytes : 0;
-    wake_out(op, sender);
-    if (!message) return;
-    if (sender->charged) --sender->charged;
-    if (sender->state == UNIX_CLOSED && !sender->charged) free_endpoint(op, sender);
-}
-
-static void free_chunk(Op *op, uint32_t chunk) {
-    op->area->chunk_next[chunk - 1] = op->area->free_chunk;
-    op->area->free_chunk = chunk;
-}
 
 // A right that carries an open file description (KernelUnixRight.description).
 static int description_right(const KernelUnixRight *right) {
@@ -381,134 +196,15 @@ static void drop_right(Op *op, uint32_t index) {
     }
 }
 
-// Frees a message that is in no queue any more, with what it still holds.
-static void free_message(Op *op, uint32_t index) {
+void kernel_unix_message_freed(Op *op, KernelUnixMessage *message) {
     KernelUnixArea *area = op->area;
-    KernelUnixMessage *message = &area->messages[index - 1];
     for (uint32_t right = message->rights; right;) {
         uint32_t next = area->rights[right - 1].next;
         drop_right(op, right);
         right = next;
     }
-    for (uint32_t chunk = message->first; chunk;) {
-        uint32_t next = area->chunk_next[chunk - 1];
-        free_chunk(op, chunk);
-        chunk = next;
-    }
-    uncharge(op, message->sender, message->charge, 1);
-    message->next = area->free_message;
-    area->free_message = index;
-}
-
-static void drop_queue(Op *op, KernelUnixEndpoint *endpoint) {
-    uint32_t index = endpoint->head;
-    endpoint->head = endpoint->tail = 0;
-    endpoint->queue_bytes = endpoint->queue_count = 0;
-    while (index) {
-        uint32_t next = op->area->messages[index - 1].next;
-        free_message(op, index);
-        index = next;
-    }
-}
-
-// Appends the bytes of `vectors` from *cursor (vector, offset) on to `message`, `size` of them.
-// Returns how many fit before the chunks ran out.
-typedef struct {
-    size_t vector, offset;
-} Cursor;
-
-static size_t append(Op *op, KernelUnixEndpoint *sender, KernelUnixMessage *message, const KernelUnixIovec *vectors,
-                     size_t count, Cursor *cursor, size_t size) {
-    KernelUnixArea *area = op->area;
-    size_t done = 0;
-    while (done < size) {
-        size_t used = message->length ? (message->offset + message->length - 1) % KERNEL_UNIX_CHUNK + 1 : 0;
-        if (!message->last || used == KERNEL_UNIX_CHUNK || (!message->length && message->offset)) {
-            uint32_t chunk = take(&area->free_chunk, &area->chunks_used, KERNEL_UNIX_CHUNKS, chunk_next, area);
-            if (!chunk) break;
-            area->chunk_next[chunk - 1] = 0;
-            if (message->last) area->chunk_next[message->last - 1] = chunk;
-            else message->first = chunk;
-            if (!message->length) message->offset = 0;
-            message->last = chunk;
-            message->charge += KERNEL_UNIX_CHUNK;
-            sender->sent += KERNEL_UNIX_CHUNK;
-            used = 0;
-        }
-        while (cursor->vector < count && cursor->offset == vectors[cursor->vector].length) {
-            ++cursor->vector;
-            cursor->offset = 0;
-        }
-        if (cursor->vector >= count) break;
-        size_t piece = KERNEL_UNIX_CHUNK - used;
-        size_t left = vectors[cursor->vector].length - cursor->offset;
-        if (piece > left) piece = left;
-        if (piece > size - done) piece = size - done;
-        memcpy(op->view->data->chunks[message->last - 1] + used,
-               (const char *)vectors[cursor->vector].base + cursor->offset, piece);
-        cursor->offset += piece;
-        message->length += (uint32_t)piece;
-        done += piece;
-    }
-    return done;
-}
-
-// Copies up to `size` bytes of `message` from byte `skip` of what is unread into `vectors` at
-// *cursor. With `consume`, the bytes go, and whole chunks with them.
-static size_t copy_out(Op *op, KernelUnixMessage *message, size_t skip, const KernelUnixIovec *vectors, size_t count,
-                       Cursor *cursor, size_t size, int consume) {
-    KernelUnixArea *area = op->area;
-    size_t done = 0;
-    uint32_t chunk = message->first;
-    size_t position = message->offset + skip; // within the chain from `chunk`
-    while (chunk && position >= KERNEL_UNIX_CHUNK) {
-        chunk = area->chunk_next[chunk - 1];
-        position -= KERNEL_UNIX_CHUNK;
-    }
-    size_t available = message->length > skip ? message->length - skip : 0;
-    if (size > available) size = available;
-    while (done < size && chunk) {
-        while (cursor->vector < count && cursor->offset == vectors[cursor->vector].length) {
-            ++cursor->vector;
-            cursor->offset = 0;
-        }
-        if (cursor->vector >= count) break;
-        size_t piece = KERNEL_UNIX_CHUNK - position;
-        size_t left = vectors[cursor->vector].length - cursor->offset;
-        if (piece > left) piece = left;
-        if (piece > size - done) piece = size - done;
-        memcpy((char *)vectors[cursor->vector].base + cursor->offset, op->view->data->chunks[chunk - 1] + position, piece);
-        cursor->offset += piece;
-        position += piece;
-        done += piece;
-        if (position == KERNEL_UNIX_CHUNK) {
-            chunk = area->chunk_next[chunk - 1];
-            position = 0;
-        }
-    }
-    if (consume && done) {
-        message->offset += (uint32_t)done;
-        message->length -= (uint32_t)done;
-        // Chunks read whole go, and their charge with them, so a writer waiting for room may go on.
-        uint32_t freed = 0;
-        while (message->first && (message->offset >= KERNEL_UNIX_CHUNK || !message->length)) {
-            uint32_t next = area->chunk_next[message->first - 1];
-            if (!message->length && message->offset < KERNEL_UNIX_CHUNK && message->first == message->last) {
-                // The last chunk, read up to where the writer is: it stays for the writer's next bytes.
-                break;
-            }
-            free_chunk(op, message->first);
-            message->first = next;
-            if (!next) message->last = 0;
-            message->offset = message->offset >= KERNEL_UNIX_CHUNK ? message->offset - KERNEL_UNIX_CHUNK : 0;
-            freed += KERNEL_UNIX_CHUNK;
-        }
-        if (freed) {
-            message->charge -= freed;
-            uncharge(op, message->sender, freed, 0);
-        }
-    }
-    return done;
+    message->rights = 0;
+    message->right_count = 0;
 }
 
 static const KernelUnixCredentials missing_message_credentials = {0, 65534, 65534};
@@ -521,44 +217,12 @@ static int same_message_credentials(const KernelUnixMessage *message, const Kern
 
 // ---- Releasing ----------------------------------------------------------------------------------
 
-// The last reference to `endpoint` went: what Linux's unix_release_sock does.
-static void release(Op *op, KernelUnixEndpoint *endpoint) {
-    KernelUnixArea *area = op->area;
-    int embryo = endpoint->state == UNIX_EMBRYO;
-    if (endpoint->state == UNIX_LISTENING) {
-        // Its embryos go with it; each one's client hears of it (ECONNRESET).
-        for (uint32_t index = endpoint->accept_head; index;) {
-            KernelUnixEndpoint *child = &area->endpoints[index - 1];
-            index = child->next_embryo;
-            child->queued = 0;
-            child->next_embryo = 0;
-            release_later(op, child);
-        }
-        endpoint->accept_head = endpoint->accept_tail = endpoint->accept_count = 0;
-    }
-    KernelUnixEndpoint *peer = lookup(area, endpoint->peer);
-    if (peer && peer->state != UNIX_CLOSED) {
-        if (endpoint->type != KERNEL_UNIX_DGRAM && peer->peer == ref_of(op, endpoint)) {
-            peer->shutdown = KERNEL_UNIX_SHUT_BOTH;
-            if (endpoint->head || embryo) peer->error = LINUX_ECONNRESET;
-        }
-        wake_both(op, peer);
-    }
-    endpoint->peer = 0;
+// The last reference to `endpoint` went (the transport's release, as Linux's unix_release_sock):
+// its name leaves the index, and endpoints in flight may be collectable now.
+void kernel_unix_endpoint_released(Op *op, KernelUnixEndpoint *endpoint) {
     remove_name(op, endpoint);
-    endpoint->state = UNIX_CLOSED;
     op->retired_rights |= 1u << KERNEL_UNIX_RIGHT_ENDPOINT;
-    drop_queue(op, endpoint);
-    wake_both(op, endpoint);
-    if (area->endpoint_rights) op->collect = 1;
-    if (!endpoint->charged) free_endpoint(op, endpoint);
-}
-
-static void finish_closing(Op *op) {
-    while (op->closing_count) {
-        KernelUnixEndpoint *endpoint = &op->area->endpoints[op->closing[--op->closing_count]];
-        if (unreferenced(endpoint)) release(op, endpoint);
-    }
+    if (op->area->endpoint_rights) op->collect = 1;
 }
 
 // ---- Collecting cycles of files in flight (Linux's unix_gc) ------------------------------------
@@ -596,7 +260,7 @@ static void mark_alive(Op *op, KernelUnixEndpoint *target, uint16_t *stack, unsi
 
 // Endpoints that only files in flight refer to, all of them in the queues of such endpoints, are
 // unreachable: their queues are emptied, which lets go of the files, and they close.
-static void collect(Op *op) {
+void kernel_unix_collect(Op *op) {
     KernelUnixArea *area = op->area;
     op->collect = 0;
     uint16_t stack[KERNEL_UNIX_ENDPOINTS];
@@ -631,25 +295,10 @@ static void collect(Op *op) {
             drop_queue(op, &area->endpoints[embryo - 1]);
     }
     for (uint32_t index = 0; index < area->endpoints_used; ++index) area->endpoints[index].gc = 0;
-    finish_closing(op);
+    kernel_transport_finish_closing(op);
 }
 
 // ---- Setting up ---------------------------------------------------------------------------------
-
-void kernel_unix_format(KernelUnixArea *area) {
-    area->magic = KERNEL_UNIX_AREA_MAGIC;
-    area->version = KERNEL_UNIX_AREA_VERSION;
-}
-
-int kernel_unix_check(const KernelUnixArea *area) {
-    return area->magic == KERNEL_UNIX_AREA_MAGIC && area->version == KERNEL_UNIX_AREA_VERSION ? 0 : -LINUX_EINVAL;
-}
-
-void kernel_unix_attach(KernelUnix *view, KernelUnixArea *area, KernelUnixData *data, KernelProcessTable *table,
-                        KernelWake *wake) {
-    *view = (KernelUnix){.area = area, .data = data, .table = table, .wake = wake};
-    kernel_mutex_init(&view->locals_lock);
-}
 
 void kernel_unix_credentials(KernelUnixCredentials *out, int real) {
     KernelTask *task = kernel_current;
@@ -716,62 +365,6 @@ int kernel_unix_pair(KernelUnix *view, unsigned type, const KernelUnixCredential
     }
     end(&op);
     return error;
-}
-
-int kernel_unix_hold(KernelUnix *view, uint32_t ref, int32_t pid) {
-    Op op;
-    begin(&op, view);
-    KernelUnixEndpoint *endpoint = live(&op, ref);
-    int error = endpoint ? add_hold(&op, endpoint, pid) : -LINUX_EBADF;
-    end(&op);
-    return error;
-}
-
-void kernel_unix_drop(KernelUnix *view, uint32_t ref, int32_t pid) {
-    Op op;
-    begin(&op, view);
-    KernelUnixEndpoint *endpoint = live(&op, ref);
-    if (endpoint) drop_hold(&op, endpoint, pid, 1);
-    end(&op);
-}
-
-int kernel_unix_held(KernelUnix *view, uint32_t ref, int32_t pid) {
-    Op op;
-    begin(&op, view);
-    KernelUnixEndpoint *endpoint = live(&op, ref);
-    int held = endpoint && find_hold(&op, endpoint, pid, NULL);
-    end(&op);
-    return held;
-}
-
-KernelWakePoint *kernel_unix_point(KernelUnix *view, uint32_t ref) {
-    KernelUnixEndpoint *endpoint = lookup(view->area, ref);
-    return endpoint ? &endpoint->wake : NULL;
-}
-
-unsigned kernel_unix_type(KernelUnix *view, uint32_t ref) {
-    KernelUnixEndpoint *endpoint = lookup(view->area, ref);
-    return endpoint ? endpoint->type : 0;
-}
-
-int kernel_unix_description_live(KernelUnix *view, KernelObjectId id) {
-    if (!view) return 0;
-    // Liveness has no side effects. Reaping instance locks can call this with its own lock held.
-    kernel_ptable_lock_word(view->table, &view->area->lock);
-    uint32_t ref = id.generation << 16 | id.index;
-    const KernelUnixEndpoint *endpoint = lookup(view->area, ref);
-    int live = endpoint && endpoint->state != UNIX_CLOSED;
-    kernel_ptable_unlock_word(&view->area->lock);
-    return live;
-}
-
-unsigned kernel_unix_count(KernelUnix *view) {
-    Op op;
-    begin(&op, view);
-    unsigned count = 0;
-    for (uint32_t index = 0; index < op.area->endpoints_used; ++index) count += op.area->endpoints[index].type != 0;
-    end(&op);
-    return count;
 }
 
 // ---- Names and connections ----------------------------------------------------------------------
@@ -1126,30 +719,12 @@ static int attach_rights(Op *op, KernelUnixMessage *message, const KernelUnixRig
 
 static KernelUnixMessage *new_message(Op *op, KernelUnixEndpoint *sender, const KernelUnixCredentials *credentials,
                                       uint32_t *index_out) {
-    KernelUnixArea *area = op->area;
-    uint32_t index = take(&area->free_message, &area->messages_used, KERNEL_UNIX_MESSAGES, message_next, area);
-    if (!index) return NULL;
-    KernelUnixMessage *message = &area->messages[index - 1];
-    *message = (KernelUnixMessage){.sender = ref_of(op, sender), .charge = UNIX_MESSAGE_CHARGE};
-    if (credentials) {
+    KernelUnixMessage *message = kernel_transport_new_message(op, sender, index_out);
+    if (message && credentials) {
         message->credentials = *credentials;
         message->has_credentials = 1;
     }
-    sender->sent += UNIX_MESSAGE_CHARGE;
-    ++sender->charged;
-    *index_out = index;
     return message;
-}
-
-static void enqueue(Op *op, KernelUnixEndpoint *receiver, uint32_t index) {
-    KernelUnixMessage *message = &op->area->messages[index - 1];
-    message->next = 0;
-    if (receiver->tail) op->area->messages[receiver->tail - 1].next = index;
-    else receiver->head = index;
-    receiver->tail = index;
-    ++receiver->queue_count;
-    receiver->queue_bytes += message->length;
-    wake_in(op, receiver);
 }
 
 // The receiver of a datagram or seqpacket send, and whether it may take it now.
@@ -1356,15 +931,6 @@ static void take_rights(Op *op, KernelUnixMessage *message, int peek, KernelUnix
     out->right_count = given;
 }
 
-static void unlink_head(Op *op, KernelUnixEndpoint *self) {
-    uint32_t index = self->head;
-    KernelUnixMessage *message = &op->area->messages[index - 1];
-    self->head = message->next;
-    if (!self->head) self->tail = 0;
-    --self->queue_count;
-    wake_out(op, self); // room for senders that wait on a full receiver
-    free_message(op, index);
-}
 
 static void describe_received(KernelUnixArea *area, const KernelUnixMessage *message, KernelUnixReceived *out) {
     out->has_credentials = message->has_credentials;
@@ -1462,18 +1028,4 @@ void kernel_unix_right_drop(KernelUnix *view, const KernelUnixRight *right, int 
         view->reap_descriptions(view->context, 1u << right->kind);
     if (right->kind == KERNEL_UNIX_RIGHT_HANDLE && !hold_taken && view->release_hold)
         view->release_hold(view->context, right->hold);
-}
-
-// ---- A process gone -----------------------------------------------------------------------------
-
-void kernel_unix_process_gone(KernelUnix *view, int32_t pid) {
-    if (!view || !view->area || pid <= 0) return;
-    Op op;
-    begin(&op, view);
-    for (uint32_t index = 0; index < op.area->endpoints_used; ++index) {
-        KernelUnixEndpoint *endpoint = &op.area->endpoints[index];
-        if (endpoint->type && endpoint->state != UNIX_CLOSED) drop_hold(&op, endpoint, pid, 0);
-        if (op.closing_count > KERNEL_UNIX_ENDPOINTS - 4) finish_closing(&op);
-    }
-    end(&op);
 }

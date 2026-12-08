@@ -24,8 +24,11 @@ macOS keeps its host sockets (`macos/unix_message.c`, `macos/local_namespace.c`)
         |                 calls with guest memory (addresses, iovecs, control messages), blocking
         |                 and timeouts, SIGPIPE, SCM_RIGHTS transport of each kind of file
         v
- core/net/unix.c          the instance's side: endpoints, queues, accounting, names, holders,
-        |                 credentials, in-flight files and their collection, a dead process
+ core/net/unix.c          the instance's side of AF_UNIX: names, listen/connect/accept, send and
+        |                 receive rules, credentials, in-flight files and their collection
+        v
+ core/net/transport.c     the instance's local transport (38-loopback.md): endpoints, queues of
+        |                 messages in chunks, accounting, holders, release, a dead process
         |                 (pointer-free; every operation under the area's lock word)
         +------------------------------+
         v                              v
@@ -43,7 +46,8 @@ macOS keeps its host sockets (`macos/unix_message.c`, `macos/local_namespace.c`)
 | Module | Holds | Knows nothing of |
 | --- | --- | --- |
 | `core/wake.{h,c}` | `KernelWakePoint`, `KernelWakeArea` (doorbells), `KernelWake` (a process's view: its doorbell, its relay, its local watches) | sockets, files |
-| `core/net/unix.{h,c}` | `KernelUnixArea` and `KernelUnixData`: endpoints, messages, chunks, rights, holds, names; `KernelUnix`, a process's view | guest memory, descriptors, the broker's wire |
+| `core/net/transport.{h,c}` | `KernelTransportArea` and `KernelTransportData` (`KernelUnixArea`, `KernelUnixData` by AF_UNIX's names): endpoints, messages, chunks, holds, the lock and the wakes; `KernelTransport` (`KernelUnix`), a process's view | names, rights, guest memory |
+| `core/net/unix.{h,c}` | AF_UNIX on the transport: names, listeners, rights, credentials, the collector | guest memory, descriptors, the broker's wire |
 | `core/net/unix_socket.c` | the open file (`UnixFile`), the socket calls, control messages, the kinds of files that travel | how queues are stored |
 | `core/broker.c`, workers | the broker's hold table and its three operations | sockets |
 

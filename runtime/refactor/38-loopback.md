@@ -156,3 +156,7 @@
 ## 10. 现状
 
 （随步骤更新。）
+
+- 步骤 b 完成：`core/net/transport.{h,c}` 是从 `core/net/unix.c` 分出来的传输（端点、消息、块、持有、锁、
+  唤醒、释放、进程消失），`unix.c` 只剩 AF_UNIX 的语义（名字、监听/连接/接受、权利、凭据、回收）。
+  布局与 `KERNEL_UNIX_AREA_VERSION` 不变；AF_UNIX 的行为不变（单元测试与 Linux 客体检查照旧通过）。
