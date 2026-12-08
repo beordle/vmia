@@ -453,6 +453,9 @@ struct KernelSnapshotRestore {
     // is the byte offset of the snapshot stream's start within the pager's SnapshotSource.
     struct SnapshotLazy *lazy;
     uint64_t source_base;
+    // Optional cap in bytes on the initial offset-0 buffered fetch in kernel_snapshot_restore_source
+    // (0 uses the default 1 MiB Hot Bundle window; memory-constrained hosts can pass e.g. 64 KiB).
+    size_t head_read_cap;
     // Keyed objects that the files of one restore share (the two ends of a pipe or PTY).
     // When shared_objects is non-NULL (a multi-process session restore), all members share one list
     // released once via kernel_snapshot_objects_release() after every member has restored.
