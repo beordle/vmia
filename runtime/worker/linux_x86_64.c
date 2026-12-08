@@ -1585,7 +1585,7 @@ static void mount_file_systems(WorkerProcess *self) {
             fail_setting("-v", "cannot mount the host directory at its guest path");
     }
     kernel_builtin_init(&worker.vfs, GUEST_X86_64,
-                        KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE |
+                        KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_PTS | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE |
                             KERNEL_BUILTIN_IDENTITY,
                         &self->space.memory, &self->files, random_bytes, process_id, parent_process_id);
     worker.vfs.proc.instance = &worker.instance.instance;

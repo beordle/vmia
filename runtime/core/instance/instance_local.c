@@ -100,7 +100,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .objects = &local->objects, .images = &shared->images, .futexes = &local->futexes,
                      .description_files = &local->description_files,
                      .file_locks = &shared->file_locks, .events = &shared->events, .host_ready = &local->host_ready,
-                     .fifos = &shared->fifos, .fifo_inodes = &kernel_tmpfs_fifo_inodes,
+                     .fifos = &shared->fifos, .ptys = &shared->ptys, .fifo_inodes = &kernel_tmpfs_fifo_inodes,
                      .pipe_payloads = &shared->pipe_payloads, .inet_sockets = &shared->inet_sockets,
                      .camera = &shared->camera, .uevents = &shared->uevents,
                      .netlink = &shared->netlink},
@@ -248,6 +248,7 @@ int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int statu
     if (instance->reap_sockets) instance->reap_sockets(instance);
     kernel_shared_epoll_reap(instance);
     kernel_shared_fifo_reap(instance);
+    kernel_pty_reap(instance); // a master its process held hangs its replica up
     kernel_instance_file_locks_reap(instance, 0); // OFD locks follow their description's last reference
     if (instance->events) kernel_wake_notify(instance->wake, &instance->events->changed, GUEST_EVENT_IN);
     if (instance->task_exits) kernel_wake_notify(instance->wake, instance->task_exits, GUEST_EVENT_IN);

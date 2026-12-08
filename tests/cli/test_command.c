@@ -169,7 +169,17 @@ static void test_run_image(void) {
     CHECK_EQ(spec->argv.count, 3);
     CHECK_STR(spec->argv.items[0], "sh");
     CHECK_STR(spec->argv.items[2], "echo hi");
+    CHECK(!spec->tty_cols && !spec->tty_rows);
     done(&line);
+
+    // The size of the terminal vmia makes.
+    line = parse("run", "-t", "--tty-size", "132x43", "alpine", "sh", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK(line.command.spec.tty && line.command.spec.tty_cols == 132 && line.command.spec.tty_rows == 43);
+    done(&line);
+    CHECK_REFUSED(parse("run", "--tty-size", "80", "alpine", NULL), "--tty-size");
+    CHECK_REFUSED(parse("run", "--tty-size", "0x24", "alpine", NULL), "--tty-size");
+    CHECK_REFUSED(parse("run", "--tty-size", "80x24x", "alpine", NULL), "--tty-size");
 
     // An image alone runs its default command.
     line = parse("run", "alpine", NULL);

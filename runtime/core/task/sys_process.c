@@ -1,3 +1,4 @@
+#include "core/tty/pty.h"
 #include "core/task/sys_process.h"
 #include "core/task/timer.h"
 #include "core/task/sys_cred.h"
@@ -744,6 +745,7 @@ void kernel_terminal_typed(KernelTask *task, const GuestFdResource *resource, co
     unsigned char termios[TERMIOS_SIZE];
     uint32_t local;
     if (!id || !master || !count || terminal_modes(resource, termios, &local) || !(local & LINUX_ISIG)) return;
+    if (kernel_pty_file(resource)) return; // the instance's own: its line discipline signals itself
     const unsigned char *control = termios + TERMIOS_CC, *typed = bytes;
     for (size_t index = 0; index < count; ++index) {
         unsigned char byte = typed[index];
