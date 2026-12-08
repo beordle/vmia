@@ -15,6 +15,36 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#ifdef __linux__
+// A send that finds the other end gone fails with EPIPE, and raises no SIGPIPE.
+enum { NO_SIGNAL = MSG_NOSIGNAL };
+#else
+// macOS: the sockets say so themselves (SO_NOSIGPIPE, own_socket).
+enum { NO_SIGNAL = 0 };
+#endif
+
+// Makes `fd`, a socket this process got, close on exec and raise no SIGPIPE. -1 with errno.
+static int own_socket(int fd) {
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC)) return -1;
+#ifdef SO_NOSIGPIPE
+    int on = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on))) return -1;
+#endif
+    return 0;
+}
+
+// A stream socket of this process's own. -1 with errno.
+static int stream_socket(void) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd >= 0 && own_socket(fd)) {
+        int error = errno;
+        close(fd);
+        errno = error;
+        fd = -1;
+    }
+    return fd;
+}
+
 // Opens STATE_DIR/run, making it and STATE_DIR when `make`. -1 with errno.
 static int open_run_directory(const char *state_dir, int make) {
     char path[PATH_MAX];
@@ -26,10 +56,17 @@ static int open_run_directory(const char *state_dir, int make) {
     return open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 }
 
-// The socket's address through the directory's descriptor. -1 for a name too long for one.
+// The socket's address: through the directory's descriptor on Linux, its path elsewhere. -1 for
+// a name too long for one.
 static int socket_address(int directory, const char *name, struct sockaddr_un *address) {
     *address = (struct sockaddr_un){.sun_family = AF_UNIX};
+#ifdef __linux__
     int length = snprintf(address->sun_path, sizeof(address->sun_path), "/proc/self/fd/%d/%s", directory, name);
+#else
+    char path[PATH_MAX];
+    if (fcntl(directory, F_GETPATH, path)) return -1;
+    int length = snprintf(address->sun_path, sizeof(address->sun_path), "%s/%s", path, name);
+#endif
     return length < (int)sizeof(address->sun_path) ? 0 : -1;
 }
 
@@ -39,7 +76,7 @@ static int connect_to(int directory, const char *name) {
         errno = ENAMETOOLONG;
         return -1;
     }
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int fd = stream_socket();
     if (fd >= 0 && connect(fd, (struct sockaddr *)&address, sizeof(address))) {
         int error = errno;
         close(fd);
@@ -49,10 +86,10 @@ static int connect_to(int directory, const char *name) {
     return fd;
 }
 
-int linux_control_listen(const char *state_dir, const char *name, LinuxControlName *taken, char *message,
+int posix_control_listen(const char *state_dir, const char *name, PosixControlName *taken, char *message,
                          size_t capacity) {
     if (capacity) *message = 0;
-    *taken = (LinuxControlName){.listener = -1, .directory = -1};
+    *taken = (PosixControlName){.listener = -1, .directory = -1};
     int directory = open_run_directory(state_dir, 1);
     struct sockaddr_un address;
     if (directory < 0 || strlen(name) >= sizeof(taken->name) || socket_address(directory, name, &address)) {
@@ -61,7 +98,7 @@ int linux_control_listen(const char *state_dir, const char *name, LinuxControlNa
         if (directory >= 0) close(directory);
         return -1;
     }
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int fd = stream_socket();
     // The socket is this user's alone from the moment it has a name.
     mode_t mask = umask(0177);
     int bound = fd < 0 ? -1 : bind(fd, (struct sockaddr *)&address, sizeof(address));
@@ -92,18 +129,18 @@ int linux_control_listen(const char *state_dir, const char *name, LinuxControlNa
     return 0;
 }
 
-void linux_control_forget(LinuxControlName *taken) {
+void posix_control_forget(PosixControlName *taken) {
     if (taken->listener >= 0) close(taken->listener);
     if (taken->directory >= 0) close(taken->directory);
     taken->listener = taken->directory = -1;
 }
 
-void linux_control_release(LinuxControlName *taken) {
+void posix_control_release(PosixControlName *taken) {
     if (taken->listener >= 0) unlinkat(taken->directory, taken->name, 0);
-    linux_control_forget(taken);
+    posix_control_forget(taken);
 }
 
-int linux_control_hand(int pair, int client, const char *line) {
+int posix_control_hand(int pair, int client, const char *line) {
     union {
         struct cmsghdr header;
         char space[CMSG_SPACE(sizeof(int))];
@@ -113,12 +150,12 @@ int linux_control_hand(int pair, int client, const char *line) {
     control.header = (struct cmsghdr){.cmsg_len = CMSG_LEN(sizeof(int)), .cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS};
     memcpy(CMSG_DATA(&control.header), &client, sizeof(client));
     for (;;) {
-        if (sendmsg(pair, &message, MSG_DONTWAIT | MSG_NOSIGNAL) >= 0) return 0;
+        if (sendmsg(pair, &message, MSG_DONTWAIT | NO_SIGNAL) >= 0) return 0;
         if (errno != EINTR) return -linux_errno_from_posix(errno);
     }
 }
 
-int linux_control_take(int pair, int *client, char *line) {
+int posix_control_take(int pair, int *client, char *line) {
     for (;;) {
         union {
             struct cmsghdr header;
@@ -126,7 +163,7 @@ int linux_control_take(int pair, int *client, char *line) {
         } control;
         struct iovec text = {line, CONTROL_LINE_BYTES};
         struct msghdr message = {.msg_iov = &text, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof(control)};
-        ssize_t size = recvmsg(pair, &message, MSG_CMSG_CLOEXEC);
+        ssize_t size = recvmsg(pair, &message, 0);
         if (size < 0 && errno == EINTR) continue;
         if (size < 0) return -linux_errno_from_posix(errno);
         if (!size) return -LINUX_EPIPE;
@@ -135,12 +172,39 @@ int linux_control_take(int pair, int *client, char *line) {
                     header->cmsg_len == CMSG_LEN(sizeof(int));
         if (whole) memcpy(client, CMSG_DATA(header), sizeof(*client));
         // A line is what the broker sent whole, ended by its zero.
-        if (whole && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) && !line[size - 1]) return 0;
+        if (whole && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) && !line[size - 1] && !own_socket(*client)) return 0;
         if (whole) close(*client);
     }
 }
 
-int linux_control_list(const char *state_dir, void (*each)(void *context, const LinuxControlListed *listed),
+// The process at the other end of the connected socket `fd`, or 0 when the host does not say.
+static long peer_pid(int fd) {
+#ifdef __linux__
+    struct ucred peer = {0};
+    socklen_t size = sizeof(peer);
+    return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) ? 0 : (long)peer.pid;
+#else
+    pid_t pid = 0;
+    socklen_t size = sizeof(pid);
+    return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) ? 0 : (long)pid;
+#endif
+}
+
+int posix_control_accept(int listener) {
+    for (;;) {
+        int fd = accept(listener, NULL, NULL);
+        if (fd < 0 && errno == EINTR) continue;
+        if (fd >= 0 && own_socket(fd)) {
+            int error = errno;
+            close(fd);
+            errno = error;
+            fd = -1;
+        }
+        return fd;
+    }
+}
+
+int posix_control_list(const char *state_dir, void (*each)(void *context, const PosixControlListed *listed),
                        void *context) {
     int directory = open_run_directory(state_dir, 0);
     if (directory < 0) return errno == ENOENT ? 0 : -linux_errno_from_posix(errno);
@@ -160,11 +224,9 @@ int linux_control_list(const char *state_dir, void (*each)(void *context, const 
             if (errno == ECONNREFUSED) unlinkat(directory, entry->d_name, 0);
             continue;
         }
-        struct ucred peer = {0};
-        socklen_t size = sizeof(peer);
-        getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size);
+        long pid = peer_pid(fd);
         close(fd);
-        each(context, &(LinuxControlListed){.name = entry->d_name, .pid = (long)peer.pid});
+        each(context, &(PosixControlListed){.name = entry->d_name, .pid = pid});
     }
     closedir(entries);
     close(directory);
@@ -185,7 +247,7 @@ static int stream_read(void *stream, void *data, size_t size) {
 
 static int write_all(int fd, const void *data, size_t size) {
     for (size_t done = 0; done < size;) {
-        ssize_t count = send(fd, (const char *)data + done, size - done, MSG_NOSIGNAL);
+        ssize_t count = send(fd, (const char *)data + done, size - done, NO_SIGNAL);
         if (count < 0 && errno == ENOTSOCK) count = write(fd, (const char *)data + done, size - done);
         if (count < 0 && errno == EINTR) continue;
         if (count < 0) return -linux_errno_from_posix(errno);
@@ -196,7 +258,7 @@ static int write_all(int fd, const void *data, size_t size) {
 
 static int stream_write(void *stream, const void *data, size_t size) { return write_all(*(const int *)stream, data, size); }
 
-ControlStream linux_control_stream(int *fd) { return (ControlStream){stream_read, stream_write, fd}; }
+ControlStream posix_control_stream(int *fd) { return (ControlStream){stream_read, stream_write, fd}; }
 
 // A snapshot on its way to `path`: written beside it, and renamed to it once it is whole and on
 // the disk, so that whoever sees `path` sees a whole snapshot.
@@ -231,7 +293,7 @@ static int connect_instance(const char *state_dir, const char *name, int *result
     return fd;
 }
 
-int linux_control_request(const char *state_dir, const char *name, const char *command, const char *file,
+int posix_control_request(const char *state_dir, const char *name, const char *command, const char *file,
                           char *message, size_t capacity) {
     int result;
     int fd = connect_instance(state_dir, name, &result, message, capacity);
@@ -246,7 +308,7 @@ int linux_control_request(const char *state_dir, const char *name, const char *c
             return CONTROL_BROKEN;
         }
     }
-    ControlStream stream = linux_control_stream(&fd);
+    ControlStream stream = posix_control_stream(&fd);
     ControlSink control_sink = {sink_write, sink_publish, &sink};
     result = kernel_control_request(&stream, command, file ? &control_sink : NULL, message, capacity);
     if (sink.fd >= 0) close(sink.fd);
@@ -255,7 +317,7 @@ int linux_control_request(const char *state_dir, const char *name, const char *c
     return result;
 }
 
-int linux_control_take_request(int fd, void **data, size_t *size, int streams[3]) {
+int posix_control_take_request(int fd, void **data, size_t *size, int streams[3]) {
     unsigned char header[CONTROL_HEADER_BYTES];
     union {
         struct cmsghdr header;
@@ -264,7 +326,7 @@ int linux_control_take_request(int fd, void **data, size_t *size, int streams[3]
     struct iovec bytes = {header, sizeof(header)};
     struct msghdr message = {.msg_iov = &bytes, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof(control)};
     ssize_t got;
-    do got = recvmsg(fd, &message, MSG_WAITALL | MSG_CMSG_CLOEXEC);
+    do got = recvmsg(fd, &message, MSG_WAITALL);
     while (got < 0 && errno == EINTR);
     if (got < 0) return -linux_errno_from_posix(errno);
     // The streams came with the frame's first bytes, all three, or the request is no request.
@@ -273,13 +335,14 @@ int linux_control_take_request(int fd, void **data, size_t *size, int streams[3]
     size_t count = whole ? (rights->cmsg_len - CMSG_LEN(0)) / sizeof(int) : 0;
     int received[3] = {-1, -1, -1};
     if (whole) memcpy(received, CMSG_DATA(rights), (count < 3 ? count : 3) * sizeof(int));
+    for (size_t i = 0; i < 3 && i < count; ++i) fcntl(received[i], F_SETFD, FD_CLOEXEC);
     int error = got != (ssize_t)sizeof(header) ? -LINUX_EPIPE
               : count != 3 || (message.msg_flags & MSG_CTRUNC) ? -LINUX_EPROTO
               : kernel_control_request_size(header, size);
     void *bytes_in = NULL;
     if (!error && !(bytes_in = malloc(*size ? *size : 1))) error = -LINUX_ENOMEM;
     if (!error) {
-        ControlStream stream = linux_control_stream(&fd);
+        ControlStream stream = posix_control_stream(&fd);
         error = stream.read(stream.stream, bytes_in, *size);
     }
     if (error) {
@@ -292,7 +355,7 @@ int linux_control_take_request(int fd, void **data, size_t *size, int streams[3]
     return 0;
 }
 
-int linux_control_exec(const char *state_dir, const char *name, const void *request, size_t size,
+int posix_control_exec(const char *state_dir, const char *name, const void *request, size_t size,
                        const int streams[3], int32_t *status, char *message, size_t capacity) {
     int result;
     int fd = connect_instance(state_dir, name, &result, message, capacity);
@@ -310,11 +373,11 @@ int linux_control_exec(const char *state_dir, const char *name, const void *requ
     memcpy(CMSG_DATA(&control.header), streams, 3 * sizeof(int));
     struct iovec bytes = {header, sizeof(header)};
     struct msghdr frame = {.msg_iov = &bytes, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof(control)};
-    ControlStream stream = linux_control_stream(&fd);
+    ControlStream stream = posix_control_stream(&fd);
     int error = write_all(fd, "exec\n", 5);
     if (!error) {
         ssize_t sent;
-        do sent = sendmsg(fd, &frame, MSG_NOSIGNAL);
+        do sent = sendmsg(fd, &frame, NO_SIGNAL);
         while (sent < 0 && errno == EINTR);
         error = sent == (ssize_t)sizeof(header) ? 0 : -linux_errno_from_posix(sent < 0 ? errno : EPIPE);
     }

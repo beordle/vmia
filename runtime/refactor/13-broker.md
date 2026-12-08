@@ -562,7 +562,7 @@ one test in `instance_run`). iOS has only the in-process transport.
   default action of the signal that killed it), and that is the instance's end. The exit status is
   pid 1's, as it was. The control name is removed as the process exits normally, at `stop` and at
   `snapshot-exit`; a host process killed by a signal leaves its socket, which the next
-  `linux_control_listen` and `vmia ps` remove, as they did a crashed broker's.
+  `posix_control_listen` and `vmia ps` remove, as they did a crashed broker's.
 - **Signals from outside.** The broker ignored the terminal's signals and forwarded `SIGTERM` and
   `SIGHUP` to pid 1. In-process the host process takes them itself, and window mode already routes
   them (22-single-process.md, section 15.3): the terminal's to the guest foreground group, the rest

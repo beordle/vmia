@@ -231,7 +231,7 @@ static void close_socket(uintptr_t socket) { close((int)socket); }
 static struct {
     KernelLocalInstance instance; // the shared memory, which the broker reports deaths into
     pid_t first;                  // guest pid 1's host process
-    LinuxControlName control;     // the instance's name, which the broker answers at
+    PosixControlName control;     // the instance's name, which the broker answers at
 } broker;
 
 // A member is a descendant: the broker is every member's nearest subreaper, so a member's parent
@@ -400,7 +400,7 @@ static void kill_member(void *context, int64_t host) {
 // write end closes), then a kill for each one the table knows, in case one cannot run its watch.
 static _Noreturn void end_instance(int status) {
     // Nothing answers at the name from here on.
-    linux_control_release(&broker.control);
+    posix_control_release(&broker.control);
     close(watch);
     close(channel);
     kernel_broker_end_members(&role, kill_member, NULL);
@@ -466,7 +466,7 @@ static struct {
 
 static void accept_control(void) {
     static uint64_t order;
-    int client = accept4(broker.control.listener, NULL, NULL, SOCK_CLOEXEC);
+    int client = posix_control_accept(broker.control.listener);
     if (client < 0) return;
     size_t slot = 0;
     for (size_t i = 0; i < CONTROL_CLIENTS; ++i) {
@@ -488,13 +488,13 @@ static void accept_control(void) {
 static void carry_out_control(size_t slot) {
     int client = control_clients[slot].fd;
     const char *line = control_clients[slot].line;
-    ControlStream stream = linux_control_stream(&client);
+    ControlStream stream = posix_control_stream(&client);
     if (kernel_control_is_stop(line)) {
         kernel_control_answer(&stream, 0, "");
         // As SIGKILL ends pid 1: the broker reaps it and ends the instance with its status.
         kill(broker.first, SIGKILL);
     } else {
-        int error = linux_control_hand(control_pair, client, line);
+        int error = posix_control_hand(control_pair, client, line);
         if (error)
             kernel_control_answer(&stream, error,
                                   error == -LINUX_EAGAIN ? "the instance is busy with earlier commands"
@@ -604,12 +604,12 @@ static void raise_file_limit(void) {
 }
 
 void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHost *table_host, char *egress,
-                        LinuxControlName *control) {
+                        PosixControlName *control) {
     int ends[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ends)) fail("cannot make the channel");
     int handed[2] = {-1, -1};
     if (control && socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, handed)) fail("cannot make the control channel");
-    broker.control = control ? *control : (LinuxControlName){.listener = -1, .directory = -1};
+    broker.control = control ? *control : (PosixControlName){.listener = -1, .directory = -1};
     int watched[2];
     if (pipe2(watched, O_CLOEXEC)) fail("cannot make the watch");
     int on = 1;
@@ -645,7 +645,7 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
         watch = watched[0];
         // The name is the broker's to answer at; this process takes what the broker hands it.
         if (control) {
-            linux_control_forget(control);
+            posix_control_forget(control);
             close(handed[0]);
             control_pair = handed[1];
         }

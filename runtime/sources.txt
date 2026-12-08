@@ -263,7 +263,7 @@ host/win32/gdb_rsp_host.c
 # and signals.
 [host-linux-services]
 host/linux/broker.c
-host/linux/control.c
+host/posix/control.c
 host/linux/host_process.c
 host/linux/syscall_filter.c
 host/linux/zygote.c

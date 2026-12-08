@@ -14,7 +14,7 @@
 // pid 1 did. When the broker ends, the members end the same way.
 
 #include "core/instance/instance.h"
-#include "host/linux/control.h"
+#include "host/posix/control.h"
 
 // Makes the broker for the instance whose shared memory is `shared`, which this function formats,
 // and the table's host part `table_host`. Returns in the child, which goes on as the instance's
@@ -27,7 +27,7 @@
 // to the first process, which takes them at linux_broker_control(). The name is removed as the
 // instance ends.
 void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHost *table_host, char *egress,
-                        LinuxControlName *control);
+                        PosixControlName *control);
 
 // The broker as a thread of this host process (the in-process transport, refactor/13-broker.md,
 // section 13), where every guest process of the instance runs in it (guest windows with in-process
@@ -47,7 +47,7 @@ void linux_broker_start_inprocess(Instance *instance, const char *egress, void (
 void linux_broker_first_stopped(void);
 
 // In the instance's first process: the descriptor it takes the control channel's commands at
-// (linux_control_take), or -1 when the instance has no name or the broker is in-process.
+// (posix_control_take), or -1 when the instance has no name or the broker is in-process.
 int linux_broker_control(void);
 
 // Arms this member's watch of the broker: the process ends (SIGKILL) when the broker does. The
