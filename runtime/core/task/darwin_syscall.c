@@ -6640,6 +6640,82 @@ static int darwin_sigprocmask(KernelTask *task, const uint64_t args[8]) {
     return 0;
 }
 
+static int darwin_sysctl_kern_proc(KernelTask *task, const int *mib, size_t count, const uint64_t args[6]) {
+    enum {
+        KERN_PROC_ALL = 0, KERN_PROC_PID = 1, KERN_PROC_PGRP = 2, KERN_PROC_UID = 5, KERN_PROC_RUID = 6,
+        KINFO_PROC_SIZE = 648, P_LP64 = 0x00004000, SRUN = 2, SSTOP = 4, SZOMB = 5,
+    };
+    if (args[4]) return -LINUX_EPERM;
+    const GuestMemory *memory = task->process->memory;
+    KernelProcessTable *table = kernel_cred_table(task->process);
+    if (!table) return -LINUX_ENOENT;
+    int which = mib[2];
+    if (which != KERN_PROC_ALL && which != KERN_PROC_PID && which != KERN_PROC_PGRP &&
+        which != KERN_PROC_UID && which != KERN_PROC_RUID)
+        return -LINUX_ENOENT;
+    if (which != KERN_PROC_ALL && count < 4) return -LINUX_EINVAL;
+    int32_t ids[512];
+    int n = 0;
+    if (which == KERN_PROC_PID) {
+        ids[0] = mib[3];
+        n = 1;
+    } else {
+        n = kernel_ptable_darwin_listpids(table, task->process->pid, 1 /* PROC_ALL_PIDS */, 0, ids, 512);
+        if (n < 0) return n;
+    }
+    uint64_t avail = 0;
+    if (args[3] && guest_copy_in(memory, args[3], &avail, sizeof(avail))) return -LINUX_EFAULT;
+    size_t out_count = 0;
+    size_t max_entries = args[2] ? (size_t)(avail / KINFO_PROC_SIZE) : 0;
+    int truncated = 0;
+    for (int i = 0; i < n; ++i) {
+        KernelPidRecord rec = {0};
+        if (kernel_ptable_darwin_pidinfo(table, task->process->pid, ids[i], 0, NULL, &rec)) continue;
+        uint32_t ruid = kernel_cred_guest_id(task, KERNEL_UID_MAP, rec.cred.uid);
+        uint32_t rgid = kernel_cred_guest_id(task, KERNEL_GID_MAP, rec.cred.gid);
+        uint32_t euid = kernel_cred_guest_id(task, KERNEL_UID_MAP, rec.cred.euid);
+        uint32_t egid = kernel_cred_guest_id(task, KERNEL_GID_MAP, rec.cred.egid);
+        if (which == KERN_PROC_PGRP && rec.pgid != mib[3]) continue;
+        if (which == KERN_PROC_UID && euid != (uint32_t)mib[3]) continue;
+        if (which == KERN_PROC_RUID && ruid != (uint32_t)mib[3]) continue;
+        if (args[2]) {
+            if (out_count < max_entries) {
+                uint8_t kp[KINFO_PROC_SIZE];
+                memset(kp, 0, sizeof(kp));
+                uint32_t p_flag = P_LP64;
+                uint8_t p_stat = rec.state == KERNEL_PID_STOPPED ? SSTOP :
+                                 rec.state == KERNEL_PID_ZOMBIE ? SZOMB : SRUN;
+                int32_t p_pid = rec.id, e_ppid = rec.parent, e_pgid = rec.pgid;
+                memcpy(kp + 32, &p_flag, sizeof(p_flag));
+                kp[36] = p_stat;
+                memcpy(kp + 40, &p_pid, sizeof(p_pid));
+                char path[256] = {0};
+                if (!kernel_ptable_darwin_pidpath(table, task->process->pid, ids[i], path, sizeof(path)) && path[0]) {
+                    const char *base = strrchr(path, '/');
+                    base = base ? base + 1 : path;
+                    size_t blen = strlen(base);
+                    if (blen > 16) blen = 16;
+                    memcpy(kp + 243, base, blen);
+                }
+                memcpy(kp + 392, &ruid, sizeof(ruid));
+                memcpy(kp + 400, &rgid, sizeof(rgid));
+                memcpy(kp + 420, &euid, sizeof(euid));
+                memcpy(kp + 428, &egid, sizeof(egid));
+                memcpy(kp + 560, &e_ppid, sizeof(e_ppid));
+                memcpy(kp + 564, &e_pgid, sizeof(e_pgid));
+                if (guest_copy_out(memory, args[2] + (uint64_t)out_count * KINFO_PROC_SIZE, kp, sizeof(kp)))
+                    return -LINUX_EFAULT;
+            } else {
+                truncated = 1;
+            }
+        }
+        ++out_count;
+    }
+    uint64_t total = (uint64_t)(truncated ? max_entries : out_count) * KINFO_PROC_SIZE;
+    if (args[3] && guest_copy_out(memory, args[3], &total, sizeof(total))) return -LINUX_EFAULT;
+    return truncated ? -LINUX_ENOMEM : 0;
+}
+
 static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t args[6], int byname) {
     const GuestMemory *memory = task->process->memory;
     KernelProcessTable *table = kernel_cred_table(task->process);
@@ -6683,6 +6759,8 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
     } else {
         if (!count || count > DARWIN_CTL_MAXNAME) return -LINUX_EINVAL;
         if (guest_copy_in(memory, args[0], mib, count * sizeof(*mib))) return -LINUX_EFAULT;
+        if (count >= 3 && mib[0] == 1 && mib[1] == 14) // CTL_KERN, KERN_PROC
+            return darwin_sysctl_kern_proc(task, mib, count, args);
     }
     int lookup = !byname && count == 2 && mib[0] == 0 && mib[1] == 3; // sysctlnametomib
     if (lookup) {
@@ -7230,6 +7308,8 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         call.args[1] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
         call.number = 36;
         break;
+    case 60: call.number = 166; break;         // umask
+    case 286: call.number = 156; break;        // getsid
     case 474: // symlinkat
         if ((int)args[1] == DARWIN_AT_FDCWD) call.args[1] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
         call.number = 36;
