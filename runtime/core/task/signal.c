@@ -160,14 +160,23 @@ static int pending_entry(const KernelSignalEntry *entry, unsigned signo) {
 }
 
 // The oldest pending entry of `signo`: its slot's or a queued one. NULL when there is none.
+//
+// Posters go on while the entries are looked at, so one look can miss an entry posted behind it
+// and find a later one ahead of it: a poster's signal into an entry already passed, then its next
+// into one not yet reached. An entry numbered before the look began was pending before any later
+// one of its poster was numbered, so the look saw it; when what it found was numbered after, it
+// looks again.
 static KernelSignalEntry *oldest(KernelSignalQueue *queue, unsigned signo) {
-    KernelSignalEntry *found = pending_entry(&queue->slot[signo - 1], signo) ? &queue->slot[signo - 1] : NULL;
-    if (signo < KERNEL_SIGRTMIN) return found;
-    for (size_t index = 0; index < KERNEL_SIGNAL_QUEUE_EXTRA; ++index) {
-        KernelSignalEntry *entry = &queue->extra[index];
-        if (pending_entry(entry, signo) && (!found || entry->order < found->order)) found = entry;
+    for (;;) {
+        uint64_t began = atomic_load(&queue->order);
+        KernelSignalEntry *found = pending_entry(&queue->slot[signo - 1], signo) ? &queue->slot[signo - 1] : NULL;
+        if (signo < KERNEL_SIGRTMIN) return found;
+        for (size_t index = 0; index < KERNEL_SIGNAL_QUEUE_EXTRA; ++index) {
+            KernelSignalEntry *entry = &queue->extra[index];
+            if (pending_entry(entry, signo) && (!found || entry->order < found->order)) found = entry;
+        }
+        if (!found || found->order < began) return found;
     }
-    return found;
 }
 
 static int queued_entry(KernelSignalQueue *queue, unsigned signo) {
