@@ -236,6 +236,7 @@ typedef struct {
     uintptr_t shadow_base;       // target address where emitted shadow code will be placed
     uintptr_t fixed_bias;        // host_bias for guest addresses < 4 GiB (when redirect_low_window != 0)
     int redirect_low_window;     // non-zero to redirect < 4 GiB memory accesses via x27 (fixed_bias)
+    int darwin_syscalls;         // non-zero: Darwin SVC #0x80, TPIDRRO_EL0 TLS, and arm64e PAC/AUT
     int immutable;               // non-zero for read-only RX code pages (enables direct cross-page patching)
     const GuestCpuModel *cpu;    // what MRS of the CPU ID registers reads; NULL for the armv8 baseline
     const GuestIsaPolicy *isa;   // the instruction set the guest is held to (insn_isa.h); NULL: none

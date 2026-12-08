@@ -148,6 +148,15 @@ int kernel_signal_set_cpu(KernelProcess *process, const GuestCpuModel *model);
 // thread's KERNEL_EXIT_* were clear, core/task/observe.h): no delivery happened and nothing parks
 // it, so the host skips what follows a delivery (kernel_vfork_killed, kernel_signal_park); 1 otherwise.
 int kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result);
+// Whether the kernel delivers the signals of `process` (it has an ABI and a host that carries out
+// default actions): what a call's way out needs to do anything but return its value.
+int kernel_signal_delivers(const KernelProcess *process);
+// Thread `tid` of `process` (or the thread that runs vfork child `process`) looks at the trap its
+// tracer set in its record (PTRACE_INTERRUPT, core/task/ptrace.h): it counts as having a signal to
+// take (KernelTask.trapped), and is interrupted, so that its wait ends or it reaches a safe point,
+// and a parked one looks again. Its process's relay calls it, with the SIGNAL class's locks. 0, or
+// -ESRCH when the thread is not there.
+int kernel_signal_trap(KernelProcess *process, int32_t tid);
 // The same delivery where guest code was interrupted between two instructions, with no system
 // call ending (an engine that stops guest code for a host signal): the registers in task->regs.
 void kernel_signal_deliver(KernelTask *task);

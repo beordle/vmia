@@ -280,6 +280,8 @@ static int delivers(const KernelProcess *process) {
     return process->abi && process->host && process->host->thread && process->host->proc;
 }
 
+int kernel_signal_delivers(const KernelProcess *process) { return delivers(process); }
+
 void kernel_signal_wait_mask_begin(KernelTask *task, uint64_t mask) {
     // A call that parked and runs again (core/event/park.h) has the thread's own saved already.
     if (task->has_saved_mask) {
@@ -578,6 +580,15 @@ static KernelTask *thread_of(KernelProcess *process, int32_t tid) {
     return NULL;
 }
 
+int kernel_signal_trap(KernelProcess *process, int32_t tid) {
+    KernelTask *task = thread_of(process, tid);
+    if (!task) return -LINUX_ESRCH;
+    atomic_store_explicit(&task->trapped, 1u, memory_order_release);
+    interrupt(process, task);
+    signals_changed(process);
+    return 0;
+}
+
 // The thread a process-directed `signal` goes to: one that does not block it, else any.
 KernelTask *kernel_signal_receiver(KernelProcess *process, int signal) {
     KernelTask *any = NULL, *first = NULL;
@@ -671,8 +682,9 @@ uint64_t kernel_signal_deliverable(const KernelTask *task) {
     uint64_t pending = kernel_signal_queue_pending(&task->pending) |
                        kernel_signal_queue_pending(&task->process->shared_pending);
     // A freeze or a stop stops the thread as SIGSTOP would, which no mask blocks
-    // (kernel_signal_freeze, "Stops").
-    if (held(task->process)) pending |= signal_bit(KERNEL_SIGSTOP);
+    // (kernel_signal_freeze, "Stops"); so does its tracer's trap (kernel_signal_trap).
+    if (held(task->process) || atomic_load_explicit(&task->trapped, memory_order_acquire))
+        pending |= signal_bit(KERNEL_SIGSTOP);
     return pending & ~task->signal_mask;
 }
 
@@ -908,6 +920,16 @@ static void exit_work(KernelTask *task, uint64_t number, int64_t result) {
     if (!regs || !delivers(task->process)) return;
     task->regs = NULL;
     const GuestAbi *abi = task->process->abi;
+    // Delivery reads and changes the dispositions (SA_RESETHAND), and a tracer's stop answers its
+    // requests under them: the call's locks grow to the SIGNAL class for it, and the host lets go
+    // of them all after this (kernel_lock_release).
+    if (task->trace_stop.before) {
+        // A call that did not run (core/task/ptrace.h): it stops for its tracer first, or takes a
+        // signal, and then runs again from its instruction.
+        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+        if (!kernel_ptrace_before_call(task, regs, number)) deliver(task, regs, (uint64_t)NO_SYSCALL, 0, GUEST_RESTART_NEVER);
+        return;
+    }
     GuestRestart restart = no_restart ? GUEST_RESTART_NEVER : abi->restart_kind(number);
     if (result == -LINUX_ERESTARTNOINTR) {
         // Started again in any case: with a handler after it, or at once (deliver).
@@ -915,16 +937,25 @@ static void exit_work(KernelTask *task, uint64_t number, int64_t result) {
         result = -LINUX_EINTR;
     }
     abi->syscall_return(regs, result);
-    // Delivery reads and changes the dispositions (SA_RESETHAND): the call's locks grow to the
-    // SIGNAL class for it, and the host lets go of them all after this (kernel_lock_release).
-    if (kernel_signal_deliverable(task)) kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
-    deliver(task, regs, number, result == -LINUX_EINTR && restart != GUEST_RESTART_NEVER, restart);
+    int traced = task->trace_stop.in_call || kernel_ptrace_traced(task);
+    if (traced || kernel_signal_deliverable(task)) kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    int interrupted = result == -LINUX_EINTR && restart != GUEST_RESTART_NEVER;
+    if (traced) {
+        // Its tracer's stops come first (an event, the call's exit stop); delivery goes on from
+        // them as from here (kernel_ptrace_go_on).
+        task->trace_stop.number = number;
+        task->trace_stop.interrupted = interrupted;
+        task->trace_stop.restart = (int)restart;
+        if (kernel_ptrace_after_call(task, regs)) return;
+    }
+    deliver(task, regs, number, interrupted, restart);
 }
 
 void kernel_signal_deliver(KernelTask *task) {
     GuestContext *regs = task->regs;
     if (!regs || !delivers(task->process)) return;
     task->regs = NULL;
+    if (kernel_ptrace_traced(task) && kernel_ptrace_outside(task, regs)) return; // an event first
     deliver(task, regs, (uint64_t)NO_SYSCALL, 0, GUEST_RESTART_NEVER);
 }
 
@@ -969,17 +1000,31 @@ static void force_signal(KernelTask *task, const LinuxSignalfdSiginfo *info) {
     force_after(task, regs, signal, info);
 }
 
-// The signal-delivery-stop the thread is in is over (kernel_ptrace_hold returned 0): delivery goes
-// on from where it stopped, with the signal the tracer passed on.
+// The stop the thread is in is over (kernel_ptrace_hold returned 0). After a signal-delivery-stop
+// delivery goes on from where it stopped, with the signal the tracer passed on. After a system
+// call stop the signal is sent (Linux's ptrace_report_syscall), and what follows is ptrace's to say
+// (kernel_ptrace_go_on): another stop, the call run again, or delivery as after the call.
 static void resume_delivery(KernelTask *task, GuestContext *regs) {
     LinuxSignalfdSiginfo info = {0};
+    KernelTraceStop *stop = &task->trace_stop;
+    int point = stop->point;
     int signal = kernel_ptrace_resume(task, &info);
-    if (task->trace_stop.forced) {
+    if (point == KERNEL_TRACE_SIGNAL && stop->forced) {
         force_after(task, regs, signal, &info);
         return;
     }
-    deliver_after(task, regs, task->trace_stop.number, task->trace_stop.interrupted,
-                  (GuestRestart)task->trace_stop.restart, signal, &info);
+    if (point == KERNEL_TRACE_SIGNAL) {
+        deliver_after(task, regs, stop->number, stop->interrupted, (GuestRestart)stop->restart, signal, &info);
+        return;
+    }
+    if (signal) {
+        kernel_signal_queue_post(&task->pending, &info);
+        kernel_observe_exit(task, KERNEL_EXIT_SIGNAL);
+    }
+    if (kernel_ptrace_go_on(task, regs) != KERNEL_TRACE_DELIVER) return;
+    // The tracer may have changed the result: an EINTR it made something else is no interruption.
+    int interrupted = stop->interrupted && task->process->abi->syscall_value(regs) == -LINUX_EINTR;
+    deliver(task, regs, stop->number, interrupted, (GuestRestart)stop->restart);
 }
 
 void kernel_signal_fault(KernelTask *task, int signal, int32_t code, uint64_t address) {
@@ -1094,19 +1139,30 @@ void kernel_signal_thaw(KernelProcess *process) {
     signals_changed(process); // the parked threads look again
 }
 
+// Whether a traced thread runs through its process's job-control stop: its tracer restarted it from
+// its group-stop (core/task/ptrace.h). A freeze holds it all the same.
+static int runs_through(const KernelTask *task) {
+    return task->trace_stop.group_left && !atomic_load_explicit(&task->process->freezing, memory_order_acquire);
+}
+
 int kernel_signal_hold(KernelTask *task, GuestContext *regs, KernelHoldWait *wait) {
     KernelProcess *process = task->process;
-    // A signal-delivery-stop first: delivery goes on once it is over, and may stop again.
+again:
+    // A stop for its tracer first: what follows goes on once it is over, and may stop again.
     while (task->trace_stop.stopped) {
         if (kernel_ptrace_hold(task, regs, wait)) return 1;
         resume_delivery(task, regs);
     }
     // A vfork child that delivery ended does not stop: the host ends it.
     if (kernel_vfork_killed(process)) return 0;
+    int traced = kernel_ptrace_traced(task);
+    // A job-control stop it ran through, or was reported to its tracer in, is over.
+    if (!task->parked && !atomic_load_explicit(&process->job_stop, memory_order_acquire))
+        task->trace_stop.group_left = task->trace_stop.group_reported = 0;
     if (!task->parked) {
         if (!delivers(process)) return 0;
         if (parks_stops(process)) report_continued(process);
-        if (!held(process) || task->exiting) return 0;
+        if (!held(process) || task->exiting || (traced && runs_through(task))) return 0;
         // The freezer reads the thread under the process's locks; the wait lets them go.
         kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
         task->regs = regs;
@@ -1116,8 +1172,12 @@ int kernel_signal_hold(KernelTask *task, GuestContext *regs, KernelHoldWait *wai
         // Threads that have not parked yet are interrupted again after a while ("Stops").
         interrupt_running(process, task);
     }
+    // A traced thread stops for its tracer where it parks: its group-stop, a trap, the end of the
+    // stop while it listens. Restarted, it parks on, or runs through the stop.
+    if (traced && kernel_ptrace_group_stop(task, regs, (int)atomic_load_explicit(&process->job_stop, memory_order_acquire)))
+        goto again;
     uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
-    if (!held(process) || task->exiting) {
+    if (!held(process) || task->exiting || (traced && runs_through(task))) {
         task->parked = 0;
         task->regs = NULL;
         if (parks_stops(process)) report_continued(process);

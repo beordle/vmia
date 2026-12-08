@@ -1,6 +1,6 @@
 # 33. 任务观察层：系统调用要做的事，一个字说清
 
-状态：进入字（seccomp、perf、`--trace`）和返回字已做；生命周期事件、CPU 记账、ptrace 在后面。
+状态：进入字（seccomp、perf、`--trace`、ptrace）和返回字已做；生命周期事件、CPU 记账在后面。
 
 ## 1. 问题
 
@@ -33,8 +33,9 @@ Linux 早就把这件事统一了：5.11 起的 generic entry（`kernel/entry/co
 | `KERNEL_WORK_SECCOMP` | 有过滤器 |
 | `KERNEL_WORK_PERF` | 有 perf 事件计数这个线程，或本进程映射着要回收的环 |
 | `KERNEL_WORK_TRACE` | `--trace` 打开 |
+| `KERNEL_WORK_PTRACE` | 有 tracer 跟踪这个线程（32-ptrace.md 第 5 节第 3 步） |
 
-规则只有一条：**只有线程自己设、清 SECCOMP/PERF/TRACE；别人只能加 REFRESH**（`kernel_ptable_observe`、`kernel_observe_mark`）。线程在下一次系统调用时先清 REFRESH、再读各来源、再写回（`kernel_observe_refresh`）；期间别人加的 REFRESH 会保留，下次再算。这样没有丢更新的竞争，也不需要锁。新记录生来带 REFRESH（`KERNEL_PID_WORK_NEW`）。
+规则只有一条：**只有线程自己设、清 SECCOMP/PERF/TRACE/PTRACE；别人只能加 REFRESH**（`kernel_ptable_observe`、`kernel_observe_mark`）。线程在下一次系统调用时先清 REFRESH、再读各来源、再写回（`kernel_observe_refresh`）；期间别人加的 REFRESH 会保留，下次再算。这样没有丢更新的竞争，也不需要锁。新记录生来带 REFRESH（`KERNEL_PID_WORK_NEW`）。
 
 谁加 REFRESH：
 
@@ -53,7 +54,7 @@ if (__builtin_expect(kernel_observe_work(task) != 0, 0)) return run_observed(...
 return run_syscall(...);  // 只执行调用本身
 ```
 
-`run_observed` 按 Linux `syscall_trace_enter` / `syscall_exit_work` 的顺序：REFRESH 先重算；seccomp 过滤；perf `sys_enter`；执行；perf `sys_exit`；`--trace` 打印。以后 ptrace 的进入停止排在 seccomp 之前（tracer 改过的调用号要过过滤器），返回停止排在 perf 之后。
+`run_observed` 按 Linux `syscall_trace_enter` / `syscall_exit_work` 的顺序：REFRESH 先重算；ptrace 的进入停止（`kernel_ptrace_syscall_enter`，tracer 改过的调用号要过过滤器）；seccomp 过滤（`SECCOMP_RET_TRACE` 的停止）；ptrace 的 `PTRACE_EVENT_EXIT`（`kernel_ptrace_syscall_run`，同 Linux 的 `do_exit` 在过滤器之后）；perf `sys_enter`；执行；perf `sys_exit`；`--trace` 打印。ptrace 的停止都不执行调用，返回路（返回字的 `KERNEL_EXIT_STATE`）停下后让 guest 重新执行这条 `syscall`；返回停止在返回路上，perf 之后。
 
 `run_syscall` 不再含 seccomp 检查，也不再被 `linux_trace_syscall` 包一层；`syscall_fast.c` 的 `unwatched()` 变成读这一个字。`linux_trace_silent`、`kernel_perf_counted`、`run_gated` 删除。perf 的开关 `KernelPerfGate` 和每任务列表保留，只在慢路径里用（`kernel_perf_observes` 重建列表并回答"是否计数我"）。
 
@@ -79,7 +80,7 @@ return run_syscall(...);  // 只执行调用本身
 
 ## 3. 后面的步骤
 
-1. **ptrace**：32-ptrace.md。跟踪状态和进入字在同一个进程表记录里，attach、`PTRACE_SYSCALL`、`INTERRUPT` 都是给 tracee 的字加位，tracee 在下一次系统调用或安全点停下。
+1. **ptrace**（已做，32-ptrace.md 第 5 节第 3 步）：跟踪状态和进入字在同一个进程表记录里，attach、`PTRACE_SYSCALL`、`INTERRUPT` 都是给 tracee 的字加位，tracee 在下一次系统调用或安全点停下。
 2. **生命周期事件**：clone、exec、exit、信号投递、缺页、阻塞各一个入口，按固定顺序交给 perf、ptrace、CPU 记账。
 3. **CPU 记账**：perf 的 task-clock、`ITIMER_VIRTUAL`/`ITIMER_PROF` 和 CPU 时钟定时器（31-timers.md 2.5）、`RLIMIT_CPU`、`getrusage`/`times` 共用一个采样器。
 
