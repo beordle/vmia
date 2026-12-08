@@ -1,4 +1,5 @@
 #include "snapshot.h"
+#include "core/snapshot/lazy.h"
 #include "core/linux_errno.h"
 
 #include <stdlib.h>
@@ -206,4 +207,125 @@ int snapshot_session_read(const void *data, size_t size, SnapshotSession *sessio
         if (!member_matches(member, session, i)) return -LINUX_EINVAL;
     }
     return snapshot_next(&stream, &type, &flags, &record) == 0 && !snapshot_more(&stream) ? 1 : -LINUX_EINVAL;
+}
+
+static uint32_t session_le32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t session_le64(const unsigned char *p) {
+    return (uint64_t)session_le32(p) | ((uint64_t)session_le32(p + 4) << 32);
+}
+
+void snapshot_session_source_release(SnapshotSessionSource *out) {
+    if (!out) return;
+    for (unsigned i = 0; i < SNAPSHOT_SESSION_OBJECT_LIMIT; ++i) {
+        free(out->object_bufs[i]);
+        out->object_bufs[i] = NULL;
+    }
+    *out = (SnapshotSessionSource){0};
+}
+
+int snapshot_session_read_source(const SnapshotSource *source, SnapshotSessionSource *out) {
+    if (!out) return -LINUX_EINVAL;
+    *out = (SnapshotSessionSource){0};
+    if (!source || !source->read || source->size < 32) return -LINUX_EINVAL;
+
+    unsigned char hdr[32];
+    int err = source->read(source->context, 0, sizeof(hdr), hdr);
+    if (err) return err;
+
+    SnapshotReader check;
+    err = snapshot_reader_init(&check, hdr, 16);
+    if (err) return err;
+
+    uint32_t first_type = session_le32(hdr + 16);
+    uint32_t first_flags = session_le32(hdr + 20);
+    uint64_t first_len = session_le64(hdr + 24);
+    if (first_type == SNAPSHOT_HEADER) return 0; // standalone single-process snapshot
+    if (first_type != SNAPSHOT_SESSION || first_flags != SNAPSHOT_REQUIRED || first_len != 8 ||
+        source->size - 32 < first_len)
+        return -LINUX_EINVAL;
+
+    unsigned char counts[8];
+    err = source->read(source->context, 32, sizeof(counts), counts);
+    if (err) return err;
+    uint32_t members = session_le32(counts);
+    uint32_t objects = session_le32(counts + 4);
+    if (!members || members > SNAPSHOT_SESSION_LIMIT || objects > SNAPSHOT_SESSION_OBJECT_LIMIT)
+        return -LINUX_EINVAL;
+
+    out->session.members = members;
+    out->session.objects = objects;
+    uint64_t pos = 40;
+
+    for (unsigned i = 0; i < objects; ++i) {
+        if (pos > source->size || source->size - pos < 16) { err = -LINUX_EINVAL; goto fail; }
+        unsigned char shdr[16];
+        if ((err = source->read(source->context, pos, sizeof(shdr), shdr))) goto fail;
+        uint32_t type = session_le32(shdr);
+        uint32_t flags = session_le32(shdr + 4);
+        uint64_t len = session_le64(shdr + 8);
+        pos += 16;
+        if (type != SNAPSHOT_SESSION_OBJECT || flags != SNAPSHOT_REQUIRED || len < 8 ||
+            len > source->size - pos || len > (UINT64_C(64) << 20)) {
+            err = -LINUX_EINVAL;
+            goto fail;
+        }
+        unsigned char *buf = malloc((size_t)len);
+        if (!buf) { err = -LINUX_ENOMEM; goto fail; }
+        out->object_bufs[i] = buf;
+        if ((err = source->read(source->context, pos, (size_t)len, buf))) goto fail;
+        pos += len;
+
+        SnapshotReader rec = {.data = buf, .size = (size_t)len, .position = 0};
+        uint32_t kind = snapshot_get_u32(&rec);
+        if ((kind != SNAPSHOT_FILE && kind != SNAPSHOT_TMPFS && kind != SNAPSHOT_OBJECT_PIPE) ||
+            rec.size - rec.position < 4) {
+            err = -LINUX_EINVAL;
+            goto fail;
+        }
+        out->session.object[i] = (SnapshotSessionObject){kind, rec};
+    }
+
+    for (unsigned i = 0; i < members; ++i) {
+        if (pos > source->size || source->size - pos < 16) { err = -LINUX_EINVAL; goto fail; }
+        unsigned char shdr[16];
+        if ((err = source->read(source->context, pos, sizeof(shdr), shdr))) goto fail;
+        uint32_t type = session_le32(shdr);
+        uint32_t flags = session_le32(shdr + 4);
+        uint64_t len = session_le64(shdr + 8);
+        pos += 16;
+        if (type != SNAPSHOT_SESSION_MEMBER || flags != SNAPSHOT_REQUIRED || len < 20 ||
+            len > source->size - pos) {
+            err = -LINUX_EINVAL;
+            goto fail;
+        }
+        unsigned char pid_buf[4];
+        if ((err = source->read(source->context, pos, sizeof(pid_buf), pid_buf))) goto fail;
+        uint32_t pid = session_le32(pid_buf);
+        if (!pid || pid > INT32_MAX) { err = -LINUX_EINVAL; goto fail; }
+        for (unsigned j = 0; j < i; ++j)
+            if (out->member_span[j].pid == pid) { err = -LINUX_EINVAL; goto fail; }
+        out->member_span[i] = (SnapshotSessionMemberSpan){
+            .pid = pid,
+            .offset = pos + 4,
+            .size = len - 4,
+        };
+        out->session.member[i].pid = pid;
+        pos += len;
+    }
+
+    if (pos > source->size || source->size - pos < 16) { err = -LINUX_EINVAL; goto fail; }
+    unsigned char end_hdr[16];
+    if ((err = source->read(source->context, pos, sizeof(end_hdr), end_hdr))) goto fail;
+    if (session_le32(end_hdr) != SNAPSHOT_END || session_le64(end_hdr + 8) != 0) {
+        err = -LINUX_EINVAL;
+        goto fail;
+    }
+    return 1;
+
+fail:
+    snapshot_session_source_release(out);
+    return err;
 }

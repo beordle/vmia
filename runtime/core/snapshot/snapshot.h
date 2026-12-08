@@ -169,6 +169,26 @@ int snapshot_collect(void *context, const void *data, size_t size);
 int snapshot_session_write(SnapshotWriter *writer, const SnapshotMember *members, unsigned count);
 // Returns 1 for a session, 0 for a format-2 single process, or a negative Linux errno.
 int snapshot_session_read(const void *data, size_t size, SnapshotSession *session);
+
+typedef struct {
+    uint32_t pid;
+    uint64_t offset; // byte offset in the parent SnapshotSource where this member's VMIASNAP starts
+    uint64_t size;   // byte size of this member's VMIASNAP stream
+} SnapshotSessionMemberSpan;
+
+typedef struct {
+    SnapshotSession session;
+    SnapshotSessionMemberSpan member_span[SNAPSHOT_SESSION_LIMIT];
+    unsigned char *object_bufs[SNAPSHOT_SESSION_OBJECT_LIMIT];
+} SnapshotSessionSource;
+
+struct SnapshotSource;
+
+// Reads a VMIASNAP stream from a random-access SnapshotSource without loading member page payloads.
+// Returns 1 for a multi-process SNAPSHOT_SESSION (filling *out), 0 for a standalone snapshot, or
+// a negative Linux errno.
+int snapshot_session_read_source(const struct SnapshotSource *source, SnapshotSessionSource *out);
+void snapshot_session_source_release(SnapshotSessionSource *out);
 // The leader drops staging references after every member has imported its tmpfs files and mappings.
 void kernel_snapshot_finish_session_tmpfs(const KernelFiles *files);
 void snapshot_get_bytes(SnapshotReader *reader, void *out, size_t size);
@@ -433,8 +453,11 @@ struct KernelSnapshotRestore {
     // is the byte offset of the snapshot stream's start within the pager's SnapshotSource.
     struct SnapshotLazy *lazy;
     uint64_t source_base;
-    // Keyed objects that the files of one restore share (the two ends of a pipe).
+    // Keyed objects that the files of one restore share (the two ends of a pipe or PTY).
+    // When shared_objects is non-NULL (a multi-process session restore), all members share one list
+    // released once via kernel_snapshot_objects_release() after every member has restored.
     struct KernelSnapshotObject *objects;
+    struct KernelSnapshotObject **shared_objects;
     char message[256]; // why the restore failed
 };
 
@@ -475,6 +498,7 @@ void kernel_snapshot_threads_release(KernelSnapshotRestoredThreads *list);
 
 // Releases what the restore kept (keyed objects). Call once the threads run.
 void kernel_snapshot_restore_release(KernelSnapshotRestore *restore);
+void kernel_snapshot_objects_release(struct KernelSnapshotObject **objects);
 
 // The object kept under `key`, or NULL; and keeping one, which `release` frees at the end of the
 // restore (NULL: nothing to free). 0 or -LINUX_ENOMEM.
