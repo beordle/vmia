@@ -106,6 +106,8 @@ int kernel_inet_local_listen(KernelTransport *view, uint32_t ref, int backlog);
 // waits; -EISCONN once connect said it is connected; after a connection that failed, its error
 // once, then ECONNABORTED. With `listener` 0 it only answers for a socket that connected or tries
 // to: -ECONNREFUSED for one that has a connect to make.
+// A listener reference no endpoint answers to: a connect to a name nothing listens at.
+#define KERNEL_INET_NO_LISTENER UINT32_C(0xffff)
 int kernel_inet_local_connect(KernelTransport *view, uint32_t ref, uint32_t listener, const KernelNetSockaddr *local,
                               const KernelNetSockaddr *peer);
 // What became of a connect that waits: 0 connected, -EAGAIN (*wait) still waiting, or its error.
@@ -146,5 +148,27 @@ void kernel_inet_local_set_async(KernelTransport *view, uint32_t ref, const Gues
 // TCP_INFO: Linux's struct tcp_info, `size` bytes of it at most. Returns how many it wrote.
 enum { KERNEL_INET_TCP_INFO_BYTES = 232 };
 int kernel_inet_local_info(KernelTransport *view, uint32_t ref, void *out, size_t size);
+
+// ---- UDP (core/net/inet_local_udp.c) --------------------------------------------------------------
+
+// A UDP socket's receive queue on the instance's loopback: an endpoint held once by this process
+// (kernel_transport_own moves it to its open file description), which datagrams of its own
+// sockets go to (refactor/38-loopback.md, section 5).
+int kernel_inet_udp_open(KernelTransport *view, uint32_t *ref);
+// A datagram from `source` for it: 0 queued; -ENOBUFS dropped, as Linux drops it, for a receive
+// buffer over `rcvbuf` (SO_RCVBUF as it reads back) or a transport without room; -ECONNREFUSED
+// when the endpoint is gone.
+int kernel_inet_udp_deliver(KernelTransport *view, uint32_t ref, uint32_t rcvbuf, const KernelSocketPeer *source,
+                            const void *bytes, size_t size, KernelTimespec arrival);
+// The first datagram: its size (what MSG_TRUNC reports), its first `capacity` bytes, its source and
+// its arrival; it stays with `peek`. -EAGAIN when there is none.
+int64_t kernel_inet_udp_take(KernelTransport *view, uint32_t ref, KernelSocketPeer *source, void *bytes,
+                             size_t capacity, int peek, KernelTimespec *arrival);
+// The size of the first datagram (FIONREAD), or -EAGAIN.
+int64_t kernel_inet_udp_first(KernelTransport *view, uint32_t ref);
+// What a datagram of `size` bytes costs its receiver's buffer: Linux's truesize on the loopback.
+uint32_t kernel_inet_udp_truesize(size_t size);
+// Its readiness, the lock held.
+uint32_t kernel_inet_udp_ready(const KernelTransportEndpoint *self);
 
 #endif

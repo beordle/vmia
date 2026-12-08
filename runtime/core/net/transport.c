@@ -150,6 +150,9 @@ KernelTransportEndpoint *kernel_transport_new_endpoint(KernelTransportOp *op, un
 }
 
 void kernel_transport_free_endpoint(KernelTransportOp *op, KernelTransportEndpoint *endpoint) {
+    // An endpoint charged for its own queue (a UDP one's, or AF_UNIX's that sent to itself) is
+    // freed as its queue empties, before its release would.
+    if (!endpoint->type) return;
     endpoint->type = 0;
     endpoint->state = KERNEL_TRANSPORT_CLOSED;
     endpoint->next_free = op->area->free_endpoint;

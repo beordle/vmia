@@ -113,14 +113,17 @@
 
 ## 5. UDP
 
-- 绑在实例地址上的 UDP 描述有一个 DGRAM 端点（第一次绑定、自动绑定时建）。发到实例里的数据报进目的端点的接收队列，消息带来源名（发送端绑通配时是按目的地选的回环地址或 `10.0.2.15`）。接收队列按 `rcvbuf` 记账，满了丢（Linux 的 `SO_RCVBUF` 默认 212992，读回两倍的规则同上）；发送从不等（回环上 `skb_orphan` 之后不占发送方的缓冲）。
+- 有名字（绑定或自动绑定）的 UDP 描述有一个 DGRAM 端点（`core/net/inet_local_udp.c`），由描述持有（`kernel_transport_own`），最后一次关闭时放掉；断开、重新绑定都不换端点。发到实例里的数据报进目的端点的接收队列，一个数据报一条消息，带来源名和到达时间（发送端绑通配时是按目的地选的回环地址或 `10.0.2.15`）。名字、已连接时只收对端的过滤、`native_local` 仍是 `KernelSharedSockets.ingress` 的；送达在它的锁（`udp_lock`）里，再进传输的锁，就绪的发布（`kernel_host_ready_input`）和 `changed` 唤醒照旧。
+- 记账按 Linux：消息记在接收端点自己身上（它的 `sent` 就是 `sk_rmem_alloc`），每个数据报记它在 Linux 回环上的 truesize（`kernel_inet_udp_truesize`：数据加 384 字节头部按 512、1 Ki、2 Ki、4 Ki、8 Ki、16 Ki 分档，各档 840、1290、2360、4400、9000、20000；再大是数据加约 6000）。来的时候已记的超过 `SO_RCVBUF` 读回的值就丢（`__udp_enqueue_schedule_skb`：可以超一个），传输的块或消息用完也丢；发送都算成功，从不等（回环上 `skb_orphan` 之后不占发送方的缓冲），`SIOCOUTQ` 是 0。`SO_RCVBUF` 默认 212992。在本机 Linux 上按 `SO_RCVBUF` 64 KiB 收下的个数量过，各档和 Linux 一样；很小的缓冲（读回 8192）Linux 还按页预分配，能比这里少收一个。
 - 已连接的 UDP 发往没有人绑的端口：这次发送成功，之后的一次发送或接收报 `ECONNREFUSED`（Linux 回环上的 ICMP 端口不可达在 `send` 返回之前就处理了）。没连接的什么也不报。
-- 外面和网关的数据报走描述的宿主 socket。接收看两边：先本地队列，再宿主；等待时停在两个上（唤醒点的 watch 和宿主的 native）。
-- 今天的实例内 UDP 队列（`KernelSharedSockets` 里的 `small`、`large` 槽，`kernel_udp_loopback_enqueue`）改成端点的接收队列；DNS 应答的 FIFO（`dns`）不变。
+- 断开（`connect` 到 `AF_UNSPEC`，`udp_disconnect`）：`bind` 没指定端口的，端口还回去（名字表里的名字删掉，`getsockname` 是保留的地址加端口 0），下一次发送先自动绑一个新端口，哪怕这次发送因为没有地址失败（`EDESTADDRREQ`）；`bind` 没指定地址的，地址回到通配。记在 `KernelInetNames.bind_locks`（Linux 的 `SOCK_BINDADDR_LOCK`、`SOCK_BINDPORT_LOCK`）和 `unhashed`。
+- 受限广播 `255.255.255.255`：没有 `SO_BROADCAST` 是 `EACCES`；有的话送给实例里这个端口上绑通配（IPv6 通配不是 `IPV6_V6ONLY` 的也算）或绑广播地址的每个 socket，不出实例。组播没有做：Linux 在 `lo` 上要 `IP_ADD_MEMBERSHIP` 加 `IP_MULTICAST_IF 127.0.0.1` 才收得到，这里不记成员，发往组播地址的照旧交给宿主（90-known-defects.md）。
+- 外面和网关的数据报走描述的宿主 socket。接收看两边：先本地队列，再宿主；等待时停在两个上（`changed` 的 watch 和宿主的 native）。
+- DNS 应答的 FIFO（`KernelSharedSockets.dns`，代理的解析器做的）不变；原来的 `small`、`large` 槽删了。
 
 ## 6. 发布的端口：有两个来源的监听者
 
-`-p HOST_PORT:GUEST_PORT`（`KERNEL_LOOPBACK_PUBLISH`）：guest 在通配或 `10.0.2.15` 上监听这个端口时，除了本地的 LISTENING 端点，还在宿主上绑定并监听发布的地址。`accept` 先取本地队列，再非阻塞地 `accept` 宿主监听 socket；都没有就停在两个上（watch 和宿主 native）。宿主客户端的连接是宿主传输的 socket（数据不经过中继、不多拷一次），它的对端是网关 `10.0.2.2` 加客户端的端口，和今天一样。`poll` 是两边就绪的并。
+`-p HOST_PORT:GUEST_PORT`（`KERNEL_LOOPBACK_PUBLISH`）：guest 绑发布的名字时宿主 socket 绑在发布的宿主地址上（`loopback_bind_transport`，只有发布的名字才碰宿主 socket）；`listen` 时除了本地的 LISTENING 端点（名字表记它，实例里的客户端连它），宿主 socket 也监听。这样的描述记 `dual_listener`：对外它是宿主 socket（`socket_is_local` 为假，`guest_socket_handle` 给宿主的监听 socket，epoll 按宿主 socket 看它），端点是第二个来源，按 UDP 的做法并进来：实例里的客户端连进端点的接收队列后，`kernel_listener_queued` 在描述上发布合成的可读（`kernel_host_ready_input`，就绪中继和 epoll 看得到）并唤醒 `changed`；`accept` 先非阻塞地取端点的队列，再非阻塞地 `accept` 宿主 socket，都没有就同时等两个（`changed` 的 watch 加宿主 native；能停下的调用 `socket_park` 带 watch）；取走端点最后一个连接时撤掉合成的可读（`kernel_listener_drained`，和发布都在 `udp_lock` 里，不会丢）。`poll` 是两边的并。宿主客户端的连接是宿主传输的 socket（数据不经过中继、不多拷一次），它的对端是网关 `10.0.2.2` 加客户端的端口，和以前一样；实例里的连接是本地传输的连接，对端是客户端自己的名字。
 
 网关（`10.0.2.2` 就是宿主的回环）不变：连到它的是宿主传输。
 
@@ -132,12 +135,14 @@
 
 ## 8. 删掉的
 
-本地传输接管之后，下面这些只为"实例内的流量走宿主回环"而存在的代码删掉：
+本地传输接管之后，只为"实例内的流量走宿主回环"而存在的代码删掉了（步骤 e）：
 
-- 名字表的宿主一半：`KernelLoopbackName.host` 只剩发布端口用；`KERNEL_LOOPBACK_ATTACH`、`KERNEL_LOOPBACK_PEER` 删掉；`loopback_bind_transport`、`loopback_ensure_tcp_transport`、`loopback_route` 的宿主地址、`loopback_admit` 对实例 socket 的查找、`host_name_free` 的探测绑定。
-- `loopback_leave` 的换 socket（POSIX `dup2`、Windows 的句柄交换）：私有绑定从不碰宿主 socket，连出去时只放掉 guest 名字。
-- macOS 的"宿主原生地址"特例（`native_loopback_instance`、`kernel_udp_native_*`、`kernel_tcp_reservation_*`，`native_tcp_*`）：macOS 有实例之后同样走本地传输；在那之前 macOS 照旧用宿主回环（10-network.md 的"Limits"）。
-- 实例内 UDP 的槽队列（第 5 节）。
+- 名字表的宿主一半：`KernelLoopbackName.host` 只剩发布的名字用；`KERNEL_LOOPBACK_ATTACH`、`KERNEL_LOOPBACK_PEER` 删了；`loopback_bind_transport` 只给发布的名字绑宿主 socket；`loopback_ensure_tcp_transport`、`loopback_route`、`loopback_admit` 对实例 socket 的查找、`host_name_free` 的探测绑定删了。名字的存活看它的打开文件描述（`loopback_name_gone`），`CONNECT` 只给有端点的 TCP 监听者和有描述的 UDP 名字。
+- 实例里连接一个没有监听者的名字不再经宿主：本地端点拿到 RST 的结果（`KERNEL_INET_NO_LISTENER`），阻塞的 `ECONNREFUSED`，非阻塞的 `EINPROGRESS` 加 `SO_ERROR`，下一次 `connect` 是 `ECONNABORTED`，和 Linux 一样。
+- `loopback_leave` 的换 socket 只剩绑了发布名字的 TCP socket 往外连时用：私有绑定从不碰宿主 socket。
+- 实例内 UDP 的槽队列（第 5 节，步骤 d）。
+
+留着的：macOS 的"宿主原生地址"特例（`native_loopback_instance`、`kernel_udp_native_*`、`kernel_tcp_reservation_*`、`native_tcp_*`）和它用的拒绝状态机（`tcp_refuse_connect`、`tcp_release_refused_binding`、`tcp_replace_dormant_transport`、`KernelSocketState.tcp_refusal`）：macOS 有实例的回环之后同样走本地传输；在那之前 macOS 照旧用宿主回环（10-network.md 的"Limits"）。
 
 ## 9. 步骤
 
@@ -202,5 +207,20 @@
     （Linux 等客户端重传 SYN，约 1 秒）；`SO_LINGER` 带秒数时 `close` 不等；accept 出来的连接在监听者
     关闭后不占端口；`SIOCATMARK` 只对实例自己的连接（宿主的 TCP 连接 `EINVAL`）。快照照旧把这样的
     socket 存成已关闭的，排队的字节不保存。
-- 步骤 d（UDP）、e（发布端口的双来源监听者、删第 8 节的宿主回环代码、34-wasm.md 第 8.3 节）没有做。
-  发布端口的监听者、UDP、网关仍走宿主；macOS 仍是第 8 节说的宿主原生地址。
+- 步骤 d 完成：实例内的 UDP 数据报走本地传输（第 5 节）。guest 测试 `tests/linux/inet_local.c` 加了
+  `udp-datagrams`（消息边界、`MSG_TRUNC` 两种、空数据报、`FIONREAD`、`SIOCOUTQ`、最大 65507 和
+  `EMSGSIZE`）、`udp-connected`（对端过滤、断开放端口留地址、自动重绑）、`udp-refused`、
+  `udp-receive-buffer`、`udp-wildcard`、`udp-processes`（跨进程的阻塞接收和 epoll）、`udp-broadcast`，
+  先在本机 Linux 上过，改前的 worker 上 `udp-datagrams`、`udp-connected`、`udp-broadcast` 失败，现在都过。
+  - 测量（Linux worker，4 核 Intel Xeon 2.30GHz，`inet_local pingpong 50000`：两个进程间 64 字节数据报
+    来回，原生、改前、本步交替各 5 次，取中位数）：原生 3.6 µs 一个来回；改前 22.4 µs，本步 22.7 µs，
+    都是原生的约 6 倍（时间在唤醒上，队列换了不变）。
+  - 没做的：组播（第 5 节）；IPv6 这台机器上没有，没有验证；宿主 socket 仍是每个 UDP 描述一个
+    （步骤 e）。macOS 的 `kernel_udp_native_enqueue` 也进端点，只编译过。
+- 步骤 e 完成：发布端口的监听者有两个来源（第 6 节），第 8 节的宿主回环代码删了；实例内的 TCP 和 UDP
+  不再用宿主 socket。guest 测试：`tests/linux/loopback.c` 的 `serve-both`（检查 L 的
+  `net-published-both`：同一个发布端口的监听者先后接受宿主客户端，对端 `10.0.2.2`，和实例里子进程的
+  连接，对端 `127.0.0.1`，各用 `poll` 等）；没有发布的端口宿主连不上（`net-unpublished`）照旧。
+  - 没做的：`socket(AF_INET6)` 仍要建宿主 socket（它同时管外面的流量），宿主没有 IPv6 时
+    `EAFNOSUPPORT`，没有顺带解决；这台机器没有 IPv6，`::1` 一半没有验证。macOS 照旧走宿主原生地址
+    （第 8 节），只编译过；Windows worker 用同一份 core，只编译过、wine 下的检查结果见报告。
