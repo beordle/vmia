@@ -24,7 +24,7 @@
 | `elfrun` | macOS | `host/darwin/launcher.c` | `run`、`instance`、`checkpoint`、`restore` 等子命令 |
 | `elfrun`（Rosetta） | macOS | `host/darwin/rosetta_launcher.c` | `run`；`--embed` 在构建时内嵌一个 ELF |
 | `elfrun.exe`、`elfrun-arm64.exe` | Windows | `host/win32/launcher.c` | `run` 加二十来个选项、`control NAME …` |
-| `vmia` | macOS | `cli/vmia.c` | Docker 式：`run IMAGE`、`exec`、`ps` 等；内部去找或现场构建 `elfrun`（`cli/runtime_locate.c`） |
+| `vmia` | macOS | `cli/vmia.c` | 按镜像运行：`run IMAGE`、`exec`、`ps` 等；内部去找或现场构建 `elfrun`（`cli/runtime_locate.c`） |
 | `vmia`、`vmia.exe`（单文件 Alpine） | Linux、Windows | `legacy/linux/launcher.c`、`legacy/windows/launcher.c` | `shell`、`compile`、`checkpoint`、`restore` |
 | `vmia`、`VMIA.app` | macOS | `legacy/cli/vmia.c` | 新 `vmia` 的命令加 `shell`、`audio`、`compile`、`perf` |
 
@@ -63,7 +63,7 @@ vmia device ...                        音频、摄像头、串口的列举和�
 
 ### `run` 的选项
 
-写法取 Docker 的（macOS 的 `vmia run` 已经如此），语义取三处里最完整的。
+写法沿用 macOS 的 `vmia run` 已有的，语义取三处里最完整的。
 
 | 选项 | 含义 | 今天 |
 | --- | --- | --- |

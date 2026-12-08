@@ -152,10 +152,10 @@ python3 tests/legacy/elf-runtime/vfs_mutations.py windows-exchange "$build/vfs.e
 
 这里的 `$fixture_tar` 使用上面同一个 x86-64 夹具。在 CrossOver 下运行时，附加同样的 `--crossover-wine` 和 `--crossover-bottle` 参数。
 
-## 从 gVisor 和 LiteBox 借什么
+## 怎么判对错
 
-- **gVisor 的 Linux ABI 对照。** 同一个用例先在同架构的原生 Linux 上运行，再在各宿主的运行时上执行。比较退出码、输出字节、返回值和 `errno`，也检查失败调用有没有改变状态。页大小和内核版本跟测试结果一起记录。优先借鉴 `mmap`、`execve`、信号和 `futex` 的用例语义，再选取项目当前能跑的小用例。 [gVisor syscall suite](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/test/syscalls/README.md) · [gVisor mmap 用例](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/test/syscalls/linux/mmap.cc)
-- **LiteBox 的小 ELF 和真实 rootfs。** 用小程序精确覆盖 loader、动态链接、线程和 `execve`。另外跑 rootfs 里的现成二进制，抓住实际 libc 和工具链才有的行为。改写器可以用反汇编或结构断言检查跳转和重定位，但最终仍要执行，用测试值和输出判正确。 [LiteBox Linux runner 用例](https://github.com/microsoft/litebox/tree/c6be2d66b53ea89e12b596cff4f09a1cdd5633bd/litebox_runner_linux_userland/tests) · [LiteBox 改写器测试](https://github.com/microsoft/litebox/blob/c6be2d66b53ea89e12b596cff4f09a1cdd5633bd/litebox_syscall_rewriter/tests/snapshot_tests.rs)
+- **原生 Linux 是标准。** 同一个用例先在同架构的原生 Linux 上运行，再在各宿主的运行时上执行。比较退出码、输出字节、返回值和 `errno`，也检查失败调用有没有改变状态。页大小和内核版本跟测试结果一起记录。
+- **小 ELF 加真实 rootfs。** 用小程序精确覆盖 loader、动态链接、线程和 `execve`。另外跑 rootfs 里的现成二进制，抓住实际 libc 和工具链才有的行为。改写器可以用反汇编或结构断言检查跳转和重定位，但最终仍要执行，用测试值和输出判正确。
 
 宿主隔离用单独的正反对照。正常进程必须能打开测试刚建的文件，受限进程执行同一个未改写的宿主调用必须得到明确的拒绝。崩溃、找不到文件或 Linux 兼容层自己返回错误都不能让这个用例通过。
 

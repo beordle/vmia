@@ -7,8 +7,7 @@ Every `AF_UNIX` socket of an instance is kernel state in the instance's shared m
 its peer's identity. No host `AF_UNIX` socket carries guest data, no guest name is ever handed
 to the host as a socket, and the guest cannot reach the host's Unix sockets. Behaviour is
 therefore the same on every host that maps the instance's memory, and a socket can be saved by
-a snapshot and moved to another host. The model is gVisor's (`pkg/sentry/socket/unix/transport`):
-an endpoint has a receive queue, and a connected endpoint's send queue is its peer's receive
+a snapshot and moved to another host. An endpoint has a receive queue, and a connected endpoint's send queue is its peer's receive
 queue.
 
 macOS keeps its host sockets (`macos/unix_message.c`, `macos/local_namespace.c`) until it has

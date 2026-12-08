@@ -8,21 +8,18 @@ Windows 首版用无 libc 的静态 ELF 验证每线程上下文。用例通过 
 
 首版采用 **一个客机地址空间对应一个宿主沙箱进程，一个客机线程对应一个宿主线程**。宿主负责真实 CPU 调度。运行时保存 Linux 的线程语义。macOS 的宿主后端用 `pthread_create` 建线程，Windows 后端提供同样的创建和退出操作。
 
-## iSH、gVisor 与当前原型
+## 当前原型
 
-- **iSH** 在用户态维护 Linux Task、线程组、地址空间、FD 和 futex。宿主 `pthread` 承载客机任务，i386 解释器运行到系统调用或异常后交给这层内核。它的软件 MMU 也让 guest 地址和宿主指针分离。 [iSH Task](https://github.com/ish-app/ish/blob/ce96e698f1820b9d8db47e87c501ecb89119d7ce/kernel/task.c#L98) · [iSH clone](https://github.com/ish-app/ish/blob/ce96e698f1820b9d8db47e87c501ecb89119d7ce/kernel/fork.c) · [iSH futex](https://github.com/ish-app/ish/blob/ce96e698f1820b9d8db47e87c501ecb89119d7ce/kernel/futex.c)
-- **gVisor** 由 Sentry 实现 Linux 语义，Systrap 或 KVM 等后端承接客机执行。Systrap 以 Linux seccomp 拦截系统调用。受限的 Sentry 可以通过独立 Gofer 获取文件系统资源。 [gVisor 架构](https://gvisor.dev/docs/architecture_guide/intro/) · [gVisor 平台接口](https://gvisor.dev/docs/architecture_guide/platforms/)
-- **当前原型** 用 iSH 式的每任务状态，由 Mac 后端直接运行 ARM64。系统调用在改写入口保存客机寄存器，切回宿主栈，交给虚拟内核配置的 syscall 处理。App Sandbox 负责整个工作进程的宿主权限。持有外部文件和网络权限的独立服务是下一阶段的边界。
+每个客机任务在用户态保存自己的状态，由 Mac 后端直接运行 ARM64。系统调用在改写入口保存客机寄存器，切回宿主栈，交给虚拟内核配置的 syscall 处理。App Sandbox 负责整个工作进程的宿主权限。持有外部文件和网络权限的独立服务是下一阶段的边界。
 
 ## 已接入的线程语义
 
 1. 每线程保存 TID、Linux TLS、寄存器、信号 mask 和 `clear_child_tid`。虚拟 `x18` 位于对应客机栈区域的独立内存槽。首版要求由运行时分配线程栈；任意替代栈和栈切换需要进一步处理。
 2. Linux `clone` 解析同进程线程的 flags，启动宿主 `pthread`，建立子栈、TLS 和 TID。父线程得到 TID，子线程得到 0。支持线程 `exit`、进程 `exit_group` 和退出时的非私有 futex 通知。 [Linux clone(2)](https://man7.org/linux/man-pages/man2/clone.2.html) · [Linux set_tid_address(2)](https://man7.org/linux/man-pages/man2/set_tid_address.2.html)
-3. futex 的比较入队与唤醒共享锁，在正常宿主栈上阻塞。实现了当前地址空间内的 WAIT/WAKE 和相应 BITSET 分支。无争用的原子操作继续原生执行。跨地址空间共享 futex、robust mutex 和 glibc 客机还需要独立验收。 [gVisor futex 实现](https://github.com/gvisor/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/pkg/sentry/kernel/futex/futex.go#L648)
+3. futex 的比较入队与唤醒共享锁，在正常宿主栈上阻塞。实现了当前地址空间内的 WAIT/WAKE 和相应 BITSET 分支。无争用的原子操作继续原生执行。跨地址空间共享 futex、robust mutex 和 glibc 客机还需要独立验收。
 4. 客机线程组持有 TID 表和信号处理方式。每线程独立维护屏蔽和待处理信号。首版支持同组 `tgkill`、普通信号合并、同步等待和普通信号处理器。宿主内部信号仅触发上下文切换，运行时在正常宿主栈上交付客机信号。如果中断落在 `x18` 改写 stub 中，会延后到下一次安全入口。信号返回恢复通用寄存器、NEON、虚拟 `x18` 和原来的 mask。 [Linux tgkill(2)](https://man7.org/linux/man-pages/man2/tgkill.2.html) · [Linux sigtimedwait(2)](https://man7.org/linux/man-pages/man2/sigwaitinfo.2.html)
 5. 目前信号帧保存在运行时内部。带 `SA_SIGINFO` 的异步处理器、客机可访问的 `ucontext`、备用信号栈、`SA_RESTART`、实时信号队列和 job control 仍待实现。
 
-LiteBox 提供了可对照的分工。兼容层先检查 `clone` flags、分配客机 TID、准备子线程状态，再交给平台后端启动。线程创建时序可以参考这条路径，退出后 futex 要按 Linux 对照结果验收。 [LiteBox 的 `clone` 实现](https://github.com/microsoft/litebox/blob/c6be2d66b53ea89e12b596cff4f09a1cdd5633bd/litebox_shim_linux/src/syscalls/process.rs#L552)
 
 ## 用例先后
 

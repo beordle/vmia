@@ -140,10 +140,10 @@ VMIA_CROSSOVER_BOTTLE="$bottle" sh runtime/tools/check_build.sh --only U work/go
 
 `runtime` 工作流自动跑 Linux 和 Apple Silicon macOS。配置了仓库变量 `VMIA_CROSSOVER_BOTTLE` 和带 `vmia-crossover` 标签的自托管 Apple Silicon runner 后，手动触发同一工作流会增加 CrossOver 的 Windows 验证。
 
-## 从 gVisor 和 LiteBox 借什么
+## 怎么判对错
 
-- **gVisor 的 Linux ABI 对照。** 同一个用例先在同架构的原生 Linux 上运行，再在各宿主的运行时上执行。比较退出码、输出字节、返回值和 `errno`，也检查失败调用有没有改变状态。页大小和内核版本跟测试结果一起记录。优先借鉴 `mmap`、`execve`、信号和 `futex` 的用例语义，再选取项目当前能跑的小用例。 [gVisor syscall suite](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/test/syscalls/README.md) · [gVisor mmap 用例](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/test/syscalls/linux/mmap.cc)
-- **LiteBox 的小 ELF 和真实 rootfs。** 用小程序精确覆盖 loader、动态链接、线程和 `execve`。另外跑 rootfs 里的现成二进制，抓住实际 libc 和工具链才有的行为。改写器可以用反汇编或结构断言检查跳转和重定位，但最终仍要执行，用测试值和输出判正确。 [LiteBox Linux runner 用例](https://github.com/microsoft/litebox/tree/c6be2d66b53ea89e12b596cff4f09a1cdd5633bd/litebox_runner_linux_userland/tests) · [LiteBox 改写器测试](https://github.com/microsoft/litebox/blob/c6be2d66b53ea89e12b596cff4f09a1cdd5633bd/litebox_syscall_rewriter/tests/snapshot_tests.rs)
+- **原生 Linux 是标准。** 同一个用例先在同架构的原生 Linux 上运行，再在各宿主的运行时上执行。比较退出码、输出字节、返回值和 `errno`，也检查失败调用有没有改变状态。页大小和内核版本跟测试结果一起记录。
+- **小 ELF 加真实 rootfs。** 用小程序精确覆盖 loader、动态链接、线程和 `execve`。另外跑 rootfs 里的现成二进制，抓住实际 libc 和工具链才有的行为。改写器可以用反汇编或结构断言检查跳转和重定位，但最终仍要执行，用测试值和输出判正确。
 
 macOS ARM64 的宿主隔离有两组对照。原生探针能打开测试刚建的宿主文件，以 worker 的同一组 entitlement 签名后，打开同一文件必须得到 App Sandbox 的权限错误。来宾 ELF 执行同一条 Darwin 指令时，必须收到 ARM64 翻译器拒绝指令的明确诊断和 `SIGILL`。FD 对照先确认宿主可读，再由运行时的 `worker_spawn` 启动同一个原生探针，确认未列入继承清单的 FD 在子进程中返回 `EBADF`。正常运行的来宾也必须通过 Linux `read` 得到 `EBADF`。两组结果归入基线的「宿主隔离」。
 
