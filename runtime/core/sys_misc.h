@@ -14,6 +14,9 @@ int64_t prctl_task(KernelTask *task, const uint64_t args[6]);
 int64_t sched_getaffinity_guest(const GuestMemory *memory, const uint64_t args[6]);
 int64_t sched_getparam_guest(const GuestMemory *memory, uint64_t address);
 int64_t getcpu_guest(const GuestMemory *memory, const uint64_t args[6]);
+// getrandom(buffer, count, flags) with Linux's semantics, from the host's generator
+// (host_random_bytes): what fits before memory the guest cannot write, at most MAX_RW_COUNT.
+int64_t getrandom_guest(KernelTask *task, const uint64_t args[6]);
 int64_t splice_guest(const GuestHost *host, uint64_t fd_in, uint64_t fd_out);
 int64_t signalfd_guest(KernelTask *task, const GuestHost *host,
                        const uint64_t args[6], int has_flags);

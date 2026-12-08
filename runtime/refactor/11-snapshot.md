@@ -367,7 +367,7 @@ core 恢复自己的种类，宿主种类由 worker 交给恢复的 `host_kinds`
 
 guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿主单调时钟加一个实例级偏移（`core/task/clock.h`）；`CLOCK_REALTIME` 用宿主的，因为墙上时间各处都一样。偏移平时为零，恢复时设为"快照里的 guest 单调时间 − 新宿主的单调时间"，所以恢复后的单调时钟从拍摄时的值继续走，不会倒退，也不会把停机的时间算进去。
 
-偏移只存在于 guest 时钟这一层，与宿主无关：快照里是 guest 时间，不是哪个宿主的时间，所以从 Linux 到 Windows（`QueryPerformanceCounter`）照样接得上。宿主的取样函数（Linux worker 的 `sample_clock`、`windows/win_hal.c` 的 `windows_sample_clock`）只给宿主时间，由 `linux_clock_operation` 加上偏移。
+偏移只存在于 guest 时钟这一层，与宿主无关：快照里是 guest 时间，不是哪个宿主的时间，所以从 Linux 到 Windows（`QueryPerformanceCounter`）照样接得上。宿主的取样函数（每个宿主 `host_sync.c` 里的 `host_clock_sample`）只给宿主时间，由 core 的 `kernel_clock_call`（`core/task/clock.c`）加上偏移。
 
 凡是 guest 能看到的时间都走 `kernel_clock_monotonic_ns`：`clock_gettime`、vDSO 的数据页（`core/task/vdso.c` 把偏移计入 vvar 的单调时间基准；x86-64 的页由时钟维护者按 guest 时钟刷新，见下）、模拟的 RDTSC（`linux/shadow.c` 的 `read_tsc`）、`/proc/uptime`、timerfd、futex 和带 `TIMER_ABSTIME` 的 `clock_nanosleep`。只有在调用以宿主时钟为准的宿主接口时才用 `kernel_clock_to_host` 换算（Linux worker 的 futex 和绝对睡眠）。
 

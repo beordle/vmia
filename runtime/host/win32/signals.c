@@ -119,9 +119,29 @@ static int start_kernel_thread(void (*run)(void *argument), void *argument) {
     return 0;
 }
 
+// HostThread.sleep_until: a high-resolution waitable timer (where Windows has them, else an ordinary
+// one), which a condition variable's millisecond timeouts would not be, ended early by the thread's
+// interrupt (windows_wait_interruptible).
+static int sleep_until(KernelTask *task, int64_t deadline_ns) {
+    (void)task; // kernel_current, whose interrupt the wait watches
+    int64_t left = deadline_ns - kernel_clock_monotonic_ns();
+    if (left <= 0) return 0;
+    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!timer) timer = CreateWaitableTimerW(NULL, FALSE, NULL);
+    if (!timer) return -LINUX_ENOMEM;
+    LARGE_INTEGER due = {.QuadPart = -((left + 99) / 100)}; // relative, in 100 ns
+    int result = -LINUX_EIO;
+    if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
+        result = windows_wait_interruptible(&timer, 1, INFINITE);
+        if (result > 0 || (result < 0 && result != -LINUX_EINTR)) result = -LINUX_EIO;
+    }
+    CloseHandle(timer);
+    return result;
+}
+
 static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
                                        .interrupt = windows_thread_interrupt, .start = start_kernel_thread,
-                                       .named = named};
+                                       .named = named, .sleep_until = sleep_until};
 static HostProc host_proc = {.default_action = default_action, .job_stopped = job_stopped}; // and start_exec
 static const Host host = {.thread = &host_thread, .proc = &host_proc};
 

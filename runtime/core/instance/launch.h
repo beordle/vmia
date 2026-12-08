@@ -35,10 +35,6 @@ int instance_run(const RunSpec *spec);
 // over choosing one; NULL elsewhere.
 const char *instance_detached_name(void);
 
-// `size` random bytes from the host into `buffer`, such as for the name of an instance started
-// with -d and no --name. 0, or -1.
-int instance_random(void *buffer, size_t size);
-
 // Sends `command` to the instance `name` of `state_dir` over its control channel
 // (core/instance/control.h); a snapshot command's snapshot goes to `file`, whole or not at all.
 // Returns core/instance/control.h's CONTROL_OK, CONTROL_REJECTED or CONTROL_BROKEN, the last two

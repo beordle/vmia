@@ -57,7 +57,7 @@
 | 17–19 | 宿主服务从 worker 移进 `host/<os>/`：Linux 进程表的宿主部分；Windows x64 引擎胶水进 `host/win32/shadow_x86_64.c`；aarch64 引擎胶水进 `host/<os>/shadow_aarch64.c`；macOS 的信号和内存操作进 `host/darwin/signals.c`、`memory.c` | 每个宿主一个"worker 交给宿主服务的东西"的结构，样板是 `LinuxSignalsHost` | 已迁出 Linux 的信号和宿主进程表服务 |
 | 20 | 快照恢复的线程循环收进 `worker/common.c` | — | 未做，**真机** |
 | 21 | 实例接入和 egress | — | 推迟，见 19-layout 5.4 |
-| 22 | core 直接回答 timerfd、时钟、socket 区间、内核 socketpair | `GuestOperation` 的成员变少 | 未做，**真机** |
+| 22 | core 直接回答 timerfd、时钟、socket 区间、内核 socketpair | `GuestOperation` 的成员变少 | 时钟、`time`、`gettimeofday`、`nanosleep`、`clock_nanosleep`、`getrandom`、`pipe`/`pipe2`、timerfd、`sched_yield` 已由 core 回答（04-kernel.md 4a），宿主只给 `core/host_sync.h` 的原语；socket 区间和 socketpair 未做。macOS、Windows ARM64 只编译过 |
 | — | 删 `GuestHost`、`GuestOperation`，两个 `switch` 并进描述表 | `core/guest.h` 删掉这两个类型 | 未做 |
 | — | macOS 改用 core 的进程表 | 依赖 G11 | 未做，**真机** |
 | — | 两个 Windows worker 合成一个，按 ELF 头选架构 | `worker/win32_*.c` 合并 | 未做 |

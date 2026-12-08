@@ -8,11 +8,10 @@
 
 void kernel_builtin_init(KernelBuiltinMounts *vfs, GuestMachine machine, unsigned mount_flags,
                          const GuestMemory *memory, GuestFdTable *files,
-                         int (*get_random)(void *buf, size_t len),
                          int64_t (*get_pid)(void), int64_t (*get_ppid)(void)) {
     memset(vfs, 0, sizeof(*vfs));
     kernel_procfs_init(&vfs->proc, machine, memory, files, get_pid, get_ppid);
-    vfs->dev = (KernelDevFs){.files = files, .get_random = get_random};
+    vfs->dev = (KernelDevFs){.files = files};
     if ((mount_flags & KERNEL_BUILTIN_TMP) && kernel_tmpfs_attach(&vfs->tmp, NULL, "/tmp"))
         mount_flags &= ~(unsigned)KERNEL_BUILTIN_TMP;
     if ((mount_flags & KERNEL_BUILTIN_UDEV) && kernel_tmpfs_attach(&vfs->udev, NULL, "/run/udev"))

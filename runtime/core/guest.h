@@ -136,15 +136,12 @@ static inline int guest_user_range(GuestAddress address, uint64_t length) {
 typedef enum {
     GUEST_OPENAT, GUEST_FSTAT, GUEST_STATAT, GUEST_STATX, GUEST_STATFS, GUEST_FSTATFS,
     GUEST_PREAD, GUEST_PWRITE, GUEST_FCHMOD, GUEST_LSEEK, GUEST_FCNTL, GUEST_IOCTL,
-    GUEST_MMAP, GUEST_MPROTECT, GUEST_MUNMAP, GUEST_MREMAP, GUEST_BRK, GUEST_GETRANDOM,
-    GUEST_CLOCK_GETTIME, GUEST_CLOCK_GETRES, GUEST_GETTIMEOFDAY, GUEST_TIME,
-    GUEST_NANOSLEEP, GUEST_CLOCK_NANOSLEEP, GUEST_MADVISE, GUEST_MINCORE,
-    GUEST_PIPE, GUEST_FORK, GUEST_EXECVE, GUEST_SIGNALFD,
+    GUEST_MMAP, GUEST_MPROTECT, GUEST_MUNMAP, GUEST_MREMAP, GUEST_BRK, GUEST_MADVISE, GUEST_MINCORE,
+    GUEST_FORK, GUEST_EXECVE, GUEST_SIGNALFD,
     GUEST_SET_ROBUST_LIST, GUEST_GET_ROBUST_LIST, GUEST_RLIMIT,
     GUEST_FCHOWN, GUEST_FCHOWNAT, GUEST_MSYNC,
     GUEST_GETCWD, GUEST_CHDIR, GUEST_GETDENTS, GUEST_ACCESSAT,
-    GUEST_ARCH_PRCTL, GUEST_THREAD_BASES, GUEST_CLONE_THREAD, GUEST_SET_TID_ADDRESS, GUEST_FUTEX, GUEST_YIELD,
-    GUEST_TIMERFD_CREATE, GUEST_TIMERFD_SET, GUEST_TIMERFD_GET,
+    GUEST_ARCH_PRCTL, GUEST_THREAD_BASES, GUEST_CLONE_THREAD, GUEST_SET_TID_ADDRESS, GUEST_FUTEX,
     GUEST_MEMFD_CREATE, GUEST_FTRUNCATE, GUEST_FALLOCATE, GUEST_FLOCK, GUEST_POLL_NOW, GUEST_UNLINKAT,
     GUEST_MKDIRAT, GUEST_MKNODAT, GUEST_UMASK, GUEST_RENAMEAT, GUEST_LINKAT, GUEST_SYMLINKAT, GUEST_READLINKAT,
     GUEST_FCHMODAT, GUEST_UTIMENSAT, GUEST_FSYNC, GUEST_FCHDIR,
@@ -255,8 +252,6 @@ int guest_region_image(const GuestMemory *memory, const GuestRegion *region, uin
 int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, size_t capacity);
 int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char **vector, size_t slots,
                              char **cursor, size_t *remaining, size_t *count);
-int64_t linux_clock_operation(const GuestMemory *memory, GuestOperation op, const uint64_t args[6],
-                              int (*sample)(uint32_t clock, int resolution, int64_t value[2]));
 unsigned linux_trace_parse_env(const char *env_value);
 void linux_trace_set_mask(unsigned mask);
 unsigned linux_trace_mask(void);

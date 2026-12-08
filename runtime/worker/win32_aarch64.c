@@ -15,6 +15,8 @@
 #include "core/task/exec_hooks.h"
 #include "core/task/signal.h"
 #include "core/task/vdso.h"
+#include "core/host_sync.h"
+#include "core/task/clock.h"
 #include "core/util/debug_options.h"
 #include "../arch/aarch64/insn_isa.h"
 #include "../engine/shadow/aarch64.h"
@@ -357,9 +359,9 @@ static void calibrate_vdso(void *page, size_t size) {
     uint64_t frequency = 0, count = 0;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
     int64_t monotonic[2] = {0}, realtime[2] = {0};
-    windows_sample_clock(1, 0, monotonic);
+    host_clock_sample(1, 0, monotonic);
     __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(count));
-    windows_sample_clock(0, 0, realtime);
+    host_clock_sample(0, 0, realtime);
     guest_vdso_set_clock(page, frequency, count,
                          (uint64_t)monotonic[0] * UINT64_C(1000000000) + (uint64_t)monotonic[1],
                          (uint64_t)realtime[0] * UINT64_C(1000000000) + (uint64_t)realtime[1]);

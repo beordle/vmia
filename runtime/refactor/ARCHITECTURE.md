@@ -180,7 +180,7 @@ typedef struct Host {
 } Host;
 ```
 
-同步原语（互斥锁、条件变量、单调时钟）不走函数表，由每个宿主提供同名函数的实现，见 `core/host_sync.h`。原因是它们被内嵌在内核对象里，而且调用频率极高。
+同步原语（互斥锁、条件变量、单调时钟）不走函数表，由每个宿主提供同名函数的实现，见 `core/host_sync.h`。原因是它们被内嵌在内核对象里，而且调用频率极高。同样以链接期函数给出的还有宿主的时钟取样（`host_clock_sample`，`core/task/clock.h`）、随机数（`host_random_bytes`）和让出处理器（`host_thread_yield`）：它们没有状态，每个宿主只有一种实现，guest 的时钟、睡眠、`getrandom`、`/dev/urandom`、`sched_yield` 和 x86-64 的 `RDRAND` 都由 core 在它们之上回答（04-kernel.md 4a）。
 
 三类事情不在 `Host` 里：宿主文件访问是文件系统的一种，见下；引擎相关的事情（失效、寄存器、安全点）在 `Engine` 里；跨进程的事情（给别的进程发信号、进程组、名字空间）在 `Instance` 里。
 

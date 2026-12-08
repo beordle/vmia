@@ -663,16 +663,6 @@ static int wrap_pipe_end(int fd, uint64_t id, int write_end, GuestFdResource *ou
     return error;
 }
 
-int darwin_pipe_files(const int ends[2], GuestFdResource resources[2]) {
-    if (last_pipe == INT64_MAX) { close(ends[0]); close(ends[1]); return -LINUX_EOVERFLOW; }
-    uint64_t id = ++last_pipe;
-    int error = wrap_pipe_end(ends[0], id, 0, &resources[0]);
-    if (error) { close(ends[1]); return error; }
-    error = wrap_pipe_end(ends[1], id, 1, &resources[1]);
-    if (error) guest_resource_close(resources[0]);
-    return error;
-}
-
 static int restore_standard(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in,
                             GuestFdResource *out) {
     (void)restore;

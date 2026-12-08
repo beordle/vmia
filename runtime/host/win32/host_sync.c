@@ -3,6 +3,8 @@
 #include "../../core/errno_map.h"
 #include "../../core/host_sync.h"
 
+#include <bcrypt.h>
+
 enum { HOST_SYNC_NSEC_PER_SEC = 1000000000 };
 
 // SRW locks have no fair mode.
@@ -64,3 +66,46 @@ int64_t host_clock_realtime_ns(void) {
     uint64_t ticks = (((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - UINT64_C(116444736000000000);
     return (int64_t)(ticks * 100ULL);
 }
+
+static uint64_t filetime_ticks(FILETIME time) { return ((uint64_t)time.dwHighDateTime << 32) | time.dwLowDateTime; }
+
+// Linux's clocks as Windows has them: CLOCK_REALTIME is the precise system time, the monotonic
+// ones and CLOCK_BOOTTIME the performance counter (host_clock_monotonic_ns), the CPU clocks the
+// process's and the thread's times, the coarse ones the precise ones cut to a millisecond.
+int host_clock_sample(uint32_t clock, int resolution, int64_t value[2]) {
+    if (clock > 7) return -LINUX_EINVAL;
+    int coarse = clock == 5 || clock == 6;
+    if (resolution) {
+        value[0] = 0;
+        value[1] = coarse ? 1000000 : 100;
+        return 0;
+    }
+    uint64_t ns;
+    if (clock == 0 || clock == 5) {
+        ns = (uint64_t)host_clock_realtime_ns();
+    } else if (clock == 2 || clock == 3) {
+        FILETIME start, end, kernel, user;
+        BOOL ok = clock == 2 ? GetProcessTimes(GetCurrentProcess(), &start, &end, &kernel, &user)
+                             : GetThreadTimes(GetCurrentThread(), &start, &end, &kernel, &user);
+        if (!ok) return -LINUX_EIO;
+        ns = (filetime_ticks(kernel) + filetime_ticks(user)) * 100;
+    } else {
+        ns = (uint64_t)host_clock_monotonic_ns();
+    }
+    if (coarse) ns -= ns % 1000000;
+    value[0] = (int64_t)(ns / HOST_SYNC_NSEC_PER_SEC);
+    value[1] = (int64_t)(ns % HOST_SYNC_NSEC_PER_SEC);
+    return 0;
+}
+
+int host_random_bytes(void *buffer, size_t size) {
+    for (size_t done = 0; done < size;) {
+        ULONG part = size - done > 0x40000000u ? 0x40000000u : (ULONG)(size - done);
+        if (BCryptGenRandom(NULL, (unsigned char *)buffer + done, part, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+            return -LINUX_EIO;
+        done += part;
+    }
+    return 0;
+}
+
+void host_thread_yield(void) { SwitchToThread(); }

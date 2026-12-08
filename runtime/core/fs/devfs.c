@@ -6,6 +6,7 @@
 #include "../errno_map.h"
 #include "core/fd/fd_events.h"
 #include "core/fd/shared_status.h"
+#include "core/host_sync.h"
 #include "core/instance/camera.h"
 #include "core/task/sys_process.h"
 #include "core/task/task.h"
@@ -84,7 +85,6 @@ static int defines(const char *name) {
 // those (core/fd/shared_status.h; the identity is the device's index).
 typedef struct {
     int index;
-    int (*get_random)(void *buffer, size_t length);
     KernelSharedStatus status;
 } Device;
 
@@ -104,9 +104,8 @@ static int64_t device_read(void *object, void *buffer, size_t length, unsigned o
         memset(buffer, 0, length);
         return (int64_t)length;
     case DEVICE_RANDOM: {
-        if (!device->get_random) return -LINUX_EIO;
         size_t chunk = length > 256 * 1024 ? 256 * 1024 : length;
-        int error = device->get_random(buffer, chunk);
+        int error = host_random_bytes(buffer, chunk);
         return error ? error : (int64_t)chunk;
     }
     }
@@ -280,7 +279,7 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
     if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
     Device *device = calloc(1, sizeof(*device));
     if (!device) return -LINUX_ENOMEM;
-    *device = (Device){.index = index, .get_random = fs->get_random};
+    *device = (Device){.index = index};
     kernel_shared_status_init(&device->status,
                               (unsigned)(kflags & (kflags & KOPEN_PATH ? KOPEN_PATH | KOPEN_NOFOLLOW
                                                                      : KOPEN_ACCMODE | KOPEN_NONBLOCK)),
@@ -385,7 +384,6 @@ static int devfs_adopt_description(void *fs_instance, struct Instance *instance,
                                    GuestFdResource *out) {
     // A directory has an identity (core/fs/kernfs.c); a device's description says which it is.
     if (identity) return kernel_generated_adopt(&kernel_devfs_ops, fs_instance, instance, id, identity, LINUX_TMPFS_MAGIC, out);
-    KernelDevFs *fs = fs_instance;
     Device *device = calloc(1, sizeof(*device));
     if (!device) return -LINUX_ENOMEM;
     int error = kernel_shared_status_adopt(&device->status, instance, id);
@@ -396,7 +394,6 @@ static int devfs_adopt_description(void *fs_instance, struct Instance *instance,
         return error;
     }
     device->index = (int)index;
-    device->get_random = fs->get_random;
     *out = (GuestFdResource){.metadata = device, .kind = GUEST_FILE_KERNEL, .ops = &device_ops};
     return 0;
 }

@@ -17,10 +17,6 @@
 static int64_t pid(void) { return 42; }
 static int64_t ppid(void) { return 1; }
 
-static int fill_random(void *buffer, size_t length) {
-    memset(buffer, 0xa5, length);
-    return 0;
-}
 
 static const KernelFileOps *ops_of(GuestFdTable *table, int fd) {
     const GuestFdResource *resource = guest_fd_get(table, fd);
@@ -442,8 +438,10 @@ static void check_devfs(GuestFdTable *table) {
     CHECK_EQ(write_fd(table, null, "gone"), 4);
     CHECK_EQ(read_fd(table, null, buffer, sizeof(buffer)), 0);
     int random = (int)try_open("/dev/urandom", 0, KOPEN_RDONLY, 0);
-    CHECK_EQ(read_fd(table, random, buffer, 4), 4);
-    CHECK((uint8_t)buffer[0] == 0xa5);
+    // The host's generator: 16 bytes are not all zero.
+    CHECK_EQ(read_fd(table, random, buffer, 16), 16);
+    static const char zero[16];
+    CHECK(memcmp(buffer, zero, 16) != 0);
     int full = (int)try_open("/dev/full", 0, KOPEN_WRONLY, 0);
     CHECK_EQ(write_fd(table, full, "x"), -LINUX_ENOSPC);
     KernelStat status;
@@ -507,7 +505,7 @@ int main(void) {
     CHECK(kernel_files_mount(&files, "/", &kernel_tmpfs_ops, &root, (KernelFsNode){0}, 0) != NULL);
     kernel_builtin_init(&vfs, GUEST_X86_64,
                         KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TMP, NULL,
-                        &table, fill_random, pid, ppid);
+                        &table, pid, ppid);
     CHECK_EQ(kernel_builtin_mount(&vfs, &files), 0);
     char *argv[] = {"/bin/app", NULL};
     kernel_builtin_set_process_info(&vfs, "/bin/app", 1, argv);

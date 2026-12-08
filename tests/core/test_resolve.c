@@ -23,7 +23,7 @@ static void setup(void) {
     CHECK(kernel_files_mount(&files, "/", &kernel_tmpfs_ops, &root_fs, (KernelFsNode){0}, 0) != NULL);
     // The root has no "data" directory: the mount covers the name all the same.
     CHECK(kernel_files_mount(&files, "/data", &kernel_tmpfs_ops, &data_fs, (KernelFsNode){0}, 0) != NULL);
-    kernel_builtin_init(&vfs, GUEST_X86_64, KERNEL_BUILTIN_PROC, &memory, &table, fill_random, pid, ppid);
+    kernel_builtin_init(&vfs, GUEST_X86_64, KERNEL_BUILTIN_PROC, &memory, &table, pid, ppid);
     CHECK_EQ(kernel_builtin_mount(&vfs, &files), 0);
 }
 

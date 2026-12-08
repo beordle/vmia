@@ -16,7 +16,6 @@
 #include "../../core/net/dns.h"
 #include "../../core/net/egress.h"
 
-#include <bcrypt.h>
 #include <limits.h>
 #include <objbase.h>
 #include <sddl.h>
@@ -693,10 +692,6 @@ static int command_count;
 static wchar_t **command_words;
 
 const char *instance_detached_name(void) { return detached.name; }
-
-int instance_random(void *buffer, size_t size) {
-    return size > ULONG_MAX || BCryptGenRandom(NULL, buffer, (ULONG)size, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0 ? -1 : 0;
-}
 
 // What the copy wrote to the log, to this process's standard error.
 static void show_log(HANDLE log) {

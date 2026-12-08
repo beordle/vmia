@@ -25,6 +25,7 @@
 #include "core/errno_map.h"
 #include "core/util/debug_options.h"
 #include "core/event/kernel_lock.h"
+#include "core/host_sync.h"
 #include "core/host.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
@@ -188,11 +189,6 @@ static _Noreturn void unsupported_compat_mode(uint64_t rip) {
     _exit(126);
 }
 
-static int random_bytes(void *buffer, size_t size) {
-    arc4random_buf(buffer, size);
-    return 0;
-}
-
 static void on_fault(int signal_number, siginfo_t *info, void *context) {
     ucontext_t *uc = context;
     _STRUCT_X86_THREAD_STATE64 *ts = &uc->uc_mcontext->__ss;
@@ -287,7 +283,7 @@ const char *darwin_x86_shadow_init(GuestMemory *memory, const X86InsnPolicy *pol
         .unlock_memory = host_of->unlock_memory,
         .plain_xsave = plain_xsave,
         .policy = *policy,
-        .insn = {.random = random_bytes},
+        .insn = {.random = host_random_bytes},
         .trace = debug_option("shadow-trace") != NULL,
     };
     if (!(shadow = x86_shadow_init(&host))) return "cannot start the x86_64 shadow engine";

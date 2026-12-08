@@ -76,6 +76,7 @@ sh "$runtime/tools/build_windows.sh" "$out/build" --zig "$zig" --engine-test >"$
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/smoke.c" -o "$out/smoke_pie"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$repository/tests/linux/smoke.c" -o "$out/smoke_fixed"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/timers.c" -o "$out/timers"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/clocks.c" -o "$out/clocks"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/ptrace.c" -o "$out/ptrace"
 
 # Wine sees the Linux file system as drive Z:.
@@ -272,6 +273,21 @@ if [ "$status" -ne 0 ] || ! cmp -s "$out/timers-native.out" "$out/timers.out"; t
     printf 'wine smoke: the timers differ from the host kernel'"'"'s (status %s):\n' "$status"
     diff "$out/timers-native.out" "$out/timers.out" | head -n 10 | sed 's/^/    /'
     grep -v '^Fontconfig' "$out/timers.err" | tail -n 5 | sed 's/^/    /'
+    problems=1
+fi
+
+# The clocks, sleeps, random bytes, pipe2, timerfd and sched_yield (tests/linux/clocks.c: core
+# answers them, the host gives the primitives), line for line as the host kernel answers them.
+"$out/clocks" >"$out/clocks-native.out"
+clocks_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+clocks_command="$clocks_command '$wine' '$worker' run $programs scratch /t/clocks"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$clocks_command") >"$out/clocks.raw" 2>"$out/clocks.err" </dev/null || status=$?
+tr -d '\r' <"$out/clocks.raw" >"$out/clocks.out"
+if [ "$status" -ne 0 ] || ! cmp -s "$out/clocks-native.out" "$out/clocks.out"; then
+    printf 'wine smoke: the clocks differ from the host kernel'"'"'s (status %s):\n' "$status"
+    diff "$out/clocks-native.out" "$out/clocks.out" | head -n 20 | sed 's/^/    /'
+    grep -v '^Fontconfig' "$out/clocks.err" | tail -n 5 | sed 's/^/    /'
     problems=1
 fi
 

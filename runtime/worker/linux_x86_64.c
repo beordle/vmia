@@ -158,7 +158,6 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
-#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <termios.h>
@@ -481,14 +480,6 @@ static int host_keeps_time_on_tsc(void) {
     return count >= 3 && !strcmp(source, "tsc\n");
 }
 
-static int sample_clock(uint32_t clock, int resolution, int64_t value[2]) {
-    struct timespec time;
-    if ((resolution ? clock_getres : clock_gettime)((clockid_t)clock, &time)) return -errno;
-    value[0] = time.tv_sec;
-    value[1] = time.tv_nsec;
-    return 0;
-}
-
 static WorkerThread *worker_thread(LinuxGuestThread *thread) { return (WorkerThread *)thread; }
 
 // Calls that wait in the host kernel on guest memory: the host reads and writes the guest's
@@ -598,11 +589,6 @@ static int host_word_wake(KernelFutexWords *words, const GuestMemory *memory, ui
 
 static KernelFutexWords host_words = {.wait = host_word_wait, .wake = host_word_wake, .interruptible = 1};
 
-static int64_t sleep_until(KernelTask *task, const uint64_t args[6]) {
-    const unsigned pointers = 1u << 2 | 1u << 3; // the time, and what is left of it
-    if (!(args[1] & TIMER_ABSTIME)) return blocking_pointers(task, SYS_clock_nanosleep, args, pointers);
-    return blocking_until(task, SYS_clock_nanosleep, args, pointers, 2, (uint32_t)args[0]);
-}
 
 // ---- The process table (core/instance/process_table.h) -------------------------------------------
 
@@ -1290,7 +1276,6 @@ static int64_t test_handle(KernelTask *task, const uint64_t args[6]) {
 static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t args[6]) {
     LinuxGuestThread *thread = &task_thread(task)->guest;
     WorkerProcess *self = worker_process(task->process);
-    GuestMemory *memory = &self->space.memory;
     switch (op) {
     case GUEST_MMAP: return map(self, files_of(task), args);
     case GUEST_MUNMAP: return linux_memory_unmap(&self->space, args[0], args[1]);
@@ -1310,18 +1295,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_CLONE_THREAD: return clone_thread(thread, args);
     case GUEST_FORK: return fork_process(task, args);
     case GUEST_EXECVE: return exec_program(task, args);
-    case GUEST_PIPE:
-        return kernel_files_pipe(task->process->instance, files_of(task), memory, args[0], args[1]);
-    case GUEST_TIMERFD_CREATE: return kernel_timerfd_create(files_of(task), (int)(uint32_t)args[0], (unsigned)args[1]);
-    case GUEST_TIMERFD_SET: return kernel_timerfd_settime_guest(files_of(task), memory, args);
-    case GUEST_TIMERFD_GET: return kernel_timerfd_gettime_guest(files_of(task), memory, args);
-    case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
-        return linux_clock_operation(memory, op, args, sample_clock);
-    case GUEST_NANOSLEEP: return blocking_pointers(task, SYS_nanosleep, args, 1u << 0 | 1u << 1);
-    case GUEST_CLOCK_NANOSLEEP: return sleep_until(task, args);
     case GUEST_FUTEX: return futex(task, args);
-    case GUEST_GETRANDOM: return blocking_pointers(task, SYS_getrandom, args, 1u << 0);
-    case GUEST_YIELD: return host_result(sched_yield());
     case GUEST_TEST_HANDLE: return test_handle(task, args);
     default:
         if (op >= GUEST_SOCKET && op <= GUEST_SENDMMSG) return guest_socket_operation(sockets_of(task), op, args);
@@ -1559,14 +1533,6 @@ static void give_serial_ports(const RunSpec *spec) {
     worker.vfs.dev.serial = (KernelSerialDevices){.ports = worker.serial.ports, .open = open_serial, .context = &worker.serial};
 }
 
-static int random_bytes(void *buffer, size_t length) {
-    for (size_t done = 0; done < length;) {
-        ssize_t count = getrandom((unsigned char *)buffer + done, length - done, 0);
-        if (count < 0 && errno != EINTR) return -LINUX_EIO;
-        if (count > 0) done += (size_t)count;
-    }
-    return 0;
-}
 
 // The process /proc/self is: the calling thread's (a vfork child's on its thread), else this host
 // process's own.
@@ -1682,7 +1648,7 @@ static void mount_file_systems(WorkerProcess *self) {
     kernel_builtin_init(&worker.vfs, GUEST_X86_64,
                         KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE |
                             KERNEL_BUILTIN_IDENTITY | builtins,
-                        &self->space.memory, &self->files, random_bytes, process_id, parent_process_id);
+                        &self->space.memory, &self->files, process_id, parent_process_id);
     worker.vfs.proc.instance = &worker.instance.instance;
     worker.vfs.dev.open_terminal = open_terminal;
     give_serial_ports(spec);

@@ -16,16 +16,6 @@
 // process that did not detach.
 static int ready_end = -1;
 
-int instance_random(void *buffer, size_t size) {
-    // getentropy gives at most 256 bytes a call.
-    for (size_t done = 0; done < size;) {
-        size_t part = size - done < 256 ? size - done : 256;
-        if (getentropy((unsigned char *)buffer + done, part)) return -1;
-        done += part;
-    }
-    return 0;
-}
-
 // The child of posix_detach goes on from the parent's command line, name chosen.
 const char *instance_detached_name(void) { return NULL; }
 

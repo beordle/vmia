@@ -156,7 +156,6 @@ int32_t kernel_procfs_process_directory(const GuestFdResource *file, uint64_t *i
 
 typedef struct {
     GuestFdTable *files;
-    int (*get_random)(void *buffer, size_t length);
     KernelSerialDevices serial;
     // /dev/tty: opens terminal `terminal` (a device number, KernelFileOps.terminal), the caller's
     // controlling terminal in the process table, with `kflags` (O_NOCTTY added): 0, or -ENXIO when
