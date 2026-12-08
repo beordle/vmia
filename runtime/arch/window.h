@@ -81,11 +81,17 @@
 //     the guest's mappings have them, and COPY on each mapped page of a chunk that is not the
 //     window's alone (copy on write: a chunk of zeroes every window shares, or one a fork shares
 //     with the parent), which nothing may write until the window has a copy of its own
-//     (core/mm/guest_paged.h). A chunk that is shared has no store entry.
+//     (core/mm/guest_paged.h). A chunk that is shared has no store entry. And APART on a page whose
+//     bytes are not at its chunk's slot + its offset (shared memory in a chunk whose slot holds other
+//     memory: core/mm/guest_paged_apart.h): GuestWindow.apart says where they are, and its chunk's
+//     load and store entries are 0, so that only what reads by the pages meets it.
 // Every table is zero where nothing is mapped: a window whose mappings are all gone has its tables
 // as fresh memory has them, so that a host hands the same tables to the next window as they are.
 #define GUEST_WINDOW_PAGE_SHIFT 12
-enum { GUEST_WINDOW_PAGE_MAPPED = 1, GUEST_WINDOW_PAGE_READ = 2, GUEST_WINDOW_PAGE_WRITE = 4, GUEST_WINDOW_PAGE_COPY = 8 };
+enum {
+    GUEST_WINDOW_PAGE_MAPPED = 1, GUEST_WINDOW_PAGE_READ = 2, GUEST_WINDOW_PAGE_WRITE = 4, GUEST_WINDOW_PAGE_COPY = 8,
+    GUEST_WINDOW_PAGE_APART = 32,
+};
 
 #include <stdint.h>
 
@@ -106,7 +112,7 @@ enum { GUEST_WINDOW_PAGE_MAPPED = 1, GUEST_WINDOW_PAGE_READ = 2, GUEST_WINDOW_PA
 // A table entry of a chunk the host holds nothing for.
 #define GUEST_WINDOW_NO_CHUNK (INT64_C(1) << 55)
 
-typedef struct {
+typedef struct GuestWindow {
     uintptr_t base;         // linear: the base (0: no window, guest addresses are host addresses)
     uint64_t size;          // linear: the window's size; chunked: 2^GUEST_WINDOW_ADDRESS_BITS
     const int64_t *delta;   // chunked: the delta of each chunk (NULL: linear, or none)
@@ -119,6 +125,9 @@ typedef struct {
     // paged: the tables (above), of size >> shift chunks; `size` is the guest's address space
     const uintptr_t *slot, *load, *store;
     const uint8_t *pages;
+    // paged: the host address of the bytes of page number `page` (guest >> GUEST_WINDOW_PAGE_SHIFT),
+    // whose bits have GUEST_WINDOW_PAGE_APART
+    uintptr_t (*apart)(const struct GuestWindow *window, uint64_t page);
 } GuestWindow;
 
 // A chunked window's table entry, GUEST_WINDOW_NO_CHUNK where its page is not made yet. (core/guest.h
@@ -139,12 +148,16 @@ static inline int guest_window_active(const GuestWindow *window) {
 static inline uintptr_t guest_window_paged_host(const GuestWindow *window, uint64_t guest) {
     if (guest >= window->size) return 0;
     uintptr_t slot = window->slot[guest >> window->shift];
-    return slot ? slot + (uintptr_t)(guest & ((UINT64_C(1) << window->shift) - 1)) : 0;
+    if (!slot) return 0;
+    uint64_t page = guest >> GUEST_WINDOW_PAGE_SHIFT;
+    if (window->pages[page] & GUEST_WINDOW_PAGE_APART)
+        return window->apart(window, page) + (uintptr_t)(guest & ((UINT64_C(1) << GUEST_WINDOW_PAGE_SHIFT) - 1));
+    return slot + (uintptr_t)(guest & ((UINT64_C(1) << window->shift) - 1));
 }
 
 // A paged window's host address of an access of `size` bytes (at most a page) at `guest` that the
-// permissions of its pages allow (`need`, GUEST_WINDOW_PAGE_*) and that lies in one chunk; else 0:
-// the access is the host's to make or to fault. A write to a chunk that is not the window's alone
+// permissions of its pages allow (`need`, GUEST_WINDOW_PAGE_*) and that lies in one chunk (in one
+// page, where a page of it is apart); else 0: the access is the host's to make or to fault. A write to a chunk that is not the window's alone
 // (GUEST_WINDOW_PAGE_COPY) is the host's too: it copies the chunk first. What translated code goes to
 // when its table says no (above).
 static inline uintptr_t guest_window_paged_access(const GuestWindow *window, uint64_t guest, unsigned size,
@@ -152,9 +165,10 @@ static inline uintptr_t guest_window_paged_access(const GuestWindow *window, uin
     uint64_t mask = (UINT64_C(1) << window->shift) - 1;
     unsigned test = need | (need & GUEST_WINDOW_PAGE_WRITE ? GUEST_WINDOW_PAGE_COPY : 0);
     if (guest >= window->size || window->size - guest < size || (guest & mask) + size - 1 > mask) return 0;
-    if ((window->pages[guest >> GUEST_WINDOW_PAGE_SHIFT] & test) != need ||
-        (window->pages[(guest + size - 1) >> GUEST_WINDOW_PAGE_SHIFT] & test) != need)
-        return 0;
+    uint64_t first = guest >> GUEST_WINDOW_PAGE_SHIFT, last = (guest + size - 1) >> GUEST_WINDOW_PAGE_SHIFT;
+    if ((window->pages[first] & test) != need || (window->pages[last] & test) != need) return 0;
+    if ((window->pages[first] | window->pages[last]) & GUEST_WINDOW_PAGE_APART) // where it is, if in one page
+        return first == last ? guest_window_paged_host(window, guest) : 0;
     return window->slot[guest >> window->shift] + (uintptr_t)(guest & mask);
 }
 
@@ -187,19 +201,31 @@ static inline int guest_window_holds(const GuestWindow *window, uintptr_t host) 
     return guest_window_entry(window, window->reverse, host >> window->shift) != GUEST_WINDOW_NO_CHUNK;
 }
 
+// A paged window's end of what lies on the host in one piece from `guest` within its chunk: the
+// chunk's end, or the page's where a page of the chunk is apart.
+static inline uint64_t guest_window_paged_run(const GuestWindow *window, uint64_t guest) {
+    uint64_t chunk = UINT64_C(1) << window->shift, low = guest & ~(chunk - 1);
+    if (window->slot[guest >> window->shift]) {
+        const uint8_t *pages = &window->pages[low >> GUEST_WINDOW_PAGE_SHIFT];
+        for (uint64_t i = 0; i < chunk >> GUEST_WINDOW_PAGE_SHIFT; ++i)
+            if (pages[i] & GUEST_WINDOW_PAGE_APART) return (guest | ((UINT64_C(1) << GUEST_WINDOW_PAGE_SHIFT) - 1)) + 1;
+    }
+    return low + chunk;
+}
+
 // How much of [guest, guest + size) lies on the host in one piece from `guest` on: in a chunked
 // window, up to the first chunk whose delta differs (chunks next to each other with the same delta are
 // next to each other on the host); all of it in a linear one.
 // (Chunks with no slot, whose entries are all GUEST_WINDOW_NO_CHUNK, make one piece too: the host has
 // nothing there.)
 static inline uint64_t guest_window_piece(const GuestWindow *window, uint64_t guest, uint64_t size) {
-    if (window->slot && size) { // chunks whose slots follow each other, or that have none
-        uint64_t chunk = UINT64_C(1) << window->shift, end = (guest | (chunk - 1)) + 1;
+    if (window->slot && size) { // chunks whose slots follow each other, or that have none; pages, where apart
         uintptr_t at = guest_window_paged_host(window, guest);
+        uint64_t end = guest_window_paged_run(window, guest);
         while (end - guest < size && end < window->size) {
-            uintptr_t next = window->slot[end >> window->shift];
+            uintptr_t next = guest_window_paged_host(window, end);
             if (at ? next != at + (uintptr_t)(end - guest) : next != 0) break;
-            end += chunk;
+            end = guest_window_paged_run(window, end);
         }
         return end - guest < size ? end - guest : size;
     }

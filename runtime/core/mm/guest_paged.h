@@ -28,11 +28,12 @@
 // A page mapped without access (PROT_NONE) keeps its chunk, and its bytes, as Linux keeps them. A
 // chunk none of whose pages is mapped goes back to the host.
 //
-// The tables work a chunk at a time, Linux a page at a time. Where a chunk holds both shared memory
-// and other memory (only MAP_FIXED puts them in one: the layout gives shared memory whole 64 KiB
-// granules, core/mm/mm.h), what cannot be had at a chunk's grain is refused with -ENOMEM rather than
-// made wrong: mapping over part of shared memory another window holds, sharing into a chunk that
-// has other memory, moving shared memory another window holds to another place in its chunk.
+// The tables work a chunk at a time, Linux a page at a time. A chunk's slot holds either shared
+// memory or other memory, never both. Where a chunk has both (only MAP_FIXED or mremap to a place of
+// the caller's puts them in one: the layout gives shared memory whole 64 KiB granules, core/mm/mm.h),
+// and where shared memory goes to another place in its chunk while another window holds it, its
+// pages are apart (guest_paged_apart.h): each says where its bytes are, and every access of the
+// chunk goes by the pages, as Linux has it, slower.
 //
 // The tables lie in memory the host gives, zero, and are zero again once every mapping is gone, so
 // that the host can give the same memory to the next window as it is (guest_paged_table_bytes).
@@ -64,12 +65,15 @@ typedef struct {
     void *context;
 } GuestPagedHost;
 
+typedef struct GuestPagedApart GuestPagedApart; // guest_paged_apart.c
+
 typedef struct GuestPaged {
-    GuestWindow view; // what readers read: GuestMemory.window, the interpreter and translated code
+    GuestWindow view; // first: what readers read: GuestMemory.window, the interpreter and translated code
     const GuestPagedHost *host;
     uintptr_t *slot, *load, *store;
     uint8_t *pages;
-    uint64_t chunks; // the tables' entries
+    uint64_t chunks;         // the tables' entries
+    GuestPagedApart *apart;  // its pages apart (guest_paged_apart.h): NULL where it has none
 } GuestPaged;
 
 // The bytes of the tables of a paged window of `size` bytes of guest address space (a multiple of
@@ -85,8 +89,8 @@ enum { GUEST_PAGED_SHARED = 16 };
 
 // [start, start + size) (whole pages, within the window) is mapped from now on, reading as zeroes,
 // allowing `access` (GUEST_WINDOW_PAGE_READ, _WRITE; GUEST_PAGED_SHARED). 0, or -ENOMEM when a chunk
-// it shares with something mapped before (at either end) could not be copied, or there was no chunk
-// for shared memory: then nothing changed.
+// it shares with something mapped before (at either end) could not be copied, or there was no memory
+// for shared memory or for pages apart: then it is not mapped.
 int guest_paged_map(GuestPaged *window, uint64_t start, uint64_t size, unsigned access);
 // The mapped pages of [start, start + size) allow `access` (READ, WRITE) from now on.
 void guest_paged_protect(GuestPaged *window, uint64_t start, uint64_t size, unsigned access);
@@ -105,13 +109,14 @@ uint64_t guest_paged_own(GuestPaged *window, uint64_t start, uint64_t size);
 int guest_paged_fork(GuestPaged *child, GuestPaged *parent, uint64_t start, uint64_t size);
 // [start, start + size) of `child` is the shared memory [start, start + size) of `parent` from now on
 // (a fork's), allowing `access`: what either writes the other reads. 0, -EFAULT where `parent` has no
-// shared memory there, or -ENOMEM (above).
+// shared memory there, or -ENOMEM (no memory for pages apart).
 int guest_paged_share(GuestPaged *child, GuestPaged *parent, uint64_t start, uint64_t size, unsigned access);
 // [to, to + size) (mapped, as guest_paged_map makes it, and not overlapping) holds from now on what
 // [from, from + size) held, whatever either allows: a chunk either has nothing else mapped in, at the
 // same place in its chunk, goes over itself, with what its pages allow (the old place has the chunk of
-// zeroes then); the rest is copied. What becomes of [from, from + size) is the caller's (unmapped, or
-// guest_paged_zero). 0 or -ENOMEM (above, or no memory for a copy), with some of it moved.
+// zeroes then); the rest of shared memory goes over apart, and the rest of other memory is copied.
+// What becomes of [from, from + size) is the caller's (unmapped, or guest_paged_zero): it is no
+// shared memory any more. 0 or -ENOMEM (no memory for a copy or for pages apart), with some of it moved.
 int guest_paged_move(GuestPaged *window, uint64_t from, uint64_t to, uint64_t size);
 // The chunk at `start` (mapped whole, never written since) reads the host's bytes at `bytes` (a
 // chunk's, which stay there unchanged while the window holds them) from now on, in place until it is

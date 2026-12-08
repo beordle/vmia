@@ -143,6 +143,8 @@ mkdir -p "$out/written"
 # Memory mapped but not written, and what a fork shares (tests/linux/lazy_memory.c; refactor/34-wasm.md,
 # section 4.0): the chunk of zeroes and copy on write, which say nothing but that the bytes are Linux's.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/lazy_memory.c" -o "$out/written/lazy_memory"
+# Shared and private memory in one chunk (tests/linux/mixed_chunks.c; core/mm/guest_paged_apart.h).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/mixed_chunks.c" -o "$out/written/mixed_chunks"
 mkdir -p "$out/written/tmp" # where it makes its file
 # A file it maps, over several chunks and not a whole number of them, in the image (read in place).
 python3 -c 'import random, sys; random.seed(7); open(sys.argv[1], "wb").write(random.randbytes(1048576 + 12345))' "$out/written/big"
@@ -151,17 +153,19 @@ pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/t
 image=written pack=$out/written.pack
 if "$out/written/written" >"$out/want" 2>&1 && "$out/written/sse_float" >"$out/want-sse" 2>&1 &&
     "$out/written/page_protection" >"$out/want-protection" 2>&1 &&
-    "$out/written/lazy_memory" >"$out/want-lazy" 2>&1; then
+    "$out/written/lazy_memory" >"$out/want-lazy" 2>&1 && "$out/written/mixed_chunks" >"$out/want-mixed" 2>&1; then
     for mode in '' profile; do check 'code written over' 0 "$out/want" /dev/null -- run written /written; done
     check 'sse floating point' 0 "$out/want-sse" /dev/null -- run written /sse_float
     check 'page protection' 0 "$out/want-protection" /dev/null -- run written /page_protection
     check 'memory not written, copy on write' 0 "$out/want-lazy" /dev/null -- run written /lazy_memory
+    check 'shared and private pages in one chunk' 0 "$out/want-mixed" /dev/null -- run written /mixed_chunks
     build_image written "$out/written"
     mode=aot
     check 'code written over' 0 "$out/want" /dev/null -- run written /written
     check 'sse floating point' 0 "$out/want-sse" /dev/null -- run written /sse_float
     check 'page protection' 0 "$out/want-protection" /dev/null -- run written /page_protection
     check 'memory not written, copy on write' 0 "$out/want-lazy" /dev/null -- run written /lazy_memory
+    check 'shared and private pages in one chunk' 0 "$out/want-mixed" /dev/null -- run written /mixed_chunks
 else
     printf '%s\n' 'wasm: code written over: does not run natively here, skipped'
 fi
