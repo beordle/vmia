@@ -47,22 +47,20 @@ def first_cycle(worker, log, change):
     await_output(worker, log, "camera: unplugged, old fd invalid")
 
 
-def darwin(elfrun, rootfs, out):
-    control = out / "instance.sock"
-    server_log, log = out / "supervisor.log", out / "guest.log"
-    server = start([elfrun, "instance", "--rootfs", rootfs, control], server_log)
-    guest = None
+def darwin(worker, rootfs, out):
+    log = out / "guest.log"
+    # The instance's name lives in a state directory of this run's own.
+    env = dict(os.environ, VMIA_HOME=str(out / "home"))
+    guest = start([worker, "run", "--name", "camera", "--root", f"{rootfs}:ro", "/probe"], log, env)
     try:
-        deadline = time.monotonic() + 10
-        while not control.is_socket():
-            if server.poll() is not None or time.monotonic() > deadline:
-                raise RuntimeError(server_log.read_text())
-            time.sleep(0.05)
-        guest = start([elfrun, "run", "--instance", control, "/probe"], log)
-
         def change(action):
-            subprocess.run([elfrun, "instance-camera", control, action], check=True, timeout=10)
+            subprocess.run([worker, "device", "camera", f"camera-{action}"], env=env, check=True, timeout=10)
 
+        deadline = time.monotonic() + 10
+        while not (out / "home" / "run" / "camera").is_socket():
+            if guest.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError(log.read_text())
+            time.sleep(0.05)
         first_cycle(guest, log, change)
         await_output(guest, log, "camera: guest continues without video0")
         change("attach")
@@ -70,11 +68,7 @@ def darwin(elfrun, rootfs, out):
         assert guest.wait(10) == 0, log.read_text()
         print(log.read_text(), end="")
     finally:
-        if server.poll() is None and control.is_socket():
-            subprocess.run([elfrun, "instance-stop", control], timeout=10, check=False)
-        if guest:
-            finish(guest)
-        finish(server)
+        finish(guest)
 
 
 def linux(worker, rootfs, out):

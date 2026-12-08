@@ -137,46 +137,23 @@ static KernelLocalInstance shared_instance;
 
 static KernelEgressConfig darwin_egress;
 
-// What a worker that reads no environment gives instead (darwin_guest_set_settings), or NULL.
+// What the worker gives (darwin_guest_set_settings), or NULL: its own streams, a direct network.
 static const DarwinGuestSettings *given;
 
 void darwin_guest_set_settings(const DarwinGuestSettings *settings) { given = settings; }
 
-static void clear_egress_setting(volatile char *text) {
-    for (; text && *text; ++text) *text = 0;
-}
-
 static int configure_egress(Instance *instance) {
-    char *setting = given ? NULL : getenv("ELFRUN_EGRESS");
-    char *proxy = given ? NULL : getenv("VMIA_PROXY");
-    const char *rules = given ? given->dns : getenv("ELFRUN_DNS");
-    if (setting && proxy) {
-        fputs("elfrun: set either ELFRUN_EGRESS or VMIA_PROXY\n", stderr);
-        return -1;
-    }
-    // VMIA_PROXY is the desktop app's name for the same setting, which also accepts socks5h://:
-    // the core SOCKS5 client sends names to the proxy anyway (fake-ip's, by default).
-    if (proxy && !setting && !strncmp(proxy, "socks5h://", 10))
-        memmove(proxy + 6, proxy + 7, strlen(proxy + 7) + 1);
-    const char *spec = given ? given->egress : setting ? setting : proxy;
-    const char *error = kernel_egress_parse(spec, &darwin_egress);
-    if (!given) {
-        clear_egress_setting(setting);
-        clear_egress_setting(proxy);
-        unsetenv("ELFRUN_EGRESS");
-        unsetenv("VMIA_PROXY");
-    }
-
+    const char *rules = given ? given->dns : NULL;
+    const char *error = kernel_egress_parse(given ? given->egress : NULL, &darwin_egress);
     unsigned line = 0;
     if (!error) error = kernel_egress_set_dns(&darwin_egress, rules, &line);
-    if (!given) unsetenv("ELFRUN_DNS");
     if (!error) error = kernel_egress_attach(&darwin_egress, instance->dns_map);
     // The supervisor read the same setting and makes every proxied connection (Instance.dial):
     // the proxy's credentials are its alone.
     if (!error && instance->dial) kernel_egress_forget_credentials(&darwin_egress);
     if (error) {
-        if (line) fprintf(stderr, "elfrun: DNS rule %u: %s\n", line, error);
-        else fprintf(stderr, "elfrun: egress: %s\n", error);
+        if (line) fprintf(stderr, "vmia: --dns rule %u: %s\n", line, error);
+        else fprintf(stderr, "vmia: --egress: %s\n", error);
         kernel_egress_release(&darwin_egress);
         return -1;
     }

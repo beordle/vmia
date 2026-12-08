@@ -15,12 +15,33 @@
 
 static int failure(void) { return -linux_errno_from_posix(errno); }
 
+int rootfs_config_from_spec(const RunSpec *spec, RootfsConfig *config, char *message, size_t capacity) {
+    if (spec->root_kind != RUN_ROOT_DIRECTORY || !spec->root.host) {
+        snprintf(message, capacity, "a Darwin instance's root is a host directory (--root): no image yet");
+        return EINVAL;
+    }
+    *config = (RootfsConfig){.root = spec->root.host, .writable_root = !spec->root.read_only,
+                             .immutable_root = spec->root.immutable};
+    for (size_t i = 0; i < spec->mount_count; ++i) {
+        const RunMount *mount = &spec->mounts[i];
+        if (!strcmp(mount->guest, "/root") && !config->home && !mount->read_only && !mount->immutable) {
+            config->home = mount->host;
+        } else if (!config->volume) {
+            config->volume = mount->host;
+            config->volume_guest = mount->guest;
+            config->volume_writable = !mount->read_only && !mount->immutable;
+        } else {
+            snprintf(message, capacity, "a Darwin instance takes a writable /root and one more host directory (-v)");
+            return EINVAL;
+        }
+    }
+    return 0;
+}
+
 int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_directory) {
-    const char *writable_root = getenv("ELFRUN_WRITABLE_ROOT"), *root_cache = getenv("ELFRUN_ROOT_CACHE");
-    int writable = config->writable_root || (writable_root && !strcmp(writable_root, "1"));
+    int writable = config->writable_root && !config->immutable_root;
     *fs = (Rootfs){.mounts = {
-        [ROOT_MOUNT] = {.prefix = "/", .writable = writable,
-                        .immutable = !writable && root_cache && !strcmp(root_cache, "immutable")},
+        [ROOT_MOUNT] = {.prefix = "/", .writable = writable, .immutable = config->immutable_root},
         [HOME_MOUNT] = {.prefix = "/root", .writable = 1},
         [TMP_MOUNT] = {.prefix = "/tmp", .writable = 1},
         [VOLUME_MOUNT] = {.prefix = fs->volume, .writable = config->volume_writable},
@@ -36,7 +57,7 @@ int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_dire
     }
     char guest_tmp[sizeof(fs->scratch) + sizeof("/tmp")];
     if (!scratch_directory || !*scratch_directory) {
-        strcpy(fs->scratch, "/private/tmp/elfrun-tmp.XXXXXX");
+        strcpy(fs->scratch, "/private/tmp/vmia-tmp.XXXXXX");
         if (!mkdtemp(fs->scratch)) {
             fs->scratch[0] = 0;
             return -1;

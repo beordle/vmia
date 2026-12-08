@@ -6,17 +6,19 @@
 enum {
     // Descriptors the worker starts with; the first one after them is free.
     WORKER_BROKER_FD = 3, WORKER_LIFETIME_FD = 4,
-    WORKER_CHECKPOINT_FD = 5, WORKER_CHECKPOINT_CONTROL_FD = 6, WORKER_FIRST_FREE_FD = 7,
-    WORKER_TRACE = 1, WORKER_SYSCALL_STATS = 2, WORKER_NO_WRITE_WATCH = 32,
-    WORKER_OPTIONS = WORKER_TRACE | WORKER_SYSCALL_STATS | WORKER_NO_WRITE_WATCH,
+    WORKER_CHECKPOINT_FD = 5, WORKER_CHECKPOINT_CONTROL_FD = 6,
+    WORKER_START_FD = 7, // what it runs, and how (worker_start.h)
+    WORKER_FIRST_FREE_FD = 8,
 };
 
-// Starts a worker of an instance with its descriptors `broker` and `lifetime` (instance.c), the
-// checkpoint image and channel (-1 when it has none), and the standard streams.
-int worker_spawn(pid_t *pid, const char *worker, char *const argv[], int broker, int lifetime,
-                 int checkpoint, int checkpoint_control, const int streams[3], unsigned options);
-unsigned worker_options(void);
-int worker_exit_status(int status);
+// The one argument a worker is started with: its role (host/darwin/launch.c, instance_role).
+#define WORKER_ROLE "--vmia-worker"
+
+// Starts `worker`, the program `vmia` is, as a worker of an instance: with its descriptors `broker`
+// and `lifetime` (instance.c), its start record `start` (worker_start.h), the checkpoint image and
+// channel (-1 when it has none), and the standard streams. Its environment is empty.
+int worker_spawn(pid_t *pid, const char *worker, int broker, int lifetime, int start, int checkpoint,
+                 int checkpoint_control, const int streams[3]);
 
 enum { CHECKPOINT_SAVE = 'S', CHECKPOINT_READY = 'R', CHECKPOINT_COMMIT = 'C', CHECKPOINT_ABORT = 'A' };
 

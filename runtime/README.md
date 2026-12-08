@@ -1,6 +1,6 @@
 # Linux ELF runtime
 
-The Apple Silicon macOS worker runs AArch64 Linux code through its shadow translation engine inside an App Sandbox. It can start freestanding static PIEs and the original BusyBox and musl from the Alpine 3.21.3 AArch64 minirootfs. The launcher holds the selected root directory and serves read-only file operations over an inherited channel. The worker receives read-only file descriptors and serialized directory listings. The signed worker uses ordinary macOS process and memory APIs.
+The Apple Silicon macOS worker runs AArch64 Linux code through its shadow translation engine inside an App Sandbox. It can start freestanding static PIEs and the original BusyBox and musl from the Alpine 3.21.3 AArch64 minirootfs. The instance's supervisor holds the selected root directory and serves its file operations over an inherited channel. The signed worker uses ordinary macOS process and memory APIs.
 
 - `core/task/elf.c` validates the ELF and builds a load plan in guest addresses.
 - `core/syscall.c` dispatches Linux AArch64 and x86-64 syscalls; `core/task/program.c` builds the guest stack and auxiliary vector.
@@ -9,36 +9,39 @@ The Apple Silicon macOS worker runs AArch64 Linux code through its shadow transl
 - `worker/linux_x86_64.c` with `host/linux/` is the Linux x86-64 worker (below), built by `tools/build_linux.sh`.
 - `host/darwin/` provides the launcher and rootfs broker, worker sandbox, native mapping and code publication, ARM64 trap and resume paths, and the Darwin implementation of guest file and process operations; `worker/darwin_aarch64.c` is the macOS worker, and `worker/ios_aarch64.c` the iOS one (a static library an app links; compiled only), the same Darwin host with what the host lets it do decided at run time (`host/darwin/host_abilities.h`, refactor/06-hosts.md section 6.4).
 - `host/win32/` provides the Windows launcher, AppContainer sandbox and host services; `worker/win32_x86_64.c` and `worker/win32_aarch64.c` are the x86-64 and ARM64 workers.
-- `cli/` is the `vmia` command for macOS. `images.c` manages images, `instances.c` manages runs and instances, `runtime_locate.c` locates or builds runtime workers including the native Rosetta worker, and `gui.c` manages terminals and displays. `vmia.c` provides the entry point and common helpers.
-- `display/` holds the host-side display stack of the `vmia` command: the Wayland compositor (`wayland.c`), the display interface it draws through (`display_hal.h`), and its Cocoa implementation (`display_cocoa.m`). It is not part of any worker.
+- `cli/` is the `vmia` command, one program on every host (refactor/31-cli.md): `command.c` parses the arguments into a `RunSpec`, and each host carries it out behind `core/instance/launch.h` (`worker/linux_x86_64.c`, `host/win32/launcher.c`, `host/darwin/launch.c`).
+- `display/` holds a host-side display stack: the Wayland compositor (`wayland.c`), the display interface it draws through (`display_hal.h`), and its Cocoa implementation (`display_cocoa.m`). It is not part of any worker, and the `vmia` command does not link it yet (`--gui` is the compatibility runtime's).
 - The independent [ELF runtime suite](../tests/elf-runtime/README.md) contains the fixtures and adapters for all backends.
 
 The packaged desktop and native Linux checkpoint builds use the [compatibility runtime](legacy/README.md) and its [regression suite](../tests/legacy/elf-runtime/README.md).
 
-## Native macOS x86-64 worker
+## vmia on macOS
 
-`darwin-x86_64` is the macOS x86-64 host platform for Linux x86-64 guests. It shares the Linux ELF planner, initial stack, guest ABI, syscall dispatcher and x86-64 shadow engine with the other x86-64 workers, and the macOS kernel layer (`host/darwin/darwin_guest.c`) with the AArch64 worker: each of its processes is one of an instance, whose launcher holds the guest's host directories. The Darwin adapter supplies guest mappings, executable code banks, pthread thread state and the host vector-state probe. On Apple Silicon, Rosetta runs the x86-64 worker as a macOS process.
+`vmia` on macOS is the command of every other host (`cli/main.c`; the options are `vmia --help`'s and AGENTS.md's) and, started by an instance's supervisor, the worker of its processes too (`host/darwin/launch.c`, `instance_role`). Two builds, both compiled with `-Wall -Wextra -Werror` from `sources.txt` targets:
 
 ```sh
-sh runtime/build_rosetta_macos.sh dist/elfrun
-dist/elfrun run --rootfs "$root" /program.elf arg
-dist/elfrun run --bind-rw "$PWD" /work --rootfs-rw "$root" /bin/busybox ls /work
+sh runtime/build.sh dist                       # dist/vmia (arm64: linux/arm64) and dist/ELFRuntimeWorker.app
+dist/vmia run --root "$root:ro" /bin/busybox uname -m
+dist/vmia run --root "$root" -v "$PWD:/work" /bin/busybox ls /work
+sh runtime/build_rosetta_macos.sh dist/vmia-x86_64   # linux/amd64, run through Rosetta
+dist/vmia-x86_64 run --root "$root" /program.elf arg
 ```
 
-The build produces the macOS launcher (`dist/elfrun`, arm64) and next to it the x86-64 worker it runs (`dist/elfrun-worker`), both ad-hoc signed. Every run is an instance of its own over the root directory (`--rootfs`, or `--rootfs-rw` to let the guest change it), with one more host directory at a guest path where `--bind-ro` or `--bind-rw` says. Execution requires Rosetta and uses no VM, Docker, or runtime extraction.
+The AArch64 worker is the copy of `vmia` in `ELFRuntimeWorker.app` beside it, which alone is signed into the App Sandbox; the x86-64 build is its own worker. Every run is an instance of its own over `--root` (writable unless `:ro`), with a writable `/root` and at most one `-v` volume. What macOS does not take yet (`--upper`, `-w`, `-p`, `-d`, a second `-v`, images and `vmia shell`) vmia refuses with a message, and refactor/31-cli.md lists. `vmia snapshot` needs the instance started with `--name` and `--debug checkpointable` (its first process then makes no other one); the x86-64 build does not restore. Execution requires no VM, Docker, or runtime extraction; the x86-64 build requires Rosetta.
+
+`darwin-x86_64` shares the Linux ELF planner, initial stack, guest ABI, syscall dispatcher and x86-64 shadow engine with the other x86-64 workers, and the macOS kernel layer (`host/darwin/darwin_guest.c`) with the AArch64 worker. The Darwin adapter supplies guest mappings, executable code banks, pthread thread state and the host vector-state probe.
 
 The worker starts static x86-64 ELFs and dynamically linked ELFs with a loader from the Linux rootfs. It mounts Linux `/proc`, `/dev` and `/sys`. A successful single-threaded `execve` replaces the program, updates `/proc/self/exe` and keeps the process ID.
 
-Run Alpine's 64-bit Wine from the `alpine-x64` image:
+Run Alpine's 64-bit Wine from an x86-64 rootfs with Wine installed:
 
 ```sh
-sh runtime/macos/build_cli.sh ./vmia
-./vmia run --platform linux/amd64 alpine-x64 wine64 cmd.exe /c ver
+dist/vmia-x86_64 run --root "$alpine_x64" wine64 cmd.exe /c ver
 ```
 
-The CLI gives each run a writable copy of the rootfs. With `elfrun run`, use `--rootfs ROOT /path/in/guest` for a read-only root or `--rootfs-rw ROOT /path/in/guest` for a writable one. The x86-64 worker runs trusted guests with the invoking user's permissions. A process that switches to 32-bit x86 compatibility mode exits with a diagnostic.
+The x86-64 worker runs trusted guests with the invoking user's permissions. A process that switches to 32-bit x86 compatibility mode exits with a diagnostic.
 
-On macOS, `--gui` connects a foreground AMD64 guest to the same Cocoa Wayland compositor as an ARM64 guest. With the Wine Wayland driver in `alpine-x64`, Wine's windows carry their own titles, dimensions, and Win32 decorations. Mount a persistent home directory to keep the Wine registry and prefix between runs.
+The display paragraphs below are the compatibility runtime's (`runtime/legacy/`, its `vmia` with `--gui`): the shared `vmia` has no display on macOS yet. There, `--gui` connects a foreground AMD64 guest to the same Cocoa Wayland compositor as an ARM64 guest. With the Wine Wayland driver in `alpine-x64`, Wine's windows carry their own titles, dimensions, and Win32 decorations. Mount a persistent home directory to keep the Wine registry and prefix between runs.
 
 ```sh
 wine_home=$(mktemp -d)
@@ -56,9 +59,9 @@ On macOS, Cmd+M and the Wayland `xdg_toplevel.set_minimized` request minimize th
 
 Images with Xwayland can also run X11 applications. The Xwayland desktop has a single Cocoa window.
 
-Run the native smoke test with `sh tests/elf-runtime/rosetta_smoke.sh`. It checks that thread-directed real-time signals reach running code and interrupt a futex wait, including delivery to a specific thread in a forked worker. Set `ELFRUN_ELF_LD` to the path of an ELF-capable LLD if `ld.lld` is outside `PATH`. Pass an x86-64 static PIE build of `tests/elf-runtime/fixtures/rosetta_libc.c` as an argument to also test libc startup, file-backed mmap and the read-only root.
+Run the native smoke test with `sh tests/elf-runtime/rosetta_smoke.sh`. It checks that thread-directed real-time signals reach running code and interrupt a futex wait, including delivery to a specific thread in a forked worker. Set `VMIA_ELF_LD` to the path of an ELF-capable LLD if `ld.lld` is outside `PATH`. Pass an x86-64 static PIE build of `tests/elf-runtime/fixtures/rosetta_libc.c` as an argument to also test libc startup, file-backed mmap and the read-only root.
 
-Run `python3 tests/elf-runtime/macos_x64_wine.py /path/to/elfrun ~/.vmia/images/alpine-x64` to check dynamic ELF startup, `/proc/self/exe`, `execve`, local hostname lookup and 64-bit Wine. The worker supplies its generated `/etc/hosts` if the image has a missing or empty hosts file. Use `--check hosts` for the hostname cases. The Wine cold-start case fails if Wine reports a boot or service response timeout.
+Run `python3 tests/elf-runtime/macos_x64_wine.py dist/vmia-x86_64 "$alpine_x64"` to check dynamic ELF startup, `/proc/self/exe`, `execve`, local hostname lookup and 64-bit Wine. The worker supplies its generated `/etc/hosts` if the image has a missing or empty hosts file. Use `--check hosts` for the hostname cases. The Wine cold-start case fails if Wine reports a boot or service response timeout.
 
 Add `--vmia /path/to/vmia` to time the foreground CLI with a clean image and its default Wine prefix. This measurement includes creating and removing the writable rootfs layer. Use `--check cmd` for the plain cold-start command or `--check eventlog` to verify EventLog answers during cold startup and reports running.
 
@@ -106,7 +109,7 @@ Every guest runs through the shadow engine: guest code pages are data to the hos
 In-place execution has been removed on every host ([refactor/01-engines.md](refactor/01-engines.md)). The former Unicorn backend for fixed-address ELF and its load-time AOT are archived in [archive/exec-legacy](../archive/exec-legacy/README.md).
 
 ### UDP, DNS and the Claude Code installer on macOS
-The guest reaches the network directly by default, on every host. `--egress` changes that (`vmia run` on Linux and Windows; the macOS workers still read `ELFRUN_EGRESS`): `deny` for no network, `socks5://HOST:PORT` to route external TCP and UDP through SOCKS5, or `http://HOST:PORT` to route TCP through an HTTP proxy's `CONNECT` (UDP then has no route). On macOS, `VMIA_PROXY=socks5h://127.0.0.1:1080` is the desktop app's name for the same setting. Through a proxy, the default DNS rules synthesize fake IP addresses for hostnames and send the names to the proxy. A failed proxy connection returns an error to the guest. Guest loopback and Unix sockets stay local. [Network design](refactor/10-network.md)
+The guest reaches the network directly by default, on every host. `vmia run --egress` changes that: `deny` for no network, `socks5://HOST:PORT` to route external TCP and UDP through SOCKS5, or `http://HOST:PORT` to route TCP through an HTTP proxy's `CONNECT` (UDP then has no route). Through a proxy, the default DNS rules synthesize fake IP addresses for hostnames and send the names to the proxy. A failed proxy connection returns an error to the guest. Guest loopback and Unix sockets stay local. [Network design](refactor/10-network.md)
 
 
 The network-enabled worker uses Darwin IPv4 and IPv6 UDP sockets. The Linux FD layer preserves the datagram boundary, source address and truncation semantics, and passes socket readiness to the same poll and epoll providers. Guest resolvers read the rootfs's `/etc/resolv.conf`. Use nameservers the host can reach. The live regression copies an explicit resolver configuration into a disposable rootfs.
@@ -115,7 +118,7 @@ With an Alpine 3.21.3 ARM64 rootfs containing Bash, curl and CA certificates, bu
 
 ```sh
 sh runtime/build.sh "$build"
-"$build/elfrun" instance --rootfs "$rootfs" --home "$home" /tmp/elfrun-install.sock
+"$build/vmia" run --name install --root "$rootfs:ro" -v "$home:/root" /bin/sleep infinity &
 ```
 
 The installation regression starts with an empty home and reaches the official installer and release endpoints through guest curl. It checks that the published ELF matches the release manifest and executes the installed launcher after an instance restart. [Installer regression](../tests/elf-runtime/README.md#官方安装脚本端到端回归)
@@ -125,16 +128,16 @@ The installation regression starts with an empty home and reaches the official i
 An instance supervisor owns one VFS mount table and one Unix pathname socket namespace. Each `run` sends the request and its standard streams over a local control socket restricted to the current host user. The supervisor launches a sandboxed worker and returns its exit status to that client. A fork descendant can keep using the instance after the client receives its exit status. On stop, the supervisor terminates the worker trees, waits for their lifetime channels to close and removes the socket namespace. WSL 1's LX Instance and launcher service provide a model for this ownership. [Microsoft's WSL 1 architecture](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/cmdline/wsl-architectural-overview)
 
 ```sh
-# Run the supervisor in one terminal with a persistent guest home.
+# The instance's first process, with a persistent guest home.
 mkdir -p "$home"
-"$build/elfrun" instance --rootfs "$rootfs" --home "$home" /tmp/elfrun-example.sock
+"$build/vmia" run --name example --root "$rootfs:ro" -v "$home:/root" /bin/sleep infinity &
 
-# Start guest processes and shut down the instance from another terminal.
-"$build/elfrun" run --instance /tmp/elfrun-example.sock /bin/cat /etc/alpine-release
-"$build/elfrun" instance-stop /tmp/elfrun-example.sock
+# More guest processes, and the end of the instance, from another terminal.
+"$build/vmia" exec example /bin/cat /etc/alpine-release
+"$build/vmia" stop example
 ```
 
-The broker mounts the Alpine rootfs read-only, mounts the selected host directory at the guest's `$HOME` (`/root`) when `--home` is supplied, and creates private writable `/tmp` storage for each instance. A clean stop removes that scratch storage. A new instance pointed at the same home directory sees the installed files. Each worker keeps a directory handle for its cwd. Open directory FDs keep their identity after a rename, and relative `*at` operations use that handle. File publication uses native `fsync` and same-mount `renameat`. Cross-mount renames return Linux `EXDEV`. [Writable mount regression](../tests/elf-runtime/README.md#可写挂载与安装回归)
+The broker mounts the root as `--root` says, mounts the volume at its guest path (here the guest's `$HOME`), and creates private writable `/tmp` storage for each instance. A clean stop removes that scratch storage. A new instance pointed at the same home directory sees the installed files. Each worker keeps a directory handle for its cwd. Open directory FDs keep their identity after a rename, and relative `*at` operations use that handle. File publication uses native `fsync` and same-mount `renameat`. Cross-mount renames return Linux `EXDEV`. [Writable mount regression](../tests/elf-runtime/README.md#可写挂载与安装回归)
 
 Pathname `AF_UNIX` stream sockets and `socketpair` use native Darwin sockets. The broker locates pathname sockets under an instance-private host directory. `SCM_RIGHTS` transfers native-backed files, pipes, standard streams and PTY slave descriptors. It preserves the underlying open-file offset, and `MSG_CMSG_CLOEXEC` sets the recipient's guest descriptor flag. For `SO_PEERCRED`, the worker maps verified host peer UID and GID into the guest. Socketpairs report the creator's guest PID. Brokered pathname connections report PID 0 for the unmapped peer.
 
@@ -146,13 +149,11 @@ The event layer supplies `poll` and `ppoll` readiness for native FDs and eventfd
 
 ### Host serial ports on macOS ARM64
 
-`elfrun serial-list` enumerates IOKit callout ports. For USB-backed ports it reports the vendor and product IDs and the serial number when available. The host driver exposes the serial stream and the instance supervisor authorizes individual ports. The `--serial` option can be repeated.
+`vmia device list` enumerates IOKit callout ports. For USB-backed ports it reports the vendor and product IDs and the serial number when available. The host driver exposes the serial stream and the instance supervisor authorizes individual ports. The `--serial` option can be repeated.
 
 ```sh
-"$build/elfrun" serial-list
-"$build/elfrun" instance --rootfs "$rootfs" --serial /dev/cu.usbmodem123 /dev/ttyACM0 "$control"
-# In another terminal, open the mapped port from a Linux ELF.
-"$build/elfrun" run --instance "$control" /usr/bin/my-serial-app /dev/ttyACM0
+"$build/vmia" device list
+"$build/vmia" run --root "$rootfs" --serial /dev/cu.usbmodem123 /dev/ttyACM0 /usr/bin/my-serial-app /dev/ttyACM0
 ```
 
 The common devfs publishes the selected `/dev/ttyUSB0`–`ttyUSB31` and `/dev/ttyACM0`–`ttyACM31` nodes. Each open asks the instance broker for a host handle and enters the standard open-file-description lifecycle. The worker uses that handle for stream I/O and readiness. The broker opens the port without waiting for carrier and applies the requested blocking mode to subsequent I/O. It applies Linux termios and serial controls supported by the host driver. Authorization binds to the current IOKit device instance. Restart the runtime instance with an explicit mapping after unplugging and reconnecting a USB serial adapter.
@@ -165,14 +166,7 @@ Linux uses the same guest ABI and test ELF against the native tty driver as a re
 
 ### Simulated USB camera
 
-The simulated capture slot starts empty. On macOS ARM64, use the instance's host control socket to attach or detach it.
-
-```sh
-"$build/elfrun" instance-camera "$control" attach
-"$build/elfrun" instance-camera "$control" detach
-```
-
-On Linux x86-64, `vmia device NAME camera-attach` and `vmia device NAME camera-detach` reach the instance that `vmia run --name NAME` started. Attaching publishes the guest's `/dev/video0` and its sysfs entries, then sends a kernel-subsystem `video4linux` event through netlink. The device exposes V4L2 `read()` capture of generated YUYV frames. A guest's udev service is responsible for processing rules and publishing its own userspace events.
+The simulated capture slot starts empty. `vmia device NAME camera-attach` and `vmia device NAME camera-detach` reach the instance that `vmia run --name NAME` started, on Linux x86-64 and macOS alike. Attaching publishes the guest's `/dev/video0` and its sysfs entries, then sends a kernel-subsystem `video4linux` event through netlink. The device exposes V4L2 `read()` capture of generated YUYV frames. A guest's udev service is responsible for processing rules and publishing its own userspace events.
 
 On Windows x86-64 the commands are the same: name the instance and send them from a second terminal.
 
@@ -184,7 +178,7 @@ On Windows x86-64 the commands are the same: name the instance and send them fro
 
 Unplug the camera before saving a Linux worker snapshot. The record keeps the slot's last generation and retired descriptors. The restored process starts with the slot empty and can still receive subsequent add/remove events on its existing kernel netlink subscription. Reattaching only makes a newly opened camera description usable.
 
-Build [the guest probe](../tests/elf-runtime/fixtures/usb_camera.c) as a static Linux executable for the target and put it at `/probe` in a test rootfs. Run `python3 tests/elf-runtime/usb_camera.py darwin "$build/elfrun" "$rootfs"` for hotplug, or use `linux "$build/vmia" "$rootfs"` for the on-disk snapshot round trip. Defining `VMIA_TEST_LIBUDEV` and linking the probe with libudev also exercises libudev's kernel monitor.
+Build [the guest probe](../tests/elf-runtime/fixtures/usb_camera.c) as a static Linux executable for the target and put it at `/probe` in a test rootfs. Run `python3 tests/elf-runtime/usb_camera.py darwin "$build/vmia" "$rootfs"` for hotplug, or use `linux "$build/vmia" "$rootfs"` for the on-disk snapshot round trip. Defining `VMIA_TEST_LIBUDEV` and linking the probe with libudev also exercises libudev's kernel monitor.
 
 On Apple Silicon, install Alpine's `eudev` into the desktop rootfs at build time and pass that rootfs to `sh runtime/build_macos_app.sh VMIA.app "$alpine_rootfs"`. The builder selects the shared Darwin worker when it finds `/sbin/udevd` and seals both the daemon and its rules into the app. Each graphical launch starts its own daemon before the guest app, with an instance-local `/run/udev` and netlink namespace. The worker and rootfs run directly from the signed bundle. The daemon receives the kernel event, processes the Alpine rules, and publishes to libudev's `udev` channel. The [Qt desktop check](../tests/gui/e2e/README.md#eudev-camera-hotplug) exercises this path with two live instances and simulated cameras.
 
@@ -278,9 +272,9 @@ sh tests/linux/run.sh            # builds vmia and the guest programs (needs zig
 VMIA_TEST_ROOTFS=$rootfs sh tests/linux/run.sh   # also runs programs of an x86-64 root file system
 ```
 
-The shadow engine is the one the Windows x64 worker uses (`engine/shadow/x86_64.c`, with the translator in `arch/x86_64/`); `host/linux/shadow_x86_64.c` supplies its host primitives. Translated code finds its per-thread state through the GS base, which points to the guest thread's block (`LinuxGuestThread`, the same shape as the Windows TEB at `X86_THREAD_BLOCK_SELF` and `X86_THREAD_BLOCK_STATE`); the FS base stays the host's, and translated code reads the guest's from its thread state. Write watches on writable guest code are `mprotect` plus `SIGSEGV`; `host/linux/memory.c` invalidates translations before every guest `mmap(MAP_FIXED)`, `munmap`, `mprotect`, `mremap` and discarding `madvise`. `--insn-policy` and `--cpu` set the instruction policy and the CPU baseline; the Windows x64 worker takes the same settings (`elfrun run --insn-policy POLICY --cpu=BASELINE`, read by the same `x86_shadow_configure`). There is one engine and nothing to choose: the Windows launcher's `--engine` still accepts `shadow`, and `aot` and `aot-wait` with a warning.
+The shadow engine is the one the Windows x64 worker uses (`engine/shadow/x86_64.c`, with the translator in `arch/x86_64/`); `host/linux/shadow_x86_64.c` supplies its host primitives. Translated code finds its per-thread state through the GS base, which points to the guest thread's block (`LinuxGuestThread`, the same shape as the Windows TEB at `X86_THREAD_BLOCK_SELF` and `X86_THREAD_BLOCK_STATE`); the FS base stays the host's, and translated code reads the guest's from its thread state. Write watches on writable guest code are `mprotect` plus `SIGSEGV`; `host/linux/memory.c` invalidates translations before every guest `mmap(MAP_FIXED)`, `munmap`, `mprotect`, `mremap` and discarding `madvise`. `--insn-policy` and `--cpu` set the instruction policy and the CPU baseline; the Windows x64 worker takes the same settings (`vmia run --insn-policy POLICY --cpu BASELINE`, read by the same `x86_shadow_configure`). There is one engine and nothing to choose: the Windows launcher's `--engine` still accepts `shadow`, and `aot` and `aot-wait` with a warning.
 
-The guest runs as root unless told otherwise: `--user UID[:GID]` (`ELFRUN_USER` for the macOS workers) makes its first process that user, without capabilities, and the owner of the host files that record none. Owners the guest gives host files are kept in their `user.vmia.owner` extended attribute (the `VMIA.OWNER` EA on Windows); core/ makes every permission decision. Set-user-ID and set-group-ID bits count at `execve` only with `--allow-setuid`. See `refactor/15-credentials.md`.
+The guest runs as root unless told otherwise: `--user UID[:GID]` makes its first process that user, without capabilities, and the owner of the host files that record none. Owners the guest gives host files are kept in their `user.vmia.owner` extended attribute (the `VMIA.OWNER` EA on Windows); core/ makes every permission decision. Set-user-ID and set-group-ID bits count at `execve` only with `--allow-setuid`. See `refactor/15-credentials.md`.
 
 Guest code only ever runs translated: guest memory is never host-executable, instructions that would enter a kernel or change the worker's thread state (`INT n`, `SYSENTER`, far branches, segment loads, FSGSBASE, `WRPKRU`, `XRSTOR`) do what Linux does for a 64-bit process, and code banks are never writable and executable at once. The Linux worker also installs a seccomp filter that kills any 32-bit or x32 system call; `--debug no-seccomp` leaves it out, for debugging only. What this does not cover yet is in `refactor/16-isolation.md`.
 
@@ -351,11 +345,11 @@ Use the extracted Alpine 3.21.3 AArch64 minirootfs. The worker reads `PT_INTERP`
 rootfs="$PWD/work/mac-linux-smoke/arm64-rootfs"
 build_dir=$(mktemp -d /private/tmp/elf-runtime.XXXXXX)
 sh runtime/build.sh "$build_dir"
-"$build_dir/elfrun" run --rootfs "$rootfs" /bin/sh -c \
+"$build_dir/vmia" run --root "$rootfs:ro" /bin/sh -c \
   'cat /etc/alpine-release; printf "hello\n" | wc -c'
 ```
 
-This prints `3.21.3` and `6`. Build with Xcode Command Line Tools and Python 3. Keep the launcher and its signed helper together under `/private/tmp` for local launches.
+This prints `3.21.3` and `6`. Build with Xcode Command Line Tools and Python 3. Keep `vmia` and its signed `ELFRuntimeWorker.app` together under `/private/tmp` for local launches.
 
 The worker uses the host's 16 KiB page size. Writable rootfs layers, `apk` inside the worker, job control and general guest signal delivery are future work.
 
@@ -394,8 +388,8 @@ The worker starts the Alpine AArch64 `nodejs-22.23.5-r0` PIE with the original m
 rootfs=/path/to/alpine-node-rootfs
 build_dir=$(mktemp -d /private/tmp/elf-runtime.XXXXXX)
 sh runtime/build.sh "$build_dir"
-"$build_dir/elfrun" run --rootfs "$rootfs" /usr/bin/node --version
-"$build_dir/elfrun" run --rootfs "$rootfs" /usr/bin/node -p '40+2'
+"$build_dir/vmia" run --root "$rootfs:ro" /usr/bin/node --version
+"$build_dir/vmia" run --root "$rootfs:ro" /usr/bin/node -p '40+2'
 ```
 
 `--version` prints `v22.23.5`. Default JavaScript evaluation prints `42` and exits successfully. The [Node regression](../tests/elf-runtime/README.md#原版-nodev8) also checks TurboFan and executes a compiled Wasm function. The nodejs.org ARM64 Linux build examined here has a fixed-address executable layout and needs a different address-space path.
@@ -406,8 +400,8 @@ Install Alpine's `python3` into a copy of the matching Alpine 3.21.3 rootfs.
 
 ```sh
 sh runtime/build.sh "$build_dir"
-"$build_dir/elfrun" run --rootfs "$rootfs" /usr/bin/python3 -c 'print(40+2)'
-"$build_dir/elfrun" run --rootfs "$rootfs" /usr/bin/python3 /app/main.py
+"$build_dir/vmia" run --root "$rootfs:ro" /usr/bin/python3 -c 'print(40+2)'
+"$build_dir/vmia" run --root "$rootfs:ro" /usr/bin/python3 /app/main.py
 ```
 
 On Windows, build with `--alpine-rootfs` and `--python3`. The build packages the selected rootfs's regular files into `python-rootfs.bin`. Add scripts before packing and pass their guest paths to Python. Windows reports directories inferred from the packaged files.
@@ -431,12 +425,12 @@ The Vim regression edits a buffer in Ex mode with the rootfs mounted read-only. 
 
 The macOS worker runs freestanding AArch64 static PIEs like any other program, on the shadow engine. The [ELF JIT tests](../tests/elf-runtime/README.md#真实-linux-elf-的-jit-失效和执行租约) include one that maps a shared backing object twice, writes code through the guest RW address and calls it through the guest RX address, also from a second thread.
 
-From the workspace root on Apple Silicon, build the launcher and its ad-hoc signed worker with Xcode Command Line Tools. Keep them together in the build directory. Use a directory under `/private/tmp` for local testing so macOS can initialize the worker sandbox.
+From the workspace root on Apple Silicon, build `vmia` and its ad-hoc signed worker bundle with Xcode Command Line Tools. Keep them together in the build directory. Use a directory under `/private/tmp` for local testing so macOS can initialize the worker sandbox.
 
 ```sh
 build_dir=$(mktemp -d /private/tmp/elf-runtime.XXXXXX)
 sh runtime/build.sh "$build_dir"
-"$build_dir/elfrun" run /path/to/aarch64-static-pie.elf argument
+"$build_dir/vmia" run --root /path/to/dir /aarch64-static-pie.elf argument
 ```
 
 To build a compatible fixture from the test suite, use Clang and an ELF linker. The example uses `rust-lld` from the local Rust toolchain.
@@ -447,7 +441,7 @@ lld="$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/rust-lld"
 xcrun clang --target=aarch64-linux-gnu -c "$fixture" -o "$build_dir/static.o"
 "$lld" -flavor gnu -pie --no-dynamic-linker -z max-page-size=16384 \
   "$build_dir/static.o" -o "$build_dir/static.elf"
-"$build_dir/elfrun" run "$build_dir/static.elf" ok
+"$build_dir/vmia" run --root "$build_dir" /static.elf ok
 ```
 
 The fixture prints `static entry ok` and exits with status `23`. The suite checks this result, a bad argument, and the App Sandbox and descriptor allowlist with independent positive controls.

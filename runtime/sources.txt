@@ -7,16 +7,14 @@
 # A line "target NAME: SECTION..." names what one program (or one set of tests) builds: build
 # scripts ask for targets (runtime_target_sources), and say how to compile, the manifest what.
 
-target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 shadow-common shadow-share shadow-x86_64 linux-x86_64 host-linux-leak-check cli cli-main archive fetch fetch-linux
+target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 shadow-common shadow-share shadow-x86_64 linux-x86_64 host-linux-leak-check cli cli-main archive fetch fetch-linux launch-posix
 target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-share shadow-x86_64 windows-common windows-x64 cli cli-main archive fetch
 target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot windows-common windows-arm64 cli cli-main archive fetch
-target darwin-worker: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot darwin-guest darwin-aarch64 macos-worker
-target darwin-launcher: core abi host-darwin macos-launcher
-target darwin-cli: macos-cli
-# Fetching on Darwin: no Darwin program links it until macOS's vmia is the shared command
-# (refactor/31-cli.md, section 6); check B compiles it.
-target darwin-fetch: fetch fetch-darwin
-target darwin-x86_64-worker: core abi host-darwin darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-share shadow-x86_64 darwin-guest macos-x86_64-worker
+# macOS's vmia (host/darwin/launch.c): the command, and the worker of its instances, whose copy in
+# ELFRuntimeWorker.app is signed into the App Sandbox (build.sh). The x86-64 one, which Rosetta runs,
+# is its own worker (build_rosetta_macos.sh).
+target darwin-vmia: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot darwin-guest darwin-aarch64 macos-worker macos-instance cli cli-main archive fetch fetch-darwin launch-posix
+target darwin-x86_64-vmia: core abi host-darwin darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-share shadow-x86_64 darwin-guest macos-x86_64-worker macos-instance cli cli-main archive fetch fetch-darwin launch-posix
 # The iOS worker: a static library an app links (worker/ios_aarch64.h is its interface), every guest
 # process in the app's process (refactor/06-hosts.md, section 6.4). Check G compiles it for
 # aarch64-ios.
@@ -228,7 +226,7 @@ host/win32/host_socket.c
 # and signals.
 [host-linux-services]
 host/linux/broker.c
-host/linux/control.c
+host/posix/control.c
 host/linux/host_process.c
 host/linux/syscall_filter.c
 host/linux/zygote.c
@@ -346,10 +344,13 @@ worker/darwin_aarch64.c
 [ios-worker]
 worker/ios_aarch64.c
 
-# The launcher holds the guest's host directories as DirFs (host/darwin/rootfs.h), and is built with the
-# core section for them.
-[macos-launcher]
-host/darwin/launcher.c
+# What starts and serves an instance on macOS (host/darwin/instance.h): vmia's part
+# (core/instance/launch.h), the supervisor, which holds the guest's host directories as DirFs
+# (host/darwin/rootfs.h), and the worker's start record.
+[macos-instance]
+host/darwin/launch.c
+host/darwin/worker_start.c
+host/posix/control.c
 host/darwin/instance.c
 host/darwin/process.c
 host/darwin/rootfs.c
@@ -365,6 +366,13 @@ host/posix/dialer_host.c
 host/posix/host_file.c
 host/posix/dir_fs.c
 host/darwin/unnamed.c
+
+# What Linux and macOS do alike for the command line (core/instance/launch.h): the state
+# directory's files (refactor/31-cli.md, section 6.1), and the commands that reach a running
+# instance through its control channel (host/posix/control.h).
+[launch-posix]
+host/posix/state_dir.c
+host/posix/launch_client.c
 
 # The command line every host shares (cli/command.h, refactor/31-cli.md): its syntax alone, with no
 # host in it. tests/cli builds it with what of core/ it fills in.
@@ -472,12 +480,9 @@ cli/install.c
 core/instance/run_spec.c
 core/util/debug_options.c
 
-[macos-cli]
-cli/vmia.c
-cli/images.c
-cli/instances.c
-cli/runtime_locate.c
-cli/gui.c
+# The macOS Wayland compositor (display/). No program links it since macOS's vmia became the shared
+# command: it comes back as --gui (RunSpec.gui; refactor/31-cli.md, section 4). Check B compiles it.
+[macos-display]
 display/wayland.c
 display/display_cocoa.m
 
@@ -548,7 +553,6 @@ worker/win32_aarch64.c
 # arch-x86_64 and shadow-x86_64: the worker and the host parts only it uses.
 [linux-x86_64]
 worker/linux_x86_64.c
-host/posix/state_dir.c
 host/linux/memory.c
 host/linux/window_memory.c
 host/linux/process_table.c

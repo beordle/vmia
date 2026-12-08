@@ -602,13 +602,9 @@ static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request
     if (request->operation == JOB_CHECKPOINT_RESTORED) {
         if (instance->restoring != sender) return EINVAL;
         instance->restoring = 0;
-        instance->restored = 1;
         return 0;
     }
-    if (request->operation == JOB_CHECKPOINT_REJECTED) {
-        instance->capture_rejected = 1;
-        return 0;
-    }
+    if (request->operation == JOB_CHECKPOINT_REJECTED) return 0;
     switch (request->operation) {
     case JOB_SERIAL_LIST:
         reply->serial_ports = instance->serial ? instance->serial->ports : 0;

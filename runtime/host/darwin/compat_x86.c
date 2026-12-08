@@ -2,6 +2,7 @@
 #include "core/guest.h"
 #include "core/mm/mm.h"
 #include "core/task/task.h"
+#include "core/util/debug_options.h"
 #include "engine/shadow/x86_64_internal.h"
 
 #include <pthread.h>
@@ -36,7 +37,7 @@ static pthread_once_t cpu_once = PTHREAD_ONCE_INIT;
 
 static void checked(uc_err error, const char *operation) {
     if (!error) return;
-    fprintf(stderr, "elfrun: x86 compatibility CPU %s: %s\n", operation, uc_strerror(error));
+    fprintf(stderr, "vmia: x86 compatibility CPU %s: %s\n", operation, uc_strerror(error));
     _exit(126);
 }
 
@@ -165,7 +166,7 @@ static CompatCpu *thread_cpu(void) {
     cpu = calloc(1, sizeof(*cpu));
     if (!cpu || pthread_setspecific(cpu_key, cpu)) _exit(126);
     checked(uc_open(UC_ARCH_X86, UC_MODE_32, &cpu->engine), "initialize");
-    cpu->trace = getenv("ELFRUN_COMPAT_TRACE") != NULL;
+    cpu->trace = debug_option("compat-trace") != NULL;
     uc_engine *engine = cpu->engine;
     checked(uc_mem_map_ptr(engine, gdt_address, PAGE_BYTES, UC_PROT_READ, cpu->gdt), "map guest GDT");
     write_gdt(cpu, NULL);
@@ -326,7 +327,7 @@ void darwin_x86_run_compat(X86ThreadState *state) {
     if (cpu->trace) {
         unsigned long slice = ++cpu->slices;
         if (slice <= 32 || slice % 1024 == 0)
-            fprintf(stderr, "elfrun: x86 compatibility slice %lu pc %#x -> %#x cs %#x eax %#x "
+            fprintf(stderr, "vmia: x86 compatibility slice %lu pc %#x -> %#x cs %#x eax %#x "
                     "interrupt %d result %s address %#llx\n", slice, start, pc, state->segment_selectors[1],
                     (unsigned)state->saved_rax, cpu->interrupted ? (int)cpu->interrupt : -1,
                     uc_strerror(result), (unsigned long long)cpu->signal.address);

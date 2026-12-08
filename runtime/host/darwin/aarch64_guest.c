@@ -32,7 +32,7 @@ static const char *check_program(const KernelProgram *program) {
 static int replace_program(KernelProgram *program) {
     const char *error = check_program(program);
     if (error) {
-        if (diagnostics.trace) dprintf(diagnostics.diagnostic_fd, "elfrun exec %s: %s\n", program->exec.path, error);
+        if (diagnostics.trace) dprintf(diagnostics.diagnostic_fd, "vmia exec %s: %s\n", program->exec.path, error);
         return -LINUX_ENOEXEC;
     }
     DarwinGuestSpace *space = fixed_native_space(kernel_current->process);
@@ -47,7 +47,7 @@ static int replace_program(KernelProgram *program) {
                                  program->exec.argv, program->exec.envc, program->exec.envp, &sp, &entry);
     if (error) {
         // The old program is gone: the process cannot go on.
-        dprintf(diagnostics.diagnostic_fd, "elfrun: %s\n", error);
+        dprintf(diagnostics.diagnostic_fd, "vmia: %s\n", error);
         darwin_host_end(125);
     }
     fixed_native_set_pending_exec(sp, entry);

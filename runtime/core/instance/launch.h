@@ -12,6 +12,11 @@
 
 #include <stddef.h>
 
+// What the program does when it is not the command line: a host whose workers are this same
+// executable, started anew (macOS: host/darwin/process.h), takes them here, before any word of the
+// command line is read. Returns the status a worker ended with, or -1 for the command line.
+int instance_role(int argc, char **argv);
+
 // Starts the instance `spec` describes, which run_spec_check passed, and stays with it: returns the status its first process
 // ended with, as a shell reports one (128 plus the signal for a death by signal), or does not
 // return and ends with that status. INSTANCE_FAILED when the instance could not start, with why

@@ -16,29 +16,25 @@ import subprocess
 import tempfile
 import time
 
-from suite import clean_environment, clean_instances, expect, require, run, runtime_launcher, start_instance
+from suite import clean_environment, expect, require, run, runtime_launcher
 
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
 BUN_SHA256 = '9bffe9599b2e3bde9fdbc3333e4c902833a97b8df077738e4f6b71c83e1c0475'
 CHECKSUMS = {3735928559: 2887542939, 123456789: 3047973205, 2654435769: 2089444392}
-CODE_STATS = re.compile(rb'^elfrun translated RWX writes=(\d+) invalidated_blocks=(\d+)$', re.M)
+CODE_STATS = re.compile(rb'^vmia translated RWX writes=(\d+) invalidated_blocks=(\d+)$', re.M)
 READY = b'BUN JSC READY'
 
 
 @contextmanager
 def macos_command(rootfs, worker, fixture):
-    with tempfile.TemporaryDirectory(prefix='elfrun-bun-', dir='/private/tmp') as temporary:
+    with tempfile.TemporaryDirectory(prefix='vmia-bun-', dir='/private/tmp') as temporary:
         directory = Path(temporary)
         for name in (fixture, 'jsc_jit_workload.mjs'):
             shutil.copy2(FIXTURES / name, directory)
-        control = directory / 'control.sock'
-        supervisors = []
-        try:
-            start_instance(worker, rootfs, control, supervisors, home=directory)
-            yield [worker, 'run', '--instance', control, '/usr/bin/bun'], f'/root/{fixture}'
-        finally:
-            clean_instances(supervisors)
+        # --debug shadow-stats: the engine's counters (CODE_STATS) on standard error.
+        yield ([worker, 'run', '--debug', 'shadow-stats', '--root', f'{rootfs}:ro', '-v', f'{directory}:/root',
+                '/usr/bin/bun'], f'/root/{fixture}')
 
 
 def run_timed(command, environment, phases, timeout=180):
@@ -84,7 +80,7 @@ def hot_checksum(seed, rounds):
 
 
 def check(command, fixture, translated, repeat, phases=False):
-    environment = clean_environment(ELFRUN_SYSCALL_STATS='1') if translated else clean_environment()
+    environment = clean_environment()
     expect(run([*command, '--version'], environment=environment), 0, b'1.3.10\n')
     expected_hot = {seed: hot_checksum(seed, 262144) for seed in CHECKSUMS} if phases else {}
     samples = []
@@ -122,7 +118,7 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument('--rootfs', type=Path, help='Alpine aarch64 rootfs with /usr/bin/bun')
     source.add_argument('--bun', type=Path, help='Bun ELF to run directly on native ARM64 Linux')
-    parser.add_argument('--worker', type=Path, help='reuse an existing macOS elfrun launcher')
+    parser.add_argument('--worker', type=Path, help='reuse an existing macOS vmia')
     parser.add_argument('--repeat', type=int, default=2)
     parser.add_argument('--phases', action='store_true', help='measure launch, DFG warmup and steady JIT throughput')
     parser.add_argument('--json', required=True, type=Path)

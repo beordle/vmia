@@ -750,6 +750,13 @@ int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) 
 
 int instance_list_devices(void) { return windows_audio_list_devices(); }
 
+// The workers are this executable, which wmain dispatches before the command line's main.
+int instance_role(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    return -1;
+}
+
 // %LOCALAPPDATA%\VMIA.
 const char *instance_default_state_dir(char *buffer, size_t size) {
     wchar_t wide[MAX_PATH];

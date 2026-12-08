@@ -3,12 +3,16 @@
 
 #include "../../core/guest.h"
 #include "core/task/image.h"
+#include "core/util/debug_options.h"
 #include "core/task/inprocess.h"
 #include "core/task/program.h"
 #include "window_memory.h"
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
+
+// The engine host's debugging switches (core/util/debug_options.h), for a worker's tables.
+extern const DebugOptionInfo fixed_native_debug_options[];
 
 // Loads `program` and its interpreter (`interpreter_file` NULL: none) from their files, through the
 // images the instance's processes share where they can (core/task/image.h).

@@ -22,6 +22,7 @@
 #include "shadow_share.h"
 #include "core/instance/instance.h"
 #include "core/instance/process_table.h"
+#include "core/util/debug_options.h"
 
 #include <errno.h>
 #include <libkern/OSCacheControl.h>
@@ -42,6 +43,15 @@
 #include <sys/ucontext.h>
 #include <time.h>
 #include <unistd.h>
+
+const DebugOptionInfo fixed_native_debug_options[] = {
+    {"shadow-stats", NULL, "print the engine's counters when a process ends"},
+    {"shadow-trace", NULL, "report what the engine translates"},
+    {"shadow-share", NULL, "with --debug window, an experiment: the instance's engines share their translations"},
+    {"shadow-unchecked", NULL, "check no page of translated code against the guest's writes"},
+    {"seccomp-trace", NULL, "report each system call a seccomp filter of the guest's blocks"},
+    {NULL, NULL, NULL},
+};
 
 enum {
     FN_GUARD_BYTES = 64 * 1024,
@@ -323,7 +333,7 @@ const char *fixed_native_install(DarwinGuestSpace *space, const ElfImage *progra
     // The checkpoint reservation's guest addresses are the host's, and a fixed-address program's are
     // low, where macOS keeps its own memory; a guest window holds one at its own addresses.
     if (program->fixed && darwin_space_identity(space))
-        return "checkpoint requires a PIE guest, or a guest window (ELFRUN_WINDOW)";
+        return "checkpoint requires a PIE guest, or a guest window (--debug window)";
     uint64_t mask = page - 1;
     size_t count = program->region_count + interpreter->region_count;
     GuestRegion *regions = calloc(count + 2, sizeof(*regions));
@@ -537,21 +547,21 @@ static size_t fixed_native_copy_out(void *backend, const GuestMemory *memory, co
 
 static void report_stats(void) {
     AArch64ShadowSpace *shadow = running_process()->shadow;
-    if (!shadow || (!engine.trace && !getenv("ELFRUN_SYSCALL_STATS"))) return;
+    if (!shadow || (!engine.trace && !debug_option("shadow-stats"))) return;
     const AArch64ShadowStats *stats = aarch64_shadow_stats(shadow);
     dprintf(engine.diagnostic_fd,
-            "elfrun fixed_native pages=%llu indirect_misses=%llu direct_patches=%llu syscalls=%llu\n",
+            "vmia fixed_native pages=%llu indirect_misses=%llu direct_patches=%llu syscalls=%llu\n",
             (unsigned long long)stats->translated_pages,
             (unsigned long long)stats->indirect_misses,
             (unsigned long long)stats->direct_patches,
             (unsigned long long)engine.syscalls);
-    dprintf(engine.diagnostic_fd, "elfrun reclaimed JIT banks=%llu\n",
+    dprintf(engine.diagnostic_fd, "vmia reclaimed JIT banks=%llu\n",
             (unsigned long long)stats->reclaimed_banks);
-    dprintf(engine.diagnostic_fd, "elfrun translated invalidated_blocks=%llu\n",
+    dprintf(engine.diagnostic_fd, "vmia translated invalidated_blocks=%llu\n",
             (unsigned long long)stats->invalidated_pages);
     char line[1024];
     aarch64_shadow_format_stats(shadow, line, sizeof(line));
-    dprintf(engine.diagnostic_fd, "elfrun shadow %s\n", line);
+    dprintf(engine.diagnostic_fd, "vmia shadow %s\n", line);
 }
 
 static _Noreturn void end_alone(DarwinThread *state, int signal);
@@ -560,7 +570,7 @@ static _Noreturn void end_alone(DarwinThread *state, int signal);
 // `linux_sig`, the host process with it unless the process ends alone.
 static void fatal_guest_stop(uint64_t guest_pc, uint64_t fault_addr, int linux_sig, const char *reason) __attribute__((noreturn));
 static void fatal_guest_stop(uint64_t guest_pc, uint64_t fault_addr, int linux_sig, const char *reason) {
-    dprintf(engine.diagnostic_fd, "elfrun: translated ARM64 stopped at %#llx (address %#llx): %s\n",
+    dprintf(engine.diagnostic_fd, "vmia: translated ARM64 stopped at %#llx (address %#llx): %s\n",
             (unsigned long long)guest_pc, (unsigned long long)fault_addr, reason);
     DarwinThread *state = running_thread();
     if (state && ends_alone(state->thread.task.process)) {
@@ -1060,7 +1070,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
 syscall_exit:
     if (engine.trace)
         dprintf(engine.diagnostic_fd,
-                "elfrun fixed_native syscall %llu(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) = %lld [tid=%d]\n",
+                "vmia fixed_native syscall %llu(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) = %lld [tid=%d]\n",
                 call.number, call.args[0], call.args[1], call.args[2], call.args[3],
                 call.args[4], call.args[5], result.value, state->thread.tid);
 
@@ -1257,7 +1267,7 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
         }
     }
     dprintf(engine.diagnostic_fd,
-            "elfrun: translated ARM64 stopped at %#llx (address %#llx): signal %d host_pc=%#lx esr=%#x\n",
+            "vmia: translated ARM64 stopped at %#llx (address %#llx): signal %d host_pc=%#lx esr=%#x\n",
             (unsigned long long)guest_pc, (unsigned long long)guest_addr, sig, (unsigned long)pc, esr);
     // A fault it cannot take ends a process that ends alone, at its safe point (deferred as a fault
     // its handler would take: the default action ends the process alone, HostProc.end_alone).
@@ -1286,8 +1296,8 @@ static void release_code(void *address, size_t size) { munmap(address, size); }
 
 // ---- Shared translations (engine/shadow/aarch64.h, "Shared translations"; shadow_share.h) ---------
 //
-// Compiled only: nothing of it has run on a Mac. Opt in with ELFRUN_SHADOW_SHARE=1, in a guest window
-// (ELFRUN_WINDOW), as the instance's processes' engines would share their banks: this process makes
+// Compiled only: nothing of it has run on a Mac. Opt in with --debug shadow-share, in a guest window
+// (--debug window), as the instance's processes' engines would share their banks: this process makes
 // them as its engine starts, and the engine's writes to them go through shadow_share.c. The engines
 // of other processes of the instance would get them by inheritance (a host fork keeps every mapping
 // of them) or as views (another engine of this process, darwin_shared_banks_view); neither is wired
@@ -1311,8 +1321,7 @@ static void write_code(void *destination, const void *source, size_t size) {
 // The instance's shared banks for the engines of this host process, NULL where they do not share:
 // only in a guest window (`space`'s, the first guest process's).
 static const ShadowSharedBanks *shared_banks_start(const DarwinGuestSpace *space) {
-    const char *setting = getenv("ELFRUN_SHADOW_SHARE");
-    if (!setting || strcmp(setting, "1") || !darwin_space_window(space)) return NULL;
+    if (!debug_option("shadow-share") || !darwin_space_window(space)) return NULL;
     // The process's instance is a local one (darwin_guest.c, shared_instance), whose first member
     // is the Instance.
     KernelLocalInstance *local = (KernelLocalInstance *)(void *)darwin_guest_process()->instance;
@@ -1390,7 +1399,7 @@ static const ExecHooks hooks = {
     .copy_out = fixed_native_copy_out,
 };
 
-// The engine's host for `self`'s memory: a guest window's (ELFRUN_WINDOW; window_memory.h) code,
+// The engine's host for `self`'s memory: a guest window's (--debug window; window_memory.h) code,
 // threads' x27 and SP, and faults.
 static void init_host(FixedProcess *self) {
     self->host = shadow_host;
@@ -1407,12 +1416,10 @@ static int start_engine(DarwinGuestSpace *space, pthread_mutex_t *lock, int diag
     pthread_cond_init(&engine.translated, NULL);
     engine.diagnostic_fd = diagnostic_fd;
     engine.trace = trace;
-    engine.seccomp_trace = getenv("ELFRUN_SECCOMP_TRACE") != NULL;
-    unsetenv("ELFRUN_SECCOMP_TRACE");
+    engine.seccomp_trace = debug_option("seccomp-trace") != NULL;
     self->threads = 1;
     engine.active = 1;
-    const char *watch_env = getenv("ELFRUN_CODE_WRITE_WATCH");
-    engine.watch_enabled = !watch_env || strcmp(watch_env, "0") != 0;
+    engine.watch_enabled = !debug_option("shadow-unchecked");
     shadow_host.watch = engine.watch_enabled;
     shadow_host.ended = end_at_safe_point;
     // A host that cannot generate code (host_abilities.h; iOS, or macOS without allow-jit) gives
@@ -1449,7 +1456,7 @@ static _Noreturn void run_main(DarwinThread *thread, uint64_t pc) {
     uintptr_t shadow = aarch64_shadow_enter_locked(engine.root.shadow, &thread->arch, pc);
     pthread_mutex_unlock(engine.lock);
     if (!shadow) {
-        dprintf(engine.diagnostic_fd, "elfrun: cannot translate continuation %#llx\n", (unsigned long long)pc);
+        dprintf(engine.diagnostic_fd, "vmia: cannot translate continuation %#llx\n", (unsigned long long)pc);
         darwin_host_end(125);
     }
     darwin_jit_write_protect(1);
@@ -1473,16 +1480,19 @@ static void checkpoint_thread_state(void *opaque, KernelTask *task, uint64_t *tl
     *clear_tid = thread->clear_tid;
 }
 
-static int checkpoint_published(void) {
+// The launcher's answer once the image is whole: CHECKPOINT_COMMIT (the snapshot is published and
+// the guest ends), CHECKPOINT_ABORT (the guest goes on: a snapshot that leaves it running), or 0
+// when the gate broke.
+static char checkpoint_published(void) {
     const char ready = CHECKPOINT_READY;
     ssize_t count;
     do { count = send(WORKER_CHECKPOINT_CONTROL_FD, &ready, 1, MSG_NOSIGNAL); } while (count < 0 && errno == EINTR);
     if (count != 1) return 0;
     char reply;
-    // A save signal can arrive again while the launcher is publishing the first image.
+    // A save request can arrive again while the launcher is publishing the first image.
     do { count = read(WORKER_CHECKPOINT_CONTROL_FD, &reply, 1); }
     while ((count < 0 && errno == EINTR) || (count == 1 && reply == CHECKPOINT_SAVE));
-    return count == 1 && reply == CHECKPOINT_COMMIT;
+    return count == 1 && (reply == CHECKPOINT_COMMIT || reply == CHECKPOINT_ABORT) ? reply : 0;
 }
 
 static void capture_checkpoint(int image) {
@@ -1505,12 +1515,18 @@ static void capture_checkpoint(int image) {
             snprintf(save.message, sizeof(save.message), "cannot write snapshot: %s",
                      strerror(stream_error ? stream_error : (int)status));
         } else {
-            // The launcher synced its image before agreeing to publish it.
-            if (checkpoint_published()) darwin_host_end(0);
+            // The client has the image whole before the launcher answers.
+            char answer = checkpoint_published();
+            if (answer == CHECKPOINT_COMMIT) darwin_host_end(0);
+            if (answer == CHECKPOINT_ABORT) {
+                kernel_snapshot_resume(&control);
+                kernel_current = NULL;
+                return;
+            }
             snprintf(save.message, sizeof(save.message), "publication was not confirmed, guest resumed");
         }
     }
-    dprintf(engine.diagnostic_fd, "elfrun: cannot checkpoint: %s\n", save.message);
+    dprintf(engine.diagnostic_fd, "vmia: cannot snapshot: %s\n", save.message);
     kernel_snapshot_resume(&control);
     kernel_current = NULL;
     darwin_guest_checkpoint_rejected();
@@ -1536,7 +1552,7 @@ int fixed_native_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entr
 
     DarwinThread *main_thread = NULL;
     if (allocate_thread_state(&engine.root, &main_thread)) {
-        dprintf(diagnostic_fd, "elfrun: cannot allocate fixed_native thread state\n");
+        dprintf(diagnostic_fd, "vmia: cannot allocate fixed_native thread state\n");
         return 125;
     }
     aarch64_set_guest_sp(&main_thread->arch, sp.value);
@@ -1595,7 +1611,7 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, pthread_mutex_t *lock, 
     int error = kernel_snapshot_restore(&restore, data, size);
     munmap(data, size);
     if (error || !threads.count) {
-        dprintf(diagnostic_fd, "elfrun: cannot restore checkpoint: %s\n", error ? restore.message : "no guest thread");
+        dprintf(diagnostic_fd, "vmia: cannot restore checkpoint: %s\n", error ? restore.message : "no guest thread");
         return 125;
     }
     kernel_snapshot_restore_release(&restore);
@@ -1703,7 +1719,7 @@ int fixed_native_load(KernelInprocessChild *child, KernelProgram *program) {
     kernel_program_release(program);
     *program = (KernelProgram){0};
     if (error) {
-        if (engine.trace) dprintf(engine.diagnostic_fd, "elfrun exec in-process: %s\n", error);
+        if (engine.trace) dprintf(engine.diagnostic_fd, "vmia exec in-process: %s\n", error);
         return -LINUX_ENOMEM;
     }
     self->first->pending_sp = sp;

@@ -117,6 +117,21 @@
 | Snapshots of a multi-process instance | The broker holds no guest state, but it does not coordinate snapshots yet: one process is saved, by its own control thread | 13-broker.md, section 9 |
 | Linux orphans end with pid 1 | As in a pid namespace, the instance ends when guest pid 1 does: the broker kills every member still running. Before the broker, orphans outlived pid 1 | Intended (13-broker.md, section 2) |
 
+### `vmia` on macOS (refactor/31-cli.md, step 4)
+
+Everything here is compiled only: nothing of the shared `vmia` has run on a Mac yet.
+
+| Gap | Now | Handling |
+| --- | --- | --- |
+| `--upper`, `-w` (also `exec -w`), a second `-v`, `-p`, `-d`, images, `vmia shell` | Refused with a message (`launch.c` `unsupported`, `run_spec_check`): the supervisor's mounts are the root, a writable `/root` and one more directory (`rootfs_config_from_spec`) | Give the Darwin supervisor core's mount table (overlay, any number of volumes) as the Linux broker has; then images and `vmia shell` follow |
+| `--gui`, `--audio` | Refused. `display/` (the Wayland compositor) is kept but not linked; the packaged VMIA.app (`runtime/legacy/`) still has both | Link the compositor into `vmia` behind `--gui` |
+| Snapshots need `--debug checkpointable` | A process that can be snapshotted cannot fork on Darwin (`darwin_guest_set_checkpointable`), so only a first process started that way can be; it makes no other process and takes no `exec` | Lift the fork restriction of checkpointable processes |
+| The x86-64 `vmia` does not restore | `worker/darwin_x86_64.c` refuses `restore` | — |
+| An instance name's socket path is at most 103 bytes | `$VMIA_HOME/run/NAME` is bound by its full path (Darwin has no `/proc/self/fd`) | A shorter `VMIA_HOME` |
+| A guest real-time signal that ends a process | The worker exits `128 + signal` (Darwin has no real-time signals to die of), which the supervisor reports as an exit, not a signal | — |
+| The standalone single-file macOS `vmia` | `build_standalone_macos.sh` (an embedded runtime) is gone with the old launcher; `vmia` must sit beside `ELFRuntimeWorker.app` | Embed the bundle again if a single file is wanted |
+| `bun_jsc.py` expects a `translated RWX writes=` counter | The Darwin engine's `--debug shadow-stats` prints `vmia translated invalidated_blocks=` only; the test fails there (it did before the change too, with an `elfrun` prefix) | Print the RWX write checks again, or check the counter the engine has |
+
 ## 文件
 
 | 问题 | 位置 | 处理 |
