@@ -538,6 +538,7 @@ static int darwin_getattrlist(const GuestHost *host, const DarwinHost *darwin,
         CMN_DEVID = 0x00000002,
         CMN_FSID = 0x00000004,
         CMN_OBJTYPE = 0x00000008,
+        CMN_OBJID = 0x00000020,
         CMN_OWNERID = 0x00008000,
         CMN_GRPID = 0x00010000,
         CMN_ACCESSMASK = 0x00020000,
@@ -545,7 +546,7 @@ static int darwin_getattrlist(const GuestHost *host, const DarwinHost *darwin,
         CMN_FILEID = 0x02000000,
         CMN_FULLPATH = 0x08000000,
         CMN_RETURNED_ATTRS = 0x80000000,
-        CMN_SUPPORTED = CMN_NAME | CMN_DEVID | CMN_FSID | CMN_OBJTYPE | CMN_OWNERID | CMN_GRPID |
+        CMN_SUPPORTED = CMN_NAME | CMN_DEVID | CMN_FSID | CMN_OBJTYPE | CMN_OBJID | CMN_OWNERID | CMN_GRPID |
                         CMN_ACCESSMASK | CMN_FLAGS | CMN_FILEID | CMN_FULLPATH | CMN_RETURNED_ATTRS,
         NOFOLLOW = 1,
         REPORT_FULLSIZE = 4,
@@ -596,7 +597,7 @@ static int darwin_getattrlist(const GuestHost *host, const DarwinHost *darwin,
     const uint32_t cmn = request.common & CMN_SUPPORTED;
     KernelStat st = {0};
     char fullpath[DARWIN_PATH_MAX] = {0};
-    if (cmn & (CMN_DEVID | CMN_FSID | CMN_OBJTYPE | CMN_OWNERID | CMN_GRPID | CMN_ACCESSMASK | CMN_FLAGS | CMN_FILEID))
+    if (cmn & (CMN_DEVID | CMN_FSID | CMN_OBJTYPE | CMN_OBJID | CMN_OWNERID | CMN_GRPID | CMN_ACCESSMASK | CMN_FLAGS | CMN_FILEID))
         error = kernel_file_stat(file, &st);
     if (!error && (cmn & (CMN_NAME | CMN_FULLPATH)))
         error = kernel_files_describe_file(files, guest_file_resource(file), fullpath, sizeof(fullpath));
@@ -631,6 +632,11 @@ static int darwin_getattrlist(const GuestHost *host, const DarwinHost *darwin,
         uint32_t objtype = vtypes[(st.mode >> 12) & 017];
         memcpy(out + pos, &objtype, sizeof(objtype));
         pos += sizeof(objtype);
+    }
+    if (cmn & CMN_OBJID) {
+        uint32_t objid[2] = {(uint32_t)st.ino, (uint32_t)(st.ino >> 32)};
+        memcpy(out + pos, objid, sizeof(objid));
+        pos += sizeof(objid);
     }
     if (cmn & CMN_OWNERID) {
         uint32_t uid = st.uid;
