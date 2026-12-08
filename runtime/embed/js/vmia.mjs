@@ -34,7 +34,9 @@
 // translates it into one more image (in another instance of the module, which runs nothing), and
 // aot() hands that to the instance that ran it, retire() the image it replaces. Where images and
 // modules are kept between runs is the embedder's (embed/web/store.mjs in a page), keyed by
-// translator() and the modules' digests.
+// translator() and the modules' digests. `aotModule(name, functions, state)` in load's second
+// argument, when there, hears of each module as it is instantiated ('instantiating', then
+// 'instantiated'): where a host that dies without a word died (embed/web/worker.mjs's trail).
 //
 //   const pending = vmia.aotPending();                 // in the instance that runs
 //   const built = translatorVmia.aotBuild(pending);    // anywhere: {index, modules: [{name, bytes}]}
@@ -287,14 +289,17 @@ export class Vmia {
       helper: this.#exports.vmia_aot_helper, op: this.#exports.vmia_aot_op, access: this.#exports.vmia_aot_access,
     }});
     // Instantiated at once where that is allowed (not on a page's main thread, for a large module).
+    const told = state => this.#output.aotModule?.(name, functions, state);
     const place = compiled => {
       const base = this.#table.grow(functions);
       try {
+        told('instantiating');
         new WebAssembly.Instance(compiled, imports(base));
+        told('instantiated');
         return base;
       } catch (error) {
         if (!(error instanceof RangeError)) throw error;
-        return WebAssembly.instantiate(compiled, imports(base)).then(() => base);
+        return WebAssembly.instantiate(compiled, imports(base)).then(() => (told('instantiated'), base));
       }
     };
     const ready = base => this.#exports.vmia_aot_ready(number, base);

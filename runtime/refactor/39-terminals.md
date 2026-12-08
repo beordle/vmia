@@ -175,6 +175,12 @@ IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运�
 也写，`globalThis.vmiaLastVisit` 是整条记录）。WebContent 进程被杀不会有 `pagehide`，所以最后一步
 就是崩之前做到的地方。
 
+第一次在 iPhone 上（同一天）：每次都停在 “code made ahead of time taken: 6 modules, 0 failed” 之后，
+没到 “shell started”，也就是 shell 的第一个时间片里：模块的实例化（`vmia.mjs` 的 `#aotLoad`，
+同步的 `new WebAssembly.Instance`），或者第一次跑映像里的块。所以 `vmia.mjs` 的 `load` 第二个参数
+可以带 `aotModule(name, functions, state)`，每个模块实例化之前和之后各说一次，记进 trail；
+`vmia.run` 之前记 “starting the shell”。
+
 再加两个开关把可疑的部分一个个拿掉：`?preload=off` 不在 shell 开始前取、编译全部发布的模块
 （块第一次要跑时再按模块取，`vmia.mjs` 本来就会），`?translate=off` 不开翻译器（第二个
 `vmia.wasm` 实例）。本地 Chromium 三种都 0.5 秒到提示符。iPhone 上的结果还没有。
