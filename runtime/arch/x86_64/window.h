@@ -25,7 +25,8 @@
 //     not emit) raise SIGILL.
 //   - Faults (arch/window.h): each access made while the mode has a guest register borrowed, or
 //     made a host address, gets a fault fixup that puts it back (window.c, Held). LEAVE keeps the
-//     guest's RSP in r11 for it, the one rewrite that costs instructions for its fixup. A chunked
+//     guest's RSP in r11 for it, the one rewrite that costs instructions for its fixup (but in the
+//     variants with window words below, which read [rbp] before they set RSP). A chunked
 //     window's table load for a stack pointer past the guest's 47 bits (mov rsp, r) faults in the
 //     table's guard with none, and ends the process; the CPU would fault at the stack's first use.
 //
@@ -48,6 +49,12 @@
 //     held in a window word meanwhile), loaded from the word and stored back where it may write it
 //     (x86_window_r15_plan). Faults: X86_RESTORE_HOLD and X86_RESTORE_UNBASE put back what these
 //     hold; the guest's r15 is its word until the instruction has run.
+// These hosts build an exception frame on the thread's stack right below RSP, so in both variants the
+// registers the mode borrows around an access to the guest's memory (ENTER, LEAVE, RSP as a value,
+// string instructions, XLAT, MOV moffs, MASKMOVDQU) wait in the window words (X86_WINDOW_WORD_HOLD*),
+// not in slots below the red zone as the GS and chunked windows keep them; RSP as a value runs on the
+// guest's RSP in one borrowed register and sets RSP from it, and LEAVE reads [rbp] into r11 while RSP
+// is the guest's, then sets RSP and RBP.
 
 #include <stdint.h>
 

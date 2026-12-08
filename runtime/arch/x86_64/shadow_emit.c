@@ -1347,15 +1347,21 @@ static void emit_far_rip_rel(X86Emit *e, const unsigned char *raw, const X86Deco
         emit_movabs(e, modrm_reg(d), target);
         return;
     }
-    // A load that sets a whole general register (but RSP): the register addresses it.
+    // A load that sets a whole general register (but RSP): the register addresses it, its guest
+    // value set aside as a scratch register's (emit_scratch_save) for the load's fixup, and not
+    // taken back: the load sets it. One store more than addressing with the register alone, which
+    // a fault there would find with the target in it, past the instruction's start.
     int legacy_prefix = 0;
     for (size_t i = 0; i < d->prefix_end; ++i) legacy_prefix |= x86_is_legacy_prefix(raw[i]);
     int whole_load = !d->has_vex && !legacy_prefix &&
                      ((d->map == 0 && d->opcode == 0x8bu) ||
                       (d->map == 1 && (d->opcode == 0xb6u || d->opcode == 0xb7u || d->opcode == 0xbeu || d->opcode == 0xbfu)));
     if (whole_load && modrm_reg(d) != 4) {
+        Scratch s = emit_scratch_save(e, d, modrm_reg(d), -1, 0);
         emit_movabs(e, modrm_reg(d), target);
+        emit_scratch_fixup(e, &s, 0);
         x86_emit_with_base(e, raw, d, modrm_reg(d));
+        emit_move_rsp(e, s.lowered);
         return;
     }
     unsigned tmp = pick_free_tmp(named_gprs(d), can_use_r8_r15(d));
