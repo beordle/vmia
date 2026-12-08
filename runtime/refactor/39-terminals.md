@@ -106,7 +106,7 @@ Linux 伪终端给的一样（`\r\n` 结尾，键入的回显）。
 | `runtime/embed/web/store.mjs` | IndexedDB 里的存放：模块和页面做的映像，按翻译器的摘要和内容的摘要（39-aot 第 10.3 节） |
 | `runtime/embed/js/vmia.mjs` | 和 Node 共用的嵌入方，没有页面专用的代码 |
 | `runtime/embed/web/serve.mjs` | 开发用的服务器，只用 Node：`application/wasm` 等类型，默认带 COOP/COEP（跨源隔离，`SharedArrayBuffer` 以后要用），`--no-isolation` 不带 |
-| `runtime/tools/build_web.sh ROOTFS OUT` | 把上面几样、xterm.js、`vmia.wasm`、ROOTFS 打成的 `rootfs.pack`，和它的预先翻译的代码（`rootfs.aot`、`rootfs.aot.d/*.wasm`、清单 `rootfs.aot.json`，`tools/aot_wasm_image.sh`，要 Node）放进一个静态目录，任何 web 服务器都能直接服务 |
+| `runtime/tools/build_web.sh ROOTFS OUT` | 把上面几样、xterm.js、`vmia.wasm`（去掉 DWARF 的 `.debug_*` 段，留下函数名，`tools/wasm_strip_debug.py`：8.4 MiB → 1.3 MiB，浏览器不用为调试信息留内存）、ROOTFS 打成的 `rootfs.pack`，和它的预先翻译的代码（`rootfs.aot`、`rootfs.aot.d/*.wasm`、清单 `rootfs.aot.json`，`tools/aot_wasm_image.sh`，要 Node）放进一个静态目录，任何 web 服务器都能直接服务 |
 | `tests/web/` | 检查 H：headless Chromium（Playwright，机器上有才跑） |
 | `runtime/embed/web/cloudflare/` | 放到 Cloudflare 上（6.3）：`deploy.sh WEB_DIR [DOMAIN]`，Worker `site.mjs` 从 R2 桶 `vmia-web` 服务这个静态目录 |
 
@@ -122,7 +122,7 @@ MIT 许可，ES 模块，不依赖别的包。
   里面有 npm 压缩包和每个文件的 SHA-256。
 - **许可证**：MIT，原文在 `LICENSE`（xterm）和 `LICENSE-addon-fit`，随页面一起发布（`vendor/xterm/`）。
 - **大小**：`xterm.mjs` 337 KiB（压缩前；gzip 后约 85 KiB），`xterm.css` 7 KiB，`addon-fit.mjs` 2 KiB。
-  相比 `vmia.wasm`（7.5 MiB）和 Alpine 的 `rootfs.pack`（8.8 MiB）可以忽略。
+  相比 `vmia.wasm`（发布的 1.3 MiB）和 Alpine 的 `rootfs.pack`（7.7 MiB）不算小，但只占页面内存的一小部分。
 - **不用 CDN**：页面离线、在内网、在任何静态服务器上都一样；版本不会在背后变；
   不向第三方泄露谁打开了页面。
 - **新依赖**：只是页面的，不进任何 worker，不进 C 代码。Playwright 只是测试用的机器工具，不进仓库。

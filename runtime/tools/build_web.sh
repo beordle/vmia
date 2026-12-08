@@ -42,7 +42,10 @@ out=$(CDPATH= cd -- "$2" && pwd)
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 
 sh "$runtime/tools/build_wasm.sh" "$out/.build"
-cp "$out/.build/vmia.wasm" "$out/vmia.wasm"
+# Without its DWARF (tools/wasm_strip_debug.py): a browser keeps the module's bytes as long as the
+# module; .build/vmia.wasm keeps it for a debugger. Before the code made ahead of time, which is for
+# this vmia.wasm.
+python3 "$runtime/tools/wasm_strip_debug.py" "$out/.build/vmia.wasm" "$out/vmia.wasm"
 python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
 pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$rootfs" "$out/rootfs.pack"
 rm -rf "$out/rootfs.aot" "$out/rootfs.aot.d" "$out/rootfs.aot.json"
