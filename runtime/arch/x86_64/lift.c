@@ -1,5 +1,5 @@
 // The x86-64 front end of the IR (lift.h): the block, operands, the flags, and the integer,
-// control-flow and string instructions. SSE is lift_sse.c's.
+// control-flow and string instructions. SSE is lift_sse.c's, the x87 lift_x87.c's.
 //
 // Every instruction keeps the precise-state order of ir.h by construction: its loads, stores and
 // EXIT_IFs are emitted as it reads and writes memory, and what it writes to the state waits in
@@ -916,7 +916,9 @@ static void lift_insn(Lift *l) {
         lift_write_reg(l, X86_RDX, v, bin(l, IR_SAR, a, C(l, lift_type(v), 8 * v - 1)));
         return;
     }
-    case 0x9b: return; // FWAIT: no x87 exception is ever pending
+    case 0x9b: case 0xd8: case 0xd9: case 0xda: case 0xdb: case 0xdc: case 0xdd: case 0xde: case 0xdf:
+        lift_x87(l); // FWAIT and the x87
+        return;
     case 0x9c: {
         IrValue f = rflags(l);
         push(l, lift_zext(l, f, lift_type(stack_size(l))));
@@ -1287,7 +1289,11 @@ static void lift_map1(Lift *l) {
             return;
         }
         if (modrm_op(l) == 7 && !d->has_66 && !l->rep) return; // CLFLUSH
-        if (lift_sse(l)) lift_unimplemented(l);              // LDMXCSR, STMXCSR; FXSAVE and the rest are not lifted
+        if (modrm_op(l) <= 1 && !d->has_66 && !l->rep) {       // FXSAVE, FXRSTOR
+            lift_fxsave(l, modrm_op(l));
+            return;
+        }
+        if (lift_sse(l)) lift_unimplemented(l); // LDMXCSR, STMXCSR; XSAVE and the rest are not lifted
         return;
     case 0x00: case 0x01: case 0x02: case 0x03: case 0x06: case 0x07: case 0x08: case 0x09: case 0x20: case 0x21:
     case 0x22: case 0x23: case 0x30: case 0x32: case 0x33: case 0x34: case 0x35:

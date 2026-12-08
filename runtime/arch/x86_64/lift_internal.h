@@ -2,7 +2,8 @@
 #define ELF_RUNTIME_ARCH_X86_64_LIFT_INTERNAL_H
 
 // What the parts of the x86-64 front end share (lift.c: the block, operands, the flags and the
-// integer instructions; lift_sse.c: SSE to SSE4.2, through the helper of sse.c).
+// integer instructions; lift_sse.c: SSE to SSE4.2, through the helper of sse.c; lift_x87.c: the
+// x87, through the helpers of x87.c).
 
 #include "cpu_state.h"
 #include "lift.h"
@@ -72,5 +73,9 @@ void lift_general(Lift *l);
 // lift_sse.c: 0 when it lifted the instruction (or ended the block with a trap), -1 when it is not
 // one of its.
 int lift_sse(Lift *l);
+
+// lift_x87.c: the x87 (D8..DF) and FWAIT, as lift_sse; FXSAVE (reg 0) and FXRSTOR (1) of 0F AE.
+int lift_x87(Lift *l);
+int lift_fxsave(Lift *l, unsigned reg);
 
 #endif
