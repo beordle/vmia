@@ -446,9 +446,6 @@ int kernel_unix_connect(KernelUnix *view, uint32_t ref, const KernelUnixName *na
             embryo->sndbuf = other->sndbuf;
             embryo->rcvbuf = other->rcvbuf;
             embryo->name = other->name; // getsockname of the accepted socket; it is not in the index
-            // An AF_INET one's says who connected and to what (core/net/socket.c, local_accept),
-            // still there when the connecting socket is gone.
-            if (self->name.kind == KERNEL_UNIX_NAME_INET) embryo->name = self->name;
             embryo->name_next = 0;
             uint32_t index = index_of(&op, embryo) + 1;
             if (other->accept_tail) op.area->endpoints[other->accept_tail - 1].next_embryo = index;
@@ -552,34 +549,29 @@ static int writable(const KernelUnixEndpoint *endpoint) {
     return endpoint->state != UNIX_LISTENING && (uint64_t)endpoint->sent * 4 <= endpoint->sndbuf;
 }
 
+uint32_t kernel_unix_ready(KernelUnixArea *area, const KernelUnixEndpoint *self) {
+    uint32_t mask = 0;
+    if (self->error) mask |= GUEST_EVENT_ERR;
+    if (self->shutdown == KERNEL_UNIX_SHUT_BOTH) mask |= GUEST_EVENT_HUP;
+    if (self->shutdown & KERNEL_UNIX_SHUT_RD) mask |= GUEST_EVENT_RDHUP | GUEST_EVENT_IN;
+    if (self->head || self->accept_head) mask |= GUEST_EVENT_IN;
+    int ready_out = writable(self);
+    if (self->type == KERNEL_UNIX_STREAM) {
+        if (self->state == UNIX_UNCONNECTED) mask |= GUEST_EVENT_HUP;
+    } else {
+        if (self->type == KERNEL_UNIX_SEQPACKET && self->state == UNIX_UNCONNECTED) mask |= GUEST_EVENT_HUP;
+        const KernelUnixEndpoint *peer = ready_out ? lookup(area, self->peer) : NULL;
+        if (peer && peer->state != UNIX_CLOSED && peer->peer != kernel_transport_ref(&(Op){.area = area}, self) &&
+            peer->queue_count > UNIX_DGRAM_QLEN)
+            ready_out = 0;
+    }
+    if (ready_out) mask |= GUEST_EVENT_OUT;
+    return mask;
+}
+
 int kernel_unix_poll_state(KernelUnix *view, uint32_t ref, uint32_t *ready,
                            uint32_t *read_generation, uint32_t *write_generation) {
-    kernel_ptable_lock_word(view->table, &view->area->lock);
-    KernelUnixEndpoint *self = lookup(view->area, ref);
-    int present = self && self->state != UNIX_CLOSED;
-    uint32_t mask = 0;
-    if (!present) mask = GUEST_EVENT_ERR | GUEST_EVENT_HUP;
-    else {
-        if (self->error) mask |= GUEST_EVENT_ERR;
-        if (self->shutdown == KERNEL_UNIX_SHUT_BOTH) mask |= GUEST_EVENT_HUP;
-        if (self->shutdown & KERNEL_UNIX_SHUT_RD) mask |= GUEST_EVENT_RDHUP | GUEST_EVENT_IN;
-        if (self->head || self->accept_head) mask |= GUEST_EVENT_IN;
-        int ready_out = writable(self);
-        if (self->type == KERNEL_UNIX_STREAM) {
-            if (self->state == UNIX_UNCONNECTED) mask |= GUEST_EVENT_HUP;
-        } else {
-            if (self->type == KERNEL_UNIX_SEQPACKET && self->state == UNIX_UNCONNECTED) mask |= GUEST_EVENT_HUP;
-            KernelUnixEndpoint *peer = ready_out ? lookup(view->area, self->peer) : NULL;
-            if (peer && peer->state != UNIX_CLOSED && peer->peer != ref && peer->queue_count > UNIX_DGRAM_QLEN)
-                ready_out = 0;
-        }
-        if (ready_out) mask |= GUEST_EVENT_OUT;
-        if (read_generation) *read_generation = atomic_load(&self->wake.in);
-        if (write_generation) *write_generation = atomic_load(&self->wake.out);
-    }
-    kernel_ptable_unlock_word(&view->area->lock);
-    *ready = mask;
-    return present;
+    return kernel_transport_poll_state(view, ref, ready, read_generation, write_generation);
 }
 
 uint32_t kernel_unix_poll(KernelUnix *view, uint32_t ref) {

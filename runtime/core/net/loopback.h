@@ -36,7 +36,11 @@ enum { // KernelLoopbackName.flags
     KERNEL_LOOPBACK_V6ONLY = 1u << 2,    // IPV6_V6ONLY: the IPv6 wildcard does not cover IPv4
     KERNEL_LOOPBACK_LISTENING = 1u << 3, // set by LISTEN
     KERNEL_LOOPBACK_PUBLISHED = 1u << 4, // set by BIND: `host` is a published host address
+    KERNEL_LOOPBACK_CLOSED = 1u << 5, // set by TIME_WAIT: a closed connection's name, until `expires`
 };
+
+// How long a connection that closed first holds its name (Linux's TCP_TIMEWAIT_LEN).
+#define KERNEL_LOOPBACK_TIME_WAIT_NS (INT64_C(60) * 1000000000)
 
 typedef struct {
     uint32_t id;       // 0: none
@@ -47,6 +51,7 @@ typedef struct {
     KernelNetSockaddr host;  // where the host socket is reached; port 0 until ATTACH
     KernelObjectId description; // lifetime of a guest binding, and the receive queue owner for UDP
     uint32_t endpoint; // a TCP listener's transport endpoint (core/net/transport.h), set by LISTEN; 0: a host one
+    int64_t expires;   // TIME_WAIT: when the name is free again (monotonic nanoseconds)
 } KernelLoopbackName;
 
 typedef enum {
@@ -73,6 +78,11 @@ typedef enum {
     KERNEL_LOOPBACK_PUBLISH,
     // name: id, 0 to start. 0 with *other the next name after it in id order, -ENOENT at the end.
     KERNEL_LOOPBACK_NEXT,
+    // name: id (0: a connection with no name of its own, an accepted one), guest, the REUSEADDR
+    // flag and expires. The name of a TCP connection that closed first stays taken until it
+    // expires, but to a bind that has SO_REUSEADDR as it had (Linux's TIME_WAIT); a connect does
+    // not reach it. 0, or -ENOBUFS with the table full of names that are not in TIME_WAIT.
+    KERNEL_LOOPBACK_TIME_WAIT,
 } KernelLoopbackOperation;
 
 enum { KERNEL_LOOPBACK_NAMES = 1024, KERNEL_LOOPBACK_PUBLISHED_PORTS = 32 };

@@ -3,6 +3,7 @@
 
 #include "loopback.h"
 #include "../linux_errno.h"
+#include "core/task/clock.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -84,8 +85,46 @@ static const KernelLoopbackName *publication(const KernelLoopbackTable *table, c
     return NULL;
 }
 
+// Names in TIME_WAIT that expired go.
+static void expire(KernelLoopbackTable *table) {
+    int64_t now = kernel_clock_monotonic_ns();
+    for (size_t i = 0; i < KERNEL_LOOPBACK_NAMES; ++i) {
+        KernelLoopbackName *held = &table->names[i];
+        if (held->id && (held->flags & KERNEL_LOOPBACK_CLOSED) && held->expires <= now) *held = (KernelLoopbackName){0};
+    }
+}
+
+// A free record, or the oldest one in TIME_WAIT (as Linux's tw buckets give way to new names).
+static KernelLoopbackName *free_slot(KernelLoopbackTable *table) {
+    KernelLoopbackName *oldest = NULL;
+    for (size_t i = 0; i < KERNEL_LOOPBACK_NAMES; ++i) {
+        KernelLoopbackName *held = &table->names[i];
+        if (!held->id) return held;
+        if ((held->flags & KERNEL_LOOPBACK_CLOSED) && (!oldest || held->expires < oldest->expires)) oldest = held;
+    }
+    if (oldest) *oldest = (KernelLoopbackName){0};
+    return oldest;
+}
+
+static int64_t time_wait(KernelLoopbackTable *table, const KernelLoopbackName *name) {
+    KernelLoopbackName *slot = name->id ? find(table, name->id) : NULL;
+    if (!slot) {
+        if (!(slot = free_slot(table))) return -LINUX_ENOBUFS;
+        *slot = (KernelLoopbackName){.id = table->next_id++, .protocol = KERNEL_LOOPBACK_TCP, .guest = name->guest};
+        if (!table->next_id) table->next_id = 1;
+    }
+    slot->flags = (uint8_t)((name->flags & KERNEL_LOOPBACK_REUSEADDR) | KERNEL_LOOPBACK_CLOSED);
+    slot->guest = name->guest;
+    slot->host = (KernelNetSockaddr){0};
+    slot->description = (KernelObjectId){0, 0};
+    slot->endpoint = 0;
+    slot->expires = name->expires;
+    return 0;
+}
+
 static int64_t bind_name(KernelLoopbackTable *table, KernelLoopbackName *name, KernelLoopbackName *other) {
     if (name->protocol != KERNEL_LOOPBACK_TCP && name->protocol != KERNEL_LOOPBACK_UDP) return -LINUX_EINVAL;
+    expire(table);
     name->flags &= KERNEL_LOOPBACK_REUSEADDR | KERNEL_LOOPBACK_REUSEPORT | KERNEL_LOOPBACK_V6ONLY;
     if (!name->guest.port) {
         int64_t error = ephemeral_port(table, name->protocol, &name->guest.port);
@@ -107,8 +146,9 @@ static int64_t bind_name(KernelLoopbackTable *table, KernelLoopbackName *name, K
             return -LINUX_EADDRINUSE;
         }
     }
-    if (!slot) return -LINUX_ENOBUFS;
+    if (!slot && !(slot = free_slot(table))) return -LINUX_ENOBUFS;
     name->host = (KernelNetSockaddr){0};
+    name->expires = 0;
     const KernelLoopbackName *rule = publication(table, name);
     if (rule) {
         name->host = rule->host;
@@ -220,6 +260,7 @@ int64_t kernel_loopback_apply(KernelLoopbackTable *table, KernelLoopbackOperatio
         return 0;
     case KERNEL_LOOPBACK_PUBLISH: return publish(table, name);
     case KERNEL_LOOPBACK_NEXT: return next_name(table, name->id, other);
+    case KERNEL_LOOPBACK_TIME_WAIT: return time_wait(table, name);
     default: return -LINUX_EINVAL;
     }
 }

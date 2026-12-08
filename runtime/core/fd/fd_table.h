@@ -186,6 +186,11 @@ typedef struct KernelFileOps {
     // For shared descriptions, atomically apply the selected fields and return the current state.
     // An enable only records the fd when it changes from off to on.
     void (*async_state)(void *obj, GuestFileAsync *state, unsigned fields);
+    // A file that may send its own signal-driven I/O (a TCP socket of the instance's loopback,
+    // core/net/inet_local.h): told of its open file's owner, signal and O_ASYNC as fcntl changes them
+    // (`state`; NULL only asks), it returns 1 while it signals for itself, and the host does not
+    // watch it (core/fd/fasync.c). Optional.
+    int (*async_changed)(void *obj, const GuestFileAsync *state);
     int (*stat)(void *obj, KernelStat *out);
     // How coarse the file's change and modification times are, in nanoseconds: a write that comes
     // that long after the last change gets a later time (what core/task/image.h relies on to know a

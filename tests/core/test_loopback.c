@@ -205,6 +205,46 @@ static void check_proc(void) {
     free(tcp6);
 }
 
+// TIME_WAIT: a closed connection's name stays taken for a bind but one with SO_REUSEADDR as it had,
+// until it expires; a connect does not reach it; a connection with no name gets one.
+static void check_time_wait(void) {
+    reset();
+    int64_t result, later = INT64_MAX;
+    KernelLoopbackName closed = bind_name(KERNEL_LOOPBACK_TCP, ipv4(127, 0, 0, 1, 70), KERNEL_LOOPBACK_REUSEADDR, 0, &result);
+    closed.expires = later;
+    CHECK_EQ(apply(KERNEL_LOOPBACK_TIME_WAIT, &closed, NULL), 0);
+    bind_name(KERNEL_LOOPBACK_TCP, ipv4(127, 0, 0, 1, 70), 0, 0, &result);
+    CHECK_EQ(result, -LINUX_EADDRINUSE);
+    KernelLoopbackName again = bind_name(KERNEL_LOOPBACK_TCP, ipv4(127, 0, 0, 1, 70), KERNEL_LOOPBACK_REUSEADDR, 0, &result);
+    CHECK_EQ(result, 0);
+    CHECK_EQ(apply(KERNEL_LOOPBACK_LISTEN, &again, NULL), 0);
+    CHECK_EQ(apply(KERNEL_LOOPBACK_UNBIND, &again, NULL), 0);
+    KernelLoopbackName to = {.protocol = KERNEL_LOOPBACK_TCP, .guest = ipv4(127, 0, 0, 1, 70)}, found;
+    CHECK_EQ(apply(KERNEL_LOOPBACK_CONNECT, &to, &found), -LINUX_ECONNREFUSED);
+    // Without SO_REUSEADDR when it closed: no bind gets it.
+    KernelLoopbackName accepted = {.guest = ipv4(127, 0, 0, 1, 71), .expires = later};
+    CHECK_EQ(apply(KERNEL_LOOPBACK_TIME_WAIT, &accepted, NULL), 0);
+    bind_name(KERNEL_LOOPBACK_TCP, ipv4(127, 0, 0, 1, 71), KERNEL_LOOPBACK_REUSEADDR, 0, &result);
+    CHECK_EQ(result, -LINUX_EADDRINUSE);
+    // Expired: free.
+    KernelLoopbackName old = {.guest = ipv4(127, 0, 0, 1, 72), .expires = 0};
+    CHECK_EQ(apply(KERNEL_LOOPBACK_TIME_WAIT, &old, NULL), 0);
+    bind_name(KERNEL_LOOPBACK_TCP, ipv4(127, 0, 0, 1, 72), 0, 0, &result);
+    CHECK_EQ(result, 0);
+    // A full table: the oldest TIME_WAIT name gives way to a bind.
+    reset();
+    for (int index = 0; index < KERNEL_LOOPBACK_NAMES; ++index) {
+        KernelLoopbackName name = {.guest = ipv4(127, 0, 1, 1, (uint16_t)(1000 + index)), .expires = later - KERNEL_LOOPBACK_NAMES + index};
+        CHECK_EQ(apply(KERNEL_LOOPBACK_TIME_WAIT, &name, NULL), 0);
+    }
+    bind_name(KERNEL_LOOPBACK_TCP, ipv4(127, 0, 0, 1, 73), 0, 0, &result);
+    CHECK_EQ(result, 0);
+    bind_name(KERNEL_LOOPBACK_TCP, ipv4(127, 0, 1, 1, 1000), 0, 0, &result);
+    CHECK_EQ(result, 0); // the oldest went
+    bind_name(KERNEL_LOOPBACK_TCP, ipv4(127, 0, 1, 1, 1002), 0, 0, &result);
+    CHECK_EQ(result, -LINUX_EADDRINUSE);
+}
+
 int main(void) {
     table = malloc(sizeof(*table));
     if (!table) return 1;
@@ -213,6 +253,7 @@ int main(void) {
     check_connect();
     check_publish();
     check_proc();
+    check_time_wait();
     free(table);
     return check_result();
 }
