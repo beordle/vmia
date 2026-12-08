@@ -5,11 +5,16 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+extern char **environ;
 
 static void host_svc80(const uint64_t args[8], int64_t num,
                        uint64_t *out_x0, uint64_t *out_x1, int *out_carry) {
@@ -499,6 +504,42 @@ static void set_bsd_result(AArch64ThreadState *state, uint64_t x0, uint64_t x1, 
     else state->saved_nzcv &= ~UINT64_C(0x20000000);
 }
 
+static int reexec_under_vtrace(const char *path, char *const *guest_argv, char *const *guest_envp) {
+    char self_path[PATH_MAX];
+    uint32_t self_sz = sizeof(self_path);
+    if (_NSGetExecutablePath(self_path, &self_sz) != 0) return -ENOENT;
+
+    size_t gargc = 0;
+    if (guest_argv) {
+        while (guest_argv[gargc] != NULL) gargc++;
+    }
+    char **new_argv = calloc(gargc + 10, sizeof(char *));
+    if (!new_argv) return -ENOMEM;
+
+    size_t idx = 0;
+    new_argv[idx++] = self_path;
+    if (g_vtrace.opts.quiet) new_argv[idx++] = "-q";
+    char port_buf[16];
+    if (g_vtrace.opts.gdb_port > 0) {
+        snprintf(port_buf, sizeof(port_buf), "%d", g_vtrace.opts.gdb_port);
+        new_argv[idx++] = "--gdb";
+        new_argv[idx++] = port_buf;
+    }
+    if (gargc > 0 && guest_argv[0]) {
+        new_argv[idx++] = "--argv0";
+        new_argv[idx++] = guest_argv[0];
+    }
+    new_argv[idx++] = "--";
+    new_argv[idx++] = (char *)path;
+    for (size_t k = 1; k < gargc; ++k) new_argv[idx++] = guest_argv[k];
+    new_argv[idx] = NULL;
+
+    execve(self_path, new_argv, guest_envp ? guest_envp : environ);
+    int err = errno;
+    free(new_argv);
+    return -err;
+}
+
 void vtrace_handle_darwin_svc(AArch64ThreadState *state, uint64_t pc) {
     (void)pc;
     int64_t raw_num = (int64_t)state->saved_x[16];
@@ -706,6 +747,46 @@ void vtrace_handle_darwin_svc(AArch64ThreadState *state, uint64_t pc) {
         set_bsd_result(state, 0, 0, 0);
         log_syscall(num, args, 0, 0, 0, "intercept");
         return;
+    }
+
+    if (num == 59) { // execve: re-exec under vtrace_darwin so tracing continues!
+        const char *path = (const char *)(uintptr_t)args[0];
+        char *const *gargv = (char *const *)(uintptr_t)args[1];
+        char *const *genvp = (char *const *)(uintptr_t)args[2];
+        if (!path) {
+            set_bsd_result(state, EFAULT, 0, 1);
+            log_syscall(num, args, EFAULT, 1, 0, NULL);
+            return;
+        }
+        log_syscall(num, args, 0, 0, 0, "follow exec");
+        int rc = reexec_under_vtrace(path, gargv, genvp);
+        set_bsd_result(state, (uint64_t)(-rc), 0, 1);
+        log_syscall(num, args, (uint64_t)(-rc), 1, 0, "follow exec failed");
+        return;
+    }
+
+    if (num == 244 && args[1] >= 0x10000 && args[2] >= 0x10000) { // posix_spawn
+        const uint64_t *desc = (const uint64_t *)(uintptr_t)args[2];
+        uint64_t attr_size = desc[0];
+        uint64_t attr_addr = desc[1];
+        if (attr_size >= 2 && attr_addr >= 0x10000) {
+            uint16_t psa_flags = *(const uint16_t *)(uintptr_t)attr_addr;
+            if (psa_flags & POSIX_SPAWN_SETEXEC) {
+                const char *path = (const char *)(uintptr_t)args[1];
+                char *const *gargv = (char *const *)(uintptr_t)args[3];
+                char *const *genvp = (char *const *)(uintptr_t)args[4];
+                if (g_vtrace.opts.trace_enabled && !g_vtrace.opts.quiet) {
+                    char q[160];
+                    format_escaped_str(q, sizeof(q), path, 120);
+                    dprintf(g_vtrace.opts.trace_fd,
+                            "posix_spawn(%s, POSIX_SPAWN_SETEXEC) = 0 [follow exec]\n", q);
+                }
+                int rc = reexec_under_vtrace(path, gargv, genvp);
+                set_bsd_result(state, (uint64_t)(-rc), 0, 1);
+                log_syscall(num, args, (uint64_t)(-rc), 1, 0, "follow exec failed");
+                return;
+            }
+        }
     }
 
     if (num == 46) { // sigaction
