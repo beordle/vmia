@@ -1,0 +1,353 @@
+#ifndef ELF_RUNTIME_CORE_NET_TRANSPORT_H
+#define ELF_RUNTIME_CORE_NET_TRANSPORT_H
+
+// The instance's local transport (refactor/38-loopback.md): the endpoints of its own sockets in its
+// shared memory, their receive and accept queues, what their senders are charged for what they
+// queued, and the wake points their waiters sleep on (core/event/wake.h). The naming front ends sit
+// on top: AF_UNIX (core/net/unix.c: names, credentials, files in flight) and, for the instance's
+// loopback network, AF_INET (refactor/38-loopback.md). A front end decides what a send or a receive
+// means; the transport keeps the records, their lifetimes and the bytes.
+//
+// The area is pointer-free: an endpoint is named by a reference (`index + 1 | generation << 16`)
+// that a reused slot does not answer to, and every other record by its index plus one (0 is
+// none). One lock word guards it all (kernel_ptable_lock_word), held while records change and
+// while bytes move between a queue and the caller's memory, never across a sleep or a host call;
+// waking the waiters of a change (core/event/wake.h) comes after it is released.
+
+#include "core/instance/instance_limits.h"
+#include "core/net/socket_options.h"
+#include "core/instance/process_table.h"
+#include "core/event/wake.h"
+#include "core/task/clock.h"
+#include "core/types.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+enum {
+    KERNEL_UNIX_STREAM = 1,
+    KERNEL_UNIX_DGRAM = 2,
+    KERNEL_UNIX_SEQPACKET = 5,
+    KERNEL_UNIX_PATH = 108,          // sun_path
+    KERNEL_UNIX_SCM_MAX = 253,       // SCM_MAX_FD: files in one message
+    KERNEL_UNIX_AREA_MAGIC = 0x58554b45, // "EKUX"
+    KERNEL_UNIX_AREA_VERSION = 6,
+};
+
+// shutdown(2)'s bits, as Linux keeps them (RCV_SHUTDOWN, SEND_SHUTDOWN).
+enum { KERNEL_UNIX_SHUT_RD = 1, KERNEL_UNIX_SHUT_WR = 2, KERNEL_UNIX_SHUT_BOTH = 3 };
+
+// Flags of send and receive, Linux's values.
+enum {
+    KERNEL_UNIX_MSG_PEEK = 0x2,
+    KERNEL_UNIX_MSG_TRUNC = 0x20,
+    KERNEL_UNIX_MSG_CTRUNC = 0x8,
+};
+
+// An endpoint's state.
+typedef enum {
+    KERNEL_TRANSPORT_UNCONNECTED = 0,
+    KERNEL_TRANSPORT_LISTENING,
+    KERNEL_TRANSPORT_CONNECTED,
+    KERNEL_TRANSPORT_EMBRYO,  // on a listener's accept queue
+    KERNEL_TRANSPORT_CLOSED,  // released: kept only while messages it sent are queued (charged)
+} KernelTransportState;
+
+// ---- What AF_UNIX's messages carry (core/net/unix.c) ------------------------------------------
+
+typedef struct {
+    int32_t pid;
+    uint32_t uid, gid;
+} KernelUnixCredentials;
+
+// INET: the name of an AF_INET endpoint (core/net/socket.c), which no AF_UNIX address can spell.
+enum { KERNEL_UNIX_NAME_NONE, KERNEL_UNIX_NAME_PATH, KERNEL_UNIX_NAME_ABSTRACT, KERNEL_UNIX_NAME_INET };
+
+// A socket's name, as sockaddr_un holds it after the family: `length` bytes of `bytes` (an
+// abstract name starts with its NUL; a path name ends with one, as getsockname shows it).
+typedef struct {
+    uint8_t kind;
+    uint8_t length;
+    uint16_t reserved;
+    uint32_t reserved2;
+    uint64_t device, inode; // PATH: the node it is bound to, what connect finds it by
+    char bytes[KERNEL_UNIX_PATH + 1];
+} KernelUnixName;
+
+// A file in flight.
+enum {
+    KERNEL_UNIX_RIGHT_ENDPOINT = 1,
+    KERNEL_UNIX_RIGHT_HANDLE = 2,
+    KERNEL_UNIX_RIGHT_SOCKET = 3,
+    KERNEL_UNIX_RIGHT_TMPFS = 4,
+    KERNEL_UNIX_RIGHT_EVENT = 5,
+    KERNEL_UNIX_RIGHT_FIFO = 6,
+    // A file that is nothing but what it is and its status flags (core/fd/shared_status.h).
+    KERNEL_UNIX_RIGHT_STATUS = 7,
+};
+typedef struct {
+    uint8_t kind;
+    uint8_t maker;       // STATUS: what makes the file again (KERNEL_REMADE_BY_*)
+    uint8_t reserved[2];
+    uint32_t open_flags; // the open file's status flags (O_ACCMODE, O_APPEND, O_NONBLOCK)
+    uint32_t endpoint;   // ENDPOINT: the socket
+    // HANDLE, STATUS: the mount whose file system opened it (kernel_files_mount_key), or 0
+    uint32_t mount;
+    int64_t hold;               // HANDLE: the broker's hold (core/instance/broker.h)
+    // The open file description the file is, which the queue holds a reference to while the right
+    // is in flight: every instance-backed object's, and a host file's (HANDLE) whose description is
+    // the instance's (KernelFileOps.description); {0, 0} for none.
+    KernelObjectId description;
+    uint64_t identity; // STATUS: what the file is, where its description does not say (KernelFileOps.share)
+} KernelUnixRight;
+
+// ---- The shared records -----------------------------------------------------------------------
+
+typedef struct {
+    uint16_t generation;
+    uint8_t type;      // KERNEL_UNIX_STREAM ...; 0: a free slot
+    uint8_t state;     // KernelTransportState
+    uint8_t shutdown;  // KERNEL_UNIX_SHUT_*
+    uint8_t passcred;  // SO_PASSCRED
+    uint8_t queued;    // an embryo on its listener's accept queue
+    uint8_t gc;        // AF_UNIX's collector's marks
+    int32_t error;     // a pending error (positive errno): SO_ERROR, the next read's ECONNRESET
+    uint32_t peer;     // a reference, 0 for none
+    uint32_t listener; // EMBRYO: the listener it waits on
+    uint32_t peercred; // peer_credentials are set
+    KernelUnixCredentials peer_credentials; // SO_PEERCRED
+    KernelUnixCredentials credentials;      // its own, captured at socketpair, listen and connect
+    uint32_t sndbuf, rcvbuf;
+    int32_t receive_low_water;
+    KernelSocketLinger linger;
+    KernelTimeval receive_timeout, send_timeout;
+    uint32_t sent;     // bytes charged to it for its messages still queued somewhere
+    uint32_t charged;  // how many of those messages
+    uint32_t head, tail; // its receive queue (message index + 1)
+    uint32_t queue_bytes, queue_count;
+    uint32_t accept_head, accept_tail, accept_count, backlog; // embryos (endpoint index + 1)
+    uint32_t next_embryo;
+    uint32_t holds;    // its first hold (index + 1)
+    uint32_t holders;  // the sum of its holds' counts: open file descriptions of it
+    uint32_t inflight; // rights in flight that name it
+    uint32_t gc_count;
+    uint32_t name_next; // the next endpoint (index + 1) in its name bucket
+    uint32_t next_free;
+    // An AF_INET endpoint's: the open file description that holds it (kernel_transport_own), whose
+    // end releases it; {0, 0} for an AF_UNIX one, which its processes hold.
+    KernelObjectId owner;
+    KernelUnixName name;
+    KernelWakePoint wake;
+} KernelTransportEndpoint;
+
+typedef struct {
+    uint32_t next;
+    uint32_t length;   // data bytes
+    uint32_t offset;   // bytes a stream reader took already
+    uint32_t first, last; // chunks (index + 1)
+    uint32_t sender;   // a reference, kept alive while the message is (KernelTransportEndpoint.charged)
+    uint32_t charge;   // what it costs its sender's buffer
+    uint32_t rights;   // AF_UNIX: its first right (index + 1)
+    uint32_t right_count;
+    uint32_t has_credentials;
+    KernelUnixCredentials credentials;
+} KernelTransportMessage;
+
+typedef struct {
+    uint32_t next;
+    uint32_t uid; // whose in-flight count it is on
+    KernelUnixRight right;
+} KernelUnixRightRecord;
+
+typedef struct {
+    uint32_t next;   // the endpoint's next hold, or the next free one
+    uint32_t endpoint; // index + 1
+    int32_t pid;
+    uint32_t count;
+} KernelTransportHold;
+
+typedef struct {
+    uint32_t uid;
+    uint32_t inflight;
+} KernelUnixUser;
+
+typedef struct {
+    uint32_t magic, version;
+    _Atomic uint32_t lock;
+    uint32_t autobind;     // the last autobind name handed out
+    uint32_t endpoints_used, messages_used, chunks_used, rights_used, holds_used; // never used beyond
+    uint32_t free_endpoint, free_message, free_chunk, free_right, free_hold;
+    uint32_t endpoint_rights; // rights in flight that are endpoints: when the collector may help
+    uint32_t release;      // broker holds to let go of, chained through their records (index + 1)
+    uint32_t reserved;
+    uint32_t names[KERNEL_UNIX_NAME_BUCKETS];
+    KernelUnixUser users[KERNEL_UNIX_USERS];
+    KernelTransportEndpoint endpoints[KERNEL_UNIX_ENDPOINTS];
+    KernelTransportMessage messages[KERNEL_UNIX_MESSAGES];
+    uint32_t chunk_next[KERNEL_UNIX_CHUNKS];
+    KernelUnixRightRecord rights[KERNEL_UNIX_RIGHTS];
+    KernelTransportHold hold_records[KERNEL_UNIX_HOLDS];
+} KernelTransportArea;
+
+// The queued bytes, in chunks.
+typedef struct {
+    unsigned char chunks[KERNEL_UNIX_CHUNKS][KERNEL_UNIX_CHUNK];
+} KernelTransportData;
+
+// ---- A process's view -------------------------------------------------------------------------
+
+typedef struct KernelTransport {
+    KernelTransportArea *area;
+    KernelTransportData *data;
+    KernelProcessTable *table; // who holds the lock (its `self`), and who is alive
+    KernelWake *wake;
+    const KernelBlockHooks *block; // optional host-owned syscall lock
+    // What epolls hear of an endpoint's change, after the area's lock is let go: each changed
+    // endpoint with its events (`epoll_changed`, the shared epolls that watch it), and once any
+    // change at all (`epoll_wake`, for what still waits on every change in the instance).
+    KernelWakePoint *epoll_wake;
+    void (*epoll_changed)(void *context, uint32_t endpoint, uint32_t events);
+    struct KernelObjects *objects;
+    void (*reap_descriptions)(void *context, unsigned retired_rights);
+    // Lets go of a broker hold whose right is dropped (a queue emptied unread, a dead process's
+    // sockets); NULL where no host file travels.
+    int (*release_hold)(void *context, int64_t hold);
+    void *context;
+    // AF_UNIX's guest side's process-local state (core/net/unix_socket.c): one entry for each
+    // endpoint this process has open files of, under its own lock.
+    struct KernelUnixLocal *locals;
+    KernelMutex locals_lock;
+} KernelTransport;
+
+// Memory the caller's bytes are in, or go to: host addresses, valid while the call runs.
+typedef struct {
+    void *base;
+    size_t length;
+} KernelTransportIovec;
+
+// Formats zeroed memory (zeroed is already empty but for its magic; core/instance/instance.h,
+// "Zeroed is empty"), and checks another's.
+void kernel_transport_format(KernelTransportArea *area);
+int kernel_transport_check(const KernelTransportArea *area);
+void kernel_transport_attach(KernelTransport *view, KernelTransportArea *area, KernelTransportData *data,
+                             KernelProcessTable *table, KernelWake *wake);
+
+// Holds of an endpoint by process: one more open file description of `ref` in process `pid` (fork:
+// the child's, before it runs), and one fewer: the last one closes the endpoint unless files in
+// flight still name it. Whether process `pid` holds `ref`.
+int kernel_transport_hold(KernelTransport *view, uint32_t ref, int32_t pid);
+void kernel_transport_drop(KernelTransport *view, uint32_t ref, int32_t pid);
+int kernel_transport_held(KernelTransport *view, uint32_t ref, int32_t pid);
+// Its wake point, for as long as the caller holds it; NULL for a stale reference.
+KernelWakePoint *kernel_transport_point(KernelTransport *view, uint32_t ref);
+unsigned kernel_transport_type(KernelTransport *view, uint32_t ref);
+// Whether the endpoint `id` names (a reference as an object id) is open.
+int kernel_transport_live(KernelTransport *view, KernelObjectId id);
+// Process `pid` is gone: its holds go, and what only it held closes.
+void kernel_transport_process_gone(KernelTransport *view, int32_t pid);
+// How many endpoints are in use (for tests and /proc).
+unsigned kernel_transport_count(KernelTransport *view);
+
+// An AF_INET endpoint (refactor/38-loopback.md, section 3) is held by its open file description,
+// not by processes: kernel_transport_own moves the hold of process `pid` (the one that made it) to
+// `owner`; kernel_transport_disown lets the description's hold go (its last close); and
+// kernel_transport_sweep_owners lets go of every endpoint whose description ended without a close
+// (its processes died), as view->objects says.
+enum { KERNEL_TRANSPORT_OWNER_PID = -1 };
+int kernel_transport_own(KernelTransport *view, uint32_t ref, int32_t pid, KernelObjectId owner);
+void kernel_transport_disown(KernelTransport *view, uint32_t ref);
+void kernel_transport_sweep_owners(KernelTransport *view);
+
+// ---- For the front ends: one operation under the lock -------------------------------------------
+
+typedef struct {
+    KernelTransport *view;
+    KernelTransportArea *area;
+    uint64_t in[KERNEL_UNIX_ENDPOINTS / 64], out[KERNEL_UNIX_ENDPOINTS / 64];
+    uint16_t closing[KERNEL_UNIX_ENDPOINTS]; // endpoints whose last reference went
+    unsigned closing_count;
+    int collect; // an endpoint closed while endpoints are in flight (AF_UNIX's collector)
+    unsigned retired_rights;
+} KernelTransportOp;
+
+// Takes the area's lock. kernel_transport_end finishes what closed, lets the lock go, then lets go
+// of the broker holds that were dropped and wakes whoever waits for what changed.
+void kernel_transport_begin(KernelTransportOp *op, KernelTransport *view);
+void kernel_transport_end(KernelTransportOp *op);
+
+static inline unsigned kernel_transport_index(const KernelTransportOp *op, const KernelTransportEndpoint *endpoint) {
+    return (unsigned)(endpoint - op->area->endpoints);
+}
+static inline uint32_t kernel_transport_ref(const KernelTransportOp *op, const KernelTransportEndpoint *endpoint) {
+    return (uint32_t)endpoint->generation << 16 | (kernel_transport_index(op, endpoint) + 1);
+}
+// The endpoint `ref` names, released or not; NULL for a stale reference.
+KernelTransportEndpoint *kernel_transport_lookup(KernelTransportArea *area, uint32_t ref);
+// A live endpoint: not released.
+static inline KernelTransportEndpoint *kernel_transport_open(KernelTransportOp *op, uint32_t ref) {
+    KernelTransportEndpoint *endpoint = kernel_transport_lookup(op->area, ref);
+    return endpoint && endpoint->state != KERNEL_TRANSPORT_CLOSED ? endpoint : NULL;
+}
+// The endpoint's readers (`in`) or writers (`out`) are woken at the operation's end.
+static inline void kernel_transport_wake_in(KernelTransportOp *op, const KernelTransportEndpoint *endpoint) {
+    unsigned index = kernel_transport_index(op, endpoint);
+    op->in[index / 64] |= (uint64_t)1 << (index % 64);
+}
+static inline void kernel_transport_wake_out(KernelTransportOp *op, const KernelTransportEndpoint *endpoint) {
+    unsigned index = kernel_transport_index(op, endpoint);
+    op->out[index / 64] |= (uint64_t)1 << (index % 64);
+}
+
+// Takes a record from its free list, or one never used. 0 when there is none.
+uint32_t kernel_transport_take(uint32_t *free_list, uint32_t *used, uint32_t capacity,
+                               uint32_t *(*next)(KernelTransportArea *, uint32_t), KernelTransportArea *area);
+
+KernelTransportEndpoint *kernel_transport_new_endpoint(KernelTransportOp *op, unsigned type);
+void kernel_transport_free_endpoint(KernelTransportOp *op, KernelTransportEndpoint *endpoint);
+
+KernelTransportHold *kernel_transport_find_hold(KernelTransportOp *op, KernelTransportEndpoint *endpoint, int32_t pid,
+                                                uint32_t **link_out);
+int kernel_transport_add_hold(KernelTransportOp *op, KernelTransportEndpoint *endpoint, int32_t pid);
+// Takes `count` of process `pid`'s holds (all of them when `count` is 0).
+void kernel_transport_drop_hold(KernelTransportOp *op, KernelTransportEndpoint *endpoint, int32_t pid, uint32_t count);
+// Closes `endpoint` at the operation's end when nothing refers to it any more.
+void kernel_transport_release_later(KernelTransportOp *op, KernelTransportEndpoint *endpoint);
+// Closes what was released meanwhile (the operation's end does too).
+void kernel_transport_finish_closing(KernelTransportOp *op);
+
+// A new message from `sender`, charged to it, not in any queue yet; NULL when there is none left.
+KernelTransportMessage *kernel_transport_new_message(KernelTransportOp *op, KernelTransportEndpoint *sender,
+                                                     uint32_t *index_out);
+// Frees a message that is in no queue any more, with what it still holds.
+void kernel_transport_free_message(KernelTransportOp *op, uint32_t index);
+void kernel_transport_enqueue(KernelTransportOp *op, KernelTransportEndpoint *receiver, uint32_t index);
+// Takes the head message off `self`'s queue and frees it.
+void kernel_transport_unlink_head(KernelTransportOp *op, KernelTransportEndpoint *self);
+// Frees every message of `endpoint`'s queue.
+void kernel_transport_drop_queue(KernelTransportOp *op, KernelTransportEndpoint *endpoint);
+
+// Where a copy is in the caller's vectors.
+typedef struct {
+    size_t vector, offset;
+} KernelTransportCursor;
+// Appends the bytes of `vectors` from *cursor on to `message`, `size` of them, charged to `sender`.
+// Returns how many fit before the chunks ran out.
+size_t kernel_transport_append(KernelTransportOp *op, KernelTransportEndpoint *sender, KernelTransportMessage *message,
+                               const KernelTransportIovec *vectors, size_t count, KernelTransportCursor *cursor,
+                               size_t size);
+// Copies up to `size` bytes of `message` from byte `skip` of what is unread into `vectors` at
+// *cursor. With `consume`, the bytes go, and whole chunks with them.
+size_t kernel_transport_copy_out(KernelTransportOp *op, KernelTransportMessage *message, size_t skip,
+                                 const KernelTransportIovec *vectors, size_t count, KernelTransportCursor *cursor,
+                                 size_t size, int consume);
+
+// ---- What the transport asks of AF_UNIX (core/net/unix.c) ------------------------------------
+
+// A message is freed: the files in flight it still holds go.
+void kernel_unix_message_freed(KernelTransportOp *op, KernelTransportMessage *message);
+// The last reference to `endpoint` went, and it closes: its name leaves the index.
+void kernel_unix_endpoint_released(KernelTransportOp *op, KernelTransportEndpoint *endpoint);
+// Endpoints that only files in flight refer to are collected (Linux's unix_gc).
+void kernel_unix_collect(KernelTransportOp *op);
+
+#endif

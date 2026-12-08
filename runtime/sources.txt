@@ -96,6 +96,7 @@ core/fs/overlayfs.c
 core/net/netlink.c
 core/net/identity.c
 core/net/loopback.c
+core/net/transport.c
 core/net/unix.c
 core/net/unix_socket.c
 core/net/sockopt.c

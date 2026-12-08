@@ -235,6 +235,7 @@ int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int statu
     if (instance->unix_sockets) kernel_unix_process_gone(instance->unix_sockets, pid);
     kernel_futex_shared_process_gone(instance->futexes, pid);
     kernel_objects_process_gone(instance->objects, pid);
+    if (instance->unix_sockets) kernel_transport_sweep_owners(instance->unix_sockets);
     kernel_perf_process_gone(instance->perf, pid);
     kernel_udp_reap(instance);
     if (instance->reap_sockets) instance->reap_sockets(instance);
