@@ -54,4 +54,4 @@ standard signal.h stdalign.h stdarg.h stdatomic.h stdbool.h stddef.h stdint.h st
 standard stdnoreturn.h string.h threads.h time.h uchar.h wchar.h wctype.h
 standard cpuid.h immintrin.h
 
-top abi arch cli core display engine host legacy linux macos refactor tools windows worker
+top abi arch cli core display embed engine host legacy linux macos refactor tools windows worker
