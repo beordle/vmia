@@ -495,8 +495,9 @@ static const DebugOptionInfo worker_debug_options[] = {
     {"shadow-stats", NULL, "print the engine's counters when a process ends"},
     {NULL, NULL, NULL},
 };
-const DebugOptionInfo *const instance_debug_options[] = {aarch64_shadow_debug_options, windows_memory_debug_options,
-                                                         window_debug_options, worker_debug_options, NULL};
+const DebugOptionInfo *const instance_debug_options[] = {aarch64_shadow_debug_options, gdb_rsp_debug_options,
+                                                         windows_memory_debug_options, window_debug_options,
+                                                         worker_debug_options, NULL};
 static const char *const sandboxes[] = {"appcontainer", "none", NULL};
 const RunHost instance_host = {
     .platform = "linux/arm64", .sandboxes = sandboxes, .empty_root = true, .serial = true,
@@ -650,12 +651,10 @@ static const char *open_process(const WindowsWorkerOptions *options) {
     shadow_host.window = windows_window_view(&win_engine.window);
     shadow_host.fault = shadow_host.window ? raise_window_fault : NULL;
     if (!(win_engine.shadow = aarch64_shadow_init(&shadow_host))) return "cannot start the engine";
-    const char *gdb_env = getenv("ELFRUN_GDB");
-    if (gdb_env && *gdb_env) {
-        int gdb_port = atoi(gdb_env);
-        if (gdb_port > 0 && aarch64_shadow_gdb_init(win_engine.shadow, gdb_port, 2) != 0)
-            return "cannot start vdebug GDB/LLDB RSP server";
-    }
+    int gdb_port = gdb_rsp_port();
+    if (gdb_port < 0) return "--debug gdb=PORT: not a port";
+    if (gdb_port > 0 && aarch64_shadow_gdb_init(win_engine.shadow, gdb_port, 2) != 0)
+        return "cannot start the GDB/LLDB server (--debug gdb)";
     return NULL;
 }
 

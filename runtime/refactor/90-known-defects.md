@@ -538,3 +538,7 @@ Windows x64 的异步抢占由翻译块入口轮询，信号在调度栈交付�
 | ~~Windows `fork` 的描述符不共享 tmpfs 偏移~~ | sqlite.wal（`reads.N` 在 `/tmp`） | 子进程的写从偏移 0 开始，互相覆盖：读者的输出只剩 80 行（Linux 2000 行）；RESULT 不受影响，矩阵判为通过 | 已修（实例对象号，见上文"tmpfs：Windows `fork` 的描述符不共享偏移"）；应用矩阵没有在 wine 下复跑 |
 | Windows `fork` 不继承 socket | go.test-osexec 的 `TestExtraFilesRace`（`ExtraFiles` 传监听 socket） | 子进程的 fd 3 是 `EBADF` | 见上文"Windows `fork` 的限制" |
 | ~~`SO_DOMAIN`、`SO_ACCEPTCONN`~~ | ~~尚未遇到（两个 worker 都是 `ENOPROTOOPT`）~~ | — | 已消除：internet socket 由 `core/net/socket.c` 回答（`SO_ACCEPTCONN` 交给主机），`AF_UNIX` 由 `core/net/unix_socket.c` |
+
+## 调试器接口（40-vdebug.md）
+
+GDB 不接受 x86-64 的 target 描述（只能用 lldb）、Linux 上客机退出时不发 `W` 包、x86-64 的停止回答总说线程 1、`fork` 的子进程继承了会话：见 `40-vdebug.md` 第 4 节。前两条在 Linux 上用 lldb 和 gdb 看到过，后两条是读代码得出的。

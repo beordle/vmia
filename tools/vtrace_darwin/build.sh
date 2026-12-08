@@ -28,6 +28,7 @@ SRCS=(
     "$ROOT/runtime/abi/cpu_model.c"
     "$ROOT/runtime/abi/isa_policy.c"
     "$ROOT/runtime/abi/signal_layout.c"
+    "$ROOT/runtime/core/util/debug_options.c"
     "$ROOT/runtime/engine/shadow/gdb_rsp.c"
     "$ROOT/runtime/host/posix/gdb_rsp_host.c"
 )

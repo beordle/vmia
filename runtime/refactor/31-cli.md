@@ -136,6 +136,7 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 | `ELFRUN_SNAPSHOT_REMAP` | `restore --remap` |
 | `ELFRUN_SNAPSHOT_SAME_CPU` | `snapshot --same-cpu` |
 | `ELFRUN_TRACE` | `--trace` |
+| `ELFRUN_GDB` | `--debug gdb=PORT`（`40-vdebug.md`；macOS 的启动器在它的那一步之前仍传 `ELFRUN_GDB`） |
 | `VMIA_TZ` | `-e TZ=…` |
 | `VMIA_SCALE`、`VMIA_GUI_GEOMETRY`、`VMIA_NO_XWAYLAND`、`VMIA_XVFB_SCREEN`、`VMIA_WINE_LEGACY_POPUPS` | `--gui` 的参数：`--gui[=scale=N,geometry=WxH,xwayland=off,…]` |
 | `VMIA_GUI_DUMP_PNG`、`VMIA_WL_DEBUG` | `--debug gui-dump-png=FILE`、`--debug wayland` |

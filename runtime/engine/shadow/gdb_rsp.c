@@ -227,6 +227,20 @@ int gdb_rsp_init(int port, const GuestMemory *memory, const GdbRspArchOps *arch,
 
 void gdb_rsp_set_engine(void *engine) { g_rsp.engine = engine; }
 
+const DebugOptionInfo gdb_rsp_debug_options[] = {
+    {"gdb", "PORT", "serve GDB/LLDB on 127.0.0.1:PORT; the guest waits for it before its first instruction"},
+    {NULL, NULL, NULL},
+};
+
+int gdb_rsp_parse_port(const char *text) {
+    if (!text) return 0;
+    char *end;
+    long port = strtol(text, &end, 10);
+    return end != text && !*end && port > 0 && port <= 65535 ? (int)port : -1;
+}
+
+int gdb_rsp_port(void) { return gdb_rsp_parse_port(debug_option("gdb")); }
+
 int gdb_rsp_step_active(void) {
     return atomic_load_explicit(&g_rsp.step_active, memory_order_acquire);
 }

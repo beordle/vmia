@@ -1438,13 +1438,12 @@ static int start_engine(DarwinGuestSpace *space, pthread_mutex_t *lock, int diag
     shadow_host.shared = generates_code ? shared_banks_start(space) : NULL;
     init_host(self);
     if (!(self->shadow = aarch64_shadow_init(&self->host))) return 125;
-    const char *gdb_env = getenv("ELFRUN_GDB");
-    if (gdb_env && *gdb_env) {
-        int gdb_port = atoi(gdb_env);
-        if (gdb_port > 0 && aarch64_shadow_gdb_init(self->shadow, gdb_port, engine.diagnostic_fd) != 0) {
-            dprintf(engine.diagnostic_fd, "vdebug: failed to bind 127.0.0.1:%d\n", gdb_port);
-            return 125;
-        }
+    // macOS's launcher passes the debugger's port as ELFRUN_GDB until it takes a RunSpec; then this
+    // is gdb_rsp_port(), as on the other hosts (refactor/31-cli.md, section 3).
+    int gdb_port = gdb_rsp_parse_port(getenv("ELFRUN_GDB"));
+    if (gdb_port < 0 || (gdb_port > 0 && aarch64_shadow_gdb_init(self->shadow, gdb_port, engine.diagnostic_fd) != 0)) {
+        dprintf(engine.diagnostic_fd, "vdebug: cannot serve a debugger on ELFRUN_GDB=%s\n", getenv("ELFRUN_GDB"));
+        return 125;
     }
     exec_hooks_set(&space->memory, &hooks, self->shadow);
 

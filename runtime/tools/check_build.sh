@@ -33,8 +33,10 @@
 #    Linux host, skipped on other machines); with qemu-aarch64, aarch64 guest code translated by
 #    arch/aarch64/ also runs on several emulated CPUs (zig builds it)
 # L  Linux x86-64 worker builds and runs guest programs (x86-64 Linux host; zig builds the guest
-#    programs), and tools/globals.txt says whose each of its writable globals is
-#    (tools/check_globals.sh). Skipped on other machines.
+#    programs), tools/globals.txt says whose each of its writable globals is
+#    (tools/check_globals.sh), and lldb debugs a guest through --debug gdb=PORT
+#    (tests/vdebug/run.sh; with VMIA_TEST_ROOTFS and lldb, else it says it skipped). Skipped on
+#    other machines.
 # V  vmia.wasm builds (tools/build_wasm.sh, zig; refactor/34-wasm.md, M2), with -Werror, and runs guest
 #    commands of VMIA_TEST_ROOTFS in Node through runtime/embed/js/ with the native answers
 #    (tests/wasm/run.sh), each again recording a profile and again with the image of code made ahead
@@ -189,6 +191,8 @@ tests/net/*                         LN
 tests/migrate/*                     M
 tests/snapshot-compat/*             R
 tests/external/*                    U
+tests/vdebug/*                      L
+tools/vtrace_darwin/*               -
 '
 
 # The default level: the letters that the changes since the merge base with CHECK_BASE (default:
@@ -554,8 +558,22 @@ check_L() {
         elif ! sh "$runtime/tools/check_globals.sh" "$out/L/obj" >>"$out/L.log" 2>&1; then
             grep '^check_globals' "$out/L.log" | sed 's/^/    /'
             fail L "the scope of the worker's globals (tools/globals.txt)"
-        else
+        elif [ -z "${VMIA_TEST_ROOTFS:-}" ]; then
+            echo "    vdebug: skipped (no VMIA_TEST_ROOTFS)"
             pass L
+        else
+            vdebug_status=0
+            sh "$runtime/../tests/vdebug/run.sh" "$out/L/vmia" "$VMIA_TEST_ROOTFS" "$out/L/vdebug" \
+                >"$out/L.vdebug.log" 2>&1 || vdebug_status=$?
+            if [ "$vdebug_status" -eq 0 ]; then
+                pass L
+            elif [ "$vdebug_status" -eq 77 ]; then
+                sed 's/^/    /' "$out/L.vdebug.log"
+                pass L
+            else
+                sed 's/^/    /' "$out/L.vdebug.log" | tail -n 40
+                fail L "the debugger's server (tests/vdebug/run.sh)"
+            fi
         fi
     fi
 }
