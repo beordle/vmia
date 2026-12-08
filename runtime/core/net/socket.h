@@ -31,7 +31,8 @@ typedef struct GuestSockets {
     // leaves them unsupported (ENOENT).
     struct KernelFiles *kernel_files;
     // Called with the guest memory and FD tables held. Blocking operations lease
-    // the open socket and stage data before dropping these locks.
+    // the open socket and stage data before dropping these locks. Required: every send and
+    // receive drops them around the host's call, a blocking one or not.
     void (*unlock)(void);
     void (*lock)(void);
     // Resolve pathname operations in the current instance: 0 or a positive Linux errno. NULL where
