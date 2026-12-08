@@ -71,6 +71,8 @@
 #include "core/task/vfork.h"
 #include "core/util/debug_options.h"
 #include "core/util/sha256.h"
+#include "display/display_wasm.h"
+#include "display/wayland_kernel.h"
 #include "engine/aot/ir_wasm.h"
 #include "engine/shadow/share_aot.h"
 #include "host/wasm/events.h"
@@ -175,6 +177,7 @@ static struct {
     X86CpuEnv env;
     WasmProcess *first;
     WasmThread *gone; // threads whose last slice ended them, let go of after the step
+    WaylandKernel *display; // --gui: the compositor, on the instance's sockets
     int started, finished, status;
 } worker;
 
@@ -1305,6 +1308,28 @@ static const char *exec_error_text(int error) {
     }
 }
 
+// --gui: the Wayland compositor at RUN_DISPLAY_RUNTIME_DIR/RUN_DISPLAY_WAYLAND, drawing through the
+// embedder (display/display_wasm.h), its node made as the first process would make it.
+static const char *start_display(WasmProcess *self) {
+    KernelFiles *names = &self->kernel_files;
+    KernelPath path;
+    int error = kernel_path_resolve(names, KERNEL_AT_FDCWD, RUN_DISPLAY_RUNTIME_DIR, KERNEL_PATH_ENTRY, &path);
+    if (!error) {
+        error = kernel_files_mkdir(&path, 0700);
+        kernel_path_release(&path);
+    }
+    if (error && error != -LINUX_EEXIST) return "cannot make " RUN_DISPLAY_RUNTIME_DIR " for the display";
+    HostDisplayHal hal = wasm_display_hal();
+    WaylandOptions options = {.debug = debug_option("wayland") != NULL};
+    worker.display = wayland_kernel_create(&worker.instance.instance, names,
+                                           RUN_DISPLAY_RUNTIME_DIR "/" RUN_DISPLAY_WAYLAND, &hal, &options, &error);
+    if (!worker.display) return "cannot make the display's socket";
+    HostDisplayCallbacks callbacks;
+    wayland_compositor_callbacks(wayland_kernel_compositor(worker.display), &callbacks);
+    wasm_display_attach(&callbacks);
+    return NULL;
+}
+
 int instance_start(const RunSpec *spec) {
     if (worker.started) return fail("one instance per module");
     worker.started = 1;
@@ -1369,8 +1394,10 @@ int instance_start(const RunSpec *spec) {
     kernel_process_show(&self->process, &self->program.exec);
     kernel_task_name_after(&self->main_thread.task, &self->program.exec);
     kernel_current = &self->main_thread.task; // the credentials and AT_SECURE the program is shown
-    error = install_program(self, &self->main_thread);
+    const char *display_error = spec->gui ? start_display(self) : NULL;
+    error = display_error ? 0 : install_program(self, &self->main_thread);
     kernel_current = NULL;
+    if (display_error) return fail(display_error);
     if (error) {
         fprintf(stderr, "vmia: cannot load %s: %s\n", path, exec_error_text(error));
         return INSTANCE_FAILED;
@@ -1382,6 +1409,19 @@ int instance_start(const RunSpec *spec) {
     return 0;
 }
 
+// The compositor's turn: what clients sent, and what is due. Whether it moved anything, and when it
+// has something to do again folded into *deadline (monotonic ns; -1 none).
+static int dispatch_display(int64_t *deadline) {
+    if (!worker.display) return 0;
+    int moved;
+    int wait_ms = wayland_kernel_dispatch(worker.display, &moved);
+    if (wait_ms >= 0) {
+        int64_t due = kernel_clock_monotonic_ns() + (int64_t)wait_ms * 1000000;
+        if (*deadline < 0 || due < *deadline) *deadline = due;
+    }
+    return moved;
+}
+
 int64_t instance_step(int64_t budget_ns, int *status) {
     int64_t until = kernel_clock_monotonic_ns() + budget_ns;
     for (;;) {
@@ -1389,6 +1429,7 @@ int64_t instance_step(int64_t budget_ns, int *status) {
         int ran = worker.finished ? -1 : kernel_sched_step(&worker.sched, &deadline);
         let_go();
         int moved = wasm_stdio_flush(&worker.stdio);
+        if (!worker.finished && ran >= 0) moved |= dispatch_display(&deadline);
         if (worker.finished || ran < 0) {
             wasm_stdio_flush(&worker.stdio);
             *status = worker.finished ? worker.status : 0;
@@ -1401,11 +1442,12 @@ int64_t instance_step(int64_t budget_ns, int *status) {
 
 // What the WebAssembly host's instances can be started with.
 static const char *const sandboxes[] = {"none", NULL};
-const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .images = true};
+const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .images = true, .gui = true};
 
 static const DebugOptionInfo wasm_debug_options[] = {
     {"aot", "off|stats", "off: run every block in the interpreter, none of the code made ahead of time (vmia_aot_index); stats: say on stderr how many blocks ran in each"},
     {"aot-profile", NULL, "record which blocks of which files the interpreter ran, for vmia-aot-build (vmia_aot_profile)"},
+    {"wayland", NULL, "with --gui: trace the display's Wayland requests on stderr"},
     {NULL, NULL, NULL},
 };
 const DebugOptionInfo *const instance_debug_options[] = {wasm_debug_options, NULL};

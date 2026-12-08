@@ -151,11 +151,18 @@ bool run_spec_empty_root(const RunSpec *spec);
 // NULL for none. Returns 0, or -1 when memory runs out.
 int run_spec_remap(const RunSpec *spec, char **out);
 
+// Where a guest with a display finds it, where the instance makes it (a host whose guests' sockets
+// are the instance's: refactor/40-display.md): the Wayland socket $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY,
+// which run_spec_environment names in the guest's environment.
+#define RUN_DISPLAY_RUNTIME_DIR "/run/vmia"
+#define RUN_DISPLAY_WAYLAND "wayland-0"
+
 // The environment the guest's first program starts with, as "NAME=VALUE" strings in *out, which
 // the caller frees (the array, not the strings): the caller's whole environment with --env-host,
 // otherwise PATH, HOME and LANG of the guest's own and the caller's TERM; then what -e sets or
 // passes on, each name once, the last setting of it. `caller` is the caller's environment, ended
-// by NULL. Returns 0, or -1 when memory runs out.
+// by NULL. With a display (--gui, on a host that makes it), XDG_RUNTIME_DIR and WAYLAND_DISPLAY
+// name it, before -e. Returns 0, or -1 when memory runs out.
 int run_spec_environment(const RunSpec *spec, char *const *caller, RunStrings *out);
 
 // Releases the specification's arrays, and leaves it empty.

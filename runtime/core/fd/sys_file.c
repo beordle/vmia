@@ -622,21 +622,26 @@ static int resolve_change(KernelFiles *files, const GuestMemory *memory, uint64_
     return error;
 }
 
+int kernel_files_mkdir(const KernelPath *path, uint32_t mode) {
+    const KernelMount *mount = path->mount;
+    KernelStat dir;
+    int have_dir;
+    int error = check_create(path, &dir, &have_dir);
+    mode = MODE_DIRECTORY | (mode & 07777);
+    KernelNewOwner owner;
+    new_owner(&dir, have_dir, &mode, &owner);
+    if (!error)
+        error = mount->ops->mkdir ? mount->ops->mkdir(mount->fs, path->node, path->rest, mode & 07777, &owner)
+                                  : -LINUX_EPERM;
+    if (!error) kernel_path_changed(path);
+    return error;
+}
+
 static int64_t sys_mkdirat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     KernelPath path;
     int error = resolve_change(files, memory, args[0], args[1], KERNEL_PATH_ENTRY, &path);
     if (error) return error == -LINUX_EBUSY ? -LINUX_EEXIST : error;
-    const KernelMount *mount = path.mount;
-    KernelStat dir;
-    int have_dir;
-    error = check_create(&path, &dir, &have_dir);
-    uint32_t mode = MODE_DIRECTORY | ((uint32_t)args[2] & 07777 & ~kernel_files_umask(files));
-    KernelNewOwner owner;
-    new_owner(&dir, have_dir, &mode, &owner);
-    if (!error)
-        error = mount->ops->mkdir ? mount->ops->mkdir(mount->fs, path.node, path.rest, mode & 07777, &owner)
-                                  : -LINUX_EPERM;
-    if (!error) kernel_path_changed(&path);
+    error = kernel_files_mkdir(&path, (uint32_t)args[2] & 07777 & ~kernel_files_umask(files));
     kernel_path_release(&path);
     return error;
 }

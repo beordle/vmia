@@ -29,6 +29,22 @@
 // module an image of modules (vmia-aot-build --target wasm32) and the function that gets one of its
 // modules by name (the hex SHA-256 of its bytes): a Uint8Array, or a promise of one, when a block of
 // it is about to run. aotProfile() is the profile `--debug aot-profile` recorded, for vmia-aot-build.
+//
+// A display (refactor/40-display.md): with `output.display` and `vmia run --gui ...`, the guest has a
+// Wayland compositor (WAYLAND_DISPLAY), and each window it shows comes to the display's methods:
+//
+//   create({id, width, height, title, decorated, parent, x, y}) -> true when it is shown
+//   destroy(id), title(id, text), resize(id, width, height), move(id, x, y) (a popup's place on its
+//   parent), request(id, what, argument) ('move', 'resize' with edges, 'minimize', 'maximize' 0|1, 'fullscreen' 0|1),
+//   clipboard(text): the guest copied text
+//   present(id, pixels, {width, height, stride, scale, alpha}): a frame, `pixels` a Uint8Array of the
+//     module's memory (B, G, R, A bytes; A is 255 without `alpha`), valid only during the call
+//
+// Input goes back with pointer(id, x, y), button(id, code, pressed), axis(id, axis, value),
+// leave(id), key(id, code, pressed, modifiers, locked), focus(id, focused), configure(id, width,
+// height, maximized, resizing), close(id) and clipboard(text): coordinates in the window's logical
+// pixels, codes Linux's evdev ones (BTN_LEFT 0x110, KEY_A 30), modifiers display_hal.h's bits.
+// screen(width, height, scale), before run, is the size of the screen the guest is told of.
 
 const STEP_WAIT = -1n; // instance_step (core/instance/launch.h): nothing to do until an event
 const STEP_DONE = -2n; // the instance ended
@@ -86,6 +102,7 @@ export class Vmia {
     const imports = {wasi_snapshot_preview1: vmia.#wasi(), vmia: {
       aot_load: (number, sha256, functions) => vmia.#aotLoad(number, sha256, functions),
       aot_call: trampoline.instance.exports.call,
+      ...vmia.#displayImports(),
     }};
     const instance = await WebAssembly.instantiate(compiled, imports);
     vmia.#exports = instance.exports;
@@ -183,6 +200,47 @@ export class Vmia {
     } catch {
       return -1;
     }
+  }
+
+  // The imports display/display_wasm.c calls: the windows of the guest's compositor.
+  #displayImports() {
+    const text = (at, length) => new TextDecoder().decode(this.#bytes().subarray(at, at + length));
+    const to = (method, ...args) => this.#output.display?.[method]?.(...args);
+    const requests = ['', 'move', 'resize', 'minimize', 'maximize', 'fullscreen'];
+    return {
+      display_create: (id, width, height, title, length, flags, parent, x, y) =>
+        to('create', {id, width, height, title: text(title, length), decorated: !(flags & 1), parent, x, y}) ? 0 : 1,
+      display_destroy: id => to('destroy', id),
+      display_title: (id, title, length) => to('title', id, text(title, length)),
+      display_resize: (id, width, height) => to('resize', id, width, height),
+      display_move: (id, x, y) => to('move', id, x, y),
+      display_request: (id, what, argument) => to('request', id, requests[what] ?? '', argument),
+      display_clipboard: (at, length) => to('clipboard', text(at, length)),
+      display_present: (id, pixels, width, height, stride, scale, alpha) =>
+        to('present', id, new Uint8Array(this.#exports.memory.buffer, pixels, stride * (height - 1) + width * 4),
+           {width, height, stride, scale, alpha: alpha !== 0}),
+    };
+  }
+
+  // Input to the guest's compositor (the class comment). Each is taken at the module's next step.
+  #display(name, ...args) {
+    this.#exports[`vmia_display_${name}`](...args);
+    this.#poke();
+  }
+  screen(width, height, scale = 1) { this.#exports.vmia_display_screen(width, height, scale); }
+  pointer(id, x, y) { this.#display('motion', id, x, y); }
+  button(id, code, pressed) { this.#display('button', id, code, pressed ? 1 : 0); }
+  axis(id, axis, value) { this.#display('axis', id, axis, value); }
+  leave(id) { this.#display('leave', id); }
+  key(id, code, pressed, modifiers = 0, locked = 0) { this.#display('key', id, code, pressed ? 1 : 0, modifiers, locked); }
+  focus(id, focused) { this.#display('focus', id, focused ? 1 : 0); }
+  configure(id, width, height, maximized = false, resizing = false) {
+    this.#display('configure', id, width, height, maximized ? 1 : 0, resizing ? 1 : 0);
+  }
+  close(id) { this.#display('close', id); }
+  clipboard(text) {
+    const bytes = new TextEncoder().encode(text);
+    this.#display('clipboard', this.#copyIn(bytes), bytes.length);
   }
 
   // Standard input for the guest; taken as the guest reads it.

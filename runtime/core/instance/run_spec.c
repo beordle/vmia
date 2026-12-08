@@ -150,6 +150,8 @@ int run_spec_environment(const RunSpec *spec, char *const *caller, RunStrings *o
         const char *term = lookup(caller, "TERM");
         if (term && !failed) failed = set(out, term);
     }
+    if (spec->gui && !failed) failed = set(out, "XDG_RUNTIME_DIR=" RUN_DISPLAY_RUNTIME_DIR);
+    if (spec->gui && !failed) failed = set(out, "WAYLAND_DISPLAY=" RUN_DISPLAY_WAYLAND);
     for (size_t i = 0; i < spec->env.count && !failed; ++i) {
         const char *setting = spec->env.items[i];
         // A bare name passes the caller's value on, and is nothing when the caller has none.

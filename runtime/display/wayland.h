@@ -63,7 +63,8 @@ WaylandCompositor *wayland_compositor_new(const HostDisplayHal *hal, const Wayla
 // A client on connection `conn`, which the compositor takes (and closes, when it cannot): 0 or -1.
 int wayland_compositor_add_client(WaylandCompositor *comp, int64_t conn);
 // Does what is ready: the host's events, every client's requests and what it can be sent, frame
-// callbacks that are due, the clipboard. Returns in how many milliseconds a frame callback is due.
+// callbacks that are due, the clipboard. Returns in how many milliseconds a frame callback is due,
+// or -1 when none is pending.
 int wayland_compositor_dispatch(WaylandCompositor *comp);
 // The files whose readiness should bring the runner to dispatch: readable, or (`writing`) writable.
 typedef struct {
