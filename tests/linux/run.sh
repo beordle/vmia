@@ -5,7 +5,8 @@
 #
 # Needs an x86-64 Linux host, and zig to build the static musl guest programs (ZIG, default: zig on PATH).
 # CC selects the compiler for the worker and for the dynamically linked guest programs, which use the
-# host's own C library and dynamic linker. VMIA_TEST_ROOTFS names an x86-64 Linux root file system
+# host's own C library and dynamic linker. WORKER_CC, when set, builds the worker alone with another
+# compiler, such as zig cc for musl (runtime/tools/build_linux.sh). VMIA_TEST_ROOTFS names an x86-64 Linux root file system
 # (an unpacked Alpine minirootfs, for one) to also run its programs with it as the root (--root), and
 # as the lower layer of an overlay (--upper).
 #
@@ -40,7 +41,7 @@ if [ -n "$part" ]; then
         if [ -f "$file" ]; then ln -sf "$file" "$out/${file##*/}"; fi
     done
 else
-sh "$runtime/tools/build_linux.sh" "$out"
+CC="${WORKER_CC:-${CC:-cc}}" sh "$runtime/tools/build_linux.sh" "$out"
 # Two link forms of the same program: a fixed-address executable and a static PIE.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/smoke.c" -o "$out/smoke"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/smoke.c" -o "$out/smoke_pie"
