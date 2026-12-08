@@ -277,8 +277,7 @@ For each destination `route` answers one of:
   `CONNECT` (below), which has no way for datagrams: the configured handler refuses UDP through
   one (`ENETUNREACH`).
 - `KERNEL_EGRESS_REFUSE`: the call fails with `route.error`, a Linux errno the handler picks. The
-  configured `deny` uses `ENETUNREACH`, what a host with no route outside returns (Docker's
-  `--network none` does the same); a policy that wants the guest to see an administrative block
+  configured `deny` uses `ENETUNREACH`, what a host with no route outside returns; a policy that wants the guest to see an administrative block
   can use `EACCES` or `EPERM`, which `connect` documents.
 
 `route` may rewrite the destination: a proxied connection then asks the proxy for the rewritten one,
@@ -715,20 +714,20 @@ description generation has retired. UDP cleanup can probe whether the host addre
 
 ### Published ports
 
-A launcher may publish ports, as `docker run -p` does: `[ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]`
-(`kernel_loopback_parse_publish`; the address defaults to `0.0.0.0`). The Linux worker takes a
-comma-separated list in `ELFRUN_PUBLISH`; a setting it cannot use stops it before the guest runs
+A launcher may publish ports: `[ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]`
+(`kernel_loopback_parse_publish`; the address defaults to `0.0.0.0`). The Linux worker takes each
+as a `-p` of `vmia run`; a setting it cannot use stops it before the guest runs
 (status 125). The Windows launcher has no option for it yet.
 
 A guest socket that binds a published guest port on an address the host reaches (the wildcard or
-eth0's address, not `127.0.0.1`, as with Docker) binds its host socket at the published host
+eth0's address, not `127.0.0.1`) binds its host socket at the published host
 address itself, so a host client connects straight to the guest's socket: no relay and no copy. Its
 connections come from the gateway, `10.0.2.2`, with the host client's port. Only these ports admit
 peers that are not the instance's.
 
 ### The gateway
 
-`10.0.2.2` is the host, as in QEMU's user network: a `connect` or `sendto` to it goes to the host's
+`10.0.2.2` is the host: a `connect` or `sendto` to it goes to the host's
 `127.0.0.1` at the same port, directly, never through the handler. `getpeername` reports
 `10.0.2.2`. A UDP socket that sent to the gateway admits datagrams from the host's loopback as from
 `10.0.2.2`. This is how a guest reaches a service on the host now that its own `127.0.0.1` is not
@@ -770,7 +769,7 @@ Every way the kernel tells the guest about its network answers from that one tab
 - `uname` (node and domain name);
 - `/etc/hosts` (`localhost`, and `elfrun` at `10.0.2.15`), `/etc/hostname` and `/etc/resolv.conf`,
   mounted read-only over the root file system's as a container runtime does
-  (`KERNEL_VFS_MOUNT_IDENTITY`: the Linux and Windows workers; macOS keeps its root's);
+  (`KERNEL_BUILTIN_IDENTITY`, which core's mount table has on every host, `core/fs/mount_plan.h`);
 - the names `core/net/socket.c` reports for sockets.
 
 Socket addresses follow it. A socket bound to `10.0.2.15` is in the instance's loopback network

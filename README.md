@@ -1,11 +1,11 @@
 # VMIA
 
-**Run unmodified Linux programs on macOS, Windows and Linux as ordinary processes: no virtual machine, no Docker, no administrator rights.**
+**Run unmodified Linux programs on macOS, Windows and Linux as ordinary processes: no virtual machine, no container runtime, no administrator rights.**
 
 VMIA is a user-mode Linux runtime. A worker process translates the program's machine code and implements Linux's system calls itself on top of the host, so a Linux ELF, its dynamic linker and its whole root file system run as they are. Because the runtime owns all of the program's Linux state, a running process can be saved to a file and resumed elsewhere, including on another operating system.
 
 - **One file, nothing to install.** `vmia.exe` on Windows and `vmia` on Linux carry an Alpine root file system inside the executable and start a shell on first launch. On macOS the same thing is a signed `.app` that opens Linux GUI programs in native windows.
-- **Works where virtualization does not.** Nothing needs Hyper-V, WSL 2, a hypervisor entitlement or a driver. The worker is a normal process with the current user's permissions.
+- **Works where virtualization does not.** Nothing needs a hypervisor, a hypervisor entitlement or a driver. The worker is a normal process with the current user's permissions.
 - **Close to native where it matters.** CPU-bound code runs at 1.1–2× native and a system call costs about 2× (table below).
 - **Snapshots that cross hosts.** The Linux and Windows x64 workers write the same snapshot format and resume each other's processes. The packaged Linux build also restores a saved session lazily, page by page, from a local file or from S3.
 - **Linux's own interfaces, inside the guest.** An unmodified FUSE daemon runs as a guest process and serves a mount to the others, with no FUSE on the host (Linux and Windows x64 workers); `epoll`, `AF_UNIX` with descriptor passing, `/proc` and POSIX record locks follow Linux.
@@ -44,19 +44,19 @@ The [platform baseline](tests/elf-runtime/BASELINE.md) lists every capability by
 
 Ratios to native on one x86-64 Linux host, median of 10 interleaved runs; lower is better. The host was a shared 4-CPU container, and the report marks most cells as noisy. [Full report with the machine, noise and every case](tests/perf/results/f457797-linux-x86_64.md) · [how to rerun it](tests/perf/README.md)
 
-| | VMIA | QEMU user mode | gVisor (systrap) |
-| --- | ---: | ---: | ---: |
-| CPU: recursive calls (`cpu.fib`) | 1.7× | 6.5× | 1.1× |
-| CPU: interpreter loop (`cpu.interp`) | 1.1× | 4.1× | 1.1× |
-| System call (`sys.getpid`) | 2.2× | 2.6× | 108× |
-| Start a dynamically linked program | 3.7× | 8.6× | 60× |
-| TCP round trip | 1.2× | 1.0× | 4.0× |
-| SQLite workload | 2.2× | 3.8× | 3.6× |
-| Python workload | 2.4× | 7.0× | 3.1× |
-| `git` workload | 2.8× | n/a | 22× |
-| Compile a C project | 4.6× | n/a | 7.9× |
+| Case | VMIA, × native |
+| --- | ---: |
+| CPU: recursive calls (`cpu.fib`) | 1.7× |
+| CPU: interpreter loop (`cpu.interp`) | 1.1× |
+| System call (`sys.getpid`) | 2.2× |
+| Start a dynamically linked program | 3.7× |
+| TCP round trip | 1.2× |
+| SQLite workload | 2.2× |
+| Python workload | 2.4× |
+| `git` workload | 2.8× |
+| Compile a C project | 4.6× |
 
-Process creation is the weak spot: `fork` costs about 10× native and `fork`+`exec` about 21×, which shell-heavy workloads feel. A four-way parallel compile did not finish within the suite's time limit in this run. There are no measurements against WSL 2 or Docker Desktop yet.
+Process creation is the weak spot: `fork` costs about 10× native and `fork`+`exec` about 21×, which shell-heavy workloads feel. A four-way parallel compile did not finish within the suite's time limit in this run.
 
 ## Documentation
 
@@ -246,5 +246,3 @@ Use the same architecture-matched tar to target Windows x86-64. The compiler con
 - [ELF regression suite and application workloads](tests/elf-runtime/README.md)
 - [AArch64 trace compilation and recovery](runtime/legacy/TRACE_COMPILATION.md)
 - [Performance investigation and parallel tasks](runtime/PERFORMANCE_HANDOFF.md)
-- [Cross-platform Linux and Android runtime design](outputs/cross-platform-linux-android-runtime.md)
-- [Archived macOS native probe](experiments/macos-native-poc/)

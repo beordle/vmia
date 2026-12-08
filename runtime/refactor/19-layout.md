@@ -77,7 +77,7 @@ cli/ ─► display/          （与上面互不引用）
 | `core/` | `core/`；`abi/` 的接口头（`guest_abi.h`、`signal_layout.h`、`isa_policy.h`、`cpu_model.h`）；`host_sync_host.h`（只经 `-I`） | `engine/`、`arch/`、`host/`、`worker/` |
 | `abi/` | `abi/`；`core/` 的规范类型（`guest.h`、`signal.h`、`linux_errno.h`、`types.h`） | 其他 |
 | `arch/<isa>/` | 同一 `arch/<isa>/`、`arch/*.h`、`abi/` | `core/`、`engine/`、`host/` |
-| `engine/` | `engine/`、`arch/`、`abi/`；`core/` 的入口头（`task.h`、`sys_signal.h`、`kernel_lock.h`、`guest.h`、`clock.h`、`host_sync.h`、`exec_hooks.h`）和 Linux 错误码（`linux_errno.h`：引擎自己实现的系统调用，如 `arch_prctl`） | `host/`、`worker/`、`core/` 的其他头 |
+| `engine/` | `engine/`、`arch/`、`abi/`；`core/` 的入口头（`task.h`、`sys_signal.h`、`kernel_lock.h`、`guest.h`、`clock.h`、`host_sync.h`、`exec_hooks.h`，GDB 远程调试的宿主传输 `host_rsp.h`）和 Linux 错误码（`linux_errno.h`：引擎自己实现的系统调用，如 `arch_prctl`） | `host/`、`worker/`、`core/` 的其他头 |
 | `host/posix/` | `host/posix/`、`core/`、`abi/` | `host/<os>/`、`engine/`、`worker/` |
 | `host/<os>/` | 自己、`core/`、`abi/`、`arch/`、`engine/`；`linux`、`darwin` 另可引用 `host/posix/` | 别的 `host/<os>/`、`worker/` |
 | `worker/` | 以上全部 | `cli/`、`display/` |
@@ -292,7 +292,7 @@ target win32-host-tests:     core host-win32 abi-x86_64
 
 ### 2.7 其他发现
 
-- **`outputs/`。** 顶层的 `outputs/cross-platform-linux-android-runtime.md`（27,933 字节）和指向 `../tests/elf-runtime` 的符号链接 `outputs/elf-runtime-tests`，看起来是某次会话的输出。**已做**（用户确认）：文档移到 `archive/cross-platform-linux-android-runtime.md`（根 `README.md` 的链接随之改），链接删除，`.gitignore` 加 `/outputs/`。
+- **`outputs/`。** 顶层的 `outputs/cross-platform-linux-android-runtime.md`（27,933 字节）和指向 `../tests/elf-runtime` 的符号链接 `outputs/elf-runtime-tests`，看起来是某次会话的输出。**已做**：文档里仍有用的部分（Android 宿主、Android 用户态的验收顺序、图形的分层）并进了 [06-hosts.md](06-hosts.md) 第 6.5 节和 [ARCHITECTURE.md](ARCHITECTURE.md)，文档和链接删除，`.gitignore` 加 `/outputs/`。
 - **`linux/engine.h` 的 `LinuxEngine`。** AOT 退役后只剩一个实现 `linux_shadow_engine`（`linux/shadow.c:506`），函数表成了多余的间接层。搬到 `host/linux/` 之后可以去掉，属于逻辑改动，单独做，不急。
 - **两份 ELFROOT3 打包器。** `windows/build.py` 的 `pack_rootfs`（Python）和 `cli/images.c` 的 `pack_rootfs_c`（C）各写一份 `core/fs/imagefs.h` 的格式。本文只把 Python 版移到 `tools/pack_rootfs.py`；以后加一个用例让两者对同一目录产出相同的字节。
 - **过期注释。** `tests/core/run.sh:28-29` 说 `wayland.c` 要排除、"moves out in stage 8.1"，8.1 早已完成，`excluded` 变量已无作用。

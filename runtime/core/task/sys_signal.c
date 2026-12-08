@@ -1139,6 +1139,65 @@ void kernel_signal_thaw(KernelProcess *process) {
     signals_changed(process); // the parked threads look again
 }
 
+// ---- A debugger's all-stop ----------------------------------------------------------------------
+
+// The locks a freezer holds, in the order of the hierarchy, as kernel_snapshot_freeze takes them.
+static void freezer_locks(KernelTask *task) {
+    kernel_lock_acquire(task, KSYS_LOCK_FD);
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    kernel_lock_host(task); // a worker that locks for itself (KERNEL_LOCKS_HOST)
+}
+
+int kernel_debug_stop_others(KernelTask *task, GuestContext *regs) {
+    if (task->locks_held) return -LINUX_EDEADLK;
+    KernelProcess *process = task->process;
+    KernelTask *current = kernel_current;
+    kernel_current = task;
+    int error;
+    for (;;) {
+        // Another freeze first: parked here, the thread is one of its threads, its registers in
+        // its task->regs (for another thread's debugger stop, or a snapshot).
+        kernel_signal_park(task, regs);
+        kernel_lock_release(task);
+        if (task->exiting) {
+            error = -LINUX_EINTR;
+            break;
+        }
+        freezer_locks(task);
+        // Under the thread list's locks: no other freeze began since the park.
+        if (!held(process)) {
+            error = kernel_signal_stop_others(task, KERNEL_STOP_PARK);
+            if (error) kernel_signal_thaw(process);
+            break;
+        }
+        kernel_lock_release(task);
+    }
+    kernel_lock_release(task);
+    kernel_current = current;
+    return error;
+}
+
+void kernel_debug_threads(KernelTask *task, void (*each)(void *context, KernelTask *thread, GuestContext *regs),
+                          void *context) {
+    KernelTask *current = kernel_current;
+    kernel_current = task;
+    freezer_locks(task);
+    each(context, task, NULL);
+    for (KernelTask *other = task->process->tasks; other; other = other->next_task)
+        if (other != task && other->parked && other->regs) each(context, other, other->regs);
+    kernel_lock_release(task);
+    kernel_current = current;
+}
+
+void kernel_debug_resume_others(KernelTask *task) {
+    KernelTask *current = kernel_current;
+    kernel_current = task;
+    freezer_locks(task);
+    kernel_signal_thaw(task->process);
+    kernel_lock_release(task);
+    kernel_current = current;
+}
+
 // Whether a traced thread runs through its process's job-control stop: its tracer restarted it from
 // its group-stop (core/task/ptrace.h). A freeze holds it all the same.
 static int runs_through(const KernelTask *task) {

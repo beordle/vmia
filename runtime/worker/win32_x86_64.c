@@ -46,6 +46,7 @@
 #include "core/task/task.h"
 #include "core/task/vdso.h"
 #include "core/task/vfork.h"
+#include "core/task/execve.h"
 #include "../core/fs/builtin.h"
 #include "core/net/socket.h"
 #include "../core/net/unix_socket.h"
@@ -57,6 +58,7 @@
 #include <string.h>
 
 #include "../engine/shadow/x86_64.h"
+#include "../engine/shadow/gdb_rsp.h"
 
 enum {
     GUEST_STACK_BYTES = MM_STACK_BYTES, // in the arena, where core/mm/mm.h's layout puts it
@@ -166,12 +168,13 @@ static const DebugOptionInfo worker_debug_options[] = {
     {NULL, NULL, NULL},
 };
 const DebugOptionInfo *const instance_debug_options[] = {
-    x86_shadow_debug_options, windows_memory_debug_options, window_debug_options, worker_debug_options, NULL,
+    x86_shadow_debug_options, gdb_rsp_debug_options, windows_memory_debug_options, window_debug_options,
+    worker_debug_options, NULL,
 };
 static const char *const sandboxes[] = {"appcontainer", "none", NULL};
 const RunHost instance_host = {
     .platform = "linux/amd64", .sandboxes = sandboxes,
-    .empty_root = true, .audio = true, .serial = true, .exec = true,
+    .empty_root = true, .audio = true, .serial = true, .names = true, .exec = true,
 };
 
 // The switches this process was started with, as its children take them (ForkProcess.debug):
@@ -1132,64 +1135,72 @@ static int64_t exec_inprocess(KernelTask *task, KernelProgram *program);
 // What /proc shows as its own process's: the root's program (the file system's), for any other
 // guest process of the host process none (core/fs/procfs.c has it from the process table).
 static KernelBuiltinMounts *shown_vfs(const WorkerProcess *self) {
-    return self == worker.root ? &worker.mounts.vfs : NULL;
+    return self == worker.root ? &worker.mounts.table.vfs : NULL;
 }
 
-// execve: everything that can fail is done before the old program goes. Once the program is
-// prepared, the process's other threads end (kernel_exec_end_threads, which may park: the call's
-// run again takes back the program it prepared, kernel_exec_prepared), as on Linux, and the
-// calling thread, whichever it is, runs the new program as the process's first. When another
-// thread's execve ends this one meanwhile, the dispatcher ends it as the call returns.
-static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
-    WorkerProcess *self = worker_process(task->process);
-    const GuestMemory *memory = &self->image.memory;
-    KernelProgram program = {0};
-    KernelFiles *files = kernel_files_of(task);
-    int error = 0;
-    if (!kernel_exec_prepared(task, &program)) {
-        error = kernel_exec_copy(files, memory, args[0], args[1], args[2], &program.exec);
-        if (!error) error = kernel_program_prepare(files, GUEST_X86_64, &program);
-    }
-    // The vfork child's program starts in a new guest process of this host process.
-    if (!error && kernel_vfork_active(task->process) && worker.multi) return exec_inprocess(task, &program);
-    if (!error && kernel_vfork_active(task->process)) {
-        // The vfork child becomes a clean worker of its own, which runs the program.
-        KernelHandoffFiles handoff = socket_handoff(NULL);
-        int64_t started = kernel_exec_record_start(task, &program, &handoff, 0);
-        kernel_program_release(&program);
-        return started < 0 ? started : finish_vfork(task, started);
-    }
-    // The new image takes the old one's stack, which the other threads must be done with.
-    if (!error) error = kernel_exec_end_threads(task, &program);
+// execve is core's (core/task/execve.h, refactor/35-exec-phases.md); the worker says how a vfork
+// child's program starts elsewhere and how the image is built and replaced. The calling thread,
+// whichever it is, runs the new program as the process's first.
+typedef struct WorkerExec {
+    WorkerProcess *self;
     WindowsImage candidate;
     GuestAddress entry, sp;
     // A program that needs the old one's addresses (a static program linked where this one is) is
     // built once the old one is gone, past the point of no return.
-    int replace = !error && windows_image_exec_overlaps(&program, &self->image);
-    if (!error && !replace) error = windows_image_exec_build(&loader, &program, &self->image, &candidate, &entry, &sp);
-    if (error) {
-        kernel_program_release(&program);
-        return error;
+    int deferred;
+} WorkerExec;
+
+// KernelExecHost.start_elsewhere: in a new guest process of this host process when it runs
+// several; else the vfork child becomes a clean worker of its own, which runs the program.
+static int exec_elsewhere(void *context, KernelTask *task, KernelProgram *program, KernelFiles **files,
+                          int64_t *result) {
+    (void)context, (void)files;
+    if (worker.multi) {
+        KernelProgram taken = *program;
+        *program = (KernelProgram){0};
+        *result = exec_inprocess(task, &taken);
+        return 1;
     }
+    KernelHandoffFiles handoff = socket_handoff(NULL);
+    int64_t started = kernel_exec_record_start(task, program, &handoff, 0);
+    *result = started < 0 ? started : finish_vfork(task, started);
+    return 1;
+}
+
+// KernelExecHost.build: the new image beside the old one, whose stack it takes (the other threads
+// are done with it).
+static int exec_build(void *context, KernelTask *task, KernelProgram *program) {
+    (void)task;
+    WorkerExec *exec = context;
+    exec->deferred = windows_image_exec_overlaps(program, &exec->self->image);
+    if (exec->deferred) return 0;
+    return windows_image_exec_build(&loader, program, &exec->self->image, &exec->candidate, &exec->entry, &exec->sp);
+}
+
+// KernelExecHost.replace: the engine forgets the old program's code, the new image replaces the old.
+static int exec_replace(void *context, KernelTask *task, KernelProgram *program) {
+    (void)task;
+    WorkerExec *exec = context;
+    WorkerProcess *self = exec->self;
     x86_shadow_reset_all(self->engine->shadow);
-    // The point of no return: the robust list goes while the old program's memory is still there.
-    kernel_process_exec(task, &program.exec);
-    if (replace) {
+    if (exec->deferred) {
         windows_image_exec_clear(&self->image);
-        // As Linux, a failure from here on ends the process with SIGSEGV.
-        if (windows_image_exec_build(&loader, &program, &self->image, &candidate, &entry, &sp)) {
-            if (!ends_alone(self)) crash(139);
-            kernel_program_release(&program);
-            die(task, KERNEL_SIGSEGV);
-        }
+        int error = windows_image_exec_build(&loader, program, &self->image, &exec->candidate, &exec->entry, &exec->sp);
+        if (error) return error;
     }
-    windows_image_exec_commit(&self->image, &candidate, &self->program, &program, shown_vfs(self), &self->files,
-                              task);
+    windows_image_exec_commit(&self->image, &exec->candidate, &self->program, program, shown_vfs(self));
     keep_vdso_clock(self);
     active->fs_base = 0;
     active->guest.clear_tid = 0;
-    set_entry_state(self, active, entry, sp);
+    set_entry_state(self, active, exec->entry, exec->sp);
     return 0;
+}
+
+static const KernelExecHost exec_host = {.start_elsewhere = exec_elsewhere, .build = exec_build, .replace = exec_replace};
+
+static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
+    WorkerExec exec = {.self = worker_process(task->process)};
+    return kernel_execve(task, kernel_files_of(task), &exec.self->image.memory, args, &exec_host, &exec);
 }
 
 static void set_fs_base(uint64_t base) {
@@ -1667,6 +1678,7 @@ static int end_alone_signal(KernelProcess *process, int signal) {
 // old program is gone or a fault the guest cannot take: the host process with it, unless the process
 // ends alone. Called with the thread's locks held (the SIGNAL class at least).
 static _Noreturn void die(KernelTask *task, int signal) {
+    gdb_rsp_on_exit(task->process, signal); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
     if (!ends_alone(worker_process(task->process))) task->process->host->proc->default_action(signal);
     kernel_process_end_request(task->process, signal);
     kernel_process_end_apply(task->process);
@@ -1928,7 +1940,7 @@ static const char *restore_fork(WorkerProcess *self, const WindowsSnapshotView *
     if (!(exec->argv = calloc(argc + 1, sizeof(*exec->argv)))) return "cannot allocate the arguments";
     for (size_t at = 0; exec->argc < argc; at += strlen(argv + at) + 1)
         if (!(exec->argv[exec->argc++] = _strdup(argv + at))) return "cannot allocate the arguments";
-    kernel_program_show(&worker.mounts.vfs, &self->program);
+    kernel_program_show(&worker.mounts.table.vfs, &self->program);
     // The open files learn of the fork once the process is guest process `pid`.
     kernel_files_after_fork(&self->kernel_files, 1);
     return NULL;
@@ -2064,6 +2076,7 @@ static void dump_shadow_stats_if_enabled(WorkerProcess *self) {
 // together with the final CPU times when the job reports that this process has ended.
 static _Noreturn void exit_process(KernelTask *task, unsigned status) {
     WorkerProcess *self = worker_process(task->process);
+    gdb_rsp_on_exit(task->process, (int)(status & 0xff) << 8);
     dump_shadow_stats_if_enabled(self);
     kernel_lock_acquire(task, KSYS_LOCK_ALL);
     kernel_ptable_begin_exit(&worker.instance.local.processes, self->process.pid);
@@ -2142,7 +2155,7 @@ static int handle_syscall(GuestContext *regs) {
                 (unsigned long long)call.args[3], (unsigned long long)call.args[4],
                 (unsigned long long)call.args[5], (long long)result.value, origin);
     }
-    int replaced = call.number == 59 && result.value == 0 && !result.seccomp_blocked;
+    int replaced = call.number == 59 && result.value == 0 && !result.seccomp_blocked && !task->exiting;
     if (!result.exited && !replaced && kernel_syscall_exit(task, call.number, result.value)) {
         kernel_signal_park(task, regs); // a tracer's stop, a frozen process (kernel_signal_freeze)
         if (kernel_vfork_killed(task->process)) end_killed_vfork(task, regs);
@@ -2334,7 +2347,7 @@ static WindowsSnapshotProcess snapshot_process;
 static const WindowsSnapshotProcess *snapshot_of(WorkerProcess *self) {
     snapshot_process = (WindowsSnapshotProcess){
         .process = &self->process, .files = &self->kernel_files, .image = &self->image,
-        .proc = &worker.mounts.vfs.proc, .program = &self->program, .cpu = &worker.cpu, .isa = &worker.policy.isa,
+        .proc = &worker.mounts.table.vfs.proc, .program = &self->program, .cpu = &worker.cpu, .isa = &worker.policy.isa,
         .thread_state = thread_state, .busy = snapshot_busy};
     return &snapshot_process;
 }
@@ -2544,7 +2557,7 @@ static int start_record(WorkerProcess *self, WindowsSnapshotView *view, unsigned
     if (!error) error = build_first_program(self, &entry, &sp);
     kernel_current = NULL;
     if (error) crash(windows_signal_exit_code(KERNEL_SIGSEGV));
-    kernel_program_show(&worker.mounts.vfs, &self->program);
+    kernel_program_show(&worker.mounts.table.vfs, &self->program);
     windows_snapshot_close(view);
     return run_first_program(self, entry, sp, INVALID_HANDLE_VALUE);
 }
@@ -2586,7 +2599,7 @@ static int start_outside(WorkerProcess *self, WindowsSnapshotView *view, unsigne
     }
     kernel_process_show(&self->process, &self->program.exec);
     kernel_task_name_after(task, &self->program.exec);
-    kernel_program_show(&worker.mounts.vfs, &self->program);
+    kernel_program_show(&worker.mounts.table.vfs, &self->program);
     windows_snapshot_close(view);
     return run_first_program(self, entry, sp, INVALID_HANDLE_VALUE);
 }
@@ -2606,6 +2619,7 @@ int windows_run_fork(HANDLE section) {
     _Alignas(16) unsigned char dispatch_stack[DISPATCH_STACK_BYTES];
     WorkerProcess *self = new_root();
     WindowsSnapshotView view;
+    gdb_rsp_fork_child(); // a debugger's session stays with the parent, whose switches name its port
     if (windows_snapshot_open(section, &view)) return reject("invalid fork snapshot");
     worker.share = WORKER_SHARE_JOIN; // the instance's banks, where its first process made them
     // The parent's switches, before anything reads one.
@@ -2676,7 +2690,7 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
         used += length;
     }
     if (set_debug_options(switches, used, (uint32_t)options->debugc)) return reject("unknown debugging switch");
-    linux_trace_set_mask(linux_trace_parse_env(options->trace));
+    linux_trace_set_mask(linux_trace_parse(options->trace));
     // The instance's identity, which its process table keeps for the processes it starts.
     if (kernel_identity_setup(options->user, options->allow_setuid ? "1" : NULL))
         return reject("--user takes UID or UID:GID");
@@ -2701,7 +2715,7 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     if (windows_files_install_standard(&self->files, &kernel_block_hooks))
         return reject("cannot duplicate worker standard streams");
 
-    int error = windows_image_open_program(&loader, options, &self->kernel_files, &worker.mounts.vfs,
+    int error = windows_image_open_program(&loader, options, &self->kernel_files, &worker.mounts.table.vfs,
                                            &self->program);
     if (error) {
         char words[48];

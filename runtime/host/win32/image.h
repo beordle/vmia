@@ -109,11 +109,12 @@ int windows_image_exec_overlaps(const KernelProgram *program, const WindowsImage
 // an image that windows_image_exec_build builds beside and windows_image_exec_commit replaces.
 void windows_image_exec_clear(WindowsImage *image);
 
-// execve's end, after the engine dropped what it derived from `image`: `candidate` replaces
-// `image`, `next` replaces `program` (/proc/self shows it in `vfs`, unless NULL), the descriptors marked
-// close-on-exec close, and the signal dispositions of `task`'s process reset.
+// execve's end (KernelExecHost.replace), after the engine dropped what it derived from `image`:
+// `candidate` replaces `image`, and `next`, taken (left empty), replaces `program` (/proc/self shows
+// it in `vfs`, unless NULL). What else execve does at its point of no return is core's
+// (core/task/execve.c).
 void windows_image_exec_commit(WindowsImage *image, WindowsImage *candidate, KernelProgram *program,
-                               KernelProgram *next, KernelBuiltinMounts *vfs, GuestFdTable *files, KernelTask *task);
+                               KernelProgram *next, KernelBuiltinMounts *vfs);
 
 // Frees everything `image` maps and its region table.
 void windows_image_release(WindowsImage *image);

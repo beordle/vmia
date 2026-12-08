@@ -169,6 +169,10 @@ int kernel_tmpfs_init(KernelTmpFs *fs);
 // instance whose processes share no memory, or none) it is kernel_tmpfs_init. 0 or a negative
 // Linux errno.
 int kernel_tmpfs_attach(KernelTmpFs *fs, struct Instance *instance, const char *name);
+// As kernel_tmpfs_attach, but a tmpfs made now has the owner, permissions and times of `root` for its
+// root directory, as an overlay's upper layer made for a lower one shows the lower's root
+// (core/fs/mount_plan.h). One that exists keeps its own.
+int kernel_tmpfs_attach_as(KernelTmpFs *fs, struct Instance *instance, const char *name, const KernelStat *root);
 // Lets go of `fs` (kernel_tmpfs_init's or kernel_tmpfs_attach's): what this process holds of it,
 // and its store when the store is the process's own; an instance's store keeps its files for the
 // other processes. The directory entry cache forgets its names. 0, or -LINUX_EBUSY while a file of

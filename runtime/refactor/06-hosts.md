@@ -75,7 +75,7 @@
 
 1. `host/linux/` 实现 `Host` 接口族。`HostClock`、`HostThread`、`HostNet`、`HostEvents` 大部分与 Darwin 共用 `host/posix/`；`HostMem` 用 `mmap`、`mprotect`、`madvise`；`HostProc` 用 `fork`、`waitpid`。
 2. 文件系统用 `host/posix/` 的目录文件系统：`KernelFsOps` 的每个函数是对 `openat`、`fstatat` 等的包装，根是一个目录 fd，用 `openat2` 的 `RESOLVE_IN_ROOT` 把解析限制在 rootfs 之内（内核低于 5.6 时退回逐级解析）。
-3. `worker/main.c`（阶段 5.3 产出）加上 Linux 的装配。不做沙箱和 launcher：Linux 宿主的用途是开发和验证，不是产品。这一点写进 `runtime/README.md`。
+3. `worker/main.c`（阶段 5.3 产出）加上 Linux 的装配。不做沙箱和 launcher：Linux 宿主当时的用途是开发和验证。（后来它成了与其他宿主同等的 `vmia`，见 [31-cli.md](31-cli.md)；它只跑可信程序。）这一点写进 `runtime/README.md`。
 4. `tests/elf-runtime/suite.py` 增加 `--backend linux-runtime`。
 5. CI 的 `check` 任务增加：在 Linux 上跑回归套件和 gVisor 测试。x86-64 的 CI 机器跑 x86-64 guest；aarch64 guest 需要 aarch64 的 CI 机器，没有的话只在本地跑。
 
@@ -182,7 +182,7 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 
 ### 6.4.4 验证了什么、没验证什么
 
-- **编译**：检查 G 把 `ios-aarch64-worker` 的每个文件用 `zig cc -target aarch64-ios -std=c11 -O2 -Wall -Wextra -Werror` 编译。zig 不带 iOS SDK（`-target aarch64-ios` 连 `stdio.h` 都找不到）：G 用 zig 自带的 Darwin（macOS）头文件（`lib/libc/include/any-darwin-any`）加 `tools/macos-sdk-stubs`，目标仍是 iOS，所以头文件里的 iOS 可用性标注生效（`pthread_jit_write_protect_np` 就是这样发现的，也是唯一一处），目标文件的 `LC_BUILD_VERSION` 是 iOS（platform 2，最低 18.0）。没有用"`-target aarch64-macos` 加一个宏"的退路。全部目标文件归档成 `libvmia-ios.a`。设了 `IOS_SDK` 时改用真的 SDK（这里没有，**没有跑过**）。
+- **编译**：检查 G 把 `ios-aarch64-worker` 的每个文件用 `zig cc -target aarch64-ios -std=c11 -O2 -Wall -Wextra -Werror` 编译。zig 不带 iOS SDK（`-target aarch64-ios` 连 `stdio.h` 都找不到）：G 用 zig 自带的 Darwin（macOS）头文件（zig 0.15 的 `lib/libc/include/any-macos-any`，更新的版本叫 `any-darwin-any`，G 取存在的那个）加 `tools/macos-sdk-stubs`，目标是 `aarch64-ios.18.0`，所以头文件里的 iOS 可用性标注按 18.0 生效（`pthread_jit_write_protect_np` 就是这样发现的），目标文件的 `LC_BUILD_VERSION` 是 iOS（platform 2，最低 18.0）。最低版本写在目标里，不随 zig 的默认值变：zig 0.15.2 的默认值更低，`mkfifoat`（iOS 16）会因此报错。没有用"`-target aarch64-macos` 加一个宏"的退路。全部目标文件归档成 `libvmia-ios.a`。设了 `IOS_SDK` 时改用真的 SDK（这里没有，**没有跑过**）。
 - **链接**：zig 没有 iOS 的 libSystem，不能链接 iOS 可执行文件。G 把同一组文件加一个调用接口每个函数的 `main` 链接成 aarch64-macos 的可执行文件，证明库里不缺运行时自己的符号（不证明 iOS 的 libSystem 有库要的每个符号）。
 - **没有运行**：iOS 设备、模拟器、Mac 上都没有跑过任何一行。
 - **Linux 上的进程内配置**：Linux worker 的窗口模式（`ELFRUN_WINDOW=1`：分块窗口、进程内 fork 和 execve、进程内 broker 线程）就是 iOS 要的配置；`tests/linux/run.sh` 已有的窗口测试（`shadow-inprocess-window*`、`fork_file`、busybox sh 的管道和子 shell）在检查 L 里通过。为看共享的 core 还有哪些地方依赖"另一个宿主进程"，把整个 `tests/linux/run.sh` 在 `ELFRUN_WINDOW=1` 下跑了一部分（机器过载，跑到 118 个通过后停下，**不完整**），不通过的（不带窗口时检查 L 全部通过）：
@@ -201,6 +201,10 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 - **沙盒里的路径**：rootfs 放在 app 容器里（随 app 带的只读镜像在 bundle 里；可写的放 `Library/Application Support/`，并标记不进备份）；`state_dir` 用 `tmp/` 或 `Library/Caches/` 下尽量短的路径（guest 的 `/tmp` 和 Unix socket 的名字都在它下面，见 6.4.2 的长度限制）。
 - **信号和崩溃报告**：worker 捕获整个进程的全部信号（guest 的信号、写监视的 `SIGSEGV`、踢线程的 `SIGURG`）。外壳的崩溃报告工具要在实例启动前装好、之后不替换处理函数；app 自己不能再用这些信号。
 - **签名的代码**：没有 JIT；线程化层和 AOT 集合（32 号文档第 4.8 节）随 app 签名发布。App Store 的边界见 32 号文档第 4.9、8 节。
+- **地址空间和内存预算**（查的资料，没有在真机上验证）：默认约 7 GB 的虚拟地址空间，有 `com.apple.developer.kernel.extended-virtual-addressing` 后约 63 GB，iOS worker 的 8 GiB arena 不申请就放不下。物理内存没有公开的上限，各设备实测约 3–6 GB：guest 的总内存按 `os_proc_available_memory()` 定预算。
+- **故障走信号，不走 Mach 异常**：iOS 上进程内的 Mach 异常处理不可行，`SIGSEGV`/`SIGBUS` 的处理函数可用。Darwin worker 今天就走信号，以后也不要改成异常端口。
+- **privacy manifest**：`stat`、开机时间、磁盘空间是 required-reason API，要在 privacy manifest 里声明理由。
+- **挂起的时间**：切到后台约 5 秒就被挂起。
 
 ### 6.4.6 还没做的
 
@@ -208,11 +212,23 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 2. `__ulock_*` 换成 `os_sync_wait_on_address`（App Store 不收私有符号）。
 3. core 的伪终端，或确认 iOS 允许 `posix_openpt`。
 4. Unix socket 的宿主名字放不进容器路径（core 的 Unix socket，或相对路径的 bind）。
-5. 用真 iOS SDK 编译（`IOS_SDK`），特别是 `<libproc.h>`、`<mach/mach_vm.h>`、`<removefile.h>`。
+5. 用真 iOS SDK 编译（`IOS_SDK`），特别是 `<libproc.h>`、`<mach/mach_vm.h>`、`<removefile.h>`。 已知的一条：iOS SDK 里没有 `mach_vm_*`（`mach_vm.h` 直接 `#error`），`window_memory.c` 和 `fixed_native.c` 用的 `mach_vm_remap`、`mach_vm_copy` 要换成公开的 `vm_remap`、`vm_copy`、`vm_map`、`mach_make_memory_entry_64`。
 6. 拆掉一个实例而不结束进程（第二个实例）。
 7. 不建进程的宿主上直接挂 `DirFs`，省掉每个文件操作的一次 socket 往返（性能）。
 8. Darwin worker 取 RunSpec 的 `--cpu`、`--insn-policy`、`-w`（macOS 也没有）。
 9. 进程内配置下剩下的语义缺口（22 号文档第 15.6.2 节）：宿主文件的 POSIX 记录锁（等 34-wasm.md 第 7 节的 park 合并后在它上面做），Windows 的每线程 CPU 时间原语；在 Linux 的窗口模式下修，iOS 上同样得到。
+
+## 6.5 Android 宿主（未做）
+
+宿主是一个普通的 ARM64 APK。Android 就是 Linux 内核，所以这个宿主最大限度复用 `host/linux/` 和 `host/posix/`：差别在 libc（Bionic）和应用受的约束，不在内核接口。下面几条都要在设备上确认：
+
+- **页大小。** 设备有 4 KiB 和 16 KiB 两种页，写监视和映射布局两种都要处理（与 macOS 的 16 KiB 页同一套做法）。
+- **seccomp。** 应用进程带系统强制的过滤器；worker 自己用到的宿主系统调用必须都在允许的集合里。
+- **SELinux 的应用域。** 不能 `execve` 应用可写目录里的文件，所以 worker 只能作为 APK 里的原生库加载，guest 程序由我们自己的装载器读入（今天已是如此）。
+- **可执行的匿名内存。** 要确认是否允许、W^X 下怎样发布翻译；不允许时走线程化层（[32-no-jit.md](32-no-jit.md)），与 iOS 相同。
+- **x18。** Android 的 AArch64 平台把 x18 留给影子调用栈。6.3 节为 Linux aarch64 列的 `-ffixed-x18` 在这里更严：worker 调用的 Bionic 和系统库也不能依赖 x18 的值被保留。
+- **建进程。** 应用进程能否 fork 出子进程决定 `create_processes` 的取值；不能时沿用 iOS 的进程内配置（6.4 节，[22-single-process.md](22-single-process.md)）。
+- **生命周期。** 后台的应用可能被系统回收：实例在进入后台时拍快照（[11-snapshot.md](11-snapshot.md)），回来时恢复。
 
 ## 本阶段完成后的状态
 

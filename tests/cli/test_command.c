@@ -379,7 +379,7 @@ static const RunHost bare_host = {.platform = "linux/amd64", .sandboxes = one_sa
 static const RunHost image_host = {.platform = "linux/amd64", .sandboxes = one_sandbox, .images = true};
 static const RunHost full_host = {
     .platform = "linux/amd64", .sandboxes = two_sandboxes, .empty_root = true,
-    .cache_policy = true, .publish = true, .detach = true, .gui = true, .audio = true, .serial = true,
+    .cache_policy = true, .publish = true, .names = true, .detach = true, .gui = true, .audio = true, .serial = true,
 };
 
 // What run_spec_check says of the command line `line` on `host`: "" when the host can start it.
@@ -410,6 +410,8 @@ static void test_host(void) {
     CHECK_HOST(parse("restore", "--root", "/srv", "app.snap", NULL), &bare_host, "");
     // What a host may lack is refused by the setting's name, the same on every host.
     CHECK_HOST(parse("run", "-d", "--root", "/srv", "/bin/true", NULL), &bare_host, "-d: is not available on this host yet");
+    CHECK_HOST(parse("run", "--name", "app", "--root", "/srv", "/bin/true", NULL), &bare_host, "--name: is not available");
+    CHECK_HOST(parse("run", "--name", "app", "--root", "/srv", "/bin/true", NULL), &full_host, "");
     CHECK_HOST(parse("run", "-p", "80:80", "--root", "/srv", "/bin/true", NULL), &bare_host, "-p: is not available");
     CHECK_HOST(parse("run", "--gui", "--root", "/srv", "/bin/true", NULL), &bare_host, "--gui: is not available");
     CHECK_HOST(parse("run", "--audio", "--root", "/srv", "/bin/true", NULL), &bare_host, "--audio: is not available");

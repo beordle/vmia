@@ -57,13 +57,6 @@ static int start(RunSpec *spec, const char *state_dir) {
                 unknown);
         return INSTANCE_FAILED;
     }
-    if (spec->gdb && *spec->gdb) {
-#if defined(_WIN32)
-        _putenv_s("ELFRUN_GDB", spec->gdb);
-#else
-        setenv("ELFRUN_GDB", spec->gdb, 1);
-#endif
-    }
     return instance_run(spec);
 }
 

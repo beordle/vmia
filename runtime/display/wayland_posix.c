@@ -157,12 +157,7 @@ static void io_wake(void *ctx) {
     while (write(self->wake_pipe[1], &b, 1) < 0 && errno == EINTR) {}
 }
 
-static int option(const char *name) {
-    const char *value = getenv(name);
-    return value && !strcmp(value, "1");
-}
-
-WaylandSocket *wayland_socket_create(const char *socket_path, const HostDisplayHal *hal) {
+WaylandSocket *wayland_socket_create(const char *socket_path, const HostDisplayHal *hal, const WaylandOptions *options) {
     if (!socket_path || !*socket_path || !hal) return NULL;
     WaylandSocket *self = calloc(1, sizeof(*self));
     if (!self) return NULL;
@@ -175,14 +170,13 @@ WaylandSocket *wayland_socket_create(const char *socket_path, const HostDisplayH
         .memory_file = io_memory_file, .pipe = io_pipe, .read = io_read, .write = io_write,
         .lock = io_lock, .unlock = io_unlock, .wake = io_wake,
     };
-    WaylandOptions options = {.debug = option("VMIA_WL_DEBUG"), .legacy_wine_popups = option("VMIA_WINE_LEGACY_POPUPS")};
 
     if (pipe(self->wake_pipe) != 0) goto fail;
     for (int i = 0; i < 2; ++i) {
         set_cloexec(self->wake_pipe[i]);
         fcntl(self->wake_pipe[i], F_SETFL, O_NONBLOCK);
     }
-    self->comp = wayland_compositor_new(hal, &io, &options);
+    self->comp = wayland_compositor_new(hal, &io, options);
     if (!self->comp) goto fail;
 
     self->listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);

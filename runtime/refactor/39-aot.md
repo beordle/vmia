@@ -116,11 +116,15 @@ guest PC ─┬─ 跳转缓存命中（模块里查，或引擎查）→ 进模
 | 目标 | AOT 集合 | 怎样到设备上 | 缓存 |
 | --- | --- | --- | --- |
 | 浏览器 | `rootfs.aot`（索引）加 `rootfs.aot.d/<摘要>.wasm`（模块），放在 `rootfs.pack` 旁边 | 第一次用到一个模块时取（懒） | 按摘要存 IndexedDB 或 OPFS：内容寻址，永不过期；编译结果靠浏览器的 wasm 代码缓存 |
-| iOS | arm64 影子翻译器的映像，签名（framework 的代码段或签名的独立文件），银行头也签名（27 第 13 节 2(b)） | 随 app 更新 | 不需要 |
+| iOS | arm64 影子翻译器的映像，签名（app 包里 `.framework` 的代码：iOS 上只有签名的 Mach-O 页能执行，签名的独立文件不行），银行头也签名（27 第 13 节 2(b)） | 随 app 更新 | 不需要 |
 | macOS、Windows ARM64 | arm64 映像文件，或者直接用持久缓存（30） | 随发行包 | 持久缓存 |
 | x86-64 宿主 | 不需要 AOT：JIT 加持久缓存 | — | 持久缓存 |
 
 profile 只来自开发者自己录制的负载（32 第 8 节决定 5），不从用户的设备收集。浏览器的集合由 `tools/aot_wasm_image.sh VMIA_WASM ROOT PACK` 做：在 Node 里用这个构建的 `vmia.wasm` 跑一组固定的命令（shell、busybox 里计算的命令、musl 的字符串和 stdio），每条录一份 profile，再用同一棵树的 `vmia-aot-build` 在 `PACK` 旁边写出 `NAME.aot` 和 `NAME.aot.d/`。集合与做它的构建配套：换了 `vmia.wasm` 就要重做。
+
+**iOS 包的规矩**（查的资料，没有在真 SDK 或真机上验证）：可执行的翻译只能放在 `.framework` 里（不收裸 dylib，不收嵌套的 framework，同一个 Team ID 签名，可以 `dlopen`）；app 解压后不超过 4 GB，每个可执行文件的 `__TEXT` 不超过 500 MB（是否按 framework 分别计要实测），超过 200 MB 时 App Store Connect 有蜂窝网络下载的警告。数据可以后下载、代码不行：按需资源明确不含可执行代码，所以 rootfs 的数据镜像可以首次启动后下载，用"版本号加内容摘要"和随 app 的 AOT 集合配对（AOT 的键本来就是内容摘要）。
+
+**整个 rootfs 全部翻译有多大**（2026-12-07，在 x86-64 容器里跑 arm64 翻译器，CPU 型号没有记录）：Alpine 3.21 aarch64 的 80 个包（含 python3、nodejs、git、gcc、perl、vim），解压后 340 MB、362 个 ELF，按 1 KiB 单元用 `aarch64_translate_page` 翻译，`immutable=1`。可执行段共 219 MiB，其中真正的代码节（`SHF_EXECINSTR`）126 MiB，去掉 gcc 是 62 MiB。翻译结果对可执行段的体积比：主体代码 1.27×（`redirect_low_window` 时 1.56×），冷存根 1.54×（1.93×），压缩的偏移表 0.28×；0 个页失败，耗时 1.9 s 和 1.6 s。由此估计整套的映像约 195–230 MiB，去掉 gcc 约 100–115 MiB（前提是只翻代码节、AOT 不要冷存根，后者是推断）。没有量分块窗口，即 iOS worker 实际用的配置。这是"按 profile 做 AOT"（32 第 8 节决定 4）的上限，也是对照 500 MB `__TEXT` 限制的依据。
 
 ## 8. M3 第一部分做成的样子
 
@@ -138,7 +142,7 @@ profile 只来自开发者自己录制的负载（32 第 8 节决定 5），不�
 
 ### 8.3 速度
 
-在一台 4 个 vCPU 的 Intel Xeon @ 2.30GHz（Firecracker 虚拟机，Linux 6.18）上，Node v22.23.5。三种配置交替运行，各 5 次，取中位数，墙钟时间，包括进程启动（原生 vmia 约 9 ms；Node 加载、编译 `vmia.wasm`、装 pack 约 220 ms）：原生是 Linux 的 `vmia run --root alpine`（Linux worker，影子翻译器），解释是 `vmia.wasm` 加 `--debug aot=off`，AOT 是 `vmia.wasm` 加用这几条命令的小输入录的映像。输出（取 md5）三种都一样。
+在一台 4 个 vCPU 的 Intel Xeon @ 2.30GHz（虚拟机，Linux 6.18）上，Node v22.23.5。三种配置交替运行，各 5 次，取中位数，墙钟时间，包括进程启动（原生 vmia 约 9 ms；Node 加载、编译 `vmia.wasm`、装 pack 约 220 ms）：原生是 Linux 的 `vmia run --root alpine`（Linux worker，影子翻译器），解释是 `vmia.wasm` 加 `--debug aot=off`，AOT 是 `vmia.wasm` 加用这几条命令的小输入录的映像。输出（取 md5）三种都一样。
 
 | 负载（Alpine busybox） | 原生 vmia | 解释 | AOT | AOT / 原生 | 解释 / AOT |
 | --- | --- | --- | --- | --- | --- |
@@ -172,3 +176,4 @@ profile 只来自开发者自己录制的负载（32 第 8 节决定 5），不�
 - **wasm 后端的运行时 JIT**（34 第 5.2 节的第 1 层）：同一个后端在运行时按批编译热块，结果进同一个跳转缓存；可写可执行的内存要写位图（34 第 4.4 节）。
 - **块之间的状态缓存**（寄存器在局部变量里跨块、标志位的区域内活跃性）：今天每个块进出都经状态。
 - x86-64 影子翻译器的 AOT（不写代码的银行头）。
+- **考虑过、没有采用：全量翻译加稠密地址表。** 把每个 4 字节对齐的地址都当指令翻译，间接跳转查 `表[(pc − 基址) / 4]`，一次加载必定命中；表和代码一样大（每条指令 4 字节），不能跨指令优化；x86 的指令不定长，不适用。

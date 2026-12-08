@@ -227,6 +227,12 @@ static void invalidate_locked(uint64_t start, size_t size) {
     aarch64_return_stack_clear(&g_dbt.main_state);
 }
 
+// The RSP server's callback (engine/shadow/gdb_rsp.h): one translator, no engine object.
+static void invalidate_engine(void *engine, uint64_t start, size_t size) {
+    (void)engine;
+    invalidate_locked(start, size);
+}
+
 void vtrace_dbt_invalidate(uint64_t start, size_t size) {
     pthread_mutex_lock(&g_dbt.lock);
     invalidate_locked(start, size);
@@ -285,7 +291,7 @@ static uintptr_t enter_locked(AArch64ThreadState *state, uint64_t guest_pc) {
     if (gdb_rsp_active()) {
         GuestContext regs = {.v = state->saved_v};
         save_context(&regs, state, guest_pc);
-        if (gdb_rsp_before_enter_context(&regs, &guest_pc, getpid())) {
+        if (gdb_rsp_before_enter_context(&regs, &guest_pc, NULL)) {
             guest_pc = load_context(state, &regs);
         }
     }
@@ -294,7 +300,7 @@ static uintptr_t enter_locked(AArch64ThreadState *state, uint64_t guest_pc) {
         fprintf(stderr, "vtrace_darwin: failed to translate %#llx\n", (unsigned long long)guest_pc);
         _exit(139);
     }
-    if (gdb_rsp_active()) gdb_rsp_after_enter_locked();
+    if (gdb_rsp_active()) gdb_rsp_after_enter_locked(NULL);
     state->seen_gen = g_dbt.next_gen;
     return translation_of(page, guest_pc);
 }
@@ -337,7 +343,7 @@ uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_p
         int sig = (kind == FN_TRAP_DEBUG_BREAK || kind == FN_TRAP_DEBUG_STEP || kind == FN_TRAP_BRK) ? 5 : 4;
         GuestContext regs = {.v = state->saved_v};
         save_context(&regs, state, guest_pc);
-        gdb_rsp_stop_context(&regs, &guest_pc, sig, kind == FN_TRAP_DEBUG_BREAK, getpid());
+        gdb_rsp_stop_context(&regs, &guest_pc, sig, kind == FN_TRAP_DEBUG_BREAK, NULL);
         guest_pc = load_context(state, &regs);
         uintptr_t s = enter_locked(state, guest_pc);
         pthread_mutex_unlock(&g_dbt.lock);
@@ -355,7 +361,7 @@ uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t
     if (fault_sig > 0 && gdb_rsp_active()) {
         GuestContext regs = {.v = state->saved_v};
         save_context(&regs, state, guest_pc);
-        gdb_rsp_stop_context(&regs, &guest_pc, fault_sig, 0, getpid());
+        gdb_rsp_stop_context(&regs, &guest_pc, fault_sig, 0, NULL);
         guest_pc = load_context(state, &regs);
     }
     uintptr_t s = enter_locked(state, guest_pc);
@@ -381,7 +387,9 @@ int vtrace_dbt_init(int gdb_port) {
     g_dbt.memory = (GuestMemory){.page_size = 16384, .regions = &g_dbt.full_user_region, .region_count = 1};
 
     if (gdb_port > 0) {
-        if (gdb_rsp_init(gdb_port, &g_dbt.memory, &vtrace_gdb_ops, invalidate_locked, FN_CODE_SIZE, 2) != 0) {
+        // One thread, without a KernelTask: the debugger sees thread 1 (gdb_rsp.h).
+        static const GdbRspEngineOps engine_ops = {.invalidate_locked = invalidate_engine};
+        if (gdb_rsp_init(gdb_port, &g_dbt.memory, &vtrace_gdb_ops, &engine_ops, NULL, FN_CODE_SIZE, 2) != 0) {
             fprintf(stderr, "vtrace_darwin: failed to bind --gdb 127.0.0.1:%d\n", gdb_port);
             return -1;
         }
@@ -403,7 +411,7 @@ _Noreturn void vtrace_dbt_run(uint64_t entry_pc, uint64_t initial_sp) {
     if (gdb_rsp_active()) {
         GuestContext regs = {.v = g_dbt.main_state.saved_v};
         save_context(&regs, &g_dbt.main_state, entry_pc);
-        gdb_rsp_stop_context(&regs, &entry_pc, 5, 0, getpid());
+        gdb_rsp_stop_context(&regs, &entry_pc, 5, 0, NULL);
         entry_pc = load_context(&g_dbt.main_state, &regs);
     }
     uintptr_t shadow = enter_locked(&g_dbt.main_state, entry_pc);

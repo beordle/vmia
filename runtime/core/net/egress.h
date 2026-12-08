@@ -180,7 +180,7 @@ typedef struct {
 // Reads `spec`:
 //   direct                                  every destination directly (no handler)
 //   deny                                    every destination refused with ENETUNREACH, as a
-//                                           host with no route outside (Docker's --network none)
+//                                           host with no route outside
 //   socks5://[USER[:PASSWORD]@]HOST:PORT    every destination through this SOCKS5 server; HOST
 //                                           is an IPv4 address or a bracketed IPv6 address; USER
 //                                           and PASSWORD may use %XX escapes
