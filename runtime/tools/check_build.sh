@@ -45,7 +45,9 @@
 # H  the browser page (runtime/embed/web/; refactor/39-terminals.md, section 6): tools/build_web.sh
 #    makes its static directory from VMIA_TEST_ROOTFS, and headless Chromium, driven by Playwright,
 #    opens a login shell in it, cross-origin isolated and not, types, interrupts, pastes and resizes
-#    (tests/web/run.sh), and takes a screenshot (OUT_DIR/H/page.png). Skipped without Node,
+#    (tests/web/run.sh), and takes a screenshot (OUT_DIR/H/page.png); a busybox workload runs mostly
+#    in the shipped code made ahead of time and in what the page translated itself, and a second
+#    visit fetches and translates nothing again (refactor/39-aot.md, section 10). Skipped without Node,
 #    VMIA_TEST_ROOTFS, Playwright (PLAYWRIGHT, default: Node's global playwright) or its Chromium.
 # K  leak checks (tests/leak/run.sh): the Linux x86-64 worker built with LeakSanitizer runs L's guest
 #    programs, and every process it is checks its heap as it ends; fails on a leak. Needs an x86-64
@@ -492,7 +494,7 @@ check_V() {
 check_H() {
     need_zig H || return 0
     if ZIG="$zig" sh "$runtime/../tests/web/run.sh" "$out/H" >"$out/H.log" 2>&1; then
-        grep -E '^web: .*(skipped|screenshot)' "$out/H.log" | sed 's/^/    /' || :
+        grep -E '^web: .*(skipped|screenshot|aot: workload)' "$out/H.log" | sed 's/^/    /' || :
         pass H
     else
         sed 's/^/    /' "$out/H.log" | tail -n 30
