@@ -6,12 +6,12 @@
 // x86_sse_helper, whose arguments name the operation, the destination register and where in the
 // state the source operand is (an XMM register, or X86CpuState.xtmp where the instruction put a
 // memory or general-register operand). The results do not depend on the host: floating point is
-// IEEE arithmetic of C's float and double, with x86's NaN rules, MXCSR's DAZ and FTZ and its
-// rounding control for conversions and ROUND made explicit.
+// SoftFloat's (third_party/softfloat3), rounded by MXCSR.RC, with x86's NaN rules, DAZ, FTZ and
+// MXCSR's sticky exception flags, as the CPU has them (tests/linux/sse_float.c).
 //
-// Not modeled (refactor/37-ir.md, "SSE"): MXCSR's exception flags and unmasked floating-point
-// exceptions (SIGFPE); rounding modes other than to-nearest for arithmetic; RCPPS, RCPSS, RSQRTPS
-// and RSQRTSS give the exact quotient rounded, not a CPU's 12-bit approximation.
+// Not modeled (refactor/37-ir.md, "SSE"): unmasked floating-point exceptions (#XM, SIGFPE): the
+// result is the masked one, and the flag is set; RCPPS, RCPSS, RSQRTPS and RSQRTSS give the exact
+// quotient rounded, not a CPU's 12-bit approximation.
 
 #include "../ir/ir.h"
 
