@@ -1,0 +1,67 @@
+#ifndef ELF_RUNTIME_ENGINE_SHADOW_GDB_RSP_H
+#define ELF_RUNTIME_ENGINE_SHADOW_GDB_RSP_H
+
+#include "core/guest.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef void (*GdbRspInvalidateFn)(uint64_t start, size_t size);
+
+typedef struct {
+    const char *target_xml;
+    const char *host_info;
+    void (*format_process_info)(char *out, size_t cap, int32_t tid);
+    void (*format_register_info)(unsigned regno, char *out, size_t cap);
+    size_t (*read_all_regs)(void *ctx, char *hex_out, size_t cap);
+    int (*write_all_regs)(void *ctx, const char *hex_in);
+    int (*read_reg)(void *ctx, unsigned regno, char *hex_out, size_t cap);
+    int (*write_reg)(void *ctx, unsigned regno, const char *hex_in);
+    uint64_t (*get_pc)(void *ctx);
+} GdbRspArchOps;
+
+// Little-endian hex helpers for GdbRspArchOps implementations.
+void gdb_rsp_encode_le64(char *out, uint64_t v);
+void gdb_rsp_encode_le32(char *out, uint32_t v);
+int gdb_rsp_decode_le64(const char *hex, uint64_t *out);
+int gdb_rsp_decode_le32(const char *hex, uint32_t *out);
+
+// Starts listening on 127.0.0.1:port when port > 0. Returns 0 on success, -1 on error.
+int gdb_rsp_init(int port, const GuestMemory *memory, const GdbRspArchOps *arch,
+                 GdbRspInvalidateFn invalidate_locked, uint64_t page_size, int diagnostic_fd);
+
+// Non-zero when a vdebug RSP session is enabled (ELFRUN_GDB=<port>).
+int gdb_rsp_active(void);
+
+// Non-zero while executing a single-step (either user `s` or stepping over a breakpoint).
+int gdb_rsp_step_active(void);
+
+// Non-zero if a software breakpoint is set at `addr`.
+int gdb_rsp_has_breakpoint(uint64_t addr);
+
+// Returns the active software breakpoint array.
+void gdb_rsp_breakpoints(const uint64_t **breakpoints, size_t *breakpoint_count);
+
+// Populates breakpoint and single-step fields for translating an AArch64 guest page `unit`.
+void gdb_rsp_translate_params(uint64_t unit, const uint64_t **breakpoints, size_t *breakpoint_count,
+                              int *single_step, uint64_t *single_step_pc);
+
+// Called before entering translated code. Handles single-step completion and breakpoint step-over.
+// Returns non-zero if the caller should reload registers from `ctx` (e.g. debugger modified state).
+int gdb_rsp_before_enter_context(void *ctx, uint64_t *pc, int32_t tid);
+
+// Transitions STEP_ARMED -> STEP_EXECUTED once the single-step translation is ready to run.
+void gdb_rsp_after_enter_locked(void);
+
+// Enters the RSP stop loop for an initial stop, breakpoint, single-step, or fatal signal.
+// Updates *pc on resume.
+void gdb_rsp_stop_context(void *ctx, uint64_t *pc, int signal_num, int is_swbreak, int32_t tid);
+
+// Notifies the connected debugger that the guest exited with `status`.
+void gdb_rsp_on_exit(int status);
+
+// Async-signal-safe: records a fatal guest signal so the safe-point trampoline stops in RSP.
+void gdb_rsp_arm_fault(int linux_sig);
+int gdb_rsp_take_fault(void);
+
+#endif

@@ -97,6 +97,10 @@ typedef struct {
     int full; // the code did not fit in `cap` words (part of overflow)
     const GuestCpuModel *cpu;
     const GuestIsaPolicy *isa;
+    const uint64_t *breakpoints;
+    size_t breakpoint_count;
+    int single_step;
+    uint64_t single_step_pc;
 } EmitCtx;
 
 uint32_t aarch64_encode_b(int64_t delta_words) {
@@ -1409,6 +1413,23 @@ static void emit_dc_zva(EmitCtx *c, unsigned rd) {
 
 // The translation of one guest instruction, as the front end (decode.h) classified it.
 static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
+    if (c->single_step) {
+        if (pc == c->single_step_pc + 4) {
+            emit_trap_insn(c, pc, FN_TRAP_DEBUG_STEP);
+            return;
+        }
+        if (pc != c->single_step_pc) {
+            emit(c, FN_NOP);
+            return;
+        }
+    } else if (c->breakpoint_count) {
+        for (size_t i = 0; i < c->breakpoint_count; ++i) {
+            if (c->breakpoints[i] == pc) {
+                emit_trap_insn(c, pc, FN_TRAP_DEBUG_BREAK);
+                return;
+            }
+        }
+    }
     AArch64Decoded d;
     aarch64_decode(insn, pc, c->isa, c->cpu, &d);
     unsigned rd = d.rd, rn = d.rn;
@@ -1427,11 +1448,11 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
     case AARCH64_DECODED_ADR: emit_value_to(c, rd, d.address); return;
     case AARCH64_DECODED_BL: add_site(c, SITE_BL, pc, (TargetSrc){.slot = -1}, d.target); return;
     case AARCH64_DECODED_B:
-        if (d.target - c->guest_page < FN_CODE_SIZE) emit_intra(c, d.target, insn, 0);
+        if (!c->single_step && d.target - c->guest_page < FN_CODE_SIZE) emit_intra(c, d.target, insn, 0);
         else emit_cross_branch_stub_ref(c, d.target);
         return;
     case AARCH64_DECODED_BCOND:
-        if (d.target - c->guest_page < FN_CODE_SIZE) {
+        if (!c->single_step && d.target - c->guest_page < FN_CODE_SIZE) {
             emit_intra(c, d.target, insn, 1);
         } else {
             // AL and NV are both always true in A64. Only a predicate with a real inverse can
@@ -1452,7 +1473,7 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             emit(c, ldr_x28(26, (unsigned)slot * 8));
             test_insn = (insn & ~31u) | 26u;
         }
-        if (d.target - c->guest_page < FN_CODE_SIZE) {
+        if (!c->single_step && d.target - c->guest_page < FN_CODE_SIZE) {
             // A TBZ or TBNZ takes two words: itself and a NOP where it reaches its target, as it
             // nearly always does, else the inverted TBZ over a B (patch_intra_branches).
             emit_intra(c, d.target, test_insn, tbz ? 3 : 2);
@@ -1671,6 +1692,8 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
         .redirect_low_window = req->redirect_low_window, .immutable = req->immutable,
         .ahead_of_time = req->ahead_of_time, .window = req->window, .window_shift = req->window_shift,
         .overflow = 0, .cpu = req->cpu, .isa = req->isa,
+        .breakpoints = req->breakpoints, .breakpoint_count = req->breakpoint_count,
+        .single_step = req->single_step, .single_step_pc = req->single_step_pc,
     };
 
     for (size_t w = 0; w < FN_CODE_WORDS; ++w) {

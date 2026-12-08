@@ -239,6 +239,10 @@ typedef struct {
     int immutable;               // non-zero for read-only RX code pages (enables direct cross-page patching)
     const GuestCpuModel *cpu;    // what MRS of the CPU ID registers reads; NULL for the armv8 baseline
     const GuestIsaPolicy *isa;   // the instruction set the guest is held to (insn_isa.h); NULL: none
+    const uint64_t *breakpoints; // optional guest PCs that trap with FN_TRAP_DEBUG_BREAK
+    size_t breakpoint_count;
+    int single_step;             // non-zero: execute only single_step_pc, then trap with FN_TRAP_DEBUG_STEP
+    uint64_t single_step_pc;
     // The bytes of code there is room for at shadow_base; 0: FN_MAX_TRANSLATION_WORDS words, what
     // any page fits in.
     size_t max_code_bytes;
