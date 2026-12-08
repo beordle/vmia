@@ -2943,6 +2943,8 @@ static int64_t transfer_stream(const GuestSockets *sockets, SocketObject *object
     // privately with peek so the host cannot advance the stream when no bytes were requested.
     int probe = tcp && !writing && !urgent && !size;
     char probe_byte;
+    // A staged receive's window, the task's transfer buffer where it fits (kernel_transfer_take).
+    KernelTransfer scratch_hold = {0};
     char *scratch = NULL;
     size_t scratch_size = 0;
     size_t target = 1;
@@ -2975,13 +2977,16 @@ static int64_t transfer_stream(const GuestSockets *sockets, SocketObject *object
                 }
             }
             if (span > scratch_size) {
-                char *grown = kernel_call_realloc(scratch, span);
-                if (!grown) {
+                // What a smaller window held is not needed: a pass's bytes are copied out before
+                // the next, and a peek receives from the queue's head again.
+                kernel_transfer_give(scratch_hold);
+                scratch_hold = kernel_transfer_take(span);
+                scratch = (char *)scratch_hold.bytes;
+                scratch_size = scratch ? span : 0;
+                if (!scratch) {
                     result = -LINUX_ENOMEM;
                     break;
                 }
-                scratch = grown;
-                scratch_size = span;
             }
         }
         unsigned timestamp_option = timestamp ? object->state->receive_timestamp : 0;
@@ -3089,7 +3094,7 @@ static int64_t transfer_stream(const GuestSockets *sockets, SocketObject *object
         moved = socket_read_window(output, scratch, moved);
         if (!moved) result = -LINUX_EFAULT;
     }
-    kernel_call_free(scratch);
+    kernel_transfer_give(scratch_hold);
     if (moved) result = (int64_t)moved;
     if (result >= 0 && !(mode & MSG_PEEK)) kernel_host_ready_refresh(&object->readiness);
     return result;
@@ -3137,7 +3142,8 @@ static int64_t datagram(const GuestSockets *sockets, SocketObject *socket, const
         if (error) return error;
     }
     size_t staging_size = writing ? size : GUEST_STREAM_CHUNK;
-    unsigned char *staged = kernel_call_alloc(staging_size ? staging_size : 1);
+    KernelTransfer staging = kernel_transfer_take(staging_size);
+    unsigned char *staged = staging.bytes;
     if (!staged) return -12;
     if (writing && size) memcpy(staged, guest_memory_data(sockets->memory, buffer.value), size);
     int64_t result = transfer_packet(sockets, socket, staged, staging_size, &peer, &peer_size,
@@ -3155,7 +3161,7 @@ static int64_t datagram(const GuestSockets *sockets, SocketObject *socket, const
             if (!(flags & LINUX_MSG_TRUNC)) result = (int64_t)count;
         }
     }
-    kernel_call_free(staged);
+    kernel_transfer_give(staging);
     return result;
 }
 
@@ -3277,7 +3283,9 @@ static int64_t inet_socket_message(const GuestSockets *sockets, SocketObject *so
     if (!packet && !writing && (flags & LINUX_MSG_OOB) && !size) staging_size = 1;
     SocketReadCursor cursor = {.memory = sockets->memory, .vectors = vectors, .count = count};
     SocketReadCursor *output = stream_read && !discard && size ? &cursor : NULL;
-    unsigned char *staged = discard || output ? NULL : kernel_call_alloc(staging_size ? staging_size : 1);
+    KernelTransfer staging = {0};
+    if (!discard && !output) staging = kernel_transfer_take(staging_size);
+    unsigned char *staged = staging.bytes;
     if (!discard && !output && !staged) return -12;
     if (writing) {
         size_t offset = 0;
@@ -3345,7 +3353,7 @@ static int64_t inet_socket_message(const GuestSockets *sockets, SocketObject *so
             if (!packet || !(flags & LINUX_MSG_TRUNC)) result = (int64_t)received;
         }
     }
-    kernel_call_free(staged);
+    kernel_transfer_give(staging);
     return result;
 }
 

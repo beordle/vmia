@@ -68,10 +68,35 @@ int main(void) {
     CHECK(hostless);
     CHECK_EQ(held(&task), 3);
     kernel_call_free(hostless);
+    KernelTransfer loose = kernel_transfer_take(100);
+    CHECK(loose.bytes && !loose.owner);
+    kernel_transfer_give(loose);
+    kernel_current = &task;
 
-    // The thread is gone with three blocks held: the task lets go of them, once.
+    // The transfer buffer is the task's, kept from one call to the next: the same bytes again.
+    KernelTransfer kept = kernel_transfer_take(1000);
+    CHECK(kept.bytes && kept.owner == &task && aligned(kept.bytes));
+    memset(kept.bytes, 'k', 1000);
+    // Nested in it, and past what the task keeps: blocks of the call's, on the task's list.
+    KernelTransfer nested = kernel_transfer_take(10);
+    KernelTransfer large = kernel_transfer_take(KERNEL_TRANSFER_KEPT + 1);
+    CHECK(nested.bytes && !nested.owner && large.bytes && !large.owner);
+    CHECK(nested.bytes != kept.bytes && large.bytes != kept.bytes);
+    CHECK_EQ(held(&task), 5);
+    kernel_transfer_give(large);
+    kernel_transfer_give(nested);
+    CHECK_EQ(held(&task), 3);
+    kernel_transfer_give(kept);
+    KernelTransfer again = kernel_transfer_take(KERNEL_TRANSFER_KEPT);
+    CHECK(again.owner == &task && again.bytes == task.transfer_buffer);
+    CHECK_EQ(task.transfer_capacity, KERNEL_TRANSFER_KEPT);
+    KernelTransfer same = (kernel_transfer_give(again), kernel_transfer_take(1));
+    CHECK(same.bytes == again.bytes);
+
+    // The thread is gone with three blocks and its transfer buffer held: the task lets go of
+    // them, once.
     kernel_task_release(&task);
-    CHECK(!task.call_memory);
+    CHECK(!task.call_memory && !task.transfer_buffer && !task.transfer_busy);
     kernel_task_release(&task);
     return check_result();
 }
