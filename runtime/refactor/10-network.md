@@ -316,7 +316,7 @@ well as the handler refusing it. Every host reads the same variables, `ELFRUN_EG
 `ELFRUN_DNS` (the Windows launcher's `--egress` and `--dns` take precedence over them), and
 without DNS rules a proxy setting gets the same default everywhere (`kernel_egress_set_dns`, DNS
 below): `localhost answer:127.0.0.1,::1; fake-ip`, so the proxy resolves the guest's names (a Wisp
-relay's default is `localhost answer:127.0.0.1,::1; type=AAAA nodata; remote:8.8.8.8/tcp`, 40-wisp.md section 4); `""`
+relay's default is `localhost answer:127.0.0.1,::1; remote:8.8.8.8/tcp`, 40-wisp.md section 4); `""`
 asks for no rules. A richer handler (per-destination rules) implements `KernelEgress` itself; nothing in
 `core/net/socket.c` assumes the configured one.
 

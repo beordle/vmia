@@ -1,6 +1,6 @@
 // The Wisp pieces in Node, without vmia.wasm (refactor/40-wisp.md, section 9): the packets
 // (protocol.mjs), the policy (policy.mjs), the Cloudflare Worker's admission and destinations
-// (cloudflare/admit.mjs), and the Node relay (server.mjs) with the client (client.mjs) over Node's
+// (cloudflare/admit.mjs) and what it answers of DNS itself (cloudflare/dns.mjs), and the Node relay (server.mjs) with the client (client.mjs) over Node's
 // WebSocket: bytes both ways, the token, the origins, the policy, the stream limit, UDP. Prints one
 // line a check; exits 1 when one fails.
 //
@@ -11,6 +11,7 @@ import {CLOSE, CONTINUE, DATA, REASON, TCP, UDP, decode, encodeClose, encodeConn
   from '../../runtime/embed/wisp/protocol.mjs';
 import {Policy} from '../../runtime/embed/wisp/policy.mjs';
 import {admit, destinationAllowed} from '../../runtime/embed/wisp/cloudflare/admit.mjs';
+import {nameServerConnection, noAaaaReply} from '../../runtime/embed/wisp/cloudflare/dns.mjs';
 import {startServer} from '../../runtime/embed/wisp/server.mjs';
 import {ERRNO, STATE, WispNetwork} from '../../runtime/embed/wisp/client.mjs';
 
@@ -69,6 +70,48 @@ async function until(condition, ms = 5000) {
   check('worker destinations', refused.every(([h, p]) => !destinationAllowed(h, p)) &&
         allowed.every(([h, p]) => destinationAllowed(h, p)) && destinationAllowed('127.0.0.1', 80, {ALLOW: '127.0.0.1'}),
         refused.filter(([h, p]) => destinationAllowed(h, p)).join(' '));
+}
+
+// ---- The Cloudflare Worker's DNS: AAAA answered with no records, the rest forwarded ---------------
+{
+  const query = (id, type, rd = 1) => {
+    const name = [7, ...Buffer.from('example'), 4, ...Buffer.from('test'), 0];
+    return Uint8Array.from([id >> 8, id & 0xff, rd, 0, 0, 1, 0, 0, 0, 0, 0, 0, ...name, 0, type, 0, 1]);
+  };
+  const frame = message => Uint8Array.from([message.length >> 8, message.length & 0xff, ...message]);
+  const aaaa = query(0x1234, 28), reply = noAaaaReply(aaaa);
+  check('dns: AAAA query answered', reply && reply.length === aaaa.length && reply[0] === 0x12 && reply[1] === 0x34 &&
+        reply[2] === 0x81 && reply[3] === 0x80 && reply[5] === 1 && reply[7] === 0 && reply.at(-3) === 28);
+  const response = reply && reply.slice();
+  check('dns: not answered: A, a reply, two questions', noAaaaReply(query(1, 1)) === null &&
+        noAaaaReply(response) === null && noAaaaReply(Uint8Array.from([...aaaa.slice(0, 5), 2, ...aaaa.slice(6)])) === null);
+
+  // A stream of an AAAA query, half an A query, its other half: the AAAA reply at once and no name
+  // server; the A query whole to the name server, made then; its reply back.
+  const got = [], forwarded = [];
+  let opened = 0, ended = false;
+  const upstream = {
+    write: async bytes => { forwarded.push(...bytes); },
+    end: () => {}, abort: () => {},
+    start(callbacks) { upstream.callbacks = callbacks; },
+  };
+  const connection = nameServerConnection(async () => { ++opened; return upstream; });
+  connection.start({data: bytes => got.push(...bytes), end: () => { ended = true; }, error: () => {}});
+  const a = frame(query(0x0101, 1));
+  await connection.write(Uint8Array.from([...frame(aaaa), ...a.slice(0, 9)]));
+  const answeredFirst = opened === 0 && got.length === aaaa.length + 2 && got[2] === 0x12;
+  await connection.write(a.slice(9));
+  upstream.callbacks.data(Uint8Array.from([0, 2, 9, 9]));
+  check('dns: a stream', answeredFirst && opened === 1 && forwarded.join() === [...a].join() &&
+        got.slice(-4).join() === '0,2,9,9' && !ended);
+
+  // Only AAAA: the client's end is the stream's end, and no connection was made.
+  const only = nameServerConnection(async () => { throw new Error('not wanted'); });
+  let onlyEnded = false;
+  only.start({data: () => {}, end: () => { onlyEnded = true; }, error: () => {}});
+  await only.write(frame(query(7, 28)));
+  only.end();
+  check('dns: only AAAA', onlyEnded);
 }
 
 // ---- The Node relay and the client --------------------------------------------------------------
