@@ -1028,9 +1028,15 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
 
 // ---- The module -------------------------------------------------------------------------------------------
 
-static const IrBlock *const *sorting;
+// A block's place in the module, sorted by its guest address: the key carries the address, so the
+// comparison needs nothing but its two arguments.
+typedef struct {
+    uint64_t pc;
+    uint32_t index;
+} BlockOrder;
+
 static int by_pc(const void *x, const void *y) {
-    uint64_t a = sorting[*(const uint32_t *)x]->pc, b = sorting[*(const uint32_t *)y]->pc;
+    uint64_t a = ((const BlockOrder *)x)->pc, b = ((const BlockOrder *)y)->pc;
     return a < b ? -1 : a > b;
 }
 
@@ -1042,11 +1048,16 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
         *why = "no blocks, or more than a module holds";
         return -1;
     }
+    BlockOrder *sorted = malloc(count * sizeof(*sorted));
+    if (!sorted) {
+        *why = "out of memory";
+        return -1;
+    }
+    for (size_t i = 0; i < count; ++i) sorted[i] = (BlockOrder){blocks[i]->pc, (uint32_t)i};
+    qsort(sorted, count, sizeof(sorted[0]), by_pc);
     uint32_t order[IR_WASM_MODULE_BLOCKS];
-    for (size_t i = 0; i < count; ++i) order[i] = (uint32_t)i;
-    sorting = blocks; // the build runs one module at a time
-    qsort(order, count, sizeof(order[0]), by_pc);
-    sorting = NULL;
+    for (size_t i = 0; i < count; ++i) order[i] = sorted[i].index;
+    free(sorted);
 
     Buffer module = {0}, body = {0};
     static const unsigned char magic[] = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00};
