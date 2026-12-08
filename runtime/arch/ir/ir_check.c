@@ -20,6 +20,7 @@ static int fail(char *why, size_t size, uint32_t at, const char *fmt, ...) {
 }
 
 static int is_int(IrType t) { return t >= IR_I8 && t <= IR_I64; }
+static int is_float(IrType t) { return t == IR_I32 || t == IR_I64; } // the bits of a binary32, binary64
 
 static int in_scratch(const IrBlock *b, uint64_t offset, uint64_t bytes) {
     return b->guest->scratch_size && offset >= b->guest->scratch_offset &&
@@ -49,7 +50,10 @@ int ir_check(const IrBlock *b, char *why, size_t why_size) {
             return fail(why, why_size, i, "instruction %u out of order", op->insn);
         if (op->insn != insn) insn = op->insn, put = stored = 0, swapped = IR_NONE;
         if (ir_op_exits(op)) {
-            if (put) return fail(why, why_size, i, "an exit point after a PUT of its instruction");
+            // An EXIT_IF to an address that is its instruction's last operation leaves with the
+            // instruction done (a superblock's conditional branch): it may follow the PUTs.
+            int last = op->op == IR_EXIT_IF && op->aux == IR_TRAP_NONE && (i + 1 == b->nops || b->ops[i + 1].insn != insn);
+            if (put && !last) return fail(why, why_size, i, "an exit point after a PUT of its instruction");
             // After a store only one exit: back to the instruction itself when its CMPXCHG found
             // another value than it expected, which wrote nothing (a locked instruction's retry).
             if (stored && !(swapped != IR_NONE && op->op == IR_EXIT_IF && op->aux == IR_TRAP_NONE &&
@@ -147,6 +151,24 @@ int ir_check(const IrBlock *b, char *why, size_t why_size) {
             // A helper that writes the state is one of its instruction's writes (ir.h).
             if (op->imm && (((const IrHelper *)(uintptr_t)op->imm)->effects & IR_HELPER_WRITES_STATE)) put = 1;
             break;
+        case IR_CALL_IF:
+            if (!op->imm) bad = "no helper";
+            else if (ta != IR_I32 || (tb != IR_VOID && tb != IR_I64) || (tc != IR_VOID && tc != IR_I64))
+                bad = "an i32 condition and i64 arguments";
+            else if (ty != IR_VOID && !is_int(ty)) bad = "an integer result";
+            if (op->imm && (((const IrHelper *)(uintptr_t)op->imm)->effects & IR_HELPER_WRITES_STATE)) put = 1;
+            break;
+        case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV:
+            if (!is_float(ty) || ta != ty || tb != ty) bad = "two floats (i32, i64) of the result's type";
+            break;
+        case IR_FSQRT: if (!is_float(ty) || ta != ty) bad = "a float (i32, i64) of the result's type"; break;
+        case IR_FEQ: case IR_FLT: case IR_FLE:
+            if (ty != IR_I32 || !is_float(sty) || ta != sty || tb != sty) bad = "i32 of two floats of type sty";
+            break;
+        case IR_FTOSI: case IR_SITOF:
+            if (!is_float(ty) || !is_float(sty) || ta != sty) bad = "i32 or i64 of i32 or i64";
+            break;
+        case IR_FCVT: if (!is_float(ty) || !is_float(sty) || ta != sty || ty == sty) bad = "a float of the other width"; break;
         case IR_EXIT_IF: if (ta != IR_I32 || op->aux >= IR_TRAP_COUNT) bad = "an i32 condition and a trap kind"; break;
         default: bad = "an unknown operation"; break;
         }

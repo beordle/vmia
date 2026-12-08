@@ -355,6 +355,17 @@ AOT 构建的步骤：在 Mac 或 Linux 上，用与 app 同一个构建的 work
 - **引擎**：一个引擎终生只走一种方式：`allocate_code` 为空，或 `--debug engine=threaded`（`threaded-only` 同义，到有 AOT 时才不同）。数组在翻译所在的地方做（`translate_unit_locked`，同一个副本、同一种 bank，只是普通内存），由同一个页记录发布在同一张表里，同样被写监视、丢弃、回收、按源找回。`aarch64_shadow_enter_locked` 返回 `aarch64_threaded_entry`（guest PC 放在状态里），线程化层的循环经 `aarch64_shadow_threaded_lookup` 查单元（同 `resolve_indirect` 的无锁查找和纪元）。翻译代码、bank 头、`shadow_entry.S` 的快路径都没有改（`shadow_entry.S` 只多了 `aarch64_shadow_restore_and_go` 一个全局标号，`fn_save_guest` 宏挪进 `shadow_abi.h`）。线程化的引擎不加入实例共享（数组进共享存储是 M4）。
 - **测试**：`tests/arch/run.sh` 把每个 `engine_*.c` 和用 `guest_runner.h`、`guest_differential.h` 的 `guest_*.c`（以及 `guest_window.c`）再编一遍 `-DENGINE_THREADED=1`（`NAME.threaded`），在三种 CPU 上跑；`engine_threaded_diff.c` 是 M1 的差分（第 7.1 节）。
 
+### 4.11 x86-64 guest 的 IR 解释器
+
+第 4.6 节的 x86-64 线程化层还没有做；今天 x86-64 guest 不生成代码时跑的是 IR 解释器（`arch/ir/ir_interp.c`，[37-ir.md](37-ir.md) 第 7 节）：wasm worker 里 AOT 没覆盖的代码，Linux worker 的调试引擎，将来 iOS 上的第一层。它按第 4.7 节的思路做了几样不依赖宿主的：
+
+- **单位放大**：前端顺着直接跳转和条件分支不跳的一边把几段代码连成一个超块（37 第 2 节），块之间的出口少了一半左右（`sh` 的循环 803 万 → 457 万次）。
+- **不算只在出错时才用的东西**：两次访存之间被覆盖的标志在精确状态上仍是活的，标成冷操作，解释器跳过，出错时再补算（37 第 2 节）。
+- **先解码**：块准备一次成紧凑的线程化数组（处理函数按类型和常量操作数特化，computed goto 分派；wasm 里是 `br_table`），同原型的 `predecoded` 加 `threaded`（第 3 节）。
+- **查找便宜**：两路组相联的块缓存，代码字节的比对在映射没变、代码不可写时省掉（37 第 9 节）。
+
+结果是原来的 4.3–14 倍（37 第 7 节的表；Linux 上每秒 62–413 M 条 guest 指令），wasm 里（Node）3.1–6.9 倍。没做的、按第 4.7 节的排序还值得的：块链接（现在查缓存约占 5–9%）、跨块的标志活跃性或惰性标志（循环尾的 `cmp`/`jcc` 每圈算全部六个标志，是剩下最大的一块）、guest 寄存器留在宿主寄存器里（解释器里做不到，要线程化层的 gadget）。
+
 ## 5. 预期速度
 
 ### 5.1 依据

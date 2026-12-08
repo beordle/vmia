@@ -46,7 +46,7 @@
 #include <stdint.h>
 
 enum {
-    IR_WASM_ABI = 1,             // this contract's version: part of every fingerprint of the back end's code
+    IR_WASM_ABI = 2,             // this contract's version: part of every fingerprint of the back end's code
     IR_WASM_MODULE_BLOCKS = 2048, // the most blocks a module holds (refactor/39-aot.md, section 3)
 };
 
@@ -75,7 +75,9 @@ _Static_assert(sizeof(IrWasmContext) == 48, "the context's layout is the blocks'
 enum { IR_WASM_EXIT_WRITE = 1, IR_WASM_EXIT_STACK = 2 };
 
 // The jump cache: where the block of guest address `pc` is in the table, at slot
-// ir_wasm_jump_slot(pc, mask). `function` 0 is none (no block goes to a table's slot 0).
+// ir_wasm_jump_slot(pc, mask). `function` 0 is none (no block goes to a table's slot 0). An empty
+// slot holds ir_wasm_jump_empty(slot): an address whose slot is another, which no lookup there
+// finds (the guest may go to any address, ~0 too).
 typedef struct IrWasmJump {
     uint64_t pc;
     uint32_t function;
@@ -86,6 +88,9 @@ _Static_assert(sizeof(IrWasmJump) == 16, "the jump cache's layout is the blocks'
 static inline uint32_t ir_wasm_jump_slot(uint64_t pc, uint32_t mask) {
     return ((uint32_t)pc ^ (uint32_t)(pc >> 13)) & mask;
 }
+
+// For a mask of at least 1: address 0 is slot 0's, address 1 slot 1's.
+static inline uint64_t ir_wasm_jump_empty(uint32_t slot) { return slot ? 0 : 1; }
 
 // A block's function, as a C caller in the module's memory has it (a function pointer is an index
 // into the table there).

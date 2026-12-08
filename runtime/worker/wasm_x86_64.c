@@ -44,6 +44,7 @@
 #include "abi/cpu_model.h"
 #include "abi/guest_abi.h"
 #include "abi/isa_policy.h"
+#include "arch/ir/ir_cache.h"
 #include "arch/ir/wasm.h"
 #include "arch/x86_64/cpu_state.h"
 #include "arch/x86_64/insn_isa.h"
@@ -67,6 +68,7 @@
 #include "core/net/socket.h"
 #include "core/sched/sched.h"
 #include "core/task/clock.h"
+#include "core/task/exec_hooks.h"
 #include "core/task/inprocess.h"
 #include "core/task/program.h"
 #include "core/task/process_set.h"
@@ -103,7 +105,7 @@
 
 enum {
     SLICE_BLOCKS = 4096,   // the most blocks of guest code a thread runs in one slice
-    CACHE_SLOTS = 1 << 12, // blocks a process keeps, by guest address
+    CACHE_BITS = 14,       // a process keeps 2^14 blocks, by guest address
     JUMP_SLOTS = 1 << 12,  // a process's jump cache of blocks made ahead of time (IrWasmJump)
     XSAVE_BYTES = 512 + 64, // the legacy area and the XSAVE header: x87 and SSE
     XSAVE_X87_SSE = 3,
@@ -137,14 +139,6 @@ typedef struct WasmThread {
     struct WasmThread *next_gone;
 } WasmThread;
 
-typedef struct {
-    uint64_t pc;   // 0: empty
-    uint32_t len;  // guest bytes, as `code` holds them
-    unsigned char *code;
-    IrBlock block;
-    int made;
-} CachedBlock;
-
 struct WasmProcess {
     KernelProcess process;
     WasmSpace space;
@@ -153,7 +147,8 @@ struct WasmProcess {
     GuestHost host;
     GuestSockets sockets;
     KernelFutexTable futexes; // its private futexes
-    CachedBlock *cache;       // its threads' blocks (one wasm thread runs them: no lock)
+    IrCache cache;            // its threads' blocks (one wasm thread runs them: no lock)
+    _Atomic uint64_t generation; // the changes of its mappings (exec_invalidate), for the blocks kept
     // Its code that the image made ahead of time has (or a profile records): mappings of files
     // known by their content, and where the blocks of the image are in the table (the jump cache).
     struct AotMapping *aot_maps;
@@ -498,7 +493,7 @@ static void code_changed(void *context, uint64_t start, uint64_t size) {
     if (kept == self->aot_map_count) return;
     self->aot_map_count = kept;
     if (self->jumps)
-        for (size_t i = 0; i < JUMP_SLOTS; ++i) self->jumps[i] = (IrWasmJump){.pc = ~(uint64_t)0};
+        for (size_t i = 0; i < JUMP_SLOTS; ++i) self->jumps[i] = (IrWasmJump){.pc = ir_wasm_jump_empty((uint32_t)i)};
 }
 
 static const WasmCodeWatch code_watch = {.mapped = code_mapped, .changed = code_changed};
@@ -752,7 +747,7 @@ static void aot_start(void) {
 static int aot_process_init(WasmProcess *self) {
     self->jumps = malloc(JUMP_SLOTS * sizeof(*self->jumps));
     if (!self->jumps) return -1;
-    for (size_t i = 0; i < JUMP_SLOTS; ++i) self->jumps[i] = (IrWasmJump){.pc = ~(uint64_t)0};
+    for (size_t i = 0; i < JUMP_SLOTS; ++i) self->jumps[i] = (IrWasmJump){.pc = ir_wasm_jump_empty((uint32_t)i)};
     self->space.watch = &code_watch;
     self->space.watch_context = self;
     return 0;
@@ -810,42 +805,45 @@ static size_t read_code(WasmProcess *self, uint64_t pc, unsigned char *out, size
 
 static size_t fetch(void *ctx, uint64_t pc, unsigned char *out, size_t max) { return read_code(ctx, pc, out, max); }
 
-static int still_valid(WasmProcess *self, const CachedBlock *cached) {
-    unsigned char now[X86_LIFT_PAGE + 16];
-    if (cached->len > sizeof now) return 0;
-    return read_code(self, cached->pc, now, cached->len) == cached->len && !memcmp(now, cached->code, cached->len);
+// Whether a store can change code at [pc, pc + len) without an munmap, mmap or mprotect: it is
+// writable, or another view of it may be (a shared mapping), or it is not a mapping's at all.
+static int writable(void *ctx, uint64_t pc, size_t len) {
+    const GuestMemory *memory = &((WasmProcess *)ctx)->space.memory;
+    for (uint64_t at = pc & ~(uint64_t)(X86_LIFT_PAGE - 1); at < pc + len; at += X86_LIFT_PAGE) {
+        size_t index;
+        if (!mm_find_region(memory, at < pc ? pc : at, &index) ||
+            (memory->regions[index].permissions & (GUEST_WRITE | GUEST_SHARED)))
+            return 1;
+    }
+    return 0;
 }
 
-// The block at `pc`, kept while its code is unchanged (as host/linux/interp_x86_64.c's). NULL
-// without memory.
-static const IrBlock *block_at(WasmProcess *self, uint64_t pc) {
-    CachedBlock *c = &self->cache[(pc * UINT64_C(0x9e3779b97f4a7c15)) >> (64 - 12)]; // CACHE_SLOTS = 2^12
-    if (c->pc == pc && c->made && still_valid(self, c)) return &c->block;
-    if (aot.profiling) profile_block(self, pc);
-    if (!c->made) {
-        ir_block_init(&c->block, &x86_ir_guest);
-        c->made = 1;
-    }
-    c->pc = 0;
-    X86LiftSource source = {self, fetch};
-    X86LiftOptions options = {&worker.isa, 0, 0};
-    if (x86_lift_block(&c->block, pc, &source, &options)) return NULL;
-    unsigned char *code = realloc(c->code, c->block.len ? c->block.len : 1);
-    if (!code) return NULL;
-    c->code = code;
-    c->len = (uint32_t)read_code(self, pc, c->code, c->block.len);
-    if (c->len == c->block.len) c->pc = pc;
-    return &c->block;
+// Core changed what is mapped, or its permissions (core/task/exec_hooks.h): the kept blocks are
+// compared with their code again before they run (arch/ir/ir_cache.h).
+static void invalidate(void *backend, uint64_t start, size_t size) {
+    (void)start, (void)size;
+    atomic_fetch_add_explicit(&((WasmProcess *)backend)->generation, 1, memory_order_release);
 }
 
-static void drop_cache(WasmProcess *self) {
-    if (!self->cache) return;
-    for (size_t i = 0; i < CACHE_SLOTS; ++i) {
-        if (self->cache[i].made) ir_block_destroy(&self->cache[i].block);
-        free(self->cache[i].code);
-    }
-    free(self->cache);
-    self->cache = NULL;
+static void no_op(void *backend) { (void)backend; }
+
+static const ExecHooks exec_hooks = {.invalidate = invalidate, .host_block = no_op, .host_unblock = no_op};
+
+static int lift(void *ctx, IrBlock *b, uint64_t pc) {
+    X86LiftSource source = {ctx, fetch};
+    X86LiftOptions options = {.policy = &worker.isa, .superblock = 1};
+    if (x86_lift_block(b, pc, &source, &options)) return -1;
+    // The profile has where each run of its code starts: where a block of the image (made
+    // ahead of time, one block a run) would.
+    if (aot.profiling)
+        for (uint32_t r = 0; r < b->nranges; ++r) profile_block(ctx, b->ranges[r].pc);
+    return 0;
+}
+
+// The block at `pc`, kept while its code is unchanged (arch/ir/ir_cache.h). NULL without memory.
+static const IrInterpCode *block_at(WasmProcess *self, uint64_t pc) {
+    const IrCacheHost host = {self, &x86_ir_guest, fetch, NULL, lift, &self->generation, writable};
+    return ir_cache_block(&self->cache, &host, pc);
 }
 
 // Outside the window nothing is the guest's.
@@ -1022,13 +1020,15 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             kind = aot_run(t, function, SLICE_BLOCKS - blocks, &ran);
             blocks += ran > 0 ? ran - 1 : 0;
         } else {
-            const IrBlock *b = block_at(self, t->s.rip);
-            if (!b) {
+            const IrInterpCode *code = block_at(self, t->s.rip);
+            if (!code) {
                 fprintf(stderr, "vmia: no memory for the interpreter's block at %#llx\n", (unsigned long long)t->s.rip);
                 abort();
             }
             ++aot.misses;
-            kind = x86_cpu_run_block(&t->s, &t->interp, b, &memory);
+            IrExit exit;
+            kind = ir_interp_exec(&t->interp, code, &t->s, &memory, &exit);
+            if (kind == 0) kind = x86_cpu_exit(&t->s, &exit);
         }
         if (kind == X86_EXIT_SYSCALL) {
             save_regs(t);
@@ -1285,14 +1285,14 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     }
     kernel_process_exec(task, &prepared.exec);
     wasm_space_reset(&self->space);
-    drop_cache(self);
-    self->cache = calloc(CACHE_SLOTS, sizeof(CachedBlock));
+    ir_cache_destroy(&self->cache);
+    int no_cache = ir_cache_init(&self->cache, CACHE_BITS);
     guest_fd_close_on_exec(&self->files);
     kernel_signal_on_exec(task);
     t->clear_child_tid = 0;
     kernel_program_release(&self->program);
     self->program = prepared;
-    if (!self->cache || install_program(self, t)) {
+    if (no_cache || install_program(self, t)) {
         // Past the point of no return: the process ends as Linux's execve ends it then.
         kernel_process_end_request(task->process, SIGSEGV_);
         kernel_process_end_apply(task->process);
@@ -1314,14 +1314,15 @@ static WasmProcess *make_process(void) {
     WasmProcess *self = calloc(1, sizeof(*self));
     if (!self) return NULL;
     if (wasm_space_init(&self->space, guest_abi_x86_64.page_size) ||
-        !(self->cache = calloc(CACHE_SLOTS, sizeof(CachedBlock))) || aot_process_init(self)) {
+        ir_cache_init(&self->cache, CACHE_BITS) || aot_process_init(self)) {
         aot_process_destroy(self);
-        free(self->cache);
+        ir_cache_destroy(&self->cache);
         wasm_space_destroy(&self->space);
         free(self);
         return NULL;
     }
     self->space.memory.objects = worker.instance.instance.objects;
+    exec_hooks_set(&self->space.memory, &exec_hooks, self);
     self->process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .host = wasm_host_system(&host_worker),
                                     .memory = &self->space.memory, .guest_host = &self->host,
                                     .instance = &worker.instance.instance, .sched = &worker.sched};
@@ -1339,7 +1340,7 @@ static WasmProcess *make_process(void) {
 }
 
 static void free_process(WasmProcess *self) {
-    drop_cache(self);
+    ir_cache_destroy(&self->cache);
     aot_process_destroy(self);
     wasm_space_destroy(&self->space);
     kernel_program_release(&self->program);

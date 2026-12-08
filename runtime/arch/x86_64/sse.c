@@ -1,9 +1,10 @@
 // What the SSE instructions compute (sse.h), in standard C without the C library's mathematics:
-// rounding to an integer and the square root are written here, so that the result is the same on
-// every host and no build needs libm.
+// floating point through SoftFloat (third_party/softfloat3), so that the result and MXCSR's flags
+// are the same on every host and no build needs libm.
 
 #include "sse.h"
 #include "cpu_state.h"
+#include "x87_internal.h"
 
 #include <string.h>
 
@@ -42,176 +43,131 @@ static uint64_t sat_u(int64_t v, unsigned n) {
 }
 
 // ---- Floating point ------------------------------------------------------------------------
+// x86's SSE arithmetic exactly: SoftFloat 3e (third_party/softfloat3, with its 8086-SSE NaN rules:
+// the first NaN operand quieted, else the default NaN, the negative quiet one) rounds by MXCSR.RC
+// and raises the IEEE flags; around it what is x86's own: DAZ, FTZ, the denormal-operand flag DE,
+// MINxx and MAXxx, the comparisons. SoftFloat's mode variables are set for each operation and read
+// right after it, in the same call (x87_internal.h says why that is safe for M:1 and 1:1).
 
-enum { MX_DAZ = 1u << 6, MX_UM = 1u << 11, MX_RC_SHIFT = 13, MX_FTZ = 1u << 15 };
-enum { RC_NEAREST, RC_DOWN, RC_UP, RC_ZERO };
+enum {
+    MX_IE = 1, MX_DE = 2, MX_ZE = 4, MX_OE = 8, MX_UE = 16, MX_PE = 32, MX_FLAGS = 63,
+    MX_DAZ = 1u << 6, MX_UM = 1u << 11, MX_RC_SHIFT = 13, MX_FTZ = 1u << 15,
+};
 
-static float f32(uint32_t b) {
-    float f;
-    memcpy(&f, &b, 4);
-    return f;
+// One instruction's floating point: MXCSR as it was, and the flags its operations raise.
+typedef struct {
+    uint32_t mx;
+    uint32_t flags;
+    uint32_t outer; // the flags of the instruction's earlier operations, while one is running
+} Fp;
+
+static uint64_t sign_bit(unsigned n) { return UINT64_C(1) << (8 * n - 1); }
+static uint64_t exp_bits(unsigned n) { return n == 4 ? UINT64_C(0x7f800000) : UINT64_C(0x7ff0000000000000); }
+static uint64_t frac_bits(unsigned n) { return n == 4 ? UINT64_C(0x7fffff) : UINT64_C(0xfffffffffffff); }
+static uint64_t quiet_bit(unsigned n) { return n == 4 ? UINT64_C(0x400000) : UINT64_C(0x8000000000000); }
+static int is_nan(uint64_t x, unsigned n) { return (x & exp_bits(n)) == exp_bits(n) && (x & frac_bits(n)); }
+static int is_snan(uint64_t x, unsigned n) { return is_nan(x, n) && !(x & quiet_bit(n)); }
+static int is_denormal(uint64_t x, unsigned n) { return !(x & exp_bits(n)) && (x & frac_bits(n)); }
+
+// A source operand: DAZ makes a denormal a zero of its sign; else a denormal raises DE where the
+// instruction reports it (`de`). A NaN among the operands comes first: no DE then (`other` is the
+// other operand, or a value that is not a NaN).
+static uint64_t source(Fp *e, uint64_t x, unsigned n, int de, uint64_t other) {
+    if (!is_denormal(x, n)) return x;
+    if (e->mx & MX_DAZ) return x & sign_bit(n);
+    if (de && !is_nan(other, n)) e->flags |= MX_DE;
+    return x;
 }
-static uint32_t b32(float f) {
-    uint32_t b;
-    memcpy(&b, &f, 4);
-    return b;
+// Both operands of a binary operation.
+static void sources(Fp *e, uint64_t *a, uint64_t *b, unsigned n) {
+    uint64_t x = *a, y = *b;
+    *a = source(e, x, n, 1, y);
+    *b = source(e, y, n, 1, x);
 }
+
+// One operation through SoftFloat: sf_begin, its operands (source, sources), SoftFloat, sf_end.
+static void sf_begin(Fp *e, unsigned rc) {
+    static const uint8_t modes[4] = {softfloat_round_near_even, softfloat_round_min, softfloat_round_max,
+                                     softfloat_round_minMag};
+    softfloat_roundingMode = modes[rc & 3];
+    softfloat_detectTininess = softfloat_tininess_afterRounding; // SSE's, as the x87's
+    softfloat_exceptionFlags = 0;
+    e->outer = e->flags;
+    e->flags = 0;
+}
+static unsigned rc_of(const Fp *e) { return (e->mx >> MX_RC_SHIFT) & 3; }
+
+// The flags SoftFloat raised into e: an invalid operation or a division by zero comes before a
+// denormal operand (no DE then). A tiny result is zero under FTZ (with UE masked), which is then
+// inexact and an underflow.
+static uint64_t sf_end(Fp *e, uint64_t r, unsigned n, int ftz) {
+    uint_fast8_t f = softfloat_exceptionFlags;
+    e->flags |= (f & softfloat_flag_invalid ? MX_IE : 0) | (f & softfloat_flag_infinite ? MX_ZE : 0) |
+                (f & softfloat_flag_overflow ? MX_OE : 0) | (f & softfloat_flag_underflow ? MX_UE : 0) |
+                (f & softfloat_flag_inexact ? MX_PE : 0);
+    if (e->flags & (MX_IE | MX_ZE)) e->flags &= ~(uint32_t)MX_DE;
+    if (ftz && (e->mx & MX_FTZ) && (e->mx & MX_UM) && (is_denormal(r, n) || (f & softfloat_flag_underflow))) {
+        r &= sign_bit(n);
+        e->flags |= MX_UE | MX_PE;
+    }
+    e->flags |= e->outer;
+    return r;
+}
+
 static double f64(uint64_t b) {
     double f;
     memcpy(&f, &b, 8);
     return f;
 }
-static uint64_t b64(double f) {
-    uint64_t b;
-    memcpy(&b, &f, 8);
-    return b;
+static float f32(uint32_t b) {
+    float f;
+    memcpy(&f, &b, 4);
+    return f;
 }
-
-static int nan32(uint32_t x) { return (x & 0x7f800000u) == 0x7f800000u && (x & 0x7fffffu); }
-static int nan64(uint64_t x) {
-    return (x & UINT64_C(0x7ff0000000000000)) == UINT64_C(0x7ff0000000000000) && (x & UINT64_C(0xfffffffffffff));
-}
-#define NAN32 UINT32_C(0xffc00000)
-#define NAN64 UINT64_C(0xfff8000000000000)
-#define QUIET32 UINT32_C(0x00400000)
-#define QUIET64 UINT64_C(0x0008000000000000)
-
-static uint32_t daz32(uint32_t x, uint32_t mx) {
-    return (mx & MX_DAZ) && !(x & 0x7f800000u) ? x & 0x80000000u : x;
-}
-static uint64_t daz64(uint64_t x, uint32_t mx) {
-    return (mx & MX_DAZ) && !(x & UINT64_C(0x7ff0000000000000)) ? x & (UINT64_C(1) << 63) : x;
-}
-static uint32_t ftz32(uint32_t x, uint32_t mx) {
-    return (mx & MX_FTZ) && (mx & MX_UM) && !(x & 0x7f800000u) ? x & 0x80000000u : x;
-}
-static uint64_t ftz64(uint64_t x, uint32_t mx) {
-    return (mx & MX_FTZ) && (mx & MX_UM) && !(x & UINT64_C(0x7ff0000000000000)) ? x & (UINT64_C(1) << 63) : x;
-}
-
-// x rounded to an integer (still a double): ties to even, down, up or toward zero.
-static double round_int(double x, int rc) {
-    uint64_t b = b64(x);
-    int e = (int)((b >> 52) & 0x7ff) - 1023;
-    if (e >= 52) return x; // already an integer, or not a number
-    int negative = (int)(b >> 63);
-    uint64_t sign = b & (UINT64_C(1) << 63);
-    double t; // toward zero
-    if (e < 0) {
-        t = f64(sign);
-    } else {
-        uint64_t frac = (UINT64_C(1) << (52 - e)) - 1;
-        t = f64(b & ~frac);
-    }
-    if (t == x) return x;
-    switch (rc) {
-    case RC_ZERO: return t;
-    case RC_DOWN: return negative ? t - 1.0 : t;
-    case RC_UP: return negative ? t : t + 1.0;
-    default: {
-        double diff = negative ? t - x : x - t; // the dropped part, in (0, 1)
-        double away = negative ? t - 1.0 : t + 1.0;
-        if (diff > 0.5) return away;
-        if (diff < 0.5) return t;
-        // A tie: to the even one of t and away. t's last integer bit decides.
-        uint64_t ti = (uint64_t)(negative ? -t : t);
-        return ti & 1 ? away : t;
-    }
-    }
-}
-
-// The correctly rounded square root of a non-negative finite x, from integers.
-static double sqrt_pos(double x) {
-    uint64_t b = b64(x);
-    if (!b) return x;
-    int e = (int)((b >> 52) & 0x7ff);
-    uint64_t m = b & UINT64_C(0xfffffffffffff);
-    if (e == 0) { // subnormal: normalize
-        e = 1;
-        while (!(m & (UINT64_C(1) << 52))) m <<= 1, --e;
-    } else {
-        m |= UINT64_C(1) << 52;
-    }
-    int exp = e - 1023; // x = m * 2^(exp - 52), m in [2^52, 2^53)
-    if (exp & 1) m <<= 1, --exp;
-    // sqrt(x) = sqrt(m * 2^(exp-52)) = sqrt(m * 2^62) * 2^((exp - 52 - 62) / 2): m * 2^62 < 2^116, so
-    // its root is below 2^58; root bit by bit, with the remainder for the sticky bit.
-    uint64_t hi = m >> 2, lo = m << 62; // m * 2^62 as 128 bits
-    uint64_t root = 0, rem_hi = 0, rem_lo = 0;
-    for (int i = 0; i < 64; ++i) {
-        // bring down two bits
-        rem_hi = (rem_hi << 2) | (rem_lo >> 62);
-        rem_lo = (rem_lo << 2) | (hi >> 62);
-        hi = (hi << 2) | (lo >> 62);
-        lo <<= 2;
-        uint64_t trial_lo = (root << 2) | 1, trial_hi = root >> 62;
-        root <<= 1;
-        if (rem_hi > trial_hi || (rem_hi == trial_hi && rem_lo >= trial_lo)) {
-            uint64_t borrow = rem_lo < trial_lo;
-            rem_lo -= trial_lo;
-            rem_hi -= trial_hi + borrow;
-            root |= 1;
-        }
-    }
-    // root = floor(sqrt(m * 2^62)), in [2^57, 2^58); the remainder says whether anything is below.
-    int sticky = rem_hi || rem_lo;
-    // root < 2^58 and >= 2^57: 58 bits; keep 53, round the 5 below.
-    int shift = 63 - __builtin_clzll(root) - 52;
-    uint64_t q = root >> shift, rest = root & ((UINT64_C(1) << shift) - 1), half = UINT64_C(1) << (shift - 1);
-    if (rest > half || (rest == half && (sticky || (q & 1)))) ++q;
-    int rexp = (exp - 52 - 62) / 2 + shift + 52; // the result's exponent for q in [2^52, 2^53)
-    if (q >> 53) q >>= 1, ++rexp;
-    return f64(((uint64_t)(rexp + 1023) << 52) | (q & UINT64_C(0xfffffffffffff)));
-}
-
-static uint64_t sqrt64(uint64_t a, uint32_t mx) {
-    a = daz64(a, mx);
-    if (nan64(a)) return a | QUIET64;
-    if ((a >> 63) && (a << 1)) return NAN64; // negative, not -0
-    if ((a & UINT64_C(0x7ff0000000000000)) == UINT64_C(0x7ff0000000000000)) return a; // +inf
-    if (a >> 63) return a; // -0
-    return b64(sqrt_pos(f64(a)));
-}
-static uint32_t sqrt32(uint32_t a, uint32_t mx) {
-    a = daz32(a, mx);
-    if (nan32(a)) return a | QUIET32;
-    if ((a >> 31) && (a << 1)) return NAN32;
-    if ((a & 0x7f800000u) == 0x7f800000u || (a >> 31)) return a;
-    // Double has more than twice float's precision and two bits: rounding the double root again
-    // is exact.
-    return b32((float)sqrt_pos((double)f32(a)));
-}
+// The value of a float or double that is not a NaN (exactly, as a double).
+static double value(uint64_t x, unsigned n) { return n == 4 ? (double)f32((uint32_t)x) : f64(x); }
 
 enum { F_ADD, F_SUB, F_MUL, F_DIV, F_MIN, F_MAX };
 
-static uint32_t fop32(int op, uint32_t a, uint32_t b, uint32_t mx) {
-    a = daz32(a, mx), b = daz32(b, mx);
-    float x = f32(a), y = f32(b);
-    if (op == F_MIN || op == F_MAX) {
-        if (nan32(a) || nan32(b)) return b;
+// a op b, n bytes each. `operands`: they are the instruction's operands (DAZ, DE), not results of
+// an earlier step of it (DPPS).
+static uint64_t arith(Fp *e, int op, uint64_t a, uint64_t b, unsigned n, int operands) {
+    if (op == F_MIN || op == F_MAX) { // a NaN either side: the second operand; equal: the second
+        if (operands) sources(e, &a, &b, n);
+        if (is_nan(a, n) || is_nan(b, n)) {
+            e->flags |= MX_IE;
+            return b;
+        }
+        double x = value(a, n), y = value(b, n);
         return (op == F_MIN ? x < y : x > y) ? a : b;
     }
-    if (nan32(a)) return a | QUIET32;
-    if (nan32(b)) return b | QUIET32;
-    float r = op == F_ADD ? x + y : op == F_SUB ? x - y : op == F_MUL ? x * y : x / y;
-    uint32_t rb = b32(r);
-    return nan32(rb) ? NAN32 : ftz32(rb, mx);
-}
-static uint64_t fop64(int op, uint64_t a, uint64_t b, uint32_t mx) {
-    a = daz64(a, mx), b = daz64(b, mx);
-    double x = f64(a), y = f64(b);
-    if (op == F_MIN || op == F_MAX) {
-        if (nan64(a) || nan64(b)) return b;
-        return (op == F_MIN ? x < y : x > y) ? a : b;
+    sf_begin(e, rc_of(e));
+    if (operands) sources(e, &a, &b, n);
+    uint64_t r;
+    if (n == 4) {
+        float32_t x = {(uint32_t)a}, y = {(uint32_t)b};
+        r = (op == F_ADD ? f32_add(x, y) : op == F_SUB ? f32_sub(x, y) : op == F_MUL ? f32_mul(x, y) : f32_div(x, y)).v;
+    } else {
+        float64_t x = {a}, y = {b};
+        r = (op == F_ADD ? f64_add(x, y) : op == F_SUB ? f64_sub(x, y) : op == F_MUL ? f64_mul(x, y) : f64_div(x, y)).v;
     }
-    if (nan64(a)) return a | QUIET64;
-    if (nan64(b)) return b | QUIET64;
-    double r = op == F_ADD ? x + y : op == F_SUB ? x - y : op == F_MUL ? x * y : x / y;
-    uint64_t rb = b64(r);
-    return nan64(rb) ? NAN64 : ftz64(rb, mx);
+    return sf_end(e, r, n, 1);
 }
 
-static int fcmp(unsigned pred, double x, double y, int unordered) {
+static uint64_t fsqrt(Fp *e, uint64_t a, unsigned n) {
+    sf_begin(e, rc_of(e));
+    a = source(e, a, n, 1, 0);
+    uint64_t r = n == 4 ? f32_sqrt((float32_t){(uint32_t)a}).v : f64_sqrt((float64_t){a}).v;
+    return sf_end(e, r, n, 1);
+}
+
+// CMPPS and the like, predicate 0..7: true or false. The ordered relations (LT, LE, NLT, NLE)
+// signal on any NaN, the others on a signaling one.
+static int fcompare(Fp *e, unsigned pred, uint64_t a, uint64_t b, unsigned n) {
+    sources(e, &a, &b, n);
+    int unordered = is_nan(a, n) || is_nan(b, n), relation = (pred & 3) == 1 || (pred & 3) == 2;
+    if (is_snan(a, n) || is_snan(b, n) || (unordered && relation)) e->flags |= MX_IE;
+    double x = unordered ? 0 : value(a, n), y = unordered ? 0 : value(b, n);
     switch (pred & 7) {
     case 0: return !unordered && x == y;
     case 1: return !unordered && x < y;
@@ -224,93 +180,68 @@ static int fcmp(unsigned pred, double x, double y, int unordered) {
     }
 }
 
-static uint64_t to_double_bits(uint32_t a, uint32_t mx) {
-    a = daz32(a, mx);
-    if (nan32(a)) return ((uint64_t)(a & 0x80000000u) << 32) | UINT64_C(0x7ff8000000000000) | ((uint64_t)(a & 0x3fffffu) << 29);
-    return b64((double)f32(a));
-}
-
-// Rounding other than to nearest, for the conversions that narrow (MXCSR.RC): `nearest` is the
-// result rounded to nearest (what C's conversions give), `above` says whether the exact value is
-// above it (1), below (-1) or the same (0); the result is the neighbour that rc asks for.
-static uint32_t step32(uint32_t x, int up) { // the next float toward +inf (up) or -inf
-    if ((x & 0x7fffffffu) == 0) return up ? 1u : 0x80000001u;
-    return (x >> 31) == (unsigned)!up ? x + 1 : x - 1;
-}
-static uint64_t step64(uint64_t x, int up) {
-    if ((x & ~(UINT64_C(1) << 63)) == 0) return up ? 1u : (UINT64_C(1) << 63) | 1u;
-    return (x >> 63) == (uint64_t)!up ? x + 1 : x - 1;
-}
-static int toward(int above, int negative, int rc) { // 1: step up, -1: step down, 0: keep
-    if (!above || rc == RC_NEAREST) return 0;
-    if (rc == RC_UP) return above > 0;
-    if (rc == RC_DOWN) return -(above < 0);
-    return negative ? (above > 0) : -(above < 0); // toward zero
-}
-static uint32_t rounded32(uint32_t nearest, int above, int rc) {
-    int t = toward(above, (int)(nearest >> 31), rc);
-    return t ? step32(nearest, t > 0) : nearest;
-}
-static uint64_t rounded64(uint64_t nearest, int above, int rc) {
-    int t = toward(above, (int)(nearest >> 63), rc);
-    return t ? step64(nearest, t > 0) : nearest;
-}
-static int rc_of(uint32_t mx) { return (int)((mx >> MX_RC_SHIFT) & 3); }
-
-static uint32_t to_float_bits(uint64_t a, uint32_t mx) {
-    a = daz64(a, mx);
-    if (nan64(a)) return (uint32_t)((a >> 32) & 0x80000000u) | 0x7fc00000u | (uint32_t)((a >> 29) & 0x3fffffu);
-    double d = f64(a);
-    float f = (float)d;
-    int above = d > (double)f ? 1 : d < (double)f ? -1 : 0;
-    return ftz32(rounded32(b32(f), above, rc_of(mx)), mx);
-}
-
-// An integer to a float or a double, rounded by MXCSR.RC.
-static uint32_t int_to_float_bits(int64_t v, uint32_t mx) {
-    float f = (float)v;
-    int above = f >= 9223372036854775808.0f ? -1 : v > (int64_t)f ? 1 : v < (int64_t)f ? -1 : 0;
-    return rounded32(b32(f), above, rc_of(mx));
-}
-static uint64_t int_to_double_bits(int64_t v, uint32_t mx) {
-    double f = (double)v;
-    int above = f >= 9223372036854775808.0 ? -1 : v > (int64_t)f ? 1 : v < (int64_t)f ? -1 : 0;
-    return rounded64(b64(f), above, rc_of(mx));
-}
-
-// A double to an integer of `bits` bits, rounded by rc: the integer indefinite (the most negative)
-// when it is not a number or out of range.
-static uint64_t to_int(double x, unsigned bits, int rc) {
-    uint64_t indefinite = UINT64_C(1) << (bits - 1);
-    if (x != x) return indefinite;
-    double r = round_int(x, rc);
-    double limit = bits == 32 ? 2147483648.0 : 9223372036854775808.0;
-    if (!(r >= -limit && r < limit)) return indefinite;
-    int64_t v = (int64_t)r;
-    return (uint64_t)v & mask(bits / 8);
-}
-
-
-static uint32_t round32(uint32_t a, unsigned imm, uint32_t mx) {
-    a = daz32(a, mx);
-    if (nan32(a)) return a | QUIET32;
-    int rc = imm & 4 ? rc_of(mx) : (int)(imm & 3);
-    float r = (float)round_int((double)f32(a), rc);
-    return b32(r) | (a & 0x80000000u); // a rounded zero keeps the sign
-}
-static uint64_t round64(uint64_t a, unsigned imm, uint32_t mx) {
-    a = daz64(a, mx);
-    if (nan64(a)) return a | QUIET64;
-    int rc = imm & 4 ? rc_of(mx) : (int)(imm & 3);
-    return b64(round_int(f64(a), rc)) | (a & (UINT64_C(1) << 63));
-}
-
-// COMISS and the like: ZF, PF, CF as RFLAGS bits.
-static uint64_t compare_flags(double x, double y, int unordered) {
+// COMISS and the like (`signaling`: on any NaN, else on a signaling one): ZF, PF, CF as RFLAGS bits.
+static uint64_t fcompare_flags(Fp *e, uint64_t a, uint64_t b, unsigned n, int signaling) {
+    sources(e, &a, &b, n);
+    int unordered = is_nan(a, n) || is_nan(b, n);
+    if (is_snan(a, n) || is_snan(b, n) || (unordered && signaling)) e->flags |= MX_IE;
     if (unordered) return 0x45;
-    if (x < y) return 0x1;
-    if (x == y) return 0x40;
-    return 0;
+    double x = value(a, n), y = value(b, n);
+    return x < y ? 0x1 : x == y ? 0x40 : 0;
+}
+
+// Between float (4) and double (8).
+static uint64_t fconvert(Fp *e, uint64_t a, unsigned from, unsigned to) {
+    sf_begin(e, rc_of(e));
+    a = source(e, a, from, 1, 0);
+    uint64_t r = from == 4 ? f32_to_f64((float32_t){(uint32_t)a}).v : f64_to_f32((float64_t){a}).v;
+    return sf_end(e, r, to, 1);
+}
+
+// An integer to a float or double, rounded by MXCSR.RC.
+static uint64_t from_int(Fp *e, int64_t v, unsigned n) {
+    sf_begin(e, rc_of(e));
+    uint64_t r = n == 4 ? i64_to_f32(v).v : i64_to_f64(v).v;
+    return sf_end(e, r, n, 0);
+}
+
+// A float or double to an integer of `bits` bits, rounded by MXCSR.RC or toward zero (`truncate`):
+// the integer indefinite (the most negative) when it is a NaN or out of range.
+static uint64_t to_int(Fp *e, uint64_t a, unsigned n, unsigned bits, int truncate) {
+    a = source(e, a, n, 0, 0);
+    sf_begin(e, rc_of(e));
+    uint_fast8_t mode = softfloat_roundingMode;
+    uint64_t r;
+    if (n == 4) {
+        float32_t x = {(uint32_t)a};
+        if (bits == 32) r = (uint32_t)(truncate ? f32_to_i32_r_minMag(x, 1) : f32_to_i32(x, mode, 1));
+        else r = (uint64_t)(truncate ? f32_to_i64_r_minMag(x, 1) : f32_to_i64(x, mode, 1));
+    } else {
+        float64_t x = {a};
+        if (bits == 32) r = (uint32_t)(truncate ? f64_to_i32_r_minMag(x, 1) : f64_to_i32(x, mode, 1));
+        else r = (uint64_t)(truncate ? f64_to_i64_r_minMag(x, 1) : f64_to_i64(x, mode, 1));
+    }
+    return sf_end(e, r, 8, 0);
+}
+
+// ROUNDSS and the like: imm bits 0..1 the direction unless bit 2 says MXCSR.RC's; bit 3 keeps PE.
+static uint64_t fround(Fp *e, uint64_t a, unsigned n, unsigned imm) {
+    a = source(e, a, n, 0, 0);
+    sf_begin(e, imm & 4 ? rc_of(e) : imm & 3);
+    uint_fast8_t mode = softfloat_roundingMode;
+    uint64_t r = n == 4 ? f32_roundToInt((float32_t){(uint32_t)a}, mode, !(imm & 8)).v
+                        : f64_roundToInt((float64_t){a}, mode, !(imm & 8)).v;
+    return sf_end(e, r, n, 0);
+}
+
+// RCPPS and the like: not the CPU's approximation but the exact value rounded (37-ir.md, "SSE"),
+// and no flags (these raise none).
+static uint32_t reciprocal(uint32_t x, int root, uint32_t mx) {
+    Fp e = {mx, 0, 0};
+    if (root) x = (uint32_t)fsqrt(&e, x, 4);
+    else x = (uint32_t)source(&e, x, 4, 0, 0);
+    e.mx &= ~(uint32_t)MX_DAZ;
+    return (uint32_t)arith(&e, F_DIV, 0x3f800000u, x, 4, 0);
 }
 
 // ---- CRC32 (Castagnoli) --------------------------------------------------------------------
@@ -433,14 +364,9 @@ static void horizontal(X86SseOp op, uint8_t *r, const uint8_t *a, const uint8_t 
     memcpy(r, t, 16);
 }
 
-typedef uint64_t (*Fop64)(int op, uint64_t a, uint64_t b, uint32_t mx);
-
-static uint64_t fop32_wide(int op, uint64_t a, uint64_t b, uint32_t mx) { return fop32(op, (uint32_t)a, (uint32_t)b, mx); }
-
 // A floating-point operation on lanes of n bytes (4, 8); scalar: the lowest lane only.
-static void float_lanes(uint8_t *r, const uint8_t *a, const uint8_t *b, unsigned n, int scalar, int fop, uint32_t mx) {
-    Fop64 f = n == 4 ? fop32_wide : fop64;
-    for (unsigned i = 0; i < (scalar ? n : 16u); i += n) st(r + i, f(fop, ld(a + i, n), ld(b + i, n), mx), n);
+static void float_lanes(Fp *e, uint8_t *r, const uint8_t *a, const uint8_t *b, unsigned n, int scalar, int fop) {
+    for (unsigned i = 0; i < (scalar ? n : 16u); i += n) st(r + i, arith(e, fop, ld(a + i, n), ld(b + i, n), n, 1), n);
 }
 
 static uint64_t helper(void *state, uint64_t desc, uint64_t src_offset, uint64_t imm_arg) {
@@ -454,6 +380,7 @@ static uint64_t helper(void *state, uint64_t desc, uint64_t src_offset, uint64_t
     memcpy(b, (uint8_t *)state + src_offset, 16);
     memcpy(r, a, 16);
     uint32_t mx = (uint32_t)ld(s->fx + X86_FX_MXCSR, 4);
+    Fp fe = {mx, 0, 0};
     uint64_t ret = 0;
     int write = 1;
     switch (op) {
@@ -671,169 +598,147 @@ static uint64_t helper(void *state, uint64_t desc, uint64_t src_offset, uint64_t
         ret = (and_ ? 0 : 0x40) | (andn ? 0 : 0x1);
         break;
     }
-    case X86_SSE_ADDPS: float_lanes(r, a, b, 4, 0, F_ADD, mx); break;
-    case X86_SSE_ADDPD: float_lanes(r, a, b, 8, 0, F_ADD, mx); break;
-    case X86_SSE_ADDSS: float_lanes(r, a, b, 4, 1, F_ADD, mx); break;
-    case X86_SSE_ADDSD: float_lanes(r, a, b, 8, 1, F_ADD, mx); break;
-    case X86_SSE_SUBPS: float_lanes(r, a, b, 4, 0, F_SUB, mx); break;
-    case X86_SSE_SUBPD: float_lanes(r, a, b, 8, 0, F_SUB, mx); break;
-    case X86_SSE_SUBSS: float_lanes(r, a, b, 4, 1, F_SUB, mx); break;
-    case X86_SSE_SUBSD: float_lanes(r, a, b, 8, 1, F_SUB, mx); break;
-    case X86_SSE_MULPS: float_lanes(r, a, b, 4, 0, F_MUL, mx); break;
-    case X86_SSE_MULPD: float_lanes(r, a, b, 8, 0, F_MUL, mx); break;
-    case X86_SSE_MULSS: float_lanes(r, a, b, 4, 1, F_MUL, mx); break;
-    case X86_SSE_MULSD: float_lanes(r, a, b, 8, 1, F_MUL, mx); break;
-    case X86_SSE_DIVPS: float_lanes(r, a, b, 4, 0, F_DIV, mx); break;
-    case X86_SSE_DIVPD: float_lanes(r, a, b, 8, 0, F_DIV, mx); break;
-    case X86_SSE_DIVSS: float_lanes(r, a, b, 4, 1, F_DIV, mx); break;
-    case X86_SSE_DIVSD: float_lanes(r, a, b, 8, 1, F_DIV, mx); break;
-    case X86_SSE_MINPS: float_lanes(r, a, b, 4, 0, F_MIN, mx); break;
-    case X86_SSE_MINPD: float_lanes(r, a, b, 8, 0, F_MIN, mx); break;
-    case X86_SSE_MINSS: float_lanes(r, a, b, 4, 1, F_MIN, mx); break;
-    case X86_SSE_MINSD: float_lanes(r, a, b, 8, 1, F_MIN, mx); break;
-    case X86_SSE_MAXPS: float_lanes(r, a, b, 4, 0, F_MAX, mx); break;
-    case X86_SSE_MAXPD: float_lanes(r, a, b, 8, 0, F_MAX, mx); break;
-    case X86_SSE_MAXSS: float_lanes(r, a, b, 4, 1, F_MAX, mx); break;
-    case X86_SSE_MAXSD: float_lanes(r, a, b, 8, 1, F_MAX, mx); break;
-    case X86_SSE_SQRTPS: for (unsigned i = 0; i < 16; i += 4) st(r + i, sqrt32((uint32_t)ld(b + i, 4), mx), 4); break;
-    case X86_SSE_SQRTSS: st(r, sqrt32((uint32_t)ld(b, 4), mx), 4); break;
-    case X86_SSE_SQRTPD: for (unsigned i = 0; i < 16; i += 8) st(r + i, sqrt64(ld(b + i, 8), mx), 8); break;
-    case X86_SSE_SQRTSD: st(r, sqrt64(ld(b, 8), mx), 8); break;
+    case X86_SSE_ADDPS: float_lanes(&fe, r, a, b, 4, 0, F_ADD); break;
+    case X86_SSE_ADDPD: float_lanes(&fe, r, a, b, 8, 0, F_ADD); break;
+    case X86_SSE_ADDSS: float_lanes(&fe, r, a, b, 4, 1, F_ADD); break;
+    case X86_SSE_ADDSD: float_lanes(&fe, r, a, b, 8, 1, F_ADD); break;
+    case X86_SSE_SUBPS: float_lanes(&fe, r, a, b, 4, 0, F_SUB); break;
+    case X86_SSE_SUBPD: float_lanes(&fe, r, a, b, 8, 0, F_SUB); break;
+    case X86_SSE_SUBSS: float_lanes(&fe, r, a, b, 4, 1, F_SUB); break;
+    case X86_SSE_SUBSD: float_lanes(&fe, r, a, b, 8, 1, F_SUB); break;
+    case X86_SSE_MULPS: float_lanes(&fe, r, a, b, 4, 0, F_MUL); break;
+    case X86_SSE_MULPD: float_lanes(&fe, r, a, b, 8, 0, F_MUL); break;
+    case X86_SSE_MULSS: float_lanes(&fe, r, a, b, 4, 1, F_MUL); break;
+    case X86_SSE_MULSD: float_lanes(&fe, r, a, b, 8, 1, F_MUL); break;
+    case X86_SSE_DIVPS: float_lanes(&fe, r, a, b, 4, 0, F_DIV); break;
+    case X86_SSE_DIVPD: float_lanes(&fe, r, a, b, 8, 0, F_DIV); break;
+    case X86_SSE_DIVSS: float_lanes(&fe, r, a, b, 4, 1, F_DIV); break;
+    case X86_SSE_DIVSD: float_lanes(&fe, r, a, b, 8, 1, F_DIV); break;
+    case X86_SSE_MINPS: float_lanes(&fe, r, a, b, 4, 0, F_MIN); break;
+    case X86_SSE_MINPD: float_lanes(&fe, r, a, b, 8, 0, F_MIN); break;
+    case X86_SSE_MINSS: float_lanes(&fe, r, a, b, 4, 1, F_MIN); break;
+    case X86_SSE_MINSD: float_lanes(&fe, r, a, b, 8, 1, F_MIN); break;
+    case X86_SSE_MAXPS: float_lanes(&fe, r, a, b, 4, 0, F_MAX); break;
+    case X86_SSE_MAXPD: float_lanes(&fe, r, a, b, 8, 0, F_MAX); break;
+    case X86_SSE_MAXSS: float_lanes(&fe, r, a, b, 4, 1, F_MAX); break;
+    case X86_SSE_MAXSD: float_lanes(&fe, r, a, b, 8, 1, F_MAX); break;
+    case X86_SSE_SQRTPS: for (unsigned i = 0; i < 16; i += 4) st(r + i, fsqrt(&fe, ld(b + i, 4), 4), 4); break;
+    case X86_SSE_SQRTSS: st(r, fsqrt(&fe, ld(b, 4), 4), 4); break;
+    case X86_SSE_SQRTPD: for (unsigned i = 0; i < 16; i += 8) st(r + i, fsqrt(&fe, ld(b + i, 8), 8), 8); break;
+    case X86_SSE_SQRTSD: st(r, fsqrt(&fe, ld(b, 8), 8), 8); break;
     case X86_SSE_RCPPS: case X86_SSE_RCPSS: case X86_SSE_RSQRTPS: case X86_SSE_RSQRTSS: {
         int scalar = op == X86_SSE_RCPSS || op == X86_SSE_RSQRTSS, root = op == X86_SSE_RSQRTPS || op == X86_SSE_RSQRTSS;
-        for (unsigned i = 0; i < (scalar ? 4u : 16u); i += 4) {
-            uint32_t x = (uint32_t)ld(b + i, 4);
-            if (root) x = sqrt32(x, mx);
-            st(r + i, fop32(F_DIV, 0x3f800000u, x, mx & ~(uint32_t)MX_DAZ), 4);
-        }
+        for (unsigned i = 0; i < (scalar ? 4u : 16u); i += 4) st(r + i, reciprocal((uint32_t)ld(b + i, 4), root, mx), 4);
         break;
     }
     case X86_SSE_CMPPS: case X86_SSE_CMPSS:
-        for (unsigned i = 0; i < (op == X86_SSE_CMPSS ? 4u : 16u); i += 4) {
-            uint32_t x = daz32((uint32_t)ld(a + i, 4), mx), y = daz32((uint32_t)ld(b + i, 4), mx);
-            st(r + i, fcmp(imm, f32(x), f32(y), nan32(x) || nan32(y)) ? 0xffffffffu : 0, 4);
-        }
+        for (unsigned i = 0; i < (op == X86_SSE_CMPSS ? 4u : 16u); i += 4)
+            st(r + i, fcompare(&fe, imm, ld(a + i, 4), ld(b + i, 4), 4) ? 0xffffffffu : 0, 4);
         break;
     case X86_SSE_CMPPD: case X86_SSE_CMPSD:
-        for (unsigned i = 0; i < (op == X86_SSE_CMPSD ? 8u : 16u); i += 8) {
-            uint64_t x = daz64(ld(a + i, 8), mx), y = daz64(ld(b + i, 8), mx);
-            st(r + i, fcmp(imm, f64(x), f64(y), nan64(x) || nan64(y)) ? UINT64_MAX : 0, 8);
-        }
+        for (unsigned i = 0; i < (op == X86_SSE_CMPSD ? 8u : 16u); i += 8)
+            st(r + i, fcompare(&fe, imm, ld(a + i, 8), ld(b + i, 8), 8) ? UINT64_MAX : 0, 8);
         break;
     case X86_SSE_ADDSUBPS:
-        for (unsigned i = 0; i < 16; i += 4)
-            st(r + i, fop32(i & 4 ? F_ADD : F_SUB, (uint32_t)ld(a + i, 4), (uint32_t)ld(b + i, 4), mx), 4);
+        for (unsigned i = 0; i < 16; i += 4) st(r + i, arith(&fe, i & 4 ? F_ADD : F_SUB, ld(a + i, 4), ld(b + i, 4), 4, 1), 4);
         break;
     case X86_SSE_ADDSUBPD:
-        st(r, fop64(F_SUB, ld(a, 8), ld(b, 8), mx), 8);
-        st(r + 8, fop64(F_ADD, ld(a + 8, 8), ld(b + 8, 8), mx), 8);
+        st(r, arith(&fe, F_SUB, ld(a, 8), ld(b, 8), 8, 1), 8);
+        st(r + 8, arith(&fe, F_ADD, ld(a + 8, 8), ld(b + 8, 8), 8, 1), 8);
         break;
     case X86_SSE_HADDPS: case X86_SSE_HSUBPS: {
         int f = op == X86_SSE_HADDPS ? F_ADD : F_SUB;
-        uint32_t v[4];
+        uint64_t v[4];
         for (unsigned i = 0; i < 4; ++i) {
             const uint8_t *src = i < 2 ? a + 8 * i : b + 8 * (i - 2);
-            v[i] = fop32(f, (uint32_t)ld(src, 4), (uint32_t)ld(src + 4, 4), mx);
+            v[i] = arith(&fe, f, ld(src, 4), ld(src + 4, 4), 4, 1);
         }
         for (unsigned i = 0; i < 4; ++i) st(r + 4 * i, v[i], 4);
         break;
     }
     case X86_SSE_HADDPD: case X86_SSE_HSUBPD: {
         int f = op == X86_SSE_HADDPD ? F_ADD : F_SUB;
-        uint64_t lo = fop64(f, ld(a, 8), ld(a + 8, 8), mx), hi = fop64(f, ld(b, 8), ld(b + 8, 8), mx);
+        uint64_t lo = arith(&fe, f, ld(a, 8), ld(a + 8, 8), 8, 1), hi = arith(&fe, f, ld(b, 8), ld(b + 8, 8), 8, 1);
         st(r, lo, 8);
         st(r + 8, hi, 8);
         break;
     }
-    case X86_SSE_ROUNDPS: for (unsigned i = 0; i < 16; i += 4) st(r + i, round32((uint32_t)ld(b + i, 4), imm, mx), 4); break;
-    case X86_SSE_ROUNDSS: st(r, round32((uint32_t)ld(b, 4), imm, mx), 4); break;
-    case X86_SSE_ROUNDPD: for (unsigned i = 0; i < 16; i += 8) st(r + i, round64(ld(b + i, 8), imm, mx), 8); break;
-    case X86_SSE_ROUNDSD: st(r, round64(ld(b, 8), imm, mx), 8); break;
+    case X86_SSE_ROUNDPS: for (unsigned i = 0; i < 16; i += 4) st(r + i, fround(&fe, ld(b + i, 4), 4, imm), 4); break;
+    case X86_SSE_ROUNDSS: st(r, fround(&fe, ld(b, 4), 4, imm), 4); break;
+    case X86_SSE_ROUNDPD: for (unsigned i = 0; i < 16; i += 8) st(r + i, fround(&fe, ld(b + i, 8), 8, imm), 8); break;
+    case X86_SSE_ROUNDSD: st(r, fround(&fe, ld(b, 8), 8, imm), 8); break;
     case X86_SSE_DPPS: {
-        uint32_t p[4];
+        uint64_t p[4];
         for (unsigned i = 0; i < 4; ++i)
-            p[i] = (imm >> (4 + i)) & 1 ? fop32(F_MUL, (uint32_t)ld(a + 4 * i, 4), (uint32_t)ld(b + 4 * i, 4), mx) : 0;
+            p[i] = (imm >> (4 + i)) & 1 ? arith(&fe, F_MUL, ld(a + 4 * i, 4), ld(b + 4 * i, 4), 4, 1) : 0;
         // Each lane sums in its own order, which shows when NaNs meet (x86 returns the first
         // operand's): t[i] = p[i ^ 1] + p[i], then t[i] + t[i ^ 2], as this CPU does.
-        uint32_t t[4];
-        for (unsigned i = 0; i < 4; ++i) t[i] = fop32(F_ADD, p[i ^ 1], p[i], mx);
-        for (unsigned i = 0; i < 4; ++i) st(r + 4 * i, (imm >> i) & 1 ? fop32(F_ADD, t[i], t[i ^ 2], mx) : 0, 4);
+        uint64_t t[4];
+        for (unsigned i = 0; i < 4; ++i) t[i] = arith(&fe, F_ADD, p[i ^ 1], p[i], 4, 1);
+        for (unsigned i = 0; i < 4; ++i) { // computed (its flags raised) whether or not it is kept
+            uint64_t sum = arith(&fe, F_ADD, t[i], t[i ^ 2], 4, 1);
+            st(r + 4 * i, (imm >> i) & 1 ? sum : 0, 4);
+        }
         break;
     }
     case X86_SSE_DPPD: {
         uint64_t p[2];
-        for (unsigned i = 0; i < 2; ++i) p[i] = (imm >> (4 + i)) & 1 ? fop64(F_MUL, ld(a + 8 * i, 8), ld(b + 8 * i, 8), mx) : 0;
+        for (unsigned i = 0; i < 2; ++i)
+            p[i] = (imm >> (4 + i)) & 1 ? arith(&fe, F_MUL, ld(a + 8 * i, 8), ld(b + 8 * i, 8), 8, 1) : 0;
         // Lane i sums p[i] + p[i ^ 1] (the order shows when NaNs meet), as this CPU does.
-        for (unsigned i = 0; i < 2; ++i) st(r + 8 * i, (imm >> i) & 1 ? fop64(F_ADD, p[i], p[i ^ 1], mx) : 0, 8);
+        for (unsigned i = 0; i < 2; ++i) { // computed (its flags raised) whether or not it is kept
+            uint64_t sum = arith(&fe, F_ADD, p[i], p[i ^ 1], 8, 1);
+            st(r + 8 * i, (imm >> i) & 1 ? sum : 0, 8);
+        }
         break;
     }
     case X86_SSE_CVTPS2PD: {
-        uint64_t lo = to_double_bits((uint32_t)ld(b, 4), mx), hi = to_double_bits((uint32_t)ld(b + 4, 4), mx);
+        uint64_t lo = fconvert(&fe, ld(b, 4), 4, 8), hi = fconvert(&fe, ld(b + 4, 4), 4, 8);
         st(r, lo, 8);
         st(r + 8, hi, 8);
         break;
     }
     case X86_SSE_CVTPD2PS:
-        st(r, to_float_bits(ld(b, 8), mx), 4);
-        st(r + 4, to_float_bits(ld(b + 8, 8), mx), 4);
+        st(r, fconvert(&fe, ld(b, 8), 8, 4), 4);
+        st(r + 4, fconvert(&fe, ld(b + 8, 8), 8, 4), 4);
         memset(r + 8, 0, 8);
         break;
-    case X86_SSE_CVTSS2SD: st(r, to_double_bits((uint32_t)ld(b, 4), mx), 8); break;
-    case X86_SSE_CVTSD2SS: st(r, to_float_bits(ld(b, 8), mx), 4); break;
+    case X86_SSE_CVTSS2SD: st(r, fconvert(&fe, ld(b, 4), 4, 8), 8); break;
+    case X86_SSE_CVTSD2SS: st(r, fconvert(&fe, ld(b, 8), 8, 4), 4); break;
     case X86_SSE_CVTDQ2PS:
-        for (unsigned i = 0; i < 16; i += 4) st(r + i, int_to_float_bits(sx(ld(b + i, 4), 4), mx), 4);
+        for (unsigned i = 0; i < 16; i += 4) st(r + i, from_int(&fe, sx(ld(b + i, 4), 4), 4), 4);
         break;
     case X86_SSE_CVTDQ2PD: {
-        int64_t lo = sx(ld(b, 4), 4), hi = sx(ld(b + 4, 4), 4);
-        st(r, b64((double)lo), 8);
-        st(r + 8, b64((double)hi), 8);
+        uint64_t lo = from_int(&fe, sx(ld(b, 4), 4), 8), hi = from_int(&fe, sx(ld(b + 4, 4), 4), 8);
+        st(r, lo, 8);
+        st(r + 8, hi, 8);
         break;
     }
     case X86_SSE_CVTPS2DQ: case X86_SSE_CVTTPS2DQ:
-        for (unsigned i = 0; i < 16; i += 4) {
-            uint32_t x = daz32((uint32_t)ld(b + i, 4), mx);
-            st(r + i, to_int(nan32(x) ? f64(NAN64) : (double)f32(x), 32, op == X86_SSE_CVTTPS2DQ ? RC_ZERO : rc_of(mx)), 4);
-        }
+        for (unsigned i = 0; i < 16; i += 4) st(r + i, to_int(&fe, ld(b + i, 4), 4, 32, op == X86_SSE_CVTTPS2DQ), 4);
         break;
     case X86_SSE_CVTPD2DQ: case X86_SSE_CVTTPD2DQ:
-        for (unsigned i = 0; i < 2; ++i) {
-            uint64_t x = daz64(ld(b + 8 * i, 8), mx);
-            st(r + 4 * i, to_int(f64(x), 32, op == X86_SSE_CVTTPD2DQ ? RC_ZERO : rc_of(mx)), 4);
-        }
+        for (unsigned i = 0; i < 2; ++i) st(r + 4 * i, to_int(&fe, ld(b + 8 * i, 8), 8, 32, op == X86_SSE_CVTTPD2DQ), 4);
         memset(r + 8, 0, 8);
         break;
-    case X86_SSE_CVTSI2SS: {
-        int64_t v = w ? sx(ld(b, 8), 8) : sx(ld(b, 4), 4);
-        st(r, int_to_float_bits(v, mx), 4);
-        break;
-    }
-    case X86_SSE_CVTSI2SD: {
-        int64_t v = w ? sx(ld(b, 8), 8) : sx(ld(b, 4), 4);
-        st(r, int_to_double_bits(v, mx), 8);
-        break;
-    }
-    case X86_SSE_CVTSS2SI: case X86_SSE_CVTTSS2SI: {
+    case X86_SSE_CVTSI2SS: st(r, from_int(&fe, w ? sx(ld(b, 8), 8) : sx(ld(b, 4), 4), 4), 4); break;
+    case X86_SSE_CVTSI2SD: st(r, from_int(&fe, w ? sx(ld(b, 8), 8) : sx(ld(b, 4), 4), 8), 8); break;
+    case X86_SSE_CVTSS2SI: case X86_SSE_CVTTSS2SI:
         write = 0;
-        uint32_t x = daz32((uint32_t)ld(b, 4), mx);
-        ret = to_int(nan32(x) ? f64(NAN64) : (double)f32(x), w ? 64 : 32, op == X86_SSE_CVTTSS2SI ? RC_ZERO : rc_of(mx));
+        ret = to_int(&fe, ld(b, 4), 4, w ? 64 : 32, op == X86_SSE_CVTTSS2SI);
         break;
-    }
     case X86_SSE_CVTSD2SI: case X86_SSE_CVTTSD2SI:
         write = 0;
-        ret = to_int(f64(daz64(ld(b, 8), mx)), w ? 64 : 32, op == X86_SSE_CVTTSD2SI ? RC_ZERO : rc_of(mx));
+        ret = to_int(&fe, ld(b, 8), 8, w ? 64 : 32, op == X86_SSE_CVTTSD2SI);
         break;
-    case X86_SSE_UCOMISS: case X86_SSE_COMISS: {
+    case X86_SSE_UCOMISS: case X86_SSE_COMISS:
         write = 0;
-        uint32_t x = daz32((uint32_t)ld(a, 4), mx), y = daz32((uint32_t)ld(b, 4), mx);
-        ret = compare_flags(f32(x), f32(y), nan32(x) || nan32(y));
+        ret = fcompare_flags(&fe, ld(a, 4), ld(b, 4), 4, op == X86_SSE_COMISS);
         break;
-    }
-    case X86_SSE_UCOMISD: case X86_SSE_COMISD: {
+    case X86_SSE_UCOMISD: case X86_SSE_COMISD:
         write = 0;
-        uint64_t x = daz64(ld(a, 8), mx), y = daz64(ld(b, 8), mx);
-        ret = compare_flags(f64(x), f64(y), nan64(x) || nan64(y));
+        ret = fcompare_flags(&fe, ld(a, 8), ld(b, 8), 8, op == X86_SSE_COMISD);
         break;
-    }
     case X86_SSE_CRC32: // the data in xtmp's low 8 bytes, the CRC in its high 8; imm the data's size
         write = 0;
         ret = crc32c((uint32_t)ld(b + 8, 4), ld(b, 8), imm);
@@ -847,7 +752,17 @@ static uint64_t helper(void *state, uint64_t desc, uint64_t src_offset, uint64_t
         break;
     }
     if (write) memcpy(d, r, 16);
+    if (fe.flags & ~mx) st(s->fx + X86_FX_MXCSR, mx | fe.flags, 4); // sticky
     return ret;
 }
 
-const IrHelper x86_sse_helper = {"sse", helper, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, X86_HELPER_SSE, 1};
+const IrHelper x86_sse_helper = {"sse", helper, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, X86_HELPER_SSE, 2};
+
+// The same with the descriptor and imm8 in one argument (desc | imm << 32), for CALL_IF, whose
+// helper has two.
+static uint64_t helper_packed(void *state, uint64_t desc_imm, uint64_t src_offset, uint64_t unused) {
+    (void)unused;
+    return helper(state, (uint32_t)desc_imm, src_offset, desc_imm >> 32);
+}
+const IrHelper x86_sse_exact_helper = {"sse_exact", helper_packed, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE,
+                                       X86_HELPER_SSE_EXACT, 1};

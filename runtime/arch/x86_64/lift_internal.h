@@ -23,7 +23,9 @@ typedef struct Lift {
     uint8_t lock;  // an F0 prefix
     uint8_t rep;   // the last of the F2 and F3 prefixes (0xf2, 0xf3), or 0
     uint8_t ended; // the instruction set the block's terminator
+    uint8_t direct; // the terminator is a direct jump or conditional branch (jump, branch): a superblock may go on
     uint8_t legacy; // guest_isa_action said GUEST_ISA_LEGACY (LZCNT and TZCNT run as BSR and BSF)
+    uint8_t inline_float; // X86LiftOptions.inline_float
     // What the current instruction writes to the state, put when it ends (the precise-state
     // order, ir.h), and what the block's earlier ones left in a slot: reads of a slot see both.
     // Each slot is always accessed with one type (a register i64, a flag i32, an XMM register v128).
@@ -54,6 +56,10 @@ void lift_put(Lift *l, uint32_t slot, IrValue v);
 // Puts what the instruction has pending and forgets what the block knows of the state: before a
 // helper that reads or writes the state (it must come after the instruction's last exit point).
 void lift_sync(Lift *l);
+// Puts what the instruction has pending and keeps what the block knows: before a helper that reads
+// the state and writes only slots the caller then forgets (lift_forget), so that later reads GET them.
+void lift_flush(Lift *l);
+void lift_forget(Lift *l, uint32_t slot);
 IrValue lift_zext(Lift *l, IrValue v, IrType to); // zero-extends or truncates
 IrValue lift_sext(Lift *l, IrValue v, IrType to); // sign-extends or truncates
 
