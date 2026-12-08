@@ -347,7 +347,7 @@ python3 tests/elf-runtime/suite.py --backend linux-native --linux-chroot \
   --rootfs /path/to/alpine-rootfs --thread-fixtures /path/to/matching-musl-fixtures
 ```
 
-Python 3.9 或更新。早先的 `macos-poc` 适配器和它使用的原型已归档到 [archive/macos-native-poc](../../archive/macos-native-poc/README.md)。
+Python 3.9 或更新。早先的 `macos-poc` 适配器和它使用的原型已删除。
 
 在 Linux 上用原生 C 编译器构建并跑独立夹具。加入同架构 Alpine rootfs 后，还会跑 BusyBox 对照。
 
