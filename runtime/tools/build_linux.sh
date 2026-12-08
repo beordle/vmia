@@ -4,8 +4,8 @@
 #
 #   sh runtime/tools/build_linux.sh BUILD_DIR
 #
-# The worker is linked static-pie against musl, by any C compiler that builds for it (below: an
-# Alpine cc, musl-gcc, zig cc). CC builds with another compiler and its own C library instead:
+# The worker is linked static-pie against musl, by any C compiler that builds for it (below: zig
+# cc first, an Alpine cc, musl-gcc). CC builds with another compiler and its own C library instead:
 # CC=cc is glibc's static-pie, which stays a supported build.
 # EXTRA_CFLAGS adds options to every compilation (such as -DX86_SHADOW_COUNTERS=1, the engine's
 # counting build: tests/perf/README.md). The worker must be a position-independent executable:
@@ -36,15 +36,14 @@ fi
 mkdir -p "$1"
 build_dir=$(CDPATH= cd -- "$1" && pwd)
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-# The compiler: CC; else one that builds for musl, the first of: cc when its own C library is
-# musl (Alpine), musl-gcc (musl-tools on Debian and Ubuntu, musl-gcc elsewhere), zig cc (ZIG, or
-# zig on PATH).
+# The compiler: CC; else one that builds for musl, the first of:
+# - zig cc (ZIG, or zig on PATH): one pinned toolchain (0.15.2) whatever the distribution, which
+#   carries musl and the kernel's headers, and the one that builds every other host's worker;
+#   a release tarball or `pip install ziglang==0.15.2`, nothing to install system-wide;
+# - cc when its own C library is musl (Alpine);
+# - musl-gcc (musl-tools on Debian and Ubuntu).
 if [ -n "${CC:-}" ]; then
     cc=$CC
-elif cc -dumpmachine 2>/dev/null | grep -q musl; then
-    cc=cc
-elif command -v musl-gcc >/dev/null 2>&1; then
-    cc=musl-gcc
 elif zig_path=$(command -v "${ZIG:-zig}"); then
     # One word for the compiler, as every other CC is; its name starts with zig, so the object
     # cache leaves it to zig's own (tools/objects.sh).
@@ -52,9 +51,13 @@ elif zig_path=$(command -v "${ZIG:-zig}"); then
     printf '#!/bin/sh\nexec %s cc -target x86_64-linux-musl "$@"\n' "'$zig_path'" >"$cc.tmp"
     chmod +x "$cc.tmp"
     mv "$cc.tmp" "$cc"
+elif cc -dumpmachine 2>/dev/null | grep -q musl; then
+    cc=cc
+elif command -v musl-gcc >/dev/null 2>&1; then
+    cc=musl-gcc
 else
-    printf '%s\n' 'build_linux.sh: no C compiler for musl: install musl-gcc (apt install musl-tools) or zig,' \
-        '  set CC to one, or CC=cc for a glibc build' >&2
+    printf '%s\n' 'build_linux.sh: no C compiler for musl: zig (ZIG; pip install ziglang==0.15.2, or a release' \
+        '  tarball), musl-gcc (apt install musl-tools), CC=... for another, or CC=cc for a glibc build' >&2
     exit 1
 fi
 

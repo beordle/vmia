@@ -13,8 +13,9 @@ VMIA is a user-mode Linux runtime. A worker process translates the program's mac
 
 ## Try it
 
-On an x86-64 Linux machine with a C compiler for musl (vmia is linked static against musl:
-`apt install musl-tools` on Debian and Ubuntu; Alpine's `cc` is one):
+On an x86-64 Linux machine with a C compiler for musl (vmia is linked static against musl): zig
+0.15.2 (`pip install ziglang==0.15.2` or a release tarball; `ZIG=.../zig`), else Alpine's `cc` or
+musl-gcc (`apt install musl-tools`):
 
 ```sh
 sh runtime/tools/build_linux.sh /tmp/vmia
