@@ -21,6 +21,11 @@ static int fail(char *why, size_t size, uint32_t at, const char *fmt, ...) {
 
 static int is_int(IrType t) { return t >= IR_I8 && t <= IR_I64; }
 
+static int in_scratch(const IrBlock *b, uint64_t offset, uint64_t bytes) {
+    return b->guest->scratch_size && offset >= b->guest->scratch_offset &&
+           offset + bytes <= (uint64_t)b->guest->scratch_offset + b->guest->scratch_size;
+}
+
 int ir_check(const IrBlock *b, char *why, size_t why_size) {
     if (b->oom) return fail(why, why_size, 0, "the block ran out of memory");
     if (!b->guest) return fail(why, why_size, 0, "no guest layout");
@@ -62,7 +67,7 @@ int ir_check(const IrBlock *b, char *why, size_t why_size) {
             IrType slot = op->op == IR_GET ? ty : sty;
             if (op->op == IR_PUT && (ta != sty || ty != IR_VOID)) bad = "PUT's operand type";
             else if (slot == IR_VOID || op->imm + ir_type_bytes(slot) > b->guest->state_size) bad = "a slot outside the state";
-            if (op->op == IR_PUT) put = 1;
+            if (op->op == IR_PUT && !in_scratch(b, op->imm, ir_type_bytes(slot))) put = 1;
             break;
         }
         case IR_ADD: case IR_SUB: case IR_MUL: case IR_UDIV: case IR_UREM: case IR_SDIV: case IR_SREM:
@@ -117,6 +122,15 @@ int ir_check(const IrBlock *b, char *why, size_t why_size) {
             swapped = stored ? IR_NONE : i;
             stored = 1;
             break;
+        case IR_LOAD_STATE: case IR_STORE_STATE: {
+            uint64_t offset = ir_state_span_offset(op->imm), bytes = ir_state_span_bytes(op->imm);
+            if (ty != IR_VOID || ta != IR_I64 || (op->aux & IR_MEM_ALIGNED)) bad = "an i64 address, no alignment";
+            else if (bytes == 0 || bytes > 4096 || offset + bytes > b->guest->state_size) bad = "a span of the state";
+            else if (op->op == IR_LOAD_STATE && (tb != IR_VOID || !in_scratch(b, offset, bytes))) bad = "a span of the scratch";
+            else if (op->op == IR_STORE_STATE && tb != IR_VOID && tb != IR_I32) bad = "an i32 condition";
+            if (op->op == IR_STORE_STATE) stored = 1;
+            break;
+        }
         case IR_VADD: case IR_VSUB: case IR_VCMPEQ: case IR_VMINU: case IR_VMAXU: case IR_VUNPCKL: case IR_VUNPCKH:
             if (ty != IR_V128 || ta != IR_V128 || tb != IR_V128 || op->aux > 3) bad = "two v128 and a lane size";
             break;

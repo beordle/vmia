@@ -69,9 +69,12 @@ typedef struct X86CpuState {
     uint64_t rflags_rest; // RFLAGS without the slots' bits: X86_FLAGS_FIXED and what of X86_FLAGS_KEPT is set
     uint64_t fs_base, gs_base;
     _Alignas(16) unsigned char fx[512]; // FXSAVE's layout: FCW at 0, MXCSR at 24, ST at 32, XMM at 160
-    // Not the guest's: where an instruction puts a memory or general-register operand for the SSE
-    // helper (x86_sse_helper) to read it from. Nothing outlives the instruction that puts it.
+    // Not the guest's: the IR's scratch (IrGuest), xtmp and scratch, which nothing outlives the
+    // instruction that writes it. xtmp: where an instruction puts a memory or general-register
+    // operand for the SSE helper (x86_sse_helper) to read it from; scratch: an x87 instruction's
+    // memory operand of more than 8 bytes, and what it stores (x87.h).
     _Alignas(16) unsigned char xtmp[16];
+    _Alignas(16) unsigned char scratch[512];
     uint32_t exit_kind;                 // X86ExitKind
     uint32_t preempt;                   // nonzero: stop between blocks
     uint64_t exit_info[4];
@@ -80,6 +83,8 @@ typedef struct X86CpuState {
 
 enum {
     X86_FX_FCW = 0,
+    X86_FX_FSW = 2,
+    X86_FX_FIP = 8,
     X86_FX_MXCSR = 24,
     X86_FX_ST = 32,
     X86_FX_XMM = 160,
@@ -101,6 +106,10 @@ enum {
 #define X86_SLOT_MXCSR ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_MXCSR))
 #define X86_SLOT_XMM(r) ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_XMM + 16u * (unsigned)(r)))
 #define X86_SLOT_XTMP ((uint32_t)offsetof(X86CpuState, xtmp))
+#define X86_SLOT_SCRATCH ((uint32_t)offsetof(X86CpuState, scratch))
+#define X86_SLOT_FCW ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_FCW))
+#define X86_SLOT_FSW ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_FSW))
+#define X86_SLOT_FIP ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_FIP))
 
 // The layout for the IR (IrGuest).
 extern const IrGuest x86_ir_guest;
@@ -114,7 +123,9 @@ void x86_cpu_state_set_rflags(X86CpuState *s, uint64_t rflags);
 
 // The state to and from GuestContext: the general registers, RIP and RFLAGS, and the x87 and SSE
 // state from and to the legacy region of ctx->xsave (when it has one of at least 512 bytes;
-// saving also marks both components present in its XSAVE header). The segment bases are not in
+// saving also marks both components present in its XSAVE header, and loading takes a component
+// its header marks absent as in its initial state, as XRSTOR does: x87 as FNINIT leaves it, the
+// XMM registers zero; MXCSR whatever). The segment bases are not in
 // GuestContext: the engine keeps them with the thread (arch_prctl).
 void x86_cpu_state_save(const X86CpuState *s, GuestContext *ctx);
 void x86_cpu_state_load(X86CpuState *s, const GuestContext *ctx);

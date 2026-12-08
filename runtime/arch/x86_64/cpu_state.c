@@ -1,6 +1,7 @@
 // The x86-64 guest's state for the IR tiers (cpu_state.h).
 
 #include "cpu_state.h"
+#include "x87.h"
 
 #include <string.h>
 
@@ -26,6 +27,11 @@ static const char *slot_name(uint32_t offset) {
     case X86_SLOT_FS_BASE: return "fs_base";
     case X86_SLOT_GS_BASE: return "gs_base";
     case X86_SLOT_MXCSR: return "mxcsr";
+    case X86_SLOT_FCW: return "fcw";
+    case X86_SLOT_FSW: return "fsw";
+    case X86_SLOT_FIP: return "fip";
+    case X86_SLOT_XTMP: return "xtmp";
+    case X86_SLOT_SCRATCH: return "scratch";
     default: return NULL;
     }
 }
@@ -35,15 +41,18 @@ const IrGuest x86_ir_guest = {
     .state_size = sizeof(X86CpuState),
     .pc_offset = X86_SLOT_RIP,
     .slot_name = slot_name,
+    .scratch_offset = X86_SLOT_XTMP,
+    .scratch_size = sizeof(((X86CpuState *)0)->xtmp) + sizeof(((X86CpuState *)0)->scratch),
 };
+_Static_assert(offsetof(X86CpuState, scratch) == offsetof(X86CpuState, xtmp) + 16, "the scratch is one span");
 
 void x86_cpu_state_init(X86CpuState *s, const X86CpuEnv *env) {
     memset(s, 0, sizeof *s);
     s->rflags_rest = X86_FLAGS_FIXED;
-    uint16_t fcw = 0x37f;
-    uint32_t mxcsr = 0x1f80;
-    memcpy(s->fx + X86_FX_FCW, &fcw, sizeof fcw);
+    uint32_t mxcsr = 0x1f80, mxcsr_mask = 0xffff;
+    x86_x87_init(s->fx);
     memcpy(s->fx + X86_FX_MXCSR, &mxcsr, sizeof mxcsr);
+    memcpy(s->fx + X86_FX_MXCSR + 4, &mxcsr_mask, sizeof mxcsr_mask);
     s->env = env;
 }
 
@@ -94,16 +103,39 @@ void x86_cpu_state_load(X86CpuState *s, const GuestContext *ctx) {
 #undef LOAD_GPR
     s->rip = ctx->rip;
     x86_cpu_state_set_rflags(s, ctx->rflags);
-    if (ctx->xsave && ctx->xsave_size >= sizeof s->fx) memcpy(s->fx, ctx->xsave, sizeof s->fx);
+    if (ctx->xsave && ctx->xsave_size >= sizeof s->fx) {
+        memcpy(s->fx, ctx->xsave, sizeof s->fx);
+        if (ctx->xsave_size >= XSAVE_HEADER + 8) {
+            uint64_t bv;
+            memcpy(&bv, ctx->xsave + XSAVE_HEADER, sizeof bv);
+            if (!(bv & 1)) x86_x87_init(s->fx);
+            if (!(bv & 2)) memset(s->fx + X86_FX_XMM, 0, 256);
+        }
+        x86_x87_normalize(s->fx);
+    }
 }
 
 // Linux's signals and codes on x86-64, and the exceptions behind them (sigcontext's trapno).
 enum {
     SIGILL_ = 4, SIGTRAP_ = 5, SIGBUS_ = 7, SIGFPE_ = 8, SIGSEGV_ = 11,
     ILL_ILLOPN_ = 2, FPE_INTDIV_ = 1, SEGV_MAPERR_ = 1, SEGV_ACCERR_ = 2, BUS_ADRERR_ = 2, SI_KERNEL_ = 0x80,
-    TRAP_DE = 0, TRAP_BP = 3, TRAP_UD = 6, TRAP_SS = 12, TRAP_GP = 13, TRAP_PF = 14,
+    FPE_FLTDIV_ = 3, FPE_FLTOVF_ = 4, FPE_FLTUND_ = 5, FPE_FLTRES_ = 6, FPE_FLTINV_ = 7,
+    TRAP_DE = 0, TRAP_BP = 3, TRAP_UD = 6, TRAP_SS = 12, TRAP_GP = 13, TRAP_PF = 14, TRAP_MF = 16,
     PF_PROT = 1, PF_WRITE = 2, PF_USER = 4, PF_INSTR = 16,
 };
+
+// Linux's si_code of #MF (fpu__exception_code): the first of the unmasked exceptions pending, in
+// its order.
+static uint64_t x87_error_code(const X86CpuState *s) {
+    unsigned fcw = (unsigned)(s->fx[0] | s->fx[1] << 8), fsw = (unsigned)(s->fx[2] | s->fx[3] << 8);
+    unsigned e = fsw & ~fcw;
+    if (e & 0x01) return FPE_FLTINV_;
+    if (e & 0x04) return FPE_FLTDIV_;
+    if (e & 0x08) return FPE_FLTOVF_;
+    if (e & 0x12) return FPE_FLTUND_;
+    if (e & 0x20) return FPE_FLTRES_;
+    return 0;
+}
 
 static void trap(X86CpuState *s, uint64_t signal, uint64_t code, uint64_t addr, uint64_t trapno, uint64_t error) {
     s->exit_kind = X86_EXIT_TRAP;
@@ -146,6 +178,7 @@ int x86_cpu_exit(X86CpuState *s, const IrExit *e) {
         case IR_TRAP_BREAKPOINT: trap(s, SIGTRAP_, SI_KERNEL_, 0, TRAP_BP, 0); break;
         case IR_TRAP_GENERAL: trap(s, SIGSEGV_, SI_KERNEL_, 0, TRAP_GP, 0); break;
         case IR_TRAP_FETCH: trap(s, SIGSEGV_, SEGV_MAPERR_, exit.info, TRAP_PF, PF_USER | PF_INSTR); break;
+        case IR_TRAP_FLOAT: trap(s, SIGFPE_, x87_error_code(s), exit.pc, TRAP_MF, 0); break;
         default: trap(s, SIGILL_, ILL_ILLOPN_, exit.pc, TRAP_UD, 0); break; // illegal, unimplemented
         }
         break;

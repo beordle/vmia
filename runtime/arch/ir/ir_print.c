@@ -13,7 +13,7 @@
 #include <stdio.h>
 
 static const char *const trap_names[IR_TRAP_COUNT] = {"none", "illegal", "unimplemented", "divide",
-                                                     "breakpoint", "general", "fetch"};
+                                                     "breakpoint", "general", "fetch", "float"};
 
 static void print_slot(const IrBlock *b, FILE *out, uint64_t offset) {
     const char *name = b->guest->slot_name ? b->guest->slot_name((uint32_t)offset) : NULL;
@@ -43,6 +43,10 @@ void ir_print(const IrBlock *b, FILE *out) {
             fprintf(out, " v%u", op->a);
             break;
         case IR_CALL: fprintf(out, " %s", ((const IrHelper *)(uintptr_t)op->imm)->name); break;
+        case IR_LOAD_STATE: case IR_STORE_STATE:
+            print_slot(b, out, ir_state_span_offset(op->imm));
+            fprintf(out, "+%u", ir_state_span_bytes(op->imm));
+            break;
         case IR_EXIT_IF:
             if (op->aux == IR_TRAP_NONE) fprintf(out, " -> %#" PRIx64, op->imm);
             else fprintf(out, " %s %#" PRIx64, trap_names[op->aux < IR_TRAP_COUNT ? op->aux : 0], op->imm);
@@ -55,7 +59,7 @@ void ir_print(const IrBlock *b, FILE *out) {
                 if (operands[k] != IR_NONE) fprintf(out, " v%u", operands[k]);
         }
         switch ((IrOpcode)op->op) {
-        case IR_LOAD: case IR_STORE: case IR_ATOMIC_RMW: case IR_CMPXCHG:
+        case IR_LOAD: case IR_STORE: case IR_ATOMIC_RMW: case IR_CMPXCHG: case IR_LOAD_STATE: case IR_STORE_STATE:
             if (op->op == IR_ATOMIC_RMW) fprintf(out, " rmw%u", (unsigned)op->imm);
             if (op->aux & IR_MEM_ALIGNED) fprintf(out, " aligned");
             if (op->aux & IR_MEM_STACK) fprintf(out, " stack");

@@ -13,12 +13,13 @@
 //
 // Precise state. Every operation carries the index of the guest instruction it belongs to. An
 // operation that can leave the block early (an exit point: LOAD, STORE, ATOMIC_RMW, CMPXCHG,
-// EXIT_IF) comes, within its instruction, before every PUT of that instruction (and every CALL of
-// a helper that writes the state), and a STORE comes after every other exit point of its
-// instruction (ir_check enforces both): so wherever a block leaves early, the state is exactly that
-// before the instruction, whose address is insn_pc[insn]. The one exception is a locked
-// read-modify-write's retry: after its CMPXCHG found another value, which wrote nothing, an
-// EXIT_IF goes back to the instruction itself.
+// EXIT_IF, LOAD_STATE, STORE_STATE) comes, within its instruction, before every PUT of that
+// instruction (and every CALL of a helper that writes the state), and a STORE (STORE_STATE) comes
+// after every other exit point of its instruction (ir_check enforces both): so wherever a block
+// leaves early, the state is exactly that before the instruction, whose address is
+// insn_pc[insn]. Writes to the state's scratch (IrGuest) do not count: nothing outlives an
+// instruction there. The one exception is a locked read-modify-write's retry: after its CMPXCHG
+// found another value, which wrote nothing, an EXIT_IF goes back to the instruction itself.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -68,6 +69,8 @@ typedef uint32_t IrValue;
     X(STORE)        /* b (of type sty) at address a; aux = IR_MEM_* flags                        */ \
     X(ATOMIC_RMW)   /* ty: the old value at a, which becomes old imm-op b (IrRmw)                */ \
     X(CMPXCHG)      /* ty: the old value at a; a gets c when it was b, else keeps it (a write)   */ \
+    X(LOAD_STATE)   /* the bytes at address a into the state's scratch (IrGuest); imm IR_STATE_SPAN */ \
+    X(STORE_STATE)  /* the state's bytes at address a, when b (i32, optional) is not 0; imm a span */ \
     X(VADD) X(VSUB) X(VCMPEQ) X(VMINU) X(VMAXU) /* v128 by lanes of 2^aux bytes                  */ \
     X(VSHLI) X(VSHRI) X(VSARI) /* v128 lanes of 2^aux bytes by count b (i64); past the lane: 0 or sign */ \
     X(VBSHL) X(VBSHR) /* v128 by imm bytes                                                        */ \
@@ -102,6 +105,7 @@ typedef enum {
     IR_TRAP_BREAKPOINT,    // a breakpoint instruction; the trap's pc is the next instruction's
     IR_TRAP_GENERAL,       // a protection fault of the instruction (x86: #GP of HLT, INT n)
     IR_TRAP_FETCH,         // the instruction's bytes cannot be read; info is the address
+    IR_TRAP_FLOAT,         // a floating-point exception the guest's FPU holds pending (x86's #MF)
     IR_TRAP_COUNT,
 } IrTrapKind;
 
@@ -109,7 +113,16 @@ typedef enum {
 enum {
     IR_HELPER_READS_STATE = 1,  // reads the guest state's slots (the optimizer keeps PUTs before it)
     IR_HELPER_WRITES_STATE = 2, // writes them (the optimizer never removes it)
+    // Writes only the state's scratch bytes (IrGuest): not one of its instruction's writes for the
+    // precise-state order, so it may come before the instruction's exit points (the optimizer never
+    // removes it either).
+    IR_HELPER_WRITES_SCRATCH = 4,
 };
+
+// LOAD_STATE's and STORE_STATE's imm: `bytes` bytes (1 to 4096) of the state at `offset`.
+#define IR_STATE_SPAN(offset, bytes) ((uint64_t)(uint32_t)(offset) | (uint64_t)(uint32_t)(bytes) << 32)
+static inline uint32_t ir_state_span_offset(uint64_t imm) { return (uint32_t)imm; }
+static inline uint32_t ir_state_span_bytes(uint64_t imm) { return (uint32_t)(imm >> 32); }
 
 // A function of the front end's that an operation calls: plain C, the same in every tier. `state`
 // is the guest state; absent operands are 0.
@@ -154,6 +167,11 @@ typedef struct IrGuest {
     const char *name;
     uint32_t state_size;
     uint32_t pc_offset; // the guest's program counter (i64): written whenever a block leaves
+    // Scratch: bytes of the state that hold nothing between guest instructions (no instruction reads
+    // them before it writes them), so that writing them is not one of an instruction's writes for
+    // the precise-state order: what a front end passes to its helpers, and what LOAD_STATE fills
+    // and STORE_STATE stores from for memory operands of more than 8 bytes.
+    uint32_t scratch_offset, scratch_size;
     // A name for the slot at `offset` (for ir_print), or NULL.
     const char *(*slot_name)(uint32_t offset);
 } IrGuest;
@@ -202,6 +220,11 @@ IrValue ir_load(IrBlock *b, IrType ty, IrValue addr, unsigned flags);
 void ir_store(IrBlock *b, IrValue addr, IrValue v, unsigned flags);
 IrValue ir_rmw(IrBlock *b, IrRmw rmw, IrValue addr, IrValue v, unsigned flags);
 IrValue ir_cmpxchg(IrBlock *b, IrValue addr, IrValue expected, IrValue replacement, unsigned flags);
+// `bytes` bytes at addr into the state's scratch at `offset`; the state's bytes at `offset` to addr,
+// when `cond` (an i32, or IR_NONE for always) is not 0. Each is one access: it faults or happens
+// whole, as LOAD and STORE do.
+void ir_load_state(IrBlock *b, IrValue addr, uint32_t offset, uint32_t bytes, unsigned flags);
+void ir_store_state(IrBlock *b, IrValue addr, uint32_t offset, uint32_t bytes, IrValue cond, unsigned flags);
 // A vector operation by lanes of 2^lane_log2 bytes (VADD .. VMAXU, VSHLI .. VSARI, VUNPCKL/H),
 // or with an immediate (VBSHL, VBSHR, VSHUF32).
 IrValue ir_vec(IrBlock *b, IrOpcode op, unsigned lane_log2, IrValue x, IrValue y);
@@ -218,7 +241,7 @@ void ir_term_trap(IrBlock *b, IrTrapKind trap, uint64_t pc, uint64_t info);
 // Whether an operation can leave the block early.
 static inline int ir_op_exits(const IrOp *op) {
     return op->op == IR_LOAD || op->op == IR_STORE || op->op == IR_ATOMIC_RMW || op->op == IR_CMPXCHG ||
-           op->op == IR_EXIT_IF;
+           op->op == IR_EXIT_IF || op->op == IR_LOAD_STATE || op->op == IR_STORE_STATE;
 }
 
 // ---- Checks, printing, optimization ------------------------------------------------------------
