@@ -27,7 +27,7 @@
 | 映射偏移 | 区域的 `origin`（guest 起点减文件偏移）、`start`、`end`：翻译里写着 guest 地址，所以只在同一布局下可用 | `ShadowShareRegionKey` |
 | 区域内偏移 | 单元（arm64 的 1 KiB）或块（IR 的块起点）在区域里的偏移 | `ShadowShareEntry.offset` |
 | **翻译器** | **种类**（影子、IR→wasm、线程化……）、**guest 架构**、**目标架构** | `ShadowShareFingerprint.arch` 的四个字节（第 2.1 节） |
-| 窗口变体 | 无窗口、线性、线性 4G、分块加 `window_shift`；wasm 是"线性窗口，界在运行时给"（代码与窗口在哪、多大都无关） | `window`、`window_shift` |
+| 窗口变体 | 无窗口、线性、线性 4G、分块加 `window_shift`；wasm 是分页窗口（34 第 4.0 节；表的地址在运行时给，代码与块在哪都无关） | `window`、`window_shift` |
 | CPU 基线 | 具名基线的指令集策略（`GuestIsaPolicy`） | `isa` |
 | 翻译器指纹 | 版本、`position_independent`、`ahead_of_time`、翻译器自己的选项（引擎字节） | `version` 等、`engine[]` |
 | 构建身份 | 这个构建的翻译器对一组固定输入的输出的摘要：AOT 集合只与做它的那个构建配套 | 映像头的 `translator` |
@@ -81,7 +81,7 @@ vmia-aot-build -o OUT [--target ARCH] [--guest ARCH] -p PROFILE... [--cpu BASELI
 每个 IR 后端（今天的 wasm，以后的 AArch64）都遵守这些，差分测试（第 8.3 节）逐条检查。
 
 1. **guest 状态**：前端定义的结构（x86-64：`X86CpuState`，含 FXSAVE 布局的 x87/SSE 区 `fx`、草稿区 `xtmp`/`scratch`），后端只经 `GET`/`PUT` 的偏移、`LOAD_STATE`/`STORE_STATE` 的区段和辅助函数的状态指针访问它。后端可以把状态缓存在寄存器或局部变量里，但在任何出口点之前、调用读状态的辅助函数之前要写回，调用写状态的辅助函数之后要重读。今天的 wasm 后端不缓存：每个 `GET` 是一次读，每个 `PUT` 是一次写，按 IR 的顺序。
-2. **窗口里的访存，带界**：guest 地址 `a` 的 `n` 字节访问在 `a + n <= limit` 时就是宿主的 `base + a`；否则是 `IR_FAULT_MAPERR`。`IR_MEM_ALIGNED` 的不对齐先于界判断，是 `IR_FAULT_GENERAL`。一次访问要么全做，要么什么都不写（`STORE_STATE` 也是）。这与解释器的直通区加"窗口外一律 MAPERR"的回调（`worker/wasm_x86_64.c`）完全相同。
+2. **分页窗口里的访存**（34 第 4.0 节）：guest 地址 `a` 的 `n` 字节访问，读查 `load`、写查 `store` 表，项非 0、`a` 在 4 GiB 内、不出 64 KiB 的块时就是宿主的 `项 + (a & 0xffff)`；否则调导入的 `vmia.access`，它按页的权限给出宿主地址或 0，0 就是 `IR_FAULT_MAPERR` 出口，worker 把这一片交给解释器重做，由解释器决定真正的错（`MAPERR` 或 `ACCERR`）。`IR_MEM_ALIGNED` 的不对齐先于这些，是 `IR_FAULT_GENERAL`。一次访问要么全做，要么什么都不写（`STORE_STATE` 也是）。这与解释器的直通区加"窗口外一律 MAPERR"的回调（`worker/wasm_x86_64.c`）完全相同。
 3. **出口**：
    - 跳转（目标 PC、间接跳转的提示）、系统调用（之后的 PC）、陷入（种类、信息、PC）、访存出错（种类、读写、是否栈段、地址）。PC 总写进状态的 `pc_offset`，其余写进出口记录（`IrWasmContext` 的出口字段），由引擎变成 `IrExit`，再由架构变成信号（`x86_cpu_exit`）。
    - **辅助函数调用**按稳定的号和版本：前端的辅助函数表（`IrGuest.helpers`；x86-64 的 `rcl`、`rcr`、`cpuid`、`rdtsc`、`sse`、`x87`、`x87_store`、`sse_exact`）里每项有 `id` 和 `version`，模块只经号调用一个导入的分派函数（`vmia.helper(id, state, a, b, c)`）；`CALL_IF` 是包在 wasm 的 `if` 里的同一个调用。号和版本进翻译器的摘要，所以一个改了语义的辅助函数（版本加一）让旧的 AOT 集合不再被接受，不会悄悄地调错。
@@ -90,7 +90,7 @@ vmia-aot-build -o OUT [--target ARCH] [--guest ARCH] -p PROFILE... [--cpu BASELI
    - **抢占**：每进入一个块，燃料减一；用完时以"跳转到本块"出口离开，状态就是块开始时的。燃料是参数，沿尾调用传下去。
 4. **精确故障回到 guest PC**：选**访存前比较界**，出界时写回 PC（那条指令的地址）、出口记录，离开。不选"wasm 的越界陷入 + 每次访存记 PC"：（a）陷入会丢掉整个 wasm 调用栈，包括 `vmia.wasm` 自己在它下面的 C 帧，只能由 JS 重新进入，引擎的状态就不一致了；（b）guest 窗口在模块内存的中间，窗口外的地址多半仍在内存里，根本不会陷入；（c）guest 地址是 64 位，本来就要收窄成 32 位，比较一次的代价与收窄在同一处。IR 的精确状态规则（出口点在本指令的写之前，`STORE` 在别的出口之后）加上后端按 IR 的顺序写状态，所以出口时状态恰好是那条指令之前的。
 5. **自修改代码和失效**：AOT 只覆盖不可写、可执行、按内容认出的文件映射的区域。区域变化（`munmap`、`mprotect` 加写、`MAP_FIXED` 盖上、`mremap`）时引擎退出那个区域的采用（整个映射，不只变了的页）、清掉进程的跳转缓存；之后即使保护改回只读可执行，那个映射也不再用 AOT（只在映射时认区域）。wasm worker 没有页保护（34 第 4.4 节），guest 不经 `mprotect` 写进只读代码页不会出错，也不会被看见，AOT 的块照旧跑旧的字节：与"写只读页不出错"是同一个已知差异，34 第 4.4 节的写位图做好时一起解决。可写可执行的内存（guest 的 JIT）从不进 AOT，由解释器（以后由运行时的 wasm 翻译）执行，它按代码字节比对。
-6. **位置无关、以区域为单元**：模块里没有任何宿主地址：窗口的 `base`、`limit`、状态、跳转缓存都在运行时的上下文里；函数表里的号由实例化时导入的 `base` 定（主动元素段）。模块里写着的只有 guest 地址（跳转目标、指令地址），所以只在区域装在构建时的地址时可用（键里的 `origin`）。
+6. **位置无关、以区域为单元**：模块里没有任何宿主地址：窗口的两张表、状态、跳转缓存都在运行时的上下文里；函数表里的号由实例化时导入的 `base` 定（主动元素段）。模块里写着的只有 guest 地址（跳转目标、指令地址），所以只在区域装在构建时的地址时可用（键里的 `origin`）。
 7. **浮点**：IR 的浮点操作（37 第 2 节）是 wasm 的 `f32`/`f64` 指令，值经 `reinterpret` 进出整数局部变量；wasm 的 NaN 结果符号和载荷不确定，所以每个产生浮点值的操作之后把 NaN 换成 IR 的那一个（三条整数指令加一个 `select`）；`FTOSI` 是 `trunc_sat`（不陷入）。wasm 的浮点只有最近舍入、没有标志，正好是 IR 的语义；x86 的标志和别的舍入方向在前端的守卫和精确路径里（37 第 5 节）。
 8. **内存序**：wasm 的 M:1（一个 wasm 线程跑实例的全部 guest 线程，34 第 6 节）下没有并发，x86 的 TSO 白得；带锁的读改写就是普通的读、改、写。AArch64 后端（第 9 节）：单线程的进程用普通访存，多线程时每个 guest 读是 `LDAPR`/`LDAR`、写是 `STLR`（32 第 4.6 节），这个变体进指纹。
 

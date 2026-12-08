@@ -1,34 +1,39 @@
 #ifndef ELF_RUNTIME_HOST_WASM_MEMORY_H
 #define ELF_RUNTIME_HOST_WASM_MEMORY_H
 
-// Guest memory in a WebAssembly memory (refactor/34-wasm.md, section 4.1): one guest process's
-// address space is a linear guest window (arch/window.h) of WASM_SPACE_BYTES in the module's own
-// linear memory, guest address g at host address base + g. The memory system calls are
-// core/mm/mm.h's on the window; this gives them its MmHost: a mapping writes zeroes or the file's
-// bytes into the window, and unmapping and protecting change nothing in it.
+// Guest memory in a WebAssembly memory (refactor/34-wasm.md, section 4): each guest process's
+// address space is a paged guest window (arch/window.h; core/mm/guest_paged.h) of WASM_SPACE_BYTES,
+// in chunks of WASM_CHUNK_BYTES of the module's one linear memory, which a pool of the module's
+// gives and takes back (memory.c, "The chunks"): a process holds the chunks it maps, wherever they
+// are, not a window of its own. The memory system calls are core/mm/mm.h's on the window; this
+// gives them its MmHost: a mapping takes chunks and writes zeroes or the file's bytes into them,
+// unmapping gives back the chunks no mapping holds any more, and protecting changes what each page
+// allows, which the interpreter and translated code keep to (IrMemory.paged; IrWasmContext).
 //
-// The simplest model, and what it leaves out:
-//   - No page protection. Guest code (the interpreter's direct path, IrMemory.delta = base) reaches
-//     every byte of the window: an access to an unmapped page or a write to a read-only one does not
-//     fault (34-wasm.md section 4.4 is the software page protection that will). Core's own copies
-//     check the region list as on every host.
+// What it leaves out:
 //   - No shared mappings (MmHost.share): a MAP_SHARED mapping of anonymous memory is the process's
 //     own and a fork copies it; a shared file mapping is refused (-ENODEV).
-//   - The window's base is the allocator's, page aligned, not GUEST_WINDOW_ALIGN: the interpreter
-//     adds the base to each address; translated code (a later tier) would need the alignment.
-//   - One size for every process; a guest that needs more address space fails with ENOMEM.
+//   - Chunks are taken as a mapping is made, not as it is first touched: a mapping holds memory the
+//     guest never touches (a reservation of PROT_NONE too), which the browser does not count until
+//     it is touched but which the module's memory, at most 4 GiB, must have room for.
+//   - mremap copies (MmHost.move is NULL), where moving slots would do.
 //
 // The window is the process's KernelLocks.mm's, as every host's: the dispatcher serializes the calls
 // that change it.
 
 #include "core/guest.h"
 #include "core/mm/mm.h"
+#include "core/mm/guest_paged.h"
 
 #include <stddef.h>
 #include <stdint.h>
 
-enum { WASM_SPACE_LOW = 0x10000 }; // the usual vm.mmap_min_addr
-#define WASM_SPACE_BYTES (UINT64_C(128) << 20)
+enum {
+    WASM_SPACE_LOW = 0x10000, // the usual vm.mmap_min_addr: chunk 0 is never mapped
+    WASM_CHUNK_SHIFT = 16,    // a chunk is a WebAssembly page (refactor/34-wasm.md, section 4.4)
+    WASM_CHUNK_BYTES = 1 << WASM_CHUNK_SHIFT,
+};
+#define WASM_SPACE_BYTES (UINT64_C(1) << 32) // the guest's address space
 
 // Who is told of the space's code (worker/wasm_x86_64.c, for translations made ahead of time,
 // refactor/39-aot.md section 6): `mapped`, of a private mapping of a file's bytes (`length` of them
@@ -44,11 +49,9 @@ typedef struct {
 
 typedef struct {
     GuestMemory memory;
-    GuestWindow window;
-    unsigned char *base;
+    GuestPaged paged; // memory.window is its view
     uint64_t low, high;
     uint64_t brk_start, brk;
-    uint64_t *zero;             // a bit a 4 KiB page of the window: it is zero (memory.c, "The windows' pages")
     const WasmCodeWatch *watch; // NULL: nobody
     void *watch_context;
 } WasmSpace;
@@ -59,13 +62,13 @@ typedef struct {
 // calloc's memset would touch every page. Never given back, as the module's memory never is. NULL
 // when the memory cannot grow so far.
 void *wasm_memory_fresh(size_t bytes);
-// An empty space of WASM_SPACE_BYTES with the guest's pages of `page_size` bytes: a window an ended
-// process gave back (wasm_space_destroy), or fresh pages. 0 or -ENOMEM.
+// An empty space of WASM_SPACE_BYTES with the guest's pages of `page_size` bytes, its tables an ended
+// process's (wasm_space_destroy) or fresh memory. 0 or -ENOMEM.
 int wasm_space_init(WasmSpace *space, size_t page_size);
-// Unmaps everything (execve), keeping the window.
+// Unmaps everything (execve): every chunk goes back to the pool.
 void wasm_space_reset(WasmSpace *space);
-// Gives the window back, with the region list: to the pool the next process's comes from; a wasm
-// memory never shrinks, so the window's pages are used again (memory.c, "The windows' pages").
+// Unmaps everything and gives the tables back, with the region list, for the next process's space:
+// a wasm memory never shrinks, so its pages are used again (memory.c, "The chunks").
 void wasm_space_destroy(WasmSpace *space);
 // The space as core/mm/mm.h changes it.
 MmSpace wasm_space_view(WasmSpace *space);

@@ -11,6 +11,6 @@ size_t exec_copy_out(const GuestMemory *memory, const GuestRegion *region, Guest
                      const void *src, size_t size) {
     if (memory->exec && memory->exec->copy_out)
         return memory->exec->copy_out(memory->exec_backend, memory, region, dst, src, size);
-    memcpy(guest_memory_data(memory, dst.value), src, size);
+    guest_memory_write(memory, dst.value, src, size);
     return size;
 }

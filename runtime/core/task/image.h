@@ -115,9 +115,9 @@ typedef struct {
 } KernelImageDirect;
 int kernel_image_direct(GuestMemory *memory, struct Instance *instance, const KernelImageFile *file,
                         const ElfImage *plan, uint64_t granule, KernelImageDirect *direct);
-// `plan`'s image laid out from `to`, its first page, which is zeroed: each segment from the start
-// of the file page it begins on, as Linux maps it.
-void kernel_image_copy(void *to, const KernelImageFile *file, const ElfImage *plan, uint64_t page_size);
+// `plan`'s image laid out in `memory` from `base`, its first page, which is zeroed: each segment from
+// the start of the file page it begins on, as Linux maps it.
+void kernel_image_copy(const GuestMemory *memory, uint64_t base, const KernelImageFile *file, const ElfImage *plan);
 
 // Fills [base, base + high - low) (kernel_image_span) with `plan`'s segments from `file`: the
 // range is mapped and recorded readable and writable already (mm_place), and stays so. Replaces it

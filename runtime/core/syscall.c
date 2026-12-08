@@ -65,8 +65,8 @@ int64_t linux_clock_operation(const GuestMemory *memory, GuestOperation op, cons
         return -LINUX_EFAULT;
     if (zone && guest_memory_prefix(memory, (GuestAddress){zone}, sizeof(utc), GUEST_WRITE) != sizeof(utc))
         return -LINUX_EFAULT;
-    if (output) memcpy(guest_memory_data(memory, output), value, bytes);
-    if (zone) memcpy(guest_memory_data(memory, zone), utc, sizeof(utc));
+    if (output) guest_memory_write(memory, output, value, bytes);
+    if (zone) guest_memory_write(memory, zone, utc, sizeof(utc));
     return op == GUEST_TIME ? value[0] : 0;
 }
 
@@ -402,7 +402,7 @@ static int64_t file_vectors(KernelTask *task, const GuestHost *host, GuestFileDe
     GuestIOVec vectors[MAX_VECTORS];
     if (bytes) {
         if (guest_memory_prefix(memory, address, bytes, GUEST_READ) != bytes) return -LINUX_EFAULT;
-        memcpy(vectors, guest_memory_data(memory, address.value), bytes);
+        guest_memory_read(memory, address.value, vectors, bytes);
     }
     // The range check applies to the imported array, even to empty vectors and
     // entries after the byte-count limit. A mapping fault is handled separately.
@@ -566,7 +566,7 @@ static int64_t get_limit(const GuestMemory *memory, uint32_t resource, uint64_t 
     }
     if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(limits), GUEST_WRITE) != sizeof(limits))
         return -LINUX_EFAULT;
-    memcpy(guest_memory_data(memory, address), limits, sizeof(limits));
+    guest_memory_write(memory, address, limits, sizeof(limits));
     return 0;
 }
 
@@ -582,7 +582,7 @@ static int64_t core_limit(KernelTask *task, uint64_t new_address, uint64_t old_a
     if (new_address) {
         if (guest_memory_prefix(memory, (GuestAddress){new_address}, sizeof(limit), GUEST_READ) != sizeof(limit))
             return -LINUX_EFAULT;
-        memcpy(limit, guest_memory_data(memory, new_address), sizeof(limit));
+        guest_memory_read(memory, new_address, limit, sizeof(limit));
     }
     if (old_address &&
         guest_memory_prefix(memory, (GuestAddress){old_address}, sizeof(old), GUEST_WRITE) != sizeof(old))
@@ -590,7 +590,7 @@ static int64_t core_limit(KernelTask *task, uint64_t new_address, uint64_t old_a
     int may_raise = kernel_cred_capable(kernel_task_cred(task), KERNEL_CAP_SYS_RESOURCE);
     int error = kernel_ptable_core_limit(table, task->process->pid, new_address ? limit : NULL, old, may_raise);
     if (error) return error;
-    if (old_address) memcpy(guest_memory_data(memory, old_address), old, sizeof(old));
+    if (old_address) guest_memory_write(memory, old_address, old, sizeof(old));
     return 0;
 }
 
@@ -610,7 +610,7 @@ static int64_t prlimit_guest(KernelTask *task, const uint64_t args[6]) {
         uint64_t new_lim[2];
         if (guest_memory_prefix(memory, (GuestAddress){args[2]}, sizeof(new_lim), GUEST_READ) != sizeof(new_lim))
             return -LINUX_EFAULT;
-        memcpy(new_lim, guest_memory_data(memory, args[2]), sizeof(new_lim));
+        guest_memory_read(memory, args[2], new_lim, sizeof(new_lim));
         if (new_lim[0] > new_lim[1]) return -LINUX_EINVAL;
     }
     return 0;
@@ -626,9 +626,8 @@ static int64_t epoll_control(KernelTask *task, const GuestHost *host,
         size_t size = data_offset + sizeof(event.data);
         if (guest_memory_prefix(memory, (GuestAddress){args[3]}, size, GUEST_READ) != size)
             return -LINUX_EFAULT;
-        const unsigned char *source = guest_memory_data(memory, args[3]);
-        memcpy(&event.flags, source, sizeof(event.flags));
-        memcpy(&event.data, source + data_offset, sizeof(event.data));
+        guest_memory_read(memory, args[3], &event.flags, sizeof(event.flags));
+        guest_memory_read(memory, args[3] + data_offset, &event.data, sizeof(event.data));
     }
     return host->events->control(host->files, (int)(uint32_t)args[0], operation, (int)(uint32_t)args[2], event);
 }
@@ -657,7 +656,7 @@ static void write_relative_timeout(const GuestMemory *memory, uint64_t address, 
     if (!address || remaining < 0) return;
     int64_t value[2] = {remaining / 1000000000, remaining % 1000000000 / format};
     if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(value), GUEST_WRITE) == sizeof(value))
-        memcpy(guest_memory_data(memory, address), value, sizeof(value));
+        guest_memory_write(memory, address, value, sizeof(value));
 }
 
 typedef enum { EPOLL_WAIT, EPOLL_PWAIT, EPOLL_PWAIT2 } EpollWaitKind;
@@ -681,7 +680,7 @@ static int64_t epoll_wait_guest(KernelTask *task, const GuestHost *host, const u
         if (args[5] != sizeof(mask)) return -LINUX_EINVAL;
         if (guest_memory_prefix(memory, (GuestAddress){args[4]}, sizeof(mask), GUEST_READ) != sizeof(mask))
             return -LINUX_EFAULT;
-        memcpy(&mask, guest_memory_data(memory, args[4]), sizeof(mask));
+        guest_memory_read(memory, args[4], &mask, sizeof(mask));
     }
     size_t size = data_offset + sizeof(uint64_t);
     int limit = (int)(uint32_t)args[2];
@@ -753,7 +752,7 @@ static int64_t poll_guest(KernelTask *task, const GuestHost *host,
             if (fds != stack_fds) kernel_call_free(fds);
             return -LINUX_EFAULT;
         }
-        memcpy(fds, guest_memory_data(memory, address.value), bytes);
+        guest_memory_read(memory, address.value, fds, bytes);
     }
     int update_timeout = timeout_address && remaining > 0;
     if (set_mask) kernel_signal_wait_mask_begin(task, sigmask);
@@ -765,10 +764,9 @@ static int64_t poll_guest(KernelTask *task, const GuestHost *host,
     if (result >= 0 && bytes) {
         // Only revents needs write access. Earlier entries stay written if a later store faults.
         size_t prefix = guest_memory_prefix(memory, address, bytes, GUEST_WRITE) / sizeof(GuestPollFd);
-        unsigned char *output = guest_memory_data(memory, address.value);
         for (size_t i = 0; i < prefix; ++i)
-            memcpy(output + i * sizeof(GuestPollFd) + offsetof(GuestPollFd, revents),
-                   &fds[i].revents, sizeof(fds[i].revents));
+            guest_memory_write(memory, address.value + i * sizeof(GuestPollFd) + offsetof(GuestPollFd, revents),
+                               &fds[i].revents, sizeof(fds[i].revents));
         for (size_t i = prefix; i < count; ++i) {
             uint64_t field = address.value + i * sizeof(GuestPollFd) + offsetof(GuestPollFd, revents);
             int error = guest_copy_out(memory, field, &fds[i].revents, sizeof(fds[i].revents));

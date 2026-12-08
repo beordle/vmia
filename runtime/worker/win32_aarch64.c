@@ -354,7 +354,7 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
     switch (op) {
     case GUEST_SET_TID_ADDRESS:
         if (args[0] && ((args[0] & 3) ||
-                        guest_memory_prefix(memory, (GuestAddress){args[0]}, sizeof(uint32_t), GUEST_WRITE) !=
+                        guest_memory_piece_prefix(memory, (GuestAddress){args[0]}, sizeof(uint32_t), GUEST_WRITE) !=
                             sizeof(uint32_t)))
             return -LINUX_EFAULT;
         thread->guest.clear_tid = args[0];
@@ -368,11 +368,11 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
         return linux_clock_operation(memory, op, args, windows_sample_clock);
     case GUEST_PIPE: {
         int fds[2];
-        if (guest_memory_prefix(memory, (GuestAddress){args[0]}, sizeof(fds), GUEST_WRITE) != sizeof(fds))
+        if (guest_memory_piece_prefix(memory, (GuestAddress){args[0]}, sizeof(fds), GUEST_WRITE) != sizeof(fds))
             return -LINUX_EFAULT;
         int err = windows_pipe_create(&win_engine.files, args[1], &win_arm64_hooks, fds);
         if (err) return err;
-        memcpy(guest_memory_data(memory, args[0]), fds, sizeof(fds));
+        guest_memory_write(memory, args[0], fds, sizeof(fds));
         return 0;
     }
     case GUEST_SOCKETPAIR: {
@@ -380,12 +380,12 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
         if (args[0] != LINUX_AF_UNIX) return -LINUX_EAFNOSUPPORT;
         if (args[2] != 0 && args[2] != LINUX_AF_UNIX) return -LINUX_EPROTONOSUPPORT;
         int fds[2];
-        if (guest_memory_prefix(memory, (GuestAddress){args[3]}, sizeof(fds), GUEST_WRITE) != sizeof(fds))
+        if (guest_memory_piece_prefix(memory, (GuestAddress){args[3]}, sizeof(fds), GUEST_WRITE) != sizeof(fds))
             return -LINUX_EFAULT;
         int err = kernel_unix_socketpair_files(win_engine.instance.local.instance.unix_sockets, &win_engine.files,
                                                (uint32_t)args[1], fds);
         if (err) return err;
-        memcpy(guest_memory_data(memory, args[3]), fds, sizeof(fds));
+        guest_memory_write(memory, args[3], fds, sizeof(fds));
         return 0;
     }
     case GUEST_TIMERFD_CREATE:
@@ -395,7 +395,7 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
     case GUEST_TIMERFD_GET:
         return kernel_timerfd_gettime_guest(&win_engine.files, memory, args);
     case GUEST_GETRANDOM: {
-        size_t n = guest_memory_prefix(memory, (GuestAddress){args[0]}, (size_t)args[1], GUEST_WRITE);
+        size_t n = guest_memory_piece_prefix(memory, (GuestAddress){args[0]}, (size_t)args[1], GUEST_WRITE);
         if (!n) return -LINUX_EFAULT;
         int err = windows_get_random(guest_memory_data(memory, args[0]), n);
         return err ? err : (int64_t)n;

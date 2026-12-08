@@ -29,7 +29,7 @@ int64_t uname_guest(const GuestMemory *memory, GuestAddress address, const char 
     memcpy(fields.machine, machine, strlen(machine) + 1);
     if (guest_memory_prefix(memory, address, sizeof(fields), GUEST_WRITE) != sizeof(fields))
         return -LINUX_EFAULT;
-    memcpy(guest_memory_data(memory, address.value), &fields, sizeof(fields));
+    guest_memory_write(memory, address.value, &fields, sizeof(fields));
     return 0;
 }
 
@@ -61,7 +61,7 @@ int64_t sysinfo_guest(const GuestMemory *memory, uint64_t address) {
     info.mem_unit = 1;
     if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(info), GUEST_WRITE) != sizeof(info))
         return -LINUX_EFAULT;
-    memcpy(guest_memory_data(memory, address), &info, sizeof(info));
+    guest_memory_write(memory, address, &info, sizeof(info));
     return 0;
 }
 
@@ -89,13 +89,13 @@ static int64_t thread_name(KernelTask *task, int setting, uint64_t address) {
     if (!setting) {
         if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(task->comm), GUEST_WRITE) != sizeof(task->comm))
             return -LINUX_EFAULT;
-        memcpy(guest_memory_data(memory, address), task->comm, sizeof(task->comm));
+        guest_memory_write(memory, address, task->comm, sizeof(task->comm));
         return 0;
     }
     char name[sizeof(task->comm)] = {0};
     size_t readable = guest_memory_prefix(memory, (GuestAddress){address}, sizeof(name) - 1, GUEST_READ);
     if (!readable) return -LINUX_EFAULT;
-    memcpy(name, guest_memory_data(memory, address), readable);
+    guest_memory_read(memory, address, name, readable);
     if (readable < sizeof(name) - 1 && !memchr(name, 0, readable)) return -LINUX_EFAULT; // runs off the mapping
     kernel_task_set_comm(task, name);
     return 0;
@@ -142,7 +142,7 @@ int64_t sched_getaffinity_guest(const GuestMemory *memory, const uint64_t args[6
         return -LINUX_EFAULT;
     int cpus = kernel_online_cpus();
     uint64_t mask = cpus >= 64 ? UINT64_MAX : (UINT64_C(1) << cpus) - 1;
-    memcpy(guest_memory_data(memory, args[2]), &mask, sizeof(mask));
+    guest_memory_write(memory, args[2], &mask, sizeof(mask));
     return (int64_t)sizeof(uint64_t);
 }
 
@@ -151,7 +151,7 @@ int64_t sched_getparam_guest(const GuestMemory *memory, uint64_t address) {
     int32_t zero = 0;
     if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(zero), GUEST_WRITE) != sizeof(zero))
         return -LINUX_EFAULT;
-    memcpy(guest_memory_data(memory, address), &zero, sizeof(zero));
+    guest_memory_write(memory, address, &zero, sizeof(zero));
     return 0;
 }
 
@@ -163,7 +163,7 @@ int64_t getcpu_guest(const GuestMemory *memory, const uint64_t args[6]) {
         if (!args[i]) continue;
         if (guest_memory_prefix(memory, (GuestAddress){args[i]}, sizeof(zero), GUEST_WRITE) != sizeof(zero))
             return -LINUX_EFAULT;
-        memcpy(guest_memory_data(memory, args[i]), &zero, sizeof(zero));
+        guest_memory_write(memory, args[i], &zero, sizeof(zero));
     }
     return 0;
 }

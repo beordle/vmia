@@ -103,6 +103,12 @@ int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char 
                         const unsigned char random[16],
                         const char *execfn, size_t argc, char *const argv[],
                         size_t envc, char *const envp[], GuestAddress *sp);
+// The same in `memory`, which holds `stack`, wherever its pieces lie on the host.
+int guest_initial_stack_in(const GuestMemory *memory, const ElfImage *image, GuestRegion stack,
+                           size_t page_size, GuestAddress interpreter_base, GuestAddress vdso, const GuestCpuAux *cpu,
+                           const unsigned char random[16],
+                           const char *execfn, size_t argc, char *const argv[],
+                           size_t envc, char *const envp[], GuestAddress *sp);
 
 typedef struct {
     uint64_t number;
@@ -225,7 +231,10 @@ typedef struct {
     int64_t (*map_file)(struct KernelTask *task, const GuestFdResource *file, const uint64_t args[6]);
 } GuestHost;
 
-// Callers validate the guest span and permissions before accessing the backing.
+// The host address of guest address `address`. Guest memory need not lie on the host in one piece
+// (a chunked or paged window, arch/window.h): an access of more than one byte through it is right
+// only within guest_memory_piece; guest_memory_read and the rest below go piece by piece. Callers
+// validate the guest span and permissions before accessing the backing.
 static inline void *guest_memory_data(const GuestMemory *memory, uint64_t address) {
     if (memory->window) return (void *)guest_window_host(memory->window, address);
     if (memory->fixed_backing && address >= memory->fixed_start && address < memory->fixed_end)
@@ -233,7 +242,20 @@ static inline void *guest_memory_data(const GuestMemory *memory, uint64_t addres
     return (void *)(uintptr_t)address;
 }
 
+// How much of [start, start + size) is mapped with the `required` permissions, from start on.
 size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t size, unsigned required);
+// The same, but no further than [start, start + size) lies on the host in one piece: for a caller
+// that then accesses it through guest_memory_data.
+size_t guest_memory_piece_prefix(const GuestMemory *memory, GuestAddress start, size_t size, unsigned required);
+// How much of [address, address + size) lies on the host in one piece from `address` on.
+size_t guest_memory_piece(const GuestMemory *memory, uint64_t address, size_t size);
+// The host address of [address, address + size) where it lies on the host in one piece, else NULL.
+void *guest_memory_span(const GuestMemory *memory, uint64_t address, size_t size);
+// Copies between guest memory and the host's, piece by piece: the caller checked the access
+// (guest_memory_prefix), or knows it.
+void guest_memory_read(const GuestMemory *memory, uint64_t address, void *out, size_t size);
+void guest_memory_write(const GuestMemory *memory, uint64_t address, const void *data, size_t size);
+void guest_memory_fill(const GuestMemory *memory, uint64_t address, int byte, size_t size);
 // The region of `memory` that covers `address`, trying the one at *index first, whatever *index
 // holds (out of range, or from a list that changed since): for a caller that asks about addresses
 // near the last one again and again (an engine translating code, block after block of one library)

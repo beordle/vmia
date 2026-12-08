@@ -387,13 +387,16 @@ WASM_EXPORT("vmia_aot_ready") void vmia_aot_ready(uint32_t module, uint32_t base
     aot.loaded += base != 0;
 }
 
-// The modules' imports "vmia" "helper" and "vmia" "op" (arch/ir/wasm.h).
+// The modules' imports "vmia" "helper", "vmia" "op" and "vmia" "access" (arch/ir/wasm.h).
 WASM_EXPORT("vmia_aot_helper") uint64_t vmia_aot_helper(uint32_t id, uint32_t state, uint64_t a, uint64_t b, uint64_t c) {
     const IrHelper *helper = id < x86_ir_guest.helper_count ? x86_ir_guest.helpers[id] : NULL;
     return helper ? helper->fn((void *)(uintptr_t)state, a, b, c) : 0;
 }
 WASM_EXPORT("vmia_aot_op") uint64_t vmia_aot_op(uint32_t opcode, uint64_t a, uint64_t b, uint64_t c) {
     return ir_wasm_op(opcode, a, b, c);
+}
+WASM_EXPORT("vmia_aot_access") uint32_t vmia_aot_access(uint32_t context, uint64_t address, uint32_t size) {
+    return ir_wasm_access((const IrWasmContext *)(uintptr_t)context, address, size);
 }
 
 // The translator's digest (engine/aot/ir_wasm.h) into `out` (32 bytes): what an image this module
@@ -782,19 +785,27 @@ static int aot_process_forked(WasmProcess *self, const WasmProcess *from) {
     return 0;
 }
 
+// aot_run's: the code made ahead of time stopped at an access its window's tables and pages did not
+// allow (arch/ir/wasm.h, "Memory"), with the state precise there: the interpreter runs from there,
+// and says which fault it is, if any.
+enum { AOT_INTERPRET = -2 };
+
 // Runs the images' code from the block at t->s.rip, which is `function`, for at most `fuel` blocks:
-// the X86ExitKind, and in *ran how many blocks ran.
+// the X86ExitKind, or AOT_INTERPRET; and in *ran how many blocks ran.
 static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
     WasmProcess *self = t->process;
+    const GuestWindow *window = &self->space.paged.view;
     IrWasmContext context = {
-        .state = (uint32_t)(uintptr_t)&t->s, .base = (uint32_t)(uintptr_t)self->space.base,
-        .limit = self->space.high, .jumps = (uint32_t)(uintptr_t)self->jumps, .jump_mask = JUMP_SLOTS - 1,
+        .state = (uint32_t)(uintptr_t)&t->s, .load = (uint32_t)(uintptr_t)window->load,
+        .store = (uint32_t)(uintptr_t)window->store, .window = (uint32_t)(uintptr_t)window,
+        .jumps = (uint32_t)(uintptr_t)self->jumps, .jump_mask = JUMP_SLOTS - 1,
     };
     aot_call_import(function, &context, fuel);
     IrExit exit;
     ir_wasm_exit(&context, t->s.rip, &exit);
     *ran = fuel - context.fuel;
     aot.blocks += (uint64_t)*ran;
+    if (exit.kind == IR_EXIT_FAULT) return AOT_INTERPRET;
     return x86_cpu_exit(&t->s, &exit);
 }
 
@@ -808,7 +819,7 @@ static void aot_finish(void) {
 
 static size_t read_code(WasmProcess *self, uint64_t pc, unsigned char *out, size_t max) {
     size_t n = guest_memory_prefix(&self->space.memory, (GuestAddress){pc}, max, GUEST_EXEC);
-    if (n) memcpy(out, guest_memory_data(&self->space.memory, pc), n);
+    if (n) guest_memory_read(&self->space.memory, pc, out, n);
     return n;
 }
 
@@ -855,14 +866,28 @@ static const IrInterpCode *block_at(WasmProcess *self, uint64_t pc) {
     return ir_cache_block(&worker.cache, &host, pc);
 }
 
-// Outside the window nothing is the guest's.
-static int memory_outside(void *ctx, uint64_t addr, void *out, size_t size) {
-    (void)ctx, (void)addr, (void)out, (void)size;
-    return IR_FAULT_MAPERR;
+// The interpreter's way past its direct path (IrMemory): an access the window's tables do not allow
+// at once (one that runs into another chunk, or that the pages do not allow, which faults as Linux's
+// would). 0, or the IrFault.
+static int access_fault(const GuestMemory *memory, uint64_t addr, size_t size, unsigned need) {
+    size_t allowed = guest_memory_prefix(memory, (GuestAddress){addr}, size, need);
+    if (allowed == size) return 0;
+    size_t index;
+    return mm_find_region(memory, addr + allowed, &index) ? IR_FAULT_ACCERR : IR_FAULT_MAPERR;
 }
-static int memory_outside_write(void *ctx, uint64_t addr, const void *in, size_t size) {
-    (void)ctx, (void)addr, (void)in, (void)size;
-    return IR_FAULT_MAPERR;
+
+static int memory_read(void *ctx, uint64_t addr, void *out, size_t size) {
+    const GuestMemory *memory = &((WasmProcess *)ctx)->space.memory;
+    int fault = access_fault(memory, addr, size, GUEST_READ);
+    if (!fault) guest_memory_read(memory, addr, out, size);
+    return fault;
+}
+
+static int memory_write(void *ctx, uint64_t addr, const void *in, size_t size) {
+    const GuestMemory *memory = &((WasmProcess *)ctx)->space.memory;
+    int fault = access_fault(memory, addr, size, GUEST_WRITE);
+    if (!fault) guest_memory_write(memory, addr, in, size);
+    return fault;
 }
 
 static uint64_t read_tsc(void *ctx) {
@@ -1020,15 +1045,16 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
     int end = -1;
     if (t->parked) end = system_call(t);
     else if (t->held || wasm_host_kicked(&t->host) || t->task.exiting) end = safe_point(t, NULL, 0);
-    const IrMemory memory = {self, (uintptr_t)self->space.base, self->space.high, memory_outside, memory_outside_write};
+    const IrMemory memory = {self, 0, 0, memory_read, memory_write, &self->space.paged.view};
     for (int blocks = 0; end < 0 && blocks < SLICE_BLOCKS && !worker.finished; ++blocks) {
         uint32_t function = aot.image_count && !aot.off ? aot_function(self, t->s.rip) : 0;
-        int kind;
+        int kind = AOT_INTERPRET;
         if (function) {
             int ran = 1;
             kind = aot_run(t, function, SLICE_BLOCKS - blocks, &ran);
             blocks += ran > 0 ? ran - 1 : 0;
-        } else {
+        }
+        if (kind == AOT_INTERPRET) {
             const IrInterpCode *code = block_at(self, t->s.rip);
             if (!code) {
                 fprintf(stderr, "vmia: no memory for the interpreter's block at %#llx\n", (unsigned long long)t->s.rip);
@@ -1258,10 +1284,9 @@ static int install_program(WasmProcess *self, WasmThread *t) {
     unsigned char random[16];
     if (random_bytes(random, sizeof random)) return -LINUX_EIO;
     GuestAddress sp;
-    if (guest_initial_stack(&program->image, self->space.memory.stack,
-                            guest_memory_data(&self->space.memory, (uint64_t)stack), self->space.memory.page_size,
-                            interpreter_base, (GuestAddress){(uint64_t)vdso}, &worker.cpu_aux, random, exec->path,
-                            exec->argc, exec->argv, exec->envc, exec->envp, &sp))
+    if (guest_initial_stack_in(&self->space.memory, &program->image, self->space.memory.stack,
+                               self->space.memory.page_size, interpreter_base, (GuestAddress){(uint64_t)vdso},
+                               &worker.cpu_aux, random, exec->path, exec->argc, exec->argv, exec->envc, exec->envp, &sp))
         return -LINUX_E2BIG;
     kernel_program_loaded(program);
     x86_cpu_state_init(&t->s, &worker.env);
@@ -1497,10 +1522,15 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
         return linux_clock_operation(memory, op, args, sample_clock);
     case GUEST_FUTEX: return kernel_futex_op_tid(&self->futexes, memory, args, NULL, (uint32_t)task->tid);
     case GUEST_GETRANDOM: {
-        if (guest_memory_prefix(memory, (GuestAddress){args[0]}, (size_t)args[1], GUEST_WRITE) != args[1])
-            return -LINUX_EFAULT;
-        int error = random_bytes(guest_memory_data(memory, args[0]), (size_t)args[1]);
-        return error ? error : (int64_t)args[1];
+        size_t size = (size_t)args[1];
+        if (guest_memory_prefix(memory, (GuestAddress){args[0]}, size, GUEST_WRITE) != size) return -LINUX_EFAULT;
+        for (size_t done = 0; done < size;) { // piece by piece (guest_memory_piece)
+            size_t piece = guest_memory_piece(memory, args[0] + done, size - done);
+            int error = random_bytes(guest_memory_data(memory, args[0] + done), piece);
+            if (error) return error;
+            done += piece;
+        }
+        return (int64_t)size;
     }
     case GUEST_YIELD: return 0; // the slice goes on; a thread that spins is preempted at its end
     default:

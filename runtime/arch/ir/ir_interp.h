@@ -14,6 +14,7 @@
 // the IR has them (ir_ops.h), one function for all.
 
 #include "ir.h"
+#include "arch/window.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -29,18 +30,22 @@ typedef enum {
 
 // Guest memory. An access of `size` bytes at guest address `addr` either happens whole or fails
 // without having changed anything (a store that crosses into a page it may not write changes
-// neither page). The direct path: an access that lies wholly below `limit` is at host address
-// addr + delta, by the interpreter itself, and atomic where the IR says so (ATOMIC_RMW, CMPXCHG);
-// where such an access can fault on the host, the host catches the fault and abandons the block
-// (ir_interp_abandon), and the interpreter records before each access which operation it is
-// (IrInterp.at). Everything else goes through the callbacks, which return 0 or an
-// IrFault.
+// neither page). The direct path, by the interpreter itself, and atomic where the IR says so
+// (ATOMIC_RMW, CMPXCHG), is either
+//   - linear: an access that lies wholly below `limit` is at host address addr + delta; where such
+//     an access can fault on the host, the host catches the fault and abandons the block
+//     (ir_interp_abandon), and the interpreter records before each access which operation it is
+//     (IrInterp.at); or
+//   - paged (`paged`, a paged window, arch/window.h): an access its tables allow, by the window's
+//     rule, which never faults.
+// Everything else goes through the callbacks, which return 0 or an IrFault.
 typedef struct IrMemory {
     void *ctx;
     uintptr_t delta;
-    uint64_t limit; // 0: no direct path
+    uint64_t limit; // 0: no linear direct path
     int (*read)(void *ctx, uint64_t addr, void *out, size_t size);
     int (*write)(void *ctx, uint64_t addr, const void *in, size_t size);
+    const GuestWindow *paged; // NULL: linear
 } IrMemory;
 
 typedef enum {

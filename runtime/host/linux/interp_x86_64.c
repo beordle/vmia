@@ -118,8 +118,8 @@ static int holds_memory(void) {
 static size_t read_code(LinuxAddressSpace *space, uint64_t pc, unsigned char *out, size_t max) {
     int lock = !holds_memory();
     if (lock) linux_memory_read_lock(space);
-    size_t n = guest_memory_prefix(&space->memory, (GuestAddress){pc}, max, GUEST_EXEC);
-    if (n) memcpy(out, guest_memory_data(&space->memory, pc), n);
+    size_t n = guest_memory_piece_prefix(&space->memory, (GuestAddress){pc}, max, GUEST_EXEC);
+    if (n) guest_memory_read(&space->memory, pc, out, n);
     if (lock) linux_memory_read_unlock(space);
     return n;
 }
@@ -133,7 +133,7 @@ static int same_code(void *ctx, uint64_t pc, const unsigned char *code, size_t l
     LinuxAddressSpace *space = ((InterpThread *)ctx)->space->space;
     int lock = !holds_memory();
     if (lock) linux_memory_read_lock(space);
-    int same = guest_memory_prefix(&space->memory, (GuestAddress){pc}, len, GUEST_EXEC) == len &&
+    int same = guest_memory_piece_prefix(&space->memory, (GuestAddress){pc}, len, GUEST_EXEC) == len &&
                !memcmp(guest_memory_data(&space->memory, pc), code, len);
     if (lock) linux_memory_read_unlock(space);
     return same;
@@ -368,7 +368,7 @@ static void interp_close(LinuxEngineSpace *space) {
 
 static _Noreturn void interp_resume(LinuxGuestThread *thread) {
     InterpThread *it = of(thread);
-    const IrMemory memory = {it, 0, it->space->space->high, memory_outside, memory_outside_write};
+    const IrMemory memory = {it, 0, it->space->space->high, memory_outside, memory_outside_write, NULL};
     if (sigsetjmp(it->jump, 1)) { // a host fault in the block: the guest's, where the access was
         IrExit exit;
         const IrBlock *b = it->running;

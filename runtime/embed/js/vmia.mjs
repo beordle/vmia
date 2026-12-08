@@ -284,7 +284,7 @@ export class Vmia {
     const imports = base => ({vmia: {
       memory: this.#exports.memory, table: this.#table,
       base: new WebAssembly.Global({value: 'i32', mutable: false}, base),
-      helper: this.#exports.vmia_aot_helper, op: this.#exports.vmia_aot_op,
+      helper: this.#exports.vmia_aot_helper, op: this.#exports.vmia_aot_op, access: this.#exports.vmia_aot_access,
     }});
     // Instantiated at once where that is allowed (not on a page's main thread, for a large module).
     const place = compiled => {

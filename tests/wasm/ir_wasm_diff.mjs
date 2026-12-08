@@ -63,6 +63,7 @@ const imports = {
                         base: new WebAssembly.Global({ value: 'i32', mutable: false }, at),
                         helper: e.ir_wasm_diff_helper,
                         op: e.ir_wasm_diff_op,
+                        access: e.ir_wasm_diff_access,
                     },
                 });
                 return 0;

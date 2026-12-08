@@ -44,13 +44,13 @@ static int is_directory(const KernelStat *status) { return (status->mode & MODE_
 
 static int put(const GuestMemory *memory, uint64_t address, const void *data, size_t size) {
     if (guest_memory_prefix(memory, (GuestAddress){address}, size, GUEST_WRITE) != size) return -LINUX_EFAULT;
-    memcpy(guest_memory_data(memory, address), data, size);
+    guest_memory_write(memory, address, data, size);
     return 0;
 }
 
 static int get(const GuestMemory *memory, uint64_t address, void *data, size_t size) {
     if (guest_memory_prefix(memory, (GuestAddress){address}, size, GUEST_READ) != size) return -LINUX_EFAULT;
-    memcpy(data, guest_memory_data(memory, address), size);
+    guest_memory_read(memory, address, data, size);
     return 0;
 }
 
@@ -246,7 +246,7 @@ int kernel_files_pipe(Instance *instance, GuestFdTable *files, const GuestMemory
     const KernelCredentials *cred = caller();
     int error = kernel_shared_pipe_create(instance, files, flags, cred->fsuid, cred->fsgid, fds);
     if (error) return error;
-    memcpy(guest_memory_data(memory, output), fds, sizeof(fds));
+    guest_memory_write(memory, output, fds, sizeof(fds));
     return 0;
 }
 
@@ -1191,7 +1191,7 @@ static int64_t sys_getdents(KernelFiles *files, const GuestMemory *memory, const
     // Asked again: the address space may have changed while the lock was waited for.
     if (result > 0 && guest_memory_prefix(memory, (GuestAddress){args[1]}, (size_t)result, GUEST_WRITE) != (size_t)result)
         result = -LINUX_EFAULT;
-    if (result > 0) memcpy(guest_memory_data(memory, args[1]), buffer, (size_t)result);
+    if (result > 0) guest_memory_write(memory, args[1], buffer, (size_t)result);
     if (buffer && buffer != small) free(buffer);
     return result;
 }
@@ -1258,7 +1258,7 @@ static int64_t transfer_at(const GuestMemory *memory, GuestFdResource resource, 
         for (size_t at = 0; at < length && !stopped;) {
             size_t chunk = length - at < GUEST_STREAM_CHUNK ? length - at : GUEST_STREAM_CHUNK;
             if (writing) {
-                memcpy(buffer, guest_memory_data(memory, vectors[index].base.value + at), chunk);
+                guest_memory_read(memory, vectors[index].base.value + at, buffer, chunk);
                 result = resource.ops->pwrite(resource.metadata, buffer, chunk, offset + (int64_t)done);
             } else {
                 result = resource.ops->pread(resource.metadata, buffer, chunk, offset + (int64_t)done);

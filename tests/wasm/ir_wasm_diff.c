@@ -37,7 +37,7 @@ enum { MAX_BLOCKS = 12, WINDOW = 65536, JUMP_SLOTS = 1024 };
 
 static const IrGuest *guest;
 
-// The imports "vmia" "helper" and "vmia" "op", as the worker exports them.
+// The imports "vmia" "helper", "vmia" "op" and "vmia" "access", as the worker exports them.
 __attribute__((export_name("ir_wasm_diff_helper"))) uint64_t helper_import(uint32_t id, uint32_t state, uint64_t a,
                                                                             uint64_t b, uint64_t c) {
     const IrHelper *h = id < guest->helper_count ? guest->helpers[id] : NULL;
@@ -45,6 +45,10 @@ __attribute__((export_name("ir_wasm_diff_helper"))) uint64_t helper_import(uint3
 }
 __attribute__((export_name("ir_wasm_diff_op"))) uint64_t op_import(uint32_t opcode, uint64_t a, uint64_t b, uint64_t c) {
     return ir_wasm_op(opcode, a, b, c);
+}
+__attribute__((export_name("ir_wasm_diff_access"))) uint32_t access_import(uint32_t context, uint64_t address,
+                                                                            uint32_t size) {
+    return ir_wasm_access((const IrWasmContext *)(uintptr_t)context, address, size);
 }
 // Where the blocks go in the table: the runner grows it by MAX_BLOCKS and says where.
 static uint32_t table_base;
@@ -370,6 +374,20 @@ static void random_block(IrBlock *b, const uint64_t *pcs, unsigned npcs, unsigne
 // ---- Running ---------------------------------------------------------------------------------------
 
 static unsigned char *window_a, *window_b; // the interpreter's and the back end's
+// Each a paged window (arch/window.h) of 2^32 bytes whose chunk 0 is the window, readable and writable.
+static GuestWindow paged_a, paged_b;
+
+static GuestWindow paged_window(unsigned char *window) {
+    enum { CHUNKS = 1 << (32 - IR_WASM_CHUNK_SHIFT) };
+    _Static_assert(WINDOW == 1 << IR_WASM_CHUNK_SHIFT, "the window is chunk 0");
+    uintptr_t *slot = calloc(3 * CHUNKS, sizeof *slot), *load = slot + CHUNKS, *store = load + CHUNKS;
+    uint8_t *pages = calloc((size_t)1 << (32 - GUEST_WINDOW_PAGE_SHIFT), 1); // the whole address space's
+    if (!slot || !pages) exit(2);
+    slot[0] = load[0] = store[0] = (uintptr_t)window;
+    memset(pages, GUEST_WINDOW_PAGE_MAPPED | GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE, WINDOW >> GUEST_WINDOW_PAGE_SHIFT);
+    return (GuestWindow){.size = UINT64_C(1) << 32, .shift = IR_WASM_CHUNK_SHIFT, .slot = slot, .load = load,
+                         .store = store, .pages = pages};
+}
 static IrWasmJump *jumps;
 static IrWasmContext *context;
 
@@ -388,7 +406,7 @@ static int block_of(const IrBlock *const *blocks, unsigned count, uint64_t pc) {
 // The interpreter as the back end's module goes: from block to block of the module while fuel lasts.
 static void run_interp(const IrBlock *const *blocks, unsigned count, unsigned first, int fuel, unsigned char *state,
                        IrInterp *interp, Outcome *out) {
-    IrMemory mem = {NULL, (uintptr_t)window_a, WINDOW, NULL, NULL};
+    IrMemory mem = {NULL, 0, 0, NULL, NULL, &paged_a};
     int at = (int)first;
     out->blocks = 0;
     for (;;) {
@@ -416,8 +434,9 @@ static void run_interp(const IrBlock *const *blocks, unsigned count, unsigned fi
 static void run_wasm(const IrBlock *const *blocks, unsigned count, unsigned first, int fuel, unsigned char *state,
                      Outcome *out) {
     context->state = (uint32_t)(uintptr_t)state;
-    context->base = (uint32_t)(uintptr_t)window_b;
-    context->limit = WINDOW;
+    context->load = (uint32_t)(uintptr_t)paged_b.load;
+    context->store = (uint32_t)(uintptr_t)paged_b.store;
+    context->window = (uint32_t)(uintptr_t)&paged_b;
     context->jumps = (uint32_t)(uintptr_t)jumps;
     context->jump_mask = JUMP_SLOTS - 1;
     memset(&context->exit, 0xa5, sizeof context->exit);
@@ -701,6 +720,8 @@ int main(int argc, char **argv) {
     jumps = aligned_alloc(16, JUMP_SLOTS * sizeof *jumps);
     context = aligned_alloc(16, 64);
     if (!window_a || !window_b || !jumps || !context) return 2;
+    paged_a = paged_window(window_a);
+    paged_b = paged_window(window_b);
     int failed = !strcmp(argv[1], "ir") ? run_ir_cases(count) : run_x86_cases(count, argv[4]);
     printf("ir_wasm_diff %s seed %s: %u cases, %u blocks run (%u cases ran more than one), %u operations; "
            "exits: %u jump, %u system call, %u trap, %u fault; %u modules refused\n",

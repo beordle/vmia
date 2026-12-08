@@ -352,7 +352,7 @@ static const GuestSockets *sockets_of(const KernelTask *task) {
 static int64_t host_result(int64_t result) { return result < 0 ? -(int64_t)errno : result; }
 
 static int writable(const GuestMemory *memory, uint64_t address, size_t size) {
-    return guest_memory_prefix(memory, (GuestAddress){address}, size, GUEST_WRITE) == size;
+    return guest_memory_piece_prefix(memory, (GuestAddress){address}, size, GUEST_WRITE) == size;
 }
 
 // getrusage: the host's numbers for this worker, which is the guest process (its translation
@@ -1319,7 +1319,7 @@ static int unmap_exits_thread(const GuestMemory *memory, const GuestSyscall *cal
     size_t size = (call->args[1] + mask) & ~mask;
     uint64_t rip = call->regs->rip;
     return call->regs->rsp - call->args[0] < size &&
-           guest_memory_prefix(memory, (GuestAddress){rip}, sizeof(tail), GUEST_READ | GUEST_EXEC) == sizeof(tail) &&
+           guest_memory_piece_prefix(memory, (GuestAddress){rip}, sizeof(tail), GUEST_READ | GUEST_EXEC) == sizeof(tail) &&
            !memcmp(guest_memory_data(memory, rip), tail, sizeof(tail));
 }
 

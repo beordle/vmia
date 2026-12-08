@@ -229,7 +229,7 @@ static const WindowsLoader loader = {
 
 // Whether [address, address + size) of `memory` is mapped with `permissions`.
 static int mapped(const GuestMemory *memory, uint64_t address, size_t size, unsigned permissions) {
-    return guest_memory_prefix(memory, (GuestAddress){address}, size, permissions) == size;
+    return guest_memory_piece_prefix(memory, (GuestAddress){address}, size, permissions) == size;
 }
 
 // The process's locks are core's (KernelProcess.locks, fine mode): the dispatcher takes the ones
@@ -1280,7 +1280,7 @@ static int64_t guest_random(const GuestMemory *memory, const uint64_t args[6]) {
     if (args[2] & ~UINT64_C(7)) return -22;
     size_t size = args[1] > 256 * 1024 ? 256 * 1024 : (size_t)args[1];
     if (!size) return 0;
-    size = guest_memory_prefix(memory, (GuestAddress){args[0]}, size, GUEST_WRITE);
+    size = guest_memory_piece_prefix(memory, (GuestAddress){args[0]}, size, GUEST_WRITE);
     if (!size) return -14;
     if (BCryptGenRandom(NULL, guest_memory_data(memory, args[0]), (ULONG)size, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
         return -5;

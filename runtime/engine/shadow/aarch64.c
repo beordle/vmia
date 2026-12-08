@@ -640,7 +640,7 @@ size_t aarch64_shadow_copy_out(AArch64ShadowSpace *engine, const GuestMemory *me
                                const void *src, size_t size) {
     unsigned permissions = region->permissions;
     if (!(permissions & (GUEST_SHARED | GUEST_EXEC))) {
-        memcpy(guest_memory_data(memory, dst.value), src, size);
+        guest_memory_write(memory, dst.value, src, size);
         return size;
     }
 
@@ -669,7 +669,7 @@ size_t aarch64_shadow_copy_out(AArch64ShadowSpace *engine, const GuestMemory *me
             if (page == last) break;
         }
     }
-    memcpy(guest_memory_data(memory, dst.value), src, size);
+    guest_memory_write(memory, dst.value, src, size);
     if (guarded && engine->host->protect(first, page_bytes, 0)) abort();
     return size;
 }
@@ -837,10 +837,10 @@ static void share_quit_locked(AArch64ShadowSpace *engine);
 static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t unit, size_t *need, AArch64ShadowPage **out) {
     const GuestMemory *memory = engine->host->memory;
     int immutable = page_is_immutable(engine, memory, unit);
-    int writable = guest_memory_prefix(memory, (GuestAddress){unit}, FN_CODE_SIZE, GUEST_WRITE) == FN_CODE_SIZE;
+    int writable = guest_memory_piece_prefix(memory, (GuestAddress){unit}, FN_CODE_SIZE, GUEST_WRITE) == FN_CODE_SIZE;
     if (writable && engine->host->watch) shadow_watch_arm(&engine->watch, unit & ~(uint64_t)(FN_PAGE_SIZE - 1));
     if (engine->host->protect_shared && engine->host->watch &&
-        guest_memory_prefix(memory, (GuestAddress){unit}, 1, GUEST_SHARED) == 1 &&
+        guest_memory_piece_prefix(memory, (GuestAddress){unit}, 1, GUEST_SHARED) == 1 &&
         shadow_watch_arm_shared(&engine->watch, unit))
         return -1;
 
@@ -966,7 +966,7 @@ static uintptr_t enter_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadStat
     size_t need = SPACE_MIN_CODE;
     AArch64ShadowPage *page;
     // Each time again: the lock may have been let go, and guest memory changed meanwhile.
-    while (guest_memory_prefix(engine->host->memory, (GuestAddress){unit}, FN_CODE_SIZE, GUEST_EXEC) == FN_CODE_SIZE) {
+    while (guest_memory_piece_prefix(engine->host->memory, (GuestAddress){unit}, FN_CODE_SIZE, GUEST_EXEC) == FN_CODE_SIZE) {
         page = published_page(engine, unit);
         if (page) goto found;
         if (shadow_translation_wait_for(&engine->translations, unit)) continue;
@@ -1268,8 +1268,8 @@ uint64_t aarch64_shadow_fault_address(AArch64ShadowSpace *engine, const AArch64T
     // virtual; SP the host's).
     const GuestMemory *memory = engine->host->memory;
     uint32_t insn;
-    if (guest_memory_prefix(memory, (GuestAddress){guest_pc}, sizeof(insn), GUEST_EXEC) != sizeof(insn)) return at;
-    memcpy(&insn, guest_memory_data(memory, guest_pc), sizeof(insn));
+    if (guest_memory_piece_prefix(memory, (GuestAddress){guest_pc}, sizeof(insn), GUEST_EXEC) != sizeof(insn)) return at;
+    guest_memory_read(memory, guest_pc, &insn, sizeof(insn));
     AArch64StoreRegs regs = {.sp = aarch64_guest_sp(state)};
     memcpy(regs.x, state->saved_x, sizeof(regs.x));
     regs.x[18] = state->virt_x[0];
