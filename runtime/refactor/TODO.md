@@ -23,6 +23,8 @@
   - Go 的异步抢占（90-known-defects.md 末尾那一行）。
 - **iOS（要真机）。** 编译过，没有在设备上运行过。设备上需要线程化层（06-hosts.md 6.4）。
 
+- **WebAssembly 的分页窗口在 Safari 和 iPhone 上**（要 Mac 或 iPhone）。分支 `claude/blissful-planck-mqln7p` 上做的按块分配内存（34-wasm.md 4.0 节：零块、写时复制、共享匿名内存、mremap 挪块、镜像文件原地读、一个块里共享页和私有页按页分开的 `core/mm/guest_paged_apart.c`），以及降页面内存的改动（39-aot.md 10.8 节），只在 Node 和无头 Chromium 里跑过（检查 V、H）。要在 Safari 和 iPhone 的 web view 里打开页面，跑 `tests/linux/lazy_memory.c`、`page_protection.c`、`mixed_chunks.c`，再量一次页面内存。
+
 ## 2. 要补的代码
 
 - **Windows AArch64 的 `first_safe_point`**（本机，只能编译）。`WindowsGuestEngine.first_safe_point` 只有 x86-64 有。所以 AArch64 上，第一个程序启动前就已经能投递的信号，要等到第一个系统调用才送到；x86-64 在第一条指令前就送到。适配层（`host/win32/shadow_aarch64.c`）要在第一次进入翻译代码前，请引擎停在安全点。
@@ -30,9 +32,17 @@
 - **`host/posix/host_net.c` 里剩下的 `AF_UNIX` 分支**（本机）。core 不再打开宿主的 `AF_UNIX` socket，但 `open` 和地址换算里还认它。`pair` 和 `describe` 可能还要用它：先看清每个调用者，再删没人用的。
 - **AArch64 引擎测试里的调试器**（本机）。`tests/arch/aarch64/engine_debugger.h` 只是把调试器的全停打成桩。`gdb_rsp` 的全停（`kernel_debug_stop_others`）在 AArch64 引擎上还没有测试，只有 Linux x86-64 的 `tests/vdebug` 测过。
 
+- **WebAssembly 内存的三项缺口**（本机；34-wasm.md 4.0 节"还没做"）。按先后顺序：
+  - 块池满时把冷块换出到 OPFS 或 IndexedDB，`slot` 置 0，访问时读回。这只能压住峰值，wasm 内存只增不减。
+  - 私有文件映射在 `MADV_DONTNEED` 之后读回的是零，Linux 读回文件的字节。要让宿主记下映射的来源，再借一次文件的块。
+  - 共享文件映射（`MAP_SHARED` 一个文件，包括 `shmat`）今天被拒绝（`ENODEV`）。tmpfs 的文件可以用共享匿名内存那套共享块来做。
+
 ## 3. 要查的
 
 - **wine 下 `wine_share` 的四个失败**（本机，有 wine 就行）。失败的是 `patch`、`rejoin` 及其 `-unshared`，报 "the thread never ran the patched code"。合并前的两个父提交（本分支和 origin/main）也一样失败，所以不是合并引入的。可能是这台容器的 wine 版本不同，也可能是 Windows 下打补丁后没有让别的线程看到新代码。`runtime/tools/wine_share.sh` 和 `tests/linux/share.c` 能单独重现。
+
+- **检查 K 在这台容器里报 4563 个进程泄漏**（本机）。报告全在 shadow 引擎的分配上（`engine/shadow/x86_64.c` 的 `index_block`、`code_space.c`），每份开头 LeakSanitizer 都说 "Running thread … was not suspended. False leaks are possible"，看起来是它在这里停不住线程，属于误报。还没在更早的提交上重跑 K 对照，所以没坐实。
+- **检查 L 的三个失败**（本机）：`part-shared`、`shell-import-run`、`shell-import-run-stdout`（后两个以 125 退出）。分支 `claude/blissful-planck-mqln7p` 上一直是这三个，和 wasm 的改动无关；原因还没查。
 
 ## 4. 还没有的功能
 
@@ -46,6 +56,10 @@
 - 在 `CLOCK_PROCESS_CPUTIME_ID` 和 `CLOCK_TAI` 上的 `clock_nanosleep`（90-known-defects.md）。
 - 实例内的组播回送（38-loopback.md 第 5 节）。
 
-## 5. 性能
+## 5. 要部署的
+
+- **wisp.me 的页面**（要你同意）。分支 `claude/blissful-planck-mqln7p` 上降了页面内存的版本（渲染进程 PSS 117.7 → 109.8 MiB）已经构建好，没有部署：`sh runtime/embed/web/cloudflare/deploy.sh` 发到 wisp.me 之前要确认。
+
+## 6. 性能
 
 - 建进程是最慢的：fork 约为原生的 10 倍，fork+exec 约 20 倍（AGENTS.md "Known sharp edges"）。shell 一多就显出来。量的时候用 `tests/perf/` 交替运行，报告和原生的比值。
