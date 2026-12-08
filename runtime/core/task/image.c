@@ -1,6 +1,7 @@
 #include "core/task/image.h"
 #include "core/linux_errno.h"
 #include "core/fd/sys_file.h"
+#include "core/fs/imagefs.h"
 #include "core/host_memory.h"
 #include "core/instance/instance.h"
 #include "core/instance/object.h"
@@ -381,6 +382,32 @@ static int map_view(const MmSpace *space, const KernelImageFile *file, const Elf
     return error;
 }
 
+// The image of `plan` mapped from its file's bytes in place, where the file is an image's (they last:
+// kernel_imagefs_contents) and the host reads such bytes in place (MmHost.reads_in_place): a page the
+// process never writes stays the file's, one copy for every process that runs it. Over the memory the
+// caller placed, as fill_direct; -LINUX_ENOTSUP when not taken.
+static int fill_in_place(const MmSpace *space, const KernelImageFile *file, const ElfImage *plan, uint64_t base,
+                         uint64_t low, uint64_t span, unsigned permissions) {
+    GuestMemory *memory = space->memory;
+    uint64_t page = memory->page_size, mask = page - 1;
+    const GuestFdResource *resource = file->file ? guest_file_resource(file->file) : NULL;
+    const void *bytes;
+    size_t size;
+    if (!space->host->reads_in_place || !space->host->file_granule || page % space->host->file_granule ||
+        !resource || kernel_imagefs_contents(resource, &bytes, &size) || size != file->bytes->size)
+        return -LINUX_ENOTSUP;
+    for (size_t i = 0; i < plan->region_count; ++i) // each segment's bytes at its address's place on a page
+        if (plan->file_segments[i].size && (plan->file_segments[i].offset & mask) != (plan->regions[i].start.value & mask))
+            return -LINUX_ENOTSUP;
+    MmSource source = {.host_file = -1, .contents = bytes, .length = size, .lasting = 1};
+    int error = map_segments(space, plan, &source, 0, base, low, permissions, (KernelObjectId){0});
+    if (!error) return 0;
+    // Back to the memory the caller placed, for the copy.
+    int placed = !space->host->map(space, base, span, mm_host_access(permissions), MM_REPLACE, NULL, 0) &&
+                 !mm_record_map(memory, base, span, permissions);
+    return placed ? -LINUX_ENOTSUP : error;
+}
+
 int kernel_image_direct(GuestMemory *memory, Instance *instance, const KernelImageFile *file, const ElfImage *plan,
                         uint64_t granule, KernelImageDirect *direct) {
     uint64_t page = memory->page_size, mask = page - 1, low, high;
@@ -442,6 +469,7 @@ int kernel_image_fill(const MmSpace *space, Instance *instance, const KernelImag
     if (!mm_find_region(memory, base, &index)) return -LINUX_EINVAL;
     unsigned permissions = memory->regions[index].permissions;
     if ((error = fill_direct(space, instance, file, plan, base, low, span, permissions)) != -LINUX_ENOTSUP) return error;
+    if ((error = fill_in_place(space, file, plan, base, low, span, permissions)) != -LINUX_ENOTSUP) return error;
     int64_t handle = -1;
     KernelObjectId object;
     if (!kernel_image_acquire(memory, instance, file, plan, &handle, &object)) {

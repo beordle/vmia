@@ -7,17 +7,19 @@
 // gives and takes back (memory.c, "The chunks"): a process holds the chunks it wrote, wherever they
 // are, not a window of its own. The memory system calls are core/mm/mm.h's on the window; this
 // gives them its MmHost: a mapping of zeroes is the one chunk of zeroes every process shares until
-// something writes it (then the process gets a chunk of its own), a mapping of a file's bytes has
-// them copied in, unmapping gives back the chunks no mapping holds any more, protecting changes what
-// each page allows, which the interpreter and translated code keep to (IrMemory.paged;
-// IrWasmContext), and a fork shares the parent's chunks with the child until one of them writes
-// (MmHost.copy).
+// something writes it (then the process gets a chunk of its own), a mapping of an image's file reads
+// its bytes in place a chunk at a time until written (MmHost.reads_in_place; the program loader's
+// too) and copies the rest, shared anonymous memory is chunks every process that holds it writes,
+// unmapping gives back the chunks no mapping holds any more, protecting changes what each page
+// allows, which the interpreter and translated code keep to (IrMemory.paged; IrWasmContext), a fork
+// shares the parent's chunks with the child until one of them writes (MmHost.copy) and its shared
+// memory for good (MmHost.share), and mremap moves a mapping's chunks where it can (MmHost.move).
 //
 // What it leaves out:
-//   - No shared mappings (MmHost.share): a MAP_SHARED mapping of anonymous memory is the process's
-//     own, and a fork gives the child a copy; a shared file mapping is refused (-ENODEV).
-//   - A file mapping's bytes are copied as it is made, not as its pages are first read.
-//   - mremap copies (MmHost.move is NULL), where moving slots would do.
+//   - A shared file mapping is refused (-ENODEV).
+//   - MADV_DONTNEED of a private file mapping reads as zeroes afterwards, not the file's bytes.
+//   - What the tables cannot do at a chunk's grain where a chunk holds shared memory and other
+//     memory (core/mm/guest_paged.h) is refused (-ENOMEM).
 //   - When there is no memory left for a chunk a write needs, the process cannot go on: a system
 //     call that writes fails with -EFAULT, a guest instruction gets SIGBUS.
 //

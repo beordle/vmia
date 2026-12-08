@@ -1,6 +1,7 @@
 // Memory that is mapped but not written, and what a fork shares: what a WebAssembly host makes as
-// late as it can (refactor/34-wasm.md, section 4.0: the chunk of zeroes, copy on write), and Linux
-// makes the same way. Each line is what happened; the native run is the oracle.
+// late as it can (refactor/34-wasm.md, section 4.0: the chunk of zeroes, copy on write, a file's
+// bytes read in place until written, mremap moving memory rather than copying it, shared anonymous
+// memory), and Linux makes the same way. Each line is what happened; the native run is the oracle.
 
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -9,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -49,13 +51,61 @@ static int child_reads_then_writes(void *argument) {
     return WIFEXITED(status) && !WEXITSTATUS(status) ? 0 : 3;
 }
 
+// Shared anonymous memory (MAP_SHARED | MAP_ANONYMOUS): what a child, and its child, write there.
+typedef struct {
+    unsigned char *bytes;
+    size_t size;
+} Shared;
+
+static int child_writes_shared(void *argument) {
+    Shared *shared = argument;
+    unsigned char *bytes = shared->bytes;
+    if (bytes[0] != 1 || bytes[shared->size - 1] != 2) return 1;
+    bytes[MIB] = 3;
+    bytes[shared->size - 1] = 4;
+    pid_t pid = fork();
+    if (pid == 0) {
+        bytes[2 * MIB] = 5;
+        _exit(bytes[MIB] == 3 ? 0 : 1);
+    }
+    int status;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) && !WEXITSTATUS(status) ? 0 : 2;
+}
+
+static int child_writes_moved(void *argument) {
+    unsigned char *bytes = argument;
+    if (bytes[7] != 9) return 1;
+    bytes[8] = 10;
+    return 0;
+}
+
+// A private mapping of a file: the file's bytes, the parent's writes, and its own writes its own.
+typedef struct {
+    unsigned char *mapped;
+    const unsigned char *file;
+    size_t size;
+} FileMapping;
+
+static int child_reads_file_mapping(void *argument) {
+    FileMapping *m = argument;
+    if (m->mapped[0] != (unsigned char)~m->file[0] || m->mapped[m->size / 2] != (unsigned char)~m->file[m->size / 2])
+        return 1;
+    for (size_t i = 1; i < m->size / 2; i += 4093)
+        if (m->mapped[i] != m->file[i]) return 2;
+    m->mapped[m->size / 3] ^= 0xff; // its own
+    return 0;
+}
+
 static int child_writes_little(void *argument) {
     unsigned char *bytes = argument;
     bytes[5] = 1;
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    (void)argc;
+    setvbuf(stdout, NULL, _IOLBF, 0); // each line as it happens, up to where it stops
     long page = sysconf(_SC_PAGESIZE);
 
     // A big mapping, mostly never written: reads as zeroes, the pages written keep what they got.
@@ -110,7 +160,7 @@ int main(void) {
     printf("file mapping: %s\n", file != MAP_FAILED && has_pattern(file, sizeof block) ? "the file's bytes" : "wrong");
     file[10] = 0;
     unsigned char again[16];
-    pread(fd, again, sizeof again, 0);
+    if (pread(fd, again, sizeof again, 0) != (ssize_t)sizeof again) return 1;
     printf("file mapping written: the file %s\n", again[10] == pattern(10) ? "as it was" : "changed");
     pid_t pid = fork();
     if (pid == 0) _exit(file[10] == 0 && file[11] == pattern(11) ? 0 : 1);
@@ -119,5 +169,79 @@ int main(void) {
     printf("file mapping in a fork: %s\n", WIFEXITED(status) && !WEXITSTATUS(status) ? "the parent's" : "wrong");
     unlink(path);
     close(fd);
+
+    // mremap: moved to an address with another place in its 64 KiB than before, its bytes kept; the
+    // same memory twice (MREMAP_DONTUNMAP): the old range reads as zeroes; grown in place.
+    size_t moved_size = 3 * MIB + 3 * (size_t)page;
+    unsigned char *before = mmap(NULL, moved_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    for (size_t i = 0; i < moved_size; ++i) before[i] = pattern(i);
+    unsigned char *room = mmap(NULL, 8 * MIB, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    unsigned char *after = mremap(before, moved_size, moved_size, MREMAP_MAYMOVE | MREMAP_FIXED, room + 3 * page);
+    printf("mremap to another place in a chunk: %s\n", after == room + 3 * page && has_pattern(after, moved_size) ? "kept" : "wrong");
+    unsigned char *twice = mremap(after, moved_size, moved_size, MREMAP_MAYMOVE | MREMAP_DONTUNMAP);
+    printf("mremap, the old range kept: %s\n", twice != MAP_FAILED && has_pattern(twice, moved_size) &&
+                                                    all_zero(after, moved_size) ? "zeroes there, the bytes moved" : "wrong");
+    after[5] = 6;
+    printf("mremap, the old range written: %s\n", after[5] == 6 && twice[5] == pattern(5) ? "its own" : "wrong");
+    munmap(room, 8 * MIB);
+    munmap(twice, moved_size);
+
+    // Shared anonymous memory: the parent's, its child's and their child's writes, the same memory;
+    // moved by mremap, still shared with a child forked afterwards.
+    Shared both = {.size = 3 * MIB + 5 * (size_t)page};
+    both.bytes = mmap(NULL, both.size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    both.bytes[0] = 1;
+    both.bytes[both.size - 1] = 2;
+    int writes = in_child(child_writes_shared, &both);
+    printf("MAP_SHARED anonymous: the children's writes: %s\n",
+           !writes && both.bytes[MIB] == 3 && both.bytes[both.size - 1] == 4 && both.bytes[2 * MIB] == 5 ? "seen" : "not seen");
+    madvise(both.bytes, both.size, MADV_DONTNEED);
+    printf("MAP_SHARED anonymous after MADV_DONTNEED: %s\n", both.bytes[MIB] == 3 ? "kept" : "gone");
+    // To where nothing is mapped (a range unmapped first), a few pages from where it was in its 64 KiB.
+    unsigned char *far = mmap(NULL, 2 * both.size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    munmap(far, 2 * both.size);
+    far += 3 * page;
+    unsigned char *there = mremap(both.bytes, both.size, both.size, MREMAP_MAYMOVE | MREMAP_FIXED, far);
+    there[7] = 9;
+    printf("MAP_SHARED anonymous moved: %s\n",
+           there == far && there[MIB] == 3 && !in_child(child_writes_moved, there) && there[8] == 10 ? "still shared" : "wrong");
+    munmap(there, both.size);
+
+    // A private mapping of a big file (`big` beside the program: tests/wasm/run.sh writes it): the
+    // file's bytes, written its own, a fork's the parent's.
+    char big_path[4096];
+    const char *slash = strrchr(argv[0], '/');
+    snprintf(big_path, sizeof big_path, "%.*sbig", slash ? (int)(slash - argv[0] + 1) : 0, argv[0]);
+    int big_file = open(big_path, O_RDONLY);
+    struct stat file_status;
+    if (big_file >= 0 && !fstat(big_file, &file_status) && file_status.st_size > 4 * page) {
+        size_t size = (size_t)file_status.st_size;
+        unsigned char *bytes = malloc(size);
+        size_t got = 0;
+        while (got < size) {
+            ssize_t n = pread(big_file, bytes + got, size - got, (off_t)got);
+            if (n <= 0) break;
+            got += (size_t)n;
+        }
+        unsigned char *mapped = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE, big_file, 0);
+        printf("big file mapped: %s\n", mapped != MAP_FAILED && got == size && !memcmp(mapped, bytes, size) ? "the file's bytes" : "wrong");
+        mapped[0] ^= 0xff;
+        mapped[size / 2] ^= 0xff;
+        FileMapping m = {mapped, bytes, size};
+        unsigned char first;
+        if (pread(big_file, &first, 1, 0) != 1) return 1;
+        printf("big file mapping written: %s, the file %s\n", mapped[0] == (unsigned char)~bytes[0] ? "its own" : "wrong",
+               first == bytes[0] ? "as it was" : "changed");
+        printf("big file mapping in a fork: %s\n", !in_child(child_reads_file_mapping, &m) &&
+                                                       mapped[size / 3] == bytes[size / 3] ? "the parent's, its writes its own" : "wrong");
+        // At an offset a page into the file, read only: the same bytes.
+        unsigned char *later = mmap(NULL, size - (size_t)page, PROT_READ, MAP_PRIVATE, big_file, page);
+        printf("big file mapped from a page in: %s\n",
+               later != MAP_FAILED && !memcmp(later, bytes + page, size - (size_t)page) ? "the file's bytes" : "wrong");
+        munmap(later, size - (size_t)page);
+        munmap(mapped, size);
+        free(bytes);
+        close(big_file);
+    }
     return 0;
 }

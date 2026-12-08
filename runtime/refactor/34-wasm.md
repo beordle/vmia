@@ -112,7 +112,23 @@ guest 地址空间 4 GiB（`WASM_SPACE_BYTES`），按 64 KiB 的块（一个 wa
   `store` 都置 0；谁先写谁复制。剩下最后一个持有者时不再复制，下次写只是把 `store` 填回来。子进程在同一块里还有
   别的映射（比如 `MADV_WIPEONFORK` 的页）时，那一块退回到复制那一段。
 - `MADV_DONTNEED` 盖住整块就换回零块、还掉原来的块；只盖一部分就清那几页。映射零页也一样。
-- 文件映射的字节在映射时就拷进来（不是第一次读时）。
+- 文件映射：镜像里的文件（`kernel_imagefs_contents`，字节在实例的整个生命期里不动也不变，`MmSource.lasting`）
+  映射时，映射整块盖住、又整块在文件里的块直接**借**文件的字节（`guest_paged_borrow`：`slot` 就是文件字节的地址，
+  `load` 指向它，带 `COPY`），第一次写才复制成自己的块；头尾不满一块的部分、文件末尾那块、以及不是镜像里的文件
+  （上层的文件，读进一份临时副本）照旧映射时拷。宿主借出去的字节不是块：`is_chunk` 位图区分，`shared` 对它为真，
+  `hold`/`give` 不碰它，`copy` 整块复制。fork 照样共享借来的 `slot`。
+- 程序装载也走这条路（`core/task/image.c` 的 `fill_in_place`，宿主声明 `MmHost.reads_in_place`）：镜像里的程序按段
+  逐页映射（`map_segments`），没写过的页是文件本身，所有跑同一个程序的进程共用一份；以前每次 exec 都把 busybox 和
+  ld-musl 拷一遍。其他宿主不声明，照旧。
+- 共享匿名内存（`MAP_SHARED | MAP_ANONYMOUS`）：页带 `guest_paged` 自己的 `SHARED` 位（读的一方看不到），这样的块
+  映射时就拿（不是零块），不写时复制，`store` 直接给出；fork 时子进程持有同一批块（`MmHost.share`，
+  `guest_paged_share`），谁写对方都看得到。以前当私有内存，fork 时 `share` 为空，fork 直接失败（`ENOSYS`）。
+- mremap（`MmHost.move`，`guest_paged_move`）：一块里只有这个映射、搬到块里同一位置时，整块挪 `slot`，不拷字节；
+  否则拷那一段。以前一律映射新地址、整段拷贝、再取消旧的。共享内存也能搬了（以前 `ENOMEM`）。
+- 块的粒度是 64 KiB、Linux 是一页：一块里既有共享内存又有别的映射时（只有 `MAP_FIXED`、`MREMAP_FIXED` 会这样放，
+  布局本来给共享内存整 64 KiB），在块的粒度上做不对的事拒绝（`ENOMEM`），不做错：在别的进程也持有的共享内存上映射
+  一部分、把共享内存 share 进一个还有别的映射的块、把别的进程也持有的共享内存搬到块里另一个位置。比如把共享内存
+  `MREMAP_FIXED` 到一块私有预留的中间之后再 fork，fork 会失败。
 - 没有内存给复制时：系统调用的写返回 `EFAULT`，guest 指令得到 `SIGBUS`（Linux 在这里是 OOM killer）；只有
   core 不检查就写的地方（装载程序的段等）会结束整个模块，并在 stderr 说明。
 
@@ -126,7 +142,7 @@ guest 地址空间 4 GiB（`WASM_SPACE_BYTES`），按 64 KiB 的块（一个 wa
 名字说清楚（`guest_memory_piece_prefix`），它们的窗口只有线性和分块，与原来逐字节相同。socket 的 sendmsg/recvmsg、
 ifreq、mremap、ELF 装载（`ImageSink`）、初始栈（`guest_initial_stack_in`，在宿主上建好再分段写）都按段改了。
 
-**翻译出的代码**（`arch/ir/wasm.c`，`IR_WASM_ABI` 3）：上下文（`IrWasmContext`）带 `load`、`store` 两张表的地址。
+**翻译出的代码**（`arch/ir/wasm.c`，`IR_WASM_ABI` 3；4 是 iOS 的修正，39-aot.md 10.7 节）：上下文（`IrWasmContext`）带 `load`、`store` 两张表的地址。
 每次访问：`slot = table[(u32)a >> 16]`，`slot` 非 0、`a` 没有 32 位以上、（多于一字节时）不出块就是 `slot + (a & 0xffff)`；
 否则调导入的 `vmia.access`（`ir_wasm_access`，即中路），0 就以 `IR_EXIT_FAULT` 离开，worker 把出错的那一片交给解释器
 重做（`AOT_INTERPRET`），由解释器的回调决定是哪种错。解释器（`IrMemory.paged`）走同样的三层。
@@ -177,12 +193,28 @@ AOT 的计算密集负载慢了：每次访存多一次查表（原来是比较�
 大映射、大预留不再撑大模块内存。单个进程的非零页基本不变：它主要是模块自己的堆（块缓存、镜像），不是 guest 内存。
 shell 循环的 AOT 在三轮里 3.6 到 4.7 s 之间跳，按需分配不改快路径，这里的差别没有超出这个范围。
 
+**文件借用、共享内存和 mremap 之后的实测**（Node 22，同一台 x86-64 Linux 容器，新旧交替 3 轮，三轮的内存数字完全
+相同；"线性/非零" MiB，非零是结束时模块内存里不是零的部分，块池里还回来的块的内容也算在内，所以接近峰值）：
+
+| 负载 | 之前 | 之后 | 时间 |
+| --- | --- | --- | --- |
+| 12 个后台 `sleep 1` 加 7 个进程的管道（`cat /bin/busybox \| cat ... \| md5sum`） | 208/55.1 | 185/**31.4** | 1.31 → 1.33 s |
+| `apk info \| wc -l`（apk 映射 libcrypto 等库） | 159/42.1 | 152/**35.1** | 0.53 → 0.53 s |
+| 40 次 `ls /` | 149/30.0 | 146/27.7 | 0.48 → 0.48 s |
+
+省下的主要是每个同时活着的进程不再各有一份 busybox 和 ld-musl 的代码（装载借用），以及库的只读部分。线性内存里
+剩下的大头是从来没碰过的页（浏览器不为它付物理内存）。`tests/linux/lazy_memory.c` 加了：`MREMAP_FIXED` 到块里另一个
+位置、`MREMAP_DONTUNMAP`、共享匿名内存跨两层 fork、`MADV_DONTNEED` 后内容还在、搬走后仍共享、一个 1 MiB 多的镜像
+文件私有映射（文件的字节、写了是自己的、fork 里是父进程的、从一页处映射）；之前在 wasm 上共享内存那几行与原生不同
+（后一行搬家时直接崩溃），现在逐行相同。
+
 **还没做**（按顺序）：
-1. **文件映射的页第一次读时才拷**：今天映射时整段拷进来。
-2. **换出到 OPFS 或 IndexedDB**：块池满了时把冷块写出去，`slot` 置 0；访问时读回。这只能压住峰值，wasm 内存只增
+1. **换出到 OPFS 或 IndexedDB**：块池满了时把冷块写出去，`slot` 置 0；访问时读回。这只能压住峰值，wasm 内存只增
    不减，已经长出来的不会还给浏览器。
-3. **mremap 搬块**：今天是拷贝（`MmHost.move` 为空）；整块的搬动只要挪 `slot`。
-4. **共享映射**：`MAP_SHARED` 的匿名内存今天仍当私有（fork 时给子进程一份副本）；两个进程的 `slot` 指同一块、不带 `COPY` 即可。
+2. **私有文件映射 `MADV_DONTNEED` 后读回文件的字节**：今天读回零（宿主不记得映射的是哪个文件）；Linux 是文件的字节。
+   借用的块可以直接再借一次，需要宿主记下映射的来源。
+3. **共享文件映射**（`MAP_SHARED` 一个文件，包括 System V 共享内存的 `shmat`）：今天拒绝（`ENODEV`）。tmpfs 的文件
+   可以用同样的共享块实现。
 
 ### 4.1 每个进程一块 wasm 内存，默认恒等映射（设计，第 4.0 节是做成的样子）
 
