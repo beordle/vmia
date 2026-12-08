@@ -1,0 +1,56 @@
+#ifndef ELF_RUNTIME_HOST_WASM_MEMORY_H
+#define ELF_RUNTIME_HOST_WASM_MEMORY_H
+
+// Guest memory in a WebAssembly memory (refactor/34-wasm.md, section 4.1): one guest process's
+// address space is a linear guest window (arch/window.h) of WASM_SPACE_BYTES in the module's own
+// linear memory, guest address g at host address base + g. The memory system calls are
+// core/mm/mm.h's on the window; this gives them its MmHost: a mapping writes zeroes or the file's
+// bytes into the window, and unmapping and protecting change nothing in it.
+//
+// The simplest model, and what it leaves out:
+//   - No page protection. Guest code (the interpreter's direct path, IrMemory.delta = base) reaches
+//     every byte of the window: an access to an unmapped page or a write to a read-only one does not
+//     fault (34-wasm.md section 4.4 is the software page protection that will). Core's own copies
+//     check the region list as on every host.
+//   - No shared mappings (MmHost.share): a MAP_SHARED mapping of anonymous memory is the process's
+//     own and a fork copies it; a shared file mapping is refused (-ENODEV).
+//   - The window's base is the allocator's, page aligned, not GUEST_WINDOW_ALIGN: the interpreter
+//     adds the base to each address; translated code (a later tier) would need the alignment.
+//   - One size for every process; a guest that needs more address space fails with ENOMEM.
+//
+// The window is the process's KernelLocks.mm's, as every host's: the dispatcher serializes the calls
+// that change it.
+
+#include "core/guest.h"
+#include "core/mm/mm.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+enum { WASM_SPACE_LOW = 0x10000 }; // the usual vm.mmap_min_addr
+#define WASM_SPACE_BYTES (UINT64_C(128) << 20)
+
+typedef struct {
+    GuestMemory memory;
+    GuestWindow window;
+    unsigned char *base;
+    uint64_t low, high;
+    uint64_t brk_start, brk;
+} WasmSpace;
+
+// An empty space of WASM_SPACE_BYTES with the guest's pages of `page_size` bytes. 0 or -ENOMEM.
+int wasm_space_init(WasmSpace *space, size_t page_size);
+// Unmaps everything (execve), keeping the window.
+void wasm_space_reset(WasmSpace *space);
+// Gives the window back, with the region list.
+void wasm_space_destroy(WasmSpace *space);
+// The space as core/mm/mm.h changes it.
+MmSpace wasm_space_view(WasmSpace *space);
+// The main thread's stack of `size` bytes where the layout puts it, kept apart from the region list
+// (GuestMemory.stack). The address, or a negative Linux errno.
+int64_t wasm_space_map_stack(WasmSpace *space, uint64_t size);
+// What a loader fills itself: `size` bytes, readable and writable, where the layout puts what the
+// loader places (mm_place). The address, or a negative Linux errno.
+int64_t wasm_space_reserve(WasmSpace *space, uint64_t size);
+
+#endif
