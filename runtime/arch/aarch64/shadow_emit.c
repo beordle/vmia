@@ -1439,7 +1439,7 @@ static void emit_literal(EmitCtx *c, const AArch64Decoded *d) {
     uint64_t gaddr = d->address;
     uint64_t window = c->fixed_window_bits ? UINT64_C(1) << c->fixed_window_bits : 0;
     if (c->fixed_window_tail_bits) window -= UINT64_C(1) << c->fixed_window_tail_bits;
-    uint64_t haddr = c->fixed_window_bits && gaddr < window ? gaddr + c->fixed_bias : gaddr;
+    int redirect_lit = c->fixed_window_bits && gaddr < window;
     static const uint32_t lit_ldr[2][4] = {
         {0xb9400000u, 0xf9400000u, 0xb9800000u, 0},
         {0xbd400000u, 0xfd400000u, 0x3dc00000u, 0},
@@ -1466,7 +1466,8 @@ static void emit_literal(EmitCtx *c, const AArch64Decoded *d) {
         }
         return;
     }
-    emit_mov_imm64(c, 26, haddr);
+    emit_mov_imm64(c, 26, gaddr);
+    if (redirect_lit) emit(c, add_x26(26, 27));
     if (!vec) {
         int slot = vreg_slot(rd);
         if (slot >= 0) {

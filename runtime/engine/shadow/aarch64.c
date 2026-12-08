@@ -1604,6 +1604,14 @@ void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes) {
     engine->returns_stale = 0;
 }
 
+void aarch64_shadow_share_reattach(AArch64ShadowSpace *engine) {
+    if (!engine->host->shared) return;
+    engine->share.out = 0;
+    engine->share.fingerprint_number = 0;
+    engine->share.fingerprint_refused = 0;
+    share_start(engine);
+}
+
 const AArch64ShadowStats *aarch64_shadow_stats(const AArch64ShadowSpace *engine) { return &engine->stats; }
 
 // The bytes of the shared banks the instance handed out (ShadowShareStats.shared_bytes).
@@ -1710,8 +1718,23 @@ static const ShadowShareLayout share_layout = {
 static void share_fingerprint_refresh(AArch64ShadowSpace *engine) {
     ShadowShareFingerprint f;
     const GuestWindow *window = window_of(engine);
-    AArch64AotTarget target = {.window = aarch64_shadow_window_mode(window), .window_shift = window ? window->shift : 0,
-                               .cpu = engine->host->cpu, .isa = engine->host->isa};
+    AArch64AotTarget target = {
+        .window = aarch64_shadow_window_mode(window),
+        .window_shift = window ? window->shift : 0,
+        .cpu = engine->host->cpu,
+        .isa = engine->host->isa,
+        .darwin_syscalls = (engine->host->darwin_syscalls && *engine->host->darwin_syscalls) ? 1 : 0,
+        .redirect_low_window = redirect_low_window(engine) ? 1 : 0,
+        .fixed_window_bits = (uint8_t)(redirect_low_window(engine)
+                                           ? (engine->host->fixed_window_bits && *engine->host->fixed_window_bits
+                                                  ? *engine->host->fixed_window_bits
+                                                  : 32)
+                                           : 0),
+        .fixed_window_tail_bits = (uint8_t)(redirect_low_window(engine) && engine->host->fixed_window_bits &&
+                                            *engine->host->fixed_window_bits
+                                                ? engine->host->fixed_window_tail_bits
+                                                : 0),
+    };
     aarch64_share_fingerprint(&target, 0, &f);
     if (!memcmp(&f, &engine->share.fingerprint, sizeof(f))) return;
     engine->share.fingerprint = f;
@@ -1800,11 +1823,9 @@ static int share_target_locked(AArch64ShadowSpace *engine, uint64_t unit, uint32
         engine->private_unit = 0;
         return 0;
     }
-    // Code without a window names a low window's host addresses (fixed_bias), and is the same in a
-    // view only in a window.
-    if (!window_of(engine) &&
-        (fixed_bias(engine) || redirect_low_window(engine) || engine->share.base != engine->share.banks->base))
-        return 0;
+    // Low-window redirection uses register x27 (no baked host bias), so unwindowed code is
+    // shareable at the banks' primary base; a secondary view still requires a guest window.
+    if (!window_of(engine) && engine->share.base != engine->share.banks->base) return 0;
     share_fingerprint_refresh(engine);
     uint64_t end;
     return shadow_share_target(&engine->share, engine->host->memory, 0, unit, region, &end) &&

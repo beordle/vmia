@@ -41,6 +41,7 @@ unsigned char *aarch64_unit_bytes(const AArch64TranslateResult *res, const unsig
 // The engine's own part of the fingerprint (share.h, ShadowShareFingerprint.engine).
 typedef struct {
     uint8_t counting, has_cpu;
+    uint8_t darwin_syscalls, redirect_low_window, fixed_window_bits, fixed_window_tail_bits;
     GuestCpuModel cpu; // what MRS of the ID registers reads (AArch64TranslateRequest.cpu)
 } AArch64ShareEngine;
 _Static_assert(sizeof(AArch64ShareEngine) <= SHADOW_SHARE_ENGINE_BYTES, "the engine's part of a fingerprint");
@@ -59,6 +60,10 @@ void aarch64_share_fingerprint(const AArch64AotTarget *target, int ahead_of_time
     out->ahead_of_time = ahead_of_time ? 1 : 0;
     if (target->isa) memcpy(&out->isa, target->isa, sizeof(out->isa));
     own.counting = AARCH64_SHADOW_COUNTERS;
+    own.darwin_syscalls = target->darwin_syscalls ? 1 : 0;
+    own.redirect_low_window = target->redirect_low_window ? 1 : 0;
+    own.fixed_window_bits = target->fixed_window_bits;
+    own.fixed_window_tail_bits = target->fixed_window_tail_bits;
     if (target->cpu) {
         own.has_cpu = 1;
         memcpy(&own.cpu, target->cpu, sizeof(own.cpu));

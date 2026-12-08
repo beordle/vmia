@@ -334,6 +334,9 @@ void aarch64_shadow_rebind(AArch64ShadowSpace *engine, const AArch64ShadowHost *
 // in a host write scope when `host_writes`. It shares no translations any more: the host gives a
 // new process's engine its banks.
 void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes);
+// Re-attaches the engine to host->shared after aarch64_shadow_forked when the host kept or rebuilt
+// the shared banks in the child. Called with the engine's lock held.
+void aarch64_shadow_share_reattach(AArch64ShadowSpace *engine);
 
 // regs->v points at state->saved_v: the vector registers are not copied. SP is the guest's (in a
 // window, saved_sp is its host address: aarch64_guest_sp).

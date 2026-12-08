@@ -33,5 +33,11 @@ xcrun clang -O2 -Wall -Wextra -Werror -I "$source_dir" $worker_cflags $worker_so
     -framework IOKit -framework CoreFoundation -o "$bundle/Contents/MacOS/ELFRuntimeWorker"
 # The sandbox grants the network on every build: whether the guest has one is the instance's egress
 # setting (ELFRUN_EGRESS, core/net/egress.h; deny keeps it off), the same on every host.
-codesign --force --sign - --options runtime --entitlements "$source_dir/host/darwin/sandbox.plist" "$bundle"
+entitlements="$source_dir/host/darwin/sandbox.plist"
+if [ "${ELFRUN_BUILD_SHARED_CODE:-0}" = "1" ]; then
+    entitlements="$build_dir/sandbox-share.plist"
+    cp "$source_dir/host/darwin/sandbox.plist" "$entitlements"
+    /usr/libexec/PlistBuddy -c 'Add :com.apple.security.cs.allow-unsigned-executable-memory bool true' "$entitlements"
+fi
+codesign --force --sign - --options runtime --entitlements "$entitlements" "$bundle"
 codesign --verify --strict "$bundle"
