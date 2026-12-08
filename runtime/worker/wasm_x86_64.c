@@ -989,7 +989,8 @@ static WasmProcess *make_process(void) {
     self->host = (GuestHost){.files = &self->files, .kernel_files = &self->kernel_files, .operation = operation,
                              .events = &wasm_fd_events, .clock = sample_clock, .map_file = map_file};
     self->sockets = (GuestSockets){.memory = &self->space.memory, .files = &self->files,
-                                   .kernel_files = &self->kernel_files};
+                                   .kernel_files = &self->kernel_files, .unlock = kernel_block_begin_current,
+                                   .lock = kernel_block_end_current};
     self->main_thread.process = self;
     self->main_thread.task = (KernelTask){.process = &self->process};
     ir_interp_init(&self->main_thread.interp);

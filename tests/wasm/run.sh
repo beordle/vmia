@@ -82,6 +82,13 @@ checks() {
     check 'stdin and status' 7 "$out/want" "$out/input" -- run alpine /bin/busybox sh -c \
         'wc -l; echo hello >/tmp/f; cat /tmp/f; exit 7'
 
+    # A name lookup: musl sends its query to the nameserver (127.0.0.1 without resolv.conf), a
+    # datagram that goes through core's send path and fails; native: in a network namespace with
+    # only loopback, `unshare -rn chroot ROOT /bin/busybox wget ...` prints the same.
+    printf '%s\n' "wget: bad address 'example.com'" 'wget=1' >"$out/want"
+    check 'name lookup without a network' 0 "$out/want" /dev/null -- run alpine /bin/busybox sh -c \
+        'wget -q -T 2 -O- http://example.com/; echo "wget=$?"'
+
     printf '%s\n' 'vmia: cannot run /bin/missing: No such file or directory' >"$out/want"
     check 'no program' 125 "$out/want" /dev/null -- run alpine /bin/missing
 }
