@@ -1522,3 +1522,40 @@ int64_t kernel_unix_socketpair(const struct GuestSockets *sockets, KernelUnix *v
     }
     return 0;
 }
+
+// ---- AF_INET endpoints --------------------------------------------------------------------------
+// A TCP socket of the instance's loopback (core/net/socket.c, refactor/38-loopback.md) moves its
+// bytes on a stream endpoint of the transport. Its open file description holds the endpoint
+// (kernel_transport_own); each process that uses it borrows an open file of it, which holds nothing.
+
+int kernel_unix_file_borrow(KernelUnix *view, uint32_t ref, GuestFdResource *out) {
+    return make_file(view, ref, 0, out);
+}
+
+void kernel_unix_file_unborrow(const GuestFdResource *resource) {
+    UnixFile *file = resource->metadata;
+    local_put(file->view, file->local);
+    free(file);
+}
+
+// A connect that waits for room on the listener's queue sleeps rather than parks: what it made
+// before it waits (its endpoint, its name) is not made again by a run from the start.
+static int connect_parkable(void *context) {
+    (void)context;
+    return 0;
+}
+
+int64_t kernel_unix_file_connect_name(const GuestFdResource *resource, const KernelUnixName *name, int nonblock) {
+    UnixFile *file = resource->metadata;
+    ConnectTry connect = {.name = name};
+    kernel_unix_credentials(&connect.credentials, 0);
+    return wait_for(file, nonblock, timeout_of(file, 1), GUEST_EVENT_OUT, try_connect, &connect, connect_parkable);
+}
+
+int64_t kernel_unix_file_accept(const GuestFdResource *resource, int nonblock, uint32_t *accepted) {
+    UnixFile *file = resource->metadata;
+    AcceptTry accept = {0};
+    int64_t result = wait_for(file, nonblock, timeout_of(file, 0), GUEST_EVENT_IN, try_accept, &accept, NULL);
+    if (result >= 0) *accepted = accept.accepted;
+    return result;
+}

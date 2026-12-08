@@ -159,4 +159,47 @@
 
 - 步骤 b 完成：`core/net/transport.{h,c}` 是从 `core/net/unix.c` 分出来的传输（端点、消息、块、持有、锁、
   唤醒、释放、进程消失），`unix.c` 只剩 AF_UNIX 的语义（名字、监听/连接/接受、权利、凭据、回收）。
-  布局与 `KERNEL_UNIX_AREA_VERSION` 不变；AF_UNIX 的行为不变（单元测试与 Linux 客体检查照旧通过）。
+  AF_UNIX 的行为不变（单元测试与 Linux 客体检查照旧通过）。传输另有按描述持有端点的办法
+  （`kernel_transport_own`/`disown`，进程死后 `kernel_transport_sweep_owners`），记录区布局因此改了
+  （`KERNEL_UNIX_AREA_VERSION` = 6）。
+- 步骤 c 按下面的**简化做法**完成，**默认不开**：`vmia run --debug loopback-transport`（core 自己的调试开关，
+  `core/util/debug_options.c`）才让监听者用传输；不开时一切照旧走宿主回环。默认打开时 Linux 检查 L 里
+  这些失败（都是下面"还差的"）：`smoke.c` 的 `async-socket`、`async-socket-rt`（套接字的 `O_ASYNC`
+  `SIGIO` 靠宿主 fd 的 `O_ASYNC`，传输上的变化没人发 `SIGIO`）、`async-urgent`、`async-urgent-ahead`
+  （`MSG_OOB`/`SIGURG`）、`epoll-edge-tcp`（边沿触发的 `EPOLLOUT` 只报一次，没查清）；`net.c` 的
+  `options-tcp-info`（`TCP_INFO`）；`scope.c` 的 `tcp-scm-truncated`、`tcp-scm-queue-close`（在途的
+  TCP 描述关掉后端点的寿命）；`net_park.c` 的 SO_SNDTIMEO 连接超时（已改成 `EINPROGRESS`）。
+  这些修好之后去掉开关、默认打开。
+- 步骤 c 的做法：TCP 回环走本地传输，但用的是 AF_UNIX 的流规则，没有单独的
+  `inet_local.c`，也还没有第二个数据池。
+  - 监听：绑在实例地址上、不是发布端口的监听者，在传输上开一个 STREAM 端点，取一个 AF_UNIX 地址拼不出来的
+    名字（`KERNEL_UNIX_NAME_INET`，`'L'` 加名字表的 id），`listen` 它；名字表的 `LISTEN` 记下端点引用
+    （`KernelLoopbackName.endpoint`）。宿主 socket 不 `listen`，闲着。
+  - 连接：`KERNEL_LOOPBACK_CONNECT` 找到的监听者有端点时，连接者开自己的端点，名字是 `'C'` 加自己的地址和
+    目的地址，按名字连上监听端点（`kernel_unix_file_connect_name`）；accept 队列满时线程睡（不 park），
+    非阻塞的得 `EAGAIN`。胚胎带连接者的名字，`accept` 由它得出新 socket 的对端和本端地址，连接者已经关了也
+    一样（修掉 90-known-defects.md 那条）。
+  - 每个进程的 `SocketObject` 第一次用时借一个不持有的 AF_UNIX 打开文件（`kernel_unix_file_borrow`），
+    读、写、`recv*`/`send*`（含 `recvmmsg`/`sendmmsg`）、`poll`、`epoll`（本进程的和共享的，后者按
+    `KERNEL_EPOLL_UNIX` 看端点）、`FIONREAD`/`SIOCOUTQ`、`SO_ERROR`、`shutdown`、超时都转给它；
+    `getsockname`/`getpeername`、`SO_ACCEPTCONN` 由 `state->net` 回答，其余选项仍由宿主 socket 回答。
+  - 端点由描述持有：描述最后一次关闭时放掉；进程死而描述随之结束的，由 `kernel_instance_process_gone`
+    扫掉。fork 前没 listen、fork 后再 listen 的 socket 照常（测试里有）。
+  - 测试 `tests/linux/inet_local.c`（`run.sh` 的 `net-inet-local-host` 先在本机跑，`net-inet-local`
+    在 worker 下，带开关）：拒绝、accept 和名字、线程间和进程间 8 MiB/3 MiB 带校验的数据和背压、半关闭、带未读
+    数据关闭的 `ECONNRESET`、正常关闭后的 EOF 和 `EPIPE`、`MSG_PEEK`、`MSG_WAITALL`、`FIONREAD`、
+    accept 前就关闭的连接、非阻塞加 epoll（`EPOLLIN`、`EPOLLRDHUP`）、绑定冲突和 `SO_REUSEADDR`、
+    `IPV6_V6ONLY`、accept 中的信号、fork 后再 listen。改前的 worker 跑它会卡住（accept 前关闭的连接）。
+    本机容器没有 IPv6，`::1` 的一半两边都跳过（`tcp6 skipped`），没有验证。
+  - 测量（带开关，Linux worker，4 核 Intel Xeon 2.10GHz，`inet_local bulk 4096`：两个进程间 4 GiB，每次 128 KiB，
+    原生、改前、改后交替各 5 次，取中位数）：原生 2273 MiB/s；改前（宿主回环 socket）1979 MiB/s，
+    原生的 0.87；改后 2116 MiB/s，原生的 0.93。
+  - 和本文第 4 节相比还差的（都按 AF_UNIX 的规则走了）：半连接队列（满了阻塞的睡、非阻塞的 `EAGAIN`，
+    Linux 是 `EINPROGRESS` 后再连上）；对端正常关闭后第一次写应当成功（现在立即 `EPIPE`）；
+    `SHUT_RD` 只在本地（现在对端写会 `EPIPE`）；`SO_LINGER {1,0}` 的复位；`MSG_OOB`/`SIOCATMARK`；
+    `SO_SNDBUF`/`SO_RCVBUF` 的 Linux 默认值和 4 MiB 上限（现在用 AF_UNIX 的默认）；回环自己的 64 MiB
+    数据池（现在和 AF_UNIX 共用 16 MiB 的池，用尽时 `ENOBUFS`）；`TIME_WAIT`；`TCP_INFO` 的状态
+    （仍由闲着的宿主 socket 回答）；带 `msg_name` 的 `sendmsg` 和带控制消息的 `sendmsg`（按 AF_UNIX
+    的规则）。快照照旧把这样的 socket 存成已关闭的（和改前的宿主 TCP socket 一样），排队的字节不保存。
+- 步骤 d（UDP）、e（发布端口的双来源监听者、删第 8 节的宿主回环代码、34-wasm.md 第 8.3 节）没有做。
+  发布端口的监听者、UDP、网关仍走宿主；macOS 仍是第 8 节说的宿主原生地址。

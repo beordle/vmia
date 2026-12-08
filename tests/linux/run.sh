@@ -55,6 +55,9 @@ sh "$runtime/tools/build_linux.sh" "$out"
 # The loopback and identity program, for the guest, and for the host to play a host process outside the instance.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/loopback.c" -o "$out/loopback"
 "${CC:-cc}" -O1 "$here/loopback.c" -o "$out/loopback_host"
+# TCP on the instance's loopback over its own transport (refactor/38-loopback.md): the host is the oracle.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/inet_local.c" -o "$out/inet_local"
+"${CC:-cc}" -O1 -pthread "$here/inet_local.c" -o "$out/inet_local_host"
 # Escapes from translation (runtime/refactor/05-engine.md, "Isolation"): fixed-address, for its far branches.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/escape.c" -o "$out/escape"
 # 32-bit code in a 64-bit process (arch/x86_64/compat.h): fixed-address, below 4 GiB.
@@ -1264,6 +1267,9 @@ expect net-loopback 0 $run --root / "$out/loopback" all
 expect_line net-loopback stdout 'tcp accepted 127.0.0.1:32768 from 127.0.0.1:32769'
 expect_line net-loopback stdout 'udp done'
 expect_line net-loopback stdout 'tcp6 done'
+expect net-inet-local-host 0 "$out/inet_local_host" all
+expect net-inet-local 0 $run --debug loopback-transport --root / "$out/inet_local" all
+expect_line net-inet-local stdout 'tcp done'
 # Two instances each have port 8080 of their own 127.0.0.1, at the same time.
 expect net-two-instances 0 sh -c '"$@" & first=$!; "$@" || exit 1; wait $first' \
     sh $run --root / "$out/loopback" hold 8080

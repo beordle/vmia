@@ -62,6 +62,9 @@ static inline int32_t guest_socket_receive_low_water(int32_t value) {
 }
 
 int guest_socket_resource(GuestFdResource resource);
+// Whether a socket moves its bytes on the instance's transport (a TCP socket on its loopback,
+// refactor/38-loopback.md), with *ref its endpoint: what an epoll watches it by.
+int guest_socket_local_endpoint(const GuestFdResource *resource, uint32_t *ref);
 // Whether a kernel file (GUEST_FILE_KERNEL) is a socket: a netlink socket, an end of a socketpair
 // that core keeps, a socket a snapshot restored closed. Its stat says S_IFSOCK.
 int guest_socket_kernel(GuestFdResource resource);

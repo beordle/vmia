@@ -15,6 +15,7 @@
 #include "core/net/sockopt.h"
 #include "core/net/unix_socket.h"
 #include "core/net/netlink.h"
+#include "core/util/debug_options.h"
 #include "core/snapshot/snapshot.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
@@ -86,6 +87,11 @@ typedef struct {
     _Atomic int tcp_attached;
     _Atomic uint32_t dial_taken; // the dial whose connection this process's host socket is (KernelSocketDial)
     char local_name[GUEST_UNIX_PATH + 1];
+    // A TCP socket on the instance's loopback: the open file of its endpoint (state->lo) this
+    // process moves bytes through (kernel_unix_file_borrow), made at its first use; `lo_ref` is the
+    // endpoint it is of, 0 before.
+    GuestFdResource lo;
+    _Atomic uint32_t lo_ref;
 } SocketObject;
 
 static GuestSockets socket_waits(const GuestSockets *sockets) {
@@ -93,6 +99,13 @@ static GuestSockets socket_waits(const GuestSockets *sockets) {
 }
 
 int guest_socket_resource(GuestFdResource resource) { return resource.kind == GUEST_FILE_SOCKET; }
+
+int guest_socket_local_endpoint(const GuestFdResource *resource, uint32_t *ref) {
+    if (!guest_socket_resource(*resource)) return 0;
+    const SocketObject *socket = resource->metadata;
+    *ref = socket->type == LINUX_STREAM ? atomic_load(&socket->state->lo) : 0;
+    return *ref != 0;
+}
 int guest_socket_kernel(GuestFdResource resource) {
     KernelStat stat;
     return resource.kind == GUEST_FILE_KERNEL && resource.ops && resource.ops->stat &&
@@ -109,6 +122,8 @@ static int tcp_park_transport(SocketObject *socket);
 
 uintptr_t guest_socket_handle(GuestFdResource resource) {
     SocketObject *socket = resource.metadata;
+    // A socket on the instance's transport has nothing on the host to wait for.
+    if (socket->type == LINUX_STREAM && atomic_load(&socket->state->lo)) return (uintptr_t)BAD_SOCKET;
     return tcp_sync_transport(socket) ? (uintptr_t)BAD_SOCKET : (uintptr_t)socket->handle;
 }
 
@@ -167,6 +182,8 @@ static const KernelEgress *egress_handler(void);
 static int host_take_socket_error(NativeSocket handle);
 
 static int socket_is_tcp(const SocketObject *socket);
+static int socket_is_local(const SocketObject *socket);
+static const GuestFdResource *socket_local_file(SocketObject *socket, int locked);
 
 static void close_socket_description(GuestFdResource resource, int explicit_close) {
     SocketObject *socket = resource.metadata;
@@ -175,6 +192,7 @@ static void close_socket_description(GuestFdResource resource, int explicit_clos
     int native_reserved = socket->state->tcp_native_reserved;
     int64_t tcp_hold = socket->state->tcp_native_hold;
     int pinned = socket->state->pin_attempted;
+    uint32_t lo = atomic_load(&socket->state->lo);
     int may_linger = explicit_close && socket_is_tcp(socket) &&
                      socket->state->linger.enabled && socket->state->linger.seconds > 0;
     if (tcp_hold && may_linger) (void)tcp_sync_transport(socket);
@@ -183,6 +201,7 @@ static void close_socket_description(GuestFdResource resource, int explicit_clos
     // The host process's hold goes with its last wrapper (guest_description_put): a right the host
     // process received meanwhile made another.
     GuestDescriptionFiles *wrappers = instance && instance->fetch_socket ? instance->description_files : NULL;
+    if (atomic_load(&socket->lo_ref)) kernel_unix_file_unborrow(&socket->lo);
     if (socket->watch.point) kernel_wake_unwatch(instance->wake, &socket->watch);
     if (socket_is_tcp(socket)) kernel_wq_destroy(&socket->tcp_waiters);
     kernel_host_ready_unregister(&socket->readiness);
@@ -208,6 +227,8 @@ static void close_socket_description(GuestFdResource resource, int explicit_clos
             instance->reap_sockets(instance);
             if (may_linger) kernel_block_end_current();
         }
+        // The description's endpoint goes with it (refactor/38-loopback.md, section 3).
+        if (lo && instance && instance->unix_sockets) kernel_transport_disown(instance->unix_sockets, lo);
         loopback_release(socket, &names);
         if (instance && socket->type == LINUX_DGRAM) kernel_udp_reap(instance);
     }
@@ -2565,6 +2586,10 @@ uint32_t guest_socket_poll_local_result(GuestFdResource resource, uint32_t event
 
 uint32_t guest_socket_poll(GuestFdResource resource, uint32_t events) {
     SocketObject *object = resource.metadata;
+    if (socket_is_local(object)) {
+        const GuestFdResource *file = socket_local_file(object, 0);
+        return file ? file->ops->poll_mask(file->metadata) : GUEST_EVENT_ERR;
+    }
     socket_state_lock(object);
     uint32_t ready = socket_poll(object, events);
     socket_state_unlock(object);
@@ -3201,13 +3226,294 @@ int64_t guest_socket_readv(const GuestSockets *sockets, GuestFdResource resource
 // What core/fd/sys_file.c asks of any open file: read and write as recv and send without flags,
 // which wait as the socket's blocking mode says, with the process locks dropped (GuestSockets).
 
+// ---- TCP on the instance's loopback, over the local transport -----------------------------------
+// (refactor/38-loopback.md.) A TCP socket that listens on the instance's own addresses, one that
+// connects to such a listener, and one that such a listener accepts move their bytes on a stream
+// endpoint of the instance's transport (core/net/transport.h), with AF_UNIX's stream rules
+// (core/net/unix.c): state->lo names it, and the description holds it (kernel_transport_own).
+// The host socket stays idle. Names are the instance's (core/net/loopback.h), in state->net.
+
+#define LOCAL_PASS INT64_MIN // local_operation: the call is the host socket's as for any other
+
+static unsigned sockaddr_of(const KernelSockaddr *native, KernelNetSockaddr *out);
+static int write_endpoint(const GuestSockets *sockets, const SocketObject *socket, uint64_t buffer, uint64_t length,
+                          uint32_t capacity, const KernelNetSockaddr *endpoint);
+static KernelNetAddress source_for(const KernelNetAddress *bound, const KernelNetAddress *destination);
+
+static KernelUnix *socket_transport(const SocketObject *socket) {
+    return socket->instance ? socket->instance->unix_sockets : NULL;
+}
+
+_Static_assert(1 + 2 * sizeof(KernelNetSockaddr) <= KERNEL_UNIX_PATH, "a connecting socket's name fits");
+
+// The names the transport knows the endpoints by, which no AF_UNIX address can spell: a listener's,
+// by its name's id in the loopback table; a connecting socket's, by its own address and the one it
+// connects to, which accept reads back as the new socket's peer and own address.
+static KernelUnixName local_listener_name(uint32_t id) {
+    KernelUnixName name = {.kind = KERNEL_UNIX_NAME_INET, .length = 1 + sizeof(id)};
+    name.bytes[0] = 'L';
+    memcpy(name.bytes + 1, &id, sizeof(id));
+    return name;
+}
+
+static KernelUnixName local_connector_name(const KernelNetSockaddr *local, const KernelNetSockaddr *peer) {
+    KernelUnixName name = {.kind = KERNEL_UNIX_NAME_INET, .length = 1 + 2 * sizeof(*local)};
+    name.bytes[0] = 'C';
+    memcpy(name.bytes + 1, local, sizeof(*local));
+    memcpy(name.bytes + 1 + sizeof(*local), peer, sizeof(*peer));
+    return name;
+}
+
+static int local_connector_addresses(const KernelUnixName *name, KernelNetSockaddr *local, KernelNetSockaddr *peer) {
+    if (name->kind != KERNEL_UNIX_NAME_INET || name->bytes[0] != 'C' || name->length != 1 + 2 * sizeof(*local))
+        return 0;
+    memcpy(local, name->bytes + 1, sizeof(*local));
+    memcpy(peer, name->bytes + 1 + sizeof(*local), sizeof(*peer));
+    return 1;
+}
+
+static int socket_is_local(const SocketObject *socket) {
+    return socket->type == LINUX_STREAM && atomic_load(&socket->state->lo) != 0;
+}
+
+// The socket's open file of its endpoint in this process, made at its first use (`locked`: the
+// caller holds the description's lock), with the description's O_NONBLOCK; NULL without memory.
+static const GuestFdResource *socket_local_file(SocketObject *socket, int locked) {
+    uint32_t ref = atomic_load(&socket->state->lo);
+    if (atomic_load_explicit(&socket->lo_ref, memory_order_acquire) != ref) {
+        if (!locked) socket_state_lock(socket);
+        KernelUnix *view = socket_transport(socket);
+        if (!atomic_load(&socket->lo_ref) && view && !kernel_unix_file_borrow(view, ref, &socket->lo))
+            atomic_store_explicit(&socket->lo_ref, ref, memory_order_release);
+        if (!locked) socket_state_unlock(socket);
+        if (atomic_load(&socket->lo_ref) != ref) return NULL;
+    }
+    const GuestFdResource *file = &socket->lo;
+    file->ops->set_flags(file->metadata, socket_flags(socket) & GUEST_EVENT_NONBLOCK ? KOPEN_NONBLOCK : 0);
+    return file;
+}
+
+// The endpoint takes the description's timeouts, which its waits keep.
+static void local_take_options(KernelUnix *view, uint32_t ref, const KernelSocketState *state) {
+    kernel_unix_timeout(view, ref, 0, &state->receive_timeout, NULL);
+    kernel_unix_timeout(view, ref, 1, &state->send_timeout, NULL);
+}
+
+// A new endpoint for the description, named `name`: held by it, not by this process.
+static int local_endpoint(SocketObject *socket, const KernelUnixName *name, uint32_t *out) {
+    KernelUnix *view = socket_transport(socket);
+    if (!view || !socket->status) return -LINUX_ENOBUFS;
+    uint32_t ref;
+    int error = kernel_unix_open(view, KERNEL_UNIX_STREAM, &ref);
+    if (error) return error;
+    error = kernel_unix_bind(view, ref, name);
+    if (!error) error = kernel_transport_own(view, ref, view->table->self, socket->description);
+    if (error) {
+        kernel_unix_drop(view, ref, view->table->self);
+        return error == -LINUX_EADDRINUSE ? -LINUX_EADDRNOTAVAIL : error;
+    }
+    local_take_options(view, ref, socket->state);
+    *out = ref;
+    return 0;
+}
+
+// listen(2) of a socket bound in the loopback network: its listening endpoint. Description locked.
+static int local_listen(SocketObject *socket, int backlog, uint32_t *out) {
+    KernelUnixName name = local_listener_name(socket->state->net.id);
+    int error = local_endpoint(socket, &name, out);
+    if (error) return error;
+    KernelUnixCredentials credentials;
+    kernel_unix_credentials(&credentials, 0);
+    error = kernel_unix_listen(socket_transport(socket), *out, backlog, &credentials);
+    if (error) kernel_transport_disown(socket_transport(socket), *out);
+    return error;
+}
+
+// connect(2) to the listener `target` (the loopback table's): description locked, let go while
+// the connect waits for room on the listener's queue.
+static int local_connect(SocketObject *socket, const KernelNetSockaddr *destination, const KernelLoopbackName *target) {
+    KernelNetSockaddr local = socket->state->net.local;
+    local.address = source_for(&local.address, &destination->address);
+    KernelUnixName name = local_connector_name(&local, destination);
+    uint32_t ref;
+    int error = local_endpoint(socket, &name, &ref);
+    if (error) return error;
+    KernelUnix *view = socket_transport(socket);
+    GuestFdResource file;
+    if ((error = kernel_unix_file_borrow(view, ref, &file))) {
+        kernel_transport_disown(view, ref);
+        return error;
+    }
+    KernelUnixName listener = local_listener_name(target->id);
+    int nonblock = (socket_flags(socket) & GUEST_EVENT_NONBLOCK) != 0;
+    socket_state_unlock(socket);
+    int64_t result = kernel_unix_file_connect_name(&file, &listener, nonblock);
+    socket_state_lock(socket);
+    // A blocking connect whose SO_SNDTIMEO ran out with the listener's queue full: Linux's answer.
+    if (result == -LINUX_EAGAIN && !nonblock) result = -LINUX_EINPROGRESS;
+    if (result || atomic_load(&socket->state->lo)) {
+        kernel_unix_file_unborrow(&file);
+        kernel_transport_disown(view, ref);
+        return result ? (int)result : -LINUX_EISCONN;
+    }
+    if (!atomic_load(&socket->lo_ref)) {
+        socket->lo = file;
+        atomic_store_explicit(&socket->lo_ref, ref, memory_order_release);
+    } else {
+        kernel_unix_file_unborrow(&file);
+    }
+    socket->state->net.local = local;
+    socket->state->net.peer = *destination;
+    socket->state->net.connected = 1;
+    socket->state->connected_stream = 1;
+    atomic_store(&socket->state->lo, ref);
+    return 0;
+}
+
+// accept(2) on a listener of the loopback network.
+static int64_t local_accept(const GuestSockets *sockets, SocketObject *listener, const GuestFdResource *file,
+                            const uint64_t args[6]) {
+    if (args[3] & ~(uint64_t)(GUEST_EVENT_NONBLOCK | GUEST_EVENT_CLOEXEC)) return -LINUX_EINVAL;
+    uint32_t capacity = 0;
+    int error = args[1] ? output_capacity(sockets, args[2], LINUX_INET6_BYTES, &capacity) : 0;
+    if (error) return error;
+    uint32_t ref;
+    int64_t result = kernel_unix_file_accept(file, (socket_flags(listener) & GUEST_EVENT_NONBLOCK) != 0, &ref);
+    if (result < 0) return result;
+    KernelUnix *view = socket_transport(listener);
+    KernelUnixName name;
+    KernelNetSockaddr local, peer;
+    // Its name is the connecting socket's, which says who that is and what it asked for, kept when
+    // that socket is gone already (Linux accepts a connection whose peer closed).
+    if (kernel_unix_name(view, ref, 0, &name) || !local_connector_addresses(&name, &peer, &local)) {
+        kernel_unix_drop(view, ref, view->table->self);
+        return -LINUX_ECONNABORTED;
+    }
+    NativeSocket handle;
+    error = open_inet_handle(listener->family, LINUX_STREAM, &handle);
+    if (!error && (error = configure_handle(handle))) close_socket(handle);
+    int fd = error ? error : install_socket(sockets, handle, (unsigned)args[3], listener->family, LINUX_STREAM);
+    if (fd < 0) {
+        kernel_unix_drop(view, ref, view->table->self);
+        return fd;
+    }
+    SocketObject *socket = guest_fd_get(sockets->files, fd)->metadata;
+    int shared = publish_socket_state(socket, listener->instance);
+    if (shared > 0) error = kernel_transport_own(view, ref, view->table->self, socket->description);
+    else error = shared ? shared : -LINUX_ENOBUFS;
+    if (error) {
+        kernel_unix_drop(view, ref, view->table->self);
+        guest_fd_close(sockets->files, fd);
+        return error;
+    }
+    KernelSocketState *state = socket->state;
+    state->connected_stream = 1;
+    state->linger = listener->state->linger;
+    atomic_store(&state->receive_low_water, atomic_load(&listener->state->receive_low_water));
+    state->rcvbuf = listener->state->rcvbuf;
+    state->receive_timeout = listener->state->receive_timeout;
+    state->send_timeout = listener->state->send_timeout;
+    kernel_inet_options_clone(&state->options, &listener->state->options);
+    state->net = (KernelInetNames){.bound = 1, .connected = 1, .local = local, .peer = peer};
+    local_take_options(view, ref, state);
+    atomic_store(&state->lo, ref);
+    if (args[1] && (error = write_endpoint(sockets, socket, args[1], args[2], capacity, &peer))) {
+        guest_fd_close(sockets->files, fd);
+        return error;
+    }
+    return fd;
+}
+
+// The socket calls of a socket on the transport: LOCAL_PASS for those its host socket answers as
+// any other's (most options).
+static int64_t local_operation(const GuestSockets *sockets, SocketObject *socket, GuestOperation op,
+                               const uint64_t args[6]) {
+    const GuestFdResource *file = socket_local_file(socket, 0);
+    if (!file) return -LINUX_ENOMEM;
+    void *object = file->metadata;
+    KernelSocketState *state = socket->state;
+    switch (op) {
+    case GUEST_BIND: return -LINUX_EINVAL;
+    case GUEST_CONNECT: return -LINUX_EISCONN;
+    case GUEST_LISTEN: {
+        if (!state->listening) return -LINUX_EINVAL;
+        KernelUnixCredentials credentials;
+        kernel_unix_credentials(&credentials, 0);
+        return kernel_unix_listen(socket_transport(socket), atomic_load(&state->lo), (int)(uint32_t)args[1],
+                                  &credentials);
+    }
+    case GUEST_ACCEPT4:
+        return state->listening ? local_accept(sockets, socket, file, args) : -LINUX_EINVAL;
+    case GUEST_GETSOCKNAME: case GUEST_GETPEERNAME: {
+        uint32_t capacity;
+        int error = output_capacity(sockets, args[2], LINUX_INET6_BYTES, &capacity);
+        if (error) return error;
+        socket_state_lock(socket);
+        int connected = state->net.connected;
+        KernelNetSockaddr name = op == GUEST_GETPEERNAME ? state->net.peer : state->net.local;
+        socket_state_unlock(socket);
+        if (op == GUEST_GETPEERNAME && !connected) return -LINUX_ENOTCONN;
+        return write_endpoint(sockets, socket, args[1], args[2], capacity, &name);
+    }
+    case GUEST_SHUTDOWN:
+        if (args[1] > 2) return -LINUX_EINVAL;
+        return state->listening ? -LINUX_ENOTCONN : file->ops->socket_call(object, sockets, op, args);
+    case GUEST_GETSOCKOPT: {
+        if (args[1] != LINUX_SOL_SOCKET || (args[2] != LINUX_SO_ERROR && args[2] != LINUX_SO_ACCEPTCONN))
+            return LOCAL_PASS;
+        int value = args[2] == LINUX_SO_ACCEPTCONN ? state->listening != 0 : file->ops->socket_error(object, 0);
+        uint32_t capacity;
+        int error = output_capacity(sockets, args[4], sizeof(value), &capacity);
+        return error ? error : write_output(sockets, args[3], args[4], capacity, &value, capacity);
+    }
+    case GUEST_SETSOCKOPT:
+        // What the endpoint keeps too: its buffers and its timeouts.
+        if (args[1] == LINUX_SOL_SOCKET &&
+            (args[2] == LINUX_SO_SNDBUF || args[2] == LINUX_SO_RCVBUF || args[2] == 20 || args[2] == 21 ||
+             args[2] == 66 || args[2] == 67))
+            (void)file->ops->socket_call(object, sockets, op, args);
+        return LOCAL_PASS;
+    case GUEST_SENDTO: {
+        // A connected TCP socket's destination is ignored.
+        const uint64_t send[6] = {args[0], args[1], args[2], args[3], 0, 0};
+        return file->ops->socket_call(object, sockets, op, send);
+    }
+    case GUEST_RECVFROM: {
+        const uint64_t receive[6] = {args[0], args[1], args[2], args[3], 0, 0};
+        int64_t result = file->ops->socket_call(object, sockets, op, receive);
+        if (result >= 0 && args[4]) { // no address: its length is 0
+            uint32_t capacity;
+            int error = output_capacity(sockets, args[5], 0, &capacity);
+            if (!error) error = write_output(sockets, args[4], args[5], capacity, NULL, 0);
+            if (error) return error;
+        }
+        return result;
+    }
+    case GUEST_SENDMSG: return file->ops->socket_sendmsg(object, sockets, args[1], (uint32_t)args[2], NULL);
+    case GUEST_RECVMSG: {
+        int64_t result = file->ops->socket_call(object, sockets, op, args);
+        if (result >= 0) {
+            uint32_t none = 0;
+            int error = guest_copy_out(sockets->memory, args[1] + offsetof(GuestSocketMessage, name_length), &none,
+                                       sizeof(none));
+            if (error) return error;
+        }
+        return result;
+    }
+    default: return LOCAL_PASS;
+    }
+}
+
 static int64_t socket_transfer(SocketObject *socket, void *buffer, size_t size, int writing) {
     SocketTransfer context = {&socket->waits, 0};
     return transfer(&context, (GuestFdResource){.metadata = socket}, buffer, size, writing);
 }
 
 static int64_t socket_read(void *obj, void *buffer, size_t size, unsigned flags) {
-    (void)flags;
+    if (socket_is_local(obj)) {
+        const GuestFdResource *file = socket_local_file(obj, 0);
+        return file ? file->ops->read(file->metadata, buffer, size, flags) : -LINUX_ENOMEM;
+    }
     return socket_transfer(obj, buffer, size, 0);
 }
 
@@ -3215,6 +3521,12 @@ static int socket_read_guest(void *obj, const GuestMemory *memory, const GuestIO
                              size_t count, int64_t *result) {
     SocketObject *socket = obj;
     if (!socket_is_tcp(socket)) return 0;
+    if (socket_is_local(socket)) {
+        const GuestFdResource *file = socket_local_file(socket, 0);
+        if (file) return file->ops->read_guest(file->metadata, memory, vectors, count, result);
+        *result = -LINUX_ENOMEM;
+        return 1;
+    }
     size_t limit = socket_stream_receive_limit(memory, 1);
     size_t size = 0;
     for (size_t i = 0; i < count && size < limit; ++i) {
@@ -3230,12 +3542,19 @@ static int64_t socket_write(void *obj, const void *buffer, size_t size, unsigned
     (void)flags;
     SocketObject *socket = obj;
     if (!size && socket->type != LINUX_DGRAM) return 0;
+    if (socket_is_local(socket)) {
+        const GuestFdResource *file = socket_local_file(socket, 0);
+        return file ? file->ops->write(file->metadata, buffer, size, flags) : -LINUX_ENOMEM;
+    }
     return socket_transfer(socket, (void *)buffer, size, 1);
 }
 
 static KernelWaiterQueue *socket_wait_queue(void *obj, int writing) {
     SocketObject *socket = obj;
-    (void)writing;
+    if (socket_is_local(socket)) {
+        const GuestFdResource *file = socket_local_file(socket, 0);
+        return file ? file->ops->wait_queue(file->metadata, writing) : NULL;
+    }
     if (socket_is_tcp(socket) && dial_state(socket) == KERNEL_SOCKET_DIAL_PENDING) {
         dial_watch(socket);
         kernel_wake_arm(socket->instance->wake, socket->watch.point);
@@ -3289,6 +3608,11 @@ static int64_t socket_ioctl(void *obj, uint32_t request, void *arg) {
     }
     }
     int udp = socket_is_udp(socket);
+    if (socket_is_local(socket) && (request == KERNEL_FIONREAD || request == KERNEL_TIOCOUTQ)) {
+        if (socket->state->listening) return -LINUX_EINVAL;
+        const GuestFdResource *file = socket_local_file(socket, 0);
+        return file ? file->ops->ioctl(file->metadata, request, arg) : -LINUX_ENOMEM;
+    }
     if (request != KERNEL_FIONREAD || (!udp && !socket_is_tcp(socket))) return -LINUX_ENOTTY;
 
     socket_state_lock(socket);
@@ -3346,6 +3670,10 @@ static int socket_take_error(SocketObject *socket) {
 
 static int native_socket_error(void *obj, int error) {
     SocketObject *socket = obj;
+    if (socket_is_local(socket)) {
+        const GuestFdResource *file = socket_local_file(socket, 0);
+        return file ? file->ops->socket_error(file->metadata, error) : -LINUX_ENOMEM;
+    }
     socket_state_lock(socket);
     int result = 0;
     if (error) socket->state->pending_error = error;
@@ -3744,16 +4072,26 @@ static int loopback_bind_guest(SocketObject *socket, Instance *instance, const K
     return result;
 }
 
-static int loopback_listen(SocketObject *socket, Instance *instance) {
+static int loopback_listen(SocketObject *socket, Instance *instance, int backlog) {
     if (socket->type != LINUX_STREAM) return -LINUX_EOPNOTSUPP;
     int error = socket->state->net.bound ? 0 : loopback_bind(socket, instance, (KernelNetSockaddr){.address = wildcard(socket->family)});
     if (error) return error;
     if (socket->state->net.id) {
-        error = loopback_ensure_tcp_transport(socket, instance);
+        // On the instance's transport, but a published port's, which the host reaches.
+        uint32_t lo = 0;
+        // Not yet by default: what is left before it is (refactor/38-loopback.md, section 10).
+        if (!socket->state->net.published && instance->unix_sockets && debug_option("loopback-transport"))
+            error = local_listen(socket, backlog, &lo);
+        else error = loopback_ensure_tcp_transport(socket, instance);
         if (error) return error;
-        KernelLoopbackName name = {.id = socket->state->net.id};
+        KernelLoopbackName name = {.id = socket->state->net.id, .endpoint = lo};
         int64_t result = loopback_claim(instance, KERNEL_LOOPBACK_LISTEN, &name);
+        if (result && lo) kernel_transport_disown(instance->unix_sockets, lo);
         if (result) return (int)result;
+        if (lo) {
+            atomic_store(&socket->state->lo, lo);
+            return 0;
+        }
         // Connections this listener accepts inherit it, so that their TIME_WAIT does not keep the
         // listener's host address taken once it closes (host_name_free).
         if (kernel_host_net.quirks & KERNEL_NET_REUSEADDR_LINUX)
@@ -3940,7 +4278,11 @@ static int loopback_connect(const GuestSockets *sockets, GuestFdResource resourc
         socket->state->net.connected = 1;
         return 0;
     }
-    KernelLoopbackName target;
+    KernelLoopbackName target, query = {.protocol = KERNEL_LOOPBACK_TCP, .guest = destination};
+    if (!loopback_call(instance, KERNEL_LOOPBACK_CONNECT, &query, &target) && target.endpoint) {
+        int error = local_connect(socket, &destination, &target);
+        return error == -LINUX_ECONNREFUSED ? tcp_refuse_connect(socket, instance) : error;
+    }
     KernelSockaddr native;
     SocketLength size;
     if (loopback_route(socket, instance, &destination, &target, &native, &size)) return tcp_refuse_connect(socket, instance);
@@ -4701,7 +5043,11 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
             tcp_refusal_active(atomic_load(&object->state->tcp_refusal)))
             return -LINUX_EINVAL;
         Instance *instance = loopback_of(object);
-        if (instance && (error = loopback_listen(object, instance))) return error;
+        if (instance && (error = loopback_listen(object, instance, (int)(uint32_t)args[1]))) return error;
+        if (atomic_load(&object->state->lo)) {
+            object->state->listening = 1;
+            return 0;
+        }
         error = tcp_activate_transport(object);
         if (error) return error;
         KernelNetSockaddr reservation = native_tcp_withdraw_reservation(object);
@@ -5039,7 +5385,13 @@ static int socket_batch_entry(const GuestSockets *sockets, const GuestFdResource
     const uint64_t entry_args[6] = {args[0], address, flags};
     const KernelFileOps *ops = resource->ops;
     int64_t result;
-    if (guest_socket_resource(*resource))
+    const GuestFdResource *local = guest_socket_resource(*resource) && socket_is_local(resource->metadata)
+                                   ? socket_local_file(resource->metadata, 0) : NULL;
+    if (local && op == GUEST_RECVMSG)
+        result = local->ops->socket_call(local->metadata, sockets, op, entry_args);
+    else if (local)
+        result = local->ops->socket_sendmsg(local->metadata, sockets, address, flags, &info->short_send);
+    else if (guest_socket_resource(*resource))
         result = inet_socket_message(sockets, resource->metadata, entry_args, op == GUEST_SENDMSG, info);
     else if (op == GUEST_RECVMSG)
         result = ops->socket_call(resource->metadata, sockets, op, entry_args);
@@ -5152,7 +5504,11 @@ int64_t guest_socket_operation(const GuestSockets *sockets, GuestOperation op, c
     GuestFdResource resource = *guest_file_resource(file);
     if (op == GUEST_RECVMMSG) result = receive_socket_batch(sockets, &resource, args, timeout);
     else if (op == GUEST_SENDMMSG) result = send_socket_batch(sockets, &resource, args);
-    else if (guest_socket_resource(resource)) {
+    else if (guest_socket_resource(resource) && socket_is_local(resource.metadata) &&
+             (result = local_operation(sockets, resource.metadata, op, args)) != LOCAL_PASS) {
+        // a socket on the instance's transport took the call
+    } else if (guest_socket_resource(resource)) {
+        result = 0;
         SocketObject *socket = resource.metadata;
         int data = op == GUEST_SENDTO || op == GUEST_RECVFROM || op == GUEST_SENDMSG || op == GUEST_RECVMSG;
         if (!data) socket_state_lock(socket);

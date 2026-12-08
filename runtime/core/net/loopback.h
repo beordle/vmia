@@ -46,6 +46,7 @@ typedef struct {
     KernelNetSockaddr guest; // the guest's name for it
     KernelNetSockaddr host;  // where the host socket is reached; port 0 until ATTACH
     KernelObjectId description; // lifetime of a guest binding, and the receive queue owner for UDP
+    uint32_t endpoint; // a TCP listener's transport endpoint (core/net/transport.h), set by LISTEN; 0: a host one
 } KernelLoopbackName;
 
 typedef enum {
@@ -56,7 +57,8 @@ typedef enum {
     KERNEL_LOOPBACK_BIND,
     // name: id and host. Records where the host socket is. 0 or -ENOENT.
     KERNEL_LOOPBACK_ATTACH,
-    // name: id. The name listens: -EADDRINUSE (and *other) when another listener holds it.
+    // name: id and endpoint. The name listens, on `endpoint` when it is not 0: -EADDRINUSE (and
+    // *other) when another listener holds it.
     KERNEL_LOOPBACK_LISTEN,
     // name: protocol and guest, the destination. 0 with *other the name a connection or datagram
     // to it reaches (a listener for TCP), -ECONNREFUSED for none.

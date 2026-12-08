@@ -625,9 +625,24 @@ is wrong stops the worker with its line (status 125).
 The guest's `127.0.0.0/8` and `::1` are the instance's own, as a network namespace's are: two
 processes of an instance talk over them, a host process cannot reach them, and two instances each
 have every port. The same holds for the wildcard and for eth0's address, `10.0.2.15`, which only the
-instance has (Guest network identity). There is still no stack: the data path is the host's.
+instance has (Guest network identity). There is still no stack. TCP between the instance's own
+sockets can move on the instance's transport in core (38-loopback.md, `--debug loopback-transport`);
+by default, and for UDP, published ports and the gateway, it is the host's.
 
 ### Transport
+
+**TCP inside the instance** (38-loopback.md, step c; only with `--debug loopback-transport` until the gaps listed there are closed). A TCP socket that listens on the instance's
+addresses, but a published port's, gets a stream endpoint of the instance's transport
+(`core/net/transport.h`, the one AF_UNIX uses) instead of a host listener; the table records it
+(`KernelLoopbackName.endpoint`, set by `KERNEL_LOOPBACK_LISTEN`). A `connect` whose destination's
+listener has one connects an endpoint of its own to it, and the listener's `accept` takes the
+connection from the endpoint's queue: names, data, `shutdown`, close, readiness, `epoll`, waits and
+`SO_ERROR` are the transport's, with AF_UNIX's stream rules (`local_*` in `core/net/socket.c`); the
+host socket of such a socket stays idle (`guest_socket_handle` has none). The open file
+description holds the endpoint (`kernel_transport_own`): its last close lets it go, and so does a
+process's death that ends the description (`kernel_transport_sweep_owners`). What differs from
+Linux's TCP is listed in 38-loopback.md section 10. The rest of this section is the host transport,
+which UDP, published ports and listeners on a host without the transport use.
 
 The instance table (`core/net/loopback.h`, `KernelLoopbackTable`) records the guest name, protocol,
 binding options, whether it listens, and the host address once the transport has a port. The host

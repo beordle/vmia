@@ -86,6 +86,9 @@ typedef struct {
     int32_t association_owner; // process performing UDP ASSOCIATE while the lock is dropped
     _Atomic uint32_t association_ready;
     uint8_t pin_attempted, data_pinned;
+    // A TCP socket on the instance's loopback: the transport endpoint its bytes move on
+    // (core/net/transport.h, refactor/38-loopback.md), held by this description; 0 for a host one.
+    _Atomic uint32_t lo;
     _Atomic uint8_t tcp_close; // peer FIN and deferred or consumed reset, visible to the readiness relay
     _Atomic uint8_t tcp_refusal; // guest loopback refusal and its disconnect state
     _Atomic uint8_t udp_shutdown; // guest direction bits, visible to the readiness relay
