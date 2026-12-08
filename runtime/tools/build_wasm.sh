@@ -50,7 +50,7 @@ printf 'wasm32: %s of %s units compiled\n' "$compiled" "$total"
 # system calls run on, is 8 MiB.
 # shellcheck disable=SC2086
 if ! "$zig" cc $target -mexec-model=reactor -O2 -o "$build_dir/vmia.wasm" $objects \
-    -lwasi-emulated-process-clocks -Wl,--max-memory=4294901760 -Wl,-z,stack-size=8388608; then
+    -lwasi-emulated-process-clocks -lwasi-emulated-signal -Wl,--max-memory=4294901760 -Wl,-z,stack-size=8388608; then
     printf '%s\n' 'wasm32: the link failed' >&2
     exit 1
 fi

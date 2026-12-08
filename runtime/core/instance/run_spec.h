@@ -90,6 +90,7 @@ typedef struct {
     bool remove;      // the instance's writable layer goes when it ends
 
     const char *gui; // NULL without a display; "" or the display's settings with one
+    bool gpu;        // the guest has a GPU: /dev/dri/renderD128 on the host's (refactor/41-gpu.md)
     bool audio;
     RunSerial *serials;
     size_t serial_count;
@@ -129,7 +130,7 @@ typedef struct {
     bool publish;      // -p
     bool detach;       // -d
     bool exec;         // vmia exec: one more process in a running instance (instance_exec)
-    bool gui, audio, serial;
+    bool gui, gpu, audio, serial;
 } RunHost;
 
 // The name of the image that is an empty root.

@@ -8,6 +8,9 @@
 // compositor, and its windows are drawn on a canvas that the worker draws on itself. Pointer, wheel
 // and keys go to the worker; the terminal shows what the guest writes. ?screen=webgl2 or 2d asks
 // for that way of drawing first (else WebGPU, then WebGL2, then a 2D canvas).
+//
+// With ?gpu the guest has a GPU (vmia run --gpu; refactor/41-gpu.md): /dev/dri/renderD128, its
+// rendering on the worker's WebGL2.
 import {Terminal} from './vendor/xterm/xterm.mjs';
 import {FitAddon} from './vendor/xterm/addon-fit.mjs';
 
@@ -28,6 +31,7 @@ const query = new URLSearchParams(location.search);
 const gui = query.has('gui')
   ? (query.get('gui') || '/usr/bin/weston --backend=wayland --renderer=pixman --fullscreen').split(' ').filter(Boolean)
   : null;
+const gpu = query.has('gpu');
 const fit = new FitAddon();
 terminal.loadAddon(fit);
 terminal.open(document.getElementById('terminal'));
@@ -62,7 +66,7 @@ worker.onerror = event => say(`vmia: ${event.message || 'the worker failed to st
 
 say('Loading vmia.wasm and the root file system…');
 if (gui) startDesktop();
-else worker.postMessage({type: 'start', cols: terminal.cols, rows: terminal.rows, isolated: self.crossOriginIsolated});
+else worker.postMessage({type: 'start', gpu, cols: terminal.cols, rows: terminal.rows, isolated: self.crossOriginIsolated});
 
 // The desktop's canvas, handed to the worker, and the input on it.
 function startDesktop() {
@@ -79,7 +83,7 @@ function startDesktop() {
   const {width, height, ratio} = size();
   canvas.width = Math.round(width * ratio), canvas.height = Math.round(height * ratio);
   const prefer = query.get('screen') ? [query.get('screen'), 'webgpu', 'webgl2', '2d'] : undefined;
-  worker.postMessage({type: 'start', gui, canvas, width, height, ratio, prefer, isolated: self.crossOriginIsolated}, [canvas]);
+  worker.postMessage({type: 'start', gui, gpu, canvas, width, height, ratio, prefer, isolated: self.crossOriginIsolated}, [canvas]);
   new ResizeObserver(() => worker.postMessage({type: 'screen', ...size()})).observe(element);
   const at = event => {
     const rect = element.getBoundingClientRect();

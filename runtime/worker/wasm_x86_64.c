@@ -73,6 +73,9 @@
 #include "core/util/sha256.h"
 #include "display/display_wasm.h"
 #include "display/wayland_kernel.h"
+#include "core/gpu/virtgpu.h"
+#include "host/virgl/host_gpu_virgl.h"
+#include "host/wasm/gl.h"
 #include "engine/aot/ir_wasm.h"
 #include "engine/shadow/share_aot.h"
 #include "host/wasm/events.h"
@@ -1330,6 +1333,19 @@ static const char *start_display(WasmProcess *self) {
     return NULL;
 }
 
+// --gpu: the instance's GPU, virglrenderer on the embedder's WebGL2 (refactor/41-gpu.md).
+static const char *start_gpu(void) {
+    static char why[160];
+    const HostGpu *host = host_gpu_virgl_start(wasm_gl_contexts(), why, sizeof(why));
+    if (!host) return why;
+    worker.instance.instance.gpu = kernel_gpu_new(host);
+    if (!worker.instance.instance.gpu) {
+        host_gpu_virgl_stop();
+        return "no memory for the GPU";
+    }
+    return NULL;
+}
+
 int instance_start(const RunSpec *spec) {
     if (worker.started) return fail("one instance per module");
     worker.started = 1;
@@ -1358,6 +1374,14 @@ int instance_start(const RunSpec *spec) {
         return fail("cannot make the instance");
     kernel_sched_init(&worker.sched, &sched_host, run_slice, NULL);
     kernel_wake_use_sched(&worker.instance.wake, &worker.sched);
+
+    if (spec->gpu) {
+        const char *gpu_error = start_gpu();
+        if (gpu_error) {
+            fprintf(stderr, "vmia: --gpu: %s\n", gpu_error);
+            return INSTANCE_FAILED;
+        }
+    }
 
     WasmProcess *self = make_process();
     if (!self) return fail("no memory for the first process");
@@ -1442,7 +1466,7 @@ int64_t instance_step(int64_t budget_ns, int *status) {
 
 // What the WebAssembly host's instances can be started with.
 static const char *const sandboxes[] = {"none", NULL};
-const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .images = true, .gui = true};
+const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .images = true, .gui = true, .gpu = true};
 
 static const DebugOptionInfo wasm_debug_options[] = {
     {"aot", "off|stats", "off: run every block in the interpreter, none of the code made ahead of time (vmia_aot_index); stats: say on stderr how many blocks ran in each"},

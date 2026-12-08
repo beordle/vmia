@@ -45,6 +45,10 @@
 // height, maximized, resizing), close(id) and clipboard(text): coordinates in the window's logical
 // pixels, codes Linux's evdev ones (BTN_LEFT 0x110, KEY_A 30), modifiers display_hal.h's bits.
 // screen(width, height, scale), before run, is the size of the screen the guest is told of.
+//
+// A GPU (refactor/41-gpu.md): with `output.gl`, an object whose imports(memory) is the module "gl"
+// the GPU's GL calls import (embed/web/gl.mjs makes one on WebGL2; `memory()` is the module's
+// memory), `vmia run --gpu ...` gives the guest /dev/dri/renderD128. Without one, --gpu fails.
 
 const STEP_WAIT = -1n; // instance_step (core/instance/launch.h): nothing to do until an event
 const STEP_DONE = -2n; // the instance ended
@@ -61,6 +65,14 @@ const AOT_TRAMPOLINE = new Uint8Array([
   0x07, 0x08, 0x01, 0x04, 0x63, 0x61, 0x6c, 0x6c, 0x00, 0x00, // export "call"
   0x0a, 0x0d, 0x01, 0x0b, 0x00, 0x20, 0x01, 0x20, 0x02, 0x20, 0x00, 0x11, 0x00, 0x00, 0x0b, // its code
 ]);
+
+// The module "gl" of an embedder without a GL: no context can be made (host/wasm/gl.c), and no
+// other command is called then.
+function noGl(module) {
+  const commands = {};
+  for (const {module: from, name} of WebAssembly.Module.imports(module)) if (from === 'gl') commands[name] = () => 0;
+  return commands;
+}
 
 // WASI errno values (wasi_snapshot_preview1).
 const ESUCCESS = 0, EBADF = 8, EINVAL = 28, ESPIPE = 70;
@@ -104,6 +116,7 @@ export class Vmia {
       aot_call: trampoline.instance.exports.call,
       ...vmia.#displayImports(),
     }};
+    imports.gl = output.gl?.imports(() => vmia.#exports.memory) ?? noGl(compiled);
     const instance = await WebAssembly.instantiate(compiled, imports);
     vmia.#exports = instance.exports;
     vmia.#exports._initialize();
@@ -349,7 +362,8 @@ export class Vmia {
   }
 
   // The part of WASI preview 1 the module imports: its standard streams, clocks, random bytes and
-  // exit. It has no files of the host's, and no environment.
+  // exit. It has no files of the host's, and no environment (the GPU's code, third_party/
+  // virglrenderer, looks for some: it finds none).
   #wasi() {
     const vmia = this;
     const write = (fd, iovs, count, written) => {
@@ -379,6 +393,13 @@ export class Vmia {
         view.setBigUint64(out + 16, 0n, true);
         return ESUCCESS;
       },
+      // No files of the host's: no directory is opened for the module (wasi-libc asks at start),
+      // and every other descriptor is not one.
+      fd_prestat_get: () => EBADF,
+      fd_prestat_dir_name: () => EBADF,
+      fd_fdstat_set_flags: () => EBADF,
+      fd_read: () => EBADF,
+      path_open: () => EBADF,
       environ_sizes_get(count, size) {
         vmia.#view().setUint32(count, 0, true);
         vmia.#view().setUint32(size, 0, true);

@@ -30,7 +30,7 @@ target darwin-x86_64-compat: macos-x86_64-compat
 # vmia.wasm (tools/build_wasm.sh): core/ with the WebAssembly host, the IR and its x86-64 front end
 # (refactor/37-ir.md), the worker that runs every guest process in one wasm instance, and the
 # command line an embedder steps (runtime/embed/js/; refactor/34-wasm.md, M2).
-target wasm32-x86_64-worker: core abi host-wasm abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode aot-image aot-x86_64-wasm wasm-x86_64 cli cli-embed display-kernel display-wasm
+target wasm32-x86_64-worker: core abi host-wasm abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode aot-image aot-x86_64-wasm wasm-x86_64 cli cli-embed display-kernel display-wasm gpu-wasm virglrenderer virglrenderer-wasi
 # tests/wasm/ir_diff.sh: the IR's WebAssembly back end against the interpreter, in Node.
 target wasm32-ir-tests: abi ir ir-x86_64 softfloat3 x86_64-decode wasm-test-support
 target linux-host-tests: core abi host-linux host-linux-services abi-x86_64
@@ -521,6 +521,77 @@ cli/environment.c
 # The archives a root file system comes in (core/util/archive.h, refactor/31-cli.md section 2.1):
 # tar, plain or compressed with zstd or gzip. The command line reads them to install an image.
 # zstd's decoder is upstream's, vendored unchanged (third_party/zstd/UPSTREAM.txt).
+# The GPU of the WebAssembly host (refactor/41-gpu.md): virglrenderer (third_party/virglrenderer,
+# vendored unchanged: UPSTREAM.txt) on the embedder's WebGL2. Each upstream unit is compiled through
+# one of vmia/units/, which includes vmia/port.h first; its headers find each other through the
+# include path, as upstream's meson gives it.
+[gpu-wasm]
+include third_party/virglrenderer/src
+include third_party/virglrenderer/vmia
+host/virgl/host_gpu_virgl.c
+host/wasm/gl.c
+
+[virglrenderer]
+include third_party/virglrenderer
+include third_party/virglrenderer/vmia
+include third_party/virglrenderer/src
+include third_party/virglrenderer/src/gallium/include
+include third_party/virglrenderer/src/gallium/auxiliary
+include third_party/virglrenderer/src/gallium/auxiliary/util
+include third_party/virglrenderer/src/mesa
+include third_party/virglrenderer/src/mesa/pipe
+include third_party/virglrenderer/src/mesa/util
+include third_party/virglrenderer/src/mesa/compat
+include third_party/virglrenderer/src/venus
+include third_party/virglrenderer/src/drm
+include third_party/virglrenderer/src/proxy
+third_party/virglrenderer/vmia/units/cso_cache_cso_cache.c
+third_party/virglrenderer/vmia/units/cso_cache_cso_hash.c
+third_party/virglrenderer/vmia/units/iov.c
+third_party/virglrenderer/vmia/units/tgsi_tgsi_build.c
+third_party/virglrenderer/vmia/units/tgsi_tgsi_dump.c
+third_party/virglrenderer/vmia/units/tgsi_tgsi_info.c
+third_party/virglrenderer/vmia/units/tgsi_tgsi_iterate.c
+third_party/virglrenderer/vmia/units/tgsi_tgsi_parse.c
+third_party/virglrenderer/vmia/units/tgsi_tgsi_sanity.c
+third_party/virglrenderer/vmia/units/tgsi_tgsi_scan.c
+third_party/virglrenderer/vmia/units/tgsi_tgsi_strings.c
+third_party/virglrenderer/vmia/units/tgsi_tgsi_text.c
+third_party/virglrenderer/vmia/units/tgsi_tgsi_util.c
+third_party/virglrenderer/vmia/units/util_bitscan.c
+third_party/virglrenderer/vmia/units/util_hash_table.c
+third_party/virglrenderer/vmia/units/util_ralloc.c
+third_party/virglrenderer/vmia/units/util_u_cpu_detect.c
+third_party/virglrenderer/vmia/units/util_u_debug.c
+third_party/virglrenderer/vmia/units/util_u_debug_describe.c
+third_party/virglrenderer/vmia/units/util_u_format.c
+third_party/virglrenderer/vmia/units/util_u_format_table.c
+third_party/virglrenderer/vmia/units/util_u_hash_table.c
+third_party/virglrenderer/vmia/units/util_u_math.c
+third_party/virglrenderer/vmia/units/util_u_texture.c
+third_party/virglrenderer/vmia/units/virgl_context.c
+third_party/virglrenderer/vmia/units/virgl_fence.c
+third_party/virglrenderer/vmia/units/virgl_resource.c
+third_party/virglrenderer/vmia/units/virgl_util.c
+third_party/virglrenderer/vmia/units/virglrenderer.c
+third_party/virglrenderer/vmia/units/vrend_blitter.c
+third_party/virglrenderer/vmia/units/vrend_debug.c
+third_party/virglrenderer/vmia/units/vrend_decode.c
+third_party/virglrenderer/vmia/units/vrend_formats.c
+third_party/virglrenderer/vmia/units/vrend_object.c
+third_party/virglrenderer/vmia/units/vrend_renderer.c
+third_party/virglrenderer/vmia/units/vrend_shader.c
+third_party/virglrenderer/vmia/units/vrend_tweaks.c
+third_party/virglrenderer/vmia/units/vrend_winsys.c
+third_party/virglrenderer/vmia/epoxy.c
+
+# What WASI lacks of the platforms upstream knows (UPSTREAM.txt): POSIX threads for a module of
+# one thread, and Mesa's platform layer.
+[virglrenderer-wasi]
+include third_party/virglrenderer/vmia/wasi
+third_party/virglrenderer/vmia/wasi/wasi_threads.c
+third_party/virglrenderer/vmia/wasi/os_wasi.c
+
 [archive]
 core/util/inflate.c
 core/util/tar.c
