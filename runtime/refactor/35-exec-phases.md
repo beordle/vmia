@@ -76,6 +76,8 @@ vfork 本身不算等待：子进程就在父线程上跑（`core/task/vfork.h`�
 | `build`（可选） | B 之后、C 之前 | 在旧映像旁边造出新映像里可能失败的部分（Windows 的 `windows_image_exec_build`，Darwin x86-64 的新地址空间） | 返回 errno，旧映像原样 |
 | `replace` | C | 引擎丢掉旧翻译，新映像替换旧映像，线程寄存器设成新程序入口 | 进程以 SIGSEGV 结束（`kernel_signal_fatal`；单独结束的 guest 进程由 `kernel_process_end_apply` 收尾，调用返回 0 且 `task->exiting`，分发器结束线程） |
 
+`replace` 之后，调用的寄存器（`task->regs`）就是新程序的入口状态，调用像别的调用一样经 `kernel_syscall_exit` 收尾，返回 0。所以跟踪者在 `PTRACE_EVENT_EXEC` 之后看到 execve 的出口停下，读到的是新程序的寄存器，和 Linux 一样（`tests/linux/ptrace_syscall.c` 的 execve 用例）。原来 Windows x64、Windows ARM64 和 Darwin AArch64 在 execve 成功后跳过这一步，直接进入新程序，那次停下就没了；Darwin x86-64 会停下，但寄存器还是旧程序的。
+
 C 里不属于映像的那些——`kernel_process_exec`（robust list、凭据、名字、ptable）、关 close-on-exec 描述符、重置信号处理、清 `vdso_sigreturn`——由 core 在 `replace` 之前做，宿主不再重复（原来 `windows_image_exec_commit` 和 `darwin_guest_on_exec` 各做一遍）。
 
 统一之前各宿主的差异，以及现在的样子：

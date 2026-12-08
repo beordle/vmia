@@ -1066,9 +1066,10 @@ syscall_exit:
                 call.number, call.args[0], call.args[1], call.args[2], call.args[3],
                 call.args[4], call.args[5], result.value, state->thread.tid);
 
+    // execve replaced the program: the thread's state is the new program's, at its entry, and the
+    // call ends as any other in those registers (a tracer's exit stop sees them).
     if (state->exec_pending) {
         state->exec_pending = 0;
-        task->regs = NULL;
         memset(arch_state->saved_x, 0, sizeof(arch_state->saved_x));
         memset(arch_state->virt_x, 0, sizeof(arch_state->virt_x));
         memset(arch_state->saved_v, 0, sizeof(arch_state->saved_v));
@@ -1081,12 +1082,8 @@ syscall_exit:
         aarch64_set_guest_sp(arch_state, state->pending_sp.value);
         state->clear_tid = 0;
         state->robust_list_head = 0;
-        uint64_t entry = state->pending_entry.value;
-        uintptr_t shadow = aarch64_shadow_enter_locked(self->shadow, arch_state, entry);
-        pthread_mutex_unlock(engine.lock);
-        if (!shadow) fatal_guest_stop(entry, entry, SIGSEGV, "invalid exec entry PC");
+        aarch64_shadow_save_context(&regs, arch_state, state->pending_entry.value);
         darwin_jit_write_protect(1);
-        return shadow;
     }
 
     int child_signal = kernel_vfork_killed(task->process);

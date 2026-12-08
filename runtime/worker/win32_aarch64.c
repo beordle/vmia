@@ -340,7 +340,6 @@ static int exec_build(void *context, KernelTask *task, KernelProgram *program) {
 
 // KernelExecHost.replace: the engine forgets the old program's code, the new image replaces the old.
 static int exec_replace(void *context, KernelTask *task, KernelProgram *program) {
-    (void)task;
     WorkerExec *exec = context;
     WindowsImage *image = &win_engine.image;
     for (size_t index = 0; index < image->memory.region_count; ++index)
@@ -355,6 +354,8 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
     win_engine.process.vdso_sigreturn = guest_vdso_arm64_sigreturn(image->vdso).value;
     exec->thread->guest.clear_tid = 0;
     set_entry_state(exec->thread, exec->entry, exec->sp);
+    // The call ends in the new program's registers.
+    aarch64_shadow_save_context(task->regs, &exec->thread->arch, exec->thread->start_pc);
     return 0;
 }
 
@@ -585,18 +586,14 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     ++win_engine.syscalls;
     GuestSyscallResult result = linux_aarch64_syscall(task, &win_guest_host, &call);
     if (result.exited) exit_guest(thread, result);
-    uint64_t pc;
-    if (call.number == 221 && result.value == 0 && !result.seccomp_blocked && !task->exiting) {
-        pc = thread->start_pc;
-    } else {
-        if (kernel_syscall_exit(task, call.number, result.value))
-            kernel_signal_park(task, &regs); // the process is frozen (kernel_signal_freeze)
-        task->regs = NULL;
-        // Another thread's execve ends this one (kernel_exec_end_threads), or its own failed past
-        // the point of no return.
-        if (task->exiting) exit_guest(thread, (GuestSyscallResult){.exited = GUEST_EXIT_THREAD});
-        pc = aarch64_shadow_load_context(arch_state, &regs);
-    }
+    // A successful execve ends here too, in the new program's registers (exec_replace).
+    if (kernel_syscall_exit(task, call.number, result.value))
+        kernel_signal_park(task, &regs); // the process is frozen (kernel_signal_freeze)
+    task->regs = NULL;
+    // Another thread's execve ends this one (kernel_exec_end_threads), or its own failed past the
+    // point of no return.
+    if (task->exiting) exit_guest(thread, (GuestSyscallResult){.exited = GUEST_EXIT_THREAD});
+    uint64_t pc = aarch64_shadow_load_context(arch_state, &regs);
     uintptr_t shadow = aarch64_shadow_enter_locked(win_engine.shadow, arch_state, pc);
     ReleaseSRWLockExclusive(&win_engine.lock);
     if (!shadow) fatal_stop(pc, pc, 139, "invalid continuation PC");
