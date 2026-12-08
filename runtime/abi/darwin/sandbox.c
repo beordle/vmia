@@ -283,23 +283,27 @@ static int match_pattern(const uint8_t *code, const uint8_t *end, const uint8_t 
         }
         if (has_pending) return -LINUX_EOPNOTSUPP;
         if (opcode == BYTE_CLASS) {
-            if (!input->case_insensitive) return -LINUX_EOPNOTSUPP;
             if (step.operand[0] & CLASS_REPEAT) {
-                // A literal beginning outside this class makes the repeat's stopping point
-                // unambiguous. Other repeat forms may require backtracking.
+                // A literal beginning outside this class, or end-of-string (MATCH_END), makes
+                // the repeat's stopping point unambiguous without backtracking.
                 PatternInstruction delimiter;
-                if (code == end || pattern_instruction(code, end, &delimiter) ||
-                    delimiter.opcode != LITERAL_BASE ||
-                    byte_in_class(step.operand, ascii_lower(*delimiter.operand)) != 0)
+                if (code == end || pattern_instruction(code, end, &delimiter)) return -LINUX_EOPNOTSUPP;
+                int at_end = delimiter.opcode == MATCH_END;
+                if (!at_end && (delimiter.opcode != LITERAL_BASE ||
+                    byte_in_class(step.operand,
+                                  input->case_insensitive ? ascii_lower(*delimiter.operand) : *delimiter.operand) != 0))
                     return -LINUX_EOPNOTSUPP;
                 while (pending.matched && pending.consumed < input->length &&
-                       byte_in_class(step.operand, ascii_lower(input->bytes[pending.consumed])) == 1)
+                       byte_in_class(step.operand,
+                                     input->case_insensitive ? ascii_lower(input->bytes[pending.consumed])
+                                                             : input->bytes[pending.consumed]) == 1)
                     ++pending.consumed;
                 prefix = pending;
                 continue;
             }
             int available = pending.matched && pending.consumed < input->length;
-            unsigned byte = available ? ascii_lower(input->bytes[pending.consumed]) : 0;
+            unsigned byte = available ? (input->case_insensitive ? ascii_lower(input->bytes[pending.consumed])
+                                                                 : input->bytes[pending.consumed]) : 0;
             int match = byte_in_class(step.operand, byte);
             if (match < 0) return match;
             pending.matched = available && match;

@@ -320,6 +320,30 @@ static int seed_darwin_dslocal(DirFs *lower_dir, int upper) {
         }
     }
 
+    // Seed a standard loginable user (uid=501, gid=20 staff) so LoginUIKit's UserController
+    // has a real console user account alongside /private/etc/passwd's system accounts.
+    {
+        static const char user501[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+            "<plist version=\"1.0\">\n<dict>\n"
+            "  <key>name</key><array><string>vmia</string></array>\n"
+            "  <key>uid</key><array><string>501</string></array>\n"
+            "  <key>gid</key><array><string>20</string></array>\n"
+            "  <key>home</key><array><string>/Users/vmia</string></array>\n"
+            "  <key>shell</key><array><string>/bin/zsh</string></array>\n"
+            "  <key>realname</key><array><string>VMIA User</string></array>\n"
+            "  <key>passwd</key><array><string>********</string></array>\n"
+            "  <key>authentication_authority</key><array><string>;ShadowHash;HASHLIST:&lt;SALTED-SHA512-PBKDF2&gt;</string></array>\n"
+            "  <key>generateduid</key><array><string>FFFFEEEE-DDDD-CCCC-BBBB-AAAA000001F5</string></array>\n"
+            "</dict>\n</plist>\n";
+        (void)write_upper_file(upper, "private/var/db/dslocal/nodes/Default/users/vmia.plist", user501);
+        const char *u501_dirs[] = {"Users", "Users/vmia", "Users/vmia/Library",
+                                   "Users/vmia/Library/Preferences", "Users/vmia/Library/Caches"};
+        for (size_t i = 0; i < sizeof(u501_dirs) / sizeof(u501_dirs[0]); ++i)
+            (void)mkdirat(upper, u501_dirs[i], 0755);
+    }
+
     // Project all system groups from lower /private/etc/group into dslocal/nodes/Default/groups/.
     int seeded_groups = 0;
     char *group = read_lower_text(lower_dir, "private/etc/group", NULL);
