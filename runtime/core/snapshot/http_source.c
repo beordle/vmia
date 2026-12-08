@@ -17,7 +17,7 @@ static int http_source_read(void *context, uint64_t offset, size_t length, void 
         .if_match = src->etag[0] ? src->etag : NULL,
         .allow_http = src->allow_http,
     };
-    FetchRangeResult res;
+    FetchRangeResult res = {0};
     if (fetch_range(&src->settings, src->url, &req, out, &res, src->last_error, sizeof(src->last_error)) != 0) {
         if (res.status == 412) return -LINUX_ESTALE;
         return -LINUX_EIO;
@@ -44,7 +44,7 @@ int snapshot_source_http_init(SnapshotSource *source, SnapshotHttpSource *backin
         .if_match = NULL,
         .allow_http = backing->allow_http,
     };
-    FetchRangeResult res;
+    FetchRangeResult res = {0};
     if (fetch_range(&backing->settings, backing->url, &req, &probe, &res,
                     backing->last_error, sizeof(backing->last_error)) != 0) {
         free(backing->url);

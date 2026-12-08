@@ -291,6 +291,7 @@ static int fetch_and_fill_locked(SnapshotLazy *lazy, size_t idx, int reason, int
                 why = "source read failed";
             }
             if (!err) break;
+            if (err == -LINUX_ESTALE || err == -LINUX_ENOTSUP || err == -LINUX_EINVAL) break;
             if (attempt < SNAPSHOT_LAZY_RETRIES) ++retries;
         }
     }
