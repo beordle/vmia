@@ -15,7 +15,7 @@ gdb -ex "target remote 127.0.0.1:PORT"          # 或 lldb -o "gdb-remote 127.0.
 
 它是一个调试开关（`core/util/debug_options.h`，`31-cli.md` 第 3 节）：`gdb_rsp.c` 在自己的表 `gdb_rsp_debug_options` 里声明键 `gdb`，带引擎的 worker 把这张表列进 `instance_debug_options`，`vmia run --debug help` 列出它；值不是端口时引擎拒绝启动。不走环境变量，`RunSpec` 也没有专门的字段。
 
-macOS 的启动器还不是共用的命令行（`31-cli.md` 第 3 节、第 4 步），它的 `vmia run --gdb PORT` 把端口放进 `ELFRUN_GDB`；启动器（`host/darwin/process.c` 的 `worker_debug_arguments`）把它换成 worker 命令行前面的 `--debug=gdb=PORT`，两个 macOS worker 用 `debug_options_take` 收下自己的开关，引擎和其他宿主一样用 `gdb_rsp_port()` 读。worker 本身不读环境；macOS 改用 `RunSpec` 时只删启动器里的那次翻译。
+macOS 的 `vmia` 也是共用的命令行（`31-cli.md` 第 4 步）：`vmia run --debug gdb=PORT` 和别的开关一样放进 `WorkerSpec` 交给 worker（`core/instance/worker_spec.h`），两个 macOS worker 用 `debug_options_set` 收下自己的开关，引擎和其他宿主一样用 `gdb_rsp_port()` 读。worker 不读环境。
 
 ## 2. 各部分归谁
 
@@ -72,6 +72,6 @@ AArch64 引擎是持着引擎锁停下的（`aarch64_shadow_gdb_stop_locked`）�
 ## 5. 验证
 
 - **检查 L**：`tests/vdebug/run.sh` 用这次构建的 `vmia` 和 `VMIA_TEST_ROOTFS`。gdb 六例：从第一条指令单步（`rip` 前进），继续后客机输出与原生相同，gdb 报 `exited normally`；一个静态程序在断点处停下，`rax` 是断点前写进去的 `0x42`，再继续就以 `SIGSEGV` 停在出错的指令上；寄存器（`xmm0` 的低 64 位、`st0` 为 1、`fctrl` 为 `0x37f`，`set $rdi = 7` 之后程序以退出码 7 结束，gdb 报 `exited with code 07`）；fork（`sh -c '/bin/busybox false; echo forked-ok'`：子进程退出码 1，不能打断父进程的会话，gdb 看到父进程 `exited normally`）；threads（手写的两线程静态程序：一个线程在内存里计数，另一个等它数到 1000 后在断点处停下；`info threads` 列出两个线程，隔 0.3 秒读两次计数相同，说明计数的线程也停了，切到它读到它自己的 `rip`，`si` 单步的是它、停止报告给它、`rip` 前进一条指令，最后 gdb 写内存里的标志让程序退出）；window-fork（`--debug window=chunked`，一个程序 fork，父子都经过同一个断点：只有父进程停下，`rbx` 里 fork 的返回值不是 0，gdb 看到父进程 `exited normally`）。lldb 一例：单步和继续。没有上一版的修改时，退出的三例和 fork 一例失败；没有这一版的修改时，threads 失败（`info threads` 只有一个线程，`Unknown thread 2`），window-fork 让 gdb 自己断言失败退出（子进程的停止被报给它）（都检查过）。修的时候发现会话的引擎指针会被子进程的引擎覆盖，子进程结束后父进程再停下就用到已释放的引擎，宿主段错误：`gdb_rsp_set_engine` 只认会话的进程。两个调试器都没有、或没有 `VMIA_TEST_ROOTFS` 时，L 说明跳过了这部分，不算失败；只有一个时跑那一个的用例。
-- macOS：`tests/vdebug/test_vdebug_arm64.sh`、`test_vdebug_x86_64.sh` 驱动 macOS 的启动器（`ELFRUN_GDB`，现在经 worker 的 `--debug=gdb=PORT`），这里**没有跑过**；macOS 的 worker 和启动器只编译过（检查 B），iOS 的只编译过（检查 G）。
+- macOS：`tests/vdebug/test_vdebug_arm64.sh`、`test_vdebug_x86_64.sh` 驱动 macOS 的 `vmia run --debug gdb=PORT`，这里**没有跑过**；macOS 的 worker 和 `vmia` 只编译过（检查 B、G），iOS 的只编译过（检查 G）。
 - Windows：x64 和 ARM64 的退出包、x64 的 `windows_run_fork` 放开会话**只编译过**，没有在 wine 或 Windows 上用调试器跑过。
 - `tools/vtrace_darwin/` 也用这个协议（它自己的翻译器，没有引擎对象，失效回调忽略引擎参数）；只用 zig 编译过它的文件，没有在 macOS 上跑过，也不在任何检查里。

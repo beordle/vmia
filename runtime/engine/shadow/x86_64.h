@@ -31,7 +31,7 @@
 // Darwin uses a pthread TSD slot. Linux uses a thread block with the same layout as Windows'
 // TEB (arch/x86_64/shadow_abi.h).
 
-#include "core/util/debug_options.h"
+#include "engine/shadow/switches.h"
 #include "../../arch/x86_64/insn_policy.h"
 #include "../../arch/window.h"
 #include "../../arch/x86_64/shadow_emit.h"
@@ -527,7 +527,6 @@ X86ShadowStats x86_shadow_stats(X86ShadowSpace *engine);
 // Writes the statistics as one line to stderr, starting with "vmia-x86-shadow: stats ".
 void x86_shadow_print_stats(X86ShadowSpace *engine);
 
-// The engine's debugging switches (core/util/debug_options.h).
-extern const DebugOptionInfo x86_shadow_debug_options[];
+// The engine's debugging switches are x86_shadow_debug_options (switches.h).
 
 #endif

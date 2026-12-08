@@ -2,6 +2,7 @@
 // its thread slots and stacks, and the faults of translated code.
 
 #include "shadow_x86_64.h"
+#include "core/util/debug_options.h"
 #include "darwin_guest.h"
 #include "guest_services.h"
 #include "memory_x86_64.h"
@@ -175,14 +176,14 @@ static int protect_page(void *context, uint64_t page, int writable) {
 static _Noreturn void fault(void *context, uint64_t rip, X86ShadowFault kind) {
     (void)context;
     int signal = kind == X86_SHADOW_FAULT_ILLEGAL ? SIGILL : SIGSEGV;
-    fprintf(stderr, "elfrun: x86_64 guest fault (%s) at 0x%llx\n",
+    fprintf(stderr, "vmia: x86_64 guest fault (%s) at 0x%llx\n",
             kind == X86_SHADOW_FAULT_INTERNAL ? "translation failed" : kind == X86_SHADOW_FAULT_ILLEGAL
                 ? "illegal instruction" : "invalid execution address", (unsigned long long)rip);
     _exit(kind == X86_SHADOW_FAULT_INTERNAL ? 126 : 128 + signal);
 }
 
 static _Noreturn void unsupported_compat_mode(uint64_t rip) {
-    fprintf(stderr, "elfrun: 32-bit x86 compatibility mode is unavailable (guest RIP %#llx)\n",
+    fprintf(stderr, "vmia: 32-bit x86 compatibility mode is unavailable (guest RIP %#llx)\n",
             (unsigned long long)rip);
     _exit(126);
 }
@@ -287,7 +288,7 @@ const char *darwin_x86_shadow_init(GuestMemory *memory, const X86InsnPolicy *pol
         .plain_xsave = plain_xsave,
         .policy = *policy,
         .insn = {.random = random_bytes},
-        .trace = getenv("ELFRUN_SHADOW_TRACE") != NULL,
+        .trace = debug_option("shadow-trace") != NULL,
     };
     if (!(shadow = x86_shadow_init(&host))) return "cannot start the x86_64 shadow engine";
     *engine = shadow;

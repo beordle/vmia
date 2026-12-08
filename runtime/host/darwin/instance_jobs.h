@@ -85,8 +85,8 @@ typedef struct InstanceJobs {
 // ---- The supervisor's dials (core/net/dialer.h) -----------------------------------------------------
 // The supervisor makes the instance's proxied connections, as the Linux and Windows brokers do
 // (refactor/10-network.md, "Who makes a proxied connection"), with the proxy of its own egress
-// setting (instance_jobs_init; the macOS supervisor's is ELFRUN_EGRESS, or the desktop's
-// VMIA_PROXY). It keeps a connection it made as a hold, which the members fetch
+// setting (instance_jobs_init; the macOS supervisor's is `vmia run --egress`, InstanceConfig.egress).
+// It keeps a connection it made as a hold, which the members fetch
 // (KernelSocketDial.hold), and publishes the result in the description's
 // state through a mapping of the instance it makes for that and lets go of, as the camera's state
 // is set (instance_jobs_camera).

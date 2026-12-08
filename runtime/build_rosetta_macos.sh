@@ -1,6 +1,6 @@
 #!/bin/sh
-# Builds the Rosetta runtime: the macOS launcher (host/darwin/launcher.c) at OUTPUT, and next to it
-# the x86-64 worker its instances run (elfrun-worker), which Rosetta runs.
+# Builds the Rosetta runtime: macOS's vmia for the x86-64 worker (host/darwin/launch.c, with
+# VMIA_DARWIN_X86_64_WORKER) at OUTPUT, and next to it that worker (vmia-worker), which Rosetta runs.
 set -eu
 
 if [ "$#" -ne 1 ]; then
@@ -35,15 +35,16 @@ if [ -n "${VMIA_X86_COMPAT_UNICORN:-}" ]; then
 fi
 # shellcheck disable=SC2086 # one path or flag per word; paths contain no spaces
 xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror -I "$source_dir" $launcher_cflags $launcher_sources \
-    -framework IOKit -framework CoreFoundation -o "$stage/elfrun"
+    -DVMIA_DARWIN_X86_64_WORKER -framework IOKit -framework CoreFoundation -framework CFNetwork \
+    -framework Security -o "$stage/vmia"
 # shellcheck disable=SC2086
 xcrun clang -arch x86_64 -O2 -Wall -Wextra -Werror -I "$source_dir" $worker_cflags $worker_sources \
-    -Wl,-pagezero_size,0x1000 "$@" -o "$stage/elfrun-worker"
-for binary in elfrun elfrun-worker; do
+    -Wl,-pagezero_size,0x1000 "$@" -o "$stage/vmia-worker"
+for binary in vmia vmia-worker; do
     codesign --force --sign - "$stage/$binary"
     codesign --verify --strict "$stage/$binary"
 done
 directory=$(dirname -- "$output")
 mkdir -p -- "$directory"
-mv -f -- "$stage/elfrun-worker" "$directory/elfrun-worker"
-mv -f -- "$stage/elfrun" "$output"
+mv -f -- "$stage/vmia-worker" "$directory/vmia-worker"
+mv -f -- "$stage/vmia" "$output"

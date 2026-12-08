@@ -26,7 +26,7 @@ static const char *check_program(const KernelProgram *program) {
     if (program->image.interpreter && (program->interpreter.fixed || program->interpreter.interpreter))
         error = "dynamic ELF requires an ET_DYN interpreter without PT_INTERP";
     if (error && diagnostics.trace)
-        dprintf(diagnostics.diagnostic_fd, "elfrun exec %s: %s\n", program->exec.path, error);
+        dprintf(diagnostics.diagnostic_fd, "vmia exec %s: %s\n", program->exec.path, error);
     return error;
 }
 
@@ -44,7 +44,7 @@ static int replace_program(KernelProgram *program) {
                                              program->exec.envc, program->exec.envp, &sp, &entry);
     if (error) {
         // The old program is gone: the process cannot go on (core ends it with SIGSEGV).
-        dprintf(diagnostics.diagnostic_fd, "elfrun: %s\n", error);
+        dprintf(diagnostics.diagnostic_fd, "vmia: %s\n", error);
         return -LINUX_ENOMEM;
     }
     fixed_native_set_pending_exec(sp, entry);

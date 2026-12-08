@@ -24,8 +24,8 @@
 # B  core/, display/, arch/aarch64/, the aarch64 engine and macos/ compile for aarch64-macos (zig)
 # C  Windows x64 worker links (zig)
 # D  Windows ARM64 worker links (zig)
-# G  macOS workers (AArch64, and x86-64 for Rosetta) and launcher link (zig; unsigned, catches missing
-#    symbols); the iOS worker (target ios-aarch64-worker) compiles for aarch64-ios into a static
+# G  macOS workers (AArch64, and x86-64 for Rosetta) and macOS's vmia, for each of them, link (zig;
+#    unsigned, catches missing symbols: vmia may leave only the frameworks' own); the iOS worker (target ios-aarch64-worker) compiles for aarch64-ios into a static
 #    library, and its files link for aarch64-macos with a caller of its interface (check_ios)
 # E  core/ unit tests and the command line's (tests/cli) build and pass (host C compiler)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
@@ -333,7 +333,7 @@ check_A() {
 check_B() {
     need_zig B || return 0
     # Select the AArch64 host programs so the x86_64 Darwin worker stays out of this compile.
-    darwin_files=$(runtime_target_sources "$runtime" darwin-worker darwin-launcher darwin-fetch) || {
+    darwin_files=$(runtime_target_sources "$runtime" darwin-worker darwin-launcher) || {
         fail B "macOS source manifest"
         return
     }
@@ -362,14 +362,33 @@ check_G() {
         set -- -isystem "$runtime/tools/macos-sdk-stubs"
     fi
     g_failed=
-    for name in worker launcher; do
-        files=$(runtime_target_sources "$runtime" "darwin-$name")
-        cflags=$(runtime_target_cflags "$runtime" "darwin-$name")
-        # shellcheck disable=SC2086 # word lists; paths contain no spaces
-        if ! "$zig" cc -target aarch64-macos -O2 -Wall -Wextra -Werror -I "$runtime" "$@" $cflags \
-                $files -o "$out/G/$name" >"$out/G/$name.log" 2>&1; then
-            sed 's/^/    /' "$out/G/$name.log" | tail -n 30
-            g_failed="$g_failed $name"
+    files=$(runtime_target_sources "$runtime" darwin-worker)
+    cflags=$(runtime_target_cflags "$runtime" darwin-worker)
+    # shellcheck disable=SC2086 # word lists; paths contain no spaces
+    if ! "$zig" cc -target aarch64-macos -O2 -Wall -Wextra -Werror -I "$runtime" "$@" $cflags \
+            $files -o "$out/G/worker" >"$out/G/worker.log" 2>&1; then
+        sed 's/^/    /' "$out/G/worker.log" | tail -n 30
+        g_failed="$g_failed worker"
+    fi
+    # vmia: zig links no Apple framework, so the launcher may leave undefined only what the
+    # frameworks build.sh links it with define (CoreFoundation, CFNetwork, Security: core/fetch's
+    # trust and proxies; IOKit: the serial ports). Both of its builds: for the AArch64 worker, and
+    # for the x86-64 one Rosetta runs (build_rosetta_macos.sh).
+    files=$(runtime_target_sources "$runtime" darwin-launcher)
+    cflags=$(runtime_target_cflags "$runtime" darwin-launcher)
+    for variant in aarch64 x86_64; do
+        log="$out/G/launcher-$variant.log"
+        define=
+        [ "$variant" = x86_64 ] && define=-DVMIA_DARWIN_X86_64_WORKER
+        # shellcheck disable=SC2086
+        "$zig" cc -target aarch64-macos -O2 -Wall -Wextra -Werror -I "$runtime" "$@" $cflags $define \
+            $files -o "$out/G/launcher-$variant" >"$log" 2>&1 || true
+        missing=$(sed -n 's/.*undefined symbol: _\{0,1\}\([A-Za-z0-9_]*\).*/\1/p' "$log" | LC_ALL=C sort -u |
+            grep -Ev '^(k?CF|Sec|IO|kIO)[A-Za-z0-9_]*$' || true)
+        other=$(grep 'error:' "$log" | grep -v 'undefined symbol' || true)
+        if [ -n "$missing$other" ]; then
+            printf '%s\n' $missing "$other" | sed 's/^/    /' | tail -n 30
+            g_failed="$g_failed launcher-$variant"
         fi
     done
     # The x86-64 worker that Rosetta runs. zig's Mach-O linker takes no x86-64 assembly (its

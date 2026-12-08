@@ -2154,17 +2154,12 @@ const DebugOptionInfo *const instance_debug_options[] = {
 
 static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {
-    .platform = "linux/amd64", .sandboxes = sandboxes, .cache_policy = true, .publish = true, .exec = true,
+    .platform = "linux/amd64", .sandboxes = sandboxes, .cache_policy = true, .publish = true, .names = true, .exec = true,
 };
 
 int instance_list_devices(void) {
     fputs("vmia: this host has no devices to choose from\n", stderr);
     return INSTANCE_FAILED;
-}
-
-const char *instance_default_state_dir(char *buffer, size_t size) {
-    const char *home = getenv("HOME");
-    return home && *home == '/' && snprintf(buffer, size, "%s/.vmia", home) < (int)size ? buffer : NULL;
 }
 
 typedef struct {

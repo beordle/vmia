@@ -8,7 +8,7 @@ fi
 
 BUILD_DIR=$1
 ROOTFS=$2
-ELFRUN="$BUILD_DIR/elfrun"
+VMIA="$BUILD_DIR/vmia"
 PORT1=23461
 PORT2=23462
 
@@ -17,7 +17,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 echo "=== Test 1: attach, exact single-step, software breakpoint, continue to exit 0 ==="
 LOG1="$TMP/run1.log"
-ELFRUN_GDB="$PORT1" "$ELFRUN" run --rootfs "$ROOTFS" /bin/echo vdebug-arm64-ok >"$LOG1" 2>&1 &
+"$VMIA" run --debug gdb="$PORT1" --root "$ROOTFS:ro" /bin/echo vdebug-arm64-ok >"$LOG1" 2>&1 &
 PID1=$!
 for _ in $(seq 1 50); do
     grep -q "vdebug: listening" "$LOG1" 2>/dev/null && break
@@ -78,7 +78,7 @@ PY
 chmod +x "$CRASH_ELF"
 
 LOG2="$TMP/run2.log"
-ELFRUN_GDB="$PORT2" "$ELFRUN" run --bind-ro "$TMP" /vdebug --rootfs "$ROOTFS" /vdebug/crash_arm64 >"$LOG2" 2>&1 &
+"$VMIA" run --debug gdb="$PORT2" -v "$TMP:/vdebug:ro" --root "$ROOTFS:ro" /vdebug/crash_arm64 >"$LOG2" 2>&1 &
 PID2=$!
 for _ in $(seq 1 50); do
     grep -q "vdebug: listening" "$LOG2" 2>/dev/null && break

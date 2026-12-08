@@ -339,7 +339,7 @@ Guest sockets are host sockets. Those on the guest's own addresses (loopback, th
 | macOS guest loopback is the host's | no `Instance`, so no loopback table; the identity's addresses (`10.0.2.15`) are not its sockets' | with the macOS instance |
 | ~~Windows `TIME_WAIT` holds a guest TCP port~~ | Gone with the host loopback (38-loopback.md, step e): a name's liveness is its open file description's, no host bind is probed | |
 | A socket that leaves the loopback network | a TCP socket bound to a guest address and then connected outside takes a new host socket: options set before are lost, its local port is the host's | replay the options |
-| Published ports on Windows and macOS | only the Linux worker reads `ELFRUN_PUBLISH` | a launcher option |
+| Published ports on Windows and macOS | only the Linux worker implements `vmia run -p`; Windows and macOS refuse it | the host's half of `-p` |
 | `/proc/net/tcp` lists listeners only | connections are not in the table | record connections in the table |
 | `sethostname` and a per-instance identity | the identity is a build-time constant | an identity per instance, set by the launcher |
 | IPv6 on eth0, and the gateway over IPv6 | eth0 has no IPv6 address; an outside IPv6 socket reports `::` as its address | give eth0 an IPv6 address |

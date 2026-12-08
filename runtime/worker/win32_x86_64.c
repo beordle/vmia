@@ -174,7 +174,7 @@ const DebugOptionInfo *const instance_debug_options[] = {
 static const char *const sandboxes[] = {"appcontainer", "none", NULL};
 const RunHost instance_host = {
     .platform = "linux/amd64", .sandboxes = sandboxes,
-    .empty_root = true, .audio = true, .serial = true, .exec = true,
+    .empty_root = true, .audio = true, .serial = true, .names = true, .exec = true,
 };
 
 // The switches this process was started with, as its children take them (ForkProcess.debug):
