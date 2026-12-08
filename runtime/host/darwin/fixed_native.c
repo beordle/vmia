@@ -2093,7 +2093,18 @@ static const ShadowSharedBanks *shared_banks_start(const DarwinGuestSpace *space
     // is the Instance.
     Instance *base_instance = darwin_guest_process()->instance;
     KernelLocalInstance *local = (KernelLocalInstance *)(void *)base_instance;
-    if (!local || !local->shared || darwin_shared_banks_make(&shared_banks, 4, requested, allow_fallback)) return NULL;
+    if (!local || !local->shared) return NULL;
+    // Secondary workers spawned via `elfrun run --instance` into an already-running instance do not
+    // inherit PID 1's Mach memory entry; never overwrite PID 1's live code_share_area. Fall back to
+    // Route B (private MAP_JIT + on-disk cache) when allowed, or skip sharing.
+    const ShadowShareArea *shared_area = (const ShadowShareArea *)(const void *)local->shared->code_share_area.bytes;
+    if (requested == DARWIN_SHADOW_SHARE_DUAL_MAP &&
+        __atomic_load_n(&shared_area->format, __ATOMIC_ACQUIRE) != 0) {
+        if (!allow_fallback) return NULL;
+        requested = DARWIN_SHADOW_SHARE_JIT;
+        allow_fallback = 0;
+    }
+    if (darwin_shared_banks_make(&shared_banks, 4, requested, allow_fallback)) return NULL;
     shared_base_instance = base_instance;
     shared_instance = local;
     void *area = local->shared->code_share_area.bytes;
