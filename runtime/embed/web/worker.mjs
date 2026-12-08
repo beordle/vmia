@@ -164,6 +164,64 @@ function moduleLoader(store, url) {
 let vmia = null;
 let desktop = null;
 const early = []; // input and sizes that came before the instance started
+const rangeReaders = [];
+
+// Creates a synchronous HTTP 206 Range reader inside the Web Worker using synchronous
+// XMLHttpRequest (supported in Web Workers across Chrome, Safari, and Firefox without needing
+// nested Workers or SharedArrayBuffer/COOP/COEP).
+async function createCosRangeReader(rawUrl) {
+  const url = new URL(rawUrl, import.meta.url).href;
+  const head = await fetch(url, {method: 'HEAD', cache: 'no-store'});
+  if (!head.ok) throw new Error(`${rawUrl}: HTTP ${head.status}`);
+  const size = Number(head.headers.get('content-length')) || 0;
+  const etag = head.headers.get('etag') || '';
+  if (!size) throw new Error(`${rawUrl}: missing Content-Length`);
+
+  const stats = {reqs: 0, bytes: 0};
+  const readRangeSync = (offsetBig, length, dst) => {
+    try {
+      const xhr = new XMLHttpRequest();
+      xhr.open('GET', url, false);
+      xhr.responseType = 'arraybuffer';
+      xhr.setRequestHeader('Range', `bytes=${offsetBig}-${offsetBig + BigInt(length) - 1n}`);
+      if (etag) xhr.setRequestHeader('If-Match', etag);
+      xhr.send(null);
+      if (xhr.status === 206) {
+        const bytes = new Uint8Array(xhr.response);
+        if (bytes.length !== length) return -5;
+        dst.set(bytes);
+        stats.reqs++;
+        stats.bytes += length;
+        return 0;
+      }
+      if (xhr.status === 412) return -116; // -ESTALE
+      return -5;
+    } catch {
+      return -5;
+    }
+  };
+  const reader = {size, etag, stats, readRangeSync, close: () => {}, lazy: true};
+  rangeReaders.push(reader);
+  return reader;
+}
+
+async function pushBackSnapshot(targetUrl) {
+  if (!vmia) return;
+  try {
+    const snap = vmia.snapshot();
+    if (!snap || !snap.length) {
+      postMessage({type: 'error', text: 'vmia: snapshot failed (process may have exited or have uncheckpointable fds)'});
+      return;
+    }
+    const url = new URL(targetUrl || '/cos/from-web.snap', import.meta.url).href;
+    const res = await fetch(url, {method: 'PUT', body: snap});
+    if (!res.ok) throw new Error(`PUT ${targetUrl}: HTTP ${res.status}`);
+    const info = await res.json().catch(() => ({}));
+    postMessage({type: 'pushed', url: targetUrl || '/cos/from-web.snap', size: snap.length, path: info.path || ''});
+  } catch (error) {
+    postMessage({type: 'error', text: `vmia: push back failed: ${error.message}`});
+  }
+}
 
 onmessage = async ({data}) => {
   if (data.type !== 'start') {
@@ -177,8 +235,9 @@ onmessage = async ({data}) => {
     aot.preload = data.preload !== 'off';
     aot.translate = data.translate !== 'off';
     // The pack comes while vmia.wasm is compiled and the code made ahead of time is taken.
-    const pack = fetchPack('rootfs.pack', 'the root file system');
-    const manifest = aot.enabled ? fetchJson('rootfs.aot.json').catch(() => null) : null;
+    const useLazyRoot = Boolean(data.restore || data.lazyRoot === '1') && data.lazyRoot !== 'off';
+    const pack = useLazyRoot ? null : fetchPack('rootfs.pack', 'the root file system');
+    const manifest = aot.enabled && !data.restore ? fetchJson('rootfs.aot.json').catch(() => null) : null;
     const wasm = await fetchModule('vmia.wasm');
     trail('vmia.wasm compiled');
     const output = {
@@ -192,15 +251,35 @@ onmessage = async ({data}) => {
     if (data.gpu) output.gl = new WebGL2Gl();
     if (data.gui) return await startDesktop(wasm, pack, output, data, gpu);
     vmia = await Vmia.load(wasm, output);
-    const taking = aot.enabled ? takeImages(wasm, manifest) : null;
+    const taking = aot.enabled && !data.restore ? takeImages(wasm, manifest) : null;
     trail('vmia.wasm instantiated');
-    await takeRoot(pack);
+    if (useLazyRoot) {
+      const rootReader = await createCosRangeReader('rootfs.pack');
+      vmia.imageSource('rootfs', rootReader.size, rootReader.readRangeSync);
+      trail('lazy COS rootfs mounted (1 MiB Range blocks)');
+    } else {
+      await takeRoot(pack);
+    }
     const images = await taking;
-    if (aot.enabled) trail(`code made ahead of time taken: ${aot.modules.fromStore + aot.modules.fetched} modules, ${aot.modules.failed} failed`);
+    if (aot.enabled && !data.restore) trail(`code made ahead of time taken: ${aot.modules.fromStore + aot.modules.fetched} modules, ${aot.modules.failed} failed`);
     let size = {cols: data.cols, rows: data.rows};
     for (const message of early.splice(0)) {
       if (message.type === 'resize') size = {cols: message.cols, rows: message.rows};
       else apply(message);
+    }
+    if (data.restore) {
+      postMessage({type: 'status', text: `Restoring ${data.restore} lazily over HTTP 206 Range…`});
+      const snapReader = await createCosRangeReader(data.restore);
+      vmia.snapshotSource(snapReader.size, snapReader.readRangeSync);
+      const restoreArgs = ['restore', '--lazy', '--remap', '/', '--remap', '/tmp', '--root', 'rootfs', 'cos://snap'];
+      const running = vmia.run(restoreArgs, {stdin: true});
+      const ms = (performance.now() - began).toFixed(0);
+      postMessage({
+        type: 'ready',
+        text: `Live migrated from ${data.restore} (${(snapReader.size / 1024).toFixed(0)} KiB, ${snapReader.stats.reqs} Range reqs, ${ms}ms)`,
+      });
+      postMessage({type: 'exit', status: await running});
+      return;
     }
     const args = ['run', ...gpu, ...egressOf(data), ...(aot.enabled ? [] : ['--debug', 'aot=off']), '-w', '/root',
                   'rootfs', '/bin/sh', '-l'];
@@ -350,6 +429,10 @@ function report() {
 }
 
 function apply(message) {
+  if (message.type === 'push_back') {
+    pushBackSnapshot(message.url);
+    return;
+  }
   if (desktop) return desktop.input(message);
   if (message.type === 'input') vmia.input(message.bytes);
   else if (message.type === 'resize') vmia.resize(message.cols, message.rows);

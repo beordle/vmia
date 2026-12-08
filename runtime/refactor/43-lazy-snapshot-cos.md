@@ -215,3 +215,15 @@ HTTP Range 只能一次拉取文件里**物理连续**的字节。如果热页�
 | Wasm 47 位布局 AOT + 快照恢复 | `tests/snapshot-lazy/test_wasm_aot_47bit.mjs` | 在 47 位 `core` 布局（`0x400000006000` / `0x4fffff764000`）录制 profile、`vmia_aot_build` 构建 ABI v5 内联双段模块、验证运行与快照恢复后的 AOT 执行 | **已通过**（`run_aot_blocks=11340833, restore_aot_blocks=1030689, 1152.4ms -> 675.5ms (1.71x)`） |
 | Wasm `ELFROOT3` rootfs COS Lazy | `tests/snapshot-lazy/test_wasm_rootfs_cos.mjs` | 8.0 MB Alpine 3.21.3 `alpine.pack` 托管在 Mini COS，`vmia.wasm` 零整包下载经 1 MiB COS 块 + 4 MiB Range 合并按需 HTTP `206 Range` 启动执行 | **已通过**（`pack=8029315B, served=3835011B, saved=52%, range_reqs=4`） |
 | 跨平台构建 | `build_linux.sh`、`check_build.sh --only C/D/G` | Linux x86-64（含 `userfaultfd`）、Windows x64/ARM64（VEH）、iOS ARM64 | **仅编译通过**（macOS 主机未实跑 Linux/Windows/iOS 二进制） |
+
+## 7. 浏览器真机热迁移、Wasm 软件 `PROT_NONE` 快路径与三条核心不变量
+
+- **Wasm 等价硬件 `PROT_NONE`（`GUEST_WINDOW_PAGE_LAZY = 64`）**：`arch/window.h` 零额外分支拦截；`core/mm/guest_paged.c` 对含 `LAZY` 页 chunk 置 `load[c]=store[c]=0`，热 chunk 保持 AOT/直查表满速；`host/wasm/snapshot_lazy.c` 维护 `LAZY` 与按 64 KiB chunk 切片的 `dirty[]`。
+- **零拉取 `fork()` & 共享冷块缓存**：`snapshot_lazy_fork()` 仅克隆剩余 `MISSING` chunk 描述符；`SnapshotBlockCache`（64 KiB × 256 槽 LRU）消除父子重复拉取；`host/posix/snapshot_lazy.c` 通过 `service_pid` 隔离 `fork()` 子进程自服务缺页。
+- **通用 parked-syscall 规范化 & 时钟换算**：`kernel_snapshot_prepare_parked()` 复用 `GuestAbi` 重启表；`worker/wasm_x86_64.c` `instance_step()` 将 guest 单调时钟截止时间换算回宿主 WASI 单调时钟。
+- **可插拔解压回调**：`SnapshotLazyOps.decompress` 支持 `SNAPSHOT_LAZY_CODEC_ZSTD = 1` + SHA-256 校验（当前快照写入侧仍输出 `RAW`）。
+- **三条核心不变量**：
+  1. `ARMED ⇔ MISSING`：`fill` / `drop`（含 `MADV_DONTNEED`）原子伴随解绑，不留悬空 `PROT_NONE` / `LAZY`。
+  2. 压缩块原子性：非 `RAW` 块遇部分 drop 先物化再裁。
+  3. 单点生命周期：`mm_reset()`（含 `memory.stack`）由 `core/mm/mm.c` 统一驱动 `guest_memory_lazy_drop_all()`。
+- **已知快照限制**：PTY / AF_UNIX / FUSE 不支持快照；相对超时中途拍快照尚未序列化剩余时间；Rosetta `restore` 后 `fork()` 存在上游既有挂起（与 `--lazy` 无关）；Linux / Win64 / WinARM64 / iOS 为交叉编译验证。

@@ -26,6 +26,18 @@ static int64_t stream_write(void *meta, const void *buf, size_t len, unsigned fl
     const GuestFdResource *r = inner_res(meta);
     return r->ops->write ? r->ops->write(r->metadata, buf, len, flags) : -LINUX_EBADF;
 }
+static int64_t stream_ioctl(void *meta, uint32_t req, void *arg) {
+    const GuestFdResource *r = inner_res(meta);
+    return r->ops->ioctl ? r->ops->ioctl(r->metadata, req, arg) : -LINUX_ENOTTY;
+}
+static uint32_t stream_poll_mask(void *meta) {
+    const GuestFdResource *r = inner_res(meta);
+    return r->ops->poll_mask ? r->ops->poll_mask(r->metadata) : 0;
+}
+static struct KernelWaiterQueue *stream_wait_queue(void *meta, int for_write) {
+    const GuestFdResource *r = inner_res(meta);
+    return r->ops->wait_queue ? r->ops->wait_queue(r->metadata, for_write) : NULL;
+}
 static int stream_stat(void *meta, KernelStat *st) {
     const GuestFdResource *r = inner_res(meta);
     return r->ops->stat ? r->ops->stat(r->metadata, st) : -LINUX_EBADF;
@@ -51,8 +63,12 @@ static int stream_snapshot(void *meta, KernelSnapshotFileOut *out) {
 }
 
 static const KernelFileOps wasm_stream_ops = {
+    .scope = KSCOPE_PROCESS,
     .read = stream_read,
     .write = stream_write,
+    .ioctl = stream_ioctl,
+    .poll_mask = stream_poll_mask,
+    .wait_queue = stream_wait_queue,
     .stat = stream_stat,
     .get_flags = stream_get_flags,
     .set_flags = stream_set_flags,

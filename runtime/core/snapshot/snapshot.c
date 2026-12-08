@@ -2449,3 +2449,25 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
     if (state.camera_held) kernel_camera_checkpoint_end(restore->process->instance);
     return error;
 }
+
+int kernel_snapshot_prepare_parked(const KernelTask *task, const struct GuestAbi *abi,
+                                   GuestContext *regs, uint64_t syscall_number) {
+    if (!abi || !regs) return -LINUX_EINVAL;
+    GuestRestart kind = abi->restart_kind ? abi->restart_kind(syscall_number) : GUEST_RESTART_SA_RESTART;
+    if (kind == GUEST_RESTART_NEVER) {
+        if (abi->syscall_return) abi->syscall_return(regs, -LINUX_EINTR);
+        return 0;
+    }
+    // If a parked sleep already reached its monotonic deadline before checkpointing, complete it
+    // cleanly with 0 instead of restarting a full sleep on the restoring host.
+    if (task && task->park.timeout_ns > 0 && kernel_clock_monotonic_ns() >= task->park.timeout_ns) {
+        int is_sleep = (abi->machine == GUEST_X86_64 && (syscall_number == 35 || syscall_number == 230)) ||
+                       (abi->machine == GUEST_AARCH64 && (syscall_number == 101 || syscall_number == 115));
+        if (is_sleep) {
+            if (abi->syscall_return) abi->syscall_return(regs, 0);
+            return 0;
+        }
+    }
+    if (abi->syscall_restart) abi->syscall_restart(regs, syscall_number);
+    return 0;
+}
