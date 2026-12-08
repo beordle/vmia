@@ -983,9 +983,9 @@ static void safe_point(X86ThreadState *state, const X86ShadowSignal *signal) {
     GuestContext regs;
     worker_context(&regs, thread, state);
     if (signal) x86_shadow_fault_context(&regs, signal);
-    LinuxGuestFault fault;
+    KernelGuestFault fault;
     if (signal)
-        fault = (LinuxGuestFault){.signal = signal->signal, .code = signal->code, .address = signal->address,
+        fault = (KernelGuestFault){.signal = signal->signal, .code = signal->code, .address = signal->address,
                                   .precise = signal->precise};
     engine.safe_point(thread, &regs, signal ? &fault : NULL);
     engine_context(state, thread, &regs);

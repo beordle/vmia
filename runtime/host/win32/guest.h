@@ -53,14 +53,6 @@ typedef struct WindowsThread {
 // root in this host process, does neither.
 typedef enum { WINDOWS_GUEST_SHARE_NONE, WINDOWS_GUEST_SHARE_CREATE, WINDOWS_GUEST_SHARE_JOIN } WindowsGuestShare;
 
-// A fault of a guest instruction, which a safe point delivers: `precise` when the engine has the
-// guest's registers at it, else the guest cannot handle it and its process ends.
-typedef struct {
-    int signal, code;
-    uint64_t address;
-    int precise;
-} WindowsGuestFault;
-
 typedef struct {
     const char *name; // "x86-64", in messages
     GuestMachine machine;
@@ -170,7 +162,7 @@ int windows_guest_syscall(WindowsThread *thread, GuestSyscall *call, uint64_t pc
 // The calling thread at a safe point, with its guest registers in `regs`: its pending signals
 // delivered, or `fault`'s; or its end, when another thread's execve ends it; or where it stays
 // while its process is frozen. Called without locks; `regs` holds what it goes on with.
-void windows_guest_safe_point(WindowsThread *thread, GuestContext *regs, const WindowsGuestFault *fault);
+void windows_guest_safe_point(WindowsThread *thread, GuestContext *regs, const KernelGuestFault *fault);
 
 // The calling thread ends at its safe point, with its kernel locks held: another thread's execve
 // ends it, or its process ended alone (KernelTask.exiting).

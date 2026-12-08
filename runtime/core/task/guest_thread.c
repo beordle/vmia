@@ -1,0 +1,88 @@
+// A guest thread between its runs of guest code (core/task/guest_thread.h).
+
+#include "core/task/guest_thread.h"
+
+#include "abi/guest_abi.h"
+#include "core/event/kernel_lock.h"
+#include "core/task/sys_signal.h"
+#include "core/task/task.h"
+#include "core/task/vfork.h"
+
+int kernel_thread_ends_alone(const KernelThreadHost *host, const KernelProcess *process) {
+    return kernel_inprocess_ends_alone(*host->inprocess, process);
+}
+
+_Noreturn void kernel_thread_die(const KernelThreadHost *host, KernelTask *task, int signal) {
+    if (!kernel_thread_ends_alone(host, task->process)) host->process_dies(task, signal);
+    kernel_process_end_request(task->process, signal);
+    kernel_process_end_apply(task->process);
+    kernel_lock_release(task);
+    host->thread_exit(task, 0);
+}
+
+// A signal's default action ended the vfork child the thread runs (kernel_vfork_killed), as the
+// thread delivered it with the guest's registers at `regs`: the child ends of it, and the thread
+// goes on as the parent, its clone returning, with its own signals delivered. Called with the
+// delivery's locks held, which grow to all of them.
+static void end_killed_vfork(const KernelThreadHost *host, KernelTask *task, GuestContext *regs) {
+    int signal = kernel_vfork_killed(task->process);
+    kernel_lock_release(task);
+    kernel_lock_acquire(task, KSYS_LOCK_ALL);
+    task->regs = regs;
+    int64_t result = host->vfork_end(task, signal);
+    task->process->abi->syscall_return(regs, result);
+    task->regs = regs;
+    kernel_signal_deliver(task);
+}
+
+void kernel_thread_syscall_end(const KernelThreadHost *host, KernelTask *task, const GuestSyscall *call,
+                               GuestSyscallResult result, int replaced) {
+    // A vfork child's exit holds every lock: it ends, and the thread is the parent's again.
+    if (result.exited && kernel_vfork_active(task->process))
+        result = (GuestSyscallResult){.value = host->vfork_end(task, (int32_t)(((uint32_t)result.value & 0xff) << 8))};
+    if (!result.exited && !replaced && kernel_syscall_exit(task, call->number, result.value)) {
+        if (kernel_vfork_killed(task->process)) end_killed_vfork(host, task, call->regs);
+        kernel_signal_park(task, call->regs); // the process is frozen (kernel_signal_freeze)
+        // A signal's default action ended this guest process alone (kernel_process_end_apply).
+        if (task->exiting) result = (GuestSyscallResult){.exited = GUEST_EXIT_THREAD};
+    }
+    kernel_lock_release(task);
+    if (result.exited == GUEST_EXIT_PROCESS && kernel_thread_ends_alone(host, task->process)) {
+        // exit_group of a guest process that ends alone: its other threads end as they reach the
+        // kernel, and this one now.
+        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+        kernel_process_end_request(task->process, (int32_t)(((uint32_t)result.value & 0xff) << 8));
+        kernel_process_end_apply(task->process);
+        kernel_lock_release(task);
+        host->thread_exit(task, (int)result.value);
+    }
+    if (result.exited == GUEST_EXIT_PROCESS) host->process_exit(task, (int)result.value);
+    if (result.exited == GUEST_EXIT_THREAD) host->thread_exit(task, (int)result.value);
+}
+
+void kernel_thread_safe_point(const KernelThreadHost *host, KernelTask *task, GuestContext *regs,
+                              const KernelGuestFault *fault) {
+    // A fault the guest cannot handle: the engine has no guest registers to give its handler. It
+    // ends the process (alone, when it is not the host process's root), or a vfork child alone.
+    int fatal = fault && !fault->precise;
+    if (fatal && !kernel_vfork_active(task->process) && !kernel_thread_ends_alone(host, task->process))
+        host->process_dies(task, fault->signal);
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    if (task->exiting) { // another thread's execve ended it (kernel_exec_end_threads)
+        kernel_lock_release(task);
+        host->thread_exit(task, 0);
+    }
+    if (fatal && !kernel_vfork_active(task->process)) kernel_thread_die(host, task, fault->signal);
+    task->regs = regs;
+    if (fatal) kernel_vfork_kill(task->process, fault->signal);
+    else if (fault) kernel_signal_fault(task, fault->signal, fault->code, fault->address);
+    else kernel_signal_deliver(task);
+    if (kernel_vfork_killed(task->process)) end_killed_vfork(host, task, regs);
+    kernel_signal_park(task, regs); // the process is frozen (kernel_signal_freeze)
+    task->regs = NULL;
+    if (task->exiting) { // a signal's default action ended its process alone (kernel_process_end_apply)
+        kernel_lock_release(task);
+        host->thread_exit(task, 0);
+    }
+    kernel_lock_release(task);
+}

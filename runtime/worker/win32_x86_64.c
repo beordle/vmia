@@ -861,10 +861,10 @@ static const char *window_start(void) {
 static void shadow_safe_point(X86ThreadState *state, const X86ShadowSignal *signal) {
     GuestContext regs;
     x86_shadow_save_context(&regs, state);
-    WindowsGuestFault fault;
+    KernelGuestFault fault;
     if (signal) {
         x86_shadow_fault_context(&regs, signal);
-        fault = (WindowsGuestFault){.signal = signal->signal, .code = signal->code, .address = signal->address,
+        fault = (KernelGuestFault){.signal = signal->signal, .code = signal->code, .address = signal->address,
                                     .precise = signal->precise};
     }
     windows_guest_safe_point(thread_of_state(state), &regs, signal ? &fault : NULL);
