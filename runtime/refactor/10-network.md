@@ -664,7 +664,9 @@ the live instance, and a restored instance asks again. It is in the shared memor
 
 **Upstream connections.** Each exchange over TCP still opens its own connection (through a proxy:
 the CONNECT and its handshake). Keeping one connection to each upstream and pipelining queries on
-it (RFC 7766) is designed below ("Reusing the upstream connection") and not built.
+it (RFC 7766) is designed below ("Reusing the upstream connection") and not built. The query and
+its length prefix go out in one write, so an exchange does not wait 40 ms for a delayed ACK
+(Nagle).
 
 ### Reusing the upstream connection (designed, not built)
 

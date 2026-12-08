@@ -2012,9 +2012,17 @@ static int64_t dns_exchange(const GuestSockets *sockets, SocketObject *socket,
             }
         }
     }
+    // The query and its length in one write: written apart, the second part waits (Nagle) for the
+    // ACK of the first, which the server delays, as it waits for the whole query (40 ms on Linux).
     uint8_t prefix[2] = {(uint8_t)(size >> 8), (uint8_t)size};
-    if (!error) error = exchange_io(sockets, socket, handle, prefix, sizeof(prefix), 1);
-    if (!error) error = exchange_io(sockets, socket, handle, (uint8_t *)query, size, 1);
+    uint8_t *framed = error ? NULL : kernel_call_alloc(2 + size);
+    if (!error && !framed) error = -LINUX_ENOMEM;
+    if (!error) {
+        memcpy(framed, prefix, 2);
+        memcpy(framed + 2, query, size);
+        error = exchange_io(sockets, socket, handle, framed, 2 + size, 1);
+    }
+    kernel_call_free(framed);
     if (!error) error = exchange_io(sockets, socket, handle, prefix, sizeof(prefix), 0);
     size_t length = (size_t)prefix[0] << 8 | prefix[1];
     if (!error && length > capacity) error = -LINUX_EMSGSIZE;
