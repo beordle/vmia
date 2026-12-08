@@ -20,7 +20,7 @@ static uint32_t remove_dead_puts(IrBlock *b) {
     if (!overwritten) return 0;
     for (uint32_t i = b->nops; i-- > 0;) {
         IrOp *op = &b->ops[i];
-        if (ir_op_exits(op) || (op->op == IR_CALL && helper_reads_state(op))) {
+        if (ir_op_exits(op) || ((op->op == IR_CALL || op->op == IR_CALL_IF) && helper_reads_state(op))) {
             memset(overwritten, 0, size);
             continue;
         }
@@ -49,7 +49,7 @@ static int has_effect(const IrOp *op) {
     switch ((IrOpcode)op->op) {
     case IR_PUT: case IR_LOAD: case IR_STORE: case IR_ATOMIC_RMW: case IR_CMPXCHG: case IR_EXIT_IF:
     case IR_LOAD_STATE: case IR_STORE_STATE: return 1;
-    case IR_CALL: {
+    case IR_CALL: case IR_CALL_IF: {
         const IrHelper *helper = (const IrHelper *)(uintptr_t)op->imm;
         return !helper || (helper->effects & (IR_HELPER_WRITES_STATE | IR_HELPER_WRITES_SCRATCH));
     }
