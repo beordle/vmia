@@ -220,15 +220,18 @@ static int fs_describe_file(void *opaque, const GuestFdResource *file, char *out
     return fs_describe(opaque, (KernelFsNode){.handle = file->handle}, out, cap);
 }
 
+// A host directory, as on every host (refactor/29-host-files.md, section 6): the restoring worker
+// binds whichever directory it is given there, on this host or on Linux or Windows, so the snapshot
+// names this one (the launcher's, whose path the worker does not have) only to say where it came
+// from. The files open in it are still checked one by one as they open again.
 static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
-    const ProxyFs *fs = opaque;
     KernelStat status;
     int error = fs_stat(opaque, ROOT_NODE, "", 0, &status);
     if (error) return error;
-    strcpy(out->kind, "darwin-dir");
-    snprintf(out->identity, sizeof(out->identity), "%llu:%llu",
+    strcpy(out->kind, "dir");
+    snprintf(out->identity, sizeof(out->identity), "device %llu, inode %llu",
              (unsigned long long)status.dev, (unsigned long long)status.ino);
-    out->rebind = fs->mount == TMP_MOUNT;
+    out->rebind = 1;
     return 0;
 }
 

@@ -48,6 +48,9 @@ const char *darwin_worker_start(WorkerSpec *spec, DebugOptionTables tables) {
     linux_trace_set_mask(linux_trace_parse(spec->trace));
     settings.egress = spec->egress;
     settings.dns = spec->dns;
+    char *remap;
+    if (run_strings_remap(&spec->remap, &remap)) return "out of memory";
+    settings.remap = remap; // the process's, for its life
     darwin_guest_set_settings(&settings);
     return NULL;
 }

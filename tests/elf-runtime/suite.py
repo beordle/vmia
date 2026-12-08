@@ -470,10 +470,10 @@ def check_tmux_session(command, timeout):
 
 
 def start_instance(launcher, root, control, supervisors, home=None, serial=()):
-    """An instance that several runs share, which only macOS's launcher starts. One is reached by
-    its name, which macOS's instances do not have yet (refactor/31-cli.md, section 7, step 4): the
-    case is skipped until they do."""
-    raise BackendUnavailable('macOS instances have no names yet: runs cannot share one')
+    """An instance that several runs share, which only macOS's launcher starts. The runs after the
+    first join it by its name with `vmia exec`, which macOS's vmia does not have yet
+    (refactor/31-cli.md, section 7, step 4): the case is skipped until it does."""
+    raise BackendUnavailable('macOS has no vmia exec yet: runs cannot share an instance')
 
 
 def clean_instances(supervisors):

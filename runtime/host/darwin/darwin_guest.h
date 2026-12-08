@@ -106,12 +106,14 @@ int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, 
 // What the worker was started with, from its RunSpec: the guest's standard streams (host
 // descriptors; -1: closed), which are the worker's own 0, 1 and 2 in macOS's and not in iOS's,
 // whose worker is a library in another program's process; its egress setting and DNS rules
-// (core/net/egress.h; NULL: direct, and the setting's default). Set once, before
-// darwin_guest_init; `settings` must stay valid. Without it, the streams are 0, 1 and 2 and the
-// egress is direct.
+// (core/net/egress.h; NULL: direct, and the setting's default); and the mounts a restore takes
+// whatever its snapshot recorded (--remap: KernelSnapshotRestore.remap; NULL: none). Set once,
+// before darwin_guest_init; `settings` must stay valid. Without it, the streams are 0, 1 and 2,
+// the egress is direct and nothing is remapped.
 typedef struct {
     int streams[3];
     const char *egress, *dns;
+    const char *remap;
 } DarwinGuestSettings;
 void darwin_guest_set_settings(const DarwinGuestSettings *settings);
 // The guest's terminal sent `signal` (a Linux signal: SIGWINCH as its size changed, SIGINT for a
@@ -119,15 +121,37 @@ void darwin_guest_set_settings(const DarwinGuestSettings *settings);
 // (kernel_signal_from_terminal, without a terminal to test the foreground group by). From any
 // thread, and from a signal handler.
 void darwin_guest_terminal_signal(int signal);
-// The worker has a checkpoint channel (process.h, WORKER_CHECKPOINT_FD): the process keeps to what a
-// snapshot can hold (no fork, its standard streams as files a snapshot records, a named CPU
-// baseline), whichever memory it is in (window_memory.h). Set once, before darwin_guest_init.
+// The process can be snapshotted (its instance has a name: process.h, WORKER_CONTROL_FD) or was
+// restored from one: it keeps to what a snapshot can record (its standard streams as files a
+// snapshot records, a named CPU baseline), whichever memory it is in (window_memory.h). It may fork;
+// a snapshot is refused while the instance has another process (core/snapshot/snapshot.h). Set
+// once, before darwin_guest_init.
 void darwin_guest_set_checkpointable(void);
 int darwin_guest_checkpointable(void);
 void darwin_guest_checkpoint_save(KernelSnapshotSave *save);
 void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore);
 int darwin_guest_checkpoint_restored(void);
 void darwin_guest_checkpoint_rejected(void);
+
+// What the engine that runs the process's guest code gives a snapshot of it: what it keeps of a
+// thread outside its KernelTask (KernelSnapshotSave.thread_state; `host` is `context`), the
+// process's memory as core sees it, its heap (brk: NULL where darwin_guest.c keeps it, as for the
+// AArch64 engine), and the CPU the guest is shown and the instruction set it is held to, which stay
+// where they are while the process runs.
+typedef struct {
+    void (*thread_state)(void *context, KernelTask *task, uint64_t *tls, uint64_t *clear_child_tid);
+    MmSpace (*memory)(void *context);
+    void (*heap)(void *context, uint64_t *start, uint64_t *brk);
+    const GuestCpuModel *cpu;
+    const GuestIsaPolicy *isa;
+    void *context;
+} DarwinSnapshotEngine;
+// Answers, on a host thread of its own, the commands the supervisor hands over `control` (the
+// worker's WORKER_CONTROL_FD, process.h; core/instance/control.h): snapshot and snapshot-exit, of
+// the process `engine` runs, through core/snapshot; the client publishes the snapshot, and
+// snapshot-exit then ends the process with status 0. `engine` must stay valid. 0, or an errno
+// when the thread cannot start.
+int darwin_guest_serve_control(int control, const DarwinSnapshotEngine *engine);
 // The process's first program, prepared (core/task/program.h): argv[0] through the mount table.
 // Returns 0 or a negative Linux errno; the caller releases `program` either way.
 int darwin_guest_first_program(size_t argc, char *const argv[], size_t envc, char *const envp[],

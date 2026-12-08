@@ -17,10 +17,14 @@ const char *fixed_native_install(DarwinGuestSpace *space, const ElfImage *progra
                                  const char *path, size_t argc, char **argv, size_t envc, char **envp,
                                  GuestAddress *sp, GuestAddress *entry);
 
-// Runs the guest; registers this backend's ExecHooks (core/task/exec_hooks.h).
+// Runs the guest; registers this backend's ExecHooks (core/task/exec_hooks.h). With `control`
+// (the worker's WORKER_CONTROL_FD, else -1), the process answers the commands its supervisor hands
+// it there: snapshots (darwin_guest_serve_control).
 int fixed_native_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entry,
-                     pthread_mutex_t *lock, int diagnostic_fd, int trace, int checkpoint);
-int fixed_native_restore(DarwinGuestSpace *space, pthread_mutex_t *lock, int diagnostic_fd, int trace, int image);
+                     pthread_mutex_t *lock, int diagnostic_fd, int trace, int control);
+// The same for a process restored from the snapshot `image`.
+int fixed_native_restore(DarwinGuestSpace *space, pthread_mutex_t *lock, int diagnostic_fd, int trace, int image,
+                         int control);
 
 void fixed_native_reset(DarwinGuestSpace *space);
 // The address space of the guest process whose memory `process` runs in.

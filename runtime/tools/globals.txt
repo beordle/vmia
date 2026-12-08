@@ -46,11 +46,10 @@ engine/shadow/x86_64_gdb.c description host  the debugger's target description, 
 engine/shadow/share.c renumbered host  scratch of an export of the shared index, under its lock
 host/linux/broker.c broker host  this process's connection to the instance's broker
 host/linux/broker.c channel host  this process's connection to the instance's broker
-host/linux/broker.c control_clients host  the broker's connections to the instance's control socket
+host/linux/broker.c control_clients host  the broker's connections to the instance's control socket (PosixControlClients), each until its line is whole
 host/linux/broker.c control_pair host  the broker's end of the control socket pair
 host/linux/broker.c dials host  the connections the broker dials for the instance's members
 host/linux/broker.c inprocess_wake host  the in-process broker thread's wake
-host/linux/broker.c order host  the order the broker polls its descriptors in
 host/linux/broker.c pollers host  the broker's poll set
 host/linux/broker.c role instance  the instance broker role (core/instance/broker_role.h), in the broker process or the one host process that runs it as a thread
 host/linux/broker.c stop_host host  how the in-process broker stops its host process as a job

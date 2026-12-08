@@ -74,7 +74,9 @@ that it can resume on another machine: the default is the best named baseline th
 (`x86-64-v3-crypto` on most machines), and of a guest started with `--cpu host` `vmia snapshot`
 needs `--same-cpu`. Without `--exit` the process runs on after the snapshot. When no snapshot can
 be taken, `vmia snapshot` says why (`no snapshot: ...`), exits 1, and the process runs on. The
-same file restores in the Windows x64 worker (`runtime/refactor/11-snapshot.md`, "跨主机迁移").
+same file restores in the Windows x64 worker, and in macOS's x86-64 worker (Rosetta; compiled
+only: `tests/migrate/hosts.sh` carries one between hosts by hand) (`runtime/refactor/11-snapshot.md`,
+"跨主机迁移").
 
 ### Options of `vmia run`
 
@@ -162,8 +164,8 @@ those.
 | `third_party/` | upstream code vendored unchanged, each with an `UPSTREAM.txt` saying where from and how to update it: zstd's decoder, Mbed TLS, a subset of SoftFloat 3e (`arch/x86_64`'s x87), xterm.js (the page's terminal) | be edited: its own unit beside it includes it |
 
 The command line is one program on every host (`runtime/refactor/31-cli.md`). macOS's `vmia`
-(`host/darwin/launch.c`) does not have named instances (`--name`, so `exec`, `snapshot`, `stop`),
-`--upper` (so `vmia shell`), images or `--gui` yet; it says so and exits.
+(`host/darwin/launch.c`) has named instances (`--name`, `ps`, `stop`, `snapshot`, `device`), but not
+`vmia exec`, `--upper` (so `vmia shell`), images or `--gui` yet; it says so and exits.
 
 `runtime/sources.txt` lists every compilation unit; a new `.c` file must be added there.
 `tools/check_layout.sh` enforces the include directions above.
