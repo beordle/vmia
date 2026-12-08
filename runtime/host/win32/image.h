@@ -39,9 +39,9 @@ typedef struct {
     // Reserves (MEM_RESERVE) `size` bytes for a fixed-address image (ET_EXEC) whose first page is
     // guest address `low`: returns where that page is on the host, or NULL when the image cannot
     // be placed. An address other than `low` lies inside a reservation the worker owns, which
-    // GuestMemory.fixed_backing maps and which the image only decommits when it goes. Without the
-    // hook a fixed image is reserved at its own address.
-    unsigned char *(*place_fixed)(uint64_t low, size_t size);
+    // GuestMemory.fixed_backing of `memory`, the image's, maps and which the image only decommits
+    // when it goes. Without the hook a fixed image is reserved at its own address.
+    unsigned char *(*place_fixed)(GuestMemory *memory, uint64_t low, size_t size);
     // Fills in a new vDSO page (core/task/vdso.h), such as its clock, before it gets its protection.
     void (*prepare_vdso)(void *page, size_t size);
     // The instance whose processes share program images (core/task/image.h); NULL: each process

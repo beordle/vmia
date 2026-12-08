@@ -7,14 +7,6 @@
 #include "core/event/pipe.h"
 #include "core/net/socket.h"
 
-// The locks windows_events_init releases around a wait: the ARM64 worker's own process lock, until
-// it takes the dispatcher's KernelLocks (refactor/02-context.md, 2.8).
-typedef struct {
-    SRWLOCK *fd_lock;
-    SRWLOCK *memory_lock;
-} LegacyLocks;
-
-static LegacyLocks legacy_locks;
 static KernelEpollRegistry win_epoll;
 
 struct KernelEpollRegistry *windows_events_registry(void) { return &win_epoll; }
@@ -33,18 +25,6 @@ uint32_t windows_events_poll_ready(uintptr_t handle, unsigned kind) {
     if (entry.revents & (POLLERR | POLLNVAL)) ready |= GUEST_EVENT_ERR;
     if (entry.revents & POLLHUP) ready |= GUEST_EVENT_HUP | GUEST_EVENT_IN | GUEST_EVENT_RDHUP;
     return guest_poll_with_normal(ready);
-}
-
-static void legacy_unlock(void *ctx) {
-    LegacyLocks *l = ctx;
-    if (l->fd_lock) ReleaseSRWLockExclusive(l->fd_lock);
-    if (l->memory_lock) ReleaseSRWLockShared(l->memory_lock);
-}
-
-static void legacy_lock(void *ctx) {
-    LegacyLocks *l = ctx;
-    if (l->memory_lock) AcquireSRWLockShared(l->memory_lock);
-    if (l->fd_lock) AcquireSRWLockExclusive(l->fd_lock);
 }
 
 static int win_is_host_socket(GuestFdResource resource, uintptr_t *out_sock) {
@@ -74,7 +54,7 @@ static void on_file_destroy_cb(const GuestFileDescription *file) {
     kernel_epoll_on_file_destroy(&win_epoll, file);
 }
 
-void windows_events_init_hooks(GuestFdTable *files, KernelBlockHooks hooks) {
+void windows_events_init(GuestFdTable *files, KernelBlockHooks hooks) {
     KernelHostPollOps host_poll = {
         .is_host_socket = win_is_host_socket,
         .poll_other = win_poll_other,
@@ -83,16 +63,6 @@ void windows_events_init_hooks(GuestFdTable *files, KernelBlockHooks hooks) {
     };
     kernel_epoll_registry_init(&win_epoll, files, hooks, host_poll);
     files->on_file_destroy = on_file_destroy_cb;
-}
-
-void windows_events_init(GuestFdTable *files, SRWLOCK *fd_lock, SRWLOCK *memory_lock) {
-    legacy_locks = (LegacyLocks){.fd_lock = fd_lock, .memory_lock = memory_lock};
-    KernelBlockHooks hooks = {
-        .unlock_before_sleep = legacy_unlock,
-        .lock_after_sleep = legacy_lock,
-        .ctx = &legacy_locks,
-    };
-    windows_events_init_hooks(files, hooks);
 }
 
 void windows_events_notify(void) {

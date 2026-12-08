@@ -39,12 +39,12 @@ DWORD windows_image_data_protection(unsigned permissions) {
 // own guest address, anything else where core/mm/mm.h's layout puts it (`hint`: MM_ARENA_PROGRAMS
 // for the program, 0 for the rest). *placed is set when the host
 // address is not the guest address (WindowsLoader.place_fixed).
-static unsigned char *reserve_image(const WindowsLoader *loader, const WindowsImage *image, const ElfImage *plan,
+static unsigned char *reserve_image(const WindowsLoader *loader, WindowsImage *image, const ElfImage *plan,
                                     uint64_t hint, uint64_t low, size_t size, unsigned char **placed) {
     *placed = NULL;
     if (!plan->fixed) return windows_guest_alloc(&image->memory, hint, size, MEM_RESERVE, PAGE_NOACCESS);
     unsigned char *host = loader->place_fixed
-        ? loader->place_fixed(low, size)
+        ? loader->place_fixed(&image->memory, low, size)
         : VirtualAlloc((void *)(uintptr_t)low, size, MEM_RESERVE, PAGE_NOACCESS);
     if (host && (uintptr_t)host != low) {
         if (!loader->place_fixed) {

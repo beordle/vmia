@@ -61,10 +61,10 @@ enum { KERNEL_RESTART_EXCLUSIVE = -0x7fff };
 
 typedef enum {
     // The host takes its own locks around system calls; the dispatcher takes none and
-    // kernel_block_begin releases nothing. A zeroed KernelProcess is in this mode, which is how
-    // the worker that has not adopted KernelLocks yet runs (Windows ARM64).
+    // kernel_block_begin releases nothing. A zeroed KernelProcess is in this mode. No worker runs
+    // in it any more; the core unit tests do (a stub host that locks for itself).
     KERNEL_LOCKS_HOST,
-    // Classes take, each for the whole call (the Linux x86-64, Windows x64 and macOS workers):
+    // Classes take, each for the whole call (every worker):
     //   mm       read for MM_READ and SIGNAL; write for MM_WRITE and ALL
     //   files    read for PATH and FILE; write for FD, MM_WRITE and ALL
     //   signals  SIGNAL and ALL
