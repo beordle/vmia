@@ -20,7 +20,7 @@ static RootfsNode node_at(const ProxyFs *fs, KernelFsNode node) {
 static int call(const ProxyFs *fs, enum RootfsQuery query, KernelFsNode dir, const char *path, uint64_t flags,
                 uint32_t mode, RootfsReply *reply, int *file) {
     RootfsRequest request = {.query = query, .nodes = {node_at(fs, dir), {-1, fs->mount}}, .paths = {path, ""},
-                             .flags = flags, .mode = mode, .socket = -1};
+                             .flags = flags, .mode = mode};
     int unused;
     return -rootfs_call(fs->channel, &request, reply, file ? file : &unused);
 }
@@ -132,7 +132,7 @@ static int fs_unlink(void *opaque, KernelFsNode dir, const char *path, int remov
 static int two_paths(const ProxyFs *fs, enum RootfsQuery query, KernelFsNode from, const char *from_path,
                      KernelFsNode to, const char *to_path, uint64_t flags) {
     RootfsRequest request = {.query = query, .nodes = {node_at(fs, from), node_at(fs, to)},
-                             .paths = {from_path, to_path}, .flags = flags, .socket = -1};
+                             .paths = {from_path, to_path}, .flags = flags};
     RootfsReply reply;
     int file;
     return -rootfs_call(fs->channel, &request, &reply, &file);
@@ -152,7 +152,7 @@ static int fs_symlink(void *opaque, const char *target, KernelFsNode dir, const 
     (void)owner; // kept by the file system above it (core/fs/hostfs.h)
     const ProxyFs *fs = opaque;
     RootfsRequest request = {.query = ROOTFS_SYMLINK, .nodes = {node_at(fs, dir), {-1, fs->mount}},
-                             .paths = {path, target}, .socket = -1};
+                             .paths = {path, target}};
     RootfsReply reply;
     int file;
     return -rootfs_call(fs->channel, &request, &reply, &file);
@@ -168,7 +168,7 @@ static int fs_chown(void *opaque, KernelFsNode dir, const char *path, uint32_t u
     const ProxyFs *fs = opaque;
     RootfsRequest request = {.query = ROOTFS_CHOWN, .nodes = {node_at(fs, dir), {-1, fs->mount}},
                              .paths = {path, ""}, .flags = nofollow != 0, .mode = mode,
-                             .owner = {.uid = uid, .gid = gid}, .socket = -1};
+                             .owner = {.uid = uid, .gid = gid}};
     RootfsReply reply;
     int file;
     return -rootfs_call(fs->channel, &request, &reply, &file);
@@ -178,8 +178,7 @@ static int fs_utimens(void *opaque, KernelFsNode dir, const char *path, const Ke
                       int nofollow) {
     const ProxyFs *fs = opaque;
     RootfsRequest request = {.query = ROOTFS_TIMES, .nodes = {node_at(fs, dir), {-1, fs->mount}},
-                             .paths = {path, ""}, .flags = nofollow != 0, .times = {times[0], times[1]},
-                             .socket = -1};
+                             .paths = {path, ""}, .flags = nofollow != 0, .times = {times[0], times[1]}};
     RootfsReply reply;
     int file;
     return -rootfs_call(fs->channel, &request, &reply, &file);
@@ -287,8 +286,7 @@ static int record_read(void *opaque, KernelFsNode dir, const char *path, KernelO
 static int record_write(void *opaque, KernelFsNode dir, const char *path, const KernelOwner *record) {
     const ProxyFs *fs = opaque;
     RootfsRequest request = {.query = ROOTFS_RECORD_WRITE, .nodes = {node_at(fs, dir), {-1, fs->mount}},
-                             .paths = {path, ""}, .flags = !record, .owner = record ? *record : (KernelOwner){0},
-                             .socket = -1};
+                             .paths = {path, ""}, .flags = !record, .owner = record ? *record : (KernelOwner){0}};
     RootfsReply reply;
     int file;
     return -rootfs_call(fs->channel, &request, &reply, &file);
@@ -317,7 +315,7 @@ static int record_create(void *opaque, KernelFsNode dir, const char *path, uint3
     if (out) *out = (KernelOpened){0};
     RootfsRequest request = {.query = ROOTFS_CREATE, .nodes = {node_at(fs, dir), {-1, fs->mount}}, .paths = {path, ""},
                              .flags = kflags & ~(uint64_t)KOPEN_CLOEXEC, .mode = mode, .owner = *record,
-                             .stage = stage, .socket = -1};
+                             .stage = stage};
     RootfsReply reply;
     int fd;
     int error = -rootfs_call(fs->channel, &request, &reply, &fd);
@@ -352,7 +350,7 @@ int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, KernelFiles *files
     for (unsigned mount = 0; mount < count; ++mount) {
         RootfsReply reply = {0};
         int unused;
-        RootfsRequest request = {.query = ROOTFS_MOUNTS, .nodes = {{-1, 0}, {-1, 0}}, .flags = mount, .socket = -1};
+        RootfsRequest request = {.query = ROOTFS_MOUNTS, .nodes = {{-1, 0}, {-1, 0}}, .flags = mount};
         if (rootfs_call(channel, &request, &reply, &unused)) return -LINUX_EIO;
         count = reply.mounts.count;
         if (!count || count > ROOTFS_MOUNT_MAX) return -LINUX_EIO;

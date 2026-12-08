@@ -21,8 +21,7 @@
 #define ROOTFS_PATH_MAX KERNEL_PATH_MAX
 
 // What a request asks. The file system queries are KernelFsOps calls (core/fs/fs.h) and the calls on
-// an open file that the sandbox keeps from the worker; the socket queries serve the guest's Unix
-// socket names (local_namespace.h).
+// an open file that the sandbox keeps from the worker.
 enum RootfsQuery {
     ROOTFS_MOUNTS,   // flags: a mount's index; the reply says how many there are, and that one's prefix and flags
     ROOTFS_OPEN,     // node, path, flags (KOPEN_*), mode: the open file in the reply's descriptor
@@ -61,12 +60,6 @@ enum RootfsQuery {
     // request's owner (the record), stage. A regular file comes back as the reply's descriptor; the
     // reply's outcome is KERNEL_HOSTFS_STAGES when the launcher must stage and was not let.
     ROOTFS_CREATE,
-    ROOTFS_SOCKET_BIND,    // node, path, the socket
-    ROOTFS_SOCKET_CONNECT, // node, path, the socket
-    ROOTFS_SOCKET_UNLINK,  // node, path
-    ROOTFS_SOCKET_NAME,    // path: the host path a guest socket is bound to
-    ROOTFS_SOCKET_BIND_INODE,    // guest sockaddr, inode key, socket
-    ROOTFS_SOCKET_CONNECT_INODE, // guest sockaddr, inode key, socket
     ROOTFS_QUERY_COUNT,
 };
 
@@ -102,12 +95,10 @@ typedef struct {
     KernelTimespec times[2];
     KernelOwner owner; // ROOTFS_RECORD_WRITE, ROOTFS_CHOWN (uid and gid), ROOTFS_CREATE
     int stage;         // ROOTFS_CREATE (KERNEL_HOSTFS_STAGE_*)
-    int socket; // ROOTFS_SOCKET_BIND and ROOTFS_SOCKET_CONNECT; -1 otherwise
 } RootfsRequest;
 
 typedef struct {
-    // A Linux errno for the file system queries, a host errno for the socket queries (socket.c
-    // translates those itself), as a positive number; 0 on success.
+    // A Linux errno, as a positive number; 0 on success.
     int error;
     // ROOTFS_OPEN_WHOLE and ROOTFS_STAT_WHOLE without an error: 0 for the answer, else
     // KERNEL_FS_WALK or KERNEL_FS_LINK (the link's target in `path`). ROOTFS_CREATE: 0, or
@@ -116,7 +107,7 @@ typedef struct {
     union {
         KernelStat stat;
         KernelStatfs statfs;
-        char path[ROOTFS_PATH_MAX]; // READLINK, DESCRIBE and SOCKET_NAME, NUL-terminated
+        char path[ROOTFS_PATH_MAX]; // READLINK and DESCRIBE, NUL-terminated
         struct {
             int has; // 1 with `owner`, 0 when the file has none
             KernelOwner owner;
@@ -129,8 +120,8 @@ typedef struct {
     };
 } RootfsReply;
 
-// The host errno of a negative Linux errno from a path lookup, for the socket queries and the other
-// callers that speak the host's errnos. Linux and Darwin share the numbers up to ERANGE.
+// The host errno of a negative Linux errno from a path lookup, for the callers that speak the
+// host's errnos. Linux and Darwin share the numbers up to ERANGE.
 int rootfs_host_error(int error);
 
 // ---- The worker's side --------------------------------------------------------------------------
@@ -142,7 +133,6 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
 
 // ---- The launcher's side ------------------------------------------------------------------------
 
-typedef struct LocalNamespace LocalNamespace;
 typedef struct InstanceJobs InstanceJobs;
 
 typedef struct {
@@ -181,15 +171,7 @@ int rootfs_answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
 // Whether directory `node` is one of mount node.mount, as rootfs_answer needs of the nodes it is
 // given. Returns 0 or a negative Linux errno.
 int rootfs_check_node(const Rootfs *fs, RootfsNode node);
-// The guest path a socket at `path` below `node` is known by: its parent directory as the mount
-// resolves it, and its name. Returns 0 or a host errno.
-int rootfs_socket_key(const Rootfs *fs, RootfsNode node, const char *path, char key[ROOTFS_PATH_MAX]);
-// Whether something is at `path` below `node`, not following a final symbolic link. Returns 0 or
-// a host errno.
-int rootfs_exists(const Rootfs *fs, RootfsNode node, const char *path);
-
-// Answers one request waiting on `channel`: a file system or socket query, or a job call
-// (instance_jobs.h).
-void rootfs_serve(const Rootfs *fs, int channel, LocalNamespace *local, InstanceJobs *jobs);
+// Answers one request waiting on `channel`: a file system query, or a job call (instance_jobs.h).
+void rootfs_serve(const Rootfs *fs, int channel, InstanceJobs *jobs);
 
 #endif

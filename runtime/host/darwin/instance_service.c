@@ -10,14 +10,10 @@
 #include <unistd.h>
 
 int instance_service_init(InstanceService *service, const RootfsConfig *rootfs, const char *scratch,
-                          const char *sockets, int sockets_optional, const HostSerialConfig *serial,
-                          const char *egress) {
+                          const HostSerialConfig *serial, const char *egress) {
     *service = (InstanceService){.jobs = {.events = -1, .shared_fd = -1}, .broker = {-1, -1}, .stop = {-1, -1}};
     if (rootfs_init(&service->root, rootfs, scratch)) return errno;
-    int error = 0;
-    service->local_ready = !local_namespace_init(&service->local, sockets);
-    if (!service->local_ready && !sockets_optional) error = errno;
-    if (!error) error = instance_jobs_init(&service->jobs, egress);
+    int error = instance_jobs_init(&service->jobs, egress);
     service->jobs.serial = serial;
     if (!error && socketpair(AF_UNIX, SOCK_DGRAM, 0, service->broker)) error = errno;
     for (int end = 0; !error && end < 2; ++end)
@@ -32,8 +28,6 @@ void instance_service_destroy(InstanceService *service) {
         if (service->broker[end] >= 0) close(service->broker[end]);
         service->broker[end] = -1;
     }
-    if (service->local_ready) local_namespace_destroy(&service->local);
-    service->local_ready = 0;
     rootfs_destroy(&service->root);
 }
 
@@ -54,8 +48,7 @@ void instance_service_step(InstanceService *service, const struct pollfd *ready,
         if (ready[1 + i].revents) instance_jobs_dial_step(&service->jobs, service->dials[i].socket);
     instance_jobs_reap(&service->jobs);
     if (count && (ready[0].revents & POLLIN))
-        rootfs_serve(&service->root, service->broker[0], service->local_ready ? &service->local : NULL,
-                     &service->jobs);
+        rootfs_serve(&service->root, service->broker[0], &service->jobs);
 }
 
 // ---- The thread transport ---------------------------------------------------------------------

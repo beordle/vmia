@@ -77,7 +77,7 @@ flowchart LR
 1. 由宿主可跨进程共享的资源承载（宿主管道、宿主文件、共享内存），或者
 2. 由实例服务持有，进程经 `Instance` 接口访问。
 
-今天已经存在的实例服务：macOS 的 supervisor（`macos/instance.c` 加 `core/job_control.c`）提供进程组和会话；rootfs 代理提供文件访问；`macos/local_namespace.c` 提供 Unix 域 socket 名字空间。它们目前是三套各不相同的 IPC，阶段 7 把它们收敛到一个接口之下。
+今天已经存在的实例服务：macOS 的 supervisor（`macos/instance.c` 加 `core/job_control.c`）提供进程组和会话；rootfs 代理提供文件访问。Unix 域 socket 的名字空间已在实例共享内存里（14-unix-sockets.md），每个宿主相同。
 
 这条规则直接决定了几个设计：
 

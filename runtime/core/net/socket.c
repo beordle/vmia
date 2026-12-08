@@ -116,9 +116,6 @@ typedef struct {
     int64_t tcp_lifetime;
     _Atomic int tcp_attached;
     _Atomic uint32_t dial_taken; // the dial whose connection this process's host socket is (KernelSocketDial)
-#ifndef _WIN32
-    char local_name[GUEST_UNIX_PATH + 1];
-#endif
 } SocketObject;
 
 static int linux_error(int error) {
@@ -138,9 +135,6 @@ int guest_socket_kernel(GuestFdResource resource) {
     KernelStat stat;
     return resource.kind == GUEST_FILE_KERNEL && resource.ops && resource.ops->stat &&
            !resource.ops->stat(resource.metadata, &stat) && (stat.mode & 0170000u) == 0140000u;
-}
-int guest_socket_is_local(GuestFdResource resource) {
-    return guest_socket_resource(resource) && ((SocketObject *)resource.metadata)->family == LINUX_AF_UNIX;
 }
 static int tcp_sync_transport(SocketObject *socket);
 static int tcp_activate_transport(SocketObject *socket);
@@ -372,30 +366,7 @@ int guest_socket_linger_write(const GuestSockets *sockets, const uint64_t args[6
 }
 
 static int write_address(const GuestSockets *sockets, uint64_t buffer, uint64_t length, uint32_t capacity,
-                         const struct sockaddr_storage *native, const char *local_name) {
-#ifndef _WIN32
-    if (native->ss_family == AF_UNIX) {
-        const struct sockaddr_un *in = (const void *)native;
-        char translated[GUEST_UNIX_PATH] = {0};
-        if ((!local_name || !*local_name) && in->sun_path[0] &&
-            memchr(in->sun_path, 0, sizeof(in->sun_path)) && sockets->local_path)
-            sockets->local_path(GUEST_LOCAL_NAME, -1, in->sun_path, translated);
-        const char *name = local_name && *local_name ? local_name : translated;
-        unsigned char bytes[2 + GUEST_UNIX_PATH + 1] = {LINUX_AF_UNIX, 0};
-        if (name[0] == '@') {
-            size_t n = strlen(name + 1);
-            if (n >= GUEST_UNIX_PATH) n = GUEST_UNIX_PATH - 1;
-            bytes[2] = 0;
-            memcpy(bytes + 3, name + 1, n);
-            return write_output(sockets, buffer, length, capacity, bytes, (uint32_t)(3 + n));
-        }
-        size_t size = *name ? strlen(name) + 1 : 0;
-        memcpy(bytes + 2, name, size);
-        return write_output(sockets, buffer, length, capacity, bytes, (uint32_t)(2 + size));
-    }
-#else
-    (void)local_name;
-#endif
+                         const struct sockaddr_storage *native) {
     unsigned char bytes[LINUX_INET6_BYTES] = {0};
     uint16_t family;
     uint32_t size;
@@ -769,12 +740,12 @@ int guest_socket_wrap_native(const GuestSockets *sockets, uintptr_t handle, unsi
     int fd = (int)handle;
     struct sockaddr_storage ss;
     socklen_t slen = sizeof(ss);
-    unsigned family = LINUX_AF_UNIX;
-    if (getsockname(fd, (struct sockaddr *)&ss, &slen) == 0) {
-        if (ss.ss_family == AF_INET) family = LINUX_AF_INET;
-        else if (ss.ss_family == AF_INET6) family = LINUX_AF_INET6;
-        else family = LINUX_AF_UNIX;
+    // Internet sockets only: the guest's AF_UNIX sockets are the instance's (core/net/unix_socket.h).
+    if (getsockname(fd, (struct sockaddr *)&ss, &slen) || (ss.ss_family != AF_INET && ss.ss_family != AF_INET6)) {
+        close(fd);
+        return -LINUX_EOPNOTSUPP;
     }
+    unsigned family = ss.ss_family == AF_INET ? LINUX_AF_INET : LINUX_AF_INET6;
     int stype = SOCK_STREAM;
     socklen_t tlen = sizeof(stype);
     (void)getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &tlen);
@@ -838,21 +809,6 @@ static int make_socket(const GuestSockets *sockets, uint32_t family, uint32_t ty
                       ((type & GUEST_EVENT_CLOEXEC) ? KOPEN_CLOEXEC : 0);
         return kernel_netlink_create(sockets->files, (int)protocol, of);
     }
-#ifndef _WIN32
-    if (family == LINUX_AF_UNIX && sockets->local_path) {
-        unsigned kind = type & ~(GUEST_EVENT_NONBLOCK | GUEST_EVENT_CLOEXEC);
-        if (kind != LINUX_STREAM && kind != LINUX_DGRAM && kind != 5u /* SOCK_SEQPACKET */) return -94;
-        if (protocol) return -93;
-        int native_kind = (kind == LINUX_DGRAM || kind == 5u) ? SOCK_DGRAM : SOCK_STREAM;
-        NativeSocket handle = socket(AF_UNIX, native_kind, 0);
-        if (handle != BAD_SOCKET && kind == 5u) {
-            int sz = 262144;
-            (void)setsockopt(handle, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
-            (void)setsockopt(handle, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
-        }
-        return handle == BAD_SOCKET ? -linux_error(net_error()) : install_socket(sockets, handle, type, family, kind == 5u ? LINUX_DGRAM : kind);
-    }
-#endif
     if (family != LINUX_AF_INET && family != LINUX_AF_INET6) return -97;
     unsigned kind = type & ~(GUEST_EVENT_NONBLOCK | GUEST_EVENT_CLOEXEC);
     if (kind != LINUX_DGRAM && kind != LINUX_STREAM) return -94;
@@ -861,58 +817,6 @@ static int make_socket(const GuestSockets *sockets, uint32_t family, uint32_t ty
     int error = open_inet_handle(family, kind, &handle);
     return error ? error : install_socket(sockets, handle, type, family, kind);
 }
-
-#ifndef _WIN32
-static int local_path_operation(const GuestSockets *sockets, SocketObject *object, enum GuestLocalOperation op,
-                                const char *name, int abstract) {
-    KernelFiles *files = sockets->kernel_files;
-    if (abstract || !sockets->local_inode || !files)
-        return -linux_error(sockets->local_path(op, object->handle, name, NULL));
-    int bind = op == GUEST_LOCAL_BIND;
-    KernelPath path;
-    int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, name, bind ? KERNEL_PATH_ENTRY : KERNEL_PATH_FOLLOW, &path);
-    if (error) return error;
-    int by_path = sockets->local_by_path ? sockets->local_by_path(path.mount) : path.mount->ops != &kernel_tmpfs_ops;
-    if (!by_path) {
-        KernelStat status;
-        error = kernel_unix_path_node(&path, kernel_files_umask(files), bind, &status);
-        if (!error) {
-            error = -linux_error(sockets->local_inode(op, object->handle, name, status.dev, status.ino));
-            if (error && bind) kernel_unix_path_rollback(&path, &status);
-        }
-    } else {
-        error = -linux_error(sockets->local_path(op, object->handle, name, NULL));
-    }
-    kernel_path_release(&path);
-    return error;
-}
-
-static int local_bind_or_connect(const GuestSockets *sockets, SocketObject *object, GuestOperation op,
-                                 uint64_t address, uint64_t length) {
-    if (length <= 2 || length > 2 + GUEST_UNIX_PATH) return -22;
-    unsigned char bytes[2 + GUEST_UNIX_PATH + 1] = {0};
-    int error = read_value(sockets, address, bytes, (size_t)length);
-    if (error) return error;
-    if (bytes[0] != LINUX_AF_UNIX || bytes[1]) return -97;
-    char abstract_key[GUEST_UNIX_PATH];
-    const char *path = (const char *)bytes + 2;
-    int abstract = !*path;
-    if (abstract) {
-        if (length <= 3) return -95;
-        size_t abs_len = (size_t)length - 3;
-        if (abs_len >= sizeof(abstract_key) - 1) return -36;
-        if (memchr(bytes + 3, 0, abs_len)) return -95;
-        abstract_key[0] = '@';
-        memcpy(abstract_key + 1, bytes + 3, abs_len);
-        abstract_key[1 + abs_len] = '\0';
-        path = abstract_key;
-    }
-    int bind = op == GUEST_BIND;
-    error = local_path_operation(sockets, object, bind ? GUEST_LOCAL_BIND : GUEST_LOCAL_CONNECT, path, abstract);
-    if (!error && bind) strcpy(object->local_name, path);
-    return error;
-}
-#endif
 
 static int poll_handle(NativeSocket handle, short events, int timeout, short *returned) {
     NativePoll query = {.fd = handle, .events = events};
@@ -2726,14 +2630,6 @@ static uint32_t socket_poll(SocketObject *object, uint32_t events) {
     return socket_poll_result(object, events, returned);
 }
 
-uint32_t guest_socket_poll_local_result(GuestFdResource resource, uint32_t events, short returned) {
-    SocketObject *object = resource.metadata;
-    socket_state_lock(object);
-    uint32_t ready = socket_poll_result(object, events, returned);
-    socket_state_unlock(object);
-    return guest_poll_with_normal(ready);
-}
-
 uint32_t guest_socket_poll(GuestFdResource resource, uint32_t events) {
     SocketObject *object = resource.metadata;
     socket_state_lock(object);
@@ -3147,7 +3043,7 @@ static int64_t datagram(const GuestSockets *sockets, SocketObject *socket, const
         size_t count = (size_t)result < size ? (size_t)result : size;
         if (guest_memory_prefix(sockets->memory, buffer, count, GUEST_WRITE) != count) result = -14;
         if (result >= 0 && args[4]) {
-            int error = peer_size ? write_address(sockets, args[4], args[5], capacity, &peer, NULL)
+            int error = peer_size ? write_address(sockets, args[4], args[5], capacity, &peer)
                                   : write_output(sockets, args[4], args[5], capacity, &peer, 0);
             if (error) result = error;
         }
@@ -3319,7 +3215,7 @@ static int64_t inet_socket_message(const GuestSockets *sockets, SocketObject *so
         }
         if (result >= 0 && packet && message.name && peer_size) {
             error = write_address(sockets, message.name, address + offsetof(GuestSocketMessage, name_length),
-                                  capacity, &peer, NULL);
+                                  capacity, &peer);
             if (error) result = error;
         }
         if (result >= 0) {
@@ -4223,7 +4119,7 @@ static int write_endpoint(const GuestSockets *sockets, const SocketObject *socke
                           uint32_t capacity, const KernelNetSockaddr *endpoint) {
     struct sockaddr_storage native;
     if (!native_sockaddr(endpoint, socket->family, &native)) return -LINUX_EINVAL;
-    return write_address(sockets, buffer, length, capacity, &native, NULL);
+    return write_address(sockets, buffer, length, capacity, &native);
 }
 
 static int connect_guest(const GuestSockets *sockets, GuestFdResource resource,
@@ -4302,9 +4198,8 @@ static int connect_host(const GuestSockets *sockets, GuestFdResource resource, c
 static int accept_guest(const GuestSockets *sockets, GuestFdResource resource, const uint64_t args[6]) {
     if (args[3] & ~(uint64_t)(GUEST_EVENT_NONBLOCK | GUEST_EVENT_CLOEXEC)) return -22;
     SocketObject *object = resource.metadata;
-    uint32_t limit = object->family == LINUX_AF_UNIX ? 2 + GUEST_UNIX_PATH + 1 : LINUX_INET6_BYTES;
     uint32_t capacity;
-    int error = args[1] ? output_capacity(sockets, args[2], limit, &capacity) : 0;
+    int error = args[1] ? output_capacity(sockets, args[2], LINUX_INET6_BYTES, &capacity) : 0;
     if (error) return error;
     int64_t deadline = socket_deadline(object, 0, 0);
     NativeSocket listener = object->handle, handle;
@@ -4332,7 +4227,7 @@ static int accept_guest(const GuestSockets *sockets, GuestFdResource resource, c
     socket_after_wait(sockets, object);
     if (handle == BAD_SOCKET) return error;
     kernel_host_ready_refresh(&object->readiness);
-    error = args[1] ? write_address(sockets, args[1], args[2], capacity, &address, NULL) : 0;
+    error = args[1] ? write_address(sockets, args[1], args[2], capacity, &address) : 0;
     if (!error) error = apply_tcp_options(object, handle);
     if (error) { close_socket(handle); return error; }
     int fd = install_socket(sockets, handle, (unsigned)args[3], object->family, LINUX_STREAM);
@@ -4353,31 +4248,8 @@ static int accept_guest(const GuestSockets *sockets, GuestFdResource resource, c
             socket->state->net = accepted;
         }
     }
-#ifndef _WIN32
-    if (fd >= 0 && object->family == LINUX_AF_UNIX) {
-        SocketObject *accepted = guest_fd_get(sockets->files, fd)->metadata;
-        strcpy(accepted->local_name, object->local_name);
-    }
-#endif
     return fd;
 }
-
-#ifndef _WIN32
-// The effective ids of the peer of a connected Unix socket. getpeereid is the BSD interface;
-// Linux reports the same through SO_PEERCRED.
-static int peer_ids(NativeSocket handle, uid_t *uid, gid_t *gid) {
-#ifdef SO_PEERCRED
-    struct ucred peer;
-    socklen_t size = sizeof(peer);
-    if (getsockopt(handle, SOL_SOCKET, SO_PEERCRED, &peer, &size)) return -1;
-    *uid = peer.uid;
-    *gid = peer.gid;
-    return 0;
-#else
-    return getpeereid(handle, uid, gid);
-#endif
-}
-#endif
 
 static int tcp_receive_capacity(NativeSocket handle) {
     int bytes;
@@ -4626,26 +4498,6 @@ static int inet_option(const GuestSockets *sockets, SocketObject *socket, Native
 
 static int socket_option(const GuestSockets *sockets, SocketObject *socket, NativeSocket handle,
                          const uint64_t args[6], int reading) {
-#ifndef _WIN32
-    if (reading && args[1] == LINUX_SOL_SOCKET && args[2] == 17 && socket->family == LINUX_AF_UNIX) {
-        struct { int32_t pid; uint32_t uid, gid; } credentials = {0, UINT32_MAX, UINT32_MAX};
-        uint32_t capacity;
-        int error = output_capacity(sockets, args[4], sizeof(credentials), &capacity);
-        if (error) return error;
-        uid_t uid;
-        gid_t gid;
-        if (!peer_ids(handle, &uid, &gid)) {
-            // Pathname connections use the broker on the host, so the native
-            // peer PID is not a stable guest identity. PID 0 denotes unmapped.
-            // A peer of this host user is one of the instance's processes: the standard user.
-            credentials.uid = uid == geteuid() ? kernel_identity()->uid : 65534;
-            credentials.gid = gid == getegid() ? kernel_identity()->gid : 65534;
-        } else if (errno != ENOTCONN) {
-            return -linux_error(errno);
-        }
-        return write_output(sockets, args[3], args[4], capacity, &credentials, capacity);
-    }
-#endif
     if (reading && args[1] == LINUX_SOL_SOCKET && args[2] == 4) {
         uint32_t capacity;
         int value;
@@ -4906,10 +4758,6 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
     int error;
     switch (op) {
     case GUEST_BIND: case GUEST_CONNECT: {
-#ifndef _WIN32
-        if (object->family == LINUX_AF_UNIX)
-            return local_bind_or_connect(sockets, object, op, args[1], args[2]);
-#endif
         Instance *instance = loopback_of(object);
         uint16_t family = 0;
         unsigned refusal = object->state->listening ? 0 : atomic_load(&object->state->tcp_refusal);
@@ -4973,8 +4821,7 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
     }
     case GUEST_ACCEPT4: return accept_guest(sockets, resource, args);
     case GUEST_GETSOCKNAME: case GUEST_GETPEERNAME: {
-        uint32_t limit = object->family == LINUX_AF_UNIX ? 2 + GUEST_UNIX_PATH + 1 : LINUX_INET6_BYTES;
-        error = output_capacity(sockets, args[2], limit, &capacity);
+        error = output_capacity(sockets, args[2], LINUX_INET6_BYTES, &capacity);
         if (error) return error;
         if (op == GUEST_GETSOCKNAME && object->state->tcp_refused_local.port)
             return write_endpoint(sockets, object, args[1], args[2], capacity, &object->state->tcp_refused_local);
@@ -4991,7 +4838,7 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
                 object->state->connected_stream = 1;
             }
             if (socket_peer_native(&object->state->routed_peer, &address))
-                return write_address(sockets, args[1], args[2], capacity, &address, NULL);
+                return write_address(sockets, args[1], args[2], capacity, &address);
         }
         if (egress && egress->replies != BAD_SOCKET) { // answered by the stream answer path: no host port
             KernelNetSockaddr name = {.address = object->family == LINUX_AF_INET ? kernel_net_guest_address()
@@ -5012,15 +4859,11 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
                 udp_zero_peer_local(object, &local);
                 return write_endpoint(sockets, object, args[1], args[2], capacity, &local);
             }
-            return write_address(sockets, args[1], args[2], capacity, &address, NULL);
+            return write_address(sockets, args[1], args[2], capacity, &address);
         }
         error = op == GUEST_GETSOCKNAME ? getsockname(handle, (struct sockaddr *)&address, &size)
                                         : getpeername(handle, (struct sockaddr *)&address, &size);
-        const char *name = NULL;
-#ifndef _WIN32
-        if (op == GUEST_GETSOCKNAME) name = object->local_name;
-#endif
-        return error ? -linux_error(net_error()) : write_address(sockets, args[1], args[2], capacity, &address, name);
+        return error ? -linux_error(net_error()) : write_address(sockets, args[1], args[2], capacity, &address);
     }
     case GUEST_SHUTDOWN:
         if (args[1] > 2) return -22;
@@ -5363,9 +5206,8 @@ static int64_t receive_socket_batch(const GuestSockets *sockets, const GuestFdRe
 int64_t guest_socket_operation(const GuestSockets *sockets, GuestOperation op, const uint64_t args[6]) {
     KernelUnix *local = (op == GUEST_SOCKET || op == GUEST_SOCKETPAIR) && args[0] == LINUX_AF_UNIX ? unix_sockets() : NULL;
     if (op == GUEST_SOCKET) {
-        unsigned kind = (uint32_t)args[1] & ~(GUEST_EVENT_NONBLOCK | GUEST_EVENT_CLOEXEC);
-        if (local && (!sockets->local_path || kind == KERNEL_UNIX_SEQPACKET))
-            return kernel_unix_socket(sockets, local, (uint32_t)args[1], (uint32_t)args[2]);
+        if (args[0] == LINUX_AF_UNIX)
+            return local ? kernel_unix_socket(sockets, local, (uint32_t)args[1], (uint32_t)args[2]) : -LINUX_EAFNOSUPPORT;
         return make_socket(sockets, args[0], args[1], args[2]);
     }
     if (op == GUEST_SOCKETPAIR) return local ? kernel_unix_socketpair(sockets, local, args) : -LINUX_EAFNOSUPPORT;

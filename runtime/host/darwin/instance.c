@@ -3,7 +3,6 @@
 #include "instance_jobs.h"
 #include "instance_service.h"
 #include "guest_services.h"
-#include "local_namespace.h"
 #include "process.h"
 #include "rootfs.h"
 #include "worker_start.h"
@@ -384,7 +383,7 @@ int instance_serve(const char *worker, const RootfsConfig *rootfs, const Instanc
                    const char *path) {
     InstanceService service;
     static const HostSerialConfig no_serial;
-    int error = instance_service_init(&service, rootfs, NULL, NULL, 0, settings->serial ? settings->serial : &no_serial,
+    int error = instance_service_init(&service, rootfs, NULL, settings->serial ? settings->serial : &no_serial,
                                       settings->egress);
     if (error) return failure("start the instance's service", error);
     int control = -1, stop = -1;
