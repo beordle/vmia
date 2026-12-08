@@ -130,7 +130,7 @@ static int fetch_image(const DefaultEnvironment *environment, const char *platfo
 
 int environment_prepare(const DefaultEnvironment *environment, const char *platform) {
     if (instance_make_directory(environment->home) || instance_make_directory(environment->layer)) return INSTANCE_FAILED;
-    if (instance_path_exists(environment->root)) return 0;
+    if (instance_path_kind(environment->root) != INSTANCE_PATH_NONE) return 0;
     if (instance_make_directory(environment->image)) return INSTANCE_FAILED;
     return fetch_image(environment, platform);
 }
@@ -141,7 +141,7 @@ int environment_import(const DefaultEnvironment *environment, const RunStrings *
               stderr);
         return 2;
     }
-    if (instance_path_exists(environment->root)) {
+    if (instance_path_kind(environment->root) != INSTANCE_PATH_NONE) {
         fprintf(stderr, "vmia: the default environment is installed already: remove %s to replace it\n",
                 environment->root);
         return INSTANCE_FAILED;

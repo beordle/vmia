@@ -2,12 +2,13 @@
 #define ELF_RUNTIME_WINDOWS_MOUNTS_H
 
 // What a Windows worker mounts on core's mount table (core/fd/files.h), whatever its guest
-// architecture. The root is one of: a host directory (--root; then /tmp is the directory's, as on
-// Linux); the read-only rootfs pack (core/fs/imagefs.h), or with rootfs_writable an overlay of a
-// tmpfs on the pack (core/fs/overlayfs.h), or with rootfs_upper an overlay of that host directory
-// on the pack, which keeps the changes; or an empty tmpfs, with the default /etc files below it.
-// Then the kernel's file systems (core/fs/builtin.h), with a tmpfs at /tmp unless the root is a
-// host directory, and each other host directory the launcher opened (-v, host/win32/dir_fs.h).
+// architecture. The root is put together by core (core/fs/root.h) from what the launcher opened:
+// a host directory (--root DIR, handed over as the host directory at "/"; then /tmp is the
+// directory's, as on Linux), the rootfs pack (--root FILE, core/fs/imagefs.h), or nothing (an empty
+// tmpfs, with the default /etc files below it); and --upper's host directory, which takes what the
+// guest changes of the root. Then the kernel's file systems (core/fs/builtin.h), with a tmpfs at
+// /tmp unless the root is a host directory, and each other host directory the launcher opened (-v,
+// host/win32/dir_fs.h).
 //
 // Every source is a handle the worker owns, never a host path: a sandboxed worker cannot open
 // paths. A fork child inherits the handles and mounts the same (WindowsMountsRecord); a tmpfs is
@@ -20,6 +21,7 @@
 #include "../../core/fs/imagefs.h"
 #include "../../core/fs/indexfs.h"
 #include "../../core/fs/overlayfs.h"
+#include "../../core/fs/root.h"
 #include "../../core/fs/builtin.h"
 
 #include <stdint.h>
@@ -40,17 +42,15 @@ typedef struct {
 
 typedef struct {
     // The sources: handles that belong to the mounts, NULL when absent.
-    void *rootfs;
-    int rootfs_writable;
-    void *rootfs_upper; // the overlay's upper layer in place of a tmpfs, or NULL
+    void *rootfs;        // the pack
+    int rootfs_writable; // what the guest changes of the pack stays in memory, without rootfs_upper
+    void *rootfs_upper;  // --upper: the host directory that takes what the guest changes of the root
     WindowsHostMount host[WINDOWS_WORKER_MOUNTS];
     size_t host_count;
     // Mounted from them (windows_mounts_mount).
     const KernelBlockHooks *block;
     const unsigned char *rootfs_view;
-    KernelImageFs image;
-    KernelTmpFs empty_root; // the root without a pack; the overlay's upper layer with rootfs_writable
-    KernelOverlayFs overlay;
+    KernelRoot root;
     WindowsDirFs upper; // rootfs_upper's
     KernelHostfs upper_host; // `upper` as the guest sees it (core/fs/hostfs.h)
     KernelBuiltinMounts vfs;

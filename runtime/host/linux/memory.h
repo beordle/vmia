@@ -32,6 +32,12 @@ typedef struct {
     GuestWindowTables window;
 } LinuxAddressSpace;
 
+// The pages [host, host + size) of a mapping of an image file (MmSource.contents, which no host
+// descriptor holds; core/fs/imagefs.h), from the file's byte `offset`: anonymous memory, at `host`
+// in place of what was there, holding a copy of the file's bytes and zeros past its end, with the
+// host protection `protection`. 0 or a negative Linux errno.
+int linux_memory_copy_in(void *host, uint64_t size, int protection, const MmSource *source, uint64_t offset);
+
 // An empty space with the guest's pages of `page_size` bytes (GuestAbi.page_size) and the window
 // [low, high), the guest's alone below shared_low, all page aligned, with `lock` (the process's
 // KernelLocks.mm) guarding it.

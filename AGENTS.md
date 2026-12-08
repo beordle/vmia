@@ -61,8 +61,8 @@ same file restores in the Windows x64 worker (`runtime/refactor/11-snapshot.md`,
 
 | Option | Meaning |
 | --- | --- |
-| `--root DIR[:MODE]` | host directory that is the guest's `/`; MODE: `ro`, `immutable`, `cache=trust\|revalidate\|none` |
-| `--upper DIR` | writable upper directory over a read-only root (overlay) |
+| `--root DIR[:MODE]` | host directory that is the guest's `/`; MODE: `ro`, `immutable`, `cache=trust\|revalidate\|none`. A file is a rootfs pack (`tools/pack_rootfs.py`; not on macOS yet): changes stay in memory, `:ro` is the pack alone |
+| `--upper DIR` | writable upper directory over the root, directory or pack, which is then never written (overlay, `core/fs/root.h`) |
 | `-v HOST:GUEST[:ro]` | a host directory inside the guest |
 | `-w DIR`, `-e NAME[=VALUE]`, `--user UID[:GID]` | working directory, environment, identity |
 | `--name NAME` | the name `vmia exec`, `vmia snapshot` and `vmia stop` find the instance by |

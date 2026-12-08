@@ -31,8 +31,8 @@ typedef struct {
     // The root file system, when no mount is at "/": a read-only Linux root file system pack
     // (core/fs/imagefs.h), or absent for an empty one in memory.
     HANDLE rootfs;
-    int rootfs_writable;           // the pack is the lower layer of an overlay over a tmpfs (core/fs/overlayfs.h)
-    HANDLE rootfs_upper;           // or over this host directory, which keeps the changes (FILE_LIST_DIRECTORY)
+    int rootfs_writable;           // what the guest changes of the pack stays in memory (core/fs/root.h)
+    HANDLE rootfs_upper;           // --upper over the pack or the root directory (FILE_LIST_DIRECTORY)
     WindowsWorkerMount mounts[WINDOWS_WORKER_MOUNTS];
     size_t mount_count;
     // The process's part of the RunSpec, as every host's worker is started with it

@@ -17,9 +17,10 @@
 #include <unistd.h>
 
 
-int instance_path_exists(const char *path) {
+InstancePathKind instance_path_kind(const char *path) {
     struct stat status;
-    return !lstat(path, &status);
+    if (stat(path, &status)) return INSTANCE_PATH_NONE;
+    return S_ISDIR(status.st_mode) ? INSTANCE_PATH_DIRECTORY : INSTANCE_PATH_FILE;
 }
 
 int instance_make_directory(const char *path) {

@@ -72,6 +72,10 @@ static int detach_paths(RunSpec *spec, const char *state_dir) {
 static int start(RunSpec *spec, const char *state_dir) {
     char message[256];
     spec->state_dir = state_dir;
+    // --root names a directory, or a file that is a rootfs pack; what is not there is the host's to
+    // report when it opens it.
+    if (spec->root_kind == RUN_ROOT_DIRECTORY && instance_path_kind(spec->root.host) == INSTANCE_PATH_FILE)
+        spec->root_kind = RUN_ROOT_PACK;
     if (run_spec_check(spec, &instance_host, message, sizeof(message))) {
         fprintf(stderr, "vmia: %s\n", message);
         return INSTANCE_FAILED;

@@ -18,7 +18,8 @@
 // What the guest's root file system is.
 typedef enum {
     RUN_ROOT_UNNAMED,   // none named: a restore that leaves the root to its host
-    RUN_ROOT_DIRECTORY, // a host directory (--root)
+    RUN_ROOT_DIRECTORY, // a host directory (--root DIR)
+    RUN_ROOT_PACK,      // a rootfs pack (--root FILE, core/fs/imagefs.h), which is never written
     RUN_ROOT_IMAGE,     // an image by name, or the one the executable carries when the name is NULL
 } RunRootKind;
 
@@ -55,9 +56,15 @@ typedef struct {
     const char *name;
 
     RunRootKind root_kind;
-    RunMount root;     // root_kind RUN_ROOT_DIRECTORY: .host is the directory, .guest "/"
+    // root_kind RUN_ROOT_DIRECTORY or RUN_ROOT_PACK: .host is the directory or the pack, .guest "/".
+    // The command line names both with --root and tells them apart by what is at the path
+    // (instance_path_kind) before it checks the specification.
+    RunMount root;
     const char *image; // root_kind RUN_ROOT_IMAGE
-    const char *upper; // a host directory that takes what the guest changes of the root, or NULL
+    // A host directory that takes what the guest changes of the root, under an overlay
+    // (core/fs/root.h), or NULL. Then the root itself is never written, :ro or not. A pack without
+    // it keeps the changes in memory, unless :ro, which is the pack alone.
+    const char *upper;
     RunMount *mounts;
     size_t mount_count;
 
@@ -121,6 +128,7 @@ typedef struct {
     const char *const *sandboxes; // the values of --sandbox, the default first, ended by NULL
     // An empty root in memory: the image `scratch`, and a restore that names no root.
     bool empty_root;
+    bool pack_root;    // --root FILE, a rootfs pack
     bool cache_policy; // --root and -v take cache=
     bool publish;      // -p
     bool detach;       // -d
