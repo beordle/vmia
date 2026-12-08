@@ -40,7 +40,7 @@
 // field, so that no gadget tests for it.
 enum { R_ZERO = 31, R_SP = 32, R_SINK = 33, R_SLOTS = 34 };
 
-// Flags are lazy (as QEMU's and iSH's): the last flag-setting operation's kind and operands, from
+// Flags are lazy: the last flag-setting operation's kind and operands, from
 // which NZCV is computed only when a condition is read.
 enum { F_LOGIC64, F_LOGIC32, F_SUB64, F_SUB32, F_ADD64, F_ADD32 };
 

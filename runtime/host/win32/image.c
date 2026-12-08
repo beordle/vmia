@@ -273,14 +273,13 @@ void windows_image_exec_clear(WindowsImage *image) {
 }
 
 void windows_image_exec_commit(WindowsImage *image, WindowsImage *candidate, KernelProgram *program,
-                               KernelProgram *next, KernelBuiltinMounts *vfs, GuestFdTable *files, KernelTask *task) {
+                               KernelProgram *next, KernelBuiltinMounts *vfs) {
     windows_image_release(image);
     *image = *candidate;
     kernel_program_release(program);
     *program = *next;
+    *next = (KernelProgram){0};
     if (vfs) kernel_program_show(vfs, program);
-    guest_fd_close_on_exec(files);
-    kernel_signal_on_exec(task);
 }
 
 void windows_image_release(WindowsImage *image) {

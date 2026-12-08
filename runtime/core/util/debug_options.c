@@ -25,6 +25,20 @@ const char *debug_options_set(const char *const *settings, size_t count, DebugOp
     return NULL;
 }
 
+const char *debug_options_take(int *argc, char ***argv, DebugOptionTables tables) {
+    static const char prefix[] = "--debug=";
+    char **args = *argv, *name = args[0];
+    int count = 0;
+    // The switches move down one place, into the array debug_options_set keeps, and the worker's
+    // name follows them.
+    for (; count + 1 < *argc && !strncmp(args[count + 1], prefix, sizeof(prefix) - 1); ++count)
+        args[count] = args[count + 1] + sizeof(prefix) - 1;
+    args[count] = name;
+    *argv = args + count;
+    *argc -= count;
+    return debug_options_set((const char *const *)args, (size_t)count, tables);
+}
+
 const char *debug_option(const char *key) {
     size_t length = strlen(key);
     // The last setting of a key is the one that holds.

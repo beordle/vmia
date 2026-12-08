@@ -88,14 +88,14 @@ jobs:
               ;;
             macos-arm64)
               sh runtime/build.sh "$RUNNER_TEMP/darwin-worker"
-              probe --platform "$LANE" --worker "$RUNNER_TEMP/darwin-worker/elfrun"
+              probe --platform "$LANE" --worker "$RUNNER_TEMP/darwin-worker/vmia"
               mkdir -p "$RUNNER_TEMP/baseline-control"
               python tests/elf-runtime/suite.py --backend macos-runtime --case isolation.raw-open \
                 --case isolation.inherited-fd \
                 --control-dir "$RUNNER_TEMP/baseline-control" --json "$out/raw/macos-arm64-isolation.json" || test -s "$out/raw/macos-arm64-isolation.json"
               if arch -x86_64 /usr/bin/true; then
-                sh runtime/build_rosetta_macos.sh "$RUNNER_TEMP/rosetta/elfrun"
-                probe --platform macos-rosetta --worker "$RUNNER_TEMP/rosetta/elfrun"
+                sh runtime/build_rosetta_macos.sh "$RUNNER_TEMP/rosetta/vmia"
+                probe --platform macos-rosetta --worker "$RUNNER_TEMP/rosetta/vmia"
               fi
               ;;
             windows-x64)

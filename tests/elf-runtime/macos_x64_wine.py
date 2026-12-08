@@ -2,7 +2,6 @@
 """Check VMIA's native Darwin x86-64 worker with Alpine and Wine."""
 
 import argparse
-from contextlib import ExitStack
 import os
 from pathlib import Path
 import re
@@ -15,6 +14,9 @@ import time
 
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
+GUEST_ENVIRONMENT = {'HOME': '/root', 'PATH': '/usr/bin:/bin', 'TMPDIR': '/tmp'}
+# The window check (win32_wow64_gui.c, check_wow64_frame) needs `vmia run --gui`, which macOS's
+# vmia does not have yet (runtime/refactor/31-cli.md, section 3): it is refused, not skipped.
 CMD = '/usr/lib/wine/x86_64-windows/cmd.exe'
 EXEC = """exec /usr/bin/env VMIA_EXEC_TEST=passed /bin/sh -c '
     test "$$" = "$1" &&
@@ -55,20 +57,27 @@ def check_cmd_architecture(rootfs):
     raise AssertionError(f'{CMD} must be an x86-64 PE32+ executable')
 
 
-def run_guest(base_command, environment, *arguments, timeout=30, forbidden_stderr=(), cli=False,
-              check_stderr=None):
+def guest_command(vmia, root, environment, *options):
+    """A `vmia run` over ROOT whose guest environment is ENVIRONMENT, and nothing of the caller's."""
+    command = [vmia, 'run', *options]
+    for name, value in environment.items():
+        command += ['-e', f'{name}={value}']
+    return [*command, '--root', root]
+
+
+def run_guest(base_command, *arguments, timeout=30, forbidden_stderr=(), check_stderr=None):
     # Wine's background processes can keep output descriptors open after cmd exits.
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
         process = subprocess.Popen([*base_command, *arguments], stdin=subprocess.DEVNULL,
-                                   stdout=stdout, stderr=stderr, env=environment,
+                                   stdout=stdout, stderr=stderr,
                                    start_new_session=True)
         try:
             status = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             status = f'timeout after {timeout}s'
         finally:
-            # The CLI relays SIGTERM to its separate worker session and removes its layer.
-            if cli and process.poll() is None:
+            # vmia relays SIGTERM to its supervisor, which ends the worker's session.
+            if process.poll() is None:
                 process.terminate()
                 try:
                     process.wait(timeout=15)
@@ -164,7 +173,7 @@ def check_wow64_frame(errors):
         raise AssertionError('the PE32 window did not commit a Wayland frame')
 
 
-def check_wow64(runner, rootfs, vmia, compiler, gui, wine_home, check, wine_locale=None):
+def check_wow64(vmia, rootfs, compiler, wine_home, check, wine_locale=None):
     with tempfile.TemporaryDirectory(prefix='vmia-wine-wow64-') as directory:
         home = Path(directory) / 'home'
         if wine_home:
@@ -172,13 +181,7 @@ def check_wow64(runner, rootfs, vmia, compiler, gui, wine_home, check, wine_loca
         else:
             home.mkdir()
         binary = home / 'win32_wow64.exe'
-        window = check == 'wow64-gui'
-        if window:
-            source = FIXTURES / 'win32_wow64_gui.c'
-            flags = ['-luser32', '-lole32', '-luuid']
-            expected = 'win32 wow64 window ok'
-            result = 'activated a 32-bit COM class and committed a native Wayland frame'
-        elif check == 'wow64-unicode':
+        if check == 'wow64-unicode':
             source = FIXTURES / 'win32_wow64_unicode.c'
             flags = []
             expected = 'win32 wow64 Unicode file ok'
@@ -197,19 +200,12 @@ def check_wow64(runner, rootfs, vmia, compiler, gui, wine_home, check, wine_loca
             pe = executable.read(26)
             if header[:2] != b'MZ' or pe[:6] != b'PE\0\0\x4c\x01' or pe[24:26] != b'\x0b\x01':
                 raise AssertionError('WoW64 fixture must be a PE32 i386 executable')
-        command = [str(vmia.resolve(strict=True)), 'run', '--platform', 'linux/amd64']
-        if gui or window:
-            command.append('--gui')
-        if window:
-            command += ['-e', 'WAYLAND_DEBUG=client']
+        environment = {**GUEST_ENVIRONMENT, 'WINEARCH': 'wow64', 'WINEDLLOVERRIDES': 'mscoree,mshtml='}
         if check == 'wow64-unicode':
-            command += ['-e', 'LC_ALL=C.UTF-8', '-e', 'LOCPATH=/root/vmia-test-locale']
-        command += ['-v', f'{home}:/root:rw', '-e', 'WINEARCH=wow64',
-                    '-e', 'WINEDLLOVERRIDES=mscoree,mshtml=', str(rootfs)]
-        environment = {**os.environ, 'VMIA_ROSETTA_WORKER': runner, 'VMIA_NO_XWAYLAND': '1'}
-        output = run_guest(command, environment, 'wine64', '/root/win32_wow64.exe',
-                           timeout=cold_start_timeout(check), cli=True,
-                           check_stderr=check_wow64_frame if window else None,
+            environment |= {'LC_ALL': 'C.UTF-8', 'LOCPATH': '/root/vmia-test-locale'}
+        command = guest_command(vmia, f'{rootfs}:ro', environment, '-v', f'{home}:/root')
+        output = run_guest(command, 'wine64', '/root/win32_wow64.exe',
+                           timeout=cold_start_timeout(check),
                            forbidden_stderr=('boot event wait timed out',))
         if output.splitlines()[-1:] != [expected]:
             raise AssertionError(f'PE32 execution returned {output!r}')
@@ -218,21 +214,19 @@ def check_wow64(runner, rootfs, vmia, compiler, gui, wine_home, check, wine_loca
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('elfrun', type=Path, help='VMIA universal Mach-O from build_rosetta_macos.sh')
+    parser.add_argument('vmia', type=Path, help='vmia from build_rosetta_macos.sh (vmia-worker beside it)')
     parser.add_argument('rootfs', type=Path, help='Alpine x86-64 rootfs with Wine installed')
     parser.add_argument('--check', choices=('elf', 'proc', 'exec', 'hosts', 'wine', 'cmd', 'eventlog', 'install', 'wow64', 'wow64-gui', 'wow64-unicode', 'all'),
                         default='all')
-    parser.add_argument('--vmia', type=Path, help='Run the Wine cold-start check through this VMIA CLI')
     parser.add_argument('--zig', default=os.environ.get('ZIG', 'zig'), help='Zig compiler used for the PE32 WoW64 fixture')
-    parser.add_argument('--gui', action='store_true', help='Use native Wayland for the WoW64 check')
     parser.add_argument('--wine-home', type=Path, help='Clone a prepared Wine home for the WoW64 check')
     parser.add_argument('--wine-locale', type=Path, help='glibc locale directory containing C.utf8')
     args = parser.parse_args()
     wow64 = args.check in ('wow64', 'wow64-gui', 'wow64-unicode')
-    if wow64 and not args.vmia:
-        parser.error('WoW64 checks require --vmia')
-    if (args.gui or args.wine_home) and not wow64:
-        parser.error('--gui and --wine-home require a WoW64 check')
+    if args.check == 'wow64-gui':
+        parser.error('--check wow64-gui needs vmia run --gui, which macOS does not have yet')
+    if args.wine_home and not wow64:
+        parser.error('--wine-home requires a WoW64 check')
     if args.check == 'wow64-unicode' and (not args.wine_locale or
                                           not (args.wine_locale / 'C.utf8/LC_CTYPE').is_file()):
         parser.error('--check wow64-unicode requires --wine-locale with glibc C.utf8 data')
@@ -240,33 +234,32 @@ def main():
     cold_boot = args.check in ('cmd', 'eventlog', 'install', 'all')
     if cold_boot:
         check_cmd_architecture(rootfs)
-    runner = str(args.elfrun.resolve(strict=True))
+    vmia = str(args.vmia.resolve(strict=True))
     if wow64:
-        check_wow64(runner, rootfs, args.vmia, args.zig, args.gui, args.wine_home, args.check, args.wine_locale)
+        check_wow64(vmia, rootfs, args.zig, args.wine_home, args.check, args.wine_locale)
         return
-    command = [runner, 'run', '--rootfs', str(rootfs)]
-    environment = {'HOME': '/root', 'PATH': '/usr/bin:/bin', 'TMPDIR': '/tmp'}
+    command = guest_command(vmia, f'{rootfs}:ro', GUEST_ENVIRONMENT)
     if args.check in ('elf', 'all'):
         check_dynamic_busybox(rootfs)
-        machine = run_guest(command, environment, '/bin/busybox', 'uname', '-m')
+        machine = run_guest(command, '/bin/busybox', 'uname', '-m')
         if machine != 'x86_64':
             raise AssertionError(f'unexpected guest architecture {machine!r}')
         print('Rosetta 2 ran Alpine’s dynamic x86-64 BusyBox', flush=True)
     if args.check in ('proc', 'all'):
         for applet in ('readlink', 'realpath'):
-            output = run_guest(command, environment, f'/usr/bin/{applet}', '/proc/self/exe')
+            output = run_guest(command, f'/usr/bin/{applet}', '/proc/self/exe')
             if output.splitlines()[-1:] != ['/bin/busybox']:
                 raise AssertionError(f'{applet} /proc/self/exe returned {output!r}')
-        run_guest(command, environment, '/bin/busybox', 'test', '-f', '/proc/self/exe')
+        run_guest(command, '/bin/busybox', 'test', '-f', '/proc/self/exe')
         print('Rosetta 2 resolved /proc/self/exe', flush=True)
     if args.check in ('exec', 'all'):
         with tempfile.TemporaryDirectory(prefix='vmia-r2-exec-') as directory:
             # Alpine's readlink, env and sh normally resolve to the same BusyBox file.
             # Give the final exec a distinct file so a stale /proc/self/exe fails this check.
             shutil.copy2(rootfs / 'bin/busybox', Path(directory) / 'readlink')
-            bound_command = [runner, 'run', '--bind-ro', directory, '/vmia-exec-test',
-                             '--rootfs', str(rootfs)]
-            output = run_guest(bound_command, environment, '/bin/sh', '-c', EXEC)
+            bound_command = guest_command(vmia, f'{rootfs}:ro', GUEST_ENVIRONMENT,
+                                          '-v', f'{directory}:/vmia-exec-test:ro')
+            output = run_guest(bound_command, '/bin/sh', '-c', EXEC)
         if output.splitlines()[-1:] != ['/vmia-exec-test/readlink']:
             raise AssertionError(f'execve chain returned {output!r}')
         print('Rosetta 2 execve updated /proc/self/exe and preserved PID, arguments and environment', flush=True)
@@ -278,17 +271,17 @@ def main():
             if hosts.parent.is_symlink():
                 raise AssertionError('the Alpine test image must have a directory at /etc')
             hosts.unlink(missing_ok=True)
-            lookup = [runner, 'run', '--rootfs', str(image)]
+            lookup = guest_command(vmia, f'{image}:ro', GUEST_ENVIRONMENT)
             for contents, expected in ((None, '10.0.2.15'), ('', '10.0.2.15'),
                                        ('192.0.2.23 vmia\n', '192.0.2.23')):
                 if contents is not None:
                     hosts.write_text(contents)
-                output = run_guest(lookup, environment, '/bin/sh', '-c', 'getent hosts "$(hostname)"')
+                output = run_guest(lookup, '/bin/sh', '-c', 'getent hosts "$(hostname)"')
                 if output.split()[:1] != [expected]:
                     raise AssertionError(f'getent with /etc/hosts {contents!r} returned {output!r}')
         print('Rosetta 2 resolved its hostname with missing, empty and custom /etc/hosts', flush=True)
     if args.check in ('wine', 'all'):
-        version = run_guest(command, environment, '/usr/bin/wine64', '--version')
+        version = run_guest(command, '/usr/bin/wine64', '--version')
         if not version.startswith('wine-'):
             raise AssertionError(f'unexpected Wine version {version!r}')
         print(f'Rosetta 2 loaded Alpine Wine ({version})', flush=True)
@@ -298,38 +291,23 @@ def main():
             'eventlog': ('+timestamp,+service', check_eventlog_start),
             'install': ('+timestamp,+setupapi', check_defaultinstall),
         }.get('eventlog' if check_eventlog else args.check, (None, None))
-        with ExitStack() as cleanup:
-            if args.vmia:
-                home = rootfs / 'root'
-                prefix = home / '.wine'
-                if home.is_symlink() or prefix.exists() or prefix.is_symlink():
-                    raise AssertionError('use a clean Alpine image with an uninitialized /root/.wine')
-                cli = str(args.vmia.resolve(strict=True))
-                writable_command = [cli, 'run', '--platform', 'linux/amd64']
-                if wine_debug:
-                    writable_command += ['-e', f'WINEDEBUG={wine_debug}']
-                writable_command.append(str(rootfs))
-                wine_environment = {**os.environ, 'VMIA_ROSETTA_WORKER': runner,
-                                    'VMIA_REPO': str(Path(__file__).resolve().parents[2])}
-                wine = 'wine64'
-            else:
-                state = cleanup.enter_context(
-                    tempfile.TemporaryDirectory(dir='/private/tmp', prefix='vmia-r2-'))
-                image = Path(state) / 'root'
-                subprocess.run(['/bin/cp', '-cR', str(rootfs), str(image)], check=True)
-                prefix_parent = Path(tempfile.mkdtemp(dir=image / 'tmp', prefix='vmia-wine-'))
-                prefix = '/' + (prefix_parent / 'prefix').relative_to(image).as_posix()
-                writable_command = [runner, 'run', '--rootfs-rw', str(image)]
-                wine_environment = {**environment, 'WINEPREFIX': prefix}
-                if wine_debug:
-                    wine_environment['WINEDEBUG'] = wine_debug
-                wine = '/usr/bin/wine64'
+        with tempfile.TemporaryDirectory(dir='/private/tmp', prefix='vmia-r2-') as state:
+            # Wine writes its prefix: the guest runs over a writable copy of the image.
+            image = Path(state) / 'root'
+            subprocess.run(['/bin/cp', '-cR', str(rootfs), str(image)], check=True)
+            prefix_parent = Path(tempfile.mkdtemp(dir=image / 'tmp', prefix='vmia-wine-'))
+            prefix = '/' + (prefix_parent / 'prefix').relative_to(image).as_posix()
+            wine_environment = {**GUEST_ENVIRONMENT, 'WINEPREFIX': prefix}
+            if wine_debug:
+                wine_environment['WINEDEBUG'] = wine_debug
+            writable_command = guest_command(vmia, str(image), wine_environment)
+            wine = '/usr/bin/wine64'
             arguments = (wine, 'cmd.exe', '/c', 'ver')
             if check_eventlog:
                 arguments = ('/bin/sh', '-ec', '"$1" cmd.exe /c ver; "$1" sc.exe query EventLog', 'sh', wine)
             start = time.monotonic()
-            output = run_guest(writable_command, wine_environment, *arguments, timeout=cold_start_timeout(args.check),
-                               cli=bool(args.vmia), check_stderr=check_stderr,
+            output = run_guest(writable_command, *arguments, timeout=cold_start_timeout(args.check),
+                               check_stderr=check_stderr,
                                forbidden_stderr=('boot event wait timed out',
                                                  'receiving command result timed out'))
             elapsed = time.monotonic() - start
@@ -338,8 +316,7 @@ def main():
                 raise AssertionError(f'cmd.exe /c ver returned {output!r}')
             if check_eventlog and not re.search(r'^\s*STATE\s*:\s*4\s+RUNNING\b', output, re.M):
                 raise AssertionError(f'EventLog is not running\n{output}')
-            entry = 'vmia run' if args.vmia else 'elfrun'
-            print(f'{entry}: {version} from an empty prefix in {elapsed:.1f}s')
+            print(f'vmia run: {version} from an empty prefix in {elapsed:.1f}s')
 
 
 if __name__ == '__main__':

@@ -12,7 +12,11 @@
 #include "../host/darwin/process.h"
 #include "../host/darwin/program_x86_64.h"
 #include "../host/darwin/shadow_x86_64.h"
+#include "../host/darwin/switches.h"
+#include "../host/darwin/worker_start.h"
 #include "../abi/guest_abi.h"
+#include "../engine/shadow/gdb_rsp.h"
+#include "core/util/debug_options.h"
 #include "host/posix/errno_map.h"
 #include "core/task/cred.h"
 #include "core/task/signal.h"
@@ -53,6 +57,8 @@ static struct {
     int polling;          // the engine checks for safe points (more than one thread ever)
     int exec_pending;     // execve replaced the program: the thread starts it as the call ends
     GuestAddress exec_entry, exec_stack;
+    GuestMemory exec_memory;    // the new program's, built (build_program) and not yet the process's
+    DarwinX86Memory exec_space;
     GuestHost host;       // darwin_guest_host, with this engine's operations first
 } worker;
 
@@ -64,7 +70,7 @@ static _Thread_local int holding, memory_depth;
 static _Thread_local int forked_child;
 
 static int report(const char *what) {
-    fprintf(stderr, "elfrun: %s\n", what);
+    fprintf(stderr, "vmia: %s\n", what);
     return 125;
 }
 
@@ -104,16 +110,20 @@ static void unlock_memory(void *context) {
 
 // Ends the process as killed by Linux signal `signal`.
 static _Noreturn void terminate_by_signal(int signal) {
+    gdb_rsp_on_exit(darwin_guest_process(), signal); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
     darwin_guest_process()->host->proc->default_action(signal);
     _exit(128 + signal);
 }
 
-// X86ShadowHost.safe_point: the thread takes its signals, or the fault of its guest code.
+static void end_thread(X86Thread *thread, int status);
+
+// X86ShadowHost.safe_point: the thread takes its signals, or the fault of its guest code; or it ends,
+// when another thread's execve ends it (kernel_exec_end_threads).
 static void deliver_signal(X86ThreadState *state, const X86ShadowSignal *event) {
     X86Thread *thread = of_state(state);
     KernelTask *task = &thread->thread.task;
     if (event && !event->precise) {
-        fprintf(stderr, "elfrun: x86-64 fault inside translated code at address %#llx\n",
+        fprintf(stderr, "vmia: x86-64 fault inside translated code at address %#llx\n",
                 (unsigned long long)event->address);
         terminate_by_signal(event->signal);
     }
@@ -140,6 +150,7 @@ static void deliver_signal(X86ThreadState *state, const X86ShadowSignal *event) 
     }
     kernel_signal_park(task, &regs); // a tracer's stop
     task->regs = NULL;
+    if (task->exiting) end_thread(thread, 0); // another thread's execve ends it
     unlock_process();
     x86_shadow_load_context(state, &regs);
 }
@@ -160,30 +171,31 @@ static const DarwinSignalEngine signal_engine = {.host_signals = 1u << (SIGFPE -
 
 // ---- The process's engine (darwin_guest.h) --------------------------------------------------------
 
-// execve: the new program in an address space of its own, which takes the old one's place once
-// it is complete; the calling thread starts it as the call ends.
-static int exec_program(KernelProgram *program) {
-    if (worker.threads > 1) return -LINUX_EBUSY;
-    GuestMemory next_memory = {.page_size = worker.memory.page_size, .objects = worker.memory.objects};
-    DarwinX86Memory next_space = {0};
-    GuestAddress entry, stack;
-    int error = darwin_x86_memory_init(&next_space, &next_memory);
-    if (!error && darwin_x86_program_load(&next_space, program, &worker.model, &entry, &stack)) error = -LINUX_ENOMEM;
-    if (error) {
-        darwin_x86_memory_destroy(&next_space);
-        return error;
-    }
-    darwin_guest_on_exec(&program->exec);
+// execve's (DarwinGuestEngine.build, .replace): the new program in an address space of its own,
+// built once the other threads are gone, which takes the old one's place past the point of no
+// return; the calling thread starts it as the call ends.
+static int build_program(KernelProgram *program) {
+    worker.exec_memory = (GuestMemory){.page_size = worker.memory.page_size, .objects = worker.memory.objects};
+    worker.exec_space = (DarwinX86Memory){0};
+    int error = darwin_x86_memory_init(&worker.exec_space, &worker.exec_memory);
+    if (!error && darwin_x86_program_load(&worker.exec_space, program, &worker.model, &worker.exec_entry,
+                                          &worker.exec_stack))
+        error = -LINUX_ENOMEM;
+    if (error) darwin_x86_memory_destroy(&worker.exec_space);
+    return error;
+}
+
+static int replace_program(KernelProgram *program) {
+    (void)program;
     reset_shadow(worker.polling);
     darwin_x86_memory_destroy(&worker.space);
-    worker.memory = next_memory;
-    worker.space = next_space;
+    worker.memory = worker.exec_memory;
+    worker.space = worker.exec_space;
     worker.space.space.memory = &worker.memory;
     worker.space.space.context = &worker.space;
+    worker.exec_space = (DarwinX86Memory){0};
     X86Thread *thread = running();
     if (thread) thread->clear_tid = 0;
-    worker.exec_entry = entry;
-    worker.exec_stack = stack;
     worker.exec_pending = 1;
     return 0;
 }
@@ -203,7 +215,7 @@ static void after_fork(int child) {
 static void forked(void) {}
 
 static const DarwinGuestEngine engine = {
-    .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .exec = exec_program, .forked = forked,
+    .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .build = build_program, .replace = replace_program, .forked = forked,
     .before_fork = before_fork, .after_fork = after_fork,
 };
 
@@ -259,6 +271,7 @@ static void end_thread(X86Thread *thread, int status) {
         darwin_futex_wake_word(&worker.memory, address, 1);
     darwin_guest_thread_detach(&thread->thread);
     if (!--worker.threads) {
+        gdb_rsp_on_exit(darwin_guest_process(), (status & 0xff) << 8);
         darwin_guest_on_exit(status);
         _exit(status);
     }
@@ -327,6 +340,7 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
     }
     if (result.exited) {
         if (result.exited == GUEST_EXIT_PROCESS) {
+            gdb_rsp_on_exit(darwin_guest_process(), (int)(result.value & 0xff) << 8);
             darwin_guest_on_exit((int)result.value);
             _exit((int)result.value);
         }
@@ -336,6 +350,12 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
     if (kernel_syscall_exit(task, call.number, result.value)) kernel_signal_park(task, &regs); // a tracer's stop
     kernel_lock_release(task);
     task->regs = NULL;
+    // Another thread's execve ends this one (kernel_exec_end_threads), or its own failed past the
+    // point of no return.
+    if (task->exiting) {
+        worker.exec_pending = 0;
+        end_thread(thread, 0);
+    }
     if (worker.exec_pending) {
         worker.exec_pending = 0;
         x86_shadow_thread_exit(state);
@@ -350,21 +370,26 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
 
 // ---- The process's first program ----------------------------------------------------------------
 
-int main(int argc, char **argv) {
-    if (argc < 2) return report("worker requires a guest program");
-    if (argc == 2 && !strcmp(argv[1], "--restore")) return report("the x86-64 worker does not restore snapshots");
+// The switches this worker takes (core/util/debug_options.h): the engine's, the debugger's and its
+// engine host's. Its launcher lists the same (host/darwin/launch.c).
+static const DebugOptionInfo *const debug_tables[] = {x86_shadow_debug_options, gdb_rsp_debug_options,
+                                                      darwin_x86_debug_options, NULL};
+
+int main(void) {
+    static WorkerSpec spec;
+    const char *refused = darwin_worker_start(&spec, debug_tables);
+    if (refused) return report(refused);
+    if (spec.restore) return report("the x86-64 worker does not restore snapshots");
     // Every process is one of an instance (host/darwin/instance.c), whose supervisor started it.
     if (fcntl(WORKER_BROKER_FD, F_GETFD) < 0 || fcntl(WORKER_LIFETIME_FD, F_GETFD) < 0)
         return report("worker requires its instance");
-    if (kernel_identity_setup(getenv("ELFRUN_USER"), getenv("ELFRUN_ALLOW_SETUID")))
-        return report("ELFRUN_USER is not UID or UID:GID");
     pthread_mutexattr_t attributes;
     if (pthread_mutexattr_init(&attributes)) return report("cannot initialize the process lock");
     int lock_error = pthread_mutexattr_setpolicy_np(&attributes, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP);
     if (!lock_error) lock_error = pthread_mutex_init(&worker.lock, &attributes);
     pthread_mutexattr_destroy(&attributes);
     if (lock_error) return report("cannot initialize the process lock");
-    const char *failure = x86_shadow_configure(getenv("ELFRUN_INSN_POLICY"), getenv("ELFRUN_CPU"), &worker.policy,
+    const char *failure = x86_shadow_configure(spec.insn_policy, spec.cpu, &worker.policy,
                                                &worker.model);
     if (failure) return report(failure);
     worker.memory.page_size = guest_abi_x86_64.page_size;
@@ -380,21 +405,18 @@ int main(int argc, char **argv) {
     lock_process();
     if (darwin_guest_init(&worker.memory, NULL, WORKER_BROKER_FD, &engine, &worker.lock, 0))
         return report("cannot initialize the guest process");
+    darwin_worker_forget_egress(&spec);
     worker.host = darwin_guest_host;
     worker.host.operation = operation;
     worker.host.mmap_noreplace_collision = mmap_noreplace_collision;
     KernelProcess *process = darwin_guest_process();
     if (kernel_signal_set_cpu(process, &worker.model)) return report("cannot configure Linux x86-64 signal frames");
 
-    char *environment[] = {
-        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "PWD=/",
-        "TERM=xterm-256color",
-    };
     KernelProgram program;
-    int error = darwin_guest_first_program((size_t)argc - 1, argv + 1, sizeof(environment) / sizeof(environment[0]),
-                                           environment, &program);
+    int error = darwin_guest_first_program(spec.argv.count, (char *const *)spec.argv.items, spec.env.count,
+                                           (char *const *)spec.env.items, &program);
     if (error) {
-        fprintf(stderr, "elfrun: cannot run %s (Linux errno %d)\n", argv[1], -error);
+        fprintf(stderr, "vmia: cannot run %s (Linux errno %d)\n", spec.argv.items[0], -error);
         return 126;
     }
     GuestAddress entry, stack;
@@ -402,7 +424,6 @@ int main(int argc, char **argv) {
     if (!failure) darwin_guest_show_program(&program);
     kernel_program_release(&program);
     if (failure) return report(failure);
-    linux_trace_set_mask(linux_trace_parse_env(getenv("ELFRUN_TRACE")));
     if ((failure = darwin_x86_shadow_init(&worker.memory, &worker.policy, &shadow_host, &worker.shadow)))
         return report(failure);
     darwin_guest_set_signal_engine(&signal_engine);

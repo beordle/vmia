@@ -47,21 +47,15 @@ def first_cycle(worker, log, change):
     await_output(worker, log, "camera: unplugged, old fd invalid")
 
 
-def darwin(elfrun, rootfs, out):
-    control = out / "instance.sock"
-    server_log, log = out / "supervisor.log", out / "guest.log"
-    server = start([elfrun, "instance", "--rootfs", rootfs, control], server_log)
-    guest = None
+def darwin(worker, rootfs, out):
+    # The instance is reached by its name, as on Linux; macOS's instances have none yet
+    # (refactor/31-cli.md, section 7, step 4), and vmia says so.
+    log = out / "guest.log"
+    env = dict(os.environ, VMIA_HOME=str(out / "home"))
+    guest = start([worker, "run", "--name", "camera", "--root", f"{rootfs}:ro", "/probe"], log, env)
     try:
-        deadline = time.monotonic() + 10
-        while not control.is_socket():
-            if server.poll() is not None or time.monotonic() > deadline:
-                raise RuntimeError(server_log.read_text())
-            time.sleep(0.05)
-        guest = start([elfrun, "run", "--instance", control, "/probe"], log)
-
         def change(action):
-            subprocess.run([elfrun, "instance-camera", control, action], check=True, timeout=10)
+            subprocess.run([worker, "device", "camera", f"camera-{action}"], env=env, check=True, timeout=10)
 
         first_cycle(guest, log, change)
         await_output(guest, log, "camera: guest continues without video0")
@@ -70,11 +64,7 @@ def darwin(elfrun, rootfs, out):
         assert guest.wait(10) == 0, log.read_text()
         print(log.read_text(), end="")
     finally:
-        if server.poll() is None and control.is_socket():
-            subprocess.run([elfrun, "instance-stop", control], timeout=10, check=False)
-        if guest:
-            finish(guest)
-        finish(server)
+        finish(guest)
 
 
 def linux(worker, rootfs, out):

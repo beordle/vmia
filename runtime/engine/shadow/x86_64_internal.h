@@ -9,6 +9,7 @@
 #include "translation.h"
 #include "watch.h"
 #include "share.h"
+#include "gdb_rsp.h"
 #include "../../core/host_sync.h"
 
 enum {
@@ -177,6 +178,7 @@ struct X86ShadowSpace {
     KernelMutex lock;
     uint64_t xsave_mask; // the guest vector state threads keep (guest_vector_state)
     uint32_t use_xsaveopt;
+    int gdb_entry_pending; // a debugger is attached and the guest has not yet stopped for it (gdb_rsp.h)
 
     unsigned char *table; // the lookup table's address: its empty header
     uintptr_t *table_entries;
@@ -280,5 +282,8 @@ struct X86ShadowSpace {
 
 // The host of the engine that runs the thread.
 static inline const X86ShadowHost *x86_shadow_host(const X86ThreadState *state) { return &state->engine->host; }
+
+// The guest's registers as the debugger's server reads them (x86_64_gdb.c, engine/shadow/gdb_rsp.h).
+const GdbRspArchOps *x86_gdb_ops(void);
 
 #endif

@@ -34,8 +34,15 @@ mkdir /tmp/alpine && tar -xzf /tmp/alpine.tar.gz -C /tmp/alpine
   `--env-host` starts from the caller's whole environment.
 - Exit status 125 is vmia's own failure (for example the program was not found), 2 a command line
   it does not understand; any other status is the guest's.
-- Alpine's commands are symbolic links to `/bin/busybox`. If your sandbox's `tar` refuses to
-  create links, call `/bin/busybox APPLET` directly, as above.
+- Alpine's commands are symbolic links to `/bin/busybox`, and their targets are absolute. If your
+  sandbox's `tar` refuses such links (some save each as a plain file that holds its target, and
+  then `sh`, `ls` and the rest fail with `Permission denied`), let vmia unpack the archive: it
+  unpacks tar itself and keeps the links inside the root (`core/util/archive.h`).
+
+  ```sh
+  VMIA_HOME=/tmp/vmia-home /tmp/vmia/vmia import /tmp/alpine.tar.gz
+  export VMIA_TEST_ROOTFS=/tmp/vmia-home/images/default/rootfs   # the root the guest checks use
+  ```
 
 ### A shell in the browser
 
@@ -86,13 +93,14 @@ same file restores in the Windows x64 worker (`runtime/refactor/11-snapshot.md`,
 | `-p HOST_PORT:GUEST_PORT` | publish a guest port on the host |
 | `--trace[=LIST]` | system call trace on stderr: all, or a list of `fs`, `net`, `mem`, `proc`, `sig`, `sync` |
 | `--debug KEY[=VALUE]` | a debugging switch; `--debug help` lists them |
+| `--debug gdb=PORT` | serve GDB/LLDB on 127.0.0.1:PORT; the guest waits before its first instruction (`gdb -ex "target remote 127.0.0.1:PORT"`, `lldb -o "gdb-remote 127.0.0.1:PORT"`; what is not there yet: `runtime/refactor/40-vdebug.md` section 4) |
 
 The only environment variable vmia reads for itself is `VMIA_HOME`, its state directory (default `~/.vmia`):
 the sockets of named instances and the translations kept between runs.
 
 `vmia ps` lists the running instances that have a name, and `vmia stop NAME` ends one.
 `vmia exec [-i] [-w DIR] [-e ...] [--user ...] NAME PROGRAM [ARG...]` starts one more process in a
-named instance, as `docker exec` does: it has no parent there and a session of its own, its
+named instance: it has no parent there and a session of its own, its
 environment is built as `vmia run` builds one (not the instance's), stdin is `/dev/null` unless
 `-i`, and its exit status is vmia's. `-t` is not there yet, nor is `exec` on macOS; on Windows
 it has run under wine only (`runtime/refactor/31-cli.md`, section 5.1). On Linux, images (but the
@@ -122,7 +130,7 @@ they point `images/default/rootfs` at `VMIA_TEST_ROOTFS`. On Windows the image i
 | Host | Guest | How to build | State |
 | --- | --- | --- | --- |
 | Linux x86-64 | x86-64 | `runtime/tools/build_linux.sh` | runs here as `vmia`; the reference for every other host |
-| macOS Apple Silicon | AArch64, and x86-64 through Rosetta | `runtime/build.sh`, `runtime/macos/build_cli.sh` (needs Xcode) | runs on a Mac only; from Linux it can be compiled, not run |
+| macOS Apple Silicon | AArch64, and x86-64 through Rosetta | `runtime/build.sh` (AArch64), `runtime/build_rosetta_macos.sh` (x86-64); needs Xcode | runs on a Mac only; from Linux it can be compiled, not run |
 | Windows x64 | x86-64 | `runtime/tools/build_windows.sh` (zig) | runs under wine from Linux; native Windows results are not recorded yet |
 | Windows ARM64 | AArch64 | `runtime/tools/build_windows.sh --arch aarch64` | links; has not been run |
 | WebAssembly (Node, a browser page) | x86-64, on the IR interpreter | `runtime/tools/build_wasm.sh` (zig) writes `vmia.wasm`; `runtime/embed/js/node.mjs` runs it; `runtime/tools/build_web.sh ROOTFS OUT` makes the page's static directory, `node runtime/embed/web/serve.mjs OUT` serves it | runs here in Node: check V (`tests/wasm/run.sh`) runs `busybox sh -c 'ls / \| wc -l'` and a few more against the native answers; the page runs a login shell on a terminal in headless Chromium (check H, `tests/web/run.sh`); Safari, Firefox and real devices not tried (`runtime/refactor/39-terminals.md` section 6) |
@@ -153,9 +161,9 @@ those.
 | `embed/web/` | the browser page: `page.mjs` (the terminal, on the main thread), `worker.mjs` (vmia in a Web Worker), `serve.mjs` (a development server, Node only) | hold what `vmia.mjs` can do for every JavaScript host |
 | `third_party/` | upstream code vendored unchanged, each with an `UPSTREAM.txt` saying where from and how to update it: zstd's decoder, Mbed TLS, a subset of SoftFloat 3e (`arch/x86_64`'s x87), xterm.js (the page's terminal) | be edited: its own unit beside it includes it |
 
-The command line is being made one program on every host (`runtime/refactor/31-cli.md`): the
-Linux and Windows builds are there; the macOS build still has its own launchers (`elfrun`,
-`cli/vmia.c`) and reads `ELFRUN_*` variables until its step.
+The command line is one program on every host (`runtime/refactor/31-cli.md`). macOS's `vmia`
+(`host/darwin/launch.c`) does not have named instances (`--name`, so `exec`, `snapshot`, `stop`),
+`--upper` (so `vmia shell`), images or `--gui` yet; it says so and exits.
 
 `runtime/sources.txt` lists every compilation unit; a new `.c` file must be added there.
 `tools/check_layout.sh` enforces the include directions above.
@@ -188,7 +196,9 @@ sh runtime/tools/check_build.sh --only H     # the browser page in headless Chro
   `ZIG=.../ziglang/zig`), which builds the Linux worker against musl, cross-compiles the macOS and
   Windows workers and builds the guest test programs. `WORKER_CC=cc` builds the Linux worker
   with glibc instead, in `tests/linux/run.sh` and `tests/perf/bench.py`; check K's leak-checking
-  worker is glibc's (`CC=clang`). Set `VMIA_TEST_ROOTFS=/tmp/alpine` for the guest checks.
+  worker is glibc's (`CC=clang`). Set `VMIA_TEST_ROOTFS=/tmp/alpine` for the guest checks; it
+  must have Alpine's symbolic links (see above: `vmia import` when `tar` will not make them). L
+  also drives the debugger's server with lldb (`tests/vdebug/run.sh`) and says so when it skips it.
 - Checks that run the Windows worker (S, N, M) need wine and are skipped without it.
 - Performance: `tests/perf/README.md`; committed runs are in `tests/perf/results/`. Report a
   performance change as a ratio to native from an interleaved run, with the machine it ran on.
@@ -203,6 +213,23 @@ sh runtime/tools/check_build.sh --only H     # the browser page in headless Chro
   state "compiled only" rather than implying a result.
 - **No workarounds for one program.** If an application needs something, implement the Linux
   interface it uses.
+- **Settings come from the command line, never the environment.** The command line puts what
+  the instance is into `RunSpec` (`core/instance/run_spec.h`); a debugging switch is
+  `--debug KEY[=VALUE]`, declared in a table by the layer that reads it (`core/util/debug_options.h`)
+  and listed by the worker that assembles that layer. Do not add a `getenv` for a setting. Every variable
+  still read is a line of `runtime/tools/environment_known.txt`, and check A fails on a read
+  without one: facts of the host (`HOME`, `TMPDIR`, the proxy variables `vmia` honours), and
+  macOS's display until `--gui` comes (`runtime/refactor/31-cli.md`, section 3), which only
+  shrinks. No worker reads any: macOS's get a `WorkerSpec` (`core/instance/worker_spec.h`).
+- **A feature arrives with its check and its design.** Its test runs in a letter of
+  `runtime/tools/check_build.sh` (and the script's table of scenarios names the letter for its
+  paths); its design is a section of `runtime/refactor/`, with what is not done and what was not
+  run; its writable globals have a scope in `runtime/tools/globals.txt`, and what belongs to one
+  guest process or one engine is a field of that object, not a global. A check that cannot run
+  here says that it skipped and why; it never passes in silence.
+- **A section of `sources.txt` links what its code needs.** Code that needs a host primitive is
+  not put in a section that tests or tools link without a host: it gets a section of its own,
+  listed by the targets that have a host (as `shadow-debug` is).
 - Build with `-Wall -Wextra -Werror`; no committed executables; no new dependencies without a
   design note.
 - Commit subjects are `area: what changed`, with measurements in the body when the change is

@@ -31,7 +31,6 @@ ALPINE_ARM64 = {
 ARCHITECTURES = {62: 'x86_64', 183: 'aarch64'}
 MACHINE_ALIASES = {'arm64': 'aarch64', 'amd64': 'x86_64'}
 ABI_CASES = ('loader.musl', 'io.wc', 'io.sha256', 'io.sha256-large')
-MAC_CASES = ('rewrite.x18-interrupt', 'isolation.raw-open')
 MAC_JIT_CASES = {
     'rewrite.jit-alias-macos': ('alias', b'JIT aliases: 41 -> 42, one subpage invalidated\n'),
     'rewrite.jit-cross-thread-macos': ('threaded', b'JIT threads: 200 updates, zero stale executions\n'),
@@ -230,21 +229,6 @@ def with_fds(command, *files):
 
 
 @contextmanager
-def sandboxed_worker(poc):
-    # In this local setup secinitd cannot initialize an executable under Documents.
-    with tempfile.TemporaryDirectory(prefix='elf-runtime-tests-', dir='/private/tmp') as temporary:
-        bundle = Path(temporary) / 'NativeELFProbe.app'
-        worker = bundle / 'Contents/MacOS/NativeELFProbe'
-        worker.parent.mkdir(parents=True)
-        shutil.copy2(poc / 'Info.plist', bundle / 'Contents/Info.plist')
-        shutil.copy2(poc / 'run', worker)
-        expect(run(['/usr/bin/codesign', '--force', '--sign', '-', '--options', 'runtime',
-                    '--entitlements', poc / 'sandbox.plist', bundle]), 0)
-        expect(run(['/usr/bin/codesign', '--verify', '--strict', bundle]), 0)
-        yield worker
-
-
-@contextmanager
 def runtime_launcher(runtime, rootfs, jit_probe=False, node_profile=False, thread_fixtures=None,
                      network=False, python_profile=False, cli_profile=False, test_elf=None, unicorn=None, install_tools=False):
     with tempfile.TemporaryDirectory(prefix='elf-runtime-build-', dir='/private/tmp') as temporary:
@@ -264,14 +248,6 @@ def runtime_launcher(runtime, rootfs, jit_probe=False, node_profile=False, threa
         yield Path(temporary) / 'elfrun'
 
 
-def macos_fixture(rootfs, fixture):
-    require(fixture.architecture == 'aarch64', 'macos-poc requires AArch64 ELF')
-    for guest_path, expected in ALPINE_ARM64.items():
-        path = rootfs / guest_path.lstrip('/')
-        actual = hashlib.sha256(path.read_bytes()).hexdigest()
-        require(actual == expected, f'{guest_path} does not match the PoC rewrite fixture: {actual}')
-
-
 def check_abi(case, guest, arch):
     if case == 'loader.musl':
         expect(guest(['uname', '-m'], b''), 0, f'{arch}\n'.encode())
@@ -281,36 +257,6 @@ def check_abi(case, guest, arch):
         payload = b'abc' if case == 'io.sha256' else b'abcdef0123456789' * (1 << 20)
         expected = hashlib.sha256(payload).hexdigest().encode() + b'  -\n'
         expect(guest(['sha256sum'], payload), 0, expected)
-
-
-def check_interrupt(poc):
-    command = with_fds([poc / 'run', '--check-interrupt'], poc / 'interrupt.elf')
-    counts = []
-    for name, value, environment in (
-        ('physical', 0, clean_environment(KEEP_PHYSICAL_X18='1')),
-        ('virtual', 12345, clean_environment()),
-    ):
-        result = run(command, environment=environment)
-        expect(result, 0)
-        matched = re.fullmatch(rb'(physical|virtual) x18: ([0-9]+) after ([0-9]+) signals delivered inside the loop\n',
-                               result.stdout)
-        require(matched and matched[1].decode() == name and int(matched[2]) == value and int(matched[3]) > 0,
-                f'invalid {name} interrupt result: {result.stdout!r}')
-        counts.append(int(matched[3]))
-    return {'signals_in_physical_loop': counts[0], 'signals_in_virtual_loop': counts[1]}
-
-
-def check_isolation(poc, worker, control_dir):
-    # The test only accesses a new marker it creates itself.
-    with tempfile.TemporaryDirectory(prefix='elf-runtime-marker-', dir=control_dir) as temporary:
-        marker = Path(temporary) / 'host-only.txt'
-        marker.write_bytes(b'ELF runtime sandbox regression fixture\n')
-        expect(run([poc / 'run', '--check-sandbox', marker]), 0, b'raw Darwin open: allowed\n')
-        blocked = run([worker, '--check-sandbox', marker], cwd=worker.parent)
-        expect(blocked, 77)
-        matched = re.fullmatch(rb'raw Darwin open: .* \(errno (1|13)\)\n', blocked.stdout)
-        require(matched, f'expected EPERM/EACCES from the host kernel, got {blocked.stdout!r}')
-        return {'sandbox_errno': int(matched[1])}
 
 
 def check_runtime_isolation(case, launcher, control, probe, control_dir):
@@ -1802,14 +1748,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                     elif args.backend == 'windows-runtime' and case in WINDOWS_ALPINE_CASES:
                         record.update(check_windows_alpine(case, windows, args.windows_dir, fixture))
                     elif case in ABI_CASES:
-                        if args.backend == 'macos-poc':
-                            for executable in (args.poc_dir / 'run', worker):
-                                try:
-                                    check_abi(case, lambda a, p: guest(a, p, executable), fixture.architecture)
-                                except AssertionError as error:
-                                    raise AssertionError(f'{executable.name}: {error}') from error
-                        else:
-                            check_abi(case, guest, fixture.architecture)
+                        check_abi(case, guest, fixture.architecture)
                     elif case in ALPINE_CASES:
                         command = ([worker, 'run', '--rootfs', args.rootfs] if args.backend == 'macos-runtime'
                                    else ['chroot', args.rootfs])
@@ -1935,15 +1874,13 @@ def execute(args, cases, fixture, host_arch, worker=None):
                             mode, stdout = PAGE_CASES[case]
                             binary = compile_fixture('memory_permissions.c', '-pthread')
                             expect(run([binary, mode]), 0, stdout)
-                    elif case == 'rewrite.x18-interrupt':
-                        record.update(check_interrupt(args.poc_dir))
                     elif args.backend == 'macos-runtime':
                         source = 'raw_darwin_aarch64.S'
                         probe = cross_compile_pie(source)
                         control = compile_fixture(source, output='raw-darwin-control')
                         check_runtime_isolation(case, worker, control, probe, args.control_dir)
                     else:
-                        record.update(check_isolation(args.poc_dir, worker, args.control_dir))
+                        raise AssertionError(f'{case} has no way to run on {args.backend}')
                 except (AssertionError, OSError, json.JSONDecodeError, subprocess.TimeoutExpired) as error:
                     record.update(result='FAIL', detail=str(error))
                 detail = ' ' + record['detail'] if 'detail' in record else ''
@@ -1954,9 +1891,8 @@ def execute(args, cases, fixture, host_arch, worker=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--backend', choices=('macos-poc', 'macos-runtime', 'windows-runtime', 'linux-native'))
+    parser.add_argument('--backend', choices=('macos-runtime', 'windows-runtime', 'linux-native'))
     parser.add_argument('--rootfs', type=lambda path: Path(path).resolve())
-    parser.add_argument('--poc-dir', type=lambda path: Path(path).resolve())
     parser.add_argument('--control-dir', type=lambda path: Path(path).resolve())
     parser.add_argument('--thread-fixtures', type=lambda path: Path(path).resolve(),
                         help='use matching prebuilt musl thread ELF files on both backends')
@@ -1998,7 +1934,7 @@ def main():
     parser.add_argument('--linux-chroot', action='store_true',
                         help='run Alpine rootfs cases using native Linux chroot with --rootfs')
     parser.add_argument('--case', action='append',
-                        choices=(ABI_CASES + MAC_CASES + NATIVE_CASES + tuple(THREAD_CASES)
+                        choices=(ABI_CASES + ('isolation.raw-open',) + NATIVE_CASES + tuple(THREAD_CASES)
                                  + ('isolation.inherited-fd',) + ALPINE_CASES + ALPINE_MAC_ONLY
                                  + X86_LINUX_CASES + tuple(MAC_JIT_CASES) + ELF_JIT_CASES
                                  + (ELF_JIT_SHADOW, ELF_JIT_BATCH, MAC_SYSCALL_CASE, FIXED_ELF_CASE, FIXED_AOT_CASE,
@@ -2024,10 +1960,8 @@ def main():
         print(f'{CLAUDE_VERSION_CASE}\tmacos-runtime (with --unicorn), linux-native (with --linux-chroot)')
         print(f'{GVISOR_COMMON_CASE}\tlinux-native, macos-runtime, windows-runtime (with --gvisor-elf)')
         for case in ABI_CASES:
-            print(f'{case}\tmacos-poc, macos-runtime, windows-runtime, linux-native (with rootfs)')
-        for case in MAC_CASES:
-            backend = 'macos-poc, macos-runtime' if case == 'isolation.raw-open' else 'macos-poc'
-            print(f'{case}\t{backend}')
+            print(f'{case}\tmacos-runtime, windows-runtime, linux-native (with rootfs)')
+        print('isolation.raw-open\tmacos-runtime')
         for case in NATIVE_CASES:
             backend = 'linux-native'
             if case == VDSO_CASE:
@@ -2057,7 +1991,7 @@ def main():
         for case in THREAD_CASES:
             windows = ', windows-runtime (with rootfs)' if case == 'thread.pthread-tls-join' else ''
             macos = ', macos-runtime (prebuilt musl fixtures)' if case in MUSL_THREAD_CASES else ''
-            print(f'{case}\tlinux-native, macos-poc (prebuilt fixtures){macos}{windows}')
+            print(f'{case}\tlinux-native{macos}{windows}')
         for case in ALPINE_CASES:
             print(f'{case}\tmacos-runtime (with rootfs), linux-native (with chroot)')
         for case in ALPINE_MAC_ONLY:
@@ -2109,25 +2043,17 @@ def main():
         parser.error('supply both CrossOver options with windows-runtime on macOS')
     if set(args.case or ()) & set(WINDOWS_NODE_CASES) and (args.backend != 'windows-runtime' or not args.rootfs):
         parser.error('Windows Node cases require windows-runtime and an x86-64 --rootfs with Node')
-    if GVISOR_COMMON_CASE in (args.case or ()) and (not args.gvisor_elf or args.backend == 'macos-poc'):
+    if GVISOR_COMMON_CASE in (args.case or ()) and not args.gvisor_elf:
         parser.error('gvisor.common requires --gvisor-elf on Linux or a runtime worker')
     if node_selected and (host_arch != 'aarch64' or not args.rootfs
                           or (args.backend == 'linux-native' and not args.linux_chroot)):
         parser.error('Node cases require an AArch64 --rootfs with Node and --linux-chroot on Linux')
     if python_selected and (not args.rootfs or (args.backend == 'linux-native' and not args.linux_chroot)):
         parser.error('Python cases require an Alpine --rootfs with python3 and --linux-chroot on Linux')
-    if cli_selected and (not args.rootfs or args.backend == 'macos-poc'
+    if cli_selected and (not args.rootfs
                          or (args.backend == 'linux-native' and not args.linux_chroot)):
         parser.error('CLI cases require an Alpine --rootfs with ripgrep, Vim and tmux and --linux-chroot on Linux')
-    if args.backend == 'macos-poc':
-        if not (args.poc_dir and args.control_dir and args.rootfs):
-            parser.error('macos-poc requires --poc-dir, --control-dir and --rootfs')
-        if set(args.case or ()) - set(ABI_CASES + MAC_CASES + tuple(THREAD_CASES)):
-            parser.error('the selected fixtures are unavailable on macos-poc')
-        if not args.thread_fixtures and set(args.case or ()) & set(THREAD_CASES):
-            parser.error('macos-poc thread cases require --thread-fixtures')
-        cases = args.case or (ABI_CASES + MAC_CASES + (tuple(THREAD_CASES) if args.thread_fixtures else ()))
-    elif args.backend == 'macos-runtime':
+    if args.backend == 'macos-runtime':
         alpine = ABI_CASES + ALPINE_CASES + ALPINE_MAC_ONLY if args.rootfs else ()
         available = RUNTIME_MAC_CASES + alpine + (MUSL_THREAD_CASES if args.thread_fixtures else ())
         cases = args.case or available
@@ -2146,7 +2072,7 @@ def main():
                 or not args.windows_dir):
             parser.error('select Windows cases and supply --windows-dir')
     else:
-        runtime_only = (MAC_CASES + tuple(MAC_JIT_CASES) + ALPINE_MAC_ONLY
+        runtime_only = (('isolation.raw-open',) + tuple(MAC_JIT_CASES) + ALPINE_MAC_ONLY
                         + ('isolation.inherited-fd', WINDOWS_ISOLATION_CASE, 'loader.interpreter-handle-x86-64',
                            ELF_JIT_THREADS, ELF_JIT_HOT, MAC_SYSCALL_CASE))
         if set(args.case or ()) & set(runtime_only):
@@ -2173,11 +2099,7 @@ def main():
             if args.linux_chroot or INSTANCE_CASE in cases:
                 require(os.geteuid() == 0, '--linux-chroot requires root in the Linux test environment')
         fixture = find_fixture(args.rootfs) if args.rootfs else None
-        if args.backend == 'macos-poc':
-            macos_fixture(args.rootfs, fixture)
-            with sandboxed_worker(args.poc_dir) as worker:
-                results = execute(args, cases, fixture, host_arch, worker)
-        elif args.backend == 'macos-runtime':
+        if args.backend == 'macos-runtime':
             jit_probe = any(case in MAC_JIT_CASES for case in cases)
             with runtime_launcher(args.runtime_dir, args.rootfs, jit_probe, node_selected,
                                   args.thread_fixtures, network=bool(set(cases) & {TCP_HTTP_CASE, NODE_HTTP_CASE, UDP_CASE, CLAUDE_INSTALL_CASE}),

@@ -13,9 +13,9 @@ extern "C" {
 
 typedef struct WaylandSocket WaylandSocket;
 
-// Listens at `socket_path` (replacing what is there) and draws through `hal`. Reads VMIA_WL_DEBUG and
-// VMIA_WINE_LEGACY_POPUPS ("1") for WaylandOptions.
-WaylandSocket *wayland_socket_create(const char *socket_path, const HostDisplayHal *hal);
+// Listens at `socket_path` (replacing what is there) and draws through `hal`, with `options` (NULL:
+// none), which the command line gives.
+WaylandSocket *wayland_socket_create(const char *socket_path, const HostDisplayHal *hal, const WaylandOptions *options);
 WaylandCompositor *wayland_socket_compositor(WaylandSocket *socket);
 // Runs the compositor until wayland_socket_stop (from any thread).
 void wayland_socket_run(WaylandSocket *socket);

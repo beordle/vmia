@@ -24,8 +24,8 @@
 # B  core/, display/, arch/aarch64/, the aarch64 engine and macos/ compile for aarch64-macos (zig)
 # C  Windows x64 worker links (zig)
 # D  Windows ARM64 worker links (zig)
-# G  macOS workers (AArch64, and x86-64 for Rosetta) and launcher link (zig; unsigned, catches missing
-#    symbols); the iOS worker (target ios-aarch64-worker) compiles for aarch64-ios into a static
+# G  macOS workers (AArch64, and x86-64 for Rosetta) and macOS's vmia, for each of them, link (zig;
+#    unsigned, catches missing symbols: vmia may leave only the frameworks' own); the iOS worker (target ios-aarch64-worker) compiles for aarch64-ios into a static
 #    library, and its files link for aarch64-macos with a caller of its interface (check_ios)
 # E  core/ unit tests and the command line's (tests/cli) build and pass (host C compiler)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
@@ -33,8 +33,10 @@
 #    Linux host, skipped on other machines); with qemu-aarch64, aarch64 guest code translated by
 #    arch/aarch64/ also runs on several emulated CPUs (zig builds it)
 # L  Linux x86-64 worker builds and runs guest programs (x86-64 Linux host; zig builds the guest
-#    programs), and tools/globals.txt says whose each of its writable globals is
-#    (tools/check_globals.sh). Skipped on other machines.
+#    programs), tools/globals.txt says whose each of its writable globals is
+#    (tools/check_globals.sh), and gdb and lldb debug guests through --debug gdb=PORT
+#    (tests/vdebug/run.sh; with VMIA_TEST_ROOTFS and either, else it says it skipped). Skipped on
+#    other machines.
 # V  vmia.wasm builds (tools/build_wasm.sh, zig; refactor/34-wasm.md, M2), with -Werror, and runs guest
 #    commands of VMIA_TEST_ROOTFS in Node through runtime/embed/js/ with the native answers
 #    (tests/wasm/run.sh), each again recording a profile and again with the image of code made ahead
@@ -189,6 +191,8 @@ tests/net/*                         LN
 tests/migrate/*                     M
 tests/snapshot-compat/*             R
 tests/external/*                    U
+tests/vdebug/*                      L
+tools/vtrace_darwin/*               -
 '
 
 # The default level: the letters that the changes since the merge base with CHECK_BASE (default:
@@ -329,7 +333,7 @@ check_A() {
 check_B() {
     need_zig B || return 0
     # Select the AArch64 host programs so the x86_64 Darwin worker stays out of this compile.
-    darwin_files=$(runtime_target_sources "$runtime" darwin-worker darwin-launcher darwin-fetch) || {
+    darwin_files=$(runtime_target_sources "$runtime" darwin-worker darwin-launcher) || {
         fail B "macOS source manifest"
         return
     }
@@ -358,14 +362,33 @@ check_G() {
         set -- -isystem "$runtime/tools/macos-sdk-stubs"
     fi
     g_failed=
-    for name in worker launcher; do
-        files=$(runtime_target_sources "$runtime" "darwin-$name")
-        cflags=$(runtime_target_cflags "$runtime" "darwin-$name")
-        # shellcheck disable=SC2086 # word lists; paths contain no spaces
-        if ! "$zig" cc -target aarch64-macos -O2 -Wall -Wextra -Werror -I "$runtime" "$@" $cflags \
-                $files -o "$out/G/$name" >"$out/G/$name.log" 2>&1; then
-            sed 's/^/    /' "$out/G/$name.log" | tail -n 30
-            g_failed="$g_failed $name"
+    files=$(runtime_target_sources "$runtime" darwin-worker)
+    cflags=$(runtime_target_cflags "$runtime" darwin-worker)
+    # shellcheck disable=SC2086 # word lists; paths contain no spaces
+    if ! "$zig" cc -target aarch64-macos -O2 -Wall -Wextra -Werror -I "$runtime" "$@" $cflags \
+            $files -o "$out/G/worker" >"$out/G/worker.log" 2>&1; then
+        sed 's/^/    /' "$out/G/worker.log" | tail -n 30
+        g_failed="$g_failed worker"
+    fi
+    # vmia: zig links no Apple framework, so the launcher may leave undefined only what the
+    # frameworks build.sh links it with define (CoreFoundation, CFNetwork, Security: core/fetch's
+    # trust and proxies; IOKit: the serial ports). Both of its builds: for the AArch64 worker, and
+    # for the x86-64 one Rosetta runs (build_rosetta_macos.sh).
+    files=$(runtime_target_sources "$runtime" darwin-launcher)
+    cflags=$(runtime_target_cflags "$runtime" darwin-launcher)
+    for variant in aarch64 x86_64; do
+        log="$out/G/launcher-$variant.log"
+        define=
+        [ "$variant" = x86_64 ] && define=-DVMIA_DARWIN_X86_64_WORKER
+        # shellcheck disable=SC2086
+        "$zig" cc -target aarch64-macos -O2 -Wall -Wextra -Werror -I "$runtime" "$@" $cflags $define \
+            $files -o "$out/G/launcher-$variant" >"$log" 2>&1 || true
+        missing=$(sed -n 's/.*undefined symbol: _\{0,1\}\([A-Za-z0-9_]*\).*/\1/p' "$log" | LC_ALL=C sort -u |
+            grep -Ev '^(k?CF|Sec|IO|kIO)[A-Za-z0-9_]*$' || true)
+        other=$(grep 'error:' "$log" | grep -v 'undefined symbol' || true)
+        if [ -n "$missing$other" ]; then
+            printf '%s\n' $missing "$other" | sed 's/^/    /' | tail -n 30
+            g_failed="$g_failed launcher-$variant"
         fi
     done
     # The x86-64 worker that Rosetta runs. zig's Mach-O linker takes no x86-64 assembly (its
@@ -398,11 +421,12 @@ cannot assemble $assembly"
 }
 
 # The iOS worker (target ios-aarch64-worker, refactor/06-hosts.md section 6.4), part of G. zig ships
-# no iOS SDK: every file is compiled for aarch64-ios against the Darwin headers zig ships for macOS
-# (which carry the iOS availability of each declaration, so what iOS lacks fails to compile), or
-# against IOS_SDK when it is set, and archived into the static library an app links. zig has no
-# iOS libSystem to link with, so the same files are also linked for aarch64-macos with a caller of
-# every call of worker/ios_aarch64.h: nothing the library calls is missing from the runtime.
+# no iOS SDK: every file is compiled for aarch64-ios 18.0 (refactor/06-hosts.md section 6.4) against
+# the Darwin headers zig ships for macOS (which carry the iOS availability of each declaration, so
+# what iOS 18.0 lacks fails to compile), or against IOS_SDK when it is set, and archived into the
+# static library an app links. zig has no iOS libSystem to link with, so the same files are also
+# linked for aarch64-macos with a caller of every call of worker/ios_aarch64.h: nothing the library
+# calls is missing from the runtime.
 # Arguments: the SDK options check_G uses for macOS.
 check_ios() {
     dir="$out/G/ios"
@@ -413,10 +437,19 @@ check_ios() {
         sdk="-isysroot $IOS_SDK"
     else
         zig_lib=$("$zig" env | sed -n 's/.*lib_dir"\{0,1\} *[=:] *"\([^"]*\)".*/\1/p')
-        sdk="-isystem $zig_lib/libc/include/any-darwin-any -isystem $runtime/tools/macos-sdk-stubs"
+        # zig 0.15 keeps the Darwin headers in any-macos-any; later releases name it any-darwin-any.
+        darwin=
+        for name in any-macos-any any-darwin-any; do
+            if [ -d "$zig_lib/libc/include/$name" ]; then darwin="$zig_lib/libc/include/$name"; break; fi
+        done
+        if [ -z "$darwin" ]; then
+            echo "    no Darwin headers under $zig_lib/libc/include"
+            return 1
+        fi
+        sdk="-isystem $darwin -isystem $runtime/tools/macos-sdk-stubs"
     fi
     # shellcheck disable=SC2086 # word lists; paths contain no spaces
-    if ! objects=$(objects_compile "$dir" "$zig" cc -target aarch64-ios -std=c11 -O2 -Wall -Wextra -Werror \
+    if ! objects=$(objects_compile "$dir" "$zig" cc -target aarch64-ios.18.0 -std=c11 -O2 -Wall -Wextra -Werror \
             -I "$runtime" $sdk $cflags -- $files); then
         # shellcheck disable=SC2086
         objects_failed "$dir" $files | tail -n 30
@@ -544,8 +577,22 @@ check_L() {
         elif ! sh "$runtime/tools/check_globals.sh" "$out/L/obj" >>"$out/L.log" 2>&1; then
             grep '^check_globals' "$out/L.log" | sed 's/^/    /'
             fail L "the scope of the worker's globals (tools/globals.txt)"
-        else
+        elif [ -z "${VMIA_TEST_ROOTFS:-}" ]; then
+            echo "    vdebug: skipped (no VMIA_TEST_ROOTFS)"
             pass L
+        else
+            vdebug_status=0
+            sh "$runtime/../tests/vdebug/run.sh" "$out/L/vmia" "$VMIA_TEST_ROOTFS" "$out/L/vdebug" \
+                >"$out/L.vdebug.log" 2>&1 || vdebug_status=$?
+            if [ "$vdebug_status" -eq 0 ]; then
+                pass L
+            elif [ "$vdebug_status" -eq 77 ]; then
+                sed 's/^/    /' "$out/L.vdebug.log"
+                pass L
+            else
+                sed 's/^/    /' "$out/L.vdebug.log" | tail -n 40
+                fail L "the debugger's server (tests/vdebug/run.sh)"
+            fi
         fi
     fi
 }

@@ -28,9 +28,13 @@ typedef struct {
     // NULL, or why the engine cannot load `program`, prepared (core/task/program.h): execve fails
     // with ENOEXEC before anything changes.
     const char *(*check)(const KernelProgram *program);
-    // Replaces the running program with `program`; returns 0, or a negative Linux errno while the
-    // old program is still there. The caller keeps `program`.
-    int (*exec)(KernelProgram *program);
+    // execve's (core/task/execve.h, KernelExecHost): optional `build` makes what can fail of the
+    // new program's image beside the old one, once the process's other threads are gone (0, or a
+    // negative Linux errno with nothing changed); `replace`, past the point of no return, puts it in
+    // the old one's place, and the calling thread starts it as the call returns (0, or a negative
+    // errno: the process ends with SIGSEGV). The caller keeps `program`.
+    int (*build)(KernelProgram *program);
+    int (*replace)(KernelProgram *program);
     // In a fork child that goes on running the parent's program (an inline vfork's execve): the
     // engine's state, of which only the calling thread's is left.
     void (*forked)(void);
@@ -99,12 +103,12 @@ void darwin_guest_process_free(KernelProcess *process);
 int32_t darwin_guest_thread_id(const KernelTask *task);
 int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, const DarwinGuestEngine *engine,
                       pthread_mutex_t *process_lock, int restoring);
-// What darwin_guest_init otherwise takes from the worker's process: the guest's standard streams
-// (host descriptors; -1: closed), instead of the worker's own 0, 1 and 2; its egress setting and
-// DNS rules (core/net/egress.h; NULL: direct, and the setting's default), instead of ELFRUN_EGRESS,
-// VMIA_PROXY and ELFRUN_DNS. For a worker that is a library in another program's process (the
-// iOS one), which reads no environment and whose standard streams are not the guest's. Set once,
-// before darwin_guest_init; `settings` must stay valid.
+// What the worker was started with, from its RunSpec: the guest's standard streams (host
+// descriptors; -1: closed), which are the worker's own 0, 1 and 2 in macOS's and not in iOS's,
+// whose worker is a library in another program's process; its egress setting and DNS rules
+// (core/net/egress.h; NULL: direct, and the setting's default). Set once, before
+// darwin_guest_init; `settings` must stay valid. Without it, the streams are 0, 1 and 2 and the
+// egress is direct.
 typedef struct {
     int streams[3];
     const char *egress, *dns;
@@ -152,8 +156,6 @@ DarwinGuestThread *darwin_guest_thread_find(int32_t tid);
 void darwin_guest_kick(DarwinGuestThread *thread);
 
 void darwin_guest_image(uint64_t base, size_t size, uint64_t brk);
-// execve replaced the program with `program` (core/task/sys_process.h, kernel_process_exec).
-void darwin_guest_on_exec(const KernelExec *program);
 void darwin_guest_on_exit(int status);
 // A signal's number on the other system, or 0 where it has none.
 int darwin_linux_to_darwin_sig(int lsig);

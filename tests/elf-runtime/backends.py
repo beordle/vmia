@@ -78,8 +78,7 @@ def windows_run(launcher, program, options=(), root=None):
 
 def clean_environment(**overrides):
     environment = os.environ.copy()
-    for name in ('KEEP_PHYSICAL_X18', 'TRACE_GUEST', 'ELFRUN_TRACE', 'ELFRUN_SYSCALL_STATS', 'ELFRUN_CODE_WRITE_WATCH',
-                 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'NODE_OPTIONS', 'PYTHONHOME', 'PYTHONPATH', 'PYTHONOPTIMIZE'):
+    for name in ('KEEP_PHYSICAL_X18', 'TRACE_GUEST', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'NODE_OPTIONS', 'PYTHONHOME', 'PYTHONPATH', 'PYTHONOPTIMIZE'):
         environment.pop(name, None)
     return environment | overrides
 
@@ -94,23 +93,30 @@ def run(command, payload=b'', environment=None, cwd=None, timeout=30, start_new_
                           cwd=cwd, env=environment if environment is not None else clean_environment())
 
 
-@contextmanager
 def macos_program(launcher, binary, *arguments):
-    """The macOS launcher runs every program in an instance over a root directory: `binary` runs
-    from its own directory, which is the root."""
+    """`vmia run` on macOS for the host ELF `binary`: its own directory is the guest's root, read-only."""
     binary = Path(binary)
-    return [launcher, 'run', '--rootfs', binary.parent, '/' + binary.name, *arguments]
+    return [launcher, 'run', '--root', f'{binary.parent}:ro', '/' + binary.name, *arguments]
 
 
+def with_options(command, *options):
+    """`command`, the words of a `vmia run`, with `options` (such as '--debug', 'shadow-stats')
+    after `run`, where the settings of the run go."""
+    command = list(command)
+    at = command.index('run') + 1
+    return [*command[:at], *options, *command[at:]]
+
+
+@contextmanager
 def runtime_launcher(runtime):
-    """Builds the macOS worker and launcher for one run (macos/build.sh) and yields the launcher."""
+    """Builds macOS's vmia and its worker for one run (runtime/build.sh) and yields vmia."""
     with tempfile.TemporaryDirectory(prefix='elf-runtime-build-', dir='/private/tmp') as temporary:
         command = ['/bin/sh', runtime / 'build.sh', temporary]
         environment = clean_environment()
         result = run(command, environment=environment, timeout=120)
         if result.returncode:
             raise AssertionError(f'macOS build failed: exit={result.returncode}, stderr={result.stderr[-700:]!r}')
-        yield Path(temporary) / 'elfrun'
+        yield Path(temporary) / 'vmia'
 
 
 # Matrix backends ----------------------------------------------------------------------------------

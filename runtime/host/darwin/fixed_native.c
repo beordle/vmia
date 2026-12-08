@@ -1,4 +1,5 @@
 #include "fixed_native.h"
+#include "core/util/debug_options.h"
 #include "../../arch/aarch64/insn_isa.h"
 #include "../../engine/shadow/aarch64.h"
 #include "../../engine/shadow/gdb_rsp.h"
@@ -324,7 +325,7 @@ const char *fixed_native_install(DarwinGuestSpace *space, const ElfImage *progra
     // The checkpoint reservation's guest addresses are the host's, and a fixed-address program's are
     // low, where macOS keeps its own memory; a guest window holds one at its own addresses.
     if (program->fixed && darwin_space_identity(space))
-        return "checkpoint requires a PIE guest, or a guest window (ELFRUN_WINDOW)";
+        return "checkpoint requires a PIE guest, or a guest window (--debug window)";
     uint64_t mask = page - 1;
     size_t count = program->region_count + interpreter->region_count;
     GuestRegion *regions = calloc(count + 2, sizeof(*regions));
@@ -538,21 +539,21 @@ static size_t fixed_native_copy_out(void *backend, const GuestMemory *memory, co
 
 static void report_stats(void) {
     AArch64ShadowSpace *shadow = running_process()->shadow;
-    if (!shadow || (!engine.trace && !getenv("ELFRUN_SYSCALL_STATS"))) return;
+    if (!shadow || (!engine.trace && !debug_option("shadow-stats"))) return;
     const AArch64ShadowStats *stats = aarch64_shadow_stats(shadow);
     dprintf(engine.diagnostic_fd,
-            "elfrun fixed_native pages=%llu indirect_misses=%llu direct_patches=%llu syscalls=%llu\n",
+            "vmia fixed_native pages=%llu indirect_misses=%llu direct_patches=%llu syscalls=%llu\n",
             (unsigned long long)stats->translated_pages,
             (unsigned long long)stats->indirect_misses,
             (unsigned long long)stats->direct_patches,
             (unsigned long long)engine.syscalls);
-    dprintf(engine.diagnostic_fd, "elfrun reclaimed JIT banks=%llu\n",
+    dprintf(engine.diagnostic_fd, "vmia reclaimed JIT banks=%llu\n",
             (unsigned long long)stats->reclaimed_banks);
-    dprintf(engine.diagnostic_fd, "elfrun translated invalidated_blocks=%llu\n",
+    dprintf(engine.diagnostic_fd, "vmia translated invalidated_blocks=%llu\n",
             (unsigned long long)stats->invalidated_pages);
     char line[1024];
     aarch64_shadow_format_stats(shadow, line, sizeof(line));
-    dprintf(engine.diagnostic_fd, "elfrun shadow %s\n", line);
+    dprintf(engine.diagnostic_fd, "vmia shadow %s\n", line);
 }
 
 static _Noreturn void end_alone(DarwinThread *state, int signal);
@@ -561,7 +562,7 @@ static _Noreturn void end_alone(DarwinThread *state, int signal);
 // `linux_sig`, the host process with it unless the process ends alone.
 static void fatal_guest_stop(uint64_t guest_pc, uint64_t fault_addr, int linux_sig, const char *reason) __attribute__((noreturn));
 static void fatal_guest_stop(uint64_t guest_pc, uint64_t fault_addr, int linux_sig, const char *reason) {
-    dprintf(engine.diagnostic_fd, "elfrun: translated ARM64 stopped at %#llx (address %#llx): %s\n",
+    dprintf(engine.diagnostic_fd, "vmia: translated ARM64 stopped at %#llx (address %#llx): %s\n",
             (unsigned long long)guest_pc, (unsigned long long)fault_addr, reason);
     DarwinThread *state = running_thread();
     if (state && ends_alone(state->thread.task.process)) {
@@ -745,6 +746,7 @@ static int64_t fn_clone_thread(DarwinThread *parent, uint64_t next_pc, const Ker
 // Ends the process as killed by Linux signal `signal`, as the host's default action does.
 static _Noreturn void terminate_by_signal(int signal) {
     report_stats();
+    gdb_rsp_on_exit(darwin_guest_process(), signal); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
     darwin_guest_process()->host->proc->default_action(signal);
     darwin_host_end(128 + signal);
 }
@@ -1061,7 +1063,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
 syscall_exit:
     if (engine.trace)
         dprintf(engine.diagnostic_fd,
-                "elfrun fixed_native syscall %llu(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) = %lld [tid=%d]\n",
+                "vmia fixed_native syscall %llu(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) = %lld [tid=%d]\n",
                 call.number, call.args[0], call.args[1], call.args[2], call.args[3],
                 call.args[4], call.args[5], result.value, state->thread.tid);
 
@@ -1100,7 +1102,7 @@ syscall_exit:
         if (result.exited == GUEST_EXIT_PROCESS && ends_alone(task->process))
             end_alone(state, (status & 0xff) << 8); // exit_group of a process that ends alone
         if (result.exited == GUEST_EXIT_PROCESS) {
-            gdb_rsp_on_exit(status);
+            gdb_rsp_on_exit(task->process, (status & 0xff) << 8);
             darwin_guest_on_exit(status);
             report_stats();
             darwin_host_end(status);
@@ -1264,7 +1266,7 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
         }
     }
     dprintf(engine.diagnostic_fd,
-            "elfrun: translated ARM64 stopped at %#llx (address %#llx): signal %d host_pc=%#lx esr=%#x\n",
+            "vmia: translated ARM64 stopped at %#llx (address %#llx): signal %d host_pc=%#lx esr=%#x\n",
             (unsigned long long)guest_pc, (unsigned long long)guest_addr, sig, (unsigned long)pc, esr);
     // A fault it cannot take ends a process that ends alone, at its safe point (deferred as a fault
     // its handler would take: the default action ends the process alone, HostProc.end_alone).
@@ -1293,8 +1295,8 @@ static void release_code(void *address, size_t size) { munmap(address, size); }
 
 // ---- Shared translations (engine/shadow/aarch64.h, "Shared translations"; shadow_share.h) ---------
 //
-// Compiled only: nothing of it has run on a Mac. Opt in with ELFRUN_SHADOW_SHARE=1, in a guest window
-// (ELFRUN_WINDOW), as the instance's processes' engines would share their banks: this process makes
+// Compiled only: nothing of it has run on a Mac. Opt in with --debug shadow-share, in a guest window
+// (--debug window), as the instance's processes' engines would share their banks: this process makes
 // them as its engine starts, and the engine's writes to them go through shadow_share.c. The engines
 // of other processes of the instance would get them by inheritance (a host fork keeps every mapping
 // of them) or as views (another engine of this process, darwin_shared_banks_view); neither is wired
@@ -1318,8 +1320,7 @@ static void write_code(void *destination, const void *source, size_t size) {
 // The instance's shared banks for the engines of this host process, NULL where they do not share:
 // only in a guest window (`space`'s, the first guest process's).
 static const ShadowSharedBanks *shared_banks_start(const DarwinGuestSpace *space) {
-    const char *setting = getenv("ELFRUN_SHADOW_SHARE");
-    if (!setting || strcmp(setting, "1") || !darwin_space_window(space)) return NULL;
+    if (!debug_option("shadow-share") || !darwin_space_window(space)) return NULL;
     // The process's instance is a local one (darwin_guest.c, shared_instance), whose first member
     // is the Instance.
     KernelLocalInstance *local = (KernelLocalInstance *)(void *)darwin_guest_process()->instance;
@@ -1397,7 +1398,7 @@ static const ExecHooks hooks = {
     .copy_out = fixed_native_copy_out,
 };
 
-// The engine's host for `self`'s memory: a guest window's (ELFRUN_WINDOW; window_memory.h) code,
+// The engine's host for `self`'s memory: a guest window's (--debug window; window_memory.h) code,
 // threads' x27 and SP, and faults.
 static void init_host(FixedProcess *self) {
     self->host = shadow_host;
@@ -1414,12 +1415,10 @@ static int start_engine(DarwinGuestSpace *space, pthread_mutex_t *lock, int diag
     pthread_cond_init(&engine.translated, NULL);
     engine.diagnostic_fd = diagnostic_fd;
     engine.trace = trace;
-    engine.seccomp_trace = getenv("ELFRUN_SECCOMP_TRACE") != NULL;
-    unsetenv("ELFRUN_SECCOMP_TRACE");
+    engine.seccomp_trace = debug_option("seccomp-trace") != NULL;
     self->threads = 1;
     engine.active = 1;
-    const char *watch_env = getenv("ELFRUN_CODE_WRITE_WATCH");
-    engine.watch_enabled = !watch_env || strcmp(watch_env, "0") != 0;
+    engine.watch_enabled = !debug_option("no-code-write-watch");
     shadow_host.watch = engine.watch_enabled;
     shadow_host.ended = end_at_safe_point;
     // A host that cannot generate code (host_abilities.h; iOS, or macOS without allow-jit) gives
@@ -1438,13 +1437,10 @@ static int start_engine(DarwinGuestSpace *space, pthread_mutex_t *lock, int diag
     shadow_host.shared = generates_code ? shared_banks_start(space) : NULL;
     init_host(self);
     if (!(self->shadow = aarch64_shadow_init(&self->host))) return 125;
-    const char *gdb_env = getenv("ELFRUN_GDB");
-    if (gdb_env && *gdb_env) {
-        int gdb_port = atoi(gdb_env);
-        if (gdb_port > 0 && aarch64_shadow_gdb_init(self->shadow, gdb_port, engine.diagnostic_fd) != 0) {
-            dprintf(engine.diagnostic_fd, "vdebug: failed to bind 127.0.0.1:%d\n", gdb_port);
-            return 125;
-        }
+    int gdb_port = gdb_rsp_port();
+    if (gdb_port < 0 || (gdb_port > 0 && aarch64_shadow_gdb_init(self->shadow, gdb_port, engine.diagnostic_fd) != 0)) {
+        dprintf(engine.diagnostic_fd, "vdebug: cannot serve a debugger on --debug gdb=%s\n", debug_option("gdb"));
+        return 125;
     }
     exec_hooks_set(&space->memory, &hooks, self->shadow);
 
@@ -1462,13 +1458,12 @@ static _Noreturn void run_main(DarwinThread *thread, uint64_t pc) {
     enter_thread(thread);
     pthread_mutex_lock(engine.lock);
     if (gdb_rsp_active()) {
-        aarch64_shadow_gdb_stop_locked(engine.root.shadow, &thread->arch, &pc, 5, 0,
-                                       kernel_gettid(&thread->thread.task));
+        aarch64_shadow_gdb_stop_locked(engine.root.shadow, &thread->arch, &pc, 5, 0, &thread->thread.task);
     }
     uintptr_t shadow = aarch64_shadow_enter_locked(engine.root.shadow, &thread->arch, pc);
     pthread_mutex_unlock(engine.lock);
     if (!shadow) {
-        dprintf(engine.diagnostic_fd, "elfrun: cannot translate continuation %#llx\n", (unsigned long long)pc);
+        dprintf(engine.diagnostic_fd, "vmia: cannot translate continuation %#llx\n", (unsigned long long)pc);
         darwin_host_end(125);
     }
     darwin_jit_write_protect(1);
@@ -1529,7 +1524,7 @@ static void capture_checkpoint(int image) {
             snprintf(save.message, sizeof(save.message), "publication was not confirmed, guest resumed");
         }
     }
-    dprintf(engine.diagnostic_fd, "elfrun: cannot checkpoint: %s\n", save.message);
+    dprintf(engine.diagnostic_fd, "vmia: cannot checkpoint: %s\n", save.message);
     kernel_snapshot_resume(&control);
     kernel_current = NULL;
     darwin_guest_checkpoint_rejected();
@@ -1555,7 +1550,7 @@ int fixed_native_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entr
 
     DarwinThread *main_thread = NULL;
     if (allocate_thread_state(&engine.root, &main_thread)) {
-        dprintf(diagnostic_fd, "elfrun: cannot allocate fixed_native thread state\n");
+        dprintf(diagnostic_fd, "vmia: cannot allocate fixed_native thread state\n");
         return 125;
     }
     aarch64_set_guest_sp(&main_thread->arch, sp.value);
@@ -1614,7 +1609,7 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, pthread_mutex_t *lock, 
     int error = kernel_snapshot_restore(&restore, data, size);
     munmap(data, size);
     if (error || !threads.count) {
-        dprintf(diagnostic_fd, "elfrun: cannot restore checkpoint: %s\n", error ? restore.message : "no guest thread");
+        dprintf(diagnostic_fd, "vmia: cannot restore checkpoint: %s\n", error ? restore.message : "no guest thread");
         return 125;
     }
     kernel_snapshot_restore_release(&restore);
@@ -1722,7 +1717,7 @@ int fixed_native_load(KernelInprocessChild *child, KernelProgram *program) {
     kernel_program_release(program);
     *program = (KernelProgram){0};
     if (error) {
-        if (engine.trace) dprintf(engine.diagnostic_fd, "elfrun exec in-process: %s\n", error);
+        if (engine.trace) dprintf(engine.diagnostic_fd, "vmia exec in-process: %s\n", error);
         return -LINUX_ENOMEM;
     }
     self->first->pending_sp = sp;

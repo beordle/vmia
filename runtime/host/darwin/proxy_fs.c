@@ -323,13 +323,15 @@ const KernelHostfsLower proxy_fs_hostfs = {
     .native_fifo = 1,
 };
 
-int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *files, struct Instance *instance,
-                   const KernelBlockHooks *block) {
+int proxy_fs_open(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, struct Instance *instance, const KernelBlockHooks *block,
+                  KernelMountPlan *plan, KernelMountPlanDir dirs[ROOTFS_MOUNT_COUNT]) {
     static const char *const prefixes[ROOTFS_MOUNT_COUNT] = {"/", "/root", "/tmp", NULL};
     RootfsReply reply = {0};
     int unused;
     RootfsRequest request = {.query = ROOTFS_MOUNTS, .nodes = {{-1, 0}, {-1, 0}}, .socket = -1};
     if (rootfs_call(channel, &request, &reply, &unused)) return -LINUX_EIO;
+    plan->dirs = dirs;
+    plan->dir_count = 0;
     for (int mount = 0; mount < ROOTFS_MOUNT_COUNT; ++mount) {
         if (!(reply.mounts.present & (1u << mount))) continue;
         fs[mount] = (ProxyFs){.channel = channel, .mount = mount};
@@ -347,8 +349,13 @@ int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *fil
                                     kernel_indexfs_root(&fs[mount].index)};
             flags = KERNEL_MOUNT_READ_ONLY;
         }
-        if (!kernel_files_mount(files, fs[mount].prefix, layer.ops, layer.fs, layer.root, flags))
-            return -LINUX_ENOMEM;
+        if (mount == ROOT_MOUNT) {
+            plan->root = layer;
+            plan->root_flags = flags;
+            plan->root_is_host = 1;
+        } else {
+            dirs[plan->dir_count++] = (KernelMountPlanDir){fs[mount].prefix, layer, flags};
+        }
     }
     return 0;
 }

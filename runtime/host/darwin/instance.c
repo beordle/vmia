@@ -22,24 +22,16 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-enum { REQUEST_MAGIC = 0x31464c45, START = 1, STOP = 2, CAMERA_ATTACH = 3, CAMERA_DETACH = 4,
-       START_CHECKPOINT = 5, START_RESTORE = 6, INSTANCE_RESTORED = 7, CAPTURE_REJECTED = 8, START_FDS = 7,
-       ARG_BYTES = 32768, ARG_LIMIT = 256, MEMBER_LIMIT = 64 };
+enum { REQUEST_MAGIC = 0x31464c45, START = 1, STOP = 2, START_RESTORE = 3, MEMBER_LIMIT = 64 };
+// The descriptors of a start: the reply's end, the specification, the standard streams, and for a
+// restore the snapshot.
+enum { START_FDS = 5, RESTORE_FDS = 6 };
 
-typedef struct { uint32_t magic, operation, options; } Request;
+typedef struct { uint32_t magic, operation; } Request;
 typedef struct { int error, status; } Reply;
 typedef struct { pid_t leader; int lifetime, reply, exited; } Member;
 
 static volatile sig_atomic_t interrupted;
-static volatile sig_atomic_t checkpoint_gate = -1;
-
-static void checkpoint_signal(int signal) {
-    (void)signal;
-    int saved = errno;
-    const char request = CHECKPOINT_SAVE;
-    if (checkpoint_gate >= 0) (void)write(checkpoint_gate, &request, 1);
-    errno = saved;
-}
 
 static void interrupt(int signal) {
     (void)signal;
@@ -47,7 +39,7 @@ static void interrupt(int signal) {
 }
 
 static int failure(const char *message, int error) {
-    fprintf(stderr, "elfrun: %s: %s\n", message, strerror(error));
+    fprintf(stderr, "vmia: %s: %s\n", message, strerror(error));
     return 125;
 }
 
@@ -79,11 +71,10 @@ static int control_socket(const char *path, int server) {
     return -1;
 }
 
-static int read_exact(int fd, void *buffer, size_t size, int positional) {
+static int read_exact(int fd, void *buffer, size_t size) {
     size_t done = 0;
     while (done < size) {
-        ssize_t count = positional ? pread(fd, (char *)buffer + done, size - done, (off_t)done) :
-                                     read(fd, (char *)buffer + done, size - done);
+        ssize_t count = read(fd, (char *)buffer + done, size - done);
         if (count < 0 && errno == EINTR) continue;
         if (count <= 0) return count == 0 ? EPIPE : errno;
         done += (size_t)count;
@@ -98,122 +89,53 @@ static void reply_and_close(int fd, int error, int status) {
     close(fd);
 }
 
-typedef struct {
-    int image;
-    int worker_gate, launcher_gate;
-    const WorkerCheckpointPublisher *publisher;
-} CheckpointRequest;
-
-static int wait_for_reply(int peer, Reply *reply, const CheckpointRequest *checkpoint) {
-    if (checkpoint && checkpoint->publisher) {
-        struct pollfd fds[] = {{peer, POLLIN, 0}, {checkpoint->launcher_gate, POLLIN, 0}};
-        for (;;) {
-            if (poll(fds, 2, -1) < 0) {
-                if (errno == EINTR) continue;
-                return errno;
-            }
-            if (fds[1].revents & POLLIN) {
-                int error = worker_checkpoint_answer(fds[1].fd, checkpoint->publisher);
-                if (error) {
-                    shutdown(fds[1].fd, SHUT_RDWR);
-                    fds[1].fd = -1;
-                }
-            } else if (fds[1].revents) {
-                fds[1].fd = -1;
-            }
-            if (fds[0].revents) break;
-        }
-    }
-    return read_exact(peer, reply, sizeof(*reply), 0);
-}
-
-static int transact(const char *control, unsigned op, FILE *args, const CheckpointRequest *checkpoint) {
+// Sends `operation` with `files` after the reply's end, and waits for the reply.
+static int transact(const char *control, unsigned operation, const int *files, size_t count) {
     int fd = control_socket(control, 0);
-    if (fd < 0) return failure("connect to instance", errno);
+    if (fd < 0) return failure("connect to the instance", errno);
     int peer[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, peer)) {
         int error = errno;
         close(fd);
-        return failure("create instance reply channel", error);
+        return failure("create the instance's reply channel", error);
     }
-    Request request = {REQUEST_MAGIC, op, args ? worker_options() : 0};
-    int image = checkpoint ? checkpoint->image : -1;
-    int gate = checkpoint ? checkpoint->worker_gate : -1;
-    const int files[] = {peer[1], args ? fileno(args) : -1, STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO, image, gate};
-    size_t count = !args ? 1 : !checkpoint ? 5 : gate < 0 ? 6 : START_FDS;
-    int error = ipc_send(fd, &request, sizeof(request), files, count, 0) ? errno : 0;
+    Request request = {REQUEST_MAGIC, operation};
+    int sent[RESTORE_FDS] = {peer[1]};
+    for (size_t i = 0; i < count; ++i) sent[i + 1] = files[i];
+    int error = ipc_send(fd, &request, sizeof(request), sent, count + 1, 0) ? errno : 0;
     close(fd);
     close(peer[1]);
     Reply reply = {0};
-    if (!error) error = wait_for_reply(peer[0], &reply, checkpoint);
+    if (!error) error = read_exact(peer[0], &reply, sizeof(reply));
     close(peer[0]);
     if (error) return failure("instance request", error);
-    if (reply.error) {
-        const char *operation = args ? "launch instance worker" :
-                                op == STOP ? "stop instance" : "change simulated camera";
-        return failure(operation, reply.error);
-    }
+    if (reply.error) return failure(files ? "start the instance's worker" : "stop the instance", reply.error);
     return reply.status;
 }
 
-static int run_member(const char *control, char *const arguments[], unsigned operation, const CheckpointRequest *request) {
+int instance_member(const char *control, const void *spec, size_t size, int input, int image) {
     // Reserve closed standard slots before allocating the request's files.
     for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; ++fd) {
         if (fcntl(fd, F_GETFD) >= 0) continue;
         if (errno != EBADF || open("/dev/null", O_RDWR | O_CLOEXEC) < 0)
-            return failure("prepare instance stdio", errno);
+            return failure("prepare the instance's standard streams", errno);
     }
-    FILE *args = tmpfile();
-    if (!args) return failure("prepare instance arguments", errno);
-    size_t bytes = 0;
-    int error = 0;
-    for (size_t i = 0; arguments[i]; ++i) {
-        size_t length = strlen(arguments[i]) + 1;
-        if (i == ARG_LIMIT || length > ARG_BYTES - bytes) { error = E2BIG; break; }
-        if (fwrite(arguments[i], 1, length, args) != length) { error = errno; break; }
-        bytes += length;
+    if (size > WORKER_SPEC_BYTES) return failure("the worker's specification", E2BIG);
+    FILE *file = tmpfile();
+    if (!file) return failure("prepare the worker's specification", errno);
+    int status;
+    if (fwrite(spec, 1, size, file) != size || fflush(file)) status = failure("prepare the worker's specification", errno);
+    else {
+        const int files[] = {fileno(file), input, STDOUT_FILENO, STDERR_FILENO, image};
+        status = transact(control, image < 0 ? START : START_RESTORE, files, image < 0 ? START_FDS - 1 : RESTORE_FDS - 1);
     }
-    if (!error && fflush(args)) error = errno;
-    int status = error ? failure("prepare instance arguments", error) : transact(control, operation, args, request);
-    fclose(args);
+    fclose(file);
     return status;
 }
 
-int instance_run(const char *control, char *const arguments[]) { return run_member(control, arguments, START, NULL); }
-
-int instance_run_checkpoint(const char *control, char *const arguments[], int image,
-                            const WorkerCheckpointPublisher *publisher) {
-    CheckpointRequest request = {.image = image, .worker_gate = -1, .launcher_gate = -1, .publisher = publisher};
-    if (!publisher) return run_member(control, arguments, START_RESTORE, &request);
-    int gate[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, gate)) return failure("create checkpoint channel", errno);
-    struct sigaction action = {.sa_handler = checkpoint_signal};
-    sigemptyset(&action.sa_mask);
-    int enabled = 1;
-    if (setsockopt(gate[0], SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) ||
-        fcntl(gate[0], F_SETFL, O_NONBLOCK) || sigaction(SIGUSR2, &action, NULL)) {
-        int error = errno;
-        close(gate[0]);
-        close(gate[1]);
-        return failure("prepare checkpoint channel", error);
-    }
-    checkpoint_gate = gate[0];
-    request.launcher_gate = gate[0];
-    request.worker_gate = gate[1];
-    int result = run_member(control, arguments, START_CHECKPOINT, &request);
-    checkpoint_gate = -1;
-    close(gate[0]);
-    close(gate[1]);
-    return result;
-}
-
-int instance_stop(const char *control) {
-    return transact(control, STOP, NULL, NULL);
-}
-
-int instance_private_start(PrivateInstance *instance, const char *worker, const RootfsConfig *rootfs) {
+int instance_private_start(PrivateInstance *instance, const char *worker, const InstanceConfig *config) {
     *instance = (PrivateInstance){.supervisor = -1};
-    strcpy(instance->directory, "/private/tmp/elfrun-run.XXXXXX");
+    strcpy(instance->directory, "/private/tmp/vmia-run.XXXXXX");
     if (!mkdtemp(instance->directory)) return errno;
     snprintf(instance->control, sizeof(instance->control), "%s/control", instance->directory);
     pid_t supervisor = fork();
@@ -222,10 +144,7 @@ int instance_private_start(PrivateInstance *instance, const char *worker, const 
         rmdir(instance->directory);
         return error;
     }
-    if (!supervisor) {
-        const DarwinSerialConfig serial = {0};
-        _exit(instance_serve(worker, rootfs, instance->control, &serial));
-    }
+    if (!supervisor) _exit(instance_serve(worker, config, instance->control));
     instance->supervisor = supervisor;
     // Ready once its control socket answers; a supervisor that ends first could not start.
     for (;;) {
@@ -246,21 +165,13 @@ int instance_private_start(PrivateInstance *instance, const char *worker, const 
 
 void instance_private_stop(PrivateInstance *instance) {
     if (instance->supervisor > 0) {
-        if (transact(instance->control, STOP, NULL, NULL)) kill(instance->supervisor, SIGTERM);
+        if (transact(instance->control, STOP, NULL, 0)) kill(instance->supervisor, SIGTERM);
         while (waitpid(instance->supervisor, NULL, 0) < 0 && errno == EINTR) {}
     }
     instance->supervisor = -1;
     unlink(instance->control);
     rmdir(instance->directory);
 }
-
-int instance_camera(const char *control, int present) {
-    return transact(control, present ? CAMERA_ATTACH : CAMERA_DETACH, NULL, NULL);
-}
-
-int instance_restored(const char *control) { return transact(control, INSTANCE_RESTORED, NULL, NULL); }
-
-int instance_capture_rejected(const char *control) { return transact(control, CAPTURE_REJECTED, NULL, NULL); }
 
 static int snapshot_pid(int fd, pid_t *pid) {
     struct stat status;
@@ -284,32 +195,21 @@ static int snapshot_pid(int fd, pid_t *pid) {
     return error;
 }
 
-static int start_member(Member *member, const char *worker, int broker, int fds[START_FDS], const Request *request,
+static int start_member(Member *member, const char *worker, int broker, const int *fds, const Request *request,
                         InstanceJobs *jobs) {
+    // The worker reads its specification itself (worker_start.h); here only that it is one.
     struct stat info;
     if (fstat(fds[1], &info)) return errno;
-    if (!S_ISREG(info.st_mode) || info.st_size < 2 || info.st_size > ARG_BYTES) return EINVAL;
-    char payload[ARG_BYTES];
-    int error = read_exact(fds[1], payload, (size_t)info.st_size, 1);
-    if (error) return error;
-    if (!payload[0] || payload[info.st_size - 1]) return EINVAL;
-    char *args[ARG_LIMIT + 2];
-    args[0] = (char *)worker;
-    size_t argc = 1;
-    for (char *p = payload; p < payload + info.st_size; p += strlen(p) + 1) {
-        if (argc == ARG_LIMIT + 1) return E2BIG;
-        args[argc++] = p;
-    }
-    args[argc] = NULL;
+    if (!S_ISREG(info.st_mode) || info.st_size <= 0 || info.st_size > WORKER_SPEC_BYTES) return EINVAL;
     pid_t guest = 0;
-    if (request->operation == START_RESTORE && (error = snapshot_pid(fds[5], &guest))) return error;
-    int image = request->operation == START ? -1 : fds[5];
-    int gate = request->operation == START_CHECKPOINT ? fds[6] : -1;
+    int image = request->operation == START_RESTORE ? fds[5] : -1;
+    int error = image < 0 ? 0 : snapshot_pid(image, &guest);
+    if (error) return error;
     // The worker opens the program itself, through the instance's mounts.
     int lifetime[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, lifetime)) return errno;
     pid_t pid;
-    error = worker_spawn(&pid, worker, args, broker, lifetime[1], image, gate, fds + 2, request->options);
+    error = worker_spawn(&pid, worker, broker, lifetime[1], fds[1], image, -1, fds + 2);
     close(lifetime[1]);
     if (!error) {
         error = instance_jobs_start(jobs, pid, guest);
@@ -325,9 +225,9 @@ static int start_member(Member *member, const char *worker, int broker, int fds[
 
 static void request_member(int control, const char *worker, int broker, Member *members, int *stop, InstanceJobs *jobs) {
     Request request;
-    int fds[START_FDS];
+    int fds[RESTORE_FDS];
     size_t count;
-    ssize_t size = ipc_receive(control, &request, sizeof(request), fds, START_FDS, &count, MSG_DONTWAIT);
+    ssize_t size = ipc_receive(control, &request, sizeof(request), fds, RESTORE_FDS, &count, MSG_DONTWAIT);
     if (size < 0 || !count) return;
     uid_t uid;
     gid_t gid;
@@ -337,28 +237,12 @@ static void request_member(int control, const char *worker, int broker, Member *
     }
     int error = EINVAL;
     if (size == sizeof(request) && request.magic == REQUEST_MAGIC) {
-        if (request.operation == STOP && count == 1 && !request.options) {
+        if (request.operation == STOP && count == 1) {
             *stop = fds[0];
             return;
         }
-        if (count == 1 && !request.options &&
-            (request.operation == CAMERA_ATTACH || request.operation == CAMERA_DETACH)) {
-            error = instance_jobs_camera(jobs, request.operation == CAMERA_ATTACH);
-            reply_and_close(fds[0], error, error ? 125 : 0);
-            return;
-        }
-        if (count == 1 && !request.options && request.operation == INSTANCE_RESTORED) {
-            reply_and_close(fds[0], 0, jobs->restored ? 0 : 3);
-            return;
-        }
-        if (count == 1 && !request.options && request.operation == CAPTURE_REJECTED) {
-            reply_and_close(fds[0], 0, jobs->capture_rejected ? 0 : 3);
-            jobs->capture_rejected = 0;
-            return;
-        }
-        size_t expected = request.operation == START ? 5 : request.operation == START_RESTORE ? 6 :
-                          request.operation == START_CHECKPOINT ? START_FDS : 0;
-        if (expected == count && !(request.options & ~WORKER_OPTIONS)) {
+        size_t expected = request.operation == START ? START_FDS : request.operation == START_RESTORE ? RESTORE_FDS : 0;
+        if (expected == count) {
             size_t index = 0;
             while (index < MEMBER_LIMIT && members[index].leader) ++index;
             error = index < MEMBER_LIMIT ? start_member(&members[index], worker, broker, fds, &request, jobs) : EAGAIN;
@@ -406,40 +290,13 @@ static void terminate_members(Member *members) {
     }
 }
 
-// The supervisor's egress setting, for the service's dials: ELFRUN_EGRESS, or the desktop's
-// VMIA_PROXY, whose socks5h:// is socks5:// here (darwin_guest.c reads it the same way).
-static const char *supervisor_egress(char *desktop, size_t capacity) {
-    const char *setting = getenv("ELFRUN_EGRESS");
-    const char *proxy = getenv("VMIA_PROXY");
-    if (setting || !proxy || strlen(proxy) >= capacity) return setting;
-    strcpy(desktop, proxy);
-    if (!strncmp(desktop, "socks5h://", 10)) memmove(desktop + 6, desktop + 7, strlen(desktop + 7) + 1);
-    return desktop;
-}
-
 // The supervisor: the instance's service (instance_service.h) in this process, and the workers it
 // starts as the instance's members, each a host process of its own.
-int instance_serve(const char *worker, const RootfsConfig *rootfs, const char *path,
-                   const DarwinSerialConfig *serial) {
+int instance_serve(const char *worker, const InstanceConfig *config, const char *path) {
     InstanceService service;
-    char desktop[600];
-    int error = instance_service_init(&service, rootfs, getenv("ELFRUN_INSTANCE_TMP"), NULL, 0, serial,
-                                      supervisor_egress(desktop, sizeof(desktop)));
+    int error = instance_service_init(&service, &config->rootfs, NULL, NULL, 0, &config->serial, config->egress);
     if (error) return failure("start the instance's service", error);
     int control = -1, stop = -1;
-    const char *wl_sock = getenv("ELFRUN_WAYLAND_SOCK");
-    if (wl_sock && *wl_sock) {
-        LocalNamespace *local = &service.local;
-        (void)local_namespace_expose(local, "/tmp/wayland-0", wl_sock);
-        (void)local_namespace_expose(local, "/run/user/0/wayland-0", wl_sock);
-        (void)local_namespace_expose(local, "/run/user/1000/wayland-0", wl_sock);
-        const char *gpu_sock = getenv("ELFRUN_VIRGL_SOCK");
-        const char *tray_sock = getenv("ELFRUN_TRAY_SOCK");
-        if (gpu_sock && *gpu_sock)
-            error = local_namespace_expose(local, "/tmp/vmia-virgl", gpu_sock);
-        if (!error && tray_sock && *tray_sock)
-            error = local_namespace_expose(local, "/tmp/vmia-tray", tray_sock);
-    }
     struct sigaction stop_signal = {.sa_handler = interrupt}, child_signal = {.sa_handler = SIG_DFL};
     if (!error && (sigaction(SIGINT, &stop_signal, NULL) || sigaction(SIGTERM, &stop_signal, NULL) ||
                    sigaction(SIGCHLD, &child_signal, NULL))) error = errno;

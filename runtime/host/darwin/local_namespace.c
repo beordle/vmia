@@ -21,7 +21,7 @@ struct LocalName {
 
 int local_namespace_init(LocalNamespace *local, const char *base) {
     *local = (LocalNamespace){0};
-    int length = snprintf(local->directory, sizeof(local->directory), "%s/elfrun-sockets.XXXXXX", base ? base : "/tmp");
+    int length = snprintf(local->directory, sizeof(local->directory), "%s/vmia-sockets.XXXXXX", base ? base : "/tmp");
     if (length < 0 || (size_t)length >= sizeof(local->directory)) {
         local->directory[0] = 0;
         errno = ENAMETOOLONG;
