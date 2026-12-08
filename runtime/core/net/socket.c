@@ -2030,6 +2030,76 @@ static int64_t exchanged(const void *query, size_t size, int64_t length, uint8_t
     return length >= 0 ? length : (int64_t)kernel_dns_error(query, size, KERNEL_DNS_SERVFAIL, reply, capacity);
 }
 
+// The DNS hook's verdict on `query` (core/net/egress.h), the clock set for its answer cache. When
+// an identical exchange of the instance is in flight (CACHE_BUSY), waits for it to settle, with
+// the locks dropped, up to DNS_WAIT_MS, asking again each time the instance's DNS wake point rings;
+// then goes alone. Returns the verdict, or EINTR when the thread has a signal to take.
+static int dns_ask(const GuestSockets *sockets, SocketObject *socket, const KernelEgress *handler,
+                   const uint8_t *query, size_t size, KernelEgressDns *dns) {
+    const KernelEgressDns asked = *dns;
+    dns->now = kernel_clock_monotonic_ns();
+    int verdict = handler->dns_query(handler, query, size, dns);
+    if (verdict < 0 || dns->cache != KERNEL_EGRESS_DNS_CACHE_BUSY) return verdict;
+    KernelTask *task = kernel_current;
+    Instance *instance = task && task->process ? task->process->instance : NULL;
+    int64_t deadline = dns->now + (int64_t)DNS_WAIT_MS * 1000000;
+    if (instance && instance->dns_settled && instance->wake) {
+        KernelWakeWatch watch = {0};
+        kernel_wake_watch(instance->wake, &watch, instance->dns_settled);
+        for (;;) {
+            KernelThreadBlocker blocker;
+            kernel_blocker_init(&blocker);
+            KernelWaiter waiter = {.blocker = &blocker, .interest_mask = GUEST_EVENT_IN};
+            kernel_wq_add(&watch.queue, &waiter);
+            kernel_wake_arm(instance->wake, watch.point);
+            *dns = asked;
+            dns->now = kernel_clock_monotonic_ns();
+            dns->retry = 1;
+            verdict = handler->dns_query(handler, query, size, dns);
+            int waiting = verdict >= 0 && dns->cache == KERNEL_EGRESS_DNS_CACHE_BUSY && dns->now < deadline;
+            if (waiting && !may_wait()) verdict = -LINUX_EINTR;
+            else if (waiting) {
+                socket_before_wait(sockets, socket);
+                kernel_blocker_wait_interruptible(&blocker, deadline);
+                socket_after_wait(sockets, socket);
+            }
+            kernel_wq_remove(&watch.queue, &waiter);
+            kernel_blocker_destroy(&blocker);
+            if (verdict < 0 || !waiting) break;
+        }
+        kernel_wake_unwatch(instance->wake, &watch);
+        if (verdict < 0 || dns->cache != KERNEL_EGRESS_DNS_CACHE_BUSY) return verdict;
+    }
+    *dns = asked;
+    dns->now = kernel_clock_monotonic_ns();
+    dns->retry = 1;
+    dns->alone = 1;
+    return handler->dns_query(handler, query, size, dns);
+}
+
+// Tells the DNS hook's answer cache the reply of an exchange (`length`, or the errno it failed
+// with), and wakes those of the instance that wait for it.
+static void dns_settle(const KernelEgress *handler, const uint8_t *query, size_t size, KernelEgressDns *dns,
+                       const uint8_t *reply, int64_t length) {
+    if (!handler || !handler->dns_reply) return;
+    dns->now = kernel_clock_monotonic_ns();
+    if (!handler->dns_reply(handler, query, size, dns, reply, length > 0 ? (size_t)length : 0)) return;
+    KernelTask *task = kernel_current;
+    Instance *instance = task && task->process ? task->process->instance : NULL;
+    if (instance && instance->dns_settled && instance->wake)
+        kernel_wake_notify(instance->wake, instance->dns_settled, GUEST_EVENT_IN);
+}
+
+// A UDP reply that came from port 53 of `source`, for the DNS hook's answer cache (which keeps it
+// only when a query of the instance asked for it). It is copied first: `bytes` may be the guest's.
+static void dns_heard(const KernelEgress *handler, const KernelNetEndpoint *source, const void *bytes, size_t size) {
+    if (!handler->dns_reply || size > KERNEL_DNS_CACHE_REPLY_MAX || size < KERNEL_DNS_HEADER) return;
+    uint8_t copy[KERNEL_DNS_CACHE_REPLY_MAX];
+    memcpy(copy, bytes, size);
+    KernelEgressDns dns = {.transport = KERNEL_EGRESS_DATAGRAM, .server = *source};
+    dns_settle(handler, NULL, 0, &dns, copy, (int64_t)size);
+}
+
 // A UDP query to name server `destination` (the host address `to`, as the guest gave it): what the
 // DNS hook makes of it. Returns 0 when it is routed as any datagram, else 1 with *result what the
 // send returns.
@@ -2043,14 +2113,15 @@ static int dns_datagram(const GuestSockets *sockets, SocketObject *socket, const
     }
     KernelEgressDns dns = {.transport = KERNEL_EGRESS_DATAGRAM, .server = *destination, .answer = reply,
                            .capacity = DNS_MESSAGE_MAX};
-    int verdict = handler->dns_query(handler, data, size, &dns);
+    int verdict = dns_ask(sockets, socket, handler, data, size, &dns);
     int64_t sent = verdict < 0 ? verdict : (int64_t)size;
     if (verdict == KERNEL_EGRESS_DNS_ANSWER) {
         int error = queue_answer(socket, to, to_size, reply, dns.size);
         if (error) sent = error;
     } else if (verdict == KERNEL_EGRESS_DNS_FORWARD && dns.transport == KERNEL_EGRESS_STREAM) {
-        int64_t length = exchanged(data, size, dns_exchange(sockets, socket, &dns.server, &dns.route, data, size, reply,
-                                                            DNS_MESSAGE_MAX), reply, DNS_MESSAGE_MAX);
+        int64_t length = dns_exchange(sockets, socket, &dns.server, &dns.route, data, size, reply, DNS_MESSAGE_MAX);
+        dns_settle(handler, data, size, &dns, reply, length);
+        length = exchanged(data, size, length, reply, DNS_MESSAGE_MAX);
         KernelDnsQuery query;
         if (length > 0 && !kernel_dns_parse_query(data, size, &query))
             length = (int64_t)kernel_dns_truncate(reply, (size_t)length, query.udp_size);
@@ -2253,6 +2324,8 @@ static int64_t receive_packet(const GuestSockets *sockets, SocketObject *socket,
             if (arrival) *arrival = native_arrival;
             result -= (int64_t)header;
             if (relay && size) memcpy(data, buffer + header, (size_t)result < size ? (size_t)result : size);
+            if (dns && source.port == 53 && !query && !(mode & MSG_PEEK) && (size_t)result <= size)
+                dns_heard(handler, &source, relay ? buffer + header : data, (size_t)result);
             break;
         }
         // A peeked datagram that is dropped still leaves the queue.
@@ -2515,16 +2588,23 @@ static int dns_stream_query(const GuestSockets *sockets, SocketObject *socket, c
     KernelEgressDns dns = {.transport = KERNEL_EGRESS_STREAM, .answer = reply + 2, .capacity = DNS_MESSAGE_MAX};
     const KernelNetSockaddr *peer = &socket->state->routed_peer.address;
     dns.server = kernel_net_endpoint_at(&peer->address, peer->port);
-    int verdict = handler && handler->dns_query ? handler->dns_query(handler, query, size, &dns) : KERNEL_EGRESS_DNS_PASS;
+    int verdict = handler && handler->dns_query ? dns_ask(sockets, socket, handler, query, size, &dns)
+                                                : KERNEL_EGRESS_DNS_PASS;
+    if (verdict == -LINUX_EINTR) {
+        kernel_call_free(reply);
+        return verdict;
+    }
     if (verdict == KERNEL_EGRESS_DNS_PASS) {
         egress_route(KERNEL_EGRESS_STREAM, &dns.server, &dns.route);
         verdict = KERNEL_EGRESS_DNS_FORWARD;
     }
     int64_t length = 0;
     if (verdict == KERNEL_EGRESS_DNS_ANSWER) length = (int64_t)dns.size;
-    else if (verdict == KERNEL_EGRESS_DNS_FORWARD)
-        length = exchanged(query, size, dns_exchange(sockets, socket, &dns.server, &dns.route, query, size, reply + 2, DNS_MESSAGE_MAX),
-                           reply + 2, DNS_MESSAGE_MAX);
+    else if (verdict == KERNEL_EGRESS_DNS_FORWARD) {
+        length = dns_exchange(sockets, socket, &dns.server, &dns.route, query, size, reply + 2, DNS_MESSAGE_MAX);
+        dns_settle(handler, query, size, &dns, reply + 2, length);
+        length = exchanged(query, size, length, reply + 2, DNS_MESSAGE_MAX);
+    }
     else if (verdict < 0)
         length = (int64_t)kernel_dns_error(query, size, KERNEL_DNS_SERVFAIL, reply + 2, DNS_MESSAGE_MAX);
     int error = length < 0 ? (int)length : 0;

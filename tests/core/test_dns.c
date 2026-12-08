@@ -600,7 +600,7 @@ static void test_handler(void) {
     CHECK(!kernel_egress_set_dns(&config, "", &line));
     CHECK(!kernel_egress_of(&config)); // as before: no handler at all
     CHECK(!kernel_egress_set_dns(&config, "blocked.test nxdomain; direct:192.0.2.53", &line));
-    CHECK(!kernel_egress_attach(&config, NULL));
+    CHECK(!kernel_egress_attach(&config, NULL, NULL));
     const KernelEgress *egress = kernel_egress_of(&config);
     CHECK(egress && egress->dns_query);
     uint8_t message[512], reply[512];
@@ -626,14 +626,14 @@ static void test_handler(void) {
     CHECK(!kernel_egress_parse("socks5://127.0.0.1:1080", &config));
     config.audit = (KernelEgressAudit){.record = record};
     CHECK(!kernel_egress_set_dns(&config, ".test fake-ip; .remote remote:192.0.2.53/tcp", &line));
-    CHECK(kernel_egress_attach(&config, NULL) != NULL);
+    CHECK(kernel_egress_attach(&config, NULL, NULL) != NULL);
     KernelDnsPrivateMap private;
     const KernelDnsMapAccess *map = kernel_dns_map_private(&private);
     KernelDnsMapping other = {.pools = {pool(ipv4(10, 0, 0, 0), 8)}};
     CHECK_EQ(map->apply(map, KERNEL_DNS_MAP_CONFIGURE, &other), 0);
-    CHECK(kernel_egress_attach(&config, map) != NULL); // a table another setting set up
+    CHECK(kernel_egress_attach(&config, map, NULL) != NULL); // a table another setting set up
     map = kernel_dns_map_private(&private);
-    CHECK(!kernel_egress_attach(&config, map));
+    CHECK(!kernel_egress_attach(&config, map, NULL));
     egress = kernel_egress_of(&config);
     size = make_query("example.test", KERNEL_DNS_A, message);
     dns = (KernelEgressDns){.transport = KERNEL_EGRESS_DATAGRAM, .server = server(8, 8, 8, 8, 53), .answer = reply,

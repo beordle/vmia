@@ -1641,7 +1641,8 @@ static void configure_egress(void) {
     free(rules);
     if (!message) {
         line = 0;
-        message = kernel_egress_attach(&worker.egress, worker.instance.instance.dns_map);
+        message = kernel_egress_attach(&worker.egress, worker.instance.instance.dns_map,
+                                       worker.instance.instance.dns_cache);
     }
     if (message) {
         if (line) fprintf(stderr, "vmia: --dns%s%s, line %u: %s\n", path ? " " : "", path ? path : "", line, message);
