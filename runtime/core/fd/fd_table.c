@@ -523,3 +523,10 @@ int guest_fd_dup_exact(GuestFdTable *table, int fd, int target, unsigned flags) 
     GuestFileDescription *file = guest_fd_acquire(table, fd);
     return file ? install(table, target, file, flags) : -LINUX_EBADF; // closed meanwhile
 }
+
+int64_t kernel_seek_data_hole(int64_t size, int64_t offset, int whence) {
+    if (whence != KERNEL_SEEK_DATA && whence != KERNEL_SEEK_HOLE) return -LINUX_EINVAL;
+    if (offset < 0) return -LINUX_EINVAL;
+    if (offset >= size) return -LINUX_ENXIO;
+    return whence == KERNEL_SEEK_DATA ? offset : size;
+}

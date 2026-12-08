@@ -417,8 +417,16 @@ static int64_t file_lseek(void *object, int64_t offset, int whence) {
     WindowsFile *file = object;
     if (flags_of(file) & KOPEN_DIRECTORY) return kernel_listing_seek(&file->listing, &listing_source, file, offset, whence);
     if (file->type != FILE_TYPE_DISK) return -LINUX_ESPIPE;
-    if (whence > 2) return -LINUX_EINVAL; // SEEK_DATA and SEEK_HOLE
     LARGE_INTEGER position;
+    if (whence > 2) {
+        // SEEK_DATA and SEEK_HOLE: a sparse file's ranges are not asked of NTFS yet.
+        FILE_STANDARD_INFO standard;
+        if (!GetFileInformationByHandleEx(file->handle, FileStandardInfo, &standard, sizeof(standard))) return last_error();
+        int64_t found = kernel_seek_data_hole(standard.EndOfFile.QuadPart, offset, whence);
+        if (found >= 0 && !SetFilePointerEx(file->handle, (LARGE_INTEGER){.QuadPart = found}, &position, FILE_BEGIN))
+            return last_error();
+        return found;
+    }
     if (!SetFilePointerEx(file->handle, (LARGE_INTEGER){.QuadPart = offset}, &position, (DWORD)whence))
         return last_error();
     return position.QuadPart;

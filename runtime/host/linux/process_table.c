@@ -6,6 +6,7 @@
 #include "core/event/kernel_lock.h"
 #include "core/fd/files.h"
 #include "core/instance/instance.h"
+#include "core/mm/mm.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
 
@@ -142,6 +143,7 @@ pid_t linux_process_fork(LinuxProcessHost *process_host, KernelFiles *files, Ker
         pthread_mutex_init(&reaper.lock, NULL);
         pthread_cond_init(&reaper.forked, NULL);
         reaper.running = reaper.forked_since = 0;
+        mm_forked(task->process->memory);
         kernel_signal_on_fork(task, flags);
     } else if (host > 0) {
         kernel_ptable_set_host(process_host->instance->processes, pid, host, 0);

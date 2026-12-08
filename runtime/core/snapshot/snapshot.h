@@ -279,6 +279,7 @@ typedef struct {
     KernelTask *task;
     const GuestContext *regs; // its registers at its safe point (its tid is task->tid)
     uint64_t tls;             // the thread pointer: the FS base on x86-64, TPIDR_EL0 on aarch64
+    uint64_t gs_base;         // x86-64's GS base (arch_prctl ARCH_SET_GS); 0 on aarch64
     uint64_t clear_child_tid; // set_tid_address's, or 0
 } KernelSnapshotThread;
 
@@ -308,8 +309,9 @@ typedef struct {
     int (*mapped_file)(void *host, const GuestRegion *region, char *path, size_t cap, KernelStat *status);
     void *host;
     // For kernel_snapshot_take, which lists the threads itself: what the host keeps of `task`, a
-    // thread of the process, out of its KernelTask. Optional (NULL: no TLS, no clear_child_tid).
-    void (*thread_state)(void *host, KernelTask *task, uint64_t *tls, uint64_t *clear_child_tid);
+    // thread of the process, out of its KernelTask: `thread`'s tls, gs_base and clear_child_tid.
+    // Optional (NULL: they are 0).
+    void (*thread_state)(void *host, KernelTask *task, KernelSnapshotThread *thread);
     SnapshotMemberRole session_member;
     uint64_t (*description_key)(const GuestFdResource *file);
     char message[256]; // why the snapshot failed
@@ -342,6 +344,7 @@ typedef SnapshotWriter KernelSnapshotFileOut;
 typedef struct {
     uint32_t tid;
     uint64_t tls, clear_child_tid;
+    uint64_t gs_base; // KernelSnapshotThread.gs_base; 0 in a record of version 0
     const unsigned char *regs; // GuestAbi.context_encode's record
     size_t regs_size;
 } KernelSnapshotThreadRecord;
@@ -412,6 +415,7 @@ typedef struct {
     void *thread;
     unsigned char *regs;
     size_t regs_size;
+    uint64_t gs_base; // the record's
 } KernelSnapshotRestoredThread;
 
 typedef struct {

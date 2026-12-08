@@ -12,8 +12,8 @@
 // A region's permissions. Recorded in snapshots (core/snapshot/snapshot.h, SNAPSHOT_REGION): never renumber them.
 enum { GUEST_EXEC = 1, GUEST_WRITE = 2, GUEST_READ = 4 };
 // GUEST_SHARED: a shared mapping (MAP_SHARED), which takes the whole granules it touches (core/mm/mm.h).
-// GUEST_LOCKED: a locked mapping (MAP_LOCKED, Linux's VM_LOCKED), which msync(MS_INVALIDATE) and
-// madvise(MADV_DONTNEED) refuse.
+// GUEST_LOCKED: locked memory (MAP_LOCKED, mlock, mlockall; Linux's VM_LOCKED), which
+// msync(MS_INVALIDATE) and madvise(MADV_DONTNEED) refuse. A fork child's memory has none.
 // GUEST_WIPEONFORK, GUEST_DONTFORK: madvise(MADV_WIPEONFORK) memory, which a fork child has zeroed,
 // and madvise(MADV_DONTFORK) memory, which it does not have (core/mm/mm.h, mm_advise).
 enum {
@@ -65,6 +65,9 @@ typedef struct GuestMemory {
     // (core/task/exec_hooks.h, exec_hooks_set): NULL until one does.
     const struct ExecHooks *exec;
     void *exec_backend;
+    // Permissions every new mapping gets besides its own, Linux's def_flags: GUEST_LOCKED after
+    // mlockall(MCL_FUTURE) (core/mm/mm.h, mm_lock_all). A fork child and a new program start without.
+    unsigned default_flags;
 } GuestMemory;
 
 typedef struct {

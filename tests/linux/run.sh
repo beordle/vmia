@@ -1488,6 +1488,7 @@ for program in snapshot snapshot_dynamic; do
     snapshot_run "$test_name" 'count 10' --cpu x86-64-v2 --root / "$out/$program" counter 60
     expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
     expect_line "$test_name" stdout 'count 59'
+    expect_line "$test_name" stdout 'gs kept'
     expect_line "$test_name" stdout done
     if selected "$test_name" && grep -qx 'count 0' "$out/$test_name.out"; then
         printf '%s: FAILED (the restored process started over)\n' "$test_name"

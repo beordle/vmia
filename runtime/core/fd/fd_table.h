@@ -325,6 +325,14 @@ struct GuestFdTable {
     void (*on_file_destroy)(const GuestFileDescription *file);
 };
 
+// lseek's SEEK_DATA (3) and SEEK_HOLE (4) for a regular file of `size` bytes whose file system
+// keeps no holes (Linux's generic_file_llseek_size): every byte is data, and the only hole is at
+// the end. The position they move to, -LINUX_ENXIO at or past the end, -LINUX_EINVAL before the
+// start; -LINUX_EINVAL for any other `whence`. A file system that knows its holes (a host file on
+// a host that reports them) answers them itself.
+enum { KERNEL_SEEK_DATA = 3, KERNEL_SEEK_HOLE = 4 };
+int64_t kernel_seek_data_hole(int64_t size, int64_t offset, int whence);
+
 static inline int32_t guest_fd_lock_owner(const GuestFdTable *table, int32_t caller) {
     return table->shared_owner_pid ? table->shared_owner_pid : caller;
 }

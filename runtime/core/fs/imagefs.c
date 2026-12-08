@@ -236,8 +236,14 @@ static int64_t file_read(void *object, void *buffer, size_t length, unsigned ope
 
 static int64_t file_lseek(void *object, int64_t offset, int whence) {
     ImageFile *file = object;
-    if (whence < 0 || whence > 2) return -LINUX_EINVAL;
+    if (whence < 0 || whence > KERNEL_SEEK_HOLE) return -LINUX_EINVAL;
     kernel_mutex_lock(&file->lock);
+    if (whence >= KERNEL_SEEK_DATA) {
+        int64_t found = kernel_seek_data_hole((int64_t)record_at(file->fs, file->entry.index).length, offset, whence);
+        if (found >= 0) file->position = found;
+        kernel_mutex_unlock(&file->lock);
+        return found;
+    }
     int64_t base = whence == 0 ? 0 : whence == 1 ? file->position
                                                  : (int64_t)record_at(file->fs, file->entry.index).length;
     int64_t next;

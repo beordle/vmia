@@ -388,11 +388,12 @@ const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes
 // guest's own addresses (darwin_x86_memory_view); a restore maps it there again, so it fails, saying
 // where, where the restoring process has memory of its own.
 
-static void thread_state(void *host, KernelTask *task, uint64_t *tls, uint64_t *clear_tid) {
+static void thread_state(void *host, KernelTask *task, KernelSnapshotThread *out) {
     (void)host;
     X86Thread *thread = (X86Thread *)(void *)((char *)task - offsetof(X86Thread, thread.task));
-    *tls = thread->state.fs_base;
-    *clear_tid = thread->clear_tid;
+    out->tls = thread->state.fs_base;
+    out->gs_base = thread->state.gs_base;
+    out->clear_child_tid = thread->clear_tid;
 }
 
 // DarwinSnapshotEngine.prepare.
@@ -470,6 +471,7 @@ static const char *restore_threads(KernelSnapshotRestoredThreads *threads, X86Th
         if (x86_shadow_thread_restore(worker.shadow, &thread->state, NULL, threads->threads[i].regs,
                                       threads->threads[i].regs_size, thread->state.fs_base))
             return "the snapshot's registers do not fit this CPU";
+        thread->state.gs_base = threads->threads[i].gs_base;
     }
     *first = threads->threads[0].thread;
     darwin_guest_thread_detach(&main_thread.thread);

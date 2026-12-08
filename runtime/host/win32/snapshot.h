@@ -78,8 +78,8 @@ typedef struct WindowsSnapshotProcess {
     KernelProgram *program;    // the program that runs, which a restore makes from the snapshot
     GuestCpuModel *cpu;        // what the guest is shown; a restore sets it to the snapshot's
     const GuestIsaPolicy *isa; // the instruction set the engine holds the guest to
-    // KernelSnapshotSave.thread_state: the TLS and clear_child_tid of a thread of the process.
-    void (*thread_state)(void *host, KernelTask *task, uint64_t *tls, uint64_t *clear_child_tid);
+    // KernelSnapshotSave.thread_state: the thread bases and clear_child_tid of a thread of the process.
+    void (*thread_state)(void *host, KernelTask *task, KernelSnapshotThread *thread);
     // Optional: why no snapshot can be taken now (a host process that runs other guest processes
     // beside this one, refactor/22-single-process.md, section 15), or NULL.
     const char *(*busy)(void);

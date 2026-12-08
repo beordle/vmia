@@ -1683,6 +1683,7 @@ static int64_t fork_guest(KernelTask *caller, const uint64_t args[6]) {
         kernel_epoll_forked(host_events_registry());
         kernel_files_after_fork(&current()->kernel_files, 1);
         darwin_futex_reset_after_fork();
+        mm_forked(current()->memory);
         signals_after_fork(pid, 0, flags);
         pthread_sigmask(SIG_SETMASK, &previous, NULL);
         return 0;

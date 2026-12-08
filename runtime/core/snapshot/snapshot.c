@@ -814,6 +814,9 @@ static void put_process(KernelSnapshotSave *save, SnapshotWriter *out) {
     GuestAddress vdso = guest_vdso_clock_page(&vdso_version);
     snapshot_put_u64(out, vdso.value);
     snapshot_put_u32(out, vdso_version);
+    // Grown: the permissions every later mapping gets (GuestMemory.default_flags: GUEST_LOCKED after
+    // mlockall(MCL_FUTURE)); a writer without it had none.
+    snapshot_put_u32(out, save->memory->memory->default_flags);
     snapshot_end(out);
 }
 
@@ -1056,6 +1059,7 @@ static int put_threads(KernelSnapshotSave *save, SnapshotWriter *out) {
         put_signal_queue(out, &task->pending);
         snapshot_put_u32(out, (uint32_t)size);
         snapshot_put_bytes(out, regs, size);
+        snapshot_put_u64(out, thread->gs_base); // version 1
         snapshot_end(out);
     }
     return out->error;
@@ -1143,7 +1147,7 @@ int kernel_snapshot_capture(KernelTask *control, KernelSnapshotSave *save, Snaps
         if (!task->regs) continue; // ending: it never parked
         KernelSnapshotThread *thread = &threads[parked++];
         *thread = (KernelSnapshotThread){.task = task, .regs = task->regs};
-        if (save->thread_state) save->thread_state(save->host, task, &thread->tls, &thread->clear_child_tid);
+        if (save->thread_state) save->thread_state(save->host, task, thread);
         if (task->tid == process->pid && thread != threads) { // the first thread first
             KernelSnapshotThread first = threads[0];
             threads[0] = *thread;
@@ -1209,7 +1213,7 @@ int kernel_snapshot_threads_add(KernelSnapshotRestoredThreads *list, void *threa
     unsigned char *regs = malloc(record->regs_size ? record->regs_size : 1);
     if (!regs) return -LINUX_ENOMEM;
     memcpy(regs, record->regs, record->regs_size);
-    threads[list->count++] = (KernelSnapshotRestoredThread){thread, regs, record->regs_size};
+    threads[list->count++] = (KernelSnapshotRestoredThread){thread, regs, record->regs_size, record->gs_base};
     return 0;
 }
 
@@ -1586,11 +1590,14 @@ static int restore_process(KernelSnapshotRestore *restore, RestoreState *state, 
     uint32_t limit = snapshot_get_u32(in);
     uint64_t vdso = 0;
     uint32_t vdso_version = 0;
+    unsigned default_flags = 0;
     if (snapshot_more(in)) { // a vDSO page the writer kept
         vdso = snapshot_get_u64(in);
         vdso_version = snapshot_get_u32(in);
     }
+    if (snapshot_more(in)) default_flags = snapshot_get_u32(in) & GUEST_LOCKED;
     if (error || in->error) return FAIL(restore, error ? error : in->error, "the snapshot's process record is damaged");
+    if (restore->memory) restore->memory->memory->default_flags = default_flags;
     // The memory is back: a page of a version this build keeps is kept again (it is off until then).
     if (vdso && restore->memory)
         guest_vdso_clock_attach(restore->memory, &process->locks.mm, (GuestAddress){vdso}, vdso_version);
@@ -1983,7 +1990,6 @@ static int finish_files(KernelSnapshotRestore *restore, RestoreState *state) {
 }
 
 static int restore_thread(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
-    (void)version;
     KernelSnapshotThreadRecord record = {.tid = snapshot_get_u32(in)};
     record.tls = snapshot_get_u64(in);
     record.clear_child_tid = snapshot_get_u64(in);
@@ -1996,6 +2002,7 @@ static int restore_thread(KernelSnapshotRestore *restore, RestoreState *state, u
     int error = get_signal_queue(in, &pending);
     record.regs_size = snapshot_get_u32(in);
     record.regs = snapshot_get_view(in, record.regs_size);
+    if (version >= 1) record.gs_base = snapshot_get_u64(in);
     if (error || in->error) return FAIL(restore, error ? error : in->error, "a thread's record is damaged");
     KernelTask *task = NULL;
     if ((error = restore->thread(restore, &record, &task))) {
@@ -2056,7 +2063,7 @@ static const struct {
     {SNAPSHOT_FILE, 0, "file", restore_file},
     {SNAPSHOT_FILE_REFERENCE, 0, "session file reference", restore_file_reference},
     {SNAPSHOT_DESCRIPTOR, 0, "descriptor", restore_descriptor},
-    {SNAPSHOT_THREAD, 0, "thread", restore_thread},
+    {SNAPSHOT_THREAD, 1, "thread", restore_thread}, // 1: the GS base
     {SNAPSHOT_DNS_MAP, 0, "fake-ip names", restore_dns_map},
     {SNAPSHOT_TMPFS, 0, "tmpfs", restore_tmpfs},
     {SNAPSHOT_TMPFS_REFERENCE, 0, "session tmpfs reference", restore_tmpfs_reference},

@@ -657,11 +657,11 @@ static const char *open_process(const WindowsWorkerOptions *options) {
     return NULL;
 }
 
-static void thread_state(void *host, KernelTask *task, uint64_t *tls, uint64_t *clear_child_tid) {
+static void thread_state(void *host, KernelTask *task, KernelSnapshotThread *out) {
     (void)host;
     WinThread *thread = thread_of(task);
-    *tls = thread->arch.tls;
-    *clear_child_tid = thread->guest.clear_tid;
+    out->tls = thread->arch.tls;
+    out->clear_child_tid = thread->guest.clear_tid;
 }
 
 static const WindowsSnapshotProcess snapshot_process = {

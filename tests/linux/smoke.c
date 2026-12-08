@@ -739,6 +739,12 @@ static void check_filesystem(void) {
     struct stat status;
     report("ftruncate", ftruncate(fd, 5) == 0 && fstat(fd, &status) == 0 && status.st_size == 5, "ftruncate");
     report("create-mode", (status.st_mode & 0777) == 0640 && S_ISREG(status.st_mode), "mode of a new file");
+    // SEEK_DATA and SEEK_HOLE of a file with no holes: data where asked, the hole at the end.
+    errno = 0;
+    report("seek-data-hole",
+           lseek(fd, 2, SEEK_DATA) == 2 && lseek(fd, 0, SEEK_HOLE) == 5 && lseek(fd, 0, SEEK_CUR) == 5 &&
+               lseek(fd, 5, SEEK_DATA) == -1 && errno == ENXIO,
+           "lseek SEEK_DATA, SEEK_HOLE");
     // A regular file takes and gives a whole large transfer in one call, which callers count on
     // (Python's importlib writes a resource it extracts with one os.write).
     enum { LARGE = 300000 };
@@ -3477,6 +3483,67 @@ static void on_resethand(int signal, siginfo_t *info, void *context) {
     resethand_signal = signal;
 }
 
+// Whether madvise(MADV_DONTNEED) refuses [at, at + size) as locked memory (EINVAL), the mark
+// mlock and mlockall leave; 1 locked, 0 not, -1 another answer.
+static int locked_at(void *at, size_t size) {
+    errno = 0;
+    if (!madvise(at, size, MADV_DONTNEED)) return 0;
+    return errno == EINVAL ? 1 : -1;
+}
+
+// mlock, munlock, mlock2, mlockall and munlockall mark and unmark memory as MAP_LOCKED does
+// (msync03's EBUSY, madvise's EINVAL); MCL_FUTURE marks what is mapped later; a fork child has
+// none of it (Linux drops VM_LOCKED and the future flag in the child).
+static void check_mlock(size_t page) {
+    unsigned char *area = mmap(NULL, 3 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (area == MAP_FAILED) {
+        report("mlock", 0, "mmap");
+        return;
+    }
+    // A range that starts inside a page takes the whole page; its neighbours stay as they were.
+    int range = locked_at(area + page, page) == 0 && mlock(area + page + 10, 5) == 0 &&
+                locked_at(area + page, page) == 1 && locked_at(area, page) == 0 &&
+                locked_at(area + 2 * page, page) == 0;
+    errno = 0;
+    range = range && msync(area + page, page, MS_INVALIDATE) == -1 && errno == EBUSY;
+    range = range && munlock(area, 3 * page) == 0 && locked_at(area + page, page) == 0;
+    range = range && syscall(SYS_mlock2, area, page, 1 /* MLOCK_ONFAULT */) == 0 && locked_at(area, page) == 1 &&
+            munlock(area, page) == 0;
+    errno = 0;
+    range = range && syscall(SYS_mlock2, area, page, 2) == -1 && errno == EINVAL;
+    munmap(area + 2 * page, page);
+    errno = 0;
+    range = range && mlock(area + page, 2 * page) == -1 && errno == ENOMEM;
+    errno = 0;
+    range = range && munlock(area + 2 * page, page) == -1 && errno == ENOMEM;
+    report("mlock", range, "mlock and munlock mark, and unmark, whole pages");
+
+    errno = 0;
+    int all = mlockall(0) == -1 && errno == EINVAL;
+    errno = 0;
+    all = all && mlockall(4 /* MCL_ONFAULT */) == -1 && errno == EINVAL;
+    // MCL_FUTURE alone leaves what is mapped now; what is mapped after it is locked.
+    all = all && mlockall(MCL_FUTURE) == 0 && locked_at(area, page) == 0;
+    unsigned char *later = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    all = all && later != MAP_FAILED && locked_at(later, page) == 1;
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        unsigned char *own = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        _exit(locked_at(later, page) == 0 && own != MAP_FAILED && locked_at(own, page) == 0 ? 0 : 1);
+    }
+    int status = -1;
+    all = all && child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    all = all && mlockall(MCL_CURRENT) == 0 && locked_at(area, page) == 1;
+    unsigned char *after = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    all = all && after != MAP_FAILED && locked_at(after, page) == 0; // MCL_CURRENT alone ends MCL_FUTURE
+    all = all && munlockall() == 0 && locked_at(area, page) == 0 && locked_at(later, page) == 0;
+    report("mlockall", all, "mlockall and munlockall, MCL_FUTURE and a fork child");
+    if (later != MAP_FAILED) munmap(later, page);
+    if (after != MAP_FAILED) munmap(after, page);
+    munmap(area, 2 * page);
+}
+
 // What LTP's sigaction01, msync03, recv01, recvfrom01, send01, sendto01 and listen01 ask.
 static void check_errors(void) {
     // SA_RESETHAND resets the handler on delivery and keeps the flags.
@@ -3499,6 +3566,7 @@ static void check_errors(void) {
         report("msync-locked", busy && msync(locked, (size_t)page, MS_SYNC) == 0, "msync(MS_INVALIDATE) EBUSY");
         munmap(locked, (size_t)page);
     }
+    check_mlock((size_t)page);
 
     // A socket call on a file that is not a socket is ENOTSOCK.
     int null = open("/dev/null", O_RDWR);

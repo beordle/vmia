@@ -303,6 +303,22 @@ typedef int (*MmDiscard)(const MmSpace *space, uint64_t start, uint64_t size, un
                          void *context);
 int mm_advise_discarding(const MmSpace *space, uint64_t start, uint64_t size, uint64_t advice, MmDiscard discard,
                          void *context);
+// mlock(2), mlock2(2) (`lock` 1) and munlock(2) (`lock` 0): the whole pages [start, start + length)
+// touches are marked GUEST_LOCKED, or unmarked; ENOMEM where any of them is not mapped. Linux
+// faults the pages in, which here they already are as far as anything can see (mm_mincore). The
+// stack is one region: it is marked when the range covers all of it, and left as it is when the
+// range covers part of it. The marks are core's bookkeeping alone; no host call is made (a host's
+// own lock limits do not apply, and RLIMIT_MEMLOCK is not enforced).
+int mm_lock(GuestMemory *memory, uint64_t start, uint64_t length, int lock);
+// What mlockall(2) does with `flags` (MM_LOCK_CURRENT, MM_LOCK_FUTURE, MM_LOCK_ONFAULT, which the
+// caller checked as mlockall does) and munlockall(2) with 0, as Linux's apply_mlockall_flags:
+// MM_LOCK_FUTURE marks every later mapping (GuestMemory.default_flags), and anything but it alone
+// marks (with MM_LOCK_CURRENT) or unmarks every mapping there is now.
+enum { MM_LOCK_CURRENT = 1, MM_LOCK_FUTURE = 2, MM_LOCK_ONFAULT = 4 };
+void mm_lock_all(GuestMemory *memory, uint64_t flags);
+// A fork child's memory, which the host's fork copied whole: Linux's child has no locked memory
+// and no MCL_FUTURE. mm_fork_copy's child is made so already.
+void mm_forked(GuestMemory *memory);
 // msync(2): the arguments as Linux checks them, then MmHost.sync on each shared file mapping in
 // the range.
 int mm_sync(const MmSpace *space, uint64_t start, uint64_t length, uint64_t flags);
