@@ -66,6 +66,7 @@ sh "$runtime/tools/build_linux.sh" "$out"
 "${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
 # Blocking reads and writes that wait and are woken (runtime/refactor/34-wasm.md, section 7).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/park.c" -o "$out/park"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/net_park.c" -o "$out/net_park"
 # execve while the process has other threads (runtime/refactor/35-exec-phases.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/exec_wait.c" -o "$out/exec_wait"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
@@ -653,6 +654,16 @@ if selected park && ! cmp -s "$out/park-native.out" "$out/park.out"; then
     printf 'park: FAILED (output differs from the host kernel'"'"'s)\n'
     diff "$out/park-native.out" "$out/park.out" | head -n 10 | sed 's/^/    /'
     failed="$failed park-output"
+fi
+# Blocking accept, connect, send and receive of host TCP and UDP sockets, woken, cut short by
+# signals (with and without SA_RESTART) and timed out (tests/linux/net_park.c), as the host kernel
+# does them.
+expect net-park-native 0 "$out/net_park"
+expect net-park 0 $run --root / "$out/net_park"
+if selected net-park && ! cmp -s "$out/net-park-native.out" "$out/net-park.out"; then
+    printf 'net-park: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/net-park-native.out" "$out/net-park.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed net-park-output"
 fi
 # execve while other threads spin, wait in the kernel, take a flood of signals, call execve too or
 # run a vfork child (tests/linux/exec_wait.c), as the host kernel does it.
