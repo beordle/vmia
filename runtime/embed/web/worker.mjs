@@ -18,6 +18,11 @@ import {AotStore} from './store.mjs';
 import {WispNetwork} from './wisp/client.mjs';
 
 const TRANSLATE_EVERY_MS = 1000; // how often the interpreter's new blocks go to the translator
+// How long the translator worker stays without a request before it ends. A wasm memory never
+// shrinks while its module lives, and the translator's instance grows with what it translated: a
+// worker that ends gives the browser all of it back, and the next request starts another (the
+// compiled vmia.wasm is shared; its instance is made again in a few milliseconds).
+const TRANSLATOR_IDLE_MS = 10000;
 
 // The bytes of `name`, telling the page how far it got.
 async function fetchBytes(name, label) {
@@ -114,7 +119,7 @@ onmessage = async ({data}) => {
     const began = performance.now();
     aot.enabled = data.aot !== 'off';
     // The pack comes while vmia.wasm is compiled and the code made ahead of time is taken.
-    const pack = fetchBytes('rootfs.pack', 'the root file system');
+    let pack = fetchBytes('rootfs.pack', 'the root file system');
     const manifest = aot.enabled ? fetchJson('rootfs.aot.json').catch(() => null) : null;
     const wasm = await fetchBytes('vmia.wasm', 'vmia.wasm').then(bytes => WebAssembly.compile(bytes));
     vmia = await Vmia.load(wasm, {
@@ -124,6 +129,8 @@ onmessage = async ({data}) => {
     });
     const taking = aot.enabled ? takeImages(wasm, manifest) : null;
     vmia.image('rootfs', await pack);
+    // The module keeps its own copy: this one would live as long as the shell does (the await below).
+    pack = null;
     const images = await taking;
     let size = {cols: data.cols, rows: data.rows};
     for (const message of early.splice(0)) {
@@ -161,8 +168,8 @@ async function shippedIndex(store, manifest) {
 }
 
 // The shipped image and the ones the page made, handed to the instance with their modules compiled
-// before it starts; the translator worker started. What translateMore needs: the translator and
-// each region's image's number.
+// before it starts. What translateMore needs: vmia.wasm compiled, for the translator worker it starts
+// when it has a request, and each region's image's number.
 async function takeImages(wasm, manifest) {
   const began = performance.now();
   const store = await AotStore.open(vmia.translator());
@@ -185,10 +192,22 @@ async function takeImages(wasm, manifest) {
   await Promise.allSettled(modules);
   aot.takeMs = performance.now() - began;
   vmia.aotRecord();
-  const translator = new Worker(new URL('translator.mjs', import.meta.url), {type: 'module'});
-  translator.postMessage({type: 'start', module: wasm});
+  return {wasm, regions, translator: null, idle: 0};
+}
+
+// The translator worker (translator.mjs), started for a request and ended when it has had none for
+// TRANSLATOR_IDLE_MS: its instance's memory then goes back to the browser.
+function translatorOf(images) {
+  clearTimeout(images.idle);
+  if (images.translator) return images.translator;
+  const translator = images.translator = new Worker(new URL('translator.mjs', import.meta.url), {type: 'module'});
+  translator.postMessage({type: 'start', module: images.wasm});
   translator.onmessage = ({data}) => {
     aot.pending = false;
+    images.idle = setTimeout(() => {
+      translator.terminate();
+      if (images.translator === translator) images.translator = null;
+    }, TRANSLATOR_IDLE_MS);
     if (data.type !== 'built') {
       ++aot.made.failed;
       console.warn(`vmia: no translation of ${data.region}: ${data.text}`);
@@ -197,25 +216,30 @@ async function takeImages(wasm, manifest) {
     const compiled = new Map(data.modules.map(m => [m.name, m.module]));
     const number = vmia.aot(data.index, name => compiled.get(name));
     if (number < 0) return;
-    if (regions.has(data.region)) vmia.retire(regions.get(data.region));
-    regions.set(data.region, number);
+    if (images.regions.has(data.region)) vmia.retire(images.regions.get(data.region));
+    images.regions.set(data.region, number);
     ++aot.made.built;
     aot.made.blocks += data.blocks;
     aot.made.translateMs += data.ms;
     report();
   };
-  translator.onerror = event => console.warn(`vmia: the translator: ${event.message}`);
-  return {translator};
+  translator.onerror = event => {
+    console.warn(`vmia: the translator: ${event.message}`);
+    aot.pending = false;
+    translator.terminate();
+    if (images.translator === translator) images.translator = null;
+  };
+  return translator;
 }
 
 // What the interpreter ran since, of the region with the most of it, to the translator: one request
 // at a time.
-function translateMore({translator}) {
+function translateMore(images) {
   if (aot.pending) return;
   const request = vmia.aotPending(1);
   if (!request) return;
   aot.pending = true;
-  translator.postMessage({type: 'build', request}, [request.bytes.buffer]);
+  translatorOf(images).postMessage({type: 'build', request}, [request.bytes.buffer]);
 }
 
 function report() {
