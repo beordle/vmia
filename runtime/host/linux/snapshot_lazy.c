@@ -47,8 +47,13 @@ static int uffd_prot_from_guest(unsigned perms) {
 }
 
 static int linux_uffd_arm(void *ctx, uint64_t start, size_t length, int shared) {
-    (void)shared;
     LinuxSnapshotLazyHost *host = ctx;
+    // MADV_DONTNEED is a no-op on MAP_SHARED and UFFDIO_REGISTER_MODE_MISSING does not work on
+    // regular-file shared mappings; fall back to PROT_NONE arming for shared regions.
+    if (shared) {
+        void *addr = guest_memory_data(host->posix.memory, start);
+        return mprotect(addr, length, PROT_NONE) == 0 ? 0 : -LINUX_EACCES;
+    }
     void *addr = guest_memory_data(host->posix.memory, start);
     // Ensure pages are not yet faulted in so UFFDIO_COPY can populate them atomically.
     (void)madvise(addr, length, MADV_DONTNEED);
@@ -63,9 +68,15 @@ static int linux_uffd_arm(void *ctx, uint64_t start, size_t length, int shared) 
 
 static int linux_uffd_fill(void *ctx, uint64_t start, size_t length, const void *data,
                            unsigned perms, int shared) {
-    (void)shared;
     LinuxSnapshotLazyHost *host = ctx;
     void *addr = guest_memory_data(host->posix.memory, start);
+    int prot = uffd_prot_from_guest(perms);
+    if (shared) {
+        if (mprotect(addr, length, PROT_READ | PROT_WRITE) != 0) return -LINUX_EACCES;
+        memcpy(addr, data, length);
+        if (prot != (PROT_READ | PROT_WRITE) && mprotect(addr, length, prot) != 0) return -LINUX_EACCES;
+        return 0;
+    }
     struct uffdio_copy cp;
     memset(&cp, 0, sizeof(cp));
     cp.dst = (uint64_t)(uintptr_t)addr;
@@ -75,7 +86,6 @@ static int linux_uffd_fill(void *ctx, uint64_t start, size_t length, const void 
     if (ioctl(host->uffd, UFFDIO_COPY, &cp) != 0) {
         if (errno != EEXIST) return -LINUX_EIO;
     }
-    int prot = uffd_prot_from_guest(perms);
     if (prot != (PROT_READ | PROT_WRITE)) {
         if (mprotect(addr, length, prot) != 0) return -LINUX_EACCES;
     }
@@ -112,7 +122,27 @@ static void *linux_uffd_service(void *arg) {
             struct uffd_msg msg;
             ssize_t n = read(host->uffd, &msg, sizeof(msg));
             if (n == (ssize_t)sizeof(msg) && msg.event == UFFD_EVENT_PAGEFAULT) {
-                (void)snapshot_lazy_fault(host->posix.lazy, (uint64_t)msg.arg.pagefault.address);
+                uint64_t host_addr = (uint64_t)msg.arg.pagefault.address;
+                uint64_t guest_addr = host_addr;
+                const GuestMemory *mem = host->posix.memory;
+                if (mem && mem->window && !mem->window->delta && !mem->window->slot &&
+                    host_addr >= mem->window->base)
+                    guest_addr = host_addr - mem->window->base;
+                int r = snapshot_lazy_fault(host->posix.lazy, guest_addr);
+                if (r == 0) {
+                    // Page was already dropped/unregistered or zero-filled: resolve with ZEROPAGE
+                    // (fallback WAKE) so the faulting thread never hangs forever in kernel space.
+                    size_t page = (mem && mem->page_size) ? mem->page_size : 4096u;
+                    uint64_t page_start = host_addr & ~(uint64_t)(page - 1);
+                    struct uffdio_zeropage zp;
+                    memset(&zp, 0, sizeof(zp));
+                    zp.range.start = page_start;
+                    zp.range.len = page;
+                    if (ioctl(host->uffd, UFFDIO_ZEROPAGE, &zp) != 0) {
+                        struct uffdio_range wr = {.start = page_start, .len = page};
+                        (void)ioctl(host->uffd, UFFDIO_WAKE, &wr);
+                    }
+                }
             }
             continue;
         }
