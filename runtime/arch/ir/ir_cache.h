@@ -32,6 +32,11 @@ typedef struct IrCacheHost {
     // Whether a store can change any of the `len` bytes at `pc` without changing the generation:
     // the guest's own (a writable mapping) or through another view of it (a shared mapping).
     int (*writable)(void *ctx, uint64_t pc, size_t len);
+    // Who asks, where several share the cache (the processes of one WebAssembly module): the
+    // generation and writable are the asker's own, so a block another one checked last is
+    // compared with the asker's code once before its generation counts. Never the same number for
+    // two askers, as long as the cache lives (not an address, which a later one may have).
+    uint64_t owner;
 } IrCacheHost;
 
 typedef struct IrCacheEntry IrCacheEntry;
@@ -66,7 +71,7 @@ int ir_cache_init(IrCache *cache, unsigned bits, size_t budget);
 void ir_cache_destroy(IrCache *cache);
 
 // The block at `pc`, prepared for ir_interp_exec: the kept one when its code is unchanged, else
-// one lifted now. NULL without memory. It stays valid until the next call.
+// one lifted now. NULL without memory. It stays valid until the next call, whoever makes it.
 const IrInterpCode *ir_cache_block(IrCache *cache, const IrCacheHost *host, uint64_t pc);
 
 #endif

@@ -164,7 +164,8 @@ static int lift(void *ctx, IrBlock *b, uint64_t pc) {
 // The block at `pc`, kept while its code is unchanged (arch/ir/ir_cache.h). NULL when there is
 // no memory for one.
 static const IrInterpCode *block_at(InterpThread *it, uint64_t pc) {
-    const IrCacheHost host = {it, &x86_ir_guest, fetch, same_code, lift, &it->space->generation, writable};
+    const IrCacheHost host = {it, &x86_ir_guest, fetch, same_code, lift, &it->space->generation, writable,
+                              (uint64_t)(uintptr_t)it}; // its own cache: one asker
     return ir_cache_block(&it->cache, &host, pc);
 }
 

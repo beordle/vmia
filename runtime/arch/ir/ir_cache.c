@@ -20,6 +20,7 @@ typedef struct IrCacheBlock {
 // WebAssembly worker that runs for a moment has one): what a lookup reads, and the block.
 struct IrCacheEntry {
     uint64_t pc;         // the block's, when kept
+    uint64_t owner;      // who checked it last (IrCacheHost.owner): `generation` and `writable` are its
     uint64_t generation; // the host's, before its code was read last
     IrCacheBlock *held;  // NULL until the entry first holds a block
     uint8_t kept;        // the entry holds the block at pc
@@ -110,10 +111,10 @@ static int writable(const IrCacheHost *host, const IrBlock *b) {
     return 0;
 }
 
-// Whether the entry's block was made from the code at its addresses as it is now.
+// Whether the entry's block was made from the code at its addresses as the asker has it now.
 static int still_valid(const IrCacheHost *host, IrCacheEntry *e) {
     uint64_t now = generation(host);
-    if (now == e->generation && !e->writable) return 1; // nothing can have changed it
+    if (e->owner == host->owner && now == e->generation && !e->writable) return 1; // nothing changed it
     const IrBlock *b = &e->held->block;
     const unsigned char *code = e->held->code;
     for (uint32_t r = 0; r < b->nranges; ++r) {
@@ -121,7 +122,8 @@ static int still_valid(const IrCacheHost *host, IrCacheEntry *e) {
         if (!same_code(host, b->ranges[r].pc, code, len)) return 0;
         code += len;
     }
-    if (now != e->generation) e->writable = (uint8_t)writable(host, b), e->generation = now;
+    if (now != e->generation || e->owner != host->owner)
+        e->writable = (uint8_t)writable(host, b), e->generation = now, e->owner = host->owner;
     return 1;
 }
 
@@ -159,6 +161,7 @@ const IrInterpCode *ir_cache_block(IrCache *cache, const IrCacheHost *host, uint
     }
     IrCacheBlock *h = e->held;
     e->generation = generation(host); // before the code is read
+    e->owner = host->owner;
     IrBlock *b = &h->block;
     int failed = host->lift(host->ctx, b, pc) || ir_interp_prepare(&h->prepared, b);
     count(cache, h);

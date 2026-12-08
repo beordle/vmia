@@ -168,7 +168,8 @@ WKWebView）按页面碰过的内存结束页面（"此网页已刷新，因为�
 其中 pipe 池 128 MiB、loopback/unix 数据 80 MiB、wasm 用不到的共享翻译索引 32 MiB）。
 
 - **长住的堆也要有上限**：堆里留得最多的是解释器的块缓存（每块几 KiB：IR 和它的准备形式）。块只留它填满的数组
-  （`ir_block_fit`），缓存有字节预算（每进程 8 MiB，按代淘汰，37-ir.md 的"块缓存"）。`sh -l -c 'ls / | wc -l'` 堆峰值时存活的
+  （`ir_block_fit`），缓存有字节预算（按代淘汰），并且整个模块的进程共用一个（16 MiB；37-ir.md 的"块缓存"）：原来每个进程各提升一遍同样的
+  busybox，8 个并发子 shell 时块就占了 83 MiB，现在非零页 121 → 47 MiB。`sh -l -c 'ls / | wc -l'` 堆峰值时存活的
   45.1 → 29.0 MiB；apk 跑完线性内存的非零页 101 → 44 MiB。另外两处不再整块写：exec 读镜像里的程序时直接看镜像里的字节
   （imagefs 的 `KernelFileOps.view`，原来每次 exec 复制一份 busybox），内置的 tmpfs（`/tmp`、`/dev/shm`）初始化时就挂在
   实例的共享存储上（`kernel_builtin_init` 的 `instance`），不再先 `calloc` 一个私有存储再丢掉。

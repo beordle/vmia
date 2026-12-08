@@ -1,6 +1,8 @@
 // The interpreter's block cache under a budget (runtime/arch/ir/ir_cache.h): blocks are counted in
 // generations, the oldest go past the budget, and a block that keeps running stays however many
-// others come and go. The code is a page of one-instruction blocks (RET), read from a buffer.
+// others come and go; askers that share the cache (IrCacheHost.owner) use each other's blocks
+// where their code is the same, and not where it differs. The code is a page of one-instruction
+// blocks (RET), read from a buffer (another asker's, another buffer).
 
 #include "../../core/check.h"
 #include "arch/ir/ir_cache.h"
@@ -11,15 +13,15 @@
 
 enum { BASE = 0x400000, BLOCKS = 4096, STRIDE = 16 };
 
-static unsigned char code[BLOCKS * STRIDE];
+static unsigned char code[BLOCKS * STRIDE], other[BLOCKS * STRIDE];
 static unsigned lifted; // lifts since the count was last cleared
 
 static size_t fetch(void *ctx, uint64_t pc, unsigned char *out, size_t max) {
-    (void)ctx;
+    const unsigned char *bytes = ctx ? ctx : code;
     if (pc < BASE || pc >= BASE + sizeof code) return 0;
     size_t left = (size_t)(BASE + sizeof code - pc);
     size_t n = max < left ? max : left;
-    memcpy(out, code + (pc - BASE), n);
+    memcpy(out, bytes + (pc - BASE), n);
     return n;
 }
 
@@ -30,7 +32,7 @@ static int lift(void *ctx, IrBlock *b, uint64_t pc) {
     return x86_lift_block(b, pc, &source, &options);
 }
 
-static const IrCacheHost host = {NULL, &x86_ir_guest, fetch, NULL, lift, NULL, NULL};
+static const IrCacheHost host = {NULL, &x86_ir_guest, fetch, NULL, lift, NULL, NULL, 0};
 
 static uint64_t block(unsigned i) { return BASE + (uint64_t)i * STRIDE; }
 
@@ -69,6 +71,26 @@ int main(void) {
     CHECK(ir_cache_block(&some, &host, block(1)) != NULL);
     CHECK_EQ(lifted, 1);
     ir_cache_destroy(&some);
+    // Two askers of one cache: the second uses the first one's blocks where its code is the same,
+    // and lifts its own where it is not; the first then finds the second's and lifts again.
+    IrCache shared;
+    CHECK_EQ(ir_cache_init(&shared, 14, 0), 0);
+    memcpy(other, code, sizeof other);
+    other[5 * STRIDE] = 0x90; // NOP, then RET: another block at the sixth address
+    const IrCacheHost first = {code, &x86_ir_guest, fetch, NULL, lift, NULL, NULL, 1};
+    const IrCacheHost second = {other, &x86_ir_guest, fetch, NULL, lift, NULL, NULL, 2};
+    for (unsigned i = 0; i < 8; ++i) CHECK(ir_cache_block(&shared, &first, block(i)) != NULL);
+    lifted = 0;
+    for (unsigned i = 0; i < 8; ++i) CHECK(ir_cache_block(&shared, &second, block(i)) != NULL);
+    CHECK_EQ(lifted, 1);
+    const IrInterpCode *mine = ir_cache_block(&shared, &second, block(5));
+    CHECK_EQ(mine->block->ninsns, 2);
+    lifted = 0;
+    CHECK_EQ(ir_cache_block(&shared, &first, block(5))->block->ninsns, 1);
+    CHECK(ir_cache_block(&shared, &first, block(4)) != NULL);
+    CHECK_EQ(lifted, 1);
+    ir_cache_destroy(&shared);
+
     printf("%zu bytes a block; a budget of %zu kept the hot block\n", per_block, budget);
     return 0;
 }
