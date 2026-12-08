@@ -1918,7 +1918,13 @@ static void copy_unread(const CopyEnd *from, size_t back) {
 // Copies up to `length` bytes, in the host where it can, else chunk by chunk: what was copied, or
 // the error of the first chunk. Stops at the end of the source, at a short write (a nonblocking
 // pipe or socket that is full), and between chunks for a signal to deliver.
-static int64_t copy_between(const KernelFiles *files, const CopyEnd *from, const CopyEnd *to, size_t length) {
+//
+// A write that waits for room (a pipe, a terminal) parks where the call may (core/event/park.h), as
+// a blocking write does (transfer_at_position): what was read and not written goes back to the
+// source, what earlier runs of the call (`already`) and this one copied is recorded, and the call
+// returns KERNEL_PARK, to go on from there when it runs again (copy_parking).
+static int64_t copy_between(const KernelFiles *files, const CopyEnd *from, const CopyEnd *to, size_t length,
+                            int64_t already) {
     const KernelFileOps *ops = from->resource->ops;
     if (ops == to->resource->ops && ops->copy_range) {
         int64_t copied = ops->copy_range(from->resource->metadata, from->offset, to->resource->metadata, to->offset,
@@ -1949,12 +1955,52 @@ static int64_t copy_between(const KernelFiles *files, const CopyEnd *from, const
         done += put_count;
         if (put_count < (size_t)got) {
             copy_unread(from, (size_t)got - put_count);
+            if (error == KERNEL_PARK) {
+                if (already + (int64_t)done) kernel_park_progress(kernel_current, already + (int64_t)done);
+                kernel_call_free(buffer);
+                return KERNEL_PARK;
+            }
             break;
         }
         if ((size_t)got < want) break;
     }
     kernel_call_free(buffer);
     return done ? (int64_t)done : error;
+}
+
+static void release_file(void *file) { guest_file_release(file); }
+
+// Whether a blocking write to the file that parks goes on from the call's progress when it runs
+// again: a pipe's (FIFO's) and a terminal's, which Linux writes whole. A file that parks with
+// progress of its own (an AF_UNIX stream send, core/net/unix_socket.c) keeps it, and its writer
+// does not park on top of it.
+static int resumes_with_call(const GuestFdResource *resource) {
+    KernelStat status;
+    return !stat_resource(resource, &status) &&
+           ((status.mode & MODE_TYPE) == MODE_FIFO || kernel_pty_file(resource));
+}
+
+// copy_between for a call that may park while it waits for room in `to` (sendfile into a pipe or a
+// terminal): what the call copied in all its runs, or KERNEL_PARK with the file it waits on kept
+// until the call is over, whatever a close beside it does. An offset of the guest's (`offset_at`,
+// 0: none) has moved by what was copied when the call parks: the run again reads it from there.
+static int64_t copy_parking(const KernelFiles *files, const GuestMemory *memory, const CopyEnd *from,
+                            const CopyEnd *to, size_t length, uint64_t offset_at) {
+    KernelTask *task = resumes_with_call(to->resource) ? kernel_current : NULL; // else it waits in place
+    int64_t already = task ? kernel_park_redo(task) : -1;
+    if (already < 0) already = 0;
+    if ((uint64_t)already >= length) return already;
+    int was_open = task ? kernel_park_open(task) : 0;
+    int64_t result = copy_between(files, from, to, length - (size_t)already, already);
+    if (task) kernel_park_close(task, was_open);
+    if (result == KERNEL_PARK) {
+        int error = kernel_park_keep(task, guest_file_retain(to->file), release_file, NULL);
+        if (!error && offset_at && put(memory, offset_at, from->offset, sizeof(*from->offset))) error = -LINUX_EFAULT;
+        // Not parked after all: what was copied is the answer, as a wait a signal ends.
+        return error ? (already ? already : error) : KERNEL_PARK;
+    }
+    if (!already) return result;
+    return result > 0 ? already + result : already; // an error after progress: the progress
 }
 
 // Holds the positions a copy moves: of each end that has no offset and whose file Linux moves one
@@ -2020,9 +2066,9 @@ static int64_t sys_sendfile(KernelFiles *files, const GuestMemory *memory, const
     if (!result && count) {
         CopyEnd from = {in_file, in, args[2] ? &offset : NULL}, to = {out_file, out, NULL};
         copy_positions(&from, &to, 1);
-        result = copy_between(files, &from, &to, count);
+        result = copy_parking(files, memory, &from, &to, count, args[2]);
         copy_positions(&from, &to, 0);
-        if (args[2] && put(memory, args[2], &offset, sizeof(offset))) result = -LINUX_EFAULT;
+        if (result != KERNEL_PARK && args[2] && put(memory, args[2], &offset, sizeof(offset))) result = -LINUX_EFAULT;
     }
     guest_file_release(out_file);
     guest_file_release(in_file);
@@ -2078,7 +2124,8 @@ static int64_t sys_copy_file_range(KernelFiles *files, const GuestMemory *memory
             if (start < 0 || end < 0) result = start < 0 ? start : end;
             else if (start < end + (int64_t)length && end < start + (int64_t)length) result = -LINUX_EINVAL;
         }
-        if (!result) result = copy_between(files, &from, &to, length);
+        // Between regular files: nothing waits for room.
+        if (!result) result = copy_between(files, &from, &to, length, 0);
         copy_positions(&from, &to, 0);
         if (result > 0 && ((args[1] && put(memory, args[1], &in_offset, sizeof(in_offset))) ||
                            (args[3] && put(memory, args[3], &out_offset, sizeof(out_offset)))))
@@ -2220,10 +2267,7 @@ static int64_t transfer_at_position(KernelFiles *files, GuestFdResource resource
     // does one to a terminal of the instance's, which Linux's n_tty_write also writes whole. A
     // file that parks with progress of its own (an AF_UNIX stream send) goes on by itself.
     int64_t resumed = writing ? kernel_park_redo(kernel_current) : -1;
-    KernelStat resumed_status;
-    if (resumed > 0 && (stat_resource(&resource, &resumed_status) ||
-                        ((resumed_status.mode & MODE_TYPE) != MODE_FIFO && !kernel_pty_file(&resource))))
-        resumed = -1;
+    if (resumed > 0 && !resumes_with_call(&resource)) resumed = -1;
     int64_t done = resumed > 0 ? resumed
         : writing ? guest_stream_writev(memory, resource, vectors, count, stream_transfer, files)
                   : guest_stream_readv(memory, resource, vectors, count, stream_transfer, files);

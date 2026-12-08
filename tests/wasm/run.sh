@@ -76,6 +76,12 @@ checks() {
     ( cd "$root" && md5sum bin/busybox etc/passwd ) >"$out/want"
     check 'md5sum' 0 "$out/want" /dev/null -- run alpine /bin/busybox sh -c 'cd / && md5sum bin/busybox etc/passwd'
 
+    # busybox cat copies with sendfile: into a pipe whose reader waits, the call waits for room
+    # and goes on until the whole file is through (it parks on this host, core/event/park.h).
+    ( cd "$root" && wc -c <bin/busybox | tr -d ' ' ) >"$out/want"
+    check 'sendfile into a full pipe' 0 "$out/want" /dev/null -- run alpine /bin/busybox sh -c \
+        'cat /bin/busybox | (sleep 1; wc -c)'
+
     # Standard input from the embedder, a guest's exit status, writes to the upper layer.
     seq 1 20000 >"$out/input"
     printf '20000\nhello\n' >"$out/want"
