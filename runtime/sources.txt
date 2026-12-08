@@ -7,13 +7,13 @@
 # A line "target NAME: SECTION..." names what one program (or one set of tests) builds: build
 # scripts ask for targets (runtime_target_sources), and say how to compile, the manifest what.
 
-target linux-x86_64-worker: core core-host-sockets abi host-linux host-linux-services abi-x86_64 arch-x86_64 shadow-common shadow-x86_64 linux-x86_64 host-linux-leak-check cli cli-main
-target win32-x86_64-worker: core core-host-sockets abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-x86_64 windows-common windows-x64 cli cli-main
-target win32-aarch64-worker: core core-host-sockets abi host-win32 host-win32-services abi-aarch64 arch-aarch64 shadow-common shadow-aarch64 windows-common windows-arm64 cli cli-main
-target darwin-worker: core core-host-sockets abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 shadow-common shadow-aarch64 macos-guest macos-worker
-target darwin-launcher: core core-host-sockets abi host-darwin macos-launcher
+target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 shadow-common shadow-x86_64 linux-x86_64 host-linux-leak-check cli cli-main
+target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-x86_64 windows-common windows-x64 cli cli-main
+target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 shadow-common shadow-aarch64 windows-common windows-arm64 cli cli-main
+target darwin-worker: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 shadow-common shadow-aarch64 macos-guest macos-worker
+target darwin-launcher: core abi host-darwin macos-launcher
 target darwin-cli: macos-cli
-target darwin-x86_64-worker: core core-host-sockets abi host-darwin darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-x86_64 macos-guest macos-x86_64-worker
+target darwin-x86_64-worker: core abi host-darwin darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-x86_64 macos-guest macos-x86_64-worker
 # Optional: 32-bit (WoW64) code of that worker run on Unicorn, linked in only with VMIA_X86_COMPAT_UNICORN
 # (build_rosetta_macos.sh).
 target darwin-x86_64-compat: macos-x86_64-compat
@@ -22,8 +22,8 @@ target darwin-x86_64-compat: macos-x86_64-compat
 # layer), tests/arch (each translator with the CPU model it shows the guest).
 # core/ built for wasm32 with the WebAssembly host (tools/build_wasm.sh; refactor/34-wasm.md, M0).
 target wasm32-core: core abi host-wasm abi-x86_64
-target linux-host-tests: core core-host-sockets abi host-linux host-linux-services abi-x86_64
-target win32-host-tests: core core-host-sockets abi host-win32 host-win32-services abi-x86_64
+target linux-host-tests: core abi host-linux host-linux-services abi-x86_64
+target win32-host-tests: core abi host-win32 host-win32-services abi-x86_64
 target arch-x86_64-tests: arch-x86_64 abi shadow-common test-support
 target arch-aarch64-tests: arch-aarch64 abi shadow-common test-support
 # tests/leak: the fork probe of the leak checks' own instrument (tests/leak/fork_probe.c).
@@ -99,6 +99,9 @@ core/net/loopback.c
 core/net/unix.c
 core/net/unix_socket.c
 core/net/sockopt.c
+# TCP and UDP over the host's sockets: Linux's semantics here, the host's primitives behind
+# core/net/host_net.h (host/posix/host_net.c, host/win32/host_net.c; refactor/06-hosts.md 6.1).
+core/net/socket.c
 core/fd/fd_table.c
 core/fd/file_lock.c
 core/fd/files.c
@@ -180,7 +183,7 @@ include host/posix
 host/darwin/host_sync.c
 host/posix/kernel_thread.c
 host/posix/host_memory.c
-host/posix/host_socket.c
+host/posix/host_net.c
 host/posix/poll_wait.c
 host/posix/waiting_call.c
 
@@ -190,7 +193,7 @@ host/linux/host_sync.c
 host/posix/kernel_thread.c
 host/linux/host_wake.c
 host/posix/host_memory.c
-host/posix/host_socket.c
+host/posix/host_net.c
 host/posix/poll_wait.c
 host/posix/waiting_call.c
 host/posix/host_file.c
@@ -201,12 +204,6 @@ host/linux/unnamed.c
 host/posix/ipc.c
 host/posix/dialer_host.c
 
-[core-host-sockets]
-# The host's sockets, still in core/ (refactor/06-hosts.md 6.1): split into core and host/ when the
-# wasm host brings its third implementation, the relay (34-wasm.md, M4). Until then every host
-# but wasm builds it.
-core/net/socket.c
-
 [host-wasm]
 include host/wasm
 host/wasm/host_sync.c
@@ -215,7 +212,7 @@ host/wasm/host_sync.c
 include host/win32
 host/win32/host_sync.c
 host/win32/host_memory.c
-host/win32/host_socket.c
+host/win32/host_net.c
 
 # A host's services that need no engine, which its tests (tests/linux, tests/windows) build with
 # core/ alone: the instance broker (and the audio it serves), host processes, files, pipes, threads

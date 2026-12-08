@@ -416,7 +416,7 @@ errno 这一层挡住了后面所有的错误。
 | `core/fs/fs.h` 的 `KernelFsNode.handle` | `uintptr_t`，tmpfs 把"代数 << 32 \| 下标"放进去，32 位宿主上丢掉代数 | 改成 `uint64_t`，各宿主一样 |
 | `core/fs/procfs.c` | 为了 CPU 数包含宿主的 `<unistd.h>`；wasi-libc 的 `lseek` 是宏，撞上 `ops->lseek(` | CPU 数由宿主给（`host_online_cpus`，`core/host_sync.h`），wasm 宿主是 1；`procfs.c` 不再包含 `<unistd.h>` |
 
-剩下的一个是 `core/net/socket.c`：它就是宿主的 socket 实现（BSD socket、`poll`、WSA），放错了地方，要按 06-hosts 第 6.1 节移到宿主层。**决定放到 M4 再拆**：那时有第三种实现（浏览器经 WebSocket 的中继），接口按三种实现来定。在那之前它在 `sources.txt` 的 `[core-host-sockets]` 一节，除 wasm 之外的目标都带它，`wasm32-core` 不带，所以 M0 按"`core/` 除 socket 外全部编译通过"收尾。编译通过不等于 32 位上行为正确：把指针放进 64 位整数再取回、按 64 位假设的结构体大小，要等能运行之后由测试发现。
+剩下的一个是 `core/net/socket.c`：它就是宿主的 socket 实现（BSD socket、`poll`、WSA），放错了地方，要按 06-hosts 第 6.1 节移到宿主层。**决定放到 M4 再拆**：那时有第三种实现（浏览器经 WebSocket 的中继），接口按三种实现来定。在那之前它在 `sources.txt` 的 `[core-host-sockets]` 一节，除 wasm 之外的目标都带它，`wasm32-core` 不带，所以 M0 按"`core/` 除 socket 外全部编译通过"收尾。M4 的第一步已经拆开（06-hosts 6.1）：宿主调用在 `core/net/host_net.h` 的原语表后面，`socket.c` 回到 `[core]`，也按 wasm32 编译；中继的实现还没有。编译通过不等于 32 位上行为正确：把指针放进 64 位整数再取回、按 64 位假设的结构体大小，要等能运行之后由测试发现。
 
 ## 13. 顺序
 
