@@ -1128,10 +1128,11 @@ static void darwin_audit_token(KernelTask *task, uint32_t token[8]) {
 }
 
 static int darwin_csops(KernelTask *task, const uint64_t args[8], int audit) {
-    enum { CS_OPS_STATUS = 0, CS_OPS_CDHASH = 5, CS_OPS_PIDOFFSET = 6, CS_OPS_DER_ENTITLEMENTS_BLOB = 16 };
+    enum { CS_OPS_STATUS = 0, CS_OPS_CDHASH = 5, CS_OPS_PIDOFFSET = 6, CS_OPS_IDENTITY = 11, CS_OPS_DER_ENTITLEMENTS_BLOB = 16 };
     unsigned operation = (uint32_t)args[1];
     if (operation != CS_OPS_STATUS && operation != CS_OPS_CDHASH &&
-        operation != CS_OPS_PIDOFFSET && operation != CS_OPS_DER_ENTITLEMENTS_BLOB)
+        operation != CS_OPS_PIDOFFSET && operation != CS_OPS_IDENTITY &&
+        operation != CS_OPS_DER_ENTITLEMENTS_BLOB)
         return -LINUX_ENOSYS;
     int32_t pid = (int32_t)args[0];
     if (!pid) pid = kernel_getpid(task);
@@ -1168,6 +1169,22 @@ static int darwin_csops(KernelTask *task, const uint64_t args[8], int audit) {
         uint64_t offset = 0;
         if (args[3] < sizeof(offset)) return -LINUX_ERANGE;
         return guest_copy_out(memory, args[2], &offset, sizeof(offset));
+    }
+    if (operation == CS_OPS_IDENTITY) {
+        if (result) return result;
+        if (!entitlements.identity[0]) return -LINUX_ENOEXEC;
+        size_t id_len = strlen(entitlements.identity) + 1;
+        uint32_t total = (uint32_t)(8 + id_len);
+        uint32_t header[2] = {0, __builtin_bswap32(total)};
+        if (args[3] < sizeof(header)) return -LINUX_ERANGE;
+        if (args[3] < total) {
+            result = guest_copy_out(memory, args[2], header, sizeof(header));
+            return result ? result : -LINUX_ERANGE;
+        }
+        uint8_t buf[8 + sizeof(entitlements.identity)];
+        memcpy(buf, header, sizeof(header));
+        memcpy(buf + 8, entitlements.identity, id_len);
+        return guest_copy_out(memory, args[2], buf, total);
     }
     if (result) return result;
     uint32_t header[2] = {0, __builtin_bswap32(entitlements.size)};
@@ -1292,6 +1309,7 @@ enum {
     MACH_MOVE_RECEIVE = 16, MACH_MOVE_SEND = 17, MACH_MOVE_SEND_ONCE = 18,
     MACH_COPY_SEND = 19, MACH_MAKE_SEND = 20, MACH_MAKE_SEND_ONCE = 21,
     MACH_MESSAGE_MAX = 64 * 1024, MACH_CHANNEL_DESCRIPTORS = KERNEL_CHANNEL_OBJECTS,
+    MACH_CHANNEL_AUDIT_SESSION = 253, // private descriptor type for a sent audit_session_t (payload = asid)
     MACH_CHANNEL_TASK_NAME = 254, // private descriptor type for a sent task_name_t (payload = pid)
     MACH_CHANNEL_OBJECT = 255, // private descriptor type for a queued shared memory receipt
 };
@@ -1884,14 +1902,15 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
         DarwinMachPortDescriptor descriptor;
         memcpy(&descriptor, at, sizeof(descriptor));
         offset += sizeof(descriptor);
-        if (descriptor.type == MACH_CHANNEL_TASK_NAME && descriptor.disposition == MACH_MOVE_SEND) {
+        if ((descriptor.type == MACH_CHANNEL_TASK_NAME || descriptor.type == MACH_CHANNEL_AUDIT_SESSION) &&
+            descriptor.disposition == MACH_MOVE_SEND) {
             uint32_t name = darwin_receive_port(state, 0, 0, 0);
             if (!name) {
                 result = DARWIN_KERN_NO_SPACE;
                 break;
             }
             DarwinPort *tp = darwin_port(state, name);
-            tp->kind = DARWIN_PORT_TASK_NAME;
+            tp->kind = descriptor.type == MACH_CHANNEL_AUDIT_SESSION ? DARWIN_PORT_AUDIT_SESSION : DARWIN_PORT_TASK_NAME;
             tp->watch_pid = (int32_t)descriptor.name;
             tp->send_refs = 1;
             imported[imports++] = name;
@@ -2128,6 +2147,30 @@ static int darwin_mach_copyin_channel(KernelTask *task, DarwinPort *destination,
                                 descriptor.disposition != MACH_MOVE_SEND && descriptor.disposition != MACH_MAKE_SEND))
             return MACH_SEND_INVALID_RIGHT;
         descriptor.pad = 0;
+        if (!moving_receive && ((descriptor.name == DARWIN_AUDIT_SESSION && state->audit_refs) ||
+            (descriptor.name && descriptor.name != UINT32_MAX &&
+             darwin_port(state, descriptor.name) &&
+             darwin_port(state, descriptor.name)->kind == DARWIN_PORT_AUDIT_SESSION))) {
+            int32_t target_asid = descriptor.name == DARWIN_AUDIT_SESSION
+                ? darwin_audit_info(task).session : darwin_port(state, descriptor.name)->watch_pid;
+            if (descriptor.name != DARWIN_AUDIT_SESSION) {
+                DarwinPort *ap = darwin_port(state, descriptor.name);
+                if (!ap->send_refs) return MACH_SEND_INVALID_RIGHT;
+                if (descriptor.disposition == MACH_MOVE_SEND) {
+                    uint32_t used = 1 + (destination == ap && destination_disposition == MACH_MOVE_SEND);
+                    for (uint32_t j = 0; j < moves->sends; ++j) used += moves->send[j] == ap;
+                    if (used > ap->send_refs) return MACH_SEND_INVALID_RIGHT;
+                    moves->send[moves->sends++] = ap;
+                }
+            }
+            descriptor.type = MACH_CHANNEL_AUDIT_SESSION;
+            descriptor.name = (uint32_t)target_asid;
+            descriptor.disposition = MACH_MOVE_SEND;
+            descriptor.reserved = 0;
+            descriptor.pad = 0;
+            memcpy(at, &descriptor, sizeof(descriptor));
+            continue;
+        }
         if (!moving_receive && ((descriptor.name == DARWIN_TASK_SELF && msg_id != 70000) ||
             (descriptor.name && descriptor.name != UINT32_MAX &&
              darwin_port(state, descriptor.name) &&
@@ -8148,6 +8191,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
     case 242: case 245: // fsctl, ffsctl
         result.value = darwin_fsctl(task, host, darwin, args, number == 245);
         break;
+    case 26: result.value = args[0] == 31 ? 0 : -LINUX_ENOSYS; break; // ptrace (PT_DENY_ATTACH)
     case 293: result.value = darwin_identitysvc(darwin, args); break; // identitysvc
     case 294: // shared_region_check_np
         // dyld has finished page-in linking. This backend does not offer that operation.

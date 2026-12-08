@@ -204,6 +204,18 @@ static void code_signature(const unsigned char *data, size_t size, size_t file_o
     sha256(best, best_size, digest);
     memcpy(executable->cdhash, digest, DARWIN_CDHASH_BYTES);
     executable->has_cdhash = 1;
+    if (best_size >= DIRECTORY_HEADER) {
+        uint32_t ident_offset = __builtin_bswap32(word(best + 20));
+        if (ident_offset >= DIRECTORY_HEADER && ident_offset < best_size) {
+            size_t avail = best_size - ident_offset;
+            const unsigned char *nul = memchr(best + ident_offset, 0, avail);
+            size_t len = nul ? (size_t)(nul - (best + ident_offset)) : 0;
+            if (len > 0 && len < sizeof(executable->identity)) {
+                memcpy(executable->identity, best + ident_offset, len);
+                executable->identity[len] = '\0';
+            }
+        }
+    }
     if (der_slots != 1 || !der_size || best_size < DIRECTORY_HEADER ||
         __builtin_bswap32(word(best + 24)) < DER_SLOT) return;
     unsigned hash_size = best[HASH_TYPE] == SHA256_HASH ? SHA256_DIGEST_BYTES : DARWIN_CDHASH_BYTES;
