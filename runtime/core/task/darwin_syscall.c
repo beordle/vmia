@@ -3999,7 +3999,7 @@ static int darwin_map_anonymous(KernelTask *task, const GuestHost *host, const D
                                 const DarwinMemoryEntryRequest *request, DarwinMemoryEntryReply *reply) {
     GuestMemory *memory = task->process->memory;
     const uint64_t mask = memory->page_size - 1;
-    const uint32_t flags = request->flags & ~(uint32_t)DARWIN_VM_ALIAS_MASK;
+    const uint32_t flags = request->flags & ~(uint32_t)(DARWIN_VM_ALIAS_MASK | DARWIN_VM_FLAGS_MTE);
     const int no_inherit_rw = (flags == DARWIN_VM_FLAGS_ANYWHERE ||
                                flags == (DARWIN_VM_FLAGS_ANYWHERE | DARWIN_VM_FLAGS_PURGABLE)) &&
         request->protection == DARWIN_PROT_DEFAULT &&
@@ -6202,7 +6202,9 @@ static int darwin_mach_vm(KernelTask *task, const GuestHost *host, int64_t numbe
             guest_memory_prefix(memory, (GuestAddress){args[1]}, sizeof(address), GUEST_WRITE) != sizeof(address))
             return DARWIN_KERN_INVALID_ADDRESS;
         const uint64_t length = (args[2] + mask) & ~mask;
-        if (number == -15 && flags == DARWIN_VM_FLAGS_OVERWRITE) {
+        const uint32_t allowed_flags = DARWIN_VM_FLAGS_RANDOM_ADDR | DARWIN_VM_FLAGS_PURGABLE |
+                                       DARWIN_VM_FLAGS_MTE | 0x10u | 0x20u | 0x40u | 0x80u;
+        if (number == -15 && (flags & ~allowed_flags) == DARWIN_VM_FLAGS_OVERWRITE) {
             // A fixed request can replace an existing anonymous guest mapping. Never pass a
             // fixed host address through for a range the guest has not already mapped.
             if ((address & alignment_mask) ||
@@ -6214,8 +6216,6 @@ static int darwin_mach_vm(KernelTask *task, const GuestHost *host, int64_t numbe
             int64_t mapped = linux_aarch64_syscall(task, host, &call).value;
             return mapped < 0 ? DARWIN_KERN_NO_SPACE : DARWIN_KERN_SUCCESS;
         }
-        const uint32_t allowed_flags = DARWIN_VM_FLAGS_RANDOM_ADDR | DARWIN_VM_FLAGS_PURGABLE |
-                                       0x10u | 0x20u | 0x40u | 0x80u;
         if ((flags & ~allowed_flags) != DARWIN_VM_FLAGS_ANYWHERE)
             return DARWIN_KERN_NOT_SUPPORTED;
         const uint64_t padding = alignment_mask - mask;
