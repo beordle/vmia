@@ -1313,8 +1313,12 @@ struct KernelSnapshotObject {
     void (*release)(void *object);
 };
 
+static struct KernelSnapshotObject **objects_head(KernelSnapshotRestore *restore) {
+    return restore->shared_objects ? restore->shared_objects : &restore->objects;
+}
+
 void *kernel_snapshot_object(KernelSnapshotRestore *restore, uint64_t key) {
-    for (struct KernelSnapshotObject *entry = restore->objects; entry; entry = entry->next)
+    for (struct KernelSnapshotObject *entry = *objects_head(restore); entry; entry = entry->next)
         if (entry->key == key) return entry->object;
     return NULL;
 }
@@ -1322,13 +1326,14 @@ void *kernel_snapshot_object(KernelSnapshotRestore *restore, uint64_t key) {
 int kernel_snapshot_keep(KernelSnapshotRestore *restore, uint64_t key, void *object, void (*release)(void *object)) {
     struct KernelSnapshotObject *entry = malloc(sizeof(*entry));
     if (!entry) return -LINUX_ENOMEM;
-    *entry = (struct KernelSnapshotObject){restore->objects, key, object, release};
-    restore->objects = entry;
+    struct KernelSnapshotObject **head = objects_head(restore);
+    *entry = (struct KernelSnapshotObject){*head, key, object, release};
+    *head = entry;
     return 0;
 }
 
 void kernel_snapshot_drop(KernelSnapshotRestore *restore, uint64_t key) {
-    struct KernelSnapshotObject **link = &restore->objects;
+    struct KernelSnapshotObject **link = objects_head(restore);
     while (*link && (*link)->key != key) link = &(*link)->next;
     if (!*link) return;
     struct KernelSnapshotObject *entry = *link;
@@ -1355,13 +1360,18 @@ void kernel_snapshot_threads_release(KernelSnapshotRestoredThreads *list) {
     *list = (KernelSnapshotRestoredThreads){0};
 }
 
-void kernel_snapshot_restore_release(KernelSnapshotRestore *restore) {
-    while (restore->objects) {
-        struct KernelSnapshotObject *entry = restore->objects;
-        restore->objects = entry->next;
+void kernel_snapshot_objects_release(struct KernelSnapshotObject **objects) {
+    if (!objects) return;
+    while (*objects) {
+        struct KernelSnapshotObject *entry = *objects;
+        *objects = entry->next;
         if (entry->release) entry->release(entry->object);
         free(entry);
     }
+}
+
+void kernel_snapshot_restore_release(KernelSnapshotRestore *restore) {
+    kernel_snapshot_objects_release(&restore->objects);
 }
 
 // What a restore keeps while it reads: the descriptions made so far, with their records for the
