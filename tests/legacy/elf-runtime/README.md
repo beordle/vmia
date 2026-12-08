@@ -631,7 +631,7 @@ cc -O2 -Wall -Wextra -Werror -static -pthread \
 "$build_dir/memory_permissions" remap
 ```
 
-同一个静态 ELF 已在 ARM64 原生 Linux 和 Unkernel 的 Node/Wasm 后端通过这三个入口。macOS 原型的混合访存路径待实现。
+同一个静态 ELF 已在 ARM64 原生 Linux 上通过这三个入口。macOS 原型的混合访存路径待实现。
 
 在 Linux 上可单独编译下一阶段的两个 fixture，先记录对照结果。下面的相对路径从本目录出发，`build_dir` 指向独立工作目录：
 
