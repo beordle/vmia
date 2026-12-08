@@ -38,6 +38,7 @@ const char vmia_usage[] =
     "  --gui[=SETTINGS], --audio, --serial HOST GUEST\n"
     "  --sandbox KIND              the host's sandbox for the instance's processes\n"
     "  --trace[=CATEGORIES]        trace system calls: fs, net, mem, proc, sig, sync\n"
+    "  --gdb PORT                  listen for GDB/LLDB remote debugging on 127.0.0.1:PORT\n"
     "  --debug KEY[=VALUE]         a debugging switch; --debug help lists them\n"
     "\n"
     "MODE is a list of ro, rw, immutable and cache=trust|revalidate|none, separated by commas.\n"
@@ -89,6 +90,7 @@ static const Option options[] = {
     {"--serial", FOR_RUN | FOR_RESTORE, 2, false},
     {"--sandbox", FOR_RUN | FOR_RESTORE, 1, false},
     {"--trace", FOR_RUN | FOR_RESTORE, 1, true},
+    {"--gdb", FOR_RUN | FOR_RESTORE, 1, false},
     {"--debug", FOR_RUN | FOR_RESTORE, 1, false},
     {"--remap", FOR_RESTORE, 1, false},
 };
@@ -203,6 +205,7 @@ static int apply(const Report *report, const Option *option, char **values, RunS
     else if (!strcmp(name, "--serial")) failed = run_spec_add_serial(spec, &(RunSerial){values[0], values[1]});
     else if (!strcmp(name, "--sandbox")) spec->sandbox = value;
     else if (!strcmp(name, "--trace")) spec->trace = value ? value : "";
+    else if (!strcmp(name, "--gdb")) spec->gdb = value;
     else if (!strcmp(name, "--debug")) {
         if (!strcmp(value, "help")) command->debug_help = true;
         else failed = run_strings_add(&spec->debug, value);

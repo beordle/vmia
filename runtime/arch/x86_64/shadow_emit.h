@@ -301,6 +301,9 @@ typedef struct {
     // The guest single-steps (its TF, X86ThreadState.guest_tf): the one instruction's PUSHF and POPF
     // go to the engine, which knows its TF.
     int step;
+    // Optional software breakpoints (vdebug): end block before any matching RIP (after insn 0).
+    const uint64_t *breakpoints;
+    size_t breakpoint_count;
 } X86TranslateRequest;
 
 // A block that checks its source (above): the most guest bytes it covers, and how it reads them.

@@ -5,6 +5,7 @@
 #include "aarch64.h"
 #include "aarch64_aot.h"
 #include "code_space.h"
+#include "gdb_rsp.h"
 #include "translation.h"
 #include "watch.h"
 #include "../../arch/aarch64/access_decode.h"
@@ -858,7 +859,7 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
 
     // A unit the instance's processes share: another may have translated it already.
     uint32_t region = 0, head = 0;
-    int shared = immutable && share_target_locked(engine, unit, &region);
+    int shared = immutable && !gdb_rsp_active() && share_target_locked(engine, unit, &region);
     if (shared && (*out = share_adopt_locked(engine, unit, region, &head))) return 0;
 
     // What the translation reads: a copy, as guest memory may change once the lock is let go; the
@@ -893,6 +894,12 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
         .window = aarch64_shadow_window_mode(window_of(engine)),
         .window_shift = window_of(engine) ? window_of(engine)->shift : 0,
     };
+    gdb_rsp_translate_params(unit, &req.breakpoints, &req.breakpoint_count,
+                             &req.single_step, &req.single_step_pc);
+    if (req.single_step) {
+        req.immutable = 0;
+        immutable = 0;
+    }
     ShadowTranslation self;
     shadow_translation_begin(&engine->translations, &self, unit, unit, unit + FN_CODE_SIZE);
     unlock_engine(engine);
@@ -966,11 +973,174 @@ static uint64_t recover_pc(AArch64ShadowSpace *engine, AArch64ThreadState *state
     return recovered;
 }
 
+static const char AARCH64_TARGET_XML[] =
+    "<?xml version=\"1.0\"?>"
+    "<!DOCTYPE target SYSTEM \"gdb-target.dtd\">"
+    "<target version=\"1.0\">"
+    "<architecture>aarch64</architecture>"
+    "<feature name=\"org.gnu.gdb.aarch64.core\">"
+    "<reg name=\"x0\" bitsize=\"64\" regnum=\"0\"/>"
+    "<reg name=\"x1\" bitsize=\"64\" regnum=\"1\"/>"
+    "<reg name=\"x2\" bitsize=\"64\" regnum=\"2\"/>"
+    "<reg name=\"x3\" bitsize=\"64\" regnum=\"3\"/>"
+    "<reg name=\"x4\" bitsize=\"64\" regnum=\"4\"/>"
+    "<reg name=\"x5\" bitsize=\"64\" regnum=\"5\"/>"
+    "<reg name=\"x6\" bitsize=\"64\" regnum=\"6\"/>"
+    "<reg name=\"x7\" bitsize=\"64\" regnum=\"7\"/>"
+    "<reg name=\"x8\" bitsize=\"64\" regnum=\"8\"/>"
+    "<reg name=\"x9\" bitsize=\"64\" regnum=\"9\"/>"
+    "<reg name=\"x10\" bitsize=\"64\" regnum=\"10\"/>"
+    "<reg name=\"x11\" bitsize=\"64\" regnum=\"11\"/>"
+    "<reg name=\"x12\" bitsize=\"64\" regnum=\"12\"/>"
+    "<reg name=\"x13\" bitsize=\"64\" regnum=\"13\"/>"
+    "<reg name=\"x14\" bitsize=\"64\" regnum=\"14\"/>"
+    "<reg name=\"x15\" bitsize=\"64\" regnum=\"15\"/>"
+    "<reg name=\"x16\" bitsize=\"64\" regnum=\"16\"/>"
+    "<reg name=\"x17\" bitsize=\"64\" regnum=\"17\"/>"
+    "<reg name=\"x18\" bitsize=\"64\" regnum=\"18\"/>"
+    "<reg name=\"x19\" bitsize=\"64\" regnum=\"19\"/>"
+    "<reg name=\"x20\" bitsize=\"64\" regnum=\"20\"/>"
+    "<reg name=\"x21\" bitsize=\"64\" regnum=\"21\"/>"
+    "<reg name=\"x22\" bitsize=\"64\" regnum=\"22\"/>"
+    "<reg name=\"x23\" bitsize=\"64\" regnum=\"23\"/>"
+    "<reg name=\"x24\" bitsize=\"64\" regnum=\"24\"/>"
+    "<reg name=\"x25\" bitsize=\"64\" regnum=\"25\"/>"
+    "<reg name=\"x26\" bitsize=\"64\" regnum=\"26\"/>"
+    "<reg name=\"x27\" bitsize=\"64\" regnum=\"27\"/>"
+    "<reg name=\"x28\" bitsize=\"64\" regnum=\"28\"/>"
+    "<reg name=\"x29\" bitsize=\"64\" regnum=\"29\" generic=\"fp\"/>"
+    "<reg name=\"x30\" bitsize=\"64\" regnum=\"30\" generic=\"ra\"/>"
+    "<reg name=\"sp\" bitsize=\"64\" regnum=\"31\" type=\"data_ptr\" generic=\"sp\"/>"
+    "<reg name=\"pc\" bitsize=\"64\" regnum=\"32\" type=\"code_ptr\" generic=\"pc\"/>"
+    "<reg name=\"cpsr\" bitsize=\"32\" regnum=\"33\" generic=\"flags\"/>"
+    "</feature>"
+    "</target>";
+
+static AArch64ShadowSpace *g_aarch64_gdb_engine;
+
+static void aarch64_gdb_invalidate(uint64_t start, size_t size) {
+    if (g_aarch64_gdb_engine) aarch64_shadow_invalidate(g_aarch64_gdb_engine, start, size);
+}
+
+static void aarch64_gdb_process_info(char *out, size_t cap, int32_t tid) {
+    snprintf(out, cap, "pid:%x;cputype:100000c;cpusubtype:0;ostype:linux;vendor:unknown;endian:little;ptrsize:8;",
+             (unsigned)tid);
+}
+
+static void aarch64_gdb_reg_info(unsigned regno, char *out, size_t cap) {
+    if (regno <= 30) {
+        const char *extra = regno == 29 ? "alt-name:fp;generic:fp;" : regno == 30 ? "alt-name:lr;generic:ra;" : "";
+        snprintf(out, cap,
+                 "name:x%u;%sbitsize:64;offset:%u;encoding:uint;format:hex;set:General Purpose Registers;gcc:%u;dwarf:%u;",
+                 regno, extra, regno * 8u, regno, regno);
+    } else if (regno == 31) {
+        snprintf(out, cap,
+                 "name:sp;bitsize:64;offset:248;encoding:uint;format:hex;set:General Purpose Registers;gcc:31;dwarf:31;generic:sp;");
+    } else if (regno == 32) {
+        snprintf(out, cap,
+                 "name:pc;bitsize:64;offset:256;encoding:uint;format:hex;set:General Purpose Registers;gcc:32;dwarf:32;generic:pc;");
+    } else if (regno == 33) {
+        snprintf(out, cap,
+                 "name:cpsr;bitsize:32;offset:264;encoding:uint;format:hex;set:General Purpose Registers;gcc:33;dwarf:33;generic:flags;");
+    } else {
+        snprintf(out, cap, "E45");
+    }
+}
+
+static size_t aarch64_gdb_read_all(void *ctx, char *out, size_t cap) {
+    GuestContext *regs = ctx;
+    if (cap < 33 * 16 + 9) return 0;
+    char *p = out;
+    for (int i = 0; i < 31; ++i) { gdb_rsp_encode_le64(p, regs->x[i]); p += 16; }
+    gdb_rsp_encode_le64(p, regs->sp); p += 16;
+    gdb_rsp_encode_le64(p, regs->pc); p += 16;
+    gdb_rsp_encode_le32(p, (uint32_t)regs->pstate); p += 8;
+    *p = '\0';
+    return (size_t)(p - out);
+}
+
+static int aarch64_gdb_write_all(void *ctx, const char *hex) {
+    GuestContext *regs = ctx;
+    if (strlen(hex) < 33 * 16 + 8) return -1;
+    const char *p = hex;
+    for (int i = 0; i < 31; ++i) { if (gdb_rsp_decode_le64(p, &regs->x[i])) return -1; p += 16; }
+    if (gdb_rsp_decode_le64(p, &regs->sp)) return -1;
+    p += 16;
+    if (gdb_rsp_decode_le64(p, &regs->pc)) return -1;
+    p += 16;
+    uint32_t cpsr = 0;
+    if (gdb_rsp_decode_le32(p, &cpsr)) return -1;
+    regs->pstate = cpsr;
+    return 0;
+}
+
+static int aarch64_gdb_read_reg(void *ctx, unsigned regno, char *out, size_t cap) {
+    GuestContext *regs = ctx;
+    if (cap < 17) return -1;
+    if (regno <= 30) { gdb_rsp_encode_le64(out, regs->x[regno]); return 0; }
+    if (regno == 31) { gdb_rsp_encode_le64(out, regs->sp); return 0; }
+    if (regno == 32) { gdb_rsp_encode_le64(out, regs->pc); return 0; }
+    if (regno == 33) { gdb_rsp_encode_le32(out, (uint32_t)regs->pstate); return 0; }
+    return -1;
+}
+
+static int aarch64_gdb_write_reg(void *ctx, unsigned regno, const char *hex) {
+    GuestContext *regs = ctx;
+    if (regno <= 30) return gdb_rsp_decode_le64(hex, &regs->x[regno]);
+    if (regno == 31) return gdb_rsp_decode_le64(hex, &regs->sp);
+    if (regno == 32) return gdb_rsp_decode_le64(hex, &regs->pc);
+    if (regno == 33) {
+        uint32_t cpsr = 0;
+        if (gdb_rsp_decode_le32(hex, &cpsr)) return -1;
+        regs->pstate = cpsr;
+        return 0;
+    }
+    return -1;
+}
+
+static uint64_t aarch64_gdb_get_pc(void *ctx) { return ((GuestContext *)ctx)->pc; }
+
+static const GdbRspArchOps aarch64_gdb_ops = {
+    .target_xml = AARCH64_TARGET_XML,
+    .host_info = "cputype:16777228;cpusubtype:0;ostype:linux;vendor:unknown;endian:little;ptrsize:8;",
+    .format_process_info = aarch64_gdb_process_info,
+    .format_register_info = aarch64_gdb_reg_info,
+    .read_all_regs = aarch64_gdb_read_all,
+    .write_all_regs = aarch64_gdb_write_all,
+    .read_reg = aarch64_gdb_read_reg,
+    .write_reg = aarch64_gdb_write_reg,
+    .get_pc = aarch64_gdb_get_pc,
+};
+
+int aarch64_shadow_gdb_init(AArch64ShadowSpace *engine, int port, int diagnostic_fd) {
+    g_aarch64_gdb_engine = engine;
+    return gdb_rsp_init(port, engine->host->memory, &aarch64_gdb_ops, aarch64_gdb_invalidate, FN_CODE_SIZE,
+                        diagnostic_fd);
+}
+
+void aarch64_shadow_gdb_stop_locked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t *guest_pc,
+                                    int signal_num, int is_swbreak, int32_t tid) {
+    g_aarch64_gdb_engine = engine;
+    GuestContext regs = {.v = state->saved_v};
+    aarch64_shadow_save_context(&regs, state, *guest_pc);
+    gdb_rsp_stop_context(&regs, guest_pc, signal_num, is_swbreak, tid);
+    *guest_pc = aarch64_shadow_load_context(state, &regs);
+}
+
 // The translation of guest pc `guest_pc` (in the threaded tier, its operation), made if need be, for
 // `state`: aarch64_shadow_enter_locked.
 static uintptr_t enter_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t guest_pc) {
 retry:
     guest_pc = recover_pc(engine, state, guest_pc);
+    if (gdb_rsp_active() && state) {
+        g_aarch64_gdb_engine = engine;
+        int32_t tid = engine->host->task(state)->tid;
+        GuestContext regs = {.v = state->saved_v};
+        aarch64_shadow_save_context(&regs, state, guest_pc);
+        if (gdb_rsp_before_enter_context(&regs, &guest_pc, tid)) {
+            guest_pc = aarch64_shadow_load_context(state, &regs);
+        }
+    }
     // A direct resolver can still be using its old patch site. Collect before moving its
     // pin, and before looking up the next entry, which might be in a sparse bank.
     collect_banks(engine);
@@ -990,6 +1160,7 @@ retry:
     drop_return_stacks(engine);
     return 0;
 found:
+    if (gdb_rsp_active() && state) gdb_rsp_after_enter_locked();
     if (state) {
         uint64_t recovered = recover_pc(engine, state, guest_pc);
         if (recovered != guest_pc) {
@@ -1033,7 +1204,7 @@ void aarch64_shadow_thread_exit(AArch64ThreadState *state) {
 // (linking a branch of it). The return stacks need nothing: the thread is pinned, and whoever made
 // them stale emptied the pinned threads' ones before letting go of the lock (drop_return_stacks).
 static uintptr_t lookup_unlocked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t guest_pc, int advance, AArch64ShadowPage **found) {
-    if ((guest_pc & 3) || state->sync_hi) return 0;
+    if ((guest_pc & 3) || state->sync_hi || gdb_rsp_step_active()) return 0;
     if (advance) {
         __atomic_store_n(&state->shadow_epoch, __atomic_load_n(&engine->epoch, __ATOMIC_ACQUIRE), __ATOMIC_RELAXED);
         atomic_thread_fence(memory_order_seq_cst);
@@ -1097,6 +1268,7 @@ static uint32_t share_site_region(AArch64ShadowSpace *engine, uintptr_t site);
 // Whether the B at `patch_site` can be linked to `shadow`, the translation of a guest pc in `target`:
 // a page the guest cannot write (a write to one is not watched for), from a live bank, in reach.
 static int linkable(uintptr_t patch_site, CodeBank *source, uintptr_t shadow, const AArch64ShadowPage *target) {
+    if (gdb_rsp_step_active()) return 0;
     int64_t delta = (int64_t)shadow - (int64_t)patch_site;
     return shadow && source && !source->retired_at && target && target->immutable && !(delta & 3) &&
            delta >= -(1LL << 27) && delta < (1LL << 27);
@@ -1246,6 +1418,10 @@ uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t
         uint64_t address = aarch64_shadow_fault_address(engine, state, guest_pc, state->fault_address);
         if (engine->host->fault) engine->host->fault(state, fault, state->fault_code, address);
     }
+    int fault_sig = gdb_rsp_take_fault();
+    if (fault_sig > 0 && gdb_rsp_active()) {
+        aarch64_shadow_gdb_stop_locked(engine, state, &guest_pc, fault_sig, 0, engine->host->task(state)->tid);
+    }
     guest_pc = aarch64_shadow_safe_point(engine->host->task(state), state, guest_pc);
     if (engine->host->ended && engine->host->task(state)->exiting) engine->host->ended(state);
     uintptr_t shadow = aarch64_shadow_enter_locked(engine, state, guest_pc);
@@ -1260,10 +1436,19 @@ uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_p
     lock_engine(engine);
     aarch64_shadow_leave_locked(state);
     uintptr_t shadow = 0;
-    if (kind == FN_TRAP_SYNC) // leaving dropped what the thread named: on after the barrier
+    if (kind == FN_TRAP_DEBUG_BREAK || kind == FN_TRAP_DEBUG_STEP) {
+        aarch64_shadow_gdb_stop_locked(engine, state, &guest_pc, LINUX_SIGTRAP_, kind == FN_TRAP_DEBUG_BREAK,
+                                       engine->host->task(state)->tid);
+        shadow = aarch64_shadow_enter_locked(engine, state, guest_pc);
+    } else if (kind == FN_TRAP_SYNC) // leaving dropped what the thread named: on after the barrier
         shadow = aarch64_shadow_enter_locked(engine, state, guest_pc + 4);
     else if (!aarch64_shadow_trap_signal(engine->host->task(state), state, guest_pc, kind, &pc))
         shadow = aarch64_shadow_enter_locked(engine, state, pc);
+    else if (gdb_rsp_active()) {
+        int sig = kind == FN_TRAP_BRK ? LINUX_SIGTRAP_ : LINUX_SIGILL_;
+        aarch64_shadow_gdb_stop_locked(engine, state, &guest_pc, sig, 0, engine->host->task(state)->tid);
+        shadow = aarch64_shadow_enter_locked(engine, state, guest_pc);
+    }
     engine->host->unlock();
     if (shadow) return shadow;
     if (kind == FN_TRAP_SYNC) engine->host->fatal(guest_pc + 4, guest_pc + 4, LINUX_SIGSEGV_, "invalid instruction fetch");

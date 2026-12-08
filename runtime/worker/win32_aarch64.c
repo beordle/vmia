@@ -30,12 +30,14 @@
 #include "core/event/pipe.h"
 #include "core/task/program.h"
 #include "core/util/sha256.h"
+#include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 #include "core/task/sys_task.h"
 #include "core/task/task.h"
 #include "core/task/vdso.h"
 #include "../arch/aarch64/insn_isa.h"
 #include "../engine/shadow/aarch64.h"
+#include "../engine/shadow/gdb_rsp.h"
 
 #include <stdatomic.h>
 #include <stddef.h>
@@ -648,6 +650,12 @@ static const char *open_process(const WindowsWorkerOptions *options) {
     shadow_host.window = windows_window_view(&win_engine.window);
     shadow_host.fault = shadow_host.window ? raise_window_fault : NULL;
     if (!(win_engine.shadow = aarch64_shadow_init(&shadow_host))) return "cannot start the engine";
+    const char *gdb_env = getenv("ELFRUN_GDB");
+    if (gdb_env && *gdb_env) {
+        int gdb_port = atoi(gdb_env);
+        if (gdb_port > 0 && aarch64_shadow_gdb_init(win_engine.shadow, gdb_port, 2) != 0)
+            return "cannot start vdebug GDB/LLDB RSP server";
+    }
     return NULL;
 }
 
@@ -679,6 +687,10 @@ static int run_main_thread(WinThread *main_thread, const WindowsWorkerOptions *o
     if (windows_snapshot_control(options->control, &snapshot_process, NULL)) return reject("cannot start the control channel");
     win_engine.started = 1;
     uint64_t pc = main_thread->start_pc;
+    if (gdb_rsp_active()) {
+        aarch64_shadow_gdb_stop_locked(win_engine.shadow, &main_thread->arch, &pc, 5, 0,
+                                       kernel_gettid(&main_thread->guest.task));
+    }
     uintptr_t shadow_entry = aarch64_shadow_enter_locked(win_engine.shadow, &main_thread->arch, pc);
     ReleaseSRWLockExclusive(&win_engine.lock);
     if (!shadow_entry) fatal_stop(pc, pc, 139, "cannot translate entry");

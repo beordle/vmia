@@ -2125,6 +2125,14 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
 
     size_t max_insns = req->single_instruction ? 1 : X86_MAX_BLOCK_INSNS;
     while (pos < max_bytes && insn_count < max_insns && e.len < cap - tail) {
+        if (insn_count > 0 && req->breakpoint_count) {
+            uint64_t cur_rip = guest_start + pos;
+            int hit_bp = 0;
+            for (size_t i = 0; i < req->breakpoint_count; ++i) {
+                if (req->breakpoints[i] == cur_rip) { hit_bp = 1; break; }
+            }
+            if (hit_bp) break;
+        }
         X86Decoded d;
         if ((e.compat ? x86_decode_compat : x86_decode)(req->bytes + pos, max_bytes - pos, &d)) {
             // Unrecognized or truncated at buffer edge: stop block here (if we emitted anything), else emit ud2.

@@ -434,6 +434,7 @@ int cmd_run(int argc, char **argv) {
         if (strcmp(arg, "--rm") == 0) { ++i; continue; }
         if (strcmp(arg, "--user") == 0 && i + 1 < argc) { user = argv[i + 1]; i += 2; continue; }
         if (strcmp(arg, "--allow-setuid") == 0) { setenv("ELFRUN_ALLOW_SETUID", "1", 1); ++i; continue; }
+        if (strcmp(arg, "--gdb") == 0 && i + 1 < argc) { setenv("ELFRUN_GDB", argv[i + 1], 1); i += 2; continue; }
         if (strcmp(arg, "--gui") == 0) { display_mode = DISPLAY_GUI; ++i; continue; }
         if (strcmp(arg, "--xvfb") == 0) { display_mode = DISPLAY_XVFB; ++i; continue; }
         if (strcmp(arg, "-d") == 0 || strcmp(arg, "--detach") == 0) { detach = 1; ++i; continue; }
