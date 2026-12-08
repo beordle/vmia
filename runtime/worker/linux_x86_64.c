@@ -105,7 +105,7 @@
 #include "core/task/exec_record.h"
 #include "core/fd/fasync.h"
 #include "../core/fs/indexfs.h"
-#include "../core/fs/overlayfs.h"
+#include "core/fs/mount_plan.h"
 #include "core/event/futex.h"
 #include "../core/guest.h"
 #include "../core/host.h"
@@ -263,7 +263,7 @@ static WorkerProcess *worker_process(const KernelProcess *process) {
 
 static struct {
     const LinuxEngine *engine;
-    KernelBuiltinMounts vfs;
+    KernelMountTable mounts; // the guest's mount table, core's (core/fs/mount_plan.h)
     KernelLocalInstance instance; // its process table is in memory every worker of the instance maps
     KernelEgressConfig egress; // where guest network traffic goes (instance.instance.egress)
     const RunSpec *spec; // what the instance was started with
@@ -277,7 +277,6 @@ static struct {
         KernelHostfs host;
         KernelIndexFs index;
     } *volumes;
-    KernelOverlayFs overlay;
     DirFs devices; // the host's /dev, below the kernel's devices
     KernelMount host_devices;
     GuestCpuModel cpu; // what the guest is shown of its CPU (configure_engine)
@@ -773,7 +772,7 @@ static _Noreturn void exit_process(WorkerProcess *self, int status) {
     if (self->process.pid == 1) linux_shadow_share_keep();
     // The in-process broker's name goes with the host process (the broker process removes its own).
     linux_control_release(&worker.control_name);
-    kernel_builtin_exit(&worker.vfs);
+    kernel_builtin_exit(&worker.mounts.vfs);
     kernel_tmpfs_rights_exit(&worker.instance.instance);
     host_leak_check(); // a leak-checking build's report (host/linux/leak_check.h)
     _exit(status);
@@ -1167,7 +1166,7 @@ static void end_alone_process(WorkerProcess *self) {
 // (core/fs/procfs.c).
 static void set_process_info(WorkerProcess *self) {
     if (worker.multi && &self->process != worker.inprocess_storage.set.root) return;
-    kernel_program_show(&worker.vfs, &self->current_program.program);
+    kernel_program_show(&worker.mounts.vfs, &self->current_program.program);
 }
 
 // A guest thread that another thread's execve ends (KernelTask.exiting) at a safe point, with the
@@ -1561,8 +1560,9 @@ static void mount_file_systems(WorkerProcess *self) {
     KernelFiles *files = &self->kernel_files;
     if (kernel_files_init(files, &self->files, GUEST_X86_64, &kernel_block_hooks))
         fail("cannot allocate the filesystem context");
-    unsigned flags;
-    KernelFsLayer lower = open_directory(&spec->root, "--root", &worker.root, &worker.root_host, &worker.root_index, &flags);
+    KernelMountPlan plan = {.root_is_host = 1};
+    plan.root = open_directory(&spec->root, "--root", &worker.root, &worker.root_host, &worker.root_index,
+                               &plan.root_flags);
     if (spec->upper) {
         if (dir_fs_init(&worker.upper, spec->upper, &kernel_block_hooks))
             fail_setting("--upper", "cannot open the host directory");
@@ -1570,40 +1570,32 @@ static void mount_file_systems(WorkerProcess *self) {
         worker.upper.cache = KERNEL_FS_CACHE_TRUST;
         kernel_hostfs_init(&worker.upper_host, &dir_fs_hostfs, &worker.upper, dir_fs_root(&worker.upper),
                            &worker.instance.instance, &kernel_block_hooks);
-        KernelFsLayer changes = {kernel_hostfs_ops(&worker.upper_host), &worker.upper_host, dir_fs_root(&worker.upper)};
-        if (kernel_overlayfs_init(&worker.overlay, changes, &lower, 1) ||
-            !kernel_files_mount(files, "/", &kernel_overlayfs_ops, &worker.overlay,
-                                kernel_overlayfs_root(&worker.overlay), 0))
-            fail_setting("--upper", "cannot mount the root overlay");
-    } else if (!kernel_files_mount(files, "/", lower.ops, lower.fs, lower.root, flags)) {
-        fail_setting("--root", "cannot mount the root directory");
+        plan.upper = KERNEL_MOUNT_UPPER_DIR;
+        plan.upper_dir = (KernelFsLayer){kernel_hostfs_ops(&worker.upper_host), &worker.upper_host,
+                                         dir_fs_root(&worker.upper)};
     }
     worker.volumes = spec->mount_count ? calloc(spec->mount_count, sizeof(*worker.volumes)) : NULL;
-    if (spec->mount_count && !worker.volumes) fail("cannot allocate the mounts");
+    KernelMountPlanDir *dirs = spec->mount_count ? calloc(spec->mount_count, sizeof(*dirs)) : NULL;
+    if (spec->mount_count && (!worker.volumes || !dirs)) fail("cannot allocate the mounts");
     for (size_t i = 0; i < spec->mount_count; ++i) {
         const RunMount *mount = &spec->mounts[i];
         struct WorkerVolume *volume = &worker.volumes[i];
-        KernelFsLayer layer = open_directory(mount, "-v", &volume->directory, &volume->host, &volume->index, &flags);
-        if (!kernel_files_mount(files, mount->guest, layer.ops, layer.fs, layer.root, flags))
-            fail_setting("-v", "cannot mount the host directory at its guest path");
+        dirs[i].path = mount->guest;
+        dirs[i].layer = open_directory(mount, "-v", &volume->directory, &volume->host, &volume->index, &dirs[i].flags);
     }
-    kernel_builtin_init(&worker.vfs, GUEST_X86_64,
-                        KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_PTS | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE |
-                            KERNEL_BUILTIN_IDENTITY,
-                        &self->space.memory, &self->files, random_bytes, process_id, parent_process_id);
-    worker.vfs.proc.instance = &worker.instance.instance;
-    worker.vfs.dev.open_terminal = open_terminal;
-    if (kernel_builtin_mount(&worker.vfs, files)) fail("cannot mount the kernel's file systems");
-    // /dev/shm is the instance's: every process of it sees the same files.
-    if (kernel_builtin_join(&worker.vfs, &worker.instance.instance)) fail("cannot mount /dev/shm");
+    plan.dirs = dirs;
+    plan.dir_count = spec->mount_count;
+    // Below the kernel's /dev, the host's.
     if (dir_fs_init(&worker.devices, "/dev", &kernel_block_hooks)) fail("cannot open the host's /dev");
     worker.host_devices = (KernelMount){
         .prefix = "/dev", .ops = &dir_fs_ops, .fs = &worker.devices, .root = dir_fs_root(&worker.devices)};
-    for (unsigned i = 0; i < files->fs->mount_count; ++i) {
-        KernelMount *mount = &files->fs->mounts[i];
-        if (!strcmp(mount->prefix, "/")) mount->fallback = &worker.vfs.etc;
-        else if (!strcmp(mount->prefix, worker.host_devices.prefix)) mount->fallback = &worker.host_devices;
-    }
+    plan.devices = &worker.host_devices;
+    const KernelMountProcess process = {GUEST_X86_64, &self->space.memory, &self->files, random_bytes, process_id,
+                                        parent_process_id};
+    const char *failed = kernel_mount_table_build(&worker.mounts, &plan, files, &process, &worker.instance.instance);
+    free(dirs);
+    if (failed) fail(failed);
+    worker.mounts.vfs.dev.open_terminal = open_terminal;
     // core/ applies the guest's umask to what the guest creates.
     umask(0);
     char directory[KERNEL_PATH_MAX];
@@ -1708,7 +1700,7 @@ static void show_cpu(KernelProcess *process) {
     if (kernel_signal_set_cpu(process, &worker.cpu)) fail("the guest's CPU has no signal frame layout");
     guest_cpu_auxv(&worker.cpu, &worker.cpu_aux);
     guest_cpu_features_text(&worker.cpu, worker.cpu_features, sizeof(worker.cpu_features));
-    worker.vfs.proc.cpu_features = worker.cpu_features;
+    worker.mounts.vfs.proc.cpu_features = worker.cpu_features;
 }
 
 // ---- Snapshots (core/snapshot/snapshot.h, refactor/11-snapshot.md) ----------------------------------------
@@ -1761,7 +1753,7 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
         .process = &self->process, .files = &self->kernel_files, .memory = &space,
         .brk_start = self->space.brk_start, .brk = self->space.brk, .cpu = &worker.cpu,
         .isa = &guest_isa, .same_cpu_only = same_cpu,
-        .proc = &worker.vfs.proc, .untouched = untouched_pages, .host = self, .thread_state = thread_state};
+        .proc = &worker.mounts.vfs.proc, .untouched = untouched_pages, .host = self, .thread_state = thread_state};
     SnapshotWriter writer;
     snapshot_writer_init(&writer, emit, context);
     kernel_snapshot_freeze(control_task);
@@ -1982,7 +1974,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, X86InsnPolic
     if (guest_cpu_host(GUEST_X86_64, &host)) fail("cannot read the host CPU's features");
     MmSpace space = linux_memory_view(&self->space);
     KernelSnapshotRestore restore = {
-        .process = &self->process, .files = &self->kernel_files, .memory = &space, .proc = &worker.vfs.proc,
+        .process = &self->process, .files = &self->kernel_files, .memory = &space, .proc = &worker.mounts.vfs.proc,
         .epolls = host_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host,
         .translator = &x86_isa_translator,
         .host_kinds = host_file_snapshot_kinds,

@@ -337,7 +337,7 @@ static int64_t exec_guest(WinThread *thread, const uint64_t args[6]) {
         // As Linux, a failure from here on ends the process with SIGSEGV.
         if (windows_image_exec_build(&win_loader, &program, image, &candidate, &entry, &sp)) ExitProcess(139);
     }
-    windows_image_exec_commit(image, &candidate, &win_engine.program, &program, &win_engine.mounts.vfs,
+    windows_image_exec_commit(image, &candidate, &win_engine.program, &program, &win_engine.mounts.table.vfs,
                               &win_engine.files, &thread->guest.task);
     win_engine.process.vdso_sigreturn = guest_vdso_arm64_sigreturn(image->vdso).value;
     thread->guest.clear_tid = 0;
@@ -668,7 +668,7 @@ static void thread_state(void *host, KernelTask *task, uint64_t *tls, uint64_t *
 
 static const WindowsSnapshotProcess snapshot_process = {
     .process = &win_engine.process, .files = &win_engine.kernel_files, .image = &win_engine.image,
-    .proc = &win_engine.mounts.vfs.proc, .program = &win_engine.program, .cpu = &win_engine.cpu,
+    .proc = &win_engine.mounts.table.vfs.proc, .program = &win_engine.program, .cpu = &win_engine.cpu,
     .isa = &win_engine.isa, .thread_state = thread_state};
 
 // The process's first thread runs guest code from its start_pc, the others started already
@@ -839,12 +839,12 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
         failure = windows_mounts_mount(&win_engine.mounts, &win_engine.kernel_files, &win_engine.files, GUEST_AARCH64,
                                        &win_engine.image.memory, win_vfs_pid, win_vfs_ppid, &win_arm64_hooks);
     if (failure) return reject(failure);
-    win_engine.mounts.vfs.proc.cpu_features = win_engine.cpu_features;
+    win_engine.mounts.table.vfs.proc.cpu_features = win_engine.cpu_features;
     // The snapshot has the descriptors, the standard streams among them, and the CPU.
     if (restoring_snapshot) return restore_guest(options);
     if (windows_files_install_standard(&win_engine.files, &win_arm64_hooks))
         return reject("cannot duplicate worker standard streams");
-    int error = windows_image_open_program(&win_loader, options, &win_engine.kernel_files, &win_engine.mounts.vfs,
+    int error = windows_image_open_program(&win_loader, options, &win_engine.kernel_files, &win_engine.mounts.table.vfs,
                                            &win_engine.program);
     if (error) {
         char words[48];

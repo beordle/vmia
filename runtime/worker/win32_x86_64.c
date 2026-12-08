@@ -1132,7 +1132,7 @@ static int64_t exec_inprocess(KernelTask *task, KernelProgram *program);
 // What /proc shows as its own process's: the root's program (the file system's), for any other
 // guest process of the host process none (core/fs/procfs.c has it from the process table).
 static KernelBuiltinMounts *shown_vfs(const WorkerProcess *self) {
-    return self == worker.root ? &worker.mounts.vfs : NULL;
+    return self == worker.root ? &worker.mounts.table.vfs : NULL;
 }
 
 // execve: everything that can fail is done before the old program goes. Once the program is
@@ -1928,7 +1928,7 @@ static const char *restore_fork(WorkerProcess *self, const WindowsSnapshotView *
     if (!(exec->argv = calloc(argc + 1, sizeof(*exec->argv)))) return "cannot allocate the arguments";
     for (size_t at = 0; exec->argc < argc; at += strlen(argv + at) + 1)
         if (!(exec->argv[exec->argc++] = _strdup(argv + at))) return "cannot allocate the arguments";
-    kernel_program_show(&worker.mounts.vfs, &self->program);
+    kernel_program_show(&worker.mounts.table.vfs, &self->program);
     // The open files learn of the fork once the process is guest process `pid`.
     kernel_files_after_fork(&self->kernel_files, 1);
     return NULL;
@@ -2334,7 +2334,7 @@ static WindowsSnapshotProcess snapshot_process;
 static const WindowsSnapshotProcess *snapshot_of(WorkerProcess *self) {
     snapshot_process = (WindowsSnapshotProcess){
         .process = &self->process, .files = &self->kernel_files, .image = &self->image,
-        .proc = &worker.mounts.vfs.proc, .program = &self->program, .cpu = &worker.cpu, .isa = &worker.policy.isa,
+        .proc = &worker.mounts.table.vfs.proc, .program = &self->program, .cpu = &worker.cpu, .isa = &worker.policy.isa,
         .thread_state = thread_state, .busy = snapshot_busy};
     return &snapshot_process;
 }
@@ -2544,7 +2544,7 @@ static int start_record(WorkerProcess *self, WindowsSnapshotView *view, unsigned
     if (!error) error = build_first_program(self, &entry, &sp);
     kernel_current = NULL;
     if (error) crash(windows_signal_exit_code(KERNEL_SIGSEGV));
-    kernel_program_show(&worker.mounts.vfs, &self->program);
+    kernel_program_show(&worker.mounts.table.vfs, &self->program);
     windows_snapshot_close(view);
     return run_first_program(self, entry, sp, INVALID_HANDLE_VALUE);
 }
@@ -2586,7 +2586,7 @@ static int start_outside(WorkerProcess *self, WindowsSnapshotView *view, unsigne
     }
     kernel_process_show(&self->process, &self->program.exec);
     kernel_task_name_after(task, &self->program.exec);
-    kernel_program_show(&worker.mounts.vfs, &self->program);
+    kernel_program_show(&worker.mounts.table.vfs, &self->program);
     windows_snapshot_close(view);
     return run_first_program(self, entry, sp, INVALID_HANDLE_VALUE);
 }
@@ -2701,7 +2701,7 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     if (windows_files_install_standard(&self->files, &kernel_block_hooks))
         return reject("cannot duplicate worker standard streams");
 
-    int error = windows_image_open_program(&loader, options, &self->kernel_files, &worker.mounts.vfs,
+    int error = windows_image_open_program(&loader, options, &self->kernel_files, &worker.mounts.table.vfs,
                                            &self->program);
     if (error) {
         char words[48];
