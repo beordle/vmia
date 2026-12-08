@@ -1005,8 +1005,8 @@ static const char AARCH64_TARGET_XML[] =
     "</feature>"
     "</target>";
 
-static void aarch64_gdb_invalidate(void *context, uint64_t start, size_t size) {
-    aarch64_shadow_invalidate(context, start, size);
+static void aarch64_gdb_invalidate(void *engine, uint64_t start, size_t size) {
+    aarch64_shadow_invalidate(engine, start, size);
 }
 
 static void aarch64_gdb_process_info(char *out, size_t cap, int32_t tid) {
@@ -1106,7 +1106,7 @@ int aarch64_shadow_gdb_init(AArch64ShadowSpace *engine, int port, int diagnostic
 
 void aarch64_shadow_gdb_stop_locked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t *guest_pc,
                                     int signal_num, int is_swbreak, int32_t tid) {
-    (void)engine; // whose lock the caller holds: the debugger's stop changes the engine's code through it
+    gdb_rsp_set_engine(engine);
     GuestContext regs = {.v = state->saved_v};
     aarch64_shadow_save_context(&regs, state, *guest_pc);
     gdb_rsp_stop_context(&regs, guest_pc, signal_num, is_swbreak, tid);
@@ -1117,6 +1117,7 @@ void aarch64_shadow_gdb_stop_locked(AArch64ShadowSpace *engine, AArch64ThreadSta
 // `state`: aarch64_shadow_enter_locked.
 static uintptr_t enter_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t guest_pc) {
     if (gdb_rsp_active() && state) {
+        gdb_rsp_set_engine(engine);
         int32_t tid = engine->host->task(state)->tid;
         GuestContext regs = {.v = state->saved_v};
         aarch64_shadow_save_context(&regs, state, guest_pc);

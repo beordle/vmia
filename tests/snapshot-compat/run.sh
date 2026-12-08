@@ -34,6 +34,13 @@ prefix=${WINEPREFIX:-$out/wineprefix}
 if [ -n "$windows_worker" ]; then
     [ -n "$wine" ] || { printf 'snapshot-compat: wine not found; set WINE\n' >&2; exit 2; }
     windows_worker=$(windows_path "$(CDPATH= cd -- "$(dirname -- "$windows_worker")" && pwd)/${windows_worker##*/}")
+    # The prefix is made here, once: the entries below start wine at once, and wines that each find
+    # no prefix race to make it and its wineserver (one then fails with status 1, before vmia runs).
+    timeout 300 env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all "$wine" wineboot -i \
+        >"$out/wineboot.log" 2>&1 </dev/null || {
+        printf 'snapshot-compat: wineboot failed (%s/wineboot.log)\n' "$out" >&2
+        exit 1
+    }
 fi
 
 # Restores ENTRY with RESTORER and writes its verdict line to OUT/ENTRY-RESTORER.verdict.

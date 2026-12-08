@@ -173,7 +173,7 @@ const ExecHooks *exec_hooks(void);
 
 只在设置 `ELFRUN_UNICORN` 的构建里存在，默认构建不包含，也不在回归套件的默认运行里。归档不需要真实宿主上的闸门。
 
-**归档目录。** `archive/exec-legacy/`，保持原有相对结构（`runtime/...`、`tests/...`）。新增 `archive/exec-legacy/README.md`，写明：归档时的提交号、路径简介、当时的构建命令、"冻结状态，不保证能与当前代码一起编译"。
+**归档目录。**（`archive/` 后来整个删除，这里留作记录。）`archive/exec-legacy/`，保持原有相对结构（`runtime/...`、`tests/...`）。新增 `archive/exec-legacy/README.md`，写明：归档时的提交号、路径简介、当时的构建命令、"冻结状态，不保证能与当前代码一起编译"。
 
 **移动的文件。**
 

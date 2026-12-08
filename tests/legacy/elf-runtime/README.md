@@ -152,10 +152,10 @@ python3 tests/legacy/elf-runtime/vfs_mutations.py windows-exchange "$build/vfs.e
 
 这里的 `$fixture_tar` 使用上面同一个 x86-64 夹具。在 CrossOver 下运行时，附加同样的 `--crossover-wine` 和 `--crossover-bottle` 参数。
 
-## 从 gVisor 和 LiteBox 借什么
+## 怎么判对错
 
-- **gVisor 的 Linux ABI 对照。** 同一个用例先在同架构的原生 Linux 上运行，再在各宿主的运行时上执行。比较退出码、输出字节、返回值和 `errno`，也检查失败调用有没有改变状态。页大小和内核版本跟测试结果一起记录。优先借鉴 `mmap`、`execve`、信号和 `futex` 的用例语义，再选取项目当前能跑的小用例。 [gVisor syscall suite](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/test/syscalls/README.md) · [gVisor mmap 用例](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/test/syscalls/linux/mmap.cc)
-- **LiteBox 的小 ELF 和真实 rootfs。** 用小程序精确覆盖 loader、动态链接、线程和 `execve`。另外跑 rootfs 里的现成二进制，抓住实际 libc 和工具链才有的行为。改写器可以用反汇编或结构断言检查跳转和重定位，但最终仍要执行，用测试值和输出判正确。 [LiteBox Linux runner 用例](https://github.com/microsoft/litebox/tree/c6be2d66b53ea89e12b596cff4f09a1cdd5633bd/litebox_runner_linux_userland/tests) · [LiteBox 改写器测试](https://github.com/microsoft/litebox/blob/c6be2d66b53ea89e12b596cff4f09a1cdd5633bd/litebox_syscall_rewriter/tests/snapshot_tests.rs)
+- **原生 Linux 是标准。** 同一个用例先在同架构的原生 Linux 上运行，再在各宿主的运行时上执行。比较退出码、输出字节、返回值和 `errno`，也检查失败调用有没有改变状态。页大小和内核版本跟测试结果一起记录。
+- **小 ELF 加真实 rootfs。** 用小程序精确覆盖 loader、动态链接、线程和 `execve`。另外跑 rootfs 里的现成二进制，抓住实际 libc 和工具链才有的行为。改写器可以用反汇编或结构断言检查跳转和重定位，但最终仍要执行，用测试值和输出判正确。
 
 宿主隔离用单独的正反对照。正常进程必须能打开测试刚建的文件，受限进程执行同一个未改写的宿主调用必须得到明确的拒绝。崩溃、找不到文件或 Linux 兼容层自己返回错误都不能让这个用例通过。
 
@@ -296,8 +296,7 @@ python3 tests/legacy/elf-runtime/suite.py --backend macos-runtime --rootfs "$roo
 | `io.wc` | 从标准输入读取两行，输出字节精确为 `2\n` | 同上 |
 | `io.sha256` | 对 `abc` 的摘要与独立实现一致 | 同上 |
 | `io.sha256-large` | 对固定的 16 MiB 输入，退出码为零且摘要逐字节匹配。覆盖进程静默算错的回归 | 同上 |
-| `rewrite.x18-interrupt` | 测试确认宿主信号发生在 ELF 循环里。当前 Mac 的物理 `x18` 读回 `0`，改写后读回 `12345` | macOS ARM64 原型，独立寄存器实验 |
-| `isolation.raw-open` | 对同一个新建文件，正常进程能用原始 Darwin 调用打开，worker 内的同一调用返回 `EPERM` 或 `EACCES` | macOS PoC 和新版 App Sandbox worker |
+| `isolation.raw-open` | 对同一个新建文件，正常进程能用原始 Darwin 调用打开，worker 内的同一调用返回 `EPERM` 或 `EACCES` | 新版 App Sandbox worker |
 | `isolation.inherited-fd` | 正常进程能用原始 Darwin 调用读测试传入的 FD 9，worker 内同一 FD 返回 `EBADF` | 新版 macOS worker |
 | `isolation.windows-appcontainer` | 同一个 Win32 文件打开调用在普通进程成功，在 AppContainer worker 返回拒绝。直接启动 worker 时检查 AppContainer 令牌 | Windows worker |
 | `rootfs.release`、`rootfs.shell`、`rootfs.pipe` | 使用原版 Alpine BusyBox 读取发行号、从 shell 的 stdin 运行脚本和外部命令，验证管道的输出 | 新版 macOS worker 和 Linux chroot 对照 |
@@ -347,21 +346,7 @@ python3 tests/legacy/elf-runtime/suite.py --backend linux-native --linux-chroot 
   --rootfs /path/to/alpine-rootfs --thread-fixtures /path/to/matching-musl-fixtures
 ```
 
-Python 3.9 或更新。旧版 `macos-poc` 适配器使用归档原型构建的可执行文件、配套的 `interrupt.elf` 和签名配置。测试适配器读取 BusyBox 的 `PT_INTERP` 来准备输入，PoC 通过继承的 FD 接收两个 ELF。改写表绑定到 Alpine 3.21.3 ARM64 样本，入口校验两个 ELF 的 SHA-256。 [原型源码](../../experiments/macos-native-poc/)
-
-从本工作区根目录运行：
-
-```sh
-python3 tests/legacy/elf-runtime/suite.py \
-  --backend macos-poc \
-  --rootfs work/mac-linux-smoke/arm64-rootfs \
-  --poc-dir experiments/macos-native-poc \
-  --control-dir work \
-  --thread-fixtures work/elf-runtime-fixture-build \
-  --repeat 5 --json work/elf-runtime-test-results.json
-```
-
-线程 ELF 需要与原型的改写表来自同一次构建。见 [多线程实现与验收](THREADING.md) 的构建命令。
+Python 3.9 或更新。早先的 `macos-poc` 适配器和它使用的原型已删除。
 
 在 Linux 上用原生 C 编译器构建并跑独立夹具。加入同架构 Alpine rootfs 后，还会跑 BusyBox 对照。
 
@@ -631,7 +616,7 @@ cc -O2 -Wall -Wextra -Werror -static -pthread \
 "$build_dir/memory_permissions" remap
 ```
 
-同一个静态 ELF 已在 ARM64 原生 Linux 和 Unkernel 的 Node/Wasm 后端通过这三个入口。macOS 原型的混合访存路径待实现。
+同一个静态 ELF 已在 ARM64 原生 Linux 上通过这三个入口。macOS 原型的混合访存路径待实现。
 
 在 Linux 上可单独编译下一阶段的两个 fixture，先记录对照结果。下面的相对路径从本目录出发，`build_dir` 指向独立工作目录：
 

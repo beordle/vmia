@@ -1,4 +1,6 @@
 // Windows WinSock2 host TCP transport for the vdebug GDB/LLDB RSP server.
+#include "../../core/host_rsp.h"
+
 #include <winsock2.h>
 #include <ws2tcpip.h>
 

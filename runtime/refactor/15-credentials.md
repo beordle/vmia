@@ -5,8 +5,7 @@ is left (also in 90-known-defects.md, "Credentials").
 
 The guest gets Linux's model of users: every thread has credentials, every file an owner, a group
 and a mode, and the kernel decides every access from them, as Linux's `fs/namei.c`,
-`kernel/sys.c`, `kernel/capability.c` and `security/commoncap.c` do. gVisor's `pkg/sentry/kernel/auth`
-(`credentials.go`, `task_identity.go`) is the reference for the transition rules.
+`kernel/sys.c`, `kernel/capability.c` and `security/commoncap.c` do.
 
 Two things never change:
 

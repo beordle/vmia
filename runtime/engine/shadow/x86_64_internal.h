@@ -177,6 +177,7 @@ struct X86ShadowSpace {
     KernelMutex lock;
     uint64_t xsave_mask; // the guest vector state threads keep (guest_vector_state)
     uint32_t use_xsaveopt;
+    int gdb_entry_pending; // a debugger is attached and the guest has not yet stopped for it (gdb_rsp.h)
 
     unsigned char *table; // the lookup table's address: its empty header
     uintptr_t *table_entries;
@@ -247,11 +248,6 @@ struct X86ShadowSpace {
 
     X86ShadowStats stats;
     int trace_faults; // --debug shadow-faults (trace_fault)
-    // A GDB/LLDB remote debugger serves this engine's process (gdb_rsp.h, x86_gdb_init): every
-    // way back into translated code goes through x86_shadow_continue, where breakpoints and
-    // single steps stop. Data, so that the no-vector zone may read it (x86_64_syscall.c).
-    int debugged;
-    int debug_entry_pending; // the debugger has not seen the process stop at its first instruction
     // The changes of the memory below COMPAT_ADDRESS_LIMIT that the compatibility CPU caches
     // (x86_shadow_compat_mapping_changes): a ring of the last ones, and how many there were.
     uint64_t compat_memory_epoch;

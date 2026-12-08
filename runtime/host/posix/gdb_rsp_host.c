@@ -1,4 +1,6 @@
 // POSIX host TCP transport for the vdebug GDB/LLDB RSP server (macOS and Linux).
+#include "../../core/host_rsp.h"
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
