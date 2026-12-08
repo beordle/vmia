@@ -358,7 +358,7 @@ static void code_changed(void *context, uint64_t start, uint64_t size) {
     if (kept == self->aot_map_count) return;
     self->aot_map_count = kept;
     if (self->jumps)
-        for (size_t i = 0; i < JUMP_SLOTS; ++i) self->jumps[i] = (IrWasmJump){.pc = ~(uint64_t)0};
+        for (size_t i = 0; i < JUMP_SLOTS; ++i) self->jumps[i] = (IrWasmJump){.pc = ir_wasm_jump_empty((uint32_t)i)};
 }
 
 static const WasmCodeWatch code_watch = {.mapped = code_mapped, .changed = code_changed};
@@ -420,7 +420,7 @@ static void aot_start(void) {
 static int aot_process_init(WasmProcess *self) {
     self->jumps = malloc(JUMP_SLOTS * sizeof(*self->jumps));
     if (!self->jumps) return -1;
-    for (size_t i = 0; i < JUMP_SLOTS; ++i) self->jumps[i] = (IrWasmJump){.pc = ~(uint64_t)0};
+    for (size_t i = 0; i < JUMP_SLOTS; ++i) self->jumps[i] = (IrWasmJump){.pc = ir_wasm_jump_empty((uint32_t)i)};
     self->space.watch = &code_watch;
     self->space.watch_context = self;
     return 0;
