@@ -10,6 +10,8 @@ x86_shadow_continue
 x86_shadow_host_syscall
 # Ends the process (a smashed stack): what it does to the registers does not matter.
 __stack_chk_fail
+# A load of one int (engine/shadow/gdb_rsp.c): no vector register, as objdump shows.
+gdb_rsp_active
 # Data the zone reads.
 x86_table_hash
 kernel_perf_local
