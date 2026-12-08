@@ -248,6 +248,12 @@ static IrV128 pure_value(const IrOp *op, IrV128 va, IrV128 vb, IrV128 vc) {
     case IR_VSHUF32: return ir_op_vshuf32(va, op->imm);
     case IR_VUNPCKL: case IR_VUNPCKH: return ir_op_vunpack((IrOpcode)op->op, 1u << op->aux, va, vb);
     case IR_VMOVMSK8: r = ir_op_vmovmsk8(va); break;
+    case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV: r = ir_op_farith((IrOpcode)op->op, ty, a, bb); break;
+    case IR_FSQRT: r = ir_op_fsqrt(ty, a); break;
+    case IR_FEQ: case IR_FLT: case IR_FLE: r = ir_op_fcmp((IrOpcode)op->op, sty, a, bb); break;
+    case IR_FTOSI: r = ir_op_ftosi(ty, sty, a); break;
+    case IR_SITOF: r = ir_op_sitof(ty, sty, a); break;
+    case IR_FCVT: r = ir_op_fcvt(ty, a); break;
     default: break; // not a pure operation: never asked
     }
     return to_v128(ty == IR_VOID ? IR_I64 : ty, r);
@@ -365,6 +371,11 @@ static int generic(IrInterp *in, const IrInterpCode *code, uint32_t k, unsigned 
     case IR_CALL: {
         const IrHelper *helper = (const IrHelper *)(uintptr_t)op->imm;
         set_value(code, r, k, to_v128(ty == IR_VOID ? IR_I64 : ty, helper->fn(st, va.lo, vb.lo, vc.lo)));
+        return 0;
+    }
+    case IR_CALL_IF: {
+        const IrHelper *helper = (const IrHelper *)(uintptr_t)op->imm;
+        set_value(code, r, k, to_v128(ty == IR_VOID ? IR_I64 : ty, va.lo ? helper->fn(st, vb.lo, vc.lo, 0) : 0));
         return 0;
     }
     case IR_EXIT_IF:
@@ -699,7 +710,7 @@ static int has_effect(const IrOp *op) {
     switch ((IrOpcode)op->op) {
     case IR_PUT: case IR_LOAD: case IR_STORE: case IR_ATOMIC_RMW: case IR_CMPXCHG: case IR_EXIT_IF:
     case IR_LOAD_STATE: case IR_STORE_STATE: return 1;
-    case IR_CALL: {
+    case IR_CALL: case IR_CALL_IF: {
         const IrHelper *helper = (const IrHelper *)(uintptr_t)op->imm;
         return !helper || helper->effects;
     }

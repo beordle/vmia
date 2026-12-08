@@ -42,6 +42,10 @@ typedef struct X86LiftOptions {
     // which leave it by an EXIT_IF to their target; across pages too. Its code is then several
     // runs (IrBlock.ranges), up to max_insns instructions in all, and no instruction twice.
     int superblock;
+    // Scalar SSE floating point as IR operations behind guards, the exact helper behind them
+    // (lift_sse.c): for a tier that compiles the IR, where it is many times faster than the
+    // helper's call; an interpreter runs the one call faster than the guards' operations.
+    int inline_float;
 } X86LiftOptions;
 
 // Lifts the block at `pc` into `b` (whose guest is x86_ir_guest; reset first). 0, or -1 when

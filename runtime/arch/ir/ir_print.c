@@ -42,7 +42,7 @@ void ir_print(const IrBlock *b, FILE *out) {
             print_slot(b, out, op->imm);
             fprintf(out, " v%u", op->a);
             break;
-        case IR_CALL: fprintf(out, " %s", ((const IrHelper *)(uintptr_t)op->imm)->name); break;
+        case IR_CALL: case IR_CALL_IF: fprintf(out, " %s", ((const IrHelper *)(uintptr_t)op->imm)->name); break;
         case IR_LOAD_STATE: case IR_STORE_STATE:
             print_slot(b, out, ir_state_span_offset(op->imm));
             fprintf(out, "+%u", ir_state_span_bytes(op->imm));

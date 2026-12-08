@@ -66,6 +66,16 @@ void lift_sync(Lift *l) {
     l->nknown = 0;
 }
 
+void lift_flush(Lift *l) { flush(l); }
+
+void lift_forget(Lift *l, uint32_t slot) {
+    for (unsigned i = 0; i < l->nknown; ++i)
+        if (l->known[i].slot == slot) {
+            l->known[i] = l->known[--l->nknown];
+            return;
+        }
+}
+
 static IrValue C(Lift *l, IrType ty, uint64_t v) { return ir_const(l->b, ty, v); }
 static IrValue C64(Lift *l, uint64_t v) { return ir_const(l->b, IR_I64, v); }
 static IrValue C32(Lift *l, uint64_t v) { return ir_const(l->b, IR_I32, v); }
@@ -730,7 +740,7 @@ const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT] = {
     [X86_HELPER_RCL] = &rcl_helper,         [X86_HELPER_RCR] = &rcr_helper,
     [X86_HELPER_CPUID] = &cpuid_helper,     [X86_HELPER_RDTSC] = &rdtsc_helper,
     [X86_HELPER_SSE] = &x86_sse_helper,     [X86_HELPER_X87] = &x86_x87_helper,
-    [X86_HELPER_X87_STORE] = &x86_x87_store_helper,
+    [X86_HELPER_X87_STORE] = &x86_x87_store_helper, [X86_HELPER_SSE_EXACT] = &x86_sse_exact_helper,
 };
 
 // ---- One instruction -------------------------------------------------------------------------
@@ -1380,6 +1390,7 @@ int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86L
     memset(&l, 0, sizeof l);
     l.b = b;
     l.policy = options->policy;
+    l.inline_float = options->inline_float != 0;
     unsigned max = options->max_insns ? options->max_insns : X86_LIFT_MAX_INSNS;
     uint64_t cur = pc, start = pc; // the run of code (IrBlock.ranges) goes on from `start`
     int joined = 0;                // the instruction at cur is where a jump or branch went on

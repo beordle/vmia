@@ -33,7 +33,7 @@ typedef enum {
     IR_I16,
     IR_I32, // also the type of a boolean: 0 or 1
     IR_I64,
-    IR_F32, // no operation uses the floating types yet (x87 and SSE floating point: refactor/37-ir.md)
+    IR_F32, // no value has the floating types: floating point works on the bits, in i32 and i64 (FADD ..)
     IR_F64,
     IR_V128,
     IR_TYPE_COUNT,
@@ -80,7 +80,18 @@ typedef uint32_t IrValue;
     X(VUNPCKL) X(VUNPCKH) /* v128: lanes of 2^aux bytes of the low (high) halves interleaved, a first */ \
     X(VMOVMSK8)     /* i32: the top bit of each byte of a                                        */ \
     X(CALL)         /* ty: helper imm (const IrHelper *) of a, b, c                               */ \
-    X(EXIT_IF)      /* a (i32): leave the block, aux = IrTrapKind (IR_TRAP_NONE: go on at imm), imm the info */
+    X(EXIT_IF)      /* a (i32): leave the block, aux = IrTrapKind (IR_TRAP_NONE: go on at imm), imm the info */ \
+    /* Floating point on the bits of IEEE 754 values: i32 a binary32, i64 a binary64. Results are     \
+       rounded to nearest, a subnormal is kept as one, a NaN result is the positive quiet one          \
+       (ir_ops.h), so they are the same on every host; what a guest's floating point adds (flags,     \
+       other roundings, its NaNs) is its front end's (refactor/37-ir.md, "SSE").                  */ \
+    X(FADD) X(FSUB) X(FMUL) X(FDIV) /* two floats of the result's type                           */ \
+    X(FSQRT)                                                                                       \
+    X(FEQ) X(FLT) X(FLE) /* i32 of two floats of type sty: 0 when either is a NaN                 */ \
+    X(FTOSI)        /* signed integer ty (i32, i64) of float a (sty): toward zero, saturated, NaN 0 */ \
+    X(SITOF)        /* float ty of signed integer a (sty: i32, i64)                              */ \
+    X(FCVT)         /* float ty of float a of the other width (sty)                               */ \
+    X(CALL_IF)      /* ty: a (i32) ? helper imm of b, c : 0 (an operation only when it calls)    */
 
 typedef enum {
 #define IR_OPCODE_ENUM(name) IR_##name,
@@ -262,6 +273,9 @@ void ir_store_state(IrBlock *b, IrValue addr, uint32_t offset, uint32_t bytes, I
 IrValue ir_vec(IrBlock *b, IrOpcode op, unsigned lane_log2, IrValue x, IrValue y);
 IrValue ir_vec_imm(IrBlock *b, IrOpcode op, IrValue x, uint64_t imm);
 IrValue ir_call(IrBlock *b, const IrHelper *helper, IrType ty, IrValue x, IrValue y, IrValue z);
+// helper(y, z) when cond (an i32) is not 0, else 0 and no call. It is a CALL of the helper for
+// everything that orders or keeps operations (ir_check, ir_optimize), as if it always called.
+IrValue ir_call_if(IrBlock *b, IrValue cond, const IrHelper *helper, IrType ty, IrValue y, IrValue z);
 void ir_exit_if(IrBlock *b, IrValue cond, IrTrapKind trap, uint64_t info);
 
 void ir_term_jump(IrBlock *b, uint64_t pc);

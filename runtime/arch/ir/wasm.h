@@ -46,7 +46,7 @@
 #include <stdint.h>
 
 enum {
-    IR_WASM_ABI = 1,             // this contract's version: part of every fingerprint of the back end's code
+    IR_WASM_ABI = 2,             // this contract's version: part of every fingerprint of the back end's code
     IR_WASM_MODULE_BLOCKS = 2048, // the most blocks a module holds (refactor/39-aot.md, section 3)
 };
 
