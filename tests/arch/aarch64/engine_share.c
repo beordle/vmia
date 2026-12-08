@@ -25,6 +25,7 @@
 #include "core/instance/object.h"
 #include "core/mm/guest_window.h"
 #include "check.h"
+#include "engine_debugger.h"
 
 #include <pthread.h>
 #include <sched.h>

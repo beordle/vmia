@@ -27,6 +27,7 @@
 #include "core/mm/guest_window.h"
 #include "core/util/sha256.h"
 #include "check.h"
+#include "engine_debugger.h"
 
 #include <pthread.h>
 #include <sched.h>
