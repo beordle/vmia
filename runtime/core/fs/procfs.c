@@ -498,9 +498,11 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
         *data = copy_text(line, length);
         break;
     case FILE_CMDLINE:
-        // Its own arguments a process reads whole; another's as it published them. A zombie has
-        // none left, as on Linux.
-        if (target->own)
+        // Its own arguments a process reads whole; another's as it published them, and so does
+        // another process of the same host process (refactor/22-single-process.md, section 15),
+        // for the file system's are the process's it was made with. A zombie has none left, as on
+        // Linux.
+        if (target->own && made_for_caller(fs))
             *data = fs->cmdline_len ? copy_bytes(fs->cmdline, fs->cmdline_len, length) : copy_bytes("vmia", 5, length);
         else if (target->view.process.state == KERNEL_PID_ZOMBIE)
             *data = copy_text("", length);

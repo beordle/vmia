@@ -7,7 +7,8 @@
 # below gives the paths changed since the merge base with CHECK_BASE (committed or not, and new
 # files), with one line that says which letters and for which paths; a path the table does not
 # know checks the development level. --all-quick is the development level: everything builds on
-# every host (A B C D G W), core/ compiles for wasm32 (V), the unit tests pass (E X), the Linux worker runs its guests (L), and
+# every host (A B C D G W), vmia.wasm builds and runs its guests in Node (V), the unit tests pass (E X), the Linux worker runs
+# its guests (L), and
 # the golden snapshots restore (R). --full adds the slow checks that run guests under wine (S N M)
 # and the external conformance suites (U), and it is the level for merging into the main branch;
 # CI runs one job --all-quick and one job S N M with wine.
@@ -34,8 +35,9 @@
 # L  Linux x86-64 worker builds and runs guest programs (x86-64 Linux host; zig builds the guest
 #    programs), and tools/globals.txt says whose each of its writable globals is
 #    (tools/check_globals.sh). Skipped on other machines.
-# V  core/ compiles for wasm32 with the WebAssembly host (tools/build_wasm.sh, zig; refactor/34-wasm.md,
-#    M0): every unit of target wasm32-core, with -Werror
+# V  vmia.wasm builds (tools/build_wasm.sh, zig; refactor/34-wasm.md, M2), with -Werror, and runs guest
+#    commands of VMIA_TEST_ROOTFS in Node through runtime/embed/js/ with the native answers
+#    (tests/wasm/run.sh); without Node (NODE, else node on PATH) or a root file system it only builds
 # K  leak checks (tests/leak/run.sh): the Linux x86-64 worker built with LeakSanitizer runs L's guest
 #    programs, and every process it is checks its heap as it ends; fails on a leak. Needs an x86-64
 #    Linux host, zig as L, and LEAK_CC (default: clang) with a LeakSanitizer that survives a fork of
@@ -120,6 +122,7 @@ tests/elf-runtime/*                 -
 tests/perf/*                        -
 tests/apps/*                        -
 runtime/cli/command.*               E
+runtime/cli/embed.*                 V
 runtime/cli/*                       -
 runtime/tools/macos-sdk-stubs/*     BG
 runtime/tools/wine_smoke.sh         S
@@ -141,13 +144,16 @@ runtime/host/linux/*                AELR
 runtime/host/darwin/*               BG
 runtime/host/wasm/*                 V
 runtime/tools/build_wasm.sh         V
+runtime/worker/wasm_*               V
+runtime/embed/*                     V
+tests/wasm/*                        V
 runtime/host/win32/snapshot*        CDWSRM
 runtime/host/win32/*                CDWS
 runtime/worker/linux_*              LR
 runtime/tools/build_linux.sh        LR
 runtime/tools/check_globals.sh      L
 runtime/tools/globals.txt           L
-runtime/tools/pack_rootfs.py        SM
+runtime/tools/pack_rootfs.py        SMV
 runtime/tools/build_windows.sh      CDNSRM
 runtime/worker/win32_*              CDWS
 runtime/worker/darwin_*             BG
@@ -459,11 +465,12 @@ check_D() {
 
 check_V() {
     need_zig V || return 0
-    if ZIG="$zig" sh "$runtime/tools/build_wasm.sh" "$out/V" >"$out/V.log" 2>&1; then
+    if ZIG="$zig" sh "$runtime/../tests/wasm/run.sh" "$out/V" >"$out/V.log" 2>&1; then
+        grep -E '^wasm: no ' "$out/V.log" | sed 's/^/    /' || :
         pass V
     else
         sed 's/^/    /' "$out/V.log" | tail -n 30
-        fail V "core/ for wasm32"
+        fail V "vmia.wasm"
     fi
 }
 

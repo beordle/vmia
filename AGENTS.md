@@ -103,6 +103,7 @@ they point `images/default/rootfs` at `VMIA_TEST_ROOTFS`. On Windows the image i
 | macOS Apple Silicon | AArch64, and x86-64 through Rosetta | `runtime/build.sh`, `runtime/macos/build_cli.sh` (needs Xcode) | runs on a Mac only; from Linux it can be compiled, not run |
 | Windows x64 | x86-64 | `runtime/tools/build_windows.sh` (zig) | runs under wine from Linux; native Windows results are not recorded yet |
 | Windows ARM64 | AArch64 | `runtime/tools/build_windows.sh --arch aarch64` | links; has not been run |
+| WebAssembly (Node; a page later) | x86-64, on the IR interpreter | `runtime/tools/build_wasm.sh` (zig) writes `vmia.wasm`; `runtime/embed/js/node.mjs` runs it | runs here in Node: check V (`tests/wasm/run.sh`) runs `busybox sh -c 'ls / \| wc -l'` and a few more against the native answers; no x87 yet (floating point in musl's `printf` ends in SIGILL), not run in a browser (`runtime/refactor/34-wasm.md` section 13.1) |
 | iOS (in an app) | AArch64 | check G (`ios-aarch64-worker`, a static library; `worker/ios_aarch64.h`) | compiles for aarch64-ios against zig's Darwin headers; has not been run, and needs the threaded tier to run on a device (`runtime/refactor/06-hosts.md` section 6.4) |
 
 Per-capability results: `tests/elf-runtime/BASELINE.md`. There is no Android host. macOS and iOS are one
@@ -122,10 +123,11 @@ those.
 | `abi/` | guest ABIs (AArch64, x86-64): structures, signal frames, CPU model | |
 | `arch/` | instruction translators | know a host |
 | `engine/shadow/` | the shadow translation engines, host primitives behind a table of callbacks | |
-| `host/<os>/` | everything that depends on a host (`posix`, `linux`, `darwin`, `win32`) | hold Linux semantics |
+| `host/<os>/` | everything that depends on a host (`posix`, `linux`, `darwin`, `win32`, `wasm`) | hold Linux semantics |
 | `worker/` | one file per host and guest architecture that assembles a guest process from a `RunSpec` | read the command line or the environment |
 | `cli/` | the `vmia` command: `command.c` parses the arguments into a `RunSpec` (`core/instance/run_spec.h`), the same on every host | know a host |
 | `display/` | the macOS Wayland compositor | be part of a worker |
+| `embed/js/` | the JavaScript embedder of `vmia.wasm`: `vmia.mjs` for any JavaScript host, `node.mjs` for Node | hold anything but loading the module and wiring its streams |
 
 The command line is being made one program on every host (`runtime/refactor/31-cli.md`): the
 Linux and Windows builds are there; the macOS build still has its own launchers (`elfrun`,

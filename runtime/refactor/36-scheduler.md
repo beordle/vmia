@@ -49,7 +49,7 @@ void (*idle)(void *context, const KernelSchedNative *natives, size_t count, int6
 - 宿主原语只有这一个。`natives` 是所有停在调用上、带宿主资源的线程的 `KernelPark.natives`，每项带要 signal 的 blocker。宿主资源就绪的通知和其他唤醒走同一条路：signal blocker，下一步扫到。
 - 1:1 宿主上这些资源由 `wait_native`（`KernelHostPollOps`）就地等；M:1 下从不调用它，资源交给 `idle`。
 - 有线程可跑时也要看宿主：每 32 个时间片调一次 `idle(…, 现在)`（只看一眼），宿主借机送进完成的 I/O。
-- 能阻塞的嵌入方（wasmtime、Node 的同步 I/O、测试）用 `kernel_sched_run`：没有可跑的就 `idle(最近的截止时间)`。浏览器的事件循环不能阻塞：嵌入方自己循环调 `kernel_sched_step`，返回 0 时带着截止时间和 `kernel_sched_natives` 回到 JS（`setTimeout`、I/O 完成的回调里再进来）。两种嵌入方跑的是同一个调度器。
+- 能阻塞的嵌入方（wasmtime、Node 的同步 I/O、测试）用 `kernel_sched_run`：没有可跑的就 `idle(最近的截止时间)`。浏览器的事件循环不能阻塞：嵌入方自己循环调 `kernel_sched_step`（经 worker 的 `instance_step`，`core/instance/launch.h`），返回 0 时带着截止时间和 `kernel_sched_natives` 回到 JS（`setTimeout`、I/O 完成的回调里再进来）。两种嵌入方跑的是同一个调度器。
 - 所有线程都在等、既没有截止时间也没有宿主资源：guest 程序死锁了，和 Linux 上一样永远等。
 
 ## 5. 冻结由调度器发起（35-exec-phases.md 第 5 节）
@@ -83,7 +83,8 @@ worker 实现 `KernelSchedRun`：把一个线程跑一个时间片，按 1:1 线
 - `tests/core/test_sched.c`：一个宿主线程上的多个模拟线程，系统调用经真的分发器（`linux_x86_64_syscall`）。宿主的就地等待（`HostThread.wait_signal`、`wait_native`）一被调用测试就失败。覆盖：管道式等待被写者唤醒；futex 等待被 `FUTEX_WAKE` 唤醒（字没变）；`nanosleep` 和 futex 超时由时间队列结束；宿主资源由 `idle` 完成；信号让停着的等待以 `EINTR` 结束；调度器发起冻结，停着的调用以 `EINTR` 结束后重做，三个线程都停在安全点，`frozen` 恰好一次，解冻后全部完成；execve 停下，等在 guest 代码里、futex 里、管道里的线程结束后完成，它们的 waiter 一个不剩。所有线程都在等的 30 ms 里只有 `idle` 睡，时间片数有上限（没有空转）。定时器：`setitimer` 的 `SIGALRM` 以 `EINTR` 结束 `pause`；周期 5 ms 的 POSIX 定时器的信号被 `sigtimedwait` 连取三次（`si_code` 为 `SI_TIMER`）；删掉之后不再来，条目触发一次后离开队列；进程结束后时间队列里没有它的条目；整个过程没有宿主线程（测试的宿主没有 `HostThread.start`）。字监视：字变了才触发，只触发一次。
 
 留下的：
-- **M2**：wasm worker（`worker/wasm_x86_64.c`）实现第 6 节；解释器的时间片计数。
+- 第一个用它的 worker：`worker/wasm_x86_64.c`（34-wasm 第 13.1 节）。时间片是解释器的块数（一片最多 4096 块），`KernelSchedCaps` 全为零，`idle` 为空：没有可跑的线程时 `kernel_sched_step` 返回，worker 的 `instance_step` 把截止时间交回嵌入方（`runtime/embed/js/vmia.mjs` 用 `setTimeout` 等，标准输入到了就再进来），不调 `kernel_sched_run`。一片的结果是 `GONE` 时，调度器在 `run` 返回之后还要读线程的记录，所以 worker 把线程记在一张表里，等这一步结束再释放。
+- **M2 剩下的**：x87（34-wasm 第 13.1 节第 1 项）；`sendfile`、`splice` 写满了的管道还在窗口外就地等。
 - **M4**：浏览器的 `idle` 是 JS 的事件循环，宿主资源是异步请求（`natives` 的含义从"可读可写"变成"请求已完成"）；宿主文件上的阻塞进入停下的窗口。宿主套接字已经拆开（06-hosts 6.1），主要的等待（`accept`、`connect`、`send`、还没收到字节的 `recv`）停在宿主 socket 的就绪上，交给调度器的 `natives`；浏览器里由中继的后端把它们变成请求。
 - **窗口外的等待**在 M:1 下仍会就地等（34-wasm 第 7.2 节"现状"的清单：宿主 TCP/UDP 剩下的几处、宿主锁、经暂存缓冲读到一半的 `read`）。wasm 的 `host_sync` 在锁被争用、条件变量被等待时立即停下并说明原因，所以这些地方在 M:1 下是响亮的失败，不是死锁。
 - **ptrace 停止**已拆成停前、停后两段（35 第 4 节）：停住的线程经 `kernel_signal_hold` 交回一个 `trace->wake` 上的字等待，调度器和别的停住的线程一样处理。
