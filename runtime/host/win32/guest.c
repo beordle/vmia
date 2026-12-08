@@ -19,6 +19,7 @@
 #include "../../core/instance/launch.h"
 #include "../../core/abi_wire.h"
 #include "core/task/image.h"
+#include "core/task/guest_thread.h"
 #include "core/task/inprocess.h"
 #include "core/task/clock.h"
 #include "core/task/cred.h"
@@ -246,39 +247,15 @@ static const char *start_window(WorkerProcess *self) {
 }
 
 static _Noreturn void exit_guest_thread(unsigned status);
-static void end_killed_vfork(KernelTask *task, GuestContext *regs);
 static int ends_alone(const WorkerProcess *self);
-static _Noreturn void die(KernelTask *task, int signal);
+static const KernelThreadHost thread_host;
 
 // The thread's pending signals delivered, or the signal of its instruction's fault, with its guest
 // registers in `regs`, under the delivery lock class (KSYS_LOCK_SIGNAL: the memory map for the
 // signal frame, the dispositions); or its end, when another thread's execve ends it
 // (kernel_exec_end_threads); or where it stays while its process is frozen (kernel_signal_park).
-void windows_guest_safe_point(WindowsThread *thread, GuestContext *regs, const WindowsGuestFault *fault) {
-    KernelTask *task = &thread->guest.task;
-    // A fault the guest cannot handle: the engine has no guest registers to give its handler. It
-    // ends the process (alone, when it is not the host process's root), or a vfork child alone.
-    int fatal = fault && !fault->precise;
-    if (fatal && !kernel_vfork_active(task->process) && !ends_alone(worker_process(task->process)))
-        task->process->host->proc->default_action(fault->signal);
-    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
-    if (task->exiting) {
-        kernel_lock_release(task);
-        exit_guest_thread(0);
-    }
-    if (fatal && !kernel_vfork_active(task->process)) die(task, fault->signal);
-    task->regs = regs;
-    if (fatal) kernel_vfork_kill(task->process, fault->signal);
-    else if (fault) kernel_signal_fault(task, fault->signal, fault->code, fault->address);
-    else kernel_signal_deliver(task);
-    if (kernel_vfork_killed(task->process)) end_killed_vfork(task, regs);
-    kernel_signal_park(task, regs); // the process is frozen (kernel_signal_freeze)
-    task->regs = NULL;
-    if (task->exiting) { // a signal's default action ended its process alone (kernel_process_end_apply)
-        kernel_lock_release(task);
-        exit_guest_thread(0);
-    }
-    kernel_lock_release(task);
+void windows_guest_safe_point(WindowsThread *thread, GuestContext *regs, const KernelGuestFault *fault) {
+    kernel_thread_safe_point(&thread_host, &thread->guest.task, regs, fault);
 }
 
 _Noreturn void windows_guest_end_thread(WindowsThread *thread) {
@@ -349,7 +326,7 @@ static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
         if (windows_image_exec_build(&loader, &program, &self->image, &candidate, &entry, &sp)) {
             if (!ends_alone(self)) crash(139);
             kernel_program_release(&program);
-            die(task, KERNEL_SIGSEGV);
+            kernel_thread_die(&thread_host, task, KERNEL_SIGSEGV);
         }
     }
     windows_image_exec_commit(&self->image, &candidate, &self->program, &program, shown_vfs(self), &self->files,
@@ -767,21 +744,6 @@ static int64_t end_vfork(KernelTask *task, int32_t status) {
     return finish_vfork(task, 0);
 }
 
-// A signal's default action ended the vfork child the thread runs (kernel_vfork_killed), as the
-// thread delivered it with the guest's registers at `regs`: the child ends of it, and the thread
-// goes on as the parent, its clone returning the child's pid, with its own signals delivered.
-// Called with the delivery's locks held, which grow to all of them.
-static void end_killed_vfork(KernelTask *task, GuestContext *regs) {
-    int signal = kernel_vfork_killed(task->process);
-    kernel_lock_release(task);
-    kernel_lock_acquire(task, KSYS_LOCK_ALL);
-    task->regs = regs;
-    int64_t result = end_vfork(task, signal);
-    task->process->abi->syscall_return(regs, result);
-    task->regs = regs;
-    kernel_signal_deliver(task);
-}
-
 // fork (GUEST_FORK): args are KernelCloneArgs and the child's guest pid. Returns the child's host
 // identity, or 0 as a vfork child starts.
 static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
@@ -815,17 +777,6 @@ static int ends_alone(const WorkerProcess *self) { return kernel_inprocess_ends_
 // HostProc.end_alone (host/win32/signals.h).
 static int end_alone_signal(KernelProcess *process, int signal) {
     return kernel_inprocess_end_signal(worker.inprocess, process, signal);
-}
-
-// Ends the calling thread's guest process with `signal`, as Linux does when execve fails after the
-// old program is gone or a fault the guest cannot take: the host process with it, unless the process
-// ends alone. Called with the thread's locks held (the SIGNAL class at least).
-static _Noreturn void die(KernelTask *task, int signal) {
-    if (!ends_alone(worker_process(task->process))) task->process->host->proc->default_action(signal);
-    kernel_process_end_request(task->process, signal);
-    kernel_process_end_apply(task->process);
-    kernel_lock_release(task);
-    exit_guest_thread(0);
 }
 
 static KernelInprocessChild child_of(WorkerProcess *self) {
@@ -1265,9 +1216,26 @@ static _Noreturn void exit_guest_thread(unsigned status) {
     abort(); // _endthreadex does not return
 }
 
+__attribute__((noreturn)) static void thread_exit(KernelTask *task, int status) {
+    (void)task; // the calling thread's (active)
+    exit_guest_thread((unsigned)status);
+}
+__attribute__((noreturn)) static void process_exit(KernelTask *task, int status) { exit_process(task, (unsigned)status); }
+__attribute__((noreturn)) static void process_dies(KernelTask *task, int signal) {
+    task->process->host->proc->default_action(signal);
+    crash(128 + (UINT)signal); // the default action ends the host process
+}
+
+// How a guest thread of this worker ends, or its process, between its runs of guest code
+// (core/task/guest_thread.h).
+static const KernelThreadHost thread_host = {.inprocess = &worker.inprocess,
+                                             .thread_exit = thread_exit,
+                                             .process_exit = process_exit,
+                                             .process_dies = process_dies,
+                                             .vfork_end = end_vfork};
+
 int windows_guest_syscall(WindowsThread *thread, GuestSyscall *call, uint64_t pc) {
     KernelTask *task = &thread->guest.task;
-    GuestContext *regs = call->regs;
     guest_vdso_clock_tick(); // the vDSO's clocks kept current, before the call takes any lock
     // core takes the locks of the call's class and returns with them held (core/event/kernel_lock.h). A
     // vfork child's exit holds them all: it ends in the table, and the thread is the parent's again.
@@ -1276,8 +1244,6 @@ int windows_guest_syscall(WindowsThread *thread, GuestSyscall *call, uint64_t pc
     if (!result.exited && !result.seccomp_blocked && engine->call_exits_thread &&
         engine->call_exits_thread(memory, call, result.value))
         result.exited = GUEST_EXIT_THREAD;
-    if (result.exited && kernel_vfork_active(task->process))
-        result = (GuestSyscallResult){.value = end_vfork(task, (int32_t)(((uint32_t)result.value & 0xff) << 8))};
     if (worker.trace) {
         const char *origin =
             guest_vdso_trap(worker_process(task->process)->image.vdso, engine->machine, pc) ? " [vDSO]" : "";
@@ -1288,22 +1254,7 @@ int windows_guest_syscall(WindowsThread *thread, GuestSyscall *call, uint64_t pc
                 (unsigned long long)call->args[5], (long long)result.value, origin);
     }
     int replaced = call->number == engine->execve && result.value == 0 && !result.seccomp_blocked;
-    if (!result.exited && !replaced && kernel_syscall_exit(task, call->number, result.value)) {
-        if (kernel_vfork_killed(task->process)) end_killed_vfork(task, regs);
-        kernel_signal_park(task, regs); // the process is frozen (kernel_signal_freeze)
-        // A signal's default action ended this guest process alone (kernel_process_end_apply).
-        if (task->exiting) result = (GuestSyscallResult){.exited = GUEST_EXIT_THREAD};
-    }
-    if (result.exited == GUEST_EXIT_PROCESS && ends_alone(worker_process(task->process))) {
-        // exit_group of a guest process that ends alone: its other threads end as they reach the
-        // kernel, and this one now. The call holds the SIGNAL class's locks.
-        kernel_process_end_request(task->process, (int32_t)(((uint32_t)result.value & 0xff) << 8));
-        kernel_process_end_apply(task->process);
-        result.exited = GUEST_EXIT_THREAD;
-    }
-    kernel_lock_release(task);
-    if (result.exited == GUEST_EXIT_PROCESS) exit_process(task, (unsigned)result.value);
-    if (result.exited == GUEST_EXIT_THREAD) exit_guest_thread((UINT)result.value);
+    kernel_thread_syscall_end(&thread_host, task, call, result, replaced);
     return replaced;
 }
 

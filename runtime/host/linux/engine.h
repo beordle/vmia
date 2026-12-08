@@ -68,20 +68,10 @@ typedef struct LinuxGuestThread {
 // does not return.
 typedef void (*LinuxSyscallHandler)(LinuxGuestThread *thread, GuestSyscall *call);
 
-// A synchronous signal of a guest instruction (a fault or a trap), in Linux's numbers.
-typedef struct {
-    int signal;
-    int32_t code;     // si_code
-    uint64_t address; // si_addr
-    // Whether `regs` are the guest's at the instruction. When not, the guest cannot handle it,
-    // and the process ends with it.
-    int precise;
-} LinuxGuestFault;
-
 // A safe point of the guest thread on this host thread, with its registers in `regs`: after a
 // kick (fault NULL), or a fault of its code. The worker delivers signals there, changing `regs`,
 // or ends the thread and does not return. Runs on the thread's dispatch stack.
-typedef void (*LinuxSafePoint)(LinuxGuestThread *thread, GuestContext *regs, const LinuxGuestFault *fault);
+typedef void (*LinuxSafePoint)(LinuxGuestThread *thread, GuestContext *regs, const KernelGuestFault *fault);
 
 typedef struct {
     LinuxSyscallHandler handler;

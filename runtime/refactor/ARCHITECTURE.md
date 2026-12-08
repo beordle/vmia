@@ -312,6 +312,16 @@ struct Instance {
 
 已实现的部分在 `core/instance.h`。
 
+**A guest thread between its runs of guest code.** What happens when a system call returns
+(a vfork child's exit, the signals the call left pending, a vfork child a signal killed, a
+freeze for a snapshot, `exit_group` of a process that ends alone), at a safe point (the signals
+another thread sent, a fault of the instruction, the end another thread's execve asked for) and
+when a fault the guest cannot take ends the process, is decided once, in
+`core/task/guest_thread.h` (`kernel_thread_syscall_end`, `kernel_thread_safe_point`,
+`kernel_thread_die`). The host gives only `KernelThreadHost`: end the calling thread, the host
+process, the host process of a signal, and a vfork child with a wait status. The Linux and
+Windows workers call it; the engines report faults as `KernelGuestFault` (`core/guest.h`).
+
 **The process table.** Every guest-visible process and thread id comes from one table per
 instance (`core/process_table.h`, scope `KSCOPE_INSTANCE`): pids and tids, parents, process
 groups, sessions, controlling terminals, states (running, stopped, zombie), wait statuses and

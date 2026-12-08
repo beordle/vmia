@@ -228,7 +228,7 @@ macOS 的两个 worker（AArch64 和 Rosetta 下的 x86-64）和 iOS worker 都�
 
 Windows x64 和 Windows ARM64 是同一个宿主（`host/win32/`），差别只在 guest 的指令集：x64 上跑 x86-64 guest（x86-64 影子引擎，代码银行、VEH 和异常分流），ARM64 上跑 AArch64 guest（AArch64 影子引擎，可选的低地址窗口）。所以只有一个 Windows worker：
 
-- **`host/win32/guest.{h,c}`**：与引擎无关的部分。命令行之后的启动（`RunSpec`、实例、挂载、CPU 模型、vDSO、装载）、进程和线程（`KernelProcess`、线程表、clone、vfork、进程内 fork、execve、退出）、系统调用的入口（`windows_guest_syscall`：分发器按类别加锁，`kernel_syscall_exit` 后放锁）、安全点（`windows_guest_safe_point`：信号、推迟的故障、被结束的线程）、快照和经快照的 fork（新 worker 进程）、踢线程。都在 core 的锁上。
+- **`host/win32/guest.{h,c}`**：与引擎无关的部分。命令行之后的启动（`RunSpec`、实例、挂载、CPU 模型、vDSO、装载）、进程和线程（`KernelProcess`、线程表、clone、vfork、进程内 fork、execve、退出）、系统调用的入口（`windows_guest_syscall`：分发器按类别加锁，收尾交给 core 的 `kernel_thread_syscall_end`）、安全点（`windows_guest_safe_point`，即 core 的 `kernel_thread_safe_point`：信号、推迟的故障、被结束的线程）、快照和经快照的 fork（新 worker 进程）、踢线程。都在 core 的锁上。
 - **`WindowsGuestEngine`**（`guest.h`）：引擎适配层交给它的一张表：引擎空间的开、关、exec 时重置，线程的建立、clone、恢复、运行、结束、踢，fork 时线程寄存器的保存和装回，guest ABI（系统调用号、vDSO、`arch_prctl` 之类的 `operation`），CPU 和设置。快照部分不对齐，表里的记录是字节数组，适配层 memcpy 进对齐的局部变量。
 - **`worker/win32_x86_64.c`**、**`worker/win32_aarch64.c`**：两个适配层，各自只有引擎的事。每个构建链接其中一个，表名都是 `windows_guest_engine`。
 

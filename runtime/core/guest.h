@@ -122,6 +122,17 @@ typedef struct {
     int exited;
     int seccomp_blocked;
 } GuestSyscallResult;
+
+// A synchronous signal of a guest instruction (a fault or a trap), in Linux's numbers.
+typedef struct {
+    int signal;
+    int32_t code;     // si_code
+    uint64_t address; // si_addr
+    // Whether the engine has the guest's registers at the instruction. When not, the guest
+    // cannot handle it, and its process ends with it (a vfork child alone).
+    int precise;
+} KernelGuestFault;
+
 enum { GUEST_EXIT_PROCESS = 1, GUEST_EXIT_THREAD = 2 };
 
 typedef struct GuestIOVec {

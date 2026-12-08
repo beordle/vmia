@@ -58,6 +58,7 @@
 | 20 | 快照恢复的线程循环收进 `worker/common.c` | — | 未做，**真机** |
 | 21 | 实例接入和 egress | — | 推迟，见 19-layout 5.4 |
 | 22 | core 直接回答 timerfd、时钟、socket 区间、内核 socketpair | `GuestOperation` 的成员变少 | 时钟、`time`、`gettimeofday`、`nanosleep`、`clock_nanosleep`、`getrandom`、`pipe`/`pipe2`、timerfd、`sched_yield` 已由 core 回答（04-kernel.md 4a），宿主只给 `core/host_sync.h` 的原语；socket 区间和 socketpair 未做。macOS、Windows ARM64 只编译过 |
+| 23 | guest 线程在两次运行 guest 代码之间做的事收进 core | `core/task/guest_thread.h`：`KernelThreadHost`、`KernelGuestFault` | 已做：系统调用的收尾（vfork 子进程结束、信号投递、被信号杀死的 vfork 子进程、停驻、`exit_group`）、安全点、`kernel_thread_die` 由 core 决定，Linux worker 和 Windows worker 只给结束线程、进程、宿主进程和 vfork 子进程的原语。macOS 的两条循环还没接；Windows ARM64 只编译过 |
 | — | 删 `GuestHost`、`GuestOperation`，两个 `switch` 并进描述表 | `core/guest.h` 删掉这两个类型 | 未做 |
 | — | macOS 改用 core 的进程表 | 依赖 G11 | 未做，**真机** |
 | — | 两个 Windows worker 合成一个，按 ELF 头选架构 | `worker/win32_*.c` 合并 | 未做 |

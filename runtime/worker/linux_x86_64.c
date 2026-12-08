@@ -126,6 +126,7 @@
 #include "core/task/seccomp.h"
 #include "core/task/sys_signal.h"
 #include "core/task/vfork.h"
+#include "core/task/guest_thread.h"
 #include "core/task/inprocess.h"
 #include "core/task/task.h"
 #include "core/task/timer.h"
@@ -595,13 +596,12 @@ static KernelFutexWords host_words = {.wait = host_word_wait, .wake = host_word_
 static int ends_alone(const WorkerProcess *self);
 static int open_window(WorkerProcess *self);
 static int end_alone_signal(KernelProcess *process, int signal);
-static _Noreturn void die(LinuxGuestThread *thread, int signal);
+static const KernelThreadHost thread_host;
 static int64_t fork_inprocess(KernelTask *task, const KernelCloneArgs *request, int32_t pid);
 static int64_t exec_inprocess(KernelTask *task, LinuxPreparedProgram *prepared);
 static void end_alone_process(struct WorkerProcess *self);
 static WorkerProcess *make_process(void);
 static const KernelInprocessOps inprocess_ops;
-static _Noreturn void end_thread(LinuxGuestThread *thread);
 static void set_process_info(WorkerProcess *self);
 
 // linux_process_fork for guest process `pid`, which `task` forks.
@@ -881,27 +881,21 @@ static int64_t finish_vfork(KernelTask *task, int64_t pid) {
     return pid;
 }
 
-// A signal's default action ended the vfork child the thread runs (kernel_vfork_killed), as the
-// thread delivered it with the guest's registers at `regs`: the child becomes a host process only
-// to die of it, and the thread goes on as the parent, its clone returning the child's pid, with
-// its own signals delivered. Called with the delivery's locks held, which grow to all of them.
-static void end_killed_vfork(KernelTask *task, GuestContext *regs) {
-    int signal = kernel_vfork_killed(task->process);
-    kernel_lock_release(task);
-    kernel_lock_acquire(task, KSYS_LOCK_ALL);
+// KernelThreadHost.vfork_end: the vfork child the thread runs ends with wait status `status`, as a
+// host process of its own that ends so, or in the table alone; the thread is the parent's again.
+static int64_t vfork_end(KernelTask *task, int32_t status) {
     int64_t pid = 0;
     if (worker.multi) {
-        kernel_vfork_exit(task, signal); // in the table alone (core/task/vfork.h)
+        kernel_vfork_exit(task, status); // in the table alone (core/task/vfork.h)
     } else {
         pid = fork_child(task, task->process->pid, 0);
-        if (!pid) linux_signals_die(signal);
+        if (!pid) {
+            if (status & 0x7f) linux_signals_die(status & 0x7f);
+            _exit((status >> 8) & 0xff);
+        }
         if (pid < 0) pid = -errno;
     }
-    task->regs = regs;
-    int64_t result = finish_vfork(task, pid);
-    task->process->abi->syscall_return(regs, result);
-    task->regs = regs;
-    kernel_signal_deliver(task);
+    return finish_vfork(task, pid);
 }
 
 // In the host process a vfork child became: each vfork child of the chain (core/task/vfork.h,
@@ -1039,6 +1033,21 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
 
 static int ends_alone(const WorkerProcess *self) { return kernel_inprocess_ends_alone(worker.inprocess, &self->process); }
 
+__attribute__((noreturn)) static void thread_exit(KernelTask *task, int status) { exit_thread(&task_thread(task)->guest, status); }
+__attribute__((noreturn)) static void process_exit(KernelTask *task, int status) { exit_process(worker_process(task->process), status); }
+__attribute__((noreturn)) static void process_dies(KernelTask *task, int signal) {
+    (void)task;
+    linux_signals_die(signal);
+}
+
+// How a guest thread of this worker ends, or its process, between its runs of guest code
+// (core/task/guest_thread.h).
+static const KernelThreadHost thread_host = {.inprocess = &worker.inprocess,
+                                             .thread_exit = thread_exit,
+                                             .process_exit = process_exit,
+                                             .process_dies = process_dies,
+                                             .vfork_end = vfork_end};
+
 // A window of the kind the first process has (--debug window), for `self`. 0 or a negative errno.
 static int open_window(WorkerProcess *self) {
     if (worker.window.kind == WINDOW_SETTING_LINEAR)
@@ -1051,17 +1060,6 @@ static int open_window(WorkerProcess *self) {
 // HostProc.end_alone (host/linux/signals.h).
 static int end_alone_signal(KernelProcess *process, int signal) {
     return kernel_inprocess_end_signal(worker.inprocess, process, signal);
-}
-
-// Ends the calling thread's guest process with `signal`, as Linux does when execve fails after the
-// old program is gone or a fault the guest cannot take: the host process with it, unless the
-// process ends alone. Called with the thread's locks held.
-static _Noreturn void die(LinuxGuestThread *thread, int signal) {
-    KernelTask *task = &worker_thread(thread)->task;
-    if (!ends_alone(worker_process(task->process))) linux_signals_die(signal);
-    kernel_process_end_request(task->process, signal);
-    kernel_process_end_apply(task->process);
-    end_thread(thread);
 }
 
 static KernelInprocessChild child_of(WorkerProcess *self) {
@@ -1178,13 +1176,6 @@ static void set_process_info(WorkerProcess *self) {
     kernel_program_show(&worker.vfs, &self->current_program.program);
 }
 
-// A guest thread that another thread's execve ends (KernelTask.exiting) at a safe point, with the
-// process lock held. It goes without returning to the guest.
-static _Noreturn void end_thread(LinuxGuestThread *thread) {
-    kernel_lock_release(&worker_thread(thread)->task);
-    exit_thread(thread, 0);
-}
-
 // execve (GUEST_EXECVE: path, argv, envp). Everything that can fail is checked before the other
 // threads end (kernel_exec_end_threads) and the old program is unmapped; after that, the new
 // program starts on this thread and the call does not return. A vfork child is alone in the
@@ -1237,7 +1228,7 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     LinuxProgram program;
     if (linux_program_install(&self->space, &worker.instance.instance, &self->current_program, &worker.cpu_aux,
                               &program))
-        die(thread, SIGSEGV);
+        kernel_thread_die(&thread_host, task, SIGSEGV);
     set_process_info(self);
     kernel_lock_release(task);
     worker.engine->enter(thread, &program);
@@ -1326,59 +1317,14 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
     if (call->number == 11 && result.value == 0 && !result.seccomp_blocked && !result.exited &&
         unmap_exits_thread(task->process->memory, call))
         result.exited = GUEST_EXIT_THREAD;
-    if (result.exited && kernel_vfork_active(task->process)) {
-        int64_t pid = 0;
-        if (worker.multi) { // it ends in the table alone (core/task/vfork.h)
-            kernel_vfork_exit(task, ((int32_t)result.value & 0xff) << 8);
-        } else { // a vfork child that exits becomes a process only to end with its status
-            pid = fork_child(task, task->process->pid, 0);
-            if (!pid) _exit((int)result.value);
-            if (pid < 0) pid = -errno;
-        }
-        result = (GuestSyscallResult){.value = finish_vfork(task, pid)};
-    }
-    if (!result.exited && kernel_syscall_exit(task, call->number, result.value)) {
-        if (kernel_vfork_killed(task->process)) end_killed_vfork(task, call->regs);
-        kernel_signal_park(task, call->regs); // a snapshot is being taken (take_snapshot)
-        // A signal's default action ended this guest process alone (kernel_process_end_apply).
-        if (task->exiting) result = (GuestSyscallResult){.exited = GUEST_EXIT_THREAD};
-    }
-    kernel_lock_release(task);
-    if (result.exited == GUEST_EXIT_PROCESS && ends_alone(worker_process(task->process))) {
-        // exit_group of a guest process that ends alone: its other threads end as they reach the
-        // kernel, and this one now.
-        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
-        kernel_process_end_request(task->process, ((int32_t)result.value & 0xff) << 8);
-        kernel_process_end_apply(task->process);
-        kernel_lock_release(task);
-        exit_thread(thread, (int)result.value);
-    }
-    if (result.exited == GUEST_EXIT_PROCESS) exit_process(worker_process(task->process), (int)result.value);
-    if (result.exited == GUEST_EXIT_THREAD) exit_thread(thread, (int)result.value);
+    kernel_thread_syscall_end(&thread_host, task, call, result, 0);
 }
 
 // A safe point of the guest thread (LinuxEngineConfig.safe_point): its pending signals delivered,
 // or the fault of its instruction; or its end, when another thread's execve ends it.
-static void safe_point(LinuxGuestThread *thread, GuestContext *regs, const LinuxGuestFault *fault) {
-    KernelTask *task = &worker_thread(thread)->task;
-    // A fault the guest cannot handle: the engine has no guest registers to give its handler. It
-    // ends the process, or a vfork child alone.
-    int fatal = fault && !fault->precise;
-    if (fatal && !kernel_vfork_active(task->process) && !ends_alone(worker_process(task->process)))
-        linux_signals_die(fault->signal);
-    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
-    if (task->exiting) end_thread(thread);
-    if (fatal && !kernel_vfork_active(task->process)) die(thread, fault->signal);
+static void safe_point(LinuxGuestThread *thread, GuestContext *regs, const KernelGuestFault *fault) {
     atomic_store(&thread->interrupted, 0); // kicks that come from here on stop it again
-    task->regs = regs;
-    if (fatal) kernel_vfork_kill(task->process, fault->signal);
-    else if (fault) kernel_signal_fault(task, fault->signal, fault->code, fault->address);
-    else kernel_signal_deliver(task);
-    if (kernel_vfork_killed(task->process)) end_killed_vfork(task, regs);
-    kernel_signal_park(task, regs); // a snapshot is being taken (take_snapshot)
-    task->regs = NULL;
-    if (task->exiting) end_thread(thread); // a signal's default action ended its process alone
-    kernel_lock_release(task);
+    kernel_thread_safe_point(&thread_host, &worker_thread(thread)->task, regs, fault);
 }
 
 // The host thread's part in running a guest thread, on a dispatch stack inside its own stack, so
