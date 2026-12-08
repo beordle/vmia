@@ -37,7 +37,11 @@
 #    (tools/check_globals.sh). Skipped on other machines.
 # V  vmia.wasm builds (tools/build_wasm.sh, zig; refactor/34-wasm.md, M2), with -Werror, and runs guest
 #    commands of VMIA_TEST_ROOTFS in Node through runtime/embed/js/ with the native answers
-#    (tests/wasm/run.sh); without Node (NODE, else node on PATH) or a root file system it only builds
+#    (tests/wasm/run.sh), each again recording a profile and again with the image of code made ahead
+#    of time of those profiles (vmia-aot-build, the host's C compiler); without Node (NODE, else node
+#    on PATH) or a root file system it only builds; and the IR's WebAssembly back end agrees with the
+#    IR interpreter on random IR and on x86-64 blocks lifted from VMIA_TEST_ROOTFS's busybox
+#    (tests/wasm/ir_diff.sh; refactor/39-aot.md)
 # H  the browser page (runtime/embed/web/; refactor/39-terminals.md, section 6): tools/build_web.sh
 #    makes its static directory from VMIA_TEST_ROOTFS, and headless Chromium, driven by Playwright,
 #    opens a login shell in it, cross-origin isolated and not, types, interrupts, pastes and resizes
@@ -138,10 +142,11 @@ runtime/core/snapshot/*             *M
 runtime/core/*                      *
 runtime/abi/*                       *
 runtime/arch/*.h                    *
-runtime/arch/x86_64/*               CLRX
+runtime/arch/x86_64/*               CLRVX
 runtime/arch/aarch64/*              BDGX
 runtime/engine/*.h                  *
 runtime/engine/shadow/aarch64*      BDGX
+runtime/engine/aot/*                VX
 runtime/engine/*                    CLR
 runtime/host/linux/leak_check.*     ALK
 runtime/host/posix/*                ABEGLR
@@ -474,8 +479,9 @@ check_D() {
 
 check_V() {
     need_zig V || return 0
-    if ZIG="$zig" sh "$runtime/../tests/wasm/run.sh" "$out/V" >"$out/V.log" 2>&1; then
-        grep -E '^wasm: no ' "$out/V.log" | sed 's/^/    /' || :
+    if ZIG="$zig" sh "$runtime/../tests/wasm/run.sh" "$out/V" >"$out/V.log" 2>&1 &&
+        ZIG="$zig" sh "$runtime/../tests/wasm/ir_diff.sh" "$out/V-ir" >>"$out/V.log" 2>&1; then
+        grep -E '^(wasm|ir_diff): no ' "$out/V.log" | sed 's/^/    /' || :
         pass V
     else
         sed 's/^/    /' "$out/V.log" | tail -n 30

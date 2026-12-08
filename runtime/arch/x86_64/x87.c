@@ -1660,5 +1660,6 @@ static uint64_t execute(void *state, uint64_t a, uint64_t addr, uint64_t value, 
 static uint64_t helper(void *state, uint64_t a, uint64_t b, uint64_t c) { return execute(state, a, b, c, 1); }
 static uint64_t store_helper(void *state, uint64_t a, uint64_t b, uint64_t c) { return execute(state, a, b, c, 0); }
 
-const IrHelper x86_x87_helper = {"x87", helper, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE};
-const IrHelper x86_x87_store_helper = {"x87_store", store_helper, IR_HELPER_READS_STATE | IR_HELPER_WRITES_SCRATCH};
+const IrHelper x86_x87_helper = {"x87", helper, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, X86_HELPER_X87, 1};
+const IrHelper x86_x87_store_helper = {"x87_store", store_helper, IR_HELPER_READS_STATE | IR_HELPER_WRITES_SCRATCH,
+                                      X86_HELPER_X87_STORE, 1};

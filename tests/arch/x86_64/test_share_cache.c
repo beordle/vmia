@@ -71,7 +71,7 @@ int main(void) {
     ShadowCacheBanks old = make_banks();
     ShadowShareArea *area = old.area;
     CHECK_EQ(shadow_share_attach(area, BASE, BANKS, 77), 0);
-    ShadowShareFingerprint print = {.format = SHADOW_SHARE_FORMAT, .arch = SHADOW_SHARE_X86_64, .version = 1};
+    ShadowShareFingerprint print = {.format = SHADOW_SHARE_FORMAT, .translator_id = SHADOW_SHARE_X86_64, .version = 1};
     uint32_t fingerprint = shadow_share_fingerprint(area, &print);
     CHECK_EQ(fingerprint, 1);
     // A host file's region, which later instances may take, and an image of a tmpfs file, which they

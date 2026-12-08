@@ -43,6 +43,8 @@ const IrGuest x86_ir_guest = {
     .slot_name = slot_name,
     .scratch_offset = X86_SLOT_XTMP,
     .scratch_size = sizeof(((X86CpuState *)0)->xtmp) + sizeof(((X86CpuState *)0)->scratch),
+    .helpers = x86_ir_helpers,
+    .helper_count = X86_HELPER_COUNT,
 };
 _Static_assert(offsetof(X86CpuState, scratch) == offsetof(X86CpuState, xtmp) + 16, "the scratch is one span");
 
