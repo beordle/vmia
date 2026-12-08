@@ -122,7 +122,8 @@ def zig():
 
 def build(out):
     out.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['sh', str(ROOT / 'runtime/tools/build_linux.sh'), str(out)], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(['sh', str(ROOT / 'runtime/tools/build_linux.sh'), str(out)], check=True, stdout=subprocess.DEVNULL,
+                   env={**os.environ, 'ZIG': zig()})
     static = [zig(), 'cc', '-target', 'x86_64-linux-musl', '-O1', '-static']
     for name, source, extra in (('smoke', LINUX / 'smoke.c', []), ('smoke_pie', LINUX / 'smoke.c', ['-fPIE', '-pie']),
                                 ('spawn', LINUX / 'spawn.c', []), ('jit', LINUX / 'jit.c', []),

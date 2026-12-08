@@ -4,23 +4,24 @@
 #
 #   sh runtime/tools/build_linux.sh BUILD_DIR
 #
-# CC selects the compiler (default: cc); EXTRA_CFLAGS adds options to every compilation (such as
-# -DX86_SHADOW_COUNTERS=1, the engine's counting build: tests/perf/README.md). The worker must be
-# a position-independent executable: every host mapping stays above the guest's address range.
-# It is linked static-pie against the C library: a process's start then maps one file and runs no
-# dynamic linker (its loading and relocations were about a twentieth of a start,
-# refactor/08-periphery.md "启动预算"), and a fork copies fewer dirty pages. glibc's static
-# getaddrinfo (host/posix/fetch.c) reads only files and DNS: no NSS module is loaded.
+# The worker is linked static-pie against musl, compiled by zig cc for x86_64-linux-musl (ZIG,
+# default: zig on PATH; zig 0.15.2, as the other checks use). CC builds with another compiler and
+# its own C library instead: CC=cc is glibc's static-pie, which stays a supported build.
+# EXTRA_CFLAGS adds options to every compilation (such as -DX86_SHADOW_COUNTERS=1, the engine's
+# counting build: tests/perf/README.md). The worker must be a position-independent executable:
+# every host mapping stays above the guest's address range. Static-pie, a process's start maps
+# one file and runs no dynamic linker (its loading and relocations were about a twentieth of a
+# start, refactor/08-periphery.md "启动预算"), and a fork copies fewer dirty pages.
 #
-# CC='zig cc -target x86_64-linux-musl' builds the same worker static-pie against musl, and it
-# passes the Linux guest tests (WORKER_CC=... sh tests/linux/run.sh OUT). Measured 2026-12-08
-# (tests/perf, interleaved, 4-vCPU Xeon 2.1 GHz VM, ratios to glibc's worker), once a task's
-# socket staging was its kept transfer buffer (core/task/call_memory.h) and no longer a block
-# musl's malloc gave back to the host on every receive: most cases within noise, start 0.89,
-# tcp-throughput 1.02 (1.40-1.62 before), mmap-munmap 1.08 (1.24-1.59 before), thread 1.29.
-# mimalloc linked over musl's malloc changed nothing more but made start 1.27 and posix-spawn
-# 1.44-2.14. So glibc stays the default; the thread gap is musl's pthread_create (glibc keeps
-# exited threads' stacks for the next).
+# Why musl (refactor/08-periphery.md): one small C library, with no NSS and nothing loaded at run
+# time, the same binary on every x86-64 Linux whatever its distribution's libc. Measured
+# 2026-12-08 against glibc's worker (tests/perf, interleaved, 4-vCPU Xeon 2.1 GHz VM; ratio musl
+# to glibc), once a task's socket staging was its kept transfer buffer (core/task/call_memory.h)
+# and no longer a block musl's malloc gave back to the host on every receive: most cases within
+# noise, start 0.89, tcp-throughput 1.02, mmap-munmap 1.08, thread creation 1.29 (musl maps a
+# host thread's stack and its signal stack afresh for each guest thread; glibc keeps them).
+# mimalloc linked over musl's malloc gained nothing more and made start 1.27 and posix-spawn
+# 1.44-2.14 slower.
 #
 # SANITIZE=leak builds the leak-checking worker instead (tests/leak/run.sh): LeakSanitizer, which
 # needs no shadow memory, linked as an ordinary PIE (a sanitizer's runtime is not linked
@@ -35,7 +36,21 @@ fi
 mkdir -p "$1"
 build_dir=$(CDPATH= cd -- "$1" && pwd)
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-cc=${CC:-cc}
+if [ -n "${CC:-}" ]; then
+    cc=$CC
+else
+    zig=${ZIG:-zig}
+    if ! zig_path=$(command -v "$zig"); then
+        printf 'build_linux.sh: no zig (ZIG, or zig on PATH) to build the musl worker: pip install ziglang==0.15.2, or CC=cc for a glibc build\n' >&2
+        exit 1
+    fi
+    # One word for the compiler, as every other CC is; its name starts with zig, so the object
+    # cache leaves it to zig's own (tools/objects.sh).
+    cc=$build_dir/zig-cc-x86_64-linux-musl
+    printf '#!/bin/sh\nexec %s cc -target x86_64-linux-musl "$@"\n' "'$zig_path'" >"$cc.tmp"
+    chmod +x "$cc.tmp"
+    mv "$cc.tmp" "$cc"
+fi
 
 . "$runtime/tools/sources.sh"
 sources=$(runtime_target_sources "$runtime" linux-x86_64-worker)
