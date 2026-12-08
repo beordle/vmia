@@ -135,7 +135,7 @@ typedef enum {
     GUEST_PREAD, GUEST_PWRITE, GUEST_FCHMOD, GUEST_LSEEK, GUEST_FCNTL, GUEST_IOCTL,
     GUEST_MMAP, GUEST_MPROTECT, GUEST_MUNMAP, GUEST_MREMAP, GUEST_BRK, GUEST_GETRANDOM,
     GUEST_CLOCK_GETTIME, GUEST_CLOCK_GETRES, GUEST_GETTIMEOFDAY, GUEST_TIME,
-    GUEST_NANOSLEEP, GUEST_CLOCK_NANOSLEEP, GUEST_MADVISE, GUEST_MINCORE,
+    GUEST_MADVISE, GUEST_MINCORE,
     GUEST_PIPE, GUEST_FORK, GUEST_EXECVE, GUEST_SIGNALFD,
     GUEST_SET_ROBUST_LIST, GUEST_GET_ROBUST_LIST, GUEST_RLIMIT,
     GUEST_FCHOWN, GUEST_FCHOWNAT, GUEST_MSYNC,
@@ -215,6 +215,9 @@ typedef struct {
     // The host's resource usage (KernelHostUsage, core/task/clock.h): what getrusage(2) and times(2)
     // report. NULL: they fail with ENOSYS.
     int (*usage)(struct KernelTask *task, int who, struct KernelRusage *out);
+    // The host's clocks (KernelClockSample, core/task/clock.h): what nanosleep and clock_nanosleep
+    // measure CLOCK_BOOTTIME by. NULL: they fail with ENOSYS.
+    int (*clock)(uint32_t clock, int resolution, int64_t value[2]);
     int clone_fs_vfork; // this worker can run a synchronous child sharing its filesystem context
     // Maps open file `file` as mmap(2) (`args`, whose descriptor is unused) maps a descriptor's:
     // what shmat does with a System V segment's file (core/ipc/sysvipc.h). Called with the address
@@ -267,6 +270,10 @@ GuestSyscallResult linux_trace_syscall(GuestMachine machine, const GuestSyscall 
 // A system call of `task`, in its process's memory. It returns holding the locks of the call's
 // class (core/event/kernel_lock.h, core/syscall_table.h); the host ends the call (kernel_syscall_exit)
 // and lets go of them with kernel_lock_release, also when the call ended the thread or process.
+// One exception, only for a thread an M:1 scheduler runs (KernelTask.sched, core/sched/sched.h):
+// value KERNEL_PARK (core/event/park.h) means the call has not returned and holds no lock; the
+// host ends the thread's slice as parked and makes the same call again when the scheduler runs the
+// thread next.
 GuestSyscallResult linux_aarch64_syscall(struct KernelTask *task, const GuestHost *host, const GuestSyscall *call);
 GuestSyscallResult linux_x86_64_syscall(struct KernelTask *task, const GuestHost *host, const GuestSyscall *call);
 

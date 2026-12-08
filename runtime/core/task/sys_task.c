@@ -2,7 +2,7 @@
 #include "core/task/observe.h"
 #include "core/task/seccomp.h"
 #include "core/task/call_memory.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/mm/mm.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_signal.h"
@@ -164,6 +164,7 @@ void kernel_task_set_comm(KernelTask *task, const char *name) {
 
 void kernel_task_release(KernelTask *task) {
     kernel_seccomp_clear(task);
+    kernel_park_release(task);
     free(task->transfer_buffer);
     task->transfer_buffer = NULL;
     task->transfer_capacity = 0;

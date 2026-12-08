@@ -1,0 +1,36 @@
+#!/bin/sh
+# Puts the browser page on Cloudflare: the files of WEB_DIR (tools/build_web.sh) into the R2 bucket
+# vmia-web, then the Worker site.mjs that serves them, on DOMAIN (a custom domain of a zone of the
+# account) when one is given, else on workers.dev.
+#
+#   sh runtime/embed/web/cloudflare/deploy.sh WEB_DIR [DOMAIN]
+#
+# The bucket ends up holding exactly WEB_DIR's files (sync_r2.py: unchanged ones are not sent again,
+# ones the build no longer makes are deleted; hidden paths such as .build are never sent).
+#
+# Needs Node (npx fetches wrangler 4), python3, and the account's credentials in
+# CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID.
+set -eu
+
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+    printf '%s\n' 'usage: sh deploy.sh WEB_DIR [DOMAIN]' >&2
+    exit 2
+fi
+web=$(CDPATH= cd -- "$1" && pwd)
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+bucket=vmia-web
+wrangler() { npx -y wrangler@4 "$@"; }
+
+[ -f "$web/index.html" ] && [ -f "$web/vmia.wasm" ] || {
+    printf 'deploy: %s is not a page directory (tools/build_web.sh)\n' "$web" >&2
+    exit 1
+}
+
+cd "$here"
+wrangler r2 bucket info "$bucket" >/dev/null 2>&1 || wrangler r2 bucket create "$bucket"
+python3 "$here/sync_r2.py" "$web" "$bucket"
+if [ "$#" -eq 2 ]; then
+    wrangler deploy --domain "$2"
+else
+    wrangler deploy
+fi

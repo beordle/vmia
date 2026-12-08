@@ -7,6 +7,9 @@
 //   loopback hold PORT     listens on 127.0.0.1:PORT, talks to itself and holds the port for a second
 //   loopback serve PORT    listens on the wildcard address at PORT, writes "listening", answers one
 //                          connection and says where it came from
+//   loopback serve-both PORT  as serve, for two connections: one of its own child's, which connects
+//                          to 127.0.0.1:PORT, and one from outside (a published port's two sources,
+//                          refactor/38-loopback.md section 6); waits for each with poll
 //   loopback connect PORT  connects to 127.0.0.1:PORT and says whether it could
 //   loopback identity      the interfaces, names and files of the guest's network identity
 #define _GNU_SOURCE
@@ -282,6 +285,35 @@ static int serve(int port) {
     return 0;
 }
 
+static int connect_to(int port);
+
+static int serve_both(int port) {
+    int server = listener("0.0.0.0", port);
+    printf("listening\n");
+    fflush(stdout);
+    pid_t child = fork();
+    if (!child) {
+        close(server);
+        printf("instance ");
+        _exit(connect_to(port));
+    }
+    for (int served = 0; served < 2; ++served) {
+        struct pollfd ready = {server, POLLIN, 0};
+        if (poll(&ready, 1, 10000) != 1 || !(ready.revents & POLLIN)) return 1;
+        struct sockaddr_in peer;
+        socklen_t length = sizeof(peer);
+        int fd = accept(server, (struct sockaddr *)&peer, &length);
+        if (fd < 0) return 1;
+        char peer_text[64];
+        printf("served %s\n", text((struct sockaddr *)&peer, peer_text, sizeof(peer_text)));
+        fflush(stdout);
+        if (write(fd, "served", 6) != 6) return 1;
+        close(fd);
+    }
+    int status;
+    return waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status) ? 0 : 1;
+}
+
 static int connect_to(int port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in name = v4("127.0.0.1", port);
@@ -401,6 +433,7 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(mode, "hold")) return hold(port);
     if (!strcmp(mode, "serve")) return serve(port);
+    if (!strcmp(mode, "serve-both")) return serve_both(port);
     if (!strcmp(mode, "connect")) return connect_to(port);
     if (!strcmp(mode, "identity")) return identity();
     if (!strcmp(mode, "free-port")) {
@@ -410,6 +443,6 @@ int main(int argc, char **argv) {
         close(server);
         return 0;
     }
-    fprintf(stderr, "usage: loopback all|hold PORT|serve PORT|connect PORT|identity|free-port\n");
+    fprintf(stderr, "usage: loopback all|hold PORT|serve PORT|serve-both PORT|connect PORT|identity|free-port\n");
     return 2;
 }

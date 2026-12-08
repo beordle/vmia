@@ -297,6 +297,9 @@ static int64_t lookup(KernelDnsCache *cache, KernelDnsCacheRequest *request) {
         return KERNEL_DNS_CACHE_HIT;
     }
     if (entry) { // pending
+        // The claimant's own query again (its call parked and runs again): still its claim.
+        if (entry->waitable && request->claim && request->waitable && entry->id == request->id)
+            return KERNEL_DNS_CACHE_CLAIMED;
         if (entry->waitable) return KERNEL_DNS_CACHE_BUSY;
         if (!request->claim || !request->waitable) return KERNEL_DNS_CACHE_MISS;
         // A UDP query's expectation, which an exchange of the kernel's own takes over.

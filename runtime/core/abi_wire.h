@@ -142,7 +142,9 @@ typedef struct {
     uint64_t ssi_call_addr;
     uint32_t ssi_arch;
     uint8_t  child_event; // internal: child payload for an exit signal other than SIGCHLD
-    uint8_t  pad[27];
+    uint8_t  pad1[3];
+    uint32_t timer_arming; // internal: the setting of the POSIX timer that posted it (si_sys_private)
+    uint8_t  pad[20];
 } LinuxSignalfdSiginfo;
 _Static_assert(sizeof(LinuxSignalfdSiginfo) == 128, "Linux signalfd_siginfo size");
 
@@ -150,6 +152,7 @@ enum {
     LINUX_STATX_BASIC_STATS = 0x7ffu,
     LINUX_STATX_BTIME       = 0x800u,
     LINUX_TMPFS_MAGIC       = 0x01021994,
+    LINUX_DEVPTS_MAGIC      = 0x00001cd1,
     LINUX_EXT4_SUPER_MAGIC  = 0xef53,
     LINUX_PROC_SUPER_MAGIC  = 0x9fa0,
     LINUX_NSFS_MAGIC        = 0x6e736673,

@@ -27,7 +27,7 @@
 #include "core/task/sys_cred.h"
 #include "core/event/epoll.h"
 #include "core/task/exec_record.h"
-#include "../core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "core/task/exec_hooks.h"
 #include "core/fd/file_io.h"
 #include "core/event/futex.h"
@@ -1009,8 +1009,8 @@ static void shadow_safe_point(X86ThreadState *state, const X86ShadowSignal *sign
     if (fatal) kernel_vfork_kill(task->process, signal->signal);
     else if (signal) kernel_signal_fault(task, signal->signal, signal->code, signal->address);
     else kernel_signal_deliver(task);
+    kernel_signal_park(task, &regs); // a tracer's stop, a frozen process (kernel_signal_freeze)
     if (kernel_vfork_killed(task->process)) end_killed_vfork(task, &regs);
-    kernel_signal_park(task, &regs); // the process is frozen (kernel_signal_freeze)
     task->regs = NULL;
     if (task->exiting) { // a signal's default action ended its process alone (kernel_process_end_apply)
         kernel_lock_release(task);
@@ -1136,7 +1136,8 @@ static KernelBuiltinMounts *shown_vfs(const WorkerProcess *self) {
 }
 
 // execve: everything that can fail is done before the old program goes. Once the program is
-// prepared, the process's other threads end (kernel_exec_end_threads), as on Linux, and the
+// prepared, the process's other threads end (kernel_exec_end_threads, which may park: the call's
+// run again takes back the program it prepared, kernel_exec_prepared), as on Linux, and the
 // calling thread, whichever it is, runs the new program as the process's first. When another
 // thread's execve ends this one meanwhile, the dispatcher ends it as the call returns.
 static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
@@ -1144,8 +1145,11 @@ static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
     const GuestMemory *memory = &self->image.memory;
     KernelProgram program = {0};
     KernelFiles *files = kernel_files_of(task);
-    int error = kernel_exec_copy(files, memory, args[0], args[1], args[2], &program.exec);
-    if (!error) error = kernel_program_prepare(files, GUEST_X86_64, &program);
+    int error = 0;
+    if (!kernel_exec_prepared(task, &program)) {
+        error = kernel_exec_copy(files, memory, args[0], args[1], args[2], &program.exec);
+        if (!error) error = kernel_program_prepare(files, GUEST_X86_64, &program);
+    }
     // The vfork child's program starts in a new guest process of this host process.
     if (!error && kernel_vfork_active(task->process) && worker.multi) return exec_inprocess(task, &program);
     if (!error && kernel_vfork_active(task->process)) {
@@ -1156,7 +1160,7 @@ static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
         return started < 0 ? started : finish_vfork(task, started);
     }
     // The new image takes the old one's stack, which the other threads must be done with.
-    if (!error) error = kernel_exec_end_threads(task);
+    if (!error) error = kernel_exec_end_threads(task, &program);
     WindowsImage candidate;
     GuestAddress entry, sp;
     // A program that needs the old one's addresses (a static program linked where this one is) is
@@ -1281,10 +1285,6 @@ static int64_t guest_random(const GuestMemory *memory, const uint64_t args[6]) {
     if (BCryptGenRandom(NULL, guest_memory_data(memory, args[0]), (ULONG)size, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
         return -5;
     return size;
-}
-
-static int64_t guest_nanosleep(const GuestMemory *memory, uint64_t address, uint64_t left) {
-    return windows_nanosleep_guest(memory, address, left, &kernel_block_hooks);
 }
 
 // ---- Files -------------------------------------------------------------------------------------
@@ -1529,8 +1529,8 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
 }
 
 // HostProc.start_exec: a clean worker that runs exec record `record` as guest process `pid`.
-static int64_t start_exec(KernelTask *task, int32_t pid, const KernelHandoff *record) {
-    (void)task;
+static int64_t start_exec(KernelTask *task, int32_t pid, const KernelHandoff *record, KernelExecStart *start) {
+    (void)task, (void)start; // it answers at once
     WindowsSnapshot *snapshot = windows_snapshot_new();
     static ForkProcess process; // as spawn_child's
     int error = snapshot ? snapshot_worker(snapshot, &process, pid) : -LINUX_ENOMEM;
@@ -1612,8 +1612,8 @@ static int64_t end_vfork(KernelTask *task, int32_t status) {
 
 // A signal's default action ended the vfork child the thread runs (kernel_vfork_killed), as the
 // thread delivered it with the guest's registers at `regs`: the child ends of it, and the thread
-// goes on as the parent, its clone returning the child's pid, with its own signals delivered.
-// Called with the delivery's locks held, which grow to all of them.
+// goes on as the parent, its clone returning the child's pid, with its own signals delivered (and
+// stopped for, kernel_signal_park). Called with the delivery's locks held, which grow to all of them.
 static void end_killed_vfork(KernelTask *task, GuestContext *regs) {
     int signal = kernel_vfork_killed(task->process);
     kernel_lock_release(task);
@@ -1623,6 +1623,7 @@ static void end_killed_vfork(KernelTask *task, GuestContext *regs) {
     task->process->abi->syscall_return(regs, result);
     task->regs = regs;
     kernel_signal_deliver(task);
+    kernel_signal_park(task, regs);
 }
 
 // fork (GUEST_FORK): args are KernelCloneArgs and the child's guest pid. Returns the child's host
@@ -2018,8 +2019,6 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_MINCORE: return windows_mincore(memory, args[0], args[1], args[2]);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
         return linux_clock_operation(memory, op, args, windows_sample_clock);
-    case GUEST_NANOSLEEP: return guest_nanosleep(memory, args[0], args[1]);
-    case GUEST_CLOCK_NANOSLEEP: return windows_clock_nanosleep_guest(memory, args, &kernel_block_hooks);
     case GUEST_YIELD: SwitchToThread(); return 0;
     case GUEST_TEST_HANDLE: return test_handle(files, args);
     case GUEST_SET_TID_ADDRESS:
@@ -2047,7 +2046,7 @@ static WorkerProcess *make_process(void) {
     self->process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &self->image.memory,
                                     .guest_host = &self->host};
     kernel_locks_init(&self->process.locks, KERNEL_LOCKS_FINE);
-    self->host = (GuestHost){.usage = windows_usage, .files = &self->files, .kernel_files = &self->kernel_files,
+    self->host = (GuestHost){.usage = windows_usage, .clock = windows_sample_clock, .files = &self->files, .kernel_files = &self->kernel_files,
                              .operation = operation, .clone_fs_vfork = 1, .events = &windows_fd_events,
                              .map_file = map_file};
     self->sockets = (GuestSockets){.memory = &self->image.memory, .files = &self->files,
@@ -2145,8 +2144,8 @@ static int handle_syscall(GuestContext *regs) {
     }
     int replaced = call.number == 59 && result.value == 0 && !result.seccomp_blocked;
     if (!result.exited && !replaced && kernel_syscall_exit(task, call.number, result.value)) {
+        kernel_signal_park(task, regs); // a tracer's stop, a frozen process (kernel_signal_freeze)
         if (kernel_vfork_killed(task->process)) end_killed_vfork(task, regs);
-        kernel_signal_park(task, regs); // the process is frozen (kernel_signal_freeze)
         // A signal's default action ended this guest process alone (kernel_process_end_apply).
         if (task->exiting) result = (GuestSyscallResult){.exited = GUEST_EXIT_THREAD};
     }

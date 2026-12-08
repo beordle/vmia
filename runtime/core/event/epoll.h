@@ -16,7 +16,7 @@ typedef struct KernelEpoll KernelEpoll;
 struct Instance;
 
 // A host resource that a wait sleeps on, and the events (GUEST_EVENT_*) it waits for.
-typedef struct {
+typedef struct KernelHostWait {
     GuestFdResource resource;
     const GuestFileDescription *file;
     uint32_t events;

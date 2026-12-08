@@ -2,7 +2,7 @@
 
 #include "egress.h"
 #include "dns.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -169,8 +169,9 @@ static void route_of(const KernelEgressConfig *config, KernelEgressTransport tra
                      KernelEgressRoute *route, int audited) {
     const KernelNetEndpoint asked = *destination;
     *route = (KernelEgressRoute){.action = config->action, .error = config->error, .proxy = &config->proxy};
-    // An HTTP proxy carries TCP connections only: UDP has no route outside through it.
-    if (route->action == KERNEL_EGRESS_PROXY && config->proxy.kind == KERNEL_PROXY_HTTP &&
+    // An HTTP proxy carries TCP connections only: UDP has no route outside through it. Nor through
+    // a Wisp relay, whose UDP streams the host does not open (refactor/40-wisp.md).
+    if (route->action == KERNEL_EGRESS_PROXY && config->proxy.kind != KERNEL_PROXY_SOCKS5 &&
         transport == KERNEL_EGRESS_DATAGRAM)
         *route = (KernelEgressRoute){.action = KERNEL_EGRESS_REFUSE, .error = LINUX_ENETUNREACH};
     KernelDnsMapping mapping = {.address = kernel_net_endpoint_address(destination)};
@@ -332,6 +333,9 @@ void kernel_egress_release(KernelEgressConfig *config) {
 // queries are answered with fake-ip addresses, which the proxy is asked for by name, and
 // localhost stays the guest's own.
 static const char proxied_default_rules[] = "localhost answer:127.0.0.1,::1; fake-ip";
+// Through a Wisp relay (the WebAssembly host's way out) the guest sees real addresses: its queries
+// go to a public name server over a TCP stream of the relay (refactor/40-wisp.md, section 4).
+static const char relayed_default_rules[] = "localhost answer:127.0.0.1,::1; remote:8.8.8.8/tcp";
 
 int kernel_egress_reaches_outside(const KernelEgressConfig *config) {
     return config->action != KERNEL_EGRESS_REFUSE;
@@ -340,16 +344,21 @@ int kernel_egress_reaches_outside(const KernelEgressConfig *config) {
 const char *kernel_egress_set_dns(KernelEgressConfig *config, const char *text, unsigned *line) {
     kernel_egress_release(config);
     *line = 0;
-    if (!text && config->action == KERNEL_EGRESS_PROXY) text = proxied_default_rules;
+    if (!text && config->action == KERNEL_EGRESS_PROXY)
+        text = config->proxy.kind == KERNEL_PROXY_WISP ? relayed_default_rules : proxied_default_rules;
     if (!text || !*text) return NULL;
     KernelDnsRules *rules = malloc(sizeof(*rules));
     if (!rules) return "out of memory";
     const char *message = kernel_dns_rules_parse(text, rules, line);
     int proxied = config->action == KERNEL_EGRESS_PROXY;
-    if (!message && ((rules->needs_map && !proxied) ||
-                     (rules->needs_proxy && (!proxied || config->proxy.kind != KERNEL_PROXY_SOCKS5)))) {
+    // remote's queries go through the proxy: a SOCKS5 server's UDP ASSOCIATE or CONNECT, or a Wisp
+    // relay's TCP stream (its UDP streams are not used: refactor/40-wisp.md, section 5).
+    int carried = proxied && (config->proxy.kind == KERNEL_PROXY_SOCKS5 ||
+                              (config->proxy.kind == KERNEL_PROXY_WISP && !(rules->needs_proxy & KERNEL_DNS_PROXY_DATAGRAM)));
+    if (!message && ((rules->needs_map && !proxied) || (rules->needs_proxy && !carried))) {
         message = rules->needs_map && !proxied ? "fake-ip needs egress through a proxy, which resolves the names"
-                                               : "remote needs egress through a SOCKS5 server";
+                  : proxied && config->proxy.kind == KERNEL_PROXY_WISP ? "remote through a Wisp relay needs /tcp (remote:SERVER/tcp)"
+                                                                         : "remote needs egress through a SOCKS5 server or a Wisp relay";
         *line = 0;
         kernel_dns_rules_free(rules);
     }
@@ -392,6 +401,23 @@ static const char *decode_credential(const char *text, size_t length, char out[2
     return size ? NULL : "a proxy username or password cannot be empty";
 }
 
+// A Wisp relay's URL (refactor/40-wisp.md): ws:// or wss://, a host, and what follows as it is,
+// which only the host reads. Credentials before the host are refused: a WebSocket has no place for
+// them (a page's cannot send them), so a relay's token goes in the URL's query.
+static const char *parse_relay(const char *spec, KernelEgressProxy *proxy) {
+    size_t length = strlen(spec);
+    const char *host = spec + (spec[2] == 's' ? 6 : 5);
+    if (length >= sizeof(proxy->relay)) return "a relay's URL is at most 1023 bytes";
+    for (size_t i = 0; i < length; ++i)
+        if ((unsigned char)spec[i] <= ' ' || spec[i] == 0x7f) return "a relay's URL has no spaces or control characters";
+    size_t authority = strcspn(host, "/?#");
+    if (!authority || host[0] == ':') return "a relay's URL names its host: ws://HOST[:PORT]/PATH or wss://...";
+    if (memchr(host, '@', authority)) return "a relay's URL has no USER@: put a token in its query";
+    memcpy(proxy->relay, spec, length + 1);
+    proxy->kind = KERNEL_PROXY_WISP;
+    return NULL;
+}
+
 const char *kernel_egress_parse(const char *spec, KernelEgressConfig *config) {
     *config = (KernelEgressConfig){.egress = {.route = configured_route, .dns_query = configured_dns,
                                               .dns_reply = configured_dns_reply},
@@ -401,6 +427,11 @@ const char *kernel_egress_parse(const char *spec, KernelEgressConfig *config) {
         config->action = KERNEL_EGRESS_REFUSE;
         config->error = LINUX_ENETUNREACH;
         return NULL;
+    }
+    if (!strncmp(spec, "ws://", 5) || !strncmp(spec, "wss://", 6)) {
+        const char *message = parse_relay(spec, &config->proxy);
+        if (!message) config->action = KERNEL_EGRESS_PROXY;
+        return message;
     }
     static const struct {
         const char *scheme;
@@ -415,7 +446,8 @@ const char *kernel_egress_parse(const char *spec, KernelEgressConfig *config) {
         }
     }
     if (!authority)
-        return "egress must be direct, deny, socks5://[USER[:PASSWORD]@]HOST:PORT or http://[USER[:PASSWORD]@]HOST:PORT";
+        return "egress must be direct, deny, socks5://[USER[:PASSWORD]@]HOST:PORT, http://[USER[:PASSWORD]@]HOST:PORT, "
+               "or a Wisp relay's ws://HOST[:PORT]/PATH or wss://HOST[:PORT]/PATH";
     const char *at = strrchr(authority, '@');
     KernelEgressProxy *proxy = &config->proxy;
     if (at) {

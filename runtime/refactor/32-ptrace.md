@@ -84,7 +84,7 @@ typedef struct {
 tracer 和 tracee 通常在不同的宿主进程里，tracer 不能直接读 tracee 的内存和寄存器。不引入任何宿主原语（Linux 的 `process_vm_readv`、Windows 的 `ReadProcessMemory`、Mach 的 `vm_read` 各不相同，权限模型也不同，macOS 的 `task_for_pid` 没有授权不能用），而是让目标宿主进程里的线程代为执行（`core/task/remote.h`）：
 
 - **内存**（`PEEK/POKE TEXT/DATA`、`process_vm_readv/writev`、`/proc/PID/mem`）由目标宿主进程的**中继线程**执行（`kernel_signal_relay` 取完排队的信号后调用 `kernel_remote_serve`）。目标停不停都一样：中继线程拿地址空间读锁，和运行中的线程并发读写，与 Linux 的 `access_process_vm` 一样不保证原子性。强制写（下面）也是它做：worker 的 `GUEST_MPROTECT` 约定可以由只有 `process` 的替身任务调用（`core/guest.h`），各 worker 的实现本来就只用进程级的状态；
-- **寄存器、信号掩码**（`GETREGS` 一族、`SIGMASK`）由**停住的 tracee 线程自己**执行：它本来就在 core 里睡着（3.2），手里有自己的 `GuestContext`，FS/GS 基址只有它自己能取（`GUEST_THREAD_BASES` 是调用线程的）。
+- **寄存器、信号掩码**（`GETREGS` 一族、`SIGMASK`）由**停住的 tracee 线程自己**执行：它停着时每次问 `kernel_ptrace_hold` 都先取排队的请求（3.2，`35-exec-phases.md` 第 4 节），手里有自己的 `GuestContext`，FS/GS 基址只有它自己能取（`GUEST_THREAD_BASES` 是调用线程的）。
 
 请求记录（`KernelRemoteRequest`，`KernelPidTable.remote`）放在**发请求线程**的槽位里：一个线程同一时刻只有一个同步请求，所以不需要分配；多个进程可以同时读同一个目标。字段是执行者种类、操作、目标、地址、长度、结果、状态（`POSTED`、`TAKEN`、`ANSWERED`）和序号。
 
@@ -144,7 +144,7 @@ int (*ptrace_fpregs_set)(GuestContext *regs, const void *in);
 
 实际的成员是 `ptrace_regs_bytes`、`ptrace_fpregs_bytes` 和上面四个函数（`abi/x86_64/ptrace.c`、`abi/aarch64/ptrace.c`），外加 `ptrace_user_bytes`、`ptrace_user_debug`：x86-64 的 `struct user` 的大小（912）和调试寄存器的偏移（848），`PEEKUSER/POKEUSER` 按它把偏移映射到同一组寄存器（调试寄存器读为 0，只能写 0，其他位置读为 0、写返回 `EIO`，同 Linux 的 `arch_ptrace`）；AArch64 为 0，它的 Linux 没有 `PEEKUSER` 和 `GETREGS` 这一族，都返回 `EIO`。
 
-x86-64 的 FS、GS 基址在引擎的线程状态里，不在 `GuestContext` 里：worker 操作 `GUEST_THREAD_BASES`（`core/guest.h`，读或写调用线程的两个基址；Linux、Windows x64、Rosetta worker 接了，引擎侧是 `x86_shadow_thread_bases`）。AArch64 的 `tpidr_el0` 在 `GuestContext` 里，worker 返回 `ENOSYS` 即可。`orig_rax` 是停止所在的系统调用号（信号投递停止在系统调用返回时是它，其他时候 -1），由 `deliver` 传给 `kernel_ptrace_signal`；tracer 改它暂时不影响重启（第 3 步的系统调用停止才用到）。
+x86-64 的 FS、GS 基址在引擎的线程状态里，不在 `GuestContext` 里：worker 操作 `GUEST_THREAD_BASES`（`core/guest.h`，读或写调用线程的两个基址；Linux、Windows x64、Rosetta worker 接了，引擎侧是 `x86_shadow_thread_bases`）。AArch64 的 `tpidr_el0` 在 `GuestContext` 里，worker 返回 `ENOSYS` 即可。`orig_rax` 是停止所在的系统调用号（信号投递停止在系统调用返回时是它，其他时候 -1），由 `deliver` 传给 `kernel_ptrace_stop_signal`，停着时记在 `task->trace_stop.syscall`；tracer 改它暂时不影响重启（第 3 步的系统调用停止才用到）。
 
 `GUEST_THREAD_BASES` 和强制读写内存时的 `GUEST_MPROTECT`（`core/task/remote.c`）都经过 tracee 进程自己的 `KernelProcess.guest_host`。窗口模式下进程内 fork 出来的 guest 进程（22 号文档第 15 节）由 worker 的 `make_process` 建，它也必须填上自己的 `guest_host`：Windows x64 worker 原来只在启动、恢复和宿主 fork 的路径上填，进程内的子进程是 NULL，于是 `GETREGS` 读出的 FS 基址是 0、`SETREGS` 返回 `EIO`（wine 下 `--debug window=linear` 的 `getregs`、`breakpoint`、`setregs-resume`）。
 
@@ -187,14 +187,14 @@ x86-64 的 FS、GS 基址在引擎的线程状态里，不在 `GuestContext` 里
 
 1. **状态和等待**（已做）：进程表的 `KernelPtraceRecord`（`KernelPidTable.ptrace`，与记录同一个槽位）；`TRACEME`、`ATTACH`（给线程发 SIGSTOP）、`SEIZE`、`DETACH`、`CONT`、`KILL`、`SETOPTIONS`（先只记下）、`GETEVENTMSG`、`GETSIGINFO`、`SETSIGINFO`；信号投递停止（`sys_signal.c` 的 `deliver`：取到信号、执行动作之前），恢复时传入的信号可以原样投递、换成别的或吞掉，换了的信号来自 tracer（`SI_USER`），新信号被阻塞时重新挂起；被跟踪线程收到被忽略的、或默认致命的信号也先停下（`arrives`）；`wait` 在找子进程之前先找调用者的 tracee，ptrace 停止不看 `WUNTRACED`，只报一次，非主线程要 `__WALL`；停下时 tracer 的进程收到 SIGCHLD（`CLD_TRAPPED`）；tracer 的进程或线程结束时，它的 tracee 被解除，停着的恢复运行。
 
-   停下的做法和第 3.2 节不完全一样：tracee 不经过 `kernel_signal_park`，而是在自己记录的 `wake` 字上睡（`KernelProcessTableHost.wait`，放开锁）；tracer 恢复它时改记录、推进 `wake`，再用 `KernelProcessTableHost.notify` 唤醒 tracee 所在的宿主进程。这两个原语每个宿主本来就有（`wait4` 用的就是它们），跨宿主进程可用。SIGKILL 不需要叫醒它：它的默认动作由宿主立即执行。
+   停下的做法和第 3.2 节不完全一样：tracee 在自己记录的 `wake` 字上等（`KernelProcessTableHost.wait`，放开锁），不在进程的 `signal_events` 上；但和作业控制停止一样，是宿主在投递之后的 `kernel_signal_park`/`kernel_signal_hold` 里等：投递在停止处返回宿主，`kernel_signal_hold` 先问 `kernel_ptrace_hold`，放行后接着投递（`35-exec-phases.md` 第 4 节）；tracer 恢复它时改记录、推进 `wake`，再用 `KernelProcessTableHost.notify` 唤醒 tracee 所在的宿主进程。这两个原语每个宿主本来就有（`wait4` 用的就是它们），跨宿主进程可用。SIGKILL 不需要叫醒它：它的默认动作由宿主立即执行。
 
    测试：`tests/linux/ptrace.c`（15 项，原生和 Linux worker 都通过，`tests/linux/run.sh` 的 `shadow-ptrace`；Windows worker 在 wine 下与原生逐行对比，`tools/wine_smoke.sh`）。LTP 的 ptrace01、03、05、06 在 Linux worker 上通过（原来是 ENOSYS）；ptrace07 到 10 要寄存器和硬件断点。
 
    没做的：`PTRACE_INTERRUPT`、`LISTEN` 和 job control 的组停止在被跟踪时的报告方式；tracer 不是父进程时，tracee 的退出先报给 tracer（现在只报给父进程）；`PTRACE_O_EXITKILL`。
 2. **寄存器和内存**（已做）：对另一个进程的请求（3.3）；`PEEKTEXT/DATA/USER`、`POKETEXT/DATA/USER`、`GETREGS/SETREGS`、`GETFPREGS/SETFPREGS`、`GETREGSET/SETREGSET`（`NT_PRSTATUS`、`NT_PRFPREG`）、`GETSIGMASK/SETSIGMASK`；写代码页按 `FOLL_FORCE`；强制信号（断点的 SIGTRAP）先停给 tracer；`process_vm_readv/writev`（目标不必停着，权限同 `PTRACE_MODE_ATTACH_REALCREDS`，部分完成返回已完成的字节数）。
 
-   测试：`tests/linux/ptrace.c` 共 47 项（读写数据、读未映射地址 `EIO`、`GETREGS` 的 `orig_rax`/`rax`/`fs_base`、`PEEKUSER`、`GETREGSET`、`GETFPREGS` 的 MXCSR、`GETSIGMASK`、改 `rax`、写 `int3`、命中后 `rip` 是断点加一、改回代码并退回 `rip` 继续；对一个在 `read` 里睡着的子进程 `process_vm_readv` 100 KiB（跨多个传输块、分两段本地缓冲）、读未映射地址 `EFAULT`、读到一半遇到未映射返回部分字节数、`flags` 非零 `EINVAL`、不存在的进程 `ESRCH`、读自己、`process_vm_writev` 后子进程看到新值、写子进程的代码 `EFAULT`），原生、Linux worker 和 wine 下逐行相同。LTP 的 ptrace01、03、05、06 和 process_vm_readv02、03、process_vm_writev02 在 Linux worker 和 wine 下都通过；ptrace07 要 `NT_X86_XSTATE`，08 到 10 要调试寄存器。
+   测试：`tests/linux/ptrace.c` 共 49 项（读写数据、读未映射地址 `EIO`、`GETREGS` 的 `orig_rax`/`rax`/`fs_base`、`PEEKUSER`、`GETREGSET`、`GETFPREGS` 的 MXCSR、`GETSIGMASK`、改 `rax`、写 `int3`、命中后 `rip` 是断点加一、改回代码并退回 `rip` 继续；对一个在 `read` 里睡着的子进程 `process_vm_readv` 100 KiB（跨多个传输块、分两段本地缓冲）、读未映射地址 `EFAULT`、读到一半遇到未映射返回部分字节数、`flags` 非零 `EINVAL`、不存在的进程 `ESRCH`、读自己、`process_vm_writev` 后子进程看到新值、写子进程的代码 `EFAULT`；一次投递里的两次停止、停在被信号打断的 `read` 里（放行和吞掉两种，之后 `read` 重启）），原生、Linux worker 和 wine 下逐行相同。LTP 的 ptrace01、03、05、06 和 process_vm_readv02、03、process_vm_writev02 在 Linux worker 和 wine 下都通过；ptrace07 要 `NT_X86_XSTATE`，08 到 10 要调试寄存器。
 
    `/proc/PID/mem`（见 3.3）：测试加了 11 项（`pread`、`lseek` 后 `read`、未映射地址 `EIO`、写子进程代码再读回并改回、`pwrite`、`PROT_NONE` 的页 `process_vm_readv` 是 `EFAULT` 而它读得出、fork 子进程的 `read` 移动父进程的位置、`/proc/self/mem`、子进程看到写入、子进程 `execve` 之后旧描述符读到 0）。`FSCREDS` 没有测试：测试以 root 运行，`CAP_SYS_PTRACE` 让两种身份都通过。`PROT_NONE` 那一项在 wine 下暴露了 Windows worker 的 fork 不复制不可读私有页的内容（子进程看到的是 0），已在 `host/win32/fork.c` 修正，并有独立的 smoke 检查 `fork-prot-none`。
 

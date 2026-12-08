@@ -4,7 +4,7 @@
 // fresh process gets on the restoring worker; and damaged payloads are refused.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/snapshot/snapshot_process_table.h"
 
 #include <stdlib.h>

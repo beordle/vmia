@@ -1,0 +1,329 @@
+// x86-64 made ahead of time into WebAssembly (ir_wasm.h).
+
+#include "ir_wasm.h"
+
+#include "../../abi/cpu_model.h"
+#include "../../arch/ir/wasm.h"
+#include "../../arch/x86_64/cpu_state.h"
+#include "../../arch/x86_64/insn_isa.h"
+#include "../../arch/x86_64/lift.h"
+#include "../../core/util/sha256.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+enum { IR_WASM_AOT_VERSION = 1 }; // the fingerprint's: what the translator's digest does not say
+
+void x86_64_wasm_fingerprint(const GuestIsaPolicy *isa, ShadowShareFingerprint *fingerprint) {
+    memset(fingerprint, 0, sizeof(*fingerprint));
+    fingerprint->format = SHADOW_SHARE_FORMAT;
+    fingerprint->translator_id = X86_64_WASM_AOT_ID;
+    fingerprint->version = IR_WASM_AOT_VERSION;
+    fingerprint->window = 1; // linear: the block adds the window's base (IrWasmContext.base)
+    fingerprint->position_independent = 0;
+    fingerprint->ahead_of_time = 1;
+    if (isa) memcpy(&fingerprint->isa, isa, sizeof(fingerprint->isa));
+}
+
+// ---- The translator's digest ------------------------------------------------------------------------
+
+// Code of every kind the front end lifts (memory, flags, branches, calls and returns, division, SSE
+// through its helper, the x87, string instructions, CPUID, system calls, locked instructions,
+// indirect jumps), its blocks lifted from every byte.
+static const unsigned char probe_code[] = {
+    0x55,                         // push rbp
+    0x48, 0x89, 0xe5,             // mov rbp, rsp
+    0x48, 0x83, 0xec, 0x20,       // sub rsp, 0x20
+    0x48, 0x8b, 0x47, 0x08,       // mov rax, [rdi + 8]
+    0x48, 0x01, 0xf0,             // add rax, rsi
+    0x48, 0x39, 0xd0,             // cmp rax, rdx
+    0x74, 0x05,                   // je +5
+    0xe8, 0x00, 0x00, 0x00, 0x00, // call +0
+    0x48, 0xf7, 0xf1,             // div rcx
+    0x48, 0x0f, 0xaf, 0xc2,       // imul rax, rdx
+    0x66, 0x0f, 0xef, 0xc0,       // pxor xmm0, xmm0
+    0x66, 0x0f, 0x6f, 0x0e,       // movdqa xmm1, [rsi]
+    0x66, 0x0f, 0x74, 0xc1,       // pcmpeqb xmm0, xmm1
+    0x66, 0x0f, 0xd7, 0xc0,       // pmovmskb eax, xmm0
+    0xf2, 0x0f, 0x58, 0xc1,       // addsd xmm0, xmm1
+    0xf3, 0xa4,                   // rep movsb
+    0xd9, 0x07,                   // fld dword [rdi]
+    0xde, 0xc1,                   // faddp
+    0xdd, 0x1e,                   // fstp qword [rsi]
+    0x0f, 0xa2,                   // cpuid
+    0x0f, 0x31,                   // rdtsc
+    0xd1, 0xd0,                   // rcl eax, 1
+    0x0f, 0x05,                   // syscall
+    0xf0, 0x48, 0x0f, 0xb1, 0x0e, // lock cmpxchg [rsi], rcx
+    0xf0, 0x48, 0x0f, 0xc1, 0x06, // lock xadd [rsi], rax
+    0x48, 0x0f, 0xbc, 0xc1,       // bsf rax, rcx
+    0xc3,                         // ret
+    0xff, 0xe0,                   // jmp rax
+    0xcc,                         // int3
+};
+#define PROBE_PC UINT64_C(0x400000)
+
+static size_t probe_fetch(void *ctx, uint64_t pc, unsigned char *out, size_t max) {
+    (void)ctx;
+    if (pc < PROBE_PC || pc >= PROBE_PC + sizeof(probe_code)) return 0;
+    size_t n = (size_t)(PROBE_PC + sizeof(probe_code) - pc);
+    if (n > max) n = max;
+    memcpy(out, probe_code + (pc - PROBE_PC), n);
+    return n;
+}
+
+static unsigned char translator_digest[32];
+static int translator_known; // the build tool and the worker each run one thread here
+
+void x86_64_wasm_translator(unsigned char digest[32]) {
+    if (translator_known) {
+        memcpy(digest, translator_digest, 32);
+        return;
+    }
+    Sha256 hash;
+    sha256_init(&hash);
+    static const char what[] = "vmia x86-64 IR wasm32";
+    sha256_update(&hash, what, sizeof(what));
+    uint32_t layout[6] = {IR_WASM_ABI, IR_WASM_MODULE_BLOCKS, x86_ir_guest.state_size, x86_ir_guest.pc_offset,
+                          x86_ir_guest.scratch_offset, x86_ir_guest.helper_count};
+    sha256_update(&hash, layout, sizeof(layout));
+    for (uint32_t h = 0; h < x86_ir_guest.helper_count; ++h) {
+        const IrHelper *helper = x86_ir_guest.helpers[h];
+        uint32_t record[3] = {h, helper ? helper->id : 0, helper ? helper->version : 0};
+        sha256_update(&hash, record, sizeof(record));
+        if (helper) sha256_update(&hash, helper->name, strlen(helper->name) + 1);
+    }
+    // The modules of the probe's blocks, from each of its bytes, for the default baseline's guest.
+    GuestCpuModel cpu;
+    GuestIsaPolicy isa;
+    guest_cpu_model_init(&cpu, GUEST_X86_64, GUEST_CPU_X86_64_V2, NULL, NULL);
+    guest_isa_policy_init(&isa, &cpu, &cpu, &x86_isa_translator);
+    X86LiftSource source = {NULL, probe_fetch};
+    X86LiftOptions options = {&isa, 0, 0};
+    IrBlock blocks[sizeof(probe_code)];
+    const IrBlock *list[sizeof(probe_code)];
+    size_t count = 0;
+    for (size_t at = 0; at < sizeof(probe_code); ++at) {
+        ir_block_init(&blocks[count], &x86_ir_guest);
+        int failed = x86_lift_block(&blocks[count], PROBE_PC + at, &source, &options);
+        sha256_update(&hash, &failed, sizeof(failed));
+        if (failed) {
+            ir_block_destroy(&blocks[count]);
+            continue;
+        }
+        list[count] = &blocks[count];
+        ++count;
+    }
+    // What the front end made of each, and the size of their module: not the module's bytes nor the
+    // order of a block's operations, which differ between C compilers of the same source (an
+    // operation's operands made in a call's arguments, in the order the compiler evaluates them), so
+    // that a build tool compiled by one makes images the worker compiled by another takes.
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t ops[257] = {blocks[i].nops};
+        for (uint32_t o = 0; o < blocks[i].nops; ++o) ++ops[1 + blocks[i].ops[o].op];
+        sha256_update(&hash, ops, sizeof(ops));
+    }
+    unsigned char *module = NULL;
+    size_t size = 0;
+    const char *why = NULL;
+    int made = ir_wasm_module(list, count, &module, &size, &why);
+    uint64_t record[2] = {(uint64_t)made, made ? 0 : (uint64_t)size};
+    sha256_update(&hash, record, sizeof(record));
+    free(module);
+    for (size_t i = 0; i < count; ++i) ir_block_destroy(&blocks[i]);
+    sha256_final(&hash, translator_digest);
+    translator_known = 1;
+    memcpy(digest, translator_digest, 32);
+}
+
+int x86_64_wasm_accepts(const ShadowAotImage *image) {
+    unsigned char digest[32];
+    x86_64_wasm_translator(digest);
+    return image->header && image->header->translator_id == X86_64_WASM_AOT_ID && image->modules &&
+           !memcmp(image->header->translator, digest, sizeof(digest));
+}
+
+// ---- The build ----------------------------------------------------------------------------------------
+
+typedef struct {
+    size_t region; // in the regions given
+    uint64_t offset;
+} Wanted;
+
+static int wanted_order(const void *x, const void *y) {
+    const Wanted *a = x, *b = y;
+    if (a->region != b->region) return a->region < b->region ? -1 : 1;
+    return a->offset < b->offset ? -1 : a->offset > b->offset;
+}
+
+static size_t region_fetch(void *ctx, uint64_t pc, unsigned char *out, size_t max) {
+    const AotRegion *region = ctx;
+    if (pc < region->key.start || pc >= region->key.end) return 0;
+    size_t n = (size_t)(region->key.end - pc);
+    if (n > max) n = max;
+    memcpy(out, region->bytes + (pc - region->key.start), n);
+    return n;
+}
+
+// Whether the block can be made ahead of time: all of it in its region, its every byte read.
+static int whole(const IrBlock *block, const AotRegion *region) {
+    if (block->pc + block->len > region->key.end) return 0;
+    if (block->term.kind == IR_TERM_TRAP && block->term.trap == IR_TRAP_FETCH) return 0;
+    for (uint32_t i = 0; i < block->nops; ++i)
+        if (block->ops[i].op == IR_EXIT_IF && block->ops[i].aux == IR_TRAP_FETCH) return 0;
+    return 1;
+}
+
+// The module of `count` blocks (of region number `region`), into the writer and *out.
+static int add_module(ShadowAotWriter *writer, uint32_t fingerprint, uint32_t region, const IrBlock *const *blocks,
+                      size_t count, AotOutput *out, AotStats *stats, const char **why) {
+    unsigned char *bytes = NULL;
+    size_t size = 0;
+    if (ir_wasm_module(blocks, count, &bytes, &size, why)) return -1;
+    AotModule *grown = realloc(out->modules, (out->module_count + 1) * sizeof(*grown));
+    if (!grown) {
+        free(bytes);
+        *why = "out of memory";
+        return -1;
+    }
+    out->modules = grown;
+    AotModule *module = &grown[out->module_count++];
+    module->bytes = bytes;
+    module->size = size;
+    sha256(bytes, size, module->sha256);
+    int64_t number = shadow_aot_writer_module(writer, module->sha256, size);
+    for (size_t i = 0; number >= 0 && i < count; ++i)
+        if (shadow_aot_writer_add_function(writer, fingerprint, region, blocks[i]->pc, blocks[i]->len,
+                                           (uint32_t)number))
+            number = -1;
+    if (number < 0) {
+        *why = "out of memory, or more entries than an image holds";
+        return -1;
+    }
+    stats->code_bytes += size;
+    stats->translated += count;
+    return 0;
+}
+
+static int build(const AotOptions *options, const AotRegion *regions, size_t region_count,
+                 const ShadowAotProfileUnit *units, size_t unit_count, AotOutput *out, AotStats *stats,
+                 const char **why) {
+    memset(out, 0, sizeof(*out));
+    *why = NULL;
+    if (options->window && strcmp(options->window, "linear")) {
+        *why = "--window: WebAssembly's window is linear";
+        return AOT_BAD_OPTION;
+    }
+    GuestCpuBaseline baseline = GUEST_CPU_X86_64_V2;
+    if (options->cpu) {
+        int parsed = guest_cpu_baseline_parse(GUEST_X86_64, options->cpu);
+        if (parsed < 0 || parsed == GUEST_CPU_HOST) {
+            *why = "--cpu: not a named x86-64 baseline";
+            return AOT_BAD_OPTION;
+        }
+        baseline = (GuestCpuBaseline)parsed;
+    }
+    // The guest's CPU as the WebAssembly worker holds it to the baseline (worker/wasm_x86_64.c).
+    GuestCpuModel cpu;
+    GuestIsaPolicy isa;
+    if (guest_cpu_model_init(&cpu, GUEST_X86_64, baseline, NULL, NULL)) {
+        *why = "--cpu: not a baseline of this build";
+        return AOT_BAD_OPTION;
+    }
+    guest_isa_policy_init(&isa, &cpu, &cpu, &x86_isa_translator);
+
+    // The profile's units in the regions given, each once, by region and offset.
+    Wanted *wanted = malloc((unit_count ? unit_count : 1) * sizeof(*wanted));
+    if (!wanted) {
+        *why = "out of memory";
+        return AOT_FAILED;
+    }
+    size_t count = 0;
+    for (size_t u = 0; u < unit_count; ++u) {
+        size_t r = 0;
+        while (r < region_count && memcmp(&regions[r].key, &units[u].key, sizeof(units[u].key))) ++r;
+        if (r == region_count || units[u].offset >= regions[r].key.end - regions[r].key.start) {
+            ++stats->missing;
+            continue;
+        }
+        wanted[count++] = (Wanted){r, units[u].offset};
+    }
+    qsort(wanted, count, sizeof(*wanted), wanted_order);
+    size_t distinct = 0;
+    for (size_t i = 0; i < count; ++i)
+        if (!distinct || wanted_order(&wanted[distinct - 1], &wanted[i])) wanted[distinct++] = wanted[i];
+    stats->units = distinct;
+
+    unsigned char translator[32];
+    x86_64_wasm_translator(translator);
+    ShadowAotWriter writer;
+    shadow_aot_writer_init(&writer, X86_64_WASM_AOT_ID, translator);
+    ShadowShareFingerprint fingerprint;
+    x86_64_wasm_fingerprint(&isa, &fingerprint);
+    uint32_t fingerprint_number = shadow_aot_writer_fingerprint(&writer, &fingerprint);
+    X86LiftOptions lift = {&isa, 0, 0};
+    IrBlock *blocks = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*blocks));
+    const IrBlock **list = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*list));
+    int failed = !blocks || !list || !fingerprint_number;
+    if (failed) *why = "out of memory";
+    for (size_t i = 0; blocks && i < IR_WASM_MODULE_BLOCKS; ++i) ir_block_init(&blocks[i], &x86_ir_guest);
+    size_t held = 0;          // blocks lifted for the module being made
+    size_t held_region = 0;   // whose region
+    uint32_t region_number = 0;
+    for (size_t i = 0; i <= distinct && !failed; ++i) {
+        // A module ends with its region, or when it is full.
+        if (held && (i == distinct || wanted[i].region != held_region || held == IR_WASM_MODULE_BLOCKS)) {
+            for (size_t k = 0; k < held; ++k) list[k] = &blocks[k];
+            if (add_module(&writer, fingerprint_number, region_number, list, held, out, stats, why)) failed = 1;
+            held = 0;
+        }
+        if (i == distinct || failed) break;
+        const AotRegion *region = &regions[wanted[i].region];
+        X86LiftSource source = {(void *)region, region_fetch};
+        IrBlock *block = &blocks[held];
+        char problem[160];
+        if (x86_lift_block(block, region->key.start + wanted[i].offset, &source, &lift) ||
+            ir_check(block, problem, sizeof(problem)) || !whole(block, region)) {
+            ++stats->refused;
+            continue;
+        }
+        // Each block alone first: an operation the back end has no code for refuses the block, not
+        // its module.
+        unsigned char *alone = NULL;
+        size_t alone_size = 0;
+        const IrBlock *one = block;
+        const char *refused = NULL;
+        if (ir_wasm_module(&one, 1, &alone, &alone_size, &refused)) {
+            ++stats->refused;
+            continue;
+        }
+        free(alone);
+        if (!held) {
+            held_region = wanted[i].region;
+            region_number = shadow_aot_writer_region(&writer, &region->key);
+            if (!region_number) {
+                failed = 1;
+                *why = "out of memory";
+                break;
+            }
+        }
+        ++held;
+    }
+    if (blocks)
+        for (size_t i = 0; i < IR_WASM_MODULE_BLOCKS; ++i) ir_block_destroy(&blocks[i]);
+    free(blocks);
+    free(list);
+    free(wanted);
+    if (!failed && shadow_aot_writer_finish(&writer, &out->image, &out->image_size)) {
+        failed = 1;
+        *why = "out of memory";
+    }
+    shadow_aot_writer_destroy(&writer);
+    if (failed) {
+        aot_output_destroy(out);
+        return AOT_FAILED;
+    }
+    return AOT_BUILT;
+}
+
+const AotTranslator x86_64_wasm_aot = {.name = "x86_64-wasm32", .id = X86_64_WASM_AOT_ID, .build = build};

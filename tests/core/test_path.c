@@ -1,7 +1,7 @@
 // Guest path normalisation (kernel_path_normalize). Stage 3 builds path resolution on it.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "../../runtime/core/fd/files.h"
 
 #include <string.h>

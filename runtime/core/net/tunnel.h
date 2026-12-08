@@ -2,7 +2,8 @@
 #define ELF_RUNTIME_CORE_NET_TUNNEL_H
 
 // The handshake of a connection through a proxy (core/net/egress.h, KernelEgressProxy), whichever
-// the proxy speaks: SOCKS5 (core/net/socks5.h) or HTTP's CONNECT (core/net/http_connect.h). One
+// the proxy speaks: SOCKS5 (core/net/socks5.h) or HTTP's CONNECT (core/net/http_connect.h); a Wisp
+// relay's stream, which the host opens, has none (it starts done). One
 // state machine over bytes, which core/net/socket.c drives the same way for both: what it waits
 // for, the bytes to send, room for the bytes to receive, and how it ended.
 //
@@ -27,8 +28,8 @@ typedef struct {
 } KernelTunnel;
 
 // Starts the handshake for `command` to `destination` on a connection to proxy->server that the
-// caller has just made. An HTTP proxy carries no UDP: KERNEL_SOCKS5_UDP_ASSOCIATE fails it at once
-// (ENETUNREACH). `proxy` must outlive the tunnel.
+// caller has just made. An HTTP proxy and a Wisp relay carry no UDP: KERNEL_SOCKS5_UDP_ASSOCIATE
+// fails it at once (ENETUNREACH). `proxy` must outlive the tunnel.
 void kernel_tunnel_start(KernelTunnel *tunnel, const KernelEgressProxy *proxy, KernelSocks5Command command,
                          const KernelNetEndpoint *destination);
 KernelTunnelWant kernel_tunnel_want(const KernelTunnel *tunnel);

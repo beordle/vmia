@@ -53,6 +53,7 @@ host/linux/broker.c role instance  the instance broker role (core/instance/broke
 host/linux/broker.c stop_host host  how the in-process broker stops its host process as a job
 host/linux/broker.c watch host  this process's connection to the instance's broker
 host/linux/host_process.c keeper host  the keeper of this host process's address space, which the instance knows by host pid (KernelKeepers)
+host/linux/interp_x86_64.c engine host  the interpreter engine's settings
 host/linux/leak_check.c forked_stack host  the stack of the thread that forked, for the child's leak scan
 host/linux/leak_check.c forked_stack_end host  its end
 host/linux/leak_check.c forked_thread host  the thread that forked
@@ -80,6 +81,7 @@ host/posix/poll_wait.c wake_key host  the wake-ups of host waits
 host/posix/poll_wait.c wake_lock host  guards the pipes that wake this host process's polls
 host/posix/poll_wait.c wake_once host  the wake-ups of host waits
 host/posix/poll_wait.c wake_pipes host  the pipes that wake this host process's polls
+third_party/softfloat3/s_mulAddF128.c zero256 host  SoftFloat's 256-bit zero, never written (its subtraction takes no const)
 worker/linux_x86_64.c guest_isa instance  the instruction set the guest is held to
 worker/linux_x86_64.c host_words host  futex words of host memory
 worker/linux_x86_64.c serving host  the in-process control channel carries out one command at a time

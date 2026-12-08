@@ -4,7 +4,7 @@
 #include "broker.h"
 #include "control.h"
 #include "../posix/ipc.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "../../core/instance/instance.h"
 
 #include <errno.h>
@@ -89,8 +89,9 @@ static int64_t ask(int32_t pid, int spawn, const int *handles, size_t count, con
     return result;
 }
 
-int64_t linux_zygote_exec(struct KernelTask *task, int32_t pid, const KernelHandoff *record) {
-    (void)task;
+int64_t linux_zygote_exec(struct KernelTask *task, int32_t pid, const KernelHandoff *record,
+                          struct KernelExecStart *start) {
+    (void)task, (void)start; // it answers at once
     int fds[IPC_FD_LIMIT];
     if (record->handle_count >= IPC_FD_LIMIT) return -LINUX_EINVAL;
     for (size_t index = 0; index < record->handle_count; ++index) fds[index] = (int)record->handles[index];

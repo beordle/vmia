@@ -1,6 +1,6 @@
 #include "unix_message.h"
 #include "../posix/ipc.h"
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/fd/file_io.h"
 #include "core/fs/tmpfs.h"
 

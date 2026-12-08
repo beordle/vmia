@@ -2,9 +2,10 @@
 
 #include "core/perf/perf_abi.h"
 #include "core/fd/sys_file.h"
+#include "core/tty/pty.h"
 #include "core/task/sys_process.h"
 #include "core/abi_wire.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fd/file_io.h"
 #include "core/fd/fasync.h"
 #include "core/fd/file_lock.h"
@@ -172,9 +173,13 @@ static int stat_resolved(const KernelPath *path, int nofollow, KernelStat *out) 
 // else what the caller resolves next, *name (KERNEL_PATH_MAX bytes) with *whole as it should be
 // (KERNEL_FS_WALK, or a link's target after KERNEL_FS_LINK), and the path is released. `links`
 // counts the links followed so: past KERNEL_LINKS_MAX, the walk by component finds the loop.
+// A call that went as far as its wait (KERNEL_PARK, or EINTR from the wait) has answered too: by
+// component it would make its side effects twice, a FIFO's open counted again by the other end.
 static int resolve_again(KernelPath *path, int error, const KernelFsLink *link, char *name, unsigned *whole,
                          unsigned *links) {
-    if (!path->whole || !error || error == -LINUX_ENOENT || error == -LINUX_ENOTDIR) return 0;
+    if (!path->whole || !error || error == -LINUX_ENOENT || error == -LINUX_ENOTDIR || error == KERNEL_PARK ||
+        error == -LINUX_EINTR)
+        return 0;
     if (error != KERNEL_FS_LINK || ++*links > KERNEL_LINKS_MAX || kernel_path_relink(path, link, name)) *whole = 0;
     kernel_path_release(path);
     return 1;
@@ -1323,8 +1328,12 @@ static int64_t sys_truncate(KernelFiles *files, const GuestMemory *memory, const
     kernel_path_release(&path);
     if (error) return error;
     const GuestFdResource *resource = kernel_opened_resource(&opened);
-    // vfs_truncate breaks leases as an open for writing does (without O_NONBLOCK: it waits).
+    // vfs_truncate breaks leases as an open for writing does (without O_NONBLOCK: it waits). It has
+    // changed nothing yet, so the wait parks (core/event/park.h): the file opened here goes, and
+    // the call runs again from the start, the breaks it started still started.
+    int was_open = kernel_park_open(kernel_current);
     error = kernel_lease_break(kernel_current, resource, KOPEN_WRONLY);
+    kernel_park_close(kernel_current, was_open);
     if (!error)
         error = resource->ops && resource->ops->ftruncate ? resource->ops->ftruncate(resource->metadata, (int64_t)args[1])
                                                           : -LINUX_EINVAL;
@@ -1419,7 +1428,10 @@ static int64_t sys_flock(KernelFiles *files, const uint64_t args[6]) {
     int kind = operation & ~LINUX_LOCK_NB;
     if (kind != LINUX_LOCK_SH && kind != LINUX_LOCK_EX && kind != LINUX_LOCK_UN) return -LINUX_EINVAL;
     GuestFileDescription *file = guest_fd_acquire(files->table, fd);
+    // A lock that has to wait parks (core/event/park.h); the call has changed nothing then.
+    int was_open = kernel_park_open(kernel_current);
     int result = flock_file(files, calling_process(), file, operation);
+    kernel_park_close(kernel_current, was_open);
     guest_file_release(file);
     return result;
 }
@@ -1501,7 +1513,9 @@ static int64_t sys_fcntl_lock(KernelFiles *files, const GuestMemory *memory, int
                      (request.type == LINUX_F_WRLCK && access == KOPEN_RDONLY))) {
         result = -LINUX_EBADF; // a lock needs the access it guards
     } else {
+        int was_open = testing ? 0 : kernel_park_open(kernel_current);
         result = lock_in_core(files, calling_process(), resource, file, command, &answer, &instance_pid);
+        if (!testing) kernel_park_close(kernel_current, was_open);
     }
     if (!result && !testing && command < LINUX_F_OFD_GETLK && request.type != LINUX_F_UNLCK && kernel_current) {
         files->table->posix_lock_pid = guest_fd_lock_owner(files->table, kernel_current->process->pid);
@@ -1658,11 +1672,13 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         {KERNEL_SIOCGSTAMP, 16, 1}, {KERNEL_SIOCGSTAMPNS, 16, 1},
         {KERNEL_SIOCGSTAMP_NEW, 16, 1}, {KERNEL_SIOCGSTAMPNS_NEW, 16, 1},
         {KERNEL_TIOCGSID, 4, 1},   {KERNEL_TIOCGPTN, 4, 1},   {KERNEL_TIOCSPTLCK, 4, 0},
-        {KERNEL_TIOCMGET, 4, 1},   {KERNEL_TIOCOUTQ, 4, 1},   {KERNEL_TIOCMSET, 4, 0},
+        {KERNEL_TIOCMGET, 4, 1},   {KERNEL_TIOCOUTQ, 4, 1},   {KERNEL_SIOCATMARK, 4, 1},   {KERNEL_TIOCMSET, 4, 0},
         {KERNEL_TIOCMBIS, 4, 0},   {KERNEL_TIOCMBIC, 4, 0},   {KERNEL_TCFLSH, 0, 0},
         {KERNEL_TIOCEXCL, 0, 0},   {KERNEL_TIOCNXCL, 0, 0},
         {KERNEL_TIOCSBRK, 0, 0},   {KERNEL_TIOCCBRK, 0, 0},
         {KERNEL_TIOCSCTTY, 0, 0},  {KERNEL_TIOCNOTTY, 0, 0},  {KERNEL_TIOCGPTPEER, 0, 0},
+        {KERNEL_TCSBRK, 0, 0},     {KERNEL_TCSBRKP, 0, 0},    {KERNEL_TCXONC, 0, 0},
+        {KERNEL_TIOCGETD, 4, 1},   {KERNEL_TIOCSETD, 4, 0},   {KERNEL_TIOCGPTLCK, 4, 1},
         {LINUX_PERF_IOC_ENABLE, 0, 0}, {LINUX_PERF_IOC_DISABLE, 0, 0},
         {LINUX_PERF_IOC_RESET, 0, 0}, {LINUX_PERF_IOC_SET_OUTPUT, 0, 0},
         {LINUX_PERF_IOC_SET_FILTER, 0, 0}, {LINUX_PERF_IOC_ID, 8, 1},
@@ -1698,6 +1714,8 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
     }
     }
     if (kernel_camera_file(resource)) return kernel_camera_ioctl(resource, memory, request, args[2]);
+    // TIOCGPTPEER makes a descriptor: the core's pseudo-terminals answer it with the caller's table.
+    if (request == KERNEL_TIOCGPTPEER && kernel_pty_file(resource)) return kernel_pty_open_peer(resource, args[2], files->table);
     // The interface ioctls, which any socket answers, from the guest's network identity.
     if (kernel_net_ioctl_request(request)) {
         KernelStat status;
@@ -2109,7 +2127,14 @@ int kernel_files_handles(GuestOperation op) {
 int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, GuestOperation op,
                                const uint64_t args[6]) {
     switch (op) {
-    case GUEST_OPENAT: return sys_openat(files, memory, args);
+    case GUEST_OPENAT: {
+        // An open has made nothing when it waits: for the other end of a FIFO, which parks
+        // (core/event/park.h).
+        int was_open = kernel_park_open(kernel_current);
+        int64_t result = sys_openat(files, memory, args);
+        kernel_park_close(kernel_current, was_open);
+        return result;
+    }
     case GUEST_FSTAT: return sys_fstat(files, memory, args);
     case GUEST_STATAT: return sys_statat(files, memory, args);
     case GUEST_STATX: return sys_statx(files, memory, args);
@@ -2191,8 +2216,17 @@ static int64_t transfer_at_position(KernelFiles *files, GuestFdResource resource
         unsigned char unused;
         return stream_transfer(files, resource, &unused, 0, writing);
     }
-    int64_t done = writing ? guest_stream_writev(memory, resource, vectors, count, stream_transfer, files)
-                           : guest_stream_readv(memory, resource, vectors, count, stream_transfer, files);
+    // A blocking pipe write that parked once it had written some (below) goes on from there; so
+    // does one to a terminal of the instance's, which Linux's n_tty_write also writes whole. A
+    // file that parks with progress of its own (an AF_UNIX stream send) goes on by itself.
+    int64_t resumed = writing ? kernel_park_redo(kernel_current) : -1;
+    KernelStat resumed_status;
+    if (resumed > 0 && (stat_resource(&resource, &resumed_status) ||
+                        ((resumed_status.mode & MODE_TYPE) != MODE_FIFO && !kernel_pty_file(&resource))))
+        resumed = -1;
+    int64_t done = resumed > 0 ? resumed
+        : writing ? guest_stream_writev(memory, resource, vectors, count, stream_transfer, files)
+                  : guest_stream_readv(memory, resource, vectors, count, stream_transfer, files);
     // The staging limit is not a short I/O result for regular files or blocking pipe writes.
     // A blocking pipe write can also fill the available space partway through a staging chunk.
     size_t limit = guest_stream_limit(resource), wanted = 0;
@@ -2202,7 +2236,8 @@ static int64_t transfer_at_position(KernelFiles *files, GuestFdResource resource
         stat_resource(&resource, &status))
         return done;
     unsigned type = status.mode & MODE_TYPE;
-    int blocking_pipe = writing && type == MODE_FIFO && !(guest_resource_open_flags(&resource) & KOPEN_NONBLOCK);
+    int blocking_pipe = writing && (type == MODE_FIFO || kernel_pty_file(&resource)) &&
+                        !(guest_resource_open_flags(&resource) & KOPEN_NONBLOCK);
     if (!blocking_pipe && (done != (int64_t)limit || type != MODE_REGULAR))
         return done;
     GuestIOVec *rest = malloc(count * sizeof(*rest));
@@ -2223,6 +2258,13 @@ static int64_t transfer_at_position(KernelFiles *files, GuestFdResource resource
         pass = writing ? guest_stream_writev(memory, resource, rest + first, count - first, stream_transfer, files)
                        : guest_stream_readv(memory, resource, rest + first, count - first, stream_transfer, files);
         if (pass > 0) moved += (size_t)pass;
+        // It waits for room: the call parks with what it wrote, and carries on from there when it
+        // runs again, or returns it if a signal ends the wait (core/event/park.h).
+        if (pass == KERNEL_PARK) {
+            kernel_park_progress(kernel_current, (int64_t)moved);
+            free(rest);
+            return KERNEL_PARK;
+        }
     }
     free(rest);
     return (int64_t)moved;

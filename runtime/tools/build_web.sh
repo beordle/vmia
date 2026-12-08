@@ -1,0 +1,63 @@
+#!/bin/sh
+# Builds the browser page into one static directory (refactor/39-terminals.md, section 6): the page
+# (runtime/embed/web/), the embedder every JavaScript host shares (runtime/embed/js/vmia.mjs,
+# net.mjs), the Wisp client (runtime/embed/wisp/client.mjs, protocol.mjs; ?wisp=wss://RELAY/),
+# xterm.js (runtime/third_party/xterm/), vmia.wasm (tools/build_wasm.sh) and rootfs.pack, an
+# ELFROOT image of ROOTFS (tools/pack_rootfs.py; an Alpine minirootfs, as AGENTS.md fetches it), and
+# beside it rootfs.aot and rootfs.aot.d/, the code made ahead of time of it for this vmia.wasm
+# (tools/aot_wasm_image.sh; refactor/39-aot.md, sections 7 and 10).
+#
+#   sh runtime/tools/build_web.sh ROOTFS OUT_DIR
+#
+# Needs zig (ZIG) and python3; for the code made ahead of time Node (NODE, default: node on PATH)
+# and a C compiler (CC), without which it says so and the page interprets everything (about a
+# minute: most of it is the interpreter running the commands the image's profile is made of). Any
+# web server can serve OUT_DIR; runtime/embed/web/serve.mjs is one with nothing but Node. The module
+# objects go to OUT_DIR/.build, which the page does not use.
+set -eu
+
+if [ "$#" -ne 2 ]; then
+    printf '%s\n' 'usage: sh runtime/tools/build_web.sh ROOTFS OUT_DIR' >&2
+    exit 2
+fi
+rootfs=$1
+if [ ! -x "$rootfs/bin/busybox" ] && [ ! -x "$rootfs/bin/sh" ]; then
+    printf 'build_web: %s has no /bin/sh\n' "$rootfs" >&2
+    exit 1
+fi
+mkdir -p "$2"
+out=$(CDPATH= cd -- "$2" && pwd)
+runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+
+sh "$runtime/tools/build_wasm.sh" "$out/.build"
+cp "$out/.build/vmia.wasm" "$out/vmia.wasm"
+python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
+pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$rootfs" "$out/rootfs.pack"
+rm -rf "$out/rootfs.aot" "$out/rootfs.aot.d" "$out/rootfs.aot.json"
+if "${NODE:-node}" --version >/dev/null 2>&1; then
+    sh "$runtime/tools/aot_wasm_image.sh" "$out/vmia.wasm" "$rootfs" "$out/rootfs.pack" >"$out/.build/aot.log" 2>&1 ||
+        { cat "$out/.build/aot.log" >&2; exit 1; }
+    tail -n 1 "$out/.build/aot.log"
+    # The manifest the page reads first: the digests of the index and of each module, so that what
+    # it kept of them needs no fetch (embed/web/worker.mjs).
+    python3 -c 'import hashlib, json, os, sys
+out = sys.argv[1]
+digest = lambda path: hashlib.sha256(open(path, "rb").read()).hexdigest()
+modules = sorted(name[:-5] for name in os.listdir(os.path.join(out, "rootfs.aot.d")) if name.endswith(".wasm"))
+json.dump({"index": "rootfs.aot", "sha256": digest(os.path.join(out, "rootfs.aot")),
+           "bytes": os.path.getsize(os.path.join(out, "rootfs.aot")), "modules": modules},
+          open(os.path.join(out, "rootfs.aot.json"), "w"), indent=1)' "$out"
+else
+    printf '%s\n' 'build_web: no Node (NODE): no code made ahead of time, the page interprets everything'
+fi
+cp "$runtime/embed/web/index.html" "$runtime/embed/web/page.mjs" "$runtime/embed/web/worker.mjs" \
+    "$runtime/embed/web/translator.mjs" "$runtime/embed/web/store.mjs" "$runtime/embed/js/vmia.mjs" \
+    "$runtime/embed/js/net.mjs" "$out/"
+mkdir -p "$out/wisp"
+cp "$runtime/embed/wisp/client.mjs" "$runtime/embed/wisp/protocol.mjs" "$out/wisp/"
+mkdir -p "$out/vendor/xterm"
+cp "$runtime/third_party/xterm/xterm.mjs" "$runtime/third_party/xterm/xterm.css" \
+    "$runtime/third_party/xterm/addon-fit.mjs" "$runtime/third_party/xterm/LICENSE" \
+    "$runtime/third_party/xterm/LICENSE-addon-fit" "$out/vendor/xterm/"
+printf 'build_web: %s (vmia.wasm %s KiB, rootfs.pack %s KiB)\n' "$out" \
+    "$(($(wc -c <"$out/vmia.wasm") / 1024))" "$(($(wc -c <"$out/rootfs.pack") / 1024))"

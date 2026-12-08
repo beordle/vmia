@@ -60,10 +60,14 @@ int (*start)(void (*run)(void *argument), void *argument);
 
 设置、删除定时器的系统调用改完表就 `kernel_cond_signal` 叫醒它重算。线程第一次有定时器启动时才起；进程结束（`kernel_timers_release`）时置停止标志、叫醒、等它退出。
 
+**M:1 下没有线程。**进程由 M:1 调度器运行时（`KernelProcess.sched`，`36-scheduler.md`），驱动定时器的是调度器时间队列里的一个条目（`KernelTimers.due`）：设置定时器的系统调用把条目放在"现在"，条目在两个时间片之间触发，投递到期的信号，再按最早的到期时间把自己放回队列；没有在跑的定时器就不放回。到期计算和投递（`post_due_locked`：`expire_locked` 加 `post_all`）是两种模型共用的同一份，差别只在怎么等：线程用 `kernel_cond_wait_ns` 睡，条目由调度器在空闲时把最近的截止时间交给宿主的 `idle`。选哪种由进程有没有调度器决定，即由宿主的能力决定（`kernel_sched_model`），不是两份语义。一个进程里的 fork 子进程沿用父进程的调度器（`kernel_process_fork_state`）。进程内的子进程结束时（`kernel_inprocess_end`）`kernel_timers_end` 停下驱动并释放 `KernelTimers`，两种模型都一样。
+
 到期：
 
 1. 在锁内算出这次到期要发的信号（目标、siginfo），更新 `expires`（周期定时器跳过已错过的周期，把错过的次数加进 `overrun`，与 Linux 的 `hrtimer_forward` 相同）；
 2. 放锁，取 `KSYS_LOCK_SIGNAL`（线程有一个只属于它的 `KernelTask`，`process` 指向本进程，与 Linux worker 的 SIGIO 监视线程一样），投递，放锁。
+
+每个定时器有一个设置代数（`Timer.arming`）：`timer_create`、`timer_settime`、`setitimer`、`timer_delete`、exec 各加一。第 2 步在定时器锁下核对代数再投递，所以在第 1 步和第 2 步之间被停止、重设或删除的定时器不会再投递；Linux 在定时器自己的锁下投递，没有这个间隙。POSIX 定时器的信号带着代数（siginfo 的内部字段 `timer_arming`，对应 Linux 的 `si_sys_private`）。取信号时（`kernel_timer_taken`：信号递送、`sigtimedwait`、读 signalfd），代数不是定时器当前的就丢弃再取下一个。和 Linux 6.18 一样：重设或删除之后，旧信号仍出现在 `sigpending` 里，但没人取得到。
 
 投递在 core 里完成（`kernel_signal_post`），不经宿主的 `send_signal`：信号是本进程内核产生的，和 `SIGCHLD`（`kernel_signal_post_child`）一样由 core 挑接收线程——进程级的给第一个不屏蔽它的线程，都屏蔽就给第一个；`SIGEV_THREAD_ID` 给那个线程，线程已不在则丢弃。打断线程用已有的 `HostThread.interrupt`。
 
@@ -80,7 +84,7 @@ int (*start)(void (*run)(void *argument), void *argument);
 | `fork` | 子进程没有定时器 | 宿主的 fork 复制了内存（Linux worker）：`kernel_timers_forked` 清空，线程不存在了；新开进程的宿主（Windows）本来就是空的 |
 | vfork 子进程 | 独立的进程（`CLONE_VM` 而无 `CLONE_THREAD`），开始时没有定时器，可以自己设，`execve` 时 `ITIMER_REAL` 保留，退出时全部删除 | 子进程有自己的 `KernelProcess`，也就有自己的 `KernelTimers`，和父进程互不影响。它的定时器线程跑在借用的宿主进程（父进程的）里，信号经 `kernel_signal_post` 投给子进程、打断它借用的线程。父进程收回线程时（`kernel_vfork_join`）由 `kernel_timers_end` 停下定时器线程并等它结束、释放 `KernelTimers`：等待期间放开调用者的锁（`kernel_block_begin`），因为定时器线程可能正等这些锁来投递。子进程成为宿主进程时（`kernel_vfork_become`）`kernel_timers_move` 把它的定时器交给新宿主进程的 `KernelProcess`（宿主 fork 后没有线程，有在跑的就重新起一个），链上外层的和其他线程的 vfork 子进程的副本由 `kernel_timers_forget` 释放。`execve` 走交接记录时 `ITIMER_REAL` 随记录走；Linux worker 退回到宿主 fork 再原地 exec 时，宿主 fork 按 fork 语义清了定时器（`kernel_signal_on_fork`），所以 worker 在 fork 前导出、`become_child_process` 后导入（与交接记录同一对函数）。guest 测试 smoke.c `timers-vfork`、`timers-vfork-signal`、`timers-vfork-exit` |
 | `execve` | `ITIMER_REAL` 保留（剩余时间和周期），POSIX 定时器删除，`ITIMER_VIRTUAL`、`ITIMER_PROF` 保留 | `kernel_timers_on_exec` 删 POSIX 定时器；换 worker 的 exec 把 itimer 的剩余时间和周期写进交接记录（`HANDOFF_PROCESS`），新 worker 重新启动它们 |
-| 退出 | 全部删除 | `kernel_timers_release` |
+| 退出 | 全部删除 | `kernel_timers_release`；宿主进程还在的进程内子进程再 `kernel_timers_end` 释放（M:1 下从时间队列取下条目） |
 | 快照 | — | 暂不记录（见第 4 节） |
 
 ### 2.5 CPU 时间定时器
@@ -101,10 +105,10 @@ int (*start)(void (*run)(void *argument), void *argument);
 | `setitimer` | 38 / 103 | `MMR` | 旧值同 `getitimer`；`it_value` 为 0 停止；`it_interval` 规整到微秒 |
 | `alarm` | 37 / — | `MMR` | `setitimer(ITIMER_REAL)` 的秒数形式，返回值按 Linux `alarm_setitimer` 取整 |
 | `timer_create` | 222 / 107 | `SIGNAL` | `sevp` 为空时 `SIGEV_SIGNAL`、`SIGALRM`、`si_value` 为编号；`SIGEV_THREAD_ID` 的线程须是本进程的，否则 `EINVAL` |
-| `timer_settime` | 223 / 110 | `SIGNAL` | `TIMER_ABSTIME`；旧值；清 `queued` 和 `overrun` |
+| `timer_settime` | 223 / 110 | `SIGNAL` | `TIMER_ABSTIME`；旧值；清 `queued` 和 `overrun`；旧设置投递的信号在取出时丢弃 |
 | `timer_gettime` | 224 / 108 | `SIGNAL` | 剩余时间（已过期的一次性定时器为 0） |
 | `timer_getoverrun` | 225 / 109 | `SIGNAL` | `last_overrun`，上限 `DELAYTIMER_MAX`（`INT_MAX`） |
-| `timer_delete` | 226 / 111 | `SIGNAL` | 已投递的信号留在队列里，按 Linux |
+| `timer_delete` | 226 / 111 | `SIGNAL` | 已投递的信号留在队列里（`sigpending` 看得到），取出时丢弃，按 Linux |
 
 各宿主原来的 `GUEST_ITIMER` 操作、`KernelRealItimer` 和它的实现（`host/posix/interval_timer.c`、`host/win32/interval_timer.c`）删除：core 直接回答。`getrusage`、`times` 仍按宿主的用量（`GuestHost.usage`）在 core 回答，不变。
 

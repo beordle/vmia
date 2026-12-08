@@ -2,7 +2,7 @@
 
 #include "core/task/remote.h"
 
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/event/kernel_lock.h"
 #include "core/instance/instance.h"
 #include "core/mm/mm.h"

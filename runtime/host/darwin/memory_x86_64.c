@@ -8,7 +8,7 @@
 #include <sys/mman.h>
 
 #include "darwin_file.h"
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/task/task.h"
 
 static int protection(unsigned access) {

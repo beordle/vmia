@@ -14,6 +14,7 @@
 #include "core/guest.h"
 #include "core/host.h"
 #include "core/event/kernel_lock.h"
+#include "core/event/park.h"
 #include "core/perf/perf.h"
 #include "core/task/signal.h"
 #include "core/task/clock.h"
@@ -108,7 +109,8 @@ typedef struct KernelProcess {
     // Job control, on a host that leaves stops to the kernel (HostProc.job_stopped;
     // core/task/sys_signal.c, "Stops"): the signal the process is stopped by (0 while it runs), set
     // when a stop is continued until the continue is reported, the SIGCONTs it got so far, and
-    // that count when each stop signal (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) was last sent.
+    // that count when each stop signal (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) was last sent; the
+    // stop signals it got so far, and that count when a SIGCONT was last sent.
     _Atomic uint32_t job_stop;
     _Atomic uint32_t job_continued;
     // The stop signal reported to the process table and the host, once every thread parked (0
@@ -116,11 +118,18 @@ typedef struct KernelProcess {
     _Atomic uint32_t stop_reported;
     _Atomic uint32_t continues;
     _Atomic uint32_t stop_sent[4];
+    _Atomic uint32_t stops;
+    _Atomic uint32_t continue_sent;
     // The locks its system calls take (core/event/kernel_lock.h). Zeroed, they are in
     // KERNEL_LOCKS_HOST mode: the worker locks for itself.
     KernelLocks locks;
     // Its timers (core/task/timer.h): ITIMER_REAL and the POSIX timers, from their first use.
     struct KernelTimers *timers;
+    // The scheduler that runs its threads, all on one host thread (M:1, core/sched/sched.h), whose
+    // time queue then drives its timers; NULL where each thread has a host thread of its own (1:1),
+    // and the timers one too. The worker sets it for the processes it makes; a fork child in the
+    // same host process has its parent's (kernel_process_fork_state).
+    struct KernelSched *sched;
     // A guest process that ends while its host process goes on (refactor/22-single-process.md,
     // section 15; HostProc.end_alone): its wait status with KERNEL_PROCESS_END_SET once its end is
     // asked for (kernel_process_end_request), and whether its threads were told
@@ -178,6 +187,13 @@ typedef struct KernelTask {
     // kernel_task_interrupt wakes; a spin lock keeps it alive meanwhile.
     struct KernelThreadBlocker *sleeping;
     _Atomic uint32_t sleeping_lock;
+    // The call of this thread's that waits without sleeping where it found it had to
+    // (core/event/park.h); zero until its first park.
+    KernelPark park;
+    // The scheduler that runs this thread with others on one host thread (M:1, core/sched/sched.h):
+    // a call that parks returns to it rather than waiting where it is. NULL where the thread has a
+    // host thread of its own and waits in place (1:1, every native host).
+    struct KernelSchedThread *sched;
     // The next thread of the process (KernelProcess.tasks).
     struct KernelTask *next_task;
     // Another thread's execve ends this one (kernel_exec_end_threads): the dispatcher, or the
@@ -187,6 +203,20 @@ typedef struct KernelTask {
     // Stopped for a snapshot, with its registers in `regs` (kernel_signal_park). Under the
     // process lock.
     int parked;
+    // A signal-delivery-stop the thread is in (core/task/ptrace.h): delivery stopped there and
+    // returned to the host, which asks kernel_signal_hold, and goes on from where it stopped once
+    // the tracer restarts the thread. `stopped` and `syscall` (what orig_rax shows, as the tracer
+    // left it) are ptrace.c's; the rest is where delivery goes on (core/task/sys_signal.c): a
+    // forced signal's (kernel_signal_fault) or deliver's, with its system call `number`, whether it
+    // was `interrupted` and how it restarts (GuestRestart). Only the thread itself reads or writes it.
+    struct {
+        int stopped;
+        int64_t syscall;
+        int forced;
+        uint64_t number;
+        int interrupted;
+        int restart;
+    } trace_stop;
     // The process's locks this thread holds (KERNEL_HELD_* of core/event/kernel_lock.h), the ones it
     // let go of for the sleep it is in, and how deeply kernel_block_begin calls nest. Only the
     // thread itself reads or writes them.
@@ -230,6 +260,9 @@ typedef struct KernelTask {
 
 // Pending signals for this thread or its process that the thread does not block.
 uint64_t kernel_signal_deliverable(const KernelTask *task);
+// Whether `task` is to end: another thread's execve or exit marked it (KernelTask.exiting), or
+// SIGKILL is pending for it. What ends a killable wait (Linux's fatal_signal_pending).
+int kernel_signal_fatal_pending(const KernelTask *task);
 
 // The task whose system call this host thread runs (Linux's `current`): set as each call enters
 // core/ (linux_*_syscall), for what is not handed the task, such as a signalfd's read.

@@ -2,7 +2,8 @@
 // fork, exit, wait, reparenting, process groups, sessions and controlling terminals.
 
 #include "core/instance/process_table.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
+#include "core/event/park.h"
 #include "core/host_sync.h"
 
 #include <string.h>
@@ -1391,6 +1392,19 @@ void kernel_ptable_hangup(KernelProcessTable *table, uint32_t terminal) {
     unlock(table);
 }
 
+void kernel_ptable_hangup_session(KernelProcessTable *table, uint32_t terminal) {
+    if (!terminal || !table) return;
+    lock(table);
+    const KernelPidTerminal *bound = bound_terminal(table->records, terminal);
+    int32_t leader = bound ? bound->sid : 0;
+    hangup(table->records, terminal);
+    unlock(table);
+    if (leader <= 0) return;
+    const LinuxSignalfdSiginfo hup = {.ssi_signo = 1, .ssi_code = SI_KERNEL_}, cont = {.ssi_signo = 18, .ssi_code = SI_KERNEL_};
+    kernel_ptable_queue_signal(table, leader, 0, &hup);
+    kernel_ptable_queue_signal(table, leader, 0, &cont);
+}
+
 // Sends `signal` from the kernel to every live process of group `pgid`: a pass takes the pids of a
 // batch of records under the lock, and queues once it is released.
 static void signal_group(KernelProcessTable *table, int32_t pgid, int signal) {
@@ -2247,6 +2261,13 @@ int32_t kernel_ptable_wait_once(KernelProcessTable *table, int32_t caller, int32
     return look(table, caller, kernel_wait4_selector(pid), options, out, NULL, events, NULL);
 }
 
+// The parked wait's sleep (KernelParkWordWait): the host's, which has no deadline of its own.
+static int park_wait(void *context, struct KernelTask *task, _Atomic uint32_t *events, uint32_t seen, int64_t deadline_ns) {
+    (void)deadline_ns;
+    KernelProcessTable *table = context;
+    return table->host->wait(table->context, task, events, seen);
+}
+
 int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, int32_t caller, KernelWaitSelector selector,
                            int options, KernelWaitResult *out) {
     int interrupted = 0;
@@ -2275,6 +2296,10 @@ int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, i
         // table once after that interrupt before returning it to the guest.
         if (interrupted) return -LINUX_EINTR;
         if (!table->host || !table->host->wait) return -LINUX_ECHILD; // nothing to sleep on
+        // Where the call may, it parks on the word (core/event/park.h) and looks again when it
+        // runs again; a signal then is the next look's to see.
+        if (task && kernel_park_may(task))
+            return (int32_t)kernel_park_hold_word(task, park_wait, table, events, seen, -1);
         int error = table->host->wait(table->context, task, events, seen);
         if (error && error != -LINUX_EINTR) return error;
         interrupted = (error == -LINUX_EINTR);
@@ -2428,10 +2453,10 @@ int kernel_ptable_queue_signal(KernelProcessTable *table, int32_t pid, int32_t t
     if (process && process->state == KERNEL_PID_ZOMBIE) error = 1; // as if it arrived and was dropped
     KernelQueuedSignals *list = process ? &records->queued_lists[process - records->records] : NULL;
     // As Linux's prepare_signal decides as a signal is sent: a SIGCONT discards the stops still
-    // on their way. A stop does not discard a SIGCONT before it, as Linux's does: Linux continues
-    // the process as the SIGCONT is sent, and only its siginfo goes, while here the SIGCONT
-    // continues the process only as it is taken (kernel_signal_post). Without it, a process still
-    // in the stop the SIGCONT ended would take the new stop as the old one, and never report it.
+    // on their way. A stop keeps the SIGCONTs before it: a SIGCONT continues the process as it
+    // arrives (core/task/sys_signal.c, "Stops"), which Linux does as it is sent, so the stop that
+    // follows it in the queue must find the process continued; the receiver drops the SIGCONT's
+    // delivery instead (stale_continue). What was sent last wins.
     if (!error && signal == LINUX_SIGCONT) {
         uint32_t *link = &list->head, previous = 0;
         while (*link) {

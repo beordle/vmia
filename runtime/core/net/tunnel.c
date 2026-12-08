@@ -1,7 +1,7 @@
 // The proxy handshake, whichever the proxy speaks (tunnel.h).
 
 #include "tunnel.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 
 // The two machines' wants are in the same order as the tunnel's.
 _Static_assert(KERNEL_SOCKS5_WRITE == (int)KERNEL_TUNNEL_WRITE && KERNEL_SOCKS5_READ == (int)KERNEL_TUNNEL_READ &&
@@ -13,13 +13,17 @@ _Static_assert(KERNEL_HTTP_CONNECT_WRITE == (int)KERNEL_TUNNEL_WRITE &&
                    KERNEL_HTTP_CONNECT_FAILED == (int)KERNEL_TUNNEL_FAILED,
                "HTTP CONNECT wants");
 
-static int is_http(const KernelTunnel *tunnel) { return tunnel->kind == KERNEL_PROXY_HTTP; }
+// HTTP's machine, and a Wisp relay's, which has no bytes of its own: the host opened the stream to
+// the destination (KernelHostNet.connect_relay), so it starts done, and fails only when told.
+static int is_http(const KernelTunnel *tunnel) { return tunnel->kind != KERNEL_PROXY_SOCKS5; }
 
 void kernel_tunnel_start(KernelTunnel *tunnel, const KernelEgressProxy *proxy, KernelSocks5Command command,
                          const KernelNetEndpoint *destination) {
     tunnel->kind = proxy->kind;
     if (!is_http(tunnel)) {
         kernel_socks5_start(&tunnel->socks, proxy, command, destination);
+    } else if (command == KERNEL_SOCKS5_CONNECT && proxy->kind == KERNEL_PROXY_WISP) {
+        tunnel->http = (KernelHttpConnect){.want = KERNEL_HTTP_CONNECT_DONE};
     } else if (command == KERNEL_SOCKS5_CONNECT) {
         kernel_http_connect_start(&tunnel->http, proxy, destination);
     } else {

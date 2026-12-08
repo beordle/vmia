@@ -1,0 +1,484 @@
+// The embedder of vmia.wasm (runtime/tools/build_wasm.sh; refactor/34-wasm.md, sections 4 and 13):
+// instantiates the module, gives it the little of WASI it imports, hands it root file system
+// images, and runs an instance a step at a time from the event loop, which it never blocks.
+//
+// Only what every JavaScript host has is used here: WebAssembly, performance, crypto and timers,
+// so the same file serves a page and Node. Where the bytes come from and where output goes is the
+// caller's: node.mjs is the command line for Node.
+//
+//   const vmia = await Vmia.load(wasmBytes, {stdout: bytes => ..., stderr: bytes => ...});
+//   vmia.image('alpine', packBytes);                 // an ELFROOT pack (tools/pack_rootfs.py)
+//   const status = await vmia.run(['run', 'alpine', '/bin/busybox', 'sh', '-c', 'ls / | wc -l']);
+//
+// run resolves with the instance's exit status: the guest's, 125 when vmia could not start it, 2
+// for a command line it does not understand, as `vmia run` exits. stdin(bytes) and stdinEnd() feed
+// the guest's standard input while it runs; without them it reads end of file once stdinEnd is
+// called (run calls it when the caller set no `stdin: true`).
+//
+// A terminal (refactor/39-terminals.md, section 4): with `terminal: {cols, rows}` the guest's
+// standard streams are a pseudo-terminal of that size (`vmia run -t --tty-size COLSxROWS`), its
+// controlling terminal. input(bytes) is what is typed or pasted at it (^C, ^D and the rest work
+// as the guest's terminal modes say), stdout gets the screen's bytes, and resize(cols, rows)
+// tells the guest the window's new size (SIGWINCH):
+//
+//   const running = vmia.run(['run', '-w', '/root', 'alpine', '/bin/sh', '-l'], {terminal: {cols: 80, rows: 24}});
+//   vmia.input(new TextEncoder().encode('ls\r'));
+//   vmia.resize(100, 30);
+//
+// Code made ahead of time (refactor/39-aot.md, sections 6 and 10): aot(index, load) hands the
+// module an image of modules (vmia-aot-build --target wasm32) and the function that gets one of its
+// modules by name (the hex SHA-256 of its bytes): its bytes, a WebAssembly.Module, or a promise of
+// either, when a block of it is about to run; before run or while it runs. aotProfile() is the
+// profile `--debug aot-profile` (or aotRecord()) recorded, for vmia-aot-build. The same translator
+// is in the module: aotPending() gives what the interpreter ran of a region, aotBuild(request)
+// translates it into one more image (in another instance of the module, which runs nothing), and
+// aot() hands that to the instance that ran it, retire() the image it replaces. Where images and
+// modules are kept between runs is the embedder's (embed/web/store.mjs in a page), keyed by
+// translator() and the modules' digests.
+//
+//   const pending = vmia.aotPending();                 // in the instance that runs
+//   const built = translatorVmia.aotBuild(pending);    // anywhere: {index, modules: [{name, bytes}]}
+//   vmia.aot(built.index, name => built.modules.find(m => m.name === name).bytes);
+//
+// The network (refactor/40-wisp.md): with `network` in load's second argument (a WispNetwork,
+// runtime/embed/wisp/client.mjs), what `--egress wss://RELAY/` sends out goes through that relay
+// (net.mjs wires it); without it nothing leaves the instance.
+import {netImports} from './net.mjs';
+
+const STEP_WAIT = -1n; // instance_step (core/instance/launch.h): nothing to do until an event
+const STEP_DONE = -2n; // the instance ended
+const SLICE_NS = 20_000_000n; // how long one step may run before the event loop has its turn
+
+// The module through which vmia.wasm calls a block of a module made ahead of time: call(function,
+// context, fuel) is call_indirect of the blocks' table, (i32 context, i32 fuel) -> i32 (the
+// imports "vmia" "aot_call" and "vmia" "table"; runtime/arch/ir/wasm.h).
+const AOT_TRAMPOLINE = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x0e, 0x02, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x01, 0x7f, // types
+  0x02, 0x10, 0x01, 0x04, 0x76, 0x6d, 0x69, 0x61, 0x05, 0x74, 0x61, 0x62, 0x6c, 0x65, 0x01, 0x70, 0x00, 0x00, // import
+  0x03, 0x02, 0x01, 0x01, // one function of type 1
+  0x07, 0x08, 0x01, 0x04, 0x63, 0x61, 0x6c, 0x6c, 0x00, 0x00, // export "call"
+  0x0a, 0x0d, 0x01, 0x0b, 0x00, 0x20, 0x01, 0x20, 0x02, 0x20, 0x00, 0x11, 0x00, 0x00, 0x0b, // its code
+]);
+
+// Bytes as lower-case hex: the name of a module, a digest.
+const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+
+// WASI errno values (wasi_snapshot_preview1).
+const ESUCCESS = 0, EBADF = 8, EINVAL = 28, ESPIPE = 70;
+
+class Exit extends Error {
+  constructor(code) {
+    super(`exit ${code}`);
+    this.code = code;
+  }
+}
+
+// The event loop's next turn, as soon as it can be had: setImmediate where there is one (Node), a
+// message to ourselves elsewhere (a page clamps setTimeout(0) to 4 ms after a few nestings).
+const nextTurn = (() => {
+  if (typeof setImmediate === 'function') return () => new Promise(resolve => setImmediate(resolve));
+  if (typeof MessageChannel === 'function') {
+    const channel = new MessageChannel();
+    const waiting = [];
+    channel.port1.onmessage = () => waiting.shift()?.();
+    return () => new Promise(resolve => { waiting.push(resolve); channel.port2.postMessage(0); });
+  }
+  return () => new Promise(resolve => setTimeout(resolve, 0));
+})();
+
+// Nanoseconds since the page or the process started, on the monotonic clock the module reads.
+const monotonicNs = () => BigInt(Math.round(performance.now() * 1e6));
+const realtimeNs = () => BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6));
+
+export class Vmia {
+  // `module`: a WebAssembly.Module or the bytes of vmia.wasm. `output.stdout` and `output.stderr`
+  // take a Uint8Array each time the module writes (the guest's standard output and error, and
+  // vmia's own messages on the latter); the array is the caller's to keep.
+  static async load(module, output = {}) {
+    const vmia = new Vmia(output);
+    const compiled = module instanceof WebAssembly.Module ? module : await WebAssembly.compile(module);
+    // The blocks' table: slot 0 is no block (arch/ir/wasm.h, IrWasmJump).
+    vmia.#table = new WebAssembly.Table({element: 'anyfunc', initial: 1});
+    const trampoline = await WebAssembly.instantiate(AOT_TRAMPOLINE, {vmia: {table: vmia.#table}});
+    const imports = {wasi_snapshot_preview1: vmia.#wasi(), vmia: {
+      aot_load: (number, sha256, functions, image) => vmia.#aotLoad(number, sha256, functions, image),
+      aot_call: trampoline.instance.exports.call,
+      ...netImports(output.network, () => vmia.#exports.memory.buffer, () => vmia.#poke()),
+    }};
+    const instance = await WebAssembly.instantiate(compiled, imports);
+    vmia.#exports = instance.exports;
+    vmia.#exports._initialize();
+    return vmia;
+  }
+
+  #exports;
+  #output;
+  #table; // the blocks of the modules made ahead of time
+  #aotLoaders = []; // aot()'s loads, by image
+  #started = false;
+  #wake = null; // resolves the wait of a step that had nothing to do
+  #input = []; // standard input not yet taken
+  #inputEnded = false; // no more comes
+  #inputClosed = false; // and the module was told so
+  #size = null; // the terminal's size, when it changed before the instance started
+
+  constructor(output) {
+    this.#output = output;
+  }
+
+  #bytes() { return new Uint8Array(this.#exports.memory.buffer); }
+  #view() { return new DataView(this.#exports.memory.buffer); }
+
+  // A copy of `bytes` in the module's memory, which the module keeps.
+  #copyIn(bytes) {
+    const at = this.#exports.vmia_alloc(bytes.length);
+    if (!at) throw new Error('vmia: no memory in the module');
+    this.#bytes().set(bytes, at);
+    return at;
+  }
+
+  #string(text) {
+    return this.#copyIn(new TextEncoder().encode(text + '\0'));
+  }
+
+  // The root file system image `name`: `vmia run NAME ...` runs in it.
+  image(name, bytes) {
+    const at = this.#copyIn(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+    if (this.#exports.vmia_image(this.#string(name), at, bytes.byteLength ?? bytes.length))
+      throw new Error('vmia: no memory for the image');
+  }
+
+  // An image of modules made ahead of time (`index`, its bytes: vmia-aot-build --target wasm32, or
+  // aotBuild's) and `load(name)`, which gives the module of that name (the hex SHA-256 of its bytes)
+  // when a block of it is about to run: its bytes (a Uint8Array), a WebAssembly.Module, or a promise
+  // of either. Before run or while it runs: a block in an image handed over later runs as its code
+  // from then on. The image's number (for retire and aotModules), or -1 when the module does not take
+  // it (made by another build: it says why on stderr, and interprets).
+  aot(index, load) {
+    const bytes = index instanceof Uint8Array ? index : new Uint8Array(index);
+    const number = this.#exports.vmia_aot_index(this.#copyIn(bytes), bytes.length);
+    if (number >= 0) this.#aotLoaders[number] = load;
+    return number;
+  }
+
+  // Image `number` is replaced by one that has all of its blocks (aotBuild's of more of a region):
+  // nothing more is looked up in it.
+  retire(number) {
+    this.#exports.vmia_aot_retire(number);
+    delete this.#aotLoaders[number];
+  }
+
+  // The modules of image `number`: [{name, functions}], to fetch them before they are asked for.
+  aotModules(number) {
+    const at = this.#exports.vmia_alloc(32), modules = [];
+    for (let m = 0; ; ++m) {
+      const functions = this.#exports.vmia_aot_module(number, m, at);
+      if (functions < 0n) break;
+      modules.push({name: hex(this.#bytes().subarray(at, at + 32)), functions: Number(functions)});
+    }
+    this.#exports.vmia_free(at);
+    return modules;
+  }
+
+  // The digest of this build's translator, hex: what every image it takes was made by, and what an
+  // embedder keys the images and modules it keeps by (with their content's digests).
+  translator() {
+    const at = this.#exports.vmia_alloc(32);
+    this.#exports.vmia_aot_translator(at);
+    const digest = hex(this.#bytes().subarray(at, at + 32));
+    this.#exports.vmia_free(at);
+    return digest;
+  }
+
+  // How many blocks ran in the images' code (`aot`) and in the interpreter (`interpreted`), how
+  // many modules were put to use, and how many blocks the profile has (`recorded`).
+  aotCounts() {
+    const at = this.#exports.vmia_alloc(32);
+    this.#exports.vmia_aot_counts(at);
+    const view = this.#view();
+    const counts = {aot: view.getBigUint64(at, true), interpreted: view.getBigUint64(at + 8, true),
+      modules: view.getBigUint64(at + 16, true), recorded: view.getBigUint64(at + 24, true)};
+    this.#exports.vmia_free(at);
+    return Object.fromEntries(Object.entries(counts).map(([k, v]) => [k, Number(v)]));
+  }
+
+  // Records, from now on, the blocks the interpreter runs that no image has (as `run --debug
+  // aot-profile`): for aotProfile, and for aotPending.
+  aotRecord() {
+    this.#exports.vmia_aot_record();
+  }
+
+  // The profile of the blocks the interpreter ran that no image had (aotRecord, or `run --debug
+  // aot-profile ...`), as text: vmia-aot-build's input.
+  aotProfile() {
+    const size = this.#exports.vmia_aot_profile(0, 0);
+    const at = this.#exports.vmia_alloc(size + 1);
+    this.#exports.vmia_aot_profile(at, size + 1);
+    const text = new TextDecoder().decode(this.#bytes().subarray(at, at + size));
+    this.#exports.vmia_free(at);
+    return text;
+  }
+
+  // What to have translated next (refactor/39-aot.md, section 10): the region with the most blocks
+  // recorded since the last call, if it has `atLeast` of them, as {region, profile, bytes, cpu}:
+  // the profile's line that names the region (a key for it), the profile of those blocks, the
+  // region's bytes as the guest maps them, and the CPU baseline: aotBuild's request. null when none.
+  aotPending(atLeast = 1) {
+    const out = this.#exports.vmia_alloc(24);
+    try {
+      if (!this.#exports.vmia_aot_pending(out, atLeast)) return null;
+      const view = this.#view();
+      const word = i => view.getUint32(out + 4 * i, true);
+      const memory = this.#bytes();
+      const profile = new TextDecoder().decode(memory.subarray(word(0), word(0) + word(1)));
+      this.#exports.vmia_free(word(0));
+      const bytes = new Uint8Array(word(4));
+      bytes.set(memory.subarray(word(2), word(2) + Math.min(word(3), word(4))));
+      const cpuEnd = memory.indexOf(0, word(5));
+      const cpu = new TextDecoder().decode(memory.subarray(word(5), cpuEnd));
+      return {region: profile.split('\n').find(line => line.startsWith('region ')), profile, bytes, cpu};
+    } finally {
+      this.#exports.vmia_free(out);
+    }
+  }
+
+  // Translates in this module, with the translator vmia-aot-build has, `request.profile` (text, of
+  // one region: aotPending's, several joined) of the region whose bytes are `request.bytes`, for
+  // `request.cpu`: {index, modules: [{name, bytes}], units, translated, refused}, an image for aot().
+  // The module need not run anything; a page has one in a worker of its own do this. Throws when
+  // nothing could be made.
+  aotBuild(request) {
+    const text = new TextEncoder().encode(request.profile);
+    const profile = this.#copyIn(text), bytes = this.#copyIn(request.bytes);
+    const cpu = request.cpu ? this.#string(request.cpu) : 0;
+    const built = this.#exports.vmia_aot_build(profile, text.length, bytes, request.bytes.length, cpu);
+    this.#exports.vmia_free(profile);
+    this.#exports.vmia_free(bytes);
+    if (cpu) this.#exports.vmia_free(cpu);
+    if (!built) throw new Error('vmia: no memory for the translation');
+    const view = this.#view(), memory = this.#bytes();
+    const word = i => view.getUint32(built + 4 * i, true);
+    try {
+      if (word(7)) throw new Error(`vmia: ${new TextDecoder().decode(memory.subarray(word(7), memory.indexOf(0, word(7))))}`);
+      const modules = [];
+      for (let m = 0; m < word(2); ++m) {
+        const at = word(3) + 40 * m;
+        const start = view.getUint32(at + 32, true), size = view.getUint32(at + 36, true);
+        modules.push({name: hex(memory.subarray(at, at + 32)), bytes: memory.slice(start, start + size)});
+      }
+      return {index: memory.slice(word(0), word(0) + word(1)), modules, units: word(4), translated: word(5),
+        refused: word(6)};
+    } finally {
+      this.#exports.vmia_aot_build_free(built);
+    }
+  }
+
+  // The import "aot_load": module `number` of image `image`, whose name is the SHA-256 at `sha256`,
+  // of `functions` blocks, into the blocks' table. Where its first block went, or 0 when it comes
+  // later (vmia_aot_ready), or -1.
+  #aotLoad(number, sha256, functions, image) {
+    const load = this.#aotLoaders[image];
+    if (!load) return -1;
+    const name = hex(this.#bytes().subarray(sha256, sha256 + 32));
+    const imports = base => ({vmia: {
+      memory: this.#exports.memory, table: this.#table,
+      base: new WebAssembly.Global({value: 'i32', mutable: false}, base),
+      helper: this.#exports.vmia_aot_helper, op: this.#exports.vmia_aot_op,
+    }});
+    // Instantiated at once where that is allowed (not on a page's main thread, for a large module).
+    const place = compiled => {
+      const base = this.#table.grow(functions);
+      try {
+        new WebAssembly.Instance(compiled, imports(base));
+        return base;
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+        return WebAssembly.instantiate(compiled, imports(base)).then(() => base);
+      }
+    };
+    const ready = base => this.#exports.vmia_aot_ready(number, base);
+    const later = got => Promise.resolve(got)
+      .then(got => got instanceof WebAssembly.Module ? got : WebAssembly.compile(got))
+      .then(place)
+      .then(ready, () => ready(0));
+    try {
+      const got = load(name);
+      if (got instanceof WebAssembly.Module || got instanceof Uint8Array) {
+        try {
+          const base = place(got instanceof WebAssembly.Module ? got : new WebAssembly.Module(got));
+          if (typeof base === 'number') return base;
+          base.then(ready, () => ready(0));
+          return 0;
+        } catch (error) {
+          if (!(error instanceof RangeError)) return -1; // compiling at once is not allowed here
+        }
+      }
+      later(got);
+      return 0;
+    } catch {
+      return -1;
+    }
+  }
+
+  // Standard input for the guest; taken as the guest reads it.
+  stdin(bytes) {
+    if (this.#inputEnded) return;
+    this.#input.push(bytes);
+    this.#poke();
+  }
+
+  // What is typed at the terminal (run's `terminal`): taken as the guest's terminal takes it.
+  input(bytes) {
+    this.stdin(bytes);
+  }
+
+  // The terminal's new size, in character cells.
+  resize(cols, rows) {
+    if (!(cols > 0 && rows > 0)) return;
+    if (!this.#started) {
+      this.#size = {cols, rows};
+      return;
+    }
+    this.#exports.vmia_resize(cols, rows);
+    this.#poke();
+  }
+
+  stdinEnd() {
+    this.#inputEnded = true;
+    this.#poke();
+  }
+
+  #poke() {
+    const wake = this.#wake;
+    this.#wake = null;
+    wake?.();
+  }
+
+  // Hands the module what of standard input it takes now: whether it took anything, or heard of
+  // the end.
+  #feedInput() {
+    let moved = false;
+    while (this.#input.length) {
+      const chunk = this.#input[0];
+      const at = this.#copyIn(chunk);
+      const taken = this.#exports.vmia_stdin(at, chunk.length);
+      this.#exports.vmia_free(at);
+      if (taken < 0) { // nobody reads it any more
+        this.#input = [];
+        this.#inputEnded = this.#inputClosed = true;
+        return moved;
+      }
+      moved ||= taken > 0;
+      if (taken < chunk.length) {
+        this.#input[0] = chunk.subarray(taken);
+        return moved;
+      }
+      this.#input.shift();
+    }
+    if (this.#inputEnded && !this.#inputClosed) {
+      this.#exports.vmia_stdin_end();
+      this.#inputClosed = true;
+      moved = true;
+    }
+    return moved;
+  }
+
+  // Runs `vmia ARGS...` (`run IMAGE PROGRAM [ARG...]` with run's options) to its end. One instance
+  // per module. `options.stdin`: the caller feeds standard input (stdin, stdinEnd); else the guest
+  // reads end of file.
+  async run(args, options = {}) {
+    if (this.#started) throw new Error('vmia: one instance per module');
+    this.#started = true;
+    let words = ['vmia', ...args];
+    const size = options.terminal && (this.#size ?? options.terminal);
+    if (size) {
+      // The command's options, after its name: -t, and the terminal's size.
+      const cols = Math.max(1, Math.floor(size.cols || 80)), rows = Math.max(1, Math.floor(size.rows || 24));
+      words = ['vmia', args[0], '-t', '--tty-size', `${cols}x${rows}`, ...args.slice(1)];
+    } else if (!options.stdin) {
+      this.#inputEnded = true;
+    }
+    const argv = this.#exports.vmia_alloc(4 * words.length + 4);
+    words.forEach((word, i) => this.#view().setUint32(argv + 4 * i, this.#string(word), true));
+    this.#view().setUint32(argv + 4 * words.length, 0, true);
+    const started = this.#exports.vmia_main(words.length, argv);
+    if (started) return started;
+    const status = this.#exports.vmia_alloc(4);
+    for (;;) {
+      this.#feedInput();
+      const next = this.#exports.vmia_step(SLICE_NS, status);
+      if (next === STEP_DONE) return this.#view().getInt32(status, true);
+      if (next === 0n) {
+        await nextTurn();
+        continue;
+      }
+      // A reader that drained the pipe during the step takes more now.
+      if (this.#feedInput()) continue;
+      // Nothing to do until standard input comes, or the deadline (on the monotonic clock) passes.
+      await new Promise(resolve => {
+        this.#wake = resolve;
+        if (next !== STEP_WAIT) {
+          const ms = Number(next - monotonicNs()) / 1e6;
+          setTimeout(() => this.#poke(), Math.max(0, Math.ceil(ms)));
+        }
+      });
+    }
+  }
+
+  // The part of WASI preview 1 the module imports: its standard streams, clocks, random bytes and
+  // exit. It has no files of the host's, and no environment.
+  #wasi() {
+    const vmia = this;
+    const write = (fd, iovs, count, written) => {
+      const sink = fd === 1 ? vmia.#output.stdout : fd === 2 ? vmia.#output.stderr : undefined;
+      if (fd !== 1 && fd !== 2) return EBADF;
+      const view = vmia.#view();
+      let total = 0;
+      for (let i = 0; i < count; ++i) {
+        const base = view.getUint32(iovs + 8 * i, true), length = view.getUint32(iovs + 8 * i + 4, true);
+        if (length && sink) sink(vmia.#bytes().slice(base, base + length));
+        total += length;
+      }
+      view.setUint32(written, total, true);
+      return ESUCCESS;
+    };
+    return {
+      fd_write: write,
+      fd_close: () => ESUCCESS,
+      fd_seek: () => ESPIPE,
+      // Standard streams are character devices that cannot seek: wasi-libc then buffers by line.
+      fd_fdstat_get(fd, out) {
+        if (fd > 2) return EBADF;
+        const view = vmia.#view();
+        view.setUint8(out, 2); // __WASI_FILETYPE_CHARACTER_DEVICE
+        view.setUint16(out + 2, 0, true);
+        view.setBigUint64(out + 8, 0n, true);
+        view.setBigUint64(out + 16, 0n, true);
+        return ESUCCESS;
+      },
+      environ_sizes_get(count, size) {
+        vmia.#view().setUint32(count, 0, true);
+        vmia.#view().setUint32(size, 0, true);
+        return ESUCCESS;
+      },
+      environ_get: () => ESUCCESS,
+      // 0 realtime, 1 monotonic, 2 and 3 the process's and the thread's CPU time, which the module
+      // only uses as clocks that move forward (host/wasm/host_sync.c).
+      clock_time_get(id, precision, out) {
+        if (id > 3) return EINVAL;
+        vmia.#view().setBigUint64(out, id === 0 ? realtimeNs() : monotonicNs(), true);
+        return ESUCCESS;
+      },
+      random_get(at, length) {
+        // getRandomValues fills at most 64 KiB at a time.
+        for (let done = 0; done < length; done += 65536)
+          crypto.getRandomValues(new Uint8Array(vmia.#exports.memory.buffer, at + done, Math.min(65536, length - done)));
+        return ESUCCESS;
+      },
+      proc_exit(code) {
+        throw new Exit(code);
+      },
+    };
+  }
+}

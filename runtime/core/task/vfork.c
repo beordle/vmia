@@ -1,6 +1,6 @@
 #include "core/task/vfork.h"
 #include "core/task/seccomp.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 #include "core/task/sys_task.h"

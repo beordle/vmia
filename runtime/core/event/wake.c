@@ -3,6 +3,10 @@
 #include "core/event/wake.h"
 #include "core/fd/fd_events.h"
 
+#include "core/host_sync.h" // the clocks
+#include "core/task/task.h"
+
+#include <stddef.h>
 #include <string.h>
 
 enum {
@@ -35,6 +39,10 @@ void kernel_wake_set_self(KernelWake *wake, int32_t pid, int64_t host) {
 }
 
 void kernel_wake_destroy(KernelWake *wake) {
+    if (wake->sched) {
+        kernel_sched_watch_cancel(wake->sched, &wake->relay_watch);
+        kernel_sched_timer_cancel(wake->sched, &wake->relay_timer);
+    }
     int index = atomic_load(&wake->doorbell);
     if (index >= 0 && wake->area) {
         int32_t pid = wake->pid;
@@ -115,20 +123,57 @@ static void fan_out(KernelWake *wake, const KernelWakePoint *point, int index) {
     }
 }
 
+// What the relay does each time it wakes: the signals queued for the host process's processes, the
+// queues of the watches that moved, the service. How long until the service is to run again (ms),
+// or -1.
+static int relay_pass(KernelWake *wake, int index) {
+    if (wake->receive) wake->receive(wake->receive_context);
+    fan_out(wake, NULL, index);
+    return wake->service ? wake->service(wake->service_context) : -1;
+}
+
 static void relay_main(void *argument) {
     KernelWake *wake = argument;
     int index = atomic_load(&wake->doorbell);
     KernelWakeDoorbell *bell = &wake->area->doorbells[index];
     for (;;) {
         uint32_t seen = atomic_load(&bell->ring);
-        if (wake->receive) wake->receive(wake->receive_context);
-        fan_out(wake, NULL, index);
-        int timeout = wake->service ? wake->service(wake->service_context) : -1;
+        int timeout = relay_pass(wake, index);
         atomic_store(&bell->sleeping, 1);
         if (atomic_load(&bell->ring) == seen) wake->host->wait(wake->context, &bell->ring, seen, timeout);
         atomic_store(&bell->sleeping, 0);
     }
 }
+
+// The relay under M:1 (kernel_wake_use_sched): one pass, between two slices, with no task of the
+// slice's current; then the watch again from the ring it saw, and the service's time.
+static void relay_moved(KernelSchedWatch *watch);
+static void relay_due(KernelSchedTimer *timer);
+
+static void relay_sched(KernelWake *wake) {
+    int index = atomic_load(&wake->doorbell);
+    KernelWakeDoorbell *bell = &wake->area->doorbells[index];
+    KernelTask *caller = kernel_current;
+    kernel_current = NULL;
+    uint32_t seen = atomic_load(&bell->ring);
+    int timeout = relay_pass(wake, index);
+    kernel_current = caller;
+    kernel_sched_watch_add(wake->sched, &wake->relay_watch, &bell->ring, seen, relay_moved);
+    if (timeout >= 0)
+        kernel_sched_timer_add(wake->sched, &wake->relay_timer, kernel_clock_monotonic_ns() + (int64_t)timeout * 1000000,
+                               relay_due);
+    else kernel_sched_timer_cancel(wake->sched, &wake->relay_timer);
+}
+
+static void relay_moved(KernelSchedWatch *watch) {
+    relay_sched((KernelWake *)((char *)watch - offsetof(KernelWake, relay_watch)));
+}
+
+static void relay_due(KernelSchedTimer *timer) {
+    relay_sched((KernelWake *)((char *)timer - offsetof(KernelWake, relay_timer)));
+}
+
+void kernel_wake_use_sched(KernelWake *wake, KernelSched *sched) { wake->sched = sched; }
 
 // This process's doorbell, taken at its first arm, with the relay that listens to it.
 static int doorbell(KernelWake *wake) {
@@ -157,7 +202,12 @@ static int doorbell(KernelWake *wake) {
         bell->host = record.host;
         atomic_store(&bell->sleeping, 0);
         atomic_store(&wake->doorbell, index);
-        if (!wake->relay && wake->host && wake->host->thread && wake->host->wait) {
+        if (!wake->relay && wake->sched) {
+            // Its first pass at the next step: the watch sees a ring other than the one it has.
+            uint32_t ring = atomic_load(&bell->ring);
+            kernel_sched_watch_add(wake->sched, &wake->relay_watch, &bell->ring, ring - 1, relay_moved);
+            wake->relay = 1;
+        } else if (!wake->relay && wake->host && wake->host->thread && wake->host->wait) {
             wake->relay_start = (KernelWakeThread){relay_main, wake};
             wake->relay = !wake->host->thread(wake->context, &wake->relay_start);
         }

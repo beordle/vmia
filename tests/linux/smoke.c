@@ -3271,10 +3271,9 @@ static void check_timers(void) {
     usleep(60000);
     overrun = overrun && wait_signal_info(SIGRTMIN, 2, &info) && info.si_overrun > 10 &&
               syscall(SYS_timer_getoverrun, id) == info.si_overrun;
+    // Stopped: one it posted since may still show in sigpending, but Linux drops it when taken.
     timer_arm(id, 0, 0, 0);
-    sigset_t pending;
-    sigpending(&pending);
-    report("posix-timer-overrun", overrun && !sigismember(&pending, SIGRTMIN), "one signal, si_overrun the rest");
+    report("posix-timer-overrun", overrun && !wait_signal_info(SIGRTMIN, 0, &info), "one signal, si_overrun the rest");
 
     // timer_delete: no more expiries; the id is no timer then.
     timer_arm(id, 0, 5000000, 0);

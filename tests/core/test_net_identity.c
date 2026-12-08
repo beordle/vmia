@@ -2,7 +2,7 @@
 // identity"): the same addresses through each of the ways the kernel tells them.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "net/identity.h"
 
 #include <stdlib.h>

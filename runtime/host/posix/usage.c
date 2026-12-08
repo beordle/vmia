@@ -1,7 +1,7 @@
 // A POSIX host's resource usage (usage.h).
 
 #include "host/posix/usage.h"
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 
 #include <errno.h>
 

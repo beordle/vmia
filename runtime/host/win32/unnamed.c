@@ -12,7 +12,7 @@
 // with the link), and the attributes that made it a staging file with it.
 
 #include "core/host_unnamed.h"
-#include "core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "core/fs/namecodec.h"
 #include "nt.h"
 
