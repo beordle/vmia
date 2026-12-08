@@ -167,6 +167,12 @@ WKWebView）按页面碰过的内存结束页面（"此网页已刷新，因为�
 482 → 159 MiB，`md5sum /bin/busybox` 418 → 105 MiB。降下来的主要是实例共享状态不再被 `calloc` 整块写零（314 MiB，
 其中 pipe 池 128 MiB、loopback/unix 数据 80 MiB、wasm 用不到的共享翻译索引 32 MiB）。
 
+- **长住的堆也要有上限**：堆里留得最多的是解释器的块缓存（每块几 KiB：IR 和它的准备形式）。块只留它填满的数组
+  （`ir_block_fit`），缓存有字节预算（每进程 8 MiB，按代淘汰，37-ir.md 的"块缓存"）。`sh -l -c 'ls / | wc -l'` 堆峰值时存活的
+  45.1 → 29.0 MiB；apk 跑完线性内存的非零页 101 → 44 MiB。另外两处不再整块写：exec 读镜像里的程序时直接看镜像里的字节
+  （imagefs 的 `KernelFileOps.view`，原来每次 exec 复制一份 busybox），内置的 tmpfs（`/tmp`、`/dev/shm`）初始化时就挂在
+  实例的共享存储上（`kernel_builtin_init` 的 `instance`），不再先 `calloc` 一个私有存储再丢掉。
+
 **没做到的是真正的退还**：碰过的页留在窗口里，只能给下一个进程用；同时活着的进程多，窗口就多（每个 128 MiB 地址，
 碰过多少算多少）。真正的退还要第 4.1 节的形状：每个进程一块自己的 `WebAssembly.Memory`，进程结束整块丢掉，浏览器
 回收；加上第 4.4 节的软件页保护，guest 页经表映射到池里任意一页，munmap 和 `MADV_DONTNEED` 才能把页还回池子，

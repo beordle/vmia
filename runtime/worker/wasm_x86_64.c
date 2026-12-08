@@ -106,6 +106,10 @@
 enum {
     SLICE_BLOCKS = 4096,   // the most blocks of guest code a thread runs in one slice
     CACHE_BITS = 14,       // a process keeps 2^14 blocks, by guest address
+    // What a process's interpreted blocks hold at most (arch/ir/ir_cache.h): the memory never
+    // shrinks, and apk's blocks alone came to 38 MiB without one. 4, 8 and 16 MiB ran apk, a
+    // shell loop and awk as fast as no limit (refactor/34-wasm.md, section 4.5.1).
+    CACHE_BUDGET = 8 << 20,
     JUMP_SLOTS = 1 << 12,  // a process's jump cache of blocks made ahead of time (IrWasmJump)
     XSAVE_BYTES = 512 + 64, // the legacy area and the XSAVE header: x87 and SSE
     XSAVE_X87_SSE = 3,
@@ -1286,7 +1290,7 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     kernel_process_exec(task, &prepared.exec);
     wasm_space_reset(&self->space);
     ir_cache_destroy(&self->cache);
-    int no_cache = ir_cache_init(&self->cache, CACHE_BITS);
+    int no_cache = ir_cache_init(&self->cache, CACHE_BITS, CACHE_BUDGET);
     guest_fd_close_on_exec(&self->files);
     kernel_signal_on_exec(task);
     t->clear_child_tid = 0;
@@ -1314,7 +1318,7 @@ static WasmProcess *make_process(void) {
     WasmProcess *self = calloc(1, sizeof(*self));
     if (!self) return NULL;
     if (wasm_space_init(&self->space, guest_abi_x86_64.page_size) ||
-        ir_cache_init(&self->cache, CACHE_BITS) || aot_process_init(self)) {
+        ir_cache_init(&self->cache, CACHE_BITS, CACHE_BUDGET) || aot_process_init(self)) {
         aot_process_destroy(self);
         ir_cache_destroy(&self->cache);
         wasm_space_destroy(&self->space);

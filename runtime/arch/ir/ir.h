@@ -236,6 +236,11 @@ void ir_block_init(IrBlock *b, const IrGuest *guest);
 void ir_block_destroy(IrBlock *b);
 // Empties the block for a new one at `pc`, keeping its memory.
 void ir_block_reset(IrBlock *b, uint64_t pc);
+// Gives back the room the block's operations and instructions do not fill (what lifting grew by
+// doubling): for a block that is kept rather than lifted into again.
+void ir_block_fit(IrBlock *b);
+// The memory the block holds besides its own structure: its arrays, as large as they have room.
+size_t ir_block_bytes(const IrBlock *b);
 
 const char *ir_type_name(IrType ty);
 const char *ir_opcode_name(IrOpcode op);

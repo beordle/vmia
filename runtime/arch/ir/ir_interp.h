@@ -93,6 +93,10 @@ void ir_interp_destroy(IrInterp *in);
 // used again), which refers to `b` from then on. 0, or -1 without memory.
 int ir_interp_prepare(IrInterpCode *code, const IrBlock *b);
 void ir_interp_code_destroy(IrInterpCode *code);
+// Gives back the room a prepared block does not fill, as ir_block_fit: for one that is kept.
+void ir_interp_code_fit(IrInterpCode *code);
+// The memory a prepared block holds besides its own structure, as ir_block_bytes.
+size_t ir_interp_code_bytes(const IrInterpCode *code);
 
 // Runs a prepared block against `state` (of the layout b->guest) and `mem`. 0, or -1 when the
 // interpreter's memory for the block cannot be had (nothing ran).
