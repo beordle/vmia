@@ -114,11 +114,8 @@ void darwin_guest_set_settings(const DarwinGuestSettings *settings);
 // (kernel_signal_from_terminal, without a terminal to test the foreground group by). From any
 // thread, and from a signal handler.
 void darwin_guest_terminal_signal(int signal);
-// The worker has a checkpoint channel (process.h, WORKER_CHECKPOINT_FD): the process keeps to what a
-// snapshot can hold (no fork, its standard streams as files a snapshot records, a named CPU
-// baseline), whichever memory it is in (window_memory.h). Set once, before darwin_guest_init.
-void darwin_guest_set_checkpointable(void);
-int darwin_guest_checkpointable(void);
+// A snapshot of the process (fixed_native.c), in whichever memory it is (window_memory.h) but the
+// host's own: what this part of the worker records and restores.
 void darwin_guest_checkpoint_save(KernelSnapshotSave *save);
 void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore);
 int darwin_guest_checkpoint_restored(void);

@@ -8,8 +8,8 @@
 // which Rosetta runs, is its own worker.
 //
 // An instance with a name answers at STATE_DIR/run/NAME (host/posix/control.h) from a thread of
-// this process: `stop`, `snapshot` of a first process started with --debug checkpointable (the
-// worker's checkpoint gate, process.h), and the simulated camera.
+// this process: `stop`, `exec`, `snapshot` of its first process (the worker's checkpoint gate,
+// process.h), and the simulated camera.
 
 #include "checkpoint_channel.h"
 #include "instance.h"
@@ -23,7 +23,6 @@
 #include "core/errno_map.h"
 #include "core/instance/control.h"
 #include "core/instance/launch.h"
-#include "core/util/debug_options.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -44,12 +43,6 @@
 #include <unistd.h>
 
 extern char **environ;
-
-const DebugOptionInfo darwin_launch_debug_options[] = {
-    {"checkpointable", NULL,
-     "with --name: the first process can be snapshotted (vmia snapshot), and makes no other process"},
-    {NULL, NULL, NULL},
-};
 
 static int fail(const char *format, ...) {
     va_list arguments;
@@ -98,11 +91,15 @@ static int worker_path(char worker[PATH_MAX]) {
 #endif
 }
 
-// ---- A first process that can be snapshotted --------------------------------------------------------
+// ---- Snapshots of the first process -----------------------------------------------------------------
 //
-// The worker freezes the guest when it reads CHECKPOINT_SAVE on its gate, sends the image through
-// the stream (checkpoint_channel.h), takes this side's status of it, and says CHECKPOINT_READY on the
-// gate; then CHECKPOINT_COMMIT ends it, CHECKPOINT_ABORT lets it go on. The control thread asks and
+// The first process of an instance with a name has the gate and the stream (process.h), where the
+// worker takes snapshots (instance_host.snapshot). The worker freezes the guest when it reads
+// CHECKPOINT_SAVE (or CHECKPOINT_SAVE_SAME_CPU) on its gate, sends the image through the stream
+// (checkpoint_channel.h), takes this side's status of it, and says CHECKPOINT_READY on the gate; then
+// CHECKPOINT_COMMIT ends it, CHECKPOINT_ABORT lets it go on. A snapshot it cannot take ends the
+// stream with CHECKPOINT_STREAM_CANCEL and why: the process is not one a snapshot holds (core says
+// which: another process in the instance, a program at fixed addresses, ...), and goes on. The control thread asks and
 // carries the image to the client (take); the thread that waits for the member answers READY
 // (publish), once the client has said whether the instance ends (resume).
 
@@ -118,13 +115,12 @@ typedef struct {
 static int take_snapshot(void *host, int same_cpu,
                          int (*emit)(void *context, const void *data, size_t size), void *context, char *message,
                          size_t capacity) {
-    (void)same_cpu; // a Darwin worker that can be snapshotted shows a named baseline only
     Checkpoint *checkpoint = host;
     if (!checkpoint) {
-        snprintf(message, capacity, "on macOS a snapshot needs the instance started with --debug checkpointable");
+        snprintf(message, capacity, "this vmia's worker takes no snapshots");
         return -LINUX_ENOTSUP;
     }
-    const char save = CHECKPOINT_SAVE;
+    const char save = same_cpu ? CHECKPOINT_SAVE_SAME_CPU : CHECKPOINT_SAVE;
     if (checkpoint_channel_send(checkpoint->gate, &save, 1)) {
         snprintf(message, capacity, "the instance's first process has ended");
         return -LINUX_ESRCH;
@@ -145,7 +141,13 @@ static int take_snapshot(void *host, int same_cpu,
         }
     }
     if (length == CHECKPOINT_STREAM_CANCEL) {
-        snprintf(message, capacity, "the guest cannot be snapshotted now: the worker said why on its standard error");
+        char why[CHECKPOINT_REASON_MAX + 1] = "";
+        uint32_t size;
+        if (checkpoint_channel_read(checkpoint->stream, &size, sizeof(size)) || size > CHECKPOINT_REASON_MAX ||
+            checkpoint_channel_read(checkpoint->stream, why, size))
+            return -LINUX_EPIPE;
+        why[size] = 0;
+        snprintf(message, capacity, "%s", why);
         return -LINUX_EAGAIN;
     }
     const uint32_t status = error || !emitted ? EIO : 0;
@@ -206,7 +208,7 @@ typedef struct {
     int wake[2]; // written when the instance has ended: the thread returns
     const RunSpec *spec;    // the run's: what an exec'd process has of the instance's settings
     const char *supervisor; // the instance's control socket (instance.h)
-    Checkpoint *checkpoint; // NULL unless the first process can be snapshotted
+    Checkpoint *checkpoint; // the first process's snapshots; NULL where the worker takes none
     pthread_t thread;
     // The exec'd processes still running, each waited for by a thread of its own (exec_command).
     pthread_mutex_t lock;
@@ -275,10 +277,6 @@ static void *run_exec(void *opaque) {
 // run's other settings (member_record).
 static int exec_command(void *host, const ControlStream *stream, char *message, size_t capacity) {
     Channel *channel = host;
-    if (channel->checkpoint) {
-        snprintf(message, capacity, "an instance started with --debug checkpointable makes no other process");
-        return -LINUX_ENOTSUP;
-    }
     Exec *exec = calloc(1, sizeof(*exec));
     if (!exec) return -LINUX_ENOMEM;
     *exec = (Exec){.channel = channel, .client = -1, .streams = {-1, -1, -1}};
@@ -525,8 +523,6 @@ static void terminal_end(Terminal *terminal) {
 // Whether macOS can start `spec` beyond what instance_host says. NULL, or why not.
 static const char *unsupported(const RunSpec *spec) {
     if (spec->restore && spec->argv.count) return "a restore takes no program";
-    if (debug_option("checkpointable") && (!spec->name || spec->restore))
-        return "--debug checkpointable needs --name, and a program to start";
     return NULL;
 }
 
@@ -572,7 +568,7 @@ int instance_run(const RunSpec *spec) {
     Checkpoint checkpoint = {.gate = -1, .stream = -1, .lock = PTHREAD_MUTEX_INITIALIZER,
                              .decided = PTHREAD_COND_INITIALIZER};
     const WorkerCheckpointPublisher publisher = {.publish = publish_snapshot, .context = &checkpoint};
-    InstanceCheckpoint member = {.image = -1, .worker_gate = -1, .launcher_gate = -1};
+    InstanceCheckpoint member = {.restore = -1, .stream = -1, .worker_gate = -1, .launcher_gate = -1};
     Channel channel = {.name = {.listener = -1, .directory = -1}, .wake = {-1, -1}, .spec = spec,
                        .lock = PTHREAD_MUTEX_INITIALIZER, .idle = PTHREAD_COND_INITIALIZER};
     int serving = 0;
@@ -583,8 +579,9 @@ int instance_run(const RunSpec *spec) {
             fail("cannot open the snapshot %s: %s", spec->restore, strerror(errno));
             goto done;
         }
-        member.image = image;
-    } else if (debug_option("checkpointable")) {
+        member.restore = image;
+    }
+    if (spec->name && instance_host.snapshot) {
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, gate) || socketpair(AF_UNIX, SOCK_STREAM, 0, stream)) {
             fail("cannot make the checkpoint channel: %s", strerror(errno));
             goto done;
@@ -598,8 +595,10 @@ int instance_run(const RunSpec *spec) {
         setsockopt(stream[0], SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
         checkpoint.gate = gate[0];
         checkpoint.stream = stream[0];
-        member = (InstanceCheckpoint){.image = stream[1], .worker_gate = gate[1], .launcher_gate = gate[0],
-                                      .publisher = &publisher};
+        member.stream = stream[1];
+        member.worker_gate = gate[1];
+        member.launcher_gate = gate[0];
+        member.publisher = &publisher;
         channel.checkpoint = &checkpoint;
     }
     if (spec->name && posix_control_listen(spec->state_dir, spec->name, &channel.name, message, sizeof(message))) {

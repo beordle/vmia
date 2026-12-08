@@ -365,9 +365,11 @@ static const char *const one_sandbox[] = {"none", NULL};
 static const char *const two_sandboxes[] = {"appcontainer", "none", NULL};
 // A host with nothing a host may lack, and one with all of it.
 static const RunHost bare_host = {.platform = "linux/amd64", .sandboxes = one_sandbox};
+static const RunHost snapshot_host = {.platform = "linux/amd64", .sandboxes = one_sandbox, .snapshot = true};
 static const RunHost full_host = {
     .platform = "linux/amd64", .sandboxes = two_sandboxes, .empty_root = true,
     .cache_policy = true, .publish = true, .detach = true, .gui = true, .audio = true, .serial = true,
+    .snapshot = true,
 };
 
 // What run_spec_check says of the command line `line` on `host`: "" when the host can start it.
@@ -395,7 +397,9 @@ static void test_host(void) {
     CHECK_HOST(parse("run", "--root", "/srv", "/bin/true", NULL), &bare_host, "");
     CHECK_HOST(parse("run", "--sandbox", "none", "--platform", "linux/amd64", "--root", "/srv", "/bin/true", NULL),
                &bare_host, "");
-    CHECK_HOST(parse("restore", "--root", "/srv", "app.snap", NULL), &bare_host, "");
+    CHECK_HOST(parse("restore", "--root", "/srv", "app.snap", NULL), &snapshot_host, "");
+    CHECK_HOST(parse("restore", "--root", "/srv", "app.snap", NULL), &bare_host,
+               "vmia restore: is not available on this host yet");
     // What a host may lack is refused by the setting's name, the same on every host.
     CHECK_HOST(parse("run", "-d", "--root", "/srv", "/bin/true", NULL), &bare_host, "-d: is not available on this host yet");
     CHECK_HOST(parse("run", "-p", "80:80", "--root", "/srv", "/bin/true", NULL), &bare_host, "-p: is not available");
@@ -419,7 +423,7 @@ static void test_host(void) {
     CHECK_HOST(parse("run", "scratch", "/t/program", NULL), &bare_host, "scratch: this vmia carries no images yet");
     CHECK_HOST(parse("run", "alpine", "/bin/true", NULL), &full_host, "alpine: this vmia carries no images yet");
     CHECK_HOST(parse("restore", "app.snap", NULL), &full_host, "");
-    CHECK_HOST(parse("restore", "app.snap", NULL), &bare_host, "a restore needs the root");
+    CHECK_HOST(parse("restore", "app.snap", NULL), &snapshot_host, "a restore needs the root");
     // A program: a snapshot has its own, an empty root has none.
     CHECK_HOST(parse("run", "scratch", NULL), &full_host, "name the program");
 

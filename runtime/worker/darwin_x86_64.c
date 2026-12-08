@@ -18,6 +18,7 @@
 #include "../abi/guest_abi.h"
 #include "../core/errno_map.h"
 #include "core/instance/launch.h"
+#include "core/util/debug_options.h"
 #include "engine/shadow/x86_64.h"
 #include "core/task/cred.h"
 #include "core/task/signal.h"
@@ -354,15 +355,13 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
 
 // ---- The process's first program ----------------------------------------------------------------
 
-// The debugging switches (core/util/debug_options.h): the engine's, its host's, and those vmia reads
-// as it starts an instance (launch.c).
+// The debugging switches (core/util/debug_options.h): the engine's and its host's.
 static const DebugOptionInfo worker_debug_options[] = {
     {"shadow-trace", NULL, "report what the engine translates"},
     {"compat-trace", NULL, "with 32-bit code (a build with VMIA_X86_COMPAT_UNICORN): report what it runs"},
     {NULL, NULL, NULL},
 };
-const DebugOptionInfo *const instance_debug_options[] = {x86_shadow_debug_options, worker_debug_options,
-                                                         darwin_launch_debug_options, NULL};
+const DebugOptionInfo *const instance_debug_options[] = {x86_shadow_debug_options, worker_debug_options, NULL};
 // Rosetta's process has no App Sandbox: the worker is this executable itself.
 static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .serial = true,

@@ -8,11 +8,15 @@
 // (section 15) has one like its creator's (darwin_space_init_like):
 //
 // - the host's own memory (darwin_space_init): guest addresses are the host's, and the guest's
-//   memory is outside core/mm (darwin_guest.c's own calls). No checkpoint, no --debug window;
+//   memory is outside core/mm (darwin_guest.c's own calls). No snapshot, no --debug window. Where a
+//   fixed-address program runs without a window: its addresses are low, where macOS keeps its own;
 // - the checkpoint reservation (darwin_space_init_reserved): 8 GiB at 0x8000000000, where guest
 //   addresses are the host's (an identity window, which translated code needs no conversion for).
-//   What a checkpointed guest without --debug window runs in. It is at one address on every Mac, so
-//   that a snapshot's addresses are the same everywhere: a host process has at most one;
+//   Where a position-independent program runs without --debug window, so that it can be
+//   snapshotted. It is at one address on every Mac, so that a snapshot's addresses are the same
+//   everywhere: a host process has at most one.
+//   Which of these two a process is in follows its program (darwin_space_fit), at its start and at
+//   each execve;
 // - a linear guest window (darwin_space_init_linear) and a chunked one (darwin_space_init_chunked,
 //   arch/window.h; core/mm/guest_window.h), as host/linux/window_memory.c's on Linux: the window's
 //   reservation (mach_vm_map, no access and no memory), the guest's mappings put in it with
@@ -67,6 +71,11 @@ int darwin_space_init_reserved(DarwinGuestSpace *space, size_t page_size);
 // an arena of `arena` bytes, where what the kernel places goes. 0, or a negative Linux errno.
 int darwin_space_init_linear(DarwinGuestSpace *space, size_t page_size, uint64_t size);
 int darwin_space_init_chunked(DarwinGuestSpace *space, size_t page_size, unsigned shift, uint64_t arena);
+// The space, empty (a process's start, or an execve once the old program is gone), made fit for a
+// program at fixed addresses (`fixed`) or not: without a window, a fixed program goes in the host's
+// own memory (the reservation, if the space had it, is let go of), any other in the reservation,
+// where it can be, else in the host's own memory too. A window holds either as it is.
+void darwin_space_fit(DarwinGuestSpace *space, int fixed);
 // An empty window of the kind and size of `model`'s, for a guest process the host process makes
 // (refactor/22-single-process.md, section 15). 0, or a negative Linux errno (-LINUX_ENOTSUP for
 // the host's own memory or the checkpoint reservation, of which there is one).

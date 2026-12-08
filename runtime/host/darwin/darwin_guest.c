@@ -783,20 +783,14 @@ static int mount_file_systems(void) {
 
 int darwin_guest_chdir(const char *path) { return kernel_files_chdir(&root.kernel_files, path); }
 
-static int checkpointable;
-
-void darwin_guest_set_checkpointable(void) { checkpointable = 1; }
-
-int darwin_guest_checkpointable(void) { return checkpointable; }
-
-// The worker's standard streams, or the ones it gave (darwin_guest_set_settings), are the guest's; a
-// closed one stays closed.
+// The worker's standard streams, or the ones it gave (darwin_guest_set_settings), are the guest's,
+// as files a snapshot records as those streams (darwin_standard_file); a closed one stays closed.
 static int install_standard_streams(void) {
     for (int fd = 0; fd < 3; ++fd) {
         int host = given ? given->streams[fd] : fd;
         if (host < 0 || fcntl(host, F_GETFD) < 0) continue;
         GuestFdResource stream;
-        int error = checkpointable ? darwin_standard_file(host, &stream) : darwin_stream_file(host, &stream);
+        int error = darwin_standard_file(host, fd, &stream);
         if (error || guest_fd_install(&root.files, fd, stream, 0) < 0) return -1;
     }
     return 0;
@@ -1975,7 +1969,6 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     case GUEST_MEMFD_CREATE: return memfd_create_guest(args[0], args[1]);
     case GUEST_BRK: return (int64_t)current()->brk;
     case GUEST_FORK: {
-        if (checkpointable) return -LINUX_ENOTSUP;
         // A copy of the process: core runs a vfork as one here (GuestHost.clone_fs_vfork).
         const uint64_t fork_flags = KERNEL_CLONE_PARENT_SETTID | KERNEL_CLONE_CHILD_SETTID |
                                     KERNEL_CLONE_CHILD_CLEARTID | KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID |

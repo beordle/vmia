@@ -23,7 +23,7 @@ int worker_checkpoint_answer(int channel, const WorkerCheckpointPublisher *publi
     return count == 1 ? 0 : count < 0 ? errno : EIO;
 }
 
-int worker_spawn(pid_t *pid, const char *worker, int broker, int lifetime, int start, int checkpoint,
+int worker_spawn(pid_t *pid, const char *worker, int broker, int lifetime, int start, int restore, int checkpoint,
                  int checkpoint_control, int ready, const int streams[3]) {
     posix_spawnattr_t attributes;
     posix_spawn_file_actions_t actions;
@@ -43,7 +43,7 @@ int worker_spawn(pid_t *pid, const char *worker, int broker, int lifetime, int s
     if (!error) error = posix_spawnattr_setpgroup(&attributes, 0);
     if (!error) error = posix_spawnattr_setflags(&attributes, flags);
     const int sources[WORKER_FIRST_FREE_FD] = {streams[0], streams[1], streams[2], broker, lifetime,
-                                              checkpoint, checkpoint_control, start, ready};
+                                              checkpoint, checkpoint_control, start, ready, restore};
     int copies[WORKER_FIRST_FREE_FD];
     for (int fd = 0; fd < WORKER_FIRST_FREE_FD; ++fd) copies[fd] = -1;
     for (int target = 0; !error && target < WORKER_FIRST_FREE_FD; ++target) {

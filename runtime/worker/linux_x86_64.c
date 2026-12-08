@@ -2189,7 +2189,7 @@ const DebugOptionInfo *const instance_debug_options[] = {
 static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {
     .platform = "linux/amd64", .sandboxes = sandboxes, .cache_policy = true, .publish = true, .detach = true,
-    .exec = true, .serial = true,
+    .exec = true, .serial = true, .snapshot = true,
 };
 
 // The worker is a fork of this process (host/linux/zygote.h), never this executable started anew.

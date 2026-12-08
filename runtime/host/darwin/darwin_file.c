@@ -645,9 +645,7 @@ int darwin_stream_file(int fd, GuestFdResource *out) {
     return wrap(fd, NULL, GUEST_FILE_STREAM, out);
 }
 
-int darwin_standard_file(int stream, GuestFdResource *out) {
-    int fd = fcntl(stream, F_DUPFD_CLOEXEC, WORKER_FIRST_FREE_FD);
-    if (fd < 0) return failure();
+int darwin_standard_file(int fd, int stream, GuestFdResource *out) {
     int error = darwin_stream_file(fd, out);
     if (!error) ((DarwinFile *)out->metadata)->standard = stream;
     return error;
@@ -681,7 +679,10 @@ static int restore_standard(KernelSnapshotRestore *restore, uint32_t version, Sn
     KernelSnapshotHostStream stream;
     int error = kernel_snapshot_get_host_stream(in, version, &stream);
     if (error) return error;
-    error = darwin_standard_file((int)stream.stream, out);
+    // The restored worker's own stream stays: each guest file of it has a copy.
+    int fd = stream.stream <= 2 ? fcntl((int)stream.stream, F_DUPFD_CLOEXEC, WORKER_FIRST_FREE_FD) : -1;
+    if (fd < 0) return stream.stream <= 2 ? failure() : -LINUX_EINVAL;
+    error = darwin_standard_file(fd, (int)stream.stream, out);
     if (!error) {
         error = file_set_flags(out->metadata, stream.flags);
         if (error) guest_resource_close(*out);
