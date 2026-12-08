@@ -12,7 +12,9 @@
 // fetches nor translates them again; the images the page made before of what ran here; and what
 // the interpreter runs now that none of them has, which another worker (translator.mjs) translates
 // a region at a time, and which this instance takes as soon as it comes back. The page's query
-// `?aot=off` runs everything in the interpreter (`--debug aot=off`), to compare.
+// `?aot=off` runs everything in the interpreter (`--debug aot=off`), to compare; `?preload=off` takes
+// the images but compiles a module only when a block of it is about to run (vmia.mjs, aot), not all
+// of them before the shell starts; `?translate=off` starts no translator.
 import {Vmia} from './vmia.mjs';
 import {AotStore} from './store.mjs';
 import {WispNetwork} from './wisp/client.mjs';
@@ -54,6 +56,10 @@ async function fetchJson(name) {
   return response.ok ? response.json() : null;
 }
 
+// A step of the start, for the page's trail (page.mjs): `replace` takes the place of the last
+// `running:` step.
+const trail = (text, replace = false) => postMessage({type: 'trail', text, replace});
+
 const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 
 // What happened to the code made ahead of time, for the page (and the test, tests/web).
@@ -76,8 +82,12 @@ function moduleLoader(store, url) {
     const kept = await store?.module(name).catch(() => undefined);
     if (kept) {
       ++aot.modules.fromStore;
-      return kept.module instanceof WebAssembly.Module ? kept.module : WebAssembly.compile(kept.bytes);
+      trail(`module ${name.slice(0, 8)} from the store (${kept.module instanceof WebAssembly.Module ? 'compiled' : `${kept.bytes.length} bytes`})`);
+      const module = kept.module instanceof WebAssembly.Module ? kept.module : await WebAssembly.compile(kept.bytes);
+      trail(`module ${name.slice(0, 8)} compiled`);
+      return module;
     }
+    trail(`module ${name.slice(0, 8)} fetched`);
     const response = await fetch(url(name));
     if (!response.ok) throw new Error(`${name}: ${response.status}`);
     // Compiled as it comes where the server says it is WebAssembly; the bytes are kept too.
@@ -88,6 +98,7 @@ function moduleLoader(store, url) {
     if (crypto.subtle && hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))) !== name)
       throw new Error(`${name}: not the module of that digest`);
     const module = streamed ?? await WebAssembly.compile(bytes);
+    trail(`module ${name.slice(0, 8)} compiled (${bytes.length} bytes)`);
     ++aot.modules.fetched;
     store?.putModule(name, bytes, module).catch(() => {});
     return module;
@@ -118,20 +129,26 @@ onmessage = async ({data}) => {
   try {
     const began = performance.now();
     aot.enabled = data.aot !== 'off';
+    aot.preload = data.preload !== 'off';
+    aot.translate = data.translate !== 'off';
     // The pack comes while vmia.wasm is compiled and the code made ahead of time is taken.
     let pack = fetchBytes('rootfs.pack', 'the root file system');
     const manifest = aot.enabled ? fetchJson('rootfs.aot.json').catch(() => null) : null;
     const wasm = await fetchBytes('vmia.wasm', 'vmia.wasm').then(bytes => WebAssembly.compile(bytes));
+    trail('vmia.wasm compiled');
     vmia = await Vmia.load(wasm, {
       stdout: bytes => postMessage({type: 'output', bytes}, [bytes.buffer]),
       stderr: bytes => postMessage({type: 'output', bytes}, [bytes.buffer]),
       network: data.wisp ? new WispNetwork() : undefined,
     });
     const taking = aot.enabled ? takeImages(wasm, manifest) : null;
+    trail('vmia.wasm instantiated');
     vmia.image('rootfs', await pack);
+    trail('root file system in');
     // The module keeps its own copy: this one would live as long as the shell does (the await below).
     pack = null;
     const images = await taking;
+    if (aot.enabled) trail(`code made ahead of time taken: ${aot.modules.fromStore + aot.modules.fetched} modules, ${aot.modules.failed} failed`);
     let size = {cols: data.cols, rows: data.rows};
     for (const message of early.splice(0)) {
       if (message.type === 'resize') size = {cols: message.cols, rows: message.rows};
@@ -140,8 +157,9 @@ onmessage = async ({data}) => {
     const egress = data.wisp ? ['--egress', data.wisp, ...(data.dns ? ['--dns', data.dns] : [])] : [];
     const args = ['run', ...egress, ...(aot.enabled ? [] : ['--debug', 'aot=off']), '-w', '/root', 'rootfs', '/bin/sh', '-l'];
     const running = vmia.run(args, {terminal: size});
+    trail('shell started');
     aot.startMs = performance.now() - began;
-    if (images) setInterval(() => translateMore(images), TRANSLATE_EVERY_MS);
+    if (images && aot.translate) setInterval(() => translateMore(images), TRANSLATE_EVERY_MS);
     setInterval(report, 500);
     report();
     const network = data.wisp ? `, network through ${new URL(data.wisp).host}` : ', no network';
@@ -178,8 +196,9 @@ async function takeImages(wasm, manifest) {
   const index = await shippedIndex(store, await manifest);
   if (index) {
     const number = vmia.aot(index, load);
-    if (number >= 0) for (const {name} of vmia.aotModules(number)) modules.push(load(name));
-    aot.shipped = modules.length;
+    const names = number >= 0 ? vmia.aotModules(number).map(module => module.name) : [];
+    if (aot.preload) for (const name of names) modules.push(load(name));
+    aot.shipped = names.length;
   }
   const regions = new Map(); // a region's `region` line -> the number of the image the page made of it
   for (const image of await store?.images().catch(() => []) ?? []) {
@@ -187,7 +206,7 @@ async function takeImages(wasm, manifest) {
     if (number < 0) continue;
     regions.set(image.region, number);
     ++aot.made.loaded;
-    for (const {name} of vmia.aotModules(number)) modules.push(load(name));
+    for (const {name} of vmia.aotModules(number)) if (aot.preload) modules.push(load(name));
   }
   await Promise.allSettled(modules);
   aot.takeMs = performance.now() - began;
@@ -200,6 +219,7 @@ async function takeImages(wasm, manifest) {
 function translatorOf(images) {
   clearTimeout(images.idle);
   if (images.translator) return images.translator;
+  trail('translator started');
   const translator = images.translator = new Worker(new URL('translator.mjs', import.meta.url), {type: 'module'});
   translator.postMessage({type: 'start', module: images.wasm});
   translator.onmessage = ({data}) => {
@@ -213,6 +233,7 @@ function translatorOf(images) {
       console.warn(`vmia: no translation of ${data.region}: ${data.text}`);
       return;
     }
+    trail(`translator built ${data.blocks} blocks of ${String(data.region ?? '').split(' ').pop()}`);
     const compiled = new Map(data.modules.map(m => [m.name, m.module]));
     const number = vmia.aot(data.index, name => compiled.get(name));
     if (number < 0) return;
@@ -239,11 +260,13 @@ function translateMore(images) {
   const request = vmia.aotPending(1);
   if (!request) return;
   aot.pending = true;
+  trail(`to the translator: ${String(request.region ?? '').split(' ').pop()}`);
   translatorOf(images).postMessage({type: 'build', request}, [request.bytes.buffer]);
 }
 
 function report() {
   aot.counts = vmia.aotCounts();
+  trail(`running: ${aot.counts.aot} blocks ahead of time, ${aot.counts.interpreted} interpreted`, true);
   postMessage({type: 'aot', aot});
 }
 
