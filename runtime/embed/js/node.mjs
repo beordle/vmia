@@ -6,8 +6,11 @@
 //
 // --wasm names the module (default: vmia.wasm beside this file); each --image hands it an ELFROOT
 // pack (runtime/tools/pack_rootfs.py) under NAME. The rest is `vmia`'s command line. The guest
-// reads this process's standard input when it is not a terminal, else end of file. Exits with the
-// instance's status, as `vmia run` does; 125 when vmia itself fails.
+// reads this process's standard input when it is not a terminal, else end of file. With -t its
+// standard streams are a terminal of the module's (refactor/39-terminals.md, section 4): this
+// process's terminal, in raw mode, types at it and gives it its size; or, when standard input is
+// not a terminal, what it reads is typed at it. Exits with the instance's status, as `vmia run`
+// does; 125 when vmia itself fails.
 import {readFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {Vmia} from './vmia.mjs';
@@ -37,15 +40,44 @@ const finish = status => {
   process.stderr.write('', done);
 };
 
+// Whether the command's options (before the image) ask for a terminal: -t, alone or in a group.
+const withValue = new Set(['--name', '--root', '--upper', '-v', '-w', '-e', '--user', '--platform', '--cpu',
+  '--insn-policy', '--egress', '--dns', '-p', '--sandbox', '--debug', '--tty-size', '--remap']);
+const wantsTerminal = words => {
+  for (let i = 1; i < words.length; ++i) {
+    const word = words[i];
+    if (word === '--') return false;
+    if (!word.startsWith('-')) return false;
+    if (/^-[a-z]*t[a-z]*$/.test(word)) return true;
+    if (word === '--serial') i += 2;
+    else if (withValue.has(word)) ++i;
+  }
+  return false;
+};
+
 try {
   const vmia = await Vmia.load(readFileSync(wasm), {stdout: writer(process.stdout), stderr: writer(process.stderr)});
   for (const [name, file] of images) vmia.image(name, readFileSync(file));
-  const reading = !process.stdin.isTTY;
+  const terminal = wantsTerminal(args);
+  const raw = terminal && process.stdin.isTTY;
+  const reading = !process.stdin.isTTY || raw;
   if (reading) {
     process.stdin.on('data', chunk => vmia.stdin(new Uint8Array(chunk)));
-    process.stdin.on('end', () => vmia.stdinEnd());
+    // A terminal's end of file is typed (^D), not the end of what types at it.
+    if (!terminal) process.stdin.on('end', () => vmia.stdinEnd());
   }
-  const status = await vmia.run(args, {stdin: reading});
+  let options = {stdin: reading};
+  if (terminal) {
+    const size = () => ({cols: process.stdout.columns || 80, rows: process.stdout.rows || 24});
+    // An explicit --tty-size holds; else this process's terminal's size, and its changes.
+    if (!args.includes('--tty-size')) {
+      options = {terminal: size()};
+      if (process.stdout.isTTY) process.stdout.on('resize', () => { const {cols, rows} = size(); vmia.resize(cols, rows); });
+    }
+    if (raw) process.stdin.setRawMode(true);
+  }
+  const status = await vmia.run(args, options);
+  if (raw) process.stdin.setRawMode(false);
   if (reading) process.stdin.destroy();
   finish(status);
 } catch (error) {

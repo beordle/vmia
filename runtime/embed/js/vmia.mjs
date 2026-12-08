@@ -14,6 +14,16 @@
 // for a command line it does not understand, as `vmia run` exits. stdin(bytes) and stdinEnd() feed
 // the guest's standard input while it runs; without them it reads end of file once stdinEnd is
 // called (run calls it when the caller set no `stdin: true`).
+//
+// A terminal (refactor/39-terminals.md, section 4): with `terminal: {cols, rows}` the guest's
+// standard streams are a pseudo-terminal of that size (`vmia run -t --tty-size COLSxROWS`), its
+// controlling terminal. input(bytes) is what is typed or pasted at it (^C, ^D and the rest work
+// as the guest's terminal modes say), stdout gets the screen's bytes, and resize(cols, rows)
+// tells the guest the window's new size (SIGWINCH):
+//
+//   const running = vmia.run(['run', '-w', '/root', 'alpine', '/bin/sh', '-l'], {terminal: {cols: 80, rows: 24}});
+//   vmia.input(new TextEncoder().encode('ls\r'));
+//   vmia.resize(100, 30);
 
 const STEP_WAIT = -1n; // instance_step (core/instance/launch.h): nothing to do until an event
 const STEP_DONE = -2n; // the instance ended
@@ -66,6 +76,7 @@ export class Vmia {
   #input = []; // standard input not yet taken
   #inputEnded = false; // no more comes
   #inputClosed = false; // and the module was told so
+  #size = null; // the terminal's size, when it changed before the instance started
 
   constructor(output) {
     this.#output = output;
@@ -97,6 +108,22 @@ export class Vmia {
   stdin(bytes) {
     if (this.#inputEnded) return;
     this.#input.push(bytes);
+    this.#poke();
+  }
+
+  // What is typed at the terminal (run's `terminal`): taken as the guest's terminal takes it.
+  input(bytes) {
+    this.stdin(bytes);
+  }
+
+  // The terminal's new size, in character cells.
+  resize(cols, rows) {
+    if (!(cols > 0 && rows > 0)) return;
+    if (!this.#started) {
+      this.#size = {cols, rows};
+      return;
+    }
+    this.#exports.vmia_resize(cols, rows);
     this.#poke();
   }
 
@@ -146,8 +173,15 @@ export class Vmia {
   async run(args, options = {}) {
     if (this.#started) throw new Error('vmia: one instance per module');
     this.#started = true;
-    if (!options.stdin) this.#inputEnded = true;
-    const words = ['vmia', ...args];
+    let words = ['vmia', ...args];
+    const size = options.terminal && (this.#size ?? options.terminal);
+    if (size) {
+      // The command's options, after its name: -t, and the terminal's size.
+      const cols = Math.max(1, Math.floor(size.cols || 80)), rows = Math.max(1, Math.floor(size.rows || 24));
+      words = ['vmia', args[0], '-t', '--tty-size', `${cols}x${rows}`, ...args.slice(1)];
+    } else if (!options.stdin) {
+      this.#inputEnded = true;
+    }
     const argv = this.#exports.vmia_alloc(4 * words.length + 4);
     words.forEach((word, i) => this.#view().setUint32(argv + 4 * i, this.#string(word), true));
     this.#view().setUint32(argv + 4 * words.length, 0, true);

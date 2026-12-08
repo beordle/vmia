@@ -600,6 +600,56 @@ int kernel_pty_open_peer(const GuestFdResource *master, uint64_t kflags, GuestFd
     return guest_fd_add(table, replica, kflags & KOPEN_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
 }
 
+int kernel_pty_resize(const GuestFdResource *master, unsigned cols, unsigned rows) {
+    if (kernel_pty_file(master) != 2) return -LINUX_ENOTTY;
+    if (!cols || !rows || cols > UINT16_MAX || rows > UINT16_MAX) return -LINUX_EINVAL;
+    KernelWinsize size = {.rows = (uint16_t)rows, .cols = (uint16_t)cols};
+    return (int)master->ops->ioctl(master->metadata, KERNEL_TIOCSWINSZ, &size);
+}
+
+// A resource as an open file description of its own, the caller's reference.
+static GuestFileDescription *description(GuestFdResource resource) {
+    GuestFdTable scratch;
+    guest_fd_table_init(&scratch);
+    int fd = guest_fd_add(&scratch, resource, 0);
+    GuestFileDescription *file = fd < 0 ? NULL : guest_fd_acquire(&scratch, fd);
+    guest_fd_table_close_all(&scratch);
+    return file;
+}
+
+int kernel_pty_console(struct KernelTask *task, GuestFdTable *table, unsigned cols, unsigned rows,
+                       GuestFileDescription **master) {
+    struct Instance *instance = task && task->process ? task->process->instance : NULL;
+    GuestFdResource resource;
+    int error = kernel_pty_open_master(instance, KOPEN_RDWR | KOPEN_NONBLOCK, &resource);
+    if (error) return error;
+    GuestFileDescription *own = description(resource);
+    if (!own) return -LINUX_ENOMEM;
+    const GuestFdResource *opened = guest_file_resource(own);
+    PtyFile *file = opened->metadata;
+    lock(instance);
+    pty_of(file)->locked = 0;
+    unlock(instance);
+    error = kernel_pty_resize(opened, cols ? cols : 80, rows ? rows : 24);
+    GuestFdResource replica_resource;
+    if (!error) error = kernel_pty_open_replica(instance, file->index, KOPEN_RDWR, &replica_resource);
+    GuestFileDescription *replica = error ? NULL : description(replica_resource);
+    if (!error && !replica) error = -LINUX_ENOMEM;
+    for (int fd = 0; !error && fd < 3; ++fd) {
+        guest_file_retain(replica);
+        int installed = guest_fd_install_file(table, fd, replica, 0);
+        if (installed < 0) error = installed;
+    }
+    if (!error && !kernel_terminal_inherit(task, guest_file_resource(replica))) error = -LINUX_ENOTTY;
+    if (replica) guest_file_release(replica);
+    if (error) {
+        guest_file_release(own);
+        return error;
+    }
+    *master = own;
+    return 0;
+}
+
 int kernel_pty_adopt(struct Instance *instance, KernelObjectId id, GuestFdResource *out) {
     if (!instance || !instance->ptys || !id.index || id.index >= KERNEL_OBJECTS ||
         !kernel_object_held(instance->objects, id, instance->processes->self))

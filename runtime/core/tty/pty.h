@@ -84,6 +84,17 @@ int kernel_pty_adopt(struct Instance *instance, KernelObjectId id, GuestFdResour
 // it controls, end of file and EIO to its readers and writers), a replica's last tells its master.
 void kernel_pty_reap(struct Instance *instance);
 
+// The console of a host that has no terminal of its own to give the guest (RunSpec.tty on the
+// WebAssembly host; refactor/39-terminals.md, section 4): a new pseudo-terminal of `cols` x `rows`
+// (0: 80 x 24) whose replica is descriptors 0, 1 and 2 of `table` and the controlling terminal of
+// the session `task` leads (the instance's first process), its process group in the foreground.
+// The master, nonblocking, goes to *master, the host's reference: what the host writes to it is
+// typed, what it reads is the screen, and its release hangs the session up. 0 or a negative errno.
+int kernel_pty_console(struct KernelTask *task, GuestFdTable *table, unsigned cols, unsigned rows,
+                       GuestFileDescription **master);
+// TIOCSWINSZ on a master: the new window size, and SIGWINCH to the foreground group when it changed.
+int kernel_pty_resize(const GuestFdResource *master, unsigned cols, unsigned rows);
+
 // devpts, in devfs (core/fs/devfs.c): the numbers of the terminals there are, into `numbers` (at
 // most `capacity`): how many there are; their stat; the path a file of theirs has below /dev.
 size_t kernel_pty_list(struct Instance *instance, uint32_t *numbers, size_t capacity);

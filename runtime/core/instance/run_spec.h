@@ -83,6 +83,9 @@ typedef struct {
 
     bool interactive; // the guest reads the caller's standard input
     bool tty;         // the guest gets a terminal
+    // The size of the terminal -t gives where the host makes it (the WebAssembly host's console),
+    // or 0 for 80 x 24; where the guest's terminal is the caller's own, it keeps that one's size.
+    unsigned tty_cols, tty_rows;
     bool detach;      // the command returns once the instance runs
     bool remove;      // the instance's writable layer goes when it ends
 
