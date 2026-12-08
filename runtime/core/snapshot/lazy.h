@@ -29,7 +29,10 @@ enum {
 typedef struct SnapshotSource {
     uint64_t size;
     // Reads exactly `length` bytes starting at `offset` into `out`.
-    // Returns 0 on success or a negative Linux errno.
+    // Error contract:
+    //   - Transient (retried up to SNAPSHOT_LAZY_RETRIES): -LINUX_EIO, -LINUX_EAGAIN, -LINUX_ETIMEDOUT.
+    //   - Permanent (fail immediately, no retry): -LINUX_ESTALE (ETag/version mismatch),
+    //     -LINUX_EINVAL, -LINUX_ENOTSUP.
     int (*read)(void *context, uint64_t offset, size_t length, void *out);
     void *context;
 } SnapshotSource;

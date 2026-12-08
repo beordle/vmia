@@ -93,10 +93,12 @@ static int linux_uffd_fill(void *ctx, uint64_t start, size_t length, const void 
 }
 
 static void linux_uffd_unarm(void *ctx, uint64_t start, size_t length, unsigned perms, int shared) {
-    (void)perms;
-    (void)shared;
     LinuxSnapshotLazyHost *host = ctx;
     void *addr = guest_memory_data(host->posix.memory, start);
+    if (shared) {
+        (void)mprotect(addr, length, uffd_prot_from_guest(perms));
+        return;
+    }
     struct uffdio_range range = {
         .start = (uint64_t)(uintptr_t)addr,
         .len = (uint64_t)length,
