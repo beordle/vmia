@@ -2573,12 +2573,30 @@ static int64_t darwin_timer_trap(KernelTask *task, const GuestHost *host, const 
 
 static DarwinPort *darwin_mach_ready_port(DarwinAbiState *state, DarwinPort *port) {
     if (port->kind == DARWIN_PORT_RECEIVE) return port->messages ? port : NULL;
-    if (!port->members) return NULL;
-    for (size_t word = 0; word < DARWIN_PORT_WORDS; ++word)
-        for (uint64_t members = port->members[word]; members; members &= members - 1) {
-            DarwinPort *member = darwin_port_at(state, 64 * word + __builtin_ctzll(members));
-            if (member->messages) return member;
+    if (!port->members || !state->port_slots) return NULL;
+    size_t total_words = (state->port_slots + 63) / 64;
+    if (total_words > DARWIN_PORT_WORDS) total_words = DARWIN_PORT_WORDS;
+    size_t start_slot = port->sequence % state->port_slots;
+    size_t start_word = start_slot / 64;
+    size_t start_bit = start_slot % 64;
+    for (size_t pass = 0; pass <= total_words; ++pass) {
+        size_t word = (start_word + pass) % total_words;
+        uint64_t members = port->members[word];
+        if (pass == 0 && start_bit) members &= ~((UINT64_C(1) << start_bit) - 1);
+        else if (pass == total_words) {
+            if (!start_bit) break;
+            members &= (UINT64_C(1) << start_bit) - 1;
         }
+        for (; members; members &= members - 1) {
+            size_t slot = 64 * word + (size_t)__builtin_ctzll(members);
+            if (slot >= state->port_slots) break;
+            DarwinPort *member = darwin_port_at(state, slot);
+            if (member->messages) {
+                port->sequence = (uint32_t)((slot + 1) % state->port_slots);
+                return member;
+            }
+        }
+    }
     return NULL;
 }
 
