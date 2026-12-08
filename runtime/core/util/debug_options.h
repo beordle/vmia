@@ -4,8 +4,7 @@
 // Debugging switches of one process (refactor/31-cli.md, section 3): what `vmia run --debug
 // KEY[=VALUE]` sets. A switch is read where it is used, with debug_option; the layer that reads
 // it declares it in a table (DebugOptionInfo), and whoever assembles a program lists the tables
-// of its layers (core's own are always there), so that an unknown key is refused and `--debug help`
-// shows every one. No part
+// of its layers, so that an unknown key is refused and `--debug help` shows every one. No part
 // of the runtime reads a switch from the environment.
 //
 // The switches are set once, before any other thread runs, and only read after; a fork's child

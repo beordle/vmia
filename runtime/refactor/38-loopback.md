@@ -13,6 +13,7 @@
         |                core/net/unix.c          命名前端：路径名、抽象名、凭据、SCM_RIGHTS、回收环
         |
         +-- AF_INET/6 -- core/net/socket.c        guest 一侧：选项、标志、按连接选传输、宿主传输
+                         core/net/inet_local_socket.c  guest 一侧：本地 TCP 的内存、等待、信号
                          core/net/inet_local.c    命名前端：TCP/UDP 在本地传输上的语义
                          core/net/loopback.h      名字表：bind/listen/connect 的规则、临时端口、发布的端口
         v
@@ -69,7 +70,7 @@
 
 ### 4.1 建立和拒绝
 
-- `connect` 先问名字表（`KERNEL_LOOPBACK_CONNECT`：精确地址先于通配）。没有监听者：`ECONNREFUSED`。非阻塞的也是立即 `ECONNREFUSED`（Linux 的回环上 RST 在 `connect` 返回之前就到了）。
+- `connect` 先问名字表（`KERNEL_LOOPBACK_CONNECT`：精确地址先于通配）。没有监听者：阻塞的 `ECONNREFUSED`；非阻塞的 `EINPROGRESS`，之后 `poll` 报 `POLLIN|POLLOUT|POLLRDHUP|POLLHUP|POLLERR`，`SO_ERROR` 一次 `ECONNREFUSED`，再 `connect` 是 `ECONNABORTED`（在本机 Linux 上量的）。监听名字的端点不在监听（监听者刚关）时一样，由 `inet_local.c` 给出。
 - 有：没绑定的先自动取一个临时端口（名字表，和今天一样）。在监听端点上做一个胚胎：它的本地名是连接者看到的对端（监听的地址，通配换成连接者用的回环地址或 `10.0.2.15`），对端名是连接者。连接者立即 CONNECTED，可写（`EPOLLOUT`）。
 - **accept 队列满**（Linux：`sk_ack_backlog > sk_max_ack_backlog` 时丢 SYN，客户端重传）：连接者进**半连接队列**（端点状态 SYN_SENT，记在监听端点上），阻塞的等，非阻塞的 `EINPROGRESS`，之后照常用 `poll`/`SO_ERROR`/再次 `connect` 看结果。`accept` 取走一个胚胎时，把半连接队列的第一个变成胚胎、连上并唤醒它：握手由腾出位置的那一方替它做完，不需要任何线程替连接者等。监听者关闭时，半连接队列里的得到 `ECONNREFUSED`。
 - `backlog` 夹到 4096（`somaxconn`），`listen` 再调一次可以改。
@@ -78,7 +79,8 @@
 ### 4.2 数据、背压和半关闭
 
 - 流的发送并进接收队列的最后一条消息（和 AF_UNIX 一样）；接收跨消息收集。`MSG_PEEK`、`MSG_WAITALL`、`SO_RCVLOWAT`、`MSG_DONTWAIT`、`MSG_TRUNC`（丢弃）照 Linux。
-- 背压：发送方"已发未读"的字节达到 `sndbuf` 时等（或 `EAGAIN`、部分计数）；`poll` 在它不超过 `sndbuf` 的四分之一时报可写（同 AF_UNIX 的规则）。
+- 流按 Linux 的序号记：接收端的 `received`（对方排进来的）、`visible`（进了接收窗口的，`rcv_nxt`）、`copied`（读走的）。窗口是 `rcvbuf` 减八分之一（`tcp_adv_win_scale`）；进不了窗口的字节还算发送方的（`SIOCOUTQ`），读走腾出窗口时再进来。
+- 背压：发送方在途（排进去还没进窗口）的字节达到 `sndbuf` 时等（或 `EAGAIN`、部分计数）；`poll` 在在途的不超过 `sndbuf` 的三分之二时报可写（`sk_stream_is_writeable`）。
 - `shutdown(SHUT_WR)`：对端读完之后读到 0，自己还能读。`SHUT_RD`：只在本地，之后的读返回 0（已经排队的先读出），对端照常能写，和 Linux 的 TCP 一样（AF_UNIX 的 `SHUT_RD` 会让对端写 `EPIPE`，TCP 不会）。
 
 ### 4.3 关闭、复位、`EPIPE`
@@ -95,7 +97,7 @@
 
 ### 4.4 缓冲
 
-`SO_SNDBUF`、`SO_RCVBUF` 读回的值照 Linux：默认 16384 和 131072（`tcp_wmem[1]`、`tcp_rmem[1]`），设置时是给的两倍（至少 4608 和 2304，至多两倍的 `wmem_max`/`rmem_max` 212992）。实际的记账上限：没设置过时按 Linux 自动调优的上限 4 MiB（`tcp_wmem[2]`），设置过就是设置的值（Linux 设置后关掉自动调优）。回环池用尽时发送当作没有空间：阻塞的等，非阻塞的 `EAGAIN`；池上的空间不属于某个端点，所以这样的等待带 10 ms 的复查点。`FIONREAD`/`SIOCINQ` 是排队的字节，`TIOCOUTQ`/`SIOCOUTQ` 是已发未读的字节。
+`SO_SNDBUF`、`SO_RCVBUF` 读回的值照 Linux：默认 16384 和 131072（`tcp_wmem[1]`、`tcp_rmem[1]`），设置时是给的两倍（至少 4608 和 2304，至多两倍的 `wmem_max`/`rmem_max` 212992；`SO_SNDBUFFORCE`/`SO_RCVBUFFORCE` 不受上限）；还没有端点的 TCP socket 也按这个规则回答（`kernel_inet_buffer_size`）。没设置过的照 Linux 自动调优：连上后 `sndbuf` 是 2626560（回环 MSS 下 `tcp_init_buffer_space` 的结果），`rcvbuf` 在每次读走时若还有在途字节就翻倍，至多 6 MiB（`tcp_rmem[2]`）；设置过就是设置的值。回环池用尽时发送当作没有空间：阻塞的等池的唤醒点（`KERNEL_TRANSPORT_POOL_REF`，块放回时叫醒），非阻塞的 `EAGAIN`。`FIONREAD`/`SIOCINQ` 是排队的字节，`TIOCOUTQ`/`SIOCOUTQ` 是已发未读的字节。
 
 ### 4.5 紧急数据（`MSG_OOB`）
 
@@ -103,11 +105,11 @@
 
 ### 4.6 选项
 
-全部由 core 回答，存在描述或端点里：`SO_REUSEADDR`、`SO_REUSEPORT`、`IPV6_V6ONLY`（名字表的）、`SO_KEEPALIVE`、`TCP_NODELAY`、`TCP_CORK`、`TCP_MAXSEG`（读回 65483，回环 MTU 65536 的 MSS）、`TCP_KEEPIDLE` 等（读回设置的值，不产生行为）、`SO_LINGER`、`SO_RCVLOWAT`、超时；`TCP_INFO` 由传输填：状态、`tcpi_rtt` 等不存在的量为 0，`tcpi_snd_mss`/`rcv_mss`、未读和未发的字节数是真的。`SO_ACCEPTCONN`、`SO_ERROR`、`SO_TYPE`、`SO_PROTOCOL`、`SO_DOMAIN` 照常。
+全部由 core 回答，存在描述或端点里：`SO_REUSEADDR`、`SO_REUSEPORT`、`IPV6_V6ONLY`（名字表的）、`SO_KEEPALIVE`、`TCP_NODELAY`、`TCP_CORK`、`TCP_MAXSEG`（没连上时 536，连上后 65483，回环 MTU 65536 的 MSS；设置值小于 88 或大于 32767 是 `EINVAL`）、`TCP_KEEPIDLE` 等（读回设置的值，不产生行为）、`SO_LINGER`、`SO_RCVLOWAT`、超时；`TCP_INFO` 由传输填：状态、`tcpi_rtt` 等不存在的量为 0，`tcpi_snd_mss`/`rcv_mss`、未读和未发的字节数是真的。`SO_ACCEPTCONN`、`SO_ERROR`、`SO_TYPE`、`SO_PROTOCOL`、`SO_DOMAIN` 照常。
 
 ### 4.7 `TIME_WAIT`
 
-主动关闭的一方（先发 FIN：先 `close` 或先 `shutdown(SHUT_WR)`，而且关闭时没有发 RST）的本地名在名字表里变成一个 `TIME_WAIT` 条目，60 秒（`TCP_TIMEWAIT_LEN`）。它只影响绑定：`bind` 到同一个地址和端口，新 socket 没有 `SO_REUSEADDR` 时 `EADDRINUSE`，有就成功。过期的条目在下一次查到时删掉。临时端口的分配跳过它们。
+主动关闭的一方（先发 FIN：先 `close` 或先 `shutdown(SHUT_WR)`，而且关闭时没有发 RST）的本地名在名字表里变成一个 `TIME_WAIT` 条目，60 秒（`TCP_TIMEWAIT_LEN`）。它只影响绑定：`bind` 到同一个地址和端口，新 socket 和关掉的那个都有 `SO_REUSEADDR` 时成功，否则 `EADDRINUSE`（本机 Linux 上量的）。过期的条目在下一次查到时删掉；名字表满时最早过期的让位。临时端口的分配跳过它们。复位（`SO_LINGER {1,0}`、带未读数据关闭）不留 `TIME_WAIT`。accept 出来的连接没有自己的名字条目，它的 `TIME_WAIT` 新建一个（`KERNEL_LOOPBACK_TIME_WAIT` 的 id 0）。
 
 ## 5. UDP
 
@@ -162,44 +164,43 @@
   AF_UNIX 的行为不变（单元测试与 Linux 客体检查照旧通过）。传输另有按描述持有端点的办法
   （`kernel_transport_own`/`disown`，进程死后 `kernel_transport_sweep_owners`），记录区布局因此改了
   （`KERNEL_UNIX_AREA_VERSION` = 6）。
-- 步骤 c 按下面的**简化做法**完成，**默认不开**：`vmia run --debug loopback-transport`（core 自己的调试开关，
-  `core/util/debug_options.c`）才让监听者用传输；不开时一切照旧走宿主回环。默认打开时 Linux 检查 L 里
-  这些失败（都是下面"还差的"）：`smoke.c` 的 `async-socket`、`async-socket-rt`（套接字的 `O_ASYNC`
-  `SIGIO` 靠宿主 fd 的 `O_ASYNC`，传输上的变化没人发 `SIGIO`）、`async-urgent`、`async-urgent-ahead`
-  （`MSG_OOB`/`SIGURG`）、`epoll-edge-tcp`（边沿触发的 `EPOLLOUT` 只报一次，没查清）；`net.c` 的
-  `options-tcp-info`（`TCP_INFO`）；`scope.c` 的 `tcp-scm-truncated`、`tcp-scm-queue-close`（在途的
-  TCP 描述关掉后端点的寿命）；`net_park.c` 的 SO_SNDTIMEO 连接超时（已改成 `EINPROGRESS`）。
-  这些修好之后去掉开关、默认打开。
-- 步骤 c 的做法：TCP 回环走本地传输，但用的是 AF_UNIX 的流规则，没有单独的
-  `inet_local.c`，也还没有第二个数据池。
-  - 监听：绑在实例地址上、不是发布端口的监听者，在传输上开一个 STREAM 端点，取一个 AF_UNIX 地址拼不出来的
-    名字（`KERNEL_UNIX_NAME_INET`，`'L'` 加名字表的 id），`listen` 它；名字表的 `LISTEN` 记下端点引用
-    （`KernelLoopbackName.endpoint`）。宿主 socket 不 `listen`，闲着。
-  - 连接：`KERNEL_LOOPBACK_CONNECT` 找到的监听者有端点时，连接者开自己的端点，名字是 `'C'` 加自己的地址和
-    目的地址，按名字连上监听端点（`kernel_unix_file_connect_name`）；accept 队列满时线程睡（不 park），
-    非阻塞的得 `EAGAIN`。胚胎带连接者的名字，`accept` 由它得出新 socket 的对端和本端地址，连接者已经关了也
-    一样（修掉 90-known-defects.md 那条）。
-  - 每个进程的 `SocketObject` 第一次用时借一个不持有的 AF_UNIX 打开文件（`kernel_unix_file_borrow`），
-    读、写、`recv*`/`send*`（含 `recvmmsg`/`sendmmsg`）、`poll`、`epoll`（本进程的和共享的，后者按
-    `KERNEL_EPOLL_UNIX` 看端点）、`FIONREAD`/`SIOCOUTQ`、`SO_ERROR`、`shutdown`、超时都转给它；
-    `getsockname`/`getpeername`、`SO_ACCEPTCONN` 由 `state->net` 回答，其余选项仍由宿主 socket 回答。
-  - 端点由描述持有：描述最后一次关闭时放掉；进程死而描述随之结束的，由 `kernel_instance_process_gone`
-    扫掉。fork 前没 listen、fork 后再 listen 的 socket 照常（测试里有）。
-  - 测试 `tests/linux/inet_local.c`（`run.sh` 的 `net-inet-local-host` 先在本机跑，`net-inet-local`
-    在 worker 下，带开关）：拒绝、accept 和名字、线程间和进程间 8 MiB/3 MiB 带校验的数据和背压、半关闭、带未读
-    数据关闭的 `ECONNRESET`、正常关闭后的 EOF 和 `EPIPE`、`MSG_PEEK`、`MSG_WAITALL`、`FIONREAD`、
-    accept 前就关闭的连接、非阻塞加 epoll（`EPOLLIN`、`EPOLLRDHUP`）、绑定冲突和 `SO_REUSEADDR`、
-    `IPV6_V6ONLY`、accept 中的信号、fork 后再 listen。改前的 worker 跑它会卡住（accept 前关闭的连接）。
-    本机容器没有 IPv6，`::1` 的一半两边都跳过（`tcp6 skipped`），没有验证。
-  - 测量（带开关，Linux worker，4 核 Intel Xeon 2.10GHz，`inet_local bulk 4096`：两个进程间 4 GiB，每次 128 KiB，
-    原生、改前、改后交替各 5 次，取中位数）：原生 2273 MiB/s；改前（宿主回环 socket）1979 MiB/s，
-    原生的 0.87；改后 2116 MiB/s，原生的 0.93。
-  - 和本文第 4 节相比还差的（都按 AF_UNIX 的规则走了）：半连接队列（满了阻塞的睡、非阻塞的 `EAGAIN`，
-    Linux 是 `EINPROGRESS` 后再连上）；对端正常关闭后第一次写应当成功（现在立即 `EPIPE`）；
-    `SHUT_RD` 只在本地（现在对端写会 `EPIPE`）；`SO_LINGER {1,0}` 的复位；`MSG_OOB`/`SIOCATMARK`；
-    `SO_SNDBUF`/`SO_RCVBUF` 的 Linux 默认值和 4 MiB 上限（现在用 AF_UNIX 的默认）；回环自己的 64 MiB
-    数据池（现在和 AF_UNIX 共用 16 MiB 的池，用尽时 `ENOBUFS`）；`TIME_WAIT`；`TCP_INFO` 的状态
-    （仍由闲着的宿主 socket 回答）；带 `msg_name` 的 `sendmsg` 和带控制消息的 `sendmsg`（按 AF_UNIX
-    的规则）。快照照旧把这样的 socket 存成已关闭的（和改前的宿主 TCP socket 一样），排队的字节不保存。
+- 步骤 c 完成，默认打开（原来的 `--debug loopback-transport` 开关和"借 AF_UNIX 打开文件"的做法都删了）：
+  - `core/net/inet_local.c` 是实例自己的 TCP：状态机（监听、半连接队列和 accept 队列带 backlog、
+    已连接、两个方向的半关闭、复位、`TIME_WAIT`），按 4.2 节的序号记流（窗口、在途、紧急字节），
+    就绪（`tcp_poll`），连接自己的选项（4.4、4.6 节）和 `TCP_INFO`。传输给它第二个数据池（64 MiB，
+    `KERNEL_INET_CHUNKS`），按端点的域分池。端点的发信号（`SIGIO`、`SIGURG`）在放锁之后发
+    （`KernelTransportOp.signals`，`kernel_fasync_notify`、`kernel_fasync_urgent_notify`）；描述的
+    `F_SETOWN`/`O_ASYNC` 经新的文件操作 `async_changed` 记到端点上。
+  - `core/net/inet_local_socket.c` 是 guest 一侧：guest 内存的分段、`MSG_WAITALL`/`SO_RCVLOWAT` 的目标、
+    部分写、`EPIPE` 的 `SIGPIPE`（`MSG_NOSIGNAL` 不发）、`recvmsg` 的 `TCP_CM_INQ`、`connect`/`accept`
+    的等待。等待的循环（试、挂 watch、arm、再试、park 或睡）从 `unix_socket.c` 抽成
+    `core/net/transport_wait.{h,c}`，AF_UNIX 和 TCP 共用；读了一部分的接收不 park（重跑不知道读过什么），
+    只窥视的可以。
+  - `core/net/socket.c` 只按 `state->lo` 分派：读、写、`recv*`/`send*`（含批量）、`poll`、`epoll`、
+    `FIONREAD`/`SIOCINQ`/`SIOCOUTQ`/`SIOCATMARK`、`SO_ERROR`、`SO_ACCEPTCONN`、缓冲、`TCP_MAXSEG`、
+    `TCP_INFO`、`shutdown`、`getpeername`，其余选项照旧存在描述的状态里并同步给端点（`SO_OOBINLINE`、
+    `SO_RCVLOWAT`、`SO_LINGER`）。
+  - 端点的寿命跟着描述；进程死了没关的，和在途的 `SCM_RIGHTS` 消息被丢掉（截断、队列关闭）而结束的描述，
+    由 `kernel_transport_sweep_owners` 扫掉（`instance_local.c` 的 `reap_unix_descriptions` 也调它）。
+  - 测试 `tests/linux/inet_local.c`（`run.sh` 的 `net-inet-local-host` 先在本机跑，`net-inet-local` 在 worker
+    下；`inet_local only NAME` 只跑一项）：原来的各项，加上半关闭（`SHUT_WR`、`SHUT_RD`、`POLLRDHUP`/`POLLHUP`、
+    `EPIPE` 和 `SIGPIPE`）、对端关闭后第一次写成功再 `EPIPE`、`SO_LINGER {1,0}` 的复位（`POLLERR`、
+    `SO_ERROR` 的 `ECONNRESET`）、非阻塞连接（等 backlog 的 `EINPROGRESS`/`EALREADY`、accept 腾出位置后
+    连上、被拒的 `SO_ERROR` 和 `ECONNABORTED`）、监听者关闭时 accept 队列的复位和半连接队列的拒绝、
+    再 `listen` 放大 backlog、紧急数据（`SIGURG`、`POLLPRI`、`SIOCATMARK`、读在标记处停、`MSG_OOB`
+    的 `EINVAL`、被读过去的紧急字节、`SO_OOBINLINE`）、选项（缓冲的默认、翻倍和上下限，`TCP_MAXSEG`，
+    `TCP_NODELAY`/`TCP_CORK`/`SO_KEEPALIVE`，`TCP_INFO` 的状态，监听者上 `FIONREAD` 的 `EINVAL`）、
+    非阻塞写的部分写和背压、`O_ASYNC` 的 `SIGIO`、`TIME_WAIT` 和 `SO_REUSEADDR`、`MSG_TRUNC`/
+    `MSG_DONTWAIT`/`SO_RCVTIMEO`/`SO_RCVLOWAT`。宿主相关的值（`wmem_max` 的上限、连上后的 MSS）测试只查
+    规则，不查数。本机容器没有 IPv6，`::1` 的一半两边都跳过（`tcp6 skipped`），没有验证；worker 上
+    `socket(AF_INET6)` 仍要宿主 socket，宿主没有 IPv6 时 `EAFNOSUPPORT`（步骤 e 之后不再需要）。
+  - 测量（Linux worker，4 核 Intel Xeon 2.30GHz，`inet_local bulk 4096`：两个进程间 4 GiB，每次 128 KiB，
+    原生、宿主回环 socket（改前的默认）、借 AF_UNIX（改前带开关）、本步交替各 5 次，取中位数）：原生
+    2528 MiB/s；宿主回环 2228 MiB/s，原生的 0.88；借 AF_UNIX 2720 MiB/s，1.08；本步 3345 MiB/s，1.32
+    （没有协议栈，窗口和缓冲按 Linux 的自动调优；这台机器上各次相差到 1.9 倍）。
+  - 和 Linux 不同、留着的（90-known-defects.md）：半连接队列里的连接在 accept 腾出位置时立即连上
+    （Linux 等客户端重传 SYN，约 1 秒）；`SO_LINGER` 带秒数时 `close` 不等；accept 出来的连接在监听者
+    关闭后不占端口；`SIOCATMARK` 只对实例自己的连接（宿主的 TCP 连接 `EINVAL`）。快照照旧把这样的
+    socket 存成已关闭的，排队的字节不保存。
 - 步骤 d（UDP）、e（发布端口的双来源监听者、删第 8 节的宿主回环代码、34-wasm.md 第 8.3 节）没有做。
   发布端口的监听者、UDP、网关仍走宿主；macOS 仍是第 8 节说的宿主原生地址。

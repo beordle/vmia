@@ -28,15 +28,6 @@ int kernel_unix_file(const GuestFdResource *resource, uint32_t *ref, unsigned *o
 // of its parent's, whose hold the parent took for it before it ran).
 int kernel_unix_file_adopt(KernelUnix *view, uint32_t ref, unsigned open_flags, GuestFdResource *out);
 
-// An AF_INET socket's endpoint (core/net/socket.c): an open file of `ref` for this process that
-// holds nothing (its description holds the endpoint), and its end; connect to the endpoint named
-// `name`, waiting while its listener's queue is full; accept, the new endpoint held once by this
-// process.
-int kernel_unix_file_borrow(KernelUnix *view, uint32_t ref, GuestFdResource *out);
-void kernel_unix_file_unborrow(const GuestFdResource *resource);
-int64_t kernel_unix_file_connect_name(const GuestFdResource *resource, const KernelUnixName *name, int nonblock);
-int64_t kernel_unix_file_accept(const GuestFdResource *resource, int nonblock, uint32_t *accepted);
-
 // A fork child whose memory the host's fork copied: the module's process-local state, which a
 // thread of the parent may have held at the fork.
 void kernel_unix_forked(KernelUnix *view);
