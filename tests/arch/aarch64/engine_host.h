@@ -10,7 +10,7 @@
 #include "engine/shadow/aarch64.h"
 #include "core/linux_errno.h"
 #include "core/instance/object.h"
-#include "core/task/sys_signal.h"
+#include "engine_debugger.h"
 #include "check.h"
 
 #include <pthread.h>
@@ -98,16 +98,6 @@ void kernel_signal_fault(KernelTask *task, int signal, int32_t code_, uint64_t a
     (void)task, (void)signal, (void)code_, (void)address, unexpected("fault signal");
 }
 void kernel_signal_park(KernelTask *task, GuestContext *regs) { (void)task, (void)regs, unexpected("park"); }
-// The debugger's all-stop (engine/shadow/gdb_rsp.c): these tests start no debugger session.
-int kernel_debug_stop_others(KernelTask *task, GuestContext *regs) {
-    (void)task, (void)regs, unexpected("debugger stop");
-    return -LINUX_ENOSYS;
-}
-void kernel_debug_threads(KernelTask *task, void (*each)(void *context, KernelTask *thread, GuestContext *regs),
-                          void *context) {
-    (void)task, (void)each, (void)context, unexpected("debugger threads");
-}
-void kernel_debug_resume_others(KernelTask *task) { (void)task, unexpected("debugger resume"); }
 size_t exec_copy_out(const GuestMemory *m, const GuestRegion *r, GuestAddress dst, const void *src, size_t size) {
     (void)m, (void)r, (void)dst, (void)src, (void)size;
     unexpected("copy out");
