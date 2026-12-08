@@ -134,17 +134,24 @@ int kernel_imagefs_contents(const GuestFdResource *file, const void **bytes, siz
 // Pluggable 64 KiB block-cached KernelImageSource adapter (43-lazy-snapshot-cos.md): wraps any
 // random-access backend (COS HTTP 206 Range, JS Fetch Worker, local file) so imagefs fetches only
 // the ELFROOT3 index + touched 64 KiB file blocks on demand.
+enum { KERNEL_IMAGE_CACHE_DEFAULT_MAX_BYTES = 64u * 1024u * 1024u }; // 64 MiB LRU cap
+
 typedef struct KernelImageBlockEntry {
     uint64_t block_index;
     unsigned char *data;
     size_t valid_bytes;
+    uint64_t stamp;
 } KernelImageBlockEntry;
 
 typedef struct KernelImageBlockCache {
     int (*read_range)(void *context, uint64_t offset, size_t length, void *out);
     void *context;
     uint64_t size;
-    size_t block_size; // default 65536
+    size_t block_size;   // default 65536 (1 MiB recommended for COS)
+    size_t max_bytes;    // LRU eviction cap (0 = unlimited; default 64 MiB)
+    size_t cached_bytes;
+    uint64_t clock;
+    uint64_t evictions;
     KernelImageBlockEntry *entries;
     size_t count, capacity;
     KernelMutex lock;
@@ -154,6 +161,7 @@ typedef struct KernelImageBlockCache {
 void kernel_image_block_cache_init(KernelImageBlockCache *cache, uint64_t total_size, size_t block_size,
                                    int (*read_range)(void *context, uint64_t offset, size_t length, void *out),
                                    void *context, KernelImageSource *out_source);
+void kernel_image_block_cache_set_limit(KernelImageBlockCache *cache, size_t max_bytes);
 void kernel_image_block_cache_destroy(KernelImageBlockCache *cache);
 
 #endif

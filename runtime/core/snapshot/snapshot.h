@@ -72,6 +72,8 @@ enum {
     SNAPSHOT_FILE_LOCK = 20, // the advisory locks an open file description's section before it holds
     // Optional (non-required): marks the end of physically contiguous Tier-0 Hot Bundle pages.
     SNAPSHOT_HOT_BOUNDARY = 21,
+    // Compressed page run: u64 start, u32 raw_len, u8 codec (SNAPSHOT_LAZY_CODEC_*), u8 reserved[3], compressed bytes.
+    SNAPSHOT_PAGES_COMPRESSED = 22,
     // Section 14 is the first record in a session envelope, or the System V
     // namespace inside a process image, which always starts with SNAPSHOT_HEADER.
     SNAPSHOT_SYSV_IPC = 14,
@@ -338,6 +340,9 @@ typedef struct KernelSnapshotSave {
     // Optional pluggable heat policy: when non-NULL, SNAPSHOT_PAGES are physically reordered by
     // tier (0 = hot, 1 = warm, 2 = cold) with SNAPSHOT_HOT_BOUNDARY marking the end of Tier 0.
     const SnapshotHeatPolicy *heat;
+    // When nonzero, compress 64 KiB page runs with built-in LZ4 (SNAPSHOT_PAGES_COMPRESSED)
+    // whenever compression shrinks the section; falls back to RAW SNAPSHOT_PAGES otherwise.
+    int compress_blocks;
     char message[256]; // why the snapshot failed
 } KernelSnapshotSave;
 

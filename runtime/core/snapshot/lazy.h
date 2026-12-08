@@ -23,7 +23,13 @@ enum {
     SNAPSHOT_LAZY_RETRIES = 3,
     SNAPSHOT_LAZY_CODEC_RAW = 0,
     SNAPSHOT_LAZY_CODEC_ZSTD = 1,
+    SNAPSHOT_LAZY_CODEC_LZ4 = 2,
 };
+
+// Built-in zero-dependency LZ4 raw block codec for SNAPSHOT_LAZY_CODEC_LZ4 (64 KiB page blocks).
+// Returns 0 on success (with compressed byte count in *out_len), or negative Linux errno.
+int snapshot_lz4_compress(const void *src, size_t src_len, void *dst, size_t dst_cap, size_t *out_len);
+int snapshot_lz4_decompress(const void *src, size_t src_len, void *dst, size_t dst_len);
 
 // A random-access byte source for snapshot contents.
 typedef struct SnapshotSource {
