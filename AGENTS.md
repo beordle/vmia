@@ -119,7 +119,7 @@ those.
 
 | Directory | Owns | May not |
 | --- | --- | --- |
-| `core/` | Linux's semantics: tasks, signals, descriptors, file systems, sockets, memory, snapshots, FUSE | include a host's system headers |
+| `core/` | Linux's semantics: tasks, signals, descriptors, file systems, sockets, terminals (`core/tty/`, `refactor/39-terminals.md`), memory, snapshots, FUSE | include a host's system headers |
 | `abi/` | guest ABIs (AArch64, x86-64): structures, signal frames, CPU model | |
 | `arch/` | instruction translators | know a host |
 | `engine/shadow/` | the shadow translation engines, host primitives behind a table of callbacks | |
@@ -185,7 +185,8 @@ sh runtime/tools/check_build.sh --only K     # leaks of the Linux worker: L's gu
 
 - Process creation is the slowest thing the runtime does (fork about 10×, fork+exec about 20×
   native on Linux); shell-heavy workloads show it.
-- A snapshot is refused while the instance has a FUSE mount, another process or an AF_UNIX socket,
-  and of a guest that sees the host's own CPU (`--cpu host`) unless `vmia snapshot --same-cpu`.
+- A snapshot is refused while the instance has a FUSE mount, another process, an AF_UNIX socket or
+  a pseudo-terminal of its own, and of a guest that sees the host's own CPU (`--cpu host`) unless
+  `vmia snapshot --same-cpu`.
 - The guest runs with the invoking user's permissions. The Linux worker is for trusted programs;
   it is not a security boundary.

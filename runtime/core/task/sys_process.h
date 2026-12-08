@@ -242,10 +242,13 @@ void kernel_process_robust_gone(KernelProcess *process, int64_t host, int64_t ke
 // The signals a terminal generates. The host's line discipline stays in charge of the characters
 // (echo, flushing, canonical input), so its modes are the guest's as they are; only where the
 // signal goes is the table's: the terminal's foreground group, in guest ids.
-//   - A pseudo-terminal the guest made controls no host session, so the host signals nobody when
-//     ^C, ^\ or ^Z reaches its replica. Its master is the guest's, and what a guest process writes
-//     to it passes kernel_terminal_typed, which sends the signal the replica's modes give each
-//     character (ISIG, VINTR, VQUIT, VSUSP) to the foreground group (kernel_ptable_signal_foreground).
+//   - A pseudo-terminal the guest made is core's on the Linux and WebAssembly workers
+//     (core/tty/pty.h): its line discipline is core's, and sends the signals itself. On a host
+//     whose pseudo-terminals the guest still gets (macOS), the host's controls no host session,
+//     so the host signals nobody when ^C, ^\ or ^Z reaches its replica: what a guest process
+//     writes to the master passes kernel_terminal_typed, which sends the signal the replica's
+//     modes give each character (ISIG, VINTR, VQUIT, VSUSP) to the foreground group
+//     (kernel_ptable_signal_foreground).
 //   - The host's own controlling terminal, which the instance's first session inherits
 //     (kernel_terminal_inherit), signals the host's foreground group: every worker of the
 //     instance. Each worker takes such a signal (SI_KERNEL) only when its process is in the

@@ -2,6 +2,7 @@
 
 #include "core/perf/perf_abi.h"
 #include "core/fd/sys_file.h"
+#include "core/tty/pty.h"
 #include "core/task/sys_process.h"
 #include "core/abi_wire.h"
 #include "core/linux_errno.h"
@@ -1676,6 +1677,8 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         {KERNEL_TIOCEXCL, 0, 0},   {KERNEL_TIOCNXCL, 0, 0},
         {KERNEL_TIOCSBRK, 0, 0},   {KERNEL_TIOCCBRK, 0, 0},
         {KERNEL_TIOCSCTTY, 0, 0},  {KERNEL_TIOCNOTTY, 0, 0},  {KERNEL_TIOCGPTPEER, 0, 0},
+        {KERNEL_TCSBRK, 0, 0},     {KERNEL_TCSBRKP, 0, 0},    {KERNEL_TCXONC, 0, 0},
+        {KERNEL_TIOCGETD, 4, 1},   {KERNEL_TIOCSETD, 4, 0},   {KERNEL_TIOCGPTLCK, 4, 1},
         {LINUX_PERF_IOC_ENABLE, 0, 0}, {LINUX_PERF_IOC_DISABLE, 0, 0},
         {LINUX_PERF_IOC_RESET, 0, 0}, {LINUX_PERF_IOC_SET_OUTPUT, 0, 0},
         {LINUX_PERF_IOC_SET_FILTER, 0, 0}, {LINUX_PERF_IOC_ID, 8, 1},
@@ -1711,6 +1714,8 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
     }
     }
     if (kernel_camera_file(resource)) return kernel_camera_ioctl(resource, memory, request, args[2]);
+    // TIOCGPTPEER makes a descriptor: the core's pseudo-terminals answer it with the caller's table.
+    if (request == KERNEL_TIOCGPTPEER && kernel_pty_file(resource)) return kernel_pty_open_peer(resource, args[2], files->table);
     // The interface ioctls, which any socket answers, from the guest's network identity.
     if (kernel_net_ioctl_request(request)) {
         KernelStat status;
@@ -2211,11 +2216,13 @@ static int64_t transfer_at_position(KernelFiles *files, GuestFdResource resource
         unsigned char unused;
         return stream_transfer(files, resource, &unused, 0, writing);
     }
-    // A blocking pipe write that parked once it had written some (below) goes on from there. A
+    // A blocking pipe write that parked once it had written some (below) goes on from there; so
+    // does one to a terminal of the instance's, which Linux's n_tty_write also writes whole. A
     // file that parks with progress of its own (an AF_UNIX stream send) goes on by itself.
     int64_t resumed = writing ? kernel_park_redo(kernel_current) : -1;
     KernelStat resumed_status;
-    if (resumed > 0 && (stat_resource(&resource, &resumed_status) || (resumed_status.mode & MODE_TYPE) != MODE_FIFO))
+    if (resumed > 0 && (stat_resource(&resource, &resumed_status) ||
+                        ((resumed_status.mode & MODE_TYPE) != MODE_FIFO && !kernel_pty_file(&resource))))
         resumed = -1;
     int64_t done = resumed > 0 ? resumed
         : writing ? guest_stream_writev(memory, resource, vectors, count, stream_transfer, files)
@@ -2229,7 +2236,8 @@ static int64_t transfer_at_position(KernelFiles *files, GuestFdResource resource
         stat_resource(&resource, &status))
         return done;
     unsigned type = status.mode & MODE_TYPE;
-    int blocking_pipe = writing && type == MODE_FIFO && !(guest_resource_open_flags(&resource) & KOPEN_NONBLOCK);
+    int blocking_pipe = writing && (type == MODE_FIFO || kernel_pty_file(&resource)) &&
+                        !(guest_resource_open_flags(&resource) & KOPEN_NONBLOCK);
     if (!blocking_pipe && (done != (int64_t)limit || type != MODE_REGULAR))
         return done;
     GuestIOVec *rest = malloc(count * sizeof(*rest));

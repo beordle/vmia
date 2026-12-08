@@ -1392,6 +1392,19 @@ void kernel_ptable_hangup(KernelProcessTable *table, uint32_t terminal) {
     unlock(table);
 }
 
+void kernel_ptable_hangup_session(KernelProcessTable *table, uint32_t terminal) {
+    if (!terminal || !table) return;
+    lock(table);
+    const KernelPidTerminal *bound = bound_terminal(table->records, terminal);
+    int32_t leader = bound ? bound->sid : 0;
+    hangup(table->records, terminal);
+    unlock(table);
+    if (leader <= 0) return;
+    const LinuxSignalfdSiginfo hup = {.ssi_signo = 1, .ssi_code = SI_KERNEL_}, cont = {.ssi_signo = 18, .ssi_code = SI_KERNEL_};
+    kernel_ptable_queue_signal(table, leader, 0, &hup);
+    kernel_ptable_queue_signal(table, leader, 0, &cont);
+}
+
 // Sends `signal` from the kernel to every live process of group `pgid`: a pass takes the pids of a
 // batch of records under the lock, and queues once it is released.
 static void signal_group(KernelProcessTable *table, int32_t pgid, int signal) {
