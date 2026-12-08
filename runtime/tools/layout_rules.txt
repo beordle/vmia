@@ -38,7 +38,7 @@ from core/util: core/util third_party/zstd/lib/zstd.h
 from core/gpu: core/gpu core/fd/fd_table.h core/guest.h core/host_gpu.h core/host_memory.h core/host_sync.h core/instance core/linux_errno.h core/types.h
 # Terminals (refactor/39-terminals.md): the line discipline is pure; the pseudo-terminals are the
 # instance's, waited for on its wake points, and their job control the process table's.
-from core/tty: core/tty core/linux_errno.h core/types.h core/guest.h core/scope.h core/host_sync.h core/event core/fd core/instance core/task core/sched/sched.h
+from core/tty: core/tty core/linux_errno.h core/types.h core/guest.h core/scope.h core/host_sync.h core/event core/fd core/instance core/snapshot/snapshot.h core/task core/sched/sched.h
 # Fetching (refactor/34-fetch.md) uses Mbed TLS, vendored unchanged.
 from core/fetch: core/fetch core/util/byte_stream.h third_party/mbedtls/include
 from abi: abi core/guest.h core/task/signal.h core/linux_errno.h core/types.h

@@ -88,6 +88,7 @@
 #include "engine/shadow/share_aot.h"
 #include "host/nommu/events.h"
 #include "core/snapshot/snapshot.h"
+#include "core/tty/pty.h"
 #include "host/wasm/memory.h"
 #include "host/nommu/snapshot_lazy.h"
 #include "host/nommu/guest_stdio.h"
@@ -2043,6 +2044,12 @@ static int restore_wasm_snapshot(WasmProcess *self, const RunSpec *spec) {
         kernel_sched_add(&worker.sched, &t->sched, &t->task);
     }
     kernel_snapshot_threads_release(&ctx.threads);
+    if (!worker.stdio.console &&
+        kernel_pty_snapshot_take_console(&restore, &self->files, &worker.stdio.console) > 0 &&
+        spec->tty && (spec->tty_cols || spec->tty_rows)) {
+        (void)wasm_stdio_resize(&worker.stdio, spec->tty_cols ? spec->tty_cols : 80,
+                                spec->tty_rows ? spec->tty_rows : 24);
+    }
     kernel_snapshot_restore_release(&restore);
     aot_attach_restored(self);
     return 0;
@@ -2104,12 +2111,14 @@ int instance_start(const RunSpec *spec) {
     guest_fd_table_init(&self->files);
     const char *mount_error = mount_file_systems(self);
     if (mount_error) return fail(mount_error);
+    if (spec->restore) {
+        if (wasm_stdio_open(&worker.stdio, &self->files)) return fail("cannot make the standard streams");
+        return restore_wasm_snapshot(self, spec);
+    }
     if (spec->tty ? wasm_stdio_open_console(&worker.stdio, &self->main_thread.task, &self->files, spec->tty_cols,
                                             spec->tty_rows)
                   : wasm_stdio_open(&worker.stdio, &self->files))
         return fail(spec->tty ? "cannot make the terminal" : "cannot make the standard streams");
-
-    if (spec->restore) return restore_wasm_snapshot(self, spec);
 
     RunStrings environment;
     char *no_environment[] = {NULL};

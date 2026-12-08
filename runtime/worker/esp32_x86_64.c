@@ -349,6 +349,8 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
     int end = -1;
     if (t->parked) end = system_call(t);
     else if (t->held || wasm_host_kicked(&t->host) || t->task.exiting) end = safe_point(t, NULL, 0);
+    // host/nommu/snapshot_lazy.c arms missing pages with GUEST_WINDOW_PAGE_LAZY (load[c]=store[c]=0),
+    // keeping filled/hot chunks on the direct-table fast path even while cold chunks stay on COS.
     const IrMemory memory = {self, 0, 0, memory_read, memory_write, &self->space.paged.view};
     for (int blocks = 0; end < 0 && blocks < SLICE_BLOCKS && !worker.finished; ++blocks) {
         const IrInterpCode *code = block_at(self, t->s.rip);

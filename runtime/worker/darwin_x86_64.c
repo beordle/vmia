@@ -488,6 +488,7 @@ static const char *prepare_snapshot(KernelSnapshotSave *save, MmSpace *memory) {
     save->brk = worker.space.brk;
     save->thread_state = thread_state;
     save->read_file_page = darwin_guest_read_page;
+    save->compress_blocks = 1;
     return NULL;
 }
 

@@ -422,10 +422,9 @@ static void clear_high_bands(Esp32Space *space) {
 
 void esp32_space_reset(Esp32Space *space) {
     MmSpace view = esp32_space_view(space);
-    mm_unmap(&view, space->low, space->high - space->low);
+    mm_reset(&view);
     guest_paged_clear(&space->paged);
     clear_high_bands(space);
-    space->memory.stack = (GuestRegion){0};
     space->brk_start = space->brk = 0;
 }
 

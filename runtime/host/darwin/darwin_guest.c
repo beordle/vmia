@@ -1075,6 +1075,8 @@ static pid_t fork_host_child(sigset_t *mask) {
     int error = errno;
     if (task.engine->after_fork) task.engine->after_fork(!pid);
     if (!pid) {
+        memset(&threads_lock, 0, sizeof(threads_lock));
+        memset(&children_lock, 0, sizeof(children_lock));
         pthread_mutex_init(&threads_lock, NULL);
         pthread_mutex_init(&children_lock, NULL);
         darwin_instance_shared_forked();

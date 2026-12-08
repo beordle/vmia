@@ -4,6 +4,7 @@
 // Lock and condition-variable types for POSIX hosts (Darwin, Linux). See core/host_sync.h.
 
 #include <pthread.h>
+#include <string.h>
 
 #if defined(__linux__)
 #include <stdatomic.h>
@@ -21,7 +22,10 @@ static inline void kernel_cond_signal(KernelCond *c) { pthread_cond_signal(c); }
 static inline void kernel_cond_broadcast(KernelCond *c) { pthread_cond_broadcast(c); }
 #endif
 
-static inline void kernel_mutex_init(KernelMutex *m) { pthread_mutex_init(m, NULL); }
+static inline void kernel_mutex_init(KernelMutex *m) {
+    memset(m, 0, sizeof(*m));
+    pthread_mutex_init(m, NULL);
+}
 static inline void kernel_mutex_destroy(KernelMutex *m) { pthread_mutex_destroy(m); }
 static inline void kernel_mutex_lock(KernelMutex *m) { pthread_mutex_lock(m); }
 static inline void kernel_mutex_unlock(KernelMutex *m) { pthread_mutex_unlock(m); }
@@ -127,6 +131,7 @@ static inline void kernel_rwlock_write_unlock(KernelRwLock *l) {
 typedef pthread_rwlock_t KernelRwLock;
 
 static inline void kernel_rwlock_init(KernelRwLock *l) {
+    memset(l, 0, sizeof(*l));
 #if defined(__GLIBC__) && defined(__USE_GNU)
     pthread_rwlockattr_t attributes;
     pthread_rwlockattr_init(&attributes);

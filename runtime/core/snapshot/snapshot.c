@@ -23,6 +23,7 @@
 #include "core/task/sys_cred.h"
 #include "core/fd/sys_file.h"
 #include "core/task/sys_process.h"
+#include "core/tty/pty.h"
 #include "core/task/sys_task.h"
 #include "core/task/sys_signal.h"
 #include "core/task/vdso.h"
@@ -1069,9 +1070,9 @@ static int put_file(KernelSnapshotSave *save, SnapshotWriter *out, uint32_t inde
     KernelObjectId pipe;
     int64_t offset;
     unsigned open_flags;
-    // Reopening a core pipe by path cannot reconstruct its queue, even when tmpfs names it.
+    // Reopening a core pipe or PTY by path cannot reconstruct its queue/termios, even when devfs/tmpfs names it.
     int by_object = !kernel_tmpfs_file_identity(file, tmpfs, sizeof(tmpfs), &ino, &offset, &open_flags) ||
-                    kernel_fifo_inode(file) || kernel_shared_fifo_file_id(file, &pipe);
+                    kernel_fifo_inode(file) || kernel_shared_fifo_file_id(file, &pipe) || kernel_pty_file(file);
     int error = by_object ? (file->ops->snapshot ? file->ops->snapshot(file->metadata, out) : -LINUX_ENOTSUP)
                           : put_path_file(save, out, file);
     if (error == -LINUX_ENOENT && !save->message[0]) { // no mount names it
@@ -1181,6 +1182,13 @@ static int put_threads(KernelSnapshotSave *save, SnapshotWriter *out) {
         snapshot_put_u32(out, (uint32_t)size);
         snapshot_put_bytes(out, regs, size);
         snapshot_put_u64(out, thread->gs_base); // version 1
+        // version 2: parked relative-timeout deadline (guest monotonic ns), so a restored
+        // parked sleep/poll/futex resumes with only its remaining duration.
+        uint8_t has_park_timeout =
+            (task->park.has_timeout && task->park.timeout_ns > 0 &&
+             kernel_clock_monotonic_ns() < task->park.timeout_ns) ? 1 : 0;
+        snapshot_put_u8(out, has_park_timeout);
+        if (has_park_timeout) snapshot_put_u64(out, (uint64_t)task->park.timeout_ns);
         snapshot_end(out);
     }
     return out->error;
@@ -1959,7 +1967,7 @@ static const KernelSnapshotFileKind *find_kind(const KernelSnapshotRestore *rest
         &closed_kind, &tmpfs_file_kind, &kernel_eventfd_snapshot_kind, &kernel_timerfd_snapshot_kind, &kernel_epoll_snapshot_kind,
         &kernel_signalfd_snapshot_kind, &kernel_generated_snapshot_kind, &kernel_camera_snapshot_kind,
         &kernel_uevent_snapshot_kind, &kernel_proc_fdinfo_snapshot_kind, &kernel_shared_pipe_snapshot_kind,
-        &kernel_pidfd_snapshot_kind,
+        &kernel_pidfd_snapshot_kind, &kernel_pty_snapshot_kind,
     };
     for (size_t i = 0; i < sizeof(core_kinds) / sizeof(core_kinds[0]); ++i)
         if (core_kinds[i]->id == id) return core_kinds[i];
@@ -2189,6 +2197,12 @@ static int restore_thread(KernelSnapshotRestore *restore, RestoreState *state, u
     record.regs_size = snapshot_get_u32(in);
     record.regs = snapshot_get_view(in, record.regs_size);
     if (version >= 1) record.gs_base = snapshot_get_u64(in);
+    int has_park_timeout = 0;
+    int64_t park_timeout_ns = 0;
+    if (version >= 2) {
+        has_park_timeout = snapshot_get_u8(in) != 0;
+        if (has_park_timeout) park_timeout_ns = (int64_t)snapshot_get_u64(in);
+    }
     if (error || in->error) return FAIL(restore, error ? error : in->error, "a thread's record is damaged");
     KernelTask *task = NULL;
     if ((error = restore->thread(restore, &record, &task))) {
@@ -2210,6 +2224,11 @@ static int restore_thread(KernelSnapshotRestore *restore, RestoreState *state, u
     task->altstack = altstack;
     kernel_signal_queue_clear(&task->pending);
     task->pending = pending; // nothing posts to a thread that does not run yet
+    if (has_park_timeout && park_timeout_ns > 0) {
+        task->park.timeout_ns = park_timeout_ns;
+        task->park.has_timeout = 1;
+        task->park.redo = 1;
+    }
     return 0;
 }
 
@@ -2250,7 +2269,7 @@ static const struct {
     {SNAPSHOT_FILE, 0, "file", restore_file},
     {SNAPSHOT_FILE_REFERENCE, 0, "session file reference", restore_file_reference},
     {SNAPSHOT_DESCRIPTOR, 0, "descriptor", restore_descriptor},
-    {SNAPSHOT_THREAD, 1, "thread", restore_thread}, // 1: the GS base
+    {SNAPSHOT_THREAD, 2, "thread", restore_thread}, // 1: the GS base; 2: parked relative-timeout deadline
     {SNAPSHOT_DNS_MAP, 0, "fake-ip names", restore_dns_map},
     {SNAPSHOT_TMPFS, 0, "tmpfs", restore_tmpfs},
     {SNAPSHOT_TMPFS_REFERENCE, 0, "session tmpfs reference", restore_tmpfs_reference},

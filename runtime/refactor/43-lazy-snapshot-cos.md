@@ -226,4 +226,5 @@ HTTP Range 只能一次拉取文件里**物理连续**的字节。如果热页�
   1. `ARMED ⇔ MISSING`：`fill` / `drop`（含 `MADV_DONTNEED`）原子伴随解绑，不留悬空 `PROT_NONE` / `LAZY`。
   2. 压缩块原子性：非 `RAW` 块遇部分 drop 先物化再裁。
   3. 单点生命周期：`mm_reset()`（含 `memory.stack`）由 `core/mm/mm.c` 统一驱动 `guest_memory_lazy_drop_all()`。
-- **已知快照限制**：PTY / AF_UNIX / FUSE 不支持快照；相对超时中途拍快照尚未序列化剩余时间；Rosetta `restore` 后 `fork()` 存在上游既有挂起（与 `--lazy` 无关）；Linux / Win64 / WinARM64 / iOS 为交叉编译验证。
+- **跨宿主同步与新增能力**：Darwin / Linux / Win64 / Wasm 全部开启 `compress_blocks = 1`（64 KiB LZ4 块压缩）；ESP32 对齐 `GUEST_WINDOW_PAGE_LAZY` 快路径与 `mm_reset()`；`SNAPSHOT_THREAD` v2 序列化 `park.timeout_ns` 以精确保留 parked 相对超时剩余时长；`KERNEL_SNAPSHOT_FILE_PTY = 14`（`core/tty/pty.c`）支持 PTY master/replica 与 Wasm `-t` 控制台快照恢复；修复 macOS `kernel_rwlock_init`/`kernel_mutex_init` 在 `fork()` 后未清零导致的 `kernel_locks_after_fork()` 死锁（Rosetta `run` / eager `restore` / `--lazy` `restore` 后 `fork()` 全部实测通过）。
+- **剩余已知快照限制**：AF_UNIX / FUSE 不支持快照；Linux / Win64 / ESP32 为交叉编译验证（未在本机实跑）。

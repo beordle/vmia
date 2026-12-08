@@ -1796,7 +1796,8 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
         .process = &self->process, .files = &self->kernel_files, .memory = &space,
         .brk_start = self->space.brk_start, .brk = self->space.brk, .cpu = &worker.cpu,
         .isa = &guest_isa, .same_cpu_only = same_cpu,
-        .proc = &worker.mounts.vfs.proc, .untouched = untouched_pages, .host = self, .thread_state = thread_state};
+        .proc = &worker.mounts.vfs.proc, .untouched = untouched_pages, .host = self, .thread_state = thread_state,
+        .compress_blocks = 1};
     SnapshotWriter writer;
     snapshot_writer_init(&writer, emit, context);
     kernel_snapshot_freeze(control_task);

@@ -223,6 +223,7 @@ enum {
     KERNEL_SNAPSHOT_FILE_UEVENT = 11,    // the guest's hotplug subscription
     KERNEL_SNAPSHOT_FILE_PROC_FDINFO = 12, // procfs descriptor slot and its read cursor
     KERNEL_SNAPSHOT_FILE_PIDFD = 13,     // a pidfd (core/task/pidfd.h): pid, identity, flags
+    KERNEL_SNAPSHOT_FILE_PTY = 14,       // a pseudo-terminal master or replica end (core/tty/pty.c)
     KERNEL_SNAPSHOT_FILE_HOST = 64,      // host kinds from here on
     KERNEL_SNAPSHOT_FILE_HOST_STREAM = 64, // a standard stream of the worker (host/posix/host_file.c)
     KERNEL_SNAPSHOT_FILE_HOST_PIPE = 65,   // an end of a host pipe, with what it holds
