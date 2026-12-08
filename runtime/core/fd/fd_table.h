@@ -268,7 +268,8 @@ typedef struct KernelFileOps {
     const struct GuestFdResource *(*host_file)(void *obj);
     // The file's first `size` bytes, read-only, for the loader of execve (kernel_file_load): a
     // host file maps them, so the loader reads the page cache instead of a copy, and only the
-    // pages it looks at. NULL, or NULL returned: core/ reads the file instead. `unview` ends a
+    // pages it looks at; an image in memory (core/fs/imagefs.h) gives its own bytes. NULL, or
+    // NULL returned: core/ reads the file instead. `unview` ends a
     // view. Optional.
     const unsigned char *(*view)(void *obj, size_t size);
     void (*unview)(const unsigned char *view, size_t size);

@@ -1587,12 +1587,12 @@ static void mount_file_systems(WorkerProcess *self) {
     kernel_builtin_init(&worker.vfs, GUEST_X86_64,
                         KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_PTS | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE |
                             KERNEL_BUILTIN_IDENTITY,
-                        &self->space.memory, &self->files, random_bytes, process_id, parent_process_id);
+                        &worker.instance.instance, &self->space.memory, &self->files, random_bytes, process_id,
+                        parent_process_id);
     worker.vfs.proc.instance = &worker.instance.instance;
     worker.vfs.dev.open_terminal = open_terminal;
-    if (kernel_builtin_mount(&worker.vfs, files)) fail("cannot mount the kernel's file systems");
     // /dev/shm is the instance's: every process of it sees the same files.
-    if (kernel_builtin_join(&worker.vfs, &worker.instance.instance)) fail("cannot mount /dev/shm");
+    if (kernel_builtin_mount(&worker.vfs, files)) fail("cannot mount the kernel's file systems");
     if (dir_fs_init(&worker.devices, "/dev", &kernel_block_hooks)) fail("cannot open the host's /dev");
     worker.host_devices = (KernelMount){
         .prefix = "/dev", .ops = &dir_fs_ops, .fs = &worker.devices, .root = dir_fs_root(&worker.devices)};

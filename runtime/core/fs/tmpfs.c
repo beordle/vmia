@@ -1964,7 +1964,7 @@ int kernel_tmpfs_destroy(KernelTmpFs *fs) {
 int kernel_tmpfs_attach(KernelTmpFs *fs, Instance *instance, const char *name) {
     const KernelBlockHooks *block = fs->store ? fs->block : NULL;
     int shared = instance && instance->tmpfs && instance->processes;
-    if (fs->store && !shared) return 0;
+    if (fs->store && (!shared || fs->store == instance->tmpfs)) return 0; // as asked already
     // Its names are another store's now: the cache knows them by the same file system.
     int error = kernel_tmpfs_destroy(fs);
     if (error) return error;
