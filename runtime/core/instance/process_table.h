@@ -52,7 +52,7 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 17,
+    KERNEL_PID_TABLE_VERSION = 19,
     KERNEL_PID_NS_DEPTH = 32,
     KERNEL_PID_NAMESPACES = 128,
     KERNEL_PID_EXITS = 64,        // reaped processes whose wait status pidfds can still read
@@ -209,18 +209,43 @@ typedef struct {
     uint32_t reserved;
 } KernelPidTerminal;
 
-// A request of a tracer on its stopped tracee (kernel_ptable_ptrace_request), which the tracee
-// answers itself (core/task/ptrace.c): its memory and registers are in the host process that runs it.
-enum { KERNEL_PTRACE_DATA = 576 }; // the largest register set of a guest ABI (AArch64's FP/SIMD: 528)
+// A request of one thread of the instance to another process (core/task/remote.h): to read or write
+// its memory, which the relay thread of the host process that runs it answers whether the process
+// runs or not, or to read or write the registers of a thread stopped for its tracer, which that
+// thread answers itself. In the slot of the requester's record: a thread has one request at a
+// time, which it makes and waits for. Its bytes, in and out, are in the requester's transfer block
+// (KernelTransferBlocks), which only the answerer writes while the request is its, under the
+// table's lock.
+enum {
+    KERNEL_REMOTE_FREE = 0,
+    KERNEL_REMOTE_POSTED,   // waiting for its answerer
+    KERNEL_REMOTE_TAKEN,    // being answered
+    KERNEL_REMOTE_ANSWERED, // its result is in, for the requester to take
+};
+enum { KERNEL_REMOTE_MEMORY = 1, KERNEL_REMOTE_THREAD = 2 }; // who answers (above)
 typedef struct {
-    uint32_t op;       // what is asked (core/task/ptrace.c); 0: nothing
-    uint32_t posted;   // moves with each request
-    uint32_t served;   // `posted` once answered
-    int32_t result;    // the answer: 0 or a negative Linux errno
-    uint64_t address;  // where in the tracee's memory, or which register set
-    uint64_t size;     // how many bytes of `data` are in use
-    unsigned char data[KERNEL_PTRACE_DATA]; // in and out
-} KernelPtraceRequest;
+    uint32_t state;       // KERNEL_REMOTE_*
+    uint32_t answerer;    // KERNEL_REMOTE_MEMORY or KERNEL_REMOTE_THREAD
+    uint32_t op;          // what is asked (core/task/remote.h)
+    uint32_t sequence;    // moves with each request of the slot
+    int32_t requester;    // the requesting thread, and its process, whose waits the answer ends
+    int32_t requester_tgid;
+    int32_t target;       // the process (memory) or thread (registers) asked
+    uint32_t space;       // memory: the address space asked about (kernel_ptable_space); 0 any
+    int64_t target_host;  // the host process that answers a memory request
+    int64_t result;       // bytes done, or a negative Linux errno
+    uint64_t address;     // where in its memory, or which register set
+    uint64_t length;      // how many bytes of its memory are asked for
+    uint64_t size;        // bytes in the transfer block, in and then out
+} KernelRemoteRequest;
+
+// The transfer blocks, one per record slot: in the instance's memory after everything a host commits
+// at once (core/instance/instance.h), so that a host that reserves memory before it commits it
+// (Windows) commits a block only when its slot first makes a request (Instance.commit_reserved).
+enum { KERNEL_TRANSFER_BLOCK = 16 * 1024 };
+typedef struct {
+    unsigned char bytes[KERNEL_PID_SLOTS][KERNEL_TRANSFER_BLOCK];
+} KernelTransferBlocks;
 
 // A thread's tracing (refactor/32-ptrace.md), in the slot of its record: what its tracer, in any host
 // process of the instance, and the thread itself read and change, under the table's lock but for
@@ -237,7 +262,6 @@ typedef struct {
     int32_t resume;        // the signal the tracer's restart passes on, 0 for none
     uint64_t message;      // PTRACE_GETEVENTMSG
     LinuxSignalfdSiginfo siginfo; // the signal of a signal-delivery-stop (PTRACE_GETSIGINFO)
-    KernelPtraceRequest request;  // of its tracer while it is stopped
     // Moves as the tracer restarts the thread or lets it go; the stopped thread sleeps on it
     // (KernelProcessTableHost.wait), the tracer wakes it (KernelProcessTableHost.notify).
     _Atomic uint32_t wake;
@@ -270,6 +294,14 @@ typedef struct {
     uint32_t reserved;
     KernelPidExit exits[KERNEL_PID_EXITS];
     KernelPtraceRecord ptrace[KERNEL_PID_SLOTS]; // of the record in the same slot
+    KernelRemoteRequest remote[KERNEL_PID_SLOTS]; // of the thread whose record is in the same slot
+    // Of the process record in the same slot: which of its address spaces it has, moved by each
+    // execve (kernel_ptable_space); 0 until something asks.
+    uint32_t spaces[KERNEL_PID_SLOTS];
+    // Requests posted and not yet answered: answerers look, and ends look for those of a process
+    // that goes, only when there are some.
+    _Atomic uint32_t remote_open;
+    uint32_t reserved_remote;
 } KernelPidTable;
 
 enum { KERNEL_PID_TABLE_SETUID = 1 }; // execve honors set-user-ID bits (--allow-setuid)
@@ -333,6 +365,9 @@ typedef struct KernelProcessTable {
     // (kernel_local_instance_init, through its wake-ups, core/event/wake.h). NULL: nothing rings.
     void (*ring)(struct KernelProcessTable *table, int64_t host);
     void *ring_context;
+    // The instance's transfer blocks in this process (KernelRemoteRequest), NULL where the table is
+    // not an instance's (requests then fail with ENOSYS).
+    KernelTransferBlocks *transfers;
 } KernelProcessTable;
 
 // ---- Setting up ---------------------------------------------------------------------------------
@@ -493,27 +528,48 @@ void kernel_ptable_ptrace_done(KernelProcessTable *table);
 // Restarts stopped thread `target` of `tracer` with `signal` (0: none) passed on, and lets it go
 // with `detach`: 0, or -ESRCH (kernel_ptable_ptrace_get).
 int kernel_ptable_ptrace_resume(KernelProcessTable *table, int32_t tracer, int32_t target, int detach, int signal);
+// Thread `tid`, when it is stopped for its tracer, looks again whether it is to stay stopped: it is
+// to end (kernel_ptrace_end). It stays stopped for the tracer, as the table sees it, until it ends.
+void kernel_ptable_ptrace_wake(KernelProcessTable *table, int32_t tid);
 // The tracing of the thread whose work word (KernelPidRecord.work) is `work`; NULL for a word that
 // is not one of the table's.
 KernelPtraceRecord *kernel_ptable_trace_of(KernelProcessTable *table, const _Atomic uint32_t *work);
-// Thread `tracer` asks its stopped tracee `target` *request (its op, address, size and data) and
-// sleeps until the tracee answers: the answer's result, with *request's size and data as the tracee
-// left them; -ESRCH when `target` is not a stopped tracee of `tracer`, or stops being one before it
-// answers (it is restarted, let go of or ends).
-int kernel_ptable_ptrace_request(KernelProcessTable *table, int32_t tracer, int32_t target,
-                                 KernelPtraceRequest *request);
-// For the stopped thread whose tracing is `trace`: 1 with a copy of the request it has to answer in
-// *out, or 0 when none waits.
-int kernel_ptable_ptrace_asked(KernelProcessTable *table, KernelPtraceRecord *trace, KernelPtraceRequest *out);
-// It answers `answer` (that copy, with its result, size and data): the tracer's request returns.
-void kernel_ptable_ptrace_answer(KernelProcessTable *table, KernelPtraceRecord *trace,
-                                 const KernelPtraceRequest *answer);
 // Thread `tid` stops for its tracer with wait status `status` (and, for a signal-delivery-stop,
 // `info`; `message` for PTRACE_GETEVENTMSG): its tracer's waits see it, and its process gets
 // SIGCHLD (CLD_TRAPPED). 1 with the value of the record's `wake` as of the stop in *seen, for the
 // thread to sleep on until it moves; 0 when it is not traced (any more).
 int kernel_ptable_ptrace_stop(KernelProcessTable *table, int32_t tid, int32_t status, const LinuxSignalfdSiginfo *info,
                               uint64_t message, uint32_t *seen);
+
+// ---- Requests to another process (core/task/remote.h) ----------------------------------------
+
+// The transfer block of thread `tid`, for the request it is about to make; NULL when it has no
+// record or the table no blocks.
+unsigned char *kernel_ptable_remote_block(KernelProcessTable *table, int32_t tid);
+// Thread `tid` makes `request` (its answerer, op, target, address and size; the input already in its
+// transfer block) and sleeps until it is answered: the result, with request->size the bytes in the
+// block now. -ESRCH when the target is not there, or (KERNEL_REMOTE_THREAD) not a thread stopped for
+// `tid`, or it goes before it answers. A signal `task` can take ends the wait with -EINTR while
+// nobody has taken the request yet (it is withdrawn); once taken, the wait goes on.
+int64_t kernel_ptable_remote_call(KernelProcessTable *table, struct KernelTask *task, int32_t tid,
+                                  KernelRemoteRequest *request);
+// The address space process `pid` has now, which an execve replaces: its process identity
+// (KernelPidRecord.identity) and the space's number (never 0), for a request of memory that must
+// be of that space and no later one (KernelRemoteRequest.space: /proc/PID/mem). 0, or -ESRCH.
+int kernel_ptable_space(KernelProcessTable *table, int32_t pid, uint64_t *identity, uint32_t *space);
+// Whether some request waits for an answerer. Takes no lock.
+int kernel_ptable_remote_waiting(KernelProcessTable *table);
+// For the answerer of `kind`: the relay of host process `host` (KERNEL_REMOTE_MEMORY; with `tid`,
+// for process `tid` alone, where the host process runs several in memories of their own), or
+// stopped thread `tid` (KERNEL_REMOTE_THREAD). Takes the first request posted for it: 1 with a copy of it
+// in *out, its slot in *slot, and its input (out->size bytes at most `capacity`) copied to `input`;
+// 0 when none waits.
+int kernel_ptable_remote_take(KernelProcessTable *table, unsigned kind, int64_t host, int32_t tid,
+                              KernelRemoteRequest *out, uint32_t *slot, void *input, size_t capacity);
+// Answers the request taken from `slot` (`taken`, as kernel_ptable_remote_take gave it) with `result`
+// and `size` bytes of `output`; nothing when its requester is gone meanwhile.
+void kernel_ptable_remote_answer(KernelProcessTable *table, uint32_t slot, const KernelRemoteRequest *taken,
+                                 int64_t result, const void *output, size_t size);
 
 // ---- Questions ----------------------------------------------------------------------------------
 

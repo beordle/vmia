@@ -37,6 +37,9 @@ typedef struct {
     void (*make_page)(uintptr_t at, size_t size, int64_t fill);
     // Lets another thread run a while. Async-signal-safe.
     void (*yield)(void);
+    // Gives back [at, at + size) of a reservation (reserve, reserve_at, zeroed), whatever is mapped
+    // there now (guest_window_destroy).
+    void (*release)(uintptr_t at, uint64_t size);
     size_t page_size; // the host's
     // How much of the guest's address space a slot reservation takes at once: the aligned group of
     // chunks a chunk is in, those of it without a slot (a power of two; at least a chunk). A host with
@@ -64,6 +67,42 @@ int guest_window_linear(GuestWindowTables *window, const GuestWindowHost *host, 
 // one piece. 0, or a negative Linux errno.
 int guest_window_chunked_init(GuestWindowTables *window, const GuestWindowHost *host, unsigned shift,
                               uint64_t arena);
+
+// Gives back everything the window holds on the host: its reservation (a linear window), or each
+// chunk's slot, the tables and their bookkeeping (a chunked one); what the guest mapped there goes
+// with it. For a guest process that ends while its host process goes on
+// (refactor/22-single-process.md, section 15). The window is empty afterwards.
+void guest_window_destroy(GuestWindowTables *window);
+
+// ---- Closed windows kept for the next guest process ---------------------------------------------
+//
+// A host process that runs several guest processes (refactor/22-single-process.md, section 15) makes
+// a window for each fork child and each vfork child's execve, and gives it back as the process ends:
+// reserving, making the tables' first pages and giving them back cost more than the rest of the
+// fork's bookkeeping (each a change to the host's address space, under its lock, beside the other
+// processes' threads). guest_window_close keeps a closed window instead, up to GUEST_WINDOW_KEPT of
+// them in the host process, and guest_window_linear and guest_window_chunked_init hand one out again
+// for a window of the same kind from the same host, as the engines' spaces are kept and handed out
+// (LinuxEngine.close).
+//
+// What a kept window holds of its last process: nothing the next can see. The caller unmapped every
+// mapping the guest had, so that all of it is the host's reservation again, which holds nothing and
+// faults (MmHost.unmap); and guest_window_close gives back the slots of a chunked window's chunks
+// outside the arena, their entries GUEST_WINDOW_NO_CHUNK again, found from the pages of the reverse
+// table that are made, never touching the others. The arena's slots stay, at the deltas a new window
+// gives them. Translations are the engines': an engine space is closed, its translations dropped,
+// before its window is, and code translated for one window runs in any of its kind
+// (refactor/27-shared-translations.md, section 12).
+enum { GUEST_WINDOW_KEPT = 8 };
+
+// The window, whose guest mappings are all gone (the caller unmapped them), is the caller's no more:
+// kept for the next (above), or, when GUEST_WINDOW_KEPT are kept already, given back
+// (guest_window_destroy). The window is empty afterwards.
+void guest_window_close(GuestWindowTables *window);
+// How many windows the host process keeps (guest_window_close), for tests.
+unsigned guest_window_kept(void);
+// Gives back every window kept (guest_window_destroy), for tests and leak checks.
+void guest_window_drop_kept(void);
 
 // A fault at host address `address`: when it is in a page of the tables not made yet, this makes it,
 // and the access that faulted can go again (1); else 0. Async-signal-safe.

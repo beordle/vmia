@@ -79,24 +79,45 @@ typedef struct {
 | `PTRACE_INTERRUPT`、ATTACH 的 SIGSTOP | 线程被打断（`HostThread.interrupt`），在下一个安全点（系统调用边界或引擎安全点）进入停止，和 job control 停止的到达方式相同 |
 | 单步 | 引擎在一条指令后产生 SIGTRAP（`TRAP_TRACE`），走信号投递停止 |
 
-### 3.3 tracer 的请求由 tracee 自己执行
+### 3.3 对另一个进程的请求：中继线程读写内存，停住的线程读写寄存器
 
-tracer 和 tracee 通常在不同的宿主进程里，tracer 不能直接读 tracee 的内存和寄存器。不引入任何宿主原语（Linux 的 `process_vm_readv`、Windows 的 `ReadProcessMemory`、Mach 的 `vm_read` 各不相同，权限模型也不同），而是让 **停着的 tracee 线程自己** 执行 tracer 的请求：它本来就在 core 里睡着（3.2），手里有自己的 `GuestContext`、信号掩码和地址空间。
+tracer 和 tracee 通常在不同的宿主进程里，tracer 不能直接读 tracee 的内存和寄存器。不引入任何宿主原语（Linux 的 `process_vm_readv`、Windows 的 `ReadProcessMemory`、Mach 的 `vm_read` 各不相同，权限模型也不同，macOS 的 `task_for_pid` 没有授权不能用），而是让目标宿主进程里的线程代为执行（`core/task/remote.h`）：
 
-1. 每个跟踪记录带一个请求（`KernelPtraceRequest`，在 `KernelPtraceRecord` 里，与记录同一个槽位）：操作、地址、长度、576 字节数据区（最大的寄存器组是 AArch64 的 FP/SIMD，528 字节）、结果、`posted` 和 `served` 两个序号。一个 tracee 只有一个 tracer 线程，tracer 的请求是同步的，所以一个槽就够，不需要池和分配；
-2. tracer（`kernel_ptable_ptrace_request`）在表锁下确认目标是自己的、停着的 tracee，填好请求、`posted` 加一，推进 tracee 的 `wake` 并 `notify` 它的宿主进程，然后在自己进程记录的 `events` 字上睡（`KernelProcessTableHost.wait`，放开锁）；
-3. tracee 在 `kernel_ptrace_hold` 的等待之后再问时（就地睡的宿主上，`wait` 返回时已重新持有 SIGNAL 类的锁：地址空间读锁和信号锁），取请求（`kernel_ptable_ptrace_asked`）、执行、写回结果（`kernel_ptable_ptrace_answer`：`served = posted`，推进 tracer 进程的 `events` 并 `notify`），然后接着睡；
-4. tracer 醒来，序号对上就取结果和数据；tracee 被恢复、解除或结束（`trace_ends`：线程或进程结束、`execve` 去掉其他线程时）都会叫醒它，返回 `ESRCH`。
+- **内存**（`PEEK/POKE TEXT/DATA`、`process_vm_readv/writev`、`/proc/PID/mem`）由目标宿主进程的**中继线程**执行（`kernel_signal_relay` 取完排队的信号后调用 `kernel_remote_serve`）。目标停不停都一样：中继线程拿地址空间读锁，和运行中的线程并发读写，与 Linux 的 `access_process_vm` 一样不保证原子性。强制写（下面）也是它做：worker 的 `GUEST_MPROTECT` 约定可以由只有 `process` 的替身任务调用（`core/guest.h`），各 worker 的实现本来就只用进程级的状态；
+- **寄存器、信号掩码**（`GETREGS` 一族、`SIGMASK`）由**停住的 tracee 线程自己**执行：它停着时每次问 `kernel_ptrace_hold` 都先取排队的请求（3.2，`35-exec-phases.md` 第 4 节），手里有自己的 `GuestContext`，FS/GS 基址只有它自己能取（`GUEST_THREAD_BASES` 是调用线程的）。
 
-执行请求：
+请求记录（`KernelRemoteRequest`，`KernelPidTable.remote`）放在**发请求线程**的槽位里：一个线程同一时刻只有一个同步请求，所以不需要分配；多个进程可以同时读同一个目标。字段是执行者种类、操作、目标、地址、长度、结果、状态（`POSTED`、`TAKEN`、`ANSWERED`）和序号。
 
-- 读内存：`guest_copy_in`，读不到是 `EIO`；
-- 写内存：`guest_copy_out_prefix`（经 `exec_copy_out`，引擎丢掉被改写的翻译，`POKETEXT` 写的断点立即生效）。目标页 guest 不可写（代码页）时按 Linux 的 `FOLL_FORCE`：把锁扩到 `KSYS_LOCK_ALL`（`kernel_lock_widen`，地址空间写锁，其他线程看不到中间状态），经 worker 的 `mprotect`（`GuestHost.operation(GUEST_MPROTECT)`）临时加上写权限、写入、恢复原权限（区域记录随后合并回原样），再缩回原来的锁（`kernel_lock_narrow`）。每个宿主都已有 `mprotect`，不需要新原语；
+数据放在发请求线程槽位对应的**传输块**里（`KernelTransferBlocks`，每槽 16 KiB，共 16 MiB），位于实例共享内存末尾、管道缓冲之后的保留区：Linux 和 macOS 上没碰过的页不占内存；Windows 上这一段只保留不提交，块在第一次使用时由 `Instance.commit_reserved` 提交（原来管道缓冲专用的 `commit_pipe_payload` 改成这个通用名字）。进程表里每槽只多约 60 字节。
+
+流程（`kernel_ptable_remote_call`）：
+
+1. 发请求的线程把输入写进自己的块，在表锁下确认目标（内存：活着的进程，记下它的宿主进程；寄存器：自己的、停着的 tracee），记录置为 `POSTED`，`remote_open` 加一；
+2. 唤醒执行者：内存请求按目标宿主进程的门铃（`KernelProcessTable.ring`），寄存器请求推进 tracee 的 `wake` 并 `notify`；
+3. 自己在本进程记录的 `events` 字上睡（`KernelProcessTableHost.wait`，放开锁，可被信号打断）；
+4. 执行者在表锁下取走请求（`kernel_ptable_remote_take`：置为 `TAKEN`，把输入复制到自己的缓冲），不持表锁执行，再在表锁下确认请求还是那一个（序号、发请求的线程），把结果写进块、置为 `ANSWERED`，推进发请求进程的 `events` 并 `notify`（`kernel_ptable_remote_answer`）；
+5. 发请求的线程醒来，取结果，从块里读出返回的数据。
+
+块只有两种写法：发请求的线程在没有请求时写它；执行者只在表锁下、确认请求还在时写它。所以发请求的线程中途死掉（`release` 清掉它的请求、序号加一），即使槽位被新线程复用，迟到的应答也不会写坏新请求的数据。
+
+失败和打断：
+
+- 目标线程或进程结束（`trace_ends` → `remote_ends`：线程或进程结束、`execve` 去掉其他线程时），等着它的请求以 `ESRCH` 结束；
+- `remote_open` 为 0 时，中继线程和结束路径都不扫描请求，对不用 ptrace 的程序没有代价；
+- 信号在请求被取走之前到来：请求撤回，系统调用返回 `ERESTARTNOINTR`，信号处理完后重新发起（`process_vm_*` 已经完成一部分时返回已完成的字节数）。已被取走的请求不撤回，等到应答为止。
+
+执行的内容：
+
+- 读内存：可读的前缀（`guest_memory_prefix` + `guest_copy_in`），返回读到的字节数；PEEK 读不满 8 字节是 `EIO`，`process_vm_readv` 一个都读不到是 `EFAULT`；
+- 普通写：可写的前缀（`guest_copy_out_prefix`，经 `exec_copy_out` 让旧翻译失效），`process_vm_writev` 不带 `FOLL_FORCE`，写代码页是 `EFAULT`；
+- 调试器的读写（`PEEK/POKE`、`/proc/PID/mem`）按 Linux 的 `FOLL_FORCE`：guest 能读写的直接读写；目标页 guest 不可读（`PROT_NONE`）或不可写（代码页，写断点）时，把锁扩到 `KSYS_LOCK_ALL`（`kernel_lock_widen`，地址空间写锁，其他线程看不到中间状态），经 worker 的 `mprotect`（`GuestHost.operation(GUEST_MPROTECT)`）临时加上所缺的权限、读写、恢复原权限（区域记录随后合并回原样），再缩回原来的锁（`kernel_lock_narrow`）。每个宿主都已有 `mprotect`，不需要新原语；
 - 寄存器、掩码：读写停止时的 `GuestContext` 和任务的信号掩码（3.5）。
 
-和最初设计（中继线程执行、实例里一池通道）的区别：请求要求 tracee 停着，这正是 ptrace 本身的要求；不需要中继线程知道哪个线程停着、`task->regs` 是否有效，也不需要通道分配。代价是 `process_vm_readv/writev` 和 `/proc/PID/mem`（目标不必停着）不能走这条路，要由目标宿主进程的中继线程执行同样的 `answer`，留到后面。
+目标就是调用者自己时（`process_vm_readv` 读自己、`/proc/self/mem`）直接复制，不发请求。
 
-一次往返是两次跨进程唤醒（推进 `wake`、推进 `events`）。strace 读字符串用 `process_vm_readv`，那时再量 `strace -f` 一个 shell 脚本相对原生的倍数（`tests/perf/README.md`）。
+**`/proc/PID/mem`**（`core/fs/proc_mem.c`）：打开时按 `PTRACE_MODE_ATTACH` 检查（进程自己除外，否则 `EACCES`），并记下进程此刻的地址空间号（`kernel_ptable_space`：`KernelPidTable.spaces`，每次 `execve` 加一，此时还在等的内存请求一律 `ESRCH`）。读写的偏移就是地址（`lseek` 支持 `SEEK_SET`、`SEEK_CUR`），读写都按 `FOLL_FORCE`，到第一个做不了的字节为止；一个字节都做不了是 `EIO`；目标换了程序或已结束，读写返回 0，与 Linux 的 `mem_rw` 相同。权限按 `PTRACE_MODE_ATTACH_FSCREDS`（`kernel_ptrace_may_attach` 的 `creds` 参数：ptrace、`process_vm_*` 和 perf 用真实身份，打开 `/proc` 的文件用文件系统身份，同 Linux）。它的打开文件描述和 `/dev` 的设备一样（`core/fd/shared_status.h`）：只有一个进程持有时是进程自己的；fork 或经 `SCM_RIGHTS` 传给别的进程后放进实例（`KernelDescriptionStatus`，多了一个 `position`），位置大家共用，别的进程由 procfs 的 `adopt_description` 按描述里的 pid 和地址空间号重建文件。快照遇到它拒绝。
+
+一次往返是两次跨进程唤醒（门铃或 `wake`，然后是 `events`）。大块传输按 16 KiB 一段往返。`strace -f` 一个 shell 脚本相对原生的倍数在第 5 步量（`tests/perf/README.md`）。
 
 ### 3.4 等待和 SIGCHLD
 
@@ -124,6 +145,8 @@ int (*ptrace_fpregs_set)(GuestContext *regs, const void *in);
 实际的成员是 `ptrace_regs_bytes`、`ptrace_fpregs_bytes` 和上面四个函数（`abi/x86_64/ptrace.c`、`abi/aarch64/ptrace.c`），外加 `ptrace_user_bytes`、`ptrace_user_debug`：x86-64 的 `struct user` 的大小（912）和调试寄存器的偏移（848），`PEEKUSER/POKEUSER` 按它把偏移映射到同一组寄存器（调试寄存器读为 0，只能写 0，其他位置读为 0、写返回 `EIO`，同 Linux 的 `arch_ptrace`）；AArch64 为 0，它的 Linux 没有 `PEEKUSER` 和 `GETREGS` 这一族，都返回 `EIO`。
 
 x86-64 的 FS、GS 基址在引擎的线程状态里，不在 `GuestContext` 里：worker 操作 `GUEST_THREAD_BASES`（`core/guest.h`，读或写调用线程的两个基址；Linux、Windows x64、Rosetta worker 接了，引擎侧是 `x86_shadow_thread_bases`）。AArch64 的 `tpidr_el0` 在 `GuestContext` 里，worker 返回 `ENOSYS` 即可。`orig_rax` 是停止所在的系统调用号（信号投递停止在系统调用返回时是它，其他时候 -1），由 `deliver` 传给 `kernel_ptrace_stop_signal`，停着时记在 `task->trace_stop.syscall`；tracer 改它暂时不影响重启（第 3 步的系统调用停止才用到）。
+
+`GUEST_THREAD_BASES` 和强制读写内存时的 `GUEST_MPROTECT`（`core/task/remote.c`）都经过 tracee 进程自己的 `KernelProcess.guest_host`。窗口模式下进程内 fork 出来的 guest 进程（22 号文档第 15 节）由 worker 的 `make_process` 建，它也必须填上自己的 `guest_host`：Windows x64 worker 原来只在启动、恢复和宿主 fork 的路径上填，进程内的子进程是 NULL，于是 `GETREGS` 读出的 FS 基址是 0、`SETREGS` 返回 `EIO`（wine 下 `--debug window=linear` 的 `getregs`、`breakpoint`、`setregs-resume`）。
 
 ### 3.6 引擎
 
@@ -169,11 +192,13 @@ x86-64 的 FS、GS 基址在引擎的线程状态里，不在 `GuestContext` 里
    测试：`tests/linux/ptrace.c`（15 项，原生和 Linux worker 都通过，`tests/linux/run.sh` 的 `shadow-ptrace`；Windows worker 在 wine 下与原生逐行对比，`tools/wine_smoke.sh`）。LTP 的 ptrace01、03、05、06 在 Linux worker 上通过（原来是 ENOSYS）；ptrace07 到 10 要寄存器和硬件断点。
 
    没做的：`PTRACE_INTERRUPT`、`LISTEN` 和 job control 的组停止在被跟踪时的报告方式；tracer 不是父进程时，tracee 的退出先报给 tracer（现在只报给父进程）；`PTRACE_O_EXITKILL`。
-2. **寄存器和内存**（已做）：tracee 自己执行请求（3.3）；`PEEKTEXT/DATA/USER`、`POKETEXT/DATA/USER`、`GETREGS/SETREGS`、`GETFPREGS/SETFPREGS`、`GETREGSET/SETREGSET`（`NT_PRSTATUS`、`NT_PRFPREG`）、`GETSIGMASK/SETSIGMASK`；写代码页按 `FOLL_FORCE`；强制信号（断点的 SIGTRAP）先停给 tracer。
+2. **寄存器和内存**（已做）：对另一个进程的请求（3.3）；`PEEKTEXT/DATA/USER`、`POKETEXT/DATA/USER`、`GETREGS/SETREGS`、`GETFPREGS/SETFPREGS`、`GETREGSET/SETREGSET`（`NT_PRSTATUS`、`NT_PRFPREG`）、`GETSIGMASK/SETSIGMASK`；写代码页按 `FOLL_FORCE`；强制信号（断点的 SIGTRAP）先停给 tracer；`process_vm_readv/writev`（目标不必停着，权限同 `PTRACE_MODE_ATTACH_REALCREDS`，部分完成返回已完成的字节数）。
 
-   测试：`tests/linux/ptrace.c` 加到 26 项（读写数据、读未映射地址 `EIO`、`GETREGS` 的 `orig_rax`/`rax`/`fs_base`、`PEEKUSER`、`GETREGSET`、`GETFPREGS` 的 MXCSR、`GETSIGMASK`、改 `rax`、写 `int3`、命中后 `rip` 是断点加一、改回代码并退回 `rip` 继续），原生、Linux worker 和 wine 下逐行相同；后来又加了一次投递里的两次停止、停在被信号打断的 `read` 里（放行和吞掉两种，之后 `read` 重启），共 29 项。LTP 的 ptrace01、03、05、06 在 wine 下也通过了；ptrace07 要 `NT_X86_XSTATE`，08 到 10 要调试寄存器。
+   测试：`tests/linux/ptrace.c` 共 49 项（读写数据、读未映射地址 `EIO`、`GETREGS` 的 `orig_rax`/`rax`/`fs_base`、`PEEKUSER`、`GETREGSET`、`GETFPREGS` 的 MXCSR、`GETSIGMASK`、改 `rax`、写 `int3`、命中后 `rip` 是断点加一、改回代码并退回 `rip` 继续；对一个在 `read` 里睡着的子进程 `process_vm_readv` 100 KiB（跨多个传输块、分两段本地缓冲）、读未映射地址 `EFAULT`、读到一半遇到未映射返回部分字节数、`flags` 非零 `EINVAL`、不存在的进程 `ESRCH`、读自己、`process_vm_writev` 后子进程看到新值、写子进程的代码 `EFAULT`；一次投递里的两次停止、停在被信号打断的 `read` 里（放行和吞掉两种，之后 `read` 重启）），原生、Linux worker 和 wine 下逐行相同。LTP 的 ptrace01、03、05、06 和 process_vm_readv02、03、process_vm_writev02 在 Linux worker 和 wine 下都通过；ptrace07 要 `NT_X86_XSTATE`，08 到 10 要调试寄存器。
 
-   没做的：`process_vm_readv/writev` 和 `/proc/PID/mem`（目标不必停着，要中继线程执行，见 3.3）；`NT_X86_XSTATE` 和 AArch64 的 `NT_ARM_TLS` 等其他寄存器组；`PEEKSIGINFO`。
+   `/proc/PID/mem`（见 3.3）：测试加了 11 项（`pread`、`lseek` 后 `read`、未映射地址 `EIO`、写子进程代码再读回并改回、`pwrite`、`PROT_NONE` 的页 `process_vm_readv` 是 `EFAULT` 而它读得出、fork 子进程的 `read` 移动父进程的位置、`/proc/self/mem`、子进程看到写入、子进程 `execve` 之后旧描述符读到 0）。`FSCREDS` 没有测试：测试以 root 运行，`CAP_SYS_PTRACE` 让两种身份都通过。`PROT_NONE` 那一项在 wine 下暴露了 Windows worker 的 fork 不复制不可读私有页的内容（子进程看到的是 0），已在 `host/win32/fork.c` 修正，并有独立的 smoke 检查 `fork-prot-none`。
+
+   没做的：`NT_X86_XSTATE` 和 AArch64 的 `NT_ARM_TLS` 等其他寄存器组；`PEEKSIGINFO`。
 3. **系统调用停止和事件**：`PTRACE_SYSCALL`、`TRACESYSGOOD`、`GET_SYSCALL_INFO`、跳过系统调用；fork/vfork/clone/exec/exit 事件和自动跟踪；`TRACESECCOMP`。测试：`ptrace_syscalls_x86_64.c`、LTP 其余 ptrace 用例、真实的 strace（`strace -f sh -c ...` 的输出与原生逐行对比，去掉地址和时间）。
 4. **单步和 gdb**：`SINGLESTEP`；gdb 的 `break`、`step`、`info registers`、`x`、`set var`、多线程。测试：gdb 批处理脚本，原生对照。
 5. 性能：`strace -f` 相对原生的倍数，按 `tests/perf/README.md` 交错测量并提交结果。

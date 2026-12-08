@@ -318,3 +318,7 @@ static int pidfd_restore(KernelSnapshotRestore *restore, uint32_t version, Snaps
 }
 
 const KernelSnapshotFileKind kernel_pidfd_snapshot_kind = {KERNEL_SNAPSHOT_FILE_PIDFD, 0, pidfd_restore, NULL};
+
+int kernel_pidfd_cloning(const GuestFdResource *resource) {
+    return resource && resource->ops == &pidfd_ops && ((const PidFile *)resource->metadata)->cloning;
+}

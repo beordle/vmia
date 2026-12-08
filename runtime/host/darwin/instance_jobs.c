@@ -157,9 +157,9 @@ int instance_jobs_camera(InstanceJobs *jobs, int present) {
     return error == -LINUX_EBUSY ? EBUSY : error ? EIO : 0;
 }
 
-static void start_dials(InstanceJobs *jobs);
+static void start_dials(InstanceJobs *jobs, const char *egress);
 
-int instance_jobs_init(InstanceJobs *instance) {
+int instance_jobs_init(InstanceJobs *instance, const char *egress) {
     *instance = (InstanceJobs){.events = kqueue(), .next_terminal = 1, .shared_fd = -1};
     if (instance->events < 0) return errno;
     if (fcntl(instance->events, F_SETFD, FD_CLOEXEC)) return errno;
@@ -172,7 +172,7 @@ int instance_jobs_init(InstanceJobs *instance) {
     }
     kernel_ptable_format(instance->records);
     kernel_ptable_attach(&instance->table, instance->records, NULL, NULL);
-    start_dials(instance);
+    start_dials(instance, egress);
     return 0;
 }
 
@@ -206,10 +206,14 @@ void instance_jobs_destroy(InstanceJobs *instance) {
         for (unsigned i = 0; i < KERNEL_BROKER_HOLDS; ++i)
             if (instance->holds->slots[i].id) close((int)instance->holds->slots[i].own);
         free(instance->holds);
+        instance->holds = NULL;
     }
     if (instance->shared_fd >= 0) close(instance->shared_fd);
+    instance->shared_fd = -1;
     free(instance->dials);
+    instance->dials = NULL;
     if (instance->events >= 0) close(instance->events);
+    instance->events = -1;
 }
 
 static int broker_member(void *context, int64_t pid) {
@@ -274,17 +278,8 @@ static void dial_done(void *context, const KernelDialEnd *end) {
     if (!published && ended.hold) kernel_broker_hold_release(jobs->holds, &broker_host, jobs, ended.hold);
 }
 
-// The proxy of the supervisor's own setting; no dials without one.
-static void start_dials(InstanceJobs *jobs) {
-    const char *setting = getenv("ELFRUN_EGRESS");
-    char desktop[600];
-    const char *proxy = getenv("VMIA_PROXY");
-    if (!setting && proxy && strlen(proxy) < sizeof(desktop)) {
-        strcpy(desktop, proxy);
-        // The desktop's socks5h:// is socks5:// here (darwin_guest.c reads it the same way).
-        if (!strncmp(desktop, "socks5h://", 10)) memmove(desktop + 6, desktop + 7, strlen(desktop + 7) + 1);
-        setting = desktop;
-    }
+// The proxy of the service's own setting (`setting`, core/net/egress.h); no dials without one.
+static void start_dials(InstanceJobs *jobs, const char *setting) {
     InstanceDials *dials = calloc(1, sizeof(*dials));
     if (!dials) return;
     if (kernel_egress_parse(setting, &dials->egress) || dials->egress.action != KERNEL_EGRESS_PROXY) {

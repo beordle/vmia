@@ -2,6 +2,7 @@
 #include "core/task/clock.h"
 #include "core/task/observe.h"
 #include "core/task/ptrace.h"
+#include "core/task/remote.h"
 #include "core/task/timer.h"
 #include "core/linux_errno.h"
 #include "core/instance/instance.h"
@@ -261,6 +262,8 @@ void kernel_signal_on_fork(KernelTask *task, uint64_t flags) {
         kernel_signal_clear_actions(task->process->actions);
     }
     atomic_store(&task->process->routes_lock, 0);
+    kernel_cpu_forked(task->process); // its CPU time starts at none
+    kernel_signalfd_forked();
     kernel_timers_forked(task->process); // a fork child has none of its parent's timers
     kernel_signal_queue_clear(&task->pending);
     kernel_signal_queue_clear(&task->process->shared_pending);
@@ -312,7 +315,20 @@ static void default_action(KernelProcess *process, int signal) {
     if (ignored_by_default(signal)) return;
     if (!stops_by_default(signal)) kernel_process_robust_exit(process);
     if (!stops_by_default(signal) && kernel_vfork_active(process)) kernel_vfork_kill(process, signal);
-    else process->host->proc->default_action(signal);
+    else if (stops_by_default(signal) || !process->host->proc->end_alone || !process->host->proc->end_alone(process, signal))
+        process->host->proc->default_action(signal);
+}
+
+void kernel_process_end_request(KernelProcess *process, int32_t status) {
+    uint32_t none = 0;
+    if (!atomic_compare_exchange_strong(&process->end_status, &none, (uint32_t)status | KERNEL_PROCESS_END_SET))
+        return;
+    if (process->instance && process->instance->wake) kernel_wake_ring_self(process->instance->wake);
+}
+
+int32_t kernel_process_ending(const KernelProcess *process) {
+    uint32_t status = atomic_load(&process->end_status);
+    return status & KERNEL_PROCESS_END_SET ? (int32_t)(status & ~(uint32_t)KERNEL_PROCESS_END_SET) : -1;
 }
 
 void kernel_signal_fatal(KernelProcess *process, int signal) {
@@ -332,6 +348,22 @@ static void interrupt(KernelProcess *process, KernelTask *task) {
 static void signals_changed(KernelProcess *process) {
     atomic_fetch_add_explicit(&process->signal_events, 1, memory_order_release);
     if (process->host && process->host->thread) process->host->thread->signal_posted(process);
+}
+
+void kernel_process_end_apply(KernelProcess *process) {
+    if (kernel_process_ending(process) < 0 || process->end_applied) return;
+    process->end_applied = 1;
+    const LinuxSignalfdSiginfo kill = {.ssi_signo = KERNEL_SIGKILL};
+    for (KernelTask *task = process->tasks; task; task = task->next_task) {
+        if (!task->exiting) {
+            __atomic_store_n(&task->exiting, 1, __ATOMIC_RELEASE);
+            kernel_signal_queue_post(&task->pending, &kill);
+        }
+        interrupt(process, task);
+        kernel_ptrace_end(task); // a stop for its tracer it sleeps in ends
+    }
+    signals_changed(process);
+    kernel_signal_stop_woken(process);
 }
 
 // ---- Stops --------------------------------------------------------------------------------------
@@ -416,7 +448,7 @@ static void report_continued(KernelProcess *process) {
     if (!atomic_exchange_explicit(&process->stop_reported, 0u, memory_order_acq_rel)) return;
     KernelProcessTable *table = kernel_process_table(process);
     if (table) kernel_ptable_stopped(table, process->pid, 0);
-    process->host->proc->job_stopped(0);
+    process->host->proc->job_stopped(process, 0);
 }
 
 // The process's stop, once every one of its threads has parked (or is ending): reported to the
@@ -431,7 +463,7 @@ static int report_stopped(KernelProcess *process) {
     atomic_store_explicit(&process->stop_reported, signal, memory_order_release);
     KernelProcessTable *table = kernel_process_table(process);
     if (table) kernel_ptable_stopped(table, process->pid, (int)signal);
-    process->host->proc->job_stopped((int)signal);
+    process->host->proc->job_stopped(process, (int)signal);
     return 1;
 }
 
@@ -607,6 +639,7 @@ void kernel_signal_receive(KernelProcessTable *table, KernelProcess *process) {
         post_terminal(process, terminal, &info);
     }
     if (table) receive_for(table, process);
+    kernel_process_end_apply(process); // an end asked for in a host signal handler, or just now
 }
 
 void kernel_signal_from_terminal(KernelProcess *process, uint32_t terminal, int signal) {
@@ -622,6 +655,8 @@ void kernel_signal_relay(void *argument) {
     if (process->locks.mode == KERNEL_LOCKS_HOST) kernel_lock_host(&relay);
     else kernel_lock_acquire(&relay, KSYS_LOCK_SIGNAL);
     kernel_signal_receive(process->instance->processes, process);
+    // And reads and writes its memory for another process (core/task/remote.h).
+    kernel_remote_serve(process, &relay);
     kernel_lock_release(&relay);
 }
 
@@ -788,6 +823,10 @@ static void deliver_after(KernelTask *task, GuestContext *regs, uint64_t number,
             if (stop) stop_process(task, signal); // it parks after delivery (kernel_signal_park)
             else default_action(process, signal);
             if (kernel_vfork_killed(process)) return; // a vfork child: the host ends it
+            if (kernel_process_ending(process) >= 0) { // the host ends this guest process alone
+                kernel_process_end_apply(process);
+                return;
+            }
             continue;
         }
         if (interrupted) {
@@ -802,6 +841,10 @@ static void deliver_after(KernelTask *task, GuestContext *regs, uint64_t number,
             set_action(process, SIGSEGV_, (LinuxSigAction){0});
             default_action(process, SIGSEGV_);
             if (kernel_vfork_killed(process)) return;
+            if (kernel_process_ending(process) >= 0) {
+                kernel_process_end_apply(process);
+                return;
+            }
         }
     }
     // No handler ran: the interrupted call starts again, as if nothing had happened.
@@ -902,6 +945,7 @@ static void force_after(KernelTask *task, GuestContext *regs, int signal, const 
         set_action(process, SIGSEGV_, (LinuxSigAction){0});
         default_action(process, SIGSEGV_);
     }
+    kernel_process_end_apply(process); // when the host ends this guest process alone
     deliver(task, regs, (uint64_t)NO_SYSCALL, 0, GUEST_RESTART_NEVER);
 }
 
@@ -940,7 +984,8 @@ static void resume_delivery(KernelTask *task, GuestContext *regs) {
 
 void kernel_signal_fault(KernelTask *task, int signal, int32_t code, uint64_t address) {
     LinuxSignalfdSiginfo info = {.ssi_signo = (uint32_t)signal, .ssi_code = code, .ssi_addr = address};
-    if (signal == SIGSEGV_ || signal == SIGBUS_) kernel_perf_fault(task); // a page fault, to perf
+    // A page fault, to perf.
+    if (signal == SIGSEGV_ || signal == SIGBUS_) kernel_perf_fault(kernel_process_perf(task->process), task);
     force_signal(task, &info);
 }
 

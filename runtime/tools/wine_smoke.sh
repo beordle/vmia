@@ -18,7 +18,7 @@
 # the AF_UNIX test (tests/linux/unix.c), the POSIX shared memory test (tests/linux/shm.c), the
 # process creation test (tests/linux/spawn.c, vfork among it), and the credential checks
 # (tests/linux/cred.c) that need no fork, and the object scope checks (tests/linux/scope.c), with
-# their own list of known failures.
+# their own list of known failures, and vmia exec in a named instance (tests/linux/exec.c).
 # The signal frame checks (smoke xstate) run on x86-64-v2, x86-64-v3 when the host has AVX, and the
 # host's own CPU, which must give what the host kernel gives.
 #
@@ -28,6 +28,10 @@
 #   WINEPREFIX  wine prefix to run in (default: OUT_DIR/wineprefix, created on the first run)
 #   TIMEOUT     seconds the guest may run (default: 300)
 #   CC          host C compiler for the dlopen checks (default: cc; skipped without one)
+#   WINDOW      the experimental guest window every run is in, as --debug window takes it
+#               (linear[:GIB] or chunked[:ARENA_GIB[:SHIFT]]; refactor/22-single-process.md,
+#               section 16); default: none
+#   WINDOW_FORK host or inprocess, as --debug window-fork takes it (with WINDOW)
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -45,6 +49,25 @@ fi
 out=$(CDPATH= cd -- "$out" && pwd)
 prefix=${WINEPREFIX:-$out/wineprefix}
 wine=$(command -v "$wine") || { printf 'wine_smoke: wine not found; set WINE\n' >&2; exit 2; }
+# WINDOW and WINDOW_FORK, the experimental guest window, reach every `vmia run` below as its
+# --debug switches through a wrapper of wine, which puts them after `run`.
+window=${WINDOW:-}
+case $window in
+linear*) window_kind=linear ;;
+'') window_kind= ;;
+*) window_kind=chunked ;;
+esac
+if [ -n "$window" ]; then
+    {
+        printf '#!/bin/sh\nprogram=$1\nshift\n'
+        printf 'if [ "${1:-}" = run ]; then\n    shift\n'
+        printf "    exec '%s' \"\$program\" run --debug 'window=%s'%s \"\$@\"\nfi\n" "$wine" "$window" \
+            "${WINDOW_FORK:+ --debug 'window-fork=$WINDOW_FORK'}"
+        printf "exec '%s' \"\$program\" \"\$@\"\n" "$wine"
+    } >"$out/wine-window"
+    chmod +x "$out/wine-window"
+    wine=$out/wine-window
+fi
 
 sh "$runtime/tools/build_windows.sh" "$out/build" --zig "$zig" --engine-test >"$out/build.log" 2>&1 || {
     tail -n 30 "$out/build.log" >&2
@@ -71,6 +94,12 @@ guest=/t/smoke_pie
 # SMOKE_TEST_HOOKS=1 tells the guest that the worker's test-only ioctls must answer (the
 # engine-test build has them), so that the broker checks run rather than skip.
 sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$expected_list" | sort -u >"$out/expected"
+# A linear guest window holds the guest's addresses below its size (64 GiB): a mapping the program
+# names high in the address space has no room there (refactor/22-single-process.md, section 13).
+if [ "$window_kind" = linear ]; then
+    printf '%s\n' mmap-high-hint mmap-high-noreplace | sort -u - "$out/expected" >"$out/expected.window"
+    mv "$out/expected.window" "$out/expected"
+fi
 problems=0
 rm -rf "$out/shared"
 mkdir -p "$out/shared"
@@ -296,6 +325,11 @@ done
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repository/tests/linux/escape.c" -o "$out/escape"
 escape_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
 escape_command="$escape_command '$wine' '$worker' run $programs scratch /t/escape"
+# In a guest window 32-bit code raises SIGILL (arch/x86_64/window.h): its case is left out.
+if [ -n "$window" ]; then
+    escape_cases=$(cd "$out" && sh -c "$escape_command list" | tr -d '\r' | grep -vx far_jmp_compat | tr '\n' ' ')
+    escape_command="$escape_command $escape_cases"
+fi
 status=0
 (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$escape_command") >"$out/escape.raw" 2>&1 </dev/null ||
     status=$?
@@ -451,6 +485,69 @@ cred user --user 1000 -- user 1000 1000 /tmp/cred-user
 cred_expect user PASSED
 cred chown-refused -- chown-refused /shared/refused
 cred_expect chown-refused PASSED
+
+# vmia exec (refactor/31-cli.md, section 5.1), as tests/linux/run.sh's exec-named checks it with
+# the Linux worker, here with tests/linux/exec.c for a shell: one more process in a running
+# instance has no parent there (ppid 0) and a session of its own, takes -w, -e, --user and, with
+# -i, the caller's input, and its status is the command's; a program that is not there is vmia's
+# failure (125), a process killed inside is 128 + the signal, several run at once, and an
+# instance that ends first (vmia stop) ends the command with 125.
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/exec.c" -o "$out/exec"
+rm -rf "$out/exec-home"
+mkdir -p "$out/exec-home"
+on_named() { # vmia ARGUMENT..., with the instances' names in OUT_DIR/exec-home
+    timeout "${TIMEOUT:-300}" env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
+        VMIA_HOME="$(windows_path "$out/exec-home")" "$wine" "$worker" "$@"
+}
+exec_named() {
+    on_named run --name exec-named -v "$(windows_path "$out"):/t" scratch /t/exec pause &
+    named=$!
+    tries=0
+    until on_named ps | grep -q '^exec-named '; do
+        tries=$((tries + 1))
+        [ "$tries" -le 300 ] || return 1
+        sleep 0.1
+    done
+    on_named exec exec-named /t/exec self 7
+    echo "status $?"
+    echo hello | on_named exec -i exec-named /t/exec cat
+    echo hello | on_named exec exec-named /t/exec cat
+    echo "no input $?"
+    on_named exec -w /tmp -e EXEC_TEST=bar --user 1000:1000 exec-named /t/exec where
+    on_named exec exec-named /t/does-not-exist
+    echo "missing $?"
+    on_named exec exec-named /t/exec kill
+    echo "killed $?"
+    execs=
+    for i in 1 2 3 4; do
+        on_named exec exec-named /t/exec sleep "${i}00" "$i" &
+        execs="$execs $!"
+    done
+    together=0
+    for job in $execs; do
+        wait "$job" || together=$((together + $?))
+    done
+    echo "together $together"
+    on_named exec nobody-has-this-name /t/exec self 0
+    echo "unknown $?"
+    (sleep 3; on_named stop exec-named) &
+    on_named exec exec-named /t/exec sleep 60000 0
+    echo "outlived $?"
+    wait "$named" || :
+}
+status=0
+(cd "$out" && exec_named) >"$out/exec-named.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/exec-named.raw" >"$out/exec-named.out"
+for line in 'ppid 0' 'own session' 'status 7' hello 'no input 0' '/tmp bar 1000:1000' \
+    'vmia: cannot run /t/does-not-exist: no such file in the guest' 'missing 125' 'killed 137' 'together 10' \
+    'vmia: no running instance is named nobody-has-this-name' 'unknown 125' \
+    'vmia: the instance ended before the process did' 'outlived 125'; do
+    grep -qx -- "$line" "$out/exec-named.out" && continue
+    printf 'wine smoke: exec-named did not print "%s" (status %s):\n' "$line" "$status"
+    tail -n 20 "$out/exec-named.out" | sed 's/^/    /'
+    problems=1
+    break
+done
 
 # Code space is reused once full (engine/shadow/x86_64.c, recycle_locked), as tests/linux/run.sh
 # checks with the Linux worker: here the thread that never makes a system call is kicked with

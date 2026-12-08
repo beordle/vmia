@@ -3,6 +3,7 @@
 // Shadow runs see identical code addresses and the same series of rewrites.
 
 #define ENGINE_TEST_NAME "engine_jit_control_flow_diff"
+#include "engine_tier.h"
 #include "engine_reference.h"
 #include "engine/shadow/watch.h"
 
@@ -192,6 +193,7 @@ static uint64_t stat(const char *field) {
 }
 
 int main(void) {
+    engine_tier_start();
     enum { CASES = sizeof(cases) / sizeof(cases[0]) };
     Program programs[CASES];
     GuestRegion regions[CASES * CASE_PAGES];
@@ -217,8 +219,8 @@ int main(void) {
         CHECK_EQ(stat(" watch_trusts=") - trusts, 1);
         CHECK_EQ(stat(" watch_syncs=") - syncs, REWRITES);
     }
-    CHECK(stat(" direct_patches=") > 0);
+    if (!ENGINE_THREADED) CHECK(stat(" direct_patches=") > 0); // the translator's links
     printf("JIT control-flow differential: %u programs, %u checkpoints, %u rewrites passed\n",
            (unsigned)CASES, (unsigned)(CASES * STAGES), (unsigned)(CASES * REWRITES));
-    return 0;
+    return check_result();
 }

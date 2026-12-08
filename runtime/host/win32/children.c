@@ -58,7 +58,7 @@ static const KernelProcessTableHost table_host = {
 
 const KernelProcessTableHost *windows_process_table_host(void) { return &table_host; }
 
-static int commit_pipe_payload(void *bytes, size_t size) {
+static int commit_reserved(void *bytes, size_t size) {
     return VirtualAlloc(bytes, size, MEM_COMMIT, PAGE_READWRITE) ? 0 : -LINUX_ENOMEM;
 }
 
@@ -71,7 +71,7 @@ int windows_process_table_open(KernelLocalInstance *local, void *section, const 
     changed_name(GetCurrentProcessId(), name);
     if (!(children.changed = CreateEventW(NULL, TRUE, FALSE, name))) return -LINUX_ENOMEM;
     int error = kernel_local_instance_init(local, shared, 0, &table_host, kernel_wake_host(), NULL);
-    if (!error) local->instance.commit_pipe_payload = commit_pipe_payload;
+    if (!error) local->instance.commit_reserved = commit_reserved;
     return error;
 }
 

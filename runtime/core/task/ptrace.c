@@ -4,9 +4,8 @@
 
 #include "abi/guest_abi.h"
 #include "core/linux_errno.h"
-#include "core/event/kernel_lock.h"
 #include "core/instance/process_table.h"
-#include "core/mm/mm.h"
+#include "core/task/remote.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
@@ -30,15 +29,16 @@ enum {
     LINUX_SIGKILL = 9, LINUX_SIGSTOP = 19, MAX_SIGNAL = 64,
 };
 
-// What a tracer asks of its stopped tracee (KernelPtraceRequest.op), which the tracee does itself.
+// What a tracer asks of its stopped tracee, which the tracee does itself (KernelRemoteRequest.op,
+// KERNEL_REMOTE_THREAD); its memory is its process relay's (core/task/remote.h).
 enum {
-    ASK_PEEK = 1,  // `size` bytes of its memory at `address` into `data`
-    ASK_POKE,      // `data` into its memory at `address`, as a debugger writes (FOLL_FORCE)
-    ASK_GET_REGS,  // register set `address` (NT_PRSTATUS, NT_PRFPREG) into `data`, `size` its bytes
-    ASK_SET_REGS,  // register set `address` from `data`
-    ASK_GET_MASK,  // its blocked signals
+    ASK_GET_REGS = KERNEL_REMOTE_THREAD_OPS, // register set `address` (NT_PRSTATUS, NT_PRFPREG) out
+    ASK_SET_REGS, // register set `address` from the input
+    ASK_GET_MASK, // its blocked signals
     ASK_SET_MASK,
 };
+// The largest register set of a guest ABI (AArch64's FP/SIMD: 528 bytes).
+enum { REGS_CAPACITY = 576 };
 
 KernelPtraceCredentials kernel_ptrace_credentials(const KernelCredentials *cred) {
     return (KernelPtraceCredentials){
@@ -48,11 +48,15 @@ KernelPtraceCredentials kernel_ptrace_credentials(const KernelCredentials *cred)
     };
 }
 
-int kernel_ptrace_may_attach(const KernelCredentials *tracer, const KernelPtraceCredentials *target, int dumpable) {
+int kernel_ptrace_may_attach(const KernelCredentials *tracer, const KernelPtraceCredentials *target, int dumpable,
+                             int creds) {
     if (tracer->user_namespace != target->user_namespace) return -LINUX_EPERM;
     if (kernel_cred_effective_cap(tracer, KERNEL_CAP_SYS_PTRACE)) return 0;
-    if (!dumpable || tracer->uid != target->uid || tracer->uid != target->euid || tracer->uid != target->suid ||
-        tracer->gid != target->gid || tracer->gid != target->egid || tracer->gid != target->sgid ||
+    // As __ptrace_may_access: the caller's uid and gid of the mode against all three of the target's.
+    uint32_t uid = creds == KERNEL_PTRACE_FSCREDS ? tracer->fsuid : tracer->uid;
+    uint32_t gid = creds == KERNEL_PTRACE_FSCREDS ? tracer->fsgid : tracer->gid;
+    if (!dumpable || uid != target->uid || uid != target->euid || uid != target->suid ||
+        gid != target->gid || gid != target->egid || gid != target->sgid ||
         (target->permitted & ~tracer->cap_permitted)) return -LINUX_EPERM;
     return 0;
 }
@@ -90,53 +94,6 @@ static int thread_bases(KernelTask *task, int set, uint64_t bases[2]) {
     return result == -LINUX_ENOSYS && !set ? 0 : (int)result;
 }
 
-// What Linux's mprotect(2) takes for a region's permissions.
-static uint64_t protection_of(unsigned permissions) {
-    return (permissions & GUEST_READ ? 1u : 0) | (permissions & GUEST_WRITE ? 2u : 0) |
-           (permissions & GUEST_EXEC ? 4u : 0);
-}
-
-// A store of the tracer into the thread's memory, as Linux's access_process_vm with FOLL_FORCE: a
-// page the guest may not write (its code, for a breakpoint) takes it all the same. Such a page is
-// made writable for the store, through the worker's mprotect(2), and its protection put back; with
-// the address space locked for writing meanwhile, which no other thread then sees.
-static int poke(KernelTask *task, uint64_t address, const void *data, size_t size) {
-    const GuestMemory *memory = task->process->memory;
-    if (guest_copy_out_prefix(memory, (GuestAddress){address}, data, size) == size) return 0;
-    const GuestHost *host = task->process->guest_host;
-    if (!host || !host->operation || !memory->page_size) return -LINUX_EIO;
-    unsigned held = kernel_lock_widen(task, KSYS_LOCK_ALL);
-    uint64_t page_mask = (uint64_t)memory->page_size - 1;
-    int result = 0;
-    for (size_t done = 0; !result && done < size;) {
-        uint64_t at = address + done, page = at & ~page_mask;
-        size_t count = (size_t)(page + memory->page_size - at);
-        if (count > size - done) count = size - done;
-        size_t index;
-        if (!mm_find_region(memory, at, &index)) {
-            result = -LINUX_EIO;
-            break;
-        }
-        unsigned permissions = memory->regions[index].permissions;
-        const unsigned char *bytes = (const unsigned char *)data + done;
-        if (!(permissions & GUEST_WRITE)) {
-            uint64_t args[6] = {page, memory->page_size, protection_of(permissions | GUEST_WRITE)};
-            if (host->operation(task, GUEST_MPROTECT, args)) {
-                result = -LINUX_EIO;
-                break;
-            }
-            if (guest_copy_out_prefix(memory, (GuestAddress){at}, bytes, count) != count) result = -LINUX_EIO;
-            args[2] = protection_of(permissions);
-            host->operation(task, GUEST_MPROTECT, args);
-        } else if (guest_copy_out_prefix(memory, (GuestAddress){at}, bytes, count) != count) {
-            result = -LINUX_EIO;
-        }
-        done += count;
-    }
-    kernel_lock_narrow(task, held);
-    return result;
-}
-
 static int get_regs(Stop *stop, uint64_t set, unsigned char *out, uint64_t *size) {
     const GuestAbi *abi = stop->task->process->abi;
     if (set == LINUX_NT_PRSTATUS) {
@@ -167,39 +124,33 @@ static int set_regs(Stop *stop, uint64_t set, const unsigned char *in) {
 }
 
 // Does what is asked, under the SIGNAL class's locks, which the thread holds again as its sleep
-// returns (KernelProcessTableHost.wait).
-static void answer(Stop *stop, KernelPtraceRequest *request) {
+// returns (KernelProcessTableHost.wait): the result, with the bytes that go back in `data` and
+// their number in *size.
+static int64_t answer(Stop *stop, const KernelRemoteRequest *request, unsigned char *data, size_t *size) {
     KernelTask *task = stop->task;
-    int result = 0;
+    uint64_t mask;
+    *size = 0;
     switch (request->op) {
-    case ASK_PEEK:
-        if (request->size > sizeof(request->data) ||
-            guest_copy_in(task->process->memory, request->address, request->data, (size_t)request->size))
-            result = -LINUX_EIO;
-        break;
-    case ASK_POKE:
-        result = request->size > sizeof(request->data)
-                     ? -LINUX_EIO : poke(task, request->address, request->data, (size_t)request->size);
-        break;
-    case ASK_GET_REGS: result = get_regs(stop, request->address, request->data, &request->size); break;
-    case ASK_SET_REGS: result = set_regs(stop, request->address, request->data); break;
-    case ASK_GET_MASK: {
-        uint64_t mask = atomic_load_explicit(&task->signal_mask, memory_order_relaxed);
-        memcpy(request->data, &mask, sizeof(mask));
-        request->size = sizeof(mask);
-        break;
+    case ASK_GET_REGS: {
+        uint64_t bytes = 0;
+        int error = get_regs(stop, request->address, data, &bytes);
+        *size = (size_t)bytes;
+        return error;
     }
-    case ASK_SET_MASK: {
-        uint64_t mask;
-        memcpy(&mask, request->data, sizeof(mask));
+    case ASK_SET_REGS: return set_regs(stop, request->address, data);
+    case ASK_GET_MASK:
+        mask = atomic_load_explicit(&task->signal_mask, memory_order_relaxed);
+        memcpy(data, &mask, sizeof(mask));
+        *size = sizeof(mask);
+        return 0;
+    case ASK_SET_MASK:
+        memcpy(&mask, data, sizeof(mask));
         // As Linux: SIGKILL and SIGSTOP cannot be blocked.
         mask &= ~((UINT64_C(1) << (LINUX_SIGKILL - 1)) | (UINT64_C(1) << (LINUX_SIGSTOP - 1)));
         kernel_signal_swap_mask(task, mask);
-        break;
+        return 0;
     }
-    default: result = -LINUX_EIO;
-    }
-    request->result = result;
+    return -LINUX_EIO;
 }
 
 // The stop's sleep on the tracee's `wake` (KernelParkWordWait): the process table host's, which
@@ -214,15 +165,24 @@ static int wait_wake(void *context, KernelTask *task, _Atomic uint32_t *word, ui
 // queued so far; 0 once the tracer has restarted the thread or let it go (it is no longer
 // stopped), else 1 with in *wait what to wait for before it asks again. A change of either is
 // made under the table's lock, then `wake` changes, so the look after `seen` is read sees it.
-// A SIGKILL ends the process meanwhile (its default action is the host's, at once).
+// A SIGKILL ends the process meanwhile: where its default action is the host's, at once; where
+// the process ends alone in its host process (refactor/22-single-process.md, section 15), its
+// threads are told to end (KernelTask.exiting) and woken (kernel_ptrace_end), and the thread
+// leaves the stop to end, as Linux's ptrace_stop is left for a fatal signal.
 static int hold_stopped(Stop *stop, KernelProcessTable *table, KernelPtraceRecord *trace, KernelHoldWait *wait) {
     for (;;) {
         uint32_t seen = atomic_load_explicit(&trace->wake, memory_order_acquire);
-        if (!__atomic_load_n(&trace->stopped, __ATOMIC_ACQUIRE)) return 0;
-        KernelPtraceRequest request;
-        if (kernel_ptable_ptrace_asked(table, trace, &request)) {
-            answer(stop, &request);
-            kernel_ptable_ptrace_answer(table, trace, &request);
+        if (!__atomic_load_n(&trace->stopped, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&stop->task->exiting, __ATOMIC_ACQUIRE))
+            return 0;
+        KernelRemoteRequest request;
+        uint32_t slot;
+        unsigned char data[REGS_CAPACITY];
+        if (kernel_ptable_remote_take(table, KERNEL_REMOTE_THREAD, 0, stop->task->tid, &request, &slot, data,
+                                      sizeof(data))) {
+            size_t size;
+            int64_t result = answer(stop, &request, data, &size);
+            kernel_ptable_remote_answer(table, slot, &request, result, data, size);
             continue;
         }
         if (!table->host || !table->host->wait) return 0;
@@ -230,6 +190,11 @@ static int hold_stopped(Stop *stop, KernelProcessTable *table, KernelPtraceRecor
                                  .deadline_ns = -1};
         return 1;
     }
+}
+
+void kernel_ptrace_end(KernelTask *task) {
+    KernelProcessTable *table;
+    if (trace_of(task, &table)) kernel_ptable_ptrace_wake(table, task->tid);
 }
 
 int kernel_ptrace_stop_signal(KernelTask *task, int64_t syscall, const LinuxSignalfdSiginfo *info) {
@@ -285,65 +250,69 @@ static int32_t target_of(KernelTask *task, KernelProcessTable *table, int64_t vi
     return target > 0 ? target : -LINUX_ESRCH;
 }
 
-// ptrace_attach's permission: the tracer's real credentials against the target's, and whether its
-// process is dumpable.
-static int may_attach(KernelTask *task, KernelProcessTable *table, int32_t target) {
+int kernel_ptrace_may_access(KernelTask *task, int32_t target, int creds) {
+    KernelProcessTable *table = kernel_process_table(task->process);
     KernelPidRecord thread, process;
+    if (!table) return -LINUX_ESRCH;
     if (kernel_ptable_get(table, target, &thread) || kernel_ptable_get(table, thread.tgid, &process))
         return -LINUX_ESRCH;
     KernelPtraceCredentials cred = kernel_ptrace_credentials(&thread.cred);
-    return kernel_ptrace_may_attach(kernel_task_cred(task), &cred, (int)process.dumpable);
+    return kernel_ptrace_may_attach(kernel_task_cred(task), &cred, (int)process.dumpable, creds);
 }
 
 static int64_t attach(KernelTask *task, KernelProcessTable *table, int64_t pid, int how, uint64_t options) {
     int32_t target = target_of(task, table, pid);
     if (target < 0) return target;
     if (how == KERNEL_PTRACE_SEIZE && (options & ~(uint64_t)SUPPORTED_OPTIONS)) return -LINUX_EINVAL;
-    int error = may_attach(task, table, target);
+    int error = kernel_ptrace_may_access(task, target, KERNEL_PTRACE_REALCREDS);
     if (error) return error;
     return kernel_ptable_ptrace_attach(table, task->tid, target, how, (uint32_t)options, kernel_task_cred(task));
 }
 
-// The stopped tracee `target` of the caller answers `op` on `address` with `size` bytes of `data`
-// (kernel_ptable_ptrace_request): its result, *request as it left it.
-static int ask(KernelTask *task, KernelProcessTable *table, int32_t target, KernelPtraceRequest *request,
-               unsigned op, uint64_t address, const void *data, uint64_t size) {
-    request->op = op;
-    request->address = address;
-    request->size = size;
-    if (data) memcpy(request->data, data, (size_t)size);
-    return kernel_ptable_ptrace_request(table, task->tid, target, request);
+// What a stopped tracee answered: the bytes that came back.
+typedef struct {
+    unsigned char data[REGS_CAPACITY];
+    uint64_t size;
+} Answer;
+
+// The stopped tracee `target` of the caller answers `op` on `address`, with `size` bytes of `input`
+// (core/task/remote.h): its result, what came back in *out.
+static int ask(KernelTask *task, int32_t target, unsigned op, uint64_t address, const void *input, uint64_t size,
+               Answer *out) {
+    KernelRemoteRequest request = {.answerer = KERNEL_REMOTE_THREAD, .op = op, .target = target,
+                                   .address = address, .size = size};
+    int64_t result = kernel_remote_call(task, &request, input, out ? out->data : NULL, out ? sizeof(out->data) : 0);
+    if (out) out->size = result < 0 ? 0 : request.size;
+    return (int)result;
 }
 
 // A register set into the tracer's memory at `out`, `capacity` bytes of it at most: 0 with the
 // bytes written in *written, or a negative Linux errno.
-static int read_regs(KernelTask *task, KernelProcessTable *table, int32_t target, uint64_t set, uint64_t out,
-                     uint64_t capacity, uint64_t *written) {
-    KernelPtraceRequest request;
-    int error = ask(task, table, target, &request, ASK_GET_REGS, set, NULL, 0);
+static int read_regs(KernelTask *task, int32_t target, uint64_t set, uint64_t out, uint64_t capacity,
+                     uint64_t *written) {
+    Answer regs;
+    int error = ask(task, target, ASK_GET_REGS, set, NULL, 0, &regs);
     if (error) return error;
-    uint64_t size = request.size < capacity ? request.size : capacity;
-    if (guest_copy_out(task->process->memory, out, request.data, (size_t)size)) return -LINUX_EFAULT;
+    uint64_t size = regs.size < capacity ? regs.size : capacity;
+    if (guest_copy_out(task->process->memory, out, regs.data, (size_t)size)) return -LINUX_EFAULT;
     *written = size;
     return 0;
 }
 
 // A register set from the tracer's memory at `in`: its first `size` bytes, the rest as it is.
-static int write_regs(KernelTask *task, KernelProcessTable *table, int32_t target, uint64_t set, uint64_t in,
-                      uint64_t size) {
-    KernelPtraceRequest request;
-    int error = ask(task, table, target, &request, ASK_GET_REGS, set, NULL, 0);
+static int write_regs(KernelTask *task, int32_t target, uint64_t set, uint64_t in, uint64_t size) {
+    Answer regs;
+    int error = ask(task, target, ASK_GET_REGS, set, NULL, 0, &regs);
     if (error) return error;
-    if (size > request.size) size = request.size;
-    if (guest_copy_in(task->process->memory, in, request.data, (size_t)size)) return -LINUX_EFAULT;
-    return ask(task, table, target, &request, ASK_SET_REGS, set, NULL, request.size);
+    if (size > regs.size) size = regs.size;
+    if (guest_copy_in(task->process->memory, in, regs.data, (size_t)size)) return -LINUX_EFAULT;
+    return ask(task, target, ASK_SET_REGS, set, regs.data, regs.size, NULL);
 }
 
 // PTRACE_PEEKUSER and POKEUSER: a word of x86-64's struct user (GuestAbi.ptrace_user_bytes), as
 // Linux's arch_ptrace: the registers, the debug registers (none here: they read 0, and only 0 may
 // be written), and the rest, which reads 0 and cannot be written.
-static int user_word(KernelTask *task, KernelProcessTable *table, int32_t target, uint64_t offset, uint64_t *word,
-                     int write) {
+static int user_word(KernelTask *task, int32_t target, uint64_t offset, uint64_t *word, int write) {
     const GuestAbi *abi = task->process->abi;
     if (!abi->ptrace_user_bytes || (offset & 7) || offset >= abi->ptrace_user_bytes) return -LINUX_EIO;
     if (offset >= abi->ptrace_regs_bytes) {
@@ -351,14 +320,14 @@ static int user_word(KernelTask *task, KernelProcessTable *table, int32_t target
         if (!write) *word = 0;
         return !write || (debug && !*word) ? 0 : -LINUX_EIO;
     }
-    KernelPtraceRequest request;
-    int error = ask(task, table, target, &request, ASK_GET_REGS, LINUX_NT_PRSTATUS, NULL, 0);
+    Answer regs;
+    int error = ask(task, target, ASK_GET_REGS, LINUX_NT_PRSTATUS, NULL, 0, &regs);
     if (error || !write) {
-        if (!error) memcpy(word, request.data + offset, sizeof(*word));
+        if (!error) memcpy(word, regs.data + offset, sizeof(*word));
         return error;
     }
-    memcpy(request.data + offset, word, sizeof(*word));
-    return ask(task, table, target, &request, ASK_SET_REGS, LINUX_NT_PRSTATUS, NULL, request.size);
+    memcpy(regs.data + offset, word, sizeof(*word));
+    return ask(task, target, ASK_SET_REGS, LINUX_NT_PRSTATUS, regs.data, regs.size, NULL);
 }
 
 // The requests that look at a stopped tracee's memory and registers, or change them.
@@ -366,40 +335,44 @@ static int64_t inspect(KernelTask *task, KernelProcessTable *table, int32_t targ
                        uint64_t address, uint64_t data) {
     const GuestMemory *memory = task->process->memory;
     const GuestAbi *abi = task->process->abi;
-    KernelPtraceRequest request;
     uint64_t word = data, written;
-    int error;
+    int error = kernel_ptable_ptrace_get(table, task->tid, target, 1, NULL);
+    if (error) return error;
     switch (request_number) {
-    case LINUX_PTRACE_PEEKTEXT: case LINUX_PTRACE_PEEKDATA:
-        error = ask(task, table, target, &request, ASK_PEEK, address, NULL, sizeof(word));
-        if (error) return error;
-        // The raw call stores the word at `data` (the C library's wrapper returns it).
-        return guest_copy_out(memory, data, request.data, sizeof(word)) ? -LINUX_EFAULT : 0;
-    case LINUX_PTRACE_POKETEXT: case LINUX_PTRACE_POKEDATA:
-        return ask(task, table, target, &request, ASK_POKE, address, &word, sizeof(word));
+    case LINUX_PTRACE_PEEKTEXT: case LINUX_PTRACE_PEEKDATA: case LINUX_PTRACE_POKETEXT:
+    case LINUX_PTRACE_POKEDATA: {
+        // Its process's memory, which its relay reads and writes (core/task/remote.h), as a debugger
+        // does (FOLL_FORCE): what the guest may not read or write too.
+        KernelPidRecord thread;
+        if (kernel_ptable_get(table, target, &thread)) return -LINUX_ESRCH;
+        int peek = request_number == LINUX_PTRACE_PEEKTEXT || request_number == LINUX_PTRACE_PEEKDATA;
+        int64_t done = peek ? kernel_remote_read(task, thread.tgid, 0, address, &word, sizeof(word), 1)
+                            : kernel_remote_write(task, thread.tgid, 0, address, &word, sizeof(word), 1);
+        if (done != (int64_t)sizeof(word)) return done < 0 && done != -LINUX_EFAULT ? done : -LINUX_EIO;
+        // The raw PEEK stores the word at `data` (the C library's wrapper returns it).
+        return peek && guest_copy_out(memory, data, &word, sizeof(word)) ? -LINUX_EFAULT : 0;
+    }
     case LINUX_PTRACE_PEEKUSER:
-        error = user_word(task, table, target, address, &word, 0);
+        error = user_word(task, target, address, &word, 0);
         if (error) return error;
         return guest_copy_out(memory, data, &word, sizeof(word)) ? -LINUX_EFAULT : 0;
     case LINUX_PTRACE_POKEUSER:
-        return user_word(task, table, target, address, &word, 1);
+        return user_word(task, target, address, &word, 1);
     case LINUX_PTRACE_GETREGS: case LINUX_PTRACE_GETFPREGS:
         if (!abi->ptrace_user_bytes) return -LINUX_EIO; // x86's own
-        return read_regs(task, table, target,
-                         request_number == LINUX_PTRACE_GETREGS ? LINUX_NT_PRSTATUS : LINUX_NT_PRFPREG, data,
-                         UINT64_MAX, &written);
+        return read_regs(task, target, request_number == LINUX_PTRACE_GETREGS ? LINUX_NT_PRSTATUS : LINUX_NT_PRFPREG,
+                         data, UINT64_MAX, &written);
     case LINUX_PTRACE_SETREGS: case LINUX_PTRACE_SETFPREGS:
         if (!abi->ptrace_user_bytes) return -LINUX_EIO;
-        return write_regs(task, table, target,
-                          request_number == LINUX_PTRACE_SETREGS ? LINUX_NT_PRSTATUS : LINUX_NT_PRFPREG, data,
-                          UINT64_MAX);
+        return write_regs(task, target, request_number == LINUX_PTRACE_SETREGS ? LINUX_NT_PRSTATUS : LINUX_NT_PRFPREG,
+                          data, UINT64_MAX);
     case LINUX_PTRACE_GETREGSET: case LINUX_PTRACE_SETREGSET: {
         // `data` is a struct iovec; GETREGSET shortens its length to what it wrote.
         uint64_t iov[2];
         if (guest_copy_in(memory, data, iov, sizeof(iov))) return -LINUX_EFAULT;
         if (address != LINUX_NT_PRSTATUS && address != LINUX_NT_PRFPREG) return -LINUX_EINVAL;
-        if (request_number == LINUX_PTRACE_SETREGSET) return write_regs(task, table, target, address, iov[0], iov[1]);
-        error = read_regs(task, table, target, address, iov[0], iov[1], &written);
+        if (request_number == LINUX_PTRACE_SETREGSET) return write_regs(task, target, address, iov[0], iov[1]);
+        error = read_regs(task, target, address, iov[0], iov[1], &written);
         if (error) return error;
         return guest_copy_out(memory, data + sizeof(uint64_t), &written, sizeof(written)) ? -LINUX_EFAULT : 0;
     }
@@ -407,11 +380,12 @@ static int64_t inspect(KernelTask *task, KernelProcessTable *table, int32_t targ
         if (address != sizeof(uint64_t)) return -LINUX_EINVAL; // sizeof(sigset_t)
         if (request_number == LINUX_PTRACE_SETSIGMASK) {
             if (guest_copy_in(memory, data, &word, sizeof(word))) return -LINUX_EFAULT;
-            return ask(task, table, target, &request, ASK_SET_MASK, 0, &word, sizeof(word));
+            return ask(task, target, ASK_SET_MASK, 0, &word, sizeof(word), NULL);
         }
-        error = ask(task, table, target, &request, ASK_GET_MASK, 0, NULL, 0);
+        Answer mask;
+        error = ask(task, target, ASK_GET_MASK, 0, NULL, 0, &mask);
         if (error) return error;
-        return guest_copy_out(memory, data, request.data, sizeof(word)) ? -LINUX_EFAULT : 0;
+        return guest_copy_out(memory, data, mask.data, sizeof(word)) ? -LINUX_EFAULT : 0;
     }
     }
     return -LINUX_EIO;
@@ -477,7 +451,12 @@ int64_t kernel_sys_ptrace(KernelTask *task, const uint64_t args[6]) {
     case LINUX_PTRACE_GETREGS: case LINUX_PTRACE_SETREGS: case LINUX_PTRACE_GETFPREGS:
     case LINUX_PTRACE_SETFPREGS: case LINUX_PTRACE_GETREGSET: case LINUX_PTRACE_SETREGSET:
     case LINUX_PTRACE_GETSIGMASK: case LINUX_PTRACE_SETSIGMASK:
-        return inspect(task, table, target, request, address, data);
+    {
+        // A signal before the tracee took the request: the call starts again after it (Linux's are
+        // not interrupted, but neither do they wait for another process).
+        int64_t result = inspect(task, table, target, request, address, data);
+        return result == -LINUX_EINTR ? -LINUX_ERESTARTNOINTR : result;
+    }
     default:
         return -LINUX_EIO;
     }

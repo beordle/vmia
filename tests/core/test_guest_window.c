@@ -41,10 +41,16 @@ static void make_page(uintptr_t at, size_t size, int64_t fill) {
     ++pages_made;
 }
 static void yield(void) { sched_yield(); }
+static uint64_t released_bytes;
+static void release(uintptr_t at, uint64_t size) {
+    munmap((void *)at, (size_t)size);
+    released_bytes += size;
+}
 
 // Slots four chunks of the guest's at a time.
 static GuestWindowHost host = {.reserve = reserve, .reserve_at = reserve_at, .zeroed = zeroed,
-                               .make_page = make_page, .yield = yield, .group_bytes = 4 * (UINT64_C(1) << SHIFT)};
+                               .make_page = make_page, .yield = yield, .release = release,
+                               .group_bytes = 4 * (UINT64_C(1) << SHIFT)};
 static GuestWindowTables window;
 
 static void on_fault(int signal, siginfo_t *info, void *context) {
@@ -105,5 +111,47 @@ int main(void) {
     CHECK_EQ(pieces, 1);
     // Past the guest's addresses: no slot.
     CHECK(guest_window_give_slots(&window, UINT64_C(1) << 47, CHUNK) != 0);
+
+    // Closed, the window is kept, as a new one is: the high run's slots given back (their entries none
+    // again, on the pages that were made: no other is made), the arena's where they were.
+    uintptr_t delta_table = (uintptr_t)view->delta;
+    size_t made_before_close = pages_made;
+    guest_window_close(&window);
+    CHECK_EQ(guest_window_kept(), 1);
+    CHECK(!guest_window_active(&window.view));
+    CHECK_EQ(pages_made, made_before_close);
+    // The high runs: a group of four and the chunk after it, then the rest of the next group and the one after.
+    CHECK_EQ(released_bytes, 9 * CHUNK);
+    // Another kind of window takes none of it.
+    GuestWindowTables other;
+    CHECK_EQ(guest_window_chunked_init(&other, &host, SHIFT + 1, arena), 0);
+    CHECK((uintptr_t)other.view.delta != delta_table);
+    CHECK_EQ(guest_window_kept(), 1);
+    guest_window_destroy(&other);
+    // The same kind takes it again.
+    window = (GuestWindowTables){0};
+    CHECK_EQ(guest_window_chunked_init(&window, &host, SHIFT, arena), 0);
+    CHECK_EQ(guest_window_kept(), 0);
+    CHECK_EQ((uintptr_t)view->delta, delta_table);
+    CHECK_EQ(guest_window_host(view, 0), at_zero);
+    CHECK_EQ(guest_window_host(view, 3 * CHUNK + 5), at_zero + 3 * CHUNK + 5);
+    CHECK((uint64_t)guest_window_host(view, high) >> 47);
+    CHECK((uint64_t)guest_window_host(view, high + 6 * CHUNK) >> 47);
+    CHECK(!guest_window_holds(view, run));
+    CHECK_EQ(guest_window_entry(view, view->reverse, run >> SHIFT), GUEST_WINDOW_NO_CHUNK);
+    // ... and gives slots as a new one does.
+    CHECK_EQ(guest_window_give_slots(&window, high + CHUNK, CHUNK), 0);
+    CHECK_EQ(guest_window_guest(view, guest_window_host(view, high + CHUNK + 7)), high + CHUNK + 7);
+    // At most GUEST_WINDOW_KEPT are kept; the rest are given back.
+    GuestWindowTables many[GUEST_WINDOW_KEPT + 1];
+    for (int i = 0; i <= GUEST_WINDOW_KEPT; ++i) CHECK_EQ(guest_window_linear(&many[i], &host, GUEST_WINDOW_ALIGN), 0);
+    for (int i = 0; i <= GUEST_WINDOW_KEPT; ++i) guest_window_close(&many[i]);
+    CHECK_EQ(guest_window_kept(), GUEST_WINDOW_KEPT);
+    CHECK_EQ(guest_window_linear(&many[0], &host, GUEST_WINDOW_ALIGN), 0);
+    CHECK_EQ(guest_window_kept(), GUEST_WINDOW_KEPT - 1);
+    guest_window_destroy(&many[0]);
+    guest_window_drop_kept();
+    CHECK_EQ(guest_window_kept(), 0);
+    guest_window_destroy(&window);
     return check_result();
 }

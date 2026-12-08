@@ -85,8 +85,9 @@ typedef struct InstanceJobs {
 // ---- The supervisor's dials (core/net/dialer.h) -----------------------------------------------------
 // The supervisor makes the instance's proxied connections, as the Linux and Windows brokers do
 // (refactor/10-network.md, "Who makes a proxied connection"), with the proxy of its own egress
-// setting (ELFRUN_EGRESS, or the desktop's VMIA_PROXY). It keeps a connection it made as a hold,
-// which the members fetch (KernelSocketDial.hold), and publishes the result in the description's
+// setting (instance_jobs_init; the macOS supervisor's is ELFRUN_EGRESS, or the desktop's
+// VMIA_PROXY). It keeps a connection it made as a hold, which the members fetch
+// (KernelSocketDial.hold), and publishes the result in the description's
 // state through a mapping of the instance it makes for that and lets go of, as the camera's state
 // is set (instance_jobs_camera).
 
@@ -97,7 +98,9 @@ void instance_jobs_dial(InstanceJobs *jobs, const void *message, size_t size, in
 size_t instance_jobs_dial_waits(InstanceJobs *jobs, KernelDialerWait *out, size_t capacity);
 void instance_jobs_dial_step(InstanceJobs *jobs, uintptr_t socket);
 
-int instance_jobs_init(InstanceJobs *instance);
+// `egress` is the instance's egress setting (core/net/egress.h), whose proxy the service dials through;
+// NULL: no proxy.
+int instance_jobs_init(InstanceJobs *instance, const char *egress);
 void instance_jobs_destroy(InstanceJobs *instance);
 void instance_jobs_reap(InstanceJobs *instance);
 int instance_jobs_start(InstanceJobs *instance, pid_t host, int32_t guest);

@@ -17,6 +17,7 @@
 #include "../host/win32/threads.h"
 #include "../host/win32/win_hal.h"
 #include "../host/win32/usage.h"
+#include "../host/win32/window_memory.h"
 #include "../abi/guest_abi.h"
 #include "core/task/cred.h"
 #include "core/event/epoll.h"
@@ -74,6 +75,7 @@ static struct {
     AArch64ShadowSpace *shadow; // the engine of image.memory
     WindowsInstance instance; // the process's instance (host/win32/instance.h)
     WindowsImage image;
+    WindowsWindow window; // the guest window image.memory is in, when there is one (window_memory.h)
     GuestFdTable files;
     KernelFiles kernel_files; // the mount table, working directory and umask over `files`
     WindowsMounts mounts;     // what the guest's file systems are made of
@@ -147,9 +149,12 @@ static void fatal_signal(uint64_t guest_pc, uint64_t address, int signal, const 
     fatal_stop(guest_pc, address, 128 + signal, reason);
 }
 
+static void raise_window_fault(AArch64ThreadState *state, int signal, int code, uint64_t guest_address);
+
 // Code translated from shared mappings is not watched yet (no protect_shared): pending a run of
-// the aarch64 cases on Windows ARM64 hardware (runtime/refactor/19-layout.md 2.1).
-static const AArch64ShadowHost shadow_host = {
+// the aarch64 cases on Windows ARM64 hardware (runtime/refactor/19-layout.md 2.1). A guest window's
+// (window_memory.h) are set as the engine starts (open_process).
+static AArch64ShadowHost shadow_host = {
     .memory = &win_engine.image.memory,
     .fixed_bias = &win_engine.fixed_bias,
     .redirect_low_window = &win_engine.redirect_low_window,
@@ -467,7 +472,7 @@ static int64_t clone_thread(WinThread *parent, const uint64_t args[6]) {
     if (!child) return -LINUX_ENOMEM;
     child->start_pc = aarch64_shadow_load_context(&child->arch, parent->guest.task.regs);
     child->arch.saved_x[0] = 0;
-    if (args[1]) child->arch.saved_sp = args[1];
+    if (args[1]) aarch64_set_guest_sp(&child->arch, args[1]); // attached: a window's host address
     child->arch.tls = (args[0] & KERNEL_CLONE_SETTLS) ? args[4] : parent->arch.tls;
     if (args[0] & KERNEL_CLONE_CHILD_CLEARTID) child->guest.clear_tid = args[3];
     uint32_t tid = windows_thread_add(&child->guest, &parent->guest, (uint32_t)args[5]); // the table's
@@ -482,12 +487,14 @@ static int64_t clone_thread(WinThread *parent, const uint64_t args[6]) {
     return tid;
 }
 
-// The debugging switches (core/util/debug_options.h): the host's, and this file's.
+// The debugging switches (core/util/debug_options.h): the engine's (engine=threaded), the host's,
+// the guest window's (core/instance/window_setting.h) and this file's.
 static const DebugOptionInfo worker_debug_options[] = {
     {"shadow-stats", NULL, "print the engine's counters when a process ends"},
     {NULL, NULL, NULL},
 };
-const DebugOptionInfo *const instance_debug_options[] = {windows_memory_debug_options, worker_debug_options, NULL};
+const DebugOptionInfo *const instance_debug_options[] = {aarch64_shadow_debug_options, windows_memory_debug_options,
+                                                         window_debug_options, worker_debug_options, NULL};
 static const char *const sandboxes[] = {"appcontainer", "none", NULL};
 const RunHost instance_host = {
     .platform = "linux/arm64", .sandboxes = sandboxes, .empty_root = true, .serial = true,
@@ -562,18 +569,50 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     return shadow;
 }
 
+// AArch64ShadowHost.fault: a fault of a guest window's thread at its safe point, at the guest's
+// address (aarch64_shadow_fault_address): SIGSEGV, SEGV_ACCERR where a mapping of the guest's holds
+// the address, else SEGV_MAPERR, as Linux raises it.
+static void raise_window_fault(AArch64ThreadState *state, int signal, int code, uint64_t guest_address) {
+    enum { SEGV_MAPERR_ = 1, SEGV_ACCERR_ = 2 };
+    size_t index = 0;
+    if (signal == 11) code = guest_memory_region_near(&win_engine.image.memory, guest_address, &index) ||
+                                     guest_address - win_engine.image.memory.stack.start.value <
+                                         win_engine.image.memory.stack.size
+                                 ? SEGV_ACCERR_ : SEGV_MAPERR_;
+    LinuxSignalfdSiginfo fault = {.ssi_signo = (uint32_t)signal, .ssi_code = code, .ssi_addr = guest_address};
+    KernelTask *task = task_of_state(state);
+    kernel_signal_post(task->process, task, HOST_SIGNAL_THREAD, &fault);
+}
+
 static LONG CALLBACK win_veh_handler(PEXCEPTION_POINTERS info) {
     DWORD code = info->ExceptionRecord->ExceptionCode;
-    if (code == EXCEPTION_ACCESS_VIOLATION && info->ExceptionRecord->NumberParameters >= 2 &&
-        info->ExceptionRecord->ExceptionInformation[0] == 1) {
+    const GuestWindow *window = windows_window_view(&win_engine.window);
+    if (code == EXCEPTION_ACCESS_VIOLATION && info->ExceptionRecord->NumberParameters >= 2) {
         uintptr_t raw = info->ExceptionRecord->ExceptionInformation[1];
-        uint64_t gaddr = (win_engine.redirect_low_window && raw >= win_engine.reservation &&
-                          raw < win_engine.reservation + win_engine.reservation_size)
-                         ? (uint64_t)(raw - win_engine.fixed_bias) : (uint64_t)raw;
-        AcquireSRWLockExclusive(&win_engine.lock);
-        int watched = aarch64_shadow_write_fault(win_engine.shadow, gaddr, NULL);
-        ReleaseSRWLockExclusive(&win_engine.lock);
-        if (watched) return EXCEPTION_CONTINUE_EXECUTION;
+        // A page of a chunked guest window's tables that translated code read first: made, and the
+        // read goes again (arch/window.h).
+        if (window && windows_window_table_fault(&win_engine.window, raw)) return EXCEPTION_CONTINUE_EXECUTION;
+        if (info->ExceptionRecord->ExceptionInformation[0] == 1) {
+            uint64_t gaddr = window ? (guest_window_holds(window, raw) ? guest_window_guest(window, raw) : raw)
+                             : (win_engine.redirect_low_window && raw >= win_engine.reservation &&
+                                raw < win_engine.reservation + win_engine.reservation_size)
+                                 ? (uint64_t)(raw - win_engine.fixed_bias) : (uint64_t)raw;
+            AcquireSRWLockExclusive(&win_engine.lock);
+            int watched = aarch64_shadow_write_fault(win_engine.shadow, gaddr, NULL);
+            ReleaseSRWLockExclusive(&win_engine.lock);
+            if (watched) return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // In a guest window, a fault of translated code is the guest's, whose address the engine
+        // finds at the thread's safe point (aarch64_shadow_defer_fault), where x28 holds its state.
+        uint64_t guest_pc;
+        CONTEXT *context = info->ContextRecord;
+        if (window && aarch64_shadow_find(win_engine.shadow, (uintptr_t)context->Pc, &guest_pc)) {
+            AArch64ThreadState *state = (AArch64ThreadState *)(uintptr_t)context->X28;
+            aarch64_shadow_defer_fault(state, 11, 1, raw);
+            state->trap_arg = guest_pc;
+            context->Pc = (DWORD64)(uintptr_t)aarch64_shadow_async_signal_trampoline;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -605,6 +644,9 @@ static const char *open_process(const WindowsWorkerOptions *options) {
         return "cannot set up the process's instance";
     if (windows_signals_init(&win_engine.process, &win_arm64_hooks, NULL)) return "cannot set up signals";
     windows_threads_set_kick(kick_thread);
+    // A guest window's (window_memory.h): its code, its threads' x27 and SP, its faults.
+    shadow_host.window = windows_window_view(&win_engine.window);
+    shadow_host.fault = shadow_host.window ? raise_window_fault : NULL;
     if (!(win_engine.shadow = aarch64_shadow_init(&shadow_host))) return "cannot start the engine";
     return NULL;
 }
@@ -634,7 +676,7 @@ static int run_main_thread(WinThread *main_thread, const WindowsWorkerOptions *o
     kernel_task_link(&main_thread->guest.task);
     if (windows_snapshot_join(windows_process_table_section(), &snapshot_process, options->control != INVALID_HANDLE_VALUE))
         return reject("cannot join the session checkpoint coordinator");
-    if (windows_snapshot_control(options->control, &snapshot_process)) return reject("cannot start the control channel");
+    if (windows_snapshot_control(options->control, &snapshot_process, NULL)) return reject("cannot start the control channel");
     win_engine.started = 1;
     uint64_t pc = main_thread->start_pc;
     uintptr_t shadow_entry = aarch64_shadow_enter_locked(win_engine.shadow, &main_thread->arch, pc);
@@ -714,14 +756,17 @@ static int restore_guest(const WindowsWorkerOptions *options) {
 static int start_guest(const WindowsWorkerOptions *options) {
     GuestMemory *memory = &win_engine.image.memory;
     size_t page = memory->page_size;
+    // Guest addresses (in a guest window, guest_memory_data has the host's).
     unsigned char *stack = windows_guest_alloc(memory, 0, page + WIN_GUEST_STACK_SIZE, MEM_RESERVE | MEM_COMMIT,
                                                PAGE_READWRITE);
     DWORD previous;
-    if (!stack || !VirtualProtect(stack, page, PAGE_NOACCESS, &previous)) return reject("cannot allocate the guest stack");
+    if (!stack || !VirtualProtect(guest_memory_data(memory, (uintptr_t)stack), page, PAGE_NOACCESS, &previous))
+        return reject("cannot allocate the guest stack");
     stack += page; // below it, a guard page
     memory->stack = (GuestRegion){.start = {(uintptr_t)stack}, .size = WIN_GUEST_STACK_SIZE, .permissions = GUEST_READ | GUEST_WRITE};
     GuestAddress entry, sp;
-    int error = windows_image_build(&win_loader, &win_engine.program, &win_engine.image, stack, &entry, &sp);
+    int error = windows_image_build(&win_loader, &win_engine.program, &win_engine.image,
+                                    guest_memory_data(memory, (uintptr_t)stack), &entry, &sp);
     if (error == -LINUX_E2BIG) return reject("guest arguments exceed stack capacity");
     if (error) return reject("cannot load the program into the AArch64 guest");
 
@@ -770,6 +815,13 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     guest_fd_table_init(&win_engine.files);
     windows_events_init(&win_engine.files, &win_engine.lock, NULL);
     const char *failure = windows_image_set_page_size(&win_engine.image, &guest_abi_aarch64);
+    // --debug window (core/instance/window_setting.h, window_memory.h), an experiment off by
+    // default: the guest's memory in a guest window, before any of it is mapped. --debug window-fork
+    // changes nothing: this worker runs one guest process, and forks none.
+    WindowSetting window;
+    if (!failure) failure = window_setting_from_debug(&window);
+    if (!failure) failure = windows_window_open(&win_engine.window, &window);
+    win_engine.image.memory.window = windows_window_view(&win_engine.window);
     if (!failure) failure = windows_mounts_from_options(&win_engine.mounts, options);
     if (!failure)
         failure = windows_mounts_mount(&win_engine.mounts, &win_engine.kernel_files, &win_engine.files, GUEST_AARCH64,

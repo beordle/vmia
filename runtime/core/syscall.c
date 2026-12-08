@@ -26,6 +26,7 @@
 #include "core/task/seccomp.h"
 #include "core/task/observe.h"
 #include "core/task/ptrace.h"
+#include "core/task/remote.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -134,6 +135,17 @@ static int64_t pause_guest(KernelTask *task, const uint64_t args[6]) {
 }
 static int64_t sigtimedwait_guest(KernelTask *task, const uint64_t args[6]) {
     return kernel_sigtimedwait(task, args[0], args[1], args[2], args[3]);
+}
+
+// clock_gettime and clock_getres: the process's own CPU clocks are core's (core/task/clock.h,
+// kernel_cpu_clock), the rest the host's.
+static int64_t clock_call(KernelTask *task, const GuestHost *host, GuestOperation op, const uint64_t args[6]) {
+    int64_t value[2];
+    int error = kernel_cpu_clock(task, (uint32_t)args[0], op == GUEST_CLOCK_GETRES, value);
+    if (error == -LINUX_ENOSYS) return operate(task, host, op, args);
+    if (error) return error;
+    if (!args[1] && op == GUEST_CLOCK_GETRES) return 0;
+    return guest_copy_out(task->process->memory, args[1], value, sizeof(value)) ? -LINUX_EFAULT : 0;
 }
 
 // System V IPC (core/ipc/sysvipc.h): shmat maps the segment's file through the worker
@@ -618,7 +630,7 @@ static int64_t epoll_control(KernelTask *task, const GuestHost *host,
         memcpy(&event.flags, source, sizeof(event.flags));
         memcpy(&event.data, source + data_offset, sizeof(event.data));
     }
-    return host->events->control((int)(uint32_t)args[0], operation, (int)(uint32_t)args[2], event);
+    return host->events->control(host->files, (int)(uint32_t)args[0], operation, (int)(uint32_t)args[2], event);
 }
 
 typedef enum { WAIT_TIMESPEC = 1, WAIT_TIMEVAL = 1000 } WaitTimeoutFormat;
@@ -682,7 +694,7 @@ static int64_t epoll_wait_guest(KernelTask *task, const GuestHost *host, const u
     if (!events) return -LINUX_ENOMEM;
     if (set_mask) kernel_signal_wait_mask_begin(task, mask);
     int was_open = kernel_park_open(task);
-    int64_t count = host->events->wait((int)(uint32_t)args[0], events, (size_t)limit, deadline_ns);
+    int64_t count = host->events->wait(host->files, (int)(uint32_t)args[0], events, (size_t)limit, deadline_ns);
     kernel_park_close(task, was_open);
     if (set_mask) kernel_signal_wait_mask_end(task, count);
     if (count <= 0) {
@@ -746,7 +758,7 @@ static int64_t poll_guest(KernelTask *task, const GuestHost *host,
     int update_timeout = timeout_address && remaining > 0;
     if (set_mask) kernel_signal_wait_mask_begin(task, sigmask);
     int was_open = kernel_park_open(task);
-    int64_t result = host->events->poll(fds, count, &remaining);
+    int64_t result = host->events->poll(host->files, fds, count, &remaining);
     kernel_park_close(task, was_open);
     if (set_mask) kernel_signal_wait_mask_end(task, result);
     if (result == KERNEL_PARK) update_timeout = 0;
@@ -808,7 +820,7 @@ static int64_t select_fds(KernelTask *task, const GuestHost *host, const uint64_
 
     if (mask) kernel_signal_wait_mask_begin(task, *mask);
     int was_open = kernel_park_open(task);
-    int64_t result = host->events->poll(fds, count, remaining_ns);
+    int64_t result = host->events->poll(host->files, fds, count, remaining_ns);
     kernel_park_close(task, was_open);
     if (mask) kernel_signal_wait_mask_end(task, result);
     if (result < 0) {
@@ -891,9 +903,9 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 40: return (GuestSyscallResult){.value = operate(task, host, GUEST_MOUNT, args)};
     case 17: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETCWD, args)};
     case 19: return (GuestSyscallResult){.value = host->events && host->events->counter
-        ? host->events->counter((uint32_t)args[0], (uint32_t)args[1]) : -LINUX_ENOSYS};
+        ? host->events->counter(host->files, (uint32_t)args[0], (uint32_t)args[1]) : -LINUX_ENOSYS};
     case 20: return (GuestSyscallResult){.value = host->events && host->events->create
-        ? host->events->create((uint32_t)args[0]) : -LINUX_ENOSYS};
+        ? host->events->create(host->files, (uint32_t)args[0]) : -LINUX_ENOSYS};
     case 21: return (GuestSyscallResult){.value = epoll_control(task, host, args, 8)};
     case 22: return (GuestSyscallResult){.value = epoll_wait_guest(task, host, args, 8, EPOLL_PWAIT)};
     case 23: return (GuestSyscallResult){.value = guest_fd_dup(host->files, (int)(uint32_t)args[0], 0, 0)};
@@ -965,6 +977,8 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 100: return (GuestSyscallResult){.value = robust_list(task, host, GUEST_GET_ROBUST_LIST, args)};
     case 101: return (GuestSyscallResult){.value = sleep_guest(task, host, args, 0)};
     case 117: return (GuestSyscallResult){.value = kernel_sys_ptrace(task, args)};
+    case 270: return (GuestSyscallResult){.value = kernel_sys_process_vm(task, args, 0)};
+    case 271: return (GuestSyscallResult){.value = kernel_sys_process_vm(task, args, 1)};
     case 102: return (GuestSyscallResult){.value = kernel_sys_getitimer(task, args[0], args[1])};
     case 103: return (GuestSyscallResult){.value = kernel_sys_setitimer(task, args[0], args[1], args[2])};
     case 107: return (GuestSyscallResult){.value = kernel_sys_timer_create(task, args[0], args[1], args[2])};
@@ -972,8 +986,8 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 109: return (GuestSyscallResult){.value = kernel_sys_timer_getoverrun(task, args[0])};
     case 110: return (GuestSyscallResult){.value = kernel_sys_timer_settime(task, args[0], args[1], args[2], args[3])};
     case 111: return (GuestSyscallResult){.value = kernel_sys_timer_delete(task, args[0])};
-    case 113: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETTIME, args)};
-    case 114: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETRES, args)};
+    case 113: return (GuestSyscallResult){.value = clock_call(task, host, GUEST_CLOCK_GETTIME, args)};
+    case 114: return (GuestSyscallResult){.value = clock_call(task, host, GUEST_CLOCK_GETRES, args)};
     case 115: return (GuestSyscallResult){.value = sleep_guest(task, host, args, 1)};
     case 118: case 119: return (GuestSyscallResult){.value = 0}; // sched_setparam / sched_setscheduler
     case 120: return (GuestSyscallResult){.value = 0}; // sched_getscheduler (SCHED_OTHER)
@@ -1199,6 +1213,8 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 60: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_THREAD};
     case 61: return (GuestSyscallResult){.value = kernel_wait4(task, args)};
     case 101: return (GuestSyscallResult){.value = kernel_sys_ptrace(task, args)};
+    case 310: return (GuestSyscallResult){.value = kernel_sys_process_vm(task, args, 0)};
+    case 311: return (GuestSyscallResult){.value = kernel_sys_process_vm(task, args, 1)};
     case 62: return (GuestSyscallResult){.value = kernel_kill(task, args[0], args[1])};
     case 63: return (GuestSyscallResult){.value = uname_guest(memory, (GuestAddress){args[0]}, "x86_64")};
     case 72: return (GuestSyscallResult){.value = fcntl_guest(task, host, GUEST_X86_64, args)};
@@ -1319,13 +1335,13 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 213:
         if (!host->events || !host->events->create) return (GuestSyscallResult){.value = -LINUX_ENOSYS};
         if ((int)(uint32_t)args[0] <= 0) return (GuestSyscallResult){.value = -LINUX_EINVAL};
-        return (GuestSyscallResult){.value = host->events->create(0)};
+        return (GuestSyscallResult){.value = host->events->create(host->files, 0)};
     case 217: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETDENTS,
         (const uint64_t[6]){args[0], args[1], args[2]})};
     case 218: return (GuestSyscallResult){.value = set_tid_address(task, host, args)};
     case 247: return (GuestSyscallResult){.value = kernel_waitid(task, host->files, args)};
-    case 228: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETTIME, args)};
-    case 229: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETRES, args)};
+    case 228: return (GuestSyscallResult){.value = clock_call(task, host, GUEST_CLOCK_GETTIME, args)};
+    case 229: return (GuestSyscallResult){.value = clock_call(task, host, GUEST_CLOCK_GETRES, args)};
     case 230: return (GuestSyscallResult){.value = sleep_guest(task, host, args, 1)};
     case 231: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_PROCESS};
     case 232: return (GuestSyscallResult){.value = epoll_wait_guest(task, host, args, 4, EPOLL_WAIT)};
@@ -1365,16 +1381,16 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 282: return (GuestSyscallResult){.value = signalfd_guest(task, host, args, 0)};
     case 283: return (GuestSyscallResult){.value = operate(task, host, GUEST_TIMERFD_CREATE, args)};
     case 284: return (GuestSyscallResult){.value = host->events && host->events->counter
-        ? host->events->counter((uint32_t)args[0], 0) : -LINUX_ENOSYS};
+        ? host->events->counter(host->files, (uint32_t)args[0], 0) : -LINUX_ENOSYS};
     case 285: return (GuestSyscallResult){.value = operate(task, host, GUEST_FALLOCATE, args)};
     case 286: return (GuestSyscallResult){.value = operate(task, host, GUEST_TIMERFD_SET, args)};
     case 287: return (GuestSyscallResult){.value = operate(task, host, GUEST_TIMERFD_GET, args)};
     case 288: return (GuestSyscallResult){.value = socket_waits(task, host, GUEST_ACCEPT4, args)};
     case 289: return (GuestSyscallResult){.value = signalfd_guest(task, host, args, 1)};
     case 290: return (GuestSyscallResult){.value = host->events && host->events->counter
-        ? host->events->counter((uint32_t)args[0], (uint32_t)args[1]) : -LINUX_ENOSYS};
+        ? host->events->counter(host->files, (uint32_t)args[0], (uint32_t)args[1]) : -LINUX_ENOSYS};
     case 291: return (GuestSyscallResult){.value = host->events && host->events->create
-        ? host->events->create((uint32_t)args[0]) : -LINUX_ENOSYS};
+        ? host->events->create(host->files, (uint32_t)args[0]) : -LINUX_ENOSYS};
     case 292: return (GuestSyscallResult){.value = dup3_guest(host->files, args)};
     case 293: return (GuestSyscallResult){.value = operate(task, host, GUEST_PIPE, args)};
     case 294: return (GuestSyscallResult){.value = inotify_init_guest(host, (uint32_t)args[0])};

@@ -4,6 +4,7 @@
 #include "core/event/kernel_lock.h"
 #include "core/host_sync.h"
 #include "core/instance/lease.h"
+#include "core/instance/object.h"
 #include "core/task/task.h"
 
 #include <stdio.h>
@@ -20,6 +21,7 @@ struct GuestFileDescription {
     // guest_file_atomic_position: 0 not asked yet, else POSITION_KNOWN and the file's answer. Every
     // thread that asks computes the same, so a race only asks twice.
     uint8_t atomic_position; // atomic
+    const struct KernelProcess *lease_holder; // atomic; guest_file_lease_holder
 };
 
 enum { POSITION_KNOWN = 0x80 };
@@ -130,6 +132,14 @@ const GuestFdResource *guest_file_resource(const GuestFileDescription *file) {
 }
 
 GuestFileAsync *guest_file_async(GuestFileDescription *file) { return &file->async; }
+
+const struct KernelProcess *guest_file_lease_holder(const GuestFileDescription *file) {
+    return __atomic_load_n(&file->lease_holder, __ATOMIC_ACQUIRE);
+}
+
+void guest_file_set_lease_holder(GuestFileDescription *file, const struct KernelProcess *process) {
+    __atomic_store_n(&file->lease_holder, process, __ATOMIC_RELEASE);
+}
 
 void guest_file_note_drained(GuestFileDescription *file, int writing) {
     __atomic_fetch_add(&file->drained[writing != 0], 1, __ATOMIC_RELEASE);
@@ -248,14 +258,39 @@ GuestFileDescription *guest_description_peek(const GuestDescriptionFiles *files,
     return index < files->capacity ? __atomic_load_n(&files->entries[index], __ATOMIC_RELAXED) : NULL;
 }
 
+// The table whose `adopting` this thread holds: a wrapper it makes may go again in the same step
+// (a descriptor that did not fit), and guest_description_put must not wait for itself then.
+static _Thread_local GuestDescriptionFiles *adopting_held;
+
 void guest_description_adopt_lock(GuestDescriptionFiles *files) {
-    if (kernel_mutex_trylock(&files->adopting)) return;
-    kernel_block_begin_current();
-    kernel_mutex_lock(&files->adopting);
-    kernel_block_end_current();
+    if (!kernel_mutex_trylock(&files->adopting)) {
+        kernel_block_begin_current();
+        kernel_mutex_lock(&files->adopting);
+        kernel_block_end_current();
+    }
+    adopting_held = files;
 }
 
-void guest_description_adopt_unlock(GuestDescriptionFiles *files) { kernel_mutex_unlock(&files->adopting); }
+void guest_description_adopt_unlock(GuestDescriptionFiles *files) {
+    adopting_held = NULL;
+    kernel_mutex_unlock(&files->adopting);
+}
+
+int guest_description_put(GuestDescriptionFiles *files, KernelObjects *objects, KernelObjectId id,
+                          const GuestFileDescription *wrapper) {
+    if (!objects || !kernel_object_valid(id)) return 0;
+    if (!files) {
+        kernel_object_put(objects, id);
+        return 1;
+    }
+    int nested = adopting_held == files;
+    if (!nested) guest_description_adopt_lock(files);
+    guest_description_forget(files, id.index, wrapper);
+    int alone = !guest_description_peek(files, id.index);
+    if (alone) kernel_object_put(objects, id);
+    if (!nested) guest_description_adopt_unlock(files);
+    return alone;
+}
 
 static int written(int length, size_t cap) {
     return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;

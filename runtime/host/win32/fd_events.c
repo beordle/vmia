@@ -99,24 +99,24 @@ void windows_events_notify(void) {
     // WaiterQueue notifications happen directly at the source object (Level 7).
 }
 
-static int64_t ev_create(unsigned flags) {
-    return kernel_epoll_create(&win_epoll, flags);
+static int64_t ev_create(GuestFdTable *files, unsigned flags) {
+    return kernel_epoll_create(&win_epoll, files, flags);
 }
 
-static int64_t ev_counter(uint32_t initial, unsigned flags) {
-    return kernel_eventfd_create(win_epoll.files, initial, flags);
+static int64_t ev_counter(GuestFdTable *files, uint32_t initial, unsigned flags) {
+    return kernel_eventfd_create(files, initial, flags);
 }
 
-static int64_t ev_control(int epfd, int op, int fd, GuestFdEvent event) {
-    return kernel_epoll_ctl(&win_epoll, epfd, op, fd, event);
+static int64_t ev_control(GuestFdTable *files, int epfd, int op, int fd, GuestFdEvent event) {
+    return kernel_epoll_ctl(&win_epoll, files, epfd, op, fd, event);
 }
 
-static int64_t ev_wait(int epfd, GuestFdEvent *events, size_t capacity, int64_t deadline_ns) {
-    return kernel_epoll_wait(&win_epoll, epfd, events, capacity, deadline_ns);
+static int64_t ev_wait(GuestFdTable *files, int epfd, GuestFdEvent *events, size_t capacity, int64_t deadline_ns) {
+    return kernel_epoll_wait(&win_epoll, files, epfd, events, capacity, deadline_ns);
 }
 
-static int64_t ev_poll(GuestPollFd *fds, size_t count, int64_t *remaining_ns) {
-    return kernel_poll_fds(&win_epoll, fds, count, remaining_ns);
+static int64_t ev_poll(GuestFdTable *files, GuestPollFd *fds, size_t count, int64_t *remaining_ns) {
+    return kernel_poll_fds(&win_epoll, files, fds, count, remaining_ns);
 }
 
 const GuestFdEventOps windows_fd_events = {

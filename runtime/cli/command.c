@@ -15,7 +15,8 @@ const char vmia_usage[] =
     "       vmia snapshot [--exit] [--same-cpu] NAME FILE\n"
     "       vmia restore [OPTIONS] [--remap /GUEST]... FILE\n"
     "       vmia compile [--template FILE] (--rootfs PAYLOAD | --snapshot FILE) -o NEW_FILE\n"
-    "       vmia images | pull | import | commit | device ...\n"
+    "       vmia import ARCHIVE [default]\n"
+    "       vmia images | pull | commit | device ...\n"
     "\n"
     "Options of run and shell (restore takes those that describe the host, not the program):\n"
     "  --name NAME                 the name exec, snapshot and stop find the instance by\n"
@@ -39,7 +40,13 @@ const char vmia_usage[] =
     "  --debug KEY[=VALUE]         a debugging switch; --debug help lists them\n"
     "\n"
     "MODE is a list of ro, rw, immutable and cache=trust|revalidate|none, separated by commas.\n"
-    "The guest starts with PATH, HOME, TERM and LANG of its own, and what -e and --env-host add.\n";
+    "The guest starts with PATH, HOME, TERM and LANG of its own, and what -e and --env-host add.\n"
+    "A COMMAND without a slash is looked for in the guest's PATH.\n"
+    "\n"
+    "shell runs in the default environment: the image in $VMIA_HOME/images/default (Alpine's\n"
+    "minirootfs, fetched on first use, or what vmia import installed), home at /root kept in\n"
+    "$VMIA_HOME/home, every other change, such as installed packages, in $VMIA_HOME/packages.\n"
+    "Without a COMMAND it is a login shell.\n";
 
 // The settings a command takes.
 enum {
@@ -264,7 +271,8 @@ static int parse_run(const Report *report, bool shell, int argc, char **argv, in
     RunSpec *spec = &command->spec;
     if (command->debug_help) return 0;
     if (shell) {
-        if (spec->root_kind != RUN_ROOT_IMAGE) return wrong(report, "shell runs in the default environment: use run with --root");
+        if (spec->root_kind != RUN_ROOT_IMAGE || spec->upper)
+            return wrong(report, "shell runs in the default environment: use run with --root and --upper");
     } else if (spec->root_kind == RUN_ROOT_IMAGE) {
         // The image is the first word after the settings.
         if (at >= argc) return wrong(report, "run needs an image or --root DIR");
