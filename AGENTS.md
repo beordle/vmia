@@ -70,7 +70,9 @@ that it can resume on another machine: the default is the best named baseline th
 (`x86-64-v3-crypto` on most machines), and of a guest started with `--cpu host` `vmia snapshot`
 needs `--same-cpu`. Without `--exit` the process runs on after the snapshot. When no snapshot can
 be taken, `vmia snapshot` says why (`no snapshot: ...`), exits 1, and the process runs on. The
-same file restores in the Windows x64 worker (`runtime/refactor/11-snapshot.md`, "跨主机迁移").
+same file restores in the Windows x64 worker, and in macOS's x86-64 worker (Rosetta; compiled
+only: `tests/migrate/hosts.sh` carries one between hosts by hand) (`runtime/refactor/11-snapshot.md`,
+"跨主机迁移").
 
 ### Options of `vmia run`
 

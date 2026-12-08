@@ -104,8 +104,9 @@ const char *run_spec_sandbox(const RunSpec *spec, const RunHost *host) {
     return spec->sandbox ? spec->sandbox : host->sandboxes[0];
 }
 
-int run_spec_remap(const RunSpec *spec, char **out) {
-    const RunStrings *remap = &spec->remap;
+int run_spec_remap(const RunSpec *spec, char **out) { return run_strings_remap(&spec->remap, out); }
+
+int run_strings_remap(const RunStrings *remap, char **out) {
     *out = NULL;
     if (!remap->count) return 0;
     size_t size = 1;

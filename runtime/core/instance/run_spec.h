@@ -150,6 +150,8 @@ bool run_spec_empty_root(const RunSpec *spec);
 // (KernelSnapshotRestore.remap): one list with commas between, in *out, which the caller frees;
 // NULL for none. Returns 0, or -1 when memory runs out.
 int run_spec_remap(const RunSpec *spec, char **out);
+// The same of any such list (a WorkerSpec's, core/instance/worker_spec.h).
+int run_strings_remap(const RunStrings *remap, char **out);
 
 // The environment the guest's first program starts with, as "NAME=VALUE" strings in *out, which
 // the caller frees (the array, not the strings): the caller's whole environment with --env-host,

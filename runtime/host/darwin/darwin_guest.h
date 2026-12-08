@@ -106,12 +106,14 @@ int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, 
 // What the worker was started with, from its RunSpec: the guest's standard streams (host
 // descriptors; -1: closed), which are the worker's own 0, 1 and 2 in macOS's and not in iOS's,
 // whose worker is a library in another program's process; its egress setting and DNS rules
-// (core/net/egress.h; NULL: direct, and the setting's default). Set once, before
-// darwin_guest_init; `settings` must stay valid. Without it, the streams are 0, 1 and 2 and the
-// egress is direct.
+// (core/net/egress.h; NULL: direct, and the setting's default); and the mounts a restore takes
+// whatever its snapshot recorded (--remap: KernelSnapshotRestore.remap; NULL: none). Set once,
+// before darwin_guest_init; `settings` must stay valid. Without it, the streams are 0, 1 and 2,
+// the egress is direct and nothing is remapped.
 typedef struct {
     int streams[3];
     const char *egress, *dns;
+    const char *remap;
 } DarwinGuestSettings;
 void darwin_guest_set_settings(const DarwinGuestSettings *settings);
 // The guest's terminal sent `signal` (a Linux signal: SIGWINCH as its size changed, SIGINT for a
@@ -133,11 +135,13 @@ void darwin_guest_checkpoint_rejected(void);
 
 // What the engine that runs the process's guest code gives a snapshot of it: what it keeps of a
 // thread outside its KernelTask (KernelSnapshotSave.thread_state; `host` is `context`), the
-// process's memory as core sees it, and the CPU the guest is shown and the instruction set it is
-// held to, which stay where they are while the process runs.
+// process's memory as core sees it, its heap (brk: NULL where darwin_guest.c keeps it, as for the
+// AArch64 engine), and the CPU the guest is shown and the instruction set it is held to, which stay
+// where they are while the process runs.
 typedef struct {
     void (*thread_state)(void *context, KernelTask *task, uint64_t *tls, uint64_t *clear_child_tid);
     MmSpace (*memory)(void *context);
+    void (*heap)(void *context, uint64_t *start, uint64_t *brk);
     const GuestCpuModel *cpu;
     const GuestIsaPolicy *isa;
     void *context;
