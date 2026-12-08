@@ -52,6 +52,22 @@ int instance_list_devices(void);
 // `buffer`, or NULL when the host has no place for it.
 const char *instance_default_state_dir(char *buffer, size_t size);
 
+// The state directory's files (refactor/31-cli.md, section 6.1): what the command line needs of
+// the host to keep the default environment of `vmia shell` under $VMIA_HOME. Each but the first returns 0, or
+// INSTANCE_FAILED with why on stderr.
+//
+// Whether there is a file or a directory at `path` (1) or not (0).
+int instance_path_exists(const char *path);
+// Makes the directory `path` and the ones above it that are missing, private to this user.
+int instance_make_directory(const char *path);
+// Fetches `url` into the file `file`, which appears whole or not at all, with the host's own means
+// (and so the host's network settings, not the guest's --egress). The caller checks what came.
+int instance_fetch(const char *url, const char *file);
+// Unpacks the tar archive `archive`, compressed with gzip or not, into the directory `directory`,
+// which must not be there yet: it appears whole or not at all. When another caller made it
+// meanwhile, that one is kept and this one's work is dropped.
+int instance_unpack(const char *archive, const char *directory);
+
 // What this host's instances can be started with (core/instance/run_spec.h). The command line
 // refuses what it rules out (run_spec_check) before instance_run is called.
 extern const RunHost instance_host;

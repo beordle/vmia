@@ -1173,6 +1173,40 @@ if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
     expect_line "shadow-rootfs-network" stdout ' *inet addr:10.0.2.15  Bcast:10.0.2.255  Mask:255.255.255.0'
 fi
 
+# vmia shell, the default environment (runtime/refactor/31-cli.md, section 2.1), in a state
+# directory of its own whose image is the test rootfs: no network. A command without a slash is
+# found in the guest's PATH; the guest starts in home (/root); home and what it changes elsewhere
+# (here under /usr) outlive the instance, and the image stays as it was.
+if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
+    shell_home=$out/shell-home
+    rm -rf "$shell_home"
+    mkdir -p "$shell_home/images/default"
+    ln -s "$VMIA_TEST_ROOTFS" "$shell_home/images/default/rootfs"
+    shell="env VMIA_HOME=$shell_home $(echo "$run" | sed 's/ run / shell /')"
+    expect shell-command 0 $shell -- sh -c \
+        'pwd; echo "$HOME"; echo memo > note; mkdir -p /usr/local/share/vmia-test; echo kept > /usr/local/share/vmia-test/file'
+    expect_line shell-command stdout /root
+    expect shell-persist 0 $shell -- cat /root/note /usr/local/share/vmia-test/file
+    expect_line shell-persist stdout memo
+    expect_line shell-persist stdout kept
+    expect shell-layers 0 sh -c 'test -f "$1/home/note" && test -f "$1/packages/usr/local/share/vmia-test/file" &&
+        ! test -e "$2/usr/local/share/vmia-test"' sh "$shell_home" "$VMIA_TEST_ROOTFS"
+    # Without a command: a login shell (Alpine's /etc/profile sets PS1) reading standard input.
+    expect shell-login 3 sh -c 'printf "%s\n" "echo \"[\$PS1]\"; pwd; exit 3" | "$@"' sh $shell
+    expect_line shell-login stdout '\[\\h:\\w\\$ \]'
+    expect_line shell-login stdout /root
+    expect shell-not-found 125 $shell -- vmia-no-such-program
+    expect shell-root-refused 2 $shell --root / -- true
+    # vmia import: the image from an archive the caller has, once.
+    import_home=$out/shell-import
+    rm -rf "$import_home"
+    expect shell-import-archive 0 tar -C "$VMIA_TEST_ROOTFS" -cf "$out/shell-rootfs.tar" .
+    expect shell-import 0 env VMIA_HOME="$import_home" "$vmia" import "$out/shell-rootfs.tar"
+    expect shell-import-run 0 env VMIA_HOME="$import_home" "$vmia" shell -- cat /etc/alpine-release
+    expect_line shell-import-run stdout '[0-9][0-9.]*'
+    expect shell-import-again 125 env VMIA_HOME="$import_home" "$vmia" import "$out/shell-rootfs.tar"
+fi
+
 # The instance broker (refactor/13-broker.md): a member imports a sibling's descriptor; another
 # instance's member cannot, and dies with its broker; the members still running when the first
 # process ends end with the instance.
