@@ -212,15 +212,20 @@ x86-64 的 FS、GS 基址在引擎的线程状态里，不在 `GuestContext` 里
 
    真实的 strace（Ubuntu 的 strace 6.x，在 `--root /` 下跑宿主自己的程序；对照是同样环境变量下的原生 strace）：`strace -f -qq sh -c 'echo a; (echo b; /bin/true) | cat; exit 3'` 每个进程的系统调用序列（拼起 `unfinished`/`resumed`，pid 按出现顺序编号，去掉地址、时间、随机数）与原生逐行相同，只差三行 `rseq`（vmia 返回 `ENOSYS`，与 ptrace 无关）；同一命令加 `--seccomp-bpf -e trace=process,%file`（走 `TRACESECCOMP`）完全相同；`strace -f python3 -c '...'`（一个线程、一个 `posix_spawn` 即 vfork 加 exec）1083 行，差的都是 guest 环境而非 ptrace：CPU 基线（原生多探测 `x86-64-v4` 的库目录）、`rseq`、`/proc/sys/vm/overcommit_memory` 不存在、`/proc/self/maps` 的地址宽度、`/proc/self/fd` 少一项、Python 推出的 `._pth` 路径。
 
-   不同于 Linux 的地方（已知，留在这里）：
-   - 被跟踪的非主线程退出时报给 tracer 的状态总是 0；
-   - `PTRACE_EVENT_EXIT` 只在 `exit`、`exit_group` 调用时有，被信号杀死时没有；被 `exit_group` 带走的其他被跟踪线程不单独报退出；
-   - 给 vfork 父线程的请求（寄存器等）要等子进程 exec 或退出之后才得到回答：父线程此时在跑子进程；
-   - 新线程在出生停止之前可能已经执行了几条指令（但没有系统调用）：线程开始时不先进安全点，只有新程序开始时才进；
-   - 返回停止时被打断的调用显示为 `EINTR`，Linux 显示内部的 `ERESTART*`；
-   - 非主线程 `execve` 后跟踪关系不随 tid 改变而保留；
-   - `PTRACE_O_EXITKILL` 接受但不起作用；
-   - AArch64 的入口视图、重新执行（`pc-=4`、`orig_x0`）和 `audit_arch` 只编译过；Windows worker 程序开始先进安全点那一行只编译过（这里没有 wine）；macOS 只编译。
+   待做（与 Linux 不同的地方；都只在被跟踪时走，修了也不影响没被跟踪的程序的性能）：
+
+   容易的，照现有结构补上即可：
+   - [ ] 被跟踪的非主线程退出时报给 tracer 的状态总是 0：`thread_exit_traced` 记下线程 `exit` 的值；
+   - [ ] `PTRACE_O_EXITKILL` 接受但不起作用：tracer 结束时 `detach_tracees` 对带这个选项的 tracee 发 SIGKILL 而不是解除；
+   - [ ] 新线程在出生停止之前可能已经执行了几条指令（但没有系统调用）：线程开始时和新程序开始时一样，按 `kernel_signal_deliverable` 先进安全点（Linux、Windows worker 的 clone 路径）；
+   - [ ] 非主线程 `execve` 后跟踪关系没有跟着换成主线程的 tid：exec 时把跟踪记录搬到新 tid。
+
+   要改结构的：
+   - [ ] 返回停止时被打断的调用显示为 `EINTR`，Linux 显示内部的 `ERESTART*`（tracer 改 `rax` 会影响是否重启）：返回停止前保留原值，停止之后再由投递决定重启还是 `EINTR`；
+   - [ ] `PTRACE_EVENT_EXIT` 只在 `exit`、`exit_group` 调用时有，被信号杀死时没有；被 `exit_group` 带走的其他被跟踪线程不单独报退出：致命信号的默认动作由宿主直接执行，线程不经过 core 里能停的点。要让每个线程的死亡都先经过 core 的退出点，涉及每个宿主执行致命信号的方式，单独写设计再做；
+   - [ ] 给 vfork 父线程的请求（寄存器等）要等子进程 exec 或退出之后才得到回答：子进程就在父线程那条宿主线程上跑，是 vfork 设计决定的。strace、gdb 很少在这个窗口里读父线程，暂时保留。
+
+   只编译过、没运行的：AArch64 的入口视图、重新执行（`pc-=4`、`orig_x0`）和 `audit_arch`；Windows worker 程序开始先进安全点那一行（这里没有 wine）；macOS。
 4. **单步和 gdb**：`SINGLESTEP`；gdb 的 `break`、`step`、`info registers`、`x`、`set var`、多线程。测试：gdb 批处理脚本，原生对照。
 5. 性能：`strace -f` 相对原生的倍数，按 `tests/perf/README.md` 交错测量并提交结果。
 
