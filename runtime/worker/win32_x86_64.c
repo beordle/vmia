@@ -1179,7 +1179,6 @@ static int exec_build(void *context, KernelTask *task, KernelProgram *program) {
 
 // KernelExecHost.replace: the engine forgets the old program's code, the new image replaces the old.
 static int exec_replace(void *context, KernelTask *task, KernelProgram *program) {
-    (void)task;
     WorkerExec *exec = context;
     WorkerProcess *self = exec->self;
     x86_shadow_reset_all(self->engine->shadow);
@@ -1193,6 +1192,7 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
     active->fs_base = 0;
     active->guest.clear_tid = 0;
     set_entry_state(self, active, exec->entry, exec->sp);
+    x86_shadow_save_context(task->regs, &active->shadow); // the call ends in the new program's registers
     return 0;
 }
 
@@ -2128,9 +2128,9 @@ static int unmap_exits_thread(const GuestMemory *memory, const GuestSyscall *cal
 
 // The active thread's system call, the guest's registers at it (after the instruction) in
 // `regs`. core/ ends it (kernel_syscall_exit): the result, a restart, signal handlers; the thread
-// stays at its end while the process is frozen (kernel_signal_park). Returns 1
-// when execve replaced the program, whose registers the engine's state now holds instead.
-static int handle_syscall(GuestContext *regs) {
+// stays at its end while the process is frozen (kernel_signal_park). A successful execve ends there
+// too, in the new program's registers (exec_replace).
+static void handle_syscall(GuestContext *regs) {
     KernelTask *task = &active->guest.task;
     guest_vdso_clock_tick(); // the vDSO's clocks kept current, before the call takes any lock
     GuestSyscall call = {
@@ -2155,8 +2155,7 @@ static int handle_syscall(GuestContext *regs) {
                 (unsigned long long)call.args[3], (unsigned long long)call.args[4],
                 (unsigned long long)call.args[5], (long long)result.value, origin);
     }
-    int replaced = call.number == 59 && result.value == 0 && !result.seccomp_blocked && !task->exiting;
-    if (!result.exited && !replaced && kernel_syscall_exit(task, call.number, result.value)) {
+    if (!result.exited && kernel_syscall_exit(task, call.number, result.value)) {
         kernel_signal_park(task, regs); // a tracer's stop, a frozen process (kernel_signal_freeze)
         if (kernel_vfork_killed(task->process)) end_killed_vfork(task, regs);
         // A signal's default action ended this guest process alone (kernel_process_end_apply).
@@ -2172,7 +2171,6 @@ static int handle_syscall(GuestContext *regs) {
     kernel_lock_release(task);
     if (result.exited == GUEST_EXIT_PROCESS) exit_process(task, (unsigned)result.value);
     if (result.exited == GUEST_EXIT_THREAD) exit_guest_thread((UINT)result.value);
-    return replaced;
 }
 
 uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
@@ -2180,7 +2178,8 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
     active->fs_base = state->fs_base; // the engine's (a guest load of FS changes it)
     GuestContext regs;
     x86_shadow_save_context(&regs, state);
-    if (!handle_syscall(&regs)) x86_shadow_load_context(state, &regs);
+    handle_syscall(&regs);
+    x86_shadow_load_context(state, &regs);
     return x86_shadow_continue(state);
 }
 

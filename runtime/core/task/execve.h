@@ -32,8 +32,11 @@ typedef struct KernelExecHost {
     // Optional, after B: makes what can fail of the new image, beside the old one. 0 or a negative
     // errno, with the old image as it was.
     int (*build)(void *context, KernelTask *task, KernelProgram *program);
-    // C: the old image goes and the new one is the process's; the calling thread starts the program
-    // as the call returns (its registers are the new program's entry state). It may take `program`.
+    // C: the old image goes and the new one is the process's, and the call's registers (task->regs)
+    // become the new program's entry state, which the thread's engine state is too. The call then
+    // ends as any other does (kernel_syscall_exit, returning 0 in them): a tracer sees its exit stop
+    // after PTRACE_EVENT_EXEC, with the new program's registers, and the thread goes on into the
+    // program from there. It may take `program`.
     // 0, or a negative errno when the process cannot go on: then the host's default action of
     // SIGSEGV runs (it need not return), or a process that ends alone ends, and the call returns 0
     // with task->exiting set: the dispatcher ends the thread rather than start the program.

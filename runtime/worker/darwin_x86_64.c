@@ -346,24 +346,23 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
         }
         end_thread(thread, (int)result.value);
     }
+    // execve replaced the program: the thread's state is the new program's, at its entry, and the
+    // call ends as any other in those registers (a tracer's exit stop sees them).
+    if (worker.exec_pending) {
+        worker.exec_pending = 0;
+        x86_shadow_thread_exit(state);
+        x86_shadow_thread_init(worker.shadow, state, state->dispatch_sp, worker.exec_entry.value,
+                               worker.exec_stack.value);
+        x86_shadow_save_context(&regs, state);
+    }
     task->regs = &regs;
     if (kernel_syscall_exit(task, call.number, result.value)) kernel_signal_park(task, &regs); // a tracer's stop
     kernel_lock_release(task);
     task->regs = NULL;
     // Another thread's execve ends this one (kernel_exec_end_threads), or its own failed past the
     // point of no return.
-    if (task->exiting) {
-        worker.exec_pending = 0;
-        end_thread(thread, 0);
-    }
-    if (worker.exec_pending) {
-        worker.exec_pending = 0;
-        x86_shadow_thread_exit(state);
-        x86_shadow_thread_init(worker.shadow, state, state->dispatch_sp, worker.exec_entry.value,
-                               worker.exec_stack.value);
-    } else {
-        x86_shadow_load_context(state, &regs);
-    }
+    if (task->exiting) end_thread(thread, 0);
+    x86_shadow_load_context(state, &regs);
     unlock_process();
     return x86_shadow_continue(state);
 }
