@@ -163,9 +163,10 @@ typedef struct X86ThreadState {
     // The block identity whose next translation is the process's own, not shared: one that ends
     // where its shared region does (the engine's own too).
     uint64_t private_rip;
-    // A thread of an X86_WINDOW_REG window: its window words in its thread block (shadow_abi.h,
-    // X86_WINDOW_WORD_*), where its guest r15 is while it runs translated code; NULL otherwise. The
-    // host's to set before the thread enters translated code.
+    // A thread of an X86_WINDOW_SLOT or X86_WINDOW_REG window: its window words in its thread block
+    // (shadow_abi.h, X86_WINDOW_WORD_*), where translated code keeps the registers it borrows
+    // (X86_RESTORE_HOLD), and in a reg window (x86_window_reg_slot) its guest r15 while it runs
+    // translated code; NULL otherwise. The host's to set before the thread enters translated code.
     uint64_t *window_words;
 } X86ThreadState;
 

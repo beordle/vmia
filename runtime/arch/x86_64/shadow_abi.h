@@ -103,14 +103,20 @@ extern uint32_t x86_darwin_state_offset;
 #define X86_TABLE_EMPTY_KEY 1
 
 // A guest window's words in the thread block, from the GS offset X86TranslateRequest.window_slot
-// names (arch/x86_64/window.h): the window's base (X86_WINDOW_SLOT, X86_WINDOW_REG); and for
-// X86_WINDOW_REG, whose code keeps the base in r15, the guest's r15 while translated code runs, and
-// two words where that code keeps registers it borrows (X86_RESTORE_HOLD names them by index).
+// names (arch/x86_64/window.h), in both variants that have them (X86_WINDOW_SLOT, X86_WINDOW_REG):
+// the window's base; for X86_WINDOW_REG, whose code keeps the base in r15, the guest's r15 while
+// translated code runs; and three words where the code keeps registers it borrows around an access
+// to the guest's memory (X86_RESTORE_HOLD names them by offset), which the hosts of these variants
+// cannot keep below RSP (window.c, borrow): HOLD for a renamed r15's own value and for ENTER, LEAVE,
+// string instructions and XLAT, MOV moffs and MASKMOVDQU; HOLD2 for a reg window's operand through a
+// borrowed register and ENTER's and the string instructions' second; HOLD3 for RSP as a value, which
+// may enclose both.
 #define X86_WINDOW_WORD_BASE 0
 #define X86_WINDOW_WORD_R15 8
 #define X86_WINDOW_WORD_HOLD 16
 #define X86_WINDOW_WORD_HOLD2 24
-#define X86_WINDOW_WORDS 4
+#define X86_WINDOW_WORD_HOLD3 32
+#define X86_WINDOW_WORDS 5
 
 // Every translated block starts with a header: 8 bytes holding its key (the table's, or
 // X86_TABLE_EMPTY_KEY once the block is evicted), then 8 holding the address of its entry, the
