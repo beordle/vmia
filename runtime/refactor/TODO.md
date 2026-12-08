@@ -34,6 +34,8 @@
 - **`host/posix/host_net.c` 里剩下的 `AF_UNIX` 分支**（本机）。core 不再打开宿主的 `AF_UNIX` socket，但 `open` 和地址换算里还认它。`pair` 和 `describe` 可能还要用它：先看清每个调用者，再删没人用的。
 - **AArch64 引擎测试里的调试器**（本机）。`tests/arch/aarch64/engine_debugger.h` 只是把调试器的全停打成桩。`gdb_rsp` 的全停（`kernel_debug_stop_others`）在 AArch64 引擎上还没有测试，只有 Linux x86-64 的 `tests/vdebug` 测过。
 
+- **WebAssembly 用 core 的地址布局，然后做 WebAssembly 的快照迁移**（本机）。今天 wasm 的 guest 地址空间只有 4 GiB（分页窗口，`WASM_SPACE_BYTES`），其他宿主都用 core 的布局，程序在 0x400000000000。所以 Linux 拍的快照恢复不到 `vmia.wasm` 里，反过来也不行。要做的是：让分页表能覆盖 47 位地址，访问路径不变慢（可以在前面加两个直通窗口：栈的和其余的，访问时对称地互相试），再做 worker 的快照拍摄和恢复、嵌入方导出和导入快照、检查 V 里加 Linux ↔ wasm 的迁移检查。分支 `claude/serene-curie-x324p4` 在旧的线性窗口上做过一遍（块按需给，两个窗口，AOT 里内联两次检查），没有合并。前因、设计、试过不要的做法、测量和代码都在 [handoff/wasm-core-layout/](handoff/wasm-core-layout/README.md)。顺带两处小问题也写在那里：AOT 翻译器摘要用模块字节数，在 gcc 和 clang 编出来的工具之间不一致；`tools/aot_build.c` 读不到 profile 时用了没初始化的变量。
+
 - **WebAssembly 内存的三项缺口**（本机；34-wasm.md 4.0 节"还没做"）。按先后顺序：
   - 块池满时把冷块换出到 OPFS 或 IndexedDB，`slot` 置 0，访问时读回。这只能压住峰值，wasm 内存只增不减。
   - 私有文件映射在 `MADV_DONTNEED` 之后读回的是零，Linux 读回文件的字节。要让宿主记下映射的来源，再借一次文件的块。
