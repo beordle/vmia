@@ -1,9 +1,11 @@
 // The snapshot-freeze scenario (snapshot_freeze.h) on aarch64, where both workers stop a thread in
-// the engine's state at its safe point (aarch64_shadow_safe_point, engine/shadow/aarch64.h); and a
+// the engine's state at its safe point (AArch64ShadowHost.safe_point, engine/shadow/aarch64.h); and a
 // thread's register record through the engine's state and back (aarch64_shadow_thread_restore),
 // which a restore on either aarch64 worker starts the thread from.
 
 #include "abi/aarch64/context.h"
+#include "core/event/kernel_lock.h"
+#include "core/task/sys_signal.h"
 #include "engine/shadow/aarch64.h"
 #include "errno_map.h"
 
@@ -35,12 +37,17 @@ static void arch_thread_init(int i) {
     pcs[i] = 0x400000 + 4 * (uint64_t)i;
 }
 
-// As aarch64_shadow_handle_async_signal does on both workers.
+// As a safe point does on both workers (aarch64_shadow_handle_async_signal, then
+// kernel_thread_safe_point): the registers out of the engine's state, the thread parked under the
+// SIGNAL class's locks, and back.
 // Mirror: tests/core/test_snapshot_freeze_x86_64.c:arch_stop
 static void arch_stop(KernelTask *task, int i) {
-    aarch64_shadow_kernel_lock(task);
-    pcs[i] = aarch64_shadow_safe_point(task, &states[i], pcs[i]);
+    GuestContext regs;
+    aarch64_shadow_save_context(&regs, &states[i], pcs[i]);
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    kernel_signal_park(task, &regs);
     kernel_lock_release(task);
+    pcs[i] = aarch64_shadow_load_context(&states[i], &regs);
 }
 
 // The record holds thread i's registers, and goes through a fresh engine state unchanged.

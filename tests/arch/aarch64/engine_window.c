@@ -21,7 +21,7 @@
 // linear windows (which do not hold it), a load far beyond them, where a chunked window has no
 // chunk. A fault goes as a worker takes it: the host's handler defers it (aarch64_shadow_defer_fault)
 // and steers the thread to the async trampoline, the engine computes its guest address at the safe
-// point (aarch64_shadow_fault_address) and hands it to AArch64ShadowHost.fault.
+// point (aarch64_shadow_fault_address) and hands it to AArch64ShadowHost.safe_point.
 //
 // Then what only a chunked window does: a load at an address of a chunk without a slot faults
 // there, even where the host has memory at that very address.
@@ -365,14 +365,14 @@ static __attribute__((noreturn)) void fatal(uint64_t pc, uint64_t address, int s
             (unsigned long long)pc, (unsigned long long)address, signal, reason);
     _exit(1);
 }
-static void on_guest_fault(AArch64ThreadState *state, int signal, int code, uint64_t address);
+static void on_safe_point(AArch64ThreadState *state, GuestContext *regs, const KernelGuestFault *fault);
 
 static AArch64ShadowHost host = {
     .memory = &memory, .fixed_bias = &no_bias, .cpu = &lse_cpu, .isa = &enforce_lse, .watch = 1,
     .allocate_code = allocate_code, .release_code = release_code, .write_code = write_code,
     .patch_code = patch_code, .protect = protect,
     .lock = lock, .unlock = unlock, .trylock = trylock, .wait = wait_translated, .wake = wake_translated,
-    .task = task_of, .fatal = fatal, .fault = on_guest_fault,
+    .task = task_of, .fatal = fatal, .safe_point = on_safe_point,
 };
 
 // What the engine calls of core/, which these guests never reach.
@@ -437,14 +437,15 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *state, uint64_t next
     siglongjmp(thread.back, STOPPED_SVC);
 }
 
-// AArch64ShadowHost.fault: where a worker raises the signal, at the guest's address; this test ends
-// the run there, with the registers the thread has at the faulting instruction.
-static void on_guest_fault(AArch64ThreadState *state, int signal, int code, uint64_t address) {
-    (void)code;
+// AArch64ShadowHost.safe_point: where a worker raises the signal, at the guest's address; this test
+// ends the run there, with the registers the thread has at the faulting instruction. No lock is
+// held.
+static void on_safe_point(AArch64ThreadState *state, GuestContext *regs, const KernelGuestFault *fault) {
+    (void)regs;
+    if (!fault) unexpected("safe point");
     through_context(state, 0);
-    thread.out->signal = signal;
-    thread.out->address = address;
-    unlock();
+    thread.out->signal = fault->signal;
+    thread.out->address = fault->address;
     siglongjmp(thread.back, STOPPED_FAULT);
 }
 

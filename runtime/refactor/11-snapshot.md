@@ -600,7 +600,7 @@ aarch64 guest 用同一种流（`GuestAbi.context_encode` 的 aarch64 记录：x
 **引擎。** guest pc 不在线程状态里，只有一个主人：跳板把它作为参数交给 C（异步信号、系统调用、陷入），C 返回要继续的 pc。`engine/shadow/aarch64.h` 提供：
 
 - `aarch64_shadow_thread_restore`：把一个线程记录解码进 `AArch64ThreadState`（虚拟化的 x18、x26..x28 在 `virt_x`，其余在 `saved_*`），给出继续的 pc，设 TLS。对应 x86 的 `x86_shadow_thread_restore`。
-- `aarch64_shadow_safe_point`：安全点。在 `KSYS_LOCK_SIGNAL` 下投递信号（`kernel_signal_deliver`），再 `kernel_signal_park`，寄存器在 `task->regs` 里；两个 aarch64 worker 的 `aarch64_shadow_handle_async_signal` 都调用它，所以冻结时线程停在这里。
+- 安全点：`aarch64_shadow_handle_async_signal` 把寄存器交给 `AArch64ShadowHost.safe_point`，两个 aarch64 worker 都在那里调用 core 的 `kernel_thread_safe_point`：在 `KSYS_LOCK_SIGNAL` 下投递信号，再 `kernel_signal_park`，寄存器在 `task->regs` 里，所以冻结时线程停在这里。
 
 **安全点和 kick。** 复用异步信号的机制：把线程的宿主 pc 改到 `aarch64_shadow_async_signal_trampoline`，`FN_TRAP_ARG` 设为 guest pc。只在宿主 pc 恰好是某条 guest 指令翻译的起点时改道（`arch/aarch64/shadow_emit.c` 的 `aarch64_shadow_guest_pc_exact`，在页的 `offset_map` 上二分），否则让线程再跑一会儿再试，所以 guest 状态总是完整的。macOS 在信号处理函数里改道（`interrupt_guest`）；Windows ARM64 的 `kick_thread` 用 `SuspendThread`、`GetThreadContext`、`SetThreadContext`、`ResumeThread`，与 x64 的 `kick_thread` 相同的骨架，pc 不在翻译中时最多重试 200 次，不在代码区里则不改道（线程在宿主调用里，会在系统调用退出处停下）。
 
@@ -608,7 +608,7 @@ aarch64 guest 用同一种流（`GuestAbi.context_encode` 的 aarch64 记录：x
 
 **Windows ARM64 worker。** 现在有线程表（`KernelProcess.tasks`，clone 时 `kernel_task_link`，线程结束时 `kernel_task_unlink`）、`HostThread.interrupt`（`windows_threads_set_kick(kick_thread)`）、系统调用退出处的停驻、控制通道（`--control`）和 `--restore`。进程级的拍摄和恢复与 x64 worker 共用 `windows/snapshot.c`：`windows_snapshot_control`（控制线程、`take_snapshot`、`snapshot-exit`）和 `windows_snapshot_restore`（映射文件、宿主 CPU、`kernel_snapshot_restore`、brk、栈、程序路径）。两个 worker 只各自提供线程的建立（`restore_thread` 调用各自引擎的 `*_thread_restore`）和翻译器描述（`x86_isa_translator`、`aarch64_isa_translator`）。（后来：ARM64 与 x64 合成同一个 Windows worker，`host/win32/guest.c`，见 06-hosts.md 6.5；它有了实例和进程表，拍摄、恢复和经快照的 fork 都是那一份代码，引擎适配层只给线程寄存器。）从低地址窗口运行的固定地址程序（`fixed_bias`）不能恢复，拒绝。
 
-**macOS worker。** 安全点和系统调用退出处的停驻已经接上（同一个 `aarch64_shadow_safe_point`），但还没有控制通道和 `--restore`：guest 内存不在 `core/mm/mm.h` 的 `MmSpace` 上（由宿主选地址），跨宿主恢复回不到原地址；入口要改 `macos/worker.c`。见“尚缺”。
+**macOS worker。** 安全点和系统调用退出处的停驻已经接上（同一个 `kernel_thread_safe_point`），但还没有控制通道和 `--restore`：guest 内存不在 `core/mm/mm.h` 的 `MmSpace` 上（由宿主选地址），跨宿主恢复回不到原地址；入口要改 `macos/worker.c`。见“尚缺”。
 
 **测试。**
 
