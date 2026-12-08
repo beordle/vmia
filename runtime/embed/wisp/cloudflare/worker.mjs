@@ -16,10 +16,14 @@
 //   - No UDP: a UDP stream is refused (CLOSE 0x41). vmia's guests do not ask for one: their
 //     queries go to a name server over TCP streams (the Wisp egress's default DNS rules,
 //     remote:8.8.8.8/tcp), each a connection of the six while it lasts.
+//   - connect() reaches no IPv6 address: on a stream to port 53 the relay answers AAAA queries
+//     itself with no records (dns.mjs), so that a guest resolves and connects over IPv4, as on a
+//     host without an IPv6 route.
 import {connect} from 'cloudflare:sockets';
 import {REASON, TCP} from '../protocol.mjs';
 import {WispSession} from '../session.mjs';
 import {admit, destinationAllowed} from './admit.mjs';
+import {nameServerConnection} from './dns.mjs';
 
 const CONNECT_TIMEOUT_MS = 10000;
 
@@ -31,6 +35,10 @@ async function open(type, host, port, env) {
   if (type !== TCP) throw refused('no UDP on Cloudflare Workers', REASON.INVALID);
   if (!destinationAllowed(host, port, env)) throw refused(`${host}:${port} is not allowed`, REASON.BLOCKED);
   const hostname = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  return port === 53 ? nameServerConnection(() => connectTcp(hostname, port)) : connectTcp(hostname, port);
+}
+
+async function connectTcp(hostname, port) {
   const socket = connect({hostname, port}, {secureTransport: 'off', allowHalfOpen: false});
   let timer;
   try {

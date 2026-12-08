@@ -672,26 +672,6 @@ static void test_handler(void) {
     CHECK_EQ(audited.count, 0);
     kernel_egress_release(&config);
 
-    // A Wisp relay's default: real answers over the relay's TCP to 8.8.8.8, and no AAAA records, so
-    // a guest connects over IPv4 only (the Cloudflare relay reaches no IPv6 address).
-    CHECK(!kernel_egress_parse("wss://relay.test/", &config));
-    CHECK(!kernel_egress_set_dns(&config, NULL, &line));
-    CHECK(!kernel_egress_attach(&config, NULL));
-    egress = kernel_egress_of(&config);
-    size = make_query("example.test", KERNEL_DNS_AAAA, message);
-    dns = (KernelEgressDns){.transport = KERNEL_EGRESS_DATAGRAM, .server = server(10, 0, 2, 3, 53), .answer = reply,
-                            .capacity = sizeof(reply)};
-    CHECK_EQ(egress->dns_query(egress, message, size, &dns), KERNEL_EGRESS_DNS_ANSWER);
-    CHECK_EQ(reply[3] & 0xf, 0);                  // NOERROR
-    CHECK(reply[6] == 0 && reply[7] == 0);        // no answer records
-    size = make_query("example.test", KERNEL_DNS_A, message);
-    dns = (KernelEgressDns){.transport = KERNEL_EGRESS_DATAGRAM, .server = server(10, 0, 2, 3, 53), .answer = reply,
-                            .capacity = sizeof(reply)};
-    CHECK_EQ(egress->dns_query(egress, message, size, &dns), KERNEL_EGRESS_DNS_FORWARD);
-    CHECK(dns.route.action == KERNEL_EGRESS_PROXY && dns.transport == KERNEL_EGRESS_STREAM);
-    CHECK(!memcmp(dns.server.address, "\x08\x08\x08\x08", 4) && dns.server.port == 53);
-    kernel_egress_release(&config);
-
     // The endpoints of the rules and of the egress setting.
     KernelNetEndpoint endpoint;
     CHECK(!kernel_net_parse_endpoint("192.0.2.1", 9, 53, &endpoint) && endpoint.port == 53);

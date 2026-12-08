@@ -9,7 +9,7 @@ v1 中继连外面的 TCP。Wisp 是 egress 的又一种代理（`KERNEL_PROXY_W
 
 - `vmia run --egress wss://RELAY/PATH`（或 `ws://`）：guest 的每个出站 TCP 连接是中继上的一条 Wisp
   流。只有 WebAssembly 宿主接受这个设置（`RunHost.relay_egress`）；别的宿主上 `run_spec_check` 拒绝。
-- DNS：Wisp egress 的默认规则是 `localhost answer:127.0.0.1,::1; type=AAAA nodata; remote:8.8.8.8/tcp`，guest 看到真实
+- DNS：Wisp egress 的默认规则是 `localhost answer:127.0.0.1,::1; remote:8.8.8.8/tcp`，guest 看到真实
   地址，查询经中继的一条 TCP 流送到 8.8.8.8:53。`--dns` 照旧覆盖默认（例如 fake-ip）。
 - UDP：除 DNS 外没有。一个经 Wisp 出去的 UDP 数据报得到 `ENETUNREACH`，和 HTTP 代理一样（第 5 节）。
 - 中继两种：`runtime/embed/wisp/server.mjs`（只用 Node 内建模块，自带 RFC 6455 服务端），
@@ -78,16 +78,13 @@ CLOSE 的原因码到 errno：0x48 blocked → `EACCES`，0x42 unreachable → `
 | egress | 没有 `--dns` 时的规则 |
 | --- | --- |
 | `socks5://`、`http://` | `localhost answer:127.0.0.1,::1; fake-ip`（不变） |
-| `ws://`、`wss://`（Wisp） | `localhost answer:127.0.0.1,::1; type=AAAA nodata; remote:8.8.8.8/tcp` |
+| `ws://`、`wss://`（Wisp） | `localhost answer:127.0.0.1,::1; remote:8.8.8.8/tcp` |
 
 - **默认：真实地址。**guest 发给任何名字服务器的 UDP 查询由钩子转成一次 TCP 交换，经中继
   的一条流到 8.8.8.8:53（`dns_exchange`）。不用 1.1.1.1 作例子：Cloudflare 的 Worker 连不了
   Cloudflare 自己的地址段。
-- **没有 AAAA**：默认规则对 AAAA 查询回答"没有这种记录"。Wisp v1 说不出中继能不能连 IPv6，
-  Cloudflare 的中继连不了（`connect()` 到 IPv6 地址一律失败，2026-12-08 在 proxy.wisp.me 上实测：
-  同一个 Fastly 主机 IPv4 通，IPv6 的流被关掉，guest 的 wget 报 Permission denied）。musl 拿到 A
-  和 AAAA 时先试 IPv6，所以不回答 AAAA，guest 就像在没有 IPv6 路由的机器上一样只用 IPv4。能连
-  IPv6 的中继（Node 中继在有 IPv6 的机器上）用 `--dns` 或 `?dns=` 去掉这一条。
+- **AAAA 是中继的事**：runtime 照问照转，不替中继说它没有 IPv6。连不了 IPv6 的中继自己对 AAAA 回答
+  "没有这种记录"（Cloudflare 中继，第 7.1 节）；能连的（Node 中继在有 IPv6 的机器上）照常转给名字服务器。
 - **`--dns '...; fake-ip'`**：guest 拿到 198.18.0.0/15 里的假地址，连接时名字交给中继解析
   （socks5h 式）。中继能解析、guest 自己解析不到的名字（只在中继那边的 hosts 里）要用它。
 - **`remote:SERVER/tcp`**：换一个名字服务器。`remote:SERVER` 或 `/udp` 经 Wisp 被拒（启动时 125，
@@ -148,6 +145,22 @@ CLOSE 的原因码到 errno：0x48 blocked → `EACCES`，0x42 unreachable → `
 - `connect()` 拒绝 Cloudflare 自己的地址段（Cloudflare 后面的站点不能用原始 TCP 连）、私网和回环、
   端口 25。原因能看出时是 CLOSE 0x48，否则 0x44。
 - 没有 UDP。
+- 连不了 IPv6：`connect()` 到 IPv6 地址一律失败（2026-12-08 在 proxy.wisp.me 上实测：同一个 Fastly
+  主机 IPv4 通，IPv6 的流被关掉，guest 的 busybox wget 报 Permission denied，apk 走 IPv4 正常）。
+
+### 7.1 中继自己回答的 DNS
+
+`cloudflare/dns.mjs`：到端口 53 的 TCP 流上，中继按 DNS over TCP 的两字节长度拆出消息。一个问题、
+IN AAAA 的标准查询由中继自己回答：NOERROR、没有记录（NODATA），立刻回去（RFC 7766 允许一条连接上
+的回答乱序）；其余消息原样转给名字服务器。musl 拿到 A 和 AAAA 时先试 IPv6，没有 AAAA 回答，guest
+就像在没有 IPv6 路由的机器上一样只用 IPv4。
+
+为什么在中继而不在 runtime：能不能连 IPv6 是中继的事实，Wisp v1 没有办法把它告诉客户端。
+runtime 的默认规则（`remote:8.8.8.8/tcp`）对每种中继都对；在 runtime 里写 `type=AAAA nodata` 等于
+让所有中继都替 Cloudflare 的限制买单。
+
+到名字服务器的连接在第一条要转发的消息时才建：只问了 AAAA 的流不占 6 个连接中的一个。连接被拒
+（例如 `connect()` 拒绝的地址）时流以那个原因关闭，和直接连一样。
 
 ## 8. Node 中继
 
