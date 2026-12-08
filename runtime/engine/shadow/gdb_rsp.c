@@ -38,6 +38,7 @@ static struct {
     const GuestMemory *memory;
     const GdbRspArchOps *arch;
     GdbRspInvalidateFn invalidate_locked;
+    void *context; // invalidate_locked's: the engine
     VdebugMode mode;
     uint64_t step_pc;
     uint64_t breakpoints[VDEBUG_MAX_BREAKPOINTS];
@@ -158,7 +159,7 @@ static int recv_packet(char *buf, size_t cap) {
 static void invalidate_page_of(uint64_t pc) {
     if (g_rsp.invalidate_locked) {
         uint64_t mask = g_rsp.page_size - 1;
-        g_rsp.invalidate_locked(pc & ~mask, (size_t)g_rsp.page_size);
+        g_rsp.invalidate_locked(g_rsp.context, pc & ~mask, (size_t)g_rsp.page_size);
     }
 }
 
@@ -214,13 +215,14 @@ static void format_stop_reply(char *out, size_t cap, int signal_num, int is_swbr
 }
 
 int gdb_rsp_init(int port, const GuestMemory *memory, const GdbRspArchOps *arch,
-                 GdbRspInvalidateFn invalidate_locked, uint64_t page_size, int diagnostic_fd) {
+                 GdbRspInvalidateFn invalidate_locked, void *context, uint64_t page_size, int diagnostic_fd) {
     if (port <= 0 || port > 65535 || !arch) return -1;
     if (gdb_rsp_host_listen(port, diagnostic_fd) != 0) return -1;
     g_rsp.no_ack = 0;
     g_rsp.memory = memory;
     g_rsp.arch = arch;
     g_rsp.invalidate_locked = invalidate_locked;
+    g_rsp.context = context;
     g_rsp.page_size = page_size ? page_size : 4096;
     g_rsp.mode = VDEBUG_RUN;
     g_rsp.step_pc = 0;
@@ -419,7 +421,7 @@ void gdb_rsp_stop_context(void *ctx, uint64_t *pc, int signal_num, int is_swbrea
                 if (decode_hex_bytes(colon + 1, tmp, len) == 0 &&
                     guest_memory_prefix(g_rsp.memory, (GuestAddress){addr}, len, GUEST_WRITE) == len) {
                     memcpy(guest_memory_data(g_rsp.memory, addr), tmp, len);
-                    if (g_rsp.invalidate_locked && len > 0) g_rsp.invalidate_locked(addr, len);
+                    if (g_rsp.invalidate_locked && len > 0) g_rsp.invalidate_locked(g_rsp.context, addr, len);
                     send_packet("OK");
                 } else {
                     send_packet("E01");

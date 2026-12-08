@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef void (*GdbRspInvalidateFn)(uint64_t start, size_t size);
+typedef void (*GdbRspInvalidateFn)(void *context, uint64_t start, size_t size);
 
 typedef struct {
     const char *target_xml;
@@ -28,7 +28,7 @@ int gdb_rsp_decode_le32(const char *hex, uint32_t *out);
 
 // Starts listening on 127.0.0.1:port when port > 0. Returns 0 on success, -1 on error.
 int gdb_rsp_init(int port, const GuestMemory *memory, const GdbRspArchOps *arch,
-                 GdbRspInvalidateFn invalidate_locked, uint64_t page_size, int diagnostic_fd);
+                 GdbRspInvalidateFn invalidate_locked, void *context, uint64_t page_size, int diagnostic_fd);
 
 // Non-zero when a vdebug RSP session is enabled (ELFRUN_GDB=<port>).
 int gdb_rsp_active(void);
