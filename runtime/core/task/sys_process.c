@@ -82,7 +82,7 @@ int kernel_process_enter_outside(KernelTask *task, KernelFiles *files, const Con
     int error = kernel_files_chdir(files, cwd);
     if (error) {
         snprintf(message, capacity, "-w %s", cwd);
-    } else if ((error = kernel_exec_open(files, exec->argv[0], exec->argc, (char *const *)exec->argv, exec->envc,
+    } else if ((error = kernel_exec_search(files, exec->argv[0], exec->argc, (char *const *)exec->argv, exec->envc,
                                          (char *const *)exec->env, program))) {
         snprintf(message, capacity, "cannot run %s", exec->argv[0]);
     }

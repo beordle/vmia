@@ -752,7 +752,7 @@ static int64_t exec_guest(KernelTask *caller, const uint64_t args[6]) {
 int darwin_guest_first_program(size_t argc, char *const argv[], size_t envc, char *const envp[],
                                KernelProgram *program) {
     *program = (KernelProgram){0};
-    int error = kernel_exec_open(&root.kernel_files, argv[0], argc, argv, envc, envp, &program->exec);
+    int error = kernel_exec_search(&root.kernel_files, argv[0], argc, argv, envc, envp, &program->exec);
     return error ? error : kernel_program_prepare(&root.kernel_files, root.process.machine, program);
 }
 

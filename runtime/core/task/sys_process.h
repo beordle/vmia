@@ -40,7 +40,7 @@ int32_t kernel_process_admit_outside(KernelProcessTable *table, const void *requ
 // In the worker of that process, once it is guest process task->process->pid (kernel_process_forked)
 // with its mounts and standard streams, before its program: the request's credentials (--user's,
 // else the instance's first process's, kernel_cred_initial), its working directory (-w, else the
-// root), and its program, opened as execve opens one (kernel_exec_open) into *program for
+// root), and its program, found in the request's PATH as execvp finds one (kernel_exec_search) into *program for
 // kernel_program_prepare. 0, or a negative errno with what failed in `message` ("-w DIR", or
 // "cannot run PROGRAM"): the worker reports it with the errno on its standard error, which is the
 // client's, and ends with status 125, as a first process whose program cannot run does.
