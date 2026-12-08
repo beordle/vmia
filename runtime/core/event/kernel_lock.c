@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "core/instance/instance.h"
 #include "core/task/exec_hooks.h"
 #include "core/task/sys_process.h"
 #include "core/task/task.h"
@@ -163,7 +164,8 @@ void kernel_lock_drop(KernelLockHold hold) {
 void kernel_block_begin(KernelTask *task) {
     if (!task || task->block_depth++) return;
     kernel_task_sleeping(task, 1);
-    kernel_perf_block(task); // a context switch, for perf's software counters (core/perf/perf.h)
+    // A context switch, for perf's software counters (core/perf/perf.h).
+    kernel_perf_block(kernel_process_perf(task->process), task);
     unsigned held = task->locks_held;
     task->locks_slept = held;
     if (!held) return;

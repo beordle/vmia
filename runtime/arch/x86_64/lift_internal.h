@@ -1,0 +1,76 @@
+#ifndef ELF_RUNTIME_ARCH_X86_64_LIFT_INTERNAL_H
+#define ELF_RUNTIME_ARCH_X86_64_LIFT_INTERNAL_H
+
+// What the parts of the x86-64 front end share (lift.c: the block, operands, the flags and the
+// integer instructions; lift_sse.c: SSE to SSE4.2, through the helper of sse.c).
+
+#include "cpu_state.h"
+#include "lift.h"
+
+#include <stdint.h>
+
+enum { LIFT_PENDING = 40, LIFT_KNOWN = 96 };
+
+typedef struct Lift {
+    IrBlock *b;
+    const GuestIsaPolicy *policy;
+    const unsigned char *code; // the instruction's bytes
+    X86Decoded d;
+    uint64_t pc, next;
+    unsigned osz;  // the operand size of a "v" operand, in bytes: 2, 4 or 8
+    unsigned asz;  // the address size: 4 or 8
+    uint8_t lock;  // an F0 prefix
+    uint8_t rep;   // the last of the F2 and F3 prefixes (0xf2, 0xf3), or 0
+    uint8_t ended; // the instruction set the block's terminator
+    uint8_t legacy; // guest_isa_action said GUEST_ISA_LEGACY (LZCNT and TZCNT run as BSR and BSF)
+    // What the current instruction writes to the state, put when it ends (the precise-state
+    // order, ir.h), and what the block's earlier ones left in a slot: reads of a slot see both.
+    // Each slot is always accessed with one type (a register i64, a flag i32, an XMM register v128).
+    struct {
+        uint32_t slot;
+        IrValue v;
+    } pending[LIFT_PENDING], known[LIFT_KNOWN];
+    unsigned npending, nknown;
+} Lift;
+
+// An operand of ModRM's r/m: memory at `addr`, or register `reg` (0..15, or for a byte register
+// 16..19 for AH, CH, DH, BH).
+typedef struct {
+    int mem;
+    unsigned reg;
+    IrValue addr;
+    unsigned size; // bytes
+    unsigned flags; // memory: IR_MEM_STACK when the segment is SS (the base is RSP or RBP)
+} LiftOperand;
+
+static inline IrType lift_type(unsigned size) {
+    return size == 1 ? IR_I8 : size == 2 ? IR_I16 : size == 4 ? IR_I32 : size == 8 ? IR_I64 : IR_V128;
+}
+
+IrValue lift_const(Lift *l, IrType ty, uint64_t v);
+IrValue lift_get(Lift *l, IrType ty, uint32_t slot);
+void lift_put(Lift *l, uint32_t slot, IrValue v);
+// Puts what the instruction has pending and forgets what the block knows of the state: before a
+// helper that reads or writes the state (it must come after the instruction's last exit point).
+void lift_sync(Lift *l);
+IrValue lift_zext(Lift *l, IrValue v, IrType to); // zero-extends or truncates
+IrValue lift_sext(Lift *l, IrValue v, IrType to); // sign-extends or truncates
+
+unsigned lift_modrm_reg(const Lift *l);
+LiftOperand lift_rm(Lift *l, unsigned size);
+IrValue lift_read(Lift *l, const LiftOperand *o);
+void lift_write(Lift *l, const LiftOperand *o, IrValue v);
+IrValue lift_read_reg(Lift *l, unsigned reg, unsigned size);
+void lift_write_reg(Lift *l, unsigned reg, unsigned size, IrValue v);
+IrValue lift_load(Lift *l, IrType ty, IrValue addr, unsigned flags);
+void lift_store(Lift *l, IrValue addr, IrValue v);
+void lift_set_flags_bits(Lift *l, IrValue packed); // CF, PF, AF, ZF, SF, OF from RFLAGS' bits in an i64
+void lift_unimplemented(Lift *l);
+void lift_illegal(Lift *l);
+void lift_general(Lift *l);
+
+// lift_sse.c: 0 when it lifted the instruction (or ended the block with a trap), -1 when it is not
+// one of its.
+int lift_sse(Lift *l);
+
+#endif

@@ -3,14 +3,18 @@
 // does with their signal (suppressed, passed on, replaced); a signal the tracee ignores stops it
 // all the same; PTRACE_KILL; DETACH; the errors of requests that do not apply; a tracer that ends
 // lets its tracees go; a stopped tracee's memory and registers, read and written, and a breakpoint;
-// two stops in one delivery, and a stop in a system call the signal interrupted, which starts again.
+// two stops in one delivery, a stop in a system call the signal interrupted, which starts again;
+// another process's memory read and written while it runs (process_vm_readv, process_vm_writev,
+// /proc/PID/mem).
 // Prints one line per check and PASSED when all pass.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/ptrace.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -340,7 +344,208 @@ static void check_registers(void) {
     }
 }
 
-int main(void) {
+// ---- Another process's memory while it runs ---------------------------------------------------
+
+enum { REMOTE_BYTES = 100 * 1024 }; // more than one transfer at a time
+static volatile uint64_t remote_word = 0x5566778899aabbcc;
+static unsigned char remote_bytes[REMOTE_BYTES];
+
+static unsigned char pattern(size_t index) { return (unsigned char)(index * 7 + index / 251); }
+
+// A child that fills remote_bytes, says so on `ready`, waits for a byte on `go` (not stopped: it
+// sleeps in read), and exits 0 when remote_word is what process_vm_writev wrote.
+static pid_t remote_child(int ready, int go) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        for (size_t index = 0; index < REMOTE_BYTES; ++index) remote_bytes[index] = pattern(index);
+        char byte = 1;
+        if (write(ready, &byte, 1) != 1 || read(go, &byte, 1) != 1) _exit(2);
+        _exit(remote_word == 0x0a0b0c0d0e0f1011 ? 0 : 3);
+    }
+    return pid;
+}
+
+static void check_remote_memory(void) {
+    int ready[2], go[2];
+    if (pipe(ready) || pipe(go)) {
+        report("remote-setup", 0, "pipe");
+        return;
+    }
+    pid_t pid = remote_child(ready[1], go[0]);
+    char byte;
+    int up = read(ready[0], &byte, 1) == 1;
+    report("remote-setup", up, "the child did not start");
+    if (!up) return;
+
+    // One read across two local pieces of what remote_bytes holds, in one call.
+    static unsigned char copy[REMOTE_BYTES];
+    struct iovec local[2] = {{copy, 1000}, {copy + 1000, REMOTE_BYTES - 1000}};
+    struct iovec remote = {remote_bytes, REMOTE_BYTES};
+    ssize_t got = process_vm_readv(pid, local, 2, &remote, 1, 0);
+    int same = got == REMOTE_BYTES;
+    for (size_t index = 0; same && index < REMOTE_BYTES; ++index) same = copy[index] == pattern(index);
+    report("vm-readv", same, "process_vm_readv did not read what the child wrote");
+
+    // A read that starts in unmapped memory fails; one that runs into it stops there.
+    struct iovec into = {copy, 64};
+    struct iovec unmapped = {(void *)16, 64};
+    errno = 0;
+    report("vm-readv-unmapped", process_vm_readv(pid, &into, 1, &unmapped, 1, 0) == -1 && errno == EFAULT,
+           "a read of unmapped memory did not fail with EFAULT");
+    // A partial read: the first piece is the child's, the second is not.
+    struct iovec pieces[2] = {{remote_bytes, 32}, {(void *)16, 32}};
+    struct iovec whole = {copy, 64};
+    report("vm-readv-partial", process_vm_readv(pid, &whole, 1, pieces, 2, 0) == 32,
+           "a read that ran into unmapped memory did not stop there");
+
+    // Arguments.
+    errno = 0;
+    report("vm-readv-flags", process_vm_readv(pid, &into, 1, &remote, 1, 1) == -1 && errno == EINVAL,
+           "nonzero flags were not EINVAL");
+    errno = 0;
+    report("vm-readv-nobody", process_vm_readv(999999, &into, 1, &remote, 1, 0) == -1 && errno == ESRCH,
+           "no such process was not ESRCH");
+
+    // Its own memory.
+    uint64_t own = 0;
+    struct iovec own_local = {&own, sizeof(own)}, own_remote = {(void *)&remote_word, sizeof(own)};
+    report("vm-readv-self", process_vm_readv(getpid(), &own_local, 1, &own_remote, 1, 0) == sizeof(own) &&
+                                own == 0x5566778899aabbcc,
+           "process_vm_readv of the caller's own memory");
+
+    // A write the child sees, and none into its code, which it may not write.
+    uint64_t value = 0x0a0b0c0d0e0f1011;
+    struct iovec from = {&value, sizeof(value)}, to = {(void *)&remote_word, sizeof(value)};
+    report("vm-writev", process_vm_writev(pid, &from, 1, &to, 1, 0) == sizeof(value), "process_vm_writev");
+    struct iovec text = {(void *)(uintptr_t)breakpoint_target, sizeof(value)};
+    errno = 0;
+    report("vm-writev-text", process_vm_writev(pid, &from, 1, &text, 1, 0) == -1 && errno == EFAULT,
+           "a write into the child's code was not EFAULT");
+
+    byte = 1;
+    int sent = write(go[1], &byte, 1) == 1;
+    report("vm-writev-seen", sent && exited_with(pid, 0), "the child did not see what was written");
+    close(ready[0]), close(ready[1]), close(go[0]), close(go[1]);
+}
+
+// /proc/PID/mem: the child's memory at the file's offsets, its code written as a debugger writes
+// it, and nothing once the child has another program.
+static void check_proc_mem(const char *self) {
+    int ready[2], go[2];
+    if (pipe(ready) || pipe(go)) {
+        report("mem-setup", 0, "pipe");
+        return;
+    }
+    // A page nobody may read, which the child has too: a debugger reads it all the same.
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    unsigned char *hidden = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (hidden == MAP_FAILED) return;
+    memset(hidden, 0x5a, page);
+    mprotect(hidden, page, PROT_NONE);
+    pid_t pid = remote_child(ready[1], go[0]);
+    char byte;
+    int up = read(ready[0], &byte, 1) == 1;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/mem", (int)pid);
+    int fd = up ? open(path, O_RDWR) : -1;
+    report("mem-open", fd >= 0, "open /proc/PID/mem");
+    if (fd < 0) return;
+
+    uint64_t word = 0;
+    report("mem-pread", pread(fd, &word, sizeof(word), (off_t)(uintptr_t)&remote_word) == sizeof(word) &&
+                            word == 0x5566778899aabbcc,
+           "pread of the child's word");
+    report("mem-lseek", lseek(fd, (off_t)(uintptr_t)&remote_bytes[100], SEEK_SET) == (off_t)(uintptr_t)&remote_bytes[100] &&
+                            read(fd, &byte, 1) == 1 && (unsigned char)byte == pattern(100) &&
+                            lseek(fd, 0, SEEK_CUR) == (off_t)(uintptr_t)&remote_bytes[101],
+           "read at the offset lseek set, which then moved");
+    errno = 0;
+    report("mem-unmapped", pread(fd, &word, sizeof(word), 16) == -1 && errno == EIO,
+           "a read of unmapped memory was not EIO");
+    // Its code: written all the same, read back, and put back.
+    uint64_t code = 0, changed = 0, back = 0;
+    off_t text = (off_t)(uintptr_t)breakpoint_target;
+    int read_code = pread(fd, &code, sizeof(code), text) == sizeof(code);
+    uint64_t trap = (code & ~(uint64_t)0xff) | 0xcc;
+    int wrote = read_code && pwrite(fd, &trap, sizeof(trap), text) == sizeof(trap);
+    int seen = wrote && pread(fd, &changed, sizeof(changed), text) == sizeof(changed) && changed == trap;
+    int restored = seen && pwrite(fd, &code, sizeof(code), text) == sizeof(code) &&
+                   pread(fd, &back, sizeof(back), text) == sizeof(back) && back == code;
+    report("mem-write-code", restored, "a write into the child's code (FOLL_FORCE)");
+    uint64_t value = 0x0a0b0c0d0e0f1011;
+    report("mem-pwrite", pwrite(fd, &value, sizeof(value), (off_t)(uintptr_t)&remote_word) == sizeof(value),
+           "pwrite of the child's word");
+    word = 0;
+    struct iovec into = {&word, sizeof(word)}, none = {hidden, sizeof(word)};
+    errno = 0;
+    int vm_refused = process_vm_readv(pid, &into, 1, &none, 1, 0) == -1 && errno == EFAULT;
+    report("mem-prot-none", vm_refused && pread(fd, &word, sizeof(word), (off_t)(uintptr_t)hidden) == sizeof(word) &&
+                                word == 0x5a5a5a5a5a5a5a5a,
+           "a PROT_NONE page: process_vm_readv EFAULT, /proc/PID/mem reads it");
+
+    // A fork child's descriptor is the same open file: its read moves the parent's position.
+    off_t start = (off_t)(uintptr_t)&remote_bytes[200];
+    int placed = lseek(fd, start, SEEK_SET) == start;
+    pid_t reader = fork();
+    if (reader == 0) _exit(read(fd, &byte, 1) == 1 && (unsigned char)byte == pattern(200) ? 0 : 1);
+    report("mem-fork-position", placed && exited_with(reader, 0) && lseek(fd, 0, SEEK_CUR) == start + 1,
+           "the fork child's read did not move the parent's position");
+
+    // Its own.
+    int own = open("/proc/self/mem", O_RDONLY);
+    word = 0;
+    report("mem-self", own >= 0 && pread(own, &word, sizeof(word), (off_t)(uintptr_t)&poked) == sizeof(word) &&
+                           word == 0x1122334455667788,
+           "pread of /proc/self/mem");
+    if (own >= 0) close(own);
+
+    byte = 1;
+    report("mem-seen", write(go[1], &byte, 1) == 1 && exited_with(pid, 0), "the child did not see what was written");
+    munmap(hidden, page);
+    close(fd);
+    close(ready[0]), close(ready[1]), close(go[0]), close(go[1]);
+
+    // A child that runs another program: the file opened before reads nothing of the new one.
+    int synced[2];
+    if (pipe(synced)) return;
+    pid = fork();
+    if (pid == 0) {
+        close(synced[0]);
+        char fd_text[16];
+        snprintf(fd_text, sizeof(fd_text), "%d", synced[1]);
+        // It stops while its parent opens its memory, then becomes `self idle FD`, which says so
+        // on FD and sleeps.
+        kill(getpid(), SIGSTOP);
+        execl(self, self, "idle", fd_text, (char *)NULL);
+        _exit(3);
+    }
+    close(synced[1]);
+    int stopped = 0;
+    int status;
+    stopped = waitpid(pid, &status, WUNTRACED) == pid && WIFSTOPPED(status);
+    snprintf(path, sizeof(path), "/proc/%d/mem", (int)pid);
+    fd = stopped ? open(path, O_RDONLY) : -1;
+    int before = fd >= 0 && pread(fd, &word, sizeof(word), (off_t)(uintptr_t)&poked) == sizeof(word);
+    kill(pid, SIGCONT);
+    int execed = read(synced[0], &byte, 1) == 1;
+    errno = 0;
+    ssize_t after = fd >= 0 ? pread(fd, &word, sizeof(word), (off_t)(uintptr_t)&poked) : -1;
+    char detail[96];
+    snprintf(detail, sizeof(detail), "read after execve gave %zd (errno %d)", after, errno);
+    report("mem-after-exec", before && execed && after == 0, detail);
+    if (fd >= 0) close(fd);
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    close(synced[0]);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "idle")) {
+        // Another program in a child (check_proc_mem): says so, then sleeps until it is killed.
+        char byte = 1;
+        if (write(atoi(argv[2]), &byte, 1) != 1) return 2;
+        for (;;) pause();
+    }
     check_signal_stops();
     check_two_stops();
     check_stop_in_call(1);
@@ -348,6 +553,8 @@ int main(void) {
     check_attach();
     check_tracer_exit();
     check_registers();
+    check_remote_memory();
+    check_proc_mem(argv[0][0] == '/' ? argv[0] : "/proc/self/exe");
     printf(failures ? "FAILED\n" : "PASSED\n");
     return failures != 0;
 }

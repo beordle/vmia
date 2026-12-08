@@ -17,7 +17,9 @@ struct LocalNamespace {
 // A path names the socket through a directory `node` of a launcher mount and a path below it, as
 // the worker's mount table resolved it. Every function returns 0 or a host errno.
 
-int local_namespace_init(LocalNamespace *local);
+// Its private directory is below `base` (NULL: /tmp), whose path must be short: a socket's whole
+// host path fits in sockaddr_un (ENAMETOOLONG otherwise).
+int local_namespace_init(LocalNamespace *local, const char *base);
 void local_namespace_destroy(LocalNamespace *local);
 int local_namespace_expose(LocalNamespace *local, const char *guest_path, const char *host_path);
 int local_namespace_inode(LocalNamespace *local, enum RootfsQuery query, const char *path, const char *key, int fd);

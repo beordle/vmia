@@ -45,6 +45,13 @@ typedef struct HostThread {
     // the host thread that runs it: the host names the calling thread so, so that the host's own
     // tools (top, ps, a debugger, a profiler) show the guest's threads by their names.
     void (*named)(struct KernelTask *task, const char *name);
+    // Optional. The CPU time the host thread that runs `task` has used since it began, in user
+    // and in system mode: of the calling thread or of another of this host process's guest
+    // threads (Linux: the thread's CPU clocks; macOS: thread_info; Windows: GetThreadTimes). A
+    // task that has no host thread yet has used none. 0, or a negative Linux errno. Core sums a
+    // process's CPU time from it (core/task/clock.h, kernel_process_cpu); without it, the host's
+    // count of its whole process is the guest process's.
+    int (*cpu_time)(struct KernelTask *task, uint64_t *user_ns, uint64_t *system_ns);
 } HostThread;
 
 typedef enum {
@@ -68,14 +75,20 @@ typedef struct HostProc {
     // signal (with a core dump where that is the action), or stops it until it is continued, and
     // then returns. Never a stop signal on a host with `job_stopped`.
     void (*default_action)(int signal);
+    // Optional, for a host process that runs several guest processes (refactor/22-single-process.md,
+    // section 15): the default action of `signal` ends `process`, and the host ends that guest
+    // process alone (kernel_process_end_request) rather than itself: 1. 0 leaves it to
+    // default_action (the host process's own guest process, whose end is the host process's).
+    // Async-signal-safe: it may run in a host signal handler.
+    int (*end_alone)(struct KernelProcess *process, int signal);
     // Optional. A host that has it leaves stops to the kernel (core/task/sys_signal.c, "Stops"): the
     // process's threads park at their safe points, holding no lock, until SIGCONT, and no host
-    // stop ever lands on a worker inside a critical section. The kernel calls it as the process
+    // stop ever lands on a worker inside a critical section. The kernel calls it as `process`
     // stops by `signal`, and with 0 as it is continued, for the host's own job control; it returns
     // at once. Such a host must never stop a worker for the guest: a guest's SIGSTOP crosses
     // workers through the process table (kernel_process_signal), and SIGCONT is caught whatever
     // the guest's disposition (HostProc.route_signal is told to catch it).
-    void (*job_stopped)(int signal);
+    void (*job_stopped)(struct KernelProcess *process, int signal);
     // Optional for hosts that keep process state without the instance process table.
     int (*dumpable)(struct KernelTask *task, int set);
     // Optional. Starts a clean worker of the instance, one that has run no guest code, as guest
@@ -95,11 +108,11 @@ typedef struct HostProc {
 
 // Signal-driven I/O (core/fd/fasync.h).
 typedef struct HostAsync {
-    // Watches the host object of `resource` for the process: while `async`, the host tells the
+    // Watches the host object of `resource` for `process`: while `async`, the host tells the
     // kernel each change of its readiness (kernel_fasync_ready); either way, out-of-band data on a
     // socket (kernel_fasync_urgent). Called as an open file gets an owner or O_ASYNC is set or
     // cleared on it. 0, or a negative Linux errno (-ENOTSUP for a file it cannot watch).
-    int (*watch)(const struct GuestFdResource *resource, int async);
+    int (*watch)(struct KernelProcess *process, const struct GuestFdResource *resource, int async);
 } HostAsync;
 
 typedef struct Host {

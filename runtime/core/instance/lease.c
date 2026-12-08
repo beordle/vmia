@@ -35,14 +35,6 @@ static Leases leases_of(const KernelProcess *process) {
 static void lock(Leases leases) { kernel_ptable_lock_word(leases.processes, &leases.table->lock); }
 static void unlock(Leases leases) { kernel_ptable_unlock_word(&leases.table->lock); }
 
-// The table this process set a lease in, for kernel_lease_release and kernel_lease_owner_changed,
-// which have no task: until it sets one, they cost one load.
-static struct {
-    _Atomic int used;
-    Leases leases;
-    const KernelProcess *process;
-} mine;
-
 void kernel_lease_format(KernelLeaseTable *table) {
     table->break_time = KERNEL_LEASE_BREAK_TIME;
 }
@@ -194,11 +186,9 @@ int64_t kernel_lease_fcntl(KernelTask *task, GuestFdTable *files, int fd, unsign
     // lease_setup: the caller's process owns the description unless something does already.
     if (task) kernel_fasync_claim(task, file);
     error = add_lease(leases, pid, file, &status, type, fd);
-    if (!error && !atomic_load_explicit(&mine.used, memory_order_acquire)) {
-        mine.leases = leases;
-        mine.process = process;
-        atomic_store_explicit(&mine.used, 1, memory_order_release);
-    }
+    // kernel_lease_release and kernel_lease_owner_changed, which have no task, find it through the
+    // description: until a lease is set on it, they cost one load.
+    if (!error) guest_file_set_lease_holder(file, process);
     return error;
 }
 
@@ -298,19 +288,23 @@ int kernel_lease_break(KernelTask *task, const GuestFdResource *resource, uint64
 // ---- The holder's side ----------------------------------------------------------------------------
 
 void kernel_lease_owner_changed(GuestFileDescription *file) {
-    if (!atomic_load_explicit(&mine.used, memory_order_acquire)) return;
-    lock(mine.leases);
-    KernelLeaseRecord *record = find(mine.leases.table, mine.process ? mine.process->pid : 0, file);
+    const KernelProcess *holder = guest_file_lease_holder(file);
+    if (!holder) return;
+    Leases leases = leases_of(holder);
+    lock(leases);
+    KernelLeaseRecord *record = find(leases.table, holder->pid, file);
     if (record) follow_owner(record, file);
-    unlock(mine.leases);
+    unlock(leases);
 }
 
 void kernel_lease_release(const GuestFileDescription *file) {
-    if (!atomic_load_explicit(&mine.used, memory_order_acquire)) return;
-    lock(mine.leases);
-    KernelLeaseRecord *record = find(mine.leases.table, mine.process ? mine.process->pid : 0, file);
-    if (record) drop(mine.leases.table, record);
-    unlock(mine.leases);
+    const KernelProcess *holder = guest_file_lease_holder(file);
+    if (!holder) return;
+    Leases leases = leases_of(holder);
+    lock(leases);
+    KernelLeaseRecord *record = find(leases.table, holder->pid, file);
+    if (record) drop(leases.table, record);
+    unlock(leases);
 }
 
 void kernel_lease_process_gone(KernelLeaseTable *table, KernelProcessTable *processes, int32_t pid) {

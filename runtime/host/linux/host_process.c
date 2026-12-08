@@ -115,7 +115,11 @@ pid_t linux_reap_child(Instance *instance, int *status, struct rusage *usage) {
 
 // ---- The keeper ---------------------------------------------------------------------------------
 
-// What the keeper needs, in the memory it shares with the worker.
+// What the keeper needs, in the memory it shares with the worker. One per host process, whatever
+// guest processes it runs: the instance knows a keeper by the host pid it keeps (KernelKeepers),
+// and the walk takes the robust lists of every guest process of that host pid
+// (kernel_process_robust_gone). `process` is the one that started it, through which it reaches
+// the instance.
 static struct {
     KernelProcess *process;
     pid_t worker;

@@ -8,7 +8,10 @@ static uint64_t chunk_count(const GuestWindowTables *window) {
     return UINT64_C(1) << (GUEST_WINDOW_ADDRESS_BITS - window->view.shift);
 }
 
+static int take_kept(GuestWindowTables *window, const GuestWindowHost *host, unsigned shift, uint64_t size);
+
 int guest_window_linear(GuestWindowTables *window, const GuestWindowHost *host, uint64_t size) {
+    if (take_kept(window, host, 0, size)) return 0;
     uintptr_t base = host->reserve(size, GUEST_WINDOW_ALIGN);
     if (!base) return -LINUX_ENOMEM;
     *window = (GuestWindowTables){.view = {.base = base, .size = size}, .host = host};
@@ -63,6 +66,7 @@ int guest_window_chunked_init(GuestWindowTables *window, const GuestWindowHost *
     size_t page = host->page_size;
     if (shift < 21 || shift > 40 || !page || (page & (page - 1))) return -LINUX_EINVAL;
     uint64_t chunk = UINT64_C(1) << shift, chunks = UINT64_C(1) << (GUEST_WINDOW_ADDRESS_BITS - shift);
+    if (take_kept(window, host, shift, (arena + chunk - 1) & ~(chunk - 1))) return 0;
     uint64_t reverse_bytes = UINT64_C(8) << (GUEST_WINDOW_HOST_BITS - shift);
     uint64_t table_bytes = (reverse_bytes + (chunks + 1) * 8 + page - 1) & ~(uint64_t)(page - 1);
     // Every page of the tables, and the delta table's guard, not made: they fault until they are.
@@ -123,4 +127,123 @@ int guest_window_each_piece(const GuestWindow *window, uint64_t start, uint64_t 
         size -= piece;
     }
     return 0;
+}
+
+// Gives back the slots of the host chunks that hold a guest chunk, but those of the arena's chunks
+// and the chunk after it when `keep_arena`, found from the reverse table's pages that are made, runs of
+// host chunks next to each other at once. With `forget` their entries in both tables are
+// GUEST_WINDOW_NO_CHUNK again.
+static void release_slots(GuestWindowTables *window, int keep_arena, int forget) {
+    const GuestWindowHost *host = window->host;
+    size_t page = host->page_size;
+    uint64_t per_page = page / 8, chunk = chunk_bytes(window), arena_last = window->arena_end >> window->view.shift;
+    uint64_t host_chunks = UINT64_C(1) << (GUEST_WINDOW_HOST_BITS - window->view.shift);
+    uint64_t run = 0, run_end = 0;
+    for (uint64_t first = 0; first < host_chunks; first += per_page) {
+        if (__atomic_load_n(&window->ready[page_of(window, &window->reverse[first])], __ATOMIC_ACQUIRE) != 2)
+            continue;
+        for (uint64_t h = first; h < first + per_page && h < host_chunks; ++h) {
+            int64_t reverse = window->reverse[h];
+            if (reverse == GUEST_WINDOW_NO_CHUNK) continue;
+            uint64_t guest_chunk = (h * chunk + (uint64_t)reverse) >> window->view.shift;
+            if (keep_arena && guest_chunk <= arena_last) continue;
+            if (forget) {
+                window->reverse[h] = GUEST_WINDOW_NO_CHUNK;
+                __atomic_store_n(&window->delta[guest_chunk], GUEST_WINDOW_NO_CHUNK, __ATOMIC_RELEASE);
+            }
+            if (h != run_end) {
+                if (run_end > run) host->release((uintptr_t)(run * chunk), (run_end - run) * chunk);
+                run = h;
+            }
+            run_end = h + 1;
+        }
+    }
+    if (run_end > run) host->release((uintptr_t)(run * chunk), (run_end - run) * chunk);
+}
+
+void guest_window_destroy(GuestWindowTables *window) {
+    const GuestWindowHost *host = window->host;
+    if (!host) return;
+    if (!guest_window_chunked(&window->view)) {
+        if (window->view.base) host->release(window->view.base, window->view.size);
+    } else {
+        size_t page = host->page_size;
+        release_slots(window, 0, 0);
+        uint64_t reverse_bytes = UINT64_C(8) << (GUEST_WINDOW_HOST_BITS - window->view.shift);
+        host->release((uintptr_t)window->reverse, reverse_bytes + GUEST_WINDOW_DELTA_ENTRIES * 8);
+        host->release((uintptr_t)window->ready, window->table_bytes / page);
+    }
+    *window = (GuestWindowTables){0};
+}
+
+// ---- Closed windows kept for the next guest process ------------------------------------------------
+
+// The windows this host process keeps, under a spin lock: threads of different guest processes close
+// and take them.
+static struct {
+    int lock;
+    unsigned count;
+    GuestWindowTables windows[GUEST_WINDOW_KEPT];
+} kept;
+
+static void kept_lock(const GuestWindowHost *host) {
+    while (__atomic_exchange_n(&kept.lock, 1, __ATOMIC_ACQUIRE))
+        if (host) host->yield();
+}
+
+static void kept_unlock(void) { __atomic_store_n(&kept.lock, 0, __ATOMIC_RELEASE); }
+
+// Whether `window` is what guest_window_linear (`shift` 0, `size` bytes) or guest_window_chunked_init
+// (chunks of 2^shift bytes, an arena of `size`, a whole number of chunks) of `host` makes.
+static int same_kind(const GuestWindowTables *window, const GuestWindowHost *host, unsigned shift, uint64_t size) {
+    if (window->host != host) return 0;
+    if (!shift) return !guest_window_chunked(&window->view) && window->view.size == size;
+    return guest_window_chunked(&window->view) && window->view.shift == shift && window->arena_end == size;
+}
+
+// A kept window of that kind into *window: 1, or 0 when there is none.
+static int take_kept(GuestWindowTables *window, const GuestWindowHost *host, unsigned shift, uint64_t size) {
+    int found = 0;
+    kept_lock(host);
+    for (unsigned i = kept.count; i-- > 0;) {
+        if (!same_kind(&kept.windows[i], host, shift, size)) continue;
+        *window = kept.windows[i];
+        kept.windows[i] = kept.windows[--kept.count];
+        found = 1;
+        break;
+    }
+    kept_unlock();
+    return found;
+}
+
+void guest_window_close(GuestWindowTables *window) {
+    const GuestWindowHost *host = window->host;
+    if (!host) return;
+    // A chunked window as a new one is: slots for the arena's chunks and the chunk after it, no other.
+    if (guest_window_chunked(&window->view)) release_slots(window, 1, 1);
+    kept_lock(host);
+    int keep = kept.count < GUEST_WINDOW_KEPT;
+    if (keep) kept.windows[kept.count++] = *window;
+    kept_unlock();
+    if (keep) *window = (GuestWindowTables){0};
+    else guest_window_destroy(window);
+}
+
+unsigned guest_window_kept(void) {
+    kept_lock(NULL);
+    unsigned count = kept.count;
+    kept_unlock();
+    return count;
+}
+
+void guest_window_drop_kept(void) {
+    for (;;) {
+        GuestWindowTables window = {0};
+        kept_lock(NULL);
+        int any = kept.count > 0;
+        if (any) window = kept.windows[--kept.count];
+        kept_unlock();
+        if (!any) return;
+        guest_window_destroy(&window);
+    }
 }

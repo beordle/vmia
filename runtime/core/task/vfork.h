@@ -112,8 +112,8 @@ void kernel_vfork_exit(KernelTask *task, int32_t status);
 // caller's to release (kernel_vfork_release).
 void *kernel_vfork_join(KernelTask *task, int64_t *result);
 
-// Lets go of what the child `child` holds, its descriptors last (they may be signalfds on its
-// process). Returns 1 when its storage is the host's again, 0 when a signalfd still names it.
+// Lets go of what the child `child` holds, its descriptors last, and its signalfds' watches
+// (kernel_signalfd_process_end). Returns 1: its storage is the host's again.
 int kernel_vfork_release(KernelVforkChild *child);
 // Discard another thread's copied child in a native fork.
 int kernel_vfork_abandon(KernelVforkChild *child);

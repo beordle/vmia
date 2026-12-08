@@ -8,6 +8,8 @@
 
 #include "core/instance/control.h"
 
+#include <stdint.h>
+
 // A name an instance holds: the listening socket, and what removes the name again.
 typedef struct {
     int listener;  // -1 when the instance has no name
@@ -52,5 +54,18 @@ ControlStream linux_control_stream(int *fd);
 // In a client: instance_request (core/instance/launch.h).
 int linux_control_request(const char *state_dir, const char *name, const char *command, const char *file,
                           char *message, size_t capacity);
+
+// exec's request (core/instance/control.h): its frame, with the three standard streams in
+// SCM_RIGHTS on the frame's first bytes.
+//
+// In the instance: takes the request off client `fd`, once its command line is read: the bytes
+// into *data (malloc'd; the caller frees them) and *size, the streams into `streams`. 0, or a
+// negative Linux errno with nothing to release.
+int linux_control_take_request(int fd, void **data, size_t *size, int streams[3]);
+// In a client: sends exec and `request` (ControlExec's bytes) with `streams` to the instance `name`
+// of `state_dir`, and waits for the process to end (kernel_control_exec_wait): CONTROL_OK with its
+// wait status in *status, else CONTROL_REJECTED or CONTROL_BROKEN with why in `message`.
+int linux_control_exec(const char *state_dir, const char *name, const void *request, size_t size,
+                       const int streams[3], int32_t *status, char *message, size_t capacity);
 
 #endif

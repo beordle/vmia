@@ -43,6 +43,7 @@ static void arch_stop(KernelTask *task, int i) { pcs[i] = aarch64_shadow_safe_po
 static int arch_check(const unsigned char *record, size_t size, int i) {
     AArch64ThreadState state;
     memset(&state, 0xa5, sizeof(state));
+    state.window = NULL; // the worker's, set before (aarch64_shadow_thread_attach): none
     uint64_t pc = 0;
     if (aarch64_shadow_thread_restore(&state, record, size, 0x7000 + (uint64_t)i, &pc)) return 0;
     AArch64ThreadState expected;
@@ -71,7 +72,7 @@ static void test_damaged_record(void) {
     unsigned char record[GUEST_CONTEXT_RECORD_MAX];
     size_t size = guest_abi_aarch64.context_encode(&regs, record, sizeof(record));
     uint64_t pc = 0;
-    AArch64ThreadState restored;
+    AArch64ThreadState restored = {0};
     CHECK_EQ(aarch64_shadow_thread_restore(&restored, record, size - 1, 0, &pc), -LINUX_EINVAL);
     record[0] ^= 0xff;
     CHECK_EQ(aarch64_shadow_thread_restore(&restored, record, size, 0, &pc), -LINUX_EINVAL);

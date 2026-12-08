@@ -62,10 +62,13 @@ export VMIA_HOME=$out/home
 # Wine sees the Linux file system as drive Z:.
 windows_path() { printf 'Z:%s' "$1" | tr / '\\'; }
 windows_worker=$(windows_path "$out/windows/vmia-engine-test.exe")
-# The Windows vmia keeps its instances' names apart from the Linux one's.
-on_wine() {
+# The Windows vmia keeps its instances' names apart from the Linux one's. `vmia run` there is in the
+# window windows_window names (--debug window; none when empty).
+on_wine() { # run [option...] program [argument...]
+    shift
     env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
-        VMIA_HOME="$(windows_path "$out/home-windows")" "$wine" "$windows_worker" "$@"
+        VMIA_HOME="$(windows_path "$out/home-windows")" "$wine" "$windows_worker" \
+        run ${windows_window:+--debug "window=$windows_window"} "$@"
 }
 
 passed=0
@@ -100,7 +103,7 @@ freeze_linux() { # name ready [option...] program [argument...]
     shift 2
     # A run.out left by an earlier run must not answer wait_line before this guest starts.
     rm -f "$out/$name.snap" "$out/$name-run.out" "$out/$name-run.err"
-    "$linux_worker" run --name "$name" ${cpu:+--cpu "$cpu"} "$@" \
+    "$linux_worker" run ${linux_window:+--debug window=$linux_window} --name "$name" ${cpu:+--cpu "$cpu"} "$@" \
         >"$out/$name-run.out" 2>"$out/$name-run.err" </dev/null &
     guest=$!
     wait_line "$out/$name-run.out" "$ready" &&
@@ -186,22 +189,32 @@ check_names() { # name
     fi
 }
 
-restore_windows() { # name [option...]
+# The restores, in the window modes windows_window and linux_window name (--debug window on both
+# hosts; none when empty), with the status in $status.
+try_restore_windows() { # name [option...]
     name=$1
     shift
     status=0
-    timeout 120 env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all "$wine" "$windows_worker" \
-        restore "$@" --remap / "$(windows_path "$out/$name.snap")" >"$out/$name.out" 2>"$out/$name.err" </dev/null ||
+    timeout 120 env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
+        "$wine" "$windows_worker" \
+        restore ${windows_window:+--debug "window=$windows_window"} "$@" --remap / "$(windows_path "$out/$name.snap")" >"$out/$name.out" 2>"$out/$name.err" </dev/null ||
         status=$?
+}
+try_restore_linux() { # name [option...]
+    name=$1
+    shift
+    status=0
+    timeout 60 "$linux_worker" restore ${linux_window:+--debug window=$linux_window} --root / --remap / "$@" \
+        "$out/$name.snap" >"$out/$name.out" 2>"$out/$name.err" </dev/null || status=$?
+}
+
+restore_windows() { # name [option...]
+    try_restore_windows "$@"
     [ "$status" -eq 0 ] || { fail_case "$name" "the Windows worker's restore exited with $status"; return 1; }
 }
 
 restore_linux() { # name [option...]
-    name=$1
-    shift
-    status=0
-    timeout 60 "$linux_worker" restore --root / --remap / "$@" "$out/$name.snap" >"$out/$name.out" 2>"$out/$name.err" </dev/null ||
-        status=$?
+    try_restore_linux "$@"
     [ "$status" -eq 0 ] || { fail_case "$name" "the Linux worker's restore exited with $status"; return 1; }
 }
 
@@ -562,6 +575,71 @@ while [ $i -lt 300000 ]; do [ $((i % 2000)) = 0 ] && echo "n $((i / 2000)) $$"; 
 else
     printf 'linux-to-windows-alpine: skipped (set MIGRATE_ROOTFS to an Alpine root directory; needs python3)\n'
 fi
+
+# The guest window modes (refactor/22-single-process.md; --debug window, off by default) never reach
+# what migrates: a snapshot holds the guest's registers in their guest form and its memory by guest
+# address, whichever way each worker lays it out on its host and translates it. The Linux worker's
+# modes are none, a linear window (its GS variant) and a chunked one; the Windows worker's are none
+# and a linear window (its TLS slot variant; it has no chunked one). A snapshot goes on in every
+# mode of the other worker and in the Windows worker's other mode, but where its mappings lie
+# beyond a linear window's 64 GiB (one taken without a window, at the arena's addresses): that
+# restore is refused, and says why.
+window_name() { printf '%s' "${1:-normal}"; }
+# The restore of `name` went on (to restore beyond a linear window: was refused, and said why).
+window_check() { # name to-mode from-mode
+    if [ "$2" = linear ] && [ -z "$3" ]; then
+        if [ "$status" -ne 0 ] && grep -q "a mapping of the snapshot lies outside the guest's window" "$out/$1.err"; then
+            passed=$((passed + 1))
+            printf '%s: ok (refused: a mapping lies outside the window)\n' "$1"
+        else
+            fail_case "$1" "not refused as outside the window (status $status)"
+        fi
+    elif [ "$status" -ne 0 ]; then
+        fail_case "$1" "the restore exited with $status"
+    else
+        check_counter "$1"
+    fi
+}
+cpu=x86-64-v2
+for from in '' linear chunked; do
+    for to in '' linear; do
+        name=window-linux-$(window_name "$from")-to-windows-$(window_name "$to")
+        linux_window=$from windows_window=
+        if freeze_linux "$name" 'count 10' --root / "$guest_dir/snapshot" counter 60; then
+            linux_window= windows_window=$to
+            try_restore_windows "$name" --root "$root"
+            window_check "$name" "$to" "$from"
+        else
+            fail_case "$name" "the Linux worker wrote no snapshot"
+        fi
+    done
+done
+for from in '' linear; do
+    for to in '' linear chunked; do
+        name=window-windows-$(window_name "$from")-to-linux-$(window_name "$to")
+        linux_window= windows_window=$from
+        if freeze_windows "$name" 'count 10' --root "$root" "$guest_dir/snapshot" counter 60; then
+            linux_window=$to windows_window=
+            try_restore_linux "$name"
+            window_check "$name" "$to" "$from"
+        else
+            fail_case "$name" "the Windows worker wrote no snapshot"
+        fi
+    done
+    for to in '' linear; do
+        [ "$to" = "$from" ] && continue
+        name=window-windows-$(window_name "$from")-to-windows-$(window_name "$to")
+        linux_window= windows_window=$from
+        if freeze_windows "$name" 'count 10' --root "$root" "$guest_dir/snapshot" counter 60; then
+            windows_window=$to
+            try_restore_windows "$name" --root "$root"
+            window_check "$name" "$to" "$from"
+        else
+            fail_case "$name" "the Windows worker wrote no snapshot"
+        fi
+    done
+done
+linux_window= windows_window=
 
 if [ -n "$failed" ]; then
     printf 'migrate: %d passed, failed:%s\n' "$passed" "$failed"
