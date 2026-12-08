@@ -126,9 +126,20 @@ guest 地址空间 4 GiB（`WASM_SPACE_BYTES`），按 64 KiB 的块（一个 wa
 - mremap（`MmHost.move`，`guest_paged_move`）：一块里只有这个映射、搬到块里同一位置时，整块挪 `slot`，不拷字节；
   否则拷那一段。以前一律映射新地址、整段拷贝、再取消旧的。共享内存也能搬了（以前 `ENOMEM`）。
 - 块的粒度是 64 KiB、Linux 是一页：一块里既有共享内存又有别的映射时（只有 `MAP_FIXED`、`MREMAP_FIXED` 会这样放，
-  布局本来给共享内存整 64 KiB），在块的粒度上做不对的事拒绝（`ENOMEM`），不做错：在别的进程也持有的共享内存上映射
-  一部分、把共享内存 share 进一个还有别的映射的块、把别的进程也持有的共享内存搬到块里另一个位置。比如把共享内存
-  `MREMAP_FIXED` 到一块私有预留的中间之后再 fork，fork 会失败。
+  布局本来给共享内存整 64 KiB），按页做，和 Linux 一样（`core/mm/guest_paged_apart.[ch]`，"分出去的页"）。规则是
+  **一块的 `slot` 只放一种内存**：放了别的内存的块里，共享内存的页带 `GUEST_WINDOW_PAGE_APART`，字节在它自己的共享块
+  里（每页 `hold` 一次那个块），地址记在窗口自己的一张按页号排好的表里，读的一方经 `GuestWindow.apart` 拿到；这种块的
+  `load`/`store` 是 0，所以解释器和 AOT 代码对这一块的每次访存都走页（`guest_window_paged_host`；跨两页、其中有分出去
+  的页时走 core 的逐段读写）。几个入口：在别的进程也持有的共享内存上映射一部分私有内存（其余共享页分出去，
+  `guest_paged_apart_out`）、往有私有页的块里映射共享内存（新的共享块，分出去，`guest_paged_apart_new`）、fork 时把共享
+  内存 share 进还有别的映射的块（`guest_paged_apart_take`）、把共享内存搬到块里另一个位置（新位置的页分出去，指向原来
+  的字节；旧位置变成普通私有内存，随后取消映射）。代价只落在这种块上：每次访存多一次查页（AOT 代码退回解释器那条
+  路），这种页另占一个整块；没有分出去的页时表不存在、不占内存。以前这些情况一律拒绝（`ENOMEM`），而且 fork 时在
+  同一个 `slot` 里有私有页和共享页的块会把私有页也当成共享（`settle` 看到 `SHARED` 就不再写时复制），现在私有页照样
+  写时复制。`tests/linux/mixed_chunks.c`（检查 V，解释器和 AOT 两种方式）：共享内存 `MAP_FIXED` 进私有块再 fork、fork
+  后在子进程持有的共享内存上 `MAP_FIXED` 一页私有、别的进程持有的共享内存 `MREMAP_FIXED` 到私有块中间、跨私有页和
+  共享页边界的 8 字节写和 `memcpy`、两层 fork 加周围的 munmap 和 mprotect，与原生逐行相同；以前第 1 行就不同，第 2 个
+  用例挂住。
 - 没有内存给复制时：系统调用的写返回 `EFAULT`，guest 指令得到 `SIGBUS`（Linux 在这里是 OOM killer）；只有
   core 不检查就写的地方（装载程序的段等）会结束整个模块，并在 stderr 说明。
 
@@ -150,7 +161,7 @@ ifreq、mremap、ELF 装载（`ImageSink`）、初始栈（`guest_initial_stack_
 **验证**：`tests/linux/page_protection.c`（检查 V 在解释器和 AOT 两种方式下跑，与原生对比）：读写空指针、只读页、
 `PROT_NONE`、改回后内容还在、从中间 munmap 一页、guard 页、fork 的副本、300 KiB 的管道读写和 `getrandom`（跨好几个
 不连续的块）。旧的线性窗口在其中 6 行与原生不同（空指针读写不出错、只读页可写、`PROT_NONE` 可读、取消映射的页可读、
-guard 页可写），现在全部一致。`tests/core/test_guest_paged.c`（表、混合块、跨块拷贝、还块、ENOMEM、清空后全零）；
+guard 页可写），现在全部一致。`tests/core/test_guest_paged.c`（表、混合块、跨块拷贝、还块、ENOMEM、分出去的页、清空后全零）；
 `test_ir_diff` 加了分页窗口一种模式（块 8 KiB，随机的权限），`tests/wasm/ir_diff.sh` 的两边都用分页窗口，0 个不同。
 
 **实测**（Node 22，x86-64 Linux 容器，旧新交替 3 轮取中位数；"线性"是模块内存的长度，"非零"是其中不是零的 MiB，

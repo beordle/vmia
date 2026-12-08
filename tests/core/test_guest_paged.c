@@ -268,25 +268,65 @@ int main(void) {
     guest_paged_protect(&b.paged, 3 * CHUNK, CHUNK, GUEST_WINDOW_PAGE_READ);
     guest_paged_protect(&b.paged, 3 * CHUNK, CHUNK, RW);
     CHECK_EQ(b.paged.store[3], b.paged.slot[3]);
-    // A mapping over part of it, while the other holds it: refused, nothing changed.
-    CHECK_EQ(guest_paged_map(&b.paged, 3 * CHUNK, PAGE, RW), -LINUX_ENOMEM);
-    CHECK_EQ(b.paged.slot[3], paged->slot[3]);
-    // Moved while the other holds it: a chunk over itself, still shared; to another place in its
-    // chunk: refused.
+    // Moved while the other holds it: a chunk over itself, still shared.
     CHECK_EQ(guest_paged_map(&b.paged, 8 * CHUNK, CHUNK, SHARE), 0);
     uintptr_t three = paged->slot[3];
     CHECK_EQ(guest_paged_move(&b.paged, 3 * CHUNK, 8 * CHUNK, CHUNK), 0);
     CHECK_EQ(b.paged.slot[8], three);
     CHECK_EQ(b.paged.store[8], three);
     guest_paged_unmap(&b.paged, 3 * CHUNK, CHUNK);
-    CHECK_EQ(guest_paged_map(&b.paged, 12 * CHUNK + PAGE, CHUNK, SHARE), 0);
-    CHECK_EQ(guest_paged_move(&b.paged, 8 * CHUNK, 12 * CHUNK + PAGE, CHUNK), -LINUX_ENOMEM);
-    guest_paged_unmap(&b.paged, 12 * CHUNK + PAGE, CHUNK);
-    given = gives;
+    // A private page over part of it, while the other holds it (guest_paged_apart.h): the rest stays
+    // the shared chunk's, apart; the chunk's slot is the private page's, the entries 0, and accesses
+    // go by the pages.
+    CHECK_EQ(guest_paged_map(&b.paged, 8 * CHUNK, PAGE, RW), 0);
+    CHECK_EQ(b.paged.slot[8], (uintptr_t)zero);
+    CHECK_EQ(b.paged.load[8], 0);
+    CHECK_EQ(b.paged.store[8], 0);
+    CHECK(b.paged.pages[8 * (CHUNK / PAGE) + 1] & GUEST_WINDOW_PAGE_APART);
+    CHECK(!(b.paged.pages[8 * (CHUNK / PAGE)] & GUEST_WINDOW_PAGE_APART));
+    const GuestWindow *bw = &b.paged.view;
+    CHECK_EQ(guest_window_paged_host(bw, 8 * CHUNK + PAGE + 1), three + PAGE + 1);
+    CHECK_EQ(guest_window_paged_access(bw, 8 * CHUNK + 2 * PAGE - 4, 8, RW), 0); // across two pages apart
+    CHECK_EQ(guest_window_paged_access(bw, 8 * CHUNK + 2 * PAGE, 8, RW), three + 2 * PAGE);
+    CHECK_EQ(guest_window_piece(bw, 8 * CHUNK + PAGE, 3 * PAGE), 3 * PAGE); // together on the host
+    CHECK_EQ(guest_window_piece(bw, 8 * CHUNK + PAGE - 8, 3 * PAGE), 8);
+    b.region = (GuestRegion){.start = {8 * CHUNK}, .size = 8 * CHUNK, .permissions = GUEST_READ | GUEST_WRITE};
+    for (int i = 0; i < 300; ++i) out[i] = (unsigned char)(i * 3 + 1);
+    CHECK_EQ(guest_copy_out(&b.memory, 8 * CHUNK + PAGE - 150, out, sizeof out), 0); // the private page, then shared
+    CHECK_EQ(((unsigned char *)three)[PAGE], out[150]);
+    CHECK_EQ(((unsigned char *)paged->slot[3])[PAGE + 149], out[299]);
+    CHECK_EQ(guest_copy_in(&b.memory, 8 * CHUNK + PAGE - 150, in, sizeof in), 0);
+    CHECK(!memcmp(in, out, sizeof in));
+    CHECK(b.paged.slot[8] != (uintptr_t)zero); // the private page written: a chunk of the child's own
+    CHECK_EQ(((unsigned char *)b.paged.slot[8])[PAGE - 150], out[0]);
+    // Moved to another place in another chunk, between that chunk's private pages: apart there too,
+    // still the other's bytes; the old place the window's own memory (the caller unmaps it).
+    CHECK_EQ(guest_paged_map(&b.paged, 12 * CHUNK, CHUNK, RW), 0);
+    CHECK_EQ(guest_paged_map(&b.paged, 12 * CHUNK + 3 * PAGE, 2 * PAGE, SHARE), 0);
+    CHECK(b.paged.pages[12 * (CHUNK / PAGE) + 3] & GUEST_WINDOW_PAGE_APART); // new shared memory, apart
+    CHECK_EQ(guest_paged_move(&b.paged, 8 * CHUNK + PAGE, 12 * CHUNK + 3 * PAGE, 2 * PAGE), 0);
+    guest_paged_unmap(&b.paged, 8 * CHUNK + PAGE, 2 * PAGE);
+    CHECK_EQ(guest_window_paged_host(bw, 12 * CHUNK + 3 * PAGE), three + PAGE);
+    CHECK_EQ(guest_window_paged_host(bw, 12 * CHUNK + 4 * PAGE + 7), three + 2 * PAGE + 7);
+    CHECK_EQ(b.paged.store[12], 0);
+    // A fork of the window: the child has the pages apart as well, the same bytes.
+    Space c;
+    space_init(&c, 12 * CHUNK, CHUNK);
+    CHECK_EQ(guest_paged_map(&c.paged, 12 * CHUNK, 3 * PAGE, RW), 0);
+    CHECK_EQ(guest_paged_fork(&c.paged, &b.paged, 12 * CHUNK, 3 * PAGE), 0);
+    CHECK_EQ(guest_paged_share(&c.paged, &b.paged, 12 * CHUNK + 3 * PAGE, 2 * PAGE, RW), 0);
+    CHECK_EQ(guest_window_paged_host(&c.paged.view, 12 * CHUNK + 4 * PAGE), three + 2 * PAGE);
+    CHECK_EQ(c.paged.slot[12], b.paged.slot[12]); // the private pages copied on write, as any
+    CHECK(copy_bits(&c.paged, 12));
+    guest_paged_clear(&c.paged);
+    CHECK(!c.paged.apart);
+    CHECK(all_zero(c.tables, guest_paged_table_bytes(SHIFT, SPACE)));
+    free(c.tables);
     guest_paged_clear(paged);
-    CHECK_EQ(gives, given); // the child holds both
+    CHECK(holders[number(three)] > 0); // the pages apart of b hold it
     guest_paged_clear(&b.paged);
-    CHECK_EQ(gives, given + 2);
+    CHECK(!b.paged.apart);
+    CHECK_EQ(takes, gives);
     free(b.tables);
 
     // mremap's move: a chunk the mapping has alone, at the same place in its chunk, goes over itself

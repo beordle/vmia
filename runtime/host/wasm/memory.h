@@ -18,8 +18,6 @@
 // What it leaves out:
 //   - A shared file mapping is refused (-ENODEV).
 //   - MADV_DONTNEED of a private file mapping reads as zeroes afterwards, not the file's bytes.
-//   - What the tables cannot do at a chunk's grain where a chunk holds shared memory and other
-//     memory (core/mm/guest_paged.h) is refused (-ENOMEM).
 //   - When there is no memory left for a chunk a write needs, the process cannot go on: a system
 //     call that writes fails with -EFAULT, a guest instruction gets SIGBUS.
 //
