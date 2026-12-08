@@ -146,7 +146,6 @@ runtime/tools/check_globals.sh      L
 runtime/tools/globals.txt           L
 runtime/tools/pack_rootfs.py        SM
 runtime/tools/build_windows.sh      CDNSRM
-runtime/worker/win32_*              CDWS
 runtime/worker/darwin_*             BG
 runtime/worker/ios_*                G
 runtime/build.sh                    BG

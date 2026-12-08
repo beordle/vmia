@@ -161,7 +161,7 @@ cli/ ─► display/          （与上面互不引用）
 - core 直接回答进程有 `kernel_files` 时的 timerfd、时钟（宿主经 `HostThread` 之类的表提供采样函数）、socket 区间和内核 socketpair 的收发，worker 的 `operation` 只剩内存、clone、fork、execve、`arch_prctl`、futex 等真正属于宿主的操作。这是 [ARCHITECTURE.md](ARCHITECTURE.md)"删除 `GuestHost`、`GuestOperation`"的一小步，不是全部。
 - macOS 里的 Linux 语义（rlimit、itimer、rusage、wait）要等 macOS 进程用上 core 的进程表（[07-instance.md](07-instance.md)）才能删，本文不做，只把它们留在 `worker/darwin_aarch64.c` 里，不搬进 `host/darwin/`，免得宿主目录里出现 Linux 语义。
 
-完成后的大致行数：`worker/linux_x86_64.c` 约 900，`worker/win32_x86_64.c` 约 900（fork 模拟的 500 行仍在，它和 worker 的全局状态缠在一起，以后再看），`worker/win32_aarch64.c` 约 400，`worker/darwin_aarch64.c` 约 1,000，`worker/common.c` 约 400。
+完成后的大致行数：`worker/linux_x86_64.c` 约 900，`host/win32/shadow_x86_64.c` 约 900（fork 模拟的 500 行仍在，它和 worker 的全局状态缠在一起，以后再看），`host/win32/shadow_aarch64.c` 约 400，`worker/darwin_aarch64.c` 约 1,000，`worker/common.c` 约 400。
 
 **规则。** `worker/` 里不出现 `Host`、`KernelFsOps`、`KernelFileOps` 的实现表（`static const HostProc ... = {`）；检查第 1 条之外，`check_layout.sh` 对 `worker/` 加一条文本规则查这几个类型名。
 
@@ -189,7 +189,7 @@ cli/ ─► display/          （与上面互不引用）
 | `linux/build.sh` | `tools/build_linux.sh`（第 2.5 节） |
 | `macos/worker.c`，`darwin_guest.c`、`fixed_native.c` 的编排部分 | `worker/darwin_aarch64.c` |
 | `macos/` 其余（含 `launcher.c`、`instance.c`、两个 plist） | `host/darwin/`，文件名不变 |
-| `windows/worker.c`、`windows/aarch64_worker.c` | `worker/win32_x86_64.c`、`worker/win32_aarch64.c` |
+| `windows/worker.c`、`windows/aarch64_worker.c` | `host/win32/shadow_x86_64.c`、`host/win32/shadow_aarch64.c` |
 | `windows/` 其余（含 `launcher.c` 的 `wmain`、`worker.h`） | `host/win32/`，文件名不变 |
 | `windows/build_x86_64.sh`、`build_aarch64.sh` | `tools/build_windows.sh --arch ARCH`（`x86_64` 或 `aarch64`） |
 | `windows/build.py` | `tools/pack_rootfs.py`（`pack_rootfs`、`pack_rootfs_tar`，`wine_smoke.sh` 和 `tests/migrate/run.sh` 引用它）和 `tests/windows/fixtures.py`（构建测试 ELF） |
@@ -340,7 +340,7 @@ target win32-host-tests:     core host-win32 abi-x86_64
 
 - 删除 `GuestHost`、`GuestOperation`，把两个 `switch` 并进描述表（ARCHITECTURE.md、02-context.md 2.9）。本文只做其中 core 回答 timerfd、时钟、socket 的一小步。
 - macOS 进程改用 core 的进程表（07-instance.md），之后 `worker/darwin_aarch64.c` 里的 rlimit、itimer、rusage、wait 才能删。
-- 两个 Windows worker 合成一个、按 ELF 头选 guest 架构（ARCHITECTURE.md"一个 `worker/main.c`"）。布局上 `worker/win32_x86_64.c` 和 `worker/win32_aarch64.c` 并列，合并时不需要再搬目录。
+- 两个 Windows worker 合成一个、按 ELF 头选 guest 架构（ARCHITECTURE.md"一个 `worker/main.c`"）。布局上 `host/win32/shadow_x86_64.c` 和 `host/win32/shadow_aarch64.c` 并列，合并时不需要再搬目录。
 - `core/` 和 `abi/` 的互相引用；`core/` 里剩下的 `_WIN32`、`__APPLE__`（06-hosts.md 6.1、6.2）。检查只防止它们变多。
 - `tests/` 下 `linux/`、`windows/` 这类按宿主分的测试目录：它们测的就是各宿主，保持不变。
 
@@ -398,7 +398,7 @@ target win32-host-tests:     core host-win32 abi-x86_64
 | `linux/shadow.c` | `host/linux/shadow_x86_64.c` |
 | `linux/` 其余 | `host/linux/`，文件名不变；`linux/worker.c` 的信号和信号驱动 I/O 在 `host/linux/signals.c` |
 | `linux/build.sh` | `tools/build_linux.sh` |
-| `windows/worker.c`、`windows/aarch64_worker.c` | `worker/win32_x86_64.c`、`worker/win32_aarch64.c` |
+| `windows/worker.c`、`windows/aarch64_worker.c` | `host/win32/shadow_x86_64.c`、`host/win32/shadow_aarch64.c` |
 | `windows/` 其余 | `host/win32/`，文件名不变 |
 | `windows/build_x86_64.sh`、`build_aarch64.sh` | `tools/build_windows.sh [--arch x86_64\|aarch64]` |
 | `windows/build.py` | `tools/pack_rootfs.py`、`tests/windows/fixtures.py` |

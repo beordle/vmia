@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_WINDOWS_SNAPSHOT_H
 
 // Snapshots on Windows (core/snapshot/snapshot.h, refactor/11-snapshot.md): what both Windows workers, the
-// x64 shadow worker (worker/win32_x86_64.c) and the ARM64 worker (worker/win32_aarch64.c), do alike.
+// x64 shadow worker (host/win32/shadow_x86_64.c) and the ARM64 worker (host/win32/shadow_aarch64.c), do alike.
 // Taking one goes through the control channel (host/win32/control.h): the channel's thread freezes
 // the process (kernel_snapshot_take) and the snapshot goes back to the client through the pipe.
 // Restoring one reads the snapshot the launcher opened (`--restore FILE`) into the worker's empty

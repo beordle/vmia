@@ -53,7 +53,7 @@
 
 几个共同事实，表里不再重复：
 
-- Linux worker 和 macOS worker 的 `fork` 是宿主的 `fork`，进程内存（包括 core 的每个对象）被复制；Windows x64 worker 的 `fork` 是从快照重建一个新 worker（`worker/win32_x86_64.c` 的 `spawn_child`），只有被明确交接的东西（宿主句柄、tmpfs 文件、`AF_UNIX` 端点、共享映射的 section、挂载、进程表）到达子进程。
+- Linux worker 和 macOS worker 的 `fork` 是宿主的 `fork`，进程内存（包括 core 的每个对象）被复制；Windows x64 worker 的 `fork` 是从快照重建一个新 worker（`host/win32/shadow_x86_64.c` 的 `spawn_child`），只有被明确交接的东西（宿主句柄、tmpfs 文件、`AF_UNIX` 端点、共享映射的 section、挂载、进程表）到达子进程。
 - `vfork` 在三个 worker 上都在父进程的线程上、父进程的内存里运行子进程（`core/task/vfork.c`），子进程有自己的 `KernelProcess` 和 fd 表副本，但描述对象就是父进程的那些，所以 `vfork` 的共享语义总是成立（探针 `ofd-offset-vfork-*` 都通过）。
 - `execve` 换程序不换进程：Linux 和 macOS 在同一宿主进程里，Windows 起一个新 worker 并交接，和 `fork` 走同样的继承路径。
 - Windows ARM64 worker 是实例里唯一的进程（没有进程表，没有 `fork`），不在表里。
@@ -63,7 +63,7 @@
 
 | 对象 | Linux 作用域 | Linux worker | Windows x64 worker | macOS worker | 快照 | gVisor |
 | --- | --- | --- | --- | --- | --- | --- |
-| 私有 futex（`FUTEX_PRIVATE_FLAG`） | 进程（地址空间加地址） | 宿主 futex，是 | 进程自己的表 `worker.futex`（`worker/win32_x86_64.c:99`），是 | 进程表 `darwin_futex_table`（`host/darwin/guest_futex.c:5`），是（码） | 等待者是瞬态的：冻结时线程停在安全点，恢复后重新发起等待（系统调用重启），不需要存 | `KindPrivate`，桶在 `Manager.privateBuckets`，`state:"zerovalue"`：等待者不存 |
+| 私有 futex（`FUTEX_PRIVATE_FLAG`） | 进程（地址空间加地址） | 宿主 futex，是 | 进程自己的表 `worker.futex`（`host/win32/shadow_x86_64.c:99`），是 | 进程表 `darwin_futex_table`（`host/darwin/guest_futex.c:5`），是（码） | 等待者是瞬态的：冻结时线程停在安全点，恢复后重新发起等待（系统调用重启），不需要存 | `KindPrivate`，桶在 `Manager.privateBuckets`，`state:"zerovalue"`：等待者不存 |
 | 共享 futex，`MAP_SHARED` 匿名内存 | inode（共享匿名映射背后的 shmem 对象）加偏移 | 宿主 futex：宿主按自己的 inode 和偏移配对，是（`futex-shared-anon-fork`） | 已修：键是（对象号，偏移），等待者在实例的共享表里（4.3），是（`futex-shared-anon-fork`） | 否（码：没有实例共享内存，G11；键退回地址，等待者在进程自己的表里） | 同上，瞬态；但字的内容在共享内存里，见 2.5 | `KindSharedMappable`，`Mappable` 加偏移，共享桶 |
 | 共享 futex，tmpfs 文件或 `shm_open` 对象 | inode 加偏移 | 宿主 futex（tmpfs 的字节是 memfd），是（`futex-shared-tmpfs`、`futex-shared-exec`） | 已修，是（`futex-shared-tmpfs`、`futex-shared-exec`、`sem-pshared-exec`） | 否（码；macOS 的 `/dev/shm` 本身也是进程自己的，见 2.6） | 同上 | 同上 |
 | 共享 futex，宿主文件的共享映射 | inode 加偏移 | 宿主 futex，是（`futex-shared-host-file`） | 已修：对象的键是卷序列号加文件索引，是（`futex-shared-host-file`） | 否（码） | 宿主文件的共享映射拍摄时拒绝 | 同上 |

@@ -61,7 +61,7 @@ typedef struct {
 } WindowsWorkerOptions;
 
 // The worker's entry points, which the launcher (host/win32/launcher.c) calls. Each worker build
-// links one worker that defines both: worker/win32_x86_64.c for x86-64 guests, worker/win32_aarch64.c
+// links one worker that defines both: host/win32/shadow_x86_64.c for x86-64 guests, host/win32/shadow_aarch64.c
 // for AArch64 guests.
 // The worker also states what its instances can be started with (instance_host,
 // core/instance/launch.h): the platform and the devices are the worker's.

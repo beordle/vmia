@@ -1,20 +1,20 @@
 // The x86-64 Windows worker: the shadow engine (engine/shadow/x86_64.h) on Windows, as the engine of
 // the Windows worker (host/win32/guest.h), which does everything else.
-#include "../host/win32/guest.h"
-#include "../core/instance/launch.h"
-#include "../host/win32/memory.h"
-#include "../host/win32/window_memory.h"
-#include "../host/win32/win_hal.h"
-#include "../abi/x86_64/context.h"
-#include "../core/errno_map.h"
-#include "../arch/x86_64/insn_isa.h"
+#include "guest.h"
+#include "core/instance/launch.h"
+#include "memory.h"
+#include "window_memory.h"
+#include "win_hal.h"
+#include "abi/x86_64/context.h"
+#include "core/errno_map.h"
+#include "arch/x86_64/insn_isa.h"
 #include "core/task/image.h"
 #include "core/task/vdso.h"
 #include "core/host_sync.h"
 #include "core/mm/mm.h"
 #include "core/event/kernel_lock.h"
 #include "core/util/debug_options.h"
-#include "../engine/shadow/x86_64.h"
+#include "engine/shadow/x86_64.h"
 
 #include <process.h>
 #include <stdio.h>

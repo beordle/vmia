@@ -109,8 +109,8 @@ from core/task:     core core/task core/mm core/fd core/event core/instance abi/
 | 文件 | 今天 | 目标 |
 | --- | --- | --- |
 | `worker/linux_x86_64.c` | 1698 | 约 900 |
-| `worker/win32_x86_64.c` | 1664 | 约 900（fork 模拟的约 500 行暂留） |
-| `worker/win32_aarch64.c` | 766 | 约 400，以后和 x64 合成 `worker/win32.c` |
+| `host/win32/shadow_x86_64.c` | 1664 | 约 900（fork 模拟的约 500 行暂留） |
+| `host/win32/shadow_aarch64.c` | 766 | 约 400，以后和 x64 合成 `worker/win32.c` |
 | `worker/darwin_aarch64.c` | 126（主体在 `host/darwin/darwin_guest.c` 1401 行） | 约 1000：编排从 `darwin_guest.c` 搬回来，宿主部分留在 `host/darwin/` |
 | `worker/common.c`（新） | — | 约 400：快照恢复的线程循环等共用编排 |
 

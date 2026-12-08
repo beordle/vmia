@@ -5,8 +5,8 @@
 // process, their threads, system calls, signals' safe points, fork (a new worker from a snapshot,
 // or a guest process beside the others in a guest window), vfork, execve, vmia exec's processes,
 // snapshots and their restore. What is the guest's instruction set's is an engine's
-// (WindowsGuestEngine), which each worker file defines: worker/win32_x86_64.c (the x86-64 shadow
-// engine) and worker/win32_aarch64.c (the AArch64 one). As host/darwin/darwin_guest.h is macOS's.
+// (WindowsGuestEngine), which each worker file defines: host/win32/shadow_x86_64.c (the x86-64 shadow
+// engine) and host/win32/shadow_aarch64.c (the AArch64 one). As host/darwin/darwin_guest.h is macOS's.
 //
 // The process's locks are core's in fine mode (KernelProcess.locks, core/event/kernel_lock.h): the
 // dispatcher takes the ones each system call's class names, and everything that sleeps lets go of

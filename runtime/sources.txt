@@ -508,7 +508,7 @@ host/win32/guest.c
 
 # x86-64 worker on the x86-64 shadow engine (tools/build_windows.sh).
 [windows-x64]
-worker/win32_x86_64.c
+host/win32/shadow_x86_64.c
 
 # The x86-64 shadow engine's host-independent part (Windows x64 worker, Linux worker).
 [shadow-x86_64]
@@ -553,7 +553,7 @@ tools/aot_build.c
 
 # AArch64 worker on the AArch64 shadow engine (tools/build_windows.sh --arch aarch64).
 [windows-arm64]
-worker/win32_aarch64.c
+host/win32/shadow_aarch64.c
 
 # Linux x86-64 worker on the x86-64 shadow engine (tools/build_linux.sh), built together with
 # arch-x86_64 and shadow-x86_64: the worker and the host parts only it uses.

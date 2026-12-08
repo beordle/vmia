@@ -296,7 +296,7 @@ launcher 的 `open` 照旧拒绝设备和 socket（`rootfs.c:97`–`98`，只交
 
 `locks=host` 这个选项不要了：后备锁默认就让宿主进程看见 guest 的锁。
 
-**没有实例的 worker**（Windows ARM64，`worker/win32_aarch64.c:330`；不带 `--instance` 的 macOS）：权威是进程内的锁表（`kernel_file_lock`，`file_lock.h:142`），单进程的 worker 只需要它；后备照样是原语表的 `lock`。Windows ARM64 的原语就是今天的 `file_locks.c`，所以它跨进程的锁原样保留。
+**没有实例的 worker**（Windows ARM64，`host/win32/shadow_aarch64.c:330`；不带 `--instance` 的 macOS）：权威是进程内的锁表（`kernel_file_lock`，`file_lock.h:142`），单进程的 worker 只需要它；后备照样是原语表的 `lock`。Windows ARM64 的原语就是今天的 `file_locks.c`，所以它跨进程的锁原样保留。
 
 ### 4.2 映射：`core` 选映射源，宿主只映射
 
@@ -409,7 +409,7 @@ typedef struct {
 | `runtime/host/darwin/launcher.c`（`--rootfs`、`--home` 的解析，216–246）、`host/darwin/rootfs.c:19`、`rootfs.h` | 同上，`ELFRUN_WRITABLE_ROOT`、`ELFRUN_ROOT_CACHE` | 交给 `core` 的解析 |
 | `runtime/worker/linux_x86_64.c`（`getenv("ELFRUN_ROOT…")`，1128–1150、1482） | 环境变量 | 命令行 |
 | `runtime/worker/darwin_x86_64.c:823`、`830`–`842`、`907` | `ELFRUN_ROOT`、`--bind-*`、`--rootfs*`、用法文字 | 新选项 |
-| `runtime/host/win32/launcher.c:523`（解析）、`634`、`656`–`669`（帮助文字）、`768`–`875`；`worker/win32_x86_64.c:1810`（注释）；`host/win32/mounts.h` | `--rootfs-writable`、`--rootfs-upper`、`--mount /=` | `--upper`、`--root` |
+| `runtime/host/win32/launcher.c:523`（解析）、`634`、`656`–`669`（帮助文字）、`768`–`875`；`host/win32/shadow_x86_64.c:1810`（注释）；`host/win32/mounts.h` | `--rootfs-writable`、`--rootfs-upper`、`--mount /=` | `--upper`、`--root` |
 | `runtime/tools/wine_smoke.sh:154`、`461`、`478`；`runtime/tools/wine_share.sh`；`tests/snapshot-compat/lib.sh:54`（`--mount '/=Z:\'`）、`add.sh` | `--mount '/=…'`、`--rootfs-writable`、`--rootfs-upper` | `--root`、`--upper tmpfs`、`--upper` |
 | `tests/linux/run.sh`（`ELFRUN_ROOT`、`ELFRUN_ROOT_CACHE`，554 起）、`tests/linux/smoke.c` | 环境变量 | 命令行 |
 | `tests/perf/runners.py`、`bench.py`、`README.md`；`tests/apps/apps.py`、`README.md`；`tests/migrate/run.sh` | `ELFRUN_ROOT*`、`--rootfs-upper` | 新选项 |
@@ -569,7 +569,7 @@ typedef struct {
    | --- | --- | --- |
    | `worker/linux_x86_64.c:324` `map_open_file` | `host_file_fd(host)` | `kernel_file_host_handle(host)`（第 3 步再换成 `kernel_file_map_source`） |
    | `worker/linux_x86_64.c:834`（exec）、`1535`（新 worker 接手） | `&host_file_handoff` | 调用处不变：`kernel_handoff_put_files`/`kernel_handoff_get`（`core/task/exec_record.c`）先认 `hostfs` 的文件，用 `core` 自己的记录（新的记录标签：挂载前缀、句柄、描述 id、是否无名），其余照旧交给 `host->put`/`get`；`host_file.c:1307`–`1372` 的 `handoff_put` 里"有 owner 的文件"那一半删掉 |
-   | `host/win32/host_file.c:958` `windows_file_handoff`（`worker/win32_x86_64.c:1086` 的 `socket_handoff` 用） | Windows 的目录文件 | 同上，第 4 步：`core` 先认 `hostfs` 的文件 |
+   | `host/win32/host_file.c:958` `windows_file_handoff`（`host/win32/shadow_x86_64.c:1086` 的 `socket_handoff` 用） | Windows 的目录文件 | 同上，第 4 步：`core` 先认 `hostfs` 的文件 |
    | `host/darwin/rootfs.c:95` `open_entry` | `host_file_fd(&opened.resource)` | `kernel_file_host_handle(&opened.resource)`（第 5 步整个换成 `open` 原语） |
    | `host/darwin/memory_x86_64.c:326` | `host_file_fd(guest_resource_host_file(resource))` | `kernel_file_host_handle(guest_resource_host_file(resource))` |
    | `host/linux/signals.c:370` `async_host_fd`（O_ASYNC） | `host_file_fd(resource)` | `kernel_file_host_handle(resource)` |
