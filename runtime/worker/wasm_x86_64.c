@@ -472,6 +472,10 @@ static void code_mapped(void *context, uint64_t start, uint64_t size, const void
                         uint64_t offset) {
     WasmProcess *self = context;
     if (!aot.profiling && (aot.off || !image_has_size(length))) return;
+    for (size_t i = 0; i < self->aot_map_count; ++i) // known already (the loader's mapping, watch_image)
+        if (self->aot_maps[i].key.start == start && self->aot_maps[i].key.end == start + size &&
+            self->aot_maps[i].key.origin == start - offset)
+            return;
     ShadowContentIdentity content = {.size = length};
     digest_of(contents, length, content.sha256);
     AotMapping mapping = {.key = shadow_share_content_key(&content, start, size, offset),
@@ -1201,7 +1205,7 @@ static int64_t map_open_file(WasmProcess *self, const GuestFdResource *file, con
     const void *bytes;
     size_t size;
     if (!kernel_imagefs_contents(file, &bytes, &size)) {
-        MmSource source = {.host_file = -1, .contents = bytes, .length = size};
+        MmSource source = {.host_file = -1, .contents = bytes, .length = size, .lasting = 1};
         return mm_map(&view, args, &source);
     }
     if (!file->ops || !file->ops->pread || !file->ops->stat) return -LINUX_ENODEV;

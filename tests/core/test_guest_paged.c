@@ -1,7 +1,7 @@
 // A paged guest window (arch/window.h; core/mm/guest_paged.h): the tables as mappings come and go
 // (memory never written is the chunk of zeroes, a chunk of its own once written, the translated
 // code's entries from each chunk's pages, zero again once everything is unmapped), copy on write
-// across a fork, the pieces of guest memory that lie on the host in one piece, and core's copies
+// across a fork, shared memory, mremap's moves, a file's bytes borrowed in place, the pieces of guest memory that lie on the host in one piece, and core's copies
 // across chunks that do not (core/guest.h, guest_memory_read and the rest).
 
 #include "check.h"
@@ -21,6 +21,8 @@ static unsigned char *pool, *zero;
 static int holders[POOL], takes, gives, limit = POOL;
 
 static int number(uintptr_t chunk) { return (int)((chunk - (uintptr_t)pool) / CHUNK); }
+// Bytes lent (guest_paged_borrow) are no chunk of the pool's.
+static int lent(uintptr_t chunk) { return chunk < (uintptr_t)pool || chunk >= (uintptr_t)pool + (size_t)POOL * CHUNK; }
 
 static uintptr_t copy(void *context, uintptr_t from) {
     (void)context;
@@ -38,17 +40,17 @@ static uintptr_t copy(void *context, uintptr_t from) {
 
 static void hold(void *context, uintptr_t chunk) {
     (void)context;
-    ++holders[number(chunk)];
+    if (!lent(chunk)) ++holders[number(chunk)];
 }
 
 static void give(void *context, uintptr_t chunk) {
     (void)context;
-    if (!--holders[number(chunk)]) ++gives;
+    if (!lent(chunk) && !--holders[number(chunk)]) ++gives;
 }
 
 static int shared(void *context, uintptr_t chunk) {
     (void)context;
-    return holders[number(chunk)] > 1;
+    return lent(chunk) || holders[number(chunk)] > 1;
 }
 
 static void clear(void *context, uintptr_t at, size_t size) {
@@ -244,6 +246,107 @@ int main(void) {
     guest_paged_clear(paged);
     CHECK_EQ(takes, gives);
     CHECK(all_zero(a.tables, guest_paged_table_bytes(SHIFT, SPACE)));
+
+
+    // Shared memory: its chunks from the start, written in place; a fork's child holds the same ones,
+    // and what one writes the other reads. The last to unmap gives them back.
+    const unsigned SHARE = RW | GUEST_PAGED_SHARED;
+    int took = takes;
+    CHECK_EQ(guest_paged_map(paged, 2 * CHUNK, 2 * CHUNK, SHARE), 0);
+    CHECK_EQ(takes, took + 2);
+    CHECK_EQ(paged->store[2], paged->slot[2]);
+    CHECK(!copy_bits(paged, 2));
+    space_init(&b, 2 * CHUNK, 2 * CHUNK);
+    CHECK_EQ(guest_paged_share(&b.paged, paged, 2 * CHUNK, 2 * CHUNK, RW), 0);
+    CHECK_EQ(b.paged.slot[3], paged->slot[3]);
+    CHECK_EQ(b.paged.store[3], b.paged.slot[3]);
+    CHECK_EQ(paged->store[3], paged->slot[3]);
+    CHECK_EQ(guest_copy_out(&b.memory, 3 * CHUNK + 1, &nine, 1), 0);
+    CHECK_EQ(((unsigned char *)paged->slot[3])[1], 9);
+    CHECK_EQ(takes, took + 2);
+    // Read-only and back: still shared memory, written in place.
+    guest_paged_protect(&b.paged, 3 * CHUNK, CHUNK, GUEST_WINDOW_PAGE_READ);
+    guest_paged_protect(&b.paged, 3 * CHUNK, CHUNK, RW);
+    CHECK_EQ(b.paged.store[3], b.paged.slot[3]);
+    // A mapping over part of it, while the other holds it: refused, nothing changed.
+    CHECK_EQ(guest_paged_map(&b.paged, 3 * CHUNK, PAGE, RW), -LINUX_ENOMEM);
+    CHECK_EQ(b.paged.slot[3], paged->slot[3]);
+    // Moved while the other holds it: a chunk over itself, still shared; to another place in its
+    // chunk: refused.
+    CHECK_EQ(guest_paged_map(&b.paged, 8 * CHUNK, CHUNK, SHARE), 0);
+    uintptr_t three = paged->slot[3];
+    CHECK_EQ(guest_paged_move(&b.paged, 3 * CHUNK, 8 * CHUNK, CHUNK), 0);
+    CHECK_EQ(b.paged.slot[8], three);
+    CHECK_EQ(b.paged.store[8], three);
+    guest_paged_unmap(&b.paged, 3 * CHUNK, CHUNK);
+    CHECK_EQ(guest_paged_map(&b.paged, 12 * CHUNK + PAGE, CHUNK, SHARE), 0);
+    CHECK_EQ(guest_paged_move(&b.paged, 8 * CHUNK, 12 * CHUNK + PAGE, CHUNK), -LINUX_ENOMEM);
+    guest_paged_unmap(&b.paged, 12 * CHUNK + PAGE, CHUNK);
+    given = gives;
+    guest_paged_clear(paged);
+    CHECK_EQ(gives, given); // the child holds both
+    guest_paged_clear(&b.paged);
+    CHECK_EQ(gives, given + 2);
+    free(b.tables);
+
+    // mremap's move: a chunk the mapping has alone, at the same place in its chunk, goes over itself
+    // (nothing copied); to another place in its chunk the bytes are copied.
+    CHECK_EQ(guest_paged_map(paged, 2 * CHUNK, 2 * CHUNK, RW), 0);
+    for (int i = 0; i < 300; ++i) out[i] = (unsigned char)(i * 7);
+    CHECK_EQ(guest_copy_out(&a.memory, 3 * CHUNK - 150, out, sizeof out), 0);
+    uintptr_t second = paged->slot[3];
+    took = takes;
+    CHECK_EQ(guest_paged_map(paged, 8 * CHUNK, 2 * CHUNK, RW), 0);
+    CHECK_EQ(guest_paged_move(paged, 2 * CHUNK, 8 * CHUNK, 2 * CHUNK), 0);
+    CHECK_EQ(takes, took);
+    CHECK_EQ(paged->slot[9], second);
+    CHECK_EQ(paged->slot[3], (uintptr_t)zero);
+    CHECK_EQ(paged->store[9], second);
+    guest_paged_unmap(paged, 2 * CHUNK, 2 * CHUNK);
+    a.region = (GuestRegion){.start = {8 * CHUNK}, .size = 8 * CHUNK, .permissions = GUEST_READ | GUEST_WRITE};
+    CHECK_EQ(guest_copy_in(&a.memory, 9 * CHUNK - 150, in, sizeof in), 0);
+    CHECK(!memcmp(in, out, sizeof in));
+    CHECK_EQ(guest_paged_map(paged, 12 * CHUNK + PAGE, 2 * CHUNK, RW), 0);
+    CHECK_EQ(guest_paged_move(paged, 8 * CHUNK, 12 * CHUNK + PAGE, 2 * CHUNK), 0);
+    guest_paged_unmap(paged, 8 * CHUNK, 2 * CHUNK);
+    CHECK_EQ(guest_copy_in(&a.memory, 13 * CHUNK + PAGE - 150, in, sizeof in), 0);
+    CHECK(!memcmp(in, out, sizeof in));
+    guest_paged_clear(paged);
+    CHECK_EQ(takes, gives);
+
+    // A file's bytes borrowed: read in place, no chunk taken; the first write copies the chunk whole;
+    // unmapped, nothing goes back (they were never the pool's). A fork shares them as they are.
+    unsigned char *file = aligned_alloc(PAGE, CHUNK);
+    for (int i = 0; i < CHUNK; ++i) file[i] = (unsigned char)(i * 13 + 1);
+    took = takes;
+    CHECK_EQ(guest_paged_map(paged, 2 * CHUNK, CHUNK, RW), 0);
+    guest_paged_borrow(paged, 2 * CHUNK, (uintptr_t)file);
+    CHECK_EQ(paged->load[2], (uintptr_t)file);
+    CHECK_EQ(paged->store[2], 0);
+    CHECK(copy_bits(paged, 2));
+    CHECK_EQ(takes, took);
+    space_init(&b, 2 * CHUNK, CHUNK);
+    CHECK_EQ(guest_paged_map(&b.paged, 2 * CHUNK, CHUNK, RW), 0);
+    CHECK_EQ(guest_paged_fork(&b.paged, paged, 2 * CHUNK, CHUNK), 0);
+    CHECK_EQ(b.paged.slot[2], (uintptr_t)file);
+    a.region = (GuestRegion){.start = {2 * CHUNK}, .size = CHUNK, .permissions = GUEST_READ | GUEST_WRITE};
+    CHECK_EQ(guest_copy_in(&a.memory, 2 * CHUNK + 1000, in, sizeof in), 0);
+    CHECK(!memcmp(in, file + 1000, sizeof in));
+    CHECK_EQ(guest_copy_out(&a.memory, 2 * CHUNK + 5, &nine, 1), 0);
+    CHECK_EQ(takes, took + 1);
+    CHECK(paged->slot[2] != (uintptr_t)file);
+    CHECK_EQ(((unsigned char *)paged->slot[2])[5], 9);
+    CHECK_EQ(((unsigned char *)paged->slot[2])[CHUNK - 1], file[CHUNK - 1]);
+    CHECK_EQ(file[5], (unsigned char)(5 * 13 + 1));
+    CHECK_EQ(b.paged.slot[2], (uintptr_t)file); // the child still reads the file's
+    given = gives;
+    guest_paged_clear(&b.paged);
+    CHECK_EQ(gives, given);
+    guest_paged_clear(paged);
+    CHECK_EQ(takes, gives);
+    CHECK(all_zero(a.tables, guest_paged_table_bytes(SHIFT, SPACE)));
+    free(b.tables);
+    free(file);
 
     free(a.tables);
     free(zero);

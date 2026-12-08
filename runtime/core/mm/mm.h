@@ -146,6 +146,9 @@ typedef struct MmSource {
     int64_t host_file;    // the host's handle, or -1
     const void *contents; // the file's bytes, or NULL
     uint64_t length;      // the number of bytes at `contents`
+    // The bytes at `contents` stay there, unchanged, while the instance runs (an image's file): a host
+    // may read them when the guest does rather than copy them now (WebAssembly's, guest_paged_borrow).
+    int lasting;
     // Whether the guest's open file may write the file, for a host whose handle does not say
     // (Windows): a shared mapping may only ever be writable when it may (else -LINUX_EACCES).
     int writable;
@@ -222,6 +225,10 @@ typedef struct {
     // What `map` of a private file mapping takes: the offset and the address a multiple of this many
     // bytes (a page on a host that maps files page by page; 64 KiB on Windows). 0: none at all.
     uint64_t file_granule;
+    // Whether `map` reads the bytes of a source whose bytes last (MmSource.lasting) where they are,
+    // until the guest writes them, rather than copying them (WebAssembly's): a program loader then
+    // maps an image's file from them (kernel_image_fill).
+    int reads_in_place;
     // Optional, the three or none (NULL: a fork into another space, mm_fork_copy, copies a private
     // file mapping's pages as it copies anonymous memory's). The file of a private file mapping, for
     // a fork into another space to map again (MmFile):

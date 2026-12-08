@@ -23,7 +23,8 @@ static WasmSpace *space_of(const MmSpace *view) { return view->context; }
 //
 // Memory never written is the chunk of zeroes (`zero`), which every window shares and nothing writes;
 // a fork shares the parent's chunks with the child (core/mm/guest_paged.h). Each chunk has a count of
-// the windows that hold it (`holders`).
+// the windows that hold it (`holders`). A window's slot may also be an image file's bytes, lent in
+// place (guest_paged_borrow): no chunk, which `is_chunk` tells apart.
 //
 // The memory grows a batch of chunks at a time (GROW_CHUNKS): growing is slow in a browser, which may
 // move the buffer and has every view of it made again.
@@ -40,10 +41,16 @@ _Static_assert(PAGES <= 16, "a chunk's dirty bits are 16");
 // nothing until written.
 static uint16_t dirty[MEMORY_CHUNKS];
 static uint32_t holders[MEMORY_CHUNKS];
+static uint8_t chunk_bits[MEMORY_CHUNKS / 8]; // which numbers are chunks
 static uintptr_t *free_chunks; // the pool
 static size_t free_count, free_capacity;
 
 static size_t number(uintptr_t chunk) { return chunk >> WASM_CHUNK_SHIFT; }
+
+// Whether a window's slot is bytes lent (a file's) rather than a chunk.
+static int lent(uintptr_t slot) {
+    return (slot & (WASM_CHUNK_BYTES - 1)) || !(chunk_bits[number(slot) / 8] >> (number(slot) % 8) & 1);
+}
 
 static int pool_chunk(uintptr_t chunk) {
     if (free_count == free_capacity) {
@@ -63,6 +70,10 @@ static uintptr_t fresh_chunk(void) {
         unsigned char *fresh = wasm_memory_fresh((size_t)count * WASM_CHUNK_BYTES);
         if (!fresh) fresh = wasm_memory_fresh(WASM_CHUNK_BYTES), count = 1; // what room is left
         if (!fresh) return 0;
+        for (int i = 0; i < count; ++i) {
+            size_t n = number((uintptr_t)fresh) + (size_t)i;
+            chunk_bits[n / 8] |= (uint8_t)(1u << (n % 8));
+        }
         // The batch's other chunks to the pool, from the top, so that the next takes go up through it
         // and a mapping's chunks lie next to each other, one piece for core's copies.
         for (int i = count - 1; i > 0; --i)
@@ -84,7 +95,8 @@ static uintptr_t copy_chunk(void *context, uintptr_t from) {
     (void)context;
     uintptr_t chunk = fresh_chunk();
     if (!chunk) return 0;
-    uint16_t theirs = from == chunks.zero ? 0 : dirty[number(from)], ours = dirty[number(chunk)];
+    uint16_t theirs = from == chunks.zero ? 0 : lent(from) ? (uint16_t)((1u << PAGES) - 1) : dirty[number(from)];
+    uint16_t ours = dirty[number(chunk)];
     clear_pages(chunk, ours & (uint16_t)~theirs);
     for (unsigned page = 0; page < PAGES; ++page)
         if (theirs >> page & 1) memcpy((void *)(chunk + page * PAGE), (const void *)(from + page * PAGE), PAGE);
@@ -95,18 +107,18 @@ static uintptr_t copy_chunk(void *context, uintptr_t from) {
 
 static void hold_chunk(void *context, uintptr_t chunk) {
     (void)context;
-    ++holders[number(chunk)];
+    if (!lent(chunk)) ++holders[number(chunk)];
 }
 
 static void give_chunk(void *context, uintptr_t chunk) {
     (void)context;
-    if (--holders[number(chunk)]) return;
+    if (lent(chunk) || --holders[number(chunk)]) return;
     pool_chunk(chunk); // without room in the pool's list, the chunk stays out of use
 }
 
 static int shared_chunk(void *context, uintptr_t chunk) {
     (void)context;
-    return holders[number(chunk)] > 1;
+    return lent(chunk) || holders[number(chunk)] > 1;
 }
 
 // The pages of [at, at + size) of a chunk, as a mask.
@@ -146,36 +158,44 @@ static unsigned page_access(unsigned access) {
     return (access & GUEST_READ ? GUEST_WINDOW_PAGE_READ : 0) | (access & GUEST_WRITE ? GUEST_WINDOW_PAGE_WRITE : 0);
 }
 
-// New memory: zeroes (the chunk of zeroes, until written), or the file's bytes from `offset` on (zero
-// past its end), which are copied now. The window is the guest's alone, so there is never memory of
-// the host's to keep (-EEXIST).
+// [start, start + size) of a mapping holds `bytes` (whose end is the file's, or as far as the mapping
+// goes): a chunk the mapping covers whole, of bytes that stay (MmSource.lasting), reads them in place
+// until written; the rest are copied now. 0 or -ENOMEM.
+static int fill(WasmSpace *space, uint64_t start, uint64_t size, const unsigned char *bytes, int lasting) {
+    for (uint64_t done = 0; done < size;) {
+        uint64_t at = start + done, piece = WASM_CHUNK_BYTES - (at & (WASM_CHUNK_BYTES - 1));
+        if (piece > size - done) piece = size - done;
+        if (lasting && piece == WASM_CHUNK_BYTES) {
+            guest_paged_borrow(&space->paged, at, (uintptr_t)(bytes + done));
+        } else {
+            if (guest_paged_own(&space->paged, at, piece) != piece) return -LINUX_ENOMEM;
+            unsigned char *into = guest_memory_data(&space->memory, at);
+            memcpy(into, bytes + done, (size_t)piece);
+            dirty_range(NULL, (uintptr_t)into, (size_t)piece);
+        }
+        done += piece;
+    }
+    return 0;
+}
+
+// New memory: zeroes (the chunk of zeroes, until written), shared memory (MM_SHARED without a file:
+// chunks the windows that hold it write in place), or the file's bytes from `offset` on (zero past
+// its end), read in place where they last and copied otherwise (fill). The window is the guest's
+// alone, so there is never memory of the host's to keep (-EEXIST).
 static int host_map(const MmSpace *view, uint64_t start, uint64_t size, unsigned access, unsigned flags,
                     const MmSource *source, uint64_t offset) {
     if (source && (flags & MM_SHARED)) return -LINUX_ENODEV; // no shared file mappings (memory.h)
     if (source && !source->contents) return -LINUX_ENODEV;   // no host files to map
     WasmSpace *space = space_of(view);
-    int error = guest_paged_map(&space->paged, start, size, page_access(access));
+    unsigned kind = !source && (flags & MM_SHARED) ? GUEST_PAGED_SHARED : 0;
+    int error = guest_paged_map(&space->paged, start, size, page_access(access) | kind);
     if (error) return error;
     changed(view, start, size);
     if (source && offset < source->length) {
-        uint64_t copied = source->length - offset < size ? source->length - offset : size;
-        if (guest_paged_own(&space->paged, start, copied) != copied) {
+        uint64_t length = source->length - offset < size ? source->length - offset : size;
+        if (fill(space, start, length, (const unsigned char *)source->contents + offset, source->lasting)) {
             guest_paged_unmap(&space->paged, start, size);
             return -LINUX_ENOMEM;
-        }
-        const unsigned char *bytes = (const unsigned char *)source->contents + offset;
-        for (uint64_t done = 0; done < copied;) { // the bytes, and the chunks' pages that hold them
-            size_t piece = guest_memory_piece(&space->memory, start + done, (size_t)(copied - done));
-            unsigned char *at = guest_memory_data(&space->memory, start + done);
-            memcpy(at, bytes + done, piece);
-            for (size_t marked = 0; marked < piece;) { // a chunk at a time
-                uintptr_t here = (uintptr_t)at + marked;
-                size_t left = WASM_CHUNK_BYTES - (here & (WASM_CHUNK_BYTES - 1));
-                size_t length = piece - marked < left ? piece - marked : left;
-                dirty_range(NULL, here, length);
-                marked += length;
-            }
-            done += piece;
         }
     }
     // Execute permission is not the host's to see (mm_host_access): every private mapping of a file's
@@ -214,9 +234,39 @@ static int host_copy(const MmSpace *view, uint64_t start, uint64_t size, const M
     return guest_paged_fork(&space_of(view)->paged, &space_of(from)->paged, start, size);
 }
 
+// A fork's shared memory: the parent's chunks, which both write.
+static int host_share(const MmSpace *view, uint64_t start, uint64_t size, unsigned access, const MmSpace *from,
+                      uint64_t from_start) {
+    if (from_start != start) return -LINUX_EINVAL; // a fork's is at the same place
+    return guest_paged_share(&space_of(view)->paged, &space_of(from)->paged, start, size, page_access(access));
+}
+
+// mremap: the mapping's chunks go over to their new place where they can (guest_paged_move), and what
+// it grows by is new memory of its kind.
+static int host_move(const MmSpace *view, uint64_t old, uint64_t old_size, uint64_t to, uint64_t new_size,
+                     unsigned flags) {
+    GuestPaged *paged = &space_of(view)->paged;
+    uint8_t first = paged->pages[old / PAGE];
+    unsigned access = first & (GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE);
+    unsigned kind = first & GUEST_PAGED_SHARED;
+    uint64_t kept = old_size < new_size ? old_size : new_size;
+    changed(view, old, old_size);
+    changed(view, to, new_size);
+    if (to == old) return guest_paged_map(paged, old + old_size, new_size - old_size, access | kind);
+    // The new place first, so that only a copy that finds no memory can fail once bytes have moved.
+    int error = guest_paged_map(paged, to, kept, access | kind);
+    if (!error && new_size > kept && (error = guest_paged_map(paged, to + kept, new_size - kept, access | kind)))
+        guest_paged_unmap(paged, to, kept);
+    if (!error && (error = guest_paged_move(paged, old, to, kept))) guest_paged_unmap(paged, to, new_size);
+    if (error) return error;
+    if (flags & MM_KEEP_OLD) return guest_paged_zero(paged, old, old_size);
+    guest_paged_unmap(paged, old, old_size);
+    return 0;
+}
+
 static const MmHost wasm_host = {
-    .map = host_map, .unmap = host_unmap, .protect = host_protect, .advise = host_advise,
-    .copy = host_copy, .file_granule = 4096,
+    .map = host_map, .unmap = host_unmap, .protect = host_protect, .advise = host_advise, .move = host_move,
+    .share = host_share, .copy = host_copy, .file_granule = 4096, .reads_in_place = 1,
 };
 
 void *wasm_memory_fresh(size_t bytes) {
