@@ -1,5 +1,5 @@
 #include "core/mm/mm.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/task/exec_hooks.h"
 #include "core/instance/object.h"
 
@@ -397,6 +397,21 @@ static void arena_of(const MmSpace *space, uint64_t *low, uint64_t *high) {
     *high = space->high < MM_ARENA_END ? space->high : MM_ARENA_END;
 }
 
+// What was placed in `*space`'s arena [*low, *high) found no room for `size` bytes: where that arena
+// reaches the top of a window the host can make larger (MmHost.grow), the window grows by as much
+// (and a granule, for the placement's alignment and lead), `*space` becomes `larger` and [*low,
+// *high) its arena. 1 when it did; once for each placement (`*space` is `larger` then).
+static int enlarge(const MmSpace **space, MmSpace *larger, uint64_t size, uint64_t *low, uint64_t *high) {
+    const MmSpace *now = *space;
+    uint64_t room = size + MM_GRANULE;
+    if (now == larger || !now->host->grow || *high != now->high || room < size || room > UINT64_MAX - now->high)
+        return 0;
+    if (now->host->grow(now, now->high + room, larger)) return 0;
+    *space = larger;
+    arena_of(larger, low, high);
+    return 1;
+}
+
 // The boundary the layout starts a mapping with `permissions` on (mm.h).
 static uint64_t alignment_of(const MmSpace *space, unsigned permissions) {
     return permissions & GUEST_SHARED ? MM_GRANULE : space->memory->page_size;
@@ -566,7 +581,11 @@ int64_t mm_place_in(const MmSpace *space, uint64_t hint, uint64_t size, MmTake t
     uint64_t low, high;
     arena_of(space, &low, &high);
     if (hint == MM_ARENA_PROGRAMS) hint = mm_program_hint(space);
-    return seek(space->memory, hint, low, high, size, MM_GRANULE, 0, take, context);
+    MmSpace larger;
+    int64_t address;
+    do address = seek(space->memory, hint, low, high, size, MM_GRANULE, 0, take, context);
+    while (address == -LINUX_ENOMEM && enlarge(&space, &larger, size, &low, &high));
+    return address;
 }
 
 int64_t mm_place(const MmSpace *space, uint64_t start, uint64_t size, unsigned permissions, int fixed) {
@@ -579,7 +598,10 @@ int64_t mm_place(const MmSpace *space, uint64_t start, uint64_t size, unsigned p
     } else {
         arena_of(space, &low, &high);
     }
-    int64_t address = place(space, start, low, high, size, alignment, 0, mm_host_access(permissions), 0, NULL, 0);
+    MmSpace larger;
+    int64_t address;
+    do address = place(space, start, low, high, size, alignment, 0, mm_host_access(permissions), 0, NULL, 0);
+    while (!fixed && address == -LINUX_ENOMEM && enlarge(&space, &larger, size, &low, &high));
     return address < 0 ? address : record_new(space, (uint64_t)address, size, permissions);
 }
 
@@ -609,8 +631,11 @@ static int64_t map_new(const MmSpace *space, uint64_t start, uint64_t size, uint
     } else {
         arena_of(space, &low, &high);
     }
-    int64_t address = place(space, start, low, high, size, alignment_of(space, permissions),
-                            lead_of(permissions, offset), access, host_flags, source, offset);
+    uint64_t alignment = alignment_of(space, permissions), lead = lead_of(permissions, offset);
+    MmSpace larger;
+    int64_t address;
+    do address = place(space, start, low, high, size, alignment, lead, access, host_flags, source, offset);
+    while (address == -LINUX_ENOMEM && size <= UINT64_MAX - lead && enlarge(&space, &larger, size + lead, &low, &high));
     if (address < 0) return address;
     // A new view of a shared object can write code the engine translated from another view.
     if (permissions & GUEST_SHARED) exec_invalidate(space->memory, (uint64_t)address, (size_t)size);
@@ -729,6 +754,7 @@ static int64_t relocate(const MmSpace *space, uint64_t old, uint64_t old_size, u
     unsigned access = mm_host_access(permissions);
     uint64_t destination = target, low, high, alignment = alignment_of(space, permissions);
     arena_of(space, &low, &high);
+    MmSpace larger;
     int error;
     if (fixed) {
         // The old range is the guest's, and the target may overlap it.
@@ -740,8 +766,10 @@ static int64_t relocate(const MmSpace *space, uint64_t old, uint64_t old_size, u
         // A shared mapping keeps its place in its granule, as one of a file starts in mm_map.
         uint64_t lead = lead_of(permissions, old);
         uint64_t span = new_size > UINT64_MAX - lead ? 0 : span_of(new_size + lead, alignment);
-        if (!fixed && (!span || !(destination = find_free(memory, low, high, span, alignment))))
-            return -LINUX_ENOMEM;
+        if (!fixed && span && !(destination = find_free(memory, low, high, span, alignment)) &&
+            enlarge(&space, &larger, span, &low, &high))
+            destination = find_free(memory, low, high, span, alignment);
+        if (!fixed && (!span || !destination)) return -LINUX_ENOMEM;
         if (!fixed) destination += lead;
         error = host->move(space, old, old_size, destination, new_size, keep ? MM_KEEP_OLD : 0);
     } else {
@@ -750,7 +778,9 @@ static int64_t relocate(const MmSpace *space, uint64_t old, uint64_t old_size, u
         if (fixed) {
             error = host->map(space, target, new_size, writable, MM_REPLACE, NULL, 0);
         } else {
-            int64_t placed = place(space, 0, low, high, new_size, alignment, 0, writable, 0, NULL, 0);
+            int64_t placed;
+            do placed = place(space, 0, low, high, new_size, alignment, 0, writable, 0, NULL, 0);
+            while (placed == -LINUX_ENOMEM && enlarge(&space, &larger, new_size, &low, &high));
             error = placed < 0 ? (int)placed : 0;
             destination = (uint64_t)placed;
         }
@@ -1194,6 +1224,12 @@ static int fork_region(const MmSpace *child, const MmSpace *parent, GuestRegion 
 
 int mm_fork_copy(const MmSpace *child, const MmSpace *parent) {
     const GuestMemory *memory = parent->memory;
+    // A window that grows (MmHost.grow) is as large as the parent's first.
+    MmSpace larger;
+    if (child->host->grow && child->high < parent->high) {
+        if (child->host->grow(child, parent->high, &larger)) return -LINUX_ENOMEM;
+        child = &larger;
+    }
     for (size_t i = 0; i < memory->region_count; ++i) {
         GuestRegion region = memory->regions[i];
         if (region.permissions & GUEST_DONTFORK) continue;

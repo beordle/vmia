@@ -23,13 +23,15 @@ sources=$(runtime_target_sources "$source_dir" darwin-vmia)
 # counting build: refactor/perf-shadow.md), as tools/build_linux.sh does.
 cflags="$(runtime_target_cflags "$source_dir" darwin-vmia) ${EXTRA_CFLAGS:-}"
 # One program: vmia, the command, and the worker of its instances (host/darwin/launch.c). The worker
-# is its copy in the bundle, which alone is signed into the App Sandbox.
+# is its copy in the bundle, which alone is signed into the App Sandbox. IOKit for the serial ports;
+# CoreFoundation, CFNetwork and Security for what core/fetch takes of the host: its trust of
+# certificates and its proxies (refactor/34-fetch.md).
 # shellcheck disable=SC2086 # one path or flag per word; paths contain no spaces
 xcrun clang -O2 -Wall -Wextra -Werror -I "$source_dir" $cflags $sources \
     -framework IOKit -framework CoreFoundation -framework CFNetwork -framework Security -o "$build_dir/vmia"
 cp "$build_dir/vmia" "$bundle/Contents/MacOS/ELFRuntimeWorker"
 codesign --force --sign - "$build_dir/vmia"
 # The sandbox grants the network on every build: whether the guest has one is the instance's egress
-# setting (--egress, core/net/egress.h; deny keeps it off), the same on every host.
+# setting (vmia run --egress, core/net/egress.h; deny keeps it off), the same on every host.
 codesign --force --sign - --options runtime --entitlements "$source_dir/host/darwin/sandbox.plist" "$bundle"
 codesign --verify --strict "$bundle"

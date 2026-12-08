@@ -52,6 +52,7 @@ enum {
                              // the slot's generation; a private mapping's pages started as it
     KERNEL_OBJECT_NETLINK = 10, // a netlink socket's open description, indexed in KernelNetlinkShared
     KERNEL_OBJECT_HOST_FIFO_END = 11, // a FIFO end of a marker file in a host directory (core/fs/hostfs.h)
+    KERNEL_OBJECT_PTY_END = 12, // a pseudo-terminal end's open description, indexed in KernelPtyArea (core/tty/pty.h)
 };
 
 typedef struct {

@@ -22,7 +22,7 @@
 
 #include "abi/guest_abi.h"
 #include "arch/x86_64/shadow_abi.h"
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/util/debug_options.h"
 #include "core/event/kernel_lock.h"
 #include "core/host_sync.h"
@@ -189,11 +189,46 @@ static _Noreturn void unsupported_compat_mode(uint64_t rip) {
     _exit(126);
 }
 
+// The general registers of a thread a host signal interrupted, as the engine names them, and back.
+static void host_registers(GuestContext *regs, const _STRUCT_X86_THREAD_STATE64 *ts) {
+    *regs = (GuestContext){.r8 = ts->__r8, .r9 = ts->__r9, .r10 = ts->__r10, .r11 = ts->__r11,
+        .r12 = ts->__r12, .r13 = ts->__r13, .r14 = ts->__r14, .r15 = ts->__r15,
+        .rdi = ts->__rdi, .rsi = ts->__rsi, .rbp = ts->__rbp, .rbx = ts->__rbx, .rdx = ts->__rdx,
+        .rax = ts->__rax, .rcx = ts->__rcx, .rsp = ts->__rsp, .rip = ts->__rip, .rflags = ts->__rflags};
+}
+
+static void set_host_registers(_STRUCT_X86_THREAD_STATE64 *ts, const GuestContext *regs) {
+    ts->__r8 = regs->r8; ts->__r9 = regs->r9; ts->__r10 = regs->r10; ts->__r11 = regs->r11;
+    ts->__r12 = regs->r12; ts->__r13 = regs->r13; ts->__r14 = regs->r14; ts->__r15 = regs->r15;
+    ts->__rdi = regs->rdi; ts->__rsi = regs->rsi; ts->__rbp = regs->rbp; ts->__rbx = regs->rbx;
+    ts->__rdx = regs->rdx; ts->__rax = regs->rax; ts->__rcx = regs->rcx; ts->__rsp = regs->rsp;
+    ts->__rip = regs->rip; ts->__rflags = regs->rflags;
+}
+
+void darwin_x86_shadow_interrupted(void *context) {
+    X86ThreadState *current = pthread_getspecific(state_key);
+    if (!current) return;
+    x86_shadow_request_safe_point(current);
+    _STRUCT_X86_THREAD_STATE64 *ts = &((ucontext_t *)context)->uc_mcontext->__ss;
+    GuestContext regs;
+    host_registers(&regs, ts);
+    if (x86_shadow_steer(current, &regs)) set_host_registers(ts, &regs);
+}
+
 static void on_fault(int signal_number, siginfo_t *info, void *context) {
     ucontext_t *uc = context;
     _STRUCT_X86_THREAD_STATE64 *ts = &uc->uc_mcontext->__ss;
     X86ThreadState *current = pthread_getspecific(state_key);
     if (!current) goto fatal;
+    if (signal_number == SIGTRAP && info->si_code == TRAP_TRACE) {
+        // A step toward a safe point (darwin_x86_shadow_interrupted). The guest itself cannot
+        // single-step here: a trap flag it set is dropped, as on Linux (host/linux/shadow_x86_64.c).
+        GuestContext regs;
+        host_registers(&regs, ts);
+        if (!x86_shadow_steer(current, &regs)) regs.rflags &= ~(uint64_t)0x100; // RFLAGS.TF
+        set_host_registers(ts, &regs);
+        return;
+    }
     int write_bus = signal_number == SIGBUS && uc->uc_mcontext->__es.__trapno == 14 &&
                     (uc->uc_mcontext->__es.__err & 2);
     if ((signal_number == SIGSEGV && info->si_code == SEGV_ACCERR) || write_bus) {
@@ -217,10 +252,8 @@ static void on_fault(int signal_number, siginfo_t *info, void *context) {
         if (watched) return;
     }
     private_retry_pc = 0;
-    GuestContext regs = {.r8 = ts->__r8, .r9 = ts->__r9, .r10 = ts->__r10, .r11 = ts->__r11,
-        .r12 = ts->__r12, .r13 = ts->__r13, .r14 = ts->__r14, .r15 = ts->__r15,
-        .rdi = ts->__rdi, .rsi = ts->__rsi, .rbp = ts->__rbp, .rbx = ts->__rbx, .rdx = ts->__rdx,
-        .rax = ts->__rax, .rcx = ts->__rcx, .rsp = ts->__rsp, .rip = ts->__rip, .rflags = ts->__rflags};
+    GuestContext regs;
+    host_registers(&regs, ts);
     X86ShadowSignal event = {.signal = darwin_darwin_to_linux_sig(signal_number), .code = info->si_code,
         .address = (uintptr_t)info->si_addr, .after = signal_number == SIGTRAP};
     // The x86 exception record, where Rosetta gives one that fits the signal (it may omit it).
@@ -234,11 +267,7 @@ static void on_fault(int signal_number, siginfo_t *info, void *context) {
         event.error = uc->uc_mcontext->__es.__err;
     }
     if (x86_shadow_catch_fault(current, &regs, &event)) {
-        ts->__r8 = regs.r8; ts->__r9 = regs.r9; ts->__r10 = regs.r10; ts->__r11 = regs.r11;
-        ts->__r12 = regs.r12; ts->__r13 = regs.r13; ts->__r14 = regs.r14; ts->__r15 = regs.r15;
-        ts->__rdi = regs.rdi; ts->__rsi = regs.rsi; ts->__rbp = regs.rbp; ts->__rbx = regs.rbx;
-        ts->__rdx = regs.rdx; ts->__rax = regs.rax; ts->__rcx = regs.rcx; ts->__rsp = regs.rsp;
-        ts->__rip = regs.rip; ts->__rflags = regs.rflags;
+        set_host_registers(ts, &regs);
         return;
     }
 fatal:;

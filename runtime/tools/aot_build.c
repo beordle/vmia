@@ -1,28 +1,34 @@
-// vmia-aot-build: builds an image of AArch64 translations made ahead of time (engine/shadow/share_aot.h;
-// refactor/32-no-jit.md, M5) from a profile of the units that ran and the files they are of.
+// vmia-aot-build: builds translations made ahead of time (refactor/39-aot.md; engine/shadow/share_aot.h)
+// from a profile of the units that ran and the files they are of, with the translator of the guest's
+// instruction set and the target's (engine/aot/aot.h).
 //
-//   vmia-aot-build -o IMAGE [-p PROFILE]... [--cpu BASELINE] [--window MODE] (--root DIR | FILE...)
+//   vmia-aot-build -o OUT [--target ARCH] [--guest ARCH] [-p PROFILE]... [--cpu BASELINE] [--window MODE]
+//                  (--root DIR | FILE...)
 //
-//   -o IMAGE         the image to write
-//   -p PROFILE       a profile (shadow_aot_profile_format: what an engine ran, aarch64_shadow_profile);
-//                    several are joined. Default: the standard input
-//   --cpu BASELINE   the CPU baseline the guest is held to (armv8, armv8-crypto, armv8-crypto-lse,
-//                    ...), on a device that has all of it; default: none held, as an engine without
-//                    a CPU model translates (the engine tests)
-//   --window MODE    the guest window the code runs in: none, linear, linear4g (default: linear4g,
-//                    a guest process's window on a device), chunked:SHIFT
+//   -o OUT           the image to write; an image of modules (WebAssembly) writes its modules into the
+//                    directory OUT.d, each as HEX.wasm, HEX its SHA-256
+//   --target ARCH    what the code runs on: aarch64 (default)
+//   --guest ARCH     the guest's instruction set: x86_64 for wasm32, else the target's (default)
+//   -p PROFILE       a profile (shadow_aot_profile_format: what an engine or the WebAssembly worker
+//                    ran); several are joined. Default: the standard input
+//   --cpu BASELINE   the CPU baseline the guest is held to (aarch64: armv8, armv8-crypto, ..., on a
+//                    device that has all of it, default none held)
+//   --window MODE    aarch64: the guest window the code runs in: none, linear, linear4g (default: a
+//                    guest process's window on a device), chunked:SHIFT
 //   --root DIR       the files are those under DIR (a base image's root, as packaged); or the FILEs
+//
+// Translators (guest on target): aarch64 on aarch64, the shadow translator (aarch64_shadow_aot).
 //
 // A file is matched to the profile's regions by its content (size and SHA-256), wherever it is:
 // a file that changed since the profile was made matches nothing, and its units are left out.
-// Prints what it built. Runs on any host: the translator is a library of the build machine.
+// Prints what it built. Runs on any host: the translators are a library of the build machine.
 //
 // Exit status: 0, 1 when nothing could be built (a profile that is not one, no file, no memory),
 // 2 for a command line it does not understand.
 
-#include "arch/aarch64/insn_isa.h"
-#include "arch/aarch64/shadow_emit.h"
 #include "core/util/sha256.h"
+#include "engine/aot/aot.h"
+#include "engine/aot/ir_wasm.h"
 #include "engine/shadow/aarch64_aot.h"
 #include "engine/shadow/share_aot.h"
 
@@ -43,9 +49,22 @@ void aarch64_shadow_learn_trampoline(void) { abort(); }
 void aarch64_shadow_syscall_trampoline(void) { abort(); }
 void aarch64_shadow_trap_trampoline(void) { abort(); }
 
+static const AotTranslator *const translators[] = {&aarch64_shadow_aot, &x86_64_wasm_aot};
+
+static const struct {
+    const char *name;
+    unsigned arch;
+} arches[] = {{"x86_64", SHADOW_ARCH_X86_64}, {"aarch64", SHADOW_ARCH_AARCH64}, {"wasm32", SHADOW_ARCH_WASM32}};
+
+static unsigned arch_named(const char *name) {
+    for (size_t i = 0; i < sizeof(arches) / sizeof(arches[0]); ++i)
+        if (!strcmp(arches[i].name, name)) return arches[i].arch;
+    return 0;
+}
+
 static void usage(void) {
-    fprintf(stderr, "usage: vmia-aot-build -o IMAGE [-p PROFILE]... [--cpu BASELINE] [--window MODE] "
-                    "(--root DIR | FILE...)\n");
+    fprintf(stderr, "usage: vmia-aot-build -o OUT [--target ARCH] [--guest ARCH] [-p PROFILE]... [--cpu BASELINE] "
+                    "[--window MODE] (--root DIR | FILE...)\n");
     exit(2);
 }
 
@@ -67,7 +86,7 @@ static char *read_all(FILE *in, size_t *size) {
 // The profile's units, and the regions they are of (each once).
 static ShadowAotProfileUnit *units;
 static size_t unit_count;
-static AArch64AotRegion *regions;
+static AotRegion *regions;
 static size_t region_count;
 static unsigned char **region_bytes; // NULL until a file of its content is found
 
@@ -101,12 +120,12 @@ static int collect_regions(void) {
         size_t r = 0;
         while (r < region_count && !same_region(&regions[r].key, &units[i].key)) ++r;
         if (r < region_count) continue;
-        AArch64AotRegion *grown = realloc(regions, (region_count + 1) * sizeof(*grown));
+        AotRegion *grown = realloc(regions, (region_count + 1) * sizeof(*grown));
         unsigned char **bytes = realloc(region_bytes, (region_count + 1) * sizeof(*bytes));
         if (grown) regions = grown;
         if (bytes) region_bytes = bytes;
         if (!grown || !bytes) return -1;
-        regions[region_count] = (AArch64AotRegion){.key = units[i].key};
+        regions[region_count] = (AotRegion){.key = units[i].key};
         region_bytes[region_count++] = NULL;
     }
     return 0;
@@ -171,16 +190,57 @@ static void walk(const char *dir, int depth) {
     closedir(d);
 }
 
+static int write_file(const char *path, const unsigned char *bytes, size_t size) {
+    FILE *file = fopen(path, "wb");
+    if (!file || fwrite(bytes, 1, size, file) != size || fclose(file)) {
+        fprintf(stderr, "vmia-aot-build: %s: %s\n", path, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+// The modules of `out` into the directory OUT.d, each named by its SHA-256.
+static int write_modules(const char *out_path, const AotOutput *out) {
+    size_t length = strlen(out_path) + 3 + 64 + 6;
+    char *path = malloc(length);
+    if (!path) return -1;
+    snprintf(path, length, "%s.d", out_path);
+    if (mkdir(path, 0777) && errno != EEXIST) {
+        fprintf(stderr, "vmia-aot-build: %s: %s\n", path, strerror(errno));
+        free(path);
+        return -1;
+    }
+    for (size_t m = 0; m < out->module_count; ++m) {
+        char *name = path + strlen(out_path) + 2;
+        *name++ = '/';
+        for (int b = 0; b < 32; ++b) snprintf(name + 2 * b, 3, "%02x", out->modules[m].sha256[b]);
+        memcpy(name + 64, ".wasm", 6);
+        if (write_file(path, out->modules[m].bytes, out->modules[m].size)) {
+            free(path);
+            return -1;
+        }
+        path[strlen(out_path) + 2] = 0;
+    }
+    free(path);
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    const char *out = NULL, *root = NULL, *cpu_name = NULL;
-    AArch64AotTarget target = {.window = AARCH64_WINDOW_LINEAR_4G};
+    const char *out = NULL, *root = NULL;
+    AotOptions options = {0};
+    unsigned target = SHADOW_ARCH_AARCH64, guest = 0;
     int profiles = 0, first_file = argc;
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
         if (!strcmp(arg, "-o") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(arg, "--root") && i + 1 < argc) root = argv[++i];
-        else if (!strcmp(arg, "--cpu") && i + 1 < argc) cpu_name = argv[++i];
-        else if (!strcmp(arg, "-p") && i + 1 < argc) {
+        else if (!strcmp(arg, "--cpu") && i + 1 < argc) options.cpu = argv[++i];
+        else if (!strcmp(arg, "--window") && i + 1 < argc) options.window = argv[++i];
+        else if (!strcmp(arg, "--target") && i + 1 < argc) {
+            if (!(target = arch_named(argv[++i]))) usage();
+        } else if (!strcmp(arg, "--guest") && i + 1 < argc) {
+            if (!(guest = arch_named(argv[++i]))) usage();
+        } else if (!strcmp(arg, "-p") && i + 1 < argc) {
             const char *name = argv[++i];
             FILE *in = fopen(name, "r");
             if (!in) {
@@ -191,18 +251,6 @@ int main(int argc, char **argv) {
             fclose(in);
             if (bad) return 1;
             ++profiles;
-        } else if (!strcmp(arg, "--window") && i + 1 < argc) {
-            const char *mode = argv[++i];
-            if (!strcmp(mode, "none")) target.window = AARCH64_WINDOW_NONE;
-            else if (!strcmp(mode, "linear")) target.window = AARCH64_WINDOW_LINEAR;
-            else if (!strcmp(mode, "linear4g")) target.window = AARCH64_WINDOW_LINEAR_4G;
-            else if (!strncmp(mode, "chunked:", 8)) {
-                char *end;
-                unsigned long shift = strtoul(mode + 8, &end, 10);
-                if (*end || shift < 12 || shift > 32) usage();
-                target.window = AARCH64_WINDOW_CHUNKED;
-                target.window_shift = (unsigned)shift;
-            } else usage();
         } else if (arg[0] == '-') usage();
         else {
             first_file = i;
@@ -210,24 +258,17 @@ int main(int argc, char **argv) {
         }
     }
     if (!out || (!root && first_file == argc) || (root && first_file != argc)) usage();
-    if (!profiles && read_profile(stdin, "standard input")) return 1;
-
-    GuestCpuModel cpu;
-    GuestIsaPolicy isa;
-    if (cpu_name) {
-        int baseline = guest_cpu_baseline_parse(aarch64_isa_translator.machine, cpu_name);
-        // A device with the whole baseline (none emulated): the policy the engine has there.
-        const char *wrong = baseline < 0 ? "not a baseline"
-                                         : guest_cpu_model_init(&cpu, aarch64_isa_translator.machine,
-                                                                (GuestCpuBaseline)baseline, NULL, NULL);
-        if (wrong || baseline == GUEST_CPU_HOST) {
-            fprintf(stderr, "vmia-aot-build: --cpu %s: %s\n", cpu_name, wrong ? wrong : "not a named baseline");
-            return 2;
-        }
-        guest_isa_policy_init(&isa, &cpu, NULL, &aarch64_isa_translator);
-        target.cpu = &cpu;
-        target.isa = &isa;
+    if (!guest) guest = target == SHADOW_ARCH_WASM32 ? SHADOW_ARCH_X86_64 : target;
+    // The translator of (guest, target).
+    const AotTranslator *translator = NULL;
+    for (size_t t = 0; t < sizeof(translators) / sizeof(translators[0]); ++t)
+        if (shadow_translator_guest(translators[t]->id) == guest && shadow_translator_target(translators[t]->id) == target)
+            translator = translators[t];
+    if (!translator) {
+        fprintf(stderr, "vmia-aot-build: no translator of that guest for that target\n");
+        return 2;
     }
+    if (!profiles && read_profile(stdin, "standard input")) return 1;
 
     if (collect_regions()) return 1;
     if (root) walk(root, 0);
@@ -243,24 +284,22 @@ int main(int argc, char **argv) {
     for (size_t r = 0; r < region_count; ++r)
         if (region_bytes[r]) regions[kept++] = regions[r];
 
-    unsigned char *image;
-    size_t size;
-    AArch64AotStats stats;
-    const char *why;
-    if (aarch64_aot_build(&target, regions, kept, units, unit_count, &image, &size, &stats, &why)) {
-        fprintf(stderr, "vmia-aot-build: %s\n", why);
-        return 1;
+    AotOutput made = {0};
+    AotStats stats = {0};
+    const char *why = NULL;
+    int built = translator->build(&options, regions, kept, units, unit_count, &made, &stats, &why);
+    if (built != AOT_BUILT) {
+        fprintf(stderr, "vmia-aot-build: %s: %s\n", translator->name, why ? why : "failed");
+        return built == AOT_BAD_OPTION ? 2 : 1;
     }
-    FILE *file = fopen(out, "wb");
-    if (!file || fwrite(image, 1, size, file) != size || fclose(file)) {
-        fprintf(stderr, "vmia-aot-build: %s: %s\n", out, strerror(errno));
-        return 1;
-    }
-    printf("vmia-aot-build: %s: %zu of %zu regions found in %zu files; %zu units, %zu translated, %zu refused, "
-           "%zu of no file found; %zu of %zu direct branches out linked; %zu bytes of code, %zu bytes\n",
-           out, found, region_count, files_matched, stats.units, stats.translated, stats.refused, stats.missing,
-           stats.linked, stats.exits, stats.code_bytes, size);
-    free(image);
+    if (write_file(out, made.image, made.image_size) || (made.module_count && write_modules(out, &made))) return 1;
+    printf("vmia-aot-build: %s: %s: %zu of %zu regions found in %zu files; %zu units, %zu translated, %zu refused, "
+           "%zu of no file found; %zu of %zu direct branches out linked; %zu bytes of code, %zu bytes",
+           out, translator->name, found, region_count, files_matched, stats.units, stats.translated, stats.refused,
+           stats.missing, stats.linked, stats.exits, stats.code_bytes, made.image_size);
+    if (made.module_count) printf(", %zu modules in %s.d", made.module_count, out);
+    printf("\n");
+    aot_output_destroy(&made);
     for (size_t r = 0; r < region_count; ++r) free(region_bytes[r]);
     free(region_bytes);
     free(regions);

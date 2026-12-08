@@ -169,7 +169,17 @@ static void test_run_image(void) {
     CHECK_EQ(spec->argv.count, 3);
     CHECK_STR(spec->argv.items[0], "sh");
     CHECK_STR(spec->argv.items[2], "echo hi");
+    CHECK(!spec->tty_cols && !spec->tty_rows);
     done(&line);
+
+    // The size of the terminal vmia makes.
+    line = parse("run", "-t", "--tty-size", "132x43", "alpine", "sh", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK(line.command.spec.tty && line.command.spec.tty_cols == 132 && line.command.spec.tty_rows == 43);
+    done(&line);
+    CHECK_REFUSED(parse("run", "--tty-size", "80", "alpine", NULL), "--tty-size");
+    CHECK_REFUSED(parse("run", "--tty-size", "0x24", "alpine", NULL), "--tty-size");
+    CHECK_REFUSED(parse("run", "--tty-size", "80x24x", "alpine", NULL), "--tty-size");
 
     // An image alone runs its default command.
     line = parse("run", "alpine", NULL);
@@ -366,9 +376,11 @@ static const char *const two_sandboxes[] = {"appcontainer", "none", NULL};
 // A host with nothing a host may lack, and one with all of it.
 static const RunHost bare_host = {.platform = "linux/amd64", .sandboxes = one_sandbox};
 static const RunHost snapshot_host = {.platform = "linux/amd64", .sandboxes = one_sandbox, .snapshot = true};
+// A host with images by name (the WebAssembly host's, which its embedder hands it).
+static const RunHost image_host = {.platform = "linux/amd64", .sandboxes = one_sandbox, .images = true, .snapshot = true};
 static const RunHost full_host = {
     .platform = "linux/amd64", .sandboxes = two_sandboxes, .empty_root = true, .pack_root = true,
-    .cache_policy = true, .publish = true, .detach = true, .gui = true, .audio = true, .serial = true,
+    .cache_policy = true, .publish = true, .names = true, .detach = true, .gui = true, .audio = true, .serial = true,
     .snapshot = true,
 };
 
@@ -409,6 +421,8 @@ static void test_host(void) {
                "vmia restore: is not available on this host yet");
     // What a host may lack is refused by the setting's name, the same on every host.
     CHECK_HOST(parse("run", "-d", "--root", "/srv", "/bin/true", NULL), &bare_host, "-d: is not available on this host yet");
+    CHECK_HOST(parse("run", "--name", "app", "--root", "/srv", "/bin/true", NULL), &bare_host, "--name: is not available");
+    CHECK_HOST(parse("run", "--name", "app", "--root", "/srv", "/bin/true", NULL), &full_host, "");
     CHECK_HOST(parse("run", "-p", "80:80", "--root", "/srv", "/bin/true", NULL), &bare_host, "-p: is not available");
     CHECK_HOST(parse("run", "--gui", "--root", "/srv", "/bin/true", NULL), &bare_host, "--gui: is not available");
     CHECK_HOST(parse("run", "--audio", "--root", "/srv", "/bin/true", NULL), &bare_host, "--audio: is not available");
@@ -425,10 +439,14 @@ static void test_host(void) {
     CHECK_HOST(parse("run", "-d", "-p", "80:80", "--gui", "--audio", "--serial", "COM7", "/dev/ttyUSB0", "--sandbox",
                      "appcontainer", "-v", "/data:/d:cache=trust", "--root", "/srv:cache=none", "/bin/true", NULL),
                &full_host, "");
-    // The root: a directory everywhere; the empty one where the host has it; no image yet.
+    // The root: a directory everywhere; the empty one where the host has it; an image by name where
+    // the host has images.
     CHECK_HOST(parse("run", "scratch", "/t/program", NULL), &full_host, "");
     CHECK_HOST(parse("run", "scratch", "/t/program", NULL), &bare_host, "scratch: this vmia carries no images yet");
     CHECK_HOST(parse("run", "alpine", "/bin/true", NULL), &full_host, "alpine: this vmia carries no images yet");
+    CHECK_HOST(parse("run", "alpine", "/bin/true", NULL), &image_host, "");
+    CHECK_HOST(parse("run", "alpine", NULL), &image_host, "name the program");
+    CHECK_HOST(parse("restore", "app.snap", NULL), &image_host, "a restore needs the root");
     CHECK_HOST(parse("restore", "app.snap", NULL), &full_host, "");
     CHECK_HOST(parse("restore", "app.snap", NULL), &snapshot_host, "a restore needs the root");
     // A rootfs pack where the host has it: changes in memory, :ro alone, or --upper over it, :ro or

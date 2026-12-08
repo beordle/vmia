@@ -30,6 +30,9 @@ typedef struct {
     // process table alone, or as a host process of its own; the thread is the parent's again.
     // With KSYS_LOCK_ALL held. Returns what the parent's clone returns.
     int64_t (*vfork_end)(struct KernelTask *task, int32_t status);
+    // Optional: the guest process `process` ends of `signal` (kernel_thread_die), before it does,
+    // for what follows it from outside (a debugger's session, engine/shadow/gdb_rsp.h).
+    void (*dying)(const struct KernelProcess *process, int signal);
 } KernelThreadHost;
 
 // Whether `process` ends alone: a guest process of the host process other than its root.
@@ -41,10 +44,11 @@ _Noreturn void kernel_thread_die(const KernelThreadHost *host, struct KernelTask
 
 // The end of `task`'s system call `call`, which the dispatcher answered with `result` and its
 // locks held. A vfork child that exits ends; the call's restart and signals are delivered into
-// call->regs, unless `replaced` (an execve that loaded a new program, whose registers are fresh);
-// the thread or process ends when the call ended it. Returns with no locks held.
+// call->regs (a successful execve's: the new program's entry state, which the host put there as it
+// replaced the image, core/task/execve.h); the thread or process ends when the call ended it.
+// Returns with no locks held.
 void kernel_thread_syscall_end(const KernelThreadHost *host, struct KernelTask *task, const GuestSyscall *call,
-                               GuestSyscallResult result, int replaced);
+                               GuestSyscallResult result);
 
 // A safe point of `task`, with its guest registers in `regs`: its pending signals delivered, or
 // the signal of `fault` (NULL: none); its end, when another thread's execve or a signal's

@@ -1,7 +1,8 @@
 #include "core/task/seccomp.h"
 #include "core/task/observe.h"
+#include "core/task/ptrace.h"
 #include "abi/guest_abi.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
@@ -294,6 +295,9 @@ int kernel_seccomp_check(KernelTask *task, GuestMachine machine, const GuestSysc
     // A concurrent TSYNC can only replace this node with a descendant that keeps it alive.
     KernelSeccompFilter *filter = atomic_load_explicit(&task->seccomp, memory_order_acquire);
     if (!filter) return 0;
+    // A call its tracer let run again: the filters' second look, or none once they let it run.
+    KernelPtraceFilters look = kernel_ptrace_filters(task);
+    if (look == KERNEL_PTRACE_FILTERS_PASSED) return 0;
     FilterInput input = {
         .nr = (int32_t)call->number,
         .arch = machine == GUEST_AARCH64 ? UINT32_C(0xc00000b7) : UINT32_C(0xc000003e),
@@ -314,7 +318,12 @@ int kernel_seccomp_check(KernelTask *task, GuestMachine machine, const GuestSysc
     case ERRNO:
         *result = (GuestSyscallResult){.value = -(int64_t)(data > MAX_ERRNO ? MAX_ERRNO : data)};
         return 1;
-    case TRACE: case USER_NOTIF:
+    case TRACE:
+        if (look == KERNEL_PTRACE_FILTERS_AGAIN) return 0; // as its tracer left it (recheck_after_trace)
+        kernel_ptrace_seccomp(task, data);
+        *result = (GuestSyscallResult){.value = -LINUX_ENOSYS};
+        return 1;
+    case USER_NOTIF:
         *result = (GuestSyscallResult){.value = -LINUX_ENOSYS};
         return 1;
     case TRAP:

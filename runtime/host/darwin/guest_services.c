@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <time.h>
 
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 
 // Darwin's signal of each Linux signal below the real-time ones; SIGSTKFLT and SIGPWR have none.
 static const int darwin_signals[32] = {

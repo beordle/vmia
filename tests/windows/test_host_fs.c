@@ -4,7 +4,7 @@
 
 #include "../core/check.h"
 #include "abi_wire.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/fd/file_lock.h"
 #include "core/fd/sys_file.h"
 #include "core/task/sys_signal.h"

@@ -1,25 +1,18 @@
-#define _DARWIN_C_SOURCE
+// The Wayland compositor's protocol (wayland.h): its clients' objects and requests, and what it
+// asks of the display (HostDisplayHal) and of where it runs (WaylandIo). No host's headers: the
+// same code serves a host's sockets (wayland_posix.c) and the instance's own (refactor/40-display.md).
 #define _POSIX_C_SOURCE 200809L
 
 #include "wayland.h"
 
-#include <errno.h>
-#include <fcntl.h>
 #include <math.h>
-#include <poll.h>
-#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/mman.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
 #include <time.h>
-#include <unistd.h>
 
 // ============================================================================
 // Minimal US-QWERTY XKB keymap sent via wl_keyboard.keymap
@@ -169,8 +162,8 @@ typedef enum {
 typedef struct WlClient WlClient;
 
 typedef struct {
-    int fd;
-    void *mapped;
+    int64_t file;       // WaylandIo's
+    const void *mapped; // its view, NULL for none
     size_t size;
     int refcount;
 } WlShmPool;
@@ -203,6 +196,7 @@ typedef struct {
     int is_popup;
     int is_csd;
     int maximized;
+    int fullscreen; // xdg_toplevel.set_fullscreen: configured to the screen's size
     int activated;
     int minimized;
     int minimize_on_map;
@@ -251,7 +245,7 @@ typedef struct {
 } WlDataSource;
 
 typedef struct {
-    int fd;
+    int64_t file; // the read end of the pipe a client writes its selection to, -1 for none
     char *buf;
     size_t len;
     size_t cap;
@@ -277,11 +271,11 @@ typedef struct {
 
 struct WlClient {
     WaylandCompositor *comp;
-    int fd;
+    int64_t conn; // WaylandIo's
     int dead;
     uint8_t in_buf[WL_BUF_CAP];
     size_t in_len;
-    int in_fds[WL_FD_QUEUE];
+    int64_t in_fds[WL_FD_QUEUE];
     size_t in_fd_head;
     size_t in_fd_count;
     uint8_t out_buf[WL_BUF_CAP];
@@ -334,21 +328,17 @@ typedef struct {
 } HostEvent;
 
 struct WaylandCompositor {
-    char socket_path[256];
-    int listen_fd;
-    int wake_pipe[2];
-    int stop;
+    WaylandIo io;
     int legacy_wine_popups;
     HostDisplayHal hal;
     WlClient *clients[WL_MAX_CLIENTS];
     uint32_t next_win_id;
     uint32_t next_serial;
     uint32_t next_server_id;
-    int keymap_fd;
+    int64_t keymap_fd; // WaylandIo's file of kUsQwertyKeymap, -1 for none
     uint32_t keymap_size;
     WlClipRead clip_read;
 
-    pthread_mutex_t ev_lock;
     HostEvent ev_queue[WL_EVENT_QUEUE];
     size_t ev_head;
     size_t ev_count;
@@ -372,17 +362,12 @@ static int32_t wl_fixed(double v) {
     return (int32_t)llround(v * 256.0);
 }
 
-static int create_keymap_fd(uint32_t *out_size) {
-    char tmpl[] = "/tmp/vmia-xkb.XXXXXX";
-    int fd = mkstemp(tmpl);
-    if (fd < 0) return -1;
-    unlink(tmpl);
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
+static int64_t create_keymap_fd(const WaylandIo *io, uint32_t *out_size) {
     size_t len = sizeof(kUsQwertyKeymap); // includes trailing NUL as required by XKB_V1
-    ssize_t wr = write(fd, kUsQwertyKeymap, len);
-    if (wr != (ssize_t)len) { close(fd); return -1; }
+    int64_t file = io->memory_file(io->ctx, kUsQwertyKeymap, len);
+    if (file < 0) return -1;
     *out_size = (uint32_t)len;
-    return fd;
+    return file;
 }
 
 // ============================================================================
@@ -441,16 +426,15 @@ static void msg_finish(WlMsg *m) {
 }
 
 static void client_flush(WlClient *c) {
+    const WaylandIo *io = &c->comp->io;
     while (c->out_len > 0 && !c->dead) {
-        ssize_t n = send(c->fd, c->out_buf, c->out_len, MSG_DONTWAIT);
+        int64_t n = io->send(io->ctx, c->conn, c->out_buf, c->out_len, NULL, 0);
         if (n > 0) {
             if ((size_t)n < c->out_len)
                 memmove(c->out_buf, c->out_buf + n, c->out_len - (size_t)n);
             c->out_len -= (size_t)n;
-        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        } else if (n == WAYLAND_IO_AGAIN) {
             break;
-        } else if (n < 0 && errno == EINTR) {
-            continue;
         } else {
             c->dead = 1;
             break;
@@ -469,30 +453,13 @@ static void client_send(WlClient *c, WlMsg *m) {
     c->out_len += m->len;
 }
 
-static void client_send_with_fd(WlClient *c, WlMsg *m, int send_fd) {
+static void client_send_with_fd(WlClient *c, WlMsg *m, int64_t send_fd) {
     msg_finish(m);
     if (c->dead) return;
     client_flush(c);
-    struct iovec iov = {.iov_base = m->data, .iov_len = m->len};
-    union {
-        struct cmsghdr hdr;
-        char buf[CMSG_SPACE(sizeof(int))];
-    } ctrl;
-    memset(&ctrl, 0, sizeof(ctrl));
-    struct msghdr hdr = {0};
-    hdr.msg_iov = &iov;
-    hdr.msg_iovlen = 1;
-    hdr.msg_control = ctrl.buf;
-    hdr.msg_controllen = sizeof(ctrl.buf);
-    struct cmsghdr *cm = CMSG_FIRSTHDR(&hdr);
-    cm->cmsg_level = SOL_SOCKET;
-    cm->cmsg_type = SCM_RIGHTS;
-    cm->cmsg_len = CMSG_LEN(sizeof(int));
-    memcpy(CMSG_DATA(cm), &send_fd, sizeof(int));
-    hdr.msg_controllen = cm->cmsg_len;
-    ssize_t n;
-    do { n = sendmsg(c->fd, &hdr, 0); } while (n < 0 && errno == EINTR);
-    if (n != (ssize_t)m->len) c->dead = 1;
+    const WaylandIo *io = &c->comp->io;
+    int64_t n = c->out_len ? -1 : io->send(io->ctx, c->conn, m->data, m->len, &send_fd, 1);
+    if (n != (int64_t)m->len) c->dead = 1;
 }
 
 // ============================================================================
@@ -537,21 +504,21 @@ static WlObject *obj_add(WlClient *c, uint32_t id, WlObjKind kind, uint32_t vers
     return o;
 }
 
-static void shm_pool_unref(WlShmPool *p) {
+static void shm_pool_unref(WaylandCompositor *comp, WlShmPool *p) {
     if (!p) return;
     if (--p->refcount > 0) return;
-    if (p->mapped && p->mapped != MAP_FAILED) munmap(p->mapped, p->size);
-    if (p->fd >= 0) close(p->fd);
+    if (p->mapped) comp->io.unmap(comp->io.ctx, p->mapped, p->size);
+    if (p->file >= 0) comp->io.close(comp->io.ctx, p->file);
     free(p);
 }
 
 static void obj_destroy_data(WlClient *c, WlObject *o) {
     if (!o) return;
     if (o->kind == OBJ_SHM_POOL) {
-        shm_pool_unref(o->data);
+        shm_pool_unref(c->comp, o->data);
     } else if (o->kind == OBJ_BUFFER) {
         WlBuffer *b = o->data;
-        if (b) { shm_pool_unref(b->pool); free(b); }
+        if (b) { shm_pool_unref(c->comp, b->pool); free(b); }
     } else if (o->kind == OBJ_SURFACE) {
         WlSurface *s = o->data;
         if (s) {
@@ -625,9 +592,9 @@ static void obj_remove(WlClient *c, uint32_t id, int notify_client) {
     }
 }
 
-static int client_pop_fd(WlClient *c) {
+static int64_t client_pop_fd(WlClient *c) {
     if (c->in_fd_count == 0) return -1;
-    int fd = c->in_fds[c->in_fd_head];
+    int64_t fd = c->in_fds[c->in_fd_head];
     c->in_fd_head = (c->in_fd_head + 1) % WL_FD_QUEUE;
     c->in_fd_count--;
     return fd;
@@ -687,16 +654,24 @@ static void send_callback_done(WlClient *c, uint32_t cb_id, uint32_t data) {
     obj_remove(c, cb_id, 1);
 }
 
+static void screen_size(const WaylandCompositor *comp, int32_t *width, int32_t *height) {
+    *width = 1920, *height = 1080;
+    if (comp->hal.get_screen_size) comp->hal.get_screen_size(comp->hal.ctx, width, height);
+}
+
 static uint32_t send_xdg_configure(WlClient *c, WlSurface *s, int32_t width, int32_t height,
                                    int activated, int maximized, int resizing) {
     if (s->xdg_toplevel_id) {
+        // A fullscreen window has the screen, whatever else it is asked to be.
+        if (s->fullscreen) screen_size(c->comp, &width, &height);
         WlMsg m;
         msg_begin(&m, s->xdg_toplevel_id, 0); // xdg_toplevel.configure
         msg_i32(&m, width);
         msg_i32(&m, height);
-        uint32_t states[3];
+        uint32_t states[4];
         size_t sc = 0;
         if (maximized) states[sc++] = 1; // XDG_TOPLEVEL_STATE_MAXIMIZED = 1
+        if (s->fullscreen) states[sc++] = 2; // XDG_TOPLEVEL_STATE_FULLSCREEN = 2
         if (resizing)  states[sc++] = 3; // XDG_TOPLEVEL_STATE_RESIZING = 3
         if (activated) states[sc++] = 4; // XDG_TOPLEVEL_STATE_ACTIVATED = 4
         msg_array(&m, states, sc * sizeof(uint32_t));
@@ -722,14 +697,10 @@ static uint32_t send_xdg_configure(WlClient *c, WlSurface *s, int32_t width, int
     return serial;
 }
 
-static int wl_debug_enabled(void) {
-    static int cached = -1;
-    if (cached < 0) {
-        const char *e = getenv("VMIA_WL_DEBUG");
-        cached = (e && strcmp(e, "1") == 0) ? 1 : 0;
-    }
-    return cached;
-}
+// WaylandOptions.debug of the compositor made last: a trace on stderr.
+static int wl_debug;
+
+static int wl_debug_enabled(void) { return wl_debug; }
 
 static void send_registry_globals(WlClient *c, uint32_t reg_id) {
     static const struct { uint32_t name; const char *iface; uint32_t ver; } globals[] = {
@@ -928,7 +899,7 @@ static void surface_commit(WlClient *c, WlSurface *s) {
             // A client may commit a cursor buffer before assigning its cursor role.
             if (target && root && !root->minimized && (child_window || target->xdg_toplevel_id || target->xdg_popup_id) &&
                 (!(child_window || target->is_popup) || popup.parent_id) &&
-                !s->is_cursor && !target->is_cursor && pool && pool->mapped && pool->mapped != MAP_FAILED &&
+                !s->is_cursor && !target->is_cursor && pool && pool->mapped &&
                 buf->width > 0 && buf->height > 0 && buf->stride >= (int64_t)buf->width * 4 &&
                 buf->offset >= 0 && (size_t)buf->offset <= pool->size &&
                 (size_t)buf->height <= (pool->size - (size_t)buf->offset) / (size_t)buf->stride &&
@@ -972,13 +943,18 @@ static void surface_commit(WlClient *c, WlSurface *s) {
                 }
                 if (target->has_window && c->comp->hal.win_present_argb) {
                     if (target == s || (logical_w >= target->width / 2 && logical_h >= target->height / 2)) {
-                        const uint8_t *pixels = (const uint8_t *)pool->mapped + buf->offset +
-                            (size_t)region.y * (size_t)buf->stride + (size_t)region.x * 4;
+                        size_t first = (size_t)buf->offset + (size_t)region.y * (size_t)buf->stride;
+                        const WaylandIo *io = &c->comp->io;
+                        if (io->fetch)
+                            io->fetch(io->ctx, pool->file, first, (size_t)region.height * (size_t)buf->stride);
+                        const uint8_t *pixels = (const uint8_t *)pool->mapped + first + (size_t)region.x * 4;
                         int has_alpha = (buf->format == 0); // ARGB8888=0, XRGB8888=1
                         c->comp->hal.win_present_argb(c->comp->hal.ctx, target->win_id, pixels,
                                                       region.width, region.height, buf->stride, scale, has_alpha);
                     }
                 }
+                if (mapped && target->fullscreen && c->comp->hal.win_set_fullscreen)
+                    c->comp->hal.win_set_fullscreen(c->comp->hal.ctx, target->win_id, 1);
                 if (mapped && target->maximized && c->comp->hal.win_set_maximized)
                     c->comp->hal.win_set_maximized(c->comp->hal.ctx, target->win_id, 1);
                 if (mapped && target->minimize_on_map && c->comp->hal.win_minimize) {
@@ -1027,8 +1003,8 @@ static void surface_commit(WlClient *c, WlSurface *s) {
     }
 }
 
-static void clip_read_reset(WlClipRead *cr) {
-    if (cr->fd >= 0) { close(cr->fd); cr->fd = -1; }
+static void clip_read_reset(WaylandCompositor *comp, WlClipRead *cr) {
+    if (cr->file >= 0) { comp->io.close(comp->io.ctx, cr->file); cr->file = -1; }
     free(cr->buf);
     cr->buf = NULL;
     cr->len = 0;
@@ -1080,7 +1056,7 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
         return;
     }
     if (wl_debug_enabled() && o->kind != OBJ_DISPLAY && o->kind != OBJ_REGISTRY)
-        fprintf(stderr, "[wl] req fd=%d obj=%u kind=%d op=%u len=%zu\n", c->fd, obj_id, (int)o->kind, opcode, len);
+        fprintf(stderr, "[wl] req conn=%lld obj=%u kind=%d op=%u len=%zu\n", (long long)c->conn, obj_id, (int)o->kind, opcode, len);
     WlReader r = {.p = payload, .end = payload + len};
 
     switch (o->kind) {
@@ -1125,9 +1101,8 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             } else if (!strcmp(iface, "wl_output")) {
                 obj_add(c, new_id, OBJ_OUTPUT, ver, NULL);
                 if (c->output_count < 4) c->output_ids[c->output_count++] = new_id;
-                int32_t sw = 1920, sh = 1080;
-                if (c->comp->hal.get_screen_size)
-                    c->comp->hal.get_screen_size(c->comp->hal.ctx, &sw, &sh);
+                int32_t sw, sh;
+                screen_size(c->comp, &sw, &sh);
                 int32_t scale = c->comp->hal.get_scale ? c->comp->hal.get_scale(c->comp->hal.ctx) : 1;
                 WlMsg m;
                 msg_begin(&m, new_id, 0); // geometry
@@ -1189,20 +1164,21 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
         if (opcode == 0) { // create_pool(new_id, fd, int size)
             uint32_t pid;
             int32_t size;
-            int fd = client_pop_fd(c);
+            int64_t fd = client_pop_fd(c);
+            const WaylandIo *io = &c->comp->io;
             if (wl_debug_enabled())
-                fprintf(stderr, "[wl] create_pool id=%u fd=%d size=%d\n",
-                        (r.end - r.p >= 4) ? *(const uint32_t *)r.p : 0u, fd,
+                fprintf(stderr, "[wl] create_pool id=%u fd=%lld size=%d\n",
+                        (r.end - r.p >= 4) ? *(const uint32_t *)r.p : 0u, (long long)fd,
                         (r.end - r.p >= 8) ? *(const int32_t *)(r.p + 4) : -1);
             if (rd_u32(&r, &pid) || rd_i32(&r, &size) || fd < 0 || size <= 0) {
-                if (fd >= 0) close(fd);
+                if (fd >= 0) io->close(io->ctx, fd);
                 break;
             }
-            void *mapped = mmap(NULL, (size_t)size, PROT_READ, MAP_SHARED, fd, 0);
-            if (mapped == MAP_FAILED) { close(fd); break; }
+            const void *mapped = io->map(io->ctx, fd, (size_t)size);
+            if (!mapped) { io->close(io->ctx, fd); break; }
             WlShmPool *pool = calloc(1, sizeof(*pool));
-            if (!pool) { munmap(mapped, (size_t)size); close(fd); break; }
-            pool->fd = fd;
+            if (!pool) { io->unmap(io->ctx, mapped, (size_t)size); io->close(io->ctx, fd); break; }
+            pool->file = fd;
             pool->mapped = mapped;
             pool->size = (size_t)size;
             pool->refcount = 1;
@@ -1233,9 +1209,10 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
         } else if (opcode == 2) { // resize(int size)
             int32_t new_size;
             if (rd_i32(&r, &new_size) == 0 && pool && new_size > 0 && (size_t)new_size > pool->size) {
-                void *nm = mmap(NULL, (size_t)new_size, PROT_READ, MAP_SHARED, pool->fd, 0);
-                if (nm != MAP_FAILED) {
-                    munmap(pool->mapped, pool->size);
+                const WaylandIo *io = &c->comp->io;
+                const void *nm = io->map(io->ctx, pool->file, (size_t)new_size);
+                if (nm) {
+                    io->unmap(io->ctx, pool->mapped, pool->size);
                     pool->mapped = nm;
                     pool->size = (size_t)new_size;
                 }
@@ -1437,6 +1414,14 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             } else {
                 s->maximized = maximized;
                 if (s->xdg_configured) configure_toplevel(c, s, 0, 0);
+            }
+        } else if ((opcode == 11 || opcode == 12) && s) { // set_fullscreen(output) / unset_fullscreen
+            int fullscreen = opcode == 11;
+            if (s->fullscreen != fullscreen) {
+                s->fullscreen = fullscreen;
+                if (s->has_window && c->comp->hal.win_set_fullscreen)
+                    c->comp->hal.win_set_fullscreen(c->comp->hal.ctx, s->win_id, fullscreen);
+                if (s->xdg_configured && !s->minimized) configure_toplevel(c, s, 0, 0);
             }
         } else if (opcode == 13 && s && c->comp->hal.win_minimize) {
             if (s->has_window) {
@@ -1782,18 +1767,16 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                         }
                     }
                     if (chosen) {
-                        int pfd[2];
-                        if (pipe(pfd) == 0) {
-                            fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
-                            fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
-                            fcntl(pfd[0], F_SETFL, O_NONBLOCK);
-                            clip_read_reset(&c->comp->clip_read);
-                            c->comp->clip_read.fd = pfd[0];
+                        int64_t pfd[2];
+                        const WaylandIo *io = &c->comp->io;
+                        if (io->pipe(io->ctx, pfd) == 0) {
+                            clip_read_reset(c->comp, &c->comp->clip_read);
+                            c->comp->clip_read.file = pfd[0];
                             WlMsg m;
                             msg_begin(&m, src_id, 1); // wl_data_source.send(mime_type, fd)
                             msg_str(&m, chosen);
                             client_send_with_fd(c, &m, pfd[1]);
-                            close(pfd[1]);
+                            io->close(io->ctx, pfd[1]);
                         }
                     }
                 }
@@ -1818,7 +1801,8 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
     case OBJ_DATA_OFFER:
         if (opcode == 1) { // receive(string mime_type, fd)
             char mime[128];
-            int fd = client_pop_fd(c);
+            int64_t fd = client_pop_fd(c);
+            const WaylandIo *io = &c->comp->io;
             (void)rd_str(&r, mime, sizeof(mime));
             if (fd >= 0) {
                 if (c->comp->hal.clipboard_get_text) {
@@ -1827,15 +1811,14 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                     if (txt && len > 0) {
                         size_t off = 0;
                         while (off < len) {
-                            ssize_t wr = write(fd, txt + off, len - off);
+                            int64_t wr = io->write(io->ctx, fd, txt + off, len - off);
                             if (wr > 0) off += (size_t)wr;
-                            else if (wr < 0 && errno == EINTR) continue;
                             else break;
                         }
                     }
                     free(txt);
                 }
-                close(fd);
+                io->close(io->ctx, fd);
             }
         } else if (opcode == 2) { // destroy
             obj_remove(c, obj_id, 1);
@@ -1851,40 +1834,28 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
 // Client Socket I/O
 // ============================================================================
 
-static void client_read(WlClient *c) {
-    if (c->in_len >= sizeof(c->in_buf)) { c->dead = 1; return; }
-    struct iovec iov = {.iov_base = c->in_buf + c->in_len, .iov_len = sizeof(c->in_buf) - c->in_len};
-    char cbuf[CMSG_SPACE(sizeof(int) * 16)];
-    struct msghdr hdr = {0};
-    hdr.msg_iov = &iov;
-    hdr.msg_iovlen = 1;
-    hdr.msg_control = cbuf;
-    hdr.msg_controllen = sizeof(cbuf);
-
-    ssize_t n = recvmsg(c->fd, &hdr, MSG_DONTWAIT);
-    if (n <= 0) {
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
-        c->dead = 1;
-        return;
-    }
-    c->in_len += (size_t)n;
-
-    for (struct cmsghdr *cm = CMSG_FIRSTHDR(&hdr); cm; cm = CMSG_NXTHDR(&hdr, cm)) {
-        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
-            size_t count = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-            const int *fds = (const int *)CMSG_DATA(cm);
-            for (size_t i = 0; i < count; ++i) {
-                fcntl(fds[i], F_SETFD, FD_CLOEXEC);
-                if (c->in_fd_count < WL_FD_QUEUE) {
-                    size_t tail = (c->in_fd_head + c->in_fd_count) % WL_FD_QUEUE;
-                    c->in_fds[tail] = fds[i];
-                    c->in_fd_count++;
-                } else {
-                    close(fds[i]);
-                }
-            }
+// Reads what the client sent, once, and handles each whole request in it. 1 when it read something.
+static int client_read(WlClient *c) {
+    if (c->in_len >= sizeof(c->in_buf)) { c->dead = 1; return 0; }
+    const WaylandIo *io = &c->comp->io;
+    int64_t files[16];
+    size_t file_count = 0;
+    int64_t n = io->receive(io->ctx, c->conn, c->in_buf + c->in_len, sizeof(c->in_buf) - c->in_len, files, 16,
+                            &file_count);
+    for (size_t i = 0; i < file_count; ++i) {
+        if (c->in_fd_count < WL_FD_QUEUE) {
+            size_t tail = (c->in_fd_head + c->in_fd_count) % WL_FD_QUEUE;
+            c->in_fds[tail] = files[i];
+            c->in_fd_count++;
+        } else {
+            io->close(io->ctx, files[i]);
         }
     }
+    if (n <= 0) {
+        if (n != WAYLAND_IO_AGAIN) c->dead = 1;
+        return 0;
+    }
+    c->in_len += (size_t)n;
 
     size_t off = 0;
     while (off + 8 <= c->in_len && !c->dead) {
@@ -1903,13 +1874,15 @@ static void client_read(WlClient *c) {
         c->in_len -= off;
     }
     client_flush(c);
+    return 1;
 }
 
 static void client_destroy(WlClient *c) {
     if (!c) return;
-    while (c->in_fd_count > 0) close(client_pop_fd(c));
+    const WaylandIo *io = &c->comp->io;
+    while (c->in_fd_count > 0) io->close(io->ctx, client_pop_fd(c));
     for (size_t i = 0; i < c->object_count; ++i) obj_destroy_data(c, &c->objects[i]);
-    if (c->fd >= 0) close(c->fd);
+    if (c->conn >= 0) io->close(io->ctx, c->conn);
     free(c);
 }
 
@@ -2240,16 +2213,22 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
 // Thread-Safe Callback Pushers (invoked by Cocoa / Win32 UI thread)
 // ============================================================================
 
-// The wake pipe is non-blocking. A full pipe (EAGAIN) already holds an unread
-// wake-up, which is all the compositor thread needs, so only EINTR is retried.
+// The queue is the callers' and the runner's, which may be other threads (WaylandIo.lock).
 static void wake_compositor(WaylandCompositor *comp) {
-    char b = 1;
-    while (write(comp->wake_pipe[1], &b, 1) < 0 && errno == EINTR) {}
+    if (comp->io.wake) comp->io.wake(comp->io.ctx);
+}
+
+static void lock_events(WaylandCompositor *comp) {
+    if (comp->io.lock) comp->io.lock(comp->io.ctx);
+}
+
+static void unlock_events(WaylandCompositor *comp) {
+    if (comp->io.unlock) comp->io.unlock(comp->io.ctx);
 }
 
 static void push_event(WaylandCompositor *comp, const HostEvent *ev) {
     int need_wake = 1;
-    pthread_mutex_lock(&comp->ev_lock);
+    lock_events(comp);
     if (comp->ev_count > 0) {
         size_t last = (comp->ev_head + comp->ev_count - 1) % WL_EVENT_QUEUE;
         if (comp->ev_queue[last].kind == ev->kind && comp->ev_queue[last].win_id == ev->win_id) {
@@ -2268,7 +2247,7 @@ static void push_event(WaylandCompositor *comp, const HostEvent *ev) {
         comp->ev_queue[tail] = *ev;
         comp->ev_count++;
     }
-    pthread_mutex_unlock(&comp->ev_lock);
+    unlock_events(comp);
     if (need_wake) wake_compositor(comp);
 }
 
@@ -2342,46 +2321,18 @@ static void cb_clipboard_changed(void *ctx) {
 // Public Compositor API
 // ============================================================================
 
-WaylandCompositor *wayland_compositor_create(const char *socket_path, const HostDisplayHal *hal) {
-    if (!socket_path || !*socket_path || !hal) return NULL;
+WaylandCompositor *wayland_compositor_new(const HostDisplayHal *hal, const WaylandIo *io,
+                                          const WaylandOptions *options) {
+    if (!hal || !io) return NULL;
     WaylandCompositor *comp = calloc(1, sizeof(*comp));
     if (!comp) return NULL;
-    comp->listen_fd = -1;
-    comp->wake_pipe[0] = comp->wake_pipe[1] = -1;
-    comp->keymap_fd = -1;
-    comp->clip_read.fd = -1;
+    comp->io = *io;
     comp->hal = *hal;
-    const char *legacy_popups = getenv("VMIA_WINE_LEGACY_POPUPS");
-    comp->legacy_wine_popups = legacy_popups && !strcmp(legacy_popups, "1");
-    snprintf(comp->socket_path, sizeof(comp->socket_path), "%s", socket_path);
-    pthread_mutex_init(&comp->ev_lock, NULL);
-
-    if (pipe(comp->wake_pipe) != 0) goto fail;
-    fcntl(comp->wake_pipe[0], F_SETFD, FD_CLOEXEC);
-    fcntl(comp->wake_pipe[1], F_SETFD, FD_CLOEXEC);
-    fcntl(comp->wake_pipe[0], F_SETFL, O_NONBLOCK);
-    fcntl(comp->wake_pipe[1], F_SETFL, O_NONBLOCK);
-
-    comp->keymap_fd = create_keymap_fd(&comp->keymap_size);
-
-    comp->listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (comp->listen_fd < 0) goto fail;
-    fcntl(comp->listen_fd, F_SETFD, FD_CLOEXEC);
-    fcntl(comp->listen_fd, F_SETFL, O_NONBLOCK);
-
-    struct sockaddr_un addr = {.sun_family = AF_UNIX};
-    size_t slen = strlen(socket_path);
-    if (slen >= sizeof(addr.sun_path)) goto fail;
-    memcpy(addr.sun_path, socket_path, slen + 1);
-    unlink(socket_path);
-    if (bind(comp->listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) goto fail;
-    chmod(socket_path, 0700);
-    if (listen(comp->listen_fd, 16) != 0) goto fail;
+    comp->clip_read.file = -1;
+    comp->legacy_wine_popups = options && options->legacy_wine_popups;
+    wl_debug = options && options->debug;
+    comp->keymap_fd = create_keymap_fd(&comp->io, &comp->keymap_size);
     return comp;
-
-fail:
-    wayland_compositor_destroy(comp);
-    return NULL;
 }
 
 void wayland_compositor_callbacks(WaylandCompositor *comp, HostDisplayCallbacks *out) {
@@ -2402,39 +2353,26 @@ void wayland_compositor_callbacks(WaylandCompositor *comp, HostDisplayCallbacks 
     };
 }
 
-void wayland_compositor_stop(WaylandCompositor *comp) {
-    if (!comp) return;
-    comp->stop = 1;
-    if (comp->wake_pipe[1] >= 0) wake_compositor(comp);
-}
-
-static void accept_client(WaylandCompositor *comp) {
-    for (;;) {
-        int fd = accept(comp->listen_fd, NULL, NULL);
-        if (fd < 0) break;
-        fcntl(fd, F_SETFD, FD_CLOEXEC);
-        fcntl(fd, F_SETFL, O_NONBLOCK);
-#ifdef SO_NOSIGPIPE
-        int one = 1;
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
-        size_t slot = WL_MAX_CLIENTS;
-        for (size_t i = 0; i < WL_MAX_CLIENTS; ++i) {
-            if (!comp->clients[i]) { slot = i; break; }
-        }
-        if (slot == WL_MAX_CLIENTS) { close(fd); continue; }
-        WlClient *c = calloc(1, sizeof(*c));
-        if (!c) { close(fd); continue; }
-        c->comp = comp;
-        c->fd = fd;
-        obj_add(c, 1, OBJ_DISPLAY, 1, NULL);
-        comp->clients[slot] = c;
+int wayland_compositor_add_client(WaylandCompositor *comp, int64_t conn) {
+    size_t slot = WL_MAX_CLIENTS;
+    for (size_t i = 0; i < WL_MAX_CLIENTS; ++i) {
+        if (!comp->clients[i]) { slot = i; break; }
     }
+    WlClient *c = slot == WL_MAX_CLIENTS ? NULL : calloc(1, sizeof(*c));
+    if (!c) {
+        comp->io.close(comp->io.ctx, conn);
+        return -1;
+    }
+    c->comp = comp;
+    c->conn = conn;
+    obj_add(c, 1, OBJ_DISPLAY, 1, NULL);
+    comp->clients[slot] = c;
+    return 0;
 }
 
 static int flush_due_frame_callbacks(WaylandCompositor *comp) {
     uint32_t t = now_ms();
-    int min_wait = 50;
+    int min_wait = -1; // no frame callback pending
     for (size_t ci = 0; ci < WL_MAX_CLIENTS; ++ci) {
         WlClient *c = comp->clients[ci];
         if (!c || c->dead) continue;
@@ -2453,7 +2391,7 @@ static int flush_due_frame_callbacks(WaylandCompositor *comp) {
             } else {
                 int rem = (int)(8u - elapsed);
                 if (rem < 1) rem = 1;
-                if (rem < min_wait) min_wait = rem;
+                if (min_wait < 0 || rem < min_wait) min_wait = rem;
             }
         }
         if (sent) client_flush(c);
@@ -2463,117 +2401,86 @@ static int flush_due_frame_callbacks(WaylandCompositor *comp) {
 
 static void handle_clip_read(WaylandCompositor *comp) {
     WlClipRead *cr = &comp->clip_read;
-    if (cr->fd < 0) return;
+    if (cr->file < 0) return;
     for (;;) {
         if (cr->len + 4096 > cr->cap) {
             if (cr->cap >= 4u * 1024u * 1024u) {
                 if (comp->hal.clipboard_set_text && cr->len > 0)
                     comp->hal.clipboard_set_text(comp->hal.ctx, cr->buf, cr->len);
-                clip_read_reset(cr);
+                clip_read_reset(comp, cr);
                 return;
             }
             size_t ncap = cr->cap ? cr->cap * 2 : 8192;
             char *nb = realloc(cr->buf, ncap);
-            if (!nb) { clip_read_reset(cr); return; }
+            if (!nb) { clip_read_reset(comp, cr); return; }
             cr->buf = nb;
             cr->cap = ncap;
         }
-        ssize_t n = read(cr->fd, cr->buf + cr->len, cr->cap - cr->len);
+        int64_t n = comp->io.read(comp->io.ctx, cr->file, cr->buf + cr->len, cr->cap - cr->len);
         if (n > 0) {
             cr->len += (size_t)n;
         } else if (n == 0) {
             if (comp->hal.clipboard_set_text && cr->len > 0)
                 comp->hal.clipboard_set_text(comp->hal.ctx, cr->buf, cr->len);
-            clip_read_reset(cr);
+            clip_read_reset(comp, cr);
             return;
         } else {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) return;
-            clip_read_reset(cr);
+            if (n != WAYLAND_IO_AGAIN) clip_read_reset(comp, cr);
             return;
         }
     }
 }
 
-void wayland_compositor_run(WaylandCompositor *comp) {
-    if (!comp) return;
-    while (!comp->stop) {
-        int timeout_ms = flush_due_frame_callbacks(comp);
-        struct pollfd pfds[3 + WL_MAX_CLIENTS];
-        int map[WL_MAX_CLIENTS];
-        nfds_t nfds = 0;
-        pfds[nfds++] = (struct pollfd){.fd = comp->listen_fd, .events = POLLIN};
-        pfds[nfds++] = (struct pollfd){.fd = comp->wake_pipe[0], .events = POLLIN};
-        int clip_pfd_idx = -1;
-        if (comp->clip_read.fd >= 0) {
-            clip_pfd_idx = (int)nfds;
-            pfds[nfds++] = (struct pollfd){.fd = comp->clip_read.fd, .events = POLLIN};
+int wayland_compositor_dispatch(WaylandCompositor *comp) {
+    for (;;) {
+        HostEvent ev;
+        int has = 0;
+        lock_events(comp);
+        if (comp->ev_count > 0) {
+            ev = comp->ev_queue[comp->ev_head];
+            comp->ev_head = (comp->ev_head + 1) % WL_EVENT_QUEUE;
+            comp->ev_count--;
+            has = 1;
         }
-        nfds_t client_start = nfds;
-        for (size_t i = 0; i < WL_MAX_CLIENTS; ++i) {
-            WlClient *c = comp->clients[i];
-            if (!c) continue;
-            short ev = POLLIN | (c->out_len > 0 ? POLLOUT : 0);
-            map[nfds - client_start] = (int)i;
-            pfds[nfds++] = (struct pollfd){.fd = c->fd, .events = ev};
-        }
-
-        int rc = poll(pfds, nfds, timeout_ms);
-        if (rc < 0 && errno != EINTR) break;
-
-        if (pfds[0].revents & POLLIN) accept_client(comp);
-
-        if (pfds[1].revents & POLLIN) {
-            char drain[64];
-            while (read(comp->wake_pipe[0], drain, sizeof(drain)) > 0) {}
-            for (;;) {
-                HostEvent ev;
-                int has = 0;
-                pthread_mutex_lock(&comp->ev_lock);
-                if (comp->ev_count > 0) {
-                    ev = comp->ev_queue[comp->ev_head];
-                    comp->ev_head = (comp->ev_head + 1) % WL_EVENT_QUEUE;
-                    comp->ev_count--;
-                    has = 1;
-                }
-                pthread_mutex_unlock(&comp->ev_lock);
-                if (!has) break;
-                dispatch_host_event(comp, &ev);
-            }
-        }
-
-        if (clip_pfd_idx >= 0 && (pfds[clip_pfd_idx].revents & (POLLIN | POLLHUP | POLLERR)))
-            handle_clip_read(comp);
-
-        for (nfds_t k = client_start; k < nfds; ++k) {
-            int ci = map[k - client_start];
-            WlClient *c = comp->clients[ci];
-            if (!c) continue;
-            if (pfds[k].revents & (POLLERR | POLLNVAL)) c->dead = 1;
-            if (!c->dead && (pfds[k].revents & POLLOUT)) client_flush(c);
-            if (!c->dead && (pfds[k].revents & (POLLIN | POLLHUP))) client_read(c);
-            if (c->dead) {
-                client_destroy(c);
-                comp->clients[ci] = NULL;
-            }
+        unlock_events(comp);
+        if (!has) break;
+        dispatch_host_event(comp, &ev);
+    }
+    handle_clip_read(comp);
+    for (size_t ci = 0; ci < WL_MAX_CLIENTS; ++ci) {
+        WlClient *c = comp->clients[ci];
+        if (!c) continue;
+        client_flush(c);
+        // What a client sent so far, but at most a buffer's worth of reads before the others' turn.
+        for (int reads = 0; reads < 16 && !c->dead && client_read(c); ++reads) {}
+        if (c->dead) {
+            client_destroy(c);
+            comp->clients[ci] = NULL;
         }
     }
+    return flush_due_frame_callbacks(comp);
 }
 
-void wayland_compositor_destroy(WaylandCompositor *comp) {
+size_t wayland_compositor_watched(const WaylandCompositor *comp, WaylandWatch *out, size_t capacity) {
+    size_t count = 0;
+    if (comp->clip_read.file >= 0 && count < capacity)
+        out[count++] = (WaylandWatch){.file = comp->clip_read.file};
+    for (size_t i = 0; i < WL_MAX_CLIENTS && count < capacity; ++i) {
+        const WlClient *c = comp->clients[i];
+        if (c) out[count++] = (WaylandWatch){.file = c->conn, .writing = c->out_len > 0};
+    }
+    return count;
+}
+
+void wayland_compositor_free(WaylandCompositor *comp) {
     if (!comp) return;
-    clip_read_reset(&comp->clip_read);
+    clip_read_reset(comp, &comp->clip_read);
     for (size_t i = 0; i < WL_MAX_CLIENTS; ++i) {
         if (comp->clients[i]) {
             client_destroy(comp->clients[i]);
             comp->clients[i] = NULL;
         }
     }
-    if (comp->listen_fd >= 0) close(comp->listen_fd);
-    if (comp->socket_path[0]) unlink(comp->socket_path);
-    if (comp->wake_pipe[0] >= 0) close(comp->wake_pipe[0]);
-    if (comp->wake_pipe[1] >= 0) close(comp->wake_pipe[1]);
-    if (comp->keymap_fd >= 0) close(comp->keymap_fd);
-    pthread_mutex_destroy(&comp->ev_lock);
+    if (comp->keymap_fd >= 0) comp->io.close(comp->io.ctx, comp->keymap_fd);
     free(comp);
 }

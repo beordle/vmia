@@ -7,7 +7,8 @@
 # below gives the paths changed since the merge base with CHECK_BASE (committed or not, and new
 # files), with one line that says which letters and for which paths; a path the table does not
 # know checks the development level. --all-quick is the development level: everything builds on
-# every host (A B C D G W), the unit tests pass (E X), the Linux worker runs its guests (L), and
+# every host (A B C D G W), vmia.wasm builds and runs its guests in Node (V) and in the browser
+# page (H), the unit tests pass (E X), the Linux worker runs its guests (L), and
 # the golden snapshots restore (R). --full adds the slow checks that run guests under wine (S N M)
 # and the external conformance suites (U), and it is the level for merging into the main branch;
 # CI runs one job --all-quick and one job S N M with wine.
@@ -33,8 +34,24 @@
 #    Linux host, skipped on other machines); with qemu-aarch64, aarch64 guest code translated by
 #    arch/aarch64/ also runs on several emulated CPUs (zig builds it)
 # L  Linux x86-64 worker builds and runs guest programs (x86-64 Linux host; zig builds the guest
-#    programs), and tools/globals.txt says whose each of its writable globals is
-#    (tools/check_globals.sh). Skipped on other machines.
+#    programs), tools/globals.txt says whose each of its writable globals is
+#    (tools/check_globals.sh), and gdb and lldb debug guests through --debug gdb=PORT
+#    (tests/vdebug/run.sh; with VMIA_TEST_ROOTFS and either, else it says it skipped); and the
+#    by-hand migration between hosts (tests/migrate/hosts.sh) freezes and restores its guests with
+#    this worker on both sides, as a Mac carries them to and from the Rosetta worker. Skipped on
+#    other machines.
+# V  vmia.wasm builds (tools/build_wasm.sh, zig; refactor/34-wasm.md, M2), with -Werror, and runs guest
+#    commands of VMIA_TEST_ROOTFS in Node through runtime/embed/js/ with the native answers
+#    (tests/wasm/run.sh), each again recording a profile and again with the image of code made ahead
+#    of time of those profiles (vmia-aot-build, the host's C compiler); without Node (NODE, else node
+#    on PATH) or a root file system it only builds; and the IR's WebAssembly back end agrees with the
+#    IR interpreter on random IR and on x86-64 blocks lifted from VMIA_TEST_ROOTFS's busybox
+#    (tests/wasm/ir_diff.sh; refactor/39-aot.md)
+# H  the browser page (runtime/embed/web/; refactor/39-terminals.md, section 6): tools/build_web.sh
+#    makes its static directory from VMIA_TEST_ROOTFS, and headless Chromium, driven by Playwright,
+#    opens a login shell in it, cross-origin isolated and not, types, interrupts, pastes and resizes
+#    (tests/web/run.sh), and takes a screenshot (OUT_DIR/H/page.png). Skipped without Node,
+#    VMIA_TEST_ROOTFS, Playwright (PLAYWRIGHT, default: Node's global playwright) or its Chromium.
 # K  leak checks (tests/leak/run.sh): the Linux x86-64 worker built with LeakSanitizer runs L's guest
 #    programs, and every process it is checks its heap as it ends; fails on a leak. Needs an x86-64
 #    Linux host, zig as L, and LEAK_CC (default: clang) with a LeakSanitizer that survives a fork of
@@ -95,13 +112,13 @@
 #   VMIA_OBJECT_CACHE  the cache of objects (default: ~/.cache/vmia/objects; off turns it off)
 #   BUILD_JOBS how many compilations one build runs at once (default: the CPU count)
 #   JOBS       how many checks run at once (default: the CPU count; 1 runs them one by one). The
-#              build checks run first, then L, S, N, M and U, then R, then P alone; each verdict
+#              build checks run first, then L, S, N, M, H and U, then R, then P alone; each verdict
 #              line ends with its time
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-quick=ABCDEGWXLR
-full=ABCDEGWXLKSNMRU
+quick=ABCDEGHVWXLR
+full=ABCDEGHVWXLKSNMRU
 
 # What a changed path makes the default level check: the first pattern that matches it decides,
 # "*" being the development level (--all-quick) and "-" none. Patterns are the shell's, on paths
@@ -119,6 +136,7 @@ tests/elf-runtime/*                 -
 tests/perf/*                        -
 tests/apps/*                        -
 runtime/cli/command.*               E
+runtime/cli/embed.*                 VH
 runtime/cli/*                       BCDGLR
 runtime/tools/macos-sdk-stubs/*     BG
 runtime/tools/wine_smoke.sh         S
@@ -129,22 +147,32 @@ runtime/core/snapshot/*             *M
 runtime/core/*                      *
 runtime/abi/*                       *
 runtime/arch/*.h                    *
-runtime/arch/x86_64/*               CLRX
+runtime/arch/x86_64/*               CLRVX
 runtime/arch/aarch64/*              BDGX
 runtime/engine/*.h                  *
 runtime/engine/shadow/aarch64*      BDGX
+runtime/engine/aot/*                VX
 runtime/engine/*                    CLR
 runtime/host/linux/leak_check.*     ALK
 runtime/host/posix/*                ABEGLR
 runtime/host/linux/*                AELR
 runtime/host/darwin/*               BG
+runtime/host/wasm/*                 VH
+runtime/tools/build_wasm.sh         VH
+runtime/worker/wasm_*               VH
+runtime/embed/web/*                 H
+runtime/embed/*                     VH
+runtime/third_party/xterm/*         H
+runtime/tools/build_web.sh          H
+tests/wasm/*                        V
+tests/web/*                         H
 runtime/host/win32/snapshot*        CDWSRM
 runtime/host/win32/*                CDWS
 runtime/worker/linux_*              LR
 runtime/tools/build_linux.sh        LR
 runtime/tools/check_globals.sh      L
 runtime/tools/globals.txt           L
-runtime/tools/pack_rootfs.py        SM
+runtime/tools/pack_rootfs.py        SMVH
 runtime/tools/build_windows.sh      CDNSRM
 runtime/worker/darwin_*             BG
 runtime/worker/ios_*                G
@@ -163,9 +191,12 @@ tests/linux/known_failures.sh       LS
 tests/linux/*                       LK
 tests/leak/*                        K
 tests/net/*                         LN
+tests/migrate/hosts.sh              L
 tests/migrate/*                     M
 tests/snapshot-compat/*             R
 tests/external/*                    U
+tests/vdebug/*                      L
+tools/vtrace_darwin/*               -
 '
 
 # The default level: the letters that the changes since the merge base with CHECK_BASE (default:
@@ -381,11 +412,12 @@ cannot assemble $assembly"
 }
 
 # The iOS worker (target ios-aarch64-worker, refactor/06-hosts.md section 6.4), part of G. zig ships
-# no iOS SDK: every file is compiled for aarch64-ios against the Darwin headers zig ships for macOS
-# (which carry the iOS availability of each declaration, so what iOS lacks fails to compile), or
-# against IOS_SDK when it is set, and archived into the static library an app links. zig has no
-# iOS libSystem to link with, so the same files are also linked for aarch64-macos with a caller of
-# every call of worker/ios_aarch64.h: nothing the library calls is missing from the runtime.
+# no iOS SDK: every file is compiled for aarch64-ios 18.0 (refactor/06-hosts.md section 6.4) against
+# the Darwin headers zig ships for macOS (which carry the iOS availability of each declaration, so
+# what iOS 18.0 lacks fails to compile), or against IOS_SDK when it is set, and archived into the
+# static library an app links. zig has no iOS libSystem to link with, so the same files are also
+# linked for aarch64-macos with a caller of every call of worker/ios_aarch64.h: nothing the library
+# calls is missing from the runtime.
 # Arguments: the SDK options check_G uses for macOS.
 check_ios() {
     dir="$out/G/ios"
@@ -396,14 +428,19 @@ check_ios() {
         sdk="-isysroot $IOS_SDK"
     else
         zig_lib=$("$zig" env | sed -n 's/.*lib_dir"\{0,1\} *[=:] *"\([^"]*\)".*/\1/p')
-        # zig 0.15 calls the directory any-macos-any, earlier releases any-darwin-any.
-        darwin_include=$zig_lib/libc/include/any-macos-any
-        [ -d "$darwin_include" ] || darwin_include=$zig_lib/libc/include/any-darwin-any
-        sdk="-isystem $darwin_include -isystem $runtime/tools/macos-sdk-stubs"
+        # zig 0.15 keeps the Darwin headers in any-macos-any; later releases name it any-darwin-any.
+        darwin=
+        for name in any-macos-any any-darwin-any; do
+            if [ -d "$zig_lib/libc/include/$name" ]; then darwin="$zig_lib/libc/include/$name"; break; fi
+        done
+        if [ -z "$darwin" ]; then
+            echo "    no Darwin headers under $zig_lib/libc/include"
+            return 1
+        fi
+        sdk="-isystem $darwin -isystem $runtime/tools/macos-sdk-stubs"
     fi
     # shellcheck disable=SC2086 # word lists; paths contain no spaces
-    # iOS 17.4: the oldest the worker runs on (os_sync_wait_on_address; refactor/06-hosts.md).
-    if ! objects=$(objects_compile "$dir" "$zig" cc -target aarch64-ios.17.4 -std=c11 -O2 -Wall -Wextra -Werror \
+    if ! objects=$(objects_compile "$dir" "$zig" cc -target aarch64-ios.18.0 -std=c11 -O2 -Wall -Wextra -Werror \
             -I "$runtime" $sdk $cflags -- $files); then
         # shellcheck disable=SC2086
         objects_failed "$dir" $files | tail -n 30
@@ -465,6 +502,29 @@ check_D() {
     fi
 }
 
+check_V() {
+    need_zig V || return 0
+    if ZIG="$zig" sh "$runtime/../tests/wasm/run.sh" "$out/V" >"$out/V.log" 2>&1 &&
+        ZIG="$zig" sh "$runtime/../tests/wasm/ir_diff.sh" "$out/V-ir" >>"$out/V.log" 2>&1; then
+        grep -E '^(wasm|ir_diff): no ' "$out/V.log" | sed 's/^/    /' || :
+        pass V
+    else
+        sed 's/^/    /' "$out/V.log" | tail -n 30
+        fail V "vmia.wasm"
+    fi
+}
+
+check_H() {
+    need_zig H || return 0
+    if ZIG="$zig" sh "$runtime/../tests/web/run.sh" "$out/H" >"$out/H.log" 2>&1; then
+        grep -E '^web: .*(skipped|screenshot)' "$out/H.log" | sed 's/^/    /' || :
+        pass H
+    else
+        sed 's/^/    /' "$out/H.log" | tail -n 30
+        fail H "browser page"
+    fi
+}
+
 check_E() {
     if [ -x "$runtime/../tests/core/run.sh" ] || [ -f "$runtime/../tests/core/run.sh" ]; then
         if CC="$cc" sh "$runtime/../tests/core/run.sh" "$out/E" && CC="$cc" sh "$runtime/../tests/cli/run.sh" "$out/E/cli"; then
@@ -508,8 +568,27 @@ check_L() {
         elif ! sh "$runtime/tools/check_globals.sh" "$out/L/obj" >>"$out/L.log" 2>&1; then
             grep '^check_globals' "$out/L.log" | sed 's/^/    /'
             fail L "the scope of the worker's globals (tools/globals.txt)"
-        else
+        elif ! { rm -rf "$out/L/hosts" && ZIG="$zig" sh "$runtime/../tests/migrate/hosts.sh" prepare "$out/L/hosts" &&
+                 sh "$runtime/../tests/migrate/hosts.sh" freeze "$out/L/vmia" "$out/L/hosts" &&
+                 sh "$runtime/../tests/migrate/hosts.sh" restore "$out/L/vmia" "$out/L/hosts"; } >"$out/L.hosts.log" 2>&1; then
+            sed 's/^/    /' "$out/L.hosts.log" | tail -n 40
+            fail L "migration between hosts, by hand (tests/migrate/hosts.sh)"
+        elif [ -z "${VMIA_TEST_ROOTFS:-}" ]; then
+            echo "    vdebug: skipped (no VMIA_TEST_ROOTFS)"
             pass L
+        else
+            vdebug_status=0
+            sh "$runtime/../tests/vdebug/run.sh" "$out/L/vmia" "$VMIA_TEST_ROOTFS" "$out/L/vdebug" \
+                >"$out/L.vdebug.log" 2>&1 || vdebug_status=$?
+            if [ "$vdebug_status" -eq 0 ]; then
+                pass L
+            elif [ "$vdebug_status" -eq 77 ]; then
+                sed 's/^/    /' "$out/L.vdebug.log"
+                pass L
+            else
+                sed 's/^/    /' "$out/L.vdebug.log" | tail -n 40
+                fail L "the debugger's server (tests/vdebug/run.sh)"
+            fi
         fi
     fi
 }
@@ -803,10 +882,10 @@ report_stage() {
 }
 
 started=$(now)
-run_stage A B G C D E W X
-report_stage A B G C D E W X
-run_stage L K S N M
-report_stage L K S N M
+run_stage A B G C D V E W X
+report_stage A B G C D V E W X
+run_stage L K S N M H
+report_stage L K S N M H
 run_stage R
 report_stage R
 run_stage P

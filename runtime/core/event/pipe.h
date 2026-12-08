@@ -41,7 +41,9 @@ const GuestFdResource *kernel_fifo_inode(const GuestFdResource *end);
 
 // Read and write of any open file with KernelFileOps. When the file answers EAGAIN and is not
 // non-blocking, waits on its wait queue (kernel objects); a file without one, such as a host file
-// that blocks in the host itself, gets EAGAIN back.
+// that blocks in the host itself, gets EAGAIN back. Where the current call may park
+// (kernel_park_open, core/event/park.h), the wait is not here: the call gets KERNEL_PARK, with the
+// thread's waiter on the queue, and returns it.
 int64_t kernel_file_read(GuestFdResource resource, void *buf, size_t len, const KernelBlockHooks *hooks);
 int64_t kernel_file_write(GuestFdResource resource, const void *buf, size_t len, const KernelBlockHooks *hooks);
 

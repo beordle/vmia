@@ -18,7 +18,7 @@
 #include "conn.h"
 #include "dev.h"
 #include "../kernfs.h"
-#include "../../errno_map.h"
+#include "../../linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "../../host_sync.h"
 #include "core/instance/instance.h"

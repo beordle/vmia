@@ -24,7 +24,7 @@
 | `elfrun` | macOS | `host/darwin/launcher.c` | `run`、`instance`、`checkpoint`、`restore` 等子命令 |
 | `elfrun`（Rosetta） | macOS | `host/darwin/rosetta_launcher.c` | `run`；`--embed` 在构建时内嵌一个 ELF |
 | `elfrun.exe`、`elfrun-arm64.exe` | Windows | `host/win32/launcher.c` | `run` 加二十来个选项、`control NAME …` |
-| `vmia` | macOS | `cli/vmia.c` | Docker 式：`run IMAGE`、`exec`、`ps` 等；内部去找或现场构建 `elfrun`（`cli/runtime_locate.c`） |
+| `vmia` | macOS | `cli/vmia.c` | 按镜像运行：`run IMAGE`、`exec`、`ps` 等；内部去找或现场构建 `elfrun`（`cli/runtime_locate.c`） |
 | `vmia`、`vmia.exe`（单文件 Alpine） | Linux、Windows | `legacy/linux/launcher.c`、`legacy/windows/launcher.c` | `shell`、`compile`、`checkpoint`、`restore` |
 | `vmia`、`VMIA.app` | macOS | `legacy/cli/vmia.c` | 新 `vmia` 的命令加 `shell`、`audio`、`compile`、`perf` |
 
@@ -83,18 +83,19 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 - **取镜像走宿主的网络。** 下载由 vmia 进程自己做，用的是调用者的网络设置，不是 guest 的 `--egress`：读 `HTTPS_PROXY`/`https_proxy`、`NO_PROXY`/`no_proxy`、`SSL_CERT_FILE`、`SSL_CERT_DIR`（这几个变量是业界约定的名字，只在取镜像时读，不进 `RunSpec`）；没有设代理时用系统代理（Windows 的 IE 设置、macOS 的 CFNetwork）。第 8 节第 1 项（桌面应用的代理放在哪）不受影响。
 - **持久层。** home 是 `$VMIA_HOME/home`，挂在 `/root`（用户自己给了 `-v …:/root` 时由它代替）；宿主可能在 guest 运行时改它，所以在有 `cache=` 的宿主上它是 `cache=revalidate`。根上其余的改动（`apk add` 装的包、`/etc`、`/var`，也包括 `/tmp`）进 `$VMIA_HOME/packages`，即 `--upper`。两层都在第一次使用时创建，权限 0700。这与 `legacy/` 的 home/packages 划分相同，但不再有 legacy 自己的 whiteouts 目录：删除由 overlay 的上层记录（`core/fs/overlayfs.c`）。
 - **程序。** 没有 CMD 时是 `/bin/sh -l`：登录 shell 读 Alpine 的 `/etc/profile`（提示符、`/etc/profile.d`），读调用者的标准输入和终端（`-i`、`-t`；Linux 宿主上 guest 本来就以调用者的终端为控制终端）。有 CMD 时直接运行它，不经 shell，与 `run` 相同。
-- **程序名按 PATH 找。** `vmia shell apk add tree` 要能用，所以实例的第一个程序像 `execvp` 一样找：不含 `/` 的名字在 guest 环境的 `PATH` 里找（`core/task/sys_exec.h` 的 `kernel_exec_search`），`run` 也因此如此，与 Docker 相同。Linux、Windows（`host/win32/image.c`）和 macOS（`host/darwin/darwin_guest.c`）的第一个程序都用它，`vmia exec` 的进程也是（`kernel_process_enter_outside`），与 `docker exec` 相同。
+- **程序名按 PATH 找。** `vmia shell apk add tree` 要能用，所以实例的第一个程序像 `execvp` 一样找：不含 `/` 的名字在 guest 环境的 `PATH` 里找（`core/task/sys_exec.h` 的 `kernel_exec_search`），`run` 也因此如此。Linux、Windows（`host/win32/image.c`）和 macOS（`host/darwin/darwin_guest.c`）的第一个程序都用它，`vmia exec` 的进程也是（`kernel_process_enter_outside`）。
 - **接受的选项**与 `run` 相同，只是 `--root`、`--upper` 和镜像名不行（它们就是默认环境本身），`-w` 覆盖 `/root`，`-v` 加在 home 之外。`--name` 可以给，快照也拍得了；恢复时要把上面的 `--root`、`--upper`、`-v` 原样给 `vmia restore`，`restore` 还没有"默认环境"的简写。
 - **已知的限制。** 同时开两个 `vmia shell` 共用 `packages`，而 `--upper` 的名字缓存是 `trust`（"只有本实例改它"），所以一个实例新建的文件另一个可能要重启后才看见；home 是 `revalidate`，没有这个问题。
 
 ### `run` 的选项
 
-写法取 Docker 的（macOS 的 `vmia run` 已经如此），语义取三处里最完整的。
+写法沿用 macOS 的 `vmia run` 已有的，语义取三处里最完整的。
 
 | 选项 | 含义 | 今天 |
 | --- | --- | --- |
 | `--name NAME` | 给实例起名，使它能被 `exec`/`snapshot`/`stop` 找到 | Windows `--control NAME`，Linux `ELFRUN_CONTROL`，macOS 控制 socket 路径 |
 | `-i`、`-t`、`-d`、`--rm` | 标准输入、终端、后台、结束后删除可写层 | macOS `vmia run` |
+| `--tty-size COLSxROWS` | `-t` 给的终端由 vmia 自己造时（wasm 宿主的控制台，39-terminals 第 4 节）它的大小，默认 80x24；终端是调用者自己的时（Linux、macOS、Windows）忽略，大小就是那个终端的 | 新增 |
 | `--root DIR[:ro\|:immutable]` | 宿主目录作根 | `ELFRUN_ROOT`、`ELFRUN_ROOT_CACHE`、`--mount /=DIR` |
 | `--upper DIR` | 根之上的可写层 | `ELFRUN_ROOT_UPPER`、`--rootfs-upper` |
 | `-v HOST:GUEST[:ro\|:rw\|:immutable]` | 挂载宿主目录 | `--mount /GUEST=HOST`、macOS `-v` |
@@ -134,7 +135,8 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 | `ELFRUN_CONTROL` | `--name` |
 | `ELFRUN_SNAPSHOT_REMAP` | `restore --remap` |
 | `ELFRUN_SNAPSHOT_SAME_CPU` | `snapshot --same-cpu` |
-| `ELFRUN_TRACE` | `--trace` |
+| `ELFRUN_TRACE` | `--trace`（`core/trace.c` 只解析给它的文本） |
+| `ELFRUN_GDB` | `--debug gdb=PORT`（`40-vdebug.md`） |
 | `VMIA_TZ` | `-e TZ=…` |
 | `VMIA_SCALE`、`VMIA_GUI_GEOMETRY`、`VMIA_NO_XWAYLAND`、`VMIA_XVFB_SCREEN`、`VMIA_WINE_LEGACY_POPUPS` | `--gui` 的参数：`--gui[=scale=N,geometry=WxH,xwayland=off,…]` |
 | `VMIA_GUI_DUMP_PNG`、`VMIA_WL_DEBUG` | `--debug gui-dump-png=FILE`、`--debug wayland` |
@@ -144,7 +146,7 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 | `ELFRUN_WAYLAND_SOCK`、`ELFRUN_VIRGL_SOCK`、`ELFRUN_TRAY_SOCK` | 不再是用户可见的配置：`--gui` 时由 `cli/` 放进 `RunSpec` |
 | `ELFRUN_SHADOW_STATS`、`_TRACE`、`_SHARE`、`_BANKS`、`_CHECKED`、`_FAULTS`、`_PERFMAP`，`ELFRUN_SYSCALL_STATS`、`ELFRUN_SECCOMP_TRACE`、`ELFRUN_COMPAT_TRACE`、`ELFRUN_CODE_WRITE_WATCH`、`ELFRUN_TRANSLATION_CACHE_LIMIT`、`ELFRUN_TEST_HOOKS`、`ELFRUN_UNSAFE_NO_SECCOMP` | `--debug shadow-stats`、`--debug translation-cache-limit=N` 等 |
 
-**调试开关的所有权。** 今天每个开关由用它的那个文件自己 `getenv`，没有一处能列出全部。改为：`RunSpec` 带一张 `KEY=VALUE` 的表，读开关的代码向一个注册表声明自己的键、类型和一行说明（`core/util/` 里一个小接口，引擎和宿主的开关在各自的层里注册）。`vmia run --debug help` 打印这张表；未知的键是错误。`check_layout.sh` 加一条规则：`runtime/` 里除 `cli/` 读 `VMIA_HOME` 外不得出现 `getenv`。
+**调试开关的所有权。** 今天每个开关由用它的那个文件自己 `getenv`，没有一处能列出全部。改为：`RunSpec` 带一张 `KEY=VALUE` 的表，读开关的代码向一个注册表声明自己的键、类型和一行说明（`core/util/` 里一个小接口，引擎和宿主的开关在各自的层里注册）。`vmia run --debug help` 打印这张表；未知的键是错误。`check_layout.sh` 的第 7 条规则：`runtime/` 里每一处读环境变量（`getenv`、`secure_getenv`、`_wgetenv`、`GetEnvironmentVariable`）都要在 `tools/environment_known.txt` 里有一行，那里也不能有没有对应调用的行。表里有两类：宿主的事实（`VMIA_HOME`、`HOME`、`TMPDIR`、`LOCALAPPDATA`、代理和证书的变量），可以加，要写理由；macOS 的启动器、显示和 worker 在第 4 步之前读的设置，只删不加。第 4 步的前一半做完后，第二类只剩 `display/` 的四行（`--gui` 到来时删）。
 
 `RunSpec` 怎样到达 worker：Linux 上 launcher、broker 和第一个 worker 是同一个进程 fork 出来的，直接在内存里；另两个宿主的 worker 是另一个宿主进程，交给它的是同一种记录，**启动记录**（`core/instance/worker_start.h` 的 `WorkerStart`：`argv`、`env`、`--debug`、`-p`、`-w`、`--user`、`--trace`、`--cpu`、`--insn-policy`、`--egress`、`--dns`、`--remap`、`--allow-setuid`、是否恢复、是否报告已运行），编码和解码只在 core 里有一份（`worker_start_encode`、`worker_start_decode`，实例共有的设置由 `worker_start_of_instance` 从 `RunSpec` 取）。宿主只管送字节：macOS 写成文件作为 worker 的描述符 7，Windows 放在只读 section 里句柄和挂载路径之后（`host/win32/worker_options.c`；`WindowsWorkerOptions` 只剩宿主的东西：句柄、挂载、broker 的管道名、沙箱、快照序号）。fork 和 `execve` 出来的进程从实例继承，不重新解析。
 
@@ -173,7 +175,7 @@ worker/         组装一个 guest 进程；不解析命令行
 - **协议在 core。** 帧格式沿用 Windows 控制通道已有的（一字节种类、四字节长度；`host/win32/control.h`），搬到 `core/instance/control.{h,c}`，与 broker 的成员通道（`core/instance/broker.h`）分开：成员通道只有实例内部的进程能用，控制通道是实例对外的。
 - **命令。** `exec`（带参数、环境、工作目录和三个标准流）、`snapshot`、`snapshot-exit`（保留今天"发布确认之后才退出"的两段式）、`stop`、`signal`、设备的 attach/detach/select。
 - **由 broker 应答。** 快照的协调本来就计划移进 broker（[13-broker.md](13-broker.md) 第 11 节第一行），这里是它的前提：broker 收到 `snapshot`，经成员通道让各 worker 冻结并交出状态。单进程实例今天的路径是它的特例。
-- **`exec` 在 Linux 和 Windows 上是新能力。** 实例里多一个进程，它在 guest 里没有父进程（ppid 0），自成一个会话（`nsenter` 和 `docker exec` 带进容器的进程就是这样被看到的）。macOS 的 `run --instance` 已经是这个语义。设计见 5.1。
+- **`exec` 在 Linux 和 Windows 上是新能力。** 实例里多一个进程，它在 guest 里没有父进程（ppid 0），自成一个会话（`nsenter` 带进来的进程就是这样被看到的）。macOS 的 `run --instance` 已经是这个语义。设计见 5.1。
 
 ### 5.1 `vmia exec`
 
@@ -185,7 +187,7 @@ vmia exec [-i] [-w DIR] [-e NAME[=VALUE]]... [--env-host] [--user UID[:GID]] NAM
 
 **语义归 core。** 新进程的 pid 由 `kernel_process_reserve_outside` 在实例的进程表里预留：父 pid 0、退出信号 SIGCHLD（没有人收）、自己的会话和进程组，不在任何人的子进程里，所以实例里谁也等不到它，它结束时只有 exec 的客户端知道。程序像 `execvp` 一样在 guest 的 `PATH` 里找（`kernel_exec_search`），在 guest 的文件系统里打开，与 `execve` 同一条路。两个宿主共用的两步都在 `core/task/sys_process.c`：收请求的一方用 `kernel_process_admit_outside`（解码、检查 `--user`、预留 pid，失败时给客户端的原因），新 worker 用 `kernel_process_enter_outside`（身份、工作目录、打开程序；失败时给出 "-w DIR" 或 "cannot run PROGRAM"，宿主在后面接上 errno 的说明，打印在客户端的标准错误上，以 125 结束）。
 
-**环境是调用者的，不是实例的。** 默认四个变量加 `-e`、`--env-host`，与 `vmia run` 完全一样（`run_spec_environment`），由宿主的 `instance_exec` 组装（Windows 的环境是 UTF-16，所以不在 `cli/`）。docker 用的是容器的环境；这里没有"容器的环境"这个东西（实例的第一个进程的环境在 guest 里会变），给一个可预期的环境更好。`-w` 缺省是 `/`，`--user` 缺省是实例启动时的身份（`kernel_cred_initial`）。
+**环境是调用者的，不是实例的。** 默认四个变量加 `-e`、`--env-host`，与 `vmia run` 完全一样（`run_spec_environment`），由宿主的 `instance_exec` 组装（Windows 的环境是 UTF-16，所以不在 `cli/`）。不取实例的环境（实例的第一个进程的环境在 guest 里会变），给一个可预期的环境更好。`-w` 缺省是 `/`，`--user` 缺省是实例启动时的身份（`kernel_cred_initial`）。
 
 **标准流。** 不带 `-i` 时标准输入是 `/dev/null`，带 `-i` 是调用者的；标准输出和标准错误总是调用者的。三个句柄在新进程里是普通的宿主文件（`host_file_open`），与 `vmia run` 的第一个进程相同。`-t`（给新进程一个终端）还没有：它需要一个 pty 由客户端转发，报"not available yet"。
 
@@ -197,7 +199,7 @@ vmia exec [-i] [-w DIR] [-e NAME[=VALUE]]... [--env-host] [--user UID[:GID]] NAM
 | Linux，guest 窗口（`--debug window`） | 多个 guest 进程在一个宿主进程里，没有 zygote | 报"not available in a guest window" |
 | Windows | 启动器（实例的 broker）读出 `exec` 这一行和三个句柄值，用 `GetNamedPipeClientProcessId` 认出客户端进程，把三个句柄从客户端 `DuplicateHandle` 进第一个 worker，连同连接一起交过去，与快照、设备命令同一条路（`host/win32/control.c`）。第一个 worker 的控制线程（`windows_control_exec`）预留 pid，像 vfork 子进程的 `execve` 起干净 worker（`start_exec`）那样起一个新 worker：同一个 fork 快照格式，带 worker 的设置和实例（`PART_PROCESS` 等），把请求（`PART_REQUEST`）放在 exec 记录的位置，三个句柄是新进程的标准句柄（`windows_snapshot_streams`，`STARTF_USESTDHANDLES`），所以它的 0、1、2 由 `windows_files_install_standard` 装上，它自己的错误信息也写到客户端的标准错误（`host/win32/shadow_x86_64.c` 的 `spawn_outside`、`start_outside`）。新进程是第一个 worker 起的，所以在实例的 job 里，`stop` 结束它，broker 报告它的结束。第一个 worker 留着新进程的句柄和连接的副本，一条线程等它结束，从退出码得出 wait status（`windows_wait_status`，与 broker 报给进程表的是同一个换算）写 `CONTROL_EXITED`：不管是 guest 自己退出、被信号结束还是被 `TerminateProcess`，都有答复。`stop` 先结束第一个 worker 再结束 job 里其余的进程，所以 exec 的客户端得到的是"实例先结束了"（125），不是 137。 | 已实现，wine 下 `tools/wine_smoke.sh` 的 exec-named（`tests/linux/exec.c`），带和不带 `--debug window` 都过；真 Windows 上没有运行过 |
 | macOS | `vmia run` 进程的控制线程收下请求和三个标准流，写一条新的启动记录（`launch.c` 的 `exec_command`、`member_record`），经 supervisor 的 `START` 起一个成员，一条线程等它结束后写 `CONTROL_EXITED`（第 7 节"进度"第 4 步） | 只编译过 |
-| Windows ARM64 | 与 x64 相同的路：第一个 worker 预留 pid、起干净 worker。缺的是前提：ARM64 worker 不在实例的进程表里（`getppid` 答 0，`/proc` 只列它自己），不会 fork，也没有从快照起干净 worker 的入口（`windows_run_fork` 拒绝）。exec 要等它先有进程表和 fork（90-known-defects.md 的 Windows `fork` 一行），之后 `spawn_outside` 那一套可以照搬 | 还没有（`RunHost.exec` 为 false，`vmia exec` 报 not available）；也无法在 wine 下运行 |
+| Windows ARM64 | 与 x64 是同一个 worker（`host/win32/guest.c`，06-hosts.md 6.5），走同一条路：第一个 worker 预留 pid、起干净 worker（`spawn_outside`）。低地址窗口下 fork 拒绝，exec 起的新 worker 不受此限 | 只链接过（检查 D），没有运行过 |
 | 单进程宿主（iOS、wasm） | 实例自己的调度器里多一个任务 | 还没有 |
 
 **为什么不是 broker 来 fork。** Linux 上 worker 的状态（挂载表、引擎、翻译缓存的映射）靠 fork 继承，broker 没有这些；zygote 本来就是为 `vfork`+`execve` 从第一个进程的状态里 fork 新成员的，exec 只是它的第二种请求，不需要新的进程角色。
@@ -250,22 +252,25 @@ $VMIA_HOME/
 - Linux 的产物是 `vmia`（`cli/main.c` 解析，`worker/linux_x86_64.c` 实现 `core/instance/launch.h` 的 `instance_run(const RunSpec *)`）。worker 不再从环境变量读任何设置（只在 `VMIA_HOME` 没有设时用 `HOME` 求默认的状态目录）；`run`、`restore`、`snapshot`、`stop`、`ps`、`device` 可用，`-v` 在 Linux 上是新实现的。`rm`、镜像、`-d`、`--gui` 报"此宿主上还没有"并以 125 退出。`exec`（5.1）、`shell`（2.1）和 `-d`（5.2）后来实现了。
 - 控制通道的协议在 `core/instance/control.{h,c}`（单元测试 `tests/core/test_control.c`），Linux 和 macOS 的传输在 `host/posix/control.{h,c}`：`$VMIA_HOME/run/NAME` 下的 Unix socket。快照经通道流回客户端，由客户端写 `FILE.partial`、`fsync`、改名发布，实例从不替客户端打开宿主路径。FIFO 和 `ELFRUN_CONTROL` 已删除。
 - **名字和端点归 broker。** 实例在有任何进程之前先占名字，broker 持有监听 socket，在自己的 `poll` 循环里收客户端的命令行（从不等某个客户端：不说话的客户端只占一个位置），实例结束时删掉 socket。`stop` 由 broker 自己执行，所以不管 guest 在做什么都能结束实例。其余命令（快照、设备）连同连接一起经一对 socket 交给实例的第一个进程（`posix_control_hand`/`posix_control_take`，协议上是 `kernel_control_serve_command`）：今天只有它能冻结 guest。`vmia ps` 列出 `$VMIA_HOME/run` 里有应答的名字，并清掉死实例留下的 socket。
-- 调试开关在各自的层里登记（`x86_shadow_debug_options`、`linux_shadow_debug_options`、`linux_syscall_filter_debug_options`、`host_file_debug_options`、worker 的 `test-hooks`），`vmia run --debug help` 列出全部。
+- 调试开关在各自的层里登记（`x86_shadow_debug_options`、`linux_shadow_debug_options`、`linux_interp_debug_options`（`interp`、`interp-stats`，37 第 9 节）、`linux_syscall_filter_debug_options`、`host_file_debug_options`、worker 的 `test-hooks`），`vmia run --debug help` 列出全部。
 - 测试、性能和应用脚本、CI 全部改用新命令行；测试自己的变量改名为 `VMIA_TEST_ROOTFS`、`SMOKE_TEST_HOOKS`、`LINUX_TEST_NO_SHARE`。guest 的主机名从 `elfrun` 改为 `vmia`。
 
 **第 2 步的后一半还没做：**
 
 - 快照仍由第一个进程自己拍，所以仍只对单进程实例成立。多进程快照是 broker 经成员通道让各 worker 冻结并交出状态（[13-broker.md](13-broker.md) 第 11 节），端点已经在 broker，客户端和协议不用再变。
 - `vmia rm`。`-d` 后来在三个宿主上实现了（5.2）。`vmia exec` 在 Linux 上已实现（5.1）：第一个进程收下请求，由 zygote fork，标准流经控制通道用 `SCM_RIGHTS` 传进去；Windows 后来也实现了（第 3 步）；`-t` 还没有。
-- `core/trace.c` 的 `getenv("ELFRUN_TRACE")` 惰性回退和 `worker/unmigrated_debug.h` 在第 4 步删掉了。`check_layout.sh` 的"`runtime/` 里不得出现 `getenv`"规则还没加：`VMIA_HOME`、`HOME`、`TMPDIR` 和取镜像的代理变量是有意读的，规则要先能列出这些例外。
+- `core/` 不再读环境：`core/trace.c` 的 `ELFRUN_TRACE` 回退已删除，`linux_trace_parse` 只解析给它的文本。读环境的地方都列在 `tools/environment_known.txt`，`check_layout.sh` 检查（第 3 节）；macOS 的那些行在第 4 步删掉。
+- macOS 的 worker 不再从环境读调试开关：起初由启动器把 `ELFRUN_SHADOW_*`、`ELFRUN_GDB`、`ELFRUN_WINDOW*` 换成 worker 命令行上的 `--debug=`，第 4 步之后经启动记录（`WorkerStart`，第 3 节）。原来做这件事的 `worker/unmigrated_debug.h` 已删除。
 - 其余设计文档里凡是写 Linux、Windows worker 的 `ELFRUN_*` 变量和旧选项的地方，按第 3 节的表读；各篇在下次改到它们时更新。
 
 **第 5 步的第一项（`shell` 的默认环境和持久层）在 Linux 上已完成**（设计见第 2.1 节）：
 
 - `vmia shell` 和单独的 `vmia` 在 Linux 上可用：`cli/environment.c`（与宿主无关，`tests/cli` 测它）把它改写成一条 `run`，`cli/install.c` 准备 `$VMIA_HOME` 里的文件，宿主只提供 `core/instance/launch.h` 的四个原语（`host/posix/state_dir.c`、`host/win32/state_dir.c`）。`vmia import ARCHIVE [default]` 从文件装默认镜像。
 - 第一个程序和 `vmia exec` 的进程按 `PATH` 找（`kernel_exec_search`），三个宿主都是；macOS 的只编译过。
-- **验证情况。** 本机运行过：`tests/linux/run.sh` 的 `shell-*`（命令、home 和 `/usr` 下的文件跨两次运行保留、镜像本身不变、登录 shell、`import`），手工在伪终端里开交互的登录 shell，以及第一次使用时真的从 Alpine 的 CDN 取镜像、校验、解开、运行。**只编译过**：Windows（检查 C）的 `host/win32/state_dir.c`；Windows 上 `vmia shell` 要手工放镜像，没有运行过。macOS 的 `cli/` 还没有接上（第 4 步），默认环境到那时随 `cli/main.c` 一起到。
+- **验证情况。** 本机运行过：`tests/linux/run.sh` 的 `shell-*`（命令、home 和 `/usr` 下的文件跨两次运行保留、镜像本身不变、登录 shell、`import`），手工在伪终端里开交互的登录 shell，以及第一次使用时真的从 Alpine 的 CDN 取镜像、校验、解开、运行。**只编译过**：Windows（检查 C）的 `host/win32/state_dir.c`；Windows 上 `vmia shell` 要手工放镜像，没有运行过。macOS 的 `vmia` 在第 4 步接上了 `cli/main.c`，但 `vmia shell` 要 `--upper`，macOS 还没有，所以报“此宿主上还没有”。
 - legacy 里对应的部分（`legacy/linux/launcher.c` 的 shell、`legacy/linux/state.c` 的 home/packages/whiteouts）还没有删：单文件可执行文件的内嵌 Alpine 要等 `vmia compile`（第 5 步的第二项）迁过来，在那之前 `README.md` 里的单文件 `vmia` 仍是 legacy 的。
+
+**第 4 步（macOS）**：main 上曾另做过一种（supervisor 起单独的 worker 程序，经 `WorkerSpec` 交设置）。两边合并时取了下面"第 4 步（macOS）已完成"的做法：`vmia` 本身就是 worker，设置经 core 的启动记录（`WorkerStart`）；控制通道的 POSIX 传输（`host/posix/control.c`）、`darwin_guest_serve_control` 和快照两边本来就相同。
 
 **第 3 步（Windows）已完成，与设计不同或设计没有写到的地方：**
 
@@ -309,5 +314,5 @@ $VMIA_HOME/
 ## 8. 没有定的
 
 1. **默认环境的代理。** `VMIA_PROXY` 删除后，双击启动的桌面应用没有地方写 `--egress`（命令行上的 `vmia shell --egress …` 可以；第一次使用时取镜像走宿主自己的网络设置，见第 2.1 节）。需要 `$VMIA_HOME/config` 之类的持久设置，还是由应用的界面在启动时给出？倾向后者，配置文件等到真的需要时再加。
-2. **`vmia device`** 的形状在第 3 步定了（见"进度"）：`device list` 和 `device NAME WORDS...`。macOS 的 `serial-list`、`instance-camera` 在第 4 步并进来。
+2. **`vmia device`** 的形状在第 3 步定了（见"进度"）：`device list` 和 `device NAME WORDS...`。macOS 的 `serial-list` 在第 4 步成为 `vmia device list`；`instance-camera` 成为 `vmia device NAME camera-attach|detach`，要等 macOS 的实例有名字。
 3. **Linux 上的 AArch64 worker** 基线里只有一个用例通过，没有构建脚本。命令行为它留了 `--platform`，本文不涉及它的实现。

@@ -89,6 +89,7 @@ typedef struct {
     uintptr_t shadow_base;
     uintptr_t fixed_bias;
     int redirect_low_window;
+    int darwin_syscalls;
     int immutable;
     int ahead_of_time; // AArch64TranslateRequest.ahead_of_time
     int window;        // AArch64TranslateRequest.window
@@ -97,6 +98,10 @@ typedef struct {
     int full; // the code did not fit in `cap` words (part of overflow)
     const GuestCpuModel *cpu;
     const GuestIsaPolicy *isa;
+    const uint64_t *breakpoints;
+    size_t breakpoint_count;
+    int single_step;
+    uint64_t single_step_pc;
 } EmitCtx;
 
 uint32_t aarch64_encode_b(int64_t delta_words) {
@@ -1408,7 +1413,105 @@ static void emit_dc_zva(EmitCtx *c, unsigned rd) {
 }
 
 // The translation of one guest instruction, as the front end (decode.h) classified it.
+// Apple arm64e uses authenticated branches to guest addresses. Authenticate with the host CPU,
+// then give the resulting guest PC to the usual shadow lookup.
+static int emit_authenticated_branch(EmitCtx *c, uint32_t insn, uint64_t pc) {
+    int ret = (insn & ~0x400u) == 0xd65f0bffu;
+    int zero = (insn & 0xffdff81fu) == 0xd61f081fu;
+    int reg = (insn & 0xffdff800u) == 0xd71f0800u;
+    if (!ret && !zero && !reg) return 0;
+    unsigned target = ret ? 30u : (insn >> 5) & 31u;
+    unsigned modifier = ret ? 31u : insn & 31u;
+    uint32_t key = insn & 0x400u;
+    if (target == 31) return 0;
+    int target_slot = vreg_slot(target);
+    if (target_slot >= 0) emit(c, ldr_x28(26, (unsigned)target_slot * 8));
+    else emit(c, mov_reg64(26, target));
+    if (zero) {
+        emit(c, 0xdac133fau | key); // AUTIZA/AUTIZB x26
+    } else {
+        int modifier_slot = vreg_slot(modifier);
+        if (modifier_slot >= 0) {
+            emit(c, str_x28(16, FN_SCRATCH2));
+            emit(c, ldr_x28(16, (unsigned)modifier_slot * 8));
+            modifier = 16;
+        }
+        emit(c, 0xdac1101au | key | (modifier << 5)); // AUTIA/AUTIB x26, Xn|SP
+        if (modifier_slot >= 0) emit(c, ldr_x28(16, FN_SCRATCH2));
+    }
+    emit(c, str_x28(26, FN_BRANCH_TARGET));
+    int kind = ret ? SITE_RET : ((insn & 0x200000u) ? SITE_BLR : SITE_BR);
+    add_site(c, kind, pc, (TargetSrc){.slot = FN_BRANCH_TARGET}, 0);
+    return 1;
+}
+
 static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
+    if (c->single_step) {
+        if (pc == c->single_step_pc + 4) {
+            emit_trap_insn(c, pc, FN_TRAP_DEBUG_STEP);
+            return;
+        }
+        if (pc != c->single_step_pc) {
+            emit(c, FN_NOP);
+            return;
+        }
+    } else if (c->breakpoint_count) {
+        for (size_t i = 0; i < c->breakpoint_count; ++i) {
+            if (c->breakpoints[i] == pc) {
+                emit_trap_insn(c, pc, FN_TRAP_DEBUG_BREAK);
+                return;
+            }
+        }
+    }
+    if (c->darwin_syscalls) {
+        if (emit_authenticated_branch(c, insn, pc)) return;
+        if (insn == 0xd4001001u) {
+            add_site(c, SITE_SVC, pc, (TargetSrc){.slot = -1}, 0);
+            return;
+        }
+        if ((insn & 0xffc00000u) == 0xd5000000u) {
+            uint32_t sysop = insn & ~31u;
+            unsigned rd = insn & 31u;
+            if (sysop == 0xd53bd040u) { // MRS Xt, TPIDR_EL0 -> CPU/cluster 0
+                if (rd != 31) {
+                    int slot = vreg_slot(rd);
+                    if (slot >= 0) emit(c, str_x28(31, (unsigned)slot * 8));
+                    else emit(c, mov_reg64(rd, 31));
+                }
+                return;
+            }
+            if (sysop == 0xd51bd040u) return; // MSR TPIDR_EL0, Xt -> NOP
+            if (sysop == 0xd53bd060u) { // MRS Xt, TPIDRRO_EL0 -> FN_TLS
+                if (rd != 31) {
+                    int slot = vreg_slot(rd);
+                    if (slot >= 0) {
+                        emit(c, ldr_x28(26, FN_TLS));
+                        emit(c, str_x28(26, (unsigned)slot * 8));
+                    } else {
+                        emit(c, ldr_x28(rd, FN_TLS));
+                    }
+                }
+                return;
+            }
+        }
+        if ((insn & 0xffff8000u) == 0xdac10000u) {
+            unsigned rd = insn & 31u, rn = (insn >> 5) & 31u;
+            RegPlan plan = {.count = 0};
+            if (rd != 31) plan.fields[plan.count++] = (RegField){0, rd, RU_RW};
+            if (rn != 31) plan.fields[plan.count++] = (RegField){5, rn, RU_READ};
+            emit_wrapped_plain(c, insn, &plan);
+            return;
+        }
+        if ((insn & 0xff200400u) == 0xf8200400u) {
+            unsigned rd = insn & 31u, rn = (insn >> 5) & 31u;
+            int writeback = (insn & 0x800u) && rn != rd;
+            RegPlan plan = {.count = 0};
+            if (rn != 31) plan.fields[plan.count++] = (RegField){5, rn, writeback ? RU_RW : RU_READ};
+            if (rd != 31) plan.fields[plan.count++] = (RegField){0, rd, RU_WRITE};
+            emit_wrapped_plain(c, insn, &plan);
+            return;
+        }
+    }
     AArch64Decoded d;
     aarch64_decode(insn, pc, c->isa, c->cpu, &d);
     unsigned rd = d.rd, rn = d.rn;
@@ -1427,11 +1530,11 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
     case AARCH64_DECODED_ADR: emit_value_to(c, rd, d.address); return;
     case AARCH64_DECODED_BL: add_site(c, SITE_BL, pc, (TargetSrc){.slot = -1}, d.target); return;
     case AARCH64_DECODED_B:
-        if (d.target - c->guest_page < FN_CODE_SIZE) emit_intra(c, d.target, insn, 0);
+        if (!c->single_step && d.target - c->guest_page < FN_CODE_SIZE) emit_intra(c, d.target, insn, 0);
         else emit_cross_branch_stub_ref(c, d.target);
         return;
     case AARCH64_DECODED_BCOND:
-        if (d.target - c->guest_page < FN_CODE_SIZE) {
+        if (!c->single_step && d.target - c->guest_page < FN_CODE_SIZE) {
             emit_intra(c, d.target, insn, 1);
         } else {
             // AL and NV are both always true in A64. Only a predicate with a real inverse can
@@ -1452,7 +1555,7 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             emit(c, ldr_x28(26, (unsigned)slot * 8));
             test_insn = (insn & ~31u) | 26u;
         }
-        if (d.target - c->guest_page < FN_CODE_SIZE) {
+        if (!c->single_step && d.target - c->guest_page < FN_CODE_SIZE) {
             // A TBZ or TBNZ takes two words: itself and a NOP where it reaches its target, as it
             // nearly always does, else the inverted TBZ over a B (patch_intra_branches).
             emit_intra(c, d.target, test_insn, tbz ? 3 : 2);
@@ -1668,9 +1771,11 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
         .stub_pcs = stub_pcs_tmp, .stub_pc_count = 0,
         .guest_page = req->guest_page, .bank_base = req->bank_base,
         .shadow_base = req->shadow_base, .fixed_bias = req->fixed_bias,
-        .redirect_low_window = req->redirect_low_window, .immutable = req->immutable,
+        .redirect_low_window = req->redirect_low_window, .darwin_syscalls = req->darwin_syscalls, .immutable = req->immutable,
         .ahead_of_time = req->ahead_of_time, .window = req->window, .window_shift = req->window_shift,
         .overflow = 0, .cpu = req->cpu, .isa = req->isa,
+        .breakpoints = req->breakpoints, .breakpoint_count = req->breakpoint_count,
+        .single_step = req->single_step, .single_step_pc = req->single_step_pc,
     };
 
     for (size_t w = 0; w < FN_CODE_WORDS; ++w) {

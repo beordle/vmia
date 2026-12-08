@@ -1,0 +1,122 @@
+// The page (refactor/39-terminals.md, section 6): a terminal (xterm.js, runtime/third_party/xterm)
+// on the main thread, vmia in a dedicated Web Worker (worker.mjs). The worker runs a login shell on
+// the guest's console; what the guest writes comes here as bytes, and what is typed, pasted or
+// resized goes there. Nothing of vmia runs on this thread, so a busy guest never stalls the page.
+//
+// With ?gui (or ?gui=COMMAND, words split at spaces) the page is a desktop instead
+// (refactor/40-display.md): the guest runs COMMAND (by default a weston desktop) with a Wayland
+// compositor, and its windows are drawn on a canvas that the worker draws on itself. Pointer, wheel
+// and keys go to the worker; the terminal shows what the guest writes. ?screen=webgl2 or 2d asks
+// for that way of drawing first (else WebGPU, then WebGL2, then a 2D canvas).
+//
+// With ?gpu the guest has a GPU (vmia run --gpu; refactor/41-gpu.md): /dev/dri/renderD128, its
+// rendering on the worker's WebGL2.
+import {Terminal} from './vendor/xterm/xterm.mjs';
+import {FitAddon} from './vendor/xterm/addon-fit.mjs';
+
+const status = document.getElementById('status');
+const say = (text, failed = false) => {
+  status.textContent = text;
+  status.classList.toggle('failed', failed);
+};
+
+const terminal = new Terminal({
+  cursorBlink: true,
+  fontFamily: 'ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace',
+  fontSize: 14,
+  scrollback: 5000,
+  theme: {background: '#101010'},
+});
+const query = new URLSearchParams(location.search);
+const gui = query.has('gui')
+  ? (query.get('gui') || '/usr/bin/weston --backend=wayland --renderer=pixman --fullscreen').split(' ').filter(Boolean)
+  : null;
+const gpu = query.has('gpu');
+const fit = new FitAddon();
+terminal.loadAddon(fit);
+terminal.open(document.getElementById('terminal'));
+fit.fit();
+
+const worker = new Worker(new URL('worker.mjs', import.meta.url), {type: 'module'});
+const encoder = new TextEncoder();
+
+// Keys and pastes (xterm.js gives both as onData, a paste bracketed when the guest asked for it).
+terminal.onData(text => worker.postMessage({type: 'input', bytes: encoder.encode(text)}));
+// What xterm.js reports as binary (some mouse modes) is bytes of 0-255.
+terminal.onBinary(text => worker.postMessage({type: 'input', bytes: Uint8Array.from(text, c => c.charCodeAt(0))}));
+terminal.onResize(({cols, rows}) => worker.postMessage({type: 'resize', cols, rows}));
+new ResizeObserver(() => fit.fit()).observe(document.getElementById('terminal'));
+
+worker.onmessage = ({data}) => {
+  switch (data.type) {
+  case 'output': terminal.write(data.bytes); break;
+  case 'status': say(data.text); break;
+  case 'ready':
+    say(data.text);
+    globalThis.vmiaDrawnWith = data.screen;
+    if (!gui) terminal.focus();
+    break;
+  case 'exit':
+    say(`The shell ended with status ${data.status}. Reload the page for a new one.`);
+    break;
+  case 'error': say(data.text, true); break;
+  }
+};
+worker.onerror = event => say(`vmia: ${event.message || 'the worker failed to start'}`, true);
+
+say('Loading vmia.wasm and the root file system…');
+if (gui) startDesktop();
+else worker.postMessage({type: 'start', gpu, cols: terminal.cols, rows: terminal.rows, isolated: self.crossOriginIsolated});
+
+// The desktop's canvas, handed to the worker, and the input on it.
+function startDesktop() {
+  document.body.classList.add('desktop');
+  // The terminal shows what the guest writes to a pipe, not to a terminal: no tty turns its
+  // line feeds into new lines.
+  terminal.options.convertEol = true;
+  fit.fit();
+  const element = document.getElementById('screen');
+  element.tabIndex = 0;
+  const size = () => ({width: Math.max(1, Math.round(element.clientWidth)), height: Math.max(1, Math.round(element.clientHeight)),
+                       ratio: devicePixelRatio || 1});
+  const canvas = element.transferControlToOffscreen();
+  const {width, height, ratio} = size();
+  canvas.width = Math.round(width * ratio), canvas.height = Math.round(height * ratio);
+  const prefer = query.get('screen') ? [query.get('screen'), 'webgpu', 'webgl2', '2d'] : undefined;
+  worker.postMessage({type: 'start', gui, gpu, canvas, width, height, ratio, prefer, isolated: self.crossOriginIsolated}, [canvas]);
+  new ResizeObserver(() => worker.postMessage({type: 'screen', ...size()})).observe(element);
+  const at = event => {
+    const rect = element.getBoundingClientRect();
+    return {x: event.clientX - rect.left, y: event.clientY - rect.top};
+  };
+  element.addEventListener('pointermove', event => worker.postMessage({type: 'pointer', ...at(event)}));
+  element.addEventListener('pointerleave', () => worker.postMessage({type: 'leave'}));
+  element.addEventListener('pointerdown', event => {
+    element.focus();
+    element.setPointerCapture(event.pointerId);
+    worker.postMessage({type: 'pointer', ...at(event)});
+    worker.postMessage({type: 'button', button: event.button, pressed: true});
+  });
+  element.addEventListener('pointerup', event => worker.postMessage({type: 'button', button: event.button, pressed: false}));
+  element.addEventListener('contextmenu', event => event.preventDefault());
+  element.addEventListener('wheel', event => {
+    event.preventDefault();
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? element.clientHeight : 1; // lines, pages
+    worker.postMessage({type: 'wheel', dx: event.deltaX * unit, dy: event.deltaY * unit});
+  }, {passive: false});
+  const key = pressed => event => {
+    event.preventDefault();
+    worker.postMessage({type: 'key', code: event.code, pressed, shift: event.shiftKey, ctrl: event.ctrlKey,
+                        alt: event.altKey, meta: event.metaKey, capsLock: event.getModifierState('CapsLock')});
+  };
+  element.addEventListener('keydown', key(true));
+  element.addEventListener('keyup', key(false));
+  element.focus();
+}
+// For the test (tests/web): the terminal's text, as a person reads it.
+globalThis.vmiaScreen = () => {
+  const buffer = terminal.buffer.active, lines = [];
+  for (let i = 0; i < buffer.length; ++i) lines.push(buffer.getLine(i).translateToString(true));
+  return lines.join('\n').replace(/\n+$/, '');
+};
+globalThis.vmiaSize = () => ({cols: terminal.cols, rows: terminal.rows});

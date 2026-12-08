@@ -11,7 +11,7 @@
 #include "dir_fs.h"
 #include "fork.h"
 #include "snapshot.h"
-#include "../../core/errno_map.h"
+#include "core/linux_errno.h"
 #include "../../core/instance/launch.h"
 #include "../../core/net/dns.h"
 #include "../../core/net/egress.h"
@@ -831,7 +831,7 @@ int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) 
     free(caller);
     if (error) return fail("exec: %s", error == -LINUX_E2BIG ? "the arguments and environment are too long"
                                                              : "the request cannot be made");
-    // Without -i the process reads nothing: an empty standard input, as `docker exec` gives one.
+    // Without -i the process reads nothing: an empty standard input.
     HANDLE input = spec->interactive ? GetStdHandle(STD_INPUT_HANDLE)
                                      : CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                                                    OPEN_EXISTING, 0, NULL);

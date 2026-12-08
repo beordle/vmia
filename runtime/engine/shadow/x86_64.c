@@ -3,22 +3,17 @@
 // instructions are in x86_64_system.c.
 
 #include "x86_64_internal.h"
+#include "gdb_rsp.h"
 #include "../../abi/guest_abi.h"
 #include "../../arch/x86_64/store_decode.h"
 #include "core/task/clock.h"
 #include "core/task/exec_hooks.h"
+#include "core/task/task.h"
 #include "core/util/debug_options.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-const DebugOptionInfo x86_shadow_debug_options[] = {
-    {"shadow-banks", "COUNT[:BYTES]", "at most COUNT banks of translated code per process, of BYTES each"},
-    {"shadow-faults", NULL, "report each fault the engine takes for the guest"},
-    {"shadow-unchecked", NULL, "check no page of translated code against the guest's writes"},
-    {NULL, NULL, NULL},
-};
 
 // The engine's records come from the heap; metadata_bytes counts what they hold.
 static void *new_record(X86ShadowSpace *engine, size_t size) {
@@ -545,6 +540,56 @@ static const ShadowLockOps lock_ops = {
     .wake = wake_engine,
 };
 
+static void invalidate_range(void *opaque, uint64_t start, size_t size);
+
+static int x86_gdb_init(X86ShadowSpace *engine, int port) {
+    // The engine holds no lock of its own where its threads stop for the debugger.
+    static const GdbRspEngineOps ops = {.invalidate_locked = invalidate_range};
+    if (gdb_rsp_init(port, engine->host.memory, x86_gdb_ops(), &ops, engine, X86_PAGE_SIZE, 2) != 0) return -1;
+    engine->gdb_entry_pending = 1;
+    return 0;
+}
+
+static void x86_gdb_stop(X86ShadowSpace *engine, X86ThreadState *state, int sig, int is_swbreak) {
+    gdb_rsp_set_engine(engine, state->task);
+    GuestContext regs = {0};
+    x86_shadow_save_context(&regs, state);
+    uint64_t rip = regs.rip;
+    gdb_rsp_stop_context(&regs, &rip, sig, is_swbreak, state->task);
+    regs.rip = rip;
+    x86_shadow_load_context(state, &regs);
+    if (gdb_rsp_stepping(state->task)) {
+        state->single_rip = thread_block_id(state);
+        gdb_rsp_after_enter_locked(state->task);
+    }
+}
+
+static void x86_gdb_before_continue(X86ShadowSpace *engine, X86ThreadState *state) {
+    if (engine->gdb_entry_pending) {
+        engine->gdb_entry_pending = 0;
+        x86_gdb_stop(engine, state, 5, 0);
+        return;
+    }
+    if (gdb_rsp_stepping(state->task)) {
+        gdb_rsp_set_engine(engine, state->task);
+        GuestContext regs = {0};
+        x86_shadow_save_context(&regs, state);
+        uint64_t rip = regs.rip;
+        if (gdb_rsp_before_enter_context(&regs, &rip, state->task)) {
+            regs.rip = rip;
+            x86_shadow_load_context(state, &regs);
+        }
+        if (gdb_rsp_stepping(state->task)) {
+            state->single_rip = thread_block_id(state);
+            gdb_rsp_after_enter_locked(state->task);
+        }
+        return;
+    }
+    if (gdb_rsp_has_breakpoint(state->saved_rip)) {
+        x86_gdb_stop(engine, state, 5, 1);
+    }
+}
+
 X86ShadowSpace *x86_shadow_init(const X86ShadowHost *host) {
     enum { XSAVEOPT = 1 }; // CPUID leaf 0xd, subleaf 1, EAX bit 0
     X86ShadowHost with = *host;
@@ -605,18 +650,24 @@ X86ShadowSpace *x86_shadow_init(const X86ShadowHost *host) {
         .host_unblock = no_op,
     };
     exec_hooks_set(engine->host.memory, &hooks, engine);
+    // A debugger (--debug gdb=PORT): one session for the host process, which a forked child keeps.
+    int gdb_port = gdb_rsp_port();
+    if (gdb_port < 0) fprintf(stderr, "vmia: --debug gdb=%s: not a port\n", debug_option("gdb"));
+    if (gdb_port < 0 || (gdb_port > 0 && !gdb_rsp_active() && x86_gdb_init(engine, gdb_port) != 0)) return NULL;
     return engine;
 }
 
 void x86_shadow_thread_init(X86ShadowSpace *engine, X86ThreadState *state, void *dispatch_sp, uint64_t rip,
                             uint64_t rsp) {
-    // A state the engine lists (execve) stays listed.
+    // A state the engine lists (execve) stays listed, and a safe point asked of it stays asked.
     X86ThreadState *next = state->next_thread;
     int listed = state->listed;
+    int safe_point = __atomic_load_n(&state->safe_point, __ATOMIC_SEQ_CST);
     X86CodeSpace space = state->space, shared_space = state->shared_space;
     memset(state, 0, sizeof(*state));
     state->next_thread = next;
     state->listed = listed;
+    if (safe_point) x86_shadow_request_safe_point(state);
     state->space = space;
     state->engine = engine;
     state->shared_space = shared_space;
@@ -753,6 +804,7 @@ static void empty_retired_cells_locked(X86ShadowSpace *engine);
 static size_t reuse_retired_locked(X86ShadowSpace *engine);
 
 void x86_shadow_thread_alone(X86ShadowSpace *engine, X86ThreadState *state) {
+    gdb_rsp_fork_child(); // a debugger's session stays with the parent
     engine->threads = NULL;
     engine->diverting = 0; // the other threads are not in the child
     if (state) state->diverted = 0;
@@ -1075,7 +1127,7 @@ static X86TranslateRequest block_request(X86ShadowSpace *engine, size_t bank_idx
     uintptr_t shift = share_shift(engine, bank_idx);
     const unsigned char *bank = (const unsigned char *)((uintptr_t)engine->banks[bank_idx] + shift);
     int divert = immutable && !engine->host.refresh_code && engine->host.pause_thread;
-    return (X86TranslateRequest){
+    X86TranslateRequest req = (X86TranslateRequest){
         .guest_rip = guest_rip,
         .bytes = guest_memory_data(engine->host.memory, x86_rip_address(guest_rip)),
         .max_bytes = avail,
@@ -1094,7 +1146,7 @@ static X86TranslateRequest block_request(X86ShadowSpace *engine, size_t bank_idx
         .cell_top = (uintptr_t)bank + X86_BANK_BYTES - engine->spaces.banks[bank_idx].cells,
         .insn_actions = engine->host.policy.actions,
         .isa = &engine->host.policy.isa,
-        .immutable = immutable && !engine->host.refresh_code,
+        .immutable = immutable && !engine->host.refresh_code && !gdb_rsp_active(),
         .frames_on_stack = engine->host.frames_on_stack,
         .window = window_mode(engine),
         .window_shift = engine->host.window.shift,
@@ -1105,6 +1157,8 @@ static X86TranslateRequest block_request(X86ShadowSpace *engine, size_t bank_idx
         .poll_safe_points = engine->host.poll_safe_points && !divert,
         .check_source = checked,
     };
+    gdb_rsp_breakpoints(&req.breakpoints, &req.breakpoint_count);
+    return req;
 }
 
 static void invalidate_range_locked(X86ShadowSpace *engine, uint64_t start, uint64_t size, int fixed);
@@ -1657,7 +1711,7 @@ static void share_fingerprint_set(X86ShadowSpace *engine) {
     memset(f, 0, sizeof(*f));
     memset(&own, 0, sizeof(own));
     f->format = SHADOW_SHARE_FORMAT;
-    f->arch = SHADOW_SHARE_X86_64;
+    f->translator_id = SHADOW_SHARE_X86_64;
     f->version = X86_SHARE_VERSION;
     // As block_request makes them for shared code, which is immutable.
     own.immutable = !engine->host.refresh_code;
@@ -2149,6 +2203,11 @@ static int guest_mapped(X86ShadowSpace *engine, uint64_t address) {
 static void raise_guest_signal(X86ShadowSpace *engine, X86ThreadState *state, X86ShadowSignal signal) {
     signal.precise = 1;
     x86_shadow_guest_fip(state); // as the signal frame shows it
+    if (gdb_rsp_active() &&
+        (signal.signal == LINUX_SIGSEGV || signal.signal == LINUX_SIGILL ||
+         signal.signal == LINUX_SIGTRAP || signal.signal == LINUX_SIGFPE || signal.signal == LINUX_SIGBUS)) {
+        x86_gdb_stop(engine, state, signal.signal, 0);
+    }
     engine->host.safe_point(state, &signal);
 }
 
@@ -2405,7 +2464,11 @@ static uintptr_t continue_learning(X86ShadowSpace *engine, X86ThreadState *state
         state->single_rip = thread_block_id(state);
         patch_site = learn_jump = 0;
     }
-    if (!on_compat_cpu(engine, state) && !state->single_rip) {
+    if (gdb_rsp_active() && !on_compat_cpu(engine, state)) {
+        x86_gdb_before_continue(engine, state);
+        patch_site = learn_jump = 0;
+    }
+    if (!on_compat_cpu(engine, state) && !state->single_rip && !gdb_rsp_active()) {
         uintptr_t pc = continue_unlocked(engine, state);
         if (pc && (patch_site || learn_jump))
             link_if_free(engine, ran, thread_block_id(state), pc, patch_site, learn_jump, link_jump);
@@ -3151,6 +3214,7 @@ uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
             }
         }
         if (engine->trace_faults) trace_fault(engine, state, pc, &signal);
+        if (gdb_rsp_active()) x86_gdb_stop(engine, state, signal.signal, 0);
         engine->host.safe_point(state, &signal);
     } else {
         __atomic_store_n(&state->safe_point, 0, __ATOMIC_SEQ_CST);

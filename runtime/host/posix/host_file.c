@@ -1,7 +1,7 @@
 // Host files of a POSIX host as guest open files (host_file.h).
 
 #include "host_file.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/event/pipe.h"
 #include "core/task/exec_record.h"
 #include "core/fd/file_lock.h"

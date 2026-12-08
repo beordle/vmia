@@ -85,6 +85,8 @@ typedef struct {
     void (*win_begin_resize)(void *ctx, uint32_t win_id, uint32_t edges);
     void (*win_minimize)(void *ctx, uint32_t win_id);
     void (*win_set_maximized)(void *ctx, uint32_t win_id, int maximized);
+    // Optional: the window has the whole screen (its content is the screen's size), or no longer.
+    void (*win_set_fullscreen)(void *ctx, uint32_t win_id, int fullscreen);
     void (*win_set_ime_cursor_rect)(void *ctx, uint32_t win_id, int32_t x, int32_t y, int32_t w, int32_t h);
     // Pixels are little-endian ARGB8888 (memory order B, G, R, A) or XRGB8888 (B, G, R, X).
     // `scale` is the Wayland buffer_scale (1 or 2 for Retina HiDPI).

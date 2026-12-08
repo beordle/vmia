@@ -1,10 +1,10 @@
 #ifndef ELF_RUNTIME_ENGINE_SHADOW_SHARE_AOT_H
 #define ELF_RUNTIME_ENGINE_SHADOW_SHARE_AOT_H
 
-// Translations made ahead of time (refactor/32-no-jit.md, M5; 27-shared-translations.md, section
-// 13): a file of an engine's translations of the units of code a profile says ran, made on a
-// developer's machine from a base image's files, and shipped read-only with the runtime (on iOS, the
-// signed file in the app bundle). It is a source of the instance's shared translations (share.h),
+// Translations made ahead of time (refactor/39-aot.md; 32-no-jit.md, M5; 27-shared-translations.md,
+// section 13): a file of a translator's translations of the units of code a profile says ran, made
+// on a developer's machine from a base image's files, and shipped read-only with the runtime (on iOS,
+// the signed file in the app bundle; in a browser, next to the root file system's image). It is a source of the instance's shared translations (share.h),
 // read-only, which engines look in before the instance's index: by the same key, a region (its
 // content digest, ShadowContentIdentity, and where it is mapped), the offset of the code in it, and
 // the translator's fingerprint (the guest window's kind, the CPU baseline, ahead_of_time). Its code
@@ -20,9 +20,17 @@
 //   entries       entry_count ShadowShareEntry (next, next_on_page 0), in the order of (fingerprint,
 //                 region, offset), and their code in the same order: an entry's `code` is where it
 //                 starts from the image's bank (header included), each after the one before
+//   modules       module_count ShadowAotModule, in an image of modules (below)
 //   ...           zeros, to code_offset (a multiple of SHADOW_AOT_ALIGN)
 //   code          code_bytes: the bank from SHADOW_SHARED_HEADER_BYTES on, each translation's code
 //                 followed by what the engine keeps of it (aarch64_unit.h)
+//
+// That is an image of code that runs where it lies (the shadow translators'). An image of modules
+// (an IR back end's whose code is modules of its target, refactor/39-aot.md section 3: WebAssembly)
+// has module_count modules and no code: code_bytes is 0 and code_offset is where its index ends. A
+// module is a file of its own, named by the SHA-256 of its bytes, and holds the translations of
+// consecutive entries (first_entry, entry_count), one function each, in their order. Such an entry's
+// `code` is its module's number (from 0) and its `code_bytes` its function's in the module.
 //
 // A host maps the whole file read-only for the index (shadow_aot_open), and the code again,
 // read-only and executable, SHADOW_SHARED_HEADER_BYTES after a header of the engine's own
@@ -50,12 +58,22 @@ enum {
 typedef struct {
     char magic[8]; // SHADOW_AOT_MAGIC, without its NUL
     uint32_t format; // SHADOW_AOT_FORMAT
-    uint32_t arch;   // SHADOW_SHARE_X86_64, SHADOW_SHARE_AARCH64
+    uint32_t translator_id; // shadow_translator_id (share.h): SHADOW_SHARE_AARCH64, ...
     unsigned char translator[32];
-    uint32_t fingerprint_count, region_count, entry_count, reserved;
+    uint32_t fingerprint_count, region_count, entry_count;
+    uint32_t module_count; // 0: the image's code runs where it lies
     uint64_t code_offset, code_bytes, total_bytes;
 } ShadowAotHeader;
 _Static_assert(sizeof(ShadowAotHeader) == 88, "the header is recorded as it is");
+
+// A module of an image of modules: a file of `bytes` bytes whose SHA-256 is `sha256`, which holds the
+// translations of entries [first_entry, first_entry + entry_count).
+typedef struct {
+    unsigned char sha256[32];
+    uint64_t bytes;
+    uint32_t first_entry, entry_count;
+} ShadowAotModule;
+_Static_assert(sizeof(ShadowAotModule) == 48, "a module is recorded as it is");
 
 // An image opened: pointers into its bytes, which stay where they are while it is used.
 typedef struct ShadowAotImage {
@@ -63,6 +81,7 @@ typedef struct ShadowAotImage {
     const ShadowShareFingerprint *fingerprints;
     const ShadowShareRegionKey *regions;
     const ShadowShareEntry *entries;
+    const ShadowAotModule *modules; // an image of modules', else NULL
     const unsigned char *code; // the file's code, as read (code_bytes from code_offset)
 } ShadowAotImage;
 
@@ -79,7 +98,8 @@ uint32_t shadow_aot_region(const ShadowAotImage *image, const ShadowShareRegionK
 // the image has none.
 const ShadowShareEntry *shadow_aot_find(const ShadowAotImage *image, uint32_t region, uint64_t rip,
                                         uint32_t fingerprint);
-// The translation whose code holds `offset` (from the bank's start), NULL when none does.
+// The translation whose code holds `offset` (from the bank's start), NULL when none does (and in an
+// image of modules).
 const ShadowShareEntry *shadow_aot_entry_at(const ShadowAotImage *image, uint64_t offset);
 // The guest address of the code `entry` translates.
 uint64_t shadow_aot_rip(const ShadowAotImage *image, const ShadowShareEntry *entry);
@@ -87,18 +107,19 @@ uint64_t shadow_aot_rip(const ShadowAotImage *image, const ShadowShareEntry *ent
 // ---- Making an image (the build tool, tools/aot_build.c, and the tests) --------------------------
 
 typedef struct {
-    uint32_t arch;
+    uint32_t translator_id;
     unsigned char translator[32];
     ShadowShareFingerprint *fingerprints;
     ShadowShareRegionKey *regions;
     ShadowShareEntry *entries;
-    size_t fingerprint_count, region_count, entry_count, entry_capacity;
+    ShadowAotModule *modules;
+    size_t fingerprint_count, region_count, entry_count, entry_capacity, module_count;
     unsigned char *code; // the bank from its start: its header's bytes are not written
     size_t code_end, code_capacity;
     int failed; // out of memory, or an entry out of order
 } ShadowAotWriter;
 
-void shadow_aot_writer_init(ShadowAotWriter *writer, uint32_t arch, const unsigned char translator[32]);
+void shadow_aot_writer_init(ShadowAotWriter *writer, uint32_t translator_id, const unsigned char translator[32]);
 // The number of `fingerprint` and of region `key` in the image to be, added when it has none; 0
 // without memory.
 uint32_t shadow_aot_writer_fingerprint(ShadowAotWriter *writer, const ShadowShareFingerprint *fingerprint);
@@ -111,6 +132,14 @@ size_t shadow_aot_writer_next(const ShadowAotWriter *writer);
 // 0, or -1 when out of order, too large or without memory.
 int shadow_aot_writer_add(ShadowAotWriter *writer, uint32_t fingerprint, uint32_t region, uint64_t rip,
                           uint32_t guest_bytes, uint32_t code_bytes, const void *bytes, size_t size);
+// An image of modules: adds the module of `bytes` bytes whose SHA-256 is `sha256`, and returns its
+// number (from 0), or -1 without memory (or in an image with code).
+int64_t shadow_aot_writer_module(ShadowAotWriter *writer, const unsigned char sha256[32], uint64_t bytes);
+// Adds the translation of the code at `rip` of region `region` by fingerprint `fingerprint`,
+// `guest_bytes` of it, as the next function of module `module`, the last one added. In the order of
+// (fingerprint, region, rip). 0, or -1 when out of order or without memory.
+int shadow_aot_writer_add_function(ShadowAotWriter *writer, uint32_t fingerprint, uint32_t region, uint64_t rip,
+                                   uint32_t guest_bytes, uint32_t module);
 // The bank's bytes at `offset` (from its start), to link a branch there before the image is made.
 unsigned char *shadow_aot_writer_at(ShadowAotWriter *writer, size_t offset);
 // The image, in *out (malloc'ed, `*size` bytes): 0, or -1 when the writer failed.

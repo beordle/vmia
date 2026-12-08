@@ -1,0 +1,14 @@
+# xterm.js, the terminal of the browser page (runtime/embed/web/; refactor/39-terminals.md, section 6).
+# Copied as published on npm, unchanged; nothing else of the packages is here. To update: fetch the
+# tarballs, check their sha256, copy the same files, change the versions and digests below.
+component  @xterm/xterm 6.0.0, @xterm/addon-fit 0.11.0
+license    MIT: LICENSE (@xterm/xterm), LICENSE-addon-fit (@xterm/addon-fit)
+repository https://github.com/xtermjs/xterm.js
+tarball    https://registry.npmjs.org/@xterm/xterm/-/xterm-6.0.0.tgz
+sha256     908e66e04af6c8dc6b00dd3b54de088e2e81e5ed866284fd6c2fb3c2d1c7a3f6
+tarball    https://registry.npmjs.org/@xterm/addon-fit/-/addon-fit-0.11.0.tgz
+sha256     26003b4517a132b64e4ff228fd88a5fda3fff5e606c76093f6dcff772e9ecec0
+file       xterm.mjs     package/lib/xterm.mjs        b336ec65a086c056d4804b3d4c2347da5663d3f23c3f25be866467bd8857ad59
+file       xterm.css     package/css/xterm.css        854a7c0fb70e8b1a083c16797ab827299fb18744f5ad34f227b48337e33293c6
+file       addon-fit.mjs package/lib/addon-fit.mjs    2d87e1bddc73be9111de8beee5370c3bb7aac9c94e18e6f245f02ca741ef1769
+imported   2026-12-08

@@ -3,7 +3,7 @@
 // say so, and the dispatcher takes, and a sleep lets go of, exactly the locks of the class.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "guest.h"
 #include "core/event/kernel_lock.h"
 #include "core/mm/mm.h"

@@ -10,7 +10,8 @@
 #include "window_memory.h"
 #include "win_hal.h"
 #include "abi/aarch64/context.h"
-#include "core/errno_map.h"
+#include "host/win32/errno_map.h"
+#include "../../engine/shadow/gdb_rsp.h"
 #include "core/event/kernel_lock.h"
 #include "core/task/exec_hooks.h"
 #include "core/task/signal.h"
@@ -63,6 +64,8 @@ static struct {
     uintptr_t fixed_bias;
     int redirect_low_window;
     int started; // guest code runs: fixed_bias and redirect_low_window no longer change
+    // --debug gdb=PORT: the first program waits for the debugger before its first instruction.
+    int gdb_first_stop;
     uint64_t syscalls;
     // The CPU the guest is shown (abi/cpu_model.h) and the instruction set it is held to
     // (abi/isa_policy.h, arch/aarch64/insn_isa.h), chosen at start (--cpu).
@@ -373,6 +376,10 @@ static uint64_t vdso_sigreturn(GuestAddress vdso) { return guest_vdso_arm64_sigr
 // The thread goes into translated code at `pc` with no lock held. Never returns.
 __attribute__((noreturn)) static void enter_guest(WindowsEngineThread *thread, uint64_t pc) {
     lock_engine();
+    if (arm.gdb_first_stop) {
+        arm.gdb_first_stop = 0;
+        aarch64_shadow_gdb_stop_locked(arm.space.shadow, &thread->arch, &pc, 5, 0, task_of_state(&thread->arch));
+    }
     uintptr_t shadow = aarch64_shadow_enter_locked(arm.space.shadow, &thread->arch, pc);
     unlock_engine();
     if (!shadow) fatal_stop(pc, pc, 139, "invalid continuation PC");
@@ -381,8 +388,8 @@ __attribute__((noreturn)) static void enter_guest(WindowsEngineThread *thread, u
 }
 
 // The thread's system call, `next_pc` after its SVC: the worker's (windows_guest_syscall), in a
-// GuestContext of the thread's state, which comes back from it. A successful execve set the state
-// and pc of the new program itself (thread_entry). Out of translated code the thread holds no lock:
+// GuestContext of the thread's state, which comes back from it (a successful execve's: the new
+// program's, thread_context). Out of translated code the thread holds no lock:
 // the dispatcher takes the ones the call's class names.
 uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t next_pc) {
     WindowsEngineThread *thread = (WindowsEngineThread *)arch_state;
@@ -397,8 +404,8 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         .regs = &regs,
     };
     __atomic_add_fetch(&arm.syscalls, 1, __ATOMIC_RELAXED);
-    uint64_t pc = windows_guest_syscall(thread->owner, &call, next_pc - 4) ? thread->start_pc
-                                                                          : aarch64_shadow_load_context(arch_state, &regs);
+    windows_guest_syscall(thread->owner, &call, next_pc - 4);
+    uint64_t pc = aarch64_shadow_load_context(arch_state, &regs);
     lock_engine();
     uintptr_t shadow = aarch64_shadow_enter_locked(arm.space.shadow, arch_state, pc);
     unlock_engine();
@@ -465,8 +472,14 @@ static void space_close(WindowsEngineSpace *space) {
 }
 
 // WindowsGuestEngine.start: the handler of write watches and of a guest window's faults.
+// With --debug gdb=PORT, the debugger's server (engine/shadow/gdb_rsp.h), which the first program
+// waits for (enter_guest); a fork child's has none (gdb_rsp_fork_child).
 static const char *start(WindowsEngineSpace *first) {
-    (void)first;
+    int gdb_port = gdb_rsp_port();
+    if (gdb_port < 0) return "--debug gdb=PORT: not a port";
+    if (gdb_port > 0 && aarch64_shadow_gdb_init(first->shadow, gdb_port, 2) != 0)
+        return "cannot start the GDB/LLDB server (--debug gdb)";
+    arm.gdb_first_stop = gdb_port > 0;
     return AddVectoredExceptionHandler(1, win_veh_handler) ? NULL : "cannot register the write-watch handler";
 }
 
@@ -512,6 +525,10 @@ static void thread_entry(WindowsEngineSpace *space, WindowsEngineThread *thread,
     memset(&thread->arch.saved_v, 0, sizeof(thread->arch.saved_v));
     thread->start_pc = aarch64_shadow_load_context(&thread->arch, &(GuestContext){.sp = sp.value, .pc = entry.value});
     thread->arch.tls = 0;
+}
+
+static void thread_context(WindowsEngineThread *thread, GuestContext *regs) {
+    aarch64_shadow_save_context(regs, &thread->arch, thread->start_pc);
 }
 
 // The child starts with the parent's registers at the call, x0 0.
@@ -588,13 +605,14 @@ static int fork_thread_load(WindowsEngineSpace *space, WindowsEngineThread *thre
 
 const WindowsGuestEngine windows_guest_engine_aarch64 = {
     .name = "AArch64", .machine = GUEST_AARCH64, .abi = &guest_abi_aarch64,
-    .syscall = linux_aarch64_syscall, .execve = 221, .vdso_trap = 0xd4000001u, // svc #0
+    .syscall = linux_aarch64_syscall, .vdso_trap = 0xd4000001u, // svc #0
     .place_fixed = place_fixed, .prepare_vdso = calibrate_vdso, .vdso_sigreturn = vdso_sigreturn,
     .configure = configure, .settings_bytes = sizeof(Settings), .save_settings = save_settings,
     .load_settings = load_settings, .translator = &aarch64_isa_translator, .isa = engine_isa, .set_cpu = set_cpu,
     .space_open = space_open, .space_close = space_close, .start = start, .space_exec = space_exec,
     .memory_change = memory_change, .print_stats = print_stats,
     .thread_new = thread_new, .thread_free = thread_free, .thread_entry = thread_entry, .thread_clone = thread_clone,
+    .thread_context = thread_context,
     .thread_restore = thread_restore, .tls = thread_tls, .set_tls = set_thread_tls,
     .thread_snapshot = thread_snapshot, .run = run, .thread_exit = thread_exit, .kick = kick_thread,
     .fork_thread_bytes = sizeof(ForkRegisters), .fork_thread_save = fork_thread_save,
@@ -608,10 +626,11 @@ static const DebugOptionInfo worker_debug_options[] = {
     {"shadow-trace", NULL, "report every system call"},
     {NULL, NULL, NULL},
 };
-const DebugOptionInfo *const instance_debug_options[] = {aarch64_shadow_debug_options, windows_memory_debug_options,
-                                                         window_debug_options, worker_debug_options, NULL};
+const DebugOptionInfo *const instance_debug_options[] = {aarch64_shadow_debug_options, gdb_rsp_debug_options,
+                                                         windows_memory_debug_options, window_debug_options,
+                                                         worker_debug_options, NULL};
 static const char *const sandboxes[] = {"appcontainer", "none", NULL};
 const RunHost instance_host = {
     .platform = "linux/arm64", .sandboxes = sandboxes, .empty_root = true, .pack_root = true, .detach = true,
-    .serial = true, .exec = true, .snapshot = true, .publish = true,
+    .serial = true, .names = true, .exec = true, .snapshot = true, .publish = true,
 };

@@ -1,7 +1,7 @@
 // The broker's dials on Windows (dialer_host.h).
 
 #include "dialer_host.h"
-#include "core/errno_map.h"
+#include "host/win32/errno_map.h"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>

@@ -7,7 +7,7 @@
 
 #include "abi_wire.h"
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/fd/sys_file.h"
 
 #include <stdlib.h>

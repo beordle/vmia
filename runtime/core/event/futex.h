@@ -3,7 +3,7 @@
 
 // futex(2) (refactor/04-kernel.md, "futex"; refactor/21-object-scope.md, sections 4 and 5.1).
 //
-// Keys. A futex is known by its key, as Linux's get_futex_key and gVisor's futex.Key. A local key
+// Keys. A futex is known by its key, as Linux's get_futex_key has it. A local key
 // uses the word's address in the process and distinguishes operations with FUTEX_PRIVATE_FLAG
 // from those without it. An unflagged operation on a word of a shared mapping (MAP_SHARED of
 // anonymous memory, of a tmpfs file, of a host file) has a shared key, the mapping's object
@@ -135,6 +135,9 @@ typedef struct {
     int initialized;
     // Where its shared keys wait (kernel_futex_share); NULL: every key is private.
     KernelFutexShared *shared;
+    // Counts the forks this table was reset after: a parked waiter of the parent's
+    // (core/event/park.h) that its child's copy releases is on no queue of the child's.
+    uint32_t epoch;
 } KernelFutexTable;
 
 // Optional hooks for callers that hold an outer lock (e.g. process/memory lock)

@@ -2,7 +2,7 @@
 
 #include "core/fs/mount_space.h"
 #include "core/fd/files.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/event/kernel_lock.h"
 #include "core/task/task.h"
 #include "core/fs/fuse/fusefs.h"

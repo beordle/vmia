@@ -234,6 +234,15 @@ typedef struct {
     int (*file_keep)(int64_t host_file, int64_t *handle, uint64_t identity[2]);
     void (*file_drop)(int64_t handle);
     int (*unwritten)(const MmSpace *space, uint64_t start, uint64_t size, unsigned char *map);
+    // Optional (NULL: the window is as large as it will be). For a host whose window is only as large
+    // as the process has needed so far (WebAssembly's, host/wasm/memory.h): makes it reach at least
+    // `high`, every mapping keeping its address and contents, and writes the space as it is then in
+    // `grown` (its `high`, and what the host derives from it). The window's bytes may move on the
+    // host: a pointer into them (guest_memory_data) taken before is stale. Core asks when what it
+    // places in a window whose arena reaches its top finds no room (mm_map, mremap, mm_place,
+    // mm_place_in), and before a fork copies a larger window into it (mm_fork_copy). 0, or
+    // -LINUX_ENOMEM.
+    int (*grow)(const MmSpace *space, uint64_t high, MmSpace *grown);
 } MmHost;
 
 // A file that private mappings of a memory map (GuestRegion.file): the host's own handle of it

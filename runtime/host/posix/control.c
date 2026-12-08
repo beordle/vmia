@@ -1,6 +1,6 @@
 #include "control.h"
 
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -15,6 +15,36 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#ifdef __linux__
+// A send that finds the other end gone fails with EPIPE, and raises no SIGPIPE.
+enum { NO_SIGNAL = MSG_NOSIGNAL };
+#else
+// macOS: the sockets say so themselves (SO_NOSIGPIPE, own_socket).
+enum { NO_SIGNAL = 0 };
+#endif
+
+// Makes `fd`, a socket this process got, close on exec and raise no SIGPIPE. -1 with errno.
+static int own_socket(int fd) {
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC)) return -1;
+#ifdef SO_NOSIGPIPE
+    int on = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on))) return -1;
+#endif
+    return 0;
+}
+
+// A stream socket of this process's own. -1 with errno.
+static int stream_socket(void) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd >= 0 && own_socket(fd)) {
+        int error = errno;
+        close(fd);
+        errno = error;
+        fd = -1;
+    }
+    return fd;
+}
+
 // Opens STATE_DIR/run, making it and STATE_DIR when `make`. -1 with errno.
 static int open_run_directory(const char *state_dir, int make) {
     char path[PATH_MAX];
@@ -26,58 +56,18 @@ static int open_run_directory(const char *state_dir, int make) {
     return open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 }
 
-#ifndef MSG_CMSG_CLOEXEC
-#define MSG_CMSG_CLOEXEC 0 // Darwin: received descriptors are made close-on-exec after (received_cloexec)
-#endif
-
-// The socket's address through the directory's descriptor: its name under /proc/self/fd on Linux,
-// the directory's own path on Darwin. -1 for a name too long for one.
+// The socket's address: through the directory's descriptor on Linux, its path elsewhere. -1 for
+// a name too long for one.
 static int socket_address(int directory, const char *name, struct sockaddr_un *address) {
     *address = (struct sockaddr_un){.sun_family = AF_UNIX};
-#ifdef __APPLE__
+#ifdef __linux__
+    int length = snprintf(address->sun_path, sizeof(address->sun_path), "/proc/self/fd/%d/%s", directory, name);
+#else
     char path[PATH_MAX];
     if (fcntl(directory, F_GETPATH, path)) return -1;
     int length = snprintf(address->sun_path, sizeof(address->sun_path), "%s/%s", path, name);
-#else
-    int length = snprintf(address->sun_path, sizeof(address->sun_path), "/proc/self/fd/%d/%s", directory, name);
 #endif
     return length < (int)sizeof(address->sun_path) ? 0 : -1;
-}
-
-// A stream socket that a program this process runs does not inherit. -1 with errno.
-static int stream_socket(void) {
-#ifdef SOCK_CLOEXEC
-    return socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-#else
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd >= 0 && fcntl(fd, F_SETFD, FD_CLOEXEC)) {
-        int error = errno;
-        close(fd);
-        errno = error;
-        return -1;
-    }
-    return fd;
-#endif
-}
-
-// Where recvmsg cannot make received descriptors close-on-exec (Darwin), makes them so.
-static void received_cloexec(const int *fds, size_t count) {
-    if (MSG_CMSG_CLOEXEC) return;
-    for (size_t i = 0; i < count; ++i)
-        if (fds[i] >= 0) fcntl(fds[i], F_SETFD, FD_CLOEXEC);
-}
-
-// The process at the other end of `fd`, or 0 when the host does not say.
-static long peer_pid(int fd) {
-#ifdef __APPLE__
-    pid_t pid = 0;
-    socklen_t size = sizeof(pid);
-    return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) ? 0 : (long)pid;
-#else
-    struct ucred peer = {0};
-    socklen_t size = sizeof(peer);
-    return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) ? 0 : (long)peer.pid;
-#endif
 }
 
 static int connect_to(int directory, const char *name) {
@@ -160,7 +150,7 @@ int posix_control_hand(int pair, int client, const char *line) {
     control.header = (struct cmsghdr){.cmsg_len = CMSG_LEN(sizeof(int)), .cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS};
     memcpy(CMSG_DATA(&control.header), &client, sizeof(client));
     for (;;) {
-        if (sendmsg(pair, &message, MSG_DONTWAIT | MSG_NOSIGNAL) >= 0) return 0;
+        if (sendmsg(pair, &message, MSG_DONTWAIT | NO_SIGNAL) >= 0) return 0;
         if (errno != EINTR) return -linux_errno_from_posix(errno);
     }
 }
@@ -173,20 +163,101 @@ int posix_control_take(int pair, int *client, char *line) {
         } control;
         struct iovec text = {line, CONTROL_LINE_BYTES};
         struct msghdr message = {.msg_iov = &text, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof(control)};
-        ssize_t size = recvmsg(pair, &message, MSG_CMSG_CLOEXEC);
+        ssize_t size = recvmsg(pair, &message, 0);
         if (size < 0 && errno == EINTR) continue;
         if (size < 0) return -linux_errno_from_posix(errno);
         if (!size) return -LINUX_EPIPE;
         struct cmsghdr *header = CMSG_FIRSTHDR(&message);
         int whole = header && header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS &&
                     header->cmsg_len == CMSG_LEN(sizeof(int));
-        if (whole) {
-            memcpy(client, CMSG_DATA(header), sizeof(*client));
-            received_cloexec(client, 1);
-        }
+        if (whole) memcpy(client, CMSG_DATA(header), sizeof(*client));
         // A line is what the broker sent whole, ended by its zero.
-        if (whole && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) && !line[size - 1]) return 0;
+        if (whole && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) && !line[size - 1] && !own_socket(*client)) return 0;
         if (whole) close(*client);
+    }
+}
+
+void posix_control_clients_init(PosixControlClients *clients) {
+    *clients = (PosixControlClients){0};
+    for (size_t i = 0; i < POSIX_CONTROL_PENDING; ++i) clients->slots[i].fd = -1;
+}
+
+void posix_control_clients_destroy(PosixControlClients *clients) {
+    for (size_t i = 0; i < POSIX_CONTROL_PENDING; ++i)
+        if (clients->slots[i].fd >= 0) close(clients->slots[i].fd);
+    posix_control_clients_init(clients);
+}
+
+void posix_control_clients_waits(const PosixControlClients *clients, struct pollfd *waits) {
+    for (size_t i = 0; i < POSIX_CONTROL_PENDING; ++i)
+        waits[i] = (struct pollfd){.fd = clients->slots[i].fd, .events = POLLIN};
+}
+
+void posix_control_clients_accept(PosixControlClients *clients, int listener) {
+    int client = posix_control_accept(listener);
+    if (client < 0) return;
+    size_t slot = 0;
+    for (size_t i = 0; i < POSIX_CONTROL_PENDING; ++i) {
+        if (clients->slots[i].fd < 0) {
+            slot = i;
+            break;
+        }
+        if (clients->slots[i].order < clients->slots[slot].order) slot = i;
+    }
+    if (clients->slots[slot].fd >= 0) close(clients->slots[slot].fd); // the one that has waited longest
+    clients->slots[slot].fd = client;
+    clients->slots[slot].order = ++clients->order;
+    clients->slots[slot].used = 0;
+}
+
+int posix_control_clients_read(PosixControlClients *clients, size_t slot, char *out) {
+    int client = clients->slots[slot].fd;
+    char *line = clients->slots[slot].line;
+    size_t used = clients->slots[slot].used;
+    if (client < 0) return -1;
+    ssize_t seen = recv(client, line + used, CONTROL_LINE_BYTES - used, MSG_PEEK | MSG_DONTWAIT);
+    if (seen < 0 && (errno == EAGAIN || errno == EINTR)) return -1;
+    char *end = seen > 0 ? memchr(line + used, '\n', (size_t)seen) : NULL;
+    size_t take = end ? (size_t)(end - (line + used)) + 1 : seen > 0 ? (size_t)seen : 0;
+    if (!take || recv(client, line + used, take, MSG_DONTWAIT) != (ssize_t)take ||
+        (!end && used + take == CONTROL_LINE_BYTES)) {
+        // Gone, or what it sends is no command line.
+        close(client);
+        clients->slots[slot].fd = -1;
+        return -1;
+    }
+    clients->slots[slot].used = used + take;
+    if (!end) return -1;
+    *end = 0;
+    memcpy(out, line, (size_t)(end - line) + 1);
+    clients->slots[slot].fd = -1;
+    return client;
+}
+
+// The process at the other end of the connected socket `fd`, or 0 when the host does not say.
+static long peer_pid(int fd) {
+#ifdef __linux__
+    struct ucred peer = {0};
+    socklen_t size = sizeof(peer);
+    return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) ? 0 : (long)peer.pid;
+#else
+    pid_t pid = 0;
+    socklen_t size = sizeof(pid);
+    return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) ? 0 : (long)pid;
+#endif
+}
+
+int posix_control_accept(int listener) {
+    for (;;) {
+        int fd = accept(listener, NULL, NULL);
+        if (fd < 0 && errno == EINTR) continue;
+        if (fd >= 0 && own_socket(fd)) {
+            int error = errno;
+            close(fd);
+            errno = error;
+            fd = -1;
+        }
+        return fd;
     }
 }
 
@@ -233,7 +304,7 @@ static int stream_read(void *stream, void *data, size_t size) {
 
 static int write_all(int fd, const void *data, size_t size) {
     for (size_t done = 0; done < size;) {
-        ssize_t count = send(fd, (const char *)data + done, size - done, MSG_NOSIGNAL);
+        ssize_t count = send(fd, (const char *)data + done, size - done, NO_SIGNAL);
         if (count < 0 && errno == ENOTSOCK) count = write(fd, (const char *)data + done, size - done);
         if (count < 0 && errno == EINTR) continue;
         if (count < 0) return -linux_errno_from_posix(errno);
@@ -312,7 +383,7 @@ int posix_control_take_request(int fd, void **data, size_t *size, int streams[3]
     struct iovec bytes = {header, sizeof(header)};
     struct msghdr message = {.msg_iov = &bytes, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof(control)};
     ssize_t got;
-    do got = recvmsg(fd, &message, MSG_WAITALL | MSG_CMSG_CLOEXEC);
+    do got = recvmsg(fd, &message, MSG_WAITALL);
     while (got < 0 && errno == EINTR);
     if (got < 0) return -linux_errno_from_posix(errno);
     // The streams came with the frame's first bytes, all three, or the request is no request.
@@ -321,7 +392,7 @@ int posix_control_take_request(int fd, void **data, size_t *size, int streams[3]
     size_t count = whole ? (rights->cmsg_len - CMSG_LEN(0)) / sizeof(int) : 0;
     int received[3] = {-1, -1, -1};
     if (whole) memcpy(received, CMSG_DATA(rights), (count < 3 ? count : 3) * sizeof(int));
-    received_cloexec(received, 3);
+    for (size_t i = 0; i < 3 && i < count; ++i) fcntl(received[i], F_SETFD, FD_CLOEXEC);
     int error = got != (ssize_t)sizeof(header) ? -LINUX_EPIPE
               : count != 3 || (message.msg_flags & MSG_CTRUNC) ? -LINUX_EPROTO
               : kernel_control_request_size(header, size);
@@ -363,7 +434,7 @@ int posix_control_exec(const char *state_dir, const char *name, const void *requ
     int error = write_all(fd, "exec\n", 5);
     if (!error) {
         ssize_t sent;
-        do sent = sendmsg(fd, &frame, MSG_NOSIGNAL);
+        do sent = sendmsg(fd, &frame, NO_SIGNAL);
         while (sent < 0 && errno == EINTR);
         error = sent == (ssize_t)sizeof(header) ? 0 : -linux_errno_from_posix(sent < 0 ? errno : EPIPE);
     }

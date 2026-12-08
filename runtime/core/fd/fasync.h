@@ -54,6 +54,8 @@ void kernel_fasync_restore_owner(struct KernelProcessTable *table, GuestFileAsyn
 // The process table routes them even when a reaper initiated the change.
 void kernel_fasync_notify(struct KernelProcessTable *table, const GuestFileAsync *list, size_t count,
                          int32_t code, int64_t band);
+// The same of out-of-band data: SIGURG to each owner, O_ASYNC or not.
+void kernel_fasync_urgent_notify(struct KernelProcessTable *table, const GuestFileAsync *list, size_t count);
 
 // What the host's watch matches: whether `resource` is the object it saw change.
 typedef int (*KernelFasyncMatch)(const GuestFdResource *resource, void *context);

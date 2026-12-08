@@ -4,7 +4,7 @@
 #include "darwin_guest.h"
 #include "host_abilities.h"
 #include "process.h"
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/task/task.h"
 
 #include <errno.h>

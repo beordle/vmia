@@ -19,7 +19,8 @@
 #include "../host/darwin/snapshot_gate.h"
 #include "../host/darwin/worker_start.h"
 #include "../abi/guest_abi.h"
-#include "../core/errno_map.h"
+#include "../engine/shadow/gdb_rsp.h"
+#include "host/posix/errno_map.h"
 #include "core/instance/launch.h"
 #include "core/util/debug_options.h"
 #include "engine/shadow/x86_64.h"
@@ -64,8 +65,10 @@ static struct {
     X86InsnPolicy policy;
     unsigned threads;     // live guest threads, under the process's SIGNAL locks
     int polling;          // the engine checks for safe points (more than one thread ever)
-    int exec_pending;     // execve replaced the program: the thread starts it as the call ends
+    int exec_pending;     // execve replaced the program: the call ends in its registers
     GuestAddress exec_entry, exec_stack;
+    GuestMemory exec_memory;    // the new program's, built (build_program) and not yet the process's
+    DarwinX86Memory exec_space;
 } worker;
 
 static _Alignas(64) X86Thread main_thread;
@@ -156,43 +159,41 @@ static const DarwinX86ShadowHost shadow_host = {
     .safe_point = deliver_signal, .lock_memory = lock_memory, .unlock_memory = unlock_memory};
 
 // DarwinSignalEngine.interrupt: the thread stops at its next safe point for the signals it can
-// take now.
-static void interrupt_guest(void *context) {
-    (void)context;
-    X86ThreadState *state = darwin_x86_shadow_current();
-    if (state) x86_shadow_request_safe_point(state);
-}
+// take now, and a snapshot's freeze (kernel_signal_freeze), even in a loop that makes no system
+// call: the engine steers it out of translated code (x86_shadow_steer), as Linux's does.
+static void interrupt_guest(void *context) { darwin_x86_shadow_interrupted(context); }
 
 // SIGFPE is the engine's, besides the faults every engine takes (darwin_guest.h).
 static const DarwinSignalEngine signal_engine = {.host_signals = 1u << (SIGFPE - 1), .interrupt = interrupt_guest};
 
 // ---- The process's engine (darwin_guest.h) --------------------------------------------------------
 
-// execve: the new program in an address space of its own, which takes the old one's place once
-// it is complete; the calling thread starts it as the call ends.
-static int exec_program(KernelProgram *program) {
-    if (worker.threads > 1) return -LINUX_EBUSY;
-    GuestMemory next_memory = {.page_size = worker.memory.page_size, .objects = worker.memory.objects};
-    DarwinX86Memory next_space = {0};
-    GuestAddress entry, stack;
-    int error = darwin_x86_memory_init(&next_space, &next_memory);
-    next_space.snapshots = worker.space.snapshots;
-    if (!error && darwin_x86_program_load(&next_space, program, &worker.model, &entry, &stack)) error = -LINUX_ENOMEM;
-    if (error) {
-        darwin_x86_memory_destroy(&next_space);
-        return error;
-    }
-    darwin_guest_on_exec(&program->exec);
+// execve's (DarwinGuestEngine.build, .replace): the new program in an address space of its own,
+// built once the other threads are gone, which takes the old one's place past the point of no
+// return; the calling thread's call ends in its registers.
+static int build_program(KernelProgram *program) {
+    worker.exec_memory = (GuestMemory){.page_size = worker.memory.page_size, .objects = worker.memory.objects};
+    worker.exec_space = (DarwinX86Memory){0};
+    int error = darwin_x86_memory_init(&worker.exec_space, &worker.exec_memory);
+    worker.exec_space.snapshots = worker.space.snapshots;
+    if (!error && darwin_x86_program_load(&worker.exec_space, program, &worker.model, &worker.exec_entry,
+                                          &worker.exec_stack))
+        error = -LINUX_ENOMEM;
+    if (error) darwin_x86_memory_destroy(&worker.exec_space);
+    return error;
+}
+
+static int replace_program(KernelProgram *program) {
+    (void)program;
     reset_shadow(worker.polling);
     darwin_x86_memory_destroy(&worker.space);
-    worker.memory = next_memory;
-    worker.space = next_space;
+    worker.memory = worker.exec_memory;
+    worker.space = worker.exec_space;
     worker.space.space.memory = &worker.memory;
     worker.space.space.context = &worker.space;
+    worker.exec_space = (DarwinX86Memory){0};
     X86Thread *thread = running();
     if (thread) thread->clear_tid = 0;
-    worker.exec_entry = entry;
-    worker.exec_stack = stack;
     worker.exec_pending = 1;
     return 0;
 }
@@ -217,7 +218,8 @@ static const HostMem host_mem;
 static const HostTask host_task;
 
 static const DarwinGuestEngine engine = {
-    .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .exec = exec_program, .forked = forked,
+    .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .build = build_program, .replace = replace_program,
+    .forked = forked,
     .before_fork = before_fork, .after_fork = after_fork, .mem = &host_mem, .task = &host_task,
 };
 
@@ -297,7 +299,7 @@ __attribute__((noreturn)) static void thread_exit(KernelTask *task, int status) 
 }
 
 __attribute__((noreturn)) static void process_exit(KernelTask *task, int status) {
-    (void)task;
+    gdb_rsp_on_exit(task->process, (status & 0xff) << 8); // a debugger's session hears of it
     darwin_guest_on_exit(status);
     _exit(status);
 }
@@ -312,7 +314,8 @@ static KernelInprocess *const no_inprocess = NULL;
 static const KernelThreadHost thread_host = {.inprocess = &no_inprocess,
                                              .thread_exit = thread_exit,
                                              .process_exit = process_exit,
-                                             .process_dies = process_dies};
+                                             .process_dies = process_dies,
+                                             .dying = gdb_rsp_on_exit};
 
 // ---- System calls -----------------------------------------------------------------------------------
 
@@ -417,16 +420,17 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
         forked_child = 0;
         fork_child_returns(thread, &call, &regs);
     }
-    // An execve replaced the program: the thread starts it, and its signals wait for it there.
-    kernel_thread_syscall_end(&thread_host, task, &call, result, worker.exec_pending);
+    // execve replaced the program: the thread's state is the new program's, at its entry, and the
+    // call ends as any other in those registers (a tracer's exit stop sees them).
     if (worker.exec_pending) {
         worker.exec_pending = 0;
         x86_shadow_thread_exit(state);
         x86_shadow_thread_init(worker.shadow, state, state->dispatch_sp, worker.exec_entry.value,
                                worker.exec_stack.value);
-    } else {
-        x86_shadow_load_context(state, &regs);
+        x86_shadow_save_context(&regs, state);
     }
+    kernel_thread_syscall_end(&thread_host, task, &call, result);
+    x86_shadow_load_context(state, &regs);
     return x86_shadow_continue(state);
 }
 
@@ -438,20 +442,20 @@ static const DebugOptionInfo worker_debug_options[] = {
     {"compat-trace", NULL, "with 32-bit code (a build with VMIA_X86_COMPAT_UNICORN): report what it runs"},
     {NULL, NULL, NULL},
 };
-const DebugOptionInfo *const instance_debug_options[] = {x86_shadow_debug_options, worker_debug_options, NULL};
+const DebugOptionInfo *const instance_debug_options[] = {x86_shadow_debug_options, gdb_rsp_debug_options,
+                                                         worker_debug_options, NULL};
 // Rosetta's process has no App Sandbox: the worker is this executable itself.
 static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .serial = true,
-                               .detach = true, .exec = true, .snapshot = true,
+                               .names = true, .detach = true, .exec = true, .snapshot = true,
                                .publish = true};
 
 // ---- Snapshots (core/snapshot/snapshot.h, host/darwin/snapshot_gate.h) ----------------------------
 //
 // The first process of an instance with a name has the gate. Its threads park where they reach the
 // kernel (kernel_signal_park, at the end of a system call and at a safe point), so translated code
-// polls for safe points in such a process from its start, as it does in one with several threads:
-// this host does not steer a thread out of translated code (x86_shadow_steer) as Linux's does, and a
-// thread that makes no system call would never stop otherwise. The memory is core/mm's, at the
+// polls for safe points in such a process from its start, as it does in one with several threads,
+// besides being steered there by the kick (interrupt_guest). The memory is core/mm's, at the
 // guest's own addresses (darwin_x86_memory_view); a restore maps it there again, so it fails, saying
 // where, where the restoring process has memory of its own.
 
@@ -570,7 +574,7 @@ static int restore_main(const WorkerStart *start, int snapshots) {
     // Translated code polls for safe points where several threads, or the gate, may ask for one.
     if (snapshots || threads.count > 1) reset_shadow(1);
     darwin_guest_set_signal_engine(&signal_engine);
-    linux_trace_set_mask(linux_trace_parse_env(start->trace));
+    linux_trace_set_mask(linux_trace_parse(start->trace));
     X86Thread *first;
     if ((failure = restore_threads(&threads, &first))) return report(failure);
     if (darwin_x86_shadow_thread_stacks(&first->state, &first->stacks))
@@ -637,7 +641,7 @@ int darwin_worker_main(const WorkerStart *start) {
     kernel_program_release(&program);
     if (failure) return report(failure);
     worker_start_ready(start);
-    linux_trace_set_mask(linux_trace_parse_env(start->trace));
+    linux_trace_set_mask(linux_trace_parse(start->trace));
     if ((failure = darwin_x86_shadow_init(&worker.memory, &worker.policy, &shadow_host, &worker.shadow)))
         return report(failure);
     if (snapshots) reset_shadow(1);

@@ -93,6 +93,8 @@ int64_t host_thread_cpu_ns(void) {
     return ns;
 }
 
+int host_online_cpus(void) { return (int)sysconf(_SC_NPROCESSORS_ONLN); }
+
 void host_thread_faults(uint64_t *minor, uint64_t *major) {
     struct rusage usage;
     if (getrusage(RUSAGE_THREAD, &usage)) return;

@@ -236,9 +236,14 @@ typedef struct {
     uintptr_t shadow_base;       // target address where emitted shadow code will be placed
     uintptr_t fixed_bias;        // host_bias for guest addresses < 4 GiB (when redirect_low_window != 0)
     int redirect_low_window;     // non-zero to redirect < 4 GiB memory accesses via x27 (fixed_bias)
+    int darwin_syscalls;         // non-zero: Darwin SVC #0x80, TPIDRRO_EL0 TLS, and arm64e PAC/AUT
     int immutable;               // non-zero for read-only RX code pages (enables direct cross-page patching)
     const GuestCpuModel *cpu;    // what MRS of the CPU ID registers reads; NULL for the armv8 baseline
     const GuestIsaPolicy *isa;   // the instruction set the guest is held to (insn_isa.h); NULL: none
+    const uint64_t *breakpoints; // optional guest PCs that trap with FN_TRAP_DEBUG_BREAK
+    size_t breakpoint_count;
+    int single_step;             // non-zero: execute only single_step_pc, then trap with FN_TRAP_DEBUG_STEP
+    uint64_t single_step_pc;
     // The bytes of code there is room for at shadow_base; 0: FN_MAX_TRANSLATION_WORDS words, what
     // any page fits in.
     size_t max_code_bytes;

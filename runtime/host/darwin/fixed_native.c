@@ -1,8 +1,9 @@
 #include "fixed_native.h"
 #include "../../arch/aarch64/insn_isa.h"
 #include "../../engine/shadow/aarch64.h"
+#include "../../engine/shadow/gdb_rsp.h"
 #include "core/task/exec_hooks.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/task/sys_signal.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_cred.h"
@@ -1027,7 +1028,7 @@ __attribute__((noreturn)) static void thread_exit(KernelTask *task, int status) 
 }
 
 __attribute__((noreturn)) static void process_exit(KernelTask *task, int status) {
-    (void)task;
+    gdb_rsp_on_exit(task->process, (status & 0xff) << 8); // a debugger's session hears of it
     darwin_guest_on_exit(status);
     report_stats();
     darwin_host_end(status);
@@ -1048,7 +1049,8 @@ static const KernelThreadHost thread_host = {.inprocess = &engine.inprocess,
                                              .thread_exit = thread_exit,
                                              .process_exit = process_exit,
                                              .process_dies = process_dies,
-                                             .vfork_end = vfork_end};
+                                             .vfork_end = vfork_end,
+                                             .dying = gdb_rsp_on_exit};
 
 // The thread goes back into translated code at `pc` with no lock held; NULL when there is none.
 static uintptr_t enter_guest(FixedProcess *self, AArch64ThreadState *arch_state, uint64_t pc) {
@@ -1241,9 +1243,10 @@ syscall_exit:
                 call.number, call.args[0], call.args[1], call.args[2], call.args[3],
                 call.args[4], call.args[5], result.value, state->thread.tid);
 
+    // execve replaced the program: the thread's state is the new program's, at its entry, and the
+    // call ends as any other in those registers (a tracer's exit stop sees them).
     if (state->exec_pending) {
         state->exec_pending = 0;
-        task->regs = NULL;
         memset(arch_state->saved_x, 0, sizeof(arch_state->saved_x));
         memset(arch_state->virt_x, 0, sizeof(arch_state->virt_x));
         memset(arch_state->saved_v, 0, sizeof(arch_state->saved_v));
@@ -1258,12 +1261,8 @@ syscall_exit:
         lock_engine();
         aarch64_shadow_thread_attach(self->shadow, arch_state); // a guest window's x27 again
         unlock_engine();
-        uint64_t entry = state->pending_entry.value;
-        kernel_lock_release(task);
-        uintptr_t shadow = enter_guest(self, arch_state, entry);
-        if (!shadow) fatal_guest_stop(entry, entry, SIGSEGV, "invalid exec entry PC");
-        darwin_jit_write_protect(1);
-        return shadow;
+        aarch64_shadow_save_context(&regs, arch_state, state->pending_entry.value);
+        darwin_jit_write_protect(1); // the install wrote the new program's pages
     }
 
     // An inline vfork child's execve started its program in a host process of its own (the call's
@@ -1272,7 +1271,7 @@ syscall_exit:
         kernel_lock_widen(task, KSYS_LOCK_ALL);
         result.value = finish_inline_vfork(state, &regs, result.value, 0);
     }
-    kernel_thread_syscall_end(&thread_host, task, &call, result, 0);
+    kernel_thread_syscall_end(&thread_host, task, &call, result);
     next_pc = aarch64_shadow_load_context(arch_state, &regs);
     uintptr_t shadow = enter_guest(self, arch_state, next_pc);
     if (!shadow) fatal_guest_stop(next_pc, next_pc, SIGSEGV, "invalid continuation PC");
@@ -1422,6 +1421,12 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
             kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
             kernel_signal_post(task->process, task, HOST_SIGNAL_THREAD, &fault);
             kernel_lock_release(task);
+            divert_to_signals(state, uc, guest_pc);
+            return;
+        }
+        // A debugger's session sees the fault first, at the thread's safe point (gdb_rsp_take_fault).
+        if (gdb_rsp_active()) {
+            gdb_rsp_arm_fault(linux_sig);
             divert_to_signals(state, uc, guest_pc);
             return;
         }
@@ -1587,6 +1592,13 @@ static int start_engine(DarwinGuestSpace *space, int diagnostic_fd, int trace) {
     shadow_host.shared = generates_code ? shared_banks_start(space) : NULL;
     init_host(self);
     if (!(self->shadow = aarch64_shadow_init(&self->host))) return 125;
+    // --debug gdb=PORT: the debugger's server (engine/shadow/gdb_rsp.h), which the first program
+    // waits for (run_main); a fork child has none (gdb_rsp_fork_child).
+    int gdb_port = gdb_rsp_port();
+    if (gdb_port < 0 || (gdb_port > 0 && aarch64_shadow_gdb_init(self->shadow, gdb_port, engine.diagnostic_fd) != 0)) {
+        dprintf(engine.diagnostic_fd, "vdebug: cannot serve a debugger on --debug gdb=%s\n", debug_option("gdb"));
+        return 125;
+    }
     exec_hooks_set(&space->memory, &hooks, self->shadow);
 
     static const DarwinSignalEngine signal_engine = {.interrupt = interrupt_guest};
@@ -1602,6 +1614,11 @@ static int start_engine(DarwinGuestSpace *space, int diagnostic_fd, int trace) {
 static _Noreturn void run_main(DarwinThread *thread, uint64_t pc) {
     enter_thread(thread);
     kernel_current = &thread->thread.task;
+    if (gdb_rsp_active()) { // the debugger sees the program before its first instruction
+        lock_engine();
+        aarch64_shadow_gdb_stop_locked(engine.root.shadow, &thread->arch, &pc, 5, 0, &thread->thread.task);
+        unlock_engine();
+    }
     uintptr_t shadow = enter_guest(&engine.root, &thread->arch, pc);
     if (!shadow) {
         dprintf(engine.diagnostic_fd, "vmia: cannot translate continuation %#llx\n", (unsigned long long)pc);

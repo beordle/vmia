@@ -20,7 +20,7 @@
 #include "host/posix/control.h"
 #include "host/posix/detach.h"
 
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/instance/control.h"
 #include "core/instance/launch.h"
 

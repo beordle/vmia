@@ -3,12 +3,13 @@
 
 // The transport of an instance's control channel (core/instance/control.h) on Linux and macOS: a
 // Unix stream socket STATE_DIR/run/NAME, in a directory only this user can enter. A socket's path
-// is at most 107 bytes on Linux and 103 on macOS, which a state directory can exceed: on Linux both
-// ends name the socket through a descriptor of the directory (/proc/self/fd/N/NAME); macOS has no
-// such name, and refuses a name whose whole path is too long.
+// is at most 107 bytes on Linux and 103 on macOS, which a state directory can exceed: on Linux
+// both ends name the socket through a descriptor of the directory (/proc/self/fd/N/NAME), which
+// is always short; macOS has no such name, and a name whose path does not fit is refused.
 
 #include "core/instance/control.h"
 
+#include <poll.h>
 #include <stdint.h>
 
 // A name an instance holds: the listening socket, and what removes the name again.
@@ -23,10 +24,42 @@ typedef struct {
 // that a dead instance left is replaced.
 int posix_control_listen(const char *state_dir, const char *name, PosixControlName *taken, char *message,
                          size_t capacity);
+// In the instance: the next client at the listener, closed on exec and raising no SIGPIPE when
+// it goes away. -1 with errno.
+int posix_control_accept(int listener);
 // Gives the name back: the socket is removed. For the process that answers at it, as it ends.
 void posix_control_release(PosixControlName *taken);
 // Closes the descriptors in a process that does not answer at the name.
 void posix_control_forget(PosixControlName *taken);
+
+// The clients at a listener that have not said what they want yet, for an owner that answers among
+// other business and so never waits for one (the Linux broker, the macOS supervisor): it takes
+// what a client has sent as it comes, up to the end of its command line and no further (what
+// follows is for whoever answers), and a client that says nothing only holds its place until a
+// newer one needs it.
+enum { POSIX_CONTROL_PENDING = 8 };
+typedef struct {
+    struct {
+        int fd; // -1: free
+        uint64_t order;
+        size_t used;
+        char line[CONTROL_LINE_BYTES];
+    } slots[POSIX_CONTROL_PENDING];
+    uint64_t order;
+} PosixControlClients;
+void posix_control_clients_init(PosixControlClients *clients);
+// Closes the clients that are still there.
+void posix_control_clients_destroy(PosixControlClients *clients);
+// The POSIX_CONTROL_PENDING entries to poll, into `waits` (a free slot's descriptor is -1, which
+// poll passes over).
+void posix_control_clients_waits(const PosixControlClients *clients, struct pollfd *waits);
+// Takes the next client at `listener`, in place of the one that has waited longest when all are
+// taken.
+void posix_control_clients_accept(PosixControlClients *clients, int listener);
+// Takes what client `slot` sent, once poll said it has something. The client's descriptor, now
+// the caller's, once its line is whole, the line in `line` (CONTROL_LINE_BYTES, without the
+// newline); else -1 (the line is not whole yet, or the client went away or sent no command line).
+int posix_control_clients_read(PosixControlClients *clients, size_t slot, char *line);
 
 // The broker answers at the name, and only the instance's first process can stop the guest for a
 // snapshot: the broker hands it the client's connection and the command line it read

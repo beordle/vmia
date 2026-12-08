@@ -1,6 +1,6 @@
 #include "worker_start.h"
 
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 
 #include <stdlib.h>
 #include <string.h>

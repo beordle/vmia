@@ -38,6 +38,7 @@
 #include "core/instance/image_table.h"
 #include "core/instance/process_table.h"
 #include "core/event/wake.h"
+#include "core/tty/pty.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -79,6 +80,9 @@ struct Instance {
     // (host/darwin/instance_jobs.c). On restore the logical PID stays bound to that worker.
     KernelProcessTable *processes;
     KernelCamera *camera;
+    // The GPU (core/gpu/virtgpu.h), host state of this process that the worker made: NULL where the
+    // instance has none, and then there is no /dev/dri.
+    struct KernelGpu *gpu;
     KernelUevents *uevents;
     KernelNetlinkShared *netlink; // its netlink sockets (core/net/uevent.h)
     // One operation on the instance's loopback network (core/net/loopback.h), which the
@@ -185,6 +189,8 @@ struct Instance {
     // where the broker is a host process of its own, or there is none.
     struct KernelBroker *broker;
     KernelSharedFifos *fifos;
+    // Its pseudo-terminals (core/tty/pty.h).
+    KernelPtyArea *ptys;
     // This process's view of the instance's perf events (core/perf/perf.h).
     KernelPerf *perf;
     const KernelFifoInodeOps *fifo_inodes;
@@ -259,6 +265,7 @@ typedef struct {
     KernelInstanceLocks file_locks;
     KernelSharedEvents events;
     KernelSharedFifos fifos;
+    KernelPtyArea ptys; // transient: a snapshot refuses while a terminal is open
     KernelSharedSockets inet_sockets;
     KernelCamera camera;
     KernelUevents uevents;

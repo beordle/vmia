@@ -24,7 +24,8 @@ extern HostProc windows_host_proc;
 // call, around a wait for signals. 0. `start_exec` is HostProc.start_exec, the worker's clean
 // workers (core/task/exec_record.h), or NULL for a worker without fork.
 int windows_signals_init(const KernelBlockHooks *block,
-                         int64_t (*start_exec)(KernelTask *task, int32_t pid, const struct KernelHandoff *record));
+                         int64_t (*start_exec)(KernelTask *task, int32_t pid, const struct KernelHandoff *record,
+                                              struct KernelExecStart *start));
 
 // HostProc.end_alone, for a host process that runs several guest processes
 // (refactor/22-single-process.md, section 15): `end_alone` says whether a default action that ends

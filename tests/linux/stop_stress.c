@@ -6,7 +6,9 @@
 // gives it a time limit). Then a direct child's stop and continue must still be reported to wait.
 // Last, a child that sleeps in a read is stopped again and again: the stop must reach it wherever
 // it is on its way into the read (one lost there leaves it sleeping, never stopped), and once wait
-// reports it, /proc shows it stopped (T). Linux's answers are the same.
+// reports it, /proc shows it stopped (T). And a stopped child that gets SIGCONT and at once SIGSTOP
+// is continued and stops again, which wait reports: the SIGCONT is not lost behind the stop that
+// follows it. Linux's answers are the same.
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -107,6 +109,27 @@ static int stops_in_read(int rounds) {
     return failed;
 }
 
+// A stopped child gets SIGCONT and then SIGSTOP, back to back, `rounds` times; how many of the
+// stops that follow were not reported.
+static int continue_then_stop(int rounds) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        for (;;) pause();
+    }
+    if (pid < 0) return rounds;
+    int status, failed = 0;
+    kill(pid, SIGSTOP);
+    if (!wait_within(pid, &status, WUNTRACED, 10000)) failed = rounds;
+    for (int round = 0; round < rounds && !failed; ++round) {
+        kill(pid, SIGCONT);
+        kill(pid, SIGSTOP);
+        if (!wait_within(pid, &status, WUNTRACED, 10000) || !WIFSTOPPED(status)) ++failed;
+    }
+    kill(pid, SIGKILL);
+    waitpid(pid, &status, 0);
+    return failed;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     // The members' children whose parents end come here, to be reaped.
@@ -157,6 +180,7 @@ int main(void) {
     report("stress-end", ended == MEMBERS, "a member did not end with SIGKILL");
     while (waitpid(-1, NULL, WNOHANG) > 0) {}
     report("stress-stop-in-read", stops_in_read(300) == 0, "a stop of a child going into a read was lost");
+    report("continue-then-stop", continue_then_stop(200) == 0, "a stop right after a SIGCONT was not reported");
     printf(failures ? "FAILED\n" : "PASSED\n");
     return failures != 0;
 }

@@ -20,7 +20,7 @@
 #include "proxy_fs.h"
 #include "../posix/host_events.h"
 #include "../../abi/guest_abi.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
 #include "core/task/exec_hooks.h"
@@ -32,8 +32,10 @@
 #include "core/task/sys_task.h"
 #include "core/task/seccomp.h"
 #include "core/task/vfork.h"
+#include "core/task/execve.h"
 #include "core/task/inprocess.h"
 #include "core/net/socket.h"
+#include "../../core/fs/mount_plan.h"
 #include "../../core/fs/builtin.h"
 
 #include <errno.h>
@@ -134,7 +136,7 @@ static struct {
     DarwinHostChild *host_children;
     int child_events; // the kqueue that watches them, -1 until the first fork
 } task = {.child_events = -1};
-static KernelBuiltinMounts vfs;
+static KernelMountTable mounts; // the guest's mount table, core's (core/fs/mount_plan.h)
 static KernelLocalInstance shared_instance;
 
 static KernelEgressConfig darwin_egress;
@@ -556,13 +558,6 @@ static int64_t job_call(JobRequest request, int argument, int *output) {
     return error ? -darwin_linux_errno(error) : reply.value;
 }
 
-void darwin_guest_on_exec(const KernelExec *program) {
-    kernel_process_exec(kernel_current, program);
-    guest_fd_close_on_exec(&current()->files);
-    kernel_signal_on_exec(kernel_current);
-    kernel_current->process->vdso_sigreturn = 0; // the new program's vDSO sets it
-}
-
 // ---- Files ----------------------------------------------------------------------------------------
 
 // A write found no reader: Linux's SIGPIPE goes to the writer (darwin_file.h).
@@ -602,41 +597,70 @@ static int memfd_create_host(uint64_t name_addr, uint64_t flags) {
     return err ? err : guest_fd_add(&current()->files, resource, (flags & 1u) ? GUEST_FD_CLOEXEC : 0);
 }
 
-// execve: the program read through the mount table, with its interpreter (core/task/program.h), and
-// loaded by the engine's exec, which replaces the old program only once everything else is done.
-// A vfork child's starts in a new guest process of this host process when it runs several
-// (kernel_inprocess_exec: the engine's DarwinGuestEngine.load takes `program` over); else in a host
-// fork of this worker (fork_inline_exec).
+// execve is core's (core/task/execve.h, refactor/35-exec-phases.md); the engine builds and replaces
+// the image (DarwinGuestEngine.build, .replace). A vfork child's program starts in a new guest
+// process of this host process when it runs several (kernel_inprocess_exec: the engine's
+// DarwinGuestEngine.load takes `program` over); else in a host fork of this worker
+// (fork_inline_exec), which goes on to the point of no return as the child.
 static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *ready);
 
-int64_t darwin_guest_execve(KernelTask *caller, const uint64_t args[6]) {
-    KernelProgram program = {0};
-    KernelFiles *files = caller->process->files;
-    int64_t result = kernel_exec_copy(files, current()->memory, args[0], args[1], args[2], &program.exec);
-    if (!result) result = kernel_program_prepare(files, root.process.machine, &program);
-    if (!result && task.engine->check && task.engine->check(&program)) result = -LINUX_ENOEXEC;
-    if (!result && kernel_vfork_active(caller->process) && inprocess) {
-        int64_t started = kernel_inprocess_exec(inprocess, caller, &program.exec, &program);
-        if (started < 0) {
-            kernel_program_release(&program);
-            return started;
-        }
+// The socket the parent of a host fork's vfork child waits on (fork_inline_exec), in the child.
+typedef struct DarwinExec {
+    int ready;
+} DarwinExec;
+
+static int exec_check(void *context, const KernelProgram *program) {
+    (void)context;
+    return task.engine->check && task.engine->check(program) ? -LINUX_ENOEXEC : 0;
+}
+
+static int exec_elsewhere(void *context, KernelTask *caller, KernelProgram *program, KernelFiles **files,
+                          int64_t *result) {
+    DarwinExec *exec = context;
+    if (inprocess) {
+        KernelProgram taken = *program;
+        *program = (KernelProgram){0};
+        int64_t started = kernel_inprocess_exec(inprocess, caller, &taken.exec, &taken);
+        if (started < 0) kernel_program_release(&taken);
         // The vfork child became the new process, or ended in the table (kernel_vfork_exit): either
         // way the thread is its parent's again as the call returns (the engine's join).
-        return inprocess->host;
+        *result = started < 0 ? started : inprocess->host;
+        return 1;
     }
-    int ready = -1;
-    if (!result && kernel_vfork_active(caller->process)) result = fork_inline_exec(caller, files, &ready);
-    if (!result) result = task.engine->exec(&program);
-    if (!result) darwin_guest_show_program(&program);
-    kernel_program_release(&program);
-    if (ready >= 0) {
-        // A native child was committed. A failure replacing its mappings ends
-        // that child, while EOF releases the parent's suspended vfork call.
+    int64_t forked = fork_inline_exec(caller, *files, &exec->ready);
+    if (forked) { // the parent's: the child's host pid, or the failure
+        *result = forked;
+        return 1;
+    }
+    *files = &root.kernel_files; // the vfork child's, which this process now has
+    return 0;
+}
+
+static int exec_build(void *context, KernelTask *caller, KernelProgram *program) {
+    (void)context, (void)caller;
+    return task.engine->build ? task.engine->build(program) : 0;
+}
+
+static int exec_replace(void *context, KernelTask *caller, KernelProgram *program) {
+    (void)context, (void)caller;
+    int error = task.engine->replace(program);
+    if (!error) darwin_guest_show_program(program);
+    return error;
+}
+
+static const KernelExecHost exec_host = {
+    .check = exec_check, .start_elsewhere = exec_elsewhere, .build = exec_build, .replace = exec_replace};
+
+int64_t darwin_guest_execve(KernelTask *caller, const uint64_t args[6]) {
+    DarwinExec exec = {.ready = -1};
+    int64_t result = kernel_execve(caller, caller->process->files, current()->memory, args, &exec_host, &exec);
+    if (exec.ready >= 0) {
+        // A native child was committed. A failure before its program is there ends that child,
+        // while EOF releases the parent's suspended vfork call.
         if (result) _exit(126);
         char installed = 1;
-        send(ready, &installed, sizeof(installed), MSG_NOSIGNAL);
-        close(ready);
+        send(exec.ready, &installed, sizeof(installed), MSG_NOSIGNAL);
+        close(exec.ready);
     }
     return result;
 }
@@ -652,41 +676,28 @@ int darwin_guest_first_program(size_t argc, char *const argv[], size_t envc, cha
 // guest process shows what the process table has of it (core/fs/procfs.c).
 void darwin_guest_show_program(const KernelProgram *program) {
     DarwinGuestProcess *self = current();
-    if (self == &root) kernel_program_show(&vfs, program);
+    if (self == &root) kernel_program_show(&mounts.vfs, program);
     kernel_process_show(&self->process, &program->exec);
 }
 
-// The guest's mount table: the launcher's host directories, the kernel's file systems over them,
-// and the lower layers below / (the default /etc files) and /dev (darwin_devices_ops).
+// The guest's mount table: the launcher's host directories, and around them core's
+// (core/fs/mount_plan.h), with the lower layer of /dev that reads the root's dev/ (darwin_devices_ops).
 static int mount_file_systems(void) {
     KernelFiles *files = &root.kernel_files;
     if (kernel_files_init(files, &root.files, root.process.machine, darwin_io_hooks)) return -1;
-    if (proxy_fs_mount(task.mounts, task.broker, files, root.process.instance, darwin_io_hooks)) return -1;
-    unsigned builtins = KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE;
-    KernelPath udev;
-    if (!kernel_path_resolve(files, KERNEL_AT_FDCWD, "/run/udev", 0, &udev)) {
-        kernel_path_release(&udev);
-        builtins |= KERNEL_BUILTIN_UDEV;
-    }
-    kernel_builtin_init(&vfs, root.process.machine, builtins,
-                        root.memory, &root.files, darwin_vfs_pid, darwin_vfs_ppid);
-    if (kernel_builtin_join(&vfs, root.process.instance)) return -1;
-    vfs.proc.instance = root.process.instance;
-    if (darwin_serial_devices(&vfs.dev.serial)) return -1;
+    KernelMountPlan plan;
+    KernelMountPlanDir dirs[ROOTFS_MOUNT_MAX];
+    if (proxy_fs_open(task.mounts, task.broker, root.process.instance, darwin_io_hooks, &plan, dirs)) return -1;
+    task.devices = (KernelMount){.prefix = "/dev", .ops = &darwin_devices_ops}; // its fs: the root's mount
+    plan.devices = &task.devices;
+    const KernelMountProcess process = {root.process.machine, root.memory, &root.files, darwin_vfs_pid,
+                                        darwin_vfs_ppid};
+    if (kernel_mount_table_build(&mounts, &plan, files, &process, root.process.instance)) return -1;
+    if (darwin_serial_devices(&mounts.vfs.dev.serial)) return -1;
     // Fork inherits these wrappers before the host assigns a child pid. Keeping the description
     // from open also lets the instance reap it after an abrupt exit.
-    vfs.shm.track_regular_opens = 1;
-    vfs.proc.describe_host_fd = darwin_file_describe;
-    if (kernel_builtin_mount(&vfs, files)) return -1;
-    // The table is complete, so its entries stay where they are.
-    const char *rest;
-    KernelMount *root_mount = (KernelMount *)kernel_files_find_mount(files, "/", &rest);
-    task.devices = (KernelMount){.prefix = "/dev", .ops = &darwin_devices_ops, .fs = root_mount};
-    for (unsigned i = 0; i < files->fs->mount_count; ++i) {
-        KernelMount *mount = &files->fs->mounts[i];
-        if (mount == root_mount) mount->fallback = &vfs.etc;
-        else if (!strcmp(mount->prefix, task.devices.prefix)) mount->fallback = &task.devices;
-    }
+    mounts.vfs.shm.track_regular_opens = 1;
+    mounts.vfs.proc.describe_host_fd = darwin_file_describe;
     return 0;
 }
 
@@ -818,7 +829,7 @@ static int64_t checkpoint_mapping_handle(const GuestFdResource *file, KernelObje
 void darwin_guest_checkpoint_save(KernelSnapshotSave *save) {
     save->process = &root.process;
     save->files = &root.kernel_files;
-    save->proc = &vfs.proc;
+    save->proc = &mounts.vfs.proc;
     save->brk_start = root.image_base + root.image_size;
     save->brk = root.brk;
     save->mapped_file = checkpoint_mapped_file;
@@ -827,7 +838,7 @@ void darwin_guest_checkpoint_save(KernelSnapshotSave *save) {
 void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore) {
     restore->process = &root.process;
     restore->files = &root.kernel_files;
-    restore->proc = &vfs.proc;
+    restore->proc = &mounts.vfs.proc;
     restore->block = darwin_io_hooks;
     restore->host_kinds = darwin_snapshot_files(&restore->host_kind_count);
     restore->mapped_file_handle = checkpoint_mapping_handle;
@@ -1197,9 +1208,11 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
         if (mapping.fd < 0 && res->ops && res->ops->memory_object && res->ops->get_flags) {
             int64_t handle;
             uint64_t capacity, inode;
-            int error = res->ops->memory_object(res->metadata, args[5] + size, &handle, &capacity, &inode);
+            uint64_t at = args[5];
+            int error = res->ops->memory_object(res->metadata, args[5] + size, &at, &handle, &capacity, &inode);
             if (error) return error;
             mapping.fd = (int)handle;
+            mapping.offset = at;
             object_access = res->ops->get_flags(res->metadata) & O_ACCMODE;
         }
         if (mapping.fd < 0) return -LINUX_ENODEV;
@@ -1735,7 +1748,7 @@ static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *ins
 void darwin_guest_terminal_signal(int signal) { kernel_signal_from_terminal(&root.process, 0, signal); }
 
 void darwin_guest_on_exit(int status) {
-    kernel_builtin_exit(&vfs);
+    kernel_builtin_exit(&mounts.vfs);
     kernel_tmpfs_rights_exit(root.process.instance);
     // A forked process's end is the supervisor's to attest, and its parent's worker imports it
     // (darwin_instance_shared_import): it leaves its CPU times. The first process, which the

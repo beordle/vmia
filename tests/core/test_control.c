@@ -4,7 +4,7 @@
 // snapshot ends only once the client has published the file.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "instance/control.h"
 #include "core/task/sys_process.h"
 

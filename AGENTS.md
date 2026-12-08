@@ -34,8 +34,29 @@ mkdir /tmp/alpine && tar -xzf /tmp/alpine.tar.gz -C /tmp/alpine
   `--env-host` starts from the caller's whole environment.
 - Exit status 125 is vmia's own failure (for example the program was not found), 2 a command line
   it does not understand; any other status is the guest's.
-- Alpine's commands are symbolic links to `/bin/busybox`. If your sandbox's `tar` refuses to
-  create links, call `/bin/busybox APPLET` directly, as above.
+- Alpine's commands are symbolic links to `/bin/busybox`, and their targets are absolute. If your
+  sandbox's `tar` refuses such links (some save each as a plain file that holds its target, and
+  then `sh`, `ls` and the rest fail with `Permission denied`), let vmia unpack the archive: it
+  unpacks tar itself and keeps the links inside the root (`core/util/archive.h`).
+
+  ```sh
+  VMIA_HOME=/tmp/vmia-home /tmp/vmia/vmia import /tmp/alpine.tar.gz
+  export VMIA_TEST_ROOTFS=/tmp/vmia-home/images/default/rootfs   # the root the guest checks use
+  ```
+
+### A shell in the browser
+
+```sh
+ZIG=.../ziglang/zig sh runtime/tools/build_web.sh /tmp/alpine /tmp/web   # vmia.wasm, rootfs.pack, the page
+node runtime/embed/web/serve.mjs /tmp/web                                # http://127.0.0.1:8080/
+```
+
+The page runs `vmia.wasm` in a Web Worker with a login shell on a terminal (xterm.js); any static
+web server will do. `runtime/refactor/39-terminals.md` section 6 says what it is and what was tried.
+`?gui=COMMAND` (words split at spaces; the default is a nested weston) makes the page a desktop
+instead: the guest's Wayland windows on a canvas, drawn with WebGPU, WebGL2 or a 2D canvas,
+whichever the browser has first (`runtime/refactor/40-display.md` section 4). The root file system
+needs the program: Alpine's minirootfs has no Wayland client.
 
 ### Snapshot a running process and resume it
 
@@ -53,7 +74,9 @@ that it can resume on another machine: the default is the best named baseline th
 (`x86-64-v3-crypto` on most machines), and of a guest started with `--cpu host` `vmia snapshot`
 needs `--same-cpu`. Without `--exit` the process runs on after the snapshot. When no snapshot can
 be taken, `vmia snapshot` says why (`no snapshot: ...`), exits 1, and the process runs on. The
-same file restores in the Windows x64 worker (`runtime/refactor/11-snapshot.md`, "跨主机迁移").
+same file restores in the Windows x64 worker, and in macOS's x86-64 worker (Rosetta; compiled
+only: `tests/migrate/hosts.sh` carries one between hosts by hand) (`runtime/refactor/11-snapshot.md`,
+"跨主机迁移").
 
 ### Options of `vmia run`
 
@@ -66,19 +89,21 @@ same file restores in the Windows x64 worker (`runtime/refactor/11-snapshot.md`,
 | `-v HOST:GUEST[:ro]` | a host directory inside the guest |
 | `-w DIR`, `-e NAME[=VALUE]`, `--user UID[:GID]` | working directory, environment, identity |
 | `--name NAME` | the name `vmia exec`, `vmia snapshot` and `vmia stop` find the instance by |
+| `-t`, `--tty-size COLSxROWS` | a terminal for the guest: the caller's own, or where vmia makes one (WebAssembly) one of that size |
 | `--cpu BASELINE\|host` | CPU the guest sees: `x86-64-v2`, `x86-64-v3-crypto`, …; default: the best named one the host has; `host` cannot be snapshotted for another machine |
 | `--egress SETTING` | `deny`, `socks5://HOST:PORT` or `http://HOST:PORT`; default is direct |
 | `-p HOST_PORT:GUEST_PORT` | publish a guest port on the host |
 | `--serial HOST GUEST` | a host serial port (Linux `/dev/tty*`, macOS `/dev/cu.*`, Windows `COMn`) as the guest's `/dev/ttyUSBn` or `/dev/ttyACMn` |
 | `--trace[=LIST]` | system call trace on stderr: all, or a list of `fs`, `net`, `mem`, `proc`, `sig`, `sync` |
 | `--debug KEY[=VALUE]` | a debugging switch; `--debug help` lists them |
+| `--debug gdb=PORT` | serve GDB/LLDB on 127.0.0.1:PORT; the guest waits before its first instruction (`gdb -ex "target remote 127.0.0.1:PORT"`, `lldb -o "gdb-remote 127.0.0.1:PORT"`; what is not there yet: `runtime/refactor/40-vdebug.md` section 4) |
 
 The only environment variable vmia reads for itself is `VMIA_HOME`, its state directory (default `~/.vmia`):
 the sockets of named instances and the translations kept between runs.
 
 `vmia ps` lists the running instances that have a name, and `vmia stop NAME` ends one.
 `vmia exec [-i] [-w DIR] [-e ...] [--user ...] NAME PROGRAM [ARG...]` starts one more process in a
-named instance, as `docker exec` does: it has no parent there and a session of its own, its
+named instance: it has no parent there and a session of its own, its
 environment is built as `vmia run` builds one (not the instance's), stdin is `/dev/null` unless
 `-i`, and its exit status is vmia's. `-t` is not there yet; on Windows it has run under wine
 only, and on macOS it is compiled only (`runtime/refactor/31-cli.md`, section 5.1). On Linux, images (but the
@@ -113,9 +138,10 @@ they point `images/default/rootfs` at `VMIA_TEST_ROOTFS`. On Windows the image i
 | Host | Guest | How to build | State |
 | --- | --- | --- | --- |
 | Linux x86-64 | x86-64 | `runtime/tools/build_linux.sh` | runs here as `vmia`; the reference for every other host |
-| macOS Apple Silicon | AArch64, and x86-64 through Rosetta | `runtime/build.sh` (arm64 `vmia` and its worker bundle), `runtime/build_rosetta_macos.sh` (x86-64 `vmia`); needs Xcode | runs on a Mac only; from Linux it can be compiled, not run |
+| macOS Apple Silicon | AArch64, and x86-64 through Rosetta | `runtime/build.sh` (arm64 `vmia`, also its instances' worker), `runtime/build_rosetta_macos.sh` (x86-64 `vmia`); needs Xcode | runs on a Mac only; from Linux it can be compiled, not run |
 | Windows x64 | x86-64 | `runtime/tools/build_windows.sh` (zig) | runs under wine from Linux; native Windows results are not recorded yet |
 | Windows ARM64 | AArch64 | `runtime/tools/build_windows.sh --arch aarch64` | links; has not been run |
+| WebAssembly (Node, a browser page) | x86-64, on the IR interpreter | `runtime/tools/build_wasm.sh` (zig) writes `vmia.wasm`; `runtime/embed/js/node.mjs` runs it; `runtime/tools/build_web.sh ROOTFS OUT` makes the page's static directory, `node runtime/embed/web/serve.mjs OUT` serves it | runs here in Node: check V (`tests/wasm/run.sh`) runs `busybox sh -c 'ls / \| wc -l'` and a few more against the native answers; the page runs a login shell on a terminal in headless Chromium (check H, `tests/web/run.sh`); Safari, Firefox and real devices not tried (`runtime/refactor/39-terminals.md` section 6) |
 | iOS (in an app) | AArch64 | check G (`ios-aarch64-worker`, a static library; `worker/ios_aarch64.h`) | compiles for aarch64-ios against zig's Darwin headers; has not been run, and needs the threaded tier to run on a device (`runtime/refactor/06-hosts.md` section 6.4) |
 
 Per-capability results: `tests/elf-runtime/BASELINE.md`. There is no Android host. macOS and iOS are one
@@ -131,20 +157,23 @@ those.
 
 | Directory | Owns | May not |
 | --- | --- | --- |
-| `core/` | Linux's semantics: tasks, signals, descriptors, file systems, sockets, memory, snapshots, FUSE | include a host's system headers |
+| `core/` | Linux's semantics: tasks, signals, descriptors, file systems, sockets, terminals (`core/tty/`, `refactor/39-terminals.md`), memory, snapshots, FUSE | include a host's system headers |
 | `abi/` | guest ABIs (AArch64, x86-64): structures, signal frames, CPU model | |
 | `arch/` | instruction translators | know a host |
 | `engine/shadow/` | the shadow translation engines, host primitives behind a table of callbacks | |
-| `host/<os>/` | everything that depends on a host (`posix`, `linux`, `darwin`, `win32`) | hold Linux semantics |
+| `host/<os>/` | everything that depends on a host (`posix`, `linux`, `darwin`, `win32`, `wasm`) | hold Linux semantics |
 | `worker/` | one file per host and guest architecture that assembles a guest process from a `RunSpec` | read the command line or the environment |
 | `cli/` | the `vmia` command: `command.c` parses the arguments into a `RunSpec` (`core/instance/run_spec.h`), the same on every host | know a host |
-| `display/` | the macOS Wayland compositor (not linked into `vmia` yet) | be part of a worker |
-| `third_party/` | upstream code vendored unchanged (zstd's decoder, Mbed TLS), each with an `UPSTREAM.txt` saying where from and how to update it | be edited: its own unit beside it includes it |
+| `display/` | the Wayland compositor every host shares (`wayland.c`), its runners on a host's sockets (`wayland_posix.c`) or the instance's (`wayland_kernel.c`), and each host's display (`display_cocoa.m`, `display_wasm.c`); `refactor/40-display.md` | hold Linux semantics: the runner on the instance's sockets uses core's |
+| `embed/js/` | the JavaScript embedder of `vmia.wasm`: `vmia.mjs` for any JavaScript host, `node.mjs` for Node | hold anything but loading the module and wiring its streams |
+| `embed/web/` | the browser page: `page.mjs` (the terminal, on the main thread), `worker.mjs` (vmia in a Web Worker), `serve.mjs` (a development server, Node only) | hold what `vmia.mjs` can do for every JavaScript host |
+| `third_party/` | upstream code vendored unchanged, each with an `UPSTREAM.txt` saying where from and how to update it: zstd's decoder, Mbed TLS, a subset of SoftFloat 3e (`arch/x86_64`'s x87), xterm.js (the page's terminal) | be edited: its own unit beside it includes it |
 
 The command line is one program on every host (`runtime/refactor/31-cli.md`): `cli/main.c`, with
 each host behind `core/instance/launch.h`. On macOS `vmia` is also the worker of its instances
 (`host/darwin/launch.c`, `instance_role`), started with a start record (`core/instance/worker_start.h`)
-and no environment; what macOS does not take yet it refuses, and 31-cli.md lists.
+and no environment; what macOS does not take yet (images, `--gui`) it
+refuses, and 31-cli.md lists.
 
 `runtime/sources.txt` lists every compilation unit; a new `.c` file must be added there.
 `tools/check_layout.sh` enforces the include directions above.
@@ -163,6 +192,7 @@ sh tests/core/run.sh /tmp/unit               # core unit tests alone
 CC=gcc CFLAGS='-fsanitize=address,undefined -fno-sanitize-recover=all' \
   sh tests/core/run.sh /tmp/unit-asan        # the same under ASan, UBSan and LeakSanitizer
 sh runtime/tools/check_build.sh --only K     # leaks of the Linux worker: L's guests, LeakSanitizer build
+sh runtime/tools/check_build.sh --only H     # the browser page in headless Chromium (Playwright, when there)
 ```
 
 - Memory errors. The core unit tests run under AddressSanitizer (double frees, uses after free,
@@ -176,7 +206,9 @@ sh runtime/tools/check_build.sh --only K     # leaks of the Linux worker: L's gu
   `ZIG=.../ziglang/zig`), which builds the Linux worker against musl, cross-compiles the macOS and
   Windows workers and builds the guest test programs. `WORKER_CC=cc` builds the Linux worker
   with glibc instead, in `tests/linux/run.sh` and `tests/perf/bench.py`; check K's leak-checking
-  worker is glibc's (`CC=clang`). Set `VMIA_TEST_ROOTFS=/tmp/alpine` for the guest checks.
+  worker is glibc's (`CC=clang`). Set `VMIA_TEST_ROOTFS=/tmp/alpine` for the guest checks; it
+  must have Alpine's symbolic links (see above: `vmia import` when `tar` will not make them). L
+  also drives the debugger's server with lldb (`tests/vdebug/run.sh`) and says so when it skips it.
 - Checks that run the Windows worker (S, N, M) need wine and are skipped without it.
 - Performance: `tests/perf/README.md`; committed runs are in `tests/perf/results/`. Report a
   performance change as a ratio to native from an interleaved run, with the machine it ran on.
@@ -191,6 +223,23 @@ sh runtime/tools/check_build.sh --only K     # leaks of the Linux worker: L's gu
   state "compiled only" rather than implying a result.
 - **No workarounds for one program.** If an application needs something, implement the Linux
   interface it uses.
+- **Settings come from the command line, never the environment.** The command line puts what
+  the instance is into `RunSpec` (`core/instance/run_spec.h`); a debugging switch is
+  `--debug KEY[=VALUE]`, declared in a table by the layer that reads it (`core/util/debug_options.h`)
+  and listed by the worker that assembles that layer. Do not add a `getenv` for a setting. Every variable
+  still read is a line of `runtime/tools/environment_known.txt`, and check A fails on a read
+  without one: facts of the host (`HOME`, `TMPDIR`, the proxy variables `vmia` honours), and
+  macOS's display until `--gui` comes (`runtime/refactor/31-cli.md`, section 3), which only
+  shrinks. No worker reads any: macOS's get a start record (`core/instance/worker_start.h`).
+- **A feature arrives with its check and its design.** Its test runs in a letter of
+  `runtime/tools/check_build.sh` (and the script's table of scenarios names the letter for its
+  paths); its design is a section of `runtime/refactor/`, with what is not done and what was not
+  run; its writable globals have a scope in `runtime/tools/globals.txt`, and what belongs to one
+  guest process or one engine is a field of that object, not a global. A check that cannot run
+  here says that it skipped and why; it never passes in silence.
+- **A section of `sources.txt` links what its code needs.** Code that needs a host primitive is
+  not put in a section that tests or tools link without a host: it gets a section of its own,
+  listed by the targets that have a host (as `shadow-debug` is).
 - Build with `-Wall -Wextra -Werror`; no committed executables; no new dependencies without a
   design note.
 - Commit subjects are `area: what changed`, with measurements in the body when the change is
@@ -200,7 +249,8 @@ sh runtime/tools/check_build.sh --only K     # leaks of the Linux worker: L's gu
 
 - Process creation is the slowest thing the runtime does (fork about 10×, fork+exec about 20×
   native on Linux); shell-heavy workloads show it.
-- A snapshot is refused while the instance has a FUSE mount, another process or an AF_UNIX socket,
-  and of a guest that sees the host's own CPU (`--cpu host`) unless `vmia snapshot --same-cpu`.
+- A snapshot is refused while the instance has a FUSE mount, another process, an AF_UNIX socket or
+  a pseudo-terminal of its own, and of a guest that sees the host's own CPU (`--cpu host`) unless
+  `vmia snapshot --same-cpu`.
 - The guest runs with the invoking user's permissions. The Linux worker is for trusted programs;
   it is not a security boundary.

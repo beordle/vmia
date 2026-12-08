@@ -1,8 +1,9 @@
 // Several guest processes in one host process (inprocess.h).
 
 #include "core/task/inprocess.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/instance/instance.h"
+#include "core/task/ptrace.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 #include "core/task/timer.h"
@@ -98,7 +99,9 @@ int64_t kernel_inprocess_exec(KernelInprocess *inprocess, KernelTask *task, cons
     KernelItimerState real; // which execve keeps
     kernel_timers_export_real(task->process, &real);
     kernel_cpu_carry(child.process, task->process); // what the vfork child used is the program's
+    kernel_ptrace_take_over(child.task, task); // its execve, which the event carries on
     kernel_process_exec(child.task, exec);
+    kernel_ptrace_program_started(child.task);
     guest_fd_close_on_exec(child.files);
     kernel_signal_on_exec(child.task);
     kernel_timers_import_real(child.process, &real);
@@ -128,6 +131,9 @@ void kernel_inprocess_end(KernelInprocess *inprocess, KernelInprocessChild *chil
     kernel_process_fork_release(process, child->files, child->kernel_files); // its descriptors first
     kernel_process_exit(process, status);
     kernel_lock_release(&holder);
+    // Its timers go with its memory: what drives them stopped (the timer thread ended, or the time
+    // queue's entry left the scheduler).
+    kernel_timers_end(process, NULL);
     kernel_current = caller;
     guest_vdso_clock_detach(process->memory);
     kernel_task_release(child->task);

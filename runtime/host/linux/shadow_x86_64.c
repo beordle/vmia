@@ -17,7 +17,7 @@
 #include "../../abi/guest_abi.h"
 #include "../../abi/x86_64/context.h"
 #include "../../arch/x86_64/shadow_abi.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/event/kernel_lock.h"
 #include "core/host_sync.h"
 #include "core/instance/code_share.h"
@@ -1228,12 +1228,18 @@ static int shadow_attach(LinuxGuestThread *thread, LinuxEngineSpace *space, void
     return 0;
 }
 
-static _Noreturn void shadow_enter(LinuxGuestThread *thread, const LinuxProgram *program) {
+// In execve, inside the call: the state is the thread's own until the call returns
+// (x86_shadow_host_syscall), which loads `regs` back into it, and its dispatch stack is the one
+// the call runs on, at the same top. A kick not yet answered by a safe point (thread->interrupted,
+// which only the safe point clears) is still the new program's to answer: every host call would
+// fail with EINTR until it is.
+static void shadow_start(LinuxGuestThread *thread, const LinuxProgram *program, GuestContext *regs) {
     ShadowThread *shadow = shadow_of(thread);
     x86_shadow_thread_init(shadow->space->shadow, &shadow->state, shadow->dispatch_top, program->entry, program->sp);
+    if (atomic_load(&thread->interrupted)) x86_shadow_request_safe_point(&shadow->state);
     shadow->state.fs_base = thread->guest_fs;
     shadow->state.task = thread->task;
-    enter_translated(&shadow->state, x86_shadow_continue(&shadow->state));
+    if (regs) worker_context(regs, thread, &shadow->state);
 }
 
 static int shadow_clone(LinuxGuestThread *parent, LinuxGuestThread *child, uint64_t stack) {
@@ -1307,7 +1313,10 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
     return x86_shadow_continue(state);
 }
 
+// The host thread's mark first, then the engine's request: a state set up again meanwhile
+// (shadow_start) either keeps the request or sees the mark.
 static void shadow_kick(LinuxGuestThread *thread) {
+    atomic_store(&thread->interrupted, 1);
     X86ThreadState *state = thread_state(thread);
     if (state) x86_shadow_request_safe_point(state);
     linux_thread_kick(thread);
@@ -1350,7 +1359,7 @@ const LinuxEngine linux_shadow_engine = {
     .open = shadow_open,
     .attach = shadow_attach,
     .exec = shadow_exec,
-    .enter = shadow_enter,
+    .start = shadow_start,
     .clone = shadow_clone,
     .fork = shadow_fork,
     .close = shadow_close,
@@ -1362,5 +1371,6 @@ const LinuxEngine linux_shadow_engine = {
     .interrupted = shadow_interrupted,
     .arch_prctl = shadow_arch_prctl,
     .thread_bases = shadow_thread_bases,
+    .mapped_file = linux_shadow_mapped_file,
 };
 

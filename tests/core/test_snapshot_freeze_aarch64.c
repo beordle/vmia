@@ -7,7 +7,7 @@
 #include "core/event/kernel_lock.h"
 #include "core/task/sys_signal.h"
 #include "engine/shadow/aarch64.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 
 #include <stdint.h>
 

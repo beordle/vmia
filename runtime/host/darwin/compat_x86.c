@@ -1,3 +1,4 @@
+#include "core/util/debug_options.h"
 #include "core/event/kernel_lock.h"
 #include "core/guest.h"
 #include "core/mm/mm.h"

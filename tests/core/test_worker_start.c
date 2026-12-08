@@ -3,7 +3,7 @@
 // refused.
 
 #include "check.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/instance/worker_start.h"
 
 #include <stdlib.h>

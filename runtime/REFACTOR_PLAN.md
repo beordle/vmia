@@ -70,7 +70,7 @@
 | shadow（影子翻译） | `fixed_native.c` | `engine/shadow/x86_64*.c`（`host/win32/shadow_x86_64.c`） | `aarch64_worker.c` |
 | native（原地执行） | 已删除（含静态 PIE 和双映射 JIT 路径；双映射代码的失效已移植到影子引擎） | 已删除 | 无 |
 
-Unicorn 加 AOT（macOS 路径 2，`fixed_elf.c`、`fixed_aot.c`）移到仓库根目录的 `archive/exec-legacy/`，冻结在归档时的状态，不参与构建。
+Unicorn 加 AOT（macOS 路径 2，`fixed_elf.c`、`fixed_aot.c`）移到仓库根目录的 `archive/exec-legacy/`，冻结在归档时的状态，不参与构建（`archive/` 后来整个删除）。
 
 **D2：管道有两种承载。** macOS 用宿主管道，Windows 用 `core/event/pipe.c` 的内存管道，两者实现同一个 `KernelFileOps`。这不是一条孤立的平台配置，而是作用域规则的结果：内存管道是进程级对象，`fork` 之后父子各有一份，所以只能用在不会 `fork` 的宿主上。阶段 7 把这条规则写进代码。epoll 的记账逻辑统一到 `core/event/epoll.c` 是可选项，见阶段 3 细则末尾。
 

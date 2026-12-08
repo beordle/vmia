@@ -1,0 +1,55 @@
+# virglrenderer, the host side of virtio-gpu's 3D (virgl) protocol: it runs the Gallium command
+# streams the guest's Mesa driver (virtio_gpu_dri) writes on a GL or GLES context of the host's
+# (refactor/41-gpu.md: why vmia carries it, and where its GL comes from). Vendored unchanged: never
+# edit a file under src/.
+#
+# src/ is the part of upstream's src/ that its GL renderer (vrend) compiles with vmia's settings,
+# and the headers those units include: not Venus, the DRM native contexts, the render server
+# (proxy), video, or upstream's own EGL, GLX and GBM, which vmia replaces with the host's GL
+# contexts (create_gl_context and make_current of its callbacks). src/drm/drm_renderer.h,
+# src/proxy/proxy_renderer.h and src/venus/vkr_allocator.h are included by virglrenderer.c only.
+#
+# vmia/ is vmia's own, beside it, under vmia's terms:
+#   config.h            what upstream's meson writes to config.h, for vmia's settings
+#   port.h              the first thing every unit includes: config.h, and what a host's C
+#                       library lacks (WASI: getuid, dup, ETIME, the ioctl macros)
+#   units/*.c           one unit per upstream unit: port.h, then that file (sources.txt, section
+#                       [virglrenderer])
+#   generated/u_format_table.c
+#                       upstream's src/gallium/auxiliary/util/u_format_table.py run on its
+#                       u_format.csv, as upstream's meson runs it:
+#                         python3 src/gallium/auxiliary/util/u_format_table.py \
+#                           src/gallium/auxiliary/util/u_format.csv > vmia/generated/u_format_table.c
+#   epoxy/gl.h, epoxy.c libepoxy's interface as virglrenderer uses it: the GL commands, and three
+#                       questions about the current context answered from GL itself
+#   epoxy/gl_generated.h, gen_gl.py
+#                       the GL types, enums and commands, generated from Khronos' gl.xml (below;
+#                       Apache-2.0) over the sources vmia builds:
+#                         python3 vmia/gen_gl.py gl.xml vmia/epoxy/gl_generated.h \
+#                           --local glGetString,glGetStringi,glMapBufferRange,glFlushMappedBufferRange,glUnmapBuffer \
+#                           src/*.c src/gallium/auxiliary/*/*.c src/mesa/util/*.c vmia/epoxy.c
+#                       A command is an import of the host's GL (vmia.wasm: of the module "gl",
+#                       embed/web/gl.mjs) but for the --local ones, which host/wasm/gl.c implements.
+#   wasi/pthread.h, wasi/wasi_threads.c
+#                       POSIX threads for a module of one thread (WASI has no <pthread.h>):
+#                       virglrenderer makes threads only for VIRGL_RENDERER_THREAD_SYNC and
+#                       VIRGL_RENDERER_ASYNC_FENCE_CB, which vmia does not ask for
+#
+# To update: fetch the tag below as upstream's release tarball and check its sha256, copy the same
+# files of its src/ over these (and any new file one of them includes), regenerate
+# vmia/generated/u_format_table.c and vmia/epoxy/gl_generated.h as above, compile the [virglrenderer]
+# section (tools/check_build.sh, check V) to see whether a unit was added or removed upstream, and
+# update version, commit, tarball and tree below. tree is the sha256 of "sha256sum" of every file
+# under src/, sorted by path, as listed from this directory:
+#   (find src -type f | LC_ALL=C sort | xargs sha256sum) | sha256sum
+component  virglrenderer
+license    MIT COPYING
+repository https://gitlab.freedesktop.org/virgl/virglrenderer
+version    1.1.0
+tag        1.1.0
+tarball    https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/1.1.0/virglrenderer-1.1.0.tar.gz
+tarball-sha256 9996b87bda2fbf515473b60f32b00ed58847da733b47053923fd2cb035a6f5a2
+imported   2026-12-08
+tree       f343bee7dfd29e82567b65c35ac6d9b7b3914aae584159ee6c2f6b769f54dfe4
+gl.xml     https://raw.githubusercontent.com/KhronosGroup/OpenGL-Registry/main/xml/gl.xml, fetched
+           2026-12-08, sha256 b9ca2cfa5c676e901c20d34af3407f1687cde0f1336a5ff7a8974d04c7494ad3

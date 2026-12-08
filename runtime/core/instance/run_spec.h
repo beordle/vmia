@@ -90,6 +90,9 @@ typedef struct {
 
     bool interactive; // the guest reads the caller's standard input
     bool tty;         // the guest gets a terminal
+    // The size of the terminal -t gives where the host makes it (the WebAssembly host's console),
+    // or 0 for 80 x 24; where the guest's terminal is the caller's own, it keeps that one's size.
+    unsigned tty_cols, tty_rows;
     bool detach;      // the command returns once the instance runs
     // -d: the file the guest's standard output and error go to (its standard input is empty). The
     // command line fills it in ($VMIA_HOME/logs/NAME.log), and the name, when -d has none.
@@ -97,6 +100,7 @@ typedef struct {
     bool remove;      // the instance's writable layer goes when it ends
 
     const char *gui; // NULL without a display; "" or the display's settings with one
+    bool gpu;        // the guest has a GPU: /dev/dri/renderD128 on the host's (refactor/41-gpu.md)
     bool audio;
     RunSerial *serials;
     size_t serial_count;
@@ -129,12 +133,16 @@ typedef struct {
     // An empty root in memory: the image `scratch`, and a restore that names no root.
     bool empty_root;
     bool pack_root;    // --root FILE, a rootfs pack
+    // Images by name (`vmia run IMAGE ...`): the host finds the image the name gives, and says when
+    // it has none of that name. The WebAssembly host's are what its embedder hands it.
+    bool images;
     bool cache_policy; // --root and -v take cache=
     bool publish;      // -p
     bool detach;       // -d
+    bool names;        // --name: other commands reach the instance (vmia snapshot, stop, exec)
     bool exec;         // vmia exec: one more process in a running instance (instance_exec)
     bool snapshot;     // vmia snapshot of its instances, and vmia restore
-    bool gui, audio, serial;
+    bool gui, gpu, audio, serial;
 } RunHost;
 
 // The name of the image that is an empty root.
@@ -155,12 +163,21 @@ bool run_spec_empty_root(const RunSpec *spec);
 // (KernelSnapshotRestore.remap): one list with commas between, in *out, which the caller frees;
 // NULL for none. Returns 0, or -1 when memory runs out.
 int run_spec_remap(const RunSpec *spec, char **out);
+// The same of any such list (a start record's, core/instance/worker_start.h).
+int run_strings_remap(const RunStrings *remap, char **out);
+
+// Where a guest with a display finds it, where the instance makes it (a host whose guests' sockets
+// are the instance's: refactor/40-display.md): the Wayland socket $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY,
+// which run_spec_environment names in the guest's environment.
+#define RUN_DISPLAY_RUNTIME_DIR "/run/vmia"
+#define RUN_DISPLAY_WAYLAND "wayland-0"
 
 // The environment the guest's first program starts with, as "NAME=VALUE" strings in *out, which
 // the caller frees (the array, not the strings): the caller's whole environment with --env-host,
 // otherwise PATH, HOME and LANG of the guest's own and the caller's TERM; then what -e sets or
 // passes on, each name once, the last setting of it. `caller` is the caller's environment, ended
-// by NULL. Returns 0, or -1 when memory runs out.
+// by NULL. With a display (--gui, on a host that makes it), XDG_RUNTIME_DIR and WAYLAND_DISPLAY
+// name it, before -e. Returns 0, or -1 when memory runs out.
 int run_spec_environment(const RunSpec *spec, char *const *caller, RunStrings *out);
 
 // Releases the specification's arrays, and leaves it empty.

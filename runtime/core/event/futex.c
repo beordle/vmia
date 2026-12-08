@@ -1,10 +1,12 @@
 #include "core/event/futex.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/mm/mm.h"
 #include "core/instance/process_table.h"
+#include "core/event/park.h"
 #include "core/task/task.h"
 
 #include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum {
@@ -139,9 +141,18 @@ struct KernelFutexWaiter {
     int linked;
     int woken;
     int interrupted;
-    // What the waiting thread sleeps on. Wakers signal it with the waiter's bucket locked, which
-    // the waiter also holds when it looks at `woken` and resets the blocker, so no wake-up is lost.
-    KernelThreadBlocker blocker;
+    // What the waiting thread sleeps on: its own, or its park's (core/event/park.h). Wakers
+    // signal it with the waiter's bucket locked, which the waiter also holds when it looks at
+    // `woken` and resets the blocker, so no wake-up is lost.
+    KernelThreadBlocker *blocker;
+    KernelThreadBlocker own;
+    // What ends the wait besides a wake-up: its deadline, and the table's interrupts since it began.
+    KernelTimespec deadline;
+    int has_deadline, realtime;
+    uint64_t start_gen;
+    // A parked waiter's table, and its epoch then (KernelFutexTable.epoch).
+    KernelFutexTable *table;
+    uint32_t epoch;
 };
 
 static inline uint32_t futex_hash(uint64_t address) {
@@ -207,48 +218,68 @@ void kernel_futex_init(KernelFutexTable *table) {
 
 void kernel_futex_reset_after_fork(KernelFutexTable *table) {
     KernelFutexShared *shared = table->shared;
+    uint32_t epoch = table->epoch + 1;
     kernel_futex_init(table);
     table->shared = shared;
+    table->epoch = epoch;
 }
 
 void kernel_futex_share(KernelFutexTable *table, KernelFutexShared *shared) { table->shared = shared; }
 
-// Sleeps until `waiter`, queued in the bucket *bucket_index names and with that bucket locked, is
-// woken (0), `deadline` passes on its own clock (-LINUX_ETIMEDOUT), or, when `interruptible`, the
-// waiter is interrupted (kernel_futex_interrupt_*) or the calling thread can take a signal
-// (-LINUX_EINTR, as kernel_blocker_wait_interruptible). The bucket is unlocked while it sleeps.
-// FUTEX_REQUEUE may move the waiter to another bucket meanwhile: on return *bucket_index names the
-// bucket that held it, still locked, and the waiter is no longer queued. A realtime deadline is
-// converted again after every wake-up, so a change of the realtime clock moves it.
-static int sleep_waiter(KernelFutexTable *table, KernelFutexWaiter *waiter, uint32_t *bucket_index,
-                        const KernelTimespec *deadline, int realtime, int interruptible) {
-    uint64_t start_gen = atomic_load_explicit(&table->interrupt_gen, memory_order_acquire);
-    uint32_t cur = *bucket_index;
-    int result = 0;
+// With the bucket *cur names locked: follows the waiter to the bucket that holds it now, which
+// FUTEX_REQUEUE may have moved it to, and leaves that one locked in *cur.
+static void follow_waiter(KernelFutexTable *table, KernelFutexWaiter *waiter, uint32_t *cur) {
     for (;;) {
-        for (;;) {
-            uint32_t owner = atomic_load_explicit(&waiter->bucket_idx, memory_order_acquire);
-            if (owner == cur) break;
-            bucket_unlock(&table->buckets[cur]);
-            cur = owner;
-            bucket_lock(&table->buckets[cur]);
-        }
-        if (waiter->woken) {
-            result = 0;
-            break;
-        }
-        if (result) break;
-        if (interruptible && (waiter->interrupted ||
-                              atomic_load_explicit(&table->interrupt_gen, memory_order_acquire) != start_gen)) {
-            result = -LINUX_EINTR;
-            break;
-        }
-        int64_t until = -1;
-        if (deadline && (result = monotonic_deadline(deadline, realtime, &until))) break;
-        kernel_blocker_reset(&waiter->blocker);
+        uint32_t owner = atomic_load_explicit(&waiter->bucket_idx, memory_order_acquire);
+        if (owner == *cur) return;
+        bucket_unlock(&table->buckets[*cur]);
+        *cur = owner;
+        bucket_lock(&table->buckets[*cur]);
+    }
+}
+
+// What the wait of `waiter`, its bucket *cur locked (follow_waiter), comes to now: 0 when it was
+// woken, -LINUX_ETIMEDOUT when its deadline passed on its own clock, -LINUX_EINTR when
+// `interruptible` and it was interrupted (kernel_futex_interrupt_*), or 1 to wait on, until *until
+// (monotonic; < 0: never). A realtime deadline is converted again each time, so a change of the
+// realtime clock moves it.
+static int waiter_state(KernelFutexTable *table, KernelFutexWaiter *waiter, uint32_t *cur, int interruptible,
+                        int64_t *until) {
+    follow_waiter(table, waiter, cur);
+    if (waiter->woken) return 0;
+    if (interruptible && (waiter->interrupted ||
+                          atomic_load_explicit(&table->interrupt_gen, memory_order_acquire) != waiter->start_gen))
+        return -LINUX_EINTR;
+    *until = -1;
+    if (waiter->has_deadline) {
+        int result = monotonic_deadline(&waiter->deadline, waiter->realtime, until);
+        if (result) return result;
+    }
+    return 1;
+}
+
+// Sleeps until `waiter`, queued in the bucket *bucket_index names and with that bucket locked, is
+// woken (0), its deadline passes (-LINUX_ETIMEDOUT), or, when `interruptible`, it is interrupted or
+// the calling thread can take a signal (-LINUX_EINTR, as kernel_blocker_wait_interruptible). The
+// bucket is unlocked while it sleeps. On return *bucket_index names the bucket that held it
+// (follow_waiter), still locked, and the waiter is no longer queued.
+static int sleep_waiter(KernelFutexTable *table, KernelFutexWaiter *waiter, uint32_t *bucket_index,
+                        int interruptible) {
+    uint32_t cur = *bucket_index;
+    int result;
+    for (;;) {
+        int64_t until;
+        result = waiter_state(table, waiter, &cur, interruptible, &until);
+        if (result != 1) break;
+        kernel_blocker_reset(waiter->blocker);
         bucket_unlock(&table->buckets[cur]);
-        result = sleep_once(&waiter->blocker, until, interruptible);
+        int slept = sleep_once(waiter->blocker, until, interruptible);
         bucket_lock(&table->buckets[cur]);
+        if (slept) {
+            follow_waiter(table, waiter, &cur);
+            result = waiter->woken ? 0 : slept; // a wake-up beside the signal wins
+            break;
+        }
     }
     bucket_unlink(&table->buckets[cur], waiter);
     *bucket_index = cur;
@@ -263,7 +294,7 @@ static int wake_bucket_locked(KernelFutexBucket *bucket, uint64_t address, int c
         if (!cur->woken && cur->address == address && (cur->mask & mask)) {
             cur->woken = 1;
             bucket_unlink(bucket, cur);
-            kernel_blocker_signal(&cur->blocker, 0);
+            kernel_blocker_signal(cur->blocker, 0);
             ++woken;
         }
         cur = next;
@@ -313,7 +344,7 @@ void kernel_futex_interrupt_all(KernelFutexTable *table) {
         KernelFutexBucket *b = &table->buckets[i];
         bucket_lock(b);
         for (KernelFutexWaiter *w = b->head; w; w = w->next)
-            kernel_blocker_signal(&w->blocker, 0);
+            kernel_blocker_signal(w->blocker, 0);
         bucket_unlock(b);
     }
 }
@@ -326,19 +357,79 @@ void kernel_futex_interrupt_tid(KernelFutexTable *table, uint32_t tid) {
         for (KernelFutexWaiter *w = b->head; w; w = w->next) {
             if (w->tid == tid) {
                 w->interrupted = 1;
-                kernel_blocker_signal(&w->blocker, 0);
+                kernel_blocker_signal(w->blocker, 0);
             }
         }
         bucket_unlock(b);
     }
 }
 
+// A parked waiter (core/event/park.h), taken off its queue unless it was woken, and freed: what the
+// park releases when the call ends without running again (its thread ends, or its process forked
+// and the child lets go of the other threads).
+static const char park_tag = 0; // what kernel_park_keep keeps a waiter under: its address
+
+static void release_waiter(void *object) {
+    KernelFutexWaiter *waiter = object;
+    KernelFutexTable *table = waiter->table;
+    if (table->epoch == waiter->epoch) {
+        uint32_t cur = atomic_load_explicit(&waiter->bucket_idx, memory_order_acquire);
+        bucket_lock(&table->buckets[cur]);
+        follow_waiter(table, waiter, &cur);
+        bucket_unlink(&table->buckets[cur], waiter);
+        bucket_unlock(&table->buckets[cur]);
+    }
+    free(waiter);
+}
+
+// The call parks with `waiter` queued, its bucket `cur` locked, until *until: the park keeps the
+// waiter, and the run again takes it back and looks at it (private_wait). Unlocks the bucket.
+static int park_waiter(KernelTask *task, KernelFutexTable *table, KernelFutexWaiter *waiter, uint32_t cur,
+                       int64_t until) {
+    kernel_blocker_reset(waiter->blocker); // a wake-up from here on signals it
+    bucket_unlock(&table->buckets[cur]);
+    int error = kernel_park_keep(task, waiter, release_waiter, &park_tag);
+    if (error) return error;
+    int64_t parked = kernel_park_hold(task, 0, 0, NULL, until);
+    if (parked == KERNEL_PARK) return KERNEL_PARK;
+    // A signal: unless a wake-up came first, which wins.
+    kernel_park_reclaim(task, &park_tag);
+    bucket_lock(&table->buckets[cur]);
+    follow_waiter(table, waiter, &cur);
+    int woken = waiter->woken;
+    bucket_unlink(&table->buckets[cur], waiter);
+    bucket_unlock(&table->buckets[cur]);
+    free(waiter);
+    return woken ? 0 : (int)parked;
+}
+
+// A wait that parked runs again: it does not look at the word again (a wake-up that came while the
+// word still held the value would be lost), but at its waiter, which a wake-up marked woken.
+static int private_wait_again(KernelTask *task, KernelFutexTable *table, KernelFutexWaiter *waiter) {
+    uint32_t cur = atomic_load_explicit(&waiter->bucket_idx, memory_order_acquire);
+    bucket_lock(&table->buckets[cur]);
+    int64_t until;
+    int result = waiter_state(table, waiter, &cur, 1, &until);
+    if (result == 1) return park_waiter(task, table, waiter, cur, until);
+    bucket_unlink(&table->buckets[cur], waiter);
+    bucket_unlock(&table->buckets[cur]);
+    free(waiter);
+    return result;
+}
+
 // Sleeps on the word at `address` (`word` in this process) while it holds `expected`, as thread
 // `tid` with bitset `mask`: FUTEX_WAIT. 0, -EAGAIN when the word holds something else, -ETIMEDOUT,
 // or -EINTR when `interruptible` (sleep_waiter).
+// Where the call may park, an interruptible wait parks instead of sleeping.
 static int private_wait(KernelFutexTable *table, const uint32_t *word, uint64_t address, uint32_t expected,
                         uint32_t mask, uint32_t tid, const KernelTimespec *deadline, int realtime,
                         const KernelFutexHooks *hooks, int interruptible) {
+    // Where the call may, an interruptible wait parks (core/event/park.h) with its waiter on the heap.
+    KernelTask *task = kernel_current;
+    int parking = interruptible && kernel_park_may(task);
+    KernelFutexWaiter *again = parking ? kernel_park_reclaim(task, &park_tag) : NULL;
+    if (again) return private_wait_again(task, table, again);
+
     uint32_t cur_b = futex_hash(address);
     bucket_lock(&table->buckets[cur_b]);
     if (__atomic_load_n(word, __ATOMIC_SEQ_CST) != expected) {
@@ -346,24 +437,43 @@ static int private_wait(KernelFutexTable *table, const uint32_t *word, uint64_t 
         return -LINUX_EAGAIN;
     }
 
-    KernelFutexWaiter waiter = {
-        .address     = address,
-        .mask        = mask,
-        .tid         = tid,
-        .linked      = 0,
-        .woken       = 0,
-        .interrupted = 0,
+    KernelFutexWaiter stack_waiter;
+    KernelFutexWaiter *waiter = parking ? malloc(sizeof(*waiter)) : &stack_waiter;
+    if (!waiter) {
+        bucket_unlock(&table->buckets[cur_b]);
+        return -LINUX_ENOMEM;
+    }
+    *waiter = (KernelFutexWaiter){
+        .address = address, .mask = mask, .tid = tid,
+        .deadline = deadline ? *deadline : (KernelTimespec){0, 0}, .has_deadline = deadline != NULL,
+        .realtime = realtime, .start_gen = atomic_load_explicit(&table->interrupt_gen, memory_order_acquire),
+        .table = table, .epoch = table->epoch,
     };
-    atomic_init(&waiter.bucket_idx, cur_b);
-    kernel_blocker_init(&waiter.blocker);
-    bucket_append(&table->buckets[cur_b], &waiter);
+    atomic_init(&waiter->bucket_idx, cur_b);
+    if (parking) {
+        waiter->blocker = kernel_park_blocker(task);
+    } else {
+        kernel_blocker_init(&waiter->own);
+        waiter->blocker = &waiter->own;
+    }
+    bucket_append(&table->buckets[cur_b], waiter);
+
+    if (parking) {
+        int64_t until;
+        int result = waiter_state(table, waiter, &cur_b, 1, &until);
+        if (result == 1) return park_waiter(task, table, waiter, cur_b, until);
+        bucket_unlink(&table->buckets[cur_b], waiter);
+        bucket_unlock(&table->buckets[cur_b]);
+        free(waiter);
+        return result;
+    }
 
     // Release outer lock AFTER enqueuing waiter under bucket lock (strictly outer -> bucket order).
     unlock_outer(hooks);
 
-    int wait_err = sleep_waiter(table, &waiter, &cur_b, deadline, realtime, interruptible);
+    int wait_err = sleep_waiter(table, waiter, &cur_b, interruptible);
     bucket_unlock(&table->buckets[cur_b]);
-    kernel_blocker_destroy(&waiter.blocker);
+    kernel_blocker_destroy(&waiter->own);
 
     // Re-acquire outer lock ONLY AFTER releasing bucket lock (no lock-order inversion).
     lock_outer(hooks);
@@ -564,16 +674,142 @@ static int shared_sleep(KernelFutexShared *view, KernelSharedFutexWaiter *w, Ker
     return result;
 }
 
+// A shared wait that parked (core/event/park.h): its record, the watch of its wake point its waiter
+// waits on, and what ends it besides a wake-up. Without a record (the table was full), only when
+// it stops looking. The record is the instance's: it goes in the process that claimed it
+// (`process`), since the child of a fork lets go of the other threads' parked waits.
+typedef struct {
+    KernelFutexShared *view;
+    KernelSharedFutexWaiter *w;
+    KernelWakeWatch watch;
+    KernelTimespec deadline;
+    int has_deadline, realtime;
+    int queued; // the record is on its bucket's queue (until a waker takes it off)
+    int32_t process;
+} ParkedShared;
+
+static const char shared_park_tag = 0; // what kernel_park_keep keeps a ParkedShared under
+
+// The parked wait ends: its record leaves its queue unless it was woken, and is free; 0 when it
+// was woken, else `result`.
+static int shared_unpark(ParkedShared *parked, int result) {
+    KernelFutexShared *view = parked->view;
+    KernelSharedFutexWaiter *w = parked->w;
+    if (w && parked->process == view->processes->self) {
+        uint32_t bucket = atomic_load(&w->bucket);
+        shared_lock(view, bucket);
+        for (uint32_t owner; (owner = atomic_load(&w->bucket)) != bucket;) {
+            shared_unlock(view, bucket);
+            shared_lock(view, bucket = owner);
+        }
+        if (atomic_load(&w->state) == SHARED_WOKEN) result = 0;
+        else if (parked->queued) shared_unlink(view->table, bucket, (uint32_t)(w - view->table->waiters));
+        shared_unlock(view, bucket);
+        atomic_store(&w->pid, 0);
+    }
+    if (w) kernel_wake_unwatch(view->wake, &parked->watch);
+    free(parked);
+    return result;
+}
+
+static void release_parked_shared(void *object) { shared_unpark(object, 0); }
+
+// The call parks on `parked`'s record until it is woken or its deadline passes, or it ends now:
+// woken (0), timed out, or a signal (EINTR, unless a wake-up came first).
+static int shared_park(KernelTask *task, ParkedShared *parked) {
+    enum { CROWDED_NS = 1000000 };
+    KernelFutexShared *view = parked->view;
+    KernelSharedFutexWaiter *w = parked->w;
+    int error = kernel_park_keep(task, parked, release_parked_shared, &shared_park_tag);
+    if (error) return error; // the keep released it
+    int64_t until = -1;
+    int result = parked->has_deadline ? monotonic_deadline(&parked->deadline, parked->realtime, &until) : 0;
+    // Reserved even without a record: it resets the blocker the crowded sleep waits on.
+    KernelParkWait *wait = result ? NULL : kernel_park_reserve(task, w ? 1 : 0);
+    if (!result && !wait) result = -LINUX_ENOMEM;
+    if (!result && !w) {
+        // No record: a millisecond at most, then as if woken.
+        int64_t crowded = kernel_clock_monotonic_ns() + CROWDED_NS;
+        if (until < 0 || crowded < until) until = crowded;
+    } else if (!result) {
+        wait->queue = &parked->watch.queue;
+        wait->waiter.interest_mask = GUEST_EVENT_IN;
+        kernel_wq_add(wait->queue, &wait->waiter);
+        uint32_t bucket = atomic_load(&w->bucket);
+        shared_lock(view, bucket);
+        for (uint32_t owner; (owner = atomic_load(&w->bucket)) != bucket;) {
+            shared_unlock(view, bucket);
+            shared_lock(view, bucket = owner);
+        }
+        int woken = atomic_load(&w->state) == SHARED_WOKEN;
+        shared_unlock(view, bucket);
+        if (woken) kernel_park_drop(wait, 1);
+        else result = 1;
+    }
+    if (result == 1) {
+        int64_t parked_result = kernel_park_hold(task, 1, 0, NULL, until);
+        if (parked_result == KERNEL_PARK) return KERNEL_PARK;
+        result = (int)parked_result;
+    } else if (!result && !w) {
+        int64_t parked_result = kernel_park_hold(task, 0, 0, NULL, until);
+        if (parked_result == KERNEL_PARK) return KERNEL_PARK;
+        result = (int)parked_result;
+    }
+    kernel_park_reclaim(task, &shared_park_tag);
+    return shared_unpark(parked, result);
+}
+
 // private_wait's for shared key `key`. Without a free record, the thread sleeps a millisecond at
-// most and returns as if woken: its caller looks at its word again, and waits again.
+// most and returns as if woken: its caller looks at its word again, and waits again. Where the call
+// may, an interruptible wait parks instead (shared_park), and its run again looks at its record,
+// not at the word.
 static int shared_wait(KernelFutexShared *view, KernelFutexKey key, const uint32_t *word, uint32_t expected,
                        uint32_t mask, uint32_t tid, const KernelTimespec *deadline, int realtime,
                        const KernelFutexHooks *hooks, int interruptible) {
     enum { CROWDED_NS = 1000000 };
     KernelSharedFutexTable *table = view->table;
+    KernelTask *task = kernel_current;
+    int parking = interruptible && kernel_park_may(task);
+    ParkedShared *again = parking ? kernel_park_reclaim(task, &shared_park_tag) : NULL;
+    if (again) {
+        // A crowded wait ends as if woken; a queued one waits on for its record.
+        if (!again->w) return shared_unpark(again, 0);
+        return shared_park(task, again);
+    }
+    KernelSharedFutexWaiter *w = shared_claim(view);
+    if (parking) {
+        if (!w && __atomic_load_n(word, __ATOMIC_SEQ_CST) != expected) return -LINUX_EAGAIN;
+        ParkedShared *parked = calloc(1, sizeof(*parked));
+        if (!parked) {
+            if (w) atomic_store(&w->pid, 0);
+            return -LINUX_ENOMEM;
+        }
+        *parked = (ParkedShared){.view = view, .w = w, .deadline = deadline ? *deadline : (KernelTimespec){0, 0},
+                                 .has_deadline = deadline != NULL, .realtime = realtime,
+                                 .process = view->processes->self};
+        if (!w) return shared_park(task, parked);
+        uint32_t index = (uint32_t)(w - table->waiters);
+        uint32_t bucket = shared_hash(key);
+        w->tid = tid;
+        w->key = key;
+        w->mask = mask;
+        w->next = w->prev = 0;
+        atomic_store(&w->bucket, bucket);
+        atomic_store(&w->state, SHARED_QUEUED);
+        kernel_wake_watch(view->wake, &parked->watch, &w->wake);
+        kernel_wake_arm(view->wake, &w->wake);
+        shared_lock(view, bucket);
+        if (__atomic_load_n(word, __ATOMIC_SEQ_CST) != expected) {
+            shared_unlock(view, bucket);
+            return shared_unpark(parked, -LINUX_EAGAIN);
+        }
+        shared_append(table, bucket, index);
+        parked->queued = 1;
+        shared_unlock(view, bucket);
+        return shared_park(task, parked);
+    }
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
-    KernelSharedFutexWaiter *w = shared_claim(view);
     int result;
     if (!w) {
         int64_t until = kernel_clock_monotonic_ns() + CROWDED_NS, limit = -1;

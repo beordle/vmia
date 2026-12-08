@@ -1,6 +1,6 @@
 #include "root.h"
 #include "builtin.h"
-#include "../errno_map.h"
+#include "core/linux_errno.h"
 
 KernelMount *kernel_root_mount(KernelRoot *root, const KernelRootSource *source, KernelFiles *files, int *error) {
     *root = (KernelRoot){.kind = source->kind};

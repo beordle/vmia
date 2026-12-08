@@ -5,7 +5,7 @@
 
 #include "check.h"
 
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "host_events.h"
 #include "core/instance/instance.h"
 #include "net/egress.h"

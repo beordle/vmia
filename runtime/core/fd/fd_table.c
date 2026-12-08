@@ -1,5 +1,5 @@
 #include "core/fd/fd_table.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fd/file_lock.h"
 #include "core/event/kernel_lock.h"
 #include "core/host_sync.h"

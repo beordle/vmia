@@ -408,7 +408,7 @@ guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿�
 
 ## 跨主机迁移
 
-Linux x86-64 worker 和 Windows x64 worker 写同一种快照，互相恢复。恢复的逻辑只有 core 的一份（`kernel_snapshot_restore`）；每个 worker 只提供宿主原语：在同一地址映射内存（`MmSpace`/`MmHost`，Windows 是 arena 里的 `windows/memory.c`）、用记录的寄存器建线程（`KernelSnapshotRestore.thread` 回调，然后 `x86_shadow_thread_restore`）、重新打开宿主文件（挂载表）、绑定标准流和建管道（宿主文件种类）。
+Linux x86-64 worker、Windows x64 worker 和 macOS 的 x86-64 worker（Rosetta，只编译过）写同一种快照，互相恢复。恢复的逻辑只有 core 的一份（`kernel_snapshot_restore`）；每个 worker 只提供宿主原语：在同一地址映射内存（`MmSpace`/`MmHost`，Windows 是 arena 里的 `windows/memory.c`）、用记录的寄存器建线程（`KernelSnapshotRestore.thread` 回调，然后 `x86_shadow_thread_restore`）、重新打开宿主文件（挂载表）、绑定标准流和建管道（宿主文件种类）。
 
 **映射规则**（都在 core：`restore_mount` 和 `KernelSnapshotRestore.remap`）：
 
@@ -461,6 +461,16 @@ wine elfrun-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\
 ```
 
 `elfrun-engine-test.exe` 是不进 AppContainer 的构建（`windows/build_x86_64.sh --engine-test`），因为 Wine 没有 AppContainer；真实 Windows 上用 `elfrun.exe`，同样的参数。
+
+**macOS 的 x86-64 worker（Rosetta）。** 与 Linux、Windows 的 x86-64 worker 写同一种快照、互相恢复（只编译过，见下面“验证”）。要它做到的三件事都是把它拉回共同的规则，而不是给它开特例：
+
+- **布局。** 它原来把 guest 内存放在自己选的 512 MiB 窗口里（从 `MM_ARENA_PROGRAMS` 起第一个空着的 1 GiB 槽，再加一块“溢出区”和自己的 32 位区），地址每次启动都可能不同，也不是别的宿主会用的地址。现在它的 `MmSpace`（`host/darwin/memory_x86_64.c`）就是 `core/mm/mm.h` 的布局：窗口 `[0x10000, 共享区之前)`，arena 归 guest，arena 之下（dyld、Rosetta 的运行时、worker 的堆和栈）和之上是宿主共享的部分（`shared_high = MM_ARENA`、`shared_low = MM_ARENA_END`），core 在那里只占空洞、只拆 guest 自己的映射。宿主原语只剩三个：不覆盖任何东西的映射（先 `mach_vm_allocate(VM_FLAGS_FIXED)` 占住，有东西就是 EEXIST）、覆盖 guest 自己映射的映射、`munmap`。加载器（`program_x86_64.c`）改用 `kernel_image_load`，顺序与 Linux 相同：栈在 arena 顶（`darwin_x86_memory_map_stack`），PIE 在 `mm_program_hint`，解释器和 vDSO 自顶向下。`execve` 的新程序在旧程序拆掉之前建好（`DarwinGuestEngine.build`），所以它落在旧程序没占的位置，不是全新进程的位置；快照记的是实际地址，照样能放回。
+- **宿主目录。** macOS 的根和卷原来记为 `darwin-dir`（身份 `dev:ino`，只有 `/tmp` 可重新绑定），跨宿主时种类对不上。现在三个宿主都记 `dir`、可重新绑定（`host/darwin/proxy_fs.c`，29-host-files.md 第 6 节），不留别名：旧的 `darwin-dir` 快照没有公开过，恢复时照实拒绝。打开的文件照旧逐个按 dev、ino 核对。`--remap` 在 macOS 上经 `WorkerSpec` 的 `remap=` 交给 worker（`DarwinGuestSettings.remap`），两个 macOS worker 的恢复都用它。
+- **冻结。** 线程要能在不做系统调用的循环里停下。Darwin 的 x86-64 宿主原来只置引擎的请求（`x86_shadow_request_safe_point`），不改道，所以单线程的纯计算循环既收不到信号、也冻结不了（多线程时靠块入口的轮询）。现在宿主信号的处理函数把被打断的寄存器交给 `x86_shadow_steer`（`darwin_x86_shadow_interrupted`），与 Linux 相同：在块入口立即停下，块中间用 TF 单步到下一个块入口，单步的 `SIGTRAP`（`TRAP_TRACE`）回到 `x86_shadow_steer`。Rosetta 是否照实执行信号返回时设上的 TF 没有在 Mac 上确认过；不照做时，线程在下一次系统调用或多线程的轮询处停下。
+
+拍摄经 `darwin_guest_serve_control`（`DarwinSnapshotEngine`：线程的 FS 基址和 `clear_child_tid`、`MmSpace`、brk，CPU 模型和指令集，`worker/darwin_x86_64.c`）；恢复（`restore_process`）先由 core 恢复内存、文件和进程表，再按记录的 CPU 启动引擎（`x86_insn_policy_set_cpu`），然后每个线程 `x86_shadow_thread_restore`，第一个线程由当前宿主线程运行，其余各起一个宿主线程，与 Windows x64 worker 的顺序相同。
+
+**验证。** `tests/migrate/hosts.sh`：`prepare` 编出 guest 程序，`freeze` 在一台主机上拍（`counter`、`state`），`restore` 在另一台上恢复并检查输出，与宿主无关；检查 L 在本机两边都用 Linux worker 跑它。Mac 上的 Linux→Rosetta、Rosetta→Linux 和 Rosetta→Rosetta **没有运行过**。
 
 **fork。** `windows/fork.c` 的 fork 本质上也是快照（父进程写匿名 section，子进程在同样的地址上重建），以后可以改用这里的流：写者和读者、寄存器编码、core 的文件种类（eventfd、timerfd、epoll、signalfd 今天在 fork 子进程里是关闭的，见 90-known-defects.md）、进程表一节。内存部分不能直接复用：fork 要共享或复制页，而不是写出内容。今天恢复的进程能 fork：子进程收到时钟偏移和 brk 起点（`ForkProcess`）。
 
@@ -637,7 +647,7 @@ aarch64 guest 用同一种流（`GuestAbi.context_encode` 的 aarch64 记录：x
 | 进程内管道 | PIPE 记录用于实例共享匿名管道，进程内管道暂未接入快照 |
 | 其他线程状态 | 进程的定时器（`setitimer`、POSIX 定时器，31-timers.md）不保存（robust list 的头在进程表里，随表保存和恢复）；rlimit（fd 上限除外）取新 worker 的；凭据在进程表里，随表恢复 |
 | aarch64 的共享翻译层 | 两个 aarch64 worker 的引擎核心各有一份，与 x86 的对照和共享计划见 16-shared-translation-layer.md |
-| 其他 worker | Linux x86-64 和 Windows x64 影子 worker 互相迁移；Windows ARM64 worker 能拍和恢复（见“aarch64”，未在真机验证），固定地址程序除外；macOS worker 只有安全点和停驻，没有控制通道和 `--restore`，guest 内存要先改到 `core/mm/mm.h` 的 `MmSpace` 上（`macos/fixed_native.c`、`macos/worker.c`）才能与 Windows ARM64 互相迁移；静态配置的 x64 worker（非影子引擎）不能拍也不能恢复：它的线程在 guest 代码里时停不下来，也不能从任意指令开始 |
+| 其他 worker | Linux x86-64、Windows x64 影子 worker 和 macOS 的 x86-64 worker（只编译过）互相迁移；Windows ARM64 worker 能拍和恢复（见“aarch64”，未在真机验证），固定地址程序除外；macOS worker 只有安全点和停驻，没有控制通道和 `--restore`，guest 内存要先改到 `core/mm/mm.h` 的 `MmSpace` 上（`macos/fixed_native.c`、`macos/worker.c`）才能与 Windows ARM64 互相迁移；静态配置的 x64 worker（非影子引擎）不能拍也不能恢复：它的线程在 guest 代码里时停不下来，也不能从任意指令开始 |
 | Windows：固定地址程序 | `ET_EXEC` 的映射在 arena 之外，恢复被拒绝；用 PIE |
 | Windows：共享映射 | 共享匿名映射恢复成页文件 section 的视图；Linux 上 `MAP_FIXED` 放进共享映射粒度里的私有映射在 Windows 上放不下，恢复失败（见"内存"） |
 | Windows：恢复后的库列表 | 恢复的镜像没有"整体映射的库"列表（`WindowsImage.mapped`）：库的页都是匿名内存。拍摄时正在 `dlopen` 中途（已整体映射、还没逐段 `MAP_FIXED`）的库，恢复后的逐段映射找不到它，`dlopen` 失败 |

@@ -8,7 +8,7 @@
 #include <sys/mman.h>
 
 #include "darwin_file.h"
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/task/task.h"
 
 static int protection(unsigned access) {
@@ -322,17 +322,20 @@ static int64_t map_guest(const MmSpace *space, const GuestFdTable *files, const 
     if (!resource) return -LINUX_EBADF;
     int fd = darwin_file_mappable(resource);
     // A file whose bytes are a host memory object (a perf event's ring) maps the object.
+    // Where the file's bytes are in the object: unchanged for most, one of several objects for some
+    // devices (fd_table.h, memory_object).
+    uint64_t at[6] = {args[0], args[1], args[2], args[3], args[4], args[5]};
     if (fd < 0 && resource->ops && resource->ops->memory_object) {
         int64_t handle;
         uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
         uint64_t capacity, identity;
-        int error = resource->ops->memory_object(resource->metadata, end, &handle, &capacity, &identity);
+        int error = resource->ops->memory_object(resource->metadata, end, &at[5], &handle, &capacity, &identity);
         if (error) return error;
         fd = (int)handle;
     }
     if (fd < 0) return -LINUX_ENODEV;
     MmSource source = {.host_file = fd};
-    return mm_map(space, args, &source);
+    return mm_map(space, at, &source);
 }
 
 static MmSpace guest_address_window(const DarwinX86Memory *address_space) {

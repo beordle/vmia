@@ -70,4 +70,8 @@ int host_random_bytes(void *buffer, size_t size);
 // Lets the host run another thread: sched_yield(2).
 void host_thread_yield(void);
 
+// How many CPUs the host runs the instance's threads on at once, as the host counts them; 0 when
+// it does not know. The guest's count is kernel_online_cpus (core/fs/procfs.c).
+int host_online_cpus(void);
+
 #endif

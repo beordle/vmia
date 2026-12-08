@@ -3,7 +3,7 @@
 #include "../posix/dialer_host.h"
 #include "core/net/egress.h"
 #include "core/net/socket_state.h"
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/host_memory.h"
 #include "core/instance/instance.h"
 
