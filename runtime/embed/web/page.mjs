@@ -33,8 +33,38 @@ terminal.onBinary(text => worker.postMessage({type: 'input', bytes: Uint8Array.f
 terminal.onResize(({cols, rows}) => worker.postMessage({type: 'resize', cols, rows}));
 new ResizeObserver(() => fit.fit()).observe(document.getElementById('terminal'));
 
+// Where the visit got to (the worker's `trail` messages), kept in localStorage as it goes: a page
+// whose process the browser ends (iOS does it to a page it finds too big, or whose engine crashed)
+// and loads again finds the last visit's steps unfinished, and says where it stopped. A visit that
+// ends the usual way (pagehide) is not reported.
+const TRAIL = 'vmia.trail';
+const began = performance.now();
+const visit = {steps: [], ended: false};
+let lastVisit = null;
+try {
+  lastVisit = JSON.parse(localStorage.getItem(TRAIL) ?? 'null');
+} catch {}
+const keep = () => {
+  try {
+    localStorage.setItem(TRAIL, JSON.stringify(visit));
+  } catch {}
+};
+const step = (text, replace = false) => {
+  const entry = `${((performance.now() - began) / 1000).toFixed(1)} s ${text}`;
+  if (replace && visit.steps.length && visit.steps[visit.steps.length - 1].includes(' running:')) visit.steps.pop();
+  visit.steps.push(entry);
+  if (visit.steps.length > 40) visit.steps.splice(1, visit.steps.length - 40);
+  keep();
+};
+addEventListener('pagehide', () => {
+  visit.ended = true;
+  keep();
+});
+step(`page loaded (${navigator.userAgent})`);
+
 worker.onmessage = ({data}) => {
   switch (data.type) {
+  case 'trail': step(data.text, data.replace); break;
   case 'output': terminal.write(data.bytes); break;
   case 'status': say(data.text); break;
   case 'ready':
@@ -60,9 +90,17 @@ const wisp = query.has('wisp') ? query.get('wisp') : site.wisp;
 const relay = typeof wisp === 'string' && /^wss?:\/\/[^\s]+$/i.test(wisp) ? wisp : undefined;
 const dns = query.get('dns') || undefined;
 say('Loading vmia.wasm and the root file system…');
-// ?aot=off: every block in the interpreter (worker.mjs), to compare.
+if (lastVisit && !lastVisit.ended && lastVisit.steps?.length > 1) {
+  const last = lastVisit.steps[lastVisit.steps.length - 1];
+  console.warn('vmia: the last visit stopped unfinished:\n' + lastVisit.steps.join('\n'));
+  terminal.write(`\x1b[33mThe last visit stopped unfinished after: ${last}\x1b[0m\r\n` +
+    `\x1b[2m${lastVisit.steps.slice(-8).join('\r\n')}\x1b[0m\r\n`);
+}
+globalThis.vmiaLastVisit = lastVisit;
+// ?aot=off: every block in the interpreter (worker.mjs), to compare; ?preload=off, ?translate=off: the
+// code made ahead of time compiled only as it is needed, no translator (worker.mjs).
 worker.postMessage({type: 'start', cols: terminal.cols, rows: terminal.rows, isolated: self.crossOriginIsolated,
-  wisp: relay, dns, aot: query.get('aot')});
+  wisp: relay, dns, aot: query.get('aot'), preload: query.get('preload'), translate: query.get('translate')});
 // For the test (tests/web): the terminal's text, as a person reads it; and vmiaAot, what became of
 // the code made ahead of time (worker.mjs).
 globalThis.vmiaScreen = () => {

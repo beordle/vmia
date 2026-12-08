@@ -164,6 +164,21 @@ headless Chromium（视口 1000x620，`deviceScaleFactor` 1）：等提示符；
 `https://wisp.me/?wisp=wss://proxy.wisp.me/` 在 headless Chromium（经本容器的代理）4.4 秒出提示符，
 `apk add tree` 经中继取两份 APKINDEX、装上 tree 并返回 0，`tree -L 1 /` 列出 18 个目录。
 
+### 6.4 页面上次停在哪一步
+
+iPhone 的 Safari 打开带 AOT 的页面会自己刷新（“此网页已刷新”），`?aot=off` 不会；桌面 Safari 和
+Chromium 都正常，2026-12-08 之前的版本也一样刷新。手机上没有控制台，所以页面自己记：`page.mjs`
+把每一步（页面载入和 userAgent，`vmia.wasm` 编译和实例化，根文件系统，每个 AOT 模块取到或从
+IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运行中块的计数）连同时间写进
+`localStorage` 的 `vmia.trail`（最多 40 条），`pagehide` 时记下这次访问正常结束。下次打开时，
+上次没结束的，终端上用黄字写 “The last visit stopped unfinished after: …” 和最后 8 步（控制台
+也写，`globalThis.vmiaLastVisit` 是整条记录）。WebContent 进程被杀不会有 `pagehide`，所以最后一步
+就是崩之前做到的地方。
+
+再加两个开关把可疑的部分一个个拿掉：`?preload=off` 不在 shell 开始前取、编译全部发布的模块
+（块第一次要跑时再按模块取，`vmia.mjs` 本来就会），`?translate=off` 不开翻译器（第二个
+`vmia.wasm` 实例）。本地 Chromium 三种都 0.5 秒到提示符。iPhone 上的结果还没有。
+
 ## 5. 没做的
 
 - 包模式（`TIOCPKT`）、`TIOCSTI`、`TIOCCONS`、`TIOCMGET` 这类 modem 线、`VDISCARD`、`VREPRINT`、
