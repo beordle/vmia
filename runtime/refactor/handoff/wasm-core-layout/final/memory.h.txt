@@ -1,0 +1,124 @@
+#ifndef ELF_RUNTIME_HOST_WASM_MEMORY_H
+#define ELF_RUNTIME_HOST_WASM_MEMORY_H
+
+// Guest memory in a WebAssembly memory (refactor/34-wasm.md, section 4.7). A guest process's
+// address space is core's, the same as on every other host (core/mm/mm.h: the arena, the stack at
+// its top, a program at MM_ARENA_PROGRAMS), so that a snapshot taken on one host restores on any
+// (refactor/11-snapshot.md): a guest address is the guest's, and where the host keeps its bytes is
+// the host's business. Here they are in blocks of the module's own memory, each a run of whole units
+// (WASM_UNIT_BYTES) of the guest's address space, found through a looked-up guest window
+// (arch/window.h): a sorted table of blocks. The memory system calls are core/mm/mm.h's; this gives
+// them its MmHost:
+//
+//   - A unit gets memory when a mapping that may be accessed first lies in it (map, protect): the
+//     units of one call that have none at once, in one block, so that what one mapping holds
+//     (a stack, a program's segments) is one piece. Memory nobody may access (PROT_NONE: what
+//     runtimes reserve by the GiB) takes none. A block goes when no mapping is left in it.
+//   - A mapping writes zeroes or the file's bytes into its blocks; a new block's bytes that mappings
+//     with no access already hold are zero. A block's other bytes are whatever its memory held.
+//   - No page protection: what reaches the blocks directly (the interpreter's and the WebAssembly
+//     back end's windows, IrWindow) reaches every byte of a block, mapped or not; an access to
+//     an unmapped page or a write to a read-only one does not fault there (34-wasm.md section 4.4 is
+//     the software page protection that will). Core's own copies and the windows' misses check the
+//     region list as on every host.
+//   - A mapping that moves (mremap, MmHost.move) takes its bytes to blocks at its new place; a
+//     shared one maps its object there.
+//   - Every process's blocks are in the one module memory (wasm32: at most 4 GiB for all of them,
+//     and for the module's own memory): a mapping the module cannot hold fails with ENOMEM.
+//
+// Shared mappings. A block is the space's own piece of the module's memory, so a page of it cannot
+// be the page of a memory object (host_memory.c) that another space or the kernel sees too. A shared
+// mapping (MAP_SHARED of a tmpfs file or memfd, and shared anonymous memory once a fork shares it) is
+// therefore a copy in the space's blocks, a WasmShare, which the host keeps coherent with the object.
+// The rule that makes the copies exact rather than approximate is M:1 (34-wasm.md section 6): only
+// one guest thread runs at a time, so another space's writes can only be seen after a switch of
+// space, and the kernel's reads and writes of an object happen between guest instructions. So:
+//   - an object has an owner, the space whose mappings may hold bytes newer than the object's;
+//   - before a space's guest code runs (wasm_space_enter, at every slice), each object it maps that
+//     another space owns has that space's writable mappings copied into it, and then its bytes into
+//     this space's mappings, and this space becomes the owner;
+//   - the kernel's reads of an object first copy the owner's mappings of the range into it, and its
+//     writes are copied into every mapping of the range (host_memory_fetch, host_memory_publish);
+//   - unmapping copies the owner's mapping back first, and a fork's shared mapping (MmHost.share) is
+//     the object's bytes, the parent's first copied in. Shared anonymous memory gets its object at
+//     its first fork.
+// A shared mapping has blocks whatever its access. What is not coherent: two mappings of one object
+// in the same space at once (Linux shows a write through one in the other at once; here only after
+// it reached the object, at the next switch of space or kernel access). The cost is a copy of what
+// two spaces share each time they take turns; nothing for memory only one space maps.
+//
+// The direct path: windows onto one block each (the worker's: IrWindow, arch/ir/ir_interp.h), which
+// it moves with wasm_space_block and empties when WasmSpace.released changes: a block went.
+//
+// The space is the process's KernelLocks.mm's, as every host's: the dispatcher serializes the calls
+// that change it.
+
+#include "core/guest.h"
+#include "core/mm/mm.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+enum { WASM_SPACE_LOW = 0x10000 }; // the usual vm.mmap_min_addr
+// The unit a block's memory comes in (refactor/34-wasm.md, section 4.1): a stack, and a program
+// with its heap, each in one.
+#define WASM_UNIT_SHIFT 24
+#define WASM_UNIT_BYTES (UINT64_C(1) << WASM_UNIT_SHIFT)
+
+// Who is told of the space's code (worker/wasm_x86_64.c, for translations made ahead of time,
+// refactor/39-aot.md section 6): `mapped`, of a private mapping of a file's bytes (`length` of them
+// at `contents`) from `offset` at [start, start + size) that is not writable (code, or read-only
+// data: the host is not told which); `changed`, before anything else happens to [start, start +
+// size) (unmapped, mapped over, moved, made writable), so that what it knew of code there is
+// forgotten.
+typedef struct {
+    void (*mapped)(void *context, uint64_t start, uint64_t size, const void *contents, uint64_t length,
+                   uint64_t offset);
+    void (*changed)(void *context, uint64_t start, uint64_t size);
+} WasmCodeWatch;
+
+// Guest memory [guest, guest + size), whole units, at `host`.
+typedef struct {
+    uint64_t guest, size;
+    unsigned char *host;
+} WasmBlock;
+
+typedef struct WasmShare WasmShare;
+
+typedef struct WasmSpace {
+    GuestMemory memory;
+    GuestWindow window;            // looked up: the blocks
+    WasmBlock *blocks;             // sorted by address, apart
+    size_t block_count, block_capacity;
+    size_t last;                   // the block GuestWindow.look found last (an index; any value)
+    uint64_t released;             // how many blocks went (the direct path's windows, above)
+    uint64_t low, high;
+    uint64_t brk_start, brk;
+    const WasmCodeWatch *watch;    // NULL: nobody
+    void *watch_context;
+    WasmShare *shares;             // its shared mappings of memory objects, by address ("Shared mappings")
+} WasmSpace;
+
+// An empty space with the guest's pages of `page_size` bytes: no memory yet.
+void wasm_space_init(WasmSpace *space, size_t page_size);
+// Before the space's guest code runs: its shared mappings hold the newest bytes of what they map
+// ("Shared mappings").
+void wasm_space_enter(WasmSpace *space);
+// Unmaps everything (execve).
+void wasm_space_reset(WasmSpace *space);
+// Gives back every block, with the region list.
+void wasm_space_destroy(WasmSpace *space);
+// The space as core/mm/mm.h changes it.
+MmSpace wasm_space_view(WasmSpace *space);
+// The main thread's stack of `size` bytes where the layout puts it, kept apart from the region list
+// (GuestMemory.stack). The address, or a negative Linux errno.
+int64_t wasm_space_map_stack(WasmSpace *space, uint64_t size);
+// What a loader fills itself: `size` bytes, readable and writable, where the layout puts what the
+// loader places (mm_place). The address, or a negative Linux errno.
+int64_t wasm_space_reserve(WasmSpace *space, uint64_t size);
+// The block that holds guest address `address`, or NULL: a window's (IrMemory.refill).
+const WasmBlock *wasm_space_block(const WasmSpace *space, uint64_t address);
+// The bytes of the module's memory the space's blocks take.
+uint64_t wasm_space_bytes(const WasmSpace *space);
+
+#endif
