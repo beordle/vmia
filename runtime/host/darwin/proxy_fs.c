@@ -381,6 +381,7 @@ int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *fil
         fs[ROOT_UPPER_MOUNT] = (ProxyFs){.channel = channel, .mount = ROOT_UPPER_MOUNT, .prefix = "/"};
         layer_ops = proxy_fs_ops;
         layer_ops.lookup = fs_lookup;
+        layer_ops.concurrent = 1;
     }
     for (int mount = 0; mount < ROOTFS_MOUNT_COUNT; ++mount) {
         if (mount == ROOT_UPPER_MOUNT || !(reply.mounts.present & (1u << mount))) continue;

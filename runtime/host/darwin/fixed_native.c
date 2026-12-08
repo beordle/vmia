@@ -560,13 +560,16 @@ static const char *install_program_impl(DarwinGuestSpace *space, const KernelPro
         uint32_t entitlement_size = image->darwin_platform_exec ? signature->der_entitlements_size : 0;
         const void *entitlements = entitlement_size ? image->exec.contents.data + signature->der_entitlements_offset : NULL;
         kernel_ptable_finish_darwin_exec(kernel_cred_table(process), process->pid, image->exec.darwin_release_policy,
-                                         entitlements, entitlement_size);
+                                         entitlements, entitlement_size,
+                                         signature->has_cdhash ? signature->cdhash : NULL);
         if (engine.darwin_image) {
             process->darwin.storage_folders = image->darwin_storage_folders;
             if (image->darwin_platform_exec)
                 kernel_darwin_set_platform_code(process, DARWIN_PLATFORM_CODE_EXEC);
             kernel_ptable_darwin_responsibility_on_exec(kernel_cred_table(process), process->pid, 0);
         }
+        const char *trace_proc = getenv("ELFRUN_TRACE_PROC");
+        if (trace_proc && *trace_proc && path && strstr(path, trace_proc)) engine.trace = 1;
         if (engine.darwin_image && engine.trace)
             dprintf(engine.diagnostic_fd, "elfrun Mach-O path=%s worker=%d header=%#llx dyld_bias=%#llx entry=%#llx\n",
                     path, getpid(), (unsigned long long)prog_view.phdr.value, (unsigned long long)loader_bias,

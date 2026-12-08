@@ -496,6 +496,7 @@ enum {
     GUEST_FD_GUARD_ALL = 31,
 };
 unsigned guest_file_guard_flags(const GuestFileDescription *file);
+uint64_t guest_file_guard(const GuestFileDescription *file);
 int guest_fd_add_guarded(GuestFdTable *table, GuestFdResource resource, uint64_t guard, unsigned guard_flags);
 int guest_fd_dup(GuestFdTable *table, int fd, int first, unsigned flags);
 int guest_fd_dup_exact(GuestFdTable *table, int fd, int target, unsigned flags);

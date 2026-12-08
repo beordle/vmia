@@ -570,7 +570,6 @@ static void signals_after_fork(int32_t guest, int exec_handoff, uint64_t flags) 
     }
     if (flags & KERNEL_CLONE_CLEAR_SIGHAND) kernel_signal_route_all(&root.process);
     if (start_relay(&root)) _exit(125);
-    kernel_wake_set_receiver(&shared_instance.wake, kernel_signal_relay, &root.process);
 }
 
 void darwin_guest_image(uint64_t base, size_t size, uint64_t brk) {
@@ -1181,6 +1180,7 @@ void darwin_guest_after_fork_ready(void) {
         if (err) _exit(125);
     }
     memory->region_count = retained;
+    kernel_wake_set_receiver(&shared_instance.wake, kernel_signal_relay, &root.process);
     kernel_wake_service_arm(&shared_instance.wake, 1);
 }
 

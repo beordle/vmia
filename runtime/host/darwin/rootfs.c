@@ -100,6 +100,8 @@ static int check_code_signature(char *path, const char *requirement) {
     return waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
+static int sealed_code_source(int fd);
+
 static int verify_open_code(const Rootfs *fs, int source, const char *requirement, size_t maximum, uint8_t *digest) {
     if (!fs->scratch[0]) return 0;
     // Validate the same private copy that we hash. The selected rootfs cannot race verification
@@ -110,7 +112,20 @@ static int verify_open_code(const Rootfs *fs, int source, const char *requiremen
     int valid = 0;
     if (fd >= 0) {
         int copied = copy_code(source, fd, maximum, digest);
-        if (!close(fd) && !copied) valid = check_code_signature(temporary, requirement);
+        if (!close(fd) && !copied) {
+            valid = check_code_signature(temporary, requirement);
+            // App/XPC/framework bundles bind Info.plist and CodeResources in their CodeDirectory,
+            // so a standalone copy cannot verify. On a read-only APFS-sealed volume the source path
+            // is immutable, so verifying the sealed path (matching st_dev/st_ino) is race-free.
+            if (!valid && sealed_code_source(source)) {
+                char sealed_path[PATH_MAX];
+                struct stat src_st, path_st;
+                if (fcntl(source, F_GETPATH, sealed_path) == 0 && !fstat(source, &src_st) &&
+                    !stat(sealed_path, &path_st) && src_st.st_dev == path_st.st_dev &&
+                    src_st.st_ino == path_st.st_ino)
+                    valid = check_code_signature(sealed_path, requirement);
+            }
+        }
         unlink(temporary);
     }
     return valid;
@@ -256,12 +271,25 @@ static int prepare_darwin_upper(Rootfs *fs, int upper) {
     }
     // tzinit needs an upper directory from which to replace its data-volume links.
     const char *directories[] = {"private", "private/var", "private/var/db", "private/var/db/timezone",
-                                 "private/var/folders"};
+                                 "private/var/folders", "private/var/root", "private/var/root/Library",
+                                 "private/var/root/Library/Preferences", "private/var/root/Library/Caches"};
     for (size_t i = 0; i < sizeof(directories) / sizeof(directories[0]); ++i)
         if (mkdirat(upper, directories[i], 0755)) return -1;
     // Apple userspace recreates the instance's temporary and cache directories here.
     int marker = openat(upper, "private/var/folders/.wh..wh..opq", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (marker < 0 || close(marker)) return -1;
+    // On an unprivileged host rootfs, /private/var/root is mode 0750 root:wheel.
+    // Provide an opaque upper directory so root daemons (runningboardd, cfprefsd, loginwindow) can access HOME.
+    int root_marker = openat(upper, "private/var/root/.wh..wh..opq", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (root_marker < 0 || close(root_marker)) return -1;
+    // On an unprivileged host rootfs, /private/var/db/auth.db* is mode 0600 root:wheel.
+    // Whiteout so guest authd can create and manage its own authorization database in the overlay.
+    const char *authdb_wh[] = {"private/var/db/.wh.auth.db", "private/var/db/.wh.auth.db-shm",
+                               "private/var/db/.wh.auth.db-wal"};
+    for (size_t i = 0; i < sizeof(authdb_wh) / sizeof(authdb_wh[0]); ++i) {
+        int wh = openat(upper, authdb_wh[i], O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (wh < 0 || close(wh)) return -1;
+    }
     // On an unprivileged host rootfs, /private/var/db/dslocal/nodes/Default is mode 0600 root:wheel.
     // Provide an opaque upper directory with standard system accounts so opendirectoryd can serve queries.
     DirFs *lower_dir = &fs->mounts[ROOT_MOUNT].dir;

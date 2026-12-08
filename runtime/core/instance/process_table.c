@@ -2535,6 +2535,8 @@ int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, 
         else if (source->size > sizeof(source->bytes)) result = -LINUX_EOVERFLOW;
         else {
             entitlements->size = source->size;
+            entitlements->has_cdhash = source->has_cdhash;
+            memcpy(entitlements->cdhash, source->cdhash, sizeof(entitlements->cdhash));
             memcpy(entitlements->bytes, source->bytes, source->size);
             result = 0;
         }
@@ -2639,7 +2641,7 @@ int kernel_ptable_prepare_darwin_exec(KernelProcessTable *table, int32_t pid, in
 }
 
 void kernel_ptable_finish_darwin_exec(KernelProcessTable *table, int32_t pid, uint16_t release_policy,
-                                     const void *entitlements, uint32_t size) {
+                                     const void *entitlements, uint32_t size, const uint8_t *cdhash) {
     if (!table) return;
     lock(table);
     KernelPidRecord *process = live_process(table->records, pid);
@@ -2649,6 +2651,9 @@ void kernel_ptable_finish_darwin_exec(KernelProcessTable *table, int32_t pid, ui
         process->darwin_audit_version = kernel_darwin_pid_version(++table->records->last_identity);
         KernelDarwinEntitlements *record = &table->records->darwin_entitlements[process - table->records->records];
         record->size = size;
+        record->has_cdhash = cdhash != NULL;
+        if (cdhash) memcpy(record->cdhash, cdhash, sizeof(record->cdhash));
+        else memset(record->cdhash, 0, sizeof(record->cdhash));
         if (size && size <= sizeof(record->bytes)) memcpy(record->bytes, entitlements, size);
     }
     unlock(table);
@@ -2741,9 +2746,19 @@ int kernel_ptable_darwin_sandbox_host_port(KernelProcessTable *table, int32_t pi
                                   DARWIN_SANDBOX_NO_FILTER, "", 0, NULL, NULL);
 }
 
-int kernel_ptable_darwin_sandbox_codesign(KernelProcessTable *table, int32_t pid, int entitlements) {
+int kernel_ptable_darwin_sandbox_codesign(KernelProcessTable *table, int32_t observer, int32_t target, int entitlements) {
     unsigned operation = entitlements ? DARWIN_SANDBOX_CS_DER_GET : DARWIN_SANDBOX_CS_STATUS_GET;
-    return process_sandbox_access(table, pid, operation, DARWIN_SANDBOX_NO_FILTER, "", 0, NULL, NULL);
+    int result = process_sandbox_access(table, observer, operation, DARWIN_SANDBOX_NO_FILTER, "", 0, NULL, NULL);
+    if (result > 0) {
+        lock(table);
+        KernelPidTable *records = table->records;
+        const KernelPidRecord *obs = live_process(records, observer);
+        const KernelPidRecord *tgt = find_process(records, pidns_resolve(records, pidns_for(records, observer), target));
+        unsigned rel = tgt ? process_relation(observer, tgt) : 0;
+        result = sandbox_process_target(records, obs, DARWIN_SANDBOX_PROCESS_CODESIGNATURE, rel);
+        unlock(table);
+    }
+    return result;
 }
 
 int kernel_ptable_darwin_sandbox_setugid(KernelProcessTable *table, int32_t pid) {

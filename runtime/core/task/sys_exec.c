@@ -201,6 +201,15 @@ int kernel_exec_copy(KernelFiles *files, const GuestMemory *memory, uint64_t pat
     if (!error) error = guest_copy_string_vector(memory, argv, arguments, ARGUMENT_SLOTS, &cursor, &remaining, &argc);
     if (!error)
         error = guest_copy_string_vector(memory, envp, environment, ARGUMENT_SLOTS, &cursor, &remaining, &envc);
+    if (!error) {
+        const char *oslog = getenv("ELFRUN_OSLOG_STDERR");
+        if (oslog && *oslog && (!strcmp(oslog, "*") || strstr(name, oslog)) && envc + 1 < ARGUMENT_SLOTS) {
+            int has_var = 0;
+            for (size_t i = 0; i < envc; ++i)
+                if (!strncmp(environment[i], "ACTIVITY_LOG_STDERR=", 20)) { has_var = 1; break; }
+            if (!has_var) environment[envc++] = "ACTIVITY_LOG_STDERR=1";
+        }
+    }
     if (!error) error = kernel_exec_open(files, name, argc, arguments, envc, environment, out);
     free(environment);
     free(arguments);

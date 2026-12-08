@@ -453,6 +453,7 @@ unsigned darwin_sandbox_service_operation(const char *name) {
     if (!strcmp(name, "distributed-notification-post")) return DARWIN_SANDBOX_DISTRIBUTED_NOTIFICATION_POST;
     if (!strcmp(name, "job-creation")) return DARWIN_SANDBOX_JOB_CREATION;
     if (!strcmp(name, "lsopen")) return DARWIN_SANDBOX_LSOPEN;
+    if (!strcmp(name, "mach-task-name")) return 103;
     if (!strcmp(name, "opendirectory-user-modify")) return DARWIN_SANDBOX_DIRECTORY_USER_MODIFY;
     if (!strcmp(name, "system-info")) return DARWIN_SANDBOX_SYSTEM_INFO;
     if (!strcmp(name, "user-preference-read")) return DARWIN_SANDBOX_PREFERENCE_READ;
@@ -477,7 +478,7 @@ int darwin_sandbox_service_filter(unsigned operation, uint64_t filter) {
         return filter == DARWIN_SANDBOX_RIGHT_NAME || filter == DARWIN_SANDBOX_NO_FILTER;
     if (operation == DARWIN_SANDBOX_JOB_CREATION)
         return filter == DARWIN_SANDBOX_PATH || filter == DARWIN_SANDBOX_NO_FILTER;
-    if (operation == DARWIN_SANDBOX_LSOPEN || operation == DARWIN_SANDBOX_DIRECTORY_USER_MODIFY)
+    if (operation == DARWIN_SANDBOX_LSOPEN || operation == DARWIN_SANDBOX_DIRECTORY_USER_MODIFY || operation == 103)
         return filter == DARWIN_SANDBOX_NO_FILTER;
     if (preference_operation(operation))
         return filter == DARWIN_SANDBOX_PREFERENCE_DOMAIN || filter == DARWIN_SANDBOX_NO_FILTER;
@@ -607,10 +608,12 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
            SHM_RULE = 8, FSCTL_RULE = 16, IO_OPEN_RULE = 32, TARGET_RULE = 64, SYSCTL_RULE = 128,
            EXEC_RULE = 256, SOCKET_RULE = 512, PREFERENCE_RULE = 1024, NOTIFICATION_RULE = 2048,
            SYSTEM_INFO_RULE = 4096, IO_PROPERTY_RULE = 8192, XATTR_RULE = 16384,
-           SOCKET_BIND_RULE = 32768, SOCKET_INBOUND_RULE = 65536, BITMAP_RULE = 131072 };
+           SOCKET_BIND_RULE = 32768, SOCKET_INBOUND_RULE = 65536, BITMAP_RULE = 131072,
+           RIGHT_NAME_RULE = 262144 };
     if (schema != DARWIN_SANDBOX_MACOS_25A362 || !profile->bytes || profile->operations != OPERATIONS)
         return -LINUX_EOPNOTSUPP;
     const uint32_t required[OPERATIONS] = {
+        [DARWIN_SANDBOX_AUTHORIZATION_RIGHT] = RIGHT_NAME_RULE,
         [DARWIN_SANDBOX_FILE_CHROOT] = PATH_RULE,
         [DARWIN_SANDBOX_NOTIFICATION_POST] = NOTIFICATION_RULE,
         [DARWIN_SANDBOX_DISTRIBUTED_NOTIFICATION_POST] = NOTIFICATION_RULE,
@@ -664,8 +667,10 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         [DARWIN_SANDBOX_SYSTEM_FSCTL] = FSCTL_RULE,
         [DARWIN_SANDBOX_SYSTEM_INFO] = SYSTEM_INFO_RULE,
         [DARWIN_SANDBOX_SIGNAL] = TARGET_RULE,
+        [123] = TARGET_RULE, // process-info* group
         [DARWIN_SANDBOX_PROCESS_CODESIGNATURE] = TARGET_RULE,
         [DARWIN_SANDBOX_PROCESS_DIRTYCONTROL] = TARGET_RULE,
+        [DARWIN_SANDBOX_PROCESS_LISTPIDS] = TARGET_RULE,
         [DARWIN_SANDBOX_PROCESS_PIDINFO] = TARGET_RULE,
         [DARWIN_SANDBOX_PROCESS_PIDFDINFO] = TARGET_RULE,
         [DARWIN_SANDBOX_PROCESS_RUSAGE] = TARGET_RULE,
@@ -718,7 +723,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
                 coverage[i] = MACH_RULE | PATH_RULE | CREATE_RULE | SHM_RULE | FSCTL_RULE | IO_OPEN_RULE |
                               TARGET_RULE | SYSCTL_RULE | EXEC_RULE | SOCKET_RULE | PREFERENCE_RULE |
                               NOTIFICATION_RULE | SYSTEM_INFO_RULE | IO_PROPERTY_RULE | XATTR_RULE |
-                              SOCKET_BIND_RULE | SOCKET_INBOUND_RULE | BITMAP_RULE;
+                              SOCKET_BIND_RULE | SOCKET_INBOUND_RULE | BITMAP_RULE | RIGHT_NAME_RULE;
             continue;
         }
         unsigned yes = read16(node + 4), no = read16(node + 6);
@@ -783,6 +788,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         else if (mount_path) rule = PATH_RULE | CREATE_RULE | EXEC_RULE | XATTR_RULE;
         else if (process_path) rule = EXEC_RULE;
         else if (domain) rule = PREFERENCE_RULE;
+        else if (node[1] == DARWIN_SANDBOX_RIGHT_NAME) rule = RIGHT_NAME_RULE;
         else if (node[1] == DARWIN_SANDBOX_NOTIFICATION_NAME) rule = NOTIFICATION_RULE;
         else if (node[1] == DARWIN_SANDBOX_INFO_TYPE) rule = SYSTEM_INFO_RULE;
         else if (node[1] == SOCKET_CONTROL_NAME) rule = SOCKET_RULE | SOCKET_BIND_RULE;
