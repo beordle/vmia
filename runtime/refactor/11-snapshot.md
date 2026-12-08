@@ -604,7 +604,7 @@ aarch64 guest 用同一种流（`GuestAbi.context_encode` 的 aarch64 记录：x
 
 **安全点和 kick。** 复用异步信号的机制：把线程的宿主 pc 改到 `aarch64_shadow_async_signal_trampoline`，`FN_TRAP_ARG` 设为 guest pc。只在宿主 pc 恰好是某条 guest 指令翻译的起点时改道（`arch/aarch64/shadow_emit.c` 的 `aarch64_shadow_guest_pc_exact`，在页的 `offset_map` 上二分），否则让线程再跑一会儿再试，所以 guest 状态总是完整的。macOS 在信号处理函数里改道（`interrupt_guest`）；Windows ARM64 的 `kick_thread` 用 `SuspendThread`、`GetThreadContext`、`SetThreadContext`、`ResumeThread`，与 x64 的 `kick_thread` 相同的骨架，pc 不在翻译中时最多重试 200 次，不在代码区里则不改道（线程在宿主调用里，会在系统调用退出处停下）。
 
-**锁。** 两个 aarch64 worker 自己加锁（`KERNEL_LOCKS_HOST`），core 的锁类是空的。冻结者必须持有 worker 的锁，并在等待线程停下时放开它，否则停在系统调用退出处的线程永远拿不到锁。为此 `KernelLocks.host` 是 worker 的锁（`KernelBlockHooks`），`kernel_lock_host(task)` 取它并记为 `KERNEL_HELD_HOST`（与 `big` 同一级），`kernel_block_begin` 照常放开、等完重新取得。`kernel_snapshot_take` 在取 `KSYS_LOCK_SIGNAL` 之后调用它；其他锁模式下它什么也不做。
+**锁。** 每个 worker 都用 core 的锁（`core/event/kernel_lock.h`）。冻结者持有 FD 和 SIGNAL 类的锁，等线程停下时经 `kernel_block_begin` 放开（`HostThread.wait_signal`），否则停在系统调用退出处或安全点的线程永远拿不到锁。两个 aarch64 worker 原来自己加锁（`KERNEL_LOCKS_HOST`，为此有过 `KernelLocks.host` 和 `kernel_lock_host`），迁到 core 的锁以后这个模式删了（06-hosts.md "Darwin 的锁"、6.5）。
 
 **Windows ARM64 worker。** 现在有线程表（`KernelProcess.tasks`，clone 时 `kernel_task_link`，线程结束时 `kernel_task_unlink`）、`HostThread.interrupt`（`windows_threads_set_kick(kick_thread)`）、系统调用退出处的停驻、控制通道（`--control`）和 `--restore`。进程级的拍摄和恢复与 x64 worker 共用 `windows/snapshot.c`：`windows_snapshot_control`（控制线程、`take_snapshot`、`snapshot-exit`）和 `windows_snapshot_restore`（映射文件、宿主 CPU、`kernel_snapshot_restore`、brk、栈、程序路径）。两个 worker 只各自提供线程的建立（`restore_thread` 调用各自引擎的 `*_thread_restore`）和翻译器描述（`x86_isa_translator`、`aarch64_isa_translator`）。（后来：ARM64 与 x64 合成同一个 Windows worker，`host/win32/guest.c`，见 06-hosts.md 6.5；它有了实例和进程表，拍摄、恢复和经快照的 fork 都是那一份代码，引擎适配层只给线程寄存器。）从低地址窗口运行的固定地址程序（`fixed_bias`）不能恢复，拒绝。
 
@@ -614,7 +614,7 @@ aarch64 guest 用同一种流（`GuestAbi.context_encode` 的 aarch64 记录：x
 
 | 测试 | 内容 |
 | --- | --- |
-| `tests/core/snapshot_freeze.h`，`test_snapshot_freeze_x86_64.c`、`test_snapshot_freeze_aarch64.c` | 同一个场景，按架构编译两次：HOST 锁模式（worker 锁作 `KernelLocks.host`），三个线程在“guest 代码”里跑，控制线程经 `kernel_lock_host`、`kernel_signal_freeze` 冻结，检查每个线程停住、寄存器经线程记录往返不变、冻结期间不动、放行后继续，再冻结一次。aarch64 版本让线程停在 `aarch64_shadow_safe_point`，并让记录经 `aarch64_shadow_thread_restore` 进出引擎状态，逐字节相同；还检查损坏的记录被拒绝 |
+| `tests/core/snapshot_freeze.h`，`test_snapshot_freeze_x86_64.c`、`test_snapshot_freeze_aarch64.c` | 同一个场景，按架构编译两次：core 的锁，三个线程在“guest 代码”里跑，在 SIGNAL 类的锁下停住（aarch64 经 `aarch64_shadow_kernel_lock`），控制线程拿 SIGNAL 类、经 `kernel_signal_freeze` 冻结，检查每个线程停住、寄存器经线程记录往返不变、冻结期间不动、放行后继续，再冻结一次。aarch64 版本让线程停在 `aarch64_shadow_safe_point`，并让记录经 `aarch64_shadow_thread_restore` 进出引擎状态，逐字节相同；还检查损坏的记录被拒绝 |
 | `tests/arch/aarch64/guest_safe_point.c`（qemu） | 真正翻译的 guest 循环被 `SIGALRM` 打断，经 `aarch64_shadow_guest_pc_exact` 改道到异步信号跳板；检查安全点处寄存器完整、在那里改的寄存器生效、循环之后照常走到 `svc` |
 | `tests/arch/aarch64/test_insn_isa.c` | CPU 模型和翻译器检查（已有） |
 

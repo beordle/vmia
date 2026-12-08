@@ -8,30 +8,24 @@
 #include "core/task/sys_process.h"
 #include "core/task/task.h"
 
-void kernel_locks_init(KernelLocks *locks, KernelLocksMode mode) {
-    locks->mode = mode;
+void kernel_locks_init(KernelLocks *locks) {
     kernel_rwlock_init(&locks->mm);
     kernel_rwlock_init(&locks->files);
     kernel_mutex_init(&locks->signals);
 }
 
-// The locks `cls` stands for in `mode`, as KERNEL_HELD_* bits.
-static unsigned class_locks(KernelLocksMode mode, KernelLockClass cls) {
-    switch (mode) {
-    case KERNEL_LOCKS_FINE:
-        switch (cls) {
-        case KSYS_LOCK_NONE: return 0;
-        case KSYS_LOCK_MM_READ: return KERNEL_HELD_MM_READ;
-        // What changes the address space holds `files` too, so that `files` held either way keeps
-        // the address space as it is: the classes that need both take that one lock only.
-        case KSYS_LOCK_MM_WRITE: return KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES;
-        case KSYS_LOCK_PATH: case KSYS_LOCK_FILE: return KERNEL_HELD_FILES_READ;
-        case KSYS_LOCK_FD: return KERNEL_HELD_FILES;
-        case KSYS_LOCK_SIGNAL: return KERNEL_HELD_MM_READ | KERNEL_HELD_SIGNALS;
-        case KSYS_LOCK_ALL: return KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES | KERNEL_HELD_SIGNALS;
-        }
-        return 0;
-    case KERNEL_LOCKS_HOST: return 0;
+// The locks `cls` stands for, as KERNEL_HELD_* bits.
+static unsigned class_locks(KernelLockClass cls) {
+    switch (cls) {
+    case KSYS_LOCK_NONE: return 0;
+    case KSYS_LOCK_MM_READ: return KERNEL_HELD_MM_READ;
+    // What changes the address space holds `files` too, so that `files` held either way keeps the
+    // address space as it is: the classes that need both take that one lock only.
+    case KSYS_LOCK_MM_WRITE: return KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES;
+    case KSYS_LOCK_PATH: case KSYS_LOCK_FILE: return KERNEL_HELD_FILES_READ;
+    case KSYS_LOCK_FD: return KERNEL_HELD_FILES;
+    case KSYS_LOCK_SIGNAL: return KERNEL_HELD_MM_READ | KERNEL_HELD_SIGNALS;
+    case KSYS_LOCK_ALL: return KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES | KERNEL_HELD_SIGNALS;
     }
     return 0;
 }
@@ -41,12 +35,10 @@ static unsigned rank(unsigned held) {
     if (held & KERNEL_HELD_SIGNALS) return 4;
     if (held & (KERNEL_HELD_FILES | KERNEL_HELD_FILES_READ)) return 3;
     if (held & (KERNEL_HELD_MM_READ | KERNEL_HELD_MM_WRITE)) return 2;
-    if (held & KERNEL_HELD_HOST) return 1;
     return 0;
 }
 
 static unsigned lowest_rank(unsigned locks) {
-    if (locks & KERNEL_HELD_HOST) return 1;
     if (locks & (KERNEL_HELD_MM_READ | KERNEL_HELD_MM_WRITE)) return 2;
     if (locks & (KERNEL_HELD_FILES | KERNEL_HELD_FILES_READ)) return 3;
     if (locks & KERNEL_HELD_SIGNALS) return 4;
@@ -60,7 +52,6 @@ static _Noreturn void lock_bug(const char *what, unsigned held, unsigned wanted)
 
 // Takes `locks`, in the order of the hierarchy.
 static void take(KernelLocks *locks, unsigned set) {
-    if ((set & KERNEL_HELD_HOST) && locks->host->lock_after_sleep) locks->host->lock_after_sleep(locks->host->ctx);
     if (set & KERNEL_HELD_MM_READ) kernel_rwlock_read_lock(&locks->mm);
     if (set & KERNEL_HELD_MM_WRITE) kernel_rwlock_write_lock(&locks->mm);
     if (set & KERNEL_HELD_FILES_READ) kernel_rwlock_read_lock(&locks->files);
@@ -75,7 +66,6 @@ static void drop(KernelLocks *locks, unsigned set) {
     if (set & KERNEL_HELD_FILES_READ) kernel_rwlock_read_unlock(&locks->files);
     if (set & KERNEL_HELD_MM_WRITE) kernel_rwlock_write_unlock(&locks->mm);
     if (set & KERNEL_HELD_MM_READ) kernel_rwlock_read_unlock(&locks->mm);
-    if ((set & KERNEL_HELD_HOST) && locks->host->unlock_before_sleep) locks->host->unlock_before_sleep(locks->host->ctx);
 }
 
 // The locks a task's system calls take: its process's, or for a vfork child its parent's, whose
@@ -89,7 +79,7 @@ void kernel_lock_acquire(KernelTask *task, KernelLockClass cls) {
     KernelLocks *locks = locks_of(task);
     unsigned held = task->locks_held;
     if (task->block_depth) lock_bug("acquire while blocked", held, cls);
-    unsigned wanted = class_locks(locks->mode, cls);
+    unsigned wanted = class_locks(cls);
     // The write side of a lock covers what its read side would; `files` either way covers the
     // read side of `mm` (class_locks).
     if (held & (KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES | KERNEL_HELD_FILES_READ)) wanted &= ~KERNEL_HELD_MM_READ;
@@ -109,7 +99,7 @@ unsigned kernel_lock_widen(KernelTask *task, KernelLockClass cls) {
     KernelLocks *locks = locks_of(task);
     unsigned held = task->locks_held;
     if (task->block_depth) lock_bug("widen while blocked", held, cls);
-    if (!(class_locks(locks->mode, cls) & ~held)) return held;
+    if (!(class_locks(cls) & ~held)) return held;
     task->locks_held = 0;
     drop(locks, held);
     kernel_lock_acquire(task, cls);
@@ -129,18 +119,10 @@ int kernel_lock_files_shared(const KernelTask *task) {
     return task && (task->locks_held & KERNEL_HELD_FILES_READ) && !(task->locks_held & KERNEL_HELD_FILES);
 }
 
-void kernel_lock_host(KernelTask *task) {
-    KernelLocks *locks = locks_of(task);
-    if (locks->mode != KERNEL_LOCKS_HOST || !locks->host || task->locks_held) return;
-    if (task->block_depth) lock_bug("acquire while blocked", task->locks_held, KERNEL_HELD_HOST);
-    take(locks, KERNEL_HELD_HOST);
-    task->locks_held = KERNEL_HELD_HOST;
-}
-
 void kernel_locks_after_fork(KernelTask *task) {
     KernelLocks *locks = locks_of(task);
     if (task->block_depth) lock_bug("fork while blocked", task->locks_held, 0);
-    kernel_locks_init(locks, locks->mode);
+    kernel_locks_init(locks);
     take(locks, task->locks_held);
 }
 

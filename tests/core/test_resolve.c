@@ -212,7 +212,7 @@ static void shared(int on) {
 static void test_shared_calls(void) {
     serial_ops = kernel_tmpfs_ops;
     serial_ops.concurrent = 0;
-    kernel_locks_init(&process.locks, KERNEL_LOCKS_FINE);
+    kernel_locks_init(&process.locks);
     CHECK_EQ(kernel_tmpfs_init(&serial_fs), 0);
     CHECK_EQ(kernel_tmpfs_init(&inner_fs), 0);
     CHECK(kernel_files_mount(&files, "/serial", &serial_ops, &serial_fs, (KernelFsNode){0}, 0) != NULL);

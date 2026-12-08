@@ -97,8 +97,7 @@ void kernel_signal_post_child(KernelProcess *process, KernelTask *fallback, cons
 // takes it: the host's watch for the mailbox, or a wait that found the child (KernelProcessTableHost
 // .receive). The mailbox holds at most one, as Linux keeps one standard signal pending, and taking
 // empties it, so a change of a child is posted once however many of them look. 1 when one was
-// taken. Under the process's SIGNAL locks (or the host's own, KERNEL_LOCKS_HOST), which every
-// taker holds from the take to the post: a wait that finds the mailbox empty because another
+// taken. Under the process's SIGNAL locks, which every taker holds from the take to the post: a wait that finds the mailbox empty because another
 // taker has it does not return before the signal is pending, as Linux makes it pending before
 // the child can be waited for.
 int kernel_signal_receive_children(KernelProcessTable *table, KernelProcess *process, KernelTask *fallback);
@@ -106,8 +105,7 @@ int kernel_signal_receive_children(KernelProcessTable *table, KernelProcess *pro
 // processes this host process runs: `process`, its own, and the vfork children its threads run
 // (KernelProcess.vfork_first). One for a thread goes to that thread, as the thread of the process it
 // was sent to; one for a process to a thread that does not block it, as Linux's complete_signal
-// picks one. Under the process's SIGNAL locks (or the host's own, KERNEL_LOCKS_HOST), which keep
-// the thread lists.
+// picks one. Under the process's SIGNAL locks, which keep the thread lists.
 void kernel_signal_receive(KernelProcessTable *table, KernelProcess *process);
 // The same from a host thread that runs no task (the relay of the instance's doorbell,
 // KernelWake.receive): it takes the process's SIGNAL locks, or KernelLocks.host, for the time.

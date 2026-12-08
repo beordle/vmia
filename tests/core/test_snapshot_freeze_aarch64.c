@@ -37,7 +37,11 @@ static void arch_thread_init(int i) {
 
 // As aarch64_shadow_handle_async_signal does on both workers.
 // Mirror: tests/core/test_snapshot_freeze_x86_64.c:arch_stop
-static void arch_stop(KernelTask *task, int i) { pcs[i] = aarch64_shadow_safe_point(task, &states[i], pcs[i]); }
+static void arch_stop(KernelTask *task, int i) {
+    aarch64_shadow_kernel_lock(task);
+    pcs[i] = aarch64_shadow_safe_point(task, &states[i], pcs[i]);
+    kernel_lock_release(task);
+}
 
 // The record holds thread i's registers, and goes through a fresh engine state unchanged.
 static int arch_check(const unsigned char *record, size_t size, int i) {

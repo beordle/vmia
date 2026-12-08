@@ -385,11 +385,9 @@ static inline int aarch64_shadow_thread_restore(AArch64ThreadState *state, const
 
 // The kernel's locks of a thread at a safe point (aarch64_shadow_handle_async_signal,
 // aarch64_shadow_handle_trap), taken once the engine let go of the host's lock: the SIGNAL class
-// (the memory map for a signal frame, the dispositions, the thread list), and in
-// KERNEL_LOCKS_HOST the host's own process lock first (kernel_lock_host). kernel_lock_release lets
+// (the memory map for a signal frame, the dispositions, the thread list). kernel_lock_release lets
 // go of them; a park for a frozen process lets go of them while it waits.
 static inline void aarch64_shadow_kernel_lock(KernelTask *task) {
-    kernel_lock_host(task);
     kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
 }
 

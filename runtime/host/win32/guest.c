@@ -1223,7 +1223,7 @@ static WorkerProcess *make_process(void) {
     // debugger's forced read of its memory: core/task/ptrace.c, core/task/remote.c) is its own.
     self->process = (KernelProcess){.machine = engine->machine, .abi = engine->abi, .memory = &self->image.memory,
                                     .guest_host = &self->host};
-    kernel_locks_init(&self->process.locks, KERNEL_LOCKS_FINE);
+    kernel_locks_init(&self->process.locks);
     self->host = (GuestHost){.usage = windows_usage, .files = &self->files, .kernel_files = &self->kernel_files,
                              .operation = operation, .clone_fs_vfork = 1, .events = &windows_fd_events,
                              .map_file = map_file};
@@ -1338,7 +1338,7 @@ int windows_guest_syscall(WindowsThread *thread, GuestSyscall *call, uint64_t pc
 // (windows_run_fork) does: self->process is filled in, and its locks start here, in fine mode
 // (core/event/kernel_lock.h). The thread's registers are its caller's to set.
 static int open_process(WorkerProcess *self) {
-    kernel_locks_init(&self->process.locks, KERNEL_LOCKS_FINE);
+    kernel_locks_init(&self->process.locks);
     if (windows_signals_init(&self->process, &kernel_block_hooks, start_exec)) return reject("cannot set up signals");
     SetUnhandledExceptionFilter(unhandled_exception);
     active = &self->main_thread;
@@ -1514,7 +1514,7 @@ static int restore_guest(WorkerProcess *self, const WindowsWorkerOptions *option
     const WindowsSnapshotProcess *process = snapshot_of(self);
     if (windows_snapshot_join(options->instance, process, options->control != INVALID_HANDLE_VALUE))
         return reject("cannot join the session checkpoint coordinator");
-    kernel_locks_init(&self->process.locks, KERNEL_LOCKS_FINE);
+    kernel_locks_init(&self->process.locks);
     if (windows_signals_init(&self->process, &kernel_block_hooks, start_exec)) return reject("cannot set up signals");
     char message[320];
     GuestIsaPolicy isa;

@@ -85,7 +85,7 @@ const struct GuestSockets *darwin_guest_sockets_of(const KernelProcess *process)
 // (HostProc.end_alone). The worker's KernelInprocessOps make and let go of a process with these:
 // - darwin_guest_process_new: a process for `creator`'s fork or execve, with memory `memory` (in
 //   `space`, NULL when window_memory.h does not keep it): zeroed but for its KernelProcess's memory,
-//   locks (core's, KERNEL_LOCKS_FINE) and instance, and the creator's resource limits; its descriptor
+//   locks (core's) and instance, and the creator's resource limits; its descriptor
 //   table and file state for core to fill (*files, *kernel_files); its relay started. 0 or a
 //   negative Linux errno.
 // - darwin_guest_process_forked: what a fork child keeps of its parent beside its memory (the break).
@@ -98,7 +98,7 @@ void darwin_guest_process_forked(KernelProcess *child, const KernelProcess *pare
 void darwin_guest_process_free(KernelProcess *process);
 // A new thread's tid in `task`'s process, from the instance's table, with the credentials of `task`.
 int32_t darwin_guest_thread_id(const KernelTask *task);
-// The root's locks are core's (KERNEL_LOCKS_FINE): the dispatcher takes what each system call needs,
+// The root's locks are core's: the dispatcher takes what each system call needs,
 // and a sleep in the host lets go of it (kernel_block_begin). The engine's own lock is the engine's;
 // darwin_guest.c never takes it, and the engine takes it after any of core's (refactor/06-hosts.md,
 // "Darwin 的锁").

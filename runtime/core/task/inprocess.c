@@ -123,9 +123,6 @@ void kernel_inprocess_end(KernelInprocess *inprocess, KernelInprocessChild *chil
     KernelTask *caller = kernel_current;
     kernel_current = &holder;
     kernel_lock_acquire(&holder, KSYS_LOCK_ALL);
-    // A host whose own lock is the process's (KERNEL_LOCKS_HOST: macOS, one for the host process)
-    // takes it here: the dispatcher's classes take none there. Nothing in the other modes.
-    kernel_lock_host(&holder);
     KernelProcessTable *table = kernel_process_table(process);
     if (table) kernel_ptable_begin_exit(table, process->pid);
     kernel_process_fork_release(process, child->files, child->kernel_files); // its descriptors first

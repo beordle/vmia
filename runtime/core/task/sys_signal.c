@@ -630,8 +630,7 @@ void kernel_signal_from_terminal(KernelProcess *process, uint32_t terminal, int 
 void kernel_signal_relay(void *argument) {
     KernelProcess *process = argument;
     KernelTask relay = {.process = process};
-    if (process->locks.mode == KERNEL_LOCKS_HOST) kernel_lock_host(&relay);
-    else kernel_lock_acquire(&relay, KSYS_LOCK_SIGNAL);
+    kernel_lock_acquire(&relay, KSYS_LOCK_SIGNAL);
     kernel_signal_receive(process->instance->processes, process);
     // And reads and writes its memory for another process (core/task/remote.h).
     kernel_remote_serve(process, &relay);
