@@ -1,0 +1,651 @@
+// The GLES of vmia.wasm on WebGL2 (refactor/41-gpu.md, sections 3 and 5): the module "gl" that
+// virglrenderer's GL calls import (third_party/virglrenderer/vmia/epoxy/gl.h), and the contexts it
+// renders on (host/wasm/gl.c). Made in the Web Worker vmia runs in:
+//
+//   const gl = new WebGL2Gl();                        // its own OffscreenCanvas
+//   const vmia = await Vmia.load(wasm, {gl, ...});    // then vmia run --gpu ...
+//
+// One WebGL2 context is every GL context virglrenderer asks for. GL shares buffers, textures,
+// renderbuffers, samplers, programs and shaders between them, and these are its objects; each
+// context's state (what is bound, enabled and set) is saved when another becomes current and put
+// back when it is current again, as ANGLE's virtual contexts do. GL's names are numbers the
+// module keeps; here a table per kind of object holds the WebGL object of each.
+//
+// What WebGL2 lacks is made of what it has where it can be: a mapped buffer is a copy in the
+// module (host/wasm/gl.c), a fence is signalled at once (WebGL's commands are ordered, and what
+// reads their results waits for them). A command WebGL2 does not have records GL_INVALID_OPERATION
+// and is reported once on the console.
+
+// GL's enums that WebGL2RenderingContext does not name.
+const GL = {
+  INVALID_ENUM: 0x0500, INVALID_OPERATION: 0x0502, NO_ERROR: 0,
+  VENDOR: 0x1f00, RENDERER: 0x1f01, VERSION: 0x1f02, EXTENSIONS: 0x1f03, SHADING_LANGUAGE_VERSION: 0x8b8c,
+  NUM_EXTENSIONS: 0x821d, MAJOR_VERSION: 0x821b, MINOR_VERSION: 0x821c, CONTEXT_FLAGS: 0x821e,
+  ALREADY_SIGNALED: 0x911a, SIGNALED: 0x9119, SYNC_STATUS: 0x9114,
+  ACTIVE_UNIFORM_BLOCKS: 0x8a36,
+  INFO_LOG_LENGTH: 0x8b84, SHADER_SOURCE_LENGTH: 0x8b88,
+  DEPTH_CLAMP: 0x864f, MAX_DUAL_SOURCE_DRAW_BUFFERS: 0x88fc,
+  // Capabilities of desktop GL and GLES 3.1+ that WebGL2 has not: enabling them does nothing here.
+  IGNORED_CAPS: new Set([0x8642 /* PROGRAM_POINT_SIZE */, 0x8d69 /* PRIMITIVE_RESTART_FIXED_INDEX: always on */,
+    0x8e51 /* SAMPLE_MASK */, 0x92e0 /* DEBUG_OUTPUT */, 0x8242 /* DEBUG_OUTPUT_SYNCHRONOUS */,
+    0x884f /* TEXTURE_CUBE_MAP_SEAMLESS: always on */, 0x809d /* MULTISAMPLE */, 0x8c36 /* SAMPLE_SHADING */,
+    0x8db9 /* FRAMEBUFFER_SRGB */]),
+};
+
+// WebGL's extensions that are a GL extension of the same use: their GL name, and what has to be
+// called for them.
+const EXTENSIONS = {
+  EXT_color_buffer_float: 'GL_EXT_color_buffer_float',
+  EXT_color_buffer_half_float: 'GL_EXT_color_buffer_half_float',
+  EXT_float_blend: 'GL_EXT_float_blend',
+  EXT_texture_filter_anisotropic: 'GL_EXT_texture_filter_anisotropic',
+  EXT_texture_norm16: 'GL_EXT_texture_norm16',
+  OES_texture_float_linear: 'GL_OES_texture_float_linear',
+  WEBGL_compressed_texture_s3tc: 'GL_EXT_texture_compression_s3tc',
+  EXT_texture_compression_rgtc: 'GL_EXT_texture_compression_rgtc',
+  EXT_texture_compression_bptc: 'GL_EXT_texture_compression_bptc',
+  EXT_clip_control: 'GL_EXT_clip_control',
+  EXT_depth_clamp: 'GL_EXT_depth_clamp',
+  EXT_polygon_offset_clamp: 'GL_EXT_polygon_offset_clamp',
+  OES_draw_buffers_indexed: 'GL_OES_draw_buffers_indexed',
+};
+
+// GL's names of one kind of object, and the WebGL object of each. 0 is none.
+class Names {
+  #objects = [null];
+  #free = [];
+  add(object) {
+    const name = this.#free.pop() ?? this.#objects.length;
+    this.#objects[name] = object;
+    return name;
+  }
+  get(name) { return name ? this.#objects[name] ?? null : null; }
+  remove(name) {
+    const object = this.get(name);
+    if (object) this.#objects[name] = null, this.#free.push(name);
+    return object;
+  }
+}
+
+export class WebGL2Gl {
+  #gl;
+  #memory = null; // () => the module's WebAssembly.Memory
+  #extensions = []; // the GL names of the extensions on, in the order glGetStringi gives them
+  #ext = {}; // WebGL extension objects by WebGL name
+  #names = {
+    buffer: new Names(), texture: new Names(), framebuffer: new Names(), renderbuffer: new Names(),
+    vertexArray: new Names(), sampler: new Names(), query: new Names(), transformFeedback: new Names(),
+    program: new Names(), // programs and shaders: one namespace in GL
+    sync: new Names(),
+  };
+  #ids = new WeakMap(); // WebGL object -> its GL name
+  #programs = new WeakMap(); // WebGLProgram -> {locations: [WebGLUniformLocation], byName: Map}
+  #contexts = new Map(); // context id -> {state, vertexArray}
+  #nextContext = 1;
+  #current = 0;
+  #error = 0; // an error of ours, before WebGL's
+  #reported = new Set();
+  #pristine; // the state of a new context
+
+  constructor(canvas = new OffscreenCanvas(1, 1)) {
+    this.#gl = canvas.getContext('webgl2', {alpha: false, depth: false, stencil: false, antialias: false,
+                                            premultipliedAlpha: false, preserveDrawingBuffer: false});
+    if (!this.#gl) return;
+    for (const [name, glName] of Object.entries(EXTENSIONS)) {
+      const extension = this.#gl.getExtension(name);
+      if (extension) this.#ext[name] = extension, this.#extensions.push(glName);
+    }
+    this.#pristine = this.#save();
+  }
+
+  // Whether there is a WebGL2 to render on.
+  get available() { return !!this.#gl; }
+
+  // The module "gl": `memory()` is the module's memory, once it is instantiated.
+  imports(memory) {
+    this.#memory = memory;
+    const commands = this.#commands();
+    return new Proxy(commands, {
+      get: (target, name) => target[name] ?? ((...args) => this.#unsupported(name, args)),
+      has: () => true,
+    });
+  }
+
+  // ---- The module's memory ----------------------------------------------------------------------
+
+  #buffer() { return this.#memory().buffer; }
+  #view() { return new DataView(this.#buffer()); }
+  #bytes(at, length) { return new Uint8Array(this.#buffer(), at, length); }
+  #string(at, length = -1) {
+    const bytes = new Uint8Array(this.#buffer());
+    let end = at;
+    if (length >= 0) end = at + length;
+    else while (bytes[end]) ++end;
+    return new TextDecoder().decode(bytes.subarray(at, end));
+  }
+  // `text` into `capacity` bytes at `at`, NUL-terminated; its length, written at `lengthAt`.
+  #putString(text, capacity, lengthAt, at) {
+    const bytes = new TextEncoder().encode(text);
+    const length = Math.max(0, Math.min(bytes.length, capacity - 1));
+    if (at && capacity > 0) {
+      this.#bytes(at, length).set(bytes.subarray(0, length));
+      new Uint8Array(this.#buffer())[at + length] = 0;
+    }
+    if (lengthAt) this.#view().setInt32(lengthAt, length, true);
+  }
+  #names32(count, at) {
+    const view = this.#view();
+    return Array.from({length: count}, (_, i) => view.getUint32(at + 4 * i, true));
+  }
+  // An ArrayBufferView of the module's memory at `at` for pixels of `type`, or null for none.
+  #pixels(type, at) {
+    if (!at) return null;
+    const gl = this.#gl;
+    const Kind = {
+      [gl.UNSIGNED_BYTE]: Uint8Array, [gl.BYTE]: Int8Array, [gl.UNSIGNED_SHORT]: Uint16Array, [gl.SHORT]: Int16Array,
+      [gl.UNSIGNED_INT]: Uint32Array, [gl.INT]: Int32Array, [gl.FLOAT]: Float32Array, [gl.HALF_FLOAT]: Uint16Array,
+      [gl.UNSIGNED_SHORT_5_6_5]: Uint16Array, [gl.UNSIGNED_SHORT_4_4_4_4]: Uint16Array,
+      [gl.UNSIGNED_SHORT_5_5_5_1]: Uint16Array, [gl.UNSIGNED_INT_2_10_10_10_REV]: Uint32Array,
+      [gl.UNSIGNED_INT_10F_11F_11F_REV]: Uint32Array, [gl.UNSIGNED_INT_5_9_9_9_REV]: Uint32Array,
+      [gl.UNSIGNED_INT_24_8]: Uint32Array,
+    }[type] ?? Uint8Array;
+    const buffer = this.#buffer();
+    const length = Math.floor((buffer.byteLength - at) / Kind.BYTES_PER_ELEMENT);
+    if (at % Kind.BYTES_PER_ELEMENT === 0) return new Kind(buffer, at, length);
+    return new Kind(buffer.slice(at, at + length * Kind.BYTES_PER_ELEMENT)); // reads only
+  }
+  // Whether a buffer is bound to `binding` (PIXEL_UNPACK_BUFFER_BINDING, PIXEL_PACK_BUFFER_BINDING).
+  #bound(binding) { return !!this.#gl.getParameter(binding); }
+
+  #fail(error) { if (!this.#error) this.#error = error; }
+  // Takes WebGL's pending error into ours, so that a query of our own cannot lose it.
+  #keepError() {
+    const error = this.#gl.getError();
+    if (error) this.#fail(error);
+  }
+  #unsupported(name, args) {
+    if (!this.#reported.has(name)) {
+      this.#reported.add(name);
+      console.warn(`vmia: GL: ${String(name)} is not in WebGL2`);
+    }
+    this.#fail(GL.INVALID_OPERATION);
+    return 0;
+  }
+  #id(object) { return object ? this.#ids.get(object) ?? 0 : 0; }
+  #make(kind, object) {
+    const name = this.#names[kind].add(object);
+    this.#ids.set(object, name);
+    return name;
+  }
+  #gen(kind, create, count, at) {
+    const view = this.#view();
+    for (let i = 0; i < count; ++i) view.setUint32(at + 4 * i, this.#make(kind, create()), true);
+  }
+  #delete(kind, remove, count, at) {
+    for (const name of this.#names32(count, at)) {
+      const object = this.#names[kind].remove(name);
+      if (object) remove(object);
+    }
+  }
+  #object(kind, name) { return this.#names[kind].get(name); }
+  // A program's uniform location by the number the module was given for it.
+  #location(location) {
+    const program = this.#gl.getParameter(this.#gl.CURRENT_PROGRAM);
+    return program ? this.#programs.get(program)?.locations[location] ?? null : null;
+  }
+
+  // ---- Contexts ---------------------------------------------------------------------------------
+
+  // The state a context keeps: what it binds, enables and sets. Objects stay WebGL's.
+  #save() {
+    const gl = this.#gl, get = name => gl.getParameter(name);
+    this.#keepError();
+    const state = {
+      values: {}, units: [], uniformBuffers: [],
+      active: get(gl.ACTIVE_TEXTURE),
+    };
+    for (const name of SAVED_VALUES(gl)) state.values[name] = get(name);
+    if (this.#ext.EXT_depth_clamp) state.values[GL.DEPTH_CLAMP] = get(GL.DEPTH_CLAMP);
+    const units = Math.min(get(gl.MAX_COMBINED_TEXTURE_IMAGE_UNITS), 32);
+    for (let unit = 0; unit < units; ++unit) {
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      state.units.push([get(gl.TEXTURE_BINDING_2D), get(gl.TEXTURE_BINDING_3D), get(gl.TEXTURE_BINDING_CUBE_MAP),
+                        get(gl.TEXTURE_BINDING_2D_ARRAY), get(gl.SAMPLER_BINDING)]);
+    }
+    gl.activeTexture(state.active);
+    const bindings = get(gl.MAX_UNIFORM_BUFFER_BINDINGS);
+    for (let i = 0; i < bindings; ++i) {
+      state.uniformBuffers.push([gl.getIndexedParameter(gl.UNIFORM_BUFFER_BINDING, i),
+                                 gl.getIndexedParameter(gl.UNIFORM_BUFFER_START, i),
+                                 gl.getIndexedParameter(gl.UNIFORM_BUFFER_SIZE, i)]);
+    }
+    return state;
+  }
+
+  #restore(state, vertexArray) {
+    const gl = this.#gl, v = state.values;
+    for (const cap of SAVED_CAPS(gl)) (v[cap] ? gl.enable(cap) : gl.disable(cap));
+    if (this.#ext.EXT_depth_clamp) (v[GL.DEPTH_CLAMP] ? gl.enable(GL.DEPTH_CLAMP) : gl.disable(GL.DEPTH_CLAMP));
+    gl.blendColor(...v[gl.BLEND_COLOR]);
+    gl.blendEquationSeparate(v[gl.BLEND_EQUATION_RGB], v[gl.BLEND_EQUATION_ALPHA]);
+    gl.blendFuncSeparate(v[gl.BLEND_SRC_RGB], v[gl.BLEND_DST_RGB], v[gl.BLEND_SRC_ALPHA], v[gl.BLEND_DST_ALPHA]);
+    gl.clearColor(...v[gl.COLOR_CLEAR_VALUE]);
+    gl.colorMask(...v[gl.COLOR_WRITEMASK]);
+    gl.cullFace(v[gl.CULL_FACE_MODE]);
+    gl.clearDepth(v[gl.DEPTH_CLEAR_VALUE]);
+    gl.depthFunc(v[gl.DEPTH_FUNC]);
+    gl.depthRange(...v[gl.DEPTH_RANGE]);
+    gl.depthMask(v[gl.DEPTH_WRITEMASK]);
+    gl.frontFace(v[gl.FRONT_FACE]);
+    gl.lineWidth(v[gl.LINE_WIDTH]);
+    gl.polygonOffset(v[gl.POLYGON_OFFSET_FACTOR], v[gl.POLYGON_OFFSET_UNITS]);
+    gl.sampleCoverage(v[gl.SAMPLE_COVERAGE_VALUE], v[gl.SAMPLE_COVERAGE_INVERT]);
+    gl.scissor(...v[gl.SCISSOR_BOX]);
+    gl.viewport(...v[gl.VIEWPORT]);
+    gl.stencilFuncSeparate(gl.FRONT, v[gl.STENCIL_FUNC], v[gl.STENCIL_REF], v[gl.STENCIL_VALUE_MASK]);
+    gl.stencilFuncSeparate(gl.BACK, v[gl.STENCIL_BACK_FUNC], v[gl.STENCIL_BACK_REF], v[gl.STENCIL_BACK_VALUE_MASK]);
+    gl.stencilOpSeparate(gl.FRONT, v[gl.STENCIL_FAIL], v[gl.STENCIL_PASS_DEPTH_FAIL], v[gl.STENCIL_PASS_DEPTH_PASS]);
+    gl.stencilOpSeparate(gl.BACK, v[gl.STENCIL_BACK_FAIL], v[gl.STENCIL_BACK_PASS_DEPTH_FAIL], v[gl.STENCIL_BACK_PASS_DEPTH_PASS]);
+    gl.stencilMaskSeparate(gl.FRONT, v[gl.STENCIL_WRITEMASK]);
+    gl.stencilMaskSeparate(gl.BACK, v[gl.STENCIL_BACK_WRITEMASK]);
+    gl.clearStencil(v[gl.STENCIL_CLEAR_VALUE]);
+    for (const name of SAVED_PIXEL_STORE(gl)) gl.pixelStorei(name, v[name]);
+    gl.bindBuffer(gl.ARRAY_BUFFER, v[gl.ARRAY_BUFFER_BINDING]);
+    gl.bindBuffer(gl.COPY_READ_BUFFER, v[gl.COPY_READ_BUFFER_BINDING]);
+    gl.bindBuffer(gl.COPY_WRITE_BUFFER, v[gl.COPY_WRITE_BUFFER_BINDING]);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, v[gl.PIXEL_PACK_BUFFER_BINDING]);
+    gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, v[gl.PIXEL_UNPACK_BUFFER_BINDING]);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, v[gl.DRAW_FRAMEBUFFER_BINDING]);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, v[gl.READ_FRAMEBUFFER_BINDING]);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, v[gl.RENDERBUFFER_BINDING]);
+    gl.bindVertexArray(v[gl.VERTEX_ARRAY_BINDING] ?? vertexArray);
+    gl.useProgram(v[gl.CURRENT_PROGRAM]);
+    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, v[gl.TRANSFORM_FEEDBACK_BINDING]);
+    gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, v[gl.TRANSFORM_FEEDBACK_BUFFER_BINDING]);
+    state.uniformBuffers.forEach(([buffer, start, size], i) => {
+      if (buffer && size) gl.bindBufferRange(gl.UNIFORM_BUFFER, i, buffer, start, size);
+      else gl.bindBufferBase(gl.UNIFORM_BUFFER, i, buffer);
+    });
+    gl.bindBuffer(gl.UNIFORM_BUFFER, v[gl.UNIFORM_BUFFER_BINDING]);
+    state.units.forEach(([texture2d, texture3d, cube, array, sampler], unit) => {
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, texture2d);
+      gl.bindTexture(gl.TEXTURE_3D, texture3d);
+      gl.bindTexture(gl.TEXTURE_CUBE_MAP, cube);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, array);
+      gl.bindSampler(unit, sampler);
+    });
+    gl.activeTexture(state.active);
+  }
+
+  #contextCreate() {
+    if (!this.#gl) return 0;
+    const id = this.#nextContext++;
+    // Each GL context has a vertex array of its own where it binds 0; WebGL2 has one for all.
+    this.#contexts.set(id, {state: null, vertexArray: this.#gl.createVertexArray()});
+    return id;
+  }
+
+  #contextDestroy(id) {
+    const context = this.#contexts.get(id);
+    if (!context) return;
+    if (this.#current === id) this.#makeCurrent(0);
+    this.#gl.deleteVertexArray(context.vertexArray);
+    this.#contexts.delete(id);
+  }
+
+  #makeCurrent(id) {
+    if (id === this.#current) return 0;
+    if (id && !this.#contexts.has(id)) return -22; // -EINVAL
+    const leaving = this.#contexts.get(this.#current);
+    if (leaving) leaving.state = this.#save();
+    this.#current = id;
+    const entering = this.#contexts.get(id);
+    if (entering) {
+      // A new context starts from GL's defaults, with its own vertex array bound.
+      const state = entering.state ?? {...this.#pristine, values: {...this.#pristine.values, [this.#gl.VERTEX_ARRAY_BINDING]: null}};
+      this.#restore(state, entering.vertexArray);
+    }
+    return 0;
+  }
+
+  #vertexArray() { return this.#contexts.get(this.#current)?.vertexArray ?? null; }
+
+  // ---- Queries of GL's ---------------------------------------------------------------------------
+
+  #glString(name, index) {
+    const gl = this.#gl;
+    if (!gl) return null;
+    if (name === GL.EXTENSIONS) return index >= 0 ? this.#extensions[index] ?? null : this.#extensions.join(' ');
+    if (index >= 0) return null;
+    switch (name) {
+    case GL.VERSION: return `OpenGL ES 3.0 (${gl.getParameter(gl.VERSION)})`;
+    case GL.SHADING_LANGUAGE_VERSION: return 'OpenGL ES GLSL ES 3.00';
+    case GL.VENDOR: return gl.getParameter(gl.VENDOR);
+    case GL.RENDERER: return gl.getParameter(gl.RENDERER);
+    }
+    return null;
+  }
+
+  // GL's glGet* of `name`: a list of numbers (objects as their names).
+  #parameter(name) {
+    const gl = this.#gl;
+    switch (name) {
+    case GL.NUM_EXTENSIONS: return [this.#extensions.length];
+    case GL.MAJOR_VERSION: return [3];
+    case GL.MINOR_VERSION: return [0];
+    case GL.CONTEXT_FLAGS: return [0];
+    case GL.MAX_DUAL_SOURCE_DRAW_BUFFERS: return [0];
+    }
+    this.#keepError(); // an error of an earlier command is still GL's to give
+    const value = gl.getParameter(name);
+    if (gl.getError() !== gl.NO_ERROR) return this.#fail(GL.INVALID_ENUM), [0];
+    return numbers(value, object => object === this.#vertexArray() ? 0 : this.#id(object));
+  }
+  #putNumbers(numbers, at, set) {
+    const view = this.#view();
+    numbers.forEach((value, i) => set(view, at + i * (set === setInt64 ? 8 : 4), value));
+  }
+
+  // ---- The commands -----------------------------------------------------------------------------
+
+  #commands() {
+    const gl = this.#gl;
+    const N = this.#names;
+    const object = (kind, name) => N[kind].get(name);
+    const ext = this.#ext;
+    const draw = indices => indices; // an offset into the bound element array buffer
+    const readPixels = (x, y, width, height, format, type, size, at) => this.#bound(gl.PIXEL_PACK_BUFFER_BINDING)
+      ? gl.readPixels(x, y, width, height, format, type, at)
+      : gl.readPixels(x, y, width, height, format, type, this.#pixels(type, at));
+    return {
+      vmia_context_create: () => this.#contextCreate(),
+      vmia_context_destroy: id => this.#contextDestroy(id),
+      vmia_make_current: id => this.#makeCurrent(id),
+      vmia_string: (name, index, at, capacity) => {
+        const text = this.#glString(name, index);
+        if (text === null) return -1;
+        const bytes = new TextEncoder().encode(text);
+        if (at && capacity >= bytes.length) this.#bytes(at, bytes.length).set(bytes);
+        return bytes.length;
+      },
+
+      glGetError: () => {
+        const error = this.#error || gl.getError();
+        this.#error = 0;
+        return error;
+      },
+      glFlush: () => gl.flush(),
+      glFinish: () => gl.finish(),
+      glDebugMessageCallback: () => {},
+      glDebugMessageInsert: () => {},
+      glDebugMessageInsertKHR: () => {},
+
+      // State.
+      glEnable: cap => GL.IGNORED_CAPS.has(cap) || gl.enable(cap),
+      glDisable: cap => GL.IGNORED_CAPS.has(cap) || gl.disable(cap),
+      glEnableIndexedEXT: (cap, index) => ext.OES_draw_buffers_indexed ? ext.OES_draw_buffers_indexed.enableiOES(cap, index) : this.#unsupported('glEnableIndexedEXT'),
+      glDisableIndexedEXT: (cap, index) => ext.OES_draw_buffers_indexed ? ext.OES_draw_buffers_indexed.disableiOES(cap, index) : this.#unsupported('glDisableIndexedEXT'),
+      glActiveTexture: unit => gl.activeTexture(unit),
+      glBlendColor: (r, g, b, a) => gl.blendColor(r, g, b, a),
+      glBlendEquation: mode => gl.blendEquation(mode),
+      glBlendEquationSeparate: (rgb, alpha) => gl.blendEquationSeparate(rgb, alpha),
+      glBlendFuncSeparate: (sr, dr, sa, da) => gl.blendFuncSeparate(sr, dr, sa, da),
+      glBlendEquationSeparateiARB: (buffer, rgb, alpha) => ext.OES_draw_buffers_indexed ? ext.OES_draw_buffers_indexed.blendEquationSeparateiOES(buffer, rgb, alpha) : this.#unsupported('glBlendEquationSeparateiARB'),
+      glBlendFuncSeparateiARB: (buffer, sr, dr, sa, da) => ext.OES_draw_buffers_indexed ? ext.OES_draw_buffers_indexed.blendFuncSeparateiOES(buffer, sr, dr, sa, da) : this.#unsupported('glBlendFuncSeparateiARB'),
+      glColorMask: (r, g, b, a) => gl.colorMask(!!r, !!g, !!b, !!a),
+      glColorMaskIndexedEXT: (index, r, g, b, a) => ext.OES_draw_buffers_indexed ? ext.OES_draw_buffers_indexed.colorMaskiOES(index, !!r, !!g, !!b, !!a) : this.#unsupported('glColorMaskIndexedEXT'),
+      glClearColor: (r, g, b, a) => gl.clearColor(r, g, b, a),
+      glClearDepth: depth => gl.clearDepth(depth),
+      glClearDepthf: depth => gl.clearDepth(depth),
+      glClearStencil: s => gl.clearStencil(s),
+      glClipControl: (origin, depth) => ext.EXT_clip_control ? ext.EXT_clip_control.clipControlEXT(origin, depth) : this.#unsupported('glClipControl'),
+      glCullFace: mode => gl.cullFace(mode),
+      glDepthFunc: func => gl.depthFunc(func),
+      glDepthMask: flag => gl.depthMask(!!flag),
+      glDepthRange: (near, far) => gl.depthRange(near, far),
+      glDepthRangefOES: (near, far) => gl.depthRange(near, far),
+      glFrontFace: mode => gl.frontFace(mode),
+      glLineWidth: width => gl.lineWidth(width),
+      glPixelStorei: (name, value) => gl.pixelStorei(name, value),
+      glPolygonOffset: (factor, units) => gl.polygonOffset(factor, units),
+      glPolygonOffsetClampEXT: (factor, units, clamp) => ext.EXT_polygon_offset_clamp ? ext.EXT_polygon_offset_clamp.polygonOffsetClampEXT(factor, units, clamp) : gl.polygonOffset(factor, units),
+      glScissor: (x, y, width, height) => gl.scissor(x, y, width, height),
+      glStencilFunc: (func, ref, mask) => gl.stencilFunc(func, ref, mask),
+      glStencilFuncSeparate: (face, func, ref, mask) => gl.stencilFuncSeparate(face, func, ref, mask),
+      glStencilMask: mask => gl.stencilMask(mask),
+      glStencilMaskSeparate: (face, mask) => gl.stencilMaskSeparate(face, mask),
+      glStencilOp: (fail, zfail, zpass) => gl.stencilOp(fail, zfail, zpass),
+      glStencilOpSeparate: (face, fail, zfail, zpass) => gl.stencilOpSeparate(face, fail, zfail, zpass),
+      glViewport: (x, y, width, height) => gl.viewport(x, y, width, height),
+      glGetIntegerv: (name, at) => this.#putNumbers(this.#parameter(name), at, setInt32),
+      glGetFloatv: (name, at) => this.#putNumbers(this.#parameter(name), at, setFloat32),
+      glGetInteger64v: (name, at) => this.#putNumbers(this.#parameter(name), at, setInt64),
+      glGetIntegeri_v: (name, index, at) => {
+        const value = gl.getIndexedParameter(name, index);
+        this.#putNumbers(numbers(value, object => this.#id(object)), at, setInt32);
+      },
+
+      // Buffers.
+      glGenBuffers: (count, at) => this.#gen('buffer', () => gl.createBuffer(), count, at),
+      glGenBuffersARB: (count, at) => this.#gen('buffer', () => gl.createBuffer(), count, at),
+      glDeleteBuffers: (count, at) => this.#delete('buffer', b => gl.deleteBuffer(b), count, at),
+      glBindBuffer: (target, name) => gl.bindBuffer(target, object('buffer', name)),
+      glBindBufferARB: (target, name) => gl.bindBuffer(target, object('buffer', name)),
+      glBindBufferBase: (target, index, name) => gl.bindBufferBase(target, index, object('buffer', name)),
+      glBindBufferRange: (target, index, name, offset, size) => gl.bindBufferRange(target, index, object('buffer', name), offset, size),
+      glBufferData: (target, size, at, usage) => at ? gl.bufferData(target, this.#bytes(at, size), usage) : gl.bufferData(target, size, usage),
+      glBufferSubData: (target, offset, size, at) => gl.bufferSubData(target, offset, this.#bytes(at, size)),
+      glGetBufferSubData: (target, offset, size, at) => gl.getBufferSubData(target, offset, this.#bytes(at, size)),
+      glCopyBufferSubData: (read, write, readOffset, writeOffset, size) => gl.copyBufferSubData(read, write, readOffset, writeOffset, size),
+
+      // Vertex arrays.
+      glGenVertexArrays: (count, at) => this.#gen('vertexArray', () => gl.createVertexArray(), count, at),
+      glDeleteVertexArrays: (count, at) => this.#delete('vertexArray', v => gl.deleteVertexArray(v), count, at),
+      glBindVertexArray: name => gl.bindVertexArray(name ? object('vertexArray', name) : this.#vertexArray()),
+      glEnableVertexAttribArray: index => gl.enableVertexAttribArray(index),
+      glDisableVertexAttribArray: index => gl.disableVertexAttribArray(index),
+      glVertexAttribPointer: (index, size, type, normalized, stride, offset) => gl.vertexAttribPointer(index, size, type, !!normalized, stride, offset),
+      glVertexAttribIPointer: (index, size, type, stride, offset) => gl.vertexAttribIPointer(index, size, type, stride, offset),
+      glVertexAttribDivisorARB: (index, divisor) => gl.vertexAttribDivisor(index, divisor),
+      glVertexAttrib1fv: (index, at) => gl.vertexAttrib1fv(index, new Float32Array(this.#buffer().slice(at, at + 4))),
+      glVertexAttrib2fv: (index, at) => gl.vertexAttrib2fv(index, new Float32Array(this.#buffer().slice(at, at + 8))),
+      glVertexAttrib3fv: (index, at) => gl.vertexAttrib3fv(index, new Float32Array(this.#buffer().slice(at, at + 12))),
+      glVertexAttrib4fv: (index, at) => gl.vertexAttrib4fv(index, new Float32Array(this.#buffer().slice(at, at + 16))),
+
+      // Drawing.
+      glClear: mask => gl.clear(mask),
+      glClearBufferfv: (buffer, index, at) => gl.clearBufferfv(buffer, index, new Float32Array(this.#buffer().slice(at, at + 16))),
+      glClearBufferiv: (buffer, index, at) => gl.clearBufferiv(buffer, index, new Int32Array(this.#buffer().slice(at, at + 16))),
+      glClearBufferuiv: (buffer, index, at) => gl.clearBufferuiv(buffer, index, new Uint32Array(this.#buffer().slice(at, at + 16))),
+      glDrawArrays: (mode, first, count) => gl.drawArrays(mode, first, count),
+      glDrawArraysInstancedARB: (mode, first, count, instances) => gl.drawArraysInstanced(mode, first, count, instances),
+      glDrawElements: (mode, count, type, indices) => gl.drawElements(mode, count, type, draw(indices)),
+      glDrawRangeElements: (mode, start, end, count, type, indices) => gl.drawRangeElements(mode, start, end, count, type, draw(indices)),
+      glDrawElementsInstancedARB: (mode, count, type, indices, instances) => gl.drawElementsInstanced(mode, count, type, draw(indices), instances),
+      glDrawElementsBaseVertex: (mode, count, type, indices, base) => base ? this.#unsupported('glDrawElementsBaseVertex') : gl.drawElements(mode, count, type, draw(indices)),
+      glDrawRangeElementsBaseVertex: (mode, start, end, count, type, indices, base) => base ? this.#unsupported('glDrawRangeElementsBaseVertex') : gl.drawRangeElements(mode, start, end, count, type, draw(indices)),
+      glDrawElementsInstancedBaseVertex: (mode, count, type, indices, instances, base) => base ? this.#unsupported('glDrawElementsInstancedBaseVertex') : gl.drawElementsInstanced(mode, count, type, draw(indices), instances),
+      glDrawBuffers: (count, at) => gl.drawBuffers(this.#names32(count, at)),
+      glReadBuffer: source => gl.readBuffer(source),
+
+      // Textures and samplers.
+      glGenTextures: (count, at) => this.#gen('texture', () => gl.createTexture(), count, at),
+      glDeleteTextures: (count, at) => this.#delete('texture', t => gl.deleteTexture(t), count, at),
+      glBindTexture: (target, name) => gl.bindTexture(target, object('texture', name)),
+      glTexParameteri: (target, name, value) => gl.texParameteri(target, name, value),
+      glTexParameterf: (target, name, value) => gl.texParameterf(target, name, value),
+      glTexParameteriv: (target, name, at) => gl.texParameteri(target, name, this.#view().getInt32(at, true)),
+      glTexStorage2D: (target, levels, format, width, height) => gl.texStorage2D(target, levels, format, width, height),
+      glTexStorage3D: (target, levels, format, width, height, depth) => gl.texStorage3D(target, levels, format, width, height, depth),
+      glTexImage2D: (target, level, internal, width, height, border, format, type, at) => this.#bound(gl.PIXEL_UNPACK_BUFFER_BINDING)
+        ? gl.texImage2D(target, level, internal, width, height, border, format, type, at)
+        : gl.texImage2D(target, level, internal, width, height, border, format, type, this.#pixels(type, at)),
+      glTexImage3D: (target, level, internal, width, height, depth, border, format, type, at) => this.#bound(gl.PIXEL_UNPACK_BUFFER_BINDING)
+        ? gl.texImage3D(target, level, internal, width, height, depth, border, format, type, at)
+        : gl.texImage3D(target, level, internal, width, height, depth, border, format, type, this.#pixels(type, at)),
+      glTexSubImage2D: (target, level, x, y, width, height, format, type, at) => this.#bound(gl.PIXEL_UNPACK_BUFFER_BINDING)
+        ? gl.texSubImage2D(target, level, x, y, width, height, format, type, at)
+        : gl.texSubImage2D(target, level, x, y, width, height, format, type, this.#pixels(type, at)),
+      glTexSubImage3D: (target, level, x, y, z, width, height, depth, format, type, at) => this.#bound(gl.PIXEL_UNPACK_BUFFER_BINDING)
+        ? gl.texSubImage3D(target, level, x, y, z, width, height, depth, format, type, at)
+        : gl.texSubImage3D(target, level, x, y, z, width, height, depth, format, type, this.#pixels(type, at)),
+      glCompressedTexSubImage2D: (target, level, x, y, width, height, format, size, at) => this.#bound(gl.PIXEL_UNPACK_BUFFER_BINDING)
+        ? gl.compressedTexSubImage2D(target, level, x, y, width, height, format, size, at)
+        : gl.compressedTexSubImage2D(target, level, x, y, width, height, format, this.#bytes(at, size)),
+      glCompressedTexSubImage3D: (target, level, x, y, z, width, height, depth, format, size, at) => this.#bound(gl.PIXEL_UNPACK_BUFFER_BINDING)
+        ? gl.compressedTexSubImage3D(target, level, x, y, z, width, height, depth, format, size, at)
+        : gl.compressedTexSubImage3D(target, level, x, y, z, width, height, depth, format, this.#bytes(at, size)),
+      glGenSamplers: (count, at) => this.#gen('sampler', () => gl.createSampler(), count, at),
+      glDeleteSamplers: (count, at) => this.#delete('sampler', s => gl.deleteSampler(s), count, at),
+      glBindSampler: (unit, name) => gl.bindSampler(unit, object('sampler', name)),
+      glSamplerParameteri: (name, pname, value) => gl.samplerParameteri(object('sampler', name), pname, value),
+      glSamplerParameterf: (name, pname, value) => gl.samplerParameterf(object('sampler', name), pname, value),
+      glSamplerParameterIuiv: () => {}, // the border colour: WebGL2 has no border
+
+      // Framebuffers.
+      glGenFramebuffers: (count, at) => this.#gen('framebuffer', () => gl.createFramebuffer(), count, at),
+      glDeleteFramebuffers: (count, at) => this.#delete('framebuffer', f => gl.deleteFramebuffer(f), count, at),
+      glBindFramebuffer: (target, name) => gl.bindFramebuffer(target, object('framebuffer', name)),
+      glCheckFramebufferStatus: target => gl.checkFramebufferStatus(target),
+      glFramebufferTexture2D: (target, attachment, textarget, name, level) => gl.framebufferTexture2D(target, attachment, textarget, object('texture', name), level),
+      glFramebufferTextureLayer: (target, attachment, name, level, layer) => gl.framebufferTextureLayer(target, attachment, object('texture', name), level, layer),
+      glFramebufferRenderbuffer: (target, attachment, rbtarget, name) => gl.framebufferRenderbuffer(target, attachment, rbtarget, object('renderbuffer', name)),
+      glGenRenderbuffers: (count, at) => this.#gen('renderbuffer', () => gl.createRenderbuffer(), count, at),
+      glDeleteRenderbuffers: (count, at) => this.#delete('renderbuffer', r => gl.deleteRenderbuffer(r), count, at),
+      glBindRenderbuffer: (target, name) => gl.bindRenderbuffer(target, object('renderbuffer', name)),
+      glRenderbufferStorageMultisampleEXT: (target, samples, format, width, height) => samples
+        ? gl.renderbufferStorageMultisample(target, samples, format, width, height)
+        : gl.renderbufferStorage(target, format, width, height),
+      glBlitFramebuffer: (x0, y0, x1, y1, dx0, dy0, dx1, dy1, mask, filter) => gl.blitFramebuffer(x0, y0, x1, y1, dx0, dy0, dx1, dy1, mask, filter),
+      glReadPixels: (x, y, width, height, format, type, at) => this.#bound(gl.PIXEL_PACK_BUFFER_BINDING)
+        ? gl.readPixels(x, y, width, height, format, type, at)
+        : gl.readPixels(x, y, width, height, format, type, this.#pixels(type, at)),
+      glReadnPixels: readPixels,
+      glReadnPixelsKHR: readPixels,
+      glReadnPixelsARB: readPixels,
+
+      // Programs and shaders.
+      glCreateProgram: () => this.#make('program', gl.createProgram()),
+      glCreateShader: type => this.#make('program', gl.createShader(type)),
+      glDeleteProgram: name => { const p = N.program.remove(name); if (p) gl.deleteProgram(p); },
+      glDeleteShader: name => { const s = N.program.remove(name); if (s) gl.deleteShader(s); },
+      glAttachShader: (program, shader) => gl.attachShader(object('program', program), object('program', shader)),
+      glShaderSource: (shader, count, strings, lengths) => {
+        const view = this.#view();
+        let source = '';
+        for (let i = 0; i < count; ++i) {
+          const length = lengths ? view.getInt32(lengths + 4 * i, true) : -1;
+          source += this.#string(view.getUint32(strings + 4 * i, true), length);
+        }
+        gl.shaderSource(object('program', shader), source);
+      },
+      glCompileShader: shader => gl.compileShader(object('program', shader)),
+      glGetShaderiv: (shader, name, at) => {
+        const s = object('program', shader);
+        let value;
+        if (name === GL.INFO_LOG_LENGTH) value = (gl.getShaderInfoLog(s) ?? '').length + 1;
+        else if (name === GL.SHADER_SOURCE_LENGTH) value = (gl.getShaderSource(s) ?? '').length + 1;
+        else value = Number(gl.getShaderParameter(s, name));
+        this.#view().setInt32(at, value, true);
+      },
+      glGetShaderInfoLog: (shader, capacity, lengthAt, at) => this.#putString(gl.getShaderInfoLog(object('program', shader)) ?? '', capacity, lengthAt, at),
+      glBindAttribLocation: (program, index, name) => gl.bindAttribLocation(object('program', program), index, this.#string(name)),
+      glTransformFeedbackVaryings: (program, count, at, mode) => {
+        const view = this.#view();
+        const names = Array.from({length: count}, (_, i) => this.#string(view.getUint32(at + 4 * i, true)));
+        gl.transformFeedbackVaryings(object('program', program), names, mode);
+      },
+      glLinkProgram: program => {
+        const p = object('program', program);
+        gl.linkProgram(p);
+        this.#programs.set(p, {locations: [], byName: new Map()});
+      },
+      glGetProgramiv: (program, name, at) => {
+        const p = object('program', program);
+        const value = name === GL.INFO_LOG_LENGTH ? (gl.getProgramInfoLog(p) ?? '').length + 1 : Number(gl.getProgramParameter(p, name));
+        this.#view().setInt32(at, value, true);
+      },
+      glGetProgramInfoLog: (program, capacity, lengthAt, at) => this.#putString(gl.getProgramInfoLog(object('program', program)) ?? '', capacity, lengthAt, at),
+      glUseProgram: program => gl.useProgram(object('program', program)),
+      glGetAttribLocation: (program, name) => gl.getAttribLocation(object('program', program), this.#string(name)),
+      glGetUniformLocation: (program, at) => {
+        const p = object('program', program);
+        const record = this.#programs.get(p);
+        if (!record) return -1;
+        const name = this.#string(at);
+        if (record.byName.has(name)) return record.byName.get(name);
+        const location = gl.getUniformLocation(p, name);
+        const number = location ? record.locations.push(location) - 1 : -1;
+        record.byName.set(name, number);
+        return number;
+      },
+      glUniform1i: (location, value) => gl.uniform1i(this.#location(location), value),
+      glUniform1iv: (location, count, at) => gl.uniform1iv(this.#location(location), new Int32Array(this.#buffer().slice(at, at + 4 * count))),
+      glUniform4f: (location, x, y, z, w) => gl.uniform4f(this.#location(location), x, y, z, w),
+      glUniform4uiv: (location, count, at) => gl.uniform4uiv(this.#location(location), new Uint32Array(this.#buffer().slice(at, at + 16 * count))),
+      glGetUniformBlockIndex: (program, name) => gl.getUniformBlockIndex(object('program', program), this.#string(name)),
+      glUniformBlockBinding: (program, index, binding) => gl.uniformBlockBinding(object('program', program), index, binding),
+      glGetActiveUniformBlockiv: (program, index, name, at) => {
+        const value = gl.getActiveUniformBlockParameter(object('program', program), index, name);
+        this.#putNumbers(numbers(value, () => 0), at, setInt32);
+      },
+
+      // Queries, transform feedback, fences.
+      glGenQueries: (count, at) => this.#gen('query', () => gl.createQuery(), count, at),
+      glDeleteQueries: (count, at) => this.#delete('query', q => gl.deleteQuery(q), count, at),
+      glBeginQuery: (target, name) => gl.beginQuery(target, object('query', name)),
+      glEndQuery: target => gl.endQuery(target),
+      glGetQueryObjectuiv: (name, pname, at) => this.#view().setUint32(at, Number(gl.getQueryParameter(object('query', name), pname)), true),
+      glGetQueryObjectiv: (name, pname, at) => this.#view().setInt32(at, Number(gl.getQueryParameter(object('query', name), pname)), true),
+      glGetQueryObjectui64v: (name, pname, at) => this.#view().setBigUint64(at, BigInt(Number(gl.getQueryParameter(object('query', name), pname))), true),
+      glGetQueryObjecti64v: (name, pname, at) => this.#view().setBigInt64(at, BigInt(Number(gl.getQueryParameter(object('query', name), pname))), true),
+      glGenTransformFeedbacks: (count, at) => this.#gen('transformFeedback', () => gl.createTransformFeedback(), count, at),
+      glDeleteTransformFeedbacks: (count, at) => this.#delete('transformFeedback', t => gl.deleteTransformFeedback(t), count, at),
+      glBindTransformFeedback: (target, name) => gl.bindTransformFeedback(target, object('transformFeedback', name)),
+      glBeginTransformFeedback: mode => gl.beginTransformFeedback(mode),
+      glEndTransformFeedback: () => gl.endTransformFeedback(),
+      glPauseTransformFeedback: () => gl.pauseTransformFeedback(),
+      glResumeTransformFeedback: () => gl.resumeTransformFeedback(),
+      glFenceSync: () => N.sync.add(true),
+      glDeleteSync: sync => { N.sync.remove(sync); },
+      glClientWaitSync: () => GL.ALREADY_SIGNALED,
+      glWaitSync: () => {},
+    };
+  }
+}
+
+// The state a context saves (WebGL2RenderingContext's names).
+const SAVED_CAPS = gl => [gl.BLEND, gl.CULL_FACE, gl.DEPTH_TEST, gl.DITHER, gl.POLYGON_OFFSET_FILL, gl.RASTERIZER_DISCARD,
+                          gl.SAMPLE_ALPHA_TO_COVERAGE, gl.SAMPLE_COVERAGE, gl.SCISSOR_TEST, gl.STENCIL_TEST];
+const SAVED_PIXEL_STORE = gl => [gl.PACK_ALIGNMENT, gl.UNPACK_ALIGNMENT, gl.PACK_ROW_LENGTH, gl.PACK_SKIP_ROWS,
+                                 gl.PACK_SKIP_PIXELS, gl.UNPACK_ROW_LENGTH, gl.UNPACK_IMAGE_HEIGHT, gl.UNPACK_SKIP_ROWS,
+                                 gl.UNPACK_SKIP_PIXELS, gl.UNPACK_SKIP_IMAGES];
+const SAVED_VALUES = gl => [
+  ...SAVED_CAPS(gl), ...SAVED_PIXEL_STORE(gl),
+  gl.BLEND_COLOR, gl.BLEND_EQUATION_RGB, gl.BLEND_EQUATION_ALPHA, gl.BLEND_SRC_RGB, gl.BLEND_DST_RGB, gl.BLEND_SRC_ALPHA,
+  gl.BLEND_DST_ALPHA, gl.COLOR_CLEAR_VALUE, gl.COLOR_WRITEMASK, gl.CULL_FACE_MODE, gl.DEPTH_CLEAR_VALUE, gl.DEPTH_FUNC,
+  gl.DEPTH_RANGE, gl.DEPTH_WRITEMASK, gl.FRONT_FACE, gl.LINE_WIDTH, gl.POLYGON_OFFSET_FACTOR, gl.POLYGON_OFFSET_UNITS,
+  gl.SAMPLE_COVERAGE_VALUE, gl.SAMPLE_COVERAGE_INVERT, gl.SCISSOR_BOX, gl.VIEWPORT,
+  gl.STENCIL_FUNC, gl.STENCIL_REF, gl.STENCIL_VALUE_MASK, gl.STENCIL_FAIL, gl.STENCIL_PASS_DEPTH_FAIL,
+  gl.STENCIL_PASS_DEPTH_PASS, gl.STENCIL_WRITEMASK, gl.STENCIL_BACK_FUNC, gl.STENCIL_BACK_REF,
+  gl.STENCIL_BACK_VALUE_MASK, gl.STENCIL_BACK_FAIL, gl.STENCIL_BACK_PASS_DEPTH_FAIL, gl.STENCIL_BACK_PASS_DEPTH_PASS,
+  gl.STENCIL_BACK_WRITEMASK, gl.STENCIL_CLEAR_VALUE,
+  gl.ARRAY_BUFFER_BINDING, gl.COPY_READ_BUFFER_BINDING, gl.COPY_WRITE_BUFFER_BINDING, gl.PIXEL_PACK_BUFFER_BINDING,
+  gl.PIXEL_UNPACK_BUFFER_BINDING, gl.UNIFORM_BUFFER_BINDING, gl.TRANSFORM_FEEDBACK_BUFFER_BINDING,
+  gl.DRAW_FRAMEBUFFER_BINDING, gl.READ_FRAMEBUFFER_BINDING, gl.RENDERBUFFER_BINDING, gl.VERTEX_ARRAY_BINDING,
+  gl.CURRENT_PROGRAM, gl.TRANSFORM_FEEDBACK_BINDING,
+];
+
+// A value of getParameter as GL's glGet gives it: a list of numbers.
+function numbers(value, name) {
+  if (value === null || value === undefined) return [0];
+  if (typeof value === 'boolean') return [value ? 1 : 0];
+  if (typeof value === 'number') return [value];
+  if (ArrayBuffer.isView(value) || Array.isArray(value)) return Array.from(value, v => (typeof v === 'boolean' ? (v ? 1 : 0) : Number(v)));
+  if (typeof value === 'string') return [0];
+  return [name(value)];
+}
+const setInt32 = (view, at, value) => view.setInt32(at, Math.trunc(value) | 0, true);
+const setFloat32 = (view, at, value) => view.setFloat32(at, value, true);
+const setInt64 = (view, at, value) => view.setBigInt64(at, BigInt(Math.trunc(value)), true);

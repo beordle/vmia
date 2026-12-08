@@ -72,6 +72,7 @@ int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size
     if (spec->detach && !host->detach) return unavailable(message, capacity, "-d");
     if (spec->publish.count && !host->publish) return unavailable(message, capacity, "-p");
     if (spec->gui && !host->gui) return unavailable(message, capacity, "--gui");
+    if (spec->gpu && !host->gpu) return unavailable(message, capacity, "--gpu");
     if (spec->audio && !host->audio) return unavailable(message, capacity, "--audio");
     if (spec->serial_count && !host->serial) return unavailable(message, capacity, "--serial");
     if (!host->cache_policy) {

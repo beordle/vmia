@@ -1,0 +1,30 @@
+#ifndef ELF_RUNTIME_HOST_VIRGL_HOST_GPU_VIRGL_H
+#define ELF_RUNTIME_HOST_VIRGL_HOST_GPU_VIRGL_H
+
+// The GPU of an instance (core/host_gpu.h) on virglrenderer (third_party/virglrenderer), which runs
+// the guest's virgl command streams on GLES contexts the host gives (refactor/41-gpu.md, section 3).
+// Every host whose GPU is a GLES has the same backend: the WebAssembly host's GLES is the page's
+// WebGL2 (host/wasm/gl.c), ANGLE's would be macOS's and Windows'. virglrenderer's state is global:
+// one GPU in a process.
+
+#include <stdint.h>
+
+#include "core/host_gpu.h"
+
+// A host's GLES contexts. A context is an id other than 0.
+typedef struct {
+    void *ctx;
+    // A context of GLES `major`.`minor` or later, sharing its objects with every other context of
+    // these when `shared`; 0 when there is none.
+    uintptr_t (*create)(void *ctx, int major, int minor, int shared);
+    void (*destroy)(void *ctx, uintptr_t context);
+    // Makes `context` the current one (0: none). Returns 0 or a negative errno.
+    int (*make_current)(void *ctx, uintptr_t context);
+} HostGlContexts;
+
+// Starts virglrenderer on `gl`, which must stay valid until host_gpu_virgl_stop. Returns the GPU,
+// or NULL when there is none, with why in `why`.
+const HostGpu *host_gpu_virgl_start(const HostGlContexts *gl, char *why, unsigned why_size);
+void host_gpu_virgl_stop(void);
+
+#endif
