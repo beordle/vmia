@@ -570,10 +570,10 @@ static int darwin_getattrlist(const GuestHost *host, const DarwinHost *darwin,
     int error = guest_copy_string(memory, args[0], pathname, sizeof(pathname));
     if (error) return error;
     KernelFiles *files = host->kernel_files;
-    GuestFileDescription *file;
-    error = kernel_files_open(files, pathname, KOPEN_PATH | (args[4] & NOFOLLOW ? KOPEN_NOFOLLOW : 0), &file);
-    if (error) return error;
     if (is_volume) {
+        GuestFileDescription *file;
+        error = kernel_files_open(files, pathname, KOPEN_PATH | (args[4] & NOFOLLOW ? KOPEN_NOFOLLOW : 0), &file);
+        if (error) return error;
         DarwinFileVolume volume = {0};
         error = darwin->file_volume(guest_file_resource(file), &volume);
         guest_file_release(file);
@@ -597,12 +597,39 @@ static int darwin_getattrlist(const GuestHost *host, const DarwinHost *darwin,
     const uint32_t cmn = request.common & CMN_SUPPORTED;
     KernelStat st = {0};
     char fullpath[DARWIN_PATH_MAX] = {0};
-    if (cmn & (CMN_DEVID | CMN_FSID | CMN_OBJTYPE | CMN_OBJID | CMN_OWNERID | CMN_GRPID | CMN_ACCESSMASK | CMN_FLAGS | CMN_FILEID))
-        error = kernel_file_stat(file, &st);
-    if (!error && (cmn & (CMN_NAME | CMN_FULLPATH)))
-        error = kernel_files_describe_file(files, guest_file_resource(file), fullpath, sizeof(fullpath));
-    guest_file_release(file);
-    if (error) return error;
+    if (cmn & CMN_FULLPATH) {
+        GuestFileDescription *file;
+        error = kernel_files_open(files, pathname, KOPEN_PATH | (args[4] & NOFOLLOW ? KOPEN_NOFOLLOW : 0), &file);
+        if (error) return error;
+        if (cmn & (CMN_DEVID | CMN_FSID | CMN_OBJTYPE | CMN_OBJID | CMN_OWNERID | CMN_GRPID | CMN_ACCESSMASK | CMN_FLAGS | CMN_FILEID))
+            error = kernel_file_stat(file, &st);
+        if (!error)
+            error = kernel_files_describe_file(files, guest_file_resource(file), fullpath, sizeof(fullpath));
+        guest_file_release(file);
+        if (error) return error;
+    } else {
+        unsigned stat_flags = (args[4] & NOFOLLOW) ? KERNEL_AT_SYMLINK_NOFOLLOW : 0;
+        error = kernel_files_stat_at(files, memory, KERNEL_AT_FDCWD, args[0], stat_flags, &st);
+        if (error) return error;
+        if (cmn & CMN_NAME) {
+            size_t len = strlen(pathname);
+            while (len > 1 && pathname[len - 1] == '/') len--;
+            if (len >= sizeof(fullpath)) len = sizeof(fullpath) - 1;
+            memcpy(fullpath, pathname, len);
+            fullpath[len] = '\0';
+            const char *slash = strrchr(fullpath, '/');
+            const char *base = (slash && slash[1]) ? slash + 1 : fullpath;
+            if (!strcmp(base, ".") || !strcmp(base, "..")) {
+                GuestFileDescription *file;
+                error = kernel_files_open(files, pathname, KOPEN_PATH, &file);
+                if (!error) {
+                    error = kernel_files_describe_file(files, guest_file_resource(file), fullpath, sizeof(fullpath));
+                    guest_file_release(file);
+                }
+                if (error) return error;
+            }
+        }
+    }
     uint8_t out[128 + 2 * DARWIN_PATH_MAX] = {0};
     size_t pos = sizeof(uint32_t);
     size_t name_ref_pos = 0, full_ref_pos = 0;
