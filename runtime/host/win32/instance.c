@@ -52,7 +52,7 @@ int windows_instance_open(WindowsInstance *instance, void *section, const char *
     kernel_futex_share(member->futex, shared->futexes);
     kernel_futex_table_words(member->futex_words, member->futex, block, 1);
     member->process->futex_words = member->futex_words;
-    if (kernel_egress_attach(&instance->egress, shared->dns_map)) return -LINUX_EINVAL;
+    if (kernel_egress_attach(&instance->egress, shared->dns_map, shared->dns_cache)) return -LINUX_EINVAL;
     shared->egress = kernel_egress_of(&instance->egress);
     shared->import_handle = windows_broker_import;
     shared->hold_handle = windows_broker_hold;

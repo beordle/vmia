@@ -147,6 +147,7 @@ core/net/dialer.c
 core/net/dns_wire.c
 core/net/dns_map.c
 core/net/dns.c
+core/net/dns_cache.c
 core/instance/instance_local.c
 core/instance/broker.c
 core/instance/broker_role.c

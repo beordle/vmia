@@ -170,7 +170,7 @@ static int configure_egress(Instance *instance) {
     unsigned line = 0;
     if (!error) error = kernel_egress_set_dns(&darwin_egress, rules, &line);
     if (!given) unsetenv("ELFRUN_DNS");
-    if (!error) error = kernel_egress_attach(&darwin_egress, instance->dns_map);
+    if (!error) error = kernel_egress_attach(&darwin_egress, instance->dns_map, instance->dns_cache);
     // The supervisor read the same setting and makes every proxied connection (Instance.dial):
     // the proxy's credentials are its alone.
     if (!error && instance->dial) kernel_egress_forget_credentials(&darwin_egress);
