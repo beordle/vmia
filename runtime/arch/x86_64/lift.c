@@ -739,6 +739,7 @@ static void jump(Lift *l, uint64_t target) {
     flush(l); // the instruction's writes, then where it goes
     ir_term_jump(l->b, target);
     l->ended = 1;
+    l->direct = 1;
 }
 
 static void jump_ind(Lift *l, IrValue target, IrJumpHint hint) {
@@ -751,6 +752,7 @@ static void branch(Lift *l, IrValue c, uint64_t target) {
     flush(l); // the instruction's writes, then where it goes
     ir_term_branch(l->b, c, target, l->next);
     l->ended = 1;
+    l->direct = 1;
 }
 
 static int lockable(const Lift *l) {
@@ -1333,10 +1335,39 @@ static void begin(Lift *l, uint64_t pc, const unsigned char *code, const X86Deco
     }
     l->npending = 0;
     l->ended = 0;
+    l->direct = 0;
 }
 
 static void end_insn(Lift *l) {
     flush(l); // nothing, when a terminator ended the instruction (it flushed, or a trap dropped them)
+}
+
+// Whether the block has an instruction at `pc` already.
+static int lifted(const IrBlock *b, uint64_t pc) {
+    for (uint32_t i = 0; i < b->ninsns; ++i)
+        if (b->insn_pc[i] == pc) return 1;
+    return 0;
+}
+
+// A superblock goes on after a direct jump or conditional branch that ended the instruction just
+// lifted: at the jump's target, or at a branch's fall-through, with an EXIT_IF to its target in
+// place of the terminator, but for a branch back. 1 when it does (`*cur` is where), 0 when the block ends there. It
+// does not go where it has been (a block has no loops) and keeps to IR_BLOCK_RANGES runs of code.
+static int go_on(Lift *l, uint64_t *cur) {
+    IrBlock *b = l->b;
+    IrTerm t = b->term;
+    uint64_t next = t.kind == IR_TERM_JUMP ? t.pc : t.pc_false;
+    if (!l->direct || (t.kind != IR_TERM_JUMP && t.kind != IR_TERM_BRANCH) || b->nranges == IR_BLOCK_RANGES ||
+        lifted(b, next))
+        return 0;
+    // A branch back is a loop's, taken more often than not: the block ends there.
+    if (t.kind == IR_TERM_BRANCH && t.pc <= l->pc) return 0;
+    memset(&b->term, 0, sizeof b->term);
+    b->term.cond = b->term.target = IR_NONE;
+    if (t.kind == IR_TERM_BRANCH) ir_exit_if(b, t.cond, IR_TRAP_NONE, t.pc);
+    l->ended = 0;
+    *cur = next;
+    return 1;
 }
 
 // Branches go to whole 64-bit addresses; nothing truncates a target (no 66 on a branch changes
@@ -1350,26 +1381,34 @@ int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86L
     l.b = b;
     l.policy = options->policy;
     unsigned max = options->max_insns ? options->max_insns : X86_LIFT_MAX_INSNS;
-    uint64_t cur = pc;
+    uint64_t cur = pc, start = pc; // the run of code (IrBlock.ranges) goes on from `start`
+    int joined = 0;                // the instruction at cur is where a jump or branch went on
     for (unsigned n = 0;; ++n) {
         unsigned char code[16];
         size_t got = src->fetch(src->ctx, cur, code, 15);
         X86Decoded d;
         int bad = got == 0 || x86_decode(code, got, &d) != 0;
         int rep_string = !bad && is_string(&d) && (memchr(code, 0xf3, d.prefix_end) || memchr(code, 0xf2, d.prefix_end));
-        if (n > 0 && (bad || ((cur ^ pc) >> 12) != 0 || rep_string)) {
-            // A block ends before an instruction it cannot read whole, one on another page, and
-            // a REP string instruction, which is a block of its own; each starts the next block.
+        int new_page = ((cur ^ start) >> 12) != 0;
+        if (n > 0 && (bad || rep_string || (new_page && (!options->superblock || b->nranges == IR_BLOCK_RANGES)))) {
+            // A block ends before an instruction it cannot read whole, one on another page (but a
+            // superblock's, which starts a run of code there), and a REP string instruction, which
+            // is a block of its own; each starts the next block.
             ir_term_jump(b, cur);
             break;
         }
+        if (n > 0 && (joined || new_page)) { // a run of code of its own
+            b->ranges[b->nranges].pc = start = cur;
+            b->ranges[b->nranges++].len = 0;
+        }
+        joined = 0;
         ir_begin_insn(b, cur);
         if (bad) {
             l.pc = cur;
             // Fewer than 15 readable bytes that do not decode: the next byte cannot be read.
             if (got < 15) trap(&l, IR_TRAP_FETCH, cur, cur + got);
             else trap(&l, IR_TRAP_ILLEGAL, cur, 0);
-            cur += got ? got : 1;
+            b->ranges[b->nranges - 1].len += (uint32_t)(got ? got : 1);
             break;
         }
         begin(&l, cur, code, &d);
@@ -1383,14 +1422,20 @@ int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86L
             lift_insn(&l);
         }
         end_insn(&l);
+        b->ranges[b->nranges - 1].len += (uint32_t)(l.next - cur);
         cur = l.next;
-        if (l.ended || b->oom) break;
+        if (b->oom) break;
+        if (l.ended) {
+            if (!options->superblock || n + 1 >= max || !go_on(&l, &cur)) break;
+            joined = 1;
+            continue;
+        }
         if (n + 1 >= max) {
             ir_term_jump(b, cur);
             break;
         }
     }
-    b->len = (uint32_t)(cur - pc);
+    b->len = b->ranges[0].len;
     if (b->oom) return -1;
     if (!options->no_optimize) ir_optimize(b);
     return b->oom ? -1 : 0;
