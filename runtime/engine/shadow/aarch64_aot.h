@@ -10,6 +10,7 @@
 #include "../../abi/cpu_model.h"
 #include "../../abi/isa_policy.h"
 #include "../../arch/aarch64/shadow_emit.h"
+#include "../aot/aot.h"
 #include "share.h"
 #include "share_aot.h"
 
@@ -82,26 +83,16 @@ int aarch64_aot_accepts(const ShadowAotImage *image);
 
 // ---- The build ----------------------------------------------------------------------------------
 
-// A region of a file to build from: its key (SHADOW_SHARE_CONTENT) and its bytes as the guest has
-// them, key.end - key.start of them (zero past the file's end, as a mapping has them).
-typedef struct {
-    ShadowShareRegionKey key;
-    const unsigned char *bytes;
-} AArch64AotRegion;
-
-typedef struct {
-    size_t units;      // distinct units of the profile in the regions given
-    size_t missing;    // units of the profile of no region given (another file, or a changed one)
-    size_t translated; // units in the image
-    size_t refused;    // units the translator could not translate, or too large for an entry
-    size_t exits, linked; // direct branches out of a unit, and those linked within the image
-    size_t code_bytes;
-} AArch64AotStats;
-
-// The image of the translations for `target` of the profile's units (`units`) in `regions`: 0
-// with it in *image (malloc'ed, *size bytes), or -1 (*why says why).
-int aarch64_aot_build(const AArch64AotTarget *target, const AArch64AotRegion *regions, size_t region_count,
+// The image of the translations for `target` of the profile's units (`units`) in `regions` (of
+// AotRegion, engine/aot/aot.h): 0 with it in *image (malloc'ed, *size bytes), or -1 (*why says why).
+int aarch64_aot_build(const AArch64AotTarget *target, const AotRegion *regions, size_t region_count,
                       const ShadowAotProfileUnit *units, size_t unit_count, unsigned char **image, size_t *size,
-                      AArch64AotStats *stats, const char **why);
+                      AotStats *stats, const char **why);
+
+// The same as the build tool's translator of AArch64 for AArch64 (engine/aot/aot.h): options.cpu a
+// baseline (armv8, armv8-crypto, ...), on a device that has all of it (default: none held, as an
+// engine without a CPU model translates); options.window none, linear, linear4g (the default, a
+// guest process's window on a device) or chunked:SHIFT. An image of code that runs where it lies.
+extern const AotTranslator aarch64_shadow_aot;
 
 #endif

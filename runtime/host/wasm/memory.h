@@ -30,12 +30,26 @@
 enum { WASM_SPACE_LOW = 0x10000 }; // the usual vm.mmap_min_addr
 #define WASM_SPACE_BYTES (UINT64_C(128) << 20)
 
+// Who is told of the space's code (worker/wasm_x86_64.c, for translations made ahead of time,
+// refactor/39-aot.md section 6): `mapped`, of a private mapping of a file's bytes (`length` of them
+// at `contents`) from `offset` at [start, start + size) that is not writable (code, or read-only
+// data: the host is not told which); `changed`, before anything else happens to [start, start +
+// size) (unmapped, mapped over, moved, made writable), so that what it knew of code there is
+// forgotten.
+typedef struct {
+    void (*mapped)(void *context, uint64_t start, uint64_t size, const void *contents, uint64_t length,
+                   uint64_t offset);
+    void (*changed)(void *context, uint64_t start, uint64_t size);
+} WasmCodeWatch;
+
 typedef struct {
     GuestMemory memory;
     GuestWindow window;
     unsigned char *base;
     uint64_t low, high;
     uint64_t brk_start, brk;
+    const WasmCodeWatch *watch; // NULL: nobody
+    void *watch_context;
 } WasmSpace;
 
 // An empty space of WASM_SPACE_BYTES with the guest's pages of `page_size` bytes. 0 or -ENOMEM.

@@ -36,10 +36,14 @@ int shadow_aot_open(ShadowAotImage *image, const void *bytes, size_t size, const
     }
     uint64_t index = sizeof(*header) + (uint64_t)header->fingerprint_count * sizeof(ShadowShareFingerprint) +
                      (uint64_t)header->region_count * sizeof(ShadowShareRegionKey) +
-                     (uint64_t)header->entry_count * sizeof(ShadowShareEntry);
-    if (header->total_bytes != size || header->code_offset % SHADOW_AOT_ALIGN || header->code_offset < index ||
-        header->code_bytes > SHADOW_AOT_MAX_CODE || header->code_offset + header->code_bytes != size ||
-        header->fingerprint_count > 255 || header->region_count >= 1u << 24) {
+                     (uint64_t)header->entry_count * sizeof(ShadowShareEntry) +
+                     (uint64_t)header->module_count * sizeof(ShadowAotModule);
+    int modules = header->module_count != 0;
+    if (header->total_bytes != size || header->code_offset + header->code_bytes != size ||
+        header->fingerprint_count > 255 || header->region_count >= 1u << 24 ||
+        (modules ? header->code_bytes || header->code_offset != index
+                 : header->code_offset % SHADOW_AOT_ALIGN || header->code_offset < index ||
+                       header->code_bytes > SHADOW_AOT_MAX_CODE)) {
         wrong = "an image whose parts are not where its header says";
         goto out;
     }
@@ -49,6 +53,8 @@ int shadow_aot_open(ShadowAotImage *image, const void *bytes, size_t size, const
     image->regions = (const ShadowShareRegionKey *)at;
     at += header->region_count * sizeof(ShadowShareRegionKey);
     image->entries = (const ShadowShareEntry *)at;
+    at += header->entry_count * sizeof(ShadowShareEntry);
+    image->modules = modules ? (const ShadowAotModule *)at : NULL;
     image->code = (const unsigned char *)bytes + header->code_offset;
     image->header = header;
     for (uint32_t r = 0; r < header->region_count; ++r) {
@@ -58,21 +64,44 @@ int shadow_aot_open(ShadowAotImage *image, const void *bytes, size_t size, const
             goto out;
         }
     }
+    // Modules hold the entries in their order, each entry in one.
+    uint64_t next_entry = 0;
+    for (uint32_t m = 0; m < header->module_count; ++m) {
+        const ShadowAotModule *module = &image->modules[m];
+        if (module->first_entry != next_entry || !module->entry_count || !module->bytes ||
+            (uint64_t)module->first_entry + module->entry_count > header->entry_count) {
+            wrong = "a module whose entries are not the image's next";
+            goto out;
+        }
+        next_entry += module->entry_count;
+    }
+    if (modules && next_entry != header->entry_count) {
+        wrong = "an entry in no module";
+        goto out;
+    }
     uint64_t code_end = SHADOW_SHARED_HEADER_BYTES;
+    uint32_t module = 0;
     for (uint32_t e = 0; e < header->entry_count; ++e) {
         const ShadowShareEntry *entry = &image->entries[e];
         const ShadowShareEntry *before = e ? &image->entries[e - 1] : NULL;
+        int in_code;
+        if (modules) {
+            while (e >= image->modules[module].first_entry + image->modules[module].entry_count) ++module;
+            in_code = entry->code == module && entry->code_bytes == e - image->modules[module].first_entry;
+        } else {
+            in_code = entry->code_bytes && entry->code >= code_end &&
+                      (uint64_t)entry->code + entry->code_bytes <= SHADOW_SHARED_HEADER_BYTES + header->code_bytes;
+        }
         if (!entry->region || entry->region > header->region_count || !entry->fingerprint ||
-            entry->fingerprint > header->fingerprint_count || !entry->code_bytes || !entry->guest_bytes ||
+            entry->fingerprint > header->fingerprint_count || !entry->guest_bytes || !in_code ||
             (uint64_t)entry->offset + entry->guest_bytes > image->regions[entry->region - 1].end -
                                                                 image->regions[entry->region - 1].start ||
-            entry->code < code_end || (uint64_t)entry->code + entry->code_bytes > SHADOW_SHARED_HEADER_BYTES + header->code_bytes ||
             (before && !entry_before(before->fingerprint, before->region, before->offset, entry->fingerprint,
                                      entry->region, entry->offset))) {
             wrong = "an entry out of its region, its code or its order";
             goto out;
         }
-        code_end = (uint64_t)entry->code + entry->code_bytes;
+        if (!modules) code_end = (uint64_t)entry->code + entry->code_bytes;
     }
 out:
     if (wrong) memset(image, 0, sizeof(*image));
@@ -115,6 +144,7 @@ const ShadowShareEntry *shadow_aot_find(const ShadowAotImage *image, uint32_t re
 }
 
 const ShadowShareEntry *shadow_aot_entry_at(const ShadowAotImage *image, uint64_t offset) {
+    if (image->modules) return NULL;
     // The code is in the entries' order: the last entry that starts at or before `offset`.
     size_t low = 0, high = image->header->entry_count;
     while (low < high) {
@@ -133,9 +163,9 @@ uint64_t shadow_aot_rip(const ShadowAotImage *image, const ShadowShareEntry *ent
 
 // ---- Writing ------------------------------------------------------------------------------------
 
-void shadow_aot_writer_init(ShadowAotWriter *writer, uint32_t arch, const unsigned char translator[32]) {
+void shadow_aot_writer_init(ShadowAotWriter *writer, uint32_t translator_id, const unsigned char translator[32]) {
     memset(writer, 0, sizeof(*writer));
-    writer->arch = arch;
+    writer->translator_id = translator_id;
     memcpy(writer->translator, translator, sizeof(writer->translator));
     writer->code_end = SHADOW_SHARED_HEADER_BYTES;
 }
@@ -174,9 +204,20 @@ uint32_t shadow_aot_writer_region(ShadowAotWriter *writer, const ShadowShareRegi
 
 size_t shadow_aot_writer_next(const ShadowAotWriter *writer) { return writer->code_end; }
 
+// Room for one more entry.
+static int entry_room(ShadowAotWriter *writer) {
+    if (writer->entry_count < writer->entry_capacity) return 0;
+    size_t capacity = writer->entry_capacity ? 2 * writer->entry_capacity : 256;
+    ShadowShareEntry *entries = realloc(writer->entries, capacity * sizeof(*entries));
+    if (!entries) return -1;
+    writer->entries = entries;
+    writer->entry_capacity = capacity;
+    return 0;
+}
+
 int shadow_aot_writer_add(ShadowAotWriter *writer, uint32_t fingerprint, uint32_t region, uint64_t rip,
                           uint32_t guest_bytes, uint32_t code_bytes, const void *bytes, size_t size) {
-    if (writer->failed || !fingerprint || fingerprint > writer->fingerprint_count || !region ||
+    if (writer->failed || writer->module_count || !fingerprint || fingerprint > writer->fingerprint_count || !region ||
         region > writer->region_count)
         goto fail;
     const ShadowShareRegionKey *key = &writer->regions[region - 1];
@@ -198,19 +239,57 @@ int shadow_aot_writer_add(ShadowAotWriter *writer, uint32_t fingerprint, uint32_
         writer->code = code;
         writer->code_capacity = capacity;
     }
-    if (writer->entry_count == writer->entry_capacity) {
-        size_t capacity = writer->entry_capacity ? 2 * writer->entry_capacity : 256;
-        ShadowShareEntry *entries = realloc(writer->entries, capacity * sizeof(*entries));
-        if (!entries) goto fail;
-        writer->entries = entries;
-        writer->entry_capacity = capacity;
-    }
+    if (entry_room(writer)) goto fail;
     memcpy(writer->code + at, bytes, size);
     writer->entries[writer->entry_count++] = (ShadowShareEntry){
         .offset = (uint32_t)offset, .region = region & 0xffffff, .fingerprint = fingerprint & 0xff,
         .code = (uint32_t)at, .code_bytes = (uint16_t)code_bytes, .guest_bytes = (uint16_t)guest_bytes,
     };
     writer->code_end = end;
+    return 0;
+fail:
+    writer->failed = 1;
+    return -1;
+}
+
+int64_t shadow_aot_writer_module(ShadowAotWriter *writer, const unsigned char sha256[32], uint64_t bytes) {
+    ShadowAotModule *grown = !writer->failed && writer->code_end == SHADOW_SHARED_HEADER_BYTES && bytes &&
+                                     writer->module_count < UINT32_MAX
+                                 ? realloc(writer->modules, (writer->module_count + 1) * sizeof(*grown))
+                                 : NULL;
+    if (!grown) {
+        writer->failed = 1;
+        return -1;
+    }
+    writer->modules = grown;
+    ShadowAotModule *module = &grown[writer->module_count];
+    memset(module, 0, sizeof(*module));
+    memcpy(module->sha256, sha256, sizeof(module->sha256));
+    module->bytes = bytes;
+    module->first_entry = (uint32_t)writer->entry_count;
+    return (int64_t)writer->module_count++;
+}
+
+int shadow_aot_writer_add_function(ShadowAotWriter *writer, uint32_t fingerprint, uint32_t region, uint64_t rip,
+                                   uint32_t guest_bytes, uint32_t module) {
+    if (writer->failed || !writer->module_count || module != writer->module_count - 1 || !fingerprint ||
+        fingerprint > writer->fingerprint_count || !region || region > writer->region_count)
+        goto fail;
+    const ShadowShareRegionKey *key = &writer->regions[region - 1];
+    uint64_t offset = rip - key->start;
+    ShadowAotModule *last_module = &writer->modules[module];
+    if (rip < key->start || offset + guest_bytes > key->end - key->start || !guest_bytes ||
+        guest_bytes > UINT16_MAX || last_module->entry_count > UINT16_MAX)
+        goto fail;
+    const ShadowShareEntry *last = writer->entry_count ? &writer->entries[writer->entry_count - 1] : NULL;
+    if (last && !entry_before(last->fingerprint, last->region, last->offset, fingerprint, region, (uint32_t)offset))
+        goto fail;
+    if (entry_room(writer)) goto fail;
+    writer->entries[writer->entry_count++] = (ShadowShareEntry){
+        .offset = (uint32_t)offset, .region = region & 0xffffff, .fingerprint = fingerprint & 0xff, .code = module,
+        .code_bytes = (uint16_t)last_module->entry_count, .guest_bytes = (uint16_t)guest_bytes,
+    };
+    ++last_module->entry_count;
     return 0;
 fail:
     writer->failed = 1;
@@ -226,19 +305,25 @@ int shadow_aot_writer_finish(ShadowAotWriter *writer, unsigned char **out, size_
     *size = 0;
     if (writer->failed) return -1;
     size_t index = sizeof(ShadowAotHeader) + writer->fingerprint_count * sizeof(ShadowShareFingerprint) +
-                   writer->region_count * sizeof(ShadowShareRegionKey) + writer->entry_count * sizeof(ShadowShareEntry);
-    size_t code_offset = (index + SHADOW_AOT_ALIGN - 1) / SHADOW_AOT_ALIGN * SHADOW_AOT_ALIGN;
-    size_t code_bytes = writer->code_end - SHADOW_SHARED_HEADER_BYTES;
-    // Whole pages of code, so that the mapping of it ends where the file does.
-    code_bytes = (code_bytes + SHADOW_AOT_ALIGN - 1) / SHADOW_AOT_ALIGN * SHADOW_AOT_ALIGN;
-    if (code_bytes > SHADOW_AOT_MAX_CODE) return -1;
+                   writer->region_count * sizeof(ShadowShareRegionKey) + writer->entry_count * sizeof(ShadowShareEntry) +
+                   writer->module_count * sizeof(ShadowAotModule);
+    size_t code_offset = index, code_bytes = 0;
+    if (!writer->module_count) {
+        code_offset = (index + SHADOW_AOT_ALIGN - 1) / SHADOW_AOT_ALIGN * SHADOW_AOT_ALIGN;
+        code_bytes = writer->code_end - SHADOW_SHARED_HEADER_BYTES;
+        // Whole pages of code, so that the mapping of it ends where the file does.
+        code_bytes = (code_bytes + SHADOW_AOT_ALIGN - 1) / SHADOW_AOT_ALIGN * SHADOW_AOT_ALIGN;
+        if (code_bytes > SHADOW_AOT_MAX_CODE) return -1;
+    }
+    for (size_t m = 0; m < writer->module_count; ++m)
+        if (!writer->modules[m].entry_count) return -1;
     size_t total = code_offset + code_bytes;
     unsigned char *image = calloc(1, total);
     if (!image) return -1;
     ShadowAotHeader header = {
-        .format = SHADOW_AOT_FORMAT, .arch = writer->arch,
+        .format = SHADOW_AOT_FORMAT, .translator_id = writer->translator_id,
         .fingerprint_count = (uint32_t)writer->fingerprint_count, .region_count = (uint32_t)writer->region_count,
-        .entry_count = (uint32_t)writer->entry_count,
+        .entry_count = (uint32_t)writer->entry_count, .module_count = (uint32_t)writer->module_count,
         .code_offset = code_offset, .code_bytes = code_bytes, .total_bytes = total,
     };
     memcpy(header.magic, SHADOW_AOT_MAGIC, sizeof(header.magic));
@@ -251,6 +336,8 @@ int shadow_aot_writer_finish(ShadowAotWriter *writer, unsigned char **out, size_
     if (writer->region_count) memcpy(at, writer->regions, writer->region_count * sizeof(ShadowShareRegionKey));
     at += writer->region_count * sizeof(ShadowShareRegionKey);
     if (writer->entry_count) memcpy(at, writer->entries, writer->entry_count * sizeof(ShadowShareEntry));
+    at += writer->entry_count * sizeof(ShadowShareEntry);
+    if (writer->module_count) memcpy(at, writer->modules, writer->module_count * sizeof(ShadowAotModule));
     if (writer->code_end > SHADOW_SHARED_HEADER_BYTES)
         memcpy(image + code_offset, writer->code + SHADOW_SHARED_HEADER_BYTES, writer->code_end - SHADOW_SHARED_HEADER_BYTES);
     *out = image;
@@ -262,6 +349,7 @@ void shadow_aot_writer_destroy(ShadowAotWriter *writer) {
     free(writer->fingerprints);
     free(writer->regions);
     free(writer->entries);
+    free(writer->modules);
     free(writer->code);
     memset(writer, 0, sizeof(*writer));
 }

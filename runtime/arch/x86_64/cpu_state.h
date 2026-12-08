@@ -114,6 +114,20 @@ enum {
 // The layout for the IR (IrGuest).
 extern const IrGuest x86_ir_guest;
 
+// The helpers of the x86-64 front end by number (IrHelper.id; lift.c). A number is never reused:
+// code made ahead of time calls helpers by it.
+enum {
+    X86_HELPER_RCL = 1,
+    X86_HELPER_RCR = 2,
+    X86_HELPER_CPUID = 3,
+    X86_HELPER_RDTSC = 4,
+    X86_HELPER_SSE = 5,
+    X86_HELPER_X87 = 6,
+    X86_HELPER_X87_STORE = 7,
+    X86_HELPER_COUNT
+};
+extern const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT];
+
 // A state as a new thread's would be: registers 0, the x87 and SSE control words at their reset
 // values (FCW 0x37f, MXCSR 0x1f80), RFLAGS 0x202.
 void x86_cpu_state_init(X86CpuState *s, const X86CpuEnv *env);
