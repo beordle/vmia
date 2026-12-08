@@ -1317,7 +1317,7 @@ static void open_descriptor_table(WorkerProcess *self) {
 // vector show. A named baseline is also the guest's instruction set, which the engine holds it to
 // (arch/x86_64/insn_isa.h). NULL, or what failed.
 static const char *configure_engine(const WindowsWorkerOptions *options) {
-    return x86_shadow_configure(options->insn_policy, options->cpu, &worker.policy, &worker.cpu);
+    return x86_shadow_configure(options->start.insn_policy, options->start.cpu, &worker.policy, &worker.cpu);
 }
 
 // ---- fork ---------------------------------------------------------------------------------------
@@ -2393,9 +2393,9 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
 // is wrong.
 static const char *publish_ports(const WindowsWorkerOptions *options) {
     Instance *instance = &worker.instance.local.instance;
-    for (size_t index = 0; index < options->publishc; ++index) {
+    for (size_t index = 0; index < options->start.publish.count; ++index) {
         KernelLoopbackName name;
-        if (kernel_loopback_parse_publish(options->publish[index], &name) ||
+        if (kernel_loopback_parse_publish(options->start.publish.items[index], &name) ||
             instance->loopback(instance, KERNEL_LOOPBACK_PUBLISH, &name, &name))
             return "-p must be [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp], with each guest port once";
     }
@@ -2426,7 +2426,7 @@ static int restore_guest(WorkerProcess *self, const WindowsWorkerOptions *option
     GuestIsaPolicy isa;
     setup_vdso_clock(); // the restore keeps the snapshot's page again (core/snapshot/snapshot.c)
     const char *failure = windows_snapshot_restore_member(options->snapshot, options->snapshot_index, process,
-                                                          options->remap, &x86_isa_translator, restore_thread, &restoring,
+                                                          options->start.remap, &x86_isa_translator, restore_thread, &restoring,
                                                           &isa, message, sizeof(message));
     if (failure) return reject(failure);
     x86_insn_policy_set_cpu(&worker.policy, &worker.cpu, &isa);
@@ -2681,7 +2681,7 @@ int windows_run_fork(HANDLE section) {
 
 int windows_run_worker(const WindowsWorkerOptions *options) {
     int restoring = options->snapshot != INVALID_HANDLE_VALUE;
-    if (!restoring && !options->argc) return reject("worker requires a guest program");
+    if (!restoring && !options->start.argv.count) return reject("worker requires a guest program");
     if (options->instance == INVALID_HANDLE_VALUE || !options->broker) return reject("worker requires its instance");
 #ifdef ELF_RUNTIME_ENGINE_TEST
     SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
@@ -2690,18 +2690,18 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     // The switches first: everything after may read one.
     char switches[DEBUG_BYTES];
     size_t used = 0;
-    for (size_t index = 0; index < options->debugc; ++index) {
-        size_t length = strlen(options->debug[index]) + 1;
+    for (size_t index = 0; index < options->start.debug.count; ++index) {
+        size_t length = strlen(options->start.debug.items[index]) + 1;
         if (length > sizeof(switches) - used) return reject("too many debugging switches");
-        memcpy(switches + used, options->debug[index], length);
+        memcpy(switches + used, options->start.debug.items[index], length);
         used += length;
     }
-    if (set_debug_options(switches, used, (uint32_t)options->debugc)) return reject("unknown debugging switch");
-    linux_trace_set_mask(linux_trace_parse_env(options->trace));
+    if (set_debug_options(switches, used, (uint32_t)options->start.debug.count)) return reject("unknown debugging switch");
+    linux_trace_set_mask(linux_trace_parse_env(options->start.trace));
     // The instance's identity, which its process table keeps for the processes it starts.
-    if (kernel_identity_setup(options->user, options->allow_setuid ? "1" : NULL))
+    if (kernel_identity_setup(options->start.user, options->start.allow_setuid ? "1" : NULL))
         return reject("--user takes UID or UID:GID");
-    const char *setting_error = windows_instance_configure(&worker.instance, options->egress, options->dns);
+    const char *setting_error = windows_instance_configure(&worker.instance, options->start.egress, options->start.dns);
     if (!setting_error) setting_error = configure_engine(options);
     if (setting_error) return reject(setting_error);
     kernel_futex_init(&self->futex);
@@ -2726,7 +2726,7 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
                                            &self->program);
     if (error) {
         char words[48];
-        fprintf(stderr, "vmia: cannot run %s: %s\n", options->argv[0], windows_image_open_failure(error, words));
+        fprintf(stderr, "vmia: cannot run %s: %s\n", options->start.argv.items[0], windows_image_open_failure(error, words));
         return 125;
     }
     return start_guest(self, options);

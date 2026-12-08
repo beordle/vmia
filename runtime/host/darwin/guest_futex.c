@@ -13,6 +13,11 @@ static void ensure_initialized(void) {
     pthread_once(&darwin_futex_once, init_table_once);
 }
 
+void darwin_futex_share(KernelFutexShared *shared) {
+    ensure_initialized();
+    kernel_futex_share(&darwin_futex_table, shared);
+}
+
 void darwin_futex_reset_after_fork(void) {
     kernel_futex_reset_after_fork(&darwin_futex_table);
 }

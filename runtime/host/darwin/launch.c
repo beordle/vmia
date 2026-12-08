@@ -190,16 +190,15 @@ static int publish_snapshot(void *context) {
 
 // The start record (worker_start.h) of a member of the instance `spec` starts, into *record and
 // *size: its program `argv`, environment `env` and identity `user`, or the snapshot's process
-// (`restore`); the rest, the instance's. The `first` member publishes the instance's ports.
+// (`restore`); the rest, the instance's. The `first` member publishes the instance's ports. 0, E2BIG
+// or ENOMEM.
 static int member_record(const RunSpec *spec, RunStrings argv, RunStrings env, const char *cwd, const char *user,
                          bool first, bool restore, bool ready, char **record, size_t *size) {
-    const WorkerStart start = {
-        .argv = argv, .env = env, .debug = spec->debug, .publish = first ? spec->publish : (RunStrings){0},
-        .cwd = cwd, .user = user, .trace = run_spec_trace(spec),
-        .cpu = spec->cpu, .insn_policy = spec->insn_policy, .egress = spec->egress, .dns = spec->dns,
-        .allow_setuid = spec->allow_setuid, .restore = restore, .ready = ready,
-    };
-    return worker_start_encode(&start, record, size);
+    WorkerStart start = {.argv = argv, .env = env, .cwd = cwd, .user = user, .restore = restore, .ready = ready};
+    worker_start_of_instance(spec, &start);
+    if (first) start.publish = spec->publish;
+    int error = worker_start_encode(&start, record, size);
+    return !error ? 0 : error == -LINUX_E2BIG ? E2BIG : ENOMEM;
 }
 
 // ---- The control channel of an instance with a name -------------------------------------------------

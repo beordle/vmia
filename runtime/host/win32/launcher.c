@@ -340,10 +340,10 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
         }
         DWORD error = windows_broker_open_with_serial(sid, &launch->serial);
         if (error) return report("make the instance's broker", error);
-        if ((error = windows_broker_set_egress(worker.egress))) return report("start the broker's dials", error);
+        if ((error = windows_broker_set_egress(worker.start.egress))) return report("start the broker's dials", error);
         // The broker makes every proxied connection with the setting's credentials; the worker
         // routes by the setting and keeps none.
-        if (worker.egress) kernel_egress_strip_credentials((char *)worker.egress);
+        if (worker.start.egress) kernel_egress_strip_credentials((char *)worker.start.egress);
         worker.instance = windows_broker_section();
         worker.broker = windows_broker_name();
     }
@@ -368,10 +368,15 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
     int status = 0;
     for (unsigned i = 0; i < session.members && !status; ++i) {
         worker.snapshot_index = i;
-        if (i) worker.control = worker.ready = INVALID_HANDLE_VALUE;
+        if (i) {
+            // The first member has the instance's control channel, says when it runs and publishes its ports.
+            worker.control = worker.ready = INVALID_HANDLE_VALUE;
+            worker.start.ready = false;
+            worker.start.publish = (RunStrings){0};
+        }
         status = spawn_worker(sid, folder, program, launch, &worker, probe, &children[i]);
         if (!status) status = wait_restorer(children[i], &checkpoint->member[i]);
-        if (worker.trace) fprintf(stderr, "vmia: session member %u preparation status %d\n", i, status);
+        if (worker.start.trace) fprintf(stderr, "vmia: session member %u preparation status %d\n", i, status);
     }
     if (!status) {
         for (unsigned i = 0; i < SNAPSHOT_SESSION_OBJECT_LIMIT; ++i) {
@@ -379,7 +384,7 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
             for (unsigned end = 0; end < 2; ++end) windows_broker_drop_lease(checkpoint->pipes[i].lease[end]);
         }
         InterlockedExchange(&checkpoint->phase, WIN_CHECKPOINT_RUN);
-        if (worker.trace) fputs("vmia: released the session\n", stderr);
+        if (worker.start.trace) fputs("vmia: released the session\n", stderr);
         if (!(status = serve_control(launch, children[0]))) status = wait_worker(children[0]);
         else windows_broker_end(125);
     } else {
@@ -566,7 +571,7 @@ static int set_root(WindowsWorkerOptions *worker, const RunSpec *spec) {
 static int set_dns(Request *request, const char *setting) {
     const char *path = kernel_dns_rules_file(setting);
     if (!path) {
-        request->launch.worker.dns = setting;
+        request->launch.worker.start.dns = setting;
         return 0;
     }
     HANDLE file = open_host(path, 0);
@@ -579,7 +584,7 @@ static int set_dns(Request *request, const char *setting) {
     const char *wrong = kernel_dns_rules_file_wrong(request->dns, read);
     if (wrong) return fail("--dns: cannot read the rules file %s: %s", path, wrong);
     request->dns[read] = 0;
-    request->launch.worker.dns = request->dns;
+    request->launch.worker.start.dns = request->dns;
     return 0;
 }
 
@@ -590,7 +595,7 @@ static int set_dns(Request *request, const char *setting) {
 // snapshot's setting, which the worker applies.
 static int set_egress(Request *request, const char *setting, int publishes) {
     if (setting && !(request->egress = _strdup(setting))) return fail("out of memory");
-    request->launch.worker.egress = request->egress;
+    request->launch.worker.start.egress = request->egress;
     KernelEgressConfig egress;
     const char *message = kernel_egress_parse(request->egress, &egress);
     if (message) return fail("--egress: %s", message);
@@ -625,10 +630,13 @@ static int read_spec(const RunSpec *spec, Request *request) {
     request->name = (WindowsControlName){.pipe = INVALID_HANDLE_VALUE, .record = INVALID_HANDLE_VALUE};
     launch->give = INVALID_HANDLE_VALUE;
     launch->sandbox = strcmp(run_spec_sandbox(spec, &instance_host), "none") ? SANDBOX_APPCONTAINER : SANDBOX_NONE;
-    worker->debugc = spec->debug.count;
-    worker->debug = (char **)spec->debug.items;
-    worker->publishc = spec->publish.count; // the worker checks each (kernel_loopback_parse_publish)
-    worker->publish = (char **)spec->publish.items;
+    // The instance's settings; the worker checks the ids (kernel_identity_setup), the instruction
+    // policy (x86_shadow_configure), the CPU against its own architecture's baselines and each port
+    // (kernel_loopback_parse_publish).
+    worker_start_of_instance(spec, &worker->start);
+    worker->start.publish = spec->publish;
+    worker->start.cwd = spec->cwd;
+    worker->start.user = spec->user;
     launch->audio = spec->audio;
     launch->audio_stats = debug_option("shadow-stats") != NULL;
 
@@ -639,33 +647,26 @@ static int read_spec(const RunSpec *spec, Request *request) {
     if (!error && spec->dns) error = set_dns(request, spec->dns);
     if (!error && run_spec_remap(spec, &request->remap)) error = fail("out of memory");
     if (error) return error;
-    worker->remap = request->remap;
+    worker->start.remap = request->remap;
     for (size_t index = 0; launch->audio && index < worker->mount_count; ++index) {
         const char *mount = worker->mounts[index].guest_path;
         if (!strcmp(mount, "/") || !strcmp(mount, "/tmp") || !strcmp(mount, "/tmp/.vmia-audio") ||
             !strncmp(mount, "/tmp/.vmia-audio/", sizeof("/tmp/.vmia-audio/") - 1))
             return fail("--audio needs the instance's own /tmp, which %s is in the place of", mount);
     }
-    worker->cwd = spec->cwd;
-    worker->trace = run_spec_trace(spec);
-    worker->user = spec->user; // the worker checks the ids (kernel_identity_setup)
-    worker->allow_setuid = spec->allow_setuid;
-    worker->insn_policy = spec->insn_policy; // and the policy (x86_shadow_configure)
 
     if (spec->restore) {
         // The snapshot has the program, its arguments, its environment and its CPU.
+        worker->start.restore = true;
+        worker->start.cpu = NULL;
         if ((worker->snapshot = open_host(spec->restore, 0)) == INVALID_HANDLE_VALUE)
             return fail("cannot open the snapshot %s (0x%lx)", spec->restore, GetLastError());
     } else {
-        // The worker checks the name, against its own architecture's baselines.
-        worker->cpu = spec->cpu;
         if (!(request->caller = caller_environment()) ||
             run_spec_environment(spec, request->caller, &request->environment))
             return fail("out of memory");
-        worker->argc = spec->argv.count;
-        worker->argv = (char **)spec->argv.items;
-        worker->envc = request->environment.count;
-        worker->environment = (char **)request->environment.items;
+        worker->start.argv = spec->argv;
+        worker->start.env = request->environment;
     }
     if (spec->name) {
         char message[CONTROL_MESSAGE_BYTES];
@@ -800,6 +801,7 @@ int instance_run(const RunSpec *spec) {
         !DuplicateHandle(GetCurrentProcess(), detached.ready, GetCurrentProcess(), &request.launch.worker.ready, 0, TRUE,
                          DUPLICATE_SAME_ACCESS))
         result = report("-d: hand the worker its pipe", GetLastError());
+    if (!result) request.launch.worker.start.ready = request.launch.worker.ready != INVALID_HANDLE_VALUE;
 #ifdef ELF_RUNTIME_ENGINE_TEST
     if (!result) result = run_unsandboxed(&request.launch);
 #else

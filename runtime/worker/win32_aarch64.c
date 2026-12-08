@@ -361,7 +361,9 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
         return thread->guest.tid;
     case GUEST_CLONE_THREAD: return clone_thread(thread, args);
     case GUEST_EXECVE: return exec_guest(thread, args);
-    case GUEST_BRK: return (int64_t)win_engine.image.brk;
+    case GUEST_BRK:
+        return (int64_t)windows_brk(memory, &win_engine.image.allocations, win_engine.image.brk_start,
+                                    &win_engine.image.brk, args[0]);
     case GUEST_FUTEX:
         return kernel_futex_op(&win_engine.futex, memory, args, &win_arm64_hooks);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY:
@@ -733,7 +735,7 @@ static int restore_guest(const WindowsWorkerOptions *options) {
     if (failure) return reject(failure);
     char message[320];
     failure = windows_snapshot_restore_member(options->snapshot, options->snapshot_index, &snapshot_process,
-                                              options->remap, &aarch64_isa_translator, restore_thread, &restoring,
+                                              options->start.remap, &aarch64_isa_translator, restore_thread, &restoring,
                                               &win_engine.isa, message, sizeof(message));
     if (failure) return reject(failure);
     guest_cpu_features_text(&win_engine.cpu, win_engine.cpu_features, sizeof(win_engine.cpu_features));
@@ -792,26 +794,26 @@ static int start_guest(const WindowsWorkerOptions *options) {
 
 int windows_run_worker(const WindowsWorkerOptions *options) {
     int restoring_snapshot = options->snapshot != INVALID_HANDLE_VALUE;
-    if (!restoring_snapshot && !options->argc) return reject("worker requires a guest program");
+    if (!restoring_snapshot && !options->start.argv.count) return reject("worker requires a guest program");
     // The switches first, which the launcher has checked: everything after may read one.
-    if (debug_options_set((const char *const *)options->debug, options->debugc, instance_debug_options))
+    if (debug_options_set(options->start.debug.items, options->start.debug.count, instance_debug_options))
         return reject("unknown debugging switch");
     if (options->instance == INVALID_HANDLE_VALUE || !options->broker) return reject("worker requires its instance");
-    linux_trace_set_mask(linux_trace_parse_env(options->trace));
-    if (kernel_identity_setup(options->user, options->allow_setuid ? "1" : NULL))
+    linux_trace_set_mask(linux_trace_parse_env(options->start.trace));
+    if (kernel_identity_setup(options->start.user, options->start.allow_setuid ? "1" : NULL))
         return reject("--user takes UID or UID:GID");
-    const char *setting_error = windows_instance_configure(&win_engine.instance, options->egress, options->dns);
+    const char *setting_error = windows_instance_configure(&win_engine.instance, options->start.egress, options->start.dns);
     if (setting_error) return reject(setting_error);
     // The CPU the guest is shown: a named baseline is also its instruction set, which the
     // translator holds it to (arch/aarch64/insn_isa.h).
-    int baseline = options->cpu ? guest_cpu_baseline_parse(GUEST_AARCH64, options->cpu)
+    int baseline = options->start.cpu ? guest_cpu_baseline_parse(GUEST_AARCH64, options->start.cpu)
                                 : (int)guest_cpu_default_baseline(GUEST_AARCH64);
     if (baseline < 0) return reject("unknown CPU baseline");
     const char *cpu_failure = guest_isa_choose(&aarch64_isa_translator, (GuestCpuBaseline)baseline, &win_engine.cpu,
                                                &win_engine.isa, NULL);
     if (cpu_failure) return reject(cpu_failure);
     guest_cpu_features_text(&win_engine.cpu, win_engine.cpu_features, sizeof(win_engine.cpu_features));
-    if (options->insn_policy) return reject("--insn-policy sets the x86-64 engine's policy");
+    if (options->start.insn_policy) return reject("--insn-policy sets the x86-64 engine's policy");
     InitializeSRWLock(&win_engine.lock);
     // Held until the guest runs: opening the program can block, which drops it (win_arm64_hooks).
     AcquireSRWLockExclusive(&win_engine.lock);
@@ -841,7 +843,7 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
                                            &win_engine.program);
     if (error) {
         char words[48];
-        fprintf(stderr, "vmia: cannot run %s: %s\n", options->argv[0], windows_image_open_failure(error, words));
+        fprintf(stderr, "vmia: cannot run %s: %s\n", options->start.argv.items[0], windows_image_open_failure(error, words));
         return 125;
     }
     return start_guest(options);
