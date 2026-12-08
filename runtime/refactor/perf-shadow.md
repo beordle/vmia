@@ -100,6 +100,17 @@
 
 分析：被调用代码在两次 `call`/`ret` 之间改写了宿主栈上 guest 返回地址所在的槽（设计 B），或在 RSP 切换后栈帧不再与 RSB 的假设一致（设计 A），微基准 `rsb.c`/`rsb2.c` 证实这台机器（KVM 虚拟机上的 Xeon）在这种模式下宿主 `ret` 的预测失败率很高，而同一目标的 `jmp [mem]` 预测良好。现有的单元格加查找表路径每对 call/ret 只多约 0.5 ns，已经接近原生；能省的上限（fib 上约 14 ms/3000 万对）不抵所加的指令和失配成本。所以第 2 步不改翻译器，翻译器版本仍是 7。若将来要再试，前提是在真实硬件上先用 `perf stat -e branch-misses` 量化失配率。
 
+**复测用的微基准（2026-12 补）。** 当时的 `rsb.c`/`rsb2.c` 和设计 A、B 的原型没有提交。`tests/perf/rsb.c` 重新写了一个不依赖翻译器的版本：同一个叶函数从 1 个（mono）或 8 个（poly）调用点调用，比较原生 `call`/`ret`、现在的形状（压 guest 返回地址、跳转，叶函数弹出、查表、共用一条 `jmp *`）、设计 B（宿主 `call` 到桩，桩把槽改成 guest 地址；叶函数查表、把宿主后续写回槽、宿主 `ret`）和设计 A（guest 返回地址在 guest 栈上，宿主 `call`/`ret` 在 `xchg rsp` 换上的另一个栈上）。`cc -O2 -o rsb tests/perf/rsb.c && ./rsb`，有 PMU 时 `perf stat -e branches,branch-misses ./rsb b-poly`。本机（KVM 虚拟机上的 Xeon @ 2.30GHz，绑核，5 次取最好，纳秒每对调用和返回）：
+
+| 形状 | mono | poly |
+| --- | --- | --- |
+| 原生 | 0.53 | 1.00 |
+| 现在（`jmp *`） | 0.52 | 1.11 |
+| 设计 B | 0.52 | 1.41 |
+| 设计 A | 1.69 | 1.68 |
+
+这里 8 个调用点固定轮转，间接分支预测器靠路径历史就能学会，所以现在的形状只比原生慢 11%；真实程序在调用和返回之间有被调函数自己的大量分支，返回目标也取决于数据，awk 和 python 的差距（第 16 步）比这大得多。这个微基准回答的是更窄的问题：宿主 `ret` 在设计 A、B 的形状下是否仍被返回栈正确预测。本机上设计 B 的 mono 与原生相同（返回栈没有被槽的改写破坏），poly 反而比 `jmp *` 慢；设计 A 的 `xchg rsp` 本身就贵。待办（90-known-defects.md"引擎待办"）：在暴露 PMU 的 x86 物理机上跑 `rsb` 和 `perf stat`，看 `b-poly` 的失配数；若接近原生，再按上面的描述重新实现设计 B，用 calls.c 的 ret-poly、awk 和 python 做 A/B。
+
 ## 跨银行的直接分支（AOT 在大程序上变慢的原因）
 
 `ELFRUN_SHADOW_STATS` 下 AOT 运行 python：`blocks=114301 image_blocks=102342 bank_reserved=128 MiB bank_committed=17.4 MiB metadata_bytes=12.4 MB`，而 shadow 只有 `blocks=35842 bank_committed=5.9 MiB metadata_bytes=3.3 MB`。gdb 对 RIP 采样，绝大多数样本落在 `x86_64_shadow_direct_trampoline` 和 `L_x86_restore_and_go`。
