@@ -1290,7 +1290,7 @@ static int darwin_port_construct(KernelTask *task, const uint64_t args[6]) {
         if (!memchr(info.name, 0, sizeof(info.name))) return DARWIN_KERN_INVALID_ARGUMENT;
     }
     return darwin_receive_port_create(memory, state, args[3], options[0], options[0] & QLIMIT ? options[1] : 5,
-                                       options[0] & CONTEXT_AS_GUARD ? args[2] : 0, DARWIN_PORT_RECEIVE);
+                                       args[2], DARWIN_PORT_RECEIVE);
 }
 
 DarwinPort *kernel_darwin_receive_port(DarwinAbiState *state, uint32_t name) {
@@ -1583,9 +1583,11 @@ int kernel_darwin_receive_message(KernelTask *task, const GuestHost *host, const
     case 2: trailer[1] = 20; break;
     case 3: trailer[1] = 52; break;
     case 4: trailer[1] = 60; break;
-    case 7: trailer[1] = 68; break;
+    case 5: trailer[1] = 64; break;
+    case 6: case 7: trailer[1] = 68; break;
     }
     memcpy(trailer + 5, packet->audit, sizeof(packet->audit));
+    memcpy(trailer + 13, &port->guard, sizeof(port->guard));
     if (packet->forwarded) memcpy(&trailer[1], packet->forwarded + aligned + 4, sizeof(trailer[1]));
     *size = aligned + trailer[1];
     if (capacity < *size) {
