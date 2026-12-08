@@ -135,6 +135,8 @@ sh "$runtime/tools/build_linux.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/madvise_discard.c" -o "$out/madvise_discard"
 # Code that changes as it runs, as a JIT compiler's.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
+# Direct calls and returns, which a translation may follow into the callee (follow.c).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/follow.c" -o "$out/follow"
 # The instance broker and the worker's system call filter (host/linux/syscall_filter.h) in real host
 # processes, against core/ and the Linux host layer (sources.txt, linux-host-tests).
 . "$runtime/tools/sources.sh"
@@ -672,6 +674,17 @@ expect_line "shadow-jit-dual" stdout 'ok dual 5000'
 expect "shadow-jit-grow" 0 timeout 120 $run --debug shadow-stats --root / "$out/jit" grow
 expect_line "shadow-jit-grow" stdout 'ok grow 200000'
 expect_line "shadow-jit-grow" stderr '.* bucket_bytes=2097152 .*'
+
+# Direct calls whose callee returns elsewhere, leaves by longjmp, faults, is interrupted by
+# signals, is rewritten, unmapped or made non-executable, and calls itself 100000 deep
+# (follow.c, refactor/perf-shadow.md step 16), natively first; without sharing as well, where the
+# process's own translations are its own.
+expect "follow-host" 0 timeout 120 "$out/follow"
+expect_line "follow-host" stdout PASSED
+expect "shadow-follow" 0 timeout 120 $run --root / "$out/follow"
+expect_line "shadow-follow" stdout PASSED
+expect "shadow-follow-no-share" 0 timeout 120 $run --debug shadow-no-share --root / "$out/follow"
+expect_line "shadow-follow-no-share" stdout PASSED
 
 # The host's own programs, through its dynamic linker.
 expect "shadow-host-echo" 0 $run --root / /bin/echo dynamic echo
