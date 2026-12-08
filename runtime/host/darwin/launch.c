@@ -188,16 +188,26 @@ static int publish_snapshot(void *context) {
 
 // ---- A member's start record ------------------------------------------------------------------------
 
+static int is_http_url(const char *s) {
+    return s && (!strncmp(s, "http://", 7) || !strncmp(s, "https://", 8));
+}
+
 // The start record (worker_start.h) of a member of the instance `spec` starts, into *record and
 // *size: its program `argv`, environment `env` and identity `user`, or the snapshot's process
 // (`restore`); the rest, the instance's. The `first` member publishes the instance's ports. 0, E2BIG
 // or ENOMEM.
 static int member_record(const RunSpec *spec, RunStrings argv, RunStrings env, const char *cwd, const char *user,
                          bool first, bool restore, bool ready, char **record, size_t *size) {
-    WorkerStart start = {.argv = argv, .env = env, .cwd = cwd, .user = user, .restore = restore, .ready = ready};
+    char *remap = NULL;
+    if (restore && run_spec_remap(spec, &remap)) return ENOMEM;
+    WorkerStart start = {.argv = argv, .env = env, .cwd = cwd, .user = user, .restore = restore,
+                         .restore_lazy = restore && spec->restore_lazy,
+                         .restore_url = (restore && is_http_url(spec->restore)) ? spec->restore : NULL,
+                         .remap = remap, .ready = ready};
     worker_start_of_instance(spec, &start);
     if (first) start.publish = spec->publish;
     int error = worker_start_encode(&start, record, size);
+    free(remap);
     return !error ? 0 : error == -LINUX_E2BIG ? E2BIG : ENOMEM;
 }
 
@@ -574,12 +584,14 @@ int instance_run(const RunSpec *spec) {
     int serving = 0;
     PrivateInstance own = {.supervisor = -1};
 
-    if (spec->restore) {
+    if (spec->restore && !is_http_url(spec->restore)) {
         if ((image = open(spec->restore, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) < 0) {
             fail("cannot open the snapshot %s: %s", spec->restore, strerror(errno));
             goto done;
         }
         member.restore = image;
+    } else if (spec->restore && is_http_url(spec->restore)) {
+        member.restore_remote = 1;
     }
     if (spec->name && instance_host.snapshot) {
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, gate) || socketpair(AF_UNIX, SOCK_STREAM, 0, stream)) {

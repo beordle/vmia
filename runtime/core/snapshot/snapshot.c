@@ -1,6 +1,7 @@
 // Snapshots of a guest process, and restoring one (core/snapshot/snapshot.h, refactor/11-snapshot.md).
 
 #include "core/snapshot/snapshot.h"
+#include "core/snapshot/lazy.h"
 #include "core/util/sha256.h"
 #include "core/task/seccomp.h"
 #include "core/fs/dcache.h"
@@ -626,9 +627,46 @@ static int all_zero(const unsigned char *page, size_t size) {
     return 1;
 }
 
+void snapshot_heat_static_add(SnapshotStaticHeat *h, uint64_t addr, uint64_t radius) {
+    if (!h || !addr || h->hot_count >= sizeof(h->hot_ranges) / sizeof(h->hot_ranges[0])) return;
+    uint64_t lo = addr > radius ? addr - radius : 0;
+    uint64_t hi = UINT64_MAX - addr > radius ? addr + radius : UINT64_MAX;
+    h->hot_ranges[h->hot_count][0] = lo;
+    h->hot_ranges[h->hot_count][1] = hi;
+    h->hot_count++;
+}
+
+static uint32_t static_heat_tier(void *context, uint64_t address, const GuestRegion *region) {
+    const SnapshotStaticHeat *h = context;
+    for (size_t i = 0; i < h->hot_count; ++i) {
+        if (address >= h->hot_ranges[i][0] && address < h->hot_ranges[i][1]) return 0;
+    }
+    return (region && (region->permissions & GUEST_WRITE)) ? 1 : 2;
+}
+
+void snapshot_heat_static_init(SnapshotStaticHeat *heat, const KernelSnapshotSave *save,
+                               SnapshotHeatPolicy *policy) {
+    memset(heat, 0, sizeof(*heat));
+    if (save) {
+        if (save->memory && save->memory->memory && save->memory->memory->stack.size) {
+            uint64_t stack_top = save->memory->memory->stack.start.value + save->memory->memory->stack.size;
+            snapshot_heat_static_add(heat, stack_top, UINT64_C(64) << 10);
+        }
+        if (save->brk) snapshot_heat_static_add(heat, save->brk, UINT64_C(32) << 10);
+        for (size_t i = 0; i < save->thread_count; ++i)
+            snapshot_heat_static_add(heat, save->threads[i].tls, UINT64_C(8) << 10);
+        if (save->process && save->process->vdso_sigreturn)
+            snapshot_heat_static_add(heat, save->process->vdso_sigreturn, UINT64_C(8) << 10);
+    }
+    policy->tier = static_heat_tier;
+    policy->context = heat;
+}
+
 // The contents of one mapping, as runs of pages that are not zero. Pages the host says were never
-// touched are not read at all; an unreadable mapping is made readable meanwhile.
-static int put_pages(KernelSnapshotSave *save, SnapshotWriter *out, GuestRegion region) {
+// touched are not read at all; an unreadable mapping is made readable meanwhile. When `filter_tier`
+// >= 0 and `save->heat` is set, only pages whose heat tier equals `filter_tier` are emitted.
+static int put_pages_tier(KernelSnapshotSave *save, SnapshotWriter *out, GuestRegion region, int filter_tier,
+                          uint64_t *emitted_pages) {
     const MmSpace *space = save->memory;
     const GuestMemory *memory = space->memory;
     size_t page = memory->page_size;
@@ -649,8 +687,14 @@ static int put_pages(KernelSnapshotSave *save, SnapshotWriter *out, GuestRegion 
         int known = untouched && !save->untouched(save->host, chunk_start, count * page, untouched);
         for (uint64_t i = 0; i < count && !error; ++i) {
             uint64_t address = chunk_start + i * page;
-            int zero = known && untouched[i];
-            const void *contents = guest_memory_data(memory, address);
+            int skip_tier = 0;
+            if (filter_tier >= 0 && save->heat && save->heat->tier) {
+                uint32_t t = save->heat->tier(save->heat->context, address, &region);
+                if (t > 2) t = 2; // clamp custom policy tiers to [0, 2] so pages are never silently dropped
+                skip_tier = (int)t != filter_tier;
+            }
+            int zero = skip_tier || (known && untouched[i]);
+            const void *contents = zero ? NULL : guest_memory_data(memory, address);
             if (!zero) {
                 if (unreadable && !opened) {
                     if ((error = space->host->protect(space, region.start.value, region.size, GUEST_READ))) break;
@@ -670,6 +714,7 @@ static int put_pages(KernelSnapshotSave *save, SnapshotWriter *out, GuestRegion 
                 }
                 snapshot_put_bytes(out, contents, page);
                 ++run_pages;
+                if (emitted_pages) ++(*emitted_pages);
             }
             if (run_pages && (zero || run_pages == PAGES_PER_SECTION || address + page == region.start.value + region.size)) {
                 // u64 start, then the pages; their number is the payload's size.
@@ -685,6 +730,10 @@ static int put_pages(KernelSnapshotSave *save, SnapshotWriter *out, GuestRegion 
     free(untouched);
     free(staging);
     return error ? error : out->error;
+}
+
+static int put_pages(KernelSnapshotSave *save, SnapshotWriter *out, GuestRegion region) {
+    return put_pages_tier(save, out, region, -1, NULL);
 }
 
 static int mapped_file_digest(const GuestFdResource *file, uint64_t size, uint64_t offset, uint64_t length,
@@ -774,8 +823,33 @@ static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
         }
         snapshot_end(out);
         if (tmpfs || external) continue;
-        int error = put_pages(save, out, region);
-        if (error) return FAIL(save, error, "cannot read guest memory at 0x%llx", (unsigned long long)region.start.value);
+        if (!save->heat) {
+            int error = put_pages(save, out, region);
+            if (error) return FAIL(save, error, "cannot read guest memory at 0x%llx", (unsigned long long)region.start.value);
+        }
+    }
+    if (save->heat) {
+        // Physically reorder SNAPSHOT_PAGES by heat tier: Tier 0 (Hot Bundle), Tier 1 (Warm), Tier 2 (Cold).
+        for (int tier = 0; tier <= 2; ++tier) {
+            uint64_t tier_pages = 0;
+            for (size_t i = 0; i <= memory->region_count; ++i) {
+                int stack = i == memory->region_count;
+                GuestRegion region = stack ? memory->stack : memory->regions[i];
+                if (!region.size) continue;
+                uint64_t ino = 0;
+                KernelTmpFs *tmpfs = tmpfs_of_object(save->files, memory, region.object, &ino);
+                bool external = (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED && !tmpfs;
+                if (tmpfs || external) continue;
+                int error = put_pages_tier(save, out, region, tier, &tier_pages);
+                if (error) return FAIL(save, error, "cannot read guest memory at 0x%llx", (unsigned long long)region.start.value);
+            }
+            if (tier == 0 && tier_pages > 0) {
+                // Optional (non-required) marker so lazy restorers can prefetch Tier 0 in 1 Range RTT.
+                snapshot_begin(out, SNAPSHOT_HOT_BOUNDARY, 0);
+                snapshot_put_u64(out, tier_pages);
+                snapshot_end(out);
+            }
+        }
     }
     return 0;
 }
@@ -1070,6 +1144,10 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     KernelProcess *process = save->process;
     if (!process->abi || !process->abi->context_encode)
         return FAIL(save, -LINUX_ENOTSUP, "this worker cannot save a guest's registers");
+    if (save->memory && save->memory->memory && snapshot_lazy_active(save->memory->memory->lazy)) {
+        int drain_err = snapshot_lazy_drain(save->memory->memory->lazy);
+        if (drain_err) return FAIL(save, drain_err, "cannot drain lazy snapshot memory before saving");
+    }
     if (process->vfork) return FAIL(save, -LINUX_EBUSY, "a vfork child is running in the process");
     // A perf event counts and samples live tasks into host memory: nothing a restore could make
     // again (refactor/perf-events.md).
@@ -1321,6 +1399,7 @@ static uint64_t granule_up(uint64_t address) { return (address + MM_GRANULE - 1)
 // granule at a time (host/win32/memory.h) can only map again as one; for a single process, that the
 // pieces share one object or not makes no difference.
 static uint64_t shared_run_end(const SnapshotReader *stream, uint64_t end) {
+    if (!stream) return end;
     SnapshotReader ahead = *stream, in;
     uint32_t type, flags;
     while (snapshot_next(&ahead, &type, &flags, &in) > 0) {
@@ -1533,6 +1612,16 @@ static int restore_pages(KernelSnapshotRestore *restore, RestoreState *state, ui
     for (size_t i = 0; i < state->region_count; ++i) {
         GuestRegion region = state->regions[i];
         if (start >= region.start.value && bytes <= region.size - (start - region.start.value)) {
+            if (restore->lazy) {
+                uint64_t payload_offset = restore->source_base +
+                    (uint64_t)((in->data + in->position) - state->stream->data);
+                int shared = (region.permissions & GUEST_SHARED) != 0;
+                int err = snapshot_lazy_add(restore->lazy, start, bytes, payload_offset, bytes,
+                                            SNAPSHOT_LAZY_CODEC_RAW, shared, NULL);
+                if (err) return FAIL(restore, err, "cannot register lazy snapshot memory at 0x%llx",
+                                     (unsigned long long)start);
+                return 0;
+            }
             guest_memory_write(restore->memory->memory, start, snapshot_get_view(in, bytes), bytes);
             return 0;
         }
@@ -1554,6 +1643,11 @@ static int finish_memory(KernelSnapshotRestore *restore, const RestoreState *sta
         if (access == (GUEST_READ | GUEST_WRITE)) continue;
         int error = space->host->protect(space, region.start.value, region.size, access);
         if (error) return FAIL(restore, error, "cannot protect guest memory at 0x%llx", (unsigned long long)region.start.value);
+    }
+    if (restore->lazy) {
+        space->memory->lazy = restore->lazy;
+        int error = snapshot_lazy_arm_all(restore->lazy);
+        if (error) return FAIL(restore, error, "cannot arm lazy snapshot memory");
     }
     return 0;
 }
@@ -1742,7 +1836,10 @@ static int restore_tmpfs(KernelSnapshotRestore *restore, RestoreState *state, ui
     kernel_tmpfs_snapshot_name(in, name, sizeof(name));
     if (in->error) return FAIL(restore, in->error, "the snapshot's tmpfs is damaged");
     KernelTmpFs *fs = kernel_snapshot_tmpfs_named(restore->files, name);
-    if (!fs) return FAIL(restore, -LINUX_ENODEV, "the snapshot has files of the tmpfs %s, which is not mounted here", name);
+    if (!fs) {
+        if (remapped(restore->remap, name)) return 0;
+        return FAIL(restore, -LINUX_ENODEV, "the snapshot has files of the tmpfs %s, which is not mounted here", name);
+    }
     int error = grow((void **)&state->tmpfs, &state->tmpfs_capacity, state->tmpfs_count, sizeof(*state->tmpfs));
     if (error) return FAIL(restore, error, "out of memory");
     state->tmpfs[state->tmpfs_count++] = fs;
@@ -2138,6 +2235,213 @@ int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, si
         for (size_t i = 0; i < state.tmpfs_count; ++i) kernel_tmpfs_snapshot_finish(state.tmpfs[i]);
     free(state.tmpfs);
     if (!error) error = finish_memory(restore, &state);
+    if (!error) kernel_process_sigchld_changed(restore->process);
+    free(state.files);
+    free(state.regions);
+    free(state.gaps);
+    if (state.camera_held) kernel_camera_checkpoint_end(restore->process->instance);
+    return error;
+}
+
+static uint32_t read_le32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t read_le64(const unsigned char *p) {
+    return (uint64_t)read_le32(p) | ((uint64_t)read_le32(p + 4) << 32);
+}
+
+typedef struct {
+    const SnapshotSource *source;
+    unsigned char *buf;
+    size_t cap;
+    uint64_t start, end;
+} SourceBuf;
+
+// Buffered read over SnapshotSource: coalesces small section-header & metadata reads (and the
+// initial Tier-0 Hot Bundle) into 1 MiB HTTP 206 Range fetches instead of ~100 tiny 16B reads.
+static int source_buf_read(SourceBuf *sb, uint64_t offset, size_t length, void *out) {
+    if (!length) return 0;
+    if (offset > sb->source->size || length > sb->source->size - offset) return -LINUX_EINVAL;
+    if (sb->buf && offset >= sb->start && offset <= sb->end && length <= (size_t)(sb->end - offset)) {
+        memcpy(out, sb->buf + (offset - sb->start), length);
+        return 0;
+    }
+    if (sb->buf && length <= sb->cap) {
+        size_t want = sb->cap;
+        if (want > sb->source->size - offset) want = (size_t)(sb->source->size - offset);
+        int err = sb->source->read(sb->source->context, offset, want, sb->buf);
+        if (err) return err;
+        sb->start = offset;
+        sb->end = offset + want;
+        memcpy(out, sb->buf, length);
+        return 0;
+    }
+    return sb->source->read(sb->source->context, offset, length, out);
+}
+
+int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const SnapshotSource *source) {
+    restore->message[0] = 0;
+    kernel_dcache_flush(NULL);
+    if (!source || !source->read || source->size < 16)
+        return FAIL(restore, -LINUX_EINVAL, "not a snapshot");
+    if (!restore->process->abi || !restore->process->abi->context_decode || !restore->thread)
+        return FAIL(restore, -LINUX_ENOTSUP, "this worker cannot restore a guest's registers");
+
+    size_t buf_cap = 1024u * 1024u; // 1 MiB COS-aligned metadata + Hot Bundle buffer
+    if (buf_cap > source->size) buf_cap = (size_t)source->size;
+    SourceBuf sb = {.source = source, .buf = malloc(buf_cap), .cap = buf_cap, .start = 0, .end = 0};
+    // Keep a snapshot of the initial [0..first_end) fetch so Hot Bundle pages already fetched at
+    // offset 0 can be installed with 0 extra HTTP Range requests even if metadata later refills sb.
+    unsigned char *head_buf = NULL;
+    uint64_t head_end = 0;
+
+    unsigned char hdr[16];
+    int error = source_buf_read(&sb, 0, sizeof(hdr), hdr);
+    if (error) {
+        free(sb.buf);
+        return FAIL(restore, error, "cannot read snapshot header");
+    }
+    if (sb.buf && sb.start == 0 && sb.end > 0) {
+        head_end = sb.end;
+        head_buf = malloc((size_t)head_end);
+        if (head_buf) memcpy(head_buf, sb.buf, (size_t)head_end);
+    }
+    SnapshotReader check;
+    error = snapshot_reader_init(&check, hdr, sizeof(hdr));
+    if (error) {
+        free(head_buf);
+        free(sb.buf);
+        return FAIL(restore, error, error == -LINUX_ENOTSUP ? "unsupported snapshot format" : "not a snapshot");
+    }
+
+    RestoreState state = {.stream = NULL};
+    uint64_t pos = 16;
+    uint64_t hot_start = UINT64_MAX, hot_end = 0;
+    int saw_hot_boundary = 0;
+    int saw_end = 0;
+    while (!error) {
+        if (pos > source->size || source->size - pos < 16) {
+            error = FAIL(restore, -LINUX_EINVAL, "the snapshot is truncated");
+            break;
+        }
+        unsigned char shdr[16];
+        error = source_buf_read(&sb, pos, sizeof(shdr), shdr);
+        if (error) {
+            error = FAIL(restore, error, "cannot read snapshot section header");
+            break;
+        }
+        uint32_t type = read_le32(shdr);
+        uint32_t flags = read_le32(shdr + 4);
+        uint64_t length = read_le64(shdr + 8);
+        pos += 16;
+        if (length > source->size - pos) {
+            error = FAIL(restore, -LINUX_EINVAL, "the snapshot is truncated");
+            break;
+        }
+        if (type == SNAPSHOT_END) {
+            saw_end = 1;
+            break;
+        }
+        if (type != SNAPSHOT_HEADER && !state.header) {
+            error = FAIL(restore, -LINUX_EINVAL, "the snapshot does not start with its header");
+            break;
+        }
+        if (type == SNAPSHOT_HOT_BOUNDARY) {
+            saw_hot_boundary = 1;
+            // After the Hot Bundle, keep metadata-header reads small so cold pages aren't over-fetched.
+            if (sb.cap > 4096u) sb.cap = 4096u;
+            pos += length;
+            continue;
+        }
+        int index = section_index(type);
+        uint32_t version = snapshot_version_of(flags);
+        if (index < 0) {
+            if (flags & SNAPSHOT_REQUIRED)
+                error = FAIL(restore, -LINUX_ENOTSUP, "the snapshot has a section (%u) this worker does not know", type);
+            pos += length;
+            continue;
+        }
+        if (version > sections[index].version) {
+            error = FAIL(restore, -LINUX_ENOTSUP, "the snapshot's %s section is of version %u, newer than this worker reads (%u)",
+                         sections[index].name, version, sections[index].version);
+            break;
+        }
+        if (type == SNAPSHOT_PAGES && restore->lazy && length >= 8) {
+            unsigned char sbuf[8];
+            error = source_buf_read(&sb, pos, sizeof(sbuf), sbuf);
+            if (error) {
+                error = FAIL(restore, error, "cannot read snapshot page header");
+                break;
+            }
+            uint64_t start = read_le64(sbuf);
+            uint64_t bytes = length - 8;
+            size_t page = restore->memory->memory->page_size;
+            if (bytes % page) {
+                error = FAIL(restore, -LINUX_EINVAL, "the snapshot's memory is damaged");
+                break;
+            }
+            int found = 0;
+            for (size_t i = 0; i < state.region_count; ++i) {
+                GuestRegion region = state.regions[i];
+                if (start >= region.start.value && bytes <= region.size - (start - region.start.value)) {
+                    int shared = (region.permissions & GUEST_SHARED) != 0;
+                    uint64_t payload_off = restore->source_base + pos + 8;
+                    if (!saw_hot_boundary) {
+                        if (payload_off < hot_start) hot_start = payload_off;
+                        if (payload_off + bytes > hot_end) hot_end = payload_off + bytes;
+                    }
+                    error = snapshot_lazy_add(restore->lazy, start, bytes, payload_off, bytes,
+                                              SNAPSHOT_LAZY_CODEC_RAW, shared, NULL);
+                    if (error) error = FAIL(restore, error, "cannot register lazy snapshot memory at 0x%llx",
+                                            (unsigned long long)start);
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found)
+                error = FAIL(restore, -LINUX_EINVAL, "the snapshot has memory at 0x%llx outside its mappings",
+                             (unsigned long long)start);
+            pos += length;
+            continue;
+        }
+        unsigned char *payload = length ? malloc((size_t)length) : NULL;
+        if (length && !payload) {
+            error = FAIL(restore, -LINUX_ENOMEM, "out of memory");
+            break;
+        }
+        if (length) {
+            error = source_buf_read(&sb, pos, (size_t)length, payload);
+            if (error) {
+                free(payload);
+                error = FAIL(restore, error, "cannot read snapshot %s section", sections[index].name);
+                break;
+            }
+        }
+        SnapshotReader in = {.data = payload, .size = (size_t)length, .position = 0, .error = 0};
+        error = sections[index].read(restore, &state, version, &in);
+        free(payload);
+        pos += length;
+    }
+    if (!error && !saw_end) error = FAIL(restore, -LINUX_EINVAL, "the snapshot is truncated");
+    int files_error = finish_files(restore, &state);
+    if (!error) error = files_error;
+    if (!error) kernel_sysv_snapshot_attached(restore->process->instance, restore->memory->memory);
+    if (!restore->session || error)
+        for (size_t i = 0; i < state.tmpfs_count; ++i) kernel_tmpfs_snapshot_finish(state.tmpfs[i]);
+    free(state.tmpfs);
+    if (!error) error = finish_memory(restore, &state);
+    if (!error && restore->lazy) {
+        if (head_buf && restore->source_base == 0 && head_end > 0) {
+            // Install every lazy chunk already downloaded inside the initial 1 MiB fetch (0 extra RTT, 0 wasted bytes).
+            (void)snapshot_lazy_fill_from_buffer(restore->lazy, head_buf, 0, head_end, 0, head_end);
+        }
+        if (saw_hot_boundary && hot_start < hot_end && !(head_buf && restore->source_base == 0 && hot_end <= head_end)) {
+            (void)snapshot_lazy_prefetch_source_range(restore->lazy, hot_start, hot_end);
+        }
+    }
+    free(head_buf);
+    free(sb.buf);
     if (!error) kernel_process_sigchld_changed(restore->process);
     free(state.files);
     free(state.regions);

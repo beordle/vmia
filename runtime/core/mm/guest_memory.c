@@ -81,6 +81,7 @@ size_t guest_memory_piece_prefix(const GuestMemory *memory, GuestAddress start, 
 }
 
 void guest_memory_read(const GuestMemory *memory, uint64_t address, void *out, size_t size) {
+    (void)guest_memory_ready(memory, address, size);
     for (size_t done = 0; done < size;) {
         size_t piece = guest_memory_piece(memory, address + done, size - done);
         memcpy((unsigned char *)out + done, guest_memory_data(memory, address + done), piece);
@@ -97,6 +98,7 @@ static void own_or_die(const GuestMemory *memory, uint64_t address, size_t size)
 }
 
 void guest_memory_write(const GuestMemory *memory, uint64_t address, const void *data, size_t size) {
+    (void)guest_memory_ready(memory, address, size);
     own_or_die(memory, address, size);
     for (size_t done = 0; done < size;) {
         size_t piece = guest_memory_piece(memory, address + done, size - done);

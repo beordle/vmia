@@ -71,8 +71,10 @@ int worker_start_encode(const WorkerStart *start, char **data, size_t *size) {
     pair(&out, "egress", start->egress);
     pair(&out, "dns", start->dns);
     pair(&out, "remap", start->remap);
+    pair(&out, "restore-url", start->restore_url);
     pair(&out, "allow-setuid", start->allow_setuid ? "1" : NULL);
     pair(&out, "restore", start->restore ? "1" : NULL);
+    pair(&out, "restore-lazy", start->restore_lazy ? "1" : NULL);
     pair(&out, "ready", start->ready ? "1" : NULL);
     if (out.error) {
         free(out.data);
@@ -126,8 +128,10 @@ int worker_start_decode(const char *data, size_t size, WorkerStart *start) {
         else if (!strcmp(key, "egress")) error = once(&start->egress, value);
         else if (!strcmp(key, "dns")) error = once(&start->dns, value);
         else if (!strcmp(key, "remap")) error = once(&start->remap, value);
+        else if (!strcmp(key, "restore-url")) error = once(&start->restore_url, value);
         else if (!strcmp(key, "allow-setuid")) error = flag(&start->allow_setuid, value);
         else if (!strcmp(key, "restore")) error = flag(&start->restore, value);
+        else if (!strcmp(key, "restore-lazy")) error = flag(&start->restore_lazy, value);
         else if (!strcmp(key, "ready")) error = flag(&start->ready, value);
         else error = -LINUX_EINVAL;
     }
