@@ -54,12 +54,19 @@ fi
 # Terminal job control on pseudo-terminals, for the guest and, to check its expectations, the host.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tty.c" -o "$out/tty"
 "${CC:-cc}" -O1 "$here/tty.c" -o "$out/tty_host"
+# The line discipline of the instance's pseudo-terminals (core/tty), for the guest and the host.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/pty.c" -o "$out/pty"
+"${CC:-cc}" -O1 "$here/pty.c" -o "$out/pty_host"
 # Stops and continues of a process group that forks, for the guest and the host.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/stop_stress.c" -o "$out/stop_stress"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/x87.c" -o "$out/x87"
 "${CC:-cc}" -O1 "$here/stop_stress.c" -o "$out/stop_stress_host"
 # The loopback and identity program, for the guest, and for the host to play a host process outside the instance.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/loopback.c" -o "$out/loopback"
 "${CC:-cc}" -O1 "$here/loopback.c" -o "$out/loopback_host"
+# TCP on the instance's loopback over its own transport (refactor/38-loopback.md): the host is the oracle.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/inet_local.c" -o "$out/inet_local"
+"${CC:-cc}" -O1 -pthread "$here/inet_local.c" -o "$out/inet_local_host"
 # Escapes from translation (runtime/refactor/05-engine.md, "Isolation"): fixed-address, for its far branches.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/escape.c" -o "$out/escape"
 # 32-bit code in a 64-bit process (arch/x86_64/compat.h): fixed-address, below 4 GiB.
@@ -74,6 +81,11 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
 "${CC:-cc}" -O1 "$here/copy.c" -o "$out/copy"
 "${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
+# Blocking reads and writes that wait and are woken (runtime/refactor/34-wasm.md, section 7).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/park.c" -o "$out/park"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/net_park.c" -o "$out/net_park"
+# execve while the process has other threads (runtime/refactor/35-exec-phases.md).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/exec_wait.c" -o "$out/exec_wait"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
 # Process creation under load: fork, exec, vfork and posix_spawn, many times over.
@@ -131,6 +143,8 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/madvise_discard.c" -o "$out/madvise_discard"
 # Code that changes as it runs, as a JIT compiler's.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
+# Direct calls and returns, which a translation may follow into the callee (follow.c).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/follow.c" -o "$out/follow"
 # The instance broker and the worker's system call filter (host/linux/syscall_filter.h) in real host
 # processes, against core/ and the Linux host layer (sources.txt, linux-host-tests).
 . "$runtime/tools/sources.sh"
@@ -276,6 +290,16 @@ for program in smoke smoke_pie smoke_dynamic; do
     # A fault with no guest handler ends the process with SIGSEGV, as on Linux.
     expect "$test_name-fault" 139 sh -c '"$@"; exit $?' sh $run --root / "$out/$program" fault
 done
+# The IR's interpreter as the engine (--debug interp, runtime/refactor/37-ir.md): the same program,
+# threads, fork, exec, signals and faults included, with no translator.
+expect shadow-interp-smoke 0 timeout 120 $run --debug interp --cpu x86-64-v2 -e SMOKE_ENV=yes --root / "$out/smoke"
+expect_line shadow-interp-smoke stdout PASSED
+# The x87 (x87.c): natively, as the shadow engine runs it (natively too), and through the IR's
+# helpers (arch/x86_64/x87.h): arithmetic, the transcendental functions, #MF and its frame.
+expect x87-host 0 "$out/x87"
+expect shadow-x87 0 $run --root / "$out/x87"
+expect shadow-interp-x87 0 timeout 120 $run --debug interp --cpu x86-64-v2 --root / "$out/x87"
+expect_line shadow-interp-x87 stdout PASSED
 expect "shadow-spawn" 0 $run --root / "$out/spawn"
 expect_line "shadow-spawn" stdout PASSED
 
@@ -659,6 +683,17 @@ expect "shadow-jit-grow" 0 timeout 120 $run --debug shadow-stats --root / "$out/
 expect_line "shadow-jit-grow" stdout 'ok grow 200000'
 expect_line "shadow-jit-grow" stderr '.* bucket_bytes=2097152 .*'
 
+# Direct calls whose callee returns elsewhere, leaves by longjmp, faults, is interrupted by
+# signals, is rewritten, unmapped or made non-executable, and calls itself 100000 deep
+# (follow.c, refactor/perf-shadow.md step 16), natively first; without sharing as well, where the
+# process's own translations are its own.
+expect "follow-host" 0 timeout 120 "$out/follow"
+expect_line "follow-host" stdout PASSED
+expect "shadow-follow" 0 timeout 120 $run --root / "$out/follow"
+expect_line "shadow-follow" stdout PASSED
+expect "shadow-follow-no-share" 0 timeout 120 $run --debug shadow-no-share --root / "$out/follow"
+expect_line "shadow-follow-no-share" stdout PASSED
+
 # The host's own programs, through its dynamic linker.
 expect "shadow-host-echo" 0 $run --root / /bin/echo dynamic echo
 expect_line "shadow-host-echo" stdout 'dynamic echo'
@@ -715,6 +750,14 @@ if command -v python3 >/dev/null 2>&1; then
         expect_line "shadow-tty-terminal" stdout ".*ok $check" # after the echo of what was typed
     done
 fi
+
+# The pseudo-terminals the guest makes are the instance's (core/tty/pty.h, refactor/39-terminals.md):
+# their modes, canonical editing, echo, VMIN and VTIME, signals, window size, flow control and
+# hangups (tests/linux/pty.c). Linux's answers first.
+expect pty-host 0 "$out/pty_host"
+expect_line pty-host stdout PASSED
+expect "shadow-pty" 0 $run --root / "$out/pty"
+expect_line "shadow-pty" stdout PASSED
 
 # A guest stop takes effect only where the stopped worker holds no lock of the kernel's
 # (core/task/sys_signal.c, "Stops"): a process group that forks is stopped and continued again and
@@ -870,6 +913,34 @@ if selected shadow-timers && ! cmp -s "$out/shadow-timers-native.out" "$out/shad
     printf 'shadow-timers: FAILED (output differs from the host kernel'"'"'s)\n'
     diff "$out/shadow-timers-native.out" "$out/shadow-timers.out" | head -n 10 | sed 's/^/    /'
     failed="$failed shadow-timers-output"
+fi
+# Blocking reads and writes of pipes, an eventfd and a timerfd, woken, cut short by signals and
+# carried on across waits (tests/linux/park.c), as the host kernel does them.
+expect park-native 0 "$out/park"
+expect park 0 $run --root / "$out/park"
+if selected park && ! cmp -s "$out/park-native.out" "$out/park.out"; then
+    printf 'park: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/park-native.out" "$out/park.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed park-output"
+fi
+# Blocking accept, connect, send and receive of host TCP and UDP sockets, woken, cut short by
+# signals (with and without SA_RESTART) and timed out (tests/linux/net_park.c), as the host kernel
+# does them.
+expect net-park-native 0 "$out/net_park"
+expect net-park 0 $run --root / "$out/net_park"
+if selected net-park && ! cmp -s "$out/net-park-native.out" "$out/net-park.out"; then
+    printf 'net-park: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/net-park-native.out" "$out/net-park.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed net-park-output"
+fi
+# execve while other threads spin, wait in the kernel, take a flood of signals, call execve too or
+# run a vfork child (tests/linux/exec_wait.c), as the host kernel does it.
+expect exec-wait-native 0 "$out/exec_wait"
+expect exec-wait 0 $run --root / "$out/exec_wait"
+if selected exec-wait && ! cmp -s "$out/exec-wait-native.out" "$out/exec-wait.out"; then
+    printf 'exec-wait: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/exec-wait-native.out" "$out/exec-wait.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed exec-wait-output"
 fi
 # A fixed-address program (ET_EXEC) changes its own image's protection and grows its brk heap.
 expect shadow-fixed-image-native 0 "$out/smoke" fixed-image
@@ -1060,6 +1131,15 @@ if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
     expect "shadow-rootfs-sh" 0 rootfs /bin/sh -c 'cd /etc/../.. && pwd && echo $((6 * 7))'
     expect_line "shadow-rootfs-sh" stdout /
     expect_line "shadow-rootfs-sh" stdout 42
+    # A pipeline of busybox under the interpreter engine counts what the host's ls counts.
+    expect "shadow-interp-rootfs-ls" 0 timeout 120 $run --debug interp --cpu x86-64-v2 --root $VMIA_TEST_ROOTFS \
+        /bin/busybox sh -c 'ls / | wc -l'
+    expect_line "shadow-interp-rootfs-ls" stdout "$(ls "$VMIA_TEST_ROOTFS" | wc -l)"
+    # busybox's floating point is the x87's (long double): printf and awk under the interpreter.
+    expect "shadow-interp-rootfs-x87" 0 timeout 120 $run --debug interp --cpu x86-64-v2 --root $VMIA_TEST_ROOTFS \
+        /bin/busybox sh -c "busybox printf '%.3f\\n' 3.14159; busybox awk 'BEGIN{print 1/3, sqrt(2), exp(1), sin(1)}'"
+    expect_line "shadow-interp-rootfs-x87" stdout 3.142
+    expect_line "shadow-interp-rootfs-x87" stdout "0.333333 1.41421 2.71828 0.841471"
     # An interactive busybox sh with job control, on the terminal the worker runs on and on a
     # pseudo-terminal the guest makes (tty.c, from an overlay over the rootfs): ^C ends its
     # foreground "sleep 100", and the shell prompts again and runs the next command; ^Z stops it.
@@ -1254,14 +1334,17 @@ expect net-loopback 0 $run --root / "$out/loopback" all
 expect_line net-loopback stdout 'tcp accepted 127.0.0.1:32768 from 127.0.0.1:32769'
 expect_line net-loopback stdout 'udp done'
 expect_line net-loopback stdout 'tcp6 done'
+expect net-inet-local-host 0 "$out/inet_local_host" all
+expect net-inet-local 0 $run --root / "$out/inet_local" all
+expect_line net-inet-local stdout 'tcp done'
 # Two instances each have port 8080 of their own 127.0.0.1, at the same time.
 expect net-two-instances 0 sh -c '"$@" & first=$!; "$@" || exit 1; wait $first' \
     sh $run --root / "$out/loopback" hold 8080
 expect_line net-two-instances stdout 'held 8080'
 # A host process reaches a guest's listener only at a port it publishes, from the gateway's address.
-serve_and_connect() { # guest-port host-port [publish]
+serve_and_connect() { # guest-port host-port [publish [mode]]
     rm -f "$out/net-serve.log"
-    $run ${3:+-p $3} --root / "$out/loopback" serve "$1" >"$out/net-serve.log" 2>&1 &
+    $run ${3:+-p $3} --root / "$out/loopback" "${4:-serve}" "$1" >"$out/net-serve.log" 2>&1 &
     server=$!
     tries=0
     until grep -q listening "$out/net-serve.log" 2>/dev/null || [ "$tries" -ge 50 ]; do
@@ -1269,6 +1352,16 @@ serve_and_connect() { # guest-port host-port [publish]
         tries=$((tries + 1))
     done
     "$out/loopback_host" connect "$2"
+    # serve-both ends by itself once both connections are served and its child, the instance's
+    # own client, has reported: killing it as soon as the host's client is done can cut the
+    # child's line off. The other modes serve for ever.
+    if [ "${4:-serve}" = serve-both ]; then
+        tries=0
+        while kill -0 "$server" 2>/dev/null && [ "$tries" -lt 100 ]; do
+            sleep 0.1
+            tries=$((tries + 1))
+        done
+    fi
     kill "$server" 2>/dev/null || true
     wait "$server" 2>/dev/null || true
     cat "$out/net-serve.log"
@@ -1281,6 +1374,13 @@ host_port=$("$out/loopback_host" free-port)
 expect net-published 0 serve_and_connect 8082 "$host_port" "$host_port:8082"
 expect_line net-published stdout 'connect: served'
 expect_line net-published stdout 'served 10\.0\.2\.2:[0-9]*'
+# The published port's listener takes the host's connection and the instance's own alike.
+host_port=$("$out/loopback_host" free-port)
+expect net-published-both 0 serve_and_connect 8083 "$host_port" "$host_port:8083" serve-both
+expect_line net-published-both stdout 'connect: served'
+expect_line net-published-both stdout 'served 10\.0\.2\.2:[0-9]*'
+expect_line net-published-both stdout 'served 127\.0\.0\.1:[0-9]*'
+expect_line net-published-both stdout 'instance connect: served'
 expect net-bad-publish 125 $run -p 8082 --root / "$out/loopback" all
 # The guest's network identity, the same through each of the kernel's ways of telling it.
 expect net-identity 0 $run --root / "$out/loopback" identity

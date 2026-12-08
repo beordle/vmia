@@ -10,7 +10,7 @@
 #include "core/task/clock.h"
 #include "core/event/epoll.h"
 #include "core/event/shared_pipe.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fs/kernfs.h"
 #include "core/fs/overlayfs.h"
 #include "core/instance/instance.h"

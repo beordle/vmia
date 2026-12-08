@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vmia</title>
+<link rel="stylesheet" href="vendor/xterm/xterm.css">
+<style>
+  html, body { margin: 0; height: 100%; background: #101010; color: #c8c8c8; }
+  body { display: flex; flex-direction: column; font: 13px/1.4 ui-monospace, Menlo, Consolas, monospace; }
+  #status { flex: none; padding: 4px 10px; border-bottom: 1px solid #2a2a2a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #status.failed { color: #ff7070; }
+  #terminal { flex: 1; min-height: 0; padding: 4px 0 0 6px; }
+</style>
+</head>
+<body>
+<div id="status" role="status">Loading…</div>
+<div id="terminal"></div>
+<script type="module" src="page.mjs"></script>
+</body>
+</html>

@@ -2,6 +2,7 @@
 // of time (aarch64_aot.h).
 
 #include "aarch64_aot.h"
+#include "arch/aarch64/insn_isa.h"
 #include "core/util/sha256.h"
 
 #include <stdatomic.h>
@@ -49,7 +50,7 @@ void aarch64_share_fingerprint(const AArch64AotTarget *target, int ahead_of_time
     memset(out, 0, sizeof(*out));
     memset(&own, 0, sizeof(own));
     out->format = SHADOW_SHARE_FORMAT;
-    out->arch = SHADOW_SHARE_AARCH64;
+    out->translator_id = SHADOW_SHARE_AARCH64;
     out->version = AARCH64_SHARE_VERSION;
     out->window = (uint8_t)target->window;
     // Only a chunked window's code depends on the size of its chunks.
@@ -145,7 +146,7 @@ void aarch64_aot_translator(unsigned char digest[32]) {
 int aarch64_aot_accepts(const ShadowAotImage *image) {
     unsigned char digest[32];
     aarch64_aot_translator(digest);
-    return image->header && image->header->arch == SHADOW_SHARE_AARCH64 &&
+    return image->header && image->header->translator_id == SHADOW_SHARE_AARCH64 &&
            !memcmp(image->header->translator, digest, sizeof(digest));
 }
 
@@ -192,9 +193,9 @@ static const Built *built_at(const Built *built, size_t count, size_t region, ui
     return low < count && built[low].region == region && built[low].unit == unit ? &built[low] : NULL;
 }
 
-int aarch64_aot_build(const AArch64AotTarget *target, const AArch64AotRegion *regions, size_t region_count,
+int aarch64_aot_build(const AArch64AotTarget *target, const AotRegion *regions, size_t region_count,
                       const ShadowAotProfileUnit *units, size_t unit_count, unsigned char **image, size_t *size,
-                      AArch64AotStats *stats, const char **why) {
+                      AotStats *stats, const char **why) {
     *image = NULL;
     *size = 0;
     memset(stats, 0, sizeof(*stats));
@@ -237,7 +238,7 @@ int aarch64_aot_build(const AArch64AotTarget *target, const AArch64AotRegion *re
     size_t built_count = 0;
     int failed = 0;
     for (size_t i = 0; i < distinct && !failed; ++i) {
-        const AArch64AotRegion *region = &regions[wanted[i].region];
+        const AotRegion *region = &regions[wanted[i].region];
         uint64_t unit = region->key.start + wanted[i].offset;
         memcpy(source, region->bytes + wanted[i].offset, FN_CODE_SIZE);
         unsigned char digest[32];
@@ -315,3 +316,53 @@ int aarch64_aot_build(const AArch64AotTarget *target, const AArch64AotRegion *re
     *why = NULL;
     return 0;
 }
+
+// ---- The build tool's translator ------------------------------------------------------------------
+
+static int build_for_tool(const AotOptions *options, const AotRegion *regions, size_t region_count,
+                          const ShadowAotProfileUnit *units, size_t unit_count, AotOutput *out, AotStats *stats,
+                          const char **why) {
+    AArch64AotTarget target = {.window = AARCH64_WINDOW_LINEAR_4G};
+    memset(out, 0, sizeof(*out));
+    const char *mode = options->window;
+    if (!mode || !strcmp(mode, "linear4g")) target.window = AARCH64_WINDOW_LINEAR_4G;
+    else if (!strcmp(mode, "none")) target.window = AARCH64_WINDOW_NONE;
+    else if (!strcmp(mode, "linear")) target.window = AARCH64_WINDOW_LINEAR;
+    else if (!strncmp(mode, "chunked:", 8)) {
+        char *end;
+        unsigned long shift = strtoul(mode + 8, &end, 10);
+        if (*end || shift < 12 || shift > 32) {
+            *why = "--window chunked:SHIFT takes a SHIFT from 12 to 32";
+            return AOT_BAD_OPTION;
+        }
+        target.window = AARCH64_WINDOW_CHUNKED;
+        target.window_shift = (unsigned)shift;
+    } else {
+        *why = "--window is none, linear, linear4g or chunked:SHIFT";
+        return AOT_BAD_OPTION;
+    }
+    GuestCpuModel cpu;
+    GuestIsaPolicy isa;
+    if (options->cpu) {
+        int baseline = guest_cpu_baseline_parse(aarch64_isa_translator.machine, options->cpu);
+        // A device with the whole baseline (none emulated): the policy the engine has there.
+        const char *wrong = baseline < 0 ? "not a baseline"
+                                         : guest_cpu_model_init(&cpu, aarch64_isa_translator.machine,
+                                                                (GuestCpuBaseline)baseline, NULL, NULL);
+        if (wrong || baseline == GUEST_CPU_HOST) {
+            *why = wrong ? "--cpu: not an AArch64 baseline" : "--cpu: not a named baseline";
+            return AOT_BAD_OPTION;
+        }
+        guest_isa_policy_init(&isa, &cpu, NULL, &aarch64_isa_translator);
+        target.cpu = &cpu;
+        target.isa = &isa;
+    }
+    return aarch64_aot_build(&target, regions, region_count, units, unit_count, &out->image, &out->image_size, stats,
+                             why)
+               ? AOT_FAILED
+               : AOT_BUILT;
+}
+
+const AotTranslator aarch64_shadow_aot = {
+    .name = "aarch64-shadow", .id = SHADOW_SHARE_AARCH64, .build = build_for_tool,
+};

@@ -17,16 +17,15 @@ typedef struct {
     uint8_t host_peers;
     uint8_t explicit_bind;
     uint8_t bound_flags; // options when this guest name was reserved
+    // What bind(2) asked for, which a UDP disconnect keeps (Linux's SOCK_BINDADDR_LOCK and
+    // SOCK_BINDPORT_LOCK): KERNEL_INET_BIND_ADDRESS, _PORT.
+    uint8_t bind_locks;
+    // A UDP socket that a disconnect took its port from: unbound, `local` its address with port 0.
+    uint8_t unhashed;
     KernelNetSockaddr local, peer, host;
 } KernelInetNames;
 
-// A guest peer reached through egress. It can differ from the native socket's peer.
-typedef struct {
-    KernelNetSockaddr address;
-    uint32_t flow, scope;
-    uint8_t family; // guest AF_INET or AF_INET6, 0 while disconnected
-    uint8_t direct; // a datagram's native socket is connected to this peer
-} KernelSocketPeer;
+enum { KERNEL_INET_BIND_ADDRESS = 1, KERNEL_INET_BIND_PORT = 2 };
 
 typedef struct {
     KernelNetSockaddr server, asked;
@@ -34,7 +33,6 @@ typedef struct {
 } KernelDnsStandIn;
 
 enum { KERNEL_UDP_DNS_ALIASES = 4, KERNEL_UDP_DNS_SLOTS = 64, KERNEL_DNS_MESSAGE_MAX = 65535 };
-enum { KERNEL_UDP_SMALL_SLOTS = 512, KERNEL_UDP_LARGE_SLOTS = 64, KERNEL_UDP_SMALL_PAYLOAD = 2048 };
 enum { KERNEL_TCP_PEER_FIN = 1, KERNEL_TCP_RESET_REPORTED = 2, KERNEL_TCP_RESET_PENDING = 4 };
 enum {
     KERNEL_TCP_REFUSAL_PENDING = 1, KERNEL_TCP_REFUSAL_REPORTED,
@@ -76,6 +74,7 @@ typedef struct {
     int connecting; // connect has not returned success for a pending stream connection
     int connected_stream; // the transport is established or has been accepted
     int reuseport, sndbuf, rcvbuf, v6only;
+    int32_t tcp_maxseg; // TCP_MAXSEG asked for; 0: none
     KernelSocketLinger linger;
     _Atomic int32_t receive_low_water; // readiness readers need no description lock
     int passcred, reported_error;
@@ -86,6 +85,13 @@ typedef struct {
     int32_t association_owner; // process performing UDP ASSOCIATE while the lock is dropped
     _Atomic uint32_t association_ready;
     uint8_t pin_attempted, data_pinned;
+    // A TCP socket on the instance's loopback: the transport endpoint its bytes move on
+    // (core/net/transport.h, refactor/38-loopback.md), held by this description; 0 for a host one.
+    // A UDP socket with a name: its receive queue (core/net/inet_local_udp.c).
+    _Atomic uint32_t lo;
+    // A published port's listener: `lo` is its endpoint, which takes the instance's connections,
+    // and its host socket takes the host's (kernel_listener_queued).
+    uint8_t dual_listener;
     _Atomic uint8_t tcp_close; // peer FIN and deferred or consumed reset, visible to the readiness relay
     _Atomic uint8_t tcp_refusal; // guest loopback refusal and its disconnect state
     _Atomic uint8_t udp_shutdown; // guest direction bits, visible to the readiness relay
@@ -137,17 +143,14 @@ typedef struct {
     _Atomic uint32_t udp_lock;
     _Atomic uint32_t tcp_reservation_lock;
     uint64_t udp_sequence;
-    uint16_t udp_used[3];
+    uint16_t dns_used;
     uint16_t native_used; // highest description slot with a native binding
     uint16_t tcp_reservations_used;
     KernelSocketState records[KERNEL_OBJECTS];
     KernelTcpReservation tcp_reservations[KERNEL_OBJECTS];
     KernelUdpIngress ingress[KERNEL_OBJECTS];
-    KernelUdpDatagram small[KERNEL_UDP_SMALL_SLOTS];
-    KernelUdpDatagram large[KERNEL_UDP_LARGE_SLOTS];
+    // The DNS stand-in's replies; other datagrams queue on the transport (core/net/inet_local_udp.c).
     KernelUdpDatagram dns[KERNEL_UDP_DNS_SLOTS];
-    uint8_t small_data[KERNEL_UDP_SMALL_SLOTS][KERNEL_UDP_SMALL_PAYLOAD];
-    uint8_t large_data[KERNEL_UDP_LARGE_SLOTS][KERNEL_DNS_MESSAGE_MAX];
     uint8_t dns_data[KERNEL_UDP_DNS_SLOTS][KERNEL_DNS_MESSAGE_MAX];
 } KernelSharedSockets;
 
@@ -169,6 +172,14 @@ int64_t kernel_udp_read(struct Instance *instance, KernelObjectId id, KernelSock
                         void *bytes, size_t capacity, int peek, KernelTimespec *arrival);
 int kernel_udp_pending(struct Instance *instance, KernelObjectId id);
 void kernel_udp_reap(struct Instance *instance);
+
+// A published port's listener has two sources (refactor/38-loopback.md, section 6): its host socket,
+// which the readiness relay watches, and its endpoint of the instance's transport. A connection of
+// the instance queued on the endpoint makes it readable as a datagram does a UDP socket
+// (kernel_host_ready_input, and its `changed` wake point); an accept that emptied the queue
+// (`endpoint` no longer readable) takes that back.
+void kernel_listener_queued(struct Instance *instance, KernelObjectId listener);
+void kernel_listener_drained(struct Instance *instance, KernelObjectId listener, uint32_t endpoint);
 
 // The broker ends a dial (core/net/dialer.h): its result goes to the description's state, unless
 // the description or the attempt is not that one any more, and its waiters are woken.

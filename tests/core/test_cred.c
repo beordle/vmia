@@ -4,7 +4,7 @@
 
 #include "check.h"
 #include "core/task/cred.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/fd/owner.h"
 
 #include <string.h>

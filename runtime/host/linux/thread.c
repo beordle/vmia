@@ -2,7 +2,7 @@
 // (host/linux/engine.h).
 
 #include "engine.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>

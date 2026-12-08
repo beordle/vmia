@@ -5,7 +5,7 @@
 
 #include "check.h"
 #include "instance.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/net/netlink.h"
 
 #include <sys/socket.h>

@@ -3,7 +3,7 @@
 #include "core/fs/proc_mem.h"
 
 #include "core/abi_wire.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fd/shared_status.h"
 #include "core/task/ptrace.h"
 #include "core/task/remote.h"

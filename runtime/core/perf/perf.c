@@ -2,7 +2,7 @@
 
 #include "core/perf/perf.h"
 #include "abi/guest_abi.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "core/fd/fd_table.h"
 #include "core/fs/kernfs.h"

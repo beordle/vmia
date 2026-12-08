@@ -1,7 +1,7 @@
 // The broker's dials through the proxy (dialer.h).
 
 #include "core/net/dialer.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/instance/broker.h"
 
 #include <string.h>

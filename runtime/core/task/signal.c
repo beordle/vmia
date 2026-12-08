@@ -1,5 +1,5 @@
 #include "core/task/signal.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/types.h"
 
 #include <string.h>

@@ -5,7 +5,7 @@
 
 #include "abi/aarch64/context.h"
 #include "engine/shadow/aarch64.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 
 #include <stdint.h>
 

@@ -1,6 +1,6 @@
 #include "core/task/pidfd.h"
 #include "core/abi_wire.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "core/fs/kernfs.h"
 #include "core/instance/instance.h"

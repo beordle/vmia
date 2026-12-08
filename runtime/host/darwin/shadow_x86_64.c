@@ -22,7 +22,7 @@
 
 #include "abi/guest_abi.h"
 #include "arch/x86_64/shadow_abi.h"
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/event/kernel_lock.h"
 #include "core/host.h"
 #include "core/task/sys_signal.h"

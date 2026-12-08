@@ -12,7 +12,7 @@
 #include "core/instance/broker.h"
 #include "core/instance/broker_role.h"
 #include "core/net/socket.h"
-#include "../../core/errno_map.h"
+#include "host/win32/errno_map.h"
 
 #include <bcrypt.h>
 #include <sddl.h>

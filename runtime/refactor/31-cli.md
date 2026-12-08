@@ -95,6 +95,7 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 | --- | --- | --- |
 | `--name NAME` | 给实例起名，使它能被 `exec`/`snapshot`/`stop` 找到 | Windows `--control NAME`，Linux `ELFRUN_CONTROL`，macOS 控制 socket 路径 |
 | `-i`、`-t`、`-d`、`--rm` | 标准输入、终端、后台、结束后删除可写层 | macOS `vmia run` |
+| `--tty-size COLSxROWS` | `-t` 给的终端由 vmia 自己造时（wasm 宿主的控制台，39-terminals 第 4 节）它的大小，默认 80x24；终端是调用者自己的时（Linux、macOS、Windows）忽略，大小就是那个终端的 | 新增 |
 | `--root DIR[:ro\|:immutable]` | 宿主目录作根 | `ELFRUN_ROOT`、`ELFRUN_ROOT_CACHE`、`--mount /=DIR` |
 | `--upper DIR` | 根之上的可写层 | `ELFRUN_ROOT_UPPER`、`--rootfs-upper` |
 | `-v HOST:GUEST[:ro\|:rw\|:immutable]` | 挂载宿主目录 | `--mount /GUEST=HOST`、macOS `-v` |
@@ -240,7 +241,7 @@ $VMIA_HOME/
 - Linux 的产物是 `vmia`（`cli/main.c` 解析，`worker/linux_x86_64.c` 实现 `core/instance/launch.h` 的 `instance_run(const RunSpec *)`）。worker 不再从环境变量读任何设置（只在 `VMIA_HOME` 没有设时用 `HOME` 求默认的状态目录）；`run`、`restore`、`snapshot`、`stop`、`ps`、`device` 可用，`-v` 在 Linux 上是新实现的。`rm`、镜像、`-d`、`--gui` 报"此宿主上还没有"并以 125 退出。`exec`（5.1）和 `shell`（2.1）后来实现了。
 - 控制通道的协议在 `core/instance/control.{h,c}`（单元测试 `tests/core/test_control.c`），Linux 的传输在 `host/linux/control.{h,c}`：`$VMIA_HOME/run/NAME` 下的 Unix socket。快照经通道流回客户端，由客户端写 `FILE.partial`、`fsync`、改名发布，实例从不替客户端打开宿主路径。FIFO 和 `ELFRUN_CONTROL` 已删除。
 - **名字和端点归 broker。** 实例在有任何进程之前先占名字，broker 持有监听 socket，在自己的 `poll` 循环里收客户端的命令行（从不等某个客户端：不说话的客户端只占一个位置），实例结束时删掉 socket。`stop` 由 broker 自己执行，所以不管 guest 在做什么都能结束实例。其余命令（快照、设备）连同连接一起经一对 socket 交给实例的第一个进程（`linux_control_hand`/`linux_control_take`，协议上是 `kernel_control_serve_command`）：今天只有它能冻结 guest。`vmia ps` 列出 `$VMIA_HOME/run` 里有应答的名字，并清掉死实例留下的 socket。
-- 调试开关在各自的层里登记（`x86_shadow_debug_options`、`linux_shadow_debug_options`、`linux_syscall_filter_debug_options`、`host_file_debug_options`、worker 的 `test-hooks`），`vmia run --debug help` 列出全部。
+- 调试开关在各自的层里登记（`x86_shadow_debug_options`、`linux_shadow_debug_options`、`linux_interp_debug_options`（`interp`、`interp-stats`，37 第 9 节）、`linux_syscall_filter_debug_options`、`host_file_debug_options`、worker 的 `test-hooks`），`vmia run --debug help` 列出全部。
 - 测试、性能和应用脚本、CI 全部改用新命令行；测试自己的变量改名为 `VMIA_TEST_ROOTFS`、`SMOKE_TEST_HOOKS`、`LINUX_TEST_NO_SHARE`。guest 的主机名从 `elfrun` 改为 `vmia`。
 
 **第 2 步的后一半还没做：**

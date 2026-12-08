@@ -11,7 +11,7 @@
 #include "dir_fs.h"
 #include "fork.h"
 #include "snapshot.h"
-#include "../../core/errno_map.h"
+#include "core/linux_errno.h"
 #include "../../core/instance/launch.h"
 #include "../../core/net/dns.h"
 #include "../../core/net/egress.h"

@@ -18,7 +18,7 @@
 #include "core/task/inprocess.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
-#include "../core/errno_map.h"
+#include "host/posix/errno_map.h"
 
 #include <errno.h>
 #include <fcntl.h>

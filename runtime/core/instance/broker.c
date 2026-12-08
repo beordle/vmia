@@ -3,7 +3,7 @@
 
 #include "core/instance/broker.h"
 #include "core/instance/object.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 
 #include <string.h>
 

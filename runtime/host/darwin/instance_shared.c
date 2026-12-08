@@ -3,7 +3,7 @@
 #include "instance_jobs.h"
 #include "../posix/host_events.h"
 #include "../posix/ipc.h"
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/host_memory.h"
 #include "core/net/dialer.h"
 

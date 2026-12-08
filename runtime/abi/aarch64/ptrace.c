@@ -2,7 +2,7 @@
 // has them: NT_PRSTATUS is struct user_pt_regs, NT_PRFPREG struct user_fpsimd_state.
 
 #include "abi/aarch64/ptrace.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 
 #include <string.h>
 

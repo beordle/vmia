@@ -1,7 +1,7 @@
 // The instance's table of names and the addresses it gave them (dns_map.h).
 
 #include "dns_map.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 
 #include <ctype.h>
 #include <string.h>

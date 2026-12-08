@@ -6,7 +6,7 @@
 #include "process.h"
 #include "proxy_fs.h"
 #include "tty_mode.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/fd/files.h"
 #include "core/task/sys_process.h"
 #include "../posix/host_file.h"

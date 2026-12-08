@@ -3,7 +3,7 @@
 // whose holder died), and the table as bytes: copied away and back, and shared by real processes.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/instance/process_table.h"
 
 #include <linux/futex.h>
@@ -614,8 +614,9 @@ static void check_terminal_signals(void) {
 }
 
 // Signals queued for a process (kernel_ptable_queue_signal): a standard one once, a real-time one
-// each time, and a SIGCONT cancels the stops still on their way, as Linux decides when it is sent;
-// a stop keeps the SIGCONT before it, which continues the process only as it is taken.
+// each time, in the order they were sent. A SIGCONT cancels the stops still on their way, as Linux
+// decides when it is sent; a stop keeps the SIGCONT before it, which continues the process as it
+// arrives (the receiver drops its delivery: core/task/sys_signal.c, stale_continue).
 static void check_queued_signals(void) {
     KernelProcessTable table;
     KernelPidTable *records = new_table(&table, NULL);
@@ -640,7 +641,7 @@ static void check_queued_signals(void) {
         CHECK_EQ(info.ssi_signo, expected[i]);
     }
     CHECK(!kernel_ptable_take_signal(&table, child, &tid, &info));
-    // Taken, a stop is no longer cancelled: the next SIGCONT is queued, and the list is whole again.
+    // Taken, a stop is no longer on its way: the next SIGCONT is queued, and the list is whole again.
     CHECK_EQ(kernel_ptable_queue_signal(&table, child, 0, &cont), 0);
     CHECK_EQ(kernel_ptable_queue_signal(&table, child, 0, &usr1), 0);
     CHECK(kernel_ptable_take_signal(&table, child, &tid, &info));

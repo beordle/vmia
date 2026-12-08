@@ -1,7 +1,7 @@
 // mount(2) and umount2(2) (core/fs/sys_mount.h).
 
 #include "core/fs/sys_mount.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/instance/instance.h"
 #include "core/fs/mount_space.h"
 #include "core/task/sys_cred.h"

@@ -1,7 +1,7 @@
 #include "core/task/seccomp.h"
 #include "core/task/observe.h"
 #include "abi/guest_abi.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
