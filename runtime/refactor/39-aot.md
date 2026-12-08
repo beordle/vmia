@@ -272,7 +272,7 @@ profile 只来自开发者自己录制的负载（32 第 8 节决定 5），不�
 说它停在 shell 的第一个时间片里、模块实例化之后；`?preload=off` 时 shell 启动是解释器跑完的，一输入
 命令就刷新。所以是映像里的代码在跑时把 WebContent 进程弄死了。
 
-`tests/web/wasm-probe/` 一项一项试，崩了就记下、刷新后接着试下一项。在 Worker 里：`return_call` 调自己、
+探针页（`runtime/embed/web/probe/`，`build_web.sh` 放在页面旁的 `probe/`，部署后是 `https://wisp.me/probe/`）一项一项试，崩了就记下、刷新后接着试下一项。在 Worker 里：`return_call` 调自己、
 同一实例里的 `return_call_indirect`、两个实例之间普通的 `call_indirect` 都没事；**两个实例之间的
 `return_call_indirect`，2 层就崩**（与深度无关）。页面主线程上普通调用 4096 层是干净的 `RangeError`。
 映像的块跳到另一个模块的块正是这个：查跳转缓存，`return_call_indirect` 到别的模块（别的实例）的函数。

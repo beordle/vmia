@@ -1,4 +1,4 @@
-<!-- tests/web/wasm-probe: which WebAssembly calls a browser dies on (runtime/refactor/39-aot.md, section 10.7). Serve the directory with any static server (node runtime/embed/web/serve.mjs tests/web/wasm-probe) and open probe.html; ?reset starts over. -->
+<!-- The probe: which WebAssembly calls a browser dies on (runtime/refactor/39-aot.md, section 10.7). build_web.sh puts it at probe/ beside the page; ?reset starts over. -->
 <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>wasm probe</title><body style="font:14px monospace;background:#111;color:#ddd;white-space:pre-wrap"><div id="out"></div>
 <script type="module">
@@ -25,7 +25,7 @@ const report = where => r => {
 };
 const done = where => Object.keys(state.results).filter(k => k.startsWith(where + ': ')).map(k => k.slice(where.length + 2));
 await new Promise(r => setTimeout(r, 300));
-const worker = new Worker('probe-worker.mjs', {type: 'module'});
+const worker = new Worker('worker.mjs', {type: 'module'});
 worker.onerror = e => say(`worker error: ${e.message}`, '#f66');
 await new Promise(resolve => { worker.onmessage = ({data}) => data.done ? resolve() : report('worker')(data); worker.postMessage(done('worker')); });
 await run(report('page'), name => done('page').includes(name));
