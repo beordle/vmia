@@ -2537,6 +2537,7 @@ int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, 
             entitlements->size = source->size;
             entitlements->has_cdhash = source->has_cdhash;
             memcpy(entitlements->cdhash, source->cdhash, sizeof(entitlements->cdhash));
+            memcpy(entitlements->identity, source->identity, sizeof(entitlements->identity));
             memcpy(entitlements->bytes, source->bytes, source->size);
             result = 0;
         }
@@ -2641,7 +2642,8 @@ int kernel_ptable_prepare_darwin_exec(KernelProcessTable *table, int32_t pid, in
 }
 
 void kernel_ptable_finish_darwin_exec(KernelProcessTable *table, int32_t pid, uint16_t release_policy,
-                                     const void *entitlements, uint32_t size, const uint8_t *cdhash) {
+                                     const void *entitlements, uint32_t size, const uint8_t *cdhash,
+                                     const char *identity) {
     if (!table) return;
     lock(table);
     KernelPidRecord *process = live_process(table->records, pid);
@@ -2654,6 +2656,12 @@ void kernel_ptable_finish_darwin_exec(KernelProcessTable *table, int32_t pid, ui
         record->has_cdhash = cdhash != NULL;
         if (cdhash) memcpy(record->cdhash, cdhash, sizeof(record->cdhash));
         else memset(record->cdhash, 0, sizeof(record->cdhash));
+        memset(record->identity, 0, sizeof(record->identity));
+        if (identity && identity[0]) {
+            size_t len = strlen(identity);
+            if (len >= sizeof(record->identity)) len = sizeof(record->identity) - 1;
+            memcpy(record->identity, identity, len);
+        }
         if (size && size <= sizeof(record->bytes)) memcpy(record->bytes, entitlements, size);
     }
     unlock(table);

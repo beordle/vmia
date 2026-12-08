@@ -566,7 +566,8 @@ static const char *install_program_impl(DarwinGuestSpace *space, const KernelPro
         const void *entitlements = entitlement_size ? image->exec.contents.data + signature->der_entitlements_offset : NULL;
         kernel_ptable_finish_darwin_exec(kernel_cred_table(process), process->pid, image->exec.darwin_release_policy,
                                          entitlements, entitlement_size,
-                                         signature->has_cdhash ? signature->cdhash : NULL);
+                                         signature->has_cdhash ? signature->cdhash : NULL,
+                                         signature->identity[0] ? signature->identity : NULL);
         if (engine.darwin_image) {
             process->darwin.storage_folders = image->darwin_storage_folders;
             if (image->darwin_platform_exec)
