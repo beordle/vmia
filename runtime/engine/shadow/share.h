@@ -195,20 +195,37 @@ static inline ShadowShareRegionKey shadow_share_content_key(const ShadowContentI
     return key;
 }
 
-// Which engine made a translation (ShadowShareFingerprint.arch).
-enum { SHADOW_SHARE_X86_64 = 1, SHADOW_SHARE_AARCH64 = 2 };
+// Which translator made a translation (refactor/39-aot.md, section 2): its kind and the guest's and
+// the target's architectures, as four bytes, least significant first: the guest, the target (0: the
+// guest's own, a translator of one instruction set), the kind, 0. A shadow translator's (kind 0,
+// target 0) is the number of its engine, as the fingerprint's first versions had it, so that the
+// instance's index, the persistent cache and the images made ahead of time keep their bytes.
+enum { SHADOW_ARCH_X86_64 = 1, SHADOW_ARCH_AARCH64 = 2, SHADOW_ARCH_WASM32 = 3 };
+enum {
+    SHADOW_TRANSLATOR_SHADOW = 0,   // the guest's code on its own instruction set, rewritten (shadow engines)
+    SHADOW_TRANSLATOR_IR = 1,       // a front end to the IR (arch/ir/ir.h), a back end of the target's
+    SHADOW_TRANSLATOR_THREADED = 2, // arrays of the threaded tier (refactor/32-no-jit.md, section 4.4)
+};
+static inline uint32_t shadow_translator_id(unsigned kind, unsigned guest, unsigned target) {
+    return (uint32_t)(guest & 0xff) | (uint32_t)(target == guest ? 0 : target & 0xff) << 8 | (uint32_t)(kind & 0xff) << 16;
+}
+static inline unsigned shadow_translator_kind(uint32_t id) { return (id >> 16) & 0xff; }
+static inline unsigned shadow_translator_guest(uint32_t id) { return id & 0xff; }
+static inline unsigned shadow_translator_target(uint32_t id) { return (id >> 8) & 0xff ? (id >> 8) & 0xff : id & 0xff; }
+// The shadow engines' translators.
+enum { SHADOW_SHARE_X86_64 = SHADOW_ARCH_X86_64, SHADOW_SHARE_AARCH64 = SHADOW_ARCH_AARCH64 };
 enum { SHADOW_SHARE_ENGINE_BYTES = 160 };
 
 // Everything a translation depends on but its bytes and its address (refactor/27-shared-translations.md,
-// section 9, item 9): the engine and its translator's version, the guest window code is translated
+// section 9, item 9): the translator and its version, the guest window code is translated
 // for, whether it is position independent (it runs in every view of the banks) and whether it was
 // made ahead of time (nothing writes it once placed: refactor/32-no-jit.md), the CPU baseline the
 // guest is held to, and the engine's own options in `engine`, which it lays out as it likes. Zeroed
 // before it is filled, so that two compare whole.
 typedef struct {
     uint32_t format;  // SHADOW_SHARE_FORMAT
-    uint32_t arch;    // SHADOW_SHARE_X86_64, SHADOW_SHARE_AARCH64
-    uint32_t version; // the engine's translator's: a translator that emits other code has another
+    uint32_t translator_id; // shadow_translator_id: SHADOW_SHARE_X86_64, SHADOW_SHARE_AARCH64 for the shadow engines
+    uint32_t version;       // the translator's: a translator that emits other code has another
     // The guest window's kind and chunk size, as the engine numbers them (0: none).
     uint8_t window, window_shift;
     uint8_t position_independent, ahead_of_time;

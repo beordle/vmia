@@ -1,7 +1,7 @@
 // Linux advisory file locks: lock sets, and the locks that core/ keeps (file_lock.h).
 
 #include "core/fd/file_lock.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "core/instance/instance.h"
 #include "core/task/task.h"
@@ -228,6 +228,20 @@ int kernel_file_lock(KernelFileId file, const void *owner, int is_flock, KernelL
             break;
         }
         if (result != -LINUX_EAGAIN || mode == KERNEL_LOCK_TRY) break;
+        // Where the call may, it parks (core/event/park.h) on the table's queue, subscribed before
+        // the table is let go so that no change is missed, and asks again when it runs again.
+        KernelTask *task = kernel_current;
+        if (kernel_park_may(task)) {
+            KernelParkWait *wait = kernel_park_reserve(task, 1);
+            if (!wait) {
+                result = -LINUX_ENOMEM;
+                break;
+            }
+            wait->queue = &table.waiters;
+            kernel_wq_add(&table.waiters, &wait->waiter);
+            result = (int)kernel_park_hold(task, 1, 0, NULL, -1);
+            break;
+        }
         // Wait for a change, subscribed before the table is let go so that none is missed.
         if (!waiting) kernel_blocker_init(&blocker);
         waiting = 1;
@@ -304,6 +318,30 @@ static KernelLockRecord *record_posix_wait(KernelInstanceLocks *locks, const Ker
     return wait;
 }
 
+// The parked wait of an instance's lock (core/event/park.h): the watch of the table's changes its
+// waiter is on, and the record of a POSIX lock's wait that deadlock detection reads, both the
+// park's until the wait ends. The record is the instance's, and goes in the process that made it
+// (`process`): the child of a fork lets go of the other threads' parked waits, and one of them is
+// still the parent's.
+typedef struct {
+    KernelWakeWatch watch;
+    Instance *instance;
+    KernelLockRecord *posix_wait;
+    int32_t process;
+} ParkedLock;
+
+static void unpark_lock(void *object) {
+    ParkedLock *parked = object;
+    if (parked->posix_wait && parked->process == parked->instance->processes->self) {
+        KernelInstanceLocks *locks = parked->instance->file_locks;
+        kernel_ptable_lock_word(parked->instance->processes, &locks->lock);
+        parked->posix_wait->pid = 0;
+        kernel_ptable_unlock_word(&locks->lock);
+    }
+    kernel_wake_unwatch(parked->instance->wake, &parked->watch);
+    free(parked);
+}
+
 int kernel_instance_file_lock(Instance *instance, const KernelLockRecord *request,
                               KernelLockMode mode, int type, KernelLockRecord *conflict,
                               const KernelBlockHooks *block) {
@@ -316,9 +354,11 @@ int kernel_instance_file_lock(Instance *instance, const KernelLockRecord *reques
     int track_posix = mode == KERNEL_LOCK_WAIT && request->kind == KERNEL_LOCK_POSIX;
     int waiting = 0;
     int result;
+    KernelTask *task = kernel_current;
+    KernelParkWait *parked = NULL;
     for (;;) {
         if (waiting) {
-            kernel_blocker_reset(&blocker);
+            kernel_blocker_reset(parked ? kernel_park_blocker(task) : &blocker);
             kernel_wake_arm(instance->wake, &locks->changed);
         }
         kernel_ptable_lock_word(instance->processes, &locks->lock);
@@ -338,6 +378,35 @@ int kernel_instance_file_lock(Instance *instance, const KernelLockRecord *reques
         kernel_ptable_unlock_word(&locks->lock);
         if (changed) kernel_wake_notify(instance->wake, &locks->changed, GUEST_EVENT_IN);
         if (result != -LINUX_EAGAIN || mode != KERNEL_LOCK_WAIT) break;
+        // Where the call may, it parks (core/event/park.h): subscribed, it looks once more, then
+        // hands the watch and the record of its wait to the park.
+        if (!waiting && kernel_park_may(task)) {
+            ParkedLock *lock = calloc(1, sizeof(*lock));
+            parked = lock ? kernel_park_reserve(task, 1) : NULL;
+            if (!parked) {
+                free(lock);
+                result = -LINUX_ENOMEM;
+                break;
+            }
+            lock->instance = instance;
+            lock->process = instance->processes->self;
+            kernel_wake_watch(instance->wake, &lock->watch, &locks->changed);
+            *parked = (KernelParkWait){.waiter = parked->waiter, .queue = &lock->watch.queue, .kept = lock,
+                                       .release = unpark_lock};
+            parked->waiter.interest_mask = GUEST_EVENT_IN;
+            kernel_wq_add(&lock->watch.queue, &parked->waiter);
+            waiting = 1;
+            continue;
+        }
+        if (parked) {
+            result = (int)kernel_park_hold(task, 1, 0, NULL, -1);
+            if (result == KERNEL_PARK) {
+                ((ParkedLock *)parked->kept)->posix_wait = posix_wait;
+                posix_wait = NULL;
+                parked = NULL;
+            }
+            break;
+        }
         if (!waiting) {
             kernel_blocker_init(&blocker);
             kernel_wake_watch(instance->wake, &watch, &locks->changed);
@@ -355,7 +424,9 @@ int kernel_instance_file_lock(Instance *instance, const KernelLockRecord *reques
         posix_wait->pid = 0;
         kernel_ptable_unlock_word(&locks->lock);
     }
-    if (waiting) {
+    // Not parked after all (ready, or an error): the watch goes as the wait's would.
+    if (parked) kernel_park_drop(parked, 1);
+    else if (waiting && result != KERNEL_PARK) {
         kernel_wq_remove(&watch.queue, &waiter);
         kernel_wake_unwatch(instance->wake, &watch);
         kernel_blocker_destroy(&blocker);

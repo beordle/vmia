@@ -135,6 +135,9 @@ typedef struct {
     int initialized;
     // Where its shared keys wait (kernel_futex_share); NULL: every key is private.
     KernelFutexShared *shared;
+    // Counts the forks this table was reset after: a parked waiter of the parent's
+    // (core/event/park.h) that its child's copy releases is on no queue of the child's.
+    uint32_t epoch;
 } KernelFutexTable;
 
 // Optional hooks for callers that hold an outer lock (e.g. process/memory lock)

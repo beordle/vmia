@@ -1,5 +1,5 @@
 #include "program.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/mm/mm.h"
 #include "core/fd/sys_file.h"
 #include "core/task/vdso.h"

@@ -1,7 +1,7 @@
 // A host directory as the guest sees it, on every host (hostfs.h).
 
 #include "core/fs/hostfs.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/event/shared_pipe.h"
 #include "core/instance/instance.h"
 #include "core/task/cred.h"

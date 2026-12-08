@@ -7,7 +7,7 @@
 // mremap maps, copies and unmaps instead).
 
 #include "window_memory.h"
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/instance/object.h"
 
 #include <errno.h>

@@ -392,7 +392,7 @@ strace 显示每个新线程在 `gettid` 和 `sigaltstack` 之间有约 221 µs 
 
 打开方式是调试开关 `vmia run --debug window=linear[:GIB]|chunked[:ARENA_GIB[:SHIFT]]` 和 `--debug window-fork=host|inprocess`（起初是 `ELFRUN_WINDOW`、`ELFRUN_WINDOW_SIZE`、`ELFRUN_WINDOW_ARENA`、`ELFRUN_WINDOW_SHIFT`、`ELFRUN_WINDOW_FORK` 几个环境变量，按 [31-cli.md](31-cli.md) 收成了开关；现在每个宿主都是这两个开关，见第 16 节开头的"开关"）。`linear` 是第 13 节的线性窗口，可以给大小（GiB，4 的倍数，默认 64；AArch64 上 4 是 4 GiB 模式）；`chunked` 是第 14 节的分块窗口，可以给 arena 的大小（GiB，默认 64）和块大小（2 的幂，21 到 40，默认 30）。两种都能跑 Alpine 的 musl busybox 和 glibc 的程序。
 
-目标变了：单进程最终是为 iOS arm64（不能 fork、不能建进程）准备的。先在 Linux x86-64 上把窗口这条路走通，验证的东西（契约、内存提供者、引擎边界、worker 的指针换算）大部分和架构无关，arm64 只换翻译器那一层。实现是实验性的、默认关闭，普通模式的翻译输出逐字节不变（`tests/arch/x86_64/test_digest.c`）。
+目标变了：单进程最终是为 iOS arm64（不能 fork、不能建进程）准备的。浏览器和其他 wasm 运行时是另一个提供者（每个进程一块 wasm 内存，默认恒等映射，需要时升档为本节的分块窗口），见 [34-wasm.md](34-wasm.md)。先在 Linux x86-64 上把窗口这条路走通，验证的东西（契约、内存提供者、引擎边界、worker 的指针换算）大部分和架构无关，arm64 只换翻译器那一层。实现是实验性的、默认关闭，普通模式的翻译输出逐字节不变（`tests/arch/x86_64/test_digest.c`）。
 
 两个架构共用的部分：
 

@@ -54,6 +54,7 @@ host/linux/broker.c role instance  the instance broker role (core/instance/broke
 host/linux/broker.c stop_host host  how the in-process broker stops its host process as a job
 host/linux/broker.c watch host  this process's connection to the instance's broker
 host/linux/host_process.c keeper host  the keeper of this host process's address space, which the instance knows by host pid (KernelKeepers)
+host/linux/interp_x86_64.c engine host  the interpreter engine's settings
 host/linux/leak_check.c forked_stack host  the stack of the thread that forked, for the child's leak scan
 host/linux/leak_check.c forked_stack_end host  its end
 host/linux/leak_check.c forked_thread host  the thread that forked
@@ -93,6 +94,7 @@ third_party/mbedtls/library/psa_crypto.c psa_interruptible_max_ops host  Mbed TL
 third_party/mbedtls/library/psa_crypto_slot_management.c global_data host  Mbed TLS: PSA's key slots, a fetch's
 third_party/mbedtls/library/ssl_ciphersuites.c supported_ciphersuites host  Mbed TLS: its list of cipher suites, made once
 third_party/mbedtls/library/ssl_ciphersuites.c supported_init host  Mbed TLS: that its list of cipher suites was made
+third_party/softfloat3/s_mulAddF128.c zero256 host  SoftFloat's 256-bit zero, never written (its subtraction takes no const)
 third_party/zstd/zstd_decoder.c g_debuglevel host  zstd's debugging level (upstream's lib/common/debug.c), which vmia never changes
 worker/linux_x86_64.c guest_isa instance  the instruction set the guest is held to
 worker/linux_x86_64.c host_words host  futex words of host memory

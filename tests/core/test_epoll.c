@@ -4,7 +4,7 @@
 #include "instance.h"
 #include "core/event/epoll.h"
 #include "core/event/host_ready.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/event/pipe.h"
 #include "core/fd/files.h"
 #include "core/fs/tmpfs.h"

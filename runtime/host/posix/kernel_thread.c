@@ -1,5 +1,5 @@
 #include "host/posix/kernel_thread.h"
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 
 #include <pthread.h>
 #include <signal.h>

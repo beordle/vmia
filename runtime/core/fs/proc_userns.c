@@ -1,6 +1,6 @@
 #include "core/fs/proc_userns.h"
 #include "core/abi_wire.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/instance/process_table.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"

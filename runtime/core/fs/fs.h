@@ -13,8 +13,10 @@ enum { KERNEL_PATH_MAX = 4096 };
 // A directory inside one file system. The file system decides what the fields mean (a host
 // directory descriptor, an in-memory node). Nodes the mount table holds are borrowed; a node a
 // file system returns from node_of is owned and given back with node_release.
+// The handle is 64 bits on every host, a 32-bit one (wasm32) too: a file system may keep a pointer
+// in it (through uintptr_t) or a number of its own (tmpfs: a generation and an index).
 typedef struct {
-    uintptr_t handle;
+    uint64_t handle;
     uint32_t aux;
 } KernelFsNode;
 

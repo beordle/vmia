@@ -1,5 +1,5 @@
 #include "threads.h"
-#include "../../core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "core/task/sys_signal.h"
 #include "core/task/sys_task.h"
 #include "core/task/seccomp.h"

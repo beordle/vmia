@@ -7,7 +7,7 @@
 # A line "target NAME: SECTION..." names what one program (or one set of tests) builds: build
 # scripts ask for targets (runtime_target_sources), and say how to compile, the manifest what.
 
-target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 shadow-common shadow-share shadow-x86_64 linux-x86_64 host-linux-leak-check cli cli-main archive fetch fetch-linux
+target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 ir ir-x86_64 softfloat3 shadow-common shadow-share shadow-x86_64 linux-x86_64 host-linux-leak-check cli cli-main archive fetch fetch-linux
 target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-share shadow-x86_64 windows-common windows-x64 cli cli-main archive fetch
 target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot windows-common windows-arm64 cli cli-main archive fetch
 target darwin-worker: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot darwin-guest darwin-aarch64 macos-worker
@@ -27,16 +27,22 @@ target darwin-x86_64-compat: macos-x86_64-compat
 
 # Tests: tests/linux (the instance broker, the system call filter), tests/windows (the Windows host
 # layer), tests/arch (each translator with the CPU model it shows the guest).
+# vmia.wasm (tools/build_wasm.sh): core/ with the WebAssembly host, the IR and its x86-64 front end
+# (refactor/37-ir.md), the worker that runs every guest process in one wasm instance, and the
+# command line an embedder steps (runtime/embed/js/; refactor/34-wasm.md, M2).
+target wasm32-x86_64-worker: core abi host-wasm abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode aot-image aot-x86_64-wasm wasm-x86_64 cli cli-embed
+# tests/wasm/ir_diff.sh: the IR's WebAssembly back end against the interpreter, in Node.
+target wasm32-ir-tests: abi ir ir-x86_64 softfloat3 x86_64-decode wasm-test-support
 target linux-host-tests: core abi host-linux host-linux-services abi-x86_64
 target win32-host-tests: core abi host-win32 host-win32-services abi-x86_64
-target arch-x86_64-tests: arch-x86_64 abi shadow-common test-support
+target arch-x86_64-tests: arch-x86_64 ir ir-x86_64 softfloat3 abi shadow-common test-support
 target arch-aarch64-tests: arch-aarch64 abi shadow-common shadow-aarch64-aot test-support
 # tests/arch/aarch64/guest_*.c: the translator and the threaded tier, on an aarch64 CPU.
 target arch-aarch64-guest-tests: arch-aarch64 arch-aarch64-threaded abi shadow-common shadow-aarch64-aot test-support
 # tests/leak: the fork probe of the leak checks' own instrument (tests/leak/fork_probe.c).
 target leak-check-probe: host-linux-leak-check
-# tools/aot_build.sh: images of AArch64 translations made ahead of time (refactor/32-no-jit.md, M5).
-target aarch64-aot-build: arch-aarch64 abi shadow-common shadow-aarch64-aot aot-build-tool
+# tools/aot_build.sh: translations made ahead of time, by every translator (refactor/39-aot.md).
+target aot-build: arch-aarch64 abi shadow-common shadow-aarch64-aot ir ir-x86_64 softfloat3 x86_64-decode aot-x86_64-wasm aot-build-tool
 target arch-aarch64-engine-tests: arch-aarch64 arch-aarch64-threaded abi shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot engine-test-support
 # tests/cli: the command line's syntax with the parts of core/ it fills in, and no host.
 target cli-tests: cli cli-test-support
@@ -56,6 +62,7 @@ core/task/timer.c
 core/snapshot/snapshot.c
 core/snapshot/session_format.c
 core/snapshot/snapshot_process_table.c
+core/sched/sched.c
 core/event/kernel_lock.c
 core/syscall_table.c
 core/task/vdso.c
@@ -64,8 +71,11 @@ core/event/waiter.c
 core/event/wake.c
 core/perf/perf.c
 core/event/host_ready.c
+core/event/park.c
 core/event/pipe.c
 core/event/shared_pipe.c
+core/tty/line.c
+core/tty/pty.c
 core/event/epoll.c
 core/mm/mm.c
 core/task/image.c
@@ -107,9 +117,17 @@ core/fs/overlayfs.c
 core/net/netlink.c
 core/net/identity.c
 core/net/loopback.c
+core/net/transport.c
+core/net/transport_wait.c
+core/net/inet_local.c
+core/net/inet_local_socket.c
+core/net/inet_local_udp.c
 core/net/unix.c
 core/net/unix_socket.c
 core/net/sockopt.c
+# TCP and UDP over the host's sockets: Linux's semantics here, the host's primitives behind
+# core/net/host_net.h (host/posix/host_net.c, host/win32/host_net.c; refactor/06-hosts.md 6.1).
+core/net/socket.c
 core/fd/fd_table.c
 core/fd/file_lock.c
 core/fd/files.c
@@ -130,7 +148,6 @@ core/fd/fasync.c
 core/instance/lease.c
 core/fd/file_io.c
 core/fd/fd_events.c
-core/net/socket.c
 core/net/socket_state.c
 core/instance/process_table.c
 core/task/cred.c
@@ -167,6 +184,10 @@ abi/signal_layout.c
 include host/posix
 core/util/sha256.c
 
+# What a test built for wasm32 needs beyond the sections it tests (tests/wasm/ir_diff.sh).
+[wasm-test-support]
+include host/wasm
+
 # What a test of a whole shadow engine needs of core/ (tests/arch/aarch64/engine_*.c); the rest of
 # what the engine calls, the test provides.
 [engine-test-support]
@@ -196,7 +217,7 @@ include host/posix
 host/darwin/host_sync.c
 host/posix/kernel_thread.c
 host/posix/host_memory.c
-host/posix/host_socket.c
+host/posix/host_net.c
 host/posix/poll_wait.c
 host/posix/waiting_call.c
 
@@ -206,7 +227,7 @@ host/linux/host_sync.c
 host/posix/kernel_thread.c
 host/linux/host_wake.c
 host/posix/host_memory.c
-host/posix/host_socket.c
+host/posix/host_net.c
 host/posix/poll_wait.c
 host/posix/waiting_call.c
 host/posix/host_file.c
@@ -217,11 +238,22 @@ host/linux/unnamed.c
 host/posix/ipc.c
 host/posix/dialer_host.c
 
+[host-wasm]
+include host/wasm
+host/wasm/host_sync.c
+host/wasm/memory.c
+host/wasm/host_net.c
+host/wasm/wake.c
+host/wasm/events.c
+host/wasm/guest_stdio.c
+host/wasm/host_memory.c
+host/wasm/host_system.c
+
 [host-win32]
 include host/win32
 host/win32/host_sync.c
 host/win32/host_memory.c
-host/win32/host_socket.c
+host/win32/host_net.c
 
 # A host's services that need no engine, which its tests (tests/linux, tests/windows) build with
 # core/ alone: the instance broker (and the audio it serves), host processes, files, pipes, threads
@@ -291,6 +323,116 @@ worker/darwin_x86_64.c
 host/darwin/program_x86_64.c
 host/darwin/memory_x86_64.c
 host/darwin/shadow_x86_64.c
+
+# The IR, its checker, optimizer and interpreter (refactor/37-ir.md): no host, no guest.
+[ir]
+arch/ir/ir.c
+arch/ir/ir_check.c
+arch/ir/ir_interp.c
+arch/ir/ir_print.c
+arch/ir/opt.c
+arch/ir/wasm.c
+
+# The x86-64 front end of the IR: the guest's state, the lifter and what SSE and the x87 compute.
+[ir-x86_64]
+arch/x86_64/cpu_state.c
+arch/x86_64/lift.c
+arch/x86_64/lift_sse.c
+arch/x86_64/lift_x87.c
+arch/x86_64/sse.c
+arch/x86_64/x87.c
+arch/x86_64/x87_math.c
+
+# Berkeley SoftFloat 3e, the part the x87 uses (refactor/37-ir.md, "x87"): the 80-bit extended
+# format, binary128 for the transcendental functions, and their conversions. Every target of the
+# x86-64 IR front end has it.
+[softfloat3]
+third_party/softfloat3/extF80_add.c
+third_party/softfloat3/extF80_div.c
+third_party/softfloat3/extF80_mul.c
+third_party/softfloat3/extF80_roundToInt.c
+third_party/softfloat3/extF80_sqrt.c
+third_party/softfloat3/extF80_sub.c
+third_party/softfloat3/extF80_to_f128.c
+third_party/softfloat3/extF80_to_f32.c
+third_party/softfloat3/extF80_to_f64.c
+third_party/softfloat3/extF80_to_i32.c
+third_party/softfloat3/extF80_to_i32_r_minMag.c
+third_party/softfloat3/extF80_to_i64.c
+third_party/softfloat3/extF80_to_i64_r_minMag.c
+third_party/softfloat3/f128_add.c
+third_party/softfloat3/f128_div.c
+third_party/softfloat3/f128_le.c
+third_party/softfloat3/f128_lt.c
+third_party/softfloat3/f128_mul.c
+third_party/softfloat3/f128_mulAdd.c
+third_party/softfloat3/f128_roundToInt.c
+third_party/softfloat3/f128_sqrt.c
+third_party/softfloat3/f128_sub.c
+third_party/softfloat3/f128_to_extF80.c
+third_party/softfloat3/f128_to_i64.c
+third_party/softfloat3/f32_to_extF80.c
+third_party/softfloat3/f64_to_extF80.c
+third_party/softfloat3/i32_to_f128.c
+third_party/softfloat3/i64_to_extF80.c
+third_party/softfloat3/s_add128.c
+third_party/softfloat3/s_add256M.c
+third_party/softfloat3/s_addMagsExtF80.c
+third_party/softfloat3/s_addMagsF128.c
+third_party/softfloat3/s_approxRecip32_1.c
+third_party/softfloat3/s_approxRecipSqrt32_1.c
+third_party/softfloat3/s_approxRecipSqrt_1Ks.c
+third_party/softfloat3/s_approxRecip_1Ks.c
+third_party/softfloat3/s_commonNaNToExtF80UI.c
+third_party/softfloat3/s_commonNaNToF128UI.c
+third_party/softfloat3/s_commonNaNToF32UI.c
+third_party/softfloat3/s_commonNaNToF64UI.c
+third_party/softfloat3/s_countLeadingZeros32.c
+third_party/softfloat3/s_countLeadingZeros64.c
+third_party/softfloat3/s_countLeadingZeros8.c
+third_party/softfloat3/s_eq128.c
+third_party/softfloat3/s_extF80UIToCommonNaN.c
+third_party/softfloat3/s_f128UIToCommonNaN.c
+third_party/softfloat3/s_f32UIToCommonNaN.c
+third_party/softfloat3/s_f64UIToCommonNaN.c
+third_party/softfloat3/s_le128.c
+third_party/softfloat3/s_lt128.c
+third_party/softfloat3/s_mul128By32.c
+third_party/softfloat3/s_mul128To256M.c
+third_party/softfloat3/s_mul64ByShifted32To128.c
+third_party/softfloat3/s_mul64To128.c
+third_party/softfloat3/s_mulAddF128.c
+third_party/softfloat3/s_normRoundPackToExtF80.c
+third_party/softfloat3/s_normRoundPackToF128.c
+third_party/softfloat3/s_normSubnormalExtF80Sig.c
+third_party/softfloat3/s_normSubnormalF128Sig.c
+third_party/softfloat3/s_normSubnormalF32Sig.c
+third_party/softfloat3/s_normSubnormalF64Sig.c
+third_party/softfloat3/s_propagateNaNExtF80UI.c
+third_party/softfloat3/s_propagateNaNF128UI.c
+third_party/softfloat3/s_roundPackToExtF80.c
+third_party/softfloat3/s_roundPackToF128.c
+third_party/softfloat3/s_roundPackToF32.c
+third_party/softfloat3/s_roundPackToF64.c
+third_party/softfloat3/s_roundToI32.c
+third_party/softfloat3/s_roundToI64.c
+third_party/softfloat3/s_shiftRightJam128.c
+third_party/softfloat3/s_shiftRightJam128Extra.c
+third_party/softfloat3/s_shiftRightJam256M.c
+third_party/softfloat3/s_shiftRightJam32.c
+third_party/softfloat3/s_shiftRightJam64.c
+third_party/softfloat3/s_shiftRightJam64Extra.c
+third_party/softfloat3/s_shortShiftLeft128.c
+third_party/softfloat3/s_shortShiftRight128.c
+third_party/softfloat3/s_shortShiftRightJam128Extra.c
+third_party/softfloat3/s_shortShiftRightJam64.c
+third_party/softfloat3/s_shortShiftRightJam64Extra.c
+third_party/softfloat3/s_sub128.c
+third_party/softfloat3/s_sub256M.c
+third_party/softfloat3/s_subMagsExtF80.c
+third_party/softfloat3/s_subMagsF128.c
+third_party/softfloat3/softfloat_raiseFlags.c
+third_party/softfloat3/softfloat_state.c
 
 [arch-x86_64]
 arch/x86_64/shadow_emit.c
@@ -468,6 +610,10 @@ host/darwin/fetch_trust.c
 cli/main.c
 cli/install.c
 
+# The command line of an embedded `vmia` (vmia.wasm): entry points an embedder calls, not main.
+[cli-embed]
+cli/embed.c
+
 [cli-test-support]
 core/instance/run_spec.c
 core/util/debug_options.c
@@ -533,8 +679,18 @@ engine/shadow/aarch64.c
 [shadow-aarch64-aot]
 engine/shadow/aarch64_aot.c
 
-# The build tool of images of AArch64 translations made ahead of time (tools/aot_build.c,
-# tools/aot_build.sh): a program of the machine that builds them.
+# The image of translations made ahead of time (engine/shadow/share_aot.h), for a build without a
+# shadow engine (shadow-common has it): the WebAssembly worker reads images of modules.
+[aot-image]
+engine/shadow/share_aot.c
+
+# x86-64 made ahead of time into WebAssembly modules (engine/aot/ir_wasm.h): the build tool's
+# translator, and what the WebAssembly worker checks an image with.
+[aot-x86_64-wasm]
+engine/aot/ir_wasm.c
+
+# The build tool of translations made ahead of time (tools/aot_build.c, tools/aot_build.sh;
+# refactor/39-aot.md): a program of the machine that builds them.
 [aot-build-tool]
 include host/posix
 core/util/sha256.c
@@ -543,6 +699,16 @@ tools/aot_build.c
 # AArch64 worker on the AArch64 shadow engine (tools/build_windows.sh --arch aarch64).
 [windows-arm64]
 worker/win32_aarch64.c
+
+# The WebAssembly worker (tools/build_wasm.sh): the IR interpreter under the M:1 scheduler.
+[wasm-x86_64]
+worker/wasm_x86_64.c
+
+# The x86-64 decoder and instruction sets the lifter uses where no shadow engine is built
+# (arch-x86_64 lists them for it): vmia.wasm and the back end's tests.
+[x86_64-decode]
+arch/x86_64/decode.c
+arch/x86_64/insn_isa.c
 
 # Linux x86-64 worker on the x86-64 shadow engine (tools/build_linux.sh), built together with
 # arch-x86_64 and shadow-x86_64: the worker and the host parts only it uses.
@@ -556,6 +722,7 @@ host/linux/program.c
 host/linux/thread.c
 host/linux/signals.c
 host/linux/shadow_x86_64.c
+host/linux/interp_x86_64.c
 
 # The Linux worker's leak check at a process's end, and what a fork child tells it
 # (host/linux/leak_check.h); without LeakSanitizer linked it does nothing.

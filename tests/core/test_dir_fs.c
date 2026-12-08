@@ -3,7 +3,7 @@
 
 #include "check.h"
 #include "dir_fs.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "host_file.h"
 #include "fs/listing.h"
 

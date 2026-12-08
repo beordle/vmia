@@ -1,5 +1,5 @@
 #include "core/mm/mm.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/task/exec_hooks.h"
 #include "core/instance/object.h"
 

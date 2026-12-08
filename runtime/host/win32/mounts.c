@@ -1,7 +1,7 @@
 #include "mounts.h"
 #include "host_file.h"
 #include "win_hal.h"
-#include "../../core/errno_map.h"
+#include "host/win32/errno_map.h"
 
 #include <windows.h>
 

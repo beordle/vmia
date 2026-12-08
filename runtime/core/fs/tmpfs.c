@@ -21,7 +21,7 @@
 #include "kernfs.h"
 #include "../abi_wire.h"
 #include "core/fs/dcache.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 #include "../host_memory.h"
 #include "core/instance/instance.h"
 #include "core/mm/mm.h"

@@ -2,7 +2,7 @@
 
 #include "guest_advice.h"
 #include "process.h"
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/mm/guest_window.h"
 
 #include <errno.h>

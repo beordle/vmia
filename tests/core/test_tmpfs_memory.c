@@ -4,7 +4,7 @@
 // unlinked files that are still open included.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/task/exec_record.h"
 #include "fs/tmpfs.h"
 #include "core/instance/instance.h"

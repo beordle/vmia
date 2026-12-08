@@ -3,7 +3,7 @@
 // pages every process mapping it MAP_SHARED sees.
 
 #include "../../core/host_memory.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 
 #include <errno.h>
 #include <fcntl.h>

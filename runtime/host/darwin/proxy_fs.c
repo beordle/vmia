@@ -3,7 +3,7 @@
 #include "proxy_fs.h"
 #include "darwin_file.h"
 #include "../posix/host_file.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 
 #include <errno.h>
 #include <fcntl.h>

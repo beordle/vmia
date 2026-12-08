@@ -4,7 +4,7 @@
 #include "abi_wire.h"
 #include "check.h"
 #include "instance.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/event/epoll.h"
 #include "core/event/pipe.h"
 #include "core/instance/instance.h"

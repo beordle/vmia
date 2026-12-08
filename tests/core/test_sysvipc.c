@@ -4,7 +4,7 @@
 
 #include "check.h"
 
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/guest.h"
 #include "core/ipc/sysvipc.h"
 

@@ -2,7 +2,7 @@
 // has them.
 
 #include "abi/x86_64/ptrace.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 
 #include <string.h>
 

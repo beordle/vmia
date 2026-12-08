@@ -732,6 +732,10 @@ int kernel_ptable_job(KernelProcessTable *table, int32_t caller, enum GuestJobOp
                       uint32_t terminal, int32_t argument, int32_t *value);
 // Terminal `terminal` hung up: it is nobody's controlling terminal any more.
 void kernel_ptable_hangup(KernelProcessTable *table, uint32_t terminal);
+// The same for a terminal whose other side went (a pseudo-terminal's master closed): the leader of
+// the session it controls gets SIGHUP and SIGCONT first, as Linux's tty_vhangup sends them
+// (tty_signal_session_leader).
+void kernel_ptable_hangup_session(KernelProcessTable *table, uint32_t terminal);
 // Sends `signal` from the kernel to the foreground group of terminal `terminal`, the controlling
 // terminal of some session (KernelProcessTableHost.signal): what a character typed at it
 // generates. Nothing when no session has it.

@@ -60,4 +60,8 @@ int kernel_cond_wait_guest(KernelCond *c, KernelMutex *m, struct KernelTask *tas
 // host_sync.c also provides the host's clocks, host_clock_monotonic_ns and host_clock_realtime_ns
 // (core/task/clock.h), from which core/task/clock.c makes the guest's.
 
+// How many CPUs the host runs the instance's threads on at once, as the host counts them; 0 when
+// it does not know. The guest's count is kernel_online_cpus (core/fs/procfs.c).
+int host_online_cpus(void);
+
 #endif

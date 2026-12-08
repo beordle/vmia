@@ -3,7 +3,7 @@
 // fake-ip table across processes, and its AF_UNIX sockets.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/instance/instance.h"
 
 #include <stdio.h>
