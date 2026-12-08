@@ -4,6 +4,7 @@
 #include "check.h"
 
 #include "cli/command.h"
+#include "cli/environment.h"
 #include "core/util/debug_options.h"
 
 #include <stdarg.h>
@@ -84,6 +85,76 @@ static void test_shell(void) {
     done(&line);
 
     CHECK_REFUSED(parse("shell", "--root", "/srv", NULL), "default environment");
+    CHECK_REFUSED(parse("shell", "--upper", "/srv", NULL), "default environment");
+}
+
+// `vmia shell` is the run of the default environment (cli/environment.h).
+static void test_default_environment(void) {
+    DefaultEnvironment environment;
+    CHECK_EQ(default_environment_paths("/home/u/.vmia", &environment), 0);
+    CHECK_STR(environment.image, "/home/u/.vmia/images/default");
+    CHECK_STR(environment.root, "/home/u/.vmia/images/default/rootfs");
+    CHECK_STR(environment.home, "/home/u/.vmia/home");
+    CHECK_STR(environment.layer, "/home/u/.vmia/packages");
+    CHECK_STR(environment.downloads, "/home/u/.vmia/cache/downloads");
+    char *long_path = malloc(ENVIRONMENT_PATH_MAX);
+    memset(long_path, 'a', ENVIRONMENT_PATH_MAX - 1);
+    long_path[ENVIRONMENT_PATH_MAX - 1] = 0;
+    DefaultEnvironment too_long;
+    CHECK_EQ(default_environment_paths(long_path, &too_long), -1);
+    free(long_path);
+
+    const DefaultArchive *archive = default_environment_archive("linux/amd64");
+    CHECK(archive && strstr(archive->url, archive->name) && strlen(archive->sha256) == 64);
+    CHECK(!strncmp(archive->url, "https://", 8));
+    CHECK(default_environment_archive("linux/arm64"));
+    CHECK(!default_environment_archive("linux/riscv64"));
+
+    static const RunHost with_cache = {.platform = "linux/amd64", .cache_policy = true};
+    static const RunHost without_cache = {.platform = "linux/amd64"};
+
+    // No command: a login shell in home, on the caller's terminal.
+    Line line = parse(NULL);
+    RunSpec *spec = &line.command.spec;
+    CHECK_EQ(default_environment_spec(spec, &environment, &with_cache), 0);
+    CHECK_EQ(spec->root_kind, RUN_ROOT_DIRECTORY);
+    CHECK_STR(spec->root.host, environment.root);
+    CHECK_STR(spec->root.guest, "/");
+    CHECK(spec->root.read_only);
+    CHECK_STR(spec->upper, environment.layer);
+    CHECK_EQ(spec->mount_count, 1);
+    CHECK_STR(spec->mounts[0].host, environment.home);
+    CHECK_STR(spec->mounts[0].guest, "/root");
+    CHECK_EQ(spec->mounts[0].cache, RUN_CACHE_REVALIDATE);
+    CHECK_STR(spec->cwd, "/root");
+    CHECK_EQ(spec->argv.count, 2);
+    CHECK_STR(spec->argv.items[0], "/bin/sh");
+    CHECK_STR(spec->argv.items[1], "-l");
+    CHECK(spec->interactive && spec->tty);
+    char message[160];
+    CHECK_EQ(run_spec_check(spec, &with_cache, message, sizeof(message)), 0);
+    done(&line);
+
+    // A command runs as run runs it; the user's settings stay, and a -v at /root takes home's place.
+    line = parse("shell", "-w", "/tmp", "-v", "/srv/data:/data", "--", "apk", "add", "tree", NULL);
+    spec = &line.command.spec;
+    CHECK_EQ(default_environment_spec(spec, &environment, &without_cache), 0);
+    CHECK_STR(spec->cwd, "/tmp");
+    CHECK_EQ(spec->mount_count, 2);
+    CHECK_STR(spec->mounts[1].guest, "/root");
+    CHECK_EQ(spec->mounts[1].cache, RUN_CACHE_DEFAULT);
+    CHECK_EQ(spec->argv.count, 3);
+    CHECK_STR(spec->argv.items[0], "apk");
+    CHECK(!spec->interactive && !spec->tty);
+    CHECK_EQ(run_spec_check(spec, &without_cache, message, sizeof(message)), 0);
+    done(&line);
+
+    line = parse("shell", "-v", "/srv/me:/root", "true", NULL);
+    spec = &line.command.spec;
+    CHECK_EQ(default_environment_spec(spec, &environment, &with_cache), 0);
+    CHECK_EQ(spec->mount_count, 1);
+    CHECK_STR(spec->mounts[0].host, "/srv/me");
+    done(&line);
 }
 
 static void test_run_image(void) {
@@ -506,6 +577,7 @@ static void test_debug_options(void) {
 
 int main(void) {
     test_shell();
+    test_default_environment();
     test_run_image();
     test_run_root();
     test_mounts();

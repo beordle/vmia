@@ -2329,7 +2329,7 @@ int instance_run(const RunSpec *spec) {
         if (run_spec_environment(spec, environ, &environment)) fail("cannot allocate the guest's environment");
         // The guest starts in the directory the caller is in when the root is the host's own.
         if (spec->cwd && kernel_files_chdir(&self->kernel_files, spec->cwd)) fail_setting("-w", "is not a directory of the guest");
-        int error = kernel_exec_open(&self->kernel_files, path, spec->argv.count, (char *const *)spec->argv.items,
+        int error = kernel_exec_search(&self->kernel_files, path, spec->argv.count, (char *const *)spec->argv.items,
                                      environment.count, (char *const *)environment.items, &prepared->program.exec);
         free(environment.items);
         if (!error) error = kernel_program_prepare(&self->kernel_files, GUEST_X86_64, &prepared->program);

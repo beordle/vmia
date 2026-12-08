@@ -77,8 +77,23 @@ the sockets of named instances and the translations kept between runs.
 named instance, as `docker exec` does: it has no parent there and a session of its own, its
 environment is built as `vmia run` builds one (not the instance's), stdin is `/dev/null` unless
 `-i`, and its exit status is vmia's. `-t` is not there yet, nor is `exec` on macOS; on Windows
-it has run under wine only (`runtime/refactor/31-cli.md`, section 5.1). On Linux, `shell`,
-images and `-d` are not there yet: vmia says so and exits.
+it has run under wine only (`runtime/refactor/31-cli.md`, section 5.1). On Linux, images (but the
+default environment's) and `-d` are not there yet: vmia says so and exits.
+
+### The default environment: `vmia shell`
+
+```sh
+/tmp/vmia/vmia                                   # a login shell (/bin/sh -l) in /root
+/tmp/vmia/vmia shell -- apk add tree             # a command; names are looked up in the guest's PATH
+/tmp/vmia/vmia shell tree --version              # the package is still there
+```
+
+`vmia shell` is `vmia run --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/packages
+-v $VMIA_HOME/home:/root -w /root` and takes `run`'s options but `--root` and `--upper`
+(`runtime/refactor/31-cli.md` section 2.1). On first use it fetches the Alpine 3.21.3 minirootfs
+with the host's `curl`, checks its SHA-256 and unpacks it with the host's `tar`. Offline, install
+the image from a file instead: `vmia import /tmp/alpine.tar.gz`. Tests do not use the network:
+they point `images/default/rootfs` at `VMIA_TEST_ROOTFS`. On Windows the image is not fetched yet.
 
 ## What runs where
 
