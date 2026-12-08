@@ -1,4 +1,4 @@
-// TCP over the instance's loopback as Linux behaves (refactor/38-loopback.md): run by
+// TCP and UDP over the instance's loopback as Linux behaves (refactor/38-loopback.md): run by
 // tests/linux/run.sh natively first, the oracle, then under the worker. Over 127.0.0.1 and ::1,
 // between threads and between processes:
 //
@@ -11,10 +11,14 @@
 //                          reset of SO_LINGER {1, 0}; nonblocking connects (waiting for room in the
 //                          backlog, refused); a listener's close; urgent data (SIGURG, POLLPRI,
 //                          SIOCATMARK, SO_OOBINLINE); buffer sizes, TCP_MAXSEG, TCP_INFO and other
-//                          options; partial writes; O_ASYNC; TIME_WAIT; MSG_TRUNC and SO_RCVLOWAT
+//                          options; partial writes; O_ASYNC; TIME_WAIT; MSG_TRUNC and SO_RCVLOWAT;
+//                          UDP: datagram boundaries, MSG_TRUNC, connected and disconnected
+//                          sockets, ECONNREFUSED, SO_RCVBUF drops, wildcards, processes, broadcast
 //   inet_local only TEST   one of them (the names in `tests`)
 //   inet_local bulk MB     MB mebibytes through one connection between two processes; prints
 //                          the time (for the throughput measurement, refactor/38-loopback.md)
+//   inet_local pingpong N  N round trips of a 64-byte UDP datagram between two processes; prints
+//                          the time (the UDP measurement, the same section)
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -886,6 +890,270 @@ static void test_receive_flags(void) {
     close(server);
 }
 
+// ---- UDP ----
+
+static int udp(void) { return socket(ipv6 ? AF_INET6 : AF_INET, SOCK_DGRAM, 0); }
+
+// A UDP socket bound to the loopback address at a port the system picks; *port is it.
+static int udp_bound(int *port) {
+    int fd = udp();
+    Address address = address_of(0);
+    CHECK(fd >= 0);
+    CHECK(bind(fd, (struct sockaddr *)&address.storage, address.length) == 0);
+    struct sockaddr_storage bound;
+    socklen_t length = sizeof(bound);
+    CHECK(getsockname(fd, (struct sockaddr *)&bound, &length) == 0);
+    *port = port_of(&bound);
+    return fd;
+}
+
+static ssize_t send_to(int fd, const void *bytes, size_t size, int port) {
+    Address address = address_of(port);
+    return sendto(fd, bytes, size, 0, (struct sockaddr *)&address.storage, address.length);
+}
+
+// Whether `fd` has a datagram within `ms` milliseconds.
+static int readable_within(int fd, int ms) {
+    struct pollfd entry = {.fd = fd, .events = POLLIN};
+    return poll(&entry, 1, ms) == 1 && (entry.revents & POLLIN);
+}
+
+// Datagrams keep their boundaries: two sends are two receives; a short buffer takes the start and
+// the rest goes (MSG_TRUNC in msg_flags; the flag on recv returns the whole length); a peek leaves
+// it; an empty datagram is one. The source is the sender's name, which the send gave it.
+static void test_udp_datagrams(void) {
+    int port, receiver = udp_bound(&port);
+    int sender = udp();
+    CHECK(send_to(sender, "abc", 3, port) == 3);
+    CHECK(send_to(sender, "defgh", 5, port) == 5);
+    CHECK(readable_within(receiver, 1000));
+    int queued = -1;
+    CHECK(ioctl(receiver, FIONREAD, &queued) == 0 && queued == 3); // the first datagram's size
+    char buffer[16] = {0};
+    struct sockaddr_storage from, name;
+    socklen_t from_length = sizeof(from), name_length = sizeof(name);
+    CHECK(recvfrom(receiver, buffer, sizeof(buffer), MSG_PEEK, (struct sockaddr *)&from, &from_length) == 3);
+    CHECK(recvfrom(receiver, buffer, sizeof(buffer), 0, (struct sockaddr *)&from, &from_length) == 3 &&
+          !memcmp(buffer, "abc", 3));
+    CHECK(getsockname(sender, (struct sockaddr *)&name, &name_length) == 0);
+    CHECK(port_of(&from) == port_of(&name) && port_of(&name) != 0);
+    Address loopback = address_of(port_of(&name));
+    CHECK(from_length == loopback.length && !memcmp(&from, &loopback.storage, from_length));
+    CHECK(recv(receiver, buffer, sizeof(buffer), 0) == 5 && !memcmp(buffer, "defgh", 5));
+    CHECK(recv(receiver, buffer, sizeof(buffer), MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    CHECK(ioctl(receiver, FIONREAD, &queued) == 0 && queued == 0);
+    // Truncated.
+    CHECK(send_to(sender, "0123456789", 10, port) == 10);
+    CHECK(send_to(sender, "next", 4, port) == 4);
+    CHECK(readable_within(receiver, 1000));
+    struct iovec vector = {buffer, 4};
+    struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1};
+    CHECK(recvmsg(receiver, &message, 0) == 4 && (message.msg_flags & MSG_TRUNC) && !memcmp(buffer, "0123", 4));
+    CHECK(recv(receiver, buffer, 2, MSG_TRUNC) == 4 && !memcmp(buffer, "ne", 2));
+    // Empty.
+    CHECK(send_to(sender, "", 0, port) == 0);
+    CHECK(readable_within(receiver, 1000));
+    CHECK(recv(receiver, buffer, sizeof(buffer), 0) == 0);
+    CHECK(recv(receiver, buffer, sizeof(buffer), MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    CHECK(ioctl(sender, TIOCOUTQ, &queued) == 0 && queued == 0);
+    CHECK(poll_events(sender, POLLIN | POLLOUT) == POLLOUT);
+    // The largest datagram, and one byte more.
+    static char large[65536];
+    size_t most = ipv6 ? 65527 : 65507;
+    CHECK(send_to(sender, large, most, port) == (ssize_t)most);
+    CHECK(send_to(sender, large, most + 1, port) == -1 && errno == EMSGSIZE);
+    CHECK(readable_within(receiver, 1000));
+    CHECK(recv(receiver, large, sizeof(large), 0) == (ssize_t)most);
+    close(sender);
+    close(receiver);
+}
+
+// A connected socket takes datagrams from its peer only, sends without an address, and may still
+// send to another; disconnected (AF_UNSPEC), it lets go of its peer and of a port it did not ask for.
+static void test_udp_connected(void) {
+    int port_a, a = udp_bound(&port_a);
+    int port_b, b = udp_bound(&port_b);
+    int port_c, c = udp_bound(&port_c);
+    Address to_b = address_of(port_b);
+    CHECK(connect(a, (struct sockaddr *)&to_b.storage, to_b.length) == 0);
+    struct sockaddr_storage peer;
+    socklen_t length = sizeof(peer);
+    CHECK(getpeername(a, (struct sockaddr *)&peer, &length) == 0 && port_of(&peer) == port_b);
+    CHECK(send_to(c, "from c", 6, port_a) == 6);
+    CHECK(send_to(b, "from b", 6, port_a) == 6);
+    char buffer[16] = {0};
+    CHECK(readable_within(a, 1000));
+    CHECK(recv(a, buffer, sizeof(buffer), 0) == 6 && !memcmp(buffer, "from b", 6));
+    CHECK(recv(a, buffer, sizeof(buffer), MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    CHECK(send(a, "to b", 4, 0) == 4);
+    CHECK(send_to(a, "to c", 4, port_c) == 4);
+    CHECK(readable_within(b, 1000) && recv(b, buffer, sizeof(buffer), 0) == 4 && !memcmp(buffer, "to b", 4));
+    CHECK(readable_within(c, 1000) && recv(c, buffer, sizeof(buffer), 0) == 4 && !memcmp(buffer, "to c", 4));
+    struct sockaddr unspec = {.sa_family = AF_UNSPEC};
+    CHECK(connect(a, &unspec, sizeof(unspec)) == 0);
+    length = sizeof(peer);
+    CHECK(getpeername(a, (struct sockaddr *)&peer, &length) == -1 && errno == ENOTCONN);
+    // Its port was the system's pick (bind to port 0), which a disconnect lets go; its address
+    // it keeps (udp_disconnect: SOCK_BINDPORT_LOCK, SOCK_BINDADDR_LOCK).
+    struct sockaddr_storage name;
+    length = sizeof(name);
+    CHECK(getsockname(a, (struct sockaddr *)&name, &length) == 0 && port_of(&name) == 0);
+    Address loopback = address_of(0);
+    CHECK(length == loopback.length && !memcmp(&name, &loopback.storage, length));
+    // A send takes a new port first (inet_autobind), even one that has nowhere to go.
+    CHECK(send(a, "x", 1, 0) == -1 && errno == EDESTADDRREQ);
+    length = sizeof(name);
+    CHECK(getsockname(a, (struct sockaddr *)&name, &length) == 0 && port_of(&name) != 0);
+    CHECK(send_to(a, "again", 5, port_c) == 5);
+    struct sockaddr_storage from;
+    socklen_t from_length = sizeof(from);
+    CHECK(readable_within(c, 1000));
+    CHECK(recvfrom(c, buffer, sizeof(buffer), 0, (struct sockaddr *)&from, &from_length) == 5);
+    CHECK(port_of(&from) == port_of(&name));
+    close(a);
+    close(b);
+    close(c);
+}
+
+// A connected socket's datagram that no socket takes: the send succeeds and the next call reports
+// ECONNREFUSED once (send, recv or SO_ERROR); an unconnected one hears nothing.
+static void test_udp_refused(void) {
+    int port = unused_port();
+    int fd = udp();
+    Address address = address_of(port);
+    CHECK(connect(fd, (struct sockaddr *)&address.storage, address.length) == 0);
+    CHECK(send(fd, "x", 1, 0) == 1);
+    CHECK(send(fd, "x", 1, 0) == -1 && errno == ECONNREFUSED);
+    CHECK(send(fd, "x", 1, 0) == 1);
+    char byte;
+    CHECK(poll_events(fd, POLLIN | POLLOUT) & POLLERR);
+    CHECK(recv(fd, &byte, 1, MSG_DONTWAIT) == -1 && errno == ECONNREFUSED);
+    CHECK(send(fd, "x", 1, 0) == 1);
+    CHECK(socket_error(fd) == ECONNREFUSED);
+    CHECK(socket_error(fd) == 0);
+    CHECK(recv(fd, &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    close(fd);
+    fd = udp();
+    for (int attempt = 0; attempt < 3; ++attempt) CHECK(send_to(fd, "x", 1, port) == 1);
+    CHECK(socket_error(fd) == 0);
+    close(fd);
+}
+
+// SO_RCVBUF bounds what waits to be read: datagrams beyond it are dropped, the sends succeed.
+static void test_udp_receive_buffer(void) {
+    int fd = udp();
+    CHECK(option(fd, SOL_SOCKET, SO_RCVBUF) == 212992);
+    CHECK(option(fd, SOL_SOCKET, SO_SNDBUF) == 212992);
+    close(fd);
+    int port, receiver = udp_bound(&port);
+    int value = 4096;
+    CHECK(setsockopt(receiver, SOL_SOCKET, SO_RCVBUF, &value, sizeof(value)) == 0);
+    CHECK(option(receiver, SOL_SOCKET, SO_RCVBUF) == 8192);
+    int sender = udp();
+    char buffer[1000] = {0};
+    int sent = 0, got = 0;
+    for (int index = 0; index < 100; ++index) sent += send_to(sender, buffer, sizeof(buffer), port) == sizeof(buffer);
+    usleep(20000);
+    while (recv(receiver, buffer, sizeof(buffer), MSG_DONTWAIT) > 0) ++got;
+    CHECK(sent == 100);
+    CHECK(got >= 1 && got <= 8);
+    close(sender);
+    close(receiver);
+}
+
+// A socket on the wildcard takes datagrams to every loopback address (from 127.0.0.1 for a sender
+// on the wildcard), and a sender bound to one sends from it.
+static void test_udp_wildcard(void) {
+    int receiver = udp();
+    struct sockaddr_storage any = {0};
+    socklen_t any_length;
+    if (ipv6) {
+        ((struct sockaddr_in6 *)&any)->sin6_family = AF_INET6;
+        any_length = sizeof(struct sockaddr_in6);
+    } else {
+        ((struct sockaddr_in *)&any)->sin_family = AF_INET;
+        any_length = sizeof(struct sockaddr_in);
+    }
+    CHECK(bind(receiver, (struct sockaddr *)&any, any_length) == 0);
+    socklen_t length = sizeof(any);
+    CHECK(getsockname(receiver, (struct sockaddr *)&any, &length) == 0);
+    int port = port_of(&any);
+    int sender = udp();
+    char buffer[8];
+    CHECK(send_to(sender, "lo", 2, port) == 2);
+    CHECK(readable_within(receiver, 1000) && recv(receiver, buffer, sizeof(buffer), 0) == 2);
+    struct sockaddr_storage name;
+    length = sizeof(name);
+    CHECK(getsockname(sender, (struct sockaddr *)&name, &length) == 0 && port_of(&name) != 0);
+    if (!ipv6) {
+        struct sockaddr_in other = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port),
+                                    .sin_addr.s_addr = htonl(0x7f000002)};
+        CHECK(sendto(sender, "two", 3, 0, (struct sockaddr *)&other, sizeof(other)) == 3);
+        struct sockaddr_in from;
+        socklen_t from_length = sizeof(from);
+        CHECK(readable_within(receiver, 1000));
+        CHECK(recvfrom(receiver, buffer, sizeof(buffer), 0, (struct sockaddr *)&from, &from_length) == 3);
+        CHECK(from.sin_addr.s_addr == htonl(0x7f000001)); // the route's source: 127.0.0.1
+        int bound = udp();
+        struct sockaddr_in five = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000005)};
+        CHECK(bind(bound, (struct sockaddr *)&five, sizeof(five)) == 0);
+        CHECK(send_to(bound, "five", 4, port) == 4);
+        from_length = sizeof(from);
+        CHECK(readable_within(receiver, 1000));
+        CHECK(recvfrom(receiver, buffer, sizeof(buffer), 0, (struct sockaddr *)&from, &from_length) == 4);
+        CHECK(from.sin_addr.s_addr == htonl(0x7f000005));
+        close(bound);
+    }
+    close(sender);
+    close(receiver);
+}
+
+// Between processes: a blocking receive is woken by the other's send; epoll sees the datagram.
+static void test_udp_processes(void) {
+    int port, receiver = udp_bound(&port);
+    int ep = epoll_create1(0);
+    struct epoll_event event = {.events = EPOLLIN, .data.fd = receiver}, out[2];
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, receiver, &event) == 0);
+    CHECK(epoll_wait(ep, out, 2, 0) == 0);
+    pid_t child = fork();
+    if (!child) {
+        int sender = udp();
+        usleep(50000);
+        CHECK(send_to(sender, "one", 3, port) == 3);
+        usleep(50000);
+        CHECK(send_to(sender, "two", 3, port) == 3);
+        _exit(failures ? 1 : 0);
+    }
+    char buffer[8];
+    CHECK(recv(receiver, buffer, sizeof(buffer), 0) == 3 && !memcmp(buffer, "one", 3));
+    CHECK(epoll_wait(ep, out, 2, 2000) == 1 && (out[0].events & EPOLLIN));
+    CHECK(recv(receiver, buffer, sizeof(buffer), 0) == 3 && !memcmp(buffer, "two", 3));
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    close(ep);
+    close(receiver);
+}
+
+// The limited broadcast needs SO_BROADCAST, and comes back to the sockets on the wildcard.
+static void test_udp_broadcast(void) {
+    if (ipv6) return;
+    int receiver = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in any = {.sin_family = AF_INET};
+    socklen_t length = sizeof(any);
+    CHECK(bind(receiver, (struct sockaddr *)&any, sizeof(any)) == 0);
+    CHECK(getsockname(receiver, (struct sockaddr *)&any, &length) == 0);
+    int sender = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in all = {.sin_family = AF_INET, .sin_port = any.sin_port, .sin_addr.s_addr = INADDR_BROADCAST};
+    CHECK(sendto(sender, "b", 1, 0, (struct sockaddr *)&all, sizeof(all)) == -1 && errno == EACCES);
+    int one = 1;
+    CHECK(setsockopt(sender, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one)) == 0);
+    CHECK(sendto(sender, "b", 1, 0, (struct sockaddr *)&all, sizeof(all)) == 1);
+    char byte;
+    CHECK(readable_within(receiver, 1000) && recv(receiver, &byte, 1, 0) == 1 && byte == 'b');
+    close(sender);
+    close(receiver);
+}
+
 typedef struct {
     const char *name;
     void (*run)(void);
@@ -914,6 +1182,13 @@ static const Test tests[] = {
     {"async", test_async},
     {"time-wait", test_time_wait},
     {"receive-flags", test_receive_flags},
+    {"udp-datagrams", test_udp_datagrams},
+    {"udp-connected", test_udp_connected},
+    {"udp-refused", test_udp_refused},
+    {"udp-receive-buffer", test_udp_receive_buffer},
+    {"udp-wildcard", test_udp_wildcard},
+    {"udp-processes", test_udp_processes},
+    {"udp-broadcast", test_udp_broadcast},
 };
 
 // Every test, or the one named, over IPv4 and IPv6.
@@ -968,11 +1243,44 @@ static int bulk(size_t mebibytes) {
     return bytes >= total ? 0 : 1;
 }
 
+// A datagram and its answer, one after the other: what a send, a wake and a receive cost.
+static int pingpong(unsigned rounds) {
+    int port_a, a = udp_bound(&port_a);
+    int port_b, b = udp_bound(&port_b);
+    Address to_a = address_of(port_a), to_b = address_of(port_b);
+    if (connect(a, (struct sockaddr *)&to_b.storage, to_b.length) || connect(b, (struct sockaddr *)&to_a.storage, to_a.length))
+        return 1;
+    char buffer[64] = {0};
+    struct timespec start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    pid_t child = fork();
+    if (!child) {
+        close(a);
+        for (unsigned i = 0; i < rounds; ++i)
+            if (recv(b, buffer, sizeof(buffer), 0) != sizeof(buffer) || send(b, buffer, sizeof(buffer), 0) != sizeof(buffer))
+                _exit(1);
+        _exit(0);
+    }
+    unsigned done = 0;
+    for (; done < rounds; ++done)
+        if (send(a, buffer, sizeof(buffer), 0) != sizeof(buffer) || recv(a, buffer, sizeof(buffer), 0) != sizeof(buffer))
+            break;
+    int status = 1;
+    waitpid(child, &status, 0);
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    double seconds = (double)(end.tv_sec - start.tv_sec) + (double)(end.tv_nsec - start.tv_nsec) / 1e9;
+    printf("pingpong %u in %.3f s: %.1f us a round trip\n", done, seconds, seconds * 1e6 / (done ? done : 1));
+    close(a);
+    close(b);
+    return done == rounds && WIFEXITED(status) && !WEXITSTATUS(status) ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc > 1 && !strcmp(argv[1], "all")) return all(NULL);
     if (argc > 2 && !strcmp(argv[1], "only")) return all(argv[2]);
     if (argc > 2 && !strcmp(argv[1], "bulk")) return bulk((size_t)strtoul(argv[2], NULL, 10));
-    fprintf(stderr, "usage: inet_local all | only TEST | bulk MB\n");
+    if (argc > 2 && !strcmp(argv[1], "pingpong")) return pingpong((unsigned)strtoul(argv[2], NULL, 10));
+    fprintf(stderr, "usage: inet_local all | only TEST | bulk MB | pingpong N\n");
     return 2;
 }
