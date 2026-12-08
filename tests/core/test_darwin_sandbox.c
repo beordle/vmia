@@ -1,5 +1,5 @@
 #include "abi/darwin/sandbox.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "check.h"
 
 #include <string.h>

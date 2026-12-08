@@ -15,7 +15,20 @@ typedef struct DarwinSurface {
     uint32_t connection, read_locks, write_locks;
     DarwinSurfaceLayout layout;
     uint32_t users, pending_unmaps;
+    uint32_t host_id;
+    void *host_ref;
+    int (*copy_host_pixels)(void *host_ref, uint8_t *dst, uint32_t width, uint32_t height, uint32_t dst_stride);
+    void (*release_host)(void *host_ref);
 } DarwinSurface;
+
+typedef struct {
+    DarwinSurfaceLayout layout;
+    uint32_t host_id;
+} DarwinSurfaceMeta;
+
+static uint32_t surface_id(const DarwinSurface *surface) {
+    return surface->host_id ? surface->host_id : surface->object.index;
+}
 
 enum { SEED_OFFSET = 12, SURFACE_STATE_OFFSET = 128 };
 
@@ -26,7 +39,13 @@ static int64_t unmap_surface_range(KernelTask *task, const GuestHost *host, uint
 
 static DarwinSurface *find_surface(const DarwinAbiState *state, uint32_t connection, uint32_t id) {
     for (DarwinSurface *surface = state->surfaces; surface; surface = surface->next)
-        if (surface->connection == connection && surface->object.index == id) return surface;
+        if (surface->connection == connection && surface_id(surface) == id) return surface;
+    return NULL;
+}
+
+static DarwinSurface *find_surface_object(const DarwinAbiState *state, uint32_t connection, KernelObjectId object) {
+    for (DarwinSurface *surface = state->surfaces; surface; surface = surface->next)
+        if (surface->connection == connection && kernel_object_same(object, surface->object)) return surface;
     return NULL;
 }
 
@@ -37,19 +56,21 @@ KernelObjectId kernel_darwin_surface_find(const DarwinAbiState *state, uint32_t 
 
 static void surface_info(const GuestMemory *memory, const DarwinSurface *surface, DarwinSurfaceInfo *info) {
     const DarwinSurfaceLayout *layout = &surface->layout;
+    uint32_t id = surface_id(surface);
     *info = (DarwinSurfaceInfo){
         .pixels = surface->mapping + memory->page_size, .control = surface->mapping,
-        .state = surface->mapping + SURFACE_STATE_OFFSET, .id = surface->object.index,
+        .state = surface->mapping + SURFACE_STATE_OFFSET, .id = id,
         .size = layout->size, .width = layout->width, .height = layout->height, .bytes_per_row = layout->bytes_per_row,
         .pixel_format = layout->pixel_format, .mapped_size = layout->size,
         .elements = 0x01010000u | layout->bytes_per_element,
-        .identity = ((uint64_t)surface->object.generation << 32) | surface->object.index,
+        .identity = ((uint64_t)surface->object.generation << 32) | id,
     };
 }
 
 static uint32_t map_surface(KernelTask *task, const DarwinHost *darwin, uint32_t connection,
                              int64_t handle, const KernelObjectKey *key, KernelObjectId object,
-                             const DarwinSurfaceLayout *layout, DarwinSurfaceInfo *info) {
+                             const DarwinSurfaceLayout *layout, uint32_t host_id, void *host_ref,
+                             uint64_t host_base, uint64_t host_alloc_size, DarwinSurfaceInfo *info) {
     GuestMemory *memory = task->process->memory;
     DarwinSurface *surface = calloc(1, sizeof(*surface));
     if (!surface) return DARWIN_IO_RETURN_NO_MEMORY;
@@ -65,9 +86,23 @@ static uint32_t map_surface(KernelTask *task, const DarwinHost *darwin, uint32_t
         free(surface);
         return DARWIN_IO_RETURN_VM_ERROR;
     }
+    if (host_ref && host_base && darwin->remap_host_into_guest) {
+        uint64_t remap_size = layout->size;
+        if (host_alloc_size && host_alloc_size < remap_size)
+            remap_size = host_alloc_size & ~(memory->page_size - 1);
+        if (remap_size &&
+            darwin->remap_host_into_guest(memory, (uint64_t)address + memory->page_size, host_base, remap_size, NULL)) {
+            if (darwin->surface_release_host) darwin->surface_release_host(host_ref);
+            host_ref = NULL;
+            host_id = 0;
+        }
+    }
     *surface = (DarwinSurface){
         .next = task->process->darwin.surfaces, .object = object, .connection = connection,
         .mapping = (uint64_t)address, .length = length, .layout = *layout, .users = 1,
+        .host_id = host_id, .host_ref = host_ref,
+        .copy_host_pixels = darwin->surface_copy_host_pixels,
+        .release_host = darwin->surface_release_host,
     };
     task->process->darwin.surfaces = surface;
     task->process->darwin.memory_instance = task->process->instance;
@@ -82,7 +117,8 @@ typedef struct {
 } DarwinSurfaceBacking;
 
 static uint32_t create_surface_backing(Instance *instance, uint64_t page, const DarwinSurfaceLayout *layout,
-                                       const uint8_t *pixels, uint32_t stride, DarwinSurfaceBacking *backing) {
+                                       uint32_t host_id, const uint8_t *pixels, uint32_t stride,
+                                       DarwinSurfaceBacking *backing) {
     // The first page carries the kernel's geometry. Only the control and pixel pages enter guest VM.
     uint64_t size = 2 * page + layout->size;
     int64_t handle;
@@ -90,7 +126,7 @@ static uint32_t create_surface_backing(Instance *instance, uint64_t page, const 
     uint8_t *view = host_memory_map(handle, size);
     int error = view ? host_memory_grow(handle, view, 0, size) : -LINUX_ENOMEM;
     if (!error) {
-        *(DarwinSurfaceLayout *)view = *layout;
+        *(DarwinSurfaceMeta *)view = (DarwinSurfaceMeta){.layout = *layout, .host_id = host_id};
         if (pixels)
             for (uint32_t row = 0; row < layout->height; ++row)
                 memcpy(view + 2 * page + row * (size_t)layout->bytes_per_row, pixels + row * (size_t)stride,
@@ -114,12 +150,30 @@ uint32_t kernel_darwin_surface_create(KernelTask *task, const DarwinHost *darwin
     if (!memory->objects || !instance || !instance->hold_handle || !instance->release_handle ||
         !darwin->map_shared_object) return DARWIN_IO_RETURN_UNSUPPORTED;
     kernel_instance_reap_darwin_backings(instance);
+    uint32_t host_id = 0;
+    void *host_ref = NULL;
+    uint64_t host_base = 0, host_alloc_size = 0;
+    if (darwin->surface_create_host && darwin->remap_host_into_guest) {
+        if (darwin->surface_create_host(layout->width, layout->height, layout->bytes_per_element,
+                                        layout->bytes_per_row, layout->pixel_format, layout->size,
+                                        &host_id, &host_ref, &host_base, &host_alloc_size)) {
+            host_id = 0;
+            host_ref = NULL;
+            host_base = 0;
+            host_alloc_size = 0;
+        }
+    }
     DarwinSurfaceBacking backing;
-    uint32_t status = create_surface_backing(instance, memory->page_size, layout, NULL, 0, &backing);
-    if (status) return status;
-    status = map_surface(task, darwin, connection, backing.handle, &backing.key, backing.object, layout, info);
+    uint32_t status = create_surface_backing(instance, memory->page_size, layout, host_id, NULL, 0, &backing);
+    if (status) {
+        if (host_ref && darwin->surface_release_host) darwin->surface_release_host(host_ref);
+        return status;
+    }
+    status = map_surface(task, darwin, connection, backing.handle, &backing.key, backing.object, layout,
+                         host_id, host_ref, host_base, host_alloc_size, info);
     host_memory_close(backing.handle);
     if (status) {
+        if (host_ref && darwin->surface_release_host) darwin->surface_release_host(host_ref);
         kernel_objects_unlisted(memory, backing.object);
         kernel_instance_reap_darwin_backings(instance);
     }
@@ -149,7 +203,7 @@ static uint32_t copy_frame_backing(KernelTask *task, KernelObjectId source, cons
     uint32_t status = DARWIN_IO_RETURN_VM_ERROR;
     if (view) {
         DarwinSurfaceBacking backing;
-        status = create_surface_backing(instance, page, &layout, view + 2 * page, source_layout->bytes_per_row,
+        status = create_surface_backing(instance, page, &layout, 0, view + 2 * page, source_layout->bytes_per_row,
                                         &backing);
         if (!status) {
             *copy = backing.object;
@@ -169,7 +223,7 @@ uint32_t kernel_darwin_scanout_present(KernelTask *task, uint32_t id) {
     if (kernel_ptable_get(instance->processes, task->process->pid, &caller)) return DARWIN_IO_RETURN_NOT_PERMITTED;
     const DarwinSurface *surface = task->process->darwin.surfaces;
     for (; surface; surface = surface->next)
-        if (surface->object.index == id && surface->users) break;
+        if (surface_id(surface) == id && surface->users) break;
     if (!surface) return DARWIN_IO_RETURN_NOT_FOUND;
     const DarwinSurfaceLayout *layout = &surface->layout;
     const DarwinSurfaceLayout display = scanout_layout(task->process->memory->page_size);
@@ -180,7 +234,28 @@ uint32_t kernel_darwin_scanout_present(KernelTask *task, uint32_t id) {
     if (surface->write_locks) return DARWIN_IO_RETURN_BUSY;
 
     KernelObjectId next;
-    uint32_t status = copy_frame_backing(task, surface->object, layout, &next);
+    uint32_t status;
+    if (surface->host_ref && surface->copy_host_pixels) {
+        uint64_t page = task->process->memory->page_size;
+        DarwinSurfaceBacking backing;
+        status = create_surface_backing(instance, page, &display, 0, NULL, 0, &backing);
+        if (!status) {
+            uint64_t total = 2 * page + display.size;
+            uint8_t *view = host_memory_map(backing.handle, total);
+            if (!view || surface->copy_host_pixels(surface->host_ref, view + 2 * page,
+                                                   display.width, display.height, display.bytes_per_row))
+                status = DARWIN_IO_RETURN_VM_ERROR;
+            if (view) host_memory_unmap(view, total);
+            host_memory_close(backing.handle);
+            if (!status) next = backing.object;
+            else {
+                kernel_object_put(instance->objects, backing.object);
+                kernel_instance_reap_darwin_backings(instance);
+            }
+        }
+    } else {
+        status = copy_frame_backing(task, surface->object, layout, &next);
+    }
     if (status) return status;
     int error = kernel_object_inflight_take(instance->objects, next);
     kernel_object_put(instance->objects, next);
@@ -235,9 +310,8 @@ uint32_t kernel_darwin_surface_lookup(KernelTask *task, const DarwinHost *darwin
         return DARWIN_IO_RETURN_UNSUPPORTED;
     if (kernel_object_key(memory->objects, object, &key) || key.kind != KERNEL_OBJECT_DARWIN_SURFACE)
         return DARWIN_IO_RETURN_NOT_FOUND;
-    DarwinSurface *surface = find_surface(&task->process->darwin, connection, object.index);
+    DarwinSurface *surface = find_surface_object(&task->process->darwin, connection, object);
     if (surface) {
-        if (!kernel_object_same(object, surface->object)) return DARWIN_IO_RETURN_NOT_FOUND;
         if (surface->users == UINT32_MAX) return DARWIN_IO_RETURN_NO_MEMORY;
         ++surface->users;
         surface_info(memory, surface, info);
@@ -245,13 +319,27 @@ uint32_t kernel_darwin_surface_lookup(KernelTask *task, const DarwinHost *darwin
     }
     int64_t handle;
     if (instance->fetch_handle(instance, (int64_t)key.key[0], 0, &handle)) return DARWIN_IO_RETURN_NOT_FOUND;
-    const DarwinSurfaceLayout *metadata = host_memory_map(handle, memory->page_size);
+    const DarwinSurfaceMeta *metadata = host_memory_map(handle, memory->page_size);
     uint32_t status = DARWIN_IO_RETURN_VM_ERROR;
     if (metadata) {
-        DarwinSurfaceLayout layout = *metadata;
+        DarwinSurfaceMeta meta = *metadata;
         host_memory_unmap((void *)metadata, memory->page_size);
-        if (key.key[1] >= 2 * memory->page_size && layout.size == key.key[1] - 2 * memory->page_size)
-            status = map_surface(task, darwin, connection, handle, &key, object, &layout, info);
+        if (key.key[1] >= 2 * memory->page_size && meta.layout.size == key.key[1] - 2 * memory->page_size) {
+            void *host_ref = NULL;
+            uint64_t host_base = 0, host_alloc_size = 0;
+            uint32_t host_id = meta.host_id;
+            if (host_id && darwin->surface_lookup_host && darwin->remap_host_into_guest) {
+                if (darwin->surface_lookup_host(host_id, &host_ref, &host_base, &host_alloc_size)) {
+                    host_ref = NULL;
+                    host_base = 0;
+                    host_alloc_size = 0;
+                }
+            }
+            status = map_surface(task, darwin, connection, handle, &key, object, &meta.layout,
+                                 host_id, host_ref, host_base, host_alloc_size, info);
+            if (status && host_ref && darwin->surface_release_host)
+                darwin->surface_release_host(host_ref);
+        }
     }
     host_memory_close(handle);
     return status;
@@ -278,13 +366,14 @@ uint32_t kernel_darwin_surface_drop(KernelTask *task, const GuestHost *host, uin
     DarwinSurface **entry = &task->process->darwin.surfaces;
     while (*entry) {
         DarwinSurface *surface = *entry;
-        if (surface->connection != connection || (id && id != surface->object.index)) {
+        if (surface->connection != connection || (id && id != surface_id(surface))) {
             entry = &surface->next;
             continue;
         }
         uint32_t status = reclaim(task, host, surface);
         if (status) return status;
         *entry = surface->next;
+        if (surface->host_ref && surface->release_host) surface->release_host(surface->host_ref);
         kernel_object_receipt_drop(task->process->memory->objects, surface->object);
         free(surface);
         kernel_instance_reap_darwin_backings(task->process->instance);
@@ -350,6 +439,7 @@ void kernel_darwin_surface_forget(DarwinAbiState *state, int release) {
     while (state->surfaces) {
         DarwinSurface *surface = state->surfaces;
         state->surfaces = surface->next;
+        if (release && surface->host_ref && surface->release_host) surface->release_host(surface->host_ref);
         if (release) kernel_object_receipt_drop(state->memory_instance->objects, surface->object);
         free(surface);
     }

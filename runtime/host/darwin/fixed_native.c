@@ -541,6 +541,7 @@ static const char *install_program_impl(DarwinGuestSpace *space, const KernelPro
     if (!engine.cpu_chosen && guest_isa_choose(&aarch64_isa_translator, baseline, &engine.cpu, &engine.isa, NULL))
         return "cannot read the host CPU's features";
     engine.cpu_chosen = 1;
+    if (engine.darwin_image) engine.isa.enforced = 0;
     GuestCpuAux cpu_aux;
     guest_cpu_auxv(&engine.cpu, &cpu_aux);
     unsigned char *stack_host = darwin_space_at(space, (uintptr_t)stack);
@@ -1413,6 +1414,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     if (result.exited) {
         int status = (int)result.value;
         if (ends_alone(task->process)) end_alone(state, (status & 0xff) << 8);
+        gdb_rsp_on_exit(status);
         darwin_guest_on_exit(status);
         report_stats();
         darwin_host_end(status);
@@ -1684,9 +1686,11 @@ static void interrupt_guest(void *context) {
 // aarch64_shadow_fault_address).
 static uint64_t host_to_guest_fault_addr(const FixedProcess *self, uintptr_t host_addr) {
     const GuestWindow *window = darwin_space_window(self->space);
-    if (window) return guest_window_holds(window, host_addr) ? guest_window_guest(window, host_addr) : host_addr;
-    if (host_addr >= self->reservation && host_addr < self->reservation + self->reservation_size)
-        return (uint64_t)(host_addr - self->fixed_bias);
+    uintptr_t untagged = host_addr & UINT64_C(0x00ffffffffffffff);
+    if (window) return guest_window_holds(window, untagged) ?
+                       ((host_addr & UINT64_C(0xff00000000000000)) | guest_window_guest(window, untagged)) : host_addr;
+    if (untagged >= self->reservation && untagged < self->reservation + self->reservation_size)
+        return (uint64_t)((host_addr & UINT64_C(0xff00000000000000)) | (untagged - self->fixed_bias));
     return (uint64_t)host_addr;
 }
 
