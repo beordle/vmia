@@ -13,6 +13,7 @@ static int stated;
 
 static void (*end_hook)(void *context, int status);
 static void *end_context;
+static void (*cleanup_hook)(void);
 
 bool darwin_host_probe_code(void) {
     // 0 not probed, 1 yes, 2 no.
@@ -47,7 +48,14 @@ void darwin_host_set_end(void (*end)(void *context, int status), void *context) 
     end_context = context;
 }
 
+void darwin_host_set_cleanup(void (*cleanup)(void)) { cleanup_hook = cleanup; }
+
 _Noreturn void darwin_host_end(int status) {
+    if (cleanup_hook) {
+        void (*fn)(void) = cleanup_hook;
+        cleanup_hook = NULL;
+        fn();
+    }
     if (darwin_host_abilities()->owns_process || !end_hook) _exit(status);
     // Once: a second end (another thread's fatal stop as the first ends) only waits.
     static _Atomic int ended;

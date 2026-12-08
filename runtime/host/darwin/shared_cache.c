@@ -230,6 +230,13 @@ int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t 
         free(memory->regions);
         memory->regions = regions;
         memory->region_count = used;
+        for (size_t i = 0; i < count; ++i) {
+            const CacheMapping *map = &segments[i].mapping;
+            unsigned perms = guest_permissions(map->init_prot);
+            if ((perms & (GUEST_EXEC | GUEST_WRITE)) == GUEST_EXEC && segments[i].fd >= 0)
+                darwin_guest_notify_mapped_file(memory, (uintptr_t)mapping + map->address - first, map->size,
+                                                map->file_offset, segments[i].fd);
+        }
         *base = (uintptr_t)mapping;
         if (protected_code)
             *protected_code = provenance.has_text && provenance.files == provenance.protected_files;

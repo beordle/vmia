@@ -44,6 +44,8 @@ The shadow engine's cross-process cache index ([engine/shadow/share.c](engine/sh
 
 In short, Route A optimizes multi-daemon memory footprint and live cross-process reuse at the expense of hardware W^X and stricter distribution entitlements, whereas Route B keeps Apple's standard `allow-jit` security model at the expense of per-process code duplication. Both routes support on-disk translation caching without external compilers or shell hooks.
 
+Select the mode at runtime with `ELFRUN_SHADOW_SHARE` (`auto` / `1` default: try Route A, automatically fall back to Route B via `csops` if Hardened Runtime lacks `allow-unsigned-executable-memory`; `dual` to force Route A; `jit` to force Route B; `0` to disable) and enable on-disk persistence with `ELFRUN_CACHE_DIR=/path/to/cache`. To sign the local worker bundle with `allow-unsigned-executable-memory` for Route A, build with `ELFRUN_BUILD_SHARED_CODE=1 sh runtime/build.sh BUILD_DIR`.
+
 To view the virtual display, start the instance with a control socket. Run the viewer in another terminal.
 
 ```sh

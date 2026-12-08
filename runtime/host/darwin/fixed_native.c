@@ -5,7 +5,9 @@
 #include "../../arch/aarch64/insn_isa.h"
 #include "../../engine/shadow/aarch64.h"
 #include "../../engine/shadow/gdb_rsp.h"
+#include "../../engine/shadow/share_cache.h"
 #include "core/task/exec_hooks.h"
+#include "core/task/image.h"
 #include "core/task/darwin_workqueue.h"
 #include "host/posix/errno_map.h"
 #include "core/task/sys_signal.h"
@@ -29,8 +31,11 @@
 #include "core/instance/process_table.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <dispatch/dispatch.h>
 #include <libkern/OSCacheControl.h>
+#include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <pthread.h>
@@ -1088,6 +1093,8 @@ static int64_t finish_inline_vfork(DarwinThread *state, GuestContext *regs, int6
     return kernel_ptable_pid_visible(kernel_process_table(task->process), task->process->pid, (int32_t)result);
 }
 
+static void shared_fork_child(void);
+
 void fixed_native_fork_child(int host_writes) {
     DarwinThread *state = running_thread();
     // XNU drops the JIT mappings. Only the calling thread survived the fork (of the root: a host
@@ -1098,6 +1105,7 @@ void fixed_native_fork_child(int host_writes) {
     pthread_cond_init(&engine.translated, NULL);
     pthread_mutex_lock(engine.lock);
     aarch64_shadow_forked(engine.root.shadow, host_writes);
+    shared_fork_child();
     engine.root.threads = 1;
     engine.buried = NULL; // the parent's to join
     state->joinable = 0;  // no thread here may join the one this is now
@@ -1860,46 +1868,283 @@ static void release_code(void *address, size_t size) { munmap(address, size); }
 
 // ---- Shared translations (engine/shadow/aarch64.h, "Shared translations"; shadow_share.h) ---------
 //
-// Compiled only: nothing of it has run on a Mac. Opt in with ELFRUN_SHADOW_SHARE=1, in a guest window
-// (ELFRUN_WINDOW), as the instance's processes' engines would share their banks: this process makes
-// them as its engine starts, and the engine's writes to them go through shadow_share.c. The engines
-// of other processes of the instance would get them by inheritance (a host fork keeps every mapping
-// of them) or as views (another engine of this process, darwin_shared_banks_view); neither is wired
-// yet, so today the first engine shares with itself only (its next programs adopt what it published).
+// Two host-side backing modes controlled by ELFRUN_SHADOW_SHARE:
+// - default / "1" / "share" / "auto": Route A (dual-mapped Mach memory entry, shared across host
+//   fork), automatically falling back to Route B if Hardened Runtime denies unsigned executable
+//   memory.
+// - "dual" / "a": force Route A (no fallback).
+// - "jit" / "b": Route B (MAP_JIT private banks + MAP_PRIVATE ShadowShareArea + on-disk cache).
+// - "0" / "off" / "none": disabled.
+//
+// On-disk persistence (engine/shadow/share_cache.h) activates whenever the launcher passes an open
+// directory descriptor on WORKER_CACHE_DIR_FD (ELFRUN_CACHE_DIR).
 static DarwinSharedBanks shared_banks;
 static ShadowSharedBanks shared_engine_banks;
 static KernelLocalInstance *shared_instance;
+static Instance *shared_base_instance;
+static void *shared_private_area;
+static _Atomic uint32_t shared_private_lock_word;
+static int shared_cache_read_fd = -1;
+static int shared_cache_write_fd = -1;
+static uint64_t shared_cache_build[4];
+static long shared_cache_loaded;
 
 static void shared_lock(void) {
+    if (shared_banks.mode == DARWIN_SHADOW_SHARE_JIT) {
+        while (atomic_exchange_explicit(&shared_private_lock_word, 1, memory_order_acquire)) {}
+        return;
+    }
     kernel_ptable_lock_word(&shared_instance->processes, &shared_instance->shared->code_share.lock);
 }
 static int shared_try_lock(void) {
+    if (shared_banks.mode == DARWIN_SHADOW_SHARE_JIT)
+        return !atomic_exchange_explicit(&shared_private_lock_word, 1, memory_order_acquire);
     return kernel_ptable_try_lock_word(&shared_instance->processes, &shared_instance->shared->code_share.lock);
 }
-static void shared_unlock(void) { kernel_ptable_unlock_word(&shared_instance->shared->code_share.lock); }
+static void shared_unlock(void) {
+    if (shared_banks.mode == DARWIN_SHADOW_SHARE_JIT) {
+        atomic_store_explicit(&shared_private_lock_word, 0, memory_order_release);
+        return;
+    }
+    kernel_ptable_unlock_word(&shared_instance->shared->code_share.lock);
+}
+static void shared_no_lock(void) {}
+
+static int shared_image_identity(uint64_t slot, uint64_t generation, uint64_t identity[7], int *persistent) {
+    KernelImageKey key;
+    if (!shared_base_instance || kernel_image_identity(shared_base_instance, slot, generation, &key, persistent))
+        return -1;
+    const uint64_t words[7] = {key.dev, key.ino, key.size, (uint64_t)key.mtime_sec, (uint64_t)key.mtime_nsec,
+                               (uint64_t)key.ctime_sec, (uint64_t)key.ctime_nsec};
+    memcpy(identity, words, sizeof(words));
+    return 0;
+}
+
+static void shared_mapped_file(void *backend, uint64_t start, uint64_t size, uint64_t offset, int fd) {
+    struct stat st;
+    if (!shared_banks.base || !backend || fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return;
+    ShadowFileIdentity file = {
+        .dev = (uint64_t)st.st_dev,
+        .ino = (uint64_t)st.st_ino,
+        .size = (uint64_t)st.st_size,
+        .mtime_sec = st.st_mtimespec.tv_sec,
+        .mtime_nsec = st.st_mtimespec.tv_nsec,
+        .ctime_sec = st.st_ctimespec.tv_sec,
+        .ctime_nsec = st.st_ctimespec.tv_nsec,
+    };
+    aarch64_shadow_mapped_file((AArch64ShadowSpace *)backend, start, size, offset, &file);
+}
+
+static int darwin_worker_build(uint64_t build[4]) {
+    char path[1024];
+    uint32_t size = sizeof(path);
+    struct stat st;
+    if (_NSGetExecutablePath(path, &size) != 0 || stat(path, &st) != 0) return -1;
+    build[0] = (uint64_t)st.st_dev;
+    build[1] = (uint64_t)st.st_ino;
+    build[2] = (uint64_t)st.st_size;
+    build[3] = ((uint64_t)st.st_mtimespec.tv_sec << 20) ^ (uint64_t)st.st_mtimespec.tv_nsec;
+    return 0;
+}
+
+typedef struct {
+    int fd;
+    off_t offset;
+} DarwinCacheReader;
+
+static int darwin_pread_exact(DarwinCacheReader *r, void *to, size_t size) {
+    unsigned char *dst = to;
+    while (size) {
+        ssize_t n = pread(r->fd, dst, size, r->offset);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        r->offset += n;
+        dst += (size_t)n;
+        size -= (size_t)n;
+    }
+    return 0;
+}
+
+static int darwin_cache_read(void *context, void *to, size_t size) {
+    DarwinCacheReader *r = context;
+    uintptr_t addr = (uintptr_t)to;
+    if (shared_banks.mode == DARWIN_SHADOW_SHARE_JIT &&
+        addr - shared_banks.base < shared_banks.count * (size_t)SHADOW_SHARED_BANK_BYTES) {
+        unsigned char buf[65536];
+        unsigned char *dst = to;
+        while (size) {
+            size_t chunk = size < sizeof(buf) ? size : sizeof(buf);
+            if (darwin_pread_exact(r, buf, chunk)) return -1;
+            jit_publish(dst, buf, chunk);
+            dst += chunk;
+            size -= chunk;
+        }
+        return 0;
+    }
+    return darwin_pread_exact(r, to, size);
+}
+
+static int darwin_cache_write(void *context, const void *from, size_t size) {
+    int fd = *(const int *)context;
+    const unsigned char *src = from;
+    while (size) {
+        ssize_t n = write(fd, src, size);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        src += (size_t)n;
+        size -= (size_t)n;
+    }
+    return 0;
+}
+
+static ShadowCacheBanks darwin_cache_banks(void *area, void (*lock)(void), void (*unlock)(void)) {
+    ShadowCacheBanks cb = {
+        .base = shared_banks.base,
+        .count = shared_banks.count,
+        .layout = {.code_end = SHADOW_SHARED_BANK_BYTES, .cell_bytes = 0,
+                   .max_code_bytes = FN_MAX_TRANSLATION_WORDS * sizeof(uint32_t)},
+        .empty_cell = 0,
+        .code = shared_banks.writable,
+        .cells = NULL,
+        .area = area,
+        .lock = lock,
+        .unlock = unlock,
+        .position_independent = 1,
+    };
+    memcpy(cb.build, shared_cache_build, sizeof(cb.build));
+    return cb;
+}
+
+static void darwin_shared_cache_keep(void) {
+    if (shared_cache_write_fd < 0 || !shared_banks.base || !shared_engine_banks.area) return;
+    const ShadowShareArea *area = shared_engine_banks.area;
+    if ((long)area->entry_count < shared_cache_loaded + SHADOW_CACHE_GROWTH + shared_cache_loaded / 16) return;
+    // Serialize writes across forked workers using flock on the inherited staging file descriptor.
+    if (flock(shared_cache_write_fd, LOCK_EX) != 0) return;
+    if (shared_banks.mode == DARWIN_SHADOW_SHARE_JIT) {
+        struct stat st;
+        uint64_t code_bytes = 0;
+        for (uint32_t i = 0; i < area->bank_count; ++i)
+            if (area->banks[i].code > SHADOW_SHARED_HEADER_BYTES)
+                code_bytes += area->banks[i].code - SHADOW_SHARED_HEADER_BYTES;
+        if (fstat(shared_cache_write_fd, &st) == 0 && (uint64_t)st.st_size >= code_bytes + sizeof(ShadowCacheHeader)) {
+            flock(shared_cache_write_fd, LOCK_UN);
+            return;
+        }
+    }
+    if (ftruncate(shared_cache_write_fd, 0) != 0 || lseek(shared_cache_write_fd, 0, SEEK_SET) != 0) {
+        flock(shared_cache_write_fd, LOCK_UN);
+        return;
+    }
+    ShadowCacheBanks cb = darwin_cache_banks(shared_engine_banks.area, shared_lock, shared_unlock);
+    ShadowCacheSaved saved =
+        shadow_cache_save(&cb, shared_cache_loaded, UINT64_C(256) << 20, darwin_cache_write, &shared_cache_write_fd);
+    if (saved == SHADOW_CACHE_SAVED) {
+        shared_cache_loaded = (long)area->entry_count;
+    } else if (saved != SHADOW_CACHE_UNCHANGED) {
+        ftruncate(shared_cache_write_fd, 0);
+    }
+    flock(shared_cache_write_fd, LOCK_UN);
+}
+
+static void darwin_shared_cache_load(void *area) {
+    if (darwin_worker_build(shared_cache_build) != 0) return;
+    if (fcntl(WORKER_CACHE_READ_FD, F_GETFD) >= 0) shared_cache_read_fd = WORKER_CACHE_READ_FD;
+    if (fcntl(WORKER_CACHE_WRITE_FD, F_GETFD) >= 0) shared_cache_write_fd = WORKER_CACHE_WRITE_FD;
+    if (shared_cache_read_fd >= 0) {
+        struct stat st;
+        if (fstat(shared_cache_read_fd, &st) == 0 && st.st_size > 0) {
+            DarwinCacheReader reader = {.fd = shared_cache_read_fd, .offset = 0};
+            ShadowCacheBanks cb = darwin_cache_banks(area, shared_no_lock, shared_no_lock);
+            shared_cache_loaded = shadow_cache_load(&cb, darwin_cache_read, &reader, (uint64_t)st.st_size);
+            if (shared_cache_loaded < 0) shared_cache_loaded = 0;
+        }
+    }
+    if (shared_cache_write_fd >= 0) darwin_host_set_cleanup(darwin_shared_cache_keep);
+}
 
 static void write_code(void *destination, const void *source, size_t size) {
     if (!darwin_shared_write(&shared_banks, destination, source, size)) jit_publish(destination, source, size);
 }
 
-// The instance's shared banks for the engines of this host process, NULL where they do not share:
-// only in a guest window (`space`'s, the first guest process's).
+// The instance's shared banks for the engines of this host process, NULL when disabled.
 static const ShadowSharedBanks *shared_banks_start(const DarwinGuestSpace *space) {
+    (void)space;
     const char *setting = getenv("ELFRUN_SHADOW_SHARE");
-    if (!setting || strcmp(setting, "1") || !darwin_space_window(space)) return NULL;
+    DarwinShadowShareMode requested = DARWIN_SHADOW_SHARE_DUAL_MAP;
+    int allow_fallback = 1;
+    if (setting && *setting) {
+        if (!strcmp(setting, "0") || !strcmp(setting, "off") || !strcmp(setting, "none")) return NULL;
+        if (!strcmp(setting, "jit") || !strcmp(setting, "b") || !strcmp(setting, "B")) {
+            requested = DARWIN_SHADOW_SHARE_JIT;
+            allow_fallback = 0;
+        } else if (!strcmp(setting, "dual") || !strcmp(setting, "a") || !strcmp(setting, "A")) {
+            requested = DARWIN_SHADOW_SHARE_DUAL_MAP;
+            allow_fallback = 0;
+        }
+    }
     // The process's instance is a local one (darwin_guest.c, shared_instance), whose first member
     // is the Instance.
-    KernelLocalInstance *local = (KernelLocalInstance *)(void *)darwin_guest_process()->instance;
-    if (!local || !local->shared || darwin_shared_banks_make(&shared_banks, 4)) return NULL;
+    Instance *base_instance = darwin_guest_process()->instance;
+    KernelLocalInstance *local = (KernelLocalInstance *)(void *)base_instance;
+    if (!local || !local->shared || darwin_shared_banks_make(&shared_banks, 4, requested, allow_fallback)) return NULL;
+    shared_base_instance = base_instance;
     shared_instance = local;
+    void *area = local->shared->code_share_area.bytes;
+    size_t area_bytes = sizeof(local->shared->code_share_area.bytes);
+    if (shared_banks.mode == DARWIN_SHADOW_SHARE_JIT) {
+        shared_private_area = mmap(NULL, area_bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        if (shared_private_area == MAP_FAILED) {
+            shared_private_area = NULL;
+            return NULL;
+        }
+        area = shared_private_area;
+    }
+    darwin_shared_cache_load(area);
     uint64_t token;
     arc4random_buf(&token, sizeof(token));
     shared_engine_banks = (ShadowSharedBanks){
         .base = shared_banks.base, .count = shared_banks.count, .token = token,
-        .area = local->shared->code_share_area.bytes, .area_bytes = sizeof(local->shared->code_share_area.bytes),
+        .area = area, .area_bytes = area_bytes,
         .lock = shared_lock, .try_lock = shared_try_lock, .unlock = shared_unlock,
+        .image_identity = shared_image_identity,
     };
+    darwin_guest_set_mapped_file_hook(shared_mapped_file);
+    const char *trace_env = getenv("ELFRUN_SHADOW_TRACE");
+    if (trace_env && *trace_env && strcmp(trace_env, "0")) {
+        dprintf(engine.diagnostic_fd >= 0 ? engine.diagnostic_fd : 2,
+                "vmia-darwin-share: mode=%s banks=%zu base=%#lx loaded=%ld cache_r=%d cache_w=%d\n",
+                shared_banks.mode == DARWIN_SHADOW_SHARE_DUAL_MAP ? "dual-map(A)" : "map-jit(B)",
+                shared_banks.count, (unsigned long)shared_banks.base, shared_cache_loaded,
+                shared_cache_read_fd, shared_cache_write_fd);
+    }
     return &shared_engine_banks;
+}
+
+static void shared_fork_child(void) {
+    atomic_store_explicit(&shared_private_lock_word, 0, memory_order_relaxed);
+    if (!shared_banks.base) return;
+    if (shared_banks.mode == DARWIN_SHADOW_SHARE_JIT) {
+        // XNU drops MAP_JIT mappings on fork; rebuild private MAP_JIT banks and reload on-disk cache.
+        size_t count = shared_banks.count;
+        if (!shared_private_area ||
+            darwin_shared_banks_make(&shared_banks, count, DARWIN_SHADOW_SHARE_JIT, 0) != 0) {
+            memset(&shared_banks, 0, sizeof(shared_banks));
+            engine.root.host.shared = NULL;
+            return;
+        }
+        memset(shared_private_area, 0, sizeof(KernelCodeShareArea));
+        shared_cache_loaded = 0;
+        darwin_shared_cache_load(shared_private_area);
+        shared_engine_banks.base = shared_banks.base;
+    }
+    aarch64_shadow_share_reattach(engine.root.shadow);
 }
 
 static void patch_code(uint32_t *site, uint32_t instruction) {

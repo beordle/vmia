@@ -486,6 +486,15 @@ static const HostProc host_proc = {.route_signal = route_signal, .default_action
                                    .end_alone = end_alone};
 static const Host host_system = {.thread = &host_thread, .proc = &host_proc};
 
+static DarwinMappedFileHook mapped_file_hook;
+
+void darwin_guest_set_mapped_file_hook(DarwinMappedFileHook hook) { mapped_file_hook = hook; }
+
+void darwin_guest_notify_mapped_file(GuestMemory *memory, uint64_t start, uint64_t size, uint64_t offset, int fd) {
+    if (mapped_file_hook && memory && memory->exec_backend && fd >= 0 && size)
+        mapped_file_hook(memory->exec_backend, start, size, offset, fd);
+}
+
 void darwin_guest_set_signal_engine(const DarwinSignalEngine *engine) {
     signal_engine = engine;
     kernel_signal_route_all(&root.process);
@@ -1464,6 +1473,8 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
         enum MemoryChange mc = is_shared ? MEMORY_REPLACE_SHARED : MEMORY_REPLACE;
         int64_t result = change_guest_memory(args[0], size, args[2], mc, &mapping);
         if (result) kernel_objects_unlisted(current()->memory, mapping.object);
+        else if (!is_anon && !is_shared && mapping.fd >= 0 && (args[2] & (4 | 2)) == 4)
+            darwin_guest_notify_mapped_file(current()->memory, args[0], size, mapping.offset, mapping.fd);
         return result ? result : (int64_t)args[0];
     }
 
@@ -1509,6 +1520,8 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
     kernel_object_mapping_added(current()->memory, mapping.object, permissions);
     // A new view of a shared object can write code the engine translated from another view.
     if (is_shared) exec_invalidate(current()->memory, (uintptr_t)address, size);
+    else if (!is_anon && mapping.fd >= 0 && (args[2] & (4 | 2)) == 4)
+        darwin_guest_notify_mapped_file(current()->memory, (uintptr_t)address, size, mapping.offset, mapping.fd);
     return (intptr_t)address;
 }
 
