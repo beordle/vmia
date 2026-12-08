@@ -90,7 +90,7 @@
 #define GUEST_WINDOW_PAGE_SHIFT 12
 enum {
     GUEST_WINDOW_PAGE_MAPPED = 1, GUEST_WINDOW_PAGE_READ = 2, GUEST_WINDOW_PAGE_WRITE = 4, GUEST_WINDOW_PAGE_COPY = 8,
-    GUEST_WINDOW_PAGE_APART = 32,
+    GUEST_WINDOW_PAGE_APART = 32, GUEST_WINDOW_PAGE_LAZY = 64,
 };
 
 #include <stdint.h>
@@ -128,6 +128,9 @@ typedef struct GuestWindow {
     // paged: the host address of the bytes of page number `page` (guest >> GUEST_WINDOW_PAGE_SHIFT),
     // whose bits have GUEST_WINDOW_PAGE_APART
     uintptr_t (*apart)(const struct GuestWindow *window, uint64_t page);
+    // paged: optional fallback for 47-bit high addresses >= `size` (e.g. core layout in WasmSpace).
+    // Returns the sub-window covering `guest` and writes its guest base to *base, or NULL.
+    const struct GuestWindow *(*high_window)(const struct GuestWindow *window, uint64_t guest, uint64_t *base);
 } GuestWindow;
 
 // A chunked window's table entry, GUEST_WINDOW_NO_CHUNK where its page is not made yet. (core/guest.h
@@ -146,7 +149,12 @@ static inline int guest_window_active(const GuestWindow *window) {
 
 // A paged window's host address of guest address `guest`, 0 where its chunk holds nothing.
 static inline uintptr_t guest_window_paged_host(const GuestWindow *window, uint64_t guest) {
-    if (guest >= window->size) return 0;
+    if (guest >= window->size) {
+        if (!window->high_window) return 0;
+        uint64_t base = 0;
+        const GuestWindow *sub = window->high_window(window, guest, &base);
+        return sub ? guest_window_paged_host(sub, guest - base) : 0;
+    }
     uintptr_t slot = window->slot[guest >> window->shift];
     if (!slot) return 0;
     uint64_t page = guest >> GUEST_WINDOW_PAGE_SHIFT;
@@ -162,8 +170,14 @@ static inline uintptr_t guest_window_paged_host(const GuestWindow *window, uint6
 // when its table says no (above).
 static inline uintptr_t guest_window_paged_access(const GuestWindow *window, uint64_t guest, unsigned size,
                                                    unsigned need) {
+    if (guest >= window->size) {
+        if (!window->high_window) return 0;
+        uint64_t base = 0;
+        const GuestWindow *sub = window->high_window(window, guest, &base);
+        return sub ? guest_window_paged_access(sub, guest - base, size, need) : 0;
+    }
     uint64_t mask = (UINT64_C(1) << window->shift) - 1;
-    unsigned test = need | (need & GUEST_WINDOW_PAGE_WRITE ? GUEST_WINDOW_PAGE_COPY : 0);
+    unsigned test = need | GUEST_WINDOW_PAGE_LAZY | (need & GUEST_WINDOW_PAGE_WRITE ? GUEST_WINDOW_PAGE_COPY : 0);
     if (guest >= window->size || window->size - guest < size || (guest & mask) + size - 1 > mask) return 0;
     uint64_t first = guest >> GUEST_WINDOW_PAGE_SHIFT, last = (guest + size - 1) >> GUEST_WINDOW_PAGE_SHIFT;
     if ((window->pages[first] & test) != need || (window->pages[last] & test) != need) return 0;
@@ -220,6 +234,15 @@ static inline uint64_t guest_window_paged_run(const GuestWindow *window, uint64_
 // nothing there.)
 static inline uint64_t guest_window_piece(const GuestWindow *window, uint64_t guest, uint64_t size) {
     if (window->slot && size) { // chunks whose slots follow each other, or that have none; pages, where apart
+        if (guest >= window->size) {
+            if (!window->high_window) return 0;
+            uint64_t base = 0;
+            const GuestWindow *sub = window->high_window(window, guest, &base);
+            if (!sub) return 0;
+            uint64_t in_band = base + sub->size - guest;
+            uint64_t ask = size < in_band ? size : in_band;
+            return guest_window_piece(sub, guest - base, ask);
+        }
         uintptr_t at = guest_window_paged_host(window, guest);
         uint64_t end = guest_window_paged_run(window, guest);
         while (end - guest < size && end < window->size) {

@@ -73,6 +73,7 @@ int worker_start_encode(const WorkerStart *start, char **data, size_t *size) {
     pair(&out, "remap", start->remap);
     pair(&out, "allow-setuid", start->allow_setuid ? "1" : NULL);
     pair(&out, "restore", start->restore ? "1" : NULL);
+    pair(&out, "restore-lazy", start->restore_lazy ? "1" : NULL);
     pair(&out, "ready", start->ready ? "1" : NULL);
     if (out.error) {
         free(out.data);
@@ -128,6 +129,7 @@ int worker_start_decode(const char *data, size_t size, WorkerStart *start) {
         else if (!strcmp(key, "remap")) error = once(&start->remap, value);
         else if (!strcmp(key, "allow-setuid")) error = flag(&start->allow_setuid, value);
         else if (!strcmp(key, "restore")) error = flag(&start->restore, value);
+        else if (!strcmp(key, "restore-lazy")) error = flag(&start->restore_lazy, value);
         else if (!strcmp(key, "ready")) error = flag(&start->ready, value);
         else error = -LINUX_EINVAL;
     }

@@ -131,4 +131,29 @@ KernelFsNode kernel_imagefs_root(const KernelImageFs *fs);
 // -LINUX_EINVAL for any other file (the caller reads it instead).
 int kernel_imagefs_contents(const GuestFdResource *file, const void **bytes, size_t *size);
 
+// Pluggable 64 KiB block-cached KernelImageSource adapter (43-lazy-snapshot-cos.md): wraps any
+// random-access backend (COS HTTP 206 Range, JS Fetch Worker, local file) so imagefs fetches only
+// the ELFROOT3 index + touched 64 KiB file blocks on demand.
+typedef struct KernelImageBlockEntry {
+    uint64_t block_index;
+    unsigned char *data;
+    size_t valid_bytes;
+} KernelImageBlockEntry;
+
+typedef struct KernelImageBlockCache {
+    int (*read_range)(void *context, uint64_t offset, size_t length, void *out);
+    void *context;
+    uint64_t size;
+    size_t block_size; // default 65536
+    KernelImageBlockEntry *entries;
+    size_t count, capacity;
+    KernelMutex lock;
+} KernelImageBlockCache;
+
+// Initializes a block-cached KernelImageSource. `block_size == 0` uses 65536 (64 KiB).
+void kernel_image_block_cache_init(KernelImageBlockCache *cache, uint64_t total_size, size_t block_size,
+                                   int (*read_range)(void *context, uint64_t offset, size_t length, void *out),
+                                   void *context, KernelImageSource *out_source);
+void kernel_image_block_cache_destroy(KernelImageBlockCache *cache);
+
 #endif

@@ -91,6 +91,7 @@
 #include "core/util/debug_options.h"
 #include "core/instance/window_setting.h"
 #include "../host/linux/engine.h"
+#include "../host/linux/snapshot_lazy.h"
 #include "../engine/shadow/gdb_rsp.h"
 #include "../host/linux/host_process.h"
 #include "../host/linux/memory.h"
@@ -226,6 +227,12 @@ struct WorkerVfork;
 typedef struct WorkerProcess {
     KernelProcess process;
     LinuxAddressSpace space;
+    PosixSnapshotFileSource lazy_file;
+    SnapshotSource lazy_source;
+    LinuxSnapshotLazyHost lazy_host;
+    SnapshotLazyOps lazy_ops;
+    SnapshotLazy lazy;
+    int lazy_fd;
     LinuxEngineSpace *engine; // what the engine made of the code in `space` (LinuxEngine.open)
     GuestFdTable files;
     KernelFiles kernel_files;
@@ -2005,6 +2012,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, X86InsnPolic
     GuestCpuModel host;
     if (guest_cpu_host(GUEST_X86_64, &host)) fail("cannot read the host CPU's features");
     MmSpace space = linux_memory_view(&self->space);
+    int lazy_mode = worker.spec && worker.spec->restore_lazy;
     KernelSnapshotRestore restore = {
         .process = &self->process, .files = &self->kernel_files, .memory = &space, .proc = &worker.mounts.vfs.proc,
         .epolls = host_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host,
@@ -2012,7 +2020,18 @@ static void restore_snapshot(WorkerProcess *self, const char *path, X86InsnPolic
         .host_kinds = host_file_snapshot_kinds,
         .host_kind_count = sizeof(host_file_snapshot_kinds) / sizeof(host_file_snapshot_kinds[0]),
         .remap = remap, .thread = restore_thread, .host = self};
+    if (lazy_mode) {
+        self->lazy_fd = fd;
+        if (posix_snapshot_source_file_init(&self->lazy_source, &self->lazy_file, fd) ||
+            linux_snapshot_lazy_host_init(&self->lazy_host, &self->space.memory, &self->lazy_ops))
+            fail("cannot initialize lazy snapshot restore");
+        snapshot_lazy_init(&self->lazy, &self->space.memory, &self->lazy_source, &self->lazy_ops, &self->lazy_host, 0);
+        restore.lazy = &self->lazy;
+    }
     int error = kernel_snapshot_restore(&restore, data, (size_t)status.st_size);
+    if (!error && lazy_mode && linux_snapshot_lazy_start(&self->lazy_host, &self->lazy, 1))
+        error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EAGAIN,
+                                     "cannot start lazy snapshot pager");
     if (!error && !self->restoring.count) error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EINVAL,
                                                                  "the snapshot has no thread");
     if (!error) {
@@ -2026,7 +2045,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, X86InsnPolic
     kernel_snapshot_restore_release(&restore);
     free(remap);
     munmap(data, (size_t)status.st_size);
-    close(fd);
+    if (!lazy_mode) close(fd);
     self->space.brk_start = restore.brk_start;
     self->space.brk = restore.brk;
     show_cpu(&self->process);

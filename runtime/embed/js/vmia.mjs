@@ -134,6 +134,9 @@ export class Vmia {
     const imports = {wasi_snapshot_preview1: vmia.#wasi(), vmia: {
       aot_load: (number, sha256, functions, image) => vmia.#aotLoad(number, sha256, functions, image),
       aot_call: trampoline.instance.exports.call,
+      snapshot_size: () => vmia.#snapshotSize,
+      snapshot_read: (offset, length, dstPtr) => vmia.#onSnapshotRead(offset, length, dstPtr),
+      image_read: (offset, length, dstPtr) => vmia.#onImageRead(offset, length, dstPtr),
       ...vmia.#displayImports(),
       ...netImports(output.network, () => vmia.#exports.memory.buffer, () => vmia.#poke()),
     }};
@@ -154,6 +157,9 @@ export class Vmia {
   #inputEnded = false; // no more comes
   #inputClosed = false; // and the module was told so
   #size = null; // the terminal's size, when it changed before the instance started
+  #snapshotSize = 0n;
+  #snapshotRead = null; // (offset: bigint, length: number, dst: Uint8Array) => number (0 or -errno)
+  #imageRead = null;    // (offset: bigint, length: number, dst: Uint8Array) => number (0 or -errno)
 
   constructor(output) {
     this.#output = output;
@@ -172,6 +178,46 @@ export class Vmia {
 
   #string(text) {
     return this.#copyIn(new TextEncoder().encode(text + '\0'));
+  }
+
+  // Registers a random-access snapshot source (e.g. local file or HTTP/COS Range Fetch Worker)
+  // before `vmia.run(['restore', '--lazy', ...])`.
+  snapshotSource(size, readRange) {
+    this.#snapshotSize = BigInt(size);
+    this.#snapshotRead = readRange;
+  }
+
+  #onSnapshotRead(offset, length, dstPtr) {
+    if (!this.#snapshotRead) return -5; // -EIO
+    const dst = this.#bytes().subarray(dstPtr >>> 0, (dstPtr >>> 0) + (length >>> 0));
+    return this.#snapshotRead(offset, length >>> 0, dst) | 0;
+  }
+
+  // Registers a lazy ELFROOT3 rootfs image backed by random-access reads (e.g. COS HTTP 206 Range).
+  imageSource(name, size, readRange) {
+    this.#imageRead = readRange;
+    if (this.#exports.vmia_image_source(this.#string(name), BigInt(size)))
+      throw new Error('vmia: no memory for the lazy image');
+  }
+
+  #onImageRead(offset, length, dstPtr) {
+    if (!this.#imageRead) return -5; // -EIO
+    const dst = this.#bytes().subarray(dstPtr >>> 0, (dstPtr >>> 0) + (length >>> 0));
+    return this.#imageRead(offset, length >>> 0, dst) | 0;
+  }
+
+  // Takes a live snapshot of the running guest process (call between slices, e.g. from stdout
+  // callback or timer). Returns a Uint8Array of VMIASNAP bytes, or null on failure.
+  snapshot() {
+    const sizePtr = this.#exports.vmia_alloc(4);
+    if (!sizePtr) return null;
+    const ptr = this.#exports.vmia_snapshot_take(sizePtr);
+    const size = this.#view().getUint32(sizePtr, true);
+    this.#exports.vmia_free(sizePtr);
+    if (!ptr || !size) return null;
+    const copy = this.#bytes().slice(ptr >>> 0, (ptr >>> 0) + size);
+    this.#exports.vmia_free(ptr);
+    return copy;
   }
 
   // The root file system image `name`: `vmia run NAME ...` runs in it.
@@ -533,14 +579,14 @@ export class Vmia {
     const write = (fd, iovs, count, written) => {
       const sink = fd === 1 ? vmia.#output.stdout : fd === 2 ? vmia.#output.stderr : undefined;
       if (fd !== 1 && fd !== 2) return EBADF;
-      const view = vmia.#view();
       let total = 0;
       for (let i = 0; i < count; ++i) {
-        const base = view.getUint32(iovs + 8 * i, true), length = view.getUint32(iovs + 8 * i + 4, true);
+        const cur = vmia.#view();
+        const base = cur.getUint32(iovs + 8 * i, true), length = cur.getUint32(iovs + 8 * i + 4, true);
         if (length && sink) sink(vmia.#bytes().slice(base, base + length));
         total += length;
       }
-      view.setUint32(written, total, true);
+      vmia.#view().setUint32(written, total, true);
       return ESUCCESS;
     };
     return {

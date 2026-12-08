@@ -406,19 +406,56 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, uint32_t size, 
         fault(f, o, IR_FAULT_GENERAL, write_misaligned, address);
         op(f, OP_END);
     }
-    // slot = table[(u32)address >> shift]; off = address & mask
+    // off = address & mask
+    get(f, address), op(f, OP_I32_WRAP_I64), i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - 1), op(f, OP_I32_AND);
+    set(f, f->off);
+
+    // Fast path: < 4 GiB uses the flat table; >= 4 GiB checks the two 64 MiB inline band caches.
+    get(f, address), i64c(f, 32), op(f, OP_I64_SHR_U), op(f, OP_I64_EQZ);
+    if_(f, T_EMPTY);
     get(f, store ? f->store : f->load);
     get(f, address), op(f, OP_I32_WRAP_I64), i32c(f, IR_WASM_CHUNK_SHIFT), op(f, OP_I32_SHR_U);
     i32c(f, 2), op(f, OP_I32_SHL), op(f, OP_I32_ADD);
     mem(f, OP_I32_LOAD, 0);
     set(f, f->slot);
-    // Elsewhere when: past the chunk, no entry, or an address of more than 32 bits.
-    get(f, address), op(f, OP_I32_WRAP_I64), i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - 1), op(f, OP_I32_AND);
-    set(f, f->off);
+    op(f, OP_ELSE);
+    uint32_t band_base = f->t64[1], tbl = f->t32[1];
+    uint32_t tbl_off0 = (uint32_t)(offsetof(IrWasmContext, bands[0]) +
+                                   (store ? offsetof(IrWasmBand, store) : offsetof(IrWasmBand, load)));
+    uint32_t tbl_off1 = (uint32_t)(offsetof(IrWasmContext, bands[1]) +
+                                   (store ? offsetof(IrWasmBand, store) : offsetof(IrWasmBand, load)));
+    get(f, address), i64c(f, ~((UINT64_C(1) << IR_WASM_BAND_SHIFT) - 1)), op(f, OP_I64_AND), tee(f, band_base);
+    get(f, L_CONTEXT), mem(f, OP_I64_LOAD, (uint32_t)offsetof(IrWasmContext, bands[0].base));
+    op(f, OP_I64_EQ);
+    if_(f, T_EMPTY);
+    get(f, L_CONTEXT), mem(f, OP_I32_LOAD, tbl_off0), set(f, tbl);
+    op(f, OP_ELSE);
+    get(f, band_base);
+    get(f, L_CONTEXT), mem(f, OP_I64_LOAD, (uint32_t)offsetof(IrWasmContext, bands[1].base));
+    op(f, OP_I64_EQ);
+    if_(f, T_EMPTY);
+    get(f, L_CONTEXT), mem(f, OP_I32_LOAD, tbl_off1), set(f, tbl);
+    op(f, OP_ELSE);
+    i32c(f, 0), set(f, tbl);
+    op(f, OP_END);
+    op(f, OP_END);
+    get(f, tbl);
+    if_(f, T_EMPTY);
+    get(f, tbl);
+    get(f, address), op(f, OP_I32_WRAP_I64), i32c(f, IR_WASM_CHUNK_SHIFT), op(f, OP_I32_SHR_U);
+    i32c(f, (1 << (IR_WASM_BAND_SHIFT - IR_WASM_CHUNK_SHIFT)) - 1), op(f, OP_I32_AND);
+    i32c(f, 2), op(f, OP_I32_SHL), op(f, OP_I32_ADD);
+    mem(f, OP_I32_LOAD, 0);
+    set(f, f->slot);
+    op(f, OP_ELSE);
+    i32c(f, 0), set(f, f->slot);
+    op(f, OP_END);
+    op(f, OP_END);
+
+    // Elsewhere when: past the chunk, or no entry (miss, COW, unmapped, lazy).
     get(f, f->slot), op(f, OP_I32_EQZ);
     if (size > 1) // a byte cannot run past its chunk
         get(f, f->off), i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - (int64_t)size), op(f, OP_I32_GT_U), op(f, OP_I32_OR);
-    get(f, address), i64c(f, 32), op(f, OP_I64_SHR_U), op(f, OP_I64_EQZ), op(f, OP_I32_EQZ), op(f, OP_I32_OR);
     if_(f, T_EMPTY);
     get(f, L_CONTEXT);
     get(f, address);

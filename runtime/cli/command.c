@@ -92,6 +92,8 @@ static const Option options[] = {
     {"--trace", FOR_RUN | FOR_RESTORE, 1, true},
     {"--debug", FOR_RUN | FOR_RESTORE, 1, false},
     {"--remap", FOR_RESTORE, 1, false},
+    {"--lazy", FOR_RESTORE, 0, false},
+    {"--eager", FOR_RESTORE, 0, false},
 };
 
 typedef struct {
@@ -212,7 +214,8 @@ static int apply(const Report *report, const Option *option, char **values, RunS
         // A snapshot's restore takes them as one list with commas between (run_spec_remap).
         if (*value != '/' || strchr(value, ',')) return wrong(report, "--remap: expected an absolute guest path without a comma");
         failed = run_strings_add(&spec->remap, value);
-    }
+    } else if (!strcmp(name, "--lazy")) spec->restore_lazy = true;
+    else if (!strcmp(name, "--eager")) spec->restore_lazy = false;
     return failed ? no_memory(report) : 0;
 }
 

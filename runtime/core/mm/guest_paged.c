@@ -13,9 +13,10 @@ enum {
     ACCESS = GUEST_WINDOW_PAGE_MAPPED | RW, // what a page allows
     SHARED = GUEST_PAGED_SHARED,            // a page of shared memory: this file's, readers never see it
     APART = GUEST_WINDOW_PAGE_APART,        // a page whose bytes are not in its chunk's slot (guest_paged_apart.h)
-    KEEP = ACCESS | SHARED | APART,         // a page's bits but COPY, which settle works out
+    LAZY = GUEST_WINDOW_PAGE_LAZY,          // software PROT_NONE: page awaits lazy snapshot fill
+    KEEP = ACCESS | SHARED | APART | LAZY,  // a page's bits but COPY, which settle works out
 };
-_Static_assert((GUEST_PAGED_SHARED & (ACCESS | GUEST_WINDOW_PAGE_COPY | APART)) == 0, "a bit of its own");
+_Static_assert((GUEST_PAGED_SHARED & (ACCESS | GUEST_WINDOW_PAGE_COPY | APART | LAZY)) == 0, "a bit of its own");
 
 static uint64_t chunk_bytes(const GuestPaged *window) { return UINT64_C(1) << window->view.shift; }
 static uint64_t pages_per_chunk(const GuestPaged *window) {
@@ -88,7 +89,7 @@ static void settle(GuestPaged *window, uint64_t chunk) {
     for (uint64_t i = 0; (any & APART) && i < count; ++i) // writable pages apart: shared memory, written in place
         if ((page[i] & (GUEST_WINDOW_PAGE_WRITE | APART)) == (GUEST_WINDOW_PAGE_WRITE | APART))
             window->host->dirty(window->host->context, guest_paged_apart_bytes(window, chunk * count + i), PAGE);
-    int direct = !(any & APART);
+    int direct = !(any & (APART | LAZY));
     window->load[chunk] = direct && all & GUEST_WINDOW_PAGE_READ ? slot : 0; // `all` has no SHARED of its own
     window->store[chunk] = direct && (all & RW) == RW && !copy ? slot : 0;
 }
@@ -120,6 +121,22 @@ static int needs_own(const GuestPaged *window, uint64_t chunk) {
 }
 
 uint64_t guest_paged_own(GuestPaged *window, uint64_t start, uint64_t size) {
+    if (!size) return 0;
+    if (start >= window->view.size) {
+        if (!window->high_paged) return 0;
+        uint64_t done = 0;
+        while (done < size) {
+            uint64_t base = 0;
+            GuestPaged *sub = window->high_paged(window, start + done, &base);
+            if (!sub) break;
+            uint64_t in_band = base + sub->view.size - (start + done);
+            uint64_t piece = size - done < in_band ? size - done : in_band;
+            uint64_t owned = guest_paged_own(sub, start + done - base, piece);
+            done += owned;
+            if (owned < piece) break;
+        }
+        return done;
+    }
     uint64_t shift = window->view.shift;
     for (uint64_t chunk = start >> shift; size && chunk <= (start + size - 1) >> shift; ++chunk)
         if (needs_own(window, chunk) && own(window, chunk)) {
@@ -252,7 +269,43 @@ void guest_paged_protect(GuestPaged *window, uint64_t start, uint64_t size, unsi
         if (window->slot[chunk]) {
             for (uint64_t page = first; page < stop; ++page)
                 if (window->pages[page])
-                    window->pages[page] = (uint8_t)(page_bits(access) | (window->pages[page] & (SHARED | APART)));
+                    window->pages[page] = (uint8_t)(page_bits(access) | (window->pages[page] & (SHARED | APART | LAZY)));
+            settle(window, chunk);
+        }
+        first = stop;
+    }
+}
+
+void guest_paged_set_lazy(GuestPaged *window, uint64_t start, uint64_t size, int lazy) {
+    if (!window || !size) return;
+    if (start >= window->view.size) {
+        if (!window->high_paged) return;
+        for (uint64_t done = 0; done < size;) {
+            uint64_t base = 0;
+            GuestPaged *sub = window->high_paged(window, start + done, &base);
+            if (!sub) {
+                // Skip to the next page if band is unallocated.
+                done += PAGE;
+                continue;
+            }
+            uint64_t in_band = base + sub->view.size - (start + done);
+            uint64_t piece = size - done < in_band ? size - done : in_band;
+            guest_paged_set_lazy(sub, start + done - base, piece, lazy);
+            done += piece;
+        }
+        return;
+    }
+    uint64_t first = start / PAGE, end = (start + size + PAGE - 1) / PAGE, per = pages_per_chunk(window);
+    uint64_t limit = window->view.size / PAGE;
+    if (end > limit) end = limit;
+    while (first < end) {
+        uint64_t chunk = first / per, stop = (chunk + 1) * per < end ? (chunk + 1) * per : end;
+        if (window->slot[chunk]) {
+            for (uint64_t page = first; page < stop; ++page) {
+                if (!window->pages[page]) continue;
+                if (lazy) window->pages[page] |= LAZY;
+                else window->pages[page] &= (uint8_t)~LAZY;
+            }
             settle(window, chunk);
         }
         first = stop;

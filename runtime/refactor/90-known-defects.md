@@ -215,7 +215,7 @@ Rosetta worker 和 AArch64 worker 一样是实例的进程，内核层同为 `ho
 | --- | --- | --- |
 | `ptrace` 到第 3 步：跟踪关系、信号投递停止、等待、读写寄存器和内存，`process_vm_readv/writev`、`/proc/PID/mem`，系统调用停止、事件、`INTERRUPT`/`LISTEN`、`TRACESECCOMP`（`core/task/ptrace.c`、`core/task/remote.c`、`core/fs/proc_mem.c`，所有 worker 共用）；单步、调试寄存器、`NT_X86_XSTATE` 返回 `EIO`；与 Linux 不同的细节见 32-ptrace.md 第 5 节第 3 步 | `core/task/ptrace.c` | 32-ptrace.md 第 5 节的第 4 步 |
 | ~~不能保存、恢复快照（`--restore` 拒绝）~~ | `worker/darwin_x86_64.c` | 已接 `core/snapshot`，内存改为 core 的布局（11-snapshot.md“跨主机迁移”）；只编译过 |
-| ~~单线程的纯计算循环收不到信号：打断只置引擎的请求，不改道~~ | `host/darwin/shadow_x86_64.c` | 已改为 `x86_shadow_steer`（与 Linux 同）；Rosetta 是否执行 TF 单步未在 Mac 上确认 |
+| ~~单线程的纯计算循环收不到信号：打断只置引擎的请求，不改道~~ | `host/darwin/shadow_x86_64.c` | 已改为 `x86_shadow_steer`（与 Linux 同）；Mac Rosetta 实测 `SIGTRAP` 伴随 `RFLAGS.TF` 到达但 `si_code` 可能非 `TRAP_TRACE`，已在 `on_fault` 放宽为 `info->si_code == TRAP_TRACE \|\| (ts->__rflags & 0x100)`，纯忙循环拍照 `tests/snapshot-lazy/run_rosetta_alpine.sh` 实跑通过 |
 | ~~一个进程锁包住每个系统调用（`KERNEL_LOCKS_HOST`，与 AArch64 worker 相同），原来是细粒度锁~~ | `host/darwin/darwin_guest.c` | 已改：两个 macOS worker 和 iOS worker 都是 `KERNEL_LOCKS_FINE`（06-hosts.md "Darwin 的锁"）；只编译过 |
 | `/proc/PID/task/TID/stat` 的线程 CPU 时间和 `RUSAGE_THREAD` 不再按线程计 | `host/darwin/darwin_guest.c` | 把原 Rosetta worker 的 Mach 线程计时移进 `darwin_guest.c` |
 

@@ -1,0 +1,224 @@
+#ifndef ELF_RUNTIME_CORE_SNAPSHOT_LAZY_H
+#define ELF_RUNTIME_CORE_SNAPSHOT_LAZY_H
+
+// Host-independent lazy snapshot restore (refactor/11-snapshot.md, "惰性恢复").
+//
+// A snapshot's memory contents can be restored on demand from any random-access source
+// (SnapshotSource: local file, object storage via HTTP Range, sandbox broker pipe, or memory
+// buffer) on any host (Linux userfaultfd or PROT_NONE fallback, Windows PAGE_NOACCESS + VEH,
+// macOS PROT_NONE + SIGSEGV/SIGBUS, or WebAssembly software checks).
+//
+// Core owns the missing-chunk table, SHA-256 verification, retries, prefetch ordering, and
+// coordination with memory operations (munmap, mprotect, mremap, madvise, fork, execve). Each
+// host supplies only its page-protection and atomic-fill primitives through SnapshotLazyOps.
+
+#include "core/guest.h"
+
+#include <stdatomic.h>
+#include <stddef.h>
+#include <stdint.h>
+
+enum {
+    SNAPSHOT_LAZY_DEFAULT_CHUNK = 256u * 1024u, // 256 KiB: 64 x86-64 pages, 16 aarch64 pages, 4 Win64 granules
+    SNAPSHOT_LAZY_RETRIES = 3,
+    SNAPSHOT_LAZY_CODEC_RAW = 0,
+    SNAPSHOT_LAZY_CODEC_ZSTD = 1,
+};
+
+// A random-access byte source for snapshot contents.
+typedef struct SnapshotSource {
+    uint64_t size;
+    // Reads exactly `length` bytes starting at `offset` into `out`.
+    // Returns 0 on success or a negative Linux errno.
+    int (*read)(void *context, uint64_t offset, size_t length, void *out);
+    void *context;
+} SnapshotSource;
+
+// Host-independent fixed-size block cache wrapping any SnapshotSource (e.g. COS HTTP Range).
+// Shared across parent and zero-pull forked children so a cold chunk faulted by one process is
+// served from memory if another process (or snapshot drain) reads the same source range later.
+enum {
+    SNAPSHOT_BLOCK_CACHE_DEFAULT_BLOCK = 64u * 1024u,
+    SNAPSHOT_BLOCK_CACHE_DEFAULT_SLOTS = 256u, // up to 16 MiB cached blocks
+};
+
+typedef struct SnapshotBlockCacheSlot {
+    uint64_t block_idx;
+    unsigned char *data;
+    size_t valid;
+    uint64_t stamp;
+} SnapshotBlockCacheSlot;
+
+typedef struct SnapshotBlockCache {
+    const SnapshotSource *backing;
+    size_t block_size;
+    size_t max_slots;
+    SnapshotBlockCacheSlot *slots;
+    uint64_t clock;
+    uint64_t hits;
+    uint64_t misses;
+    SnapshotSource source; // pass &cache.source to SnapshotLazy / kernel_snapshot_restore_source
+} SnapshotBlockCache;
+
+int snapshot_block_cache_init(SnapshotBlockCache *cache, const SnapshotSource *backing,
+                              size_t block_size, size_t max_slots);
+void snapshot_block_cache_destroy(SnapshotBlockCache *cache);
+
+// Built-in in-memory SnapshotSource (wraps a byte buffer or mmap'd file).
+typedef struct {
+    const unsigned char *data;
+    size_t size;
+} SnapshotMemorySource;
+
+void snapshot_source_memory_init(SnapshotSource *source, SnapshotMemorySource *backing,
+                                 const void *data, size_t size);
+
+// Host primitives for arming, filling and synchronizing lazy chunks.
+typedef struct SnapshotLazyOps {
+    // Optional engine/lazy lock. May be NULL on single-threaded hosts (e.g. Wasm).
+    void (*lock)(void *host);
+    void (*unlock)(void *host);
+    // Optional condition wait/wake: `wait` sleeps with lock released until `wake` (or spuriously)
+    // and returns with lock held. `wake` wakes all threads in `wait`.
+    void (*wait)(void *host);
+    void (*wake)(void *host);
+    // Marks guest range [start, start + length) as inaccessible / monitored for faults.
+    // Returns 0 or a negative Linux errno.
+    int (*arm)(void *host, uint64_t start, size_t length, int shared);
+    // Atomically populates guest memory [start, start + length) with `data` and sets its host
+    // protection to `perms` (GUEST_READ | GUEST_WRITE | GUEST_EXEC).
+    // Returns 0 or a negative Linux errno.
+    int (*fill)(void *host, uint64_t start, size_t length, const void *data, unsigned perms, int shared);
+    // Optional: restores permissions when a missing chunk is dropped without being filled.
+    void (*unarm)(void *host, uint64_t start, size_t length, unsigned perms, int shared);
+    // Optional: called when a chunk cannot be fetched or fails integrity checks after retries
+    // while the guest is already running.
+    void (*fatal)(void *host, uint64_t address, const char *reason);
+    // Optional: pluggable decompressor for non-RAW chunks (e.g. SNAPSHOT_LAZY_CODEC_ZSTD).
+    // Decompresses `src[0..src_len)` into `dst[0..dst_len)`. Returns 0 or negative Linux errno.
+    int (*decompress)(void *host, uint8_t codec, const void *src, size_t src_len,
+                      void *dst, size_t dst_len);
+} SnapshotLazyOps;
+
+typedef enum {
+    SNAPSHOT_CHUNK_MISSING = 0,
+    SNAPSHOT_CHUNK_FETCHING = 1,
+    SNAPSHOT_CHUNK_READY = 2,
+    SNAPSHOT_CHUNK_DROPPED = 3,
+} SnapshotChunkState;
+
+typedef struct SnapshotLazyChunk {
+    uint64_t start;          // guest virtual address (page-aligned)
+    uint64_t length;         // guest byte length (page-aligned, <= chunk_size)
+    uint64_t source_offset;  // byte offset in SnapshotSource
+    uint64_t stored_length;  // stored byte length in SnapshotSource (== length for RAW)
+    uint8_t codec;           // SNAPSHOT_LAZY_CODEC_RAW
+    uint8_t shared;          // nonzero if region is GUEST_SHARED
+    uint8_t has_sha256;      // nonzero if sha256[] is populated and must be verified
+    uint8_t state;           // SnapshotChunkState
+    uint8_t priority;        // nonzero when requested by a fault/ready call
+    uint8_t sha256[32];
+} SnapshotLazyChunk;
+
+typedef struct {
+    uint64_t chunks_total;
+    uint64_t chunks_filled;
+    uint64_t chunks_dropped;
+    uint64_t fault_fills;
+    uint64_t ready_fills;
+    uint64_t prefetch_fills;
+    uint64_t bg_fills;
+    uint64_t source_reads;
+    uint64_t source_bytes;
+    uint64_t retries;
+    uint64_t errors;
+} SnapshotLazyStats;
+
+typedef struct SnapshotLazy {
+    const SnapshotSource *source;
+    const SnapshotLazyOps *ops;
+    void *host;
+    const GuestMemory *memory; // consulted for current region permissions on fill
+    size_t chunk_size;         // max bytes per chunk (power of two, >= page_size)
+    SnapshotLazyChunk *chunks; // sorted ascending by start, non-overlapping
+    size_t count;
+    size_t capacity;
+    atomic_size_t missing_count; // lock-free fast-path indicator
+    int armed;
+    int stopped;
+    SnapshotLazyStats stats;
+} SnapshotLazy;
+
+// Initializes a lazy restore controller. `chunk_size` == 0 uses SNAPSHOT_LAZY_DEFAULT_CHUNK.
+void snapshot_lazy_init(SnapshotLazy *lazy, const GuestMemory *memory,
+                        const SnapshotSource *source, const SnapshotLazyOps *ops, void *host,
+                        size_t chunk_size);
+void snapshot_lazy_destroy(SnapshotLazy *lazy);
+
+// Lock-free fast check: nonzero while at least one chunk is still missing or being fetched.
+static inline int snapshot_lazy_active(const SnapshotLazy *lazy) {
+    return lazy && atomic_load_explicit(&lazy->missing_count, memory_order_acquire) != 0;
+}
+
+// Registers a guest memory range [start, start + length) backed by `source` starting at
+// `source_offset`. Large runs are automatically split into `chunk_size` pieces (for RAW codec).
+// When `sha256` is non-NULL, the whole range must be <= chunk_size and its uncompressed bytes
+// are verified against `sha256` on fill. Returns 0 or a negative Linux errno.
+int snapshot_lazy_add(SnapshotLazy *lazy, uint64_t start, uint64_t length,
+                      uint64_t source_offset, uint64_t stored_length,
+                      uint8_t codec, int shared, const uint8_t sha256[32]);
+
+// Arms all currently missing chunks via ops->arm. Returns 0 or a negative Linux errno.
+int snapshot_lazy_arm_all(SnapshotLazy *lazy);
+
+// Eagerly fills the chunks covering each guest address in `addresses[0..count)` (e.g. thread PCs,
+// stack windows, TLS, vDSO, brk) before guest execution begins. Returns 0 or a negative Linux errno.
+int snapshot_lazy_prefetch(SnapshotLazy *lazy, const uint64_t *addresses, size_t count);
+
+// Fetches a contiguous source byte range [file_start, file_end) in ONE single source->read()
+// call (1 HTTP Range RTT) and populates every MISSING chunk whose payload lies inside that range.
+// Returns the number of chunks filled (>= 0), or a negative Linux errno.
+int snapshot_lazy_prefetch_source_range(SnapshotLazy *lazy, uint64_t file_start, uint64_t file_end);
+
+// Called by a host fault handler when a guest or core access faults at `address`.
+// Returns:
+//   1  if `address` belonged to a missing chunk (now filled; caller retries the instruction),
+//   0  if `address` is not covered by any missing chunk (caller passes to watch/guest fault),
+//  <0  on fatal read/verification/fill error.
+int snapshot_lazy_fault(SnapshotLazy *lazy, uint64_t address);
+
+// Ensures every missing chunk overlapping [start, start + size) is filled before a host syscall
+// accesses guest memory directly. Returns 0 or a negative Linux errno.
+int snapshot_lazy_ready(SnapshotLazy *lazy, uint64_t start, size_t size);
+
+// Removes or trims any missing chunks overlapping [start, start + size) when guest memory is
+// unmapped or discarded (munmap, MAP_FIXED replacement, madvise MADV_DONTNEED).
+void snapshot_lazy_drop(SnapshotLazy *lazy, uint64_t start, uint64_t size);
+
+// Drops all remaining missing chunks (e.g. on execve).
+void snapshot_lazy_drop_all(SnapshotLazy *lazy);
+
+// Zero-pull fork: clones only the remaining MISSING chunk metadata descriptors from `src` into
+// `dst` (pointing at the same SnapshotSource, 0 bytes fetched) for ranges present in `child_memory`
+// (excluding MADV_DONTFORK and MADV_WIPEONFORK regions). Returns 1 if `dst` has missing chunks
+// (caller should set child_memory->lazy = dst), 0 if nothing remains lazy, or negative errno.
+int snapshot_lazy_fork(SnapshotLazy *dst, SnapshotLazy *src, const GuestMemory *child_memory,
+                       const SnapshotLazyOps *ops, void *host);
+
+// Re-arms any still-missing chunks overlapping [start, start + size) after mm_protect changes
+// host page permissions.
+void snapshot_lazy_rearm(SnapshotLazy *lazy, uint64_t start, uint64_t size);
+
+// Fills all remaining missing chunks (e.g. before fork or taking another snapshot).
+// Returns 0 or a negative Linux errno.
+int snapshot_lazy_drain(SnapshotLazy *lazy);
+
+// Processes one pending missing chunk (prioritizing demand chunks, then sequential background
+// prefetch). Intended to be called in a loop by a background service thread.
+// Returns 1 if a chunk was filled, 0 if no missing chunks remain (or stopped), or < 0 on error.
+int snapshot_lazy_step(SnapshotLazy *lazy);
+
+// Signals background workers calling snapshot_lazy_step to stop.
+void snapshot_lazy_stop(SnapshotLazy *lazy);
+
+#endif
