@@ -1232,7 +1232,9 @@ static NativeSocket handshake_handle(const SocketObject *socket) {
 }
 
 // Waits until the handshake ends, with the process locks dropped while it sleeps. 0, or -EINTR
-// when the calling thread has a signal to take first; the handshake goes on.
+// when the calling thread has a signal to take first; the handshake goes on. Where the call may
+// park (core/event/park.h), it parks instead (KERNEL_PARK), and finds the handshake where it is
+// when it runs again (connect_routed: a blocking connect waits on for it).
 static int handshake_wait(const GuestSockets *sockets, SocketObject *socket, int64_t deadline) {
     SocketEgress *egress = socket->egress;
     for (;;) {
@@ -1240,6 +1242,8 @@ static int handshake_wait(const GuestSockets *sockets, SocketObject *socket, int
         handshake_step(egress, handle);
         if (egress->state != EGRESS_PENDING) return 0;
         uint32_t events = handshake_events(egress), returned;
+        int64_t parked = socket_park(socket, handle, events, NULL, 0, deadline, deadline, 0);
+        if (parked != 1) return (int)parked;
         socket_before_wait(sockets, socket);
         int error = wait_socket_events(handle, events, deadline, -1, &returned);
         socket_after_wait(sockets, socket);
@@ -1249,18 +1253,26 @@ static int handshake_wait(const GuestSockets *sockets, SocketObject *socket, int
 }
 
 // Connects `handle` (of guest family `family`) to the server of `proxy`, and starts the handshake
-// for `command` there. 0, or the negative errno the connection failed with at once.
+// for `command` there. 0, or the negative errno the connection failed with at once. A Wisp relay's
+// connection is the host's stream to the destination itself (KernelHostNet.connect_relay): its
+// tunnel has no bytes, and it is made once the host's stream is.
 static int handshake_start(SocketEgress *egress, NativeSocket handle, unsigned family, const KernelEgressProxy *proxy,
                            KernelSocks5Command command, const KernelNetEndpoint *destination) {
     KernelSockaddr server;
-    SocketLength size;
-    int error = native_of(&proxy->server, family, &server, &size);
-    if (error) return error;
+    SocketLength size = 0;
+    int relay = proxy->kind == KERNEL_PROXY_WISP, error = 0;
+    if (relay && !kernel_host_net.connect_relay) return -LINUX_ENETUNREACH;
+    if (!relay && (error = native_of(&proxy->server, family, &server, &size))) return error;
     kernel_tunnel_start(&egress->tunnel, proxy, command, destination);
     egress->state = EGRESS_PENDING;
     egress->connecting = 0;
     egress->error = 0;
-    if ((error = -kernel_host_net.connect(handle, &server, size))) {
+    if (relay && kernel_tunnel_want(&egress->tunnel) == KERNEL_TUNNEL_FAILED) {
+        egress->state = EGRESS_FAILED;
+        return -kernel_tunnel_error(&egress->tunnel);
+    }
+    if ((error = relay ? -kernel_host_net.connect_relay(handle, proxy, destination)
+                       : -kernel_host_net.connect(handle, &server, size))) {
         if (error != LINUX_EAGAIN && error != LINUX_EINPROGRESS) {
             egress->state = EGRESS_FAILED;
             return -error;
@@ -1481,6 +1493,8 @@ static int connect_dialed(const GuestSockets *sockets, SocketObject *socket, con
 // connect of a TCP socket whose destination the handler sends through `proxy`. Waits for the
 // handshake as connect waits for a connection: a nonblocking socket returns EINPROGRESS, and is
 // writable (with SO_ERROR set) when the server has answered.
+static int connect_proxied_settle(const GuestSockets *sockets, SocketObject *socket);
+
 static int connect_proxied(const GuestSockets *sockets, SocketObject *socket, const KernelSockaddr *address,
                            const KernelNetEndpoint *destination, const KernelEgressProxy *proxy) {
     SocketEgress *egress = egress_of(socket);
@@ -1489,7 +1503,16 @@ static int connect_proxied(const GuestSockets *sockets, SocketObject *socket, co
     int error = handshake_start(egress, socket->handle, socket->family, proxy, KERNEL_SOCKS5_CONNECT, destination);
     if (error) return error;
     socket->state->connecting = 1;
+    return connect_proxied_settle(sockets, socket);
+}
+
+// Where the handshake of a connect stands, as connect reports it: a blocking one waits for it
+// first (also when it runs again after it parked, or after a signal cut its wait short, as Linux's
+// __inet_stream_connect waits for a connection in progress).
+static int connect_proxied_settle(const GuestSockets *sockets, SocketObject *socket) {
+    SocketEgress *egress = socket->egress;
     int64_t deadline = socket_deadline(socket, 1, 0);
+    int error;
     if (!deadline) handshake_step(egress, socket->handle);
     else if ((error = handshake_wait(sockets, socket, deadline))) return error == -LINUX_EAGAIN ? -LINUX_EINPROGRESS : error;
     if (egress->state == EGRESS_READY) return 0;
@@ -2559,7 +2582,8 @@ static int connect_routed(const GuestSockets *sockets, SocketObject *socket, con
         set_routed_peer(socket, address, route.action == KERNEL_EGRESS_DIRECT);
         return 0;
     }
-    if (egress && egress->state == EGRESS_PENDING) return -LINUX_EALREADY;
+    if (egress && egress->state == EGRESS_PENDING)
+        return socket_deadline(socket, 1, 0) ? connect_proxied_settle(sockets, socket) : -LINUX_EALREADY;
     if (egress && egress->state == EGRESS_READY) return -LINUX_EISCONN;
     if (dial_state(socket) == KERNEL_SOCKET_DIAL_PENDING) return -LINUX_EALREADY;
     route = (KernelEgressRoute){.action = KERNEL_EGRESS_DIRECT};
