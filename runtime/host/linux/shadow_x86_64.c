@@ -17,12 +17,21 @@
 #include "../../abi/guest_abi.h"
 #include "../../abi/x86_64/context.h"
 #include "../../arch/x86_64/shadow_abi.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/event/kernel_lock.h"
+#include "core/instance/code_share.h"
+#include "core/instance/process_table.h"
+#include "core/task/image.h"
+#include "../../engine/shadow/share_cache.h"
+#include "core/mm/mm.h"
 #include "core/task/task.h"
+#include "core/util/debug_options.h"
 #include "../../engine/shadow/x86_64.h"
 
+#include <asm/hwcap2.h>
 #include <asm/prctl.h>
+#include <cpuid.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -37,6 +46,7 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/auxv.h>
 #include <unistd.h>
 
 _Static_assert(offsetof(LinuxGuestThread, engine_state) == X86_THREAD_BLOCK_STATE, "thread block: state");
@@ -47,14 +57,63 @@ enum {
     EXIT_WORKER_FAILURE = 125,
 };
 
+// The engine of one guest address space (LinuxEngine.open), and what this host keeps of it: the
+// context of its X86ShadowHost.
+struct LinuxEngineSpace {
+    LinuxAddressSpace *space; // NULL while closed (LinuxEngine.close), until open hands it out again
+    X86ShadowSpace *shadow; // the engine of `space`
+    struct LinuxEngineSpace *next;
+};
+
 static struct {
     LinuxSyscallHandler handler;
-    LinuxAddressSpace *space;
     LinuxSafePoint safe_point;
     void (*sent_signal)(int signal, siginfo_t *info, void *context);
-    // ELFRUN_SHADOW_STATS: the engine's statistics go to stderr when the guest calls exit_group.
+    X86InsnPolicy insn_policy;
+    // --debug shadow-stats: the engine's statistics go to stderr when the guest calls exit_group.
     int print_stats;
+    int write_guest; // whether write_guest works here (write_guest_works)
+    // The engines of the address spaces this process holds, in the order they were opened: only
+    // ever added to.
+    LinuxEngineSpace *spaces;
+    // --debug window-variant: how translated code of a linear guest window finds its base
+    // (arch/x86_64/window.h): the GS base (Linux's own), or as on Windows, where GS is the thread
+    // block, its window word (X86_WINDOW_SLOT) or r15 (X86_WINDOW_REG).
+    enum { VARIANT_GS, VARIANT_SLOT, VARIANT_REG } window_variant;
 } engine;
+
+// Whether `window`'s code finds the base in the thread block's window words (the slot and reg
+// variants), whose GS base is then the thread block as without a window.
+static int window_by_words(const GuestWindow *window) {
+    return engine.window_variant != VARIANT_GS && guest_window_active(window) && !guest_window_chunked(window);
+}
+
+// Whether host address `address` is of `space`'s guest memory: [low, high) of its addresses, where
+// its window (arch/window.h; none: at the same addresses) has them.
+static int holds(const LinuxEngineSpace *space, uint64_t address) {
+    const LinuxAddressSpace *own = __atomic_load_n(&space->space, __ATOMIC_ACQUIRE);
+    if (!own) return 0;
+    if (!guest_window_active(&own->window.view)) return address >= own->low && address < own->high;
+    if (!guest_window_holds(&own->window.view, (uintptr_t)address)) return 0;
+    uint64_t guest = guest_window_guest(&own->window.view, (uintptr_t)address);
+    return guest >= own->low && guest < own->high;
+}
+
+// The space whose guest memory holds host address `address`, or NULL.
+static LinuxEngineSpace *space_holding(uint64_t address) {
+    for (LinuxEngineSpace *space = engine.spaces; space; space = space->next)
+        if (holds(space, address)) return space;
+    return NULL;
+}
+
+// The guest's address for host address `address` of `space`'s memory.
+static uint64_t guest_of(const LinuxEngineSpace *space, uint64_t address) {
+    return guest_window_guest(&space->space->window.view, address);
+}
+
+// The state of the thread that runs, for translated code of a guest window (x86_window_state_offset):
+// its GS base is the window's.
+static __thread X86ThreadState *window_state __attribute__((tls_model("initial-exec")));
 
 // Each guest thread's translator state and the top of the host stack its engine code runs on. The
 // state is first: the thread block's engine_state points to both.
@@ -62,7 +121,10 @@ typedef struct {
     _Alignas(16) X86ThreadState state;
     void *dispatch_top;
     LinuxGuestThread *thread; // whose state it is (shadow_kick_state)
+    LinuxEngineSpace *space;  // the engine the thread runs in (LinuxEngine.attach)
 } ShadowThread;
+
+static const LinuxEngineSpace *shadow_space_of(X86ThreadState *state) { return ((ShadowThread *)state)->space; }
 
 // ---- Code banks: never writable and executable at once ----------------------------------------
 //
@@ -126,13 +188,13 @@ static CodeBank *released_bank(void) {
 }
 
 static _Noreturn void code_failure(const char *what) {
-    fprintf(stderr, "elfrun-linux: code memory: %s: %s\n", what, strerror(errno));
+    fprintf(stderr, "vmia: code memory: %s: %s\n", what, strerror(errno));
     _exit(EXIT_WORKER_FAILURE);
 }
 
 // A new memfd for the bank, sparse (its pages take memory once written). 0, or -1.
 static int code_memfd(CodeBank *bank) {
-    int fd = memfd_create("elfrun-code", MFD_CLOEXEC);
+    int fd = memfd_create("vmia-code", MFD_CLOEXEC);
     struct stat status;
     if (fd >= 0 && (ftruncate(fd, (off_t)bank->size) || fstat(fd, &status))) {
         close(fd);
@@ -158,7 +220,11 @@ static void *allocate_code(uintptr_t address, size_t size) {
     // Code banks never go in the part of the guest's window that is the guest's alone: the guest
     // could map over them. Above it, the guest maps only where the worker has nothing
     // (MmSpace.shared_low).
-    if (address && address + size > engine.space->low && address < engine.space->shared_low) return NULL;
+    for (const LinuxEngineSpace *space = engine.spaces; address && space; space = space->next) {
+        const LinuxAddressSpace *own = __atomic_load_n(&space->space, __ATOMIC_ACQUIRE);
+        if (own && !guest_window_active(&own->window.view) && address + size > own->low && address < own->shared_low)
+            return NULL;
+    }
     if (size > (size_t)BANK_PAGES * PAGE_BYTES) return NULL;
     void *code = mmap((void *)address, size, PROT_NONE,
                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (address ? MAP_FIXED_NOREPLACE : 0), -1, 0);
@@ -264,7 +330,11 @@ static int commit_code(void *address, size_t size, int cells) {
     return 0;
 }
 
+static unsigned char *shared_code(const void *address);
+
 static unsigned char *writable_code(void *address, size_t size) {
+    unsigned char *shared = shared_code(address);
+    if (shared) return shared;
     CodeBank *bank = bank_of(address);
     if (!bank) code_failure("not a bank");
     make_own(bank);
@@ -279,10 +349,460 @@ static unsigned char *writable_code(void *address, size_t size) {
     return bank->write + offset;
 }
 
-static int protect_page(uint64_t page, int writable) {
+// ---- Shared banks (engine/shadow/x86_64.h, X86SharedBanks) -------------------------------------------
+//
+// The instance's processes share translations of code that is the same in all of them
+// (refactor/27-shared-translations.md) in banks at the same address in each: the first worker makes
+// them before it forks the zygote (linux_shadow_share_reserve), and every worker of the instance
+// descends from it, a guest fork's child as one the zygote started. Each bank, in one reservation:
+//
+// - Its header: the process's own, a bank of its own for the code above (CodeBank), which the engine
+//   commits as it starts, so that a fork makes it the child's own as any bank's code.
+// - Its code: one memfd for all the banks (vmia-code), mapped shared and read-execute in full,
+//   and once more shared and read-write in full where the engine writes it. A fork does not make it
+//   the process's own: it is the instance's.
+// - Its cells: a private, copy-on-write mapping of the template, another memfd (vmia-cells), whose
+//   pages the engine fills with empty cells as it hands them out: a cell is the template's until the
+//   process writes it, and the template's again once the engine gives its page back (reset_cells).
+//
+// They are reserved at the end of the guest's arena, where the engine opens its own banks for the
+// guest's libraries and its interpreter (allocate_bank): within reach of their code and of every
+// other bank. A program image at MM_ARENA_PROGRAMS is far from any bank, shared or not: the part of
+// the window around it is the guest's alone (MmSpace.shared_low).
+
+enum { SHARED_BANKS = 8, SHARED_PLACES = 64, SHARED_VIEWS = 128 };
+
+// The banks mapped again for another engine of this process (X86SharedBanks.view): a guest window's
+// process other than the first one this process runs (refactor/22-single-process.md, section 15).
+// Each, in one reservation as the banks at `base`: headers of its own (CodeBank, as there), the code
+// memfd mapped read-execute, and a private mapping of the cells' template. An engine keeps its view
+// for as long as the process lives, as it keeps its own banks' reservations (shadow_close), and so
+// does a closed engine that open hands out again.
+typedef struct {
+    unsigned char *base;
+    X86SharedBanks banks;
+} SharedView;
+
+static struct {
+    unsigned char *base; // NULL: none
+    size_t count;
+    unsigned char *code, *cells; // the writable views of the banks' code and of the cells' template
+    int code_fd, cells_fd;       // their memfds, which views map
+    SharedView views[SHARED_VIEWS];
+    size_t view_count; // stored with views_lock held, read without it (shared_offset)
+    pthread_mutex_t views_lock;
+    uint64_t token;              // drawn as they were made (X86SharedBanks.token)
+    X86SharedBanks banks;        // for the engine (shared_banks_start)
+    int ready, taken;            // banks is set; an engine has them (shared_banks_take)
+    KernelCodeShare *area;
+    KernelProcessTable *processes;
+    struct Instance *instance;
+    // The file this instance's shared translations are kept in for later ones (refactor/30), "" for
+    // none; how many entries it gave the index; what made it (share_cache.h, ShadowCacheBanks.build).
+    char cache[4096];
+    long loaded;
+    uint64_t build[4];
+} shared = {.code_fd = -1, .cells_fd = -1, .views_lock = PTHREAD_MUTEX_INITIALIZER};
+
+// Where `address` is in the shared banks, at base or in a view: 0, with its offset from the banks'
+// start in *offset, or -1 when it is in none.
+static int shared_offset(uintptr_t address, size_t *offset) {
+    size_t size = shared.count * X86_SHARED_BANK_BYTES;
+    if (!shared.base) return -1;
+    if (address - (uintptr_t)shared.base < size) {
+        *offset = address - (uintptr_t)shared.base;
+        return 0;
+    }
+    size_t views = __atomic_load_n(&shared.view_count, __ATOMIC_ACQUIRE);
+    for (size_t i = 0; i < views; ++i)
+        if (address - (uintptr_t)shared.views[i].base < size) {
+            *offset = address - (uintptr_t)shared.views[i].base;
+            return 0;
+        }
+    return -1;
+}
+
+// The writable view of shared code at `address`, NULL when it is not in a shared bank's code.
+static unsigned char *shared_code(const void *address) {
+    size_t offset;
+    if (shared_offset((uintptr_t)address, &offset)) return NULL;
+    size_t in_bank = offset % X86_SHARED_BANK_BYTES;
+    return in_bank >= X86_SHARED_HEADER_BYTES && in_bank < X86_SHARED_CODE_END ? shared.code + offset : NULL;
+}
+
+static unsigned char *shared_cells_template(uintptr_t address, size_t size) {
+    (void)size;
+    size_t offset;
+    return shared_offset(address, &offset) ? NULL : shared.cells + offset;
+}
+
+static int shared_reset_cells(uintptr_t address, size_t size) {
+    if (madvise((void *)address, size, MADV_DONTNEED)) code_failure("cannot empty shared cells");
+    return 0;
+}
+
+// As populate_code: the engine writes the pages through the writable view, and this process runs
+// them where they are; another process that runs them later takes each page in once.
+// Only a speed-up: the pages are there either way.
+static int shared_prepare_code(uintptr_t address, size_t size) {
+    size_t offset;
+    if (!shared_offset(address, &offset) && !madvise(shared.code + offset, size, MADV_POPULATE_WRITE))
+        (void)madvise((void *)address, size, MADV_POPULATE_READ);
+    return 0;
+}
+
+// Pages of cells this process wrote are its own (anonymous) copies of the template's, which
+// /proc/self/pagemap tells from the template's own pages (a file's) and from pages never touched.
+static int shared_written_cells(uintptr_t address, size_t pages, unsigned char *written) {
+    enum { PRESENT = 63, SWAPPED = 62, FILE_OR_SHARED = 61, BATCH = 512 };
+    int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int error = 0;
+    uint64_t entries[BATCH];
+    for (size_t done = 0; done < pages && !error;) {
+        size_t count = pages - done < BATCH ? pages - done : BATCH;
+        off_t at = (off_t)((address / PAGE_BYTES + done) * sizeof(uint64_t));
+        error = pread(fd, entries, count * sizeof(uint64_t), at) != (ssize_t)(count * sizeof(uint64_t));
+        for (size_t i = 0; i < count && !error; ++i) {
+            uint64_t e = entries[i];
+            written[done + i] = (e >> SWAPPED & 1) || ((e >> PRESENT & 1) && !(e >> FILE_OR_SHARED & 1));
+        }
+        done += count;
+    }
+    close(fd);
+    return error ? -1 : 0;
+}
+
+static int shared_image_identity(uint64_t slot, uint64_t generation, uint64_t identity[7], int *persistent) {
+    KernelImageKey key;
+    if (kernel_image_identity(shared.instance, slot, generation, &key, persistent)) return -1;
+    const uint64_t words[7] = {key.dev, key.ino, key.size, (uint64_t)key.mtime_sec, (uint64_t)key.mtime_nsec,
+                               (uint64_t)key.ctime_sec, (uint64_t)key.ctime_nsec};
+    memcpy(identity, words, sizeof(words));
+    return 0;
+}
+
+static void shared_lock(void) { kernel_ptable_lock_word(shared.processes, &shared.area->lock); }
+static int shared_try_lock(void) { return kernel_ptable_try_lock_word(shared.processes, &shared.area->lock); }
+static void shared_unlock(void) { kernel_ptable_unlock_word(&shared.area->lock); }
+
+// A memfd of `size` bytes, sparse. -1 when there is none.
+static int sparse_memfd(const char *name, size_t size) {
+    int fd = memfd_create(name, MFD_CLOEXEC);
+    if (fd >= 0 && ftruncate(fd, (off_t)size)) {
+        close(fd);
+        fd = -1;
+    }
+    return fd;
+}
+
+// ---- Kept for later instances (refactor/30-persistent-translations.md) ------------------------------
+
+enum { CACHE_DAYS = 30 };
+#define CACHE_LIMIT_DEFAULT (UINT64_C(64) << 20)
+
+static uint64_t fnv1a(uint64_t hash, const void *bytes, size_t size) {
+    for (size_t i = 0; i < size; ++i) hash = (hash ^ ((const unsigned char *)bytes)[i]) * UINT64_C(0x100000001b3);
+    return hash;
+}
+
+// Makes `path` a directory, with the ones it is in: 0, or -1.
+static int make_directories(char *path) {
+    for (char *slash = path + 1; *slash; ++slash) {
+        if (*slash != '/') continue;
+        *slash = 0;
+        int error = mkdir(path, 0700) && errno != EEXIST;
+        *slash = '/';
+        if (error) return -1;
+    }
+    return mkdir(path, 0700) && errno != EEXIST ? -1 : 0;
+}
+
+// The directory of kept translations into `out`, made when it is not there: 0, or -1 when there
+// is none (`directory` is NULL) or it cannot be made.
+static int cache_directory(const char *directory, char *out, size_t size) {
+    int n = directory ? snprintf(out, size, "%s", directory) : -1;
+    return n > 0 && (size_t)n < size ? make_directories(out) : -1;
+}
+
+// The worker's build, as its executable's identity says: any build, or another copy, is another.
+static int worker_build(uint64_t build[4]) {
+    struct stat self;
+    if (stat("/proc/self/exe", &self)) return -1;
+    build[0] = (uint64_t)self.st_dev;
+    build[1] = (uint64_t)self.st_ino;
+    build[2] = (uint64_t)self.st_size;
+    build[3] = (uint64_t)self.st_ctim.tv_sec * 1000000000 + (uint64_t)self.st_ctim.tv_nsec;
+    return 0;
+}
+
+// Files of the directory no instance took for CACHE_DAYS go (a load touches its file), and files
+// half written by a process that died a day ago.
+static void cache_sweep(const char *directory) {
+    DIR *dir = opendir(directory);
+    if (!dir) return;
+    time_t now = time(NULL);
+    for (struct dirent *entry; (entry = readdir(dir));) {
+        struct stat status;
+        if (entry->d_name[0] == '.' || fstatat(dirfd(dir), entry->d_name, &status, AT_SYMLINK_NOFOLLOW) ||
+            !S_ISREG(status.st_mode))
+            continue;
+        time_t age = now - status.st_mtime;
+        if (age > (time_t)CACHE_DAYS * 86400 || (strstr(entry->d_name, ".tmp.") && age > 86400))
+            unlinkat(dirfd(dir), entry->d_name, 0);
+    }
+    closedir(dir);
+}
+
+static int read_all(void *context, void *to, size_t size) {
+    int fd = *(const int *)context;
+    for (size_t done = 0; done < size;) {
+        ssize_t got = read(fd, (unsigned char *)to + done, size - done);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return -1;
+        done += (size_t)got;
+    }
+    return 0;
+}
+
+static int write_all(void *context, const void *from, size_t size) {
+    int fd = *(const int *)context;
+    for (size_t done = 0; done < size;) {
+        ssize_t put = write(fd, (const unsigned char *)from + done, size - done);
+        if (put < 0 && errno == EINTR) continue;
+        if (put <= 0) return -1;
+        done += (size_t)put;
+    }
+    return 0;
+}
+
+static void no_lock(void) {}
+
+static ShadowCacheBanks cache_banks(void *area, void (*lock)(void), void (*unlock)(void)) {
+    // The x86-64 engine's layout of a shared bank (engine/shadow/x86_64.c, share_layout), and the
+    // empty block header its cells hold the address of (X86_BANK_EMPTY_HEADER: the stubs, then the
+    // table's address).
+    ShadowCacheBanks banks = {
+        .base = (uintptr_t)shared.base, .count = shared.count,
+        .layout = {.code_end = X86_SHARED_CODE_END, .cell_bytes = X86_SHARED_CELL_BYTES},
+        .empty_cell = X86_SHADOW_EMPTY_HEADER,
+        .code = shared.code, .cells = shared.cells, .area = area, .lock = lock, .unlock = unlock,
+    };
+    memcpy(banks.build, shared.build, sizeof(banks.build));
+    return banks;
+}
+
+// The instance's first worker, before anything runs: the file for `program` names this instance's
+// file, and what it holds goes into the banks and `area`.
+static void cache_load(const char *program, const LinuxShadowShare *settings, KernelCodeShareArea *area) {
+    char directory[sizeof(shared.cache) - 64];
+    if (!program || !area || worker_build(shared.build) ||
+        cache_directory(settings->cache_directory, directory, sizeof(directory)))
+        return;
+    const char *root = settings->root;
+    uint64_t name = fnv1a(UINT64_C(0xcbf29ce484222325), shared.build, sizeof(shared.build));
+    name = fnv1a(name, &shared.base, sizeof(shared.base));
+    name = fnv1a(name, program, strlen(program) + 1);
+    if (root) name = fnv1a(name, root, strlen(root) + 1);
+    snprintf(shared.cache, sizeof(shared.cache), "%s/%016llx", directory, (unsigned long long)name);
+    int fd = open(shared.cache, O_RDONLY | O_CLOEXEC);
+    struct stat status;
+    if (fd < 0) return;
+    if (!fstat(fd, &status)) {
+        ShadowCacheBanks banks = cache_banks(area->bytes, no_lock, no_lock);
+        shared.loaded = shadow_cache_load(&banks, read_all, &fd, (uint64_t)status.st_size);
+        if (shared.loaded >= 0) futimens(fd, NULL); // taken now (cache_sweep)
+        else unlink(shared.cache); // not one this build can take: it never will
+        if (debug_option("shadow-trace"))
+            fprintf(stderr, "vmia-x86-shadow: %ld kept translations taken from %s\n", shared.loaded, shared.cache);
+    }
+    close(fd);
+    if (shared.loaded < 0) shared.loaded = 0;
+}
+
+void linux_shadow_share_keep(void) {
+    if (!shared.base || !shared.area || !shared.cache[0]) return;
+    const char *setting = debug_option("translation-cache-limit");
+    uint64_t limit = setting ? strtoull(setting, NULL, 0) : CACHE_LIMIT_DEFAULT;
+    char temporary[sizeof(shared.cache) + 32];
+    snprintf(temporary, sizeof(temporary), "%s.tmp.%ld", shared.cache, (long)getpid());
+    int fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    ShadowCacheBanks banks = cache_banks(shared.banks.area, shared_lock, shared_unlock);
+    ShadowCacheSaved saved = shadow_cache_save(&banks, shared.loaded, limit, write_all, &fd);
+    close(fd);
+    // Renamed whole, or not at all: a reader sees an old file, a new one, or none.
+    if (saved != SHADOW_CACHE_SAVED || rename(temporary, shared.cache)) unlink(temporary);
+    if (saved == SHADOW_CACHE_TOO_LARGE) unlink(shared.cache);
+    if (debug_option("shadow-trace"))
+        fprintf(stderr, "vmia-x86-shadow: translations kept in %s: %s\n", shared.cache,
+                saved == SHADOW_CACHE_SAVED ? "saved" : saved == SHADOW_CACHE_UNCHANGED ? "nothing new"
+                                         : saved == SHADOW_CACHE_TOO_LARGE ? "too large, dropped" : "failed");
+    if (saved == SHADOW_CACHE_SAVED) {
+        char *slash = strrchr(shared.cache, '/');
+        *slash = 0;
+        cache_sweep(shared.cache);
+        *slash = '/';
+    }
+}
+
+const DebugOptionInfo linux_shadow_debug_options[] = {
+    {"shadow-stats", NULL, "print the engine's counters when a process ends"},
+    {"shadow-trace", NULL, "report what the engine translates, shares and keeps"},
+    {"shadow-perfmap", NULL, "write /tmp/perf-PID.map for perf to name translated code"},
+    {"shadow-no-share", NULL, "the instance's processes share no translations, and keep none"},
+    {"no-translation-cache", NULL, "take and keep no translations between instances"},
+    {"translation-cache-limit", "BYTES", "the most one program's kept translations may take"},
+    {"window-variant", "gs|slot|reg", "with a linear --debug window: how translated code finds its base"},
+    {NULL, NULL, NULL},
+};
+
+// Maps the code and cells of `count` shared banks in the reservation at `base` from the memfds
+// `code` and `cells`: 0, or -1.
+static int map_banks(unsigned char *base, size_t count, int code, int cells) {
+    for (size_t i = 0; i < count; ++i) {
+        size_t bank = i * X86_SHARED_BANK_BYTES, at = bank + X86_SHARED_HEADER_BYTES;
+        size_t cells_at = bank + X86_SHARED_BANK_BYTES - X86_SHARED_CELL_BYTES;
+        if (mmap(base + at, X86_SHARED_CODE_END - X86_SHARED_HEADER_BYTES, PROT_READ | PROT_EXEC,
+                 MAP_SHARED | MAP_FIXED, code, (off_t)at) == MAP_FAILED ||
+            mmap(base + cells_at, X86_SHARED_CELL_BYTES, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE, cells, (off_t)cells_at) == MAP_FAILED)
+            return -1;
+    }
+    return 0;
+}
+
+void linux_shadow_share_reserve(const char *program, const LinuxShadowShare *settings, KernelCodeShareArea *area) {
+    if (debug_option("shadow-no-share")) return;
+    size_t count = SHARED_BANKS, size = count * X86_SHARED_BANK_BYTES;
+    unsigned char *base = NULL;
+    for (size_t place = 0; place < SHARED_PLACES && !base; ++place) {
+        void *want = (void *)(uintptr_t)(MM_ARENA_END + place * X86_SHARED_BANK_BYTES);
+        void *got = mmap(want, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+        if (got == want) base = got;
+        else if (got != MAP_FAILED) munmap(got, size); // a kernel without MAP_FIXED_NOREPLACE
+    }
+    if (!base) return;
+    int code = sparse_memfd("vmia-code", size), cells = sparse_memfd("vmia-cells", size);
+    void *code_view = code < 0 ? MAP_FAILED : mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, code, 0);
+    void *cells_view = cells < 0 ? MAP_FAILED : mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, cells, 0);
+    int failed = code_view == MAP_FAILED || cells_view == MAP_FAILED || map_banks(base, count, code, cells);
+    if (failed) {
+        if (code >= 0) close(code);
+        if (cells >= 0) close(cells);
+        if (code_view != MAP_FAILED) munmap(code_view, size);
+        if (cells_view != MAP_FAILED) munmap(cells_view, size);
+        munmap(base, size);
+        return;
+    }
+    // Kept for views (shared_view_make), and with them by every worker a host fork makes.
+    shared.code_fd = code;
+    shared.cells_fd = cells;
+    shared.base = base;
+    shared.count = count;
+    // Inherited by every worker that has these banks, and by no other.
+    if (getrandom(&shared.token, sizeof(shared.token), 0) != (ssize_t)sizeof(shared.token) || !shared.token)
+        shared.token = (uint64_t)(uintptr_t)base ^ (uint64_t)getpid() << 32 ^ (uint64_t)time(NULL);
+    shared.code = code_view;
+    shared.cells = cells_view;
+    cache_load(program, settings, area);
+}
+
+// The shared banks' headers, each a bank of this process's own (above), and the banks for the
+// engines (shared_banks_take). None when the process has no shared banks, or no instance memory to
+// share them through.
+// The headers of the shared banks at `base`, each a bank of this process's own (CodeBank): 0, or -1
+// (the headers made so far stay, unused).
+static int shared_headers(unsigned char *base) {
+    for (size_t i = 0; i < shared.count; ++i) {
+        CodeBank header = {.exec = base + i * X86_SHARED_BANK_BYTES, .size = X86_SHARED_HEADER_BYTES, .fd = -1,
+                           .generation = fork_count()};
+        void *write = code_memfd(&header) ? MAP_FAILED : mmap(NULL, header.size, PROT_NONE, MAP_SHARED, header.fd, 0);
+        pthread_mutex_lock(&banks.lock);
+        CodeBank *bank = write == MAP_FAILED || banks.count == MAX_CODE_BANKS ? NULL : malloc(sizeof(*bank));
+        if (bank) {
+            header.write = write;
+            *bank = header;
+            __atomic_store_n(&banks.list[banks.count], bank, __ATOMIC_RELAXED);
+            __atomic_store_n(&banks.count, banks.count + 1, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&banks.lock);
+        if (!bank) {
+            if (write != MAP_FAILED) munmap(write, header.size);
+            if (header.fd >= 0) close(header.fd);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void shared_banks_start(const LinuxEngineConfig *config) {
+    if (!shared.base || !config->code_share || !config->code_share_area || !config->processes) return;
+    if (shared_headers(shared.base)) return;
+    shared.area = config->code_share;
+    shared.processes = config->processes;
+    shared.instance = config->instance;
+    shared.banks = (X86SharedBanks){
+        .base = (uintptr_t)shared.base, .count = shared.count, .token = shared.token,
+        .area = config->code_share_area->bytes, .area_bytes = sizeof(config->code_share_area->bytes),
+        .lock = shared_lock, .try_lock = shared_try_lock, .unlock = shared_unlock,
+        .cells_template = shared_cells_template, .reset_cells = shared_reset_cells,
+        .prepare_code = shared_prepare_code, .written_cells = shared_written_cells,
+        .image_identity = shared_image_identity,
+    };
+    shared.ready = 1;
+}
+
+// A new view of the shared banks (SharedView), NULL when there is none: right after the banks at base
+// (or after the views there already), where it can, within reach of the code and banks near them.
+static const X86SharedBanks *shared_view_make(void) {
+    size_t size = shared.count * X86_SHARED_BANK_BYTES;
+    pthread_mutex_lock(&shared.views_lock);
+    const X86SharedBanks *made = NULL;
+    size_t number = shared.view_count;
+    unsigned char *base = NULL;
+    for (size_t place = 1; number < SHARED_VIEWS && place <= SHARED_PLACES && !base; ++place) {
+        void *want = shared.base + (number + place) * size;
+        void *got = mmap(want, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+        if (got == want) base = got;
+        else if (got != MAP_FAILED) munmap(got, size); // a kernel without MAP_FIXED_NOREPLACE
+    }
+    if (number < SHARED_VIEWS && !base) {
+        void *got = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (got != MAP_FAILED) base = got;
+    }
+    if (base && (map_banks(base, shared.count, shared.code_fd, shared.cells_fd) || shared_headers(base))) {
+        munmap(base, size); // the headers made, if any, stay listed, and are never found again
+        base = NULL;
+    }
+    if (base) {
+        SharedView *view = &shared.views[number];
+        view->base = base;
+        view->banks = shared.banks;
+        view->banks.view = (uintptr_t)base;
+        __atomic_store_n(&shared.view_count, number + 1, __ATOMIC_RELEASE);
+        made = &view->banks;
+    }
+    pthread_mutex_unlock(&shared.views_lock);
+    return made;
+}
+
+// The shared banks for the engine of an address space this process opens (LinuxEngine.open): those at
+// base for the first, whose headers are there; any other a view of its own when it is a guest
+// window's (only code of one runs in a view, X86SharedBanks.view), NULL otherwise.
+static const X86SharedBanks *shared_banks_take(const LinuxAddressSpace *space) {
+    if (!shared.ready) return NULL;
+    if (!__atomic_exchange_n(&shared.taken, 1, __ATOMIC_ACQ_REL)) return &shared.banks;
+    if (!guest_window_active(&space->window.view) || shared.code_fd < 0) return NULL;
+    return shared_view_make();
+}
+
+static int protect_page(void *context, uint64_t page, int writable) {
+    const LinuxEngineSpace *space = context;
     // The page keeps its guest permissions apart from write; guest pages are never host-executable
     // (host/linux/memory.c).
-    return mprotect((void *)(uintptr_t)page, PAGE_BYTES, PROT_READ | (writable ? PROT_WRITE : 0)) ? -1 : 0;
+    void *host = (void *)guest_window_host(&space->space->window.view, page);
+    return mprotect(host, PAGE_BYTES, PROT_READ | (writable ? PROT_WRITE : 0)) ? -1 : 0;
 }
 
 // The view of guest memory the engine replays stores to watched pages through
@@ -304,7 +824,9 @@ static int open_self_mem(void) {
     return self_mem.fd >= 0 ? 0 : -1;
 }
 
-static int write_guest(uint64_t address, const void *bytes, size_t size) {
+static int write_guest(void *context, uint64_t address, const void *bytes, size_t size) {
+    const LinuxEngineSpace *space = context; // NULL: a host address (write_guest_works)
+    if (space) address = guest_window_host(&space->space->window.view, address);
     if (self_mem.pid != getpid() && open_self_mem()) return -1;
     return pwrite(self_mem.fd, bytes, size, (off_t)address) == (ssize_t)size ? 0 : -1;
 }
@@ -316,14 +838,14 @@ static int write_guest_works(void) {
     if (page == MAP_FAILED) return 0;
     const uint64_t probe = 0x0123456789abcdefu;
     uint64_t seen = 0;
-    int works = !open_self_mem() && !write_guest((uintptr_t)page + 8, &probe, sizeof(probe));
+    int works = !open_self_mem() && !write_guest(NULL, (uintptr_t)page + 8, &probe, sizeof(probe));
     if (works) memcpy(&seen, page + 8, sizeof(seen));
     munmap(page, PAGE_BYTES);
     return works && seen == probe;
 }
 
-static _Noreturn void fault(uint64_t guest_rip, X86ShadowFault kind) {
-    (void)guest_rip;
+static _Noreturn void fault(void *context, uint64_t guest_rip, X86ShadowFault kind) {
+    (void)context, (void)guest_rip;
     if (kind == X86_SHADOW_FAULT_INTERNAL) _exit(EXIT_WORKER_FAILURE);
     // There is no guest handler to run: the process ends with the signal, as on Linux.
     int signal_number = kind == X86_SHADOW_FAULT_ILLEGAL ? SIGILL : SIGSEGV;
@@ -347,12 +869,12 @@ static int holds_memory(void) {
     return task && (task->locks_held & KERNEL_HELD_MEMORY);
 }
 
-static void lock_memory(void) {
-    if (!holds_memory()) linux_memory_read_lock(engine.space);
+static void lock_memory(void *context) {
+    if (!holds_memory()) linux_memory_read_lock(((LinuxEngineSpace *)context)->space);
 }
 
-static void unlock_memory(void) {
-    if (!holds_memory()) linux_memory_read_unlock(engine.space);
+static void unlock_memory(void *context) {
+    if (!holds_memory()) linux_memory_read_unlock(((LinuxEngineSpace *)context)->space);
 }
 
 // A host signal handler's interrupted registers, which struct sigcontext lists in GuestContext's
@@ -375,6 +897,15 @@ static X86ThreadState *thread_state(LinuxGuestThread *thread) {
 
 static void on_fault(int signal, siginfo_t *info, void *context) {
     enum { RFLAGS_TF = 0x100, RFLAGS_AC = 0x40000 };
+    // A page of a chunked window's tables that translated code reads first: made, and the read goes
+    // again (arch/window.h).
+    // Translated code reads its own window's tables: the faulting thread's space's. (Another
+    // process's space may be closing meanwhile, its address space going.)
+    if (signal == SIGSEGV) {
+        X86ThreadState *own = thread_state(linux_thread_current());
+        LinuxAddressSpace *space = own ? ((ShadowThread *)own)->space->space : NULL;
+        if (space && guest_window_table_fault(&space->window, (uintptr_t)info->si_addr)) return;
+    }
     if (signal == SIGSEGV && info->si_code == SEGV_ACCERR) {
         // A write watch: the engine did the store (the thread goes on after it), or the write is
         // retried on a writable page.
@@ -382,7 +913,12 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
         host_registers(&regs, context);
         fpregset_t fp = ((const ucontext_t *)context)->uc_mcontext.fpregs;
         const unsigned char(*xmm)[16] = fp ? (const unsigned char(*)[16])(const void *)fp->_xmm : NULL;
-        int watch = x86_shadow_write_fault(thread_state(linux_thread_current()), (uintptr_t)info->si_addr, &regs, xmm);
+        // The faulting thread's own space first: another process's may be closing meanwhile.
+        X86ThreadState *own = thread_state(linux_thread_current());
+        LinuxEngineSpace *space = own ? (LinuxEngineSpace *)((ShadowThread *)own)->space : NULL;
+        if (!space || !holds(space, (uintptr_t)info->si_addr)) space = space_holding((uintptr_t)info->si_addr);
+        int watch = space ? x86_shadow_write_fault(space->shadow, thread_state(linux_thread_current()),
+                                                   guest_of(space, (uintptr_t)info->si_addr), &regs, xmm) : 0;
         if (watch == X86_WRITE_REPLAYED) set_host_registers(context, &regs);
         if (watch) return;
     }
@@ -413,7 +949,12 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
         // The CPU reports traps (#BP, #DB) past the instruction, faults at it.
         // The CPU's exception, as the host kernel's sigcontext names it, is the guest's too.
         const ucontext_t *uc = context;
-        X86ShadowSignal fault = {.signal = signal, .code = info->si_code, .address = (uintptr_t)info->si_addr,
+        // An address in a guest window is the guest's to see (a host PC, SIGILL's and SIGFPE's, is not).
+        uint64_t address = (uintptr_t)info->si_addr;
+        const LinuxEngineSpace *in = shadow_space_of(state);
+        const GuestWindow *window = &in->space->window.view;
+        if (guest_window_holds(window, (uintptr_t)address)) address = guest_window_guest(window, address);
+        X86ShadowSignal fault = {.signal = signal, .code = info->si_code, .address = address,
                                  .after = signal == SIGTRAP, .has_trap = 1,
                                  .trapno = (uint32_t)uc->uc_mcontext.gregs[REG_TRAPNO],
                                  .error = (uint32_t)uc->uc_mcontext.gregs[REG_ERR]};
@@ -458,7 +999,7 @@ static void shadow_kick(LinuxGuestThread *thread);
 // X86ShadowHost.kick. The engine only kicks threads it lists, which have not detached yet.
 static void shadow_kick_state(X86ThreadState *state) { shadow_kick(((ShadowThread *)state)->thread); }
 
-// ELFRUN_SHADOW_PERFMAP: perf's map of translated code (X86ShadowHost.name_code), which perf reads
+// --debug shadow-perfmap: perf's map of translated code (X86ShadowHost.name_code), which perf reads
 // for code that no file backs: /tmp/perf-PID.map of the worker's process, opened as the engine
 // starts. A forked child opens its own as it names code; where it cannot, its names go on to the
 // parent's map.
@@ -488,22 +1029,91 @@ static void name_code(uintptr_t start, size_t size, const char *name) {
     }
 }
 
-// After a guest fork, in the child: the forking thread is the only one, and the engine's lock,
-// which it took for the fork, is let go.
-static void fork_child(void) {
-    x86_shadow_thread_alone(thread_state(linux_thread_current()));
-    x86_shadow_unlock();
+// Before a guest fork, in the parent: every space's engine lock, across the fork, taken in the
+// order the spaces were opened; and after it.
+static void fork_prepare(void) {
+    for (LinuxEngineSpace *space = engine.spaces; space; space = space->next) x86_shadow_lock(space->shadow);
 }
 
-static const char *shadow_init(const LinuxEngineConfig *config) {
-    engine.handler = config->handler;
-    engine.space = config->space;
-    engine.safe_point = config->safe_point;
-    engine.sent_signal = config->sent_signal;
-    engine.print_stats = getenv("ELFRUN_SHADOW_STATS") != NULL;
-    if (getenv("ELFRUN_SHADOW_PERFMAP")) perf_map_open();
+static void fork_parent(void) {
+    for (LinuxEngineSpace *space = engine.spaces; space; space = space->next) x86_shadow_unlock(space->shadow);
+}
+
+// After a guest fork, in the child: the forking thread is the only one, in its own space, and
+// the engines' locks, which it took for the fork, are let go.
+static void fork_child(void) {
+    X86ThreadState *state = thread_state(linux_thread_current());
+    for (LinuxEngineSpace *space = engine.spaces; space; space = space->next) {
+        x86_shadow_thread_alone(space->shadow, state && state->engine == space->shadow ? state : NULL);
+        x86_shadow_unlock(space->shadow);
+    }
+}
+
+// The engines of the address spaces whose processes ended, which open hands out again: a chunk of
+// the host's memory (the engine's tables, its code banks' reservations) each, which the next process
+// would make again.
+static pthread_mutex_t closed_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static LinuxEngineSpace *reopen(LinuxAddressSpace *space) {
+    pthread_mutex_lock(&closed_lock);
+    LinuxEngineSpace *found = NULL;
+    for (LinuxEngineSpace *at = engine.spaces; at && !found; at = at->next)
+        if (!at->space) found = at;
+    if (found) {
+        x86_shadow_rebind(found->shadow, &space->memory, &space->window.view);
+        __atomic_store_n(&found->space, space, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&closed_lock);
+    return found;
+}
+
+static void shadow_close(LinuxEngineSpace *space) {
+    x86_shadow_close(space->shadow);
+    pthread_mutex_lock(&closed_lock);
+    __atomic_store_n(&space->space, NULL, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&closed_lock);
+}
+
+// BMI2 from CPUID leaf 7 directly: __builtin_cpu_supports needs the compiler runtime's __cpu_model,
+// which a static link against musl does not carry.
+static int host_has_bmi2(void) {
+    unsigned eax, ebx, ecx, edx;
+    if (__get_cpuid_max(0, NULL) < 7) return 0;
+    __cpuid_count(7, 0, eax, ebx, ecx, edx);
+    (void)eax; (void)ecx; (void)edx;
+    return (ebx >> 8) & 1;
+}
+
+static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **opened) {
+    if ((*opened = reopen(space))) return NULL;
+    LinuxEngineSpace *own = calloc(1, sizeof(*own));
+    if (!own) return "no memory for the shadow engine";
+    own->space = space;
+    // Translated code of a guest window reads its base from GS (arch/x86_64/window.h): rdgsbase in
+    // user mode, which the CPU and the kernel must allow.
+    if (guest_window_active(&space->window.view) && !window_by_words(&space->window.view) &&
+        !(getauxval(AT_HWCAP2) & HWCAP2_FSGSBASE)) {
+        free(own);
+        return "a guest window needs FSGSBASE (rdgsbase in user mode)";
+    }
+    // A chunked one's code finds the chunk with rorx (arch/x86_64/window.c).
+    if (guest_window_chunked(&space->window.view) && !host_has_bmi2()) {
+        free(own);
+        return "a chunked guest window needs BMI2";
+    }
+    // The shared banks' headers are this process's: the first engine it opens has them, every other
+    // a view of its own.
+    const X86SharedBanks *banks = shared_banks_take(space);
+    // A reg window's threads keep their guest r15 in their window words, at this offset from GS
+    // (every space of the process has the same kind of window).
+    if (window_by_words(&space->window.view) && engine.window_variant == VARIANT_REG)
+        x86_window_reg_slot = (int32_t)offsetof(LinuxGuestThread, window_words);
     const X86ShadowHost host = {
-        .memory = &config->space->memory,
+        .memory = &space->memory,
+        .window = space->window.view,
+        .window_slot = window_by_words(&space->window.view) ? (int32_t)offsetof(LinuxGuestThread, window_words) : 0,
+        .window_reg = window_by_words(&space->window.view) && engine.window_variant == VARIANT_REG,
+        .context = own,
         .lock_memory = lock_memory,
         .unlock_memory = unlock_memory,
         .allocate_code = allocate_code,
@@ -513,21 +1123,50 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
         .commit_code = commit_code,
         .writable_code = writable_code,
         .protect_page = protect_page,
-        .write_guest = write_guest_works() ? write_guest : NULL,
+        .write_guest = engine.write_guest ? write_guest : NULL,
         .fault = fault,
-        .safe_point = config->safe_point ? safe_point : NULL,
-        .kick = config->safe_point ? shadow_kick_state : NULL,
-        .policy = config->insn_policy,
+        .safe_point = engine.safe_point ? safe_point : NULL,
+        .kick = engine.safe_point ? shadow_kick_state : NULL,
+        .policy = engine.insn_policy,
         .insn = {.random = random_bytes},
-        .trace = getenv("ELFRUN_SHADOW_TRACE") != NULL,
+        .trace = debug_option("shadow-trace") != NULL,
         .name_code = perf_map.fd >= 0 ? name_code : NULL,
+        .shared = banks,
     };
-    if (x86_shadow_init(&host)) return "cannot start the shadow engine";
+    if (!(own->shadow = x86_shadow_init(&host))) {
+        if (banks == &shared.banks) shared.taken = 0; // a view stays, unused
+        free(own);
+        return "cannot start the shadow engine";
+    }
+    LinuxEngineSpace **link = &engine.spaces;
+    while (*link) link = &(*link)->next;
+    __atomic_store_n(link, own, __ATOMIC_RELEASE); // a fault handler may walk the list meanwhile
+    *opened = own;
+    return NULL;
+}
+
+static const char *shadow_init(const LinuxEngineConfig *config) {
+    engine.handler = config->handler;
+    engine.safe_point = config->safe_point;
+    engine.sent_signal = config->sent_signal;
+    engine.insn_policy = config->insn_policy;
+    engine.print_stats = debug_option("shadow-stats") != NULL;
+    engine.write_guest = write_guest_works();
+    const char *variant = debug_option("window-variant");
+    if (variant && !strcmp(variant, "slot")) engine.window_variant = VARIANT_SLOT;
+    else if (variant && !strcmp(variant, "reg")) engine.window_variant = VARIANT_REG;
+    else if (variant && strcmp(variant, "gs")) return "--debug window-variant is not gs, slot or reg";
+    // Where window_state is from the FS base, for translated code of guest windows.
+    unsigned long fs_base = 0;
+    if (syscall(SYS_arch_prctl, ARCH_GET_FS, &fs_base)) return "cannot read the FS base";
+    x86_window_state_offset = (int32_t)((intptr_t)&window_state - (intptr_t)fs_base);
+    if (debug_option("shadow-perfmap")) perf_map_open();
+    shared_banks_start(config);
     // The worker forks (guest fork): the child must not inherit the engine's lock held. Both
     // processes then share the banks' memfds (writable_code):
     // the fork is counted with the lock held (prepare handlers run in the reverse order of their
     // registration).
-    if (pthread_atfork(forking, NULL, NULL) || pthread_atfork(x86_shadow_lock, x86_shadow_unlock, fork_child))
+    if (pthread_atfork(forking, NULL, NULL) || pthread_atfork(fork_prepare, fork_parent, fork_child))
         return "cannot register the engine's fork handlers";
     struct sigaction action = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
     // A kick waits until the fault is dealt with: it must see where the thread goes on.
@@ -541,18 +1180,41 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
 
 static ShadowThread *shadow_of(LinuxGuestThread *thread) { return (ShadowThread *)thread->engine_state; }
 
+// Into translated code at `pc`: a thread of a guest window by the entry that leaves GS alone, but
+// for a window whose base is in the thread block's words (window_by_words), whose thread block holds
+// the base and the registers translated code borrows, and in the reg variant the guest's r15 too
+// while the thread runs.
+static _Noreturn void enter_translated(X86ThreadState *state, uintptr_t pc) {
+    if (state->window && window_by_words(state->window)) {
+        LinuxGuestThread *thread = ((ShadowThread *)state)->thread;
+        thread->window_words[X86_WINDOW_WORD_BASE / 8] = state->window->base;
+        state->window_words = thread->window_words;
+        x86_64_shadow_enter_asm(state, pc);
+    }
+    if (state->window) x86_64_shadow_enter_window_asm(state, pc);
+    x86_64_shadow_enter_asm(state, pc);
+}
+
 static ShadowThread *new_shadow_thread(void) {
     ShadowThread *shadow = aligned_alloc(16, sizeof(*shadow));
     if (shadow) memset(shadow, 0, sizeof(*shadow));
     return shadow;
 }
 
-static int shadow_attach(LinuxGuestThread *thread, void *dispatch_top) {
+static int shadow_attach(LinuxGuestThread *thread, LinuxEngineSpace *space, void *dispatch_top) {
     ShadowThread *shadow = shadow_of(thread);
     int created = !shadow;
     if (created && !(shadow = new_shadow_thread())) return -LINUX_ENOMEM;
     int error = linux_thread_prepare(thread);
-    if (!error && syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)(uintptr_t)thread)) {
+    // GS: the thread block, or a guest window's base (whose threads find their state in window_state).
+    // GS: the thread block, or a guest window's base, or a chunked one's delta table (arch/window.h).
+    // GS: the thread block for a window whose base is in its words (window_by_words).
+    const GuestWindow *window = &space->space->window.view;
+    uintptr_t gs = guest_window_chunked(window) ? (uintptr_t)window->delta
+                   : window->base && !window_by_words(window) ? window->base
+                                                              : (uintptr_t)thread;
+    window_state = &shadow->state;
+    if (!error && syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)gs)) {
         linux_thread_release(thread);
         error = -LINUX_EPERM;
     }
@@ -562,18 +1224,25 @@ static int shadow_attach(LinuxGuestThread *thread, void *dispatch_top) {
     }
     shadow->dispatch_top = dispatch_top;
     shadow->thread = thread;
+    shadow->space = space;
     shadow->state.dispatch_sp = dispatch_top;
     shadow->state.task = thread->task;
     thread->engine_state = &shadow->state;
     return 0;
 }
 
-static _Noreturn void shadow_enter(LinuxGuestThread *thread, const LinuxProgram *program) {
+// In execve, inside the call: the state is the thread's own until the call returns
+// (x86_shadow_host_syscall), which loads `regs` back into it, and its dispatch stack is the one
+// the call runs on, at the same top. A kick not yet answered by a safe point (thread->interrupted,
+// which only the safe point clears) is still the new program's to answer: every host call would
+// fail with EINTR until it is.
+static void shadow_start(LinuxGuestThread *thread, const LinuxProgram *program, GuestContext *regs) {
     ShadowThread *shadow = shadow_of(thread);
-    x86_shadow_thread_init(&shadow->state, shadow->dispatch_top, program->entry, program->sp);
+    x86_shadow_thread_init(shadow->space->shadow, &shadow->state, shadow->dispatch_top, program->entry, program->sp);
+    if (atomic_load(&thread->interrupted)) x86_shadow_request_safe_point(&shadow->state);
     shadow->state.fs_base = thread->guest_fs;
     shadow->state.task = thread->task;
-    x86_64_shadow_enter_asm(&shadow->state, x86_shadow_continue(&shadow->state));
+    if (regs) worker_context(regs, thread, &shadow->state);
 }
 
 static int shadow_clone(LinuxGuestThread *parent, LinuxGuestThread *child, uint64_t stack) {
@@ -581,6 +1250,21 @@ static int shadow_clone(LinuxGuestThread *parent, LinuxGuestThread *child, uint6
     if (!shadow) return -LINUX_ENOMEM;
     x86_shadow_thread_clone(&shadow->state, &shadow_of(parent)->state, NULL, stack);
     shadow->thread = child;
+    shadow->space = shadow_of(parent)->space;
+    shadow->state.fs_base = child->guest_fs;
+    shadow->state.task = child->task;
+    child->engine_state = &shadow->state;
+    return 0;
+}
+
+static int shadow_fork(LinuxGuestThread *parent, LinuxGuestThread *child, LinuxEngineSpace *space, uint64_t stack) {
+    ShadowThread *shadow = new_shadow_thread();
+    if (!shadow) return -LINUX_ENOMEM;
+    // The child's engine starts from what its parent's shares (x86_shadow_fork_space).
+    x86_shadow_fork_space(space->shadow, shadow_of(parent)->space->shadow);
+    x86_shadow_thread_fork(&shadow->state, &shadow_of(parent)->state, space->shadow, stack);
+    shadow->thread = child;
+    shadow->space = space;
     shadow->state.fs_base = child->guest_fs;
     shadow->state.task = child->task;
     child->engine_state = &shadow->state;
@@ -589,12 +1273,12 @@ static int shadow_clone(LinuxGuestThread *parent, LinuxGuestThread *child, uint6
 
 static _Noreturn void shadow_resume(LinuxGuestThread *thread) {
     X86ThreadState *state = &shadow_of(thread)->state;
-    x86_64_shadow_enter_asm(state, x86_shadow_continue(state));
+    enter_translated(state, x86_shadow_continue(state));
 }
 
 static int shadow_restore(LinuxGuestThread *thread, const unsigned char *record, size_t size) {
     ShadowThread *shadow = shadow_of(thread);
-    int error = x86_shadow_thread_restore(&shadow->state, shadow->dispatch_top, record, size, thread->guest_fs);
+    int error = x86_shadow_thread_restore(shadow->space->shadow, &shadow->state, shadow->dispatch_top, record, size, thread->guest_fs);
     shadow->state.task = thread->task;
     return error;
 }
@@ -602,6 +1286,13 @@ static int shadow_restore(LinuxGuestThread *thread, const unsigned char *record,
 static void shadow_detach(LinuxGuestThread *thread) {
     if (shadow_of(thread)) x86_shadow_thread_exit(&shadow_of(thread)->state);
     linux_thread_release(thread);
+    free(shadow_of(thread));
+    thread->engine_state = NULL;
+}
+
+static void shadow_forget(LinuxGuestThread *thread) {
+    if (shadow_of(thread)) x86_shadow_thread_forget(&shadow_of(thread)->state);
+    linux_thread_forget(thread);
     free(shadow_of(thread));
     thread->engine_state = NULL;
 }
@@ -619,13 +1310,16 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
                  state->saved_r10, state->saved_r8, state->saved_r9},
         .regs = &regs,
     };
-    if (engine.print_stats && call.number == SYS_exit_group) x86_shadow_print_stats();
+    if (engine.print_stats && call.number == SYS_exit_group) x86_shadow_print_stats(state->engine);
     engine.handler(thread, &call);
     engine_context(state, thread, &regs);
     return x86_shadow_continue(state);
 }
 
+// The host thread's mark first, then the engine's request: a state set up again meanwhile
+// (shadow_start) either keeps the request or sees the mark.
 static void shadow_kick(LinuxGuestThread *thread) {
+    atomic_store(&thread->interrupted, 1);
     X86ThreadState *state = thread_state(thread);
     if (state) x86_shadow_request_safe_point(state);
     linux_thread_kick(thread);
@@ -647,18 +1341,39 @@ static int64_t shadow_arch_prctl(LinuxGuestThread *thread, uint64_t code, uint64
     return result;
 }
 
+static void shadow_thread_bases(LinuxGuestThread *thread, int set, uint64_t base[2]) {
+    X86ThreadState *state = &shadow_of(thread)->state;
+    state->fs_base = thread->guest_fs;
+    x86_shadow_thread_bases(state, set, base);
+    thread->guest_fs = state->fs_base;
+}
+
+void linux_shadow_mapped_file(LinuxEngineSpace *space, uint64_t start, uint64_t size, uint64_t offset,
+                              const X86FileIdentity *file) {
+    x86_shadow_mapped_file(space->shadow, start, size, offset, file);
+}
+
+// LinuxEngine.exec: the program the engine translated goes.
+static void shadow_exec(LinuxEngineSpace *space) { x86_shadow_reset_all(space->shadow); }
+
 const LinuxEngine linux_shadow_engine = {
     .name = "x86-64",
     .init = shadow_init,
+    .open = shadow_open,
     .attach = shadow_attach,
-    .exec = x86_shadow_reset_all,
-    .enter = shadow_enter,
+    .exec = shadow_exec,
+    .start = shadow_start,
     .clone = shadow_clone,
+    .fork = shadow_fork,
+    .close = shadow_close,
     .resume = shadow_resume,
     .restore = shadow_restore,
     .detach = shadow_detach,
+    .forget = shadow_forget,
     .kick = shadow_kick,
     .interrupted = shadow_interrupted,
     .arch_prctl = shadow_arch_prctl,
+    .thread_bases = shadow_thread_bases,
+    .mapped_file = linux_shadow_mapped_file,
 };
 

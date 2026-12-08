@@ -6,12 +6,13 @@
 #include "nt.h"
 #include "serial.h"
 #include "threads.h"
-#include "../../core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "core/event/pipe.h"
 #include "core/instance/instance.h"
 #include "core/task/exec_record.h"
 #include "core/task/sys_signal.h"
 #include "core/fd/fd_events.h"
+#include "core/fd/files.h"
 #include "../../core/fs/kernfs.h"
 #include "../../core/fs/listing.h"
 #include "core/snapshot/snapshot.h"
@@ -40,6 +41,7 @@ typedef struct {
 typedef struct {
     HANDLE handle;
     const void *owner;
+    KernelHostfs *hostfs; // a host directory's file: the hostfs over it (windows_file_set_hostfs)
     const KernelBlockHooks *block;
     volatile LONG flags; // the open flags, KOPEN_*
     _Atomic(KernelDescriptionStatus *) shared_status;
@@ -393,7 +395,15 @@ static int listing_seek(void *object, int64_t cookie) {
     return 0;
 }
 
-static const KernelListingSource listing_source = {.read = listing_read, .seek = listing_seek};
+// A directory of a host directory file system (dir_fs.h): its entries' records, as core/fs/listing.h
+// asks for marker files.
+static int listing_record(void *object, const char *name, KernelOwner *out) {
+    WindowsFile *file = object;
+    if (!file->hostfs || (!*name && !kernel_hostfs_nonliteral_possible(file->hostfs))) return 0;
+    return nt_owner_read_at(file->handle, name, out);
+}
+
+static const KernelListingSource listing_source = {.read = listing_read, .seek = listing_seek, .record = listing_record};
 
 static int64_t file_getdents(void *object, void *buffer, size_t capacity) {
     WindowsFile *file = object;
@@ -745,6 +755,7 @@ const KernelSnapshotFileKind windows_file_snapshot_kinds[2] = {
 
 const KernelFileOps windows_file_ops = {
     .concurrent = 1,
+    .host_identity = 1,
     .atomic_position = file_atomic_position,
     .scope = KSCOPE_DESCRIPTION,
     .fork_prepare = file_fork_prepare,
@@ -810,6 +821,10 @@ int windows_file_open(void *handle, uint64_t kflags, unsigned properties, const 
     return 0;
 }
 
+void windows_file_set_hostfs(GuestFdResource *resource, KernelHostfs *hostfs) {
+    if (resource->ops == &windows_file_ops) ((WindowsFile *)resource->metadata)->hostfs = hostfs;
+}
+
 const void *windows_file_owner(const GuestFdResource *resource) {
     return resource->ops == &windows_file_ops ? ((const WindowsFile *)resource->metadata)->owner : NULL;
 }
@@ -870,13 +885,27 @@ int windows_file_inherit(const GuestFdResource *resource, WindowsFileRecord *rec
     return 1;
 }
 
+// What a record says of the file besides its handle: its description to locks, its pipe.
+static void adopt_rest(const WindowsFileRecord *record, GuestFdResource *out) {
+    if (record->description) windows_file_locks_adopt(&((WindowsFile *)out->metadata)->locks, record->description);
+    windows_file_set_pipe(out, record->pipe);
+}
+
 int windows_file_adopt(const WindowsFileRecord *record, const KernelBlockHooks *block, GuestFdResource *out) {
     if (record->serial_port)
         return windows_serial_file((HANDLE)(uintptr_t)record->handle, record->serial_port, record->flags, block, out);
     int error = windows_file_open((HANDLE)(uintptr_t)record->handle, record->flags, record->properties, NULL, block, out);
-    if (!error && record->description)
-        windows_file_locks_adopt(&((WindowsFile *)out->metadata)->locks, record->description);
-    if (!error) windows_file_set_pipe(out, record->pipe);
+    if (!error) adopt_rest(record, out);
+    return error;
+}
+
+// A handoff's file in the child: its mount's file again where the record names one (a directory
+// of a host directory, which openat and fchdir use, as on a POSIX host), else an ownerless one.
+static int adopt_handoff(const KernelFiles *files, const WindowsFileRecord *record, GuestFdResource *out) {
+    int error = record->mount ? kernel_files_adopt(files, record->mount, (int64_t)record->handle, record->flags, out)
+                              : -LINUX_ENOENT;
+    if (error == -LINUX_ENOENT) return windows_file_adopt(record, files->block, out);
+    if (!error) adopt_rest(record, out);
     return error;
 }
 
@@ -912,7 +941,6 @@ int windows_file_snapshot_import(Instance *instance, const WindowsFileRecord *re
 
 static int handoff_put(const KernelFiles *files, const GuestFdResource *resource, int share_description,
                        int64_t *handle, SnapshotWriter *out) {
-    (void)files;
     if (resource->ops != &windows_file_ops) return 0;
     WindowsFile *file = resource->metadata;
     // vfork+exec writes its handoff before reserving the child's hold. Publish the description ID
@@ -925,6 +953,7 @@ static int handoff_put(const KernelFiles *files, const GuestFdResource *resource
     int inherited = windows_file_inherit(resource, &record);
     if (inherited <= 0) return inherited;
     if (share_description) record.status = file->status_id;
+    record.mount = file->owner && !record.serial_port ? kernel_files_mount_key(files, resource) : 0;
     *handle = (int64_t)record.handle;
     snapshot_put_bytes(out, &record, sizeof(record)); // read by the same build
     return 1;
@@ -936,7 +965,7 @@ static int handoff_get(KernelFiles *files, Instance *instance, int64_t handle, S
     snapshot_get_bytes(in, &record, sizeof(record));
     if (in->error) return in->error;
     record.handle = (uint64_t)handle;
-    if (!kernel_object_valid(record.status)) return windows_file_adopt(&record, files->block, out);
+    if (!kernel_object_valid(record.status)) return adopt_handoff(files, &record, out);
     KernelObjects *objects = instance ? instance->objects : NULL;
     KernelDescriptionStatus *status = kernel_description_status(objects, record.status);
     if (!status) {
@@ -947,7 +976,7 @@ static int handoff_get(KernelFiles *files, Instance *instance, int64_t handle, S
     // wrapper, including for a pipe handle whose wait mode Windows configures from those flags.
     kernel_ptable_lock_word(objects->processes, &status->lock);
     record.flags = atomic_load(&status->flags);
-    int error = windows_file_adopt(&record, files->block, out);
+    int error = adopt_handoff(files, &record, out);
     if (!error) bind_status(out->metadata, instance, record.status, status);
     kernel_ptable_unlock_word(&status->lock);
     return error;

@@ -17,16 +17,23 @@ void darwin_futex_reset_after_fork(void) {
     kernel_futex_reset_after_fork(&darwin_futex_table);
 }
 
+// The process lock a futex wait lets go of while it sleeps, and the memory whose code the engine
+// runs (exec_host_block).
+typedef struct {
+    pthread_mutex_t *lock;
+    const GuestMemory *memory;
+} ProcessLock;
+
 static void unlock_process_lock(void *ctx) {
-    pthread_mutex_t *lock = ctx;
-    exec_host_block();
-    pthread_mutex_unlock(lock);
+    ProcessLock *held = ctx;
+    exec_host_block(held->memory);
+    pthread_mutex_unlock(held->lock);
 }
 
 static void lock_process_lock(void *ctx) {
-    pthread_mutex_t *lock = ctx;
-    pthread_mutex_lock(lock);
-    exec_host_unblock();
+    ProcessLock *held = ctx;
+    pthread_mutex_lock(held->lock);
+    exec_host_unblock(held->memory);
 }
 
 int darwin_futex_wake_word(const GuestMemory *memory, uint64_t address, int count) {
@@ -53,10 +60,11 @@ void darwin_futex_exit_robust_list(const GuestMemory *memory, uint64_t head_addr
 
 int64_t darwin_futex_tid(const GuestMemory *memory, pthread_mutex_t *lock, const uint64_t args[6], uint32_t tid) {
     ensure_initialized();
+    ProcessLock held = {.lock = lock, .memory = memory};
     KernelFutexHooks hooks = {
         .unlock_before_sleep = lock ? unlock_process_lock : NULL,
         .lock_after_sleep    = lock ? lock_process_lock : NULL,
-        .ctx                 = lock,
+        .ctx                 = &held,
     };
     return kernel_futex_op_tid(&darwin_futex_table, memory, args, &hooks, tid);
 }

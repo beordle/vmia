@@ -32,6 +32,7 @@ enum {
     KERNEL_CAP_SETPCAP = 8,
     KERNEL_CAP_LINUX_IMMUTABLE = 9,
     KERNEL_CAP_NET_BIND_SERVICE = 10,
+    KERNEL_CAP_IPC_LOCK = 14,
     KERNEL_CAP_IPC_OWNER = 15,
     KERNEL_CAP_SYS_CHROOT = 18,
     KERNEL_CAP_SYS_PTRACE = 19,
@@ -97,7 +98,7 @@ const KernelIdentity *kernel_identity(void);
 // "UID" or "UID:GID", decimal: 0, or -LINUX_EINVAL.
 int kernel_identity_parse(const char *text, KernelIdentity *out);
 // Configures the identity a worker is given: `user` as --user takes it (NULL or "": root), and
-// set-ID bits honored when `allow_setuid` is "1" (ELFRUN_USER and ELFRUN_ALLOW_SETUID). 0, or
+// set-ID bits honored when `allow_setuid` is "1" (--user and --allow-setuid). 0, or
 // -LINUX_EINVAL for a `user` that is not UID[:GID].
 int kernel_identity_setup(const char *user, const char *allow_setuid);
 // The credentials of the instance's first process: root's, or a plain user's (no capabilities but

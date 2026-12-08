@@ -3,7 +3,7 @@
 
 #include "core/instance/broker.h"
 #include "core/instance/object.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 
 #include <string.h>
 
@@ -41,6 +41,22 @@ int kernel_broker_socket_pin(KernelBrokerSockets *pins, KernelObjects *objects, 
     if (!description.index || description.index >= KERNEL_OBJECTS || pid <= 0) return -LINUX_EINVAL;
     kernel_ptable_lock_word(objects->processes, &pins->lock);
     if (!kernel_object_held(objects, description, pid)) {
+        kernel_ptable_unlock_word(&pins->lock);
+        return -LINUX_ESTALE;
+    }
+    KernelBrokerSocket *slot = &pins->slots[role][description.index];
+    KernelBrokerSocket replaced = *slot;
+    *slot = (KernelBrokerSocket){.description = description, .socket = socket};
+    kernel_ptable_unlock_word(&pins->lock);
+    if (kernel_object_valid(replaced.description)) drop(replaced.socket);
+    return 0;
+}
+
+int kernel_broker_socket_install(KernelBrokerSockets *pins, KernelObjects *objects, KernelObjectId description,
+                                 KernelBrokerSocketRole role, uintptr_t socket, void (*drop)(uintptr_t)) {
+    if (!description.index || description.index >= KERNEL_OBJECTS) return -LINUX_EINVAL;
+    kernel_ptable_lock_word(objects->processes, &pins->lock);
+    if (!kernel_object_live(objects, description)) {
         kernel_ptable_unlock_word(&pins->lock);
         return -LINUX_ESTALE;
     }
@@ -101,6 +117,8 @@ static int hold_add(KernelBrokerHolds *holds, int64_t own, int64_t *id) {
     unlock_holds(holds);
     return error;
 }
+
+int kernel_broker_hold_add(KernelBrokerHolds *holds, int64_t own, int64_t *id) { return hold_add(holds, own, id); }
 
 // The broker's handle of hold `id`, taken out of the table when `remove`.
 static int hold_find(KernelBrokerHolds *holds, int64_t id, int remove, int64_t *own) {

@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <time.h>
 
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 
 int64_t darwin_guest_random(const GuestMemory *memory, const uint64_t args[6]) {
     if ((args[2] & ~UINT64_C(7)) || (args[2] & 6) == 6) return -LINUX_EINVAL;

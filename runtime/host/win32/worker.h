@@ -6,34 +6,39 @@
 
 #include <stddef.h>
 
-// Everything a Windows worker starts a guest with, whichever guest architecture it runs. The
-// launcher (host/win32/launcher.c) decides all of it, and hands it to a sandboxed worker in a
-// read-only section (host/win32/worker_options.h): the worker reads nothing from its own Windows
-// environment, which the AppContainer worker does not get.
+// Everything a Windows worker starts a guest with, whichever guest architecture it runs: what the
+// launcher (host/win32/launcher.c) made of the command line's RunSpec (core/instance/run_spec.h)
+// for a process that can open no host path. It hands it to the worker in a read-only section
+// (host/win32/worker_options.h): the worker reads nothing from its own Windows environment, which
+// the AppContainer worker does not get.
 //
-// Handles are open, inheritable, read-only handles that the worker owns; INVALID_HANDLE_VALUE
-// stands for an absent one. Strings that the guest sees are UTF-8.
+// Handles are open, inheritable handles that the worker owns; INVALID_HANDLE_VALUE stands for an
+// absent one. Strings are UTF-8.
+enum { WINDOWS_WORKER_MOUNTS = 8 };
+
+// A host directory in the guest (-v, or --root for the one at "/"), opened by the launcher
+// (FILE_LIST_DIRECTORY).
 typedef struct {
-    HANDLE program;                // the ELF to run
-    HANDLE interpreter;            // the PT_INTERP the program names, at guest path interpreter_path
-    const char *interpreter_path;  // "" when there is no interpreter
-    HANDLE replacement;            // the ELF a guest execve of replacement_path runs
-    const char *replacement_path;  // "" when there is no replacement
-    HANDLE rootfs;                 // read-only Linux root file system pack (core/fs/imagefs.h)
+    const char *guest_path;
+    HANDLE root;
+    int read_only;
+    int immutable; // nothing changes it while the instance runs (core/fs/indexfs.h); read-only
+} WindowsWorkerMount;
+
+typedef struct {
+    // The root file system, when no mount is at "/": a read-only Linux root file system pack
+    // (core/fs/imagefs.h), or absent for an empty one in memory.
+    HANDLE rootfs;
     int rootfs_writable;           // the pack is the lower layer of an overlay over a tmpfs (core/fs/overlayfs.h)
     HANDLE rootfs_upper;           // or over this host directory, which keeps the changes (FILE_LIST_DIRECTORY)
+    WindowsWorkerMount mounts[WINDOWS_WORKER_MOUNTS];
+    size_t mount_count;
     size_t argc;
-    char **argv;                   // the guest's argv; argv[0] is the name it was started by
+    char **argv;                   // the guest's argv; argv[0] is the program, a path of the guest
     size_t envc;
     char **environment;            // the guest's "NAME=VALUE" strings, in order
-    struct {
-        const char *guest_path;    // where the directory appears in the guest; NULL: no mount
-        const wchar_t *host_path;  // the directory on the host, for messages
-        HANDLE root;               // the directory, opened by the launcher (FILE_LIST_DIRECTORY)
-        int read_only;
-        int immutable;             // nothing changes it while the instance runs (core/fs/indexfs.h); read-only
-    } mount;
-    const char *trace;             // ELFRUN_TRACE syntax: "1", or categories such as "sys,fs"; NULL: off
+    const char *cwd;               // the guest's working directory; NULL: "/"
+    const char *trace;             // "1", or categories such as "sys,fs" (core/trace.h); NULL: off
     // Where the guest's network traffic goes (kernel_egress_parse, core/net/egress.h): "deny",
     // "socks5://[USER[:PASSWORD]@]HOST:PORT" or "http://[USER[:PASSWORD]@]HOST:PORT"; NULL: directly. It may hold credentials, which the
     // guest never sees.
@@ -41,9 +46,8 @@ typedef struct {
     // The DNS rules (kernel_egress_set_dns, core/net/dns.h), as text: the launcher reads a rules
     // file (--dns rules:FILE) and passes its contents. NULL: the egress setting's default; "": none.
     const char *dns;
-    int stats;                    // print system call statistics when the guest exits
     const char *cpu;               // the CPU baseline the guest is shown (abi/cpu_model.h), such as
-                                   // "x86-64-v3"; NULL: the worker's default
+                                   // "x86-64-v3"; NULL: the host's own
     // The instance the guest's first process starts (host/win32/broker.h): the section of its shared
     // memory, read-write, and the name of its broker's pipe. The x86-64 worker needs both.
     HANDLE instance;
@@ -55,17 +59,19 @@ typedef struct {
     // NULL: root. And whether execve honors set-ID bits (--allow-setuid).
     const char *user;
     int allow_setuid;
+    // The debugging switches (--debug, core/util/debug_options.h), each "KEY" or "KEY=VALUE".
+    size_t debugc;
+    char **debug;
     // Snapshots (refactor/11-snapshot.md). `snapshot` is one to continue, read-only, in place of
-    // `program`, which is then absent, as are the arguments and environment: the snapshot has
-    // them. `remap` lists the mounts that stand for the snapshot's whatever they are
-    // (KernelSnapshotRestore.remap); NULL: none. `control` is the server end of a named pipe the
-    // worker takes control commands on (host/win32/control.h), such as taking a snapshot; absent:
-    // none.
+    // a program: the arguments and environment are then absent, as the snapshot has them. `remap`
+    // lists the mounts that stand for the snapshot's whatever they are
+    // (KernelSnapshotRestore.remap); NULL: none. `control` is the pipe the launcher hands this worker
+    // the commands of an instance that has a name on (host/win32/control.h); absent: none.
     HANDLE snapshot;
     unsigned snapshot_index;
     const char *remap;
     HANDLE control;
-    // The launcher started the worker in no AppContainer (--sandbox=none), which the worker then
+    // The launcher started the worker in no AppContainer (--sandbox none), which the worker then
     // does not require of itself or its fork children; 0: it must run in one.
     int unsandboxed;
 } WindowsWorkerOptions;
@@ -73,7 +79,9 @@ typedef struct {
 // The worker's entry points, which the launcher (host/win32/launcher.c) calls. Each worker build
 // links one worker that defines both: worker/win32_x86_64.c for x86-64 guests, worker/win32_aarch64.c
 // for AArch64 guests.
-//
+// The worker also states what its instances can be started with (instance_host,
+// core/instance/launch.h): the platform and the devices are the worker's.
+
 // Runs the guest `options` describes, in this process. Returns only on failure, with the status
 // the worker exits with.
 int windows_run_worker(const WindowsWorkerOptions *options);

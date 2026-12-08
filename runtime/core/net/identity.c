@@ -1,7 +1,7 @@
 // The guest's network identity (identity.h).
 
 #include "identity.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -31,7 +31,7 @@ static const KernelNetInterface interfaces[] = {
 };
 
 const KernelNetIdentity kernel_net_identity = {
-    .hostname = "elfrun",
+    .hostname = "vmia",
     .domainname = "(none)",
     .interfaces = interfaces,
     .interface_count = sizeof(interfaces) / sizeof(interfaces[0]),

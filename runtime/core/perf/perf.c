@@ -2,7 +2,7 @@
 
 #include "core/perf/perf.h"
 #include "abi/guest_abi.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "core/fd/fd_table.h"
 #include "core/fs/kernfs.h"
@@ -24,8 +24,6 @@ enum {
     // A task's counters take their share of its host thread's time at least this often while it
     // makes system calls, besides each time it blocks, execs or ends.
     FOLD_INTERVAL_NS = 4 * 1000 * 1000,
-    // A reader without wake-ups (KernelPerf.wake) looks again this often.
-    POLL_INTERVAL_NS = 5 * 1000 * 1000,
     CAP_PERFMON = 38,
     LONGEST_FILTER = 64 * 1024,
     RECORD_WORDS = 48,
@@ -40,25 +38,11 @@ enum {
 // above every tmpfs device's (core/fs/tmpfs.h).
 #define RING_IDENTITY(serial) ((UINT64_C(0xffff) << 48) | ((serial) & ((UINT64_C(1) << 48) - 1)))
 
-static KernelPerfGate idle_gate;
-KernelPerfLocal kernel_perf_local = {.gate = &idle_gate};
-
 // ---- The records --------------------------------------------------------------------------------
 
-static void lock(KernelPerf *perf) {
-    if (perf->host && perf->host->lock) perf->host->lock(perf->context, &perf->shared->lock);
-    else kernel_ptable_lock_word(perf->processes, &perf->shared->lock);
-}
-
-static void unlock(KernelPerf *perf) {
-    if (perf->host && perf->host->unlock) perf->host->unlock(perf->context, &perf->shared->lock);
-    else kernel_ptable_unlock_word(&perf->shared->lock);
-}
-
-static int32_t self_pid(KernelPerf *perf) {
-    if (perf->processes) return perf->processes->self;
-    return perf->host && perf->host->self ? perf->host->self(perf->context) : 0;
-}
+static void lock(KernelPerf *perf) { kernel_ptable_lock_word(perf->processes, &perf->shared->lock); }
+static void unlock(KernelPerf *perf) { kernel_ptable_unlock_word(&perf->shared->lock); }
+static int32_t self_pid(KernelPerf *perf) { return perf->processes->self; }
 
 // The event at `index` if it is still `id`.
 static KernelPerfEvent *live(KernelPerf *perf, unsigned index, uint64_t id) {
@@ -150,6 +134,7 @@ static void publish(KernelPerf *perf, KernelPerfEvent *event, unsigned index) {
     if (atomic_load(&shared->used) <= index) atomic_store(&shared->used, index + 1);
     atomic_fetch_add_explicit(&perf->gate->generation, 1, memory_order_release);
     gate_add(perf, event, 1);
+    kernel_ptable_observe(perf->processes, 0); // every thread looks for it (core/task/observe.h)
 }
 
 // The event goes (under the lock): *ring is its ring's name for the host, or -1.
@@ -160,6 +145,7 @@ static void event_free(KernelPerf *perf, KernelPerfEvent *event, int64_t *ring, 
     gate_add(perf, event, -1);
     atomic_store_explicit(&event->id, 0, memory_order_release);
     atomic_fetch_add_explicit(&perf->gate->generation, 1, memory_order_release);
+    kernel_ptable_observe(perf->processes, 0); // the threads it counted no longer go its way
     uint32_t used = atomic_load(&shared->used);
     while (used && !atomic_load(&shared->events[used - 1].id)) --used;
     atomic_store(&shared->used, used);
@@ -186,7 +172,12 @@ static void unmap_retired(KernelPerf *perf) {
 }
 
 static void views_changed(KernelPerf *perf) {
-    if (perf->gate == kernel_perf_local.gate) kernel_perf_local.views = perf->view_count || perf->retired_count;
+    uint32_t views = perf->view_count || perf->retired_count;
+    if (perf->mapped != views) {
+        perf->mapped = views;
+        // The process's threads let go of the views at their calls while it has any.
+        if (perf->processes) kernel_ptable_observe(perf->processes, perf->processes->self);
+    }
 }
 
 // Under the views' lock: the view at `index` stops being used; it is unmapped once no producer of
@@ -249,7 +240,7 @@ static unsigned char *view_bytes(KernelPerf *perf, unsigned index, uint64_t seri
     }
     kernel_mutex_lock(&perf->views_lock);
     unsigned char *bytes = atomic_load(&view->serial) == serial ? atomic_load(&view->bytes) : NULL;
-    if (!bytes && perf->host && perf->host->ring_open) {
+    if (!bytes) {
         int64_t object = ring->object;
         uint64_t length = ring->length;
         int64_t handle;
@@ -288,7 +279,7 @@ static void copy_in_ring(unsigned char *data, uint64_t size, uint64_t at, const 
 // The readers of `owner`'s ring are woken: what was published is announced.
 static void announce(KernelPerf *perf, KernelPerfEvent *owner, uint32_t events) {
     store_max(&owner->ring.announced, atomic_load(&owner->ring.published));
-    if (perf->wake) kernel_wake_notify(perf->wake, &owner->wake, events);
+    kernel_wake_notify(perf->wake, &owner->wake, events);
 }
 
 // The fields a non-sample record carries with attr.sample_id_all (struct sample_id).
@@ -435,8 +426,11 @@ static void refresh(KernelPerf *perf, KernelTask *task, uint32_t generation) {
         int32_t target = event->target, cpu = event->cpu;
         unsigned kind = event->kind;
         int ended = atomic_load(&event->ended) != 0;
-        atomic_thread_fence(memory_order_acquire);
-        if (atomic_load_explicit(&event->id, memory_order_relaxed) != id) continue;
+        // The second look must come after the reads above: a read that does not modify, with
+        // release order (Boehm, "Can seqlocks get along with programming language memory
+        // models?"), which ThreadSanitizer understands, where it does not understand a fence. Only
+        // when the table changed, so the write to the event's line costs little.
+        if (atomic_fetch_add_explicit(&event->id, 0, memory_order_acq_rel) != id) continue;
         if (!on_tasks(kind, cpu) || ended || (target && target != task->tid)) continue;
         task_add(&next, i, id, kind, 0);
     }
@@ -567,6 +561,13 @@ static void trace(KernelPerf *perf, KernelTask *task, KernelPerfTask *list, cons
     }
 }
 
+int kernel_perf_observes(KernelTask *task) {
+    KernelPerf *perf = kernel_perf_of(task->process);
+    if (!kernel_perf_tasks(perf)) return 0;
+    KernelPerfTask *list = task_events(perf, task);
+    return list->count || perf->mapped;
+}
+
 void kernel_perf_syscall_enter(KernelTask *task, const GuestSyscall *call) {
     KernelPerf *perf = kernel_perf_of(task->process);
     if (!perf) return;
@@ -600,9 +601,8 @@ void kernel_perf_guest_fault(KernelTask *task) {
 }
 
 void kernel_perf_exec(KernelTask *task) {
-    if (!atomic_load_explicit(&kernel_perf_local.gate->live, memory_order_relaxed)) return;
     KernelPerf *perf = kernel_perf_of(task->process);
-    if (!perf) return;
+    if (!perf || !atomic_load_explicit(&perf->gate->live, memory_order_relaxed)) return;
     KernelPerfTask *list = task_events(perf, task);
     fold(perf, list); // what the old program used is not the new one's
     lock(perf);
@@ -634,9 +634,8 @@ static void end_targets(KernelPerf *perf, int32_t tid, int32_t pid) {
 }
 
 void kernel_perf_task_exit(KernelTask *task) {
-    if (!atomic_load_explicit(&kernel_perf_local.gate->live, memory_order_relaxed)) return;
     KernelPerf *perf = kernel_perf_of(task->process);
-    if (!perf) return;
+    if (!perf || !atomic_load_explicit(&perf->gate->live, memory_order_relaxed)) return;
     KernelPerfTask *list = task_events(perf, task);
     fold(perf, list);
     end_targets(perf, task->tid, 0);
@@ -654,15 +653,9 @@ void kernel_perf_attach(KernelPerf *perf, KernelPerfGate *gate, KernelPerfShared
     perf->processes = processes;
     perf->wake = wake;
     kernel_mutex_init(&perf->views_lock);
-    kernel_perf_local.gate = gate;
-    kernel_perf_local.views = 0;
 }
 
 void kernel_perf_detach(KernelPerf *perf) {
-    if (kernel_perf_local.gate == perf->gate) {
-        kernel_perf_local.gate = &idle_gate;
-        kernel_perf_local.views = 0;
-    }
     kernel_mutex_lock(&perf->views_lock);
     for (unsigned i = 0; perf->view_count && i < KERNEL_PERF_EVENTS; ++i)
         if (atomic_load(&perf->views[i].serial)) view_retire(perf, &perf->views[i]);
@@ -676,11 +669,7 @@ void kernel_perf_forked(KernelPerf *perf) {
     atomic_store(&perf->writers, 0);
 }
 
-KernelPerf *kernel_perf_of(const KernelProcess *process) {
-    if (!process) return NULL;
-    if (process->instance && process->instance->perf) return process->instance->perf;
-    return process->perf;
-}
+KernelPerf *kernel_perf_of(const KernelProcess *process) { return process ? kernel_process_perf(process) : NULL; }
 
 int kernel_perf_busy(const KernelProcess *process) {
     KernelPerf *perf = kernel_perf_of(process);
@@ -705,7 +694,7 @@ void kernel_perf_process_gone(KernelPerf *perf, int32_t pid) {
     }
     unlock(perf);
     for (unsigned i = 0; i < released; ++i)
-        if (perf->host && perf->host->ring_release) perf->host->ring_release(perf->context, rings[i]);
+        perf->host->ring_release(perf->context, rings[i]);
     if (perf->view_count || perf->retired_count) sweep(perf);
 }
 
@@ -952,8 +941,7 @@ static KernelPerfEvent *file_event(const PerfFile *file) { return live(file->per
 static void file_close(void *object) {
     PerfFile *file = object;
     KernelPerf *perf = file->perf;
-    if (perf->wake) kernel_wake_unwatch(perf->wake, &file->watch);
-    else kernel_wq_destroy(&file->watch.queue);
+    kernel_wake_unwatch(perf->wake, &file->watch);
     int64_t ring = -1;
     int has_ring = 0;
     lock(perf);
@@ -963,7 +951,7 @@ static void file_close(void *object) {
         if (!event->holder_count) event_free(perf, event, &ring, &has_ring);
     }
     unlock(perf);
-    if (has_ring && perf->host && perf->host->ring_release) perf->host->ring_release(perf->context, ring);
+    if (has_ring) perf->host->ring_release(perf->context, ring);
     if (perf->view_count || perf->retired_count) sweep(perf);
     free(file);
 }
@@ -983,11 +971,10 @@ static int file_fork_prepare(void *object, int32_t child, int undo) {
 }
 
 // The child holds the event: its parent counted it in (fork_prepare), or, where the host's fork
-// does not ask (a host without a process table), it counts itself in now.
+// does not ask, it counts itself in now.
 static int file_after_fork(void *object, int in_child) {
     PerfFile *file = object;
     if (!in_child) return 0;
-    if (!file->perf->wake) kernel_wq_init(&file->watch.queue);
     lock(file->perf);
     KernelPerfEvent *event = file_event(file);
     int error = event ? holder_add(event, self_pid(file->perf)) : -LINUX_EBADF;
@@ -1119,7 +1106,7 @@ static uint32_t file_poll(void *object) {
     PerfFile *file = object;
     KernelPerf *perf = file->perf;
     KernelPerfEvent *event = &perf->shared->events[file->index];
-    if (perf->wake) kernel_wake_arm(perf->wake, &event->wake);
+    kernel_wake_arm(perf->wake, &event->wake);
     if (file_event(file) != event) return GUEST_EVENT_HUP;
     uint32_t ready = atomic_load(&event->ended) ? GUEST_EVENT_HUP : 0;
     uint64_t serial = atomic_load_explicit(&event->ring.serial, memory_order_acquire);
@@ -1137,12 +1124,6 @@ static uint32_t file_poll(void *object) {
 static KernelWaiterQueue *file_wait_queue(void *object, int for_write) {
     (void)for_write;
     return &((PerfFile *)object)->watch.queue;
-}
-
-static int64_t file_next_deadline(void *object, uint32_t interest) {
-    const PerfFile *file = object;
-    if (file->perf->wake || !(interest & GUEST_EVENT_IN)) return -1;
-    return kernel_clock_monotonic_ns() + POLL_INTERVAL_NS;
 }
 
 static int file_get_flags(void *object) { return (int)((PerfFile *)object)->flags; }
@@ -1171,7 +1152,6 @@ static int file_describe(void *object, char *out, size_t cap) {
 // process: 0 with the ring set up, or a negative errno. Another process that made one first wins.
 static int ring_create(PerfFile *file, KernelPerfEvent *event, uint64_t length, uint64_t page) {
     KernelPerf *perf = file->perf;
-    if (!perf->host || !perf->host->ring_create) return -LINUX_ENODEV;
     int64_t handle, object;
     int error = perf->host->ring_create(perf->context, length, &handle, &object);
     if (error) return error;
@@ -1217,7 +1197,7 @@ static int ring_create(PerfFile *file, KernelPerfEvent *event, uint64_t length, 
     if (!installed) {
         if (bytes) host_memory_unmap(bytes, length);
         host_memory_close(handle);
-        if (perf->host->ring_release) perf->host->ring_release(perf->context, object);
+        perf->host->ring_release(perf->context, object);
     }
     return error;
 }
@@ -1264,7 +1244,6 @@ static const KernelFileOps perf_ops = {
     .ioctl = file_ioctl,
     .poll_mask = file_poll,
     .wait_queue = file_wait_queue,
-    .next_deadline_ns = file_next_deadline,
     .get_flags = file_get_flags,
     .set_flags = file_set_flags,
     .stat = file_stat,
@@ -1334,24 +1313,19 @@ static int check_attr(const LinuxPerfAttr *attr) {
 // with real credentials, kernel_ptrace_may_attach): its own process, or a thread it may trace.
 // 0, -ESRCH or -EACCES; *pid is the thread's process.
 static int check_target(KernelPerf *perf, KernelTask *task, int32_t tid, int32_t *pid) {
-    KernelPerfTarget target;
-    if (perf->processes) {
-        KernelPidRecord thread, process;
-        if (kernel_ptable_get(perf->processes, tid, &thread) || thread.state == KERNEL_PID_ZOMBIE) return -LINUX_ESRCH;
-        if (thread.kind == KERNEL_PID_THREAD) {
-            if (kernel_ptable_get(perf->processes, thread.tgid, &process)) return -LINUX_ESRCH;
-        } else {
-            process = thread;
-        }
-        target = (KernelPerfTarget){.pid = process.id, .dumpable = process.dumpable != 0,
-                                    .cred = kernel_ptrace_credentials(&thread.cred)};
+    KernelPidRecord thread, process;
+    if (kernel_ptable_get(perf->processes, tid, &thread) || thread.state == KERNEL_PID_ZOMBIE) return -LINUX_ESRCH;
+    if (thread.kind == KERNEL_PID_THREAD) {
+        if (kernel_ptable_get(perf->processes, thread.tgid, &process)) return -LINUX_ESRCH;
     } else {
-        int error = perf->host && perf->host->target ? perf->host->target(perf->context, tid, &target) : -LINUX_ESRCH;
-        if (error) return error;
+        process = thread;
     }
+    KernelPerfTarget target = {.pid = process.id, .dumpable = process.dumpable != 0,
+                               .cred = kernel_ptrace_credentials(&thread.cred)};
     *pid = target.pid;
     if (target.pid == task->process->pid) return 0;
-    return kernel_ptrace_may_attach(kernel_task_cred(task), &target.cred, target.dumpable) ? -LINUX_EACCES : 0;
+    return kernel_ptrace_may_attach(kernel_task_cred(task), &target.cred, target.dumpable,
+                                    KERNEL_PTRACE_REALCREDS) ? -LINUX_EACCES : 0;
 }
 
 // The attributes the guest passed: at least PERF_ATTR_SIZE_VER0, and zeroes past what this
@@ -1410,7 +1384,7 @@ int64_t kernel_perf_open(KernelTask *task, GuestFdTable *files, const uint64_t a
             return -LINUX_EACCES;
     } else {
         tid = pid ? pid : task->tid;
-        if (pid && perf->processes) {
+        if (pid) {
             tid = kernel_ptable_pid_resolve(perf->processes, task->process->pid, pid);
             if (tid <= 0) return -LINUX_ESRCH;
         }
@@ -1451,8 +1425,7 @@ int64_t kernel_perf_open(KernelTask *task, GuestFdTable *files, const uint64_t a
     file->index = index;
     file->id = atomic_load(&event->id);
     unlock(perf);
-    if (perf->wake) kernel_wake_watch(perf->wake, &file->watch, &event->wake);
-    else kernel_wq_init(&file->watch.queue);
+    kernel_wake_watch(perf->wake, &file->watch, &event->wake);
     GuestFdResource resource = {.metadata = file, .kind = GUEST_FILE_KERNEL, .ops = &perf_ops, .close = resource_close};
     return guest_fd_add(files, resource, (flags & LINUX_PERF_FLAG_FD_CLOEXEC) ? GUEST_FD_CLOEXEC : 0);
 }

@@ -1,7 +1,7 @@
 // mount(2) and umount2(2) (core/fs/sys_mount.h).
 
 #include "core/fs/sys_mount.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/instance/instance.h"
 #include "core/fs/mount_space.h"
 #include "core/task/sys_cred.h"
@@ -25,11 +25,7 @@ enum { MNT_FORCE = 1, MNT_DETACH = 2, MNT_EXPIRE = 4, UMOUNT_NOFOLLOW = 8 };
 
 enum { MOUNT_DATA_MAX = 4096, MOUNT_TYPE_MAX = 64 }; // Linux copies one page of options
 
-static struct Instance *instance_of_caller(void) {
-    KernelTask *task = kernel_current;
-    struct Instance *instance = task && task->process ? task->process->instance : NULL;
-    return instance && instance->mounts ? instance : NULL;
-}
+static struct Instance *instance_of_caller(void) { return kernel_current->process->instance; }
 
 // The normalized absolute path of mount(2)'s or umount2(2)'s target, which must fit
 // KernelMount.prefix.
@@ -72,7 +68,6 @@ static int sandbox_mount_target(KernelFiles *files, const char *prefix) {
 
 int64_t kernel_sys_mount(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     struct Instance *instance = instance_of_caller();
-    if (!instance) return -LINUX_EPERM; // a process without the instance's namespace mounts nothing
     uint64_t flags = args[3];
     if ((flags & (uint64_t)MS_MGC_MASK) == (uint64_t)(uint32_t)MS_MGC_VAL) flags &= ~(uint64_t)(uint32_t)MS_MGC_MASK;
     // Remounting, binding, moving and propagation change mounts that exist: not supported
@@ -135,7 +130,6 @@ int64_t kernel_sys_mount(KernelFiles *files, const GuestMemory *memory, const ui
 
 int64_t kernel_sys_umount(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     struct Instance *instance = instance_of_caller();
-    if (!instance) return -LINUX_EPERM;
     uint64_t flags = args[1];
     if (flags & ~(uint64_t)(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW)) return -LINUX_EINVAL;
     if ((flags & MNT_EXPIRE) && (flags & (MNT_FORCE | MNT_DETACH))) return -LINUX_EINVAL;

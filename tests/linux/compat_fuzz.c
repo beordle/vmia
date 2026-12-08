@@ -1155,11 +1155,17 @@ static int u_avx512(void) {
 static int u_stack(void) {
     if (stack_depth > 0x3000 || stack_depth < -0x3000) return 0;
     switch (below(10)) {
-    case 0: b(0x50u + below(8)), stack_depth += 4; return 1;
-    case 1: {
+    case 0: // PUSH r: 50+r, or FF /6 with a register operand, which JITs emit
+        if (chance(30)) b(0xff), b(0xf0u | below(8));
+        else b(0x50u + below(8));
+        stack_depth += 4;
+        return 1;
+    case 1: { // POP r: 58+r, or 8F /0 with a register operand
         int r = free_reg(0);
         if (r < 0) return 0;
-        b(0x58u + (unsigned)r), stack_depth -= 4;
+        if (chance(30)) b(0x8f), b(0xc0u | (unsigned)r);
+        else b(0x58u + (unsigned)r);
+        stack_depth -= 4;
         return 1;
     }
     case 2:
@@ -1176,7 +1182,12 @@ static int u_stack(void) {
         stack_depth += pop ? -4 : 4;
         return 1;
     }
-    case 4: b(0x54), b(0x5c); return 1; // PUSH ESP, POP ESP
+    case 4: // PUSH ESP, POP ESP, in either encoding
+        if (chance(30)) b(0xff), b(0xf4);
+        else b(0x54);
+        if (chance(30)) b(0x8f), b(0xc4);
+        else b(0x5c);
+        return 1;
     case 5: b(0x54), stack_depth += 4; return 1;
     case 6: // PUSHAD, ..., POPAD
         b(0x60);

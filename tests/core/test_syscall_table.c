@@ -3,11 +3,12 @@
 // say so, and the dispatcher takes, and a sleep lets go of, exactly the locks of the class.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "guest.h"
 #include "core/event/kernel_lock.h"
 #include "core/mm/mm.h"
 #include "syscall_table.h"
+#include "core/task/sys_task.h"
 #include "core/task/task.h"
 
 #include <pthread.h>
@@ -204,8 +205,9 @@ static void check_dispatch(void) {
     process = (KernelProcess){.machine = GUEST_X86_64, .memory = &memory};
     kernel_locks_init(&process.locks, KERNEL_LOCKS_FINE);
     KernelTask task = {.process = &process};
-    CHECK_EQ(dispatched(39, &task), 0);                                         // getpid
-    CHECK_EQ(dispatched(61, &task), KERNEL_HELD_MM_READ);                       // wait4
+    kernel_task_link(&task); // in its process: what its calls have to do is known (core/task/observe.h)
+    CHECK_EQ(dispatched(24, &task), 0);                                         // sched_yield
+    CHECK_EQ(dispatched(318, &task), KERNEL_HELD_MM_READ);                      // getrandom
     // What changes the address space holds `files` too, which then stands in for `mm` read.
     CHECK_EQ(dispatched(10, &task), KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES);  // mprotect
     CHECK_EQ(dispatched(22, &task), KERNEL_HELD_FILES);                         // pipe

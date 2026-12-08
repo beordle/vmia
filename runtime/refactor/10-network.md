@@ -210,7 +210,9 @@ cross-process readiness relay, and a guest I/O call or `SO_ERROR` consumes it on
 
 Instance loopback UDP applies the receiver's peer filter before enqueue. Each committed
 packet carries its guest source address and enqueue time in the receive queue owned by the
-destination's open description. Packets accepted before a peer change remain queued. The
+destination's open description: the description's endpoint of the instance's transport
+(`core/net/inet_local_udp.c`, 38-loopback.md section 5), charged with Linux's truesize against
+`SO_RCVBUF`. Packets accepted before a peer change remain queued. The
 sender can close and its port can be reused while the packet still names its original source.
 When the receiver closes, unread packets are reclaimed with that description's generation.
 Blocked receivers and epoll waiters can observe queue readiness through the instance relay.
@@ -224,16 +226,17 @@ use native delivery. Changes to a native binding or peer are made with its insta
 temporarily withdrawn. Enabling reuse retires the entry for that binding. Unread packets
 survive a peer change until consumed or reclaimed.
 
-Loopback datagrams and synthetic DNS answers use one enqueue order with separate storage
-budgets. Each loopback destination is also bounded by its receive buffer. Excess packets can
+Synthetic DNS answers keep slots of their own and are read before the loopback queue. Each
+loopback destination is bounded by its receive buffer as Linux bounds it (a datagram is dropped
+once what is charged exceeds `SO_RCVBUF`), and by the transport's chunks. Excess packets can
 be dropped after a successful UDP send. Native ingress and SOCKS5 traffic still arrive on the
 host socket. The receive path checks committed guest packets and then the native queue.
 
 An explicit UDP `SO_RCVBUF` setting stores the guest receive budget on the open description.
 Core applies the Linux accounting multiplier and minimum. The Linux adapter reads back the
 budget after the kernel applies its limits. Darwin reserves room for the source address and
-timestamp metadata in its native receive buffer. The instance queue can admit an oversized
-first datagram when empty. A native Darwin queue remains subject to its host high-water mark.
+timestamp metadata in its native receive buffer. The instance queue admits a datagram while
+what is charged does not exceed the budget, so one may overshoot it, as on Linux. A native Darwin queue remains subject to its host high-water mark.
 
 `sendmmsg` leases the socket once and uses its `sendmsg` provider for each message, including
 AF_UNIX's control-message handling. Linux caps the send batch at 1024 entries. Core writes
@@ -345,6 +348,66 @@ blocking and nonblocking connect, polling and `SO_ERROR` below hold for either. 
 an address or a name (fake-ip's), which the proxy resolves. HTTP has no UDP association, so a UDP
 socket's datagrams have no route through it; DNS needs the default rules (fake-ip) or `direct:`,
 and `remote` needs a SOCKS5 server.
+
+## Who makes a proxied connection: the broker
+
+A TCP connection is the open socket description's, not a process's. On Linux the `struct sock`
+holds its state (`sk_state`, `sk_err`), the kernel makes the connection in the background
+whichever process waits, and any holder may pass the descriptor on in any state (`fork`,
+`SCM_RIGHTS`): Wine's server makes a client's nonblocking connect and hands the descriptor over at
+once. A direct connection is made by the host's kernel the same way, so it needs nothing of the
+runtime. A proxied one needs the handshake above, which is the runtime's own protocol layer: it
+must belong to the description, and something must move it along when no guest call does.
+
+That something is the instance broker (13-broker.md): the one host process of the instance that
+is no guest process and outlives every one of them, which already acts for the instance where no
+guest call is in progress (the realtime clock's changes for timerfd). It dials:
+
+- A member asks with `KERNEL_BROKER_DIAL` (the description, a serial for this attempt, the
+  socket's family and the destination); the reply only says the dial started.
+- The broker opens a host socket, connects it to the proxy of its own configuration (it reads
+  the egress setting itself; a member never names the proxy or its credentials), and runs the
+  handshake in its event loop (`core/net/dialer.h`: pure, the host brings the socket calls).
+- Done, it keeps the connected socket as the description's data socket (the same pin that
+  `EXPORT_SOCKET` makes, reaped when no process holds the description), and publishes the result
+  in the description's shared state (`KernelSocketDial`: state, error, serial), then notifies the
+  description's wake point.
+- Each holder takes the connection when it next looks (`FETCH_SOCKET`) in place of its host
+  socket: from then on reads and writes go to the host socket, as for a direct connection.
+- Until then the socket is neither readable nor writable, `SO_ERROR` is 0, `getpeername` is
+  `ENOTCONN`; a failure is reported once, as `sk_err` is, by `SO_ERROR` or the next call. A new
+  `connect` after a failure is a new dial on a new host socket.
+
+Everything else that speaks to the proxy goes the same way, so that a member never needs the
+proxy's credentials (the Linux worker wipes them once it has read the setting; the Windows
+launcher gives the worker the setting without them, `kernel_egress_strip_credentials`):
+
+- A UDP socket's SOCKS5 association is a dial with `UDP ASSOCIATE`: the connection to the server
+  becomes the description's control socket at the broker, which lives as long as the description,
+  and the relay it names (the server's own address when it names none) goes into the
+  description's state, where every holder sends its datagrams. The holder that needs it waits for
+  it, as before.
+- A DNS query that goes on over TCP through the proxy (`remote:SERVER/tcp`, and the stream answer
+  path) uses a kernel socket, as Linux's in-kernel users have theirs (`sock_create_kern`): an open
+  description that no guest descriptor names, which the broker connects, and which the querying
+  process uses for the exchange and lets go of.
+
+The broker trusts nothing the members share: it writes the result but decides nothing from
+shared memory. A member that cannot reach a broker (hosts without one) runs the same handshake
+itself from its system calls, and such a socket cannot leave its process while it runs.
+
+State: the Linux broker dials in its poll loop (`host/linux/broker.c`, with
+`host/posix/dialer_host.c`); the Windows broker on a thread of its own, woken over a loopback
+connection (`host/win32/broker.c`, `host/win32/dialer_host.c`), with the launcher's egress setting.
+A broker without a proxy (a Windows `--restore` without `--egress`) answers `-ENOSYS`, and the
+member makes the handshake itself. The macOS supervisor dials in its poll loop
+(`host/darwin/instance_jobs.c`, `host/darwin/instance.c`) with the same `host/posix/dialer_host.c`.
+macOS moves sockets between processes as held host descriptors (`HOLD`, `FETCH`) rather than as
+the description's socket at the broker, so the supervisor keeps a connection it made as a hold,
+whose id the description's state carries (`KernelSocketDial.hold`) and the last holder releases;
+and since it keeps no writable mapping of the instance, it maps the instance to publish the result
+and lets go of the mapping, as it sets the camera's state. The macOS paths are checked by
+compilation only here.
 
 ## SOCKS5 (RFC 1928, RFC 1929)
 
@@ -565,36 +628,65 @@ is wrong stops the worker with its line (status 125).
 The guest's `127.0.0.0/8` and `::1` are the instance's own, as a network namespace's are: two
 processes of an instance talk over them, a host process cannot reach them, and two instances each
 have every port. The same holds for the wildcard and for eth0's address, `10.0.2.15`, which only the
-instance has (Guest network identity). There is still no stack: the data path is the host's.
+instance has (Guest network identity). There is still no stack. TCP and UDP between the instance's
+own sockets are the instance's own, in core, over its transport (38-loopback.md); only a published
+port's listener (which also takes the host's clients) and the gateway use host sockets.
 
 ### Transport
 
+**TCP inside the instance** (38-loopback.md, step c). A TCP socket that listens on the instance's
+addresses gets a stream endpoint of the instance's transport
+(`core/net/transport.h`, the one AF_UNIX uses) instead of a host listener; the table records it
+(`KernelLoopbackName.endpoint`, set by `KERNEL_LOOPBACK_LISTEN`). A `connect` whose destination's
+listener has one connects an endpoint of its own to it, and the listener's `accept` takes the
+connection from the endpoint's queue. The connection is the instance's TCP
+(`core/net/inet_local.c`): its states, backlog, half-closes, resets, `TIME_WAIT`, the stream with
+its window and urgent byte, readiness, buffers and `TCP_INFO` as Linux's TCP shows them; the guest's
+side (memory, waits, signals) is `core/net/inet_local_socket.c`, and `local_*` in
+`core/net/socket.c` dispatch to it. The host socket of such a socket stays idle
+(`guest_socket_handle` has none). The open file
+description holds the endpoint (`kernel_transport_own`): its last close lets it go, and so does a
+process's death that ends the description (`kernel_transport_sweep_owners`). What differs from
+Linux's TCP is listed in 38-loopback.md section 10. A `connect` to a name nothing listens at
+fails as Linux's does against an RST: `ECONNREFUSED`, or for a nonblocking socket `EINPROGRESS`
+and then `SO_ERROR`.
+
+**UDP inside the instance** (38-loopback.md, step d, section 5): each bound UDP description has a
+datagram endpoint, its receive queue; a datagram to a name of the instance goes there, never
+through a host socket. A UDP socket's host socket is only for outside and the gateway.
+
+**Published ports** (38-loopback.md, step e, section 6): a listener on a published port has both
+its endpoint, which the instance's own clients connect to, and a host listener at the published
+host address, which the host's clients reach. Its readiness is the host socket's with the
+endpoint's queue added as the readiness relay's synthetic input (`kernel_listener_queued`), and
+`accept` takes the endpoint's connections first.
+
 The instance table (`core/net/loopback.h`, `KernelLoopbackTable`) records the guest name, protocol,
-binding options, whether it listens, and the host address once the transport has a port. The host
-carries private traffic over `127.0.0.1` or `::1`. `core/net/socket.c` translates the guest and host
-addresses at the socket interface.
+binding options, whether it listens (and its endpoint), the open file description of a UDP name,
+and a published name's host address. `core/net/socket.c` translates guest and host addresses for
+published ports and the gateway at the socket interface.
 
 | Call | What the table does |
 | --- | --- |
 | `bind` | reserves the guest name (`EADDRINUSE` by Linux's rules: wildcards overlap addresses, the IPv6 wildcard overlaps IPv4 unless `IPV6_V6ONLY`, sharing needs `SO_REUSEPORT` on both, or `SO_REUSEADDR` on both and no listener); port 0 takes the next free one of `32768-60999` |
 | `listen` | marks the name listening (`EADDRINUSE` when another listener holds it) |
-| `connect` (TCP) | finds the listener of the destination, an exact address before a wildcard; `ECONNREFUSED` for none; an unbound socket first takes an ephemeral port, as Linux autobinds |
+| `connect` (TCP) | finds the listener of the destination, an exact address before a wildcard; refused for none; an unbound socket first takes an ephemeral port, as Linux autobinds |
 | `connect` (UDP) | records the guest peer; each `send` looks it up again, so the peer may bind later |
-| `sendto`, `sendmsg` | the destination's host address; a datagram to a guest port nobody holds is dropped, as Linux drops one to a closed port |
-| `accept`, `recvfrom`, `recvmsg` | the host peer must be a socket of the instance (`KERNEL_LOOPBACK_PEER`) or come to a published port; any other is closed or dropped. The guest sees its peer's guest name |
+| `sendto`, `sendmsg` | the destination's open file description, whose endpoint takes the datagram; a datagram to a guest port nobody holds is dropped, as Linux drops one to a closed port; the limited broadcast goes to every wildcard name of its port |
+| `accept`, `recvfrom`, `recvmsg` | on the host socket, a host peer comes to a published port, or answers a UDP socket that sent to the gateway; any other is closed or dropped. Its guest name is the gateway's address with its port |
 | `getsockname`, `getpeername` | the guest names |
 | close | frees the name |
 
-The host carries socket data and reports transport events. Core also supplies readiness and
-`SO_ERROR` for refusals produced by the instance table. The table applies the guest's
-`SO_REUSEADDR`, `SO_REUSEPORT` and `IPV6_V6ONLY`. A TCP listener on a POSIX host enables host
-`SO_REUSEADDR` so connections it accepted can enter `TIME_WAIT` and the host port can be reused.
+The table applies the guest's `SO_REUSEADDR`, `SO_REUSEPORT` and `IPV6_V6ONLY`. A published TCP
+listener on a POSIX host enables host `SO_REUSEADDR` so connections it accepted can enter
+`TIME_WAIT` and the host port can be reused.
 
-Private TCP binds attach a host address at `listen` or when `connect` finds a destination. A TCP
-socket that connects outside releases its guest name. If it already carries a host loopback
-address, `loopback_leave` replaces the transport (`dup2` on POSIX or a handle swap on Windows).
-A UDP socket bound to the wildcard or to eth0's address binds the host's wildcard address, so the
-same socket can also send outside; a datagram from outside then reaches it as from any host.
+A private bind never touches the host socket: only a published name binds it, at the published
+host address. A TCP socket that connects outside releases its guest name; one bound to a published
+name has its host socket replaced (`loopback_leave`: `dup2` on POSIX or a handle swap on Windows).
+A UDP socket's host socket binds when it first sends outside; a datagram from outside then reaches
+it as from any host. A name goes when its open file description ends (its last close, or the death
+of the processes that held it: `loopback_sweep` asks the description's liveness).
 
 ### Ownership and sharing
 

@@ -24,6 +24,7 @@ struct KernelWaiterQueue;
 struct SnapshotWriter;
 struct GuestSockets;
 struct KernelEpollRegistry;
+struct KernelProcess;
 struct GuestFdResource;
 struct GuestMemory;
 struct GuestIOVec;
@@ -37,6 +38,21 @@ typedef enum {
     KERNEL_LOCK_NAMESPACE_INODE, // stat device and inode; description IDs come from KernelObjects
     KERNEL_LOCK_NAMESPACE_UNIX,  // the socket inode and description both follow the Unix endpoint
 } KernelLockNamespace;
+
+typedef enum {
+    KERNEL_LOCK_POSIX, // fcntl F_SETLK: owned by a process
+    KERNEL_LOCK_OFD,   // fcntl F_OFD_SETLK: owned by an open file description
+    KERNEL_LOCK_FLOCK, // flock(2): owned by an open file description, apart from fcntl's locks
+} KernelLockKind;
+
+// An advisory lock held, as a snapshot saves it (core/fd/sys_file.h, kernel_files_locks_held):
+// its kind (KernelLockKind), whether it is a write lock, and its inclusive byte range, `end`
+// INT64_MAX for "to the end of the file".
+typedef struct {
+    uint8_t kind;
+    uint8_t write;
+    int64_t start, end;
+} KernelHeldLock;
 
 enum {
     GUEST_ASYNC_OWNER = 1,
@@ -86,6 +102,11 @@ typedef struct KernelFileOps {
     // any of these calls. Without it, such a call runs again holding the tables alone
     // (KERNEL_RESTART_EXCLUSIVE).
     uint8_t concurrent;
+    // Nonzero: the file's stat names its bytes in any instance, not only this one (dev, ino, size,
+    // mtime and ctime are the host's, as a host file's are; a tmpfs's or an image file system's are
+    // the instance's own). What may key translations kept for later instances
+    // (refactor/30-persistent-translations.md).
+    uint8_t host_identity;
     // Which calls on one open file description core/ runs one at a time, under its position lock
     // (guest_file_position_lock), as Linux's f_pos_lock does for the files it marks
     // FMODE_ATOMIC_POS (regular files and directories): KERNEL_POSITION_* bits, asked once, at
@@ -107,7 +128,20 @@ typedef struct KernelFileOps {
                       size_t count, int64_t *result);
     int64_t (*write)(void *obj, const void *buf, size_t len, unsigned open_flags);
     int64_t (*pread)(void *obj, void *buf, size_t len, int64_t offset);
+    // A read (offset < 0, at the file's position) or pread (offset) that does not let the
+    // caller's locks go while it runs, so that it may be handed guest memory as it is
+    // (core/fd/file_io.c, guest_read_held): for a file whose reads do not wait for long, as a
+    // regular file's. Where the host cannot write the buffer, it returns what it read before
+    // that, or -EFAULT having taken nothing. Returns 0 to decline (this file's reads may wait),
+    // else 1 with the call's result in *result. Optional.
+    int (*read_held)(void *obj, void *buf, size_t len, int64_t offset, int64_t *result);
     int64_t (*pwrite)(void *obj, const void *buf, size_t len, int64_t offset);
+    // Copies up to `len` bytes from this file to `out`, an open file of the same ops, in the host
+    // (core/fd/sys_file.c, "Copies between open files"): from *in_offset and to *out_offset, moved
+    // on by what was copied, or at the files' positions where they are NULL. The bytes copied, or
+    // a negative Linux errno; -EXDEV when the host does not copy between these two (core/ then
+    // reads and writes itself). core/ has checked what Linux checks. Optional.
+    int64_t (*copy_range)(void *obj, int64_t *in_offset, void *out, int64_t *out_offset, size_t len);
     // A file table that also wraps streams can report -ESPIPE for those instances.
     // Called before checking the access direction or reading any guest buffers.
     int (*positioned_io)(void *obj);
@@ -117,8 +151,7 @@ typedef struct KernelFileOps {
     int64_t (*ioctl)(void *obj, uint32_t req, void *arg);
     // A terminal whose job control the process table keeps (core/task/sys_process.h, "Terminals"): its
     // id there, the same in every process that opens it and never 0, and whether this end is a
-    // pseudo-terminal's master (*master). 0 for any other file, and for a terminal that answers
-    // the job control ioctls itself (macOS's). Optional.
+    // pseudo-terminal's master (*master). 0 for any other file. Optional.
     uint32_t (*terminal)(void *obj, int *master);
     // Exact guest readiness bits, including RDNORM and WRNORM when the file reports them.
     // Kernel files without this operation use poll(2)'s default ready mask and cannot be added to epoll.
@@ -153,9 +186,14 @@ typedef struct KernelFileOps {
     // For shared descriptions, atomically apply the selected fields and return the current state.
     // An enable only records the fd when it changes from off to on.
     void (*async_state)(void *obj, GuestFileAsync *state, unsigned fields);
+    // A file that may send its own signal-driven I/O (a TCP socket of the instance's loopback,
+    // core/net/inet_local.h): told of its open file's owner, signal and O_ASYNC as fcntl changes them
+    // (`state`; NULL only asks), it returns 1 while it signals for itself, and the host does not
+    // watch it (core/fd/fasync.c). Optional.
+    int (*async_changed)(void *obj, const GuestFileAsync *state);
     int (*stat)(void *obj, KernelStat *out);
     // How coarse the file's change and modification times are, in nanoseconds: a write that comes
-    // that long after the last change gets a later time (what core/mm/image.h relies on to know a
+    // that long after the last change gets a later time (what core/task/image.h relies on to know a
     // file unchanged by its stat). 0 for a file whose bytes never change. Optional: NULL, or a
     // negative result, where the file system does not say.
     int64_t (*time_granularity)(void *obj);
@@ -177,6 +215,10 @@ typedef struct KernelFileOps {
     // lock itself (core/fd/file_lock.h), as it does for files without these slots.
     int (*flock)(void *obj, int operation);
     int (*lock)(void *obj, int command, void *flock);
+    // The locks of `flock` and `lock` the host holds for this open file: its own flock and OFD
+    // locks, and the process's POSIX locks taken through it. Fills up to `capacity` of `held` and
+    // returns how many there are, which may be more; -LINUX_ENOSYS when the host cannot tell.
+    int (*held_locks)(void *obj, KernelHeldLock *held, size_t capacity);
     // Instance identity for core-managed advisory locks. A NULL id asks only whether this
     // file uses the instance table, without promoting its open description.
     int (*lock_description)(void *obj, KernelObjectId *id);
@@ -213,6 +255,10 @@ typedef struct KernelFileOps {
     // kernel_file_anon_name). Returns 0 or a negative Linux errno; NULL or an error leaves the
     // file without a name of its own.
     int (*describe)(void *obj, char *out, size_t cap);
+    // The lines of its own that /proc/PID/fdinfo/N shows for the file after Linux's common ones (a
+    // pidfd's "Pid:" and "NSpid:"), as process `observer` (canonical) sees them: written
+    // NUL-terminated, each line ending in a newline. Returns 0 or a negative Linux errno. Optional.
+    int (*fdinfo)(void *obj, int32_t observer, char *out, size_t cap);
     // The host file that does this file's I/O, for a kernel file that keeps one (a FUSE
     // passthrough open, core/fs/fuse/fusefs.c): what a mapping of the file maps
     // (guest_resource_host_file). Optional: NULL, or NULL returned, when there is none.
@@ -229,6 +275,12 @@ typedef struct KernelFileOps {
     // mapping is of, which a snapshot records (GuestRegion.object, *inode, never 0). What a tmpfs
     // file maps (core/fs/tmpfs.h). Optional: NULL, or -LINUX_ENODEV, for a file without one.
     int (*memory_object)(void *obj, uint64_t end, int64_t *handle, uint64_t *capacity, uint64_t *inode);
+    // The host file whose bytes from *offset on are this file's, the same for as long as it is open
+    // and they do not change (a host file's own, from 0; an image file system's pack, from the file's
+    // data), and how many bytes it has in all (*size): a private mapping of this file may map that
+    // file's pages instead of copying them (the loader, core/task/image.h, kernel_image_fill). A handle
+    // MmSource.host_file takes, valid while the open file is. Optional: NULL, or -LINUX_ENODEV.
+    int (*backing)(void *obj, int64_t *host_file, uint64_t *offset, uint64_t *size);
     void (*close)(void *obj);
 } KernelFileOps;
 
@@ -314,6 +366,10 @@ enum {
 unsigned guest_file_atomic_position(GuestFileDescription *file);
 // Its signal-driven I/O state, zero at first. Under the process's FD lock.
 GuestFileAsync *guest_file_async(GuestFileDescription *file);
+// The process that set a lease on it last (core/instance/lease.h), whose lease goes with it; NULL
+// while none did. A host fork child's copy names the process at the same address: the child's own.
+const struct KernelProcess *guest_file_lease_holder(const GuestFileDescription *file);
+void guest_file_set_lease_holder(GuestFileDescription *file, const struct KernelProcess *process);
 // The lock of a directory's position, which getdents holds while it reads on from it, as Linux's
 // f_pos_lock: two calls under KSYS_LOCK_PATH may run on one open directory at once. One that
 // finds it held waits with the process's locks let go (kernel_block_begin), so that nobody waits
@@ -347,7 +403,10 @@ void guest_file_release(GuestFileDescription *file);
 // not yet reached zero (guest_file_try_retain). Finding a description's wrapper or else making
 // one is one step under `adopting` (guest_description_adopt_lock): two receivers of one
 // description would otherwise make two wrappers, the first of which would let go of the
-// process's one hold while the second still needs it.
+// process's one hold while the second still needs it. For the same reason a wrapper lets go of the
+// hold under it too (guest_description_put). "The process" here is the host process: where it
+// runs several guest processes (refactor/22-single-process.md, section 15), the wrappers, the
+// entries and the hold are its, and the guest processes have locks of their own.
 typedef struct {
     GuestFileDescription **entries; // `capacity` of them, by object index
     uint32_t capacity;
@@ -373,6 +432,17 @@ GuestFileDescription *guest_description_peek(const GuestDescriptionFiles *files,
 // the process's locks meanwhile (kernel_block_begin), as guest_file_position_lock does.
 void guest_description_adopt_lock(GuestDescriptionFiles *files);
 void guest_description_adopt_unlock(GuestDescriptionFiles *files);
+struct KernelObjects;
+// `wrapper`, whose last reference has gone, was the process's wrapper of description `id`: it is
+// not any more, and the process lets go of its one hold of the description (kernel_object_put),
+// unless it has made another wrapper of it meanwhile. A finder does not take a wrapper on its way
+// out (guest_file_try_retain), so a right received while the last descriptor of the description
+// closes in another thread makes a new wrapper, which holds the description by the process's same
+// one hold: the old wrapper must not let go of it then. Under `adopting` (or in the thread that
+// holds it, while making a wrapper): either the new wrapper is published by now, or it is made
+// after the hold went, and takes it again. Without `files`, the hold goes. Whether it went.
+int guest_description_put(GuestDescriptionFiles *files, struct KernelObjects *objects, KernelObjectId id,
+                          const GuestFileDescription *wrapper);
 // A reference to `file` unless its last one has gone already: `file`, or NULL. For a finder that
 // keeps `file` from being freed by other means (a lock its release takes).
 GuestFileDescription *guest_file_try_retain(GuestFileDescription *file);

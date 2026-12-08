@@ -47,6 +47,15 @@
     mov [rdx + X86_SAVED_R13], r13
     mov [rdx + X86_SAVED_R14], r14
     mov [rdx + X86_SAVED_R15], r15
+#ifndef __APPLE__
+    // A reg window's code (X86_WINDOW_REG) has the base in r15, the guest's r15 in its window word.
+    movsxd rax, dword ptr [rip + X86_SYM(x86_window_reg_slot)]
+    test eax, eax
+    jz .Lno_reg_window\@
+    mov rax, gs:[rax + X86_WINDOW_WORD_R15]
+    mov [rdx + X86_SAVED_R15], rax
+.Lno_reg_window\@:
+#endif
 .endm
 
 // Macro: the thread leaves translated code; save its GPRs and vector state into X86ThreadState
@@ -83,6 +92,17 @@ X86_SYM(x86_64_shadow_restore_check):
     mov edx, [rbx + X86_XSAVE_MASK + 4]
     xrstor64 [rcx]
 L_x86_vector_live:
+    mov r15, [rbx + X86_SAVED_R15]       // (32-bit code's is the translation's: any value does)
+#ifndef __APPLE__
+    // A reg window's code (X86_WINDOW_REG) runs with the base in r15, the guest's r15 in its window
+    // word (x86_window_reg_slot, the words' place from the GS base; 0: none).
+    movsxd rcx, dword ptr [rip + X86_SYM(x86_window_reg_slot)]
+    test ecx, ecx
+    jz L_x86_restore_no_reg_window
+    mov gs:[rcx + X86_WINDOW_WORD_R15], r15
+    mov r15, gs:[rcx + X86_WINDOW_WORD_BASE]
+L_x86_restore_no_reg_window:
+#endif
     push qword ptr [rbx + X86_SAVED_RFLAGS]
     popfq                                // restore guest RFLAGS while still on host dispatch_sp!
 .globl X86_SYM(x86_64_shadow_restore_guest_flags)
@@ -105,7 +125,6 @@ X86_SYM(x86_64_shadow_restore_guest_flags):
     mov r12, [rbx + X86_SAVED_R12]
     mov r13, [rbx + X86_SAVED_R13]
     mov r14, [rbx + X86_SAVED_R14]
-    mov r15, [rbx + X86_SAVED_R15]
     mov rsp, [rbx + X86_SAVED_RSP]       // switch to guest RSP (Red Zone untouched!)
     // Jump to the shadow PC with every guest register restored and no register to spare: stage
     // the target below the red zone, with RSP below it so that no exception frame lands on it
@@ -170,6 +189,18 @@ X86_SYM(x86_64_shadow_enter_asm):
     mov rax, X86_ARG2
     jmp L_x86_restore_and_go
 
+#ifndef __APPLE__
+// x86_64_shadow_enter_window_asm(X86ThreadState *state, uintptr_t shadow_pc): the same for a thread
+// of a guest window (arch/x86_64/window.h), whose GS base is the window's: translated code finds the
+// state through the host's thread-local storage, which the host set (x86_window_state_offset).
+.p2align 4
+.globl X86_SYM(x86_64_shadow_enter_window_asm)
+X86_SYM(x86_64_shadow_enter_window_asm):
+    mov rbx, X86_ARG1
+    mov rax, X86_ARG2
+    jmp L_x86_restore_and_go
+#endif
+
 // Indirect branch / RET whose target translated code did not find in the lookup table (the
 // emitter's emit_indirect_jump probes it inline): translate the target and continue there.
 // Entry contract (set up by the emitter):
@@ -221,6 +252,82 @@ X86_SYM(x86_64_shadow_direct_trampoline):
     call X86_SYM(x86_64_shadow_resolve_direct)
     add rsp, X86_CALL_SPACE
     jmp L_x86_restore_and_go
+
+// The way into the engine of a direct exit's stub and a trap exit's (shadow_emit.c,
+// emit_handover_stub): the stub lowers RSP past the guest's red zone and calls here through its
+// bank's stub, and its data follows the call, where the return address points: two 8-byte words for
+// a trap exit (the guest RIP, the trap info), for a direct exit the target and then the 4-byte
+// distance of the exit's rel32 from the data. Every other register and RFLAGS are the guest's.
+// They go on as the trampolines below want them (rax, rdx, scratch0/1/3) and at the guest's RSP;
+// what they keep meanwhile stays above RSP, where the host builds no exception frames.
+.macro x86_handover_load_state
+#ifdef __APPLE__
+    mov edx, dword ptr [rip + X86_SYM(x86_darwin_state_offset)]
+    mov rdx, gs:[rdx]                    // Darwin pthread TSD
+#else
+    mov rdx, gs:[X86_THREAD_BLOCK_SELF]
+    mov rdx, [rdx + X86_THREAD_BLOCK_STATE]
+#endif
+.endm
+
+// The same for translated code of a guest window, whose GS base is the window's (arch/x86_64/
+// window.h): the state is the host's thread-local at x86_window_state_offset from the FS base.
+.macro x86_handover_load_window_state
+    movsxd rdx, dword ptr [rip + X86_SYM(x86_window_state_offset)]
+    mov rdx, fs:[rdx]
+.endm
+
+.macro x86_exit_trampoline load
+    push rdx                             // guest rdx
+    push rax                             // guest rax
+    mov rax, [rsp + 16]                  // the stub's data
+    movsxd rdx, dword ptr [rax + 8]
+    lea rdx, [rax + rdx]                 // patch site
+    push rdx
+    mov rax, [rax]                       // target guest RIP
+    \load
+    pop qword ptr [rdx + X86_SCRATCH3]
+    pop qword ptr [rdx + X86_SCRATCH0]
+    pop qword ptr [rdx + X86_SCRATCH1]
+    lea rsp, [rsp + 136]                 // the return address and the red zone: the guest's RSP
+    jmp X86_SYM(x86_64_shadow_direct_trampoline)
+.endm
+
+.macro x86_trap_exit_trampoline load
+    push rdx                             // guest rdx
+    push rax                             // guest rax
+    mov rax, [rsp + 16]                  // the stub's data
+    push qword ptr [rax + 8]             // trap info
+    mov rax, [rax]                       // guest RIP
+    \load
+    pop qword ptr [rdx + X86_SCRATCH3]
+    pop qword ptr [rdx + X86_SCRATCH0]
+    pop qword ptr [rdx + X86_SCRATCH1]
+    lea rsp, [rsp + 136]
+    jmp X86_SYM(x86_64_shadow_trap_trampoline)
+.endm
+
+.p2align 4
+.globl X86_SYM(x86_64_shadow_exit_trampoline)
+X86_SYM(x86_64_shadow_exit_trampoline):
+    x86_exit_trampoline x86_handover_load_state
+
+.p2align 4
+.globl X86_SYM(x86_64_shadow_trap_exit_trampoline)
+X86_SYM(x86_64_shadow_trap_exit_trampoline):
+    x86_trap_exit_trampoline x86_handover_load_state
+
+#ifndef __APPLE__
+.p2align 4
+.globl X86_SYM(x86_64_shadow_exit_window_trampoline)
+X86_SYM(x86_64_shadow_exit_window_trampoline):
+    x86_exit_trampoline x86_handover_load_window_state
+
+.p2align 4
+.globl X86_SYM(x86_64_shadow_trap_exit_window_trampoline)
+X86_SYM(x86_64_shadow_trap_exit_window_trampoline):
+    x86_trap_exit_trampoline x86_handover_load_window_state
+#endif
 
 // An inline target site whose first target the engine has not learned yet (shadow_emit.c,
 // emit_learn_stub).
@@ -297,6 +404,7 @@ X86_SYM(x86_64_shadow_syscall_trampoline):
     mov r11, gs:[X86_THREAD_BLOCK_SELF]
     mov r11, [r11 + X86_THREAD_BLOCK_STATE] // X86ThreadState *state
 #endif
+L_x86_syscall_state:
     mov [r11 + X86_SCRATCH0], rax
     mov [r11 + X86_SCRATCH1], rdx
     mov [r11 + X86_SCRATCH2], rsp
@@ -316,6 +424,17 @@ X86_SYM(x86_64_shadow_syscall_trampoline):
     call X86_SYM(x86_64_shadow_handle_syscall)
     add rsp, X86_CALL_SPACE
     jmp L_x86_restore_and_go
+
+#ifndef __APPLE__
+// The same for translated code of a guest window, whose GS base is the window's (arch/x86_64/
+// window.h): the state is the host's thread-local at x86_window_state_offset from the FS base.
+.p2align 4
+.globl X86_SYM(x86_64_shadow_syscall_window_trampoline)
+X86_SYM(x86_64_shadow_syscall_window_trampoline):
+    movsxd r11, dword ptr [rip + X86_SYM(x86_window_state_offset)]
+    mov r11, fs:[r11]
+    jmp L_x86_syscall_state
+#endif
 
 // x86_64_shadow_save_vector(X86ThreadState *state): the way out of the no-vector zone. Saves the
 // guest's vector registers into the state while they are live (X86_VECTOR_LIVE); nothing

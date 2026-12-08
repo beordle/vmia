@@ -1,11 +1,12 @@
 // One file mounted at a path (filemount.h).
 
 #include "filemount.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 
 #include <string.h>
 
-static int fm_open(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode, KernelOpened *out) {
+static int fm_open(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode, const KernelNewOwner *owner, KernelOpened *out) {
+    (void)owner; // a file system that keeps no owners of its own
     (void)dir, (void)mode;
     const KernelFileMount *mount = fs;
     *out = (KernelOpened){0};

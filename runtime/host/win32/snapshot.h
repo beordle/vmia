@@ -13,6 +13,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include "control.h"
 #include "image.h"
 #include "host_file.h"
 #include "../../abi/isa_policy.h"
@@ -31,6 +32,7 @@ typedef struct {
     uint32_t pid, host;
     volatile LONG state;
     int error;
+    char message[160]; // with an error: why, for the client that asked for the snapshot
     uint64_t size;
     int64_t lease;
 } WindowsCheckpointMember;
@@ -44,6 +46,7 @@ typedef struct {
 // never serialized. References in the file index the session catalog.
 typedef struct WindowsCheckpoint {
     volatile LONG phase, enabled, capture_index;
+    LONG same_cpu; // the capture under way may be one that only resumes on a CPU like this one
     LONG capture_generation;
     unsigned count;
     WindowsCheckpointMember member[SNAPSHOT_SESSION_LIMIT];
@@ -77,24 +80,24 @@ typedef struct WindowsSnapshotProcess {
     const GuestIsaPolicy *isa; // the instruction set the engine holds the guest to
     // KernelSnapshotSave.thread_state: the TLS and clear_child_tid of a thread of the process.
     void (*thread_state)(void *host, KernelTask *task, uint64_t *tls, uint64_t *clear_child_tid);
+    // Optional: why no snapshot can be taken now (a host process that runs other guest processes
+    // beside this one, refactor/22-single-process.md, section 15), or NULL.
+    const char *(*busy)(void);
 } WindowsSnapshotProcess;
 
-// Answers the control channel the launcher handed over (`--control`, INVALID_HANDLE_VALUE: none)
-// for `process`, which must stay. 0, or -1 when its thread cannot start.
-int windows_snapshot_control(HANDLE pipe, const WindowsSnapshotProcess *process);
+// Answers the commands the launcher hands this worker from the control channel of an instance
+// that has a name (host/win32/control.h), on `take` (INVALID_HANDLE_VALUE: none), for `process`,
+// which must stay: snapshots, the instance's devices (camera-attach, camera-detach, audio-attach,
+// audio-detach, audio-select output|input ID), and with `spawn` (NULL: none) vmia exec
+// (windows_control_exec). 0, or -1 when its thread cannot start.
+int windows_snapshot_control(HANDLE take, const WindowsSnapshotProcess *process, WindowsControlSpawn spawn);
 
-// Restores the snapshot in `file` (which this closes) into the empty process: set up as for a
-// new program, with its mounts, signals and, in an instance, its process table, but no thread and
-// no descriptor. `thread` makes each thread (KernelSnapshotRestore.thread) and adds it to
-// `threads`, which must then hold one at least; `translator` is the
-// engine's (abi/isa_policy.h), and *isa the instruction set to hold the guest to, as it was held.
-// NULL, or what failed (in `message` when it is the snapshot's).
-const char *windows_snapshot_restore(HANDLE file, const WindowsSnapshotProcess *process, const char *remap,
-                                     const GuestIsaTranslator *translator,
-                                     int (*thread)(KernelSnapshotRestore *restore,
-                                                   const KernelSnapshotThreadRecord *record, KernelTask **task),
-                                     const KernelSnapshotRestoredThreads *threads, GuestIsaPolicy *isa,
-                                     char *message, size_t capacity);
+// Restores member `index` of the snapshot in `file` (which this closes; 0 for a snapshot of one
+// process) into the empty process: set up as for a new program, with its mounts, signals and its
+// process table, but no thread and no descriptor. `thread` makes each thread
+// (KernelSnapshotRestore.thread) and adds it to `threads`, which must then hold one at least;
+// `translator` is the engine's (abi/isa_policy.h), and *isa the instruction set to hold the guest
+// to, as it was held. NULL, or what failed (in `message` when it is the snapshot's).
 const char *windows_snapshot_restore_member(HANDLE file, unsigned index, const WindowsSnapshotProcess *process,
                                      const char *remap, const GuestIsaTranslator *translator,
                                      int (*thread)(KernelSnapshotRestore *, const KernelSnapshotThreadRecord *, KernelTask **),

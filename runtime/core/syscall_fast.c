@@ -3,42 +3,26 @@
 #include "core/syscall_fast.h"
 
 #include "core/instance/instance.h"
-#include "core/perf/perf.h"
+#include "core/task/observe.h"
 #include "core/task/task.h"
 
 #include <stdatomic.h>
 
-// Whether the call's way in has nothing to do: no seccomp filter (kernel_seccomp_check), no perf
-// event counting tasks (core/perf/perf.h), no ELFRUN_TRACE (linux_trace_syscall).
-static int unwatched(const KernelTask *task) {
-    return !atomic_load_explicit(&task->seccomp, memory_order_relaxed) && !kernel_perf_tasks() &&
-           atomic_load_explicit(&linux_trace_silent, memory_order_relaxed);
-}
+// Whether the call's way in has nothing to do: its thread's work word is 0 (core/task/observe.h).
+static int unwatched(const KernelTask *task) { return !kernel_observe_work(task); }
 
-// Whether the call's end has nothing to do. kernel_syscall_exit: a seccomp trap to raise, the flag
-// of a restart to clear, a signal to deliver (one the thread does not block, or a freeze or stop,
-// which counts as one: kernel_signal_deliverable), a mask to restore, a process-directed signal to
-// pass on; kernel_signal_park: a continue to report, a freeze or stop to park for. And the
-// worker's: an execve that ends the thread, a vfork child, a debugger's stop.
+// Whether the call's end has nothing to do: its thread's way out is clear (KernelTask.exit_work,
+// core/task/observe.h), as kernel_syscall_exit's own quick return asks.
 static int quiet(const KernelTask *task) {
-    const KernelProcess *process = task->process;
-    if (task->exiting || task->has_saved_mask || task->syscall_no_restart || task->seccomp_trap.ssi_signo ||
-        atomic_load_explicit(&task->debug_stop_requested, memory_order_relaxed))
-        return 0;
-    if (process->vfork || atomic_load_explicit(&process->forward_signals, memory_order_relaxed) ||
-        atomic_load_explicit(&process->freezing, memory_order_relaxed) ||
-        atomic_load_explicit(&process->job_stop, memory_order_relaxed) ||
-        atomic_load_explicit(&process->job_continued, memory_order_relaxed))
-        return 0;
-    uint64_t pending = kernel_signal_queue_pending(&task->pending) | kernel_signal_queue_pending(&process->shared_pending);
-    return !(pending & ~task->signal_mask);
+    return !(atomic_load_explicit(&task->exit_work, memory_order_acquire) |
+             atomic_load_explicit(&task->process->exit_work, memory_order_acquire));
 }
 
 // The instance's process table, which has the IDs the guest sees, when the guest sees them as
 // they are: core/ keeps them (kernel_process_table) and no PID namespace maps them
 // (kernel_ptable_pid_visible). NULL otherwise.
 static const KernelProcessTable *plain_ids(const KernelProcess *process) {
-    if (!process->instance || process->host_process_control) return NULL;
+    if (!process->instance) return NULL;
     const KernelProcessTable *table = process->instance->processes;
     if (!table || __atomic_load_n(&table->records->last_pid_namespace, __ATOMIC_ACQUIRE)) return NULL;
     return table;

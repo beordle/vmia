@@ -4,8 +4,8 @@
 #
 #   sh tests/snapshot-compat/run.sh --linux WORKER [--windows WORKER] OUT_DIR
 #
-#   --linux WORKER     this build's elfrun-linux
-#   --windows WORKER   this build's elfrun-engine-test.exe: the entries that list windows
+#   --linux WORKER     this build's Linux vmia
+#   --windows WORKER   this build's vmia-engine-test.exe: the entries that list windows
 #                      under "restore" are restored with it too, under wine (WINE, WINEPREFIX as
 #                      tests/migrate/run.sh takes them)
 #

@@ -1,5 +1,5 @@
 #include "core/event/waiter.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
 
@@ -47,12 +47,6 @@ static int wait(KernelThreadBlocker *b, int64_t deadline_ns, KernelTask *task) {
     kernel_mutex_lock(&b->lock);
     int result = 0;
     while (!b->signaled) {
-        if (task && task->regs && atomic_load_explicit(&task->debug_stop_requested, memory_order_acquire)) {
-            kernel_mutex_unlock(&b->lock);
-            task->process->host->thread->debug_stop(task);
-            kernel_mutex_lock(&b->lock);
-            if (b->signaled) break;
-        }
         if (task && kernel_signal_deliverable(task)) {
             result = -LINUX_EINTR;
             break;

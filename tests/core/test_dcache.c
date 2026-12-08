@@ -12,6 +12,7 @@
 #include "fs/kernfs.h"
 #include "guest_calls.h"
 #include "core/instance/instance.h"
+#include "instance.h"
 #include "core/task/sys_cred.h"
 #include "core/task/task.h"
 
@@ -26,9 +27,7 @@ static char host_root[256];
 static DirFs root_fs;
 static KernelTmpFs tmp_fs;
 static KernelDcacheJournal *journal;
-static Instance instance;
-static KernelProcess process;
-static KernelTask task;
+static TestInstance test; // the process, of an instance whose journal is `journal`
 
 static void host_path(char *out, size_t cap, const char *inside) { snprintf(out, cap, "%s%s", host_root, inside); }
 
@@ -44,10 +43,8 @@ static void setup(int policy) {
     // The journal lives in memory a forked child shares, as KernelInstanceShared does.
     journal = mmap(NULL, sizeof(*journal), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     CHECK(journal != MAP_FAILED);
-    instance = (Instance){.dcache = journal};
-    process = (KernelProcess){.instance = &instance};
-    task = (KernelTask){.process = &process};
-    kernel_current = &task;
+    test_instance_start(&test, 1);
+    test.local.instance.dcache = journal;
 }
 
 static int64_t make_file(const char *path) {
@@ -142,22 +139,22 @@ static void test_permissions(void) {
     CHECK_EQ(make_dir("/p/q", 0755), 0);
     CHECK_EQ(make_file("/p/q/f"), 0);
     KernelCredentials user = kernel_cred_make(1000, 1000);
-    task.cred = user;
-    task.has_cred = 1;
+    test.task.cred = user;
+    test.task.has_cred = 1;
     CHECK_EQ(stat_path("/p/q/f", &status), 0);
-    task.has_cred = 0;
+    test.task.has_cred = 0;
     CHECK_EQ(call(GUEST_FCHMODAT, CWD, guest_string("/p/q"), 0700, 0, 0), 0);
-    task.has_cred = 1;
+    test.task.has_cred = 1;
     CHECK_EQ(stat_path("/p/q/f", &status), -LINUX_EACCES);
-    task.has_cred = 0;
+    test.task.has_cred = 0;
     // fchmod of an open directory, which names no entry.
     int64_t fd = open_path("/p/q", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
     CHECK(fd >= 0);
     CHECK_EQ(call(GUEST_FCHMOD, (uint64_t)fd, 0755, 0, 0, 0), 0);
     close_fd(fd);
-    task.has_cred = 1;
+    test.task.has_cred = 1;
     CHECK_EQ(stat_path("/p/q/f", &status), 0);
-    task.has_cred = 0;
+    test.task.has_cred = 0;
 }
 
 static void test_confinement_and_loops(void) {
@@ -305,7 +302,7 @@ static int count_records(uint64_t records, int64_t length) {
 
 static void *walk_thread(void *argument) {
     Walker *walker = argument;
-    KernelTask self = {.process = &process};
+    KernelTask self = {.process = &test.process};
     kernel_current = &self;
     char *path = host(walker->path);
     for (int round = 0; round < THREAD_ROUNDS; ++round) {
@@ -347,7 +344,7 @@ static void *walk_thread(void *argument) {
 
 static void *churn_thread(void *argument) {
     uint64_t path = (uint64_t)(uintptr_t)argument;
-    KernelTask self = {.process = &process};
+    KernelTask self = {.process = &test.process};
     kernel_current = &self;
     strcpy(host(path), "/t/churn/x");
     for (int i = 0; i < CHURN && !__atomic_load_n(&walkers_done, __ATOMIC_RELAXED); ++i) {
@@ -373,7 +370,7 @@ static void test_threads(void) {
     }
     shared_dir = open_path("/t", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
     CHECK(shared_dir >= 0);
-    kernel_locks_init(&process.locks, KERNEL_LOCKS_FINE);
+    kernel_locks_init(&test.process.locks, KERNEL_LOCKS_FINE);
     Walker walkers[WALKERS];
     pthread_t threads[WALKERS + 1];
     for (int i = 0; i < WALKERS; ++i) {
@@ -393,8 +390,8 @@ static void test_threads(void) {
     // ".", "..", churn and the directories, each once.
     CHECK_EQ(shared, 2 + 1 + THREAD_DIRS);
     close_fd(shared_dir);
-    process.locks.mode = KERNEL_LOCKS_HOST;
-    kernel_current = &task;
+    test.process.locks.mode = KERNEL_LOCKS_HOST;
+    kernel_current = &test.task;
 }
 
 int main(int argc, char **argv) {

@@ -40,9 +40,10 @@ typedef enum {
     // changes has locks of its own: a descriptor it adds takes the table's (GuestFdTable.lock),
     // a directory's position its open file's (guest_file_position_lock), the caches theirs. A
     // call of this class that finds what it may not do so (the mount namespace changed since
-    // the process last took it in, a file system or open file that is not KernelFsOps.concurrent
-    // or KernelFileOps.concurrent) returns KERNEL_RESTART_EXCLUSIVE: the dispatcher runs it again
-    // as KSYS_LOCK_FD.
+    // the process last took it in, a file system its path leads into or an open file that is not
+    // KernelFsOps.concurrent or KernelFileOps.concurrent, core/fd/files.h, kernel_files_may_use)
+    // returns KERNEL_RESTART_EXCLUSIVE before it changed anything: the dispatcher runs it again as
+    // KSYS_LOCK_FD. A file system that is not concurrent costs only the calls that reach it.
     KSYS_LOCK_PATH,
     // Guest memory, and an open file the call takes a reference to (guest_fd_use, Linux's fdget)
     // and uses without changing what a descriptor names: read, write, lseek, their vector and
@@ -128,9 +129,28 @@ void kernel_lock_acquire(struct KernelTask *task, KernelLockClass cls);
 // already; the dispatcher never takes it (the host takes it itself around a system call).
 void kernel_lock_host(struct KernelTask *task);
 
+// For a call that needs more than it holds where the order forbids taking the rest now (a write
+// lock of what it holds for reading): lets go of what `task` holds and takes the locks of `cls`,
+// returning what it held, which kernel_lock_narrow takes back. What the locks kept may change
+// between the two. Nothing is let go of when `task` holds what `cls` needs already. Not between
+// kernel_block_begin and kernel_block_end.
+unsigned kernel_lock_widen(struct KernelTask *task, KernelLockClass cls);
+void kernel_lock_narrow(struct KernelTask *task, unsigned held);
+
 // Lets go of every lock `task` holds, in reverse order, and clears the record. Not between
 // kernel_block_begin and kernel_block_end.
 void kernel_lock_release(struct KernelTask *task);
+
+// The locks a task holds, taken off it so that its record can go while they are still held: a
+// host lets go of a thread that ended under the locks a fork takes, its record last, and only then
+// of the locks (kernel_lock_drop). Not between kernel_block_begin and kernel_block_end.
+typedef struct {
+    KernelLocks *locks;
+    unsigned held;
+} KernelLockHold;
+KernelLockHold kernel_lock_take_off(struct KernelTask *task);
+// Lets go of them, in reverse order, as kernel_lock_release would have.
+void kernel_lock_drop(KernelLockHold hold);
 
 // Around a sleep: kernel_block_begin lets go of the locks `task` holds and remembers them;
 // kernel_block_end takes the same locks back in order. The engine hears of both while the locks
@@ -142,6 +162,15 @@ void kernel_lock_release(struct KernelTask *task);
 // at once are done, so that a signal sent to a thread seen sleeping interrupts its wait.
 void kernel_block_begin(struct KernelTask *task);
 void kernel_block_end(struct KernelTask *task);
+
+// The sleep of a system call that parked (core/event/park.h), outside any object's hooks: the
+// dispatcher has let go of the locks it took, and in KERNEL_LOCKS_HOST this lets go of the host's
+// own lock too, which the host holds around the call untracked, through KernelLocks.host (as
+// unlock_before_sleep would); the engine hears of it first. Returns what kernel_block_call_end
+// takes back. A thread that holds the host's lock tracked (kernel_lock_host) lets go of it in
+// kernel_block_begin as before.
+int kernel_block_call_begin(struct KernelTask *task);
+void kernel_block_call_end(struct KernelTask *task, int host_released);
 
 // The same for the task whose system call this host thread runs (kernel_current), for hooks
 // that take no argument (GuestSockets.unlock and .lock).

@@ -1,6 +1,8 @@
 #include "core/task/sys_task.h"
+#include "core/task/observe.h"
 #include "core/task/seccomp.h"
-#include "core/errno_map.h"
+#include "core/task/call_memory.h"
+#include "core/linux_errno.h"
 #include "core/mm/mm.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_signal.h"
@@ -9,6 +11,7 @@
 #include "core/host.h"
 
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 _Thread_local KernelTask *kernel_current;
@@ -23,14 +26,15 @@ enum {
     // anyway; DETACHED is ignored by Linux.
     THREAD_REQUIRED = KERNEL_CLONE_VM | KERNEL_CLONE_FS | KERNEL_CLONE_FILES | KERNEL_CLONE_SIGHAND |
                       KERNEL_CLONE_THREAD,
-    THREAD_ALLOWED = THREAD_REQUIRED | KERNEL_CLONE_SYSVSEM | KERNEL_CLONE_DETACHED | TID_FLAGS,
+    THREAD_ALLOWED = THREAD_REQUIRED | KERNEL_CLONE_SYSVSEM | KERNEL_CLONE_DETACHED | TID_FLAGS | KERNEL_CLONE_PIDFD,
     UNIMPLEMENTED_NAMESPACES = KERNEL_CLONE_NEWNS | KERNEL_CLONE_NEWCGROUP | KERNEL_CLONE_NEWUTS |
                                KERNEL_CLONE_NEWIPC | KERNEL_CLONE_NEWNET,
     ADMIN_NAMESPACES = UNIMPLEMENTED_NAMESPACES | KERNEL_CLONE_NEWPID,
     // A process gets copies; CLONE_VM only with CLONE_VFORK.
     PROCESS_ALLOWED = KERNEL_CSIGNAL | KERNEL_CLONE_VM | KERNEL_CLONE_VFORK | KERNEL_CLONE_SYSVSEM | KERNEL_CLONE_FS |
                       KERNEL_CLONE_FILES | KERNEL_CLONE_SIGHAND | KERNEL_CLONE_PARENT |
-                      KERNEL_CLONE_DETACHED | KERNEL_CLONE_NEWUSER | ADMIN_NAMESPACES | TID_FLAGS,
+                      KERNEL_CLONE_DETACHED | KERNEL_CLONE_NEWUSER | ADMIN_NAMESPACES | TID_FLAGS |
+                      KERNEL_CLONE_PIDFD,
 };
 
 static int clone_kind(uint64_t flags) {
@@ -39,6 +43,9 @@ static int clone_kind(uint64_t flags) {
     if ((flags & KERNEL_CLONE_THREAD) && !(flags & KERNEL_CLONE_SIGHAND)) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_SIGHAND) && !(flags & KERNEL_CLONE_VM)) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_FS) && (flags & (KERNEL_CLONE_NEWNS | KERNEL_CLONE_NEWUSER))) return -LINUX_EINVAL;
+    // Not with the CLONE_DETACHED that once shared its bit. A thread's is a pidfd of that thread
+    // (PIDFD_THREAD), as Linux 6.9 and later make.
+    if ((flags & KERNEL_CLONE_PIDFD) && (flags & KERNEL_CLONE_DETACHED)) return -LINUX_EINVAL;
     // What this kernel does not carry out fails as what a Linux kernel built without it fails:
     // EINVAL, as copy_namespaces answers a namespace the configuration lacks. clone itself exists,
     // so ENOSYS would be wrong.
@@ -63,7 +70,7 @@ int kernel_clone_check_namespaces(const KernelTask *task, uint64_t flags) {
         !kernel_cred_effective_cap(kernel_task_cred(task), KERNEL_CAP_SYS_ADMIN))
         return -LINUX_EPERM;
     if (flags & UNIMPLEMENTED_NAMESPACES) return -LINUX_EINVAL;
-    if ((flags & (KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID)) && !kernel_cred_table(task->process))
+    if ((flags & (KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID)) && !kernel_process_table(task->process))
         return -LINUX_EINVAL;
     return 0;
 }
@@ -76,6 +83,11 @@ int kernel_clone_decode(GuestMachine machine, const uint64_t raw[6], KernelClone
         .child_tid = machine == GUEST_AARCH64 ? raw[4] : raw[3],
         .tls = machine == GUEST_AARCH64 ? raw[3] : raw[4],
     };
+    // clone's CLONE_PIDFD writes the descriptor where CLONE_PARENT_SETTID would write the tid.
+    if (out->flags & KERNEL_CLONE_PIDFD) {
+        if (out->flags & KERNEL_CLONE_PARENT_SETTID) return -LINUX_EINVAL;
+        out->pidfd = out->parent_tid;
+    }
     return clone_kind(out->flags);
 }
 
@@ -119,7 +131,10 @@ int kernel_clone3_decode(const GuestMemory *memory, uint64_t task_size, uint64_t
         .parent_tid = args.parent_tid,
         .child_tid = args.child_tid,
         .tls = args.tls,
+        .pidfd = args.flags & KERNEL_CLONE_PIDFD ? args.pidfd : 0,
     };
+    if ((args.flags & KERNEL_CLONE_PIDFD) && (args.flags & KERNEL_CLONE_PARENT_SETTID) && args.pidfd == args.parent_tid)
+        return -LINUX_EINVAL;
     return clone_kind(out->flags & ~KERNEL_CLONE_CLEAR_SIGHAND);
 }
 
@@ -147,22 +162,45 @@ void kernel_task_set_comm(KernelTask *task, const char *name) {
     if (host && host->thread && host->thread->named) host->thread->named(task, task->comm);
 }
 
+void kernel_task_release(KernelTask *task) {
+    kernel_seccomp_clear(task);
+    kernel_park_release(task);
+    kernel_call_memory_release(task);
+}
+
 void kernel_task_link(KernelTask *task) {
+    kernel_cpu_lock(task->process);
     task->next_task = task->process->tasks;
     task->process->tasks = task;
+    kernel_cpu_join(task);
+    kernel_cpu_unlock(task->process);
+    kernel_observe_bind(task);
+}
+
+void kernel_task_set_tid(KernelTask *task, int32_t tid) {
+    task->tid = tid;
+    kernel_observe_bind(task);
 }
 
 void kernel_task_unlink(KernelTask *task) {
     for (KernelTask **link = &task->process->tasks; *link; link = &(*link)->next_task) {
         if (*link != task) continue;
+        kernel_cpu_lock(task->process);
         *link = task->next_task;
         task->next_task = NULL;
+        kernel_cpu_leave(task);
+        kernel_cpu_unlock(task->process);
         kernel_signal_stop_woken(task->process);
+        kernel_signal_retarget(task->process); // what it was to take, another takes
         return;
     }
 }
 
 void kernel_task_alone(KernelTask *task) {
+    kernel_cpu_lock(task->process);
     task->next_task = NULL;
     task->process->tasks = task;
+    kernel_cpu_join(task);
+    kernel_cpu_unlock(task->process);
+    kernel_observe_bind(task);
 }

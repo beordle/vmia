@@ -2,32 +2,15 @@
 
 #include <string.h>
 
-static void no_invalidate(uint64_t start, size_t size) {
-    (void)start;
-    (void)size;
-}
-
-static void no_op(void) {}
-
-static const ExecHooks no_hooks = {
-    .invalidate = no_invalidate,
-    .host_block = no_op,
-    .host_unblock = no_op,
-};
-
-static const ExecHooks *current = &no_hooks;
-
-void exec_hooks_set(const ExecHooks *hooks) {
-    current = hooks ? hooks : &no_hooks;
-}
-
-const ExecHooks *exec_hooks(void) {
-    return current;
+void exec_hooks_set(GuestMemory *memory, const ExecHooks *hooks, void *backend) {
+    memory->exec = hooks;
+    memory->exec_backend = hooks ? backend : NULL;
 }
 
 size_t exec_copy_out(const GuestMemory *memory, const GuestRegion *region, GuestAddress dst,
                      const void *src, size_t size) {
-    if (current->copy_out) return current->copy_out(memory, region, dst, src, size);
+    if (memory->exec && memory->exec->copy_out)
+        return memory->exec->copy_out(memory->exec_backend, memory, region, dst, src, size);
     memcpy(guest_memory_data(memory, dst.value), src, size);
     return size;
 }

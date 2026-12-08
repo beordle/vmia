@@ -11,7 +11,10 @@
 # its guest_*.c run translated code on an aarch64 CPU: built by zig for aarch64 Linux and run under
 # qemu-aarch64 as each CPU of QEMU_CPUS (default: cortex-a57, without LSE, so the translator
 # emulates it; neoverse-n1, with it; max), or natively on an aarch64 Linux host. Skipped, and
-# said so, where neither zig nor qemu-aarch64 (on another host) is found.
+# said so, where neither zig nor qemu-aarch64 (on another host) is found. An aarch64 guest_*.c or
+# engine_*.c whose source names ENGINE_THREADED (or engine_tier.h) is built and run a second time
+# with it 1, as NAME.threaded: its guests in the threaded tier (arch/aarch64/threaded.h) instead of
+# translated.
 # Tests include tests/core/check.h. CC selects the compiler (default: cc); CFLAGS adds flags; ZIG
 # the zig executable (default: zig on PATH).
 set -eu
@@ -95,34 +98,59 @@ if [ -n "$guests" ]; then
 fi
 translator=$(runtime_target_sources "$runtime" "arch-$arch-tests")
 for test in $guests; do
-    name=$(basename "$test" .c)
+    base_name=$(basename "$test" .c)
     sources=$translator
     flags=
-    case $name in
+    case $base_name in
     engine_*)
         sources=$(runtime_target_sources "$runtime" "arch-$arch-engine-tests")
         flags=$(runtime_target_cflags "$runtime" "arch-$arch-engine-tests")
         ;;
     esac
-    # shellcheck disable=SC2086 # one path per word; paths contain no spaces
-    if ! "$zig" cc -target "$arch-linux-musl" "$@" $flags "$test" $sources -o "$out/$name" \
-        2>"$out/$name.build.log"; then
-        sed 's/^/    /' "$out/$name.build.log"
-        printf '%s: build FAILED\n' "$name"
-        failed="$failed $name"
-        continue
+    qemu_flags=
+    if [ "$base_name" = engine_jit_thread_diff ] && [ -n "$runner" ]; then
+        # QEMU linux-user 9.0 can take a stale chained block in the native
+        # reference after another thread patches the next instruction.
+        # Leave Shadow's own block links and return cache enabled.
+        qemu_flags="-d nochain"
     fi
-    for cpu in $cpus; do
-        # shellcheck disable=SC2086 # runner and its option are words, or none
-        if ${runner:+$runner -cpu $cpu} "$out/$name" >"$out/$name.$cpu.log" 2>&1; then
-            passed=$((passed + 1))
-            printf '%s (%s): ok\n' "$name" "$cpu"
-            sed 's/^/    /' "$out/$name.$cpu.log"
-        else
-            sed 's/^/    /' "$out/$name.$cpu.log"
-            printf '%s (%s): FAILED\n' "$name" "$cpu"
-            failed="$failed $name($cpu)"
+    # A test that knows ENGINE_THREADED (or includes a header that does) runs again in the threaded tier
+    # (refactor/32-no-jit.md, M1): built with it 1, as NAME.threaded.
+    variants=plain
+    grep -q -e ENGINE_THREADED -e engine_tier.h -e guest_runner.h -e guest_differential.h "$test" &&
+        variants="plain threaded"
+    for variant in $variants; do
+        name=$base_name
+        variant_flags=
+        variant_sources=$sources
+        if [ "$variant" = threaded ]; then
+            name=$base_name.threaded
+            variant_flags=-DENGINE_THREADED=1
+            # A guest test's runner then has the tier as well.
+            case $base_name in
+            guest_*) variant_sources=$(runtime_target_sources "$runtime" "arch-$arch-guest-tests") ;;
+            esac
         fi
+        # shellcheck disable=SC2086 # one path per word; paths contain no spaces
+        if ! "$zig" cc -target "$arch-linux-musl" "$@" $flags $variant_flags "$test" $variant_sources \
+            -o "$out/$name" 2>"$out/$name.build.log"; then
+            sed 's/^/    /' "$out/$name.build.log"
+            printf '%s: build FAILED\n' "$name"
+            failed="$failed $name"
+            continue
+        fi
+        for cpu in $cpus; do
+            # shellcheck disable=SC2086 # runner and its option are words, or none
+            if ${runner:+$runner -cpu $cpu $qemu_flags} "$out/$name" >"$out/$name.$cpu.log" 2>&1; then
+                passed=$((passed + 1))
+                printf '%s (%s): ok\n' "$name" "$cpu"
+                sed 's/^/    /' "$out/$name.$cpu.log"
+            else
+                sed 's/^/    /' "$out/$name.$cpu.log"
+                printf '%s (%s): FAILED\n' "$name" "$cpu"
+                failed="$failed $name($cpu)"
+            fi
+        done
     done
 done
 
@@ -146,6 +174,39 @@ if [ "$arch" = aarch64 ] && [ -n "$guests" ]; then
         sed 's/^/    /' "$out/$name.$cpu.log"
         printf '%s (%s): FAILED\n' "$name" "$cpu"
         failed="$failed $name($cpu)"
+    fi
+fi
+
+# The build tool of images made ahead of time (runtime/tools/aot_build.sh), on this host: a profile
+# of a file's units builds an image of them, and of a changed file nothing (test_aot_image.c and
+# engine_aot.c check the images themselves).
+if [ "$arch" = aarch64 ]; then
+    name=aot_build_tool
+    tool=$out/aot/vmia-aot-build
+    rm -rf "$out/aot"
+    mkdir -p "$out/aot/root/lib"
+    if CC=$cc sh "$runtime/tools/aot_build.sh" "$out/aot" >"$out/$name.build.log" 2>&1; then
+        # 8 KiB of the build of this tool itself, as a library's code.
+        head -c 8192 "$tool" >"$out/aot/root/lib/libx.so"
+        digest=$(sha256sum "$out/aot/root/lib/libx.so" | cut -d ' ' -f 1)
+        printf 'vmia-aot-profile 1\nregion %s 8192 400000 400000 402000\nunit 0\nunit 400\nunit 1c00\n' \
+            "$digest" >"$out/aot/profile"
+        if "$tool" -o "$out/aot/image" -p "$out/aot/profile" --root "$out/aot/root" >"$out/$name.log" 2>&1 &&
+                grep -q '1 of 1 regions found in 1 files; 3 units, 3 translated' "$out/$name.log" &&
+                printf 'x' >>"$out/aot/root/lib/libx.so" &&
+                ! "$tool" -o "$out/aot/image" -p "$out/aot/profile" --root "$out/aot/root" >>"$out/$name.log" 2>&1; then
+            passed=$((passed + 1))
+            printf '%s: ok\n' "$name"
+            sed 's/^/    /' "$out/$name.log"
+        else
+            sed 's/^/    /' "$out/$name.log"
+            printf '%s: FAILED\n' "$name"
+            failed="$failed $name"
+        fi
+    else
+        sed 's/^/    /' "$out/$name.build.log"
+        printf '%s: build FAILED\n' "$name"
+        failed="$failed $name"
     fi
 fi
 

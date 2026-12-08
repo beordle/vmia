@@ -1,7 +1,7 @@
 // Linux advisory file locks: lock sets, and the locks that core/ keeps (file_lock.h).
 
 #include "core/fd/file_lock.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "core/instance/instance.h"
 #include "core/task/task.h"
@@ -160,9 +160,10 @@ void kernel_lock_report(LinuxFlock *answer, const KernelLockRecord *conflict) {
 
 // ---- The locks core/ keeps ----------------------------------------------------------------------
 
-// All of the process's locks, a lock set under one mutex (a level 5 object lock, waiter.h);
-// waiters for a lock sleep on `waiters`, which every change notifies with the mutex held.
-// `count` mirrors `used` for a look without the mutex.
+// The locks of the open file descriptions of this host process (whatever guest processes it
+// runs, which share descriptions as Linux's processes do, and so their locks), a lock set under
+// one mutex (a level 5 object lock, waiter.h); waiters for a lock sleep on `waiters`, which every
+// change notifies with the mutex held. `count` mirrors `used` for a look without the mutex.
 static struct {
     _Atomic int state; // 0 before initialization, 1 during, 2 after
     _Atomic size_t count;
@@ -227,6 +228,20 @@ int kernel_file_lock(KernelFileId file, const void *owner, int is_flock, KernelL
             break;
         }
         if (result != -LINUX_EAGAIN || mode == KERNEL_LOCK_TRY) break;
+        // Where the call may, it parks (core/event/park.h) on the table's queue, subscribed before
+        // the table is let go so that no change is missed, and asks again when it runs again.
+        KernelTask *task = kernel_current;
+        if (kernel_park_may(task)) {
+            KernelParkWait *wait = kernel_park_reserve(task, 1);
+            if (!wait) {
+                result = -LINUX_ENOMEM;
+                break;
+            }
+            wait->queue = &table.waiters;
+            kernel_wq_add(&table.waiters, &wait->waiter);
+            result = (int)kernel_park_hold(task, 1, 0, NULL, -1);
+            break;
+        }
         // Wait for a change, subscribed before the table is let go so that none is missed.
         if (!waiting) kernel_blocker_init(&blocker);
         waiting = 1;
@@ -254,6 +269,24 @@ void kernel_file_locks_release(const void *owner) {
         kernel_wq_notify(&table.waiters, GUEST_EVENT_IN);
     }
     kernel_mutex_unlock(&table.lock);
+}
+
+static size_t add_held(KernelHeldLock *held, size_t capacity, size_t count, const KernelLockRecord *record) {
+    if (count < capacity)
+        held[count] = (KernelHeldLock){.kind = record->kind, .write = record->write, .start = record->start,
+                                       .end = record->end};
+    return count + 1;
+}
+
+size_t kernel_file_locks_held(const void *owner, KernelHeldLock *held, size_t capacity) {
+    if (!atomic_load_explicit(&table.count, memory_order_acquire)) return 0;
+    size_t count = 0;
+    kernel_mutex_lock(&table.lock);
+    for (size_t i = 0; i < table.used; ++i)
+        if (table.records[i].kind != KERNEL_LOCK_POSIX && table.records[i].owner == (uint64_t)(uintptr_t)owner)
+            count = add_held(held, capacity, count, &table.records[i]);
+    kernel_mutex_unlock(&table.lock);
+    return count;
 }
 
 // Follow a bounded chain of POSIX owners, as Linux does. Resolve each wait against the current
@@ -285,6 +318,30 @@ static KernelLockRecord *record_posix_wait(KernelInstanceLocks *locks, const Ker
     return wait;
 }
 
+// The parked wait of an instance's lock (core/event/park.h): the watch of the table's changes its
+// waiter is on, and the record of a POSIX lock's wait that deadlock detection reads, both the
+// park's until the wait ends. The record is the instance's, and goes in the process that made it
+// (`process`): the child of a fork lets go of the other threads' parked waits, and one of them is
+// still the parent's.
+typedef struct {
+    KernelWakeWatch watch;
+    Instance *instance;
+    KernelLockRecord *posix_wait;
+    int32_t process;
+} ParkedLock;
+
+static void unpark_lock(void *object) {
+    ParkedLock *parked = object;
+    if (parked->posix_wait && parked->process == parked->instance->processes->self) {
+        KernelInstanceLocks *locks = parked->instance->file_locks;
+        kernel_ptable_lock_word(parked->instance->processes, &locks->lock);
+        parked->posix_wait->pid = 0;
+        kernel_ptable_unlock_word(&locks->lock);
+    }
+    kernel_wake_unwatch(parked->instance->wake, &parked->watch);
+    free(parked);
+}
+
 int kernel_instance_file_lock(Instance *instance, const KernelLockRecord *request,
                               KernelLockMode mode, int type, KernelLockRecord *conflict,
                               const KernelBlockHooks *block) {
@@ -297,9 +354,11 @@ int kernel_instance_file_lock(Instance *instance, const KernelLockRecord *reques
     int track_posix = mode == KERNEL_LOCK_WAIT && request->kind == KERNEL_LOCK_POSIX;
     int waiting = 0;
     int result;
+    KernelTask *task = kernel_current;
+    KernelParkWait *parked = NULL;
     for (;;) {
         if (waiting) {
-            kernel_blocker_reset(&blocker);
+            kernel_blocker_reset(parked ? kernel_park_blocker(task) : &blocker);
             kernel_wake_arm(instance->wake, &locks->changed);
         }
         kernel_ptable_lock_word(instance->processes, &locks->lock);
@@ -319,6 +378,35 @@ int kernel_instance_file_lock(Instance *instance, const KernelLockRecord *reques
         kernel_ptable_unlock_word(&locks->lock);
         if (changed) kernel_wake_notify(instance->wake, &locks->changed, GUEST_EVENT_IN);
         if (result != -LINUX_EAGAIN || mode != KERNEL_LOCK_WAIT) break;
+        // Where the call may, it parks (core/event/park.h): subscribed, it looks once more, then
+        // hands the watch and the record of its wait to the park.
+        if (!waiting && kernel_park_may(task)) {
+            ParkedLock *lock = calloc(1, sizeof(*lock));
+            parked = lock ? kernel_park_reserve(task, 1) : NULL;
+            if (!parked) {
+                free(lock);
+                result = -LINUX_ENOMEM;
+                break;
+            }
+            lock->instance = instance;
+            lock->process = instance->processes->self;
+            kernel_wake_watch(instance->wake, &lock->watch, &locks->changed);
+            *parked = (KernelParkWait){.waiter = parked->waiter, .queue = &lock->watch.queue, .kept = lock,
+                                       .release = unpark_lock};
+            parked->waiter.interest_mask = GUEST_EVENT_IN;
+            kernel_wq_add(&lock->watch.queue, &parked->waiter);
+            waiting = 1;
+            continue;
+        }
+        if (parked) {
+            result = (int)kernel_park_hold(task, 1, 0, NULL, -1);
+            if (result == KERNEL_PARK) {
+                ((ParkedLock *)parked->kept)->posix_wait = posix_wait;
+                posix_wait = NULL;
+                parked = NULL;
+            }
+            break;
+        }
         if (!waiting) {
             kernel_blocker_init(&blocker);
             kernel_wake_watch(instance->wake, &watch, &locks->changed);
@@ -336,7 +424,9 @@ int kernel_instance_file_lock(Instance *instance, const KernelLockRecord *reques
         posix_wait->pid = 0;
         kernel_ptable_unlock_word(&locks->lock);
     }
-    if (waiting) {
+    // Not parked after all (ready, or an error): the watch goes as the wait's would.
+    if (parked) kernel_park_drop(parked, 1);
+    else if (waiting && result != KERNEL_PARK) {
         kernel_wq_remove(&watch.queue, &waiter);
         kernel_wake_unwatch(instance->wake, &watch);
         kernel_blocker_destroy(&blocker);
@@ -398,7 +488,7 @@ void kernel_file_locks_close_fd(GuestFdTable *table, const GuestFdResource *reso
     int flags = guest_resource_open_flags(resource);
     if (flags >= 0 && (flags & KOPEN_PATH)) return;
     Instance *instance = process->instance;
-    if (!instance || !instance->file_locks || !ops->lock_description) {
+    if (!instance || !ops->lock_description) {
         // Closing a guest FD can leave its backing host FD open through an alias or in-flight I/O.
         // A process unlock covers the inode and leaves the open description's own locks alone.
         if (ops->lock) {
@@ -412,4 +502,23 @@ void kernel_file_locks_close_fd(GuestFdTable *table, const GuestFdResource *reso
     KernelStat stat;
     if (!ops->stat(resource->metadata, &stat))
         kernel_instance_file_locks_close(instance, (KernelFileId){stat.dev, stat.ino}, ops->lock_namespace, owner);
+}
+
+size_t kernel_instance_file_locks_held(Instance *instance, KernelFileId file, KernelLockNamespace lock_namespace,
+                                       uint64_t description, int32_t posix_owner, KernelHeldLock *held,
+                                       size_t capacity) {
+    KernelInstanceLocks *locks = instance ? instance->file_locks : NULL;
+    if (!locks || !atomic_load(&locks->used)) return 0;
+    const KernelLockRecord on = {.file = file, .lock_namespace = (uint16_t)lock_namespace};
+    size_t count = 0;
+    kernel_ptable_lock_word(instance->processes, &locks->lock);
+    uint32_t used = atomic_load(&locks->used);
+    for (uint32_t i = 0; i < used; ++i) {
+        const KernelLockRecord *record = &locks->records[i];
+        int mine = record->kind == KERNEL_LOCK_POSIX ? posix_owner && record->owner == (uint64_t)posix_owner
+                                                     : record->owner == description;
+        if (mine && same_file(record, &on)) count = add_held(held, capacity, count, record);
+    }
+    kernel_ptable_unlock_word(&locks->lock);
+    return count;
 }

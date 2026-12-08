@@ -35,7 +35,7 @@ static uint64_t effective_address(const unsigned char *code, const X86Decoded *d
 
 int x86_store_decode(const unsigned char *code, size_t max, const X86StoreRegs *regs, ArchStore *out) {
     X86Decoded d;
-    if (x86_decode(code, max, &d) || d.has_vex || d.has_fs || d.has_gs || d.has_67 || !d.has_modrm ||
+    if (x86_decode(code, max, &d) || d.has_vex || d.has_fs || (d.has_gs && !regs->window) || d.has_67 || !d.has_modrm ||
         d.modrm >> 6 == 3)
         return -1;
     for (size_t i = 0; i < d.prefix_end; ++i)

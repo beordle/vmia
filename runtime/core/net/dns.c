@@ -1,7 +1,7 @@
 // The instance's DNS strategies and the rule chain (dns.h).
 
 #include "dns.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 
 #include <ctype.h>
 #include <stdlib.h>
@@ -234,6 +234,11 @@ void kernel_dns_rules_free(KernelDnsRules *rules) {
 const char *kernel_dns_rules_file(const char *setting) {
     static const char prefix[] = "rules:";
     return setting && !strncmp(setting, prefix, sizeof(prefix) - 1) ? setting + sizeof(prefix) - 1 : NULL;
+}
+
+const char *kernel_dns_rules_file_wrong(const char *text, size_t size) {
+    if (size > KERNEL_DNS_RULES_FILE_MAX) return "larger than 1 MiB";
+    return memchr(text, 0, size) ? "not text" : NULL;
 }
 
 static int pattern_byte(char c) {

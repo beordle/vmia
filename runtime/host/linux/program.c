@@ -1,5 +1,5 @@
 #include "program.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/mm/mm.h"
 #include "core/fd/sys_file.h"
 #include "core/task/vdso.h"
@@ -14,7 +14,7 @@ void linux_program_release(LinuxPreparedProgram *prepared) {
 }
 
 // An ELF image where core/mm/mm.h's layout puts it, from the instance's copy where there is one
-// (core/mm/image.h). Returns the load bias, or a negative Linux errno.
+// (core/task/image.h). Returns the load bias, or a negative Linux errno.
 static int64_t load_elf(LinuxAddressSpace *space, Instance *instance, const KernelImageFile *file, ElfImage *image,
                         uint64_t preferred) {
     MmSpace view = linux_memory_view(space);
@@ -33,7 +33,7 @@ static int64_t install_vdso(LinuxAddressSpace *space) {
     size_t page = space->memory.page_size;
     int64_t address = linux_memory_reserve(space, 0, page, 0);
     if (address < 0) return address;
-    void *vdso = (void *)(uintptr_t)address;
+    void *vdso = guest_memory_data(&space->memory, (uint64_t)address);
     if (guest_vdso_build(vdso, page, GUEST_X86_64, GUEST_VDSO_X86_SYSCALL)) return -LINUX_ENOMEM;
     int error = linux_memory_protect(space, (uint64_t)address, page, PROT_READ | PROT_EXEC);
     if (error) return error;
@@ -47,12 +47,13 @@ int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPre
     KernelProgram *program = &prepared->program;
     KernelExec *exec = &program->exec;
     // The layout every worker uses (core/mm/mm.h), in its order: the stack at the top of the arena, a
-    // position-independent program at MM_ARENA_PROGRAMS with the heap (brk) growing above it, the
-    // interpreter and the vDSO top-down below the stack.
+    // position-independent program where the layout puts one (mm_program_hint) with the heap (brk)
+    // growing above it, the interpreter and the vDSO top-down below the stack.
     int64_t stack = linux_memory_map_stack(space, MM_STACK_BYTES);
     if (stack < 0) return (int)stack;
     KernelImageFile file = kernel_program_image(program);
-    int64_t bias = load_elf(space, instance, &file, &program->image, MM_ARENA_PROGRAMS);
+    MmSpace layout = linux_memory_view(space);
+    int64_t bias = load_elf(space, instance, &file, &program->image, mm_program_hint(&layout));
     if (bias < 0) return (int)bias;
     *out = (LinuxProgram){.entry = program->image.entry.value};
     space->brk_start = space->brk = image_end(space, &program->image, (uint64_t)bias);
@@ -73,7 +74,7 @@ int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPre
     unsigned char random[16];
     if (getrandom(random, sizeof(random), 0) != sizeof(random)) return -LINUX_EIO;
     GuestAddress sp;
-    if (guest_initial_stack(&program->image, space->memory.stack, (unsigned char *)(uintptr_t)stack,
+    if (guest_initial_stack(&program->image, space->memory.stack, guest_memory_data(&space->memory, (uint64_t)stack),
                             space->memory.page_size, interpreter_base, (GuestAddress){(uint64_t)vdso},
                             cpu, random, exec->path, exec->argc, exec->argv, exec->envc, exec->envp,
                             &sp))

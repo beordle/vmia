@@ -1,10 +1,15 @@
 // Path resolution across mounts (core/fd/files.c, kernel_path_resolve) through the file system calls:
 // symbolic links whose targets lead into another mount, ".." across mount boundaries, loops,
 // O_NOFOLLOW, AT_SYMLINK_NOFOLLOW, trailing slashes and magic links. The root and /data are two
-// tmpfs instances; /proc is procfs.
+// tmpfs instances; /proc is procfs. Then which calls that hold the tables only for reading reach a
+// file system that is not KernelFsOps.concurrent (core/fd/files.h, kernel_files_may_use), and
+// which paths are left to a file system to walk whole (KERNEL_PATH_WHOLE).
 
 #include "guest_calls.h"
 #include "fs/builtin.h"
+#include "core/event/kernel_lock.h"
+#include "core/instance/instance.h"
+#include "core/task/task.h"
 
 #include <stdio.h>
 
@@ -183,6 +188,220 @@ static void test_magic_links(void) {
     close_fd(fd);
 }
 
+// A file system that is not concurrent: tmpfs's operations, without the flag. /serial is one, and
+// /serial/inner a tmpfs again in it.
+static KernelTmpFs serial_fs, inner_fs;
+static KernelFsOps serial_ops;
+// Every process is one of an instance's; this one's has no directory entry cache to journal to.
+static Instance instance;
+static KernelProcess process = {.instance = &instance};
+static KernelTask task = {.process = &process};
+
+// Runs as a KSYS_LOCK_PATH call does, holding the tables only for reading, or no longer.
+static void shared(int on) {
+    if (on) {
+        kernel_current = &task;
+        kernel_lock_acquire(&task, KSYS_LOCK_PATH);
+        CHECK(kernel_lock_files_shared(&task));
+    } else {
+        kernel_lock_release(&task);
+        kernel_current = NULL;
+    }
+}
+
+static void test_shared_calls(void) {
+    serial_ops = kernel_tmpfs_ops;
+    serial_ops.concurrent = 0;
+    kernel_locks_init(&process.locks, KERNEL_LOCKS_FINE);
+    CHECK_EQ(kernel_tmpfs_init(&serial_fs), 0);
+    CHECK_EQ(kernel_tmpfs_init(&inner_fs), 0);
+    CHECK(kernel_files_mount(&files, "/serial", &serial_ops, &serial_fs, (KernelFsNode){0}, 0) != NULL);
+    CHECK(kernel_files_mount(&files, "/serial/inner", &kernel_tmpfs_ops, &inner_fs, (KernelFsNode){0}, 0) != NULL);
+    make_file("/serial/file", "serial");
+    make_file("/serial/inner/file", "inner");
+    CHECK_EQ(symlink_at("/serial/file", "/data/to-serial"), 0);
+    CHECK_EQ(symlink_at("../file", "/serial/inner/up"), 0);
+    int64_t serial_dir = open_path("/serial", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
+    int64_t data_dir = open_path("/data", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
+    int64_t inner_dir = open_path("/serial/inner", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
+    int64_t serial_file = open_path("/serial/file", KOPEN_RDONLY, 0);
+    CHECK(serial_dir >= 0 && data_dir >= 0 && inner_dir >= 0 && serial_file >= 0);
+
+    shared(1);
+    LinuxStatX86_64 status;
+    // What does not reach /serial runs, mounted beside it or below it.
+    CHECK_EQ(stat_path("/etc/conf", &status), 0);
+    CHECK_EQ(stat_path("/data/file", &status), 0);
+    CHECK_EQ(stat_path("/serial/inner/file", &status), KERNEL_RESTART_EXCLUSIVE); // the walk passes /serial
+    CHECK_EQ(stat_at(data_dir, "file", 0, &status), 0);
+    CHECK_EQ(stat_at(inner_dir, "file", 0, &status), 0);
+    // Its path leads in, or a link's target, a ".." out of a mount below it, a directory of it.
+    CHECK_EQ(stat_path("/serial/file", &status), KERNEL_RESTART_EXCLUSIVE);
+    CHECK_EQ(stat_path("/data/to-serial", &status), KERNEL_RESTART_EXCLUSIVE);
+    CHECK_EQ(lstat_path("/data/to-serial", &status), 0); // the link itself is /data's
+    CHECK_EQ(stat_at(inner_dir, "up", 0, &status), KERNEL_RESTART_EXCLUSIVE);
+    CHECK_EQ(stat_at(inner_dir, "../file", 0, &status), KERNEL_RESTART_EXCLUSIVE);
+    CHECK_EQ(open_at(serial_dir, "file", KOPEN_RDONLY, 0), KERNEL_RESTART_EXCLUSIVE);
+    CHECK_EQ(open_path("/serial/new", KOPEN_WRONLY | KOPEN_CREAT, 0644), KERNEL_RESTART_EXCLUSIVE);
+    // The name of an open file of it, which only its file system knows.
+    char link[32];
+    int64_t result;
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", (int)serial_file);
+    read_link(link, &result);
+    CHECK_EQ(result, KERNEL_RESTART_EXCLUSIVE);
+    // Nothing was made on the way.
+    shared(0);
+    CHECK_EQ(stat_path("/serial/new", &status), -LINUX_ENOENT);
+
+    // Holding the tables alone, as the dispatcher runs them again, they do.
+    CHECK_EQ(stat_path("/serial/file", &status), 0);
+    CHECK_EQ(stat_path("/data/to-serial", &status), 0);
+    CHECK(!strcmp(contents("/serial/inner/up"), "serial"));
+    int64_t fd = open_at(serial_dir, "file", KOPEN_RDONLY, 0);
+    CHECK(fd >= 0 && !strcmp(read_text(fd, 16), "serial"));
+    close_fd(fd);
+    CHECK(!strcmp(read_link(link, &result), "/serial/file"));
+
+    // A working directory in it sends back every relative path, and getcwd only when it must ask.
+    CHECK_EQ(change_dir("/serial"), 0);
+    shared(1);
+    CHECK_EQ(stat_path("file", &status), KERNEL_RESTART_EXCLUSIVE);
+    CHECK_EQ(stat_path("/etc/conf", &status), 0);
+    CHECK(!strcmp(cwd(), "/serial"));
+    shared(0);
+    CHECK_EQ(change_dir("/"), 0);
+    close_fd(serial_file);
+    close_fd(inner_dir);
+    close_fd(data_dir);
+    close_fd(serial_dir);
+}
+
+// A file system that walks a path of several components itself (KernelFsOps.open_whole and
+// stat_whole, core/fd/files.c "Whole paths"): tmpfs's operations, and those two refusing any link
+// on the way as a host's openat2 with RESOLVE_NO_SYMLINKS does. /whole is one.
+static KernelTmpFs whole_fs, below_fs;
+static KernelFsOps whole_ops;
+static char whole_asked[KERNEL_PATH_MAX];
+static int whole_calls;
+
+// 0 when no component of `path` is a link, else KERNEL_FS_WALK, or what the path is (-ENOENT,
+// -ENOTDIR). The last may be one: itself with `link_ok`, else KERNEL_FS_LINK with its target in
+// *link (KERNEL_FS_WALK without `link`).
+static int no_links(KernelFsNode dir, const char *path, int link_ok, KernelFsLink *link) {
+    ++whole_calls;
+    snprintf(whole_asked, sizeof(whole_asked), "%s", path);
+    char prefix[KERNEL_PATH_MAX];
+    for (const char *end = path;; ++end) {
+        end += strcspn(end, "/");
+        memcpy(prefix, path, (size_t)(end - path));
+        prefix[end - path] = 0;
+        KernelStat status;
+        int error = kernel_tmpfs_ops.stat(&whole_fs, dir, prefix, 1, &status);
+        if (error) return error;
+        uint32_t type = status.mode & 0170000;
+        if (type == 0120000 && !(link_ok && !*end)) {
+            if (*end || !link) return KERNEL_FS_WALK;
+            int64_t length = kernel_tmpfs_ops.readlink(&whole_fs, dir, prefix, link->target, sizeof(link->target) - 1);
+            if (length < 0) return KERNEL_FS_WALK;
+            link->target[length] = 0;
+            link->length = (size_t)length;
+            return KERNEL_FS_LINK;
+        }
+        if (!*end) return 0;
+        if (type != 0040000) return -LINUX_ENOTDIR;
+    }
+}
+
+static int whole_open(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, KernelOpened *out,
+                      KernelFsLink *link) {
+    int error = no_links(dir, path, (kflags & (KOPEN_PATH | KOPEN_NOFOLLOW)) == (KOPEN_PATH | KOPEN_NOFOLLOW),
+                         kflags & KOPEN_NOFOLLOW ? NULL : link);
+    return error ? error : kernel_tmpfs_ops.open(fs, dir, path, kflags, 0, NULL, out);
+}
+
+static int whole_stat(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out,
+                      KernelFsLink *link) {
+    int error = no_links(dir, path, nofollow, link);
+    return error ? error : kernel_tmpfs_ops.stat(fs, dir, path, nofollow, out);
+}
+
+static void test_whole_paths(void) {
+    whole_ops = kernel_tmpfs_ops;
+    whole_ops.open_whole = whole_open;
+    whole_ops.stat_whole = whole_stat;
+    CHECK_EQ(kernel_tmpfs_init(&whole_fs), 0);
+    CHECK_EQ(kernel_tmpfs_init(&below_fs), 0);
+    CHECK(kernel_files_mount(&files, "/whole", &whole_ops, &whole_fs, (KernelFsNode){0}, 0) != NULL);
+    CHECK_EQ(make_dir("/whole/a", 0755), 0);
+    CHECK_EQ(make_dir("/whole/a/b", 0755), 0);
+    CHECK_EQ(make_dir("/whole/a/m", 0755), 0);
+    make_file("/whole/a/b/f", "deep");
+    CHECK_EQ(symlink_at("b", "/whole/a/link"), 0);
+    CHECK(kernel_files_mount(&files, "/whole/a/m", &kernel_tmpfs_ops, &below_fs, (KernelFsNode){0}, 0) != NULL);
+    make_file("/whole/a/m/g", "below");
+
+    // A deep path: the file system walks the rest of it in one call.
+    whole_calls = 0;
+    CHECK(!strcmp(contents("/whole/a/b/f"), "deep"));
+    CHECK_EQ(whole_calls, 1);
+    CHECK(!strcmp(whole_asked, "a/b/f"));
+    // What it finds missing, or not a directory, is the open's answer.
+    whole_calls = 0;
+    CHECK_EQ(open_path("/whole/a/b/none", KOPEN_RDONLY, 0), -LINUX_ENOENT);
+    CHECK_EQ(open_path("/whole/a/b/f/", KOPEN_RDONLY, 0), -LINUX_ENOTDIR);
+    CHECK_EQ(whole_calls, 2);
+    // A link on the way: core/ walks by component and follows it.
+    CHECK(!strcmp(contents("/whole/a/link/f"), "deep"));
+    // A link at the end: the file system reads it, and core/ follows it from where it is, whole
+    // again, its ".." on the path the file system walked.
+    CHECK_EQ(symlink_at("b/f", "/whole/a/to-f"), 0);
+    CHECK_EQ(symlink_at("../b/f", "/whole/a/b/up-f"), 0);
+    CHECK_EQ(symlink_at("up-f", "/whole/a/b/chain"), 0);
+    CHECK_EQ(symlink_at("/whole/a/b/f", "/whole/a/b/absolute"), 0);
+    CHECK_EQ(symlink_at("../m/g", "/whole/a/b/into-mount"), 0);
+    whole_calls = 0;
+    CHECK(!strcmp(contents("/whole/a/to-f"), "deep"));
+    CHECK_EQ(whole_calls, 2);
+    CHECK(!strcmp(whole_asked, "a/b/f"));
+    whole_calls = 0;
+    CHECK(!strcmp(contents("/whole/a/b/chain"), "deep"));
+    CHECK_EQ(whole_calls, 3);
+    CHECK(!strcmp(contents("/whole/a/b/absolute"), "deep"));
+    CHECK(!strcmp(contents("/whole/a/b/into-mount"), "below"));
+    LinuxStatX86_64 linked;
+    CHECK_EQ(stat_path("/whole/a/b/up-f", &linked), 0);
+    CHECK_EQ(linked.st_mode & 0170000, 0100000);
+    CHECK_EQ(stat_path("/whole/a/b/up-f/", &linked), -LINUX_ENOTDIR);
+    // A link to itself is a loop, found by the walk once the links run out.
+    CHECK_EQ(symlink_at("loop", "/whole/a/loop"), 0);
+    CHECK_EQ(open_path("/whole/a/loop", KOPEN_RDONLY, 0), -LINUX_ELOOP);
+    CHECK_EQ(stat_path("/whole/a/loop", &linked), -LINUX_ELOOP);
+    // A mount on the way is never in what the file system is given.
+    whole_calls = 0;
+    CHECK(!strcmp(contents("/whole/a/m/g"), "below"));
+    CHECK_EQ(whole_calls, 0);
+    // "..": by component, then whole again after it.
+    whole_calls = 0;
+    CHECK(!strcmp(contents("/whole/a/../a/b/f"), "deep"));
+    CHECK_EQ(whole_calls, 1);
+    CHECK(!strcmp(whole_asked, "a/b/f"));
+    // stat: a link itself without following it, what it names with.
+    LinuxStatX86_64 status;
+    CHECK_EQ(lstat_path("/whole/a/link", &status), 0);
+    CHECK_EQ(status.st_mode & 0170000, 0120000);
+    CHECK_EQ(stat_path("/whole/a/link", &status), 0);
+    CHECK_EQ(status.st_mode & 0170000, 0040000);
+    CHECK_EQ(stat_path("/whole/a/b/f", &status), 0);
+    CHECK_EQ(status.st_mode & 0170000, 0100000);
+    CHECK_EQ(stat_path("/whole/a/b/none", &status), -LINUX_ENOENT);
+    // Making a file is never whole: its directory and owner are core/'s to check.
+    whole_calls = 0;
+    int64_t fd = open_path("/whole/a/b/new", KOPEN_WRONLY | KOPEN_CREAT, 0644);
+    CHECK(fd >= 0);
+    close_fd(fd);
+    CHECK_EQ(whole_calls, 0);
+}
+
 int main(void) {
     setup();
     test_links_across_mounts();
@@ -190,6 +409,8 @@ int main(void) {
     test_directories();
     test_loops();
     test_magic_links();
+    test_shared_calls();
+    test_whole_paths();
     guest_fd_table_close_all(&table);
     return check_result();
 }

@@ -263,11 +263,11 @@ static void trust(void) {
 static void shared(void) {
     // Object 1 at 2 pages: executable at BASE, writable at BASE + 8 pages (the views swapped by an
     // offset of one page); object 2: executable at BASE + 16, writable at BASE + 24.
-    regions[0] = (GuestRegion){{BASE}, 2 * PAGE, GUEST_READ | GUEST_EXEC | GUEST_SHARED, {1, 1}, 0};
-    regions[1] = (GuestRegion){{BASE + 8 * PAGE}, 2 * PAGE, GUEST_READ | GUEST_WRITE | GUEST_SHARED, {1, 1}, PAGE};
-    regions[2] = (GuestRegion){{BASE + 16 * PAGE}, PAGE, GUEST_READ | GUEST_EXEC | GUEST_SHARED, {2, 1}, 0};
-    regions[3] = (GuestRegion){{BASE + 24 * PAGE}, PAGE, GUEST_READ | GUEST_WRITE | GUEST_SHARED, {2, 1}, 0};
-    regions[4] = (GuestRegion){{BASE + 32 * PAGE}, PAGE, GUEST_READ | GUEST_WRITE | GUEST_EXEC, {0, 0}, 0};
+    regions[0] = (GuestRegion){{BASE}, 2 * PAGE, GUEST_READ | GUEST_EXEC | GUEST_SHARED, {1, 1}, 0, NULL, 0};
+    regions[1] = (GuestRegion){{BASE + 8 * PAGE}, 2 * PAGE, GUEST_READ | GUEST_WRITE | GUEST_SHARED, {1, 1}, PAGE, NULL, 0};
+    regions[2] = (GuestRegion){{BASE + 16 * PAGE}, PAGE, GUEST_READ | GUEST_EXEC | GUEST_SHARED, {2, 1}, 0, NULL, 0};
+    regions[3] = (GuestRegion){{BASE + 24 * PAGE}, PAGE, GUEST_READ | GUEST_WRITE | GUEST_SHARED, {2, 1}, 0, NULL, 0};
+    regions[4] = (GuestRegion){{BASE + 32 * PAGE}, PAGE, GUEST_READ | GUEST_WRITE | GUEST_EXEC, {0, 0}, 0, NULL, 0};
     memory.region_count = 5;
     start(0);
     // Code of object 1's page 1 (BASE + PAGE): its view is BASE + 8 pages.
@@ -325,8 +325,8 @@ static void shared(void) {
 // A host page of four guest pages, one of which the guest cannot write: a write there is the
 // guest's fault, both ways, and a store into it from the next guest page too.
 static void large_pages(void) {
-    regions[0] = (GuestRegion){{BASE}, 3 * PAGE, GUEST_READ | GUEST_WRITE | GUEST_EXEC, {0, 0}, 0};
-    regions[1] = (GuestRegion){{BASE + 3 * PAGE}, PAGE, GUEST_READ | GUEST_EXEC, {0, 0}, 0};
+    regions[0] = (GuestRegion){{BASE}, 3 * PAGE, GUEST_READ | GUEST_WRITE | GUEST_EXEC, {0, 0}, 0, NULL, 0};
+    regions[1] = (GuestRegion){{BASE + 3 * PAGE}, PAGE, GUEST_READ | GUEST_EXEC, {0, 0}, 0, NULL, 0};
     memory.region_count = 2;
     memory.page_size = PAGE;
     start(0);

@@ -3,6 +3,7 @@
 
 #include "shadow_abi.h"
 #include "../inline_site.h"
+#include "../window.h"
 #include "../../abi/isa_policy.h"
 #include "../code_space.h"
 
@@ -64,6 +65,9 @@ typedef struct AArch64ShadowPage {
     struct AArch64CodeBank *bank;
     struct AArch64ShadowPage *next_in_bank;
     struct AArch64ShadowPage *next_in_bucket;
+    // The instance's region of a unit of a shared bank (engine/shadow/share.h), 0 for the engine's
+    // own translation.
+    uint32_t share_region;
 } AArch64ShadowPage;
 
 _Static_assert(offsetof(AArch64ShadowPage, compact) == FN_PAGE_COMPACT, "FN_PAGE_COMPACT");
@@ -75,6 +79,25 @@ _Static_assert(offsetof(AArch64ShadowPage, offsets.words32) == FN_PAGE_OFFSETS32
 _Static_assert(offsetof(AArch64ShadowPage, generation) == FN_PAGE_GEN, "FN_PAGE_GEN");
 _Static_assert(offsetof(AArch64ShadowPage, lookup_gen) == FN_PAGE_LOOKUP_GEN, "FN_PAGE_LOOKUP_GEN");
 _Static_assert(offsetof(AArch64ShadowPage, immutable) == FN_PAGE_IMMUTABLE, "FN_PAGE_IMMUTABLE");
+
+// The guest's registers while its thread runs in the threaded tier (arch/aarch64/threaded.h), not
+// in the host's: x[31] reads as zero, sp as saved_sp (the host address of the guest's stack in a
+// window), nzcv as saved_nzcv. A thread's registers are here while `active`, and in saved_x and
+// the rest (as for translated code) whenever the tier calls out of it (aarch64_threaded_save).
+typedef struct {
+    uint64_t x[32];
+    uint64_t sp, nzcv, fpcr, fpsr;
+    _Alignas(16) unsigned char v[32][16];
+    // The guest pc: the next one to run once the tier leaves, or the engine enters it
+    // (aarch64_shadow_enter_locked); the instruction's own while it may fault or trap.
+    uint64_t pc;
+    // The exclusive monitor (LDXR, STXR as a compare-and-swap): the host address of the open
+    // access (0: none), how many bytes (16: a pair of 64-bit registers), and what it read.
+    uintptr_t monitor;
+    unsigned monitor_size;
+    uint64_t monitor_value[2];
+    int active;
+} AArch64ThreadedRegs;
 
 typedef struct AArch64ThreadState {
     uint64_t virt_x[4]; // guest x18, x26, x27, x28
@@ -110,11 +133,38 @@ typedef struct AArch64ThreadState {
     _Atomic(int) shadow_reentry;
     struct AArch64ThreadState *shadow_next;
     struct AArch64ThreadState **shadow_link;
+    // The engine of the guest address space the thread runs in (engine/shadow/aarch64.h,
+    // aarch64_shadow_thread_attach).
+    struct AArch64ShadowSpace *engine;
     // Protected by the engine lock: the code spaces the thread translates into
     // (engine/shadow/code_space.h), in a bank for code the guest cannot change ([0]) and in one for
     // code it can ([1]). A new thread's are zero (no space).
     ShadowCodeSpace spaces[2];
+    // The guest window the thread runs in (arch/window.h), NULL for none: saved_sp is then the host
+    // address of the guest's stack pointer, and fixed_bias the window's base (a chunked window's
+    // delta table).
+    const GuestWindow *window;
+    // A fault of translated code the worker took and left for the thread's safe point
+    // (engine/shadow/aarch64.h, aarch64_shadow_defer_fault): its Linux signal (0: none), code and
+    // address as the host reported it, which the engine makes the guest's there.
+    int fault_signal, fault_code;
+    uint64_t fault_address;
+    // Protected by the engine lock: the code space of the instance's shared banks the thread
+    // translates shared units into (engine/shadow/aarch64.c, "Shared translations").
+    ShadowCodeSpace shared_space;
+    // The thread's registers in the threaded tier (arch/aarch64/threaded.h), when its engine runs
+    // that (no code is generated); unused by translated code.
+    AArch64ThreadedRegs threaded;
 } AArch64ThreadState;
+
+// The guest's stack pointer, a guest address (in a window, saved_sp is the host's), which whatever
+// reads or sets the guest's SP outside translated code goes through.
+static inline uint64_t aarch64_guest_sp(const AArch64ThreadState *state) {
+    return state->window ? guest_window_guest(state->window, (uintptr_t)state->saved_sp) : state->saved_sp;
+}
+static inline void aarch64_set_guest_sp(AArch64ThreadState *state, uint64_t sp) {
+    state->saved_sp = state->window ? guest_window_host(state->window, sp) : sp;
+}
 // saved_x and the rest from saved_sp on hold the guest's registers only from a trampoline to the
 // return into translated code: meanwhile translated code may use saved_x[n] to keep xn while it
 // borrows the register (shadow_emit.c's LSE emulation).
@@ -146,9 +196,9 @@ _Static_assert(FN_COUNTS + 8 * FN_COUNT_SLOTS < 32768, "the counts are in reach 
 
 // The counting build (AARCH64_SHADOW_COUNTERS=1, as X86_SHADOW_COUNTERS: tests/perf/README.md):
 // translated code counts, in its thread's AArch64ThreadState.counts, how each return and each other
-// indirect branch found its target; the engine adds them to aarch64_shadow_stats. Misses, the
-// engine's own lookups, are counted in every build (AArch64ShadowStats.indirect_misses). The
-// translated code of a counting build is slower: it measures nothing but these.
+// indirect branch found its target; the engine adds them to its statistics (aarch64_shadow_stats).
+// Misses, the engine's own lookups, are counted in every build (AArch64ShadowStats.indirect_misses).
+// The translated code of a counting build is slower: it measures nothing but these.
 #ifndef AARCH64_SHADOW_COUNTERS
 #define AARCH64_SHADOW_COUNTERS 0
 #endif
@@ -170,6 +220,15 @@ static inline void aarch64_return_stack_clear(AArch64ThreadState *state) {
         __atomic_store_n(&state->ret_stack[slot][0], (uint64_t)FN_RET_DEAD, __ATOMIC_RELAXED);
 }
 
+// The guest window modes (AArch64TranslateRequest.window; shadow_emit.c, "Guest windows").
+enum {
+    AARCH64_WINDOW_NONE = 0,
+    AARCH64_WINDOW_LINEAR = 1,    // host address = x27 + the guest's 64-bit address: a window of any size
+    AARCH64_WINDOW_LINEAR_4G = 2, // x27 + its low 32 bits ([x27, wN, uxtw]): a window of 4 GiB holds
+                                  // every access the guest can make
+    AARCH64_WINDOW_CHUNKED = 3,   // the address + the delta of its chunk, from the table at x27
+};
+
 typedef struct {
     const uint32_t *source;      // FN_CODE_WORDS guest instructions
     uint64_t guest_page;         // aligned guest page base
@@ -186,7 +245,32 @@ typedef struct {
     // The bytes of code there is room for at shadow_base; 0: FN_MAX_TRANSLATION_WORDS words, what
     // any page fits in.
     size_t max_code_bytes;
+    // Non-zero for a page translated ahead of time (with `immutable`), whose code nothing writes
+    // once it is placed, as a host that forbids writing code (iOS) requires: its BR and BLR have no
+    // inline target site (shadow_emit.c, "Inline target sites", which the engine learns by
+    // rewriting it), and the stub of each direct branch out of the page looks its target up, as a
+    // writable page's does, instead of asking the engine to link the branch (FN_BANK_DIRECT). The
+    // branches out are reported (AArch64TranslateResult.exits): whoever lays the translations out
+    // links them there (aarch64_link_direct_exit), before anything runs. Decided as the page is
+    // translated: the code of a page without it is the same, word for word.
+    int ahead_of_time;
+    // Code of a guest window (arch/window.h; shadow_emit.c, "Guest windows"), an AARCH64_WINDOW_*
+    // (0: none): x27 holds the window's base (FN_FIXED_BIAS, 4 GiB aligned), or a chunked window's
+    // delta table (GuestWindow.delta), every access of guest memory adds what it gives, and SP is
+    // the host address of the guest's stack pointer. A chunked window's chunks are 2^window_shift
+    // bytes, 12 <= window_shift <= 32. Not with redirect_low_window. Decided as the page is
+    // translated: the code of a page without it is the same, word for word.
+    int window;
+    unsigned window_shift;
 } AArch64TranslateRequest;
+
+// A direct branch out of a page translated ahead of time: the B at branch_offset bytes from the
+// translation's start, which goes to the branch's stub until it is linked, and the guest pc it goes
+// to.
+typedef struct {
+    uint32_t branch_offset;
+    uint64_t target_pc;
+} AArch64DirectExit;
 
 typedef struct {
     uint32_t *code;              // caller frees with free()
@@ -195,6 +279,10 @@ typedef struct {
     AArch64OffsetMap offsets; // FN_CODE_WORDS entries; caller frees with aarch64_offset_map_free()
     AArch64LowStubPC *stub_pcs;  // sorted cold stub guest-word map; caller frees with free()
     size_t stub_pc_count;
+    // The page's direct branches out, when it was translated ahead of time
+    // (AArch64TranslateRequest.ahead_of_time); NULL otherwise. Caller frees with free().
+    AArch64DirectExit *exits;
+    size_t exit_count;
 } AArch64TranslateResult;
 
 // Assembly entrypoints provided by shadow_entry.S
@@ -222,6 +310,12 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *state, uint64_t next
 uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_pc, uint64_t kind);
 
 uint32_t aarch64_encode_b(int64_t delta_words);
+
+// Links a direct branch out of a page translated ahead of time (AArch64DirectExit): `branch` is
+// its B, which lies at host address `at` once placed, and `target` the translation of its target
+// pc. 0 when linked; -1 when the target is out of the B's ±128 MiB, and the branch keeps going to
+// its stub, which looks the target up.
+int aarch64_link_direct_exit(uint32_t *branch, uintptr_t at, uintptr_t target);
 
 // ---- Inline target sites (shadow_emit.c, "Inline target sites"; ../inline_site.h) ----------------
 //

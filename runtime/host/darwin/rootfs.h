@@ -13,6 +13,7 @@
 
 #include "../../core/types.h"
 #include "core/task/program.h"
+#include "../../core/fd/owner.h"
 #include "../posix/dir_fs.h"
 
 #include <sys/stat.h>
@@ -39,6 +40,24 @@ enum RootfsQuery {
     ROOTFS_DESCRIBE, // node: its path inside the mount
     ROOTFS_LIST,     // node: a snapshot of its entries, as getdents64 records
     ROOTFS_CHMOD_FD, // node, which may be any open file of the mount, mode
+    // KernelFsOps.open_whole and stat_whole (core/fd/files.c, "Whole paths"): as OPEN and STAT, a path
+    // of several components walked in one call that follows no link; the reply's `outcome` says
+    // when it is not the answer (KERNEL_FS_WALK) or names a link to follow (KERNEL_FS_LINK, its
+    // target in the reply's path).
+    ROOTFS_OPEN_WHOLE,
+    ROOTFS_STAT_WHOLE,
+    // The metadata block of a file (core/fs/hostfs.h): RECORD_READ of node, path; RECORD_FD of node,
+    // which may be any open file of the mount (a marker file the worker opened); RECORD_WRITE of
+    // node, path, the request's owner (flags nonzero: remove it). CHOWN: node, path, the owner's uid
+    // and gid, mode, flags (nonzero: do not follow).
+    ROOTFS_RECORD_READ,
+    ROOTFS_RECORD_FD,
+    ROOTFS_RECORD_WRITE,
+    ROOTFS_CHOWN,
+    // KernelHostfsLower.create: node, path, mode (type and permissions), flags (KOPEN_*), the
+    // request's owner (the record), stage. A regular file comes back as the reply's descriptor; the
+    // reply's outcome is KERNEL_HOSTFS_STAGES when the launcher must stage and was not let.
+    ROOTFS_CREATE,
     ROOTFS_SOCKET_BIND,    // node, path, the socket
     ROOTFS_SOCKET_CONNECT, // node, path, the socket
     ROOTFS_SOCKET_UNLINK,  // node, path
@@ -47,7 +66,6 @@ enum RootfsQuery {
     ROOTFS_SOCKET_CONNECT_INODE, // guest sockaddr, inode key, socket
     ROOTFS_LOOKUP,   // one component and, if requested, an owned directory node
     ROOTFS_ROOT_DEVICE_STATUS, // read-only boot volume query on the configured lower root
-    ROOTFS_CHOWN,    // node, path, guest owner, mode, flags (nonzero: do not follow)
     ROOTFS_SET_DIR_ATTRIBUTE, // open upper directory node, attribute kind and value
     ROOTFS_CHOWN_FD, // open file node, guest owner and mode
     ROOTFS_TIMES_FD, // open file node and times
@@ -57,7 +75,9 @@ enum RootfsQuery {
     ROOTFS_QUERY_COUNT,
 };
 
-enum { ROOT_MOUNT, HOME_MOUNT, TMP_MOUNT, ROOT_UPPER_MOUNT, ROOTFS_MOUNT_COUNT };
+enum { ROOT_MOUNT, HOME_MOUNT, TMP_MOUNT, VOLUME_MOUNT, ROOT_UPPER_MOUNT, ROOTFS_MOUNT_COUNT };
+// The longest guest path a mount of the launcher's is at (ProxyFs.prefix, with its NUL).
+enum { ROOTFS_PREFIX_MAX = 64 };
 
 // A directory of one launcher mount: a host descriptor of it, or -1 for the mount's root. The
 // descriptor is borrowed for the request.
@@ -73,6 +93,8 @@ typedef struct {
     uint64_t flags;
     uint32_t mode, uid, gid;
     KernelTimespec times[2];
+    KernelOwner owner; // ROOTFS_RECORD_WRITE, ROOTFS_CHOWN (uid and gid), ROOTFS_CREATE
+    int stage;         // ROOTFS_CREATE (KERNEL_HOSTFS_STAGE_*)
     int socket; // ROOTFS_SOCKET_BIND and ROOTFS_SOCKET_CONNECT; -1 otherwise
 } RootfsRequest;
 
@@ -80,6 +102,10 @@ typedef struct {
     // A Linux errno for the file system queries, a host errno for the socket queries (socket.c
     // translates those itself), as a positive number; 0 on success.
     int error;
+    // ROOTFS_OPEN_WHOLE and ROOTFS_STAT_WHOLE without an error: 0 for the answer, else
+    // KERNEL_FS_WALK or KERNEL_FS_LINK (the link's target in `path`). ROOTFS_CREATE: 0, or
+    // KERNEL_HOSTFS_STAGES.
+    int outcome;
     union {
         KernelStat stat;
         KernelStatfs statfs;
@@ -88,8 +114,13 @@ typedef struct {
         uint8_t code_digest[SHA256_DIGEST_BYTES];
         char path[ROOTFS_PATH_MAX]; // READLINK, DESCRIBE and SOCKET_NAME, NUL-terminated
         struct {
+            int has; // 1 with `owner`, 0 when the file has none
+            KernelOwner owner;
+        } record; // RECORD_READ, RECORD_FD
+        struct {
             unsigned present, writable, immutable; // one bit per mount
             DarwinBootCode boot_code;
+            char volume[ROOTFS_PREFIX_MAX];        // where VOLUME_MOUNT is, when it is present
         } mounts;
     };
 } RootfsReply;
@@ -121,15 +152,26 @@ typedef struct {
     RootfsMount mounts[ROOTFS_MOUNT_COUNT];
     DarwinBootCode boot_code;
     char scratch[64]; // broker-owned mounts, removed at teardown
+    char volume[ROOTFS_PREFIX_MAX]; // VOLUME_MOUNT's prefix
 } Rootfs;
 
-// Mount the guest root, optional /root, and in an instance, /tmp. ELFRUN_ROOT_UPPER names a
-// writable directory over the read-only root. A supplied scratch directory
-// belongs to the launcher. Otherwise the broker creates and removes its own scratch directory.
-// The root is writable only with ELFRUN_WRITABLE_ROOT=1; with
-// ELFRUN_ROOT_CACHE=immutable instead, nothing changes it while the guest runs. Returns 0, or
-// -1 with errno set.
-int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance, const char *scratch_directory);
+// What an instance's guest sees of the host's directories: its root, /root (NULL: none), and one
+// more directory at a guest path of its own (NULL: none).
+typedef struct {
+    const char *root, *home;
+    int writable_root; // also with ELFRUN_WRITABLE_ROOT=1
+    const char *volume, *volume_guest;
+    int volume_writable;
+    int boot_darwin;
+    int external_darwin_root;
+} RootfsConfig;
+
+// Mount the guest root, optional /root and volume, and /tmp. ELFRUN_ROOT_UPPER names a
+// writable directory over the read-only root. A supplied scratch directory belongs
+// to the launcher. Otherwise the broker creates and removes its own scratch directory. The root
+// is writable only as `config` says; with ELFRUN_ROOT_CACHE=immutable instead, nothing changes
+// it while the guest runs. Returns 0, or -1 with errno set.
+int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_directory);
 int rootfs_boot_darwin(Rootfs *fs, const char *root);
 unsigned rootfs_darwin_sandbox_schema(const Rootfs *fs);
 void rootfs_destroy(Rootfs *fs);

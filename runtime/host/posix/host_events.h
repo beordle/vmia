@@ -16,8 +16,10 @@
 // The operations for GuestHost.events, once host_events_init has run.
 extern const GuestFdEventOps host_events;
 
-// Sets up the events of the process whose descriptors are `files`, with the process locks that
-// waits drop (`block`).
+// Sets up the events of this host process, whose first guest process's descriptors are `files`,
+// with the locks that waits drop (`block`, the calling task's). Every descriptor table of the host
+// process names the same registry (a fork's copy, a vfork child's own): each operation works on its
+// caller's table, the one it is given.
 void host_events_init(GuestFdTable *files, const KernelBlockHooks *block);
 // As above, for a worker that wraps POSIX descriptors in host-specific file objects.
 void host_events_init_with_fd(GuestFdTable *files, const KernelBlockHooks *block,

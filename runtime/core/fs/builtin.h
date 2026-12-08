@@ -25,7 +25,10 @@ enum {
     KERNEL_BUILTIN_DEFAULT_HOSTS = 1u << 6,
     KERNEL_BUILTIN_TRACE = 1u << 8,
     KERNEL_BUILTIN_UDEV = 1u << 7, // instance-local /run/udev state
-    KERNEL_BUILTIN_DARWIN_SHM = 1u << 9, // named objects, outside the pathname namespace
+    // devpts in devfs: /dev/ptmx and /dev/pts/N are the instance's pseudo-terminals (core/tty/pty.h)
+    // and /dev/tty opens one that is the caller's controlling terminal, not the host's.
+    KERNEL_BUILTIN_PTS = 1u << 9,
+    KERNEL_BUILTIN_DARWIN_SHM = 1u << 10, // named objects, outside the pathname namespace
 };
 
 typedef struct {

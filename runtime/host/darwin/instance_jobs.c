@@ -1,7 +1,10 @@
 #include "instance_jobs.h"
 #include "../posix/ipc.h"
 #include "abi/darwin/iokit.h"
-#include "core/errno_map.h"
+#include "../posix/dialer_host.h"
+#include "core/net/egress.h"
+#include "core/net/socket_state.h"
+#include "host/posix/errno_map.h"
 #include "core/host_memory.h"
 #include "core/instance/instance.h"
 
@@ -54,11 +57,6 @@ enum { LINUX_SIGCHLD = 17 };
 static int darwin_error(int linux_error) {
     int error = -linux_error;
     return error == LINUX_EAGAIN ? EAGAIN : error;
-}
-
-static int jobs_apply(InstanceJobs *instance, int32_t caller, enum GuestJobOperation operation, int32_t target,
-                      uint32_t terminal, int32_t argument, int32_t *value) {
-    return darwin_error(kernel_ptable_job(&instance->table, caller, operation, target, terminal, argument, value));
 }
 
 // A process ended: nothing waits for it through the table, so it leaves no zombie there.
@@ -156,38 +154,55 @@ int instance_jobs_camera(InstanceJobs *jobs, int present) {
     KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
     if (!shared) return ENOMEM;
     static const KernelWakeHost wake_host = {.wake = camera_wake};
-    KernelProcessTable table;
-    KernelWake wake;
-    attach_shared_table(jobs, shared, &table);
-    kernel_wake_init(&wake, &shared->wake, &table, &wake_host, NULL);
-    Instance view = {.processes = &table, .camera = &shared->camera, .uevents = &shared->uevents, .wake = &wake};
-    int error = kernel_camera_set(&view, present != 0);
-    kernel_wake_destroy(&wake);
+    static const KernelProcessTableHost process_host = {.yield = shared_table_yield, .alive = shared_table_alive};
+    // The supervisor's own view of the instance, for as long as the change takes.
+    KernelLocalInstance *view = malloc(sizeof(*view));
+    int error = view ? kernel_local_instance_init(view, shared, 0, &process_host, &wake_host, jobs) : -LINUX_ENOMEM;
+    if (!error) {
+        view->processes.lock_host = getpid();
+        error = kernel_camera_set(&view->instance, present != 0);
+        kernel_local_instance_destroy(view);
+    }
+    free(view);
     host_memory_unmap(shared, sizeof(*shared));
     if (error == -LINUX_EOVERFLOW) return EOVERFLOW;
     return error == -LINUX_EBUSY ? EBUSY : error ? EIO : 0;
 }
 
-int instance_jobs_init(InstanceJobs *instance, int boot_darwin, int external_darwin_root, unsigned sandbox_schema) {
+static void start_dials(InstanceJobs *jobs, const char *egress);
+
+int instance_jobs_configure_darwin(InstanceJobs *instance, int boot_darwin, int external_darwin_root,
+                                   unsigned sandbox_schema) {
+    if (instance->shared_fd < 0) return EINVAL;
+    KernelInstanceShared *shared = host_memory_map(instance->shared_fd, sizeof(*shared));
+    if (!shared) return ENOMEM;
+    if (boot_darwin) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_BOOT;
+    if (external_darwin_root) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_EXTERNAL_ROOT;
+    shared->processes.darwin_sandbox_schema = sandbox_schema;
+    host_memory_unmap(shared, sizeof(*shared));
+    return 0;
+}
+
+int instance_jobs_init(InstanceJobs *instance, const char *egress) {
     *instance = (InstanceJobs){.events = kqueue(), .next_terminal = 1, .shared_fd = -1};
     if (instance->events < 0) return errno;
     if (fcntl(instance->events, F_SETFD, FD_CLOEXEC)) return errno;
     instance->records = calloc(1, sizeof(*instance->records));
     instance->holds = calloc(1, sizeof(*instance->holds));
     if (!instance->records || !instance->holds) return ENOMEM;
-    int error = create_shared(&instance->shared_fd, boot_darwin, external_darwin_root, sandbox_schema);
+    int error = create_shared(&instance->shared_fd, 0, 0, 0);
     if (error) {
         return error == -LINUX_ENOMEM ? ENOMEM : EIO;
     }
     kernel_ptable_format(instance->records);
     kernel_ptable_attach(&instance->table, instance->records, NULL, NULL);
+    start_dials(instance, egress);
     return 0;
 }
 
-static void close_pty(InstanceJobs *instance, InstancePty **entry) {
+static void close_pty(InstancePty **entry) {
     InstancePty *terminal = *entry;
     *entry = terminal->next;
-    kernel_ptable_hangup(&instance->table, terminal->id);
     close(terminal->lifetime);
     free(terminal);
 }
@@ -202,7 +217,7 @@ static int64_t remove_guarded_hold(InstanceGuardedHold **entry) {
 }
 
 void instance_jobs_destroy(InstanceJobs *instance) {
-    while (instance->terminals) close_pty(instance, &instance->terminals);
+    while (instance->terminals) close_pty(&instance->terminals);
     while (instance->guarded_holds) remove_guarded_hold(&instance->guarded_holds);
     while (instance->exit_watches) {
         InstanceExitWatch *watch = instance->exit_watches;
@@ -215,9 +230,14 @@ void instance_jobs_destroy(InstanceJobs *instance) {
         for (unsigned i = 0; i < KERNEL_BROKER_HOLDS; ++i)
             if (instance->holds->slots[i].id) close((int)instance->holds->slots[i].own);
         free(instance->holds);
+        instance->holds = NULL;
     }
     if (instance->shared_fd >= 0) close(instance->shared_fd);
+    instance->shared_fd = -1;
+    free(instance->dials);
+    instance->dials = NULL;
     if (instance->events >= 0) close(instance->events);
+    instance->events = -1;
 }
 
 static int broker_member(void *context, int64_t pid) {
@@ -290,6 +310,77 @@ int instance_jobs_display_frame(InstanceJobs *jobs, uint64_t previous, DarwinIns
     kernel_ptable_unlock_word(&scanout->lock);
     host_memory_unmap(shared, sizeof(*shared));
     return error;
+}
+
+// ---- Dials ----------------------------------------------------------------------------------------
+
+struct InstanceDials {
+    KernelEgressConfig egress;
+    KernelDialerHost host;
+    KernelDialer dialer;
+};
+
+// A dial ended: the connection becomes a hold, and the result goes to the description's state.
+static void dial_done(void *context, const KernelDialEnd *end) {
+    InstanceJobs *jobs = context;
+    KernelDialEnd ended = *end;
+    if (!ended.error && (ended.error = kernel_broker_hold_add(jobs->holds, (int64_t)end->socket, &ended.hold)))
+        close((int)end->socket);
+    KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
+    int published = 0;
+    if (shared) {
+        static const KernelWakeHost wake_host = {.wake = camera_wake};
+        static const KernelProcessTableHost process_host = {.yield = shared_table_yield, .alive = shared_table_alive};
+        KernelProcessTable table;
+        KernelWake wake;
+        kernel_ptable_attach(&table, &shared->processes, &process_host, jobs);
+        table.lock_host = getpid();
+        kernel_wake_init(&wake, &shared->wake, &table, &wake_host, NULL);
+        Instance view = {.processes = &table, .inet_sockets = &shared->inet_sockets, .wake = &wake};
+        published = kernel_socket_dial_publish(&view, &ended);
+        kernel_wake_destroy(&wake);
+        host_memory_unmap(shared, sizeof(*shared));
+    }
+    // Nobody will fetch a connection whose attempt is over.
+    if (!published && ended.hold) kernel_broker_hold_release(jobs->holds, &broker_host, jobs, ended.hold);
+}
+
+// The proxy of the service's own setting (`setting`, core/net/egress.h); no dials without one.
+static void start_dials(InstanceJobs *jobs, const char *setting) {
+    InstanceDials *dials = calloc(1, sizeof(*dials));
+    if (!dials) return;
+    if (kernel_egress_parse(setting, &dials->egress) || dials->egress.action != KERNEL_EGRESS_PROXY) {
+        free(dials);
+        return;
+    }
+    dials->host = posix_dialer_host(dial_done);
+    kernel_dialer_init(&dials->dialer, &dials->host, jobs, &dials->egress.proxy);
+    jobs->dials = dials;
+}
+
+void instance_jobs_dial(InstanceJobs *jobs, const void *message, size_t size, int reply) {
+    KernelBrokerReply response = {.error = -LINUX_ENOSYS, .handle = -1};
+    pid_t sender;
+    socklen_t length = sizeof(sender);
+    KernelObjectId description;
+    KernelDialRequest dial;
+    int parsed;
+    if (getsockopt(reply, SOL_LOCAL, LOCAL_PEERPID, &sender, &length)) response.error = -LINUX_EPERM;
+    else if ((parsed = kernel_dial_request_parse(message, size, sender, &description, &dial)) <= 0)
+        response.error = parsed ? parsed : -LINUX_EINVAL;
+    else if (broker_member(jobs, sender)) response.error = -LINUX_EPERM;
+    else if (jobs->dials)
+        response.error = kernel_dialer_start(&jobs->dials->dialer, description, dial.serial, dial.command, dial.family,
+                                             &dial.destination);
+    ipc_send(reply, &response, sizeof(response), NULL, 0, MSG_DONTWAIT);
+}
+
+size_t instance_jobs_dial_waits(InstanceJobs *jobs, KernelDialerWait *out, size_t capacity) {
+    return jobs->dials ? kernel_dialer_waits(&jobs->dials->dialer, out, capacity) : 0;
+}
+
+void instance_jobs_dial_step(InstanceJobs *jobs, uintptr_t socket) {
+    if (jobs->dials) kernel_dialer_step(&jobs->dials->dialer, socket);
 }
 
 static InstanceGuardedHold **guarded_hold(InstanceJobs *jobs, int64_t id) {
@@ -394,7 +485,7 @@ void instance_jobs_reap(InstanceJobs *instance) {
                 InstancePty **entry = &instance->terminals;
                 while (*entry && (*entry)->lifetime != (int)ready[i].ident) entry = &(*entry)->next;
                 if (*entry) {
-                    close_pty(instance, entry);
+                    close_pty(entry);
                 } else {
                     InstanceGuardedHold **hold = &instance->guarded_holds;
                     while (*hold && (*hold)->watch != (int)ready[i].ident) hold = &(*hold)->next;
@@ -524,11 +615,13 @@ static int sample_native_child(pid_t parent, pid_t child, DarwinChildCpuTimes *t
 
 static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request, int argument,
                    JobReply *reply, int *file) {
-    enum GuestJobOperation operation = request->operation;
+    enum DarwinJobOperation operation = request->operation;
     int32_t sender = kernel_ptable_pid_of_host(&instance->table, host);
     if (!sender) return ESRCH;
     if (operation == JOB_FORK) {
         if (request->fork_options & ~(unsigned)JOB_FORK_INHERIT_PARENT) return EINVAL;
+        // The ends already seen go first: a guest pid the instance gave out again is free here too.
+        instance_jobs_reap(instance);
         struct timeval started;
         int error = native_child(host, request->target, &started);
         if (error) return error;
@@ -556,9 +649,6 @@ static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request
     // The sandboxed worker may wait for its own children but cannot query their CPU accounting.
     if (request->operation == JOB_WAIT_USAGE)
         return sample_native_child(host, request->target, &reply->child_times);
-    int32_t ignored;
-    int error = jobs_apply(instance, sender, JOB_GET_PARENT, 0, 0, 0, &ignored);
-    if (error) return error;
     if (request->operation == JOB_INSTANCE_SHARE) {
         reply->value = sender;
         *file = fcntl(instance->shared_fd, F_DUPFD_CLOEXEC, 0);
@@ -603,8 +693,6 @@ static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request
     }
     }
     if (operation == JOB_TTY_OPEN) return open_master(instance, argument, &reply->value, file);
-    if (operation < JOB_TTY_OPEN || operation == JOB_TTY_CURRENT)
-        return jobs_apply(instance, sender, operation, request->target, 0, request->argument, &reply->value);
     if (operation == JOB_TTY_IDENTIFY) {
         for (InstancePty *term = instance->terminals; term; term = term->next) {
             if (!matches_terminal(term, argument, 0)) continue;
@@ -613,30 +701,29 @@ static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request
         }
         return ENOTTY;
     }
-
     InstancePty *terminal = find_terminal(instance, request->terminal);
-    if (!terminal) return operation == JOB_TTY_PEER ? ENOENT : ENOTTY;
-    if (operation == JOB_TTY_PEER) {
+    switch (operation) {
+    case JOB_TTY_PEER: {
+        if (!terminal) return ENOENT;
         if (terminal->locked) return EIO;
         if (request->argument < 0 || request->argument > 2) return EINVAL;
         const int modes[] = {O_RDONLY, O_WRONLY, O_RDWR};
         *file = open(terminal->path, modes[request->argument] | O_NOCTTY | O_CLOEXEC);
         return *file < 0 ? errno : 0;
     }
-    if (operation == JOB_TTY_LOCK) {
-        if (!matches_terminal(terminal, argument, 1)) return ENOTTY;
+    case JOB_TTY_LOCK:
+        if (!terminal || !matches_terminal(terminal, argument, 1)) return ENOTTY;
         terminal->locked = request->argument != 0;
         return 0;
-    }
-    if (operation >= JOB_TTY_SET_SIZE) {
-        if (!matches_terminal(terminal, argument, request->target)) return ENOTTY;
+    case JOB_TTY_SET_SIZE: case JOB_TTY_GET_MODE: case JOB_TTY_SET_MODE: case JOB_TTY_BYTES:
+        if (!terminal || !matches_terminal(terminal, argument, request->target)) return ENOTTY;
         if (operation == JOB_TTY_GET_MODE) return darwin_tty_get_mode(argument, &reply->mode);
         if (operation == JOB_TTY_SET_MODE) return darwin_tty_set_mode(argument, &request->mode, TCSANOW);
         if (operation == JOB_TTY_BYTES) return ioctl(argument, FIONREAD, &reply->value) ? errno : 0;
         _Static_assert(sizeof(struct winsize) == sizeof(request->window), "PTY window layout");
         return ioctl(argument, TIOCSWINSZ, request->window) ? errno : 0;
+    default: return EINVAL;
     }
-    return jobs_apply(instance, sender, operation, request->target, terminal->id, request->argument, &reply->value);
 }
 
 void instance_jobs_serve(InstanceJobs *instance, const JobRequest *request, int reply, int argument) {
@@ -646,8 +733,7 @@ void instance_jobs_serve(InstanceJobs *instance, const JobRequest *request, int 
         static const int actions[] = {TCSANOW, TCSADRAIN, TCSAFLUSH};
         if (argument >= 0 && request->argument >= 0 && request->argument < 3)
             response.error = darwin_tty_set_mode(argument, &request->mode, actions[request->argument]);
-    } else if (instance && (request->operation <= JOB_CHECKPOINT_REJECTED || request->operation == JOB_WAIT_USAGE ||
-                            request->operation == JOB_INSTANCE_EXIT || request->operation == JOB_INSTANCE_EXIT_ACK)) {
+    } else if (instance) {
         pid_t sender;
         socklen_t size = sizeof(sender);
         if (getsockopt(reply, SOL_LOCAL, LOCAL_PEERPID, &sender, &size)) response.error = errno;

@@ -3,7 +3,8 @@
 // signal.
 
 #include "check.h"
-#include "errno_map.h"
+#include "instance.h"
+#include "linux_errno.h"
 #include "host_events.h"
 #include "host_file.h"
 #include "core/event/pipe.h"
@@ -53,7 +54,7 @@ static void *interrupt_later(void *arg) {
 }
 
 static int64_t poll_for(GuestPollFd *fds, size_t count, int64_t timeout_ns) {
-    return host_events.poll(fds, count, &timeout_ns);
+    return host_events.poll(host_events_registry()->files, fds, count, &timeout_ns);
 }
 
 typedef struct {
@@ -64,7 +65,7 @@ typedef struct {
 static WriteRefresh *write_refresh;
 
 static void watch_writer(WriteRefresh *check) {
-    CHECK_EQ(host_events.control(check->epoll, GUEST_EVENT_ADD, check->writer,
+    CHECK_EQ(host_events.control(host_events_registry()->files, check->epoll, GUEST_EVENT_ADD, check->writer,
                                  (GuestFdEvent){.flags = GUEST_EVENT_OUT}), 0);
 }
 
@@ -100,7 +101,7 @@ static void check_write_refresh(KernelLocalInstance *instance, int register_duri
     GuestFdResource writer;
     CHECK_EQ(host_file_open(ends[1], NULL, &hooks, &writer), 0);
     check.writer = guest_fd_add(&files, writer, 0);
-    check.epoll = (int)host_events.create(0);
+    check.epoll = (int)host_events.create(host_events_registry()->files, 0);
     CHECK(check.writer >= 0 && check.epoll >= 0);
     if (!register_during_write) watch_writer(&check);
 
@@ -142,21 +143,21 @@ static void check_epoll_samples_its_watches(KernelLocalInstance *instance) {
         GuestFdResource reader;
         CHECK_EQ(host_file_open(ends[0], NULL, &no_hooks, &reader), 0);
         readers[i] = guest_fd_add(&files, reader, 0);
-        epolls[i] = (int)host_events.create(0);
-        CHECK_EQ(host_events.control(epolls[i], GUEST_EVENT_ADD, readers[i],
+        epolls[i] = (int)host_events.create(host_events_registry()->files, 0);
+        CHECK_EQ(host_events.control(host_events_registry()->files, epolls[i], GUEST_EVENT_ADD, readers[i],
                                      (GuestFdEvent){.flags = GUEST_EVENT_IN, .data = i + 1}), 0);
     }
-    int outer = (int)host_events.create(0);
-    CHECK_EQ(host_events.control(outer, GUEST_EVENT_ADD, epolls[1],
+    int outer = (int)host_events.create(host_events_registry()->files, 0);
+    CHECK_EQ(host_events.control(host_events_registry()->files, outer, GUEST_EVENT_ADD, epolls[1],
                                  (GuestFdEvent){.flags = GUEST_EVENT_IN, .data = 3}), 0);
     kernel_host_ready_set_poll(&instance->host_ready, sample_readers);
 
     GuestFdEvent event;
-    CHECK_EQ(host_events.wait(epolls[0], &event, 1, 0), 1);
+    CHECK_EQ(host_events.wait(host_events_registry()->files, epolls[0], &event, 1, 0), 1);
     CHECK_EQ(event.data, 1);
     CHECK_EQ(sample_counts[0], 1);
     CHECK_EQ(sample_counts[1], 0);
-    CHECK_EQ(host_events.wait(outer, &event, 1, 0), 1);
+    CHECK_EQ(host_events.wait(host_events_registry()->files, outer, &event, 1, 0), 1);
     CHECK_EQ(event.data, 3);
     CHECK_EQ(sample_counts[1], 1);
 
@@ -167,6 +168,11 @@ static void check_epoll_samples_its_watches(KernelLocalInstance *instance) {
 }
 
 int main(void) {
+    static TestInstance own;
+    test_instance_start(&own, 1);
+    kernel_host_ready_set_poll(&own.local.host_ready, host_events_poll_ready); // as the workers do
+    process = (KernelProcess){.pid = 1, .instance = &own.local.instance};
+    kernel_current = &task;
     guest_fd_table_init(&files);
     host_events_init(&files, &no_hooks);
     int ends[2];
@@ -175,7 +181,7 @@ int main(void) {
     GuestFdResource reader;
     CHECK_EQ(host_file_open(ends[0], NULL, &no_hooks, &reader), 0);
     int pipe_fd = guest_fd_add(&files, reader, 0);
-    int event_fd = (int)host_events.counter(0, 0);
+    int event_fd = (int)host_events.counter(host_events_registry()->files, 0, 0);
     CHECK(pipe_fd >= 0 && event_fd >= 0);
 
     // Nothing ready: the wait times out.
@@ -207,16 +213,17 @@ int main(void) {
     pthread_create(&thread, NULL, interrupt_later, NULL);
     CHECK_EQ(poll_for(fds, 2, 2000 * MS), -LINUX_EINTR);
     pthread_join(thread, NULL);
-    kernel_current = NULL;
+    // Taken: what follows waits without it.
+    kernel_signal_queue_clear(&task.pending);
 
     // epoll watches the host pipe; a regular file cannot be watched (EPERM).
-    int epoll_fd = (int)host_events.create(0);
+    int epoll_fd = (int)host_events.create(host_events_registry()->files, 0);
     CHECK(epoll_fd >= 0);
-    CHECK_EQ(host_events.control(epoll_fd, GUEST_EVENT_ADD, pipe_fd, (GuestFdEvent){.flags = GUEST_EVENT_IN, .data = 7}), 0);
+    CHECK_EQ(host_events.control(host_events_registry()->files, epoll_fd, GUEST_EVENT_ADD, pipe_fd, (GuestFdEvent){.flags = GUEST_EVENT_IN, .data = 7}), 0);
     GuestFdEvent events[2];
-    CHECK_EQ(host_events.wait(epoll_fd, events, 2, 0), 0);
+    CHECK_EQ(host_events.wait(host_events_registry()->files, epoll_fd, events, 2, 0), 0);
     pthread_create(&thread, NULL, write_pipe_later, NULL);
-    CHECK_EQ(host_events.wait(epoll_fd, events, 2, kernel_clock_monotonic_ns() + 2000 * MS), 1);
+    CHECK_EQ(host_events.wait(host_events_registry()->files, epoll_fd, events, 2, kernel_clock_monotonic_ns() + 2000 * MS), 1);
     CHECK_EQ(events[0].data, 7);
     pthread_join(thread, NULL);
     char path[] = "/tmp/test_host_events.XXXXXX";
@@ -226,7 +233,7 @@ int main(void) {
     GuestFdResource file;
     CHECK_EQ(host_file_open(regular, NULL, &no_hooks, &file), 0);
     int file_fd = guest_fd_add(&files, file, 0);
-    CHECK_EQ(host_events.control(epoll_fd, GUEST_EVENT_ADD, file_fd, (GuestFdEvent){.flags = GUEST_EVENT_IN}), -LINUX_EPERM);
+    CHECK_EQ(host_events.control(host_events_registry()->files, epoll_fd, GUEST_EVENT_ADD, file_fd, (GuestFdEvent){.flags = GUEST_EVENT_IN}), -LINUX_EPERM);
 
     guest_fd_table_close_all(&files);
     close(ends[1]);
@@ -240,8 +247,7 @@ int main(void) {
     check_write_refresh(&instance, 0);
     check_write_refresh(&instance, 1);
     check_epoll_samples_its_watches(&instance);
-    kernel_current = NULL;
-    process.instance = NULL;
+    process.instance = &own.local.instance;
     kernel_local_instance_destroy(&instance);
     return check_result();
 }

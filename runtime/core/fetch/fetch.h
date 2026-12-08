@@ -1,0 +1,47 @@
+#ifndef ELF_RUNTIME_CORE_FETCH_FETCH_H
+#define ELF_RUNTIME_CORE_FETCH_FETCH_H
+
+// Fetching a file over HTTPS, the same on every host (refactor/34-fetch.md): what `vmia shell`
+// gets its first image with. HTTP/1.1 (core/fetch/http.h) over TLS (core/fetch/tls.h, Mbed TLS)
+// over a host's TCP connection (core/fetch/fetch_host.h), through a proxy when one is set.
+//
+//   - https only, every hop: a redirection to http is refused. At most FETCH_REDIRECTS_MAX
+//     redirections (301, 302, 303, 307, 308 with a Location).
+//   - One request a connection ("Connection: close"), no compression asked for
+//     ("Accept-Encoding: identity"), no cookies, no credentials sent to the server.
+//   - The proxy: FetchSettings.https_proxy unless NO_PROXY's list names the host; when the
+//     environment names none, the host's own setting (fetch_system_proxy). An http:// proxy,
+//     reached with CONNECT, with Basic credentials when its URL has some.
+//   - The body is written to a ByteSink as it comes; on failure what was written is the
+//     caller's to throw away. A body that ends early is a failure, and so is one that ends
+//     without TLS's close_notify when nothing else said where it ends.
+
+#include "core/util/byte_stream.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+enum { FETCH_REDIRECTS_MAX = 10 };
+
+typedef struct {
+    const char *https_proxy;       // HTTPS_PROXY (or https_proxy), or NULL
+    const char *no_proxy;          // NO_PROXY (or no_proxy), or NULL
+    const char *roots_file;        // SSL_CERT_FILE, or NULL: the host's trust
+    const char *roots_directory;   // SSL_CERT_DIR, or NULL
+    uint64_t max_bytes;            // the body's limit; 0: none
+} FetchSettings;
+
+// Fetches `url` into `sink`. 0, or -1 with why in `message`.
+int fetch_url(const FetchSettings *settings, const char *url, const ByteSink *sink, char *message, size_t capacity);
+
+// Whether NO_PROXY's `list` names `host` (a name in lower case, or an address): "*" names every
+// host; an entry names a host that is it or ends in "." and it (a leading "." or "*." of the
+// entry ignored); an address with a prefix length ("10.0.0.0/8", "fd00::/8") names the addresses
+// in it. Case is ignored; entries are separated by commas or spaces.
+int fetch_no_proxy_matches(const char *list, const char *host);
+
+// The 4 or 16 bytes of the IPv4 or IPv6 address `text` (no brackets): 4 or 16, or 0 when it is
+// not one.
+int fetch_parse_address(const char *text, size_t length, unsigned char out[16]);
+
+#endif

@@ -16,6 +16,7 @@
 // Prints what each phase cost the host: write faults, protection changes, translations.
 
 #define ENGINE_TEST_NAME "engine_sync"
+#include "engine_tier.h"
 #include "engine_host.h"
 #include "engine/shadow/watch.h"
 
@@ -61,7 +62,7 @@ typedef struct {
 static Counts counts(void) {
     char line[1024];
     lock();
-    aarch64_shadow_format_stats(line, sizeof(line));
+    aarch64_shadow_format_stats(engine, line, sizeof(line));
     unlock();
     return (Counts){engine_stat(line, " rwx_write_faults="), engine_stat(line, " watch_protections="),
                     engine_stat(line, "pages="), engine_stat(line, " watch_trusts="),
@@ -103,9 +104,10 @@ static void race(uint64_t function, unsigned first, unsigned last, uint64_t patc
 }
 
 int main(void) {
+    engine_tier_start();
     engine_host_map(CODE_BYTES);
     static GuestRegion region;
-    region = (GuestRegion){{(uintptr_t)code}, CODE_BYTES, GUEST_READ | GUEST_WRITE | GUEST_EXEC, {0, 0}, 0};
+    region = (GuestRegion){{(uintptr_t)code}, CODE_BYTES, GUEST_READ | GUEST_WRITE | GUEST_EXEC, {0, 0}, 0, NULL, 0};
     memcpy(code + PATCH_SAY, patch_say, sizeof(patch_say));
     memcpy(code + PATCH_SILENT, patch_silent, sizeof(patch_silent));
     memcpy(code + SAY_ONLY, say_only, sizeof(say_only));
@@ -174,7 +176,7 @@ int main(void) {
     CHECK_EQ(counts().trusts, 1);
 
     char line[1024];
-    aarch64_shadow_format_stats(line, sizeof(line));
+    aarch64_shadow_format_stats(engine, line, sizeof(line));
     printf("%s\n", line);
     return check_result();
 }

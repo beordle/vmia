@@ -19,7 +19,7 @@ machine and build, and how noisy it was. The same suite, cut down, guards agains
 | `pyloop.py`: the host's python3 (glibc, dynamic) under the worker | kept; `cpu.py-calls`, `cpu.py-dicts`; the same script also runs on Alpine's python3 in the rootfs |
 | `forks.c` + `memory.py`: RSS/PSS/private/commit of a forked tree | kept; `mem.forks-static`, `mem.forks-dynamic`; `memory.py` becomes importable (its `main` stays for direct use) |
 | `run.sh`: the python3-instances memory section, best-of-3 timing, text output | **retired**: `bench.py` replaces it; its three sections are cases (`mem.python-instances` included), its output is JSON. `refactor/perf-shadow.md` points at the new command |
-| `ELFRUN_SHADOW_STATS` (one stderr line at `exit_group`) | parsed and attached to every vmia result, from one extra unmeasured run |
+| `--debug shadow-stats` (one stderr line at `exit_group`) | parsed and attached to every vmia result, from one extra unmeasured run |
 
 New files (phase 2):
 
@@ -52,12 +52,16 @@ case's number (and ratio); the time to exit is recorded beside it (`extra.exit_m
 | --- | --- | --- |
 | `start.static` | `hello.c`, static musl, non-PIE | worker start, loader, first translation |
 | `start.static-pie` | same, static PIE | the same with a relocated image |
-| `start.dynamic-musl` | `hello.c` linked against Alpine's musl, run in the rootfs | dynamic loader, a second image, `ELFRUN_ROOT` path resolution |
+| `start.dynamic-musl` | `hello.c` linked against Alpine's musl, run in the rootfs | dynamic loader, a second image, path resolution in a `--root` |
 | `start.dynamic-glibc` | `hello.c` with the host's cc and glibc | glibc's heavier startup (ifunc resolution, more relocations, more mmaps) |
 | `start.python` | `python3 -c 'print("hello")'` in the rootfs | a large real program: many images, many pages of code |
 
-The worker keeps no translation between runs, so every repetition translates what it runs, as a
-first run does. The host page cache is warm (the files have just been read); we do not drop
+The worker keeps the translations an instance shared for later instances of the same program
+(runtime/refactor/30-persistent-translations.md), in a directory the runner makes for the run
+(`runners.py`, `Vmia.cache_dir`): a case's warmup fills it, so its measured repetitions start as a
+user's second run of the program does. (Results before that change, up to
+`results/f457797-linux-x86_64.md` and the baseline recorded with them, translated everything in
+every repetition.) The host page cache is warm (the files have just been read); we do not drop
 caches, because what we want to isolate is the translator, not the disk. (Until the AOT engine was
 retired, runtime/refactor/05-engine.md "AOT 退役", it was measured here too, with a cold and a warm
 translation cache; `results/f457797-linux-x86_64.md` is such a run.)
@@ -99,7 +103,10 @@ Memory cases report KiB, not time, and are taken once per repetition from `/proc
 (`memory.py`). The case's number is the tree's PSS divided by the number of guest processes (17 for
 the forked trees, 4 for the python instances), so that comparators whose host trees have more or
 fewer processes are compared per guest process; RSS, PSS, private and commit totals are recorded
-beside it. For gVisor and QEMU the tree measured is the host process tree that serves the guest
+beside it. Memory is summed once per address space: a host process that shares another's
+(`clone(CLONE_VM)` without `CLONE_THREAD`, such as the Linux worker's keeper) shows that whole
+address space in its own `smaps`, and is counted in `host_processes` but not again in the sizes
+(`memory.py` tells them apart with `kcmp(KCMP_VM)`). For gVisor and QEMU the tree measured is the host process tree that serves the guest
 (the sandbox and gofer, or the QEMU process), which is the memory the host actually spends.
 
 ### Translator-bound CPU (`cpu.*`)
@@ -107,6 +114,11 @@ beside it. For gVisor and QEMU the tree measured is the host process tree that s
 `calls.c` (`fib`, `dispatch`, `interp`, `unwind`) and `pyloop.py` (`py-calls`, `py-dicts`), as
 `refactor/perf-shadow.md` describes them. These isolate the translated code itself: returns,
 indirect branches, code layout, block linking. Self-timed in the guest.
+
+`rsb.c` is not a case: it runs natively, without vmia, and measures only branch shapes (a host
+`call`/`ret`, today's `jmp *` return, and the two host-return designs of
+`runtime/refactor/perf-shadow.md` step 2), to find out on a machine with a PMU whether the host's
+return-stack predictor survives them (`cc -O2 -o rsb tests/perf/rsb.c && ./rsb`).
 
 `calls.c` also has mechanism benchmarks, each of which isolates one kind of branch, so that the
 difference between two that differ in one respect measures that respect (a mispredicted target
@@ -128,10 +140,11 @@ against a predicted one, say):
 | `io.small-files` | create, `stat`, `open`, `close`, `unlink` of 1,000 files (ns per file): path resolution and fd table |
 | `io.walk` | `nftw` over a tree of 2,000 files in 200 directories (ns per entry): `getdents64` and `stat` |
 | `io.walk-mt` | four threads of one process each run `io.walk`'s `nftw` over the same tree at once (ns per entry of all walks together, pinned to all CPUs): whether the path calls of one process run in parallel; a runtime that does not serialize them reports about a quarter of `io.walk` |
-| `io.walk-image` | `io.walk` of a tree made when the bench root is built (`micro -m`), with the root declared immutable for the run (`ELFRUN_ROOT_CACHE=immutable`: read-only, names and stats from memory, `runtime/core/fs/indexfs.h`; native runs it in the bench root, other comparators are n/a): what a walk costs when no host call is needed |
-| `io.walk-overlay` | `io.walk` with the root an overlay: the bench root as its lower layer over an empty upper layer for each run (`ELFRUN_ROOT_UPPER`; native runs it in the bench root, other comparators are n/a): the overlay's lookups and their caching (`runtime/core/fs/overlayfs.h`) |
+| `io.walk-image` | `io.walk` of a tree made when the bench root is built (`micro -m`), with the root declared immutable for the run (`--root DIR:immutable`: read-only, names and stats from memory, `runtime/core/fs/indexfs.h`; native runs it in the bench root, other comparators are n/a): what a walk costs when no host call is needed |
+| `io.walk-overlay` | `io.walk` with the root an overlay: the bench root as its lower layer over an empty upper layer for each run (`--upper`; native runs it in the bench root, other comparators are n/a): the overlay's lookups and their caching (`runtime/core/fs/overlayfs.h`) |
+| `io.walk-mt-overlay`, `io.walk-mt-image` | `io.walk-mt` in the overlay root and in the immutable root (the tree `io.walk-image` walks): whether the overlay's and the index's lookups of one process run in parallel |
 
-Under vmia with `ELFRUN_ROOT`, under gVisor (through its gofer) and in Firecracker (a virtio block
+Under vmia with `--root`, under gVisor (through its gofer) and in Firecracker (a virtio block
 device) the path differs per comparator by design; that difference is what the cases show.
 
 ### Network (`net.*`), from `micro.c`, on the guest's private loopback
@@ -225,7 +238,7 @@ guest. `refactor/perf-shadow.md` step 15 has the numbers.
 | --- | --- | --- |
 | `mt.cold`, `mt.cold-first` | `mt.c`: each round a new region of 1024 generated functions (three blocks each, code that does not change), which every thread calls once, each from a different function on; ns per function of a round (`-first`: the first round) | translation of new code that every thread needs at once |
 | `mt.poly`, `mt.poly-warmup` | `mt.c`: 131072 small functions (`-warmup`: the first call of each), then every thread calls them at random through a table of pointers; ns per call of each thread | the dispatcher's lookup of targets that the inline lookups miss |
-| `mt.recycle`, `mt.recycle-emit` | `mt.c` with four code banks of 1 MiB (`ELFRUN_SHADOW_BANKS=4:1048576`): three threads call 64 functions that never change in a loop (ns per call), one makes new regions as `mt.cold` does and runs each once (`-emit`: ns per function) | code space that fills and is reused while other threads run hot code |
+| `mt.recycle`, `mt.recycle-emit` | `mt.c` with four code banks of 1 MiB (`--debug shadow-banks=4:1048576`): three threads call 64 functions that never change in a loop (ns per call), one makes new regions as `mt.cold` does and runs each once (`-emit`: ns per function) | code space that fills and is reused while other threads run hot code |
 | `mt.java`, `mt.java-warmup` | `Mt.java` on the host's JDK: rounds of four pool threads running a mix of library code (formatting, regular expressions, big numbers, collections, streams); ms per round (`-warmup`: the first) | a JVM whose threads need its code, and its compilers', together |
 | `mt.node`, `mt.node-warmup` | `node_mt.js` on Alpine's node: rounds of four `worker_threads` workers running a mix of JSON, regular expressions, strings and sorting; ms per round | V8 isolates on threads of one process, each compiling its own code |
 | `mt.jsc`, `mt.jsc-warmup` | `jsc_mt.js` on the host's JavaScriptCore shell (`jsc`, Debian/Ubuntu package `libjavascriptcoregtk-bin`): rounds of four test262 agents (`$262.agent`, the shell's threads; it has no Worker) running an Octane-style mix (objects and virtual calls, propagation, integer arithmetic, regular expressions, sorting); ms per round | WebKit's engine and JITs on threads of one process, each agent a VM of its own |
@@ -247,7 +260,7 @@ because it makes the gate portable between machines.
 | Comparator | How it runs a case | Available here |
 | --- | --- | --- |
 | `native` | the program directly; rootfs cases with `chroot` (the harness runs as root here; elsewhere `unshare -r` with a bind mount) | yes |
-| `vmia` (`linux` backend) | `runtime/worker/linux_x86_64.c` worker built by `runtime/tools/build_linux.sh`; `ELFRUN_CPU`, `ELFRUN_ROOT` for rootfs cases | yes |
+| `vmia` (`linux` backend) | `runtime/worker/linux_x86_64.c` worker built by `runtime/tools/build_linux.sh`; `vmia run --cpu`, `--root` for rootfs cases | yes |
 | `vmia` (`windows-wine` backend) | the Windows x64 worker's engine-test build (`tools/build_windows.sh --engine-test`) under wine, `--rootfs`, `--cpu=` | yes, **indicative only** (below) |
 | `runsc-systrap`, `runsc-ptrace` | gVisor `runsc run` on a generated OCI bundle whose root is the benchmark rootfs (or a minimal one holding the static programs); `--network=none` (its netstack still has loopback), `--ignore-cgroups`; the I/O work directory bind-mounted | yes: release `20241118.0` downloaded from `storage.googleapis.com/gvisor/releases` works with both platforms here. Ubuntu's `runsc` package (20230807) hangs at sandbox start and is not used. The KVM platform needs `/dev/kvm` |
 | `qemu` | `qemu-x86_64 -cpu max` (TCG: a real emulator on the same architecture); rootfs cases run with `-L ROOT` (QEMU loads the interpreter and libraries from the root; it does not confine the program, so the run's guest-path arguments, `/bench/...`, are passed as host paths) | yes: Ubuntu's `qemu-user` 8.2.2 installs and runs |
@@ -300,7 +313,7 @@ Not every comparator can run every case, and the report says why instead of leav
   baseline; compiler versions (zig, cc), comparator versions (runsc, qemu, wine);
   pinning; harness schema version; timestamps.
 - **Engine statistics.** For each vmia configuration one extra unmeasured run with
-  `ELFRUN_SHADOW_STATS=1` (stats are printed at `exit_group`, so this run is not timed); the parsed
+  `--debug shadow-stats` (stats are printed at `exit_group`, so this run is not timed); the parsed
   fields (`blocks`, `lookups`, `indirect_misses`, bank and metadata bytes) are attached to the result. Overheads are explained from these, not guessed.
 - **Profiles.** `bench.py run --perf-record LABEL...` samples one extra run of each named
   configuration (for example `vmia-shadow`) per case with `perf record -e cpu-clock`, keeps the
@@ -370,7 +383,8 @@ host). It builds the Linux worker and runs `bench.py gate`: a fixed subset that 
 minute, native and vmia only, `--repeat 5`:
 
 `start.static`, `sys.getpid`, `sys.pipe-rw`, `proc.fork-exit-wait`,
-`mem.page-fault`, `cpu.fib`, `cpu.dispatch`, `mem.forks-static` (PSS per process).
+`mem.page-fault`, `cpu.fib`, `cpu.dispatch`, `mem.forks-static` (PSS per process), `io.walk`,
+`io.walk-mt`.
 
 It compares each **ratio to native** (not absolute time, so the baseline holds across machines of
 the same kind) with `baseline/linux-x86_64.json`:
@@ -379,6 +393,17 @@ the same kind) with `baseline/linux-x86_64.json`:
   cannot fail on a 30 ns wobble): **fail**, after one retry of that case;
 - ratio > 1.25 × baseline: reported as a warning;
 - ratio < 0.6 × baseline: reported, suggesting `bench.py gate --update` to take the improvement in.
+
+A case that runs another one's work on several threads of one process is also held to that case
+(`workloads.GATE_SCALING`): `io.walk-mt`'s four walkers must take at most half of `io.walk`'s time
+per entry under vmia (`runtime/refactor/29-host-files.md`, 7.2a), that is a speedup of 2. A host
+whose own kernel does not get there (on the 4-core VM of the baseline, native `io.walk-mt` is only
+about 1.2 times as fast per entry as native `io.walk`: the walkers contend in the host's dcache)
+cannot show it under vmia either, so the speedup needed is the smaller of 2 and native's, divided
+by the warning margin (1.25) for noise; below it the gate fails, after one retry of both cases.
+This catches path calls of one process that serialize again (before 7.2a, a mounted file system
+that was not `KernelFsOps.concurrent` made every path call of the process take the tables alone:
+`io.walk-mt` was then slower per entry than `io.walk`).
 
 The thresholds are deliberately generous: the gate's job is to stop a change that doubles a cost,
 not to resolve 5%. Finer comparisons are what the full run and its report are for. `--update`
@@ -461,11 +486,11 @@ others' as any configuration's do, so an A/B comparison of two builds is one run
 drift of the machine lands on both:
 
 ```sh
-ZIG=... python3 tests/perf/bench.py run --matrix main --cases cpu --worker A=a/elfrun-linux \
-    --worker B=b/elfrun-linux --configs vmia-A vmia-B --out OUT
+ZIG=... python3 tests/perf/bench.py run --matrix main --cases cpu --worker A=a/vmia \
+    --worker B=b/vmia --configs vmia-A vmia-B --out OUT
 ```
 
-A profile (`--perf-record`) of a vmia configuration runs the worker with `ELFRUN_SHADOW_PERFMAP=1`:
+A profile (`--perf-record`) of a vmia configuration runs vmia with `--debug shadow-perfmap`:
 the engine writes `/tmp/perf-PID.map`, which names each piece of translated code
 `shadow.KIND.RIP` (KIND: `body`, the guest's instructions; `lookup`, an inline indirect-branch
 lookup; `stub`, exit stubs; `bank`, a bank's trampoline stubs), and the result's profile starts with
@@ -473,9 +498,9 @@ the share of samples in each kind.
 
 The engine's counting build (`EXTRA_CFLAGS=-DX86_SHADOW_COUNTERS=1 sh runtime/tools/build_linux.sh`)
 counts, in translated code, how each return, indirect call and indirect jump found its target,
-and adds the counts to `ELFRUN_SHADOW_STATS`. It is for hit rates only: its timings mean nothing.
+and adds the counts to the `--debug shadow-stats` line. It is for hit rates only: its timings mean nothing.
 The aarch64 engine's is `-DAARCH64_SHADOW_COUNTERS=1`, with `runtime/build.sh` (macOS, the counts
-in `ELFRUN_SYSCALL_STATS`'s `elfrun shadow` line) or `build_windows.sh --arch aarch64` (`--stats`);
+in `ELFRUN_SYSCALL_STATS`'s `elfrun shadow` line) or `build_windows.sh --arch aarch64` (`--debug shadow-stats`);
 `refactor/perf-shadow.md` step 14 has the commands for timing ARM hardware.
 
 On a shared machine, `--lock FILE` holds an flock on FILE around each single run (at most one

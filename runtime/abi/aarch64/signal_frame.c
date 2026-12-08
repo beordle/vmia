@@ -2,9 +2,10 @@
 // signal frame, laid out as Linux's struct rt_sigframe (arch/arm64/kernel/signal.c) with the
 // frame record above it, and the records of the guest's CPU model in it (abi/signal_layout.h).
 
+#include "abi/aarch64/ptrace.h"
 #include "context.h"
 #include "../guest_abi.h"
-#include "../../core/errno_map.h"
+#include "../../core/linux_errno.h"
 
 #include <stddef.h>
 #include <stdlib.h>
@@ -96,9 +97,11 @@ static GuestRestart restart_kind(uint64_t number) {
     case 137: case 139: // rt_sigtimedwait, rt_sigreturn
         return GUEST_RESTART_NEVER;
     // fcntl, ioctl, flock, openat, read, write, readv, writev, pread64, pwrite64, preadv, pwritev,
-    // waitid, futex, accept, connect, sendto, recvfrom, sendmsg, recvmsg, accept4, recvmmsg, wait4, sendmmsg
+    // waitid, futex, accept, connect, sendto, recvfrom, sendmsg, recvmsg, accept4, recvmmsg, wait4, sendmmsg,
+    // truncate
     case 25: case 29: case 32: case 56: case 63: case 64: case 65: case 66: case 67: case 68: case 69: case 70:
     case 95: case 98: case 202: case 203: case 206: case 207: case 211: case 212: case 242: case 243: case 260: case 269:
+    case 45:
         return GUEST_RESTART_SA_RESTART;
     default:
         return GUEST_RESTART_NO_HANDLER; // ppoll, pselect6, nanosleep, epoll_pwait, rt_sigsuspend, ...
@@ -234,4 +237,10 @@ const GuestAbi guest_abi_aarch64 = {
     .signal_frame_pop = frame_pop,
     .context_encode = context_encode,
     .context_decode = context_decode,
+    .ptrace_regs_bytes = LINUX_AARCH64_REGS_BYTES,
+    .ptrace_fpregs_bytes = LINUX_AARCH64_FPREGS_BYTES,
+    .ptrace_regs_get = guest_aarch64_ptrace_regs_get,
+    .ptrace_regs_set = guest_aarch64_ptrace_regs_set,
+    .ptrace_fpregs_get = guest_aarch64_ptrace_fpregs_get,
+    .ptrace_fpregs_set = guest_aarch64_ptrace_fpregs_set,
 };

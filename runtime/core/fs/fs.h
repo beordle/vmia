@@ -15,8 +15,10 @@ enum { KERNEL_STORAGE_LABEL_FOLDERS = 1 };
 // A directory inside one file system. The file system decides what the fields mean (a host
 // directory descriptor, an in-memory node). Nodes the mount table holds are borrowed; a node a
 // file system returns from node_of is owned and given back with node_release.
+// The handle is 64 bits on every host, a 32-bit one (wasm32) too: a file system may keep a pointer
+// in it (through uintptr_t) or a number of its own (tmpfs: a generation and an index).
 typedef struct {
-    uintptr_t handle;
+    uint64_t handle;
     uint32_t aux;
 } KernelFsNode;
 
@@ -53,16 +55,51 @@ typedef struct {
 // readlink returns the length of the target. A NULL member means the file system does not support
 // the operation, which then fails with EPERM (readlink: EINVAL). A file system without stat is
 // resolved lexically: core/ cannot see its links, and takes every component as a directory.
+// KernelFsOps.open_whole and stat_whole: the path is not one to open in one call (KERNEL_FS_WALK),
+// or its last component is a symbolic link to follow (KERNEL_FS_LINK, its target in KernelFsLink).
+enum { KERNEL_FS_WALK = 2, KERNEL_FS_LINK = 3 };
+typedef struct KernelFsLink {
+    char target[KERNEL_PATH_MAX]; // `length` bytes and a NUL
+    size_t length;
+} KernelFsLink;
+
 struct Instance;
 
+// Who a file that a call makes belongs to, as core/ decides it before the file system makes it
+// (core/task/cred.h, kernel_cred_new_owner: the caller's fsuid, and its fsgid or a set-group-ID
+// directory's group), as Linux's VFS gives the file system the owner of the inode it makes
+// (inode_init_owner): the file is theirs from the moment it has a name, and no other process ever
+// sees it as anyone else's. A file system that keeps owners makes the file with this one in the same
+// step it gives it its name (refactor/15-credentials.md, section 4); one whose owners are not its
+// own (procfs, FUSE: its daemon's) ignores it. NULL: a call made for no task (an index, a listing,
+// an overlay's own entries), whose files are the file system's default owner's.
+typedef struct {
+    uint32_t uid, gid;
+} KernelNewOwner;
+
 typedef struct KernelFsOps {
+    // `owner` is who a file that the open makes (KOPEN_CREAT) belongs to (KernelNewOwner).
     int (*open)(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
-                KernelOpened *out);
+                const KernelNewOwner *owner, KernelOpened *out);
     // Open with O_CREAT|O_EXCL, guaranteeing a new file even if the name is found or
     // replaced concurrently. Used when a policy only authorizes creating the file.
     int (*open_exclusive)(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
-                          KernelOpened *out);
+                          const KernelNewOwner *owner, KernelOpened *out);
     int (*stat)(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out);
+    // open of `path`, one or more components below `dir`, with the host walking all of them in
+    // one call that follows no symbolic link (core/fd/files.c, "Whole paths"): what a deep path
+    // costs on a host file system, one call instead of one per component. For an open that makes
+    // nothing (no O_CREAT or O_TMPFILE). 0, -ENOENT and -ENOTDIR are the open's answer. When the
+    // last component is a link the open follows, and `link` is not NULL, KERNEL_FS_LINK with its
+    // target in *link: core/ follows it. KERNEL_FS_WALK, or any other error, is not an answer:
+    // core/ walks the path component by component (a link on the way, which only core/ may
+    // follow). Optional.
+    int (*open_whole)(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, KernelOpened *out,
+                      struct KernelFsLink *link);
+    // stat of `path` as open_whole opens it: the last component itself with `nofollow`, else what
+    // it names (KERNEL_FS_LINK for a link). Optional, with open_whole.
+    int (*stat_whole)(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out,
+                      struct KernelFsLink *link);
     // One step of a walk, as Linux's inode_operations.lookup: what entry `name` of directory `dir`
     // is, without following it (stat with nofollow), and, when `child` is not NULL and the entry
     // is a directory, an owned node of it in *child (given back with node_release). `name` is one
@@ -82,14 +119,15 @@ typedef struct KernelFsOps {
     // The statistics request waits for a guest userspace filesystem server.
     int statfs_needs_server;
     int64_t (*readlink)(void *fs, KernelFsNode dir, const char *path, char *out, size_t cap);
-    int (*mkdir)(void *fs, KernelFsNode dir, const char *path, uint32_t mode);
-    int (*mknod)(void *fs, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device);
+    int (*mkdir)(void *fs, KernelFsNode dir, const char *path, uint32_t mode, const KernelNewOwner *owner);
+    int (*mknod)(void *fs, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device,
+                 const KernelNewOwner *owner);
     int (*unlink)(void *fs, KernelFsNode dir, const char *path, int remove_directory);
     int (*rename)(void *fs, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path,
                   unsigned flags);
     int (*link)(void *fs, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path,
                 int follow);
-    int (*symlink)(void *fs, const char *target, KernelFsNode dir, const char *path);
+    int (*symlink)(void *fs, const char *target, KernelFsNode dir, const char *path, const KernelNewOwner *owner);
     // linkat of an open file, which core/ was given rather than a path (a magic link such as
     // /proc/self/fd/N followed with AT_SYMLINK_FOLLOW, or AT_EMPTY_PATH): the file gets the name
     // `path` in `dir`. -LINUX_EXDEV for a file this file system did not open; -LINUX_ENOENT for
@@ -97,8 +135,8 @@ typedef struct KernelFsOps {
     // I_LINKABLE, which the link ends). NULL: EPERM.
     int (*link_file)(void *fs, const GuestFdResource *file, KernelFsNode dir, const char *path);
     int (*chmod)(void *fs, KernelFsNode dir, const char *path, uint32_t mode, int nofollow);
-    // The owner, group and mode bits (07777) of the file: what chown leaves it with, and a new
-    // file's owner (refactor/15-credentials.md, section 4). core/ has checked that the caller may.
+    // The owner, group and mode bits (07777) of the file: what chown leaves it with
+    // (refactor/15-credentials.md, section 4). core/ has checked that the caller may.
     // -LINUX_EPERM when the file system cannot record an owner it is given; a symbolic link that
     // cannot hold one keeps the standard user's, without an error. NULL: -EPERM.
     int (*chown)(void *fs, KernelFsNode dir, const char *path, uint32_t uid, uint32_t gid, uint32_t mode,
@@ -162,9 +200,10 @@ typedef struct KernelFsOps {
     int (*snapshot)(void *fs, KernelFsSnapshot *out);
     // Nonzero: its operations may run beside each other in one process, under KernelLocks.files
     // held for reading (KSYS_LOCK_PATH), the way they already run beside other processes'; its
-    // state is the host's or under locks of its own. A process that has a file system mounted
-    // without it runs every such call holding the tables alone (core/fs/mount_space.h,
-    // kernel_files_concurrent).
+    // state is the host's or under locks of its own. Without it, a call that reaches this file
+    // system (its path leads into the mount, it starts at a directory of it, or it asks the mount
+    // about an open file) runs again holding the tables alone (core/fd/files.h,
+    // kernel_files_may_use); the calls that do not reach it are not affected.
     uint8_t concurrent;
 } KernelFsOps;
 

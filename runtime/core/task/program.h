@@ -11,7 +11,7 @@
 
 #include "core/task/sys_exec.h"
 #include "core/fs/builtin.h"
-#include "core/mm/image.h"
+#include "core/task/image.h"
 #include "core/util/sha256.h"
 #include "abi/darwin/macho.h"
 
@@ -33,7 +33,7 @@ typedef struct {
     ElfImage interpreter; // planned when image.interpreter is set
 } KernelProgram;
 
-// The files a host loads the program's images from (core/mm/image.h, kernel_image_fill).
+// The files a host loads the program's images from (core/task/image.h, kernel_image_fill).
 static inline KernelImageFile kernel_program_image(const KernelProgram *program) {
     return (KernelImageFile){.bytes = &program->exec.contents, .file = program->exec.file};
 }

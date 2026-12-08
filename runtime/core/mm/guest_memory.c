@@ -1,8 +1,9 @@
 // Bounds-checked access to guest memory, shared by every part of core/.
 
 #include "core/guest.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/task/exec_hooks.h"
+#include "core/instance/object.h"
 
 #include <string.h>
 
@@ -13,6 +14,7 @@ static uint64_t available(GuestRegion region, uint64_t address, unsigned require
 }
 
 static size_t linear_size(const GuestMemory *memory, uint64_t address, size_t requested) {
+    if (memory->window) return (size_t)guest_window_piece(memory->window, address, requested);
     if (memory->fixed_backing && address < memory->fixed_end) {
         uint64_t limit = address < memory->fixed_start ? memory->fixed_start : memory->fixed_end;
         if (requested > limit - address) requested = (size_t)(limit - address);
@@ -58,16 +60,33 @@ size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t
     return count;
 }
 
-int guest_copy_in(const GuestMemory *memory, uint64_t address, void *out, size_t size) {
-    if (guest_memory_prefix(memory, (GuestAddress){address}, size, GUEST_READ) != size) return -LINUX_EFAULT;
-    if (size) memcpy(out, guest_memory_data(memory, address), size);
+// Each piece of [address, address + size) that lies on the host in one piece (linear_size), all of
+// them accessible first.
+static int each_piece(const GuestMemory *memory, uint64_t address, size_t size, unsigned required,
+                      void (*copy)(void *host, void *buffer, size_t size), unsigned char *buffer) {
+    for (size_t done = 0; done < size;) {
+        size_t piece = linear_size(memory, address + done, size - done);
+        if (!piece || guest_memory_prefix(memory, (GuestAddress){address + done}, piece, required) != piece)
+            return -LINUX_EFAULT;
+        done += piece;
+    }
+    for (size_t done = 0; done < size;) {
+        size_t piece = linear_size(memory, address + done, size - done);
+        copy(guest_memory_data(memory, address + done), buffer + done, piece);
+        done += piece;
+    }
     return 0;
 }
 
+static void copy_from_host(void *host, void *buffer, size_t size) { memcpy(buffer, host, size); }
+static void copy_to_host(void *host, void *buffer, size_t size) { memcpy(host, buffer, size); }
+
+int guest_copy_in(const GuestMemory *memory, uint64_t address, void *out, size_t size) {
+    return each_piece(memory, address, size, GUEST_READ, copy_from_host, out);
+}
+
 int guest_copy_out(const GuestMemory *memory, uint64_t address, const void *data, size_t size) {
-    if (guest_memory_prefix(memory, (GuestAddress){address}, size, GUEST_WRITE) != size) return -LINUX_EFAULT;
-    if (size) memcpy(guest_memory_data(memory, address), data, size);
-    return 0;
+    return each_piece(memory, address, size, GUEST_WRITE, copy_to_host, (unsigned char *)(uintptr_t)data);
 }
 
 size_t guest_copy_out_prefix(const GuestMemory *memory, GuestAddress start, const void *data, size_t size) {
@@ -119,4 +138,16 @@ int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char *
         *remaining -= size;
     }
     return -LINUX_E2BIG;
+}
+
+int guest_memory_plain_stores(const GuestMemory *memory) { return exec_plain_stores(memory); }
+
+int guest_region_image(const GuestMemory *memory, const GuestRegion *region, uint64_t key[2]) {
+    KernelObjectKey object;
+    if (!memory->objects || !kernel_object_valid(region->object) ||
+        kernel_object_key(memory->objects, region->object, &object) || object.kind != KERNEL_OBJECT_IMAGE)
+        return 0;
+    key[0] = object.key[0];
+    key[1] = object.key[1];
+    return 1;
 }

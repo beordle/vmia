@@ -1,6 +1,7 @@
 #ifndef ELF_RUNTIME_ARCH_X86_64_SHADOW_EMIT_H
 #define ELF_RUNTIME_ARCH_X86_64_SHADOW_EMIT_H
 
+#include "../window.h"
 #include "../code_space.h"
 #include "../inline_site.h"
 #include "shadow_abi.h"
@@ -57,6 +58,14 @@ static inline size_t x86_table_slot(uint64_t rip, unsigned way) { return x86_tab
 // The part of a code bank one thread translates into (arch/code_space.h; engine/shadow/x86_64.c,
 // "Translating outside the lock"): code upward, the blocks' cells downward.
 typedef ShadowCodeSpace X86CodeSpace;
+
+// The guest window modes (X86TranslateRequest.window, arch/x86_64/window.h). X86_WINDOW_SLOT is a
+// linear window on a host whose GS is its own thread block (Windows' TEB): the base is the 8 bytes
+// at gs:[window_slot] (a TLS slot of the TEB), which each thread holds, and memory operands go
+// through a borrowed register as a chunked window's do. X86_WINDOW_REG is a linear window on such a
+// host too, whose code keeps the base in r15 and the guest's r15 in the thread block, beside the
+// base (shadow_abi.h, X86_WINDOW_WORD_*).
+enum { X86_WINDOW_NONE = 0, X86_WINDOW_LINEAR = 1, X86_WINDOW_CHUNKED = 2, X86_WINDOW_SLOT = 3, X86_WINDOW_REG = 4 };
 
 typedef struct X86ThreadState {
     uint64_t fs_base;
@@ -122,6 +131,9 @@ typedef struct X86ThreadState {
     // The engine's own (engine/shadow/x86_64.c, "Translating outside the lock"): the part of a
     // code bank the thread translates into.
     X86CodeSpace space;
+    // The engine of the guest address space the thread runs in (engine/shadow/x86_64.h), from
+    // x86_shadow_thread_init on.
+    struct X86ShadowSpace *engine;
     // The kernel's task of the thread, whose system calls the engine may answer in the no-vector
     // zone (core/syscall_fast.h); NULL: every call goes to the host (x86_shadow_host_syscall).
     // The host's to set; a new or cloned state has none.
@@ -141,7 +153,31 @@ typedef struct X86ThreadState {
     // and the engine runs the guest's instructions one at a time while it is set, with a SIGTRAP
     // after each (step_pending: one ran since TF was set at its start).
     uint32_t guest_tf, step_pending;
+    // The guest window the thread runs in (arch/window.h), NULL for none: saved_rsp is then the host
+    // address of the guest's stack pointer, whose guest address GuestContext has
+    // (engine/shadow/x86_64.c, x86_shadow_save_context).
+    const GuestWindow *window;
+    // The engine's own too: the part of a shared bank the thread translates code every process of the
+    // instance may run into (engine/shadow/x86_64.h, X86SharedBanks), beside `space`.
+    X86CodeSpace shared_space;
+    // The block identity whose next translation is the process's own, not shared: one that ends
+    // where its shared region does (the engine's own too).
+    uint64_t private_rip;
+    // A thread of an X86_WINDOW_SLOT or X86_WINDOW_REG window: its window words in its thread block
+    // (shadow_abi.h, X86_WINDOW_WORD_*), where translated code keeps the registers it borrows
+    // (X86_RESTORE_HOLD), and in a reg window (x86_window_reg_slot) its guest r15 while it runs
+    // translated code; NULL otherwise. The host's to set before the thread enters translated code.
+    uint64_t *window_words;
 } X86ThreadState;
+
+// The guest's stack pointer, a guest address (in a window, saved_rsp is the host's), which whatever
+// reads or sets the guest's RSP outside translated code goes through.
+static inline uint64_t x86_guest_rsp(const X86ThreadState *state) {
+    return state->window ? guest_window_guest(state->window, (uintptr_t)state->saved_rsp) : state->saved_rsp;
+}
+static inline void x86_set_guest_rsp(X86ThreadState *state, uint64_t rsp) {
+    state->saved_rsp = state->window ? guest_window_host(state->window, rsp) : rsp;
+}
 
 _Static_assert(offsetof(X86ThreadState, fs_base) == X86_FS_BASE, "X86_FS_BASE");
 _Static_assert(offsetof(X86ThreadState, dispatch_sp) == X86_DISPATCH_SP, "X86_DISPATCH_SP");
@@ -183,6 +219,11 @@ typedef struct {
     // x86_64_shadow_learn_trampoline, or a stub that jumps to it (shadow_emit.c,
     // emit_inline_compare). Only immutable blocks have such sites.
     uintptr_t learn_tramp;
+    // Where a direct exit's and a trap exit's stubs call (emit_handover_stub):
+    // x86_64_shadow_exit_trampoline and x86_64_shadow_trap_exit_trampoline, through stubs that
+    // jump to them, within reach of a `call rel32` from the block.
+    uintptr_t exit_tramp;
+    uintptr_t trap_exit_tramp;
     // The address of 8 bytes holding the lookup table's address (shadow_abi.h), for the inline
     // probe of indirect branches. Like the trampolines, it lies in the block's bank.
     uintptr_t table_slot;
@@ -202,6 +243,35 @@ typedef struct {
     // The instruction set the guest is held to (abi/isa_policy.h); NULL holds it to none.
     const struct GuestIsaPolicy *isa;
     int immutable;              // Non-zero for read-only RX code (allows direct jump patching)
+    // Non-zero for a block translated ahead of time (with `immutable`), whose code nothing writes
+    // once it is placed, as a host that forbids writing code (iOS) requires: its indirect branches
+    // and returns have no inline target site (emit_inline_compare, which the engine learns by
+    // rewriting it) and go straight to the lookup, as a mutable block's do; and the stubs of its
+    // direct exits look the target up as a mutable block's do (emit_indirect_exit_const) instead
+    // of asking the engine to link the exit. The exits are still reported, with their rel32
+    // aligned (X86TranslateResult.exits): whoever lays the translations out links them there,
+    // before anything runs. Decided as the block is translated: the code of a block without it
+    // is the same, byte for byte.
+    int ahead_of_time;
+    // Code of a guest window (arch/window.h; arch/x86_64/window.h), X86_WINDOW_LINEAR or
+    // X86_WINDOW_CHUNKED (0: none): its memory operands address the window, and RSP is the host
+    // address of the guest's stack pointer. A chunked window's chunks are 2^window_shift bytes.
+    // Decided as the block is translated: the code of a block without it is the same, byte for byte.
+    int window;
+    unsigned window_shift;
+    // Non-zero for code that runs at shadow_base and also anywhere else its bank's distance from
+    // everything it reaches is the same (the instance's shared banks mapped again for another engine
+    // of the host process; engine/shadow/x86_64.h, X86SharedBanks.view): the code holds no host
+    // address but the entry's in its header, which says where the block was translated for. What
+    // would name one names it relative to RIP: an inline target site's jumps and the system call
+    // stub with `lea`, and a guest RIP-relative operand that would keep a host disp32 (in a guest
+    // window: LEA, and the hints that access nothing) as a far one (emit_far_rip_rel), the guest
+    // address absolute. Decided as the block is translated: the code of a block without it is the
+    // same, byte for byte.
+    int position_independent;
+    // X86_WINDOW_SLOT and X86_WINDOW_REG: where the window's words are from the GS base (the thread
+    // block's TLS slots; shadow_abi.h, X86_WINDOW_WORD_*).
+    int32_t window_slot;
     // Non-zero when the host builds exception frames (for faults and single steps) on the
     // thread's own stack, right below the guest's red zone or even in it (Windows): translated
     // code then keeps nothing it still needs below RSP (x86_64_staging_jump). Elsewhere it keeps
@@ -260,14 +330,25 @@ typedef struct X86InsnBoundary {
 
 // A host instruction past the start of a guest instruction's translation that accesses the
 // guest's memory for it (the operand of an fs: or gs: access, a far RIP-relative one, the target
-// of `call [mem]` or `jmp [mem]`), where the translation has guest registers set aside: a fault
-// there is the guest instruction's, with these registers put back. guest RSP = host RSP +
-// rsp_adjust; each restore is a guest register whose value waits at [host RSP + disp] or, with
-// in_stage, in X86ThreadState.stage[disp]. A fault at the start of a translation needs none.
-enum { X86_MAX_BLOCK_FIXUPS = 2 * X86_MAX_BLOCK_INSNS, X86_FIXUP_RESTORES = 2 };
+// of `call [mem]` or `jmp [mem]`, and in a guest window whatever window.c emits around one), where
+// the translation has guest registers set aside: a fault there is the guest instruction's, with
+// these registers put back. The restores go in order, each on the registers as the ones before
+// left them (RSP the host's, as the machine had it); then guest RSP = host RSP + rsp_adjust. A fault
+// at the start of a translation needs none.
+enum { X86_MAX_BLOCK_FIXUPS = 2 * X86_MAX_BLOCK_INSNS, X86_FIXUP_RESTORES = 6 };
+typedef enum {
+    X86_RESTORE_STACK, // reg = [RSP + disp]
+    X86_RESTORE_STAGE, // reg = X86ThreadState.stage[disp]
+    X86_RESTORE_LESS,  // reg -= register disp: a guest address that was made a host one by adding it
+    X86_RESTORE_COPY,  // reg = register disp, which kept it
+    // X86_WINDOW_REG: reg = the thread's window word at byte `disp` (X86ThreadState.window_words),
+    // where the code kept it
+    X86_RESTORE_HOLD,
+    X86_RESTORE_UNBASE, // reg -= the window's base: a guest address made a host one by adding r15
+} X86RestoreKind;
 typedef struct {
     uint8_t reg; // 0 rax ... 15 r15
-    uint8_t in_stage;
+    uint8_t kind; // X86RestoreKind
     int32_t disp;
 } X86FixupRestore;
 typedef struct X86FaultFixup {
@@ -370,11 +451,27 @@ typedef struct {
 
 // Assembly entrypoints in shadow_entry.S
 extern void x86_64_shadow_enter_asm(X86ThreadState *state, uintptr_t shadow_pc) __attribute__((noreturn));
+// Code of a guest window (X86TranslateRequest.window, arch/x86_64/window.h) finds the state of the
+// thread that runs at this offset from the host's FS base: an initial-exec thread-local the host
+// keeps pointed at it, and sets the offset of before it translates anything for a window.
+extern int32_t x86_window_state_offset;
+// The threads of an X86_WINDOW_REG window keep their window words (shadow_abi.h,
+// X86_WINDOW_WORD_*) at this offset from the GS base, their thread block: the dispatcher's way into
+// translated code puts the guest's r15 in its word and the base in r15, and the ways out take it
+// back into the state. 0: no thread runs code of such a window. The host's to set before one does.
+extern int32_t x86_window_reg_slot;
+// The same for a thread of a guest window, whose GS base is the window's (arch/x86_64/window.h).
+extern void x86_64_shadow_enter_window_asm(X86ThreadState *state, uintptr_t shadow_pc) __attribute__((noreturn));
 extern void x86_64_shadow_dispatch_indirect(void);
 extern void x86_64_shadow_direct_trampoline(void);
 extern void x86_64_shadow_syscall_trampoline(void);
+extern void x86_64_shadow_syscall_window_trampoline(void); // a guest window's (not on macOS)
 extern void x86_64_shadow_trap_trampoline(void);
 extern void x86_64_shadow_learn_trampoline(void);
+extern void x86_64_shadow_exit_trampoline(void);
+extern void x86_64_shadow_trap_exit_trampoline(void);
+extern void x86_64_shadow_exit_window_trampoline(void);      // a guest window's (not on macOS)
+extern void x86_64_shadow_trap_exit_window_trampoline(void); // a guest window's (not on macOS)
 // Where a thread that the engine stopped in translated code continues (x86_shadow_steer): rbx is
 // its X86ThreadState, rsp its dispatch stack, and the state holds its general registers, RFLAGS and
 // guest RIP; the vector registers are still live. It calls x86_64_shadow_safe_point.

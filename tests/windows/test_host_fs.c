@@ -4,7 +4,7 @@
 
 #include "../core/check.h"
 #include "abi_wire.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/fd/file_lock.h"
 #include "core/fd/sys_file.h"
 #include "core/task/sys_signal.h"
@@ -62,10 +62,10 @@ static int64_t open_at(uint64_t dirfd, const char *path, uint64_t flags, uint32_
 static int64_t open_path(const char *path, uint64_t flags) { return open_at(CWD, path, flags, 0644); }
 
 static int64_t transfer(int fd, uint64_t address, size_t size, int writing) {
-    const GuestFdResource *resource = guest_fd_get(&table, fd);
-    if (!resource) return -LINUX_EBADF;
+    GuestFileDescription *file = guest_fd_file(&table, fd);
+    if (!file) return -LINUX_EBADF;
     GuestIOVec vector = {{address}, size};
-    return kernel_files_transfer(&files, &memory, *resource, &vector, 1, writing, 1);
+    return kernel_files_transfer(&files, file, &memory, &vector, 1, writing, 1);
 }
 
 static int64_t write_text(int fd, const char *text) { return transfer(fd, guest_string(text), strlen(text), 1); }

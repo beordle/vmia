@@ -3,11 +3,12 @@
 // smaller ones.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/mm/mm.h"
 #include "abi/guest_abi.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 enum { PAGE = 4096, RW = GUEST_READ | GUEST_WRITE, RX = GUEST_READ | GUEST_EXEC };
 
@@ -69,9 +70,11 @@ static int fake_sync(const MmSpace *space, uint64_t start, uint64_t size, uint64
     synced += size;
     return fake_change(space, start, size);
 }
-static const MmHost fake_host = {fake_map, fake_change, fake_protect, fake_advise, fake_move, fake_sync};
+static const MmHost fake_host = {.map = fake_map, .unmap = fake_change, .protect = fake_protect, .advise = fake_advise,
+                                 .move = fake_move, .sync = fake_sync};
 // A host that cannot move mappings (Windows).
-static const MmHost copying_host = {fake_map, fake_change, fake_protect, fake_advise, NULL, fake_sync};
+static const MmHost copying_host = {.map = fake_map, .unmap = fake_change, .protect = fake_protect,
+                                    .advise = fake_advise, .sync = fake_sync};
 
 static int fake_take(void *context, uint64_t start, uint64_t size) {
     (void)context, (void)size;
@@ -217,6 +220,75 @@ static void system_calls(void) {
 // The layout two workers give the same loader and system calls: one whose window is the arena
 // (Windows) and one whose window reaches below it (Linux). Both must place everything at the same
 // addresses, so that a snapshot of either restores on the other.
+// A window that the host shares below the arena and above it (MmSpace.shared_high, shared_low), as
+// the Windows worker's does: the host's own memory there is never replaced or unmapped, a MAP_FIXED
+// over it fails with ENOMEM, and a hint above the arena is taken where it is free.
+static const uint64_t HOST_BELOW = MM_ARENA - 0x100000, HOST_ABOVE = MM_ARENA_END + 0x100000, HOST_BYTES = 0x10000;
+static uint64_t trespasses; // host calls that would have replaced or unmapped the host's memory
+
+static int host_owns(uint64_t start, uint64_t size) {
+    return (start < HOST_BELOW + HOST_BYTES && start + size > HOST_BELOW) ||
+           (start < HOST_ABOVE + HOST_BYTES && start + size > HOST_ABOVE);
+}
+static int sharing_map(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
+                       const MmSource *source, uint64_t offset) {
+    (void)space, (void)access, (void)source, (void)offset;
+    if (!host_owns(start, size)) return 0;
+    if (flags & MM_REPLACE) ++trespasses;
+    return -LINUX_EEXIST;
+}
+static int sharing_unmap(const MmSpace *space, uint64_t start, uint64_t size) {
+    (void)space;
+    if (host_owns(start, size)) ++trespasses;
+    return 0;
+}
+static int sharing_move(const MmSpace *space, uint64_t old, uint64_t old_size, uint64_t to, uint64_t new_size,
+                        unsigned flags) {
+    (void)space, (void)old, (void)old_size;
+    if ((flags & MM_REPLACE) && host_owns(to, new_size)) ++trespasses;
+    return 0;
+}
+static const MmHost sharing_host = {.map = sharing_map, .unmap = sharing_unmap, .protect = fake_protect,
+                                    .advise = fake_advise, .move = sharing_move, .sync = fake_sync};
+
+static void shared_window(void) {
+    GuestMemory memory = empty();
+    MmSpace space = {.memory = &memory, .low = 0x10000, .high = UINT64_C(0x7ffffffff000), .shared_high = MM_ARENA,
+                     .shared_low = MM_ARENA_END, .host = &sharing_host};
+    uint64_t fixed[6] = {HOST_BELOW - PAGE, 2 * PAGE, PROT_RW, ANONYMOUS_PRIVATE | FIXED, 0, 0};
+    // Below the arena: MAP_FIXED where the host has nothing maps; over the host's memory, ENOMEM.
+    CHECK_EQ(mm_map(&space, fixed, NULL), -LINUX_ENOMEM);
+    fixed[0] = HOST_BELOW - 2 * PAGE;
+    CHECK_EQ(mm_map(&space, fixed, NULL), HOST_BELOW - 2 * PAGE);
+    fixed[0] = HOST_BELOW - 2 * PAGE, fixed[1] = 3 * PAGE; // over its own mapping and the host's
+    CHECK_EQ(mm_map(&space, fixed, NULL), -LINUX_ENOMEM);
+    CHECK_EQ(permissions_at(&memory, HOST_BELOW - PAGE), RW | GUEST_ANONYMOUS);
+    // munmap across both takes the guest's mapping and leaves the host's memory alone.
+    CHECK_EQ(mm_unmap(&space, HOST_BELOW - 2 * PAGE, 4 * PAGE), 0);
+    CHECK_EQ(memory.region_count, 0);
+    // Above the arena the same, and MAP_FIXED_NOREPLACE over the host's memory is EEXIST.
+    fixed[0] = HOST_ABOVE, fixed[1] = PAGE;
+    CHECK_EQ(mm_map(&space, fixed, NULL), -LINUX_ENOMEM);
+    fixed[3] = ANONYMOUS_PRIVATE | NOREPLACE;
+    CHECK_EQ(mm_map(&space, fixed, NULL), -LINUX_EEXIST);
+    // A hint above the arena is taken where it is free; over the host's memory, and below the
+    // arena, the mapping goes where the layout puts it.
+    uint64_t hinted[6] = {HOST_ABOVE + HOST_BYTES, PAGE, PROT_RW, ANONYMOUS_PRIVATE, 0, 0};
+    CHECK_EQ(mm_map(&space, hinted, NULL), HOST_ABOVE + HOST_BYTES);
+    hinted[0] = HOST_ABOVE;
+    int64_t placed = mm_map(&space, hinted, NULL);
+    CHECK(placed >= (int64_t)MM_ARENA && placed < (int64_t)MM_ARENA_END);
+    hinted[0] = HOST_BELOW - 0x100000;
+    placed = mm_map(&space, hinted, NULL);
+    CHECK(placed >= (int64_t)MM_ARENA && placed < (int64_t)MM_ARENA_END);
+    // mremap may not move a mapping onto the host's memory.
+    uint64_t moved[6] = {(uint64_t)placed, PAGE, PAGE, 3, HOST_BELOW, 0}; // MREMAP_MAYMOVE | MREMAP_FIXED
+    CHECK_EQ(mm_remap(&space, moved), -LINUX_ENOMEM);
+    CHECK_EQ(permissions_at(&memory, (uint64_t)placed), RW | GUEST_ANONYMOUS);
+    CHECK_EQ(trespasses, 0);
+    free(memory.regions);
+}
+
 static void layout(void) {
     const uint64_t granule = MM_GRANULE, stack_bytes = MM_STACK_BYTES;
     GuestMemory arena_memory = empty(), wide_memory = empty();
@@ -389,6 +461,298 @@ static void large_guest_pages(void) {
     free(search.regions);
 }
 
+// mm_advise_discarding: what a host whose madvise only advises (macOS, Windows) is asked to discard,
+// by the mapping there, and what Linux refuses before anything is discarded.
+typedef struct {
+    uint64_t start, size;
+    unsigned kind, access;
+} Discarded;
+static Discarded discarded[8];
+static unsigned discard_count;
+
+static int record_discard(const MmSpace *space, uint64_t start, uint64_t size, unsigned kind, unsigned access,
+                          void *context) {
+    (void)space, (void)context;
+    if (discard_count < 8) discarded[discard_count] = (Discarded){start, size, kind, access};
+    ++discard_count;
+    return 0;
+}
+
+static int discarding_advise(const MmSpace *space, uint64_t start, uint64_t size, uint64_t advice) {
+    return mm_advise_discarding(space, start, size, advice, record_discard, NULL);
+}
+
+static void advise_discarding(void) {
+    enum { DONTNEED = 4, FREE = 8, REMOVE = 9, DONTFORK = 10, WILLNEED = 3, DONTNEED_LOCKED = 24 };
+    static const MmHost host = {.map = fake_map, .unmap = fake_change, .protect = fake_protect,
+                                .advise = discarding_advise};
+    GuestMemory memory = empty();
+    MmSpace space = {.memory = &memory, .low = LOW, .high = HIGH, .host = &host};
+    // Private anonymous, a private file mapping (read-only), shared memory, the stack, side by side.
+    uint64_t anonymous = LOW, file = LOW + 2 * PAGE, shared = LOW + 4 * PAGE, stack = LOW + 6 * PAGE;
+    CHECK_EQ(mm_record_map(&memory, anonymous, 2 * PAGE, RW | GUEST_ANONYMOUS), 0);
+    CHECK_EQ(mm_record_map(&memory, file, 2 * PAGE, GUEST_READ), 0);
+    CHECK_EQ(mm_record_map(&memory, shared, 2 * PAGE, RW | GUEST_SHARED | GUEST_ANONYMOUS), 0);
+    memory.stack = (GuestRegion){.start = {stack}, .size = 2 * PAGE, .permissions = RW};
+
+    // MADV_DONTNEED across all four: each private part once, in order; the shared one not at all.
+    discard_count = 0;
+    CHECK_EQ(mm_advise(&space, anonymous + PAGE, 6 * PAGE, DONTNEED), 0);
+    CHECK_EQ(discard_count, 3);
+    CHECK_EQ(discarded[0].start, anonymous + PAGE);
+    CHECK_EQ(discarded[0].size, PAGE);
+    CHECK_EQ(discarded[0].kind, MM_DISCARD_ANONYMOUS);
+    CHECK_EQ(discarded[0].access, mm_host_access(RW | GUEST_ANONYMOUS));
+    CHECK_EQ(discarded[1].start, file);
+    CHECK_EQ(discarded[1].size, 2 * PAGE);
+    CHECK_EQ(discarded[1].kind, MM_DISCARD_FILE);
+    CHECK_EQ(discarded[1].access, mm_host_access(GUEST_READ));
+    CHECK_EQ(discarded[2].start, stack);
+    CHECK_EQ(discarded[2].size, PAGE);
+    CHECK_EQ(discarded[2].kind, MM_DISCARD_ANONYMOUS);
+    // MADV_DONTNEED_LOCKED the same.
+    discard_count = 0;
+    CHECK_EQ(mm_advise(&space, file, PAGE, DONTNEED_LOCKED), 0);
+    CHECK_EQ(discard_count, 1);
+    CHECK_EQ(discarded[0].kind, MM_DISCARD_FILE);
+
+    // MADV_FREE: private anonymous memory only, and nothing discarded when any of the range is not.
+    discard_count = 0;
+    CHECK_EQ(mm_advise(&space, anonymous, 2 * PAGE, FREE), 0);
+    CHECK_EQ(discard_count, 1);
+    discard_count = 0;
+    CHECK_EQ(mm_advise(&space, anonymous, 3 * PAGE, FREE), -LINUX_EINVAL);
+    CHECK_EQ(mm_advise(&space, shared, PAGE, FREE), -LINUX_EINVAL);
+    CHECK_EQ(mm_advise(&space, stack, PAGE, FREE), 0);
+    CHECK_EQ(discard_count, 1);
+
+    // MADV_REMOVE: not on private memory; a shared object's pages this host cannot free.
+    discard_count = 0;
+    CHECK_EQ(mm_advise(&space, anonymous, PAGE, REMOVE), -LINUX_EINVAL);
+    CHECK_EQ(mm_advise(&space, file, PAGE, REMOVE), -LINUX_EACCES);
+    CHECK_EQ(mm_advise(&space, shared, PAGE, REMOVE), -LINUX_EOPNOTSUPP);
+    // Advice that only advises discards nothing, nor does fork advice (core keeps its flags).
+    CHECK_EQ(mm_advise(&space, anonymous, 8 * PAGE, WILLNEED), 0);
+    CHECK_EQ(mm_advise(&space, anonymous, 2 * PAGE, DONTFORK), 0);
+    CHECK_EQ(discard_count, 0);
+    CHECK_EQ(permissions_at(&memory, anonymous), RW | GUEST_ANONYMOUS | GUEST_DONTFORK);
+
+    // Locked memory: MADV_DONTNEED refused by mm_advise, MADV_DONTNEED_LOCKED discards it.
+    CHECK_EQ(mm_record_map(&memory, anonymous, 2 * PAGE, RW | GUEST_ANONYMOUS | GUEST_LOCKED), 0);
+    CHECK_EQ(mm_advise(&space, anonymous, PAGE, DONTNEED), -LINUX_EINVAL);
+    CHECK_EQ(mm_advise(&space, anonymous, PAGE, DONTNEED_LOCKED), 0);
+    CHECK_EQ(discard_count, 1);
+    // A hole is ENOMEM, before the host hears of it.
+    CHECK_EQ(mm_advise(&space, stack, 4 * PAGE, DONTNEED), -LINUX_ENOMEM);
+    CHECK_EQ(discard_count, 1);
+    free(memory.regions);
+}
+
+// mm_fork_copy: two memories at the same guest addresses, each on a buffer of its own
+// (GuestMemory.fixed_backing). Private memory is copied, MADV_WIPEONFORK memory is zero, DONTFORK
+// memory is left out, shared memory goes to MmHost.share, the stack and the region list come along.
+enum { FORK_BASE = 0x400000, FORK_PAGES = 16 };
+static unsigned shares, share_offsets_ok;
+
+static int buffer_map(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
+                      const MmSource *source, uint64_t offset) {
+    (void)access, (void)flags, (void)source, (void)offset;
+    memset(space->memory->fixed_backing + (start - space->memory->fixed_start), 0, (size_t)size);
+    return 0;
+}
+static int buffer_share(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, const MmSpace *from,
+                        uint64_t from_start) {
+    (void)access;
+    ++shares;
+    share_offsets_ok += start == from_start && from != space;
+    memcpy(space->memory->fixed_backing + (start - space->memory->fixed_start),
+           from->memory->fixed_backing + (from_start - from->memory->fixed_start), (size_t)size);
+    return 0;
+}
+static const MmHost buffer_host = {.map = buffer_map, .unmap = fake_change, .protect = fake_protect,
+                                   .advise = fake_advise, .share = buffer_share};
+
+static void fork_copy(void) {
+    static unsigned char parent_bytes[FORK_PAGES * PAGE], child_bytes[FORK_PAGES * PAGE];
+    GuestMemory parent = {.page_size = PAGE, .fixed_start = FORK_BASE, .fixed_end = FORK_BASE + FORK_PAGES * PAGE,
+                          .fixed_backing = parent_bytes};
+    GuestMemory child = parent;
+    child.fixed_backing = child_bytes;
+    memset(parent_bytes, 0xa5, sizeof(parent_bytes));
+    memset(child_bytes, 0x11, sizeof(child_bytes));
+    CHECK_EQ(mm_record_map(&parent, FORK_BASE, 2 * PAGE, RW | GUEST_ANONYMOUS), 0);
+    CHECK_EQ(mm_record_map(&parent, FORK_BASE + 2 * PAGE, PAGE, RX), 0);
+    CHECK_EQ(mm_record_map(&parent, FORK_BASE + 3 * PAGE, PAGE, RW | GUEST_WIPEONFORK), 0);
+    CHECK_EQ(mm_record_map(&parent, FORK_BASE + 4 * PAGE, PAGE, RW | GUEST_DONTFORK), 0);
+    CHECK_EQ(mm_record_map(&parent, FORK_BASE + 5 * PAGE, 2 * PAGE, RW | GUEST_SHARED), 0);
+    CHECK_EQ(mm_record_map(&parent, FORK_BASE + 7 * PAGE, PAGE, 0), 0); // no access: copied all the same
+    CHECK_EQ(mm_record_map(&parent, FORK_BASE + 8 * PAGE, PAGE, GUEST_ANONYMOUS), 0); // and anonymous
+    parent.stack = (GuestRegion){.start = {FORK_BASE + 12 * PAGE}, .size = 4 * PAGE, .permissions = RW};
+    MmSpace from = {.memory = &parent, .low = FORK_BASE, .high = FORK_BASE + FORK_PAGES * PAGE, .host = &buffer_host};
+    MmSpace to = from;
+    to.memory = &child;
+    CHECK_EQ(mm_fork_copy(&to, &from), 0);
+    CHECK_EQ(child.region_count, parent.region_count - 1);
+    CHECK_EQ(permissions_at(&child, FORK_BASE), RW | GUEST_ANONYMOUS);
+    CHECK_EQ(permissions_at(&child, FORK_BASE + 2 * PAGE), RX);
+    CHECK_EQ(permissions_at(&child, FORK_BASE + 4 * PAGE), 0);
+    CHECK_EQ(permissions_at(&child, FORK_BASE + 5 * PAGE), RW | GUEST_SHARED);
+    CHECK_EQ(child_bytes[0], 0xa5);
+    CHECK_EQ(child_bytes[3 * PAGE - 1], 0xa5);
+    CHECK_EQ(child_bytes[3 * PAGE], 0);         // MADV_WIPEONFORK
+    CHECK_EQ(child_bytes[4 * PAGE], 0x11);      // MADV_DONTFORK: never mapped
+    CHECK_EQ(child_bytes[7 * PAGE], 0xa5);      // no access: copied, as Linux's fork copies every page
+    CHECK_EQ(child_bytes[8 * PAGE], 0);         // anonymous, no access: a host that cannot say which
+                                                // pages were touched has none copied
+    CHECK_EQ(child_bytes[12 * PAGE + 5], 0xa5); // the stack
+    CHECK_EQ(child.stack.start.value, parent.stack.start.value);
+    CHECK_EQ(child.stack.size, parent.stack.size);
+    CHECK_EQ(shares, 1);
+    CHECK_EQ(share_offsets_ok, 1);
+    // A host that cannot share: a shared mapping cannot be forked into another space.
+    GuestMemory lone = child;
+    lone.regions = NULL;
+    lone.region_count = 0;
+    MmSpace without = to;
+    without.memory = &lone;
+    MmHost no_share = buffer_host;
+    no_share.share = NULL;
+    without.host = &no_share;
+    CHECK_EQ(mm_fork_copy(&without, &from), -LINUX_ENOSYS);
+    free(lone.regions);
+    free(parent.regions);
+    free(child.regions);
+}
+
+// Private file mappings name their file (GuestRegion.file, MmHost.file_keep): one MmFile per file of a
+// memory, its place in the file kept through splits, joins and moves, held while a region of some
+// memory names it; and a fork into another space maps the file again and copies only the pages the
+// parent wrote (MmHost.unwritten). The memories are buffers as fork_copy's; the file is a buffer too.
+enum { FILE_PAGES = 8, FILE_HANDLE = 7 };
+static unsigned char file_bytes[FILE_PAGES * PAGE];
+static unsigned char written_pages[FORK_PAGES]; // the parent's pages it wrote, by page of its buffer
+static unsigned keeps, drops, file_maps, file_maps_from_kept;
+
+static int file_map(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
+                    const MmSource *source, uint64_t offset) {
+    (void)access, (void)flags;
+    unsigned char *at = space->memory->fixed_backing + (start - space->memory->fixed_start);
+    if (!source) return memset(at, 0, (size_t)size), 0;
+    ++file_maps;
+    file_maps_from_kept += source->host_file == FILE_HANDLE + 100;
+    memcpy(at, file_bytes + offset, (size_t)size);
+    return 0;
+}
+static int file_keep(int64_t host_file, int64_t *handle, uint64_t identity[2]) {
+    ++keeps;
+    *handle = host_file + 100;
+    identity[0] = 1;
+    identity[1] = (uint64_t)host_file;
+    return 0;
+}
+static void file_drop(int64_t handle) {
+    (void)handle;
+    ++drops;
+}
+static int file_unwritten(const MmSpace *space, uint64_t start, uint64_t size, unsigned char *map) {
+    for (uint64_t i = 0; i < size / PAGE; ++i) map[i] = !written_pages[(start - space->memory->fixed_start) / PAGE + i];
+    return 0;
+}
+static int file_move(const MmSpace *space, uint64_t old, uint64_t old_size, uint64_t to, uint64_t new_size,
+                     unsigned flags) {
+    (void)flags;
+    unsigned char *base = space->memory->fixed_backing - space->memory->fixed_start;
+    memmove(base + to, base + old, (size_t)(old_size < new_size ? old_size : new_size));
+    return 0;
+}
+static const MmHost file_host = {.map = file_map, .unmap = fake_change, .protect = fake_protect,
+                                 .advise = fake_advise, .move = file_move, .file_keep = file_keep,
+                                 .file_drop = file_drop, .unwritten = file_unwritten};
+
+static const GuestRegion *region_at(const GuestMemory *memory, uint64_t address) {
+    size_t index;
+    return mm_find_region(memory, address, &index) ? &memory->regions[index] : NULL;
+}
+
+static void file_mappings(void) {
+    static unsigned char parent_bytes[FORK_PAGES * PAGE], child_bytes[FORK_PAGES * PAGE];
+    for (int i = 0; i < FILE_PAGES; ++i) memset(file_bytes + i * PAGE, 'A' + i, PAGE);
+    GuestMemory parent = {.page_size = PAGE, .fixed_start = FORK_BASE, .fixed_end = FORK_BASE + FORK_PAGES * PAGE,
+                          .fixed_backing = parent_bytes};
+    MmSpace from = {.memory = &parent, .low = FORK_BASE, .high = FORK_BASE + FORK_PAGES * PAGE, .host = &file_host};
+    MmSource source = {.host_file = FILE_HANDLE};
+    const uint64_t PRIVATE_FIXED = 0x12;
+    // Two mappings of the file, the second where the first leaves off in memory and in the file: one
+    // region, one MmFile (the second keep let go of at once).
+    uint64_t first[6] = {FORK_BASE, 2 * PAGE, PROT_RW, PRIVATE_FIXED, 3, PAGE};
+    uint64_t second[6] = {FORK_BASE + 2 * PAGE, 2 * PAGE, PROT_RW, PRIVATE_FIXED, 3, 3 * PAGE};
+    CHECK_EQ(mm_map(&from, first, &source), (int64_t)FORK_BASE);
+    CHECK_EQ(mm_map(&from, second, &source), (int64_t)(FORK_BASE + 2 * PAGE));
+    CHECK_EQ(parent.region_count, 1);
+    CHECK_EQ(keeps, 2);
+    CHECK_EQ(drops, 1);
+    const GuestRegion *region = region_at(&parent, FORK_BASE);
+    CHECK(region && region->file && region->file_offset == PAGE && region->size == 4 * PAGE);
+    MmFile *file = region->file;
+    // Anonymous memory next to it with the same protection stays a region of its own, as do the pieces
+    // an mprotect makes, each at its place in the file.
+    uint64_t anonymous[6] = {FORK_BASE + 4 * PAGE, PAGE, PROT_RW, ANONYMOUS_PRIVATE | FIXED, (uint64_t)-1, 0};
+    CHECK_EQ(mm_map(&from, anonymous, NULL), (int64_t)(FORK_BASE + 4 * PAGE));
+    CHECK_EQ(parent.region_count, 2);
+    CHECK(region_at(&parent, FORK_BASE + 4 * PAGE)->file == NULL);
+    CHECK_EQ(mm_protect(&from, FORK_BASE + PAGE, PAGE, 1), 0);
+    CHECK_EQ(parent.region_count, 4);
+    region = region_at(&parent, FORK_BASE + 2 * PAGE);
+    CHECK(region && region->file == file && region->file_offset == 3 * PAGE);
+    CHECK_EQ(region_at(&parent, FORK_BASE + PAGE)->file_offset, 2 * PAGE);
+    CHECK_EQ(file->refs, 3);
+    // The parent wrote its first page; its third it did not (the bytes there are the file's, whatever
+    // this buffer says): the child has the first copied, the rest from the file.
+    memset(parent_bytes, 'W', PAGE);
+    written_pages[0] = 1;
+    memset(parent_bytes + 2 * PAGE, '?', PAGE);
+    memset(parent_bytes + 4 * PAGE, 'n', PAGE);
+    GuestMemory child = parent;
+    child.regions = NULL;
+    child.region_count = 0;
+    child.fixed_backing = child_bytes;
+    MmSpace to = from;
+    to.memory = &child;
+    file_maps = file_maps_from_kept = 0;
+    CHECK_EQ(mm_fork_copy(&to, &from), 0);
+    CHECK_EQ(child.region_count, parent.region_count);
+    CHECK_EQ(file_maps, 3);
+    CHECK_EQ(file_maps_from_kept, 3);
+    CHECK_EQ(child_bytes[0], 'W');               // written: the parent's copy
+    CHECK_EQ(child_bytes[PAGE], 'C');            // never written: the file's, at the region's offset
+    CHECK_EQ(child_bytes[2 * PAGE + 9], 'D');    // not this buffer's '?': not copied
+    CHECK_EQ(child_bytes[4 * PAGE], 'n');        // anonymous memory: copied
+    CHECK_EQ(region_at(&child, FORK_BASE + 2 * PAGE)->file, file);
+    CHECK_EQ(file->refs, 6);
+    // A move keeps the mapping's place in the file.
+    uint64_t move[6] = {FORK_BASE + 3 * PAGE, PAGE, PAGE, LINUX_MREMAP_MAYMOVE | LINUX_MREMAP_FIXED,
+                        FORK_BASE + 10 * PAGE, 0};
+    CHECK_EQ(mm_remap(&from, move), (int64_t)(FORK_BASE + 10 * PAGE));
+    region = region_at(&parent, FORK_BASE + 10 * PAGE);
+    CHECK(region && region->file == file && region->file_offset == 4 * PAGE);
+    // The file goes with the last region of any memory that names it.
+    CHECK_EQ(mm_unmap(&from, FORK_BASE, FORK_PAGES * PAGE), 0);
+    CHECK_EQ(drops, 1);
+    CHECK_EQ(mm_unmap(&to, FORK_BASE, FORK_PAGES * PAGE), 0);
+    CHECK_EQ(drops, 2);
+    CHECK_EQ(keeps, drops);
+    // A host that keeps no file: no region names one, and a fork copies.
+    MmHost keeps_none = file_host;
+    keeps_none.file_keep = NULL;
+    from.host = &keeps_none;
+    CHECK_EQ(mm_map(&from, first, &source), (int64_t)FORK_BASE);
+    CHECK(region_at(&parent, FORK_BASE)->file == NULL);
+    CHECK_EQ(mm_unmap(&from, FORK_BASE, 2 * PAGE), 0);
+    CHECK_EQ(keeps, 2);
+    free(parent.regions);
+    free(child.regions);
+}
+
 int main(void) {
     GuestMemory memory = empty();
 
@@ -460,8 +824,12 @@ int main(void) {
     free(memory.regions);
     free(search.regions);
     system_calls();
+    advise_discarding();
+    shared_window();
     layout();
     abi_page_sizes();
     large_guest_pages();
+    fork_copy();
+    file_mappings();
     return check_result();
 }

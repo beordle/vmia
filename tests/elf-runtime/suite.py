@@ -25,7 +25,7 @@ import tempfile
 import time
 import uuid
 
-from backends import MACHINE_ALIASES, CrossOver, clean_environment, run, runtime_launcher
+from backends import MACHINE_ALIASES, CrossOver, clean_environment, macos_program, run, runtime_launcher, windows_run
 from desktop_dns import run_dns_cache
 from go_fixtures import GO_ENV, GO_PREEMPT, GO_STRESS, GO_WORKLOADS, fixture_path as go_fixture_path
 from provenance import clean_revision, finished_run
@@ -180,7 +180,7 @@ def check_runtime_isolation(case, launcher, control, probe, control_dir, spawn_c
             confined = sandbox_isolation_control(launcher, control, marker.parent)
             expect(run([confined, marker]), 77, b'')
 
-            result = run([launcher, 'run', probe, marker])
+            result = run(macos_program(launcher, probe, marker))
             expect(result, 128 + signal.SIGILL, b'')
             require(re.fullmatch(rb'elfrun: translated ARM64 stopped at 0x[0-9a-f]+ '
                                  rb'\(address 0\): expected Linux SVC\n', result.stderr),
@@ -192,7 +192,7 @@ def check_runtime_isolation(case, launcher, control, probe, control_dir, spawn_c
 
             expect(run(with_extra_fd([control])), 0, b'')
             expect(run(with_extra_fd([spawn_control, control])), 77, b'')
-            expect(run(with_extra_fd([launcher, 'run', probe])), 77, b'')
+            expect(run(with_extra_fd(macos_program(launcher, probe))), 77, b'')
 
 
 def check_x86_static(command):
@@ -232,33 +232,45 @@ def check_windows_isolation(launcher, control_dir):
         direct = run([launcher, '--probe', marker])
         expect(direct, 125, b'')
         require(b'worker requires an AppContainer token' in direct.stderr, direct.stderr)
-        expect(run([launcher, 'check-isolation', marker]), 77, b'')
+        expect(run([launcher, '--check-isolation', marker]), 77, b'')
 
 
 def check_windows_alpine(case, launcher, directory, fixture):
+    """A musl program on the Windows launcher: its root is a directory with the program and the
+    interpreter it names, as --root takes one."""
     binary = directory / 'pthread_tls_musl_x86_64.elf' if case == 'thread.pthread-tls-join' else fixture.binary
-    prefix = [*launcher, 'run']
-    if case == 'loader.interpreter-handle-x86-64':
-        for arguments, expected in (
-            # PT_INTERP is resolved through the guest's mount table: missing is ENOENT, and an
-            # interpreter that is not a shared object is ELIBBAD (or ENOEXEC once mapped).
-            ([], b'cannot run the guest program (Linux errno 2)'),
-            (['--interp', '/lib/wrong.so', fixture.interpreter], b'cannot run the guest program (Linux errno 2)'),
-            (['--interp', X86_MUSL_PATH, directory / 'thread_tls_x86_64.elf'], b'elfrun: c'),
-        ):
-            result = run([*prefix, *arguments, binary])
-            expect(result, 125, b'')
-            require(expected in result.stderr, result.stderr)
-    else:
-        guest_name = '/pthread_tls_musl_x86_64' if case == 'thread.pthread-tls-join' else '/bin/busybox'
-        command = [*prefix, '--interp', X86_MUSL_PATH, fixture.interpreter, '--argv0', guest_name, binary]
-        if case == 'thread.pthread-tls-join':
-            expect(run(command), 0, THREAD_CASES[case][2])
+    guest_name = '/pthread_tls_musl_x86_64' if case == 'thread.pthread-tls-join' else '/bin/busybox'
+    with tempfile.TemporaryDirectory(prefix='elf-windows-root-') as temporary:
+        def root(name, interpreter_path=None, interpreter=None):
+            base = Path(temporary) / name
+            for path, source in ((guest_name, binary), (interpreter_path, interpreter)):
+                if path:
+                    target = base / path.lstrip('/')
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, target)
+            return base
+
+        if case == 'loader.interpreter-handle-x86-64':
+            for name, where, interpreter, expected in (
+                # PT_INTERP is resolved through the guest's mount table: missing is ENOENT, and an
+                # interpreter that is not a shared object is ELIBBAD (or ENOEXEC once mapped).
+                ('none', None, None, b'no such file in the guest'),
+                ('wrong', '/lib/wrong.so', fixture.interpreter, b'no such file in the guest'),
+                ('bad', X86_MUSL_PATH, directory / 'thread_tls_x86_64.elf', b'vmia: c'),
+            ):
+                result = run([*launcher, 'run', '--root', root(name, where, interpreter), guest_name])
+                expect(result, 125, b'')
+                require(expected in result.stderr, result.stderr)
         else:
-            timeout = 30
-            if case == 'io.sha256-large':
-                timeout = 240 if isinstance(launcher[0], CrossOver) else 90
-            check_abi(case, lambda arguments, payload: run([*command, *arguments], payload, timeout=timeout), 'x86_64')
+            command = [*launcher, 'run', '--root', root('root', X86_MUSL_PATH, fixture.interpreter), guest_name]
+            if case == 'thread.pthread-tls-join':
+                expect(run(command), 0, THREAD_CASES[case][2])
+            else:
+                timeout = 30
+                if case == 'io.sha256-large':
+                    timeout = 240 if isinstance(launcher[0], CrossOver) else 90
+                check_abi(case, lambda arguments, payload: run([*command, *arguments], payload, timeout=timeout),
+                          'x86_64')
     return {'fixture_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
             'interpreter_sha256': hashlib.sha256(fixture.interpreter.read_bytes()).hexdigest()}
 
@@ -266,7 +278,6 @@ def check_windows_alpine(case, launcher, directory, fixture):
 def check_x86_exec(driver, target, launcher=None):
     with tempfile.TemporaryDirectory(prefix='elf-exec-') as temporary:
         directory = Path(temporary)
-        guest_path = './exec_target_x86_64.elf'
         if launcher is None:
             # The Linux fixture resolves its replacement through the guest working directory.
             test_target = directory / 'exec_target_x86_64.elf'
@@ -275,11 +286,18 @@ def check_x86_exec(driver, target, launcher=None):
             test_target.write_bytes(b'invalid ELF fixture\n')
             expect(run([driver, 'reject'], cwd=directory), 44, b'exec failure preserved image\n')
         else:
-            invalid = directory / 'rejected.elf'
-            invalid.write_bytes(b'invalid ELF fixture\n')
-            prefix = [*launcher, 'run', '--exec', guest_path]
-            expect(run([*prefix, target, driver, 'exec']), 43, b'exec image replaced\n')
-            expect(run([*prefix, invalid, driver, 'reject']), 44, b'exec failure preserved image\n')
+            # On the Windows launcher the guest's working directory is its root: a directory with
+            # the driver and what it execs.
+            for mode, code, stdout in (('exec', 43, b'exec image replaced\n'),
+                                       ('reject', 44, b'exec failure preserved image\n')):
+                root = directory / mode
+                root.mkdir()
+                shutil.copy2(driver, root / 'driver')
+                if mode == 'exec':
+                    shutil.copy2(target, root / 'exec_target_x86_64.elf')
+                else:
+                    (root / 'exec_target_x86_64.elf').write_bytes(b'invalid ELF fixture\n')
+                expect(run([*launcher, 'run', '--root', root, '/driver', mode]), code, stdout)
 
 
 def check_alpine(case, command, release):
@@ -816,17 +834,17 @@ def execute(args, cases, fixture, host_arch, worker=None):
     if args.backend == 'windows-runtime':
         if args.crossover_wine:
             windows = [CrossOver(args.crossover_wine, args.crossover_bottle,
-                                 args.windows_dir / 'elfrun-engine-test.exe')]
+                                 args.windows_dir / 'vmia-engine-test.exe')]
         else:
-            windows = [args.windows_dir / 'elfrun.exe']
+            windows = [args.windows_dir / 'vmia.exe']
 
     def rootfs_program(name, pack, record):
         executable = f'/usr/bin/{name}'
         binary = args.rootfs / executable.lstrip('/')
         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
         if args.backend == 'windows-runtime':
-            return [*windows, 'run', '--rootfs', args.windows_dir / pack,
-                    '--interp', X86_MUSL_PATH, fixture.interpreter, '--argv0', executable, binary]
+            # The pack is the root file system the program and its interpreter came from.
+            return [*windows, 'run', '--root', args.windows_dir / pack, executable]
         if args.backend == 'macos-runtime':
             return [worker, 'run', '--rootfs', args.rootfs, executable]
         return ['chroot', args.rootfs, executable]
@@ -909,7 +927,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                             'seccomp_filter.c', '-nostdlib', '-ffreestanding', '-fno-stack-protector',
                             '-fPIE', '-pie', '-Wl,--no-dynamic-linker')
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
-                        command = [worker, 'run', binary] if worker else [binary]
+                        command = macos_program(worker, binary) if worker else [binary]
                         expect(run(command), 0,
                                b'seccomp: allow, errno, SIGSYS, TSYNC, stacking and fork inheritance OK\n')
                     elif case == FD_EVENTS_CASE:
@@ -923,12 +941,12 @@ def execute(args, cases, fixture, host_arch, worker=None):
                                                      '-fno-stack-protector', '-fPIE', '-pie',
                                                      '-Wl,--no-dynamic-linker,-z,max-page-size=16384')
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
-                        command = [worker, 'run', binary] if args.backend == 'macos-runtime' else [binary]
+                        command = macos_program(worker, binary) if args.backend == 'macos-runtime' else [binary]
                         expect(run(command), 0, b'epoll/eventfd: wake, timeout, pipes and FD reuse OK\n')
                     elif case == X86_FD_EVENTS_CASE:
                         if windows:
                             binary = args.windows_dir / 'fd_events_x86_64.elf'
-                            command = [*windows, 'run', binary]
+                            command = windows_run(windows, binary)
                         else:
                             binary = compile_fixture('fd_events.c', '-nostdlib', '-ffreestanding',
                                                      '-fno-stack-protector', '-fPIE', '-pie',
@@ -939,10 +957,10 @@ def execute(args, cases, fixture, host_arch, worker=None):
                     elif case == VDSO_CASE:
                         if windows:
                             binary = args.windows_dir / 'vdso_x86_64.elf'
-                            command = [*windows, 'run', binary]
+                            command = windows_run(windows, binary)
                         elif args.backend == 'macos-runtime':
                             binary = args.vdso_elf or cross_compile_pie('vdso.c')
-                            command = [worker, 'run', binary]
+                            command = macos_program(worker, binary)
                         else:
                             binary = args.vdso_elf or compile_fixture(
                                 'vdso.c', '-nostdlib', '-ffreestanding', '-fno-stack-protector', '-fPIE', '-pie',
@@ -956,7 +974,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                             binary = (cross_compile_pie('udp_aarch64.c') if worker else compile_fixture(
                                 'udp_aarch64.c', '-nostdlib', '-ffreestanding', '-fno-stack-protector',
                                 '-fPIE', '-pie', '-Wl,--no-dynamic-linker,-z,max-page-size=16384'))
-                        command = [worker, 'run', binary] if worker else [binary]
+                        command = macos_program(worker, binary) if worker else [binary]
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
                         expect(run(command), 0, b'UDP IPv4/IPv6 datagrams OK\n')
                     elif case == CLAUDE_INSTALL_CASE:
@@ -968,10 +986,10 @@ def execute(args, cases, fixture, host_arch, worker=None):
                     elif case == TCP_HTTP_CASE:
                         if windows:
                             binary = args.windows_dir / 'tcp_http_x86_64.elf'
-                            command = [*windows, 'run', binary]
+                            command = windows_run(windows, binary)
                         elif args.backend == 'macos-runtime':
                             binary = args.tcp_elf or cross_compile_pie('tcp_http.c')
-                            command = [worker, 'run', binary]
+                            command = macos_program(worker, binary)
                         else:
                             binary = args.tcp_elf or compile_fixture(
                                 'tcp_http.c', '-nostdlib', '-ffreestanding', '-fno-stack-protector', '-fPIE', '-pie',
@@ -996,7 +1014,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                                                      '-Wl,-Ttext-segment=0x200000,-z,max-page-size=16384')
                         check_fixed_binary(binary)
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
-                        command = [worker, 'run', binary] if macos else [binary]
+                        command = macos_program(worker, binary) if macos else [binary]
                         expect(run(command, b'Z'), 0, b'fixed ELF kept its guest addresses\n')
                         stats_env = clean_environment(ELFRUN_SYSCALL_STATS='1')
                         budget = run([*command, 'thread-budget'], environment=stats_env)
@@ -1088,9 +1106,9 @@ def execute(args, cases, fixture, host_arch, worker=None):
                                       gvisor_revision=manifest['revision'])
                         command = [binary]
                         if windows:
-                            command = [*windows, 'run', binary]
+                            command = windows_run(windows, binary)
                         elif args.backend == 'macos-runtime':
-                            command = [worker, 'run', binary]
+                            command = macos_program(worker, binary)
                         result = run([*command, '--gtest_color=no'], timeout=180)
                         output = result.stdout.decode('utf-8', errors='replace')
                         passed = re.findall(r'^\[       OK \] (\S+)', output, re.M)
@@ -1160,8 +1178,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         require(digest == '450418725e4129ba7b7d9cef72fd4f2dcfc5302c4a12af67f3a08832a0aeb7c1',
                                 'expected the stock Alpine x86-64 Node.js 22.23.5 ELF')
                         record['fixture_sha256'] = digest
-                        command = [*windows, 'run', '--rootfs', args.windows_dir / 'node-rootfs.bin',
-                                   '--interp', X86_MUSL_PATH, fixture.interpreter, '--argv0', '/usr/bin/node', binary]
+                        command = [*windows, 'run', '--root', args.windows_dir / 'node-rootfs.bin', '/usr/bin/node']
                         if case == WINDOWS_NODE_CASES[0]:
                             expect(run([*command, '--version'], timeout=120), 0, b'v22.23.5\n')
                         elif case == WINDOWS_NODE_CASES[1]:
@@ -1178,7 +1195,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         binary = cross_compile_pie(source) if macos else compile_fixture(
                             source, '-nostdlib', '-pie', '-Wl,--no-dynamic-linker,-z,max-page-size=16384')
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
-                        command = [worker, 'run', binary] if macos else [binary]
+                        command = macos_program(worker, binary) if macos else [binary]
                         record.update(check_elf_jit_shadow(command, macos))
                     elif case == ELF_JIT_READBACK:
                         source = 'jit_publish_batch_aarch64.c'
@@ -1204,29 +1221,29 @@ def execute(args, cases, fixture, host_arch, worker=None):
                             source, '-ffreestanding', '-ffixed-x18', '-fno-stack-protector', '-mno-outline-atomics', '-fPIE',
                             '-nostdlib', '-pie', '-Wl,--no-dynamic-linker,-z,max-page-size=16384')
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
-                        command = [worker, 'run', binary] if macos else [binary]
+                        command = macos_program(worker, binary) if macos else [binary]
                         record.update(check_elf_jit_batch(command, macos))
                         growth_defines = ('BATCH_EPOCHS=400', 'BATCH_CALLS=64')
                         growth = cross_compile_pie(source, defines=growth_defines) if macos else compile_fixture(
                             source, '-ffreestanding', '-ffixed-x18', '-fno-stack-protector', '-mno-outline-atomics',
                             '-fPIE', '-nostdlib', '-pie', '-Wl,--no-dynamic-linker,-z,max-page-size=16384',
                             *[f'-D{value}' for value in growth_defines], output='batch-growth')
-                        growth_command = [worker, 'run', growth] if macos else [growth]
+                        growth_command = macos_program(worker, growth) if macos else [growth]
                         record['cache_growth'] = check_elf_jit_batch(growth_command, macos, epochs=400, calls=64)
                         if macos:
                             distant = cross_compile_pie(source, defines=('BATCH_FAR_BSS',))
-                            record['large_bss'] = check_elf_jit_batch([worker, 'run', distant], True)['publisher_modes']
+                            record['large_bss'] = check_elf_jit_batch(macos_program(worker, distant), True)['publisher_modes']
                     elif case == ELF_JIT_RECLAIM:
                         binary = cross_compile_pie('jit_publish_batch_aarch64.c')
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
-                        reclaimed = run([worker, 'run', binary, 'gc'], timeout=30,
+                        reclaimed = run(macos_program(worker, binary, 'gc'), timeout=30,
                                         environment=clean_environment(ELFRUN_SYSCALL_STATS='1'))
                         expect(reclaimed, 0, b'JIT reclaim: rewrites and a running translation OK\n')
                         counts = re.findall(rb'reclaimed JIT banks=(\d+)', reclaimed.stderr)
                         require(counts and max(map(int, counts)) >= 2,
                                 'JIT banks must be reclaimed while another guest thread keeps running')
                         record['reclaimed_banks'] = max(map(int, counts))
-                        regions = run([worker, 'run', binary, 'split'])
+                        regions = run(macos_program(worker, binary, 'split'))
                         expect(regions, 0, b'JIT regions: fallthrough and whole-page write watch OK\n')
                     elif case in ELF_JIT_CASES:
                         source = 'jit_alias_aarch64.S'
@@ -1235,7 +1252,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         else:
                             if args.backend == 'macos-runtime':
                                 binary = cross_compile_pie(source)
-                                command = [worker, 'run', binary]
+                                command = macos_program(worker, binary)
                             else:
                                 binary = compile_fixture(source, '-nostdlib', '-pie',
                                                          '-Wl,--no-dynamic-linker,-z,max-page-size=16384')
@@ -1255,7 +1272,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                     elif case in ('loader.static-pie-x86-64', 'process.exec-x86-64'):
                         if args.backend == 'windows-runtime':
                             binary = args.windows_dir / 'static_entry_x86_64.elf'
-                            command = [*windows, 'run', binary]
+                            command = windows_run(windows, binary)
                         elif args.static_x86_elf:
                             binary = args.static_x86_elf
                             command = [binary]
@@ -1287,7 +1304,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         name = ('red_zone_x86_64' if case == 'memory.red-zone-x86-64' else 'generated_code_x86_64')
                         if args.backend == 'windows-runtime':
                             binary = args.windows_dir / f'{name}.elf'
-                            command = [*windows, 'run', binary]
+                            command = windows_run(windows, binary)
                         else:
                             binary = compile_fixture(f'{name}.S', '-nostdlib', '-pie',
                                                      '-Wl,--no-dynamic-linker,-z,max-page-size=4096')
@@ -1299,7 +1316,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         mode, stdout = X86_TLS_CASES[case]
                         if args.backend == 'windows-runtime':
                             binary = args.windows_dir / 'thread_tls_x86_64.elf'
-                            command = [*windows, 'run', binary, mode]
+                            command = [*windows_run(windows, binary), mode]
                         else:
                             binary = compile_fixture('thread_tls_x86_64.S', '-nostdlib', '-pie',
                                                      '-Wl,--no-dynamic-linker,-z,max-page-size=4096')
@@ -1307,7 +1324,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
                         expect(run(command), 46, stdout)
                     elif case == 'isolation.windows-appcontainer':
-                        check_windows_isolation(args.windows_dir / 'elfrun.exe', args.control_dir or Path.home())
+                        check_windows_isolation(args.windows_dir / 'vmia.exe', args.control_dir or Path.home())
                     elif case in GO_WORKLOADS or case == WINDOWS_GO_PREEMPT_CASE:
                         go_case = GO_PREEMPT if case == WINDOWS_GO_PREEMPT_CASE else case
                         architecture = 'x86_64' if windows else host_arch
@@ -1315,12 +1332,10 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         workload = GO_WORKLOADS[go_case]
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
                         if windows:
-                            command = [*windows, 'run']
-                            for name, value in GO_ENV.items():
-                                command += ['--env', f'{name}={value}']
-                            command.append(binary)
+                            command = windows_run(windows, binary, options=[
+                                word for name, value in GO_ENV.items() for word in ('-e', f'{name}={value}')])
                         else:
-                            command = [worker, 'run', binary] if worker else [binary]
+                            command = macos_program(worker, binary) if worker else [binary]
                         started = time.monotonic()
                         result = run(command, environment=clean_environment(**GO_ENV), timeout=workload.timeout)
                         record['elapsed_seconds'] = round(time.monotonic() - started, 3)
@@ -1331,7 +1346,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         if windows and case == WINDOWS_SIGNAL_CASE:
                             binary = args.windows_dir / 'signal_thread_x86_64.elf'
                             record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
-                            expect(run([*windows, 'run', binary, *arguments]), 0, stdout)
+                            expect(run([*windows_run(windows, binary), *arguments]), 0, stdout)
                         elif args.thread_fixtures:
                             name = Path(source).stem
                             binary = args.thread_fixtures / f'{name}.elf'
@@ -1361,7 +1376,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                                                          '-Wl,--no-dynamic-linker,-z,max-page-size=16384',
                                                          output='static_pie.elf')
                             record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
-                            command = [worker, 'run', binary] if args.backend == 'macos-runtime' else [binary]
+                            command = macos_program(worker, binary) if args.backend == 'macos-runtime' else [binary]
                             expect(run([*command, 'ok']), 23, b'static entry ok\n')
                             expect(run([*command, 'bad']), 71, b'')
                     elif case == 'loader.dlopen':

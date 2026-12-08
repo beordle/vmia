@@ -280,7 +280,7 @@ def main():
             hosts.unlink(missing_ok=True)
             lookup = [runner, 'run', '--rootfs', str(image)]
             for contents, expected in ((None, '10.0.2.15'), ('', '10.0.2.15'),
-                                       ('192.0.2.23 elfrun\n', '192.0.2.23')):
+                                       ('192.0.2.23 vmia\n', '192.0.2.23')):
                 if contents is not None:
                     hosts.write_text(contents)
                 output = run_guest(lookup, environment, '/bin/sh', '-c', 'getent hosts "$(hostname)"')

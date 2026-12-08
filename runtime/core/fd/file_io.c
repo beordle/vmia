@@ -1,9 +1,15 @@
 #include "core/fd/file_io.h"
+#include "core/task/call_memory.h"
+#include "core/task/task.h"
 
 #include <stdlib.h>
 #include <string.h>
 
 enum { LINUX_ENOMEM = 12, LINUX_EFAULT = 14 };
+
+// A transfer may block, and a thread blocked in one is not in the child when another thread
+// forks: its buffer is the task's (kernel_transfer_take), which has an owner there.
+_Static_assert((size_t)GUEST_STREAM_CHUNK <= (size_t)KERNEL_TRANSFER_KEPT, "a chunk fits the task's transfer buffer");
 
 size_t guest_stream_limit(GuestFdResource resource) {
     return resource.ops && resource.ops->transfer_limit ? resource.ops->transfer_limit : GUEST_STREAM_CHUNK;
@@ -22,7 +28,8 @@ int64_t guest_stream_rw(const GuestMemory *memory, GuestFdResource resource,
     if (!count) return writing ? write_nothing(resource, transfer, context) : 0;
     size_t limit = guest_stream_limit(resource);
     if (count > limit) count = limit;
-    void *buffer = malloc(count);
+    KernelTransfer taken = kernel_transfer_take(count);
+    unsigned char *buffer = taken.bytes;
     if (!buffer) return -LINUX_ENOMEM;
     void *guest = guest_memory_data(memory, address.value);
     if (writing) memcpy(buffer, guest, count);
@@ -34,7 +41,7 @@ int64_t guest_stream_rw(const GuestMemory *memory, GuestFdResource resource,
         else
             result = -LINUX_EFAULT;
     }
-    free(buffer);
+    kernel_transfer_give(taken);
     return result;
 }
 
@@ -48,7 +55,8 @@ int64_t guest_stream_writev(const GuestMemory *memory, GuestFdResource resource,
         total += vectors[index].length < available ? (size_t)vectors[index].length : available;
     }
     if (!total) return write_nothing(resource, transfer, context);
-    unsigned char *buffer = malloc(total);
+    KernelTransfer taken = kernel_transfer_take(total);
+    unsigned char *buffer = taken.bytes;
     if (!buffer) return -LINUX_ENOMEM;
     size_t used = 0;
     for (size_t index = 0; index < count && used < total; ++index) {
@@ -58,8 +66,21 @@ int64_t guest_stream_writev(const GuestMemory *memory, GuestFdResource resource,
         used += length;
     }
     int64_t result = transfer(context, resource, buffer, used, 1);
-    free(buffer);
+    kernel_transfer_give(taken);
     return result;
+}
+
+int guest_read_held(const GuestMemory *memory, GuestFdResource resource, GuestAddress address, size_t length,
+                    int64_t offset, int64_t *result) {
+    if (!length || !resource.ops || !resource.ops->read_held || !guest_memory_plain_stores(memory)) return 0;
+    size_t writable = guest_memory_prefix(memory, address, length, GUEST_WRITE);
+    if (!writable) return 0;
+    if (!resource.ops->read_held(resource.metadata, guest_memory_data(memory, address.value), writable, offset,
+                                 result))
+        return 0;
+    // A page the backend watches (it translated code there): staged, the copy faults and the
+    // backend sees it.
+    return *result != -LINUX_EFAULT;
 }
 
 int64_t guest_stream_readv(const GuestMemory *memory, GuestFdResource resource, const GuestIOVec *vectors,
@@ -67,13 +88,17 @@ int64_t guest_stream_readv(const GuestMemory *memory, GuestFdResource resource, 
     int64_t result;
     if (resource.ops && resource.ops->read_guest &&
         resource.ops->read_guest(resource.metadata, memory, vectors, count, &result)) return result;
+    // One vector: one host read (several would be as many reads, not one readv).
+    if (count == 1 && guest_read_held(memory, resource, vectors[0].base, (size_t)vectors[0].length, -1, &result))
+        return result;
     size_t bytes = 0, limit = guest_stream_limit(resource);
     for (size_t index = 0; index < count && bytes < limit; ++index) {
         size_t remaining = limit - bytes;
         bytes += vectors[index].length < remaining ? (size_t)vectors[index].length : remaining;
     }
     if (!bytes) return 0;
-    unsigned char *buffer = malloc(bytes);
+    KernelTransfer taken = kernel_transfer_take(bytes);
+    unsigned char *buffer = taken.bytes;
     if (!buffer) return -LINUX_ENOMEM;
     result = transfer(context, resource, buffer, bytes, 0);
     size_t copied = 0;
@@ -86,6 +111,6 @@ int64_t guest_stream_readv(const GuestMemory *memory, GuestFdResource resource, 
         copied += written;
         if (written != length) { result = copied ? (int64_t)copied : -LINUX_EFAULT; break; }
     }
-    free(buffer);
+    kernel_transfer_give(taken);
     return result;
 }

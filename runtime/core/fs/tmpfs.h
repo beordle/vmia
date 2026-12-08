@@ -8,8 +8,8 @@
 // names in directories (entries), and the mounts' roots. They hold no pointers, so that they can
 // live in memory every process of an instance maps (KernelInstanceShared.tmpfs): then one tree
 // serves every process, the fork children and those that started on their own alike, as Linux's
-// tmpfs is the same file system for every process that mounts it (KSCOPE_INSTANCE). A process of
-// its own (a test, a worker without an instance) keeps a store of its own instead.
+// tmpfs is the same file system for every process that mounts it (KSCOPE_INSTANCE). A tmpfs that
+// joins no instance's store (a test's) keeps a store of its own instead.
 //
 // The bytes of a regular file, and a symbolic link's target, are in a host memory object of the
 // node's (core/host_memory.h), which a process maps to read and write and which a guest's
@@ -66,6 +66,7 @@ typedef struct {
     uint8_t memfd;
     uint8_t linkable;        // open(O_TMPFILE) without O_EXCL made it, and no link yet (I_LINKABLE)
     uint8_t shm_allocated;   // a Darwin shared memory object has been sized, even if its size is zero
+    uint8_t sysv;            // a System V shared memory segment's (a memfd too; its label "SYSV%08x")
     KernelObjectId mapping;  // a memfd's shared memory object
     uint64_t ino;            // unique in the store, never reused
     int64_t next_cookie;     // a directory's next getdents position
@@ -169,6 +170,11 @@ int kernel_tmpfs_init(KernelTmpFs *fs);
 // instance whose processes share no memory, or none) it is kernel_tmpfs_init. 0 or a negative
 // Linux errno.
 int kernel_tmpfs_attach(KernelTmpFs *fs, struct Instance *instance, const char *name);
+// Lets go of `fs` (kernel_tmpfs_init's or kernel_tmpfs_attach's): what this process holds of it,
+// and its store when the store is the process's own; an instance's store keeps its files for the
+// other processes. The directory entry cache forgets its names. 0, or -LINUX_EBUSY while a file of
+// it is open in this process, which leaves it as it was. A tmpfs that has none is nothing to do.
+int kernel_tmpfs_destroy(KernelTmpFs *fs);
 
 // The process ends: its open files of `fs` let go of the store's records now, as Linux closes a
 // process's files before its parent can reap it. Its views and handles go with the process.
@@ -190,6 +196,36 @@ int kernel_tmpfs_is_darwin_shm(const GuestFdResource *resource);
 // errno.
 int kernel_tmpfs_text_create(struct Instance *instance, const void *text, size_t size, unsigned flags,
                              int64_t offset, GuestFdResource *out, KernelObjectId *id);
+// ---- System V shared memory (core/ipc/sysvipc.h) ------------------------------------------------
+//
+// A segment's bytes are an unnamed regular file of the instance's "/dev/shm" store (Linux's shm is
+// shmem too), found by no name, which the segment's record holds by its inode number until
+// IPC_RMID; its attaches map it as a memfd is mapped, and the mappings hold it after.
+
+// A new segment's node of `size` bytes, held by the caller: its mount (index in the store), inode
+// number and mapping identity. 0 or a negative errno.
+int kernel_tmpfs_segment_create(struct Instance *instance, uint64_t size, int32_t key, uint32_t *mount, uint64_t *ino,
+                                uint64_t *identity);
+// The caller's hold of the node goes (IPC_RMID).
+void kernel_tmpfs_segment_release(struct Instance *instance, uint32_t mount, uint64_t ino);
+// The node open for shmat to map (read and write, or read only), whoever holds it: -ENOENT once
+// nothing does. The caller closes it (guest_resource_close).
+int kernel_tmpfs_segment_open(struct Instance *instance, uint32_t mount, uint64_t ino, int writable,
+                              GuestFdResource *out);
+// The name of store mount `mount` ("/dev/shm"), or NULL.
+const char *kernel_tmpfs_segment_mount(struct Instance *instance, uint32_t mount);
+// A restore: the node `ino` of the mount named `name`, which the tmpfs's restore brought back, is a
+// segment's again, held by the caller when `hold`; its mount index and identity. 0 or a negative errno.
+int kernel_tmpfs_segment_adopt(struct Instance *instance, const char *name, uint64_t ino, int32_t key, int hold,
+                               uint32_t *mount, uint64_t *identity);
+// The host memory object of a segment's node, holding at least `end` bytes, and the identity its
+// mappings name: what a restore maps an attach of an older snapshot with.
+int kernel_tmpfs_segment_object(struct Instance *instance, uint32_t mount, uint64_t ino, uint64_t end,
+                                int64_t *handle, uint64_t *capacity, uint64_t *identity);
+// Writes `size` bytes at `offset` of a segment's node: an older snapshot's bytes.
+int kernel_tmpfs_segment_write(struct Instance *instance, uint32_t mount, uint64_t ino, const void *bytes,
+                               uint64_t size, uint64_t offset);
+
 struct MmSource;
 typedef int64_t (*KernelTmpfsMap)(void *context, const uint64_t args[6], const struct MmSource *source);
 int64_t kernel_tmpfs_object_map(const GuestFdResource *resource, const uint64_t args[6],

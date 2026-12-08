@@ -87,9 +87,10 @@ int kernel_mount_space_any(struct Instance *instance, KernelMountRecord *out);
 // under KSYS_LOCK_PATH, which may not change the table.
 void kernel_files_sync(struct KernelFiles *files, struct Instance *instance);
 
-// Whether calls that hold `files` only for reading (KSYS_LOCK_PATH) may run beside each other in
-// it: it is up to date with the instance's mount namespace (`instance` NULL: it has none), and
-// every file system mounted in it, a detached one too, is KernelFsOps.concurrent.
-int kernel_files_concurrent(const KernelFiles *files, struct Instance *instance);
+// Whether calls that hold `files` only for reading (KSYS_LOCK_PATH) may resolve paths in it: it is
+// up to date with the instance's mount namespace (`instance` NULL: it has none), which such a call
+// may not bring it to (kernel_files_sync). Which file systems a call may use so is decided by each
+// mount the call reaches (kernel_files_may_use, core/fd/files.h), not here.
+int kernel_files_current(const KernelFiles *files, struct Instance *instance);
 
 #endif

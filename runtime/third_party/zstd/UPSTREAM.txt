@@ -1,0 +1,24 @@
+# Zstandard's decoder, vendored unchanged (refactor/31-cli.md, section 2.1: why vmia carries a
+# decoder rather than call a host program or library). lib/ holds exactly the files upstream's
+# build/single_file_libs/zstddeclib-in.c amalgamates, and the headers they include, copied from the
+# release tarball as they are: never edit them. zstd_decoder.c, beside lib/, is vmia's own and the
+# one compilation unit built of them, with zstddeclib-in.c's settings.
+#
+# To update: fetch the release tarball, check its sha256 against upstream's .sha256 file, copy the
+# same files from its lib/ over these, and update version, sha256 and tree below. tree is the
+# sha256 of "sha256sum" of every file under lib/, sorted by path, as listed from inside lib/:
+#   (cd lib && find . -type f | LC_ALL=C sort | xargs sha256sum) | sha256sum
+component  zstd
+license    BSD-3-Clause LICENSE (upstream offers BSD or GPLv2; vmia takes BSD)
+repository https://github.com/facebook/zstd
+version    1.5.7
+url        https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+sha256     eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
+imported   2026-12-08
+include    lib/zstd.h lib/zstd_errors.h
+include    lib/common/{allocations,bits,bitstream,compiler,cpu,debug,error_private,fse,huf,mem}.h
+include    lib/common/{portability_macros,xxhash,zstd_deps,zstd_internal,zstd_trace}.h
+include    lib/common/{debug,entropy_common,error_private,fse_decompress,xxhash,zstd_common}.c
+include    lib/decompress/{huf_decompress,zstd_ddict,zstd_decompress,zstd_decompress_block}.c
+include    lib/decompress/{zstd_ddict,zstd_decompress_block,zstd_decompress_internal}.h
+tree       98ddd0c863171b253dca6c04942a6eb11e9ff672db9f061b6cae141fbeaa8d3a

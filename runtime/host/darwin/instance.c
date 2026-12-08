@@ -2,6 +2,7 @@
 #include "../posix/ipc.h"
 #include "instance_control.h"
 #include "instance_jobs.h"
+#include "instance_service.h"
 #include "local_namespace.h"
 #include "process.h"
 #include "rootfs.h"
@@ -180,6 +181,49 @@ int instance_stop(const char *control) {
     return transact(control, STOP, NULL, NULL);
 }
 
+int instance_private_start(PrivateInstance *instance, const char *worker, const RootfsConfig *rootfs) {
+    *instance = (PrivateInstance){.supervisor = -1};
+    strcpy(instance->directory, "/private/tmp/elfrun-run.XXXXXX");
+    if (!mkdtemp(instance->directory)) return errno;
+    snprintf(instance->control, sizeof(instance->control), "%s/control", instance->directory);
+    pid_t supervisor = fork();
+    if (supervisor < 0) {
+        int error = errno;
+        rmdir(instance->directory);
+        return error;
+    }
+    if (!supervisor) {
+        const DarwinSerialConfig serial = {0};
+        _exit(instance_serve(worker, rootfs, instance->control, &serial));
+    }
+    instance->supervisor = supervisor;
+    // Ready once its control socket answers; a supervisor that ends first could not start.
+    for (;;) {
+        int fd = darwin_instance_control_socket(instance->control, 0);
+        if (fd >= 0) {
+            close(fd);
+            return 0;
+        }
+        int status;
+        if (waitpid(supervisor, &status, WNOHANG) == supervisor) {
+            instance->supervisor = -1;
+            rmdir(instance->directory);
+            return EIO;
+        }
+        usleep(2000);
+    }
+}
+
+void instance_private_stop(PrivateInstance *instance) {
+    if (instance->supervisor > 0) {
+        if (transact(instance->control, STOP, NULL, NULL)) kill(instance->supervisor, SIGTERM);
+        while (waitpid(instance->supervisor, NULL, 0) < 0 && errno == EINTR) {}
+    }
+    instance->supervisor = -1;
+    unlink(instance->control);
+    rmdir(instance->directory);
+}
+
 int instance_camera(const char *control, int present) {
     return transact(control, present ? CAMERA_ATTACH : CAMERA_DETACH, NULL, NULL);
 }
@@ -216,7 +260,7 @@ static int spawn_member(Member *member, const char *worker, char *const args[], 
     int lifetime[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, lifetime)) return errno;
     pid_t pid;
-    int error = worker_spawn(&pid, worker, args, -1, broker, lifetime[1], image, gate, streams, options);
+    int error = worker_spawn(&pid, worker, args, broker, lifetime[1], image, gate, streams, options);
     close(lifetime[1]);
     if (!error) {
         error = instance_jobs_start(jobs, pid, guest);
@@ -360,47 +404,56 @@ static void terminate_members(Member *members) {
     }
 }
 
-static int serve_instance(const char *worker, const char *rootfs, const char *home, const char *path,
-                          const DarwinSerialConfig *serial, int external_darwin_root, int boot_darwin) {
+// The supervisor's egress setting, for the service's dials: ELFRUN_EGRESS, or the desktop's
+// VMIA_PROXY, whose socks5h:// is socks5:// here (darwin_guest.c reads it the same way).
+static const char *supervisor_egress(char *desktop, size_t capacity) {
+    const char *setting = getenv("ELFRUN_EGRESS");
+    const char *proxy = getenv("VMIA_PROXY");
+    if (setting || !proxy || strlen(proxy) >= capacity) return setting;
+    strcpy(desktop, proxy);
+    if (!strncmp(desktop, "socks5h://", 10)) memmove(desktop + 6, desktop + 7, strlen(desktop + 7) + 1);
+    return desktop;
+}
+
+// The supervisor: the instance's service (instance_service.h) in this process, and the workers it
+// starts as the instance's members, each a host process of its own.
+static int serve_instance(const char *worker, const RootfsConfig *rootfs, const char *path,
+                          const DarwinSerialConfig *serial) {
+    int boot_darwin = rootfs->boot_darwin;
+    int external_darwin_root = rootfs->external_darwin_root;
     int streams[] = {-1, -1, -1};
     if (boot_darwin)
         for (int fd = 0; fd < 3; ++fd)
             if (fcntl(fd, F_GETFD) >= 0) streams[fd] = fd;
-    Rootfs root;
-    if (boot_darwin ? rootfs_boot_darwin(&root, rootfs) :
-        rootfs_init(&root, rootfs, home, 1, getenv("ELFRUN_INSTANCE_TMP")))
-        return failure("open instance mounts", errno);
-    if (external_darwin_root && !root.mounts[ROOT_UPPER_MOUNT].present) {
-        rootfs_destroy(&root);
+    InstanceService service;
+    char desktop[600];
+    int error = instance_service_init(&service, rootfs, boot_darwin ? NULL : getenv("ELFRUN_INSTANCE_TMP"), NULL, 0,
+                                      serial, supervisor_egress(desktop, sizeof(desktop)));
+    if (error) return failure("start the instance's service", error);
+    if (external_darwin_root && !service.root.mounts[ROOT_UPPER_MOUNT].present) {
+        instance_service_destroy(&service);
         return failure("external Darwin root requires the ELFRUN_ROOT_UPPER overlay", EINVAL);
     }
-    LocalNamespace local;
-    int broker[2] = {-1, -1}, control = -1, stop = -1;
-    InstanceJobs jobs = {.events = -1, .shared_fd = -1};
-    int local_ready = !local_namespace_init(&local);
-    int error = local_ready ? 0 : errno;
-    if (!error) {
-        const char *wl_sock = getenv("ELFRUN_WAYLAND_SOCK");
-        if (wl_sock && *wl_sock) {
-            (void)local_namespace_expose(&local, "/tmp/wayland-0", wl_sock);
-            (void)local_namespace_expose(&local, "/run/user/0/wayland-0", wl_sock);
-            (void)local_namespace_expose(&local, "/run/user/1000/wayland-0", wl_sock);
-            const char *gpu_sock = getenv("ELFRUN_VIRGL_SOCK");
-            const char *tray_sock = getenv("ELFRUN_TRAY_SOCK");
-            if (gpu_sock && *gpu_sock)
-                error = local_namespace_expose(&local, "/tmp/vmia-virgl", gpu_sock);
-            if (!error && tray_sock && *tray_sock)
-                error = local_namespace_expose(&local, "/tmp/vmia-tray", tray_sock);
-        }
-    }
-    if (!error) {
-        unsigned sandbox_schema = rootfs_darwin_sandbox_schema(&root);
-        error = instance_jobs_init(&jobs, boot_darwin, external_darwin_root, sandbox_schema);
+    unsigned sandbox_schema = rootfs_darwin_sandbox_schema(&service.root);
+    if (boot_darwin || external_darwin_root || sandbox_schema) {
+        error = instance_jobs_configure_darwin(&service.jobs, boot_darwin, external_darwin_root, sandbox_schema);
         if (getenv("ELFRUN_TRACE"))
             fprintf(stderr, "elfrun Darwin Sandbox schema=%u\n", sandbox_schema);
     }
-    jobs.serial = serial;
-    if (!error && socketpair(AF_UNIX, SOCK_DGRAM, 0, broker)) error = errno;
+    int control = -1, stop = -1;
+    const char *wl_sock = getenv("ELFRUN_WAYLAND_SOCK");
+    if (!error && wl_sock && *wl_sock) {
+        LocalNamespace *local = &service.local;
+        (void)local_namespace_expose(local, "/tmp/wayland-0", wl_sock);
+        (void)local_namespace_expose(local, "/run/user/0/wayland-0", wl_sock);
+        (void)local_namespace_expose(local, "/run/user/1000/wayland-0", wl_sock);
+        const char *gpu_sock = getenv("ELFRUN_VIRGL_SOCK");
+        const char *tray_sock = getenv("ELFRUN_TRAY_SOCK");
+        if (gpu_sock && *gpu_sock)
+            error = local_namespace_expose(local, "/tmp/vmia-virgl", gpu_sock);
+        if (!error && tray_sock && *tray_sock)
+            error = local_namespace_expose(local, "/tmp/vmia-tray", tray_sock);
+    }
     struct sigaction stop_signal = {.sa_handler = interrupt}, child_signal = {.sa_handler = SIG_DFL};
     if (!error && (sigaction(SIGINT, &stop_signal, NULL) || sigaction(SIGTERM, &stop_signal, NULL) ||
                    sigaction(SIGCHLD, &child_signal, NULL))) error = errno;
@@ -408,16 +461,18 @@ static int serve_instance(const char *worker, const char *rootfs, const char *ho
     Member members[MEMBER_LIMIT] = {0};
     if (!error && boot_darwin && !interrupted) {
         char *args[] = {(char *)worker, "/sbin/launchd", NULL};
-        error = spawn_member(&members[0], worker, args, broker[1], -1, -1, -1, streams,
-                             worker_options() | WORKER_DARWIN_INIT, 0, &jobs);
+        error = spawn_member(&members[0], worker, args, service.broker[1], -1, -1, -1, streams,
+                             worker_options() | WORKER_DARWIN_INIT, 0, &service.jobs);
     }
     int boot_status = -1;
+    static struct pollfd pollers[2 + KERNEL_DIALS];
     while (!error && !interrupted && stop < 0 && boot_status < 0) {
-        struct pollfd pollers[] = {{control, POLLIN, 0}, {broker[0], POLLIN, 0}};
-        if (poll(pollers, 2, 20) < 0 && errno != EINTR) { error = errno; break; }
-        instance_jobs_reap(&jobs);
-        if (pollers[1].revents & POLLIN) rootfs_serve(&root, broker[0], &local, &jobs);
-        if (pollers[0].revents & POLLIN) request_member(control, worker, broker[1], members, &stop, &jobs);
+        pollers[0] = (struct pollfd){control, POLLIN, 0};
+        size_t count = instance_service_waits(&service, pollers + 1, 1 + KERNEL_DIALS);
+        if (poll(pollers, (nfds_t)(1 + count), 20) < 0 && errno != EINTR) { error = errno; break; }
+        instance_service_step(&service, pollers + 1, count);
+        if (pollers[0].revents & POLLIN)
+            request_member(control, worker, service.broker[1], members, &stop, &service.jobs);
         for (size_t i = 0; i < MEMBER_LIMIT; ++i) {
             int code = reap_finished(&members[i]);
             if (boot_darwin && i == 0) boot_status = code;
@@ -425,12 +480,8 @@ static int serve_instance(const char *worker, const char *rootfs, const char *ho
     }
     if (control >= 0) close(control);
     terminate_members(members);
-    instance_jobs_destroy(&jobs);
     if (control >= 0) unlink(path);
-    if (broker[0] >= 0) close(broker[0]);
-    if (broker[1] >= 0) close(broker[1]);
-    if (local_ready) local_namespace_destroy(&local);
-    rootfs_destroy(&root);
+    instance_service_destroy(&service);
     reply_and_close(stop, error, 0);
     if (error) return failure("serve instance", error);
     if (boot_darwin && stop < 0) return boot_status >= 0 ? boot_status : 128 + interrupted;
@@ -438,10 +489,11 @@ static int serve_instance(const char *worker, const char *rootfs, const char *ho
 }
 
 int instance_boot_darwin(const char *worker, const char *rootfs, const char *control) {
-    return serve_instance(worker, rootfs, NULL, control, NULL, 1, 1);
+    RootfsConfig config = {.root = rootfs, .boot_darwin = 1, .external_darwin_root = 1};
+    return serve_instance(worker, &config, control, NULL);
 }
 
-int instance_serve(const char *worker, const char *rootfs, const char *home, const char *path,
-                   const DarwinSerialConfig *serial, int external_darwin_root) {
-    return serve_instance(worker, rootfs, home, path, serial, external_darwin_root, 0);
+int instance_serve(const char *worker, const RootfsConfig *rootfs, const char *path,
+                   const DarwinSerialConfig *serial) {
+    return serve_instance(worker, rootfs, path, serial);
 }

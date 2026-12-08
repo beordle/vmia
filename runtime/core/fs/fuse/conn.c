@@ -1,7 +1,7 @@
 // A FUSE connection (core/fs/fuse/conn.h).
 
 #include "conn.h"
-#include "../../errno_map.h"
+#include "../../linux_errno.h"
 #include "core/instance/instance.h"
 #include "core/task/sys_cred.h"
 #include "core/task/task.h"

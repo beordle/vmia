@@ -34,6 +34,15 @@ typedef struct {
     uint16_t port;
 } KernelNetSockaddr;
 
+// A guest peer, or a datagram's source, as the guest sees it: reached through egress, it can
+// differ from the native socket's peer.
+typedef struct {
+    KernelNetSockaddr address;
+    uint32_t flow, scope;
+    uint8_t family; // guest AF_INET or AF_INET6, 0 while disconnected
+    uint8_t direct; // a datagram's native socket is connected to this peer
+} KernelSocketPeer;
+
 KernelNetAddress kernel_net_ipv4(const uint8_t ip[4]);
 int kernel_net_is_ipv4(const KernelNetAddress *address);
 int kernel_net_address_equal(const KernelNetAddress *a, const KernelNetAddress *b);

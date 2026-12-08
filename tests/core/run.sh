@@ -26,14 +26,16 @@ out=$(CDPATH= cd -- "$out" && pwd)
 # shellcheck disable=SC2046 # "-I DIR" pairs; paths contain no spaces
 # shellcheck disable=SC2086 # CFLAGS is a list of words
 set -- -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -UNDEBUG ${CFLAGS:-} \
-    -I "$runtime" -I "$runtime/core" -I "$here" $(runtime_cflags "$runtime" host-linux)
+    -I "$runtime" -I "$runtime/core" -I "$here" $(runtime_cflags "$runtime" host-linux fetch)
 
 # The library and the tests compile many at once, through the shared cache of objects
 # (tools/objects.sh); the tests then run one by one.
 . "$runtime/tools/objects.sh"
 objects_init "$runtime"
 # Every file of core/ and abi/, on purpose not a target's: all of them must build.
-sources="$(find "$runtime/core" "$runtime/abi" -type f -name '*.c' | LC_ALL=C sort) $(runtime_sources "$runtime" host-linux)"
+# And the archive and fetch sections (core/util/archive.h, core/fetch/fetch.h), whose zstd and
+# Mbed TLS lie outside core/, with Linux's part of fetching: once each.
+sources="$({ find "$runtime/core" "$runtime/abi" -type f -name '*.c'; runtime_sources "$runtime" host-linux archive fetch fetch-linux | tr ' ' '\n'; } | grep . | LC_ALL=C sort -u | tr '\n' ' ')"
 # shellcheck disable=SC2086 # one path per word; paths contain no spaces
 if ! objects=$(objects_compile "$out/obj" "$cc" "$@" -- $sources); then
     # shellcheck disable=SC2086
@@ -54,7 +56,8 @@ for test in $tests; do
     object=$(objects_name "$out/tests" "$test")
     rm -f "$out/$name" "$out/$name.build.failed"
     if [ -f "$object" ]; then
-        { "$cc" "$object" "$out/libcore.a" -lpthread -o "$out/$name" || : >"$out/$name.build.failed"; } >"$out/$name.build.log" 2>&1 &
+        # shellcheck disable=SC2086 # CFLAGS reaches the link too: a sanitizer needs its runtime
+        { "$cc" ${CFLAGS:-} "$object" "$out/libcore.a" -lpthread -o "$out/$name" || : >"$out/$name.build.failed"; } >"$out/$name.build.log" 2>&1 &
     else
         cp "${object%.o}.log" "$out/$name.build.log"
         : >"$out/$name.build.failed"

@@ -19,12 +19,17 @@
 #include "../../core/guest.h"
 #include "../../core/host_sync.h"
 #include "core/mm/mm.h"
+#include "core/mm/guest_window.h"
 
 typedef struct {
     GuestMemory memory;
     uint64_t low, high, shared_low;
     uint64_t brk_start, brk;
     KernelRwLock *lock;
+    // A space in a guest window (arch/window.h; core/mm/guest_window.h; linux_memory_init_window,
+    // linux_memory_init_chunked): guest address g is at its host address there (window.view). Without
+    // one guest addresses are host addresses.
+    GuestWindowTables window;
 } LinuxAddressSpace;
 
 // An empty space with the guest's pages of `page_size` bytes (GuestAbi.page_size) and the window
@@ -32,6 +37,23 @@ typedef struct {
 // KernelLocks.mm) guarding it.
 void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low, uint64_t high, uint64_t shared_low,
                        KernelRwLock *lock);
+
+// An empty space in a guest window of `size` bytes (arch/window.h), which this reserves, aligned to
+// GUEST_WINDOW_ALIGN: the guest's alone, from `low` up, everything the guest leaves to the kernel
+// placed inside it (MmSpace.use_window_arena), its memory reached through GuestMemory's fixed range,
+// which covers it. Host mappings are made at window.base + the guest's addresses
+// (host/linux/window_memory.c). 0, or a negative Linux errno.
+int linux_memory_init_window(LinuxAddressSpace *space, size_t page_size, uint64_t low, uint64_t size,
+                             KernelRwLock *lock);
+// An empty space in a chunked guest window (arch/window.h) of chunks of 2^shift bytes: the guest's
+// whole address space ([low, 2^GUEST_WINDOW_ADDRESS_BITS)), with what the kernel places in [low,
+// arena), whose chunks the host holds in one piece from the start; every other chunk gets a host
+// slot of its own as the guest first maps in it (host/linux/window_memory.c). 0, or a negative
+// Linux errno.
+int linux_memory_init_chunked(LinuxAddressSpace *space, size_t page_size, uint64_t low, uint64_t arena,
+                              unsigned shift, KernelRwLock *lock);
+// The host's side of core/mm/mm.h for a space in a window (window_memory.c).
+extern const MmHost linux_window_host;
 
 // For readers that do not hold the process lock. Writers (the functions below) must not be
 // called while holding it.
@@ -52,6 +74,10 @@ uint64_t linux_memory_brk(LinuxAddressSpace *space, uint64_t request);
 
 // Unmaps all guest memory, for execve.
 void linux_memory_reset(LinuxAddressSpace *space);
+// A space in a guest window whose guest process ended while its host process goes on: unmaps all
+// guest memory, gives back the region list, and closes the window: kept for the next guest process
+// (guest_window_close), or given back (guest_window_destroy) where something stayed mapped.
+void linux_memory_destroy(LinuxAddressSpace *space);
 
 // Whether the guest has a shared mapping (MAP_SHARED), the only memory other processes can see.
 int linux_memory_shared(const LinuxAddressSpace *space);
@@ -70,8 +96,11 @@ int64_t linux_memory_reserve(LinuxAddressSpace *space, uint64_t start, uint64_t 
 // restore). The caller holds the process lock, and no other thread runs.
 MmSpace linux_memory_view(LinuxAddressSpace *space);
 
-// Snapshots (KernelSnapshotSave.untouched): marks the pages of [start, start + size) that this
-// process has never touched (neither present nor swapped out, /proc/self/pagemap). 0 or -errno.
-int linux_memory_untouched(uint64_t start, uint64_t size, unsigned char *map);
+// Snapshots (KernelSnapshotSave.untouched): marks the pages of the space's [start, start + size) that
+// this process has never touched (neither present nor swapped out, /proc/self/pagemap). 0 or -errno.
+int linux_memory_untouched(const LinuxAddressSpace *space, uint64_t start, uint64_t size, unsigned char *map);
+// MmHost.unwritten: the same, and also the pages present that are the file's own (pagemap's bit 61),
+// of a private file mapping: the pages that read what the file holds.
+int linux_memory_unwritten(const LinuxAddressSpace *space, uint64_t start, uint64_t size, unsigned char *map);
 
 #endif

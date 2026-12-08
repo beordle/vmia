@@ -2,7 +2,7 @@
 // identity"): the same addresses through each of the ways the kernel tells them.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "net/identity.h"
 
 #include <stdlib.h>
@@ -80,11 +80,11 @@ static void check_sockaddr(void) {
 }
 
 static void check_files(void) {
-    CHECK(rendered(KERNEL_NET_ETC_HOSTNAME, "elfrun\n"));
-    CHECK(rendered(KERNEL_NET_PROC_HOSTNAME, "elfrun\n"));
+    CHECK(rendered(KERNEL_NET_ETC_HOSTNAME, "vmia\n"));
+    CHECK(rendered(KERNEL_NET_PROC_HOSTNAME, "vmia\n"));
     CHECK(rendered(KERNEL_NET_PROC_DOMAINNAME, "(none)\n"));
     CHECK(rendered(KERNEL_NET_ETC_HOSTS,
-                   "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n10.0.2.15\telfrun\n"));
+                   "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n10.0.2.15\tvmia\n"));
     CHECK(rendered(KERNEL_NET_ETC_RESOLV_CONF, "nameserver 8.8.8.8\nnameserver 1.1.1.1\n"));
     // The default route through the gateway, and eth0's subnet, in /proc/net/route's byte order.
     CHECK(has_line(KERNEL_NET_PROC_ROUTE, "\neth0\t00000000\t0202000A\t0003\t0\t0\t0\t00000000\t"));

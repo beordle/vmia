@@ -1,7 +1,7 @@
 #include "children.h"
 #include "signals.h"
 #include "threads.h"
-#include "../../core/errno_map.h"
+#include "host/win32/errno_map.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -13,7 +13,7 @@ static struct {
 } children;
 
 static void changed_name(int64_t host, wchar_t name[WINDOWS_OBJECT_NAME_CHARS]) {
-    windows_object_name(name, L"elfrun-children-%lld", (long long)host);
+    windows_object_name(name, L"vmia-children-%lld", (long long)host);
 }
 
 // ---- The table's host part (KernelProcessTableHost) ---------------------------------------------
@@ -42,9 +42,9 @@ static int wait_children(void *context, KernelTask *task, _Atomic uint32_t *even
     return woken == -LINUX_EINTR ? woken : 0;
 }
 
+// The table holds the signal (core/instance/process_table.h, notify): this wakes the waits.
 static void notify_parent(void *context, const KernelPidNotice *notice) {
     (void)context;
-    if (notice->signal) windows_signal_post_to(notice->host, &notice->info);
     wchar_t name[WINDOWS_OBJECT_NAME_CHARS];
     changed_name(notice->host, name);
     HANDLE changed = OpenEventW(EVENT_MODIFY_STATE, FALSE, name);
@@ -53,24 +53,12 @@ static void notify_parent(void *context, const KernelPidNotice *notice) {
     CloseHandle(changed);
 }
 
-// A child's SIGCHLD went to this process's mailbox before the child became waitable: a wait that
-// returns the child posts it first, as Linux has it pending by then. Without what the system call
-// holds, as the mailbox's thread posts.
-static void receive_signals(void *context) {
-    (void)context;
-    const KernelBlockHooks *block = &children.block;
-    if (block->unlock_before_sleep) block->unlock_before_sleep(block->ctx);
-    windows_signals_receive();
-    if (block->lock_after_sleep) block->lock_after_sleep(block->ctx);
-}
-
 static const KernelProcessTableHost table_host = {
-    .yield = yield_host, .alive = host_alive, .wait = wait_children, .notify = notify_parent,
-    .receive = receive_signals, .post_signal = windows_signal_post_resolved};
+    .yield = yield_host, .alive = host_alive, .wait = wait_children, .notify = notify_parent};
 
 const KernelProcessTableHost *windows_process_table_host(void) { return &table_host; }
 
-static int commit_pipe_payload(void *bytes, size_t size) {
+static int commit_reserved(void *bytes, size_t size) {
     return VirtualAlloc(bytes, size, MEM_COMMIT, PAGE_READWRITE) ? 0 : -LINUX_ENOMEM;
 }
 
@@ -83,7 +71,7 @@ int windows_process_table_open(KernelLocalInstance *local, void *section, const 
     changed_name(GetCurrentProcessId(), name);
     if (!(children.changed = CreateEventW(NULL, TRUE, FALSE, name))) return -LINUX_ENOMEM;
     int error = kernel_local_instance_init(local, shared, 0, &table_host, kernel_wake_host(), NULL);
-    if (!error) local->instance.commit_pipe_payload = commit_pipe_payload;
+    if (!error) local->instance.commit_reserved = commit_reserved;
     return error;
 }
 

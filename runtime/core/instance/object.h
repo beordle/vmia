@@ -48,11 +48,13 @@ enum {
     KERNEL_OBJECT_EVENT = 6, // an eventfd, timerfd or epoll description, indexed in KernelSharedEvents
     KERNEL_OBJECT_FIFO_END = 7, // a pipe end's open description, indexed in KernelSharedFifos
     KERNEL_OBJECT_TMPFS_FIFO_END = 8, // a FIFO end with tmpfs inode and name references
-    KERNEL_OBJECT_IMAGE = 9, // a program image (core/mm/image.h): key[0] and key[1] are its slot and
+    KERNEL_OBJECT_IMAGE = 9, // a program image (core/task/image.h): key[0] and key[1] are its slot and
                              // the slot's generation; a private mapping's pages started as it
     KERNEL_OBJECT_NETLINK = 10, // a netlink socket's open description, indexed in KernelNetlinkShared
-    KERNEL_OBJECT_DARWIN_SURFACE = 11, // key[0] is the broker's backing hold, key[1] its allocated size
-    KERNEL_OBJECT_DARWIN_MEMORY = 12, // the same key for a shareable anonymous Mach mapping
+    KERNEL_OBJECT_HOST_FIFO_END = 11, // a FIFO end of a marker file in a host directory (core/fs/hostfs.h)
+    KERNEL_OBJECT_PTY_END = 12, // a pseudo-terminal end's open description, indexed in KernelPtyArea (core/tty/pty.h)
+    KERNEL_OBJECT_DARWIN_SURFACE = 13, // key[0] is the broker's backing hold, key[1] its allocated size
+    KERNEL_OBJECT_DARWIN_MEMORY = 14, // the same key for a shareable anonymous Mach mapping
 };
 
 typedef struct {
@@ -68,6 +70,9 @@ typedef struct {
     _Atomic uint32_t lock;
     _Atomic uint32_t flags;
     _Atomic uint64_t identity;
+    // Where its readers are, for such a file that has a position (/proc/PID/mem): one for the
+    // description, as Linux's f_pos, whichever process moves it.
+    _Atomic uint64_t position;
 } KernelDescriptionStatus;
 
 typedef struct {
@@ -92,6 +97,10 @@ typedef struct {
     uint8_t opened;    // the process owns this object independently of its receipts
     uint8_t writable_mapping; // at least one view of this tmpfs inode may be writable
     uint8_t local_only;       // this process has private state for the object
+    // System V shared memory attaches (core/ipc/sysvipc.h) among this process's mappings of the
+    // object: shm_nattch is the sum over its holds. A fork child's hold starts with its parent's;
+    // they go with the hold (the last mapping unmapped, an exec, the process's end).
+    uint32_t attaches;
 } KernelObjectHold;
 
 // In the instance's shared memory (core/instance/instance.h). Formatted by kernel_object_table_format.
@@ -105,10 +114,22 @@ typedef struct {
     KernelObjectHold holds[KERNEL_OBJECT_HOLDS];
 } KernelObjectTable;
 
-// A process's view of the table: which process it is and whose lock words it takes.
+// Which of the host process's guest memories map which object (kernel_objects_listed): a host
+// process that runs several guest processes (refactor/22-single-process.md, section 15) holds an
+// object for all of them, and lets go of it once none maps it any more.
+typedef struct {
+    const GuestMemory *memory;
+    KernelObjectId id;
+} KernelObjectMapping;
+
+// A process's view of the table: which process it is and whose lock words it takes; and, the host
+// process's own, which of its memories map which object, under a spin lock.
 typedef struct KernelObjects {
     KernelObjectTable *table;
     KernelProcessTable *processes;
+    KernelObjectMapping *mappings;
+    size_t mapping_count, mapping_capacity;
+    _Atomic int mappings_lock;
 } KernelObjects;
 
 void kernel_object_table_format(KernelObjectTable *table);
@@ -176,7 +197,19 @@ int kernel_objects_fork(const GuestMemory *memory, int32_t child, int undo);
 void kernel_objects_forget(GuestMemory *memory);
 // Records the access capability of a newly installed shared view.
 void kernel_object_mapping_added(const GuestMemory *memory, KernelObjectId id, unsigned permissions);
-// Refreshes the mapping's capabilities after an unmap, or drops the process hold when no region names it.
+// Refreshes the mapping's capabilities after an unmap, or drops the process hold when no region names
+// it, of `memory` or of another memory of the host process (kernel_objects_listed).
 void kernel_objects_unlisted(GuestMemory *memory, KernelObjectId id);
+// A region of `memory` names `id` now, where none did before (core/mm/mm.c records it): the host
+// process keeps its hold until no memory of its own names it (kernel_objects_unlisted).
+void kernel_objects_listed(const GuestMemory *memory, KernelObjectId id);
+// This process's hold of `id` counts `delta` more System V attaches (shmat 1, shmdt -1). Nothing
+// when it holds no such object.
+void kernel_object_attach(KernelObjects *view, KernelObjectId id, int delta);
+// Process `from`'s holds are process `to`'s: what a restore held before it knew the pid the
+// snapshot gives the process (core/snapshot/snapshot.c, restore_process_table).
+void kernel_objects_rename_holder(KernelObjects *view, int32_t from, int32_t to);
+// The System V attaches of `id` in every process (shm_nattch).
+uint64_t kernel_object_attaches(KernelObjects *view, KernelObjectId id);
 
 #endif

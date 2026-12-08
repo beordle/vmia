@@ -1,0 +1,29 @@
+# Mbed TLS, the TLS client vmia fetches over HTTPS with (refactor/34-fetch.md: why vmia carries
+# one rather than call a host program or library). Vendored unchanged: never edit a file under
+# include/ or library/.
+#
+# include/ is upstream's include/ whole, but for include/mbedtls/mbedtls_config.h, upstream's
+# default settings, which is left out on purpose: build_info.h then finds vmia's settings,
+# vmia/mbedtls/mbedtls_config.h, through the include path sources.txt gives the [tls] section.
+# Every unit that includes an Mbed TLS header so sees the same settings, and a build that found
+# upstream's instead fails (core/fetch/tls.c checks VMIA_MBEDTLS_CONFIG_H).
+#
+# library/ holds the units that compile to something with vmia's settings, and the headers they
+# include. Unlike zstd's, these are compiled one by one (sources.txt, section [tls]): upstream's
+# units share names of static functions, so they cannot be one unit.
+#
+# To update: fetch the tag below (or the release tarball, checked against upstream's sha256), copy
+# include/ over include/ (and delete include/mbedtls/mbedtls_config.h again), copy the same
+# library/ files over these, compile every unit of the [tls] section with vmia's settings for each
+# host (tools/check_build.sh) to see whether one became empty or a new one is needed, and update
+# version, commit and tree below. tree is the sha256 of "sha256sum" of every file under include/
+# and library/, sorted by path, as listed from this directory:
+#   (find include library -type f | LC_ALL=C sort | xargs sha256sum) | sha256sum
+component  Mbed TLS
+license    Apache-2.0 LICENSE (upstream offers Apache-2.0 or GPL-2.0-or-later; vmia takes Apache-2.0)
+repository https://github.com/Mbed-TLS/mbedtls
+version    3.6.8 (the 3.6 long-term support branch)
+tag        v3.6.8
+commit     82e69999f91126589a28b70dd75b69fbcabe2711
+imported   2026-12-08
+tree       afecc6681f4fe50f06845e7dccfbacf13dca41bf9829456d7a7fe90df602e4fb

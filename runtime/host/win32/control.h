@@ -1,61 +1,90 @@
 #ifndef ELF_RUNTIME_WINDOWS_CONTROL_H
 #define ELF_RUNTIME_WINDOWS_CONTROL_H
 
-// A Windows worker's control channel (refactor/11-snapshot.md): what the Linux worker's
-// ELFRUN_CONTROL FIFO is, over a named pipe \\.\pipe\NAME. The launcher makes the pipe
-// (`elfrun run --control NAME`) and hands its server end to the worker, which answers one client
-// at a time on a thread of its own. A client (`elfrun control NAME COMMAND [FILE]`) connects, writes
-// one command line and reads the result. The CLI commands:
+// The Windows transport of an instance's control channel (core/instance/control.h): a named pipe
+// that only this user's processes on this machine can connect to, and a record file
+// STATE_DIR\run\NAME that says the name is taken and by which process. The pipe's own name is made
+// of the state directory and the instance's name, so that two state directories keep their
+// instances apart.
 //
-//   snapshot        the reply is the snapshot of the running process, which then goes on
-//   snapshot-exit   the process ends with status 0 after publication is confirmed
-//   camera-attach   attach the instance's virtual camera
-//   camera-detach   detach the instance's virtual camera
-//   audio-attach    attach the launcher's playback and capture endpoints
-//   audio-detach    detach both audio endpoints while keeping the guest streams open
-//   audio-select    select the host output or input used by the instance
+// The name and the endpoint are the launcher's, which is the instance's broker
+// (refactor/31-cli.md, section 5), as they are the broker's on Linux: it takes the name before
+// the instance has a process (`vmia run --name NAME`), answers each client on a thread of its
+// own, and ends the instance itself for `stop`, whatever the guest is doing. Every other command
+// needs the guest stopped or the instance's devices, which the instance's first worker has: the
+// launcher gives the worker its end of the client's connection (DuplicateHandle) and the command
+// line, down a pipe the worker was started with, and the worker answers the client.
 //
-// The worker never opens a host path, which a sandboxed worker cannot: the snapshot comes back
-// through the pipe, and the client writes it to a temporary sibling and renames it to FILE once
-// it is whole, as the Linux worker does. A reply is a run of frames, each u8 kind, u32 length
-// (little-endian) and that many bytes: CONTROL_DATA frames hold the snapshot, and the last frame
-// is CONTROL_DONE (no bytes) or CONTROL_FAILED (why, as text). For snapshot-exit-commit the
-// worker remains frozen after CONTROL_DONE. The client sends 'c' after syncing and publishing
-// FILE. The worker acknowledges it with 'a' and ends. Disconnect or timeout before 'c' thaws it.
-// The old unconfirmed snapshot-exit wire command is refused.
+// exec's standard streams travel as the client's handles: after the line `exec` the client sends
+// the values its three handles have in it (eight bytes each, little-endian; 0 for none), then the
+// request's frame. The launcher, which reads the line, takes the values too and duplicates the
+// handles from the client, whom the pipe names (GetNamedPipeClientProcessId), into the worker, as
+// it duplicates the connection: that is the transport's SCM_RIGHTS.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include "core/instance/control.h"
+#include "core/instance/launch.h"
+#include "core/instance/process_table.h"
+
 #include <stddef.h>
-#include <stdbool.h>
+#include <stdint.h>
 
-// What the worker does for the channel.
+// A name an instance holds.
 typedef struct {
-    // Freezes the process and writes its whole snapshot through `emit` (core/snapshot/snapshot.h's
-    // SnapshotWriter.emit). Returns 0, or a negative Linux errno with why in `message`. The
-    // process stays frozen until `resume`.
-    int (*take)(int (*emit)(void *context, const void *data, size_t size), void *context, char *message,
-                size_t capacity);
-    // Lets the process go on; with `end` (the client authorized exit after publication), ends it
-    // instead, with status 0.
-    void (*resume)(int end);
-    int (*camera)(bool present);
-    int (*audio)(bool attached);
-    int (*select_audio)(bool input, const char *id);
-} WindowsControlHost;
+    HANDLE pipe;   // the pipe's server end that waits for the next client; INVALID_HANDLE_VALUE: no name
+    HANDLE record; // the record file, which Windows deletes when this closes
+    wchar_t path[1024]; // the pipe's name, for the server ends of further clients
+} WindowsControlName;
 
-// In the launcher: the server end of a new pipe \\.\pipe\`name`, inheritable, which only this
-// user's processes on this machine can connect to. NULL, with the Windows error in *error.
-HANDLE windows_control_create(const wchar_t *name, DWORD *error);
+// In the launcher: takes the name. Returns 0, or -1 with a line in `message`: another running
+// instance has the name, or the state directory cannot be used.
+int windows_control_listen(const char *state_dir, const char *name, WindowsControlName *taken, char *message,
+                           size_t capacity);
+// Gives the name back.
+void windows_control_release(WindowsControlName *taken);
 
-// In the worker: answers the commands that come on `pipe`, on a thread of its own, which takes
-// the pipe. 0, or -1 when the thread cannot start.
-int windows_control_start(HANDLE pipe, const WindowsControlHost *host);
+// In the launcher: the pipe commands are handed to the worker on. `take` is the worker's end,
+// which it inherits; `give` stays. 0, or -1.
+int windows_control_hand_pipe(HANDLE *take, HANDLE *give);
+// In the launcher, once the instance's first worker runs: answers the clients of `taken`, which
+// must stay. `stop` ends the instance; the rest goes to `worker`, a handle of that process, down
+// `give`. 0, or -1 when the thread cannot start.
+int windows_control_serve(WindowsControlName *taken, HANDLE worker, HANDLE give, void (*stop)(void));
 
-// Sends a command to the worker, and writes the reply to `file` for snapshot commands.
-// Returns 0, 1 if the worker rejects the command, or 125 if the channel fails.
-int windows_control_command(const wchar_t *name, const wchar_t *command, const wchar_t *file);
-int windows_control_select_audio(const wchar_t *name, const wchar_t *direction, const wchar_t *id);
+// In the worker, for ControlHost.exec: what starts the worker of vmia exec's guest process `pid`,
+// whose pid is reserved, from `request` (ControlExec's bytes), with `streams` (inheritable; NULL for
+// none) as its standard input, output and error. 0 with the new process's handle in *process
+// (SYNCHRONIZE and PROCESS_QUERY_LIMITED_INFORMATION at least), or a negative Linux errno.
+typedef int (*WindowsControlSpawn)(int32_t pid, const void *request, size_t size, HANDLE streams[3], HANDLE *process);
+
+// In the worker: ControlHost.exec on the stream of the command being answered, for the instance
+// whose process table is `table`. Takes the request and the streams that came with it, reserves the
+// process's pid (kernel_process_admit_outside) and has `spawn` start it. A thread of its own then
+// waits for that process, whatever ends it, and answers the client with its wait status
+// (kernel_control_exited, windows_wait_status). 0 once it runs; otherwise a negative Linux errno
+// with why in `message`, and no process.
+int windows_control_exec(const ControlStream *stream, KernelProcessTable *table, WindowsControlSpawn spawn,
+                         char *message, size_t capacity);
+
+// In the worker: answers the commands the launcher hands it on `take`
+// (kernel_control_serve_command), on a thread of its own. 0, or -1 when the thread cannot start.
+int windows_control_start(HANDLE take, const ControlHost *host);
+// In the worker, on that thread, before the process ends because the command said so: waits until
+// the client has read what was answered, which is lost with the process otherwise.
+void windows_control_flush(void);
+
+// instance_list and instance_request (core/instance/launch.h).
+int windows_control_list(const char *state_dir, void (*each)(void *context, const InstanceListed *listed),
+                         void *context);
+int windows_control_request(const char *state_dir, const char *name, const char *command, const char *file,
+                            char *message, size_t capacity);
+// In a client: sends exec and `request` (ControlExec's bytes) with `streams`, this process's handles
+// (NULL for none), to the instance `name` of `state_dir`, and waits for the process to end
+// (kernel_control_exec_wait): CONTROL_OK with its wait status in *status, else CONTROL_REJECTED or
+// CONTROL_BROKEN with why in `message`.
+int windows_control_exec_request(const char *state_dir, const char *name, const void *request, size_t size,
+                                 HANDLE streams[3], int32_t *status, char *message, size_t capacity);
 
 #endif

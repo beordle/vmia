@@ -2,11 +2,11 @@
 #include "fixed_native.h"
 #include "darwin_guest.h"
 #include "shared_cache.h"
-#include "checkpoint_memory.h"
+#include "darwin_guest.h"
 #include "darwin_file.h"
 #include "proxy_fs.h"
 #include "abi/darwin/wire.h"
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -67,7 +67,7 @@ static int host_remap_private(const GuestMemory *memory, uint64_t target, uint64
 }
 
 static int host_reserve_guard_at(const GuestMemory *memory, uint64_t address, uint64_t size) {
-    if (darwin_checkpoint_memory_active()) return DARWIN_KERN_NOT_SUPPORTED;
+    if (darwin_guest_checkpointable()) return DARWIN_KERN_NOT_SUPPORTED;
     if (memory->fixed_backing && address < memory->fixed_end) {
         if (address < memory->fixed_start || size > memory->fixed_end - address)
             return DARWIN_KERN_NO_SPACE;

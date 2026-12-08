@@ -17,11 +17,11 @@
 // dispositions; the calling task leaves the parent's thread list until kernel_vfork_join. The two
 // processes share memory and with it the parent's locks (KernelProcess.shared_locks).
 //
-// Signals. One for the child reaches the calling thread (the process table records it as a vfork
-// child on that host thread: KERNEL_PID_VFORK, HOST_SIGNAL_VFORK, HOST_SIGNAL_VFORK_THREAD); one
-// for the parent that the host gives that thread is the parent's, passed on to one of its other
-// threads. The signals pending for the calling thread itself when it vforks stay the parent's,
-// with those sent to that thread of the parent while the child runs
+// Signals. The child is a process its parent's host process runs (KernelProcess.vfork_first): one
+// queued for it in the process table reaches it there (kernel_signal_receive), and so does one for
+// the calling thread as the parent's, which waits for the thread to be back. The signals pending
+// for the calling thread itself when it vforks stay the parent's, with those sent to that thread
+// of the parent while the child runs
 // (kernel_vfork_thread_pending): the child starts with nothing pending, as on Linux, and the
 // thread finds them again once it is back. While any thread runs a vfork child, the host catches
 // every signal (neither process's ignored set is the host process's), and an execve of another
@@ -73,6 +73,9 @@ const GuestSockets *kernel_vfork_sockets(const KernelProcess *process, const Gue
 
 // The process whose thread the vfork child `process` runs on, or NULL.
 KernelProcess *kernel_vfork_parent(const KernelProcess *process);
+// The tid the thread that runs vfork child `process` has as its parent's thread, 0 for a process
+// that is no vfork child.
+int32_t kernel_vfork_parent_tid(const KernelProcess *process);
 
 // The calling thread's clone(CLONE_VM | CLONE_VFORK): the task moves to `child`, zeroed storage,
 // which becomes the child's process with its own pending queue and dispositions copied or shared
@@ -109,8 +112,8 @@ void kernel_vfork_exit(KernelTask *task, int32_t status);
 // caller's to release (kernel_vfork_release).
 void *kernel_vfork_join(KernelTask *task, int64_t *result);
 
-// Lets go of what the child `child` holds, its descriptors last (they may be signalfds on its
-// process). Returns 1 when its storage is the host's again, 0 when a signalfd still names it.
+// Lets go of what the child `child` holds, its descriptors last, and its signalfds' watches
+// (kernel_signalfd_process_end). Returns 1: its storage is the host's again.
 int kernel_vfork_release(KernelVforkChild *child);
 // Discard another thread's copied child in a native fork.
 int kernel_vfork_abandon(KernelVforkChild *child);

@@ -37,14 +37,15 @@ flowchart TB
 flowchart LR
     ARM["Linux arm64 ELF"] --> Native["Darwin arm64 worker"]
     Native --> AEngine["AArch64 shadow engine"]
-    Launch["通用 Mach-O 的 arm64 启动切片"] -->|重新执行同一文件的 x86_64 切片| Rosetta["Rosetta 中的 Darwin x86_64 worker"]
-    X86["Linux amd64 ELF：外部文件或 Mach-O 的 __guest_elf 节"] --> Rosetta
+    Launch["arm64 启动器：实例的监督进程"] -->|实例的进程| Rosetta["Rosetta 中的 Darwin x86_64 worker"]
+    Launch -->|实例的进程| Native
+    X86["Linux amd64 ELF：实例根目录里的文件"] --> Rosetta
     Rosetta --> XEngine["x86-64 shadow engine"]
     AEngine --> Core["core：Linux syscall 语义"]
     XEngine --> Core
 ```
 
-`darwin-x86_64` 是宿主平台，使用同一套 x86-64 Linux ABI 和 shadow engine。Rosetta 翻译的是整个 x86-64 Mach-O worker。内嵌 ELF 由 linker 原样写入 Mach-O，worker 从映射好的节读取字节，再按 ELF 的 `PT_LOAD` 建立 guest 映射。两条路径可以在同一台 Mac 上测。[构建和验证](../README.md#native-macos-x86-64-worker)
+`darwin-x86_64` 是宿主平台，使用同一套 x86-64 Linux ABI 和 shadow engine，内核层和 arm64 worker 共用 `host/darwin/darwin_guest.c`（`DarwinGuestEngine` 是各自引擎的部分）。两个 worker 的每个进程都是实例的进程，由同一个启动器监督，文件经启动器的根目录。Rosetta 翻译的是整个 x86-64 Mach-O worker。两条路径可以在同一台 Mac 上测。[构建和验证](../README.md#native-macos-x86-64-worker)
 
 ## 扩展方向和它们落在哪一层
 
@@ -83,6 +84,14 @@ flowchart LR
 - macOS 的管道必须是宿主管道。Windows 的 `core/pipe.c` 内存管道只有在不支持 `fork` 时才正确。
 - `core/vfs.c` 的内存 tmpfs 只有在不支持 `fork` 时才正确，所以 macOS 没有启用它，`/tmp` 走宿主挂载。
 - 将来 Windows 支持 `fork`、或者支持 Android 的 binder，都不需要改 kernel 层的对象模型，只需要让对应对象的后端换成实例级的实现。
+
+**fork 只带走调用线程。** 进程内存整份拷进子进程，线程只有调用 `fork` 的那一个。所以只有某个线程自己知道的东西——它栈帧上指着的堆块、它挂在队列上的等待者、它每线程的宿主资源——在子进程里没有主人。规则是：这类状态必须挂在一个子进程里仍有主人的地方。
+
+- 系统调用持有、可能跨睡眠的内存归任务（`core/task/call_memory.h`：`kernel_call_alloc` 等），没跟过来的线程的任务由 worker 的 `kernel_task_release` 收走。读写和 socket 收发经过的中转缓冲是任务自己的一块（`kernel_transfer_take`/`kernel_transfer_give`，最多 `KERNEL_TRANSFER_KEPT`），在线程的调用之间复用：每次调用取还新块的代价取决于 C 库的分配器，musl 的会把这么大的块当场还给宿主，每次调用多一对 `munmap`/`mmap`。
+- 进程内对象的等待队列由对象的 `after_fork` 在子进程里清空（`kernel_wq_forked`）；`tests/core/test_scope.c` 要求有 `wait_queue` 的进程级表都有它。
+- 宿主侧每线程的资源由拥有它的模块登记，在 `pthread_atfork` 的子进程处理里放下（`host/posix/poll_wait.c` 的唤醒管道）。
+
+`tests/linux/fork_blocked.c` 让每种阻塞调用各占一个线程再 fork，check K 看子进程结束时是否有无主的块。
 
 ## 接口
 
@@ -296,7 +305,8 @@ typedef struct Instance Instance;
 struct Instance {
     KernelProcessTable *processes;    // the process table (core/process_table.h)
     KernelUnix *unix_sockets;         // AF_UNIX socket（core/net/unix.h，14-unix-sockets.md），名字在实例的挂载里
-    // 待加入：signal_send（随 macOS 的远程实现），shared_object（随 7.3 的 SysV IPC）
+    // 待加入：signal_send（随 macOS 的远程实现）。SysV IPC 没有用 shared_object：它的记录在
+    // KernelInstanceShared.sysv（28-sysv-ipc.md）
 };
 ```
 

@@ -4,7 +4,7 @@
 #include "abi/darwin/macho.h"
 #include "abi/darwin/sandbox.h"
 #include "abi/darwin/wire.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "../posix/host_file.h"
 
 #include <errno.h>
@@ -120,7 +120,7 @@ static int verify_boot_executable(Rootfs *fs, const char *path, const char *requ
                                   uint8_t digest[SHA256_DIGEST_BYTES]) {
     DirFs *lower = &fs->mounts[ROOT_MOUNT].dir;
     KernelOpened opened;
-    if (dir_fs_ops.open(lower, dir_fs_root(lower), path, KOPEN_NOFOLLOW | KOPEN_NONBLOCK, 0, &opened)) return 0;
+    if (dir_fs_ops.open(lower, dir_fs_root(lower), path, KOPEN_NOFOLLOW | KOPEN_NONBLOCK, 0, NULL, &opened)) return 0;
     int valid = verify_open_code(fs, host_file_fd(&opened.resource), requirement, MAXIMUM_BOOT_CODE, digest);
     guest_resource_close(opened.resource);
     return valid;
@@ -267,51 +267,62 @@ static int prepare_darwin_upper(Rootfs *fs, int upper) {
     DirFs *lower_dir = &fs->mounts[ROOT_MOUNT].dir;
     KernelOpened dslocal;
     int dslocal_err = dir_fs_ops.open(lower_dir, dir_fs_root(lower_dir),
-                                      "private/var/db/dslocal/nodes/Default", KOPEN_DIRECTORY | KOPEN_NOFOLLOW, 0, &dslocal);
+                                      "private/var/db/dslocal/nodes/Default", KOPEN_DIRECTORY | KOPEN_NOFOLLOW, 0,
+                                      NULL, &dslocal);
     if (!dslocal_err) guest_resource_close(dslocal.resource);
     else if (dslocal_err == -LINUX_EACCES && seed_darwin_dslocal(upper)) return -1;
     return 0;
 }
 
-static int rootfs_open(Rootfs *fs, const char *root, const char *home, int instance,
-                       const char *scratch_directory, int boot_darwin) {
+int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_directory) {
+    int boot_darwin = config->boot_darwin;
     const char *writable_root = getenv("ELFRUN_WRITABLE_ROOT"), *root_cache = getenv("ELFRUN_ROOT_CACHE");
     const char *upper = boot_darwin ? NULL : getenv("ELFRUN_ROOT_UPPER");
-    int writable = !boot_darwin && (!upper || !*upper) && writable_root && !strcmp(writable_root, "1");
+    int writable = !boot_darwin && (!upper || !*upper) &&
+                   (config->writable_root || (writable_root && !strcmp(writable_root, "1")));
     *fs = (Rootfs){.mounts = {
         [ROOT_MOUNT] = {.prefix = "/", .writable = writable,
                         .immutable = !writable && root_cache && !strcmp(root_cache, "immutable")},
         [HOME_MOUNT] = {.prefix = "/root", .writable = 1},
         [TMP_MOUNT] = {.prefix = "/tmp", .writable = 1},
+        [VOLUME_MOUNT] = {.prefix = fs->volume, .writable = config->volume_writable},
         [ROOT_UPPER_MOUNT] = {.prefix = "/", .writable = 1},
     }};
-    const char *sources[ROOTFS_MOUNT_COUNT] = {root, home, NULL, upper && *upper ? upper : NULL};
+    const char *sources[ROOTFS_MOUNT_COUNT] = {
+        config->root, config->home, NULL, config->volume, upper && *upper ? upper : NULL,
+    };
+    if (config->volume) {
+        size_t length = config->volume_guest ? strlen(config->volume_guest) : 0;
+        if (length < 2 || length >= sizeof(fs->volume) || config->volume_guest[0] != '/') {
+            errno = EINVAL;
+            return -1;
+        }
+        memcpy(fs->volume, config->volume_guest, length + 1);
+    }
     char guest_tmp[sizeof(fs->scratch) + sizeof("/tmp")];
     char guest_upper[sizeof(fs->scratch) + sizeof("/upper")];
-    if (instance) {
-        if (!scratch_directory || !*scratch_directory) {
-            strcpy(fs->scratch, "/private/tmp/elfrun-tmp.XXXXXX");
-            if (!mkdtemp(fs->scratch)) {
-                fs->scratch[0] = 0;
-                return -1;
-            }
-            // The host directory stays private, while every guest UID can use /tmp.
-            snprintf(guest_tmp, sizeof(guest_tmp), "%s/tmp", fs->scratch);
-            if (mkdir(guest_tmp, 0700) || chmod(guest_tmp, 01777)) {
-                int error = errno;
-                rootfs_destroy(fs);
-                errno = error;
-                return -1;
-            }
-            scratch_directory = guest_tmp;
-            if (boot_darwin) {
-                snprintf(guest_upper, sizeof(guest_upper), "%s/upper", fs->scratch);
-                if (mkdir(guest_upper, 0755)) goto failed;
-                sources[ROOT_UPPER_MOUNT] = guest_upper;
-            }
+    if (!scratch_directory || !*scratch_directory) {
+        strcpy(fs->scratch, "/private/tmp/elfrun-tmp.XXXXXX");
+        if (!mkdtemp(fs->scratch)) {
+            fs->scratch[0] = 0;
+            return -1;
         }
-        sources[TMP_MOUNT] = scratch_directory;
+        // The host directory stays private, while every guest UID can use /tmp.
+        snprintf(guest_tmp, sizeof(guest_tmp), "%s/tmp", fs->scratch);
+        if (mkdir(guest_tmp, 0700) || chmod(guest_tmp, 01777)) {
+            int error = errno;
+            rootfs_destroy(fs);
+            errno = error;
+            return -1;
+        }
+        scratch_directory = guest_tmp;
+        if (boot_darwin) {
+            snprintf(guest_upper, sizeof(guest_upper), "%s/upper", fs->scratch);
+            if (mkdir(guest_upper, 0755)) goto failed;
+            sources[ROOT_UPPER_MOUNT] = guest_upper;
+        }
     }
+    sources[TMP_MOUNT] = scratch_directory;
     for (int mount = 0; mount < ROOTFS_MOUNT_COUNT; ++mount) {
         if (!sources[mount]) continue;
         // The user selects the directories, which may themselves be host symbolic links.
@@ -341,12 +352,9 @@ failed: {
 }
 }
 
-int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance, const char *scratch_directory) {
-    return rootfs_open(fs, root, home, instance, scratch_directory, 0);
-}
-
 int rootfs_boot_darwin(Rootfs *fs, const char *root) {
-    return rootfs_open(fs, root, NULL, 1, NULL, 1);
+    RootfsConfig config = {.root = root, .boot_darwin = 1, .external_darwin_root = 1};
+    return rootfs_init(fs, &config, NULL);
 }
 
 unsigned rootfs_darwin_sandbox_schema(const Rootfs *fs) {
@@ -354,7 +362,8 @@ unsigned rootfs_darwin_sandbox_schema(const Rootfs *fs) {
     if (!root->present || root->writable) return 0;
     KernelOpened opened;
     if (dir_fs_ops.open((void *)&root->dir, dir_fs_root(&root->dir),
-                        "System/Library/CoreServices/SystemVersion.plist", KOPEN_NOFOLLOW | KOPEN_NONBLOCK, 0, &opened))
+                        "System/Library/CoreServices/SystemVersion.plist", KOPEN_NOFOLLOW | KOPEN_NONBLOCK, 0,
+                        NULL, &opened))
         return 0;
     unsigned char bytes[4096], digest[SHA256_DIGEST_BYTES];
     ssize_t size = pread(host_file_fd(&opened.resource), bytes, sizeof(bytes), 0);
@@ -409,7 +418,7 @@ static int dir_flags_at(const Rootfs *fs, RootfsNode node, const char *path, int
     if (!*path) return read_dir_flags((int)at.handle, flags);
     KernelOpened opened;
     unsigned open_flags = KOPEN_PATH | KOPEN_DIRECTORY | (nofollow ? KOPEN_NOFOLLOW : 0);
-    int error = dir_fs_ops.open(mount_fs(fs, node), at, path, open_flags, 0, &opened);
+    int error = dir_fs_ops.open(mount_fs(fs, node), at, path, open_flags, 0, NULL, &opened);
     if (error) return error;
     error = read_dir_flags(host_file_fd(&opened.resource), flags);
     guest_resource_close(opened.resource);
@@ -432,17 +441,36 @@ int rootfs_check_node(const Rootfs *fs, RootfsNode node) {
     return dir_fs_ops.describe(mount_fs(fs, node), fs_node(fs, node), inside, sizeof(inside));
 }
 
-// Opens `path` below `node` for the worker. The launcher answers one request at a time, so a FIFO
-// opens without waiting for its other end; the worker sets the open file's flags as the guest
-// asked. Devices and sockets in a guest's directory are not the host's to hand out.
-static int open_entry(const Rootfs *fs, const RootfsRequest *request, int *file) {
+// A whole path's result (KernelFsOps.open_whole, stat_whole) as the reply carries it.
+static int whole_reply(int result, const KernelFsLink *link, RootfsReply *reply) {
+    if (result != KERNEL_FS_WALK && result != KERNEL_FS_LINK) return result;
+    reply->outcome = result;
+    if (result == KERNEL_FS_LINK) memcpy(reply->path, link->target, link->length + 1);
+    return 0;
+}
+
+// Opens `path` below `node` for the worker (ROOTFS_OPEN, or ROOTFS_OPEN_WHOLE in one call). The
+// launcher answers one request at a time, so a FIFO opens without waiting for its other end; the
+// worker sets the open file's flags as the guest asked. Devices and sockets in a guest's directory
+// are not the host's to hand out.
+static int open_entry(const Rootfs *fs, const RootfsRequest *request, RootfsReply *reply, int *file) {
     uint64_t kflags = request->flags;
-    if (!fs->mounts[request->nodes[0].mount].writable &&
+    RootfsNode node = request->nodes[0];
+    if (!fs->mounts[node.mount].writable &&
         ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY || (kflags & (KOPEN_CREAT | KOPEN_TRUNC))))
         return -LINUX_EROFS;
     KernelOpened opened;
-    int error = dir_fs_ops.open(mount_fs(fs, request->nodes[0]), fs_node(fs, request->nodes[0]), request->paths[0],
-                                kflags | KOPEN_NONBLOCK, request->mode, &opened);
+    int error;
+    if (request->query == ROOTFS_OPEN_WHOLE) {
+        KernelFsLink link;
+        error = !dir_fs_ops.open_whole ? KERNEL_FS_WALK
+                                       : dir_fs_ops.open_whole(mount_fs(fs, node), fs_node(fs, node), request->paths[0],
+                                                               kflags | KOPEN_NONBLOCK, &opened, &link);
+        if (error == KERNEL_FS_WALK || error == KERNEL_FS_LINK) return whole_reply(error, &link, reply);
+    } else {
+        error = dir_fs_ops.open(mount_fs(fs, node), fs_node(fs, node), request->paths[0], kflags | KOPEN_NONBLOCK,
+                                request->mode, NULL, &opened);
+    }
     if (error) return error;
     int fd = host_file_fd(&opened.resource);
     struct stat status;
@@ -459,7 +487,7 @@ static int open_entry(const Rootfs *fs, const RootfsRequest *request, int *file)
 // offsets are the records' positions in it: the sandbox keeps the worker from listing a directory.
 static int list_entries(const Rootfs *fs, RootfsNode node, int *file) {
     KernelOpened opened;
-    int error = dir_fs_ops.open(mount_fs(fs, node), fs_node(fs, node), "", KOPEN_RDONLY | KOPEN_DIRECTORY, 0, &opened);
+    int error = dir_fs_ops.open(mount_fs(fs, node), fs_node(fs, node), "", KOPEN_RDONLY | KOPEN_DIRECTORY, 0, NULL, &opened);
     if (error) return error;
     FILE *output = tmpfile();
     if (!output) error = failure();
@@ -497,7 +525,8 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
     const char *path = request->paths[0];
     int nonzero = request->flags != 0;
     switch (request->query) {
-    case ROOTFS_OPEN: return open_entry(fs, request, file);
+    case ROOTFS_OPEN:
+    case ROOTFS_OPEN_WHOLE: return open_entry(fs, request, reply, file);
     case ROOTFS_MEASURE_PLATFORM_CODE: case ROOTFS_VERIFY_PLATFORM_TEXT: {
         if (node.fd < 0) return -LINUX_EBADF;
         if (node.mount != ROOT_MOUNT || fs->mounts[ROOT_MOUNT].writable || !sealed_code_source(node.fd))
@@ -537,6 +566,14 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
             error = dir_flags_at(fs, node, path, nonzero, &reply->stat.file_flags);
         return error;
     }
+    case ROOTFS_STAT_WHOLE: {
+        KernelFsLink link;
+        int result = !dir_fs_ops.stat_whole ? KERNEL_FS_WALK
+                                            : dir_fs_ops.stat_whole(dir, at, path, nonzero, &reply->stat, &link);
+        if (!result && S_ISDIR(reply->stat.mode))
+            result = dir_flags_at(fs, node, path, nonzero, &reply->stat.file_flags);
+        return whole_reply(result, &link, reply);
+    }
     case ROOTFS_LOOKUP: {
         if (!*path || strchr(path, '/') || !strcmp(path, ".") || !strcmp(path, "..")) return -LINUX_EINVAL;
         KernelFsNode child = {0};
@@ -565,14 +602,23 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
         return 0;
     }
     case ROOTFS_DESCRIBE: return dir_fs_ops.describe(dir, at, reply->path, sizeof(reply->path));
+    case ROOTFS_RECORD_READ:
+    case ROOTFS_RECORD_FD: {
+        int has = request->query == ROOTFS_RECORD_FD
+                      ? (node.fd < 0 ? -LINUX_EBADF : host_owner_read_at(node.fd, ".", &reply->record.owner))
+                      : dir_fs_hostfs.read_record(dir, at, path, &reply->record.owner);
+        if (has < 0) return has;
+        reply->record.has = has;
+        return 0;
+    }
     case ROOTFS_LIST: return list_entries(fs, node, file);
     default: break;
     }
     // The rest change the mount.
     if (!fs->mounts[node.mount].writable) return -LINUX_EROFS;
     switch (request->query) {
-    case ROOTFS_MKDIR: return dir_fs_ops.mkdir(dir, at, path, request->mode);
-    case ROOTFS_MKNOD: return dir_fs_ops.mknod(dir, at, path, request->mode, 0);
+    case ROOTFS_MKDIR: return dir_fs_ops.mkdir(dir, at, path, request->mode, NULL);
+    case ROOTFS_MKNOD: return dir_fs_ops.mknod(dir, at, path, request->mode, 0, NULL);
     case ROOTFS_SET_DIR_ATTRIBUTE: return write_dir_attribute(fs, node, request);
     case ROOTFS_UNLINK: {
         int error = nonzero ? allow_remove_dir(fs, node, path) : 0;
@@ -592,9 +638,26 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
         return error ? error : dir_fs_ops.rename(dir, at, path, fs_node(fs, to), request->paths[1],
                                                  (unsigned)request->flags);
     }
-    case ROOTFS_SYMLINK: return dir_fs_ops.symlink(dir, request->paths[1], at, path);
+    case ROOTFS_SYMLINK: return dir_fs_ops.symlink(dir, request->paths[1], at, path, NULL);
     case ROOTFS_CHMOD: return dir_fs_ops.chmod(dir, at, path, request->mode, nonzero);
-    case ROOTFS_CHOWN: return dir_fs_ops.chown(dir, at, path, request->uid, request->gid, request->mode, nonzero);
+    case ROOTFS_CHOWN:
+        return dir_fs_ops.chown(dir, at, path, request->owner.uid, request->owner.gid, request->mode, nonzero);
+    case ROOTFS_RECORD_WRITE: return dir_fs_hostfs.write_record(dir, at, path, nonzero ? NULL : &request->owner);
+    case ROOTFS_CREATE: {
+        int directory = (request->mode & KERNEL_S_IFMT) == KERNEL_S_IFDIR;
+        KernelOpened opened = {0};
+        int result = dir_fs_hostfs.create(dir, at, path, request->mode, request->flags | KOPEN_NONBLOCK, &request->owner,
+                                          directory ? NULL : &opened, request->stage);
+        if (result == KERNEL_HOSTFS_STAGES) {
+            reply->outcome = result;
+            return 0;
+        }
+        if (result || directory) return result;
+        int fd = host_file_fd(&opened.resource);
+        if ((*file = fcntl(fd, F_DUPFD_CLOEXEC, 0)) < 0) result = failure();
+        guest_resource_close(opened.resource);
+        return result;
+    }
     case ROOTFS_TIMES: return dir_fs_ops.utimens(dir, at, path, request->times, nonzero);
     case ROOTFS_CHMOD_FD:
         if (node.fd < 0) return -LINUX_EBADF;
@@ -633,7 +696,7 @@ int rootfs_socket_key(const Rootfs *fs, RootfsNode node, const char *path, char 
     KernelOpened opened;
     const RootfsMount *mount = &fs->mounts[node.mount];
     int error = dir_fs_ops.open(mount_fs(fs, node), fs_node(fs, node), parent, KOPEN_RDONLY | KOPEN_DIRECTORY, 0,
-                                &opened);
+                                NULL, &opened);
     if (error) return rootfs_host_error(error);
     char inside[ROOTFS_PATH_MAX];
     error = dir_fs_ops.describe_file((void *)&mount->dir, &opened.resource, inside, sizeof(inside));

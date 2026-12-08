@@ -8,8 +8,8 @@
 //   x26  the engine's scratch: any sequence of translated code may clobber it, and every entry
 //        into the bank header and the trampolines passes a guest pc in it. The guest's x26 is
 //        virtual (FN_VIRT_X26).
-//   x27  fixed_bias (FN_FIXED_BIAS): where guest addresses below 4 GiB are on the host. Virtual
-//        guest x27.
+//   x27  fixed_bias (FN_FIXED_BIAS): where guest addresses below 4 GiB are on the host, or a guest
+//        window's base (shadow_emit.c, "Guest windows"). Virtual guest x27.
 //   x28  the thread's AArch64ThreadState. Virtual guest x28.
 //
 // A sequence that needs more borrows guest registers and keeps their values in the thread state
@@ -151,11 +151,66 @@
 #define FN_BANK_INDIRECT 128
 #define FN_BANK_HEADER_SIZE FN_PAGE_SIZE
 
+// The frame the threaded tier runs one guest instruction in (threaded.c, AArch64ThreadedFrame;
+// threaded_exec.S): the library's general registers x0..x7, NZCV, FPCR, FPSR, then v0..v7.
+#define FN_TFRAME_X 0
+#define FN_TFRAME_NZCV 64
+#define FN_TFRAME_FPCR 72
+#define FN_TFRAME_FPSR 80
+#define FN_TFRAME_V 96
+#define FN_TFRAME_SIZE 224
+
 // Trap reason codes passed via FN_TRAP_ARG.
 #define FN_TRAP_RAW_SVC 1
 #define FN_TRAP_BRK 2
 #define FN_TRAP_UNSUPPORTED 3 // an instruction the translator cannot carry
 #define FN_TRAP_ILLEGAL 4     // one the guest's CPU model lacks (insn_isa.h): SIGILL, ILL_ILLOPN
 #define FN_TRAP_SYNC 5        // a DSB or ISB with code named (FN_SYNC_HI): the engine drops it
+
+#ifdef __ASSEMBLER__
+// Save guest registers into AArch64ThreadState pointed to by x28.
+// Expects guest x16 already saved in [x28, #FN_SCRATCH0] and guest x17 in [x28, #FN_SCRATCH1].
+// Preserves x28 (state) and x27 (fixed_bias). Does not modify x26 (caller arg).
+.macro fn_save_guest
+    stp x0, x1, [x28, #(FN_SAVED_X + 0 * 8)]
+    stp x2, x3, [x28, #(FN_SAVED_X + 2 * 8)]
+    stp x4, x5, [x28, #(FN_SAVED_X + 4 * 8)]
+    stp x6, x7, [x28, #(FN_SAVED_X + 6 * 8)]
+    stp x8, x9, [x28, #(FN_SAVED_X + 8 * 8)]
+    stp x10, x11, [x28, #(FN_SAVED_X + 10 * 8)]
+    stp x12, x13, [x28, #(FN_SAVED_X + 12 * 8)]
+    stp x14, x15, [x28, #(FN_SAVED_X + 14 * 8)]
+    ldp x0, x1, [x28, #FN_SCRATCH0]
+    stp x0, x1, [x28, #(FN_SAVED_X + 16 * 8)]
+    str x19, [x28, #(FN_SAVED_X + 19 * 8)]
+    stp x20, x21, [x28, #(FN_SAVED_X + 20 * 8)]
+    stp x22, x23, [x28, #(FN_SAVED_X + 22 * 8)]
+    stp x24, x25, [x28, #(FN_SAVED_X + 24 * 8)]
+    stp x29, x30, [x28, #(FN_SAVED_X + 29 * 8)]
+    mov x0, sp
+    mrs x1, nzcv
+    mrs x2, fpcr
+    mrs x3, fpsr
+    stp x0, x1, [x28, #FN_SAVED_SP]
+    stp x2, x3, [x28, #FN_SAVED_FPCR]
+    add x0, x28, #FN_SAVED_V
+    stp q0, q1, [x0, #(0 * 16)]
+    stp q2, q3, [x0, #(2 * 16)]
+    stp q4, q5, [x0, #(4 * 16)]
+    stp q6, q7, [x0, #(6 * 16)]
+    stp q8, q9, [x0, #(8 * 16)]
+    stp q10, q11, [x0, #(10 * 16)]
+    stp q12, q13, [x0, #(12 * 16)]
+    stp q14, q15, [x0, #(14 * 16)]
+    stp q16, q17, [x0, #(16 * 16)]
+    stp q18, q19, [x0, #(18 * 16)]
+    stp q20, q21, [x0, #(20 * 16)]
+    stp q22, q23, [x0, #(22 * 16)]
+    stp q24, q25, [x0, #(24 * 16)]
+    stp q26, q27, [x0, #(26 * 16)]
+    stp q28, q29, [x0, #(28 * 16)]
+    stp q30, q31, [x0, #(30 * 16)]
+.endm
+#endif
 
 #endif

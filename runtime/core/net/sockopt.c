@@ -9,7 +9,7 @@
 #include "core/task/clock.h"
 #include "core/task/cred.h"
 #include "core/task/sys_cred.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 
 #include <string.h>
 
@@ -26,11 +26,11 @@ enum {
     LINUX_TCP_KEEPINTVL = 5, LINUX_TCP_KEEPCNT = 6, LINUX_TCP_SYNCNT = 7, LINUX_TCP_LINGER2 = 8,
     LINUX_TCP_INFO = 11, LINUX_TCP_QUICKACK = 12, LINUX_TCP_USER_TIMEOUT = 18,
     // SOL_IP
-    LINUX_IP_TOS = 1, LINUX_IP_TTL = 2, LINUX_IP_MULTICAST_IF = 32, LINUX_IP_MULTICAST_TTL = 33,
+    LINUX_IP_TOS = 1, LINUX_IP_TTL = 2, LINUX_IP_RECVERR = 11, LINUX_IP_MULTICAST_IF = 32, LINUX_IP_MULTICAST_TTL = 33,
     LINUX_IP_MULTICAST_LOOP = 34, LINUX_IP_ADD_MEMBERSHIP = 35, LINUX_IP_DROP_MEMBERSHIP = 36,
     LINUX_MCAST_JOIN_GROUP = 42, LINUX_MCAST_LEAVE_GROUP = 45,
     // SOL_IPV6
-    LINUX_IPV6_V6ONLY = 26, LINUX_IPV6_TCLASS = 67,
+    LINUX_IPV6_RECVERR = 25, LINUX_IPV6_V6ONLY = 26, LINUX_IPV6_TCLASS = 67,
 };
 
 enum {
@@ -340,6 +340,16 @@ static int ip_level(KernelInetOptions *options, const GuestMemory *memory, unsig
         options->tos = (uint8_t)number;
         *apply = (KernelSockApply){.what = KERNEL_SOCKOPT_APPLY_IP_TOS, .value = options->tos};
         return 1;
+    case LINUX_IP_RECVERR:
+        // Kept and read back; the error queue it asks for stays empty (core/net/socket.c,
+        // MSG_ERRQUEUE): no host reports its ICMP errors that way. glibc's resolver sets it on
+        // each name server socket and gives the query up when the option is refused.
+        if (reading) {
+            *result = get_ip_int(memory, value, length, options->recverr);
+            return 1;
+        }
+        if (!(*result = set_ip_int(memory, value, length, &number))) options->recverr = number != 0;
+        return 1;
     case LINUX_IP_TTL:
         if (reading) {
             *result = get_ip_int(memory, value, length, options->ttl < 0 ? DEFAULT_TTL : options->ttl);
@@ -456,12 +466,17 @@ static int ip_level(KernelInetOptions *options, const GuestMemory *memory, unsig
 
 static int ipv6_level(KernelInetOptions *options, const GuestMemory *memory, unsigned type, int reading,
                       int option, uint64_t value, uint64_t length, int64_t *result, KernelSockApply *apply) {
+    int32_t number;
+    if (option == LINUX_IPV6_RECVERR) { // as IP_RECVERR: kept and read back, its queue empty
+        if (reading) *result = kernel_sockopt_get_int(memory, value, length, options->recverr6);
+        else if (!(*result = kernel_sockopt_set_int(memory, value, length, &number))) options->recverr6 = number != 0;
+        return 1;
+    }
     if (option != LINUX_IPV6_TCLASS) return 0;
     if (reading) {
         *result = kernel_sockopt_get_int(memory, value, length, options->tclass);
         return 1;
     }
-    int32_t number;
     if ((*result = kernel_sockopt_set_int(memory, value, length, &number))) return 1;
     if (number < -1 || number > 0xff) {
         *result = -LINUX_EINVAL;
