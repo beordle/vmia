@@ -103,6 +103,7 @@
 #include "core/event/epoll.h"
 #include "host/posix/errno_map.h"
 #include "core/task/exec_record.h"
+#include "core/task/execve.h"
 #include "core/fd/fasync.h"
 #include "../core/fs/indexfs.h"
 #include "core/fs/mount_plan.h"
@@ -1177,66 +1178,66 @@ static _Noreturn void end_thread(LinuxGuestThread *thread) {
 }
 
 // execve (GUEST_EXECVE: path, argv, envp), in the phases of refactor/35-exec-phases.md.
-// Everything that can fail is checked before the other threads end (kernel_exec_end_threads,
-// which may park; the call's run again takes back the program it prepared, kernel_exec_prepared)
-// and the old program is unmapped; after that, the call's registers become the new program's
-// start (LinuxEngine.start) and it returns 0 to the dispatcher like any other call, which goes on
-// into the new program. A vfork child is alone in the process it becomes. When another thread's
-// execve ends this one meanwhile, the dispatcher ends it as the call returns.
-static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
+// execve is core's (core/task/execve.h); the worker says how a vfork child's program starts
+// elsewhere and how the image is replaced.
+
+// KernelExecHost.start_elsewhere: in a new guest process of this host process when it runs
+// several; else a clean worker of the zygote's runs it; or, with a descriptor that cannot travel to
+// one, a host fork of this worker, which this thread then is.
+static int exec_elsewhere(void *context, KernelTask *task, KernelProgram *program, KernelFiles **files,
+                          int64_t *result) {
+    (void)context;
+    if (worker.multi) {
+        LinuxPreparedProgram prepared = {.program = *program};
+        *program = (KernelProgram){0};
+        *result = exec_inprocess(task, &prepared);
+        return 1;
+    }
+    int64_t started = kernel_exec_record_start(task, program, &host_file_handoff, KERNEL_HANDOFF_EVERY);
+    if (started >= 0) {
+        *result = finish_vfork(task, started);
+        return 1;
+    }
+    int32_t child = task->process->pid;
+    KernelItimerState real; // which execve keeps, and the host's fork does not (kernel_signal_on_fork)
+    kernel_timers_export_real(task->process, &real);
+    pid_t pid = fork_child(task, child, 0);
+    if (pid) {
+        *result = pid < 0 ? -errno : finish_vfork(task, pid);
+        return 1;
+    }
+    become_child_process(task, child);
+    kernel_timers_import_real(task->process, &real);
+    *files = kernel_files_of(task);
+    return 0;
+}
+
+// KernelExecHost.replace: the engine forgets the old program's code, the address space its
+// mappings, and the new program is installed in it.
+static int exec_replace(void *context, KernelTask *task, KernelProgram *program) {
+    (void)context;
     LinuxGuestThread *thread = &task_thread(task)->guest;
     WorkerProcess *self = worker_process(task->process);
-    LinuxPreparedProgram prepared = {0};
-    KernelFiles *files = kernel_files_of(task);
-    int error = 0;
-    if (!kernel_exec_prepared(task, &prepared.program)) {
-        error = kernel_exec_copy(files, &self->space.memory, args[0], args[1], args[2], &prepared.program.exec);
-        if (!error) error = kernel_program_prepare(files, GUEST_X86_64, &prepared.program);
-    }
-    if (!error && kernel_vfork_active(task->process) && worker.multi) return exec_inprocess(task, &prepared);
-    if (!error && kernel_vfork_active(task->process)) {
-        // The vfork child becomes a clean worker of the zygote's, which runs the new program; or,
-        // with a descriptor that cannot travel to one, a host fork of this worker that runs it.
-        int64_t started = kernel_exec_record_start(task, &prepared.program, &host_file_handoff, KERNEL_HANDOFF_EVERY);
-        if (started >= 0) {
-            linux_program_release(&prepared);
-            return finish_vfork(task, started);
-        }
-        int32_t child = task->process->pid;
-        KernelItimerState real; // which execve keeps, and the host's fork does not (kernel_signal_on_fork)
-        kernel_timers_export_real(task->process, &real);
-        pid_t pid = fork_child(task, child, 0);
-        if (pid < 0) error = -errno;
-        else if (pid) {
-            linux_program_release(&prepared);
-            return finish_vfork(task, pid);
-        } else {
-            become_child_process(task, child);
-            kernel_timers_import_real(task->process, &real);
-        }
-    }
-    if (!error && !kernel_vfork_active(task->process)) error = kernel_exec_end_threads(task, &prepared.program);
-    if (error) {
-        linux_program_release(&prepared);
-        return error;
-    }
-
-    kernel_process_exec(task, &prepared.program.exec);
     worker.engine->exec(self->engine);
     linux_memory_reset(&self->space);
-    guest_fd_close_on_exec(&self->files);
-    kernel_signal_on_exec(task);
     thread->guest_fs = 0;
     thread->clear_child_tid = 0;
     linux_program_release(&self->current_program);
-    self->current_program = prepared;
-    LinuxProgram program;
-    if (linux_program_install(&self->space, &worker.instance.instance, &self->current_program, &worker.cpu_aux,
-                              &program))
-        die(thread, SIGSEGV);
+    self->current_program = (LinuxPreparedProgram){.program = *program};
+    *program = (KernelProgram){0};
+    LinuxProgram start;
+    int error = linux_program_install(&self->space, &worker.instance.instance, &self->current_program, &worker.cpu_aux,
+                                      &start);
+    if (error) return error;
     set_process_info(self);
-    worker.engine->start(thread, &program, task->regs);
+    worker.engine->start(thread, &start, task->regs);
     return 0;
+}
+
+static const KernelExecHost exec_host = {.start_elsewhere = exec_elsewhere, .replace = exec_replace};
+
+static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
+    return kernel_execve(task, kernel_files_of(task), task->process->memory, args, &exec_host, NULL);
 }
 
 // Ports the host may reach the guest's sockets at (-p), as docker -p takes them:

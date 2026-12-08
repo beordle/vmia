@@ -67,6 +67,7 @@
 #include "core/task/sys_task.h"
 #include "core/task/vdso.h"
 #include "core/task/vfork.h"
+#include "core/task/execve.h"
 #include "core/util/debug_options.h"
 #include "core/util/sha256.h"
 #include "engine/aot/ir_wasm.h"
@@ -921,43 +922,35 @@ static void show_program(WasmProcess *self) {
     if (self == worker.first) kernel_program_show(&worker.mounts.vfs, &self->program);
 }
 
-// execve (GUEST_EXECVE: path, argv, envp), in the phases of refactor/35-exec-phases.md: what can
-// fail is checked, the other threads end (which may park: the call made again takes back the
-// program it prepared), then the old program goes and the new one starts in the call's registers.
-static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
+// execve's last step (core/task/execve.c runs the phases of refactor/35-exec-phases.md): the old
+// program's memory and translations go, the new program is loaded and starts in the call's
+// registers. A vfork child is a fork child here, so no execve starts elsewhere.
+static int exec_replace(void *context, KernelTask *task, KernelProgram *program) {
+    (void)context;
     WasmThread *t = thread_of(task);
     WasmProcess *self = t->process;
-    KernelProgram prepared = {0};
-    int error = 0;
-    if (!kernel_exec_prepared(task, &prepared)) {
-        error = kernel_exec_copy(&self->kernel_files, &self->space.memory, args[0], args[1], args[2], &prepared.exec);
-        if (!error) error = kernel_program_prepare(&self->kernel_files, GUEST_X86_64, &prepared);
-    }
-    if (!error) error = kernel_exec_end_threads(task, &prepared);
-    if (error) {
-        if (error != KERNEL_PARK) kernel_program_release(&prepared);
-        return error;
-    }
-    kernel_process_exec(task, &prepared.exec);
     wasm_space_reset(&self->space);
     drop_cache(self);
     self->cache = calloc(CACHE_SLOTS, sizeof(CachedBlock));
-    guest_fd_close_on_exec(&self->files);
-    kernel_signal_on_exec(task);
     t->clear_child_tid = 0;
     kernel_program_release(&self->program);
-    self->program = prepared;
-    if (!self->cache || install_program(self, t)) {
-        // Past the point of no return: the process ends as Linux's execve ends it then.
-        kernel_process_end_request(task->process, SIGSEGV_);
-        kernel_process_end_apply(task->process);
-        return 0;
-    }
+    self->program = *program;
+    *program = (KernelProgram){0};
+    if (!self->cache) return -LINUX_ENOMEM;
+    int error = install_program(self, t);
+    if (error) return error;
     show_program(self);
     t->s.fs_base = t->s.gs_base = 0;
     save_regs(t);
     *task->regs = t->regs; // the call's registers: the dispatcher returns 0 into the new program
     return 0;
+}
+
+static const KernelExecHost exec_host = {.replace = exec_replace};
+
+static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
+    WasmProcess *self = thread_of(task)->process;
+    return kernel_execve(task, &self->kernel_files, &self->space.memory, args, &exec_host, NULL);
 }
 
 // ---- Processes in this module ---------------------------------------------------------------------
