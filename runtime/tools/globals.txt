@@ -12,6 +12,7 @@ arch/x86_64/shadow_emit.c x86_table_hash host  the lookup table's hash, chosen f
 arch/x86_64/window.c x86_window_state_offset host  where the host's thread-local state pointer is from its FS base
 arch/x86_64/window.c x86_window_reg_slot host  where a reg window's threads keep their window words from GS (0: none)
 cli/main.c command host  the command line this host process was started with
+cli/main.c environment host  where the default environment is, which vmia shell's RunSpec points into
 core/fd/file_io.c none host  the byte of an empty write
 core/fd/file_lock.c table host  the flock and OFD locks of this host process's descriptions, which the guest processes it runs share as Linux's share one table
 core/fd/files.c resolve_spares host  spare path resolutions, a cache
@@ -80,6 +81,7 @@ host/posix/poll_wait.c wake_key host  the wake-ups of host waits
 host/posix/poll_wait.c wake_lock host  guards the pipes that wake this host process's polls
 host/posix/poll_wait.c wake_once host  the wake-ups of host waits
 host/posix/poll_wait.c wake_pipes host  the pipes that wake this host process's polls
+third_party/zstd/zstd_decoder.c g_debuglevel host  zstd's debugging level (upstream's lib/common/debug.c), which vmia never changes
 worker/linux_x86_64.c guest_isa instance  the instruction set the guest is held to
 worker/linux_x86_64.c host_words host  futex words of host memory
 worker/linux_x86_64.c serving host  the in-process control channel carries out one command at a time

@@ -91,8 +91,10 @@ default environment's) and `-d` are not there yet: vmia says so and exits.
 `vmia shell` is `vmia run --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/packages
 -v $VMIA_HOME/home:/root -w /root` and takes `run`'s options but `--root` and `--upper`
 (`runtime/refactor/31-cli.md` section 2.1). On first use it fetches the Alpine 3.21.3 minirootfs
-with the host's `curl`, checks its SHA-256 and unpacks it with the host's `tar`. Offline, install
-the image from a file instead: `vmia import /tmp/alpine.tar.gz`. Tests do not use the network:
+with the host's `curl` and checks its SHA-256. vmia unpacks archives itself (`core/util/archive.h`:
+tar, plain or compressed with zstd or gzip; zstd's decoder is vendored in `runtime/third_party/`),
+never through a symbolic link. Offline, install the image from a file instead:
+`vmia import /tmp/alpine.tar.gz` (or `.tar.zst`). Tests do not use the network:
 they point `images/default/rootfs` at `VMIA_TEST_ROOTFS`. On Windows the image is not fetched yet.
 
 ## What runs where
@@ -126,6 +128,7 @@ those.
 | `worker/` | one file per host and guest architecture that assembles a guest process from a `RunSpec` | read the command line or the environment |
 | `cli/` | the `vmia` command: `command.c` parses the arguments into a `RunSpec` (`core/instance/run_spec.h`), the same on every host | know a host |
 | `display/` | the macOS Wayland compositor | be part of a worker |
+| `third_party/` | upstream code vendored unchanged (zstd's decoder), each with an `UPSTREAM.txt` saying where from and how to update it | be edited: its own unit beside it includes it |
 
 The command line is being made one program on every host (`runtime/refactor/31-cli.md`): the
 Linux and Windows builds are there; the macOS build still has its own launchers (`elfrun`,

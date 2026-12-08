@@ -7,9 +7,9 @@
 # A line "target NAME: SECTION..." names what one program (or one set of tests) builds: build
 # scripts ask for targets (runtime_target_sources), and say how to compile, the manifest what.
 
-target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 shadow-common shadow-share shadow-x86_64 linux-x86_64 host-linux-leak-check cli cli-main
-target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-share shadow-x86_64 windows-common windows-x64 cli cli-main
-target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot windows-common windows-arm64 cli cli-main
+target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 shadow-common shadow-share shadow-x86_64 linux-x86_64 host-linux-leak-check cli cli-main archive
+target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-share shadow-x86_64 windows-common windows-x64 cli cli-main archive
+target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot windows-common windows-arm64 cli cli-main archive
 target darwin-worker: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot darwin-guest darwin-aarch64 macos-worker
 target darwin-launcher: core abi host-darwin macos-launcher
 target darwin-cli: macos-cli
@@ -368,6 +368,15 @@ host/darwin/unnamed.c
 [cli]
 cli/command.c
 cli/environment.c
+
+# The archives a root file system comes in (core/util/archive.h, refactor/31-cli.md section 2.1):
+# tar, plain or compressed with zstd or gzip. The command line reads them to install an image.
+# zstd's decoder is upstream's, vendored unchanged (third_party/zstd/UPSTREAM.txt).
+[archive]
+core/util/inflate.c
+core/util/tar.c
+core/util/archive.c
+third_party/zstd/zstd_decoder.c
 
 # What makes the command line a program: with a host's implementation of core/instance/launch.h
 # (a worker target's sections), it is that host's `vmia`.

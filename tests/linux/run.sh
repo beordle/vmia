@@ -1205,6 +1205,32 @@ if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
     expect shell-import-run 0 env VMIA_HOME="$import_home" "$vmia" shell -- cat /etc/alpine-release
     expect_line shell-import-run stdout '[0-9][0-9.]*'
     expect shell-import-again 125 env VMIA_HOME="$import_home" "$vmia" import "$out/shell-rootfs.tar"
+    # The same root compressed with gzip and with zstd, read by vmia itself (core/util/archive.h):
+    # Alpine's commands are symbolic links to busybox, and they run.
+    for compression in gzip zstd; do
+        command -v "$compression" >/dev/null 2>&1 || continue
+        home=$out/shell-import-$compression
+        rm -rf "$home"
+        expect "shell-import-$compression-archive" 0 sh -c "$compression -c '$out/shell-rootfs.tar' >'$out/shell-rootfs.tar.$compression'"
+        expect "shell-import-$compression" 0 env VMIA_HOME="$home" "$vmia" import "$out/shell-rootfs.tar.$compression"
+        expect "shell-import-$compression-run" 0 env VMIA_HOME="$home" "$vmia" shell -- ls -d /bin/ls
+        expect_line "shell-import-$compression-run" stdout /bin/ls
+    done
+    # An archive whose symbolic link leads out of the image, and a file written through it: vmia
+    # never follows a link while it writes, so nothing reaches the outside and no image is left.
+    if command -v python3 >/dev/null 2>&1; then
+        outside=$out/shell-import-outside
+        rm -rf "$outside" "$out/shell-import-evil-home"
+        mkdir -p "$outside"
+        python3 -c 'import io, sys, tarfile
+with tarfile.open(sys.argv[1], "w") as tar:
+    link = tarfile.TarInfo("evil"); link.type = tarfile.SYMTYPE; link.linkname = sys.argv[2]; tar.addfile(link)
+    data = b"written outside\n"; file = tarfile.TarInfo("evil/pwn"); file.size = len(data); tar.addfile(file, io.BytesIO(data))
+' "$out/shell-import-evil.tar" "$outside"
+        expect shell-import-evil 125 env VMIA_HOME="$out/shell-import-evil-home" "$vmia" import "$out/shell-import-evil.tar"
+        expect shell-import-evil-outside 1 test -e "$outside/pwn"
+        expect shell-import-evil-nothing-left 1 test -e "$out/shell-import-evil-home/images/default/rootfs"
+    fi
 fi
 
 # The instance broker (refactor/13-broker.md): a member imports a sibling's descriptor; another

@@ -1,6 +1,6 @@
 // The state directory's files on Windows (core/instance/launch.h, refactor/31-cli.md section
-// 6.1). Directories are made here; fetching and unpacking the default environment's image are not
-// there yet: the image is put at $VMIA_HOME\images\default\rootfs by hand, a rootfs pack
+// 6.1). Directories are made here; fetching the default environment's image and writing an image's
+// files are not there yet: the image is put at $VMIA_HOME\images\default\rootfs by hand, a rootfs pack
 // (tools/pack_rootfs.py), until vmia compile embeds it.
 
 #include "core/instance/launch.h"
@@ -47,8 +47,32 @@ int instance_fetch(const char *url, const char *file) {
     return INSTANCE_FAILED;
 }
 
-int instance_unpack(const char *archive, const char *directory) {
-    fprintf(stderr, "vmia: unpacking %s is not available on this host yet; put a rootfs pack at %s\n", archive,
+// Writing an image's files into a directory is not there yet: Windows' --root takes a rootfs pack
+// (tools/pack_rootfs.py) there, which vmia does not make yet.
+InstanceTree *instance_tree_begin(const char *directory) {
+    fprintf(stderr, "vmia: unpacking an image is not available on this host yet; put a rootfs pack at %s\n",
             directory);
+    return NULL;
+}
+
+int instance_tree_add(InstanceTree *tree, const TarEntry *entry) {
+    (void)tree, (void)entry;
     return INSTANCE_FAILED;
 }
+
+int instance_tree_write(InstanceTree *tree, const void *data, size_t size) {
+    (void)tree, (void)data, (void)size;
+    return INSTANCE_FAILED;
+}
+
+int instance_tree_end_file(InstanceTree *tree) {
+    (void)tree;
+    return INSTANCE_FAILED;
+}
+
+int instance_tree_commit(InstanceTree *tree) {
+    (void)tree;
+    return INSTANCE_FAILED;
+}
+
+void instance_tree_abort(InstanceTree *tree) { (void)tree; }
