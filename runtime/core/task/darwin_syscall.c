@@ -6553,6 +6553,60 @@ static int64_t darwin_spawn(KernelTask *task, const DarwinHost *darwin, const ui
     return args[0] ? guest_copy_out(memory, args[0], &pid, sizeof(pid)) : 0;
 }
 
+static int darwin_sigaction(KernelTask *task, const uint64_t args[8]) {
+    const GuestMemory *memory = task->process->memory;
+    int signum = (int)(int32_t)args[0];
+    if (signum < 1 || signum >= 32) return -LINUX_EINVAL;
+    uint64_t linux_mask = darwin_signal_mask(UINT64_C(1) << (unsigned)(signum - 1), 0);
+    if (!linux_mask) return -LINUX_EINVAL;
+    int linux_sig = __builtin_ctzll(linux_mask) + 1;
+    if (args[1] && (linux_sig == KERNEL_SIGKILL || linux_sig == KERNEL_SIGSTOP)) return -LINUX_EINVAL;
+    enum {
+        D_SA_ONSTACK = 0x0001, D_SA_RESTART = 0x0002, D_SA_RESETHAND = 0x0004,
+        D_SA_NOCLDSTOP = 0x0008, D_SA_NODEFER = 0x0010, D_SA_NOCLDWAIT = 0x0020, D_SA_SIGINFO = 0x0040,
+        L_SA_NOCLDSTOP = 0x00000001u, L_SA_NOCLDWAIT = 0x00000002u, L_SA_SIGINFO = 0x00000004u,
+        L_SA_ONSTACK = 0x08000000u, L_SA_RESTART = 0x10000000u, L_SA_NODEFER = 0x40000000u,
+        L_SA_RESETHAND = 0x80000000u,
+    };
+    struct { uint64_t handler, tramp; uint32_t mask; int32_t flags; } nsa = {0};
+    if (args[1] && guest_copy_in(memory, args[1], &nsa, sizeof(nsa))) return -LINUX_EFAULT;
+    if (args[2]) {
+        const LinuxSigAction *cur = kernel_signal_action(task->process, linux_sig);
+        uint32_t dflags = 0;
+        if (cur->flags & L_SA_ONSTACK) dflags |= D_SA_ONSTACK;
+        if (cur->flags & L_SA_RESTART) dflags |= D_SA_RESTART;
+        if (cur->flags & L_SA_RESETHAND) dflags |= D_SA_RESETHAND;
+        if (cur->flags & L_SA_NOCLDSTOP) dflags |= D_SA_NOCLDSTOP;
+        if (cur->flags & L_SA_NODEFER) dflags |= D_SA_NODEFER;
+        if (cur->flags & L_SA_NOCLDWAIT) dflags |= D_SA_NOCLDWAIT;
+        if (cur->flags & L_SA_SIGINFO) dflags |= D_SA_SIGINFO;
+        struct { uint64_t handler; uint32_t mask; int32_t flags; } osa = {
+            .handler = cur->handler,
+            .mask = (uint32_t)darwin_signal_mask(cur->mask, 1),
+            .flags = (int32_t)dflags,
+        };
+        if (guest_copy_out(memory, args[2], &osa, sizeof(osa))) return -LINUX_EFAULT;
+    }
+    if (args[1]) {
+        uint64_t lflags = 0;
+        if (nsa.flags & D_SA_ONSTACK) lflags |= L_SA_ONSTACK;
+        if (nsa.flags & D_SA_RESTART) lflags |= L_SA_RESTART;
+        if (nsa.flags & D_SA_RESETHAND) lflags |= L_SA_RESETHAND;
+        if (nsa.flags & D_SA_NOCLDSTOP) lflags |= L_SA_NOCLDSTOP;
+        if (nsa.flags & D_SA_NODEFER) lflags |= L_SA_NODEFER;
+        if (nsa.flags & D_SA_NOCLDWAIT) lflags |= L_SA_NOCLDWAIT;
+        if (nsa.flags & D_SA_SIGINFO) lflags |= L_SA_SIGINFO;
+        LinuxSigAction update = {
+            .handler = nsa.handler,
+            .flags = lflags,
+            .restorer = nsa.tramp,
+            .mask = darwin_signal_mask(nsa.mask, 0),
+        };
+        return kernel_signal_set_action(task->process, linux_sig, update);
+    }
+    return 0;
+}
+
 static int darwin_sigprocmask(KernelTask *task, const uint64_t args[8]) {
     enum { BLOCK = 1, UNBLOCK = 2, SET_MASK = 3 };
     const GuestMemory *memory = task->process->memory;
@@ -7136,6 +7190,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
     case 39: call.number = 173; break;         // getppid
     case 41: call.number = 23; break;          // dup
     case 43: call.number = 177; break;         // getegid
+    case 46: result.value = darwin_sigaction(task, args); break;
     case 48: case 329: result.value = darwin_sigprocmask(task, args); break;
     case 47: call.number = 176; break;         // getgid
     case 49: case 50: { // getlogin, setlogin

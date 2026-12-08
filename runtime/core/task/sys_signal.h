@@ -56,6 +56,7 @@ void kernel_signal_wait_mask_end(KernelTask *task, int64_t result);
 // Dispositions under the SIGNAL class's locks. The async arrival path reads the process's
 // handler cache instead. A copy is used for fork, exec handoff and snapshot serialization.
 const LinuxSigAction *kernel_signal_action(const KernelProcess *process, int signal);
+int kernel_signal_set_action(KernelProcess *process, int signal, LinuxSigAction update);
 void kernel_signal_default_mask(KernelTask *task, uint64_t mask);
 void kernel_signal_copy_actions(const KernelProcess *process, LinuxSigAction actions[64]);
 // CLONE_CLEAR_SIGHAND for a child's private table, including a fork handoff.

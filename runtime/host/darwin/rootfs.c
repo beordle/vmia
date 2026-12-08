@@ -194,7 +194,42 @@ static int write_upper_file(int upper, const char *path, const char *content) {
     return close(fd);
 }
 
-static int seed_darwin_dslocal(int upper) {
+static void xml_escape_copy(char *dst, size_t cap, const char *src) {
+    size_t out = 0;
+    for (; *src && out + 6 < cap; ++src) {
+        if (*src == '&') { memcpy(dst + out, "&amp;", 5); out += 5; }
+        else if (*src == '<') { memcpy(dst + out, "&lt;", 4); out += 4; }
+        else if (*src == '>') { memcpy(dst + out, "&gt;", 4); out += 4; }
+        else dst[out++] = *src;
+    }
+    dst[out] = 0;
+}
+
+static int valid_account_name(const char *name) {
+    if (!name || !*name || !strcmp(name, ".") || !strcmp(name, "..")) return 0;
+    for (const char *p = name; *p; ++p)
+        if (*p == '/' || *p == '\\' || (unsigned char)*p < 0x21) return 0;
+    return 1;
+}
+
+static char *read_lower_text(DirFs *lower_dir, const char *relpath, size_t *out_len) {
+    KernelOpened opened;
+    if (dir_fs_ops.open(lower_dir, dir_fs_root(lower_dir), relpath, KOPEN_RDONLY, 0, NULL, &opened)) return NULL;
+    size_t cap = 65536, len = 0;
+    char *buf = malloc(cap + 1);
+    if (!buf) { guest_resource_close(opened.resource); return NULL; }
+    while (len < cap) {
+        int64_t n = opened.resource.ops->read(opened.resource.metadata, buf + len, cap - len, (int64_t)len);
+        if (n <= 0) break;
+        len += (size_t)n;
+    }
+    guest_resource_close(opened.resource);
+    buf[len] = 0;
+    if (out_len) *out_len = len;
+    return buf;
+}
+
+static int seed_darwin_dslocal(DirFs *lower_dir, int upper) {
     const char *dirs[] = {
         "private/var/db/dslocal",
         "private/var/db/dslocal/nodes",
@@ -213,51 +248,160 @@ static int seed_darwin_dslocal(int upper) {
     int marker = openat(upper, "private/var/db/dslocal/nodes/Default/.wh..wh..opq",
                         O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (marker < 0 || close(marker)) return -1;
-    static const struct { const char *name, *uid, *gid, *home, *shell, *realname, *uuid; } users[] = {
-        {"root", "0", "0", "/var/root", "/bin/sh", "System Administrator", "FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000000"},
-        {"daemon", "1", "1", "/var/root", "/usr/bin/false", "System Services", "FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000001"},
-        {"nobody", "-2", "-2", "/var/empty", "/usr/bin/false", "Unprivileged User", "FFFFEEEE-DDDD-CCCC-BBBB-AAAAFFFFFFFE"},
-        {"_windowserver", "88", "88", "/var/empty", "/usr/bin/false", "WindowServer", "FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000058"},
-    };
-    for (size_t i = 0; i < sizeof(users) / sizeof(users[0]); ++i) {
-        char path[256], body[1024];
-        snprintf(path, sizeof(path), "private/var/db/dslocal/nodes/Default/users/%s.plist", users[i].name);
-        snprintf(body, sizeof(body),
-                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-                 "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-                 "<plist version=\"1.0\">\n<dict>\n"
-                 "  <key>name</key><array><string>%s</string></array>\n"
-                 "  <key>uid</key><array><string>%s</string></array>\n"
-                 "  <key>gid</key><array><string>%s</string></array>\n"
-                 "  <key>home</key><array><string>%s</string></array>\n"
-                 "  <key>shell</key><array><string>%s</string></array>\n"
-                 "  <key>realname</key><array><string>%s</string></array>\n"
-                 "  <key>generateduid</key><array><string>%s</string></array>\n"
-                 "</dict>\n</plist>\n",
-                 users[i].name, users[i].uid, users[i].gid, users[i].home, users[i].shell, users[i].realname, users[i].uuid);
-        if (write_upper_file(upper, path, body)) return -1;
+
+    // Project all system accounts from lower /private/etc/passwd into dslocal/nodes/Default/users/.
+    int seeded_users = 0;
+    char *passwd = read_lower_text(lower_dir, "private/etc/passwd", NULL);
+    if (passwd) {
+        for (char *line = passwd; line && *line; ) {
+            char *nl = strchr(line, '\n');
+            if (nl) *nl = 0;
+            char *next = nl ? nl + 1 : NULL;
+            if (*line && *line != '#') {
+                char *f[7] = {0};
+                char *p = line;
+                int nf = 0;
+                while (nf < 7) {
+                    f[nf++] = p;
+                    char *colon = strchr(p, ':');
+                    if (!colon) break;
+                    *colon = 0;
+                    p = colon + 1;
+                }
+                if (nf == 7 && valid_account_name(f[0])) {
+                    char path[256], realname[256], body[1536];
+                    uint32_t uid_u = (uint32_t)strtol(f[2], NULL, 10);
+                    xml_escape_copy(realname, sizeof(realname), f[4]);
+                    snprintf(path, sizeof(path), "private/var/db/dslocal/nodes/Default/users/%s.plist", f[0]);
+                    snprintf(body, sizeof(body),
+                             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                             "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                             "<plist version=\"1.0\">\n<dict>\n"
+                             "  <key>name</key><array><string>%s</string></array>\n"
+                             "  <key>uid</key><array><string>%s</string></array>\n"
+                             "  <key>gid</key><array><string>%s</string></array>\n"
+                             "  <key>home</key><array><string>%s</string></array>\n"
+                             "  <key>shell</key><array><string>%s</string></array>\n"
+                             "  <key>realname</key><array><string>%s</string></array>\n"
+                             "  <key>generateduid</key><array><string>FFFFEEEE-DDDD-CCCC-BBBB-AAAA%08X</string></array>\n"
+                             "</dict>\n</plist>\n",
+                             f[0], f[2], f[3], f[5], f[6], realname, uid_u);
+                    if (!write_upper_file(upper, path, body)) ++seeded_users;
+                }
+            }
+            line = next;
+        }
+        free(passwd);
     }
-    static const struct { const char *name, *gid, *uuid; } groups[] = {
-        {"wheel", "0", "ABCDEFAB-CDEF-ABCD-EFAB-CDEF00000000"},
-        {"daemon", "1", "ABCDEFAB-CDEF-ABCD-EFAB-CDEF00000001"},
-        {"staff", "20", "ABCDEFAB-CDEF-ABCD-EFAB-CDEF00000014"},
-        {"_windowserver", "88", "ABCDEFAB-CDEF-ABCD-EFAB-CDEF00000058"},
-        {"nogroup", "-1", "ABCDEFAB-CDEF-ABCD-EFAB-CDEFFFFFFFFF"},
-    };
-    for (size_t i = 0; i < sizeof(groups) / sizeof(groups[0]); ++i) {
-        char path[256], body[1024];
-        snprintf(path, sizeof(path), "private/var/db/dslocal/nodes/Default/groups/%s.plist", groups[i].name);
-        snprintf(body, sizeof(body),
-                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-                 "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-                 "<plist version=\"1.0\">\n<dict>\n"
-                 "  <key>name</key><array><string>%s</string></array>\n"
-                 "  <key>gid</key><array><string>%s</string></array>\n"
-                 "  <key>generateduid</key><array><string>%s</string></array>\n"
-                 "</dict>\n</plist>\n",
-                 groups[i].name, groups[i].gid, groups[i].uuid);
-        if (write_upper_file(upper, path, body)) return -1;
+    if (!seeded_users) {
+        static const struct { const char *name, *uid, *gid, *home, *shell, *realname, *uuid; } users[] = {
+            {"root", "0", "0", "/var/root", "/bin/sh", "System Administrator", "FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000000"},
+            {"daemon", "1", "1", "/var/root", "/usr/bin/false", "System Services", "FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000001"},
+            {"nobody", "-2", "-2", "/var/empty", "/usr/bin/false", "Unprivileged User", "FFFFEEEE-DDDD-CCCC-BBBB-AAAAFFFFFFFE"},
+            {"_windowserver", "88", "88", "/var/empty", "/usr/bin/false", "WindowServer", "FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000058"},
+        };
+        for (size_t i = 0; i < sizeof(users) / sizeof(users[0]); ++i) {
+            char path[256], body[1024];
+            snprintf(path, sizeof(path), "private/var/db/dslocal/nodes/Default/users/%s.plist", users[i].name);
+            snprintf(body, sizeof(body),
+                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                     "<plist version=\"1.0\">\n<dict>\n"
+                     "  <key>name</key><array><string>%s</string></array>\n"
+                     "  <key>uid</key><array><string>%s</string></array>\n"
+                     "  <key>gid</key><array><string>%s</string></array>\n"
+                     "  <key>home</key><array><string>%s</string></array>\n"
+                     "  <key>shell</key><array><string>%s</string></array>\n"
+                     "  <key>realname</key><array><string>%s</string></array>\n"
+                     "  <key>generateduid</key><array><string>%s</string></array>\n"
+                     "</dict>\n</plist>\n",
+                     users[i].name, users[i].uid, users[i].gid, users[i].home, users[i].shell, users[i].realname, users[i].uuid);
+            if (write_upper_file(upper, path, body)) return -1;
+        }
     }
+
+    // Project all system groups from lower /private/etc/group into dslocal/nodes/Default/groups/.
+    int seeded_groups = 0;
+    char *group = read_lower_text(lower_dir, "private/etc/group", NULL);
+    if (group) {
+        for (char *line = group; line && *line; ) {
+            char *nl = strchr(line, '\n');
+            if (nl) *nl = 0;
+            char *next = nl ? nl + 1 : NULL;
+            if (*line && *line != '#') {
+                char *f[4] = {0};
+                char *p = line;
+                int nf = 0;
+                while (nf < 4) {
+                    f[nf++] = p;
+                    char *colon = strchr(p, ':');
+                    if (!colon) break;
+                    *colon = 0;
+                    p = colon + 1;
+                }
+                if (nf >= 3 && valid_account_name(f[0])) {
+                    char path[256], body[1536];
+                    uint32_t gid_u = (uint32_t)strtol(f[2], NULL, 10);
+                    snprintf(path, sizeof(path), "private/var/db/dslocal/nodes/Default/groups/%s.plist", f[0]);
+                    snprintf(body, sizeof(body),
+                             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                             "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                             "<plist version=\"1.0\">\n<dict>\n"
+                             "  <key>name</key><array><string>%s</string></array>\n"
+                             "  <key>gid</key><array><string>%s</string></array>\n"
+                             "  <key>generateduid</key><array><string>ABCDEFAB-CDEF-ABCD-EFAB-CDEF%08X</string></array>\n"
+                             "</dict>\n</plist>\n",
+                             f[0], f[2], gid_u);
+                    if (!write_upper_file(upper, path, body)) ++seeded_groups;
+                }
+            }
+            line = next;
+        }
+        free(group);
+    }
+    if (!seeded_groups) {
+        static const struct { const char *name, *gid, *uuid; } groups[] = {
+            {"wheel", "0", "ABCDEFAB-CDEF-ABCD-EFAB-CDEF00000000"},
+            {"daemon", "1", "ABCDEFAB-CDEF-ABCD-EFAB-CDEF00000001"},
+            {"staff", "20", "ABCDEFAB-CDEF-ABCD-EFAB-CDEF00000014"},
+            {"_windowserver", "88", "ABCDEFAB-CDEF-ABCD-EFAB-CDEF00000058"},
+            {"nogroup", "-1", "ABCDEFAB-CDEF-ABCD-EFAB-CDEFFFFFFFFF"},
+        };
+        for (size_t i = 0; i < sizeof(groups) / sizeof(groups[0]); ++i) {
+            char path[256], body[1024];
+            snprintf(path, sizeof(path), "private/var/db/dslocal/nodes/Default/groups/%s.plist", groups[i].name);
+            snprintf(body, sizeof(body),
+                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                     "<plist version=\"1.0\">\n<dict>\n"
+                     "  <key>name</key><array><string>%s</string></array>\n"
+                     "  <key>gid</key><array><string>%s</string></array>\n"
+                     "  <key>generateduid</key><array><string>%s</string></array>\n"
+                     "</dict>\n</plist>\n",
+                     groups[i].name, groups[i].gid, groups[i].uuid);
+            if (write_upper_file(upper, path, body)) return -1;
+        }
+    }
+    return 0;
+}
+
+static int seed_opaque_if_inaccessible(DirFs *lower_dir, int upper, const char *const *parents, size_t nparents,
+                                       const char *target) {
+    KernelOpened opened;
+    int err = dir_fs_ops.open(lower_dir, dir_fs_root(lower_dir), target, KOPEN_DIRECTORY | KOPEN_NOFOLLOW, 0,
+                              NULL, &opened);
+    if (!err) {
+        guest_resource_close(opened.resource);
+        return 0;
+    }
+    if (err != -LINUX_EACCES && err != -LINUX_EPERM) return 0;
+    for (size_t i = 0; i < nparents; ++i)
+        if (mkdirat(upper, parents[i], 0755) && errno != EEXIST) return -1;
+    if (mkdirat(upper, target, 0755) && errno != EEXIST) return -1;
+    char marker_path[ROOTFS_PATH_MAX];
+    snprintf(marker_path, sizeof(marker_path), "%s/.wh..wh..opq", target);
+    int fd = openat(upper, marker_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0 || close(fd)) return -1;
     return 0;
 }
 
@@ -298,7 +442,15 @@ static int prepare_darwin_upper(Rootfs *fs, int upper) {
                                       "private/var/db/dslocal/nodes/Default", KOPEN_DIRECTORY | KOPEN_NOFOLLOW, 0,
                                       NULL, &dslocal);
     if (!dslocal_err) guest_resource_close(dslocal.resource);
-    else if (dslocal_err == -LINUX_EACCES && seed_darwin_dslocal(upper)) return -1;
+    else if (dslocal_err == -LINUX_EACCES && seed_darwin_dslocal(lower_dir, upper)) return -1;
+    // Isolate host-restricted system daemon state directories into opaque upper directories
+    // so guest tccd and securityagent can manage their own databases cleanly.
+    const char *tcc_parents[] = {"Library", "Library/Application Support"};
+    if (seed_opaque_if_inaccessible(lower_dir, upper, tcc_parents, 2, "Library/Application Support/com.apple.TCC"))
+        return -1;
+    const char *sa_parents[] = {"private", "private/var", "private/var/db"};
+    if (seed_opaque_if_inaccessible(lower_dir, upper, sa_parents, 3, "private/var/db/securityagent"))
+        return -1;
     return 0;
 }
 
