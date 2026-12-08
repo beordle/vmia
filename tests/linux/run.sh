@@ -110,6 +110,9 @@ fi
 # ptrace: tracing set up and let go, signal-delivery-stops and what a restart passes on
 # (core/task/ptrace.h).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/ptrace.c" -o "$out/ptrace"
+# ptrace's system call stops and events: PTRACE_SYSCALL, GET_SYSCALL_INFO, a skipped or replaced
+# call, fork, vfork, clone, execve and exit, the new task traced from its birth.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/ptrace_syscall.c" -o "$out/ptrace_syscall"
 # A jobserver loop as GNU make's: waits with pselect6's, ppoll's and epoll_pwait's mask.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jobserver.c" -o "$out/jobserver"
 # The vDSO's clocks against the system calls (core/task/vdso.h).
@@ -258,6 +261,7 @@ expect fork-blocked-host 0 timeout 60 "$out/fork_blocked"
 expect exec-blocked-host 0 timeout 60 "$out/fork_blocked" exec
 expect pidfd-host 0 timeout 60 "$out/pidfd"
 expect ptrace-host 0 timeout 60 "$out/ptrace"
+expect ptrace-syscall-host 0 timeout 60 "$out/ptrace_syscall"
 expect proc-fdinfo-host 0 "$out/proc_fdinfo"
 expect poll-normal-readiness-host 0 "$out/poll_normal_readiness"
 
@@ -266,6 +270,7 @@ expect shadow-fork-blocked 0 timeout 60 $run --root / "$out/fork_blocked"
 expect shadow-exec-blocked 0 timeout 60 $run --root / "$out/fork_blocked" exec
 expect shadow-pidfd 0 timeout 60 $run --root / "$out/pidfd"
 expect shadow-ptrace 0 timeout 60 $run --root / "$out/ptrace"
+expect shadow-ptrace-syscall 0 timeout 60 $run --root / "$out/ptrace_syscall"
 expect shadow-proc-fdinfo 0 $run --root / "$out/proc_fdinfo"
 expect shadow-eventfd-write-size 0 $run --root / "$out/eventfd_write_size"
 expect shadow-epoll-nested-edge 0 $run --root / "$out/epoll_nested_edge"
@@ -336,6 +341,8 @@ for window in chunked linear; do
     expect_line shadow-process-state-window-$window stdout PASSED
     expect shadow-pidfd-window-$window 0 timeout 60 $run --debug window=$window --root / "$out/pidfd"
     expect shadow-ptrace-window-$window 0 timeout 60 $run --debug window=$window --root / "$out/ptrace"
+    expect shadow-ptrace-syscall-window-$window 0 timeout 60 $run --debug window=$window --root / \
+        "$out/ptrace_syscall"
 done
 # A fork child's private file mappings (written, dropped, protected, moved pages, a file written after
 # the fork) and the memory of processes that get the window of one that ended (fork_file.c): natively,

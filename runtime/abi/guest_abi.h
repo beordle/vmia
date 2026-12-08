@@ -99,6 +99,14 @@ typedef struct GuestAbi {
     int (*ptrace_regs_set)(GuestContext *regs, uint64_t bases[2], int64_t *syscall, const void *in);
     void (*ptrace_fpregs_get)(const GuestContext *regs, void *out);
     int (*ptrace_fpregs_set)(GuestContext *regs, const void *in);
+    // ptrace's system call stops (core/task/ptrace.h). A call stopped before it runs shows its tracer
+    // what Linux's shows there (syscall_entry_view: x86-64's rax is -ENOSYS, AArch64's registers are
+    // as the call found them), and then runs again from its instruction as system call `number`,
+    // with the registers its tracer left (syscall_rerun). audit_arch is PTRACE_GET_SYSCALL_INFO's
+    // `arch` (AUDIT_ARCH_*).
+    void (*syscall_entry_view)(GuestContext *regs);
+    void (*syscall_rerun)(GuestContext *regs, uint64_t number);
+    uint32_t audit_arch;
 } GuestAbi;
 
 enum { GUEST_CONTEXT_RECORD_MAX = 4096 };

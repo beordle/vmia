@@ -2487,6 +2487,9 @@ static int run_first_program(WorkerProcess *self, GuestAddress entry, GuestAddre
     if (error) return error;
     start_inprocess(self);
     set_entry_state(self, active, entry, sp);
+    // The program looks at what it is to take before its first instruction, as Linux's return to
+    // user mode does: its tracer's stop (kernel_ptrace_program_started), signals sent meanwhile.
+    if (kernel_signal_deliverable(&active->guest.task)) x86_shadow_request_safe_point(&active->shadow);
     return enter_guest();
 }
 

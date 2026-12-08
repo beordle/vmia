@@ -4,6 +4,7 @@
 
 #include "core/guest.h"
 #include "core/perf/perf.h"
+#include "core/task/ptrace.h"
 #include "core/task/sys_process.h"
 
 void kernel_observe_bind(KernelTask *task) {
@@ -36,7 +37,8 @@ uint32_t kernel_observe_refresh(KernelTask *task) {
     if (atomic_load_explicit(&task->seccomp, memory_order_acquire)) work |= KERNEL_WORK_SECCOMP;
     if (linux_trace_mask()) work |= KERNEL_WORK_TRACE;
     if (kernel_perf_observes(task)) work |= KERNEL_WORK_PERF;
-    const uint32_t mine = KERNEL_WORK_SECCOMP | KERNEL_WORK_PERF | KERNEL_WORK_TRACE;
+    if (kernel_ptrace_traced(task)) work |= KERNEL_WORK_PTRACE;
+    const uint32_t mine = KERNEL_WORK_SECCOMP | KERNEL_WORK_PERF | KERNEL_WORK_TRACE | KERNEL_WORK_PTRACE;
     uint32_t old = atomic_load_explicit(task->work, memory_order_relaxed);
     while (!atomic_compare_exchange_weak_explicit(task->work, &old, (old & ~mine) | work, memory_order_acq_rel,
                                                   memory_order_relaxed)) {}

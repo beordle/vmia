@@ -1,6 +1,7 @@
 #include "core/task/vfork.h"
 #include "core/task/seccomp.h"
 #include "core/linux_errno.h"
+#include "core/task/ptrace.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 #include "core/task/sys_task.h"
@@ -29,6 +30,8 @@ typedef struct KernelVfork {
     KernelSignalQueue pending;
     int killed; // the signal that ended the child (kernel_vfork_kill), or 0
     int exited; // the child ended in the table (kernel_vfork_exit)
+    // Its side of ptrace, in its clone call (core/task/ptrace.h): the child's is its own, from nothing.
+    KernelTraceStop trace_stop;
     void *saved;
 } KernelVfork;
 
@@ -76,6 +79,7 @@ static KernelVfork *save_parent(KernelTask *task, void *saved) {
     record->seccomp = kernel_seccomp_retain(atomic_load(&task->seccomp));
     record->seccomp_sync_nnp = atomic_load(&task->seccomp_sync_nnp);
     record->tid = task->tid;
+    record->trace_stop = task->trace_stop;
     memcpy(record->comm, task->comm, sizeof(record->comm));
     record->saved = saved;
     return record;
@@ -163,6 +167,7 @@ int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, const GuestHos
     kernel_task_unlink(task);
     task->process = process;
     kernel_task_link(task);
+    task->trace_stop = (KernelTraceStop){0};
     ++parent->vfork_children;
     process->vfork_next = parent->vfork_first;
     parent->vfork_first = process;
@@ -213,6 +218,10 @@ void *kernel_vfork_join(KernelTask *task, int64_t *result) {
     kernel_signal_queue_clear(&task->pending);
     move_pending(&record->pending, &task->pending);
     kernel_task_set_tid(task, record->tid);
+    // Back in its clone, which its tracer sees end (the stop made for it meanwhile, then
+    // PTRACE_EVENT_VFORK_DONE, then its exit stop: kernel_ptrace_after_call).
+    task->trace_stop = record->trace_stop;
+    if (*result > 0) kernel_ptrace_vfork_done(task, (int32_t)*result);
     if (memcmp(task->comm, record->comm, sizeof(record->comm))) kernel_task_set_comm(task, record->comm);
     task->signal_mask = record->signal_mask;
     task->altstack = record->altstack;

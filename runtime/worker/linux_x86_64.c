@@ -1428,6 +1428,9 @@ static __attribute__((noinline)) _Noreturn void run_on_dispatch_stack(WorkerThre
     // thread waits likewise until its creator has listed it (start_child).
     kernel_lock_acquire(&thread->task, KSYS_LOCK_SIGNAL);
     kernel_lock_release(&thread->task);
+    // A new program looks at what it is to take before its first instruction, as Linux's return to
+    // user mode does: its tracer's stop (kernel_ptrace_program_started), signals sent meanwhile.
+    if (program && kernel_signal_deliverable(&thread->task)) atomic_store(&thread->guest.interrupted, 1);
     if (program) worker.engine->start(&thread->guest, program, NULL);
     worker.engine->resume(&thread->guest);
     abort(); // resume does not return

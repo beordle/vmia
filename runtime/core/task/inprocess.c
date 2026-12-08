@@ -3,6 +3,7 @@
 #include "core/task/inprocess.h"
 #include "core/linux_errno.h"
 #include "core/instance/instance.h"
+#include "core/task/ptrace.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 #include "core/task/timer.h"
@@ -98,7 +99,9 @@ int64_t kernel_inprocess_exec(KernelInprocess *inprocess, KernelTask *task, cons
     KernelItimerState real; // which execve keeps
     kernel_timers_export_real(task->process, &real);
     kernel_cpu_carry(child.process, task->process); // what the vfork child used is the program's
+    kernel_ptrace_take_over(child.task, task); // its execve, which the event carries on
     kernel_process_exec(child.task, exec);
+    kernel_ptrace_program_started(child.task);
     guest_fd_close_on_exec(child.files);
     kernel_signal_on_exec(child.task);
     kernel_timers_import_real(child.process, &real);
