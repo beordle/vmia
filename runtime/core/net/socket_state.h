@@ -90,8 +90,6 @@ typedef struct {
     _Atomic uint8_t tcp_refusal; // guest loopback refusal and its disconnect state
     _Atomic uint8_t udp_shutdown; // guest direction bits, visible to the readiness relay
     uint8_t udp_native_connected; // a native UDP association can exist with a peer port of zero
-    uint8_t udp_native_loopback_bound; // an exclusive bind to a host loopback address
-    uint8_t tcp_native_reserved; // an exclusive host-loopback bind that has yet to listen or connect
     uint8_t tcp_native_exported; // a native recipient can hold the transport beyond our wrappers
     _Atomic int tcp_native_active;
     int64_t tcp_native_hold; // broker transport, replaceable while unused by local wrappers
@@ -118,30 +116,20 @@ typedef struct {
 
 typedef struct {
     KernelObjectId description;
-    KernelNetSockaddr native_local; // exact native loopback binding eligible for instance delivery
     KernelNetSockaddr peer;
     uint32_t receive_limit;
     uint8_t connected;
     uint8_t input_published;
 } KernelUdpIngress;
 
-typedef struct {
-    KernelObjectId description;
-    KernelNetSockaddr local;
-} KernelTcpReservation;
-
 // Receive queues use the instance lock and the destination's description generation. The rest
 // of each socket's state uses its description lock. Publication and reuse of a description
 // synchronize with the queue lock, so a sender needs no second description lock or reference.
 typedef struct {
     _Atomic uint32_t udp_lock;
-    _Atomic uint32_t tcp_reservation_lock;
     uint64_t udp_sequence;
     uint16_t udp_used[3];
-    uint16_t native_used; // highest description slot with a native binding
-    uint16_t tcp_reservations_used;
     KernelSocketState records[KERNEL_OBJECTS];
-    KernelTcpReservation tcp_reservations[KERNEL_OBJECTS];
     KernelUdpIngress ingress[KERNEL_OBJECTS];
     KernelUdpDatagram small[KERNEL_UDP_SMALL_SLOTS];
     KernelUdpDatagram large[KERNEL_UDP_LARGE_SLOTS];
@@ -153,13 +141,8 @@ typedef struct {
 
 struct Instance;
 void kernel_socket_state_init(struct Instance *instance, KernelObjectId id, const KernelSocketState *initial);
-KernelNetSockaddr kernel_tcp_reservation_update(struct Instance *instance, KernelObjectId id, KernelNetSockaddr local);
-int kernel_tcp_reservation_contains(struct Instance *instance, const KernelNetSockaddr *local, KernelObjectId source);
-void kernel_udp_ingress_set(struct Instance *instance, KernelObjectId id, KernelNetSockaddr native_local,
-                            KernelNetSockaddr peer, int connected, size_t receive_limit);
-KernelObjectId kernel_udp_native_receiver(struct Instance *instance, const KernelNetSockaddr *local);
-int kernel_udp_native_enqueue(struct Instance *instance, KernelObjectId id, const KernelNetSockaddr *local,
-                             KernelSocketPeer sender, const void *bytes, size_t size, KernelTimespec arrival);
+void kernel_udp_ingress_set(struct Instance *instance, KernelObjectId id, KernelNetSockaddr peer, int connected,
+                            size_t receive_limit);
 int kernel_udp_loopback_enqueue(struct Instance *instance, KernelObjectId id, KernelSocketPeer sender,
                                 const void *bytes, size_t size, KernelTimespec arrival);
 int kernel_udp_dns_enqueue(struct Instance *instance, KernelObjectId id, KernelSocketPeer sender,

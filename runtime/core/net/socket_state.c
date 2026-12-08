@@ -35,61 +35,15 @@ void kernel_socket_state_init(Instance *instance, KernelObjectId id, const Kerne
     kernel_ptable_unlock_word(&table->udp_lock);
 }
 
-KernelNetSockaddr kernel_tcp_reservation_update(Instance *instance, KernelObjectId id, KernelNetSockaddr local) {
-    KernelSharedSockets *table = instance->inet_sockets;
-    kernel_ptable_lock_word(instance->processes, &table->tcp_reservation_lock);
-    KernelTcpReservation *entry = &table->tcp_reservations[id.index];
-    KernelNetSockaddr previous = kernel_object_same(entry->description, id) ? entry->local : (KernelNetSockaddr){0};
-    *entry = (KernelTcpReservation){.description = id, .local = local};
-    if (local.port && id.index > table->tcp_reservations_used) table->tcp_reservations_used = (uint16_t)id.index;
-    kernel_ptable_unlock_word(&table->tcp_reservation_lock);
-    return previous;
-}
-
-int kernel_tcp_reservation_contains(Instance *instance, const KernelNetSockaddr *local, KernelObjectId source) {
-    KernelSharedSockets *table = instance->inet_sockets;
-    int found = 0;
-    kernel_ptable_lock_word(instance->processes, &table->tcp_reservation_lock);
-    for (unsigned i = 1; i <= table->tcp_reservations_used; ++i) {
-        const KernelTcpReservation *entry = &table->tcp_reservations[i];
-        if (!kernel_net_sockaddr_equal(&entry->local, local) || kernel_object_same(entry->description, source) ||
-            !kernel_object_live(instance->objects, entry->description)) continue;
-        found = 1;
-        break;
-    }
-    kernel_ptable_unlock_word(&table->tcp_reservation_lock);
-    return found;
-}
-
-void kernel_udp_ingress_set(Instance *instance, KernelObjectId id, KernelNetSockaddr native_local,
-                            KernelNetSockaddr peer, int connected, size_t receive_limit) {
+void kernel_udp_ingress_set(Instance *instance, KernelObjectId id, KernelNetSockaddr peer, int connected,
+                            size_t receive_limit) {
     KernelSharedSockets *table = instance->inet_sockets;
     kernel_ptable_lock_word(instance->processes, &table->udp_lock);
     KernelUdpIngress *ingress = &table->ingress[id.index];
-    ingress->native_local = native_local;
     ingress->peer = peer;
     ingress->connected = connected;
     ingress->receive_limit = (uint32_t)receive_limit;
-    if (native_local.port && id.index > table->native_used) table->native_used = (uint16_t)id.index;
     kernel_ptable_unlock_word(&table->udp_lock);
-}
-
-KernelObjectId kernel_udp_native_receiver(Instance *instance, const KernelNetSockaddr *local) {
-    KernelSharedSockets *table = instance->inet_sockets;
-    KernelObjectId found = {0};
-    kernel_ptable_lock_word(instance->processes, &table->udp_lock);
-    for (unsigned index = 1; index <= table->native_used; ++index) {
-        const KernelUdpIngress *candidate = &table->ingress[index];
-        if (!kernel_net_sockaddr_equal(&candidate->native_local, local) ||
-            !kernel_object_live(instance->objects, candidate->description)) continue;
-        if (kernel_object_valid(found)) {
-            found = (KernelObjectId){0};
-            break;
-        }
-        found = candidate->description;
-    }
-    kernel_ptable_unlock_word(&table->udp_lock);
-    return found;
 }
 
 static unsigned udp_queued(KernelSharedSockets *table, KernelObjectId id, KernelUdpDatagram **oldest,
@@ -130,8 +84,8 @@ static void udp_publish_input(Instance *instance, KernelObjectId id, int ready) 
     if (!ready) ingress->input_published = 0;
 }
 
-static int udp_enqueue(Instance *instance, KernelObjectId id, const KernelNetSockaddr *native_local,
-                       KernelSocketPeer sender, const void *bytes, size_t size, KernelTimespec arrival, int dns) {
+static int udp_enqueue(Instance *instance, KernelObjectId id, KernelSocketPeer sender, const void *bytes, size_t size,
+                       KernelTimespec arrival, int dns) {
     if (size > KERNEL_DNS_MESSAGE_MAX) return -LINUX_EMSGSIZE;
     KernelSharedSockets *table = instance->inet_sockets;
     DatagramPool pools[UDP_POOLS];
@@ -142,8 +96,6 @@ static int udp_enqueue(Instance *instance, KernelObjectId id, const KernelNetSoc
     const KernelUdpIngress *ingress = &table->ingress[id.index];
     int result = 0;
     if (!kernel_object_same(ingress->description, id) || !kernel_object_live(instance->objects, id)) {
-        result = -LINUX_ECONNREFUSED;
-    } else if (native_local && !kernel_net_sockaddr_equal(&ingress->native_local, native_local)) {
         result = -LINUX_ECONNREFUSED;
     } else if (!dns && (!ingress->receive_limit ||
                         (ingress->connected && !kernel_net_sockaddr_equal(&sender.address, &ingress->peer)))) {
@@ -157,7 +109,6 @@ static int udp_enqueue(Instance *instance, KernelObjectId id, const KernelNetSoc
             result = -LINUX_ENOBUFS;
         } else {
             KernelUdpDatagram *packet = &pool->packets[slot];
-            if (native_local) sender.family = (uint8_t)table->records[id.index].family;
             packet->sender = sender;
             packet->sequence = ++table->udp_sequence;
             packet->arrival = arrival;
@@ -176,17 +127,12 @@ static int udp_enqueue(Instance *instance, KernelObjectId id, const KernelNetSoc
 
 int kernel_udp_loopback_enqueue(Instance *instance, KernelObjectId id, KernelSocketPeer sender,
                                 const void *bytes, size_t size, KernelTimespec arrival) {
-    return udp_enqueue(instance, id, NULL, sender, bytes, size, arrival, 0);
-}
-
-int kernel_udp_native_enqueue(Instance *instance, KernelObjectId id, const KernelNetSockaddr *local,
-                             KernelSocketPeer sender, const void *bytes, size_t size, KernelTimespec arrival) {
-    return udp_enqueue(instance, id, local, sender, bytes, size, arrival, 0);
+    return udp_enqueue(instance, id, sender, bytes, size, arrival, 0);
 }
 
 int kernel_udp_dns_enqueue(Instance *instance, KernelObjectId id, KernelSocketPeer sender,
                            const void *bytes, size_t size, KernelTimespec arrival) {
-    return udp_enqueue(instance, id, NULL, sender, bytes, size, arrival, 1);
+    return udp_enqueue(instance, id, sender, bytes, size, arrival, 1);
 }
 
 int64_t kernel_udp_read(Instance *instance, KernelObjectId id, KernelSocketPeer *sender,
@@ -253,10 +199,7 @@ void kernel_udp_reap(Instance *instance) {
     for (unsigned index = 1; index < KERNEL_OBJECTS; ++index) {
         KernelUdpIngress *ingress = &table->ingress[index];
         if (ingress->input_published && !notified[index]) udp_publish_input(instance, ingress->description, 0);
-        if (ingress->native_local.port && !kernel_object_live(instance->objects, ingress->description))
-            ingress->native_local = (KernelNetSockaddr){0};
     }
-    while (table->native_used && !table->ingress[table->native_used].native_local.port) --table->native_used;
     udp_trim_pools(table);
     kernel_ptable_unlock_word(&table->udp_lock);
 }

@@ -57,7 +57,8 @@ const DebugOptionInfo *const instance_debug_options[] = {
 };
 static const char *const sandboxes[] = {"app-sandbox", NULL};
 const RunHost instance_host = {.platform = "linux/arm64", .sandboxes = sandboxes, .serial = true,
-                               .detach = true, .exec = true, .snapshot = true};
+                               .detach = true, .exec = true, .snapshot = true,
+                               .publish = true};
 
 // Where the process's memory is (host/darwin/window_memory.h). A guest window, an experiment
 // (refactor/22-single-process.md, sections 13 and 14), off by default: the process's memory in one
@@ -127,6 +128,8 @@ int darwin_worker_main(const WorkerStart *start) {
     static DarwinGuestSettings settings = {.streams = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}};
     settings.egress = start->egress;
     settings.dns = start->dns;
+    settings.publish = start->publish.items;
+    settings.publish_count = start->publish.count;
     darwin_guest_set_settings(&settings);
     WindowSetting window;
     const char *memory_error = window_setting_from_debug(&window);

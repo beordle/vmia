@@ -83,12 +83,6 @@ acknowledges the failed attempt and returns `ECONNABORTED`. An acknowledged atte
 the description ready for a new connection. `connect(AF_UNSPEC)` can end the failed attempt
 explicitly. A refusal that has yet to be read remains available once, and subsequent reads on
 the disconnected socket report `ENOTCONN`. A new connection can begin immediately.
-An instance using host loopback also records its
-explicit, exclusive loopback binds until they start listening, initiate a host connection,
-enable address sharing, or lose the last reference. Core uses a live record to complete the
-same refusal for a bound port that has no listener. The host handles unmatched destinations
-and native data I/O. The reservation is keyed by the description generation, so another
-process in the instance can find it and a later listener can reuse the port.
 
 A private TCP bind takes a guest address lease owned by the open description. Core binds the
 host socket when it starts listening or finds a listener for an outgoing connection. A refusal
@@ -96,7 +90,7 @@ before that point releases the lease even when another process holds the descrip
 `getsockname` can still report the old address. Published ports bind the host at `bind` time.
 File aliases and socket settings stay with the description.
 
-For native loopback in a macOS instance, core moves a dormant TCP transport into a broker hold
+In a macOS instance, core moves a dormant TCP transport into a broker hold
 before native fork. Workers inherit the guard and borrow the transport for operations such as
 `bind`, `getsockname` and socket options. The broker can replace an exclusively retained
 transport after a synthetic refusal to release the real port. Connect, listen and native FD export
@@ -121,8 +115,7 @@ and EOF still determine when a read can finish. A sleeping receive wakes at the 
 even if a partially copied read needs fewer additional bytes. Both local readiness and the
 cross-process relay apply the same threshold to the host queue and continue to report EOF below
 it. The relay can sample the threshold without taking the description lock. The macOS ARM64
-instance promotes the socket description before a native fork, while keeping host loopback
-addresses. Both macOS ARM64 launch modes use the core poll and epoll implementation. The
+instance promotes the socket description before a native fork. Both macOS ARM64 launch modes use the core poll and epoll implementation. The
 instance provides shared descriptions and the cross-process readiness relay.
 
 `SO_DOMAIN` and `SO_PROTOCOL` read the Linux identity of the open socket. Internet
@@ -214,15 +207,6 @@ destination's open description. Packets accepted before a peer change remain que
 sender can close and its port can be reused while the packet still names its original source.
 When the receiver closes, unread packets are reclaimed with that description's generation.
 Blocked receivers and epoll waiters can observe queue readiness through the instance relay.
-
-Darwin instances keep native loopback address and port binding. An exact UDP loopback
-bind without address or port reuse can also publish the native endpoint beside the receive
-queue's description. A guest sender in the same instance can deliver directly to that queue
-after acquiring its source port from the host. Admission rechecks the endpoint, description
-generation and peer under the queue lock. Wildcard, shared-port and host traffic can still
-use native delivery. Changes to a native binding or peer are made with its instance entry
-temporarily withdrawn. Enabling reuse retires the entry for that binding. Unread packets
-survive a peer change until consumed or reclaimed.
 
 Loopback datagrams and synthetic DNS answers use one enqueue order with separate storage
 budgets. Each loopback destination is also bounded by its receive buffer. Excess packets can
@@ -674,8 +658,13 @@ is gone.
   (`windows/children.c`), so parent and child are one loopback network, as on Linux. A direct
   TCP socket can be inherited before bind. A later private lease and listener are shared with
   the other holders of that description.
-- **macOS** uses `KernelLocalInstance` with native loopback addresses and ports. Eligible
-  intra-instance UDP datagrams use the shared receive queue.
+- **macOS** (and the iOS worker) uses `KernelLocalInstance` too, in the instance's shared
+  memory that the supervisor formats and every worker attaches, fork children included: the same
+  loopback table as Linux and Windows. Until this change macOS kept the host's own loopback
+  addresses and ports (`instance->loopback` was NULL), with exact TCP binds reserved and exact UDP
+  binds delivered through the shared receive queue on the side; core no longer has that path
+  (`native_loopback_instance`, the TCP reservations, the native UDP receivers). On a Mac this is
+  compiled only.
 
 TCP names follow the description's lifetime across `fork`. Closing the last reference frees its
 lease. When a process exits, conflicting binds and table sweeps can remove entries whose
@@ -688,14 +677,15 @@ description generation has retired. UDP cleanup can probe whether the host addre
 them to the instance's first process, which enters each in the instance's loopback table
 (`KERNEL_LOOPBACK_PUBLISH`) before its program runs, and so before any fork; a restore publishes
 what its own command line names, since a snapshot keeps none. A setting it cannot use stops it
-before the guest runs (status 125). The Linux and Windows x64 workers do this alike: on Windows the
+before the guest runs (status 125). The Linux, Windows x64 and macOS workers do this alike: on Windows the
 ports travel in the worker's options (`WindowsWorkerOptions.publish`), and the launcher gives the
 AppContainer its network capabilities when any port is published, even with `--egress deny`, so
 that host clients can connect. Under wine `tests/net/run.sh` (`net-published`) checks it; on a
 real Windows it has not run, and whether a host client on `127.0.0.1` reaches a listener in an
-AppContainer without a loopback exemption is not known (`--sandbox none` does not ask). The
-Windows ARM64 worker and macOS do not publish: macOS's guest sockets are the host's own, at their
-guest ports (`instance->loopback` is NULL there), so `-p` would need a forwarder or the table.
+AppContainer without a loopback exemption is not known (`--sandbox none` does not ask). On macOS
+the ports travel in the start record (`publish`, host/darwin/worker_start.h) of the instance's
+first worker, not of an exec'd one, and `darwin_guest_init` enters them; compiled only, not run on
+a Mac. The Windows ARM64 worker does not publish.
 
 A guest socket that binds a published guest port on an address the host reaches (the wildcard or
 eth0's address, not `127.0.0.1`, as with Docker) binds its host socket at the published host

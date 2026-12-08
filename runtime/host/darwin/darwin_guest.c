@@ -1,4 +1,5 @@
 #include "core/net/egress.h"
+#include "core/net/loopback.h"
 #include "host/posix/kernel_thread.h"
 // The macOS worker's guest process (darwin_guest.h): its signals, threads, memory and processes.
 //
@@ -158,6 +159,22 @@ static int configure_egress(Instance *instance) {
         return -1;
     }
     instance->egress = kernel_egress_of(&darwin_egress);
+    return 0;
+}
+
+// The ports the host may reach the guest's sockets at (-p), as docker -p takes them, in the
+// instance's loopback table (core/net/loopback.h), which its every process shares: the first
+// process enters them, a restore too, as a snapshot keeps none.
+static int publish_ports(Instance *instance) {
+    for (size_t i = 0; given && i < given->publish_count; ++i) {
+        KernelLoopbackName name;
+        if (kernel_loopback_parse_publish(given->publish[i], &name) ||
+            instance->loopback(instance, KERNEL_LOOPBACK_PUBLISH, &name, &name)) {
+            fprintf(stderr, "vmia: -p %s: must be [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp], with each guest port once\n",
+                    given->publish[i]);
+            return -1;
+        }
+    }
     return 0;
 }
 
@@ -835,10 +852,8 @@ int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, 
     memory->objects = root.process.instance->objects;
     root.process.instance->unix_host_handle = unix_host_handle;
     root.process.instance->open_handle = open_held_handle;
-    // The instance shares open socket descriptions. Addresses still use host loopback.
-    root.process.instance->loopback = NULL;
     if (!restoring) kernel_wake_service_arm(&shared_instance.wake, 1);
-    if (configure_egress(root.process.instance)) return -1;
+    if (configure_egress(root.process.instance) || publish_ports(root.process.instance)) return -1;
     inherit_ignored_signals();
     kernel_process_sigchld_changed(&root.process);
     kernel_signal_route_all(&root.process);

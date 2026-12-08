@@ -197,8 +197,6 @@ static SocketLength native_sockaddr(const KernelNetSockaddr *name, unsigned fami
 static void loopback_release(SocketObject *socket, const KernelInetNames *names);
 static int loopback_destination(SocketObject *socket, struct sockaddr_storage *peer, SocketLength *size,
                                 const void *bytes, size_t length);
-static int native_loopback_send(SocketObject *socket, const struct sockaddr_storage *to,
-                                const void *bytes, size_t size, int64_t *result);
 static int loopback_received(SocketObject *socket, struct sockaddr_storage *peer);
 static int udp_autobind(SocketObject *socket);
 static void disconnect_udp_host(SocketObject *socket);
@@ -213,7 +211,6 @@ static void close_socket_description(GuestFdResource resource, int explicit_clos
     SocketObject *socket = resource.metadata;
     socket_state_lock(socket);
     KernelInetNames names = socket->state->net;
-    int native_reserved = socket->state->tcp_native_reserved;
     int64_t tcp_hold = socket->state->tcp_native_hold;
     int pinned = socket->state->pin_attempted;
     int may_linger = explicit_close && socket_is_tcp(socket) &&
@@ -228,9 +225,9 @@ static void close_socket_description(GuestFdResource resource, int explicit_clos
     if (socket_is_tcp(socket)) kernel_wq_destroy(&socket->tcp_waiters);
     kernel_host_ready_unregister(&socket->readiness);
     egress_free(socket);
-    // Retire an exclusive reservation before the host can reuse the port. Other
-    // holders keep the description and native binding alive independently.
-    if (native_reserved || tcp_hold)
+    // Retire a held transport before the host can reuse its port. Other holders keep the
+    // description and the transport alive independently.
+    if (tcp_hold)
         guest_description_put(wrappers, socket->description_objects, socket->description, socket->file);
     if (tcp_hold && !kernel_object_live(socket->description_objects, socket->description))
         instance->release_handle(instance, tcp_hold);
@@ -238,7 +235,7 @@ static void close_socket_description(GuestFdResource resource, int explicit_clos
     if (may_linger) kernel_block_begin_current();
     host_socket_close((uintptr_t)socket->handle);
     if (may_linger) kernel_block_end_current();
-    if (!native_reserved && !tcp_hold)
+    if (!tcp_hold)
         guest_description_put(wrappers, socket->description_objects, socket->description, socket->file);
     kernel_shared_epoll_host_closed(instance, socket->description);
     if (!socket->description_objects || !kernel_object_live(socket->description_objects, socket->description)) {
@@ -2134,9 +2131,6 @@ static int64_t send_packet(const GuestSockets *sockets, SocketObject *socket, vo
         *peer = routed;
         *peer_size = routed_size;
     }
-    int64_t result;
-    if (route.action == KERNEL_EGRESS_DIRECT && socket_is_udp(socket) &&
-        native_loopback_send(socket, to, data, size, &result)) return result;
     return send_along(sockets, socket, data, size, &route, &destination, peer, peer_size, mode, deadline);
 }
 
@@ -3595,12 +3589,6 @@ static Instance *loopback_of(const SocketObject *socket) {
     return socket->family == LINUX_AF_INET || socket->family == LINUX_AF_INET6 ? instance : NULL;
 }
 
-static Instance *native_loopback_instance(void) {
-    KernelTask *task = kernel_current;
-    Instance *instance = task && task->process ? task->process->instance : NULL;
-    return instance && !instance->loopback && instance->inet_sockets ? instance : NULL;
-}
-
 static uint8_t loopback_protocol(const SocketObject *socket) {
     return socket->type == LINUX_DGRAM ? KERNEL_LOOPBACK_UDP : KERNEL_LOOPBACK_TCP;
 }
@@ -3648,58 +3636,6 @@ static KernelNetAddress source_for(const KernelNetAddress *bound, const KernelNe
     return loopback_address(!kernel_net_is_ipv4(destination));
 }
 
-// Look up exact instance endpoints only. The host still selects receivers for
-// wildcard, shared-port and non-instance traffic.
-static KernelNetSockaddr native_loopback_binding(NativeSocket handle) {
-    KernelNetSockaddr local = {0};
-    struct sockaddr_storage address;
-    SocketLength length = sizeof(address);
-    if (getsockname(handle, (struct sockaddr *)&address, &length) || !sockaddr_of(&address, &local) ||
-        kernel_net_classify(&local.address) != KERNEL_NET_LOOPBACK) return (KernelNetSockaddr){0};
-    int reuse = 0;
-    length = sizeof(reuse);
-    if (getsockopt(handle, SOL_SOCKET, SO_REUSEADDR, (char *)&reuse, &length) || reuse)
-        return (KernelNetSockaddr){0};
-#ifdef SO_REUSEPORT
-    length = sizeof(reuse);
-    if (getsockopt(handle, SOL_SOCKET, SO_REUSEPORT, (char *)&reuse, &length) || reuse)
-        return (KernelNetSockaddr){0};
-#endif
-    return local;
-}
-
-static void native_tcp_publish_reservation(SocketObject *socket, KernelNetSockaddr local) {
-    if (!local.port) return;
-    kernel_tcp_reservation_update(socket->instance, socket->description, local);
-    socket->state->tcp_native_reserved = 1;
-}
-
-static KernelNetSockaddr native_tcp_withdraw_reservation(SocketObject *socket) {
-    if (!socket->state->tcp_native_reserved) return (KernelNetSockaddr){0};
-    socket->state->tcp_native_reserved = 0;
-    return kernel_tcp_reservation_update(socket->instance, socket->description, (KernelNetSockaddr){0});
-}
-
-static void native_tcp_bound(SocketObject *socket, Instance *instance, NativeSocket handle) {
-    KernelNetSockaddr local = native_loopback_binding(handle);
-    if (!local.port) return;
-    // A reservation needs the description's lifetime even before any transport
-    // can be handed off. Keep the process lock while promoting its local state.
-    if (!socket->status) {
-        if (publish_socket_state(socket, instance) <= 0) return;
-        socket_state_lock(socket);
-    }
-    native_tcp_publish_reservation(socket, local);
-}
-
-static int native_tcp_destination_reserved(SocketObject *socket, const struct sockaddr_storage *address) {
-    Instance *instance = native_loopback_instance();
-    KernelNetSockaddr peer;
-    return instance && sockaddr_of(address, &peer) == socket->family && peer.port &&
-           kernel_net_classify(&peer.address) == KERNEL_NET_LOOPBACK &&
-           kernel_tcp_reservation_contains(instance, &peer, socket->description);
-}
-
 static int native_inet_bind(Instance *instance, NativeSocket handle, const struct sockaddr_storage *address,
                             SocketLength size) {
     if (!bind(handle, (const struct sockaddr *)address, size)) return 0;
@@ -3714,12 +3650,7 @@ static int native_inet_bind(Instance *instance, NativeSocket handle, const struc
 // the queue lock, since they can already hold a different socket description's lock.
 static void udp_update_ingress(SocketObject *socket) {
     KernelSocketState *state = socket->state;
-    int native_binding = state->udp_native_loopback_bound;
-    if (!socket->instance || (!state->net.bound && !native_binding)) return;
-    KernelNetSockaddr local = native_binding ? native_loopback_binding(socket->handle) : (KernelNetSockaddr){0};
-    // A socket that allowed sharing may already have other sockets bound to its port.
-    // Turning the reuse flag back off does not reinstate an exclusive binding.
-    if (native_binding && !local.port) state->udp_native_loopback_bound = 0;
+    if (!socket->instance || !state->net.bound) return;
     KernelNetSockaddr peer = state->net.peer;
     int connected = udp_connected(socket);
     if (!state->net.connected && state->routed_peer.family) peer = state->routed_peer.address;
@@ -3727,7 +3658,7 @@ static void udp_update_ingress(SocketObject *socket) {
         struct sockaddr_storage native;
         SocketLength length = sizeof(native);
         if (!getpeername(socket->handle, (struct sockaddr *)&native, &length) && sockaddr_of(&native, &peer) &&
-            !native_binding && kernel_net_classify(&peer.address) == KERNEL_NET_LOOPBACK)
+            kernel_net_classify(&peer.address) == KERNEL_NET_LOOPBACK)
             peer.address = kernel_net_gateway_address();
     }
     int bytes = state->rcvbuf;
@@ -3736,53 +3667,7 @@ static void udp_update_ingress(SocketObject *socket) {
         if (getsockopt(socket->handle, SOL_SOCKET, SO_RCVBUF, (char *)&bytes, &length) || bytes <= 0)
             bytes = 212992;
     }
-    kernel_udp_ingress_set(socket->instance, socket->description, local, peer, connected, (size_t)bytes);
-}
-
-static int native_loopback_send(SocketObject *socket, const struct sockaddr_storage *to,
-                                const void *bytes, size_t size, int64_t *result) {
-    Instance *instance = native_loopback_instance();
-    if (!instance) return 0;
-    struct sockaddr_storage connected;
-    SocketLength length = sizeof(connected);
-    if (socket->state->udp_native_connected) {
-        if (getpeername(socket->handle, (struct sockaddr *)&connected, &length)) return 0;
-        if (!to) to = &connected;
-    }
-    KernelNetSockaddr destination;
-    if (!to || !sockaddr_of(to, &destination) || !destination.port ||
-        kernel_net_classify(&destination.address) != KERNEL_NET_LOOPBACK) return 0;
-    if (socket->state->udp_native_connected && to != &connected) {
-        KernelNetSockaddr peer;
-        if (!sockaddr_of(&connected, &peer) || !kernel_net_sockaddr_equal(&destination, &peer)) return 0;
-    }
-    KernelObjectId receiver = kernel_udp_native_receiver(instance, &destination);
-    if (!kernel_object_valid(receiver)) return 0;
-    int error = udp_io_error(socket);
-    if (error) {
-        *result = -error;
-        return 1;
-    }
-    if (size > (kernel_net_is_ipv4(&destination.address) ? 65507u : 65527u)) {
-        *result = -LINUX_EMSGSIZE;
-        return 1;
-    }
-    // Reserve the source port on the host even when the packet stays in this instance.
-    // A native endpoint can reply to that port through the host socket.
-    if (bind_any(socket)) return 0;
-    struct sockaddr_storage address;
-    length = sizeof(address);
-    KernelSocketPeer sender = {0};
-    if (getsockname(socket->handle, (struct sockaddr *)&address, &length) ||
-        !sockaddr_of(&address, &sender.address) || !sender.address.port ||
-        kernel_net_is_ipv4(&sender.address.address) != kernel_net_is_ipv4(&destination.address)) return 0;
-    KernelNetClass source = kernel_net_classify(&sender.address.address);
-    if (source != KERNEL_NET_ANY && source != KERNEL_NET_LOOPBACK) return 0;
-    sender.address.address = source_for(&sender.address.address, &destination.address);
-    error = kernel_udp_native_enqueue(instance, receiver, &destination, sender, bytes, size, udp_arrival());
-    if (error && error != -LINUX_ENOBUFS) return 0;
-    *result = (int64_t)size;
-    return 1;
+    kernel_udp_ingress_set(socket->instance, socket->description, peer, connected, (size_t)bytes);
 }
 
 // Whether nothing on the host holds `host` any more: the host socket that did is closed in every
@@ -4046,7 +3931,6 @@ static int tcp_replace_dormant_transport(SocketObject *socket, NativeSocket old)
         close_socket(fresh);
         return error;
     }
-    KernelNetSockaddr reservation = native_tcp_withdraw_reservation(socket);
     if (parked) {
         Instance *instance = socket->instance;
         error = instance->replace_guarded_handle(instance, socket->state->tcp_native_hold, fresh);
@@ -4054,7 +3938,6 @@ static int tcp_replace_dormant_transport(SocketObject *socket, NativeSocket old)
     } else {
         error = replace_handle(socket, fresh);
     }
-    if (error) native_tcp_publish_reservation(socket, reservation);
     return error;
 }
 
@@ -4954,13 +4837,7 @@ static int socket_option(const GuestSockets *sockets, SocketObject *socket, Nati
             if (!error) socket->state->rcvbuf = budget;
             return error;
         }
-        int allow_reuse = level == SOL_SOCKET && (args[2] == 2 || args[2] == 15) && value;
-        KernelNetSockaddr reservation = allow_reuse ? native_tcp_withdraw_reservation(socket) : (KernelNetSockaddr){0};
-        if (setsockopt(handle, level, option, (const char *)&value, sizeof(value))) {
-            int failure = linux_error(net_error());
-            native_tcp_publish_reservation(socket, reservation);
-            return -failure;
-        }
+        if (setsockopt(handle, level, option, (const char *)&value, sizeof(value))) return -linux_error(net_error());
         if (args[1] == LINUX_SOL_SOCKET && args[2] == 7) socket->state->sndbuf = value * 2;
         if (args[1] == LINUX_SOL_SOCKET && args[2] == 8)
             socket->state->rcvbuf = value <= 0 ? 0 : value <= INT_MAX / 2 ? value * 2 : INT_MAX;
@@ -5057,10 +4934,8 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
         }
         if (op == GUEST_CONNECT) {
             if (socket_is_tcp(object)) {
-                if (native_tcp_destination_reserved(object, &address)) return tcp_refuse_connect(object, NULL);
                 error = tcp_activate_transport(object);
                 if (error) return error;
-                native_tcp_withdraw_reservation(object);
                 return connect_guest(sockets, resource, &address, size);
             }
             if (!socket_is_udp(object)) return connect_guest(sockets, resource, &address, size);
@@ -5075,19 +4950,9 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
                 object->state->routed_peer = (KernelSocketPeer){0};
             return error;
         }
-        KernelNetSockaddr local;
-        Instance *native_instance = native_loopback_instance();
-        int register_native = native_instance && sockaddr_of(&address, &local) &&
-                              kernel_net_classify(&local.address) == KERNEL_NET_LOOPBACK;
-        error = native_inet_bind(socket_is_tcp(object) ? native_instance : NULL, handle, &address, size);
+        error = native_inet_bind(socket_is_tcp(object) ? object->instance : NULL, handle, &address, size);
         if (error) return error;
         object->state->tcp_refused_local = (KernelNetSockaddr){0};
-        if (register_native && socket_is_tcp(object)) native_tcp_bound(object, native_instance, handle);
-        if (register_native && socket_is_udp(object)) {
-            // The host binding remains usable if the instance cannot share another description.
-            if (!object->status && share_socket(object) > 0) socket_state_lock(object);
-            if (object->status) object->state->udp_native_loopback_bound = 1;
-        }
         return 0;
     }
     case GUEST_LISTEN: {
@@ -5098,12 +4963,7 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
         if (instance && (error = loopback_listen(object, instance))) return error;
         error = tcp_activate_transport(object);
         if (error) return error;
-        KernelNetSockaddr reservation = native_tcp_withdraw_reservation(object);
-        if (listen(handle, (int)(uint32_t)args[1])) {
-            error = linux_error(net_error());
-            native_tcp_publish_reservation(object, reservation);
-            return -error;
-        }
+        if (listen(handle, (int)(uint32_t)args[1])) return -linux_error(net_error());
         object->state->listening = 1;
         if (atomic_load(&object->state->tcp_refusal) == KERNEL_TCP_REFUSAL_DETACHED)
             atomic_store(&object->state->tcp_refusal, 0);
@@ -5535,13 +5395,6 @@ int64_t guest_socket_operation(const GuestSockets *sockets, GuestOperation op, c
         int data = op == GUEST_SENDTO || op == GUEST_RECVFROM || op == GUEST_SENDMSG || op == GUEST_RECVMSG;
         if (!data) socket_state_lock(socket);
         int set_socket_option = op == GUEST_SETSOCKOPT && args[1] == LINUX_SOL_SOCKET;
-        int native_change = (op == GUEST_CONNECT || (set_socket_option && (args[2] == 2 || args[2] == 15))) &&
-                            socket->state->udp_native_loopback_bound;
-        if (native_change) {
-            // A different sender may run while the host changes the native binding or peer.
-            kernel_udp_ingress_set(socket->instance, socket->description, (KernelNetSockaddr){0},
-                                   (KernelNetSockaddr){0}, 0, 0);
-        }
         NativeSocket handle = socket->handle;
         if (op == GUEST_BIND || op == GUEST_GETSOCKNAME || op == GUEST_SETSOCKOPT || op == GUEST_GETSOCKOPT)
             result = tcp_borrow_transport(socket, &handle);
@@ -5550,9 +5403,7 @@ int64_t guest_socket_operation(const GuestSockets *sockets, GuestOperation op, c
         int borrowed = handle != socket->handle;
         if (!result) result = socket_operation(sockets, resource, handle, op, args);
         if (borrowed) close_socket(handle);
-        if (socket_is_udp(socket) &&
-            (native_change || op == GUEST_CONNECT || (!result && set_socket_option && args[2] == 8) ||
-             (!result && op == GUEST_BIND && socket->state->udp_native_loopback_bound)))
+        if (socket_is_udp(socket) && (op == GUEST_CONNECT || (!result && set_socket_option && args[2] == 8)))
             udp_update_ingress(socket);
         if (!data) socket_state_unlock(socket);
     }
