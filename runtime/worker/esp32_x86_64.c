@@ -349,8 +349,7 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
     int end = -1;
     if (t->parked) end = system_call(t);
     else if (t->held || wasm_host_kicked(&t->host) || t->task.exiting) end = safe_point(t, NULL, 0);
-    const IrMemory memory = {self, 0, 0, memory_read, memory_write,
-                             snapshot_lazy_active(self->space.memory.lazy) ? NULL : &self->space.paged.view};
+    const IrMemory memory = {self, 0, 0, memory_read, memory_write, &self->space.paged.view};
     for (int blocks = 0; end < 0 && blocks < SLICE_BLOCKS && !worker.finished; ++blocks) {
         const IrInterpCode *code = block_at(self, t->s.rip);
         if (!code) {
@@ -905,6 +904,7 @@ int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const ch
         if (worker.finished || ran < 0) break;
     }
     wasm_stdio_flush(&worker.stdio);
+    esp32_http_source_close(&worker.lazy_http);
     printf("[vmia-esp32] cos-lazy stats: snap=%lluB range_reqs=%u bytes_read=%lluB\n",
            (unsigned long long)worker.lazy_http.total_size,
            (unsigned)worker.lazy_http.range_requests,
