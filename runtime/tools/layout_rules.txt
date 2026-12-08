@@ -33,7 +33,9 @@ from core/ipc: core/ipc core/linux_errno.h core/guest.h core/types.h core/event/
 from core/util: core/util
 from abi: abi core/guest.h core/task/signal.h core/linux_errno.h core/types.h
 from arch: arch/*.h abi
-from arch/x86_64: arch/x86_64 arch/*.h abi
+# The IR (refactor/37-ir.md) knows no guest architecture and no host; a front end knows the IR.
+from arch/ir: arch/ir
+from arch/x86_64: arch/x86_64 arch/ir arch/*.h abi
 from arch/aarch64: arch/aarch64 arch/*.h abi
 from engine: engine arch abi core/linux_errno.h core/task/task.h core/task/sys_signal.h core/event/kernel_lock.h core/guest.h core/task/clock.h core/host_sync.h core/task/exec_hooks.h core/util/sha256.h core/util/debug_options.h core/no_vector.h core/syscall_fast.h
 from host/posix: host/posix core abi

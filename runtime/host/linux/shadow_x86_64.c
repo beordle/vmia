@@ -1363,5 +1363,6 @@ const LinuxEngine linux_shadow_engine = {
     .interrupted = shadow_interrupted,
     .arch_prctl = shadow_arch_prctl,
     .thread_bases = shadow_thread_bases,
+    .mapped_file = linux_shadow_mapped_file,
 };
 

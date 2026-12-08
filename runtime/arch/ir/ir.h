@@ -1,0 +1,238 @@
+#ifndef ELF_RUNTIME_ARCH_IR_IR_H
+#define ELF_RUNTIME_ARCH_IR_IR_H
+
+// The translators' intermediate representation (refactor/37-ir.md): what a guest architecture's
+// front end (arch/x86_64/lift.c) turns a block of guest code into, and what every way of running
+// it starts from: the interpreter (ir_interp.h) today; the WebAssembly encoder, the C emitter of
+// the offline tier and a host back end later. It knows no guest architecture and no host.
+//
+// A block is straight-line operations and one terminator. Within it values are SSA: an operation
+// defines at most one value, numbered by its index; there is no phi, since there is no control
+// flow inside a block but its exits. Guest state is a structure of the front end's (its layout,
+// IrGuest) that GET and PUT read and write at fixed offsets.
+//
+// Precise state. Every operation carries the index of the guest instruction it belongs to. An
+// operation that can leave the block early (an exit point: LOAD, STORE, ATOMIC_RMW, CMPXCHG,
+// EXIT_IF) comes, within its instruction, before every PUT of that instruction (and every CALL of
+// a helper that writes the state), and a STORE comes after every other exit point of its
+// instruction (ir_check enforces both): so wherever a block leaves early, the state is exactly that
+// before the instruction, whose address is insn_pc[insn]. The one exception is a locked
+// read-modify-write's retry: after its CMPXCHG found another value, which wrote nothing, an
+// EXIT_IF goes back to the instruction itself.
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+typedef enum {
+    IR_VOID = 0,
+    IR_I8,
+    IR_I16,
+    IR_I32, // also the type of a boolean: 0 or 1
+    IR_I64,
+    IR_F32, // no operation uses the floating types yet (x87 and SSE floating point: refactor/37-ir.md)
+    IR_F64,
+    IR_V128,
+    IR_TYPE_COUNT,
+} IrType;
+
+// A value: the index of the operation that defines it.
+typedef uint32_t IrValue;
+#define IR_NONE UINT32_MAX
+
+// The operations. Operands are a, b, c (values) and imm; "ty" is the result's type, "sty" an
+// operand's where it is not the result's. Integers are held zero-extended to their width; every
+// operation is defined for every input (ir_ops.h): where the guest's instruction faults instead
+// (division by zero), the front end checks first with EXIT_IF.
+#define IR_OPCODES(X)                                                                              \
+    X(NOP)          /* nothing: what the optimizer leaves before it compacts                    */ \
+    X(CONST)        /* ty imm                                                                    */ \
+    X(GET)          /* ty, imm = offset in the guest state                                       */ \
+    X(PUT)          /* a (of type sty), imm = offset                                             */ \
+    X(ADD) X(SUB) X(MUL) X(AND) X(OR) X(XOR)                                                       \
+    X(ANDN)         /* ~a & b                                                                    */ \
+    X(SHL) X(SHR) X(SAR) /* count b (any integer type) modulo the width                          */ \
+    X(ROL) X(ROR)                                                                                  \
+    X(NOT) X(NEG)                                                                                  \
+    X(CLZ) X(CTZ)   /* the width for 0                                                           */ \
+    X(POPCNT) X(BSWAP)                                                                             \
+    X(PARITY8)      /* i32: 1 when the low 8 bits of a hold an even number of ones               */ \
+    X(UMULH) X(SMULH) /* i64: the high half of the 128-bit product                               */ \
+    X(UDIV) X(UREM) X(SDIV) X(SREM) /* 0 for division by 0; SDIV of MIN by -1 is MIN, SREM 0    */ \
+    X(UDIV2) X(UREM2) X(SDIV2) X(SREM2) /* i64: (a:b) by c, a the high half; 0 where it faults  */ \
+    X(UDIV2_FAULTS) X(SDIV2_FAULTS) /* i32: 1 when (a:b) by c divides by 0 or overflows 64 bits */ \
+    X(EQ) X(NE) X(LTU) X(LTS) X(LEU) X(LES) /* i32 of two operands of type sty                   */ \
+    X(SELECT)       /* a (i32) ? b : c                                                           */ \
+    X(ZEXT) X(SEXT) X(TRUNC) /* a of type sty to ty; ZEXT and TRUNC also between i32/i64 and v128 */ \
+    X(LOAD)         /* ty at address a (i64); aux = IR_MEM_* flags                               */ \
+    X(STORE)        /* b (of type sty) at address a; aux = IR_MEM_* flags                        */ \
+    X(ATOMIC_RMW)   /* ty: the old value at a, which becomes old imm-op b (IrRmw)                */ \
+    X(CMPXCHG)      /* ty: the old value at a; a gets c when it was b, else keeps it (a write)   */ \
+    X(VADD) X(VSUB) X(VCMPEQ) X(VMINU) X(VMAXU) /* v128 by lanes of 2^aux bytes                  */ \
+    X(VSHLI) X(VSHRI) X(VSARI) /* v128 lanes of 2^aux bytes by count b (i64); past the lane: 0 or sign */ \
+    X(VBSHL) X(VBSHR) /* v128 by imm bytes                                                        */ \
+    X(VSHUF32)      /* v128: lane i of 4 bytes is lane (imm >> 2i) & 3 of a                      */ \
+    X(VUNPCKL) X(VUNPCKH) /* v128: lanes of 2^aux bytes of the low (high) halves interleaved, a first */ \
+    X(VMOVMSK8)     /* i32: the top bit of each byte of a                                        */ \
+    X(CALL)         /* ty: helper imm (const IrHelper *) of a, b, c                               */ \
+    X(EXIT_IF)      /* a (i32): leave the block, aux = IrTrapKind (IR_TRAP_NONE: go on at imm), imm the info */
+
+typedef enum {
+#define IR_OPCODE_ENUM(name) IR_##name,
+    IR_OPCODES(IR_OPCODE_ENUM)
+#undef IR_OPCODE_ENUM
+    IR_OPCODE_COUNT,
+} IrOpcode;
+
+// LOAD and STORE flags.
+enum {
+    IR_MEM_ALIGNED = 1, // the address must be a multiple of the size, or the access faults (IR_FAULT_GENERAL)
+    IR_MEM_STACK = 2,   // the guest's stack (x86's SS): its faults may be of another kind (IrExit.stack)
+};
+
+typedef enum { IR_RMW_XCHG, IR_RMW_ADD, IR_RMW_AND, IR_RMW_OR, IR_RMW_XOR } IrRmw;
+
+// Why a block leaves at a trap (EXIT_IF, IR_TERM_TRAP). The engine of the guest's architecture
+// makes a signal of it (arch/x86_64/cpu_state.c for x86-64).
+typedef enum {
+    IR_TRAP_NONE = 0,      // EXIT_IF only: no trap, the guest goes on at imm
+    IR_TRAP_ILLEGAL,       // an instruction the guest's CPU does not have (also its CPU model's: SIGILL)
+    IR_TRAP_UNIMPLEMENTED, // one the front end does not translate yet: the guest sees SIGILL, the engine may say which
+    IR_TRAP_DIVIDE,        // integer division by zero or overflow
+    IR_TRAP_BREAKPOINT,    // a breakpoint instruction; the trap's pc is the next instruction's
+    IR_TRAP_GENERAL,       // a protection fault of the instruction (x86: #GP of HLT, INT n)
+    IR_TRAP_FETCH,         // the instruction's bytes cannot be read; info is the address
+    IR_TRAP_COUNT,
+} IrTrapKind;
+
+// What a helper (CALL) does besides computing its result. A helper never faults.
+enum {
+    IR_HELPER_READS_STATE = 1,  // reads the guest state's slots (the optimizer keeps PUTs before it)
+    IR_HELPER_WRITES_STATE = 2, // writes them (the optimizer never removes it)
+};
+
+// A function of the front end's that an operation calls: plain C, the same in every tier. `state`
+// is the guest state; absent operands are 0.
+typedef struct IrHelper {
+    const char *name;
+    uint64_t (*fn)(void *state, uint64_t a, uint64_t b, uint64_t c);
+    unsigned effects; // IR_HELPER_*
+} IrHelper;
+
+typedef struct IrOp {
+    uint8_t op;   // IrOpcode
+    uint8_t ty;   // IrType of the result (IR_VOID: none)
+    uint8_t sty;  // IrType of an operand, where it is not ty (comparisons, conversions, PUT, STORE)
+    uint8_t aux;  // memory flags (IR_MEM_*), lane size, IrTrapKind
+    uint32_t insn; // the guest instruction (IrBlock.insn_pc) it belongs to
+    IrValue a, b, c;
+    uint64_t imm;
+} IrOp;
+
+typedef enum {
+    IR_TERM_NONE = 0,
+    IR_TERM_JUMP,     // to pc
+    IR_TERM_BRANCH,   // cond (i32) ? pc : pc_false
+    IR_TERM_JUMP_IND, // to target (i64); hint IrJumpHint
+    IR_TERM_SYSCALL,  // a system call; the guest goes on at pc
+    IR_TERM_TRAP,     // trap at insn: the state is the one after it; pc is what the trap reports
+} IrTermKind;
+
+typedef enum { IR_HINT_NONE, IR_HINT_CALL, IR_HINT_RETURN } IrJumpHint;
+
+typedef struct IrTerm {
+    uint8_t kind; // IrTermKind
+    uint8_t hint; // IrJumpHint
+    uint8_t trap; // IrTrapKind
+    uint32_t insn;
+    IrValue cond, target;
+    uint64_t pc, pc_false, info;
+} IrTerm;
+
+// The guest state's layout, as its front end defines it.
+typedef struct IrGuest {
+    const char *name;
+    uint32_t state_size;
+    uint32_t pc_offset; // the guest's program counter (i64): written whenever a block leaves
+    // A name for the slot at `offset` (for ir_print), or NULL.
+    const char *(*slot_name)(uint32_t offset);
+} IrGuest;
+
+typedef struct IrBlock {
+    const IrGuest *guest;
+    uint64_t pc;      // the guest address of the first instruction
+    uint32_t len;     // the guest bytes the block covers, from pc
+    uint32_t ninsns;  // guest instructions
+    uint64_t *insn_pc; // their addresses
+    IrOp *ops;
+    uint32_t nops;
+    IrTerm term;
+    uint32_t op_cap, insn_cap;
+    int oom; // an allocation failed: the block is not usable
+} IrBlock;
+
+void ir_block_init(IrBlock *b, const IrGuest *guest);
+void ir_block_destroy(IrBlock *b);
+// Empties the block for a new one at `pc`, keeping its memory.
+void ir_block_reset(IrBlock *b, uint64_t pc);
+
+const char *ir_type_name(IrType ty);
+const char *ir_opcode_name(IrOpcode op);
+unsigned ir_type_bytes(IrType ty);
+static inline IrType ir_value_type(const IrBlock *b, IrValue v) { return v < b->nops ? (IrType)b->ops[v].ty : IR_VOID; }
+
+// ---- The builder -------------------------------------------------------------------------------
+// Every operation goes to the current guest instruction, the last ir_begin_insn's.
+
+uint32_t ir_begin_insn(IrBlock *b, uint64_t pc);
+IrValue ir_emit(IrBlock *b, const IrOp *op);
+
+IrValue ir_const(IrBlock *b, IrType ty, uint64_t imm);
+IrValue ir_get(IrBlock *b, IrType ty, uint32_t offset);
+void ir_put(IrBlock *b, uint32_t offset, IrValue v);
+// Two operands of one type, a result of it: ADD .. ROR, UMULH .. SREM, ANDN, and the vector ones
+// (with ir_vec for the lane size).
+IrValue ir_bin(IrBlock *b, IrOpcode op, IrValue x, IrValue y);
+IrValue ir_un(IrBlock *b, IrOpcode op, IrValue x);
+IrValue ir_cmp(IrBlock *b, IrOpcode op, IrValue x, IrValue y);
+IrValue ir_select(IrBlock *b, IrValue cond, IrValue x, IrValue y);
+IrValue ir_conv(IrBlock *b, IrOpcode op, IrType to, IrValue x);
+IrValue ir_div2(IrBlock *b, IrOpcode op, IrValue hi, IrValue lo, IrValue divisor);
+IrValue ir_load(IrBlock *b, IrType ty, IrValue addr, unsigned flags);
+void ir_store(IrBlock *b, IrValue addr, IrValue v, unsigned flags);
+IrValue ir_rmw(IrBlock *b, IrRmw rmw, IrValue addr, IrValue v, unsigned flags);
+IrValue ir_cmpxchg(IrBlock *b, IrValue addr, IrValue expected, IrValue replacement, unsigned flags);
+// A vector operation by lanes of 2^lane_log2 bytes (VADD .. VMAXU, VSHLI .. VSARI, VUNPCKL/H),
+// or with an immediate (VBSHL, VBSHR, VSHUF32).
+IrValue ir_vec(IrBlock *b, IrOpcode op, unsigned lane_log2, IrValue x, IrValue y);
+IrValue ir_vec_imm(IrBlock *b, IrOpcode op, IrValue x, uint64_t imm);
+IrValue ir_call(IrBlock *b, const IrHelper *helper, IrType ty, IrValue x, IrValue y, IrValue z);
+void ir_exit_if(IrBlock *b, IrValue cond, IrTrapKind trap, uint64_t info);
+
+void ir_term_jump(IrBlock *b, uint64_t pc);
+void ir_term_branch(IrBlock *b, IrValue cond, uint64_t pc, uint64_t pc_false);
+void ir_term_jump_ind(IrBlock *b, IrValue target, IrJumpHint hint);
+void ir_term_syscall(IrBlock *b, uint64_t next_pc);
+void ir_term_trap(IrBlock *b, IrTrapKind trap, uint64_t pc, uint64_t info);
+
+// Whether an operation can leave the block early.
+static inline int ir_op_exits(const IrOp *op) {
+    return op->op == IR_LOAD || op->op == IR_STORE || op->op == IR_ATOMIC_RMW || op->op == IR_CMPXCHG ||
+           op->op == IR_EXIT_IF;
+}
+
+// ---- Checks, printing, optimization ------------------------------------------------------------
+
+// 0 when the block is well formed (SSA, types, the precise-state order above, a terminator), else
+// -1 with what is wrong in `why`.
+int ir_check(const IrBlock *b, char *why, size_t why_size);
+
+// The block as text, one operation a line.
+void ir_print(const IrBlock *b, FILE *out);
+
+// Removes PUTs that a later PUT of the same bytes overwrites before anything can see them (a GET of
+// them, an exit point, a helper that reads the state, the block's end), then operations whose value
+// nothing uses, and compacts the block. Returns how many operations it removed.
+uint32_t ir_optimize(IrBlock *b);
+
+#endif
