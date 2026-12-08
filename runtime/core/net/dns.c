@@ -358,6 +358,25 @@ static const char *hosts_line(KernelDnsRules *rules, const KernelNetAddress *add
     return NULL;
 }
 
+// "cache:N" or "cache:off": the answer cache's size.
+static const char *cache_setting(KernelDnsRules *rules, const char *text) {
+    static const char message[] = "cache takes a number of entries, 0..1024, or off";
+    if (strncmp(text, "cache:", 6)) return message;
+    text += 6;
+    if (!strcmp(text, "off")) {
+        rules->cache_entries = 0;
+        return NULL;
+    }
+    unsigned long value = 0;
+    for (const char *at = text; *at; ++at) {
+        if (*at < '0' || *at > '9' || value > KERNEL_DNS_CACHE_ENTRIES) return message;
+        value = value * 10 + (unsigned long)(*at - '0');
+    }
+    if (!*text || value > KERNEL_DNS_CACHE_ENTRIES) return message;
+    rules->cache_entries = (uint32_t)value;
+    return NULL;
+}
+
 static const char *statement(KernelDnsRules *rules, char *text) {
     char *tokens[TOKENS_MAX];
     size_t count = 0;
@@ -371,6 +390,8 @@ static const char *statement(KernelDnsRules *rules, char *text) {
     KernelNetAddress address;
     if (!kernel_net_parse_address(tokens[0], strlen(tokens[0]), &address))
         return hosts_line(rules, &address, tokens + 1, count - 1);
+    if (!strncmp(tokens[count - 1], "cache:", 6) || !strcmp(tokens[count - 1], "cache"))
+        return count == 1 ? cache_setting(rules, tokens[0]) : "cache:N is a setting of its own, without a pattern or type";
     KernelDnsRule rule = {0};
     const char *message = NULL;
     for (size_t i = 0; i + 1 < count && !message; ++i) {
@@ -397,7 +418,7 @@ static const char *statement(KernelDnsRules *rules, char *text) {
 }
 
 const char *kernel_dns_rules_parse(const char *text, KernelDnsRules *rules, unsigned *line) {
-    *rules = (KernelDnsRules){0};
+    *rules = (KernelDnsRules){.cache_entries = KERNEL_DNS_CACHE_ENTRIES};
     *line = 1;
     char *buffer = malloc(STATEMENT_MAX);
     if (!buffer) return "out of memory";

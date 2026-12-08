@@ -4,7 +4,8 @@
 # servers on 127.0.0.1 (fixture.mjs): the default DNS (remote:8.8.8.8/tcp, which the relay sends
 # to the fixture's name server); with fake-ip (--dns) an HTTP fetch by a name only the relay
 # knows, the fake-ip answer that name got, and an echo through nc; a destination the policy
-# refuses; and a name server the guest names (`--dns remote:SERVER/tcp`). Nothing reaches
+# refuses; a name server the guest names (`--dns remote:SERVER/tcp`); and repeated lookups that
+# the instance's answer cache answers (one query reaches the name server). Nothing reaches
 # beyond this machine. What a guest gets is what Linux gives for the same connections: with no
 # relay there is no native run to compare with, so the answers are written here.
 #
@@ -74,6 +75,21 @@ guest 'nc through the relay' 0 "hi
 guest 'remote:SERVER/tcp through the relay' 0 "Address: 192.0.2.7
 " -- --egress "$relay" --dns "remote:127.0.0.1:$dns/tcp" alpine /bin/busybox sh -c \
     'nslookup -type=a example.org | grep "^Address: 192"'
+# The instance's answer cache (core/net/dns_cache.h): five lookups of one name, in five processes,
+# with the default remote:8.8.8.8/tcp, reach the name server once.
+: >"$out/wisp.ports.queries"
+guest 'repeated lookups answered by the cache' 0 "Address: 192.0.2.7
+Address: 192.0.2.7
+Address: 192.0.2.7
+Address: 192.0.2.7
+Address: 192.0.2.7
+" -- --egress "$relay" alpine /bin/busybox sh -c \
+    'for i in 1 2 3 4 5; do nslookup -type=a cached.example.org | grep "^Address: 192"; done'
+queries=$(grep -cx 'QUERY cached.example.org 1' "$out/wisp.ports.queries" || :)
+if [ "$queries" -ne 1 ]; then
+    printf 'wisp: the cache: %s queries reached the name server (want 1)\n' "$queries"
+    failures=$((failures + 1))
+fi
 guest 'remote over UDP through the relay' 125 "vmia: --egress or --dns: remote through a Wisp relay needs /tcp (remote:SERVER/tcp)
 " -- --egress "$relay" --dns "remote:127.0.0.1:$dns" alpine /bin/true
 

@@ -1619,7 +1619,8 @@ static const char *configure_egress(void) {
     if (dns && kernel_dns_rules_file(dns)) return "--dns rules:FILE: this host has no files to read rules from";
     unsigned line = 0;
     message = kernel_egress_set_dns(&worker.egress, dns, &line);
-    if (!message) message = kernel_egress_attach(&worker.egress, worker.instance.instance.dns_map);
+    if (!message) message = kernel_egress_attach(&worker.egress, worker.instance.instance.dns_map,
+                                                       worker.instance.instance.dns_cache);
     if (message) return message;
     worker.instance.instance.egress = kernel_egress_of(&worker.egress);
     return NULL;
