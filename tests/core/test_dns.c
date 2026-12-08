@@ -600,7 +600,7 @@ static void test_handler(void) {
     CHECK(!kernel_egress_set_dns(&config, "", &line));
     CHECK(!kernel_egress_of(&config)); // as before: no handler at all
     CHECK(!kernel_egress_set_dns(&config, "blocked.test nxdomain; direct:192.0.2.53", &line));
-    CHECK(!kernel_egress_attach(&config, NULL));
+    CHECK(!kernel_egress_attach(&config, NULL, NULL));
     const KernelEgress *egress = kernel_egress_of(&config);
     CHECK(egress && egress->dns_query);
     uint8_t message[512], reply[512];
@@ -626,14 +626,14 @@ static void test_handler(void) {
     CHECK(!kernel_egress_parse("socks5://127.0.0.1:1080", &config));
     config.audit = (KernelEgressAudit){.record = record};
     CHECK(!kernel_egress_set_dns(&config, ".test fake-ip; .remote remote:192.0.2.53/tcp", &line));
-    CHECK(kernel_egress_attach(&config, NULL) != NULL);
+    CHECK(kernel_egress_attach(&config, NULL, NULL) != NULL);
     KernelDnsPrivateMap private;
     const KernelDnsMapAccess *map = kernel_dns_map_private(&private);
     KernelDnsMapping other = {.pools = {pool(ipv4(10, 0, 0, 0), 8)}};
     CHECK_EQ(map->apply(map, KERNEL_DNS_MAP_CONFIGURE, &other), 0);
-    CHECK(kernel_egress_attach(&config, map) != NULL); // a table another setting set up
+    CHECK(kernel_egress_attach(&config, map, NULL) != NULL); // a table another setting set up
     map = kernel_dns_map_private(&private);
-    CHECK(!kernel_egress_attach(&config, map));
+    CHECK(!kernel_egress_attach(&config, map, NULL));
     egress = kernel_egress_of(&config);
     size = make_query("example.test", KERNEL_DNS_A, message);
     dns = (KernelEgressDns){.transport = KERNEL_EGRESS_DATAGRAM, .server = server(8, 8, 8, 8, 53), .answer = reply,
@@ -670,6 +670,26 @@ static void test_handler(void) {
     audited.count = 0;
     CHECK_EQ(egress->dns_query(egress, message, 5, &dns), KERNEL_EGRESS_DNS_DROP);
     CHECK_EQ(audited.count, 0);
+    kernel_egress_release(&config);
+
+    // A Wisp relay's default: real answers over the relay's TCP to 8.8.8.8, and no AAAA records, so
+    // a guest connects over IPv4 only (the Cloudflare relay reaches no IPv6 address).
+    CHECK(!kernel_egress_parse("wss://relay.test/", &config));
+    CHECK(!kernel_egress_set_dns(&config, NULL, &line));
+    CHECK(!kernel_egress_attach(&config, NULL));
+    egress = kernel_egress_of(&config);
+    size = make_query("example.test", KERNEL_DNS_AAAA, message);
+    dns = (KernelEgressDns){.transport = KERNEL_EGRESS_DATAGRAM, .server = server(10, 0, 2, 3, 53), .answer = reply,
+                            .capacity = sizeof(reply)};
+    CHECK_EQ(egress->dns_query(egress, message, size, &dns), KERNEL_EGRESS_DNS_ANSWER);
+    CHECK_EQ(reply[3] & 0xf, 0);                  // NOERROR
+    CHECK(reply[6] == 0 && reply[7] == 0);        // no answer records
+    size = make_query("example.test", KERNEL_DNS_A, message);
+    dns = (KernelEgressDns){.transport = KERNEL_EGRESS_DATAGRAM, .server = server(10, 0, 2, 3, 53), .answer = reply,
+                            .capacity = sizeof(reply)};
+    CHECK_EQ(egress->dns_query(egress, message, size, &dns), KERNEL_EGRESS_DNS_FORWARD);
+    CHECK(dns.route.action == KERNEL_EGRESS_PROXY && dns.transport == KERNEL_EGRESS_STREAM);
+    CHECK(!memcmp(dns.server.address, "\x08\x08\x08\x08", 4) && dns.server.port == 53);
     kernel_egress_release(&config);
 
     // The endpoints of the rules and of the egress setting.

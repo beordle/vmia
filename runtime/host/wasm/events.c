@@ -1,10 +1,27 @@
 // poll, select, epoll and eventfd on the WebAssembly host (GuestFdEventOps): core's, on the
-// instance's kernel files. The host has no files of its own to watch: every guest file is core's.
+// instance's kernel files. The host has no files of its own to watch: every guest file is core's,
+// but for the streams of a Wisp relay under a socket (host/wasm/host_net.c), which a wait names as
+// natives of its park, and which the worker looks at between steps (wasm_net_look).
 
 #include "host/wasm/events.h"
 #include "core/event/epoll.h"
+#include "core/net/socket.h"
 
-static KernelEpollRegistry registry;
+// A wait never sleeps on this host: M:1 parks it (core/event/park.h). Having one makes poll and
+// epoll name the sockets they wait on, rather than look again every few milliseconds.
+static void wait_native(KernelHostWait *waits, size_t count, KernelThreadBlocker *blocker, int64_t deadline_ns) {
+    (void)waits, (void)count, (void)blocker, (void)deadline_ns;
+}
+
+// A socket says itself when it is ready (core/net/socket.c): a relay's stream by the embedder's
+// state, a connection through the relay not before it is made.
+static int poll_other(GuestFdResource resource, uint32_t requested, uint32_t *out) {
+    if (!guest_socket_resource(resource)) return 0; // core's: always ready
+    *out = guest_socket_poll(resource, requested);
+    return 1;
+}
+
+static KernelEpollRegistry registry = {.host_poll = {.poll_other = poll_other, .wait_native = wait_native}};
 
 static int64_t ev_create(GuestFdTable *files, unsigned flags) { return kernel_epoll_create(&registry, files, flags); }
 

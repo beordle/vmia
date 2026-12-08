@@ -25,10 +25,25 @@
 //   vmia.input(new TextEncoder().encode('ls\r'));
 //   vmia.resize(100, 30);
 //
-// Code made ahead of time (refactor/39-aot.md, section 6): before run, aot(index, load) hands the
+// Code made ahead of time (refactor/39-aot.md, sections 6 and 10): aot(index, load) hands the
 // module an image of modules (vmia-aot-build --target wasm32) and the function that gets one of its
-// modules by name (the hex SHA-256 of its bytes): a Uint8Array, or a promise of one, when a block of
-// it is about to run. aotProfile() is the profile `--debug aot-profile` recorded, for vmia-aot-build.
+// modules by name (the hex SHA-256 of its bytes): its bytes, a WebAssembly.Module, or a promise of
+// either, when a block of it is about to run; before run or while it runs. aotProfile() is the
+// profile `--debug aot-profile` (or aotRecord()) recorded, for vmia-aot-build. The same translator
+// is in the module: aotPending() gives what the interpreter ran of a region, aotBuild(request)
+// translates it into one more image (in another instance of the module, which runs nothing), and
+// aot() hands that to the instance that ran it, retire() the image it replaces. Where images and
+// modules are kept between runs is the embedder's (embed/web/store.mjs in a page), keyed by
+// translator() and the modules' digests.
+//
+//   const pending = vmia.aotPending();                 // in the instance that runs
+//   const built = translatorVmia.aotBuild(pending);    // anywhere: {index, modules: [{name, bytes}]}
+//   vmia.aot(built.index, name => built.modules.find(m => m.name === name).bytes);
+//
+// The network (refactor/40-wisp.md): with `network` in load's second argument (a WispNetwork,
+// runtime/embed/wisp/client.mjs), what `--egress wss://RELAY/` sends out goes through that relay
+// (net.mjs wires it); without it nothing leaves the instance.
+import {netImports} from './net.mjs';
 
 const STEP_WAIT = -1n; // instance_step (core/instance/launch.h): nothing to do until an event
 const STEP_DONE = -2n; // the instance ended
@@ -45,6 +60,9 @@ const AOT_TRAMPOLINE = new Uint8Array([
   0x07, 0x08, 0x01, 0x04, 0x63, 0x61, 0x6c, 0x6c, 0x00, 0x00, // export "call"
   0x0a, 0x0d, 0x01, 0x0b, 0x00, 0x20, 0x01, 0x20, 0x02, 0x20, 0x00, 0x11, 0x00, 0x00, 0x0b, // its code
 ]);
+
+// Bytes as lower-case hex: the name of a module, a digest.
+const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 
 // WASI errno values (wasi_snapshot_preview1).
 const ESUCCESS = 0, EBADF = 8, EINVAL = 28, ESPIPE = 70;
@@ -84,8 +102,9 @@ export class Vmia {
     vmia.#table = new WebAssembly.Table({element: 'anyfunc', initial: 1});
     const trampoline = await WebAssembly.instantiate(AOT_TRAMPOLINE, {vmia: {table: vmia.#table}});
     const imports = {wasi_snapshot_preview1: vmia.#wasi(), vmia: {
-      aot_load: (number, sha256, functions) => vmia.#aotLoad(number, sha256, functions),
+      aot_load: (number, sha256, functions, image) => vmia.#aotLoad(number, sha256, functions, image),
       aot_call: trampoline.instance.exports.call,
+      ...netImports(output.network, () => vmia.#exports.memory.buffer, () => vmia.#poke()),
     }};
     const instance = await WebAssembly.instantiate(compiled, imports);
     vmia.#exports = instance.exports;
@@ -96,7 +115,7 @@ export class Vmia {
   #exports;
   #output;
   #table; // the blocks of the modules made ahead of time
-  #aotModule = null; // aot()'s load
+  #aotLoaders = []; // aot()'s loads, by image
   #started = false;
   #wake = null; // resolves the wait of a step that had nothing to do
   #input = []; // standard input not yet taken
@@ -130,17 +149,68 @@ export class Vmia {
       throw new Error('vmia: no memory for the image');
   }
 
-  // The image of modules made ahead of time (`index`, its bytes) and `load(name)`, which gives the
-  // bytes of the module of that name (a Uint8Array, or a promise of one). False when the module does
-  // not take the image (made by another build: it says why on stderr, and interprets).
+  // An image of modules made ahead of time (`index`, its bytes: vmia-aot-build --target wasm32, or
+  // aotBuild's) and `load(name)`, which gives the module of that name (the hex SHA-256 of its bytes)
+  // when a block of it is about to run: its bytes (a Uint8Array), a WebAssembly.Module, or a promise
+  // of either. Before run or while it runs: a block in an image handed over later runs as its code
+  // from then on. The image's number (for retire and aotModules), or -1 when the module does not take
+  // it (made by another build: it says why on stderr, and interprets).
   aot(index, load) {
     const bytes = index instanceof Uint8Array ? index : new Uint8Array(index);
-    if (this.#exports.vmia_aot_index(this.#copyIn(bytes), bytes.length)) return false;
-    this.#aotModule = load;
-    return true;
+    const number = this.#exports.vmia_aot_index(this.#copyIn(bytes), bytes.length);
+    if (number >= 0) this.#aotLoaders[number] = load;
+    return number;
   }
 
-  // The profile of the blocks the interpreter ran (`run --debug aot-profile ...`), as text.
+  // Image `number` is replaced by one that has all of its blocks (aotBuild's of more of a region):
+  // nothing more is looked up in it.
+  retire(number) {
+    this.#exports.vmia_aot_retire(number);
+    delete this.#aotLoaders[number];
+  }
+
+  // The modules of image `number`: [{name, functions}], to fetch them before they are asked for.
+  aotModules(number) {
+    const at = this.#exports.vmia_alloc(32), modules = [];
+    for (let m = 0; ; ++m) {
+      const functions = this.#exports.vmia_aot_module(number, m, at);
+      if (functions < 0n) break;
+      modules.push({name: hex(this.#bytes().subarray(at, at + 32)), functions: Number(functions)});
+    }
+    this.#exports.vmia_free(at);
+    return modules;
+  }
+
+  // The digest of this build's translator, hex: what every image it takes was made by, and what an
+  // embedder keys the images and modules it keeps by (with their content's digests).
+  translator() {
+    const at = this.#exports.vmia_alloc(32);
+    this.#exports.vmia_aot_translator(at);
+    const digest = hex(this.#bytes().subarray(at, at + 32));
+    this.#exports.vmia_free(at);
+    return digest;
+  }
+
+  // How many blocks ran in the images' code (`aot`) and in the interpreter (`interpreted`), how
+  // many modules were put to use, and how many blocks the profile has (`recorded`).
+  aotCounts() {
+    const at = this.#exports.vmia_alloc(32);
+    this.#exports.vmia_aot_counts(at);
+    const view = this.#view();
+    const counts = {aot: view.getBigUint64(at, true), interpreted: view.getBigUint64(at + 8, true),
+      modules: view.getBigUint64(at + 16, true), recorded: view.getBigUint64(at + 24, true)};
+    this.#exports.vmia_free(at);
+    return Object.fromEntries(Object.entries(counts).map(([k, v]) => [k, Number(v)]));
+  }
+
+  // Records, from now on, the blocks the interpreter runs that no image has (as `run --debug
+  // aot-profile`): for aotProfile, and for aotPending.
+  aotRecord() {
+    this.#exports.vmia_aot_record();
+  }
+
+  // The profile of the blocks the interpreter ran that no image had (aotRecord, or `run --debug
+  // aot-profile ...`), as text: vmia-aot-build's input.
   aotProfile() {
     const size = this.#exports.vmia_aot_profile(0, 0);
     const at = this.#exports.vmia_alloc(size + 1);
@@ -150,32 +220,98 @@ export class Vmia {
     return text;
   }
 
-  // The import "aot_load": module `number`, whose name is the SHA-256 at `sha256`, of `functions`
-  // blocks, into the blocks' table. Where its first block went, or 0 when it comes later
-  // (vmia_aot_ready), or -1.
-  #aotLoad(number, sha256, functions) {
-    if (!this.#aotModule) return -1;
-    const name = Array.from(this.#bytes().subarray(sha256, sha256 + 32), b => b.toString(16).padStart(2, '0')).join('');
+  // What to have translated next (refactor/39-aot.md, section 10): the region with the most blocks
+  // recorded since the last call, if it has `atLeast` of them, as {region, profile, bytes, cpu}:
+  // the profile's line that names the region (a key for it), the profile of those blocks, the
+  // region's bytes as the guest maps them, and the CPU baseline: aotBuild's request. null when none.
+  aotPending(atLeast = 1) {
+    const out = this.#exports.vmia_alloc(24);
+    try {
+      if (!this.#exports.vmia_aot_pending(out, atLeast)) return null;
+      const view = this.#view();
+      const word = i => view.getUint32(out + 4 * i, true);
+      const memory = this.#bytes();
+      const profile = new TextDecoder().decode(memory.subarray(word(0), word(0) + word(1)));
+      this.#exports.vmia_free(word(0));
+      const bytes = new Uint8Array(word(4));
+      bytes.set(memory.subarray(word(2), word(2) + Math.min(word(3), word(4))));
+      const cpuEnd = memory.indexOf(0, word(5));
+      const cpu = new TextDecoder().decode(memory.subarray(word(5), cpuEnd));
+      return {region: profile.split('\n').find(line => line.startsWith('region ')), profile, bytes, cpu};
+    } finally {
+      this.#exports.vmia_free(out);
+    }
+  }
+
+  // Translates in this module, with the translator vmia-aot-build has, `request.profile` (text, of
+  // one region: aotPending's, several joined) of the region whose bytes are `request.bytes`, for
+  // `request.cpu`: {index, modules: [{name, bytes}], units, translated, refused}, an image for aot().
+  // The module need not run anything; a page has one in a worker of its own do this. Throws when
+  // nothing could be made.
+  aotBuild(request) {
+    const text = new TextEncoder().encode(request.profile);
+    const profile = this.#copyIn(text), bytes = this.#copyIn(request.bytes);
+    const cpu = request.cpu ? this.#string(request.cpu) : 0;
+    const built = this.#exports.vmia_aot_build(profile, text.length, bytes, request.bytes.length, cpu);
+    this.#exports.vmia_free(profile);
+    this.#exports.vmia_free(bytes);
+    if (cpu) this.#exports.vmia_free(cpu);
+    if (!built) throw new Error('vmia: no memory for the translation');
+    const view = this.#view(), memory = this.#bytes();
+    const word = i => view.getUint32(built + 4 * i, true);
+    try {
+      if (word(7)) throw new Error(`vmia: ${new TextDecoder().decode(memory.subarray(word(7), memory.indexOf(0, word(7))))}`);
+      const modules = [];
+      for (let m = 0; m < word(2); ++m) {
+        const at = word(3) + 40 * m;
+        const start = view.getUint32(at + 32, true), size = view.getUint32(at + 36, true);
+        modules.push({name: hex(memory.subarray(at, at + 32)), bytes: memory.slice(start, start + size)});
+      }
+      return {index: memory.slice(word(0), word(0) + word(1)), modules, units: word(4), translated: word(5),
+        refused: word(6)};
+    } finally {
+      this.#exports.vmia_aot_build_free(built);
+    }
+  }
+
+  // The import "aot_load": module `number` of image `image`, whose name is the SHA-256 at `sha256`,
+  // of `functions` blocks, into the blocks' table. Where its first block went, or 0 when it comes
+  // later (vmia_aot_ready), or -1.
+  #aotLoad(number, sha256, functions, image) {
+    const load = this.#aotLoaders[image];
+    if (!load) return -1;
+    const name = hex(this.#bytes().subarray(sha256, sha256 + 32));
+    const imports = base => ({vmia: {
+      memory: this.#exports.memory, table: this.#table,
+      base: new WebAssembly.Global({value: 'i32', mutable: false}, base),
+      helper: this.#exports.vmia_aot_helper, op: this.#exports.vmia_aot_op,
+    }});
+    // Instantiated at once where that is allowed (not on a page's main thread, for a large module).
     const place = compiled => {
       const base = this.#table.grow(functions);
-      new WebAssembly.Instance(compiled, {vmia: {
-        memory: this.#exports.memory, table: this.#table,
-        base: new WebAssembly.Global({value: 'i32', mutable: false}, base),
-        helper: this.#exports.vmia_aot_helper, op: this.#exports.vmia_aot_op,
-      }});
-      return base;
+      try {
+        new WebAssembly.Instance(compiled, imports(base));
+        return base;
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+        return WebAssembly.instantiate(compiled, imports(base)).then(() => base);
+      }
     };
-    const later = bytes => Promise.resolve(bytes)
-      .then(b => WebAssembly.compile(b))
+    const ready = base => this.#exports.vmia_aot_ready(number, base);
+    const later = got => Promise.resolve(got)
+      .then(got => got instanceof WebAssembly.Module ? got : WebAssembly.compile(got))
       .then(place)
-      .then(base => this.#exports.vmia_aot_ready(number, base), () => this.#exports.vmia_aot_ready(number, 0));
+      .then(ready, () => ready(0));
     try {
-      const got = this.#aotModule(name);
-      if (got instanceof Uint8Array) {
+      const got = load(name);
+      if (got instanceof WebAssembly.Module || got instanceof Uint8Array) {
         try {
-          return place(new WebAssembly.Module(got)); // where compiling at once is allowed
+          const base = place(got instanceof WebAssembly.Module ? got : new WebAssembly.Module(got));
+          if (typeof base === 'number') return base;
+          base.then(ready, () => ready(0));
+          return 0;
         } catch (error) {
-          if (!(error instanceof RangeError)) return -1;
+          if (!(error instanceof RangeError)) return -1; // compiling at once is not allowed here
         }
       }
       later(got);

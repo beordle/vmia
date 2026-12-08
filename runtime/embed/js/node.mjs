@@ -13,10 +13,13 @@
 // when it is not a terminal, else end of file. With -t its standard streams are a terminal of the
 // module's (refactor/39-terminals.md, section 4): this process's terminal, in raw mode, types at it
 // and gives it its size; or, when standard input is not a terminal, what it reads is typed at it.
-// Exits with the instance's status, as `vmia run` does; 125 when vmia itself fails.
+// Exits with the instance's status, as `vmia run` does; 125 when vmia itself fails. `run --egress
+// ws://RELAY/` (or wss://) sends the guest's TCP connections through that Wisp relay, over Node's
+// WebSocket (refactor/40-wisp.md; runtime/embed/wisp/server.mjs is one).
 import {readFileSync, writeFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {Vmia} from './vmia.mjs';
+import {WispNetwork} from '../wisp/client.mjs';
 
 const usage = 'usage: node node.mjs [--wasm FILE] --image NAME=PACK ... [--aot INDEX] [--aot-profile FILE] run [OPTION...] NAME PROGRAM [ARG...]';
 let wasm = fileURLToPath(new URL('vmia.wasm', import.meta.url));
@@ -62,7 +65,8 @@ const wantsTerminal = words => {
 };
 
 try {
-  const vmia = await Vmia.load(readFileSync(wasm), {stdout: writer(process.stdout), stderr: writer(process.stderr)});
+  const network = new WispNetwork();
+  const vmia = await Vmia.load(readFileSync(wasm), {stdout: writer(process.stdout), stderr: writer(process.stderr), network});
   for (const [name, file] of images) vmia.image(name, readFileSync(file));
   if (aot) vmia.aot(readFileSync(aot), name => new Uint8Array(readFileSync(`${aot}.d/${name}.wasm`)));
   const terminal = wantsTerminal(args);

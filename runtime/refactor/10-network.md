@@ -298,6 +298,9 @@ deny                                    every non-local destination refused (ENE
 socks5://[USER[:PASSWORD]@]HOST:PORT    every non-local destination through this server
 http://[USER[:PASSWORD]@]HOST:PORT      every non-local TCP destination through this HTTP proxy's
                                         CONNECT; UDP refused (ENETUNREACH)
+ws://HOST[:PORT]/[PATH], wss://...      every non-local TCP destination as a stream of this Wisp
+                                        relay; UDP refused (ENETUNREACH); the WebAssembly host's
+                                        only (40-wisp.md)
 ```
 
 `HOST` is a numeric IPv4 address or a bracketed IPv6 one; `USER` and `PASSWORD` may use `%XX`
@@ -312,7 +315,8 @@ AppContainer its network capabilities unless the setting is `deny`
 well as the handler refusing it. Every host reads the same variables, `ELFRUN_EGRESS` and
 `ELFRUN_DNS` (the Windows launcher's `--egress` and `--dns` take precedence over them), and
 without DNS rules a proxy setting gets the same default everywhere (`kernel_egress_set_dns`, DNS
-below): `localhost answer:127.0.0.1,::1; fake-ip`, so the proxy resolves the guest's names; `""`
+below): `localhost answer:127.0.0.1,::1; fake-ip`, so the proxy resolves the guest's names (a Wisp
+relay's default is `localhost answer:127.0.0.1,::1; type=AAAA nodata; remote:8.8.8.8/tcp`, 40-wisp.md section 4); `""`
 asks for no rules. A richer handler (per-destination rules) implements `KernelEgress` itself; nothing in
 `core/net/socket.c` assumes the configured one.
 
@@ -588,6 +592,119 @@ The rules are configuration, an immutable value every process reads alike; what 
 the table's, which the rules do not hold. So the rules can be replaced as a whole later (from the
 instance's control channel, the broker) while every mapping a guest may still use stays.
 
+### The answer cache
+
+musl keeps no answers, and every process of a pipeline resolves again; through a proxy each lookup
+that leaves costs a CONNECT and a TCP exchange (in the browser, a Wisp stream over a WebSocket on
+top). So the instance keeps the replies name servers gave (`core/net/dns_cache.h`) and answers the
+next identical query from them, in any of its processes.
+
+**What it holds.** Replies that came back from a name server outside: those of a `FORWARD`
+(`remote:`, `direct:`, a rewrite to another server) and of a `PASS` the handler routes (a query no
+rule decided, to a server that is not the guest's own loopback). Synthetic answers (fake-ip,
+`answer`, `nodata`, `nxdomain`, a hosts line) are local already and never go in. The cache works
+only where the handler has DNS rules, since without them there is no hook (a guest with no
+`--dns` and direct egress sends its queries as any datagram, untouched).
+
+**Key.** The question in lower case (name, type, class), the query flags that change the answer
+(RD, CD, whether it has EDNS, DO), and the upstream: the name server's address and port and the
+path to it (direct, or through the proxy). Two rules that send one name to different servers, or to
+one server by different paths, never share an entry; `remote:8.8.8.8` and `direct:8.8.8.8` are two
+entries. A query with EDNS options (a cookie, a client subnet) or other records (TSIG) is not
+cached: its answer depends on more than the key (`dig` sends a cookie and is always asked anew).
+
+**Ownership.** The instance's, as fake-ip's table: plain memory without pointers in
+`KernelInstanceShared` (`dns_cache`, zeroed is empty), one operation at a time under a lock word of
+its own (`dns_cache_lock`, `kernel_ptable_lock_word`), reached through `Instance.dns_cache`
+(`KernelDnsCacheAccess`), which each host gives the handler (`kernel_egress_attach`). The handler
+itself stays pure: the socket gives it the monotonic clock (`KernelEgressDns.now`).
+
+**Hits.** The stored reply with the guest's id, the guest's question byte for byte as it sent it (the
+letter case of a 0x20 resolver; the reply's own question has the same length, the names being equal
+but for case), and every record's TTL less the whole seconds it spent in the cache (an OPT record's
+TTL field is flags, left alone). Owner names that are compression pointers to the question read in
+the guest's case too; others keep the server's. A UDP client still gets the reply cut to its size,
+with TC (`kernel_dns_truncate`), and asks again over TCP, where the same entry answers whole. A hit
+is on the trace as `-> cache`.
+
+**Lifetimes.** Only `NOERROR` and `NXDOMAIN` replies whose question is the query's, without TC, are
+kept. A positive reply lives as long as the least TTL of its answer records (and of an SOA in its
+authority section, min(TTL, MINIMUM)), at most an hour (`KERNEL_DNS_CACHE_TTL_MAX`, 3600 s: a stub's
+cache should not outlive what a long-running guest expects of a change upstream; systemd-resolved
+and nscd cap alike). A negative reply (NXDOMAIN, or NOERROR without answer records: RFC 2308) lives
+min(SOA TTL, SOA MINIMUM), at most five minutes (`KERNEL_DNS_CACHE_NEGATIVE_MAX`, 300 s); without an
+SOA it is not kept (RFC 2308 section 5). A lifetime of 0 is not kept. `SERVFAIL`, `REFUSED`, the
+rest, and truncated replies are never kept, not even briefly: most of them are the transport's
+failure here (the `SERVFAIL` the kernel itself answers for a failed exchange among them), and the
+next query should try again.
+
+**Size.** At most 1024 entries (`KERNEL_DNS_CACHE_ENTRIES`), the replies in an arena of 1 MiB
+(8192 blocks of 128 bytes; a reply is a chain of blocks, by index), a reply of at most 1232 bytes
+(`KERNEL_DNS_CACHE_REPLY_MAX`, the EDNS size that needs no fragments); a larger one is not kept.
+An A or AAAA reply takes one block, so 1024 typical entries use an eighth of the arena; the arena
+bounds the worst case (819 replies of 1232 bytes). When either runs out, an expired entry goes,
+else the one used longest ago (LRU). With the entry headers the cache is about 1.4 MiB of the
+instance's shared memory, touched a page at a time as it fills.
+
+**Coalescing.** A miss claims a pending entry for the caller's exchange. When that is an exchange of
+the kernel's own over TCP (`remote:…/tcp`, `direct:…/tcp`, a query that came over TCP), an
+identical query of any process meanwhile is told `CACHE_BUSY`; the socket waits for the instance's
+wake point `dns_settled` (`KernelWakePoint` in the shared memory, as any shared object's; the
+socket keeps its watch, `dns_watch`), asking again each time it rings, at most `DNS_WAIT_MS` (5 s,
+kept across runs again), and then asks alone. A UDP query's send, which has done nothing yet,
+parks on it (core/event/park.h: its waiter stays on the watch's queue, and the run again asks
+anew), which an M:1 host (WebAssembly) needs, since the ring reaches a parked waiter as any wait
+queue's; the stream answer path, whose write took the guest's bytes already, waits in place with
+the locks dropped. The claimant's own exchange parks too (`DnsExchange`); its run again finds its
+own pending entry (the same id) still its claim, not `BUSY`, and settles nothing until it ends. The claimant settles the entry when its exchange ends (`KernelEgress.dns_reply`:
+the reply kept, or not kept, or the exchange failed) and rings the point. A claimant that never
+comes back (its process died) is forgotten after 10 s. musl's A and AAAA are two keys and go
+upstream side by side; musl's query to each name server of `resolv.conf` at once is one key when a
+rule names the server, and coalesces. A UDP query that goes on as a datagram is not held: its
+pending entry only says which reply to expect (the query's id), and a datagram from port 53 of
+that server with that id and question is kept (`dns_reply` with no query, from the socket's
+receive path, after copying it out of the guest's buffer); a reply nobody in the instance asked
+for is not.
+
+**Setting.** A statement of the rules, not a rule: `cache:N` keeps at most N entries (0..1024),
+`cache:off` (or `cache:0`) none; without it, 1024. It takes no pattern or type.
+`--dns 'cache:off; remote:8.8.8.8/tcp'`.
+
+**Snapshots.** Not saved, as the loopback table is not: lifetimes count on the monotonic clock of
+the live instance, and a restored instance asks again. It is in the shared memory's transient part
+(11-snapshot.md, "实例的共享状态").
+
+**Upstream connections.** Each exchange over TCP still opens its own connection (through a proxy:
+the CONNECT and its handshake). Keeping one connection to each upstream and pipelining queries on
+it (RFC 7766) is designed below ("Reusing the upstream connection") and not built. The query and
+its length prefix go out in one write (`DnsExchange.out`), so an exchange does not wait 40 ms for
+a delayed ACK (Nagle).
+
+### Reusing the upstream connection (designed, not built)
+
+What a reused connection needs, and why it is not part of the cache:
+
+- **Who owns it.** A connection is a host socket, and a host socket belongs to one host process.
+  Instance-wide, it would have to be the broker's (13-broker.md), which already makes every proxied
+  connection: a new broker request "exchange this DNS message on your connection to SERVER along
+  ROUTE" on each host (the Linux broker, the Windows launcher, the macOS supervisor), answered
+  asynchronously, with the broker reading replies and handing each to its asker by id. That is a
+  protocol of its own on three hosts and is the right place for it; it is not done here.
+- **Per process instead.** Without the broker, a process can keep one connection per (server,
+  route) in its own state: a fork child must forget it (the inherited descriptor is the parent's
+  stream, and two readers of one stream lose replies), exec drops it, and a snapshot does not
+  carry it (it is a proxied connection, `ECONNRESET` after restore). Threads of the process share
+  it: queries go out under a lock, each with an id of the connection's own (rewritten back to the
+  guest's), and whichever waiter reads a reply hands it to the waiter of its id; an idle timer
+  (30 s) closes it, a failure (reset, EOF, timeout) fails every query in flight once with a retry
+  on a new connection. Per process, the saving is for one long-lived process that resolves many
+  names; across a shell pipeline (new processes) it saves nothing that the answer cache does not
+  already save better. With the cache in place the gain is the first lookup of each name in a
+  process, so the per-process design waits for a measurement that needs it.
+- **Any proxy kind.** Either way the connection is made along `KernelEgressRoute`, as
+  `dns_exchange` makes it now (`kernel_dial` through the broker, or the in-process handshake), so a
+  new proxy kind (Wisp) serves it with no case of its own.
+
 ### Audit
 
 `KernelEgressConfig.audit` is an optional callback: it sees each query with its decision (the name,
@@ -613,7 +730,8 @@ rules:/path/to/dns.rules
 ```
 
 Statements are separated by newlines or `;`, `#` starts a comment, a statement is
-`[PATTERN] [type=TYPE[,TYPE]...] ACTION[:ARGUMENT]` or a hosts line. A pattern is a name, `.SUFFIX`
+`[PATTERN] [type=TYPE[,TYPE]...] ACTION[:ARGUMENT]`, a hosts line, or the answer cache's size
+(`cache:N`, `cache:off`; above). A pattern is a name, `.SUFFIX`
 (the name and every name below it), a glob with `*` and `?`, or none (`*`): every name. A rule that
 is wrong stops the worker with its line (status 125).
 
@@ -853,6 +971,9 @@ DNS:
   unable to reach it (`EHOSTUNREACH`). Fake addresses are IPv4 unless a pool for IPv6 is given.
 - The rules are fixed for the instance's life; replacing them at runtime (the broker) is designed
   for (the rules hold no state) but not built.
+- The answer cache serves only where there are DNS rules; it does not hold a UDP query that waits
+  for an identical one (only exchanges over TCP coalesce); an exchange over TCP opens a connection
+  of its own each time (no reuse of the upstream connection, above).
 - The audit callback is a core interface; no launcher sets one yet.
 - On macOS ARM64, DNS and egress settings require an instance. The Windows ARM64 worker
   still has no instance.
