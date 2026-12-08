@@ -369,7 +369,7 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 ## 11. 风险和没有验证的
 
 - **Safari 和 iOS 的行为在 Linux 容器里验证不了**：Memory64、multi-memory、JSPI 的实际状态，WKWebView 的跨源隔离，iOS 的内存上限和后台行为，都只能写"未验证"。这台机器上有 Chromium（Playwright 自带），浏览器路径的其余部分可以实测。
-- **图形**：Wine 能运行，不等于 Windows 程序能显示出来。浏览器里要有 X11 或 Wayland 服务端画到 canvas 上（`display/` 是 macOS 的 Wayland 合成器，思路可参考）；3D 要从 OpenGL/Vulkan 变到 WebGL/WebGPU，是一个独立的大项目。先走 guest 里的 Mesa 软件渲染（llvmpipe）：不需要宿主 GPU，但慢，而且 llvmpipe 自己会 JIT。图形是单独的一条线，在命令行程序能跑之后。
+- **图形**：Wine 能运行，不等于 Windows 程序能显示出来。浏览器里要有 X11 或 Wayland 服务端画到 canvas 上（`display/` 是 macOS 的 Wayland 合成器；无头后端的要求见 [08-periphery.md](08-periphery.md) 第 8.7 节）；3D 要从 OpenGL/Vulkan 变到 WebGL/WebGPU，是一个独立的大项目。先走 guest 里的 Mesa 软件渲染（llvmpipe）：不需要宿主 GPU，但慢，而且 llvmpipe 自己会 JIT。图形是单独的一条线，在命令行程序能跑之后。
 - **App Store 规则**：iOS 上运行下载的代码受审核规则限制，这不是技术问题，本文不讨论。
 
 ## 12. 可移植性的实测
