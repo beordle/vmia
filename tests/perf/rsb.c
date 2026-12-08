@@ -8,7 +8,10 @@
 // branch shapes, with no translator, so that the question can be settled on other machines.
 //
 // Each case calls one leaf function 8 times per loop iteration, from one call site (mono) or
-// from 8 call sites in turn (poly), and reports nanoseconds per call and return:
+// from 8 call sites in turn (poly), or 8 times a step from one of 8 call sites picked at random
+// through a jump table (rand: the return's target follows data, as an interpreter's does; the
+// pick's own misprediction is the same in every shape, so compare rand cases with each other),
+// and reports nanoseconds per call and return:
 //
 //   native  host `call` and `ret`: what the RSB gives
 //   jmp     today's shape: the caller pushes the guest return address and jumps; the leaf pops
@@ -51,6 +54,10 @@ uint64_t rsb_b_mono(uint64_t rounds);
 uint64_t rsb_b_poly(uint64_t rounds);
 uint64_t rsb_a_mono(uint64_t rounds);
 uint64_t rsb_a_poly(uint64_t rounds);
+uint64_t rsb_native_rand(uint64_t rounds);
+uint64_t rsb_jmp_rand(uint64_t rounds);
+uint64_t rsb_b_rand(uint64_t rounds);
+uint64_t rsb_a_rand(uint64_t rounds);
 
 // Every function saves the registers it uses beyond rax, rcx, rdx, rdi, r11 (r12 is the loop
 // counter, r13 the table, r15 the host stack of design A). The leaf computes
@@ -151,6 +158,61 @@ __asm__(
     "rsb_a_poly_s\\k:\n    xchg %rsp, %r15\n    jmp rsb_leaf_a\n"
     "    .endr\n"
 
+
+    // rand: each step a xorshift generator in r14 picks one of 8 call sites through a jump table (the same
+    // selection, and its mispredictions, in every shape), so the return's target follows data
+    // and no history predicts it: only a return-stack predictor gets it right
+    ".macro rsb_rand_enter table\n"
+    "    rsb_enter\n    push %r14\n    push %rbx\n    shl $3, %r12\n"
+    "    mov $0x9e3779b97f4a7c15, %r14\n    lea \\table(%rip), %rbx\n"
+    ".endm\n"
+    ".macro rsb_rand_pick\n"
+    "    mov %r14, %rcx\n    shl $13, %rcx\n    xor %rcx, %r14\n"
+    "    mov %r14, %rcx\n    shr $7, %rcx\n    xor %rcx, %r14\n"
+    "    mov %r14, %rcx\n    shl $17, %rcx\n    xor %rcx, %r14\n"
+    "    mov %r14, %rcx\n    shr $61, %rcx\n    jmp *(%rbx,%rcx,8)\n"
+    ".endm\n"
+    ".macro rsb_rand_leave\n"
+    "    pop %rbx\n    pop %r14\n    rsb_leave\n"
+    ".endm\n"
+    ".globl rsb_native_rand\nrsb_native_rand:\n"
+    "    rsb_rand_enter rsb_native_rand_sites\n"
+    "rsb_native_rand_next:\n    dec %r12\n    js 9f\n    rsb_rand_pick\n"
+    "    .irp k,0,1,2,3,4,5,6,7\n"
+    "rsb_native_rand_site\\k:\n    mov %rax, %rdi\n    call rsb_leaf_native\n    jmp rsb_native_rand_next\n"
+    "    .endr\n"
+    "9:  rsb_rand_leave\n"
+    ".globl rsb_jmp_rand\nrsb_jmp_rand:\n"
+    "    rsb_rand_enter rsb_jmp_rand_sites\n    lea rsb_jmp_rand_table(%rip), %r13\n"
+    "rsb_jmp_rand_next:\n    dec %r12\n    js 9f\n    rsb_rand_pick\n"
+    "    .irp k,0,1,2,3,4,5,6,7\n"
+    "rsb_jmp_rand_site\\k:\n    mov %rax, %rdi\n    push $\\k\n    jmp rsb_leaf_jmp\n"
+    "rsb_jmp_rand_c\\k:\n    jmp rsb_jmp_rand_next\n"
+    "    .endr\n"
+    "9:  rsb_rand_leave\n"
+    ".globl rsb_b_rand\nrsb_b_rand:\n"
+    "    rsb_rand_enter rsb_b_rand_sites\n    lea rsb_b_rand_table(%rip), %r13\n"
+    "rsb_b_rand_next:\n    dec %r12\n    js 9f\n    rsb_rand_pick\n"
+    "    .irp k,0,1,2,3,4,5,6,7\n"
+    "rsb_b_rand_site\\k:\n    mov %rax, %rdi\n    call rsb_b_rand_s\\k\n"
+    "rsb_b_rand_c\\k:\n    jmp rsb_b_rand_next\n"
+    "    .endr\n"
+    "9:  rsb_rand_leave\n"
+    "    .irp k,0,1,2,3,4,5,6,7\n"
+    "rsb_b_rand_s\\k:\n    movq $\\k, (%rsp)\n    jmp rsb_leaf_b\n"
+    "    .endr\n"
+    ".globl rsb_a_rand\nrsb_a_rand:\n"
+    "    rsb_rand_enter rsb_a_rand_sites\n    lea rsb_a_stack_end(%rip), %r15\n"
+    "rsb_a_rand_next:\n    dec %r12\n    js 9f\n    rsb_rand_pick\n"
+    "    .irp k,0,1,2,3,4,5,6,7\n"
+    "rsb_a_rand_site\\k:\n    mov %rax, %rdi\n    push $\\k\n    xchg %rsp, %r15\n    call rsb_a_rand_s\\k\n"
+    "    xchg %rsp, %r15\n    jmp rsb_a_rand_next\n"
+    "    .endr\n"
+    "9:  rsb_rand_leave\n"
+    "    .irp k,0,1,2,3,4,5,6,7\n"
+    "rsb_a_rand_s\\k:\n    xchg %rsp, %r15\n    jmp rsb_leaf_a\n"
+    "    .endr\n"
+
     ".data\n.balign 8\n"
     "rsb_jmp_mono_table:\n    .quad rsb_jmp_mono_c0\n"
     "rsb_jmp_poly_table:\n"
@@ -158,6 +220,18 @@ __asm__(
     "rsb_b_mono_table:\n    .quad rsb_b_mono_c0\n"
     "rsb_b_poly_table:\n"
     "    .irp k,0,1,2,3,4,5,6,7\n    .quad rsb_b_poly_c\\k\n    .endr\n"
+    "rsb_jmp_rand_table:\n"
+    "    .irp k,0,1,2,3,4,5,6,7\n    .quad rsb_jmp_rand_c\\k\n    .endr\n"
+    "rsb_b_rand_table:\n"
+    "    .irp k,0,1,2,3,4,5,6,7\n    .quad rsb_b_rand_c\\k\n    .endr\n"
+    "rsb_native_rand_sites:\n"
+    "    .irp k,0,1,2,3,4,5,6,7\n    .quad rsb_native_rand_site\\k\n    .endr\n"
+    "rsb_jmp_rand_sites:\n"
+    "    .irp k,0,1,2,3,4,5,6,7\n    .quad rsb_jmp_rand_site\\k\n    .endr\n"
+    "rsb_b_rand_sites:\n"
+    "    .irp k,0,1,2,3,4,5,6,7\n    .quad rsb_b_rand_site\\k\n    .endr\n"
+    "rsb_a_rand_sites:\n"
+    "    .irp k,0,1,2,3,4,5,6,7\n    .quad rsb_a_rand_site\\k\n    .endr\n"
     ".bss\n.balign 16\n"
     "    .skip 4096\nrsb_a_stack_end:\n"
     ".text\n");
@@ -170,6 +244,8 @@ static const struct {
     {"jmp-mono", rsb_jmp_mono},       {"jmp-poly", rsb_jmp_poly},
     {"b-mono", rsb_b_mono},           {"b-poly", rsb_b_poly},
     {"a-mono", rsb_a_mono},           {"a-poly", rsb_a_poly},
+    {"native-rand", rsb_native_rand}, {"jmp-rand", rsb_jmp_rand},
+    {"b-rand", rsb_b_rand},           {"a-rand", rsb_a_rand},
 };
 
 static double now_ns(void) {
