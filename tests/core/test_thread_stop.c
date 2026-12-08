@@ -157,7 +157,7 @@ static void test_execve_during_freeze(void) {
 
 int main(void) {
     process = (KernelProcess){.pid = 100, .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .host = &host};
-    kernel_locks_init(&process.locks, KERNEL_LOCKS_FINE);
+    kernel_locks_init(&process.locks);
     static KernelTask self = {.process = &process, .tid = 100};
     kernel_current = &self;
     kernel_lock_acquire(&self, KSYS_LOCK_ALL);

@@ -2217,7 +2217,7 @@ static WorkerProcess *make_process(void) {
     self->process = (KernelProcess){
         .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .host = &linux_host_system, .memory = &self->space.memory,
         .guest_host = &self->host};
-    kernel_locks_init(&self->process.locks, KERNEL_LOCKS_FINE);
+    kernel_locks_init(&self->process.locks);
     self->host = (GuestHost){.files = &self->files, .usage = usage, .events = &host_events,
                              .kernel_files = &self->kernel_files, .operation = operation, .clone_fs_vfork = 1,
                              .map_file = map_file};

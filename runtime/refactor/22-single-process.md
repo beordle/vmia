@@ -717,7 +717,7 @@ fork 加 exec 现在比宿主 fork 快；子 shell 还慢约 20%：子进程的�
 
 一个调用怎样找到自己的进程：`darwin_guest.c` 经 `kernel_current`（vfork 子进程沿 `kernel_vfork_parent` 找到它跑在其线程上的进程，`owner_of`），没有当前任务（启动、根进程的装入）时是根进程；`fixed_native.c` 经任务的内存（`DarwinGuestSpace.owner`），vfork 子进程和父进程共用内存，也就共用引擎。引擎回调 `protect`/`protect_shared` 不带空间：用运行线程的进程（结束一个进程时由释放它的线程临时指定）。
 
-锁：所有 guest 进程共用一把宿主锁（`KERNEL_LOCKS_HOST`，原来的进程锁，同时是引擎锁）。fork 的线程持着它，所以新进程的第一个线程起来后等它放开再跑（core 的 `start` 在 HOST 模式不另外加锁）。进程单独结束时 `kernel_inprocess_end` 要在不持锁时调（它先从 `KernelProcessSet` 拿掉进程，等可能读到它的 relay 走完，而 relay 要这把锁），然后自己用 `kernel_lock_host` 拿锁（core 的改动，Linux 的 FINE 模式下什么都不做）；`process_release` 在锁外被调，`fixed_native_process_release` 自己拿锁。
+锁：所有 guest 进程共用一把宿主锁（`KERNEL_LOCKS_HOST`，原来的进程锁，同时是引擎锁）。fork 的线程持着它，所以新进程的第一个线程起来后等它放开再跑（core 的 `start` 在 HOST 模式不另外加锁）。进程单独结束时 `kernel_inprocess_end` 要在不持锁时调（它先从 `KernelProcessSet` 拿掉进程，等可能读到它的 relay 走完，而 relay 要这把锁），然后自己用 `kernel_lock_host` 拿锁（core 的改动，Linux 的 FINE 模式下什么都不做；后来 macOS 也是 core 的锁，HOST 模式和 `kernel_lock_host` 已删，见 06-hosts.md "Darwin 的锁"）；`process_release` 在锁外被调，`fixed_native_process_release` 自己拿锁。
 
 信号：宿主的处理函数整个宿主进程一张。多进程时 `route_signal` 不再设 `SIG_IGN`（一个进程的处理方式不是别的进程的）；宿主进程自己发给自己的（`si_pid == getpid()`）给被打断线程所在的进程，别的（实例外来的）给根进程；门铃的 relay 是 `kernel_process_set_relay`；`HostProc.end_alone` 是 core 的 `kernel_inprocess_end_signal`；每个进程有自己的 relay 线程（signalfd 再看一遍、踢能收信号的线程），进程结束时 join。子进程的 SIGCHLD 信箱按进程收（实例服务线程对每个进程各收一次，`wait` 收调用者自己的）。`instance_shared.c` 不再"导入"宿主是本宿主进程的记录的结束（进程内的子进程由 core 结束，问 supervisor 会把整个宿主进程当成结束了）。
 

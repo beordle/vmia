@@ -116,8 +116,8 @@ typedef struct KernelProcess {
     _Atomic uint32_t stop_reported;
     _Atomic uint32_t continues;
     _Atomic uint32_t stop_sent[4];
-    // The locks its system calls take (core/event/kernel_lock.h). Zeroed, they are in
-    // KERNEL_LOCKS_HOST mode: the worker locks for itself.
+    // The locks its system calls take (core/event/kernel_lock.h), kernel_locks_init before any of
+    // its threads runs.
     KernelLocks locks;
     // Its timers (core/task/timer.h): ITIMER_REAL and the POSIX timers, from their first use.
     struct KernelTimers *timers;

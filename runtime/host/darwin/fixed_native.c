@@ -120,7 +120,7 @@ typedef struct {
 // The engine's state of the host process: its lock, its settings, the CPU it shows, and the guest
 // processes it runs.
 //
-// Locks. The guest processes' locks are core's (KERNEL_LOCKS_FINE, darwin_guest.c): the dispatcher
+// Locks. The guest processes' locks are core's (darwin_guest.c): the dispatcher
 // takes what a system call's class needs, and a thread takes the SIGNAL class at a safe point
 // (aarch64_shadow_kernel_lock), to start and to end. The engine's state, which all of the host
 // process's guest processes share, is under `lock`, a leaf: a thread takes it after whatever

@@ -4,7 +4,7 @@
 // shadow_x86_64.c); the kernel layer is every macOS worker's, darwin_guest.c over core/. Mirror:
 // worker/darwin_aarch64.c, host/darwin/fixed_native.c.
 //
-// The process's locks are core's (KERNEL_LOCKS_FINE): the dispatcher takes what each system call's
+// The process's locks are core's: the dispatcher takes what each system call's
 // class needs and lets go of it where the call sleeps; a thread takes the SIGNAL class to take its
 // signals, to start (after its creator's clone) and to end. The engine reads guest code under the
 // address space's read side (lock_memory), unless its thread holds the address space already; the

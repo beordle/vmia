@@ -859,7 +859,7 @@ x86 专有的只有块记录、单元格与查找表的格式和发射器。
 
 ### aarch64 的改动
 
-**锁的顺序。** aarch64 宿主（macOS、Windows ARM64）都是 KERNEL_LOCKS_HOST：宿主锁同时是 `mm` 和引擎锁，"先 `mm` 后引擎锁"天然成立。因为放开引擎锁也就放开了 `mm`，翻译在锁内把 1 KiB 单元拷到私有缓冲，解码时不持任何锁；之后内存的变化通过 invalidate / drop / verify 标记在翻的翻译过时（`shadow_translations_stale`），由 `end` 判重翻。
+**锁的顺序。** aarch64 宿主（macOS、Windows ARM64）当时都是 KERNEL_LOCKS_HOST：宿主锁同时是 `mm` 和引擎锁，"先 `mm` 后引擎锁"天然成立。（后来两者都是 core 的锁，宿主锁是 `mm` 的读侧加引擎锁，顺序仍是先 `mm` 后引擎锁，06-hosts.md "Darwin 的锁"。）因为放开引擎锁也就放开了 `mm`，翻译在锁内把 1 KiB 单元拷到私有缓冲，解码时不持任何锁；之后内存的变化通过 invalidate / drop / verify 标记在翻的翻译过时（`shadow_translations_stale`），由 `end` 判重翻。
 
 **`translate_unit_locked`**（`engine/shadow/aarch64.c` 的 "Translating outside the lock"）：武装写监视；按内容复用（未变的单元）；拷贝单元；从线程的空间预留（`reserve_locked`，不可变 bank 与 JIT bank 各一个空间：`AArch64ThreadState.spaces[2]`）；`begin`；`unlock_engine`；需要时算 sha256；`aarch64_translate_page`（新参数 `max_code_bytes`，超出空间返回 1，此时以 64 KiB 重新预留并重翻）；重新拿锁；`end(..., made <= 0 && space_good)`；成功则 `fill`、写代码、登记页记录、桶和查找表。`aarch64_shadow_enter_locked` 循环：可执行检查 → 已发布的查找 → `shadow_translation_wait_for` → 翻译。同一单元的翻译去重，单元被写、被作废、bank 被退役都使翻译作废重来。线程退出调用新的 `aarch64_shadow_thread_exit` 归还两个空间。
 

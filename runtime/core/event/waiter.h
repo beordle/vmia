@@ -11,7 +11,7 @@
 
 // ============================================================================
 // Global 8-Level Monotonic Lock Hierarchy (strictly Level i -> Level j, i < j)
-//   Level 1: ProcessLock      (KernelLocks.host: the host's own, KERNEL_LOCKS_HOST only)
+//   Level 1: (none: the host's own process lock, which no worker has any more)
 //   Level 2: MemoryLock       (KernelLocks.mm: GuestMemory / shadow code translation)
 //   Level 3: VfsMountLock     (VFS mount table)
 //   Level 4: FdTableLock      (KernelLocks.files, read or write: GuestFdTable, mounts, cwd; then

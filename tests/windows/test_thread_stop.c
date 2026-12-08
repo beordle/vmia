@@ -145,7 +145,7 @@ static void test_end(void) {
 
 int main(void) {
     process = (KernelProcess){.pid = 100, .machine = GUEST_X86_64, .abi = &guest_abi_x86_64};
-    kernel_locks_init(&process.locks, KERNEL_LOCKS_FINE);
+    kernel_locks_init(&process.locks);
     CHECK_EQ(windows_signals_init(&process, &kernel_block_hooks, NULL), 0);
     windows_threads_start(&main_thread, &process);
     windows_threads_set_kick(kick);

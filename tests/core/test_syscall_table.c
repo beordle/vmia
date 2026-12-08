@@ -203,7 +203,7 @@ static void check_noreplace_dispatch(KernelTask *task) {
 
 static void check_dispatch(void) {
     process = (KernelProcess){.machine = GUEST_X86_64, .memory = &memory};
-    kernel_locks_init(&process.locks, KERNEL_LOCKS_FINE);
+    kernel_locks_init(&process.locks);
     KernelTask task = {.process = &process};
     kernel_task_link(&task); // in its process: what its calls have to do is known (core/task/observe.h)
     CHECK_EQ(dispatched(24, &task), 0);                                         // sched_yield
@@ -225,12 +225,7 @@ static void check_dispatch(void) {
     CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 47).lock, KSYS_LOCK_FILE);  // recvmsg
     CHECK_EQ(kernel_syscall_info(GUEST_AARCH64, 64).lock, KSYS_LOCK_FILE); // write
 
-    // A zeroed process leaves the locking to its host.
-    process.locks.mode = KERNEL_LOCKS_HOST;
-    CHECK_EQ(dispatched(9, &task), 0);
-
     // A thread that another thread's execve ends does not run the call.
-    kernel_locks_init(&process.locks, KERNEL_LOCKS_FINE);
     task.exiting = 1;
     held_in_call = 0xff;
     GuestSyscall pipe = {.number = 22};
@@ -259,7 +254,7 @@ static void *take_path(void *argument) {
 }
 
 static void check_sleep(void) {
-    kernel_locks_init(&process.locks, KERNEL_LOCKS_FINE);
+    kernel_locks_init(&process.locks);
     KernelTask task = {.process = &process};
     kernel_lock_acquire(&task, KSYS_LOCK_FD);
     // Delivering a signal adds the SIGNAL class's locks: the dispositions' lock (`files` stands

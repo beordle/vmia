@@ -370,7 +370,7 @@ static void test_threads(void) {
     }
     shared_dir = open_path("/t", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
     CHECK(shared_dir >= 0);
-    kernel_locks_init(&test.process.locks, KERNEL_LOCKS_FINE);
+    kernel_locks_init(&test.process.locks);
     Walker walkers[WALKERS];
     pthread_t threads[WALKERS + 1];
     for (int i = 0; i < WALKERS; ++i) {
@@ -390,7 +390,6 @@ static void test_threads(void) {
     // ".", "..", churn and the directories, each once.
     CHECK_EQ(shared, 2 + 1 + THREAD_DIRS);
     close_fd(shared_dir);
-    test.process.locks.mode = KERNEL_LOCKS_HOST;
     kernel_current = &test.task;
 }
 

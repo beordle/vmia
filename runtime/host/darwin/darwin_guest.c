@@ -126,7 +126,7 @@ typedef struct DarwinHostChild {
 
 // What the macOS worker keeps for the host process, whichever guest processes it runs: the mount
 // table's host directories, the instance's channel, the engine, its host children (under
-// children_lock). Each guest process has core's locks of its own (KERNEL_LOCKS_FINE); the engine's
+// children_lock). Each guest process has core's locks of its own; the engine's
 // lock is the engine's, which no system call holds while core runs it.
 static struct {
     ProxyFs mounts[ROOTFS_MOUNT_MAX];
@@ -220,7 +220,7 @@ static int64_t darwin_vfs_ppid(void) {
 }
 
 // What a sleep in the host lets go of: the locks of the calling task's system call
-// (kernel_block_begin), which are core's (KERNEL_LOCKS_FINE).
+// (kernel_block_begin), which are core's.
 static const KernelBlockHooks *const darwin_io_hooks = &kernel_block_hooks;
 
 int darwin_linux_errno(int error) {
@@ -808,7 +808,7 @@ int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, 
     root.space = space;
     task.broker = broker;
     task.engine = engine;
-    kernel_locks_init(&root.process.locks, KERNEL_LOCKS_FINE);
+    kernel_locks_init(&root.process.locks);
     // The worker attached its bootstrap thread before choosing the guest identity.
     if (current_thread) kernel_task_alone(&current_thread->task);
     for (size_t i = 0; i < 16; ++i)
@@ -2097,7 +2097,7 @@ GuestHost darwin_guest_host = {
 // its engine's. A process here is what darwin_guest_init makes of the root, for another guest process:
 // its KernelProcess (core fills its state, kernel_process_fork_state), its descriptors and file state
 // over the same file systems, its GuestHost and sockets over them, its signals' relay. Its memory and
-// its threads are the engine's. Each has core's locks of its own (KERNEL_LOCKS_FINE); they share the
+// its threads are the engine's. Each has core's locks of its own; they share the
 // engine and its lock, which no system call holds while core runs it.
 
 const GuestHost *darwin_guest_host_of(const KernelProcess *process) {
@@ -2122,7 +2122,7 @@ int darwin_guest_process_new(const KernelProcess *creator, GuestMemory *memory, 
     if (!self) return -LINUX_ENOMEM;
     self->process = (KernelProcess){.machine = model->machine, .abi = model->abi, .host = &host_system,
                                     .memory = memory, .instance = model->instance, .guest_host = &self->host};
-    kernel_locks_init(&self->process.locks, KERNEL_LOCKS_FINE);
+    kernel_locks_init(&self->process.locks);
     memory->objects = model->instance->objects;
     self->memory = memory;
     self->space = space;
