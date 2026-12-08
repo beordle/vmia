@@ -322,12 +322,12 @@ Python `pyloop` 的静态改写计数（12 万条普通指令，40,132 个显式
 
 ### 10.2 结构：core 进 VM，宿主调用批量化
 
-上面"每次宿主调用一次 VM exit"的估算假设 core 留在 VM 外。按 gVisor KVM 平台的做法，core 应在 VM 里：
+上面"每次宿主调用一次 VM exit"的估算假设 core 留在 VM 外。core 应在 VM 里：
 
 - **guest 在 ring 3（EL0），core 在 ring 0（EL1）。** syscall 由硬件在 VM 内从 ring 3 切到 ring 0（x86 的 `LSTAR`，aarch64 的异常向量），缺页也由 core 管的 guest 页表在 VM 内处理，都不产生 VM exit。guest 页不带 supervisor 权限位，碰不到 core 的内存。
-- **同址映射，同一份 core 代码。** 把 worker 自己的映像和数据按原地址映射进 VM（KVM 的 user memory region、HVF 的 `hv_vm_map`、WHP 的 `WHvMapGpaRange` 都能映射宿主进程内存），core 在 VM 内外看到同一份内存，不需要为 VM 另编一个版本。宿主收到退出后在同一块内存上执行请求，不拷贝。这是 gVisor bluepill 的简化版，不依赖 KVM 特有的"信号处理函数里切入 VM"。
+- **同址映射，同一份 core 代码。** 把 worker 自己的映像和数据按原地址映射进 VM（KVM 的 user memory region、HVF 的 `hv_vm_map`、WHP 的 `WHvMapGpaRange` 都能映射宿主进程内存），core 在 VM 内外看到同一份内存，不需要为 VM 另编一个版本。宿主收到退出后在同一块内存上执行请求，不拷贝。不依赖 KVM 特有的"信号处理函数里切入 VM"。
 - **只有宿主原语才退出。** 退出点就是 core 和宿主之间已有的薄接口（`HostThread`、宿主文件、socket、`KernelBlockHooks`）；`getpid`、futex 快路径、内存管理、tmpfs、管道留在 VM 内。
-- **批量化，按普通虚拟机的 virtio 方式。** 宿主请求经共享内存环形队列提交，一次退出处理一批，不是一次调用一次退出；前提是阻塞的宿主调用能异步提交（io_uring、IOCP、kqueue 或线程池，即第 11.2 节 `HostThread.host_call` 的改造）。guest 内存大块、预先映射；宿主文件的 `MAP_SHARED` 是唯一需要按需改 EPT/stage-2 的地方，要粗粒度。嵌套虚拟化下单次退出贵约一个数量级，改 EPT 更贵（外层要影子一份）；gVisor 因此建议 KVM 平台只在物理机上用。批量和粗粒度映射正是让嵌套下也不至于崩的手段。
+- **批量化，按普通虚拟机的 virtio 方式。** 宿主请求经共享内存环形队列提交，一次退出处理一批，不是一次调用一次退出；前提是阻塞的宿主调用能异步提交（io_uring、IOCP、kqueue 或线程池，即第 11.2 节 `HostThread.host_call` 的改造）。guest 内存大块、预先映射；宿主文件的 `MAP_SHARED` 是唯一需要按需改 EPT/stage-2 的地方，要粗粒度。嵌套虚拟化下单次退出贵约一个数量级，改 EPT 更贵（外层要影子一份）。批量和粗粒度映射正是让嵌套下也不至于崩的手段。
 - **线程 1:1。** 一个 guest 线程一个 vCPU 一个宿主线程，今天的 kick 变成给 vCPU 打中断。HVF 的 vCPU 绑定创建它的线程、数量有上限，WHP 要用户启用可选功能，各自要验证。
 
 ### 10.3 约束：CPU 模型和时间与影子引擎一致
@@ -339,7 +339,7 @@ Python `pyloop` 的静态改写计数（12 万条普通指令，40,132 个显式
 
 ### 10.4 不做：原生执行加截获 syscall
 
-Linux 上可以让 guest 原生运行、用 Syscall User Dispatch 或 seccomp 截获 syscall（gVisor systrap 的做法），零翻译开销。**不做**，因为它管不住 guest 看到的硬件：ifunc、JIT 按宿主 CPU 选了 AVX-512 之类的代码路径，写进了内存，快照换到没有这些特性的机器上就 SIGILL；`rdtsc` 读宿主 TSC，还原后时间跳变。gVisor 用同一机制，靠"同一个二进制、同构机群、还原时检查 CPU 特性集"规避，不满足跨宿主、跨异构 CPU 的还原。macOS 和 Windows ARM64 上这条路本来也不通：没有 seccomp 一类机制，guest 的 `svc` 直接进宿主内核，宿主还保留 x18（Darwin 随时改写，Windows 放 TEB），Linux 代码把它当普通寄存器用。所以那两个宿主上接近原生速度只有 HVF、WHP，加速器在那里的价值反而更大。
+Linux 上可以让 guest 原生运行、用 Syscall User Dispatch 或 seccomp 截获 syscall，零翻译开销。**不做**，因为它管不住 guest 看到的硬件：ifunc、JIT 按宿主 CPU 选了 AVX-512 之类的代码路径，写进了内存，快照换到没有这些特性的机器上就 SIGILL；`rdtsc` 读宿主 TSC，还原后时间跳变。只靠"同一个二进制、同构机群、还原时检查 CPU 特性集"规避，满足不了跨宿主、跨异构 CPU 的还原。macOS 和 Windows ARM64 上这条路本来也不通：没有 seccomp 一类机制，guest 的 `svc` 直接进宿主内核，宿主还保留 x18（Darwin 随时改写，Windows 放 TEB），Linux 代码把它当普通寄存器用。所以那两个宿主上接近原生速度只有 HVF、WHP，加速器在那里的价值反而更大。
 
 | 宿主 | 底座 |
 | --- | --- |

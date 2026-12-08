@@ -510,8 +510,8 @@ typedef struct {
 } X86ShadowStats;
 
 // For a host with X86ShadowHost.pause_thread: brings each thread that is asked to stop at a safe
-// point (x86_shadow_request_safe_point) and runs translated code on toward it, DynamoRIO's way:
-// the thread is paused, and the exits of the block it is in are unlinked, so that it leaves the
+// point (x86_shadow_request_safe_point) and runs translated code on toward it: the
+// thread is paused, and the exits of the block it is in are unlinked, so that it leaves the
 // block for the engine, where it stops (and no thread links anything until it has). Returns how
 // many threads it could not divert where they were (between two blocks, or in code that changes,
 // whose blocks poll); the host calls it again for those, soon, with no lock held, until it returns

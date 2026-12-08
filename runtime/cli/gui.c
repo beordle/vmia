@@ -30,7 +30,7 @@ static void write_all_fd(int fd, const unsigned char *buf, size_t len) {
     }
 }
 
-// Docker-style PTY proxy: gives the sandboxed container an isolated PTY slave so the
+// PTY proxy: gives the sandboxed container an isolated PTY slave so the
 // worker's separate process group never gets SIGTTIN/SIGTTOU from the host controlling TTY,
 // and forwards raw keystrokes (Backspace, arrows, Tab, Ctrl-C) + SIGWINCH cleanly.
 int run_wait_pty(char *const argv[]) {

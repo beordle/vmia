@@ -52,8 +52,8 @@ typedef enum {
     KERNEL_NET_ANY,      // 0.0.0.0 or ::
     KERNEL_NET_LOOPBACK, // 127.0.0.0/8 or ::1
     KERNEL_NET_GUEST,    // the address of one of the guest's own interfaces (eth0)
-    KERNEL_NET_HOST,     // the gateway (10.0.2.2): the host itself, at its loopback, as QEMU's user
-                         // network has it
+    KERNEL_NET_HOST,     // the gateway (10.0.2.2): the host itself, at its
+                         // loopback
     KERNEL_NET_OUTSIDE,  // anything else: reached through egress (core/net/egress.h)
 } KernelNetClass;
 
