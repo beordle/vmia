@@ -592,6 +592,20 @@ for line in detached 'detached 0' listed 'exec 5' 'stop 0' \
     break
 done
 
+# The engine is the first program's machine's (its ELF header, host/win32/guest.c choose_engine):
+# an AArch64 program, which an x64 host's build has no engine for, is the command's failure (125),
+# not x86-64 code run as if it were.
+"$zig" cc -target aarch64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/exec.c" -o "$out/exec-aarch64"
+status=0
+(cd "$out" && on_named run -v "$(windows_path "$out"):/t" scratch /t/exec-aarch64 self 3) >"$out/machine.raw" 2>&1 \
+    </dev/null || status=$?
+tr -d '\r' <"$out/machine.raw" >"$out/machine.out"
+if [ "$status" != 125 ] || ! grep -qx 'vmia: cannot run /t/exec-aarch64: not a program the guest can run' "$out/machine.out"; then
+    printf 'wine smoke: an AArch64 program ended with status %s:\n' "$status"
+    tail -n 20 "$out/machine.out" | sed 's/^/    /'
+    problems=1
+fi
+
 # Code space is reused once full (engine/shadow/x86_64.c, recycle_locked), as tests/linux/run.sh
 # checks with the Linux worker: here the thread that never makes a system call is kicked with
 # SuspendThread and SetThreadContext.

@@ -22,6 +22,8 @@ static inline int may_use(const KernelFsOps *ops) {
 
 int kernel_files_may_use(const KernelFsOps *ops) { return may_use(ops); }
 
+void kernel_files_set_machine(KernelFiles *files, GuestMachine machine) { files->machine = machine; }
+
 int kernel_files_init(KernelFiles *files, GuestFdTable *table, GuestMachine machine,
                        const KernelBlockHooks *block) {
     KernelFsContext *fs = calloc(1, sizeof(*fs));

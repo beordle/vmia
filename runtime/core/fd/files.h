@@ -106,6 +106,10 @@ int kernel_files_set_root(KernelFiles *files, const KernelMount *mount, KernelOp
 
 int kernel_files_init(KernelFiles *files, GuestFdTable *table, GuestMachine machine,
                       const KernelBlockHooks *block);
+// The machine of the process `files` is of, which its first program decides once its file is
+// found (as Linux's personality, which load_elf_binary sets): the flags of open and fcntl are that
+// machine's.
+void kernel_files_set_machine(KernelFiles *files, GuestMachine machine);
 // Adds a mount; the root mount "/" sets the working directory to "/". Returns the entry, or NULL
 // when the table is full or the prefix is not a normalized absolute path.
 KernelMount *kernel_files_mount(KernelFiles *files, const char *prefix, const KernelFsOps *ops, void *fs,

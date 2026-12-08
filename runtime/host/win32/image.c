@@ -500,15 +500,11 @@ int64_t windows_image_mmap(const WindowsLoader *loader, WindowsImage *image, Gue
 
 // ---- The first program --------------------------------------------------------------------------
 
-int windows_image_open_program(const WindowsLoader *loader, const WindowsWorkerOptions *options, KernelFiles *files,
-                               KernelBuiltinMounts *vfs, KernelProgram *program) {
+int windows_image_find_program(const WindowsWorkerOptions *options, KernelFiles *files, KernelProgram *program) {
     const WorkerStart *start = &options->start;
     if (start->cwd && kernel_files_chdir(files, start->cwd)) return -LINUX_ENOTDIR;
-    int error = kernel_exec_search(files, start->argv.items[0], start->argv.count, (char *const *)start->argv.items,
-                                 start->env.count, (char *const *)start->env.items, &program->exec);
-    if (!error) error = kernel_program_prepare(files, loader->machine, program);
-    if (!error) kernel_program_show(vfs, program);
-    return error;
+    return kernel_exec_search(files, start->argv.items[0], start->argv.count, (char *const *)start->argv.items,
+                              start->env.count, (char *const *)start->env.items, &program->exec);
 }
 
 const char *windows_image_open_failure(int error, char buffer[48]) {

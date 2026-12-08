@@ -86,6 +86,9 @@ typedef struct {
     size_t region_count;
 } ElfImage;
 
+// The guest machine an ELF64 little-endian file is for (its e_machine), when it is one a guest
+// can be: 0, or -1 for anything else. What picks a worker's engine for its first program.
+int elf_machine(const unsigned char *bytes, size_t size, GuestMachine *machine);
 const char *elf_plan(const unsigned char *bytes, size_t size, GuestMachine machine, ElfImage *image);
 const char *elf_plan_executable(const unsigned char *bytes, size_t size, GuestMachine machine, ElfImage *image);
 const char *elf_plan_library(const unsigned char *bytes, size_t size, GuestMachine machine, ElfImage *image);

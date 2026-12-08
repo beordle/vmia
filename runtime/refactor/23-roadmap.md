@@ -61,7 +61,7 @@
 | 23 | guest 线程在两次运行 guest 代码之间做的事收进 core | `core/task/guest_thread.h`：`KernelThreadHost`、`KernelGuestFault` | 已做：系统调用的收尾（vfork 子进程结束、信号投递、被信号杀死的 vfork 子进程、停驻、`exit_group`）、安全点、`kernel_thread_die` 由 core 决定，Linux、Windows（x64 和 ARM64）、macOS（AArch64 和 x86-64）的 worker 只给结束线程、进程、宿主进程和 vfork 子进程的原语；两个引擎都把安全点交给宿主（`X86ShadowHost.safe_point`、`AArch64ShadowHost.safe_point`），引擎里不再有信号。macOS、Windows ARM64 只编译过 |
 | — | 删 `GuestHost`、`GuestOperation`，两个 `switch` 并进描述表 | `core/guest.h` 删掉这两个类型 | 未做 |
 | — | macOS 改用 core 的进程表 | 依赖 G11 | 未做，**真机** |
-| — | 两个 Windows worker 合成一个，按 ELF 头选架构 | `worker/win32_*.c` 合并 | 未做 |
+| — | 两个 Windows worker 合成一个，按 ELF 头选架构 | 引擎表 `engines[]`（`host/win32/guest.c`） | 已做：一份 worker 源码；构建按宿主处理器链接它能运行的引擎（x64：x86-64；ARM64：AArch64），worker 按 guest 的机器选：第一个程序的 ELF 头（`elf_machine`），快照的头（`kernel_snapshot_machine`），fork 记录里父进程的机器。进程的文件上下文和 /proc 的机器在选定时设上（`kernel_files_set_machine`，如 Linux 在 execve 时设 personality）。宿主处理器不能运行的程序是 125（"not a program the guest can run"）。Windows ARM64 只编译过 |
 
 ### 1.4 地址空间和执行上下文
 

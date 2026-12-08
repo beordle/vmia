@@ -45,6 +45,8 @@ void kernel_builtin_init(KernelBuiltinMounts *vfs, GuestMachine machine, unsigne
                          const GuestMemory *memory, GuestFdTable *files,
                          int64_t (*get_pid)(void), int64_t (*get_ppid)(void));
 
+// The machine of the process the mounts are of (kernel_files_set_machine): what /proc shows of it.
+void kernel_builtin_set_machine(KernelBuiltinMounts *vfs, GuestMachine machine);
 void kernel_builtin_set_process_info(KernelBuiltinMounts *vfs, const char *exe_path,
                                      size_t argc, char *const argv[]);
 // The executable as it is open, for /proc/self/exe (kernel_procfs_set_executable).

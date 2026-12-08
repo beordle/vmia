@@ -473,6 +473,21 @@ static int share_description(KernelSnapshotRestore *restore, unsigned id, GuestF
     return *file ? 1 : -LINUX_ENOMEM;
 }
 
+int windows_snapshot_machine(HANDLE file, unsigned index, GuestMachine *machine) {
+    const void *data;
+    size_t size;
+    if (windows_snapshot_open_file(file, &data, &size)) return -LINUX_EIO;
+    SnapshotSession session;
+    int grouped = snapshot_session_read(data, size, &session);
+    int error = -LINUX_EINVAL;
+    if (grouped >= 0 && (!grouped || index < session.members)) {
+        SnapshotReader image = grouped ? session.member[index].image : (SnapshotReader){.data = data, .size = size};
+        error = kernel_snapshot_machine(image.data + image.position, image.size - image.position, machine);
+    }
+    UnmapViewOfFile(data);
+    return error;
+}
+
 const char *windows_snapshot_restore_member(HANDLE file, unsigned index, const WindowsSnapshotProcess *process, const char *remap,
                                      const GuestIsaTranslator *translator,
                                      int (*thread)(KernelSnapshotRestore *restore,

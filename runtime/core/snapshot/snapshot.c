@@ -2082,6 +2082,21 @@ static uint32_t section_version(uint32_t type) {
     return index < 0 ? 0 : sections[index].version;
 }
 
+int kernel_snapshot_machine(const void *data, size_t size, GuestMachine *machine) {
+    SnapshotReader stream, in;
+    uint32_t type, flags;
+    int error = snapshot_reader_init(&stream, data, size);
+    if (error) return error;
+    int more = snapshot_next(&stream, &type, &flags, &in);
+    if (more < 0) return more;
+    if (!more || type != SNAPSHOT_HEADER) return -LINUX_EINVAL;
+    uint16_t value = snapshot_get_u16(&in);
+    if (in.error) return in.error;
+    if (value != GUEST_X86_64 && value != GUEST_AARCH64) return -LINUX_ENOEXEC;
+    *machine = (GuestMachine)value;
+    return 0;
+}
+
 int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, size_t size) {
     restore->message[0] = 0;
     // The directory entry cache is host state no snapshot holds: the restored process starts

@@ -142,8 +142,11 @@ typedef struct {
     int (*call_exits_thread)(const GuestMemory *memory, const GuestSyscall *call, int64_t result);
 } WindowsGuestEngine;
 
-// The worker's engine: each worker file defines it.
-extern const WindowsGuestEngine windows_guest_engine;
+// The engines, one for each guest machine, each defined by its file in worker/: a build links those
+// its host's processor runs (x64: x86-64; ARM64: AArch64), and the worker takes the one of the
+// guest's machine (guest.c, choose_engine).
+extern const WindowsGuestEngine windows_guest_engine_x86_64;
+extern const WindowsGuestEngine windows_guest_engine_aarch64;
 
 // The guest thread the calling host thread runs, or NULL.
 WindowsThread *windows_guest_active(void);

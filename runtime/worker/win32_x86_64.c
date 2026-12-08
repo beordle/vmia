@@ -1132,7 +1132,7 @@ static void set_cpu(const GuestCpuModel *cpu, const GuestIsaPolicy *isa) {
     x86_insn_policy_set_cpu(&x86.policy, cpu, isa);
 }
 
-const WindowsGuestEngine windows_guest_engine = {
+const WindowsGuestEngine windows_guest_engine_x86_64 = {
     .name = "x86-64", .machine = GUEST_X86_64, .abi = &guest_abi_x86_64,
     .syscall = linux_x86_64_syscall, .execve = 59, .vdso_trap = GUEST_VDSO_X86_SYSCALL,
     .vdso_clock = setup_vdso_clock,
