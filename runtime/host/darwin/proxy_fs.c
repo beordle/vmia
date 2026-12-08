@@ -3,7 +3,7 @@
 #include "proxy_fs.h"
 #include "darwin_file.h"
 #include "../posix/host_file.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -342,10 +342,9 @@ const KernelHostfsLower proxy_fs_hostfs = {
 
 _Static_assert(ROOTFS_PREFIX_MAX == sizeof(((KernelMount *)0)->prefix), "a launcher mount's prefix is a mount table's");
 
-int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, KernelFiles *files, struct Instance *instance,
-                   const KernelBlockHooks *block) {
-    KernelFsLayer layers[ROOTFS_MOUNT_MAX];
-    unsigned flags[ROOTFS_MOUNT_MAX];
+int proxy_fs_open(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, struct Instance *instance, const KernelBlockHooks *block,
+                  KernelMountPlan *plan, KernelMountPlanDir dirs[ROOTFS_MOUNT_MAX]) {
+    *plan = (KernelMountPlan){.dirs = dirs};
     unsigned count = 1;
     for (unsigned mount = 0; mount < count; ++mount) {
         RootfsReply reply = {0};
@@ -355,36 +354,34 @@ int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, KernelFiles *files
         count = reply.mounts.count;
         if (!count || count > ROOTFS_MOUNT_MAX) return -LINUX_EIO;
         unsigned given = reply.mounts.flags;
+        // The first mount is the root; an upper layer is the root's, the mount after it.
         int upper = (given & ROOTFS_UPPER) != 0;
         if (reply.mounts.prefix[0] != '/' || !memchr(reply.mounts.prefix, 0, sizeof(reply.mounts.prefix)) ||
-            (upper && (!mount || strcmp(reply.mounts.prefix, fs[mount - 1].prefix))))
+            (mount == 0 || upper) != !strcmp(reply.mounts.prefix, "/"))
             return -LINUX_EIO;
+        if (upper && (mount != 1 || !(given & ROOTFS_WRITABLE))) return -LINUX_EIO;
         fs[mount] = (ProxyFs){.channel = channel, .mount = (int)mount, .flags = given};
         strcpy(fs[mount].prefix, reply.mounts.prefix);
         kernel_hostfs_init(&fs[mount].host, &proxy_fs_hostfs, &fs[mount], ROOT_NODE, instance, block);
-        layers[mount] = (KernelFsLayer){kernel_hostfs_ops(&fs[mount].host), &fs[mount].host, ROOT_NODE};
-        flags[mount] = given & ROOTFS_WRITABLE ? 0 : KERNEL_MOUNT_READ_ONLY;
+        KernelFsLayer layer = {kernel_hostfs_ops(&fs[mount].host), &fs[mount].host, ROOT_NODE};
+        unsigned flags = given & ROOTFS_WRITABLE ? 0 : KERNEL_MOUNT_READ_ONLY;
         if (given & ROOTFS_IMMUTABLE) {
-            int error = kernel_indexfs_init_layer(&fs[mount].index, layers[mount]);
+            int error = kernel_indexfs_init_layer(&fs[mount].index, layer);
             if (error) return error;
-            layers[mount] = (KernelFsLayer){kernel_indexfs_ops_of(&fs[mount].index), &fs[mount].index,
-                                            kernel_indexfs_root(&fs[mount].index)};
-            flags[mount] = KERNEL_MOUNT_READ_ONLY;
+            layer = (KernelFsLayer){kernel_indexfs_ops_of(&fs[mount].index), &fs[mount].index,
+                                    kernel_indexfs_root(&fs[mount].index)};
+            flags = KERNEL_MOUNT_READ_ONLY;
         }
-        if (upper) {
-            if (!(given & ROOTFS_WRITABLE)) return -LINUX_EIO;
-            int error = kernel_overlayfs_init(&fs[mount].overlay, layers[mount], &layers[mount - 1], 1);
-            if (error) return error;
-            layers[mount] = (KernelFsLayer){&kernel_overlayfs_ops, &fs[mount].overlay,
-                                            kernel_overlayfs_root(&fs[mount].overlay)};
+        if (mount == 0) {
+            plan->root = layer;
+            plan->root_flags = flags;
+            plan->root_is_host = 1;
+        } else if (upper) {
+            plan->upper = KERNEL_MOUNT_UPPER_DIR;
+            plan->upper_dir = layer;
+        } else {
+            dirs[plan->dir_count++] = (KernelMountPlanDir){fs[mount].prefix, layer, flags};
         }
-    }
-    // Each mount but a lower layer, which its upper one stands for.
-    for (unsigned mount = 0; mount < count; ++mount) {
-        if (mount + 1 < count && (fs[mount + 1].flags & ROOTFS_UPPER)) continue;
-        if (!kernel_files_mount(files, fs[mount].prefix, layers[mount].ops, layers[mount].fs, layers[mount].root,
-                                flags[mount]))
-            return -LINUX_ENOMEM;
     }
     return 0;
 }

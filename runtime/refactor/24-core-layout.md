@@ -32,7 +32,7 @@ flowchart LR
 
 | 子目录 | 放什么 | 今天的文件 | 对应的线（23） |
 | --- | --- | --- | --- |
-| `core/`（顶层） | 分发器、描述表、公共类型和宿主接口 | `syscall.c`、`syscall_table.*`、`types.h`、`guest.h`、`host.h`、`host_memory.h`、`host_sync.h`、`errno_map.h`、`abi_wire.h`、`scope.h`、`trace.c`、`sys_misc.*` | — |
+| `core/`（顶层） | 分发器、描述表、公共类型和宿主接口 | `syscall.c`、`syscall_table.*`、`types.h`、`guest.h`、`host.h`、`host_memory.h`、`host_sync.h`、`linux_errno.h`、`abi_wire.h`、`scope.h`、`trace.c`、`sys_misc.*` | — |
 | `core/task/` | 进程和线程：生命周期、信号、凭据、exec | `task.h`、`sys_task.*`、`sys_process.*`、`signal.*`、`sys_signal.*`、`signalfd.*`、`vfork.*`、`sys_exec.*`、`exec_hooks.*`、`exec_record.*`、`program.*`、`image.*`（程序映像：装载、实例共享、直接映射）、`elf.c`、`elf_format.h`、`vdso.*`、`cred.*`、`sys_cred.*`、`clock.*` 已归入 | 1.3、1.4 |
 | `core/mm/` | 地址空间 | `mm.*`、`guest_memory.c` 已归入 | 1.4 |
 | `core/fd/` | fd 表、打开文件描述、文件 I/O、锁 | `fd_table.*`、`files.*`（原 `fs.*` 的 `KernelFiles` 部分）、`file_io.*`、`sys_file.*`、`file_lock.*`、`fasync.*`、`owner.*`、`fd_events.*`、`serial.*` 已归入 | 1.1-2、1.1-5、1.2 |
@@ -58,7 +58,7 @@ flowchart LR
 `tools/layout_rules.txt` 加子目录之间的方向，防止分组变成摆设：
 
 ```
-from core/instance: core/instance core/types.h core/host.h core/host_sync.h core/errno_map.h
+from core/instance: core/instance core/types.h core/host.h core/host_sync.h core/linux_errno.h
 from core/event:    core/event core/instance core/types.h core/host.h core/host_sync.h core/guest.h
 from core/fd:       core/fd core/event core/instance core/fs core/types.h core/host.h core/guest.h
 from core/task:     core core/task core/mm core/fd core/event core/instance abi/...

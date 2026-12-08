@@ -1,7 +1,7 @@
 #include "host_pipe.h"
 #include "host_file.h"
 #include "snapshot.h"
-#include "../../core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "core/event/shared_pipe.h"
 #include "core/fd/fd_events.h"
 #include "core/instance/instance.h"

@@ -1,0 +1,52 @@
+#ifndef ELF_RUNTIME_ARCH_X86_64_LIFT_H
+#define ELF_RUNTIME_ARCH_X86_64_LIFT_H
+
+// The x86-64 front end of the IR (refactor/37-ir.md): guest code, decoded by decode.c, to an IR
+// block (arch/ir/ir.h) over the state of cpu_state.h. The integer instructions, memory, control
+// flow, the flags, the string instructions (lift.c) and SSE to SSE4.2 (lift_sse.c, sse.c), which is
+// the x86-64-v2 baseline but x87, MMX and SSE4.2's string comparisons (refactor/37-ir.md lists what
+// is left); anything else ends the block with a trap that raises SIGILL (IR_TRAP_UNIMPLEMENTED),
+// and an instruction the guest's CPU model lacks with IR_TRAP_ILLEGAL, as the shadow translator
+// does (insn_isa.h).
+//
+// A block ends at the first instruction that leaves it (a jump, a call, a return, a system call, a
+// trap), before a REP string instruction that is not its first (which is a block of its own: one
+// iteration, then a branch back to itself), at max_insns, and before an instruction that starts
+// on another page than the first. The flags are explicit (each instruction writes what it sets)
+// and the block is optimized (ir_optimize) before it is returned.
+
+#include "decode.h"
+#include "../ir/ir.h"
+#include "../../abi/isa_policy.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+enum {
+    X86_LIFT_MAX_INSNS = 64,
+    X86_LIFT_PAGE = 4096,
+};
+
+typedef struct X86LiftSource {
+    void *ctx;
+    // Copies up to `max` bytes of guest code at `pc` into `buf`; returns how many it could (fewer
+    // where the code is not readable).
+    size_t (*fetch)(void *ctx, uint64_t pc, unsigned char *buf, size_t max);
+} X86LiftSource;
+
+typedef struct X86LiftOptions {
+    const GuestIsaPolicy *policy; // what the guest's CPU model allows; NULL: every instruction
+    unsigned max_insns;           // 0: X86_LIFT_MAX_INSNS
+    int no_optimize;              // leave the block as lifted (tests of the optimizer)
+} X86LiftOptions;
+
+// Lifts the block at `pc` into `b` (whose guest is x86_ir_guest; reset first). 0, or -1 when
+// memory ran out.
+int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86LiftOptions *options);
+
+// The flags (X86_FLAG_*) that the instruction leaves undefined as Intel's manual says, which the
+// front end leaves as they were, and that a test against a CPU compares no further. Shifts and
+// rotates by CL count as by more than 1.
+uint32_t x86_lift_undefined_flags(const unsigned char *bytes, const X86Decoded *d);
+
+#endif

@@ -11,6 +11,7 @@
 #include "core/util/tar.h"
 
 #include <stddef.h>
+#include <stdint.h>
 
 // What the program does when it is not the command line: a host whose workers are this same
 // executable, started anew (macOS: host/darwin/process.h), takes them here, before any word of the
@@ -35,6 +36,19 @@ int instance_run(const RunSpec *spec);
 // over choosing one; NULL elsewhere.
 const char *instance_detached_name(void);
 
+// The same for a host whose embedder runs the instance from an event loop of its own, which may
+// not block (a WebAssembly module in a page, or in Node: refactor/34-wasm.md section 6):
+// instance_start starts what instance_run would and returns at once, 0 or INSTANCE_FAILED with why
+// on stderr; the embedder then calls instance_step until it says the instance ended. Each call runs
+// the instance for about `budget_ns` (more when one slice of a guest thread takes longer) and
+// returns when the embedder is to call it next: 0, soon (it has more to do); a time of the
+// monotonic clock (core/host_sync.h), in nanoseconds, by which at the latest (a guest's sleep);
+// INSTANCE_STEP_WAIT, once the embedder hands it something (standard input); or
+// INSTANCE_STEP_DONE, with the status its first process ended with in *status, as instance_run
+// returns it. Either way it may be called earlier, as when the embedder handed it something.
+enum { INSTANCE_STEP_WAIT = -1, INSTANCE_STEP_DONE = -2 };
+int instance_start(const RunSpec *spec);
+int64_t instance_step(int64_t budget_ns, int *status);
 // Sends `command` to the instance `name` of `state_dir` over its control channel
 // (core/instance/control.h); a snapshot command's snapshot goes to `file`, whole or not at all.
 // Returns core/instance/control.h's CONTROL_OK, CONTROL_REJECTED or CONTROL_BROKEN, the last two

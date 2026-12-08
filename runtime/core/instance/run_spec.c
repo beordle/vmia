@@ -70,9 +70,11 @@ int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size
         if (!*known) return refuse(message, capacity, "--sandbox", text);
     }
     if (spec->restore && !host->snapshot) return unavailable(message, capacity, "vmia restore");
+    if (spec->name && !host->names) return unavailable(message, capacity, "--name");
     if (spec->detach && !host->detach) return unavailable(message, capacity, "-d");
     if (spec->publish.count && !host->publish) return unavailable(message, capacity, "-p");
     if (spec->gui && !host->gui) return unavailable(message, capacity, "--gui");
+    if (spec->gpu && !host->gpu) return unavailable(message, capacity, "--gpu");
     if (spec->audio && !host->audio) return unavailable(message, capacity, "--audio");
     if (spec->serial_count && !host->serial) return unavailable(message, capacity, "--serial");
     if (!host->cache_policy) {
@@ -81,10 +83,12 @@ int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size
         for (size_t i = 0; i < spec->mount_count; ++i)
             if (spec->mounts[i].cache != RUN_CACHE_DEFAULT) return unavailable(message, capacity, "-v with cache=");
     }
-    // The root. No host carries an image yet but the empty one, where it has that.
+    // The root. No host carries an image yet but the empty one, where it has that, and the images
+    // by name of a host that has them.
     bool pack = spec->root_kind == RUN_ROOT_PACK;
     if (pack && !host->pack_root) return unavailable(message, capacity, "--root with a rootfs pack");
-    if (spec->root_kind != RUN_ROOT_DIRECTORY && !pack && !(host->empty_root && run_spec_empty_root(spec))) {
+    if (spec->root_kind != RUN_ROOT_DIRECTORY && !pack && !(host->empty_root && run_spec_empty_root(spec)) &&
+        !(host->images && spec->image && !spec->restore)) {
         if (spec->restore)
             return refuse(message, capacity, "", "a restore needs the root the guest ran in: name it with --root");
         if (!spec->image)
@@ -110,8 +114,9 @@ const char *run_spec_sandbox(const RunSpec *spec, const RunHost *host) {
     return spec->sandbox ? spec->sandbox : host->sandboxes[0];
 }
 
-int run_spec_remap(const RunSpec *spec, char **out) {
-    const RunStrings *remap = &spec->remap;
+int run_spec_remap(const RunSpec *spec, char **out) { return run_strings_remap(&spec->remap, out); }
+
+int run_strings_remap(const RunStrings *remap, char **out) {
     *out = NULL;
     if (!remap->count) return 0;
     size_t size = 1;
@@ -157,6 +162,8 @@ int run_spec_environment(const RunSpec *spec, char *const *caller, RunStrings *o
         const char *term = lookup(caller, "TERM");
         if (term && !failed) failed = set(out, term);
     }
+    if (spec->gui && !failed) failed = set(out, "XDG_RUNTIME_DIR=" RUN_DISPLAY_RUNTIME_DIR);
+    if (spec->gui && !failed) failed = set(out, "WAYLAND_DISPLAY=" RUN_DISPLAY_WAYLAND);
     for (size_t i = 0; i < spec->env.count && !failed; ++i) {
         const char *setting = spec->env.items[i];
         // A bare name passes the caller's value on, and is nothing when the caller has none.

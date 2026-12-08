@@ -3,7 +3,7 @@
 // smaller ones.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/mm/mm.h"
 #include "abi/guest_abi.h"
 

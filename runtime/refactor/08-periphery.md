@@ -35,9 +35,9 @@
 
 ## 8.4 归档目录里的旧探针
 
-`experiments/macos-native-poc/` 是更早的概念验证，根 `README.md` 已标为归档。移到 `archive/macos-native-poc/`，与 `archive/exec-legacy/` 放在一起，删除 `experiments/` 目录。`suite.py` 的 `--backend macos-poc` 和 `--poc-dir`（1835、1837 行）及相关的 `check_interrupt`、`check_isolation`、`sandboxed_worker` 随之归档（待确认 `isolation.*` 用例是否还依赖它们）。
+`experiments/macos-native-poc/` 是更早的概念验证，根 `README.md` 已标为归档。移到 `archive/macos-native-poc/`，与 `archive/exec-legacy/` 放在一起，删除 `experiments/` 目录（`archive/` 后来整个删除）。`suite.py` 的 `--backend macos-poc` 和 `--poc-dir`（1835、1837 行）及相关的 `check_interrupt`、`check_isolation`、`sandboxed_worker` 随之归档（待确认 `isolation.*` 用例是否还依赖它们）。
 
-**状态：已完成，未在 macOS 上运行。** 已确认 `isolation.*` 不依赖探针：`isolation.raw-open` 和 `isolation.inherited-fd` 在 `macos-runtime` 上走 `check_runtime_isolation`，`isolation.windows-appcontainer` 走 `check_windows_isolation`；`check_isolation` 只在 `macos-poc` 后端上被调用。探针的文件用 `git mv` 原样移到 `archive/macos-native-poc/`（`build.sh` 按自身位置找文件，不受影响），`experiments/` 删除。`suite.py` 删除 `--backend macos-poc`、`--poc-dir`，以及只为它服务的 `sandboxed_worker`、`check_interrupt`、`check_isolation`、`macos_fixture`、`with_fds`、`ALPINE_ARM64`、`guest()` 的 `executable` 参数、ABI 用例的双跑分支、线程用例的 `--thread-fixture` 分支，和只能在探针上运行的用例 `rewrite.x18-interrupt`（`MAC_CASES` 随之删除，`isolation.raw-open` 直接列出）。删掉的代码原样放在 `archive/macos-native-poc/tests/elf-runtime/suite_excerpts.py`。用例分派的末尾原来落到 `check_isolation`，现在对没有运行方式的用例报 FAIL，而不是在 `None / 'run'` 上抛出未捕获的异常。`tests/elf-runtime/README.md`、`THREADING.md`、根 `README.md`、`.gitignore` 同步更新。在 Linux 上 `suite.py --list` 和 `--backend linux-native` 的线程、信号、`loader.dlopen` 用例正常；`core.fd-table` 在 Linux 上失败（找不到 `host_sync_host.h`），改动前同样失败，与本步无关。
+**状态：已完成，未在 macOS 上运行。** 已确认 `isolation.*` 不依赖探针：`isolation.raw-open` 和 `isolation.inherited-fd` 在 `macos-runtime` 上走 `check_runtime_isolation`，`isolation.windows-appcontainer` 走 `check_windows_isolation`；`check_isolation` 只在 `macos-poc` 后端上被调用。探针的文件用 `git mv` 原样移到 `archive/macos-native-poc/`（`build.sh` 按自身位置找文件，不受影响），`experiments/` 删除。`suite.py` 删除 `--backend macos-poc`、`--poc-dir`，以及只为它服务的 `sandboxed_worker`、`check_interrupt`、`check_isolation`、`macos_fixture`、`with_fds`、`ALPINE_ARM64`、`guest()` 的 `executable` 参数、ABI 用例的双跑分支、线程用例的 `--thread-fixture` 分支，和只能在探针上运行的用例 `rewrite.x18-interrupt`（`MAC_CASES` 随之删除，`isolation.raw-open` 直接列出）。删掉的代码原样放在 `archive/macos-native-poc/tests/elf-runtime/suite_excerpts.py`。用例分派的末尾原来落到 `check_isolation`，现在对没有运行方式的用例报 FAIL，而不是在 `None / 'run'` 上抛出未捕获的异常。`tests/elf-runtime/README.md`、`THREADING.md`、根 `README.md`、`.gitignore` 同步更新。后来 `experiments/macos-native-poc/` 仍留在树里，连同 `tests/legacy/elf-runtime/suite.py` 的同一后端一并删除（legacy 套件用例分派末尾同样改为报 FAIL）。在 Linux 上 `suite.py --list` 和 `--backend linux-native` 的线程、信号、`loader.dlopen` 用例正常；`core.fd-table` 在 Linux 上失败（找不到 `host_sync_host.h`），改动前同样失败，与本步无关。
 
 ## 8.5 目录归位
 
@@ -118,3 +118,17 @@ Linux worker 跑一个静态 hello 的测法是 `perf stat -r 200`，在 4 核�
   - `guest_fd_table_init` 清零整张表，17 次。测试把表放在栈上，所以没有改成零即空。
   - owner 缓存的 `calloc`，21 次。
   - 通道、FUSE、唤醒各自的 `process_gone` 扫描，约 20 次。
+
+## 8.7 无头显示后端（未开始）
+
+远程桌面和让 agent 操作图形程序都落在 `display/` 上：合成器本来就在 vmia 手里，而在 Wayland 上只有合成器知道窗口在屏幕上的位置。所以不先抓帧再从外面推断，而是给 `HostDisplayHal` 加一个无头后端，在进程内一次给出三样东西：帧（整屏或单个窗口）；窗口树（每个窗口的全局矩形、xdg window-geometry 的偏移、pid、标题、app_id）；经 seat 直接注入的输入。要求：
+
+- **原子的"动作后观测"**：执行一个动作，等客户端 commit 之后再取帧。单输出、固定缩放，绝对坐标就没有歧义。
+- **文本**：已提交的整段文本经 text-input-v3 一次送出，不逐键模拟，输入法和键位布局都不受影响。
+- **无障碍树**：Wayland 上 AT-SPI 给的屏幕坐标不可靠；取 `GetExtents(WINDOW)` 加合成器给的窗口原点、减去客户端装饰的阴影偏移，按 pid 对上窗口；能用 `DoAction`、`EditableText` 的地方不用坐标。
+- **对外的标准协议**（若要让外部工具接入）：ext-image-copy-capture-v1、ext-foreign-toplevel-list-v1、virtual-pointer、virtual-keyboard。标准协议不给窗口几何，几何仍走自己的接口。
+- **编码**：只在有 damage 时出帧，新帧覆盖旧帧（按 ack 流控）；变化区域用有损 H.264，静止区域逐步补成无损，文字清楚、能做 OCR。给 agent 的截图从同一帧无损缩放，不拉低给人看的流的分辨率。
+- **传输**：默认 TLS 上的 WebSocket 加浏览器的 WebCodecs，最容易穿过防火墙；丢包的网络上另走 WebRTC。分辨率由服务端定，坐标以服务端为准。
+- **控制权**：人看像素流，agent 用结构化的调用；人接管时暂停 agent、停止给它截图，交还时给它一次新的观测。只读和可操作用不同的令牌；浏览器的 WebSocket 加不了 header，用短时效的签名 URL。
+- **录制**：录结构化事件（合成器事件、agent 的动作）加关键帧，不录连续视频。
+- **以后**：合成器渲染到 dmabuf、直接交给硬件编码器的零拷贝推流，前提是合成器先支持 dmabuf（今天只有 shm）。

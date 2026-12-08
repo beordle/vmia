@@ -8,7 +8,7 @@
 // of the queue loses the waiters of the parent's threads (kernel_wq_forked). Then kernel_files_after_fork is checked with a table of the test's own.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/fd/files.h"
 
 #include <dirent.h>
@@ -31,6 +31,10 @@ static const char *const exemptions[][2] = {
     {"core/fs/devfs.c:device_ops", "null, zero, full and random have no state of their own to share"},
     {"core/fs/camera.c:camera_ops", "a copied handle still names the same device generation; its synthetic frame "
                                   "counter stays local to the reader"},
+    {"core/gpu/virtgpu.c:gpu_file_ops", "a DRM file's handles are its description's, as Linux's drm_file: only an "
+                                       "instance whose processes share one host process (M:1) has a GPU, where "
+                                       "parent and child share the description (refactor/41-gpu.md)"},
+    {"core/gpu/virtgpu.c:gpu_buffer_ops", "an exported buffer names its resource, of the same one GPU"},
     {"core/fs/imagefs.c:file_ops", "a read-only image file: only the offset is copied instead of shared"},
     {"core/fs/indexfs.c:directory_ops", "an open directory of an immutable layer is the directory and a position: a "
                                         "copy lists the same entries; only the offset is not shared"},

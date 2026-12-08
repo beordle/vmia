@@ -6,7 +6,7 @@
 #include <string.h>
 #include <sys/mman.h>
 
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/task/vdso.h"
 
 static const char *load_image(DarwinX86Memory *address_space, ElfImage *image, const unsigned char *bytes,

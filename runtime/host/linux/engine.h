@@ -118,9 +118,11 @@ typedef struct {
     // memory goes: drops everything `engine` made of the old program, at once rather than as its
     // memory goes.
     void (*exec)(LinuxEngineSpace *engine);
-    // Starts `program` on `thread`, in the state Linux starts a process. Also execve's: the
-    // thread's earlier state is dropped. Does not return.
-    void (*enter)(LinuxGuestThread *thread, const LinuxProgram *program);
+    // Gives `thread` the state Linux starts a process in at `program`; its earlier state is
+    // dropped. Before the thread first runs, resume then starts it. In execve, `regs` are those of
+    // the call (GuestSyscall.regs), which the handler returns with: they become the new state too,
+    // and the thread goes on from the call into the new program as from any other call.
+    void (*start)(LinuxGuestThread *thread, const LinuxProgram *program, GuestContext *regs);
     // During a clone system call of `parent`: gives `child` the parent's guest state with clone
     // returning 0 there, on `stack` (the parent's when 0). Returns 0 or a negative Linux errno.
     int (*clone)(LinuxGuestThread *parent, LinuxGuestThread *child, uint64_t stack);
@@ -132,7 +134,7 @@ typedef struct {
     // The guest process of `space` ended while the host process goes on, and none of its threads
     // runs: `space` drops what it made, before the memory goes; open may hand it out again.
     void (*close)(LinuxEngineSpace *space);
-    // Continues `thread` (attached on this host thread) from the state clone or restore gave it.
+    // Continues `thread` (attached on this host thread) from the state start, clone or restore gave it.
     // Does not return.
     void (*resume)(LinuxGuestThread *thread);
     // A snapshot's restore (core/snapshot/snapshot.h): gives `thread`, attached on this host thread, the
@@ -158,9 +160,17 @@ typedef struct {
     // The FS and GS bases of `thread`, the calling one, read into `base` or (`set`) set from it
     // (HostTask.thread_bases); the FS base set is its guest_fs afterwards.
     void (*thread_bases)(LinuxGuestThread *thread, int set, uint64_t base[2]);
+    // Optional: an executable private mapping of a file was made (linux_shadow_mapped_file).
+    void (*mapped_file)(LinuxEngineSpace *engine, uint64_t start, uint64_t size, uint64_t offset,
+                        const X86FileIdentity *file);
 } LinuxEngine;
 
 extern const LinuxEngine linux_shadow_engine;
+// The interpreter (host/linux/interp_x86_64.c; --debug interp): guest code runs through the IR's
+// x86-64 front end and interpreter (refactor/37-ir.md), what the WebAssembly worker runs, so that
+// it can be tried and compared here. For x86-64-v2 guests (--cpu x86-64-v2) at their own addresses
+// (no guest window); it neither shares translations nor restores snapshots.
+extern const LinuxEngine linux_interp_engine;
 // The x86-64 shadow engine of `space` may share the translations of [start, start + size), a private
 // executable mapping of `file` from `offset`, with the instance's other processes (engine/shadow/x86_64.h,
 // x86_shadow_mapped_file).
@@ -186,6 +196,7 @@ void linux_shadow_share_reserve(const char *program, const LinuxShadowShare *set
 
 // The Linux engine's debugging switches (core/util/debug_options.h).
 extern const DebugOptionInfo linux_shadow_debug_options[];
+extern const DebugOptionInfo linux_interp_debug_options[];
 // The instance's first process ends: it keeps the instance's shared translations for later
 // instances of its program, when it has more than it took (above). Nothing for a process without the
 // shared banks.

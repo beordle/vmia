@@ -1,6 +1,6 @@
 # VMIA 性能排查与并行工作
 
-基线为 `78f8ad1` 的 macOS ARM64 固定地址 worker，包含 64 位整数 `LDP/STP` 同页快路径。以下记录区分已测结果、采样线索和待验证的因果关系。前三节记录的是已归档的 Unicorn worker（见 [archive/exec-legacy](../archive/exec-legacy/README.md)，热区设计也在那里），留作路线 B 的对照基线；仍在维护的是"路线 B"一节。
+基线为 `78f8ad1` 的 macOS ARM64 固定地址 worker，包含 64 位整数 `LDP/STP` 同页快路径。以下记录区分已测结果、采样线索和待验证的因果关系。前三节记录的是已归档的 Unicorn worker（已删除；热区设计也在那里），留作路线 B 的对照基线；仍在维护的是"路线 B"一节。
 
 ## 已测结果
 

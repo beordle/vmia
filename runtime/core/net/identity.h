@@ -34,6 +34,15 @@ typedef struct {
     uint16_t port;
 } KernelNetSockaddr;
 
+// A guest peer, or a datagram's source, as the guest sees it: reached through egress, it can
+// differ from the native socket's peer.
+typedef struct {
+    KernelNetSockaddr address;
+    uint32_t flow, scope;
+    uint8_t family; // guest AF_INET or AF_INET6, 0 while disconnected
+    uint8_t direct; // a datagram's native socket is connected to this peer
+} KernelSocketPeer;
+
 KernelNetAddress kernel_net_ipv4(const uint8_t ip[4]);
 int kernel_net_is_ipv4(const KernelNetAddress *address);
 int kernel_net_address_equal(const KernelNetAddress *a, const KernelNetAddress *b);
@@ -52,8 +61,8 @@ typedef enum {
     KERNEL_NET_ANY,      // 0.0.0.0 or ::
     KERNEL_NET_LOOPBACK, // 127.0.0.0/8 or ::1
     KERNEL_NET_GUEST,    // the address of one of the guest's own interfaces (eth0)
-    KERNEL_NET_HOST,     // the gateway (10.0.2.2): the host itself, at its loopback, as QEMU's user
-                         // network has it
+    KERNEL_NET_HOST,     // the gateway (10.0.2.2): the host itself, at its
+                         // loopback
     KERNEL_NET_OUTSIDE,  // anything else: reached through egress (core/net/egress.h)
 } KernelNetClass;
 

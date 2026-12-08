@@ -1,5 +1,5 @@
 #include "memory.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/mm/mm.h"
 
 #include <errno.h>

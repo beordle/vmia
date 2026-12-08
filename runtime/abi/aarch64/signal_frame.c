@@ -5,7 +5,7 @@
 #include "abi/aarch64/ptrace.h"
 #include "context.h"
 #include "../guest_abi.h"
-#include "../../core/errno_map.h"
+#include "../../core/linux_errno.h"
 
 #include <stddef.h>
 #include <stdlib.h>
@@ -82,6 +82,17 @@ static void syscall_restart(GuestContext *regs, uint64_t number) {
     regs->x[0] = regs->orig_x0;
 }
 
+// Linux's arm64 shows the registers as the call found them: x0 is its first argument.
+static void syscall_entry_view(GuestContext *regs) { (void)regs; }
+
+// The instruction again, with x0 as the tracer left it (not orig_x0, as a restart has it); x8, the
+// number, is the register's.
+static void syscall_rerun(GuestContext *regs, uint64_t number) {
+    (void)number;
+    regs->pc -= SVC_BYTES;
+    regs->orig_x0 = regs->x[0];
+}
+
 static GuestContext *context_save(const GuestContext *regs) {
     GuestContext *saved = malloc(sizeof(*saved) + GUEST_AARCH64_VECTOR_BYTES);
     if (!saved) return NULL;
@@ -97,9 +108,11 @@ static GuestRestart restart_kind(uint64_t number) {
     case 137: case 139: // rt_sigtimedwait, rt_sigreturn
         return GUEST_RESTART_NEVER;
     // fcntl, ioctl, flock, openat, read, write, readv, writev, pread64, pwrite64, preadv, pwritev,
-    // waitid, futex, accept, connect, sendto, recvfrom, sendmsg, recvmsg, accept4, recvmmsg, wait4, sendmmsg
+    // waitid, futex, accept, connect, sendto, recvfrom, sendmsg, recvmsg, accept4, recvmmsg, wait4, sendmmsg,
+    // truncate
     case 25: case 29: case 32: case 56: case 63: case 64: case 65: case 66: case 67: case 68: case 69: case 70:
     case 95: case 98: case 202: case 203: case 206: case 207: case 211: case 212: case 242: case 243: case 260: case 269:
+    case 45:
         return GUEST_RESTART_SA_RESTART;
     default:
         return GUEST_RESTART_NO_HANDLER; // ppoll, pselect6, nanosleep, epoll_pwait, rt_sigsuspend, ...
@@ -241,4 +254,7 @@ const GuestAbi guest_abi_aarch64 = {
     .ptrace_regs_set = guest_aarch64_ptrace_regs_set,
     .ptrace_fpregs_get = guest_aarch64_ptrace_fpregs_get,
     .ptrace_fpregs_set = guest_aarch64_ptrace_fpregs_set,
+    .syscall_entry_view = syscall_entry_view,
+    .syscall_rerun = syscall_rerun,
+    .audit_arch = 0xc00000b7, // AUDIT_ARCH_AARCH64
 };

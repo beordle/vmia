@@ -166,6 +166,8 @@ static void sleeps(void) {
     status = call(SYS_nanosleep, (long)&fifty, 0, 0, 0);
     printf("nanosleep with an ignored signal: %s, slept enough %d\n", name(status),
            now_ns(CLOCK_MONOTONIC) - start >= 50000000);
+    // The timer may not have fired yet on a busy machine: disarmed before the default comes back.
+    setitimer(ITIMER_REAL, &(struct itimerval){0}, NULL);
     signal(SIGALRM, SIG_DFL);
 }
 

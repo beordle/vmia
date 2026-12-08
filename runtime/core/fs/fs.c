@@ -2,7 +2,7 @@
 
 #include "fs.h"
 #include "core/fs/dcache.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/task/sys_cred.h"
 
 #include <stdio.h>

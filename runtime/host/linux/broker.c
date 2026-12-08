@@ -5,7 +5,7 @@
 #include "syscall_filter.h"
 #include "core/instance/broker.h"
 #include "core/instance/broker_role.h"
-#include "../../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "../posix/ipc.h"
 #include "../posix/dialer_host.h"
 #include "core/net/dialer.h"
@@ -453,41 +453,13 @@ static void follow_first(void) {
 }
 
 // The clients of the control channel (core/instance/control.h) that have not said what they want
-// yet. The broker never waits for one: it takes what a client has sent as it comes, among the
-// instance's other business, and a client that says nothing only holds its place here until
-// another needs it.
-enum { CONTROL_CLIENTS = 8 };
-static struct {
-    int fd; // -1: free
-    uint64_t order;
-    size_t used;
-    char line[CONTROL_LINE_BYTES];
-} control_clients[CONTROL_CLIENTS];
+// yet (host/posix/control.h): the broker never waits for one.
+static PosixControlClients control_clients;
 
-static void accept_control(void) {
-    static uint64_t order;
-    int client = accept4(broker.control.listener, NULL, NULL, SOCK_CLOEXEC);
-    if (client < 0) return;
-    size_t slot = 0;
-    for (size_t i = 0; i < CONTROL_CLIENTS; ++i) {
-        if (control_clients[i].fd < 0) {
-            slot = i;
-            break;
-        }
-        if (control_clients[i].order < control_clients[slot].order) slot = i;
-    }
-    if (control_clients[slot].fd >= 0) close(control_clients[slot].fd); // the one that has waited longest
-    control_clients[slot].fd = client;
-    control_clients[slot].order = ++order;
-    control_clients[slot].used = 0;
-}
-
-// The command of the client in `slot` is whole: `stop` the broker carries out itself, as the
-// instance must end whatever its first process is doing; any other goes to the first process with
-// the connection.
-static void carry_out_control(size_t slot) {
-    int client = control_clients[slot].fd;
-    const char *line = control_clients[slot].line;
+// The command `line` of `client` is whole: `stop` the broker carries out itself, as the instance
+// must end whatever its first process is doing; any other goes to the first process with the
+// connection.
+static void carry_out_control(int client, const char *line) {
     ControlStream stream = posix_control_stream(&client);
     if (kernel_control_is_stop(line)) {
         kernel_control_answer(&stream, 0, "");
@@ -501,30 +473,6 @@ static void carry_out_control(size_t slot) {
                                                          : "the instance's first process takes no commands");
     }
     close(client);
-    control_clients[slot].fd = -1;
-}
-
-// Takes what the client in `slot` has sent, up to the end of its command line and no further: what
-// follows a snapshot's reply is the first process's to read.
-static void read_control(size_t slot) {
-    int client = control_clients[slot].fd;
-    char *line = control_clients[slot].line;
-    size_t used = control_clients[slot].used;
-    ssize_t seen = recv(client, line + used, CONTROL_LINE_BYTES - used, MSG_PEEK | MSG_DONTWAIT);
-    if (seen < 0 && (errno == EAGAIN || errno == EINTR)) return;
-    char *end = seen > 0 ? memchr(line + used, '\n', (size_t)seen) : NULL;
-    size_t take = end ? (size_t)(end - (line + used)) + 1 : seen > 0 ? (size_t)seen : 0;
-    if (!take || recv(client, line + used, take, MSG_DONTWAIT) != (ssize_t)take ||
-        (!end && used + take == CONTROL_LINE_BYTES)) {
-        // Gone, or what it sends is no command line.
-        close(client);
-        control_clients[slot].fd = -1;
-        return;
-    }
-    control_clients[slot].used = used + take;
-    if (!end) return;
-    *end = 0;
-    carry_out_control(slot);
 }
 
 static int watch_realtime(void) {
@@ -558,17 +506,16 @@ static _Noreturn void serve(int realtime) {
     int signals = signalfd(-1, &handled, SFD_CLOEXEC | SFD_NONBLOCK);
     if (signals < 0) fail("cannot take signals");
     reap_children(); // pid 1 may have ended already
-    enum { FIXED = 4 + CONTROL_CLIENTS };
+    enum { FIXED = 4 + POSIX_CONTROL_PENDING };
     static struct pollfd pollers[FIXED + KERNEL_DIALS];
-    for (size_t i = 0; i < CONTROL_CLIENTS; ++i) control_clients[i].fd = -1;
+    posix_control_clients_init(&control_clients);
     static KernelDialerWait dials[KERNEL_DIALS];
     for (;;) {
         pollers[0] = (struct pollfd){.fd = channel, .events = POLLIN};
         pollers[1] = (struct pollfd){.fd = signals, .events = POLLIN};
         pollers[2] = (struct pollfd){.fd = realtime, .events = POLLIN};
         pollers[3] = (struct pollfd){.fd = broker.control.listener, .events = POLLIN}; // -1: none
-        for (size_t i = 0; i < CONTROL_CLIENTS; ++i)
-            pollers[4 + i] = (struct pollfd){.fd = control_clients[i].fd, .events = POLLIN};
+        posix_control_clients_waits(&control_clients, pollers + 4);
         size_t count = kernel_broker_dial_waits(&role, dials, KERNEL_DIALS);
         for (size_t i = 0; i < count; ++i)
             pollers[FIXED + i] = (struct pollfd){
@@ -581,9 +528,12 @@ static _Noreturn void serve(int realtime) {
             if (pollers[FIXED + i].revents) kernel_broker_dial_step(&role, dials[i].socket);
         if (pollers[2].revents & POLLIN) realtime_ready(realtime);
         if (pollers[0].revents & POLLIN) serve_request();
-        for (size_t i = 0; i < CONTROL_CLIENTS; ++i)
-            if (pollers[4 + i].revents) read_control(i);
-        if (pollers[3].revents & POLLIN) accept_control();
+        for (size_t i = 0; i < POSIX_CONTROL_PENDING; ++i) {
+            char line[CONTROL_LINE_BYTES];
+            int client = pollers[4 + i].revents ? posix_control_clients_read(&control_clients, i, line) : -1;
+            if (client >= 0) carry_out_control(client, line);
+        }
+        if (pollers[3].revents & POLLIN) posix_control_clients_accept(&control_clients, broker.control.listener);
         if (pollers[1].revents & POLLIN) {
             struct signalfd_siginfo info;
             while (read(signals, &info, sizeof(info)) == (ssize_t)sizeof(info))

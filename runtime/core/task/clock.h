@@ -68,8 +68,10 @@ int64_t kernel_clock_recheck_deadline_ns(int64_t target, int64_t now);
 struct KernelTask;
 // nanosleep(request, remainder) and clock_nanosleep(clock, flags, request, remainder) with Linux's
 // semantics, on the guest's clocks: a handler ends them with EINTR (the time left at `remainder`
-// for a relative sleep), a signal that runs none does not; the clocks that cannot sleep are
-// EOPNOTSUPP. The thread sleeps through HostThread.sleep_until where the host has it.
+// for a relative sleep), a signal that runs none does not; an absolute one on CLOCK_REALTIME
+// follows a change of that clock; the clocks that cannot sleep are EOPNOTSUPP. Where the call may
+// park (core/event/park.h) it parks, the end of a relative one fixed when it first ran; otherwise
+// the thread sleeps through HostThread.sleep_until where the host has it.
 int64_t kernel_nanosleep_guest(struct KernelTask *task, uint64_t request, uint64_t remainder);
 int64_t kernel_clock_nanosleep_guest(struct KernelTask *task, const uint64_t args[4]);
 // clock_gettime, clock_getres, gettimeofday and time: the guest's clocks, from the host's

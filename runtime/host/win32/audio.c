@@ -1,7 +1,7 @@
 #include "audio.h"
 #include "audio_devices.h"
 
-#include "core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "core/event/shared_pipe.h"
 #include "core/fs/kernfs.h"
 #include "core/fs/tmpfs.h"

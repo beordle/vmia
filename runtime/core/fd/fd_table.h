@@ -186,6 +186,11 @@ typedef struct KernelFileOps {
     // For shared descriptions, atomically apply the selected fields and return the current state.
     // An enable only records the fd when it changes from off to on.
     void (*async_state)(void *obj, GuestFileAsync *state, unsigned fields);
+    // A file that may send its own signal-driven I/O (a TCP socket of the instance's loopback,
+    // core/net/inet_local.h): told of its open file's owner, signal and O_ASYNC as fcntl changes them
+    // (`state`; NULL only asks), it returns 1 while it signals for itself, and the host does not
+    // watch it (core/fd/fasync.c). Optional.
+    int (*async_changed)(void *obj, const GuestFileAsync *state);
     int (*stat)(void *obj, KernelStat *out);
     // How coarse the file's change and modification times are, in nanoseconds: a write that comes
     // that long after the last change gets a later time (what core/task/image.h relies on to know a
@@ -263,11 +268,15 @@ typedef struct KernelFileOps {
     const unsigned char *(*view)(void *obj, size_t size);
     void (*unview)(const unsigned char *view, size_t size);
     // The host memory object that holds the file's bytes (core/host_memory.h), for a mapping of
-    // its first `end` bytes: a handle of it in this process, which stays valid while the open file
-    // does (*handle), the object's size (*capacity: what a view of it may cover), and the inode the
-    // mapping is of, which a snapshot records (GuestRegion.object, *inode, never 0). What a tmpfs
-    // file maps (core/fs/tmpfs.h). Optional: NULL, or -LINUX_ENODEV, for a file without one.
-    int (*memory_object)(void *obj, uint64_t end, int64_t *handle, uint64_t *capacity, uint64_t *inode);
+    // [*offset, end) of the file: a handle of it in this process, which stays valid while the open
+    // file does (*handle), where *offset of the file is in the object (*offset: unchanged where the
+    // file's bytes are the object's, as a tmpfs file's; a device's mapping offset may name one of
+    // several objects, as a DRM buffer's does, core/gpu/virtgpu.h), the object's size (*capacity:
+    // what a view of it may cover), and the inode the mapping is of, which a snapshot records
+    // (GuestRegion.object, *inode, never 0). What a tmpfs file maps (core/fs/tmpfs.h). Optional:
+    // NULL, or -LINUX_ENODEV, for a file without one.
+    int (*memory_object)(void *obj, uint64_t end, uint64_t *offset, int64_t *handle, uint64_t *capacity,
+                         uint64_t *inode);
     // The host file whose bytes from *offset on are this file's, the same for as long as it is open
     // and they do not change (a host file's own, from 0; an image file system's pack, from the file's
     // data), and how many bytes it has in all (*size): a private mapping of this file may map that

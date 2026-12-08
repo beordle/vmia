@@ -1,6 +1,6 @@
 #include "worker_options.h"
 
-#include "core/errno_map.h"
+#include "host/win32/errno_map.h"
 
 #include <stdint.h>
 #include <stdlib.h>

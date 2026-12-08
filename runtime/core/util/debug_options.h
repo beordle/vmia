@@ -27,6 +27,13 @@ typedef const DebugOptionInfo *const *DebugOptionTables;
 // key takes none or lacks one where it takes one.
 const char *debug_options_set(const char *const *settings, size_t count, DebugOptionTables tables);
 
+// For a worker that a launcher of its host spawns as a program of its own, with its switches as
+// the leading arguments "--debug=SETTING" of its command line (macOS's, refactor/31-cli.md section
+// 3): sets them as debug_options_set does and takes them off the command line, so that (*argv)[0]
+// is still the worker's name and (*argv)[1] the first argument after the switches. The settings
+// stay in the command line's own storage. Returns NULL, or the setting refused (without "--debug=").
+const char *debug_options_take(int *argc, char ***argv, DebugOptionTables tables);
+
 // The value of `key`: NULL when it is not set, "" when it is set and takes no value.
 const char *debug_option(const char *key);
 

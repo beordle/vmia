@@ -2,12 +2,13 @@
 
 #include "core/task/remote.h"
 
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/event/kernel_lock.h"
 #include "core/instance/instance.h"
 #include "core/mm/mm.h"
 #include "core/task/ptrace.h"
 #include "core/task/sys_process.h"
+#include "core/task/sys_signal.h"
 #include "core/task/task.h"
 
 #include <stdlib.h>
@@ -140,13 +141,15 @@ int64_t kernel_remote_write(KernelTask *task, int32_t pid, uint32_t space, uint6
 
 // The requests for the memory of process `pid`, which is the relay's: its own, or a vfork child's
 // that runs in it.
-static void serve_for(KernelProcessTable *table, KernelTask *relay, int64_t host, int32_t pid, unsigned char *bytes) {
+static void serve_for(KernelProcessTable *table, KernelTask *relay, int64_t host, KernelProcess *process,
+                      unsigned char *bytes) {
     KernelRemoteRequest request;
     uint32_t slot;
-    while (kernel_ptable_remote_take(table, KERNEL_REMOTE_MEMORY, host, pid, &request, &slot, bytes,
+    while (kernel_ptable_remote_take(table, KERNEL_REMOTE_MEMORY, host, process->pid, &request, &slot, bytes,
                                      KERNEL_TRANSFER_BLOCK)) {
         int64_t result = -LINUX_EINVAL;
         size_t out = 0;
+        if (request.op == KERNEL_REMOTE_TRAP) result = kernel_signal_trap(process, (int32_t)request.address);
         int read = request.op == KERNEL_REMOTE_READ || request.op == KERNEL_REMOTE_FORCE_READ;
         int write = request.op == KERNEL_REMOTE_WRITE || request.op == KERNEL_REMOTE_FORCE_WRITE;
         int force = request.op == KERNEL_REMOTE_FORCE_READ || request.op == KERNEL_REMOTE_FORCE_WRITE;
@@ -164,7 +167,7 @@ static void serve_for(KernelProcessTable *table, KernelTask *relay, int64_t host
 // SIGNAL locks, which keep the list.
 static void serve_memory(KernelProcessTable *table, KernelTask *relay, int64_t host, KernelProcess *process,
                          unsigned char *bytes) {
-    serve_for(table, relay, host, process->pid, bytes);
+    serve_for(table, relay, host, process, bytes);
     for (KernelProcess *child = process->vfork_first; child; child = child->vfork_next)
         serve_memory(table, relay, host, child, bytes);
 }

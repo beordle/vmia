@@ -1,13 +1,11 @@
 #ifndef ELF_RUNTIME_WINDOWS_MOUNTS_H
 #define ELF_RUNTIME_WINDOWS_MOUNTS_H
 
-// What a Windows worker mounts on core's mount table (core/fd/files.h), whatever its guest
-// architecture. The root is put together by core (core/fs/root.h) from what the launcher opened:
-// a host directory (--root DIR, handed over as the host directory at "/"; then /tmp is the
-// directory's, as on Linux), the rootfs pack (--root FILE, core/fs/imagefs.h), or nothing (an empty
-// tmpfs, with the default /etc files below it); and --upper's host directory, which takes what the
-// guest changes of the root. Then the kernel's file systems (core/fs/builtin.h), with a tmpfs at
-// /tmp unless the root is a host directory, and each other host directory the launcher opened (-v,
+// The sources a Windows worker mounts, whatever its guest architecture, and how it hands them to
+// core's mount table (core/fs/mount_plan.h), which says what is around them. The root is one of: a
+// host directory (--root); the read-only rootfs pack (core/fs/imagefs.h), with rootfs_writable under
+// a tmpfs upper layer, or with rootfs_upper under that host directory, which keeps the changes; or
+// nothing, an empty tmpfs. Then each other host directory the launcher opened (-v,
 // host/win32/dir_fs.h).
 //
 // Every source is a handle the worker owns, never a host path: a sandboxed worker cannot open
@@ -20,9 +18,7 @@
 #include "core/fd/files.h"
 #include "../../core/fs/imagefs.h"
 #include "../../core/fs/indexfs.h"
-#include "../../core/fs/overlayfs.h"
-#include "../../core/fs/root.h"
-#include "../../core/fs/builtin.h"
+#include "../../core/fs/mount_plan.h"
 
 #include <stdint.h>
 
@@ -42,18 +38,18 @@ typedef struct {
 
 typedef struct {
     // The sources: handles that belong to the mounts, NULL when absent.
-    void *rootfs;        // the pack
-    int rootfs_writable; // what the guest changes of the pack stays in memory, without rootfs_upper
-    void *rootfs_upper;  // --upper: the host directory that takes what the guest changes of the root
+    void *rootfs;
+    int rootfs_writable;
+    void *rootfs_upper; // the overlay's upper layer in place of a tmpfs, or NULL
     WindowsHostMount host[WINDOWS_WORKER_MOUNTS];
     size_t host_count;
     // Mounted from them (windows_mounts_mount).
     const KernelBlockHooks *block;
     const unsigned char *rootfs_view;
-    KernelRoot root;
+    KernelImageFs image;
     WindowsDirFs upper; // rootfs_upper's
     KernelHostfs upper_host; // `upper` as the guest sees it (core/fs/hostfs.h)
-    KernelBuiltinMounts vfs;
+    KernelMountTable table; // the guest's mount table, core's (core/fs/mount_plan.h)
 } WindowsMounts;
 
 // A source: the host directory `root`, which the mounts take, at the guest path `path` (UTF-8;
@@ -64,9 +60,9 @@ const char *windows_mounts_host_directory(WindowsMounts *mounts, void *root, con
 // Every source the launcher hands a worker in `options`: the rootfs pack and the host directories.
 const char *windows_mounts_from_options(WindowsMounts *mounts, const WindowsWorkerOptions *options);
 
-// The process has joined `instance`: its tmpfs mounts (/dev/shm, /tmp, and the root's tmpfs or
-// the overlay's tmpfs upper layer, named "/") become the instance's, which every process of it
-// shares (kernel_builtin_join). 0 or a negative Linux errno.
+// The process has joined `instance`: its tmpfs mounts become the instance's, which every process of
+// it shares (kernel_mount_table_join), and its host directories' FIFO markers the instance's FIFOs.
+// 0 or a negative Linux errno.
 int windows_mounts_join(WindowsMounts *mounts, struct Instance *instance);
 
 // Initializes `files` over `table` and mounts every source on it. The kernel's file systems show

@@ -10,7 +10,8 @@ The Apple Silicon macOS worker runs AArch64 Linux code through its shadow transl
 - `host/darwin/` provides the launcher and rootfs broker, worker sandbox, native mapping and code publication, ARM64 trap and resume paths, and the Darwin implementation of guest file and process operations; `worker/darwin_aarch64.c` is the macOS worker, and `worker/ios_aarch64.c` the iOS one (a static library an app links; compiled only), the same Darwin host with what the host lets it do decided at run time (`host/darwin/host_abilities.h`, refactor/06-hosts.md section 6.4).
 - `host/win32/` provides the Windows launcher, AppContainer sandbox and host services, and the one Windows worker (`guest.c`: processes, threads, system calls, safe points, snapshots and fork, on core's fine locks) over a table of engine callbacks (`guest.h`); `host/win32/shadow_x86_64.c` and `host/win32/shadow_aarch64.c` are the two engine adapters, x86-64 and AArch64 guests (refactor/06-hosts.md section 6.5).
 - `cli/` is the `vmia` command, one program on every host (refactor/31-cli.md): `command.c` parses the arguments into a `RunSpec`, and each host carries it out behind `core/instance/launch.h` (`worker/linux_x86_64.c`, `host/win32/launcher.c`, `host/darwin/launch.c`).
-- `display/` holds a host-side display stack: the Wayland compositor (`wayland.c`), the display interface it draws through (`display_hal.h`), and its Cocoa implementation (`display_cocoa.m`). It is not part of any worker, and the `vmia` command does not link it yet (`--gui` is the compatibility runtime's).
+- `embed/js/` loads `vmia.wasm` (the WebAssembly worker, `worker/wasm_x86_64.c` with `host/wasm/`, built by `tools/build_wasm.sh`) in a JavaScript host: `vmia.mjs` gives it the few WASI calls it imports, hands it a root file system pack and runs the instance a step at a time from the event loop; `node.mjs` is the command line for Node ([refactor/34-wasm.md](refactor/34-wasm.md), section 13.1).
+- `display/` holds the Wayland compositor every host shares (`wayland.c`), its runners on a host's sockets (`wayland_posix.c`) or the instance's (`wayland_kernel.c`), the display interface it draws through (`display_hal.h`), and each host's display (`display_cocoa.m`, `display_wasm.c`); `vmia.wasm` links it, macOS's `vmia` has no `--gui` yet (refactor/40-display.md). It is not part of any worker.
 - The independent [ELF runtime suite](../tests/elf-runtime/README.md) contains the fixtures and adapters for all backends.
 
 The packaged desktop and native Linux checkpoint builds use the [compatibility runtime](legacy/README.md) and its [regression suite](../tests/legacy/elf-runtime/README.md).
@@ -43,13 +44,7 @@ The x86-64 worker runs trusted guests with the invoking user's permissions. A pr
 
 The display paragraphs below are the compatibility runtime's (`runtime/legacy/`, its `vmia` with `--gui`): the shared `vmia` has no display on macOS yet. There, `--gui` connects a foreground AMD64 guest to the same Cocoa Wayland compositor as an ARM64 guest. With the Wine Wayland driver in `alpine-x64`, Wine's windows carry their own titles, dimensions, and Win32 decorations. Mount a persistent home directory to keep the Wine registry and prefix between runs.
 
-```sh
-wine_home=$(mktemp -d)
-./vmia run --platform linux/amd64 -v "$wine_home:/root:rw" alpine-x64 \
-  wine64 reg add 'HKCU\Software\Wine\Drivers' /v Graphics /d wayland /f
-VMIA_NO_XWAYLAND=1 ./vmia run --platform linux/amd64 --gui -v "$wine_home:/root:rw" alpine-x64 \
-  wine64 /usr/lib/wine/x86_64-windows/winemine.exe
-```
+Run `python3 tests/elf-runtime/macos_x64_wine.py dist/vmia /path/to/alpine-x64` to check dynamic ELF startup, `/proc/self/exe`, `execve`, local hostname lookup and 64-bit Wine. The worker supplies its generated `/etc/hosts` if the image has a missing or empty hosts file. Use `--check hosts` for the hostname cases. The Wine cold-start case fails if Wine reports a boot or service response timeout.
 
 For Wine 9.17, add `VMIA_WINE_LEGACY_POPUPS=1` to the host environment of the GUI command. This Wine driver sends menus as untitled top-level surfaces. The compositor can place a smaller window from the same app next to the click that opened it. Wayland clients that send `xdg_popup` with a parent and positioner use the placement they requested.
 
@@ -69,11 +64,7 @@ Run `sh tests/elf-runtime/macos_arch_smoke.sh` to test both Linux guest architec
 
 ## Host-backed Linux ABI
 
-The runtime targets trusted Linux applications on general-purpose hosts. Linux defines the contract seen by the ELF. Share the syscall ABI, guest file descriptor semantics, and loader across platforms. Use native host resources for the implementation. On Linux, matching-architecture applications can use the kernel's ELF loader and syscalls directly, including its vDSO. The implemented compatibility workers are the macOS and Windows ones (`worker/darwin_aarch64.c`, `worker/win32_*.c`).
-
-gVisor provides a map of the Linux interfaces an application can observe. Its Platform handles entry and address spaces, the Sentry owns Linux task and resource state, and the Gofer supplies filesystem access. Its source separates `loader`, `syscalls`, `kernel`, `mm`, `vfs`/`fsimpl`, and `socket`. `directfs` and `hostinet` show how to narrow the emulation when host resources are suitable. [Architecture](https://gvisor.dev/docs/architecture_guide/intro/) · [Sentry source](https://github.com/google/gvisor/tree/5b3efba64e90f2845228f40020347220c527f9e8/pkg/sentry) · [Directfs](https://gvisor.dev/docs/user_guide/filesystem/#directfs) · [Host networking](https://gvisor.dev/docs/architecture_guide/networking/)
-
-WSL 1 is the closer reference for delegation. It hosts unmodified ELFs and translates operations into Windows services wherever their semantics are compatible. Linux-specific operations are implemented by its compatibility layer. Its drivers and pico processes have access to NT kernel internals, including process creation primitives used by `fork`. A normal user-mode worker needs its own execution entry and process lifecycle adapter. [Microsoft's WSL 1 architecture](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/cmdline/wsl-architectural-overview)
+The runtime targets trusted Linux applications on general-purpose hosts. Linux defines the contract seen by the ELF. Share the syscall ABI, guest file descriptor semantics, and loader across platforms. Use native host resources for the implementation. On Linux, matching-architecture applications can use the kernel's ELF loader and syscalls directly, including its vDSO. The implemented compatibility workers are the macOS and Windows ones (`worker/darwin_aarch64.c`, `worker/darwin_x86_64.c`, `host/win32/guest.c`).
 
 | Subsystem | Linux state to keep | Host to use |
 | --- | --- | --- |
@@ -98,7 +89,7 @@ flowchart LR
     R --> H["Darwin / Win32"]
 ```
 
-Changes to trap entry, context switching and code publication belong in the execution backend. Linux register arguments, structures and return values belong in the ABI adapter. The common resource layer owns guest identity and lifetime. A provider receives a validated request and releases its backing object when its open file description dies. gVisor's `FDTable`, `FileDescription`, and address-family providers are concrete examples of these contracts. [gVisor FD table](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/pkg/sentry/kernel/fd_table.go) · [gVisor file descriptions](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/pkg/sentry/vfs/file_description.go) · [gVisor socket providers](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/pkg/sentry/socket/socket.go)
+Changes to trap entry, context switching and code publication belong in the execution backend. Linux register arguments, structures and return values belong in the ABI adapter. The common resource layer owns guest identity and lifetime. A provider receives a validated request and releases its backing object when its open file description dies.
 
 The FD layer uses one `GuestFileDescription` per open. An FD slot contains a reference to it and its own `FD_CLOEXEC` bit. `dup` shares the description and with it the backing offset and status flags. A blocking operation takes a reference before releasing the worker locks. The FD slot can be reused while that operation still owns the original description. `core/fd/file_io.c` stages buffers for native streams and TCP and validates the guest destination again after the locks are restored. The final reference removes epoll interests before closing the backing resource. [Linux close semantics](https://www.man7.org/linux/man-pages/man2/close.2.html) · [Linux epoll identity](https://www.man7.org/linux/man-pages/man7/epoll.7.html)
 
@@ -106,7 +97,7 @@ The FD layer uses one `GuestFileDescription` per open. An FD slot contains a ref
 
 Every guest runs through the shadow engine: guest code pages are data to the host, and each page is translated into a shadow bank and run from there (`fixed_native.c` with `arch/aarch64/`). The image keeps its guest addresses; a 4 GiB reservation backs low fixed addresses. Guest JIT code is caught by write watches on its pages. Code translated from a shared mapping can change through another mapping of the same object (a JIT that writes through an RW alias and runs the RX alias): while the engine holds such code, writable shared mappings are read-only on the host, and a write to one drops the shared code.
 
-In-place execution has been removed on every host ([refactor/01-engines.md](refactor/01-engines.md)). The former Unicorn backend for fixed-address ELF and its load-time AOT are archived in [archive/exec-legacy](../archive/exec-legacy/README.md).
+In-place execution has been removed on every host ([refactor/01-engines.md](refactor/01-engines.md)). The former Unicorn backend for fixed-address ELF and its load-time AOT have been removed.
 
 ### UDP, DNS and the Claude Code installer on macOS
 The guest reaches the network directly by default, on every host. `vmia run --egress` changes that: `deny` for no network, `socks5://HOST:PORT` to route external TCP and UDP through SOCKS5, or `http://HOST:PORT` to route TCP through an HTTP proxy's `CONNECT` (UDP then has no route). Through a proxy, the default DNS rules synthesize fake IP addresses for hostnames and send the names to the proxy. A failed proxy connection returns an error to the guest. Guest loopback and Unix sockets stay local. [Network design](refactor/10-network.md)
@@ -121,11 +112,11 @@ sh runtime/build.sh "$build"
 "$build/vmia" run --name install --root "$rootfs:ro" -v "$home:/root" /bin/sleep infinity &
 ```
 
-The installation regression starts with an empty home and reaches the official installer and release endpoints through guest curl. It checks that the published ELF matches the release manifest and executes the installed launcher after an instance restart. [Installer regression](../tests/elf-runtime/README.md#官方安装脚本端到端回归)
+The installation regression starts with an empty home and reaches the official installer and release endpoints through guest curl. It checks that the published ELF matches the release manifest and executes the installed launcher in a second run over the same home. [Installer regression](../tests/elf-runtime/README.md#官方安装脚本端到端回归)
 
 ### macOS runtime instances
 
-An instance supervisor owns one VFS mount table and one Unix pathname socket namespace. Each `run` sends the request and its standard streams over a local control socket restricted to the current host user. The supervisor launches a sandboxed worker and returns its exit status to that client. A fork descendant can keep using the instance after the client receives its exit status. On stop, the supervisor terminates the worker trees, waits for their lifetime channels to close and removes the socket namespace. WSL 1's LX Instance and launcher service provide a model for this ownership. [Microsoft's WSL 1 architecture](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/cmdline/wsl-architectural-overview)
+An instance supervisor owns one VFS mount table and one Unix pathname socket namespace. `vmia run` forks the supervisor and sends it the request (a start record, `core/instance/worker_start.h`) and its standard streams over a private control socket restricted to the current host user. The supervisor launches a sandboxed worker and returns its exit status to that client. A fork descendant can keep using the instance after the client receives its exit status. On stop, the supervisor terminates the worker trees, waits for their lifetime channels to close and removes the socket namespace.
 
 ```sh
 # The instance's first process, with a persistent guest home.
@@ -172,7 +163,7 @@ The port table, its authorization and the open that checks the device is still t
 
 ### Simulated USB camera
 
-The simulated capture slot starts empty. `vmia device NAME camera-attach` and `vmia device NAME camera-detach` reach the instance that `vmia run --name NAME` started, on Linux x86-64 and macOS alike. Attaching publishes the guest's `/dev/video0` and its sysfs entries, then sends a kernel-subsystem `video4linux` event through netlink. The device exposes V4L2 `read()` capture of generated YUYV frames. A guest's udev service is responsible for processing rules and publishing its own userspace events.
+The simulated capture slot starts empty. `vmia device NAME camera-attach` and `vmia device NAME camera-detach` reach the instance that `vmia run --name NAME` started, on Linux x86-64, macOS and Windows. Attaching publishes the guest's `/dev/video0` and its sysfs entries, then sends a kernel-subsystem `video4linux` event through netlink. The device exposes V4L2 `read()` capture of generated YUYV frames. A guest's udev service is responsible for processing rules and publishing its own userspace events.
 
 On Windows x86-64 the commands are the same: name the instance and send them from a second terminal.
 
@@ -258,7 +249,7 @@ Use the same signed bundle and VMIA home for both launches. A `.vmiasnap` file c
 
 ### Linux vDSO
 
-The common ELF builder publishes a versioned RX image through `AT_SYSINFO_EHDR` on each launch and `execve`. The ARM64 image exports `__kernel_clock_gettime`, `__kernel_clock_getres`, `__kernel_gettimeofday` and `__kernel_rt_sigreturn` under `LINUX_2.6.39`. The x86-64 image exports the corresponding clock functions and `__vdso_time` under `LINUX_2.6`. The clock exports enter the same Linux clock adapter as the raw syscalls. A fast clock can use a host-specific entry or a read-only calibration page, with the syscall route available for unsupported clocks. gVisor maps such a parameter page and publishes calibrated clock values using a sequence counter. [Linux vDSO ABI](https://www.kernel.org/doc/html/latest/admin-guide/abi-stable.html#vdso) · [Linux ARM64 exports](https://github.com/torvalds/linux/blob/master/arch/arm64/kernel/vdso/vdso.lds.S) · [gVisor parameter page](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/pkg/sentry/kernel/vdso.go)
+The common ELF builder publishes a versioned RX image through `AT_SYSINFO_EHDR` on each launch and `execve`. The ARM64 image exports `__kernel_clock_gettime`, `__kernel_clock_getres`, `__kernel_gettimeofday` and `__kernel_rt_sigreturn` under `LINUX_2.6.39`. The x86-64 image exports the corresponding clock functions and `__vdso_time` under `LINUX_2.6`. The clock exports enter the same Linux clock adapter as the raw syscalls. A fast clock can use a host-specific entry or a read-only calibration page, with the syscall route available for unsupported clocks. [Linux vDSO ABI](https://www.kernel.org/doc/html/latest/admin-guide/abi-stable.html#vdso) · [Linux ARM64 exports](https://github.com/torvalds/linux/blob/master/arch/arm64/kernel/vdso/vdso.lds.S)
 
 ## Linux x86-64 host
 

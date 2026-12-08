@@ -3,7 +3,7 @@
 #include "memory.h"
 #include "window_memory.h"
 #include "../../abi/cpu_model.h"
-#include "../../core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "core/task/exec_hooks.h"
 #include "../../core/fs/imagefs.h"
 #include "core/fd/sys_file.h"
@@ -273,14 +273,13 @@ void windows_image_exec_clear(WindowsImage *image) {
 }
 
 void windows_image_exec_commit(WindowsImage *image, WindowsImage *candidate, KernelProgram *program,
-                               KernelProgram *next, KernelBuiltinMounts *vfs, GuestFdTable *files, KernelTask *task) {
+                               KernelProgram *next, KernelBuiltinMounts *vfs) {
     windows_image_release(image);
     *image = *candidate;
     kernel_program_release(program);
     *program = *next;
+    *next = (KernelProgram){0};
     if (vfs) kernel_program_show(vfs, program);
-    guest_fd_close_on_exec(files);
-    kernel_signal_on_exec(task);
 }
 
 void windows_image_release(WindowsImage *image) {
@@ -449,11 +448,11 @@ int64_t windows_image_map_shared(WindowsImage *image, const GuestFdResource *fil
         if ((open_flags & KOPEN_ACCMODE) == KOPEN_WRONLY) return -LINUX_EACCES;
         uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
         MmSource object = {.writable = (open_flags & KOPEN_ACCMODE) == KOPEN_RDWR};
-        uint64_t identity;
-        int error = file->ops->memory_object(file->metadata, end, &object.host_file, &object.length, &identity);
+        uint64_t identity, at[6] = {args[0], args[1], args[2], args[3], args[4], args[5]};
+        int error = file->ops->memory_object(file->metadata, end, &at[5], &object.host_file, &object.length, &identity);
         if (error) return error;
         object.object = kernel_object_tmpfs_key(identity);
-        return windows_mmap_file(&image->memory, &image->allocations, args, &object);
+        return windows_mmap_file(&image->memory, &image->allocations, at, &object);
     }
     // The host file behind the open file: itself, or a FUSE passthrough open's backing file.
     const GuestFdResource *host = guest_resource_host_file(file);

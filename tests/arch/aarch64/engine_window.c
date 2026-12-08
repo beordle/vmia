@@ -29,7 +29,7 @@
 #include "engine_tier.h"
 #include "engine/shadow/aarch64.h"
 #include "arch/aarch64/insn_isa.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/instance/object.h"
 #include "core/mm/guest_window.h"
 #include "check.h"

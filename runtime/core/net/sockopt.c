@@ -9,7 +9,7 @@
 #include "core/task/clock.h"
 #include "core/task/cred.h"
 #include "core/task/sys_cred.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 
 #include <string.h>
 

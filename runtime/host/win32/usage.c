@@ -1,7 +1,7 @@
 // The resource usage of the process on Windows (usage.h).
 
 #include "usage.h"
-#include "core/errno_map.h"
+#include "host/win32/errno_map.h"
 #include "core/task/sys_process.h"
 #include "core/task/task.h"
 

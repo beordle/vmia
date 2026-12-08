@@ -1,0 +1,608 @@
+// The instance's local transport (transport.h; refactor/38-loopback.md): records, their lifetimes,
+// the bytes in the queues, and who is woken when they change.
+
+#include "transport.h"
+#include "../linux_errno.h"
+#include "core/fd/fasync.h"
+#include "core/fd/fd_events.h"
+#include "core/instance/object.h"
+
+#include <string.h>
+
+enum {
+    // Linux's defaults: net.core.wmem_default and rmem_default.
+    TRANSPORT_BUFFER_DEFAULT = 212992,
+    // What a message costs its sender's buffer besides its chunks (an skb's overhead).
+    TRANSPORT_MESSAGE_CHARGE = 256,
+};
+
+// ---- One operation: the lock, and what it leaves to do once released ----------------------------
+
+void kernel_transport_begin(KernelTransportOp *op, KernelTransport *view) {
+    op->view = view;
+    op->area = view->area;
+    memset(op->in, 0, sizeof(op->in));
+    memset(op->out, 0, sizeof(op->out));
+    op->closing_count = 0;
+    op->collect = 0;
+    op->retired_rights = 0;
+    op->signal_count = 0;
+    op->pool_freed = 0;
+    kernel_ptable_lock_word(view->table, &view->area->lock);
+}
+
+// Releases the lock, then lets go of the broker holds that were dropped and wakes whoever waits
+// for what changed.
+void kernel_transport_end(KernelTransportOp *op) {
+    kernel_transport_finish_closing(op);
+    if (op->collect) kernel_unix_collect(op);
+    KernelTransportArea *area = op->area;
+    // Whether holds were dropped is looked at before the lock is taken again: an op that drops one
+    // does so under the lock and then comes here itself, so a list seen empty is one this op need
+    // not drain, and the common op takes the instance's lock once.
+    int releasing = __atomic_load_n(&area->release, __ATOMIC_RELAXED) != 0;
+    kernel_ptable_unlock_word(&area->lock);
+    while (releasing) {
+        int64_t hold = -1;
+        kernel_ptable_lock_word(op->view->table, &area->lock);
+        uint32_t index = area->release;
+        if (index) {
+            KernelUnixRightRecord *record = &area->rights[index - 1];
+            area->release = record->next;
+            hold = record->right.hold;
+            record->next = area->free_right;
+            area->free_right = index;
+        }
+        kernel_ptable_unlock_word(&area->lock);
+        if (!index) break;
+        if (op->view->release_hold) op->view->release_hold(op->view->context, hold);
+    }
+    if (op->retired_rights && op->view->reap_descriptions)
+        op->view->reap_descriptions(op->view->context, op->retired_rights);
+    for (unsigned index = 0; index < op->signal_count; ++index) {
+        const KernelTransportSignal *signal = &op->signals[index];
+        if (signal->urgent) kernel_fasync_urgent_notify(op->view->table, &signal->async, 1);
+        else kernel_fasync_notify(op->view->table, &signal->async, 1, signal->code, signal->band);
+    }
+    if (!op->view->wake) return;
+    if (op->pool_freed) kernel_wake_notify(op->view->wake, &area->pool_wake, GUEST_EVENT_OUT);
+    uint32_t epoll_events = 0;
+    for (unsigned word = 0; word < KERNEL_UNIX_ENDPOINTS / 64; ++word) {
+        uint64_t bits = op->in[word] | op->out[word];
+        while (bits) {
+            unsigned bit = (unsigned)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            uint64_t mask = (uint64_t)1 << bit;
+            uint32_t events = ((op->in[word] & mask) ? GUEST_EVENT_IN : 0) | ((op->out[word] & mask) ? GUEST_EVENT_OUT : 0);
+            kernel_wake_notify(op->view->wake, &area->endpoints[word * 64 + bit].wake, events);
+            if (op->view->epoll_changed) op->view->epoll_changed(op->view->context, word * 64 + bit, events);
+            epoll_events |= events;
+        }
+    }
+    if (epoll_events && op->view->epoll_wake)
+        kernel_wake_notify(op->view->wake, op->view->epoll_wake, epoll_events);
+}
+
+// ---- Records ------------------------------------------------------------------------------------
+
+void kernel_transport_signal(KernelTransportOp *op, const KernelTransportEndpoint *endpoint, int32_t code, int urgent) {
+    enum { LINUX_POLL_IN = 1, LINUX_POLL_OUT = 2, LINUX_POLL_ERR = 4, LINUX_POLL_HUP = 6 };
+    if (endpoint->domain != KERNEL_TRANSPORT_INET || !endpoint->inet.async.owner) return;
+    if (!urgent && !endpoint->inet.async.async) return;
+    // One signal of a kind for an endpoint in one operation.
+    for (unsigned index = 0; index < op->signal_count; ++index) {
+        const KernelTransportSignal *signal = &op->signals[index];
+        if (signal->urgent == urgent && signal->code == code && !memcmp(&signal->async, &endpoint->inet.async,
+                                                                        sizeof(signal->async)))
+            return;
+    }
+    if (op->signal_count == KERNEL_TRANSPORT_SIGNALS) return;
+    // si_band as Linux's band_table has it for each si_code.
+    uint32_t band = code == LINUX_POLL_IN    ? GUEST_EVENT_IN | GUEST_EVENT_RDNORM | 0x400
+                    : code == LINUX_POLL_OUT ? GUEST_EVENT_OUT | GUEST_EVENT_WRNORM | GUEST_EVENT_WRBAND
+                    : code == LINUX_POLL_ERR ? GUEST_EVENT_ERR
+                    : code == LINUX_POLL_HUP ? GUEST_EVENT_HUP | GUEST_EVENT_ERR
+                                             : 0;
+    op->signals[op->signal_count++] = (KernelTransportSignal){.async = endpoint->inet.async, .code = code,
+                                                              .band = band, .urgent = urgent};
+}
+
+KernelTransportEndpoint *kernel_transport_lookup(KernelTransportArea *area, uint32_t ref) {
+    uint32_t index = ref & 0xffff;
+    if (!index || index > KERNEL_UNIX_ENDPOINTS || index > area->endpoints_used) return NULL;
+    KernelTransportEndpoint *endpoint = &area->endpoints[index - 1];
+    return endpoint->type && endpoint->generation == ref >> 16 ? endpoint : NULL;
+}
+
+uint32_t kernel_transport_take(uint32_t *free_list, uint32_t *used, uint32_t capacity,
+                               uint32_t *(*next)(KernelTransportArea *, uint32_t), KernelTransportArea *area) {
+    uint32_t index = *free_list;
+    if (index) {
+        *free_list = *next(area, index);
+        return index;
+    }
+    if (*used >= capacity) return 0;
+    return ++*used;
+}
+
+static uint32_t *message_next(KernelTransportArea *area, uint32_t index) { return &area->messages[index - 1].next; }
+static uint32_t *hold_next(KernelTransportArea *area, uint32_t index) { return &area->hold_records[index - 1].next; }
+static uint32_t *endpoint_next(KernelTransportArea *area, uint32_t index) { return &area->endpoints[index - 1].next_free; }
+
+KernelTransportEndpoint *kernel_transport_new_endpoint(KernelTransportOp *op, unsigned type) {
+    KernelTransportArea *area = op->area;
+    uint32_t index = kernel_transport_take(&area->free_endpoint, &area->endpoints_used, KERNEL_UNIX_ENDPOINTS,
+                                           endpoint_next, area);
+    if (!index) return NULL;
+    KernelTransportEndpoint *endpoint = &area->endpoints[index - 1];
+    uint16_t generation = (uint16_t)(endpoint->generation + 1);
+    if (!generation) generation = 1;
+    uint32_t in = atomic_load(&endpoint->wake.in), out = atomic_load(&endpoint->wake.out);
+    memset(endpoint, 0, sizeof(*endpoint));
+    atomic_store(&endpoint->wake.in, in + 1); // a stale watch of the slot sees a change
+    atomic_store(&endpoint->wake.out, out + 1);
+    endpoint->generation = generation;
+    endpoint->type = (uint8_t)type;
+    endpoint->state = KERNEL_TRANSPORT_UNCONNECTED;
+    endpoint->sndbuf = TRANSPORT_BUFFER_DEFAULT;
+    endpoint->rcvbuf = TRANSPORT_BUFFER_DEFAULT;
+    return endpoint;
+}
+
+void kernel_transport_free_endpoint(KernelTransportOp *op, KernelTransportEndpoint *endpoint) {
+    // An endpoint charged for its own queue (a UDP one's, or AF_UNIX's that sent to itself) is
+    // freed as its queue empties, before its release would.
+    if (!endpoint->type) return;
+    endpoint->type = 0;
+    endpoint->state = KERNEL_TRANSPORT_CLOSED;
+    endpoint->next_free = op->area->free_endpoint;
+    op->area->free_endpoint = kernel_transport_index(op, endpoint) + 1;
+}
+
+// ---- Holds --------------------------------------------------------------------------------------
+
+KernelTransportHold *kernel_transport_find_hold(KernelTransportOp *op, KernelTransportEndpoint *endpoint, int32_t pid,
+                                                uint32_t **link_out) {
+    uint32_t *link = &endpoint->holds;
+    while (*link) {
+        KernelTransportHold *hold = &op->area->hold_records[*link - 1];
+        if (hold->pid == pid) {
+            if (link_out) *link_out = link;
+            return hold;
+        }
+        link = &hold->next;
+    }
+    return NULL;
+}
+
+int kernel_transport_add_hold(KernelTransportOp *op, KernelTransportEndpoint *endpoint, int32_t pid) {
+    KernelTransportHold *hold = kernel_transport_find_hold(op, endpoint, pid, NULL);
+    if (!hold) {
+        KernelTransportArea *area = op->area;
+        uint32_t index = kernel_transport_take(&area->free_hold, &area->holds_used, KERNEL_UNIX_HOLDS, hold_next, area);
+        if (!index) return -LINUX_ENFILE;
+        hold = &area->hold_records[index - 1];
+        *hold = (KernelTransportHold){.next = endpoint->holds, .endpoint = kernel_transport_index(op, endpoint) + 1,
+                                      .pid = pid};
+        endpoint->holds = index;
+    }
+    ++hold->count;
+    ++endpoint->holders;
+    return 0;
+}
+
+// Whether nothing refers to it any more: no open file, no file in flight, no listener's queue.
+static int unreferenced(const KernelTransportEndpoint *endpoint) {
+    return endpoint->state != KERNEL_TRANSPORT_CLOSED && !endpoint->holders && !endpoint->inflight && !endpoint->queued;
+}
+
+void kernel_transport_release_later(KernelTransportOp *op, KernelTransportEndpoint *endpoint) {
+    if (unreferenced(endpoint) && op->closing_count < KERNEL_UNIX_ENDPOINTS)
+        op->closing[op->closing_count++] = (uint16_t)kernel_transport_index(op, endpoint);
+}
+
+void kernel_transport_drop_hold(KernelTransportOp *op, KernelTransportEndpoint *endpoint, int32_t pid, uint32_t count) {
+    uint32_t *link;
+    KernelTransportHold *hold = kernel_transport_find_hold(op, endpoint, pid, &link);
+    if (!hold) return;
+    if (!count || count > hold->count) count = hold->count;
+    hold->count -= count;
+    endpoint->holders -= count;
+    if (!hold->count) {
+        uint32_t index = *link;
+        *link = hold->next;
+        hold->next = op->area->free_hold;
+        op->area->free_hold = index;
+    }
+    // Only files in flight refer to it now: it may be in a cycle that nothing else reaches.
+    if (!endpoint->holders && endpoint->inflight) op->collect = 1;
+    kernel_transport_release_later(op, endpoint);
+}
+
+// ---- Messages -----------------------------------------------------------------------------------
+
+static void uncharge(KernelTransportOp *op, uint32_t sender_ref, uint32_t bytes, int message) {
+    KernelTransportEndpoint *sender = kernel_transport_lookup(op->area, sender_ref);
+    if (!sender) return;
+    sender->sent = sender->sent > bytes ? sender->sent - bytes : 0;
+    // A TCP sender's room is its peer's window, which inet_local.c wakes it for (sk_write_space
+    // only for a sender that found none): no edge for every read.
+    if (sender->domain == KERNEL_TRANSPORT_UNIX) kernel_transport_wake_out(op, sender);
+    if (!message) return;
+    if (sender->charged) --sender->charged;
+    if (sender->state == KERNEL_TRANSPORT_CLOSED && !sender->charged) kernel_transport_free_endpoint(op, sender);
+}
+
+// The pools' chunks: the AF_UNIX one's first, then the INET one's.
+static const uint32_t pool_base[KERNEL_TRANSPORT_POOLS] = {0, KERNEL_UNIX_CHUNKS};
+static const uint32_t pool_size[KERNEL_TRANSPORT_POOLS] = {KERNEL_UNIX_CHUNKS, KERNEL_INET_CHUNKS};
+
+static unsigned pool_of_chunk(uint32_t chunk) { return chunk > KERNEL_UNIX_CHUNKS; }
+
+static uint32_t take_chunk(KernelTransportArea *area, unsigned pool) {
+    uint32_t chunk = area->free_chunk[pool];
+    if (chunk) {
+        area->free_chunk[pool] = area->chunk_next[chunk - 1];
+        return chunk;
+    }
+    if (area->chunks_used[pool] >= pool_size[pool]) return 0;
+    return pool_base[pool] + ++area->chunks_used[pool];
+}
+
+static void free_chunk(KernelTransportOp *op, uint32_t chunk) {
+    unsigned pool = pool_of_chunk(chunk);
+    op->area->chunk_next[chunk - 1] = op->area->free_chunk[pool];
+    op->area->free_chunk[pool] = chunk;
+    if (pool == KERNEL_TRANSPORT_INET && op->area->pool_waiting) {
+        op->area->pool_waiting = 0;
+        op->pool_freed = 1;
+    }
+}
+
+KernelTransportMessage *kernel_transport_new_message(KernelTransportOp *op, KernelTransportEndpoint *sender,
+                                                     uint32_t *index_out) {
+    KernelTransportArea *area = op->area;
+    uint32_t index = kernel_transport_take(&area->free_message, &area->messages_used, KERNEL_UNIX_MESSAGES,
+                                           message_next, area);
+    if (!index) return NULL;
+    KernelTransportMessage *message = &area->messages[index - 1];
+    *message = (KernelTransportMessage){.sender = kernel_transport_ref(op, sender), .charge = TRANSPORT_MESSAGE_CHARGE};
+    sender->sent += TRANSPORT_MESSAGE_CHARGE;
+    ++sender->charged;
+    *index_out = index;
+    return message;
+}
+
+void kernel_transport_free_message(KernelTransportOp *op, uint32_t index) {
+    KernelTransportArea *area = op->area;
+    KernelTransportMessage *message = &area->messages[index - 1];
+    if (message->rights) kernel_unix_message_freed(op, message);
+    for (uint32_t chunk = message->first; chunk;) {
+        uint32_t next = area->chunk_next[chunk - 1];
+        free_chunk(op, chunk);
+        chunk = next;
+    }
+    uncharge(op, message->sender, message->charge, 1);
+    message->next = area->free_message;
+    area->free_message = index;
+}
+
+void kernel_transport_enqueue(KernelTransportOp *op, KernelTransportEndpoint *receiver, uint32_t index) {
+    KernelTransportMessage *message = &op->area->messages[index - 1];
+    message->next = 0;
+    if (receiver->tail) op->area->messages[receiver->tail - 1].next = index;
+    else receiver->head = index;
+    receiver->tail = index;
+    ++receiver->queue_count;
+    receiver->queue_bytes += message->length;
+    kernel_transport_wake_in(op, receiver);
+}
+
+void kernel_transport_unlink_head(KernelTransportOp *op, KernelTransportEndpoint *self) {
+    uint32_t index = self->head;
+    KernelTransportMessage *message = &op->area->messages[index - 1];
+    self->head = message->next;
+    if (!self->head) self->tail = 0;
+    --self->queue_count;
+    // Room for AF_UNIX senders that wait on a full receiver; TCP's wait on their own endpoint.
+    if (self->domain == KERNEL_TRANSPORT_UNIX) kernel_transport_wake_out(op, self);
+    kernel_transport_free_message(op, index);
+}
+
+void kernel_transport_drop_queue(KernelTransportOp *op, KernelTransportEndpoint *endpoint) {
+    uint32_t index = endpoint->head;
+    endpoint->head = endpoint->tail = 0;
+    endpoint->queue_bytes = endpoint->queue_count = 0;
+    while (index) {
+        uint32_t next = op->area->messages[index - 1].next;
+        kernel_transport_free_message(op, index);
+        index = next;
+    }
+}
+
+size_t kernel_transport_append(KernelTransportOp *op, KernelTransportEndpoint *sender, KernelTransportMessage *message,
+                               const KernelTransportIovec *vectors, size_t count, KernelTransportCursor *cursor,
+                               size_t size) {
+    KernelTransportArea *area = op->area;
+    size_t done = 0;
+    while (done < size) {
+        size_t used = message->length ? (message->offset + message->length - 1) % KERNEL_UNIX_CHUNK + 1 : 0;
+        if (!message->last || used == KERNEL_UNIX_CHUNK || (!message->length && message->offset)) {
+            uint32_t chunk = take_chunk(area, sender->domain == KERNEL_TRANSPORT_INET);
+            if (!chunk) break;
+            area->chunk_next[chunk - 1] = 0;
+            if (message->last) area->chunk_next[message->last - 1] = chunk;
+            else message->first = chunk;
+            if (!message->length) message->offset = 0;
+            message->last = chunk;
+            message->charge += KERNEL_UNIX_CHUNK;
+            sender->sent += KERNEL_UNIX_CHUNK;
+            used = 0;
+        }
+        while (cursor->vector < count && cursor->offset == vectors[cursor->vector].length) {
+            ++cursor->vector;
+            cursor->offset = 0;
+        }
+        if (cursor->vector >= count) break;
+        size_t piece = KERNEL_UNIX_CHUNK - used;
+        size_t left = vectors[cursor->vector].length - cursor->offset;
+        if (piece > left) piece = left;
+        if (piece > size - done) piece = size - done;
+        memcpy(op->view->data->chunks[message->last - 1] + used,
+               (const char *)vectors[cursor->vector].base + cursor->offset, piece);
+        cursor->offset += piece;
+        message->length += (uint32_t)piece;
+        done += piece;
+    }
+    return done;
+}
+
+size_t kernel_transport_copy_out(KernelTransportOp *op, KernelTransportMessage *message, size_t skip,
+                                 const KernelTransportIovec *vectors, size_t count, KernelTransportCursor *cursor,
+                                 size_t size, int consume) {
+    KernelTransportArea *area = op->area;
+    size_t done = 0;
+    uint32_t chunk = message->first;
+    size_t position = message->offset + skip; // within the chain from `chunk`
+    while (chunk && position >= KERNEL_UNIX_CHUNK) {
+        chunk = area->chunk_next[chunk - 1];
+        position -= KERNEL_UNIX_CHUNK;
+    }
+    size_t available = message->length > skip ? message->length - skip : 0;
+    if (size > available) size = available;
+    while (done < size && chunk) {
+        while (cursor->vector < count && cursor->offset == vectors[cursor->vector].length) {
+            ++cursor->vector;
+            cursor->offset = 0;
+        }
+        if (cursor->vector >= count) break;
+        size_t piece = KERNEL_UNIX_CHUNK - position;
+        size_t left = vectors[cursor->vector].length - cursor->offset;
+        if (piece > left) piece = left;
+        if (piece > size - done) piece = size - done;
+        memcpy((char *)vectors[cursor->vector].base + cursor->offset, op->view->data->chunks[chunk - 1] + position, piece);
+        cursor->offset += piece;
+        position += piece;
+        done += piece;
+        if (position == KERNEL_UNIX_CHUNK) {
+            chunk = area->chunk_next[chunk - 1];
+            position = 0;
+        }
+    }
+    if (consume && done) {
+        message->offset += (uint32_t)done;
+        message->length -= (uint32_t)done;
+        // Chunks read whole go, and their charge with them, so a writer waiting for room may go on.
+        uint32_t freed = 0;
+        while (message->first && (message->offset >= KERNEL_UNIX_CHUNK || !message->length)) {
+            uint32_t next = area->chunk_next[message->first - 1];
+            if (!message->length && message->offset < KERNEL_UNIX_CHUNK && message->first == message->last) {
+                // The last chunk, read up to where the writer is: it stays for the writer's next bytes.
+                break;
+            }
+            free_chunk(op, message->first);
+            message->first = next;
+            if (!next) message->last = 0;
+            message->offset = message->offset >= KERNEL_UNIX_CHUNK ? message->offset - KERNEL_UNIX_CHUNK : 0;
+            freed += KERNEL_UNIX_CHUNK;
+        }
+        if (freed) {
+            message->charge -= freed;
+            uncharge(op, message->sender, freed, 0);
+        }
+    }
+    return done;
+}
+
+// ---- Releasing ----------------------------------------------------------------------------------
+
+// The last reference to `endpoint` went: its front end's close (Linux's unix_release_sock, or
+// tcp_close), then what every endpoint does.
+static void release(KernelTransportOp *op, KernelTransportEndpoint *endpoint) {
+    KernelTransportArea *area = op->area;
+    if (endpoint->domain == KERNEL_TRANSPORT_INET) {
+        kernel_inet_local_released(op, endpoint);
+    } else {
+        int embryo = endpoint->state == KERNEL_TRANSPORT_EMBRYO;
+        if (endpoint->state == KERNEL_TRANSPORT_LISTENING) {
+            // Its embryos go with it; each one's client hears of it (ECONNRESET).
+            for (uint32_t index = endpoint->accept_head; index;) {
+                KernelTransportEndpoint *child = &area->endpoints[index - 1];
+                index = child->next_embryo;
+                child->queued = 0;
+                child->next_embryo = 0;
+                kernel_transport_release_later(op, child);
+            }
+            endpoint->accept_head = endpoint->accept_tail = endpoint->accept_count = 0;
+        }
+        KernelTransportEndpoint *peer = kernel_transport_lookup(area, endpoint->peer);
+        if (peer && peer->state != KERNEL_TRANSPORT_CLOSED) {
+            if (endpoint->type != KERNEL_UNIX_DGRAM && peer->peer == kernel_transport_ref(op, endpoint)) {
+                peer->shutdown = KERNEL_UNIX_SHUT_BOTH;
+                if (endpoint->head || embryo) peer->error = LINUX_ECONNRESET;
+            }
+            kernel_transport_wake_in(op, peer);
+            kernel_transport_wake_out(op, peer);
+        }
+        kernel_unix_endpoint_released(op, endpoint);
+    }
+    endpoint->peer = 0;
+    endpoint->state = KERNEL_TRANSPORT_CLOSED;
+    kernel_transport_drop_queue(op, endpoint);
+    kernel_transport_wake_in(op, endpoint);
+    kernel_transport_wake_out(op, endpoint);
+    if (!endpoint->charged) kernel_transport_free_endpoint(op, endpoint);
+}
+
+void kernel_transport_finish_closing(KernelTransportOp *op) {
+    while (op->closing_count) {
+        KernelTransportEndpoint *endpoint = &op->area->endpoints[op->closing[--op->closing_count]];
+        if (unreferenced(endpoint)) release(op, endpoint);
+    }
+}
+
+// ---- Setting up and the process's view ----------------------------------------------------------
+
+void kernel_transport_format(KernelTransportArea *area) {
+    area->magic = KERNEL_UNIX_AREA_MAGIC;
+    area->version = KERNEL_UNIX_AREA_VERSION;
+}
+
+int kernel_transport_check(const KernelTransportArea *area) {
+    return area->magic == KERNEL_UNIX_AREA_MAGIC && area->version == KERNEL_UNIX_AREA_VERSION ? 0 : -LINUX_EINVAL;
+}
+
+void kernel_transport_attach(KernelTransport *view, KernelTransportArea *area, KernelTransportData *data,
+                             KernelProcessTable *table, KernelWake *wake) {
+    *view = (KernelTransport){.area = area, .data = data, .table = table, .wake = wake};
+    kernel_mutex_init(&view->locals_lock);
+}
+
+int kernel_transport_hold(KernelTransport *view, uint32_t ref, int32_t pid) {
+    KernelTransportOp op;
+    kernel_transport_begin(&op, view);
+    KernelTransportEndpoint *endpoint = kernel_transport_open(&op, ref);
+    int error = endpoint ? kernel_transport_add_hold(&op, endpoint, pid) : -LINUX_EBADF;
+    kernel_transport_end(&op);
+    return error;
+}
+
+void kernel_transport_drop(KernelTransport *view, uint32_t ref, int32_t pid) {
+    KernelTransportOp op;
+    kernel_transport_begin(&op, view);
+    KernelTransportEndpoint *endpoint = kernel_transport_open(&op, ref);
+    if (endpoint) kernel_transport_drop_hold(&op, endpoint, pid, 1);
+    kernel_transport_end(&op);
+}
+
+int kernel_transport_held(KernelTransport *view, uint32_t ref, int32_t pid) {
+    KernelTransportOp op;
+    kernel_transport_begin(&op, view);
+    KernelTransportEndpoint *endpoint = kernel_transport_open(&op, ref);
+    int held = endpoint && kernel_transport_find_hold(&op, endpoint, pid, NULL);
+    kernel_transport_end(&op);
+    return held;
+}
+
+KernelWakePoint *kernel_transport_point(KernelTransport *view, uint32_t ref) {
+    if (ref == KERNEL_TRANSPORT_POOL_REF) return &view->area->pool_wake;
+    KernelTransportEndpoint *endpoint = kernel_transport_lookup(view->area, ref);
+    return endpoint ? &endpoint->wake : NULL;
+}
+
+int kernel_transport_poll_state(KernelTransport *view, uint32_t ref, uint32_t *ready, uint32_t *read_generation,
+                                uint32_t *write_generation) {
+    kernel_ptable_lock_word(view->table, &view->area->lock);
+    const KernelTransportEndpoint *self = kernel_transport_lookup(view->area, ref);
+    int present = self && self->state != KERNEL_TRANSPORT_CLOSED;
+    uint32_t mask = GUEST_EVENT_ERR | GUEST_EVENT_HUP;
+    if (present) {
+        mask = self->domain == KERNEL_TRANSPORT_INET ? kernel_inet_local_ready(view->area, self)
+                                                     : kernel_unix_ready(view->area, self);
+        if (read_generation) *read_generation = atomic_load(&self->wake.in);
+        if (write_generation) *write_generation = atomic_load(&self->wake.out);
+    }
+    kernel_ptable_unlock_word(&view->area->lock);
+    *ready = mask;
+    return present;
+}
+
+unsigned kernel_transport_type(KernelTransport *view, uint32_t ref) {
+    KernelTransportEndpoint *endpoint = kernel_transport_lookup(view->area, ref);
+    return endpoint ? endpoint->type : 0;
+}
+
+int kernel_transport_live(KernelTransport *view, KernelObjectId id) {
+    if (!view) return 0;
+    // Liveness has no side effects. Reaping instance locks can call this with its own lock held.
+    kernel_ptable_lock_word(view->table, &view->area->lock);
+    uint32_t ref = id.generation << 16 | id.index;
+    const KernelTransportEndpoint *endpoint = kernel_transport_lookup(view->area, ref);
+    int live = endpoint && endpoint->state != KERNEL_TRANSPORT_CLOSED;
+    kernel_ptable_unlock_word(&view->area->lock);
+    return live;
+}
+
+unsigned kernel_transport_count(KernelTransport *view) {
+    KernelTransportOp op;
+    kernel_transport_begin(&op, view);
+    unsigned count = 0;
+    for (uint32_t index = 0; index < op.area->endpoints_used; ++index) count += op.area->endpoints[index].type != 0;
+    kernel_transport_end(&op);
+    return count;
+}
+
+void kernel_transport_process_gone(KernelTransport *view, int32_t pid) {
+    if (!view || !view->area || pid <= 0) return;
+    KernelTransportOp op;
+    kernel_transport_begin(&op, view);
+    for (uint32_t index = 0; index < op.area->endpoints_used; ++index) {
+        KernelTransportEndpoint *endpoint = &op.area->endpoints[index];
+        if (endpoint->type && endpoint->state != KERNEL_TRANSPORT_CLOSED) kernel_transport_drop_hold(&op, endpoint, pid, 0);
+        if (op.closing_count > KERNEL_UNIX_ENDPOINTS - 4) kernel_transport_finish_closing(&op);
+    }
+    kernel_transport_end(&op);
+}
+
+int kernel_transport_own(KernelTransport *view, uint32_t ref, int32_t pid, KernelObjectId owner) {
+    KernelTransportOp op;
+    kernel_transport_begin(&op, view);
+    KernelTransportEndpoint *endpoint = kernel_transport_open(&op, ref);
+    int error = endpoint ? kernel_transport_add_hold(&op, endpoint, KERNEL_TRANSPORT_OWNER_PID) : -LINUX_EBADF;
+    if (!error) {
+        endpoint->owner = owner;
+        kernel_transport_drop_hold(&op, endpoint, pid, 1);
+    }
+    kernel_transport_end(&op);
+    return error;
+}
+
+void kernel_transport_disown(KernelTransport *view, uint32_t ref) {
+    kernel_transport_drop(view, ref, KERNEL_TRANSPORT_OWNER_PID);
+}
+
+void kernel_transport_sweep_owners(KernelTransport *view) {
+    if (!view || !view->area || !view->objects) return;
+    // Liveness is asked with the area's lock let go: the objects' lock is not taken inside it.
+    for (uint32_t index = 0; index < KERNEL_UNIX_ENDPOINTS; ++index) {
+        kernel_ptable_lock_word(view->table, &view->area->lock);
+        if (index >= view->area->endpoints_used) {
+            kernel_ptable_unlock_word(&view->area->lock);
+            break;
+        }
+        const KernelTransportEndpoint *endpoint = &view->area->endpoints[index];
+        KernelObjectId owner = endpoint->owner;
+        uint32_t ref = (uint32_t)endpoint->generation << 16 | (index + 1);
+        int owned = endpoint->type && endpoint->state != KERNEL_TRANSPORT_CLOSED && owner.generation;
+        kernel_ptable_unlock_word(&view->area->lock);
+        if (!owned || kernel_object_live(view->objects, owner)) continue;
+        KernelTransportOp op;
+        kernel_transport_begin(&op, view);
+        KernelTransportEndpoint *gone = kernel_transport_open(&op, ref);
+        if (gone && kernel_object_same(gone->owner, owner)) {
+            gone->owner = (KernelObjectId){0, 0};
+            kernel_transport_drop_hold(&op, gone, KERNEL_TRANSPORT_OWNER_PID, 0);
+        }
+        kernel_transport_end(&op);
+    }
+}

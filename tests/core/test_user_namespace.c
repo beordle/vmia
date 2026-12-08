@@ -1,5 +1,5 @@
 #include "check.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/instance/process_table.h"
 #include "core/instance/user_namespace.h"
 

@@ -25,7 +25,7 @@
 #include "listing.h"
 #include "../abi_wire.h"
 #include "core/fs/dcache.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -675,7 +675,7 @@ static int list_merged(const KernelOverlayFs *fs, const KernelFsNode *layers, un
         listing_free(out);
         return error;
     }
-    qsort(out->entries, out->count, sizeof(*out->entries), by_name_then_layer);
+    if (out->count) qsort(out->entries, out->count, sizeof(*out->entries), by_name_then_layer); // NULL when empty
     size_t kept = 0;
     for (size_t index = 0; index < out->count;) {
         size_t next = index + 1;

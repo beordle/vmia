@@ -7,8 +7,7 @@ Every `AF_UNIX` socket of an instance is kernel state in the instance's shared m
 its peer's identity. No host `AF_UNIX` socket carries guest data, no guest name is ever handed
 to the host as a socket, and the guest cannot reach the host's Unix sockets. Behaviour is
 therefore the same on every host that maps the instance's memory, and a socket can be saved by
-a snapshot and moved to another host. The model is gVisor's (`pkg/sentry/socket/unix/transport`):
-an endpoint has a receive queue, and a connected endpoint's send queue is its peer's receive
+a snapshot and moved to another host. An endpoint has a receive queue, and a connected endpoint's send queue is its peer's receive
 queue.
 
 The macOS worker used host sockets (`unix_message.c`, `local_namespace.c`, a launcher directory
@@ -25,8 +24,11 @@ of their host names) until it had the instance's shared memory; they are gone, a
         |                 calls with guest memory (addresses, iovecs, control messages), blocking
         |                 and timeouts, SIGPIPE, SCM_RIGHTS transport of each kind of file
         v
- core/net/unix.c          the instance's side: endpoints, queues, accounting, names, holders,
-        |                 credentials, in-flight files and their collection, a dead process
+ core/net/unix.c          the instance's side of AF_UNIX: names, listen/connect/accept, send and
+        |                 receive rules, credentials, in-flight files and their collection
+        v
+ core/net/transport.c     the instance's local transport (38-loopback.md): endpoints, queues of
+        |                 messages in chunks, accounting, holders, release, a dead process
         |                 (pointer-free; every operation under the area's lock word)
         +------------------------------+
         v                              v
@@ -44,7 +46,8 @@ of their host names) until it had the instance's shared memory; they are gone, a
 | Module | Holds | Knows nothing of |
 | --- | --- | --- |
 | `core/wake.{h,c}` | `KernelWakePoint`, `KernelWakeArea` (doorbells), `KernelWake` (a process's view: its doorbell, its relay, its local watches) | sockets, files |
-| `core/net/unix.{h,c}` | `KernelUnixArea` and `KernelUnixData`: endpoints, messages, chunks, rights, holds, names; `KernelUnix`, a process's view | guest memory, descriptors, the broker's wire |
+| `core/net/transport.{h,c}` | `KernelTransportArea` and `KernelTransportData` (`KernelUnixArea`, `KernelUnixData` by AF_UNIX's names): endpoints, messages, chunks, holds, the lock and the wakes; `KernelTransport` (`KernelUnix`), a process's view | names, rights, guest memory |
+| `core/net/unix.{h,c}` | AF_UNIX on the transport: names, listeners, rights, credentials, the collector | guest memory, descriptors, the broker's wire |
 | `core/net/unix_socket.c` | the open file (`UnixFile`), the socket calls, control messages, the kinds of files that travel | how queues are stored |
 | `core/broker.c`, workers | the broker's hold table and its three operations | sockets |
 
@@ -301,7 +304,13 @@ describes how those results reach epoll waiters.
 A guest thread blocked in `recv`, `send`, `accept` or `connect` sleeps on its
 `KernelThreadBlocker` with the process locks dropped (`kernel_blocker_wait_interruptible`,
 `EINTR` for a signal, `SO_RCVTIMEO`/`SO_SNDTIMEO` as deadlines): one host primitive serves all
-of blocking, `poll`, `select` and `epoll`. Without a host (`KernelWake.host` NULL: the ARM64
+of blocking, `poll`, `select` and `epoll`. Where the call may park (refactor/34-wasm.md, section
+7), it parks instead: the park's waiter goes on the same watch (or on a borrowed one, kept by the
+park), and the call runs again from the start. A stream send parks with what it sent and goes on
+from there; a receive with what it took only where it writes guest memory directly (`recvmsg`,
+`recvfrom`, and `read` and `readv` through the file's `read_guest`), keeping what the first part
+said. A `sendmmsg` or `recvmmsg` parks in the message that waits, with the ones before it done
+(`kernel_park_parts`); its run again goes on with that message. Without a host (`KernelWake.host` NULL: the ARM64
 worker's private area), only same-process notification exists, which is all a process that
 cannot fork needs.
 

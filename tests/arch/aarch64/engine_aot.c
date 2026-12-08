@@ -22,7 +22,7 @@
 
 #include "engine/shadow/aarch64.h"
 #include "engine/shadow/aarch64_aot.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/instance/object.h"
 #include "core/mm/guest_window.h"
 #include "core/util/sha256.h"
@@ -386,10 +386,10 @@ static void build_image(Mapped *mapped, const AArch64AotTarget *target, const Sh
     static unsigned char file[CODE_BYTES];
     ShadowContentIdentity content;
     program_file(file, f1, &content);
-    AArch64AotRegion region = {.key = shadow_share_content_key(&content, CODE, CODE_BYTES, 0), .bytes = file};
+    AotRegion region = {.key = shadow_share_content_key(&content, CODE, CODE_BYTES, 0), .bytes = file};
     unsigned char *image;
     size_t size;
-    AArch64AotStats stats;
+    AotStats stats;
     const char *why;
     if (aarch64_aot_build(target, &region, 1, units, count, &image, &size, &stats, &why)) unexpected(why);
     if (linked) *linked = stats.linked;

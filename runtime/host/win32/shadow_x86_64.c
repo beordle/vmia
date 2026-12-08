@@ -6,7 +6,8 @@
 #include "window_memory.h"
 #include "win_hal.h"
 #include "abi/x86_64/context.h"
-#include "core/errno_map.h"
+#include "host/win32/errno_map.h"
+#include "../../engine/shadow/gdb_rsp.h"
 #include "arch/x86_64/insn_isa.h"
 #include "core/task/image.h"
 #include "core/task/vdso.h"
@@ -881,7 +882,8 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
         .args = {regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9},
         .regs = &regs,
     };
-    if (!windows_guest_syscall(thread_of_state(state), &call, next_rip - 2)) x86_shadow_load_context(state, &regs);
+    windows_guest_syscall(thread_of_state(state), &call, next_rip - 2);
+    x86_shadow_load_context(state, &regs);
     return x86_shadow_continue(state);
 }
 
@@ -999,6 +1001,12 @@ static void thread_entry(WindowsEngineSpace *engine, WindowsEngineThread *thread
     X86ThreadState *state = &thread->shadow;
     x86_shadow_thread_init(engine->shadow, state, state->dispatch_sp, entry.value, sp.value);
     state->task = engine_task(thread);
+}
+
+static void first_safe_point(WindowsEngineThread *thread) { x86_shadow_request_safe_point(&thread->shadow); }
+
+static void thread_context(WindowsEngineThread *thread, GuestContext *regs) {
+    x86_shadow_save_context(regs, &thread->shadow);
 }
 
 // The dispatch stack is the child's own, set when it starts (run).
@@ -1132,7 +1140,7 @@ static void set_cpu(const GuestCpuModel *cpu, const GuestIsaPolicy *isa) {
 
 const WindowsGuestEngine windows_guest_engine_x86_64 = {
     .name = "x86-64", .machine = GUEST_X86_64, .abi = &guest_abi_x86_64,
-    .syscall = linux_x86_64_syscall, .execve = 59, .vdso_trap = GUEST_VDSO_X86_SYSCALL,
+    .syscall = linux_x86_64_syscall, .vdso_trap = GUEST_VDSO_X86_SYSCALL,
     .vdso_clock = setup_vdso_clock,
     .configure = configure, .settings_bytes = sizeof(X86InsnPolicy), .save_settings = save_settings,
     .load_settings = load_settings, .translator = &x86_isa_translator, .isa = engine_isa, .set_cpu = set_cpu,
@@ -1140,6 +1148,7 @@ const WindowsGuestEngine windows_guest_engine_x86_64 = {
     .space_open = space_open, .space_close = space_close, .start = start, .space_exec = space_exec,
     .mapped_image = mapped_image, .print_stats = print_stats,
     .thread_new = thread_new, .thread_free = thread_free, .thread_entry = thread_entry, .thread_clone = thread_clone,
+    .thread_context = thread_context, .first_safe_point = first_safe_point,
     .thread_restore = thread_restore, .tls = thread_tls, .set_tls = set_thread_tls,
     .thread_snapshot = thread_snapshot, .run = run, .thread_exit = thread_exit, .kick = kick_thread,
     .fork_thread_bytes = sizeof(ForkRegisters), .fork_thread_save = fork_thread_save,
@@ -1157,11 +1166,12 @@ static const DebugOptionInfo worker_debug_options[] = {
     {NULL, NULL, NULL},
 };
 const DebugOptionInfo *const instance_debug_options[] = {
-    x86_shadow_debug_options, windows_memory_debug_options, window_debug_options, worker_debug_options, NULL,
+    x86_shadow_debug_options, gdb_rsp_debug_options, windows_memory_debug_options, window_debug_options,
+    worker_debug_options, NULL,
 };
 static const char *const sandboxes[] = {"appcontainer", "none", NULL};
 const RunHost instance_host = {
     .platform = "linux/amd64", .sandboxes = sandboxes,
-    .empty_root = true, .pack_root = true, .detach = true, .audio = true, .serial = true, .exec = true,
-    .snapshot = true, .publish = true,
+    .empty_root = true, .pack_root = true, .detach = true, .audio = true, .serial = true, .names = true,
+    .exec = true, .snapshot = true, .publish = true,
 };

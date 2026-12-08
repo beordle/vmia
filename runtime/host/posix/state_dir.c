@@ -16,6 +16,11 @@
 #include <time.h>
 #include <unistd.h>
 
+// ~/.vmia: where a POSIX host's user keeps state, as a fact of the host (HOME), not a setting.
+const char *instance_default_state_dir(char *buffer, size_t size) {
+    const char *home = getenv("HOME");
+    return home && *home == '/' && snprintf(buffer, size, "%s/.vmia", home) < (int)size ? buffer : NULL;
+}
 
 InstancePathKind instance_path_kind(const char *path) {
     struct stat status;

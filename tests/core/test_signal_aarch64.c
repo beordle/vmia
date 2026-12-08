@@ -2,7 +2,7 @@
 // the handler starts with, the frame as Linux lays it out, and the restart of an interrupted call.
 
 #include "check.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/task/sys_signal.h"
 #include "abi/guest_abi.h"
 #include "abi/aarch64/context.h"

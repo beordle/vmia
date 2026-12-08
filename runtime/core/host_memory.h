@@ -38,4 +38,14 @@ void *host_memory_map(int64_t handle, uint64_t length);
 void host_memory_unmap(void *view, uint64_t length);
 void host_memory_close(int64_t handle);
 
+// Coherence of a view with the guest's shared mappings, where they are not the same memory. On Linux,
+// macOS and Windows a guest's MAP_SHARED mapping of an object maps the object itself, and these do
+// nothing. On the WebAssembly host a guest's mapping is in the guest's own window and holds its own
+// copy of the bytes, which the host keeps coherent with the object (host/wasm/memory.h, "Shared
+// mappings"): before code reads [offset, offset + length) of the object through a view, it calls
+// host_memory_fetch, which brings there what a guest wrote through its mapping; after it wrote that
+// range through a view, host_memory_publish, which shows it to every guest mapping of it.
+void host_memory_fetch(int64_t handle, uint64_t offset, uint64_t length);
+void host_memory_publish(int64_t handle, uint64_t offset, uint64_t length);
+
 #endif

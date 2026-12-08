@@ -57,9 +57,8 @@ typedef struct {
     const char *name; // "x86-64", in messages
     GuestMachine machine;
     const GuestAbi *abi;
-    // Its system calls (core/guest.h), and the numbers of execve and munmap among them.
+    // Its system calls (core/guest.h).
     GuestSyscallResult (*syscall)(KernelTask *task, const GuestSyscall *call);
-    uint64_t execve;
     // How its programs load (host/win32/image.h, WindowsLoader): the vDSO's system call, and,
     // optional, where a fixed-address program goes and the vDSO's clock.
     uint32_t vdso_trap;
@@ -110,6 +109,8 @@ typedef struct {
     void (*thread_entry)(WindowsEngineSpace *space, WindowsEngineThread *thread, GuestAddress entry, GuestAddress sp);
     int (*thread_clone)(WindowsEngineSpace *space, WindowsEngineThread *child, WindowsEngineThread *parent,
                         const GuestContext *regs, uint64_t stack);
+    // Its registers as they are, where it runs next: an execve's call ends in them (exec_replace).
+    void (*thread_context)(WindowsEngineThread *thread, GuestContext *regs);
     int (*thread_restore)(WindowsEngineSpace *space, WindowsEngineThread *thread, const KernelSnapshotRestoredThread *record);
     uint64_t (*tls)(const WindowsEngineThread *thread);
     void (*set_tls)(WindowsEngineThread *thread, uint64_t tls);
@@ -120,6 +121,9 @@ typedef struct {
     void (*thread_exit)(WindowsEngineThread *thread);
     // A thread to its safe point, soon: it is not the calling one.
     void (*kick)(WindowsThread *thread);
+    // Optional: the calling thread, which has not run yet, stops at its safe point before its first
+    // instruction (signals sent before the program started, its tracer's stop).
+    void (*first_safe_point)(WindowsEngineThread *thread);
 
     // Optional, for a fork child in a new worker: the child's thread in a record of
     // fork_thread_bytes, from its parent's state and its registers at fork, `regs`, in which fork
@@ -158,10 +162,10 @@ int windows_guest_tracing(void);
 
 // The calling thread's system call `call` (its registers in call->regs, after the instruction),
 // `pc` the instruction's address: core runs it and ends it (kernel_syscall_exit), the result, a
-// restart, signal handlers in call->regs; the thread stays at its end while the process is frozen.
-// Returns 1 when execve replaced the program, whose registers the engine's state now holds
-// instead. Called without locks; does not return when the thread ends.
-int windows_guest_syscall(WindowsThread *thread, GuestSyscall *call, uint64_t pc);
+// restart, signal handlers in call->regs; the thread stays at its end while the process is frozen
+// or a tracer stops it. A successful execve ends there too, in the new program's registers
+// (exec_replace). Called without locks; does not return when the thread ends.
+void windows_guest_syscall(WindowsThread *thread, GuestSyscall *call, uint64_t pc);
 
 // The calling thread at a safe point, with its guest registers in `regs`: its pending signals
 // delivered, or `fault`'s; or its end, when another thread's execve ends it; or where it stays

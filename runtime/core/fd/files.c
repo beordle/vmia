@@ -2,7 +2,7 @@
 
 #include "files.h"
 #include "core/fs/dcache.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/event/kernel_lock.h"
 #include "core/instance/instance.h"
 #include "core/fs/mount_space.h"

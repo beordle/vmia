@@ -15,6 +15,7 @@
 #include "../host/darwin/window_memory.h"
 #include "../host/darwin/worker_start.h"
 #include "../abi/guest_abi.h"
+#include "../engine/shadow/gdb_rsp.h"
 #include "core/instance/launch.h"
 #include "core/instance/window_setting.h"
 #include "core/util/debug_options.h"
@@ -23,7 +24,7 @@
 #include "core/task/inprocess.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
-#include "../core/errno_map.h"
+#include "host/posix/errno_map.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -52,11 +53,11 @@ static int report(const char *what) {
 // The debugging switches (core/util/debug_options.h): the engine's, its host's and the guest
 // window's (core/instance/window_setting.h).
 const DebugOptionInfo *const instance_debug_options[] = {
-    aarch64_shadow_debug_options, fixed_native_debug_options, window_debug_options, NULL,
+    aarch64_shadow_debug_options, gdb_rsp_debug_options, fixed_native_debug_options, window_debug_options, NULL,
 };
 static const char *const sandboxes[] = {"app-sandbox", NULL};
 const RunHost instance_host = {.platform = "linux/arm64", .sandboxes = sandboxes, .serial = true,
-                               .detach = true, .exec = true, .snapshot = true,
+                               .names = true, .detach = true, .exec = true, .snapshot = true,
                                .publish = true};
 
 // Where the process's memory is (host/darwin/window_memory.h). A guest window, an experiment
@@ -117,7 +118,7 @@ int darwin_worker_main(const WorkerStart *start) {
     // The switches are set once, here, before any other thread runs; vmia checked them already.
     if (debug_options_set(start->debug.items, start->debug.count, instance_debug_options))
         return report("--debug: a switch this worker does not have");
-    linux_trace_set_mask(linux_trace_parse_env(start->trace));
+    linux_trace_set_mask(linux_trace_parse(start->trace));
     static DarwinGuestSettings settings = {.streams = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}};
     settings.egress = start->egress;
     settings.dns = start->dns;

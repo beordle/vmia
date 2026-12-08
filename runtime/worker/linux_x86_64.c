@@ -17,8 +17,8 @@
 // --egress is where the guest's network traffic goes (core/net/egress.h): direct (the
 // default), deny, or through a proxy, socks5://[USER[:PASSWORD]@]HOST:PORT or
 // http://[USER[:PASSWORD]@]HOST:PORT. The guest's loopback is the instance's
-// own (core/net/loopback.h); each -p is a port the host reaches it at, as docker -p
-// takes them: [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]. --dns is what
+// own (core/net/loopback.h); each -p is a port the host reaches it at:
+// [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]. --dns is what
 // becomes of the guest's DNS queries (core/net/dns.h), for example
 // --dns '*.ads.example nxdomain; fake-ip:198.18.0.0/15', or rules:FILE; without it, the egress
 // setting's default (kernel_egress_set_dns: through a proxy, fake-ip; otherwise none), and empty,
@@ -91,6 +91,7 @@
 #include "core/util/debug_options.h"
 #include "core/instance/window_setting.h"
 #include "../host/linux/engine.h"
+#include "../engine/shadow/gdb_rsp.h"
 #include "../host/linux/host_process.h"
 #include "../host/linux/memory.h"
 #include "../host/linux/process_table.h"
@@ -102,13 +103,14 @@
 #include "../core/abi_wire.h"
 #include "core/task/clock.h"
 #include "core/event/epoll.h"
-#include "../core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/task/exec_record.h"
+#include "core/task/execve.h"
 #include "core/fd/fasync.h"
 #include "../core/fs/indexfs.h"
-#include "../core/fs/overlayfs.h"
-#include "../core/fs/root.h"
+#include "core/fs/mount_plan.h"
 #include "../core/fs/imagefs.h"
+#include "../core/fs/indexfs.h"
 #include "core/event/futex.h"
 #include "../core/guest.h"
 #include "../core/host.h"
@@ -268,19 +270,19 @@ static WorkerProcess *worker_process(const KernelProcess *process) {
 
 static struct {
     const LinuxEngine *engine;
-    KernelBuiltinMounts vfs;
+    KernelMountTable mounts; // the guest's mount table, core's (core/fs/mount_plan.h)
     KernelLocalInstance instance; // its process table is in memory every worker of the instance maps
     KernelEgressConfig egress; // where guest network traffic goes (instance.instance.egress)
     const RunSpec *spec; // what the instance was started with
-    // The guest's root file system (core/fs/root.h), from what this worker opened of it: a host
-    // directory (`root`, and what the guest sees of an immutable one) or a rootfs pack (`pack`,
-    // mapped at `pack_bytes`), and --upper's directory.
-    KernelRoot root_fs;
+    // What this worker opened of the guest's root: a host directory (`root`, and what the guest sees
+    // of an immutable one) or a rootfs pack (`pack`, mapped at `pack_bytes`, as `image`), and
+    // --upper's directory.
     DirFs root;
     KernelIndexFs root_index;
     int pack;
     void *pack_bytes;
     size_t pack_size;
+    KernelImageFs image;
     DirFs upper;
     KernelHostfs root_host, upper_host; // the two as the guest sees them (core/fs/hostfs.h)
     // -v: one host directory each, and what the guest sees of an immutable one.
@@ -398,6 +400,7 @@ static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *
 // what another process translated from the bytes before (x86_64.h, X86FileIdentity).
 static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64_t address, const uint64_t args[6]) {
     if ((args[2] & (PROT_EXEC | PROT_WRITE)) != PROT_EXEC || !host->ops->stat) return;
+    if (!worker.engine || !worker.engine->mapped_file) return;
     struct timespec now;
     KernelStat status;
     if (clock_gettime(CLOCK_REALTIME, &now) || host->ops->stat(host->metadata, &status)) return;
@@ -407,11 +410,14 @@ static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64
                             .mtime_sec = status.mtime.sec, .mtime_nsec = status.mtime.nsec,
                             .ctime_sec = status.ctime.sec, .ctime_nsec = status.ctime.nsec};
     uint64_t mask = guest_abi_x86_64.page_size - 1;
-    linux_shadow_mapped_file(self->engine, address, (args[1] + mask) & ~mask, args[5], &file);
+    if (worker.engine->mapped_file)
+        worker.engine->mapped_file(self->engine, address, (args[1] + mask) & ~mask, args[5], &file);
 }
 
 // mmap of open file `file` (args[4], its descriptor, unused here).
-static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, const uint64_t args[6]) {
+static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, const uint64_t given[6]) {
+    // The object's offset may be another than the file's (KernelFileOps.memory_object).
+    uint64_t args[6] = {given[0], given[1], given[2], given[3], given[4], given[5]};
     if (kernel_tmpfs_is_memfd(file)) return kernel_tmpfs_memfd_map(file, args, map_memfd, &self->space);
     // A file of a rootfs pack (core/fs/imagefs.h): its bytes, which never change, are copied.
     const void *bytes;
@@ -430,7 +436,7 @@ static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, c
         int64_t handle;
         uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
         uint64_t capacity, identity;
-        int error = file->ops->memory_object(file->metadata, end, &handle, &capacity, &identity);
+        int error = file->ops->memory_object(file->metadata, end, &args[5], &handle, &capacity, &identity);
         if (error) return error;
         source.host_file = handle;
         source.object = kernel_object_tmpfs_key(identity);
@@ -771,11 +777,12 @@ static int64_t start_thread(WorkerThread *child) {
 // The process ends: what it holds of the instance's tmpfs goes first (a host exit closes no guest
 // file).
 static _Noreturn void exit_process(WorkerProcess *self, int status) {
+    gdb_rsp_on_exit(&self->process, (status & 0xff) << 8); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
     // The instance ends with its first process (host/linux/broker.h): what it shared is complete now.
     if (self->process.pid == 1) linux_shadow_share_keep();
     // The in-process broker's name goes with the host process (the broker process removes its own).
     posix_control_release(&worker.control_name);
-    kernel_builtin_exit(&worker.vfs);
+    kernel_builtin_exit(&worker.mounts.vfs);
     kernel_tmpfs_rights_exit(&worker.instance.instance);
     host_leak_check(); // a leak-checking build's report (host/linux/leak_check.h)
     _exit(status);
@@ -1037,7 +1044,8 @@ static const KernelThreadHost thread_host = {.inprocess = &worker.inprocess,
                                              .thread_exit = thread_exit,
                                              .process_exit = process_exit,
                                              .process_dies = process_dies,
-                                             .vfork_end = vfork_end};
+                                             .vfork_end = vfork_end,
+                                             .dying = gdb_rsp_on_exit};
 
 // A window of the kind the first process has (--debug window), for `self`. 0 or a negative errno.
 static int open_window(WorkerProcess *self) {
@@ -1164,69 +1172,73 @@ static void end_alone_process(WorkerProcess *self) {
 // (core/fs/procfs.c).
 static void set_process_info(WorkerProcess *self) {
     if (worker.multi && &self->process != worker.inprocess_storage.set.root) return;
-    kernel_program_show(&worker.vfs, &self->current_program.program);
+    kernel_program_show(&worker.mounts.vfs, &self->current_program.program);
 }
 
-// execve (HostTask.execve: path, argv, envp). Everything that can fail is checked before the other
-// threads end (kernel_exec_end_threads) and the old program is unmapped; after that, the new
-// program starts on this thread and the call does not return. A vfork child is alone in the
-// process it becomes. When another thread's execve ends this one meanwhile, the dispatcher ends
-// it as the call returns.
-static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
+// execve (HostTask.execve: path, argv, envp), in the phases of refactor/35-exec-phases.md.
+// execve is core's (core/task/execve.h); the worker says how a vfork child's program starts
+// elsewhere and how the image is replaced.
+
+// KernelExecHost.start_elsewhere: in a new guest process of this host process when it runs
+// several; else a clean worker of the zygote's runs it; or, with a descriptor that cannot travel to
+// one, a host fork of this worker, which this thread then is.
+static int exec_elsewhere(void *context, KernelTask *task, KernelProgram *program, KernelFiles **files,
+                          int64_t *result) {
+    (void)context;
+    if (worker.multi) {
+        LinuxPreparedProgram prepared = {.program = *program};
+        *program = (KernelProgram){0};
+        *result = exec_inprocess(task, &prepared);
+        return 1;
+    }
+    int64_t started = kernel_exec_record_start(task, program, &host_file_handoff, KERNEL_HANDOFF_EVERY);
+    if (started >= 0) {
+        *result = finish_vfork(task, started);
+        return 1;
+    }
+    int32_t child = task->process->pid;
+    KernelItimerState real; // which execve keeps, and the host's fork does not (kernel_signal_on_fork)
+    kernel_timers_export_real(task->process, &real);
+    pid_t pid = fork_child(task, child, 0);
+    if (pid) {
+        *result = pid < 0 ? -errno : finish_vfork(task, pid);
+        return 1;
+    }
+    become_child_process(task, child);
+    kernel_timers_import_real(task->process, &real);
+    *files = task->process->files;
+    return 0;
+}
+
+// KernelExecHost.replace: the engine forgets the old program's code, the address space its
+// mappings, and the new program is installed in it.
+static int exec_replace(void *context, KernelTask *task, KernelProgram *program) {
+    (void)context;
     LinuxGuestThread *thread = &task_thread(task)->guest;
     WorkerProcess *self = worker_process(task->process);
-    LinuxPreparedProgram prepared = {0};
-    KernelFiles *files = task->process->files;
-    int error = kernel_exec_copy(files, &self->space.memory, args[0], args[1], args[2], &prepared.program.exec);
-    if (!error) error = kernel_program_prepare(files, GUEST_X86_64, &prepared.program);
-    if (!error && kernel_vfork_active(task->process) && worker.multi) return exec_inprocess(task, &prepared);
-    if (!error && kernel_vfork_active(task->process)) {
-        // The vfork child becomes a clean worker of the zygote's, which runs the new program; or,
-        // with a descriptor that cannot travel to one, a host fork of this worker that runs it.
-        int64_t started = kernel_exec_record_start(task, &prepared.program, &host_file_handoff, KERNEL_HANDOFF_EVERY);
-        if (started >= 0) {
-            linux_program_release(&prepared);
-            return finish_vfork(task, started);
-        }
-        int32_t child = task->process->pid;
-        KernelItimerState real; // which execve keeps, and the host's fork does not (kernel_signal_on_fork)
-        kernel_timers_export_real(task->process, &real);
-        pid_t pid = fork_child(task, child, 0);
-        if (pid < 0) error = -errno;
-        else if (pid) {
-            linux_program_release(&prepared);
-            return finish_vfork(task, pid);
-        } else {
-            become_child_process(task, child);
-            kernel_timers_import_real(task->process, &real);
-        }
-    }
-    if (!error && !kernel_vfork_active(task->process)) error = kernel_exec_end_threads(task);
-    if (error) {
-        linux_program_release(&prepared);
-        return error;
-    }
-
-    kernel_process_exec(task, &prepared.program.exec);
     worker.engine->exec(self->engine);
     linux_memory_reset(&self->space);
-    guest_fd_close_on_exec(&self->files);
-    kernel_signal_on_exec(task);
     thread->guest_fs = 0;
     thread->clear_child_tid = 0;
     linux_program_release(&self->current_program);
-    self->current_program = prepared;
-    LinuxProgram program;
-    if (linux_program_install(&self->space, &worker.instance.instance, &self->current_program, &worker.cpu_aux,
-                              &program))
-        kernel_thread_die(&thread_host, task, SIGSEGV);
+    self->current_program = (LinuxPreparedProgram){.program = *program};
+    *program = (KernelProgram){0};
+    LinuxProgram start;
+    int error = linux_program_install(&self->space, &worker.instance.instance, &self->current_program, &worker.cpu_aux,
+                                      &start);
+    if (error) return error;
     set_process_info(self);
-    kernel_lock_release(task);
-    worker.engine->enter(thread, &program);
-    abort(); // enter does not return
+    worker.engine->start(thread, &start, task->regs);
+    return 0;
 }
 
-// Ports the host may reach the guest's sockets at (-p), as docker -p takes them:
+static const KernelExecHost exec_host = {.start_elsewhere = exec_elsewhere, .replace = exec_replace};
+
+static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
+    return kernel_execve(task, task->process->files, task->process->memory, args, &exec_host, NULL);
+}
+
+// Ports the host may reach the guest's sockets at (-p):
 // "[ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]".
 static void publish_ports(const RunStrings *ports) {
     for (size_t i = 0; i < ports->count; ++i) {
@@ -1328,7 +1340,7 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
     if (call->number == 11 && result.value == 0 && !result.seccomp_blocked && !result.exited &&
         unmap_exits_thread(task->process->memory, call))
         result.exited = GUEST_EXIT_THREAD;
-    kernel_thread_syscall_end(&thread_host, task, call, result, 0);
+    kernel_thread_syscall_end(&thread_host, task, call, result);
 }
 
 // A safe point of the guest thread (LinuxEngineConfig.safe_point): its pending signals delivered,
@@ -1380,9 +1392,12 @@ static __attribute__((noinline)) _Noreturn void run_on_dispatch_stack(WorkerThre
     // thread waits likewise until its creator has listed it (start_child).
     kernel_lock_acquire(&thread->task, KSYS_LOCK_SIGNAL);
     kernel_lock_release(&thread->task);
-    if (program) worker.engine->enter(&thread->guest, program);
+    // A new program looks at what it is to take before its first instruction, as Linux's return to
+    // user mode does: its tracer's stop (kernel_ptrace_program_started), signals sent meanwhile.
+    if (program && kernel_signal_deliverable(&thread->task)) atomic_store(&thread->guest.interrupted, 1);
+    if (program) worker.engine->start(&thread->guest, program, NULL);
     worker.engine->resume(&thread->guest);
-    abort(); // enter and resume do not return
+    abort(); // resume does not return
 }
 
 // Runs `thread` on this host thread until the guest thread ends, then lets go of it: what the
@@ -1487,7 +1502,7 @@ static void give_serial_ports(const RunSpec *spec) {
         }
     }
     host_file_set_serials(&worker.serial);
-    worker.vfs.dev.serial = (KernelSerialDevices){.ports = worker.serial.ports, .open = open_serial, .context = &worker.serial};
+    worker.mounts.vfs.dev.serial = (KernelSerialDevices){.ports = worker.serial.ports, .open = open_serial, .context = &worker.serial};
 }
 
 
@@ -1533,9 +1548,10 @@ static KernelFsLayer open_directory(const RunMount *mount, const char *option, D
     return layer;
 }
 
-// Maps the rootfs pack --root names, read-only, for as long as the worker runs: its descriptor is
-// what the loader maps the pack's programs from (KernelImageFs.host_file).
-static void open_pack(const char *path, KernelRootSource *source) {
+// Maps the rootfs pack --root names, read-only, for as long as the worker runs, as the root's
+// layer (core/fs/imagefs.h): its descriptor is what the loader maps the pack's programs from
+// (KernelImageFs.host_file).
+static KernelFsLayer open_pack(const char *path) {
     struct stat status;
     worker.pack = open(path, O_RDONLY | O_CLOEXEC);
     if (worker.pack < 0 || fstat(worker.pack, &status) || !S_ISREG(status.st_mode) || !status.st_size)
@@ -1543,29 +1559,36 @@ static void open_pack(const char *path, KernelRootSource *source) {
     worker.pack_size = (size_t)status.st_size;
     worker.pack_bytes = mmap(NULL, worker.pack_size, PROT_READ, MAP_PRIVATE, worker.pack, 0);
     if (worker.pack_bytes == MAP_FAILED) fail_setting("--root", "cannot map the rootfs pack");
-    source->pack = worker.pack_bytes;
-    source->pack_size = worker.pack_size;
-    source->pack_file = worker.pack;
+    if (kernel_imagefs_init(&worker.image, worker.pack_bytes, worker.pack_size)) fail_setting("--root", "not a rootfs pack");
+    worker.image.host_file = worker.pack;
+    return (KernelFsLayer){kernel_indexfs_ops_of(&worker.image.index), &worker.image.index, kernel_imagefs_root(&worker.image)};
 }
 
-// The root (core/fs/root.h) and the root's own file systems: what the guest sees at "/".
-static unsigned mount_root(const RunSpec *spec, KernelFiles *files) {
-    KernelRootSource source = {.pack_file = -1};
-    unsigned flags = 0;
+// The guest's mount table (core/fs/mount_plan.h): its root (a host directory, a rootfs pack, or
+// nothing), --upper over it, the -v directories, and the host's /dev below the kernel's.
+static void mount_file_systems(WorkerProcess *self) {
+    const RunSpec *spec = worker.spec;
+    KernelFiles *files = &self->kernel_files;
+    if (kernel_files_init(files, &self->files, GUEST_X86_64, &kernel_block_hooks))
+        fail("cannot allocate the filesystem context");
+    KernelMountPlan plan = {0};
     switch (spec->root_kind) {
     case RUN_ROOT_DIRECTORY:
-        source.kind = KERNEL_ROOT_DIRECTORY;
-        source.directory = open_directory(&spec->root, "--root", &worker.root, &worker.root_host, &worker.root_index, &flags);
-        source.directory_read_only = (flags & KERNEL_MOUNT_READ_ONLY) != 0;
+        plan.root = open_directory(&spec->root, "--root", &worker.root, &worker.root_host, &worker.root_index,
+                                   &plan.root_flags);
+        plan.root_is_host = 1;
         break;
     case RUN_ROOT_PACK:
-        source.kind = KERNEL_ROOT_PACK;
-        source.pack_alone = spec->root.read_only;
-        open_pack(spec->root.host, &source);
+        // The pack is never written: its changes go to --upper, or to a tmpfs of the instance's but
+        // with :ro, where the pack alone is the root.
+        plan.root = open_pack(spec->root.host);
+        plan.root_flags = KERNEL_MOUNT_READ_ONLY;
+        if (!spec->root.read_only) plan.upper = KERNEL_MOUNT_UPPER_TMPFS;
         break;
-    default: source.kind = KERNEL_ROOT_EMPTY; break; // run_spec_check let only the empty root through
+    default: // the empty root (run_spec_check let only that through): a tmpfs of the instance's
+        plan.upper = KERNEL_MOUNT_UPPER_TMPFS;
+        break;
     }
-    KernelFsLayer changes;
     if (spec->upper) {
         if (dir_fs_init(&worker.upper, spec->upper, &kernel_block_hooks))
             fail_setting("--upper", "cannot open the host directory");
@@ -1573,53 +1596,32 @@ static unsigned mount_root(const RunSpec *spec, KernelFiles *files) {
         worker.upper.cache = KERNEL_FS_CACHE_TRUST;
         kernel_hostfs_init(&worker.upper_host, &dir_fs_hostfs, &worker.upper, dir_fs_root(&worker.upper),
                            &worker.instance.instance, &kernel_block_hooks);
-        changes = (KernelFsLayer){kernel_hostfs_ops(&worker.upper_host), &worker.upper_host, dir_fs_root(&worker.upper)};
-        source.upper = &changes;
+        plan.upper = KERNEL_MOUNT_UPPER_DIR;
+        plan.upper_dir = (KernelFsLayer){kernel_hostfs_ops(&worker.upper_host), &worker.upper_host,
+                                         dir_fs_root(&worker.upper)};
     }
-    int error;
-    if (!kernel_root_mount(&worker.root_fs, &source, files, &error))
-        fail_setting(source.kind == KERNEL_ROOT_PACK ? "--root" : spec->upper ? "--upper" : "--root",
-                     source.kind == KERNEL_ROOT_PACK && (error == -LINUX_ENOEXEC || error == -LINUX_EINVAL)
-                         ? "not a rootfs pack"
-                         : "cannot mount the root file system");
-    if (kernel_root_join(&worker.root_fs, &worker.instance.instance)) fail("cannot share the root file system");
-    return kernel_root_builtins(source.kind);
-}
-
-static void mount_file_systems(WorkerProcess *self) {
-    const RunSpec *spec = worker.spec;
-    KernelFiles *files = &self->kernel_files;
-    if (kernel_files_init(files, &self->files, GUEST_X86_64, &kernel_block_hooks))
-        fail("cannot allocate the filesystem context");
-    unsigned flags;
-    unsigned builtins = mount_root(spec, files);
     worker.volumes = spec->mount_count ? calloc(spec->mount_count, sizeof(*worker.volumes)) : NULL;
-    if (spec->mount_count && !worker.volumes) fail("cannot allocate the mounts");
+    KernelMountPlanDir *dirs = spec->mount_count ? calloc(spec->mount_count, sizeof(*dirs)) : NULL;
+    if (spec->mount_count && (!worker.volumes || !dirs)) fail("cannot allocate the mounts");
     for (size_t i = 0; i < spec->mount_count; ++i) {
         const RunMount *mount = &spec->mounts[i];
         struct WorkerVolume *volume = &worker.volumes[i];
-        KernelFsLayer layer = open_directory(mount, "-v", &volume->directory, &volume->host, &volume->index, &flags);
-        if (!kernel_files_mount(files, mount->guest, layer.ops, layer.fs, layer.root, flags))
-            fail_setting("-v", "cannot mount the host directory at its guest path");
+        dirs[i].path = mount->guest;
+        dirs[i].layer = open_directory(mount, "-v", &volume->directory, &volume->host, &volume->index, &dirs[i].flags);
     }
-    kernel_builtin_init(&worker.vfs, GUEST_X86_64,
-                        KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE |
-                            KERNEL_BUILTIN_IDENTITY | builtins,
-                        &self->space.memory, &self->files, process_id, parent_process_id);
-    worker.vfs.proc.instance = &worker.instance.instance;
-    worker.vfs.dev.open_terminal = open_terminal;
-    give_serial_ports(spec);
-    if (kernel_builtin_mount(&worker.vfs, files)) fail("cannot mount the kernel's file systems");
-    // /dev/shm is the instance's: every process of it sees the same files.
-    if (kernel_builtin_join(&worker.vfs, &worker.instance.instance)) fail("cannot mount /dev/shm");
+    plan.dirs = dirs;
+    plan.dir_count = spec->mount_count;
+    // Below the kernel's /dev, the host's.
     if (dir_fs_init(&worker.devices, "/dev", &kernel_block_hooks)) fail("cannot open the host's /dev");
     worker.host_devices = (KernelMount){
         .prefix = "/dev", .ops = &dir_fs_ops, .fs = &worker.devices, .root = dir_fs_root(&worker.devices)};
-    for (unsigned i = 0; i < files->fs->mount_count; ++i) {
-        KernelMount *mount = &files->fs->mounts[i];
-        if (!strcmp(mount->prefix, "/")) mount->fallback = &worker.vfs.etc;
-        else if (!strcmp(mount->prefix, worker.host_devices.prefix)) mount->fallback = &worker.host_devices;
-    }
+    plan.devices = &worker.host_devices;
+    const KernelMountProcess process = {GUEST_X86_64, &self->space.memory, &self->files, process_id, parent_process_id};
+    const char *failed = kernel_mount_table_build(&worker.mounts, &plan, files, &process, &worker.instance.instance);
+    free(dirs);
+    if (failed) fail(failed);
+    worker.mounts.vfs.dev.open_terminal = open_terminal;
+    give_serial_ports(spec);
     // core/ applies the guest's umask to what the guest creates.
     umask(0);
     char directory[KERNEL_PATH_MAX];
@@ -1706,12 +1708,18 @@ static void configure_engine(KernelProcess *process, LinuxEngineConfig *config, 
     show_cpu(process);
 }
 
+// The engine: the shadow engine, or with --debug interp the IR's interpreter (refactor/37-ir.md).
+static const LinuxEngine *chosen_engine(void) {
+    return debug_option("interp") ? &linux_interp_engine : &linux_shadow_engine;
+}
+
 // Starts the engine, and its engine of the process's memory, before the guest does.
 static const LinuxEngine *start_engine(WorkerProcess *self, const LinuxEngineConfig *config) {
-    const char *error = linux_shadow_engine.init(config);
-    if (!error) error = linux_shadow_engine.open(&self->space, &self->engine);
+    const LinuxEngine *engine = chosen_engine();
+    const char *error = engine->init(config);
+    if (!error) error = engine->open(&self->space, &self->engine);
     if (error) fail(error);
-    return &linux_shadow_engine;
+    return engine;
 }
 
 // What the auxiliary vector, /proc/cpuinfo and the signal frames show of worker.cpu.
@@ -1719,7 +1727,7 @@ static void show_cpu(KernelProcess *process) {
     if (kernel_signal_set_cpu(process, &worker.cpu)) fail("the guest's CPU has no signal frame layout");
     guest_cpu_auxv(&worker.cpu, &worker.cpu_aux);
     guest_cpu_features_text(&worker.cpu, worker.cpu_features, sizeof(worker.cpu_features));
-    worker.vfs.proc.cpu_features = worker.cpu_features;
+    worker.mounts.vfs.proc.cpu_features = worker.cpu_features;
 }
 
 // ---- Snapshots (core/snapshot/snapshot.h, refactor/11-snapshot.md) ----------------------------------------
@@ -1775,7 +1783,7 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
         .process = &self->process, .files = &self->kernel_files, .memory = &space,
         .brk_start = self->space.brk_start, .brk = self->space.brk, .cpu = &worker.cpu,
         .isa = &guest_isa, .same_cpu_only = same_cpu,
-        .proc = &worker.vfs.proc, .untouched = untouched_pages, .host = self, .thread_state = thread_state};
+        .proc = &worker.mounts.vfs.proc, .untouched = untouched_pages, .host = self, .thread_state = thread_state};
     SnapshotWriter writer;
     snapshot_writer_init(&writer, emit, context);
     kernel_snapshot_freeze(control_task);
@@ -1912,7 +1920,7 @@ static void *control_client_main(void *argument) {
 static void *control_listen_main(void *argument) {
     WorkerProcess *self = argument;
     for (;;) {
-        int fd = accept4(worker.control_name.listener, NULL, NULL, SOCK_CLOEXEC);
+        int fd = posix_control_accept(worker.control_name.listener);
         if (fd < 0) {
             if (errno == EINTR || errno == ECONNABORTED || errno == EAGAIN) continue;
             if (errno != EMFILE && errno != ENFILE) return NULL;
@@ -1997,7 +2005,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, X86InsnPolic
     if (guest_cpu_host(GUEST_X86_64, &host)) fail("cannot read the host CPU's features");
     MmSpace space = linux_memory_view(&self->space);
     KernelSnapshotRestore restore = {
-        .process = &self->process, .files = &self->kernel_files, .memory = &space, .proc = &worker.vfs.proc,
+        .process = &self->process, .files = &self->kernel_files, .memory = &space, .proc = &worker.mounts.vfs.proc,
         .epolls = host_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host,
         .translator = &x86_isa_translator,
         .host_kinds = host_file_snapshot_kinds,
@@ -2165,14 +2173,14 @@ const DebugOptionInfo linux_worker_debug_options[] = {
 };
 
 const DebugOptionInfo *const instance_debug_options[] = {
-    x86_shadow_debug_options, linux_shadow_debug_options, linux_syscall_filter_debug_options,
+    x86_shadow_debug_options, gdb_rsp_debug_options, linux_shadow_debug_options, linux_interp_debug_options, linux_syscall_filter_debug_options,
     host_file_debug_options,  linux_worker_debug_options, window_debug_options, NULL,
 };
 
 static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {
     .platform = "linux/amd64", .sandboxes = sandboxes, .empty_root = true, .pack_root = true, .cache_policy = true,
-    .publish = true, .detach = true,
+    .publish = true, .names = true, .detach = true,
     .exec = true, .serial = true, .snapshot = true,
 };
 
@@ -2204,7 +2212,7 @@ int instance_run(const RunSpec *spec) {
     }
     int restore = spec->restore != NULL;
     worker.spec = spec;
-    linux_trace_set_mask(linux_trace_parse_env(run_spec_trace(spec)));
+    linux_trace_set_mask(linux_trace_parse(run_spec_trace(spec)));
     // Who the guest's first process is (--user), and whether execve honors set-ID bits; a restore
     // takes both from its snapshot instead (kernel_cred_adopt).
     if (kernel_identity_setup(spec->user, spec->allow_setuid ? "1" : NULL)) fail_setting("--user", "is not UID or UID:GID");
@@ -2280,7 +2288,8 @@ int instance_run(const RunSpec *spec) {
     char cache[KERNEL_PATH_MAX];
     const LinuxShadowShare share = {.cache_directory = translation_cache(spec, cache, sizeof(cache)),
                                     .root = spec->root.host};
-    if (!restore) linux_shadow_share_reserve(spec->argv.items[0], &share, &worker.instance.shared->code_share_area);
+    if (!restore && chosen_engine() == &linux_shadow_engine)
+        linux_shadow_share_reserve(spec->argv.items[0], &share, &worker.instance.shared->code_share_area);
     // Several guest processes in this host process need no clean workers: a vfork child's execve
     // starts its program here (exec_inprocess).
     const LinuxZygoteStart *started =

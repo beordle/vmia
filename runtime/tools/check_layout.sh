@@ -16,7 +16,10 @@
 #   5. the directories of tracked and addable runtime files are listed in layout_rules.txt ("top"),
 #      and no tracked or addable file is an ELF, Mach-O or PE executable;
 #   6. worker/ holds no table of the host's interfaces for core/ (Host, HostThread, HostProc,
-#      HostAsync, KernelFsOps, KernelFileOps, KernelBrokerHost): those are host/<os>/'s.
+#      HostAsync, KernelFsOps, KernelFileOps, KernelBrokerHost): those are host/<os>/'s;
+#   7. every variable of the caller's environment read in runtime/ (getenv, secure_getenv, _wgetenv,
+#      GetEnvironmentVariable) is listed in tools/environment_known.txt, and every line there still
+#      has its call: settings come from the command line (refactor/31-cli.md, section 3).
 #
 # The separate desktop and checkpoint builds use runtime/legacy and tests/legacy.
 #
@@ -178,6 +181,25 @@ while read -r line; do
     printf 'check_layout: %s: a table of the host'"'"'s interfaces belongs in host/<os>/\n' "$line" >&2
     status=1
 done <"$tmp/worker-tables"
+
+# 7: the caller's environment. A call is "FILE VARIABLE", VARIABLE * when the name is not a literal.
+grep -noE '\b(getenv|secure_getenv|_wgetenv|GetEnvironmentVariable[AW]?)[[:space:]]*\([[:space:]]*(L?"[A-Za-z0-9_]+"|[A-Za-z_][^,)]*)' \
+        $(grep -v '^third_party/' "$tmp/sources") 2>/dev/null |
+    sed -E 's/^([^:]*):[0-9]+:[^(]*\([[:space:]]*L?"?([A-Za-z0-9_]*).*$/\1 \2/' |
+    awk '{ v = $2; if (v !~ /^[A-Z][A-Z0-9_]*$/) v = "*"; print $1, v }' | LC_ALL=C sort -u >"$tmp/environment"
+sed -e 's/#.*//' -e '/^[[:space:]]*$/d' tools/environment_known.txt | awk '{ print $1, $2 }' | LC_ALL=C sort -u \
+    >"$tmp/environment-known"
+LC_ALL=C comm -23 "$tmp/environment" "$tmp/environment-known" >"$tmp/environment-unlisted"
+while read -r file variable; do
+    printf 'check_layout: %s reads %s from the environment; settings come from the command line (tools/environment_known.txt)\n' \
+        "$file" "$variable" >&2
+    status=1
+done <"$tmp/environment-unlisted"
+LC_ALL=C comm -13 "$tmp/environment" "$tmp/environment-known" >"$tmp/environment-stale"
+while read -r file variable; do
+    printf 'check_layout: tools/environment_known.txt: %s no longer reads %s; remove the line\n' "$file" "$variable" >&2
+    status=1
+done <"$tmp/environment-stale"
 
 # 5: the directories of runtime/, and no executables. Empty directories and
 # those containing only ignored files aren't part of the source layout.

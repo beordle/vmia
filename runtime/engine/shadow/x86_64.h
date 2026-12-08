@@ -31,7 +31,7 @@
 // Darwin uses a pthread TSD slot. Linux uses a thread block with the same layout as Windows'
 // TEB (arch/x86_64/shadow_abi.h).
 
-#include "core/util/debug_options.h"
+#include "engine/shadow/switches.h"
 #include "../../arch/x86_64/insn_policy.h"
 #include "../../arch/window.h"
 #include "../../arch/x86_64/shadow_emit.h"
@@ -358,7 +358,10 @@ enum { X86_WRITE_RETRY = 1, X86_WRITE_REPLAYED = 2 };
 int x86_shadow_write_fault(X86ShadowSpace *engine, X86ThreadState *state, uint64_t address, GuestContext *regs,
                            const unsigned char (*xmm)[16]);
 // Sets up a thread's state to run in `engine`, starting at `rip` with stack `rsp`. dispatch_sp is
-// the host stack the engine's own code runs on for this thread; it must be 16-byte aligned.
+// the host stack the engine's own code runs on for this thread; it must be 16-byte aligned. A
+// state that is set up again (execve, a restore) keeps a safe point asked of it
+// (x86_shadow_request_safe_point): it is the host thread's, which another thread interrupted, not
+// the program's.
 void x86_shadow_thread_init(X86ShadowSpace *engine, X86ThreadState *state, void *dispatch_sp, uint64_t rip,
                             uint64_t rsp);
 // Guest memory [start, start + size) of `engine`, page aligned, is now a new private mapping of
@@ -512,8 +515,8 @@ typedef struct {
 } X86ShadowStats;
 
 // For a host with X86ShadowHost.pause_thread: brings each thread that is asked to stop at a safe
-// point (x86_shadow_request_safe_point) and runs translated code on toward it, DynamoRIO's way:
-// the thread is paused, and the exits of the block it is in are unlinked, so that it leaves the
+// point (x86_shadow_request_safe_point) and runs translated code on toward it: the
+// thread is paused, and the exits of the block it is in are unlinked, so that it leaves the
 // block for the engine, where it stops (and no thread links anything until it has). Returns how
 // many threads it could not divert where they were (between two blocks, or in code that changes,
 // whose blocks poll); the host calls it again for those, soon, with no lock held, until it returns
@@ -524,7 +527,6 @@ X86ShadowStats x86_shadow_stats(X86ShadowSpace *engine);
 // Writes the statistics as one line to stderr, starting with "vmia-x86-shadow: stats ".
 void x86_shadow_print_stats(X86ShadowSpace *engine);
 
-// The engine's debugging switches (core/util/debug_options.h).
-extern const DebugOptionInfo x86_shadow_debug_options[];
+// The engine's debugging switches are x86_shadow_debug_options (switches.h).
 
 #endif

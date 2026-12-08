@@ -4,7 +4,7 @@
 
 #include "host/posix/control.h"
 
-#include "core/errno_map.h"
+#include "host/posix/errno_map.h"
 #include "core/instance/launch.h"
 
 #include <errno.h>
@@ -15,11 +15,6 @@
 #include <unistd.h>
 
 extern char **environ;
-
-const char *instance_default_state_dir(char *buffer, size_t size) {
-    const char *home = getenv("HOME");
-    return home && *home == '/' && snprintf(buffer, size, "%s/.vmia", home) < (int)size ? buffer : NULL;
-}
 
 typedef struct {
     void (*each)(void *context, const InstanceListed *listed);

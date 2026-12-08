@@ -1,0 +1,55 @@
+#ifndef ELF_RUNTIME_CORE_HOST_GPU_H
+#define ELF_RUNTIME_CORE_HOST_GPU_H
+
+// What the virtio-gpu device (core/gpu/virtgpu.h; refactor/41-gpu.md) asks of a host: the commands
+// a virtio-gpu device's host side executes in a virtual machine monitor. A host that has a GPU for
+// its guests gives the instance one table (KernelGpu); its backend runs what the guest's driver
+// serialized (virgl's command streams) on the host's GPU. Contexts and resources are named by the
+// device's ids. Each call returns 0 or a negative Linux errno unless it says otherwise.
+
+#include <stddef.h>
+#include <stdint.h>
+
+// A box of a resource's level, in texels (layers in z for an array).
+typedef struct {
+    uint32_t x, y, z, w, h, d;
+} HostGpuBox;
+
+// A resource as the guest's driver describes it (drm_virtgpu_resource_create): Gallium's target,
+// format and bind flags, the size of level 0, and how many levels, layers and samples.
+typedef struct {
+    uint32_t target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags;
+} HostGpuResource;
+
+typedef struct HostGpu {
+    void *ctx;
+    // Capability set `index` (0, 1, ...): its id, highest version and size; -EINVAL past the last.
+    int (*capset_info)(void *ctx, uint32_t index, uint32_t *id, uint32_t *version, uint32_t *size);
+    // Capability set `id` of `version`, `size` bytes of it into `out` (what is past its own size zeroed).
+    int (*capset)(void *ctx, uint32_t id, uint32_t version, void *out, uint32_t size);
+    // A rendering context of the guest's (one per open file of the device that renders), `name` for
+    // the host's debugging.
+    int (*context_create)(void *ctx, uint32_t context, const char *name);
+    void (*context_destroy)(void *ctx, uint32_t context);
+    // A resource whose guest copy (its backing) is the `size` bytes at `backing`, memory of this
+    // process that stays valid until resource_destroy. The device keeps it coherent with the guest's
+    // mappings around transfers (core/host_memory.h).
+    int (*resource_create)(void *ctx, uint32_t resource, const HostGpuResource *info, void *backing, uint64_t size);
+    void (*resource_destroy)(void *ctx, uint32_t resource);
+    // Whether `context`'s commands may name `resource` (a resource is attached when one of the
+    // context's files has a handle of it).
+    void (*context_attach)(void *ctx, uint32_t context, uint32_t resource);
+    void (*context_detach)(void *ctx, uint32_t context, uint32_t resource);
+    // Copies `box` of level `level` between the resource and its backing (`to_host`: the backing's
+    // bytes to the resource), the backing's at `offset` with rows `stride` and layers `layer_stride`
+    // bytes apart (0: the resource's own).
+    int (*transfer)(void *ctx, uint32_t context, uint32_t resource, int to_host, uint32_t level, const HostGpuBox *box,
+                    uint64_t offset, uint32_t stride, uint32_t layer_stride);
+    // Runs `size` bytes of `context`'s commands, then fence `fence` (increasing for the device):
+    // retired once what came before it is done.
+    int (*submit)(void *ctx, uint32_t context, const void *commands, uint32_t size, uint64_t fence);
+    // The highest fence retired, after it looked for what retired since it was last asked.
+    uint64_t (*retired)(void *ctx);
+} HostGpu;
+
+#endif

@@ -3,7 +3,7 @@
 
 #include "check.h"
 
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/net/egress.h"
 #include "core/net/http_connect.h"
 #include "core/net/tunnel.h"
