@@ -75,7 +75,7 @@
 
 1. `host/linux/` 实现 `Host` 接口族。`HostClock`、`HostThread`、`HostNet`、`HostEvents` 大部分与 Darwin 共用 `host/posix/`；`HostMem` 用 `mmap`、`mprotect`、`madvise`；`HostProc` 用 `fork`、`waitpid`。
 2. 文件系统用 `host/posix/` 的目录文件系统：`KernelFsOps` 的每个函数是对 `openat`、`fstatat` 等的包装，根是一个目录 fd，用 `openat2` 的 `RESOLVE_IN_ROOT` 把解析限制在 rootfs 之内（内核低于 5.6 时退回逐级解析）。
-3. `worker/main.c`（阶段 5.3 产出）加上 Linux 的装配。不做沙箱和 launcher：Linux 宿主的用途是开发和验证，不是产品。这一点写进 `runtime/README.md`。
+3. `worker/main.c`（阶段 5.3 产出）加上 Linux 的装配。不做沙箱和 launcher：Linux 宿主当时的用途是开发和验证。（后来它成了与其他宿主同等的 `vmia`，见 [31-cli.md](31-cli.md)；它只跑可信程序。）这一点写进 `runtime/README.md`。
 4. `tests/elf-runtime/suite.py` 增加 `--backend linux-runtime`。
 5. CI 的 `check` 任务增加：在 Linux 上跑回归套件和 gVisor 测试。x86-64 的 CI 机器跑 x86-64 guest；aarch64 guest 需要 aarch64 的 CI 机器，没有的话只在本地跑。
 
@@ -213,6 +213,18 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 7. 不建进程的宿主上直接挂 `DirFs`，省掉每个文件操作的一次 socket 往返（性能）。
 8. Darwin worker 取 RunSpec 的 `--cpu`、`--insn-policy`、`-w`（macOS 也没有）。
 9. 进程内配置下剩下的语义缺口（22 号文档第 15.6.2 节）：宿主文件的 POSIX 记录锁（等 34-wasm.md 第 7 节的 park 合并后在它上面做），Windows 的每线程 CPU 时间原语；在 Linux 的窗口模式下修，iOS 上同样得到。
+
+## 6.5 Android 宿主（未做）
+
+宿主是一个普通的 ARM64 APK。Android 就是 Linux 内核，所以这个宿主最大限度复用 `host/linux/` 和 `host/posix/`：差别在 libc（Bionic）和应用受的约束，不在内核接口。下面几条都要在设备上确认：
+
+- **页大小。** 设备有 4 KiB 和 16 KiB 两种页，写监视和映射布局两种都要处理（与 macOS 的 16 KiB 页同一套做法）。
+- **seccomp。** 应用进程带系统强制的过滤器；worker 自己用到的宿主系统调用必须都在允许的集合里。
+- **SELinux 的应用域。** 不能 `execve` 应用可写目录里的文件，所以 worker 只能作为 APK 里的原生库加载，guest 程序由我们自己的装载器读入（今天已是如此）。
+- **可执行的匿名内存。** 要确认是否允许、W^X 下怎样发布翻译；不允许时走线程化层（[32-no-jit.md](32-no-jit.md)），与 iOS 相同。
+- **x18。** Android 的 AArch64 平台把 x18 留给影子调用栈。6.3 节为 Linux aarch64 列的 `-ffixed-x18` 在这里更严：worker 调用的 Bionic 和系统库也不能依赖 x18 的值被保留。
+- **建进程。** 应用进程能否 fork 出子进程决定 `create_processes` 的取值；不能时沿用 iOS 的进程内配置（6.4 节，[22-single-process.md](22-single-process.md)）。
+- **生命周期。** 后台的应用可能被系统回收：实例在进入后台时拍快照（[11-snapshot.md](11-snapshot.md)），回来时恢复。
 
 ## 本阶段完成后的状态
 
