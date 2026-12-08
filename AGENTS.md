@@ -34,6 +34,16 @@ mkdir /tmp/alpine && tar -xzf /tmp/alpine.tar.gz -C /tmp/alpine
 - Alpine's commands are symbolic links to `/bin/busybox`. If your sandbox's `tar` refuses to
   create links, call `/bin/busybox APPLET` directly, as above.
 
+### A shell in the browser
+
+```sh
+ZIG=.../ziglang/zig sh runtime/tools/build_web.sh /tmp/alpine /tmp/web   # vmia.wasm, rootfs.pack, the page
+node runtime/embed/web/serve.mjs /tmp/web                                # http://127.0.0.1:8080/
+```
+
+The page runs `vmia.wasm` in a Web Worker with a login shell on a terminal (xterm.js); any static
+web server will do. `runtime/refactor/39-terminals.md` section 6 says what it is and what was tried.
+
 ### Snapshot a running process and resume it
 
 ```sh
@@ -104,7 +114,7 @@ they point `images/default/rootfs` at `VMIA_TEST_ROOTFS`. On Windows the image i
 | macOS Apple Silicon | AArch64, and x86-64 through Rosetta | `runtime/build.sh`, `runtime/macos/build_cli.sh` (needs Xcode) | runs on a Mac only; from Linux it can be compiled, not run |
 | Windows x64 | x86-64 | `runtime/tools/build_windows.sh` (zig) | runs under wine from Linux; native Windows results are not recorded yet |
 | Windows ARM64 | AArch64 | `runtime/tools/build_windows.sh --arch aarch64` | links; has not been run |
-| WebAssembly (Node; a page later) | x86-64, on the IR interpreter | `runtime/tools/build_wasm.sh` (zig) writes `vmia.wasm`; `runtime/embed/js/node.mjs` runs it | runs here in Node: check V (`tests/wasm/run.sh`) runs `busybox sh -c 'ls / \| wc -l'` and a few more against the native answers; no x87 yet (floating point in musl's `printf` ends in SIGILL), not run in a browser (`runtime/refactor/34-wasm.md` section 13.1) |
+| WebAssembly (Node, a browser page) | x86-64, on the IR interpreter | `runtime/tools/build_wasm.sh` (zig) writes `vmia.wasm`; `runtime/embed/js/node.mjs` runs it; `runtime/tools/build_web.sh ROOTFS OUT` makes the page's static directory, `node runtime/embed/web/serve.mjs OUT` serves it | runs here in Node: check V (`tests/wasm/run.sh`) runs `busybox sh -c 'ls / \| wc -l'` and a few more against the native answers; the page runs a login shell on a terminal in headless Chromium (check H, `tests/web/run.sh`); Safari, Firefox and real devices not tried (`runtime/refactor/39-terminals.md` section 6) |
 | iOS (in an app) | AArch64 | check G (`ios-aarch64-worker`, a static library; `worker/ios_aarch64.h`) | compiles for aarch64-ios against zig's Darwin headers; has not been run, and needs the threaded tier to run on a device (`runtime/refactor/06-hosts.md` section 6.4) |
 
 Per-capability results: `tests/elf-runtime/BASELINE.md`. There is no Android host. macOS and iOS are one
@@ -129,6 +139,8 @@ those.
 | `cli/` | the `vmia` command: `command.c` parses the arguments into a `RunSpec` (`core/instance/run_spec.h`), the same on every host | know a host |
 | `display/` | the macOS Wayland compositor | be part of a worker |
 | `embed/js/` | the JavaScript embedder of `vmia.wasm`: `vmia.mjs` for any JavaScript host, `node.mjs` for Node | hold anything but loading the module and wiring its streams |
+| `embed/web/` | the browser page: `page.mjs` (the terminal, on the main thread), `worker.mjs` (vmia in a Web Worker), `serve.mjs` (a development server, Node only) | hold what `vmia.mjs` can do for every JavaScript host |
+| `third_party/` | code of others as published, with its license: a subset of SoftFloat 3e (`arch/x86_64`'s x87), xterm.js (the page's terminal; `xterm/UPSTREAM.txt` pins it) | be changed by hand |
 
 The command line is being made one program on every host (`runtime/refactor/31-cli.md`): the
 Linux and Windows builds are there; the macOS build still has its own launchers (`elfrun`,
@@ -151,6 +163,7 @@ sh tests/core/run.sh /tmp/unit               # core unit tests alone
 CC=gcc CFLAGS='-fsanitize=address,undefined -fno-sanitize-recover=all' \
   sh tests/core/run.sh /tmp/unit-asan        # the same under ASan, UBSan and LeakSanitizer
 sh runtime/tools/check_build.sh --only K     # leaks of the Linux worker: L's guests, LeakSanitizer build
+sh runtime/tools/check_build.sh --only H     # the browser page in headless Chromium (Playwright, when there)
 ```
 
 - Memory errors. The core unit tests run under AddressSanitizer (double frees, uses after free,

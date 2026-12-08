@@ -94,6 +94,47 @@ Linux 伪终端给的一样（`\r\n` 结尾，键入的回显）。
 原生宿主的 `-t` 不变：guest 用调用者自己的终端（宿主的行规程，`core/task/sys_process.h`
 "Terminals"），`--tty-size` 被忽略。
 
+## 6. 浏览器页面
+
+一个静态页面在浏览器里开一个登录 shell（`/bin/sh -l`，在 `/root`）。文件：
+
+| 文件 | 是什么 |
+| --- | --- |
+| `runtime/embed/web/index.html`、`page.mjs` | 主线程：终端（xterm.js）、一行状态；把按键、粘贴（xterm.js 的 `onData`，guest 要了就加括号粘贴）、窗口大小（`FitAddon` 加 `ResizeObserver`）发给 worker，把 guest 的字节写进终端 |
+| `runtime/embed/web/worker.mjs` | 专用 Web Worker：取 `vmia.wasm` 和 `rootfs.pack`（显示进度），经 `vmia.mjs` 运行 `vmia run -t -w /root rootfs /bin/sh -l`。vmia 不在主线程上跑，guest 再忙页面也不卡 |
+| `runtime/embed/js/vmia.mjs` | 和 Node 共用的嵌入方，没有页面专用的代码 |
+| `runtime/embed/web/serve.mjs` | 开发用的服务器，只用 Node：`application/wasm` 等类型，默认带 COOP/COEP（跨源隔离，`SharedArrayBuffer` 以后要用），`--no-isolation` 不带 |
+| `runtime/tools/build_web.sh ROOTFS OUT` | 把上面几样、xterm.js、`vmia.wasm` 和 ROOTFS 打成的 `rootfs.pack` 放进一个静态目录，任何 web 服务器都能直接服务 |
+| `tests/web/` | 检查 H：headless Chromium（Playwright，机器上有才跑） |
+
+页面现在不需要跨源隔离：模块是单线程的 M:1，不用 `SharedArrayBuffer`。两种都测（检查 H）。
+
+### 6.1 为什么用 xterm.js，放在哪里
+
+终端仿真器要处理 VT100/xterm 的控制序列、Unicode 宽度、选择和复制、粘贴、IME、可访问性，自己写
+一个是几千行的事，和 vmia 的核心价值无关。xterm.js 是浏览器里事实上的标准（VS Code 等用它），
+MIT 许可，ES 模块，不依赖别的包。
+
+- **版本**：`@xterm/xterm` 6.0.0、`@xterm/addon-fit` 0.11.0，固定在 `runtime/third_party/xterm/UPSTREAM.txt`，
+  里面有 npm 压缩包和每个文件的 SHA-256。
+- **许可证**：MIT，原文在 `LICENSE`（xterm）和 `LICENSE-addon-fit`，随页面一起发布（`vendor/xterm/`）。
+- **大小**：`xterm.mjs` 337 KiB（压缩前；gzip 后约 85 KiB），`xterm.css` 7 KiB，`addon-fit.mjs` 2 KiB。
+  相比 `vmia.wasm`（7.5 MiB）和 Alpine 的 `rootfs.pack`（8.8 MiB）可以忽略。
+- **不用 CDN**：页面离线、在内网、在任何静态服务器上都一样；版本不会在背后变；
+  不向第三方泄露谁打开了页面。
+- **新依赖**：只是页面的，不进任何 worker，不进 C 代码。Playwright 只是测试用的机器工具，不进仓库。
+
+### 6.2 检查 H
+
+`tests/web/run.sh` 构建静态目录，用 `serve.mjs` 服务两次（跨源隔离和不隔离），Playwright 驱动
+headless Chromium（视口 1000x620，`deviceScaleFactor` 1）：等提示符；`ls / | wc -l` 是 17；
+`printf '%.3f\n' 3.14159` 是 3.142；`tty` 是 `/dev/pts/0`；`sleep 10` 后 ^C 立刻回到提示符；
+经剪贴板事件粘贴一行；缩小窗口后 `stty size` 是终端的新大小；最后截图 `OUT/page.png`。
+没有 Node、`VMIA_TEST_ROOTFS`、Playwright 或它的 Chromium 时跳过。
+
+没验证：Safari、Firefox、手机和平板（触屏键盘、iOS 的 WKWebView），真正的 GPU 下的渲染，以及
+在公网上的加载时间（`rootfs.pack` 未压缩，靠服务器的 gzip）。
+
 ## 5. 没做的
 
 - 包模式（`TIOCPKT`）、`TIOCSTI`、`TIOCCONS`、`TIOCMGET` 这类 modem 线、`VDISCARD`、`VREPRINT`、
