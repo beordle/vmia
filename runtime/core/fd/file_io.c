@@ -62,13 +62,12 @@ int64_t guest_stream_rw(const GuestMemory *memory, GuestFdResource resource,
     TransferBuffer taken = take_buffer(count);
     unsigned char *buffer = taken.bytes;
     if (!buffer) return -LINUX_ENOMEM;
-    void *guest = guest_memory_data(memory, address.value);
-    if (writing) memcpy(buffer, guest, count);
+    if (writing) guest_memory_read(memory, address.value, buffer, count);
     int64_t result = transfer(context, resource, buffer, count, writing);
     if (!writing && result > 0) {
         size_t received = (size_t)result;
         if (guest_memory_prefix(memory, address, received, GUEST_WRITE) == received)
-            memcpy(guest, buffer, received);
+            guest_memory_write(memory, address.value, buffer, received);
         else
             result = -LINUX_EFAULT;
     }
@@ -93,7 +92,7 @@ int64_t guest_stream_writev(const GuestMemory *memory, GuestFdResource resource,
     for (size_t index = 0; index < count && used < total; ++index) {
         size_t available = total - used;
         size_t length = vectors[index].length < available ? (size_t)vectors[index].length : available;
-        if (length) memcpy(buffer + used, guest_memory_data(memory, vectors[index].base.value), length);
+        if (length) guest_memory_read(memory, vectors[index].base.value, buffer + used, length);
         used += length;
     }
     int64_t result = transfer(context, resource, buffer, used, 1);
@@ -105,7 +104,9 @@ int guest_read_held(const GuestMemory *memory, GuestFdResource resource, GuestAd
                     int64_t offset, int64_t *result) {
     if (!length || !resource.ops || !resource.ops->read_held || !guest_memory_plain_stores(memory)) return 0;
     size_t writable = guest_memory_prefix(memory, address, length, GUEST_WRITE);
-    if (!writable) return 0;
+    // Straight into guest memory only where it lies on the host in one piece; the caller's staged
+    // copy reads the rest whole.
+    if (!writable || guest_memory_piece(memory, address.value, writable) != writable) return 0;
     if (!resource.ops->read_held(resource.metadata, guest_memory_data(memory, address.value), writable, offset,
                                  result))
         return 0;

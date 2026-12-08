@@ -281,7 +281,7 @@ int guest_socket_fcntl(GuestFdResource resource, unsigned command, uint64_t valu
 
 static int read_value(const GuestSockets *sockets, uint64_t address, void *value, size_t size) {
     if (guest_memory_prefix(sockets->memory, (GuestAddress){address}, size, GUEST_READ) != size) return -14;
-    if (size) memcpy(value, guest_memory_data(sockets->memory, address), size);
+    if (size) guest_memory_read(sockets->memory, address, value, size);
     return 0;
 }
 
@@ -318,8 +318,8 @@ static int write_output(const GuestSockets *sockets, uint64_t buffer, uint64_t l
                         const void *bytes, uint32_t size) {
     uint32_t count = capacity < size ? capacity : size;
     if (!writable(sockets, length, sizeof(size)) || !writable(sockets, buffer, count)) return -14;
-    if (count) memcpy(guest_memory_data(sockets->memory, buffer), bytes, count);
-    memcpy(guest_memory_data(sockets->memory, length), &size, sizeof(size));
+    if (count) guest_memory_write(sockets->memory, buffer, bytes, count);
+    guest_memory_write(sockets->memory, length, &size, sizeof(size));
     return 0;
 }
 
@@ -3250,7 +3250,7 @@ static int64_t datagram(const GuestSockets *sockets, SocketObject *socket, const
     size_t staging_size = writing ? size : GUEST_STREAM_CHUNK;
     unsigned char *staged = kernel_call_alloc(staging_size ? staging_size : 1);
     if (!staged) return -12;
-    if (writing && size) memcpy(staged, guest_memory_data(sockets->memory, buffer.value), size);
+    if (writing && size) guest_memory_read(sockets->memory, buffer.value, staged, size);
     int64_t result = transfer_packet(sockets, socket, staged, staging_size, &peer, &peer_size,
                                      (unsigned)flags, writing, NULL);
     if (!writing && result >= 0) {
@@ -3262,7 +3262,7 @@ static int64_t datagram(const GuestSockets *sockets, SocketObject *socket, const
             if (error) result = error;
         }
         if (result >= 0) {
-            if (count) memcpy(guest_memory_data(sockets->memory, buffer.value), staged, count);
+            if (count) guest_memory_write(sockets->memory, buffer.value, staged, count);
             if (!(flags & LINUX_MSG_TRUNC)) result = (int64_t)count;
         }
     }
@@ -3303,9 +3303,8 @@ static void append_socket_control(const GuestSockets *sockets, GuestSocketContro
     // Linux reports the consumed data even if copying ancillary bytes to the guest faults.
     if (!writable(sockets, address, copied)) return;
     GuestSocketControlHeader header = {.length = copied, .level = level, .type = type};
-    unsigned char *output = guest_memory_data(sockets->memory, address);
-    memcpy(output, &header, sizeof(header));
-    memcpy(output + sizeof(header), value, copied - sizeof(header));
+    guest_memory_write(sockets->memory, address, &header, sizeof(header));
+    guest_memory_write(sockets->memory, address + sizeof(header), value, copied - sizeof(header));
     size_t aligned = (length + 7) & ~(size_t)7;
     uint64_t used = control->available < aligned ? control->available : aligned;
     control->used += used;
@@ -3394,7 +3393,7 @@ static int64_t inet_socket_message(const GuestSockets *sockets, SocketObject *so
         size_t offset = 0;
         for (size_t i = 0; i < count; ++i) {
             size_t length = (size_t)vectors[i].length;
-            if (length) memcpy(staged + offset, guest_memory_data(sockets->memory, vectors[i].base.value), length);
+            if (length) guest_memory_read(sockets->memory, vectors[i].base.value, staged + offset, length);
             offset += length;
         }
     }
@@ -3422,7 +3421,7 @@ static int64_t inet_socket_message(const GuestSockets *sockets, SocketObject *so
             size_t length = (size_t)vectors[i].length;
             if (length > received - offset) length = received - offset;
             if (!writable(sockets, vectors[i].base.value, length)) result = -14;
-            else if (length) memcpy(guest_memory_data(sockets->memory, vectors[i].base.value), staged + offset, length);
+            else if (length) guest_memory_write(sockets->memory, vectors[i].base.value, staged + offset, length);
             offset += length;
         }
         if (result >= 0 && packet && message.name && peer_size) {
@@ -3446,12 +3445,9 @@ static int64_t inet_socket_message(const GuestSockets *sockets, SocketObject *so
             if (inq >= 0) append_socket_control(sockets, &control, LINUX_TCP, LINUX_TCP_INQ, &inq, sizeof(inq));
             uint32_t no_name = 0;
             if (packet ? !message.name || !peer_size : message.name != 0)
-                memcpy(guest_memory_data(sockets->memory, address + offsetof(GuestSocketMessage, name_length)),
-                       &no_name, sizeof(no_name));
-            memcpy(guest_memory_data(sockets->memory, address + offsetof(GuestSocketMessage, control_length)),
-                   &control.used, sizeof(control.used));
-            memcpy(guest_memory_data(sockets->memory, address + offsetof(GuestSocketMessage, flags)),
-                   &control.flags, sizeof(control.flags));
+                guest_memory_write(sockets->memory, address + offsetof(GuestSocketMessage, name_length), &no_name, sizeof(no_name));
+            guest_memory_write(sockets->memory, address + offsetof(GuestSocketMessage, control_length), &control.used, sizeof(control.used));
+            guest_memory_write(sockets->memory, address + offsetof(GuestSocketMessage, flags), &control.flags, sizeof(control.flags));
             if (info) info->received_flags = control.flags;
             if (!packet || !(flags & LINUX_MSG_TRUNC)) result = (int64_t)received;
         }
@@ -5643,8 +5639,17 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
             int err = read_value(sockets, args[4], addr, alen);
             if (err) return err;
         }
-        return ops->sendto(resource.metadata, guest_memory_data(sockets->memory, args[1]),
-                           len, (uint32_t)args[3], args[4] ? addr : NULL, alen);
+        // The payload where it lies on the host in one piece, else gathered first.
+        const void *payload = guest_memory_span(sockets->memory, args[1], len);
+        void *gathered = NULL;
+        if (!payload) {
+            if (!(gathered = malloc(len))) return -LINUX_ENOMEM;
+            guest_memory_read(sockets->memory, args[1], gathered, len);
+            payload = gathered;
+        }
+        int64_t sent = ops->sendto(resource.metadata, payload, len, (uint32_t)args[3], args[4] ? addr : NULL, alen);
+        free(gathered);
+        return sent;
     }
     case GUEST_RECVFROM: {
         if (!ops->recvfrom) return -LINUX_EOPNOTSUPP;
@@ -5658,9 +5663,13 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
         }
         unsigned char addr[128];
         uint32_t out_alen = cap;
-        int64_t n = ops->recvfrom(resource.metadata, guest_memory_data(sockets->memory, args[1]),
-                                  len, (uint32_t)args[3], args[4] ? addr : NULL,
+        // Into guest memory where it lies on the host in one piece, else received apart and scattered.
+        void *into = guest_memory_span(sockets->memory, args[1], len), *apart = NULL;
+        if (!into && !(into = apart = malloc(len ? len : 1))) return -LINUX_ENOMEM;
+        int64_t n = ops->recvfrom(resource.metadata, into, len, (uint32_t)args[3], args[4] ? addr : NULL,
                                   args[4] ? &out_alen : NULL);
+        if (apart && n > 0) guest_memory_write(sockets->memory, args[1], apart, (size_t)n);
+        free(apart);
         if (n >= 0 && args[4]) {
             int err = write_output(sockets, args[4], args[5], cap, addr, out_alen);
             if (err) return err;
@@ -5711,7 +5720,7 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
         if (writing) {
             size_t off = 0;
             for (size_t i = 0; i < msg.vector_count; ++i) {
-                if (vecs[i].length) memcpy(tmp + off, guest_memory_data(sockets->memory, vecs[i].base.value), (size_t)vecs[i].length);
+                if (vecs[i].length) guest_memory_read(sockets->memory, vecs[i].base.value, tmp + off, (size_t)vecs[i].length);
                 off += (size_t)vecs[i].length;
             }
             int64_t r = ops->sendto(resource.metadata, tmp, total, (uint32_t)args[2],
@@ -5733,7 +5742,7 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
             for (size_t i = 0; i < msg.vector_count && off < got; ++i) {
                 size_t chunk = (size_t)vecs[i].length;
                 if (chunk > got - off) chunk = got - off;
-                if (chunk) memcpy(guest_memory_data(sockets->memory, vecs[i].base.value), tmp + off, chunk);
+                if (chunk) guest_memory_write(sockets->memory, vecs[i].base.value, tmp + off, chunk);
                 off += chunk;
             }
             if (msg.name) {
@@ -5748,11 +5757,11 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
                     sizeof(header) + 12u, LINUX_SOL_SOCKET, 2 /* SCM_CREDENTIALS */};
                 memcpy(credentials, &header, sizeof(header));
                 memcpy(credentials + sizeof(header), &pid, sizeof(pid));
-                memcpy(guest_memory_data(sockets->memory, msg.control), credentials, sizeof(credentials));
+                guest_memory_write(sockets->memory, msg.control, credentials, sizeof(credentials));
                 control_size = sizeof(credentials);
             } else if (kernel_credentials) out_flags |= 8u; // MSG_CTRUNC
-            memcpy(guest_memory_data(sockets->memory, args[1] + offsetof(GuestSocketMessage, control_length)), &control_size, 8);
-            memcpy(guest_memory_data(sockets->memory, args[1] + offsetof(GuestSocketMessage, flags)), &out_flags, 4);
+            guest_memory_write(sockets->memory, args[1] + offsetof(GuestSocketMessage, control_length), &control_size, 8);
+            guest_memory_write(sockets->memory, args[1] + offsetof(GuestSocketMessage, flags), &out_flags, 4);
         }
         kernel_call_free(tmp);
         return n;

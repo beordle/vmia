@@ -16,6 +16,8 @@
 //                              helper number `id` (IrGuest.helpers) as the interpreter does
 //             "vmia" "op"      (i32 opcode, i64 a, i64 b, i64 c) -> i64: an IR operation the back end
 //                              leaves to ir_ops.h (128-by-64-bit division beyond its fast paths)
+//             "vmia" "access"  (i32 context, i64 address, i32 size) -> i32: an access the window's
+//                              tables do not allow at once, by its pages (ir_wasm_access)
 //   functions one per block, of type IrWasmBlockFn: (i32 context, i32 fuel) -> i32
 //   elements  the blocks, into the table at base (instantiation puts them there; nothing exported)
 //
@@ -26,10 +28,15 @@
 //     fuel left goes into the context as the block leaves (IrWasmContext.fuel).
 //   - State: every GET is a load from the state and every PUT a store, in the IR's order, so that
 //     wherever the block leaves the state is precise (ir.h).
-//   - Memory: an access of n bytes at guest address a is at host address base + a when a + n is at
-//     most `limit` (IrWasmContext), else it faults (IR_FAULT_MAPERR); IR_MEM_ALIGNED's misalignment
-//     faults first (IR_FAULT_GENERAL). An access happens whole or not at all. As the interpreter's
-//     direct path with every other address unmapped.
+//   - Memory: guest memory is a paged window (arch/window.h) of chunks of 2^IR_WASM_CHUNK_SHIFT bytes
+//     and 2^32 bytes of guest address space, whose tables the context names. An access of n bytes at
+//     guest address a reads the load table (a write, or a read-modify-write, the store table) at
+//     a >> IR_WASM_CHUNK_SHIFT; where that entry is not 0, a is below 2^32 and the access stays in the
+//     chunk, it is at the entry + (a & mask). Else the import "access" says where (ir_wasm_access),
+//     or that it faults (IR_FAULT_MAPERR): the caller then runs the instruction again in the
+//     interpreter, which says which fault it is, if any (an access across chunks is none).
+//     IR_MEM_ALIGNED's misalignment faults first (IR_FAULT_GENERAL). An access happens whole or not
+//     at all.
 //   - Leaving: the guest's program counter goes into the state (IrGuest.pc_offset) and how the block
 //     left into the context's exit (IrWasmContext.exit, as IrExit says it), then the block returns
 //     the exit's kind. A jump to a block of the same module is a tail call (return_call) instead;
@@ -46,7 +53,9 @@
 #include <stdint.h>
 
 enum {
-    IR_WASM_ABI = 2,             // this contract's version: part of every fingerprint of the back end's code
+    IR_WASM_ABI = 3,             // this contract's version: part of every fingerprint of the back end's code
+    IR_WASM_CHUNK_SHIFT = 16,    // the paged window's chunk (wasm.h, "Memory")
+    IR_WASM_ACCESS_STORE = 1 << 30, // in the import "access"'s size: a write (or read-modify-write)
     IR_WASM_MODULE_BLOCKS = 2048, // the most blocks a module holds (refactor/39-aot.md, section 3)
 };
 
@@ -55,8 +64,9 @@ enum {
 // leaves.
 typedef struct IrWasmContext {
     uint32_t state;     // the guest state's address
-    uint32_t base;      // the host address of guest address 0
-    uint64_t limit;     // guest addresses below it are in the window
+    uint32_t load;      // the paged window's load table's address (arch/window.h)
+    uint32_t store;     // its store table's
+    uint32_t window;    // the window's (a GuestWindow), for ir_wasm_access
     uint32_t jumps;     // the jump cache's address: jump_mask + 1 IrWasmJump
     uint32_t jump_mask; // a power of two less one
     int32_t fuel;       // written as a block leaves: the fuel it had left (blocks not run)
@@ -99,6 +109,11 @@ typedef uint32_t (*IrWasmBlockFn)(IrWasmContext *context, int32_t fuel);
 // The import "vmia" "op": what an IR back end leaves to the IR's definitions (ir_ops.h). Returns
 // the operation's value, as the interpreter computes it.
 uint64_t ir_wasm_op(uint32_t opcode, uint64_t a, uint64_t b, uint64_t c);
+
+// The import "vmia" "access": the host address of an access of `size` bytes (with
+// IR_WASM_ACCESS_STORE, a write) at guest address `address` that the pages of the context's window
+// allow (guest_window_paged_access), or 0. In the module's memory: a context is wasm32's.
+uint32_t ir_wasm_access(const IrWasmContext *context, uint64_t address, uint32_t size);
 
 // The exit a block wrote into `context` as an IrExit, the state's program counter `pc`.
 void ir_wasm_exit(const IrWasmContext *context, uint64_t pc, IrExit *exit);

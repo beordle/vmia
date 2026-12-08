@@ -14,13 +14,31 @@ void ir_interp_destroy(IrInterp *in) {
     memset(in, 0, sizeof *in);
 }
 
-static void *direct(const IrMemory *mem, uint64_t addr, unsigned size) {
+// A paged window's host address of an access its table (load or store) allows, else what its
+// pages allow (arch/window.h), else NULL.
+static inline void *paged_direct(const GuestWindow *w, const uintptr_t *table, uint64_t addr, unsigned size,
+                                 unsigned need) {
+    uint64_t chunk = addr >> w->shift, mask = (UINT64_C(1) << w->shift) - 1;
+    if (addr < w->size) {
+        uintptr_t slot = table[chunk];
+        if (slot && (addr & mask) <= mask + 1 - size) return (void *)(slot + (uintptr_t)(addr & mask));
+    }
+    return (void *)guest_window_paged_access(w, addr, size, need);
+}
+
+// The direct path's host address of `size` bytes at `addr`, for a read (or, `write`, a write too),
+// or NULL.
+static void *direct(const IrMemory *mem, uint64_t addr, unsigned size, int write) {
+    if (mem->paged)
+        return write ? paged_direct(mem->paged, mem->paged->store, addr, size,
+                                    GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE)
+                     : paged_direct(mem->paged, mem->paged->load, addr, size, GUEST_WINDOW_PAGE_READ);
     if (addr < mem->limit && mem->limit - addr >= size) return (void *)(uintptr_t)(addr + mem->delta);
     return NULL;
 }
 
 static int mem_read(const IrMemory *mem, uint64_t addr, unsigned char *out, unsigned size) {
-    void *p = direct(mem, addr, size);
+    void *p = direct(mem, addr, size, 0);
     if (p) {
         memcpy(out, p, size);
         return 0;
@@ -29,7 +47,11 @@ static int mem_read(const IrMemory *mem, uint64_t addr, unsigned char *out, unsi
 }
 
 static int mem_write(const IrMemory *mem, uint64_t addr, const unsigned char *in, unsigned size) {
-    unsigned char *p = direct(mem, addr, size);
+    unsigned char *p = direct(mem, addr, size, 1);
+    if (p && mem->paged) { // the window's pages allow all of it
+        memcpy(p, in, size);
+        return 0;
+    }
     if (p) {
         // A store across a page boundary (4 KiB, the smallest page of any guest) changes neither
         // page when either faults: the first page is probed by writing its first byte back, then
@@ -398,7 +420,7 @@ static int generic(IrInterp *in, const IrInterpCode *code, uint32_t k, unsigned 
             }
             if (!fault) return 0;
         } else {
-            void *p = op->op != IR_LOAD && !fault ? direct(mem, a, size) : NULL;
+            void *p = op->op != IR_LOAD && !fault ? direct(mem, a, size, 1) : NULL;
             if (p) {
                 int done;
                 uint64_t old = op->op == IR_CMPXCHG ? atomic_rmw(p, size, IR_CMPXCHG, IR_RMW_XCHG, vc.lo, vb.lo, &done)
@@ -480,7 +502,9 @@ static int run(IrInterp *in, const IrInterpCode *code, unsigned char *st, const 
     const IrInterpInsn *ip = code->insns;
     const uintptr_t delta = mem->delta;
     const uint64_t limit = mem->limit;
+    const GuestWindow *const paged = mem->paged;
     uint64_t addr = 0;
+    void *host;
     in->running = code;
     DISPATCH();
 
@@ -577,24 +601,30 @@ h_PUT128:
     IR_STATE_HANDLERS(32)
     IR_STATE_HANDLERS(64)
 // LOAD and STORE: the address is A + imm; c is the operation (IrInterp.at); a LOAD128's b, a
-// STORE128's d, is the alignment mask. Anything but a direct access within one page runs as the
-// IR has it (`slow`), at that address.
+// STORE128's d, is the alignment mask. The direct path (IrMemory) of a load, and of a store, which in
+// a linear window stays within one page; anything else runs as the IR has it (`slow`), at that address.
 #define IR_DIRECT(bytes) (addr < limit && limit - addr >= (bytes))
+#define IR_LOAD_AT(bytes)                                                                          \
+    (paged ? paged_direct(paged, paged->load, addr, (bytes), GUEST_WINDOW_PAGE_READ)                \
+           : IR_DIRECT(bytes) ? (void *)(uintptr_t)(addr + delta) : NULL)
+#define IR_STORE_AT(bytes)                                                                         \
+    (paged ? paged_direct(paged, paged->store, addr, (bytes), GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE) \
+           : IR_DIRECT(bytes) && (addr & 4095) <= 4096 - (bytes) ? (void *)(uintptr_t)(addr + delta) : NULL)
 #define IR_MEMORY_HANDLERS(bits)                                                                   \
     h_LOAD##bits : addr = A + ip->imm;                                                             \
-    if (IR_DIRECT(bits / 8)) {                                                                     \
+    if ((host = IR_LOAD_AT(bits / 8))) {                                                           \
         uint##bits##_t x;                                                                          \
         in->at = ip->c;                                                                            \
-        memcpy(&x, (const void *)(uintptr_t)(addr + delta), sizeof x);                            \
+        memcpy(&x, host, sizeof x);                                                                \
         D = x;                                                                                     \
         NEXT();                                                                                    \
     }                                                                                              \
     goto slow;                                                                                     \
     h_STORE##bits : addr = A + ip->imm;                                                            \
-    if (IR_DIRECT(bits / 8) && (addr & 4095) <= 4096 - bits / 8) {                                 \
+    if ((host = IR_STORE_AT(bits / 8))) {                                                          \
         uint##bits##_t x = (uint##bits##_t)B;                                                      \
         in->at = ip->c;                                                                            \
-        memcpy((void *)(uintptr_t)(addr + delta), &x, sizeof x);                                   \
+        memcpy(host, &x, sizeof x);                                                                \
         NEXT();                                                                                    \
     }                                                                                              \
     goto slow;
@@ -604,17 +634,17 @@ h_PUT128:
     IR_MEMORY_HANDLERS(64)
 h_LOAD128:
     addr = A + ip->imm;
-    if (IR_DIRECT(16) && !(addr & ip->b)) {
+    if (!(addr & ip->b) && (host = IR_LOAD_AT(16))) {
         in->at = ip->c;
-        memcpy(&D, (const void *)(uintptr_t)(addr + delta), 16);
+        memcpy(&D, host, 16);
         NEXT();
     }
     goto slow;
 h_STORE128:
     addr = A + ip->imm;
-    if (IR_DIRECT(16) && !(addr & ip->d) && (addr & 4095) <= 4096 - 16) {
+    if (!(addr & ip->d) && (host = IR_STORE_AT(16))) {
         in->at = ip->c;
-        memcpy((void *)(uintptr_t)(addr + delta), &B, 16);
+        memcpy(host, &B, 16);
         NEXT();
     }
     goto slow;
@@ -696,6 +726,8 @@ slow:
 #undef IR_ARITH_HANDLERS
 #undef IR_MEMORY_HANDLERS
 #undef IR_DIRECT
+#undef IR_LOAD_AT
+#undef IR_STORE_AT
 #undef IR_STATE_HANDLERS
 #undef D
 #undef A

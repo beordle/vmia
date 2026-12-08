@@ -767,6 +767,33 @@ static int lift(IrBlock *b, uint64_t pc) {
     return 0;
 }
 
+// A paged window (arch/window.h) of what the callbacks see, at the same addresses, in chunks of two
+// pages: the data's last page shares its chunk with the guard page, the code's with nothing mapped,
+// so that both are chunks whose pages differ (the interpreter checks their pages).
+enum { PAGED_SHIFT = 13, PAGED_SIZE = GUARD + 2 * 4096 };
+static GuestWindow paged;
+
+static void paged_page(uintptr_t *slot, uintptr_t *load, uintptr_t *store, uint8_t *pages, uint64_t at, uint8_t bits) {
+    pages[at >> GUEST_WINDOW_PAGE_SHIFT] = bits;
+    uint64_t chunk = at >> PAGED_SHIFT, first = chunk << (PAGED_SHIFT - GUEST_WINDOW_PAGE_SHIFT);
+    unsigned all = pages[first] & pages[first + 1];
+    slot[chunk] = (uintptr_t)(chunk << PAGED_SHIFT);
+    load[chunk] = all & GUEST_WINDOW_PAGE_READ ? slot[chunk] : 0;
+    store[chunk] = (all & 6) == 6 ? slot[chunk] : 0;
+}
+
+static void paged_init(void) {
+    uint64_t chunks = PAGED_SIZE >> PAGED_SHIFT;
+    uintptr_t *slot = calloc(3 * chunks, sizeof *slot), *load = slot + chunks, *store = load + chunks;
+    uint8_t *pages = calloc(PAGED_SIZE >> GUEST_WINDOW_PAGE_SHIFT, 1);
+    const uint8_t rw = GUEST_WINDOW_PAGE_MAPPED | GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE;
+    for (uint64_t at = DATA; at < GUARD; at += 4096) paged_page(slot, load, store, pages, at, rw);
+    paged_page(slot, load, store, pages, GUARD, GUEST_WINDOW_PAGE_MAPPED);
+    paged_page(slot, load, store, pages, CODE, GUEST_WINDOW_PAGE_MAPPED | GUEST_WINDOW_PAGE_READ);
+    paged = (GuestWindow){.size = PAGED_SIZE, .shift = PAGED_SHIFT, .slot = slot, .load = load, .store = store, .pages = pages};
+}
+
+// The direct path: 0 none, 1 linear, 2 paged.
 static void run_ir(const Regs *start, Outcome *out, IrBlock *b, IrInterp *interp, int direct_path) {
     memcpy(data, data_start, DATA_BYTES);
     static X86CpuState s; // not a register variable: siglongjmp comes back here
@@ -780,8 +807,9 @@ static void run_ir(const Regs *start, Outcome *out, IrBlock *b, IrInterp *interp
     memcpy(s.fx + X86_FX_XMM, start->xmm, sizeof start->xmm);
     if (lift(b, CODE)) return;
     // Through the callbacks, or directly: guest addresses are this process's own (delta 0) below
-    // the guard page's end, and the host's faults there end the block (ir_interp_abandon).
-    IrMemory mem = {NULL, 0, direct_path ? GUARD + 4096 : 0, mem_read, mem_write};
+    // the guard page's end, and the host's faults there end the block (ir_interp_abandon); or
+    // through the paged window's tables.
+    IrMemory mem = {NULL, 0, direct_path == 1 ? GUARD + 4096 : 0, mem_read, mem_write, direct_path == 2 ? &paged : NULL};
     // A REP string instruction is a block that runs one iteration and goes back to itself.
     volatile int kind = -1;
     volatile unsigned rounds = 0;
@@ -935,6 +963,7 @@ int main(void) {
         return 1;
     }
     mprotect(data + DATA_BYTES, 4096, PROT_NONE);
+    paged_init();
 
     static char alt[65536];
     stack_t ss = {.ss_sp = alt, .ss_size = sizeof alt};
@@ -1057,7 +1086,7 @@ int main(void) {
             fprintf(stderr, "...\n");
         }
         run_native(&start, &native);
-        run_ir(&start, &ir, &b, &interp, (int)(i & 1));
+        run_ir(&start, &ir, &b, &interp, (int)(i % 3));
         ++run;
         ++per_spec_runs[k];
         if (native.signal) ++faults;

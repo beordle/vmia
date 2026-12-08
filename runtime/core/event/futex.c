@@ -68,7 +68,7 @@ static int parse_deadline(const GuestMemory *memory, uint64_t timeout_addr, int 
     int64_t raw[2];
     if (guest_memory_prefix(memory, (GuestAddress){timeout_addr}, sizeof(raw), GUEST_READ) != sizeof(raw))
         return -LINUX_EFAULT;
-    memcpy(raw, guest_memory_data(memory, timeout_addr), sizeof(raw));
+    guest_memory_read(memory, timeout_addr, raw, sizeof(raw));
     if (raw[0] < 0 || raw[1] < 0 || raw[1] >= FUTEX_NSEC_PER_SEC)
         return -LINUX_EINVAL;
     deadline->sec  = raw[0];

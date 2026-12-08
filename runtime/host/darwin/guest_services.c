@@ -13,7 +13,7 @@ int64_t darwin_guest_random(const GuestMemory *memory, const uint64_t args[6]) {
     if (!args[1]) return 0;
     size_t limit = INT32_MAX & ~(memory->page_size - 1);
     size_t request = args[1] < limit ? (size_t)args[1] : limit;
-    size_t size = guest_memory_prefix(memory, (GuestAddress){args[0]}, request, GUEST_WRITE);
+    size_t size = guest_memory_piece_prefix(memory, (GuestAddress){args[0]}, request, GUEST_WRITE);
     if (!size) return -LINUX_EFAULT;
     arc4random_buf(guest_memory_data(memory, args[0]), size);
     return (int64_t)size;

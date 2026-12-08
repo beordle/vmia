@@ -111,6 +111,10 @@ void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t 
 // ---- clone --------------------------------------------------------------------------------------
 
 static void store_tid(const GuestMemory *memory, uint64_t address, int32_t tid) {
+    if (address & 3) { // not a word that a futex waits on: it may lie across two pieces
+        guest_memory_write(memory, address, &tid, sizeof tid);
+        return;
+    }
     __atomic_store_n((uint32_t *)guest_memory_data(memory, address), (uint32_t)tid, __ATOMIC_RELEASE);
 }
 

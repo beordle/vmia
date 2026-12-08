@@ -663,7 +663,7 @@ static int local_socket_inode(enum GuestLocalOperation op, int socket, const cha
 static int pipe_guest(GuestFdTable *files, uint64_t address, uint64_t flags) {
     if (flags & ~(LINUX_O_NONBLOCK | LINUX_O_CLOEXEC)) return -22;
     int fds[2];
-    if (guest_memory_prefix(current()->memory, (GuestAddress){address}, sizeof(fds), GUEST_WRITE) != sizeof(fds))
+    if (guest_memory_piece_prefix(current()->memory, (GuestAddress){address}, sizeof(fds), GUEST_WRITE) != sizeof(fds))
         return -14;
     int pipes[2];
     if (pipe(pipes)) return -darwin_linux_errno(errno);
@@ -690,7 +690,7 @@ static int pipe_guest(GuestFdTable *files, uint64_t address, uint64_t flags) {
         guest_fd_close(files, fds[0]);
         return fds[1];
     }
-    memcpy(guest_memory_data(current()->memory, address), fds, sizeof(fds));
+    guest_memory_write(current()->memory, address, fds, sizeof(fds));
     return 0;
 }
 
@@ -1168,7 +1168,7 @@ static struct timeval usage_time(uint64_t ns) {
 }
 
 static int copy_guest_value(uint64_t address, void *value, size_t size, int writing) {
-    if (guest_memory_prefix(current()->memory, (GuestAddress){address}, size, writing ? GUEST_WRITE : GUEST_READ) != size)
+    if (guest_memory_piece_prefix(current()->memory, (GuestAddress){address}, size, writing ? GUEST_WRITE : GUEST_READ) != size)
         return -14;
     void *guest = guest_memory_data(current()->memory, address);
     if (writing) memcpy(guest, value, size);
@@ -1379,7 +1379,7 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
             end > current()->memory->stack.start.value)
             return -LINUX_ENOMEM;
     } else {
-        if (guest_memory_prefix(&without_stack, (GuestAddress){start}, size, 0) != size)
+        if (guest_memory_piece_prefix(&without_stack, (GuestAddress){start}, size, 0) != size)
             return -12;
     }
     size_t count = current()->memory->region_count;
@@ -1585,7 +1585,7 @@ static int64_t guest_madvise(uint64_t start, uint64_t size, uint64_t advice) {
     }
     size = (size + mask) & ~mask;
     if (size > UINT64_MAX - start) return -22;
-    if (guest_memory_prefix(current()->memory, (GuestAddress){start}, size, GUEST_ANONYMOUS) != size)
+    if (guest_memory_piece_prefix(current()->memory, (GuestAddress){start}, size, GUEST_ANONYMOUS) != size)
         return -12;
     uint64_t end = start + size;
     for (size_t index = 0; index < current()->memory->region_count; ++index) {
@@ -1615,9 +1615,9 @@ static int64_t guest_mincore(uint64_t start, uint64_t length, uint64_t vec_addr)
     size_t aligned = (length + mask) & ~mask;
     if (aligned > UINT64_MAX - start) return -12;
     size_t npages = aligned / page;
-    if (guest_memory_prefix(current()->memory, (GuestAddress){vec_addr}, npages, GUEST_WRITE) != npages)
+    if (guest_memory_piece_prefix(current()->memory, (GuestAddress){vec_addr}, npages, GUEST_WRITE) != npages)
         return -14;
-    if (guest_memory_prefix(current()->memory, (GuestAddress){start}, aligned, 0) != aligned)
+    if (guest_memory_piece_prefix(current()->memory, (GuestAddress){start}, aligned, 0) != aligned)
         return -12;
     char *vec = guest_memory_data(current()->memory, vec_addr);
     if (mincore(guest_memory_data(current()->memory, start), aligned, vec) != 0)
@@ -1844,7 +1844,7 @@ static int64_t guest_msync(uint64_t start, uint64_t length, uint64_t flags) {
     if (length > SIZE_MAX - mask) return -LINUX_ENOMEM;
     size_t aligned = (length + mask) & ~mask;
     if (aligned > UINT64_MAX - start) return -LINUX_ENOMEM;
-    if (guest_memory_prefix(current()->memory, (GuestAddress){start}, aligned, 0) != aligned)
+    if (guest_memory_piece_prefix(current()->memory, (GuestAddress){start}, aligned, 0) != aligned)
         return -LINUX_ENOMEM;
     int dflags = ((flags & 1u) ? MS_ASYNC : 0) |
                  ((flags & 2u) ? MS_INVALIDATE : 0) |
@@ -1952,7 +1952,7 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
                                     KERNEL_CSIGNAL | KERNEL_CLONE_PARENT | KERNEL_CLONE_CLEAR_SIGHAND;
         if (args[0] & ~fork_flags) return -LINUX_EINVAL;
         if (args[1] && ((args[1] & 15) || args[1] < 16 ||
-            guest_memory_prefix(current()->memory, (GuestAddress){args[1] - 16}, 16, GUEST_WRITE) != 16))
+            guest_memory_piece_prefix(current()->memory, (GuestAddress){args[1] - 16}, 16, GUEST_WRITE) != 16))
             return -LINUX_EFAULT;
         // The child in this host process (refactor/22-single-process.md, section 15), the pid
         // core made for it in args[5].

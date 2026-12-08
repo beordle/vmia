@@ -21,10 +21,17 @@ int kernel_image_span(const ElfImage *plan, uint64_t page_size, uint64_t *low, u
     return 0;
 }
 
+// Where copy_segments puts each segment's bytes: `at` bytes from the image's first page.
+typedef struct {
+    void (*put)(void *sink, uint64_t at, const void *bytes, size_t size);
+    void *sink;
+} ImageSink;
+
 // The segments of `plan` laid out from `to`, which is the image's first page (`low`) and zeroed: as
 // Linux maps them, each from the start of the file page its first byte is on, so that the bytes
 // before it on that page are the file's too (the ELF header and program headers, before the first).
-static void copy_segments(unsigned char *to, const KernelImageFile *file, const ElfImage *plan, uint64_t low,
+
+static void copy_segments(ImageSink to, const KernelImageFile *file, const ElfImage *plan, uint64_t low,
                           uint64_t page_size) {
     uint64_t mask = page_size - 1;
     for (size_t i = 0; i < plan->region_count; ++i) {
@@ -35,8 +42,22 @@ static void copy_segments(unsigned char *to, const KernelImageFile *file, const 
             offset -= lead;
             size += lead;
         }
-        memcpy(to + (address - low), file->bytes->data + offset, (size_t)size);
+        to.put(to.sink, address - low, file->bytes->data + offset, (size_t)size);
     }
+}
+
+static void put_host(void *sink, uint64_t at, const void *bytes, size_t size) {
+    memcpy((unsigned char *)sink + at, bytes, size);
+}
+
+typedef struct {
+    const GuestMemory *memory;
+    uint64_t base;
+} GuestSink;
+
+static void put_guest(void *sink, uint64_t at, const void *bytes, size_t size) {
+    const GuestSink *guest = sink;
+    guest_memory_write(guest->memory, guest->base + at, bytes, size);
 }
 
 // ---- The instance's table ------------------------------------------------------------------------
@@ -187,7 +208,7 @@ static int build(const KernelImageFile *file, const ElfImage *plan, uint64_t low
     unsigned char *view = host_memory_map(*handle, span);
     if (!view) error = -LINUX_ENOMEM;
     if (!error) error = host_memory_grow(*handle, view, 0, span);
-    if (!error) copy_segments(view, file, plan, low, page_size);
+    if (!error) copy_segments((ImageSink){put_host, view}, file, plan, low, page_size);
     if (view) host_memory_unmap(view, span);
     if (error) host_memory_close(*handle);
     return error;
@@ -308,7 +329,7 @@ static int map_segments(const MmSpace *space, const ElfImage *plan, const MmSour
             error = mm_record_map_file(space, start, size, permissions, object, start - base, source, at + segment.offset);
         uint64_t end = segment.address + segment.bytes;
         if (!error && segment.end > end && (end & mask))
-            memset(guest_memory_data(memory, base + (end - low)), 0, (size_t)(page - (end & mask)));
+            guest_memory_fill(memory, base + (end - low), 0, (size_t)(page - (end & mask)));
     }
     return error;
 }
@@ -338,7 +359,6 @@ static int map_view(const MmSpace *space, const KernelImageFile *file, const Elf
     int error = space->host->map(space, base, view, mm_host_access(permissions), MM_REPLACE, source, at);
     if (!error) error = kernel_object_valid(object) ? mm_record_map_object(memory, base, view, permissions, object, 0)
                                                     : mm_record_map(memory, base, view, permissions);
-    unsigned char *image = guest_memory_data(memory, base);
     for (size_t i = 0; i < plan->region_count && !error; ++i) {
         KernelImageSegment segment;
         kernel_image_segment(plan, i, page, &segment);
@@ -347,7 +367,7 @@ static int map_view(const MmSpace *space, const KernelImageFile *file, const Elf
         uint64_t start = segment.address - low, own = offset < length ? length - offset : 0;
         if (own > bytes) own = bytes;
         int in_place = start == offset;
-        if (!in_place) memcpy(image + start, file->bytes->data + offset, (size_t)own);
+        if (!in_place) guest_memory_write(memory, base + start, file->bytes->data + offset, (size_t)own);
         // What the image holds past the segment's bytes, on their last page and through the bss: zero,
         // where the view shows other bytes there (the next file's in a pack, or a segment copied out
         // of place). A segment in place keeps the rest of its last page as Linux maps it: the file's.
@@ -356,7 +376,7 @@ static int map_view(const MmSpace *space, const KernelImageFile *file, const Elf
         // Linux's loader zeroes it (padzero) and as map_segments does.
         if (!in_place || own < bytes || zero_to > start + bytes) zero_to = zero_to > page_end ? zero_to : page_end;
         if (zero_to > view) zero_to = view;
-        if (end < zero_to) memset(image + end, 0, (size_t)(zero_to - end));
+        if (end < zero_to) guest_memory_fill(memory, base + end, 0, (size_t)(zero_to - end));
     }
     return error;
 }
@@ -438,12 +458,14 @@ int kernel_image_fill(const MmSpace *space, Instance *instance, const KernelImag
         if ((error = space->host->map(space, base, span, mm_host_access(permissions), MM_REPLACE, NULL, 0)))
             return error;
     }
-    kernel_image_copy(guest_memory_data(memory, base), file, plan, memory->page_size);
+    kernel_image_copy(memory, base, file, plan);
     return 0;
 }
 
-void kernel_image_copy(void *to, const KernelImageFile *file, const ElfImage *plan, uint64_t page_size) {
-    copy_segments(to, file, plan, plan->regions[0].start.value & ~(page_size - 1), page_size);
+void kernel_image_copy(const GuestMemory *memory, uint64_t base, const KernelImageFile *file, const ElfImage *plan) {
+    GuestSink sink = {memory, base};
+    uint64_t page_size = memory->page_size;
+    copy_segments((ImageSink){put_guest, &sink}, file, plan, plan->regions[0].start.value & ~(page_size - 1), page_size);
 }
 
 static uint64_t linux_protection(unsigned permissions) {

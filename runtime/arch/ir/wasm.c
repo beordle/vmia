@@ -114,7 +114,10 @@ static const unsigned lane_shr_s[4] = {0x6c, 0x8c, 0xac, 0xcc};
 static const unsigned lane_shr_u[4] = {0x6d, 0x8d, 0xad, 0xcd};
 
 // The module's imports: functions first (so a block's function is IMPORTED_FUNCTIONS + its number).
-enum { FN_HELPER = 0, FN_OP = 1, IMPORTED_FUNCTIONS = 2, TYPE_BLOCK = 0, TYPE_HELPER = 1, TYPE_OP = 2 };
+enum {
+    FN_HELPER = 0, FN_OP = 1, FN_ACCESS = 2, IMPORTED_FUNCTIONS = 3,
+    TYPE_BLOCK = 0, TYPE_HELPER = 1, TYPE_OP = 2, TYPE_ACCESS = 3,
+};
 
 // ---- A block's function --------------------------------------------------------------------------------
 
@@ -128,7 +131,7 @@ typedef struct {
     const uint32_t *order;
     size_t count;
     uint32_t *local; // each operation's value's local
-    uint32_t state, base, limit; // locals
+    uint32_t state, load, store, slot, off; // locals: the state, the window's tables, host_address's
     uint32_t t32[TEMP32], t64[TEMP64], t128[TEMP128];
     const char *why;
 } Fn;
@@ -371,10 +374,12 @@ static void fault(Fn *f, const IrOp *o, IrFault kind, int write, uint32_t addres
     leave(f, IR_EXIT_FAULT);
 }
 
-// The host address of `size` bytes at the guest address in i64 local `address`, on the stack, after
-// the checks that fault: misalignment (IR_MEM_ALIGNED), then the window's end.
+// The host address of `size` bytes at the guest address in i64 local `address`, on the stack, for a
+// read (or, `store`, a write too), after the checks that fault: misalignment (IR_MEM_ALIGNED), then
+// the paged window's (wasm.h, "Memory"): the chunk's entry in the load table (the store table), an
+// access within the chunk, and else the import "access", whose 0 faults.
 static void host_address(Fn *f, const IrOp *o, uint32_t address, uint32_t size, int aligned, int write_misaligned,
-                         int write_outside) {
+                         int write_outside, int store) {
     if (aligned && size > 1) {
         get(f, address);
         i64c(f, size - 1);
@@ -385,18 +390,33 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, uint32_t size, 
         fault(f, o, IR_FAULT_GENERAL, write_misaligned, address);
         op(f, OP_END);
     }
+    // slot = table[(u32)address >> shift]; off = address & mask
+    get(f, store ? f->store : f->load);
+    get(f, address), op(f, OP_I32_WRAP_I64), i32c(f, IR_WASM_CHUNK_SHIFT), op(f, OP_I32_SHR_U);
+    i32c(f, 2), op(f, OP_I32_SHL), op(f, OP_I32_ADD);
+    mem(f, OP_I32_LOAD, 0);
+    set(f, f->slot);
+    // Elsewhere when: past the chunk, no entry, or an address of more than 32 bits.
+    get(f, address), op(f, OP_I32_WRAP_I64), i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - 1), op(f, OP_I32_AND);
+    set(f, f->off);
+    get(f, f->slot), op(f, OP_I32_EQZ);
+    if (size > 1) // a byte cannot run past its chunk
+        get(f, f->off), i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - (int64_t)size), op(f, OP_I32_GT_U), op(f, OP_I32_OR);
+    get(f, address), i64c(f, 32), op(f, OP_I64_SHR_U), op(f, OP_I64_EQZ), op(f, OP_I32_EQZ), op(f, OP_I32_OR);
+    if_(f, T_EMPTY);
+    get(f, L_CONTEXT);
     get(f, address);
-    get(f, f->limit);
-    i64c(f, size);
-    op(f, OP_I64_SUB);
-    op(f, OP_I64_GT_U);
+    i32c(f, (int32_t)(size | (store ? IR_WASM_ACCESS_STORE : 0)));
+    op(f, OP_CALL);
+    uleb(f->b, FN_ACCESS);
+    tee(f, f->slot);
+    op(f, OP_I32_EQZ);
     if_(f, T_EMPTY);
     fault(f, o, IR_FAULT_MAPERR, write_outside, address);
     op(f, OP_END);
-    get(f, f->base);
-    get(f, address);
-    op(f, OP_I32_WRAP_I64);
-    op(f, OP_I32_ADD);
+    get(f, f->slot), get(f, f->off), op(f, OP_I32_SUB), set(f, f->slot); // the host address less off
+    op(f, OP_END);
+    get(f, f->slot), get(f, f->off), op(f, OP_I32_ADD);
 }
 
 static void load(Fn *f, IrType ty) {
@@ -880,14 +900,14 @@ static int operation(Fn *f, uint32_t i) {
     case IR_LOAD: {
         uint32_t address = f->t64[0];
         value_as(f, o->a, IR_I64), set(f, address);
-        host_address(f, o, address, ir_type_bytes(ty), (o->aux & IR_MEM_ALIGNED) != 0, 0, 0);
+        host_address(f, o, address, ir_type_bytes(ty), (o->aux & IR_MEM_ALIGNED) != 0, 0, 0, 0);
         load(f, ty);
         break;
     }
     case IR_STORE: {
         uint32_t address = f->t64[0];
         value_as(f, o->a, IR_I64), set(f, address);
-        host_address(f, o, address, ir_type_bytes(sty), (o->aux & IR_MEM_ALIGNED) != 0, 1, 1);
+        host_address(f, o, address, ir_type_bytes(sty), (o->aux & IR_MEM_ALIGNED) != 0, 1, 1, 1);
         value_as(f, o->b, sty);
         store(f, sty);
         return 0;
@@ -897,7 +917,7 @@ static int operation(Fn *f, uint32_t i) {
         // write's, as the interpreter has them.
         uint32_t address = f->t64[0], host = f->t32[0];
         value_as(f, o->a, IR_I64), set(f, address);
-        host_address(f, o, address, ir_type_bytes(ty), (o->aux & IR_MEM_ALIGNED) != 0, 1, 0);
+        host_address(f, o, address, ir_type_bytes(ty), (o->aux & IR_MEM_ALIGNED) != 0, 1, 0, 1);
         tee(f, host);
         load(f, ty);
         set(f, f->local[i]);
@@ -931,11 +951,11 @@ static int operation(Fn *f, uint32_t i) {
         }
         value_as(f, o->a, IR_I64), set(f, address);
         if (write) {
-            host_address(f, o, address, bytes, 0, 1, 1);
+            host_address(f, o, address, bytes, 0, 1, 1, 1);
             get(f, f->state), i32c(f, offset), op(f, OP_I32_ADD);
         } else {
             uint32_t host = f->t32[0];
-            host_address(f, o, address, bytes, 0, 0, 0);
+            host_address(f, o, address, bytes, 0, 0, 0, 0);
             set(f, host);
             get(f, f->state), i32c(f, offset), op(f, OP_I32_ADD);
             get(f, host);
@@ -1079,9 +1099,9 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
         *why = "out of memory";
         return -1;
     }
-    // Locals: the two parameters, then the i32s (state, base, temporaries, values), the i64s (limit,
-    // temporaries, values), the v128s (temporaries, values).
-    uint32_t n32 = 2 + TEMP32, n64 = 1 + TEMP64, n128 = TEMP128;
+    // Locals: the two parameters, then the i32s (state, load, store, slot, off, temporaries, values),
+    // the i64s (temporaries, values), the v128s (temporaries, values).
+    uint32_t n32 = 5 + TEMP32, n64 = TEMP64, n128 = TEMP128;
     for (uint32_t i = 0; i < block->nops; ++i) {
         IrType ty = (IrType)block->ops[i].ty;
         if (ty == IR_VOID) continue;
@@ -1091,9 +1111,8 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     }
     Fn f = {.b = out, .block = block, .blocks = blocks, .order = order, .count = count, .local = local};
     uint32_t next32 = 2, next64 = 2 + n32, next128 = 2 + n32 + n64;
-    f.state = next32++, f.base = next32++;
+    f.state = next32++, f.load = next32++, f.store = next32++, f.slot = next32++, f.off = next32++;
     for (int t = 0; t < TEMP32; ++t) f.t32[t] = next32++;
-    f.limit = next64++;
     for (int t = 0; t < TEMP64; ++t) f.t64[t] = next64++;
     for (int t = 0; t < TEMP128; ++t) f.t128[t] = next128++;
     for (uint32_t i = 0; i < block->nops; ++i) {
@@ -1117,8 +1136,8 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     op(&f, OP_END);
     get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), set(&f, L_FUEL);
     get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, state)), set(&f, f.state);
-    get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, base)), set(&f, f.base);
-    get(&f, L_CONTEXT), mem(&f, OP_I64_LOAD, (uint32_t)offsetof(IrWasmContext, limit)), set(&f, f.limit);
+    get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, load)), set(&f, f.load);
+    get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, store)), set(&f, f.store);
     int failed = 0;
     for (uint32_t i = 0; i < block->nops && !failed; ++i) failed = operation(&f, i) != 0;
     if (!failed) {
@@ -1157,19 +1176,22 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
     static const unsigned char magic[] = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00};
     put_bytes(&module, magic, sizeof(magic));
 
-    // Types: the block's, the helper's, the operation's.
-    uleb(&body, 3);
+    // Types: the block's, the helper's, the operation's, the access's.
+    uleb(&body, 4);
     put(&body, 0x60), uleb(&body, 2), put(&body, T_I32), put(&body, T_I32), uleb(&body, 1), put(&body, T_I32);
     put(&body, 0x60), uleb(&body, 5), put(&body, T_I32), put(&body, T_I32), put(&body, T_I64), put(&body, T_I64),
         put(&body, T_I64), uleb(&body, 1), put(&body, T_I64);
     put(&body, 0x60), uleb(&body, 4), put(&body, T_I32), put(&body, T_I64), put(&body, T_I64), put(&body, T_I64),
         uleb(&body, 1), put(&body, T_I64);
+    put(&body, 0x60), uleb(&body, 3), put(&body, T_I32), put(&body, T_I64), put(&body, T_I32), uleb(&body, 1),
+        put(&body, T_I32);
     section(&module, 1, &body);
 
     body.size = 0;
-    uleb(&body, 5);
+    uleb(&body, 6);
     name(&body, "vmia"), name(&body, "helper"), put(&body, 0x00), uleb(&body, TYPE_HELPER);
     name(&body, "vmia"), name(&body, "op"), put(&body, 0x00), uleb(&body, TYPE_OP);
+    name(&body, "vmia"), name(&body, "access"), put(&body, 0x00), uleb(&body, TYPE_ACCESS);
     name(&body, "vmia"), name(&body, "memory"), put(&body, 0x02), put(&body, 0x00), uleb(&body, 0);
     name(&body, "vmia"), name(&body, "table"), put(&body, 0x01), put(&body, T_FUNCREF), put(&body, 0x00),
         uleb(&body, 0);
@@ -1218,6 +1240,12 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
 }
 
 // ---- The runtime's side -------------------------------------------------------------------------------------
+
+uint32_t ir_wasm_access(const IrWasmContext *context, uint64_t address, uint32_t size) {
+    const GuestWindow *window = (const GuestWindow *)(uintptr_t)context->window;
+    unsigned need = GUEST_WINDOW_PAGE_READ | (size & IR_WASM_ACCESS_STORE ? GUEST_WINDOW_PAGE_WRITE : 0);
+    return (uint32_t)guest_window_paged_access(window, address, size & ~(uint32_t)IR_WASM_ACCESS_STORE, need);
+}
 
 uint64_t ir_wasm_op(uint32_t opcode, uint64_t a, uint64_t b, uint64_t c) {
     switch ((IrOpcode)opcode) {

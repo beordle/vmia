@@ -236,8 +236,13 @@ static int host_vectors(Transfer *transfer, int writing, size_t *count, size_t *
         if (!length) continue;
         if (guest_memory_prefix(transfer->memory, (GuestAddress){base}, (size_t)length, access) != length)
             return -LINUX_EFAULT;
-        transfer->host[pieces++] = (KernelUnixIovec){guest_memory_data(transfer->memory, base), (size_t)length};
-        bytes += (size_t)length;
+        // One host vector a piece of it that lies on the host in one piece.
+        for (uint64_t at = 0; at < length && pieces < 64;) {
+            size_t piece = guest_memory_piece(transfer->memory, base + at, (size_t)(length - at));
+            transfer->host[pieces++] = (KernelUnixIovec){guest_memory_data(transfer->memory, base + at), piece};
+            bytes += piece;
+            at += piece;
+        }
     }
     *count = pieces;
     *total = bytes;

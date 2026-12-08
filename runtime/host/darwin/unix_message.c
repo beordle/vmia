@@ -28,7 +28,7 @@ typedef struct {
 } Rights;
 
 static int accessible(const GuestSockets *sockets, uint64_t address, size_t size, unsigned access) {
-    return guest_memory_prefix(sockets->memory, (GuestAddress){address}, size, access) == size;
+    return guest_memory_piece_prefix(sockets->memory, (GuestAddress){address}, size, access) == size;
 }
 
 static int read_rights(const GuestSockets *sockets, const GuestSocketMessage *msg, Rights *rights) {
@@ -186,14 +186,14 @@ static int64_t message_io(const GuestSockets *sockets, GuestFdResource socket, i
     if (flags & ~allowed) return -95;
     GuestSocketMessage msg;
     if (!accessible(sockets, address, sizeof(msg), GUEST_READ | (writing ? 0 : GUEST_WRITE))) return -14;
-    memcpy(&msg, guest_memory_data(sockets->memory, address), sizeof(msg));
+    guest_memory_read(sockets->memory, address, &msg, sizeof(msg));
     if (msg.name_length) return -95;
     if (msg.vector_count > MAX_IOV) return -90;
     size_t vector_size = (size_t)msg.vector_count * sizeof(GuestIOVec);
     if (!accessible(sockets, msg.vectors, vector_size, GUEST_READ)) return -14;
     if (!writing && !accessible(sockets, msg.control, (size_t)msg.control_length, GUEST_WRITE)) return -14;
     GuestIOVec vectors[MAX_IOV];
-    if (vector_size) memcpy(vectors, guest_memory_data(sockets->memory, msg.vectors), vector_size);
+    if (vector_size) guest_memory_read(sockets->memory, msg.vectors, vectors, vector_size);
     size_t size = 0, count = 0;
     while (count < msg.vector_count && size < GUEST_STREAM_CHUNK) {
         size_t left = GUEST_STREAM_CHUNK - size;
@@ -216,8 +216,8 @@ static int64_t message_io(const GuestSockets *sockets, GuestFdResource socket, i
         if (result >= 0) {
             msg.flags = message_flags & MSG_CTRUNC ? LINUX_MSG_CTRUNC : 0;
             publish_rights(sockets, socket, &msg, &rights, flags, import);
-            memcpy(guest_memory_data(sockets->memory, address + offsetof(GuestSocketMessage, control_length)), &msg.control_length, 8);
-            memcpy(guest_memory_data(sockets->memory, address + offsetof(GuestSocketMessage, flags)), &msg.flags, 4);
+            guest_memory_write(sockets->memory, address + offsetof(GuestSocketMessage, control_length), &msg.control_length, 8);
+            guest_memory_write(sockets->memory, address + offsetof(GuestSocketMessage, flags), &msg.flags, 4);
         }
     }
     for (size_t i = 0; i < rights.count; ++i) {
