@@ -140,10 +140,11 @@ headless Chromium（视口 1000x620，`deviceScaleFactor` 1）：等提示符；
 
 ### 6.3 部署到 Cloudflare
 
-`sh runtime/embed/web/cloudflare/deploy.sh WEB_DIR [DOMAIN]`：把 `build_web.sh` 的目录逐个文件放进
-R2 桶 `vmia-web`，再部署 Worker `site.mjs`（`wrangler.jsonc`），有 DOMAIN 时挂在这个自定义域名上
-（域名的 zone 要在同一个账户里），没有时在 workers.dev 上。凭据按 wrangler 的方式给
-（`CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`）。
+`sh runtime/embed/web/cloudflare/deploy.sh WEB_DIR [DOMAIN]`：`sync_r2.py` 让 R2 桶 `vmia-web`
+正好装着 `build_web.sh` 目录里的文件（路径里有以点开头的部分的不传，例如 `.build`；对象的 ETag
+已是文件的 MD5 就不再传；构建不再产生的对象删掉），再部署 Worker `site.mjs`（`wrangler.jsonc`），
+有 DOMAIN 时挂在这个自定义域名上（域名的 zone 要在同一个账户里），没有时在 workers.dev 上。
+凭据是 `CLOUDFLARE_API_TOKEN` 和 `CLOUDFLARE_ACCOUNT_ID`（R2 用 REST 接口，Worker 用 wrangler）。
 
 - **为什么是 R2 而不是 Workers 静态资源**：静态资源一个文件最大 25 MiB，`vmia.wasm` 加上以后的 AOT
   映像会超过；静态资源的上传要用一次上传会话发的 JWT，而 R2 的对象接口只用账户的 API token，
@@ -151,11 +152,17 @@ R2 桶 `vmia-web`，再部署 Worker `site.mjs`（`wrangler.jsonc`），有 DOMA
 - **Worker 只做静态服务**：按扩展名给类型（`application/wasm` 是 `compileStreaming` 要的），
   ETag 和条件请求交给 R2（`onlyIf`），`cache-control: no-cache`（文件名不带内容哈希，每次重新验证，
   没变就是 304），拒绝 `..` 和以点开头的路径。不加 COOP/COEP：页面不需要（6 节开头）。
-- **旧文件**：名字固定，所以覆盖即更新；一个旧构建有而新构建没有的文件留在桶里，页面不引用它。
+- **同步，不是追加**：第一版逐个文件 `wrangler r2 object put`，每个文件 3 秒多，而且旧文件留在桶里；
+  一次把构建目录下一个子目录的 `.build`（编译产物）也传了上去，公开可读。现在桶里只有这次构建的文件，
+  没变的不传（AOT 模块的名字是内容哈希，换翻译器才会重传）。
 
 2026-12-08 部署在 `https://wisp.me/`：headless Chromium（经本容器的代理）3.1 秒出提示符
 （含下载约 17 MiB），`cat /etc/alpine-release` 是 3.21.3，`ls / | wc -l` 是 17，`crossOriginIsolated`
 是 false。这时页面还是解释器（AOT 进页面是另一步，39-aot.md）。
+
+同一天带上 AOT（39-aot.md 第 10 节）和 Wisp（40-wisp.md）重新部署，中继在 `wss://proxy.wisp.me/`：
+`https://wisp.me/?wisp=wss://proxy.wisp.me/` 在 headless Chromium（经本容器的代理）4.4 秒出提示符，
+`apk add tree` 经中继取两份 APKINDEX、装上 tree 并返回 0，`tree -L 1 /` 列出 18 个目录。
 
 ## 5. 没做的
 
