@@ -182,7 +182,7 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 
 ### 6.4.4 验证了什么、没验证什么
 
-- **编译**：检查 G 把 `ios-aarch64-worker` 的每个文件用 `zig cc -target aarch64-ios -std=c11 -O2 -Wall -Wextra -Werror` 编译。zig 不带 iOS SDK（`-target aarch64-ios` 连 `stdio.h` 都找不到）：G 用 zig 自带的 Darwin（macOS）头文件（`lib/libc/include/any-darwin-any`）加 `tools/macos-sdk-stubs`，目标仍是 iOS，所以头文件里的 iOS 可用性标注生效（`pthread_jit_write_protect_np` 就是这样发现的，也是唯一一处），目标文件的 `LC_BUILD_VERSION` 是 iOS（platform 2，最低 18.0）。没有用"`-target aarch64-macos` 加一个宏"的退路。全部目标文件归档成 `libvmia-ios.a`。设了 `IOS_SDK` 时改用真的 SDK（这里没有，**没有跑过**）。
+- **编译**：检查 G 把 `ios-aarch64-worker` 的每个文件用 `zig cc -target aarch64-ios -std=c11 -O2 -Wall -Wextra -Werror` 编译。zig 不带 iOS SDK（`-target aarch64-ios` 连 `stdio.h` 都找不到）：G 用 zig 自带的 Darwin（macOS）头文件（zig 0.15 的 `lib/libc/include/any-macos-any`，更新的版本叫 `any-darwin-any`，G 取存在的那个）加 `tools/macos-sdk-stubs`，目标是 `aarch64-ios.18.0`，所以头文件里的 iOS 可用性标注按 18.0 生效（`pthread_jit_write_protect_np` 就是这样发现的），目标文件的 `LC_BUILD_VERSION` 是 iOS（platform 2，最低 18.0）。最低版本写在目标里，不随 zig 的默认值变：zig 0.15.2 的默认值更低，`mkfifoat`（iOS 16）会因此报错。没有用"`-target aarch64-macos` 加一个宏"的退路。全部目标文件归档成 `libvmia-ios.a`。设了 `IOS_SDK` 时改用真的 SDK（这里没有，**没有跑过**）。
 - **链接**：zig 没有 iOS 的 libSystem，不能链接 iOS 可执行文件。G 把同一组文件加一个调用接口每个函数的 `main` 链接成 aarch64-macos 的可执行文件，证明库里不缺运行时自己的符号（不证明 iOS 的 libSystem 有库要的每个符号）。
 - **没有运行**：iOS 设备、模拟器、Mac 上都没有跑过任何一行。
 - **Linux 上的进程内配置**：Linux worker 的窗口模式（`ELFRUN_WINDOW=1`：分块窗口、进程内 fork 和 execve、进程内 broker 线程）就是 iOS 要的配置；`tests/linux/run.sh` 已有的窗口测试（`shadow-inprocess-window*`、`fork_file`、busybox sh 的管道和子 shell）在检查 L 里通过。为看共享的 core 还有哪些地方依赖"另一个宿主进程"，把整个 `tests/linux/run.sh` 在 `ELFRUN_WINDOW=1` 下跑了一部分（机器过载，跑到 118 个通过后停下，**不完整**），不通过的（不带窗口时检查 L 全部通过）：
