@@ -1,7 +1,8 @@
 // A paged guest window (arch/window.h; core/mm/guest_paged.h): the tables as mappings come and go
-// (slots taken and given back, the translated code's entries from each chunk's pages, zero again
-// once everything is unmapped), the pieces of guest memory that lie on the host in one piece, and
-// core's copies across chunks that do not (core/guest.h, guest_memory_read and the rest).
+// (memory never written is the chunk of zeroes, a chunk of its own once written, the translated
+// code's entries from each chunk's pages, zero again once everything is unmapped), copy on write
+// across a fork, the pieces of guest memory that lie on the host in one piece, and core's copies
+// across chunks that do not (core/guest.h, guest_memory_read and the rest).
 
 #include "check.h"
 #include "core/guest.h"
@@ -14,28 +15,50 @@
 enum { SHIFT = 16, CHUNK = 1 << SHIFT, PAGE = 4096, SPACE = 64 * CHUNK, POOL = 8 };
 
 // The host: POOL chunks, handed out from the last down, so that guest chunks next to each other are
-// not next to each other on the host (and the other way round: chunk 1 lies right below chunk 0).
-static unsigned char *pool;
-static int taken[POOL], takes, gives;
+// not next to each other on the host (and the other way round: chunk 1 lies right below chunk 0);
+// and a chunk of zeroes apart.
+static unsigned char *pool, *zero;
+static int holders[POOL], takes, gives, limit = POOL;
 
-static uintptr_t take(void *context) {
+static int number(uintptr_t chunk) { return (int)((chunk - (uintptr_t)pool) / CHUNK); }
+
+static uintptr_t copy(void *context, uintptr_t from) {
     (void)context;
-    for (int i = POOL - 1; i >= 0; --i)
-        if (!taken[i]) {
-            taken[i] = 1;
+    int used = 0;
+    for (int i = 0; i < POOL; ++i) used += holders[i] != 0;
+    for (int i = POOL - 1; i >= 0 && used < limit; --i)
+        if (!holders[i]) {
+            holders[i] = 1;
             ++takes;
+            memcpy(pool + (size_t)i * CHUNK, (const void *)from, CHUNK);
             return (uintptr_t)(pool + (size_t)i * CHUNK);
         }
     return 0;
 }
 
-static void give(void *context, uintptr_t chunk) {
+static void hold(void *context, uintptr_t chunk) {
     (void)context;
-    taken[(chunk - (uintptr_t)pool) / CHUNK] = 0;
-    ++gives;
+    ++holders[number(chunk)];
 }
 
-static const GuestPagedHost host = {take, give, NULL};
+static void give(void *context, uintptr_t chunk) {
+    (void)context;
+    if (!--holders[number(chunk)]) ++gives;
+}
+
+static int shared(void *context, uintptr_t chunk) {
+    (void)context;
+    return holders[number(chunk)] > 1;
+}
+
+static void clear(void *context, uintptr_t at, size_t size) {
+    (void)context;
+    memset((void *)at, 0, size);
+}
+
+static void dirty(void *context, uintptr_t at, size_t size) { (void)context, (void)at, (void)size; }
+
+static GuestPagedHost host = {0, copy, hold, give, shared, clear, dirty, NULL};
 
 static int all_zero(const unsigned char *bytes, size_t size) {
     for (size_t i = 0; i < size; ++i)
@@ -43,97 +66,187 @@ static int all_zero(const unsigned char *bytes, size_t size) {
     return 1;
 }
 
+typedef struct {
+    GuestPaged paged;
+    GuestRegion region;
+    GuestMemory memory;
+    unsigned char *tables;
+} Space;
+
+// A window whose memory has one region, [start, start + size), readable and writable.
+static void space_init(Space *space, uint64_t start, uint64_t size) {
+    size_t bytes = guest_paged_table_bytes(SHIFT, SPACE);
+    space->tables = aligned_alloc(8, bytes);
+    memset(space->tables, 0, bytes);
+    guest_paged_init(&space->paged, &host, SHIFT, SPACE, space->tables);
+    space->region = (GuestRegion){.start = {start}, .size = size, .permissions = GUEST_READ | GUEST_WRITE};
+    space->memory = (GuestMemory){.regions = &space->region, .region_count = 1, .page_size = PAGE,
+                                  .window = &space->paged.view, .paged = &space->paged};
+}
+
+static int copy_bits(const GuestPaged *paged, uint64_t chunk) {
+    return (paged->pages[chunk * (CHUNK / PAGE)] & GUEST_WINDOW_PAGE_COPY) != 0;
+}
+
 int main(void) {
     pool = aligned_alloc(CHUNK, (size_t)POOL * CHUNK);
-    size_t table_bytes = guest_paged_table_bytes(SHIFT, SPACE);
-    unsigned char *tables = aligned_alloc(8, table_bytes);
-    memset(tables, 0, table_bytes);
-    GuestPaged paged;
-    guest_paged_init(&paged, &host, SHIFT, SPACE, tables);
-    const GuestWindow *w = &paged.view;
+    zero = aligned_alloc(CHUNK, CHUNK);
+    memset(zero, 0, CHUNK);
+    host.zero = (uintptr_t)zero;
     const unsigned RW = GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE;
+    Space a;
+    space_init(&a, 2 * CHUNK, 3 * CHUNK);
+    GuestPaged *paged = &a.paged;
+    const GuestWindow *w = &paged->view;
 
-    // Two chunks mapped whole, readable and writable: a slot each, both tables' entries theirs.
-    CHECK_EQ(guest_paged_map(&paged, 2 * CHUNK, 2 * CHUNK, RW), 0);
-    CHECK_EQ(takes, 2);
-    CHECK(paged.slot[2] && paged.slot[3] && paged.slot[2] != paged.slot[3]);
-    CHECK_EQ(paged.load[2], paged.slot[2]);
-    CHECK_EQ(paged.store[3], paged.slot[3]);
-    CHECK_EQ(paged.slot[1], 0);
-    CHECK_EQ(guest_window_host(w, 2 * CHUNK + 5), paged.slot[2] + 5);
-    CHECK_EQ(guest_window_host(w, CHUNK), 0);
-    // Chunk 3's slot lies right below chunk 2's: one piece each.
-    CHECK_EQ(guest_window_piece(w, 2 * CHUNK + 100, CHUNK), CHUNK - 100);
-    CHECK_EQ(guest_window_paged_access(w, 3 * CHUNK - 2, 4, GUEST_WINDOW_PAGE_READ), 0); // runs into chunk 3
-    CHECK_EQ(guest_window_paged_access(w, 3 * CHUNK - 4, 4, RW), paged.slot[2] + CHUNK - 4);
+    // Two chunks mapped: the chunk of zeroes for both, read through, no store entry, no memory taken.
+    CHECK_EQ(guest_paged_map(paged, 2 * CHUNK, 2 * CHUNK, RW), 0);
+    CHECK_EQ(takes, 0);
+    CHECK_EQ(paged->slot[2], (uintptr_t)zero);
+    CHECK_EQ(paged->load[3], (uintptr_t)zero);
+    CHECK_EQ(paged->store[2], 0);
+    CHECK(copy_bits(paged, 2));
+    CHECK_EQ(paged->slot[1], 0);
+    unsigned char in[300], out[300];
+    CHECK_EQ(guest_copy_in(&a.memory, 2 * CHUNK + 10, in, sizeof in), 0);
+    CHECK(all_zero(in, sizeof in));
+    CHECK_EQ(takes, 0);
+    // A write by the interpreter's rule says no: the host's to make.
+    CHECK_EQ(guest_window_paged_access(w, 2 * CHUNK + 8, 8, RW), 0);
+    CHECK_EQ(guest_window_paged_access(w, 2 * CHUNK + 8, 8, GUEST_WINDOW_PAGE_READ), (uintptr_t)zero + 8);
+
+    // The first write: chunk 2 its own (one copy), chunk 3 still zeroes.
+    unsigned char seven = 7;
+    CHECK_EQ(guest_copy_out(&a.memory, 2 * CHUNK + 5, &seven, 1), 0);
+    CHECK_EQ(takes, 1);
+    CHECK(paged->slot[2] != (uintptr_t)zero);
+    CHECK_EQ(paged->store[2], paged->slot[2]);
+    CHECK(!copy_bits(paged, 2));
+    CHECK_EQ(((unsigned char *)paged->slot[2])[5], 7);
+    CHECK_EQ(paged->slot[3], (uintptr_t)zero);
+    CHECK(all_zero(zero, CHUNK));
+    CHECK_EQ(guest_window_paged_access(w, 3 * CHUNK - 4, 4, RW), paged->slot[2] + CHUNK - 4);
 
     // A page read-only: chunk 2 is mixed, its store entry 0; the page's own access says so.
-    guest_paged_protect(&paged, 2 * CHUNK + PAGE, PAGE, GUEST_WINDOW_PAGE_READ);
-    CHECK_EQ(paged.store[2], 0);
-    CHECK_EQ(paged.load[2], paged.slot[2]);
+    guest_paged_protect(paged, 2 * CHUNK + PAGE, PAGE, GUEST_WINDOW_PAGE_READ);
+    CHECK_EQ(paged->store[2], 0);
+    CHECK_EQ(paged->load[2], paged->slot[2]);
     CHECK_EQ(guest_window_paged_access(w, 2 * CHUNK + PAGE + 8, 8, GUEST_WINDOW_PAGE_WRITE), 0);
-    CHECK_EQ(guest_window_paged_access(w, 2 * CHUNK + 8, 8, GUEST_WINDOW_PAGE_WRITE), paged.slot[2] + 8);
-    // Across the page boundary into it: no.
+    CHECK_EQ(guest_window_paged_access(w, 2 * CHUNK + 8, 8, GUEST_WINDOW_PAGE_WRITE), paged->slot[2] + 8);
     CHECK_EQ(guest_window_paged_access(w, 2 * CHUNK + PAGE - 4, 8, GUEST_WINDOW_PAGE_WRITE), 0);
-    guest_paged_protect(&paged, 2 * CHUNK + PAGE, PAGE, RW);
-    CHECK_EQ(paged.store[2], paged.slot[2]);
+    guest_paged_protect(paged, 2 * CHUNK + PAGE, PAGE, RW);
+    CHECK_EQ(paged->store[2], paged->slot[2]);
 
-    // PROT_NONE keeps the slot and the bytes; both entries 0.
-    unsigned char *bytes = (unsigned char *)paged.slot[3];
-    bytes[7] = 42;
-    guest_paged_protect(&paged, 3 * CHUNK, CHUNK, 0);
-    CHECK_EQ(paged.load[3], 0);
-    CHECK_EQ(paged.store[3], 0);
-    CHECK_EQ(paged.slot[3], (uintptr_t)bytes);
-    guest_paged_protect(&paged, 3 * CHUNK, CHUNK, RW);
-    CHECK_EQ(bytes[7], 42);
+    // PROT_NONE keeps the chunk and the bytes; both entries 0.
+    uintptr_t two = paged->slot[2];
+    guest_paged_protect(paged, 2 * CHUNK, CHUNK, 0);
+    CHECK_EQ(paged->load[2], 0);
+    CHECK_EQ(paged->slot[2], two);
+    guest_paged_protect(paged, 2 * CHUNK, CHUNK, RW);
+    CHECK_EQ(((unsigned char *)two)[5], 7);
 
-    // Core's copies across chunks that are not next to each other on the host: chunk 4 is mapped,
-    // its slot below chunk 3's, so that 3 and 4 are two pieces.
-    CHECK_EQ(guest_paged_map(&paged, 4 * CHUNK, CHUNK, RW), 0);
-    CHECK(paged.slot[4] != paged.slot[3] + CHUNK);
-    CHECK_EQ(guest_window_piece(w, 4 * CHUNK - 10, 100), 10);
-    GuestRegion region = {.start = {2 * CHUNK}, .size = 3 * CHUNK, .permissions = GUEST_READ | GUEST_WRITE};
-    GuestMemory memory = {.regions = &region, .region_count = 1, .page_size = PAGE, .window = w};
-    unsigned char out[300], in[300];
+    // Core's copies across chunks that are not next to each other on the host: chunks 3 and 4 its own
+    // by the write, apart.
+    CHECK_EQ(guest_paged_map(paged, 4 * CHUNK, CHUNK, RW), 0);
     for (int i = 0; i < 300; ++i) out[i] = (unsigned char)i;
-    CHECK_EQ(guest_copy_out(&memory, 4 * CHUNK - 150, out, sizeof out), 0);
-    CHECK_EQ(((unsigned char *)paged.slot[4])[0], 150);
-    CHECK_EQ(((unsigned char *)paged.slot[3])[CHUNK - 1], 149);
-    CHECK_EQ(guest_copy_in(&memory, 4 * CHUNK - 150, in, sizeof in), 0);
+    CHECK_EQ(guest_copy_out(&a.memory, 4 * CHUNK - 150, out, sizeof out), 0);
+    CHECK(paged->slot[4] != paged->slot[3] + CHUNK);
+    CHECK_EQ(guest_window_piece(w, 4 * CHUNK - 10, 100), 10);
+    CHECK_EQ(((unsigned char *)paged->slot[4])[0], 150);
+    CHECK_EQ(((unsigned char *)paged->slot[3])[CHUNK - 1], 149);
+    CHECK_EQ(guest_copy_in(&a.memory, 4 * CHUNK - 150, in, sizeof in), 0);
     CHECK(!memcmp(in, out, sizeof in));
-    CHECK_EQ(guest_memory_prefix(&memory, (GuestAddress){4 * CHUNK - 150}, 300, GUEST_WRITE), 300);
-    CHECK_EQ(guest_memory_piece_prefix(&memory, (GuestAddress){4 * CHUNK - 150}, 300, GUEST_WRITE), 150);
-    CHECK(!guest_memory_span(&memory, 4 * CHUNK - 150, 300));
+    CHECK_EQ(guest_memory_piece_prefix(&a.memory, (GuestAddress){4 * CHUNK - 150}, 300, GUEST_WRITE), 150);
+    CHECK(!guest_memory_span(&a.memory, 4 * CHUNK - 150, 300));
     char name[16];
-    memcpy((unsigned char *)paged.slot[3] + CHUNK - 3, "abc", 3);
-    memcpy((unsigned char *)paged.slot[4], "de", 3);
-    CHECK_EQ(guest_copy_string(&memory, 4 * CHUNK - 3, name, sizeof name), 0);
+    memcpy((unsigned char *)paged->slot[3] + CHUNK - 3, "abc", 3);
+    memcpy((unsigned char *)paged->slot[4], "de", 3);
+    CHECK_EQ(guest_copy_string(&a.memory, 4 * CHUNK - 3, name, sizeof name), 0);
     CHECK(!strcmp(name, "abcde"));
-    guest_memory_fill(&memory, 4 * CHUNK - 2, 0x55, 4);
-    CHECK_EQ(((unsigned char *)paged.slot[3])[CHUNK - 1], 0x55);
-    CHECK_EQ(((unsigned char *)paged.slot[4])[1], 0x55);
+    guest_memory_fill(&a.memory, 4 * CHUNK - 2, 0x55, 4);
+    CHECK_EQ(((unsigned char *)paged->slot[3])[CHUNK - 1], 0x55);
+    CHECK_EQ(((unsigned char *)paged->slot[4])[1], 0x55);
+    CHECK_EQ(takes, 3);
+
+    // A fork: the child shares chunks 2..4 (and nothing is copied); either's write copies the chunk.
+    Space b;
+    space_init(&b, 2 * CHUNK, 3 * CHUNK);
+    CHECK_EQ(guest_paged_map(&b.paged, 2 * CHUNK, 3 * CHUNK, RW), 0);
+    CHECK_EQ(guest_paged_fork(&b.paged, paged, 2 * CHUNK, 3 * CHUNK), 0);
+    CHECK_EQ(takes, 3);
+    CHECK_EQ(b.paged.slot[2], paged->slot[2]);
+    CHECK_EQ(paged->store[2], 0);
+    CHECK_EQ(b.paged.store[2], 0);
+    CHECK(copy_bits(paged, 2) && copy_bits(&b.paged, 2));
+    CHECK_EQ(guest_copy_in(&b.memory, 4 * CHUNK - 150, in, 300), 0);
+    CHECK_EQ(guest_copy_in(&a.memory, 4 * CHUNK - 150, out, 300), 0);
+    CHECK(!memcmp(in, out, 300));
+    unsigned char nine = 9;
+    CHECK_EQ(guest_copy_out(&b.memory, 2 * CHUNK + 5, &nine, 1), 0); // the child's write
+    CHECK_EQ(takes, 4);
+    CHECK(b.paged.slot[2] != paged->slot[2]);
+    CHECK_EQ(((unsigned char *)paged->slot[2])[5], 7);
+    CHECK_EQ(((unsigned char *)b.paged.slot[2])[5], 9);
+    // The parent holds its chunk 2 alone again: its write copies nothing.
+    CHECK_EQ(paged->store[2], 0); // until something writes
+    CHECK_EQ(guest_copy_out(&a.memory, 2 * CHUNK + 6, &nine, 1), 0);
+    CHECK_EQ(takes, 4);
+    CHECK_EQ(paged->store[2], paged->slot[2]);
+    // A mapping of zeroes over part of a shared chunk: the child's own copy, cleared there; the
+    // parent's bytes as they were.
+    CHECK_EQ(guest_paged_map(&b.paged, 3 * CHUNK, PAGE, RW), 0);
+    CHECK_EQ(takes, 5);
+    CHECK(b.paged.slot[3] != paged->slot[3]);
+    CHECK(all_zero((unsigned char *)b.paged.slot[3], PAGE));
+    CHECK_EQ(((unsigned char *)paged->slot[3])[CHUNK - 1], 0x55);
+    CHECK_EQ(((unsigned char *)b.paged.slot[3])[CHUNK - 1], 0x55);
+    // MADV_DONTNEED of a whole chunk of its own: the chunk of zeroes again, the chunk given back.
+    int given = gives;
+    CHECK_EQ(guest_paged_zero(&b.paged, 2 * CHUNK, CHUNK), 0);
+    CHECK_EQ(b.paged.slot[2], (uintptr_t)zero);
+    CHECK_EQ(gives, given + 1);
+    guest_paged_clear(&b.paged);
+    free(b.tables);
+
+    // A fork whose child has a page of its own in a chunk (outside what is copied): a copy of the part.
+    space_init(&b, 2 * CHUNK, 3 * CHUNK);
+    CHECK_EQ(guest_paged_map(&b.paged, 2 * CHUNK, PAGE, RW), 0); // the child's own page
+    CHECK_EQ(guest_copy_out(&b.memory, 2 * CHUNK, &nine, 1), 0);
+    CHECK_EQ(guest_paged_map(&b.paged, 2 * CHUNK + PAGE, CHUNK - PAGE, RW), 0);
+    CHECK_EQ(guest_paged_fork(&b.paged, paged, 2 * CHUNK + PAGE, CHUNK - PAGE), 0);
+    CHECK(b.paged.slot[2] != paged->slot[2]);
+    CHECK_EQ(((unsigned char *)b.paged.slot[2])[0], 9);
+    CHECK_EQ(((unsigned char *)b.paged.slot[2])[PAGE], ((unsigned char *)paged->slot[2])[PAGE]);
+    guest_paged_clear(&b.paged);
+    free(b.tables);
 
     // Half a chunk unmapped: the chunk stays, mixed; the rest unmapped: back to the host.
-    guest_paged_unmap(&paged, 4 * CHUNK, CHUNK / 2);
-    CHECK(paged.slot[4] != 0);
-    CHECK_EQ(paged.load[4], 0);
-    guest_paged_unmap(&paged, 4 * CHUNK + CHUNK / 2, CHUNK / 2);
-    CHECK_EQ(paged.slot[4], 0);
-    CHECK_EQ(gives, 1);
+    given = gives;
+    guest_paged_unmap(paged, 4 * CHUNK, CHUNK / 2);
+    CHECK(paged->slot[4] != 0);
+    CHECK_EQ(paged->load[4], 0);
+    guest_paged_unmap(paged, 4 * CHUNK + CHUNK / 2, CHUNK / 2);
+    CHECK_EQ(paged->slot[4], 0);
+    CHECK_EQ(gives, given + 1);
 
-    // Out of chunks: ENOMEM, and the chunks taken for it back.
-    int before = takes - gives;
-    CHECK_EQ(guest_paged_map(&paged, 10 * CHUNK, 8 * CHUNK, RW), -LINUX_ENOMEM);
-    CHECK_EQ(takes - gives, before);
-    CHECK_EQ(paged.slot[10], 0);
+    // Out of memory: mapping still works (zeroes), a write that needs a copy does not: a system call's
+    // check is short (-EFAULT), and a mapping over part of a chunk not its own fails, changing nothing.
+    limit = takes - gives;
+    CHECK_EQ(guest_paged_map(paged, 10 * CHUNK, 8 * CHUNK, RW), 0);
+    a.region = (GuestRegion){.start = {2 * CHUNK}, .size = 16 * CHUNK, .permissions = GUEST_READ | GUEST_WRITE};
+    CHECK_EQ(guest_memory_prefix(&a.memory, (GuestAddress){11 * CHUNK}, 16, GUEST_WRITE), 0);
+    CHECK_EQ(guest_memory_prefix(&a.memory, (GuestAddress){11 * CHUNK}, 16, GUEST_READ), 16);
+    CHECK_EQ(guest_memory_own(&a.memory, 11 * CHUNK, 16), -LINUX_ENOMEM);
+    CHECK_EQ(paged->slot[11], (uintptr_t)zero);
+    limit = POOL;
 
     // Everything gone: every chunk back, the tables zero again.
-    guest_paged_clear(&paged);
+    guest_paged_clear(paged);
     CHECK_EQ(takes, gives);
-    CHECK(all_zero(tables, table_bytes));
+    CHECK(all_zero(a.tables, guest_paged_table_bytes(SHIFT, SPACE)));
 
-    free(tables);
+    free(a.tables);
+    free(zero);
     free(pool);
     return check_result();
 }

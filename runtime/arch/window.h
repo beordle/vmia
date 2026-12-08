@@ -70,18 +70,22 @@
 //   - slot[c]: the host address of chunk c's first byte, 0 where the chunk holds no mapping. What
 //     core reads (guest_window_host).
 //   - load[c], store[c]: slot[c] where every page of the chunk may be read (read and written: what an
-//     atomic read-modify-write needs too), else 0. What
+//     atomic read-modify-write needs too; and the chunk is the window's alone), else 0. What
 //     translated code reads: an access of n bytes at g is at load[g >> shift] + (g & mask) when the
 //     entry is not 0 and the access stays in the chunk; anything else (a chunk none of whose entries
 //     allow it, a page boundary of a chunk whose pages differ, an address past `size`, an access that
 //     runs into the next chunk) goes to guest_window_paged_access, which checks the pages, and past
 //     it to the host, which decides the fault. So permissions cost the common access nothing: they
 //     are which table it reads.
-//   - pages[g >> GUEST_WINDOW_PAGE_SHIFT]: GUEST_WINDOW_PAGE_* of each page.
+//   - pages[g >> GUEST_WINDOW_PAGE_SHIFT]: GUEST_WINDOW_PAGE_* of each page: MAPPED, READ and WRITE as
+//     the guest's mappings have them, and COPY on each mapped page of a chunk that is not the
+//     window's alone (copy on write: a chunk of zeroes every window shares, or one a fork shares
+//     with the parent), which nothing may write until the window has a copy of its own
+//     (core/mm/guest_paged.h). A chunk that is shared has no store entry.
 // Every table is zero where nothing is mapped: a window whose mappings are all gone has its tables
 // as fresh memory has them, so that a host hands the same tables to the next window as they are.
 #define GUEST_WINDOW_PAGE_SHIFT 12
-enum { GUEST_WINDOW_PAGE_MAPPED = 1, GUEST_WINDOW_PAGE_READ = 2, GUEST_WINDOW_PAGE_WRITE = 4 };
+enum { GUEST_WINDOW_PAGE_MAPPED = 1, GUEST_WINDOW_PAGE_READ = 2, GUEST_WINDOW_PAGE_WRITE = 4, GUEST_WINDOW_PAGE_COPY = 8 };
 
 #include <stdint.h>
 
@@ -140,14 +144,16 @@ static inline uintptr_t guest_window_paged_host(const GuestWindow *window, uint6
 
 // A paged window's host address of an access of `size` bytes (at most a page) at `guest` that the
 // permissions of its pages allow (`need`, GUEST_WINDOW_PAGE_*) and that lies in one chunk; else 0:
-// the access is the host's to make or to fault. What translated code goes to when its table says no
-// (above).
+// the access is the host's to make or to fault. A write to a chunk that is not the window's alone
+// (GUEST_WINDOW_PAGE_COPY) is the host's too: it copies the chunk first. What translated code goes to
+// when its table says no (above).
 static inline uintptr_t guest_window_paged_access(const GuestWindow *window, uint64_t guest, unsigned size,
                                                    unsigned need) {
     uint64_t mask = (UINT64_C(1) << window->shift) - 1;
+    unsigned test = need | (need & GUEST_WINDOW_PAGE_WRITE ? GUEST_WINDOW_PAGE_COPY : 0);
     if (guest >= window->size || window->size - guest < size || (guest & mask) + size - 1 > mask) return 0;
-    if ((window->pages[guest >> GUEST_WINDOW_PAGE_SHIFT] & need) != need ||
-        (window->pages[(guest + size - 1) >> GUEST_WINDOW_PAGE_SHIFT] & need) != need)
+    if ((window->pages[guest >> GUEST_WINDOW_PAGE_SHIFT] & test) != need ||
+        (window->pages[(guest + size - 1) >> GUEST_WINDOW_PAGE_SHIFT] & test) != need)
         return 0;
     return window->slot[guest >> window->shift] + (uintptr_t)(guest & mask);
 }
