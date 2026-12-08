@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -42,12 +43,33 @@ static int host_protection(unsigned access) {
     return (access & GUEST_READ ? PROT_READ : 0) | (access & GUEST_WRITE ? PROT_WRITE : 0);
 }
 
+int linux_memory_copy_in(void *host, uint64_t size, int protection, const MmSource *source, uint64_t offset) {
+    void *result = mmap(host, (size_t)size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (result == MAP_FAILED) return -errno;
+    if (offset < source->length)
+        memcpy(host, (const unsigned char *)source->contents + offset,
+               (size_t)(source->length - offset < size ? source->length - offset : size));
+    return mprotect(host, (size_t)size, protection) ? -errno : 0;
+}
+
 static int host_map(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
                     const MmSource *source, uint64_t offset) {
     (void)space;
+    void *want = (void *)(uintptr_t)start;
+    if (source && source->contents) {
+        // A copy, which MM_REPLACE alone may put over what is there.
+        if (!(flags & MM_REPLACE)) {
+            void *placed = mmap(want, (size_t)size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+            if (placed == MAP_FAILED) return -errno;
+            if (placed != want) {
+                munmap(placed, (size_t)size);
+                return -LINUX_EEXIST;
+            }
+        }
+        return linux_memory_copy_in(want, size, host_protection(access), source, offset);
+    }
     int map_flags = (flags & MM_SHARED ? MAP_SHARED : MAP_PRIVATE) | (source ? 0 : MAP_ANONYMOUS) |
                     (flags & MM_REPLACE ? MAP_FIXED : MAP_FIXED_NOREPLACE);
-    void *want = (void *)(uintptr_t)start;
     void *result = mmap(want, (size_t)size, host_protection(access), map_flags, source ? (int)source->host_file : -1,
                         (off_t)offset);
     if (result == MAP_FAILED) return -errno;

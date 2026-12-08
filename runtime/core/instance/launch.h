@@ -77,8 +77,10 @@ const char *instance_default_state_dir(char *buffer, size_t size);
 // the host to keep the default environment of `vmia shell` under $VMIA_HOME. Each but the first returns 0, or
 // INSTANCE_FAILED with why on stderr.
 //
-// Whether there is a file or a directory at `path` (1) or not (0).
-int instance_path_exists(const char *path);
+// What is at `path`, a symbolic link followed: nothing, a directory, or something else (a file). The
+// command line tells a root that is a rootfs pack from one that is a directory by it (RUN_ROOT_PACK).
+typedef enum { INSTANCE_PATH_NONE, INSTANCE_PATH_FILE, INSTANCE_PATH_DIRECTORY } InstancePathKind;
+InstancePathKind instance_path_kind(const char *path);
 // Makes the directory `path` and the ones above it that are missing, private to this user.
 int instance_make_directory(const char *path);
 

@@ -397,6 +397,8 @@ int64_t kernel_path_resolve(KernelTask *task, int dirfd, uint64_t path_address, 
 
 `/tmp` 的差异是历史原因：macOS 的 `/tmp` 由代理文件系统提供。
 
+**根**的组装现在是 core 的一份（`core/fs/root.h`，`kernel_root_mount`），Linux 和 Windows 的 worker 都用它：宿主只打开宿主目录、映射 rootfs 包、打开 `--upper` 的目录，挂什么、怎么叠由 core 决定——目录照原样或叠上 `--upper`；包叠上 `--upper` 或一层内存 tmpfs，`:ro` 时就是包本身；空根是 tmpfs。`/tmp` 只在根是宿主目录时是目录自己的（`kernel_root_builtins`）。规则和设计见 `31-cli.md` 第 3 步的"根的种类"。macOS 的根仍由 `proxy_fs_mount` 叠，规则相同。
+
 ### tmpfs
 
 `core/fs/tmpfs.h`。`/dev/shm` 在所有 worker 上都是 tmpfs，由 core 的 `kernel_vfs_init`/`kernel_vfs_mount`

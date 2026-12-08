@@ -534,35 +534,22 @@ static int add_mount(WindowsWorkerOptions *worker, const RunMount *mount) {
     return 0;
 }
 
-// Whether the host path names a file rather than a directory.
-static int is_file(const char *path) {
-    wchar_t *wide = windows_wide_from_utf8(path);
-    DWORD attributes = wide ? GetFileAttributesW(wide) : INVALID_FILE_ATTRIBUTES;
-    free(wide);
-    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
-}
-
-// The guest's root (WindowsWorkerOptions). --root names a host directory, or on this host a file
-// that is a rootfs pack (core/fs/imagefs.h): the pack is never written, so what the guest changes
-// of it stays in memory and goes with the instance, or in the host directory --upper names; with
-// :ro the root is the pack alone. Of the images, this host has only `scratch` yet, an empty root
-// in memory.
+// The guest's root (WindowsWorkerOptions), as core puts it together (core/fs/root.h): a host
+// directory, handed to the worker as the host directory at "/"; a rootfs pack; or, for the image
+// `scratch` and a restore that names no root, nothing. --upper's directory takes what the guest
+// changes of either of the first two.
 static int set_root(WindowsWorkerOptions *worker, const RunSpec *spec) {
     if (run_spec_empty_root(spec)) return 0;
     const RunMount *root = &spec->root;
-    if (!is_file(root->host)) {
-        if (spec->upper) return fail("--upper over a directory is not available on this host yet: it goes with a rootfs pack");
-        return add_mount(worker, root);
-    }
-    if (root->immutable) return fail("--root %s: a rootfs pack never changes; :ro is the pack alone", root->host);
-    if (root->read_only && spec->upper) return fail("--upper takes what the guest changes of the root, which :ro forbids");
-    if ((worker->rootfs = open_host(root->host, 0)) == INVALID_HANDLE_VALUE)
+    if (spec->root_kind == RUN_ROOT_DIRECTORY) {
+        if (add_mount(worker, root)) return -1;
+    } else if ((worker->rootfs = open_host(root->host, 0)) == INVALID_HANDLE_VALUE) {
         return fail("cannot open the rootfs pack %s (0x%lx)", root->host, GetLastError());
-    if (!spec->upper) {
+    } else {
         worker->rootfs_writable = !root->read_only;
-    } else if ((worker->rootfs_upper = open_host(spec->upper, 1)) == INVALID_HANDLE_VALUE) {
-        return fail("cannot open the upper directory %s (0x%lx)", spec->upper, GetLastError());
     }
+    if (spec->upper && (worker->rootfs_upper = open_host(spec->upper, 1)) == INVALID_HANDLE_VALUE)
+        return fail("cannot open the upper directory %s (0x%lx)", spec->upper, GetLastError());
     return 0;
 }
 

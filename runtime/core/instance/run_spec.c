@@ -82,13 +82,21 @@ int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size
             if (spec->mounts[i].cache != RUN_CACHE_DEFAULT) return unavailable(message, capacity, "-v with cache=");
     }
     // The root. No host carries an image yet but the empty one, where it has that.
-    if (spec->root_kind != RUN_ROOT_DIRECTORY && !(host->empty_root && run_spec_empty_root(spec))) {
+    bool pack = spec->root_kind == RUN_ROOT_PACK;
+    if (pack && !host->pack_root) return unavailable(message, capacity, "--root with a rootfs pack");
+    if (spec->root_kind != RUN_ROOT_DIRECTORY && !pack && !(host->empty_root && run_spec_empty_root(spec))) {
         if (spec->restore)
             return refuse(message, capacity, "", "a restore needs the root the guest ran in: name it with --root");
         if (!spec->image)
             return refuse(message, capacity, "", "this vmia carries no default environment yet: name the guest's root with --root");
         return refuse(message, capacity, spec->image, "this vmia carries no images yet: name the guest's root with --root");
     }
+    if (pack && spec->root.immutable)
+        return refuse(message, capacity, "--root", "a rootfs pack never changes: :immutable is for a directory, :ro is the pack alone");
+    if (pack && spec->root.cache != RUN_CACHE_DEFAULT)
+        return refuse(message, capacity, "--root", "cache= is for a directory: a rootfs pack's names never change");
+    if (spec->upper && spec->root_kind != RUN_ROOT_DIRECTORY && !pack)
+        return refuse(message, capacity, "--upper", "it takes what the guest changes of the root --root names");
     // A snapshot has its program; nothing else that can be a root has a command of its own yet.
     if (!spec->restore && !spec->argv.count) return refuse(message, capacity, "", "name the program to run in the root");
     return 0;

@@ -107,6 +107,8 @@
 #include "core/fd/fasync.h"
 #include "../core/fs/indexfs.h"
 #include "../core/fs/overlayfs.h"
+#include "../core/fs/root.h"
+#include "../core/fs/imagefs.h"
 #include "core/event/futex.h"
 #include "../core/guest.h"
 #include "../core/host.h"
@@ -154,6 +156,7 @@
 #include <sys/auxv.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/resource.h>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -269,9 +272,16 @@ static struct {
     KernelLocalInstance instance; // its process table is in memory every worker of the instance maps
     KernelEgressConfig egress; // where guest network traffic goes (instance.instance.egress)
     const RunSpec *spec; // what the instance was started with
-    DirFs root;    // the guest's root file system; with --upper, its lower layer
-    KernelIndexFs root_index; // an immutable root: what the guest sees of `root`
-    DirFs upper;   // --upper, the overlay's upper layer
+    // The guest's root file system (core/fs/root.h), from what this worker opened of it: a host
+    // directory (`root`, and what the guest sees of an immutable one) or a rootfs pack (`pack`,
+    // mapped at `pack_bytes`), and --upper's directory.
+    KernelRoot root_fs;
+    DirFs root;
+    KernelIndexFs root_index;
+    int pack;
+    void *pack_bytes;
+    size_t pack_size;
+    DirFs upper;
     KernelHostfs root_host, upper_host; // the two as the guest sees them (core/fs/hostfs.h)
     // -v: one host directory each, and what the guest sees of an immutable one.
     struct WorkerVolume {
@@ -279,7 +289,6 @@ static struct {
         KernelHostfs host;
         KernelIndexFs index;
     } *volumes;
-    KernelOverlayFs overlay;
     DirFs devices; // the host's /dev, below the kernel's devices
     KernelMount host_devices;
     HostSerialConfig serial; // --serial: the host's ports the guest has as its own (open_serial)
@@ -411,6 +420,13 @@ static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64
 // mmap of open file `file` (args[4], its descriptor, unused here).
 static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, const uint64_t args[6]) {
     if (kernel_tmpfs_is_memfd(file)) return kernel_tmpfs_memfd_map(file, args, map_memfd, &self->space);
+    // A file of a rootfs pack (core/fs/imagefs.h): its bytes, which never change, are copied.
+    const void *bytes;
+    size_t size;
+    if (!kernel_imagefs_contents(file, &bytes, &size)) {
+        MmSource copy = {.host_file = -1, .contents = bytes, .length = size};
+        return linux_memory_map(&self->space, args, &copy);
+    }
     // The host file holds the pages (a FUSE passthrough open's is its backing file).
     const GuestFdResource *host = guest_resource_host_file(file);
     MmSource source = {.host_file = host_file_fd(host)};
@@ -1591,13 +1607,39 @@ static KernelFsLayer open_directory(const RunMount *mount, const char *option, D
     return layer;
 }
 
-static void mount_file_systems(WorkerProcess *self) {
-    const RunSpec *spec = worker.spec;
-    KernelFiles *files = &self->kernel_files;
-    if (kernel_files_init(files, &self->files, GUEST_X86_64, &kernel_block_hooks))
-        fail("cannot allocate the filesystem context");
-    unsigned flags;
-    KernelFsLayer lower = open_directory(&spec->root, "--root", &worker.root, &worker.root_host, &worker.root_index, &flags);
+// Maps the rootfs pack --root names, read-only, for as long as the worker runs: its descriptor is
+// what the loader maps the pack's programs from (KernelImageFs.host_file).
+static void open_pack(const char *path, KernelRootSource *source) {
+    struct stat status;
+    worker.pack = open(path, O_RDONLY | O_CLOEXEC);
+    if (worker.pack < 0 || fstat(worker.pack, &status) || !S_ISREG(status.st_mode) || !status.st_size)
+        fail_setting("--root", "cannot open the rootfs pack");
+    worker.pack_size = (size_t)status.st_size;
+    worker.pack_bytes = mmap(NULL, worker.pack_size, PROT_READ, MAP_PRIVATE, worker.pack, 0);
+    if (worker.pack_bytes == MAP_FAILED) fail_setting("--root", "cannot map the rootfs pack");
+    source->pack = worker.pack_bytes;
+    source->pack_size = worker.pack_size;
+    source->pack_file = worker.pack;
+}
+
+// The root (core/fs/root.h) and the root's own file systems: what the guest sees at "/".
+static unsigned mount_root(const RunSpec *spec, KernelFiles *files) {
+    KernelRootSource source = {.pack_file = -1};
+    unsigned flags = 0;
+    switch (spec->root_kind) {
+    case RUN_ROOT_DIRECTORY:
+        source.kind = KERNEL_ROOT_DIRECTORY;
+        source.directory = open_directory(&spec->root, "--root", &worker.root, &worker.root_host, &worker.root_index, &flags);
+        source.directory_read_only = (flags & KERNEL_MOUNT_READ_ONLY) != 0;
+        break;
+    case RUN_ROOT_PACK:
+        source.kind = KERNEL_ROOT_PACK;
+        source.pack_alone = spec->root.read_only;
+        open_pack(spec->root.host, &source);
+        break;
+    default: source.kind = KERNEL_ROOT_EMPTY; break; // run_spec_check let only the empty root through
+    }
+    KernelFsLayer changes;
     if (spec->upper) {
         if (dir_fs_init(&worker.upper, spec->upper, &kernel_block_hooks))
             fail_setting("--upper", "cannot open the host directory");
@@ -1605,14 +1647,26 @@ static void mount_file_systems(WorkerProcess *self) {
         worker.upper.cache = KERNEL_FS_CACHE_TRUST;
         kernel_hostfs_init(&worker.upper_host, &dir_fs_hostfs, &worker.upper, dir_fs_root(&worker.upper),
                            &worker.instance.instance, &kernel_block_hooks);
-        KernelFsLayer changes = {kernel_hostfs_ops(&worker.upper_host), &worker.upper_host, dir_fs_root(&worker.upper)};
-        if (kernel_overlayfs_init(&worker.overlay, changes, &lower, 1) ||
-            !kernel_files_mount(files, "/", &kernel_overlayfs_ops, &worker.overlay,
-                                kernel_overlayfs_root(&worker.overlay), 0))
-            fail_setting("--upper", "cannot mount the root overlay");
-    } else if (!kernel_files_mount(files, "/", lower.ops, lower.fs, lower.root, flags)) {
-        fail_setting("--root", "cannot mount the root directory");
+        changes = (KernelFsLayer){kernel_hostfs_ops(&worker.upper_host), &worker.upper_host, dir_fs_root(&worker.upper)};
+        source.upper = &changes;
     }
+    int error;
+    if (!kernel_root_mount(&worker.root_fs, &source, files, &error))
+        fail_setting(source.kind == KERNEL_ROOT_PACK ? "--root" : spec->upper ? "--upper" : "--root",
+                     source.kind == KERNEL_ROOT_PACK && (error == -LINUX_ENOEXEC || error == -LINUX_EINVAL)
+                         ? "not a rootfs pack"
+                         : "cannot mount the root file system");
+    if (kernel_root_join(&worker.root_fs, &worker.instance.instance)) fail("cannot share the root file system");
+    return kernel_root_builtins(source.kind);
+}
+
+static void mount_file_systems(WorkerProcess *self) {
+    const RunSpec *spec = worker.spec;
+    KernelFiles *files = &self->kernel_files;
+    if (kernel_files_init(files, &self->files, GUEST_X86_64, &kernel_block_hooks))
+        fail("cannot allocate the filesystem context");
+    unsigned flags;
+    unsigned builtins = mount_root(spec, files);
     worker.volumes = spec->mount_count ? calloc(spec->mount_count, sizeof(*worker.volumes)) : NULL;
     if (spec->mount_count && !worker.volumes) fail("cannot allocate the mounts");
     for (size_t i = 0; i < spec->mount_count; ++i) {
@@ -1624,7 +1678,7 @@ static void mount_file_systems(WorkerProcess *self) {
     }
     kernel_builtin_init(&worker.vfs, GUEST_X86_64,
                         KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE |
-                            KERNEL_BUILTIN_IDENTITY,
+                            KERNEL_BUILTIN_IDENTITY | builtins,
                         &self->space.memory, &self->files, random_bytes, process_id, parent_process_id);
     worker.vfs.proc.instance = &worker.instance.instance;
     worker.vfs.dev.open_terminal = open_terminal;
@@ -1643,7 +1697,8 @@ static void mount_file_systems(WorkerProcess *self) {
     // core/ applies the guest's umask to what the guest creates.
     umask(0);
     char directory[KERNEL_PATH_MAX];
-    if (!worker.root.confined && getcwd(directory, sizeof(directory))) kernel_files_chdir(files, directory);
+    if (spec->root_kind == RUN_ROOT_DIRECTORY && !worker.root.confined && getcwd(directory, sizeof(directory)))
+        kernel_files_chdir(files, directory);
 }
 
 // The text of a DNS rules file (--dns rules:FILE); fails the worker when it cannot be read.
@@ -2188,7 +2243,8 @@ const DebugOptionInfo *const instance_debug_options[] = {
 
 static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {
-    .platform = "linux/amd64", .sandboxes = sandboxes, .cache_policy = true, .publish = true, .detach = true,
+    .platform = "linux/amd64", .sandboxes = sandboxes, .empty_root = true, .pack_root = true, .cache_policy = true,
+    .publish = true, .detach = true,
     .exec = true, .serial = true, .snapshot = true,
 };
 

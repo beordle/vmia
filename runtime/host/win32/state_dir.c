@@ -12,11 +12,12 @@
 #include <stdlib.h>
 #include <wchar.h>
 
-int instance_path_exists(const char *path) {
+InstancePathKind instance_path_kind(const char *path) {
     wchar_t *wide = windows_wide_from_utf8(path);
-    int found = wide && GetFileAttributesW(wide) != INVALID_FILE_ATTRIBUTES;
+    DWORD attributes = wide ? GetFileAttributesW(wide) : INVALID_FILE_ATTRIBUTES;
     free(wide);
-    return found;
+    if (attributes == INVALID_FILE_ATTRIBUTES) return INSTANCE_PATH_NONE;
+    return attributes & FILE_ATTRIBUTE_DIRECTORY ? INSTANCE_PATH_DIRECTORY : INSTANCE_PATH_FILE;
 }
 
 int instance_make_directory(const char *path) {

@@ -1167,6 +1167,34 @@ if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
     expect "shadow-overlay-users-again" 0 overlay /bin/sh -c 'stat -c "%U %G %a" /root/secret /home/alice/mine'
     expect_line "shadow-overlay-users-again" stdout 'root root 600'
     expect_line "shadow-overlay-users-again" stdout 'alice alice 644'
+    # The rootfs as a pack (--root FILE, runtime/core/fs/root.h): what the guest changes stays in
+    # memory, :ro is the pack alone, --upper keeps the changes; the pack's programs map its
+    # libraries (a copy of their bytes).
+    pack=$out/rootfs-shadow.pack
+    pack_upper=$out/rootfs-pack-upper-shadow
+    rm -rf "$pack" "$pack_upper"
+    mkdir -p "$pack_upper"
+    if command -v python3 >/dev/null 2>&1 &&
+        python3 -c 'import os, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import pack_rootfs
+root = Path(sys.argv[2]); pack_rootfs.pack_rootfs(root, Path(sys.argv[3]), sorted(os.listdir(root)))' \
+            "$runtime/tools" "$VMIA_TEST_ROOTFS" "$pack"; then
+        expect "shadow-pack" 0 $run --root "$pack" /bin/sh -c \
+            'echo x > /etc/issue; cat /etc/issue; echo t > /tmp/t; cat /tmp/t; apk --version'
+        expect_line "shadow-pack" stdout x
+        expect_line "shadow-pack" stdout t
+        expect_line "shadow-pack" stdout 'apk-tools .*'
+        expect "shadow-pack-ro" 0 $run --root "$pack:ro" /bin/sh -c 'echo x > /etc/issue || echo refused'
+        expect_line "shadow-pack-ro" stdout refused
+        expect "shadow-pack-upper" 0 $run --root "$pack:ro" --upper "$pack_upper" /bin/sh -c 'echo kept > /etc/kept'
+        expect "shadow-pack-upper-again" 0 $run --root "$pack" --upper "$pack_upper" /bin/cat /etc/kept
+        expect_line "shadow-pack-upper-again" stdout kept
+        expect "shadow-pack-immutable" 125 $run --root "$pack:immutable" /bin/true
+    fi
+    # The empty root (the image scratch): a tmpfs, with host directories mounted in it.
+    expect "shadow-scratch" 0 $run -v "$VMIA_TEST_ROOTFS/lib:/lib:ro" -v "$VMIA_TEST_ROOTFS/bin:/bin:ro" scratch \
+        /bin/busybox sh -c 'mkdir /new && echo z > /new/f && cat /new/f; ls /'
+    expect_line "shadow-scratch" stdout z
+    expect_line "shadow-scratch" stdout new
     # The guest's network identity, as busybox's tools read it from netlink, ioctls and files.
     expect "shadow-rootfs-network" 0 rootfs /bin/sh -c 'hostname; hostname -i; ip addr; ip route; ifconfig eth0'
     expect_line "shadow-rootfs-network" stdout vmia
