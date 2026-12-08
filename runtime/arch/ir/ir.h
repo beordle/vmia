@@ -289,7 +289,9 @@ void ir_print(const IrBlock *b, FILE *out);
 // operation `at` (> put): its killer is not before `at`.
 int ir_op_cold_put_applies(const IrBlock *b, uint32_t put, uint32_t at);
 
-// Removes PUTs that a later PUT of the same bytes overwrites before anything can see them (a GET of
+// Folds the integer operations of constants and has the uses of an operation that equals one of
+// its operands (x + 0, x & x, ...) use the operand; removes PUTs that a later PUT of the same bytes
+// overwrites before anything can see them (a GET of
 // them, an exit point, a helper that reads the state, the block's end), then operations whose value
 // nothing uses, and compacts the block; then marks the cold operations (IR_OP_COLD). Returns how
 // many operations it removed.

@@ -1,11 +1,99 @@
 // The optimizations every tier shares (ir.h, ir_optimize). Within one block, since a block is all
-// the IR knows: dead PUTs (most are flags a later instruction sets again: refactor/37-ir.md,
-// "标志位"), then dead values, then compaction, and last the cold operations.
+// the IR knows: integer operations of constants and identities, dead PUTs (most are flags a later
+// instruction sets again: refactor/37-ir.md, "标志位"), then dead values, then compaction, and last
+// the cold operations.
 
 #include "ir.h"
+#include "ir_ops.h"
 
 #include <stdlib.h>
 #include <string.h>
+
+static int integer(IrType ty) { return ty >= IR_I8 && ty <= IR_I64; }
+
+// The value of a pure integer operation of constants `x`, `y` (an operation of one operand ignores
+// `y`): 1, or 0 when it is not one this folds.
+static int fold(const IrOp *op, uint64_t x, uint64_t y, uint64_t *out) {
+    IrType t = (IrType)op->ty, s = (IrType)op->sty;
+    switch ((IrOpcode)op->op) {
+    case IR_ADD: *out = ir_op_add(t, x, y); return 1;
+    case IR_SUB: *out = ir_op_sub(t, x, y); return 1;
+    case IR_MUL: *out = ir_op_mul(t, x, y); return 1;
+    case IR_AND: *out = ir_op_and(t, x, y); return 1;
+    case IR_OR: *out = ir_op_or(t, x, y); return 1;
+    case IR_XOR: *out = ir_op_xor(t, x, y); return 1;
+    case IR_ANDN: *out = ir_op_andn(t, x, y); return 1;
+    case IR_SHL: *out = ir_op_shl(t, x, y); return 1;
+    case IR_SHR: *out = ir_op_shr(t, x, y); return 1;
+    case IR_SAR: *out = ir_op_sar(t, x, y); return 1;
+    case IR_NOT: *out = ir_op_not(t, x); return 1;
+    case IR_NEG: *out = ir_op_neg(t, x); return 1;
+    case IR_EQ: *out = ir_op_eq(s, x, y); return integer(s);
+    case IR_NE: *out = ir_op_ne(s, x, y); return integer(s);
+    case IR_LTU: *out = ir_op_ltu(s, x, y); return integer(s);
+    case IR_LTS: *out = ir_op_lts(s, x, y); return integer(s);
+    case IR_LEU: *out = ir_op_leu(s, x, y); return integer(s);
+    case IR_LES: *out = ir_op_les(s, x, y); return integer(s);
+    case IR_ZEXT: *out = ir_op_zext(s, x); return integer(s);
+    case IR_SEXT: *out = ir_op_sext(s, t, x); return integer(s);
+    case IR_TRUNC: *out = ir_op_trunc(t, x); return integer(s);
+    default: return 0;
+    }
+}
+
+// The value an integer operation is equal to without computing anything (x + 0, x & x, the
+// truncation of x extended to x's own type...), or IR_NONE.
+static IrValue identity(const IrBlock *b, const IrOp *op) {
+    const IrOp *ops = b->ops;
+    int cb = op->b != IR_NONE && ops[op->b].op == IR_CONST && integer((IrType)ops[op->b].ty);
+    uint64_t y = cb ? ops[op->b].imm & ir_mask((IrType)ops[op->b].ty) : 0, m = ir_mask((IrType)op->ty);
+    switch ((IrOpcode)op->op) {
+    case IR_ADD: case IR_SUB: case IR_OR: case IR_XOR: return (op->op == IR_OR && op->a == op->b) || (cb && y == 0) ? op->a : IR_NONE;
+    case IR_SHL: case IR_SHR: case IR_SAR: case IR_ROL: case IR_ROR:
+        // The count is modulo the width (ir.h): a multiple of it shifts nothing.
+        return cb && (y & (ir_bits((IrType)op->ty) - 1)) == 0 ? op->a : IR_NONE;
+    case IR_AND: return op->a == op->b || (cb && (y & m) == m) ? op->a : IR_NONE;
+    case IR_MUL: return cb && y == 1 ? op->a : IR_NONE;
+    case IR_ZEXT: case IR_SEXT: case IR_TRUNC: {
+        if (op->sty == op->ty) return op->a;
+        if (op->op != IR_TRUNC) return IR_NONE;
+        const IrOp *in = &ops[op->a];
+        // Truncating what was extended back to the type it was extended from.
+        return (in->op == IR_ZEXT || in->op == IR_SEXT) && in->sty == op->ty ? in->a : IR_NONE;
+    }
+    default: return IR_NONE;
+    }
+}
+
+// Forwards: folds the integer operations of constants into constants and has the uses of an
+// operation equal to one of its operands use that operand; what is left unused is for
+// remove_dead_values.
+static void simplify(IrBlock *b) {
+    IrValue *same = malloc((b->nops ? b->nops : 1) * sizeof *same);
+    if (!same) return;
+    for (uint32_t i = 0; i < b->nops; ++i) {
+        IrOp *op = &b->ops[i];
+        same[i] = i;
+        if (op->a != IR_NONE && op->a < i) op->a = same[op->a];
+        if (op->b != IR_NONE && op->b < i) op->b = same[op->b];
+        if (op->c != IR_NONE && op->c < i) op->c = same[op->c];
+        if (!integer((IrType)op->ty) || op->a == IR_NONE || op->a >= i || op->c != IR_NONE ||
+            (op->b != IR_NONE && op->b >= i))
+            continue;
+        const IrOp *x = &b->ops[op->a], *y = op->b != IR_NONE ? &b->ops[op->b] : NULL;
+        uint64_t value;
+        if (x->op == IR_CONST && integer((IrType)x->ty) && (!y || (y->op == IR_CONST && integer((IrType)y->ty))) &&
+            fold(op, x->imm & ir_mask((IrType)x->ty), y ? y->imm & ir_mask((IrType)y->ty) : 0, &value)) {
+            op->op = IR_CONST, op->imm = value, op->a = op->b = IR_NONE, op->aux = 0;
+            continue;
+        }
+        IrValue v = identity(b, op);
+        if (v != IR_NONE) same[i] = v;
+    }
+    if (b->term.cond != IR_NONE && b->term.cond < b->nops) b->term.cond = same[b->term.cond];
+    if (b->term.target != IR_NONE && b->term.target < b->nops) b->term.target = same[b->term.target];
+    free(same);
+}
 
 static int helper_reads_state(const IrOp *op) {
     const IrHelper *helper = (const IrHelper *)(uintptr_t)op->imm;
@@ -208,6 +296,7 @@ int ir_op_cold_put_applies(const IrBlock *b, uint32_t put, uint32_t at) {
 
 uint32_t ir_optimize(IrBlock *b) {
     if (b->oom || !b->guest) return 0;
+    simplify(b);
     uint32_t removed = remove_dead_puts(b);
     removed += remove_dead_values(b);
     if (removed) compact(b);
