@@ -7,7 +7,40 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
+
+// Parses RFC 7231 IMF-fixdate ("Wed, 09 Dec 2026 03:18:40 GMT") and seeds the ESP32 RTC
+// if wall-clock time is still unset (< 2024-01-01). Zero extra RTT fallback when UDP 123 is blocked.
+static void maybe_sync_rtc_from_http_date(const char *v, size_t len) {
+    if (time(NULL) >= 1704067200LL || len < 25) return;
+    static const char *const months[12] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+    const char *comma = memchr(v, ',', len);
+    if (!comma || (size_t)(comma - v) + 22 > len) return;
+    const char *p = comma + 1;
+    while (*p == ' ') ++p;
+    int day = atoi(p);
+    p = strchr(p, ' ');
+    if (!p) return;
+    while (*p == ' ') ++p;
+    int mon = -1;
+    for (int i = 0; i < 12; ++i)
+        if (memcmp(p, months[i], 3) == 0) { mon = i; break; }
+    if (mon < 0) return;
+    int year = 0, hh = 0, mm = 0, ss = 0;
+    if (sscanf(p + 3, " %d %d:%d:%d", &year, &hh, &mm, &ss) != 4 || year < 2024) return;
+    // Civil date to Unix epoch (Howard Hinnant algorithm, UTC).
+    int y = year - (mon < 2 ? 1 : 0);
+    int era = y / 400;
+    int yoe = y - era * 400;
+    int doy = (153 * (mon + (mon >= 2 ? -2 : 10)) + 2) / 5 + day - 1;
+    int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int64_t days = (int64_t)era * 146097 + doe - 719468;
+    int64_t sec = days * 86400 + hh * 3600 + mm * 60 + ss;
+    struct timeval tv = {.tv_sec = (time_t)sec, .tv_usec = 0};
+    settimeofday(&tv, NULL);
+}
 
 static int parse_http_url(const char *url, Esp32HttpSource *src) {
     if (!url || strncmp(url, "http://", 7) != 0) return -LINUX_EINVAL;
@@ -134,6 +167,10 @@ static int http_range_once(Esp32HttpSource *src, uint64_t offset, size_t length,
                 memcpy(src->etag, v, vl);
                 src->etag[vl] = '\0';
             }
+        } else if (ci_starts_with(line, "date:")) {
+            const char *v = line + 5;
+            while (v < eol && (*v == ' ' || *v == '\t')) ++v;
+            maybe_sync_rtc_from_http_date(v, (size_t)(eol - v));
         } else if (ci_starts_with(line, "content-range:")) {
             const char *slash = memchr(line, '/', (size_t)(eol - line));
             if (slash && slash + 1 < eol) {

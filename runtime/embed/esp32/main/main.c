@@ -5,6 +5,7 @@
 #include "esp_event.h"
 #include "esp_heap_caps.h"
 #include "esp_netif.h"
+#include "esp_netif_sntp.h"
 #include "esp_partition.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -18,14 +19,36 @@
 #define VMIA_COS_SNAPSHOT_URL "http://10.0.2.2:18080/bucket/rosetta.snap"
 #endif
 
+#ifndef VMIA_SNTP_ENABLE
+#define VMIA_SNTP_ENABLE 1
+#endif
+#ifndef VMIA_SNTP_SERVER
+#define VMIA_SNTP_SERVER "pool.ntp.org"
+#endif
+
 static EventGroupHandle_t net_events;
 enum { NET_GOT_IP_BIT = 1 << 0 };
+
+static void start_sntp_async(void) {
+#if VMIA_SNTP_ENABLE
+    esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG(VMIA_SNTP_SERVER);
+#if CONFIG_LWIP_DHCP_GET_NTP_SRV
+    cfg.server_from_dhcp = true;
+    cfg.index_of_first_server = 1;
+#endif
+    if (esp_netif_sntp_init(&cfg) == ESP_OK) {
+        printf("[vmia-esp32] sntp started async (%s)\n", VMIA_SNTP_SERVER);
+        fflush(stdout);
+    }
+#endif
+}
 
 static void on_got_ip(void *arg, esp_event_base_t base, int32_t id, void *data) {
     (void)arg; (void)base; (void)id;
     ip_event_got_ip_t *ev = data;
     printf("[vmia-esp32] eth got IP: " IPSTR "\n", IP2STR(&ev->ip_info.ip));
     fflush(stdout);
+    start_sntp_async();
     xEventGroupSetBits(net_events, NET_GOT_IP_BIT);
 }
 
@@ -113,6 +136,7 @@ void app_main(void) {
             "echo '--- ALPINE LINUX x86-64 RUNNING ON ESP32-S3 ---'; "
             "echo -n 'alpine-release: '; cat /etc/alpine-release; "
             "echo -n 'uname: '; uname -a; "
+            "echo -n 'date: '; date -u; "
             "echo -n 'root entries: '; ls / | wc -l; "
             "i=1; sum=0; while [ $i -le 10 ]; do sum=$((sum + i)); i=$((i + 1)); done; "
             "echo \"sum(1..10)=$sum\"; "

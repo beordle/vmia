@@ -795,6 +795,12 @@ int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const ch
     memset(&worker, 0, sizeof(worker));
     if (!rootfs_pack || !rootfs_size || !snapshot_url) return 125;
 
+    // Probe COS URL first before allocating 1.6 MiB KernelInstanceShared, so fallback costs 0 RAM.
+    if (esp32_http_source_init(&worker.lazy_source, &worker.lazy_http, snapshot_url) < 0) {
+        fprintf(stderr, "vmia-esp32: http open failed: %s\n", worker.lazy_http.last_error);
+        return 125;
+    }
+
     const char *msg = guest_cpu_model_init(&worker.cpu, GUEST_X86_64, GUEST_CPU_X86_64_V2, NULL, NULL);
     if (msg) { fprintf(stderr, "vmia-esp32: cpu: %s\n", msg); return 125; }
     guest_isa_policy_init(&worker.isa, &worker.cpu, &worker.cpu, &x86_isa_translator);
@@ -832,11 +838,6 @@ int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const ch
     if (merr) { fprintf(stderr, "vmia-esp32: mount: %s\n", merr); return 125; }
     worker.mounts.vfs.proc.cpu_features = worker.cpu_features;
     if (wasm_stdio_open(&worker.stdio, &self->files)) return 125;
-
-    if (esp32_http_source_init(&worker.lazy_source, &worker.lazy_http, snapshot_url) < 0) {
-        fprintf(stderr, "vmia-esp32: http open failed: %s\n", worker.lazy_http.last_error);
-        return 125;
-    }
 
     static const KernelSnapshotFileKind esp32_host_kinds[] = {
         {KERNEL_SNAPSHOT_FILE_HOST_STREAM, 0, esp32_stdio_snapshot_restore_cb, NULL},
