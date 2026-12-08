@@ -206,11 +206,14 @@ static void check_dispatch(void) {
     kernel_locks_init(&process.locks);
     KernelTask task = {.process = &process};
     kernel_task_link(&task); // in its process: what its calls have to do is known (core/task/observe.h)
-    CHECK_EQ(dispatched(24, &task), 0);                                         // sched_yield
-    CHECK_EQ(dispatched(318, &task), KERNEL_HELD_MM_READ);                      // getrandom
+    // sched_yield is core's alone (a host primitive, core/host_sync.h) and holds nothing.
+    GuestSyscall yield = {.number = 24};
+    CHECK_EQ(linux_x86_64_syscall(&task, &host, &yield).value, 0);
+    CHECK_EQ(task.locks_held, 0);
+    CHECK_EQ(dispatched(26, &task), KERNEL_HELD_MM_READ);                       // msync
     // What changes the address space holds `files` too, which then stands in for `mm` read.
     CHECK_EQ(dispatched(10, &task), KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES);  // mprotect
-    CHECK_EQ(dispatched(22, &task), KERNEL_HELD_FILES);                         // pipe
+    CHECK_EQ(dispatched(73, &task), KERNEL_HELD_FILES);                         // flock
     CHECK_EQ(dispatched(9, &task), KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES | KERNEL_HELD_SIGNALS); // mmap
     check_noreplace_dispatch(&task);
     // A number the table does not list fails before anything is locked.

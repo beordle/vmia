@@ -74,6 +74,8 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
 "${CC:-cc}" -O1 "$here/copy.c" -o "$out/copy"
 "${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
+# Clocks, sleeps, getrandom, pipe2, timerfd and sched_yield, which core answers on every host.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/clocks.c" -o "$out/clocks"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
 # Process creation under load: fork, exec, vfork and posix_spawn, many times over.
@@ -870,6 +872,14 @@ if selected shadow-timers && ! cmp -s "$out/shadow-timers-native.out" "$out/shad
     printf 'shadow-timers: FAILED (output differs from the host kernel'"'"'s)\n'
     diff "$out/shadow-timers-native.out" "$out/shadow-timers.out" | head -n 10 | sed 's/^/    /'
     failed="$failed shadow-timers-output"
+fi
+# The clocks, sleeps and getrandom (tests/linux/clocks.c) answer as the host kernel does.
+expect shadow-clocks-native 0 "$out/clocks"
+expect shadow-clocks 0 $run --root / "$out/clocks"
+if selected shadow-clocks && ! cmp -s "$out/shadow-clocks-native.out" "$out/shadow-clocks.out"; then
+    printf 'shadow-clocks: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/shadow-clocks-native.out" "$out/shadow-clocks.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed shadow-clocks-output"
 fi
 # A fixed-address program (ET_EXEC) changes its own image's protection and grows its brk heap.
 expect shadow-fixed-image-native 0 "$out/smoke" fixed-image

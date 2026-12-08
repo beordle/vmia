@@ -43,7 +43,6 @@ typedef struct {
 
 void kernel_builtin_init(KernelBuiltinMounts *vfs, GuestMachine machine, unsigned mount_flags,
                          const GuestMemory *memory, GuestFdTable *files,
-                         int (*get_random)(void *buf, size_t len),
                          int64_t (*get_pid)(void), int64_t (*get_ppid)(void));
 
 void kernel_builtin_set_process_info(KernelBuiltinMounts *vfs, const char *exe_path,

@@ -46,7 +46,6 @@
 #include "core/net/socket.h"
 #include "../../core/net/unix_socket.h"
 
-#include <bcrypt.h>
 #include <process.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -441,21 +440,6 @@ static int64_t clone_thread(const uint64_t args[6]) {
     kernel_task_link(&child->guest.task); // under clone's locks; it can be interrupted now
     if (!SetEvent(ready)) ExitProcess(125);
     return tid;
-}
-
-static int64_t guest_random(const GuestMemory *memory, const uint64_t args[6]) {
-    if (args[2] & ~UINT64_C(7)) return -22;
-    size_t size = args[1] > 256 * 1024 ? 256 * 1024 : (size_t)args[1];
-    if (!size) return 0;
-    size = guest_memory_prefix(memory, (GuestAddress){args[0]}, size, GUEST_WRITE);
-    if (!size) return -14;
-    if (BCryptGenRandom(NULL, guest_memory_data(memory, args[0]), (ULONG)size, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
-        return -5;
-    return size;
-}
-
-static int64_t guest_nanosleep(const GuestMemory *memory, uint64_t address, uint64_t left) {
-    return windows_nanosleep_guest(memory, address, left, &kernel_block_hooks);
 }
 
 // ---- Files -------------------------------------------------------------------------------------
@@ -1153,11 +1137,6 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     }
     if (op >= GUEST_SOCKET && op <= GUEST_SENDMMSG) return guest_socket_operation(sockets_of(task), op, args);
     switch (op) {
-    case GUEST_PIPE:
-        return kernel_files_pipe(task->process->instance, files, memory, args[0], args[1]);
-    case GUEST_TIMERFD_CREATE: return kernel_timerfd_create(files, (int)(uint32_t)args[0], (unsigned)args[1]);
-    case GUEST_TIMERFD_SET: return kernel_timerfd_settime_guest(files, memory, args);
-    case GUEST_TIMERFD_GET: return kernel_timerfd_gettime_guest(files, memory, args);
     case GUEST_FORK: return fork_process(task, args);
     case GUEST_EXECVE: return exec_guest(task, args);
     case GUEST_CLONE_THREAD: return clone_thread(args);
@@ -1188,16 +1167,10 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
         // restored process know where.
         return (int64_t)windows_brk(memory, &self->image.allocations, self->image.brk_start,
                                     &self->image.brk, args[0]);
-    case GUEST_GETRANDOM: return guest_random(memory, args);
     case GUEST_MADVISE:
         memory_change(self, args[0], args[1]);
         return windows_madvise(memory, &self->image.allocations, args[0], args[1], args[2]);
     case GUEST_MINCORE: return windows_mincore(memory, args[0], args[1], args[2]);
-    case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
-        return linux_clock_operation(memory, op, args, windows_sample_clock);
-    case GUEST_NANOSLEEP: return guest_nanosleep(memory, args[0], args[1]);
-    case GUEST_CLOCK_NANOSLEEP: return windows_clock_nanosleep_guest(memory, args, &kernel_block_hooks);
-    case GUEST_YIELD: SwitchToThread(); return 0;
     case GUEST_TEST_HANDLE: return test_handle(files, args);
     case GUEST_SET_TID_ADDRESS:
         if (args[0] && ((args[0] & 3) || !mapped(memory, args[0], sizeof(uint32_t), GUEST_WRITE))) return -14;

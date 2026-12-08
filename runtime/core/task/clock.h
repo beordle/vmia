@@ -38,6 +38,12 @@ int64_t kernel_clock_realtime_ns(void);
 // monotonic clock does not advance while the host is asleep.
 int64_t host_clock_monotonic_ns(void);
 int64_t host_clock_realtime_ns(void);
+// The host's reading of Linux clock `clock` (CLOCK_REALTIME to CLOCK_BOOTTIME, 0 to 7), or its
+// resolution when `resolution`: seconds and nanoseconds in value. The monotonic clocks are the
+// host's own, without the guest's offset (kernel_clock_offset_ns); the coarse ones as of the last
+// tick, at most a millisecond behind; CLOCK_BOOTTIME goes on while the host sleeps, where the host
+// has such a clock. 0, or a negative Linux errno (EINVAL for a clock it does not have).
+int host_clock_sample(uint32_t clock, int resolution, int64_t value[2]);
 // The CPU time the calling host thread has used, in nanoseconds, and the page faults the host took
 // for it (minor, major), as perf's software counters count them (core/perf/perf.h). A host that
 // does not count faults per thread leaves them 0.
@@ -60,9 +66,17 @@ int kernel_clock_is_monotonic(uint32_t clock);
 int64_t kernel_clock_recheck_deadline_ns(int64_t target, int64_t now);
 
 struct KernelTask;
+// nanosleep(request, remainder) and clock_nanosleep(clock, flags, request, remainder) with Linux's
+// semantics, on the guest's clocks: a handler ends them with EINTR (the time left at `remainder`
+// for a relative sleep), a signal that runs none does not; the clocks that cannot sleep are
+// EOPNOTSUPP. The thread sleeps through HostThread.sleep_until where the host has it.
 int64_t kernel_nanosleep_guest(struct KernelTask *task, uint64_t request, uint64_t remainder);
-typedef int (*KernelClockSample)(uint32_t clock, int resolution, int64_t value[2]);
-int64_t kernel_clock_nanosleep_guest(struct KernelTask *task, const uint64_t args[4], KernelClockSample sample);
+int64_t kernel_clock_nanosleep_guest(struct KernelTask *task, const uint64_t args[4]);
+// clock_gettime, clock_getres, gettimeofday and time: the guest's clocks, from the host's
+// (host_clock_sample) with the monotonic ones ahead by the guest's offset, and the process's own
+// CPU clocks (kernel_cpu_clock), with Linux's arguments.
+typedef enum { KERNEL_CLOCK_GETTIME, KERNEL_CLOCK_GETRES, KERNEL_GETTIMEOFDAY, KERNEL_TIME } KernelClockCall;
+int64_t kernel_clock_call(struct KernelTask *task, KernelClockCall call, const uint64_t args[6]);
 
 typedef struct {
     int64_t sec, usec;

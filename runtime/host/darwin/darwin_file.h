@@ -41,7 +41,6 @@ int darwin_stream_file(int fd, GuestFdResource *out);
 // The worker's standard stream `stream` (0 to 2), `fd` itself or a copy of it: a stream a snapshot
 // records as that stream, which a restore gives the guest again.
 int darwin_standard_file(int fd, int stream, GuestFdResource *out);
-int darwin_pipe_files(const int ends[2], GuestFdResource resources[2]);
 const struct KernelSnapshotFileKind *darwin_snapshot_files(size_t *count);
 // A character device handed over a socket: a terminal of the instance, or else a stream.
 int darwin_character_file(int fd, GuestFdResource *out);

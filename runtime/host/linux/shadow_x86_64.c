@@ -19,6 +19,7 @@
 #include "../../arch/x86_64/shadow_abi.h"
 #include "../../core/errno_map.h"
 #include "core/event/kernel_lock.h"
+#include "core/host_sync.h"
 #include "core/instance/code_share.h"
 #include "core/instance/process_table.h"
 #include "core/task/image.h"
@@ -854,10 +855,6 @@ static _Noreturn void fault(void *context, uint64_t guest_rip, X86ShadowFault ki
     _exit(128 + signal_number);
 }
 
-static int random_bytes(void *buffer, size_t size) {
-    return getrandom(buffer, size, 0) == (ssize_t)size ? 0 : -1;
-}
-
 // The engine reads guest memory under the address space's lock, which a thread inside a system call
 // holds already when its class took it (core/event/kernel_lock.h): the engine's own lock on a
 // fork (pthread_atfork, below) and code invalidated by a change to the address space. Taking it
@@ -1128,7 +1125,7 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
         .safe_point = engine.safe_point ? safe_point : NULL,
         .kick = engine.safe_point ? shadow_kick_state : NULL,
         .policy = engine.insn_policy,
-        .insn = {.random = random_bytes},
+        .insn = {.random = host_random_bytes},
         .trace = debug_option("shadow-trace") != NULL,
         .name_code = perf_map.fd >= 0 ? name_code : NULL,
         .shared = banks,

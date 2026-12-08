@@ -207,11 +207,6 @@ static int open_held_handle(Instance *instance, int64_t handle, uint64_t flags, 
     return -LINUX_EOPNOTSUPP;
 }
 
-static int darwin_vfs_random(void *buf, size_t len) {
-    arc4random_buf(buf, len);
-    return 0;
-}
-
 // The pid /proc/self shows, the calling process's, as Linux's (its parent's, of the instance's table).
 static int64_t darwin_vfs_pid(void) { return kernel_current ? kernel_current->process->pid : root.process.pid; }
 static int64_t darwin_vfs_ppid(void) {
@@ -635,40 +630,6 @@ static int local_socket_inode(enum GuestLocalOperation op, int socket, const cha
     return error;
 }
 
-static int pipe_guest(GuestFdTable *files, uint64_t address, uint64_t flags) {
-    if (flags & ~(LINUX_O_NONBLOCK | LINUX_O_CLOEXEC)) return -22;
-    int fds[2];
-    if (guest_memory_prefix(current()->memory, (GuestAddress){address}, sizeof(fds), GUEST_WRITE) != sizeof(fds))
-        return -14;
-    int pipes[2];
-    if (pipe(pipes)) return -darwin_linux_errno(errno);
-    for (size_t index = 0; index < 2; ++index) {
-        if (fcntl(pipes[index], F_SETFD, FD_CLOEXEC) ||
-            ((flags & LINUX_O_NONBLOCK) && fcntl(pipes[index], F_SETFL, O_NONBLOCK))) {
-            int error = errno;
-            close(pipes[0]);
-            close(pipes[1]);
-            return -darwin_linux_errno(error);
-        }
-    }
-    GuestFdResource ends[2];
-    int error = darwin_pipe_files(pipes, ends);
-    if (error) return error;
-    unsigned descriptor_flags = flags & LINUX_O_CLOEXEC ? GUEST_FD_CLOEXEC : 0;
-    fds[0] = guest_fd_add(files, ends[0], descriptor_flags);
-    if (fds[0] < 0) {
-        guest_resource_close(ends[1]);
-        return fds[0];
-    }
-    fds[1] = guest_fd_add(files, ends[1], descriptor_flags);
-    if (fds[1] < 0) {
-        guest_fd_close(files, fds[0]);
-        return fds[1];
-    }
-    memcpy(guest_memory_data(current()->memory, address), fds, sizeof(fds));
-    return 0;
-}
-
 static int memfd_create_guest(uint64_t name_addr, uint64_t flags) {
     // Allow MFD_CLOEXEC(1) | MFD_ALLOW_SEALING(2) | MFD_NOEXEC_SEAL(8) | MFD_EXEC(16).
     if (flags & ~UINT64_C(0x1b)) return -LINUX_EINVAL;
@@ -764,7 +725,7 @@ static int mount_file_systems(void) {
         builtins |= KERNEL_BUILTIN_UDEV;
     }
     kernel_builtin_init(&vfs, root.process.machine, builtins,
-                        root.memory, &root.files, darwin_vfs_random, darwin_vfs_pid, darwin_vfs_ppid);
+                        root.memory, &root.files, darwin_vfs_pid, darwin_vfs_ppid);
     if (kernel_builtin_join(&vfs, root.process.instance)) return -1;
     vfs.proc.instance = root.process.instance;
     if (darwin_serial_devices(&vfs.dev.serial)) return -1;
@@ -1642,28 +1603,6 @@ static int64_t guest_mincore(uint64_t start, uint64_t length, uint64_t vec_addr)
     return 0;
 }
 
-static int64_t guest_nanosleep(uint64_t request, uint64_t remainder) {
-    int64_t time[2];
-    if (copy_guest_value(request, time, sizeof(time), 0)) return -14;
-    if (time[0] < 0 || time[1] < 0 || time[1] >= 1000000000) return -22;
-    struct timespec delay = {time[0], time[1]}, left = {0, 0};
-    int status, error;
-    for (;;) {
-        kernel_block_begin_current();
-        status = nanosleep(&delay, &left);
-        error = errno;
-        kernel_block_end_current();
-        if (!status || error != EINTR || kernel_signal_deliverable(kernel_current)) break;
-        delay = left;
-    }
-    if (!status) return 0;
-    if (error == EINTR && remainder) {
-        int64_t output[] = {left.tv_sec, left.tv_nsec};
-        if (copy_guest_value(remainder, output, sizeof(output), 1)) return -14;
-    }
-    return -darwin_linux_errno(error);
-}
-
 static int prepare_fork_poll_descriptions(GuestFdTable *files) {
     // A host fork copies the wrappers. Promote pipe and socket descriptions before copying
     // the wrappers so both processes use the identity that receives the child's hold.
@@ -1887,33 +1826,6 @@ static int64_t guest_msync(uint64_t start, uint64_t length, uint64_t flags) {
     return msync(guest_memory_data(current()->memory, start), aligned, dflags) ? -darwin_linux_errno(errno) : 0;
 }
 
-static int64_t guest_clock_nanosleep(uint64_t clk, uint64_t flags, uint64_t request, uint64_t remainder) {
-    if (clk != 0 && clk != 1 && clk != 7) return -LINUX_EINVAL; // REALTIME(0), MONOTONIC(1), BOOTTIME(7)
-    if (flags & ~UINT64_C(1)) return -LINUX_EINVAL; // TIMER_ABSTIME(1)
-    if (!(flags & 1u)) return guest_nanosleep(request, remainder);
-    int64_t req[2];
-    if (copy_guest_value(request, req, sizeof(req), 0)) return -LINUX_EFAULT;
-    if (req[0] < 0 || req[1] < 0 || req[1] >= 1000000000) return -LINUX_EINVAL;
-    int64_t now[2];
-    int err = darwin_sample_clock((uint32_t)clk, 0, now);
-    if (err) return err;
-    int64_t ds = req[0] - now[0];
-    int64_t dn = req[1] - now[1];
-    if (dn < 0) { --ds; dn += 1000000000; }
-    if (ds < 0 || (ds == 0 && dn <= 0)) return 0;
-    struct timespec delay = {(time_t)ds, (long)dn}, left = {0, 0};
-    int status, syserr;
-    for (;;) {
-        kernel_block_begin_current();
-        status = nanosleep(&delay, &left);
-        syserr = errno;
-        kernel_block_end_current();
-        if (!status || syserr != EINTR || kernel_signal_deliverable(kernel_current)) break;
-        delay = left;
-    }
-    return !status ? 0 : -darwin_linux_errno(syserr);
-}
-
 // KernelHostUsage: the host's own; a thread's is the process's (Darwin keeps none per thread here);
 // the children's, in an instance, what core counted of them as well as the host's.
 static int guest_usage(KernelTask *caller, int who, KernelRusage *out) {
@@ -1957,17 +1869,6 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     }
     if (op >= GUEST_SOCKET && op <= GUEST_SENDMMSG) return guest_socket_operation(&current()->sockets, op, args);
     switch (op) {
-    case GUEST_TIMERFD_CREATE:
-        return kernel_timerfd_create(&current()->files, (int)(uint32_t)args[0], (unsigned)args[1]);
-    case GUEST_TIMERFD_SET:
-        return kernel_timerfd_settime_guest(&current()->files, current()->memory, args);
-    case GUEST_TIMERFD_GET:
-        return kernel_timerfd_gettime_guest(&current()->files, current()->memory, args);
-    case GUEST_GETRANDOM: return darwin_guest_random(current()->memory, args);
-    case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY:
-        return linux_clock_operation(current()->memory, op, args, darwin_sample_clock);
-    case GUEST_NANOSLEEP: return guest_nanosleep(args[0], args[1]);
-    case GUEST_CLOCK_NANOSLEEP: return guest_clock_nanosleep(args[0], args[1], args[2], args[3]);
     case GUEST_MSYNC:
         if (memory_managed()) { // core/mm's, on the host's pieces of the range
             MmSpace space = memory_space();
@@ -1975,12 +1876,6 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
         }
         return guest_msync(args[0], args[1], args[2]);
     case GUEST_FUTEX: return futex_guest(kernel_task, args);
-    case GUEST_YIELD:
-        kernel_block_begin_current();
-        sched_yield();
-        kernel_block_end_current();
-        return 0;
-    case GUEST_PIPE: return pipe_guest(kernel_task->syscall_host->files, args[0], args[1]);
     case GUEST_MMAP:
         return memory_managed() ? map_managed_guest(args)
                                                  : map_guest(kernel_task->syscall_host->files, args);
@@ -2066,8 +1961,7 @@ int64_t darwin_inline_child_operation(KernelTask *caller, GuestOperation op, con
     // These operations use the shared address space and the caller's FD table.
     // Process-level adapters require a way to address the inline child's identity.
     switch (op) {
-    case GUEST_PIPE: case GUEST_EXECVE:
-    case GUEST_NANOSLEEP: case GUEST_CLOCK_NANOSLEEP:
+    case GUEST_EXECVE:
     case GUEST_BRK: case GUEST_MMAP: case GUEST_MPROTECT: case GUEST_MUNMAP: case GUEST_MREMAP:
     case GUEST_MADVISE: case GUEST_MINCORE: case GUEST_MSYNC:
         return operation(caller, op, args);

@@ -92,6 +92,14 @@ typedef struct HostProc {                                     // 4f
 
 **完成标准。** 上述 12 个枚举项删除；`darwin_guest.c` 里三段重复的 `EINTR` 判断只剩 `core/` 里的一份。
 
+**状态（2026-12）。** 时钟、睡眠和随机数已经在 core，和上面的计划有两处不同：宿主给的不是 `Host` 表里的 `sample_clock`，而是 `core/host_sync.h` 的链接期函数（`host_clock_sample`、`host_random_bytes`、`host_thread_yield`），因为它们没有状态，每个宿主只有一种；`getrandom` 没有 256 KiB 的上限，照 Linux 6.x 只截到 `MAX_RW_COUNT`（`INT32_MAX` 按页向下取整），分 16 KiB 一块写，块之间有会投递的信号且已写过字节就提前返回。
+
+- `core/task/clock.c`：`kernel_clock_call` 回答 `clock_gettime`、`clock_getres`、`gettimeofday`、`time`（先问 `kernel_cpu_clock`，其余取样后给单调时钟加实例的偏移）；`kernel_nanosleep_guest`、`kernel_clock_nanosleep_guest` 校验参数、处理 `TIMER_ABSTIME`，被会投递的信号打断时返回 `EINTR` 并回写剩余时间，没有处理函数打断的由 core 的系统调用重启接上。睡眠在 core 的 blocker 上等（Linux 的 futex、Darwin 的 `pthread_cond_timedwait_relative_np` 都精确且可打断）；宿主的条件变量精度不够时给可选的 `HostThread.sleep_until`（只有 Windows：高精度 waitable timer，`windows_wait_interruptible` 可打断）。
+- `core/sys_misc.c`：`getrandom_guest`；`/dev/urandom`（`core/fs/devfs.c`）、x86-64 引擎的 `RDRAND`/`RDSEED` 和 `vmia run -d` 的实例名也用 `host_random_bytes`，`kernel_builtin_init` 不再收随机数回调。
+- `core/syscall.c`：`pipe`/`pipe2` 是实例的管道（`kernel_files_pipe`），timerfd 是 core 的；macOS 的管道因此也从宿主管道换成了实例管道（只编译过）。
+- `GuestOperation` 删掉了 `GETRANDOM`、`CLOCK_GETTIME`、`CLOCK_GETRES`、`GETTIMEOFDAY`、`TIME`、`NANOSLEEP`、`CLOCK_NANOSLEEP`、`PIPE`、`YIELD`、`TIMERFD_CREATE/SET/GET`；`linux_clock_operation`、`windows_sample_clock`、`windows_*nanosleep_guest`、`darwin_sample_clock`、`darwin_guest_random`、`instance_random` 和两个影子引擎各自的 `random_bytes` 都删了。
+- 行为由 `tests/linux/clocks.c` 对照宿主内核（check L 的 `shadow-clocks`，wine 下 check S 的 clocks）。此前 Windows worker 有 7 行不同（`clock_nanosleep` 的标志和时钟、`getrandom` 的标志和 256 KiB 上限），macOS x86-64 的 `time` 是 `ENOSYS`。
+
 **验证用例。** gVisor 的 `clock_gettime`、`clock_nanosleep`、`getrandom`；`loader.vdso`。
 
 ## 4b 信号状态

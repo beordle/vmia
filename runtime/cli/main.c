@@ -8,6 +8,7 @@
 
 #include "core/instance/control.h"
 #include "core/instance/launch.h"
+#include "core/host_sync.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,7 +50,7 @@ static int detach_paths(RunSpec *spec, const char *state_dir) {
     if (!spec->name) spec->name = instance_detached_name();
     if (!spec->name) {
         unsigned char bytes[6];
-        if (instance_random(bytes, sizeof(bytes))) {
+        if (host_random_bytes(bytes, sizeof(bytes))) {
             fputs("vmia: -d: no random bytes for the instance's name: give it --name\n", stderr);
             return INSTANCE_FAILED;
         }

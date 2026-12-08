@@ -51,6 +51,14 @@ typedef struct HostThread {
     // process's CPU time from it (core/task/clock.h, kernel_process_cpu); without it, the host's
     // count of its whole process is the guest process's.
     int (*cpu_time)(struct KernelTask *task, uint64_t *user_ns, uint64_t *system_ns);
+    // Optional. Sleeps the calling thread, which runs `task`, until the guest's monotonic clock
+    // (kernel_clock_monotonic_ns) reads `deadline_ns`, as precisely as the host's best timer can:
+    // 0 then (or a little before; the kernel looks at its clock again), or -EINTR as soon as an
+    // interrupt (above) comes for `task`, also one that came before it began to sleep. Called with
+    // no lock of the process held (kernel_block_begin). The kernel's sleeps (nanosleep,
+    // clock_nanosleep: core/task/clock.h) use it; without it, they wait on a blocker, as precise as
+    // the host's condition variables.
+    int (*sleep_until)(struct KernelTask *task, int64_t deadline_ns);
 } HostThread;
 
 typedef enum {

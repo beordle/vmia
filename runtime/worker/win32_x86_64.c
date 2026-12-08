@@ -10,6 +10,7 @@
 #include "../arch/x86_64/insn_isa.h"
 #include "core/task/image.h"
 #include "core/task/vdso.h"
+#include "core/host_sync.h"
 #include "core/mm/mm.h"
 #include "core/event/kernel_lock.h"
 #include "core/util/debug_options.h"
@@ -394,7 +395,7 @@ static void shared_create(void) {
     shared.cells_section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_RESERVE,
                                               (DWORD)((uint64_t)size >> 32), (DWORD)size, NULL);
     SharedRecord record = {.count = SHARED_BANKS};
-    int error = !shared.code_section || !shared.cells_section || windows_get_random(&record.token, sizeof(record.token));
+    int error = !shared.code_section || !shared.cells_section || host_random_bytes(&record.token, sizeof(record.token));
     for (size_t place = 0; !error && place < SHARED_PLACES && !shared.base; ++place)
         shared_map((unsigned char *)(uintptr_t)(MM_ARENA_END + place * X86_SHARED_BANK_BYTES), SHARED_BANKS);
     if (!error && shared.base) {
@@ -933,7 +934,7 @@ static WindowsEngineSpace *space_open(KernelProcess *process, WindowsInstance *i
         .window_slot = window_slot(),
         .window_reg = window_reg,
         .policy = x86.policy,
-        .insn = {.random = windows_get_random},
+        .insn = {.random = host_random_bytes},
         .trace = windows_guest_tracing(),
         .shared = share != WINDOWS_GUEST_SHARE_NONE ? shared_banks() : NULL,
     };

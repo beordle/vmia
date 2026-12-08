@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_CORE_HOST_SYNC_H
 #define ELF_RUNTIME_CORE_HOST_SYNC_H
 
-// Locks, condition variables and clocks that core/ needs from the host.
+// Locks, condition variables, clocks, random bytes and yielding that core/ needs from the host.
 //
 // Every host provides two things:
 //   host_sync_host.h  found through the include path (-I runtime/host/<name>). It defines the
@@ -29,6 +29,7 @@
 //
 // Hosts: host/posix (types for Darwin and Linux), host/darwin, host/linux, host/win32.
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "core/task/clock.h"
@@ -57,7 +58,16 @@ struct KernelTask;
 int kernel_cond_wait_guest(KernelCond *c, KernelMutex *m, struct KernelTask *task,
                            int64_t timeout_ns);
 
-// host_sync.c also provides the host's clocks, host_clock_monotonic_ns and host_clock_realtime_ns
-// (core/task/clock.h), from which core/task/clock.c makes the guest's.
+// host_sync.c also provides the host's clocks, host_clock_monotonic_ns, host_clock_realtime_ns and
+// host_clock_sample (core/task/clock.h), from which core/task/clock.c makes the guest's, and:
+
+// `size` random bytes from the host's cryptographically secure generator into `buffer`, which
+// never block once the host has seeded it (Linux getrandom, macOS arc4random_buf, Windows
+// BCryptGenRandom): getrandom(2), /dev/urandom, AT_RANDOM, RDRAND and an instance's name. 0, or a
+// negative Linux errno.
+int host_random_bytes(void *buffer, size_t size);
+
+// Lets the host run another thread: sched_yield(2).
+void host_thread_yield(void);
 
 #endif

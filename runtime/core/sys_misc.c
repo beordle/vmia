@@ -1,6 +1,6 @@
 // System calls small enough to need no subsystem of their own: uname, sysinfo, prctl and the
-// process's name, sched_getaffinity, sched_getparam, getcpu, splice's answer, chroot, signalfd's
-// arguments, and inotify's stand-in (sys_misc.h).
+// process's name, sched_getaffinity, sched_getparam, getcpu, getrandom, splice's answer, chroot,
+// signalfd's arguments, and inotify's stand-in (sys_misc.h).
 #include "sys_misc.h"
 #include "core/task/seccomp.h"
 #include "errno_map.h"
@@ -12,10 +12,37 @@
 #include "core/fd/sys_file.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_task.h"
+#include "core/host_sync.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+
+int64_t getrandom_guest(KernelTask *task, const uint64_t args[6]) {
+    enum { GRND_NONBLOCK = 1, GRND_RANDOM = 2, GRND_INSECURE = 4, CHUNK = 16384 };
+    const GuestMemory *memory = task->process->memory;
+    uint64_t flags = args[2];
+    if (flags & ~(uint64_t)(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE)) return -LINUX_EINVAL;
+    if ((flags & (GRND_RANDOM | GRND_INSECURE)) == (GRND_RANDOM | GRND_INSECURE)) return -LINUX_EINVAL;
+    // The host's generator is seeded once the host runs, so neither GRND_RANDOM nor GRND_NONBLOCK
+    // changes what it gives. Linux's MAX_RW_COUNT: INT_MAX rounded down to a page.
+    uint64_t limit = INT32_MAX & ~(uint64_t)(memory->page_size - 1);
+    uint64_t count = args[1] < limit ? args[1] : limit;
+    uint64_t done = 0;
+    unsigned char bytes[CHUNK];
+    while (done < count) {
+        // A long fill ends early for a signal, with what it gave so far, as Linux's does.
+        if (done && kernel_signal_deliverable(task)) break;
+        size_t part = count - done < CHUNK ? (size_t)(count - done) : CHUNK;
+        int error = host_random_bytes(bytes, part);
+        if (error) return done ? (int64_t)done : error;
+        size_t copied = guest_copy_out_prefix(memory, (GuestAddress){args[0] + done}, bytes, part);
+        done += copied;
+        if (copied < part) break; // memory the guest cannot write
+    }
+    memset(bytes, 0, sizeof(bytes));
+    return done || !count ? (int64_t)done : -LINUX_EFAULT;
+}
 
 int64_t uname_guest(const GuestMemory *memory, GuestAddress address, const char *machine) {
     LinuxUtsname fields = {

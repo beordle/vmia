@@ -143,7 +143,7 @@ const char *windows_mounts_mount(WindowsMounts *mounts, KernelFiles *files, Gues
     kernel_builtin_init(&mounts->vfs, machine,
                         KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE |
                         kernel_root_builtins(mounts->root.kind) | KERNEL_BUILTIN_IDENTITY,
-                        memory, table, windows_get_random, get_pid, get_ppid);
+                        memory, table, get_pid, get_ppid);
     if (kernel_builtin_mount(&mounts->vfs, files)) return "cannot mount the kernel's file systems";
     // kernel_files_mount keeps the table sorted: find the root again.
     for (unsigned index = 0; index < files->fs->mount_count; ++index)
