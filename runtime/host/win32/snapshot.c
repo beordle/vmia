@@ -68,7 +68,7 @@ static KernelSnapshotSave capture_state(const WindowsSnapshotProcess *process, c
         .process = process->process, .files = process->files, .memory = memory,
         .brk_start = process->image->brk_start, .brk = process->image->brk, .cpu = process->cpu,
         .isa = process->isa, .proc = process->proc, .untouched = untouched_pages, .host = &process->image->memory,
-        .thread_state = process->thread_state};
+        .thread_state = process->thread_state, .compress_blocks = 1};
 }
 
 static uint64_t description_key(const GuestFdResource *file) {
