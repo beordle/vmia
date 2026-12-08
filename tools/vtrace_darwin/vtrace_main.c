@@ -57,6 +57,7 @@ int main(int argc, char **argv, char **envp) {
     g_vtrace.opts.trace_fd = STDERR_FILENO;
 
     int i = 1;
+    const char *override_argv0 = NULL;
     while (i < argc) {
         if (strcmp(argv[i], "--") == 0) {
             i++;
@@ -67,6 +68,13 @@ int main(int argc, char **argv, char **envp) {
         } else if (strcmp(argv[i], "-q") == 0 || strcmp(argv[i], "--quiet") == 0) {
             g_vtrace.opts.quiet = 1;
             i++;
+        } else if (strcmp(argv[i], "--argv0") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "vtrace_darwin: --argv0 requires a value\n");
+                return 2;
+            }
+            override_argv0 = argv[i + 1];
+            i += 2;
         } else if (strcmp(argv[i], "--gdb") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "vtrace_darwin: --gdb requires a port number\n");
@@ -98,8 +106,11 @@ int main(int argc, char **argv, char **envp) {
         return 127;
     }
 
+    char **guest_argv = &argv[i];
+    if (override_argv0) guest_argv[0] = (char *)override_argv0;
+
     uint64_t entry_pc = 0, initial_sp = 0, main_header = 0;
-    if (vtrace_load_program(resolved, argc - i, &argv[i], envp,
+    if (vtrace_load_program(resolved, argc - i, guest_argv, envp,
                             &entry_pc, &initial_sp, &main_header) != 0) {
         fprintf(stderr, "vtrace_darwin: failed to load '%s'\n", resolved);
         return 1;
