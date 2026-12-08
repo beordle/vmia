@@ -415,7 +415,10 @@ Windows 是 `SEC_RESERVE` 的页文件 section，macOS 是删掉的临时文件�
 （13-broker.md"Memory objects"），各进程第一次用到时打开并映射一次（`KernelTmpFs.cache`），`read`、`write`、
 `ftruncate` 都经这个视图，在锁内 `memcpy`，没有额外的系统调用。增长按 1.5 倍预留（Linux `ftruncate` 对象，
 Windows 提交页），缩小时 Linux 把多出的部分还给宿主。Windows 的 section 容量创建时固定（首次至少 1 MiB，按需要的两倍），
-超过时换一个更大的对象并拷贝。
+超过时换一个更大的对象并拷贝。WebAssembly 的对象是模块内存里的一块，容量在创建时整块占下
+（wasm 内存没有只预留不提交的页），所以那里按需要的大小建（`host_memory_capacity_committed`），
+靠 1.5 倍增长让追加很少搬家；否则每个小文件占 2 MiB，`apk add vim`（约 1900 个文件）在 4 GiB
+的模块内存里写到一半就 `ENOSPC`。
 
 **`mmap(MAP_SHARED)`。** `KernelFileOps.memory_object` 给出对象在本进程的句柄：Linux worker 直接 `mmap` 这个 memfd，
 Windows 把 section 的句柄复制一份做视图（`MmSource.object`，`windows/memory.c` 的 `open_section`），macOS 映射那个临时文件。
