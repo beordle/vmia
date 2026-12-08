@@ -246,4 +246,3 @@ Use the same architecture-matched tar to target Windows x86-64. The compiler con
 - [ELF regression suite and application workloads](tests/elf-runtime/README.md)
 - [AArch64 trace compilation and recovery](runtime/legacy/TRACE_COMPILATION.md)
 - [Performance investigation and parallel tasks](runtime/PERFORMANCE_HANDOFF.md)
-- [Archived macOS native probe](experiments/macos-native-poc/)
