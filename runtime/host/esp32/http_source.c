@@ -108,24 +108,32 @@ static int ci_starts_with(const char *s, const char *prefix) {
     return 1;
 }
 
+static void drop_sock(Esp32HttpSource *src) {
+    if (src->sock >= 0) {
+        close(src->sock);
+        src->sock = -1;
+    }
+}
+
 static int http_range_once(Esp32HttpSource *src, uint64_t offset, size_t length, void *out, int *out_status) {
     *out_status = 0;
-    int fd = connect_host(src);
-    if (fd < 0) {
+    if (src->sock < 0) src->sock = connect_host(src);
+    if (src->sock < 0) {
         snprintf(src->last_error, sizeof(src->last_error), "connect %s:%s failed", src->host, src->port);
         return -LINUX_EIO;
     }
+    int fd = src->sock;
     char req[768];
     uint64_t end = offset + (uint64_t)length - 1;
     int rlen = src->etag[0]
         ? snprintf(req, sizeof(req),
-                   "GET %s HTTP/1.1\r\nHost: %s:%s\r\nRange: bytes=%llu-%llu\r\nIf-Match: %s\r\nConnection: close\r\n\r\n",
+                   "GET %s HTTP/1.1\r\nHost: %s:%s\r\nRange: bytes=%llu-%llu\r\nIf-Match: %s\r\nConnection: keep-alive\r\n\r\n",
                    src->path, src->host, src->port, (unsigned long long)offset, (unsigned long long)end, src->etag)
         : snprintf(req, sizeof(req),
-                   "GET %s HTTP/1.1\r\nHost: %s:%s\r\nRange: bytes=%llu-%llu\r\nConnection: close\r\n\r\n",
+                   "GET %s HTTP/1.1\r\nHost: %s:%s\r\nRange: bytes=%llu-%llu\r\nConnection: keep-alive\r\n\r\n",
                    src->path, src->host, src->port, (unsigned long long)offset, (unsigned long long)end);
     if (rlen <= 0 || (size_t)rlen >= sizeof(req) || send_all(fd, req, (size_t)rlen) < 0) {
-        close(fd);
+        drop_sock(src);
         snprintf(src->last_error, sizeof(src->last_error), "send failed");
         return -LINUX_EIO;
     }
@@ -142,7 +150,7 @@ static int http_range_once(Esp32HttpSource *src, uint64_t offset, size_t length,
         if (body_start) break;
     }
     if (!body_start) {
-        close(fd);
+        drop_sock(src);
         snprintf(src->last_error, sizeof(src->last_error), "incomplete HTTP headers");
         return -LINUX_EIO;
     }
@@ -153,7 +161,8 @@ static int http_range_once(Esp32HttpSource *src, uint64_t offset, size_t length,
     if (sp) status = atoi(sp + 1);
     *out_status = status;
 
-    // Parse ETag and Content-Range headers.
+    // Parse ETag, Date, Content-Range, Connection headers.
+    int server_close = 0;
     char *line = strstr(hdr, "\r\n");
     while (line && line < body_start) {
         line += 2;
@@ -177,12 +186,16 @@ static int http_range_once(Esp32HttpSource *src, uint64_t offset, size_t length,
                 uint64_t total = strtoull(slash + 1, NULL, 10);
                 if (total > 0) src->total_size = total;
             }
+        } else if (ci_starts_with(line, "connection:")) {
+            const char *v = line + 11;
+            while (v < eol && (*v == ' ' || *v == '\t')) ++v;
+            if (ci_starts_with(v, "close")) server_close = 1;
         }
         line = eol;
     }
 
     if (status != 206) {
-        close(fd);
+        drop_sock(src);
         snprintf(src->last_error, sizeof(src->last_error), "HTTP status %d", status);
         return status == 412 ? -LINUX_ESTALE : -LINUX_EIO;
     }
@@ -198,7 +211,7 @@ static int http_range_once(Esp32HttpSource *src, uint64_t offset, size_t length,
         if (n <= 0) break;
         done += (size_t)n;
     }
-    close(fd);
+    if (server_close || done != length) drop_sock(src);
     if (done != length) {
         snprintf(src->last_error, sizeof(src->last_error), "short body (%zu/%zu)", done, length);
         return -LINUX_EIO;
@@ -223,13 +236,21 @@ static int esp32_http_read(void *ctx, uint64_t offset, size_t length, void *out)
 
 int esp32_http_source_init(SnapshotSource *out, Esp32HttpSource *src, const char *url) {
     memset(src, 0, sizeof(*src));
+    src->sock = -1;
     int err = parse_http_url(url, src);
     if (err < 0) return err;
     unsigned char probe = 0;
     err = esp32_http_read(src, 0, 1, &probe);
-    if (err < 0 || src->total_size == 0) return err < 0 ? err : -LINUX_EIO;
+    if (err < 0 || src->total_size == 0) {
+        drop_sock(src);
+        return err < 0 ? err : -LINUX_EIO;
+    }
     out->size = src->total_size;
     out->read = esp32_http_read;
     out->context = src;
     return 0;
+}
+
+void esp32_http_source_close(Esp32HttpSource *src) {
+    if (src) drop_sock(src);
 }

@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 typedef struct {
+    int sock;
     char host[128];
     char port[16];
     char path[256];
@@ -23,5 +24,6 @@ typedef struct {
 // Probes `url` (http://host[:port]/path) via a 1-byte Range request to learn total_size & ETag,
 // and populates `out` as a SnapshotSource. Returns 0 on success or negative Linux errno.
 int esp32_http_source_init(SnapshotSource *out, Esp32HttpSource *src, const char *url);
+void esp32_http_source_close(Esp32HttpSource *src);
 
 #endif
