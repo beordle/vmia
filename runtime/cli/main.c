@@ -83,6 +83,8 @@ static DefaultEnvironment environment;
 static int carry_out(int argc, char **argv);
 
 int main(int argc, char **argv) {
+    int role = instance_role(argc, argv);
+    if (role >= 0) return role;
     int status = carry_out(argc, argv);
     vmia_command_free(&command);
     return status;

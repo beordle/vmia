@@ -79,8 +79,8 @@ the sockets of named instances and the translations kept between runs.
 `vmia exec [-i] [-w DIR] [-e ...] [--user ...] NAME PROGRAM [ARG...]` starts one more process in a
 named instance, as `docker exec` does: it has no parent there and a session of its own, its
 environment is built as `vmia run` builds one (not the instance's), stdin is `/dev/null` unless
-`-i`, and its exit status is vmia's. `-t` is not there yet, nor is `exec` on macOS; on Windows
-it has run under wine only (`runtime/refactor/31-cli.md`, section 5.1). On Linux, images (but the
+`-i`, and its exit status is vmia's. `-t` is not there yet; on Windows it has run under wine
+only, and on macOS it is compiled only (`runtime/refactor/31-cli.md`, section 5.1). On Linux, images (but the
 default environment's) and `-d` are not there yet: vmia says so and exits.
 
 ### The default environment: `vmia shell`
@@ -107,7 +107,7 @@ they point `images/default/rootfs` at `VMIA_TEST_ROOTFS`. On Windows the image i
 | Host | Guest | How to build | State |
 | --- | --- | --- | --- |
 | Linux x86-64 | x86-64 | `runtime/tools/build_linux.sh` | runs here as `vmia`; the reference for every other host |
-| macOS Apple Silicon | AArch64, and x86-64 through Rosetta | `runtime/build.sh`, `runtime/macos/build_cli.sh` (needs Xcode) | runs on a Mac only; from Linux it can be compiled, not run |
+| macOS Apple Silicon | AArch64, and x86-64 through Rosetta | `runtime/build.sh` (arm64 `vmia` and its worker bundle), `runtime/build_rosetta_macos.sh` (x86-64 `vmia`); needs Xcode | runs on a Mac only; from Linux it can be compiled, not run |
 | Windows x64 | x86-64 | `runtime/tools/build_windows.sh` (zig) | runs under wine from Linux; native Windows results are not recorded yet |
 | Windows ARM64 | AArch64 | `runtime/tools/build_windows.sh --arch aarch64` | links; has not been run |
 | iOS (in an app) | AArch64 | check G (`ios-aarch64-worker`, a static library; `worker/ios_aarch64.h`) | compiles for aarch64-ios against zig's Darwin headers; has not been run, and needs the threaded tier to run on a device (`runtime/refactor/06-hosts.md` section 6.4) |
@@ -132,12 +132,13 @@ those.
 | `host/<os>/` | everything that depends on a host (`posix`, `linux`, `darwin`, `win32`) | hold Linux semantics |
 | `worker/` | one file per host and guest architecture that assembles a guest process from a `RunSpec` | read the command line or the environment |
 | `cli/` | the `vmia` command: `command.c` parses the arguments into a `RunSpec` (`core/instance/run_spec.h`), the same on every host | know a host |
-| `display/` | the macOS Wayland compositor | be part of a worker |
+| `display/` | the macOS Wayland compositor (not linked into `vmia` yet) | be part of a worker |
 | `third_party/` | upstream code vendored unchanged (zstd's decoder, Mbed TLS), each with an `UPSTREAM.txt` saying where from and how to update it | be edited: its own unit beside it includes it |
 
-The command line is being made one program on every host (`runtime/refactor/31-cli.md`): the
-Linux and Windows builds are there; the macOS build still has its own launchers (`elfrun`,
-`cli/vmia.c`) and reads `ELFRUN_*` variables until its step.
+The command line is one program on every host (`runtime/refactor/31-cli.md`): `cli/main.c`, with
+each host behind `core/instance/launch.h`. On macOS `vmia` is also the worker of its instances
+(`host/darwin/launch.c`, `instance_role`), started with a start record (`host/darwin/worker_start.h`)
+and no environment; what macOS does not take yet it refuses, and 31-cli.md lists.
 
 `runtime/sources.txt` lists every compilation unit; a new `.c` file must be added there.
 `tools/check_layout.sh` enforces the include directions above.

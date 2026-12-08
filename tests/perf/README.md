@@ -494,8 +494,8 @@ the share of samples in each kind.
 The engine's counting build (`EXTRA_CFLAGS=-DX86_SHADOW_COUNTERS=1 sh runtime/tools/build_linux.sh`)
 counts, in translated code, how each return, indirect call and indirect jump found its target,
 and adds the counts to the `--debug shadow-stats` line. It is for hit rates only: its timings mean nothing.
-The aarch64 engine's is `-DAARCH64_SHADOW_COUNTERS=1`, with `runtime/build.sh` (macOS, the counts
-in `ELFRUN_SYSCALL_STATS`'s `elfrun shadow` line) or `build_windows.sh --arch aarch64` (`--debug shadow-stats`);
+The aarch64 engine's is `-DAARCH64_SHADOW_COUNTERS=1`, with `runtime/build.sh` (macOS) or
+`build_windows.sh --arch aarch64`, the counts in the `--debug shadow-stats` line (`vmia shadow` on macOS);
 `refactor/perf-shadow.md` step 14 has the commands for timing ARM hardware.
 
 On a shared machine, `--lock FILE` holds an flock on FILE around each single run (at most one

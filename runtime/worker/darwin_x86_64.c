@@ -1,6 +1,7 @@
-// The macOS x86-64 worker: one guest process of an instance (host/darwin/instance.c), whose x86-64
-// code the shadow engine translates (engine/shadow/x86_64.c, hosted by shadow_x86_64.c) and Rosetta
-// runs; the kernel layer is every macOS worker's, darwin_guest.c over core/. Mirror:
+// The macOS x86-64 worker: `vmia` built for x86-64, which Rosetta runs, started as a worker of an
+// instance (host/darwin/launch.c, instance_role; its supervisor is host/darwin/instance.c). One
+// guest process, whose x86-64 code the shadow engine translates (engine/shadow/x86_64.c, hosted by
+// shadow_x86_64.c); the kernel layer is every macOS worker's, darwin_guest.c over core/. Mirror:
 // worker/darwin_aarch64.c, host/darwin/fixed_native.c.
 //
 // The process lock is the one darwin_guest_init is given: a thread holds it from the start of a
@@ -8,12 +9,16 @@
 // The engine reads guest code under it too (lock_memory), unless its thread holds it already.
 #include "../host/darwin/darwin_guest.h"
 #include "../host/darwin/guest_futex.h"
+#include "../host/darwin/instance.h"
 #include "../host/darwin/memory_x86_64.h"
 #include "../host/darwin/process.h"
 #include "../host/darwin/program_x86_64.h"
 #include "../host/darwin/shadow_x86_64.h"
+#include "../host/darwin/worker_start.h"
 #include "../abi/guest_abi.h"
 #include "../core/errno_map.h"
+#include "core/instance/launch.h"
+#include "engine/shadow/x86_64.h"
 #include "core/task/cred.h"
 #include "core/task/signal.h"
 #include "core/task/sys_cred.h"
@@ -64,7 +69,7 @@ static _Thread_local int holding, memory_depth;
 static _Thread_local int forked_child;
 
 static int report(const char *what) {
-    fprintf(stderr, "elfrun: %s\n", what);
+    fprintf(stderr, "vmia: %s\n", what);
     return 125;
 }
 
@@ -113,7 +118,7 @@ static void deliver_signal(X86ThreadState *state, const X86ShadowSignal *event) 
     X86Thread *thread = of_state(state);
     KernelTask *task = &thread->thread.task;
     if (event && !event->precise) {
-        fprintf(stderr, "elfrun: x86-64 fault inside translated code at address %#llx\n",
+        fprintf(stderr, "vmia: x86-64 fault inside translated code at address %#llx\n",
                 (unsigned long long)event->address);
         terminate_by_signal(event->signal);
     }
@@ -349,21 +354,41 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
 
 // ---- The process's first program ----------------------------------------------------------------
 
-int main(int argc, char **argv) {
-    if (argc < 2) return report("worker requires a guest program");
-    if (argc == 2 && !strcmp(argv[1], "--restore")) return report("the x86-64 worker does not restore snapshots");
+// The debugging switches (core/util/debug_options.h): the engine's, its host's, and those vmia reads
+// as it starts an instance (launch.c).
+static const DebugOptionInfo worker_debug_options[] = {
+    {"shadow-trace", NULL, "report what the engine translates"},
+    {"compat-trace", NULL, "with 32-bit code (a build with VMIA_X86_COMPAT_UNICORN): report what it runs"},
+    {NULL, NULL, NULL},
+};
+const DebugOptionInfo *const instance_debug_options[] = {x86_shadow_debug_options, worker_debug_options,
+                                                         darwin_launch_debug_options, NULL};
+// Rosetta's process has no App Sandbox: the worker is this executable itself.
+static const char *const sandboxes[] = {"none", NULL};
+const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .serial = true,
+                               .exec = true};
+
+int darwin_worker_main(const WorkerStart *start) {
+    if (start->restore) return report("the x86-64 worker does not restore snapshots");
     // Every process is one of an instance (host/darwin/instance.c), whose supervisor started it.
     if (fcntl(WORKER_BROKER_FD, F_GETFD) < 0 || fcntl(WORKER_LIFETIME_FD, F_GETFD) < 0)
         return report("worker requires its instance");
-    if (kernel_identity_setup(getenv("ELFRUN_USER"), getenv("ELFRUN_ALLOW_SETUID")))
-        return report("ELFRUN_USER is not UID or UID:GID");
+    // The switches are set once, here, before any other thread runs; vmia checked them already.
+    if (debug_options_set(start->debug.items, start->debug.count, instance_debug_options))
+        return report("--debug: a switch this worker does not have");
+    if (kernel_identity_setup(start->user, start->allow_setuid ? "1" : NULL))
+        return report("--user is not UID or UID:GID");
+    static DarwinGuestSettings settings = {.streams = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}};
+    settings.egress = start->egress;
+    settings.dns = start->dns;
+    darwin_guest_set_settings(&settings);
     pthread_mutexattr_t attributes;
     if (pthread_mutexattr_init(&attributes)) return report("cannot initialize the process lock");
     int lock_error = pthread_mutexattr_setpolicy_np(&attributes, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP);
     if (!lock_error) lock_error = pthread_mutex_init(&worker.lock, &attributes);
     pthread_mutexattr_destroy(&attributes);
     if (lock_error) return report("cannot initialize the process lock");
-    const char *failure = x86_shadow_configure(getenv("ELFRUN_INSN_POLICY"), getenv("ELFRUN_CPU"), &worker.policy,
+    const char *failure = x86_shadow_configure(start->insn_policy, start->cpu, &worker.policy,
                                                &worker.model);
     if (failure) return report(failure);
     worker.memory.page_size = guest_abi_x86_64.page_size;
@@ -385,15 +410,11 @@ int main(int argc, char **argv) {
     KernelProcess *process = darwin_guest_process();
     if (kernel_signal_set_cpu(process, &worker.model)) return report("cannot configure Linux x86-64 signal frames");
 
-    char *environment[] = {
-        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "PWD=/",
-        "TERM=xterm-256color",
-    };
     KernelProgram program;
-    int error = darwin_guest_first_program((size_t)argc - 1, argv + 1, sizeof(environment) / sizeof(environment[0]),
-                                           environment, &program);
+    int error = darwin_guest_first_program(start->argv.count, (char *const *)start->argv.items, start->env.count,
+                                           (char *const *)start->env.items, &program);
     if (error) {
-        fprintf(stderr, "elfrun: cannot run %s (Linux errno %d)\n", argv[1], -error);
+        fprintf(stderr, "vmia: cannot run %s (Linux errno %d)\n", start->argv.items[0], -error);
         return 126;
     }
     GuestAddress entry, stack;
@@ -401,7 +422,7 @@ int main(int argc, char **argv) {
     if (!failure) darwin_guest_show_program(&program);
     kernel_program_release(&program);
     if (failure) return report(failure);
-    linux_trace_set_mask(linux_trace_parse_env(getenv("ELFRUN_TRACE")));
+    linux_trace_set_mask(linux_trace_parse_env(start->trace));
     if ((failure = darwin_x86_shadow_init(&worker.memory, &worker.policy, &shadow_host, &worker.shadow)))
         return report(failure);
     darwin_guest_set_signal_engine(&signal_engine);

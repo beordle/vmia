@@ -12,6 +12,7 @@
 // the worker sends is inside the mount it names, and refuses to change a read-only mount.
 
 #include "../../core/types.h"
+#include "core/instance/run_spec.h"
 #include "../../core/fd/owner.h"
 #include "../posix/dir_fs.h"
 
@@ -145,15 +146,18 @@ typedef struct {
 // more directory at a guest path of its own (NULL: none).
 typedef struct {
     const char *root, *home;
-    int writable_root; // also with ELFRUN_WRITABLE_ROOT=1
+    int writable_root;
+    int immutable_root; // nothing changes the root while the guest runs (--root DIR:immutable)
     const char *volume, *volume_guest;
     int volume_writable;
 } RootfsConfig;
+// The host directories of `spec` (--root, -v) as a Darwin instance holds them: its root, a
+// writable /root, and one more directory. 0, or EINVAL with why in `message`.
+int rootfs_config_from_spec(const RunSpec *spec, RootfsConfig *config, char *message, size_t capacity);
 
 // Mount the guest root, optional /root and volume, and /tmp. A supplied scratch directory belongs
 // to the launcher. Otherwise the broker creates and removes its own scratch directory. The root
-// is writable only as `config` says; with ELFRUN_ROOT_CACHE=immutable instead, nothing changes
-// it while the guest runs. Returns 0, or -1 with errno set.
+// is writable, or immutable, only as `config` says. Returns 0, or -1 with errno set.
 int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_directory);
 void rootfs_destroy(Rootfs *fs);
 

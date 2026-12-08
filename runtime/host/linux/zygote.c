@@ -2,7 +2,7 @@
 
 #include "zygote.h"
 #include "broker.h"
-#include "control.h"
+#include "host/posix/control.h"
 #include "../posix/ipc.h"
 #include "../../core/errno_map.h"
 #include "../../core/instance/instance.h"
@@ -116,7 +116,7 @@ static void ended(Instance *instance, pid_t host, int status) {
         }
     pthread_mutex_unlock(&clients.lock);
     if (!found) return;
-    ControlStream stream = linux_control_stream(&found->fd);
+    ControlStream stream = posix_control_stream(&found->fd);
     kernel_control_exited(&stream, status); // a client that went away is no matter
     close(found->fd);
     free(found);

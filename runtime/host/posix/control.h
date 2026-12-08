@@ -1,10 +1,11 @@
-#ifndef ELF_RUNTIME_LINUX_CONTROL_H
-#define ELF_RUNTIME_LINUX_CONTROL_H
+#ifndef ELF_RUNTIME_POSIX_CONTROL_H
+#define ELF_RUNTIME_POSIX_CONTROL_H
 
-// The Linux transport of an instance's control channel (core/instance/control.h): a Unix stream
-// socket STATE_DIR/run/NAME, in a directory only this user can enter. A socket's path is at most
-// 107 bytes, which a state directory easily exceeds, so both ends name the socket through a
-// descriptor of the directory (/proc/self/fd/N/NAME).
+// The transport of an instance's control channel (core/instance/control.h) on Linux and macOS: a
+// Unix stream socket STATE_DIR/run/NAME, in a directory only this user can enter. A socket's path
+// is at most 107 bytes on Linux and 103 on macOS, which a state directory can exceed: on Linux both
+// ends name the socket through a descriptor of the directory (/proc/self/fd/N/NAME); macOS has no
+// such name, and refuses a name whose whole path is too long.
 
 #include "core/instance/control.h"
 
@@ -15,44 +16,44 @@ typedef struct {
     int listener;  // -1 when the instance has no name
     int directory; // STATE_DIR/run
     char name[128];
-} LinuxControlName;
+} PosixControlName;
 
 // In the instance, before it has any process: takes the name. Returns 0, or -1 with a line in
 // `message`: another running instance has the name, or the directory cannot be made. A socket
 // that a dead instance left is replaced.
-int linux_control_listen(const char *state_dir, const char *name, LinuxControlName *taken, char *message,
+int posix_control_listen(const char *state_dir, const char *name, PosixControlName *taken, char *message,
                          size_t capacity);
 // Gives the name back: the socket is removed. For the process that answers at it, as it ends.
-void linux_control_release(LinuxControlName *taken);
+void posix_control_release(PosixControlName *taken);
 // Closes the descriptors in a process that does not answer at the name.
-void linux_control_forget(LinuxControlName *taken);
+void posix_control_forget(PosixControlName *taken);
 
 // The broker answers at the name, and only the instance's first process can stop the guest for a
 // snapshot: the broker hands it the client's connection and the command line it read
 // (core/instance/control.h, kernel_control_serve_command) over a socket pair of theirs.
-// linux_control_hand returns 0 or a negative Linux errno, at once: -LINUX_EAGAIN while the other
-// end has not taken what was handed before. linux_control_take waits for the next one; `line` has
+// posix_control_hand returns 0 or a negative Linux errno, at once: -LINUX_EAGAIN while the other
+// end has not taken what was handed before. posix_control_take waits for the next one; `line` has
 // CONTROL_LINE_BYTES; returns 0, or a negative Linux errno when the broker is gone.
-int linux_control_hand(int pair, int client, const char *line);
-int linux_control_take(int pair, int *client, char *line);
+int posix_control_hand(int pair, int client, const char *line);
+int posix_control_take(int pair, int *client, char *line);
 
 // One running instance of a state directory.
 typedef struct {
     const char *name;
     long pid; // the host process that answers at the name
-} LinuxControlListed;
+} PosixControlListed;
 // Calls `each` for every name of `state_dir` that something answers at, and removes the sockets
 // that dead instances left. Returns 0, or a negative Linux errno when the directory cannot be read
 // (none yet is no instance, not an error).
-int linux_control_list(const char *state_dir, void (*each)(void *context, const LinuxControlListed *listed),
+int posix_control_list(const char *state_dir, void (*each)(void *context, const PosixControlListed *listed),
                        void *context);
 
 // A stream over the connected descriptor *`fd`, for kernel_control_serve and
 // kernel_control_request.
-ControlStream linux_control_stream(int *fd);
+ControlStream posix_control_stream(int *fd);
 
 // In a client: instance_request (core/instance/launch.h).
-int linux_control_request(const char *state_dir, const char *name, const char *command, const char *file,
+int posix_control_request(const char *state_dir, const char *name, const char *command, const char *file,
                           char *message, size_t capacity);
 
 // exec's request (core/instance/control.h): its frame, with the three standard streams in
@@ -61,11 +62,11 @@ int linux_control_request(const char *state_dir, const char *name, const char *c
 // In the instance: takes the request off client `fd`, once its command line is read: the bytes
 // into *data (malloc'd; the caller frees them) and *size, the streams into `streams`. 0, or a
 // negative Linux errno with nothing to release.
-int linux_control_take_request(int fd, void **data, size_t *size, int streams[3]);
+int posix_control_take_request(int fd, void **data, size_t *size, int streams[3]);
 // In a client: sends exec and `request` (ControlExec's bytes) with `streams` to the instance `name`
 // of `state_dir`, and waits for the process to end (kernel_control_exec_wait): CONTROL_OK with its
 // wait status in *status, else CONTROL_REJECTED or CONTROL_BROKEN with why in `message`.
-int linux_control_exec(const char *state_dir, const char *name, const void *request, size_t size,
+int posix_control_exec(const char *state_dir, const char *name, const void *request, size_t size,
                        const int streams[3], int32_t *status, char *message, size_t capacity);
 
 #endif

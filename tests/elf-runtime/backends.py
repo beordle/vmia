@@ -1,6 +1,7 @@
 """How to launch a guest ELF on each backend: the one place that knows how to run a guest on each host.
 
-suite.py's own cases use the launch helpers (clean_environment, run, CrossOver, runtime_launcher);
+suite.py's own cases use the launch helpers (clean_environment, run, CrossOver, runtime_launcher,
+macos_program, run_options, MacosInstance);
 the external suites (tests/external/matrix.py) use the Backend classes, one per matrix backend:
 
   linux-native   the ELF itself, on the host kernel: the oracle
@@ -26,6 +27,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import uuid
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 RUNTIME = REPOSITORY / 'runtime'
@@ -78,7 +80,7 @@ def windows_run(launcher, program, options=(), root=None):
 
 def clean_environment(**overrides):
     environment = os.environ.copy()
-    for name in ('KEEP_PHYSICAL_X18', 'TRACE_GUEST', 'ELFRUN_TRACE', 'ELFRUN_SYSCALL_STATS', 'ELFRUN_CODE_WRITE_WATCH',
+    for name in ('KEEP_PHYSICAL_X18', 'TRACE_GUEST', 'VMIA_HOME',
                  'LD_PRELOAD', 'LD_LIBRARY_PATH', 'NODE_OPTIONS', 'PYTHONHOME', 'PYTHONPATH', 'PYTHONOPTIMIZE'):
         environment.pop(name, None)
     return environment | overrides
@@ -94,23 +96,110 @@ def run(command, payload=b'', environment=None, cwd=None, timeout=30, start_new_
                           cwd=cwd, env=environment if environment is not None else clean_environment())
 
 
-@contextmanager
-def macos_program(launcher, binary, *arguments):
-    """The macOS launcher runs every program in an instance over a root directory: `binary` runs
-    from its own directory, which is the root."""
+def macos_program(vmia, binary, *arguments, options=()):
+    """vmia on macOS runs a program in an instance of its own over a root directory: `binary` runs
+    from its own directory, which is the root, read-only. `options` are more options of vmia run."""
     binary = Path(binary)
-    return [launcher, 'run', '--rootfs', binary.parent, '/' + binary.name, *arguments]
+    return [vmia, 'run', *options, '--root', f'{binary.parent}:ro', '/' + binary.name, *arguments]
 
 
+def run_options(command, *options):
+    """`command` with more options of vmia run, when it is one (macos_program's); a native command
+    as it is: what the options set (--debug shadow-stats, say) the native run has no part of."""
+    if len(command) > 1 and command[1] == 'run':
+        return [command[0], 'run', *options, *command[2:]]
+    return list(command)
+
+
+@contextmanager
 def runtime_launcher(runtime):
-    """Builds the macOS worker and launcher for one run (macos/build.sh) and yields the launcher."""
+    """Builds vmia and its worker bundle for one run (runtime/build.sh) and yields vmia."""
     with tempfile.TemporaryDirectory(prefix='elf-runtime-build-', dir='/private/tmp') as temporary:
         command = ['/bin/sh', runtime / 'build.sh', temporary]
         environment = clean_environment()
         result = run(command, environment=environment, timeout=120)
         if result.returncode:
             raise AssertionError(f'macOS build failed: exit={result.returncode}, stderr={result.stderr[-700:]!r}')
-        yield Path(temporary) / 'elfrun'
+        yield Path(temporary) / 'vmia'
+
+
+class MacosInstance:
+    """A named instance of vmia on macOS (vmia run --name) over `root`, which lives as long as its
+    first process, `keeper`: a program that runs until its standard input ends (as `/bin/busybox
+    cat`, or the instance probe's `hold`). command() is the words that start one more process in it
+    (vmia exec -i), stop() ends it as `vmia stop` does, close() lets the keeper go and waits.
+
+    The instance's name is in a state directory of its own (VMIA_HOME), which every command it
+    gives names, so that the tests share nothing with the user's instances. `home` is a host
+    directory at the guest's /root, `serial` (HOST, GUEST) pairs of --serial, `options` more options
+    of vmia run; the root is read-only unless `writable`."""
+
+    def __init__(self, vmia, root, keeper, home=None, serial=(), options=(), writable=False, environment=None):
+        self.vmia = vmia
+        self.state = Path(tempfile.mkdtemp(prefix='vmia-state-', dir='/private/tmp'))
+        self.name = 'suite-' + uuid.uuid4().hex[:12]
+        command = [vmia, 'run', '--name', self.name, '--root', str(root) if writable else f'{root}:ro']
+        if home is not None:
+            command += ['-v', f'{home}:/root']
+        for host_path, guest_path in serial:
+            command += ['--serial', host_path, guest_path]
+        command += [*options, *keeper]
+        environment = (environment if environment is not None else clean_environment()) | {'VMIA_HOME': str(self.state)}
+        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.PIPE, env=environment)
+        control = self.state / 'run' / self.name
+        deadline = time.monotonic() + 10
+        while not control.is_socket():
+            if self.process.poll() is not None:
+                error = self.process.stderr.read()
+                self.close()
+                raise AssertionError(f'instance exited during startup: {error!r}')
+            if time.monotonic() > deadline:
+                self.close()
+                raise AssertionError('instance did not start')
+            time.sleep(0.02)
+
+    def _vmia(self, *words):
+        return ['/usr/bin/env', f'VMIA_HOME={self.state}', self.vmia, *words]
+
+    def command(self, *program):
+        return self._vmia('exec', '-i', self.name, *program)
+
+    def control(self, *words):
+        """vmia's words about the instance: control('stop'), control('device', 'camera-attach')."""
+        if words[0] == 'device':
+            return self._vmia('device', self.name, *words[1:])
+        return self._vmia(*words, self.name)
+
+    def stop(self, timeout=10):
+        """vmia stop, then the run's own status."""
+        result = run(self.control('stop'), timeout=timeout)
+        if result.returncode:
+            raise AssertionError(f'vmia stop failed: {result.stderr!r}')
+        return self.process.wait(timeout=timeout)
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.stdin.close()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=5)
+        for stream in (self.process.stdin, self.process.stderr):
+            if stream and not stream.closed:
+                stream.close()
+        shutil.rmtree(self.state, ignore_errors=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exception):
+        self.close()
 
 
 # Matrix backends ----------------------------------------------------------------------------------

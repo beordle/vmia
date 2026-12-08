@@ -25,7 +25,8 @@ import tempfile
 import time
 import uuid
 
-from backends import MACHINE_ALIASES, CrossOver, clean_environment, macos_program, run, runtime_launcher, windows_run
+from backends import (MACHINE_ALIASES, CrossOver, MacosInstance, clean_environment, macos_program, run,
+                      run_options, runtime_launcher, windows_run)
 from desktop_dns import run_dns_cache
 from go_fixtures import GO_ENV, GO_PREEMPT, GO_STRESS, GO_WORKLOADS, fixture_path as go_fixture_path
 from provenance import clean_revision, finished_run
@@ -182,7 +183,7 @@ def check_runtime_isolation(case, launcher, control, probe, control_dir, spawn_c
 
             result = run(macos_program(launcher, probe, marker))
             expect(result, 128 + signal.SIGILL, b'')
-            require(re.fullmatch(rb'elfrun: translated ARM64 stopped at 0x[0-9a-f]+ '
+            require(re.fullmatch(rb'vmia: translated ARM64 stopped at 0x[0-9a-f]+ '
                                  rb'\(address 0\): expected Linux SVC\n', result.stderr),
                     f'expected the ARM64 translator to reject the host SVC: {result.stderr!r}')
         else:
@@ -366,9 +367,9 @@ def check_elf_jit_shadow(command, macos):
     expect(run([*command, 'parallel-rx' if macos else 'linux-parallel-rx']), 0, result.stdout)
     timings = {}
     for label in ('fast', 'writable', 'collision'):
-        environment = clean_environment(ELFRUN_CODE_WRITE_WATCH='0') if label == 'writable' else None
+        words = run_options(command, '--debug', 'shadow-unchecked') if label == 'writable' else command
         started = time.monotonic()
-        expect(run([*command, label], environment=environment), 0, result.stdout)
+        expect(run([*words, label]), 0, result.stdout)
         timings[label] = {'elapsed_seconds': round(time.monotonic() - started, 6)}
     return {'dispatch_benchmarks': timings}
 
@@ -376,9 +377,9 @@ def check_elf_jit_shadow(command, macos):
 def check_elf_jit_batch(command, macos, epochs=16, calls=8192):
     metrics = {}
     for mode in ('rx', 'writable', 'watched') if macos else ('rx', 'writable'):
-        environment = clean_environment(ELFRUN_CODE_WRITE_WATCH='0') if mode == 'writable' else None
+        words = run_options(command, '--debug', 'shadow-unchecked') if mode == 'writable' else command
         started = time.monotonic()
-        result = run([*command, 'writable' if mode == 'watched' else mode], environment=environment, timeout=30)
+        result = run([*words, 'writable' if mode == 'watched' else mode], timeout=30)
         expect(result, 0, b'batch JIT: overlapping writers, permission transitions and hot calls OK\n')
         metrics[mode] = {'elapsed_seconds': round(time.monotonic() - started, 6)}
     expect(run([*command, 'x']), 139 if macos else -11, b'')
@@ -407,7 +408,7 @@ def check_rootfs_boundary(case, launcher, fixture, control_dir):
         shutil.copy2(fixture.binary, root / 'bin/busybox')
         (root / 'bin/cat').symlink_to('/bin/busybox')
         (root / 'bin/sh').symlink_to('/bin/busybox')
-        command = [launcher, 'run', '--rootfs', root]
+        command = [launcher, 'run', '--root', f'{root}:ro']
         interpreter = root / fixture.guest_interpreter.relative_to('/')
         interpreter.parent.mkdir(parents=True)
         shutil.copy2(fixture.interpreter, interpreter)
@@ -417,7 +418,7 @@ def check_rootfs_boundary(case, launcher, fixture, control_dir):
             interpreter.unlink()
             result = run(busybox)
             expect(result, 125, b'')
-            diagnostic = f'elfrun: cannot run /bin/busybox: {os.strerror(errno.ENOENT)}\n'
+            diagnostic = f'vmia: cannot run /bin/busybox: {os.strerror(errno.ENOENT)}\n'
             require(result.stderr == diagnostic.encode(), result.stderr)
             return
         contents = b'rootfs contents\n'
@@ -437,7 +438,7 @@ def check_rootfs_boundary(case, launcher, fixture, control_dir):
 
 
 def check_tmux_session(command, timeout):
-    socket = f'/tmp/elfrun-smoke-{uuid.uuid4().hex}.sock'
+    socket = f'/tmp/vmia-smoke-{uuid.uuid4().hex}.sock'
     command = [*command, '-f', '/dev/null', '-S', socket]
     expect(run([*command, 'new-session', '-d', '-s', 'smoke', 'echo answer=42; exec sleep 120'],
                timeout=timeout), 0)
@@ -466,49 +467,23 @@ def check_tmux_session(command, timeout):
         time.sleep(0.05)
 
 
-def start_instance(launcher, root, control, supervisors, home=None, serial=(), environment=None):
-    command = [launcher, 'instance', '--rootfs', root]
-    if home is not None:
-        command += ['--home', home]
-    for host_path, guest_path in serial:
-        command += ['--serial', host_path, guest_path]
-    process = subprocess.Popen([*command, control],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=environment)
-    supervisors.append((control, process))
-    deadline = time.monotonic() + 10
-    while not control.is_socket():
-        if process.poll() is not None:
-            raise AssertionError(f'instance exited during startup: {process.stderr.read()!r}')
-        require(time.monotonic() < deadline, 'instance did not start')
-        time.sleep(0.02)
+# The first process of a named instance over an Alpine root (MacosInstance), and over a root with
+# the instance probe at /probe (instance_unix.c, `hold`).
+ALPINE_KEEPER = ('/bin/busybox', 'cat')
+PROBE_KEEPER = ('/probe', 'hold', '-')
 
 
-def clean_instances(supervisors):
-    for _, supervisor in supervisors:
-        if supervisor.poll() is None:
-            supervisor.terminate()
-            try:
-                supervisor.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                supervisor.kill()
-                supervisor.wait(timeout=5)
-        supervisor.stderr.close()
-
-
-def run_instance_probe(binary, launcher, *arguments, environment=None):
+def run_instance_probe(binary, launcher, *arguments, options=()):
+    """`binary` with `arguments`: natively without `launcher`, else at /probe of a root of its own,
+    in an instance of its own (which has a writable /tmp and /dev/shm), with more `options` of
+    vmia run."""
     if launcher is None:
-        return run([binary, *arguments], environment=environment)
-    with tempfile.TemporaryDirectory(prefix='elfrun-probe-', dir='/private/tmp') as temporary:
+        return run([binary, *arguments])
+    with tempfile.TemporaryDirectory(prefix='vmia-probe-', dir='/private/tmp') as temporary:
         root = Path(temporary) / 'root'
         root.mkdir()
         shutil.copy2(binary, root / 'probe')
-        control = Path(temporary) / 'control.sock'
-        supervisors = []
-        try:
-            start_instance(launcher, root, control, supervisors, environment=environment)
-            return run([launcher, 'run', '--instance', control, '/probe', *arguments], environment=environment)
-        finally:
-            clean_instances(supervisors)
+        return run([launcher, 'run', *options, '--root', f'{root}:ro', '/probe', *arguments])
 
 
 def check_socks_fin(binary, launcher):
@@ -529,31 +504,22 @@ def check_socks_fin(binary, launcher):
         listener.listen(1)
         listener.settimeout(12)
         port = listener.getsockname()[1]
-        environment = clean_environment(VMIA_PROXY=f'socks5h://127.0.0.1:{port}')
-        for name in ('ELFRUN_EGRESS', 'ELFRUN_DNS'):
-            environment.pop(name, None)
         server = workers.submit(serve, listener)
-        result = run_instance_probe(binary, launcher, environment=environment)
+        result = run_instance_probe(binary, launcher, options=('--egress', f'socks5://127.0.0.1:{port}'))
         expect(result, 0, b'SOCKS5 FIN preserves writable readiness and delivers EOF\n')
         server.result()
 
 
 def check_macos_tmux_session(launcher, root, timeout):
-    with tempfile.TemporaryDirectory(prefix='elfrun-tmux-', dir='/private/tmp') as temporary:
-        control = Path(temporary) / 'control.sock'
-        supervisors = []
-        try:
-            start_instance(launcher, root, control, supervisors)
-            check_tmux_session([launcher, 'run', '--instance', control, '/usr/bin/tmux'], timeout)
-        finally:
-            clean_instances(supervisors)
+    with MacosInstance(launcher, root, ALPINE_KEEPER) as instance:
+        check_tmux_session(instance.command('/usr/bin/tmux'), timeout)
 
 
 def check_instance(binary, launcher):
     macos = launcher is not None
-    with tempfile.TemporaryDirectory(prefix='elfrun-instance-', dir='/private/tmp' if macos else None) as temporary:
+    with tempfile.TemporaryDirectory(prefix='vmia-instance-', dir='/private/tmp' if macos else None) as temporary:
         base = Path(temporary)
-        children, supervisors = [], []
+        children, instances = [], []
         socket_path = '/tmp/peer.sock'
 
         def root(label, contents):
@@ -564,9 +530,9 @@ def check_instance(binary, launcher):
             shutil.copy2(binary, directory / 'probe')
             if not macos:
                 return ['chroot', directory, '/probe'], None, directory
-            control = base / f'{label}.sock'
-            start_instance(launcher, directory, control, supervisors)
-            return [launcher, 'run', '--instance', control, '/probe'], control, directory
+            instance = MacosInstance(launcher, directory, PROBE_KEEPER)
+            instances.append(instance)
+            return instance.command('/probe'), instance, directory
 
         def start(command, mode):
             child = subprocess.Popen([*command, mode, socket_path], stdin=subprocess.PIPE,
@@ -586,8 +552,8 @@ def check_instance(binary, launcher):
                 raise AssertionError(f'{child.args[-2]} closed stdin early: {detail!r}') from error
 
         try:
-            first, first_control, first_root = root('first', b'first root\n')
-            second, second_control, second_root = root('second', b'second root\n')
+            first, first_instance, first_root = root('first', b'first root\n')
+            second, second_instance, second_root = root('second', b'second root\n')
             server = start(first, 'server')
             require(line(server) == b'ready\n', 'first guest did not open the listener')
             expect(run([*second, 'missing', socket_path]), 0, b'')
@@ -628,15 +594,15 @@ def check_instance(binary, launcher):
                 require(survivor.wait(timeout=10) == 37, 'second worker leader status was lost')
                 wake(survivor)
                 require(line(survivor) == b'first root\n', 'surviving descendant did not reach its wait')
-                expect(run([launcher, 'instance-stop', first_control], timeout=10), 0)
-                require(line(survivor) == b'' and not first_control.exists(), 'instance left a descendant or control socket')
+                first_instance.stop()
+                require(line(survivor) == b'' and not (first_instance.state / 'run' / first_instance.name).exists(),
+                        'instance left a descendant or control socket')
                 # A different instance still admits requests after its neighbor has stopped.
                 expect(run([*second, 'pair', socket_path]), 0, b'')
-                expect(run([launcher, 'instance-stop', second_control], timeout=10), 0)
-                for _, supervisor in supervisors:
-                    require(supervisor.wait(timeout=10) == 0, 'instance supervisor failed')
+                second_instance.stop()
         finally:
-            clean_instances(supervisors)
+            for instance in instances:
+                instance.close()
             for child in children:
                 if child.poll() is None:
                     child.kill()
@@ -680,7 +646,7 @@ def check_vfs_publication(command):
 
 
 def check_vfs_install(binary, launcher, fixture):
-    with tempfile.TemporaryDirectory(prefix='elfrun-vfs-', dir='/private/tmp') as temporary:
+    with tempfile.TemporaryDirectory(prefix='vmia-vfs-', dir='/private/tmp') as temporary:
         base = Path(temporary)
         root, home = base / 'rootfs', base / 'home'
         root.mkdir()
@@ -691,28 +657,20 @@ def check_vfs_install(binary, launcher, fixture):
         (root / 'lib').mkdir()
         shutil.copy2(fixture.interpreter, root / 'lib' / fixture.interpreter.name)
         shutil.copy2(binary, root / 'probe')
-        control = base / 'control.sock'
-        supervisors = []
-        try:
-            start_instance(launcher, root, control, supervisors, home)
-            command = [launcher, 'run', '--instance', control]
-            check_vfs_publication([*command, '/probe'])
+        with MacosInstance(launcher, root, PROBE_KEEPER, home=home) as instance:
+            check_vfs_publication(instance.command('/probe'))
             require((home / 'versions/current').read_bytes() == binary.read_bytes(),
                     'published file differs from source ELF')
             require(marker.read_bytes() == b'base' and not (root / 'readonly/new').exists(),
                     'guest modified the read-only rootfs')
             require(not (root / 'tmp').exists() and not (root / 'root').exists(),
                     'guest mount data leaked into rootfs')
-            expect(run([launcher, 'instance-stop', control]), 0)
-            require(supervisors[-1][1].wait(timeout=10) == 0, 'first VFS instance failed during teardown')
+            instance.stop()
 
-            start_instance(launcher, root, control, supervisors, home)
-            expect(run([*command, '/probe', 'restarted']), 0, b'installed ELF is running\n')
-            expect(run([*command, '/root/claude', 'payload']), 0, b'installed ELF is running\n')
-            expect(run([launcher, 'instance-stop', control]), 0)
-            require(supervisors[-1][1].wait(timeout=10) == 0, 'second VFS instance failed during teardown')
-        finally:
-            clean_instances(supervisors)
+        with MacosInstance(launcher, root, PROBE_KEEPER, home=home) as instance:
+            expect(run(instance.command('/probe', 'restarted')), 0, b'installed ELF is running\n')
+            expect(run(instance.command('/root/claude', 'payload')), 0, b'installed ELF is running\n')
+            instance.stop()
 
 
 def file_sha256(path):
@@ -761,12 +719,12 @@ def sandbox_isolation_control(launcher, control, directory):
 
 
 def check_claude_version(binary, interpreter, launcher):
-    with tempfile.TemporaryDirectory(prefix='elfrun-claude-', dir='/private/tmp' if launcher else None) as temporary:
+    with tempfile.TemporaryDirectory(prefix='vmia-claude-', dir='/private/tmp' if launcher else None) as temporary:
         root = Path(temporary)
         (root / 'lib').mkdir()
         shutil.copy2(interpreter, root / ARM64_MUSL_PATH.lstrip('/'))
         shutil.copy2(binary, root / 'claude')
-        command = [launcher, 'run', '--rootfs', root] if launcher else ['chroot', root]
+        command = [launcher, 'run', '--root', f'{root}:ro'] if launcher else ['chroot', root]
         start = time.monotonic()
         result = run([*command, '/claude', '--version'], timeout=120)
         expect(result, 0, f'{CLAUDE_VERSION} (Claude Code)\n'.encode())
@@ -775,19 +733,17 @@ def check_claude_version(binary, interpreter, launcher):
 
 
 def check_claude_install(launcher, rootfs, resolver):
-    with tempfile.TemporaryDirectory(prefix='elfrun-claude-install-', dir='/private/tmp') as temporary:
-        root, home, control = [Path(temporary) / name for name in ('rootfs', 'home', 'control.sock')]
+    with tempfile.TemporaryDirectory(prefix='vmia-claude-install-', dir='/private/tmp') as temporary:
+        root, home = [Path(temporary) / name for name in ('rootfs', 'home')]
         shutil.copytree(rootfs, root, symlinks=True)
         home.mkdir()
         guest_resolver = root / 'etc/resolv.conf'
         guest_resolver.unlink(missing_ok=True)
         shutil.copyfile(resolver, guest_resolver)
-        supervisors = []
-        command = [launcher, 'run', '--instance', control]
-        curl = [*command, '/usr/bin/curl', '-fsSL', '--connect-timeout', '20']
         start = time.monotonic()
-        try:
-            start_instance(launcher, root, control, supervisors, home)
+        with MacosInstance(launcher, root, ALPINE_KEEPER, home=home) as instance:
+            command = instance.command()
+            curl = [*command, '/usr/bin/curl', '-fsSL', '--connect-timeout', '20']
             dns = run([*command, '/bin/busybox', 'nslookup', 'downloads.claude.ai'], timeout=25)
             expect(dns, 0)
             require(b'Name:' in dns.stdout and b'downloads.claude.ai' in dns.stdout, 'guest DNS returned no answer')
@@ -813,17 +769,14 @@ def check_claude_install(launcher, rootfs, resolver):
             platform_release = json.loads(manifest.stdout)['platforms']['linux-arm64-musl']
             require(digest == platform_release['checksum'] and binary.stat().st_size == platform_release['size'],
                     'installed ELF differs from the official release manifest')
-            expect(run([launcher, 'instance-stop', control]), 0)
-            require(supervisors[-1][1].wait(timeout=10) == 0, 'installer instance did not stop')
-            start_instance(launcher, root, control, supervisors, home)
-            result = run([*command, '/root/.local/bin/claude', '--version'], timeout=60)
+            instance.stop()
+        with MacosInstance(launcher, root, ALPINE_KEEPER, home=home) as instance:
+            result = run(instance.command('/root/.local/bin/claude', '--version'), timeout=60)
             expect(result, 0, f'{version} (Claude Code)\n'.encode())
             require(not result.stderr, f'Claude --version wrote to stderr: {result.stderr[:500]!r}')
             return {'version': version, 'fixture_sha256': digest, 'installer_sha256': file_sha256(installer),
                     'installed_bytes': platform_release['size'], 'sandbox': 'App Sandbox',
                     'elapsed_seconds': round(time.monotonic() - start, 3)}
-        finally:
-            clean_instances(supervisors)
 
 
 def execute(args, cases, fixture, host_arch, worker=None):
@@ -846,12 +799,12 @@ def execute(args, cases, fixture, host_arch, worker=None):
             # The pack is the root file system the program and its interpreter came from.
             return [*windows, 'run', '--root', args.windows_dir / pack, executable]
         if args.backend == 'macos-runtime':
-            return [worker, 'run', '--rootfs', args.rootfs, executable]
+            return [worker, 'run', '--root', f'{args.rootfs}:ro', executable]
         return ['chroot', args.rootfs, executable]
 
     def guest(arguments, payload):
         if args.backend == 'macos-runtime':
-            return run([worker, 'run', '--rootfs', args.rootfs, '/bin/busybox', *arguments], payload)
+            return run([worker, 'run', '--root', f'{args.rootfs}:ro', '/bin/busybox', *arguments], payload)
         return run([fixture.interpreter, fixture.binary, *arguments], payload)
 
     with tempfile.TemporaryDirectory(prefix='elf-thread-fixtures-') as temporary:
@@ -1016,31 +969,31 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
                         command = macos_program(worker, binary) if macos else [binary]
                         expect(run(command, b'Z'), 0, b'fixed ELF kept its guest addresses\n')
-                        stats_env = clean_environment(ELFRUN_SYSCALL_STATS='1')
-                        budget = run([*command, 'thread-budget'], environment=stats_env)
+                        stats = run_options(command, '--debug', 'shadow-stats')
+                        budget = run([*stats, 'thread-budget'])
                         expect(budget, 0, b'')
                         folded = re.search(rb'translated folded_branches=(\d+)', budget.stderr)
                         if folded:
                             record['folded_branches'] = int(folded[1])
                             require(record['folded_branches'] > 0, 'the thread fixture did not fold a branch')
                         for mode in ('protection', 'boundary', 'noexec', 'xpage-noexec'):
-                            protected = run([*command, mode], environment=stats_env)
+                            protected = run([*stats, mode])
                             expect(protected, 139 if macos else -11, None if mode == 'protection' else b'')
                             if mode == 'protection':
                                 require(len(protected.stdout) == 8, 'missing expected guest fault PC')
                             if macos:
-                                require(b'elfrun: translated ARM64 stopped' in protected.stderr,
+                                require(b'vmia: translated ARM64 stopped' in protected.stderr,
                                         f'{mode} must fault in the guest translator')
                                 if mode == 'protection':
                                     guest_pc, = struct.unpack('<Q', protected.stdout)
-                                    require(f'elfrun: translated ARM64 stopped at {guest_pc:#x} '.encode()
+                                    require(f'vmia: translated ARM64 stopped at {guest_pc:#x} '.encode()
                                             in protected.stderr, 'the store fault must restore its exact guest PC')
                             if mode == 'protection' and folded:
                                 protection_folds = re.search(rb'translated folded_branches=(\d+)', protected.stderr)
                                 require(protection_folds and int(protection_folds[1]) > 0,
                                         'the protection fixture did not fold its branch before faulting')
-                        expect(run([*command, 'lookup-page'], environment=stats_env), 0, b'')
-                        stores = run([*command, 'stores'], environment=stats_env)
+                        expect(run([*stats, 'lookup-page']), 0, b'')
+                        stores = run([*stats, 'stores'])
                         expect(stores, 0, b'')
                         invalidation = re.search(rb'translated RWX writes=(\d+) invalidated_blocks=(\d+)',
                                                  stores.stderr)
@@ -1048,7 +1001,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                             writes, blocks = map(int, invalidation.groups())
                             require(writes > 0 and blocks > 0, 'rewriting cached RWX code must invalidate a block')
                             record.update(rwx_write_checks=writes, invalidated_blocks=blocks)
-                        pairs = run([*command, 'good-pair'], environment=stats_env)
+                        pairs = run([*stats, 'good-pair'])
                         expect(pairs, 0, b'')
                         pair_stats = re.search(rb'translated GPR pairs loads=(\d+) stores=(\d+) '
                                                rb'slow_loads=(\d+) slow_stores=(\d+)', pairs.stderr)
@@ -1060,15 +1013,15 @@ def execute(args, cases, fixture, host_arch, worker=None):
                             record.update(pair_loads=loads, pair_stores=paired_stores,
                                           slow_pair_loads=slow_loads, slow_pair_stores=slow_stores)
                         for mode in ('jump-load-fault', 'kill-store-fault'):
-                            fault = run([*command, mode], environment=stats_env)
+                            fault = run([*stats, mode])
                             expect(fault, 139 if macos else -11)
                             require(len(fault.stdout) == 16, f'{mode} did not report the pair PC and fault address')
                             if macos:
                                 pc, address = struct.unpack('<QQ', fault.stdout)
-                                location = f'elfrun: translated ARM64 stopped at {pc:#x} (address {address:#x})'
+                                location = f'vmia: translated ARM64 stopped at {pc:#x} (address {address:#x})'
                                 require(location.encode() in fault.stderr,
                                         f'{mode} must restore the pair instruction PC and fault on the second access')
-                        pair_rwx = run([*command, 'vm-pair-rwx'], environment=stats_env)
+                        pair_rwx = run([*stats, 'vm-pair-rwx'])
                         expect(pair_rwx, 0, b'')
                         if invalidation:
                             pair_invalidation = re.search(rb'translated RWX writes=(\d+) invalidated_blocks=(\d+)',
@@ -1157,7 +1110,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                     elif case in NODE_CASES:
                         binary = args.rootfs / 'usr/bin/node'
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
-                        command = ([worker, 'run', '--rootfs', args.rootfs] if args.backend == 'macos-runtime'
+                        command = ([worker, 'run', '--root', f'{args.rootfs}:ro'] if args.backend == 'macos-runtime'
                                    else ['chroot', args.rootfs])
                         command.append('/usr/bin/node')
                         if case == NODE_VERSION_CASE:
@@ -1205,7 +1158,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                             '-nostdlib', '-pie', '-Wl,--no-dynamic-linker,-z,max-page-size=16384')
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
                         precise = run_instance_probe(binary, worker if macos else None, 'precise',
-                                                     environment=clean_environment(ELFRUN_SYSCALL_STATS='1'))
+                                                     options=('--debug', 'shadow-stats'))
                         expect(precise, 0, b'JIT reads: hot ordinary buffers, exact RWX and shared alias updates OK\n')
                         if macos:
                             counts = re.findall(rb'indirect_misses=(\d+)', precise.stderr)
@@ -1236,8 +1189,8 @@ def execute(args, cases, fixture, host_arch, worker=None):
                     elif case == ELF_JIT_RECLAIM:
                         binary = cross_compile_pie('jit_publish_batch_aarch64.c')
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
-                        reclaimed = run(macos_program(worker, binary, 'gc'), timeout=30,
-                                        environment=clean_environment(ELFRUN_SYSCALL_STATS='1'))
+                        reclaimed = run(macos_program(worker, binary, 'gc', options=('--debug', 'shadow-stats')),
+                                        timeout=30)
                         expect(reclaimed, 0, b'JIT reclaim: rewrites and a running translation OK\n')
                         counts = re.findall(rb'reclaimed JIT banks=(\d+)', reclaimed.stderr)
                         require(counts and max(map(int, counts)) >= 2,
@@ -1264,7 +1217,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                     elif case in ABI_CASES:
                         check_abi(case, guest, fixture.architecture)
                     elif case in ALPINE_CASES:
-                        command = ([worker, 'run', '--rootfs', args.rootfs] if args.backend == 'macos-runtime'
+                        command = ([worker, 'run', '--root', f'{args.rootfs}:ro'] if args.backend == 'macos-runtime'
                                    else ['chroot', args.rootfs])
                         check_alpine(case, command, (args.rootfs / 'etc/alpine-release').read_bytes())
                     elif case in ALPINE_MAC_ONLY:
@@ -1352,7 +1305,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                             binary = args.thread_fixtures / f'{name}.elf'
                             record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
                             if thread_root:
-                                command = [worker, 'run', '--rootfs', thread_root, f'/{binary.name}', *arguments]
+                                command = [worker, 'run', '--root', f'{thread_root}:ro', f'/{binary.name}', *arguments]
                                 expect(run(command), 0, stdout)
                             else:
                                 expect(run([fixture.interpreter, binary, *arguments]), 0, stdout)
@@ -1493,7 +1446,7 @@ def main():
     parser.add_argument('--gvisor-elf', type=lambda path: Path(path).resolve(),
                         help='prebuilt gVisor common-suite ELF for the selected backend')
     parser.add_argument('--windows-dir', type=lambda path: Path(path).resolve(),
-                        help='directory with elfrun.exe and its matching x86-64 smoke ELF')
+                        help='directory with vmia.exe and its matching x86-64 smoke ELF')
     parser.add_argument('--desktop-vmia', type=lambda path: Path(path).resolve(),
                         help='standalone desktop VMIA built with DoH support')
     parser.add_argument('--desktop-rootfs', type=lambda path: Path(path).resolve(),

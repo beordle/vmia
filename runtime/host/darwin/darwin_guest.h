@@ -99,12 +99,11 @@ void darwin_guest_process_free(KernelProcess *process);
 int32_t darwin_guest_thread_id(const KernelTask *task);
 int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, const DarwinGuestEngine *engine,
                       pthread_mutex_t *process_lock, int restoring);
-// What darwin_guest_init otherwise takes from the worker's process: the guest's standard streams
-// (host descriptors; -1: closed), instead of the worker's own 0, 1 and 2; its egress setting and
-// DNS rules (core/net/egress.h; NULL: direct, and the setting's default), instead of ELFRUN_EGRESS,
-// VMIA_PROXY and ELFRUN_DNS. For a worker that is a library in another program's process (the
-// iOS one), which reads no environment and whose standard streams are not the guest's. Set once,
-// before darwin_guest_init; `settings` must stay valid.
+// What darwin_guest_init starts the guest with: its standard streams (host descriptors; -1:
+// closed), which without settings are the worker's own 0, 1 and 2; its egress setting and DNS rules
+// (core/net/egress.h; NULL: direct, and the setting's default), which the worker's start record
+// says (worker_start.h), or the iOS shell's RunSpec. Set once, before darwin_guest_init; `settings`
+// must stay valid.
 typedef struct {
     int streams[3];
     const char *egress, *dns;

@@ -100,26 +100,6 @@ static int refuse(char *message, size_t capacity, const char *why) {
     return EINVAL;
 }
 
-// The host directories the service holds (rootfs.h): the root, /root, and one more.
-static int choose_mounts(const RunSpec *spec, RootfsConfig *config, char *message, size_t capacity) {
-    if (spec->root_kind != RUN_ROOT_DIRECTORY || !spec->root.host)
-        return refuse(message, capacity, "the iOS worker takes a root directory (--root), no image");
-    *config = (RootfsConfig){.root = spec->root.host, .writable_root = !spec->root.read_only && !spec->root.immutable};
-    for (size_t i = 0; i < spec->mount_count; ++i) {
-        const RunMount *mount = &spec->mounts[i];
-        if (!strcmp(mount->guest, "/root") && !config->home && !mount->read_only && !mount->immutable) {
-            config->home = mount->host;
-        } else if (!config->volume) {
-            config->volume = mount->host;
-            config->volume_guest = mount->guest;
-            config->volume_writable = !mount->read_only && !mount->immutable;
-        } else {
-            return refuse(message, capacity, "the iOS worker takes a writable /root and one more host directory (-v)");
-        }
-    }
-    return 0;
-}
-
 // Whether this worker can run `spec`, and the guest window it asks for (--debug window, else
 // DEFAULT_WINDOW; core/instance/window_setting.h) into *window. 0, or EINVAL with why in `message`.
 static int check_spec(const RunSpec *spec, WindowSetting *window, char *message, size_t capacity) {
@@ -339,7 +319,7 @@ int vmia_ios_start(const RunSpec *spec, const VmiaIosCallbacks *callbacks, VmiaI
     WindowSetting window;
     int error = check_spec(spec, &window, message, capacity);
     RootfsConfig mounts;
-    if (!error) error = choose_mounts(spec, &mounts, message, capacity);
+    if (!error) error = rootfs_config_from_spec(spec, &mounts, message, capacity);
     if (error) return error;
     if (atomic_flag_test_and_set(&taken)) return refuse(message, capacity, "an instance ran in this process already"), EBUSY;
     VmiaIosInstance *self = calloc(1, sizeof(*self));
