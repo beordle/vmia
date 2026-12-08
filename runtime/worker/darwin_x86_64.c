@@ -15,6 +15,7 @@
 #include "../host/darwin/switches.h"
 #include "../host/darwin/worker_start.h"
 #include "../abi/guest_abi.h"
+#include "../arch/x86_64/insn_isa.h"
 #include "../engine/shadow/gdb_rsp.h"
 #include "core/util/debug_options.h"
 #include "host/posix/errno_map.h"
@@ -26,6 +27,7 @@
 #include "core/task/sys_task.h"
 #include "core/task/seccomp.h"
 #include "core/task/task.h"
+#include "core/snapshot/snapshot.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -36,6 +38,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 typedef struct {
@@ -159,12 +163,8 @@ static const DarwinX86ShadowHost shadow_host = {
     .safe_point = deliver_signal, .lock_memory = lock_memory, .unlock_memory = unlock_memory};
 
 // DarwinSignalEngine.interrupt: the thread stops at its next safe point for the signals it can
-// take now.
-static void interrupt_guest(void *context) {
-    (void)context;
-    X86ThreadState *state = darwin_x86_shadow_current();
-    if (state) x86_shadow_request_safe_point(state);
-}
+// take now, and a snapshot's freeze (kernel_signal_freeze), even in a loop that makes no system call.
+static void interrupt_guest(void *context) { darwin_x86_shadow_interrupted(context); }
 
 // SIGFPE is the engine's, besides the faults every engine takes (darwin_guest.h).
 static const DarwinSignalEngine signal_engine = {.host_signals = 1u << (SIGFPE - 1), .interrupt = interrupt_guest};
@@ -368,6 +368,130 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
     return x86_shadow_continue(state);
 }
 
+// ---- Snapshots (core/snapshot/snapshot.h, refactor/11-snapshot.md) -------------------------------
+//
+// Taking one: the supervisor hands the first process's worker the instance's commands on
+// WORKER_CONTROL_FD, which darwin_guest.c answers (darwin_guest_serve_control): it stops every guest
+// thread at its next safe point (deliver_signal, x86_64_shadow_syscall's end) and writes what this
+// engine keeps of the process (snapshot_engine). Restoring one: the supervisor gives the snapshot on
+// WORKER_RESTORE_FD; the process goes on with its pid, its threads' tids and their registers. The
+// address space is laid out as on every host (memory_x86_64.h), so a snapshot the Linux or Windows
+// x86-64 worker took restores here, and the other way round.
+
+static X86Thread *of_task(KernelTask *task) {
+    return (X86Thread *)(void *)((char *)task - offsetof(X86Thread, thread) - offsetof(DarwinGuestThread, task));
+}
+
+static void snapshot_thread_state(void *context, KernelTask *task, uint64_t *tls, uint64_t *clear_child_tid) {
+    (void)context;
+    X86Thread *thread = of_task(task);
+    *tls = thread->state.fs_base;
+    *clear_child_tid = thread->clear_tid;
+}
+
+static MmSpace snapshot_memory(void *context) {
+    (void)context;
+    return worker.space.space;
+}
+
+static void snapshot_heap(void *context, uint64_t *start, uint64_t *brk) {
+    (void)context;
+    *start = worker.space.brk_start;
+    *brk = worker.space.brk;
+}
+
+static const DarwinSnapshotEngine snapshot_engine = {
+    .thread_state = snapshot_thread_state, .memory = snapshot_memory, .heap = snapshot_heap,
+    .cpu = &worker.model, .isa = &worker.policy.isa};
+
+// KernelSnapshotRestore.thread: a thread of the snapshot, whose registers it takes once the engine
+// has started (restore_process).
+static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotThreadRecord *record, KernelTask **task) {
+    if (!record->tid || record->tid > INT32_MAX) return -LINUX_EINVAL;
+    X86Thread *thread = NULL;
+    if (posix_memalign((void **)&thread, 64, sizeof(*thread))) return -LINUX_ENOMEM;
+    memset(thread, 0, sizeof(*thread));
+    int error = kernel_snapshot_threads_add(restore->host, thread, record);
+    if (error) {
+        free(thread);
+        return error;
+    }
+    thread->thread.tid = (int32_t)record->tid;
+    thread->clear_tid = record->clear_child_tid;
+    thread->state.fs_base = record->tls;
+    *task = &thread->thread.task;
+    return 0;
+}
+
+// Restores the snapshot `image` holds into the empty process, starts the engine for the CPU it
+// recorded, and every thread of it but the first, which it returns for the calling host thread to
+// run. NULL, or what failed in *failure.
+static X86Thread *restore_process(int image, const char **failure) {
+    struct stat status;
+    void *data = MAP_FAILED;
+    if (!fstat(image, &status) && S_ISREG(status.st_mode) && status.st_size > 0)
+        data = mmap(NULL, (size_t)status.st_size, PROT_READ, MAP_PRIVATE, image, 0);
+    close(image);
+    *failure = "cannot read the snapshot";
+    if (data == MAP_FAILED) return NULL;
+    GuestCpuModel host;
+    *failure = "cannot read the host CPU's features";
+    if (guest_cpu_host(GUEST_X86_64, &host)) return NULL;
+    MmSpace space = worker.space.space;
+    KernelSnapshotRestoredThreads threads = {0};
+    KernelSnapshotRestore restore = {.memory = &space, .host_cpu = &host, .translator = &x86_isa_translator,
+                                     .thread = restore_thread, .host = &threads};
+    darwin_guest_checkpoint_restore(&restore);
+    int error = kernel_snapshot_restore(&restore, data, (size_t)status.st_size);
+    munmap(data, (size_t)status.st_size);
+    if (error || !threads.count) {
+        static char message[sizeof(restore.message) + 32];
+        snprintf(message, sizeof(message), "cannot restore the snapshot: %s",
+                 error ? restore.message : "it has no thread");
+        *failure = message;
+        return NULL;
+    }
+    kernel_snapshot_restore_release(&restore);
+    worker.model = restore.cpu;
+    x86_insn_policy_set_cpu(&worker.policy, &worker.model, &restore.isa);
+    worker.space.brk_start = restore.brk_start;
+    worker.space.brk = restore.brk;
+    KernelProcess *process = darwin_guest_process();
+    *failure = "cannot configure Linux x86-64 signal frames";
+    if (kernel_signal_set_cpu(process, &worker.model)) return NULL;
+    if ((*failure = darwin_x86_shadow_init(&worker.memory, &worker.policy, &shadow_host, &worker.shadow))) return NULL;
+    darwin_guest_set_signal_engine(&signal_engine);
+    // Each thread takes its registers, now that the engine knows the CPU's vector state.
+    *failure = "cannot restore the snapshot: a thread's registers do not fit this CPU";
+    for (size_t i = 0; i < threads.count; ++i) {
+        X86Thread *thread = threads.threads[i].thread;
+        if (x86_shadow_thread_restore(worker.shadow, &thread->state, NULL, threads.threads[i].regs,
+                                      threads.threads[i].regs_size, thread->state.fs_base))
+            return NULL;
+    }
+    // The bootstrap thread (main) gives way to the snapshot's first, which this host thread runs.
+    X86Thread *first = threads.threads[0].thread;
+    darwin_guest_thread_detach(&main_thread.thread);
+    darwin_guest_thread_attach(&first->thread, pthread_self());
+    darwin_guest_thread_enter(&first->thread);
+    kernel_current = &first->thread.task;
+    worker.threads = (unsigned)threads.count;
+    if (threads.count > 1) reset_shadow(1); // translated code checks for safe points
+    *failure = "cannot start a thread of the snapshot";
+    for (size_t i = 1; i < threads.count; ++i) {
+        X86Thread *thread = threads.threads[i].thread;
+        pthread_t host_thread;
+        if (darwin_guest_create_host_thread(&host_thread, start_thread, thread)) return NULL;
+        darwin_guest_thread_attach(&thread->thread, host_thread);
+        pthread_detach(host_thread);
+    }
+    kernel_snapshot_threads_release(&threads);
+    *failure = "cannot resume the restored process in its instance";
+    if (darwin_guest_checkpoint_restored()) return NULL;
+    *failure = NULL;
+    return first;
+}
+
 // ---- The process's first program ----------------------------------------------------------------
 
 // The switches this worker takes (core/util/debug_options.h): the engine's, the debugger's and its
@@ -379,10 +503,15 @@ int main(void) {
     static WorkerSpec spec;
     const char *refused = darwin_worker_start(&spec, debug_tables);
     if (refused) return report(refused);
-    if (spec.restore) return report("the x86-64 worker does not restore snapshots");
     // Every process is one of an instance (host/darwin/instance.c), whose supervisor started it.
     if (fcntl(WORKER_BROKER_FD, F_GETFD) < 0 || fcntl(WORKER_LIFETIME_FD, F_GETFD) < 0)
         return report("worker requires its instance");
+    // The first process of a named instance can be snapshotted (its control channel), and a restored
+    // one may be again: either keeps to what a snapshot records.
+    int control = fcntl(WORKER_CONTROL_FD, F_GETFD) < 0 ? -1 : WORKER_CONTROL_FD;
+    int restoring = spec.restore;
+    if (restoring && fcntl(WORKER_RESTORE_FD, F_GETFD) < 0) return report("a restore without its snapshot");
+    if (control >= 0 || restoring) darwin_guest_set_checkpointable();
     pthread_mutexattr_t attributes;
     if (pthread_mutexattr_init(&attributes)) return report("cannot initialize the process lock");
     int lock_error = pthread_mutexattr_setpolicy_np(&attributes, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP);
@@ -403,36 +532,45 @@ int main(void) {
     kernel_current = &main_thread.thread.task;
     worker.threads = 1;
     lock_process();
-    if (darwin_guest_init(&worker.memory, NULL, WORKER_BROKER_FD, &engine, &worker.lock, 0))
+    if (darwin_guest_init(&worker.memory, NULL, WORKER_BROKER_FD, &engine, &worker.lock, restoring))
         return report("cannot initialize the guest process");
     darwin_worker_forget_egress(&spec);
     worker.host = darwin_guest_host;
     worker.host.operation = operation;
     worker.host.mmap_noreplace_collision = mmap_noreplace_collision;
     KernelProcess *process = darwin_guest_process();
-    if (kernel_signal_set_cpu(process, &worker.model)) return report("cannot configure Linux x86-64 signal frames");
 
-    KernelProgram program;
-    int error = darwin_guest_first_program(spec.argv.count, (char *const *)spec.argv.items, spec.env.count,
-                                           (char *const *)spec.env.items, &program);
-    if (error) {
-        fprintf(stderr, "vmia: cannot run %s (Linux errno %d)\n", spec.argv.items[0], -error);
-        return 126;
+    X86Thread *first = &main_thread;
+    if (restoring) {
+        if (!(first = restore_process(WORKER_RESTORE_FD, &failure))) return report(failure);
+    } else {
+        if (kernel_signal_set_cpu(process, &worker.model)) return report("cannot configure Linux x86-64 signal frames");
+        KernelProgram program;
+        int error = darwin_guest_first_program(spec.argv.count, (char *const *)spec.argv.items, spec.env.count,
+                                               (char *const *)spec.env.items, &program);
+        if (error) {
+            fprintf(stderr, "vmia: cannot run %s (Linux errno %d)\n", spec.argv.items[0], -error);
+            return 126;
+        }
+        GuestAddress entry, stack;
+        failure = darwin_x86_program_load(&worker.space, &program, &worker.model, &entry, &stack);
+        if (!failure) darwin_guest_show_program(&program);
+        kernel_program_release(&program);
+        if (failure) return report(failure);
+        if ((failure = darwin_x86_shadow_init(&worker.memory, &worker.policy, &shadow_host, &worker.shadow)))
+            return report(failure);
+        darwin_guest_set_signal_engine(&signal_engine);
+        darwin_x86_shadow_start(&main_thread.state, entry.value, stack.value);
     }
-    GuestAddress entry, stack;
-    failure = darwin_x86_program_load(&worker.space, &program, &worker.model, &entry, &stack);
-    if (!failure) darwin_guest_show_program(&program);
-    kernel_program_release(&program);
-    if (failure) return report(failure);
-    if ((failure = darwin_x86_shadow_init(&worker.memory, &worker.policy, &shadow_host, &worker.shadow)))
-        return report(failure);
-    darwin_guest_set_signal_engine(&signal_engine);
-    darwin_x86_shadow_start(&main_thread.state, entry.value, stack.value);
-    if (darwin_x86_shadow_thread_stacks(&main_thread.state, &main_thread.stacks))
+    if (darwin_x86_shadow_thread_stacks(&first->state, &first->stacks))
         return report("cannot allocate the x86-64 thread stacks");
+    if (control >= 0 && darwin_guest_serve_control(control, &snapshot_engine))
+        return report("cannot start the control channel's thread");
+    // A restored thread takes the signals that were pending as it was saved.
+    if (kernel_signal_deliverable(&first->thread.task)) x86_shadow_request_safe_point(&first->state);
     unlock_process();
     // The first thread ends before the others: its host thread ends here, and the process with
     // the last.
-    if (sigsetjmp(main_thread.exit, 0)) pthread_exit(NULL);
-    darwin_x86_shadow_run_thread(&main_thread.state);
+    if (sigsetjmp(first->exit, 0)) pthread_exit(NULL);
+    darwin_x86_shadow_run_thread(&first->state);
 }

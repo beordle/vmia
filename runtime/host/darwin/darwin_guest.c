@@ -965,6 +965,7 @@ void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore) {
     restore->mapped_file_handle = checkpoint_mapping_handle;
     restore->epolls = host_events_registry();
     restore->required_pid = root.process.pid;
+    restore->remap = given ? given->remap : NULL;
     restore->process_host = getpid();
 }
 
@@ -992,6 +993,7 @@ static int control_take(void *host, int same_cpu, int (*emit)(void *context, con
                                .thread_state = engine->thread_state, .host = engine->context,
                                .read_file_page = darwin_guest_read_page};
     darwin_guest_checkpoint_save(&save);
+    if (engine->heap) engine->heap(engine->context, &save.brk_start, &save.brk);
     control_service.task = (KernelTask){.process = save.process};
     kernel_current = &control_service.task;
     SnapshotWriter writer;

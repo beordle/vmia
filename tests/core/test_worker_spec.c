@@ -38,11 +38,17 @@ static void check_round_trip(void) {
     worker_spec_free(&read);
     free(bytes);
 
-    // A restore: no program, and nothing it does not set.
-    WorkerSpec restore = {.restore = true};
+    // A restore: no program, and nothing it does not set but the mounts it remaps.
+    const char *remap[] = {"/", "/data"};
+    WorkerSpec restore = {.restore = true, .remap = {remap, 2}};
     CHECK_EQ(worker_spec_encode(&restore, &bytes, &size), 0);
     CHECK_EQ(worker_spec_decode(bytes, size, &read, message, sizeof(message)), 0);
     CHECK(read.restore && !read.argv.count && !read.user && !read.trace && !read.allow_setuid);
+    CHECK(same(&read.remap, &restore.remap));
+    char *joined;
+    CHECK_EQ(run_strings_remap(&read.remap, &joined), 0);
+    CHECK(same_text(joined, "/,/data"));
+    free(joined);
     worker_spec_free(&read);
     free(bytes);
 
@@ -71,9 +77,10 @@ static void check_from_run(void) {
     worker_spec_free(&spec);
 
     // A restore takes no environment: the snapshot has its own.
-    RunSpec restoring = {.restore = "app.snap"};
+    const char *remap[] = {"/"};
+    RunSpec restoring = {.restore = "app.snap", .remap = {remap, 1}};
     CHECK_EQ(worker_spec_from_run(&restoring, caller, &spec), 0);
-    CHECK(spec.restore && !spec.env.count && !spec.argv.count);
+    CHECK(spec.restore && !spec.env.count && !spec.argv.count && same(&spec.remap, &restoring.remap));
     worker_spec_free(&spec);
 }
 
@@ -103,6 +110,8 @@ static void check_refused(void) {
     refused(no_program, sizeof(no_program), "no program");
     static const char both[] = "arg=/bin/true\0restore";
     refused(both, sizeof(both), "a restore with a program");
+    static const char stray_remap[] = "arg=/bin/true\0remap=/";
+    refused(stray_remap, sizeof(stray_remap), "a remap without a restore");
     static const char unended[] = {'a', 'r', 'g', '=', 'x'};
     refused(unended, sizeof(unended), "not ended");
 }
