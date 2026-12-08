@@ -1311,6 +1311,7 @@ enum {
     MACH_MOVE_RECEIVE = 16, MACH_MOVE_SEND = 17, MACH_MOVE_SEND_ONCE = 18,
     MACH_COPY_SEND = 19, MACH_MAKE_SEND = 20, MACH_MAKE_SEND_ONCE = 21,
     MACH_MESSAGE_MAX = 64 * 1024, MACH_CHANNEL_DESCRIPTORS = KERNEL_CHANNEL_OBJECTS,
+    MACH_CHANNEL_IOKIT = 252, // private descriptor type for a sent IOKit service/accelerator port (payload = iokit_object)
     MACH_CHANNEL_AUDIT_SESSION = 253, // private descriptor type for a sent audit_session_t (payload = asid)
     MACH_CHANNEL_TASK_NAME = 254, // private descriptor type for a sent task_name_t (payload = pid)
     MACH_CHANNEL_OBJECT = 255, // private descriptor type for a queued shared memory receipt
@@ -1571,6 +1572,7 @@ static int darwin_port_context_reply(KernelTask *task, uint64_t address, uint32_
 
 static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwin, uint32_t carrier, DarwinMachPacket *packet,
                                         uint64_t address, uint32_t padded, const uint32_t *trailer);
+static uint32_t darwin_iokit_import_port(DarwinAbiState *state, const DarwinHost *darwin, uint16_t object);
 
 int kernel_darwin_receive_message(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
                                    DarwinPort *port, uint64_t address,
@@ -1906,6 +1908,18 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
         DarwinMachPortDescriptor descriptor;
         memcpy(&descriptor, at, sizeof(descriptor));
         offset += sizeof(descriptor);
+        if (descriptor.type == MACH_CHANNEL_IOKIT && descriptor.disposition == MACH_MOVE_SEND) {
+            uint32_t name = darwin_iokit_import_port(state, darwin, (uint16_t)descriptor.name);
+            if (!name) {
+                result = DARWIN_KERN_NO_SPACE;
+                break;
+            }
+            imported[imports++] = name;
+            descriptor.name = name;
+            descriptor.type = 0;
+            memcpy(at, &descriptor, sizeof(descriptor));
+            continue;
+        }
         if ((descriptor.type == MACH_CHANNEL_TASK_NAME || descriptor.type == MACH_CHANNEL_AUDIT_SESSION) &&
             descriptor.disposition == MACH_MOVE_SEND) {
             uint32_t name = darwin_receive_port(state, 0, 0, 0);
@@ -2195,6 +2209,27 @@ static int darwin_mach_copyin_channel(KernelTask *task, DarwinPort *destination,
             }
             descriptor.type = MACH_CHANNEL_TASK_NAME;
             descriptor.name = (uint32_t)target_pid;
+            descriptor.disposition = MACH_MOVE_SEND;
+            descriptor.reserved = 0;
+            descriptor.pad = 0;
+            memcpy(at, &descriptor, sizeof(descriptor));
+            continue;
+        }
+        if (!moving_receive && descriptor.name && descriptor.name != UINT32_MAX &&
+            darwin_port(state, descriptor.name) &&
+            (darwin_port(state, descriptor.name)->kind == DARWIN_PORT_IOKIT ||
+             (darwin_port(state, descriptor.name)->kind == DARWIN_PORT_SERVICE &&
+              darwin_port(state, descriptor.name)->iokit_object))) {
+            DarwinPort *ip = darwin_port(state, descriptor.name);
+            if (!ip->send_refs) return MACH_SEND_INVALID_RIGHT;
+            if (descriptor.disposition == MACH_MOVE_SEND) {
+                uint32_t used = 1 + (destination == ip && destination_disposition == MACH_MOVE_SEND);
+                for (uint32_t j = 0; j < moves->sends; ++j) used += moves->send[j] == ip;
+                if (used > ip->send_refs) return MACH_SEND_INVALID_RIGHT;
+                moves->send[moves->sends++] = ip;
+            }
+            descriptor.type = MACH_CHANNEL_IOKIT;
+            descriptor.name = ip->iokit_object;
             descriptor.disposition = MACH_MOVE_SEND;
             descriptor.reserved = 0;
             descriptor.pad = 0;
@@ -4962,6 +4997,7 @@ static int darwin_iokit_port_reply(KernelTask *task, const DarwinHost *darwin, u
         port->kind = DARWIN_PORT_SERVICE;
         port->endpoint = endpoint;
         port->service = DARWIN_DISPLAY_WINDOWSERVER;
+        port->iokit_object = IO_ACCELERATOR;
         int result = darwin_port_reply(task->process->memory, address, header.local_port, port->name, header.id);
         if (!result) ++port->send_refs;
         else {
@@ -4994,6 +5030,45 @@ static int darwin_iokit_port_reply(KernelTask *task, const DarwinHost *darwin, u
     if (!result) ++port->send_refs;
     else if (created) *port = (DarwinPort){0};
     return result;
+}
+
+static uint32_t darwin_iokit_import_port(DarwinAbiState *state, const DarwinHost *darwin, uint16_t object) {
+    if (object == IO_ACCELERATOR && darwin && darwin->iokit_open_accelerator) {
+        uint32_t endpoint = 0;
+        if (darwin->iokit_open_accelerator(&endpoint)) return 0;
+        uint32_t name = darwin_receive_port(state, 0, 0, 0);
+        if (!name) {
+            if (darwin->service_release) darwin->service_release(endpoint);
+            return 0;
+        }
+        DarwinPort *port = darwin_port(state, name);
+        port->kind = DARWIN_PORT_SERVICE;
+        port->endpoint = endpoint;
+        port->service = DARWIN_DISPLAY_WINDOWSERVER;
+        port->iokit_object = IO_ACCELERATOR;
+        port->send_refs = 1;
+        return name;
+    }
+    DarwinPort *port = NULL;
+    if (object != IO_ITERATOR) {
+        for (size_t i = 0; i < state->port_slots; ++i) {
+            DarwinPort *candidate = darwin_port_at(state, i);
+            if (candidate->kind == DARWIN_PORT_IOKIT && candidate->iokit_object == object) {
+                port = candidate;
+                break;
+            }
+        }
+    }
+    if (!port) {
+        uint32_t name = darwin_receive_port(state, 0, 0, 0);
+        if (!name) return 0;
+        port = darwin_port(state, name);
+        port->kind = DARWIN_PORT_IOKIT;
+        port->iokit_object = object;
+    }
+    if (port->send_refs == UINT16_MAX) return 0;
+    ++port->send_refs;
+    return port->name;
 }
 
 static int darwin_iokit_reply(const GuestMemory *memory, uint64_t address, uint32_t capacity,
