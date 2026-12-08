@@ -2796,7 +2796,9 @@ static int find_instruction(X86ShadowSpace *engine, X86ThreadState *state, uintp
                 case X86_RESTORE_STAGE: value = state->stage[from->disp]; break;
                 case X86_RESTORE_LESS: value = regs[from->reg] - regs[from->disp & 15]; break;
                 case X86_RESTORE_COPY: value = regs[from->disp & 15]; break;
-                case X86_RESTORE_HOLD: value = state->window_words ? state->window_words[(from->disp / 8) & 3] : 0; break;
+                case X86_RESTORE_HOLD:
+                    value = state->window_words ? state->window_words[(unsigned)(from->disp / 8) % X86_WINDOW_WORDS] : 0;
+                    break;
                 case X86_RESTORE_UNBASE: value = regs[from->reg] - (state->window ? state->window->base : 0); break;
                 default: memcpy(&value, (const void *)(uintptr_t)(state->saved_rsp + (uint64_t)(int64_t)from->disp), 8);
                 }
@@ -3534,7 +3536,7 @@ static void load_host_registers(X86ThreadState *state, const GuestContext *regs)
     // The machine's RSP is the host's (X86ThreadState.window); in a reg window its r15 the base, the
     // guest's in its word.
     guest.rsp = state->window ? guest_window_guest(state->window, (uintptr_t)regs->rsp) : regs->rsp;
-    if (state->window_words) guest.r15 = state->window_words[X86_WINDOW_WORD_R15 / 8];
+    if (state->window_words && x86_window_reg_slot) guest.r15 = state->window_words[X86_WINDOW_WORD_R15 / 8];
     // The host's TF is the engine's (x86_shadow_steer): the guest's stays.
     guest.rflags = (guest.rflags & ~(uint64_t)RFLAGS_TF) | (state->guest_tf ? RFLAGS_TF : 0);
     if (cs == X86_USER32_CS) memcpy(&guest.r8, state->compat_high, sizeof(state->compat_high));

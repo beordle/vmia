@@ -1171,12 +1171,13 @@ static ShadowThread *shadow_of(LinuxGuestThread *thread) { return (ShadowThread 
 
 // Into translated code at `pc`: a thread of a guest window by the entry that leaves GS alone, but
 // for a window whose base is in the thread block's words (window_by_words), whose thread block holds
-// the base, and in the reg variant the guest's r15 too while the thread runs.
+// the base and the registers translated code borrows, and in the reg variant the guest's r15 too
+// while the thread runs.
 static _Noreturn void enter_translated(X86ThreadState *state, uintptr_t pc) {
     if (state->window && window_by_words(state->window)) {
         LinuxGuestThread *thread = ((ShadowThread *)state)->thread;
         thread->window_words[X86_WINDOW_WORD_BASE / 8] = state->window->base;
-        state->window_words = engine.window_variant == VARIANT_REG ? thread->window_words : NULL;
+        state->window_words = thread->window_words;
         x86_64_shadow_enter_asm(state, pc);
     }
     if (state->window) x86_64_shadow_enter_window_asm(state, pc);

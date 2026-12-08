@@ -14,7 +14,8 @@ enum {
     R15 = 15,
     // Below the guest's red zone, where the mode keeps the registers it borrows for an instruction
     // (RSP is the host address of the guest's stack, which signal frames do not touch: they go to
-    // the host's signal stack).
+    // the host's signal stack). Around an access to the guest's memory, only the GS and chunked
+    // windows' (Linux, macOS): the variants with window words keep them there (borrow).
     SLOT0 = -136,
     SLOT1 = -144,
     SLOT2 = -152,
@@ -145,6 +146,33 @@ static void emit_held_fixup(X86Emit *e, const Held *h, int32_t pushed) {
     }
 }
 
+// Whether the variant has window words (X86_WINDOW_SLOT, X86_WINDOW_REG; shadow_abi.h,
+// X86_WINDOW_WORD_*). Their hosts (Windows) build an exception frame on the thread's stack, right
+// below RSP, which a fault in the access would write over the slots below the red zone: registers
+// the mode borrows around an access to the guest's memory wait in the words instead, a gs: store
+// and load each as a slot's are, the same code on every host (the Linux worker runs these variants
+// too).
+static int words(const X86Emit *e) { return e->window == X86_WINDOW_SLOT || e->window == X86_WINDOW_REG; }
+
+// Borrows reg: its guest value waits in window word `word` (words), or else at [RSP + slot], RSP
+// where the guest instruction found it; `h` holds it so.
+static void borrow(X86Emit *e, Held *h, unsigned reg, int32_t slot, int32_t word) {
+    if (words(e)) {
+        x86_window_word(e, 1, reg, word);
+        hold_at(h, h->count, reg, X86_RESTORE_HOLD, word);
+    } else {
+        emit_rsp_slot(e, 0x89u, reg, slot);
+        hold_slot(h, reg, slot);
+    }
+}
+
+// reg's guest value back from where borrow put it, RSP now `moved` bytes from where the guest
+// instruction found it.
+static void give_back(X86Emit *e, unsigned reg, int32_t slot, int32_t word, int32_t moved) {
+    if (words(e)) x86_window_word(e, 0, reg, word);
+    else emit_rsp_slot(e, 0x8bu, reg, slot - moved);
+}
+
 // lea dst, [base + disp] (base is not RSP's absence): touches no flags.
 static void emit_lea_disp(X86Emit *e, unsigned dst, unsigned base, int32_t disp) {
     rex_w(e, dst, 0, base);
@@ -261,8 +289,14 @@ void x86_window_subtract_base(X86Emit *e, unsigned reg, unsigned scratch) {
 }
 
 // RSP = the host address of r + disp, a guest address (r is not RSP). Chunked, through a borrowed
-// register that waits below the red zone, and RSP from a slot there at last.
+// register that waits below the red zone, and RSP from a slot there at last; a slot window's, RSP the
+// base from its word first.
 static void emit_set_rsp(X86Emit *e, unsigned r, int32_t disp) {
+    if (slot(e)) { // mov rsp, gs:[window_slot]; lea rsp, [rsp + r + disp]
+        emit_slot_load(e, RSP);
+        emit_lea3(e, RSP, RSP, r, disp);
+        return;
+    }
     if (chunked(e)) {
         unsigned tmp = r == R11 ? 10 : R11;
         emit_rsp_slot(e, 0x89u, tmp, SLOT0);
@@ -472,19 +506,26 @@ static X86WindowResult emit_substituted(X86Emit *e, const unsigned char *bytes, 
 // (`bytes` has `tmp` in RSP's place): tmp = the guest's RSP, the instruction with its memory operand
 // as a chunked window's (x86_emit_chunked_operand), and RSP set from tmp after it (the same RSP where
 // it only read it). tmp waits further below the red zone than the slots the memory operand's own
-// registers take.
+// registers take, or in a variant with words in X86_WINDOW_WORD_HOLD3, which neither the operand's
+// (HOLD2) nor an enclosing renamed r15's (HOLD) takes.
 enum { SLOT_DEEP0 = -200, SLOT_DEEP1 = -208, SLOT_DEEP2 = -216 };
 static X86WindowResult emit_rsp_memory_chunked(X86Emit *e, const unsigned char *bytes, const X86Decoded *d,
                                                unsigned fields, unsigned tmp, uint64_t guest_next_rip) {
     if (fields != FIELD_REG) return X86_WINDOW_UNSUPPORTED;
     X86Decoded sub;
     if (x86_decode(bytes, d->len, &sub) || sub.len != d->len) return X86_WINDOW_UNSUPPORTED;
-    emit_rsp_slot(e, 0x89u, tmp, SLOT_DEEP0);
+    Held held = {0};
+    borrow(e, &held, tmp, SLOT_DEEP0, X86_WINDOW_WORD_HOLD3);
     x86_window_guest_rsp(e, tmp, 0);
     // Its fixups put tmp back as well.
-    emit_hold(e, tmp, X86_RESTORE_STACK, SLOT_DEEP0);
+    emit_hold(e, tmp, (X86RestoreKind)held.restore[0].kind, held.restore[0].disp);
     x86_emit_chunked_operand(e, bytes, &sub, guest_next_rip);
     emit_unhold(e);
+    if (words(e)) {
+        emit_set_rsp(e, tmp, 0);
+        give_back(e, tmp, SLOT_DEEP0, X86_WINDOW_WORD_HOLD3, 0);
+        return X86_WINDOW_EMITTED;
+    }
     unsigned tmp2 = tmp == R11 ? 10 : R11;
     emit_rsp_slot(e, 0x89u, tmp2, SLOT_DEEP1);
     emit_mov(e, tmp2, tmp);
@@ -524,6 +565,24 @@ static X86WindowResult emit_rsp_value(X86Emit *e, const unsigned char *raw, cons
     }
     int memory = guest_memory_operand(d);
     if (memory && by_delta(e)) return emit_rsp_memory_chunked(e, bytes, d, fields, tmp, guest_next_rip);
+    if (words(e)) {
+        // tmp = the guest's RSP, in its word's keeping, the instruction on it (with a fixup: it may
+        // fault, a DIV, or a PUSH or POP on a stack that is gone), and RSP = its host address after
+        // (but for PUSH, which moves RSP itself): no second register, no slot below RSP.
+        Held held = {0};
+        borrow(e, &held, tmp, SLOT0, X86_WINDOW_WORD_HOLD3);
+        if (is_pop) { // pop rsp: RSP becomes the value at the top of the stack
+            emit_held_fixup(e, &held, 0);
+            emit_rsp_slot(e, 0x8bu, tmp, 0);
+        } else {
+            x86_window_guest_rsp(e, tmp, 0);
+            emit_held_fixup(e, &held, 0);
+            ebytes(e, bytes, d->len);
+        }
+        if (!is_push) emit_set_rsp(e, tmp, 0);
+        give_back(e, tmp, SLOT0, X86_WINDOW_WORD_HOLD3, 0);
+        return X86_WINDOW_EMITTED;
+    }
 
     // PUSH and POP name RSP as a value only as a register (rsp_fields): they have no memory operand
     // but the stack.
@@ -544,8 +603,9 @@ static X86WindowResult emit_rsp_value(X86Emit *e, const unsigned char *raw, cons
         emit_rsp_slot(e, 0x8bu, tmp, 0);
     }
     if (chunked(e)) {
-        if (!is_pop) {
+        if (!is_pop) { // (one that faults, a DIV, with tmp back: tmp2 is as it was)
             x86_window_guest_rsp(e, tmp, 0);
+            emit_held_fixup(e, &only_tmp, 0);
             ebytes(e, bytes, d->len);
         }
         // RSP = the host address of tmp.
@@ -562,7 +622,7 @@ static X86WindowResult emit_rsp_value(X86Emit *e, const unsigned char *raw, cons
             hold_slot(&both, tmp2, SLOT1);
             X86WindowResult placed = X86_WINDOW_EMITTED;
             if (memory) placed = emit_substituted(e, bytes, d, guest_next_rip, tmp2, &both);
-            else ebytes(e, bytes, d->len);
+            else emit_held_fixup(e, &both, 0), ebytes(e, bytes, d->len); // (one that faults, a DIV)
             if (placed == X86_WINDOW_UNSUPPORTED) return placed;
             if (placed == X86_WINDOW_FAR) { // tmp2 addressed the operand: ~base again
                 emit_rdgsbase(e, tmp2);
@@ -667,10 +727,10 @@ static int string_operands(const X86Decoded *d, int *rdi, int *rsi) {
 // A chunked window's: RDI and RSI moved to their host addresses by their chunks' deltas, which
 // r11 and r10 keep while the instruction runs, and back by the same: whatever the instruction did to
 // them stays in the piece the host has in one place (arch/window.h). The table's load gets the
-// fixup of what is held by then (`held`, which the move adds to).
-static void emit_to_host_kept(X86Emit *e, unsigned reg, unsigned delta, int32_t slot, Held *held) {
-    emit_rsp_slot(e, 0x89u, delta, slot);
-    hold_slot(held, delta, slot);
+// fixup of what is held by then (`held`, which the move adds to). The delta's register waits at
+// `slot` or in `word` (borrow).
+static void emit_to_host_kept(X86Emit *e, unsigned reg, unsigned delta, int32_t slot, int32_t word, Held *held) {
+    borrow(e, held, delta, slot, word);
     emit_mov(e, delta, reg);
     x86_window_chunk_index(e, delta);
     emit_held_fixup(e, held, 0);
@@ -678,22 +738,22 @@ static void emit_to_host_kept(X86Emit *e, unsigned reg, unsigned delta, int32_t 
     emit_lea3(e, reg, reg, delta, 0);
     hold_converted(held, reg, delta);
 }
-static void emit_back_kept(X86Emit *e, unsigned reg, unsigned delta, int32_t slot) {
+static void emit_back_kept(X86Emit *e, unsigned reg, unsigned delta, int32_t slot, int32_t word) {
     emit_not(e, delta);
     emit_lea3(e, reg, reg, delta, 1);
-    emit_rsp_slot(e, 0x8bu, delta, slot);
+    give_back(e, delta, slot, word, 0);
 }
 
 static X86WindowResult emit_string(X86Emit *e, const unsigned char *raw, const X86Decoded *d, int rdi, int rsi) {
     if (d->has_67 || d->len + 1 > MAX_INSN) return X86_WINDOW_UNSUPPORTED; // ESI and EDI: not placed
     Held held = {0};
     if (chunked(e)) {
-        if (rdi) emit_to_host_kept(e, RDI, R11, SLOT0, &held);
-        if (rsi) emit_to_host_kept(e, 6, 10, SLOT1, &held);
+        if (rdi) emit_to_host_kept(e, RDI, R11, SLOT0, X86_WINDOW_WORD_HOLD, &held);
+        if (rsi) emit_to_host_kept(e, 6, 10, SLOT1, X86_WINDOW_WORD_HOLD2, &held);
         emit_held_fixup(e, &held, 0);
         ebytes(e, raw, d->len);
-        if (rsi) emit_back_kept(e, 6, 10, SLOT1);
-        if (rdi) emit_back_kept(e, RDI, R11, SLOT0);
+        if (rsi) emit_back_kept(e, 6, 10, SLOT1, X86_WINDOW_WORD_HOLD2);
+        if (rdi) emit_back_kept(e, RDI, R11, SLOT0, X86_WINDOW_WORD_HOLD);
         return X86_WINDOW_EMITTED;
     }
     if (reg(e)) {
@@ -742,12 +802,8 @@ static X86WindowResult emit_enter(X86Emit *e, const unsigned char *raw, const X8
     unsigned tmp = R11;
     int nested = by_delta(e) && level > 1; // r10 = the chunk's delta of RBP, the frame pointers' address
     Held held = {0};
-    emit_rsp_slot(e, 0x89u, tmp, SLOT_ENTER);
-    hold_slot(&held, tmp, SLOT_ENTER);
-    if (nested) {
-        emit_rsp_slot(e, 0x89u, 10, SLOT_ENTER - 8);
-        hold_slot(&held, 10, SLOT_ENTER - 8);
-    }
+    borrow(e, &held, tmp, SLOT_ENTER, X86_WINDOW_WORD_HOLD);
+    if (nested) borrow(e, &held, 10, SLOT_ENTER - 8, X86_WINDOW_WORD_HOLD2);
     emit_held_fixup(e, &held, 0);
     eb(e, 0x55u);                       // push rbp
     int32_t pushed = 8;
@@ -771,8 +827,8 @@ static X86WindowResult emit_enter(X86Emit *e, const unsigned char *raw, const X8
     }
     eb(e, 0x4cu); eb(e, 0x89u); eb(e, 0xddu); // mov rbp, r11
     if (size) emit_rsp_slot(e, 0x8du, RSP, -(int32_t)size);
-    emit_rsp_slot(e, 0x8bu, tmp, SLOT_ENTER + pushed + size);
-    if (nested) emit_rsp_slot(e, 0x8bu, 10, SLOT_ENTER - 8 + pushed + size);
+    give_back(e, tmp, SLOT_ENTER, X86_WINDOW_WORD_HOLD, -(pushed + size));
+    if (nested) give_back(e, 10, SLOT_ENTER - 8, X86_WINDOW_WORD_HOLD2, -(pushed + size));
     return X86_WINDOW_EMITTED;
 }
 
@@ -786,18 +842,18 @@ static X86WindowResult emit_implicit_chunked(X86Emit *e, const unsigned char *ra
     if (!d->has_vex && d->map == 0 && d->opcode == 0xd7u) {
         if (d->has_67) return X86_WINDOW_UNSUPPORTED; // [ebx + al]: not placed
         Held held = {0};
-        emit_to_host_kept(e, 3, R11, SLOT0, &held);
+        emit_to_host_kept(e, 3, R11, SLOT0, X86_WINDOW_WORD_HOLD, &held);
         emit_held_fixup(e, &held, 0);
         ebytes(e, raw, d->len);
-        emit_back_kept(e, 3, R11, SLOT0);
+        emit_back_kept(e, 3, R11, SLOT0, X86_WINDOW_WORD_HOLD);
         return X86_WINDOW_EMITTED;
     }
     if (masked) {
         Held held = {0};
-        emit_to_host_kept(e, RDI, R11, SLOT0, &held);
+        emit_to_host_kept(e, RDI, R11, SLOT0, X86_WINDOW_WORD_HOLD, &held);
         emit_held_fixup(e, &held, 0);
         ebytes(e, raw, d->len);
-        emit_back_kept(e, RDI, R11, SLOT0);
+        emit_back_kept(e, RDI, R11, SLOT0, X86_WINDOW_WORD_HOLD);
         return X86_WINDOW_EMITTED;
     }
     if (d->has_vex || d->map != 0 || d->opcode < 0xa0u || d->opcode > 0xa3u) return X86_WINDOW_PLAIN;
@@ -806,9 +862,8 @@ static X86WindowResult emit_implicit_chunked(X86Emit *e, const unsigned char *ra
     memcpy(&address, raw + d->imm_pos, 8);
     if ((uint64_t)(int64_t)(int32_t)address != address) return X86_WINDOW_UNSUPPORTED;
     // mov r11, the delta; then the move with [r11 + disp32] for its operand: 8A, 8B (loads), 88, 89.
-    emit_rsp_slot(e, 0x89u, R11, SLOT0);
     Held held = {0};
-    hold_slot(&held, R11, SLOT0);
+    borrow(e, &held, R11, SLOT0, X86_WINDOW_WORD_HOLD);
     emit_held_fixup(e, &held, 0); // the table's guard, for an address past the guest's
     x86_window_chunk_entry(e, R11, address);
     emit_held_fixup(e, &held, 0);
@@ -818,7 +873,7 @@ static X86WindowResult emit_implicit_chunked(X86Emit *e, const unsigned char *ra
     eb(e, moves[d->opcode - 0xa0u]);
     eb(e, 0x83u); // mod 10, reg rax, rm r11
     eu32(e, (uint32_t)address);
-    emit_rsp_slot(e, 0x8bu, R11, SLOT0);
+    give_back(e, R11, SLOT0, X86_WINDOW_WORD_HOLD, 0);
     return X86_WINDOW_EMITTED;
 }
 
@@ -837,8 +892,28 @@ static void emit_load_based(X86Emit *e, unsigned r, unsigned base, int32_t disp)
 // is no longer the guest's: r11 keeps the guest's RSP (a host address) meanwhile, for the fixup,
 // and finds the slot it waits in after. In 64-bit code RSP takes all of RBP whatever the operand
 // size, which only sizes the pop.
+// A variant with words reads [rbp] first, into r11 (its value in its word), while RSP is still the
+// guest's: a fault there needs only r11 back. Then RSP = the host address of RBP + the pop's size,
+// and RBP (or BP) = r11.
 static X86WindowResult emit_leave(X86Emit *e, const X86Decoded *d) {
     Held held = {0};
+    if (words(e)) {
+        borrow(e, &held, R11, SLOT0, X86_WINDOW_WORD_HOLD);
+        unsigned base = R15;
+        if (slot(e)) emit_slot_load(e, R11), base = R11;
+        emit_held_fixup(e, &held, 0);
+        // mov r11, [base + rbp] (mov r11w with 66)
+        if (d->has_66) eb(e, 0x66u);
+        eb(e, (uint8_t)((d->has_66 ? 0x44u : 0x4cu) | base >> 3)); // REX.R for r11, REX.B for the base
+        eb(e, 0x8bu);
+        eb(e, (uint8_t)(0x04u | (R11 & 7u) << 3));
+        eb(e, (uint8_t)(5u << 3 | (base & 7u)));
+        emit_set_rsp(e, 5, d->has_66 ? 2 : 8);
+        if (d->has_66) { eb(e, 0x66u); eb(e, 0x44u); eb(e, 0x89u); eb(e, 0xddu); } // mov bp, r11w
+        else emit_mov(e, 5, R11);
+        give_back(e, R11, SLOT0, X86_WINDOW_WORD_HOLD, 0);
+        return X86_WINDOW_EMITTED;
+    }
     emit_rsp_slot(e, 0x89u, R11, SLOT0);
     hold_slot(&held, R11, SLOT0);
     if (chunked(e)) {

@@ -6,13 +6,15 @@
 // the ordinary mode and in both windows, with it.
 //
 // The instructions are the ones the x86-64 window mode rewrites with guest registers borrowed:
-// RSP as a value with a memory operand, string instructions (partway through, for REP), ENTER,
-// LEAVE, XLAT, MASKMOVDQU and MOV with a moffs operand; and for the reg variant, whose base is in r15
-// (arch/x86_64/window.h), instructions that name r15 and operands it addresses through a borrowed
-// register (base and index, AH, a RIP-relative one beyond a disp32). RSP is also stored to and compared with a
-// RIP-relative operand, a page of the program's own unmapped as it starts: built as a static PIE,
-// which the worker places above 2 GiB, the window reaches it beyond a disp32, through a register
-// (the run prints which).
+// RSP as a value with a memory operand or one that faults without (DIV), string instructions
+// (partway through, for REP), ENTER, LEAVE (of 64 and 16 bits), XLAT, MASKMOVDQU and MOV with a moffs
+// operand; and for the reg variant, whose base is in r15 (arch/x86_64/window.h), instructions that
+// name r15 and operands it addresses through a borrowed register (base and index, AH, a RIP-relative
+// one beyond a disp32). RSP is also stored to and compared with a RIP-relative operand, a page of
+// the program's own unmapped as it starts: built as a static PIE, which the worker places above
+// 2 GiB, the window reaches it beyond a disp32, through a register (the run prints which). Loads of a
+// whole register from that page (MOV, MOVZX) go through the destination register itself, in the
+// ordinary mode as well wherever the translation is beyond a disp32 of it (emit_far_rip_rel).
 
 #define _GNU_SOURCE
 #include <setjmp.h>
@@ -80,6 +82,8 @@ __asm__(".intel_syntax noprefix\n"
         CASE(enter, "", "enter 32, 3")
         CASE(enter_0, "", "enter 32, 0")
         CASE(leave, "", "leave")
+        CASE(leave_16, "", ".byte 0x66, 0xc9") // leave with a 16-bit pop: RSP = RBP, pop bp
+        CASE(divide_rsp, "", "div rsp")       // RSP as a value with no memory operand, which faults
         CASE(xlat, "", "xlatb")
         CASE(maskmovdqu, "  pcmpeqb xmm1, xmm1\n", "maskmovdqu xmm0, xmm1")
         CASE(moffs_load, "", "movabs al, [0x1000]")
@@ -93,7 +97,9 @@ __asm__(".intel_syntax noprefix\n"
         CASE(add_r15_indexed, "", "add r15, [rbx + rcx * 8]")
         CASE(load_indexed, "", "mov rax, [rbx + rcx * 8]")
         CASE(load_byte_ah, "", "mov ah, [rbx]")
-        CASE(load_rip, "", "add rax, [rip + gone_page + 8]")
+        CASE(load_rip, "", "mov rax, [rip + gone_page + 8]")
+        CASE(load_rip_byte, "", "movzx ecx, byte ptr [rip + gone_page + 8]")
+        CASE(add_rip, "", "add rax, [rip + gone_page + 8]")
         CASE(call_r15_operand, "", "call qword ptr [r15 + 8]")
         CASE(divide_r15, "  xor edx, edx\n", "div r15")
         ".att_syntax\n");
@@ -163,9 +169,9 @@ static void run(const Case *c) {
 EXTERN(store_rsp); EXTERN(add_rsp); EXTERN(load_rsp); EXTERN(cmp_rsp); EXTERN(store_rsp_rip);
 EXTERN(cmp_rsp_rip); EXTERN(rep_movsb);
 EXTERN(rep_stosq); EXTERN(movsq_source); EXTERN(lodsb); EXTERN(scasb); EXTERN(enter); EXTERN(enter_0);
-EXTERN(leave); EXTERN(xlat); EXTERN(maskmovdqu); EXTERN(moffs_load); EXTERN(moffs_store);
+EXTERN(leave); EXTERN(leave_16); EXTERN(divide_rsp); EXTERN(xlat); EXTERN(maskmovdqu); EXTERN(moffs_load); EXTERN(moffs_store);
 EXTERN(load_r15_base); EXTERN(load_into_r15); EXTERN(store_r15_r15); EXTERN(add_r15_indexed);
-EXTERN(load_indexed); EXTERN(load_byte_ah); EXTERN(load_rip); EXTERN(call_r15_operand); EXTERN(divide_r15);
+EXTERN(load_indexed); EXTERN(load_byte_ah); EXTERN(load_rip); EXTERN(load_rip_byte); EXTERN(add_rip); EXTERN(call_r15_operand); EXTERN(divide_r15);
 #define AT(name) #name, case_##name, fault_##name
 
 int main(void) {
@@ -211,6 +217,8 @@ int main(void) {
         {AT(enter), 1, {{RBP, BAD}}},
         {AT(enter_0), 1, {{RBP, BAD}}}, // faults nowhere: the frame is pushed, RBP set
         {AT(leave), 1, {{RBP, BAD}}},
+        {AT(leave_16), 1, {{RBP, BAD}}},
+        {AT(divide_rsp), 0, {{0, 0}}}, // RDX above RSP: the quotient overflows
         {AT(xlat), 1, {{RBX, BAD}}},
         {AT(maskmovdqu), 1, {{RDI, BAD}}, 1},
         {AT(moffs_load), 0, {{0, 0}}},
@@ -222,6 +230,8 @@ int main(void) {
         {AT(load_indexed), 2, {{RBX, BAD}, {RCX, 1}}},
         {AT(load_byte_ah), 1, {{RBX, BAD}}},
         {AT(load_rip), 0, {{0, 0}}},
+        {AT(load_rip_byte), 0, {{0, 0}}},
+        {AT(add_rip), 0, {{0, 0}}},
         {AT(call_r15_operand), 1, {{R15, BAD}}},
         {AT(divide_r15), 1, {{R15, 0}}},
     };
