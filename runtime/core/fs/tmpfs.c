@@ -44,8 +44,8 @@ enum {
     TOTAL_BLOCKS = 262144, // what statfs reports: 1 GiB of 4096-byte blocks
     PAGE = 4096,
     VIEW_MIN = 64 * 1024,
-    // An object's first capacity where the host fixes it (Windows): what the file may grow to
-    // before its bytes move to a bigger object.
+    // An object's first capacity where the host fixes it but only reserves it (Windows): what the
+    // file may grow to before its bytes move to a bigger object.
     CAPACITY_MIN = 1 << 20,
     // A mount's identity in an inode identity (GuestRegion.object): above any inode number.
     IDENTITY_SHIFT = 48,
@@ -246,9 +246,15 @@ static void publish(KernelTmpFs *fs, uint32_t index, uint64_t offset, uint64_t l
 // copied over, which goes.
 static int new_object(KernelTmpFs *fs, uint32_t index, uint64_t size) {
     Node *node = node_at(fs, index);
-    uint64_t want = size < CAPACITY_MIN ? CAPACITY_MIN : size;
-    // Twice what it needs, where the host fixes the capacity: a file that keeps growing moves seldom.
-    if (want <= UINT64_MAX / 2) want *= 2;
+    // Twice what it needs, where the host fixes the capacity but only reserves it: a file that keeps
+    // growing moves seldom. Where the capacity is memory taken at once (WebAssembly), what it needs:
+    // a small file costs its own size, not 2 MiB (reserve() grows by half again, so appends move
+    // seldom all the same).
+    uint64_t want = size;
+    if (!host_memory_capacity_committed()) {
+        if (want < CAPACITY_MIN) want = CAPACITY_MIN;
+        if (want <= UINT64_MAX / 2) want *= 2;
+    }
     uint64_t key = 0, capacity = host_memory_capacity(want);
     int64_t handle, id;
     int error = host_memory_create(want, &handle);
@@ -1994,7 +2000,7 @@ int kernel_tmpfs_attach(KernelTmpFs *fs, Instance *instance, const char *name) {
 int kernel_tmpfs_attach_as(KernelTmpFs *fs, Instance *instance, const char *name, const KernelStat *root) {
     const KernelBlockHooks *block = fs->store ? fs->block : NULL;
     int shared = instance && instance->tmpfs && instance->processes;
-    if (fs->store && !shared) return 0;
+    if (fs->store && (!shared || fs->store == instance->tmpfs)) return 0; // as asked already
     // Its names are another store's now: the cache knows them by the same file system.
     int error = kernel_tmpfs_destroy(fs);
     if (error) return error;

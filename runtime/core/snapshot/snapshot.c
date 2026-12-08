@@ -1533,7 +1533,7 @@ static int restore_pages(KernelSnapshotRestore *restore, RestoreState *state, ui
     for (size_t i = 0; i < state->region_count; ++i) {
         GuestRegion region = state->regions[i];
         if (start >= region.start.value && bytes <= region.size - (start - region.start.value)) {
-            memcpy(guest_memory_data(restore->memory->memory, start), snapshot_get_view(in, bytes), bytes);
+            guest_memory_write(restore->memory->memory, start, snapshot_get_view(in, bytes), bytes);
             return 0;
         }
     }

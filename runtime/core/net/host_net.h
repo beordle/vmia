@@ -11,9 +11,9 @@
 // error as a negative Linux errno; it turns them into its own and back. Three backends:
 //   - host/posix/host_net.c: BSD sockets, for Linux and macOS;
 //   - host/win32/host_net.c: Winsock;
-//   - the browser's relay (refactor/34-wasm.md, M4): sockets that live in a relay reached over a
-//     WebSocket; not written yet. Its handles name the relay's sockets, its waits are the
-//     scheduler's natives (the request completed), and what it lacks it refuses (-ENOPROTOOPT,
+//   - host/wasm/host_net.c: the WebAssembly host's, whose only way out is a Wisp relay's streams
+//     (refactor/40-wisp.md), which its embedder opens (connect_relay). Its handles are numbers of
+//     its own, its waits the scheduler's natives, and what it lacks it refuses (-ENOPROTOOPT,
 //     -EOPNOTSUPP), as a host without an option does.
 // The backend is chosen when the worker is linked: each defines kernel_host_net.
 //
@@ -23,6 +23,7 @@
 
 #include "core/event/epoll.h"
 #include "core/event/park.h"
+#include "core/net/egress.h"
 #include "core/net/socket_options.h"
 #include "core/net/sockopt.h"
 #include "core/task/clock.h"
@@ -133,6 +134,13 @@ typedef struct KernelHostNet {
     int (*bind)(KernelHostSocket socket, const KernelSockaddr *address, uint32_t size);
     // 0, -EINPROGRESS (the connection goes on), -EALREADY (one goes on already), or the error.
     int (*connect)(KernelHostSocket socket, const KernelSockaddr *address, uint32_t size);
+    // Optional: connects a stream socket through the relay `proxy` (KERNEL_PROXY_WISP) to
+    // `destination`, an address or a name, which the relay resolves: the host opens a stream of
+    // the relay's to it, and the socket is that stream from then on (send, receive, poll and the
+    // rest as for a connection). As connect: 0, -EINPROGRESS (the socket is writable once the
+    // relay made the connection, SO_ERROR then saying how it went), or the error. NULL: a host
+    // without relay streams (the egress setting is refused there, RunHost.relay_egress).
+    int (*connect_relay)(KernelHostSocket socket, const KernelEgressProxy *proxy, const KernelNetEndpoint *destination);
     // Undoes a datagram socket's connect (AF_UNSPEC).
     int (*disconnect)(KernelHostSocket socket);
     int (*listen)(KernelHostSocket socket, int backlog);

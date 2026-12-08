@@ -1024,7 +1024,7 @@ static void forget_block(X86ShadowSpace *engine, X86Block *b) {
     unsigned permissions;
     if (!b->source && exec_region(engine, b->guest_rip, &avail, &permissions) && avail >= b->guest_bytes) {
         b->source = malloc(b->guest_bytes);
-        if (b->source) memcpy(b->source, guest_memory_data(engine->host.memory, block_start(b)), b->guest_bytes);
+        if (b->source) guest_memory_read(engine->host.memory, block_start(b), b->source, b->guest_bytes);
     }
     b->forgotten = 1;
     b->next_all = engine->forgotten;
@@ -2032,7 +2032,7 @@ static void share_leave_locked(X86ShadowSpace *engine, uint64_t start, uint64_t 
         if (block_start(b) < end && block_start(b) + b->guest_bytes > start &&
             (b->source = malloc(b->guest_bytes))) {
             // Its bytes as they are now, which the change is yet to make (step 4).
-            memcpy(b->source, guest_memory_data(engine->host.memory, block_start(b)), b->guest_bytes);
+            guest_memory_read(engine->host.memory, block_start(b), b->source, b->guest_bytes);
             b->forgotten = 1;
             b->next_all = engine->forgotten;
             engine->forgotten = b;
@@ -3148,8 +3148,8 @@ static void window_fault_address(X86ShadowSpace *engine, X86ThreadState *state, 
     unsigned char raw[15];
     size_t length = 0;
     if (engine->host.lock_memory) engine->host.lock_memory(engine->host.context);
-    length = guest_memory_prefix(memory, (GuestAddress){state->saved_rip}, sizeof raw, GUEST_EXEC);
-    if (length) memcpy(raw, guest_memory_data(memory, state->saved_rip), length);
+    length = guest_memory_piece_prefix(memory, (GuestAddress){state->saved_rip}, sizeof raw, GUEST_EXEC);
+    if (length) guest_memory_read(memory, state->saved_rip, raw, length);
     if (engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);
     X86Decoded d;
     if (!length || x86_decode(raw, length, &d)) return;

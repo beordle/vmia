@@ -9,8 +9,10 @@
 // (ir_interp_abandon) and becomes the guest's signal. Code is read under the memory's read lock
 // from executable guest memory only, and a block is kept with the bytes it was made from: it runs
 // again only while they are the same, so code that is written, unmapped or mapped again is lifted
-// anew (no write watches). A kick is seen between blocks: every block, a REP string instruction's
-// iteration included, ends at most after X86_LIFT_MAX_INSNS instructions.
+// anew (no write watches; arch/ir/ir_cache.h). The comparison is left out while the mappings have
+// not changed (core's exec_invalidate, which this engine counts) for code no store can reach. A
+// kick is seen between blocks: every block, a REP string instruction's iteration included, ends
+// at most after X86_LIFT_MAX_INSNS instructions.
 //
 // The x87 is the front end's (arch/x86_64/x87.h): its state is in X86CpuState.fx, so signal frames,
 // ptrace and sigreturn see and set it as they do the SSE registers, and #MF is a SIGFPE at the next
@@ -23,9 +25,12 @@
 #include "engine.h"
 #include "../../arch/x86_64/cpu_state.h"
 #include "../../arch/x86_64/lift.h"
+#include "../../arch/ir/ir_cache.h"
 #include "../../arch/x86_64/insn_isa.h"
 #include "../../core/linux_errno.h"
 #include "core/event/kernel_lock.h"
+#include "core/mm/mm.h"
+#include "core/task/exec_hooks.h"
 #include "core/task/task.h"
 
 #include <pthread.h>
@@ -41,7 +46,7 @@
 #include <asm/prctl.h>
 
 enum {
-    CACHE_SLOTS = 1 << 16, // blocks a thread keeps, by guest address (block_at's hash)
+    CACHE_BITS = 16, // a thread keeps 2^16 blocks, by guest address
     XSAVE_BYTES = 512 + 64, // the legacy area and the XSAVE header: x87 and SSE
     XSAVE_X87_SSE = 3,
     USER_CS = 0x33,
@@ -50,27 +55,20 @@ enum {
 
 struct LinuxEngineSpace {
     LinuxAddressSpace *space;
+    _Atomic uint64_t generation; // the changes of its mappings (exec_invalidate), for the blocks kept
 };
-
-typedef struct {
-    uint64_t pc;         // 0: empty
-    uint32_t len;        // guest bytes, as `code` holds them
-    unsigned char *code;
-    IrBlock block;
-    int made;            // block was initialized
-} CachedBlock;
 
 typedef struct {
     X86CpuState s;
     _Alignas(64) unsigned char xsave[XSAVE_BYTES];
     IrInterp interp;
-    CachedBlock *cache;
+    IrCache cache;
     LinuxGuestThread *thread;
     LinuxEngineSpace *space;
     // A host fault while the interpreter runs a block goes back to the thread's loop.
     sigjmp_buf jump;
     const IrBlock *running; // the block the interpreter runs, or NULL
-    uint64_t blocks, insns, lifts, changed; // --debug interp-stats
+    uint64_t blocks, insns; // --debug interp-stats
     int fault;              // IrFault, set before the jump
     uint64_t fault_address;
 } InterpThread;
@@ -120,8 +118,8 @@ static int holds_memory(void) {
 static size_t read_code(LinuxAddressSpace *space, uint64_t pc, unsigned char *out, size_t max) {
     int lock = !holds_memory();
     if (lock) linux_memory_read_lock(space);
-    size_t n = guest_memory_prefix(&space->memory, (GuestAddress){pc}, max, GUEST_EXEC);
-    if (n) memcpy(out, guest_memory_data(&space->memory, pc), n);
+    size_t n = guest_memory_piece_prefix(&space->memory, (GuestAddress){pc}, max, GUEST_EXEC);
+    if (n) guest_memory_read(&space->memory, pc, out, n);
     if (lock) linux_memory_read_unlock(space);
     return n;
 }
@@ -130,49 +128,45 @@ static size_t fetch(void *ctx, uint64_t pc, unsigned char *out, size_t max) {
     return read_code(((InterpThread *)ctx)->space->space, pc, out, max);
 }
 
-// Whether `cached` was made from the code at its address as it is now.
-static int still_valid(InterpThread *it, const CachedBlock *cached) {
-    unsigned char now[X86_LIFT_PAGE + 16];
-    if (cached->len > sizeof now) return 0;
-    return read_code(it->space->space, cached->pc, now, cached->len) == cached->len && !memcmp(now, cached->code, cached->len);
+// Whether the `len` bytes of executable guest memory at `pc` are `code`, under the memory's read lock.
+static int same_code(void *ctx, uint64_t pc, const unsigned char *code, size_t len) {
+    LinuxAddressSpace *space = ((InterpThread *)ctx)->space->space;
+    int lock = !holds_memory();
+    if (lock) linux_memory_read_lock(space);
+    int same = guest_memory_piece_prefix(&space->memory, (GuestAddress){pc}, len, GUEST_EXEC) == len &&
+               !memcmp(guest_memory_data(&space->memory, pc), code, len);
+    if (lock) linux_memory_read_unlock(space);
+    return same;
 }
 
-// The block at `pc`: the kept one when its code is unchanged, else one lifted now. NULL when there
-// is no memory for one.
-static const IrBlock *block_at(InterpThread *it, uint64_t pc) {
-    CachedBlock *c = &it->cache[(pc * UINT64_C(0x9e3779b97f4a7c15)) >> 48]; // CACHE_SLOTS = 2^16
-    if (c->pc == pc && c->made) {
-        if (still_valid(it, c)) return &c->block;
-        ++it->changed;
+// Whether a store can change code at [pc, pc + len) without an munmap, mmap or mprotect: it is
+// writable, or another view of it may be (a shared mapping), or it is not a mapping's at all.
+static int writable(void *ctx, uint64_t pc, size_t len) {
+    LinuxAddressSpace *space = ((InterpThread *)ctx)->space->space;
+    int lock = !holds_memory(), result = 0;
+    if (lock) linux_memory_read_lock(space);
+    const GuestMemory *memory = &space->memory;
+    for (uint64_t at = pc & ~(uint64_t)(X86_LIFT_PAGE - 1); at < pc + len && !result; at += X86_LIFT_PAGE) {
+        size_t index;
+        result = !mm_find_region(memory, at < pc ? pc : at, &index) ||
+                 (memory->regions[index].permissions & (GUEST_WRITE | GUEST_SHARED));
     }
-    ++it->lifts;
-    if (!c->made) {
-        ir_block_init(&c->block, &x86_ir_guest);
-        c->made = 1;
-    }
-    c->pc = 0;
-    X86LiftSource source = {it, fetch};
-    X86LiftOptions options = {&engine.isa, 0, 0};
-    if (x86_lift_block(&c->block, pc, &source, &options)) return NULL;
-    unsigned char *code = realloc(c->code, c->block.len ? c->block.len : 1);
-    if (!code) return NULL;
-    c->code = code;
-    // The bytes as the block was made from them: a block that ends in a fetch trap covers fewer
-    // than it read, and is compared over what it covers.
-    c->len = (uint32_t)read_code(it->space->space, pc, c->code, c->block.len);
-    if (c->len != c->block.len) return &c->block; // run once, kept for nothing
-    c->pc = pc;
-    return &c->block;
+    if (lock) linux_memory_read_unlock(space);
+    return result;
 }
 
-static void drop_cache(InterpThread *it) {
-    if (!it->cache) return;
-    for (size_t i = 0; i < CACHE_SLOTS; ++i) {
-        if (it->cache[i].made) ir_block_destroy(&it->cache[i].block);
-        free(it->cache[i].code);
-    }
-    free(it->cache);
-    it->cache = NULL;
+static int lift(void *ctx, IrBlock *b, uint64_t pc) {
+    X86LiftSource source = {ctx, fetch};
+    X86LiftOptions options = {.policy = &engine.isa, .superblock = 1};
+    return x86_lift_block(b, pc, &source, &options);
+}
+
+// The block at `pc`, kept while its code is unchanged (arch/ir/ir_cache.h). NULL when there is
+// no memory for one.
+static const IrInterpCode *block_at(InterpThread *it, uint64_t pc) {
+    const IrCacheHost host = {it, &x86_ir_guest, fetch, same_code, lift, &it->space->generation, writable,
+                              (uint64_t)(uintptr_t)it}; // its own cache: one asker
+    return ir_cache_block(&it->cache, &host, pc);
 }
 
 // ---- Guest memory --------------------------------------------------------------------------------
@@ -243,8 +237,8 @@ static void system_call(InterpThread *it) {
     };
     if (engine.print_stats && call.number == 231) // exit_group
         fprintf(stderr, "vmia-interp: %llu blocks, %llu instructions, %llu lifts, %llu of them of changed code\n",
-                (unsigned long long)it->blocks, (unsigned long long)it->insns, (unsigned long long)it->lifts,
-                (unsigned long long)it->changed);
+                (unsigned long long)it->blocks, (unsigned long long)it->insns, (unsigned long long)it->cache.lifts,
+                (unsigned long long)it->cache.changed);
     engine.handler(it->thread, &call);
     engine_context(it, &regs);
 }
@@ -273,11 +267,23 @@ static const char *interp_init(const LinuxEngineConfig *config) {
     return NULL;
 }
 
+// Core changed what is mapped, or its permissions (core/task/exec_hooks.h): the kept blocks are
+// compared with their code again before they run (arch/ir/ir_cache.h).
+static void invalidate(void *backend, uint64_t start, size_t size) {
+    (void)start, (void)size;
+    atomic_fetch_add_explicit(&((LinuxEngineSpace *)backend)->generation, 1, memory_order_release);
+}
+
+static void no_op(void *backend) { (void)backend; }
+
+static const ExecHooks exec_hooks = {.invalidate = invalidate, .host_block = no_op, .host_unblock = no_op};
+
 static const char *interp_open(LinuxAddressSpace *space, LinuxEngineSpace **opened) {
     if (guest_window_active(&space->window.view)) return "the interpreter runs guests at their own addresses, in no guest window";
     LinuxEngineSpace *own = calloc(1, sizeof(*own));
     if (!own) return "no memory for the interpreter";
     own->space = space;
+    exec_hooks_set(&space->memory, &exec_hooks, own);
     *opened = own;
     return NULL;
 }
@@ -286,7 +292,7 @@ static InterpThread *new_thread(void) {
     InterpThread *it = aligned_alloc(64, (sizeof(InterpThread) + 63) & ~(size_t)63);
     if (!it) return NULL;
     memset(it, 0, sizeof(*it));
-    if (!(it->cache = calloc(CACHE_SLOTS, sizeof(CachedBlock)))) {
+    if (ir_cache_init(&it->cache, CACHE_BITS, 0)) {
         free(it);
         return NULL;
     }
@@ -297,7 +303,7 @@ static InterpThread *new_thread(void) {
 
 static void free_thread(InterpThread *it) {
     if (!it) return;
-    drop_cache(it);
+    ir_cache_destroy(&it->cache);
     ir_interp_destroy(&it->interp);
     free(it);
 }
@@ -319,7 +325,7 @@ static int interp_attach(LinuxGuestThread *thread, LinuxEngineSpace *space, void
 }
 
 static void interp_exec(LinuxEngineSpace *space) {
-    (void)space; // kept blocks are checked against the code before they run
+    invalidate(space, 0, 0); // kept blocks are checked against the code before they run
 }
 
 static void interp_start(LinuxGuestThread *thread, const LinuxProgram *program, GuestContext *regs) {
@@ -355,11 +361,14 @@ static int interp_fork(LinuxGuestThread *parent, LinuxGuestThread *child, LinuxE
 }
 
 // The space keeps nothing of its own: each thread's blocks are its own (detach frees them).
-static void interp_close(LinuxEngineSpace *space) { free(space); }
+static void interp_close(LinuxEngineSpace *space) {
+    if (space->space->memory.exec_backend == space) exec_hooks_set(&space->space->memory, NULL, NULL);
+    free(space);
+}
 
 static _Noreturn void interp_resume(LinuxGuestThread *thread) {
     InterpThread *it = of(thread);
-    const IrMemory memory = {it, 0, it->space->space->high, memory_outside, memory_outside_write};
+    const IrMemory memory = {it, 0, it->space->space->high, memory_outside, memory_outside_write, NULL};
     if (sigsetjmp(it->jump, 1)) { // a host fault in the block: the guest's, where the access was
         IrExit exit;
         const IrBlock *b = it->running;
@@ -371,24 +380,29 @@ static _Noreturn void interp_resume(LinuxGuestThread *thread) {
     }
     for (;;) {
         if (atomic_load(&thread->interrupted)) safe_point(it, NULL);
-        const IrBlock *b = block_at(it, it->s.rip);
-        if (!b) {
+        const IrInterpCode *code = block_at(it, it->s.rip);
+        if (!code) {
             fprintf(stderr, "vmia: no memory for the interpreter's block at %#llx\n", (unsigned long long)it->s.rip);
             abort();
         }
-        it->running = b;
+        it->running = code->block;
         ++it->blocks;
-        it->insns += b->ninsns;
-        int kind = x86_cpu_run_block(&it->s, &it->interp, b, &memory);
+        IrExit exit;
+        int kind = ir_interp_exec(&it->interp, code, &it->s, &memory, &exit);
+        if (kind == 0) {
+            // The instructions that ran: up to the one it left at, which ran too when it went on.
+            it->insns += exit.insn + (exit.kind == IR_EXIT_JUMP || exit.kind == IR_EXIT_SYSCALL);
+            kind = x86_cpu_exit(&it->s, &exit);
+        }
         it->running = NULL;
         if (kind == X86_EXIT_SYSCALL) {
             system_call(it);
         } else if (kind == X86_EXIT_TRAP) {
             if (engine.print_stats && it->s.exit_info[0] == SIGILL) { // which instruction the interpreter lacks
-                unsigned char code[15];
-                size_t n = read_code(it->space->space, it->s.rip, code, sizeof code);
+                unsigned char bytes[15];
+                size_t n = read_code(it->space->space, it->s.rip, bytes, sizeof bytes);
                 fprintf(stderr, "vmia-interp: SIGILL at %#llx:", (unsigned long long)it->s.rip);
-                for (size_t i = 0; i < n; ++i) fprintf(stderr, " %02x", code[i]);
+                for (size_t i = 0; i < n; ++i) fprintf(stderr, " %02x", bytes[i]);
                 fprintf(stderr, "\n");
             }
             KernelGuestFault fault = {(int)it->s.exit_info[0], (int32_t)it->s.exit_info[1], it->s.exit_info[2], 1};

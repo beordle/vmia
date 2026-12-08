@@ -37,7 +37,7 @@ enum { MAX_BLOCKS = 12, WINDOW = 65536, JUMP_SLOTS = 1024 };
 
 static const IrGuest *guest;
 
-// The imports "vmia" "helper" and "vmia" "op", as the worker exports them.
+// The imports "vmia" "helper", "vmia" "op" and "vmia" "access", as the worker exports them.
 __attribute__((export_name("ir_wasm_diff_helper"))) uint64_t helper_import(uint32_t id, uint32_t state, uint64_t a,
                                                                             uint64_t b, uint64_t c) {
     const IrHelper *h = id < guest->helper_count ? guest->helpers[id] : NULL;
@@ -45,6 +45,10 @@ __attribute__((export_name("ir_wasm_diff_helper"))) uint64_t helper_import(uint3
 }
 __attribute__((export_name("ir_wasm_diff_op"))) uint64_t op_import(uint32_t opcode, uint64_t a, uint64_t b, uint64_t c) {
     return ir_wasm_op(opcode, a, b, c);
+}
+__attribute__((export_name("ir_wasm_diff_access"))) uint32_t access_import(uint32_t context, uint64_t address,
+                                                                            uint32_t size) {
+    return ir_wasm_access((const IrWasmContext *)(uintptr_t)context, address, size);
 }
 // Where the blocks go in the table: the runner grows it by MAX_BLOCKS and says where.
 static uint32_t table_base;
@@ -165,10 +169,34 @@ static const IrOpcode lanes[] = {IR_VADD, IR_VSUB, IR_VCMPEQ, IR_VMINU, IR_VMAXU
 static const IrOpcode vshifts[] = {IR_VSHLI, IR_VSHRI, IR_VSARI};
 #define PICK(array) array[rn(sizeof(array) / sizeof(array[0]))]
 
+// A float (FADD ..): the bits of a binary32 (i32) or binary64 (i64), often a special one.
+static IrValue float_value(IrBlock *b, IrType ty) {
+    static const uint64_t doubles[] = {
+        0, UINT64_C(0x8000000000000000), UINT64_C(0x3ff0000000000000), UINT64_C(0xbff8000000000000),
+        UINT64_C(0x7ff0000000000000), UINT64_C(0xfff0000000000000), UINT64_C(0x7ff8000000000000),
+        UINT64_C(0xfff8000000000123), UINT64_C(0x7ff0000000000001), UINT64_C(0x0000000000000001),
+        UINT64_C(0x000fffffffffffff), UINT64_C(0x0010000000000000), UINT64_C(0x7fefffffffffffff),
+        UINT64_C(0x43e0000000000000), UINT64_C(0xc3e0000000000000), UINT64_C(0x41e0000000000000),
+        UINT64_C(0xc1e0000000200000), UINT64_C(0x4340000000000001), UINT64_C(0x3fe0000000000000),
+    };
+    static const uint64_t floats[] = {
+        0, 0x80000000, 0x3f800000, 0xbfc00000, 0x7f800000, 0xff800000, 0x7fc00000, 0xffc00123, 0x7f800001,
+        1, 0x007fffff, 0x00800000, 0x7f7fffff, 0x5f000000, 0xdf000000, 0x4f000000, 0xcf000001, 0x4b800001,
+    };
+    if (rn(3)) return value(b, ty);
+    uint64_t bits;
+    if (rn(3)) bits = ty == IR_I64 ? doubles[rn(sizeof doubles / sizeof doubles[0])] : floats[rn(sizeof floats / sizeof floats[0])];
+    else if (rn(2)) bits = rnd() & ir_mask(ty);
+    else bits = ty == IR_I64 ? (UINT64_C(0x3ff) + rn(80) - 40) << 52 | (rnd() >> 12) : (UINT64_C(0x7f) + rn(60) - 30) << 23 | (rnd() >> 41);
+    IrValue v = ir_const(b, ty, bits);
+    keep(b, v);
+    return v;
+}
+
 // One operation that computes a value, or reads, or may leave (phase 1 of an instruction).
 static void random_op(IrBlock *b, const uint64_t *pcs, unsigned npcs) {
     IrValue v = IR_NONE;
-    switch (rn(24)) {
+    switch (rn(27)) {
     case 0: v = ir_const(b, int_type(), 0), b->ops[v].imm = interesting((IrType)b->ops[v].ty); break;
     case 1: {
         IrType ty = types[rn(5)];
@@ -248,6 +276,28 @@ static void random_op(IrBlock *b, const uint64_t *pcs, unsigned npcs) {
         ir_load_state(b, address(b, bytes), SCRATCH + rn(STATE - SCRATCH - bytes + 1), bytes, rn(4) ? 0 : IR_MEM_STACK);
         return;
     }
+    case 22: { // floating point
+        static const IrOpcode ops[] = {IR_FADD, IR_FSUB, IR_FMUL, IR_FDIV};
+        IrType ty = rn(2) ? IR_I64 : IR_I32;
+        v = rn(6) ? ir_bin(b, PICK(ops), float_value(b, ty), float_value(b, ty)) : ir_un(b, IR_FSQRT, float_value(b, ty));
+        break;
+    }
+    case 23: {
+        static const IrOpcode ops[] = {IR_FEQ, IR_FLT, IR_FLE};
+        IrType ty = rn(2) ? IR_I64 : IR_I32, other = ty == IR_I64 ? IR_I32 : IR_I64;
+        switch (rn(4)) {
+        case 0: v = ir_cmp(b, PICK(ops), float_value(b, ty), float_value(b, ty)); break;
+        case 1: v = ir_conv(b, IR_FTOSI, rn(2) ? IR_I64 : IR_I32, float_value(b, ty)); break;
+        case 2: v = ir_conv(b, IR_SITOF, ty, value(b, rn(2) ? IR_I64 : IR_I32)); break;
+        default: v = ir_conv(b, IR_FCVT, other, float_value(b, ty)); break;
+        }
+        break;
+    }
+    case 24: {
+        IrValue c = ir_cmp(b, IR_LTU, value(b, IR_I32), ir_const(b, IR_I32, 1u << 31));
+        v = ir_call_if(b, c, &mix_helper, rn(5) ? int_type() : IR_VOID, value(b, IR_I64), rn(2) ? value(b, IR_I64) : IR_NONE);
+        break;
+    }
     case 21: { // a rare early exit: a trap, or a jump into the module or out of it
         IrValue c = ir_cmp(b, IR_EQ, value(b, IR_I32), ir_const(b, IR_I32, rn(3)));
         unsigned trap = rn(3) ? IR_TRAP_NONE : 1 + rn(IR_TRAP_COUNT - 1);
@@ -304,6 +354,8 @@ static void random_block(IrBlock *b, const uint64_t *pcs, unsigned npcs, unsigne
             ir_put(b, 8 + rn(STATE - 8 - 16), value(b, ty));
         }
         if (!rn(6)) keep(b, ir_call(b, &bump_helper, IR_I64, value(b, IR_I64), value(b, IR_I64), IR_NONE));
+        else if (!rn(6))
+            keep(b, ir_call_if(b, value(b, IR_I32), &bump_helper, IR_I64, value(b, IR_I64), value(b, IR_I64)));
     }
     uint64_t to = rn(4) ? pcs[rn(npcs)] : rnd();
     switch (rn(8)) {
@@ -322,6 +374,20 @@ static void random_block(IrBlock *b, const uint64_t *pcs, unsigned npcs, unsigne
 // ---- Running ---------------------------------------------------------------------------------------
 
 static unsigned char *window_a, *window_b; // the interpreter's and the back end's
+// Each a paged window (arch/window.h) of 2^32 bytes whose chunk 0 is the window, readable and writable.
+static GuestWindow paged_a, paged_b;
+
+static GuestWindow paged_window(unsigned char *window) {
+    enum { CHUNKS = 1 << (32 - IR_WASM_CHUNK_SHIFT) };
+    _Static_assert(WINDOW == 1 << IR_WASM_CHUNK_SHIFT, "the window is chunk 0");
+    uintptr_t *slot = calloc(3 * CHUNKS, sizeof *slot), *load = slot + CHUNKS, *store = load + CHUNKS;
+    uint8_t *pages = calloc((size_t)1 << (32 - GUEST_WINDOW_PAGE_SHIFT), 1); // the whole address space's
+    if (!slot || !pages) exit(2);
+    slot[0] = load[0] = store[0] = (uintptr_t)window;
+    memset(pages, GUEST_WINDOW_PAGE_MAPPED | GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE, WINDOW >> GUEST_WINDOW_PAGE_SHIFT);
+    return (GuestWindow){.size = UINT64_C(1) << 32, .shift = IR_WASM_CHUNK_SHIFT, .slot = slot, .load = load,
+                         .store = store, .pages = pages};
+}
 static IrWasmJump *jumps;
 static IrWasmContext *context;
 
@@ -340,7 +406,7 @@ static int block_of(const IrBlock *const *blocks, unsigned count, uint64_t pc) {
 // The interpreter as the back end's module goes: from block to block of the module while fuel lasts.
 static void run_interp(const IrBlock *const *blocks, unsigned count, unsigned first, int fuel, unsigned char *state,
                        IrInterp *interp, Outcome *out) {
-    IrMemory mem = {NULL, (uintptr_t)window_a, WINDOW, NULL, NULL};
+    IrMemory mem = {NULL, 0, 0, NULL, NULL, &paged_a};
     int at = (int)first;
     out->blocks = 0;
     for (;;) {
@@ -368,12 +434,13 @@ static void run_interp(const IrBlock *const *blocks, unsigned count, unsigned fi
 static void run_wasm(const IrBlock *const *blocks, unsigned count, unsigned first, int fuel, unsigned char *state,
                      Outcome *out) {
     context->state = (uint32_t)(uintptr_t)state;
-    context->base = (uint32_t)(uintptr_t)window_b;
-    context->limit = WINDOW;
+    context->load = (uint32_t)(uintptr_t)paged_b.load;
+    context->store = (uint32_t)(uintptr_t)paged_b.store;
+    context->window = (uint32_t)(uintptr_t)&paged_b;
     context->jumps = (uint32_t)(uintptr_t)jumps;
     context->jump_mask = JUMP_SLOTS - 1;
     memset(&context->exit, 0xa5, sizeof context->exit);
-    for (unsigned i = 0; i < JUMP_SLOTS; ++i) jumps[i].pc = ~(uint64_t)0, jumps[i].function = 0;
+    for (unsigned i = 0; i < JUMP_SLOTS; ++i) jumps[i].pc = ir_wasm_jump_empty(i), jumps[i].function = 0;
     for (unsigned i = 0; i < count; ++i) {
         IrWasmJump *j = &jumps[ir_wasm_jump_slot(blocks[i]->pc, JUMP_SLOTS - 1)];
         j->pc = blocks[i]->pc;
@@ -592,7 +659,7 @@ static int run_x86_cases(unsigned count, const char *path) {
     guest_isa_policy_init(&policy, &model, &host, &x86_isa_translator);
     env.cpu = &model;
     X86LiftSource src = {NULL, fetch};
-    X86LiftOptions options = {&policy, 0, 0};
+    X86LiftOptions options = {.policy = &policy, .inline_float = 1}; // as vmia-aot-build lifts
     IrBlock blocks[MAX_BLOCKS];
     const IrBlock *list[MAX_BLOCKS];
     for (unsigned i = 0; i < MAX_BLOCKS; ++i) ir_block_init(&blocks[i], &x86_ir_guest), list[i] = &blocks[i];
@@ -603,6 +670,7 @@ static int run_x86_cases(unsigned count, const char *path) {
         uint64_t todo[4 * MAX_BLOCKS];
         unsigned ntodo = 0, n = 0;
         todo[ntodo++] = code_place();
+        options.superblock = rn(2); // half the cases in superblocks, as the interpreting engines lift
         while (ntodo && n < (unsigned)(1 + rn(MAX_BLOCKS))) {
             uint64_t pc = todo[--ntodo];
             if (block_of(list, n, pc) >= 0 || pc < text_addr || pc >= text_addr + text_size) continue;
@@ -652,6 +720,8 @@ int main(int argc, char **argv) {
     jumps = aligned_alloc(16, JUMP_SLOTS * sizeof *jumps);
     context = aligned_alloc(16, 64);
     if (!window_a || !window_b || !jumps || !context) return 2;
+    paged_a = paged_window(window_a);
+    paged_b = paged_window(window_b);
     int failed = !strcmp(argv[1], "ir") ? run_ir_cases(count) : run_x86_cases(count, argv[4]);
     printf("ir_wasm_diff %s seed %s: %u cases, %u blocks run (%u cases ran more than one), %u operations; "
            "exits: %u jump, %u system call, %u trap, %u fault; %u modules refused\n",

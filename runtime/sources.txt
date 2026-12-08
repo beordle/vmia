@@ -49,6 +49,8 @@ target cli-tests: cli cli-test-support
 core/task/elf.c
 core/mm/guest_memory.c
 core/mm/guest_window.c
+core/mm/guest_paged.c
+core/mm/guest_paged_apart.c
 core/mm/pager.c
 core/task/exec_hooks.c
 core/syscall.c
@@ -171,6 +173,7 @@ core/net/dialer.c
 core/net/dns_wire.c
 core/net/dns_map.c
 core/net/dns.c
+core/net/dns_cache.c
 core/instance/instance_local.c
 core/instance/broker.c
 core/instance/broker_role.c
@@ -199,6 +202,8 @@ include host/posix
 core/util/sha256.c
 host/posix/gdb_rsp_host.c
 core/mm/guest_memory.c
+core/mm/guest_paged.c
+core/mm/guest_paged_apart.c
 core/mm/guest_window.c
 core/util/debug_options.c
 
@@ -337,6 +342,7 @@ host/darwin/shadow_x86_64.c
 # The IR, its checker, optimizer and interpreter (refactor/37-ir.md): no host, no guest.
 [ir]
 arch/ir/ir.c
+arch/ir/ir_cache.c
 arch/ir/ir_check.c
 arch/ir/ir_interp.c
 arch/ir/ir_print.c
@@ -353,9 +359,9 @@ arch/x86_64/sse.c
 arch/x86_64/x87.c
 arch/x86_64/x87_math.c
 
-# Berkeley SoftFloat 3e, the part the x87 uses (refactor/37-ir.md, "x87"): the 80-bit extended
-# format, binary128 for the transcendental functions, and their conversions. Every target of the
-# x86-64 IR front end has it.
+# Berkeley SoftFloat 3e, the part the x87 and SSE use (refactor/37-ir.md, "x87", "SSE"): the 80-bit
+# extended format, binary128 for the transcendental functions, binary32 and binary64 for SSE, and
+# their conversions. Every target of the x86-64 IR front end has it.
 [softfloat3]
 third_party/softfloat3/extF80_add.c
 third_party/softfloat3/extF80_div.c
@@ -381,14 +387,40 @@ third_party/softfloat3/f128_sqrt.c
 third_party/softfloat3/f128_sub.c
 third_party/softfloat3/f128_to_extF80.c
 third_party/softfloat3/f128_to_i64.c
+third_party/softfloat3/f32_add.c
+third_party/softfloat3/f32_div.c
+third_party/softfloat3/f32_mul.c
+third_party/softfloat3/f32_roundToInt.c
+third_party/softfloat3/f32_sqrt.c
+third_party/softfloat3/f32_sub.c
 third_party/softfloat3/f32_to_extF80.c
+third_party/softfloat3/f32_to_f64.c
+third_party/softfloat3/f32_to_i32.c
+third_party/softfloat3/f32_to_i32_r_minMag.c
+third_party/softfloat3/f32_to_i64.c
+third_party/softfloat3/f32_to_i64_r_minMag.c
+third_party/softfloat3/f64_add.c
+third_party/softfloat3/f64_div.c
+third_party/softfloat3/f64_mul.c
+third_party/softfloat3/f64_roundToInt.c
+third_party/softfloat3/f64_sqrt.c
+third_party/softfloat3/f64_sub.c
 third_party/softfloat3/f64_to_extF80.c
+third_party/softfloat3/f64_to_f32.c
+third_party/softfloat3/f64_to_i32.c
+third_party/softfloat3/f64_to_i32_r_minMag.c
+third_party/softfloat3/f64_to_i64.c
+third_party/softfloat3/f64_to_i64_r_minMag.c
 third_party/softfloat3/i32_to_f128.c
 third_party/softfloat3/i64_to_extF80.c
+third_party/softfloat3/i64_to_f32.c
+third_party/softfloat3/i64_to_f64.c
 third_party/softfloat3/s_add128.c
 third_party/softfloat3/s_add256M.c
 third_party/softfloat3/s_addMagsExtF80.c
 third_party/softfloat3/s_addMagsF128.c
+third_party/softfloat3/s_addMagsF32.c
+third_party/softfloat3/s_addMagsF64.c
 third_party/softfloat3/s_approxRecip32_1.c
 third_party/softfloat3/s_approxRecipSqrt32_1.c
 third_party/softfloat3/s_approxRecipSqrt_1Ks.c
@@ -414,12 +446,16 @@ third_party/softfloat3/s_mul64To128.c
 third_party/softfloat3/s_mulAddF128.c
 third_party/softfloat3/s_normRoundPackToExtF80.c
 third_party/softfloat3/s_normRoundPackToF128.c
+third_party/softfloat3/s_normRoundPackToF32.c
+third_party/softfloat3/s_normRoundPackToF64.c
 third_party/softfloat3/s_normSubnormalExtF80Sig.c
 third_party/softfloat3/s_normSubnormalF128Sig.c
 third_party/softfloat3/s_normSubnormalF32Sig.c
 third_party/softfloat3/s_normSubnormalF64Sig.c
 third_party/softfloat3/s_propagateNaNExtF80UI.c
 third_party/softfloat3/s_propagateNaNF128UI.c
+third_party/softfloat3/s_propagateNaNF32UI.c
+third_party/softfloat3/s_propagateNaNF64UI.c
 third_party/softfloat3/s_roundPackToExtF80.c
 third_party/softfloat3/s_roundPackToF128.c
 third_party/softfloat3/s_roundPackToF32.c
@@ -441,6 +477,8 @@ third_party/softfloat3/s_sub128.c
 third_party/softfloat3/s_sub256M.c
 third_party/softfloat3/s_subMagsExtF80.c
 third_party/softfloat3/s_subMagsF128.c
+third_party/softfloat3/s_subMagsF32.c
+third_party/softfloat3/s_subMagsF64.c
 third_party/softfloat3/softfloat_raiseFlags.c
 third_party/softfloat3/softfloat_state.c
 

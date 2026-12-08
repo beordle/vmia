@@ -504,7 +504,7 @@ int main(void) {
     CHECK_EQ(kernel_tmpfs_init(&root), 0);
     CHECK(kernel_files_mount(&files, "/", &kernel_tmpfs_ops, &root, (KernelFsNode){0}, 0) != NULL);
     kernel_builtin_init(&vfs, GUEST_X86_64,
-                        KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TMP, NULL,
+                        KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TMP, NULL, NULL,
                         &table, pid, ppid);
     CHECK_EQ(kernel_builtin_mount(&vfs, &files), 0);
     char *argv[] = {"/bin/app", NULL};

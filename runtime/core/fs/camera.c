@@ -271,7 +271,7 @@ int64_t kernel_camera_ioctl(const GuestFdResource *resource, const GuestMemory *
     case VIDIOC_ENUM_FMT:
         size = 64;
         if (guest_memory_prefix(memory, (GuestAddress){address}, 8, GUEST_READ) != 8) return -LINUX_EFAULT;
-        memcpy(argument, guest_memory_data(memory, address), 8);
+        guest_memory_read(memory, address, argument, 8);
         if (read_word(argument, 0) || read_word(argument, 4) != VIDEO_CAPTURE) return -LINUX_EINVAL;
         memcpy(argument + 12, "YUYV 4:2:2", 11);
         put_word(argument, 44, FOURCC_YUYV);
@@ -279,7 +279,7 @@ int64_t kernel_camera_ioctl(const GuestFdResource *resource, const GuestMemory *
     case VIDIOC_G_FMT: case VIDIOC_S_FMT: case VIDIOC_TRY_FMT:
         size = 208;
         if (guest_memory_prefix(memory, (GuestAddress){address}, 4, GUEST_READ) != 4) return -LINUX_EFAULT;
-        memcpy(argument, guest_memory_data(memory, address), 4);
+        guest_memory_read(memory, address, argument, 4);
         if (read_word(argument, 0) != VIDEO_CAPTURE) return -LINUX_EINVAL;
         put_word(argument, 8, KERNEL_CAMERA_WIDTH);
         put_word(argument, 12, KERNEL_CAMERA_HEIGHT);
@@ -293,6 +293,6 @@ int64_t kernel_camera_ioctl(const GuestFdResource *resource, const GuestMemory *
         return -LINUX_ENOTTY;
     }
     if (guest_memory_prefix(memory, (GuestAddress){address}, size, GUEST_WRITE) != size) return -LINUX_EFAULT;
-    memcpy(guest_memory_data(memory, address), argument, size);
+    guest_memory_write(memory, address, argument, size);
     return 0;
 }

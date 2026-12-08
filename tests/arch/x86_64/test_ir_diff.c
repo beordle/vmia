@@ -4,8 +4,7 @@
 // registers, flags, XMM registers, MXCSR, x87 state and memory; both must end with the same of all
 // of them, at the same next instruction, or with the same signal. Compared: the 16 general
 // registers, RIP, the arithmetic flags and DF (but the ones the instruction leaves undefined,
-// x86_lift_undefined_flags), the 16 XMM registers, MXCSR without its exception flags (not modeled,
-// sse.h), the x87 state as FXSAVE64 stores it (control, status and tag words, FOP, FIP, FDP,
+// x86_lift_undefined_flags), the 16 XMM registers, MXCSR with its exception flags, the x87 state as FXSAVE64 stores it (control, status and tag words, FOP, FIP, FDP,
 // ST(0)..ST(7) with their reserved bytes) and the memory the instruction can reach.
 //
 // The x87 (refactor/37-ir.md, "x87"): every opcode D8..DF with every ModRM.reg, memory and register
@@ -594,7 +593,8 @@ static int plain(const Insn *in) {
     const X86Decoded *d = &in->d;
     if (in->spec->flags & (G_BRANCH | G_STACK_FLAGS)) return 0;
     if (d->map == 0 && ((d->opcode >= 0xa4 && d->opcode <= 0xaf) || d->opcode == 0xcc || d->opcode == 0xf4)) return 0;
-    if (d->map == 1 && (d->opcode == 0x0b || d->opcode == 0xae)) return 0; // UD2; STMXCSR stores the exception flags
+    // UD2; of 0F AE only LDMXCSR and STMXCSR may (FXSAVE, FXRSTOR and the fences come last, as before)
+    if (d->map == 1 && (d->opcode == 0x0b || (d->opcode == 0xae && ((in->bytes[d->modrm_pos] >> 3) & 7) - 2u > 1))) return 0;
     return x86_lift_undefined_flags(in->bytes, d) == 0;
 }
 
@@ -753,7 +753,10 @@ static X86CpuEnv env;
 
 static int lift(IrBlock *b, uint64_t pc) {
     X86LiftSource src = {NULL, fetch};
-    X86LiftOptions options = {&policy, program_count, 0};
+    static unsigned lifts;
+    // SSE floating point both ways: through the helper as the interpreter lifts it, and inline
+    // behind guards as the compiled tiers do.
+    X86LiftOptions options = {.policy = &policy, .max_insns = program_count, .inline_float = (int)(++lifts & 1)};
     char why[200];
     if (x86_lift_block(b, pc, &src, &options) || ir_check(b, why, sizeof why)) {
         fprintf(stderr, "lift failed: %s\n", b->oom ? "out of memory" : why);
@@ -764,6 +767,33 @@ static int lift(IrBlock *b, uint64_t pc) {
     return 0;
 }
 
+// A paged window (arch/window.h) of what the callbacks see, at the same addresses, in chunks of two
+// pages: the data's last page shares its chunk with the guard page, the code's with nothing mapped,
+// so that both are chunks whose pages differ (the interpreter checks their pages).
+enum { PAGED_SHIFT = 13, PAGED_SIZE = GUARD + 2 * 4096 };
+static GuestWindow paged;
+
+static void paged_page(uintptr_t *slot, uintptr_t *load, uintptr_t *store, uint8_t *pages, uint64_t at, uint8_t bits) {
+    pages[at >> GUEST_WINDOW_PAGE_SHIFT] = bits;
+    uint64_t chunk = at >> PAGED_SHIFT, first = chunk << (PAGED_SHIFT - GUEST_WINDOW_PAGE_SHIFT);
+    unsigned all = pages[first] & pages[first + 1];
+    slot[chunk] = (uintptr_t)(chunk << PAGED_SHIFT);
+    load[chunk] = all & GUEST_WINDOW_PAGE_READ ? slot[chunk] : 0;
+    store[chunk] = (all & 6) == 6 ? slot[chunk] : 0;
+}
+
+static void paged_init(void) {
+    uint64_t chunks = PAGED_SIZE >> PAGED_SHIFT;
+    uintptr_t *slot = calloc(3 * chunks, sizeof *slot), *load = slot + chunks, *store = load + chunks;
+    uint8_t *pages = calloc(PAGED_SIZE >> GUEST_WINDOW_PAGE_SHIFT, 1);
+    const uint8_t rw = GUEST_WINDOW_PAGE_MAPPED | GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE;
+    for (uint64_t at = DATA; at < GUARD; at += 4096) paged_page(slot, load, store, pages, at, rw);
+    paged_page(slot, load, store, pages, GUARD, GUEST_WINDOW_PAGE_MAPPED);
+    paged_page(slot, load, store, pages, CODE, GUEST_WINDOW_PAGE_MAPPED | GUEST_WINDOW_PAGE_READ);
+    paged = (GuestWindow){.size = PAGED_SIZE, .shift = PAGED_SHIFT, .slot = slot, .load = load, .store = store, .pages = pages};
+}
+
+// The direct path: 0 none, 1 linear, 2 paged.
 static void run_ir(const Regs *start, Outcome *out, IrBlock *b, IrInterp *interp, int direct_path) {
     memcpy(data, data_start, DATA_BYTES);
     static X86CpuState s; // not a register variable: siglongjmp comes back here
@@ -777,8 +807,9 @@ static void run_ir(const Regs *start, Outcome *out, IrBlock *b, IrInterp *interp
     memcpy(s.fx + X86_FX_XMM, start->xmm, sizeof start->xmm);
     if (lift(b, CODE)) return;
     // Through the callbacks, or directly: guest addresses are this process's own (delta 0) below
-    // the guard page's end, and the host's faults there end the block (ir_interp_abandon).
-    IrMemory mem = {NULL, 0, direct_path ? GUARD + 4096 : 0, mem_read, mem_write};
+    // the guard page's end, and the host's faults there end the block (ir_interp_abandon); or
+    // through the paged window's tables.
+    IrMemory mem = {NULL, 0, direct_path == 1 ? GUARD + 4096 : 0, mem_read, mem_write, direct_path == 2 ? &paged : NULL};
     // A REP string instruction is a block that runs one iteration and goes back to itself.
     volatile int kind = -1;
     volatile unsigned rounds = 0;
@@ -889,7 +920,7 @@ static int compare(const Insn *in, const Regs *start, const Outcome *n, const Ou
         if ((n->regs.rflags & m) != (v->regs.rflags & m))
             DIFF(" flags %#lx vs %#lx (from %#lx)", (unsigned long)(n->regs.rflags & m), (unsigned long)(v->regs.rflags & m),
                  (unsigned long)(start->rflags & m));
-        if ((n->regs.mxcsr & ~0x3fu) != (v->regs.mxcsr & ~0x3fu)) DIFF(" mxcsr %#x vs %#x", n->regs.mxcsr, v->regs.mxcsr);
+        if (n->regs.mxcsr != v->regs.mxcsr) DIFF(" mxcsr %#x vs %#x", n->regs.mxcsr, v->regs.mxcsr);
         compare_x87(in, n->regs.fx, v->regs.fx, what, sizeof what, &at, &bad);
         for (int i = 0; i < 16; ++i)
             if (memcmp(n->regs.xmm[i], v->regs.xmm[i], 16)) {
@@ -932,6 +963,7 @@ int main(void) {
         return 1;
     }
     mprotect(data + DATA_BYTES, 4096, PROT_NONE);
+    paged_init();
 
     static char alt[65536];
     stack_t ss = {.ss_sp = alt, .ss_size = sizeof alt};
@@ -1024,8 +1056,9 @@ int main(void) {
         memset(&start, 0, sizeof start);
         for (int r = 0; r < 16; ++r) start.gpr[r] = interesting();
         start.rflags = 0x202 | (rnd() & (X86_FLAGS_ARITH | (rn(8) == 0 ? X86_FLAG_DF : 0)));
-        start.mxcsr = 0x1f80 | (rn(4) == 0 ? 0x40 : 0) | (rn(4) == 0 ? 0x8000 : 0);
-        if ((spec->flags & G_ROUND) && n == 1) start.mxcsr |= (uint32_t)rn(4) << 13;
+        // DAZ, FTZ, a rounding direction other than to nearest, the sticky flags already set.
+        start.mxcsr = 0x1f80 | (rn(4) == 0 ? 0x40 : 0) | (rn(4) == 0 ? 0x8000 : 0) | (rn(2) ? (uint32_t)rn(4) << 13 : 0) |
+                      (rn(2) ? (uint32_t)rn(64) : 0);
         for (int r = 0; r < 16; ++r) random_xmm(start.xmm[r]);
         int any_x87 = 0;
         for (unsigned j = 0; j < n; ++j) any_x87 |= (seq[j].spec->flags & G_X87) != 0;
@@ -1053,7 +1086,7 @@ int main(void) {
             fprintf(stderr, "...\n");
         }
         run_native(&start, &native);
-        run_ir(&start, &ir, &b, &interp, (int)(i & 1));
+        run_ir(&start, &ir, &b, &interp, (int)(i % 3));
         ++run;
         ++per_spec_runs[k];
         if (native.signal) ++faults;

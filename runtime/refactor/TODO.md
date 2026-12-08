@@ -25,6 +25,8 @@
 
 - **WebAssembly 的分页窗口在 Safari 和 iPhone 上**（要 Mac 或 iPhone）。分支 `claude/blissful-planck-mqln7p` 上做的按块分配内存（34-wasm.md 4.0 节：零块、写时复制、共享匿名内存、mremap 挪块、镜像文件原地读、一个块里共享页和私有页按页分开的 `core/mm/guest_paged_apart.c`），以及降页面内存的改动（39-aot.md 10.8 节），只在 Node 和无头 Chromium 里跑过（检查 V、H）。要在 Safari 和 iPhone 的 web view 里打开页面，跑 `tests/linux/lazy_memory.c`、`page_protection.c`、`mixed_chunks.c`，再量一次页面内存。
 
+- **合并 `claude/blissful-planck-mqln7p` 之后没有跑过任何测试**（本机）。只编译过：`vmia.wasm`、Linux worker、macOS 和 Windows（检查 A、B），`check_layout.sh` 通过。要跑：core 单元测试（含 ASan）、检查 V、H、L、K、E。重点是合并时改写的地方：wasm 上内存对象的共享映射改成直接映射对象的字节（`guest_paged_map_bytes`、`host/wasm/host_memory.c`，`tests/wasm/shared_memory.c`，`--gui` 的 wl_shm）；页面的桌面路径和 AOT、Wisp 合在一起（`embed/web/worker.mjs`、`page.mjs`）；wasm worker 去掉了窗口增长（main 的 Mesa/libLLVM 场景现在靠 4 GiB 的分页地址空间）。
+
 ## 2. 要补的代码
 
 - **Windows AArch64 的 `first_safe_point`**（本机，只能编译）。`WindowsGuestEngine.first_safe_point` 只有 x86-64 有。所以 AArch64 上，第一个程序启动前就已经能投递的信号，要等到第一个系统调用才送到；x86-64 在第一条指令前就送到。适配层（`host/win32/shadow_aarch64.c`）要在第一次进入翻译代码前，请引擎停在安全点。

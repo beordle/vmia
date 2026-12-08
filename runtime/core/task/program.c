@@ -4,6 +4,7 @@
 #include "core/task/sys_cred.h"
 #include "core/task/task.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 int kernel_program_prepare(KernelFiles *files, GuestMachine machine, KernelProgram *program) {
@@ -50,22 +51,26 @@ static int measure_strings(size_t *remaining, size_t count, char *const strings[
     return 0;
 }
 
-static void put_strings(GuestRegion stack, unsigned char *storage, size_t *cursor,
+// `storage` holds the stack's bytes from `from` on: offset o of the stack is at storage + o - from.
+static void put_strings(GuestRegion stack, unsigned char *storage, size_t from, size_t *cursor,
                         uint64_t **words, size_t count, char *const strings[]) {
     for (size_t index = 0; index < count; ++index) {
         size_t length = strlen(strings[index]) + 1;
-        memcpy(storage + *cursor, strings[index], length);
+        memcpy(storage + *cursor - from, strings[index], length);
         *(*words)++ = stack.start.value + *cursor;
         *cursor += length;
     }
     *(*words)++ = 0;
 }
 
-int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char *storage,
-                        size_t page_size, GuestAddress interpreter_base, GuestAddress vdso, const GuestCpuAux *cpu,
-                        const unsigned char random[16],
-                        const char *execfn, size_t argc, char *const argv[],
-                        size_t envc, char *const envp[], GuestAddress *sp) {
+// guest_initial_stack into `storage`, which holds the stack's bytes from offset *from on (above);
+// with `storage` NULL it writes nothing and sets *from to the offset the table starts at, the
+// lowest it writes.
+static int initial_stack(const ElfImage *image, GuestRegion stack, unsigned char *storage, size_t *from,
+                         size_t page_size, GuestAddress interpreter_base, GuestAddress vdso, const GuestCpuAux *cpu,
+                         const unsigned char random[16],
+                         const char *execfn, size_t argc, char *const argv[],
+                         size_t envc, char *const envp[], GuestAddress *sp) {
     // argc, argv, envp, and Linux auxv. Strings live above the aligned table.
     enum { AUX_WORDS = 26, AT_PLATFORM = 15, AT_HWCAP = 16, AT_HWCAP2 = 26, AT_SYSINFO_EHDR = 33, AT_MINSIGSTKSZ = 51 };
     const char *platform = cpu && cpu->platform ? cpu->platform : NULL;
@@ -87,14 +92,19 @@ int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char 
         words_size > args_start)
         return -1;
     size_t table_start = (args_start - words_size) & ~(size_t)15;
-    uint64_t *words = (uint64_t *)(storage + table_start);
+    if (!storage) {
+        *from = table_start;
+        return 0;
+    }
+    const size_t base = *from;
+    uint64_t *words = (uint64_t *)(storage + table_start - base);
     *words++ = argc;
     size_t cursor = args_start;
-    put_strings(stack, storage, &cursor, &words, argc, argv);
-    put_strings(stack, storage, &cursor, &words, envc, envp);
-    memcpy(storage + execfn_start, execfn, execfn_size);
-    if (platform) memcpy(storage + platform_start, platform, platform_size);
-    memcpy(storage + random_start, random, 16);
+    put_strings(stack, storage, base, &cursor, &words, argc, argv);
+    put_strings(stack, storage, base, &cursor, &words, envc, envp);
+    memcpy(storage + execfn_start - base, execfn, execfn_size);
+    if (platform) memcpy(storage + platform_start - base, platform, platform_size);
+    memcpy(storage + random_start - base, random, 16);
     const KernelCredentials *cred = kernel_cred_current();
     const uint64_t auxv[] = {
         3, image->phdr.value, 4, image->phentsize, 5, image->phnum, 6, page_size,
@@ -131,4 +141,34 @@ int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char 
     *words = 0;
     sp->value = stack.start.value + table_start;
     return 0;
+}
+
+int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char *storage,
+                        size_t page_size, GuestAddress interpreter_base, GuestAddress vdso, const GuestCpuAux *cpu,
+                        const unsigned char random[16],
+                        const char *execfn, size_t argc, char *const argv[],
+                        size_t envc, char *const envp[], GuestAddress *sp) {
+    size_t from = 0;
+    return initial_stack(image, stack, storage, &from, page_size, interpreter_base, vdso, cpu, random, execfn,
+                         argc, argv, envc, envp, sp);
+}
+
+int guest_initial_stack_in(const GuestMemory *memory, const ElfImage *image, GuestRegion stack,
+                           size_t page_size, GuestAddress interpreter_base, GuestAddress vdso, const GuestCpuAux *cpu,
+                           const unsigned char random[16],
+                           const char *execfn, size_t argc, char *const argv[],
+                           size_t envc, char *const envp[], GuestAddress *sp) {
+    size_t from;
+    if (initial_stack(image, stack, NULL, &from, page_size, interpreter_base, vdso, cpu, random, execfn, argc,
+                      argv, envc, envp, sp))
+        return -1;
+    // Made on the host, then copied: the stack need not lie on the host in one piece.
+    size_t size = (size_t)stack.size - from;
+    unsigned char *top = malloc(size);
+    if (!top) return -1;
+    int error = initial_stack(image, stack, top, &from, page_size, interpreter_base, vdso, cpu, random, execfn,
+                              argc, argv, envc, envp, sp);
+    if (!error) guest_memory_write(memory, stack.start.value + from, top, size);
+    free(top);
+    return error;
 }

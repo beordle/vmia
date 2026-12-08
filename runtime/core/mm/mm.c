@@ -107,7 +107,7 @@ void mm_copy_readable(const GuestMemory *memory, void *dst_host, uint64_t src_gu
         if (rl >= end || rh <= src_guest) continue;
         uint64_t from = rl > src_guest ? rl : src_guest;
         uint64_t to = rh < end ? rh : end;
-        memcpy(dst + (from - src_guest), guest_memory_data(memory, from), (size_t)(to - from));
+        guest_memory_read(memory, from, dst + (from - src_guest), (size_t)(to - from));
     }
 }
 
@@ -784,9 +784,14 @@ static int64_t relocate(const MmSpace *space, uint64_t old, uint64_t old_size, u
             error = placed < 0 ? (int)placed : 0;
             destination = (uint64_t)placed;
         }
+        uint64_t kept = old_size < new_size ? old_size : new_size;
+        if (!error && (error = guest_memory_own(memory, destination, (size_t)kept))) host->unmap(space, destination, new_size);
         if (!error) {
-            mm_copy_readable(memory, guest_memory_data(memory, destination), old,
-                             old_size < new_size ? old_size : new_size);
+            for (uint64_t done = 0; done < kept;) { // into the destination piece by piece
+                uint64_t piece = guest_memory_piece(memory, destination + done, (size_t)(kept - done));
+                mm_copy_readable(memory, guest_memory_data(memory, destination + done), old + done, piece);
+                done += piece;
+            }
             if (access != writable && (error = host->protect(space, destination, new_size, access)))
                 host->unmap(space, destination, new_size);
         }
@@ -1041,7 +1046,7 @@ int mm_mincore(const MmSpace *space, uint64_t start, uint64_t length, uint64_t v
     if (!mapped(space, start, size)) return -LINUX_ENOMEM;
     if (guest_memory_prefix(memory, (GuestAddress){vector}, (size_t)pages, GUEST_WRITE) != pages)
         return -LINUX_EFAULT;
-    memset(guest_memory_data(memory, vector), 1, (size_t)pages);
+    guest_memory_fill(memory, vector, 1, (size_t)pages);
     return 0;
 }
 
@@ -1069,7 +1074,7 @@ uint64_t mm_brk(const MmSpace *space, uint64_t start, uint64_t *brk, uint64_t re
 // How much of [start, start + size) lies on the host in one piece in `memory` (all of it without a
 // window).
 static uint64_t host_piece(const GuestMemory *memory, uint64_t start, uint64_t size) {
-    return memory->window ? guest_window_piece(memory->window, start, size) : size;
+    return guest_memory_piece(memory, start, (size_t)size);
 }
 
 // The length from `start` on, at most `size`, that lies in one piece on the host in both memories.
@@ -1202,7 +1207,9 @@ static int fork_region(const MmSpace *child, const MmSpace *parent, GuestRegion 
     } else {
         error = child->host->map(child, start, size, GUEST_READ | GUEST_WRITE, MM_REPLACE, NULL, 0);
         int kind = stack || (region.permissions & GUEST_ANONYMOUS) ? COPY_TOUCHED : COPY_ALL;
-        if (!error && !(region.permissions & GUEST_WIPEONFORK) && (region.permissions & GUEST_READ))
+        if (!error && !(region.permissions & GUEST_WIPEONFORK) && child->host->copy)
+            error = child->host->copy(child, start, size, parent);
+        else if (!error && !(region.permissions & GUEST_WIPEONFORK) && (region.permissions & GUEST_READ))
             copy_bytes(child, parent, start, size, kind);
         else if (!error && !(region.permissions & GUEST_WIPEONFORK))
             error = copy_hidden(child, parent, region, kind);

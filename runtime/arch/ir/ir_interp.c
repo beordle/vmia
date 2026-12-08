@@ -10,16 +10,35 @@ void ir_interp_init(IrInterp *in) { memset(in, 0, sizeof *in); }
 
 void ir_interp_destroy(IrInterp *in) {
     free(in->values);
+    ir_interp_code_destroy(&in->scratch);
     memset(in, 0, sizeof *in);
 }
 
-static void *direct(const IrMemory *mem, uint64_t addr, unsigned size) {
+// A paged window's host address of an access its table (load or store) allows, else what its
+// pages allow (arch/window.h), else NULL.
+static inline void *paged_direct(const GuestWindow *w, const uintptr_t *table, uint64_t addr, unsigned size,
+                                 unsigned need) {
+    uint64_t chunk = addr >> w->shift, mask = (UINT64_C(1) << w->shift) - 1;
+    if (addr < w->size) {
+        uintptr_t slot = table[chunk];
+        if (slot && (addr & mask) <= mask + 1 - size) return (void *)(slot + (uintptr_t)(addr & mask));
+    }
+    return (void *)guest_window_paged_access(w, addr, size, need);
+}
+
+// The direct path's host address of `size` bytes at `addr`, for a read (or, `write`, a write too),
+// or NULL.
+static void *direct(const IrMemory *mem, uint64_t addr, unsigned size, int write) {
+    if (mem->paged)
+        return write ? paged_direct(mem->paged, mem->paged->store, addr, size,
+                                    GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE)
+                     : paged_direct(mem->paged, mem->paged->load, addr, size, GUEST_WINDOW_PAGE_READ);
     if (addr < mem->limit && mem->limit - addr >= size) return (void *)(uintptr_t)(addr + mem->delta);
     return NULL;
 }
 
 static int mem_read(const IrMemory *mem, uint64_t addr, unsigned char *out, unsigned size) {
-    void *p = direct(mem, addr, size);
+    void *p = direct(mem, addr, size, 0);
     if (p) {
         memcpy(out, p, size);
         return 0;
@@ -28,7 +47,11 @@ static int mem_read(const IrMemory *mem, uint64_t addr, unsigned char *out, unsi
 }
 
 static int mem_write(const IrMemory *mem, uint64_t addr, const unsigned char *in, unsigned size) {
-    unsigned char *p = direct(mem, addr, size);
+    unsigned char *p = direct(mem, addr, size, 1);
+    if (p && mem->paged) { // the window's pages allow all of it
+        memcpy(p, in, size);
+        return 0;
+    }
     if (p) {
         // A store across a page boundary (4 KiB, the smallest page of any guest) changes neither
         // page when either faults: the first page is probed by writing its first byte back, then
@@ -101,227 +124,232 @@ static uint64_t rmw(IrRmw op, IrType ty, uint64_t old, uint64_t v) {
     }
 }
 
-int ir_interp_run(IrInterp *in, const IrBlock *b, void *state, const IrMemory *mem, IrExit *exit) {
-    if (b->nops > in->capacity) {
-        uint32_t cap = in->capacity ? in->capacity : 64;
-        while (cap < b->nops) cap *= 2;
-        void *grown = realloc(in->values, (size_t)cap * sizeof(IrV128));
-        if (!grown) return -1;
-        in->values = grown, in->capacity = cap;
-    }
-    IrV128 *v = in->values;
-    unsigned char *st = state;
-    memset(exit, 0, sizeof *exit);
 
-    for (uint32_t i = 0; i < b->nops; ++i) {
+// ---- The interpreter's form of a block ---------------------------------------------------------
+//
+// Values live in 8-byte slots (a v128 in two, lo first): IrInterpCode.slot gives each operation's.
+// An operation runs as an IrInterpInsn: its handler, the slots of its result (d) and operands
+// (a, b, c), and an immediate. What the fields hold otherwise is said at each handler.
+
+typedef struct IrInterpInsn {
+    uintptr_t h;         // the handler: a label's address (IR_THREADED), else its number
+    uint32_t d, a, b, c;
+    uint64_t imm;
+} IrInterpInsn;
+
+#ifndef IR_THREADED // 0 to build the switch where labels as values would do
+#if defined(__GNUC__) || defined(__clang__)
+#define IR_THREADED 1 // labels as values: each handler jumps to the next one itself
+#else
+#define IR_THREADED 0
+#endif
+#endif
+
+// Handlers of one operation of each integer type, in the order of ir_type_index.
+#define IR_TYPED(X, name) X(name##8) X(name##16) X(name##32) X(name##64)
+
+// Every handler. GENERIC runs any operation as the IR has it (imm: its index); the others are
+// special forms. A name ending in I has a constant second operand in imm.
+#define IR_HANDLERS(X)                                                                             \
+    X(GENERIC) X(JUMP) X(BRANCH) X(TERM) X(EXIT_IF) X(CONST) X(MOV) X(SELECT) X(PARITY8) X(UMULH)  \
+    X(SMULH) X(AND) X(ANDI) X(OR) X(ORI) X(XOR) X(XORI) X(ANDN) X(GET128) X(PUT128) X(LOAD128)      \
+    X(STORE128) IR_TYPED(X, GET) IR_TYPED(X, PUT) IR_TYPED(X, PUTI) IR_TYPED(X, LOAD)               \
+    IR_TYPED(X, STORE) IR_TYPED(X, ADD) IR_TYPED(X, ADDI) IR_TYPED(X, SUB) IR_TYPED(X, SUBI)        \
+    IR_TYPED(X, MUL) IR_TYPED(X, MULI) IR_TYPED(X, SHL) IR_TYPED(X, SHLI) IR_TYPED(X, SHR)          \
+    IR_TYPED(X, SHRI) IR_TYPED(X, SAR) IR_TYPED(X, SARI) IR_TYPED(X, ROL) IR_TYPED(X, ROLI)         \
+    IR_TYPED(X, ROR) IR_TYPED(X, RORI) IR_TYPED(X, NOT) IR_TYPED(X, NEG) IR_TYPED(X, BSWAP)         \
+    IR_TYPED(X, TRUNC) IR_TYPED(X, SEXT) IR_TYPED(X, EQ) IR_TYPED(X, EQI) IR_TYPED(X, NE)           \
+    IR_TYPED(X, NEI) IR_TYPED(X, LTU) IR_TYPED(X, LTUI) IR_TYPED(X, LTS) IR_TYPED(X, LTSI)          \
+    IR_TYPED(X, LEU) IR_TYPED(X, LEUI) IR_TYPED(X, LES) IR_TYPED(X, LESI)
+
+enum {
+#define IR_HANDLER_ENUM(name) H_##name,
+    IR_HANDLERS(IR_HANDLER_ENUM)
+#undef IR_HANDLER_ENUM
+    H_COUNT,
+};
+
+// 0 to 3 for i8 to i64, -1 for any other type.
+static int ir_type_index(IrType ty) {
+    switch (ty) {
+    case IR_I8: return 0;
+    case IR_I16: return 1;
+    case IR_I32: return 2;
+    case IR_I64: return 3;
+    default: return -1;
+    }
+}
+
+// An integer type of `bytes` bytes, for moves of bits (GET, PUT, LOAD, STORE of any type).
+static int ir_size_index(unsigned bytes) {
+    switch (bytes) {
+    case 1: return 0;
+    case 2: return 1;
+    case 4: return 2;
+    case 8: return 3;
+    default: return -1;
+    }
+}
+
+// ---- Values, as the IR has them ----------------------------------------------------------------
+
+static IrV128 value(const IrInterpCode *code, const uint64_t *r, IrValue v) {
+    IrV128 x = {0, 0};
+    if (v == IR_NONE) return x;
+    uint32_t s = code->slot[v];
+    x.lo = r[s];
+    if (code->block->ops[v].ty == IR_V128) x.hi = r[s + 1];
+    return x;
+}
+
+static void set_value(const IrInterpCode *code, uint64_t *r, uint32_t i, IrV128 x) {
+    IrType ty = (IrType)code->block->ops[i].ty;
+    if (ty == IR_VOID) return;
+    uint32_t s = code->slot[i];
+    r[s] = x.lo;
+    if (ty == IR_V128) r[s + 1] = x.hi;
+}
+
+// A pure operation (ir.h) of operands a, b, c.
+static IrV128 pure_value(const IrOp *op, IrV128 va, IrV128 vb, IrV128 vc) {
+    IrType ty = (IrType)op->ty, sty = (IrType)op->sty;
+    uint64_t a = va.lo, bb = vb.lo, c = vc.lo, r = 0;
+    switch ((IrOpcode)op->op) {
+    case IR_CONST: r = op->imm; break;
+    case IR_ADD: r = ir_op_add(ty, a, bb); break;
+    case IR_SUB: r = ir_op_sub(ty, a, bb); break;
+    case IR_MUL: r = ir_op_mul(ty, a, bb); break;
+    case IR_AND: case IR_OR: case IR_XOR: case IR_ANDN:
+        if (ty == IR_V128) return ir_op_v128_bitwise((IrOpcode)op->op, va, vb);
+        r = op->op == IR_AND ? ir_op_and(ty, a, bb) : op->op == IR_OR ? ir_op_or(ty, a, bb)
+            : op->op == IR_XOR ? ir_op_xor(ty, a, bb) : ir_op_andn(ty, a, bb);
+        break;
+    case IR_SHL: r = ir_op_shl(ty, a, bb); break;
+    case IR_SHR: r = ir_op_shr(ty, a, bb); break;
+    case IR_SAR: r = ir_op_sar(ty, a, bb); break;
+    case IR_ROL: r = ir_op_rol(ty, a, bb); break;
+    case IR_ROR: r = ir_op_ror(ty, a, bb); break;
+    case IR_NOT:
+        if (ty == IR_V128) return ir_op_v128_bitwise(IR_NOT, va, va);
+        r = ir_op_not(ty, a);
+        break;
+    case IR_NEG: r = ir_op_neg(ty, a); break;
+    case IR_CLZ: r = ir_op_clz(ty, a); break;
+    case IR_CTZ: r = ir_op_ctz(ty, a); break;
+    case IR_POPCNT: r = ir_op_popcnt(ty, a); break;
+    case IR_BSWAP: r = ir_op_bswap(ty, a); break;
+    case IR_PARITY8: r = ir_op_parity8(a); break;
+    case IR_UMULH: r = ir_op_umulh(a, bb); break;
+    case IR_SMULH: r = ir_op_smulh(a, bb); break;
+    case IR_UDIV: r = ir_op_udiv(ty, a, bb); break;
+    case IR_UREM: r = ir_op_urem(ty, a, bb); break;
+    case IR_SDIV: r = ir_op_sdiv(ty, a, bb); break;
+    case IR_SREM: r = ir_op_srem(ty, a, bb); break;
+    case IR_UDIV2: r = ir_op_udiv2(a, bb, c); break;
+    case IR_UREM2: r = ir_op_urem2(a, bb, c); break;
+    case IR_SDIV2: r = ir_op_sdiv2(a, bb, c); break;
+    case IR_SREM2: r = ir_op_srem2(a, bb, c); break;
+    case IR_UDIV2_FAULTS: r = ir_op_udiv2_faults(a, bb, c); break;
+    case IR_SDIV2_FAULTS: r = ir_op_sdiv2_faults(a, bb, c); break;
+    case IR_EQ: r = sty == IR_V128 ? (va.lo == vb.lo && va.hi == vb.hi) : ir_op_eq(sty, a, bb); break;
+    case IR_NE: r = sty == IR_V128 ? (va.lo != vb.lo || va.hi != vb.hi) : ir_op_ne(sty, a, bb); break;
+    case IR_LTU: r = ir_op_ltu(sty, a, bb); break;
+    case IR_LTS: r = ir_op_lts(sty, a, bb); break;
+    case IR_LEU: r = ir_op_leu(sty, a, bb); break;
+    case IR_LES: r = ir_op_les(sty, a, bb); break;
+    case IR_SELECT: return a ? vb : vc;
+    case IR_ZEXT:
+        if (sty == IR_V128) return to_v128(IR_I64, 0); // never: ZEXT from v128 is not well formed (ir_check)
+        return to_v128(sty, a); // to an integer or to v128: zero above
+    case IR_SEXT: r = ir_op_sext(sty, ty, a); break;
+    case IR_TRUNC: r = ir_op_trunc(ty, a); break; // from v128 too: its low lane
+    case IR_VADD: case IR_VSUB: case IR_VCMPEQ: case IR_VMINU: case IR_VMAXU:
+        return ir_op_vlanes((IrOpcode)op->op, 1u << op->aux, va, vb);
+    case IR_VSHLI: case IR_VSHRI: case IR_VSARI: return ir_op_vshift((IrOpcode)op->op, 1u << op->aux, va, bb);
+    case IR_VBSHL: case IR_VBSHR: return ir_op_vbshift((IrOpcode)op->op, va, op->imm);
+    case IR_VSHUF32: return ir_op_vshuf32(va, op->imm);
+    case IR_VUNPCKL: case IR_VUNPCKH: return ir_op_vunpack((IrOpcode)op->op, 1u << op->aux, va, vb);
+    case IR_VMOVMSK8: r = ir_op_vmovmsk8(va); break;
+    case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV: r = ir_op_farith((IrOpcode)op->op, ty, a, bb); break;
+    case IR_FSQRT: r = ir_op_fsqrt(ty, a); break;
+    case IR_FEQ: case IR_FLT: case IR_FLE: r = ir_op_fcmp((IrOpcode)op->op, sty, a, bb); break;
+    case IR_FTOSI: r = ir_op_ftosi(ty, sty, a); break;
+    case IR_SITOF: r = ir_op_sitof(ty, sty, a); break;
+    case IR_FCVT: r = ir_op_fcvt(ty, a); break;
+    default: break; // not a pure operation: never asked
+    }
+    return to_v128(ty == IR_VOID ? IR_I64 : ty, r);
+}
+
+static void put_value(const IrInterpCode *code, const uint64_t *r, unsigned char *st, const IrOp *op) {
+    IrV128 x = value(code, r, op->a);
+    if (op->sty == IR_V128) ir_v128_bytes(x, st + op->imm);
+    else memcpy(st + op->imm, &x.lo, ir_type_bytes((IrType)op->sty)); // little-endian hosts: the low bytes
+}
+
+// The block leaves early at operation `at`, which is not an EXIT_IF to an address (opt.c makes
+// those read the whole state, so that no cold PUT before one is part of it): computes the cold
+// values before `at` and applies the cold PUTs that are part of the state there (IR_OP_COLD).
+static void recover(const IrInterpCode *code, uint64_t *r, unsigned char *st, uint32_t at) {
+    const IrBlock *b = code->block;
+    for (uint32_t i = 0; i < at && i < b->nops; ++i) {
         const IrOp *op = &b->ops[i];
-        IrType ty = (IrType)op->ty, sty = (IrType)op->sty;
-        uint64_t a = op->a != IR_NONE ? v[op->a].lo : 0, bb = op->b != IR_NONE ? v[op->b].lo : 0;
-        uint64_t c = op->c != IR_NONE ? v[op->c].lo : 0, r = 0;
-        switch ((IrOpcode)op->op) {
-        case IR_NOP: continue;
-        case IR_CONST: r = op->imm; break;
-        case IR_GET:
-            if (ty == IR_V128) {
-                v[i] = ir_v128_from(st + op->imm);
-                continue;
-            }
-            memcpy(&r, st + op->imm, ir_type_bytes(ty)); // little-endian hosts: the low bytes
-            r &= ir_mask(ty);
-            break;
-        case IR_PUT:
-            if (sty == IR_V128) {
-                ir_v128_bytes(v[op->a], st + op->imm);
-            } else {
-                memcpy(st + op->imm, &a, ir_type_bytes(sty));
-            }
-            continue;
-        case IR_ADD: r = ir_op_add(ty, a, bb); break;
-        case IR_SUB: r = ir_op_sub(ty, a, bb); break;
-        case IR_MUL: r = ir_op_mul(ty, a, bb); break;
-        case IR_AND: case IR_OR: case IR_XOR: case IR_ANDN:
-            if (ty == IR_V128) {
-                v[i] = ir_op_v128_bitwise((IrOpcode)op->op, v[op->a], v[op->b]);
-                continue;
-            }
-            r = op->op == IR_AND ? ir_op_and(ty, a, bb) : op->op == IR_OR ? ir_op_or(ty, a, bb)
-                : op->op == IR_XOR ? ir_op_xor(ty, a, bb) : ir_op_andn(ty, a, bb);
-            break;
-        case IR_SHL: r = ir_op_shl(ty, a, bb); break;
-        case IR_SHR: r = ir_op_shr(ty, a, bb); break;
-        case IR_SAR: r = ir_op_sar(ty, a, bb); break;
-        case IR_ROL: r = ir_op_rol(ty, a, bb); break;
-        case IR_ROR: r = ir_op_ror(ty, a, bb); break;
-        case IR_NOT:
-            if (ty == IR_V128) {
-                v[i] = ir_op_v128_bitwise(IR_NOT, v[op->a], v[op->a]);
-                continue;
-            }
-            r = ir_op_not(ty, a);
-            break;
-        case IR_NEG: r = ir_op_neg(ty, a); break;
-        case IR_CLZ: r = ir_op_clz(ty, a); break;
-        case IR_CTZ: r = ir_op_ctz(ty, a); break;
-        case IR_POPCNT: r = ir_op_popcnt(ty, a); break;
-        case IR_BSWAP: r = ir_op_bswap(ty, a); break;
-        case IR_PARITY8: r = ir_op_parity8(a); break;
-        case IR_UMULH: r = ir_op_umulh(a, bb); break;
-        case IR_SMULH: r = ir_op_smulh(a, bb); break;
-        case IR_UDIV: r = ir_op_udiv(ty, a, bb); break;
-        case IR_UREM: r = ir_op_urem(ty, a, bb); break;
-        case IR_SDIV: r = ir_op_sdiv(ty, a, bb); break;
-        case IR_SREM: r = ir_op_srem(ty, a, bb); break;
-        case IR_UDIV2: r = ir_op_udiv2(a, bb, c); break;
-        case IR_UREM2: r = ir_op_urem2(a, bb, c); break;
-        case IR_SDIV2: r = ir_op_sdiv2(a, bb, c); break;
-        case IR_SREM2: r = ir_op_srem2(a, bb, c); break;
-        case IR_UDIV2_FAULTS: r = ir_op_udiv2_faults(a, bb, c); break;
-        case IR_SDIV2_FAULTS: r = ir_op_sdiv2_faults(a, bb, c); break;
-        case IR_EQ:
-            if (sty == IR_V128) {
-                r = v[op->a].lo == v[op->b].lo && v[op->a].hi == v[op->b].hi;
-                break;
-            }
-            r = ir_op_eq(sty, a, bb);
-            break;
-        case IR_NE:
-            if (sty == IR_V128) {
-                r = v[op->a].lo != v[op->b].lo || v[op->a].hi != v[op->b].hi;
-                break;
-            }
-            r = ir_op_ne(sty, a, bb);
-            break;
-        case IR_LTU: r = ir_op_ltu(sty, a, bb); break;
-        case IR_LTS: r = ir_op_lts(sty, a, bb); break;
-        case IR_LEU: r = ir_op_leu(sty, a, bb); break;
-        case IR_LES: r = ir_op_les(sty, a, bb); break;
-        case IR_SELECT: v[i] = a ? v[op->b] : v[op->c]; continue;
-        case IR_ZEXT:
-            if (sty == IR_V128) { // never: ZEXT from v128 is not well formed (ir_check)
-                r = 0;
-                break;
-            }
-            v[i] = to_v128(sty, a); // to an integer or to v128: zero above
-            continue;
-        case IR_SEXT: r = ir_op_sext(sty, ty, a); break;
-        case IR_TRUNC: r = ir_op_trunc(ty, a); break; // from v128 too: its low lane
-        case IR_LOAD: case IR_STORE: case IR_ATOMIC_RMW: case IR_CMPXCHG: {
-            IrType mty = op->op == IR_STORE ? sty : ty;
-            unsigned size = ir_type_bytes(mty);
-            unsigned char buf[16];
-            int fault = 0, write = op->op != IR_LOAD;
-            in->at = i;
-            if ((op->aux & IR_MEM_ALIGNED) && (a & (size - 1))) fault = IR_FAULT_GENERAL;
-            if (op->op == IR_STORE) {
-                if (!fault) {
-                    if (sty == IR_V128) ir_v128_bytes(v[op->b], buf);
-                    else ir_store_le(buf, bb, size);
-                    fault = mem_write(mem, a, buf, size);
-                }
-                if (!fault) continue;
-            } else {
-                void *p = op->op != IR_LOAD && !fault ? direct(mem, a, size) : NULL;
-                if (p) {
-                    int done;
-                    uint64_t old = op->op == IR_CMPXCHG ? atomic_rmw(p, size, IR_CMPXCHG, IR_RMW_XCHG, c, bb, &done)
-                                                        : atomic_rmw(p, size, IR_ATOMIC_RMW, (IrRmw)op->imm, bb, 0, &done);
-                    if (done) {
-                        r = old & ir_mask(mty);
-                        break;
-                    }
-                }
-                if (!fault) fault = mem_read(mem, a, buf, size), write = 0;
-                if (!fault && op->op == IR_LOAD) {
-                    v[i] = mty == IR_V128 ? ir_v128_from(buf) : to_v128(mty, ir_load_le(buf, size));
-                    continue;
-                }
-                if (!fault) { // a read-modify-write, not atomic: unaligned, or through the callbacks
-                    uint64_t old = ir_load_le(buf, size);
-                    uint64_t next = op->op == IR_CMPXCHG ? (old == bb ? c : old) : rmw((IrRmw)op->imm, mty, old, bb);
-                    ir_store_le(buf, next, size);
-                    write = 1;
-                    fault = mem_write(mem, a, buf, size);
-                    if (!fault) {
-                        r = old;
-                        break;
-                    }
-                }
-            }
-            exit->kind = IR_EXIT_FAULT;
-            exit->fault = (uint8_t)fault;
-            exit->write = (uint8_t)write;
-            exit->stack = (op->aux & IR_MEM_STACK) != 0;
-            exit->insn = op->insn;
-            exit->info = a;
-            exit->pc = b->insn_pc[op->insn];
-            set_pc(b, state, exit->pc);
-            return 0;
+        if (!(op->flags & IR_OP_COLD)) continue;
+        if (op->op == IR_PUT) {
+            if (ir_op_cold_put_applies(b, i, at)) put_value(code, r, st, op);
+        } else {
+            set_value(code, r, i, pure_value(op, value(code, r, op->a), value(code, r, op->b), value(code, r, op->c)));
         }
-        case IR_LOAD_STATE: case IR_STORE_STATE: {
-            unsigned char *at = st + ir_state_span_offset(op->imm);
-            unsigned size = ir_state_span_bytes(op->imm);
-            int write = op->op == IR_STORE_STATE, fault;
-            if (write && op->b != IR_NONE && !bb) continue;
-            in->at = i;
-            fault = write ? mem_write(mem, a, at, size) : mem_read(mem, a, at, size);
-            if (!fault) continue;
-            exit->kind = IR_EXIT_FAULT;
-            exit->fault = (uint8_t)fault;
-            exit->write = (uint8_t)write;
-            exit->stack = (op->aux & IR_MEM_STACK) != 0;
-            exit->insn = op->insn;
-            exit->info = a;
-            exit->pc = b->insn_pc[op->insn];
-            set_pc(b, state, exit->pc);
-            return 0;
-        }
-        case IR_VADD: case IR_VSUB: case IR_VCMPEQ: case IR_VMINU: case IR_VMAXU:
-            v[i] = ir_op_vlanes((IrOpcode)op->op, 1u << op->aux, v[op->a], v[op->b]);
-            continue;
-        case IR_VSHLI: case IR_VSHRI: case IR_VSARI:
-            v[i] = ir_op_vshift((IrOpcode)op->op, 1u << op->aux, v[op->a], bb);
-            continue;
-        case IR_VBSHL: case IR_VBSHR: v[i] = ir_op_vbshift((IrOpcode)op->op, v[op->a], op->imm); continue;
-        case IR_VSHUF32: v[i] = ir_op_vshuf32(v[op->a], op->imm); continue;
-        case IR_VUNPCKL: case IR_VUNPCKH:
-            v[i] = ir_op_vunpack((IrOpcode)op->op, 1u << op->aux, v[op->a], v[op->b]);
-            continue;
-        case IR_VMOVMSK8: r = ir_op_vmovmsk8(v[op->a]); break;
-        case IR_CALL: {
-            const IrHelper *helper = (const IrHelper *)(uintptr_t)op->imm;
-            r = helper->fn(state, a, bb, c) & ir_mask(ty);
-            break;
-        }
-        case IR_EXIT_IF:
-            if (!a) continue;
-            if (op->aux == IR_TRAP_NONE) {
-                exit->kind = IR_EXIT_JUMP;
-                exit->pc = op->imm;
-            } else {
-                exit->kind = IR_EXIT_TRAP;
-                exit->trap = op->aux;
-                exit->info = op->imm;
-                exit->pc = b->insn_pc[op->insn];
-            }
-            exit->insn = op->insn;
-            set_pc(b, state, exit->pc);
-            return 0;
-        case IR_OPCODE_COUNT: continue;
-        }
-        v[i] = to_v128(ty == IR_VOID ? IR_I64 : ty, r);
     }
+}
 
+// Leaves the block at operation k, by a fault of its access at `addr`, or (trap 0) at a trap of an
+// EXIT_IF or at an EXIT_IF to an address.
+static void leave_fault(const IrInterpCode *code, uint64_t *r, unsigned char *st, uint32_t k, int fault, int write,
+                        uint64_t addr, IrExit *exit) {
+    const IrBlock *b = code->block;
+    const IrOp *op = &b->ops[k];
+    exit->kind = IR_EXIT_FAULT;
+    exit->fault = (uint8_t)fault;
+    exit->write = (uint8_t)write;
+    exit->stack = (op->aux & IR_MEM_STACK) != 0;
+    exit->insn = op->insn;
+    exit->info = addr;
+    exit->pc = b->insn_pc[op->insn];
+    if (code->cold) recover(code, r, st, k);
+    set_pc(b, st, exit->pc);
+}
+
+static void leave_exit_if(const IrInterpCode *code, uint64_t *r, unsigned char *st, uint32_t k, IrExit *exit) {
+    const IrBlock *b = code->block;
+    const IrOp *op = &b->ops[k];
+    if (op->aux == IR_TRAP_NONE) {
+        exit->kind = IR_EXIT_JUMP;
+        exit->pc = op->imm;
+    } else {
+        exit->kind = IR_EXIT_TRAP;
+        exit->trap = op->aux;
+        exit->info = op->imm;
+        exit->pc = b->insn_pc[op->insn];
+        if (code->cold) recover(code, r, st, k);
+    }
+    exit->insn = op->insn;
+    set_pc(b, st, exit->pc);
+}
+
+static void leave_term(const IrInterpCode *code, const uint64_t *r, unsigned char *st, IrExit *exit) {
+    const IrBlock *b = code->block;
     const IrTerm *t = &b->term;
     exit->insn = t->insn;
     switch ((IrTermKind)t->kind) {
     case IR_TERM_BRANCH:
         exit->kind = IR_EXIT_JUMP;
-        exit->pc = v[t->cond].lo ? t->pc : t->pc_false;
+        exit->pc = r[code->slot[t->cond]] ? t->pc : t->pc_false;
         break;
     case IR_TERM_JUMP_IND:
         exit->kind = IR_EXIT_JUMP;
         exit->hint = t->hint;
-        exit->pc = v[t->target].lo;
+        exit->pc = r[code->slot[t->target]];
         break;
     case IR_TERM_SYSCALL:
         exit->kind = IR_EXIT_SYSCALL;
@@ -338,8 +366,626 @@ int ir_interp_run(IrInterp *in, const IrBlock *b, void *state, const IrMemory *m
         exit->pc = t->pc;
         break;
     }
-    set_pc(b, state, exit->pc);
+    set_pc(b, st, exit->pc);
+}
+
+// Runs operation k of the block as the IR has it, with `addr` for its address when `have_addr`
+// (a LOAD or STORE whose address the special form computed). 1 when the block left there (`exit`
+// says how), else 0.
+static int generic(IrInterp *in, const IrInterpCode *code, uint32_t k, unsigned char *st, const IrMemory *mem,
+                   IrExit *exit, uint64_t addr, int have_addr) {
+    const IrBlock *b = code->block;
+    const IrOp *op = &b->ops[k];
+    uint64_t *r = in->values;
+    IrType ty = (IrType)op->ty, sty = (IrType)op->sty;
+    IrV128 va = value(code, r, op->a), vb = value(code, r, op->b), vc = value(code, r, op->c);
+    switch ((IrOpcode)op->op) {
+    case IR_NOP: case IR_OPCODE_COUNT: return 0;
+    case IR_GET: {
+        unsigned char bytes[16] = {0};
+        memcpy(bytes, st + op->imm, ir_type_bytes(ty));
+        IrV128 x = ir_v128_from(bytes);
+        if (ty != IR_V128) x = to_v128(ty, x.lo);
+        set_value(code, r, k, x);
+        return 0;
+    }
+    case IR_PUT: put_value(code, r, st, op); return 0;
+    case IR_CALL: {
+        const IrHelper *helper = (const IrHelper *)(uintptr_t)op->imm;
+        set_value(code, r, k, to_v128(ty == IR_VOID ? IR_I64 : ty, helper->fn(st, va.lo, vb.lo, vc.lo)));
+        return 0;
+    }
+    case IR_CALL_IF: {
+        const IrHelper *helper = (const IrHelper *)(uintptr_t)op->imm;
+        set_value(code, r, k, to_v128(ty == IR_VOID ? IR_I64 : ty, va.lo ? helper->fn(st, vb.lo, vc.lo, 0) : 0));
+        return 0;
+    }
+    case IR_EXIT_IF:
+        if (!va.lo) return 0;
+        leave_exit_if(code, r, st, k, exit);
+        return 1;
+    case IR_LOAD: case IR_STORE: case IR_ATOMIC_RMW: case IR_CMPXCHG: {
+        uint64_t a = have_addr ? addr : va.lo;
+        IrType mty = op->op == IR_STORE ? sty : ty;
+        unsigned size = ir_type_bytes(mty);
+        unsigned char buf[16];
+        int fault = 0, write = op->op != IR_LOAD;
+        in->at = k;
+        if ((op->aux & IR_MEM_ALIGNED) && (a & (size - 1))) fault = IR_FAULT_GENERAL;
+        if (op->op == IR_STORE) {
+            if (!fault) {
+                if (sty == IR_V128) ir_v128_bytes(vb, buf);
+                else ir_store_le(buf, vb.lo, size);
+                fault = mem_write(mem, a, buf, size);
+            }
+            if (!fault) return 0;
+        } else {
+            void *p = op->op != IR_LOAD && !fault ? direct(mem, a, size, 1) : NULL;
+            if (p) {
+                int done;
+                uint64_t old = op->op == IR_CMPXCHG ? atomic_rmw(p, size, IR_CMPXCHG, IR_RMW_XCHG, vc.lo, vb.lo, &done)
+                                                    : atomic_rmw(p, size, IR_ATOMIC_RMW, (IrRmw)op->imm, vb.lo, 0, &done);
+                if (done) {
+                    set_value(code, r, k, to_v128(mty, old));
+                    return 0;
+                }
+            }
+            if (!fault) fault = mem_read(mem, a, buf, size), write = 0;
+            if (!fault && op->op == IR_LOAD) {
+                set_value(code, r, k, mty == IR_V128 ? ir_v128_from(buf) : to_v128(mty, ir_load_le(buf, size)));
+                return 0;
+            }
+            if (!fault) { // a read-modify-write, not atomic: unaligned, or through the callbacks
+                uint64_t old = ir_load_le(buf, size);
+                uint64_t next = op->op == IR_CMPXCHG ? (old == vb.lo ? vc.lo : old) : rmw((IrRmw)op->imm, mty, old, vb.lo);
+                ir_store_le(buf, next, size);
+                write = 1;
+                fault = mem_write(mem, a, buf, size);
+                if (!fault) {
+                    set_value(code, r, k, to_v128(mty, old));
+                    return 0;
+                }
+            }
+        }
+        leave_fault(code, r, st, k, fault, write, a, exit);
+        return 1;
+    }
+    case IR_LOAD_STATE: case IR_STORE_STATE: {
+        unsigned char *at = st + ir_state_span_offset(op->imm);
+        unsigned size = ir_state_span_bytes(op->imm);
+        int write = op->op == IR_STORE_STATE, fault;
+        if (write && op->b != IR_NONE && !vb.lo) return 0;
+        in->at = k;
+        fault = write ? mem_write(mem, va.lo, at, size) : mem_read(mem, va.lo, at, size);
+        if (!fault) return 0;
+        leave_fault(code, r, st, k, fault, write, va.lo, exit);
+        return 1;
+    }
+    default: set_value(code, r, k, pure_value(op, va, vb, vc)); return 0;
+    }
+}
+
+// ---- Running ------------------------------------------------------------------------------------
+
+// Runs `code`; with `labels`, only says where the handlers are (IR_THREADED).
+static int run(IrInterp *in, const IrInterpCode *code, unsigned char *st, const IrMemory *mem, IrExit *exit,
+               const void *const **labels) {
+#if IR_THREADED
+#define IR_HANDLER_LABEL(name) &&h_##name,
+    static const void *const table[H_COUNT] = {IR_HANDLERS(IR_HANDLER_LABEL)};
+#undef IR_HANDLER_LABEL
+    if (labels) {
+        *labels = table;
+        return 0;
+    }
+#define DISPATCH() goto *(const void *)ip->h
+#else
+    (void)labels;
+#define IR_HANDLER_CASE(name) case H_##name: goto h_##name;
+#define DISPATCH()                                                                                 \
+    do {                                                                                           \
+        switch (ip->h) {                                                                           \
+            IR_HANDLERS(IR_HANDLER_CASE)                                                           \
+        default: goto h_GENERIC;                                                                   \
+        }                                                                                          \
+    } while (0)
+#endif
+#define NEXT()                                                                                     \
+    do {                                                                                           \
+        ++ip;                                                                                      \
+        DISPATCH();                                                                                \
+    } while (0)
+#define D r[ip->d]
+#define A r[ip->a]
+#define B r[ip->b]
+    uint64_t *r = in->values;
+    const IrInterpInsn *ip = code->insns;
+    const uintptr_t delta = mem->delta;
+    const uint64_t limit = mem->limit;
+    const GuestWindow *const paged = mem->paged;
+    uint64_t addr = 0;
+    void *host;
+    in->running = code;
+    DISPATCH();
+
+h_GENERIC:
+    if (generic(in, code, (uint32_t)ip->imm, st, mem, exit, 0, 0)) return 0;
+    NEXT();
+h_JUMP:
+    exit->kind = IR_EXIT_JUMP;
+    exit->insn = ip->a;
+    exit->pc = ip->imm;
+    set_pc(code->block, st, ip->imm);
     return 0;
+h_BRANCH:
+    exit->kind = IR_EXIT_JUMP;
+    exit->insn = code->block->term.insn;
+    exit->pc = A ? code->block->term.pc : code->block->term.pc_false;
+    set_pc(code->block, st, exit->pc);
+    return 0;
+h_TERM:
+    leave_term(code, r, st, exit);
+    return 0;
+h_EXIT_IF:
+    if (A) {
+        leave_exit_if(code, r, st, ip->c, exit);
+        return 0;
+    }
+    NEXT();
+h_CONST:
+    D = ip->imm;
+    NEXT();
+h_MOV:
+    D = A;
+    NEXT();
+h_SELECT:
+    D = A ? B : r[ip->c];
+    NEXT();
+h_PARITY8:
+    D = ir_op_parity8(A);
+    NEXT();
+h_UMULH:
+    D = ir_op_umulh(A, B);
+    NEXT();
+h_SMULH:
+    D = ir_op_smulh(A, B);
+    NEXT();
+// Integers are zero-extended: the bitwise operations need no type.
+h_AND:
+    D = A & B;
+    NEXT();
+h_ANDI:
+    D = A & ip->imm;
+    NEXT();
+h_OR:
+    D = A | B;
+    NEXT();
+h_ORI:
+    D = A | ip->imm;
+    NEXT();
+h_XOR:
+    D = A ^ B;
+    NEXT();
+h_XORI:
+    D = A ^ ip->imm;
+    NEXT();
+h_ANDN:
+    D = ~A & B;
+    NEXT();
+// GET and PUT: b is the offset in the state; PUTI puts imm.
+h_GET128:
+    memcpy(&D, st + ip->b, 16);
+    NEXT();
+h_PUT128:
+    memcpy(st + ip->b, &A, 16);
+    NEXT();
+#define IR_STATE_HANDLERS(bits)                                                                    \
+    h_GET##bits : {                                                                                \
+        uint##bits##_t x;                                                                          \
+        memcpy(&x, st + ip->b, sizeof x);                                                          \
+        D = x;                                                                                     \
+        NEXT();                                                                                    \
+    }                                                                                              \
+    h_PUT##bits : {                                                                                \
+        uint##bits##_t x = (uint##bits##_t)A;                                                      \
+        memcpy(st + ip->b, &x, sizeof x);                                                          \
+        NEXT();                                                                                    \
+    }                                                                                              \
+    h_PUTI##bits : {                                                                               \
+        uint##bits##_t x = (uint##bits##_t)ip->imm;                                                \
+        memcpy(st + ip->b, &x, sizeof x);                                                          \
+        NEXT();                                                                                    \
+    }
+    IR_STATE_HANDLERS(8)
+    IR_STATE_HANDLERS(16)
+    IR_STATE_HANDLERS(32)
+    IR_STATE_HANDLERS(64)
+// LOAD and STORE: the address is A + imm; c is the operation (IrInterp.at); a LOAD128's b, a
+// STORE128's d, is the alignment mask. The direct path (IrMemory) of a load, and of a store, which in
+// a linear window stays within one page; anything else runs as the IR has it (`slow`), at that address.
+#define IR_DIRECT(bytes) (addr < limit && limit - addr >= (bytes))
+#define IR_LOAD_AT(bytes)                                                                          \
+    (paged ? paged_direct(paged, paged->load, addr, (bytes), GUEST_WINDOW_PAGE_READ)                \
+           : IR_DIRECT(bytes) ? (void *)(uintptr_t)(addr + delta) : NULL)
+#define IR_STORE_AT(bytes)                                                                         \
+    (paged ? paged_direct(paged, paged->store, addr, (bytes), GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE) \
+           : IR_DIRECT(bytes) && (addr & 4095) <= 4096 - (bytes) ? (void *)(uintptr_t)(addr + delta) : NULL)
+#define IR_MEMORY_HANDLERS(bits)                                                                   \
+    h_LOAD##bits : addr = A + ip->imm;                                                             \
+    if ((host = IR_LOAD_AT(bits / 8))) {                                                           \
+        uint##bits##_t x;                                                                          \
+        in->at = ip->c;                                                                            \
+        memcpy(&x, host, sizeof x);                                                                \
+        D = x;                                                                                     \
+        NEXT();                                                                                    \
+    }                                                                                              \
+    goto slow;                                                                                     \
+    h_STORE##bits : addr = A + ip->imm;                                                            \
+    if ((host = IR_STORE_AT(bits / 8))) {                                                          \
+        uint##bits##_t x = (uint##bits##_t)B;                                                      \
+        in->at = ip->c;                                                                            \
+        memcpy(host, &x, sizeof x);                                                                \
+        NEXT();                                                                                    \
+    }                                                                                              \
+    goto slow;
+    IR_MEMORY_HANDLERS(8)
+    IR_MEMORY_HANDLERS(16)
+    IR_MEMORY_HANDLERS(32)
+    IR_MEMORY_HANDLERS(64)
+h_LOAD128:
+    addr = A + ip->imm;
+    if (!(addr & ip->b) && (host = IR_LOAD_AT(16))) {
+        in->at = ip->c;
+        memcpy(&D, host, 16);
+        NEXT();
+    }
+    goto slow;
+h_STORE128:
+    addr = A + ip->imm;
+    if (!(addr & ip->d) && (host = IR_STORE_AT(16))) {
+        in->at = ip->c;
+        memcpy(host, &B, 16);
+        NEXT();
+    }
+    goto slow;
+slow:
+    if (generic(in, code, ip->c, st, mem, exit, addr, 1)) return 0;
+    NEXT();
+#define IR_ARITH_HANDLERS(bits)                                                                    \
+    h_ADD##bits : D = ir_op_add(IR_I##bits, A, B);                                                 \
+    NEXT();                                                                                        \
+    h_ADDI##bits : D = ir_op_add(IR_I##bits, A, ip->imm);                                          \
+    NEXT();                                                                                        \
+    h_SUB##bits : D = ir_op_sub(IR_I##bits, A, B);                                                 \
+    NEXT();                                                                                        \
+    h_SUBI##bits : D = ir_op_sub(IR_I##bits, A, ip->imm);                                          \
+    NEXT();                                                                                        \
+    h_MUL##bits : D = ir_op_mul(IR_I##bits, A, B);                                                 \
+    NEXT();                                                                                        \
+    h_MULI##bits : D = ir_op_mul(IR_I##bits, A, ip->imm);                                          \
+    NEXT();                                                                                        \
+    h_SHL##bits : D = ir_op_shl(IR_I##bits, A, B);                                                 \
+    NEXT();                                                                                        \
+    h_SHLI##bits : D = ir_op_shl(IR_I##bits, A, ip->imm);                                          \
+    NEXT();                                                                                        \
+    h_SHR##bits : D = ir_op_shr(IR_I##bits, A, B);                                                 \
+    NEXT();                                                                                        \
+    h_SHRI##bits : D = ir_op_shr(IR_I##bits, A, ip->imm);                                          \
+    NEXT();                                                                                        \
+    h_SAR##bits : D = ir_op_sar(IR_I##bits, A, B);                                                 \
+    NEXT();                                                                                        \
+    h_SARI##bits : D = ir_op_sar(IR_I##bits, A, ip->imm);                                          \
+    NEXT();                                                                                        \
+    h_ROL##bits : D = ir_op_rol(IR_I##bits, A, B);                                                 \
+    NEXT();                                                                                        \
+    h_ROLI##bits : D = ir_op_rol(IR_I##bits, A, ip->imm);                                          \
+    NEXT();                                                                                        \
+    h_ROR##bits : D = ir_op_ror(IR_I##bits, A, B);                                                 \
+    NEXT();                                                                                        \
+    h_RORI##bits : D = ir_op_ror(IR_I##bits, A, ip->imm);                                          \
+    NEXT();                                                                                        \
+    h_NOT##bits : D = ir_op_not(IR_I##bits, A);                                                    \
+    NEXT();                                                                                        \
+    h_NEG##bits : D = ir_op_neg(IR_I##bits, A);                                                    \
+    NEXT();                                                                                        \
+    h_BSWAP##bits : D = ir_op_bswap(IR_I##bits, A);                                                \
+    NEXT();                                                                                        \
+    h_TRUNC##bits : D = ir_op_trunc(IR_I##bits, A);                                                \
+    NEXT();                                                                                        \
+    /* from i<bits>; imm is the mask of the result's type */                                       \
+    h_SEXT##bits : D = ir_sext64(IR_I##bits, A) & ip->imm;                                         \
+    NEXT();                                                                                        \
+    h_EQ##bits : D = ir_op_eq(IR_I##bits, A, B);                                                   \
+    NEXT();                                                                                        \
+    h_EQI##bits : D = ir_op_eq(IR_I##bits, A, ip->imm);                                            \
+    NEXT();                                                                                        \
+    h_NE##bits : D = ir_op_ne(IR_I##bits, A, B);                                                   \
+    NEXT();                                                                                        \
+    h_NEI##bits : D = ir_op_ne(IR_I##bits, A, ip->imm);                                            \
+    NEXT();                                                                                        \
+    h_LTU##bits : D = ir_op_ltu(IR_I##bits, A, B);                                                 \
+    NEXT();                                                                                        \
+    h_LTUI##bits : D = ir_op_ltu(IR_I##bits, A, ip->imm);                                          \
+    NEXT();                                                                                        \
+    h_LTS##bits : D = ir_op_lts(IR_I##bits, A, B);                                                 \
+    NEXT();                                                                                        \
+    h_LTSI##bits : D = ir_op_lts(IR_I##bits, A, ip->imm);                                          \
+    NEXT();                                                                                        \
+    h_LEU##bits : D = ir_op_leu(IR_I##bits, A, B);                                                 \
+    NEXT();                                                                                        \
+    h_LEUI##bits : D = ir_op_leu(IR_I##bits, A, ip->imm);                                          \
+    NEXT();                                                                                        \
+    h_LES##bits : D = ir_op_les(IR_I##bits, A, B);                                                 \
+    NEXT();                                                                                        \
+    h_LESI##bits : D = ir_op_les(IR_I##bits, A, ip->imm);                                          \
+    NEXT();
+    IR_ARITH_HANDLERS(8)
+    IR_ARITH_HANDLERS(16)
+    IR_ARITH_HANDLERS(32)
+    IR_ARITH_HANDLERS(64)
+#undef IR_ARITH_HANDLERS
+#undef IR_MEMORY_HANDLERS
+#undef IR_DIRECT
+#undef IR_LOAD_AT
+#undef IR_STORE_AT
+#undef IR_STATE_HANDLERS
+#undef D
+#undef A
+#undef B
+#undef NEXT
+#undef DISPATCH
+}
+
+// ---- Preparing ----------------------------------------------------------------------------------
+
+static int has_effect(const IrOp *op) {
+    switch ((IrOpcode)op->op) {
+    case IR_PUT: case IR_LOAD: case IR_STORE: case IR_ATOMIC_RMW: case IR_CMPXCHG: case IR_EXIT_IF:
+    case IR_LOAD_STATE: case IR_STORE_STATE: return 1;
+    case IR_CALL: case IR_CALL_IF: {
+        const IrHelper *helper = (const IrHelper *)(uintptr_t)op->imm;
+        return !helper || helper->effects;
+    }
+    default: return 0;
+    }
+}
+
+static int is_const(const IrBlock *b, IrValue v) { return v != IR_NONE && b->ops[v].op == IR_CONST; }
+
+// What the interpreter's form of operation i is (`*out`): which of its operands it has folded
+// (bit 0: a, 1: b, 2: c), and in `*base` the value whose slot it reads instead of a for an address
+// that is base + constant (else IR_NONE). Slots come from code->slot.
+static unsigned form(const IrInterpCode *code, uint32_t i, IrInterpInsn *out, IrValue *base) {
+    const IrBlock *b = code->block;
+    const IrOp *op = &b->ops[i];
+    const uint32_t *slot = code->slot;
+    IrType ty = (IrType)op->ty, sty = (IrType)op->sty;
+    int t = ir_type_index(ty), st = ir_type_index(sty);
+    *base = IR_NONE;
+    *out = (IrInterpInsn){.h = H_GENERIC, .imm = i};
+    uint32_t d = ty != IR_VOID ? slot[i] : 0, a = op->a != IR_NONE ? slot[op->a] : 0, bs = op->b != IR_NONE ? slot[op->b] : 0;
+    // A binary operation of an integer type: H_<name><bits>, or with a constant b H_<name>I<bits>.
+#define IR_BINARY(name, index)                                                                     \
+    do {                                                                                           \
+        if ((index) < 0) return 0;                                                                 \
+        if (is_const(b, op->b)) {                                                                  \
+            *out = (IrInterpInsn){.h = (uintptr_t)(H_##name##I8 + (index)), .d = d, .a = a, .imm = b->ops[op->b].imm}; \
+            return 2;                                                                              \
+        }                                                                                          \
+        *out = (IrInterpInsn){.h = (uintptr_t)(H_##name##8 + (index)), .d = d, .a = a, .b = bs};   \
+        return 0;                                                                                  \
+    } while (0)
+#define IR_UNARY(name, index)                                                                      \
+    do {                                                                                           \
+        if ((index) < 0) return 0;                                                                 \
+        *out = (IrInterpInsn){.h = (uintptr_t)(H_##name##8 + (index)), .d = d, .a = a};            \
+        return 0;                                                                                  \
+    } while (0)
+    switch ((IrOpcode)op->op) {
+    case IR_CONST: *out = (IrInterpInsn){.h = H_CONST, .d = d, .imm = op->imm}; return 0;
+    case IR_GET: {
+        int s = ir_size_index(ir_type_bytes(ty));
+        if (ty == IR_V128) *out = (IrInterpInsn){.h = H_GET128, .d = d, .b = (uint32_t)op->imm};
+        else if (s >= 0) *out = (IrInterpInsn){.h = (uintptr_t)(H_GET8 + s), .d = d, .b = (uint32_t)op->imm};
+        return 0;
+    }
+    case IR_PUT: {
+        int s = ir_size_index(ir_type_bytes(sty));
+        if (sty == IR_V128) {
+            *out = (IrInterpInsn){.h = H_PUT128, .a = a, .b = (uint32_t)op->imm};
+        } else if (s >= 0 && is_const(b, op->a)) {
+            *out = (IrInterpInsn){.h = (uintptr_t)(H_PUTI8 + s), .b = (uint32_t)op->imm, .imm = b->ops[op->a].imm};
+            return 1;
+        } else if (s >= 0) {
+            *out = (IrInterpInsn){.h = (uintptr_t)(H_PUT8 + s), .a = a, .b = (uint32_t)op->imm};
+        }
+        return 0;
+    }
+    case IR_ADD: IR_BINARY(ADD, t);
+    case IR_SUB: IR_BINARY(SUB, t);
+    case IR_MUL: IR_BINARY(MUL, t);
+    case IR_SHL: IR_BINARY(SHL, t);
+    case IR_SHR: IR_BINARY(SHR, t);
+    case IR_SAR: IR_BINARY(SAR, t);
+    case IR_ROL: IR_BINARY(ROL, t);
+    case IR_ROR: IR_BINARY(ROR, t);
+    case IR_EQ: IR_BINARY(EQ, st);
+    case IR_NE: IR_BINARY(NE, st);
+    case IR_LTU: IR_BINARY(LTU, st);
+    case IR_LTS: IR_BINARY(LTS, st);
+    case IR_LEU: IR_BINARY(LEU, st);
+    case IR_LES: IR_BINARY(LES, st);
+    case IR_AND: case IR_OR: case IR_XOR: {
+        if (t < 0) return 0;
+        int h = op->op == IR_AND ? H_AND : op->op == IR_OR ? H_OR : H_XOR; // each followed by its I form
+        if (is_const(b, op->b)) {
+            *out = (IrInterpInsn){.h = (uintptr_t)(h + 1), .d = d, .a = a, .imm = b->ops[op->b].imm};
+            return 2;
+        }
+        *out = (IrInterpInsn){.h = (uintptr_t)h, .d = d, .a = a, .b = bs};
+        return 0;
+    }
+    case IR_ANDN:
+        if (t >= 0) *out = (IrInterpInsn){.h = H_ANDN, .d = d, .a = a, .b = bs};
+        return 0;
+    case IR_NOT: IR_UNARY(NOT, t);
+    case IR_NEG: IR_UNARY(NEG, t);
+    case IR_BSWAP: IR_UNARY(BSWAP, t);
+    case IR_TRUNC: if (st < 0) return 0; IR_UNARY(TRUNC, t);
+    case IR_SEXT:
+        if (t >= 0 && st >= 0) *out = (IrInterpInsn){.h = (uintptr_t)(H_SEXT8 + st), .d = d, .a = a, .imm = ir_mask(ty)};
+        return 0;
+    case IR_ZEXT:
+        if (t >= 0 && st >= 0) *out = (IrInterpInsn){.h = H_MOV, .d = d, .a = a};
+        return 0;
+    case IR_SELECT:
+        if (t >= 0) *out = (IrInterpInsn){.h = H_SELECT, .d = d, .a = a, .b = bs, .c = slot[op->c]};
+        return 0;
+    case IR_PARITY8: *out = (IrInterpInsn){.h = H_PARITY8, .d = d, .a = a}; return 0;
+    case IR_UMULH: *out = (IrInterpInsn){.h = H_UMULH, .d = d, .a = a, .b = bs}; return 0;
+    case IR_SMULH: *out = (IrInterpInsn){.h = H_SMULH, .d = d, .a = a, .b = bs}; return 0;
+    case IR_EXIT_IF: *out = (IrInterpInsn){.h = H_EXIT_IF, .a = a, .c = i}; return 0;
+    case IR_LOAD: case IR_STORE: {
+        IrType mty = op->op == IR_LOAD ? ty : sty;
+        unsigned bytes = ir_type_bytes(mty);
+        int s = ir_size_index(bytes);
+        uint32_t align = (op->aux & IR_MEM_ALIGNED) ? bytes - 1 : 0;
+        if (s < 0 && mty != IR_V128) return 0;
+        if (align && mty != IR_V128) return 0;
+        // The address: base + constant, the constant in imm.
+        uint64_t offset = 0;
+        const IrOp *at = &b->ops[op->a];
+        if (at->op == IR_ADD && at->ty == IR_I64 && is_const(b, at->b)) {
+            *base = at->a;
+            a = slot[at->a];
+            offset = b->ops[at->b].imm;
+        }
+        if (op->op == IR_LOAD)
+            *out = (IrInterpInsn){.h = (uintptr_t)(mty == IR_V128 ? H_LOAD128 : H_LOAD8 + s), .d = d, .a = a,
+                                  .b = align, .c = i, .imm = offset};
+        else
+            *out = (IrInterpInsn){.h = (uintptr_t)(mty == IR_V128 ? H_STORE128 : H_STORE8 + s), .d = align, .a = a,
+                                  .b = bs, .c = i, .imm = offset};
+        return *base != IR_NONE ? 1 : 0;
+    }
+    default: return 0;
+    }
+#undef IR_BINARY
+#undef IR_UNARY
+}
+
+static int grow(void **p, uint32_t *cap, uint32_t need, size_t size) {
+    if (need <= *cap) return 0;
+    uint32_t n = *cap ? *cap : 64;
+    while (n < need) n *= 2;
+    void *grown = realloc(*p, (size_t)n * size);
+    if (!grown) return -1;
+    *p = grown, *cap = n;
+    return 0;
+}
+
+int ir_interp_prepare(IrInterpCode *code, const IrBlock *b) {
+    uint32_t n = b->nops;
+    code->block = b;
+    code->ninsns = 0;
+    code->cold = 0;
+    if (grow((void **)&code->slot, &code->slot_cap, n + 1, sizeof *code->slot)) return -1;
+    uint32_t slots = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        IrType ty = (IrType)b->ops[i].ty;
+        code->slot[i] = slots;
+        if (ty != IR_VOID) slots += ty == IR_V128 ? 2 : 1;
+        if (b->ops[i].flags & IR_OP_COLD) code->cold = 1;
+    }
+    code->nslots = slots ? slots : 1;
+    // Backwards: which operations must run (their value is used, by a cold operation too, or
+    // they act), and which of their operands their form folds away.
+    uint32_t *uses = calloc(n ? n : 1, sizeof *uses);
+    if (!uses) return -1;
+    const IrTerm *t = &b->term;
+    if (t->kind == IR_TERM_BRANCH && t->cond < n) ++uses[t->cond];
+    if (t->kind == IR_TERM_JUMP_IND && t->target < n) ++uses[t->target];
+    uint32_t emitted = 0;
+    for (uint32_t i = n; i-- > 0;) {
+        const IrOp *op = &b->ops[i];
+        if (op->op == IR_NOP || (!uses[i] && !has_effect(op))) {
+            uses[i] = 0;
+            continue;
+        }
+        unsigned folded = 0;
+        IrValue base = IR_NONE;
+        if (!(op->flags & IR_OP_COLD)) {
+            IrInterpInsn insn;
+            folded = form(code, i, &insn, &base);
+            ++emitted;
+        }
+        if (!uses[i]) uses[i] = 1; // what acts runs (marked by a use of its own)
+        const IrValue operands[3] = {op->a, op->b, op->c};
+        for (int k = 0; k < 3; ++k)
+            if (operands[k] != IR_NONE && !(folded & (1u << k))) ++uses[operands[k]];
+        if (base != IR_NONE) ++uses[base];
+    }
+    if (grow((void **)&code->insns, &code->insn_cap, emitted + 1, sizeof *code->insns)) {
+        free(uses);
+        return -1;
+    }
+#if IR_THREADED
+    const void *const *labels;
+    run(NULL, NULL, NULL, NULL, NULL, &labels);
+#define IR_HANDLER(h) ((uintptr_t)labels[h])
+#else
+#define IR_HANDLER(h) ((uintptr_t)(h))
+#endif
+    IrInterpInsn *out = code->insns;
+    for (uint32_t i = 0; i < n; ++i) {
+        const IrOp *op = &b->ops[i];
+        if (!uses[i] || (op->flags & IR_OP_COLD)) continue;
+        IrValue base;
+        form(code, i, out, &base);
+        out->h = IR_HANDLER(out->h);
+        ++out;
+    }
+    free(uses);
+    if (t->kind == IR_TERM_JUMP) *out = (IrInterpInsn){.h = IR_HANDLER(H_JUMP), .a = t->insn, .imm = t->pc};
+    else if (t->kind == IR_TERM_BRANCH) *out = (IrInterpInsn){.h = IR_HANDLER(H_BRANCH), .a = code->slot[t->cond]};
+    else *out = (IrInterpInsn){.h = IR_HANDLER(H_TERM)};
+#undef IR_HANDLER
+    code->ninsns = (uint32_t)(out - code->insns) + 1;
+    return 0;
+}
+
+// As ir.c's: an array of `*cap` elements down to `need` of them, its contents kept.
+static void fit(void **p, uint32_t *cap, uint32_t need, size_t size) {
+    if (!need || need >= *cap) return;
+    void *fitted = realloc(*p, (size_t)need * size);
+    if (fitted) *p = fitted, *cap = need;
+}
+
+void ir_interp_code_fit(IrInterpCode *code) {
+    fit((void **)&code->insns, &code->insn_cap, code->ninsns, sizeof *code->insns);
+    fit((void **)&code->slot, &code->slot_cap, code->block->nops + 1, sizeof *code->slot);
+}
+
+size_t ir_interp_code_bytes(const IrInterpCode *code) {
+    return (size_t)code->insn_cap * sizeof *code->insns + (size_t)code->slot_cap * sizeof *code->slot;
+}
+
+void ir_interp_code_destroy(IrInterpCode *code) {
+    free(code->insns);
+    free(code->slot);
+    memset(code, 0, sizeof *code);
+}
+
+int ir_interp_exec(IrInterp *in, const IrInterpCode *code, void *state, const IrMemory *mem, IrExit *exit) {
+    if (code->nslots > in->capacity && grow((void **)&in->values, &in->capacity, code->nslots, sizeof *in->values))
+        return -1;
+    memset(exit, 0, sizeof *exit);
+    return run(in, code, state, mem, exit, NULL);
+}
+
+int ir_interp_run(IrInterp *in, const IrBlock *b, void *state, const IrMemory *mem, IrExit *exit) {
+    if (ir_interp_prepare(&in->scratch, b)) return -1;
+    return ir_interp_exec(in, &in->scratch, state, mem, exit);
 }
 
 void ir_interp_abandon(const IrInterp *in, const IrBlock *b, void *state, int fault, uint64_t addr, IrExit *exit) {
@@ -356,5 +1002,7 @@ void ir_interp_abandon(const IrInterp *in, const IrBlock *b, void *state, int fa
     exit->insn = insn;
     exit->info = addr;
     exit->pc = b->insn_pc[insn];
+    const IrInterpCode *code = in->running;
+    if (code && code->block == b && code->cold && in->at < b->nops) recover(code, in->values, state, in->at);
     set_pc(b, state, exit->pc);
 }

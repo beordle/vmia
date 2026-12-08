@@ -124,6 +124,7 @@ enum {
     X86_HELPER_SSE = 5,
     X86_HELPER_X87 = 6,
     X86_HELPER_X87_STORE = 7,
+    X86_HELPER_SSE_EXACT = 8,
     X86_HELPER_COUNT
 };
 extern const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT];

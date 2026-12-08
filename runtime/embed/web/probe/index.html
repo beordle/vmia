@@ -1,0 +1,33 @@
+<!-- The probe: which WebAssembly calls a browser dies on (runtime/refactor/39-aot.md, section 10.7). build_web.sh puts it at probe/ beside the page; ?reset starts over. -->
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>wasm probe</title><body style="font:14px monospace;background:#111;color:#ddd;white-space:pre-wrap"><div id="out"></div>
+<script type="module">
+// Which WebAssembly feature this browser dies on: each test is written down before it runs, so a
+// visit after a crash says which one it was.
+const out = document.getElementById('out');
+const say = (text, color = '#ddd') => { const d = document.createElement('div'); d.textContent = text; d.style.color = color; out.append(d); };
+const KEY = 'vmia.probe.2';
+if (location.search.includes('reset')) localStorage.removeItem(KEY);
+// Each test's result by where it ran: ok, threw, or died (the page was reloaded while it ran).
+const state = JSON.parse(localStorage.getItem(KEY) || 'null') ?? {running: null, results: {}};
+const save = () => localStorage.setItem(KEY, JSON.stringify(state));
+if (state.running) { state.results[state.running] = 'DIED (the page was reloaded)'; state.running = null; save(); }
+say(navigator.userAgent, '#888');
+const color = r => r.startsWith('ok') ? '#6c6' : r.startsWith('DIED') ? '#fc0' : '#f66';
+const show = (key, r) => say(`${key}: ${r}`, color(r));
+for (const [key, r] of Object.entries(state.results)) show(key, r);
+import {run} from './probe.mjs';
+const report = where => r => {
+  if (r.running) { state.running = `${where}: ${r.running}`; save(); say(`… ${state.running}`, '#888'); return; }
+  const key = `${where}: ${r.ok ?? r.threw}`;
+  state.results[key] = r.ok ? `ok (${r.rounds} rounds)` : `threw ${r.error}`;
+  state.running = null; save(); show(key, state.results[key]);
+};
+const done = where => Object.keys(state.results).filter(k => k.startsWith(where + ': ')).map(k => k.slice(where.length + 2));
+await new Promise(r => setTimeout(r, 300));
+const worker = new Worker('worker.mjs', {type: 'module'});
+worker.onerror = e => say(`worker error: ${e.message}`, '#f66');
+await new Promise(resolve => { worker.onmessage = ({data}) => data.done ? resolve() : report('worker')(data); worker.postMessage(done('worker')); });
+await run(report('page'), name => done('page').includes(name));
+say('all done. ?reset starts over', '#6c6');
+</script>

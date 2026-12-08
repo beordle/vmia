@@ -504,7 +504,7 @@ int windows_snapshot_restore_memory(const WindowsSnapshotView *view, GuestMemory
                     free(copy);
                     return -1;
                 }
-                memcpy(guest_memory_data(memory, region.start.value + record[0]), runs + at, (size_t)record[1]);
+                guest_memory_write(memory, region.start.value + record[0], runs + at, (size_t)record[1]);
                 at += (size_t)record[1];
                 if (windows_commit(memory, region.start.value + record[0], record[1], protection(region.permissions))) {
                     free(copy);

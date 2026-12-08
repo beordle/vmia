@@ -9,17 +9,17 @@
 void kernel_builtin_set_machine(KernelBuiltinMounts *vfs, GuestMachine machine) { vfs->proc.machine = machine; }
 
 void kernel_builtin_init(KernelBuiltinMounts *vfs, GuestMachine machine, unsigned mount_flags,
-                         const GuestMemory *memory, GuestFdTable *files,
+                         struct Instance *instance, const GuestMemory *memory, GuestFdTable *files,
                          int64_t (*get_pid)(void), int64_t (*get_ppid)(void)) {
     memset(vfs, 0, sizeof(*vfs));
     kernel_procfs_init(&vfs->proc, machine, memory, files, get_pid, get_ppid);
     vfs->dev = (KernelDevFs){.files = files, .pseudo_terminals = (mount_flags & KERNEL_BUILTIN_PTS) != 0};
-    if ((mount_flags & KERNEL_BUILTIN_TMP) && kernel_tmpfs_attach(&vfs->tmp, NULL, "/tmp"))
+    if ((mount_flags & KERNEL_BUILTIN_TMP) && kernel_tmpfs_attach(&vfs->tmp, instance, "/tmp"))
         mount_flags &= ~(unsigned)KERNEL_BUILTIN_TMP;
-    if ((mount_flags & KERNEL_BUILTIN_UDEV) && kernel_tmpfs_attach(&vfs->udev, NULL, "/run/udev"))
+    if ((mount_flags & KERNEL_BUILTIN_UDEV) && kernel_tmpfs_attach(&vfs->udev, instance, "/run/udev"))
         mount_flags &= ~(unsigned)KERNEL_BUILTIN_UDEV;
     // Every worker has /dev/shm, where POSIX shared memory (shm_open) lives.
-    vfs->shm_mounted = (mount_flags & KERNEL_BUILTIN_DEV) && !kernel_tmpfs_attach(&vfs->shm, NULL, "/dev/shm");
+    vfs->shm_mounted = (mount_flags & KERNEL_BUILTIN_DEV) && !kernel_tmpfs_attach(&vfs->shm, instance, "/dev/shm");
     vfs->mount_flags = mount_flags;
     vfs->etc = (KernelMount){.prefix = "/etc", .ops = &kernel_etc_defaults_ops, .flags = KERNEL_MOUNT_READ_ONLY};
 }

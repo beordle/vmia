@@ -55,7 +55,154 @@
 
 ## 4. 地址空间：第四个提供者
 
-### 4.1 每个进程一块 wasm 内存，默认恒等映射
+### 4.0 现在：分页窗口（已做）
+
+一块 wasm 内存，所有进程共用；每个进程的地址空间是一个**分页窗口**（`arch/window.h` 的第三种窗口，线性、分块之外），
+guest 地址空间 4 GiB（`WASM_SPACE_BYTES`），按 64 KiB 的块（一个 wasm 页，`WASM_CHUNK_SHIFT`）放在模块内存里任意
+位置。第 4.1 到 4.4 节是走到这里之前的设计，与这里不同处以这里为准（不是每进程一块内存，也没有"两档"：只有一档，
+读写都检查）。
+
+**表**（`core/mm/guest_paged.{h,c}`，与宿主无关；宿主只管块本身：复制、引用计数、清零，`GuestPagedHost`）：
+
+| 表 | 每项 | 谁读 |
+| --- | --- | --- |
+| `slot[c]` | 块 c 在宿主上的地址（没写过的匿名内存是公共的零块），没有映射时 0 | core（`guest_window_host`，经 `guest_memory_*`） |
+| `load[c]` | 块里每页都可读时等于 `slot[c]`，否则 0 | 解释器、翻译出的代码的读 |
+| `store[c]` | 块里每页都可读写、且块是这个进程独有时等于 `slot[c]`，否则 0 | 写，以及原子的读改写 |
+| `pages[g >> 12]` | 每 4 KiB 页的 `MAPPED`、`READ`、`WRITE`，块不是独有时加 `COPY` | 中路（`guest_window_paged_access`） |
+
+所以**权限不花快路径的钱**：一次访问读哪张表就是它要的权限。快路径是"查表、项非 0、不出块"；否则到中路，按页查
+（块里各页权限不同，比如 glibc 线程栈的 guard 页、只读页旁边的可写页）；中路也不行就到宿主的回调，由区域表决定是
+`MAPERR`（没有映射）还是 `ACCERR`（有映射、不许这样访问），给出精确的 SIGSEGV。块里一页都没有映射时块还给宿主；
+`PROT_NONE` 的页留着块和字节（Linux 也留着）。所有表在什么都没映射时全是 0，所以结束的进程的表原样给下一个进程
+（每个进程 1.75 MiB：三张 65536 项的指针表加 1 MiB 的页表）。
+
+**按需分配和写时复制**（同一个机制，像 Linux 的页表）：
+- 映射匿名内存不拿块：`slot` 指向整个模块共用的一块**零块**（`GuestPagedHost.zero`，从来不写），`load` 也指向它，
+  `store` 为 0，页带 `COPY`。只读不写的内存不占内存。
+- 第一次写落到慢路径：解释器的回调、AOT 的导入 `vmia.access`（worker 在这里直接复制，再返回地址，不离开 AOT 的
+  代码）、core 自己的写（`guest_memory_prefix` 带 `GUEST_WRITE` 时、`guest_memory_write`/`_fill`、`guest_memory_own`）
+  都先 `guest_paged_own`：块不是独有就复制一块（零块的"复制"是拿一块干净的），再填表。
+- fork 不复制内容（`MmHost.copy`，`guest_paged_fork`）：子进程的 `slot` 指父进程的块，块的引用计数加一，两边的
+  `store` 都置 0；谁先写谁复制。剩下最后一个持有者时不再复制，下次写只是把 `store` 填回来。子进程在同一块里还有
+  别的映射（比如 `MADV_WIPEONFORK` 的页）时，那一块退回到复制那一段。
+- `MADV_DONTNEED` 盖住整块就换回零块、还掉原来的块；只盖一部分就清那几页。映射零页也一样。
+- 文件映射：镜像里的文件（`kernel_imagefs_contents`，字节在实例的整个生命期里不动也不变，`MmSource.lasting`）
+  映射时，映射整块盖住、又整块在文件里的块直接**借**文件的字节（`guest_paged_borrow`：`slot` 就是文件字节的地址，
+  `load` 指向它，带 `COPY`），第一次写才复制成自己的块；头尾不满一块的部分、文件末尾那块、以及不是镜像里的文件
+  （上层的文件，读进一份临时副本）照旧映射时拷。宿主借出去的字节不是块：`is_chunk` 位图区分，`shared` 对它为真，
+  `hold`/`give` 不碰它，`copy` 整块复制。fork 照样共享借来的 `slot`。
+- 程序装载也走这条路（`core/task/image.c` 的 `fill_in_place`，宿主声明 `MmHost.reads_in_place`）：镜像里的程序按段
+  逐页映射（`map_segments`），没写过的页是文件本身，所有跑同一个程序的进程共用一份；以前每次 exec 都把 busybox 和
+  ld-musl 拷一遍。其他宿主不声明，照旧。
+- 共享匿名内存（`MAP_SHARED | MAP_ANONYMOUS`）：页带 `guest_paged` 自己的 `SHARED` 位（读的一方看不到），这样的块
+  映射时就拿（不是零块），不写时复制，`store` 直接给出；fork 时子进程持有同一批块（`MmHost.share`，
+  `guest_paged_share`），谁写对方都看得到。以前当私有内存，fork 时 `share` 为空，fork 直接失败（`ENOSYS`）。
+- mremap（`MmHost.move`，`guest_paged_move`）：一块里只有这个映射、搬到块里同一位置时，整块挪 `slot`，不拷字节；
+  否则拷那一段。以前一律映射新地址、整段拷贝、再取消旧的。共享内存也能搬了（以前 `ENOMEM`）。
+- 块的粒度是 64 KiB、Linux 是一页：一块里既有共享内存又有别的映射时（只有 `MAP_FIXED`、`MREMAP_FIXED` 会这样放，
+  布局本来给共享内存整 64 KiB），按页做，和 Linux 一样（`core/mm/guest_paged_apart.[ch]`，"分出去的页"）。规则是
+  **一块的 `slot` 只放一种内存**：放了别的内存的块里，共享内存的页带 `GUEST_WINDOW_PAGE_APART`，字节在它自己的共享块
+  里（每页 `hold` 一次那个块），地址记在窗口自己的一张按页号排好的表里，读的一方经 `GuestWindow.apart` 拿到；这种块的
+  `load`/`store` 是 0，所以解释器和 AOT 代码对这一块的每次访存都走页（`guest_window_paged_host`；跨两页、其中有分出去
+  的页时走 core 的逐段读写）。几个入口：在别的进程也持有的共享内存上映射一部分私有内存（其余共享页分出去，
+  `guest_paged_apart_out`）、往有私有页的块里映射共享内存（新的共享块，分出去，`guest_paged_apart_new`）、fork 时把共享
+  内存 share 进还有别的映射的块（`guest_paged_apart_take`）、把共享内存搬到块里另一个位置（新位置的页分出去，指向原来
+  的字节；旧位置变成普通私有内存，随后取消映射）。代价只落在这种块上：每次访存多一次查页（AOT 代码退回解释器那条
+  路），这种页另占一个整块；没有分出去的页时表不存在、不占内存。以前这些情况一律拒绝（`ENOMEM`），而且 fork 时在
+  同一个 `slot` 里有私有页和共享页的块会把私有页也当成共享（`settle` 看到 `SHARED` 就不再写时复制），现在私有页照样
+  写时复制。`tests/linux/mixed_chunks.c`（检查 V，解释器和 AOT 两种方式）：共享内存 `MAP_FIXED` 进私有块再 fork、fork
+  后在子进程持有的共享内存上 `MAP_FIXED` 一页私有、别的进程持有的共享内存 `MREMAP_FIXED` 到私有块中间、跨私有页和
+  共享页边界的 8 字节写和 `memcpy`、两层 fork 加周围的 munmap 和 mprotect，与原生逐行相同；以前第 1 行就不同，第 2 个
+  用例挂住。
+- 没有内存给复制时：系统调用的写返回 `EFAULT`，guest 指令得到 `SIGBUS`（Linux 在这里是 OOM killer）；只有
+  core 不检查就写的地方（装载程序的段等）会结束整个模块，并在 stderr 说明。
+
+**块池**（`host/wasm/memory.c`）：块从 `memory.grow` 一次长 16 块（1 MiB，浏览器里长内存慢），还回来的进空闲栈，下次
+复制直接用。每块 16 位的"脏"位（哪几页可能不是零：独有的块里 guest 可写的页、宿主写过的页）：拿一块干净的只清脏页，
+复制只拷对方的脏页，所以浏览器算的跟着 guest 真正写过的页走。每块一个持有者计数。
+
+**core 的访问收口**：一段 guest 地址在宿主上可能分几段，所以 core 不再拿一个指针当整段用。`guest_memory_prefix`
+只管权限；拷贝按段走（`guest_memory_read`、`_write`、`_fill`、`guest_copy_in/out/string`）；只在整段在宿主上连续时
+`guest_memory_span` 才给指针（futex、epoll 等就地读写一个字的地方）。原来的"截到第一段"的语义留给宿主和引擎用，
+名字说清楚（`guest_memory_piece_prefix`），它们的窗口只有线性和分块，与原来逐字节相同。socket 的 sendmsg/recvmsg、
+ifreq、mremap、ELF 装载（`ImageSink`）、初始栈（`guest_initial_stack_in`，在宿主上建好再分段写）都按段改了。
+
+**翻译出的代码**（`arch/ir/wasm.c`，`IR_WASM_ABI` 3；4 是 iOS 的修正，39-aot.md 10.7 节）：上下文（`IrWasmContext`）带 `load`、`store` 两张表的地址。
+每次访问：`slot = table[(u32)a >> 16]`，`slot` 非 0、`a` 没有 32 位以上、（多于一字节时）不出块就是 `slot + (a & 0xffff)`；
+否则调导入的 `vmia.access`（`ir_wasm_access`，即中路），0 就以 `IR_EXIT_FAULT` 离开，worker 把出错的那一片交给解释器
+重做（`AOT_INTERPRET`），由解释器的回调决定是哪种错。解释器（`IrMemory.paged`）走同样的三层。
+
+**验证**：`tests/linux/page_protection.c`（检查 V 在解释器和 AOT 两种方式下跑，与原生对比）：读写空指针、只读页、
+`PROT_NONE`、改回后内容还在、从中间 munmap 一页、guard 页、fork 的副本、300 KiB 的管道读写和 `getrandom`（跨好几个
+不连续的块）。旧的线性窗口在其中 6 行与原生不同（空指针读写不出错、只读页可写、`PROT_NONE` 可读、取消映射的页可读、
+guard 页可写），现在全部一致。`tests/core/test_guest_paged.c`（表、混合块、跨块拷贝、还块、ENOMEM、分出去的页、清空后全零）；
+`test_ir_diff` 加了分页窗口一种模式（块 8 KiB，随机的权限），`tests/wasm/ir_diff.sh` 的两边都用分页窗口，0 个不同。
+
+**实测**（Node 22，x86-64 Linux 容器，旧新交替 3 轮取中位数；"线性"是模块内存的长度，"非零"是其中不是零的 MiB，
+即浏览器实际算的）：
+
+负载：`loop` 是 shell 数到 20000，`md5` 是三次 `md5sum /bin/busybox`，`par` 是 8 个并发子 shell 各数到 2000，`ls` 是
+`ls -la /bin /lib /etc | wc -l`。
+
+| 负载 | 方式 | 时间，旧 → 新（比值） | 线性 MiB | 非零 MiB |
+| --- | --- | --- | --- | --- |
+| loop | 解释器 | 7.17 → 7.00 s（0.98） | 261 → 144 | 24.3 → 24.3 |
+| loop | AOT | 3.40 → 4.21 s（1.24） | 253 → 137 | 16.5 → 16.5 |
+| md5 | 解释器 | 0.48 → 0.45 s（0.94） | 263 → 147 | 24.4 → 24.5 |
+| md5 | AOT | 0.29 → 0.26 s（0.91） | 256 → 140 | 14.8 → 15.0 |
+| par | 解释器 | 7.17 → 6.78 s（0.94） | 1287 → 238 | 37.7 → 37.8 |
+| par | AOT | 3.53 → 3.95 s（1.12） | 1279 → 230 | 29.6 → 29.6 |
+| ls | 解释器 | 0.46 → 0.34 s（0.74） | 521 → 171 | 31.6 → 31.7 |
+| ls | AOT | 0.52 → 0.31 s（0.61） | 512 → 162 | 20.3 → 20.5 |
+
+AOT 的计算密集负载慢了：每次访存多一次查表（原来是比较一次界再加基址）。之后去掉了单字节访问的越块比较，再交替
+跑两轮，`loop` 的 AOT 是 3.52 → 4.16 s（1.18）。`ls`、`md5` 快了，主要因为 exec 和映射不再整块清零 128 MiB 窗口里
+碰过的页。省下 AOT 这部分的办法是块内按基址寄存器缓存查表的结果（同一块里经 `rsp` 的访问只查一次），没有做。
+
+线性内存不再按"每个进程一个 128 MiB 的窗口"长：8 个并发子 shell 从 1.28 GiB 降到 238 MiB，同时活着的进程数不再受
+4 GiB / 128 MiB 限制。非零页几乎不变：这一步块在映射时就拿（下面的按需分配和写时复制改了这一点）。
+
+**按需分配和写时复制之后的实测**（同一台机器，三个版本交替 3 轮取中位数：线性窗口 / 映射时拿块的分页窗口 /
+按需加写时复制；"线性/非零" MiB）：
+
+| 负载 | 方式 | 线性窗口 | 映射时拿块 | 按需 + 写时复制 |
+| --- | --- | --- | --- | --- |
+| 8 个并发子 shell | 解释器 | 7.39 s，1287/37.7 | 6.63 s，238/37.8 | 6.77 s，156/**28.2** |
+| 8 个并发子 shell | AOT | 3.68 s，1279/29.6 | 3.98 s，230/29.6 | 3.88 s，148/**20.1** |
+| 40 次 `ls /`（fork+exec） | 解释器 | 0.80 s，397/30.0 | 0.64 s，165/30.2 | **0.53 s**，149/30.0 |
+| 40 次 `ls /` | AOT | 0.62 s，386/18.2 | 0.52 s，153/18.3 | **0.43 s**，139/18.3 |
+| shell 数到 20000 | AOT | 3.55 s，253/16.5 | 3.98 s，137/16.5 | 4.28 s，129/16.5 |
+| `tests/linux/lazy_memory`（映射 1 GiB、预留 2 GiB） | 解释器 | | 3.75 s，2180/19.3 | 1.65 s，**130/10.9** |
+
+并发进程的非零内存少了约三分之一（子 shell 不再各有一份父进程内存的副本）；fork 多的负载快了 17%（不再复制）；
+大映射、大预留不再撑大模块内存。单个进程的非零页基本不变：它主要是模块自己的堆（块缓存、镜像），不是 guest 内存。
+shell 循环的 AOT 在三轮里 3.6 到 4.7 s 之间跳，按需分配不改快路径，这里的差别没有超出这个范围。
+
+**文件借用、共享内存和 mremap 之后的实测**（Node 22，同一台 x86-64 Linux 容器，新旧交替 3 轮，三轮的内存数字完全
+相同；"线性/非零" MiB，非零是结束时模块内存里不是零的部分，块池里还回来的块的内容也算在内，所以接近峰值）：
+
+| 负载 | 之前 | 之后 | 时间 |
+| --- | --- | --- | --- |
+| 12 个后台 `sleep 1` 加 7 个进程的管道（`cat /bin/busybox \| cat ... \| md5sum`） | 208/55.1 | 185/**31.4** | 1.31 → 1.33 s |
+| `apk info \| wc -l`（apk 映射 libcrypto 等库） | 159/42.1 | 152/**35.1** | 0.53 → 0.53 s |
+| 40 次 `ls /` | 149/30.0 | 146/27.7 | 0.48 → 0.48 s |
+
+省下的主要是每个同时活着的进程不再各有一份 busybox 和 ld-musl 的代码（装载借用），以及库的只读部分。线性内存里
+剩下的大头是从来没碰过的页（浏览器不为它付物理内存）。`tests/linux/lazy_memory.c` 加了：`MREMAP_FIXED` 到块里另一个
+位置、`MREMAP_DONTUNMAP`、共享匿名内存跨两层 fork、`MADV_DONTNEED` 后内容还在、搬走后仍共享、一个 1 MiB 多的镜像
+文件私有映射（文件的字节、写了是自己的、fork 里是父进程的、从一页处映射）；之前在 wasm 上共享内存那几行与原生不同
+（后一行搬家时直接崩溃），现在逐行相同。
+
+**还没做**（按顺序）：
+1. **换出到 OPFS 或 IndexedDB**：块池满了时把冷块写出去，`slot` 置 0；访问时读回。这只能压住峰值，wasm 内存只增
+   不减，已经长出来的不会还给浏览器。
+2. **私有文件映射 `MADV_DONTNEED` 后读回文件的字节**：今天读回零（宿主不记得映射的是哪个文件）；Linux 是文件的字节。
+   借用的块可以直接再借一次，需要宿主记下映射的来源。
+3. **共享文件映射**（`MAP_SHARED` 一个文件，包括 System V 共享内存的 `shmat`）：今天拒绝（`ENODEV`）。tmpfs 的文件
+   可以用同样的共享块实现。
+
+### 4.1 每个进程一块 wasm 内存，默认恒等映射（设计，第 4.0 节是做成的样子）
 
 22 第 2.1 节的地址空间提供者有三种：(a) 每进程一个宿主进程；(b) 共用宿主进程的窗口；(c) hypervisor 页表。本文加第四种：
 
@@ -120,6 +267,40 @@ wasm 没有 `mprotect`。恒等映射还带来两个额外的问题：地址 0 �
 
 V8 用 `mprotect` 在可写和可执行之间切换代码页，这给了作废翻译的明确时机。原生 vmia 已经在跑 Bun（JavaScriptCore，`perf-jsc.md`）和 Electron（26-shared-images 开头）。
 
+### 4.5.1 页：只增不减的内存里怎么申请和复用（已做）
+
+wasm 内存只有 `memory.grow`，没有退还：一页被碰过，浏览器就一直算它，直到页面关掉。iOS（Safari、微信里的
+WKWebView）按页面碰过的内存结束页面（"此网页已刷新，因为出现问题"）。所以在 wasm 上，**成本是同一时刻碰过的页**，
+不是映射了多少、也不是线性内存有多长（V8 里长出来没碰的页不算 RSS；JSC 应当一样，没在 iOS 上验证）。
+
+这一节写的是第 4.0 节之前的线性窗口：一块内存里每个进程一个 128 MiB 的窗口
+（`host/wasm/memory.h`）。在这个模型里，申请和复用是这样的：
+
+- **申请：不碰就不花钱。**新的页从 `memory.grow` 拿（`wasm_memory_fresh`），保证是零，不再 `calloc`（它会把整块
+  写一遍零）。实例的共享状态（`KernelInstanceShared`）就是这样拿的："全零即为空"本来就是它的约定（`instance.h`）。
+- **复用：一个逻辑页池。**结束的进程的窗口不还给 malloc，而是进窗口池，下一个进程直接拿，连同每页"是不是零"的位图
+  （`WasmSpace.zero`）。映射零页时只清零不是零的页；fork 只复制不是零的页（`MmHost.untouched`，判据就是内容全零：
+  孩子的映射在那里本来就是零）。浏览器算的，跟着 guest 真正写过的页走。
+- **池子按宿主定大小**（`host/<os>/host_instance_limits.h`）：原生宿主的共享内存是碰到才提交，pipe、socket 数据
+  的池子按 Linux 的量给；wasm 上它们是线性内存的一部分，给一个人用的 shell 的量（pipe 16 MiB 等）。满了就是 Linux
+  自己的资源用尽时的行为（`ENOBUFS`、pipe 写等待）。
+
+实测（Node 22，x86-64 Linux，进程 RSS；Node 自己空载 36 MiB）：`busybox true` 416 → 111 MiB，六次 `ls / | wc -l`
+482 → 159 MiB，`md5sum /bin/busybox` 418 → 105 MiB。降下来的主要是实例共享状态不再被 `calloc` 整块写零（314 MiB，
+其中 pipe 池 128 MiB、loopback/unix 数据 80 MiB、wasm 用不到的共享翻译索引 32 MiB）。
+
+- **长住的堆也要有上限**：堆里留得最多的是解释器的块缓存（每块几 KiB：IR 和它的准备形式）。块只留它填满的数组
+  （`ir_block_fit`），缓存有字节预算（按代淘汰），并且整个模块的进程共用一个（16 MiB；37-ir.md 的"块缓存"）：原来每个进程各提升一遍同样的
+  busybox，8 个并发子 shell 时块就占了 83 MiB，现在非零页 121 → 47 MiB。`sh -l -c 'ls / | wc -l'` 堆峰值时存活的
+  45.1 → 29.0 MiB；apk 跑完线性内存的非零页 101 → 44 MiB。另外两处不再整块写：exec 读镜像里的程序时直接看镜像里的字节
+  （imagefs 的 `KernelFileOps.view`，原来每次 exec 复制一份 busybox），内置的 tmpfs（`/tmp`、`/dev/shm`）初始化时就挂在
+  实例的共享存储上（`kernel_builtin_init` 的 `instance`），不再先 `calloc` 一个私有存储再丢掉。
+
+**没做到的是真正的退还**：碰过的页留在窗口里，只能给下一个进程用；同时活着的进程多，窗口就多（每个 128 MiB 地址，
+碰过多少算多少）。真正的退还要第 4.1 节的形状：每个进程一块自己的 `WebAssembly.Memory`，进程结束整块丢掉，浏览器
+回收；加上第 4.4 节的软件页保护，guest 页经表映射到池里任意一页，munmap 和 `MADV_DONTNEED` 才能把页还回池子，
+fork 才能写时复制。那一步要改翻译出的代码的访存（multi-memory 或查表），是这里之后的方向。
+
 ### 4.6 编译成 wasm 的 guest 库（不在本期）
 
 把 Wine、Mesa、Xwayland 直接编译成 wasm，只翻译 Windows 程序自己的代码。这是性能上最大的杠杆，前提有两个：
@@ -153,7 +334,7 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
        └─ 离线层：IR → C → clang → wasm（或 x86），按内容做键放进翻译缓存（以后）
 ```
 
-翻译器只负责语义正确、插入检查点和状态还原的信息；寄存器分配和指令选择交给浏览器的 wasm JIT。它在 `arch/ir/wasm.{h,c}`（IR 的 wasm 后端，不认识 x86 也不认识宿主），遵守同一份窗口契约。离线做的（AOT）和运行时做的是同一个后端、同一个存储和键，只是"什么时候"不同：[39-aot.md](39-aot.md)。
+翻译器只负责语义正确、插入检查点和状态还原的信息；寄存器分配和指令选择交给浏览器的 wasm JIT。它在 `arch/ir/wasm.{h,c}`（IR 的 wasm 后端，不认识 x86 也不认识宿主），遵守同一份窗口契约。离线做的（AOT）和运行时做的是同一个后端、同一个存储和键，只是"什么时候"不同：[39-aot.md](39-aot.md)。浏览器里第二个来源已经有了：页面用编进 `vmia.wasm` 的同一个翻译器，在另一个 Worker 里翻译解释器跑过的块，存进 IndexedDB，跑着的实例当场接上（39 第 10 节）。
 
 ### 5.2 翻译出的代码长什么样
 
@@ -280,7 +461,7 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 
 **规则。**
 
-- **谁可以停下**：知道"这个调用还什么都没做"的地方开窗口（`kernel_park_open`）。今天开的是 `read`、`write`、`readv`、`writev`、`poll`、`ppoll`、`select`、`pselect6`、`epoll_wait`、`epoll_pwait`、`epoll_pwait2`、`open`、`flock`、`fcntl` 的 `F_SETLKW`/`F_OFD_SETLKW`、`wait4`、`waitid`、futex 的 `FUTEX_WAIT`/`FUTEX_WAIT_BITSET`（私有的和共享的），System V 的 `msgsnd`、`msgrcv`、`semop`、`semtimedop`，套接字的 `connect`、`accept`、`accept4`、`sendto`、`recvfrom`、`sendmsg`、`recvmsg`、`sendmmsg`、`recvmmsg`，`truncate`（只在等租约时），`nanosleep`、`clock_nanosleep`，`sigsuspend`、`pause`、`rt_sigtimedwait`，以及 `execve`（只在等其他线程结束时停下，`35-exec-phases.md`）（`core/syscall.c`、`core/fd/sys_file.c`）。窗口外的等待照旧原地睡（第 7.2 节的清单）。
+- **谁可以停下**：知道"这个调用还什么都没做"的地方开窗口（`kernel_park_open`）。今天开的是 `read`、`write`、`readv`、`writev`、`poll`、`ppoll`、`select`、`pselect6`、`epoll_wait`、`epoll_pwait`、`epoll_pwait2`、`open`、`flock`、`fcntl` 的 `F_SETLKW`/`F_OFD_SETLKW`、`wait4`、`waitid`、futex 的 `FUTEX_WAIT`/`FUTEX_WAIT_BITSET`（私有的和共享的），System V 的 `msgsnd`、`msgrcv`、`semop`、`semtimedop`，套接字的 `connect`、`accept`、`accept4`、`sendto`、`recvfrom`、`sendmsg`、`recvmsg`、`sendmmsg`、`recvmmsg`，`truncate`（只在等租约时），`nanosleep`、`clock_nanosleep`，`sendfile`（写进管道或终端要等空间时，带着已拷的进度），`sigsuspend`、`pause`、`rt_sigtimedwait`，以及 `execve`（只在等其他线程结束时停下，`35-exec-phases.md`）（`core/syscall.c`、`core/fd/sys_file.c`）。窗口外的等待照旧原地睡（第 7.2 节的清单）。
 - **停下**：调用把 waiter 直接建在线程的记录里（`kernel_park_reserve`），挂上队列，再看一次，仍然要等就 `kernel_park_hold` 返回 `KERNEL_PARK`。这时如果有能处理的信号就不停下，直接返回 `-EINTR`。
 - **分发器**（`run_call`）：放掉锁，`kernel_park_wait` 等（有宿主资源时经 `wait_native`），重新拿锁，`kernel_park_settle` 摘下 waiter、放掉它们保持的文件，**无论被什么唤醒都整条重做**。信号、超时、已做的部分都由调用自己在重做时判断，和 Linux 的 `-ERESTARTSYS` 一样。宿主能否阻塞的分叉只在这里（第 6 节）：M:1 下不调 `kernel_park_wait`，而是放掉锁、带着 `KERNEL_PARK` 返回给调度器，之后再调同一个系统调用时由 `kernel_park_resume` settle 再重做（`36-scheduler.md`）。在 `KERNEL_LOCKS_HOST` 的宿主上（macOS、Windows ARM64），宿主自己在整个调用期间拿着进程锁，分发器不跟踪它；停下的等待经 `kernel_block_call_begin` 用 `KernelLocks.host` 放开它，醒来再拿回。字等待例外：宿主的字等待（`KernelProcessTableHost.wait`）本来就自己放开宿主持有的东西。
 - **futex：重做看 waiter，不看字**（`core/event/futex.c`）。唤醒可能发生在字还没变的时候（`FUTEX_WAKE` 不要求改字），所以停下的 waiter 放在堆上、留在桶里，由记录保管（`kernel_park_keep`）；唤醒方照旧把它标成 woken 并发信号给记录的 blocker。重做时取回它，看 woken、截止时间和中断，而不是再比一次字。`FUTEX_REQUEUE` 移走它也照样找得到。fork 后子进程的表重置，`epoch` 加一：子进程放掉父进程其他线程的 waiter 时不会去摘一个已经不存在的队列。共享 futex（`shared_wait`）同理：实例共享表里的记录留在桶里，进程本地的 `ParkedShared` 由 park 保管，带着记录、记录唤醒点的 watch、截止时间和认领它的进程；重做时看记录是否 woken。表满没有记录时最多停 1 ms，重做当作被唤醒（调用方再看字），与睡着的路径一样。fork 子进程放掉父进程其他线程的停下等待时，只放 watch 和堆上的块，不碰实例里的记录（记录属于父进程）。Linux worker 的 futex 交给宿主内核，不走这里；core 的两条路径由 `tests/core/test_futex.c`（唤醒而字不变、REQUEUE 后唤醒、信号、超时、宿主锁）和 `tests/core/test_shared_futex.c`（跨进程唤醒、超时、信号、表满）的停下用例覆盖。
@@ -341,7 +522,7 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 
 ### 8.3 网络
 
-- **出网**：`core/net` 已有 SOCKS5 和 HTTP CONNECT 的握手状态机（`core/net/tunnel.h`，"Pure: no host calls"），今天由 broker 经宿主 socket 连代理（`core/net/dialer.h`）。浏览器里把这条连接换成连中继的 WebSocket，中继再转成 SOCKS5。中继是任何人都能部署的小服务。
+- **出网：已做，经 Wisp 中继**（40-wisp.md）。`--egress wss://RELAY/` 是 egress 的又一种代理（`KERNEL_PROXY_WISP`）：guest 的 TCP 连接是中继上的 Wisp 流，宿主原语 `KernelHostNet.connect_relay`，`host/wasm/host_net.c` 经导入 `vmia.net_*` 交给嵌入方（`embed/js/net.mjs`，`embed/wisp/client.mjs`）。DNS 默认 `remote:8.8.8.8/tcp`，经中继的 TCP。中继有 Node 的（`embed/wisp/server.mjs`）和 Cloudflare Worker 的（`embed/wisp/cloudflare/`）；页面用 `?wisp=` 打开。UDP（DNS 以外）没有，Wisp v1 没有半关闭。
 - **外部连进来**：中继代表实例开一个公网端口或子域名，外部连接作为子流经同一条 WebSocket 送进来，在 guest 看来就是 `accept` 到一个连接。相当于把 `-p` 端口发布（`KERNEL_LOOPBACK_PUBLISH`）的目标从宿主端口换成中继。页面自己访问 guest 里的服务，也可以由 Service Worker 拦截请求转进去（未验证）。
 - **回环已经在 core 里**（38-loopback.md）：guest 进程之间的 TCP 和 UDP 走实例自己的本地传输（`core/net/transport.h`，和 Unix socket 同一套，14-unix-sockets），名字是实例的名字表，不用宿主 socket。宿主 socket 只剩外面的流量、网关和发布端口的宿主一侧；浏览器里这三样换成中继（上两条）。`socket(AF_INET)` 今天仍会建一个宿主 socket 备用（`host/wasm/host_net.c` 是空网络，建得出来），以后可以等第一次往外发时再建。wasm worker 有实例的名字表和传输（`kernel_local_instance_init`），但还没有在 `vmia.wasm` 里跑过回环的测试。
 
@@ -402,7 +583,7 @@ errno 这一层挡住了后面所有的错误。
 | **M0** | `core/` 编译成 wasm32：最小的 `host/wasm`（锁、时钟）；逐层清掉 32 位问题 | `core/` 除 `socket.c` 外全部编译通过（第 12 节）。完成 |
 | **M1** | 阻塞改成"停下、之后重做"，先在 Linux 原生的 1:1 模型里（第 7.4 节第 1 步），**从 pipe 的读写（重试型）切入**打通机制，再逐类推进；core 访问 guest 内存收口到访问函数（第 4.3 节） | 原生的全部检查照样通过。这一步对单进程的 iOS 方案（22）同样有用 |
 | **M2** | x86-64 前端、IR 和解释器（`x86-64-v2` 加 x87），组成 `vmia.wasm`，先在 Node 里跑；M:1 执行上下文；预载的 rootfs | 随机指令差分测试和原生逐条一致；`busybox sh -c 'ls / \| wc -l'` 的输出和原生一致。进行中：IR、前端（`x86-64-v2` 加 x87，除 MMX、`PCMPxSTRx`、`XSAVE`）和解释器已做，差分测试一致；解释器作为 Linux worker 的调试引擎（`--debug interp`）跑通了 `ls / \| wc -l`（37 第 9 节）；`vmia.wasm` 在 Node 里跑通了 `ls / \| wc -l`（17，和原生一致，检查 V）；剩下的见第 13.1 节 |
-| **M3** | wasm 第 1 层（第 5.6 节），翻译结果持久化。第一部分是同一个后端的离线用法（AOT，[39-aot.md](39-aot.md)）：存储的键、构建工具、IR → wasm 后端、worker 里的采用 | 第一组性能数字：和原生交替运行比较。第一部分已做（39 第 8 节）：在 Node 里，计算为主的 busybox 命令用 AOT 映像比解释快 24 到 70 倍，是原生 vmia 的 5.5 到 19 倍（含 Node 的启动）；还没有在浏览器里跑 |
+| **M3** | wasm 第 1 层（第 5.6 节），翻译结果持久化。第一部分是同一个后端的离线用法（AOT，[39-aot.md](39-aot.md)）：存储的键、构建工具、IR → wasm 后端、worker 里的采用 | 第一组性能数字：和原生交替运行比较。第一部分已做（39 第 8 节）：在 Node 里，计算为主的 busybox 命令用 AOT 映像比解释快 24 到 70 倍，是原生 vmia 的 5.5 到 19 倍（含 Node 的启动）；还没有第二部分（39 第 10 节）：页面用发布的映像（第二次访问从 IndexedDB 取，不再下载），并在浏览器里翻译自己跑过的块；headless Chromium 里一组 busybox 计算比 `?aot=off` 快 12 倍，第二次访问 100% 的块在映像里 |
 | **M4** | 浏览器宿主：终端、中继网络（出网和反向代理）、两档地址空间；按 06-hosts 第 6.1 节把 `core/net/socket.c` 拆成 core 语义和宿主实现（POSIX、Winsock、中继三种） | Chrome 和 Safari 里能打开 shell |
 | **M5** | 快照从 Linux 原生到浏览器 | 在原生上打的快照在浏览器里恢复，这是 vmia 独有的能力 |
 | **M6** | 32 位兼容模式（`claude/compat32-wip` 的解码和旧指令模拟可以复用）、Wine 命令行程序；然后图形、声音、输入 | Wine 的命令行程序能跑；游戏是展示，不是核心价值 |
@@ -416,17 +597,17 @@ errno 这一层挡住了后面所有的错误。
 `vmia.wasm` 已经在 Node 里跑通验收命令：`node runtime/embed/js/node.mjs --image alpine=PACK run alpine /bin/busybox sh -c 'ls / | wc -l'` 输出 17，和原生一致；检查 V（`tests/wasm/run.sh`）每次构建模块，有 Node 和 `VMIA_TEST_ROOTFS` 时把这条命令、读文件、`md5sum`、标准输入加退出码、找不到程序这几项和原生的答案对比。逐项：
 
 1. ~~**x87**~~：已做（37 第 11 节）。80 位扩展精度用 Berkeley SoftFloat 3e，状态在 `X86CpuState.fx`，#MF 是下一条等待型指令处的 SIGFPE；差分测试逐位一致（超越函数在 2^-60 之内），`sleep 0.2`、`printf %.3f`、awk、`dd` 在解释器下和 `vmia.wasm` 里和原生一致。
-2. **wasm 的 worker**：**已做**，`worker/wasm_x86_64.c`（读 `RunSpec`，不读命令行）。一个 wasm 线程上，core 的 M:1 调度器（`kernel_sched_step`）轮转全部 guest 进程的全部线程；一片最多 4096 个块，经 IR 的 x86-64 前端和解释器；系统调用要等就停下（`KERNEL_PARK`），下一片原样重做；信号在安全点投递（`kernel_signal_hold`/`kernel_signal_deliver`）。guest 地址空间不按 4 GiB 对齐：`GuestWindow` 的 `base` 直接是 wasm 内存里的地址，`IrMemory.delta` 就是它，界是窗口大小（第 4.1 节的恒等映射留给以后）。嵌入方用 `instance_step(budget)` 一步步地跑（`core/instance/launch.h` 新增的 `instance_start`/`instance_step`，原生宿主仍是 `instance_run`）：返回 0 是还有活，`INSTANCE_STEP_WAIT` 是等外部事件，正数是下一个定时器的单调时钟期限，`INSTANCE_STEP_DONE` 是结束。
-3. **`host/wasm` 的其余原语**：**已做**。`memory.c`（每个进程一块线性窗口，从 128 MiB 起，放不下时按需长大（`MmHost.grow`：翻倍或按需，最多 3 GiB，映射地址不变、字节搬到新块，worker 每次系统调用后重读基址，fork 的子进程先长到父进程的大小；`host/wasm/memory.h` 的 "Growing"），`MmHost` 的映射是拷贝；没有页保护；共享映射（memfd、tmpfs 文件、fork 之后的共享匿名内存）是窗口里的副本，按 M:1 的"所有权迁移"保持一致：切换到另一个地址空间时、内核读写对象时才搬字节，语义与 Linux 相同，只差"同一进程里同一对象的两个映射"之间要到下次切换才一致，见 `host/wasm/memory.h` 的 "Shared mappings"，检查 V 的 `shared mappings`）、`host_memory.c`（tmpfs 的内存对象：模块内存里固定容量的一块，所有进程看到同一份字节）、`host_system.c`（`Host` 表：就地等待是 bug，直接停下；中断是"下一个安全点停下"；CPU 时间是各片之和）、`events.c`（epoll/eventfd/poll 用 core 的实现）、`guest_stdio.c`（标准输入输出是 core 的管道，worker 每步把输出管道倒到 WASI 的 fd 1/2，标准输入由嵌入方推进来）、`host_net.c`（空网络：只能绑通配和回环地址，连接一律不可达）、`wake.c`（M:1 下唤醒由调度器的字监视做，宿主的唤醒为空）。`KernelSchedHost.idle` 为空：没事可做时 `instance_step` 返回，由嵌入方的事件循环等。
+2. **wasm 的 worker**：**已做**，`worker/wasm_x86_64.c`（读 `RunSpec`，不读命令行）。一个 wasm 线程上，core 的 M:1 调度器（`kernel_sched_step`）轮转全部 guest 进程的全部线程；一片最多 4096 个块，经 IR 的 x86-64 前端和解释器；系统调用要等就停下（`KERNEL_PARK`），下一片原样重做；信号在安全点投递（`kernel_signal_hold`/`kernel_signal_deliver`）。guest 的内存是分页窗口（第 4.0 节；原来是 `base` 加界的线性窗口）。嵌入方用 `instance_step(budget)` 一步步地跑（`core/instance/launch.h` 新增的 `instance_start`/`instance_step`，原生宿主仍是 `instance_run`）：返回 0 是还有活，`INSTANCE_STEP_WAIT` 是等外部事件，正数是下一个定时器的单调时钟期限，`INSTANCE_STEP_DONE` 是结束。
+3. **`host/wasm` 的其余原语**：**已做**。`memory.c`（每个进程一个分页窗口，第 4.0 节；`MmHost` 的映射是拷贝；有页保护；共享匿名内存按块共享，内存对象（memfd、tmpfs 文件）的共享映射直接映射对象的字节，第 4.0 节）、`host_memory.c`（tmpfs 的内存对象：模块内存里固定容量的一块，所有进程看到同一份字节）、`host_system.c`（`Host` 表：就地等待是 bug，直接停下；中断是"下一个安全点停下"；CPU 时间是各片之和）、`events.c`（epoll/eventfd/poll 用 core 的实现）、`guest_stdio.c`（标准输入输出是 core 的管道，worker 每步把输出管道倒到 WASI 的 fd 1/2，标准输入由嵌入方推进来）、`host_net.c`（空网络：只能绑通配和回环地址，连接一律不可达）、`wake.c`（M:1 下唤醒由调度器的字监视做，宿主的唤醒为空）。`KernelSchedHost.idle` 为空：没事可做时 `instance_step` 返回，由嵌入方的事件循环等。
 4. **定时器线程**：已做。`core/task/timer.c` 在 M:1 下是调度器时间队列的条目，中继是字监视（`36-scheduler.md` 第 3 节），1:1 照旧开线程，到期和投递是同一份代码。
 5. **预载的 rootfs**：**已做**，方式改了：不在 core 里展开 tar，而是嵌入方把 ELFROOT 包（`runtime/tools/pack_rootfs.py`）交给模块（`vmia_image`），imagefs 经数据源直接读它（第 8.2 节），上面叠一层 tmpfs。ELFROOT3 不记修改时间，目录的大小是 0，所以 `ls -l` 的时间（1970-01-01）和大小与原生不同；内容、权限、属主相同。
 6. **一个宿主进程里的多个 guest 进程**：**已做**，用的是 `core/task/inprocess.c`：fork 把父进程的地址空间拷进新的一块（`mm_fork_copy`，没有写时复制）；`CLONE_VM`/`CLONE_VFORK` 的子进程也拿一份拷贝（POSIX 允许，正确的程序分不出来）；execve 在进程自己的那块里换程序。`/proc/self/cmdline` 原来对同一宿主进程里的每个 guest 进程都给出文件系统建立时那个进程的参数，现在只有那个进程自己这样读，别的进程读它们发布的（`core/fs/procfs.c`）。
 7. **Node 里的验收**：**已做**，见本节开头和检查 V。
 
 还没做、发现的问题：
-- `sendfile`、`splice`、`copy_file_range` 写到满了的管道还在就地等（`core/fd/sys_file.c` 的 `copy_between`），M:1 下会停下实例（例：`tar -cf - /etc | wc -c`）。要让它们在一字节没拷时停下重做、拷了一部分时返回已拷的数，而且停下前不能从管道里读走数据。
+- ~~`sendfile` 写到满了的管道或终端还在就地等，M:1 下会停下实例~~（浏览器页面里 `cat /bin/busybox`：busybox 的 `cat` 用 `sendfile`）。**已做**：`copy_between` 的写要等空间时停下（`copy_parking`，`core/fd/sys_file.c`），和阻塞的 `write` 一样：读了没写出去的退回源文件（`sendfile` 的源总有位置），已拷的记为进度，重做时从那里接着拷，等待被信号打断时返回已拷的数（Linux 的 `sendfile` 进阻塞管道也是拷完才返回）；`sendfile` 的偏移在停下前写回 guest 内存，重做时从那里读。检查 V 的 `sendfile into a full pipe`。只有进度归调用的目标（管道、终端，和 `write` 同一个判断 `resumes_with_call`）这样停；写进 AF_UNIX 套接字时套接字自己带着进度停下，两份进度不能叠在一起，`sendfile` 照旧原地等，M:1 下还会停下实例（没有做）。`copy_file_range` 只在普通文件之间，不等。`splice`、`tee` 不走这里（`core/syscall.c` 的 `splice_guest`），没有查。
 - 第一个进程给自己发停止信号（`kill -STOP $$`）不会停：没有父进程来继续它，原生的 Linux worker 会一直停着。
 - 一个模块只跑一个实例；`vmia exec`、快照、`-p` 都没有。终端已有：`-t` 时标准流是 core 的伪终端（39-terminals 第 4 节），浏览器页面用它（第 6 节）。
-- 窗口从 128 MiB 起，按 4 GiB 的 wasm32 上限计，大约 30 个小进程同时活着就满；长大的窗口不缩回（execve 也保留）。长大要拷贝已映射的字节，新旧两块同时在时要两倍内存。例：Alpine 的 Mesa（`libgallium` 依赖 154 MB 的 `libLLVM`）在 128 MiB 里放不下，以前 ENOMEM。
+- ~~每个进程固定 128 MiB 的窗口，大约 30 个进程同时活着就满~~：已改成分页窗口（第 4.0 节），进程只占它映射的块。
 
 2 和 4 都可以先在 Linux 上做和测：执行循环和定时器可以在 Linux worker 里用 `--debug interp` 加 M:1 调度器（`can_block` 为假）跑现有的 `tests/linux`，再搬到 wasm。worker 本身也能在 Linux 上用宿主的编译器编译（`wasm32-x86_64-worker` 的全部单元加一个小的 `main`），开发时就是这样排错的，ASan/UBSan 下跑过验收命令和几条管道。

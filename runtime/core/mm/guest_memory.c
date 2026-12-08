@@ -4,7 +4,10 @@
 #include "core/linux_errno.h"
 #include "core/task/exec_hooks.h"
 #include "core/instance/object.h"
+#include "core/mm/guest_paged.h"
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static uint64_t available(GuestRegion region, uint64_t address, unsigned required) {
@@ -13,7 +16,7 @@ static uint64_t available(GuestRegion region, uint64_t address, unsigned require
     return displacement < region.size ? region.size - displacement : 0;
 }
 
-static size_t linear_size(const GuestMemory *memory, uint64_t address, size_t requested) {
+size_t guest_memory_piece(const GuestMemory *memory, uint64_t address, size_t requested) {
     if (memory->window) return (size_t)guest_window_piece(memory->window, address, requested);
     if (memory->fixed_backing && address < memory->fixed_end) {
         uint64_t limit = address < memory->fixed_start ? memory->fixed_start : memory->fixed_end;
@@ -44,10 +47,23 @@ int guest_memory_region_near(const GuestMemory *memory, uint64_t address, size_t
     return 0;
 }
 
+int guest_memory_own(const GuestMemory *memory, uint64_t address, size_t size) {
+    if (!memory->paged || !size) return 0;
+    return guest_paged_own(memory->paged, address, size) == size ? 0 : -LINUX_ENOMEM;
+}
+
+static size_t mapped_prefix(const GuestMemory *memory, GuestAddress start, size_t requested, unsigned required);
+
 size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t requested,
                            unsigned required) {
+    size_t mapped = mapped_prefix(memory, start, requested, required);
+    if (!(required & GUEST_WRITE) || !memory->paged || !mapped) return mapped;
+    return (size_t)guest_paged_own(memory->paged, start.value, mapped);
+}
+
+static size_t mapped_prefix(const GuestMemory *memory, GuestAddress start, size_t requested,
+                            unsigned required) {
     uint64_t address = start.value;
-    requested = linear_size(memory, address, requested);
     size_t count = 0;
     while (count < requested) {
         const GuestRegion *region;
@@ -60,37 +76,61 @@ size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t
     return count;
 }
 
-// Each piece of [address, address + size) that lies on the host in one piece (linear_size), all of
-// them accessible first.
-static int each_piece(const GuestMemory *memory, uint64_t address, size_t size, unsigned required,
-                      void (*copy)(void *host, void *buffer, size_t size), unsigned char *buffer) {
+size_t guest_memory_piece_prefix(const GuestMemory *memory, GuestAddress start, size_t size, unsigned required) {
+    return guest_memory_prefix(memory, start, guest_memory_piece(memory, start.value, size), required);
+}
+
+void guest_memory_read(const GuestMemory *memory, uint64_t address, void *out, size_t size) {
     for (size_t done = 0; done < size;) {
-        size_t piece = linear_size(memory, address + done, size - done);
-        if (!piece || guest_memory_prefix(memory, (GuestAddress){address + done}, piece, required) != piece)
-            return -LINUX_EFAULT;
+        size_t piece = guest_memory_piece(memory, address + done, size - done);
+        memcpy((unsigned char *)out + done, guest_memory_data(memory, address + done), piece);
         done += piece;
     }
+}
+
+// [address, address + size) the process's own before a write that needs it to be: without memory
+// for that, there is no going on.
+static void own_or_die(const GuestMemory *memory, uint64_t address, size_t size) {
+    if (!guest_memory_own(memory, address, size)) return;
+    fprintf(stderr, "vmia: no memory left for a copy of the guest's memory at %#llx\n", (unsigned long long)address);
+    abort();
+}
+
+void guest_memory_write(const GuestMemory *memory, uint64_t address, const void *data, size_t size) {
+    own_or_die(memory, address, size);
     for (size_t done = 0; done < size;) {
-        size_t piece = linear_size(memory, address + done, size - done);
-        copy(guest_memory_data(memory, address + done), buffer + done, piece);
+        size_t piece = guest_memory_piece(memory, address + done, size - done);
+        memcpy(guest_memory_data(memory, address + done), (const unsigned char *)data + done, piece);
         done += piece;
     }
+}
+
+void guest_memory_fill(const GuestMemory *memory, uint64_t address, int byte, size_t size) {
+    own_or_die(memory, address, size);
+    for (size_t done = 0; done < size;) {
+        size_t piece = guest_memory_piece(memory, address + done, size - done);
+        memset(guest_memory_data(memory, address + done), byte, piece);
+        done += piece;
+    }
+}
+
+void *guest_memory_span(const GuestMemory *memory, uint64_t address, size_t size) {
+    return guest_memory_piece(memory, address, size) == size ? guest_memory_data(memory, address) : NULL;
+}
+
+int guest_copy_in(const GuestMemory *memory, uint64_t address, void *out, size_t size) {
+    if (guest_memory_prefix(memory, (GuestAddress){address}, size, GUEST_READ) != size) return -LINUX_EFAULT;
+    guest_memory_read(memory, address, out, size);
     return 0;
 }
 
-static void copy_from_host(void *host, void *buffer, size_t size) { memcpy(buffer, host, size); }
-static void copy_to_host(void *host, void *buffer, size_t size) { memcpy(host, buffer, size); }
-
-int guest_copy_in(const GuestMemory *memory, uint64_t address, void *out, size_t size) {
-    return each_piece(memory, address, size, GUEST_READ, copy_from_host, out);
-}
-
 int guest_copy_out(const GuestMemory *memory, uint64_t address, const void *data, size_t size) {
-    return each_piece(memory, address, size, GUEST_WRITE, copy_to_host, (unsigned char *)(uintptr_t)data);
+    if (guest_memory_prefix(memory, (GuestAddress){address}, size, GUEST_WRITE) != size) return -LINUX_EFAULT;
+    guest_memory_write(memory, address, data, size);
+    return 0;
 }
 
 size_t guest_copy_out_prefix(const GuestMemory *memory, GuestAddress start, const void *data, size_t size) {
-    size = linear_size(memory, start.value, size);
     size_t copied = 0;
     while (copied < size) {
         GuestAddress dst = {start.value + copied};
@@ -98,6 +138,7 @@ size_t guest_copy_out_prefix(const GuestMemory *memory, GuestAddress start, cons
         uint64_t bytes = accessible(memory, dst.value, GUEST_WRITE, &region);
         if (!bytes) break;
         size_t count = bytes < size - copied ? (size_t)bytes : size - copied;
+        count = guest_memory_piece(memory, dst.value, count); // the backend's copy is of one piece
         size_t written = exec_copy_out(memory, region, dst, (const unsigned char *)data + copied, count);
         copied += written;
         if (written != count) break;
@@ -107,11 +148,15 @@ size_t guest_copy_out_prefix(const GuestMemory *memory, GuestAddress start, cons
 
 int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, size_t capacity) {
     size_t size = guest_memory_prefix(memory, (GuestAddress){address}, capacity, GUEST_READ);
-    const char *bytes = guest_memory_data(memory, address);
-    const char *end = size ? memchr(bytes, 0, size) : NULL;
-    if (!end) return size == capacity ? -LINUX_ENAMETOOLONG : -LINUX_EFAULT;
-    memcpy(out, bytes, (size_t)(end - bytes) + 1);
-    return 0;
+    for (size_t done = 0; done < size;) { // piece by piece, up to the NUL
+        size_t piece = guest_memory_piece(memory, address + done, size - done);
+        const char *bytes = guest_memory_data(memory, address + done), *end = memchr(bytes, 0, piece);
+        size_t take = end ? (size_t)(end - bytes) + 1 : piece;
+        memcpy(out + done, bytes, take);
+        if (end) return 0;
+        done += take;
+    }
+    return size == capacity ? -LINUX_ENAMETOOLONG : -LINUX_EFAULT;
 }
 
 int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char **vector, size_t slots,
@@ -124,7 +169,7 @@ int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char *
         if (item.value < address ||
             guest_memory_prefix(memory, item, sizeof(pointer), GUEST_READ) != sizeof(pointer))
             return -LINUX_EFAULT;
-        memcpy(&pointer, guest_memory_data(memory, item.value), sizeof(pointer));
+        guest_memory_read(memory, item.value, &pointer, sizeof(pointer));
         if (!pointer) {
             *count = index;
             return 0;

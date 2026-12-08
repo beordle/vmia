@@ -89,8 +89,14 @@ enum {
     OP_I64_AND = 0x83, OP_I64_OR = 0x84, OP_I64_XOR = 0x85, OP_I64_SHL = 0x86, OP_I64_SHR_S = 0x87,
     OP_I64_SHR_U = 0x88, OP_I64_ROTL = 0x89, OP_I64_ROTR = 0x8a,
     OP_I32_WRAP_I64 = 0xa7, OP_I64_EXTEND_I32_S = 0xac, OP_I64_EXTEND_I32_U = 0xad,
-    OP_I32_EXTEND8_S = 0xc0, OP_I32_EXTEND16_S = 0xc1,
-    OP_PREFIX_FC = 0xfc, FC_MEMORY_COPY = 10,
+    OP_I32_EXTEND8_S = 0xc0, OP_I32_EXTEND16_S = 0xc1, OP_I32_GT_U = 0x4b,
+    OP_F32_EQ = 0x5b, OP_F32_LT = 0x5d, OP_F32_LE = 0x5f, OP_F64_EQ = 0x61, OP_F64_LT = 0x63, OP_F64_LE = 0x65,
+    OP_F32_SQRT = 0x91, OP_F32_ADD = 0x92, OP_F64_SQRT = 0x9f, OP_F64_ADD = 0xa0,
+    OP_F32_CONVERT_I32_S = 0xb2, OP_F32_CONVERT_I64_S = 0xb4, OP_F32_DEMOTE_F64 = 0xb6,
+    OP_F64_CONVERT_I32_S = 0xb7, OP_F64_CONVERT_I64_S = 0xb9, OP_F64_PROMOTE_F32 = 0xbb,
+    OP_I32_REINTERPRET_F32 = 0xbc, OP_I64_REINTERPRET_F64 = 0xbd, OP_F32_REINTERPRET_I32 = 0xbe,
+    OP_F64_REINTERPRET_I64 = 0xbf,
+    OP_PREFIX_FC = 0xfc, FC_I32_TRUNC_SAT_F32_S = 0, FC_MEMORY_COPY = 10,
     OP_PREFIX_SIMD = 0xfd,
     V_LOAD = 0x00, V_STORE = 0x0b, V_CONST = 0x0c, V_SHUFFLE = 0x0d, V_I64X2_SPLAT = 0x12, V_I64X2_EXTRACT_LANE = 0x1d,
     V_I64X2_REPLACE_LANE = 0x1e, V_NOT = 0x4d, V_AND = 0x4e, V_ANDNOT = 0x4f, V_OR = 0x50, V_XOR = 0x51,
@@ -108,7 +114,11 @@ static const unsigned lane_shr_s[4] = {0x6c, 0x8c, 0xac, 0xcc};
 static const unsigned lane_shr_u[4] = {0x6d, 0x8d, 0xad, 0xcd};
 
 // The module's imports: functions first (so a block's function is IMPORTED_FUNCTIONS + its number).
-enum { FN_HELPER = 0, FN_OP = 1, IMPORTED_FUNCTIONS = 2, TYPE_BLOCK = 0, TYPE_HELPER = 1, TYPE_OP = 2 };
+// After the blocks, the module's own leave, which every block shares (wasm.h): IMPORTED_FUNCTIONS + count.
+enum {
+    FN_HELPER = 0, FN_OP = 1, FN_ACCESS = 2, IMPORTED_FUNCTIONS = 3,
+    TYPE_BLOCK = 0, TYPE_HELPER = 1, TYPE_OP = 2, TYPE_ACCESS = 3, TYPE_LEAVE = 4,
+};
 
 // ---- A block's function --------------------------------------------------------------------------------
 
@@ -122,7 +132,7 @@ typedef struct {
     const uint32_t *order;
     size_t count;
     uint32_t *local; // each operation's value's local
-    uint32_t state, base, limit; // locals
+    uint32_t state, load, store, slot, off; // locals: the state, the window's tables, host_address's
     uint32_t t32[TEMP32], t64[TEMP64], t128[TEMP128];
     const char *why;
 } Fn;
@@ -188,39 +198,112 @@ static void value_as(Fn *f, IrValue v, IrType as) {
 }
 static void value(Fn *f, IrValue v) { get(f, f->local[v]); }
 
+// ---- Floating point -------------------------------------------------------------------------------------
+
+// Float v (the bits of a binary32 in an i32, of a binary64 in an i64) on the stack as an f32 or f64.
+static void float_value(Fn *f, IrValue v, IrType ty) {
+    value_as(f, v, ty);
+    op(f, ty == IR_I64 ? OP_F64_REINTERPRET_I64 : OP_F32_REINTERPRET_I32);
+}
+
+// The f32 or f64 on the stack as the IR's bits: a NaN is the positive quiet one (ir_ops.h), where
+// WebAssembly leaves its sign and payload open.
+static void float_result(Fn *f, IrType ty) {
+    if (ty == IR_I64) {
+        uint32_t t = f->t64[0];
+        op(f, OP_I64_REINTERPRET_F64), set(f, t);
+        i64c(f, UINT64_C(0x7ff8000000000000));
+        get(f, t);
+        get(f, t), i64c(f, INT64_MAX), op(f, OP_I64_AND), i64c(f, UINT64_C(0x7ff0000000000000)), op(f, OP_I64_GT_U);
+    } else {
+        uint32_t t = f->t32[0];
+        op(f, OP_I32_REINTERPRET_F32), set(f, t);
+        i32c(f, 0x7fc00000);
+        get(f, t);
+        get(f, t), i32c(f, 0x7fffffff), op(f, OP_I32_AND), i32c(f, 0x7f800000), op(f, OP_I32_GT_U);
+    }
+    op(f, OP_SELECT);
+}
+
+static void floating(Fn *f, const IrOp *o) {
+    IrType ty = (IrType)o->ty, sty = (IrType)o->sty;
+    int d = ty == IR_I64, sd = sty == IR_I64;
+    switch ((IrOpcode)o->op) {
+    case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV:
+        float_value(f, o->a, ty), float_value(f, o->b, ty);
+        op(f, (unsigned char)((d ? OP_F64_ADD : OP_F32_ADD) + (o->op - IR_FADD))); // add, sub, mul, div in a row
+        float_result(f, ty);
+        break;
+    case IR_FSQRT:
+        float_value(f, o->a, ty);
+        op(f, d ? OP_F64_SQRT : OP_F32_SQRT);
+        float_result(f, ty);
+        break;
+    case IR_FEQ: case IR_FLT: case IR_FLE:
+        float_value(f, o->a, sty), float_value(f, o->b, sty);
+        op(f, o->op == IR_FEQ ? (sd ? OP_F64_EQ : OP_F32_EQ) : o->op == IR_FLT ? (sd ? OP_F64_LT : OP_F32_LT)
+                                                              : (sd ? OP_F64_LE : OP_F32_LE));
+        break;
+    case IR_FTOSI: // trunc_sat: toward zero, saturated, NaN 0, as the IR has it
+        float_value(f, o->a, sty);
+        put(f->b, OP_PREFIX_FC), uleb(f->b, FC_I32_TRUNC_SAT_F32_S + (d ? 4u : 0u) + (sd ? 2u : 0u));
+        break;
+    case IR_SITOF:
+        value_as(f, o->a, sty);
+        op(f, d ? (sd ? OP_F64_CONVERT_I64_S : OP_F64_CONVERT_I32_S) : (sd ? OP_F32_CONVERT_I64_S : OP_F32_CONVERT_I32_S));
+        float_result(f, ty);
+        break;
+    default: // IR_FCVT
+        float_value(f, o->a, sty);
+        op(f, d ? OP_F64_PROMOTE_F32 : OP_F32_DEMOTE_F64);
+        float_result(f, ty);
+        break;
+    }
+}
+
 // ---- Leaving --------------------------------------------------------------------------------------------
 
-// The exit's kind, code, hint and flags, the instruction (IrExit.insn), and the fuel left.
-static void exit_record(Fn *f, IrExitKind kind, unsigned code, unsigned hint, unsigned flags, uint32_t insn) {
-    get(f, L_CONTEXT);
-    i64c(f, (uint64_t)kind | (uint64_t)code << 8 | (uint64_t)hint << 16 | (uint64_t)flags << 24 | (uint64_t)insn << 32);
+// How a block leaves, as one i64 (IrWasmContext.exit's first eight bytes): the kind, code, hint and
+// flags, and the instruction (IrExit.insn).
+static uint64_t exit_word(IrExitKind kind, unsigned code, unsigned hint, unsigned flags, uint32_t insn) {
+    return (uint64_t)kind | (uint64_t)code << 8 | (uint64_t)hint << 16 | (uint64_t)flags << 24 | (uint64_t)insn << 32;
+}
+
+static uint32_t fn_leave(const Fn *f) { return IMPORTED_FUNCTIONS + (uint32_t)f->count; }
+
+// A jump leaves, to the guest address in i64 local `target`: written in the block, not by `leave`.
+// Going to another module's block is the most frequent way out, and a call more on it slows a loop
+// of awk by about a tenth (39-aot.md, section 5).
+static void exit_jump(Fn *f, uint32_t target, unsigned hint, uint32_t insn) {
+    get(f, f->state), get(f, target), mem(f, OP_I64_STORE, f->block->guest->pc_offset);
+    get(f, L_CONTEXT), i64c(f, exit_word(IR_EXIT_JUMP, 0, hint, 0, insn));
     mem(f, OP_I64_STORE, (uint32_t)offsetof(IrWasmContext, exit.kind));
-    get(f, L_CONTEXT);
-    get(f, L_FUEL);
-    mem(f, OP_I32_STORE, (uint32_t)offsetof(IrWasmContext, fuel));
-}
-
-// The state's program counter: `pc`, or the i64 local `local` when `pc_local` is set.
-static void exit_pc(Fn *f, uint64_t pc, int from_local, uint32_t local) {
-    get(f, f->state);
-    if (from_local) get(f, local);
-    else i64c(f, pc);
-    mem(f, OP_I64_STORE, f->block->guest->pc_offset);
-}
-
-static void exit_info_const(Fn *f, uint64_t info) {
-    get(f, L_CONTEXT);
-    i64c(f, info);
-    mem(f, OP_I64_STORE, (uint32_t)offsetof(IrWasmContext, exit.info));
-}
-
-static void leave(Fn *f, IrExitKind kind) {
-    i32c(f, kind);
+    get(f, L_CONTEXT), get(f, L_FUEL), mem(f, OP_I32_STORE, (uint32_t)offsetof(IrWasmContext, fuel));
+    i32c(f, IR_EXIT_JUMP);
     op(f, OP_RETURN);
 }
 
-// Looks the guest address in i64 local `pc` up in the jump cache: a tail call to what is there, else
-// on (the stack as it was).
+// Leaving begins: the arguments of the module's `leave` up to the program counter, which is `pc`, or
+// the i64 local `local` when `from_local` is set. Then the exit's info (an i64), then exit_end.
+static void exit_begin(Fn *f, uint64_t pc, int from_local, uint32_t local) {
+    get(f, L_CONTEXT);
+    get(f, L_FUEL);
+    if (from_local) get(f, local);
+    else i64c(f, pc);
+}
+
+// ... and ends: the block tail-calls `leave` (a function of its own module), which writes the exit
+// and returns its kind.
+static void exit_end(Fn *f, IrExitKind kind, unsigned code, unsigned hint, unsigned flags, uint32_t insn) {
+    i64c(f, exit_word(kind, code, hint, flags, insn));
+    op(f, OP_RETURN_CALL);
+    uleb(f->b, fn_leave(f));
+}
+
+// Looks the guest address in i64 local `pc` up in the jump cache: a tail call to what is there when
+// it is a block of this module, else on (the stack as it was). Never a tail call into another
+// instance: JavaScriptCore on iOS dies on return_call_indirect across instances (refactor/39-aot.md,
+// section 10.7); the caller goes on there instead (the block leaves, IR_EXIT_JUMP).
 static void lookup(Fn *f, uint32_t pc) {
     uint32_t slot = f->t32[0];
     get(f, L_CONTEXT);
@@ -243,13 +326,22 @@ static void lookup(Fn *f, uint32_t pc) {
     get(f, pc);
     op(f, OP_I64_EQ);
     if_(f, T_EMPTY);
+    get(f, slot);
+    mem(f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmJump, function));
+    tee(f, slot); // the function from now on
+    op(f, OP_GLOBAL_GET);
+    uleb(f->b, 0); // "vmia" "base"
+    op(f, OP_I32_SUB);
+    i32c(f, (int32_t)f->count);
+    op(f, OP_I32_LT_U);
+    if_(f, T_EMPTY);
     get(f, L_CONTEXT);
     get(f, L_FUEL);
     get(f, slot);
-    mem(f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmJump, function));
     op(f, OP_RETURN_CALL_INDIRECT);
     uleb(f->b, TYPE_BLOCK);
     uleb(f->b, 0); // table 0
+    op(f, OP_END);
     op(f, OP_END);
 }
 
@@ -278,34 +370,32 @@ static void jump_to(Fn *f, uint64_t pc, unsigned hint, uint32_t insn) {
     i64c(f, pc);
     set(f, target);
     lookup(f, target);
-    exit_pc(f, 0, 1, target);
-    exit_record(f, IR_EXIT_JUMP, 0, hint, 0, insn);
-    leave(f, IR_EXIT_JUMP);
+    exit_jump(f, target, hint, insn);
 }
 
 // Goes on at the guest address in i64 local `target`.
 static void jump_indirect(Fn *f, uint32_t target, unsigned hint, uint32_t insn) {
     lookup(f, target);
-    exit_pc(f, 0, 1, target);
-    exit_record(f, IR_EXIT_JUMP, 0, hint, 0, insn);
-    leave(f, IR_EXIT_JUMP);
+    exit_jump(f, target, hint, insn);
+}
+
+static unsigned fault_flags(const IrOp *o, int write) {
+    return (write ? IR_WASM_EXIT_WRITE : 0) | ((o->aux & IR_MEM_STACK) ? IR_WASM_EXIT_STACK : 0);
 }
 
 // A memory access of operation `o` failed: `fault` at the address in i64 local `address`.
 static void fault(Fn *f, const IrOp *o, IrFault kind, int write, uint32_t address) {
-    exit_pc(f, f->block->insn_pc[o->insn], 0, 0);
-    get(f, L_CONTEXT);
+    exit_begin(f, f->block->insn_pc[o->insn], 0, 0);
     get(f, address);
-    mem(f, OP_I64_STORE, (uint32_t)offsetof(IrWasmContext, exit.info));
-    exit_record(f, IR_EXIT_FAULT, kind, 0,
-                (write ? IR_WASM_EXIT_WRITE : 0) | ((o->aux & IR_MEM_STACK) ? IR_WASM_EXIT_STACK : 0), o->insn);
-    leave(f, IR_EXIT_FAULT);
+    exit_end(f, IR_EXIT_FAULT, kind, 0, fault_flags(o, write), o->insn);
 }
 
-// The host address of `size` bytes at the guest address in i64 local `address`, on the stack, after
-// the checks that fault: misalignment (IR_MEM_ALIGNED), then the window's end.
+// The host address of `size` bytes at the guest address in i64 local `address`, on the stack, for a
+// read (or, `store`, a write too), after the checks that fault: misalignment (IR_MEM_ALIGNED), then
+// the paged window's (wasm.h, "Memory"): the chunk's entry in the load table (the store table), an
+// access within the chunk, and else the import "access", whose 0 faults.
 static void host_address(Fn *f, const IrOp *o, uint32_t address, uint32_t size, int aligned, int write_misaligned,
-                         int write_outside) {
+                         int write_outside, int store) {
     if (aligned && size > 1) {
         get(f, address);
         i64c(f, size - 1);
@@ -316,18 +406,33 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, uint32_t size, 
         fault(f, o, IR_FAULT_GENERAL, write_misaligned, address);
         op(f, OP_END);
     }
+    // slot = table[(u32)address >> shift]; off = address & mask
+    get(f, store ? f->store : f->load);
+    get(f, address), op(f, OP_I32_WRAP_I64), i32c(f, IR_WASM_CHUNK_SHIFT), op(f, OP_I32_SHR_U);
+    i32c(f, 2), op(f, OP_I32_SHL), op(f, OP_I32_ADD);
+    mem(f, OP_I32_LOAD, 0);
+    set(f, f->slot);
+    // Elsewhere when: past the chunk, no entry, or an address of more than 32 bits.
+    get(f, address), op(f, OP_I32_WRAP_I64), i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - 1), op(f, OP_I32_AND);
+    set(f, f->off);
+    get(f, f->slot), op(f, OP_I32_EQZ);
+    if (size > 1) // a byte cannot run past its chunk
+        get(f, f->off), i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - (int64_t)size), op(f, OP_I32_GT_U), op(f, OP_I32_OR);
+    get(f, address), i64c(f, 32), op(f, OP_I64_SHR_U), op(f, OP_I64_EQZ), op(f, OP_I32_EQZ), op(f, OP_I32_OR);
+    if_(f, T_EMPTY);
+    get(f, L_CONTEXT);
     get(f, address);
-    get(f, f->limit);
-    i64c(f, size);
-    op(f, OP_I64_SUB);
-    op(f, OP_I64_GT_U);
+    i32c(f, (int32_t)(size | (store ? IR_WASM_ACCESS_STORE : 0)));
+    op(f, OP_CALL);
+    uleb(f->b, FN_ACCESS);
+    tee(f, f->slot);
+    op(f, OP_I32_EQZ);
     if_(f, T_EMPTY);
     fault(f, o, IR_FAULT_MAPERR, write_outside, address);
     op(f, OP_END);
-    get(f, f->base);
-    get(f, address);
-    op(f, OP_I32_WRAP_I64);
-    op(f, OP_I32_ADD);
+    get(f, f->slot), get(f, f->off), op(f, OP_I32_SUB), set(f, f->slot); // the host address less off
+    op(f, OP_END);
+    get(f, f->slot), get(f, f->off), op(f, OP_I32_ADD);
 }
 
 static void load(Fn *f, IrType ty) {
@@ -811,14 +916,14 @@ static int operation(Fn *f, uint32_t i) {
     case IR_LOAD: {
         uint32_t address = f->t64[0];
         value_as(f, o->a, IR_I64), set(f, address);
-        host_address(f, o, address, ir_type_bytes(ty), (o->aux & IR_MEM_ALIGNED) != 0, 0, 0);
+        host_address(f, o, address, ir_type_bytes(ty), (o->aux & IR_MEM_ALIGNED) != 0, 0, 0, 0);
         load(f, ty);
         break;
     }
     case IR_STORE: {
         uint32_t address = f->t64[0];
         value_as(f, o->a, IR_I64), set(f, address);
-        host_address(f, o, address, ir_type_bytes(sty), (o->aux & IR_MEM_ALIGNED) != 0, 1, 1);
+        host_address(f, o, address, ir_type_bytes(sty), (o->aux & IR_MEM_ALIGNED) != 0, 1, 1, 1);
         value_as(f, o->b, sty);
         store(f, sty);
         return 0;
@@ -828,7 +933,7 @@ static int operation(Fn *f, uint32_t i) {
         // write's, as the interpreter has them.
         uint32_t address = f->t64[0], host = f->t32[0];
         value_as(f, o->a, IR_I64), set(f, address);
-        host_address(f, o, address, ir_type_bytes(ty), (o->aux & IR_MEM_ALIGNED) != 0, 1, 0);
+        host_address(f, o, address, ir_type_bytes(ty), (o->aux & IR_MEM_ALIGNED) != 0, 1, 0, 1);
         tee(f, host);
         load(f, ty);
         set(f, f->local[i]);
@@ -862,11 +967,11 @@ static int operation(Fn *f, uint32_t i) {
         }
         value_as(f, o->a, IR_I64), set(f, address);
         if (write) {
-            host_address(f, o, address, bytes, 0, 1, 1);
+            host_address(f, o, address, bytes, 0, 1, 1, 1);
             get(f, f->state), i32c(f, offset), op(f, OP_I32_ADD);
         } else {
             uint32_t host = f->t32[0];
-            host_address(f, o, address, bytes, 0, 0, 0);
+            host_address(f, o, address, bytes, 0, 0, 0, 0);
             set(f, host);
             get(f, f->state), i32c(f, offset), op(f, OP_I32_ADD);
             get(f, host);
@@ -907,16 +1012,51 @@ static int operation(Fn *f, uint32_t i) {
         }
         break;
     }
+    case IR_CALL_IF: {
+        const IrHelper *helper = (const IrHelper *)(uintptr_t)o->imm;
+        const IrGuest *guest = f->block->guest;
+        if (!helper || helper->id >= guest->helper_count || guest->helpers[helper->id] != helper) {
+            f->why = "a helper not in its guest's table";
+            return -1;
+        }
+        value_as(f, o->a, IR_I32);
+        if_(f, T_I64);
+        i32c(f, helper->id);
+        get(f, f->state);
+        IrValue args[2] = {o->b, o->c};
+        for (int a = 0; a < 2; ++a) {
+            if (args[a] == IR_NONE) i64c(f, 0);
+            else value_as(f, args[a], IR_I64);
+        }
+        i64c(f, 0);
+        op(f, OP_CALL);
+        uleb(f->b, FN_HELPER);
+        op(f, OP_ELSE);
+        i64c(f, 0);
+        op(f, OP_END);
+        if (ty == IR_VOID) {
+            op(f, OP_DROP);
+            return 0;
+        }
+        if (!w) {
+            op(f, OP_I32_WRAP_I64);
+            mask(f, ty);
+        }
+        break;
+    }
+    case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV: case IR_FSQRT: case IR_FEQ: case IR_FLT: case IR_FLE:
+    case IR_FTOSI: case IR_SITOF: case IR_FCVT:
+        floating(f, o);
+        break;
     case IR_EXIT_IF:
         value_as(f, o->a, IR_I32);
         if_(f, T_EMPTY);
         if (o->aux == IR_TRAP_NONE) {
             jump_to(f, o->imm, IR_HINT_NONE, o->insn);
         } else {
-            exit_pc(f, f->block->insn_pc[o->insn], 0, 0);
-            exit_info_const(f, o->imm);
-            exit_record(f, IR_EXIT_TRAP, o->aux, 0, 0, o->insn);
-            leave(f, IR_EXIT_TRAP);
+            exit_begin(f, f->block->insn_pc[o->insn], 0, 0);
+            i64c(f, o->imm);
+            exit_end(f, IR_EXIT_TRAP, o->aux, 0, 0, o->insn);
         }
         op(f, OP_END);
         return 0;
@@ -949,15 +1089,14 @@ static void terminator(Fn *f) {
         break;
     }
     case IR_TERM_SYSCALL:
-        exit_pc(f, t->pc, 0, 0);
-        exit_record(f, IR_EXIT_SYSCALL, 0, 0, 0, t->insn);
-        leave(f, IR_EXIT_SYSCALL);
+        exit_begin(f, t->pc, 0, 0);
+        i64c(f, 0);
+        exit_end(f, IR_EXIT_SYSCALL, 0, 0, 0, t->insn);
         break;
     case IR_TERM_TRAP:
-        exit_pc(f, t->pc, 0, 0);
-        exit_info_const(f, t->info);
-        exit_record(f, IR_EXIT_TRAP, t->trap, 0, 0, t->insn);
-        leave(f, IR_EXIT_TRAP);
+        exit_begin(f, t->pc, 0, 0);
+        i64c(f, t->info);
+        exit_end(f, IR_EXIT_TRAP, t->trap, 0, 0, t->insn);
         break;
     default: // IR_TERM_JUMP
         jump_to(f, t->pc, IR_HINT_NONE, t->insn);
@@ -974,9 +1113,9 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
         *why = "out of memory";
         return -1;
     }
-    // Locals: the two parameters, then the i32s (state, base, temporaries, values), the i64s (limit,
-    // temporaries, values), the v128s (temporaries, values).
-    uint32_t n32 = 2 + TEMP32, n64 = 1 + TEMP64, n128 = TEMP128;
+    // Locals: the two parameters, then the i32s (state, load, store, slot, off, temporaries, values),
+    // the i64s (temporaries, values), the v128s (temporaries, values).
+    uint32_t n32 = 5 + TEMP32, n64 = TEMP64, n128 = TEMP128;
     for (uint32_t i = 0; i < block->nops; ++i) {
         IrType ty = (IrType)block->ops[i].ty;
         if (ty == IR_VOID) continue;
@@ -986,9 +1125,8 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     }
     Fn f = {.b = out, .block = block, .blocks = blocks, .order = order, .count = count, .local = local};
     uint32_t next32 = 2, next64 = 2 + n32, next128 = 2 + n32 + n64;
-    f.state = next32++, f.base = next32++;
+    f.state = next32++, f.load = next32++, f.store = next32++, f.slot = next32++, f.off = next32++;
     for (int t = 0; t < TEMP32; ++t) f.t32[t] = next32++;
-    f.limit = next64++;
     for (int t = 0; t < TEMP64; ++t) f.t64[t] = next64++;
     for (int t = 0; t < TEMP128; ++t) f.t128[t] = next128++;
     for (uint32_t i = 0; i < block->nops; ++i) {
@@ -1003,17 +1141,14 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     get(&f, L_FUEL);
     op(&f, OP_I32_EQZ);
     if_(&f, T_EMPTY);
-    get(&f, L_CONTEXT); // the state's address, which the exit writes through
-    mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, state));
-    set(&f, f.state);
-    exit_pc(&f, block->pc, 0, 0);
-    exit_record(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
-    leave(&f, IR_EXIT_JUMP);
+    exit_begin(&f, block->pc, 0, 0);
+    i64c(&f, 0);
+    exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
     op(&f, OP_END);
     get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), set(&f, L_FUEL);
     get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, state)), set(&f, f.state);
-    get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, base)), set(&f, f.base);
-    get(&f, L_CONTEXT), mem(&f, OP_I64_LOAD, (uint32_t)offsetof(IrWasmContext, limit)), set(&f, f.limit);
+    get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, load)), set(&f, f.load);
+    get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, store)), set(&f, f.store);
     int failed = 0;
     for (uint32_t i = 0; i < block->nops && !failed; ++i) failed = operation(&f, i) != 0;
     if (!failed) {
@@ -1024,6 +1159,25 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     free(local);
     if (failed) *why = f.why ? f.why : "an operation the WebAssembly back end has no code for";
     return failed ? -1 : 0;
+}
+
+// ---- The module's own functions -------------------------------------------------------------------------
+
+// leave, of type (i32 context, i32 fuel, i64 pc, i64 info, i64 exit) -> i32, which the ways out of a
+// block that are seldom taken end in (return_call): no fuel, a fault, a trap, a system call. The
+// program counter into the state, the exit (exit_word) and its info into the context with the fuel
+// left; the exit's kind.
+static void leave(const IrGuest *guest, Buffer *out) {
+    Fn f = {.b = out};
+    enum { CONTEXT = 0, FUEL = 1, PC = 2, INFO = 3, EXIT = 4 };
+    uleb(out, 0);
+    get(&f, CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, state));
+    get(&f, PC), mem(&f, OP_I64_STORE, guest->pc_offset);
+    get(&f, CONTEXT), get(&f, INFO), mem(&f, OP_I64_STORE, (uint32_t)offsetof(IrWasmContext, exit.info));
+    get(&f, CONTEXT), get(&f, EXIT), mem(&f, OP_I64_STORE, (uint32_t)offsetof(IrWasmContext, exit.kind));
+    get(&f, CONTEXT), get(&f, FUEL), mem(&f, OP_I32_STORE, (uint32_t)offsetof(IrWasmContext, fuel));
+    get(&f, EXIT), op(&f, OP_I32_WRAP_I64), i32c(&f, 0xff), op(&f, OP_I32_AND);
+    op(&f, OP_END);
 }
 
 // ---- The module -------------------------------------------------------------------------------------------
@@ -1048,6 +1202,11 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
         *why = "no blocks, or more than a module holds";
         return -1;
     }
+    for (size_t i = 1; i < count; ++i)
+        if (blocks[i]->guest != blocks[0]->guest) {
+            *why = "blocks of more than one guest"; // leave writes the program counter where one guest has it
+            return -1;
+        }
     BlockOrder *sorted = malloc(count * sizeof(*sorted));
     if (!sorted) {
         *why = "out of memory";
@@ -1063,19 +1222,24 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
     static const unsigned char magic[] = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00};
     put_bytes(&module, magic, sizeof(magic));
 
-    // Types: the block's, the helper's, the operation's.
-    uleb(&body, 3);
+    // Types: the block's, the helper's, the operation's, the access's, leave's.
+    uleb(&body, 5);
     put(&body, 0x60), uleb(&body, 2), put(&body, T_I32), put(&body, T_I32), uleb(&body, 1), put(&body, T_I32);
     put(&body, 0x60), uleb(&body, 5), put(&body, T_I32), put(&body, T_I32), put(&body, T_I64), put(&body, T_I64),
         put(&body, T_I64), uleb(&body, 1), put(&body, T_I64);
     put(&body, 0x60), uleb(&body, 4), put(&body, T_I32), put(&body, T_I64), put(&body, T_I64), put(&body, T_I64),
         uleb(&body, 1), put(&body, T_I64);
+    put(&body, 0x60), uleb(&body, 3), put(&body, T_I32), put(&body, T_I64), put(&body, T_I32), uleb(&body, 1),
+        put(&body, T_I32);
+    put(&body, 0x60), uleb(&body, 5), put(&body, T_I32), put(&body, T_I32), put(&body, T_I64), put(&body, T_I64),
+        put(&body, T_I64), uleb(&body, 1), put(&body, T_I32);
     section(&module, 1, &body);
 
     body.size = 0;
-    uleb(&body, 5);
+    uleb(&body, 6);
     name(&body, "vmia"), name(&body, "helper"), put(&body, 0x00), uleb(&body, TYPE_HELPER);
     name(&body, "vmia"), name(&body, "op"), put(&body, 0x00), uleb(&body, TYPE_OP);
+    name(&body, "vmia"), name(&body, "access"), put(&body, 0x00), uleb(&body, TYPE_ACCESS);
     name(&body, "vmia"), name(&body, "memory"), put(&body, 0x02), put(&body, 0x00), uleb(&body, 0);
     name(&body, "vmia"), name(&body, "table"), put(&body, 0x01), put(&body, T_FUNCREF), put(&body, 0x00),
         uleb(&body, 0);
@@ -1083,8 +1247,9 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
     section(&module, 2, &body);
 
     body.size = 0;
-    uleb(&body, count);
+    uleb(&body, count + 1);
     for (size_t i = 0; i < count; ++i) uleb(&body, TYPE_BLOCK);
+    uleb(&body, TYPE_LEAVE);
     section(&module, 3, &body);
 
     // Elements: the blocks into table 0 from the imported global's place.
@@ -1097,7 +1262,7 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
     section(&module, 9, &body);
 
     body.size = 0;
-    uleb(&body, count);
+    uleb(&body, count + 1);
     Buffer fn = {0};
     int failed = 0;
     for (size_t i = 0; i < count && !failed; ++i) {
@@ -1106,6 +1271,13 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
             failed = 1;
             break;
         }
+        uleb(&body, fn.size);
+        put_bytes(&body, fn.bytes, fn.size);
+        if (fn.failed) failed = 1;
+    }
+    if (!failed) {
+        fn.size = 0;
+        leave(blocks[0]->guest, &fn);
         uleb(&body, fn.size);
         put_bytes(&body, fn.bytes, fn.size);
         if (fn.failed) failed = 1;
@@ -1124,6 +1296,12 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
 }
 
 // ---- The runtime's side -------------------------------------------------------------------------------------
+
+uint32_t ir_wasm_access(const IrWasmContext *context, uint64_t address, uint32_t size) {
+    const GuestWindow *window = (const GuestWindow *)(uintptr_t)context->window;
+    unsigned need = GUEST_WINDOW_PAGE_READ | (size & IR_WASM_ACCESS_STORE ? GUEST_WINDOW_PAGE_WRITE : 0);
+    return (uint32_t)guest_window_paged_access(window, address, size & ~(uint32_t)IR_WASM_ACCESS_STORE, need);
+}
 
 uint64_t ir_wasm_op(uint32_t opcode, uint64_t a, uint64_t b, uint64_t c) {
     switch ((IrOpcode)opcode) {
