@@ -10,7 +10,11 @@
 // the SHA-256 of its bytes, which the loader checks of what it fetched; an image the page made is
 // named by its region (the profile's `region` line: the file's content digest and its place).
 //
-//   modules  `${translator} ${sha256}` -> {bytes, module?}     module: where the browser can store a
+//   modules  `${translator} ${sha256}` -> {bytes, module?}     bytes: a Blob (a Uint8Array in records
+//                                                              kept before), whose bytes the browser
+//                                                              keeps out of the worker's heap: a
+//                                                              Response of it compiles as it streams;
+//                                                              module: where the browser can store a
 //                                                              compiled WebAssembly.Module (Chromium
 //                                                              cannot: DataCloneError), else compiled
 //                                                              again from the bytes
@@ -75,12 +79,12 @@ export class AotStore {
     await finished(transaction);
   }
 
-  // Module `name` as kept: {bytes, module?}, or undefined.
+  // Module `name` as kept: {bytes (a Blob or a Uint8Array), module?}, or undefined.
   async module(name) {
     return done(this.#db.transaction('modules').objectStore('modules').get(this.#prefix + name));
   }
 
-  // Keeps module `name`: its bytes, and the compiled module where the browser can store one.
+  // Keeps module `name`: its bytes (a Blob), and the compiled module where the browser can store one.
   async putModule(name, bytes, module) {
     await this.#putModules([{name, bytes, module}]);
   }

@@ -8,6 +8,7 @@
 //
 //   const vmia = await Vmia.load(wasmBytes, {stdout: bytes => ..., stderr: bytes => ...});
 //   vmia.image('alpine', packBytes);                 // an ELFROOT pack (tools/pack_rootfs.py)
+//   await vmia.imageFrom('alpine', chunks, size);    // or one read into the module as it comes
 //   const status = await vmia.run(['run', 'alpine', '/bin/busybox', 'sh', '-c', 'ls / | wc -l']);
 //
 // run resolves with the instance's exit status: the guest's, 125 when vmia could not start it, 2
@@ -149,6 +150,29 @@ export class Vmia {
     const at = this.#copyIn(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
     if (this.#exports.vmia_image(this.#string(name), at, bytes.byteLength ?? bytes.length))
       throw new Error('vmia: no memory for the image');
+  }
+
+  // The same, of `size` bytes that come as `chunks` (an async iterable of Uint8Array: a download's
+  // body as it comes), each written into the module's memory as it comes: no copy of the image is
+  // made or left in JavaScript, where one would wait for the collector long after (refactor/
+  // 34-wasm.md, section 4.0). `progress(done)`, when given, hears of each chunk.
+  async imageFrom(name, chunks, size, progress) {
+    const at = this.#exports.vmia_alloc(size);
+    if (!at) throw new Error('vmia: no memory for the image');
+    let done = 0;
+    try {
+      for await (const chunk of chunks) {
+        if (done + chunk.length > size) throw new Error(`vmia: image ${name} is longer than ${size} bytes`);
+        this.#bytes().set(chunk, at + done);
+        done += chunk.length;
+        progress?.(done);
+      }
+      if (done !== size) throw new Error(`vmia: image ${name} ended after ${done} of ${size} bytes`);
+    } catch (error) {
+      this.#exports.vmia_free(at);
+      throw error;
+    }
+    if (this.#exports.vmia_image(this.#string(name), at, size)) throw new Error('vmia: no memory for the image');
   }
 
   // An image of modules made ahead of time (`index`, its bytes: vmia-aot-build --target wasm32, or

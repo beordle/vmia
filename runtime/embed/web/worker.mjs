@@ -26,28 +26,59 @@ const TRANSLATE_EVERY_MS = 1000; // how often the interpreter's new blocks go to
 // compiled vmia.wasm is shared; its instance is made again in a few milliseconds).
 const TRANSLATOR_IDLE_MS = 10000;
 
-// The bytes of `name`, telling the page how far it got.
-async function fetchBytes(name, label) {
+// The module `name`, compiled as it comes where the server says it is WebAssembly (no copy of its
+// bytes is left in JavaScript), else from its bytes.
+async function fetchModule(name) {
   const response = await fetch(new URL(name, import.meta.url));
   if (!response.ok) throw new Error(`${name}: ${response.status} ${response.statusText}`);
-  const total = Number(response.headers.get('content-length')) || 0;
-  if (!response.body || !total) return new Uint8Array(await response.arrayBuffer());
-  const bytes = new Uint8Array(total);
+  if (WebAssembly.compileStreaming && response.headers.get('content-type')?.startsWith('application/wasm'))
+    return WebAssembly.compileStreaming(response);
+  return WebAssembly.compile(await response.arrayBuffer());
+}
+
+// The root file system, read as it comes from the start (so the download never waits for
+// vmia.wasm) and given to the instance chunk by chunk once it is there (Vmia.imageFrom): no copy
+// of the whole pack is made in JavaScript, where it would wait for the collector, the worker being
+// idle, as long as the shell runs. {size, chunks}: size null where the server gives no
+// Content-Length, and then the bytes instead.
+async function fetchPack(name, label) {
+  const response = await fetch(new URL(name, import.meta.url));
+  if (!response.ok) throw new Error(`${name}: ${response.status} ${response.statusText}`);
+  const size = Number(response.headers.get('content-length')) || 0;
+  if (!response.body || !size) return {size: null, bytes: new Uint8Array(await response.arrayBuffer())};
   const reader = response.body.getReader();
-  let done = 0, shown = -1;
-  for (;;) {
-    const {value, done: finished} = await reader.read();
-    if (finished) break;
-    if (done + value.length > total) throw new Error(`${name}: longer than its Content-Length`);
-    bytes.set(value, done);
-    done += value.length;
-    const percent = Math.floor((100 * done) / total);
-    if (percent !== shown) {
-      shown = percent;
-      postMessage({type: 'status', text: `Loading ${label}: ${(done / 1048576).toFixed(1)} of ${(total / 1048576).toFixed(1)} MiB`});
+  const queue = [];
+  let ended = false, failed = null, wake = null, came = 0, shown = -1;
+  (async () => {
+    try {
+      for (;;) {
+        const {value, done} = await reader.read();
+        if (done) break;
+        queue.push(value);
+        came += value.length;
+        const percent = Math.floor((100 * Math.min(came, size)) / size);
+        if (percent !== shown) {
+          shown = percent;
+          postMessage({type: 'status', text: `Loading ${label}: ${(came / 1048576).toFixed(1)} of ${(size / 1048576).toFixed(1)} MiB`});
+        }
+        wake?.();
+      }
+    } catch (error) {
+      failed = error;
     }
-  }
-  return done === total ? bytes : bytes.subarray(0, done);
+    ended = true;
+    wake?.();
+  })();
+  const chunks = {async *[Symbol.asyncIterator]() {
+    for (;;) {
+      while (queue.length) yield queue.shift();
+      if (failed) throw failed;
+      if (ended) return;
+      await new Promise(resolve => wake = resolve);
+      wake = null;
+    }
+  }};
+  return {size, chunks};
 }
 
 // The JSON of `name`, or null when the server has none.
@@ -59,8 +90,6 @@ async function fetchJson(name) {
 // A step of the start, for the page's trail (page.mjs): `replace` takes the place of the last
 // `running:` step.
 const trail = (text, replace = false) => postMessage({type: 'trail', text, replace});
-
-const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 
 // What happened to the code made ahead of time, for the page (and the test, tests/web).
 const aot = {
@@ -74,33 +103,42 @@ const aot = {
   counts: null, // Vmia.aotCounts
 };
 
-// The module named `name` (its SHA-256), compiled: from the store, or else fetched from `url` (its
-// digest checked, where the page has crypto.subtle) and kept. One promise a name.
+// A module's bytes compiled: as they stream where the browser can (a Response or a Blob, whose bytes
+// then never come into JavaScript, to wait there for the collector as long as the shell runs), else
+// from their bytes.
+async function compileFrom(source) {
+  if (source instanceof Blob) source = new Response(source, {headers: {'content-type': 'application/wasm'}});
+  if (!(source instanceof Response)) return WebAssembly.compile(source);
+  if (WebAssembly.compileStreaming) {
+    const streamed = await WebAssembly.compileStreaming(source.clone()).catch(() => null);
+    if (streamed) return streamed;
+  }
+  return WebAssembly.compile(await source.arrayBuffer());
+}
+
+// Subresource Integrity's form of a hex SHA-256: the browser checks what it fetched against it.
+const integrity = digest => `sha256-${btoa(String.fromCharCode(...digest.match(/../g).map(h => parseInt(h, 16))))}`;
+
+// The module named `name` (its SHA-256), compiled: from the store, or else fetched from `url` (the
+// browser checking its digest) and kept, as a Blob (store.mjs). One promise a name.
 function moduleLoader(store, url) {
   const loading = new Map();
   const load = async name => {
     const kept = await store?.module(name).catch(() => undefined);
     if (kept) {
       ++aot.modules.fromStore;
-      trail(`module ${name.slice(0, 8)} from the store (${kept.module instanceof WebAssembly.Module ? 'compiled' : `${kept.bytes.length} bytes`})`);
-      const module = kept.module instanceof WebAssembly.Module ? kept.module : await WebAssembly.compile(kept.bytes);
+      trail(`module ${name.slice(0, 8)} from the store (${kept.module instanceof WebAssembly.Module ? 'compiled' : 'bytes'})`);
+      const module = kept.module instanceof WebAssembly.Module ? kept.module : await compileFrom(kept.bytes);
       trail(`module ${name.slice(0, 8)} compiled`);
       return module;
     }
     trail(`module ${name.slice(0, 8)} fetched`);
-    const response = await fetch(url(name));
+    const response = await fetch(url(name), {integrity: integrity(name)});
     if (!response.ok) throw new Error(`${name}: ${response.status}`);
-    // Compiled as it comes where the server says it is WebAssembly; the bytes are kept too.
-    const [streamed, bytes] = await Promise.all([
-      WebAssembly.compileStreaming(response.clone()).catch(() => null),
-      response.arrayBuffer().then(b => new Uint8Array(b)),
-    ]);
-    if (crypto.subtle && hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))) !== name)
-      throw new Error(`${name}: not the module of that digest`);
-    const module = streamed ?? await WebAssembly.compile(bytes);
-    trail(`module ${name.slice(0, 8)} compiled (${bytes.length} bytes)`);
+    const [module, blob] = await Promise.all([compileFrom(response.clone()), response.blob()]);
+    trail(`module ${name.slice(0, 8)} compiled (${blob.size} bytes)`);
     ++aot.modules.fetched;
-    store?.putModule(name, bytes, module).catch(() => {});
+    store?.putModule(name, blob, module).catch(() => {});
     return module;
   };
   const compiled = new Map(); // what came: given as it is, so that the instance takes it at once
@@ -132,9 +170,9 @@ onmessage = async ({data}) => {
     aot.preload = data.preload !== 'off';
     aot.translate = data.translate !== 'off';
     // The pack comes while vmia.wasm is compiled and the code made ahead of time is taken.
-    let pack = fetchBytes('rootfs.pack', 'the root file system');
+    const pack = fetchPack('rootfs.pack', 'the root file system');
     const manifest = aot.enabled ? fetchJson('rootfs.aot.json').catch(() => null) : null;
-    const wasm = await fetchBytes('vmia.wasm', 'vmia.wasm').then(bytes => WebAssembly.compile(bytes));
+    const wasm = await fetchModule('vmia.wasm');
     trail('vmia.wasm compiled');
     vmia = await Vmia.load(wasm, {
       stdout: bytes => postMessage({type: 'output', bytes}, [bytes.buffer]),
@@ -145,10 +183,10 @@ onmessage = async ({data}) => {
     });
     const taking = aot.enabled ? takeImages(wasm, manifest) : null;
     trail('vmia.wasm instantiated');
-    vmia.image('rootfs', await pack);
+    const root = await pack;
+    if (root.size === null) vmia.image('rootfs', root.bytes);
+    else await vmia.imageFrom('rootfs', root.chunks, root.size);
     trail('root file system in');
-    // The module keeps its own copy: this one would live as long as the shell does (the await below).
-    pack = null;
     const images = await taking;
     if (aot.enabled) trail(`code made ahead of time taken: ${aot.modules.fromStore + aot.modules.fetched} modules, ${aot.modules.failed} failed`);
     let size = {cols: data.cols, rows: data.rows};
@@ -175,17 +213,17 @@ onmessage = async ({data}) => {
 };
 
 // The index of the shipped image the manifest names (build_web.sh), as kept by its digest or else
-// fetched, checked and kept; null when there is none.
+// fetched (the browser checking its digest) and kept; null when there is none.
 async function shippedIndex(store, manifest) {
   if (!manifest?.sha256) return null;
   const kept = await store?.module(manifest.sha256).catch(() => undefined);
-  if (kept) return kept.bytes;
-  const response = await fetch(new URL(manifest.index, import.meta.url));
-  if (!response.ok) return null;
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  if (crypto.subtle && hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))) !== manifest.sha256) return null;
-  store?.putModule(manifest.sha256, bytes).catch(() => {});
-  return bytes;
+  if (kept) return kept.bytes instanceof Blob ? new Uint8Array(await kept.bytes.arrayBuffer()) : kept.bytes;
+  const response = await fetch(new URL(manifest.index, import.meta.url), {integrity: integrity(manifest.sha256)})
+    .catch(() => null);
+  if (!response?.ok) return null;
+  const blob = await response.blob();
+  store?.putModule(manifest.sha256, blob).catch(() => {});
+  return new Uint8Array(await blob.arrayBuffer());
 }
 
 // The shipped image and the ones the page made, handed to the instance with their modules compiled

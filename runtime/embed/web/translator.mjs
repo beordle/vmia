@@ -35,7 +35,9 @@ async function build(request) {
     const profile = (before?.profile ?? '') + request.profile;
     const built = vmia.aotBuild({...request, profile});
     const ms = performance.now() - began;
-    const modules = await Promise.all(built.modules.map(async m => ({...m, module: await WebAssembly.compile(m.bytes)})));
+    // Kept as Blobs (store.mjs): the vmia worker compiles them from there, their bytes never in its heap.
+    const modules = await Promise.all(built.modules.map(async m =>
+      ({name: m.name, bytes: new Blob([m.bytes]), module: await WebAssembly.compile(m.bytes)})));
     await store?.putImage({region: request.region, profile, index: built.index, blocks: built.translated}, modules)
       .catch(error => console.warn(`vmia: the image made here was not kept: ${error.message}`));
     postMessage({type: 'built', region: request.region, index: built.index, blocks: built.translated,
