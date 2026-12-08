@@ -5,71 +5,20 @@
 # that no longer has its call.
 #
 # Two kinds. A fact of the host, which no command line says, may be added with a reason here.
-# The rest is macOS's own launcher, display and workers, which read their settings from the
-# environment until macOS's step of refactor/31-cli.md (step 4): remove those lines, never add them.
+# The rest is macOS's display (display/), which no command line starts until --gui comes to
+# macOS's (refactor/31-cli.md, section 7, step 4): remove those lines, never add them.
 
 # Facts of the host.
 cli/install.c *                  # HTTPS_PROXY, NO_PROXY, SSL_CERT_FILE, SSL_CERT_DIR (refactor/34-fetch.md)
 cli/main.c VMIA_HOME             # the state directory, before any command is parsed
 host/posix/host_memory.c TMPDIR  # where anonymous shared memory is backed
+host/posix/state_dir.c HOME      # the default VMIA_HOME, on Linux and macOS
 host/win32/launcher.c *          # VMIA_HOME and the proxy variables, made UTF-8 for cli/
 host/win32/launcher.c LOCALAPPDATA
-worker/linux_x86_64.c HOME       # the default VMIA_HOME
 
-# macOS until step 4 of refactor/31-cli.md: remove lines, never add them.
-cli/instances.c *
-cli/instances.c ELFRUN_ALLOW_SETUID
-cli/instances.c ELFRUN_USER
-cli/instances.c VMIA_GUI_GEOMETRY
-cli/instances.c VMIA_NO_XWAYLAND
-cli/instances.c VMIA_XVFB_SCREEN
-cli/runtime_locate.c HOME
-cli/runtime_locate.c VMIA_HOME
-cli/runtime_locate.c VMIA_REPO
-cli/runtime_locate.c VMIA_ROSETTA_WORKER
+# macOS's display, until --gui comes to its command line (refactor/31-cli.md, section 7, step 4):
+# remove lines, never add them.
 display/display_cocoa.m VMIA_GUI_DUMP_PNG
 display/display_cocoa.m VMIA_SCALE
 display/wayland.c VMIA_WINE_LEGACY_POPUPS
 display/wayland.c VMIA_WL_DEBUG
-host/darwin/compat_x86.c ELFRUN_COMPAT_TRACE
-host/darwin/darwin_guest.c ELFRUN_DNS
-host/darwin/darwin_guest.c ELFRUN_EGRESS
-host/darwin/darwin_guest.c VMIA_PROXY
-host/darwin/fixed_native.c ELFRUN_CODE_WRITE_WATCH
-host/darwin/fixed_native.c ELFRUN_SECCOMP_TRACE
-host/darwin/fixed_native.c ELFRUN_SHADOW_SHARE
-host/darwin/fixed_native.c ELFRUN_SYSCALL_STATS
-host/darwin/instance.c ELFRUN_EGRESS
-host/darwin/instance.c ELFRUN_INSTANCE_TMP
-host/darwin/instance.c ELFRUN_TRAY_SOCK
-host/darwin/instance.c ELFRUN_VIRGL_SOCK
-host/darwin/instance.c ELFRUN_WAYLAND_SOCK
-host/darwin/instance.c VMIA_PROXY
-host/darwin/process.c *
-host/darwin/process.c ELFRUN_ALLOW_SETUID
-host/darwin/process.c ELFRUN_CODE_WRITE_WATCH
-host/darwin/process.c ELFRUN_GDB
-host/darwin/process.c ELFRUN_SHADOW_BANKS
-host/darwin/process.c ELFRUN_SHADOW_CHECKED
-host/darwin/process.c ELFRUN_SHADOW_FAULTS
-host/darwin/process.c ELFRUN_SYSCALL_STATS
-host/darwin/process.c ELFRUN_TRACE
-host/darwin/process.c ELFRUN_USER
-host/darwin/process.c ELFRUN_WINDOW
-host/darwin/process.c ELFRUN_WINDOW_ARENA
-host/darwin/process.c ELFRUN_WINDOW_FORK
-host/darwin/process.c ELFRUN_WINDOW_SHIFT
-host/darwin/process.c ELFRUN_WINDOW_SIZE
-host/darwin/rootfs.c ELFRUN_ROOT_CACHE
-host/darwin/rootfs.c ELFRUN_WRITABLE_ROOT
-host/darwin/shadow_x86_64.c ELFRUN_SHADOW_TRACE
-worker/darwin_aarch64.c ELFRUN_ALLOW_SETUID
-worker/darwin_aarch64.c ELFRUN_SYSCALL_STATS
-worker/darwin_aarch64.c ELFRUN_TRACE
-worker/darwin_aarch64.c ELFRUN_USER
-worker/darwin_aarch64.c TERM
-worker/darwin_x86_64.c ELFRUN_ALLOW_SETUID
-worker/darwin_x86_64.c ELFRUN_CPU
-worker/darwin_x86_64.c ELFRUN_INSN_POLICY
-worker/darwin_x86_64.c ELFRUN_TRACE
-worker/darwin_x86_64.c ELFRUN_USER

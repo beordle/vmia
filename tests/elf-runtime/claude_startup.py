@@ -17,17 +17,16 @@ import tempfile
 import termios
 import time
 
-from suite import clean_instances, start_instance
 
 
 TERMINAL_ESCAPE = re.compile(rb'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x1b\x07]*(?:\x07|\x1b\\)')
 PROMPT = '❯'.encode()
-INPUT = b'elfrun_input_probe'
+INPUT = b'vmia_input_probe'
 GUEST_ENV = {
     'TERM': 'xterm-256color', 'LANG': 'en_US.UTF-8',
     'DISABLE_TELEMETRY': '1', 'DISABLE_AUTOUPDATER': '1',
     'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '1',
-    'ANTHROPIC_AUTH_TOKEN': 'elfrun-local-startup-test',
+    'ANTHROPIC_AUTH_TOKEN': 'vmia-local-startup-test',
     'ANTHROPIC_BASE_URL': 'http://127.0.0.1:1',
 }
 
@@ -38,19 +37,18 @@ class ReadinessError(RuntimeError):
         self.metrics = metrics
 
 
-def observed_cpu_seconds(process, supervisor):
+def observed_cpu_seconds(process, instance):
+    """The CPU time of `process`, or with `instance` (vmia run) of its guest's worker: the child of
+    the instance's supervisor, which is the child of vmia."""
     pid = process.pid
-    if supervisor is not None:
+    if instance:
         jobs = subprocess.run(['/bin/ps', '-axww', '-o', 'pid=,ppid=,comm='],
                               stdout=subprocess.PIPE, text=True, check=True)
-        workers = []
-        for line in jobs.stdout.splitlines():
-            fields = line.split(maxsplit=2)
-            if len(fields) != 3:
-                continue
-            child, parent, command = fields
-            if int(parent) == supervisor.pid and Path(command).name == 'ELFRuntimeWorker':
-                workers.append(int(child))
+        table = [line.split(maxsplit=2) for line in jobs.stdout.splitlines()]
+        table = [(int(child), int(parent), command) for child, parent, command in (f for f in table if len(f) == 3)]
+        supervisors = {child for child, parent, _ in table if parent == process.pid}
+        workers = [child for child, parent, command in table
+                   if parent in supervisors and Path(command).name == 'ELFRuntimeWorker']
         if len(workers) != 1:
             return None
         pid = workers[0]
@@ -66,7 +64,7 @@ def observed_cpu_seconds(process, supervisor):
     return round(86400 * days + elapsed, 4)
 
 
-def measure(command, directory, environment, timeout, *, cpu_time=False, supervisor=None):
+def measure(command, directory, environment, timeout, *, cpu_time=False, instance=False):
     master, slave = os.openpty()
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 120, 0, 0))
@@ -109,15 +107,15 @@ def measure(command, directory, environment, timeout, *, cpu_time=False, supervi
                         break
                 if 'input_rendered_seconds' not in metrics:
                     terminal_output = TERMINAL_ESCAPE.sub(b'', output)
-                    diagnostic = terminal_output.rfind(b'elfrun fault signal=')
-                    shadow = terminal_output.rfind(b'elfrun probe execute:')
+                    diagnostic = terminal_output.rfind(b'vmia fault signal=')
+                    shadow = terminal_output.rfind(b'vmia probe execute:')
                     if 0 <= shadow < diagnostic and diagnostic - shadow < 512:
                         diagnostic = shadow
                     tail = terminal_output[diagnostic:] if diagnostic >= 0 else terminal_output[-700:]
                     raise ReadinessError(f'terminal readiness failed after {time.monotonic() - started:.2f}s, '
                                          f'exit={process.poll()}, output={tail[-1500:]!r}', metrics)
                 if cpu_time:
-                    observed = observed_cpu_seconds(process, supervisor)
+                    observed = observed_cpu_seconds(process, instance)
                     if observed is None:
                         raise RuntimeError('could not sample CPU time for a unique Claude worker')
                     metrics['observed_cpu_seconds'] = observed
@@ -137,7 +135,7 @@ def measure(command, directory, environment, timeout, *, cpu_time=False, supervi
 
 
 def trial(args, mode):
-    with tempfile.TemporaryDirectory(prefix='elfrun-claude-startup-', dir='/private/tmp') as temporary:
+    with tempfile.TemporaryDirectory(prefix='vmia-claude-startup-', dir='/private/tmp') as temporary:
         directory = Path(temporary)
         home = directory / 'home'
         config_dir = home / '.claude'
@@ -161,17 +159,10 @@ def trial(args, mode):
             if error.errno != errno.EXDEV:
                 raise
             shutil.copy2(args.guest, executable)
-        supervisors = []
-        control = directory / 'control.sock'
-        try:
-            start_instance(args.launcher, args.rootfs, control, supervisors, home)
-            command = [args.launcher, 'run', '--instance', control, '/bin/busybox', 'sh', '-c',
-                       'cd /root/project && exec /bin/busybox env "$@" /root/claude', 'startup',
-                       *[f'{name}={value}' for name, value in GUEST_ENV.items()]]
-            return measure(command, directory, environment, args.timeout,
-                           cpu_time=args.cpu_time, supervisor=supervisors[-1][1])
-        finally:
-            clean_instances(supervisors)
+        command = [args.launcher, 'run', '--root', f'{args.rootfs}:ro', '-v', f'{home}:/root',
+                   '/bin/busybox', 'sh', '-c', 'cd /root/project && exec /bin/busybox env "$@" /root/claude', 'startup',
+                   *[f'{name}={value}' for name, value in GUEST_ENV.items()]]
+        return measure(command, directory, environment, args.timeout, cpu_time=args.cpu_time, instance=True)
 
 
 def main():

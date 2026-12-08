@@ -126,7 +126,7 @@ they point `images/default/rootfs` at `VMIA_TEST_ROOTFS`. On Windows the image i
 | Host | Guest | How to build | State |
 | --- | --- | --- | --- |
 | Linux x86-64 | x86-64 | `runtime/tools/build_linux.sh` | runs here as `vmia`; the reference for every other host |
-| macOS Apple Silicon | AArch64, and x86-64 through Rosetta | `runtime/build.sh`, `runtime/macos/build_cli.sh` (needs Xcode) | runs on a Mac only; from Linux it can be compiled, not run |
+| macOS Apple Silicon | AArch64, and x86-64 through Rosetta | `runtime/build.sh` (AArch64), `runtime/build_rosetta_macos.sh` (x86-64); needs Xcode | runs on a Mac only; from Linux it can be compiled, not run |
 | Windows x64 | x86-64 | `runtime/tools/build_windows.sh` (zig) | runs under wine from Linux; native Windows results are not recorded yet |
 | Windows ARM64 | AArch64 | `runtime/tools/build_windows.sh --arch aarch64` | links; has not been run |
 | WebAssembly (Node, a browser page) | x86-64, on the IR interpreter | `runtime/tools/build_wasm.sh` (zig) writes `vmia.wasm`; `runtime/embed/js/node.mjs` runs it; `runtime/tools/build_web.sh ROOTFS OUT` makes the page's static directory, `node runtime/embed/web/serve.mjs OUT` serves it | runs here in Node: check V (`tests/wasm/run.sh`) runs `busybox sh -c 'ls / \| wc -l'` and a few more against the native answers; the page runs a login shell on a terminal in headless Chromium (check H, `tests/web/run.sh`); Safari, Firefox and real devices not tried (`runtime/refactor/39-terminals.md` section 6) |
@@ -157,9 +157,9 @@ those.
 | `embed/web/` | the browser page: `page.mjs` (the terminal, on the main thread), `worker.mjs` (vmia in a Web Worker), `serve.mjs` (a development server, Node only) | hold what `vmia.mjs` can do for every JavaScript host |
 | `third_party/` | upstream code vendored unchanged, each with an `UPSTREAM.txt` saying where from and how to update it: zstd's decoder, Mbed TLS, a subset of SoftFloat 3e (`arch/x86_64`'s x87), xterm.js (the page's terminal) | be edited: its own unit beside it includes it |
 
-The command line is being made one program on every host (`runtime/refactor/31-cli.md`): the
-Linux and Windows builds are there; the macOS build still has its own launchers (`elfrun`,
-`cli/vmia.c`) and reads `ELFRUN_*` variables until its step.
+The command line is one program on every host (`runtime/refactor/31-cli.md`). macOS's `vmia`
+(`host/darwin/launch.c`) does not have named instances (`--name`, so `exec`, `snapshot`, `stop`),
+`--upper` (so `vmia shell`), images or `--gui` yet; it says so and exits.
 
 `runtime/sources.txt` lists every compilation unit; a new `.c` file must be added there.
 `tools/check_layout.sh` enforces the include directions above.
@@ -215,8 +215,8 @@ sh runtime/tools/check_build.sh --only H     # the browser page in headless Chro
   and listed by the worker that assembles that layer. Do not add a `getenv` for a setting. Every variable
   still read is a line of `runtime/tools/environment_known.txt`, and check A fails on a read
   without one: facts of the host (`HOME`, `TMPDIR`, the proxy variables `vmia` honours), and
-  macOS's own launcher and its `ELFRUN_*` until its step of `runtime/refactor/31-cli.md`
-  (section 3), which only shrink. The Linux, Windows and WebAssembly workers read none.
+  macOS's display until `--gui` comes (`runtime/refactor/31-cli.md`, section 3), which only
+  shrinks. No worker reads any: macOS's get a `WorkerSpec` (`core/instance/worker_spec.h`).
 - **A feature arrives with its check and its design.** Its test runs in a letter of
   `runtime/tools/check_build.sh` (and the script's table of scenarios names the letter for its
   paths); its design is a section of `runtime/refactor/`, with what is not done and what was not

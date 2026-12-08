@@ -8,10 +8,10 @@
 // (section 15) has one like its creator's (darwin_space_init_like):
 //
 // - the host's own memory (darwin_space_init): guest addresses are the host's, and the guest's
-//   memory is outside core/mm (darwin_guest.c's own calls). No checkpoint, no ELFRUN_WINDOW;
+//   memory is outside core/mm (darwin_guest.c's own calls). No checkpoint, no --debug window;
 // - the checkpoint reservation (darwin_space_init_reserved): 8 GiB at 0x8000000000, where guest
 //   addresses are the host's (an identity window, which translated code needs no conversion for).
-//   What a checkpointed guest without ELFRUN_WINDOW runs in. It is at one address on every Mac, so
+//   What a checkpointed guest without --debug window runs in. It is at one address on every Mac, so
 //   that a snapshot's addresses are the same everywhere: a host process has at most one;
 // - a linear guest window (darwin_space_init_linear) and a chunked one (darwin_space_init_chunked,
 //   arch/window.h; core/mm/guest_window.h), as host/linux/window_memory.c's on Linux: the window's

@@ -11,11 +11,7 @@ target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 a
 target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 windows-common windows-x64 cli cli-main archive fetch
 target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot windows-common windows-arm64 cli cli-main archive fetch
 target darwin-worker: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot darwin-guest darwin-aarch64 macos-worker
-target darwin-launcher: core abi host-darwin macos-launcher
-target darwin-cli: macos-cli
-# Fetching on Darwin: no Darwin program links it until macOS's vmia is the shared command
-# (refactor/31-cli.md, section 6); check B compiles it.
-target darwin-fetch: fetch fetch-darwin
+target darwin-launcher: core abi host-darwin macos-launcher cli cli-main archive fetch fetch-darwin
 target darwin-x86_64-worker: core abi host-darwin darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 darwin-guest macos-x86_64-worker
 # The iOS worker: a static library an app links (worker/ios_aarch64.h is its interface), every guest
 # process in the app's process (refactor/06-hosts.md, section 6.4). Check G compiles it for
@@ -97,6 +93,7 @@ core/util/debug_options.c
 core/instance/run_spec.c
 core/instance/window_setting.c
 core/instance/control.c
+core/instance/worker_spec.c
 core/fs/builtin.c
 core/fs/mount_plan.c
 core/fs/kernfs.c
@@ -326,6 +323,8 @@ host/darwin/guest_services.c
 
 [macos-x86_64-worker]
 worker/darwin_x86_64.c
+host/darwin/worker_start.c
+host/darwin/switches.c
 host/darwin/program_x86_64.c
 host/darwin/memory_x86_64.c
 host/darwin/shadow_x86_64.c
@@ -489,15 +488,22 @@ host/darwin/shadow_share.c
 # The macOS AArch64 worker: a process its instance's supervisor spawns.
 [macos-worker]
 worker/darwin_aarch64.c
+host/darwin/worker_start.c
+host/darwin/switches.c
 
 # The iOS AArch64 worker: a library in an app's process, which creates no process.
 [ios-worker]
 worker/ios_aarch64.c
 
-# The launcher holds the guest's host directories as DirFs (host/darwin/rootfs.h), and is built with the
-# core section for them.
+# macOS's `vmia`: the command line (cli, cli-main) with macOS's side of it (host/darwin/launch.c,
+# refactor/31-cli.md step 4), the supervisor of an instance, which holds the guest's host
+# directories as DirFs (host/darwin/rootfs.h) and so is built with the core section, and the tables
+# of the workers' debugging switches, which it lists and checks.
 [macos-launcher]
-host/darwin/launcher.c
+host/darwin/launch.c
+host/posix/state_dir.c
+host/darwin/switches.c
+engine/shadow/switches.c
 host/darwin/instance.c
 host/darwin/process.c
 host/darwin/rootfs.c
@@ -624,12 +630,10 @@ cli/embed.c
 core/instance/run_spec.c
 core/util/debug_options.c
 
-[macos-cli]
-cli/vmia.c
-cli/images.c
-cli/instances.c
-cli/runtime_locate.c
-cli/gui.c
+# The macOS Wayland compositor and its window (display/): what --gui starts, which no program links
+# until --gui comes to macOS's command line (refactor/31-cli.md, section 7, step 4). Check B
+# compiles its C.
+[macos-display]
 display/wayland.c
 display/display_cocoa.m
 
@@ -670,6 +674,7 @@ engine/shadow/code_space.c
 engine/shadow/share.c
 engine/shadow/share_cache.c
 engine/shadow/share_aot.c
+engine/shadow/switches.c
 
 # The GDB/LLDB remote serial protocol server of the shadow engines (engine/shadow/gdb_rsp.h), on
 # the host's TCP transport (core/host_rsp.h), which the program's host section brings.

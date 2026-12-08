@@ -145,15 +145,15 @@ typedef struct {
 // more directory at a guest path of its own (NULL: none).
 typedef struct {
     const char *root, *home;
-    int writable_root; // also with ELFRUN_WRITABLE_ROOT=1
+    int writable_root;
+    int immutable_root; // read-only, and nothing changes it while the guest runs (--root DIR:immutable)
     const char *volume, *volume_guest;
     int volume_writable;
 } RootfsConfig;
 
 // Mount the guest root, optional /root and volume, and /tmp. A supplied scratch directory belongs
 // to the launcher. Otherwise the broker creates and removes its own scratch directory. The root
-// is writable only as `config` says; with ELFRUN_ROOT_CACHE=immutable instead, nothing changes
-// it while the guest runs. Returns 0, or -1 with errno set.
+// is writable, or immutable, only as `config` says. Returns 0, or -1 with errno set.
 int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_directory);
 void rootfs_destroy(Rootfs *fs);
 

@@ -12,6 +12,8 @@
 #include "../host/darwin/process.h"
 #include "../host/darwin/program_x86_64.h"
 #include "../host/darwin/shadow_x86_64.h"
+#include "../host/darwin/switches.h"
+#include "../host/darwin/worker_start.h"
 #include "../abi/guest_abi.h"
 #include "../engine/shadow/gdb_rsp.h"
 #include "core/util/debug_options.h"
@@ -68,7 +70,7 @@ static _Thread_local int holding, memory_depth;
 static _Thread_local int forked_child;
 
 static int report(const char *what) {
-    fprintf(stderr, "elfrun: %s\n", what);
+    fprintf(stderr, "vmia: %s\n", what);
     return 125;
 }
 
@@ -121,7 +123,7 @@ static void deliver_signal(X86ThreadState *state, const X86ShadowSignal *event) 
     X86Thread *thread = of_state(state);
     KernelTask *task = &thread->thread.task;
     if (event && !event->precise) {
-        fprintf(stderr, "elfrun: x86-64 fault inside translated code at address %#llx\n",
+        fprintf(stderr, "vmia: x86-64 fault inside translated code at address %#llx\n",
                 (unsigned long long)event->address);
         terminate_by_signal(event->signal);
     }
@@ -368,30 +370,26 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
 
 // ---- The process's first program ----------------------------------------------------------------
 
-// The switches this worker takes (core/util/debug_options.h): the engine's and the debugger's. Its
-// launcher (host/darwin/process.c) puts them in front of its command line.
-static const DebugOptionInfo *const debug_tables[] = {x86_shadow_debug_options, gdb_rsp_debug_options, NULL};
+// The switches this worker takes (core/util/debug_options.h): the engine's, the debugger's and its
+// engine host's. Its launcher lists the same (host/darwin/launch.c).
+static const DebugOptionInfo *const debug_tables[] = {x86_shadow_debug_options, gdb_rsp_debug_options,
+                                                      darwin_x86_debug_options, NULL};
 
-int main(int argc, char **argv) {
-    const char *refused = debug_options_take(&argc, &argv, debug_tables);
-    if (refused) {
-        fprintf(stderr, "elfrun: --debug %s: not a switch of this worker\n", refused);
-        return 125;
-    }
-    if (argc < 2) return report("worker requires a guest program");
-    if (argc == 2 && !strcmp(argv[1], "--restore")) return report("the x86-64 worker does not restore snapshots");
+int main(void) {
+    static WorkerSpec spec;
+    const char *refused = darwin_worker_start(&spec, debug_tables);
+    if (refused) return report(refused);
+    if (spec.restore) return report("the x86-64 worker does not restore snapshots");
     // Every process is one of an instance (host/darwin/instance.c), whose supervisor started it.
     if (fcntl(WORKER_BROKER_FD, F_GETFD) < 0 || fcntl(WORKER_LIFETIME_FD, F_GETFD) < 0)
         return report("worker requires its instance");
-    if (kernel_identity_setup(getenv("ELFRUN_USER"), getenv("ELFRUN_ALLOW_SETUID")))
-        return report("ELFRUN_USER is not UID or UID:GID");
     pthread_mutexattr_t attributes;
     if (pthread_mutexattr_init(&attributes)) return report("cannot initialize the process lock");
     int lock_error = pthread_mutexattr_setpolicy_np(&attributes, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP);
     if (!lock_error) lock_error = pthread_mutex_init(&worker.lock, &attributes);
     pthread_mutexattr_destroy(&attributes);
     if (lock_error) return report("cannot initialize the process lock");
-    const char *failure = x86_shadow_configure(getenv("ELFRUN_INSN_POLICY"), getenv("ELFRUN_CPU"), &worker.policy,
+    const char *failure = x86_shadow_configure(spec.insn_policy, spec.cpu, &worker.policy,
                                                &worker.model);
     if (failure) return report(failure);
     worker.memory.page_size = guest_abi_x86_64.page_size;
@@ -407,21 +405,18 @@ int main(int argc, char **argv) {
     lock_process();
     if (darwin_guest_init(&worker.memory, NULL, WORKER_BROKER_FD, &engine, &worker.lock, 0))
         return report("cannot initialize the guest process");
+    darwin_worker_forget_egress(&spec);
     worker.host = darwin_guest_host;
     worker.host.operation = operation;
     worker.host.mmap_noreplace_collision = mmap_noreplace_collision;
     KernelProcess *process = darwin_guest_process();
     if (kernel_signal_set_cpu(process, &worker.model)) return report("cannot configure Linux x86-64 signal frames");
 
-    char *environment[] = {
-        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "PWD=/",
-        "TERM=xterm-256color",
-    };
     KernelProgram program;
-    int error = darwin_guest_first_program((size_t)argc - 1, argv + 1, sizeof(environment) / sizeof(environment[0]),
-                                           environment, &program);
+    int error = darwin_guest_first_program(spec.argv.count, (char *const *)spec.argv.items, spec.env.count,
+                                           (char *const *)spec.env.items, &program);
     if (error) {
-        fprintf(stderr, "elfrun: cannot run %s (Linux errno %d)\n", argv[1], -error);
+        fprintf(stderr, "vmia: cannot run %s (Linux errno %d)\n", spec.argv.items[0], -error);
         return 126;
     }
     GuestAddress entry, stack;
@@ -429,7 +424,6 @@ int main(int argc, char **argv) {
     if (!failure) darwin_guest_show_program(&program);
     kernel_program_release(&program);
     if (failure) return report(failure);
-    linux_trace_set_mask(linux_trace_parse(getenv("ELFRUN_TRACE")));
     if ((failure = darwin_x86_shadow_init(&worker.memory, &worker.policy, &shadow_host, &worker.shadow)))
         return report(failure);
     darwin_guest_set_signal_engine(&signal_engine);

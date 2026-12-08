@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_ENGINE_SHADOW_GDB_RSP_H
 
 #include "core/guest.h"
-#include "core/util/debug_options.h"
+#include "engine/shadow/switches.h"
 
 #include <stdatomic.h>
 #include <stddef.h>
@@ -34,15 +34,10 @@ typedef struct {
     uint64_t (*get_pc)(void *ctx);
 } GdbRspArchOps;
 
-// The server's debugging switch (core/util/debug_options.h), which a worker whose engine starts the
-// server lists: gdb=PORT.
-extern const DebugOptionInfo gdb_rsp_debug_options[];
+// The server's debugging switch, gdb=PORT, is gdb_rsp_debug_options (switches.h).
 
 // The port of `--debug gdb=PORT`: 0 when the switch is not set, -1 when PORT is not a port.
 int gdb_rsp_port(void);
-// The same for the text of a setting: macOS's launcher passes ELFRUN_GDB until it takes a RunSpec
-// (refactor/31-cli.md, section 3).
-int gdb_rsp_parse_port(const char *text);
 
 // Little-endian hex helpers for GdbRspArchOps implementations.
 void gdb_rsp_encode_le64(char *out, uint64_t v);

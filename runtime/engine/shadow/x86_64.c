@@ -15,13 +15,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-const DebugOptionInfo x86_shadow_debug_options[] = {
-    {"shadow-banks", "COUNT[:BYTES]", "at most COUNT banks of translated code per process, of BYTES each"},
-    {"shadow-faults", NULL, "report each fault the engine takes for the guest"},
-    {"shadow-unchecked", NULL, "check no page of translated code against the guest's writes"},
-    {NULL, NULL, NULL},
-};
-
 // The engine's records come from the heap; metadata_bytes counts what they hold.
 static void *new_record(X86ShadowSpace *engine, size_t size) {
     void *record = malloc(size);

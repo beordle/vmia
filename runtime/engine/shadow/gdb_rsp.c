@@ -267,12 +267,7 @@ void gdb_rsp_set_engine(void *engine, const struct KernelTask *task) {
     if (of_session(task)) g_rsp.engine = engine;
 }
 
-const DebugOptionInfo gdb_rsp_debug_options[] = {
-    {"gdb", "PORT", "serve GDB/LLDB on 127.0.0.1:PORT; the guest waits for it before its first instruction"},
-    {NULL, NULL, NULL},
-};
-
-int gdb_rsp_parse_port(const char *text) {
+static int gdb_rsp_parse_port(const char *text) {
     if (!text) return 0;
     char *end;
     long port = strtol(text, &end, 10);

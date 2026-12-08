@@ -5,7 +5,7 @@ set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../.." && pwd)
-linker=${ELFRUN_ELF_LD:-ld.lld}
+linker=${ELF_LD:-ld.lld}
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 
@@ -25,14 +25,14 @@ build_guest mmap_noreplace_x86_64.S
 build_guest rosetta_yield_rusage_x86_64.S
 build_guest vdso.c -ffreestanding -fPIE -fno-stack-protector -O2
 build_guest thread_signals_x86_64.c -ffreestanding -fPIE -fno-stack-protector -O2
-sh "$root/runtime/build_rosetta_macos.sh" "$out/package/elfrun"
-xcrun lipo "$out/package/elfrun-worker" -verify_arch x86_64
+sh "$root/runtime/build_rosetta_macos.sh" "$out/package/vmia"
+xcrun lipo "$out/package/vmia-worker" -verify_arch x86_64
 
 # Every program runs in an instance of its own over a root directory: the fixtures' directory.
 guest() {
     name=$1
     shift
-    "$out/package/elfrun" run --rootfs "$out" "/$name.elf" "$@"
+    "$out/package/vmia" run --root "$out:ro" "/$name.elf" "$@"
 }
 
 check_guest() {
@@ -65,8 +65,8 @@ fi
 check_guest 0 'vDSO versioned clocks and syscall parity OK' guest vdso
 check_guest 0 'real-time signals reached local and peer guest threads' \
     guest thread_signals_x86_64
-if ! ELFRUN_SHADOW_BANKS=2:16480 ELFRUN_SHADOW_TRACE=1 \
-    guest red_zone_x86_64 2>"$out/recycle.log"; then
+if ! "$out/package/vmia" run --debug shadow-banks=2:16480 --debug shadow-trace \
+    --root "$out:ro" /red_zone_x86_64.elf 2>"$out/recycle.log"; then
     cat "$out/recycle.log" >&2
     exit 1
 fi
@@ -79,8 +79,8 @@ if [ "$#" -gt 0 ]; then
     printf '%s\n' 'rosetta root' > "$out/root/input.txt"
     for guest do
         cp "$guest" "$out/root/fixture"
-        check_guest 0 'libc and read-only root ok' "$out/package/elfrun" run \
-            --bind-rw "$out/root-tmp" /tmp --rootfs "$out/root" /fixture
+        check_guest 0 'libc and read-only root ok' "$out/package/vmia" run \
+            -v "$out/root-tmp:/tmp" --root "$out/root:ro" /fixture
     done
 fi
 printf '%s\n' 'native macOS Rosetta smoke passed'

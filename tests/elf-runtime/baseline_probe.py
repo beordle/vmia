@@ -20,13 +20,12 @@ from provenance import REPOSITORY, clean_revision, finished_run
 from serial_probe import check_serial_hardware, check_serial_pair, check_serial_pty
 from backends import windows_run
 from suite import CrossOver, check_windows_isolation, check_x86_generated_code, check_x86_red_zone
-from suite import check_x86_static, clean_environment, clean_instances, expect, file_sha256, macos_program, run
-from suite import start_instance
+from suite import check_x86_static, clean_environment, expect, file_sha256, macos_program, run
 
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
 WINE_CHECKS = {'wine.cmd': 'cmd', 'wine.eventlog': 'eventlog', 'wine.defaultinstall': 'install',
-               'wine.wow64': 'wow64', 'wine.wow64-gui': 'wow64-gui', 'wine.wow64-unicode': 'wow64-unicode'}
+               'wine.wow64': 'wow64', 'wine.wow64-unicode': 'wow64-unicode'}
 DIRECTORY_COOKIES = 'fs.directory-cookies'
 PIPE_WAKE = 'fd.pipe-wake'
 PIPE_SIGNAL = 'fd.pipe-signal'
@@ -401,18 +400,11 @@ def command_for(args, binary, case, options=(), root=None):
 def run_macos_instance_probe(launcher, binary, case, environment):
     # The instance provides writable /tmp and /dev/shm for the scope probes.
     with tempfile.TemporaryDirectory(prefix='baseline-instance-', dir='/private/tmp') as temporary:
-        base = Path(temporary)
-        root = base / 'root'
+        root = Path(temporary) / 'root'
         root.mkdir()
         shutil.copy2(binary, root / binary.name)
-        control = base / 'control.sock'
-        supervisors = []
-        try:
-            start_instance(launcher, root, control, supervisors)
-            return run([launcher, 'run', '--instance', control, '/' + binary.name, *case.arguments],
-                       environment=environment, timeout=case.timeout, start_new_session=True)
-        finally:
-            clean_instances(supervisors)
+        return run([launcher, 'run', '--root', f'{root}:ro', '/' + binary.name, *case.arguments],
+                   environment=environment, timeout=case.timeout, start_new_session=True)
 
 
 def check_directory_cookies(args, binary, case):
@@ -524,11 +516,10 @@ def check_strace_follow(args, binary):
         tools = Path(temporary) / 'tools'
         shutil.copytree(args.strace_tools, tools, symlinks=True)
         shutil.copy2(binary, tools / binary.name)
-        command = [args.vmia, 'run', '--platform', 'linux/amd64', '-v', f'{tools}:/debug:ro',
-                   '-e', 'LD_LIBRARY_PATH=/debug/usr/lib', args.strace_rootfs, '/debug/usr/bin/strace',
+        command = [args.worker, 'run', '-v', f'{tools}:/debug:ro', '-e', 'LD_LIBRARY_PATH=/debug/usr/lib',
+                   '--root', f'{args.strace_rootfs}:ro', '/debug/usr/bin/strace',
                    '-f', f'/debug/{binary.name}', 'workload']
-        result = run(command, environment=clean_environment(VMIA_ROSETTA_WORKER=str(args.worker)),
-                     timeout=90, start_new_session=True)
+        result = run(command, environment=clean_environment(), timeout=90, start_new_session=True)
         check_strace_log(result)
 
 
@@ -564,11 +555,10 @@ def check_perf_trace(args, binary):
             tools = Path(temporary) / 'tools'
             shutil.copytree(args.perf_tools, tools, symlinks=True)
             shutil.copy2(binary, tools / binary.name)
-            command = [args.vmia, 'run', '--platform', 'linux/amd64', '-v', f'{tools}:/debug:ro',
-                       args.perf_rootfs, '/lib/ld-musl-x86_64.so.1', '--library-path', '/debug/usr/lib',
+            command = [args.worker, 'run', '-v', f'{tools}:/debug:ro', '--root', f'{args.perf_rootfs}:ro',
+                       '/lib/ld-musl-x86_64.so.1', '--library-path', '/debug/usr/lib',
                        '/debug/usr/bin/perf', *options, f'/debug/{binary.name}']
-            environment = clean_environment(VMIA_ROSETTA_WORKER=str(args.worker))
-            result = run(command, environment=environment, timeout=90, start_new_session=True)
+            result = run(command, environment=clean_environment(), timeout=90, start_new_session=True)
     expect(result, 0)
     return check_perf_log(result.stdout, result.stderr)
 
@@ -592,14 +582,14 @@ def run_probes(args):
         cases[X86_COMPAT_ATOMICS] = COMPAT_ATOMICS
         cases[X86_COMPAT_MUTABLE_CODE] = COMPAT_MUTABLE_CODE
     if args.strace_rootfs or args.strace_tools:
-        if args.platform != 'macos-rosetta' or not args.vmia or not args.strace_rootfs or not args.strace_tools:
-            raise ValueError('Rosetta strace requires --strace-rootfs, --strace-tools and --vmia')
+        if args.platform != 'macos-rosetta' or not args.strace_rootfs or not args.strace_tools:
+            raise ValueError('Rosetta strace requires --strace-rootfs and --strace-tools')
         if not (args.strace_tools / 'usr/bin/strace').is_file():
             raise ValueError('--strace-tools must contain usr/bin/strace from Alpine')
         cases[STRACE_FOLLOW] = PTRACE_TRACE_EVENTS
     if args.perf_rootfs or args.perf_tools:
-        if args.platform != 'macos-rosetta' or not args.vmia or not args.perf_rootfs or not args.perf_tools:
-            raise ValueError('Rosetta perf requires --perf-rootfs, --perf-tools and --vmia')
+        if args.platform != 'macos-rosetta' or not args.perf_rootfs or not args.perf_tools:
+            raise ValueError('Rosetta perf requires --perf-rootfs and --perf-tools')
         if not (args.perf_tools / 'usr/bin/perf').is_file():
             raise ValueError('--perf-tools must contain usr/bin/perf from Alpine')
         cases[PERF_TRACE] = PERF_SYSCALLS
@@ -658,8 +648,8 @@ def run_probes(args):
     if isolated:
         selected += ('isolation.host-boundary',)
     if args.wine_rootfs:
-        if args.platform != 'macos-rosetta' or not args.vmia:
-            raise ValueError('--wine-rootfs requires --platform macos-rosetta and --vmia')
+        if args.platform != 'macos-rosetta':
+            raise ValueError('--wine-rootfs requires --platform macos-rosetta')
         selected += ('wine.cmd', 'wine.eventlog')
     selected = tuple(dict.fromkeys(args.case or selected))
     if 'wine.wow64-unicode' in selected and not args.wine_locale:
@@ -686,8 +676,8 @@ def run_probes(args):
             elif name in WINE_CHECKS:
                 check = WINE_CHECKS[name]
                 command = [sys.executable, FIXTURES.parent / 'macos_x64_wine.py', args.worker,
-                           args.wine_rootfs, '--vmia', args.vmia, '--check', check]
-                if check in ('wow64', 'wow64-gui', 'wow64-unicode') and args.wine_home:
+                           args.wine_rootfs, '--check', check]
+                if check in ('wow64', 'wow64-unicode') and args.wine_home:
                     command += ['--wine-home', args.wine_home]
                 if check == 'wow64-unicode':
                     command += ['--wine-locale', args.wine_locale]
@@ -795,7 +785,6 @@ def main():
     probe.add_argument('--wine-home', type=Path, help='prepared Wine home for the WoW64 probe')
     probe.add_argument('--wine-locale', type=Path, help='glibc locale directory containing C.utf8')
     probe.add_argument('--wine-rootfs', type=lambda p: Path(p).resolve(), help='clean Rosetta Alpine image with Wine')
-    probe.add_argument('--vmia', type=lambda p: Path(p).resolve(), help='native macOS CLI for Wine, strace and perf probes')
     probe.add_argument('--strace-rootfs', type=lambda p: Path(p).resolve(), help='clean Alpine x86-64 rootfs')
     probe.add_argument('--strace-tools', type=lambda p: Path(p).resolve(),
                        help='directory containing Alpine usr/bin/strace and its usr/lib dependencies')
