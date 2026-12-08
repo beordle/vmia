@@ -9,11 +9,11 @@ the code. `README.md` is the user's view; `runtime/README.md` is the developer's
 
 ## Run a Linux program in two minutes (x86-64 Linux host)
 
-Needs Python's pip (for zig) and curl. Every command below was run as written.
+Needs a C compiler for musl and curl: vmia is linked static against musl. On Debian and Ubuntu
+that is `apt install musl-tools` (musl-gcc); Alpine's own `cc` is one, and so is zig cc (`ZIG`).
+Every command below was run as written.
 
 ```sh
-pip install ziglang==0.15.2                               # vmia is linked static against musl with zig cc
-export ZIG=$(python3 -c 'import os, ziglang; print(os.path.dirname(ziglang.__file__))')/zig
 sh runtime/tools/build_linux.sh /tmp/vmia                 # writes /tmp/vmia/vmia; CC=cc builds a glibc one
 
 curl -fsSL -o /tmp/alpine.tar.gz \
@@ -165,8 +165,8 @@ sh runtime/tools/check_build.sh --only K     # leaks of the Linux worker: L's gu
   `tests/leak/run.sh` says what it covers and what it cannot.
 
 - Most checks beyond the unit tests need zig 0.15.2 (`pip install ziglang==0.15.2`, then
-  `ZIG=.../ziglang/zig`), which builds the Linux worker against musl, cross-compiles the macOS and
-  Windows workers and builds the guest test programs. `WORKER_CC=cc` builds the Linux worker
+  `ZIG=.../ziglang/zig`), which cross-compiles the macOS and Windows workers and builds the guest
+  test programs (and the Linux worker, where no other compiler for musl is there). `WORKER_CC=cc` builds the Linux worker
   with glibc instead, in `tests/linux/run.sh` and `tests/perf/bench.py`; check K's leak-checking
   worker is glibc's (`CC=clang`). Set `VMIA_TEST_ROOTFS=/tmp/alpine` for the guest checks.
 - Checks that run the Windows worker (S, N, M) need wine and are skipped without it.

@@ -271,7 +271,7 @@ Each guest thread is a host thread (`clone` with the flags `pthread_create` pass
 Guest memory lives below the lowest host mapping, so the worker must be a position-independent executable. There is no engine that runs guest instructions directly on the host CPU: it would see them unfiltered, so it could enforce no instruction policy and stop at no safe point. Translation costs nothing measurable on straight-line code. Indirect jumps, calls through pointers and returns check the block their site last went to, then the engine's table, inline and without switching stacks or saving RFLAGS; they remain 1.5 to 2 times slower than on the host ([measurements](refactor/05-engine.md), [what is left](refactor/90-known-defects.md#引擎待办)).
 
 ```sh
-sh runtime/tools/build_linux.sh "$build"          # static-pie against musl, with zig (ZIG); CC=cc: glibc
+sh runtime/tools/build_linux.sh "$build"          # static-pie against musl (musl-gcc, or zig); CC=cc: glibc
 "$build/vmia" run --root / /bin/ls -la                  # a host program, dynamically linked
 "$build/vmia" run --root "$rootfs" /bin/busybox ls /    # a program of another root file system
 sh tests/linux/run.sh            # builds vmia and the guest programs (needs zig), and runs them
