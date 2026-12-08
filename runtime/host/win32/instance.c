@@ -64,11 +64,10 @@ int windows_instance_open(WindowsInstance *instance, void *section, const char *
     shared->dial = windows_broker_dial;
     shared->reap_sockets = windows_broker_reap_sockets;
     shared->open_handle = open_handle;
-    // /proc/net/tcp and udp list the instance's loopback names; the tmpfs mounts become the
-    // instance's, which all its processes share.
-    member->mounts->vfs.proc.instance = shared;
+    // The mount table joins the instance: its tmpfs mounts are the instance's, which all its
+    // processes share, and /proc shows the instance (its loopback names in /proc/net/tcp and udp).
     error = windows_mounts_join(member->mounts, shared);
-    if (!error) error = windows_serial_devices(&member->mounts->vfs.dev.serial, block);
+    if (!error) error = windows_serial_devices(&member->mounts->table.vfs.dev.serial, block);
     return error;
 }
 
