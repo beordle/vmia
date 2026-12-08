@@ -114,12 +114,13 @@ int darwin_space_init_reserved(DarwinGuestSpace *space, size_t page_size) {
 
 // Only the kind changes: what owns the space, and the files it keeps, stay.
 void darwin_space_fit(DarwinGuestSpace *space, int fixed) {
-    if (space->kind == DARWIN_SPACE_RESERVED && fixed) {
+    int reserve = space->snapshots && !fixed;
+    if (space->kind == DARWIN_SPACE_RESERVED && !reserve) {
         host_release((uintptr_t)reserved_base, reserved_size);
         reserved_taken = 0;
         space->kind = DARWIN_SPACE_HOST;
         space->low = space->high = space->top = space->next = 0;
-    } else if (space->kind == DARWIN_SPACE_HOST && !fixed) {
+    } else if (space->kind == DARWIN_SPACE_HOST && reserve) {
         // Not where the host has memory of its own, or another space of this host process has it.
         if (window_host_init() || reserved_taken || host_reserve_at((uintptr_t)reserved_base, reserved_size)) return;
         reserved_taken = 1;

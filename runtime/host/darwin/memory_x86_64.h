@@ -10,6 +10,9 @@ typedef struct {
     uint64_t user_limit;
     uint64_t fixed_start;
     size_t fixed_size;
+    // The process can be snapshotted (snapshot_gate.h): its stack goes in the arena, where a restore
+    // finds it free (program_x86_64.c). Its worker's to set, after darwin_x86_memory_init.
+    int snapshots;
 } DarwinX86Memory;
 
 int darwin_x86_memory_init(DarwinX86Memory *address_space, GuestMemory *memory);

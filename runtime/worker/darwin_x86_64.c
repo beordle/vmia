@@ -179,6 +179,7 @@ static int exec_program(KernelProgram *program) {
     DarwinX86Memory next_space = {0};
     GuestAddress entry, stack;
     int error = darwin_x86_memory_init(&next_space, &next_memory);
+    next_space.snapshots = worker.space.snapshots;
     if (!error && darwin_x86_program_load(&next_space, program, &worker.model, &entry, &stack)) error = -LINUX_ENOMEM;
     if (error) {
         darwin_x86_memory_destroy(&next_space);
@@ -206,6 +207,7 @@ static void after_fork(int child) {
     if (child) {
         x86_shadow_thread_alone(worker.shadow, darwin_x86_shadow_current());
         darwin_snapshot_gate_forked();
+        worker.space.snapshots = 0; // its next program goes where any other process's does
         forked_child = 1;
     }
     x86_shadow_unlock(worker.shadow);
@@ -542,6 +544,7 @@ int darwin_worker_main(const WorkerStart *start) {
     worker.memory.page_size = guest_abi_x86_64.page_size;
     if ((size_t)getpagesize() != worker.memory.page_size) return report("Darwin x86_64 must provide 4 KiB pages");
     if (darwin_x86_memory_init(&worker.space, &worker.memory)) return report("cannot reserve the guest address space");
+    worker.space.snapshots = snapshots;
 
     // The process's first thread, before any other runs.
     main_thread.thread = (DarwinGuestThread){.task = {.process = darwin_guest_process()}, .tid = (int32_t)getpid()};
