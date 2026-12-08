@@ -136,8 +136,11 @@ static void check_admission(void) {
     // The real compiler uses filter 29 with argument 1 for a regular vnode.
     bytes[NODE_OFFSET + 1] = 29;
     bytes[NODE_OFFSET + 2] = 1;
-    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
     bytes[16 + 2 * FILE_UNLINK] = 1;
+    bytes[16 + 2 * MACH_LOOKUP] = 0;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    bytes[16 + 2 * MACH_LOOKUP] = 1;
     bytes[16 + 2 * FILE_CREATE] = 0;
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
     CHECK_EQ(darwin_sandbox_file_decision(&profile, DARWIN_SANDBOX_FILE_WRITE_CREATE,
@@ -470,6 +473,76 @@ static void check_mount_relative_path(void) {
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
 }
 
+static void check_vnode_type_write(void) {
+    enum { NODE_OFFSET = 408, OP = DARWIN_SANDBOX_FILE_WRITE_MODE };
+    uint8_t bytes[NODE_OFFSET + 48] = {[2] = 4, [4] = 195};
+    // (allow file-write-mode (require-all (vnode-type DIRECTORY) (literal "/dir")))
+    const uint8_t nodes[] = {
+        0, 29, 2, 0, 1, 0, 3, 0,
+        0, 1, 0, 0, 2, 0, 3, 0,
+        1, 0, 0, 0, 0, 0, 0, 0,
+        1, 5, 0, 0, 0, 0, 0, 0,
+        9, 0, 0x43, '/', 'd', 'i', 'r', 0x0f, 0, 0x0f, 0x0a,
+    };
+    for (unsigned op = 0; op < 195; ++op)
+        bytes[16 + 2 * op] = 2;
+    bytes[16 + 2 * OP] = 0;
+    bytes[16 + 2 * DARWIN_SANDBOX_FILE_WRITE_UNLINK] = 0;
+    bytes[16 + 2 * DARWIN_SANDBOX_FILE_WRITE_XATTR] = 0;
+    memcpy(bytes + NODE_OFFSET, nodes, sizeof(nodes));
+    DarwinSandboxProfile profile;
+    CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    DarwinSandboxFile file = {.path = "/dir", .mode = 0040755};
+    CHECK_EQ(darwin_sandbox_file_decision(&profile, OP, &file), 0);
+    CHECK_EQ(darwin_sandbox_file_decision(&profile, DARWIN_SANDBOX_FILE_WRITE_UNLINK, &file), 0);
+    CHECK_EQ(darwin_sandbox_file_decision(&profile, DARWIN_SANDBOX_FILE_WRITE_XATTR, &file), 0);
+    file.mode = 0100644;
+    CHECK_EQ(darwin_sandbox_file_decision(&profile, OP, &file), 1);
+    file.mode = 0;
+    CHECK_EQ(darwin_sandbox_file_decision(&profile, OP, &file), 1);
+    bytes[16 + 2 * DARWIN_SANDBOX_NETWORK_BIND] = 0;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+}
+
+static void check_any_uuid(void) {
+    // 16 header + 2 vars table + 195*2 ops = 408 (8-byte aligned)
+    enum { NODE_OFFSET = 408, OP = DARWIN_SANDBOX_FILE_WRITE_UNLINK };
+    uint8_t bytes[NODE_OFFSET + 64] = {[2] = 3, [4] = 195, [5] = 1};
+    // var[0] at data + 3*8 (offset 24 into data): "any_uuid"
+    bytes[16] = 3;
+    for (unsigned op = 0; op < 195; ++op)
+        bytes[18 + 2 * op] = 1;
+    bytes[18 + 2 * OP] = 0;
+    const uint8_t nodes_and_data[] = {
+        0, 1, 0, 0, 1, 0, 2, 0,
+        1, 0, 0, 0, 0, 0, 0, 0,
+        1, 5, 0, 0, 0, 0, 0, 0,
+        // data + 0: pattern "/u/${ANY_UUID}" subpath (len 14, padded to 24 bytes)
+        14, 0, 0x42, '/', 'u', '/', 0x0f, 0x10, 0x0f, 0x40, '/', 0x80, 0x0a, 0, 0x0f, 0x0a,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        // data + 24 (index 3): "any_uuid\0"
+        9, 0, 'a', 'n', 'y', '_', 'u', 'u', 'i', 'd', 0,
+    };
+    memcpy(bytes + NODE_OFFSET, nodes_and_data, sizeof(nodes_and_data));
+    DarwinSandboxProfile profile;
+    CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    DarwinSandboxFile file = {.path = "/u/01234567-89ab-cdef-0123-456789abcdef", .mode = 0100644};
+    CHECK_EQ(darwin_sandbox_file_decision(&profile, OP, &file), 0);
+    file.path = "/u/01234567-89AB-CDEF-0123-456789ABCDEF/child";
+    CHECK_EQ(darwin_sandbox_file_decision(&profile, OP, &file), 0);
+    file.path = "/u/01234567-89ab-cdef-0123-456789abcdeg";
+    CHECK_EQ(darwin_sandbox_file_decision(&profile, OP, &file), 1);
+    file.path = "/u/01234567-89ab-cdef-0123-456789abcde";
+    CHECK_EQ(darwin_sandbox_file_decision(&profile, OP, &file), 1);
+    file.path = "/u/01234567_89ab-cdef-0123-456789abcdef";
+    CHECK_EQ(darwin_sandbox_file_decision(&profile, OP, &file), 1);
+    // An unknown variable name must be rejected during validation.
+    bytes[NODE_OFFSET + 24 + 24 + 2] = 'x';
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+}
+
 int main(void) {
     check_builtin();
     check_admission();
@@ -477,6 +550,8 @@ int main(void) {
     check_exec_transition();
     check_exec_subject();
     check_mount_relative_path();
+    check_vnode_type_write();
+    check_any_uuid();
     check_sysctl_write();
     check_local_socket();
     check_path();
@@ -511,7 +586,7 @@ int main(void) {
     malformed[25] = 43; // requires a process attribute
     CHECK_EQ(darwin_sandbox_profile_decode(malformed, sizeof(malformed), &profile), 0);
     CHECK_EQ(decision(&profile, "svc.a"), -LINUX_EOPNOTSUPP);
-    malformed[5] = 1; // supplemental table changes the format
+    malformed[6] = 1; // supplemental table changes the format
     CHECK_EQ(darwin_sandbox_profile_decode(malformed, sizeof(malformed), &profile), -LINUX_EOPNOTSUPP);
     return check_result();
 }

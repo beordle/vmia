@@ -29,7 +29,8 @@ xcrun clang -O2 -Wall -Wextra -Werror -I "$source_dir" $launcher_cflags $launche
     -framework IOKit -framework CoreFoundation -o "$build_dir/elfrun"
 sh "$source_dir/macos/build_cli.sh" "$build_dir/vmia"
 # shellcheck disable=SC2086
-xcrun clang -O2 -Wall -Wextra -Werror -I "$source_dir" $worker_cflags $worker_sources -o "$bundle/Contents/MacOS/ELFRuntimeWorker"
+xcrun clang -O2 -Wall -Wextra -Werror -I "$source_dir" $worker_cflags $worker_sources \
+    -framework IOKit -framework CoreFoundation -o "$bundle/Contents/MacOS/ELFRuntimeWorker"
 # The sandbox grants the network on every build: whether the guest has one is the instance's egress
 # setting (ELFRUN_EGRESS, core/net/egress.h; deny keeps it off), the same on every host.
 codesign --force --sign - --options runtime --entitlements "$source_dir/host/darwin/sandbox.plist" "$bundle"

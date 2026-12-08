@@ -10,6 +10,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -93,6 +95,63 @@ static int host_remap_shared(const GuestMemory *memory, uint64_t target, uint64_
     return result;
 }
 
+static int host_iokit_open_accelerator(uint32_t *endpoint) {
+    CFMutableDictionaryRef matching = IOServiceMatching("IOAccelerator");
+    if (!matching) return DARWIN_KERN_NO_SPACE;
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, matching);
+    if (!service) return DARWIN_KERN_FAILURE;
+    *endpoint = (uint32_t)service;
+    return 0;
+}
+
+static uint32_t host_iokit_trap(uint32_t endpoint, uint32_t index, uint64_t p1, uint64_t p2,
+                                uint64_t p3, uint64_t p4, uint64_t p5, uint64_t p6) {
+    return (uint32_t)IOConnectTrap6(endpoint, index, (uintptr_t)p1, (uintptr_t)p2,
+                                    (uintptr_t)p3, (uintptr_t)p4, (uintptr_t)p5, (uintptr_t)p6);
+}
+
+static uint32_t host_task_port(void) {
+    return (uint32_t)mach_task_self();
+}
+
+static int host_remap_host_into_guest(const GuestMemory *memory, uint64_t target, uint64_t host_source,
+                                      uint64_t size, uint32_t *maximum) {
+    mach_vm_address_t destination = (uintptr_t)guest_memory_data(memory, target);
+    vm_prot_t current = 0, max_protection = 0;
+    int result = mach_vm_remap(mach_task_self(), &destination, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                               mach_task_self(), (mach_vm_address_t)host_source, FALSE,
+                               &current, &max_protection, VM_INHERIT_SHARE);
+    if (!result && maximum) *maximum = (uint32_t)max_protection;
+    return result;
+}
+
+static int host_query_iokit_region(uint64_t host_address, uint64_t *region_base, uint64_t *region_size) {
+    if (host_address < UINT64_C(0x100000000) || host_address >= UINT64_C(0x7000000000)) return 0;
+    mach_vm_address_t addr = (mach_vm_address_t)host_address;
+    mach_vm_size_t size = 0;
+    vm_region_extended_info_data_t info;
+    mach_msg_type_number_t count = VM_REGION_EXTENDED_INFO_COUNT;
+    mach_port_t object = MACH_PORT_NULL;
+    kern_return_t kr = mach_vm_region(mach_task_self(), &addr, &size, VM_REGION_EXTENDED_INFO,
+                                      (vm_region_info_t)&info, &count, &object);
+    if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+    if (kr != KERN_SUCCESS || addr > host_address || host_address >= addr + size) return 0;
+    if ((info.protection & VM_PROT_EXECUTE) || !(info.protection & VM_PROT_READ)) return 0;
+    if (!size || size > UINT64_C(256) * 1024 * 1024) return 0;
+    // Only remap actual IOKit / IOAccelerator / IOGPU / IOSurface mappings, never host image __DATA
+    // (whose addresses around 0x100000000 can collide with IOGPU GPU virtual addresses!).
+    if (info.user_tag != VM_MEMORY_IOKIT && info.user_tag != VM_MEMORY_IOACCELERATOR &&
+        info.user_tag != VM_MEMORY_IOSURFACE && (info.user_tag < 98 || info.user_tag > 105))
+        return 0;
+    *region_base = (uint64_t)addr;
+    *region_size = (uint64_t)size;
+    return 1;
+}
+
+static void host_unmap_host(uint64_t host_address, uint64_t size) {
+    if (host_address && size) mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)host_address, size);
+}
+
 static int host_priorities(int32_t values[8]) {
     host_priority_info_data_t priorities;
     mach_msg_type_number_t count = HOST_PRIORITY_INFO_COUNT;
@@ -167,6 +226,11 @@ static void host_service_release(uint32_t endpoint) {
     mach_port_deallocate(mach_task_self(), endpoint);
 }
 
+extern mach_msg_return_t mach_msg2_internal(void *data, uint64_t option64, uint64_t msgh_bits_and_send_size,
+                                            uint64_t msgh_remote_and_local_port, uint64_t msgh_voucher_and_id,
+                                            uint64_t desc_count_and_rcv_name, uint64_t rcv_size_and_priority,
+                                            uint64_t timeout);
+
 static int host_display_exchange(uint32_t endpoint, void *message, uint32_t sent, uint32_t capacity,
                                  uint32_t options) {
     mach_msg_header_t *header = message;
@@ -178,11 +242,29 @@ static int host_display_exchange(uint32_t endpoint, void *message, uint32_t sent
         if (result) return result;
     }
 
-    header->msgh_bits = (header->msgh_bits & MACH_MSGH_BITS_COMPLEX) |
-                        MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, capacity ? MACH_MSG_TYPE_MAKE_SEND_ONCE : 0);
+    uint32_t bits = (header->msgh_bits & MACH_MSGH_BITS_COMPLEX) |
+                    MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, capacity ? MACH_MSG_TYPE_MAKE_SEND_ONCE : 0);
+    header->msgh_bits = bits;
     header->msgh_remote_port = endpoint;
     header->msgh_local_port = reply;
     header->msgh_voucher_port = MACH_PORT_NULL;
+    if (header->msgh_id >= 2800 && header->msgh_id < 2900) {
+        uint32_t desc_count = 0;
+        if ((bits & MACH_MSGH_BITS_COMPLEX) && sent >= sizeof(mach_msg_header_t) + sizeof(uint32_t))
+            memcpy(&desc_count, (const uint8_t *)message + sizeof(mach_msg_header_t), sizeof(desc_count));
+        uint64_t opt64 = (uint64_t)(MACH_SEND_MSG | MACH_SEND_TIMEOUT) | (UINT64_C(1) << 33); // MACH64_SEND_KOBJECT_CALL
+        if (capacity) opt64 |= (uint64_t)(MACH_RCV_MSG | MACH_RCV_TIMEOUT | (options & MACH_RCV_TRAILER_MASK));
+        result = mach_msg2_internal(header, opt64,
+                                    ((uint64_t)sent << 32) | bits,
+                                    ((uint64_t)reply << 32) | endpoint,
+                                    ((uint64_t)(uint32_t)header->msgh_id << 32),
+                                    ((uint64_t)reply << 32) | desc_count,
+                                    (uint64_t)capacity,
+                                    1000);
+        if (capacity) mach_port_destruct(mach_task_self(), reply, 0, 0);
+        if (!result) header->msgh_local_port = MACH_PORT_NULL;
+        return result;
+    }
     if (!capacity) return mach_msg(header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sent, 0, 0, 1000, MACH_PORT_NULL);
     mach_msg_option_t trailer = options & MACH_RCV_TRAILER_MASK;
     result = mach_msg(header, MACH_SEND_MSG | MACH_RCV_MSG | MACH_SEND_TIMEOUT | MACH_RCV_TIMEOUT | trailer,
@@ -334,6 +416,12 @@ const DarwinHost darwin_guest_primitives = {
     .release_guard_at = host_release_guard_at,
     .remap_private = host_remap_private,
     .remap_shared = host_remap_shared,
+    .iokit_open_accelerator = host_iokit_open_accelerator,
+    .iokit_trap = host_iokit_trap,
+    .host_task_port = host_task_port,
+    .remap_host_into_guest = host_remap_host_into_guest,
+    .query_host_iokit_region = host_query_iokit_region,
+    .unmap_host = host_unmap_host,
     .service_release = host_service_release,
     .thread_start = fixed_native_start_darwin_thread,
     .thread_rendezvous = fixed_native_darwin_rendezvous,

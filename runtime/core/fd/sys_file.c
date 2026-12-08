@@ -362,9 +362,9 @@ static int sandbox_check_create(const KernelPath *path, uint32_t mode) {
     return !stat_resolved(path, 1, &status) ? -LINUX_EEXIST : -LINUX_EPERM;
 }
 
-static int sandbox_check_unlink(const KernelPath *path) {
+static int sandbox_check_unlink(const KernelPath *path, int remove_directory) {
     int access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_UNLINK, NULL, 0);
-    if (access > 0) access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_UNLINK, path, 0);
+    if (access > 0) access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_UNLINK, path, remove_directory ? MODE_DIRECTORY : 0);
     if (access <= 0) return access;
     KernelStat status;
     int error = stat_resolved(path, 1, &status);
@@ -400,7 +400,9 @@ static int sandbox_open_data(const KernelPath *path, uint64_t *kflags, int *crea
     if (!(open_access(*kflags) & mode)) return 0;
     int access = sandbox_path_access(op, NULL, 0);
     if (access <= 0) return access;
-    access = sandbox_path_access(op, path, 0);
+    KernelStat status;
+    int stat_error = stat_resolved(path, 1, &status);
+    access = sandbox_path_access(op, path, stat_error ? 0 : status.mode);
     if (access < 0) return access;
     if (access) {
         int error = sandbox_denied_open(path, *kflags);
@@ -623,13 +625,14 @@ static int sandbox_access_data(KernelFiles *files, int fd, const char *name, uin
     KernelPath path;
     int error = kernel_path_resolve(files, fd, name, nofollow ? 0 : KERNEL_PATH_FOLLOW, &path);
     if (error) return error;
-    access = sandbox_path_access(op, &path, 0);
-    if (access > 0) {
-        KernelStat status;
-        error = stat_resolved(&path, nofollow && !path.trailing_slash, &status);
-        if (!error) error = path.trailing_slash && !is_directory(&status) ? -LINUX_ENOTDIR : -LINUX_EPERM;
-    } else {
-        error = access;
+    KernelStat status;
+    error = stat_resolved(&path, nofollow && !path.trailing_slash, &status);
+    if (!error) {
+        access = sandbox_path_access(op, &path, status.mode);
+        if (access > 0)
+            error = path.trailing_slash && !is_directory(&status) ? -LINUX_ENOTDIR : -LINUX_EPERM;
+        else
+            error = access;
     }
     kernel_path_release(&path);
     return error;
@@ -830,7 +833,7 @@ int64_t kernel_files_unlinkat(KernelFiles *files, const GuestMemory *memory, con
         KernelStat status;
         error = stat_resolved(&path, 1, &status);
         if (!error) error = is_directory(&status) ? -LINUX_EISDIR : -LINUX_ENOTDIR;
-    } else if (!(error = check_delete(&path)) && !(error = sandbox_check_unlink(&path))) {
+    } else if (!(error = check_delete(&path)) && !(error = sandbox_check_unlink(&path, remove_directory))) {
         error = mount->ops->unlink ? mount->ops->unlink(mount->fs, path.node, path.rest, remove_directory)
                                    : -LINUX_EPERM;
         if (!error) kernel_path_changed(&path);
@@ -1066,7 +1069,7 @@ static int sandbox_metadata_path(enum KernelDarwinSandboxPathOp op, const Kernel
     int error = stat_resolved(path, 1, &status);
     if (error) return error;
     if (path->trailing_slash && !is_directory(&status)) return -LINUX_ENOTDIR;
-    access = sandbox_named_path_access(op, path, 0, attribute);
+    access = sandbox_named_path_access(op, path, status.mode, attribute);
     if (access) return access > 0 ? -LINUX_EPERM : access;
     // The path walker already resolved permitted final symlinks. Keep the mutation at that name.
     *nofollow = 1;
@@ -1413,7 +1416,7 @@ int64_t kernel_files_chroot(KernelFiles *files, const GuestMemory *memory, uint6
     if (!error && !kernel_cred_effective_cap(caller(), KERNEL_CAP_SYS_CHROOT)) error = -LINUX_EPERM;
     if (!error) {
         int access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_CHROOT, NULL, 0);
-        if (access > 0) access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_CHROOT, &path, 0);
+        if (access > 0) access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_CHROOT, &path, status.mode);
         if (access) error = access < 0 ? access : -LINUX_EPERM;
     }
     KernelOpened opened;

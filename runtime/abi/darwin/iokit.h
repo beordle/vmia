@@ -32,6 +32,7 @@ typedef struct {
     char provider_class[DARWIN_IO_NAME_MAX];
     char resource[DARWIN_IO_NAME_MAX];
     char name[DARWIN_IO_NAME_MAX];
+    int unmatched;
 } DarwinIOMatch;
 
 typedef struct {
@@ -40,7 +41,8 @@ typedef struct {
     uint32_t type, size;
 } DarwinIOProperty;
 
-enum { DARWIN_IO_PROPERTY_STRING = 0x09000000u, DARWIN_IO_PROPERTY_DATA = 0x0a000000u };
+enum { DARWIN_IO_PROPERTY_NUMBER = 0x04000000u, DARWIN_IO_PROPERTY_STRING = 0x09000000u,
+       DARWIN_IO_PROPERTY_DATA = 0x0a000000u };
 enum {
     DARWIN_FRAMEBUFFER_SWAP_BEGIN = 4, DARWIN_FRAMEBUFFER_SWAP_END = 5,
     DARWIN_FRAMEBUFFER_SWAP_WAIT = 6, DARWIN_FRAMEBUFFER_GET_DISPLAY_SIZE = 8,

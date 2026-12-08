@@ -162,7 +162,91 @@ static int prepare_darwin_boot_code(Rootfs *fs) {
     return 1;
 }
 
-static int prepare_darwin_upper(const Rootfs *fs, int upper) {
+static int write_upper_file(int upper, const char *path, const char *content) {
+    int fd = openat(upper, path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    size_t remaining = strlen(content), at = 0;
+    while (remaining) {
+        ssize_t written = write(fd, content + at, remaining);
+        if (written < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        at += (size_t)written;
+        remaining -= (size_t)written;
+    }
+    return close(fd);
+}
+
+static int seed_darwin_dslocal(int upper) {
+    const char *dirs[] = {
+        "private/var/db/dslocal",
+        "private/var/db/dslocal/nodes",
+        "private/var/db/dslocal/nodes/Default",
+        "private/var/db/dslocal/nodes/Default/users",
+        "private/var/db/dslocal/nodes/Default/groups",
+        "private/var/db/dslocal/nodes/Default/aliases",
+        "private/var/db/dslocal/nodes/Default/computergroups",
+        "private/var/db/dslocal/nodes/Default/computers",
+        "private/var/db/dslocal/nodes/Default/config",
+        "private/var/db/dslocal/nodes/Default/networks",
+        "private/var/db/dslocal/nodes/Default/sharepoints",
+    };
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i)
+        if (mkdirat(upper, dirs[i], 0755) && errno != EEXIST) return -1;
+    int marker = openat(upper, "private/var/db/dslocal/nodes/Default/.wh..wh..opq",
+                        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (marker < 0 || close(marker)) return -1;
+    static const struct { const char *name, *uid, *gid, *home, *shell, *realname, *uuid; } users[] = {
+        {"root", "0", "0", "/var/root", "/bin/sh", "System Administrator", "FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000000"},
+        {"daemon", "1", "1", "/var/root", "/usr/bin/false", "System Services", "FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000001"},
+        {"nobody", "-2", "-2", "/var/empty", "/usr/bin/false", "Unprivileged User", "FFFFEEEE-DDDD-CCCC-BBBB-AAAAFFFFFFFE"},
+        {"_windowserver", "88", "88", "/var/empty", "/usr/bin/false", "WindowServer", "FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000058"},
+    };
+    for (size_t i = 0; i < sizeof(users) / sizeof(users[0]); ++i) {
+        char path[256], body[1024];
+        snprintf(path, sizeof(path), "private/var/db/dslocal/nodes/Default/users/%s.plist", users[i].name);
+        snprintf(body, sizeof(body),
+                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                 "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                 "<plist version=\"1.0\">\n<dict>\n"
+                 "  <key>name</key><array><string>%s</string></array>\n"
+                 "  <key>uid</key><array><string>%s</string></array>\n"
+                 "  <key>gid</key><array><string>%s</string></array>\n"
+                 "  <key>home</key><array><string>%s</string></array>\n"
+                 "  <key>shell</key><array><string>%s</string></array>\n"
+                 "  <key>realname</key><array><string>%s</string></array>\n"
+                 "  <key>generateduid</key><array><string>%s</string></array>\n"
+                 "</dict>\n</plist>\n",
+                 users[i].name, users[i].uid, users[i].gid, users[i].home, users[i].shell, users[i].realname, users[i].uuid);
+        if (write_upper_file(upper, path, body)) return -1;
+    }
+    static const struct { const char *name, *gid, *uuid; } groups[] = {
+        {"wheel", "0", "ABCDEFAB-CDEF-ABCD-EFAB-CDEF00000000"},
+        {"daemon", "1", "ABCDEFAB-CDEF-ABCD-EFAB-CDEF00000001"},
+        {"staff", "20", "ABCDEFAB-CDEF-ABCD-EFAB-CDEF00000014"},
+        {"_windowserver", "88", "ABCDEFAB-CDEF-ABCD-EFAB-CDEF00000058"},
+        {"nogroup", "-1", "ABCDEFAB-CDEF-ABCD-EFAB-CDEFFFFFFFFF"},
+    };
+    for (size_t i = 0; i < sizeof(groups) / sizeof(groups[0]); ++i) {
+        char path[256], body[1024];
+        snprintf(path, sizeof(path), "private/var/db/dslocal/nodes/Default/groups/%s.plist", groups[i].name);
+        snprintf(body, sizeof(body),
+                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                 "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                 "<plist version=\"1.0\">\n<dict>\n"
+                 "  <key>name</key><array><string>%s</string></array>\n"
+                 "  <key>gid</key><array><string>%s</string></array>\n"
+                 "  <key>generateduid</key><array><string>%s</string></array>\n"
+                 "</dict>\n</plist>\n",
+                 groups[i].name, groups[i].gid, groups[i].uuid);
+        if (write_upper_file(upper, path, body)) return -1;
+    }
+    return 0;
+}
+
+static int prepare_darwin_upper(Rootfs *fs, int upper) {
     const RootfsNode lower = {.fd = -1, .mount = ROOT_MOUNT};
     const char cache[] = "System/Library/dyld";
     const char cryptex[] = "/System/Cryptexes/OS/System/Library/dyld";
@@ -177,7 +261,16 @@ static int prepare_darwin_upper(const Rootfs *fs, int upper) {
         if (mkdirat(upper, directories[i], 0755)) return -1;
     // Apple userspace recreates the instance's temporary and cache directories here.
     int marker = openat(upper, "private/var/folders/.wh..wh..opq", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    return marker < 0 ? -1 : close(marker);
+    if (marker < 0 || close(marker)) return -1;
+    // On an unprivileged host rootfs, /private/var/db/dslocal/nodes/Default is mode 0600 root:wheel.
+    // Provide an opaque upper directory with standard system accounts so opendirectoryd can serve queries.
+    DirFs *lower_dir = &fs->mounts[ROOT_MOUNT].dir;
+    KernelOpened dslocal;
+    int dslocal_err = dir_fs_ops.open(lower_dir, dir_fs_root(lower_dir),
+                                      "private/var/db/dslocal/nodes/Default", KOPEN_DIRECTORY | KOPEN_NOFOLLOW, 0, &dslocal);
+    if (!dslocal_err) guest_resource_close(dslocal.resource);
+    else if (dslocal_err == -LINUX_EACCES && seed_darwin_dslocal(upper)) return -1;
+    return 0;
 }
 
 static int rootfs_open(Rootfs *fs, const char *root, const char *home, int instance,

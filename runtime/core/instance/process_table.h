@@ -593,6 +593,8 @@ int kernel_ptable_get(KernelProcessTable *table, int32_t id, KernelPidRecord *ou
 // Darwin proc_info uses ids in the caller's PID namespace.
 int kernel_ptable_darwin_pidinfo(KernelProcessTable *table, int32_t observer, int32_t pid, int include_zombie,
                                  const KernelCredentials *same_user, KernelPidRecord *out);
+int kernel_ptable_darwin_pidpath(KernelProcessTable *table, int32_t observer, int32_t pid,
+                                 char *out, size_t capacity);
 enum KernelDarwinProcList {
     KERNEL_DARWIN_PROC_ALL = 1,
     KERNEL_DARWIN_PROC_PGRP = 2,

@@ -2082,6 +2082,30 @@ int kernel_ptable_darwin_pidinfo(KernelProcessTable *table, int32_t observer, in
     return result;
 }
 
+int kernel_ptable_darwin_pidpath(KernelProcessTable *table, int32_t observer, int32_t pid,
+                                 char *out, size_t capacity) {
+    if (pid <= 0) return -LINUX_ESRCH;
+    if (!capacity) return -LINUX_ENOMEM;
+    KernelPidTable *records = table->records;
+    lock(table);
+    const KernelPidNamespace *ns = pidns_for(records, observer);
+    const KernelPidRecord *record = find_process(records, pidns_resolve(records, ns, pid));
+    int result = -LINUX_ESRCH;
+    if (record && record->state != KERNEL_PID_ZOMBIE) {
+        result = sandbox_process_target(records, live_process(records, observer), DARWIN_SANDBOX_PROCESS_PIDINFO,
+                                        process_relation(observer, record));
+        if (!result) {
+            const char *exe = program_of(records, record)->exe;
+            size_t length = strlen(exe);
+            if (!length) result = -LINUX_ENOENT;
+            else if (length >= capacity) result = -LINUX_ENOMEM;
+            else memcpy(out, exe, length + 1);
+        }
+    }
+    unlock(table);
+    return result;
+}
+
 int kernel_ptable_darwin_listpids(KernelProcessTable *table, int32_t observer, unsigned type, uint32_t filter,
                                   int32_t *ids, unsigned capacity) {
     if (!table) return -LINUX_ENOSYS;

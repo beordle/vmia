@@ -2,8 +2,9 @@
 
 #include <string.h>
 
-enum { SIGNATURE = 0xd3, DICTIONARY = 0x01000000u, SYMBOL = 0x08000000u,
-       NUMBER = 0x04000000u, END = 0x80000000u, LENGTH = 0x00ffffffu };
+enum { SIGNATURE = 0xd3, DICTIONARY = 0x01000000u, ARRAY = 0x02000000u, SET = 0x03000000u,
+       NUMBER = 0x04000000u, SYMBOL = 0x08000000u, STRING = 0x09000000u, DATA = 0x0a000000u,
+       OBJECT = 0x0b000000u, BOOLEAN = 0x0c000000u, END = 0x80000000u, LENGTH = 0x00ffffffu };
 
 int darwin_iokit_method(const uint8_t *bytes, size_t size, DarwinIOMethod *method) {
     enum { SCALAR_MAX = 16, FIXED = 52 };
@@ -140,13 +141,36 @@ uint32_t darwin_iokit_surface_layout(const uint8_t *bytes, size_t size, uint64_t
     return 0;
 }
 
+static int skip_binary_value(const uint8_t **bytes, size_t *size, int depth, uint32_t *out_tag) {
+    if (depth > 8 || *size < 4) return 0;
+    uint32_t tag;
+    memcpy(&tag, *bytes, 4);
+    *bytes += 4;
+    *size -= 4;
+    if (out_tag) *out_tag = tag;
+    uint32_t type = tag & ~(END | LENGTH);
+    uint32_t len = tag & LENGTH;
+    if (type == DICTIONARY || type == ARRAY || type == SET) {
+        size_t items = type == DICTIONARY ? (size_t)len * 2 : (size_t)len;
+        for (size_t i = 0; i < items; ++i)
+            if (!skip_binary_value(bytes, size, depth + 1, NULL)) return 0;
+        return 1;
+    }
+    if (type == OBJECT || type == BOOLEAN) return 1;
+    size_t padded = type == NUMBER ? 8 : (len + 3u) & ~3u;
+    if (padded > *size) return 0;
+    *bytes += padded;
+    *size -= padded;
+    return 1;
+}
+
 int darwin_iokit_match(const uint8_t *bytes, size_t size, DarwinIOMatch *match) {
     uint32_t signature, dictionary;
     if (size < 8) return 0;
     memcpy(&signature, bytes, 4);
     memcpy(&dictionary, bytes + 4, 4);
     uint32_t count = dictionary & LENGTH;
-    if (signature != SIGNATURE || (dictionary & ~LENGTH) != (END | DICTIONARY) || !count || count > 3) return 0;
+    if (signature != SIGNATURE || (dictionary & ~LENGTH) != (END | DICTIONARY) || !count || count > 32) return 0;
     bytes += 8;
     size -= 8;
     *match = (DarwinIOMatch){0};
@@ -156,18 +180,31 @@ int darwin_iokit_match(const uint8_t *bytes, size_t size, DarwinIOMatch *match) 
         if (!symbol || (tag & ~LENGTH) != SYMBOL) return 0;
         const char *key = counted_string(symbol, tag & LENGTH);
         if (!key) return 0;
-        char *output;
+        char *output = NULL;
         if (!strcmp(key, "IOProviderClass")) output = match->provider_class;
         else if (!strcmp(key, "IOResourceMatch")) output = match->resource;
         else if (!strcmp(key, "IONameMatch")) output = match->name;
-        else return 0;
+        if (!output) {
+            if (!skip_binary_value(&bytes, &size, 0, &tag)) return 0;
+            if ((tag & END) != (i + 1 == count ? END : 0)) return 0;
+            match->unmatched = 1;
+            continue;
+        }
         if (*output) return 0;
+        const uint8_t *saved_bytes = bytes;
+        size_t saved_size = size;
         const uint8_t *value = read_binary(&bytes, &size, &tag);
-        if (!value) return 0;
         uint32_t expected = DARWIN_IO_PROPERTY_STRING | (i + 1 == count ? END : 0);
         uint32_t length = tag & LENGTH;
-        if ((tag & ~LENGTH) != expected || !length ||
-            length >= DARWIN_IO_NAME_MAX || memchr(value, 0, length)) return 0;
+        if (!value || (tag & ~LENGTH) != expected || !length ||
+            length >= DARWIN_IO_NAME_MAX || memchr(value, 0, length)) {
+            bytes = saved_bytes;
+            size = saved_size;
+            if (!skip_binary_value(&bytes, &size, 0, &tag)) return 0;
+            if ((tag & END) != (i + 1 == count ? END : 0)) return 0;
+            match->unmatched = 1;
+            continue;
+        }
         memcpy(output, value, length);
     }
     return size == 0;
@@ -197,7 +234,8 @@ size_t darwin_iokit_properties(uint8_t *bytes, size_t capacity, const DarwinIOPr
             size_t length = strlen(property->key) + 1;
             if (!write_binary(&bytes, &remaining, SYMBOL | (uint32_t)length, property->key, length)) return 0;
         }
-        uint32_t tag = property->type | property->size | (i + 1 == count ? END : 0);
+        uint32_t tag_len = property->type == NUMBER ? 64u : property->size;
+        uint32_t tag = property->type | tag_len | (i + 1 == count ? END : 0);
         if (!write_binary(&bytes, &remaining, tag, property->value, property->size)) return 0;
     }
     return capacity - remaining;
