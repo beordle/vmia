@@ -550,26 +550,24 @@ static const ShadowLockOps lock_ops = {
 static void invalidate_range(void *opaque, uint64_t start, size_t size);
 
 static int x86_gdb_init(X86ShadowSpace *engine, int port) {
-    if (gdb_rsp_init(port, engine->host.memory, x86_gdb_ops(), invalidate_range, engine, X86_PAGE_SIZE, 2) != 0)
-        return -1;
+    // The engine holds no lock of its own where its threads stop for the debugger.
+    static const GdbRspEngineOps ops = {.invalidate_locked = invalidate_range};
+    if (gdb_rsp_init(port, engine->host.memory, x86_gdb_ops(), &ops, engine, X86_PAGE_SIZE, 2) != 0) return -1;
     engine->gdb_entry_pending = 1;
     return 0;
 }
 
-// The thread's id as the guest knows it (its kernel task's); 1 before it has one.
-static int32_t x86_gdb_tid(const X86ThreadState *state) { return state->task ? state->task->tid : 1; }
-
 static void x86_gdb_stop(X86ShadowSpace *engine, X86ThreadState *state, int sig, int is_swbreak) {
-    gdb_rsp_set_engine(engine);
+    gdb_rsp_set_engine(engine, state->task);
     GuestContext regs = {0};
     x86_shadow_save_context(&regs, state);
     uint64_t rip = regs.rip;
-    gdb_rsp_stop_context(&regs, &rip, sig, is_swbreak, x86_gdb_tid(state));
+    gdb_rsp_stop_context(&regs, &rip, sig, is_swbreak, state->task);
     regs.rip = rip;
     x86_shadow_load_context(state, &regs);
-    if (gdb_rsp_step_active()) {
+    if (gdb_rsp_stepping(state->task)) {
         state->single_rip = thread_block_id(state);
-        gdb_rsp_after_enter_locked();
+        gdb_rsp_after_enter_locked(state->task);
     }
 }
 
@@ -579,18 +577,18 @@ static void x86_gdb_before_continue(X86ShadowSpace *engine, X86ThreadState *stat
         x86_gdb_stop(engine, state, 5, 0);
         return;
     }
-    if (gdb_rsp_step_active()) {
-        gdb_rsp_set_engine(engine);
+    if (gdb_rsp_stepping(state->task)) {
+        gdb_rsp_set_engine(engine, state->task);
         GuestContext regs = {0};
         x86_shadow_save_context(&regs, state);
         uint64_t rip = regs.rip;
-        if (gdb_rsp_before_enter_context(&regs, &rip, x86_gdb_tid(state))) {
+        if (gdb_rsp_before_enter_context(&regs, &rip, state->task)) {
             regs.rip = rip;
             x86_shadow_load_context(state, &regs);
         }
-        if (gdb_rsp_step_active()) {
+        if (gdb_rsp_stepping(state->task)) {
             state->single_rip = thread_block_id(state);
-            gdb_rsp_after_enter_locked();
+            gdb_rsp_after_enter_locked(state->task);
         }
         return;
     }

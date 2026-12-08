@@ -1009,6 +1009,10 @@ static void aarch64_gdb_invalidate(void *engine, uint64_t start, size_t size) {
     aarch64_shadow_invalidate(engine, start, size);
 }
 
+// A thread stops for the debugger holding the engine's lock (aarch64_shadow_gdb_stop_locked).
+static void aarch64_gdb_unlock(void *engine) { ((AArch64ShadowSpace *)engine)->host->unlock(); }
+static void aarch64_gdb_lock(void *engine) { lock_engine(engine); }
+
 static void aarch64_gdb_process_info(char *out, size_t cap, int32_t tid) {
     snprintf(out, cap, "pid:%x;cputype:100000c;cpusubtype:0;ostype:linux;vendor:unknown;endian:little;ptrsize:8;",
              (unsigned)tid);
@@ -1100,16 +1104,17 @@ static const GdbRspArchOps aarch64_gdb_ops = {
 };
 
 int aarch64_shadow_gdb_init(AArch64ShadowSpace *engine, int port, int diagnostic_fd) {
-    return gdb_rsp_init(port, engine->host->memory, &aarch64_gdb_ops, aarch64_gdb_invalidate, engine, FN_CODE_SIZE,
-                        diagnostic_fd);
+    static const GdbRspEngineOps ops = {
+        .invalidate_locked = aarch64_gdb_invalidate, .unlock = aarch64_gdb_unlock, .lock = aarch64_gdb_lock};
+    return gdb_rsp_init(port, engine->host->memory, &aarch64_gdb_ops, &ops, engine, FN_CODE_SIZE, diagnostic_fd);
 }
 
 void aarch64_shadow_gdb_stop_locked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t *guest_pc,
-                                    int signal_num, int is_swbreak, int32_t tid) {
-    gdb_rsp_set_engine(engine);
+                                    int signal_num, int is_swbreak, KernelTask *task) {
+    gdb_rsp_set_engine(engine, task);
     GuestContext regs = {.v = state->saved_v};
     aarch64_shadow_save_context(&regs, state, *guest_pc);
-    gdb_rsp_stop_context(&regs, guest_pc, signal_num, is_swbreak, tid);
+    gdb_rsp_stop_context(&regs, guest_pc, signal_num, is_swbreak, task);
     *guest_pc = aarch64_shadow_load_context(state, &regs);
 }
 
@@ -1117,11 +1122,10 @@ void aarch64_shadow_gdb_stop_locked(AArch64ShadowSpace *engine, AArch64ThreadSta
 // `state`: aarch64_shadow_enter_locked.
 static uintptr_t enter_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t guest_pc) {
     if (gdb_rsp_active() && state) {
-        gdb_rsp_set_engine(engine);
-        int32_t tid = engine->host->task(state)->tid;
+        gdb_rsp_set_engine(engine, engine->host->task(state));
         GuestContext regs = {.v = state->saved_v};
         aarch64_shadow_save_context(&regs, state, guest_pc);
-        if (gdb_rsp_before_enter_context(&regs, &guest_pc, tid)) {
+        if (gdb_rsp_before_enter_context(&regs, &guest_pc, engine->host->task(state))) {
             guest_pc = aarch64_shadow_load_context(state, &regs);
         }
     }
@@ -1144,7 +1148,7 @@ static uintptr_t enter_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadStat
     drop_return_stacks(engine);
     return 0;
 found:
-    if (gdb_rsp_active() && state) gdb_rsp_after_enter_locked();
+    if (gdb_rsp_active() && state) gdb_rsp_after_enter_locked(engine->host->task(state));
     if (state) {
         pin_entry(engine, state);
         state->seen_gen = atomic_load_explicit(&engine->next_gen, memory_order_acquire);
@@ -1398,7 +1402,7 @@ uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t
     }
     int fault_sig = gdb_rsp_take_fault();
     if (fault_sig > 0 && gdb_rsp_active()) {
-        aarch64_shadow_gdb_stop_locked(engine, state, &guest_pc, fault_sig, 0, engine->host->task(state)->tid);
+        aarch64_shadow_gdb_stop_locked(engine, state, &guest_pc, fault_sig, 0, engine->host->task(state));
     }
     guest_pc = aarch64_shadow_safe_point(engine->host->task(state), state, guest_pc);
     if (engine->host->ended && engine->host->task(state)->exiting) engine->host->ended(state);
@@ -1415,8 +1419,10 @@ uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_p
     aarch64_shadow_leave_locked(state);
     uintptr_t shadow = 0;
     if (kind == FN_TRAP_DEBUG_BREAK || kind == FN_TRAP_DEBUG_STEP) {
-        aarch64_shadow_gdb_stop_locked(engine, state, &guest_pc, LINUX_SIGTRAP_, kind == FN_TRAP_DEBUG_BREAK,
-                                       engine->host->task(state)->tid);
+        // A step's translation is the page's for every thread: only the thread that steps stops.
+        if (kind == FN_TRAP_DEBUG_BREAK || gdb_rsp_stepping(engine->host->task(state)))
+            aarch64_shadow_gdb_stop_locked(engine, state, &guest_pc, LINUX_SIGTRAP_, kind == FN_TRAP_DEBUG_BREAK,
+                                           engine->host->task(state));
         shadow = aarch64_shadow_enter_locked(engine, state, guest_pc);
     } else if (kind == FN_TRAP_SYNC) // leaving dropped what the thread named: on after the barrier
         shadow = aarch64_shadow_enter_locked(engine, state, guest_pc + 4);
@@ -1424,7 +1430,7 @@ uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_p
         shadow = aarch64_shadow_enter_locked(engine, state, pc);
     else if (gdb_rsp_active()) {
         int sig = kind == FN_TRAP_BRK ? LINUX_SIGTRAP_ : LINUX_SIGILL_;
-        aarch64_shadow_gdb_stop_locked(engine, state, &guest_pc, sig, 0, engine->host->task(state)->tid);
+        aarch64_shadow_gdb_stop_locked(engine, state, &guest_pc, sig, 0, engine->host->task(state));
         shadow = aarch64_shadow_enter_locked(engine, state, guest_pc);
     }
     engine->host->unlock();

@@ -770,7 +770,7 @@ static int64_t start_thread(WorkerThread *child) {
 // The process ends: what it holds of the instance's tmpfs goes first (a host exit closes no guest
 // file).
 static _Noreturn void exit_process(WorkerProcess *self, int status) {
-    gdb_rsp_on_exit((status & 0xff) << 8); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
+    gdb_rsp_on_exit(&self->process, (status & 0xff) << 8); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
     // The instance ends with its first process (host/linux/broker.h): what it shared is complete now.
     if (self->process.pid == 1) linux_shadow_share_keep();
     // The in-process broker's name goes with the host process (the broker process removes its own).
@@ -1052,7 +1052,7 @@ static int end_alone_signal(KernelProcess *process, int signal) {
 // process ends alone. Called with the thread's locks held.
 static _Noreturn void die(LinuxGuestThread *thread, int signal) {
     KernelTask *task = &worker_thread(thread)->task;
-    gdb_rsp_on_exit(signal);
+    gdb_rsp_on_exit(task->process, signal);
     if (!ends_alone(worker_process(task->process))) linux_signals_die(signal);
     kernel_process_end_request(task->process, signal);
     kernel_process_end_apply(task->process);

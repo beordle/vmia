@@ -225,6 +225,25 @@ int kernel_signal_word_wait(void *context, KernelTask *task, _Atomic uint32_t *e
 // the process stays frozen until kernel_signal_thaw lets its threads go on.
 void kernel_signal_freeze(KernelTask *freezer);
 void kernel_signal_thaw(KernelProcess *process);
+// A debugger's all-stop (engine/shadow/gdb_rsp.h, refactor/40-vdebug.md section 3): `task`, a
+// thread that stops for the debugger with the registers `regs` and none of the process's locks
+// held (kernel_lock_acquire; an engine that holds a lock of its own lets go of it first), first
+// waits for a freeze already going on to end (another thread's stop, a snapshot), parked as
+// kernel_signal_park parks it, and then freezes the others as a snapshot does
+// (KERNEL_STOP_PARK): each parks where it next reaches the kernel, its registers in its
+// task->regs, which it continues with. Returns 0 with the process frozen and no lock held;
+// -EINTR when `task` is ending meanwhile (another thread's execve or exit_group), and
+// -EDEADLK when it holds locks: nothing is frozen then.
+int kernel_debug_stop_others(KernelTask *task, GuestContext *regs);
+// While the process is frozen by kernel_debug_stop_others: `each` for `task`, then for every other
+// thread that parked, in the order of the thread list, with its registers (NULL for `task`, whose
+// are the caller's). A thread that was ending is not among them. Takes and lets go of the locks.
+void kernel_debug_threads(KernelTask *task, void (*each)(void *context, KernelTask *thread, GuestContext *regs),
+                          void *context);
+// Ends the freeze: the threads go on, each with what its task->regs then holds. No lock held
+// before or after.
+void kernel_debug_resume_others(KernelTask *task);
+
 // The same freeze where no thread may wait for it (M:1: the scheduler, core/sched/sched.h, which
 // runs between two slices with no lock held): kernel_signal_freeze_begin marks the process freezing
 // and interrupts its threads, and returns; kernel_signal_frozen says whether every thread has

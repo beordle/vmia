@@ -745,7 +745,7 @@ static int64_t fn_clone_thread(DarwinThread *parent, uint64_t next_pc, const Ker
 // Ends the process as killed by Linux signal `signal`, as the host's default action does.
 static _Noreturn void terminate_by_signal(int signal) {
     report_stats();
-    gdb_rsp_on_exit(signal); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
+    gdb_rsp_on_exit(darwin_guest_process(), signal); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
     darwin_guest_process()->host->proc->default_action(signal);
     darwin_host_end(128 + signal);
 }
@@ -1101,7 +1101,7 @@ syscall_exit:
         if (result.exited == GUEST_EXIT_PROCESS && ends_alone(task->process))
             end_alone(state, (status & 0xff) << 8); // exit_group of a process that ends alone
         if (result.exited == GUEST_EXIT_PROCESS) {
-            gdb_rsp_on_exit((status & 0xff) << 8);
+            gdb_rsp_on_exit(task->process, (status & 0xff) << 8);
             darwin_guest_on_exit(status);
             report_stats();
             darwin_host_end(status);
@@ -1460,8 +1460,7 @@ static _Noreturn void run_main(DarwinThread *thread, uint64_t pc) {
     enter_thread(thread);
     pthread_mutex_lock(engine.lock);
     if (gdb_rsp_active()) {
-        aarch64_shadow_gdb_stop_locked(engine.root.shadow, &thread->arch, &pc, 5, 0,
-                                       kernel_gettid(&thread->thread.task));
+        aarch64_shadow_gdb_stop_locked(engine.root.shadow, &thread->arch, &pc, 5, 0, &thread->thread.task);
     }
     uintptr_t shadow = aarch64_shadow_enter_locked(engine.root.shadow, &thread->arch, pc);
     pthread_mutex_unlock(engine.lock);
