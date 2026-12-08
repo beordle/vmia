@@ -4,9 +4,11 @@
 // shadow_x86_64.c); the kernel layer is every macOS worker's, darwin_guest.c over core/. Mirror:
 // worker/darwin_aarch64.c, host/darwin/fixed_native.c.
 //
-// The process lock is the one darwin_guest_init is given: a thread holds it from the start of a
-// system call to its end (and lets go of it where the call sleeps), and while it takes its signals.
-// The engine reads guest code under it too (lock_memory), unless its thread holds it already.
+// The process's locks are core's (KERNEL_LOCKS_FINE): the dispatcher takes what each system call's
+// class needs and lets go of it where the call sleeps; a thread takes the SIGNAL class to take its
+// signals, to start (after its creator's clone) and to end. The engine reads guest code under the
+// address space's read side (lock_memory), unless its thread holds the address space already; the
+// engine's own state is under its own lock (x86_shadow_lock).
 #include "../host/darwin/darwin_guest.h"
 #include "../host/darwin/guest_futex.h"
 #include "../host/darwin/instance.h"
@@ -59,8 +61,7 @@ static struct {
     X86ShadowSpace *shadow;
     GuestCpuModel model;
     X86InsnPolicy policy;
-    pthread_mutex_t lock; // the process lock
-    unsigned threads;     // live guest threads
+    unsigned threads;     // live guest threads, under the process's SIGNAL locks
     int polling;          // the engine checks for safe points (more than one thread ever)
     int exec_pending;     // execve replaced the program: the thread starts it as the call ends
     GuestAddress exec_entry, exec_stack;
@@ -68,9 +69,6 @@ static struct {
 } worker;
 
 static _Alignas(64) X86Thread main_thread;
-// Whether the calling thread holds the process lock (a system call, a signal delivery), and the
-// depth of lock_memory's own.
-static _Thread_local int holding, memory_depth;
 // A fork child, until its system call ends.
 static _Thread_local int forked_child;
 
@@ -86,16 +84,6 @@ static X86Thread *running(void) {
     return thread ? (X86Thread *)(void *)((char *)thread - offsetof(X86Thread, thread)) : NULL;
 }
 
-static void lock_process(void) {
-    pthread_mutex_lock(&worker.lock);
-    holding = 1;
-}
-
-static void unlock_process(void) {
-    holding = 0;
-    pthread_mutex_unlock(&worker.lock);
-}
-
 static void reset_shadow(int polling) {
     x86_shadow_reset_with_polling(worker.shadow, polling);
     worker.polling = polling;
@@ -103,14 +91,24 @@ static void reset_shadow(int polling) {
 
 // ---- The engine's host (shadow_x86_64.h) ----------------------------------------------------------
 
+// The engine reads guest code under the address space's read side, the lock the dispatcher holds
+// for writing while a system call changes the address space. A thread inside a system call whose
+// class keeps the address space as it is (KERNEL_HELD_MEMORY) takes nothing: a read lock of `mm`
+// after `files` would be out of order. Whether it holds one does not change between a lock and its
+// unlock. As worker/win32_x86_64.c's.
+static int holds_memory(void) {
+    const KernelTask *task = kernel_current;
+    return task && (task->locks_held & KERNEL_HELD_MEMORY);
+}
+
 static void lock_memory(void *context) {
     (void)context;
-    if (!holding && !memory_depth++) pthread_mutex_lock(&worker.lock);
+    if (!holds_memory()) kernel_rwlock_read_lock(&darwin_guest_process()->locks.mm);
 }
 
 static void unlock_memory(void *context) {
     (void)context;
-    if (!holding && !--memory_depth) pthread_mutex_unlock(&worker.lock);
+    if (!holds_memory()) kernel_rwlock_read_unlock(&darwin_guest_process()->locks.mm);
 }
 
 // Ends the process as killed by Linux signal `signal`.
@@ -130,8 +128,8 @@ static void deliver_signal(X86ThreadState *state, const X86ShadowSignal *event) 
     }
     GuestContext regs;
     x86_shadow_save_context(&regs, state);
-    lock_process();
     kernel_current = task;
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL); // the memory map for the frame, the dispositions
     task->regs = &regs;
     if (event) {
         X86ShadowSignal fault = *event;
@@ -151,7 +149,7 @@ static void deliver_signal(X86ThreadState *state, const X86ShadowSignal *event) 
     }
     kernel_signal_park(task, &regs); // the process is frozen for a snapshot (kernel_signal_freeze)
     task->regs = NULL;
-    unlock_process();
+    kernel_lock_release(task);
     x86_shadow_load_context(state, &regs);
 }
 
@@ -228,10 +226,11 @@ static void *start_thread(void *argument) {
     if (darwin_x86_shadow_thread_stacks(&thread->state, &thread->stacks)) _exit(126);
     darwin_guest_thread_enter(&thread->thread);
     kernel_current = &thread->thread.task;
-    // The clone that made it writes its tid words under the process lock before it returns.
-    lock_process();
+    // The clone that made it writes its tid words under its ALL locks before it returns, which
+    // the SIGNAL class waits for.
+    kernel_lock_acquire(&thread->thread.task, KSYS_LOCK_SIGNAL);
     if (kernel_signal_deliverable(&thread->thread.task)) x86_shadow_request_safe_point(&thread->state);
-    unlock_process();
+    kernel_lock_release(&thread->thread.task);
     if (!sigsetjmp(thread->exit, 0)) darwin_x86_shadow_run_thread(&thread->state);
     darwin_x86_shadow_release_stacks(&thread->stacks);
     free(thread);
@@ -266,6 +265,8 @@ static int64_t clone_thread(KernelTask *current, const uint64_t args[6]) {
 }
 
 // The calling thread's guest thread ends with `status`, the process with it when it was the last.
+// With its task's SIGNAL locks held, which it lets go of: the thread list and worker.threads are
+// theirs.
 static void end_thread(X86Thread *thread, int status) {
     uint64_t address = thread->clear_tid;
     uint32_t zero = 0;
@@ -277,7 +278,7 @@ static void end_thread(X86Thread *thread, int status) {
         _exit(status);
     }
     x86_shadow_thread_exit(&thread->state);
-    unlock_process();
+    kernel_lock_release(&thread->thread.task);
     siglongjmp(thread->exit, 1);
 }
 
@@ -306,8 +307,6 @@ static int mmap_noreplace_collision(const uint64_t args[6]) {
 
 // A fork child goes on where its parent's call returns: with the stack and TLS clone gave it.
 static void fork_child_returns(X86Thread *thread, const GuestSyscall *call, GuestContext *regs) {
-    pthread_mutex_init(&worker.lock, NULL);
-    pthread_mutex_lock(&worker.lock);
     worker.threads = 1;
     reset_shadow(1);
     KernelCloneArgs request = {0};
@@ -333,7 +332,7 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
                  state->saved_r9},
         .regs = &regs,
     };
-    lock_process();
+    kernel_current = task;
     GuestSyscallResult result = linux_x86_64_syscall(task, &worker.host, &call);
     if (forked_child) {
         forked_child = 0;
@@ -344,6 +343,8 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
             darwin_guest_on_exit((int)result.value);
             _exit((int)result.value);
         }
+        kernel_lock_release(task);
+        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
         end_thread(thread, (int)result.value);
     }
     task->regs = &regs;
@@ -359,7 +360,6 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
     } else {
         x86_shadow_load_context(state, &regs);
     }
-    unlock_process();
     return x86_shadow_continue(state);
 }
 
@@ -431,7 +431,7 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
 
 // The snapshot at WORKER_RESTORE_FD into the empty process: its memory, files and threads, and the
 // CPU it recorded, which the guest is shown and held to. Into *threads, the threads, the first one
-// first. NULL, or why not (with the process lock held).
+// first. NULL, or why not (before any other thread of the guest runs).
 static const char *restore_snapshot(KernelSnapshotRestoredThreads *threads, char *message, size_t capacity) {
     struct stat status;
     if (fstat(WORKER_RESTORE_FD, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0)
@@ -490,8 +490,8 @@ static const char *restore_threads(KernelSnapshotRestoredThreads *threads, X86Th
     return NULL;
 }
 
-// The rest of a restore's start (darwin_worker_main), with the process lock held: the snapshot, the
-// engine, and its threads, which go on where they were.
+// The rest of a restore's start (darwin_worker_main), before any other thread of the guest runs: the
+// snapshot, the engine, and its threads, which go on where they were.
 static int restore_main(const WorkerStart *start, int snapshots) {
     KernelSnapshotRestoredThreads threads = {0};
     char message[320];
@@ -511,7 +511,6 @@ static int restore_main(const WorkerStart *start, int snapshots) {
     if (darwin_guest_checkpoint_restored()) return report("the instance did not take the restored process");
     if (snapshots && darwin_snapshot_gate_start(&snapshot_engine)) return report("cannot answer the snapshot gate");
     worker_start_ready(start);
-    unlock_process();
     if (sigsetjmp(first->exit, 0)) pthread_exit(NULL);
     darwin_x86_shadow_run_thread(&first->state);
 }
@@ -536,12 +535,6 @@ int darwin_worker_main(const WorkerStart *start) {
     settings.publish = start->publish.items;
     settings.publish_count = start->publish.count;
     darwin_guest_set_settings(&settings);
-    pthread_mutexattr_t attributes;
-    if (pthread_mutexattr_init(&attributes)) return report("cannot initialize the process lock");
-    int lock_error = pthread_mutexattr_setpolicy_np(&attributes, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP);
-    if (!lock_error) lock_error = pthread_mutex_init(&worker.lock, &attributes);
-    pthread_mutexattr_destroy(&attributes);
-    if (lock_error) return report("cannot initialize the process lock");
     // A restored process is shown the CPU its snapshot recorded (restore_snapshot).
     const char *failure = x86_shadow_configure(start->insn_policy, restoring ? NULL : start->cpu, &worker.policy,
                                                &worker.model);
@@ -557,8 +550,7 @@ int darwin_worker_main(const WorkerStart *start) {
     darwin_guest_thread_enter(&main_thread.thread);
     kernel_current = &main_thread.thread.task;
     worker.threads = 1;
-    lock_process();
-    if (darwin_guest_init(&worker.memory, NULL, WORKER_BROKER_FD, &engine, &worker.lock, restoring))
+    if (darwin_guest_init(&worker.memory, NULL, WORKER_BROKER_FD, &engine, restoring))
         return report("cannot initialize the guest process");
     worker.host = darwin_guest_host;
     worker.host.operation = operation;
@@ -590,7 +582,6 @@ int darwin_worker_main(const WorkerStart *start) {
     if (darwin_x86_shadow_thread_stacks(&main_thread.state, &main_thread.stacks))
         return report("cannot allocate the x86-64 thread stacks");
     if (snapshots && darwin_snapshot_gate_start(&snapshot_engine)) return report("cannot answer the snapshot gate");
-    unlock_process();
     // The first thread ends before the others: its host thread ends here, and the process with
     // the last.
     if (sigsetjmp(main_thread.exit, 0)) pthread_exit(NULL);

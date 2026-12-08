@@ -7,6 +7,7 @@
 #include "core/host_memory.h"
 #include "core/net/dialer.h"
 
+#include <pthread.h>
 #include <errno.h>
 #include <os/os_sync_wait_on_address.h>
 #include <sched.h>
@@ -157,7 +158,20 @@ static int import_child_exit(KernelLocalInstance *local, const KernelPidRecord *
     return 0;
 }
 
+static void import_exits(KernelLocalInstance *local);
+
+// One thread imports at a time: what it found the epoch at, it records once it is done.
+static pthread_mutex_t import_lock = PTHREAD_MUTEX_INITIALIZER;
+
 void darwin_instance_shared_import(KernelLocalInstance *local) {
+    pthread_mutex_lock(&import_lock);
+    import_exits(local);
+    pthread_mutex_unlock(&import_lock);
+}
+
+void darwin_instance_shared_forked(void) { pthread_mutex_init(&import_lock, NULL); }
+
+static void import_exits(KernelLocalInstance *local) {
     JobReply reply;
     if (member_job(JOB_INSTANCE_DEATH_EPOCH, 0, &reply) || (uint32_t)reply.value == death_epoch) return;
     int32_t ids[32], after = 0;

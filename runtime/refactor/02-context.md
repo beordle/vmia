@@ -264,7 +264,7 @@ void kernel_block_end(KernelTask *task);
 - **Linux**（粗粒度）：`worker.lock` 换成 `KernelLocks.big`，`LinuxAddressSpace.lock` 换成指向 `KernelLocks.mm` 的指针，影子引擎的 `lock_memory` 经 `linux_memory_read_lock` 读同一把锁。安全点按 `KSYS_LOCK_SIGNAL` 加锁，线程退出和新线程等创建者的 clone 结束按 `KSYS_LOCK_ALL`；execve 等其他线程结束用 `kernel_lock_wait_ns`；fork 子进程（`become_child_process`）调用 `kernel_locks_after_fork`。
 - **测试**：`tests/core/test_syscall_table.c` 从 `runtime/core/linux.c` 里读出两个 `switch` 的全部 `case` 号，断言与表一一对应；断言一组会睡眠的调用（read/write/readv/writev/pread/pwrite、poll/ppoll/select/pselect6、epoll_wait/epoll_pwait、futex、nanosleep/clock_nanosleep、wait4、accept/accept4/connect、send*/recv*、flock、fcntl（F_SETLKW）、rt_sigsuspend、pause、rt_sigtimedwait、getrandom）在两个架构上都标了 `KSYS_MAY_BLOCK`；并用桩宿主检查分发器在各模式下持有的锁正好是类别对应的锁、睡眠时一把也不持有。运行时还没有检查"未标 `KSYS_MAY_BLOCK` 的调用调用了 `kernel_block_begin`"，留给 2.9 的调试检查。
 
-**其余两个 worker。** 它们现在是 `KERNEL_LOCKS_HOST` 模式，分发器不加锁，行为与之前相同。迁移时各做以下改动，完成后删去本段。
+**其余的 worker。** Windows ARM64 现在是 `KERNEL_LOCKS_HOST` 模式，分发器不加锁，行为与之前相同。迁移时做以下改动，完成后删去本段。
 
 Windows ARM64（`windows/aarch64_worker.c`，粗粒度）：
 
@@ -274,13 +274,7 @@ Windows ARM64（`windows/aarch64_worker.c`，粗粒度）：
 4. `win_arm64_hooks` 及其两个函数删除，所有用到它的地方（`file_transfer` 的三个流函数、futex、两个 nanosleep、`windows_pipe_create`、`windows_mounts_mount`、`windows_files_install_standard`、`windows_signals_init`）改传 `kernel_block_hooks`。`windows_events_init(&win_engine.files, &win_engine.lock, NULL)` 换成 `windows_events_init_hooks(&win_engine.files, kernel_block_hooks)`，然后删除 `fd_events.c/h` 里的 `windows_events_init`、`LegacyLocks`、`legacy_lock/legacy_unlock`。
 5. clone 的子线程（`win_thread_entry`）在 `big` 上等创建者的调用结束，与现在相同。
 
-macOS（`macos/`，粗粒度）：
-
-1. `worker.c` 的 `process_lock`（`main` 里以 `PTHREAD_MUTEX_POLICY_FAIRSHARE_NP` 初始化）删除，改为 `kernel_locks_init(&<KernelProcess>.locks, KERNEL_LOCKS_COARSE)`：`big` 由 `kernel_mutex_init_fair` 初始化，在 Darwin 上就是同一个公平策略。`darwin_guest_init`、`fixed_native_run`、`darwin_fd_events_init` 收到的 `pthread_mutex_t *` 改为指向 `locks.big`，或者改为不收锁。
-2. `fixed_native.c` 的 `aarch64_shadow_handle_syscall` 里每个 `pthread_mutex_lock(engine.lock)` + `linux_aarch64_syscall` 的组合去掉加锁那一行；`kernel_syscall_exit` 之后的 `pthread_mutex_unlock(engine.lock)` 换成 `kernel_lock_release(task)`；`clock_gettime` 快速路径同理。fork 子进程里的 `pthread_mutex_init(engine.lock, NULL)` + `pthread_mutex_lock(engine.lock)` 换成 `kernel_locks_after_fork(task)`：它重新初始化三把锁（`big` 仍是公平的，现在的代码以 `NULL` 属性重建，丢了公平策略），再按任务记录把 fork 调用持有的锁拿回来。翻译、写监视、线程起止这些非 syscall 路径继续直接锁 `big`。
-3. `darwin_guest.c` 里九处 `exec_host_block(); pthread_mutex_unlock(task.lock); ... pthread_mutex_lock(task.lock); exec_host_unblock();`（`unlock_sockets/lock_sockets`、`darwin_block_unlock/lock`、`GUEST_YIELD` 等）全部换成 `kernel_block_begin(task)`/`kernel_block_end(task)`，或在钩子里用 `kernel_block_hooks`、`kernel_block_begin_current`；`kernel_block_begin/end` 已经在持锁时调用 `exec_host_block/unblock`，顺序与现在相同。`guest_futex.c` 的 `unlock_process_lock/lock_process_lock`、`fd_events.c` 的 `events.lock` 同样换成 `kernel_block_hooks`。`darwin_futex_tid(task.memory, task.lock, ...)` 不再需要锁参数。
-4. `worker.c` 里 execve 等其他线程退出的 `pthread_cond_wait(&thread_exited, &process_lock)` 换成 `kernel_lock_wait_ns`（`thread_exited` 改成 `KernelCond`，用 `kernel_cond_init`）。
-5. `task.lock`、`engine.lock`、`events.lock` 这三个别名字段删除。完成标准"`macos/` 里没有直接对进程锁的 `pthread_mutex_lock`"指的是 syscall 路径；引擎的翻译路径锁 `big` 是允许的，与 Windows ARM64 相同。
+macOS：已迁移，是 `KERNEL_LOCKS_FINE`，不是这里原来计划的粗粒度；做法见 06-hosts.md 的"Darwin 的锁"。
 
 ### 2.9 syscall 描述表
 

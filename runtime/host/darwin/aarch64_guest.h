@@ -16,14 +16,14 @@
 extern const DarwinGuestEngine aarch64_guest_engine;
 void aarch64_guest_set_diagnostics(int diagnostic_fd, int trace);
 
-// From now on, with the process lock held and before the root's first program runs, a fork makes
+// From now on, before the root's first program runs (no other guest thread runs yet), a fork makes
 // the child in this host process and a vfork child's execve starts its program in a new one
 // (darwin_guest_set_inprocess, fixed_native_set_inprocess). `inprocess` stays valid.
 void aarch64_guest_start_inprocess(KernelInprocess *inprocess);
 
 // The root's first program, argv[0] through the mount table, loaded into `space`: NULL with the
 // initial stack pointer and entry in *sp and *entry, or why it cannot run (in `message`, of
-// `capacity` bytes, or a constant). With the process lock held.
+// `capacity` bytes, or a constant). Before any other guest thread runs.
 const char *aarch64_guest_first_program(DarwinGuestSpace *space, size_t argc, char *const argv[], size_t envc,
                                         char *const envp[], GuestAddress *sp, GuestAddress *entry, char *message,
                                         size_t capacity);

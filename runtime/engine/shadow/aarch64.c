@@ -1219,6 +1219,10 @@ uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t
     }
     lock_engine(engine);
     aarch64_shadow_leave_locked(state);
+    unlock_engine(engine);
+    // Out of translated code, the thread is the kernel's: under its locks, not the engine's.
+    KernelTask *task = engine->host->task(state);
+    aarch64_shadow_kernel_lock(task);
     // A fault the worker left here (aarch64_shadow_defer_fault), with the guest's registers in the
     // state now: its address the guest's.
     int fault = state->fault_signal;
@@ -1227,8 +1231,10 @@ uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t
         uint64_t address = aarch64_shadow_fault_address(engine, state, guest_pc, state->fault_address);
         if (engine->host->fault) engine->host->fault(state, fault, state->fault_code, address);
     }
-    guest_pc = aarch64_shadow_safe_point(engine->host->task(state), state, guest_pc);
-    if (engine->host->ended && engine->host->task(state)->exiting) engine->host->ended(state);
+    guest_pc = aarch64_shadow_safe_point(task, state, guest_pc);
+    if (engine->host->ended && task->exiting) engine->host->ended(state);
+    kernel_lock_release(task);
+    lock_engine(engine);
     uintptr_t shadow = aarch64_shadow_enter_locked(engine, state, guest_pc);
     engine->host->unlock();
     if (!shadow) engine->host->fatal(guest_pc, guest_pc, LINUX_SIGSEGV_, "invalid async signal target PC");
@@ -1237,17 +1243,20 @@ uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t
 
 uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_pc, uint64_t kind) {
     AArch64ShadowSpace *engine = state->engine;
-    uint64_t pc;
+    uint64_t pc = guest_pc + 4; // FN_TRAP_SYNC: leaving dropped what the thread named: on after the barrier
     lock_engine(engine);
     aarch64_shadow_leave_locked(state);
-    uintptr_t shadow = 0;
-    if (kind == FN_TRAP_SYNC) // leaving dropped what the thread named: on after the barrier
-        shadow = aarch64_shadow_enter_locked(engine, state, guest_pc + 4);
-    else if (!aarch64_shadow_trap_signal(engine->host->task(state), state, guest_pc, kind, &pc))
-        shadow = aarch64_shadow_enter_locked(engine, state, pc);
+    int resumes = kind == FN_TRAP_SYNC;
+    if (!resumes) {
+        unlock_engine(engine);
+        resumes = !aarch64_shadow_trap_signal(engine->host->task(state), state, guest_pc, kind, &pc);
+        lock_engine(engine);
+    }
+    uintptr_t shadow = resumes ? aarch64_shadow_enter_locked(engine, state, pc) : 0;
     engine->host->unlock();
     if (shadow) return shadow;
     if (kind == FN_TRAP_SYNC) engine->host->fatal(guest_pc + 4, guest_pc + 4, LINUX_SIGSEGV_, "invalid instruction fetch");
+    if (kind == FN_TRAP_ILLEGAL && resumes) engine->host->fatal(pc, pc, LINUX_SIGSEGV_, "invalid signal handler PC");
     if (kind == FN_TRAP_RAW_SVC) engine->host->fatal(guest_pc, 0, LINUX_SIGILL_, "expected Linux SVC");
     if (kind == FN_TRAP_BRK) engine->host->fatal(guest_pc, guest_pc, LINUX_SIGTRAP_, "guest BRK");
     if (kind == FN_TRAP_ILLEGAL)

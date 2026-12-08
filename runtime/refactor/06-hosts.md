@@ -178,6 +178,19 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 - 从 RunSpec 取：`--root`（只读与否）、`--upper`、`-v`（与 macOS 同一张挂载表，31-cli.md"挂载"）、`-w`、程序和参数、`-e`（没有调用者的环境可传；有终端时给 `TERM`）、`--user`、`--egress`、`--dns`、`--tty`、`state_dir`（容器里的短路径）。拒绝其余（`--cpu`、快照、`-p`、显示、音频、串口、`--trace`、`--debug`、`--name`），各有一句原因。
 - 代码生成：能力按探测。设备上没有 `MAP_JIT`，引擎走线程化层（32 号文档 M1）；它还没有安全点和快照（M2），速度是 M1 的通用 gadget（M3 之前）。模拟器里 `MAP_JIT` 可能可用，那时走今天的 JIT。
 
+### Darwin 的锁
+
+macOS 的两个 worker（AArch64 和 Rosetta 下的 x86-64）和 iOS worker 都用 core 的 `KERNEL_LOCKS_FINE`，和 Linux x86-64、Windows x64 是同一个模型（`core/event/kernel_lock.h`）。原来的一把进程锁（worker 建、传给 `darwin_guest_init` 和 `fixed_native_run`，每个系统调用从头到尾持有，`fixed_native.c` 里它同时是引擎锁）删了。
+
+- **系统调用。** 分发器按 `core/syscall_table.c` 的类别拿锁，worker 在 `kernel_syscall_exit` 之后 `kernel_lock_release`。`fixed_native.c` 自己应答的几个调用自己拿：clone（线程和进程内 fork）按 ALL，`get_robust_list`、`sched_getaffinity`（线程表）按 SIGNAL，`sysinfo` 按 MM_READ。线程结束时放掉调用的锁、拿 SIGNAL（线程表、进程的线程数），再 `exit_thread`。vfork 子进程结束（退出、execve、被信号杀死）时把锁扩成 ALL（`kernel_lock_widen`），和 Linux worker 的 `end_killed_vfork` 一样。
+- **睡眠。** `darwin_guest.c` 的每个睡眠（socket、管道、futex、nanosleep、`GUEST_YIELD`、等子进程、vfork 子进程 exec 的等待）都经 `kernel_block_hooks` 或 `kernel_block_begin_current/end_current`，`guest_futex.c` 不再收锁参数。
+- **`darwin_guest.c` 自己的锁**，都是叶子，在 core 的锁之后拿：`children_lock`（宿主子进程表和子进程事件）、`threads_lock`（线程链表；改链表还要 SIGNAL，读它找信号接收者只要 `threads_lock`）、`limits_lock`（`setrlimit` 的交换）。顺序是 core → `children_lock` → `threads_lock`。宿主 fork 时 fork 的线程持有调用的 ALL，再拿 `children_lock`、`threads_lock` 跨过 `fork`；子进程里重建它们，并由 `kernel_locks_after_fork` 重建 core 的锁、拿回 fork 调用持有的那些。中继线程投递子进程的信号时按进程拿 SIGNAL（一个临时 `KernelTask` 记录），`darwin_guest_process_free` 等中继放下这个进程（`relaying`）。`instance_shared.c` 的导入有自己的锁（`import_lock`），fork 子进程里重建。
+- **引擎的锁。** `darwin_guest.c` 不拿引擎的锁。x86-64 引擎读 guest 代码时拿 `mm` 的读侧（`lock_memory`；线程已持有 `KERNEL_HELD_MEMORY` 时不拿），引擎状态在它自己的锁下。AArch64 引擎的宿主锁（`AArch64ShadowHost.lock`，`fixed_native.c` 的 `lock_engine`）是 `mm` 的读侧（同样，已持有地址空间时不拿）再加 `engine.lock`（公平互斥锁）。`engine.lock` 是叶子：在 core 的锁之后拿，持有它时不拿 core 的锁。只碰引擎状态、不读 guest 内存的地方（线程挂上和结束、`aarch64_shadow_reset`、结束的进程的引擎空间）只拿 `engine.lock`（`lock_engine_state`），因为调用者可能持有那个地址空间 `mm` 的写侧。等别的线程翻译（`AArch64ShadowHost.wait`）时整个宿主锁都放掉，`mm` 的读侧也放：留着它会挡住一个写者，而正在翻译的线程发布前要重新拿 `mm`，排在那个写者后面。
+- **安全点。** 引擎的两个入口（`aarch64_shadow_handle_async_signal`、`aarch64_shadow_handle_trap` 的信号路径）先在宿主锁下离开翻译代码，放掉宿主锁，再拿内核的锁（`aarch64_shadow_kernel_lock`：`kernel_lock_host` 再 SIGNAL）投递信号、处理推迟的故障（`AArch64ShadowHost.fault`）、结束被结束的线程（`ended`），放掉内核的锁后再拿宿主锁回到翻译代码。原来它们在宿主锁下做这些：`engine.lock` 是叶子以后不能这样，冻结时停在 `kernel_signal_park` 里的线程会一直挡住引擎。Windows ARM64 仍是 `KERNEL_LOCKS_HOST`，`kernel_lock_host` 在那里拿它的进程锁（也是它的宿主锁）并记在任务上，所以停车时也会放掉。
+- **引擎钩子。** `ExecHooks` 的四个（`invalidate`、`copy_out`、`host_block`、`host_unblock`）和写作用域（`host_enter`、`host_leave`）原来靠调用者持有进程锁，现在 `fixed_native.c` 在调用引擎前拿宿主锁。宿主信号处理里的写监视故障也一样。
+
+没有在 Mac 上跑过：检查 B 和 G 编译、链接，检查 D 链接 Windows ARM64（共用 AArch64 引擎的安全点改动）。
+
 ### 6.4.4 验证了什么、没验证什么
 
 - **编译**：检查 G 把 `ios-aarch64-worker` 的每个文件用 `zig cc -target aarch64-ios -std=c11 -O2 -Wall -Wextra -Werror` 编译。zig 不带 iOS SDK（`-target aarch64-ios` 连 `stdio.h` 都找不到）：G 用 zig 自带的 Darwin（macOS）头文件（`lib/libc/include/any-darwin-any`）加 `tools/macos-sdk-stubs`，目标仍是 iOS，所以头文件里的 iOS 可用性标注生效（`pthread_jit_write_protect_np` 就是这样发现的，也是唯一一处），目标文件的 `LC_BUILD_VERSION` 是 iOS（platform 2，最低 18.0）。没有用"`-target aarch64-macos` 加一个宏"的退路。全部目标文件归档成 `libvmia-ios.a`。设了 `IOS_SDK` 时改用真的 SDK（这里没有，**没有跑过**）。

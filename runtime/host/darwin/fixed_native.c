@@ -117,15 +117,24 @@ typedef struct {
     uint64_t tls, clear_tid, robust_list;
 } DarwinInlineVfork;
 
-// The engine's state of the host process: its lock (the process lock, which all of its guest processes
-// share), its settings, the CPU it shows, and the guest processes it runs.
+// The engine's state of the host process: its lock, its settings, the CPU it shows, and the guest
+// processes it runs.
+//
+// Locks. The guest processes' locks are core's (KERNEL_LOCKS_FINE, darwin_guest.c): the dispatcher
+// takes what a system call's class needs, and a thread takes the SIGNAL class at a safe point
+// (aarch64_shadow_kernel_lock), to start and to end. The engine's state, which all of the host
+// process's guest processes share, is under `lock`, a leaf: a thread takes it after whatever
+// kernel locks it holds and takes none while it holds it. The engine's host lock
+// (AArch64ShadowHost.lock, lock_engine) is the read side of the process's `mm` and then `lock`.
 static struct {
     FixedProcess root;
-    pthread_mutex_t *lock;
-    // What a thread that waits for another's translation sleeps on, with `lock`
-    // (AArch64ShadowHost.wait).
+    pthread_mutex_t lock;
+    // What a thread that waits for another's translation sleeps on (AArch64ShadowHost.wait): it
+    // waits for `wakes` to change, under `wait_lock`, with the host lock let go.
+    pthread_mutex_t wait_lock;
     pthread_cond_t translated;
-    uint64_t syscalls;
+    uint64_t wakes;
+    uint64_t syscalls; // atomically
     int diagnostic_fd, trace, seccomp_trace, active, watch_enabled;
     // Guest processes in this host process (fixed_native_set_inprocess), or NULL.
     KernelInprocess *inprocess;
@@ -173,6 +182,91 @@ static FixedProcess *bind_space(DarwinGuestSpace *space) {
 static FixedProcess *running_process(void) {
     DarwinThread *thread = running_thread();
     return thread ? process_of(thread->thread.task.process) : &engine.root;
+}
+
+// ---- The engine's host lock (AArch64ShadowHost.lock) ---------------------------------------------
+//
+// The read side of `mm` of the process whose engine the thread works in, so that its address space
+// stays as it is while the engine reads its code and sets its pages' protection, and then the
+// engine's own lock. A thread whose kernel locks keep the address space as it is already
+// (KERNEL_HELD_MEMORY: a system call's, a safe point's) takes `mm` no more: a read lock of `mm`
+// after `files` would be out of order, and a second read lock may wait for a writer that waits for
+// the first. What a thread took, it lets go of (held_mm), whatever it holds by then.
+
+// The process whose engine a host thread works in outside its own process (the end of another), or
+// NULL: the running thread's (running_process). The engine's protect calls name no space.
+static _Thread_local FixedProcess *engine_process;
+static _Thread_local KernelRwLock *held_mm;
+
+static KernelRwLock *engine_mm(void) {
+    const KernelTask *task = kernel_current;
+    if (task && (task->locks_held & KERNEL_HELD_MEMORY)) return NULL;
+    FixedProcess *self = engine_process ? engine_process : running_process();
+    KernelProcess *process = self->process ? self->process : darwin_guest_process();
+    return &(process->shared_locks ? process->shared_locks : &process->locks)->mm;
+}
+
+static void lock_engine(void) {
+    KernelRwLock *mm = engine_mm();
+    if (mm) kernel_rwlock_read_lock(mm);
+    pthread_mutex_lock(&engine.lock);
+    held_mm = mm;
+}
+
+static void unlock_engine(void) {
+    KernelRwLock *mm = held_mm;
+    held_mm = NULL;
+    pthread_mutex_unlock(&engine.lock);
+    if (mm) kernel_rwlock_read_unlock(mm);
+}
+
+static int trylock_engine(void) {
+    KernelRwLock *mm = engine_mm();
+    if (mm && !kernel_rwlock_try_read_lock(mm)) return 0;
+    if (pthread_mutex_trylock(&engine.lock)) {
+        if (mm) kernel_rwlock_read_unlock(mm);
+        return 0;
+    }
+    held_mm = mm;
+    return 1;
+}
+
+// Waits for another thread's translation with all of the host lock let go: a thread that keeps
+// `mm` while it waits could hold up a writer that the translating thread, which takes `mm` again
+// before it publishes, then waits behind.
+static void wait_engine(void) {
+    pthread_mutex_lock(&engine.wait_lock);
+    uint64_t seen = engine.wakes;
+    unlock_engine();
+    while (engine.wakes == seen) pthread_cond_wait(&engine.translated, &engine.wait_lock);
+    pthread_mutex_unlock(&engine.wait_lock);
+    lock_engine();
+}
+
+static void wake_engine(void) {
+    pthread_mutex_lock(&engine.wait_lock);
+    ++engine.wakes;
+    pthread_cond_broadcast(&engine.translated);
+    pthread_mutex_unlock(&engine.wait_lock);
+}
+
+// The engine's lock alone, for what of its state reads no guest memory (a thread's attachment and
+// end, the spaces of processes that ended): the address space may be one whose `mm` the thread holds
+// for writing (a process it makes or lets go of under that process's ALL class).
+static void lock_engine_state(void) { pthread_mutex_lock(&engine.lock); }
+static void unlock_engine_state(void) { pthread_mutex_unlock(&engine.lock); }
+
+// The engine's locks made new in the child of a host fork, where only the forking thread goes on:
+// the forking thread holds the address space for writing, so no thread held them.
+static void engine_locks_init(void) {
+    pthread_mutexattr_t attributes;
+    pthread_mutexattr_init(&attributes);
+    pthread_mutexattr_setpolicy_np(&attributes, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP);
+    pthread_mutex_init(&engine.lock, &attributes);
+    pthread_mutexattr_destroy(&attributes);
+    pthread_mutex_init(&engine.wait_lock, NULL);
+    pthread_cond_init(&engine.translated, NULL);
+    engine.wakes = 0;
 }
 
 // Whether the guest process of `process` ends alone (core/task/inprocess.h): one of the host process's
@@ -498,7 +592,9 @@ DarwinGuestSpace *fixed_native_space(const KernelProcess *process) { return proc
 void fixed_native_reset(DarwinGuestSpace *space) {
     FixedProcess *self = bind_space(space);
     GuestMemory *memory = &space->memory;
+    lock_engine_state(); // under the process's ALL locks: execve
     aarch64_shadow_reset(self->shadow);
+    unlock_engine_state();
     for (size_t i = 0; i < memory->region_count; ++i) {
         GuestRegion r = memory->regions[i];
         if (self->reservation && r.start.value >= memory->fixed_start && r.start.value < memory->fixed_end)
@@ -528,28 +624,45 @@ void fixed_native_reset(DarwinGuestSpace *space) {
 
 static void fixed_native_invalidate(void *backend, uint64_t start, size_t size) {
     if (!engine.active) return;
+    lock_engine();
     aarch64_shadow_invalidate(backend, start, size);
+    unlock_engine();
 }
 
 static void fixed_native_host_enter(FixedProcess *self) {
-    if (engine.active) aarch64_shadow_host_enter(self->shadow);
+    if (!engine.active) return;
+    lock_engine();
+    aarch64_shadow_host_enter(self->shadow);
+    unlock_engine();
 }
 
 static void fixed_native_host_leave(FixedProcess *self) {
-    if (engine.active) aarch64_shadow_host_leave(self->shadow);
+    if (!engine.active) return;
+    lock_engine();
+    aarch64_shadow_host_leave(self->shadow);
+    unlock_engine();
 }
 
 static void fixed_native_host_block(void *backend) {
-    if (engine.active) aarch64_shadow_host_block(backend);
+    if (!engine.active) return;
+    lock_engine();
+    aarch64_shadow_host_block(backend);
+    unlock_engine();
 }
 
 static void fixed_native_host_unblock(void *backend) {
-    if (engine.active) aarch64_shadow_host_unblock(backend);
+    if (!engine.active) return;
+    lock_engine();
+    aarch64_shadow_host_unblock(backend);
+    unlock_engine();
 }
 
 static size_t fixed_native_copy_out(void *backend, const GuestMemory *memory, const GuestRegion *region,
                                     GuestAddress dst, const void *src, size_t size) {
-    return aarch64_shadow_copy_out(backend, memory, region, dst, src, size);
+    lock_engine();
+    size_t copied = aarch64_shadow_copy_out(backend, memory, region, dst, src, size);
+    unlock_engine();
+    return copied;
 }
 
 static void report_stats(void) {
@@ -573,15 +686,15 @@ static void report_stats(void) {
 
 static _Noreturn void end_alone(DarwinThread *state, int signal);
 
-// The guest cannot go on (AArch64ShadowHost.fatal, called without the lock): the process dies as of
-// `linux_sig`, the host process with it unless the process ends alone.
+// The guest cannot go on (AArch64ShadowHost.fatal, called without the engine's lock): the process dies
+// as of `linux_sig`, the host process with it unless the process ends alone.
 static void fatal_guest_stop(uint64_t guest_pc, uint64_t fault_addr, int linux_sig, const char *reason) __attribute__((noreturn));
 static void fatal_guest_stop(uint64_t guest_pc, uint64_t fault_addr, int linux_sig, const char *reason) {
     dprintf(engine.diagnostic_fd, "vmia: translated ARM64 stopped at %#llx (address %#llx): %s\n",
             (unsigned long long)guest_pc, (unsigned long long)fault_addr, reason);
     DarwinThread *state = running_thread();
     if (state && ends_alone(state->thread.task.process)) {
-        pthread_mutex_lock(engine.lock);
+        kernel_lock_acquire(&state->thread.task, KSYS_LOCK_SIGNAL);
         end_alone(state, linux_sig);
     }
     report_stats();
@@ -634,24 +747,29 @@ static void free_thread_state(DarwinThread *st) {
     free(st);
 }
 
-// The threads that ended are joined and their storage goes, a host thread at a time: each ends after
-// it let go of the lock, which the caller holds, and touches its storage no more.
+// The threads that ended are joined and their storage goes, a host thread at a time, outside the
+// engine's lock: each ends once it let go of its locks, and touches its storage no more.
 static void reap_buried(void) {
-    while (engine.buried) {
-        DarwinThread *st = engine.buried;
-        engine.buried = st->next_buried;
+    lock_engine_state();
+    DarwinThread *buried = engine.buried;
+    engine.buried = NULL;
+    unlock_engine_state();
+    while (buried) {
+        DarwinThread *st = buried;
+        buried = st->next_buried;
         pthread_join(st->thread.host, NULL);
         free_thread_state(st);
     }
 }
 
-// The guest thread of `st` ended (with the lock held): its storage goes once its host thread is gone,
-// which then lets go of the lock and exits. The worker's first host thread is never joined: its
-// storage stays.
+// The guest thread of `st` ended: its storage goes once its host thread is gone, which then lets go
+// of its locks and exits. The worker's first host thread is never joined: its storage stays.
 static void bury(DarwinThread *st) {
     if (!st->joinable) return;
+    lock_engine_state();
     st->next_buried = engine.buried;
     engine.buried = st;
+    unlock_engine_state();
 }
 
 // A thread's state for `self`'s guest process, attached to its engine.
@@ -673,11 +791,14 @@ static int allocate_thread_state(FixedProcess *self, DarwinThread **out) {
     st->arch.dispatch_sp = (unsigned char *)dstack + FN_DISPATCH_STACK_SIZE;
     st->signal_stack = sstack;
     st->arch.fixed_bias = self->fixed_bias;
+    lock_engine_state();
     aarch64_shadow_thread_attach(self->shadow, &st->arch);
+    unlock_engine_state();
     *out = st;
     return 0;
 }
 
+// With the SIGNAL class's locks held (the thread list).
 static DarwinThread *find_thread_by_tid_locked(int32_t tid) {
     return engine_thread(darwin_guest_thread_find(tid));
 }
@@ -691,20 +812,25 @@ static void enter_thread(DarwinThread *st) {
 
 static void *fn_thread_start(void *opaque) {
     DarwinThread *st = opaque;
+    KernelTask *task = &st->thread.task;
     enter_thread(st);
-    pthread_mutex_lock(engine.lock);
-    FixedProcess *self = process_of(st->thread.task.process);
+    kernel_current = task;
+    // Its creator ends its clone, and starts it, under the ALL class, which this waits for.
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    FixedProcess *self = process_of(task->process);
     const GuestMemory *memory = &self->space->memory;
     if (st->set_tid && writable_tid(memory, st->set_tid))
-        publish_tid(memory, st->set_tid, (uint32_t)kernel_gettid(&st->thread.task));
+        publish_tid(memory, st->set_tid, (uint32_t)kernel_gettid(task));
     // A new process's first thread starts its program (fixed_native_load), with SP the window's.
     if (st->exec_pending) {
         st->exec_pending = 0;
         aarch64_set_guest_sp(&st->arch, st->pending_sp.value);
         st->start_pc = st->pending_entry.value;
     }
+    kernel_lock_release(task);
+    lock_engine();
     uintptr_t shadow = aarch64_shadow_enter_locked(self->shadow, &st->arch, st->start_pc);
-    pthread_mutex_unlock(engine.lock);
+    unlock_engine();
     if (!shadow) fatal_guest_stop(st->start_pc, st->start_pc, SIGSEGV, "invalid thread start PC");
     darwin_jit_write_protect(1);
     aarch64_shadow_enter_asm(&st->arch, shadow);
@@ -839,11 +965,12 @@ static int64_t finish_inline_vfork(DarwinThread *state, GuestContext *regs, int6
 void fixed_native_fork_child(int host_writes) {
     DarwinThread *state = running_thread();
     // XNU drops the JIT mappings. Only the calling thread survived the fork (of the root: a host
-    // process that runs several guest processes forks none).
-    pthread_mutex_init(engine.lock, NULL);
-    pthread_cond_init(&engine.translated, NULL);
-    pthread_mutex_lock(engine.lock);
+    // process that runs several guest processes forks none); the process's locks are new already
+    // (kernel_locks_after_fork, darwin_guest.c), and it holds them as its clone did.
+    engine_locks_init();
+    lock_engine_state();
     aarch64_shadow_forked(engine.root.shadow, host_writes);
+    unlock_engine_state();
     engine.root.threads = 1;
     engine.buried = NULL; // the parent's to join
     state->joinable = 0;  // no thread here may join the one this is now
@@ -852,7 +979,6 @@ void fixed_native_fork_child(int host_writes) {
     sigaltstack(&alt, NULL);
     darwin_snapshot_gate_forked();
     engine.root.space->snapshots = 0; // its next program goes where any other process's does
-    // The instance service takes the process lock rebuilt above.
     darwin_guest_after_fork_ready();
 }
 
@@ -860,10 +986,10 @@ void fixed_native_fork_child(int host_writes) {
 
 static void process_ended(FixedProcess *self, int status);
 
-// The calling guest thread ends, with the lock held, which it lets go of: its robust list and its
-// clear-tid word as Linux's exit does them, its record. The last thread of the root ends the host
-// process; the last of a process that ends alone ends that process (kernel_inprocess_end), and the
-// host process goes on.
+// The calling guest thread ends, with the SIGNAL class's locks held (the thread list, the process's
+// count of threads), which it lets go of: its robust list and its clear-tid word as Linux's exit does
+// them, its record. The last thread of the root ends the host process; the last of a process that
+// ends alone ends that process (kernel_inprocess_end), and the host process goes on.
 static _Noreturn void exit_thread(DarwinThread *state, int status) {
     KernelTask *task = &state->thread.task;
     FixedProcess *self = process_of(task->process);
@@ -874,7 +1000,9 @@ static _Noreturn void exit_thread(DarwinThread *state, int status) {
         publish_tid(memory, state->clear_tid, 0);
         darwin_futex_wake_word(memory, state->clear_tid, 1);
     }
+    lock_engine_state();
     aarch64_shadow_thread_exit(&state->arch);
+    unlock_engine_state();
     int last = --self->threads == 0;
     if (last && !ends_alone(task->process)) {
         darwin_guest_on_exit(status);
@@ -884,14 +1012,14 @@ static _Noreturn void exit_thread(DarwinThread *state, int status) {
     darwin_guest_thread_detach(&state->thread);
     // The first thread's storage is core's first task of the process until the process goes.
     if (state != self->first) bury(state);
-    pthread_mutex_unlock(engine.lock);
+    kernel_lock_release(task);
     if (last) process_ended(self, status);
     pthread_exit(NULL);
 }
 
 // The guest process of `state` ends alone with `signal` (its wait status), as a fault it cannot
 // take or an exit_group ends it: its other threads end as they reach the kernel, and this one now.
-// With the lock held.
+// With the SIGNAL class's locks held.
 static _Noreturn void end_alone(DarwinThread *state, int signal) {
     KernelProcess *process = process_of(state->thread.task.process)->process;
     kernel_process_end_request(process, signal);
@@ -899,10 +1027,26 @@ static _Noreturn void end_alone(DarwinThread *state, int signal) {
     exit_thread(state, signal);
 }
 
-// AArch64ShadowHost.ended: at its safe point, the thread's process ends it (another thread's execve,
-// or the process's end alone).
+// AArch64ShadowHost.ended: at its safe point, under its SIGNAL locks, the thread's process ends it
+// (another thread's execve, or the process's end alone).
 static void end_at_safe_point(AArch64ThreadState *state) __attribute__((noreturn));
 static void end_at_safe_point(AArch64ThreadState *state) { exit_thread((DarwinThread *)state, 0); }
+
+// The calling thread's system call ends it: with what the call held let go of and the SIGNAL class
+// taken, as exit_thread wants.
+static _Noreturn void end_from_syscall(DarwinThread *state, int status) {
+    kernel_lock_release(&state->thread.task);
+    kernel_lock_acquire(&state->thread.task, KSYS_LOCK_SIGNAL);
+    exit_thread(state, status);
+}
+
+// The thread goes back into translated code at `pc` with no lock held; NULL when there is none.
+static uintptr_t enter_guest(FixedProcess *self, AArch64ThreadState *arch_state, uint64_t pc) {
+    lock_engine();
+    uintptr_t shadow = aarch64_shadow_enter_locked(self->shadow, arch_state, pc);
+    unlock_engine();
+    return shadow;
+}
 
 uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t next_pc) {
     DarwinThread *state = (DarwinThread *)arch_state;
@@ -910,20 +1054,22 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     GuestSyscall call = {.number = arch_state->saved_x[8]};
     for (int i = 0; i < 6; ++i) call.args[i] = arch_state->saved_x[i];
 
-    pthread_mutex_lock(engine.lock);
+    // Out of translated code, the thread is the kernel's: the dispatcher takes the locks of the
+    // call's class (core/syscall_table.c), and the calls this file answers itself take theirs.
+    lock_engine();
     aarch64_shadow_leave_locked(arch_state);
+    unlock_engine();
+    kernel_current = task;
     FixedProcess *self = process_of(task->process);
     GuestMemory *memory = &self->space->memory;
     const GuestHost *own_host = darwin_guest_host_of(task->process);
     state->syscall_pc = next_pc;
     if (!kernel_seccomp_mode(task) && call.number == 113 && call.args[0] <= 7 && call.args[1]) {
-        ++engine.syscalls;
-        kernel_current = task; // whose memory the clock goes to
+        __atomic_add_fetch(&engine.syscalls, 1, __ATOMIC_RELAXED);
         GuestSyscallResult res = linux_aarch64_syscall(task, own_host, &call);
+        kernel_lock_release(task);
         arch_state->saved_x[0] = (uint64_t)res.value;
-        uintptr_t shadow = aarch64_shadow_enter_locked(self->shadow, arch_state, next_pc);
-        pthread_mutex_unlock(engine.lock);
-        return shadow;
+        return enter_guest(self, arch_state, next_pc);
     }
 
     // The registers as the call found them, for what it changes (core/task/sys_signal.h).
@@ -931,10 +1077,9 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     aarch64_shadow_save_context(&regs, arch_state, next_pc);
     call.regs = &regs;
     task->regs = &regs;
-    kernel_current = task;
 
     const GuestHost *guest_host = kernel_vfork_host(task->process, own_host);
-    ++engine.syscalls;
+    __atomic_add_fetch(&engine.syscalls, 1, __ATOMIC_RELAXED);
     GuestSyscallResult result = {0};
     if (kernel_seccomp_check(task, GUEST_AARCH64, &call, &result)) {
         if (engine.seccomp_trace)
@@ -1006,6 +1151,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         else { state->robust_list_head = call.args[0]; result.value = 0; }
         break;
     case 100: { // get_robust_list
+        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL); // the thread list, guest memory
         int32_t pid = (int32_t)call.args[0];
         int32_t tid = kernel_ptable_pid_resolve(kernel_process_table(task->process), task->process->pid, pid);
         DarwinThread *t = (pid == 0) ? state : (tid > 0 ? find_thread_by_tid_locked(tid) : NULL);
@@ -1025,6 +1171,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         result.value = kernel_gettid(task);
         break;
     case 123: { // sched_getaffinity
+        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL); // the thread list, guest memory
         int32_t tid = kernel_ptable_pid_resolve(kernel_process_table(task->process), task->process->pid,
                                                 (int32_t)call.args[0]);
         result.value = call.args[0] && (!tid || !find_thread_by_tid_locked(tid)) ? -LINUX_ESRCH
@@ -1032,10 +1179,15 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         break;
     }
     case 179:
+        kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
         result.value = fn_sysinfo(memory, call.args[0]);
         break;
     case 220:
     case 435: {
+        // The thread list, the tables a child copies or shares, its tid words: as the dispatcher's
+        // class of clone.
+        kernel_lock_acquire(task, KSYS_LOCK_ALL);
+        if (task->exiting) { result.exited = GUEST_EXIT_THREAD; break; }
         KernelCloneArgs request;
         int kind = call.number == 220 ? kernel_clone_decode(GUEST_AARCH64, call.args, &request)
                     : kernel_clone3_decode(task->process->memory, task->process->abi->task_size, call.args[0], call.args[1], &request);
@@ -1054,8 +1206,6 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
             result.value = fn_clone_thread(state, next_pc, &request);
             break;
         }
-        kernel_lock_acquire(task, KSYS_LOCK_ALL);
-        if (task->exiting) { result.exited = GUEST_EXIT_THREAD; break; }
         result.value = kernel_clone_guest(task, guest_host, request, kind);
         // A fork into this host process (fixed_native_thread_fork) returns here in the parent only.
         if (result.value != 0 || engine.inprocess) break;
@@ -1094,19 +1244,26 @@ syscall_exit:
         arch_state->saved_fpsr = 0;
         arch_state->tls = 0;
         arch_state->fixed_bias = self->fixed_bias;
-        aarch64_shadow_thread_attach(self->shadow, arch_state); // a guest window's x27 again
         aarch64_set_guest_sp(arch_state, state->pending_sp.value);
         state->clear_tid = 0;
         state->robust_list_head = 0;
+        lock_engine();
+        aarch64_shadow_thread_attach(self->shadow, arch_state); // a guest window's x27 again
+        unlock_engine();
         uint64_t entry = state->pending_entry.value;
-        uintptr_t shadow = aarch64_shadow_enter_locked(self->shadow, arch_state, entry);
-        pthread_mutex_unlock(engine.lock);
+        kernel_lock_release(task);
+        uintptr_t shadow = enter_guest(self, arch_state, entry);
         if (!shadow) fatal_guest_stop(entry, entry, SIGSEGV, "invalid exec entry PC");
         darwin_jit_write_protect(1);
         return shadow;
     }
 
     int child_signal = kernel_vfork_killed(task->process);
+    // A vfork child that ends gives its parent back the thread under all of the locks: the calls
+    // that end one hold them already (KSYS_ENDS_VFORK), a signal's default action that killed it
+    // not.
+    if (kernel_vfork_active(task->process) && (child_signal || result.exited || call.number == 221))
+        kernel_lock_widen(task, KSYS_LOCK_ALL);
     if (call.number == 221 && result.value > 0 && kernel_vfork_active(task->process)) {
         result.value = finish_inline_vfork(state, &regs, result.value, 0);
     } else if ((result.exited || child_signal) && kernel_vfork_active(task->process)) {
@@ -1115,14 +1272,17 @@ syscall_exit:
     }
     if (result.exited) {
         int status = (int)result.value;
-        if (result.exited == GUEST_EXIT_PROCESS && ends_alone(task->process))
+        if (result.exited == GUEST_EXIT_PROCESS && ends_alone(task->process)) {
+            kernel_lock_release(task);
+            kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
             end_alone(state, (status & 0xff) << 8); // exit_group of a process that ends alone
+        }
         if (result.exited == GUEST_EXIT_PROCESS) {
             darwin_guest_on_exit(status);
             report_stats();
             darwin_host_end(status);
         }
-        exit_thread(state, status);
+        end_from_syscall(state, status);
     }
 
     // The engine answers some calls itself: the registers go to core/ whoever answered.
@@ -1132,10 +1292,10 @@ syscall_exit:
     task->regs = NULL;
     // A signal's default action ended its process alone (kernel_process_end_apply), or another
     // thread's execve ends it.
-    if (task->exiting) exit_thread(state, 0);
+    if (task->exiting) end_from_syscall(state, 0);
+    kernel_lock_release(task);
     next_pc = aarch64_shadow_load_context(arch_state, &regs);
-    uintptr_t shadow = aarch64_shadow_enter_locked(self->shadow, arch_state, next_pc);
-    pthread_mutex_unlock(engine.lock);
+    uintptr_t shadow = enter_guest(self, arch_state, next_pc);
     if (!shadow) fatal_guest_stop(next_pc, next_pc, SIGSEGV, "invalid continuation PC");
     return shadow;
 }
@@ -1241,9 +1401,9 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
     uint64_t guest_addr = host_to_guest_fault_addr(self, raw_addr);
 
     if ((sig == SIGSEGV || sig == SIGBUS) && ec == 0x24 && (esr & 0x40) && (esr & 0x3c) == 0x0c) {
-        pthread_mutex_lock(engine.lock);
+        lock_engine();
         int handled = aarch64_shadow_write_fault(self->shadow, guest_addr, NULL);
-        pthread_mutex_unlock(engine.lock);
+        unlock_engine();
         if (handled) return;
     }
 
@@ -1269,8 +1429,11 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
                 divert_to_signals(state, uc, guest_pc);
                 return;
             }
+            // The thread faulted in translated code, where it holds no lock.
             LinuxSignalfdSiginfo fault = {.ssi_signo = (uint32_t)linux_sig, .ssi_code = code, .ssi_addr = guest_addr};
+            kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
             kernel_signal_post(task->process, task, HOST_SIGNAL_THREAD, &fault);
+            kernel_lock_release(task);
             divert_to_signals(state, uc, guest_pc);
             return;
         }
@@ -1354,10 +1517,6 @@ static void patch_code(uint32_t *site, uint32_t instruction) {
     darwin_jit_write_protect(1);
 }
 
-// The process whose engine a host thread works in outside its own process (the end of another), or
-// NULL: the running thread's (running_process). The engine's protect calls name no space.
-static _Thread_local FixedProcess *engine_process;
-
 static const GuestMemory *engine_memory(void) {
     return &(engine_process ? engine_process : running_process())->space->memory;
 }
@@ -1371,11 +1530,6 @@ static void protect_shared(uint64_t guest_address, size_t size, int writable) {
     mprotect(guest_memory_data(engine_memory(), guest_address), size, PROT_READ | (writable ? PROT_WRITE : 0));
 }
 
-static void lock_engine(void) { pthread_mutex_lock(engine.lock); }
-static void unlock_engine(void) { pthread_mutex_unlock(engine.lock); }
-static int trylock_engine(void) { return !pthread_mutex_trylock(engine.lock); }
-static void wait_engine(void) { pthread_cond_wait(&engine.translated, engine.lock); }
-static void wake_engine(void) { pthread_cond_broadcast(&engine.translated); }
 
 static KernelTask *task_of_state(AArch64ThreadState *state) { return &((DarwinThread *)state)->thread.task; }
 
@@ -1418,11 +1572,10 @@ static void init_host(FixedProcess *self) {
     self->host.fault = self->host.window ? raise_window_fault : NULL;
 }
 
-static int start_engine(DarwinGuestSpace *space, pthread_mutex_t *lock, int diagnostic_fd, int trace) {
+static int start_engine(DarwinGuestSpace *space, int diagnostic_fd, int trace) {
     FixedProcess *self = bind_space(space);
     self->process = darwin_guest_process();
-    engine.lock = lock;
-    pthread_cond_init(&engine.translated, NULL);
+    engine_locks_init();
     engine.diagnostic_fd = diagnostic_fd;
     engine.trace = trace;
     engine.seccomp_trace = debug_option("seccomp-trace") != NULL;
@@ -1461,9 +1614,8 @@ static int start_engine(DarwinGuestSpace *space, pthread_mutex_t *lock, int diag
 
 static _Noreturn void run_main(DarwinThread *thread, uint64_t pc) {
     enter_thread(thread);
-    pthread_mutex_lock(engine.lock);
-    uintptr_t shadow = aarch64_shadow_enter_locked(engine.root.shadow, &thread->arch, pc);
-    pthread_mutex_unlock(engine.lock);
+    kernel_current = &thread->thread.task;
+    uintptr_t shadow = enter_guest(&engine.root, &thread->arch, pc);
     if (!shadow) {
         dprintf(engine.diagnostic_fd, "vmia: cannot translate continuation %#llx\n", (unsigned long long)pc);
         darwin_host_end(125);
@@ -1501,9 +1653,9 @@ static int start_snapshot_gate(int snapshots) {
     return darwin_snapshot_gate_start(&snapshot_engine);
 }
 
-int fixed_native_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entry,
-                     pthread_mutex_t *lock, int diagnostic_fd, int trace, int snapshots) {
-    if (start_engine(space, lock, diagnostic_fd, trace)) return 125;
+int fixed_native_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entry, int diagnostic_fd, int trace,
+                     int snapshots) {
+    if (start_engine(space, diagnostic_fd, trace)) return 125;
 
     DarwinThread *main_thread = NULL;
     if (allocate_thread_state(&engine.root, &main_thread)) {
@@ -1514,7 +1666,7 @@ int fixed_native_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entr
     // The thread that started the process, or called execve, goes on as this one: its signal
     // state with it, and the tid of the process's first thread.
     main_thread->thread.tid = darwin_guest_process()->pid;
-    pthread_mutex_lock(lock);
+    // No other thread of the guest runs yet: the thread list is this thread's.
     DarwinGuestThread *previous = darwin_guest_thread_current();
     if (previous) {
         main_thread->thread.task = previous->task;
@@ -1522,7 +1674,6 @@ int fixed_native_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entr
         darwin_guest_thread_detach(previous);
     }
     darwin_guest_thread_attach(&main_thread->thread, pthread_self());
-    pthread_mutex_unlock(lock);
     if (start_snapshot_gate(snapshots)) return 125;
     run_main(main_thread, entry.value);
 }
@@ -1541,15 +1692,15 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
     return 0;
 }
 
-int fixed_native_restore(DarwinGuestSpace *memory_space, pthread_mutex_t *lock, int diagnostic_fd, int trace,
-                         int image, int snapshots, void (*resumed)(const void *context), const void *context) {
+int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int trace, int image, int snapshots,
+                         void (*resumed)(const void *context), const void *context) {
     struct stat status;
     if (fstat(image, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0) return 125;
     size_t size = (size_t)status.st_size;
     void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, image, 0);
     if (data == MAP_FAILED) return 125;
     close(image);
-    if (start_engine(memory_space, lock, diagnostic_fd, trace)) return 125;
+    if (start_engine(memory_space, diagnostic_fd, trace)) return 125;
     GuestCpuModel host;
     if (guest_cpu_host(GUEST_AARCH64, &host)) return 125;
     MmSpace space = darwin_space_mm(memory_space);
@@ -1557,7 +1708,7 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, pthread_mutex_t *lock, 
     KernelSnapshotRestore restore = {.memory = &space, .host_cpu = &host, .translator = &aarch64_isa_translator,
                                     .thread = restore_thread, .host = &threads};
     darwin_guest_checkpoint_restore(&restore);
-    pthread_mutex_lock(lock);
+    // No other thread of the guest runs until run_main: the restore is this thread's.
     int error = kernel_snapshot_restore(&restore, data, size);
     munmap(data, size);
     if (error || !threads.count) {
@@ -1584,7 +1735,6 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, pthread_mutex_t *lock, 
     kernel_snapshot_threads_release(&threads);
     if (darwin_guest_checkpoint_restored() || start_snapshot_gate(snapshots)) return 125;
     if (resumed) resumed(context);
-    pthread_mutex_unlock(lock);
     run_main(main_thread, main_thread->start_pc);
 }
 
@@ -1593,8 +1743,8 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, pthread_mutex_t *lock, 
 // The engine's part of what the worker gives core (KernelInprocessOps): a process's address space (a
 // window like its creator's) and the engine of it, which a closed one of an ended process is taken
 // for where there is one; the fork of a thread into it; the load of a program; its first thread's
-// host thread; and, as it ends, letting go of all of it. All with the process lock held but the
-// release of a process that ended alone (process_ended), which takes it.
+// host thread; and, as it ends, letting go of all of it. All under the creator's ALL locks (its
+// clone), or of the ending process's (kernel_inprocess_end); the engine's own state under its lock.
 
 void fixed_native_set_inprocess(KernelInprocess *inprocess) { engine.inprocess = inprocess; }
 
@@ -1619,12 +1769,13 @@ int fixed_native_process_new(KernelTask *creator, KernelInprocessChild *out) {
         return error;
     }
     init_host(self);
+    lock_engine_state();
     if (engine.closed_count) {
         self->shadow = engine.closed[--engine.closed_count];
         aarch64_shadow_rebind(self->shadow, &self->host);
-    } else {
-        self->shadow = aarch64_shadow_init(&self->host);
     }
+    unlock_engine_state();
+    if (!self->shadow) self->shadow = aarch64_shadow_init(&self->host);
     if (self->shadow) exec_hooks_set(&self->space->memory, &hooks, self->shadow);
     if (!self->shadow || allocate_thread_state(self, &self->first)) {
         KernelInprocessChild partial = {.process = self->process, .host = self};
@@ -1650,7 +1801,9 @@ int fixed_native_thread_fork(KernelTask *parent, KernelInprocessChild *child, co
     DarwinThread *from = engine_thread((DarwinGuestThread *)(void *)parent);
     FixedProcess *self = child->host;
     DarwinThread *first = self->first;
+    lock_engine_state();
     aarch64_shadow_thread_fork(&first->arch, &from->arch, self->shadow, request->stack);
+    unlock_engine_state();
     if (request->flags & KERNEL_CLONE_SETTLS) first->arch.tls = request->tls;
     first->clear_tid = request->flags & KERNEL_CLONE_CHILD_CLEARTID ? request->child_tid : 0;
     first->robust_list_head = 0; // as Linux's copy_process
@@ -1693,14 +1846,10 @@ int64_t fixed_native_thread_start(KernelInprocessChild *child, int at_program) {
     return child->task->tid;
 }
 
-// Whether this host thread lets go of a process that ended alone (process_ended): outside the
-// process lock, which the release takes.
-static _Thread_local int ending_alone;
-
 void fixed_native_process_release(KernelInprocessChild *child) {
     FixedProcess *self = child->host;
-    if (ending_alone) pthread_mutex_lock(engine.lock);
     engine_process = self;
+    lock_engine_state();
     if (self->shadow) {
         aarch64_shadow_close(self->shadow);
         AArch64ShadowSpace **grown = engine.closed_count < engine.closed_capacity ? engine.closed :
@@ -1711,6 +1860,7 @@ void fixed_native_process_release(KernelInprocessChild *child) {
             engine.closed[engine.closed_count++] = self->shadow;
         } // else it stays allocated, closed, for nobody
     }
+    unlock_engine_state();
     engine_process = NULL;
     // Its first thread's storage: joined first when a host thread ran it (and may still be ending:
     // this one, the last).
@@ -1721,7 +1871,6 @@ void fixed_native_process_release(KernelInprocessChild *child) {
     darwin_space_destroy(self->space);
     if (self->process) darwin_guest_process_free(self->process);
     free(self);
-    if (ending_alone) pthread_mutex_unlock(engine.lock);
 }
 
 // The last thread of `self`, which ends alone, ended (exit_thread), with no lock held: core lets go
@@ -1730,7 +1879,5 @@ void fixed_native_process_release(KernelInprocessChild *child) {
 static void process_ended(FixedProcess *self, int status) {
     KernelInprocessChild child = {.process = self->process, .task = &self->first->thread.task,
                                   .files = self->files, .kernel_files = self->kernel_files, .host = self};
-    ending_alone = 1;
     kernel_inprocess_end(engine.inprocess, &child, status);
-    ending_alone = 0;
 }
