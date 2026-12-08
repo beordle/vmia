@@ -67,3 +67,7 @@
 ## 6. 性能
 
 - 建进程是最慢的：fork 约为原生的 10 倍，fork+exec 约 20 倍（AGENTS.md "Known sharp edges"）。shell 一多就显出来。量的时候用 `tests/perf/` 交替运行，报告和原生的比值。
+
+## 7. 没合进 main 的分支
+
+远端还有五组提交没有进 main（截至 `e6890946`）：x86-64 块桶按需翻倍（要在 main 上重做并重测）、wasm 用 core 布局（已在第 2 节）、定时器半成品（已被 main 取代，核对后删）、FEXCore 调研文档和 QQ 音乐的截图（要决定收不收）。补丁、现状和接手步骤都在 [handoff/](handoff/README.md)，每组一个文件夹。
