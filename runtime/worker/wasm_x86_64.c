@@ -28,7 +28,10 @@
 // ELFROOT image the embedder registered by name (`vmia run IMAGE ...`), read through imagefs's
 // data source from the module's memory, under a tmpfs upper layer that keeps what the guest
 // changes while the instance runs; /proc, /sys and /dev are core's. Standard streams:
-// host/wasm/guest_stdio.h. Network: host/wasm/host_net.c (none yet).
+// host/wasm/guest_stdio.h. Network: the instance's loopback is core's; outside, only what the
+// egress setting sends through a Wisp relay (--egress wss://..., refactor/40-wisp.md), whose
+// streams the embedder opens (host/wasm/host_net.c); the guest's names go to a name server through
+// the relay too, unless --dns says otherwise. Without the setting nothing leaves the instance.
 //
 // What it does not do yet: x87, MMX and the rest the front end does not lift (SIGILL); snapshots;
 // shared memory between processes (MAP_SHARED is private); shared futexes between processes;
@@ -59,6 +62,8 @@
 #include "core/instance/instance.h"
 #include "core/linux_errno.h"
 #include "core/mm/mm.h"
+#include "core/net/dns.h"
+#include "core/net/egress.h"
 #include "core/net/socket.h"
 #include "core/sched/sched.h"
 #include "core/task/clock.h"
@@ -79,6 +84,7 @@
 #include "host/wasm/memory.h"
 #include "host/wasm/guest_stdio.h"
 #include "host/wasm/host_system.h"
+#include "host/wasm/net_look.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -168,6 +174,7 @@ static struct {
     KernelTmpFs upper;
     KernelOverlayFs root;
     KernelInprocess inprocess;
+    KernelEgressConfig egress; // where the guest's traffic outside goes (Instance.egress)
     KernelSched sched;
     WasmStdio stdio;
     GuestCpuModel cpu;
@@ -1079,9 +1086,18 @@ static const KernelProcessTableHost table_host = {
     .yield = table_yield, .alive = table_alive, .wait = table_wait, .notify = table_notify,
 };
 
-// The scheduler's host: the embedder's event loop waits, not this (instance_step returns instead).
+// The scheduler's host: the embedder's event loop waits, not this (instance_step returns instead);
+// it only looks at the relay's streams the parked calls wait on.
 static void sched_idle(void *context, const KernelSchedNative *natives, size_t count, int64_t deadline_ns) {
-    (void)context, (void)natives, (void)count, (void)deadline_ns;
+    (void)context, (void)deadline_ns;
+    wasm_net_look(natives, count);
+}
+
+// Whether a parked call's socket is ready now (instance_step, when no thread could run).
+static int sockets_moved(void) {
+    size_t count;
+    const KernelSchedNative *natives = kernel_sched_natives(&worker.sched, &count);
+    return count && wasm_net_look(natives, count) > 0;
 }
 
 static const KernelSchedHost sched_host = {.caps = {0}, .idle = sched_idle};
@@ -1314,7 +1330,8 @@ static WasmProcess *make_process(void) {
     self->host = (GuestHost){.files = &self->files, .kernel_files = &self->kernel_files, .operation = operation,
                              .events = &wasm_fd_events, .clock = sample_clock, .map_file = map_file};
     self->sockets = (GuestSockets){.memory = &self->space.memory, .files = &self->files,
-                                   .kernel_files = &self->kernel_files};
+                                   .kernel_files = &self->kernel_files, .unlock = kernel_block_begin_current,
+                                   .lock = kernel_block_end_current};
     self->main_thread.process = self;
     self->main_thread.task = (KernelTask){.process = &self->process};
     ir_interp_init(&self->main_thread.interp);
@@ -1590,6 +1607,24 @@ static const char *mount_file_systems(WasmProcess *self) {
     return NULL;
 }
 
+// --egress and --dns (core/net/egress.h), as every host reads them: direct (the default) sends
+// nothing anywhere, there being no host network; deny the same, said so; a Wisp relay (ws://,
+// wss://) carries the guest's TCP connections, and by default its DNS queries over TCP to a public
+// name server (refactor/40-wisp.md, section 4). The rules come
+// as text: this host has no files of its own to read rules:FILE from.
+static const char *configure_egress(void) {
+    const char *message = kernel_egress_parse(worker.spec->egress, &worker.egress);
+    if (message) return message;
+    const char *dns = worker.spec->dns;
+    if (dns && kernel_dns_rules_file(dns)) return "--dns rules:FILE: this host has no files to read rules from";
+    unsigned line = 0;
+    message = kernel_egress_set_dns(&worker.egress, dns, &line);
+    if (!message) message = kernel_egress_attach(&worker.egress, worker.instance.instance.dns_map);
+    if (message) return message;
+    worker.instance.instance.egress = kernel_egress_of(&worker.egress);
+    return NULL;
+}
+
 // What an error of starting the program means, in the words the Linux worker prints (glibc's
 // strerror): wasi-libc numbers its errors otherwise, so a Linux errno cannot go to its strerror.
 static const char *exec_error_text(int error) {
@@ -1635,6 +1670,11 @@ int instance_start(const RunSpec *spec) {
     if (!worker.shared) return fail("no memory for the instance");
     if (kernel_local_instance_init(&worker.instance, worker.shared, 1, &table_host, kernel_wake_host(), NULL))
         return fail("cannot make the instance");
+    const char *egress_error = configure_egress();
+    if (egress_error) {
+        fprintf(stderr, "vmia: --egress or --dns: %s\n", egress_error);
+        return INSTANCE_FAILED;
+    }
     kernel_sched_init(&worker.sched, &sched_host, run_slice, NULL);
     kernel_wake_use_sched(&worker.instance.wake, &worker.sched);
 
@@ -1698,14 +1738,14 @@ int64_t instance_step(int64_t budget_ns, int *status) {
             *status = worker.finished ? worker.status : 0;
             return INSTANCE_STEP_DONE;
         }
-        if (ran == 0 && !moved) return deadline < 0 ? INSTANCE_STEP_WAIT : deadline;
+        if (ran == 0 && !moved && !sockets_moved()) return deadline < 0 ? INSTANCE_STEP_WAIT : deadline;
         if (kernel_clock_monotonic_ns() >= until) return 0;
     }
 }
 
 // What the WebAssembly host's instances can be started with.
 static const char *const sandboxes[] = {"none", NULL};
-const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .images = true};
+const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .images = true, .relay_egress = true};
 
 static const DebugOptionInfo wasm_debug_options[] = {
     {"aot", "off|stats", "off: run every block in the interpreter, none of the code made ahead of time (vmia_aot_index); stats: say on stderr how many blocks ran in each"},

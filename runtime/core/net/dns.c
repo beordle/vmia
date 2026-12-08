@@ -152,8 +152,9 @@ static const char *server_parse(const char *argument, size_t length, KernelDnsPa
 }
 
 static const char *remote_parse(const char *argument, size_t length, KernelDnsParams *params, KernelDnsRules *rules) {
-    rules->needs_proxy = 1;
-    return server_parse(argument, length, params);
+    const char *message = server_parse(argument, length, params);
+    rules->needs_proxy |= params->transport == KERNEL_EGRESS_STREAM ? KERNEL_DNS_PROXY_STREAM : KERNEL_DNS_PROXY_DATAGRAM;
+    return message;
 }
 
 static const char *direct_parse(const char *argument, size_t length, KernelDnsParams *params, KernelDnsRules *rules) {

@@ -3,10 +3,11 @@
 # directory (runtime/tools/build_web.sh) from VMIA_TEST_ROOTFS, serves it with
 # runtime/embed/web/serve.mjs, cross-origin isolated and not, and drives it with Playwright
 # (tests/web/page.mjs): a login shell's prompt, `ls / | wc -l`, `printf %.3f`, ^C of `sleep 10`, a
-# paste, a resize, and a screenshot (BUILD_DIR/page.png, device scale factor 1); then, not isolated,
-# the code made ahead of time (refactor/39-aot.md, section 10): two visits in one browser, the first
-# fetching the shipped image's modules and translating what the interpreter ran, the second taking
-# all of it from IndexedDB, and a busybox workload timed against the interpreter alone (?aot=off).
+# paste, a resize, a screenshot (BUILD_DIR/page.png, device scale factor 1), and a fetch through a
+# Wisp relay (?wisp=; runtime/embed/wisp/server.mjs); then, not isolated, the code made ahead of
+# time (refactor/39-aot.md, section 10): two visits in one browser, the first fetching the shipped
+# image's modules and translating what the interpreter ran, the second taking all of it from
+# IndexedDB, and a busybox workload timed against the interpreter alone (?aot=off).
 #
 #   sh tests/web/run.sh BUILD_DIR
 #

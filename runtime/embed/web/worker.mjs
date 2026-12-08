@@ -2,6 +2,10 @@
 // and rootfs.pack beside it, and runs `vmia run -t -w /root rootfs /bin/sh -l` through the
 // embedder every JavaScript host shares (vmia.mjs), with the guest's console as the terminal.
 //
+// With a Wisp relay (the page's ?wisp=wss://RELAY/; refactor/40-wisp.md), the shell runs with
+// `--egress` that relay, over the browser's WebSocket, and ?dns=RULES as its --dns; without one
+// nothing leaves the page.
+//
 // Code made ahead of time (refactor/39-aot.md, section 10): the image shipped beside the pack
 // (rootfs.aot, its modules in rootfs.aot.d/), whose modules are fetched and compiled, never on the
 // page's main thread, while the pack comes, and kept (store.mjs) so that the next visit neither
@@ -11,6 +15,7 @@
 // `?aot=off` runs everything in the interpreter (`--debug aot=off`), to compare.
 import {Vmia} from './vmia.mjs';
 import {AotStore} from './store.mjs';
+import {WispNetwork} from './wisp/client.mjs';
 
 const TRANSLATE_EVERY_MS = 1000; // how often the interpreter's new blocks go to the translator
 
@@ -115,6 +120,7 @@ onmessage = async ({data}) => {
     vmia = await Vmia.load(wasm, {
       stdout: bytes => postMessage({type: 'output', bytes}, [bytes.buffer]),
       stderr: bytes => postMessage({type: 'output', bytes}, [bytes.buffer]),
+      network: data.wisp ? new WispNetwork() : undefined,
     });
     const taking = aot.enabled ? takeImages(wasm, manifest) : null;
     vmia.image('rootfs', await pack);
@@ -124,13 +130,15 @@ onmessage = async ({data}) => {
       if (message.type === 'resize') size = {cols: message.cols, rows: message.rows};
       else apply(message);
     }
-    const args = ['run', ...(aot.enabled ? [] : ['--debug', 'aot=off']), '-w', '/root', 'rootfs', '/bin/sh', '-l'];
+    const egress = data.wisp ? ['--egress', data.wisp, ...(data.dns ? ['--dns', data.dns] : [])] : [];
+    const args = ['run', ...egress, ...(aot.enabled ? [] : ['--debug', 'aot=off']), '-w', '/root', 'rootfs', '/bin/sh', '-l'];
     const running = vmia.run(args, {terminal: size});
     aot.startMs = performance.now() - began;
     if (images) setInterval(() => translateMore(images), TRANSLATE_EVERY_MS);
     setInterval(report, 500);
     report();
-    postMessage({type: 'ready', text: `Alpine Linux in vmia.wasm${data.isolated ? '' : ' (not cross-origin isolated)'}` +
+    const network = data.wisp ? `, network through ${new URL(data.wisp).host}` : ', no network';
+    postMessage({type: 'ready', text: `Alpine Linux in vmia.wasm${network}${data.isolated ? '' : ' (not cross-origin isolated)'}` +
       (aot.enabled ? '' : ', every block in the interpreter')});
     postMessage({type: 'exit', status: await running});
   } catch (error) {

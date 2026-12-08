@@ -1115,6 +1115,9 @@ static void send_batches(void) {
     char controls[MESSAGES][CMSG_SPACE(sizeof(int))];
     for (int with_signal = 0; with_signal < 2; ++with_signal) {
         memset(messages, 0, sizeof(messages));
+        // musl's cmsghdr is a 4-byte cmsg_len and padding, which its sendmsg clears in a copy and
+        // the raw sendmmsg below does not: Linux reads all 8 bytes as the length.
+        memset(controls, 0, sizeof(controls));
         for (int i = 0; i < MESSAGES; ++i) {
             vectors[i] = (struct iovec){bytes + (size_t)i * SIZE, SIZE};
             messages[i].msg_hdr.msg_iov = &vectors[i];

@@ -39,6 +39,11 @@
 //   const pending = vmia.aotPending();                 // in the instance that runs
 //   const built = translatorVmia.aotBuild(pending);    // anywhere: {index, modules: [{name, bytes}]}
 //   vmia.aot(built.index, name => built.modules.find(m => m.name === name).bytes);
+//
+// The network (refactor/40-wisp.md): with `network` in load's second argument (a WispNetwork,
+// runtime/embed/wisp/client.mjs), what `--egress wss://RELAY/` sends out goes through that relay
+// (net.mjs wires it); without it nothing leaves the instance.
+import {netImports} from './net.mjs';
 
 const STEP_WAIT = -1n; // instance_step (core/instance/launch.h): nothing to do until an event
 const STEP_DONE = -2n; // the instance ended
@@ -99,6 +104,7 @@ export class Vmia {
     const imports = {wasi_snapshot_preview1: vmia.#wasi(), vmia: {
       aot_load: (number, sha256, functions, image) => vmia.#aotLoad(number, sha256, functions, image),
       aot_call: trampoline.instance.exports.call,
+      ...netImports(output.network, () => vmia.#exports.memory.buffer, () => vmia.#poke()),
     }};
     const instance = await WebAssembly.instantiate(compiled, imports);
     vmia.#exports = instance.exports;
