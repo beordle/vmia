@@ -257,6 +257,24 @@ int ir_interp_run(IrInterp *in, const IrBlock *b, void *state, const IrMemory *m
             set_pc(b, state, exit->pc);
             return 0;
         }
+        case IR_LOAD_STATE: case IR_STORE_STATE: {
+            unsigned char *at = st + ir_state_span_offset(op->imm);
+            unsigned size = ir_state_span_bytes(op->imm);
+            int write = op->op == IR_STORE_STATE, fault;
+            if (write && op->b != IR_NONE && !bb) continue;
+            in->at = i;
+            fault = write ? mem_write(mem, a, at, size) : mem_read(mem, a, at, size);
+            if (!fault) continue;
+            exit->kind = IR_EXIT_FAULT;
+            exit->fault = (uint8_t)fault;
+            exit->write = (uint8_t)write;
+            exit->stack = (op->aux & IR_MEM_STACK) != 0;
+            exit->insn = op->insn;
+            exit->info = a;
+            exit->pc = b->insn_pc[op->insn];
+            set_pc(b, state, exit->pc);
+            return 0;
+        }
         case IR_VADD: case IR_VSUB: case IR_VCMPEQ: case IR_VMINU: case IR_VMAXU:
             v[i] = ir_op_vlanes((IrOpcode)op->op, 1u << op->aux, v[op->a], v[op->b]);
             continue;
@@ -327,7 +345,7 @@ int ir_interp_run(IrInterp *in, const IrBlock *b, void *state, const IrMemory *m
 void ir_interp_abandon(const IrInterp *in, const IrBlock *b, void *state, int fault, uint64_t addr, IrExit *exit) {
     memset(exit, 0, sizeof *exit);
     uint32_t insn = in->at < b->nops ? b->ops[in->at].insn : 0;
-    int write = in->at < b->nops && b->ops[in->at].op != IR_LOAD;
+    int write = in->at < b->nops && b->ops[in->at].op != IR_LOAD && b->ops[in->at].op != IR_LOAD_STATE;
     exit->kind = IR_EXIT_FAULT;
     exit->fault = (uint8_t)fault;
     exit->write = (uint8_t)write;

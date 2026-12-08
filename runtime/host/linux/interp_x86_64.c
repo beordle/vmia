@@ -12,7 +12,11 @@
 // anew (no write watches). A kick is seen between blocks: every block, a REP string instruction's
 // iteration included, ends at most after X86_LIFT_MAX_INSNS instructions.
 //
-// What it does not do: x87, MMX and what else the front end does not lift (SIGILL, refactor/37-ir.md
+// The x87 is the front end's (arch/x86_64/x87.h): its state is in X86CpuState.fx, so signal frames,
+// ptrace and sigreturn see and set it as they do the SSE registers, and #MF is a SIGFPE at the next
+// waiting x87 instruction.
+//
+// What it does not do: MMX and what else the front end does not lift (SIGILL, refactor/37-ir.md
 // section 6); guest windows; snapshots (restore fails, and LinuxEngine.restore is the only way in);
 // sharing translations between processes; the guest's single-step (TF).
 

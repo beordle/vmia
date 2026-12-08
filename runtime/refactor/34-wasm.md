@@ -429,7 +429,7 @@ errno 这一层挡住了后面所有的错误。
 | --- | --- | --- |
 | **M0** | `core/` 编译成 wasm32：最小的 `host/wasm`（锁、时钟）；逐层清掉 32 位问题 | `core/` 除 `socket.c` 外全部编译通过（第 12 节）。完成 |
 | **M1** | 阻塞改成"停下、之后重做"，先在 Linux 原生的 1:1 模型里（第 7.4 节第 1 步），**从 pipe 的读写（重试型）切入**打通机制，再逐类推进；core 访问 guest 内存收口到访问函数（第 4.3 节） | 原生的全部检查照样通过。这一步对单进程的 iOS 方案（22）同样有用 |
-| **M2** | x86-64 前端、IR 和解释器（`x86-64-v2` 加 x87），组成 `vmia.wasm`，先在 Node 里跑；M:1 执行上下文；预载的 rootfs | 随机指令差分测试和原生逐条一致；`busybox sh -c 'ls / \| wc -l'` 的输出和原生一致。进行中：IR、前端（`x86-64-v2` 除 x87、MMX、`PCMPxSTRx`、`FXSAVE`）和解释器已做，差分测试一致；解释器作为 Linux worker 的调试引擎（`--debug interp`）跑通了 `ls / \| wc -l`（37 第 9 节）；`vmia.wasm` 在 Node 里跑通了 `ls / \| wc -l`（17，和原生一致，检查 V）；x87 未做，剩下的见第 13.1 节 |
+| **M2** | x86-64 前端、IR 和解释器（`x86-64-v2` 加 x87），组成 `vmia.wasm`，先在 Node 里跑；M:1 执行上下文；预载的 rootfs | 随机指令差分测试和原生逐条一致；`busybox sh -c 'ls / \| wc -l'` 的输出和原生一致。进行中：IR、前端（`x86-64-v2` 加 x87，除 MMX、`PCMPxSTRx`、`XSAVE`）和解释器已做，差分测试一致；解释器作为 Linux worker 的调试引擎（`--debug interp`）跑通了 `ls / \| wc -l`（37 第 9 节）；`vmia.wasm` 在 Node 里跑通了 `ls / \| wc -l`（17，和原生一致，检查 V）；剩下的见第 13.1 节 |
 | **M3** | wasm 第 1 层（第 5.6 节），翻译结果持久化 | 第一组性能数字：和原生交替运行比较，用 gex 作参考线（只运行它，不用它的代码） |
 | **M4** | 浏览器宿主：终端、中继网络（出网和反向代理）、两档地址空间；按 06-hosts 第 6.1 节把 `core/net/socket.c` 拆成 core 语义和宿主实现（POSIX、Winsock、中继三种） | Chrome 和 Safari 里能打开 shell |
 | **M5** | 快照从 Linux 原生到浏览器 | 在原生上打的快照在浏览器里恢复，这是 vmia 独有的能力 |
@@ -443,7 +443,7 @@ errno 这一层挡住了后面所有的错误。
 
 `vmia.wasm` 已经在 Node 里跑通验收命令：`node runtime/embed/js/node.mjs --image alpine=PACK run alpine /bin/busybox sh -c 'ls / | wc -l'` 输出 17，和原生一致；检查 V（`tests/wasm/run.sh`）每次构建模块，有 Node 和 `VMIA_TEST_ROOTFS` 时把这条命令、读文件、`md5sum`、标准输入加退出码、找不到程序这几项和原生的答案对比。逐项：
 
-1. **x87**（37 第 10 节）：**未做**。Alpine 的 busybox 一遇到浮点就用它：musl 的 `printf`/`strtod` 用 `long double`，`sleep 0.2`、`printf %.3f`、awk 的数字、`dd` 在 `vmia.wasm` 里和在解释器下一样以 SIGILL 结束（awk 退出码 132）。要 80 位扩展精度的软件实现（按控制字的精度和舍入），加进差分测试的模板；`ls / | wc -l` 本身用不到。
+1. ~~**x87**~~：已做（37 第 11 节）。80 位扩展精度用 Berkeley SoftFloat 3e，状态在 `X86CpuState.fx`，#MF 是下一条等待型指令处的 SIGFPE；差分测试逐位一致（超越函数在 2^-60 之内），`sleep 0.2`、`printf %.3f`、awk、`dd` 在解释器下和 `vmia.wasm` 里和原生一致。
 2. **wasm 的 worker**：**已做**，`worker/wasm_x86_64.c`（读 `RunSpec`，不读命令行）。一个 wasm 线程上，core 的 M:1 调度器（`kernel_sched_step`）轮转全部 guest 进程的全部线程；一片最多 4096 个块，经 IR 的 x86-64 前端和解释器；系统调用要等就停下（`KERNEL_PARK`），下一片原样重做；信号在安全点投递（`kernel_signal_hold`/`kernel_signal_deliver`）。guest 地址空间不按 4 GiB 对齐：`GuestWindow` 的 `base` 直接是 wasm 内存里的地址，`IrMemory.delta` 就是它，界是窗口大小（第 4.1 节的恒等映射留给以后）。嵌入方用 `instance_step(budget)` 一步步地跑（`core/instance/launch.h` 新增的 `instance_start`/`instance_step`，原生宿主仍是 `instance_run`）：返回 0 是还有活，`INSTANCE_STEP_WAIT` 是等外部事件，正数是下一个定时器的单调时钟期限，`INSTANCE_STEP_DONE` 是结束。
 3. **`host/wasm` 的其余原语**：**已做**。`memory.c`（每个进程一块 128 MiB 的线性窗口，`MmHost` 的映射是拷贝；没有页保护、没有共享映射，`MAP_SHARED` 当私有）、`host_memory.c`（tmpfs 的内存对象：模块内存里固定容量的一块，所有进程看到同一份字节）、`host_system.c`（`Host` 表：就地等待是 bug，直接停下；中断是"下一个安全点停下"；CPU 时间是各片之和）、`events.c`（epoll/eventfd/poll 用 core 的实现）、`guest_stdio.c`（标准输入输出是 core 的管道，worker 每步把输出管道倒到 WASI 的 fd 1/2，标准输入由嵌入方推进来）、`host_net.c`（空网络：只能绑通配和回环地址，连接一律不可达）、`wake.c`（M:1 下唤醒由调度器的字监视做，宿主的唤醒为空）。`KernelSchedHost.idle` 为空：没事可做时 `instance_step` 返回，由嵌入方的事件循环等。
 4. **定时器线程**：已做。`core/task/timer.c` 在 M:1 下是调度器时间队列的条目，中继是字监视（`36-scheduler.md` 第 3 节），1:1 照旧开线程，到期和投递是同一份代码。
@@ -457,4 +457,4 @@ errno 这一层挡住了后面所有的错误。
 - 一个模块只跑一个实例；`vmia exec`、快照、`-p`、终端都没有。
 - 每个进程固定 128 MiB 的窗口，内存按 4 GiB 的 wasm32 上限计，大约 30 个进程同时活着就满。
 
-1、2 和 4 都可以先在 Linux 上做和测：x87 进差分测试；执行循环和定时器可以在 Linux worker 里用 `--debug interp` 加 M:1 调度器（`can_block` 为假）跑现有的 `tests/linux`，再搬到 wasm。worker 本身也能在 Linux 上用宿主的编译器编译（`wasm32-x86_64-worker` 的全部单元加一个小的 `main`），开发时就是这样排错的，ASan/UBSan 下跑过验收命令和几条管道。
+2 和 4 都可以先在 Linux 上做和测：执行循环和定时器可以在 Linux worker 里用 `--debug interp` 加 M:1 调度器（`can_block` 为假）跑现有的 `tests/linux`，再搬到 wasm。worker 本身也能在 Linux 上用宿主的编译器编译（`wasm32-x86_64-worker` 的全部单元加一个小的 `main`），开发时就是这样排错的，ASan/UBSan 下跑过验收命令和几条管道。
