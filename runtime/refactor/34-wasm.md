@@ -179,7 +179,7 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
        └─ 离线层：IR → C → clang → wasm（或 x86），按内容做键放进翻译缓存（以后）
 ```
 
-翻译器只负责语义正确、插入检查点和状态还原的信息；寄存器分配和指令选择交给浏览器的 wasm JIT。它在 `arch/ir/wasm.{h,c}`（IR 的 wasm 后端，不认识 x86 也不认识宿主），遵守同一份窗口契约。离线做的（AOT）和运行时做的是同一个后端、同一个存储和键，只是"什么时候"不同：[39-aot.md](39-aot.md)。
+翻译器只负责语义正确、插入检查点和状态还原的信息；寄存器分配和指令选择交给浏览器的 wasm JIT。它在 `arch/ir/wasm.{h,c}`（IR 的 wasm 后端，不认识 x86 也不认识宿主），遵守同一份窗口契约。离线做的（AOT）和运行时做的是同一个后端、同一个存储和键，只是"什么时候"不同：[39-aot.md](39-aot.md)。浏览器里第二个来源已经有了：页面用编进 `vmia.wasm` 的同一个翻译器，在另一个 Worker 里翻译解释器跑过的块，存进 IndexedDB，跑着的实例当场接上（39 第 10 节）。
 
 ### 5.2 翻译出的代码长什么样
 
@@ -367,7 +367,7 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 
 ### 8.3 网络
 
-- **出网**：`core/net` 已有 SOCKS5 和 HTTP CONNECT 的握手状态机（`core/net/tunnel.h`，"Pure: no host calls"），今天由 broker 经宿主 socket 连代理（`core/net/dialer.h`）。浏览器里把这条连接换成连中继的 WebSocket，中继再转成 SOCKS5。中继是任何人都能部署的小服务。
+- **出网：已做，经 Wisp 中继**（40-wisp.md）。`--egress wss://RELAY/` 是 egress 的又一种代理（`KERNEL_PROXY_WISP`）：guest 的 TCP 连接是中继上的 Wisp 流，宿主原语 `KernelHostNet.connect_relay`，`host/wasm/host_net.c` 经导入 `vmia.net_*` 交给嵌入方（`embed/js/net.mjs`，`embed/wisp/client.mjs`）。DNS 默认 `remote:8.8.8.8/tcp`，经中继的 TCP。中继有 Node 的（`embed/wisp/server.mjs`）和 Cloudflare Worker 的（`embed/wisp/cloudflare/`）；页面用 `?wisp=` 打开。UDP（DNS 以外）没有，Wisp v1 没有半关闭。
 - **外部连进来**：中继代表实例开一个公网端口或子域名，外部连接作为子流经同一条 WebSocket 送进来，在 guest 看来就是 `accept` 到一个连接。相当于把 `-p` 端口发布（`KERNEL_LOOPBACK_PUBLISH`）的目标从宿主端口换成中继。页面自己访问 guest 里的服务，也可以由 Service Worker 拦截请求转进去（未验证）。
 - **回环已经在 core 里**（38-loopback.md）：guest 进程之间的 TCP 和 UDP 走实例自己的本地传输（`core/net/transport.h`，和 Unix socket 同一套，14-unix-sockets），名字是实例的名字表，不用宿主 socket。宿主 socket 只剩外面的流量、网关和发布端口的宿主一侧；浏览器里这三样换成中继（上两条）。`socket(AF_INET)` 今天仍会建一个宿主 socket 备用（`host/wasm/host_net.c` 是空网络，建得出来），以后可以等第一次往外发时再建。wasm worker 有实例的名字表和传输（`kernel_local_instance_init`），但还没有在 `vmia.wasm` 里跑过回环的测试。
 
@@ -430,7 +430,7 @@ errno 这一层挡住了后面所有的错误。
 | **M0** | `core/` 编译成 wasm32：最小的 `host/wasm`（锁、时钟）；逐层清掉 32 位问题 | `core/` 除 `socket.c` 外全部编译通过（第 12 节）。完成 |
 | **M1** | 阻塞改成"停下、之后重做"，先在 Linux 原生的 1:1 模型里（第 7.4 节第 1 步），**从 pipe 的读写（重试型）切入**打通机制，再逐类推进；core 访问 guest 内存收口到访问函数（第 4.3 节） | 原生的全部检查照样通过。这一步对单进程的 iOS 方案（22）同样有用 |
 | **M2** | x86-64 前端、IR 和解释器（`x86-64-v2` 加 x87），组成 `vmia.wasm`，先在 Node 里跑；M:1 执行上下文；预载的 rootfs | 随机指令差分测试和原生逐条一致；`busybox sh -c 'ls / \| wc -l'` 的输出和原生一致。进行中：IR、前端（`x86-64-v2` 加 x87，除 MMX、`PCMPxSTRx`、`XSAVE`）和解释器已做，差分测试一致；解释器作为 Linux worker 的调试引擎（`--debug interp`）跑通了 `ls / \| wc -l`（37 第 9 节）；`vmia.wasm` 在 Node 里跑通了 `ls / \| wc -l`（17，和原生一致，检查 V）；剩下的见第 13.1 节 |
-| **M3** | wasm 第 1 层（第 5.6 节），翻译结果持久化。第一部分是同一个后端的离线用法（AOT，[39-aot.md](39-aot.md)）：存储的键、构建工具、IR → wasm 后端、worker 里的采用 | 第一组性能数字：和原生交替运行比较，用 gex 作参考线（只运行它，不用它的代码）。第一部分已做（39 第 8 节）：在 Node 里，计算为主的 busybox 命令用 AOT 映像比解释快 24 到 70 倍，是原生 vmia 的 5.5 到 19 倍（含 Node 的启动）；还没有和 gex 比，还没有在浏览器里跑 |
+| **M3** | wasm 第 1 层（第 5.6 节），翻译结果持久化。第一部分是同一个后端的离线用法（AOT，[39-aot.md](39-aot.md)）：存储的键、构建工具、IR → wasm 后端、worker 里的采用 | 第一组性能数字：和原生交替运行比较，用 gex 作参考线（只运行它，不用它的代码）。第一部分已做（39 第 8 节）：在 Node 里，计算为主的 busybox 命令用 AOT 映像比解释快 24 到 70 倍，是原生 vmia 的 5.5 到 19 倍（含 Node 的启动）；还没有和 gex 比。第二部分（39 第 10 节）：页面用发布的映像（第二次访问从 IndexedDB 取，不再下载），并在浏览器里翻译自己跑过的块；headless Chromium 里一组 busybox 计算比 `?aot=off` 快 12 倍，第二次访问 100% 的块在映像里 |
 | **M4** | 浏览器宿主：终端、中继网络（出网和反向代理）、两档地址空间；按 06-hosts 第 6.1 节把 `core/net/socket.c` 拆成 core 语义和宿主实现（POSIX、Winsock、中继三种） | Chrome 和 Safari 里能打开 shell |
 | **M5** | 快照从 Linux 原生到浏览器 | 在原生上打的快照在浏览器里恢复，这是 vmia 独有的能力 |
 | **M6** | 32 位兼容模式（`claude/compat32-wip` 的解码和旧指令模拟可以复用）、Wine 命令行程序；然后图形、声音、输入 | Wine 的命令行程序能跑；游戏是展示，不是核心价值 |

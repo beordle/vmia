@@ -45,13 +45,26 @@ worker.onmessage = ({data}) => {
     say(`The shell ended with status ${data.status}. Reload the page for a new one.`);
     break;
   case 'error': say(data.text, true); break;
+  case 'aot': globalThis.vmiaAot = data.aot; break;
   }
 };
 worker.onerror = event => say(`vmia: ${event.message || 'the worker failed to start'}`, true);
 
+// The guest's network (refactor/40-wisp.md) goes through a Wisp relay: the site's default, which
+// site.json names when the page was built with one (tools/build_web.sh --wisp), or ?wisp=wss://RELAY/
+// in its place; ?wisp=off: none. Without either the guest has no network. Only ws: and wss: URLs
+// are taken. ?dns=RULES is the shell's --dns (core/net/dns.h), in place of the relay's default.
+const query = new URLSearchParams(location.search);
+const site = await fetch('site.json', {cache: 'no-cache'}).then(r => (r.ok ? r.json() : {})).catch(() => ({}));
+const wisp = query.has('wisp') ? query.get('wisp') : site.wisp;
+const relay = typeof wisp === 'string' && /^wss?:\/\/[^\s]+$/i.test(wisp) ? wisp : undefined;
+const dns = query.get('dns') || undefined;
 say('Loading vmia.wasm and the root file system…');
-worker.postMessage({type: 'start', cols: terminal.cols, rows: terminal.rows, isolated: self.crossOriginIsolated});
-// For the test (tests/web): the terminal's text, as a person reads it.
+// ?aot=off: every block in the interpreter (worker.mjs), to compare.
+worker.postMessage({type: 'start', cols: terminal.cols, rows: terminal.rows, isolated: self.crossOriginIsolated,
+  wisp: relay, dns, aot: query.get('aot')});
+// For the test (tests/web): the terminal's text, as a person reads it; and vmiaAot, what became of
+// the code made ahead of time (worker.mjs).
 globalThis.vmiaScreen = () => {
   const buffer = terminal.buffer.active, lines = [];
   for (let i = 0; i < buffer.length; ++i) lines.push(buffer.getLine(i).translateToString(true));

@@ -29,6 +29,7 @@
 #include "core/host_sync.h"
 #include "core/instance/lease.h"
 #include "core/fs/mount_space.h"
+#include "core/net/dns_cache.h"
 #include "core/net/dns_map.h"
 #include "core/net/loopback.h"
 #include "core/net/socket_state.h"
@@ -94,6 +95,12 @@ struct Instance {
     // (core/net/dns_map.h), one operation at a time under its lock. The egress handler reaches it through what it was given (kernel_egress_attach), and a
     // snapshot saves it.
     const KernelDnsMapAccess *dns_map;
+    // The instance's answer cache (core/net/dns_cache.h), likewise under its lock, which the egress
+    // handler is given too; and the wake point rung when one of its pending exchanges settles, which
+    // a query that waits for an identical one in flight watches (core/net/socket.c). A snapshot
+    // saves neither.
+    const KernelDnsCacheAccess *dns_cache;
+    KernelWakePoint *dns_settled;
     // The instance's message channels (core/instance/channel.h), its mount namespace (core/fs/mount_space.h)
     // and the open files of its FUSE mounts (core/fs/fuse/conn.h): state its processes share, in
     // memory they all map.
@@ -242,8 +249,11 @@ typedef struct {
     KernelPidTable processes;
     _Atomic uint32_t loopback_lock;
     _Atomic uint32_t dns_lock;
+    _Atomic uint32_t dns_cache_lock;
     KernelLoopbackTable loopback;
     KernelDnsMap dns;
+    KernelDnsCache dns_cache;  // transient: no snapshot saves it
+    KernelWakePoint dns_settled; // transient, as the wake area
     KernelChannelArea channels;
     KernelMountSpace mounts;
     KernelFuseShared fuse;
@@ -289,6 +299,7 @@ typedef struct {
     Instance instance;
     KernelInstanceShared *shared;
     KernelDnsMapAccess dns_map; // Instance.dns_map: shared->dns under shared->dns_lock
+    KernelDnsCacheAccess dns_cache; // Instance.dns_cache: shared->dns_cache under shared->dns_cache_lock
     KernelProcessTable processes;
     KernelChannels channels;
     KernelFuseDevices fuse_devices;
