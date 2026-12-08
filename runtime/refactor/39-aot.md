@@ -138,7 +138,7 @@ profile 只来自开发者自己录制的负载（32 第 8 节决定 5），不�
 
 ### 8.3 速度
 
-在一台 4 个 vCPU 的 Intel Xeon @ 2.30GHz（Firecracker 虚拟机，Linux 6.18）上，Node v22.23.5。三种配置交替运行，各 5 次，取中位数，墙钟时间，包括进程启动（原生 vmia 约 9 ms；Node 加载、编译 `vmia.wasm`、装 pack 约 220 ms）：原生是 Linux 的 `vmia run --root alpine`（Linux worker，影子翻译器），解释是 `vmia.wasm` 加 `--debug aot=off`，AOT 是 `vmia.wasm` 加用这几条命令的小输入录的映像。输出（取 md5）三种都一样。
+在一台 4 个 vCPU 的 Intel Xeon @ 2.30GHz（虚拟机，Linux 6.18）上，Node v22.23.5。三种配置交替运行，各 5 次，取中位数，墙钟时间，包括进程启动（原生 vmia 约 9 ms；Node 加载、编译 `vmia.wasm`、装 pack 约 220 ms）：原生是 Linux 的 `vmia run --root alpine`（Linux worker，影子翻译器），解释是 `vmia.wasm` 加 `--debug aot=off`，AOT 是 `vmia.wasm` 加用这几条命令的小输入录的映像。输出（取 md5）三种都一样。
 
 | 负载（Alpine busybox） | 原生 vmia | 解释 | AOT | AOT / 原生 | 解释 / AOT |
 | --- | --- | --- | --- | --- | --- |

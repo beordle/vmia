@@ -867,7 +867,7 @@ static uint64_t load_acquire(State *s, unsigned size, uintptr_t host) {
 // LDXR, LDAXR, STXR, STLXR and their pairs (refactor/32-no-jit.md, section 4.4.5; decision 3): the
 // load-exclusive reads and opens the thread's monitor at its host address; the store-exclusive is a
 // compare-and-swap with what was read, and fails, without an access, where the monitor is not
-// open at its address for its size, as QEMU's does. The ABA difference is accepted.
+// open at its address for its size. The ABA difference is accepted.
 static __attribute__((noinline)) void exclusive(State *s, const Op *op, uint64_t pc) {
     uint32_t insn = op->insn;
     unsigned size = insn >> 30, rt = insn & 31u, rt2 = (insn >> 10) & 31u, rs = (insn >> 16) & 31u;

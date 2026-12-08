@@ -83,7 +83,7 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 - **取镜像走宿主的网络。** 下载由 vmia 进程自己做，用的是调用者的网络设置，不是 guest 的 `--egress`：读 `HTTPS_PROXY`/`https_proxy`、`NO_PROXY`/`no_proxy`、`SSL_CERT_FILE`、`SSL_CERT_DIR`（这几个变量是业界约定的名字，只在取镜像时读，不进 `RunSpec`）；没有设代理时用系统代理（Windows 的 IE 设置、macOS 的 CFNetwork）。第 8 节第 1 项（桌面应用的代理放在哪）不受影响。
 - **持久层。** home 是 `$VMIA_HOME/home`，挂在 `/root`（用户自己给了 `-v …:/root` 时由它代替）；宿主可能在 guest 运行时改它，所以在有 `cache=` 的宿主上它是 `cache=revalidate`。根上其余的改动（`apk add` 装的包、`/etc`、`/var`，也包括 `/tmp`）进 `$VMIA_HOME/packages`，即 `--upper`。两层都在第一次使用时创建，权限 0700。这与 `legacy/` 的 home/packages 划分相同，但不再有 legacy 自己的 whiteouts 目录：删除由 overlay 的上层记录（`core/fs/overlayfs.c`）。
 - **程序。** 没有 CMD 时是 `/bin/sh -l`：登录 shell 读 Alpine 的 `/etc/profile`（提示符、`/etc/profile.d`），读调用者的标准输入和终端（`-i`、`-t`；Linux 宿主上 guest 本来就以调用者的终端为控制终端）。有 CMD 时直接运行它，不经 shell，与 `run` 相同。
-- **程序名按 PATH 找。** `vmia shell apk add tree` 要能用，所以实例的第一个程序像 `execvp` 一样找：不含 `/` 的名字在 guest 环境的 `PATH` 里找（`core/task/sys_exec.h` 的 `kernel_exec_search`），`run` 也因此如此，与 Docker 相同。Linux、Windows（`host/win32/image.c`）和 macOS（`host/darwin/darwin_guest.c`）的第一个程序都用它，`vmia exec` 的进程也是（`kernel_process_enter_outside`），与 `docker exec` 相同。
+- **程序名按 PATH 找。** `vmia shell apk add tree` 要能用，所以实例的第一个程序像 `execvp` 一样找：不含 `/` 的名字在 guest 环境的 `PATH` 里找（`core/task/sys_exec.h` 的 `kernel_exec_search`），`run` 也因此如此。Linux、Windows（`host/win32/image.c`）和 macOS（`host/darwin/darwin_guest.c`）的第一个程序都用它，`vmia exec` 的进程也是（`kernel_process_enter_outside`）。
 - **接受的选项**与 `run` 相同，只是 `--root`、`--upper` 和镜像名不行（它们就是默认环境本身），`-w` 覆盖 `/root`，`-v` 加在 home 之外。`--name` 可以给，快照也拍得了；恢复时要把上面的 `--root`、`--upper`、`-v` 原样给 `vmia restore`，`restore` 还没有"默认环境"的简写。
 - **已知的限制。** 同时开两个 `vmia shell` 共用 `packages`，而 `--upper` 的名字缓存是 `trust`（"只有本实例改它"），所以一个实例新建的文件另一个可能要重启后才看见；home 是 `revalidate`，没有这个问题。
 
@@ -174,7 +174,7 @@ worker/         组装一个 guest 进程；不解析命令行
 - **协议在 core。** 帧格式沿用 Windows 控制通道已有的（一字节种类、四字节长度；`host/win32/control.h`），搬到 `core/instance/control.{h,c}`，与 broker 的成员通道（`core/instance/broker.h`）分开：成员通道只有实例内部的进程能用，控制通道是实例对外的。
 - **命令。** `exec`（带参数、环境、工作目录和三个标准流）、`snapshot`、`snapshot-exit`（保留今天"发布确认之后才退出"的两段式）、`stop`、`signal`、设备的 attach/detach/select。
 - **由 broker 应答。** 快照的协调本来就计划移进 broker（[13-broker.md](13-broker.md) 第 11 节第一行），这里是它的前提：broker 收到 `snapshot`，经成员通道让各 worker 冻结并交出状态。单进程实例今天的路径是它的特例。
-- **`exec` 在 Linux 和 Windows 上是新能力。** 实例里多一个进程，它在 guest 里没有父进程（ppid 0），自成一个会话（`nsenter` 和 `docker exec` 带进容器的进程就是这样被看到的）。macOS 的 `run --instance` 已经是这个语义。设计见 5.1。
+- **`exec` 在 Linux 和 Windows 上是新能力。** 实例里多一个进程，它在 guest 里没有父进程（ppid 0），自成一个会话（`nsenter` 带进来的进程就是这样被看到的）。macOS 的 `run --instance` 已经是这个语义。设计见 5.1。
 
 ### 5.1 `vmia exec`
 
@@ -186,7 +186,7 @@ vmia exec [-i] [-w DIR] [-e NAME[=VALUE]]... [--env-host] [--user UID[:GID]] NAM
 
 **语义归 core。** 新进程的 pid 由 `kernel_process_reserve_outside` 在实例的进程表里预留：父 pid 0、退出信号 SIGCHLD（没有人收）、自己的会话和进程组，不在任何人的子进程里，所以实例里谁也等不到它，它结束时只有 exec 的客户端知道。程序像 `execvp` 一样在 guest 的 `PATH` 里找（`kernel_exec_search`），在 guest 的文件系统里打开，与 `execve` 同一条路。两个宿主共用的两步都在 `core/task/sys_process.c`：收请求的一方用 `kernel_process_admit_outside`（解码、检查 `--user`、预留 pid，失败时给客户端的原因），新 worker 用 `kernel_process_enter_outside`（身份、工作目录、打开程序；失败时给出 "-w DIR" 或 "cannot run PROGRAM"，宿主在后面接上 errno 的说明，打印在客户端的标准错误上，以 125 结束）。
 
-**环境是调用者的，不是实例的。** 默认四个变量加 `-e`、`--env-host`，与 `vmia run` 完全一样（`run_spec_environment`），由宿主的 `instance_exec` 组装（Windows 的环境是 UTF-16，所以不在 `cli/`）。docker 用的是容器的环境；这里没有"容器的环境"这个东西（实例的第一个进程的环境在 guest 里会变），给一个可预期的环境更好。`-w` 缺省是 `/`，`--user` 缺省是实例启动时的身份（`kernel_cred_initial`）。
+**环境是调用者的，不是实例的。** 默认四个变量加 `-e`、`--env-host`，与 `vmia run` 完全一样（`run_spec_environment`），由宿主的 `instance_exec` 组装（Windows 的环境是 UTF-16，所以不在 `cli/`）。不取实例的环境（实例的第一个进程的环境在 guest 里会变），给一个可预期的环境更好。`-w` 缺省是 `/`，`--user` 缺省是实例启动时的身份（`kernel_cred_initial`）。
 
 **标准流。** 不带 `-i` 时标准输入是 `/dev/null`，带 `-i` 是调用者的；标准输出和标准错误总是调用者的。三个句柄在新进程里是普通的宿主文件（`host_file_open`），与 `vmia run` 的第一个进程相同。`-t`（给新进程一个终端）还没有：它需要一个 pty 由客户端转发，报"not available yet"。
 

@@ -2204,7 +2204,7 @@ int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) 
         fprintf(stderr, "vmia: exec: %s\n", error == -LINUX_E2BIG ? "the arguments and environment are too long" : strerror(-error));
         return INSTANCE_FAILED;
     }
-    // Without -i the process reads nothing: an empty standard input, as `docker exec` gives one.
+    // Without -i the process reads nothing: an empty standard input.
     int input = spec->interactive ? STDIN_FILENO : open("/dev/null", O_RDONLY | O_CLOEXEC);
     if (input < 0) {
         free(request);
