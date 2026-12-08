@@ -73,9 +73,26 @@ guest 一般不按名字重新打开宿主终端，这个代价先接受；以�
 
 ## 4. 给嵌入方的控制台
 
-计划（下一个提交实现）：`RunSpec.tty` 在没有宿主终端的宿主上，由 core 建一个伪终端，
-replica 作第一个进程的 0、1、2 和控制终端，master 留给宿主：嵌入方的按键写 master，master 读出的
-是屏幕，窗口变了是 `TIOCSWINSZ`。
+没有宿主终端可给 guest 的宿主（wasm），`-t` 的终端由 core 造：`kernel_pty_console`
+（`core/tty/pty.h`）开一个伪终端，大小是 `RunSpec.tty_cols`×`tty_rows`（命令行 `--tty-size
+COLSxROWS`，每个宿主都这样解析，默认 80x24），replica 作第一个进程的 0、1、2，并经
+`kernel_terminal_inherit` 成为它会话的控制终端（前台组是它的组）；master 是非阻塞的，留给宿主。
+
+| 嵌入方 | 模块 | core |
+| --- | --- | --- |
+| `vmia.run(args, {terminal: {cols, rows}})` | `vmia run -t --tty-size CxR ...` | `kernel_pty_console` |
+| `vmia.input(bytes)`（按键、粘贴） | `vmia_stdin` | 写 master：行规程回显、编辑、^C 发 SIGINT |
+| `output.stdout(bytes)` | `wasm_stdio_flush` 每步读 master，写 WASI fd 1 | replica 的输出经输出模式（`\n` 成 `\r\n`） |
+| `vmia.resize(cols, rows)` | `vmia_resize` | `TIOCSWINSZ`，变了才给前台组 SIGWINCH |
+
+终端没有"输入结束"：`stdinEnd` 什么也不做，文件尾是键入的 ^D。宿主放掉 master 时会话挂断。
+写 master 时满了返回已收下的字节数，嵌入方下一步再给其余的（和标准输入的管道一样）。
+Node 的 `node.mjs` 遇到 `-t` 时：自己的标准输入是终端就进 raw 模式、把大小和变化交过去；不是就
+把读到的当作键入。检查 V 的 `terminal` 一项：`stty size`、`tty`、`[ -t 1 ]`、`read` 和原生
+Linux 伪终端给的一样（`\r\n` 结尾，键入的回显）。
+
+原生宿主的 `-t` 不变：guest 用调用者自己的终端（宿主的行规程，`core/task/sys_process.h`
+"Terminals"），`--tty-size` 被忽略。
 
 ## 5. 没做的
 

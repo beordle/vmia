@@ -63,6 +63,7 @@ same file restores in the Windows x64 worker (`runtime/refactor/11-snapshot.md`,
 | `-v HOST:GUEST[:ro]` | a host directory inside the guest |
 | `-w DIR`, `-e NAME[=VALUE]`, `--user UID[:GID]` | working directory, environment, identity |
 | `--name NAME` | the name `vmia exec`, `vmia snapshot` and `vmia stop` find the instance by |
+| `-t`, `--tty-size COLSxROWS` | a terminal for the guest: the caller's own, or where vmia makes one (WebAssembly) one of that size |
 | `--cpu BASELINE\|host` | CPU the guest sees: `x86-64-v2`, `x86-64-v3-crypto`, …; default: the best named one the host has; `host` cannot be snapshotted for another machine |
 | `--egress SETTING` | `deny`, `socks5://HOST:PORT` or `http://HOST:PORT`; default is direct |
 | `-p HOST_PORT:GUEST_PORT` | publish a guest port on the host |

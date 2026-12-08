@@ -21,6 +21,7 @@ const char vmia_usage[] =
     "Options of run and shell (restore takes those that describe the host, not the program):\n"
     "  --name NAME                 the name exec, snapshot and stop find the instance by\n"
     "  -i, -t, -d, --rm            standard input, a terminal, in the background, remove when it ends\n"
+    "  --tty-size COLUMNSxROWS     the size of the terminal -t gives, where vmia makes it (the browser's)\n"
     "  --root DIR[:MODE]           a host directory as the guest's root\n"
     "  --upper DIR                 a host directory that takes what the guest changes of the root\n"
     "  -v HOST:GUEST[:MODE]        a host directory in the guest\n"
@@ -66,6 +67,7 @@ static const Option options[] = {
     {"--name", FOR_RUN | FOR_RESTORE, 1, false},
     {"-i", FOR_RUN | FOR_RESTORE | FOR_EXEC, 0, false},
     {"-t", FOR_RUN | FOR_RESTORE | FOR_EXEC, 0, false},
+    {"--tty-size", FOR_RUN | FOR_RESTORE | FOR_EXEC, 1, false},
     {"-d", FOR_RUN | FOR_RESTORE, 0, false},
     {"--rm", FOR_RUN | FOR_RESTORE, 0, false},
     {"--root", FOR_RUN | FOR_RESTORE, 1, false},
@@ -163,6 +165,13 @@ static int apply(const Report *report, const Option *option, char **values, RunS
         spec->name = value;
     } else if (!strcmp(name, "-i")) spec->interactive = true;
     else if (!strcmp(name, "-t")) spec->tty = true;
+    else if (!strcmp(name, "--tty-size")) {
+        unsigned cols, rows;
+        char end;
+        if (sscanf(value, "%ux%u%c", &cols, &rows, &end) != 2 || !cols || !rows || cols > 65535 || rows > 65535)
+            return wrong(report, "--tty-size: expected COLUMNSxROWS, such as 80x24");
+        spec->tty_cols = cols, spec->tty_rows = rows;
+    }
     else if (!strcmp(name, "-d")) spec->detach = true;
     else if (!strcmp(name, "--rm")) spec->remove = true;
     else if (!strcmp(name, "--root")) {

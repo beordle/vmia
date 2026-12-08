@@ -454,7 +454,7 @@ errno 这一层挡住了后面所有的错误。
 还没做、发现的问题：
 - `sendfile`、`splice`、`copy_file_range` 写到满了的管道还在就地等（`core/fd/sys_file.c` 的 `copy_between`），M:1 下会停下实例（例：`tar -cf - /etc | wc -c`）。要让它们在一字节没拷时停下重做、拷了一部分时返回已拷的数，而且停下前不能从管道里读走数据。
 - 第一个进程给自己发停止信号（`kill -STOP $$`）不会停：没有父进程来继续它，原生的 Linux worker 会一直停着。
-- 一个模块只跑一个实例；`vmia exec`、快照、`-p`、终端都没有。
+- 一个模块只跑一个实例；`vmia exec`、快照、`-p` 都没有。终端已有：`-t` 时标准流是 core 的伪终端（39-terminals 第 4 节），浏览器页面用它（第 6 节）。
 - 每个进程固定 128 MiB 的窗口，内存按 4 GiB 的 wasm32 上限计，大约 30 个进程同时活着就满。
 
 2 和 4 都可以先在 Linux 上做和测：执行循环和定时器可以在 Linux worker 里用 `--debug interp` 加 M:1 调度器（`can_block` 为假）跑现有的 `tests/linux`，再搬到 wasm。worker 本身也能在 Linux 上用宿主的编译器编译（`wasm32-x86_64-worker` 的全部单元加一个小的 `main`），开发时就是这样排错的，ASan/UBSan 下跑过验收命令和几条管道。

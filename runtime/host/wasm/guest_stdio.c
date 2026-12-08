@@ -3,6 +3,7 @@
 #include "host/wasm/guest_stdio.h"
 #include "core/event/pipe.h"
 #include "core/linux_errno.h"
+#include "core/tty/pty.h"
 
 #include <string.h>
 #include <unistd.h>
@@ -34,6 +35,16 @@ int wasm_stdio_open(WasmStdio *stdio, GuestFdTable *table) {
     return error;
 }
 
+int wasm_stdio_open_console(WasmStdio *stdio, struct KernelTask *task, GuestFdTable *table, unsigned cols,
+                            unsigned rows) {
+    *stdio = (WasmStdio){0};
+    return kernel_pty_console(task, table, cols, rows, &stdio->console);
+}
+
+int wasm_stdio_resize(WasmStdio *stdio, unsigned cols, unsigned rows) {
+    return stdio->console ? kernel_pty_resize(guest_file_resource(stdio->console), cols, rows) : -LINUX_ENOTTY;
+}
+
 static int write_all(int fd, const char *data, size_t size) {
     while (size) {
         ssize_t written = write(fd, data, size);
@@ -46,10 +57,11 @@ static int write_all(int fd, const char *data, size_t size) {
 int wasm_stdio_flush(WasmStdio *stdio) {
     int moved = 0;
     for (int stream = 0; stream < 2; ++stream) {
-        if (!stdio->output[stream]) continue;
+        GuestFileDescription *from = stdio->console ? (stream ? NULL : stdio->console) : stdio->output[stream];
+        if (!from) continue;
         char buffer[4096];
         int64_t count;
-        const GuestFdResource *file = guest_file_resource(stdio->output[stream]);
+        const GuestFdResource *file = guest_file_resource(from);
         while ((count = kernel_file_read(*file, buffer, sizeof(buffer), NULL)) > 0) {
             moved = 1;
             write_all(1 + stream, buffer, (size_t)count); // nowhere to tell a failure to: dropped
@@ -59,8 +71,9 @@ int wasm_stdio_flush(WasmStdio *stdio) {
 }
 
 int64_t wasm_stdio_push(WasmStdio *stdio, const void *data, size_t size) {
-    if (!stdio->input) return -LINUX_EPIPE;
-    int64_t count = kernel_file_write(*guest_file_resource(stdio->input), data, size, NULL);
+    GuestFileDescription *to = stdio->console ? stdio->console : stdio->input;
+    if (!to) return -LINUX_EPIPE;
+    int64_t count = kernel_file_write(*guest_file_resource(to), data, size, NULL);
     return count == -LINUX_EAGAIN ? 0 : count;
 }
 
@@ -74,5 +87,6 @@ void wasm_stdio_close(WasmStdio *stdio) {
     wasm_stdio_close_input(stdio);
     for (int stream = 0; stream < 2; ++stream)
         if (stdio->output[stream]) guest_file_release(stdio->output[stream]);
+    if (stdio->console) guest_file_release(stdio->console);
     *stdio = (WasmStdio){0};
 }
