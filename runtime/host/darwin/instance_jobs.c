@@ -663,6 +663,7 @@ static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request
         return 0;
     }
     if (request->operation == JOB_INSTANCE_DEATH_EPOCH) {
+        instance_jobs_reap(instance);
         reply->value = (int32_t)instance->death_epoch;
         return 0;
     }

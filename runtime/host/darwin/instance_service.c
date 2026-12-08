@@ -39,20 +39,27 @@ void instance_service_destroy(InstanceService *service) {
 
 size_t instance_service_waits(InstanceService *service, struct pollfd *out, size_t capacity) {
     if (!capacity) return 0;
+    size_t base = 1;
     out[0] = (struct pollfd){service->broker[0], POLLIN, 0};
+    if (capacity >= 2 && service->jobs.events >= 0) {
+        out[1] = (struct pollfd){service->jobs.events, POLLIN, 0};
+        base = 2;
+    }
     // The connections the service makes through the proxy (instance_jobs_dial).
-    size_t room = capacity - 1 < KERNEL_DIALS ? capacity - 1 : KERNEL_DIALS;
+    size_t room = capacity - base < KERNEL_DIALS ? capacity - base : KERNEL_DIALS;
     service->dialing = instance_jobs_dial_waits(&service->jobs, service->dials, room);
     for (size_t i = 0; i < service->dialing; ++i)
-        out[1 + i] = (struct pollfd){(int)service->dials[i].socket,
-                                     service->dials[i].events & KERNEL_DIAL_WAIT_OUT ? POLLOUT : POLLIN, 0};
-    return 1 + service->dialing;
+        out[base + i] = (struct pollfd){(int)service->dials[i].socket,
+                                        service->dials[i].events & KERNEL_DIAL_WAIT_OUT ? POLLOUT : POLLIN, 0};
+    return base + service->dialing;
 }
 
 void instance_service_step(InstanceService *service, const struct pollfd *ready, size_t count) {
-    for (size_t i = 0; i < service->dialing && 1 + i < count; ++i)
-        if (ready[1 + i].revents) instance_jobs_dial_step(&service->jobs, service->dials[i].socket);
-    instance_jobs_reap(&service->jobs);
+    size_t base = (count >= 2 && service->jobs.events >= 0 && ready[1].fd == service->jobs.events) ? 2 : 1;
+    for (size_t i = 0; i < service->dialing && base + i < count; ++i)
+        if (ready[base + i].revents) instance_jobs_dial_step(&service->jobs, service->dials[i].socket);
+    if (base == 1 || (ready[1].revents & (POLLIN | POLLERR | POLLHUP)))
+        instance_jobs_reap(&service->jobs);
     if (count && (ready[0].revents & POLLIN))
         rootfs_serve(&service->root, service->broker[0], service->local_ready ? &service->local : NULL,
                      &service->jobs);
@@ -62,9 +69,9 @@ void instance_service_step(InstanceService *service, const struct pollfd *ready,
 
 static void *serve(void *argument) {
     InstanceService *service = argument;
-    struct pollfd pollers[2 + KERNEL_DIALS];
+    struct pollfd pollers[3 + KERNEL_DIALS];
     for (;;) {
-        size_t count = instance_service_waits(service, pollers + 1, 1 + KERNEL_DIALS);
+        size_t count = instance_service_waits(service, pollers + 1, 2 + KERNEL_DIALS);
         pollers[0] = (struct pollfd){service->stop[0], POLLIN, 0};
         // A short timeout, as the supervisor's: the ends of the jobs' watches come on a kqueue.
         if (poll(pollers, 1 + count, 20) < 0 && errno != EINTR) break;

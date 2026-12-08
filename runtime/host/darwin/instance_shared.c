@@ -136,9 +136,9 @@ static int alive(void *context, int64_t host) {
 }
 
 // The end of host process `record` as the supervisor attests it (JOB_INSTANCE_EXIT): imported into
-// the table by the guest parent's worker, whose threads and masks take its signal. 1 to look
-// again later (not ended yet, or another worker's to import), 0 when done; ESRCH when the
-// supervisor watches no end of it (the instance's first process, which reports its own).
+// the table by the guest parent's worker, whose threads and masks take its signal. 0 when done or
+// still alive (EAGAIN); -1 when a death was imported (caller should re-scan in case children were
+// reparented); positive errno on failure (ESRCH when the supervisor watches no end of it).
 static int import_child_exit(KernelLocalInstance *local, const KernelPidRecord *record) {
     if (record->flags & KERNEL_PID_HOST_GONE) {
         darwin_instance_ack_exit(record->id, (int32_t)record->host, record->identity);
@@ -146,44 +146,54 @@ static int import_child_exit(KernelLocalInstance *local, const KernelPidRecord *
     }
     JobReply exit;
     int error = exit_job(JOB_INSTANCE_EXIT, record->id, (int32_t)record->host, record->identity, &exit);
-    if (error) return error == EAGAIN ? 1 : error;
+    if (error) return error == EAGAIN ? 0 : error;
     // A pending death remains available after reparenting.
-    if (record->parent && record->parent != local->processes.self) return 1;
+    if (record->parent && record->parent != local->processes.self) return 0;
     int status = exit.value;
     if (WIFSIGNALED(status)) status = (status & 0x80) | darwin_darwin_to_linux_sig(WTERMSIG(status));
     kernel_instance_process_gone(&local->instance, record->host, status, exit.child_times.user_ns,
                                  exit.child_times.system_ns);
     darwin_instance_ack_exit(record->id, (int32_t)record->host, record->identity);
-    return 0;
+    return -1;
 }
 
 void darwin_instance_shared_import(KernelLocalInstance *local) {
     JobReply reply;
     if (member_job(JOB_INSTANCE_DEATH_EPOCH, 0, &reply) || (uint32_t)reply.value == death_epoch) return;
-    int32_t ids[32], after = 0;
-    int count;
     int retry = 0;
-    while ((count = kernel_ptable_list(&local->processes, after, 0, ids, 32)) > 0) {
-        for (int i = 0; i < count; ++i) {
-            if (ids[i] == local->processes.self) continue;
-            KernelPidRecord record;
-            // A process of this host process (a vfork child on one of its threads, or one it runs
-            // beside its own: refactor/22-single-process.md, section 15) ends in it, not as a host
-            // process the supervisor watches.
-            if (kernel_ptable_get(&local->processes, ids[i], &record) || !record.host || record.host == getpid())
-                continue;
-            int error = import_child_exit(local, &record);
-            if (error == ESRCH) {
-                // Not watched: gone once the supervisor no longer has it.
-                JobReply member;
-                error = member_job(JOB_INSTANCE_MEMBER, ids[i], &member);
-                if (error == ESRCH) darwin_instance_shared_exited(local, (int32_t)record.host, 0);
-                else if (error) retry = 1;
-            } else if (error) {
-                retry = 1;
+    for (int pass = 0; pass < 4; ++pass) {
+        int32_t ids[32], after = 0;
+        int count, imported = 0;
+        while ((count = kernel_ptable_list(&local->processes, after, 0, ids, 32)) > 0) {
+            for (int i = 0; i < count; ++i) {
+                if (ids[i] == local->processes.self) continue;
+                KernelPidRecord record;
+                // A process of this host process (a vfork child on one of its threads, or one it runs
+                // beside its own: refactor/22-single-process.md, section 15) ends in it, not as a host
+                // process the supervisor watches.
+                if (kernel_ptable_get(&local->processes, ids[i], &record) || !record.host || record.host == getpid())
+                    continue;
+                if (record.parent && record.parent != local->processes.self) continue;
+                int error = import_child_exit(local, &record);
+                if (error < 0) {
+                    imported = 1;
+                } else if (error == ESRCH) {
+                    // Not watched: gone once the supervisor no longer has it.
+                    JobReply member;
+                    error = member_job(JOB_INSTANCE_MEMBER, ids[i], &member);
+                    if (error == ESRCH) {
+                        darwin_instance_shared_exited(local, (int32_t)record.host, 0);
+                        imported = 1;
+                    } else if (error) {
+                        retry = 1;
+                    }
+                } else if (error) {
+                    retry = 1;
+                }
             }
+            after = ids[count - 1];
         }
-        after = ids[count - 1];
+        if (!imported) break;
     }
     if (!retry) death_epoch = (uint32_t)reply.value;
 }

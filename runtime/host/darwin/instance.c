@@ -465,10 +465,10 @@ static int serve_instance(const char *worker, const RootfsConfig *rootfs, const 
                              worker_options() | WORKER_DARWIN_INIT, 0, &service.jobs);
     }
     int boot_status = -1;
-    static struct pollfd pollers[2 + KERNEL_DIALS];
+    static struct pollfd pollers[3 + KERNEL_DIALS];
     while (!error && !interrupted && stop < 0 && boot_status < 0) {
         pollers[0] = (struct pollfd){control, POLLIN, 0};
-        size_t count = instance_service_waits(&service, pollers + 1, 1 + KERNEL_DIALS);
+        size_t count = instance_service_waits(&service, pollers + 1, 2 + KERNEL_DIALS);
         if (poll(pollers, (nfds_t)(1 + count), 20) < 0 && errno != EINTR) { error = errno; break; }
         instance_service_step(&service, pollers + 1, count);
         if (pollers[0].revents & POLLIN)
