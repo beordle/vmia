@@ -1763,6 +1763,8 @@ exec_named() {
     echo hello | "$vmia" exec exec-named /bin/cat
     echo "no input $?"
     "$vmia" exec -w /tmp -e EXEC_TEST=bar --user 1000:1000 exec-named /bin/sh -c 'echo "$(pwd) $EXEC_TEST $(id -u):$(id -g)"'
+    "$vmia" exec exec-named true
+    echo "searched $?"
     "$vmia" exec exec-named "$out/does-not-exist"
     echo "missing $?"
     "$vmia" exec exec-named /bin/sh -c 'kill -9 $$'
@@ -1792,6 +1794,7 @@ expect_line exec-named stdout hello
 expect_line exec-named stdout 'no input 0'
 expect_line exec-named stdout '/tmp bar 1000:1000'
 expect_line exec-named stderr "vmia: cannot run $out/does-not-exist: No such file or directory"
+expect_line exec-named stdout 'searched 0'
 expect_line exec-named stdout 'missing 125'
 expect_line exec-named stdout 'killed 137'
 expect_line exec-named stdout 'together 10'

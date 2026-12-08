@@ -76,7 +76,7 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 - **取镜像走宿主的网络。** 下载由宿主的工具做，所以用的是调用者自己的网络设置（`curl` 读 `HTTPS_PROXY` 等），不是 guest 的 `--egress`；vmia 自己仍然只读 `VMIA_HOME`。第 8 节第 1 项（桌面应用的代理放在哪）不受影响。
 - **持久层。** home 是 `$VMIA_HOME/home`，挂在 `/root`（用户自己给了 `-v …:/root` 时由它代替）；宿主可能在 guest 运行时改它，所以在有 `cache=` 的宿主上它是 `cache=revalidate`。根上其余的改动（`apk add` 装的包、`/etc`、`/var`，也包括 `/tmp`）进 `$VMIA_HOME/packages`，即 `--upper`。两层都在第一次使用时创建，权限 0700。这与 `legacy/` 的 home/packages 划分相同，但不再有 legacy 自己的 whiteouts 目录：删除由 overlay 的上层记录（`core/fs/overlayfs.c`）。
 - **程序。** 没有 CMD 时是 `/bin/sh -l`：登录 shell 读 Alpine 的 `/etc/profile`（提示符、`/etc/profile.d`），读调用者的标准输入和终端（`-i`、`-t`；Linux 宿主上 guest 本来就以调用者的终端为控制终端）。有 CMD 时直接运行它，不经 shell，与 `run` 相同。
-- **程序名按 PATH 找。** `vmia shell apk add tree` 要能用，所以实例的第一个程序像 `execvp` 一样找：不含 `/` 的名字在 guest 环境的 `PATH` 里找（`core/task/sys_exec.h` 的 `kernel_exec_search`），`run` 也因此如此，与 Docker 相同。Linux worker 已经用它；Windows（`host/win32/image.c`）和 macOS（`host/darwin/darwin_guest.c`）的第一个程序仍用 `kernel_exec_open`，各改一行，留给那两个宿主下次改到时（避免与同时进行的 Windows `exec` 工作冲突）。
+- **程序名按 PATH 找。** `vmia shell apk add tree` 要能用，所以实例的第一个程序像 `execvp` 一样找：不含 `/` 的名字在 guest 环境的 `PATH` 里找（`core/task/sys_exec.h` 的 `kernel_exec_search`），`run` 也因此如此，与 Docker 相同。Linux、Windows（`host/win32/image.c`）和 macOS（`host/darwin/darwin_guest.c`）的第一个程序都用它，`vmia exec` 的进程也是（`kernel_process_enter_outside`），与 `docker exec` 相同。
 - **接受的选项**与 `run` 相同，只是 `--root`、`--upper` 和镜像名不行（它们就是默认环境本身），`-w` 覆盖 `/root`，`-v` 加在 home 之外。`--name` 可以给，快照也拍得了；恢复时要把上面的 `--root`、`--upper`、`-v` 原样给 `vmia restore`，`restore` 还没有"默认环境"的简写。
 - **已知的限制。** 同时开两个 `vmia shell` 共用 `packages`，而 `--upper` 的名字缓存是 `trust`（"只有本实例改它"），所以一个实例新建的文件另一个可能要重启后才看见；home 是 `revalidate`，没有这个问题。
 
@@ -176,7 +176,7 @@ vmia exec [-i] [-w DIR] [-e NAME[=VALUE]]... [--env-host] [--user UID[:GID]] NAM
 
 **协议**（`core/instance/control.h`，与宿主无关）。客户端发 `exec` 这一行，然后一个 `CONTROL_REQUEST` 帧：参数、环境、可选的工作目录和用户（`ControlExec`，`kernel_control_exec_encode`；上限 `CONTROL_REQUEST_BYTES`、`CONTROL_EXEC_STRINGS`，解码对每个字节都做检查）。三个标准流不在帧里：它们是宿主的句柄，随帧由传输带过去（Linux 是帧头上的 `SCM_RIGHTS`；Windows 是 `exec` 这一行之后、帧之前的三个句柄值，各八字节，是它们在客户端进程里的值，由读这一行的启动器从客户端复制进 worker，见下表）。答复只有两种：没有进程起来时是 `CONTROL_FAILED`（为什么，文本）；起来了就什么都不答，直到它结束时一个 `CONTROL_EXITED`：四字节，Linux 的 wait status。客户端用 `kernel_control_exec_wait` 等，用 `kernel_control_shell_status` 换成 shell 的 `$?`（`exit 7` 是 7，被 SIGKILL 是 137）。实例先于进程结束时客户端读到连接关闭，报"the instance ended before the process did"并以 125 返回。
 
-**语义归 core。** 新进程的 pid 由 `kernel_process_reserve_outside` 在实例的进程表里预留：父 pid 0、退出信号 SIGCHLD（没有人收）、自己的会话和进程组，不在任何人的子进程里，所以实例里谁也等不到它，它结束时只有 exec 的客户端知道。程序在 guest 的文件系统里打开（`kernel_exec_open`），与 `execve` 同一条路。两个宿主共用的两步都在 `core/task/sys_process.c`：收请求的一方用 `kernel_process_admit_outside`（解码、检查 `--user`、预留 pid，失败时给客户端的原因），新 worker 用 `kernel_process_enter_outside`（身份、工作目录、打开程序；失败时给出 "-w DIR" 或 "cannot run PROGRAM"，宿主在后面接上 errno 的说明，打印在客户端的标准错误上，以 125 结束）。
+**语义归 core。** 新进程的 pid 由 `kernel_process_reserve_outside` 在实例的进程表里预留：父 pid 0、退出信号 SIGCHLD（没有人收）、自己的会话和进程组，不在任何人的子进程里，所以实例里谁也等不到它，它结束时只有 exec 的客户端知道。程序像 `execvp` 一样在 guest 的 `PATH` 里找（`kernel_exec_search`），在 guest 的文件系统里打开，与 `execve` 同一条路。两个宿主共用的两步都在 `core/task/sys_process.c`：收请求的一方用 `kernel_process_admit_outside`（解码、检查 `--user`、预留 pid，失败时给客户端的原因），新 worker 用 `kernel_process_enter_outside`（身份、工作目录、打开程序；失败时给出 "-w DIR" 或 "cannot run PROGRAM"，宿主在后面接上 errno 的说明，打印在客户端的标准错误上，以 125 结束）。
 
 **环境是调用者的，不是实例的。** 默认四个变量加 `-e`、`--env-host`，与 `vmia run` 完全一样（`run_spec_environment`），由宿主的 `instance_exec` 组装（Windows 的环境是 UTF-16，所以不在 `cli/`）。docker 用的是容器的环境；这里没有"容器的环境"这个东西（实例的第一个进程的环境在 guest 里会变），给一个可预期的环境更好。`-w` 缺省是 `/`，`--user` 缺省是实例启动时的身份（`kernel_cred_initial`）。
 
@@ -247,7 +247,7 @@ $VMIA_HOME/
 **第 5 步的第一项（`shell` 的默认环境和持久层）在 Linux 上已完成**（设计见第 2.1 节）：
 
 - `vmia shell` 和单独的 `vmia` 在 Linux 上可用：`cli/environment.c`（与宿主无关，`tests/cli` 测它）把它改写成一条 `run`，`cli/install.c` 准备 `$VMIA_HOME` 里的文件，宿主只提供 `core/instance/launch.h` 的四个原语（`host/posix/state_dir.c`、`host/win32/state_dir.c`）。`vmia import ARCHIVE [default]` 从文件装默认镜像。
-- 第一个程序按 `PATH` 找（`kernel_exec_search`），Linux worker 用它；Windows 和 macOS 还没换。
+- 第一个程序和 `vmia exec` 的进程按 `PATH` 找（`kernel_exec_search`），三个宿主都是；macOS 的只编译过。
 - **验证情况。** 本机运行过：`tests/linux/run.sh` 的 `shell-*`（命令、home 和 `/usr` 下的文件跨两次运行保留、镜像本身不变、登录 shell、`import`），手工在伪终端里开交互的登录 shell，以及第一次使用时真的从 Alpine 的 CDN 取镜像、校验、解开、运行。**只编译过**：Windows（检查 C）的 `host/win32/state_dir.c`；Windows 上 `vmia shell` 要手工放镜像，没有运行过。macOS 的 `cli/` 还没有接上（第 4 步），默认环境到那时随 `cli/main.c` 一起到。
 - legacy 里对应的部分（`legacy/linux/launcher.c` 的 shell、`legacy/linux/state.c` 的 home/packages/whiteouts）还没有删：单文件可执行文件的内嵌 Alpine 要等 `vmia compile`（第 5 步的第二项）迁过来，在那之前 `README.md` 里的单文件 `vmia` 仍是 legacy 的。
 
