@@ -8,6 +8,7 @@
 #include "core/instance/control.h"
 #include "core/instance/run_spec.h"
 #include "core/util/debug_options.h"
+#include "core/util/tar.h"
 
 #include <stddef.h>
 
@@ -63,10 +64,28 @@ int instance_make_directory(const char *path);
 // Fetches `url` into the file `file`, which appears whole or not at all, with the host's own means
 // (and so the host's network settings, not the guest's --egress). The caller checks what came.
 int instance_fetch(const char *url, const char *file);
-// Unpacks the tar archive `archive`, compressed with gzip or not, into the directory `directory`,
-// which must not be there yet: it appears whole or not at all. When another caller made it
-// meanwhile, that one is kept and this one's work is dropped.
-int instance_unpack(const char *archive, const char *directory);
+
+// An image's files written into a directory (refactor/31-cli.md, section 2.1): the command line
+// reads the archive (core/util/archive.h) and gives its entries, one after the other, to the host,
+// which only makes them. The directory, `directory`, must not be there yet: the files go to a
+// directory beside it, and it appears whole, at instance_tree_commit, or not at all. A host never
+// follows a symbolic link while it writes, the archive's own included, so nothing an archive holds
+// is written outside the directory. Owners are not kept (the files are the caller's), nor are the
+// set-user-ID and set-group-ID bits, nor devices, which an instance makes for itself (/dev).
+typedef struct InstanceTree InstanceTree;
+// NULL, with why on stderr, when the directory beside it cannot be made.
+InstanceTree *instance_tree_begin(const char *directory);
+// The next entry. A file's contents follow through instance_tree_write, then
+// instance_tree_end_file. An entry that names what an earlier one made replaces it, as tar does.
+// Each returns 0, or INSTANCE_FAILED with why on stderr.
+int instance_tree_add(InstanceTree *tree, const TarEntry *entry);
+int instance_tree_write(InstanceTree *tree, const void *data, size_t size);
+int instance_tree_end_file(InstanceTree *tree);
+// Puts the directory in place and frees the tree, whatever it returns. When another caller made
+// the directory meanwhile, that one is kept and this one's work dropped: 0 all the same.
+int instance_tree_commit(InstanceTree *tree);
+// Drops what was written, and frees the tree.
+void instance_tree_abort(InstanceTree *tree);
 
 // What this host's instances can be started with (core/instance/run_spec.h). The command line
 // refuses what it rules out (run_spec_check) before instance_run is called.

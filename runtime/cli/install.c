@@ -5,6 +5,7 @@
 #include "environment.h"
 
 #include "core/instance/launch.h"
+#include "core/util/archive.h"
 #include "core/util/sha256.h"
 
 #include <stdio.h>
@@ -33,6 +34,45 @@ static int digest_matches(const char *path, const char *expected) {
     return !failed && !strcmp(text, expected);
 }
 
+// The archive's bytes, from a file.
+static long file_read(void *context, void *buffer, size_t capacity) {
+    FILE *file = context;
+    size_t got = fread(buffer, 1, capacity, file);
+    return got || !ferror(file) ? (long)got : -1;
+}
+
+// The archive's entries, made in the tree.
+static int tree_entry(void *tree, const TarEntry *entry) { return instance_tree_add(tree, entry); }
+static int tree_data(void *tree, const void *data, size_t size) { return instance_tree_write(tree, data, size); }
+static int tree_end(void *tree) { return instance_tree_end_file(tree); }
+
+// Unpacks the archive `path` (tar, plain or compressed with zstd or gzip) as the image at
+// `directory`, which appears whole or not at all.
+static int unpack(const char *path, const char *directory) {
+    FILE *file = fopen(path, "rb");
+    if (!file) {
+        fprintf(stderr, "vmia: cannot open %s\n", path);
+        return INSTANCE_FAILED;
+    }
+    InstanceTree *tree = instance_tree_begin(directory);
+    if (!tree) {
+        fclose(file);
+        return INSTANCE_FAILED;
+    }
+    ByteSource source = {file_read, file};
+    TarVisitor visitor = {tree_entry, tree_data, tree_end, tree};
+    char message[512];
+    int status = archive_read(&source, &visitor, message, sizeof(message));
+    fclose(file);
+    if (status) {
+        // The host said why already when it was the one that failed.
+        if (status < 0) fprintf(stderr, "vmia: cannot unpack %s: %s\n", path, message);
+        instance_tree_abort(tree);
+        return INSTANCE_FAILED;
+    }
+    return instance_tree_commit(tree);
+}
+
 // Fetches the pinned archive of `platform`, checks it, and unpacks it as the image.
 static int fetch_image(const DefaultEnvironment *environment, const char *platform) {
     const DefaultArchive *archive = default_environment_archive(platform);
@@ -47,7 +87,7 @@ static int fetch_image(const DefaultEnvironment *environment, const char *platfo
     }
     fprintf(stderr, "vmia: the default environment is not installed: fetching %s\n", archive->url);
     if (instance_make_directory(environment->downloads) || instance_fetch(archive->url, file)) return INSTANCE_FAILED;
-    int status = digest_matches(file, archive->sha256) ? instance_unpack(file, environment->root) : INSTANCE_FAILED;
+    int status = digest_matches(file, archive->sha256) ? unpack(file, environment->root) : INSTANCE_FAILED;
     remove(file);
     return status;
 }
@@ -71,5 +111,5 @@ int environment_import(const DefaultEnvironment *environment, const RunStrings *
         return INSTANCE_FAILED;
     }
     if (instance_make_directory(environment->image)) return INSTANCE_FAILED;
-    return instance_unpack(words->items[0], environment->root);
+    return unpack(words->items[0], environment->root);
 }

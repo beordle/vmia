@@ -33,7 +33,8 @@ set -- -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -UNDEBUG ${CFLAGS:-} 
 . "$runtime/tools/objects.sh"
 objects_init "$runtime"
 # Every file of core/ and abi/, on purpose not a target's: all of them must build.
-sources="$(find "$runtime/core" "$runtime/abi" -type f -name '*.c' | LC_ALL=C sort) $(runtime_sources "$runtime" host-linux)"
+# And the archive section (core/util/archive.h), whose zstd decoder lies outside core/: once each.
+sources="$({ find "$runtime/core" "$runtime/abi" -type f -name '*.c'; runtime_sources "$runtime" host-linux archive | tr ' ' '\n'; } | grep . | LC_ALL=C sort -u | tr '\n' ' ')"
 # shellcheck disable=SC2086 # one path per word; paths contain no spaces
 if ! objects=$(objects_compile "$out/obj" "$cc" "$@" -- $sources); then
     # shellcheck disable=SC2086
