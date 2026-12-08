@@ -7,8 +7,8 @@
 # below gives the paths changed since the merge base with CHECK_BASE (committed or not, and new
 # files), with one line that says which letters and for which paths; a path the table does not
 # know checks the development level. --all-quick is the development level: everything builds on
-# every host (A B C D G W), vmia.wasm builds and runs its guests in Node (V), the unit tests pass (E X), the Linux worker runs
-# its guests (L), and
+# every host (A B C D G W), vmia.wasm builds and runs its guests in Node (V) and in the browser
+# page (H), the unit tests pass (E X), the Linux worker runs its guests (L), and
 # the golden snapshots restore (R). --full adds the slow checks that run guests under wine (S N M)
 # and the external conformance suites (U), and it is the level for merging into the main branch;
 # CI runs one job --all-quick and one job S N M with wine.
@@ -38,6 +38,11 @@
 # V  vmia.wasm builds (tools/build_wasm.sh, zig; refactor/34-wasm.md, M2), with -Werror, and runs guest
 #    commands of VMIA_TEST_ROOTFS in Node through runtime/embed/js/ with the native answers
 #    (tests/wasm/run.sh); without Node (NODE, else node on PATH) or a root file system it only builds
+# H  the browser page (runtime/embed/web/; refactor/39-terminals.md, section 6): tools/build_web.sh
+#    makes its static directory from VMIA_TEST_ROOTFS, and headless Chromium, driven by Playwright,
+#    opens a login shell in it, cross-origin isolated and not, types, interrupts, pastes and resizes
+#    (tests/web/run.sh), and takes a screenshot (OUT_DIR/H/page.png). Skipped without Node,
+#    VMIA_TEST_ROOTFS, Playwright (PLAYWRIGHT, default: Node's global playwright) or its Chromium.
 # K  leak checks (tests/leak/run.sh): the Linux x86-64 worker built with LeakSanitizer runs L's guest
 #    programs, and every process it is checks its heap as it ends; fails on a leak. Needs an x86-64
 #    Linux host, zig as L, and LEAK_CC (default: clang) with a LeakSanitizer that survives a fork of
@@ -98,13 +103,13 @@
 #   VMIA_OBJECT_CACHE  the cache of objects (default: ~/.cache/vmia/objects; off turns it off)
 #   BUILD_JOBS how many compilations one build runs at once (default: the CPU count)
 #   JOBS       how many checks run at once (default: the CPU count; 1 runs them one by one). The
-#              build checks run first, then L, S, N, M and U, then R, then P alone; each verdict
+#              build checks run first, then L, S, N, M, H and U, then R, then P alone; each verdict
 #              line ends with its time
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-quick=ABCDEGVWXLR
-full=ABCDEGVWXLKSNMRU
+quick=ABCDEGHVWXLR
+full=ABCDEGHVWXLKSNMRU
 
 # What a changed path makes the default level check: the first pattern that matches it decides,
 # "*" being the development level (--all-quick) and "-" none. Patterns are the shell's, on paths
@@ -122,7 +127,7 @@ tests/elf-runtime/*                 -
 tests/perf/*                        -
 tests/apps/*                        -
 runtime/cli/command.*               E
-runtime/cli/embed.*                 V
+runtime/cli/embed.*                 VH
 runtime/cli/*                       -
 runtime/tools/macos-sdk-stubs/*     BG
 runtime/tools/wine_smoke.sh         S
@@ -142,18 +147,22 @@ runtime/host/linux/leak_check.*     ALK
 runtime/host/posix/*                ABEGLR
 runtime/host/linux/*                AELR
 runtime/host/darwin/*               BG
-runtime/host/wasm/*                 V
-runtime/tools/build_wasm.sh         V
-runtime/worker/wasm_*               V
-runtime/embed/*                     V
+runtime/host/wasm/*                 VH
+runtime/tools/build_wasm.sh         VH
+runtime/worker/wasm_*               VH
+runtime/embed/web/*                 H
+runtime/embed/*                     VH
+runtime/third_party/xterm/*         H
+runtime/tools/build_web.sh          H
 tests/wasm/*                        V
+tests/web/*                         H
 runtime/host/win32/snapshot*        CDWSRM
 runtime/host/win32/*                CDWS
 runtime/worker/linux_*              LR
 runtime/tools/build_linux.sh        LR
 runtime/tools/check_globals.sh      L
 runtime/tools/globals.txt           L
-runtime/tools/pack_rootfs.py        SMV
+runtime/tools/pack_rootfs.py        SMVH
 runtime/tools/build_windows.sh      CDNSRM
 runtime/worker/win32_*              CDWS
 runtime/worker/darwin_*             BG
@@ -471,6 +480,17 @@ check_V() {
     else
         sed 's/^/    /' "$out/V.log" | tail -n 30
         fail V "vmia.wasm"
+    fi
+}
+
+check_H() {
+    need_zig H || return 0
+    if ZIG="$zig" sh "$runtime/../tests/web/run.sh" "$out/H" >"$out/H.log" 2>&1; then
+        grep -E '^web: .*(skipped|screenshot)' "$out/H.log" | sed 's/^/    /' || :
+        pass H
+    else
+        sed 's/^/    /' "$out/H.log" | tail -n 30
+        fail H "browser page"
     fi
 }
 
@@ -813,8 +833,8 @@ report_stage() {
 started=$(now)
 run_stage A B G C D V E W X
 report_stage A B G C D V E W X
-run_stage L K S N M
-report_stage L K S N M
+run_stage L K S N M H
+report_stage L K S N M H
 run_stage R
 report_stage R
 run_stage P
