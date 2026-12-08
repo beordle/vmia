@@ -5,6 +5,12 @@
 // every table in it is a fixed array, so that the struct holds no pointers and maps at any
 // address in any process. Each limit, when reached, fails with the errno Linux gives when the
 // matching resource of its own runs out (refactor/12-fuse.md, "Capacities").
+//
+// The pools of bytes (pipes, AF_UNIX and loopback TCP data, the shadow engine's shared index) are
+// the host's to size, by what memory the instance costs it: host_instance_limits.h, found through
+// the include path (-I runtime/host/<name>), as host_sync_host.h is.
+
+#include "host_instance_limits.h"
 
 enum {
     // Message channels (core/instance/channel.h), one per FUSE connection: opening /dev/fuse beyond this
@@ -42,12 +48,14 @@ enum {
     KERNEL_UNIX_ENDPOINTS = 1024,
     // Messages queued in all of them: a send fails with ENOBUFS beyond.
     KERNEL_UNIX_MESSAGES = 8192,
-    // Their bytes, in chunks: 16 MiB. A send fails with ENOBUFS beyond (a stream's sends part).
+    // Their bytes, in chunks (16 MiB where the host has it). A send fails with ENOBUFS beyond (a
+    // stream's sends part).
     KERNEL_UNIX_CHUNK = 1024,
-    KERNEL_UNIX_CHUNKS = 16384,
-    // The bytes of the instance's loopback TCP (core/net/inet_local.h), a pool of their own: 64 MiB.
-    // A send beyond waits for room, as for a full receiver (refactor/38-loopback.md, section 2).
-    KERNEL_INET_CHUNKS = 65536,
+    KERNEL_UNIX_CHUNKS = HOST_UNIX_CHUNKS,
+    // The bytes of the instance's loopback TCP (core/net/inet_local.h), a pool of their own (64 MiB
+    // where the host has it). A send beyond waits for room, as for a full receiver
+    // (refactor/38-loopback.md, section 2).
+    KERNEL_INET_CHUNKS = HOST_INET_CHUNKS,
     // Files in flight (SCM_RIGHTS): a send fails with ENOBUFS beyond.
     KERNEL_UNIX_RIGHTS = 4096,
     // (socket, process) pairs: open file descriptions of a socket in each process that has one.
