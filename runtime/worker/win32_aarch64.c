@@ -148,6 +148,7 @@ static KernelTask *task_of_state(AArch64ThreadState *state) { return &((WinThrea
 
 static void fatal_signal(uint64_t guest_pc, uint64_t address, int signal, const char *reason) __attribute__((noreturn));
 static void fatal_signal(uint64_t guest_pc, uint64_t address, int signal, const char *reason) {
+    gdb_rsp_on_exit(signal); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
     fatal_stop(guest_pc, address, 128 + signal, reason);
 }
 
@@ -515,6 +516,7 @@ static void dump_stats_if_enabled(void) {
 // reports that it has ended.
 // Mirror: worker/win32_x86_64.c:exit_process
 static _Noreturn void exit_process(unsigned status) {
+    gdb_rsp_on_exit((int)(status & 0xff) << 8); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
     dump_stats_if_enabled();
     kernel_ptable_begin_exit(&win_engine.instance.local.processes, win_engine.process.pid);
     guest_fd_table_close_all(&win_engine.files);
@@ -803,7 +805,7 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     if (debug_options_set((const char *const *)options->debug, options->debugc, instance_debug_options))
         return reject("unknown debugging switch");
     if (options->instance == INVALID_HANDLE_VALUE || !options->broker) return reject("worker requires its instance");
-    linux_trace_set_mask(linux_trace_parse_env(options->trace));
+    linux_trace_set_mask(linux_trace_parse(options->trace));
     if (kernel_identity_setup(options->user, options->allow_setuid ? "1" : NULL))
         return reject("--user takes UID or UID:GID");
     const char *setting_error = windows_instance_configure(&win_engine.instance, options->egress, options->dns);

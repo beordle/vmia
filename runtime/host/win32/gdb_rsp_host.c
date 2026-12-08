@@ -73,6 +73,9 @@ void gdb_rsp_host_close_client(void) {
     }
 }
 
+// A Windows fork child is a host process of its own (host/win32/fork.h), which inherits no socket.
+void gdb_rsp_host_forget(void) { g_client_fd = g_listen_fd = INVALID_SOCKET; }
+
 _Noreturn void gdb_rsp_host_kill(void) {
     gdb_rsp_host_close_client();
     _Exit(0);

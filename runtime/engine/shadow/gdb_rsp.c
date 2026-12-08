@@ -2,6 +2,7 @@
 // Host TCP transport is provided by host/posix/gdb_rsp_host.c or host/win32/gdb_rsp_host.c.
 #include "gdb_rsp.h"
 #include "core/host_rsp.h"
+#include "core/host_sync.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -24,6 +25,12 @@ typedef enum {
 _Atomic int gdb_rsp_enabled;
 
 static struct {
+    // One thread talks to the debugger at a time: a thread that stops while another is stopped
+    // waits here, and the debugger sees its stop after the first goes on.
+    KernelMutex stop_lock;
+    int stop_lock_ready;
+    // A child of a fork (gdb_rsp_fork_child): the session is its parent's.
+    int forked;
     _Atomic int step_active;
     _Atomic int pending_fault;
     int no_ack;
@@ -210,7 +217,12 @@ static void format_stop_reply(char *out, size_t cap, int signal_num, int is_swbr
 int gdb_rsp_init(int port, const GuestMemory *memory, const GdbRspArchOps *arch,
                  GdbRspInvalidateFn invalidate_locked, void *engine, uint64_t page_size, int diagnostic_fd) {
     if (port <= 0 || port > 65535 || !arch) return -1;
+    if (g_rsp.forked) return -1;
     if (gdb_rsp_host_listen(port, diagnostic_fd) != 0) return -1;
+    if (!g_rsp.stop_lock_ready) {
+        kernel_mutex_init(&g_rsp.stop_lock);
+        g_rsp.stop_lock_ready = 1;
+    }
     g_rsp.no_ack = 0;
     g_rsp.memory = memory;
     g_rsp.arch = arch;
@@ -239,7 +251,18 @@ int gdb_rsp_parse_port(const char *text) {
     return end != text && !*end && port > 0 && port <= 65535 ? (int)port : -1;
 }
 
-int gdb_rsp_port(void) { return gdb_rsp_parse_port(debug_option("gdb")); }
+int gdb_rsp_port(void) { return g_rsp.forked ? 0 : gdb_rsp_parse_port(debug_option("gdb")); }
+
+void gdb_rsp_fork_child(void) {
+    g_rsp.forked = 1;
+    if (!gdb_rsp_active()) return;
+    // The parent's connection and socket are the parent's: this process lets go of its copies,
+    // and says nothing on them.
+    gdb_rsp_host_forget();
+    g_rsp.breakpoint_count = 0;
+    set_step_mode(VDEBUG_RUN, 0);
+    atomic_store_explicit(&gdb_rsp_enabled, 0, memory_order_release);
+}
 
 int gdb_rsp_step_active(void) {
     return atomic_load_explicit(&g_rsp.step_active, memory_order_acquire);
@@ -291,8 +314,17 @@ void gdb_rsp_after_enter_locked(void) {
     }
 }
 
+static void stop_locked(void *ctx, uint64_t *pc, int signal_num, int is_swbreak, int32_t tid);
+
 void gdb_rsp_stop_context(void *ctx, uint64_t *pc, int signal_num, int is_swbreak, int32_t tid) {
     if (!gdb_rsp_active() || !g_rsp.arch) return;
+    kernel_mutex_lock(&g_rsp.stop_lock);
+    // The session may have ended while this thread waited (the debugger detached).
+    if (gdb_rsp_active()) stop_locked(ctx, pc, signal_num, is_swbreak, tid);
+    kernel_mutex_unlock(&g_rsp.stop_lock);
+}
+
+static void stop_locked(void *ctx, uint64_t *pc, int signal_num, int is_swbreak, int32_t tid) {
     if (g_rsp.mode != VDEBUG_RUN) {
         uint64_t old_step_pc = g_rsp.step_pc;
         set_step_mode(VDEBUG_RUN, 0);
@@ -485,11 +517,17 @@ void gdb_rsp_stop_context(void *ctx, uint64_t *pc, int signal_num, int is_swbrea
 }
 
 void gdb_rsp_on_exit(int status) {
-    if (!gdb_rsp_active() || !gdb_rsp_host_connected()) return;
-    char reply[16];
-    snprintf(reply, sizeof(reply), "W%02x", (unsigned)(status & 0xff));
-    (void)send_packet(reply);
-    gdb_rsp_host_close_client();
+    if (!gdb_rsp_active()) return;
+    kernel_mutex_lock(&g_rsp.stop_lock);
+    if (gdb_rsp_host_connected()) {
+        char reply[16];
+        // Linux's wait status: W and the exit code, or X and the signal that ended it.
+        if ((status & 0x7f) == 0) snprintf(reply, sizeof(reply), "W%02x", (unsigned)((status >> 8) & 0xff));
+        else snprintf(reply, sizeof(reply), "X%02x", (unsigned)(status & 0x7f));
+        (void)send_packet(reply);
+        gdb_rsp_host_close_client();
+    }
+    kernel_mutex_unlock(&g_rsp.stop_lock);
 }
 
 void gdb_rsp_arm_fault(int linux_sig) {

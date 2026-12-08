@@ -257,7 +257,9 @@ int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char *
                              char **cursor, size_t *remaining, size_t *count);
 int64_t linux_clock_operation(const GuestMemory *memory, GuestOperation op, const uint64_t args[6],
                               int (*sample)(uint32_t clock, int resolution, int64_t value[2]));
-unsigned linux_trace_parse_env(const char *env_value);
+// The categories of a --trace setting ("all", or a list of fs, net, mem, proc, sig, sync, sys),
+// which the worker gives linux_trace_set_mask before any guest thread runs; no trace until then.
+unsigned linux_trace_parse(const char *setting);
 void linux_trace_set_mask(unsigned mask);
 unsigned linux_trace_mask(void);
 // The effective uid and gid of the thread whose system call runs now (core/task/sys_cred.h).

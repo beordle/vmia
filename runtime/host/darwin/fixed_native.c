@@ -324,7 +324,7 @@ const char *fixed_native_install(DarwinGuestSpace *space, const ElfImage *progra
     // The checkpoint reservation's guest addresses are the host's, and a fixed-address program's are
     // low, where macOS keeps its own memory; a guest window holds one at its own addresses.
     if (program->fixed && darwin_space_identity(space))
-        return "checkpoint requires a PIE guest, or a guest window (ELFRUN_WINDOW)";
+        return "checkpoint requires a PIE guest, or a guest window (--debug window)";
     uint64_t mask = page - 1;
     size_t count = program->region_count + interpreter->region_count;
     GuestRegion *regions = calloc(count + 2, sizeof(*regions));
@@ -745,6 +745,7 @@ static int64_t fn_clone_thread(DarwinThread *parent, uint64_t next_pc, const Ker
 // Ends the process as killed by Linux signal `signal`, as the host's default action does.
 static _Noreturn void terminate_by_signal(int signal) {
     report_stats();
+    gdb_rsp_on_exit(signal); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
     darwin_guest_process()->host->proc->default_action(signal);
     darwin_host_end(128 + signal);
 }
@@ -1100,7 +1101,7 @@ syscall_exit:
         if (result.exited == GUEST_EXIT_PROCESS && ends_alone(task->process))
             end_alone(state, (status & 0xff) << 8); // exit_group of a process that ends alone
         if (result.exited == GUEST_EXIT_PROCESS) {
-            gdb_rsp_on_exit(status);
+            gdb_rsp_on_exit((status & 0xff) << 8);
             darwin_guest_on_exit(status);
             report_stats();
             darwin_host_end(status);
@@ -1294,7 +1295,7 @@ static void release_code(void *address, size_t size) { munmap(address, size); }
 // ---- Shared translations (engine/shadow/aarch64.h, "Shared translations"; shadow_share.h) ---------
 //
 // Compiled only: nothing of it has run on a Mac. Opt in with ELFRUN_SHADOW_SHARE=1, in a guest window
-// (ELFRUN_WINDOW), as the instance's processes' engines would share their banks: this process makes
+// (--debug window), as the instance's processes' engines would share their banks: this process makes
 // them as its engine starts, and the engine's writes to them go through shadow_share.c. The engines
 // of other processes of the instance would get them by inheritance (a host fork keeps every mapping
 // of them) or as views (another engine of this process, darwin_shared_banks_view); neither is wired
@@ -1397,7 +1398,7 @@ static const ExecHooks hooks = {
     .copy_out = fixed_native_copy_out,
 };
 
-// The engine's host for `self`'s memory: a guest window's (ELFRUN_WINDOW; window_memory.h) code,
+// The engine's host for `self`'s memory: a guest window's (--debug window; window_memory.h) code,
 // threads' x27 and SP, and faults.
 static void init_host(FixedProcess *self) {
     self->host = shadow_host;
@@ -1438,11 +1439,9 @@ static int start_engine(DarwinGuestSpace *space, pthread_mutex_t *lock, int diag
     shadow_host.shared = generates_code ? shared_banks_start(space) : NULL;
     init_host(self);
     if (!(self->shadow = aarch64_shadow_init(&self->host))) return 125;
-    // macOS's launcher passes the debugger's port as ELFRUN_GDB until it takes a RunSpec; then this
-    // is gdb_rsp_port(), as on the other hosts (refactor/31-cli.md, section 3).
-    int gdb_port = gdb_rsp_parse_port(getenv("ELFRUN_GDB"));
+    int gdb_port = gdb_rsp_port();
     if (gdb_port < 0 || (gdb_port > 0 && aarch64_shadow_gdb_init(self->shadow, gdb_port, engine.diagnostic_fd) != 0)) {
-        dprintf(engine.diagnostic_fd, "vdebug: cannot serve a debugger on ELFRUN_GDB=%s\n", getenv("ELFRUN_GDB"));
+        dprintf(engine.diagnostic_fd, "vdebug: cannot serve a debugger on --debug gdb=%s\n", debug_option("gdb"));
         return 125;
     }
     exec_hooks_set(&space->memory, &hooks, self->shadow);

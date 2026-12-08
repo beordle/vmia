@@ -34,8 +34,8 @@
 #    arch/aarch64/ also runs on several emulated CPUs (zig builds it)
 # L  Linux x86-64 worker builds and runs guest programs (x86-64 Linux host; zig builds the guest
 #    programs), tools/globals.txt says whose each of its writable globals is
-#    (tools/check_globals.sh), and lldb debugs a guest through --debug gdb=PORT
-#    (tests/vdebug/run.sh; with VMIA_TEST_ROOTFS and lldb, else it says it skipped). Skipped on
+#    (tools/check_globals.sh), and gdb and lldb debug guests through --debug gdb=PORT
+#    (tests/vdebug/run.sh; with VMIA_TEST_ROOTFS and either, else it says it skipped). Skipped on
 #    other machines.
 # V  vmia.wasm builds (tools/build_wasm.sh, zig; refactor/34-wasm.md, M2), with -Werror, and runs guest
 #    commands of VMIA_TEST_ROOTFS in Node through runtime/embed/js/ with the native answers

@@ -89,7 +89,7 @@ same file restores in the Windows x64 worker (`runtime/refactor/11-snapshot.md`,
 | `-p HOST_PORT:GUEST_PORT` | publish a guest port on the host |
 | `--trace[=LIST]` | system call trace on stderr: all, or a list of `fs`, `net`, `mem`, `proc`, `sig`, `sync` |
 | `--debug KEY[=VALUE]` | a debugging switch; `--debug help` lists them |
-| `--debug gdb=PORT` | serve GDB/LLDB on 127.0.0.1:PORT; the guest waits before its first instruction (`lldb -o "gdb-remote 127.0.0.1:PORT"`; GDB itself does not attach to x86-64 yet, `runtime/refactor/40-vdebug.md`) |
+| `--debug gdb=PORT` | serve GDB/LLDB on 127.0.0.1:PORT; the guest waits before its first instruction (`gdb -ex "target remote 127.0.0.1:PORT"`, `lldb -o "gdb-remote 127.0.0.1:PORT"`; what is not there yet: `runtime/refactor/40-vdebug.md` section 4) |
 
 The only environment variable vmia reads for itself is `VMIA_HOME`, its state directory (default `~/.vmia`):
 the sockets of named instances and the translations kept between runs.
@@ -212,10 +212,11 @@ sh runtime/tools/check_build.sh --only H     # the browser page in headless Chro
 - **Settings come from the command line, never the environment.** The command line puts what
   the instance is into `RunSpec` (`core/instance/run_spec.h`); a debugging switch is
   `--debug KEY[=VALUE]`, declared in a table by the layer that reads it (`core/util/debug_options.h`)
-  and listed by the worker that assembles that layer. Do not add a `getenv` for a setting. Those
-  left are facts of the host (`HOME`, `TMPDIR`, the proxy variables `vmia` honours) or the
-  migration `runtime/refactor/31-cli.md` section 3 tracks (macOS's own launcher and its
-  `ELFRUN_*`, `worker/unmigrated_debug.h`), which only shrinks.
+  and listed by the worker that assembles that layer. Do not add a `getenv` for a setting. Every variable
+  still read is a line of `runtime/tools/environment_known.txt`, and check A fails on a read
+  without one: facts of the host (`HOME`, `TMPDIR`, the proxy variables `vmia` honours), and
+  macOS's own launcher and its `ELFRUN_*` until its step of `runtime/refactor/31-cli.md`
+  (section 3), which only shrink. The Linux, Windows and WebAssembly workers read none.
 - **A feature arrives with its check and its design.** Its test runs in a letter of
   `runtime/tools/check_build.sh` (and the script's table of scenarios names the letter for its
   paths); its design is a section of `runtime/refactor/`, with what is not done and what was not
