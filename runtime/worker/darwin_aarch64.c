@@ -58,17 +58,17 @@ static const DebugOptionInfo *const debug_tables[] = {window_debug_options, gdb_
 // (refactor/22-single-process.md, sections 13 and 14), off by default: the process's memory in one
 // (arch/window.h), as a host process that holds several guest processes keeps each; a linear one of
 // 4 GiB holds every access the guest makes (AARCH64_WINDOW_LINEAR_4G). Without one, a process that
-// can be checkpointed is in the checkpoint reservation, any other in the host's own memory. A window
-// is checkpointed as the reservation is: a snapshot records guest addresses, and restores in either
+// can be snapshotted is in the checkpoint reservation, any other in the host's own memory. A window
+// is snapshotted as the reservation is: a snapshot records guest addresses, and restores in either
 // where its mappings fit. NULL, or why the memory is not.
-static const char *start_memory(DarwinGuestSpace *space, const WindowSetting *window, int checkpoint) {
+static const char *start_memory(DarwinGuestSpace *space, const WindowSetting *window, int snapshots) {
     size_t page = guest_abi_aarch64.page_size;
     int error;
     switch (window->kind) {
     case WINDOW_SETTING_LINEAR: error = darwin_space_init_linear(space, page, window->bytes); break;
     case WINDOW_SETTING_CHUNKED: error = darwin_space_init_chunked(space, page, window->shift, window->bytes); break;
     default:
-        if (checkpoint < 0) darwin_space_init(space, page);
+        if (!snapshots) darwin_space_init(space, page);
         else if (darwin_space_init_reserved(space, page)) return "cannot reserve guest checkpoint memory";
         return NULL;
     }
@@ -78,13 +78,14 @@ static const char *start_memory(DarwinGuestSpace *space, const WindowSetting *wi
 // ---- Guest processes in this host process (refactor/22-single-process.md, section 15) ----------
 //
 // With a guest window, a fork makes the child in this host process (aarch64_guest_start_inprocess).
-// window-fork=host keeps the host's fork, for a comparison; a checkpointed or restored process forks
-// none in either way.
+// window-fork=host keeps the host's fork, for a comparison; so does a process that can be
+// snapshotted or was restored, whose children are processes of their own (a snapshot holds one
+// process, the one its control channel reaches).
 
 // Whether forks stay in this host process: with a guest window, unless window-fork=host, and not
-// for a process that can be checkpointed (it forks none) or is restored.
-static int inprocess_wanted(const DarwinGuestSpace *space, const WindowSetting *window, int checkpoint) {
-    return darwin_space_window(space) && checkpoint < 0 && !window->fork_host;
+// for a process that can be snapshotted.
+static int inprocess_wanted(const DarwinGuestSpace *space, const WindowSetting *window, int snapshots) {
+    return darwin_space_window(space) && !snapshots && !window->fork_host;
 }
 
 int main(void) {
@@ -103,13 +104,16 @@ int main(void) {
     if (fcntl(WORKER_BROKER_FD, F_GETFD) < 0 || fcntl(WORKER_LIFETIME_FD, F_GETFD) < 0)
         return report("worker requires its instance");
     execution.broker = WORKER_BROKER_FD;
-    int checkpoint = fcntl(WORKER_CHECKPOINT_FD, F_GETFD) < 0 ? -1 : WORKER_CHECKPOINT_FD;
+    // A process of a named instance answers its commands (process.h, WORKER_CONTROL_FD); one that
+    // can be snapshotted, or was restored, keeps to what a snapshot records.
+    int control = fcntl(WORKER_CONTROL_FD, F_GETFD) < 0 ? -1 : WORKER_CONTROL_FD;
     int restoring = spec.restore;
-    if (restoring && checkpoint < 0) return report("a restore without its snapshot");
-    if (checkpoint >= 0) darwin_guest_set_checkpointable();
+    if (restoring && fcntl(WORKER_RESTORE_FD, F_GETFD) < 0) return report("a restore without its snapshot");
+    int snapshots = control >= 0 || restoring;
+    if (snapshots) darwin_guest_set_checkpointable();
     WindowSetting window;
     const char *memory_error = window_setting_from_debug(&window);
-    if (!memory_error) memory_error = start_memory(&execution.space, &window, checkpoint);
+    if (!memory_error) memory_error = start_memory(&execution.space, &window, snapshots);
     if (memory_error) return report(memory_error);
     execution.trace = debug_option("shadow-trace") != NULL;
     execution.diagnostic_fd = STDERR_FILENO;
@@ -128,11 +132,12 @@ int main(void) {
                           &process_lock, restoring))
         return report("cannot initialize guest descriptors");
     darwin_worker_forget_egress(&spec);
-    if (!restoring && inprocess_wanted(&execution.space, &window, checkpoint))
+    if (!restoring && inprocess_wanted(&execution.space, &window, snapshots))
         aarch64_guest_start_inprocess(&execution.inprocess);
     if (restoring) {
         pthread_mutex_unlock(&process_lock);
-        return fixed_native_restore(&execution.space, &process_lock, execution.diagnostic_fd, execution.trace, checkpoint);
+        return fixed_native_restore(&execution.space, &process_lock, execution.diagnostic_fd, execution.trace, WORKER_RESTORE_FD,
+                                    control);
     }
     GuestAddress sp, entry;
     char message[256];
@@ -141,5 +146,5 @@ int main(void) {
                                                     &sp, &entry, message, sizeof(message));
     pthread_mutex_unlock(&process_lock);
     if (error) return report(error);
-    return fixed_native_run(&execution.space, sp, entry, &process_lock, execution.diagnostic_fd, execution.trace, checkpoint);
+    return fixed_native_run(&execution.space, sp, entry, &process_lock, execution.diagnostic_fd, execution.trace, control);
 }

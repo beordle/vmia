@@ -13,8 +13,8 @@ int worker_exit_status(int status) {
     return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 125;
 }
 
-int worker_spawn(pid_t *pid, const char *worker, int broker, int lifetime, int spec, int checkpoint,
-                 int checkpoint_control, const int streams[3]) {
+int worker_spawn(pid_t *pid, const char *worker, int broker, int lifetime, int spec, int restore, int control,
+                 const int streams[3]) {
     posix_spawnattr_t attributes;
     posix_spawn_file_actions_t actions;
     int error = posix_spawnattr_init(&attributes);
@@ -33,7 +33,7 @@ int worker_spawn(pid_t *pid, const char *worker, int broker, int lifetime, int s
     if (!error) error = posix_spawnattr_setpgroup(&attributes, 0);
     if (!error) error = posix_spawnattr_setflags(&attributes, flags);
     const int sources[WORKER_FIRST_FREE_FD] = {streams[0], streams[1], streams[2], broker, lifetime,
-                                              checkpoint, checkpoint_control, spec};
+                                              restore, control, spec};
     int copies[WORKER_FIRST_FREE_FD];
     for (int fd = 0; fd < WORKER_FIRST_FREE_FD; ++fd) copies[fd] = -1;
     for (int target = 0; !error && target < WORKER_FIRST_FREE_FD; ++target) {

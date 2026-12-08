@@ -21,6 +21,7 @@
 #include "../posix/host_events.h"
 #include "../../abi/guest_abi.h"
 #include "host/posix/errno_map.h"
+#include "host/posix/control.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
 #include "core/task/exec_hooks.h"
@@ -800,6 +801,14 @@ static int mount_file_systems(void) {
 
 static int checkpointable;
 
+// The control channel's service (darwin_guest_serve_control), below.
+static struct {
+    const DarwinSnapshotEngine *engine;
+    int fd;
+    KernelTask task; // the control thread's: a task of the process that is none of its threads
+} control_service = {.fd = -1};
+
+
 void darwin_guest_set_checkpointable(void) { checkpointable = 1; }
 
 int darwin_guest_checkpointable(void) { return checkpointable; }
@@ -966,6 +975,64 @@ int darwin_guest_checkpoint_restored(void) {
 
 void darwin_guest_checkpoint_rejected(void) {
     (void)job_call((JobRequest){.operation = JOB_CHECKPOINT_REJECTED}, -1, NULL);
+}
+
+// ---- The control channel (darwin_guest_serve_control) -------------------------------------------
+//
+// The supervisor answers at the instance's name and hands this worker, the instance's first
+// process, the commands only it can carry out (host/posix/control.h, posix_control_hand): a
+// snapshot stops the process, which the supervisor cannot do. One client at a time.
+
+static int control_take(void *host, int same_cpu, int (*emit)(void *context, const void *data, size_t size),
+                        void *context, char *message, size_t capacity) {
+    (void)host;
+    const DarwinSnapshotEngine *engine = control_service.engine;
+    MmSpace space = engine->memory(engine->context);
+    KernelSnapshotSave save = {.memory = &space, .cpu = engine->cpu, .isa = engine->isa, .same_cpu_only = same_cpu,
+                               .thread_state = engine->thread_state, .host = engine->context,
+                               .read_file_page = darwin_guest_read_page};
+    darwin_guest_checkpoint_save(&save);
+    control_service.task = (KernelTask){.process = save.process};
+    kernel_current = &control_service.task;
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, emit, context);
+    int error = kernel_snapshot_take(&control_service.task, &save, &writer);
+    snapshot_writer_release(&writer);
+    if (error) snprintf(message, capacity, "%s", save.message);
+    return error;
+}
+
+static void control_resume(void *host, int end) {
+    (void)host;
+    if (end) darwin_host_end(0);
+    kernel_snapshot_resume(&control_service.task);
+    kernel_current = NULL;
+    darwin_guest_checkpoint_rejected();
+}
+
+static void *serve_control(void *argument) {
+    (void)argument;
+    static const ControlHost host = {.take = control_take, .resume = control_resume};
+    for (;;) {
+        int client;
+        char line[CONTROL_LINE_BYTES];
+        if (posix_control_take(control_service.fd, &client, line)) break;
+        ControlStream stream = posix_control_stream(&client);
+        kernel_control_serve_command(&stream, line, &host);
+        close(client);
+    }
+    close(control_service.fd);
+    control_service.fd = -1;
+    return NULL;
+}
+
+int darwin_guest_serve_control(int control, const DarwinSnapshotEngine *engine) {
+    control_service.engine = engine;
+    control_service.fd = control;
+    pthread_t thread;
+    int error = darwin_guest_create_host_thread(&thread, serve_control, NULL);
+    if (!error) pthread_detach(thread);
+    return error;
 }
 
 // ---- Host children ------------------------------------------------------------------------------
@@ -1141,6 +1208,9 @@ static pid_t fork_host_child(sigset_t *mask) {
     if (!pid) {
         task.child_events = -1;
         while (task.host_children) forget_host_child(&task.host_children);
+        // The instance's commands are its first process's to answer, not a child's.
+        if (control_service.fd >= 0) close(control_service.fd);
+        control_service.fd = -1;
     } else {
         pthread_sigmask(SIG_SETMASK, mask, NULL);
     }
@@ -1934,7 +2004,6 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     case GUEST_MEMFD_CREATE: return memfd_create_guest(args[0], args[1]);
     case GUEST_BRK: return (int64_t)current()->brk;
     case GUEST_FORK: {
-        if (checkpointable) return -LINUX_ENOTSUP;
         // A copy of the process: core runs a vfork as one here (GuestHost.clone_fs_vfork).
         const uint64_t fork_flags = KERNEL_CLONE_PARENT_SETTID | KERNEL_CLONE_CHILD_SETTID |
                                     KERNEL_CLONE_CHILD_CLEARTID | KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID |
