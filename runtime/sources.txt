@@ -27,7 +27,7 @@ target darwin-x86_64-compat: macos-x86_64-compat
 # vmia.wasm (tools/build_wasm.sh): core/ with the WebAssembly host, the IR and its x86-64 front end
 # (refactor/37-ir.md), the worker that runs every guest process in one wasm instance, and the
 # command line an embedder steps (runtime/embed/js/; refactor/34-wasm.md, M2).
-target wasm32-x86_64-worker: core abi host-wasm abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode wasm-x86_64 cli cli-embed
+target wasm32-x86_64-worker: core abi host-wasm abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode aot-image aot-x86_64-wasm wasm-x86_64 cli cli-embed
 # tests/wasm/ir_diff.sh: the IR's WebAssembly back end against the interpreter, in Node.
 target wasm32-ir-tests: abi ir ir-x86_64 softfloat3 x86_64-decode wasm-test-support
 target linux-host-tests: core abi host-linux host-linux-services abi-x86_64
@@ -39,7 +39,7 @@ target arch-aarch64-guest-tests: arch-aarch64 arch-aarch64-threaded abi shadow-c
 # tests/leak: the fork probe of the leak checks' own instrument (tests/leak/fork_probe.c).
 target leak-check-probe: host-linux-leak-check
 # tools/aot_build.sh: translations made ahead of time, by every translator (refactor/39-aot.md).
-target aot-build: arch-aarch64 abi shadow-common shadow-aarch64-aot aot-build-tool
+target aot-build: arch-aarch64 abi shadow-common shadow-aarch64-aot ir ir-x86_64 softfloat3 x86_64-decode aot-x86_64-wasm aot-build-tool
 target arch-aarch64-engine-tests: arch-aarch64 arch-aarch64-threaded abi shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot engine-test-support
 # tests/cli: the command line's syntax with the parts of core/ it fills in, and no host.
 target cli-tests: cli cli-test-support
@@ -578,6 +578,16 @@ engine/shadow/aarch64.c
 # which links it with the translator alone.
 [shadow-aarch64-aot]
 engine/shadow/aarch64_aot.c
+
+# The image of translations made ahead of time (engine/shadow/share_aot.h), for a build without a
+# shadow engine (shadow-common has it): the WebAssembly worker reads images of modules.
+[aot-image]
+engine/shadow/share_aot.c
+
+# x86-64 made ahead of time into WebAssembly modules (engine/aot/ir_wasm.h): the build tool's
+# translator, and what the WebAssembly worker checks an image with.
+[aot-x86_64-wasm]
+engine/aot/ir_wasm.c
 
 # The build tool of translations made ahead of time (tools/aot_build.c, tools/aot_build.sh;
 # refactor/39-aot.md): a program of the machine that builds them.

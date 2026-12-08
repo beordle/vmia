@@ -328,6 +328,7 @@ static IrWasmContext *context;
 typedef struct {
     IrExit exit;
     unsigned blocks; // how many blocks ran
+    int fuel;        // left
 } Outcome;
 
 static int block_of(const IrBlock *const *blocks, unsigned count, uint64_t pc) {
@@ -348,9 +349,10 @@ static void run_interp(const IrBlock *const *blocks, unsigned count, unsigned fi
             out->exit.kind = IR_EXIT_JUMP;
             out->exit.pc = blocks[at]->pc;
             memcpy(state + blocks[at]->guest->pc_offset, &out->exit.pc, 8);
+            out->fuel = 0;
             return;
         }
-        --fuel;
+        out->fuel = --fuel;
         ++out->blocks;
         if (ir_interp_run(interp, blocks[at], state, &mem, &out->exit)) {
             fprintf(stderr, "the interpreter ran out of memory\n");
@@ -383,6 +385,7 @@ static void run_wasm(const IrBlock *const *blocks, unsigned count, unsigned firs
     memcpy(&pc, state + blocks[0]->guest->pc_offset, 8);
     ir_wasm_exit(context, pc, &out->exit);
     out->blocks = 0;
+    out->fuel = context->fuel;
     if (kind != out->exit.kind) {
         fprintf(stderr, "the block returned %u, its exit says %u\n", kind, out->exit.kind);
         out->exit.kind = 0xff;
@@ -440,6 +443,7 @@ static int compare(const IrBlock *const *blocks, unsigned count, const unsigned 
     if (a.exit.kind < 4) ++stats_exits[a.exit.kind];
     for (unsigned i = 0; i < count; ++i) stats_ops += blocks[i]->nops;
     const char *what = exit_differs(&a.exit, &b.exit);
+    if (!what && a.fuel != b.fuel) what = "fuel left";
     size_t at = 0;
     if (!what && memcmp(state_a, state_b, compared)) {
         while (state_a[at] == state_b[at]) ++at;

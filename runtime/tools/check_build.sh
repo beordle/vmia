@@ -139,6 +139,7 @@ runtime/arch/x86_64/*               CLRVX
 runtime/arch/aarch64/*              BDGX
 runtime/engine/*.h                  *
 runtime/engine/shadow/aarch64*      BDGX
+runtime/engine/aot/*                VX
 runtime/engine/*                    CLR
 runtime/host/linux/leak_check.*     ALK
 runtime/host/posix/*                ABEGLR
