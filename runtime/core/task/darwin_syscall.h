@@ -234,8 +234,8 @@ typedef struct {
     int abi_lock_ready;
 } DarwinAbiState;
 
+void kernel_darwin_abi_init(struct KernelProcess *process);
 void kernel_darwin_abi_lock(struct KernelProcess *process);
-int kernel_darwin_abi_trylock(struct KernelProcess *process);
 void kernel_darwin_abi_unlock(struct KernelProcess *process);
 void kernel_darwin_wait_unlock(struct KernelTask *task, const DarwinHost *darwin);
 void kernel_darwin_wait_lock(struct KernelTask *task, const DarwinHost *darwin);

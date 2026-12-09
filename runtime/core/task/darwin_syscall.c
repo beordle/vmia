@@ -6911,8 +6911,10 @@ static int64_t darwin_ulock(KernelTask *task, const DarwinHost *darwin,
         int64_t now = kernel_clock_monotonic_ns();
         int64_t until = timeout > (uint64_t)(INT64_MAX - now) ? INT64_MAX : now + (int64_t)timeout;
         KernelTimespec deadline = {.sec = until / 1000000000, .nsec = until % 1000000000};
+        kernel_darwin_wait_unlock(task, darwin);
         int result = darwin->futex_wait_until(task->process->memory, args[1], (uint32_t)args[2], &deadline,
                                              (uint32_t)kernel_gettid(task));
+        kernel_darwin_wait_lock(task, darwin);
         return result == -LINUX_EAGAIN ? 0 : result;
     }
     call.args[1] |= KERNEL_FUTEX_WAIT;
@@ -8432,16 +8434,18 @@ static void darwin_abi_lock_ensure(DarwinAbiState *state) {
     }
 }
 
+void kernel_darwin_abi_init(KernelProcess *process) {
+    DarwinAbiState *state = &process->darwin;
+    if (!state->abi_lock_ready) {
+        kernel_mutex_init_fair(&state->abi_lock);
+        state->abi_lock_ready = 1;
+    }
+}
+
 void kernel_darwin_abi_lock(KernelProcess *process) {
     DarwinAbiState *state = &process->darwin;
     darwin_abi_lock_ensure(state);
     kernel_mutex_lock(&state->abi_lock);
-}
-
-int kernel_darwin_abi_trylock(KernelProcess *process) {
-    DarwinAbiState *state = &process->darwin;
-    if (!state->abi_lock_ready) return 0;
-    return kernel_mutex_trylock(&state->abi_lock);
 }
 
 void kernel_darwin_abi_unlock(KernelProcess *process) {

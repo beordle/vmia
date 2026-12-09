@@ -842,6 +842,7 @@ int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, 
     task.broker = broker;
     task.engine = engine;
     kernel_locks_init(&root.process.locks);
+    kernel_darwin_abi_init(&root.process);
     // The worker attached its bootstrap thread before choosing the guest identity.
     if (current_thread) kernel_task_alone(&current_thread->task);
     for (size_t i = 0; i < 16; ++i)
