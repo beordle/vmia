@@ -96,11 +96,15 @@ def wrap_es_module_global(src: str) -> str:
 def build_worker_source(runtime: Path) -> str:
     wisp_proto_js = strip_es_module_syntax((runtime / "embed/wisp/protocol.mjs").read_text("utf-8"))
     wisp_client_js = strip_es_module_syntax((runtime / "embed/wisp/client.mjs").read_text("utf-8"))
+    keys_js = strip_es_module_syntax((runtime / "embed/web/keys.mjs").read_text("utf-8"))
+    screen_js = strip_es_module_syntax((runtime / "embed/web/screen.mjs").read_text("utf-8"))
+    desktop_js = strip_es_module_syntax((runtime / "embed/web/desktop.mjs").read_text("utf-8"))
     net_js = strip_es_module_syntax((runtime / "embed/js/net.mjs").read_text("utf-8"))
     vmia_js = strip_es_module_syntax((runtime / "embed/js/vmia.mjs").read_text("utf-8"))
     runner = r"""
 // Inline Blob Worker entry for VMIAHTML1 single-file distribution.
 let vmia = null;
+let desktop = null;
 
 async function fetchHttpRange(url, off, len) {
   const end = off + len - 1;
@@ -118,10 +122,58 @@ async function headHttpSize(url) {
   return { size: len, etag };
 }
 
+function makeSyncRangeReader(url, totalSize, blockBytes = 1048576, maxBlocks = 64) {
+  const cache = new Map();
+  const fetchBlock = (idx) => {
+    if (cache.has(idx)) {
+      const hit = cache.get(idx);
+      cache.delete(idx);
+      cache.set(idx, hit);
+      return hit;
+    }
+    const start = idx * blockBytes;
+    const end = Math.min(totalSize - 1, start + blockBytes - 1);
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', url, false);
+    xhr.responseType = 'arraybuffer';
+    xhr.setRequestHeader('Range', `bytes=${start}-${end}`);
+    xhr.send(null);
+    if (xhr.status !== 206 && xhr.status !== 200) throw new Error(`Range HTTP ${xhr.status} for ${url}`);
+    let buf = new Uint8Array(xhr.response);
+    if (xhr.status === 200 && buf.length > end - start + 1) buf = buf.subarray(start, end + 1);
+    if (cache.size >= maxBlocks) cache.delete(cache.keys().next().value);
+    cache.set(idx, buf);
+    return buf;
+  };
+  return (offset, length, dst) => {
+    let pos = Number(offset);
+    let rem = length;
+    let outOff = 0;
+    while (rem > 0) {
+      const idx = Math.floor(pos / blockBytes);
+      const inBlk = pos - idx * blockBytes;
+      const blk = fetchBlock(idx);
+      const take = Math.min(rem, blk.length - inBlk);
+      if (take <= 0) return -5;
+      dst.set(blk.subarray(inBlk, inBlk + take), outOff);
+      pos += take;
+      outOff += take;
+      rem -= take;
+    }
+    return 0;
+  };
+}
+
 self.onmessage = async ({ data }) => {
   if (data.type === 'input') { vmia?.input(data.bytes); return; }
   if (data.type === 'stdin') { vmia?.stdin(data.bytes); return; }
   if (data.type === 'resize') { vmia?.resize(data.cols, data.rows); return; }
+  if (data.type === 'pointer' || data.type === 'leave' || data.type === 'button' ||
+      data.type === 'wheel' || data.type === 'key' || data.type === 'screen') {
+    desktop?.input(data);
+    if (data.type === 'screen') vmia?.screen(data.width, data.height);
+    return;
+  }
   if (data.type === 'snapshot') {
     const snap = vmia?.snapshot();
     if (snap) self.postMessage({ type: 'snapshot', bytes: snap }, [snap.buffer]);
@@ -135,26 +187,48 @@ self.onmessage = async ({ data }) => {
     const mod = await WebAssembly.compile(data.wasmBytes);
 
     let rootfsBytes = data.rootfsBytes ? new Uint8Array(data.rootfsBytes) : null;
+    let lazyRootfsSize = 0;
     if (!rootfsBytes && data.rootfsUrl) {
-      self.postMessage({ type: 'status', text: `Fetching rootfs from ${data.rootfsUrl}...` });
-      const r = await fetch(data.rootfsUrl);
-      if (!r.ok) throw new Error(`rootfs fetch HTTP ${r.status}`);
-      rootfsBytes = new Uint8Array(await r.arrayBuffer());
+      self.postMessage({ type: 'status', text: `Probing lazy rootfs ${data.rootfsUrl}...` });
+      const info = await headHttpSize(data.rootfsUrl);
+      lazyRootfsSize = info.size;
     }
-    if (!rootfsBytes) throw new Error('no embedded rootfs or --rootfs-url provided');
+    if (!rootfsBytes && !lazyRootfsSize) throw new Error('no embedded rootfs or --rootfs-url provided');
 
     const wisp = data.wisp || '';
     const network = wisp ? new WispNetwork() : undefined;
+    let screen = null;
+    if (data.gui && data.canvas) {
+      screen = await createScreen(data.canvas, data.prefer);
+      const proxy = new Proxy({}, { get: (_, name) => (...args) => vmia[name](...args) });
+      desktop = new Desktop(screen, proxy, undefined);
+    }
     vmia = await Vmia.load(mod, {
       stdout: bytes => self.postMessage({ type: 'output', bytes }),
       stderr: bytes => self.postMessage({ type: 'output', bytes }),
       network,
+      display: desktop || undefined,
     });
-    vmia.image('alpine', rootfsBytes);
+    if (rootfsBytes) {
+      vmia.image('alpine', rootfsBytes);
+    } else {
+      vmia.imageSource('alpine', lazyRootfsSize, makeSyncRangeReader(data.rootfsUrl, lazyRootfsSize));
+    }
     const dt = Math.round(performance.now() - t0);
+    const rootfsTag = lazyRootfsSize ? `, lazyRootfs=${(lazyRootfsSize / 1048576).toFixed(0)}MiB` : '';
     const netTag = wisp ? `, net=${wisp}` : ', offline';
 
-    if (data.snapBytes || data.snapUrl) {
+    if (data.gui && desktop) {
+      desktop.input({ type: 'screen', width: data.width, height: data.height, ratio: data.ratio });
+      vmia.screen(data.width, data.height);
+      const guiCmd = data.gui.length ? data.gui : ['/usr/bin/weston', '--backend=wayland', '--renderer=pixman', '--fullscreen'];
+      self.postMessage({ type: 'ready', mode: 'gui', text: `Desktop (${screen.kind}) in ${dt} ms (Blob Worker${rootfsTag}${netTag})` });
+      const args = ['run', '--gui', '-w', '/root'];
+      if (wisp) args.push('--egress', wisp);
+      args.push('alpine', ...guiCmd);
+      const code = await vmia.run(args);
+      self.postMessage({ type: 'exit', code });
+    } else if (data.snapBytes || data.snapUrl) {
       if (data.snapBytes) {
         const snap = new Uint8Array(data.snapBytes);
         vmia.snapshotSource(snap.length, (off, len, dst) => {
@@ -180,7 +254,7 @@ self.onmessage = async ({ data }) => {
         });
       }
       const modeTag = data.snapBytes ? 'snapshot' : 'lazy COS snapshot';
-      self.postMessage({ type: 'ready', mode: 'restore', text: `Ready (${modeTag}) in ${dt} ms (Blob Worker${netTag})` });
+      self.postMessage({ type: 'ready', mode: 'restore', text: `Ready (${modeTag}) in ${dt} ms (Blob Worker${rootfsTag}${netTag})` });
       const args = ['restore', '--lazy', '--root', 'alpine', '--remap', '/tmp'];
       if (wisp) args.push('--egress', wisp);
       args.push('/snap');
@@ -188,7 +262,7 @@ self.onmessage = async ({ data }) => {
       self.postMessage({ type: 'exit', code });
     } else {
       const cmd = data.cmd && data.cmd.length ? data.cmd : ['/bin/sh', '-l'];
-      self.postMessage({ type: 'ready', mode: 'run', text: `Ready in ${dt} ms (Blob Worker, COOP=${self.crossOriginIsolated ? 'on' : 'off'}${netTag})` });
+      self.postMessage({ type: 'ready', mode: 'run', text: `Ready in ${dt} ms (Blob Worker, COOP=${self.crossOriginIsolated ? 'on' : 'off'}${rootfsTag}${netTag})` });
       const args = ['run', '-w', '/root'];
       if (wisp) args.push('--egress', wisp);
       args.push('alpine', ...cmd);
@@ -204,6 +278,9 @@ self.onmessage = async ({ data }) => {
 """
     return (
         f"const {{ WispNetwork }} = (() => {{\n{wisp_proto_js}\n{wisp_client_js}\nreturn {{ WispNetwork }};\n}})();\n"
+        f"const {{ evdevKey }} = (() => {{\n{keys_js}\nreturn {{ evdevKey }};\n}})();\n"
+        f"const {{ createScreen }} = (() => {{\n{screen_js}\nreturn {{ createScreen }};\n}})();\n"
+        f"const {{ Desktop }} = (() => {{\n{desktop_js}\nreturn {{ Desktop }};\n}})();\n"
         f"const {{ netImports }} = (() => {{\n{net_js}\nreturn {{ netImports }};\n}})();\n"
         f"{vmia_js}\n{runner}"
     )
@@ -241,6 +318,9 @@ html,body{{margin:0;height:100%;background:#101010;color:#d4d4d4;font:13px/1.4 u
 button{{background:#2d2d2d;color:#e0e0e0;border:1px solid #444;border-radius:4px;padding:3px 10px;cursor:pointer;font:inherit}}
 button:hover{{background:#3c3c3c}}
 #terminal{{flex:1;min-height:0;padding:4px;position:relative}}
+#screen{{display:none;flex:1;width:100%;min-height:0;background:#000;outline:none}}
+body.desktop #screen{{display:block}}
+body.desktop #terminal{{flex:0 0 140px;border-top:1px solid #2d2d2d}}
 body.dragover #terminal::after{{content:'Drop .snap file to restore immediately';position:absolute;inset:8px;border:2px dashed #4ec9b0;background:rgba(16,16,16,0.88);color:#4ec9b0;display:flex;align-items:center;justify-content:center;font-size:16px;pointer-events:none;z-index:10}}
 </style>
 </head>
@@ -253,6 +333,7 @@ body.dragover #terminal::after{{content:'Drop .snap file to restore immediately'
   <button id="snapBtn" title="Save live process memory snapshot (.snap)">Snapshot</button>
   <input id="snapFile" type="file" accept=".snap,application/octet-stream" hidden>
 </div>
+<canvas id="screen" tabindex="0"></canvas>
 <div id="terminal"></div>
 <script>
 {xterm_js}
@@ -266,6 +347,11 @@ body.dragover #terminal::after{{content:'Drop .snap file to restore immediately'
   let wispUrl = query.get('wisp') === 'off' ? '' : (query.get('wisp') || CFG.wisp || '');
   const rootfsUrl = query.get('rootfs') || CFG.rootfsUrl || '';
   const snapUrl = query.get('snap') || query.get('restore') || CFG.snapUrl || '';
+  const guiCmd = query.has('gui')
+    ? (query.get('gui') || '/usr/local/bin/vmia-desktop').split(' ').filter(Boolean)
+    : null;
+  const screenEl = document.getElementById('screen');
+  let canvasTransferred = false;
 
   const statusEl = document.getElementById('status');
   const snapBtn = document.getElementById('snapBtn');
@@ -374,7 +460,7 @@ body.dragover #terminal::after{{content:'Drop .snap file to restore immediately'
     const transfers = [wasmCopy];
     if (rootfsCopy) transfers.push(rootfsCopy);
     if (snapCopy) transfers.push(snapCopy);
-    worker.postMessage({{
+    const startMsg = {{
       type: 'start',
       wasmBytes: wasmCopy,
       rootfsBytes: rootfsCopy,
@@ -385,7 +471,43 @@ body.dragover #terminal::after{{content:'Drop .snap file to restore immediately'
       wisp: wispUrl,
       cols: term.cols,
       rows: term.rows,
-    }}, transfers);
+    }};
+    if (guiCmd && !overrideSnapBytes && !overrideSnapUrl && !canvasTransferred && screenEl.transferControlToOffscreen) {{
+      document.body.classList.add('desktop');
+      term.options.convertEol = true;
+      fit.fit();
+      const ratio = devicePixelRatio || 1;
+      const w = Math.max(1, Math.round(screenEl.clientWidth));
+      const h = Math.max(1, Math.round(screenEl.clientHeight));
+      const offscreen = screenEl.transferControlToOffscreen();
+      offscreen.width = Math.round(w * ratio);
+      offscreen.height = Math.round(h * ratio);
+      canvasTransferred = true;
+      startMsg.gui = guiCmd;
+      startMsg.canvas = offscreen;
+      startMsg.width = w;
+      startMsg.height = h;
+      startMsg.ratio = ratio;
+      startMsg.prefer = query.get('screen') ? [query.get('screen'), 'webgpu', 'webgl2', '2d'] : undefined;
+      transfers.push(offscreen);
+      new ResizeObserver(() => activeWorker?.postMessage({{
+        type: 'screen',
+        width: Math.max(1, Math.round(screenEl.clientWidth)),
+        height: Math.max(1, Math.round(screenEl.clientHeight)),
+        ratio: devicePixelRatio || 1,
+      }})).observe(screenEl);
+      const at = ev => {{ const r = screenEl.getBoundingClientRect(); return {{ x: ev.clientX - r.left, y: ev.clientY - r.top }}; }};
+      screenEl.onpointermove = ev => activeWorker?.postMessage({{ type: 'pointer', ...at(ev) }});
+      screenEl.onpointerleave = () => activeWorker?.postMessage({{ type: 'leave' }});
+      screenEl.onpointerdown = ev => {{ screenEl.focus(); screenEl.setPointerCapture(ev.pointerId); activeWorker?.postMessage({{ type: 'pointer', ...at(ev) }}); activeWorker?.postMessage({{ type: 'button', button: ev.button, pressed: true }}); }};
+      screenEl.onpointerup = ev => activeWorker?.postMessage({{ type: 'button', button: ev.button, pressed: false }});
+      screenEl.oncontextmenu = ev => ev.preventDefault();
+      screenEl.addEventListener('wheel', ev => {{ ev.preventDefault(); const u = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? screenEl.clientHeight : 1; activeWorker?.postMessage({{ type: 'wheel', dx: ev.deltaX * u, dy: ev.deltaY * u }}); }}, {{ passive: false }});
+      const sendKey = pressed => ev => {{ ev.preventDefault(); activeWorker?.postMessage({{ type: 'key', code: ev.code, pressed, shift: ev.shiftKey, ctrl: ev.ctrlKey, alt: ev.altKey, meta: ev.metaKey, capsLock: ev.getModifierState('CapsLock') }}); }};
+      screenEl.onkeydown = sendKey(true);
+      screenEl.onkeyup = sendKey(false);
+    }}
+    worker.postMessage(startMsg, transfers);
   }}
 
   async function startMainThreadFallback(overrideSnapBytes) {{
