@@ -1848,6 +1848,9 @@ typedef struct {
     KernelTask *control_task;
     Instance *inst;
     KernelSnapshotCoord *coord;
+    WorkerProcess *inproc[SNAPSHOT_SESSION_LIMIT];
+    KernelTask inproc_ctrl[SNAPSHOT_SESSION_LIMIT];
+    unsigned inproc_count;
     int same_cpu;
 } LinuxSessionSaveCtx;
 
@@ -1855,8 +1858,9 @@ static int linux_capture_member_cb(void *host, unsigned index, uint32_t pid, Sna
                                    SnapshotBuffer *out_buf, char *err_msg, size_t err_cap) {
     (void)pid;
     LinuxSessionSaveCtx *ctx = host;
-    if (index == 0) {
-        WorkerProcess *self = ctx->leader;
+    if (index == 0 || ctx->inproc_count > 1) {
+        WorkerProcess *self = ctx->inproc_count > 1 ? ctx->inproc[index] : ctx->leader;
+        KernelTask *ctrl = ctx->inproc_count > 1 ? &ctx->inproc_ctrl[index] : ctx->control_task;
         MmSpace space = linux_memory_view(&self->space);
         KernelSnapshotSave save = {
             .process = &self->process, .files = &self->kernel_files, .memory = &space,
@@ -1868,10 +1872,10 @@ static int linux_capture_member_cb(void *host, unsigned index, uint32_t pid, Sna
             .compress_blocks = 1};
         SnapshotWriter writer;
         snapshot_writer_init(&writer, snapshot_collect, out_buf);
-        int err = kernel_snapshot_capture(ctx->control_task, &save, &writer);
+        int err = kernel_snapshot_capture(ctrl, &save, &writer);
         snapshot_writer_release(&writer);
         if (err) {
-            snprintf(err_msg, err_cap, "%s", save.message[0] ? save.message : "leader capture failed");
+            snprintf(err_msg, err_cap, "%s", save.message[0] ? save.message : "member capture failed");
             free(out_buf->data);
             *out_buf = (SnapshotBuffer){0};
         }
@@ -2040,11 +2044,33 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
         snprintf(message, capacity, "unplug the camera before taking a snapshot");
         return -LINUX_EBUSY;
     }
-    int32_t other = worker.multi ? kernel_process_set_other(&worker.inprocess_storage.set, &self->process) : 0;
-    if (other) {
-        snprintf(message, capacity, "the instance has another process (pid %d): --debug window snapshots one process",
-                 (int)other);
-        return -LINUX_EBUSY;
+    if (worker.multi) {
+        LinuxSessionSaveCtx ctx = {.leader = self, .control_task = control_task, .same_cpu = same_cpu};
+        uint32_t pids[SNAPSHOT_SESSION_LIMIT] = {0};
+        ctx.inproc[0] = self;
+        ctx.inproc_ctrl[0] = *control_task;
+        pids[0] = (uint32_t)self->process.pid;
+        ctx.inproc_count = 1;
+        for (KernelProcess *kp = worker.inprocess_storage.set.first; kp; kp = kp->set_next) {
+            if (kp == &self->process || !kp->tasks) continue;
+            if (ctx.inproc_count >= SNAPSHOT_SESSION_LIMIT) {
+                snprintf(message, capacity, "the instance has more than %u live processes",
+                         (unsigned)SNAPSHOT_SESSION_LIMIT);
+                return -LINUX_ENOSPC;
+            }
+            ctx.inproc[ctx.inproc_count] = worker_process(kp);
+            ctx.inproc_ctrl[ctx.inproc_count] = (KernelTask){.process = kp};
+            pids[ctx.inproc_count++] = (uint32_t)kp->pid;
+        }
+        for (unsigned i = 0; i < ctx.inproc_count; ++i) {
+            kernel_snapshot_freeze(&ctx.inproc_ctrl[i]);
+            kernel_signal_receive_children(processes(), &ctx.inproc[i]->process, NULL);
+        }
+        *control_task = ctx.inproc_ctrl[0];
+        const KernelSnapshotSessionSaveOps ops = {.capture_member = linux_capture_member_cb};
+        int err = kernel_snapshot_session_save(emit, context, pids, ctx.inproc_count, &ops, &ctx, message, capacity);
+        for (unsigned i = 1; i < ctx.inproc_count; ++i) kernel_snapshot_resume(&ctx.inproc_ctrl[i]);
+        return err;
     }
 
     Instance *inst = self->process.instance;
