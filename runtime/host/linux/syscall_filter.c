@@ -91,6 +91,83 @@ static int emit_allow_bst(struct sock_filter *out, size_t cap, size_t *pos, cons
     return emit_allow_bst(out, cap, pos, ranges, mid, hi);
 }
 
+static int install_allowlist(uint32_t *allowed, size_t allowed_count) {
+    // Sort and deduplicate `allowed` for binary-search BPF emission.
+    for (size_t i = 1; i < allowed_count; ++i) {
+        uint32_t v = allowed[i];
+        size_t j = i;
+        while (j > 0 && allowed[j - 1] > v) {
+            allowed[j] = allowed[j - 1];
+            --j;
+        }
+        allowed[j] = v;
+    }
+    SyscallRange ranges[256];
+    size_t rcount = 0;
+    for (size_t i = 0; i < allowed_count; ++i) {
+        if (rcount && allowed[i] <= ranges[rcount - 1].hi + 1) {
+            if (allowed[i] > ranges[rcount - 1].hi) ranges[rcount - 1].hi = allowed[i];
+        } else {
+            ranges[rcount++] = (SyscallRange){allowed[i], allowed[i]};
+        }
+    }
+
+    enum { MAX_FILTER = 512 };
+    struct sock_filter filter[MAX_FILTER];
+    size_t n = 0;
+
+    // 1. Architecture check (and x32 rejection on x86-64).
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch));
+#if defined(__aarch64__)
+    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 1, 0);
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+#else
+    // int 0x80 and sysenter enter the kernel with AUDIT_ARCH_I386.
+    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0);
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+    // The x32 ABI's numbers have AUDIT_ARCH_X86_64 too.
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, __X32_SYSCALL_BIT, 0, 1);
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+    // 2. Optional (--debug shadow-hybrid): trap any syscall executed below MM_ARENA_END
+    // (guest native pages) as SIGSYS before applying the host-domain allowlist.
+    if (debug_option("shadow-hybrid")) {
+        filter[n++] =
+            (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer) + 4);
+        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, (uint32_t)(MM_ARENA_END >> 32), 1, 0);
+        filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+    }
+#endif
+    // 3. Host-domain binary-search allowlist (default KILL). Return ENOSYS for clone3 so glibc
+    // builds (CC=cc) cleanly fall back to clone without allowing clone3.
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+#ifdef SYS_clone3
+    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone3, 0, 1);
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS);
+#endif
+    if (emit_allow_bst(filter, MAX_FILTER, &n, ranges, 0, rcount - 1)) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+
+    struct sock_fprog program = {.len = (unsigned short)n, .filter = filter};
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) return -1;
+    long result = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &program);
+    if (result > 0) {
+        errno = EAGAIN;
+        return -1;
+    }
+    if (!result) return 0;
+    int error = errno;
+    if (rosetta_has_no_seccomp(error)) {
+        fputs("vmia: Rosetta does not support seccomp, running without the worker's system call filter\n",
+              stderr);
+        return 0;
+    }
+    errno = error;
+    return -1;
+}
+
 int linux_syscall_filter_install(void) {
     if (debug_option("no-seccomp")) return 0;
     // Strict host-domain syscall allowlist (default SECCOMP_RET_KILL_PROCESS) for Linux 3.5+
@@ -210,6 +287,9 @@ int linux_syscall_filter_install(void) {
 #endif
 #ifdef SYS_prctl
         SYS_prctl,
+#endif
+#ifdef SYS_seccomp
+        SYS_seccomp,
 #endif
 #ifdef SYS_prlimit64
         SYS_prlimit64,
@@ -720,81 +800,485 @@ int linux_syscall_filter_install(void) {
         SYS_getsockopt,
 #endif
     };
-    size_t allowed_count = sizeof(allowed) / sizeof(allowed[0]);
-    // Sort and deduplicate `allowed` for binary-search BPF emission.
-    for (size_t i = 1; i < allowed_count; ++i) {
-        uint32_t v = allowed[i];
-        size_t j = i;
-        while (j > 0 && allowed[j - 1] > v) {
-            allowed[j] = allowed[j - 1];
-            --j;
-        }
-        allowed[j] = v;
-    }
-    SyscallRange ranges[256];
-    size_t rcount = 0;
-    for (size_t i = 0; i < allowed_count; ++i) {
-        if (rcount && allowed[i] <= ranges[rcount - 1].hi + 1) {
-            if (allowed[i] > ranges[rcount - 1].hi) ranges[rcount - 1].hi = allowed[i];
-        } else {
-            ranges[rcount++] = (SyscallRange){allowed[i], allowed[i]};
-        }
-    }
+    return install_allowlist(allowed, sizeof(allowed) / sizeof(allowed[0]));
+}
 
-    enum { MAX_FILTER = 512 };
-    struct sock_filter filter[MAX_FILTER];
-    size_t n = 0;
-
-    // 1. Architecture check (and x32 rejection on x86-64).
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch));
-#if defined(__aarch64__)
-    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 1, 0);
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
-#else
-    // int 0x80 and sysenter enter the kernel with AUDIT_ARCH_I386.
-    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0);
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
-    // The x32 ABI's numbers have AUDIT_ARCH_X86_64 too.
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
-    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, __X32_SYSCALL_BIT, 0, 1);
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
-    // 2. Optional (--debug shadow-hybrid): trap any syscall executed below MM_ARENA_END
-    // (guest native pages) as SIGSYS before applying the host-domain allowlist.
-    if (debug_option("shadow-hybrid")) {
-        filter[n++] =
-            (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer) + 4);
-        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, (uint32_t)(MM_ARENA_END >> 32), 1, 0);
-        filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
-    }
+int linux_syscall_filter_install_worker_cage(void) {
+    if (debug_option("no-seccomp")) return 0;
+    // Minimal pure-compute + already-open-fd allowlist for a caged worker (refactor/45-sandbox.md,
+    // Phase 2). ALL path-taking filesystem syscalls (open/openat/openat2/stat/unlinkat/renameat2/...)
+    // and socket(2) are REMOVED and killed immediately with SECCOMP_RET_KILL_PROCESS.
+    uint32_t allowed[] = {
+        // Process / thread lifecycle, sync, scheduling, signals
+#ifdef SYS_clone
+        SYS_clone,
 #endif
-    // 3. Host-domain binary-search allowlist (default KILL). Return ENOSYS for clone3 so glibc
-    // builds (CC=cc) cleanly fall back to clone without allowing clone3.
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
-#ifdef SYS_clone3
-    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone3, 0, 1);
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS);
+#ifdef SYS_fork
+        SYS_fork,
 #endif
-    if (emit_allow_bst(filter, MAX_FILTER, &n, ranges, 0, rcount - 1)) {
-        errno = EOVERFLOW;
-        return -1;
-    }
-
-    struct sock_fprog program = {.len = (unsigned short)n, .filter = filter};
-    // Without CAP_SYS_ADMIN a filter needs no_new_privs, which changes nothing for the worker: it
-    // never executes a host program (a guest execve replaces the guest program in this worker).
-    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) return -1;
-    long result = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &program);
-    if (result > 0) { // the id of a thread that could not take the filter
-        errno = EAGAIN;
-        return -1;
-    }
-    if (!result) return 0;
-    int error = errno;
-    if (rosetta_has_no_seccomp(error)) {
-        fputs("vmia: Rosetta does not support seccomp, running without the worker's system call filter\n",
-              stderr);
-        return 0;
-    }
-    errno = error;
-    return -1;
+#ifdef SYS_vfork
+        SYS_vfork,
+#endif
+#ifdef SYS_exit
+        SYS_exit,
+#endif
+#ifdef SYS_exit_group
+        SYS_exit_group,
+#endif
+#ifdef SYS_wait4
+        SYS_wait4,
+#endif
+#ifdef SYS_waitid
+        SYS_waitid,
+#endif
+#ifdef SYS_getpid
+        SYS_getpid,
+#endif
+#ifdef SYS_getppid
+        SYS_getppid,
+#endif
+#ifdef SYS_gettid
+        SYS_gettid,
+#endif
+#ifdef SYS_getuid
+        SYS_getuid,
+#endif
+#ifdef SYS_geteuid
+        SYS_geteuid,
+#endif
+#ifdef SYS_getgid
+        SYS_getgid,
+#endif
+#ifdef SYS_getegid
+        SYS_getegid,
+#endif
+#ifdef SYS_getgroups
+        SYS_getgroups,
+#endif
+#ifdef SYS_getpgid
+        SYS_getpgid,
+#endif
+#ifdef SYS_getpgrp
+        SYS_getpgrp,
+#endif
+#ifdef SYS_getsid
+        SYS_getsid,
+#endif
+#ifdef SYS_setpgid
+        SYS_setpgid,
+#endif
+#ifdef SYS_setsid
+        SYS_setsid,
+#endif
+#ifdef SYS_set_tid_address
+        SYS_set_tid_address,
+#endif
+#ifdef SYS_set_robust_list
+        SYS_set_robust_list,
+#endif
+#ifdef SYS_futex
+        SYS_futex,
+#endif
+#ifdef SYS_rseq
+        SYS_rseq,
+#endif
+#ifdef SYS_membarrier
+        SYS_membarrier,
+#endif
+#ifdef SYS_sched_yield
+        SYS_sched_yield,
+#endif
+#ifdef SYS_sched_getaffinity
+        SYS_sched_getaffinity,
+#endif
+#ifdef SYS_sched_setaffinity
+        SYS_sched_setaffinity,
+#endif
+#ifdef SYS_sched_getparam
+        SYS_sched_getparam,
+#endif
+#ifdef SYS_sched_setparam
+        SYS_sched_setparam,
+#endif
+#ifdef SYS_sched_getscheduler
+        SYS_sched_getscheduler,
+#endif
+#ifdef SYS_sched_setscheduler
+        SYS_sched_setscheduler,
+#endif
+#ifdef SYS_sched_get_priority_max
+        SYS_sched_get_priority_max,
+#endif
+#ifdef SYS_sched_get_priority_min
+        SYS_sched_get_priority_min,
+#endif
+#ifdef SYS_getpriority
+        SYS_getpriority,
+#endif
+#ifdef SYS_setpriority
+        SYS_setpriority,
+#endif
+#ifdef SYS_prctl
+        SYS_prctl,
+#endif
+#ifdef SYS_seccomp
+        SYS_seccomp,
+#endif
+#ifdef SYS_prlimit64
+        SYS_prlimit64,
+#endif
+#ifdef SYS_getrlimit
+        SYS_getrlimit,
+#endif
+#ifdef SYS_setrlimit
+        SYS_setrlimit,
+#endif
+#ifdef SYS_getrusage
+        SYS_getrusage,
+#endif
+#ifdef SYS_arch_prctl
+        SYS_arch_prctl,
+#endif
+#ifdef SYS_rt_sigaction
+        SYS_rt_sigaction,
+#endif
+#ifdef SYS_rt_sigprocmask
+        SYS_rt_sigprocmask,
+#endif
+#ifdef SYS_rt_sigreturn
+        SYS_rt_sigreturn,
+#endif
+#ifdef SYS_rt_sigpending
+        SYS_rt_sigpending,
+#endif
+#ifdef SYS_rt_sigsuspend
+        SYS_rt_sigsuspend,
+#endif
+#ifdef SYS_rt_sigtimedwait
+        SYS_rt_sigtimedwait,
+#endif
+#ifdef SYS_rt_tgsigqueueinfo
+        SYS_rt_tgsigqueueinfo,
+#endif
+#ifdef SYS_sigaltstack
+        SYS_sigaltstack,
+#endif
+#ifdef SYS_tgkill
+        SYS_tgkill,
+#endif
+#ifdef SYS_tkill
+        SYS_tkill,
+#endif
+#ifdef SYS_kill
+        SYS_kill,
+#endif
+#ifdef SYS_pidfd_open
+        SYS_pidfd_open,
+#endif
+#ifdef SYS_pidfd_send_signal
+        SYS_pidfd_send_signal,
+#endif
+#ifdef SYS_pidfd_getfd
+        SYS_pidfd_getfd,
+#endif
+        // Memory management
+#ifdef SYS_mmap
+        SYS_mmap,
+#endif
+#ifdef SYS_munmap
+        SYS_munmap,
+#endif
+#ifdef SYS_mprotect
+        SYS_mprotect,
+#endif
+#ifdef SYS_mremap
+        SYS_mremap,
+#endif
+#ifdef SYS_madvise
+        SYS_madvise,
+#endif
+#ifdef SYS_brk
+        SYS_brk,
+#endif
+#ifdef SYS_memfd_create
+        SYS_memfd_create,
+#endif
+#ifdef SYS_msync
+        SYS_msync,
+#endif
+#ifdef SYS_mlock
+        SYS_mlock,
+#endif
+#ifdef SYS_munlock
+        SYS_munlock,
+#endif
+#ifdef SYS_mincore
+        SYS_mincore,
+#endif
+        // Already-open fd data plane ONLY (no open/openat/stat/unlink/rename/...)
+#ifdef SYS_read
+        SYS_read,
+#endif
+#ifdef SYS_write
+        SYS_write,
+#endif
+#ifdef SYS_pread64
+        SYS_pread64,
+#endif
+#ifdef SYS_pwrite64
+        SYS_pwrite64,
+#endif
+#ifdef SYS_readv
+        SYS_readv,
+#endif
+#ifdef SYS_writev
+        SYS_writev,
+#endif
+#ifdef SYS_preadv
+        SYS_preadv,
+#endif
+#ifdef SYS_pwritev
+        SYS_pwritev,
+#endif
+#ifdef SYS_preadv2
+        SYS_preadv2,
+#endif
+#ifdef SYS_pwritev2
+        SYS_pwritev2,
+#endif
+#ifdef SYS_lseek
+        SYS_lseek,
+#endif
+#ifdef SYS_close
+        SYS_close,
+#endif
+#ifdef SYS_close_range
+        SYS_close_range,
+#endif
+#ifdef SYS_dup
+        SYS_dup,
+#endif
+#ifdef SYS_dup2
+        SYS_dup2,
+#endif
+#ifdef SYS_dup3
+        SYS_dup3,
+#endif
+#ifdef SYS_fcntl
+        SYS_fcntl,
+#endif
+#ifdef SYS_ioctl
+        SYS_ioctl,
+#endif
+#ifdef SYS_flock
+        SYS_flock,
+#endif
+#ifdef SYS_fsync
+        SYS_fsync,
+#endif
+#ifdef SYS_fdatasync
+        SYS_fdatasync,
+#endif
+#ifdef SYS_ftruncate
+        SYS_ftruncate,
+#endif
+#ifdef SYS_fallocate
+        SYS_fallocate,
+#endif
+#ifdef SYS_fadvise64
+        SYS_fadvise64,
+#endif
+#ifdef SYS_sendfile
+        SYS_sendfile,
+#endif
+#ifdef SYS_copy_file_range
+        SYS_copy_file_range,
+#endif
+#ifdef SYS_splice
+        SYS_splice,
+#endif
+#ifdef SYS_fstat
+        SYS_fstat,
+#endif
+#ifdef SYS_fstatfs
+        SYS_fstatfs,
+#endif
+#ifdef SYS_getdents64
+        SYS_getdents64,
+#endif
+#ifdef SYS_fchmod
+        SYS_fchmod,
+#endif
+#ifdef SYS_fchown
+        SYS_fchown,
+#endif
+#ifdef SYS_fgetxattr
+        SYS_fgetxattr,
+#endif
+#ifdef SYS_fsetxattr
+        SYS_fsetxattr,
+#endif
+#ifdef SYS_flistxattr
+        SYS_flistxattr,
+#endif
+#ifdef SYS_fremovexattr
+        SYS_fremovexattr,
+#endif
+#ifdef SYS_fchdir
+        SYS_fchdir,
+#endif
+#ifdef SYS_umask
+        SYS_umask,
+#endif
+#ifdef SYS_sync
+        SYS_sync,
+#endif
+        // Pipes, event/epoll/poll/select, timers, clocks, random, info
+#ifdef SYS_pipe
+        SYS_pipe,
+#endif
+#ifdef SYS_pipe2
+        SYS_pipe2,
+#endif
+#ifdef SYS_eventfd
+        SYS_eventfd,
+#endif
+#ifdef SYS_eventfd2
+        SYS_eventfd2,
+#endif
+#ifdef SYS_epoll_create
+        SYS_epoll_create,
+#endif
+#ifdef SYS_epoll_create1
+        SYS_epoll_create1,
+#endif
+#ifdef SYS_epoll_ctl
+        SYS_epoll_ctl,
+#endif
+#ifdef SYS_epoll_wait
+        SYS_epoll_wait,
+#endif
+#ifdef SYS_epoll_pwait
+        SYS_epoll_pwait,
+#endif
+#ifdef SYS_epoll_pwait2
+        SYS_epoll_pwait2,
+#endif
+#ifdef SYS_poll
+        SYS_poll,
+#endif
+#ifdef SYS_ppoll
+        SYS_ppoll,
+#endif
+#ifdef SYS_select
+        SYS_select,
+#endif
+#ifdef SYS_pselect6
+        SYS_pselect6,
+#endif
+#ifdef SYS_timerfd_create
+        SYS_timerfd_create,
+#endif
+#ifdef SYS_timerfd_settime
+        SYS_timerfd_settime,
+#endif
+#ifdef SYS_timerfd_gettime
+        SYS_timerfd_gettime,
+#endif
+#ifdef SYS_signalfd4
+        SYS_signalfd4,
+#endif
+#ifdef SYS_setitimer
+        SYS_setitimer,
+#endif
+#ifdef SYS_getitimer
+        SYS_getitimer,
+#endif
+#ifdef SYS_alarm
+        SYS_alarm,
+#endif
+#ifdef SYS_clock_gettime
+        SYS_clock_gettime,
+#endif
+#ifdef SYS_clock_getres
+        SYS_clock_getres,
+#endif
+#ifdef SYS_clock_nanosleep
+        SYS_clock_nanosleep,
+#endif
+#ifdef SYS_nanosleep
+        SYS_nanosleep,
+#endif
+#ifdef SYS_pause
+        SYS_pause,
+#endif
+#ifdef SYS_gettimeofday
+        SYS_gettimeofday,
+#endif
+#ifdef SYS_time
+        SYS_time,
+#endif
+#ifdef SYS_getrandom
+        SYS_getrandom,
+#endif
+#ifdef SYS_uname
+        SYS_uname,
+#endif
+#ifdef SYS_sysinfo
+        SYS_sysinfo,
+#endif
+        // Already-open sockets + socketpair ONLY (NO socket(2)!)
+#ifdef SYS_socketpair
+        SYS_socketpair,
+#endif
+#ifdef SYS_bind
+        SYS_bind,
+#endif
+#ifdef SYS_listen
+        SYS_listen,
+#endif
+#ifdef SYS_accept
+        SYS_accept,
+#endif
+#ifdef SYS_accept4
+        SYS_accept4,
+#endif
+#ifdef SYS_connect
+        SYS_connect,
+#endif
+#ifdef SYS_getsockname
+        SYS_getsockname,
+#endif
+#ifdef SYS_getpeername
+        SYS_getpeername,
+#endif
+#ifdef SYS_sendto
+        SYS_sendto,
+#endif
+#ifdef SYS_recvfrom
+        SYS_recvfrom,
+#endif
+#ifdef SYS_sendmsg
+        SYS_sendmsg,
+#endif
+#ifdef SYS_recvmsg
+        SYS_recvmsg,
+#endif
+#ifdef SYS_sendmmsg
+        SYS_sendmmsg,
+#endif
+#ifdef SYS_recvmmsg
+        SYS_recvmmsg,
+#endif
+#ifdef SYS_shutdown
+        SYS_shutdown,
+#endif
+#ifdef SYS_setsockopt
+        SYS_setsockopt,
+#endif
+#ifdef SYS_getsockopt
+        SYS_getsockopt,
+#endif
+    };
+    return install_allowlist(allowed, sizeof(allowed) / sizeof(allowed[0]));
 }

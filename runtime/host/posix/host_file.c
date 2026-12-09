@@ -542,9 +542,14 @@ const DebugOptionInfo host_file_debug_options[] = {
     {NULL, NULL, NULL},
 };
 
+static int host_file_caged;
+
+void host_file_set_caged(int caged) { host_file_caged = caged; }
+
 // --debug test-owner-unsupported: the host file system keeps no attributes, for the tests of
 // what a chown does there.
 static int owner_unsupported(void) {
+    if (host_file_caged) return 1;
     static int known = -1;
     if (known < 0) known = debug_option("test-owner-unsupported") != NULL;
     return known;
@@ -858,6 +863,7 @@ static int reopen_pipe_fd(int source, uint64_t flags) {
 }
 
 static int reopen_pipe(void *object, uint64_t flags, GuestFdResource *out) {
+    if (host_file_caged) return -LINUX_ENOSYS;
     if (flags & KOPEN_PATH) return -LINUX_ENOSYS;
     const HostFile *source = object;
     if (!file_is_anon_pipe(source)) return -LINUX_ENOSYS;

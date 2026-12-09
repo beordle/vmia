@@ -15,6 +15,7 @@
 
 #include "core/instance/instance.h"
 #include "host/posix/control.h"
+#include <sys/types.h>
 
 // Makes the broker for the instance whose shared memory is `shared`, which this function formats,
 // and the table's host part `table_host`. Returns in the child, which goes on as the instance's
@@ -74,5 +75,24 @@ struct KernelNetEndpoint;
 int linux_broker_dial(Instance *instance, KernelObjectId description, uint32_t serial, unsigned command, unsigned family,
                       const struct KernelNetEndpoint *destination);
 void linux_broker_reap_sockets(Instance *instance);
+
+// Zero-trust Brokered I/O (refactor/45-sandbox.md, Phase 2): allows a seccomp-caged Linux worker
+// (with zero direct path/socket syscalls) to execute dir_fd-relative single-component filesystem
+// ops and socket creation through the broker via SCM_RIGHTS.
+int linux_broker_openat(int dir_fd, const char *name, int flags, unsigned mode);
+int linux_broker_fstatat(int dir_fd, const char *name, void *stat_buf, size_t stat_size, int flags);
+ssize_t linux_broker_readlinkat(int dir_fd, const char *name, char *out, size_t cap);
+int linux_broker_mkdirat(int dir_fd, const char *name, unsigned mode);
+int linux_broker_mknodat(int dir_fd, const char *name, unsigned mode);
+int linux_broker_unlinkat(int dir_fd, const char *name, int flags);
+int linux_broker_fchmodat(int dir_fd, const char *name, unsigned mode);
+int linux_broker_utimensat(int dir_fd, const char *name, const void *times_buf, size_t times_size, int flags);
+int linux_broker_symlinkat(const char *target, int dir_fd, const char *name);
+int linux_broker_renameat2(int from_dir, const char *from_name, int to_dir, const char *to_name, unsigned flags);
+int linux_broker_linkat(int from_dir, const char *from_name, int to_dir, const char *to_name, int flags);
+ssize_t linux_broker_fdpath(int fd, char *out, size_t cap);
+int linux_broker_socket(int domain, int type, int protocol);
+void linux_broker_set_caged(int caged);
+int linux_broker_is_caged(void);
 
 #endif

@@ -21,6 +21,7 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/eventfd.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
@@ -96,6 +97,7 @@ static void watch_on_thread(void) {
 // another reader closes its fd while writers > 0, which would SIGKILL every peer worker when any
 // child exits. Fall back to watch_on_thread() (poll POLLHUP) on kernels older than 5.8.
 static int pipe_fasync_safe(void) {
+    if (linux_broker_is_caged()) return 0; // caged worker has no open() for /proc/self/fd
     struct utsname u;
     if (uname(&u) != 0) return 0;
     unsigned maj = 0, min = 0;
@@ -248,7 +250,177 @@ static struct {
     KernelLocalInstance instance; // the shared memory, which the broker reports deaths into
     pid_t first;                  // guest pid 1's host process
     PosixControlName control;     // the instance's name, which the broker answers at
+    int caged;                    // worker-side flag: seccomp cage active
+    int deny_net;                 // broker-side flag: --egress deny active
 } broker;
+
+void linux_broker_set_caged(int caged) { broker.caged = caged; }
+int linux_broker_is_caged(void) { return broker.caged; }
+
+// ---- Zero-trust Brokered I/O (refactor/45-sandbox.md, Phase 2) ----------------------------------
+
+enum {
+    LINUX_BROKER_IO = 100,
+    BIO_OPENAT = 1,
+    BIO_FSTATAT = 2,
+    BIO_READLINKAT = 3,
+    BIO_MKDIRAT = 4,
+    BIO_MKNODAT = 5,
+    BIO_UNLINKAT = 6,
+    BIO_FCHMODAT = 7,
+    BIO_UTIMENSAT = 8,
+    BIO_SYMLINKAT = 9,
+    BIO_RENAMEAT2 = 10,
+    BIO_LINKAT = 11,
+    BIO_SOCKET = 12,
+    BIO_FDPATH = 13,
+    BIO_MAX_PAYLOAD = 4352,
+};
+
+typedef struct {
+    KernelBrokerRequest base;
+    uint32_t subop;
+    int32_t arg1;
+    uint32_t arg2;
+    int32_t arg3;
+    uint16_t len1;
+    uint16_t len2;
+} BrokerIoRequest;
+
+typedef struct {
+    KernelBrokerReply base;
+    uint32_t data_len;
+    unsigned char data[4096];
+} BrokerIoReply;
+
+// Validates a single path component (no '/', no NUL, never "..") so a compromised worker
+// cannot escape its pre-opened mount directory fds via the broker.
+static int valid_component(const char *s, size_t len) {
+    if (!len || len >= 256) return 0;
+    if (len == 2 && s[0] == '.' && s[1] == '.') return 0;
+    for (size_t i = 0; i < len; ++i)
+        if (s[i] == '/' || s[i] == '\0') return 0;
+    return 1;
+}
+
+static int bio_call(uint32_t subop, int32_t arg1, uint32_t arg2, int32_t arg3, const void *d1, size_t l1,
+                    const void *d2, size_t l2, const int *send_fds, size_t n_fds, BrokerIoReply *reply,
+                    size_t reply_size, int *out_fd) {
+    if (channel < 0 || l1 > 4096 || l2 > 4096 || sizeof(BrokerIoRequest) + l1 + l2 > BIO_MAX_PAYLOAD) {
+        errno = EIO;
+        return -1;
+    }
+    unsigned char buf[BIO_MAX_PAYLOAD];
+    BrokerIoRequest hdr = {
+        .base = kernel_broker_request(LINUX_BROKER_IO, getpid(), 0),
+        .subop = subop,
+        .arg1 = arg1,
+        .arg2 = arg2,
+        .arg3 = arg3,
+        .len1 = (uint16_t)l1,
+        .len2 = (uint16_t)l2,
+    };
+    memcpy(buf, &hdr, sizeof(hdr));
+    if (l1) memcpy(buf + sizeof(hdr), d1, l1);
+    if (l2) memcpy(buf + sizeof(hdr) + l1, d2, l2);
+    int fd = -1;
+    BrokerIoReply local_reply;
+    BrokerIoReply *rep = reply ? reply : &local_reply;
+    size_t want = reply ? reply_size : offsetof(BrokerIoReply, data);
+    memset(rep, 0, want);
+    if (ipc_call_fds(channel, buf, sizeof(hdr) + l1 + l2, send_fds, n_fds, rep, want, &fd)) {
+        errno = EIO;
+        return -1;
+    }
+    if (out_fd) *out_fd = fd;
+    else if (fd >= 0) close(fd);
+    if (rep->base.error < 0) {
+        if (out_fd && *out_fd >= 0) {
+            close(*out_fd);
+            *out_fd = -1;
+        }
+        errno = -rep->base.error;
+        return -1;
+    }
+    return 0;
+}
+
+int linux_broker_openat(int dir_fd, const char *name, int flags, unsigned mode) {
+    int out = -1;
+    if (bio_call(BIO_OPENAT, flags, mode, 0, name, strlen(name), NULL, 0, &dir_fd, 1, NULL, 0, &out)) return -1;
+    return out;
+}
+
+int linux_broker_fstatat(int dir_fd, const char *name, void *stat_buf, size_t stat_size, int flags) {
+    BrokerIoReply rep;
+    if (bio_call(BIO_FSTATAT, flags, 0, 0, name, strlen(name), NULL, 0, &dir_fd, 1, &rep,
+                 offsetof(BrokerIoReply, data) + sizeof(struct stat), NULL))
+        return -1;
+    if (rep.data_len != stat_size) {
+        errno = EIO;
+        return -1;
+    }
+    memcpy(stat_buf, rep.data, stat_size);
+    return 0;
+}
+
+ssize_t linux_broker_readlinkat(int dir_fd, const char *name, char *out, size_t cap) {
+    BrokerIoReply rep;
+    if (bio_call(BIO_READLINKAT, 0, 0, 0, name, strlen(name), NULL, 0, &dir_fd, 1, &rep, sizeof(rep), NULL)) return -1;
+    size_t n = rep.data_len < cap ? rep.data_len : cap;
+    if (n) memcpy(out, rep.data, n);
+    return (ssize_t)n;
+}
+
+int linux_broker_mkdirat(int dir_fd, const char *name, unsigned mode) {
+    return bio_call(BIO_MKDIRAT, 0, mode, 0, name, strlen(name), NULL, 0, &dir_fd, 1, NULL, 0, NULL);
+}
+
+int linux_broker_mknodat(int dir_fd, const char *name, unsigned mode) {
+    return bio_call(BIO_MKNODAT, 0, mode, 0, name, strlen(name), NULL, 0, &dir_fd, 1, NULL, 0, NULL);
+}
+
+int linux_broker_unlinkat(int dir_fd, const char *name, int flags) {
+    return bio_call(BIO_UNLINKAT, flags, 0, 0, name, strlen(name), NULL, 0, &dir_fd, 1, NULL, 0, NULL);
+}
+
+int linux_broker_fchmodat(int dir_fd, const char *name, unsigned mode) {
+    return bio_call(BIO_FCHMODAT, 0, mode, 0, name, strlen(name), NULL, 0, &dir_fd, 1, NULL, 0, NULL);
+}
+
+int linux_broker_utimensat(int dir_fd, const char *name, const void *times_buf, size_t times_size, int flags) {
+    return bio_call(BIO_UTIMENSAT, flags, 0, 0, name, strlen(name), times_buf, times_size, &dir_fd, 1, NULL, 0, NULL);
+}
+
+int linux_broker_symlinkat(const char *target, int dir_fd, const char *name) {
+    return bio_call(BIO_SYMLINKAT, 0, 0, 0, name, strlen(name), target, strlen(target), &dir_fd, 1, NULL, 0, NULL);
+}
+
+int linux_broker_renameat2(int from_dir, const char *from_name, int to_dir, const char *to_name, unsigned flags) {
+    int fds[2] = {from_dir, to_dir};
+    return bio_call(BIO_RENAMEAT2, 0, flags, 0, from_name, strlen(from_name), to_name, strlen(to_name), fds, 2, NULL, 0,
+                    NULL);
+}
+
+int linux_broker_linkat(int from_dir, const char *from_name, int to_dir, const char *to_name, int flags) {
+    int fds[2] = {from_dir, to_dir};
+    return bio_call(BIO_LINKAT, flags, 0, 0, from_name, strlen(from_name), to_name, strlen(to_name), fds, 2, NULL, 0,
+                    NULL);
+}
+
+ssize_t linux_broker_fdpath(int fd, char *out, size_t cap) {
+    BrokerIoReply rep;
+    if (bio_call(BIO_FDPATH, 0, 0, 0, NULL, 0, NULL, 0, &fd, 1, &rep, sizeof(rep), NULL)) return -1;
+    size_t n = rep.data_len < cap ? rep.data_len : cap;
+    if (n) memcpy(out, rep.data, n);
+    return (ssize_t)n;
+}
+
+int linux_broker_socket(int domain, int type, int protocol) {
+    int out = -1;
+    if (bio_call(BIO_SOCKET, domain, (uint32_t)type, protocol, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &out)) return -1;
+    return out;
+}
 
 // A member is a descendant: the broker is every member's nearest subreaper, so a member's parent
 // only ever moves closer to it, and nothing outside its tree enters it.
@@ -361,14 +533,169 @@ static int copy_socket(uintptr_t socket, void *context) {
     return 0;
 }
 
+static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t size, const int *fds, size_t count) {
+    BrokerIoReply rep;
+    memset(&rep, 0, sizeof(rep));
+    int out_fd = -1;
+    size_t rep_size = offsetof(BrokerIoReply, data);
+    if (member(NULL, sender) || size < sizeof(BrokerIoRequest)) {
+        rep.base.error = -LINUX_EPERM;
+        goto send;
+    }
+    BrokerIoRequest req;
+    memcpy(&req, msg, sizeof(req));
+    if (req.subop == BIO_FSTATAT) rep_size = offsetof(BrokerIoReply, data) + sizeof(struct stat);
+    else if (req.subop == BIO_READLINKAT || req.subop == BIO_FDPATH) rep_size = sizeof(rep);
+    if (sizeof(req) + req.len1 + req.len2 != size) {
+        rep.base.error = -LINUX_EINVAL;
+        goto send;
+    }
+    const unsigned char *d1 = msg + sizeof(req);
+    const unsigned char *d2 = d1 + req.len1;
+    char n1[256], n2[256];
+    if (req.subop != BIO_SOCKET && req.subop != BIO_FDPATH) {
+        if (count < 2 || !valid_component((const char *)d1, req.len1)) {
+            rep.base.error = -LINUX_EACCES;
+            goto send;
+        }
+        memcpy(n1, d1, req.len1);
+        n1[req.len1] = '\0';
+    }
+    int err = 0;
+    switch (req.subop) {
+    case BIO_OPENAT: {
+        int fl = req.arg1 | O_CLOEXEC;
+        if (!(req.len1 == 1 && n1[0] == '.')) fl |= O_NOFOLLOW;
+        out_fd = openat(fds[1], n1, fl, (mode_t)(req.arg2 & 07777));
+        if (out_fd < 0) err = -errno;
+        break;
+    }
+    case BIO_FSTATAT: {
+        struct stat st;
+        if (fstatat(fds[1], n1, &st, req.arg1 | AT_SYMLINK_NOFOLLOW)) {
+            err = -errno;
+        } else {
+            memcpy(rep.data, &st, sizeof(st));
+            rep.data_len = (uint32_t)sizeof(st);
+        }
+        break;
+    }
+    case BIO_READLINKAT: {
+        ssize_t n = readlinkat(fds[1], n1, (char *)rep.data, sizeof(rep.data));
+        if (n < 0) err = -errno;
+        else rep.data_len = (uint32_t)n;
+        break;
+    }
+    case BIO_MKDIRAT:
+        if (mkdirat(fds[1], n1, (mode_t)(req.arg2 & 07777))) err = -errno;
+        break;
+    case BIO_MKNODAT:
+        if (mknodat(fds[1], n1, (mode_t)req.arg2, 0)) err = -errno;
+        break;
+    case BIO_UNLINKAT:
+        if (unlinkat(fds[1], n1, req.arg1)) err = -errno;
+        break;
+    case BIO_FCHMODAT:
+        if (fchmodat(fds[1], n1, (mode_t)(req.arg2 & 07777), 0)) err = -errno;
+        break;
+    case BIO_UTIMENSAT: {
+        struct timespec ts[2];
+        if (req.len2 != sizeof(ts)) {
+            err = -LINUX_EINVAL;
+        } else {
+            memcpy(ts, d2, sizeof(ts));
+            if (utimensat(fds[1], n1, ts, req.arg1 | AT_SYMLINK_NOFOLLOW)) err = -errno;
+        }
+        break;
+    }
+    case BIO_SYMLINKAT: {
+        char target[4097];
+        if (!req.len2 || req.len2 >= sizeof(target)) {
+            err = -LINUX_EINVAL;
+        } else {
+            memcpy(target, d2, req.len2);
+            target[req.len2] = '\0';
+            if (symlinkat(target, fds[1], n1)) err = -errno;
+        }
+        break;
+    }
+    case BIO_RENAMEAT2:
+        if (count < 3 || !valid_component((const char *)d2, req.len2)) {
+            err = -LINUX_EACCES;
+        } else {
+            memcpy(n2, d2, req.len2);
+            n2[req.len2] = '\0';
+            if (req.arg2) {
+#ifdef SYS_renameat2
+                if (syscall(SYS_renameat2, fds[1], n1, fds[2], n2, req.arg2)) err = -errno;
+#else
+                err = -LINUX_ENOSYS;
+#endif
+            } else if (renameat(fds[1], n1, fds[2], n2)) {
+                err = -errno;
+            }
+        }
+        break;
+    case BIO_LINKAT:
+        if (count < 3 || !valid_component((const char *)d2, req.len2)) {
+            err = -LINUX_EACCES;
+        } else {
+            memcpy(n2, d2, req.len2);
+            n2[req.len2] = '\0';
+            if (linkat(fds[1], n1, fds[2], n2, req.arg1)) err = -errno;
+        }
+        break;
+    case BIO_SOCKET: {
+        int dom = req.arg1;
+        if (broker.deny_net && (dom == AF_INET || dom == AF_INET6)) {
+            err = -LINUX_EACCES;
+        } else if (dom != AF_INET && dom != AF_INET6 && dom != AF_UNIX && dom != AF_NETLINK) {
+            err = -LINUX_EAFNOSUPPORT;
+        } else {
+            out_fd = socket(dom, (int)req.arg2 | SOCK_CLOEXEC, req.arg3);
+            if (out_fd < 0) err = -errno;
+        }
+        break;
+    }
+    case BIO_FDPATH: {
+        if (count < 2) {
+            err = -LINUX_EBADF;
+        } else {
+            char link[32];
+            snprintf(link, sizeof(link), "/proc/self/fd/%d", fds[1]);
+            ssize_t n = readlink(link, (char *)rep.data, sizeof(rep.data));
+            if (n < 0) err = -errno;
+            else rep.data_len = (uint32_t)n;
+        }
+        break;
+    }
+    default:
+        err = -LINUX_ENOSYS;
+        break;
+    }
+    rep.base.error = err;
+send:;
+    ipc_send(fds[0], &rep, rep_size, &out_fd, out_fd >= 0, MSG_DONTWAIT);
+    if (out_fd >= 0) close(out_fd);
+}
+
 // One request from the channel: answered on the reply socket that came with it.
 static void serve_request(void) {
-    unsigned char message[sizeof(KernelBrokerRequest) + sizeof(KernelDialRequest)];
-    int fds[2];
+    unsigned char message[BIO_MAX_PAYLOAD];
+    int fds[3];
     size_t count;
     int64_t sender;
-    ssize_t size = ipc_receive_from(channel, message, sizeof(message), fds, 2, &count, MSG_DONTWAIT, &sender);
+    ssize_t size = ipc_receive_from(channel, message, sizeof(message), fds, 3, &count, MSG_DONTWAIT, &sender);
     if (size < 0 || !count) return;
+    if ((size_t)size >= sizeof(KernelBrokerRequest)) {
+        KernelBrokerRequest peek;
+        memcpy(&peek, message, sizeof(peek));
+        if (peek.magic == KERNEL_BROKER_MAGIC && peek.operation == LINUX_BROKER_IO) {
+            serve_broker_io(sender, message, (size_t)size, fds, count);
+            for (size_t i = 0; i < count; ++i) close(fds[i]);
+            return;
+        }
+    }
     KernelBrokerReply reply;
     int64_t handle = -1;
     KernelBrokerRequest request;
@@ -391,7 +718,7 @@ static void serve_request(void) {
         kernel_broker_serve(&broker_host, NULL, &role.holds, sender, message, (size_t)size, count > 1 ? fds[1] : -1,
                             &reply, &handle);
     }
-    if (count > 1) close(fds[1]);
+    for (size_t i = 1; i < count; ++i) close(fds[i]);
     if (handle >= 0) reply.handle = -1; // the descriptor itself travels with the reply
     int fd = (int)handle;
     ipc_send(fds[0], &reply, sizeof(reply), &fd, fd >= 0, MSG_DONTWAIT);
@@ -592,6 +919,7 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     // member never names the proxy or its credentials (`egress`, as the worker reads it).
     const KernelDialerHost dial_host = posix_dialer_host(NULL);
     kernel_broker_set_egress(&role, egress, &dial_host);
+    broker.deny_net = egress && strcmp(egress, "deny") == 0;
     raise_file_limit();
     // Host orphans of the instance come to the broker, which keeps them its descendants.
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) fail("cannot be the subreaper");
@@ -722,6 +1050,7 @@ void linux_broker_start_inprocess(Instance *instance, const char *egress, void (
     role.wake = wake_inprocess;
     const KernelDialerHost dial_host = posix_dialer_host(NULL);
     kernel_broker_set_egress(&role, egress, &dial_host);
+    broker.deny_net = egress && strcmp(egress, "deny") == 0;
     kernel_broker_inprocess_install(&role, instance);
     raise_file_limit();
     // As the broker process does once for the instance, before any guest thread.

@@ -56,7 +56,13 @@
   2. Linux：区间压缩 BPF 二分白名单（默认 `KILL`）+ Linux 5.13+ 非特权 Landlock LSM 目录白名单 + `--unsafe` 自动开启 `shadow-hybrid`；
   3. macOS：`host/darwin/sandbox.c`（Seatbelt `(version 1) (deny default)`）并在本机 Mac 实测；
   4. Windows：对接现有 AppContainer + Job Object，补充 `--unsafe` 联动。
-- **阶段 2（Brokered I/O 终极收口）**：
-  1. 将 Linux worker 的路径打开与网络连接迁入零信任 broker（复用现有 `SCM_RIGHTS` 通道）；
-  2. 在 `broker.c` `fork()` 出 worker 后，为 worker 单独叠加 ~25 个 syscall 的极简 `seccomp-bpf` 白名单；
-  3. 编写跨平台红队逃逸回归测试（验证被劫持 worker 读 `~/.ssh`、调用 `execve`/`ptrace`/未知 syscall 号均被内核直接拦截）。
+- **阶段 2（Linux Brokered I/O + 极简 worker 笼子，已完成并实测）**：
+  1. 在 `host/linux/broker.{h,c}` 实现零信任 `LINUX_BROKER_IO` RPC（`BIO_OPENAT` / `BIO_FSTATAT` / `BIO_READLINKAT` / `BIO_MKDIRAT` / `BIO_MKNODAT` / `BIO_UNLINKAT` / `BIO_FCHMODAT` / `BIO_UTIMENSAT` / `BIO_SYMLINKAT` / `BIO_RENAMEAT2` / `BIO_LINKAT` / `BIO_FDPATH` / `BIO_SOCKET`），强制校验单段文件名（无 `'/'`、无 NUL、禁止 `".."`）并强制 `O_NOFOLLOW`，通过 `SCM_RIGHTS` 回传 fd；`--egress deny` 在 broker 侧拒绝 `AF_INET`/`AF_INET6` `socket()`；
+  2. 在 `host/posix/dir_fs.{h,c}`、`host/posix/host_file.{h,c}` 与 `host/posix/host_net.c`（`host_net_broker.h`）接入可选零信任代理钩子，在 worker 锁定后关闭一切直接路径类/xattr/procfs 调用与 `socket(2)`；
+  3. 在 `host/linux/syscall_filter.{h,c}` 新增 `linux_syscall_filter_install_worker_cage()`，在 `worker/linux_x86_64.c` 完成初始挂载目录 fd 打开后、zygote `fork()` 之前叠加极简纯计算 + 已打开 fd 数据面白名单（彻底移除全部 `open`/`openat`/`openat2`/`stat`/`unlinkat`/`renameat2`/... 路径类 syscall 与 `socket(2)`，默认 `SECCOMP_RET_KILL_PROCESS`），实现无 Landlock 依赖的 Linux 3.5+ / 5.4 归纳式目录隔离；
+  4. **实测记录（Intel Xeon 6981E-C, Linux 5.4.241 无 Landlock）**：
+     - 默认安全档（零 `open`/零 `socket` seccomp 笼子 + Brokered I/O）：`sh` 管道+fork+exec、完整文件操作（`mkdir`/`mv`/`ln -s`/`readlink`/`chmod`/`rm`/`rmdir`）、`python3`（`sqlite3` + 回环 TCP socket + `subprocess`）全部通过；`--egress deny` 下 `socket(AF_INET)` 被 broker 拒绝（`EACCES`）；`node fib(34)` `467ms`；
+     - `--unsafe --debug shadow-hybrid` 档：`node fib(34)` `133ms`；
+     - macOS arm64 交叉编译通过（Windows x64/ARM64 为编译级验证，未原生运行）。
+- **后续（阶段 3）**：
+  - 编写自动化跨平台红队逃逸回归测试并接入 `check_build.sh`；为 macOS Rosetta / Windows 增加原生逃逸回归记录。

@@ -7,6 +7,7 @@
 #include "core/net/socket.h"
 #include "poll_wait.h"
 #include "control_message.h"
+#include "host_net_broker.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -57,12 +58,17 @@ static int configure(KernelHostSocket socket) {
     return 0;
 }
 
+static int (*socket_broker)(int domain, int type, int protocol);
+
+void posix_host_net_set_socket_broker(int (*fn)(int domain, int type, int protocol)) { socket_broker = fn; }
+
 static int open_socket(unsigned family, unsigned type, KernelHostSocket *out) {
     int domain = family == LINUX_AF_INET ? AF_INET : family == LINUX_AF_INET6 ? AF_INET6 : -1;
     if (domain < 0) return -LINUX_EAFNOSUPPORT;
     if (type != LINUX_STREAM && type != LINUX_DGRAM) return -LINUX_ESOCKTNOSUPPORT;
     int protocol = type == LINUX_DGRAM ? IPPROTO_UDP : IPPROTO_TCP;
-    int fd = socket(domain, type == LINUX_DGRAM ? SOCK_DGRAM : SOCK_STREAM, protocol);
+    int stype = type == LINUX_DGRAM ? SOCK_DGRAM : SOCK_STREAM;
+    int fd = socket_broker ? socket_broker(domain, stype, protocol) : socket(domain, stype, protocol);
     if (fd < 0) return failure();
     if (domain == AF_INET6) {
         int v6only = 0; // Linux's default
