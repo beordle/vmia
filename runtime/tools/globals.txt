@@ -83,8 +83,8 @@ host/posix/control.c exec_winch_pipe host  vmia exec -t: SIGWINCH self-pipe that
 host/posix/detach.c ready_end host  vmia run -d: the pipe that tells the waiting command the instance runs
 host/posix/dir_fs.c no_openat2 host  whether the host has openat2
 host/posix/dir_fs.c staging_serial host  names of staged files, unique in this host process
-host/posix/gdb_rsp_host.c g_client_fd host  the debugger's connection, a host descriptor
-host/posix/gdb_rsp_host.c g_listen_fd host  the debugger's listening socket, a host descriptor
+host/common/gdb_rsp_host.c g_client_fd host  the debugger's connection, a host descriptor
+host/common/gdb_rsp_host.c g_listen_fd host  the debugger's listening socket, a host descriptor
 host/posix/host_events.c file_fd host  how host events find a descriptor's host file
 host/posix/host_events.c registry host  the epoll instances of this host process, which every guest process's descriptor table names (KernelEpollRegistry); each call names its caller's table
 host/posix/host_file.c known host  host facts probed once

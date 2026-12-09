@@ -21,6 +21,7 @@
 #include <unistd.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include "host/common/socket_addr.h"
 #ifdef __APPLE__
 #include <sys/event.h>
 #include <sys/sysctl.h>
@@ -35,59 +36,13 @@ static int failure(void) { return -linux_errno_from_posix(errno); }
 
 // ---- Addresses ----------------------------------------------------------------------------------
 
-// A Linux socket address as the host's; its size, or a negative errno.
 static int to_native(const KernelSockaddr *in, uint32_t size, struct sockaddr_storage *out) {
-    memset(out, 0, sizeof(*out));
-    switch (in->family) {
-    case LINUX_AF_INET: {
-        if (size < KERNEL_SOCKADDR_IN_SIZE) return -LINUX_EINVAL;
-        struct sockaddr_in *address = (void *)out;
-        address->sin_family = AF_INET;
-#ifdef __APPLE__
-        address->sin_len = sizeof(*address);
-#endif
-        memcpy(&address->sin_port, in->in.port, 2);
-        memcpy(&address->sin_addr, in->in.address, 4);
-        return sizeof(*address);
-    }
-    case LINUX_AF_INET6: {
-        if (size < KERNEL_SOCKADDR_IN6_SIZE) return -LINUX_EINVAL;
-        struct sockaddr_in6 *address = (void *)out;
-        address->sin6_family = AF_INET6;
-#ifdef __APPLE__
-        address->sin6_len = sizeof(*address);
-#endif
-        memcpy(&address->sin6_port, in->in6.port, 2);
-        address->sin6_flowinfo = in->in6.flowinfo;
-        memcpy(&address->sin6_addr, in->in6.address, 16);
-        address->sin6_scope_id = in->in6.scope_id;
-        return sizeof(*address);
-    }
-    default: return -LINUX_EAFNOSUPPORT;
-    }
+    return host_sockaddr_to_native(in, size, out);
 }
 
-// The host's socket address as Linux's; its size (0 for a family Linux's guest does not see).
 static uint32_t from_native(const struct sockaddr_storage *in, socklen_t size, KernelSockaddr *out) {
     (void)size;
-    memset(out, 0, sizeof(*out));
-    if (in->ss_family == AF_INET) {
-        const struct sockaddr_in *address = (const void *)in;
-        out->family = LINUX_AF_INET;
-        memcpy(out->in.port, &address->sin_port, 2);
-        memcpy(out->in.address, &address->sin_addr, 4);
-        return KERNEL_SOCKADDR_IN_SIZE;
-    }
-    if (in->ss_family == AF_INET6) {
-        const struct sockaddr_in6 *address = (const void *)in;
-        out->family = LINUX_AF_INET6;
-        memcpy(out->in6.port, &address->sin6_port, 2);
-        out->in6.flowinfo = address->sin6_flowinfo;
-        memcpy(out->in6.address, &address->sin6_addr, 16);
-        out->in6.scope_id = address->sin6_scope_id;
-        return KERNEL_SOCKADDR_IN6_SIZE;
-    }
-    return 0;
+    return host_sockaddr_from_native(in, out);
 }
 
 // ---- Life -------------------------------------------------------------------------------------

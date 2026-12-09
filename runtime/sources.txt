@@ -205,7 +205,7 @@ include host/wasm
 [engine-test-support]
 include host/posix
 core/util/sha256.c
-host/posix/gdb_rsp_host.c
+host/common/gdb_rsp_host.c
 core/mm/guest_memory.c
 core/mm/guest_paged.c
 core/mm/guest_paged_apart.c
@@ -233,13 +233,13 @@ host/darwin/host_sync.c
 host/posix/kernel_thread.c
 host/posix/host_memory.c
 host/posix/host_net.c
-host/posix/gdb_rsp_host.c
+host/common/gdb_rsp_host.c
 host/posix/poll_wait.c
 host/posix/waiting_call.c
 host/posix/pty_bridge.c
 host/posix/snapshot_lazy.c
 host/posix/snapshot_session.c
-host/posix/postcopy_tcp.c
+host/common/postcopy_tcp.c
 
 [host-linux]
 include host/posix
@@ -248,12 +248,12 @@ host/posix/kernel_thread.c
 host/linux/host_wake.c
 host/posix/host_memory.c
 host/posix/host_net.c
-host/posix/gdb_rsp_host.c
+host/common/gdb_rsp_host.c
 host/posix/poll_wait.c
 host/posix/waiting_call.c
 host/posix/snapshot_lazy.c
 host/posix/snapshot_session.c
-host/posix/postcopy_tcp.c
+host/common/postcopy_tcp.c
 host/posix/host_file.c
 host/posix/pty_bridge.c
 host/linux/snapshot_lazy.c
@@ -301,7 +301,7 @@ include host/win32
 host/win32/host_sync.c
 host/win32/host_memory.c
 host/win32/host_net.c
-host/win32/gdb_rsp_host.c
+host/common/gdb_rsp_host.c
 
 # A host's services that need no engine, which its tests (tests/linux, tests/windows) build with
 # core/ alone: the instance broker (and the audio it serves), host processes, files, pipes, threads
@@ -317,7 +317,7 @@ host/linux/zygote.c
 host/win32/nt.c
 host/win32/host_file.c
 host/win32/snapshot_lazy.c
-host/win32/postcopy_tcp.c
+host/common/postcopy_tcp.c
 host/win32/file_locks.c
 host/win32/dir_fs.c
 host/win32/unnamed.c
