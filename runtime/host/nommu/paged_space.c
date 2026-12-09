@@ -182,6 +182,8 @@ static int fill_bytes(NommuSpace *space, uint64_t start, uint64_t size, const un
             if (guest_paged_own(&space->paged, at, piece) != piece) return -LINUX_ENOMEM;
             unsigned char *into = guest_memory_data(&space->memory, at);
             memcpy(into, bytes + done, (size_t)piece);
+            if (space->paged.host && space->paged.host->dirty)
+                space->paged.host->dirty(space->paged.host->context, (uintptr_t)into, (size_t)piece);
         }
         done += piece;
     }
