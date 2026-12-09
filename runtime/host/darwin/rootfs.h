@@ -77,6 +77,7 @@ enum {
     ROOTFS_IMMUTABLE = 1u << 1, // nothing changes it while the guest runs: the worker indexes it (core/fs/indexfs.h)
     ROOTFS_UPPER = 1u << 2,     // the writable layer over the mount before it
     ROOTFS_SCRATCH = 1u << 3,   // the launcher's own directory: a restore takes another (KernelFsSnapshot.rebind)
+    ROOTFS_PACK = 1u << 4,      // a read-only ELFROOT3 rootfs pack (core/fs/imagefs.h), fd passed to worker
 };
 
 // A directory of one launcher mount: a host descriptor of it, or -1 for the mount's root. The
@@ -139,6 +140,7 @@ typedef struct {
     char prefix[ROOTFS_PREFIX_MAX]; // where the guest sees it
     unsigned flags;                 // ROOTFS_WRITABLE ...
     DirFs dir;
+    int pack_fd;                    // open pack file descriptor when ROOTFS_PACK is set, else -1
 } RootfsMount;
 
 typedef struct {

@@ -1219,9 +1219,10 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
                     "the guest sees the host's own CPU: start it with a named CPU baseline, or allow a snapshot that "
                     "restores only on the same CPU");
     unsigned char camera[DEVICE_SLOT_RECORD_SIZE];
-    bool has_camera_record;
-    uint64_t event_head;
-    int error = kernel_camera_checkpoint_begin(process->instance, camera, &has_camera_record, &event_head);
+    bool has_camera_record = false;
+    uint64_t event_head = 0;
+    int hold_camera = save->session_member != SNAPSHOT_SESSION_PEER;
+    int error = hold_camera ? kernel_camera_checkpoint_begin(process->instance, camera, &has_camera_record, &event_head) : 0;
     if (error) return FAIL(save, error, "unplug the camera before taking a snapshot");
     put_header(save, out);
     if (has_camera_record) {
@@ -1250,7 +1251,7 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     if (!error) error = put_files(save, out);
     if (!error) error = put_threads(save, out);
     if (!error) error = snapshot_writer_finish(out);
-    kernel_camera_checkpoint_end(process->instance);
+    if (hold_camera) kernel_camera_checkpoint_end(process->instance);
     if (error && !save->message[0]) FAIL(save, error, "cannot write the snapshot: %s", out->error ? "output failed" : "error");
     return error;
 }

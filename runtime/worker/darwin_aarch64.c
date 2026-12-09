@@ -56,9 +56,9 @@ const DebugOptionInfo *const instance_debug_options[] = {
     aarch64_shadow_debug_options, gdb_rsp_debug_options, fixed_native_debug_options, window_debug_options, NULL,
 };
 static const char *const sandboxes[] = {"app-sandbox", NULL};
-const RunHost instance_host = {.platform = "linux/arm64", .sandboxes = sandboxes, .serial = true,
-                               .names = true, .detach = true, .exec = true, .snapshot = true,
-                               .publish = true};
+const RunHost instance_host = {.platform = "linux/arm64", .sandboxes = sandboxes, .pack_root = true,
+                               .serial = true, .names = true, .detach = true, .exec = true,
+                               .snapshot = true, .publish = true};
 
 // Where the process's memory is (host/darwin/window_memory.h). A guest window, an experiment
 // (refactor/22-single-process.md, sections 13 and 14), off by default: the process's memory in one

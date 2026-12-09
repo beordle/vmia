@@ -79,6 +79,10 @@ int worker_start_encode(const WorkerStart *start, char **data, size_t *size) {
         pair(&out, "restore-member", numbuf);
         snprintf(numbuf, sizeof(numbuf), "%u", start->restore_member_count);
         pair(&out, "restore-member-count", numbuf);
+        if (start->restore_member_pid > 0) {
+            snprintf(numbuf, sizeof(numbuf), "%u", start->restore_member_pid);
+            pair(&out, "restore-member-pid", numbuf);
+        }
     }
     pair(&out, "allow-setuid", start->allow_setuid ? "1" : NULL);
     pair(&out, "restore", start->restore ? "1" : NULL);
@@ -147,6 +151,11 @@ int worker_start_decode(const char *data, size_t size, WorkerStart *start) {
             unsigned long v = strtoul(value, &end, 10);
             if (!*value || (end && *end) || v > UINT32_MAX) error = -LINUX_EINVAL;
             else start->restore_member_count = (uint32_t)v;
+        } else if (!strcmp(key, "restore-member-pid")) {
+            char *end = NULL;
+            unsigned long v = strtoul(value, &end, 10);
+            if (!*value || (end && *end) || v > UINT32_MAX) error = -LINUX_EINVAL;
+            else start->restore_member_pid = (uint32_t)v;
         } else if (!strcmp(key, "allow-setuid")) error = flag(&start->allow_setuid, value);
         else if (!strcmp(key, "restore")) error = flag(&start->restore, value);
         else if (!strcmp(key, "restore-lazy")) error = flag(&start->restore_lazy, value);

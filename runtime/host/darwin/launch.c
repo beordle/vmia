@@ -201,7 +201,7 @@ static int is_http_url(const char *s) {
 // or ENOMEM.
 static int member_record_ex(const RunSpec *spec, RunStrings argv, RunStrings env, const char *cwd, const char *user,
                             bool first, bool restore, bool ready, uint32_t restore_member, uint32_t restore_member_count,
-                            char **record, size_t *size) {
+                            uint32_t restore_member_pid, char **record, size_t *size) {
     char *remap = NULL;
     if (restore && run_spec_remap(spec, &remap)) return ENOMEM;
     WorkerStart start = {.argv = argv, .env = env, .cwd = cwd, .user = user, .restore = restore,
@@ -209,6 +209,7 @@ static int member_record_ex(const RunSpec *spec, RunStrings argv, RunStrings env
                          .restore_url = (restore && is_http_url(spec->restore)) ? spec->restore : NULL,
                          .restore_member = restore_member,
                          .restore_member_count = restore_member_count,
+                         .restore_member_pid = restore_member_pid,
                          .remap = remap, .ready = ready};
     worker_start_of_instance(spec, &start);
     if (first) start.publish = spec->publish;
@@ -219,10 +220,11 @@ static int member_record_ex(const RunSpec *spec, RunStrings argv, RunStrings env
 
 static int member_record(const RunSpec *spec, RunStrings argv, RunStrings env, const char *cwd, const char *user,
                          bool first, bool restore, bool ready, char **record, size_t *size) {
-    return member_record_ex(spec, argv, env, cwd, user, first, restore, ready, 0, 0, record, size);
+    return member_record_ex(spec, argv, env, cwd, user, first, restore, ready, 0, 0, 0, record, size);
 }
 
-static unsigned probe_restore_members(const RunSpec *spec, int image_fd) {
+static unsigned probe_restore_members(const RunSpec *spec, int image_fd,
+                                      uint32_t member_pids[SNAPSHOT_SESSION_LIMIT]) {
     if (!spec->restore) return 1;
     SnapshotSessionSource *sess = calloc(1, sizeof(*sess));
     if (!sess) return 1;
@@ -233,14 +235,19 @@ static unsigned probe_restore_members(const RunSpec *spec, int image_fd) {
         if (!posix_snapshot_source_file_init(&src, &fsrc, image_fd) &&
             snapshot_session_read_source(&src, sess) == 1 && sess->session.members > 1) {
             members = sess->session.members;
+            for (unsigned i = 0; i < members && i < SNAPSHOT_SESSION_LIMIT; ++i)
+                member_pids[i] = sess->member_span[i].pid;
         }
     } else if (is_http_url(spec->restore)) {
         SnapshotHttpSource *hsrc = calloc(1, sizeof(*hsrc));
         SnapshotSource src;
         int allow_http = strncmp(spec->restore, "http://", 7) == 0;
         if (hsrc && !snapshot_source_http_init(&src, hsrc, NULL, spec->restore, allow_http)) {
-            if (snapshot_session_read_source(&src, sess) == 1 && sess->session.members > 1)
+            if (snapshot_session_read_source(&src, sess) == 1 && sess->session.members > 1) {
                 members = sess->session.members;
+                for (unsigned i = 0; i < members && i < SNAPSHOT_SESSION_LIMIT; ++i)
+                    member_pids[i] = sess->member_span[i].pid;
+            }
             snapshot_source_http_destroy(hsrc);
         }
         free(hsrc);
@@ -641,16 +648,17 @@ int instance_run(const RunSpec *spec) {
     PrivateInstance own = {.supervisor = -1};
 
     unsigned restore_members = 1;
+    uint32_t restore_member_pids[SNAPSHOT_SESSION_LIMIT] = {0};
     if (spec->restore && !is_http_url(spec->restore)) {
         if ((image = open(spec->restore, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) < 0) {
             fail("cannot open the snapshot %s: %s", spec->restore, strerror(errno));
             goto done;
         }
         member.restore = image;
-        restore_members = probe_restore_members(spec, image);
+        restore_members = probe_restore_members(spec, image, restore_member_pids);
     } else if (spec->restore && is_http_url(spec->restore)) {
         member.restore_remote = 1;
-        restore_members = probe_restore_members(spec, -1);
+        restore_members = probe_restore_members(spec, -1, restore_member_pids);
     }
     if (restore_members > 1) {
         free(record);
@@ -658,7 +666,7 @@ int instance_run(const RunSpec *spec) {
         size = 0;
         RunStrings no_env = {0};
         if ((error = member_record_ex(spec, spec->argv, no_env, spec->cwd, spec->user, true, true, spec->detach,
-                                      0, restore_members, &record, &size))) {
+                                      0, restore_members, restore_member_pids[0], &record, &size))) {
             fail("cannot encode session restore record");
             goto done;
         }
@@ -713,7 +721,7 @@ int instance_run(const RunSpec *spec) {
             RestorePeerArg *arg = calloc(1, sizeof(*arg));
             if (!arg) continue;
             if (member_record_ex(spec, spec->argv, no_env, spec->cwd, spec->user, false, true, false,
-                                 i, restore_members, &arg->record, &arg->size)) {
+                                 i, restore_members, restore_member_pids[i], &arg->record, &arg->size)) {
                 free(arg);
                 continue;
             }
