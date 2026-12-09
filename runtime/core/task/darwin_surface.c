@@ -30,7 +30,7 @@ static uint32_t surface_id(const DarwinSurface *surface) {
     return surface->host_id ? surface->host_id : surface->object.index;
 }
 
-enum { SEED_OFFSET = 12, SURFACE_STATE_OFFSET = 128 };
+enum { SEED_OFFSET = 12, SURFACE_STATE_OFFSET = 128, SURFACE_CASTING_OFFSET = 0x2c };
 
 static int64_t unmap_surface_range(KernelTask *task, const GuestHost *host, uint64_t address, uint64_t size) {
     GuestSyscall unmap = {.number = 215, .args = {address, size}};
@@ -127,6 +127,7 @@ static uint32_t create_surface_backing(Instance *instance, uint64_t page, const 
     int error = view ? host_memory_grow(handle, view, 0, size) : -LINUX_ENOMEM;
     if (!error) {
         *(DarwinSurfaceMeta *)view = (DarwinSurfaceMeta){.layout = *layout, .host_id = host_id};
+        view[page + SURFACE_CASTING_OFFSET] = layout->pixel_size_casting_allowed;
         if (pixels)
             for (uint32_t row = 0; row < layout->height; ++row)
                 memcpy(view + 2 * page + row * (size_t)layout->bytes_per_row, pixels + row * (size_t)stride,
@@ -186,6 +187,7 @@ static DarwinSurfaceLayout scanout_layout(uint64_t page) {
         .width = DARWIN_FRAMEBUFFER_WIDTH, .height = DARWIN_FRAMEBUFFER_HEIGHT, .bytes_per_element = 4,
         .bytes_per_row = row, .pixel_format = UINT32_C(0x42475241), // BGRA
         .size = (row * DARWIN_FRAMEBUFFER_HEIGHT + page - 1) & ~(page - 1),
+        .pixel_size_casting_allowed = 1,
     };
 }
 
