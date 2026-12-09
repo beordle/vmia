@@ -26,13 +26,6 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-struct InstancePty {
-    InstancePty *next;
-    uint32_t id;
-    int lifetime, locked;
-    char path[PATH_MAX];
-};
-
 struct InstanceGuardedHold {
     InstanceGuardedHold *next;
     int64_t id;
@@ -147,7 +140,7 @@ int instance_jobs_camera(InstanceJobs *jobs, int present) {
 static void start_dials(InstanceJobs *jobs, const char *egress);
 
 int instance_jobs_init(InstanceJobs *instance, const char *egress) {
-    *instance = (InstanceJobs){.events = kqueue(), .next_terminal = 1, .shared_fd = -1};
+    *instance = (InstanceJobs){.events = kqueue(), .shared_fd = -1};
     if (instance->events < 0) return errno;
     if (fcntl(instance->events, F_SETFD, FD_CLOEXEC)) return errno;
     instance->records = calloc(1, sizeof(*instance->records));
@@ -163,13 +156,6 @@ int instance_jobs_init(InstanceJobs *instance, const char *egress) {
     return 0;
 }
 
-static void close_pty(InstancePty **entry) {
-    InstancePty *terminal = *entry;
-    *entry = terminal->next;
-    close(terminal->lifetime);
-    free(terminal);
-}
-
 static int64_t remove_guarded_hold(InstanceGuardedHold **entry) {
     InstanceGuardedHold *hold = *entry;
     int64_t id = hold->id;
@@ -180,7 +166,6 @@ static int64_t remove_guarded_hold(InstanceGuardedHold **entry) {
 }
 
 void instance_jobs_destroy(InstanceJobs *instance) {
-    while (instance->terminals) close_pty(&instance->terminals);
     while (instance->guarded_holds) remove_guarded_hold(&instance->guarded_holds);
     while (instance->exit_watches) {
         InstanceExitWatch *watch = instance->exit_watches;
@@ -388,16 +373,10 @@ void instance_jobs_reap(InstanceJobs *instance) {
                 int32_t guest = kernel_ptable_pid_of_host(&instance->table, (int64_t)ready[i].ident);
                 if (guest) jobs_exit(instance, guest);
             } else if (ready[i].flags & EV_EOF) {
-                InstancePty **entry = &instance->terminals;
-                while (*entry && (*entry)->lifetime != (int)ready[i].ident) entry = &(*entry)->next;
-                if (*entry) {
-                    close_pty(entry);
-                } else {
-                    InstanceGuardedHold **hold = &instance->guarded_holds;
-                    while (*hold && (*hold)->watch != (int)ready[i].ident) hold = &(*hold)->next;
-                    if (*hold) kernel_broker_hold_release(instance->holds, &broker_host, instance,
-                                                         remove_guarded_hold(hold));
-                }
+                InstanceGuardedHold **hold = &instance->guarded_holds;
+                while (*hold && (*hold)->watch != (int)ready[i].ident) hold = &(*hold)->next;
+                if (*hold) kernel_broker_hold_release(instance->holds, &broker_host, instance,
+                                                      remove_guarded_hold(hold));
             }
         }
     }
@@ -446,33 +425,6 @@ int instance_jobs_start(InstanceJobs *instance, pid_t host, int32_t guest) {
     }
     if (!error && guest && !instance->restoring) instance->restoring = guest;
     return error;
-}
-
-static int open_master(InstanceJobs *instance, int lifetime, int32_t *value, int *file) {
-    // Pseudo-terminals live in core/tty/pty.c across every host; host posix_openpt() is retired.
-    (void)instance;
-    (void)lifetime;
-    (void)value;
-    (void)file;
-    return ENOSYS;
-}
-
-static InstancePty *find_terminal(InstanceJobs *instance, uint32_t id) {
-    for (InstancePty *term = instance->terminals; term; term = term->next)
-        if (term->id == id) return term;
-    return NULL;
-}
-
-static int matches_terminal(const InstancePty *terminal, int fd, int master) {
-    if (fd < 0) return 0;
-    if (master) {
-        const char *path = ptsname(fd);
-        return path && !strcmp(path, terminal->path);
-    }
-    struct stat supplied, replica;
-    return !fstat(fd, &supplied) && S_ISCHR(supplied.st_mode) &&
-           !stat(terminal->path, &replica) && supplied.st_rdev == replica.st_rdev &&
-           supplied.st_dev == replica.st_dev && supplied.st_ino == replica.st_ino;
 }
 
 static int native_child(pid_t parent, pid_t child, struct timeval *started) {
@@ -571,38 +523,8 @@ static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request
         if ((uint32_t)request->argument == KERNEL_TCGETS) return darwin_tty_get_mode(argument, &reply->mode);
         return darwin_serial_control(argument, (uint32_t)request->argument, request->target, &reply->value);
     }
-    }
-    if (operation == JOB_TTY_OPEN) return open_master(instance, argument, &reply->value, file);
-    if (operation == JOB_TTY_IDENTIFY) {
-        for (InstancePty *term = instance->terminals; term; term = term->next) {
-            if (!matches_terminal(term, argument, 0)) continue;
-            reply->value = (int32_t)term->id;
-            return 0;
-        }
-        return ENOTTY;
-    }
-    InstancePty *terminal = find_terminal(instance, request->terminal);
-    switch (operation) {
-    case JOB_TTY_PEER: {
-        if (!terminal) return ENOENT;
-        if (terminal->locked) return EIO;
-        if (request->argument < 0 || request->argument > 2) return EINVAL;
-        const int modes[] = {O_RDONLY, O_WRONLY, O_RDWR};
-        *file = open(terminal->path, modes[request->argument] | O_NOCTTY | O_CLOEXEC);
-        return *file < 0 ? errno : 0;
-    }
-    case JOB_TTY_LOCK:
-        if (!terminal || !matches_terminal(terminal, argument, 1)) return ENOTTY;
-        terminal->locked = request->argument != 0;
-        return 0;
-    case JOB_TTY_SET_SIZE: case JOB_TTY_GET_MODE: case JOB_TTY_SET_MODE: case JOB_TTY_BYTES:
-        if (!terminal || !matches_terminal(terminal, argument, request->target)) return ENOTTY;
-        if (operation == JOB_TTY_GET_MODE) return darwin_tty_get_mode(argument, &reply->mode);
-        if (operation == JOB_TTY_SET_MODE) return darwin_tty_set_mode(argument, &request->mode, TCSANOW);
-        if (operation == JOB_TTY_BYTES) return ioctl(argument, FIONREAD, &reply->value) ? errno : 0;
-        _Static_assert(sizeof(struct winsize) == sizeof(request->window), "PTY window layout");
-        return ioctl(argument, TIOCSWINSZ, request->window) ? errno : 0;
-    default: return EINVAL;
+    default:
+        return EINVAL;
     }
 }
 
