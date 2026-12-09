@@ -1033,29 +1033,6 @@ const KernelSnapshotFileKind kernel_pty_snapshot_kind = {
     KERNEL_SNAPSHOT_FILE_PTY, 0, pty_snapshot_restore, pty_snapshot_link,
 };
 
-int kernel_pty_snapshot_take_console(struct KernelSnapshotRestore *restore, const GuestFdTable *table,
-                                     GuestFileDescription **master) {
-    if (!restore || !table || !master) return -LINUX_EINVAL;
-    for (int fd = 0; fd < 3; ++fd) {
-        const GuestFdResource *res = guest_fd_get(table, fd);
-        if (kernel_pty_file(res) != 1) continue;
-        const PtyFile *rep = res->metadata;
-        RestoredPty *kept = kernel_snapshot_object(restore, pty_snapshot_key(rep->index));
-        if (!kept || kept->master_taken || !kept->master_end.ops) continue;
-        PtyFile *mf = kept->master_end.metadata;
-        lock(mf->instance);
-        end_of(mf)->flags = KOPEN_RDWR | KOPEN_NONBLOCK | KOPEN_LARGEFILE;
-        unlock(mf->instance);
-        GuestFileDescription *desc = description(kept->master_end);
-        if (!desc) return -LINUX_ENOMEM;
-        kept->master_taken = 1;
-        kept->master_end = (GuestFdResource){0};
-        *master = desc;
-        return 1;
-    }
-    return 0;
-}
-
 int kernel_pty_attach_console(struct Instance *instance, GuestFdTable *table, GuestFileDescription **master) {
     *master = NULL;
     if (!instance || !instance->ptys || !instance->objects || !table) return 0;

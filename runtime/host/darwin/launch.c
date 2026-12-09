@@ -577,7 +577,7 @@ static int start_record(const RunSpec *spec, char **record, size_t *size) {
     RunStrings environment = {0};
     if (!spec->restore && run_spec_environment(spec, environ, &environment)) return ENOMEM;
     bool use_tty = !spec->detach && !spec->restore &&
-                   (spec->tty || isatty(STDIN_FILENO) || isatty(STDOUT_FILENO) || isatty(STDERR_FILENO));
+                   (spec->tty || (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)));
     uint16_t cols = 0, rows = 0;
     if (use_tty) {
         if (spec->tty_cols > 0) cols = (uint16_t)spec->tty_cols;
