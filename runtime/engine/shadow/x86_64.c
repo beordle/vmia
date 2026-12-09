@@ -967,6 +967,7 @@ static X86Block *record_block(X86ShadowSpace *engine, uint64_t guest_rip, size_t
     b->shared = 0;
     b->region = 0;
     b->source = NULL;
+    b->in_patches = NULL;
     if (index_block(engine, b)) {
         free_record(engine, b, sizeof(*b));
         return NULL;
@@ -996,12 +997,34 @@ static X86Block *record_block(X86ShadowSpace *engine, uint64_t guest_rip, size_t
     return b;
 }
 
-// Block b goes: no lookup finds it any more, nor a cell (its key is emptied). A thread in it runs
-// it out; its code stays until its bank is reused (recycle_locked), and so does its record, on
-// the list of forgotten blocks: a lookup without the lock may still be reading it
-// (find_block_unlocked), and a fault in its code is still at a guest instruction
-// (find_instruction). Links into it are the caller's to undo.
+static void remove_patch(X86ShadowSpace *engine, DirectPatch *p) {
+    if (p->prev) p->prev->next = p->next;
+    else engine->patches = p->next;
+    if (p->next) p->next->prev = p->prev;
+    if (p->target) {
+        if (p->t_prev) p->t_prev->t_next = p->t_next;
+        else p->target->in_patches = p->t_next;
+        if (p->t_next) p->t_next->t_prev = p->t_prev;
+        p->target = NULL;
+    }
+    free_record(engine, p, sizeof(*p));
+}
+
+static void unpatch_block(X86ShadowSpace *engine, X86Block *b) {
+    while (b->in_patches) {
+        DirectPatch *p = b->in_patches;
+        set_code32(engine, p->patch_site, p->orig_rel32);
+        remove_patch(engine, p);
+    }
+}
+
+// Block b goes: no lookup finds it any more, nor a cell (its key is emptied), and every direct
+// branch or inline site linked to it is undone in O(in-degree). A thread in it runs it out; its
+// code stays until its bank is reused (recycle_locked), and so does its record, on the list of
+// forgotten blocks: a lookup without the lock may still be reading it (find_block_unlocked), and a
+// fault in its code is still at a guest instruction (find_instruction).
 static void forget_block(X86ShadowSpace *engine, X86Block *b) {
+    unpatch_block(engine, b);
     evict_table_slot(engine, b->guest_rip, b->shadow_pc);
     __atomic_store_n((uint64_t *)writable(engine, (unsigned char *)(b->shadow_pc - X86_BLOCK_HEADER_BYTES), 8),
                      (uint64_t)X86_TABLE_EMPTY_KEY, __ATOMIC_RELEASE);
@@ -1124,9 +1147,10 @@ static uintptr_t share_shift(const X86ShadowSpace *engine, size_t bank_idx) {
 // independent, so that it runs in every view the same.
 static X86TranslateRequest block_request(X86ShadowSpace *engine, size_t bank_idx, uintptr_t shadow_base, uint64_t guest_rip, size_t avail,
                                          int immutable, int checked) {
+    (void)immutable;
     uintptr_t shift = share_shift(engine, bank_idx);
     const unsigned char *bank = (const unsigned char *)((uintptr_t)engine->banks[bank_idx] + shift);
-    int divert = immutable && !engine->host.refresh_code && engine->host.pause_thread;
+    int divert = !engine->host.refresh_code && engine->host.pause_thread;
     X86TranslateRequest req = (X86TranslateRequest){
         .guest_rip = guest_rip,
         .bytes = guest_memory_data(engine->host.memory, x86_rip_address(guest_rip)),
@@ -1146,7 +1170,7 @@ static X86TranslateRequest block_request(X86ShadowSpace *engine, size_t bank_idx
         .cell_top = (uintptr_t)bank + X86_BANK_BYTES - engine->spaces.banks[bank_idx].cells,
         .insn_actions = engine->host.policy.actions,
         .isa = &engine->host.policy.isa,
-        .immutable = immutable && !engine->host.refresh_code && !gdb_rsp_active(),
+        .immutable = !engine->host.refresh_code && !gdb_rsp_active(),
         .frames_on_stack = engine->host.frames_on_stack,
         .window = window_mode(engine),
         .window_shift = engine->host.window.shift,
@@ -1521,21 +1545,14 @@ static void drop_retired_locked(X86ShadowSpace *engine) {
         next = b->next_all;
         if (in_retired(engine, b->shadow_pc)) forget_block(engine, b);
     }
-    // Links into retired blocks are undone, also those between two of them, so that a thread still
-    // in them leaves; links out of them are only forgotten.
-    DirectPatch **pslot = &engine->patches;
-    while (*pslot) {
-        DirectPatch *p = *pslot;
+    // Links into retired blocks were undone by forget_block above; links out of them are forgotten.
+    for (DirectPatch *p = engine->patches, *next; p; p = next) {
+        next = p->next;
         int32_t rel;
         memcpy(&rel, (const void *)p->patch_site, 4);
         int into = in_retired(engine, p->patch_site + 4 + (uintptr_t)(intptr_t)rel);
         if (into) set_code32(engine, p->patch_site, p->orig_rel32);
-        if (into || in_retired(engine, p->patch_site)) {
-            *pslot = p->next;
-            free_record(engine, p, sizeof(*p));
-        } else {
-            pslot = &p->next;
-        }
+        if (into || in_retired(engine, p->patch_site)) remove_patch(engine, p);
     }
     empty_retired_cells_locked(engine);
 }
@@ -2041,16 +2058,13 @@ static void share_leave_locked(X86ShadowSpace *engine, uint64_t start, uint64_t 
             leaving = b;
         }
     }
-    for (DirectPatch **slot = &engine->patches; *slot;) {
-        DirectPatch *p = *slot;
+    for (DirectPatch *p = engine->patches, *next; p; p = next) {
+        next = p->next;
         int32_t rel;
         memcpy(&rel, (const void *)p->patch_site, 4);
         if (in_shared(engine, p->patch_site + 4 + (uintptr_t)(intptr_t)rel)) {
             set_code32(engine, p->patch_site, p->orig_rel32);
-            *slot = p->next;
-            free_record(engine, p, sizeof(*p));
-        } else {
-            slot = &p->next;
+            remove_patch(engine, p);
         }
     }
     shadow_share_records_clear(&engine->share);
@@ -2219,15 +2233,22 @@ void x86_shadow_raise(X86ThreadState *state, X86ShadowSignal signal) {
 }
 
 
-static int add_patch(X86ShadowSpace *engine, uintptr_t patch_site, int32_t orig_rel32, uint64_t target_rip, size_t target_bytes) {
+static int add_patch(X86ShadowSpace *engine, uintptr_t patch_site, int32_t orig_rel32, X86Block *target) {
     DirectPatch *p = new_record(engine, sizeof(*p));
     if (!p) return -1;
     p->patch_site = patch_site;
     p->orig_rel32 = orig_rel32;
-    p->target_rip = target_rip;
-    p->target_bytes = target_bytes;
+    p->target_rip = block_start(target);
+    p->target_bytes = target->guest_bytes;
+    p->prev = NULL;
     p->next = engine->patches;
+    if (engine->patches) engine->patches->prev = p;
     engine->patches = p;
+    p->target = target;
+    p->t_prev = NULL;
+    p->t_next = target->in_patches;
+    if (target->in_patches) target->in_patches->t_prev = p;
+    target->in_patches = p;
     return 0;
 }
 
@@ -2247,8 +2268,8 @@ static int rel32_to(uintptr_t field, uintptr_t target, int32_t *orig_rel32, int3
 
 // Points the branch whose rel32 is at patch_site to block b, remembering how to undo it. A branch of
 // shared code is linked only within its region, and never undone (share_link_locked).
-static void link_block(X86ShadowSpace *engine, uintptr_t patch_site, const X86Block *b) {
-    if (!b->immutable) return; // a mutable target can go away without its page being watched
+static void link_block(X86ShadowSpace *engine, uintptr_t patch_site, X86Block *b) {
+    if (b->forgotten || b->transient) return;
     if (__atomic_load_n(&engine->diverting, __ATOMIC_SEQ_CST)) return; // x86_shadow_divert_threads
     if (in_shared(engine, patch_site)) {
         share_link_locked(engine, patch_site, b);
@@ -2256,7 +2277,7 @@ static void link_block(X86ShadowSpace *engine, uintptr_t patch_site, const X86Bl
     }
     int32_t orig_rel, new_rel;
     if (!rel32_to(patch_site, b->shadow_pc, &orig_rel, &new_rel) ||
-        add_patch(engine, patch_site, orig_rel, block_start(b), b->guest_bytes))
+        add_patch(engine, patch_site, orig_rel, b))
         return;
     set_code32(engine, patch_site, new_rel);
     ++engine->stats.direct_patches;
@@ -2302,12 +2323,12 @@ enum { LEARN_LINK, LEARN_SKIP, LEARN_QUIET };
 // that this process keeps to itself, neither, and this process asks no more (share_quiet): another
 // process may link the site, and the site compares for it.
 static int learn_choice(X86ShadowSpace *engine, uint32_t region, const X86Block *to) {
-    if (!region) return to && !to->transient && to->immutable ? LEARN_LINK : LEARN_SKIP;
+    if (!region) return to && !to->transient && !to->forgotten ? LEARN_LINK : LEARN_SKIP;
     if (to && to->shared && to->region == region) return LEARN_LINK;
     return to && share_in_region(engine, to->guest_rip, region) ? LEARN_QUIET : LEARN_SKIP;
 }
 
-static void learn_site_in(X86ShadowSpace *engine, uintptr_t learn_jump, uintptr_t link_jump, const X86Block *b,
+static void learn_site_in(X86ShadowSpace *engine, uintptr_t learn_jump, uintptr_t link_jump, X86Block *b,
                           uint32_t region) {
     const unsigned char *a = (const unsigned char *)learn_jump;
     int32_t a_rel, lookup_rel = (int32_t)(link_jump - learn_jump);
@@ -2324,7 +2345,7 @@ static void learn_site_in(X86ShadowSpace *engine, uintptr_t learn_jump, uintptr_
         // A link in shared code is never undone (share_leave_locked): it has no DirectPatch.
         if (choice == LEARN_LINK && (c.wide || (compare >= INT32_MIN && compare <= INT32_MAX)) &&
             rel32_to(link_jump + 1, b->shadow_pc, &orig_rel, &new_rel) &&
-            (region || !add_patch(engine, link_jump + 1, orig_rel, block_start(b), b->guest_bytes))) {
+            (region || !add_patch(engine, link_jump + 1, orig_rel, b))) {
             // D at a boundary of its size: one store, which the compare reads whole.
             if (c.wide) __atomic_store_n((int64_t *)(void *)writable(engine, (unsigned char *)c.d, 8), compare, __ATOMIC_RELAXED);
             else set_code32(engine, c.d, (int32_t)compare);
@@ -2345,11 +2366,11 @@ static void learn_site_in(X86ShadowSpace *engine, uintptr_t learn_jump, uintptr_
         // B leads where the translator made it (the link was undone, or the thread diverted):
         // link it again, to undo back to there, or stop comparing. B itself stays: the lookup
         // cannot take its threads where the block has a hit stub (shadow_emit.c, emit_hit_stub).
-        const X86Block *to = b && b->guest_rip == first ? b : find_block(engine, first);
+        X86Block *to = b && b->guest_rip == first ? b : find_block(engine, first);
         int32_t orig_rel, new_rel;
         int choice = learn_choice(engine, region, to);
         if (choice == LEARN_LINK && rel32_to(link_jump + 1, to->shadow_pc, &orig_rel, &new_rel) &&
-            (region || !add_patch(engine, link_jump + 1, orig_rel, block_start(to), to->guest_bytes))) {
+            (region || !add_patch(engine, link_jump + 1, orig_rel, to))) {
             set_rel32(engine, link_jump, new_rel);
         } else {
             if (choice == LEARN_QUIET) share_quiet_add(engine, learn_jump);
@@ -2367,7 +2388,7 @@ static void learn_site_in(X86ShadowSpace *engine, uintptr_t learn_jump, uintptr_
     }
 }
 
-static void learn_site(X86ShadowSpace *engine, uintptr_t learn_jump, uintptr_t link_jump, const X86Block *b) {
+static void learn_site(X86ShadowSpace *engine, uintptr_t learn_jump, uintptr_t link_jump, X86Block *b) {
     if (__atomic_load_n(&engine->diverting, __ATOMIC_SEQ_CST)) return; // x86_shadow_divert_threads
     if (!in_shared(engine, learn_jump)) {
         learn_site_in(engine, learn_jump, link_jump, b, 0);
@@ -3006,7 +3027,7 @@ static int divert_locked(X86ShadowSpace *engine, X86ThreadState *state, uintptr_
     if (!in_bank(engine, pc) || !code_alive(engine, state->epoch, pc)) return 0;
     X86TranslateRequest req;
     const X86Block *b = block_at_locked(engine, pc, &req);
-    if (!b || !b->immutable || req.poll_safe_points) return 0;
+    if (!b || req.poll_safe_points) return 0;
     if (b->shared) return stop_in_shared_locked(engine, state, pc, &req, b);
     X86TranslateResult res;
     if (x86_64_translate_block(&req, &res)) return 0;
@@ -3033,20 +3054,14 @@ static int divert_locked(X86ShadowSpace *engine, X86ThreadState *state, uintptr_
             memcpy(&made, res.code + compare, 4);
             if (memcmp(&made, (const void *)(base + compare), 4)) set_code32(engine, base + compare, made);
         }
-        DirectPatch **pslot = &engine->patches;
-        while (*pslot) {
-            DirectPatch *p = *pslot;
-            if (p->patch_site - base < b->code_bytes) {
-                *pslot = p->next;
-                free_record(engine, p, sizeof(*p));
-            } else {
-                pslot = &p->next;
-            }
+        for (DirectPatch *p = engine->patches, *next; p; p = next) {
+            next = p->next;
+            if (p->patch_site - base < b->code_bytes) remove_patch(engine, p);
         }
         if (!__atomic_exchange_n(&state->diverted, 1, __ATOMIC_SEQ_CST)) __atomic_add_fetch(&engine->diverting, 1, __ATOMIC_SEQ_CST);
         ++engine->stats.diversions;
-    } else if (offset < res.stub_offset) {
-        done = 0; // past B, in the lookup: on to the next block
+    } else if (offset < res.stub_offset || (b->checked && offset >= res.check_offset)) {
+        done = 0; // past B in the lookup, or inside emit_source_check: retry on next tick
     }
     free(res.code);
     return done;
@@ -3242,16 +3257,12 @@ static void invalidate_range_locked(X86ShadowSpace *engine, uint64_t start, uint
 
     if (engine->max_block_end != 0 && start < engine->max_block_end && end > engine->min_block_rip) {
         // 1. Unpatch any direct jumps whose target overlaps [start, end).
-        DirectPatch **pslot = &engine->patches;
-        while (*pslot) {
-            DirectPatch *p = *pslot;
+        for (DirectPatch *p = engine->patches, *next; p; p = next) {
+            next = p->next;
             uint64_t p_end = p->target_rip + p->target_bytes;
             if (p->target_rip < end && p_end > start) {
                 set_code32(engine, p->patch_site, p->orig_rel32);
-                *pslot = p->next;
-                free_record(engine, p, sizeof(*p));
-            } else {
-                pslot = &p->next;
+                remove_patch(engine, p);
             }
         }
 

@@ -141,6 +141,9 @@ typedef struct X86Block {
     // A block of code that may change (not immutable) is listed by each page it has bytes in
     // (CodePage): its first page's list through next_on_page[0], the next page's through [1].
     struct X86Block *next_on_page[2];
+    // Direct branches and inline sites currently linked to this block; undone in O(in-degree)
+    // when forget_block() drops it (including mutable JIT blocks on write-watch / stale traps).
+    struct DirectPatch *in_patches;
 } X86Block;
 
 // A direct branch linked to a block, and how to undo it: patch_site is the address of the rel32 of
@@ -150,7 +153,9 @@ typedef struct DirectPatch {
     int32_t orig_rel32;
     uint64_t target_rip;
     size_t target_bytes;
-    struct DirectPatch *next;
+    struct DirectPatch *prev, *next;
+    struct X86Block *target;
+    struct DirectPatch *t_prev, *t_next;
 } DirectPatch;
 
 // The blocks of code that may change with bytes in one guest page: what a write the engine
