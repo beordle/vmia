@@ -29,6 +29,7 @@
 #include "core/snapshot/lazy.h"
 #include "core/snapshot/session_coord.h"
 #include "host/posix/host_file.h"
+#include "host/posix/postcopy_tcp.h"
 #include "host/posix/snapshot_lazy.h"
 #include "core/instance/instance.h"
 #include "core/instance/process_table.h"
@@ -1765,7 +1766,15 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int 
     if (multi || restore_url || restore_lazy) {
         lazy_source = calloc(1, sizeof(*lazy_source));
         if (!lazy_source) return 125;
-        if (restore_url) {
+        if (restore_url && !strncmp(restore_url, "tcp://", 6)) {
+            SnapshotPostCopySource *pc_src = calloc(1, sizeof(*pc_src));
+            char pc_err[256] = {0};
+            if (!pc_src || posix_postcopy_connect_tcp(restore_url, lazy_source, pc_src, pc_err, sizeof(pc_err)) < 0) {
+                dprintf(diagnostic_fd, "vmia: %s\n", pc_err[0] ? pc_err : "cannot connect to postcopy server");
+                free(pc_src);
+                return 125;
+            }
+        } else if (restore_url) {
             lazy_http = calloc(1, sizeof(*lazy_http));
             int allow_http = strncmp(restore_url, "http://", 7) == 0;
             if (!lazy_http || snapshot_source_http_init(lazy_source, lazy_http, NULL, restore_url, allow_http) < 0) {
@@ -1812,7 +1821,8 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int 
                 posix_snapshot_lazy_host_init(lazy_host, &memory_space->memory, lazy_ops) < 0)
                 return 125;
             snapshot_lazy_init(lazy, &memory_space->memory, lazy_source, lazy_ops, lazy_host, 0);
-            if (restore_url) {
+            if (restore_url && strncmp(restore_url, "tcp://", 6) != 0) {
+                (void)snapshot_lazy_set_primary_ref(lazy, restore_url, lazy_http ? lazy_http->etag : "");
                 lazy_prefetch_state = calloc(1, sizeof(*lazy_prefetch_state));
                 lazy_prefetch = calloc(1, sizeof(*lazy_prefetch));
                 if (lazy_prefetch_state && lazy_prefetch) {
@@ -1822,6 +1832,7 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int 
             }
             restore.lazy = lazy;
         }
+        restore.open_base_source = snapshot_http_open_base_source;
 
         darwin_guest_checkpoint_restore(&restore);
         if (multi) {

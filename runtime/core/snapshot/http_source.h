@@ -34,6 +34,11 @@ int snapshot_source_http_init(SnapshotSource *source, SnapshotHttpSource *backin
                               const FetchSettings *settings, const char *url, int allow_http);
 void snapshot_source_http_destroy(SnapshotHttpSource *backing);
 
+// KernelSnapshotRestore.open_base_source callback backed by SnapshotHttpSource (supports http/https).
+int snapshot_http_open_base_source(void *host, const char *url, const char *etag,
+                                   SnapshotSource *out_source, void **out_handle,
+                                   void (**out_close)(void *handle));
+
 // HTTP/COS-backed ELFROOT3 rootfs pack (43-lazy-snapshot-cos.md, Section 4):
 // Fetches only the ELFROOT3 index + touched 1 MiB blocks via HTTP 206 Range + ETag.
 typedef struct {

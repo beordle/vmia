@@ -45,6 +45,7 @@
 #include "core/snapshot/lazy.h"
 #include "core/instance/instance.h"
 #include "core/instance/process_table.h"
+#include "host/posix/postcopy_tcp.h"
 #include "host/posix/snapshot_lazy.h"
 #include "arch/x86_64/insn_isa.h"
 
@@ -551,7 +552,8 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
     if (guest_cpu_host(GUEST_X86_64, &host)) return "cannot read the host CPU's features";
     MmSpace memory = darwin_x86_memory_view(&worker.space);
     KernelSnapshotRestore restore = {.memory = &memory, .host_cpu = &host, .translator = &x86_isa_translator,
-                                    .remap = start->remap, .thread = restore_thread, .host = threads};
+                                    .remap = start->remap, .thread = restore_thread, .host = threads,
+                                    .open_base_source = snapshot_http_open_base_source};
     int multi = start->restore_member_count > 1;
     Instance *inst = darwin_guest_process()->instance;
     KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
@@ -629,6 +631,8 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
             }
             snapshot_lazy_init(lazy, &worker.memory, &worker.lazy_source, &worker.lazy_ops, lazy_host, 0);
             if (start->restore_url) {
+                (void)snapshot_lazy_set_primary_ref(lazy, start->restore_url,
+                                                    worker.lazy_http ? worker.lazy_http->etag : "");
                 snapshot_prefetch_sequential_init(&worker.lazy_prefetch_state, UINT64_C(1) << 20, &worker.lazy_prefetch);
                 snapshot_lazy_set_policies(lazy, &worker.lazy_prefetch, NULL);
             }
@@ -690,6 +694,39 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
         }
         snapshot_session_source_release(sess_src);
         free(sess_src);
+    } else if (start->restore_url && !strncmp(start->restore_url, "tcp://", 6)) {
+        SnapshotPostCopySource *pc_src = calloc(1, sizeof(*pc_src));
+        if (!pc_src) return "out of memory for postcopy restore";
+        char pc_err[256] = {0};
+        if (posix_postcopy_connect_tcp(start->restore_url, &worker.lazy_source, pc_src, pc_err, sizeof(pc_err)) < 0) {
+            snprintf(message, capacity, "%s", pc_err[0] ? pc_err : "cannot connect to postcopy server");
+            free(pc_src);
+            return message;
+        }
+        if (start->restore_lazy) {
+            SnapshotLazy *lazy = calloc(1, sizeof(*lazy));
+            PosixSnapshotLazyHost *lazy_host = calloc(1, sizeof(*lazy_host));
+            if (!lazy || !lazy_host ||
+                posix_snapshot_lazy_host_init(lazy_host, &worker.memory, &worker.lazy_ops) < 0) {
+                if (lazy_host) posix_snapshot_lazy_host_destroy(lazy_host);
+                free(lazy); free(lazy_host);
+                snapshot_postcopy_client_destroy(pc_src);
+                free(pc_src);
+                return "cannot initialize lazy postcopy snapshot pager";
+            }
+            snapshot_lazy_init(lazy, &worker.memory, &worker.lazy_source, &worker.lazy_ops, lazy_host, 0);
+            worker.lazy = lazy;
+            worker.lazy_host = lazy_host;
+            restore.lazy = lazy;
+            restore.source_base = 0;
+        }
+        darwin_guest_checkpoint_restore(&restore);
+        restore.required_pid = 0;
+        error = kernel_snapshot_restore_source(&restore, &worker.lazy_source);
+        if (!start->restore_lazy) {
+            snapshot_postcopy_client_destroy(pc_src);
+            free(pc_src);
+        }
     } else if (start->restore_url) {
         SnapshotHttpSource *http_src = calloc(1, sizeof(*http_src));
         if (!http_src) return "out of memory for HTTP snapshot restore";
@@ -712,6 +749,7 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
                 return "cannot initialize lazy HTTP snapshot pager";
             }
             snapshot_lazy_init(lazy, &worker.memory, &worker.lazy_source, &worker.lazy_ops, lazy_host, 0);
+            (void)snapshot_lazy_set_primary_ref(lazy, start->restore_url, http_src->etag);
             snapshot_prefetch_sequential_init(&worker.lazy_prefetch_state, UINT64_C(1) << 20, &worker.lazy_prefetch);
             snapshot_lazy_set_policies(lazy, &worker.lazy_prefetch, NULL);
             worker.lazy = lazy;

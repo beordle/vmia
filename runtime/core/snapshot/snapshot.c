@@ -671,11 +671,38 @@ void snapshot_heat_static_init(SnapshotStaticHeat *heat, const KernelSnapshotSav
     policy->context = heat;
 }
 
+typedef struct {
+    const char *urls[SNAPSHOT_LAZY_MAX_BASES];
+    const char *etags[SNAPSHOT_LAZY_MAX_BASES];
+    unsigned count;
+} SaveBaseRefTable;
+
+static int save_base_ref_intern(SaveBaseRefTable *table, SnapshotWriter *out,
+                                const char *url, const char *etag, uint32_t *out_id) {
+    for (unsigned i = 0; i < table->count; ++i) {
+        if (!strcmp(table->urls[i], url) && !strcmp(table->etags[i], etag)) {
+            *out_id = i;
+            return 0;
+        }
+    }
+    if (table->count >= SNAPSHOT_LAZY_MAX_BASES) return -LINUX_ENOSPC;
+    uint32_t id = table->count++;
+    table->urls[id] = url;
+    table->etags[id] = etag;
+    begin_section(out, SNAPSHOT_BASE_REF);
+    snapshot_put_u32(out, id);
+    snapshot_put_string(out, url);
+    snapshot_put_string(out, etag);
+    snapshot_end(out);
+    *out_id = id;
+    return out->error;
+}
+
 // The contents of one mapping, as runs of pages that are not zero. Pages the host says were never
 // touched are not read at all; an unreadable mapping is made readable meanwhile. When `filter_tier`
 // >= 0 and `save->heat` is set, only pages whose heat tier equals `filter_tier` are emitted.
 static int put_pages_tier(KernelSnapshotSave *save, SnapshotWriter *out, GuestRegion region, int filter_tier,
-                          uint64_t *emitted_pages) {
+                          uint64_t *emitted_pages, SaveBaseRefTable *base_refs) {
     const MmSpace *space = save->memory;
     const GuestMemory *memory = space->memory;
     size_t page = memory->page_size;
@@ -710,8 +737,33 @@ static int put_pages_tier(KernelSnapshotSave *save, SnapshotWriter *out, GuestRe
         int known = untouched && !save->untouched(save->host, chunk_start, count * page, untouched);
         for (uint64_t i = 0; i < count && !error; ++i) {
             uint64_t address = chunk_start + i * page;
-            int skip_tier = 0;
-            if (filter_tier >= 0 && save->heat && save->heat->tier) {
+            // Zero-drain incremental snapshot: if this page belongs to an untouched MISSING chunk
+            // backed by a remote base snapshot URL, never touch/fault it; emit SNAPSHOT_PAGE_REF once.
+            SnapshotLazyChunk ref_chunk;
+            const char *ref_url = NULL, *ref_etag = NULL;
+            int is_remote_missing = base_refs && memory->lazy &&
+                                    snapshot_lazy_find_missing_ref(memory->lazy, address, &ref_chunk,
+                                                                   &ref_url, &ref_etag);
+            if (is_remote_missing && address == ref_chunk.start && (filter_tier < 0 || filter_tier == 2)) {
+                uint32_t base_id = 0;
+                error = save_base_ref_intern(base_refs, out, ref_url, ref_etag ? ref_etag : "", &base_id);
+                if (!error) {
+                    begin_section(out, SNAPSHOT_PAGE_REF);
+                    snapshot_put_u32(out, base_id);
+                    snapshot_put_u64(out, ref_chunk.start);
+                    snapshot_put_u64(out, ref_chunk.length);
+                    snapshot_put_u64(out, ref_chunk.source_offset);
+                    snapshot_put_u64(out, ref_chunk.stored_length);
+                    snapshot_put_u8(out, ref_chunk.codec);
+                    snapshot_put_u8(out, ref_chunk.shared);
+                    snapshot_put_u8(out, ref_chunk.has_sha256);
+                    if (ref_chunk.has_sha256) snapshot_put_bytes(out, ref_chunk.sha256, 32);
+                    snapshot_end(out);
+                    if (out->error) error = out->error;
+                }
+            }
+            int skip_tier = is_remote_missing;
+            if (!skip_tier && filter_tier >= 0 && save->heat && save->heat->tier) {
                 uint32_t t = save->heat->tier(save->heat->context, address, &region);
                 if (t > 2) t = 2; // clamp custom policy tiers to [0, 2] so pages are never silently dropped
                 skip_tier = (int)t != filter_tier;
@@ -788,8 +840,9 @@ static int put_pages_tier(KernelSnapshotSave *save, SnapshotWriter *out, GuestRe
     return error ? error : out->error;
 }
 
-static int put_pages(KernelSnapshotSave *save, SnapshotWriter *out, GuestRegion region) {
-    return put_pages_tier(save, out, region, -1, NULL);
+static int put_pages(KernelSnapshotSave *save, SnapshotWriter *out, GuestRegion region,
+                     SaveBaseRefTable *base_refs) {
+    return put_pages_tier(save, out, region, -1, NULL, base_refs);
 }
 
 static int mapped_file_digest(const GuestFdResource *file, uint64_t size, uint64_t offset, uint64_t length,
@@ -815,6 +868,8 @@ static int mapped_file_digest(const GuestFdResource *file, uint64_t size, uint64
 
 static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
     const GuestMemory *memory = save->memory->memory;
+    SaveBaseRefTable base_refs = {0};
+    SaveBaseRefTable *base_refs_ptr = snapshot_lazy_has_remote_ref(memory->lazy) ? &base_refs : NULL;
     SnapshotStaticHeat default_heat;
     SnapshotHeatPolicy default_policy;
     int installed_default_heat = 0;
@@ -888,7 +943,7 @@ static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
         snapshot_end(out);
         if (tmpfs || external) continue;
         if (!save->heat) {
-            int error = put_pages(save, out, region);
+            int error = put_pages(save, out, region, base_refs_ptr);
             if (error) return FAIL(save, error, "cannot read guest memory at 0x%llx", (unsigned long long)region.start.value);
         }
     }
@@ -904,7 +959,7 @@ static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
                 KernelTmpFs *tmpfs = tmpfs_of_object(save->files, memory, region.object, &ino);
                 bool external = (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED && !tmpfs;
                 if (tmpfs || external) continue;
-                int error = put_pages_tier(save, out, region, tier, &tier_pages);
+                int error = put_pages_tier(save, out, region, tier, &tier_pages, base_refs_ptr);
                 if (error) return FAIL(save, error, "cannot read guest memory at 0x%llx", (unsigned long long)region.start.value);
             }
             if (tier == 0 && tier_pages > 0) {
@@ -1216,7 +1271,8 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     KernelProcess *process = save->process;
     if (!process->abi || !process->abi->context_encode)
         return FAIL(save, -LINUX_ENOTSUP, "this worker cannot save a guest's registers");
-    if (save->memory && save->memory->memory && snapshot_lazy_active(save->memory->memory->lazy)) {
+    if (save->memory && save->memory->memory && snapshot_lazy_active(save->memory->memory->lazy) &&
+        !snapshot_lazy_has_remote_ref(save->memory->memory->lazy)) {
         int drain_err = snapshot_lazy_drain(save->memory->memory->lazy);
         if (drain_err) return FAIL(save, drain_err, "cannot drain lazy snapshot memory before saving");
     }
@@ -1425,6 +1481,14 @@ typedef struct {
     // The mounts (by their index in the mount table) whose file system is another than the
     // snapshot's: a host directory bound anew (restore_mount), such as the same directory as
     // another host sees it. Their files' device and inode numbers are another file system's.
+    // Zero-drain incremental base snapshot references (SNAPSHOT_BASE_REF / SNAPSHOT_PAGE_REF).
+    uint8_t base_lazy_index[SNAPSHOT_LAZY_MAX_BASES];
+    struct {
+        int active;
+        SnapshotSource source;
+        void *handle;
+        void (*close)(void *handle);
+    } eager_bases[SNAPSHOT_LAZY_MAX_BASES];
     bool rebound[KERNEL_MOUNT_MAX];
 } RestoreState;
 
@@ -2279,6 +2343,109 @@ static int restore_sysv(KernelSnapshotRestore *restore, RestoreState *state, uin
 
 typedef int (*SectionReader)(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in);
 
+static int restore_base_ref(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
+    (void)version;
+    uint32_t base_id = snapshot_get_u32(in);
+    char url[1024], etag[256];
+    snapshot_get_string(in, url, sizeof(url));
+    snapshot_get_string(in, etag, sizeof(etag));
+    if (in->error || snapshot_more(in))
+        return FAIL(restore, -LINUX_EINVAL, "damaged SNAPSHOT_BASE_REF section");
+    if (base_id >= SNAPSHOT_LAZY_MAX_BASES)
+        return FAIL(restore, -LINUX_ENOSPC, "too many base snapshot references");
+    if (!restore->open_base_source)
+        return FAIL(restore, -LINUX_ENOTSUP, "incremental snapshot requires a host base-source opener");
+    SnapshotSource bsrc = {0};
+    void *bhandle = NULL;
+    void (*bclose)(void *) = NULL;
+    int err = restore->open_base_source(restore->host, url, etag, &bsrc, &bhandle, &bclose);
+    if (err)
+        return FAIL(restore, err, "cannot open referenced base snapshot %s", url);
+    if (restore->lazy) {
+        int idx = snapshot_lazy_add_base(restore->lazy, url, etag, &bsrc, bhandle, bclose);
+        if (idx < 0) {
+            if (bclose) bclose(bhandle);
+            return FAIL(restore, idx, "cannot register base snapshot %s", url);
+        }
+        state->base_lazy_index[base_id] = (uint8_t)idx;
+    } else {
+        if (state->eager_bases[base_id].active && state->eager_bases[base_id].close)
+            state->eager_bases[base_id].close(state->eager_bases[base_id].handle);
+        state->eager_bases[base_id].active = 1;
+        state->eager_bases[base_id].source = bsrc;
+        state->eager_bases[base_id].handle = bhandle;
+        state->eager_bases[base_id].close = bclose;
+    }
+    return 0;
+}
+
+static int restore_page_ref(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
+    (void)version;
+    uint32_t base_id = snapshot_get_u32(in);
+    uint64_t start = snapshot_get_u64(in);
+    uint64_t length = snapshot_get_u64(in);
+    uint64_t source_offset = snapshot_get_u64(in);
+    uint64_t stored_length = snapshot_get_u64(in);
+    uint8_t codec = snapshot_get_u8(in);
+    uint8_t shared = snapshot_get_u8(in);
+    uint8_t has_sha = snapshot_get_u8(in);
+    uint8_t digest[32] = {0};
+    if (has_sha) snapshot_get_bytes(in, digest, sizeof(digest));
+    if (in->error || snapshot_more(in) || base_id >= SNAPSHOT_LAZY_MAX_BASES || !length)
+        return FAIL(restore, -LINUX_EINVAL, "damaged SNAPSHOT_PAGE_REF section");
+    size_t page = restore->memory->memory->page_size;
+    if ((start % page) || (length % page))
+        return FAIL(restore, -LINUX_EINVAL, "unaligned SNAPSHOT_PAGE_REF range");
+    int found = 0;
+    for (size_t i = 0; i < state->region_count; ++i) {
+        GuestRegion region = state->regions[i];
+        if (start >= region.start.value && length <= region.size - (start - region.start.value)) {
+            found = 1;
+            break;
+        }
+    }
+    if (!found)
+        return FAIL(restore, -LINUX_EINVAL, "SNAPSHOT_PAGE_REF at 0x%llx outside mappings",
+                    (unsigned long long)start);
+    if (restore->lazy) {
+        uint8_t src_idx = state->base_lazy_index[base_id];
+        if (!src_idx) return FAIL(restore, -LINUX_EINVAL, "SNAPSHOT_PAGE_REF names unknown base %u", base_id);
+        int err = snapshot_lazy_add_from(restore->lazy, src_idx, start, length, source_offset, stored_length,
+                                         codec, shared, has_sha ? digest : NULL);
+        if (err) return FAIL(restore, err, "cannot register referenced lazy memory at 0x%llx", (unsigned long long)start);
+        return 0;
+    }
+    if (!state->eager_bases[base_id].active || !state->eager_bases[base_id].source.read)
+        return FAIL(restore, -LINUX_EINVAL, "SNAPSHOT_PAGE_REF names unknown base %u", base_id);
+    const SnapshotSource *bsrc = &state->eager_bases[base_id].source;
+    unsigned char *raw = malloc((size_t)stored_length);
+    unsigned char *buf = (codec != SNAPSHOT_LAZY_CODEC_RAW) ? malloc((size_t)length) : raw;
+    if (!raw || !buf) {
+        if (buf != raw) free(buf);
+        free(raw);
+        return FAIL(restore, -LINUX_ENOMEM, "out of memory");
+    }
+    int err = bsrc->read(bsrc->context, source_offset, (size_t)stored_length, raw);
+    if (!err && codec != SNAPSHOT_LAZY_CODEC_RAW) {
+        if (codec == SNAPSHOT_LAZY_CODEC_LZ4)
+            err = snapshot_lz4_decompress(raw, (size_t)stored_length, buf, (size_t)length);
+        else
+            err = -LINUX_ENOTSUP;
+    }
+    if (!err && has_sha) {
+        uint8_t got[32];
+        sha256(buf, (size_t)length, got);
+        if (memcmp(got, digest, 32) != 0) err = -LINUX_EIO;
+    }
+    if (!err) {
+        for (uint64_t off = 0; off < length; off += page)
+            memcpy(guest_memory_data(restore->memory->memory, start + off), buf + off, page);
+    }
+    if (buf != raw) free(buf);
+    free(raw);
+    return err ? FAIL(restore, err, "cannot materialize referenced page at 0x%llx", (unsigned long long)start) : 0;
+}
+
 static const struct {
     uint32_t type;
     uint32_t version;
@@ -2290,6 +2457,8 @@ static const struct {
     {SNAPSHOT_REGION, 0, "region", restore_region},
     {SNAPSHOT_PAGES, 0, "pages", restore_pages},
     {SNAPSHOT_PAGES_COMPRESSED, 0, "compressed pages", restore_pages_compressed},
+    {SNAPSHOT_BASE_REF, 0, "base reference", restore_base_ref},
+    {SNAPSHOT_PAGE_REF, 0, "page reference", restore_page_ref},
     {SNAPSHOT_PROCESS, 0, "process", restore_process},
     // 2 adds user namespaces to version 1's process and thread records.
     {SNAPSHOT_PROCESS_TABLE, SNAPSHOT_PROCESS_TABLE_VERSION, "process table", restore_process_table},
@@ -2641,6 +2810,9 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
     free(head_buf);
     free(sb.buf);
     if (!error) kernel_process_sigchld_changed(restore->process);
+    for (unsigned i = 0; i < SNAPSHOT_LAZY_MAX_BASES; ++i)
+        if (state.eager_bases[i].active && state.eager_bases[i].close)
+            state.eager_bases[i].close(state.eager_bases[i].handle);
     free(state.files);
     free(state.regions);
     free(state.gaps);

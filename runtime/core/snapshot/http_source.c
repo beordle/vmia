@@ -86,6 +86,37 @@ void snapshot_source_http_destroy(SnapshotHttpSource *backing) {
     backing->url = NULL;
 }
 
+static void close_http_base_source(void *handle) {
+    SnapshotHttpSource *hsrc = handle;
+    if (!hsrc) return;
+    snapshot_source_http_destroy(hsrc);
+    free(hsrc);
+}
+
+int snapshot_http_open_base_source(void *host, const char *url, const char *etag,
+                                   SnapshotSource *out_source, void **out_handle,
+                                   void (**out_close)(void *handle)) {
+    (void)host;
+    if (!url || !out_source || !out_handle || !out_close) return -LINUX_EINVAL;
+    SnapshotHttpSource *hsrc = calloc(1, sizeof(*hsrc));
+    if (!hsrc) return -LINUX_ENOMEM;
+    int allow_http = strncmp(url, "http://", 7) == 0;
+    int err = snapshot_source_http_init(out_source, hsrc, NULL, url, allow_http);
+    if (err) {
+        snapshot_source_http_destroy(hsrc);
+        free(hsrc);
+        return err;
+    }
+    if (etag && *etag && hsrc->etag[0] && strcmp(hsrc->etag, etag) != 0) {
+        snapshot_source_http_destroy(hsrc);
+        free(hsrc);
+        return -LINUX_ESTALE;
+    }
+    *out_handle = hsrc;
+    *out_close = close_http_base_source;
+    return 0;
+}
+
 int snapshot_http_imagefs_open(SnapshotHttpImageFs *out, const char *url, char *err, size_t err_cap) {
     if (!out || !url) return -LINUX_EINVAL;
     memset(out, 0, sizeof(*out));

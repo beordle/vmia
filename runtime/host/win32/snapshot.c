@@ -607,6 +607,7 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
             }
             snapshot_lazy_init(lazy, &image->memory, src, lazy_ops, lazy_host, 0);
             if (restore_url) {
+                (void)snapshot_lazy_set_primary_ref(lazy, restore_url, hsrc ? hsrc->etag : "");
                 ps = calloc(1, sizeof(*ps));
                 pp = calloc(1, sizeof(*pp));
                 if (ps && pp) {
@@ -633,6 +634,7 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
             .host = grouped ? windows_checkpoint : NULL,
             .process_host = GetCurrentProcessId(),
             .required_pid = grouped ? (int32_t)sess_src->member_span[index].pid : 0,
+            .open_base_source = snapshot_http_open_base_source,
             .lazy = lazy, .source_base = m_offset};
         int error = 0;
         if (grouped && index) {
@@ -696,6 +698,7 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
         .share_file = grouped ? share_description : NULL,
         .host = grouped ? windows_checkpoint : NULL,
         .process_host = GetCurrentProcessId(),
+        .open_base_source = snapshot_http_open_base_source,
         .required_pid = grouped ? (int32_t)session.member[index].pid : 0};
     if (grouped && index) {
         KernelProcessTable *table = kernel_process_table(process->process);

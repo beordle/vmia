@@ -92,6 +92,7 @@
 #include "core/instance/window_setting.h"
 #include "../host/linux/engine.h"
 #include "../host/linux/snapshot_lazy.h"
+#include "../host/posix/postcopy_tcp.h"
 #include "core/snapshot/http_source.h"
 #include "core/snapshot/session_coord.h"
 #include "core/event/shared_pipe.h"
@@ -2421,11 +2422,12 @@ static void linux_sleep_1ms(void) {
 }
 
 static void restore_snapshot(WorkerProcess *self, const char *path, X86InsnPolicy *policy) {
+    int is_tcp = strncmp(path, "tcp://", 6) == 0;
     int is_http = strncmp(path, "http://", 7) == 0 || strncmp(path, "https://", 8) == 0;
     int fd = -1;
     struct stat status = {0};
     void *data = MAP_FAILED;
-    if (!is_http) {
+    if (!is_http && !is_tcp) {
         fd = open(path, O_RDONLY | O_CLOEXEC);
         data = fd < 0 || fstat(fd, &status) || !status.st_size ? MAP_FAILED :
             mmap(NULL, (size_t)status.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -2445,7 +2447,16 @@ static void restore_snapshot(WorkerProcess *self, const char *path, X86InsnPolic
     SnapshotSessionSource *sess_src = calloc(1, sizeof(*sess_src));
     if (!sess_src) fail("out of memory for session snapshot");
     int is_session = 0;
-    if (is_http) {
+    if (is_tcp) {
+        SnapshotPostCopySource *pc_src = calloc(1, sizeof(*pc_src));
+        char pc_err[256] = {0};
+        if (!pc_src || posix_postcopy_connect_tcp(path, &self->lazy_source, pc_src, pc_err, sizeof(pc_err)) < 0) {
+            fprintf(stderr, "vmia: %s\n", pc_err[0] ? pc_err : "cannot connect to postcopy server");
+            _exit(EXIT_WORKER_FAILURE);
+        }
+        self->lazy_is_http = 0;
+        is_session = snapshot_session_read_source(&self->lazy_source, sess_src);
+    } else if (is_http) {
         int allow_http = strncmp(path, "http://", 7) == 0;
         if (snapshot_source_http_init(&self->lazy_source, &self->lazy_http, NULL, path, allow_http) < 0) {
             fprintf(stderr, "vmia: cannot open %s: %s\n", path,
@@ -2471,7 +2482,8 @@ static void restore_snapshot(WorkerProcess *self, const char *path, X86InsnPolic
         .translator = &x86_isa_translator,
         .host_kinds = host_file_snapshot_kinds,
         .host_kind_count = sizeof(host_file_snapshot_kinds) / sizeof(host_file_snapshot_kinds[0]),
-        .remap = remap, .thread = restore_thread, .host = self};
+        .remap = remap, .thread = restore_thread, .host = self,
+        .open_base_source = snapshot_http_open_base_source};
     int error = 0;
 
     if (is_session == 1 && sess_src->session.members > 1) {
@@ -2508,7 +2520,17 @@ static void restore_snapshot(WorkerProcess *self, const char *path, X86InsnPolic
                 fail("cannot initialize lazy session snapshot pager");
             snapshot_lazy_init(&self->lazy, &self->space.memory, &self->lazy_source, &self->lazy_ops,
                                &self->lazy_host, 0);
-            if (is_http) {
+            if (is_tcp) {
+        SnapshotPostCopySource *pc_src = calloc(1, sizeof(*pc_src));
+        char pc_err[256] = {0};
+        if (!pc_src || posix_postcopy_connect_tcp(path, &self->lazy_source, pc_src, pc_err, sizeof(pc_err)) < 0) {
+            fprintf(stderr, "vmia: %s\n", pc_err[0] ? pc_err : "cannot connect to postcopy server");
+            _exit(EXIT_WORKER_FAILURE);
+        }
+        self->lazy_is_http = 0;
+        is_session = snapshot_session_read_source(&self->lazy_source, sess_src);
+    } else if (is_http) {
+                (void)snapshot_lazy_set_primary_ref(&self->lazy, path, self->lazy_http.etag);
                 snapshot_prefetch_sequential_init(&self->lazy_prefetch_state, UINT64_C(1) << 20, &self->lazy_prefetch);
                 snapshot_lazy_set_policies(&self->lazy, &self->lazy_prefetch, NULL);
             }
@@ -2589,7 +2611,16 @@ static void restore_snapshot(WorkerProcess *self, const char *path, X86InsnPolic
     snapshot_session_source_release(sess_src);
     free(sess_src);
 
-    if (is_http) {
+    if (is_tcp) {
+        SnapshotPostCopySource *pc_src = calloc(1, sizeof(*pc_src));
+        char pc_err[256] = {0};
+        if (!pc_src || posix_postcopy_connect_tcp(path, &self->lazy_source, pc_src, pc_err, sizeof(pc_err)) < 0) {
+            fprintf(stderr, "vmia: %s\n", pc_err[0] ? pc_err : "cannot connect to postcopy server");
+            _exit(EXIT_WORKER_FAILURE);
+        }
+        self->lazy_is_http = 0;
+        is_session = snapshot_session_read_source(&self->lazy_source, sess_src);
+    } else if (is_http) {
         if (lazy_mode) {
             if (linux_snapshot_lazy_host_init(&self->lazy_host, &self->space.memory, &self->lazy_ops))
                 fail("cannot initialize lazy HTTP snapshot restore");

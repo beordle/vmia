@@ -876,6 +876,12 @@ int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) 
 
 int instance_list_devices(void) { return windows_audio_list_devices(); }
 
+int instance_postcopy_serve(const char *address, const char *snapshot_file, char *message, size_t capacity) {
+    (void)address; (void)snapshot_file;
+    if (message && capacity) snprintf(message, capacity, "postcopy tcp:// server is not yet enabled on Windows");
+    return -LINUX_ENOTSUP;
+}
+
 // The workers are this executable, which wmain dispatches before the command line's main.
 int instance_role(int argc, char **argv) {
     (void)argc;

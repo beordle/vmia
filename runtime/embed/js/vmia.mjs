@@ -141,6 +141,10 @@ export class Vmia {
       aot_call: trampoline.instance.exports.call,
       snapshot_size: () => vmia.#snapshotSize,
       snapshot_read: (offset, length, dstPtr) => vmia.#onSnapshotRead(offset, length, dstPtr),
+      snapshot_base_open: (urlPtr, urlLen, etagPtr, etagLen, sizeOutPtr) =>
+        vmia.#onSnapshotBaseOpen(urlPtr, urlLen, etagPtr, etagLen, sizeOutPtr),
+      snapshot_base_read: (handle, offset, length, dstPtr) =>
+        vmia.#onSnapshotBaseRead(handle, offset, length, dstPtr),
       image_read: (offset, length, dstPtr) => vmia.#onImageRead(offset, length, dstPtr),
       ...vmia.#displayImports(),
       ...netImports(output.network, () => getMemory().buffer, () => vmia.#poke()),
@@ -173,6 +177,9 @@ export class Vmia {
   #inputClosed = false; // and the module was told so
   #size = null; // the terminal's size, when it changed before the instance started
   #snapshotSize = 0n;
+  #baseSources = new Map(); // url -> { size, readRange, etag }
+  #openBases = [];          // handle -> { size, readRange }
+  #baseOpener = null;       // optional (url, etag) => { size, readRange }
   #snapshotRead = null; // (offset: bigint, length: number, dst: Uint8Array) => number (0 or -errno)
   #asyncSnapshot = null; // cooperative async range cache for pages without COOP/COEP / SharedArrayBuffer
   #imageRead = null;    // (offset: bigint, length: number, dst: Uint8Array) => number (0 or -errno)
@@ -232,11 +239,58 @@ export class Vmia {
   }
 
   // Registers a random-access snapshot source (e.g. local file or HTTP/COS Range Fetch Worker)
-  // before `vmia.run(['restore', '--lazy', ...])`.
-  snapshotSource(size, readRange) {
+  // before `vmia.run(['restore', '--lazy', ...])`. Pass `{ url, etag }` to enable zero-drain
+  // incremental snapshots (SNAPSHOT_BASE_REF + SNAPSHOT_PAGE_REF) when snapshotting again.
+  snapshotSource(size, readRange, options = {}) {
     this.#snapshotSize = BigInt(size);
     this.#snapshotRead = readRange;
     this.#asyncSnapshot = null;
+    if (options.url && this.#exports.vmia_snapshot_primary_ref) {
+      const u = new TextEncoder().encode(options.url);
+      const e = new TextEncoder().encode(options.etag ?? '');
+      const uPtr = this.#copyIn(u);
+      const ePtr = this.#copyIn(e);
+      this.#exports.vmia_snapshot_primary_ref(uPtr, u.length, ePtr, e.length);
+      this.#exports.vmia_free(uPtr);
+      this.#exports.vmia_free(ePtr);
+    }
+  }
+
+  // Registers a referenced base snapshot source (for restoring SNAPSHOT_BASE_REF / SNAPSHOT_PAGE_REF
+  // incremental snapshots in Wasm).
+  baseSource(url, size, readRange, etag = '') {
+    this.#baseSources.set(url, { size: BigInt(size), readRange, etag });
+  }
+
+  // Optional dynamic opener `(url, etag) => { size, readRange }` for SNAPSHOT_BASE_REF URLs not
+  // pre-registered via `baseSource()`.
+  onBaseSourceOpen(opener) { this.#baseOpener = opener; }
+
+  #onSnapshotBaseOpen(urlPtr, urlLen, etagPtr, etagLen, sizeOutPtr) {
+    const buf = (this.#memory ?? this.#exports.memory).buffer;
+    const mem = new Uint8Array(buf);
+    const url = new TextDecoder().decode(mem.slice(urlPtr, urlPtr + urlLen));
+    const etag = new TextDecoder().decode(mem.slice(etagPtr, etagPtr + etagLen));
+    let entry = this.#baseSources.get(url);
+    if (!entry && this.#baseOpener) {
+      const opened = this.#baseOpener(url, etag);
+      if (opened) entry = { size: BigInt(opened.size), readRange: opened.readRange, etag: opened.etag ?? etag };
+    }
+    if (!entry) return -2; // -LINUX_ENOENT
+    if (etag && entry.etag && etag !== entry.etag) return -116; // -LINUX_ESTALE
+    const view = new DataView(buf);
+    view.setBigUint64(sizeOutPtr, entry.size, true);
+    const handle = this.#openBases.length;
+    this.#openBases.push(entry);
+    return handle;
+  }
+
+  #onSnapshotBaseRead(handle, offset, length, dstPtr) {
+    const entry = this.#openBases[handle];
+    if (!entry || !entry.readRange) return -5;
+    const dst = new Uint8Array((this.#memory ?? this.#exports.memory).buffer, dstPtr, length);
+    const r = entry.readRange(offset, length, dst);
+    return typeof r === 'number' ? r : 0;
   }
 
   // Registers an asynchronous random-access snapshot source (`async (offset, length) => Uint8Array`)
