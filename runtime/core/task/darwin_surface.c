@@ -392,8 +392,13 @@ void kernel_darwin_surface_cancel_view(KernelTask *task, const GuestHost *host, 
 
 uint32_t kernel_darwin_surface_trap(KernelTask *task, const GuestHost *host, uint32_t connection,
                                    const uint64_t args[8]) {
-    enum { LOCK = 2, UNLOCK = 3, RELEASE = 4, DESTROY_MAPPING = 5, READ_ONLY = 1, AVOID_SYNC = 2 };
+    enum { INCR_USE = 0, DECR_USE = 1, LOCK = 2, UNLOCK = 3, RELEASE = 4, DESTROY_MAPPING = 5,
+           REMOVE_CV_BRIDGED = 8, READ_ONLY = 1, AVOID_SYNC = 2 };
     uint32_t selector = (uint32_t)args[1], id = (uint32_t)args[2];
+    if (selector == INCR_USE || selector == DECR_USE || selector == REMOVE_CV_BRIDGED) {
+        DarwinSurface *surface = find_surface(&task->process->darwin, connection, id);
+        return surface ? 0 : DARWIN_IO_RETURN_NOT_FOUND;
+    }
     if (selector < LOCK || selector > DESTROY_MAPPING) return DARWIN_IO_RETURN_UNSUPPORTED;
     DarwinSurface *surface = find_surface(&task->process->darwin, connection, id);
     if (!surface) return DARWIN_IO_RETURN_NOT_FOUND;
