@@ -402,6 +402,12 @@ int nommu_space_high_band_at(const NommuSpace *space, size_t index, uint64_t *ba
     return 1;
 }
 
+GuestPaged *nommu_space_high_paged_at(NommuSpace *space, size_t index, uint64_t *base) {
+    if (!space || index >= space->high_band_count) return NULL;
+    if (base) *base = space->high_bands[index].base;
+    return &space->high_bands[index].paged;
+}
+
 MmSpace nommu_space_view(NommuSpace *space) {
     if (space->full_64bit) {
         return (MmSpace){
