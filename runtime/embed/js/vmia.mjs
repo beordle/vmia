@@ -140,7 +140,11 @@ export class Vmia {
       ...vmia.#displayImports(),
       ...netImports(output.network, () => vmia.#exports.memory.buffer, () => vmia.#poke()),
     }};
-    imports.gl = output.gl?.imports(() => vmia.#exports.memory) ?? noGl(compiled);
+    const gpuWake = () => {
+      vmia.#exports?.vmia_gpu_wake?.();
+      vmia.#poke();
+    };
+    imports.gl = output.gl?.imports(() => vmia.#exports.memory, gpuWake) ?? noGl(compiled);
     const instance = await WebAssembly.instantiate(compiled, imports);
     vmia.#exports = instance.exports;
     vmia.#exports._initialize();
@@ -442,6 +446,15 @@ export class Vmia {
       display_present: (id, pixels, width, height, stride, scale, alpha) =>
         to('present', id, new Uint8Array(this.#exports.memory.buffer, pixels, stride * (height - 1) + width * 4),
            {width, height, stride, scale, alpha: alpha !== 0}),
+      display_present_gpu: (id, resource, width, height, scale, alpha) =>
+        to('presentGpu', id, resource, {width, height, scale, alpha: alpha !== 0}),
+      audio_open: (rate, channels, bits) => this.#output.audio?.open?.(rate, channels, bits) ?? -1,
+      audio_write: (stream, ptr, bytes) => {
+        if (!this.#output.audio?.write) return -1;
+        const copy = this.#bytes().slice(ptr, ptr + bytes);
+        return this.#output.audio.write(stream, copy);
+      },
+      audio_close: stream => this.#output.audio?.close?.(stream),
     };
   }
 
@@ -554,6 +567,7 @@ export class Vmia {
       this.#feedInput();
       const next = this.#exports.vmia_step(SLICE_NS, status);
       if (next === STEP_DONE) return this.#view().getInt32(status, true);
+      if (options.onStep?.()) return 0;
       if (next === 0n) {
         await nextTurn();
         continue;

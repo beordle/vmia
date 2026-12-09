@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -235,14 +236,14 @@ static int fs_describe_file(void *opaque, const GuestFdResource *file, char *out
 }
 
 static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
-    const ProxyFs *fs = opaque;
+    (void)opaque;
     KernelStat status;
     int error = fs_stat(opaque, ROOT_NODE, "", 0, &status);
     if (error) return error;
-    strcpy(out->kind, "darwin-dir");
+    strcpy(out->kind, "dir");
     snprintf(out->identity, sizeof(out->identity), "%llu:%llu",
              (unsigned long long)status.dev, (unsigned long long)status.ino);
-    out->rebind = (fs->flags & ROOTFS_SCRATCH) != 0;
+    out->rebind = 1;
     return 0;
 }
 
@@ -348,20 +349,57 @@ int proxy_fs_open(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, struct Instance *in
     unsigned count = 1;
     for (unsigned mount = 0; mount < count; ++mount) {
         RootfsReply reply = {0};
-        int unused;
+        int received_fd = -1;
         RootfsRequest request = {.query = ROOTFS_MOUNTS, .nodes = {{-1, 0}, {-1, 0}}, .flags = mount};
-        if (rootfs_call(channel, &request, &reply, &unused)) return -LINUX_EIO;
+        if (rootfs_call(channel, &request, &reply, &received_fd)) return -LINUX_EIO;
         count = reply.mounts.count;
-        if (!count || count > ROOTFS_MOUNT_MAX) return -LINUX_EIO;
+        if (!count || count > ROOTFS_MOUNT_MAX) {
+            if (received_fd >= 0) close(received_fd);
+            return -LINUX_EIO;
+        }
         unsigned given = reply.mounts.flags;
         // The first mount is the root; an upper layer is the root's, the mount after it.
         int upper = (given & ROOTFS_UPPER) != 0;
         if (reply.mounts.prefix[0] != '/' || !memchr(reply.mounts.prefix, 0, sizeof(reply.mounts.prefix)) ||
-            (mount == 0 || upper) != !strcmp(reply.mounts.prefix, "/"))
+            (mount == 0 || upper) != !strcmp(reply.mounts.prefix, "/")) {
+            if (received_fd >= 0) close(received_fd);
             return -LINUX_EIO;
-        if (upper && (mount != 1 || !(given & ROOTFS_WRITABLE))) return -LINUX_EIO;
-        fs[mount] = (ProxyFs){.channel = channel, .mount = (int)mount, .flags = given};
+        }
+        if (upper && (mount != 1 || !(given & ROOTFS_WRITABLE))) {
+            if (received_fd >= 0) close(received_fd);
+            return -LINUX_EIO;
+        }
+        fs[mount] = (ProxyFs){.channel = channel, .mount = (int)mount, .flags = given, .pack_fd = -1};
         strcpy(fs[mount].prefix, reply.mounts.prefix);
+        if (mount == 0 && (given & ROOTFS_PACK)) {
+            struct stat status;
+            if (received_fd < 0 || fstat(received_fd, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0) {
+                if (received_fd >= 0) close(received_fd);
+                return -LINUX_EIO;
+            }
+            size_t pack_size = (size_t)status.st_size;
+            void *pack_bytes = mmap(NULL, pack_size, PROT_READ, MAP_PRIVATE, received_fd, 0);
+            if (pack_bytes == MAP_FAILED) {
+                close(received_fd);
+                return -LINUX_ENOMEM;
+            }
+            if (kernel_imagefs_init(&fs[0].image, pack_bytes, pack_size)) {
+                munmap(pack_bytes, pack_size);
+                close(received_fd);
+                return -LINUX_EINVAL;
+            }
+            fs[0].pack_fd = received_fd;
+            fs[0].pack_bytes = pack_bytes;
+            fs[0].pack_size = pack_size;
+            fs[0].image.host_file = received_fd;
+            plan->root = (KernelFsLayer){kernel_indexfs_ops_of(&fs[0].image.index), &fs[0].image.index,
+                                         kernel_imagefs_root(&fs[0].image)};
+            plan->root_flags = KERNEL_MOUNT_READ_ONLY;
+            plan->root_is_host = 0;
+            if (given & ROOTFS_WRITABLE) plan->upper = KERNEL_MOUNT_UPPER_TMPFS;
+            continue;
+        }
+        if (received_fd >= 0) close(received_fd);
         kernel_hostfs_init(&fs[mount].host, &proxy_fs_hostfs, &fs[mount], ROOT_NODE, instance, block);
         KernelFsLayer layer = {kernel_hostfs_ops(&fs[mount].host), &fs[mount].host, ROOT_NODE};
         unsigned flags = given & ROOTFS_WRITABLE ? 0 : KERNEL_MOUNT_READ_ONLY;

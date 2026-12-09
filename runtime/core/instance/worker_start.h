@@ -15,6 +15,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 enum { WORKER_START_BYTES = 1 << 20 };
 
@@ -32,7 +33,10 @@ typedef struct {
     const char *remap;
     // Optional http:// or https:// URL when restoring directly from COS/S3 instead of a local fd.
     const char *restore_url;
-    bool allow_setuid, restore, restore_lazy;
+    // --gui[=MODE]: NULL when disabled, "" for native host display, "headless" / "headless-once" for offscreen.
+    const char *gui;
+    bool allow_setuid, restore, restore_lazy, gpu, audio, tty;
+    uint16_t tty_cols, tty_rows;
     // The worker says, once, that its program is about to run or its snapshot to resume
     // (`vmia run -d`, core/instance/launch.h), where its host gave it the means to.
     bool ready;

@@ -22,7 +22,7 @@ typedef struct GdbRspEngineOps {
     void (*lock)(void *engine);
 } GdbRspEngineOps;
 
-typedef struct {
+typedef struct GdbRspArchOps {
     const char *target_xml;
     const char *host_info;
     void (*format_process_info)(char *out, size_t cap, int32_t tid);

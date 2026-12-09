@@ -97,10 +97,6 @@ static int exec_in(const RunSpec *spec, const char *name, const char *state_dir)
         fputs("vmia: exec is not available on this host yet\n", stderr);
         return INSTANCE_FAILED;
     }
-    if (spec->tty) {
-        fputs("vmia: exec -t is not available yet: the process gets the caller's streams as they are\n", stderr);
-        return INSTANCE_FAILED;
-    }
     return instance_exec(state_dir, name, spec);
 }
 

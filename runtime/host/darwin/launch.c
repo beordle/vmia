@@ -75,15 +75,20 @@ int instance_role(int argc, char **argv) {
 
 // The worker of this executable's instances: the copy in its sandboxed bundle beside it, or, for the
 // x86-64 build, this executable itself. 0, or a host errno.
-static int worker_path(char worker[PATH_MAX]) {
+static int worker_path(char worker[PATH_MAX], int unsandboxed) {
     char executable[PATH_MAX], resolved[PATH_MAX];
     uint32_t capacity = sizeof(executable);
     if (_NSGetExecutablePath(executable, &capacity)) return ENAMETOOLONG;
     if (!realpath(executable, resolved)) return errno;
 #if defined(__x86_64__)
+    (void)unsandboxed;
     memcpy(worker, resolved, strlen(resolved) + 1);
     return 0;
 #else
+    if (unsandboxed) {
+        memcpy(worker, resolved, strlen(resolved) + 1);
+        return 0;
+    }
     *strrchr(resolved, '/') = '\0';
     int length = snprintf(worker, PATH_MAX, "%s/ELFRuntimeWorker.app/Contents/MacOS/ELFRuntimeWorker", resolved);
     if (length < 0 || length >= PATH_MAX) return ENAMETOOLONG;
@@ -197,7 +202,8 @@ static int is_http_url(const char *s) {
 // (`restore`); the rest, the instance's. The `first` member publishes the instance's ports. 0, E2BIG
 // or ENOMEM.
 static int member_record(const RunSpec *spec, RunStrings argv, RunStrings env, const char *cwd, const char *user,
-                         bool first, bool restore, bool ready, char **record, size_t *size) {
+                         bool first, bool restore, bool ready, bool tty, uint16_t tty_cols, uint16_t tty_rows,
+                         char **record, size_t *size) {
     char *remap = NULL;
     if (restore && run_spec_remap(spec, &remap)) return ENOMEM;
     WorkerStart start = {.argv = argv, .env = env, .cwd = cwd, .user = user, .restore = restore,
@@ -205,6 +211,9 @@ static int member_record(const RunSpec *spec, RunStrings argv, RunStrings env, c
                          .restore_url = (restore && is_http_url(spec->restore)) ? spec->restore : NULL,
                          .remap = remap, .ready = ready};
     worker_start_of_instance(spec, &start);
+    start.tty = tty;
+    start.tty_cols = tty_cols;
+    start.tty_rows = tty_rows;
     if (first) start.publish = spec->publish;
     int error = worker_start_encode(&start, record, size);
     free(remap);
@@ -306,7 +315,7 @@ static int exec_command(void *host, const ControlStream *stream, char *message, 
     decoded = 1;
     const RunStrings argv = {(const char **)asked.argv, asked.argc}, env = {(const char **)asked.env, asked.envc};
     error = member_record(channel->spec, argv, env, asked.cwd, asked.user ? asked.user : channel->spec->user, false, false,
-                          false, &exec->record, &exec->size);
+                          false, asked.tty != 0, asked.tty_cols, asked.tty_rows, &exec->record, &exec->size);
     if (error) {
         snprintf(message, capacity, "%s", error == E2BIG ? "the arguments and environment are too long" : "out of memory");
         error = error == E2BIG ? -LINUX_E2BIG : -LINUX_ENOMEM;
@@ -369,32 +378,21 @@ static void *serve_channel(void *opaque) {
     return NULL;
 }
 
-// ---- The caller's terminal ---------------------------------------------------------------------------
+// ---- The caller's terminal input -------------------------------------------------------------------
 //
 // The supervisor starts each worker in a process group of its own (process.c), which the caller's
-// terminal does not let read: a guest that read it would stop (SIGTTIN). Where a standard stream is
-// a terminal, the member gets one end of a pseudo-terminal of its own instead, and this process
-// carries the bytes between the other end and its own streams, with its terminal raw while it reads
-// it, and passes the terminal's size on as it changes, as `docker run -t` does.
+// terminal does not let read: a worker reading STDIN_FILENO directly would stop (SIGTTIN). When
+// STDIN_FILENO is a terminal, this process switches it to raw mode and forwards its bytes over a
+// plain pipe to the worker's core/tty pseudo-terminal (no host openpty()).
 
 typedef struct {
-    int master, slave;
-    int input;     // STDIN_FILENO while its bytes go to the guest, else -1
-    int output[2]; // where the guest's bytes go: this process's descriptors 1 and 2
-    int wake[2];   // the member has ended
+    int pipe_read, pipe_write;
+    int wake[2];
     struct termios saved;
     int raw;
+    int started;
     pthread_t thread;
-} Terminal;
-
-static int resized[2] = {-1, -1}; // SIGWINCH's self-pipe
-
-static void on_resize(int signal) {
-    (void)signal;
-    int saved = errno;
-    (void)!write(resized[1], "", 1);
-    errno = saved;
-}
+} ConsoleInput;
 
 static void write_all(int fd, const unsigned char *bytes, size_t size) {
     while (size) {
@@ -406,126 +404,81 @@ static void write_all(int fd, const unsigned char *bytes, size_t size) {
     }
 }
 
-static void *carry_terminal(void *opaque) {
-    Terminal *terminal = opaque;
-    unsigned char buffer[1 << 14];
-    int ending = 0;
+static void *carry_stdin(void *opaque) {
+    ConsoleInput *console = opaque;
+    unsigned char buffer[4096];
     for (;;) {
         struct pollfd waits[] = {
-            {terminal->master, POLLIN, 0},
-            {terminal->input, POLLIN, 0},
-            {resized[0], POLLIN, 0},
-            {terminal->wake[0], POLLIN, 0},
+            {STDIN_FILENO, POLLIN, 0},
+            {console->wake[0], POLLIN, 0},
         };
-        // Once the member ended, what the guest wrote last is still read, without waiting.
-        int ready = poll(waits, ending ? 1 : 4, ending ? 0 : -1);
+        int ready = poll(waits, 2, -1);
         if (ready < 0 && errno == EINTR) continue;
-        if (ready <= 0) break;
+        if (ready <= 0 || waits[1].revents) break;
         if (waits[0].revents) {
-            ssize_t count = read(terminal->master, buffer, sizeof(buffer));
-            if (count <= 0 && !(count < 0 && errno == EINTR)) break; // EIO: nothing holds the guest's end
-            if (count > 0) write_all(terminal->output[0], buffer, (size_t)count);
+            ssize_t count = read(STDIN_FILENO, buffer, sizeof(buffer));
+            if (count > 0) write_all(console->pipe_write, buffer, (size_t)count);
+            else if (!(count < 0 && errno == EINTR)) break;
         }
-        if (ending) continue;
-        if (waits[1].revents) {
-            ssize_t count = read(terminal->input, buffer, sizeof(buffer));
-            if (count > 0) write_all(terminal->master, buffer, (size_t)count);
-            else if (!(count < 0 && errno == EINTR)) terminal->input = -1;
-        }
-        if (waits[2].revents) {
-            char drained[16];
-            (void)!read(resized[0], drained, sizeof(drained));
-            struct winsize size;
-            if (!ioctl(terminal->output[0], TIOCGWINSZ, &size) || !ioctl(STDIN_FILENO, TIOCGWINSZ, &size))
-                ioctl(terminal->master, TIOCSWINSZ, &size);
-        }
-        if (waits[3].revents) ending = 1;
     }
     return NULL;
 }
 
-// A pseudo-terminal of `size`: terminal->master and terminal->slave. 0, or a host errno.
-static int open_terminal(Terminal *terminal, const struct winsize *size) {
-    char name[128];
-    int master = posix_openpt(O_RDWR | O_NOCTTY), slave = -1;
-    int error = master < 0 || fcntl(master, F_SETFD, FD_CLOEXEC) || grantpt(master) || unlockpt(master) ||
-                        ptsname_r(master, name, sizeof(name))
-                    ? errno : 0;
-    if (!error && (slave = open(name, O_RDWR | O_NOCTTY | O_CLOEXEC)) < 0) error = errno;
-    if (error) {
-        if (master >= 0) close(master);
-        return error;
-    }
-    ioctl(master, TIOCSWINSZ, size);
-    terminal->master = master;
-    terminal->slave = slave;
-    return 0;
-}
-
-// The member's streams into `streams`: this process's own, a closed one as /dev/null, a terminal as
-// the guest's end of `terminal` (terminal->master -1 when none is). 0, or a host errno.
-static int terminal_start(Terminal *terminal, int streams[3]) {
-    *terminal = (Terminal){.master = -1, .slave = -1, .input = -1, .output = {STDOUT_FILENO, STDERR_FILENO},
-                           .wake = {-1, -1}};
-    int any = 0;
+static int console_input_start(ConsoleInput *console, bool detach, int streams[3]) {
+    *console = (ConsoleInput){.pipe_read = -1, .pipe_write = -1, .wake = {-1, -1}};
     for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; ++fd) {
         streams[fd] = fd;
         if (fcntl(fd, F_GETFD) < 0) {
             int null = open("/dev/null", O_RDWR | O_CLOEXEC);
             if (null < 0) return errno;
-            // Kept open in its slot: the slot stays taken, and the process ends soon.
-            if (null != fd) {
-                streams[fd] = null;
-            }
-        } else if (isatty(fd)) {
-            any = 1;
+            if (null != fd) streams[fd] = null;
         }
     }
-    if (!any) return 0;
-    struct winsize size = {.ws_row = 24, .ws_col = 80};
-    for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; ++fd)
-        if (isatty(fd) && !ioctl(fd, TIOCGWINSZ, &size)) break;
-    int error = open_terminal(terminal, &size);
-    if (error) return error;
-    for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; ++fd)
-        if (isatty(fd)) streams[fd] = terminal->slave;
-    if (isatty(STDIN_FILENO)) {
-        terminal->input = STDIN_FILENO;
-        if (!tcgetattr(STDIN_FILENO, &terminal->saved)) {
-            struct termios raw = terminal->saved;
-            cfmakeraw(&raw);
-            terminal->raw = !tcsetattr(STDIN_FILENO, TCSANOW, &raw);
-        }
+    if (detach || !isatty(STDIN_FILENO)) return 0;
+    int in_pipe[2] = {-1, -1};
+    if (pipe(in_pipe)) return errno;
+    fcntl(in_pipe[0], F_SETFD, FD_CLOEXEC);
+    fcntl(in_pipe[1], F_SETFD, FD_CLOEXEC);
+    if (pipe(console->wake)) {
+        int error = errno;
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        return error;
     }
-    // The guest's bytes go where its first terminal stream went.
-    terminal->output[0] = isatty(STDOUT_FILENO) ? STDOUT_FILENO : STDERR_FILENO;
-    if (resized[0] < 0 && !pipe(resized)) {
-        for (int i = 0; i < 2; ++i) fcntl(resized[i], F_SETFD, FD_CLOEXEC);
-        fcntl(resized[1], F_SETFL, O_NONBLOCK);
-        struct sigaction action = {.sa_handler = on_resize};
-        sigemptyset(&action.sa_mask);
-        sigaction(SIGWINCH, &action, NULL);
+    fcntl(console->wake[0], F_SETFD, FD_CLOEXEC);
+    fcntl(console->wake[1], F_SETFD, FD_CLOEXEC);
+    if (!tcgetattr(STDIN_FILENO, &console->saved)) {
+        struct termios raw = console->saved;
+        cfmakeraw(&raw);
+        console->raw = !tcsetattr(STDIN_FILENO, TCSANOW, &raw);
     }
-    error = pipe(terminal->wake) ? errno : pthread_create(&terminal->thread, NULL, carry_terminal, terminal);
+    console->pipe_read = in_pipe[0];
+    console->pipe_write = in_pipe[1];
+    int error = pthread_create(&console->thread, NULL, carry_stdin, console);
     if (error) {
-        if (terminal->raw) tcsetattr(STDIN_FILENO, TCSANOW, &terminal->saved);
-        close(terminal->master);
-        close(terminal->slave);
-        terminal->master = terminal->slave = -1;
+        if (console->raw) tcsetattr(STDIN_FILENO, TCSANOW, &console->saved);
+        close(console->pipe_read);
+        close(console->pipe_write);
+        close(console->wake[0]);
+        close(console->wake[1]);
+        console->pipe_read = console->pipe_write = console->wake[0] = console->wake[1] = -1;
+        return error;
     }
-    return error;
+    console->started = 1;
+    streams[STDIN_FILENO] = console->pipe_read;
+    return 0;
 }
 
-// Once the member ended: its last bytes, and this process's terminal as it was.
-static void terminal_end(Terminal *terminal) {
-    if (terminal->master < 0) return;
-    close(terminal->slave);
-    (void)!write(terminal->wake[1], "", 1);
-    pthread_join(terminal->thread, NULL);
-    if (terminal->raw) tcsetattr(STDIN_FILENO, TCSANOW, &terminal->saved);
-    close(terminal->master);
-    close(terminal->wake[0]);
-    close(terminal->wake[1]);
+static void console_input_end(ConsoleInput *console) {
+    if (!console->started) return;
+    (void)!write(console->wake[1], "", 1);
+    pthread_join(console->thread, NULL);
+    if (console->raw) tcsetattr(STDIN_FILENO, TCSANOW, &console->saved);
+    close(console->pipe_read);
+    close(console->pipe_write);
+    close(console->wake[0]);
+    close(console->wake[1]);
+    console->started = 0;
 }
 
 // ---- vmia run, vmia restore -------------------------------------------------------------------------
@@ -540,8 +493,22 @@ static const char *unsupported(const RunSpec *spec) {
 static int start_record(const RunSpec *spec, char **record, size_t *size) {
     RunStrings environment = {0};
     if (!spec->restore && run_spec_environment(spec, environ, &environment)) return ENOMEM;
+    bool use_tty = !spec->detach && !spec->restore &&
+                   (spec->tty || isatty(STDIN_FILENO) || isatty(STDOUT_FILENO) || isatty(STDERR_FILENO));
+    uint16_t cols = 0, rows = 0;
+    if (use_tty) {
+        if (spec->tty_cols > 0) cols = (uint16_t)spec->tty_cols;
+        if (spec->tty_rows > 0) rows = (uint16_t)spec->tty_rows;
+        if (!cols || !rows) {
+            struct winsize ws = {.ws_col = 80, .ws_row = 24};
+            for (int fd = STDOUT_FILENO; fd >= STDIN_FILENO; --fd)
+                if (isatty(fd) && !ioctl(fd, TIOCGWINSZ, &ws) && ws.ws_col && ws.ws_row) break;
+            if (!cols) cols = ws.ws_col ? ws.ws_col : 80;
+            if (!rows) rows = ws.ws_row ? ws.ws_row : 24;
+        }
+    }
     int error = member_record(spec, spec->argv, environment, spec->cwd, spec->user, true, spec->restore != NULL, spec->detach,
-                              record, size);
+                              use_tty, cols, rows, record, size);
     free(environment.items);
     return error;
 }
@@ -565,8 +532,11 @@ int instance_run(const RunSpec *spec) {
         if (error) return fail("--serial %s:%s: %s", spec->serials[i].host, spec->serials[i].guest, strerror(error));
     }
     const InstanceSettings settings = {.egress = spec->egress, .serial = &serial};
+    int unsandboxed = strcmp(run_spec_sandbox(spec, &instance_host), "none") == 0;
+    for (size_t di = 0; di < spec->debug.count && !unsandboxed; ++di)
+        if (strcmp(spec->debug.items[di], "engine=hv") == 0) unsandboxed = 1;
     char worker[PATH_MAX];
-    int error = worker_path(worker);
+    int error = worker_path(worker, unsandboxed);
     if (error) return fail("cannot find the worker beside vmia: %s", strerror(error));
     char *record;
     size_t size;
@@ -629,9 +599,9 @@ int instance_run(const RunSpec *spec) {
         }
         serving = 1;
     }
-    Terminal terminal;
+    ConsoleInput console;
     int streams[3];
-    if ((error = terminal_start(&terminal, streams))) {
+    if ((error = console_input_start(&console, spec->detach, streams))) {
         fail("cannot give the guest a terminal: %s", strerror(error));
         goto done;
     }
@@ -639,7 +609,7 @@ int instance_run(const RunSpec *spec) {
     status = instance_member(own.control, record, size, streams, spec->restore || channel.checkpoint ? &member : NULL,
                              posix_detach_end(), &ended);
     if (!status) status = kernel_control_shell_status(ended);
-    terminal_end(&terminal);
+    console_input_end(&console);
 
 done:
     if (serving) {

@@ -152,7 +152,16 @@ int kernel_control_request(const ControlStream *stream, const char *command, con
 // one byte of which optional strings follow (1: the working directory, 2: the user), then those,
 // the arguments and the variables, each ended by a NUL.
 
-enum { EXEC_HAS_CWD = 1, EXEC_HAS_USER = 2, EXEC_FIXED = 9 };
+enum { EXEC_HAS_CWD = 1, EXEC_HAS_USER = 2, EXEC_HAS_TTY = 4, EXEC_FIXED = 9, EXEC_TTY_BYTES = 4 };
+
+static void put_u16(unsigned char *at, uint16_t value) {
+    at[0] = (unsigned char)(value & 0xffu);
+    at[1] = (unsigned char)((value >> 8) & 0xffu);
+}
+
+static uint16_t get_u16(const unsigned char *at) {
+    return (uint16_t)((unsigned)at[0] | ((unsigned)at[1] << 8));
+}
 
 static void put_u32(unsigned char *at, size_t value) {
     for (int i = 0; i < 4; ++i) at[i] = (unsigned char)(value >> (8 * i));
@@ -174,7 +183,7 @@ int kernel_control_exec_encode(const ControlExec *exec, unsigned char **data, si
     *size = 0;
     if (!exec->argc || !exec->argv[0] || !*exec->argv[0]) return -LINUX_EINVAL;
     if (exec->argc + exec->envc > CONTROL_EXEC_STRINGS) return -LINUX_E2BIG;
-    size_t total = EXEC_FIXED;
+    size_t total = EXEC_FIXED + (exec->tty ? EXEC_TTY_BYTES : 0);
     if (exec->cwd) total += strlen(exec->cwd) + 1;
     if (exec->user) total += strlen(exec->user) + 1;
     for (size_t i = 0; i < exec->argc; ++i) total += strlen(exec->argv[i]) + 1;
@@ -184,8 +193,14 @@ int kernel_control_exec_encode(const ControlExec *exec, unsigned char **data, si
     if (!bytes) return -LINUX_ENOMEM;
     put_u32(bytes, exec->argc);
     put_u32(bytes + 4, exec->envc);
-    bytes[8] = (unsigned char)((exec->cwd ? EXEC_HAS_CWD : 0) | (exec->user ? EXEC_HAS_USER : 0));
+    bytes[8] = (unsigned char)((exec->cwd ? EXEC_HAS_CWD : 0) | (exec->user ? EXEC_HAS_USER : 0) |
+                               (exec->tty ? EXEC_HAS_TTY : 0));
     size_t at = EXEC_FIXED;
+    if (exec->tty) {
+        put_u16(bytes + at, exec->tty_cols);
+        put_u16(bytes + at + 2, exec->tty_rows);
+        at += EXEC_TTY_BYTES;
+    }
     const char *optional[2] = {exec->cwd, exec->user};
     for (size_t i = 0; i < 2; ++i)
         if (optional[i]) put_string(bytes, &at, optional[i]);
@@ -212,11 +227,21 @@ int kernel_control_exec_decode(const void *data, size_t size, ControlExec *out) 
     if (size < EXEC_FIXED || size > CONTROL_REQUEST_BYTES) return -LINUX_EINVAL;
     size_t argc = get_u32(bytes), envc = get_u32(bytes + 4);
     unsigned optional = bytes[8];
-    if (!argc || argc + envc > CONTROL_EXEC_STRINGS || (optional & ~(unsigned)(EXEC_HAS_CWD | EXEC_HAS_USER)))
+    if (!argc || argc + envc > CONTROL_EXEC_STRINGS ||
+        (optional & ~(unsigned)(EXEC_HAS_CWD | EXEC_HAS_USER | EXEC_HAS_TTY)))
         return -LINUX_EINVAL;
+    size_t at = EXEC_FIXED;
+    uint8_t tty = 0;
+    uint16_t tty_cols = 0, tty_rows = 0;
+    if (optional & EXEC_HAS_TTY) {
+        if (size < EXEC_FIXED + EXEC_TTY_BYTES) return -LINUX_EINVAL;
+        tty = 1;
+        tty_cols = get_u16(bytes + at);
+        tty_rows = get_u16(bytes + at + 2);
+        at += EXEC_TTY_BYTES;
+    }
     const char **strings = malloc((argc + envc) * sizeof(*strings));
     if (!strings) return -LINUX_ENOMEM;
-    size_t at = EXEC_FIXED;
     const char *cwd = NULL, *user = NULL;
     int bad = ((optional & EXEC_HAS_CWD) && !(cwd = next_string(data, size, &at))) ||
               ((optional & EXEC_HAS_USER) && !(user = next_string(data, size, &at)));
@@ -225,7 +250,8 @@ int kernel_control_exec_decode(const void *data, size_t size, ControlExec *out) 
         free(strings);
         return -LINUX_EINVAL;
     }
-    *out = (ControlExec){.argv = strings, .argc = argc, .env = strings + argc, .envc = envc, .cwd = cwd, .user = user};
+    *out = (ControlExec){.argv = strings, .argc = argc, .env = strings + argc, .envc = envc, .cwd = cwd, .user = user,
+                         .tty = tty, .tty_cols = tty_cols, .tty_rows = tty_rows};
     return 0;
 }
 
@@ -243,6 +269,21 @@ int kernel_control_exited(const ControlStream *stream, int32_t status) {
     unsigned char bytes[4];
     put_u32(bytes, (uint32_t)status);
     return send_frame(stream, CONTROL_EXITED, bytes, sizeof(bytes));
+}
+
+int kernel_control_send_resize(const ControlStream *stream, uint16_t cols, uint16_t rows) {
+    unsigned char bytes[4];
+    put_u16(bytes, cols);
+    put_u16(bytes + 2, rows);
+    return send_frame(stream, CONTROL_RESIZE, bytes, sizeof(bytes));
+}
+
+int kernel_control_decode_resize(const void *data, size_t size, uint16_t *cols, uint16_t *rows) {
+    if (size != 4) return -LINUX_EPROTO;
+    const unsigned char *bytes = data;
+    *cols = get_u16(bytes);
+    *rows = get_u16(bytes + 2);
+    return 0;
 }
 
 int kernel_control_exec_wait(const ControlStream *stream, int32_t *status, char *message, size_t capacity) {

@@ -1,6 +1,7 @@
 // The instance's pseudo-terminals (core/tty/pty.h, refactor/39-terminals.md).
 
 #include "core/tty/pty.h"
+#include "core/snapshot/snapshot.h"
 
 #include "core/event/park.h"
 #include "core/fd/fasync.h"
@@ -438,6 +439,7 @@ static void pty_close(void *object) {
 }
 
 static int pty_describe_name(void *object, char *out, size_t cap);
+static int pty_snapshot(void *object, SnapshotWriter *out);
 
 static void pty_async_state(void *object, GuestFileAsync *state, unsigned fields) {
     PtyFile *file = object;
@@ -472,6 +474,7 @@ static const KernelFileOps pty_ops = {
     .description_created = pty_description_created,
     .fork_prepare = pty_fork_prepare,
     .share = pty_share,
+    .snapshot = pty_snapshot,
     .remade_by = KERNEL_REMADE_BY_PTY,
     .close = pty_close,
 };
@@ -650,6 +653,55 @@ int kernel_pty_console(struct KernelTask *task, GuestFdTable *table, unsigned co
     return 0;
 }
 
+int kernel_pty_attach_console(struct Instance *instance, GuestFdTable *table, GuestFileDescription **master) {
+    *master = NULL;
+    if (!instance || !instance->ptys || !instance->objects || !table) return 0;
+    uint32_t number = KERNEL_PTYS;
+    for (int fd = 0; fd < 3; ++fd) {
+        const GuestFdResource *r = guest_fd_get(table, fd);
+        if (r && kernel_pty_file(r) == 1) {
+            const PtyFile *pf = r->metadata;
+            number = pf->index;
+            break;
+        }
+    }
+    if (number >= KERNEL_PTYS) return 0;
+
+    KernelPtyArea *area = area_of(instance);
+    lock(instance);
+    KernelPty *pty = &area->ptys[number];
+    if (!pty->used) {
+        unlock(instance);
+        return 0;
+    }
+    for (uint32_t i = 1; i < area->ends_used; ++i) {
+        const KernelPtyEnd *end = &area->ends[i];
+        if (end->pty == number + 1u && end->master && kernel_object_live(instance->objects, end->id)) {
+            unlock(instance);
+            return 0; // master is already open in the guest
+        }
+    }
+    unlock(instance);
+
+    PtyFile *file = NULL;
+    KernelObjectId id;
+    int error = new_end(instance, KOPEN_RDWR | KOPEN_NONBLOCK, &id, &file);
+    if (error) return error;
+    lock(instance);
+    pty->master_closed = 0;
+    install_end(area, id, number, 1, KOPEN_RDWR | KOPEN_NONBLOCK);
+    unlock(instance);
+
+    GuestFdResource res = bind_file(file, instance, id, number, 1);
+    GuestFileDescription *own = description(res);
+    if (!own) {
+        if (res.ops && res.ops->close) res.ops->close(res.metadata);
+        return -LINUX_ENOMEM;
+    }
+    *master = own;
+    return 0;
+}
+
 int kernel_pty_adopt(struct Instance *instance, KernelObjectId id, GuestFdResource *out) {
     if (!instance || !instance->ptys || !id.index || id.index >= KERNEL_OBJECTS ||
         !kernel_object_held(instance->objects, id, instance->processes->self))
@@ -692,3 +744,213 @@ int kernel_pty_stat(struct Instance *instance, uint32_t number, KernelStat *out)
     unlock(instance);
     return error;
 }
+
+// ---- Snapshots (KERNEL_SNAPSHOT_FILE_PTY) ------------------------------------------------------
+
+static int pty_snapshot(void *object, SnapshotWriter *out) {
+    PtyFile *file = object;
+    lock(file->instance);
+    const KernelPty *pty = pty_of(file);
+    const KernelPtyEnd *end = end_of(file);
+    const KernelTtyLine *line = &pty->line;
+
+    uint32_t in_len = line->read_head - line->read_tail;
+    if (in_len > KERNEL_TTY_INPUT) in_len = KERNEL_TTY_INPUT;
+    uint32_t canon_off = line->canon_head - line->read_tail;
+    if (canon_off > in_len) canon_off = in_len;
+    uint32_t out_len = line->output_head - line->output_tail;
+    if (out_len > KERNEL_TTY_OUTPUT) out_len = KERNEL_TTY_OUTPUT;
+
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_PTY);
+    snapshot_put_u32(out, file->index);
+    snapshot_put_u8(out, (uint8_t)file->master);
+    snapshot_put_u32(out, end ? end->flags : 0);
+    snapshot_put_u8(out, pty->locked);
+    snapshot_put_u8(out, pty->master_closed);
+    snapshot_put_u8(out, pty->replica_opened);
+    snapshot_put_u32(out, pty->uid);
+    snapshot_put_u32(out, pty->gid);
+
+    // KernelTermios (explicit little-endian)
+    snapshot_put_u32(out, line->termios.iflag);
+    snapshot_put_u32(out, line->termios.oflag);
+    snapshot_put_u32(out, line->termios.cflag);
+    snapshot_put_u32(out, line->termios.lflag);
+    snapshot_put_u8(out, line->termios.line);
+    snapshot_put_bytes(out, line->termios.cc, KERNEL_TTY_NCCS);
+
+    // KernelWinsize
+    snapshot_put_u16(out, line->size.rows);
+    snapshot_put_u16(out, line->size.cols);
+    snapshot_put_u16(out, line->size.xpixel);
+    snapshot_put_u16(out, line->size.ypixel);
+
+    // Line discipline cursors & flags (normalized to tail=0)
+    snapshot_put_u32(out, in_len);
+    snapshot_put_u32(out, canon_off);
+    snapshot_put_u32(out, out_len);
+    snapshot_put_u32(out, line->column);
+    snapshot_put_u32(out, line->canon_column);
+    snapshot_put_u8(out, line->literal);
+    snapshot_put_u8(out, line->stopped);
+
+    // Live input bytes and their delimiter/eof bitmaps
+    if (in_len) {
+        uint8_t in_buf[KERNEL_TTY_INPUT];
+        uint8_t delim_bits[KERNEL_TTY_INPUT / 8];
+        uint8_t eof_bits[KERNEL_TTY_INPUT / 8];
+        uint32_t bit_bytes = (in_len + 7u) / 8u;
+        memset(delim_bits, 0, bit_bytes);
+        memset(eof_bits, 0, bit_bytes);
+        for (uint32_t i = 0; i < in_len; ++i) {
+            uint32_t idx = (line->read_tail + i) & (KERNEL_TTY_INPUT - 1u);
+            in_buf[i] = line->input[idx];
+            if ((line->delimiters[idx >> 3] >> (idx & 7u)) & 1u) delim_bits[i >> 3] |= (uint8_t)(1u << (i & 7u));
+            if ((line->eofs[idx >> 3] >> (idx & 7u)) & 1u) eof_bits[i >> 3] |= (uint8_t)(1u << (i & 7u));
+        }
+        snapshot_put_bytes(out, in_buf, in_len);
+        snapshot_put_bytes(out, delim_bits, bit_bytes);
+        snapshot_put_bytes(out, eof_bits, bit_bytes);
+    }
+
+    // Live output bytes
+    if (out_len) {
+        uint8_t out_buf[KERNEL_TTY_OUTPUT];
+        for (uint32_t i = 0; i < out_len; ++i) {
+            uint32_t idx = (line->output_tail + i) & (KERNEL_TTY_OUTPUT - 1u);
+            out_buf[i] = line->output[idx];
+        }
+        snapshot_put_bytes(out, out_buf, out_len);
+    }
+
+    unlock(file->instance);
+    return out->error;
+}
+
+static int pty_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, GuestFdResource *out) {
+    (void)version;
+    uint32_t number = snapshot_get_u32(in);
+    uint8_t master = snapshot_get_u8(in);
+    uint32_t flags = snapshot_get_u32(in);
+    uint8_t locked = snapshot_get_u8(in);
+    uint8_t master_closed = snapshot_get_u8(in);
+    uint8_t replica_opened = snapshot_get_u8(in);
+    uint32_t uid = snapshot_get_u32(in);
+    uint32_t gid = snapshot_get_u32(in);
+
+    KernelTermios termios = {0};
+    termios.iflag = snapshot_get_u32(in);
+    termios.oflag = snapshot_get_u32(in);
+    termios.cflag = snapshot_get_u32(in);
+    termios.lflag = snapshot_get_u32(in);
+    termios.line = snapshot_get_u8(in);
+    snapshot_get_bytes(in, termios.cc, KERNEL_TTY_NCCS);
+
+    KernelWinsize size = {0};
+    size.rows = snapshot_get_u16(in);
+    size.cols = snapshot_get_u16(in);
+    size.xpixel = snapshot_get_u16(in);
+    size.ypixel = snapshot_get_u16(in);
+
+    uint32_t in_len = snapshot_get_u32(in);
+    uint32_t canon_off = snapshot_get_u32(in);
+    uint32_t out_len = snapshot_get_u32(in);
+    uint32_t column = snapshot_get_u32(in);
+    uint32_t canon_column = snapshot_get_u32(in);
+    uint8_t literal = snapshot_get_u8(in);
+    uint8_t stopped = snapshot_get_u8(in);
+
+    if (in->error || number >= KERNEL_PTYS || master > 1 || in_len > KERNEL_TTY_INPUT || canon_off > in_len ||
+        out_len > KERNEL_TTY_OUTPUT || (flags & KOPEN_ACCMODE) == KOPEN_ACCMODE)
+        return -LINUX_EINVAL;
+
+    uint8_t in_buf[KERNEL_TTY_INPUT];
+    uint8_t delim_bits[KERNEL_TTY_INPUT / 8];
+    uint8_t eof_bits[KERNEL_TTY_INPUT / 8];
+    uint8_t out_buf[KERNEL_TTY_OUTPUT];
+    uint32_t bit_bytes = (in_len + 7u) / 8u;
+    if (in_len) {
+        snapshot_get_bytes(in, in_buf, in_len);
+        snapshot_get_bytes(in, delim_bits, bit_bytes);
+        snapshot_get_bytes(in, eof_bits, bit_bytes);
+    }
+    if (out_len) snapshot_get_bytes(in, out_buf, out_len);
+    if (in->error) return -LINUX_EINVAL;
+
+    struct Instance *instance = restore->process ? restore->process->instance : NULL;
+    KernelObjectId id;
+    PtyFile *file;
+    int error = new_end(instance, flags, &id, &file);
+    if (error) return error;
+
+    uint64_t key = (UINT64_C(1) << 62) | (uint64_t)number;
+    void *existing = kernel_snapshot_object(restore, key);
+    void *marker = NULL;
+    if (!existing) {
+        marker = calloc(1, sizeof(uint32_t));
+        if (!marker) {
+            kernel_object_put(instance->objects, id);
+            free(file);
+            return -LINUX_ENOMEM;
+        }
+        error = kernel_snapshot_keep(restore, key, marker, free);
+        if (error) {
+            free(marker);
+            kernel_object_put(instance->objects, id);
+            free(file);
+            return error;
+        }
+    }
+
+    KernelPtyArea *area = area_of(instance);
+    lock(instance);
+    KernelPty *pty = &area->ptys[number];
+    if (!existing) {
+        if (pty->used) {
+            error = -LINUX_EEXIST;
+        } else {
+            memset(pty, 0, sizeof(*pty));
+            pty->used = 1;
+            pty->locked = locked;
+            pty->master_closed = master_closed;
+            pty->replica_opened = replica_opened;
+            pty->uid = uid;
+            pty->gid = gid;
+            pty->line.termios = termios;
+            pty->line.size = size;
+            pty->line.read_tail = 0;
+            pty->line.canon_head = canon_off;
+            pty->line.read_head = in_len;
+            pty->line.output_tail = 0;
+            pty->line.output_head = out_len;
+            pty->line.column = column;
+            pty->line.canon_column = canon_column;
+            pty->line.literal = literal;
+            pty->line.stopped = stopped;
+            if (in_len) {
+                memcpy(pty->line.input, in_buf, in_len);
+                memcpy(pty->line.delimiters, delim_bits, bit_bytes);
+                memcpy(pty->line.eofs, eof_bits, bit_bytes);
+            }
+            if (out_len) memcpy(pty->line.output, out_buf, out_len);
+        }
+    }
+    if (!error) {
+        if (!master) {
+            ++pty->replicas;
+            pty->replica_opened = 1;
+        }
+        install_end(area, id, number, master, flags);
+    }
+    unlock(instance);
+
+    if (error) {
+        kernel_object_put(instance->objects, id);
+        free(file);
+        return error;
+    }
+    *out = bind_file(file, instance, id, number, master);
+    return 0;
+}
+
+const KernelSnapshotFileKind kernel_pty_snapshot_kind = {KERNEL_SNAPSHOT_FILE_PTY, 0, pty_restore, NULL};

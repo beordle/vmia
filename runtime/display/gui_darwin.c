@@ -1,0 +1,136 @@
+#include "gui_darwin.h"
+
+#include "core/fd/files.h"
+#include "core/fd/sys_file.h"
+#include "core/instance/run_spec.h"
+#include "core/linux_errno.h"
+#include "display_headless.h"
+#include "wayland_kernel.h"
+#ifdef VMIA_HAS_COCOA
+#include "display_cocoa.h"
+#endif
+
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+struct DarwinGui {
+    WaylandKernel *wk;
+    HeadlessDisplay *headless;
+#ifdef VMIA_HAS_COCOA
+    CocoaDisplay *cocoa;
+#endif
+    pthread_t pump_thread;
+    _Atomic int stop;
+    int pump_started;
+};
+
+static void *gui_pump_main(void *arg) {
+    DarwinGui *g = arg;
+    while (!atomic_load(&g->stop)) {
+        int moved = 0;
+        int ms = wayland_kernel_dispatch(g->wk, &moved);
+        if (moved) continue;
+        int wait_ms = (ms >= 0 && ms < 8) ? ms : 8;
+        if (wait_ms <= 0) wait_ms = 1;
+        struct timespec ts = {.tv_sec = wait_ms / 1000, .tv_nsec = (long)(wait_ms % 1000) * 1000000L};
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+
+DarwinGui *darwin_gui_start(const char *mode, struct Instance *instance, struct KernelFiles *files,
+                            int debug, char *why, size_t why_size) {
+    KernelPath path;
+    int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, RUN_DISPLAY_RUNTIME_DIR, KERNEL_PATH_ENTRY, &path);
+    if (!error) {
+        error = kernel_files_mkdir(&path, 0700);
+        kernel_path_release(&path);
+    }
+    if (error && error != -LINUX_EEXIST) {
+        snprintf(why, why_size, "cannot make %s for --gui (%d)", RUN_DISPLAY_RUNTIME_DIR, error);
+        return NULL;
+    }
+    if (!kernel_path_resolve(files, KERNEL_AT_FDCWD, RUN_DISPLAY_RUNTIME_DIR "/" RUN_DISPLAY_WAYLAND,
+                             KERNEL_PATH_ENTRY, &path)) {
+        if (path.mount && path.mount->ops && path.mount->ops->unlink)
+            path.mount->ops->unlink(path.mount->fs, path.node, path.rest, 0);
+        kernel_path_release(&path);
+    }
+
+    DarwinGui *g = calloc(1, sizeof(*g));
+    if (!g) {
+        snprintf(why, why_size, "out of memory for --gui");
+        return NULL;
+    }
+
+    int use_headless = mode && (strcmp(mode, "headless") == 0 || strcmp(mode, "headless-once") == 0);
+    int auto_close = mode && strcmp(mode, "headless-once") == 0;
+    HostDisplayHal hal = {0};
+
+    if (use_headless) {
+        g->headless = headless_display_create(auto_close);
+        if (!g->headless) {
+            snprintf(why, why_size, "cannot create headless display");
+            free(g);
+            return NULL;
+        }
+        hal = headless_display_hal(g->headless);
+    } else {
+#ifdef VMIA_HAS_COCOA
+        g->cocoa = cocoa_display_create();
+        if (!g->cocoa) {
+            snprintf(why, why_size, "cannot create Cocoa display");
+            free(g);
+            return NULL;
+        }
+        hal = cocoa_display_hal(g->cocoa);
+#else
+        snprintf(why, why_size, "native Cocoa display not compiled in (use --gui=headless)");
+        free(g);
+        return NULL;
+#endif
+    }
+
+    WaylandOptions opts = {.debug = debug};
+    g->wk = wayland_kernel_create(instance, files, RUN_DISPLAY_RUNTIME_DIR "/" RUN_DISPLAY_WAYLAND,
+                                  &hal, &opts, &error);
+    if (!g->wk) {
+        snprintf(why, why_size, "cannot create Wayland compositor (%d)", error);
+        darwin_gui_stop(g);
+        return NULL;
+    }
+
+    HostDisplayCallbacks cb;
+    wayland_compositor_callbacks(wayland_kernel_compositor(g->wk), &cb);
+    if (g->headless) headless_display_set_callbacks(g->headless, &cb);
+#ifdef VMIA_HAS_COCOA
+    if (g->cocoa) cocoa_display_set_callbacks(g->cocoa, &cb);
+#endif
+
+    if (pthread_create(&g->pump_thread, NULL, gui_pump_main, g) != 0) {
+        snprintf(why, why_size, "cannot start Wayland dispatch thread");
+        darwin_gui_stop(g);
+        return NULL;
+    }
+    g->pump_started = 1;
+    return g;
+}
+
+void darwin_gui_stop(DarwinGui *g) {
+    if (!g) return;
+    atomic_store(&g->stop, 1);
+    if (g->pump_started) pthread_join(g->pump_thread, NULL);
+    if (g->wk) wayland_kernel_destroy(g->wk);
+    if (g->headless) headless_display_destroy(g->headless);
+#ifdef VMIA_HAS_COCOA
+    if (g->cocoa) {
+        cocoa_display_stop(g->cocoa);
+        cocoa_display_destroy(g->cocoa);
+    }
+#endif
+    free(g);
+}

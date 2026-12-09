@@ -11,6 +11,7 @@
 #include "core/task/clock.h"
 #include "core/event/epoll.h"
 #include "core/event/shared_pipe.h"
+#include "core/tty/pty.h"
 #include "core/linux_errno.h"
 #include "core/fs/kernfs.h"
 #include "core/fs/overlayfs.h"
@@ -1022,9 +1023,9 @@ static int put_file(KernelSnapshotSave *save, SnapshotWriter *out, uint32_t inde
     KernelObjectId pipe;
     int64_t offset;
     unsigned open_flags;
-    // Reopening a core pipe by path cannot reconstruct its queue, even when tmpfs names it.
+    // Reopening a core pipe or PTY by path cannot reconstruct its queue/line discipline, even when a mount names it.
     int by_object = !kernel_tmpfs_file_identity(file, tmpfs, sizeof(tmpfs), &ino, &offset, &open_flags) ||
-                    kernel_fifo_inode(file) || kernel_shared_fifo_file_id(file, &pipe);
+                    kernel_fifo_inode(file) || kernel_shared_fifo_file_id(file, &pipe) || kernel_pty_file(file);
     int error = by_object ? (file->ops->snapshot ? file->ops->snapshot(file->metadata, out) : -LINUX_ENOTSUP)
                           : put_path_file(save, out, file);
     if (error == -LINUX_ENOENT && !save->message[0]) { // no mount names it
@@ -1810,11 +1811,11 @@ static int restore_mount(KernelSnapshotRestore *restore, RestoreState *state, ui
     snapshot_get_string(in, recorded.identity, sizeof(recorded.identity));
     recorded.rebind = snapshot_get_u8(in) != 0;
     if (in->error) return FAIL(restore, in->error, "the snapshot's mount table is damaged");
+    if (remapped(restore->remap, prefix)) return 0;
     const KernelFiles *files = restore->files;
     for (unsigned i = 0; i < files->fs->mount_count; ++i) {
         const KernelMount *mount = &files->fs->mounts[i];
         if (strcmp(mount->prefix, prefix)) continue;
-        if (remapped(restore->remap, prefix)) return 0;
         KernelFsSnapshot here = {0};
         if (!mount->ops->snapshot || mount->ops->snapshot(mount->fs, &here) || strcmp(here.kind, recorded.kind))
             return FAIL(restore, -LINUX_ENODEV, "%s is not a file system of kind %s here", prefix, recorded.kind);
@@ -1869,6 +1870,7 @@ static const KernelSnapshotFileKind *find_kind(const KernelSnapshotRestore *rest
         &closed_kind, &tmpfs_file_kind, &kernel_eventfd_snapshot_kind, &kernel_timerfd_snapshot_kind, &kernel_epoll_snapshot_kind,
         &kernel_signalfd_snapshot_kind, &kernel_generated_snapshot_kind, &kernel_camera_snapshot_kind,
         &kernel_uevent_snapshot_kind, &kernel_proc_fdinfo_snapshot_kind, &kernel_shared_pipe_snapshot_kind,
+        &kernel_pty_snapshot_kind,
         &kernel_pidfd_snapshot_kind,
     };
     for (size_t i = 0; i < sizeof(core_kinds) / sizeof(core_kinds[0]); ++i)

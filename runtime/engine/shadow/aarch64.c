@@ -1103,6 +1103,8 @@ static const GdbRspArchOps aarch64_gdb_ops = {
     .get_pc = aarch64_gdb_get_pc,
 };
 
+const GdbRspArchOps *aarch64_gdb_arch_ops(void) { return &aarch64_gdb_ops; }
+
 int aarch64_shadow_gdb_init(AArch64ShadowSpace *engine, int port, int diagnostic_fd) {
     static const GdbRspEngineOps ops = {
         .invalidate_locked = aarch64_gdb_invalidate, .unlock = aarch64_gdb_unlock, .lock = aarch64_gdb_lock};

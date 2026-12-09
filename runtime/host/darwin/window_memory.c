@@ -7,6 +7,7 @@
 // mremap maps, copies and unmaps instead).
 
 #include "window_memory.h"
+#include "abi/guest_abi.h"
 #include "host/posix/errno_map.h"
 #include "core/instance/object.h"
 
@@ -79,8 +80,15 @@ static GuestWindowHost window_host = {
 // takes from the worker's own address space; a guest that needs more runs in a window. One per host
 // process (`reserved_taken`, under its lock).
 enum { WINDOW_LOW = 0x10000 };
-static const uint64_t reserved_base = UINT64_C(0x8000000000), reserved_size = UINT64_C(8) << 30;
 static int reserved_taken;
+
+#if defined(__aarch64__)
+static uint64_t reserved_base(void) { return guest_abi_aarch64.arena_start; }
+static uint64_t reserved_size(void) { return guest_abi_aarch64.arena_end - guest_abi_aarch64.arena_start; }
+#else
+static uint64_t reserved_base(void) { return guest_abi_x86_64.arena_start; }
+static uint64_t reserved_size(void) { return guest_abi_x86_64.arena_end - guest_abi_x86_64.arena_start; }
+#endif
 
 static int window_host_init(void) {
     long page = sysconf(_SC_PAGESIZE);
@@ -106,9 +114,10 @@ int darwin_space_init_reserved(DarwinGuestSpace *space, size_t page_size) {
     int error = window_host_init();
     if (error) return error;
     // Only where the host has nothing.
-    if (reserved_taken || host_reserve_at((uintptr_t)reserved_base, reserved_size)) return -LINUX_ENOMEM;
+    if (reserved_taken || host_reserve_at((uintptr_t)reserved_base(), reserved_size())) return -LINUX_ENOMEM;
     reserved_taken = 1;
-    set_up(space, DARWIN_SPACE_RESERVED, reserved_base, reserved_base + reserved_size, reserved_base + reserved_size);
+    set_up(space, DARWIN_SPACE_RESERVED, reserved_base(), reserved_base() + reserved_size(),
+           reserved_base() + reserved_size());
     return 0;
 }
 
@@ -116,15 +125,16 @@ int darwin_space_init_reserved(DarwinGuestSpace *space, size_t page_size) {
 void darwin_space_fit(DarwinGuestSpace *space, int fixed) {
     int reserve = space->snapshots && !fixed;
     if (space->kind == DARWIN_SPACE_RESERVED && !reserve) {
-        host_release((uintptr_t)reserved_base, reserved_size);
+        host_release((uintptr_t)reserved_base(), reserved_size());
         reserved_taken = 0;
         space->kind = DARWIN_SPACE_HOST;
         space->low = space->high = space->top = space->next = 0;
     } else if (space->kind == DARWIN_SPACE_HOST && reserve) {
         // Not where the host has memory of its own, or another space of this host process has it.
-        if (window_host_init() || reserved_taken || host_reserve_at((uintptr_t)reserved_base, reserved_size)) return;
+        if (window_host_init() || reserved_taken || host_reserve_at((uintptr_t)reserved_base(), reserved_size())) return;
         reserved_taken = 1;
-        set_up(space, DARWIN_SPACE_RESERVED, reserved_base, reserved_base + reserved_size, reserved_base + reserved_size);
+        set_up(space, DARWIN_SPACE_RESERVED, reserved_base(), reserved_base() + reserved_size(),
+               reserved_base() + reserved_size());
     }
 }
 

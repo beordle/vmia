@@ -22,6 +22,7 @@ import {Vmia} from './vmia.mjs';
 import {AotStore} from './store.mjs';
 import {WispNetwork} from './wisp/client.mjs';
 import {WebGL2Gl} from './gl.mjs';
+import {WebGPUGl} from './webgpu_gl.mjs';
 import {Desktop} from './desktop.mjs';
 import {createScreen} from './screen.mjs';
 
@@ -181,16 +182,44 @@ onmessage = async ({data}) => {
     const manifest = aot.enabled ? fetchJson('rootfs.aot.json').catch(() => null) : null;
     const wasm = await fetchModule('vmia.wasm');
     trail('vmia.wasm compiled');
+    let nextAudioId = 1;
     const output = {
       stdout: bytes => postMessage({type: 'output', bytes}, [bytes.buffer]),
       stderr: bytes => postMessage({type: 'output', bytes}, [bytes.buffer]),
       network: data.wisp ? new WispNetwork() : undefined,
+      audio: data.audio ? {
+        open: (rate, channels, bits) => {
+          const id = nextAudioId++;
+          postMessage({type: 'audio-open', id, rate, channels, bits});
+          return id;
+        },
+        write: (id, pcm) => {
+          const len = pcm.byteLength;
+          postMessage({type: 'audio-write', id, pcm}, [pcm.buffer]);
+          return len;
+        },
+        close: id => postMessage({type: 'audio-close', id}),
+      } : undefined,
       aotModule: (name, functions, state) =>
         trail(`module ${name.slice(0, 8)} ${state} (${functions} blocks)`, state === 'instantiated'),
     };
     const gpu = data.gpu ? ['--gpu'] : [];
-    if (data.gpu) output.gl = new WebGL2Gl();
-    if (data.gui) return await startDesktop(wasm, pack, output, data, gpu);
+    const audio = data.audio ? ['--audio'] : [];
+    if (data.gui) return await startDesktop(wasm, pack, output, data, [...gpu, ...audio]);
+    let gpuBackend = '';
+    if (data.gpu) {
+      if (data.gpu !== 'webgl2') {
+        const wgpu = await WebGPUGl.create();
+        if (wgpu) {
+          output.gl = wgpu;
+          gpuBackend = ', GPU: WebGPU';
+        }
+      }
+      if (!output.gl) {
+        output.gl = new WebGL2Gl();
+        gpuBackend = data.gpu === 'webgpu' ? ', GPU: WebGL2 (WebGPU unavailable, downgraded)' : ', GPU: WebGL2';
+      }
+    }
     vmia = await Vmia.load(wasm, output);
     const taking = aot.enabled ? takeImages(wasm, manifest) : null;
     trail('vmia.wasm instantiated');
@@ -202,7 +231,7 @@ onmessage = async ({data}) => {
       if (message.type === 'resize') size = {cols: message.cols, rows: message.rows};
       else apply(message);
     }
-    const args = ['run', ...gpu, ...egressOf(data), ...(aot.enabled ? [] : ['--debug', 'aot=off']), '-w', '/root',
+    const args = ['run', ...gpu, ...audio, ...egressOf(data), ...(aot.enabled ? [] : ['--debug', 'aot=off']), '-w', '/root',
                   'rootfs', '/bin/sh', '-l'];
     trail('starting the shell');
     const running = vmia.run(args, {terminal: size});
@@ -211,7 +240,7 @@ onmessage = async ({data}) => {
     if (images && aot.translate) setInterval(() => translateMore(images), TRANSLATE_EVERY_MS);
     setInterval(report, 500);
     report();
-    postMessage({type: 'ready', text: `Alpine Linux in vmia.wasm${networkOf(data)}${data.isolated ? '' : ' (not cross-origin isolated)'}` +
+    postMessage({type: 'ready', text: `Alpine Linux in vmia.wasm${gpuBackend}${data.audio ? ', Audio: WebAudio' : ''}${networkOf(data)}${data.isolated ? '' : ' (not cross-origin isolated)'}` +
       (aot.enabled ? '' : ', every block in the interpreter')});
     postMessage({type: 'exit', status: await running});
   } catch (error) {
@@ -234,18 +263,35 @@ const networkOf = data => (data.wisp ? `, network through ${new URL(data.wisp).h
 // The desktop: the guest's windows on the page's canvas, the page's input to them.
 async function startDesktop(wasm, pack, output, data, gpu) {
   const screen = await createScreen(data.canvas, data.prefer);
+  let gpuBackend = '';
+  if (data.gpu) {
+    if (data.gpu !== 'webgl2' && screen.kind === 'webgpu' && screen.device) {
+      output.gl = WebGPUGl.fromDevice(screen.device, screen.adapterInfo);
+      gpuBackend = ', GPU: WebGPU zero-copy';
+    } else if (data.gpu !== 'webgl2') {
+      const wgpu = await WebGPUGl.create();
+      if (wgpu) {
+        output.gl = wgpu;
+        gpuBackend = ', GPU: WebGPU';
+      }
+    }
+    if (!output.gl) {
+      output.gl = new WebGL2Gl();
+      gpuBackend = ', GPU: WebGL2';
+    }
+  }
   let instance = null;
   // The display's calls come while the module runs, so the desktop exists before it: it reaches
   // the instance through `instance` once Vmia.load gave it.
   const proxy = new Proxy({}, {get: (_, name) => (...args) => instance[name](...args)});
-  desktop = new Desktop(screen, proxy);
+  desktop = new Desktop(screen, proxy, output.gl);
   vmia = instance = await Vmia.load(wasm, {...output, display: desktop});
   await takeRoot(pack);
   for (const message of early.splice(0)) desktop.input(message);
   desktop.input({type: 'screen', width: data.width, height: data.height, ratio: data.ratio});
   vmia.screen(data.width, data.height);
   const running = vmia.run(['run', '--gui', ...gpu, ...egressOf(data), '-w', '/root', 'rootfs', ...data.gui]);
-  postMessage({type: 'ready', text: `Alpine Linux in vmia.wasm: ${data.gui.join(' ')} (drawn with ${screen.kind})${networkOf(data)}`,
+  postMessage({type: 'ready', text: `Alpine Linux in vmia.wasm: ${data.gui.join(' ')} (drawn with ${screen.kind}${gpuBackend})${networkOf(data)}`,
                screen: screen.kind});
   postMessage({type: 'exit', status: await running});
 }

@@ -37,12 +37,15 @@ static int add_source(RootfsConfig *config, const char *host, const char *guest,
 }
 
 int rootfs_config_from_spec(const RunSpec *spec, RootfsConfig *config, char *message, size_t capacity) {
-    if (spec->root_kind != RUN_ROOT_DIRECTORY || !spec->root.host) {
-        snprintf(message, capacity, "a Darwin instance's root is a host directory (--root): no image yet");
+    if ((spec->root_kind != RUN_ROOT_DIRECTORY && spec->root_kind != RUN_ROOT_PACK) || !spec->root.host) {
+        snprintf(message, capacity, "a Darwin instance's root is a host directory or rootfs pack (--root)");
         return EINVAL;
     }
     *config = (RootfsConfig){0};
-    int error = add_source(config, spec->root.host, "/", mount_flags(&spec->root), message, capacity);
+    unsigned root_flags = spec->root_kind == RUN_ROOT_PACK
+                              ? (ROOTFS_PACK | (spec->root.read_only ? 0u : ROOTFS_WRITABLE))
+                              : mount_flags(&spec->root);
+    int error = add_source(config, spec->root.host, "/", root_flags, message, capacity);
     if (!error && spec->upper)
         error = add_source(config, spec->upper, "/", ROOTFS_WRITABLE | ROOTFS_UPPER, message, capacity);
     for (size_t i = 0; !error && i < spec->mount_count; ++i)
@@ -54,23 +57,25 @@ int rootfs_config_from_spec(const RunSpec *spec, RootfsConfig *config, char *mes
 static int add_mount(Rootfs *fs, const char *host, const char *guest, unsigned flags) {
     // The user selects the directories, which may themselves be host symbolic links.
     RootfsMount *mount = &fs->mounts[fs->count];
-    *mount = (RootfsMount){.flags = flags};
+    *mount = (RootfsMount){.flags = flags, .pack_fd = -1};
     strcpy(mount->prefix, guest);
+    if (flags & ROOTFS_PACK) {
+        int fd = open(host, O_RDONLY | O_CLOEXEC);
+        struct stat status;
+        if (fd < 0) return errno;
+        if (fstat(fd, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0) {
+            int err = fd < 0 ? errno : EINVAL;
+            close(fd);
+            return err;
+        }
+        mount->pack_fd = fd;
+        ++fs->count;
+        return 0;
+    }
     int error = dir_fs_init(&mount->dir, host, NULL);
     if (error) return rootfs_host_error(error);
     ++fs->count;
     return 0;
-}
-
-// A /tmp of the launcher's own: the host directory stays private, while every guest UID can use it.
-static int make_scratch(Rootfs *fs, char *guest_tmp, size_t capacity) {
-    strcpy(fs->scratch, "/private/tmp/vmia-tmp.XXXXXX");
-    if (!mkdtemp(fs->scratch)) {
-        fs->scratch[0] = 0;
-        return errno;
-    }
-    snprintf(guest_tmp, capacity, "%s/tmp", fs->scratch);
-    return mkdir(guest_tmp, 0700) || chmod(guest_tmp, 01777) ? errno : 0;
 }
 
 int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_directory) {
@@ -80,15 +85,12 @@ int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_dire
         errno = EINVAL;
         return -1;
     }
-    // /tmp is the guest's own unless a host directory is there.
-    int tmp = 1;
+    // Only mount a host scratch directory at /tmp when explicitly supplied; otherwise leave /tmp
+    // to core/fs/mount_plan.c's built-in tmpfs, matching Linux, Windows, and WASM so snapshots
+    // migrate across OSes without remapping /tmp and preserve /tmp contents.
+    int tmp = (scratch_directory && *scratch_directory) ? 1 : 0;
     for (unsigned i = 0; i < config->count; ++i) tmp &= strcmp(config->mounts[i].guest, "/tmp") != 0;
-    char guest_tmp[sizeof(fs->scratch) + sizeof("/tmp")];
     int error = 0;
-    if (tmp && (!scratch_directory || !*scratch_directory)) {
-        error = make_scratch(fs, guest_tmp, sizeof(guest_tmp));
-        scratch_directory = guest_tmp;
-    }
     for (unsigned i = 0; !error && i < config->count; ++i) {
         unsigned flags = config->mounts[i].flags;
         // An upper layer goes over the mount before it, at its place.
@@ -110,7 +112,14 @@ int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_dire
 }
 
 void rootfs_destroy(Rootfs *fs) {
-    for (unsigned mount = 0; mount < fs->count; ++mount) dir_fs_destroy(&fs->mounts[mount].dir);
+    for (unsigned mount = 0; mount < fs->count; ++mount) {
+        if (fs->mounts[mount].flags & ROOTFS_PACK) {
+            if (fs->mounts[mount].pack_fd >= 0) close(fs->mounts[mount].pack_fd);
+            fs->mounts[mount].pack_fd = -1;
+        } else {
+            dir_fs_destroy(&fs->mounts[mount].dir);
+        }
+    }
     fs->count = 0;
     if (fs->scratch[0]) removefile(fs->scratch, NULL, REMOVEFILE_RECURSIVE);
     fs->scratch[0] = 0;
@@ -124,6 +133,7 @@ static KernelFsNode fs_node(const Rootfs *fs, RootfsNode node) {
 
 int rootfs_check_node(const Rootfs *fs, RootfsNode node) {
     if (node.mount < 0 || (unsigned)node.mount >= fs->count) return -LINUX_EINVAL;
+    if (fs->mounts[node.mount].flags & ROOTFS_PACK) return -LINUX_EINVAL;
     if (node.fd < 0) return 0;
     // The descriptor's path is below the mount's directory: describe says ENOENT otherwise.
     char inside[ROOTFS_PATH_MAX];

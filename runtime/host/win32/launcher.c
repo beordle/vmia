@@ -821,8 +821,25 @@ int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) 
         free(caller);
         return fail("cannot allocate the process's environment");
     }
+    uint16_t tty_cols = 0, tty_rows = 0;
+    if (spec->tty) {
+        if (spec->tty_cols > 0 && spec->tty_rows > 0) {
+            tty_cols = (uint16_t)spec->tty_cols;
+            tty_rows = (uint16_t)spec->tty_rows;
+        } else {
+            CONSOLE_SCREEN_BUFFER_INFO csbi;
+            if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi)) {
+                tty_cols = (uint16_t)(csbi.srWindow.Right - csbi.srWindow.Left + 1);
+                tty_rows = (uint16_t)(csbi.srWindow.Bottom - csbi.srWindow.Top + 1);
+            } else {
+                tty_cols = 80;
+                tty_rows = 24;
+            }
+        }
+    }
     const ControlExec exec = {.argv = spec->argv.items, .argc = spec->argv.count, .env = environment.items,
-                              .envc = environment.count, .cwd = spec->cwd, .user = spec->user};
+                              .envc = environment.count, .cwd = spec->cwd, .user = spec->user,
+                              .tty = spec->tty ? 1 : 0, .tty_cols = tty_cols, .tty_rows = tty_rows};
     unsigned char *request;
     size_t size;
     int error = kernel_control_exec_encode(&exec, &request, &size);
@@ -839,10 +856,37 @@ int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) 
         free(request);
         return fail("exec: cannot open NUL (0x%lx)", GetLastError());
     }
-    HANDLE streams[3] = {input, GetStdHandle(STD_OUTPUT_HANDLE), GetStdHandle(STD_ERROR_HANDLE)};
+    HANDLE stdout_h = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD saved_in_mode = 0, saved_out_mode = 0;
+    UINT saved_in_cp = 0, saved_out_cp = 0;
+    int restore_in = 0, restore_out = 0, restore_cp = 0;
+    if (spec->tty) {
+        saved_in_cp = GetConsoleCP();
+        saved_out_cp = GetConsoleOutputCP();
+        if (saved_in_cp || saved_out_cp) {
+            SetConsoleCP(CP_UTF8);
+            SetConsoleOutputCP(CP_UTF8);
+            restore_cp = 1;
+        }
+        if (GetConsoleMode(stdout_h, &saved_out_mode)) {
+            if (SetConsoleMode(stdout_h, saved_out_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) restore_out = 1;
+        }
+        if (spec->interactive && GetConsoleMode(input, &saved_in_mode)) {
+            DWORD raw_mode = (saved_in_mode & ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT)) |
+                             ENABLE_VIRTUAL_TERMINAL_INPUT;
+            if (SetConsoleMode(input, raw_mode)) restore_in = 1;
+        }
+    }
+    HANDLE streams[3] = {input, stdout_h, GetStdHandle(STD_ERROR_HANDLE)};
     char message[CONTROL_MESSAGE_BYTES + 64];
     int32_t status = 0;
     int result = windows_control_exec_request(state_dir, name, request, size, streams, &status, message, sizeof(message));
+    if (restore_in) SetConsoleMode(input, saved_in_mode);
+    if (restore_out) SetConsoleMode(stdout_h, saved_out_mode);
+    if (restore_cp) {
+        if (saved_in_cp) SetConsoleCP(saved_in_cp);
+        if (saved_out_cp) SetConsoleOutputCP(saved_out_cp);
+    }
     if (!spec->interactive) CloseHandle(input);
     free(request);
     if (result == CONTROL_OK) return kernel_control_shell_status(status);

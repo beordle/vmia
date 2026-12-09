@@ -21,11 +21,18 @@
 #include <signal.h>
 #include <stdint.h>
 
+#if defined(__aarch64__)
+#include "../../abi/aarch64/context.h"
+#include "../../arch/aarch64/insn_isa.h"
+#include "../../core/guest.h"
+#include "../../engine/shadow/aarch64.h"
+#else
 #include "../../arch/x86_64/insn_policy.h"
 #include "../../abi/x86_64/context.h"
 #include "../../arch/x86_64/shadow_abi.h"
 #include "../../core/guest.h"
 #include "../../engine/shadow/x86_64.h"
+#endif
 #include "memory.h"
 
 struct Instance;
@@ -36,6 +43,17 @@ struct KernelProcessTable;
 // thread state through `self` and `engine_state`, at the offsets of arch/x86_64/shadow_abi.h
 // (X86_THREAD_BLOCK_*). The worker's own fields fill the bytes below them.
 typedef struct LinuxGuestThread {
+#if defined(__aarch64__)
+    uint64_t guest_fs; // the guest's TPIDR_EL0
+    uint64_t clear_child_tid; // CLONE_CHILD_CLEARTID's word, a guest address; 0 for none
+    uint32_t tid;
+    _Atomic uint32_t interrupted;
+    _Atomic uint32_t kick_sent;
+    void *engine_state;
+    struct LinuxGuestThread *self;
+    stack_t signal_stack;
+    struct KernelTask *task;
+#else
     union {
         struct {
             uint64_t guest_fs; // the guest's TLS pointer, as arch_prctl(ARCH_SET_FS) last set it
@@ -59,6 +77,7 @@ typedef struct LinuxGuestThread {
     // A guest window's words (arch/x86_64/shadow_abi.h, X86_WINDOW_WORD_*) in the slot and reg
     // variants (--debug window-variant), which find them through GS: the engine's.
     uint64_t window_words[X86_WINDOW_WORDS];
+#endif
 } LinuxGuestThread;
 
 // Answers one guest system call on the guest thread, on a host stack. The engine hands over the
@@ -75,7 +94,12 @@ typedef void (*LinuxSafePoint)(LinuxGuestThread *thread, GuestContext *regs, con
 
 typedef struct {
     LinuxSyscallHandler handler;
+#if defined(__aarch64__)
+    GuestCpuModel cpu;
+    GuestIsaPolicy isa;
+#else
     X86InsnPolicy insn_policy;
+#endif
     LinuxSafePoint safe_point;
     // The worker's handler for the host signals the engine keeps for faults (SIGSEGV, SIGBUS,
     // SIGILL, SIGFPE, SIGTRAP) when a process sent one rather than a fault raised it.
@@ -160,12 +184,15 @@ typedef struct {
     // The FS and GS bases of `thread`, the calling one, read into `base` or (`set`) set from it
     // (HostTask.thread_bases); the FS base set is its guest_fs afterwards.
     void (*thread_bases)(LinuxGuestThread *thread, int set, uint64_t base[2]);
+#if !defined(__aarch64__)
     // Optional: an executable private mapping of a file was made (linux_shadow_mapped_file).
     void (*mapped_file)(LinuxEngineSpace *engine, uint64_t start, uint64_t size, uint64_t offset,
                         const X86FileIdentity *file);
+#endif
 } LinuxEngine;
 
 extern const LinuxEngine linux_shadow_engine;
+#if !defined(__aarch64__)
 // The interpreter (host/linux/interp_x86_64.c; --debug interp): guest code runs through the IR's
 // x86-64 front end and interpreter (refactor/37-ir.md), what the WebAssembly worker runs, so that
 // it can be tried and compared here. For x86-64-v2 guests (--cpu x86-64-v2) at their own addresses
@@ -176,6 +203,7 @@ extern const LinuxEngine linux_interp_engine;
 // x86_shadow_mapped_file).
 void linux_shadow_mapped_file(LinuxEngineSpace *space, uint64_t start, uint64_t size, uint64_t offset,
                               const X86FileIdentity *file);
+#endif
 
 // The banks in which the instance's processes share translations (engine/shadow/x86_64.h,
 // X86SharedBanks), made by the instance's first worker before it forks anything, at the same

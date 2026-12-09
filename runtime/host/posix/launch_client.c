@@ -12,6 +12,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <termios.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -42,8 +44,23 @@ int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) 
         fputs("vmia: cannot allocate the process's environment\n", stderr);
         return INSTANCE_FAILED;
     }
+    uint16_t tty_cols = 0, tty_rows = 0;
+    if (spec->tty) {
+        if (spec->tty_cols > 0 && spec->tty_rows > 0) {
+            tty_cols = (uint16_t)spec->tty_cols;
+            tty_rows = (uint16_t)spec->tty_rows;
+        } else {
+            struct winsize ws = {.ws_row = 24, .ws_col = 80};
+            for (int fd = STDOUT_FILENO; fd >= STDIN_FILENO; --fd) {
+                if (isatty(fd) && !ioctl(fd, TIOCGWINSZ, &ws)) break;
+            }
+            tty_cols = ws.ws_col;
+            tty_rows = ws.ws_row;
+        }
+    }
     const ControlExec exec = {.argv = spec->argv.items, .argc = spec->argv.count, .env = environment.items,
-                              .envc = environment.count, .cwd = spec->cwd, .user = spec->user};
+                              .envc = environment.count, .cwd = spec->cwd, .user = spec->user,
+                              .tty = spec->tty ? 1 : 0, .tty_cols = tty_cols, .tty_rows = tty_rows};
     unsigned char *request;
     size_t size;
     int error = kernel_control_exec_encode(&exec, &request, &size);
@@ -62,7 +79,10 @@ int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) 
     const int streams[3] = {input, STDOUT_FILENO, STDERR_FILENO};
     char message[CONTROL_MESSAGE_BYTES + 64];
     int32_t status = 0;
-    int result = posix_control_exec(state_dir, name, request, size, streams, &status, message, sizeof(message));
+    int result = spec->tty
+                     ? posix_control_exec_tty(state_dir, name, request, size, streams, spec->interactive ? 1 : 0,
+                                              &status, message, sizeof(message))
+                     : posix_control_exec(state_dir, name, request, size, streams, &status, message, sizeof(message));
     if (!spec->interactive) close(input);
     free(request);
     if (result == CONTROL_OK) return kernel_control_shell_status(status);
