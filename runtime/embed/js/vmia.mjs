@@ -379,6 +379,40 @@ export class Vmia {
     };
   }
 
+  // Advances background lazy snapshot draining by one chunk.
+  // Returns >0 if a chunk was filled, 0 when all missing chunks are drained, or <0 (-EAGAIN / error).
+  lazyStep() {
+    return this.#exports.vmia_lazy_step ? (this.#exports.vmia_lazy_step() | 0) : 0;
+  }
+
+  // Cooperatively drains remaining lazy snapshot chunks between guest slices without blocking
+  // guest execution, then invokes `onDrained()` once all chunks are local (used by Post-copy
+  // clients to send OP_DONE and release the source deterministically). Returns a cancel function.
+  startBackgroundDrain(onDrained, intervalMs = 2) {
+    let cancelled = false;
+    let timer = null;
+    const tick = () => {
+      timer = null;
+      if (cancelled) return;
+      const r = this.lazyStep();
+      if (r === 0) {
+        cancelled = true;
+        Promise.resolve(onDrained?.()).catch(() => {});
+        return;
+      }
+      // -11 (-LINUX_EAGAIN): async fetch in flight; re-check shortly once it settles.
+      timer = setTimeout(tick, r === -11 ? Math.max(5, intervalMs) : intervalMs);
+    };
+    timer = setTimeout(tick, intervalMs);
+    return () => {
+      cancelled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+  }
+
   async #fetchAsyncSourceBlocks(s, firstBlk, lastBlk) {
     const missing = [];
     for (let b = firstBlk; b <= lastBlk; ++b) {

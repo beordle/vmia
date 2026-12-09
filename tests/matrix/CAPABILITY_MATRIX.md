@@ -14,7 +14,7 @@
 
 | 能力基线项 | Linux amd64 | Linux arm64 | macOS arm64 (`shadow`) | macOS arm64 (`hv`) | macOS Rosetta (`amd64`) | iOS arm64 (`threaded`) | Windows x64 (`amd64`) | Windows arm64 (`arm64`) | WASM (`amd64`) | 统一验收命令 / 格 |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | --- |
-| **1. 编译链接 (`-Werror`)** | ✅ (`build_linux.sh`) | ✅ (`--arch aarch64`) | ✅ (`build.sh`) | ✅ (`build.sh` + `hv.plist`) | ✅ (`build_rosetta_macos.sh`) | ✅ (`build_ios.sh --xcframework`) | ✅ (`build_windows.sh`) | 🟡 (`--arch aarch64`) | ✅ (`build_wasm.sh`) | `moon run vmia:build-all vmia:build-ios-xcframework` |
+| **1. 编译链接 (`-Werror`)** | ✅ (`build_linux.sh`) | ✅ (`--arch aarch64`) | ✅ (`build_macos.sh`) | ✅ (`build_macos.sh` + `hv.plist`) | ✅ (`build_macos_rosetta.sh`) | ✅ (`build_ios.sh --xcframework`) | ✅ (`build_windows.sh`) | 🟡 (`--arch aarch64`) | ✅ (`build_wasm.sh`) | `moon run vmia:build-all vmia:build-ios-xcframework` |
 | **2. Smoke (`busybox` ELF)** | ✅ (QEMU 6.12) | ✅ (QEMU HVF 6.12) | ✅ | ✅ | ✅ | ✅ (iOS Sim no-JIT; 真机 🟡) | 🟡 (Wine `S` ✅) | 🟡 | ✅ (Node/Browser) | `live-linux-*-qemu` / `live-macos` / `live-ios-sim` / `live-wasm-node` |
 | **3. `fork` + `pipe` + `execve`** | ✅ (QEMU 6.12) | ✅ (QEMU HVF 6.12) | ✅ | ✅ (单 VM 多 `TTBR0_EL1`) | ✅ | ✅ (iOS Sim in-proc) | 🟡 (Wine `S` ✅) | 🟡 | ✅ (in-proc) | `fork+exec` |
 | **4. 多线程 (`pthread`/TLS/`mprotect`)** | ✅ (QEMU 6.12) | ✅ (QEMU HVF 6.12) | ✅ | ✅ (M:N `hv_vcpu` 池) | ✅ | ✅ (iOS Sim 4 线程) | 🟡 (Wine `S` ✅) | 🟡 | ⚠️ (M:1 单核分片) | `threads` (`threads_test.c`) |

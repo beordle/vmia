@@ -4050,11 +4050,23 @@ static int loopback_bind_transport(SocketObject *socket, KernelLoopbackName *nam
     return kernel_host_net.bind(socket->handle, &native, size);
 }
 
+static int is_ipv4_multicast(const KernelNetSockaddr *destination) {
+    return kernel_net_is_ipv4(&destination->address) && (destination->address.bytes[12] & 0xF0u) == 0xE0u;
+}
+
+static uint32_t ipv4_group_key(const uint8_t bytes[4]) {
+    uint32_t key;
+    memcpy(&key, bytes, sizeof(key));
+    return key;
+}
+
 // A private TCP bind reserves a guest name. Attach a host address when a
 // connection or listener needs a transport. UDP and published ports bind now.
 static int loopback_bind(SocketObject *socket, Instance *instance, KernelNetSockaddr wanted) {
     if (socket->state->net.bound) return -LINUX_EINVAL;
-    if (kernel_net_classify(&wanted.address) == KERNEL_NET_OUTSIDE) return -LINUX_EADDRNOTAVAIL;
+    if (kernel_net_classify(&wanted.address) == KERNEL_NET_OUTSIDE &&
+        !(loopback_protocol(socket) == KERNEL_LOOPBACK_UDP && is_ipv4_multicast(&wanted)))
+        return -LINUX_EADDRNOTAVAIL;
     if (socket->family == LINUX_AF_INET && !kernel_net_is_ipv4(&wanted.address)) return -LINUX_EAFNOSUPPORT;
     uint8_t protocol = loopback_protocol(socket);
     if (!socket->status) {
@@ -4066,6 +4078,8 @@ static int loopback_bind(SocketObject *socket, Instance *instance, KernelNetSock
     if (socket->family == LINUX_AF_INET || kernel_net_is_ipv4(&wanted.address)) options &= ~KERNEL_LOOPBACK_V6ONLY;
     KernelLoopbackName name = {.protocol = protocol, .flags = (uint8_t)options, .guest = wanted,
                                .family = (uint8_t)socket->family, .description = socket->description};
+    for (unsigned i = 0; i < socket->state->options.mcast_count && i < KERNEL_LOOPBACK_MCAST_MAX; ++i)
+        name.mcast_groups[name.mcast_count++] = socket->state->options.mcast_groups[i];
     int result = (int)loopback_claim(instance, KERNEL_LOOPBACK_BIND, &name);
     if (result) return result;
     if (name.flags & KERNEL_LOOPBACK_PUBLISHED) {
@@ -4317,6 +4331,39 @@ static int loopback_broadcast(SocketObject *socket, Instance *instance, const Ke
     return LOOPBACK_QUEUED;
 }
 
+// In-instance IPv4 multicast loopback (refactor/38-loopback.md, section 5): delivers to every
+// UDP socket on destination->port that joined the group (or bound it directly) when
+// IP_MULTICAST_LOOP is enabled, with zero overhead on unicast traffic.
+static int loopback_multicast(SocketObject *socket, Instance *instance, const KernelNetSockaddr *destination,
+                              const void *bytes, size_t length) {
+    int local_only = socket->state->options.multicast_ttl == 0 || socket->state->options.multicast_if[0] == 127;
+    if (!socket->state->options.multicast_loop) return local_only ? LOOPBACK_QUEUED : LOOPBACK_OUTSIDE;
+    if (length > 65507u) return -LINUX_EMSGSIZE;
+    if (!socket->state->net.bound) {
+        int error = loopback_bind(socket, instance, (KernelNetSockaddr){.address = wildcard(socket->family)});
+        if (error) return error;
+    }
+    uint32_t group = ipv4_group_key(destination->address.bytes + 12);
+    KernelSocketPeer sender = {.address = socket->state->net.local};
+    sender.address.address = source_for(&sender.address.address, &destination->address);
+    int delivered = 0;
+    KernelLoopbackName cursor = {0}, name;
+    while (!loopback_call(instance, KERNEL_LOOPBACK_NEXT, &cursor, &name)) {
+        cursor.id = name.id;
+        if (name.protocol != KERNEL_LOOPBACK_UDP || name.guest.port != destination->port ||
+            !kernel_object_valid(name.description))
+            continue;
+        int member = kernel_net_address_equal(&name.guest.address, &destination->address);
+        for (unsigned i = 0; !member && i < name.mcast_count && i < KERNEL_LOOPBACK_MCAST_MAX; ++i)
+            if (name.mcast_groups[i] == group) member = 1;
+        if (!member) continue;
+        sender.family = name.family;
+        (void)kernel_udp_loopback_enqueue(instance, name.description, sender, bytes, length, udp_arrival());
+        delivered = 1;
+    }
+    return (delivered || local_only) ? LOOPBACK_QUEUED : LOOPBACK_OUTSIDE;
+}
+
 // Admit an instance datagram to the destination queue. Native forwarding covers the host
 // gateway and instances without a queue for the destination. Outside traffic goes to egress.
 static int loopback_destination(SocketObject *socket, KernelSockaddr *peer, SocketLength *size,
@@ -4328,6 +4375,7 @@ static int loopback_destination(SocketObject *socket, KernelSockaddr *peer, Sock
         unsigned family = sockaddr_of(peer, &destination);
         if (family != socket->family) return socket->family == LINUX_AF_INET ? -LINUX_EAFNOSUPPORT : -LINUX_EINVAL;
         if (is_limited_broadcast(&destination)) return loopback_broadcast(socket, instance, &destination, bytes, length);
+        if (is_ipv4_multicast(&destination)) return loopback_multicast(socket, instance, &destination, bytes, length);
         KernelNetClass where = kernel_net_classify(&destination.address);
         if (where == KERNEL_NET_OUTSIDE || where == KERNEL_NET_HOST) {
             if (socket->state->net.id && kernel_net_classify(&socket->state->net.local.address) == KERNEL_NET_LOOPBACK)
@@ -4721,10 +4769,39 @@ static int inet_option(const GuestSockets *sockets, SocketObject *socket, Native
         return 0;
     *result = (int)outcome;
     if (!outcome && apply.what != KERNEL_SOCKOPT_APPLY_NONE) {
+        int mcast_op = apply.what == KERNEL_SOCKOPT_APPLY_IP_ADD_MEMBERSHIP ||
+                       apply.what == KERNEL_SOCKOPT_APPLY_IP_DROP_MEMBERSHIP;
         int error = host_apply(handle, &apply);
-        if (error && apply.strict) {
+        if (error && apply.strict && !(mcast_op && loopback_of(socket))) {
             socket->state->options = kept;
             *result = error;
+        } else if (mcast_op) {
+            uint32_t group = ipv4_group_key(apply.group);
+            KernelInetOptions *opt = &socket->state->options;
+            if (apply.what == KERNEL_SOCKOPT_APPLY_IP_ADD_MEMBERSHIP) {
+                int has = 0;
+                for (unsigned i = 0; i < opt->mcast_count; ++i)
+                    if (opt->mcast_groups[i] == group) has = 1;
+                if (!has && opt->mcast_count < 8) opt->mcast_groups[opt->mcast_count++] = group;
+            } else {
+                for (unsigned i = 0; i < opt->mcast_count; ++i) {
+                    if (opt->mcast_groups[i] == group) {
+                        opt->mcast_groups[i] = opt->mcast_groups[--opt->mcast_count];
+                        opt->mcast_groups[opt->mcast_count] = 0;
+                        break;
+                    }
+                }
+            }
+            Instance *inst = loopback_of(socket);
+            if (inst && socket->state->net.id) {
+                KernelLoopbackName mname = {.id = socket->state->net.id};
+                mname.mcast_groups[0] = group;
+                (void)loopback_call(inst,
+                                    apply.what == KERNEL_SOCKOPT_APPLY_IP_ADD_MEMBERSHIP
+                                        ? KERNEL_LOOPBACK_MCAST_JOIN
+                                        : KERNEL_LOOPBACK_MCAST_LEAVE,
+                                    &mname, NULL);
+            }
         }
     }
     return 1;

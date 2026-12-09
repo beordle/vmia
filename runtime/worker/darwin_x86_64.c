@@ -613,7 +613,9 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
                 return "cannot initialize lazy session snapshot pager";
             }
             snapshot_lazy_init(lazy, &worker.memory, &worker.lazy_source, &worker.lazy_ops, lazy_host, 0);
-            if (start->restore_url) {
+            if (start->restore_url && !strncmp(start->restore_url, "tcp://", 6)) {
+                snapshot_lazy_set_on_drained(lazy, snapshot_postcopy_on_drained, worker.lazy_source.context);
+            } else if (start->restore_url) {
                 (void)snapshot_lazy_set_primary_ref(lazy, start->restore_url,
                                                     worker.lazy_http ? worker.lazy_http->etag : "");
                 snapshot_prefetch_sequential_init(&worker.lazy_prefetch_state, UINT64_C(1) << 20, &worker.lazy_prefetch);
@@ -678,6 +680,7 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
                 return "cannot initialize lazy postcopy snapshot pager";
             }
             snapshot_lazy_init(lazy, &worker.memory, &worker.lazy_source, &worker.lazy_ops, lazy_host, 0);
+            snapshot_lazy_set_on_drained(lazy, snapshot_postcopy_on_drained, pc_src);
             worker.lazy = lazy;
             worker.lazy_host = lazy_host;
             restore.lazy = lazy;
@@ -780,7 +783,8 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
         snprintf(message, capacity, "cannot restore the snapshot: %s", error ? restore.message : "it has no thread");
         return message;
     }
-    if (worker.lazy && posix_snapshot_lazy_start(worker.lazy_host, worker.lazy, 0) < 0)
+    int bg_fetch = (start->restore_url && !strncmp(start->restore_url, "tcp://", 6)) ? 1 : 0;
+    if (worker.lazy && posix_snapshot_lazy_start(worker.lazy_host, worker.lazy, bg_fetch) < 0)
         return "cannot start lazy snapshot pager thread";
     kernel_snapshot_restore_release(&restore);
     worker.model = restore.cpu;

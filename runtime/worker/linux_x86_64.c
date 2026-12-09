@@ -2548,7 +2548,9 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
                 fail("cannot initialize lazy session snapshot pager");
             snapshot_lazy_init(&self->lazy, &self->space.memory, &self->lazy_source, &self->lazy_ops,
                                &self->lazy_host, 0);
-            if (is_http) {
+            if (is_tcp) {
+                snapshot_lazy_set_on_drained(&self->lazy, snapshot_postcopy_on_drained, self->lazy_source.context);
+            } else if (is_http) {
                 (void)snapshot_lazy_set_primary_ref(&self->lazy, path, self->lazy_http.etag);
                 snapshot_prefetch_sequential_init(&self->lazy_prefetch_state, UINT64_C(1) << 20, &self->lazy_prefetch);
                 snapshot_lazy_set_policies(&self->lazy, &self->lazy_prefetch, NULL);
@@ -2624,7 +2626,9 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
                 fail("cannot initialize lazy snapshot restore");
             snapshot_lazy_init(&self->lazy, &self->space.memory, &self->lazy_source, &self->lazy_ops,
                                &self->lazy_host, 0);
-            if (is_http) {
+            if (is_tcp) {
+                snapshot_lazy_set_on_drained(&self->lazy, snapshot_postcopy_on_drained, self->lazy_source.context);
+            } else if (is_http) {
                 (void)snapshot_lazy_set_primary_ref(&self->lazy, path, self->lazy_http.etag);
                 snapshot_prefetch_sequential_init(&self->lazy_prefetch_state, UINT64_C(1) << 20, &self->lazy_prefetch);
                 snapshot_lazy_set_policies(&self->lazy, &self->lazy_prefetch, NULL);
@@ -2856,6 +2860,8 @@ static const char *translation_cache(const RunSpec *spec, char *out, size_t size
 }
 
 int instance_run(const RunSpec *spec) {
+    if (spec->engine && strcmp(spec->engine, "hv") == 0)
+        fail("--engine hv is only supported on macOS Apple Silicon");
     // -d: the instance is the child's; this process waits until it runs (host/posix/detach.h).
     int detached;
     if (spec->detach) {

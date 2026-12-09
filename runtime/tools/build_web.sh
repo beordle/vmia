@@ -83,6 +83,7 @@ cp "$runtime/embed/web/index.html" "$runtime/embed/web/page.mjs" "$runtime/embed
     "$runtime/embed/web/desktop.mjs" "$runtime/embed/web/screen.mjs" "$runtime/embed/web/keys.mjs" \
     "$runtime/embed/web/gl.mjs" "$runtime/embed/web/webgpu_gl.mjs" "$runtime/embed/web/audio.mjs" \
     "$runtime/embed/web/translator.mjs" "$runtime/embed/web/store.mjs" "$runtime/embed/js/vmia.mjs" \
+    "$runtime/embed/js/postcopy.mjs" \
     "$runtime/embed/js/mt_worker.mjs" "$runtime/embed/js/net.mjs" "$out/"
 if [ -n "$relay" ]; then
     python3 -c 'import json, sys; print(json.dumps({"wisp": sys.argv[1]}))' "$relay" >"$out/site.json"
