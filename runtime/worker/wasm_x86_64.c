@@ -96,6 +96,8 @@
 #include "host/nommu/snapshot_lazy.h"
 #include "host/nommu/guest_stdio.h"
 #include "host/nommu/map_file.h"
+#include "host/nommu/mem_ops.h"
+#include "worker/nommu_x86_64.h"
 #include "host/nommu/host_system.h"
 #include "host/wasm/net_look.h"
 
@@ -966,21 +968,9 @@ static const IrInterpCode *block_at(WasmProcess *self, uint64_t pc) {
 // would). 0, or the IrFault.
 // (A write makes the memory the process's own first, guest_memory_prefix: where there is no memory
 // for that, the access the mapping allows fails as one of memory gone, SIGBUS.)
-static int access_fault(const GuestMemory *memory, uint64_t addr, size_t size, unsigned need) {
-    size_t allowed = guest_memory_prefix(memory, (GuestAddress){addr}, size, need);
-    if (allowed == size) return 0;
-    uint64_t at = addr + allowed;
-    size_t index;
-    const GuestRegion *region = at - memory->stack.start.value < memory->stack.size ? &memory->stack
-                                : mm_find_region(memory, at, &index)                 ? &memory->regions[index]
-                                                                                     : NULL;
-    if (!region) return IR_FAULT_MAPERR;
-    return (region->permissions & need) == need ? IR_FAULT_BUS : IR_FAULT_ACCERR;
-}
-
 static int memory_read(void *ctx, uint64_t addr, void *out, size_t size) {
     const GuestMemory *memory = &((WasmProcess *)ctx)->space.memory;
-    int fault = access_fault(memory, addr, size, GUEST_READ);
+    int fault = nommu_x86_access_fault(memory, addr, size, GUEST_READ);
     if (!fault) {
         if (guest_memory_ready(memory, addr, size) < 0 && worker.lazy_pending) return IR_FAULT_BUS;
         guest_memory_read(memory, addr, out, size);
@@ -990,7 +980,7 @@ static int memory_read(void *ctx, uint64_t addr, void *out, size_t size) {
 
 static int memory_write(void *ctx, uint64_t addr, const void *in, size_t size) {
     const GuestMemory *memory = &((WasmProcess *)ctx)->space.memory;
-    int fault = access_fault(memory, addr, size, GUEST_WRITE);
+    int fault = nommu_x86_access_fault(memory, addr, size, GUEST_WRITE);
     if (!fault) {
         if (guest_memory_ready(memory, addr, size) < 0 && worker.lazy_pending) return IR_FAULT_BUS;
         guest_memory_write(memory, addr, in, size);
@@ -1005,19 +995,8 @@ static uint64_t read_tsc(void *ctx) {
 
 // ---- Registers ------------------------------------------------------------------------------------
 
-// The thread's registers as core sees them (GuestContext), from the interpreter's state.
-static void save_regs(WasmThread *t) {
-    t->regs = (GuestContext){.xsave = t->xsave, .xsave_size = sizeof t->xsave, .xsave_features = XSAVE_X87_SSE,
-                             .cs = USER_CS, .ss = USER_SS};
-    memset(t->xsave + 512, 0, 64);
-    x86_cpu_state_save(&t->s, &t->regs);
-}
-
-static void load_regs(WasmThread *t) {
-    uint64_t fs = t->s.fs_base, gs = t->s.gs_base;
-    x86_cpu_state_load(&t->s, &t->regs);
-    t->s.fs_base = fs, t->s.gs_base = gs;
-}
+static void save_regs(WasmThread *t) { nommu_x86_save_regs(&t->s, t->xsave, &t->regs); }
+static void load_regs(WasmThread *t) { nommu_x86_load_regs(&t->s, &t->regs); }
 
 // ---- Threads ending -------------------------------------------------------------------------------
 
@@ -1080,11 +1059,7 @@ static void let_go(void) {
 
 // ---- System calls ---------------------------------------------------------------------------------
 
-static void call_from_regs(WasmThread *t) {
-    const uint64_t *g = t->s.gpr;
-    t->call = (GuestSyscall){.number = g[X86_RAX], .args = {g[X86_RDI], g[X86_RSI], g[X86_RDX], g[10], g[8], g[9]},
-                             .regs = &t->regs};
-}
+static void call_from_regs(WasmThread *t) { nommu_x86_call_from_regs(&t->s, &t->regs, &t->call); }
 
 // The thread's system call, made or made again: how the slice ends, or -1 when it goes on.
 static int system_call(WasmThread *t) {
@@ -1298,95 +1273,11 @@ static int64_t parent_process_id(void) {
     return parent < 0 ? 0 : parent;
 }
 
-// ---- Memory ---------------------------------------------------------------------------------------
-
-static int64_t map(WasmProcess *self, const uint64_t args[6]) {
-    enum { MAP_ANONYMOUS = 0x20 };
-    MmSpace view = wasm_space_view(&self->space);
-    if (args[3] & MAP_ANONYMOUS) return mm_map(&view, args, NULL);
-    const GuestFdResource *file = guest_fd_get(&self->files, (int)(uint32_t)args[4]);
-    return file ? nommu_map_open_file(&view, file, args) : -LINUX_EBADF;
-}
-
-// HostMem.map_file: shmat's mapping of a System V segment's file.
-static int64_t map_file(KernelTask *task, const GuestFdResource *file, const uint64_t args[6]) {
-    MmSpace view = wasm_space_view(&process_of(task->process)->space);
-    return nommu_map_open_file(&view, file, args);
-}
-
 // ---- Programs -------------------------------------------------------------------------------------
 
-// The executable segments of an image the kernel loaded (by copying it: the space's code watch saw
-// no file), to the code watch as the mappings Linux makes of them.
-static void watch_image(WasmProcess *self, const KernelImageFile *file, const ElfImage *plan, int64_t bias) {
-    uint64_t page = self->space.memory.page_size, mask = page - 1;
-    for (size_t i = 0; i < plan->region_count; ++i) {
-        unsigned permissions = plan->regions[i].permissions;
-        if (!(permissions & GUEST_EXEC) || (permissions & GUEST_WRITE)) continue;
-        KernelImageSegment segment;
-        kernel_image_segment(plan, i, page, &segment);
-        if (!segment.bytes) continue;
-        code_mapped(self, (uint64_t)bias + segment.address, (segment.bytes + mask) & ~mask, file->bytes->data,
-                    file->bytes->size, segment.offset);
-    }
-}
-
-static int64_t load_elf(WasmProcess *self, const KernelImageFile *file, ElfImage *image, uint64_t preferred) {
-    MmSpace view = wasm_space_view(&self->space);
-    int64_t bias = kernel_image_load(&view, &worker.instance.instance, file, image, preferred, 0);
-    if (bias >= 0) watch_image(self, file, image, bias);
-    return bias;
-}
-
-// The vDSO, a one-page image whose clock functions make system calls (no clock page here).
-static int64_t install_vdso(WasmProcess *self) {
-    size_t page = self->space.memory.page_size;
-    int64_t address = wasm_space_reserve(&self->space, page);
-    if (address < 0) return address;
-    void *vdso = guest_memory_data(&self->space.memory, (uint64_t)address);
-    if (guest_vdso_build(vdso, page, GUEST_X86_64, GUEST_VDSO_X86_SYSCALL)) return -LINUX_ENOMEM;
-    MmSpace view = wasm_space_view(&self->space);
-    int error = mm_protect(&view, (uint64_t)address, page, 1 | 4); // PROT_READ | PROT_EXEC
-    return error ? error : address;
-}
-
-// Loads self->program into the process's empty address space as Linux lays one out (core/mm/mm.h),
-// and points `t` at its start.
 static int install_program(WasmProcess *self, WasmThread *t) {
-    KernelProgram *program = &self->program;
-    KernelExec *exec = &program->exec;
-    int64_t stack = wasm_space_map_stack(&self->space, MM_STACK_BYTES);
-    if (stack < 0) return (int)stack;
-    KernelImageFile file = kernel_program_image(program);
-    MmSpace layout = wasm_space_view(&self->space);
-    int64_t bias = load_elf(self, &file, &program->image, mm_program_hint(&layout));
-    if (bias < 0) return (int)bias;
-    uint64_t entry = program->image.entry.value;
-    uint64_t mask = self->space.memory.page_size - 1;
-    GuestRegion last = program->image.regions[program->image.region_count - 1];
-    self->space.brk_start = self->space.brk = (last.start.value + last.size + (uint64_t)bias + mask) & ~mask;
-    GuestAddress interpreter_base = {0};
-    if (program->image.interpreter) {
-        KernelImageFile interpreter = kernel_program_interpreter_image(program);
-        int64_t interpreter_bias = load_elf(self, &interpreter, &program->interpreter, 0);
-        if (interpreter_bias < 0) return (int)interpreter_bias;
-        entry = program->interpreter.entry.value;
-        interpreter_base.value = (program->interpreter.regions[0].start.value & ~mask) + (uint64_t)interpreter_bias;
-    }
-    int64_t vdso = install_vdso(self);
-    if (vdso < 0) return (int)vdso;
-    unsigned char random[16];
-    if (host_random_bytes(random, sizeof random)) return -LINUX_EIO;
-    GuestAddress sp;
-    if (guest_initial_stack_in(&self->space.memory, &program->image, self->space.memory.stack,
-                               self->space.memory.page_size, interpreter_base, (GuestAddress){(uint64_t)vdso},
-                               &worker.cpu_aux, random, exec->path, exec->argc, exec->argv, exec->envc, exec->envp, &sp))
-        return -LINUX_E2BIG;
-    kernel_program_loaded(program);
-    x86_cpu_state_init(&t->s, &worker.env);
-    t->s.rip = entry;
-    t->s.gpr[X86_RSP] = sp.value;
-    return 0;
+    return nommu_x86_install_program(&self->space, &worker.instance.instance, &self->program, MM_STACK_BYTES,
+                                     &worker.cpu_aux, &worker.env, &t->s);
 }
 
 // What /proc shows of the program the first process runs (another's is the process table's).
@@ -1429,7 +1320,6 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
 
 // ---- Processes in this module ---------------------------------------------------------------------
 
-static const HostMem host_mem;
 static const HostTask host_task;
 
 // A guest process, empty: the first one, or one a fork makes (process_new). NULL without memory.
@@ -1446,7 +1336,7 @@ static WasmProcess *make_process(void) {
     self->space.memory.objects = worker.instance.instance.objects;
     exec_hooks_set(&self->space.memory, &exec_hooks, self);
     self->process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64,
-                                    .host = wasm_host_system(&host_worker, &host_mem, &host_task),
+                                    .host = wasm_host_system(&host_worker, &nommu_host_mem, &host_task),
                                     .memory = &self->space.memory, .files = &self->kernel_files,
                                     .sockets = &self->sockets, .instance = &worker.instance.instance,
                                     .sched = &worker.sched};
@@ -1587,56 +1477,9 @@ static int64_t clone_thread(KernelTask *task, const uint64_t args[6]) {
     return HOST_PROCESS;
 }
 
-static int64_t arch_prctl(WasmThread *t, uint64_t code, uint64_t argument) {
-    enum { ARCH_SET_GS = 0x1001, ARCH_SET_FS = 0x1002, ARCH_GET_FS = 0x1003, ARCH_GET_GS = 0x1004 };
-    switch (code) {
-    case ARCH_SET_FS: t->s.fs_base = argument; return 0;
-    case ARCH_SET_GS: t->s.gs_base = argument; return 0;
-    case ARCH_GET_FS: case ARCH_GET_GS: {
-        uint64_t value = code == ARCH_GET_FS ? t->s.fs_base : t->s.gs_base;
-        return guest_copy_out(&t->process->space.memory, argument, &value, sizeof value) ? -LINUX_EFAULT : 0;
-    }
-    default: return -LINUX_EINVAL;
-    }
-}
-
-// The worker's memory and tasks (core/host.h): one wasm memory per guest process (WasmSpace), and
-// threads on core's M:1 scheduler.
-static MmSpace space_of(KernelTask *task) { return wasm_space_view(&thread_of(task)->process->space); }
-
-static int64_t mem_map(KernelTask *task, const uint64_t args[6]) { return map(thread_of(task)->process, args); }
-static int64_t mem_unmap(KernelTask *task, uint64_t address, uint64_t size) {
-    MmSpace view = space_of(task);
-    return mm_unmap(&view, address, size);
-}
-static int64_t mem_protect(KernelTask *task, uint64_t address, uint64_t size, uint64_t prot) {
-    MmSpace view = wasm_space_view(&process_of(task->process)->space); // a debugger's stand-in has a process
-    return mm_protect(&view, address, size, prot);
-}
-static int64_t mem_remap(KernelTask *task, const uint64_t args[6]) {
-    MmSpace view = space_of(task);
-    return mm_remap(&view, args);
-}
-static int64_t mem_advise(KernelTask *task, uint64_t address, uint64_t size, uint64_t advice) {
-    MmSpace view = space_of(task);
-    return mm_advise(&view, address, size, advice);
-}
-static int64_t mem_mincore(KernelTask *task, uint64_t address, uint64_t size, uint64_t vector) {
-    MmSpace view = space_of(task);
-    return mm_mincore(&view, address, size, vector);
-}
-static int64_t mem_sync(KernelTask *task, uint64_t address, uint64_t size, uint64_t flags) {
-    MmSpace view = space_of(task);
-    return mm_sync(&view, address, size, flags);
-}
-static uint64_t mem_brk(KernelTask *task, uint64_t address) {
-    WasmProcess *self = thread_of(task)->process;
-    MmSpace view = wasm_space_view(&self->space);
-    return mm_brk(&view, self->space.brk_start, &self->space.brk, address);
-}
-
 static int64_t task_arch_prctl(KernelTask *task, uint64_t code, uint64_t address) {
-    return arch_prctl(thread_of(task), code, address);
+    WasmThread *t = thread_of(task);
+    return nommu_x86_arch_prctl(&t->s, &t->process->space.memory, code, address);
 }
 
 static void task_thread_bases(KernelTask *task, int set, uint64_t bases[2]) {
@@ -1655,10 +1498,6 @@ static int64_t task_futex(KernelTask *task, const uint64_t args[6]) {
     return kernel_futex_op_tid(&self->futexes, &self->space.memory, args, NULL, (uint32_t)task->tid);
 }
 
-static const HostMem host_mem = {
-    .map = mem_map, .unmap = mem_unmap, .protect = mem_protect, .remap = mem_remap, .advise = mem_advise,
-    .mincore = mem_mincore, .sync = mem_sync, .brk = mem_brk, .map_file = map_file,
-};
 static const HostTask host_task = {
     .clone_thread = clone_thread, .fork = fork_process, .execve = exec_program, .futex = task_futex,
     .set_tid_address = task_set_tid_address, .arch_prctl = task_arch_prctl, .thread_bases = task_thread_bases,

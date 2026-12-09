@@ -44,6 +44,8 @@
 #include "host/nommu/events.h"
 #include "host/nommu/guest_stdio.h"
 #include "host/nommu/map_file.h"
+#include "host/nommu/mem_ops.h"
+#include "worker/nommu_x86_64.h"
 #include "host/nommu/host_system.h"
 #include "host/nommu/snapshot_lazy.h"
 
@@ -155,25 +157,12 @@ static void finish(int status) {
 
 // ---- Code lifting & memory access ---------------------------------------------------------------
 
-static size_t read_code(Esp32Process *self, uint64_t pc, unsigned char *out, size_t max) {
-    size_t n = guest_memory_prefix(&self->space.memory, (GuestAddress){pc}, max, GUEST_EXEC);
-    if (n) guest_memory_read(&self->space.memory, pc, out, n);
-    return n;
-}
-
 static size_t fetch_code(void *ctx, uint64_t pc, unsigned char *out, size_t max) {
-    return read_code(ctx, pc, out, max);
+    return nommu_x86_read_code(&((Esp32Process *)ctx)->space.memory, pc, out, max);
 }
 
 static int code_writable(void *ctx, uint64_t pc, size_t len) {
-    const GuestMemory *memory = &((Esp32Process *)ctx)->space.memory;
-    for (uint64_t at = pc & ~(uint64_t)(X86_LIFT_PAGE - 1); at < pc + len; at += X86_LIFT_PAGE) {
-        size_t index;
-        if (!mm_find_region(memory, at < pc ? pc : at, &index) ||
-            (memory->regions[index].permissions & (GUEST_WRITE | GUEST_SHARED)))
-            return 1;
-    }
-    return 0;
+    return nommu_x86_code_writable(&((Esp32Process *)ctx)->space.memory, pc, len);
 }
 
 static void invalidate_code(void *backend, uint64_t start, size_t size) {
@@ -204,30 +193,12 @@ static const IrInterpCode *block_at(Esp32Process *self, uint64_t pc) {
     return ir_cache_block(&worker.cache, &host, pc);
 }
 
-static int access_fault(const GuestMemory *memory, uint64_t addr, size_t size, unsigned need) {
-    size_t allowed = guest_memory_prefix(memory, (GuestAddress){addr}, size, need);
-    if (allowed == size) return 0;
-    uint64_t at = addr + allowed;
-    size_t index;
-    const GuestRegion *region = at - memory->stack.start.value < memory->stack.size ? &memory->stack
-                                : mm_find_region(memory, at, &index)                 ? &memory->regions[index]
-                                                                                     : NULL;
-    if (!region) return IR_FAULT_MAPERR;
-    return (region->permissions & need) == need ? IR_FAULT_BUS : IR_FAULT_ACCERR;
-}
-
 static int memory_read(void *ctx, uint64_t addr, void *out, size_t size) {
-    const GuestMemory *memory = &((Esp32Process *)ctx)->space.memory;
-    int fault = access_fault(memory, addr, size, GUEST_READ);
-    if (!fault) guest_memory_read(memory, addr, out, size);
-    return fault;
+    return nommu_x86_memory_read(&((Esp32Process *)ctx)->space.memory, addr, out, size);
 }
 
 static int memory_write(void *ctx, uint64_t addr, const void *in, size_t size) {
-    const GuestMemory *memory = &((Esp32Process *)ctx)->space.memory;
-    int fault = access_fault(memory, addr, size, GUEST_WRITE);
-    if (!fault) guest_memory_write(memory, addr, in, size);
-    return fault;
+    return nommu_x86_memory_write(&((Esp32Process *)ctx)->space.memory, addr, in, size);
 }
 
 static uint64_t read_tsc(void *ctx) {
@@ -237,19 +208,8 @@ static uint64_t read_tsc(void *ctx) {
 
 // ---- Registers & thread lifecycle ---------------------------------------------------------------
 
-static void save_regs(Esp32Thread *t) {
-    t->regs = (GuestContext){.xsave = t->xsave, .xsave_size = sizeof t->xsave, .xsave_features = XSAVE_X87_SSE,
-                             .cs = USER_CS, .ss = USER_SS};
-    memset(t->xsave + 512, 0, 64);
-    x86_cpu_state_save(&t->s, &t->regs);
-}
-
-static void load_regs(Esp32Thread *t) {
-    uint64_t fs = t->s.fs_base, gs = t->s.gs_base;
-    x86_cpu_state_load(&t->s, &t->regs);
-    t->s.fs_base = fs;
-    t->s.gs_base = gs;
-}
+static void save_regs(Esp32Thread *t) { nommu_x86_save_regs(&t->s, t->xsave, &t->regs); }
+static void load_regs(Esp32Thread *t) { nommu_x86_load_regs(&t->s, &t->regs); }
 
 static KernelInprocessChild child_of(Esp32Process *self) {
     return (KernelInprocessChild){.process = &self->process, .task = &self->main_thread.task, .files = &self->files,
@@ -299,11 +259,7 @@ static void let_go(void) {
 
 // ---- Syscalls & scheduler slice -----------------------------------------------------------------
 
-static void call_from_regs(Esp32Thread *t) {
-    const uint64_t *g = t->s.gpr;
-    t->call = (GuestSyscall){.number = g[X86_RAX], .args = {g[X86_RDI], g[X86_RSI], g[X86_RDX], g[10], g[8], g[9]},
-                             .regs = &t->regs};
-}
+static void call_from_regs(Esp32Thread *t) { nommu_x86_call_from_regs(&t->s, &t->regs, &t->call); }
 
 static int system_call(Esp32Thread *t) {
     KernelTask *task = &t->task;
@@ -482,106 +438,11 @@ static int64_t parent_process_id(void) {
     return parent < 0 ? 0 : parent;
 }
 
-// ---- Memory syscalls ----------------------------------------------------------------------------
-
-static int64_t mem_map(KernelTask *task, const uint64_t args[6]) {
-    Esp32Process *self = process_of(task->process);
-    enum { MAP_ANONYMOUS = 0x20 };
-    MmSpace view = esp32_space_view(&self->space);
-    if (args[3] & MAP_ANONYMOUS) return mm_map(&view, args, NULL);
-    const GuestFdResource *file = guest_fd_get(&self->files, (int)(uint32_t)args[4]);
-    return file ? nommu_map_open_file(&view, file, args) : -LINUX_EBADF;
-}
-
-static int64_t map_file(KernelTask *task, const GuestFdResource *file, const uint64_t args[6]) {
-    MmSpace view = esp32_space_view(&process_of(task->process)->space);
-    return nommu_map_open_file(&view, file, args);
-}
-
-static int64_t mem_unmap(KernelTask *task, uint64_t addr, uint64_t len) {
-    MmSpace view = esp32_space_view(&process_of(task->process)->space);
-    return mm_unmap(&view, addr, len);
-}
-
-static int64_t mem_protect(KernelTask *task, uint64_t addr, uint64_t len, uint64_t prot) {
-    MmSpace view = esp32_space_view(&process_of(task->process)->space);
-    return mm_protect(&view, addr, len, prot);
-}
-
-static int64_t mem_remap(KernelTask *task, const uint64_t args[6]) {
-    MmSpace view = esp32_space_view(&process_of(task->process)->space);
-    return mm_remap(&view, args);
-}
-
-static int64_t mem_advise(KernelTask *task, uint64_t addr, uint64_t len, uint64_t advice) {
-    MmSpace view = esp32_space_view(&process_of(task->process)->space);
-    return mm_advise(&view, addr, len, advice);
-}
-
-static int64_t mem_mincore(KernelTask *task, uint64_t addr, uint64_t len, uint64_t vec) {
-    MmSpace view = esp32_space_view(&process_of(task->process)->space);
-    return mm_mincore(&view, addr, len, vec);
-}
-
-static int64_t mem_sync(KernelTask *task, uint64_t addr, uint64_t len, uint64_t flags) {
-    MmSpace view = esp32_space_view(&process_of(task->process)->space);
-    return mm_sync(&view, addr, len, flags);
-}
-
-static uint64_t mem_brk(KernelTask *task, uint64_t addr) {
-    Esp32Process *self = process_of(task->process);
-    MmSpace view = esp32_space_view(&self->space);
-    return mm_brk(&view, self->space.brk_start, &self->space.brk, addr);
-}
-
 // ---- Program loading & process creation ---------------------------------------------------------
 
-static int64_t install_vdso(Esp32Process *self) {
-    size_t page = self->space.memory.page_size;
-    int64_t address = esp32_space_reserve(&self->space, page);
-    if (address < 0) return address;
-    void *vdso = guest_memory_data(&self->space.memory, (uint64_t)address);
-    if (guest_vdso_build(vdso, page, GUEST_X86_64, GUEST_VDSO_X86_SYSCALL)) return -LINUX_ENOMEM;
-    MmSpace view = esp32_space_view(&self->space);
-    int error = mm_protect(&view, (uint64_t)address, page, 1 | 4);
-    return error ? error : address;
-}
-
 static int install_program(Esp32Process *self, Esp32Thread *t) {
-    KernelProgram *program = &self->program;
-    KernelExec *exec = &program->exec;
-    int64_t stack = esp32_space_map_stack(&self->space, ESP32_STACK_BYTES);
-    if (stack < 0) return (int)stack;
-    KernelImageFile file = kernel_program_image(program);
-    MmSpace layout = esp32_space_view(&self->space);
-    int64_t bias = kernel_image_load(&layout, &worker.instance.instance, &file, &program->image, mm_program_hint(&layout), 0);
-    if (bias < 0) return (int)bias;
-    uint64_t entry = program->image.entry.value;
-    uint64_t mask = self->space.memory.page_size - 1;
-    GuestRegion last = program->image.regions[program->image.region_count - 1];
-    self->space.brk_start = self->space.brk = (last.start.value + last.size + (uint64_t)bias + mask) & ~mask;
-    GuestAddress interpreter_base = {0};
-    if (program->image.interpreter) {
-        KernelImageFile interpreter = kernel_program_interpreter_image(program);
-        int64_t interp_bias = kernel_image_load(&layout, &worker.instance.instance, &interpreter, &program->interpreter, 0, 0);
-        if (interp_bias < 0) return (int)interp_bias;
-        entry = program->interpreter.entry.value;
-        interpreter_base.value = (program->interpreter.regions[0].start.value & ~mask) + (uint64_t)interp_bias;
-    }
-    int64_t vdso = install_vdso(self);
-    if (vdso < 0) return (int)vdso;
-    unsigned char random[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-    (void)host_random_bytes(random, sizeof random);
-    GuestAddress sp;
-    if (guest_initial_stack_in(&self->space.memory, &program->image, self->space.memory.stack,
-                               self->space.memory.page_size, interpreter_base, (GuestAddress){(uint64_t)vdso},
-                               &worker.cpu_aux, random, exec->path, exec->argc, exec->argv, exec->envc, exec->envp, &sp))
-        return -LINUX_E2BIG;
-    kernel_program_loaded(program);
-    x86_cpu_state_init(&t->s, &worker.env);
-    t->s.rip = entry;
-    t->s.gpr[X86_RSP] = sp.value;
-    return 0;
+    return nommu_x86_install_program(&self->space, &worker.instance.instance, &self->program, ESP32_STACK_BYTES,
+                                     &worker.cpu_aux, &worker.env, &t->s);
 }
 
 static int exec_replace(void *context, KernelTask *task, KernelProgram *program) {
@@ -609,7 +470,6 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     return kernel_execve(task, &self->kernel_files, &self->space.memory, args, &exec_host, NULL);
 }
 
-static const HostMem host_mem;
 static const HostTask host_task;
 
 static Esp32Process *make_process(void) {
@@ -623,7 +483,7 @@ static Esp32Process *make_process(void) {
     self->space.memory.objects = worker.instance.instance.objects;
     exec_hooks_set(&self->space.memory, &exec_hooks, self);
     self->process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64,
-                                    .host = wasm_host_system(&host_worker, &host_mem, &host_task),
+                                    .host = wasm_host_system(&host_worker, &nommu_host_mem, &host_task),
                                     .memory = &self->space.memory, .files = &self->kernel_files,
                                     .sockets = &self->sockets, .instance = &worker.instance.instance,
                                     .sched = &worker.sched};
@@ -741,12 +601,7 @@ static int64_t clone_thread(KernelTask *task, const uint64_t args[6]) {
 
 static int64_t task_arch_prctl(KernelTask *task, uint64_t code, uint64_t addr) {
     Esp32Thread *t = thread_of(task);
-    enum { ARCH_SET_GS = 0x1001, ARCH_SET_FS = 0x1002, ARCH_GET_FS = 0x1003, ARCH_GET_GS = 0x1004 };
-    if (code == ARCH_SET_FS) { t->s.fs_base = addr; return 0; }
-    if (code == ARCH_SET_GS) { t->s.gs_base = addr; return 0; }
-    if (code == ARCH_GET_FS) return guest_copy_out(&t->process->space.memory, addr, &t->s.fs_base, 8);
-    if (code == ARCH_GET_GS) return guest_copy_out(&t->process->space.memory, addr, &t->s.gs_base, 8);
-    return -LINUX_EINVAL;
+    return nommu_x86_arch_prctl(&t->s, &t->process->space.memory, code, addr);
 }
 
 static void task_thread_bases(KernelTask *task, int set, uint64_t bases[2]) {
@@ -765,10 +620,6 @@ static int64_t task_futex(KernelTask *task, const uint64_t args[6]) {
     return kernel_futex_op_tid(&self->futexes, &self->space.memory, args, NULL, (uint32_t)task->tid);
 }
 
-static const HostMem host_mem = {
-    .map = mem_map, .unmap = mem_unmap, .protect = mem_protect, .remap = mem_remap, .advise = mem_advise,
-    .mincore = mem_mincore, .sync = mem_sync, .brk = mem_brk, .map_file = map_file,
-};
 static const HostTask host_task = {
     .clone_thread = clone_thread, .fork = fork_process, .execve = exec_program, .futex = task_futex,
     .set_tid_address = task_set_tid_address, .arch_prctl = task_arch_prctl, .thread_bases = task_thread_bases,
