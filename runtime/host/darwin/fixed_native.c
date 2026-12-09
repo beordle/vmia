@@ -24,6 +24,14 @@
 #include "snapshot_gate.h"
 #include "core/instance/instance.h"
 #include "core/instance/process_table.h"
+#include "core/instance/worker_start.h"
+#include "core/snapshot/http_source.h"
+#include "core/snapshot/lazy.h"
+#include "core/snapshot/session_coord.h"
+#include "host/posix/host_file.h"
+#include "host/posix/snapshot_lazy.h"
+#include "core/instance/instance.h"
+#include "core/instance/process_table.h"
 #include "core/util/debug_options.h"
 
 #include <errno.h>
@@ -980,6 +988,7 @@ void fixed_native_fork_child(int host_writes) {
     darwin_snapshot_gate_forked();
     engine.root.space->snapshots = 0; // its next program goes where any other process's does
     darwin_guest_after_fork_ready();
+    (void)darwin_snapshot_gate_start_peer(NULL);
 }
 
 // ---- The end of a thread, and of a process --------------------------------------------------------
@@ -1646,6 +1655,7 @@ static const char *prepare_snapshot(KernelSnapshotSave *save, MmSpace *memory) {
     save->isa = &engine.isa;
     save->thread_state = checkpoint_thread_state;
     save->read_file_page = darwin_guest_read_page;
+    save->compress_blocks = 1;
     return NULL;
 }
 
@@ -1696,25 +1706,176 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
     return 0;
 }
 
+typedef struct {
+    const SnapshotSource *parent;
+    uint64_t base;
+    uint64_t size;
+} FixedNativeSubSource;
+
+static int fn_sub_source_read(void *ctx, uint64_t offset, size_t length, void *out) {
+    const FixedNativeSubSource *s = ctx;
+    if (offset > s->size || length > s->size - offset) return -LINUX_EIO;
+    return s->parent->read(s->parent->context, s->base + offset, length, out);
+}
+
+static void fn_sleep_1ms(void) {
+    struct timespec ts = {.tv_sec = 0, .tv_nsec = 1000000};
+    nanosleep(&ts, NULL);
+}
+
 int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int trace, int image, int snapshots,
                          void (*resumed)(const void *context), const void *context) {
-    struct stat status;
-    if (fstat(image, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0) return 125;
-    size_t size = (size_t)status.st_size;
-    void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, image, 0);
-    if (data == MAP_FAILED) return 125;
-    close(image);
+    const WorkerStart *start = context;
+    const char *restore_url = start ? start->restore_url : NULL;
+    int restore_lazy = start && start->restore_lazy;
+    int multi = start && start->restore_member_count > 1;
+    uint32_t member_idx = start ? start->restore_member : 0;
+    uint32_t member_count = start ? start->restore_member_count : 1;
+
     if (start_engine(memory_space, diagnostic_fd, trace)) return 125;
     GuestCpuModel host;
     if (guest_cpu_host(GUEST_AARCH64, &host)) return 125;
     MmSpace space = darwin_space_mm(memory_space);
     KernelSnapshotRestoredThreads threads = {0};
     KernelSnapshotRestore restore = {.memory = &space, .host_cpu = &host, .translator = &aarch64_isa_translator,
+                                    .remap = start ? start->remap : NULL,
                                     .thread = restore_thread, .host = &threads};
-    darwin_guest_checkpoint_restore(&restore);
-    // No other thread of the guest runs until run_main: the restore is this thread's.
-    int error = kernel_snapshot_restore(&restore, data, size);
-    munmap(data, size);
+
+    SnapshotSource *lazy_source = NULL;
+    SnapshotLazy *lazy = NULL;
+    PosixSnapshotLazyHost *lazy_host = NULL;
+    PosixSnapshotFileSource *lazy_file = NULL;
+    SnapshotHttpSource *lazy_http = NULL;
+    SnapshotSequentialPrefetch *lazy_prefetch_state = NULL;
+    SnapshotPrefetchPolicy *lazy_prefetch = NULL;
+    int error = 0;
+
+    if (multi || restore_url || restore_lazy) {
+        lazy_source = calloc(1, sizeof(*lazy_source));
+        if (!lazy_source) return 125;
+        if (restore_url) {
+            lazy_http = calloc(1, sizeof(*lazy_http));
+            int allow_http = strncmp(restore_url, "http://", 7) == 0;
+            if (!lazy_http || snapshot_source_http_init(lazy_source, lazy_http, NULL, restore_url, allow_http) < 0) {
+                dprintf(diagnostic_fd, "vmia: cannot open remote snapshot: %s\n",
+                        lazy_http && lazy_http->last_error[0] ? lazy_http->last_error : restore_url);
+                return 125;
+            }
+        } else {
+            lazy_file = calloc(1, sizeof(*lazy_file));
+            int fd = dup(image);
+            close(image);
+            if (!lazy_file || fd < 0 || posix_snapshot_source_file_init(lazy_source, lazy_file, fd) < 0) {
+                if (fd >= 0) close(fd);
+                return 125;
+            }
+        }
+
+        SnapshotSessionSource *sess_src = NULL;
+        Instance *inst = darwin_guest_process()->instance;
+        KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
+        if (multi) {
+            if (!coord || member_idx >= member_count || member_count > SNAPSHOT_SESSION_LIMIT) return 125;
+            sess_src = calloc(1, sizeof(*sess_src));
+            if (!sess_src || snapshot_session_read_source(lazy_source, sess_src) != 1 ||
+                member_idx >= sess_src->session.members)
+                return 125;
+            if (member_idx > 0) {
+                uint32_t lr = atomic_load_explicit(&coord->restore_leader_ready, memory_order_acquire);
+                unsigned waited_ms = 0;
+                while (lr == 0 && waited_ms < 15000) {
+                    fn_sleep_1ms();
+                    ++waited_ms;
+                    lr = atomic_load_explicit(&coord->restore_leader_ready, memory_order_acquire);
+                }
+                if (lr != 1) return 125;
+            }
+        }
+
+        if (restore_lazy) {
+            lazy = calloc(1, sizeof(*lazy));
+            lazy_host = calloc(1, sizeof(*lazy_host));
+            SnapshotLazyOps *lazy_ops = calloc(1, sizeof(*lazy_ops));
+            if (!lazy || !lazy_host || !lazy_ops ||
+                posix_snapshot_lazy_host_init(lazy_host, &memory_space->memory, lazy_ops) < 0)
+                return 125;
+            snapshot_lazy_init(lazy, &memory_space->memory, lazy_source, lazy_ops, lazy_host, 0);
+            if (restore_url) {
+                lazy_prefetch_state = calloc(1, sizeof(*lazy_prefetch_state));
+                lazy_prefetch = calloc(1, sizeof(*lazy_prefetch));
+                if (lazy_prefetch_state && lazy_prefetch) {
+                    snapshot_prefetch_sequential_init(lazy_prefetch_state, UINT64_C(1) << 20, lazy_prefetch);
+                    snapshot_lazy_set_policies(lazy, lazy_prefetch, NULL);
+                }
+            }
+            restore.lazy = lazy;
+        }
+
+        darwin_guest_checkpoint_restore(&restore);
+        if (multi) {
+            SnapshotSessionMemberSpan span = sess_src->member_span[member_idx];
+            FixedNativeSubSource sub = {.parent = lazy_source, .base = span.offset, .size = span.size};
+            SnapshotSource member_src = {.size = span.size, .read = fn_sub_source_read, .context = &sub};
+            restore.session = &sess_src->session;
+            restore.share_file = posix_snapshot_share_file;
+            restore.required_pid = (int32_t)span.pid;
+            restore.source_base = span.offset;
+            error = kernel_snapshot_restore_source(&restore, &member_src);
+            if (error || !threads.count) {
+                if (member_idx == 0) atomic_store_explicit(&coord->restore_leader_ready, 2, memory_order_release);
+                else atomic_store_explicit(&coord->restore_go, 2, memory_order_release);
+            } else if (member_idx == 0) {
+                atomic_store_explicit(&coord->restore_leader_ready, 1, memory_order_release);
+                atomic_fetch_add_explicit(&coord->restore_arrived, 1, memory_order_acq_rel);
+                unsigned waited_ms = 0;
+                while (atomic_load_explicit(&coord->restore_arrived, memory_order_acquire) < member_count &&
+                       atomic_load_explicit(&coord->restore_go, memory_order_acquire) != 2 &&
+                       waited_ms < 15000) {
+                    fn_sleep_1ms();
+                    ++waited_ms;
+                }
+                if (atomic_load_explicit(&coord->restore_arrived, memory_order_acquire) < member_count ||
+                    atomic_load_explicit(&coord->restore_go, memory_order_acquire) == 2) {
+                    atomic_store_explicit(&coord->restore_go, 2, memory_order_release);
+                    error = -LINUX_EIO;
+                } else {
+                    kernel_snapshot_finish_session_tmpfs(restore.files);
+                    posix_snapshot_release_shared_files(inst);
+                    kernel_snapshot_restore_release(&restore);
+                    atomic_store_explicit(&coord->restore_go, 1, memory_order_release);
+                }
+            } else {
+                (void)kernel_ptable_set_host(inst->processes, darwin_guest_process()->pid, getpid(), 0);
+                atomic_fetch_add_explicit(&coord->restore_arrived, 1, memory_order_acq_rel);
+                uint32_t go = atomic_load_explicit(&coord->restore_go, memory_order_acquire);
+                unsigned waited_ms = 0;
+                while (go == 0 && waited_ms < 15000) {
+                    fn_sleep_1ms();
+                    ++waited_ms;
+                    go = atomic_load_explicit(&coord->restore_go, memory_order_acquire);
+                }
+                if (go != 1) error = -LINUX_EIO;
+            }
+            snapshot_session_source_release(sess_src);
+            free(sess_src);
+        } else {
+            if (restore_url) restore.required_pid = 0;
+            error = kernel_snapshot_restore_source(&restore, lazy_source);
+        }
+        if (!error && lazy && posix_snapshot_lazy_start(lazy_host, lazy, 0) < 0) error = -LINUX_EAGAIN;
+    } else {
+        struct stat status;
+        if (fstat(image, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0) return 125;
+        size_t size = (size_t)status.st_size;
+        void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, image, 0);
+        if (data == MAP_FAILED) return 125;
+        close(image);
+        darwin_guest_checkpoint_restore(&restore);
+        // No other thread of the guest runs until run_main: the restore is this thread's.
+        error = kernel_snapshot_restore(&restore, data, size);
+        munmap(data, size);
+    }
+
     if (error || !threads.count) {
         dprintf(diagnostic_fd, "vmia: cannot restore checkpoint: %s\n", error ? restore.message : "no guest thread");
         return 125;
@@ -1737,7 +1898,13 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int 
         ++engine.root.threads;
     }
     kernel_snapshot_threads_release(&threads);
-    if (darwin_guest_checkpoint_restored() || start_snapshot_gate(snapshots)) return 125;
+    if (darwin_guest_checkpoint_restored()) return 125;
+    if (multi && member_idx > 0) {
+        snapshot_engine.diagnostic_fd = engine.diagnostic_fd;
+        if (darwin_snapshot_gate_start_peer(&snapshot_engine)) return 125;
+    } else if (start_snapshot_gate(snapshots)) {
+        return 125;
+    }
     if (resumed) resumed(context);
     run_main(main_thread, main_thread->start_pc);
 }

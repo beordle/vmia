@@ -42,6 +42,12 @@ void host_file_set_hostfs(GuestFdResource *resource, KernelHostfs *hostfs);
 const void *host_file_owner(const GuestFdResource *resource);
 int host_file_fd(const GuestFdResource *resource);
 
+// Unified POSIX multi-process snapshot description key & cross-host-process share_file helpers
+// (backed by Instance.snapshot_coord->shared_files[] and Instance.hold_handle/fetch_handle).
+uint64_t posix_snapshot_description_key(const GuestFdResource *file);
+int posix_snapshot_share_file(KernelSnapshotRestore *restore, unsigned id, GuestFileDescription **file);
+void posix_snapshot_release_shared_files(struct Instance *inst);
+
 // A host file that may be unnamed (core/host_unnamed.h): one open(O_TMPFILE) made in directory
 // `origin` (its path in its file system), or one another process sent (`origin` NULL: what it was
 // is the host's to say). While it keeps a staging name, its link count leaves that name out, its
