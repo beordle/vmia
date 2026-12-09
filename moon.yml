@@ -406,7 +406,7 @@ tasks:
   live-darwin-hv-fork-exec:
     script: |
       set -eu
-      OUT="$("$VMIA_MOON_OUT/macos-arm64/vmia" run --debug engine=hv --root "$VMIA_MOON_OUT/rootfs-aarch64" /bin/busybox sh -c 'ls / | wc -l && /bin/busybox echo HV_FORK_EXEC_OK')"
+      OUT="$("$VMIA_MOON_OUT/macos-arm64/vmia" run --engine hv --root "$VMIA_MOON_OUT/rootfs-aarch64" /bin/busybox sh -c 'ls / | wc -l && /bin/busybox echo HV_FORK_EXEC_OK')"
       echo "$OUT"
       echo "$OUT" | grep -q HV_FORK_EXEC_OK
     deps: ['build-darwin-arm64', 'prepare-rootfs-aarch64']
@@ -419,7 +419,7 @@ tasks:
       - 'runtime/host/posix/host_sync_host.h'
 
   live-darwin-hv-threads:
-    command: '$VMIA_MOON_OUT/macos-arm64/vmia run --debug engine=hv --root $VMIA_MOON_OUT/rootfs-aarch64 /usr/bin/threads_test'
+    command: '$VMIA_MOON_OUT/macos-arm64/vmia run --engine hv --root $VMIA_MOON_OUT/rootfs-aarch64 /usr/bin/threads_test'
     deps: ['build-darwin-arm64', 'prepare-rootfs-aarch64']
     options:
       os: 'macos'
