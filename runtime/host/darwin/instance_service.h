@@ -21,12 +21,18 @@
 #include <stddef.h>
 #include <sys/types.h>
 
+enum { INSTANCE_DIRECT_LIMIT = 32 };
+
 typedef struct InstanceService {
     Rootfs root;
     InstanceJobs jobs;
     // The broker channel: [0] the service's end, [1] its members' (the workers'), which a supervisor
     // hands each worker it spawns and an in-process worker uses itself.
     int broker[2];
+    // Persistent direct worker channels (zero per-call socketpair / SCM_RIGHTS on stat/lookup).
+    int direct[INSTANCE_DIRECT_LIMIT];
+    size_t direct_count;
+    int64_t last_reap_ns;
     // What the dials wait for, from instance_service_waits to instance_service_step.
     KernelDialerWait dials[KERNEL_DIALS];
     size_t dialing;

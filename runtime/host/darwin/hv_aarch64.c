@@ -46,6 +46,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach_time.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -672,7 +673,9 @@ static int hv_worker_init_vcpu(HvWorker *w) {
     if (hv.api.vcpu_create(&w->vcpu, &w->exit, NULL) != HV_OK) return -1;
     w->vcpu_created = 1;
     w->slice_ticks = (read_cntfrq() * HV_SLICE_MS) / 1000ULL;
-    hv.api.set_vtimer_offset(w->vcpu, 0);
+    // Align guest CNTVCT_EL0 (mach_absolute_time() - offset) with host CNTVCT_EL0 so the vDSO
+    // clock_gettime fast path and 4 ms vTimer compare values use the exact same counter domain.
+    hv.api.set_vtimer_offset(w->vcpu, mach_absolute_time() - read_cntvct());
 
     hv.api.set_sys(w->vcpu, HV_SYS_CPACR_EL1, 3ULL << 20);
     hv.api.set_sys(w->vcpu, HV_SYS_MAIR_EL1, 0xFFULL);
