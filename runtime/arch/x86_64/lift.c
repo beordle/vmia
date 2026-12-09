@@ -939,6 +939,16 @@ static void lift_insn(Lift *l) {
         }
         lift_write_reg(l, lift_modrm_reg(l), v, lift_zext(l, effective_address(l, 1), lift_type(v)));
         return;
+    case 0x8e: {
+        unsigned sreg = modrm_op(l);
+        if (sreg == 1 || sreg >= 6) {
+            lift_illegal(l);
+            return;
+        }
+        LiftOperand src = lift_rm(l, 2);
+        (void)lift_read(l, &src);
+        return;
+    }
     case 0x8f: {
         if (modrm_op(l) != 0) {
             lift_unimplemented(l); // XOP
@@ -1022,6 +1032,24 @@ static void lift_insn(Lift *l) {
         uint64_t extra = op == 0xc2 ? field(l, d->imm_pos, 2) : 0;
         lift_put(l, gpr(X86_RSP), bin(l, IR_ADD, sp, C64(l, 8 + extra)));
         jump_ind(l, target, IR_HINT_RETURN);
+        return;
+    }
+    case 0xcf: {
+        if (!(d->ext & 8u)) {
+            lift_unimplemented(l);
+            return;
+        }
+        IrValue sp = lift_get(l, IR_I64, gpr(X86_RSP));
+        IrValue new_rip = lift_load(l, IR_I64, sp, IR_MEM_STACK);
+        IrValue f = lift_load(l, IR_I64, bin(l, IR_ADD, sp, C64(l, 16)), IR_MEM_STACK);
+        IrValue new_rsp = lift_load(l, IR_I64, bin(l, IR_ADD, sp, C64(l, 24)), IR_MEM_STACK);
+        (void)lift_load(l, IR_I64, bin(l, IR_ADD, sp, C64(l, 32)), IR_MEM_STACK);
+        lift_set_flags_bits(l, f);
+        set_flag(l, X86_SLOT_DF, bit(l, f, 10));
+        lift_put(l, X86_SLOT_RFLAGS_REST,
+                 bin(l, IR_OR, bin(l, IR_AND, f, C64(l, X86_FLAGS_KEPT)), C64(l, X86_FLAGS_FIXED)));
+        lift_put(l, gpr(X86_RSP), new_rsp);
+        jump_ind(l, new_rip, 0);
         return;
     }
     case 0xc6: case 0xc7: {
