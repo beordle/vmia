@@ -113,14 +113,35 @@ static void decode_branch_system(uint32_t insn, uint64_t pc, const GuestCpuModel
     if ((insn & 0xffe0001fu) == 0xd4200000u || (insn & 0xffe0001fu) == 0xd4400000u) return trap(d, FN_TRAP_BRK);
     if ((insn & 0xffc00000u) == 0xd5000000u) {
         uint32_t sysop = insn & ~31u;
+        // HINT #imm (NOP, YIELD, WFE, WFI, SEV, SEVL, PACIASP/AUTIASP/BTI in hint space): Rt is 31.
+        if ((insn & 0xfffff01fu) == 0xd503201fu)
+            return set(d, insn == 0xd503201fu ? AARCH64_DECODED_NOP : AARCH64_DECODED_COPY);
         // DSB (SSBB and PSSBB among them) and ISB (shadow_emit.c, "Cache maintenance").
         uint32_t barrier = insn & 0xfffff0ffu;
         if (barrier == 0xd503309fu || barrier == 0xd50330dfu) {
             d->isb = barrier == 0xd50330dfu;
             return set(d, AARCH64_DECODED_BARRIER);
         }
+        // CLREX, DMB, SB: Rt is 31 (no GPR operand).
+        if (barrier == 0xd503305fu || barrier == 0xd50330bfu || insn == 0xd50330ffu)
+            return set(d, AARCH64_DECODED_COPY);
+        // PSTATE immediate writes (CFINV, XAFLAG, AXFLAG, MSR SSBS/DIT/TCO, #imm): Rt is 31.
+        if (insn == 0xd500401fu || insn == 0xd500403fu || insn == 0xd500405fu ||
+            barrier == 0xd503403fu || barrier == 0xd503405fu || barrier == 0xd503409fu)
+            return set(d, AARCH64_DECODED_COPY);
+        // WFET, WFIT: read Rd (must remap virtual registers x18/x26..x28).
+        if ((insn & 0xffffffc0u) == 0xd5031000u) {
+            plan_add(plan, 0, rd, RU_READ);
+            return set(d, AARCH64_DECODED_PLAIN);
+        }
         if (sysop == 0xd53bd040u) return set(d, rd == 31 ? AARCH64_DECODED_NOTHING : AARCH64_DECODED_READ_TLS);
         if (sysop == 0xd51bd040u) return set(d, AARCH64_DECODED_WRITE_TLS);
+        // TPIDRRO_EL0: 0 for 64-bit Linux EL0 tasks; never leak host macOS pthread TSD base!
+        if (sysop == 0xd53bd060u) {
+            if (rd == 31) return set(d, AARCH64_DECODED_NOTHING);
+            d->value = 0;
+            return set(d, AARCH64_DECODED_READ_VALUE);
+        }
         if (sysop == 0xd53b0020u) {
             if (rd == 31) return set(d, AARCH64_DECODED_NOTHING);
             d->value = FN_CTR_EL0;
@@ -141,18 +162,31 @@ static void decode_branch_system(uint32_t insn, uint64_t pc, const GuestCpuModel
             sysop == 0xd50b7d20u)
             return set(d, AARCH64_DECODED_NOP);
         if (sysop == 0xd50b7420u) return set(d, AARCH64_DECODED_DC_ZVA);
-        if ((insn & 0xfff00000u) == 0xd5300000u) {
+        // Strict allowlist of safe EL0 MRS registers (remaps Rd so host x28/x18 are never touched):
+        if (sysop == 0xd53b00e0u /* DCZID_EL0 */ ||
+            sysop == 0xd53b2400u /* RNDR */      || sysop == 0xd53b2420u /* RNDRRS */ ||
+            sysop == 0xd53b4200u /* NZCV */      || sysop == 0xd53b42a0u /* DIT */    ||
+            sysop == 0xd53b42c0u /* SSBS */      || sysop == 0xd53b42e0u /* TCO */    ||
+            sysop == 0xd53b4400u /* FPCR */      || sysop == 0xd53b4420u /* FPSR */   ||
+            sysop == 0xd53be000u /* CNTFRQ_EL0 */|| sysop == 0xd53be040u /* CNTVCT_EL0 */ ||
+            sysop == 0xd53be0c0u /* CNTVCTSS_EL0 */) {
             plan_add(plan, 0, rd, RU_WRITE);
             return set(d, AARCH64_DECODED_PLAIN);
         }
-        if ((insn & 0xfff00000u) == 0xd5100000u) {
+        // Strict allowlist of safe EL0 MSR registers (remaps Rd so host x28/x18 are never read):
+        if (sysop == 0xd51b4200u /* NZCV */ || sysop == 0xd51b42a0u /* DIT */  ||
+            sysop == 0xd51b42c0u /* SSBS */ || sysop == 0xd51b42e0u /* TCO */  ||
+            sysop == 0xd51b4400u /* FPCR */ || sysop == 0xd51b4420u /* FPSR */) {
             plan_add(plan, 0, rd, RU_READ);
             return set(d, AARCH64_DECODED_PLAIN);
         }
-        return set(d, AARCH64_DECODED_COPY);
+        return set(d, AARCH64_DECODED_ILLEGAL);
     }
+    // Never fall through to raw COPY in Group B (op0 = 101x): any unhandled branch (such as
+    // PAC BRAA/BLRAA/RETAA under --cpu host, ERET, DRPS) or exception instruction (HVC, SMC, DCPS)
+    // traps cleanly with SIGILL instead of escaping shadow translation.
     (void)rn;
-    set(d, AARCH64_DECODED_COPY);
+    set(d, AARCH64_DECODED_ILLEGAL);
 }
 
 // Group C: Data Processing -- Register (op0 = x101)
