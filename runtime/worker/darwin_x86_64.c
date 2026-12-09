@@ -201,8 +201,8 @@ static int build_program(KernelProgram *program) {
     worker.exec_space = (DarwinX86Memory){0};
     int error = darwin_x86_memory_init(&worker.exec_space, &worker.exec_memory);
     worker.exec_space.snapshots = worker.space.snapshots;
-    if (!error && darwin_x86_program_load(&worker.exec_space, program, &worker.model, &worker.exec_entry,
-                                          &worker.exec_stack))
+    if (!error && darwin_x86_program_load(&worker.exec_space, darwin_guest_process()->instance, program,
+                                          &worker.model, &worker.exec_entry, &worker.exec_stack))
         error = -LINUX_ENOMEM;
     if (error) darwin_x86_memory_destroy(&worker.exec_space);
     return error;
@@ -929,7 +929,7 @@ int darwin_worker_main(const WorkerStart *start) {
         return 126;
     }
     GuestAddress entry, stack;
-    failure = darwin_x86_program_load(&worker.space, &program, &worker.model, &entry, &stack);
+    failure = darwin_x86_program_load(&worker.space, process->instance, &program, &worker.model, &entry, &stack);
     if (!failure) darwin_guest_show_program(&program);
     kernel_program_release(&program);
     if (failure) return report(failure);

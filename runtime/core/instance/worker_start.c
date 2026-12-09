@@ -13,6 +13,7 @@ void worker_start_of_instance(const RunSpec *spec, WorkerStart *start) {
     start->trace = run_spec_trace(spec);
     start->cpu = spec->cpu;
     start->insn_policy = spec->insn_policy;
+    start->engine = spec->engine;
     start->egress = spec->egress;
     start->dns = spec->dns;
     start->allow_setuid = spec->allow_setuid;
@@ -75,6 +76,7 @@ int worker_start_encode(const WorkerStart *start, char **data, size_t *size) {
     pair(&out, "trace", start->trace);
     pair(&out, "cpu", start->cpu);
     pair(&out, "insn-policy", start->insn_policy);
+    pair(&out, "engine", start->engine);
     pair(&out, "egress", start->egress);
     pair(&out, "dns", start->dns);
     pair(&out, "remap", start->remap);
@@ -152,6 +154,7 @@ int worker_start_decode(const char *data, size_t size, WorkerStart *start) {
         else if (!strcmp(key, "trace")) error = once(&start->trace, value);
         else if (!strcmp(key, "cpu")) error = once(&start->cpu, value);
         else if (!strcmp(key, "insn-policy")) error = once(&start->insn_policy, value);
+        else if (!strcmp(key, "engine")) error = once(&start->engine, value);
         else if (!strcmp(key, "egress")) error = once(&start->egress, value);
         else if (!strcmp(key, "dns")) error = once(&start->dns, value);
         else if (!strcmp(key, "remap")) error = once(&start->remap, value);

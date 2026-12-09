@@ -5,7 +5,9 @@
 #include "core/task/program.h"
 #include "memory_x86_64.h"
 
-const char *darwin_x86_program_load(DarwinX86Memory *address_space, KernelProgram *program,
+struct Instance;
+
+const char *darwin_x86_program_load(DarwinX86Memory *address_space, struct Instance *instance, KernelProgram *program,
                                     const GuestCpuModel *model,
                                     GuestAddress *entry, GuestAddress *sp);
 
