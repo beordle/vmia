@@ -11,6 +11,7 @@
 #include "core/task/clock.h"
 #include "core/event/epoll.h"
 #include "core/event/shared_pipe.h"
+#include "core/tty/pty.h"
 #include "core/linux_errno.h"
 #include "core/fs/kernfs.h"
 #include "core/fs/overlayfs.h"
@@ -2006,11 +2007,11 @@ static int restore_mount(KernelSnapshotRestore *restore, RestoreState *state, ui
     snapshot_get_string(in, recorded.identity, sizeof(recorded.identity));
     recorded.rebind = snapshot_get_u8(in) != 0;
     if (in->error) return FAIL(restore, in->error, "the snapshot's mount table is damaged");
+    if (remapped(restore->remap, prefix)) return 0;
     const KernelFiles *files = restore->files;
     for (unsigned i = 0; i < files->fs->mount_count; ++i) {
         const KernelMount *mount = &files->fs->mounts[i];
         if (strcmp(mount->prefix, prefix)) continue;
-        if (remapped(restore->remap, prefix)) return 0;
         KernelFsSnapshot here = {0};
         if (!mount->ops->snapshot || mount->ops->snapshot(mount->fs, &here) || strcmp(here.kind, recorded.kind))
             return FAIL(restore, -LINUX_ENODEV, "%s is not a file system of kind %s here", prefix, recorded.kind);

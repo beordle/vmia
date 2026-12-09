@@ -574,38 +574,12 @@ int instance_jobs_start(InstanceJobs *instance, pid_t host, int32_t guest) {
 }
 
 static int open_master(InstanceJobs *instance, int lifetime, int32_t *value, int *file) {
-    if (lifetime < 0) return EINVAL;
-    if (instance->next_terminal > INT32_MAX) return ENOSPC;
-    int fd = posix_openpt(O_RDWR | O_NOCTTY);
-    if (fd < 0) return errno;
-    InstancePty *terminal = NULL;
-    int watch = -1, error;
-    if (grantpt(fd) || unlockpt(fd)) { error = errno; goto failed; }
-    const char *path = ptsname(fd);
-    if (!path) { error = errno; goto failed; }
-    terminal = calloc(1, sizeof(*terminal));
-    if (!terminal) { error = ENOMEM; goto failed; }
-    if (strlen(path) >= sizeof(terminal->path)) { error = ENAMETOOLONG; goto failed; }
-    strcpy(terminal->path, path);
-    watch = fcntl(lifetime, F_DUPFD_CLOEXEC, 0);
-    if (watch < 0) { error = errno; goto failed; }
-    struct kevent change;
-    EV_SET(&change, (uintptr_t)watch, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
-    if (kevent(instance->events, &change, 1, NULL, 0, NULL)) { error = errno; goto failed; }
-    terminal->next = instance->terminals;
-    terminal->id = instance->next_terminal++;
-    terminal->lifetime = watch;
-    terminal->locked = 1;
-    instance->terminals = terminal;
-    *value = (int32_t)terminal->id;
-    *file = fd;
-    return 0;
-
-failed:
-    if (watch >= 0) close(watch);
-    free(terminal);
-    close(fd);
-    return error;
+    // Pseudo-terminals live in core/tty/pty.c across every host; host posix_openpt() is retired.
+    (void)instance;
+    (void)lifetime;
+    (void)value;
+    (void)file;
+    return ENOSYS;
 }
 
 static InstancePty *find_terminal(InstanceJobs *instance, uint32_t id) {

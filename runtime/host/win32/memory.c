@@ -2,6 +2,7 @@
 #include "window_memory.h"
 #include "host/win32/errno_map.h"
 #include "core/mm/mm.h"
+#include "../../abi/guest_abi.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -1133,6 +1134,14 @@ static const MmHost windows_host = {
 enum { WINDOW_LOW = 0x10000 };
 static const uint64_t window_high = UINT64_C(0x7fffffff0000);
 
+static const GuestAbi *windows_guest_abi(void) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return &guest_abi_aarch64;
+#else
+    return &guest_abi_x86_64;
+#endif
+}
+
 static MmSpace space_of(GuestMemory *memory, WindowsAllocation **allocations) {
     const GuestWindow *window = memory->window;
     if (window) {
@@ -1145,8 +1154,13 @@ static MmSpace space_of(GuestMemory *memory, WindowsAllocation **allocations) {
                          .arena_end = guest_window_chunked(window) ? tables->arena_end : 0,
                          .map_32bit_limit = map_32bit_limit, .host = &windows_host, .context = allocations};
     }
-    return (MmSpace){.memory = memory, .low = WINDOW_LOW, .high = window_high, .shared_high = MM_ARENA,
-                     .shared_low = MM_ARENA_END,
+    const GuestAbi *abi = windows_guest_abi();
+    uint64_t arena_low = abi->arena_start ? abi->arena_start : MM_ARENA;
+    uint64_t arena_high = abi->arena_end ? abi->arena_end : MM_ARENA_END;
+    int custom_arena = arena_low != MM_ARENA || arena_high != MM_ARENA_END;
+    return (MmSpace){.memory = memory, .low = WINDOW_LOW, .high = window_high, .shared_high = arena_low,
+                     .shared_low = arena_high, .use_window_arena = custom_arena,
+                     .arena_low = custom_arena ? arena_low : 0, .arena_end = custom_arena ? arena_high : 0,
                      .map_32bit_limit = map_32bit_limit, .host = &windows_host, .context = allocations};
 }
 
@@ -1370,10 +1384,9 @@ static int take_window(void *context, uint64_t start, uint64_t size) {
 void *windows_guest_alloc(const GuestMemory *memory, uint64_t hint, size_t size, unsigned long type,
                           unsigned long protection) {
     LoaderAllocation allocation = {type, protection, NULL, memory};
-    if (!memory->window)
-        return mm_place_with(memory, hint, size, take_reservation, &allocation) < 0 ? NULL : allocation.base;
     MmSpace space = space_of((GuestMemory *)memory, NULL);
-    return mm_place_in(&space, hint, size, take_window, &allocation) < 0 ? NULL : allocation.base;
+    return mm_place_in(&space, hint, size, memory->window ? take_window : take_reservation, &allocation) < 0
+               ? NULL : allocation.base;
 }
 
 void windows_guest_free(const GuestMemory *memory, void *guest, size_t size) {

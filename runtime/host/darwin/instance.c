@@ -522,10 +522,10 @@ int instance_serve(const char *worker, const RootfsConfig *rootfs, const Instanc
         }
     }
     int boot_status = -1;
-    static struct pollfd pollers[3 + KERNEL_DIALS];
+    static struct pollfd pollers[2 + INSTANCE_DIRECT_LIMIT + KERNEL_DIALS];
     while (!error && !interrupted && stop < 0 && boot_status < 0) {
         pollers[0] = (struct pollfd){control, POLLIN, 0};
-        size_t count = instance_service_waits(&service, pollers + 1, 2 + KERNEL_DIALS);
+        size_t count = instance_service_waits(&service, pollers + 1, 1 + INSTANCE_DIRECT_LIMIT + KERNEL_DIALS);
         if (poll(pollers, (nfds_t)(1 + count), 20) < 0 && errno != EINTR) { error = errno; break; }
         instance_service_step(&service, pollers + 1, count);
         if (pollers[0].revents & POLLIN)

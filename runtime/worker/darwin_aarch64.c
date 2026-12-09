@@ -13,6 +13,7 @@
 #include "../host/darwin/fixed_native.h"
 #include "../host/darwin/gles_cgl.h"
 #include "../host/darwin/hv_aarch64.h"
+#include "host/posix/pty_bridge.h"
 #include "../host/darwin/instance.h"
 #include "../host/darwin/process.h"
 #include "../host/darwin/rootfs.h"
@@ -171,6 +172,15 @@ int darwin_worker_main(const WorkerStart *start) {
         if (!table || (boot_darwin ? kernel_ptable_darwin_start_init(table, process->pid)
                                    : kernel_ptable_darwin_join_init(table, process->pid)))
             return report("cannot enter the Darwin boot PID namespace");
+    }
+    if (start->tty && !restoring) {
+        int in_dup = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+        int out_dup = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+        GuestFdTable *table = darwin_guest_process()->files->table;
+        for (int fd = 0; fd < 3; ++fd) guest_fd_close(table, fd);
+        if (in_dup < 0 || out_dup < 0 ||
+            posix_pty_bridge_start(&main_thread.task, table, in_dup, out_dup, -1, start->tty_cols, start->tty_rows))
+            return report("cannot allocate the exec pseudo-terminal");
     }
     if (start->gpu) {
         char why[160] = "cannot initialize GPU";

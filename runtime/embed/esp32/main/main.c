@@ -12,8 +12,16 @@
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <unistd.h>
+
+static size_t esp32_uart_read(void *ctx, void *buf, size_t max_bytes) {
+    (void)ctx;
+    ssize_t n = read(STDIN_FILENO, buf, max_bytes);
+    return n > 0 ? (size_t)n : 0;
+}
 
 #ifndef VMIA_COS_SNAPSHOT_URL
 #define VMIA_COS_SNAPSHOT_URL "http://10.0.2.2:18080/bucket/rosetta.snap"
@@ -97,6 +105,9 @@ static void print_mem(const char *tag) {
 }
 
 void app_main(void) {
+    int in_flags = fcntl(STDIN_FILENO, F_GETFL, 0);
+    if (in_flags >= 0) (void)fcntl(STDIN_FILENO, F_SETFL, in_flags | O_NONBLOCK);
+    vmia_esp32_set_input(esp32_uart_read, NULL);
     printf("\n=== VMIA on ESP32-S3 (8 MiB PSRAM + Flash XIP ELFROOT3) ===\n");
     print_mem("boot");
 

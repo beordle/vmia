@@ -469,12 +469,10 @@ int posix_control_exec(const char *state_dir, const char *name, const void *requ
 }
 
 int posix_control_exec_tty(const char *state_dir, const char *name, const void *request, size_t size,
-                           int slave, int master, int interactive, int32_t *status, char *message,
+                           const int streams[3], int interactive, int32_t *status, char *message,
                            size_t capacity) {
-    const int streams[3] = {slave, slave, slave};
     int fd = -1;
     int result = send_exec_request(state_dir, name, request, size, streams, &fd, message, capacity);
-    close(slave);
     if (result != CONTROL_OK) return result;
 
     struct termios saved;
@@ -492,63 +490,29 @@ int posix_control_exec_tty(const char *state_dir, const char *name, const void *
         sigaction(SIGWINCH, &action, NULL);
     }
 
-    int stdin_fd = interactive ? STDIN_FILENO : -1;
+    ControlStream stream = posix_control_stream(&fd);
     int winch_fd = exec_winch_pipe[0];
-    int master_open = 1;
     for (;;) {
-        struct pollfd pfds[4] = {
+        struct pollfd pfds[2] = {
             {fd, POLLIN, 0},
-            {master_open ? master : -1, POLLIN, 0},
-            {stdin_fd, POLLIN, 0},
             {winch_fd, POLLIN, 0},
         };
-        int ready = poll(pfds, 4, -1);
+        int ready = poll(pfds, 2, -1);
         if (ready < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
-            char buf[4096];
-            ssize_t n = read(master, buf, sizeof(buf));
-            if (n > 0) {
-                (void)write_all(STDOUT_FILENO, buf, (size_t)n);
-            } else if (n == 0 || (errno != EINTR && errno != EAGAIN)) {
-                master_open = 0;
-            }
-        }
-        if (pfds[2].revents & (POLLIN | POLLHUP | POLLERR)) {
-            char buf[1024];
-            ssize_t n = read(stdin_fd, buf, sizeof(buf));
-            if (n > 0) {
-                (void)write_all(master, buf, (size_t)n);
-            } else if (n == 0 || (errno != EINTR && errno != EAGAIN)) {
-                stdin_fd = -1;
-            }
-        }
-        if (pfds[3].revents & POLLIN) {
+        if (pfds[1].revents & POLLIN) {
             char drain[32];
             (void)!read(winch_fd, drain, sizeof(drain));
             struct winsize ws;
             if (!ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) || !ioctl(STDIN_FILENO, TIOCGWINSZ, &ws))
-                (void)ioctl(master, TIOCSWINSZ, &ws);
+                (void)kernel_control_send_resize(&stream, ws.ws_col, ws.ws_row);
         }
         if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) break;
     }
 
-    if (master_open) {
-        int flags = fcntl(master, F_GETFL);
-        if (flags >= 0) fcntl(master, F_SETFL, flags | O_NONBLOCK);
-        char buf[4096];
-        for (;;) {
-            ssize_t n = read(master, buf, sizeof(buf));
-            if (n > 0) (void)write_all(STDOUT_FILENO, buf, (size_t)n);
-            else if (n < 0 && errno == EINTR) continue;
-            else break;
-        }
-    }
     if (raw) tcsetattr(STDIN_FILENO, TCSANOW, &saved);
-
-    ControlStream stream = posix_control_stream(&fd);
     result = kernel_control_exec_wait(&stream, status, message, capacity);
     close(fd);
     return result;

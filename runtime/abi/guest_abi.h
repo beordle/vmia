@@ -52,6 +52,10 @@ typedef struct GuestAbi {
     // Where Linux's user address space ends (TASK_SIZE_MAX): no mapping, stack or FS base of a
     // process goes past it. x86-64: 2^47 less a page; aarch64 (48-bit VA): 2^48.
     uint64_t task_size;
+    // The portable guest address arena [arena_start, arena_end) that every host of this
+    // architecture can map identically for automatic placements (PIE, stack, interpreter, vDSO,
+    // anonymous mmap), so snapshots migrate across OSes without address-space conflicts.
+    uint64_t arena_start, arena_end;
     // MINSIGSTKSZ: the smallest alternate stack sigaltstack takes, Linux's constant for the
     // architecture (2048, 5120), whatever the CPU. A frame larger than the stack is caught when it
     // is pushed (KernelSignalDelivery.stack_base); AT_MINSIGSTKSZ tells the guest what it takes.
