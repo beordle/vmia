@@ -21,8 +21,14 @@
 
 #include <stdint.h>
 
+#include "core/instance/instance_limits.h"
+
+#ifndef HOST_PTYS
+#define HOST_PTYS 64
+#endif
+
 enum {
-    KERNEL_PTYS = 64, // pseudo-terminals at once in one instance: /dev/ptmx fails with ENOSPC beyond
+    KERNEL_PTYS = HOST_PTYS, // pseudo-terminals at once in one instance: /dev/ptmx fails with ENOSPC beyond
     KERNEL_PTS_MAJOR = 136,
     KERNEL_PTMX_MAJOR = 5,
     KERNEL_PTMX_MINOR = 2,
@@ -61,6 +67,17 @@ typedef struct {
 
 struct Instance;
 struct KernelTask;
+struct KernelSnapshotFileKind;
+struct KernelSnapshotRestore;
+
+extern const struct KernelSnapshotFileKind kernel_pty_snapshot_kind;
+
+// After kernel_snapshot_restore and before kernel_snapshot_restore_release: if fd 0, 1 or 2 is a
+// restored PTY replica whose master was not in the snapshot's descriptor table (a host console's
+// master, as on WebAssembly -t), hand that master to *master so the restoring host can drive it.
+// Returns 1 if attached, 0 if none, or negative errno.
+int kernel_pty_snapshot_take_console(struct KernelSnapshotRestore *restore, const GuestFdTable *table,
+                                     GuestFileDescription **master);
 
 // The terminal id of /dev/pts/N (its device number as Linux encodes it, new_encode_dev).
 uint32_t kernel_pty_id(uint32_t number);

@@ -6,6 +6,7 @@
 #   moon run vmia:build-all          # parallel cross-compile of all 6 host targets
 #   moon run vmia:live-wasm-node     # vmia.wasm in Node (smoke + fork+exec + 4-thread M:1)
 #   moon run vmia:live-macos         # macOS arm64 (shadow + hv + migrate) + Rosetta
+#   moon run vmia:live-cross-migrate # bidirectional Linux (QEMU) <-> macOS arm64/Rosetta snapshot/restore
 #   moon run vmia:matrix-report      # generate matrix.md + matrix.json with timestamps & branch@commit
 #   moon ci                          # run only affected tasks in CI
 
@@ -105,7 +106,6 @@ tasks:
       - 'tests/web/audio_beep.c'
       - 'tests/matrix/counter.c'
       - 'tests/matrix/threads_test.c'
-      - 'tests/matrix/pty_migrate_test.c'
       - 'runtime/guest/gles/**/*'
 
   prepare-rootfs-x86_64:
@@ -117,7 +117,6 @@ tasks:
       - 'tests/web/audio_beep.c'
       - 'tests/matrix/counter.c'
       - 'tests/matrix/threads_test.c'
-      - 'tests/matrix/pty_migrate_test.c'
       - 'runtime/guest/gles/**/*'
 
   pack-rootfs-aarch64:
@@ -534,6 +533,7 @@ tasks:
       OUT2="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/threads_test)"
       echo "$OUT2"
       echo "$OUT2" | grep -q 'THREADS_AND_MM_OK sum=400000 threads=4'
+      node tests/matrix/wasm_cross_migrate.mjs wasm-self "$WASM" "$PACK" | grep -q '^WASM_SELF_MIGRATE_OK$'
     deps: ['build-wasm', 'pack-rootfs-x86_64']
     inputs:
       - 'runtime/core/sched/**/*'
@@ -549,7 +549,7 @@ tasks:
   live-linux-x86_64-qemu:
     script: |
       set -eu
-      python3 tests/matrix/qemu_linux.py run x86_64 -- '
+      python3 tests/matrix/qemu_linux.py run --audio x86_64 -- '
       set -eu
       VMIA=/mnt/repo/.moon/cache/out/linux-x86_64/vmia
       ROOT=/mnt/repo/.moon/cache/out/rootfs-x86_64
@@ -563,6 +563,14 @@ tasks:
       "$VMIA" run --root "$PACK:ro" /bin/busybox sh -c "touch /ro_fail 2>&1 || echo RO_OK" | grep -q "^RO_OK$"
       OUT="$("$VMIA" run --gui=headless-once --root "$ROOT" /usr/bin/wl_window 2>&1)"
       echo "$OUT" | grep -q "240x160 pixel=0xff2060c0" && echo "$OUT" | grep -q "wl_window: done"
+      "$VMIA" run --audio --root "$ROOT" /usr/bin/audio_beep | grep -q "played 16800 frames"
+      "$VMIA" run --debug gdb=19441 --root "$ROOT" /bin/busybox cat /etc/alpine-release >/tmp/gdb.out 2>/tmp/gdb.err &
+      GP=$!
+      i=0; while [ "$i" -lt 60 ] && ! grep -q ":4BF1 " /proc/net/tcp 2>/dev/null; do sleep 0.05; i=$((i+1)); done
+      GDB_RSP="$( (printf "+"; sleep 0.1; printf "\$g#67"; sleep 0.1; printf "+\$s#73"; sleep 0.1; printf "+\$c#63"; sleep 0.3) | nc 127.0.0.1 19441 || true )"
+      wait "$GP"
+      echo "$GDB_RSP" | grep -q "T05" && echo "$GDB_RSP" | grep -q "W00"
+      grep -qx "3.21.3" /tmp/gdb.out
       "$VMIA" run -d --name lx1 --root "$PACK" /bin/busybox sleep 30 >/dev/null
       "$VMIA" ps | grep -q lx1
       "$VMIA" exec lx1 /bin/busybox sh -c "echo EXEC_OK" | grep -qx "EXEC_OK"
@@ -593,7 +601,7 @@ tasks:
   live-linux-aarch64-qemu:
     script: |
       set -eu
-      python3 tests/matrix/qemu_linux.py run aarch64 -- '
+      python3 tests/matrix/qemu_linux.py run --audio aarch64 -- '
       set -eu
       VMIA=/mnt/repo/.moon/cache/out/linux-aarch64/vmia
       PACK=/mnt/repo/.moon/cache/out/alpine-aarch64.pack
@@ -606,6 +614,14 @@ tasks:
       "$VMIA" run --root "$PACK:ro" /bin/busybox sh -c "touch /ro_fail 2>&1 || echo RO_OK" | grep -q "^RO_OK$"
       OUT="$("$VMIA" run --gui=headless-once --root "$PACK" /usr/bin/wl_window 2>&1)"
       echo "$OUT" | grep -q "240x160 pixel=0xff2060c0" && echo "$OUT" | grep -q "wl_window: done"
+      "$VMIA" run --audio --root "$PACK" /usr/bin/audio_beep | grep -q "played 16800 frames"
+      "$VMIA" run --debug gdb=19442 --root "$PACK" /bin/busybox cat /etc/alpine-release >/tmp/gdb.out 2>/tmp/gdb.err &
+      GP=$!
+      i=0; while [ "$i" -lt 60 ] && ! grep -q ":4BF2 " /proc/net/tcp 2>/dev/null; do sleep 0.05; i=$((i+1)); done
+      GDB_RSP="$( (printf "+"; sleep 0.1; printf "\$g#67"; sleep 0.1; printf "+\$s#73"; sleep 0.1; printf "+\$c#63"; sleep 0.3) | nc 127.0.0.1 19442 || true )"
+      wait "$GP"
+      echo "$GDB_RSP" | grep -q "T05" && echo "$GDB_RSP" | grep -q "W00"
+      grep -qx "3.21.3" /tmp/gdb.out
       "$VMIA" run -d --name la1 --root "$PACK" /bin/busybox sleep 30 >/dev/null
       "$VMIA" ps | grep -q la1
       "$VMIA" exec la1 /bin/busybox sh -c "echo EXEC_OK" | grep -qx "EXEC_OK"
@@ -634,146 +650,148 @@ tasks:
       - 'tests/matrix/counter.c'
       - 'tests/web/wl_window.c'
 
-  # ---- 4d. Cross-OS bidirectional snapshot migration (macOS <-> Linux arm64 & amd64) ----------
-  live-cross-os-migrate:
-    script: |
-      set -eu
-      WORK="$(mktemp -d "${TMPDIR:-/tmp}/vmia-xmig.XXXXXX")"
-      REPO_SNAP_DIR="$VMIA_MOON_OUT/xmig-snaps"
-      mkdir -p "$REPO_SNAP_DIR"
-      trap 'rm -rf "$WORK" "$REPO_SNAP_DIR"' EXIT
-      VMIA_MAC_ARM="$VMIA_MOON_OUT/macos-arm64/vmia"
-      VMIA_MAC_X64="$VMIA_MOON_OUT/macos-x86_64"
-      PACK_ARM="$VMIA_MOON_OUT/alpine-aarch64.pack"
-      PACK_X64="$VMIA_MOON_OUT/alpine-x86_64.pack"
-
-      # 1. macOS arm64 (shadow) -> Linux arm64
-      VMIA_HOME="$WORK" "$VMIA_MAC_ARM" run --name m2la --root "$PACK_ARM" /usr/bin/counter >"$WORK/m2la.out" 2>&1 &
-      P=$!
-      i=0; while [ "$i" -lt 50 ] && ! grep -q '^tick 1$' "$WORK/m2la.out" 2>/dev/null; do sleep 0.1; i=$((i+1)); done
-      VMIA_HOME="$WORK" "$VMIA_MAC_ARM" snapshot --exit m2la "$REPO_SNAP_DIR/mac_to_linux_arm64.snap"
-      wait "$P" || true
-      python3 tests/matrix/qemu_linux.py run aarch64 -- \
-        '/mnt/repo/.moon/cache/out/linux-aarch64/vmia restore --root /mnt/repo/.moon/cache/out/alpine-aarch64.pack /mnt/repo/.moon/cache/out/xmig-snaps/mac_to_linux_arm64.snap | grep -q "^DONE$"'
-
-      # 2. macOS arm64 (hv) -> Linux arm64
-      VMIA_HOME="$WORK" "$VMIA_MAC_ARM" run --debug engine=hv --name m2lh --root "$PACK_ARM" /usr/bin/counter >"$WORK/m2lh.out" 2>&1 &
-      P=$!
-      i=0; while [ "$i" -lt 50 ] && ! grep -q '^tick 1$' "$WORK/m2lh.out" 2>/dev/null; do sleep 0.1; i=$((i+1)); done
-      VMIA_HOME="$WORK" "$VMIA_MAC_ARM" snapshot --exit m2lh "$REPO_SNAP_DIR/hv_to_linux_arm64.snap"
-      wait "$P" || true
-      python3 tests/matrix/qemu_linux.py run aarch64 -- \
-        '/mnt/repo/.moon/cache/out/linux-aarch64/vmia restore --root /mnt/repo/.moon/cache/out/alpine-aarch64.pack /mnt/repo/.moon/cache/out/xmig-snaps/hv_to_linux_arm64.snap | grep -q "^DONE$"'
-
-      # 3. Linux arm64 -> macOS arm64 (shadow & hv)
-      python3 tests/matrix/qemu_linux.py run aarch64 -- '
-      set -eu
-      export VMIA_HOME=/tmp/vmia-xmig-arm
-      mkdir -p "$VMIA_HOME"
-      /mnt/repo/.moon/cache/out/linux-aarch64/vmia run --name l2ma --root /mnt/repo/.moon/cache/out/alpine-aarch64.pack /usr/bin/counter >/tmp/l2ma.out 2>&1 &
-      P=$!
-      i=0; while [ "$i" -lt 80 ] && ! grep -q "^tick 1$" /tmp/l2ma.out 2>/dev/null; do sleep 0.1; i=$((i+1)); done
-      /mnt/repo/.moon/cache/out/linux-aarch64/vmia snapshot --exit l2ma /tmp/linux_to_mac_arm64.snap
-      wait "$P" || true
-      cp /tmp/linux_to_mac_arm64.snap /mnt/repo/.moon/cache/out/xmig-snaps/linux_to_mac_arm64.snap
-      '
-      VMIA_HOME="$WORK" "$VMIA_MAC_ARM" restore --root "$PACK_ARM" "$REPO_SNAP_DIR/linux_to_mac_arm64.snap" | grep -q '^DONE$'
-      VMIA_HOME="$WORK" "$VMIA_MAC_ARM" restore --debug engine=hv --root "$PACK_ARM" "$REPO_SNAP_DIR/linux_to_mac_arm64.snap" | grep -q '^DONE$'
-
-      # 4. macOS Rosetta (--cpu x86-64-v2) -> Linux x86-64 & WASM
-      VMIA_HOME="$WORK" "$VMIA_MAC_X64" run --cpu x86-64-v2 --name m2lx --root "$PACK_X64" /usr/bin/counter >"$WORK/m2lx.out" 2>&1 &
-      P=$!
-      i=0; while [ "$i" -lt 50 ] && ! grep -q '^tick 1$' "$WORK/m2lx.out" 2>/dev/null; do sleep 0.1; i=$((i+1)); done
-      VMIA_HOME="$WORK" "$VMIA_MAC_X64" snapshot --exit m2lx "$REPO_SNAP_DIR/mac_to_linux_x64.snap"
-      wait "$P" || true
-      python3 tests/matrix/qemu_linux.py run x86_64 -- \
-        '/mnt/repo/.moon/cache/out/linux-x86_64/vmia restore --root /mnt/repo/.moon/cache/out/alpine-x86_64.pack /mnt/repo/.moon/cache/out/xmig-snaps/mac_to_linux_x64.snap | grep -q "^DONE$"'
-
-      # 5. Linux x86-64 (--cpu x86-64-v2) -> macOS Rosetta
-      python3 tests/matrix/qemu_linux.py run x86_64 -- '
-      set -eu
-      export VMIA_HOME=/tmp/vmia-xmig-x64
-      mkdir -p "$VMIA_HOME"
-      /mnt/repo/.moon/cache/out/linux-x86_64/vmia run --cpu x86-64-v2 --name l2mx --root /mnt/repo/.moon/cache/out/alpine-x86_64.pack /usr/bin/counter >/tmp/l2mx.out 2>&1 &
-      P=$!
-      i=0; while [ "$i" -lt 80 ] && ! grep -q "^tick 1$" /tmp/l2mx.out 2>/dev/null; do sleep 0.1; i=$((i+1)); done
-      /mnt/repo/.moon/cache/out/linux-x86_64/vmia snapshot --exit l2mx /tmp/linux_to_mac_x64.snap
-      wait "$P" || true
-      cp /tmp/linux_to_mac_x64.snap /mnt/repo/.moon/cache/out/xmig-snaps/linux_to_mac_x64.snap
-      '
-      VMIA_HOME="$WORK" "$VMIA_MAC_X64" restore --root "$PACK_X64" "$REPO_SNAP_DIR/linux_to_mac_x64.snap" | grep -q '^DONE$'
-      # 6. Lossless cross-OS PTY migration (macOS arm64 <-> Linux arm64 shadow/hv & Rosetta -> Linux x64)
-      VMIA_HOME="$WORK" "$VMIA_MAC_ARM" run --name p1 --root "$PACK_ARM" /usr/bin/pty_migrate_test >"$WORK/p1.out" 2>&1 &
-      P=$!
-      i=0; while [ "$i" -lt 50 ] && ! grep -q '^tick 1$' "$WORK/p1.out" 2>/dev/null; do sleep 0.05; i=$((i+1)); done
-      VMIA_HOME="$WORK" "$VMIA_MAC_ARM" snapshot --exit p1 "$REPO_SNAP_DIR/mac_to_linux_pty_arm64.snap"
-      wait "$P" || true
-      python3 tests/matrix/qemu_linux.py run aarch64 -- \
-        '/mnt/repo/.moon/cache/out/linux-aarch64/vmia restore --root /mnt/repo/.moon/cache/out/alpine-aarch64.pack /mnt/repo/.moon/cache/out/xmig-snaps/mac_to_linux_pty_arm64.snap | grep -qx "PTY_MIGRATE_OK"'
-
-      python3 tests/matrix/qemu_linux.py run aarch64 -- '
-      set -eu
-      export VMIA_HOME=/tmp/vmia-ptymig
-      mkdir -p "$VMIA_HOME"
-      /mnt/repo/.moon/cache/out/linux-aarch64/vmia run --name p2 --root /mnt/repo/.moon/cache/out/alpine-aarch64.pack /usr/bin/pty_migrate_test >/tmp/p2.out 2>&1 &
-      P=$!
-      i=0; while [ "$i" -lt 80 ] && ! grep -q "^tick 1$" /tmp/p2.out 2>/dev/null; do sleep 0.05; i=$((i+1)); done
-      /mnt/repo/.moon/cache/out/linux-aarch64/vmia snapshot --exit p2 /tmp/linux_to_mac_pty_arm64.snap
-      wait "$P" || true
-      cp /tmp/linux_to_mac_pty_arm64.snap /mnt/repo/.moon/cache/out/xmig-snaps/linux_to_mac_pty_arm64.snap
-      '
-      VMIA_HOME="$WORK" "$VMIA_MAC_ARM" restore --root "$PACK_ARM" "$REPO_SNAP_DIR/linux_to_mac_pty_arm64.snap" | grep -qx 'PTY_MIGRATE_OK'
-      VMIA_HOME="$WORK" "$VMIA_MAC_ARM" restore --debug engine=hv --root "$PACK_ARM" "$REPO_SNAP_DIR/linux_to_mac_pty_arm64.snap" | grep -qx 'PTY_MIGRATE_OK'
-
-      # 7. WASM (Node, --debug core-layout) <-> macOS Rosetta & Linux x86-64 (zero --remap, including --lazy & PTY)
-      WASM="$VMIA_MOON_OUT/wasm/vmia.wasm"
-      node runtime/embed/js/node.mjs --wasm "$WASM" --image root="$PACK_X64" \
-        --snapshot-out "$REPO_SNAP_DIR/wasm_to_native_x64.snap" --snapshot-on-output "tick 1" \
-        run --debug core-layout root /usr/bin/counter
-      VMIA_HOME="$WORK" "$VMIA_MAC_X64" restore --root "$PACK_X64" "$REPO_SNAP_DIR/wasm_to_native_x64.snap" | grep -q '^DONE$'
-      python3 tests/matrix/qemu_linux.py run x86_64 -- \
-        '/mnt/repo/.moon/cache/out/linux-x86_64/vmia restore --root /mnt/repo/.moon/cache/out/alpine-x86_64.pack /mnt/repo/.moon/cache/out/xmig-snaps/wasm_to_native_x64.snap | grep -q "^DONE$"'
-
-      node runtime/embed/js/node.mjs --wasm "$WASM" --image root="$PACK_X64" \
-        --snapshot "$REPO_SNAP_DIR/mac_to_linux_x64.snap" \
-        restore --root root "$REPO_SNAP_DIR/mac_to_linux_x64.snap" | grep -q '^DONE$'
-      node runtime/embed/js/node.mjs --wasm "$WASM" --image root="$PACK_X64" \
-        --snapshot "$REPO_SNAP_DIR/linux_to_mac_x64.snap" \
-        restore --lazy --root root "$REPO_SNAP_DIR/linux_to_mac_x64.snap" | grep -q '^DONE$'
-
-      node runtime/embed/js/node.mjs --wasm "$WASM" --image root="$PACK_X64" \
-        --snapshot-out "$REPO_SNAP_DIR/wasm_to_native_pty_x64.snap" --snapshot-on-output "tick 1" \
-        run --debug core-layout root /usr/bin/pty_migrate_test
-      VMIA_HOME="$WORK" "$VMIA_MAC_X64" restore --root "$PACK_X64" "$REPO_SNAP_DIR/wasm_to_native_pty_x64.snap" | grep -qx 'PTY_MIGRATE_OK'
-
-      # 8. Unified core/tty primary shell (vmia run -t) live migration: macOS arm64 -> Linux arm64
-      VMIA_HOME="$WORK" "$VMIA_MAC_ARM" run -t --tty-size 111x37 --name runt1 --root "$PACK_ARM" \
-        /bin/busybox sh -c 'echo READY_RUNT; i=0; while [ $i -lt 30000 ]; do i=$((i+1)); done; echo "AFTER $(tty) $(stty size)"; echo RUN_T_MIGRATE_OK' \
-        </dev/null >"$WORK/runt1.out" 2>&1 &
-      P=$!
-      i=0; while [ "$i" -lt 80 ] && ! grep -q 'READY_RUNT' "$WORK/runt1.out" 2>/dev/null; do sleep 0.05; i=$((i+1)); done
-      VMIA_HOME="$WORK" "$VMIA_MAC_ARM" snapshot --exit runt1 "$REPO_SNAP_DIR/runt_mac_to_linux_arm64.snap"
-      wait "$P" || true
-      python3 tests/matrix/qemu_linux.py run aarch64 -- \
-        '/mnt/repo/.moon/cache/out/linux-aarch64/vmia restore --root /mnt/repo/.moon/cache/out/alpine-aarch64.pack /mnt/repo/.moon/cache/out/xmig-snaps/runt_mac_to_linux_arm64.snap </dev/null | tr -d "\r" | tee /tmp/runt_out.txt && grep -q "AFTER /dev/pts/0 37 111" /tmp/runt_out.txt && grep -q "RUN_T_MIGRATE_OK" /tmp/runt_out.txt'
-
-      echo ALL_CROSS_OS_MIGRATIONS_OK
-    deps: ['build-darwin-arm64', 'build-darwin-rosetta', 'build-linux-aarch64', 'build-linux-x86_64', 'build-wasm', 'pack-rootfs-aarch64', 'pack-rootfs-x86_64']
+  # ---- 4c-2. Bidirectional cross-OS snapshot/restore (Linux QEMU <-> macOS arm64 / Rosetta) ---
+  live-cross-migrate-aarch64:
+    command: 'sh tests/matrix/cross_os_migrate.sh aarch64 $VMIA_MOON_OUT'
+    deps: ['build-darwin-arm64', 'build-linux-aarch64', 'pack-rootfs-aarch64']
     options:
       os: 'macos'
     inputs:
       - 'runtime/core/snapshot/**/*'
-      - 'runtime/core/mm/**/*'
-      - 'runtime/core/tty/**/*'
-      - 'runtime/embed/js/**/*'
-      - 'runtime/worker/wasm_x86_64.c'
-      - 'runtime/host/darwin/proxy_fs.c'
-      - 'runtime/host/darwin/instance*.c'
-      - 'runtime/host/darwin/darwin_guest.*'
-      - 'runtime/host/linux/memory.c'
-      - 'tests/matrix/counter.c'
-      - 'tests/matrix/pty_migrate_test.c'
+      - 'runtime/abi/**/*'
+      - 'runtime/host/darwin/window_memory.*'
+      - 'runtime/host/darwin/fixed_native.*'
+      - 'runtime/host/darwin/hv_aarch64.*'
+      - 'runtime/host/linux/**/*'
+      - 'runtime/worker/darwin_aarch64.c'
+      - 'runtime/worker/linux_x86_64.c'
+      - 'runtime/worker/linux_aarch64.c'
+      - 'tests/matrix/cross_os_migrate.sh'
       - 'tests/matrix/qemu_linux.py'
+      - 'tests/matrix/counter.c'
+
+  live-cross-migrate-x86_64:
+    command: 'sh tests/matrix/cross_os_migrate.sh x86_64 $VMIA_MOON_OUT'
+    deps: ['build-darwin-rosetta', 'build-linux-x86_64', 'pack-rootfs-x86_64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/snapshot/**/*'
+      - 'runtime/abi/**/*'
+      - 'runtime/host/darwin/memory_x86_64.*'
+      - 'runtime/host/darwin/program_x86_64.*'
+      - 'runtime/host/linux/**/*'
+      - 'runtime/worker/darwin_x86_64.c'
+      - 'runtime/worker/linux_x86_64.c'
+      - 'tests/matrix/cross_os_migrate.sh'
+      - 'tests/matrix/qemu_linux.py'
+      - 'tests/matrix/counter.c'
+
+  live-cross-migrate-wasm:
+    command: 'node tests/matrix/wasm_cross_migrate.mjs wasm-rosetta $VMIA_MOON_OUT/wasm/vmia.wasm $VMIA_MOON_OUT/alpine-x86_64.pack $VMIA_MOON_OUT/macos-x86_64'
+    deps: ['build-wasm', 'build-darwin-rosetta', 'pack-rootfs-x86_64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/snapshot/**/*'
+      - 'runtime/worker/wasm_x86_64.c'
+      - 'runtime/worker/darwin_x86_64.c'
+      - 'runtime/embed/js/vmia.mjs'
+      - 'tests/matrix/wasm_cross_migrate.mjs'
+      - 'tests/matrix/counter.c'
+
+  # ---- 4d. iOS arm64 static library (real Xcode SDK) & no-JIT Simulator live test -------------
+  build-ios-device:
+    command: 'sh runtime/tools/build_ios.sh $VMIA_MOON_OUT/ios-device --sdk iphoneos'
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/abi/**/*'
+      - 'runtime/arch/aarch64/**/*'
+      - 'runtime/core/**/*'
+      - 'runtime/engine/shadow/**/*'
+      - 'runtime/host/darwin/**/*'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/worker/ios_aarch64.*'
+      - 'runtime/tools/build_ios.sh'
+      - 'runtime/sources.txt'
+
+  build-ios-sim:
+    command: 'sh runtime/tools/build_ios.sh $VMIA_MOON_OUT/ios-sim --sdk iphonesimulator'
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/abi/**/*'
+      - 'runtime/arch/aarch64/**/*'
+      - 'runtime/core/**/*'
+      - 'runtime/engine/shadow/**/*'
+      - 'runtime/host/darwin/**/*'
+      - 'runtime/host/gles/**/*'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/display/**/*'
+      - 'runtime/worker/ios_aarch64.*'
+      - 'runtime/tools/build_ios.sh'
+      - 'runtime/sources.txt'
+
+  build-ios-xcframework:
+    command: 'sh runtime/tools/build_ios.sh $VMIA_MOON_OUT/ios-xcframework --xcframework'
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/abi/**/*'
+      - 'runtime/arch/aarch64/**/*'
+      - 'runtime/core/**/*'
+      - 'runtime/display/**/*'
+      - 'runtime/engine/shadow/**/*'
+      - 'runtime/host/darwin/**/*'
+      - 'runtime/host/gles/**/*'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/worker/ios_aarch64.*'
+      - 'runtime/tools/build_ios.sh'
+      - 'runtime/sources.txt'
+
+  live-ios-sim:
+    script: |
+      set -eu
+      SDK_PATH="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+      CLANG="$(xcrun --sdk iphonesimulator --find clang)"
+      "$CLANG" -target arm64-apple-ios17.4-simulator -isysroot "$SDK_PATH" \
+        -std=c11 -O2 -Wall -Wextra -Werror \
+        -Iruntime tests/ios/smoke.c "$VMIA_MOON_OUT/ios-sim/libvmia_ios.a" \
+        -lpthread -lobjc -framework CoreFoundation -framework CFNetwork -framework Security \
+        -o "$VMIA_MOON_OUT/ios-sim/ios_smoke"
+      UDID="$(xcrun simctl list devices available | awk -F '[()]' '/iPhone 16 \(/ { print $2; exit }')"
+      if [ -z "$UDID" ]; then
+        echo "SKIP: no available iPhone 16 simulator"
+        exit 0
+      fi
+      xcrun simctl boot "$UDID" 2>/dev/null || true
+      xcrun simctl bootstatus "$UDID" -b >/dev/null
+      BIN="$(pwd)/$VMIA_MOON_OUT/ios-sim/ios_smoke"
+      PACK="$(pwd)/$VMIA_MOON_OUT/alpine-aarch64.pack"
+      ROOT="$(pwd)/$VMIA_MOON_OUT/rootfs-aarch64"
+      STATE="$(mktemp -d "${TMPDIR:-/tmp}/vmia-ios.XXXXXX")"
+      trap 'rm -rf "$STATE"' EXIT
+      xcrun simctl spawn "$UDID" "$BIN" --threaded --root "$PACK" --state "$STATE" -- /bin/busybox cat /etc/alpine-release | grep -qx '3.21.3'
+      xcrun simctl spawn "$UDID" "$BIN" --threaded --root "$PACK" --state "$STATE" -- /bin/busybox sh -c 'ls / | wc -l && echo IOS_FORK_OK' | grep -q '^IOS_FORK_OK$'
+      xcrun simctl spawn "$UDID" "$BIN" --threaded --root "$PACK" --state "$STATE" -- /usr/bin/threads_test | grep -q 'THREADS_AND_MM_OK sum=400000 threads=4'
+      OUT="$(xcrun simctl spawn "$UDID" "$BIN" --tty --threaded --root "$PACK" --state "$STATE" -- /bin/busybox sh -c 'test -t 0 && test -t 1 && stty size && test -c /dev/ptmx && test -d /dev/pts && echo IOS_PTY_OK' | tr -d '\r')"
+      echo "$OUT" | grep -qx '30 100'
+      echo "$OUT" | grep -qx 'IOS_PTY_OK'
+      xcrun simctl spawn "$UDID" "$BIN" --threaded --audio --root "$ROOT" --state "$STATE" -- /usr/bin/audio_beep | grep -q 'played 16800 frames'
+      GL_OUT="$(xcrun simctl spawn "$UDID" "$BIN" --threaded --gpu --root "$ROOT" --state "$STATE" -- /usr/bin/gl_triangle 2>&1)"
+      echo "$GL_OUT" | grep -q 'vmia iOS EAGL' && echo "$GL_OUT" | grep -q '16,16: 255 0 0 255' && echo "$GL_OUT" | grep -q '48,48: 0 0 255 255'
+      GUI_OUT="$(xcrun simctl spawn "$UDID" "$BIN" --threaded --gui headless-once --root "$ROOT" --state "$STATE" -- /usr/bin/wl_window 2>&1)"
+      echo "$GUI_OUT" | grep -q '240x160 pixel=0xff2060c0' && echo "$GUI_OUT" | grep -q 'wl_window: done'
+      echo "ALL_IOS_SIM_NO_JIT_OK"
+    deps: ['build-ios-sim', 'pack-rootfs-aarch64', 'prepare-rootfs-aarch64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/worker/ios_aarch64.*'
+      - 'runtime/core/tty/**/*'
+      - 'runtime/host/darwin/**/*'
+      - 'tests/ios/smoke.c'
 
   # ---- 5. Convenience aggregate targets -------------------------------------------------------
   check-quick:
@@ -784,12 +802,17 @@ tasks:
   build-all:
     command: 'true'
     inputs: []
-    deps: ['build-wasm', 'build-linux-x86_64', 'build-linux-aarch64', 'build-win32-x64', 'build-win32-arm64', 'build-darwin-arm64', 'build-darwin-rosetta']
+    deps: ['build-wasm', 'build-linux-x86_64', 'build-linux-aarch64', 'build-win32-x64', 'build-win32-arm64', 'build-darwin-arm64', 'build-darwin-rosetta', 'build-ios-device', 'build-ios-sim']
 
   live-macos:
     command: 'true'
     inputs: []
     deps: ['live-darwin-shadow-gpu', 'live-darwin-shadow-audio', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-hv-gpu', 'live-darwin-hv-audio', 'live-darwin-hv-fork-exec', 'live-darwin-hv-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-gpu', 'live-darwin-rosetta-audio', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-darwin-gui', 'live-darwin-gdb', 'live-darwin-migrate']
+
+  live-cross-migrate:
+    command: 'true'
+    inputs: []
+    deps: ['live-cross-migrate-aarch64', 'live-cross-migrate-x86_64', 'live-cross-migrate-wasm']
 
   matrix-report:
     command: 'sh tests/matrix/run.sh $VMIA_MOON_OUT/matrix'

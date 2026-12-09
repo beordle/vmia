@@ -42,8 +42,9 @@ static void *gui_pump_main(void *arg) {
     return NULL;
 }
 
-DarwinGui *darwin_gui_start(const char *mode, struct Instance *instance, struct KernelFiles *files,
-                            int debug, char *why, size_t why_size) {
+static DarwinGui *start_with_hal(DarwinGui *g, const HostDisplayHal *hal, struct Instance *instance,
+                                 struct KernelFiles *files, int debug, HostDisplayCallbacks *out_callbacks,
+                                 char *why, size_t why_size) {
     KernelPath path;
     int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, RUN_DISPLAY_RUNTIME_DIR, KERNEL_PATH_ENTRY, &path);
     if (!error) {
@@ -52,6 +53,7 @@ DarwinGui *darwin_gui_start(const char *mode, struct Instance *instance, struct 
     }
     if (error && error != -LINUX_EEXIST) {
         snprintf(why, why_size, "cannot make %s for --gui (%d)", RUN_DISPLAY_RUNTIME_DIR, error);
+        darwin_gui_stop(g);
         return NULL;
     }
     if (!kernel_path_resolve(files, KERNEL_AT_FDCWD, RUN_DISPLAY_RUNTIME_DIR "/" RUN_DISPLAY_WAYLAND,
@@ -61,6 +63,48 @@ DarwinGui *darwin_gui_start(const char *mode, struct Instance *instance, struct 
         kernel_path_release(&path);
     }
 
+    WaylandOptions opts = {.debug = debug};
+    g->wk = wayland_kernel_create(instance, files, RUN_DISPLAY_RUNTIME_DIR "/" RUN_DISPLAY_WAYLAND,
+                                  hal, &opts, &error);
+    if (!g->wk) {
+        snprintf(why, why_size, "cannot create Wayland compositor (%d)", error);
+        darwin_gui_stop(g);
+        return NULL;
+    }
+
+    HostDisplayCallbacks cb;
+    wayland_compositor_callbacks(wayland_kernel_compositor(g->wk), &cb);
+    if (g->headless) headless_display_set_callbacks(g->headless, &cb);
+#ifdef VMIA_HAS_COCOA
+    if (g->cocoa) cocoa_display_set_callbacks(g->cocoa, &cb);
+#endif
+    if (out_callbacks) *out_callbacks = cb;
+
+    if (pthread_create(&g->pump_thread, NULL, gui_pump_main, g) != 0) {
+        snprintf(why, why_size, "cannot start Wayland dispatch thread");
+        darwin_gui_stop(g);
+        return NULL;
+    }
+    g->pump_started = 1;
+    return g;
+}
+
+DarwinGui *darwin_gui_start_hal(const HostDisplayHal *hal, struct Instance *instance, struct KernelFiles *files,
+                                int debug, HostDisplayCallbacks *out_callbacks, char *why, size_t why_size) {
+    if (!hal) {
+        snprintf(why, why_size, "missing display HAL for --gui");
+        return NULL;
+    }
+    DarwinGui *g = calloc(1, sizeof(*g));
+    if (!g) {
+        snprintf(why, why_size, "out of memory for --gui");
+        return NULL;
+    }
+    return start_with_hal(g, hal, instance, files, debug, out_callbacks, why, why_size);
+}
+
+DarwinGui *darwin_gui_start(const char *mode, struct Instance *instance, struct KernelFiles *files,
+                            int debug, char *why, size_t why_size) {
     DarwinGui *g = calloc(1, sizeof(*g));
     if (!g) {
         snprintf(why, why_size, "out of memory for --gui");
@@ -89,35 +133,13 @@ DarwinGui *darwin_gui_start(const char *mode, struct Instance *instance, struct 
         }
         hal = cocoa_display_hal(g->cocoa);
 #else
-        snprintf(why, why_size, "native Cocoa display not compiled in (use --gui=headless)");
+        snprintf(why, why_size, "native Cocoa display not compiled in (use --gui=headless or supply display_hal)");
         free(g);
         return NULL;
 #endif
     }
 
-    WaylandOptions opts = {.debug = debug};
-    g->wk = wayland_kernel_create(instance, files, RUN_DISPLAY_RUNTIME_DIR "/" RUN_DISPLAY_WAYLAND,
-                                  &hal, &opts, &error);
-    if (!g->wk) {
-        snprintf(why, why_size, "cannot create Wayland compositor (%d)", error);
-        darwin_gui_stop(g);
-        return NULL;
-    }
-
-    HostDisplayCallbacks cb;
-    wayland_compositor_callbacks(wayland_kernel_compositor(g->wk), &cb);
-    if (g->headless) headless_display_set_callbacks(g->headless, &cb);
-#ifdef VMIA_HAS_COCOA
-    if (g->cocoa) cocoa_display_set_callbacks(g->cocoa, &cb);
-#endif
-
-    if (pthread_create(&g->pump_thread, NULL, gui_pump_main, g) != 0) {
-        snprintf(why, why_size, "cannot start Wayland dispatch thread");
-        darwin_gui_stop(g);
-        return NULL;
-    }
-    g->pump_started = 1;
-    return g;
+    return start_with_hal(g, &hal, instance, files, debug, NULL, why, why_size);
 }
 
 void darwin_gui_stop(DarwinGui *g) {

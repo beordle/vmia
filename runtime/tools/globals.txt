@@ -3,6 +3,7 @@
 # host process that runs several guest processes (refactor/22-single-process.md) must keep per
 # guest process, work left before it can: there is none, a guest process's own state is in objects
 # it reaches (KernelProcess, the worker's WorkerProcess), and a new one goes there too.
+abi/cpu_model.c adopted host  copy of adopted host CPU record so unmapping shared memory never leaves a dangling pointer
 abi/cpu_model.c host_cpu host  the host CPU, probed once
 abi/cpu_model.c probed host  whether host_cpu is probed
 abi/cpu_model.c reading host  a probe under way

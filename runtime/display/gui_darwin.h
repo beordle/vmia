@@ -3,6 +3,8 @@
 
 // macOS --gui Wayland compositor runner (display/wayland_kernel.h + display_cocoa.m / display_headless.c).
 
+#include "display_hal.h"
+
 #include <stddef.h>
 
 struct Instance;
@@ -14,6 +16,10 @@ typedef struct DarwinGui DarwinGui;
 // `mode`: "" for native Cocoa window (when built with VMIA_HAS_COCOA), "headless" or "headless-once" for offscreen.
 DarwinGui *darwin_gui_start(const char *mode, struct Instance *instance, struct KernelFiles *files,
                             int debug, char *why, size_t why_size);
+// Starts the in-instance Wayland compositor with a caller-supplied HostDisplayHal (e.g. an iOS
+// UIKit/Metal view shell). If `out_callbacks` is non-NULL, fills it with input/window callbacks.
+DarwinGui *darwin_gui_start_hal(const HostDisplayHal *hal, struct Instance *instance, struct KernelFiles *files,
+                                int debug, HostDisplayCallbacks *out_callbacks, char *why, size_t why_size);
 void darwin_gui_stop(DarwinGui *gui);
 
 #endif

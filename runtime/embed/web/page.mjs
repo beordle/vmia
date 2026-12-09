@@ -16,6 +16,7 @@ import {FitAddon} from './vendor/xterm/addon-fit.mjs';
 import {WebAudioPlayer} from './audio.mjs';
 
 const status = document.getElementById('status');
+const pushBackBtn = document.getElementById('pushBackBtn');
 const say = (text, failed = false) => {
   status.textContent = text;
   status.classList.toggle('failed', failed);
@@ -37,16 +38,45 @@ const gpu = query.has('gpu') ? (query.get('gpu') || 'auto') : null;
 const audio = query.has('audio');
 const audioPlayer = audio ? new WebAudioPlayer() : null;
 globalThis.vmiaAudio = audioPlayer;
+const restoreUrl = query.get('restore') || undefined;
 const fit = new FitAddon();
 terminal.loadAddon(fit);
 terminal.open(document.getElementById('terminal'));
+if (restoreUrl) terminal.options.convertEol = true;
 fit.fit();
 
 const worker = new Worker(new URL('worker.mjs', import.meta.url), {type: 'module'});
 const encoder = new TextEncoder();
 
 // Keys and pastes (xterm.js gives both as onData, a paste bracketed when the guest asked for it).
-terminal.onData(text => worker.postMessage({type: 'input', bytes: encoder.encode(text)}));
+// A live-migrated process uses pipe stdin/stdout (snapshots exclude PTYs), so in ?restore= mode
+// translate CR to LF and locally echo lines to the terminal.
+let pipeLine = '';
+terminal.onData(text => {
+  if (!restoreUrl) {
+    worker.postMessage({type: 'input', bytes: encoder.encode(text)});
+    return;
+  }
+  for (const ch of text) {
+    if (ch === '\r' || ch === '\n') {
+      terminal.write('\r\n');
+      const line = `${pipeLine}\n`;
+      pipeLine = '';
+      worker.postMessage({type: 'input', bytes: encoder.encode(line)});
+    } else if (ch === '\x7f' || ch === '\b') {
+      if (pipeLine.length > 0) {
+        pipeLine = pipeLine.slice(0, -1);
+        terminal.write('\b \b');
+      }
+    } else if (ch === '\x03') {
+      pipeLine = '';
+      terminal.write('^C\r\n');
+    } else {
+      pipeLine += ch;
+      terminal.write(ch);
+    }
+  }
+});
 // What xterm.js reports as binary (some mouse modes) is bytes of 0-255.
 terminal.onBinary(text => worker.postMessage({type: 'input', bytes: Uint8Array.from(text, c => c.charCodeAt(0))}));
 terminal.onResize(({cols, rows}) => worker.postMessage({type: 'resize', cols, rows}));
@@ -89,9 +119,16 @@ worker.onmessage = ({data}) => {
   case 'ready':
     say(data.text);
     globalThis.vmiaDrawnWith = data.screen;
+    if (pushBackBtn) pushBackBtn.disabled = false;
     if (!gui) terminal.focus();
     break;
+  case 'pushed':
+    if (pushBackBtn) pushBackBtn.disabled = false;
+    say(`Pushed snapshot (${(data.size / 1024).toFixed(0)} KiB) -> ${data.url}${data.path ? ` (${data.path})` : ''}`);
+    globalThis.vmiaLastPushed = data;
+    break;
   case 'exit':
+    if (pushBackBtn) pushBackBtn.disabled = true;
     say(`The shell ended with status ${data.status}. Reload the page for a new one.`);
     break;
   case 'error': say(data.text, true); break;
@@ -124,8 +161,17 @@ globalThis.vmiaLastVisit = lastVisit;
 // ?aot=off: every block in the interpreter (worker.mjs), to compare; ?preload=off, ?translate=off: the
 // code made ahead of time compiled only as it is needed, no translator (worker.mjs). The guest's
 // network and the code made ahead of time are the same with a desktop.
+if (pushBackBtn) {
+  pushBackBtn.addEventListener('click', () => {
+    pushBackBtn.disabled = true;
+    say('Taking live snapshot and uploading to /cos/from-web.snap…');
+    worker.postMessage({type: 'push_back', url: query.get('push') || '/cos/from-web.snap'});
+  });
+}
+
 const settings = {isolated: self.crossOriginIsolated, wisp: relay, dns, aot: query.get('aot'),
-                  preload: query.get('preload'), translate: query.get('translate')};
+                  preload: query.get('preload'), translate: query.get('translate'),
+                  restore: restoreUrl, lazyRoot: query.get('lazy-root')};
 if (gui) startDesktop();
 else worker.postMessage({type: 'start', gpu, audio, cols: terminal.cols, rows: terminal.rows, ...settings});
 

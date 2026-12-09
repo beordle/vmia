@@ -96,6 +96,10 @@ enum { GUEST_PAGED_SHARED = 16 };
 int guest_paged_map(GuestPaged *window, uint64_t start, uint64_t size, unsigned access);
 // The mapped pages of [start, start + size) allow `access` (READ, WRITE) from now on.
 void guest_paged_protect(GuestPaged *window, uint64_t start, uint64_t size, unsigned access);
+// Marks or clears GUEST_WINDOW_PAGE_LAZY (software PROT_NONE) on mapped pages of [start, start + size),
+// updating each chunk's direct load/store fast-path entries so filled chunks stay at full speed while
+// lazy chunks trap into the host fault handler. Dispatches across high_paged for >= 4 GiB addresses.
+void guest_paged_set_lazy(GuestPaged *window, uint64_t start, uint64_t size, int lazy);
 // [start, start + size) is not mapped from now on: each chunk with no page mapped left goes back.
 void guest_paged_unmap(GuestPaged *window, uint64_t start, uint64_t size);
 // The mapped pages of [start, start + size) read as zeroes from now on (MADV_DONTNEED). 0 or

@@ -1017,10 +1017,10 @@ static int read_times(const GuestMemory *memory, const uint64_t args[6], KernelT
                       (times[1].nsec != UTIME_NOW && times[1].nsec != KERNEL_UTIME_OMIT);
     *touch = times[0].nsec == UTIME_NOW && times[1].nsec == UTIME_NOW;
     *nothing = times[0].nsec == KERNEL_UTIME_OMIT && times[1].nsec == KERNEL_UTIME_OMIT;
-    struct timespec now;
-    timespec_get(&now, TIME_UTC);
+    int64_t now_ns = kernel_clock_realtime_ns();
+    KernelTimespec now = {now_ns / NANOSECONDS, now_ns % NANOSECONDS};
     for (int i = 0; i < 2; ++i)
-        if (times[i].nsec == UTIME_NOW) times[i] = (KernelTimespec){now.tv_sec, now.tv_nsec};
+        if (times[i].nsec == UTIME_NOW) times[i] = now;
     return 0;
 }
 

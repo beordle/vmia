@@ -24,7 +24,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { KERNEL_DNS_MAP_SLOTS = 4096 };
+#include "core/instance/instance_limits.h"
+
+#ifndef HOST_DNS_MAP_SLOTS
+#define HOST_DNS_MAP_SLOTS 4096
+#endif
+
+enum { KERNEL_DNS_MAP_SLOTS = HOST_DNS_MAP_SLOTS };
 
 // An address pool: base/prefix, the base's host bits zero. bits == 0: none.
 typedef struct {

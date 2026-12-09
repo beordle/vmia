@@ -101,8 +101,9 @@ int windows_snapshot_control(HANDLE take, const WindowsSnapshotProcess *process,
 // The guest machine of member `index` of the snapshot `file` (the only one of a snapshot of one
 // process), from its header, without restoring anything: what picks the worker's engine. The file
 // stays open. 0, or a negative errno.
-int windows_snapshot_machine(HANDLE file, unsigned index, GuestMachine *machine);
-const char *windows_snapshot_restore_member(HANDLE file, unsigned index, const WindowsSnapshotProcess *process,
+int windows_snapshot_machine(HANDLE file, const char *restore_url, unsigned index, GuestMachine *machine);
+const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url, int restore_lazy,
+                                     unsigned index, const WindowsSnapshotProcess *process,
                                      const char *remap, const GuestIsaTranslator *translator,
                                      int (*thread)(KernelSnapshotRestore *, const KernelSnapshotThreadRecord *, KernelTask **),
                                      const KernelSnapshotRestoredThreads *threads, GuestIsaPolicy *isa,

@@ -37,14 +37,43 @@ static const char *load_image(DarwinX86Memory *address_space, ElfImage *image, c
         uint64_t alignment = image->load_alignment > memory->page_size ? image->load_alignment : memory->page_size;
         if (size > space->high - space->low)
             return "ELF image does not fit in the Darwin guest address space";
+        uint64_t step = (size + alignment - 1) & ~(alignment - 1);
+        if (!step) return "ELF image does not fit in the Darwin guest address space";
+        int allocated = 0;
         if (interpreter_base) {
             uint64_t top = space->high - size;
             base = top - ((top - low) & (alignment - 1));
+            for (size_t tries = 0; tries < 64 && base >= space->low; ++tries) {
+                if (mm_range_free(memory, base, size)) {
+                    mach_vm_address_t start = base;
+                    if (!mach_vm_allocate(mach_task_self(), &start, size, VM_FLAGS_FIXED)) {
+                        allocated = 1;
+                        break;
+                    }
+                }
+                if (base < space->low + step) break;
+                base -= step;
+            }
         } else {
-            base = space->low + ((low - space->low) & (alignment - 1));
+            uint64_t stride = step > (UINT64_C(1) << 28) ? step : (UINT64_C(1) << 28);
+            for (size_t tries = 0; tries < 64; ++tries) {
+                uint64_t hint = MM_ARENA_PROGRAMS + tries * stride;
+                base = hint + ((low - hint) & (alignment - 1));
+                if (base < space->low || base > space->high - size) break;
+                if (mm_range_free(memory, base, size)) {
+                    mach_vm_address_t start = base;
+                    if (!mach_vm_allocate(mach_task_self(), &start, size, VM_FLAGS_FIXED)) {
+                        allocated = 1;
+                        break;
+                    }
+                }
+            }
         }
-        if (base < space->low || base > space->high - size || !mm_range_free(memory, base, size))
-            return "ELF image does not fit in the Darwin guest address space";
+        if (!allocated) return "Darwin cannot allocate the PIE ELF image";
+        if (mprotect((void *)base, size, PROT_NONE)) {
+            mach_vm_deallocate(mach_task_self(), base, size);
+            return "cannot protect the PIE ELF reservation";
+        }
     }
 
     uint64_t bias = base - low;
@@ -86,11 +115,17 @@ static const char *load_vdso(const MmSpace *space, GuestAddress *vdso) {
     return NULL;
 }
 
-// MmTake: the stack and its guard page at `start`, in the arena the space reserved (no access).
+// MmTake: reserve the stack and its guard page at `start` without overwriting any live host
+// mapping (e.g. the old stack during execve before commit).
 static int take_stack(void *context, uint64_t start, uint64_t size) {
     (void)context;
-    void *mapping = mmap((void *)(uintptr_t)start, size, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
-    return mapping == MAP_FAILED ? -LINUX_ENOMEM : 0;
+    mach_vm_address_t address = start;
+    if (mach_vm_allocate(mach_task_self(), &address, size, VM_FLAGS_FIXED)) return -LINUX_EEXIST;
+    if (mprotect((void *)(uintptr_t)start, size, PROT_NONE)) {
+        mach_vm_deallocate(mach_task_self(), address, size);
+        return -LINUX_ENOMEM;
+    }
+    return 0;
 }
 
 // The stack (and its guard page below) of a process that can be snapshotted goes in the guest's
@@ -111,7 +146,7 @@ static const char *build_stack(DarwinX86Memory *address_space, const KernelProgr
         stack = (unsigned char *)(uintptr_t)guard + page;
         if (mprotect(stack, size, PROT_READ | PROT_WRITE) ||
             mm_record_map(memory, (uint64_t)guard, page, GUEST_ANONYMOUS)) {
-            mmap((void *)(uintptr_t)guard, size + page, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+            munmap((void *)(uintptr_t)guard, size + page);
             return "cannot map the Linux guest stack";
         }
     } else {

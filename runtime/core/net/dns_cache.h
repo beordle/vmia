@@ -50,10 +50,19 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "core/instance/instance_limits.h"
+
+#ifndef HOST_DNS_CACHE_ENTRIES
+#define HOST_DNS_CACHE_ENTRIES 1024
+#endif
+#ifndef HOST_DNS_CACHE_BLOCKS
+#define HOST_DNS_CACHE_BLOCKS 8192
+#endif
+
 enum {
-    KERNEL_DNS_CACHE_ENTRIES = 1024,
+    KERNEL_DNS_CACHE_ENTRIES = HOST_DNS_CACHE_ENTRIES,
     KERNEL_DNS_CACHE_BLOCK = 128,
-    KERNEL_DNS_CACHE_BLOCKS = 8192, // 1 MiB of replies
+    KERNEL_DNS_CACHE_BLOCKS = HOST_DNS_CACHE_BLOCKS, // 1 MiB of replies
     KERNEL_DNS_CACHE_REPLY_MAX = 1232, // the EDNS size that needs no fragments (DNS flag day 2020)
     KERNEL_DNS_CACHE_TTL_MAX = 3600,
     KERNEL_DNS_CACHE_NEGATIVE_MAX = 300,

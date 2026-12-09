@@ -9,12 +9,18 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <mach/vm_map.h>
 #endif
+
+void posix_snapshot_sleep_1ms(void) {
+    struct timespec ts = {.tv_sec = 0, .tv_nsec = 1000000};
+    nanosleep(&ts, NULL);
+}
 
 // ---- Local file SnapshotSource (pread) ----------------------------------------------------------
 
@@ -53,27 +59,39 @@ static int host_prot_from_guest(unsigned perms) {
     int prot = PROT_NONE;
     if (perms & GUEST_READ) prot |= PROT_READ;
     if (perms & GUEST_WRITE) prot |= PROT_WRITE;
+#ifndef __APPLE__
+    // On macOS, guest memory is shadow-translated and never directly executed;
+    // requesting PROT_EXEC on anonymous pages triggers AMFI CS_KILL (SIGKILL) on arm64.
     if (perms & GUEST_EXEC) prot |= PROT_EXEC;
+#endif
     return prot;
+}
+
+static int is_forked_child(const PosixSnapshotLazyHost *host) {
+    return host->service_pid != 0 && host->service_pid != getpid();
 }
 
 static void posix_lazy_lock(void *ctx) {
     PosixSnapshotLazyHost *host = ctx;
+    if (is_forked_child(host)) return;
     pthread_mutex_lock(&host->lock);
 }
 
 static void posix_lazy_unlock(void *ctx) {
     PosixSnapshotLazyHost *host = ctx;
+    if (is_forked_child(host)) return;
     pthread_mutex_unlock(&host->lock);
 }
 
 static void posix_lazy_wait(void *ctx) {
     PosixSnapshotLazyHost *host = ctx;
+    if (is_forked_child(host)) return;
     pthread_cond_wait(&host->cond, &host->lock);
 }
 
 static void posix_lazy_wake(void *ctx) {
     PosixSnapshotLazyHost *host = ctx;
+    if (is_forked_child(host)) return;
     pthread_cond_broadcast(&host->cond);
 }
 
@@ -98,7 +116,7 @@ static int apply_final_prot(void *addr, size_t length, int final_prot) {
 static int write_into_protected(PosixSnapshotLazyHost *host, void *addr, size_t length,
                                 const void *data, int final_prot) {
 #ifdef __linux__
-    if (host->mem_fd >= 0) {
+    if (host->mem_fd >= 0 && !is_forked_child(host)) {
         const unsigned char *src = (const unsigned char *)data;
         size_t done = 0;
         uintptr_t base = (uintptr_t)addr;
@@ -286,6 +304,7 @@ int posix_snapshot_lazy_start(PosixSnapshotLazyHost *host, SnapshotLazy *lazy, i
     if (host->service_running) return 0;
     host->lazy = lazy;
     host->background_fetch = background_fetch ? 1 : 0;
+    host->service_pid = getpid();
     if (pthread_create(&host->service, NULL, pager_service_main, host) != 0) return -LINUX_EAGAIN;
     host->service_running = 1;
     return 0;
@@ -293,6 +312,10 @@ int posix_snapshot_lazy_start(PosixSnapshotLazyHost *host, SnapshotLazy *lazy, i
 
 void posix_snapshot_lazy_stop(PosixSnapshotLazyHost *host) {
     if (!host || !host->service_running) return;
+    if (is_forked_child(host)) {
+        host->service_running = 0;
+        return;
+    }
     if (host->lazy) snapshot_lazy_stop(host->lazy);
     FaultRequest stop_req = {.addr = 0, .kind = 1, .pad = 0};
     (void)write_full(host->req_pipe[1], &stop_req, sizeof(stop_req));
@@ -318,7 +341,7 @@ void posix_snapshot_lazy_host_destroy(PosixSnapshotLazyHost *host) {
 
 int posix_snapshot_lazy_fault(PosixSnapshotLazyHost *host, uint64_t fault_addr) {
     if (!host || !host->lazy || !snapshot_lazy_active(host->lazy)) return 0;
-    if (!host->service_running) return snapshot_lazy_fault(host->lazy, fault_addr);
+    if (!host->service_running || is_forked_child(host)) return snapshot_lazy_fault(host->lazy, fault_addr);
     FaultRequest req = {.addr = fault_addr, .kind = 0, .pad = 0};
     if (write_full(host->req_pipe[1], &req, sizeof(req)) != 0) return -LINUX_EIO;
     int32_t reply = 0;

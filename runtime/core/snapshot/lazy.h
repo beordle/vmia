@@ -22,16 +22,56 @@ enum {
     SNAPSHOT_LAZY_DEFAULT_CHUNK = 256u * 1024u, // 256 KiB: 64 x86-64 pages, 16 aarch64 pages, 4 Win64 granules
     SNAPSHOT_LAZY_RETRIES = 3,
     SNAPSHOT_LAZY_CODEC_RAW = 0,
+    SNAPSHOT_LAZY_CODEC_ZSTD = 1,
+    SNAPSHOT_LAZY_CODEC_LZ4 = 2,
 };
+
+// Built-in zero-dependency LZ4 raw block codec for SNAPSHOT_LAZY_CODEC_LZ4 (64 KiB page blocks).
+// Returns 0 on success (with compressed byte count in *out_len), or negative Linux errno.
+int snapshot_lz4_compress(const void *src, size_t src_len, void *dst, size_t dst_cap, size_t *out_len);
+int snapshot_lz4_decompress(const void *src, size_t src_len, void *dst, size_t dst_len);
 
 // A random-access byte source for snapshot contents.
 typedef struct SnapshotSource {
     uint64_t size;
     // Reads exactly `length` bytes starting at `offset` into `out`.
-    // Returns 0 on success or a negative Linux errno.
+    // Error contract:
+    //   - Transient (retried up to SNAPSHOT_LAZY_RETRIES): -LINUX_EIO, -LINUX_EAGAIN, -LINUX_ETIMEDOUT.
+    //   - Permanent (fail immediately, no retry): -LINUX_ESTALE (ETag/version mismatch),
+    //     -LINUX_EINVAL, -LINUX_ENOTSUP.
     int (*read)(void *context, uint64_t offset, size_t length, void *out);
     void *context;
 } SnapshotSource;
+
+// Host-independent fixed-size block cache wrapping any SnapshotSource (e.g. COS HTTP Range).
+// Shared across parent and zero-pull forked children so a cold chunk faulted by one process is
+// served from memory if another process (or snapshot drain) reads the same source range later.
+enum {
+    SNAPSHOT_BLOCK_CACHE_DEFAULT_BLOCK = 64u * 1024u,
+    SNAPSHOT_BLOCK_CACHE_DEFAULT_SLOTS = 256u, // up to 16 MiB cached blocks
+};
+
+typedef struct SnapshotBlockCacheSlot {
+    uint64_t block_idx;
+    unsigned char *data;
+    size_t valid;
+    uint64_t stamp;
+} SnapshotBlockCacheSlot;
+
+typedef struct SnapshotBlockCache {
+    const SnapshotSource *backing;
+    size_t block_size;
+    size_t max_slots;
+    SnapshotBlockCacheSlot *slots;
+    uint64_t clock;
+    uint64_t hits;
+    uint64_t misses;
+    SnapshotSource source; // pass &cache.source to SnapshotLazy / kernel_snapshot_restore_source
+} SnapshotBlockCache;
+
+int snapshot_block_cache_init(SnapshotBlockCache *cache, const SnapshotSource *backing,
+                              size_t block_size, size_t max_slots);
+void snapshot_block_cache_destroy(SnapshotBlockCache *cache);
 
 // Built-in in-memory SnapshotSource (wraps a byte buffer or mmap'd file).
 typedef struct {
@@ -41,6 +81,17 @@ typedef struct {
 
 void snapshot_source_memory_init(SnapshotSource *source, SnapshotMemorySource *backing,
                                  const void *data, size_t size);
+
+// Built-in sub-range SnapshotSource (wraps `[base, base + size)` of a parent SnapshotSource, e.g.
+// one SNAPSHOT_SESSION_MEMBER inside a multi-process session snapshot).
+typedef struct {
+    const SnapshotSource *parent;
+    uint64_t base;
+    uint64_t size;
+} SnapshotSubSource;
+
+void snapshot_source_sub_init(SnapshotSource *source, SnapshotSubSource *backing,
+                              const SnapshotSource *parent, uint64_t base, uint64_t size);
 
 // Host primitives for arming, filling and synchronizing lazy chunks.
 typedef struct SnapshotLazyOps {
@@ -63,6 +114,10 @@ typedef struct SnapshotLazyOps {
     // Optional: called when a chunk cannot be fetched or fails integrity checks after retries
     // while the guest is already running.
     void (*fatal)(void *host, uint64_t address, const char *reason);
+    // Optional: pluggable decompressor for non-RAW chunks (e.g. SNAPSHOT_LAZY_CODEC_ZSTD).
+    // Decompresses `src[0..src_len)` into `dst[0..dst_len)`. Returns 0 or negative Linux errno.
+    int (*decompress)(void *host, uint8_t codec, const void *src, size_t src_len,
+                      void *dst, size_t dst_len);
 } SnapshotLazyOps;
 
 typedef enum {
@@ -77,13 +132,24 @@ typedef struct SnapshotLazyChunk {
     uint64_t length;         // guest byte length (page-aligned, <= chunk_size)
     uint64_t source_offset;  // byte offset in SnapshotSource
     uint64_t stored_length;  // stored byte length in SnapshotSource (== length for RAW)
-    uint8_t codec;           // SNAPSHOT_LAZY_CODEC_RAW
+    uint8_t codec;           // SNAPSHOT_LAZY_CODEC_RAW / LZ4 / ZSTD
     uint8_t shared;          // nonzero if region is GUEST_SHARED
     uint8_t has_sha256;      // nonzero if sha256[] is populated and must be verified
     uint8_t state;           // SnapshotChunkState
     uint8_t priority;        // nonzero when requested by a fault/ready call
+    uint8_t source_index;    // 0 = primary lazy->source; 1..SNAPSHOT_LAZY_MAX_BASES = lazy->bases[idx-1]
     uint8_t sha256[32];
 } SnapshotLazyChunk;
+
+enum { SNAPSHOT_LAZY_MAX_BASES = 8 };
+
+typedef struct {
+    char *url;
+    char *etag;
+    SnapshotSource source;
+    void *handle;
+    void (*close)(void *handle);
+} SnapshotLazyBaseSource;
 
 typedef struct {
     uint64_t chunks_total;
@@ -149,8 +215,34 @@ typedef struct SnapshotLazy {
     int stopped;
     const SnapshotPrefetchPolicy *prefetch; // optional pluggable prefetch policy
     const SnapshotBudgetPolicy *budget;     // optional pluggable RSS/byte budget policy
+    char *primary_url;                      // optional remote URL of source_index 0 (for zero-drain incremental save)
+    char *primary_etag;                     // optional ETag of source_index 0
+    SnapshotLazyBaseSource bases[SNAPSHOT_LAZY_MAX_BASES];
+    unsigned base_count;
     SnapshotLazyStats stats;
 } SnapshotLazy;
+
+// Records the remote URL/ETag of primary source (source_index 0) so subsequent snapshots can emit
+// SNAPSHOT_BASE_REF + SNAPSHOT_PAGE_REF instead of draining untouched cold chunks.
+int snapshot_lazy_set_primary_ref(SnapshotLazy *lazy, const char *url, const char *etag);
+
+// Adds an external base SnapshotSource (from SNAPSHOT_BASE_REF) and returns its source_index (1..N)
+// or a negative Linux errno. `close(handle)` is called in snapshot_lazy_destroy() when non-NULL.
+int snapshot_lazy_add_base(SnapshotLazy *lazy, const char *url, const char *etag,
+                           const SnapshotSource *source, void *handle, void (*close)(void *handle));
+
+// Registers a guest range backed by a specific source_index (0 = primary, 1..N = base).
+int snapshot_lazy_add_from(SnapshotLazy *lazy, uint8_t source_index, uint64_t start, uint64_t length,
+                           uint64_t source_offset, uint64_t stored_length,
+                           uint8_t codec, int shared, const uint8_t sha256[32]);
+
+// Looks up whether `vaddr` is currently a MISSING chunk backed by a source with a remote URL.
+// Returns 1 with `*out_chunk`, `*out_url`, `*out_etag` populated, or 0 if not a remote missing chunk.
+int snapshot_lazy_find_missing_ref(SnapshotLazy *lazy, uint64_t vaddr, SnapshotLazyChunk *out_chunk,
+                                   const char **out_url, const char **out_etag);
+
+// Returns 1 if `lazy` has at least one MISSING chunk whose source has a remote URL.
+int snapshot_lazy_has_remote_ref(SnapshotLazy *lazy);
 
 // Attaches optional pluggable prefetch and/or budget policies (either may be NULL).
 void snapshot_lazy_set_policies(SnapshotLazy *lazy, const SnapshotPrefetchPolicy *prefetch,
@@ -210,6 +302,13 @@ void snapshot_lazy_drop(SnapshotLazy *lazy, uint64_t start, uint64_t size);
 
 // Drops all remaining missing chunks (e.g. on execve).
 void snapshot_lazy_drop_all(SnapshotLazy *lazy);
+
+// Zero-pull fork: clones only the remaining MISSING chunk metadata descriptors from `src` into
+// `dst` (pointing at the same SnapshotSource, 0 bytes fetched) for ranges present in `child_memory`
+// (excluding MADV_DONTFORK and MADV_WIPEONFORK regions). Returns 1 if `dst` has missing chunks
+// (caller should set child_memory->lazy = dst), 0 if nothing remains lazy, or negative errno.
+int snapshot_lazy_fork(SnapshotLazy *dst, SnapshotLazy *src, const GuestMemory *child_memory,
+                       const SnapshotLazyOps *ops, void *host);
 
 // Re-arms any still-missing chunks overlapping [start, start + size) after mm_protect changes
 // host page permissions.

@@ -13,7 +13,7 @@
 
 #include <errno.h>
 #include <mach/mach.h>
-#include <mach/mach_vm.h>
+#include "darwin_vm.h"
 #include <sched.h>
 #include <stdlib.h>
 #include <string.h>

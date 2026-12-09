@@ -13,6 +13,10 @@
 #include "core/instance/instance.h"
 #include "core/snapshot/snapshot.h"
 #include "core/task/sys_signal.h"
+#include "core/event/shared_pipe.h"
+#include "core/fs/tmpfs.h"
+#include "core/instance/instance.h"
+#include "core/snapshot/session_coord.h"
 #include "core/task/task.h"
 #include "core/util/debug_options.h"
 #include "ipc.h"
@@ -1517,7 +1521,75 @@ const void *host_file_owner(const GuestFdResource *resource) {
 }
 
 int host_file_fd(const GuestFdResource *resource) {
-    return resource->ops == &host_file_ops ? ((const HostFile *)resource->metadata)->fd : -1;
+    return resource && resource->ops == &host_file_ops ? ((const HostFile *)resource->metadata)->fd : -1;
+}
+
+uint64_t posix_snapshot_description_key(const GuestFdResource *file) {
+    if (!file || !file->ops) return 0;
+    KernelObjectId id = {0};
+    if (kernel_tmpfs_share_file(file, NULL, 0, &id) > 0)
+        return ((uint64_t)id.generation << 32) | id.index;
+    if (kernel_shared_fifo_file_id(file, &id))
+        return ((uint64_t)id.generation << 32) | id.index;
+    uint64_t ident = 0;
+    if (file->ops->share && file->ops->share(file->metadata, 0, &id, &ident) > 0 && id.index)
+        return ((uint64_t)id.generation << 32) | id.index;
+    if (file->ops == &host_file_ops) {
+        const HostFile *hf = file->metadata;
+        if (hf->fd <= 2 && !hf->origin) return 0;
+        return (UINT64_C(0x4846) << 48) | ((uint64_t)(uintptr_t)hf & UINT64_C(0x0000ffffffffffff));
+    }
+    return 0;
+}
+
+int posix_snapshot_share_file(KernelSnapshotRestore *restore, unsigned id, GuestFileDescription **file) {
+    Instance *inst = restore && restore->process ? restore->process->instance : NULL;
+    KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
+    if (!coord || !id || id > SNAPSHOT_SESSION_OBJECT_LIMIT) return 0;
+    KernelSnapshotSharedEntry *e = &coord->shared_files[id];
+    if (!*file) {
+        if (e->kind == SNAPSHOT_SHARED_HANDLE && inst->fetch_handle && inst->open_handle) {
+            int64_t fd64 = -1;
+            if (inst->fetch_handle(inst, e->handle_id, 0, &fd64) == 0 && fd64 >= 0) {
+                GuestFdResource res;
+                if (inst->open_handle(inst, fd64, e->flags, &res) == 0) {
+                    *file = guest_file_create(restore->files->table, res);
+                    return *file ? 1 : -LINUX_ENOMEM;
+                }
+                close((int)fd64);
+            }
+        }
+        return 0;
+    }
+    if (e->kind == SNAPSHOT_SHARED_NONE && inst->hold_handle) {
+        const GuestFdResource *res = guest_file_resource(*file);
+        int fd = host_file_fd(res);
+        if (fd >= 0) {
+            const HostFile *hf = res->metadata;
+            if (hf->fd > 2 || hf->origin) {
+                int64_t hid = -1;
+                if (inst->hold_handle(inst, fd, &hid) == 0) {
+                    int64_t fl = res->ops->get_flags ? res->ops->get_flags(res->metadata) : KOPEN_RDWR;
+                    e->handle_id = hid;
+                    e->flags = fl < 0 ? KOPEN_RDWR : (uint32_t)fl;
+                    e->kind = SNAPSHOT_SHARED_HANDLE;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+void posix_snapshot_release_shared_files(Instance *inst) {
+    KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
+    if (!coord || !inst->release_handle) return;
+    for (unsigned i = 1; i <= SNAPSHOT_SESSION_OBJECT_LIMIT; ++i) {
+        if (coord->shared_files[i].kind == SNAPSHOT_SHARED_HANDLE) {
+            (void)inst->release_handle(inst, coord->shared_files[i].handle_id);
+            coord->shared_files[i].kind = SNAPSHOT_SHARED_NONE;
+            coord->shared_files[i].handle_id = -1;
+        }
+    }
 }
 
 void host_file_note_unnamed(GuestFdResource *resource, const char *origin) {

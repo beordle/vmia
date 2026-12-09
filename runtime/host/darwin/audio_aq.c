@@ -3,11 +3,13 @@
 #include "core/linux_errno.h"
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 enum {
     AQ_BUFFERS = 8,
@@ -130,6 +132,18 @@ static int64_t aq_open(void *ctx, uint32_t sample_rate, uint32_t channels, uint3
     return (int64_t)(slot + 1);
 }
 
+static int cond_wait_timeout_ms(pthread_cond_t *cond, pthread_mutex_t *lock, int ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += ms / 1000;
+    ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    return pthread_cond_timedwait(cond, lock, &ts);
+}
+
 static int64_t aq_write(void *ctx, uint32_t stream, const void *pcm, size_t bytes) {
     DarwinAudio *a = ctx;
     if (stream == 0 || stream > AQ_MAX_STREAMS) return -LINUX_EBADF;
@@ -140,7 +154,12 @@ static int64_t aq_write(void *ctx, uint32_t stream, const void *pcm, size_t byte
     size_t done = 0;
     while (done < bytes) {
         pthread_mutex_lock(&s->lock);
-        while (!s->free_mask) pthread_cond_wait(&s->cond, &s->lock);
+        while (!s->free_mask) {
+            if (cond_wait_timeout_ms(&s->cond, &s->lock, 2000) == ETIMEDOUT) {
+                pthread_mutex_unlock(&s->lock);
+                return done ? (int64_t)done : -LINUX_EIO;
+            }
+        }
         int idx = 0;
         while (!(s->free_mask & (1 << idx))) ++idx;
         s->free_mask &= ~(1 << idx);
@@ -174,7 +193,9 @@ static void aq_drain(void *ctx, uint32_t stream) {
     AqStream *s = &a->streams[stream - 1];
     if (!s->in_use || !s->started) return;
     pthread_mutex_lock(&s->lock);
-    while (s->inflight > 0) pthread_cond_wait(&s->cond, &s->lock);
+    while (s->inflight > 0) {
+        if (cond_wait_timeout_ms(&s->cond, &s->lock, 2000) == ETIMEDOUT) break;
+    }
     pthread_mutex_unlock(&s->lock);
 }
 
