@@ -1106,14 +1106,15 @@ int fixed_native_start_darwin_thread(KernelTask *parent, const DarwinThreadStart
 static void relay_memory_pressure(void *context) {
     dispatch_source_t source = context;
     uint32_t notes = (uint32_t)dispatch_source_get_data(source);
-    pthread_mutex_lock(&engine.lock);
-    KernelTask *task = darwin_guest_process()->tasks;
+    KernelProcess *proc = darwin_guest_process();
+    kernel_darwin_abi_lock(proc);
+    KernelTask *task = proc->tasks;
     if (task && engine.memory_pressure_source == source) {
         kernel_current = task;
         kernel_darwin_memory_pressure(task, &darwin_guest_primitives, notes);
         kernel_current = NULL;
     }
-    pthread_mutex_unlock(&engine.lock);
+    kernel_darwin_abi_unlock(proc);
 }
 
 int fixed_native_subscribe_memory_pressure(void) {
@@ -1130,25 +1131,32 @@ int fixed_native_subscribe_memory_pressure(void) {
 }
 
 void fixed_native_poll_mach_locked(void) {
-    KernelTask *task = darwin_guest_process()->tasks;
-    if (!task || !engine.active || !engine.darwin_image) return;
-    kernel_current = task;
-    kernel_darwin_poll_mach(task, &darwin_guest_primitives);
-    kernel_darwin_workqueue_proc_ready(task, &darwin_guest_primitives);
-    kernel_current = NULL;
+    if (!engine.active || !engine.darwin_image) return;
+    KernelProcess *proc = darwin_guest_process();
+    if (!kernel_darwin_abi_trylock(proc)) return;
+    KernelTask *task = proc->tasks;
+    if (task && engine.active && engine.darwin_image) {
+        kernel_current = task;
+        kernel_darwin_poll_mach(task, &darwin_guest_primitives);
+        kernel_darwin_workqueue_proc_ready(task, &darwin_guest_primitives);
+        kernel_current = NULL;
+    }
+    kernel_darwin_abi_unlock(proc);
 }
 
 int fixed_native_ingest_mach(uint32_t name, uintptr_t receiver, const void *message, uint32_t capacity) {
     int accepted = 0;
-    pthread_mutex_lock(&engine.lock);
-    KernelTask *task = darwin_guest_process()->tasks;
+    if (!engine.darwin_image) return 0;
+    KernelProcess *proc = darwin_guest_process();
+    kernel_darwin_abi_lock(proc);
+    KernelTask *task = proc->tasks;
     if (task && engine.darwin_image) {
         kernel_current = task;
         accepted = kernel_darwin_ingest_mach(task, &darwin_guest_primitives,
                                             name, receiver, message, capacity);
         kernel_current = NULL;
     }
-    pthread_mutex_unlock(&engine.lock);
+    kernel_darwin_abi_unlock(proc);
     return accepted;
 }
 
@@ -1383,8 +1391,7 @@ static uintptr_t enter_exec(FixedProcess *self, DarwinThread *state) {
     state->clear_tid = 0;
     state->robust_list_head = 0;
     uint64_t entry = state->pending_entry.value;
-    uintptr_t shadow = aarch64_shadow_enter_locked(self->shadow, arch, entry);
-    pthread_mutex_unlock(&engine.lock);
+    uintptr_t shadow = enter_guest(self, arch, entry);
     if (!shadow) fatal_guest_stop(entry, entry, SIGSEGV, "invalid exec entry PC");
     darwin_jit_write_protect(1);
     return shadow;
@@ -1394,12 +1401,13 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     AArch64ThreadState *arch = &state->arch;
     KernelTask *task = &state->thread.task;
     int64_t number = (int64_t)arch->saved_x[16];
-    pthread_mutex_lock(&engine.lock);
+    lock_engine();
     aarch64_shadow_leave_locked(arch);
+    unlock_engine();
     FixedProcess *self = process_of(task->process);
     const GuestMemory *memory = &self->space->memory;
     kernel_current = task;
-    ++engine.syscalls;
+    __atomic_add_fetch(&engine.syscalls, 1, __ATOMIC_RELAXED);
 
     DarwinThreadStart continuation = {0};
     uint32_t message_id = (uint32_t)(arch->saved_x[4] >> 32);
@@ -1622,7 +1630,6 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     if (result.exited) {
         int status = (int)result.value;
         if (ends_alone(task->process)) {
-            pthread_mutex_unlock(&engine.lock);
             kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
             kernel_process_end_request(task->process, (status & 0xff) << 8);
             kernel_process_end_apply(task->process);
@@ -1652,8 +1659,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
         darwin_thread_upcall(arch, &continuation);
         next_pc = continuation.pc;
     }
-    uintptr_t shadow = aarch64_shadow_enter_locked(self->shadow, arch, next_pc);
-    pthread_mutex_unlock(&engine.lock);
+    uintptr_t shadow = enter_guest(self, arch, next_pc);
     if (!shadow) fatal_guest_stop(next_pc, next_pc, SIGSEGV, "invalid Darwin syscall continuation PC");
     return shadow;
 }

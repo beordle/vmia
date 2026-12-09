@@ -499,7 +499,7 @@ int instance_serve(const char *worker, const RootfsConfig *rootfs, const Instanc
         for (int fd = 0; fd < 3; ++fd)
             if (fcntl(fd, F_GETFD) >= 0) streams[fd] = fd;
         const char *argv_init[] = {"/sbin/launchd"};
-        WorkerStart start = {.argv = {.items = argv_init, .count = 1}};
+        WorkerStart start = {.argv = {.items = argv_init, .count = 1}, .user = "0:0", .allow_setuid = true};
         char *record = NULL;
         size_t record_size = 0;
         if (worker_start_encode(&start, &record, &record_size)) {

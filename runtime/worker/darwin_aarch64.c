@@ -169,6 +169,9 @@ int darwin_worker_main(const WorkerStart *start) {
     if (!restoring) {
         KernelProcess *process = darwin_guest_process();
         KernelProcessTable *table = kernel_cred_table(process);
+        if (!boot_darwin && table && table->records &&
+            (table->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT) && !table->records->darwin_init)
+            boot_darwin = 1;
         if (!table || (boot_darwin ? kernel_ptable_darwin_start_init(table, process->pid)
                                    : kernel_ptable_darwin_join_init(table, process->pid)))
             return report("cannot enter the Darwin boot PID namespace");

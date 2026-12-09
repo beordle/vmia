@@ -650,6 +650,7 @@ host/darwin/worker_start.c
 host/posix/control.c
 host/darwin/instance.c
 host/darwin/instance_control.c
+host/darwin/darwin_display.c
 host/darwin/process.c
 host/darwin/rootfs.c
 host/darwin/rootfs_ipc.c

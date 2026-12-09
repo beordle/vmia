@@ -17,7 +17,8 @@ int64_t kernel_execve(KernelTask *task, KernelFiles *files, const GuestMemory *m
     // A: prepared now, or taken back from B's park.
     if (!kernel_exec_prepared(task, &program)) {
         error = kernel_exec_copy(files, memory, args[0], args[1], args[2], &program.exec);
-        if (!error) error = kernel_program_prepare(files, task->process->machine, &program);
+        if (!error) error = host->prepare ? host->prepare(context, files, &program)
+                                          : kernel_program_prepare(files, task->process->machine, &program);
         if (!error && host->check) error = host->check(context, &program);
     }
     if (!error && kernel_vfork_active(task->process)) {

@@ -12,6 +12,7 @@
 // process.h), and the simulated camera.
 
 #include "checkpoint_channel.h"
+#include "darwin_display.h"
 #include "instance.h"
 #include "process.h"
 #include "rootfs.h"
@@ -60,7 +61,92 @@ static int fail(const char *format, ...) {
 
 // ---- The executable's roles -----------------------------------------------------------------------
 
+// Forward declaration for worker_path (used by boot-darwin and instance_run).
+static int worker_path(char worker[PATH_MAX], int unsandboxed);
+
+static int role_boot_darwin(int argc, char **argv) {
+    const char *rootfs = NULL;
+    const char *control = NULL;
+    const char *upper = NULL;
+    int unsandboxed = 0;
+    for (int i = 2; i < argc; ++i) {
+        if (!strcmp(argv[i], "--control") && i + 1 < argc) {
+            control = argv[++i];
+        } else if (!strcmp(argv[i], "--upper") && i + 1 < argc) {
+            upper = argv[++i];
+        } else if (!strcmp(argv[i], "--unsandboxed")) {
+            unsandboxed = 1;
+        } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+            fputs("usage: vmia boot-darwin ROOTFS [--upper DIR] [--control SOCKET] [--unsandboxed]\n", stdout);
+            return 0;
+        } else if (!rootfs && argv[i][0] != '-') {
+            rootfs = argv[i];
+        } else {
+            fprintf(stderr, "vmia: boot-darwin: unexpected argument '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+    if (!rootfs) {
+        fputs("usage: vmia boot-darwin ROOTFS [--upper DIR] [--control SOCKET] [--unsandboxed]\n", stderr);
+        return 2;
+    }
+    if (upper) setenv("ELFRUN_ROOT_UPPER", upper, 1);
+    if (!getenv("ELFRUN_GRAPHICS")) setenv("ELFRUN_GRAPHICS", "1", 0);
+    char worker[PATH_MAX];
+    int error = worker_path(worker, unsandboxed);
+    if (error) return fail("worker binary unavailable (%s)", strerror(error));
+    return instance_boot_darwin(worker, rootfs, control);
+}
+
+static int role_exec_darwin(int argc, char **argv) {
+    if (argc < 4 || !strcmp(argv[2], "-h") || !strcmp(argv[2], "--help")) {
+        fputs("usage: vmia exec-darwin CONTROL_SOCKET [--user UID:GID] COMMAND [ARGS...]\n", stderr);
+        return (argc >= 3 && (!strcmp(argv[2], "-h") || !strcmp(argv[2], "--help"))) ? 0 : 2;
+    }
+    const char *control = argv[2];
+    const char *user = "0:0";
+    int cmd_idx = 3;
+    if (cmd_idx + 1 < argc && !strcmp(argv[cmd_idx], "--user")) {
+        user = argv[cmd_idx + 1];
+        cmd_idx += 2;
+    }
+    if (cmd_idx >= argc) {
+        fputs("usage: vmia exec-darwin CONTROL_SOCKET [--user UID:GID] COMMAND [ARGS...]\n", stderr);
+        return 2;
+    }
+    WorkerStart start = {
+        .argv = {.items = (const char **)&argv[cmd_idx], .count = (size_t)(argc - cmd_idx)},
+        .user = user,
+        .allow_setuid = true,
+    };
+    char *record = NULL;
+    size_t size = 0;
+    if (worker_start_encode(&start, &record, &size)) return fail("cannot encode exec-darwin start record");
+    int streams[3] = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO};
+    int32_t status = 0;
+    int rc = instance_member(control, record, size, streams, NULL, -1, &status);
+    free(record);
+    if (rc) return rc;
+    return (status & 0x7f) ? 128 + (status & 0x7f) : ((status >> 8) & 0xff);
+}
+
 int instance_role(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "boot-darwin")) return role_boot_darwin(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "exec-darwin")) return role_exec_darwin(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "stop-darwin")) {
+        if (argc != 3) {
+            fputs("usage: vmia stop-darwin CONTROL_SOCKET\n", stderr);
+            return 2;
+        }
+        return instance_stop(argv[2]);
+    }
+    if (argc >= 2 && !strcmp(argv[1], "display")) {
+        if (argc != 3 || !strcmp(argv[2], "-h") || !strcmp(argv[2], "--help")) {
+            fputs("usage: vmia display CONTROL_SOCKET\n", stderr);
+            return argc == 3 ? 0 : 2;
+        }
+        return darwin_display_viewer(argv[2]);
+    }
     if (argc != 2 || strcmp(argv[1], WORKER_ROLE)) return -1;
     // Only a supervisor starts a worker (process.c), with its start record.
     char *bytes = NULL;

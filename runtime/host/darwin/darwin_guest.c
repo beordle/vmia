@@ -701,6 +701,13 @@ typedef struct DarwinExec {
     int ready;
 } DarwinExec;
 
+static int exec_prepare(void *context, KernelFiles *files, KernelProgram *program) {
+    (void)context;
+    return root.process.machine == GUEST_AARCH64
+               ? prepare_program(files, program)
+               : kernel_program_prepare(files, root.process.machine, program);
+}
+
 static int exec_check(void *context, const KernelProgram *program) {
     (void)context;
     return task.engine->check && task.engine->check(program) ? -LINUX_ENOEXEC : 0;
@@ -741,7 +748,7 @@ static int exec_replace(void *context, KernelTask *caller, KernelProgram *progra
 }
 
 static const KernelExecHost exec_host = {
-    .check = exec_check, .start_elsewhere = exec_elsewhere, .build = exec_build, .replace = exec_replace};
+    .prepare = exec_prepare, .check = exec_check, .start_elsewhere = exec_elsewhere, .build = exec_build, .replace = exec_replace};
 
 int64_t darwin_guest_execve(KernelTask *caller, const uint64_t args[6]) {
     DarwinExec exec = {.ready = -1};
@@ -791,7 +798,7 @@ static int mount_file_systems(void) {
     KernelMountPlan plan;
     KernelMountPlanDir dirs[ROOTFS_MOUNT_MAX];
     if (proxy_fs_open(task.mounts, task.broker, root.process.instance, darwin_io_hooks,
-                      given ? given->root_url : NULL, &plan, dirs))
+                      given ? given->root_url : NULL, &plan, dirs, &task.boot_code))
         return -1;
     if (plan.root_is_host) {
         task.devices = (KernelMount){.prefix = "/dev", .ops = &darwin_devices_ops}; // its fs: the root's mount

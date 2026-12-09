@@ -16,6 +16,7 @@
 #include "core/instance/process_table.h"
 #include "core/mm/mm.h"
 #include "core/net/identity.h"
+#include "core/net/unix_socket.h"
 #include "core/task/clock.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
@@ -114,15 +115,15 @@ static int64_t darwin_open(KernelTask *task, GuestSyscall *call, uint64_t guard)
         fd = kernel_files_openat(task->process->files, task->process->memory, call->args, flags);
     else {
         call->number = 56;
-        fd = linux_aarch64_syscall(task, call).value;
+        fd = kernel_darwin_linux_syscall(task, call).value;
     }
     if (fd >= 0 && lock_flags) {
         uint64_t op = ((lock_flags & DARWIN_O_EXLOCK) ? 2u : 1u) | (lock_nb ? 4u : 0u);
         GuestSyscall flock_call = {.number = 32, .args = {(uint64_t)fd, op}};
-        int64_t lerr = linux_aarch64_syscall(task, &flock_call).value;
+        int64_t lerr = kernel_darwin_linux_syscall(task, &flock_call).value;
         if (lerr < 0) {
             GuestSyscall close_call = {.number = 57, .args = {(uint64_t)fd}};
-            (void)linux_aarch64_syscall(task, &close_call);
+            (void)kernel_darwin_linux_syscall(task, &close_call);
             return lerr;
         }
     }
@@ -131,7 +132,7 @@ static int64_t darwin_open(KernelTask *task, GuestSyscall *call, uint64_t guard)
 
 static int64_t darwin_file_status(KernelTask *task, GuestSyscall *call) {
     call->number = 25;
-    int64_t common = linux_aarch64_syscall(task, call).value;
+    int64_t common = kernel_darwin_linux_syscall(task, call).value;
     if (common < 0) return common;
     uint64_t guest = (uint64_t)common & KOPEN_ACCMODE;
     for (size_t i = 0; i < sizeof(darwin_file_flags) / sizeof(darwin_file_flags[0]); ++i)
@@ -219,7 +220,7 @@ static int64_t darwin_resource_limit(KernelTask *task, GuestSyscall *call, int s
     if (resource >= sizeof(linux_resource) / sizeof(linux_resource[0])) return -LINUX_EINVAL;
     call->args[0] = linux_resource[resource];
     call->number = set ? 164 : 163;
-    int64_t result = linux_aarch64_syscall(task, call).value;
+    int64_t result = kernel_darwin_linux_syscall(task, call).value;
     if (result || set) return result;
     const GuestMemory *memory = task->process->memory;
     uint64_t limits[2];
@@ -923,7 +924,7 @@ static int64_t darwin_mmap(KernelTask *task, GuestSyscall *call) {
     call->args[3] = (flags & (DARWIN_MAP_SHARED | DARWIN_MAP_PRIVATE | DARWIN_MAP_FIXED)) |
                     ((flags & DARWIN_MAP_ANON) ? LINUX_MAP_ANONYMOUS : 0);
     call->number = 222;
-    int64_t result = linux_aarch64_syscall(task, call).value;
+    int64_t result = kernel_darwin_linux_syscall(task, call).value;
     call->number = 0;
     return result;
 }
@@ -2773,9 +2774,9 @@ static int darwin_mach_send_wait(KernelTask *task, const DarwinHost *darwin,
         result = darwin_mach_send_channel(task, darwin, port, header, body, length);
         if (result != -LINUX_EAGAIN) break;
         if (deadline >= 0 && kernel_clock_monotonic_ns() >= deadline) break;
-        darwin->unlock_before_wait();
+        kernel_darwin_wait_unlock(kernel_current, darwin);
         int woke = kernel_blocker_wait_interruptible(&blocker, deadline);
-        darwin->lock_after_wait();
+        kernel_darwin_wait_lock(kernel_current, darwin);
         if (woke) {
             result = woke == -LINUX_ETIMEDOUT ? MACH_SEND_TIMED_OUT : MACH_SEND_INTERRUPTED;
             break;
@@ -2995,9 +2996,9 @@ static int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
     int result;
     for (;;) {
         kernel_blocker_reset(&wait.blocker);
-        darwin->unlock_before_wait();
+        kernel_darwin_wait_unlock(kernel_current, darwin);
         int woke = kernel_blocker_wait_interruptible(&wait.blocker, wake_at);
-        darwin->lock_after_wait();
+        kernel_darwin_wait_lock(kernel_current, darwin);
         if (wait.result) { result = wait.result; break; }
         wake_at = darwin_mach_check_timers(task, darwin, port, deadline);
         ready = darwin_mach_ready_port(state, port);
@@ -3197,9 +3198,9 @@ static int darwin_semaphore_wait(const DarwinHost *darwin, DarwinPort *port, int
     DarwinSemaphoreWait **tail = &port->waiters;
     while (*tail) tail = &(*tail)->next;
     *tail = &wait;
-    darwin->unlock_before_wait();
+    kernel_darwin_wait_unlock(kernel_current, darwin);
     int status = kernel_blocker_wait_interruptible(&wait.blocker, deadline);
-    darwin->lock_after_wait();
+    kernel_darwin_wait_lock(kernel_current, darwin);
     if (wait.result < 0) {
         DarwinSemaphoreWait **entry = &port->waiters;
         while (*entry != &wait) entry = &(*entry)->next;
@@ -3246,9 +3247,9 @@ static int64_t darwin_identitysvc(const DarwinHost *darwin, const uint64_t args[
         if (!darwin->unlock_before_wait || !darwin->lock_after_wait) return -LINUX_EOPNOTSUPP;
         KernelThreadBlocker blocker;
         kernel_blocker_init(&blocker);
-        darwin->unlock_before_wait();
+        kernel_darwin_wait_unlock(kernel_current, darwin);
         int status = kernel_blocker_wait_interruptible(&blocker, -1);
-        darwin->lock_after_wait();
+        kernel_darwin_wait_lock(kernel_current, darwin);
         kernel_blocker_destroy(&blocker);
         return status < 0 ? status : -LINUX_EINTR;
     }
@@ -4277,7 +4278,7 @@ static int darwin_vm_status(const GuestMemory *memory, uint64_t address, DarwinM
 static int darwin_vm_no_inherit(KernelTask *task, uint64_t address, uint64_t size,
                                unsigned restrictions) {
     GuestSyscall advice = {.number = 233, .args = {address, size, LINUX_MADV_DONTFORK}};
-    if (linux_aarch64_syscall(task, &advice).value) return DARWIN_KERN_NOT_SUPPORTED;
+    if (kernel_darwin_linux_syscall(task, &advice).value) return DARWIN_KERN_NOT_SUPPORTED;
     return mm_record_restrict(task->process->memory, address, size, GUEST_DONTFORK | restrictions)
         ? DARWIN_KERN_NO_SPACE : DARWIN_KERN_SUCCESS;
 }
@@ -4331,7 +4332,7 @@ static int darwin_map_anonymous(KernelTask *task, const DarwinHost *darwin,
             return DARWIN_KERN_INVALID_ADDRESS;
         GuestSyscall map = {.number = 222, .args = {request->address, size, request->protection,
                                     2 | DARWIN_MAP_FIXED | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
-        int64_t mapped = linux_aarch64_syscall(task, &map).value;
+        int64_t mapped = kernel_darwin_linux_syscall(task, &map).value;
         if (mapped < 0) return DARWIN_KERN_NO_SPACE;
         unsigned restrictions = (request->maximum & 4u) ? 0 : GUEST_NO_EXEC;
         if (!request->maximum) restrictions |= GUEST_NO_ACCESS;
@@ -4356,7 +4357,7 @@ static int darwin_map_anonymous(KernelTask *task, const DarwinHost *darwin,
         } else {
             GuestSyscall map = {.number = 222, .args = {request->address, size, request->protection,
                                         2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
-            mapped = linux_aarch64_syscall(task, &map).value;
+            mapped = kernel_darwin_linux_syscall(task, &map).value;
         }
         if (mapped < 0) return DARWIN_KERN_NO_SPACE;
         unsigned restrictions = request->maximum == DARWIN_PROT_DEFAULT ? GUEST_NO_EXEC : 0;
@@ -4379,7 +4380,7 @@ static int darwin_map_anonymous(KernelTask *task, const DarwinHost *darwin,
         // With a hint, a host can return a different address without replacing any mapping.
         GuestSyscall map = {.number = 222, .args = {address, size, 0,
                                                   2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
-        int64_t mapped = linux_aarch64_syscall(task, &map).value;
+        int64_t mapped = kernel_darwin_linux_syscall(task, &map).value;
         if (mapped < 0) return DARWIN_KERN_NO_SPACE;
         if (!flags && (uint64_t)mapped != address) {
             darwin_mach_unmap(task, (uint64_t)mapped, size);
@@ -4424,7 +4425,7 @@ static int darwin_map_named(KernelTask *task, const DarwinHost *darwin,
     int64_t mapped = -1;
     if (request->copy) {
         GuestSyscall call = {.number = 222, .args = {0, size, prot ? prot : 3, 2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
-        mapped = linux_aarch64_syscall(task, &call).value;
+        mapped = kernel_darwin_linux_syscall(task, &call).value;
         if (mapped >= 0) {
             void *view = host_memory_map(handle, request->offset + size);
             int cerr = !view || guest_copy_out(task->process->memory, (uint64_t)mapped,
@@ -4601,7 +4602,7 @@ static int darwin_memory_entry_rpc(KernelTask *task, const DarwinHost *darwin,
     uint64_t size = (request.size + page - 1) & ~(page - 1);
     GuestSyscall call = {.number = 222, .args = {request.address, size, request.protection,
                                                 1 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
-    int64_t mapped = linux_aarch64_syscall(task, &call).value;
+    int64_t mapped = kernel_darwin_linux_syscall(task, &call).value;
     if (mapped >= 0) {
         reply.result = darwin->map_memory_entry(entry->endpoint, (uint64_t)mapped, size, request.offset,
                                                 request.protection, request.maximum);
@@ -4675,7 +4676,7 @@ static int darwin_shared_remap(KernelTask *task, const DarwinHost *darwin,
     // Reserve an address through the VMIA allocator, then record the alias with the same object and offset.
     GuestSyscall map = {.number = 222, .args = {request->target, size, protection,
                                               2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
-    int64_t target = linux_aarch64_syscall(task, &map).value;
+    int64_t target = kernel_darwin_linux_syscall(task, &map).value;
     if (target < 0) return DARWIN_KERN_NO_SPACE;
     unsigned permissions = from.permissions & (GUEST_READ | GUEST_WRITE | GUEST_ANONYMOUS | GUEST_SHARED |
                                                 GUEST_SHARED_NO_WRITE | GUEST_NO_EXEC);
@@ -4801,7 +4802,7 @@ static int darwin_display_reply(KernelTask *task, const DarwinHost *darwin,
                 if (descriptor.size) {
                     size_t length = (descriptor.size + memory->page_size - 1) & ~(memory->page_size - 1);
                     GuestSyscall map = {.number = 222, .args = {0, length, 3, 2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
-                    int64_t base = linux_aarch64_syscall(task, &map).value;
+                    int64_t base = kernel_darwin_linux_syscall(task, &map).value;
                     if (base < 0) { result = DARWIN_KERN_NO_SPACE; break; }
                     mappings[mapped].address = (uint64_t)base;
                     mappings[mapped++].size = length;
@@ -4925,7 +4926,7 @@ static uint64_t darwin_remap_host_pointer(KernelTask *task, const DarwinHost *da
     uint64_t page_mask = memory->page_size - 1;
     uint64_t aligned_size = (region_size + page_mask) & ~page_mask;
     GuestSyscall map = {.number = 222, .args = {0, aligned_size, 3, 2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
-    int64_t target = linux_aarch64_syscall(task, &map).value;
+    int64_t target = kernel_darwin_linux_syscall(task, &map).value;
     if (target < 0) return host_addr;
     uint32_t max_prot = 0;
     if (darwin->remap_host_into_guest(memory, (uint64_t)target, region_base, aligned_size, &max_prot)) {
@@ -5050,7 +5051,7 @@ static int darwin_display_rpc(KernelTask *task, const DarwinHost *darwin,
                     uint64_t host_base = map_reply.address - page_off;
                     uint64_t aligned_size = (page_off + map_reply.size + page_mask) & ~page_mask;
                     GuestSyscall map = {.number = 222, .args = {0, aligned_size, 3, 2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
-                    int64_t target = linux_aarch64_syscall(task, &map).value;
+                    int64_t target = kernel_darwin_linux_syscall(task, &map).value;
                     uint32_t max_prot = 0;
                     if (target >= 0 &&
                         !darwin->remap_host_into_guest(memory, (uint64_t)target, host_base, aligned_size, &max_prot)) {
@@ -5994,7 +5995,7 @@ static int darwin_iokit_property_rpc(KernelTask *task, uint64_t address, uint32_
         reply.buffer_size = size;
     } else {
         GuestSyscall map = {.number = 222, .args = {0, size, 3, 2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
-        int64_t base = linux_aarch64_syscall(task, &map).value;
+        int64_t base = kernel_darwin_linux_syscall(task, &map).value;
         if (base < 0)
             return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NO_MEMORY, NULL, 0);
         mapping = (uint64_t)base;
@@ -6466,7 +6467,7 @@ static int darwin_mach_vm_rpc(KernelTask *task, uint64_t send_address,
         uint32_t rc = 0;
         if (!set_max && sz) {
             GuestSyscall call = {.number = 226, .args = {addr, sz, prot & 7u}};
-            if (linux_aarch64_syscall(task, &call).value < 0) rc = DARWIN_KERN_INVALID_ADDRESS;
+            if (kernel_darwin_linux_syscall(task, &call).value < 0) rc = DARWIN_KERN_INVALID_ADDRESS;
         }
         if (capacity < sizeof(DarwinMachStatusReply)) return MACH_RECEIVE_TOO_LARGE;
         DarwinMachStatusReply r = {.header = {.bits = MACH_MOVE_SEND_ONCE << 8, .size = offsetof(DarwinMachStatusReply, trailer_type),
@@ -6686,7 +6687,7 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
 static int64_t darwin_mach_unmap(KernelTask *task, uint64_t start, uint64_t size) {
     if (!size) return 0;
     GuestSyscall call = {.number = 215, .args = {start, size}};
-    return linux_aarch64_syscall(task, &call).value;
+    return kernel_darwin_linux_syscall(task, &call).value;
 }
 
 static int darwin_iokit_port_mod_refs(KernelTask *task, const DarwinHost *darwin,
@@ -6756,9 +6757,9 @@ static int64_t darwin_mutex_wait_or_drop(KernelTask *task, const DarwinHost *dar
     DarwinMutexWait **tail = &queue->waiters;
     while (*tail) tail = &(*tail)->next;
     *tail = &wait;
-    darwin->unlock_before_wait();
+    kernel_darwin_wait_unlock(kernel_current, darwin);
     int status = kernel_blocker_wait_interruptible(&wait.blocker, -1);
-    darwin->lock_after_wait();
+    kernel_darwin_wait_lock(kernel_current, darwin);
     if (!wait.result) {
         DarwinMutexWait **entry = &queue->waiters;
         while (*entry != &wait) entry = &(*entry)->next;
@@ -6824,9 +6825,9 @@ static int64_t darwin_cond_wait(KernelTask *task, const DarwinHost *darwin, cons
     DarwinCondWait **tail = &queue->waiters;
     while (*tail) tail = &(*tail)->next;
     *tail = &wait;
-    darwin->unlock_before_wait();
+    kernel_darwin_wait_unlock(kernel_current, darwin);
     int status = kernel_blocker_wait_interruptible(&wait.blocker, deadline);
-    darwin->lock_after_wait();
+    kernel_darwin_wait_lock(kernel_current, darwin);
     if (!wait.signaled) {
         DarwinCondWait **entry = &queue->waiters;
         while (*entry && *entry != &wait) entry = &(*entry)->next;
@@ -6901,7 +6902,7 @@ static int64_t darwin_ulock(KernelTask *task, const DarwinHost *darwin,
         // ulock_wait always returns 0 (no remaining-waiter count), so waking only one
         // waiter on UL_UNFAIR_LOCK can strand other waiters without the contended bit.
         call.args[2] = (opcode == 2 || (operation & 0x300u)) ? INT32_MAX : 1;
-        int64_t result = linux_aarch64_syscall(task, &call).value;
+        int64_t result = kernel_darwin_linux_syscall(task, &call).value;
         return result == 0 ? -LINUX_ENOENT : (result < 0 ? result : 0);
     }
     if (args[3]) {
@@ -6916,7 +6917,7 @@ static int64_t darwin_ulock(KernelTask *task, const DarwinHost *darwin,
     }
     call.args[1] |= KERNEL_FUTEX_WAIT;
     call.args[2] = (uint32_t)args[2];
-    int64_t result = linux_aarch64_syscall(task, &call).value;
+    int64_t result = kernel_darwin_linux_syscall(task, &call).value;
     return result == -LINUX_EAGAIN ? 0 : result;
 }
 
@@ -6948,7 +6949,7 @@ static int darwin_mach_vm(KernelTask *task, int64_t number, const uint64_t args[
                 return DARWIN_KERN_INVALID_ADDRESS;
             call = (GuestSyscall){.number = 222, .args = {address, length, protection,
                                   2 | DARWIN_MAP_FIXED | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
-            int64_t mapped = linux_aarch64_syscall(task, &call).value;
+            int64_t mapped = kernel_darwin_linux_syscall(task, &call).value;
             return mapped < 0 ? DARWIN_KERN_NO_SPACE : DARWIN_KERN_SUCCESS;
         }
         if ((flags & ~allowed_flags) != DARWIN_VM_FLAGS_ANYWHERE)
@@ -6959,7 +6960,7 @@ static int darwin_mach_vm(KernelTask *task, int64_t number, const uint64_t args[
         uint64_t hint = flags & DARWIN_VM_FLAGS_RANDOM_ADDR ? 0 : address & ~alignment_mask;
         call = (GuestSyscall){.number = 222,
                               .args = {hint, reservation, protection, 2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
-        int64_t mapped = linux_aarch64_syscall(task, &call).value;
+        int64_t mapped = kernel_darwin_linux_syscall(task, &call).value;
         if (mapped < 0) return DARWIN_KERN_NO_SPACE;
         const uint64_t start = (uint64_t)mapped;
         address = (start + alignment_mask) & ~alignment_mask;
@@ -6984,7 +6985,7 @@ static int darwin_mach_vm(KernelTask *task, int64_t number, const uint64_t args[
     if (args[2] > UINT64_MAX - prefix) return DARWIN_KERN_INVALID_ADDRESS;
     call = (GuestSyscall){.number = number == -12 ? 215 : 226,
                           .args = {args[1] - prefix, args[2] + prefix, args[4]}};
-    int64_t result = linux_aarch64_syscall(task, &call).value;
+    int64_t result = kernel_darwin_linux_syscall(task, &call).value;
     if (result == 0) return DARWIN_KERN_SUCCESS;
     return result == -LINUX_EACCES ? DARWIN_KERN_PROTECTION_FAILURE : DARWIN_KERN_INVALID_ADDRESS;
 }
@@ -7165,7 +7166,7 @@ int kernel_darwin_spawn_apply(KernelTask *task, const DarwinSpawnRequest *reques
         kernel_signal_swap_mask(task, darwin_signal_mask(request->signal_mask, 0));
     if (request->flags & DARWIN_SPAWN_SETPGROUP) {
         GuestSyscall pg = {.number = 154, .args = {0, (uint64_t)(int64_t)request->pgroup}};
-        linux_aarch64_syscall(task, &pg);
+        kernel_darwin_linux_syscall(task, &pg);
     }
     if (request->audit_session >= 100000) {
         DarwinAuditInfo info = darwin_audit_info(task);
@@ -7641,7 +7642,11 @@ static int64_t darwin_spawn(KernelTask *task, const DarwinHost *darwin, const ui
             }
         }
     }
+    DarwinAbiState *spawn_state = &task->process->darwin;
+    int spawn_relock = spawn_state->abi_lock_ready;
+    if (spawn_relock) kernel_mutex_unlock(&spawn_state->abi_lock);
     int64_t result = darwin->spawn(task, &request);
+    if (spawn_relock) kernel_mutex_lock(&spawn_state->abi_lock);
     free(request.files);
     if (result <= 0) return result;
     int32_t pid = (int32_t)result;
@@ -8252,17 +8257,17 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
     case 97: // socket
         call.number = 198;
         call.args[0] = (uint64_t)(int64_t)darwin_sock_domain((int)args[0]);
-        return linux_aarch64_syscall(task, &call).value;
+        return kernel_darwin_linux_syscall(task, &call).value;
     case 135: // socketpair
         call.number = 199;
         call.args[0] = (uint64_t)(int64_t)darwin_sock_domain((int)args[0]);
-        return linux_aarch64_syscall(task, &call).value;
+        return kernel_darwin_linux_syscall(task, &call).value;
     case 106: // listen
         call.number = 201;
-        return linux_aarch64_syscall(task, &call).value;
+        return kernel_darwin_linux_syscall(task, &call).value;
     case 134: // shutdown
         call.number = 210;
-        return linux_aarch64_syscall(task, &call).value;
+        return kernel_darwin_linux_syscall(task, &call).value;
     case 105: case 118: { // setsockopt, getsockopt
         int level = (int)args[1], opt = (int)args[2];
         if (level == 0xffff) { // Darwin SOL_SOCKET -> Linux SOL_SOCKET (1)
@@ -8291,31 +8296,46 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
         call.number = number == 105 ? 208 : 209;
         call.args[1] = (uint64_t)(int64_t)level;
         call.args[2] = (uint64_t)(int64_t)opt;
-        return linux_aarch64_syscall(task, &call).value;
+        return kernel_darwin_linux_syscall(task, &call).value;
     }
     case 104: case 98: case 409: case 133: case 413: { // bind, connect[_nocancel], sendto[_nocancel]
         int is_sendto = number == 133 || number == 413;
         uint64_t addr_arg = is_sendto ? args[4] : args[1];
         uint32_t addr_len = is_sendto ? (uint32_t)args[5] : (uint32_t)args[2];
-        if (is_sendto) call.args[3] = (uint64_t)(int64_t)darwin_sock_flags((int)args[3]);
+        int unix_dgram_noblock = 0;
+        if (is_sendto) {
+            call.args[3] = (uint64_t)(int64_t)darwin_sock_flags((int)args[3]);
+            // On XNU, AF_UNIX SOCK_DGRAM sendto() never blocks on a full peer buffer (e.g. /var/run/syslog);
+            // it immediately returns ENOBUFS instead of parking the sender (which can self-deadlock launchd).
+            if (!(call.args[3] & 0x40u) && task->process->files && task->process->files->table) {
+                GuestFileDescription *fd_desc = guest_fd_file(task->process->files->table, (int)args[0]);
+                if (fd_desc && kernel_unix_is_dgram(guest_file_resource(fd_desc))) {
+                    call.args[3] |= 0x40u; // LINUX_MSG_DONTWAIT
+                    unix_dgram_noblock = 1;
+                }
+            }
+        }
         call.number = number == 104 ? 200 : is_sendto ? 206 : 203;
-        if (!addr_arg || !addr_len) return linux_aarch64_syscall(task, &call).value;
+        if (!addr_arg || !addr_len) {
+            int64_t ret = kernel_darwin_linux_syscall(task, &call).value;
+            return (unix_dgram_noblock && ret == -LINUX_EAGAIN) ? -LINUX_ENOBUFS : ret;
+        }
         if (addr_len > 256) return -LINUX_EINVAL;
         uint8_t buf[256];
         if (guest_copy_in(memory, addr_arg, buf, addr_len)) return -LINUX_EFAULT;
         int err = darwin_sockaddr_to_linux(buf, addr_len);
         if (err) return err;
         GuestSyscall map = {.number = 222, .args = {0, 4096, 3, 2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
-        int64_t scratch = linux_aarch64_syscall(task, &map).value;
+        int64_t scratch = kernel_darwin_linux_syscall(task, &map).value;
         if (scratch < 0) return scratch;
         int64_t ret = guest_copy_out(memory, (uint64_t)scratch, buf, addr_len) ? -LINUX_EFAULT : 0;
         if (!ret) {
             if (is_sendto) call.args[4] = (uint64_t)scratch;
             else call.args[1] = (uint64_t)scratch;
-            ret = linux_aarch64_syscall(task, &call).value;
+            ret = kernel_darwin_linux_syscall(task, &call).value;
         }
         darwin_mach_unmap(task, (uint64_t)scratch, 4096);
-        return ret;
+        return (unix_dgram_noblock && ret == -LINUX_EAGAIN) ? -LINUX_ENOBUFS : ret;
     }
     case 30: case 404: case 31: case 32: case 29: case 403: { // accept[_nocancel], getpeername, getsockname, recvfrom[_nocancel]
         int is_recv = number == 29 || number == 403;
@@ -8323,7 +8343,7 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
         uint64_t len_arg = is_recv ? args[5] : args[2];
         if (is_recv) call.args[3] = (uint64_t)(int64_t)darwin_sock_flags((int)args[3]);
         call.number = (number == 30 || number == 404) ? 202 : number == 31 ? 205 : number == 32 ? 204 : 207;
-        int64_t ret = linux_aarch64_syscall(task, &call).value;
+        int64_t ret = kernel_darwin_linux_syscall(task, &call).value;
         if (ret >= 0 && addr_arg && len_arg) {
             uint32_t out_len = 0;
             if (!guest_copy_in(memory, len_arg, &out_len, sizeof(out_len)) && out_len >= 2 && out_len <= 256) {
@@ -8358,7 +8378,7 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
         if (guest_copy_in(memory, args[1], &dm, sizeof(dm))) return -LINUX_EFAULT;
         if (dm.iovlen < 0) return -LINUX_EINVAL;
         GuestSyscall map = {.number = 222, .args = {0, 4096, 3, 2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
-        int64_t scratch = linux_aarch64_syscall(task, &map).value;
+        int64_t scratch = kernel_darwin_linux_syscall(task, &map).value;
         if (scratch < 0) return scratch;
         LinuxMsghdr lm = {
             .name = dm.name, .namelen = dm.namelen,
@@ -8381,7 +8401,7 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
             call.number = is_send ? 211 : 212;
             call.args[1] = (uint64_t)scratch;
             call.args[2] = (uint64_t)(int64_t)darwin_sock_flags((int)args[2]);
-            ret = linux_aarch64_syscall(task, &call).value;
+            ret = kernel_darwin_linux_syscall(task, &call).value;
             if (!is_send && ret >= 0 && !guest_copy_in(memory, (uint64_t)scratch, &lm, sizeof(lm))) {
                 dm.namelen = lm.namelen;
                 dm.controllen = (uint32_t)lm.controllen;
@@ -8405,12 +8425,63 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
     }
 }
 
+static void darwin_abi_lock_ensure(DarwinAbiState *state) {
+    if (!state->abi_lock_ready) {
+        kernel_mutex_init_fair(&state->abi_lock);
+        state->abi_lock_ready = 1;
+    }
+}
+
+void kernel_darwin_abi_lock(KernelProcess *process) {
+    DarwinAbiState *state = &process->darwin;
+    darwin_abi_lock_ensure(state);
+    kernel_mutex_lock(&state->abi_lock);
+}
+
+int kernel_darwin_abi_trylock(KernelProcess *process) {
+    DarwinAbiState *state = &process->darwin;
+    if (!state->abi_lock_ready) return 0;
+    return kernel_mutex_trylock(&state->abi_lock);
+}
+
+void kernel_darwin_abi_unlock(KernelProcess *process) {
+    DarwinAbiState *state = &process->darwin;
+    if (state->abi_lock_ready) kernel_mutex_unlock(&state->abi_lock);
+}
+
+void kernel_darwin_wait_unlock(KernelTask *task, const DarwinHost *darwin) {
+    DarwinAbiState *state = &task->process->darwin;
+    if (state->abi_lock_ready) kernel_mutex_unlock(&state->abi_lock);
+    if (darwin && darwin->unlock_before_wait) darwin->unlock_before_wait();
+}
+
+void kernel_darwin_wait_lock(KernelTask *task, const DarwinHost *darwin) {
+    if (darwin && darwin->lock_after_wait) darwin->lock_after_wait();
+    DarwinAbiState *state = &task->process->darwin;
+    if (state->abi_lock_ready) kernel_mutex_lock(&state->abi_lock);
+}
+
+GuestSyscallResult kernel_darwin_linux_syscall(KernelTask *task, const GuestSyscall *call) {
+    DarwinAbiState *state = &task->process->darwin;
+    int relock = state->abi_lock_ready;
+    if (relock) kernel_mutex_unlock(&state->abi_lock);
+    GuestSyscallResult r = linux_aarch64_syscall(task, call);
+    kernel_lock_release(task);
+    if (relock) {
+        darwin_abi_lock_ensure(state);
+        kernel_mutex_lock(&state->abi_lock);
+    }
+    return r;
+}
+
 GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
                                         const DarwinHost *darwin,
                                         int64_t number, const uint64_t args[8], uint64_t *tls,
                                         uint64_t *second_result, DarwinThreadStart *continuation) {
     const GuestMemory *memory = task->process->memory;
     DarwinAbiState *state = &task->process->darwin;
+    darwin_abi_lock_ensure(state);
+    kernel_mutex_lock(&state->abi_lock);
     GuestSyscall call = {0};
     memcpy(call.args, args, sizeof(call.args));
     GuestSyscallResult result = {.value = -LINUX_ENOSYS};
@@ -8569,7 +8640,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
             result.value = -LINUX_EPERM;
         else {
             call.number = number == 4 || number == 397 ? 64 : number == 121 || number == 412 ? 66 : 68;
-            result = linux_aarch64_syscall(task, &call);
+            result = kernel_darwin_linux_syscall(task, &call);
             call.number = 0;
             if (result.value > 0 && !result.exited) {
                 darwin_charge_write(task, darwin, (int)args[0], (uint64_t)result.value);
@@ -8605,8 +8676,10 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         }
         break;
     case 111: case 410: // sigsuspend takes a mask value
+        kernel_darwin_wait_unlock(task, darwin);
         result.value = kernel_sigsuspend_mask(task, darwin_signal_mask((uint32_t)args[0], 0));
         kernel_signal_wait_mask_end(task, 0);
+        kernel_darwin_wait_lock(task, darwin);
         break;
     case 5: case 398:                          // open, open_nocancel
         call.args[3] = call.args[2];
@@ -8658,7 +8731,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         call.args[2] = args[3];
         call.args[3] = args[4];
         call.number = number == 485 ? 64 : number == 486 ? 68 : 66;
-        result = linux_aarch64_syscall(task, &call);
+        result = kernel_darwin_linux_syscall(task, &call);
         call.number = 0;
         if (result.value > 0 && !result.exited)
             darwin_charge_write(task, darwin, (int)args[0], (uint64_t)result.value);
@@ -8801,12 +8874,12 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         break;
     case 34: { // chflags
         GuestSyscall open_call = {.number = 56, .args = {(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], 04000 /* O_NONBLOCK */, 0}};
-        int64_t fd = linux_aarch64_syscall(task, &open_call).value;
+        int64_t fd = kernel_darwin_linux_syscall(task, &open_call).value;
         if (fd < 0) result.value = fd;
         else {
             result.value = darwin_fchflags(task, (int)fd, (uint32_t)args[1]);
             GuestSyscall close_call = {.number = 57, .args = {(uint64_t)fd}};
-            (void)linux_aarch64_syscall(task, &close_call);
+            (void)kernel_darwin_linux_syscall(task, &close_call);
         }
         break;
     }
@@ -9166,7 +9239,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         // Its stack is part of the program's address space and can still hold pthread metadata.
         if (thread->self_port && args[0] && args[1]) {
             GuestSyscall unmap = {.number = 215, .args = {args[0], args[1]}};
-            linux_aarch64_syscall(task, &unmap);
+            kernel_darwin_linux_syscall(task, &unmap);
         }
         uint64_t signal[8] = {args[3]};
         if (args[3]) darwin_semaphore_trap(darwin, state, -33, signal);
@@ -9226,7 +9299,8 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         break;
     default: break;
     }
-    if (call.number) result = linux_aarch64_syscall(task, &call);
+    if (call.number) result = kernel_darwin_linux_syscall(task, &call);
+    kernel_mutex_unlock(&state->abi_lock);
     return result;
 }
 
@@ -9275,6 +9349,8 @@ void kernel_darwin_fork(DarwinAbiState *state) {
     state->storage_folders = storage_folders;
     state->platform_code = platform_code;
     state->shared_cache_base = shared_cache_base;
+    kernel_mutex_init_fair(&state->abi_lock);
+    state->abi_lock_ready = 1;
 }
 
 void kernel_darwin_set_platform_code(KernelProcess *process, enum DarwinPlatformCode code) {
@@ -9287,6 +9363,8 @@ void kernel_darwin_set_platform_code(KernelProcess *process, enum DarwinPlatform
 }
 
 void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int preserve_registered) {
+    KernelMutex saved_lock = state->abi_lock;
+    int saved_ready = state->abi_lock_ready;
     uint32_t handles[3] = {0};
     DarwinBootstrapPort bootstrap = preserve_registered ? state->bootstrap : (DarwinBootstrapPort){0};
     uint32_t access = preserve_registered ? state->task_access_channel : 0;
@@ -9305,4 +9383,6 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int pr
     darwin_restore_registered(state, state->channels, handles);
     state->bootstrap = bootstrap;
     state->task_access_channel = access;
+    state->abi_lock = saved_lock;
+    state->abi_lock_ready = saved_ready;
 }

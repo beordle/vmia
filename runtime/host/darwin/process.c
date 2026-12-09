@@ -97,8 +97,17 @@ int worker_spawn(pid_t *pid, const char *worker, int broker, int lifetime, int s
             error = posix_spawn_file_actions_adddup2(&actions, copy, target);
         }
     }
-    // Everything the worker runs with is in its start record: no environment.
-    char *argv[] = {(char *)worker, WORKER_ROLE, NULL}, *environment[] = {NULL};
+    // Everything the worker runs with is in its start record; only optional Darwin/diagnostic flags pass through.
+    char *argv[] = {(char *)worker, WORKER_ROLE, NULL};
+    char *environment[8];
+    char oslog_env[256];
+    size_t envc = 0;
+    if (getenv("ELFRUN_GRAPHICS")) environment[envc++] = "ELFRUN_GRAPHICS=1";
+    if (getenv("ELFRUN_TRACE_PROC")) environment[envc++] = "ELFRUN_TRACE_PROC=1";
+    const char *oslog = getenv("ELFRUN_OSLOG_STDERR");
+    if (oslog && *oslog && snprintf(oslog_env, sizeof(oslog_env), "ELFRUN_OSLOG_STDERR=%s", oslog) < (int)sizeof(oslog_env))
+        environment[envc++] = oslog_env;
+    environment[envc] = NULL;
     if (!error) error = posix_spawn(pid, worker, &actions, &attributes, argv, environment);
     if (cache_read_fd >= 0) close(cache_read_fd);
     if (cache_write_fd >= 0) close(cache_write_fd);

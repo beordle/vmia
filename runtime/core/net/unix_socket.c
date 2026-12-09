@@ -143,6 +143,12 @@ int kernel_unix_file(const GuestFdResource *resource, uint32_t *ref, unsigned *o
     return 1;
 }
 
+int kernel_unix_is_dgram(const GuestFdResource *resource) {
+    if (!resource || resource->ops != &unix_file_ops) return 0;
+    const UnixFile *file = resource->metadata;
+    return file->type == KERNEL_UNIX_DGRAM;
+}
+
 int kernel_unix_file_adopt(KernelUnix *view, uint32_t ref, unsigned open_flags, GuestFdResource *out) {
     return make_file(view, ref, open_flags, out);
 }

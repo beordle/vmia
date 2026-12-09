@@ -3,6 +3,7 @@
 
 #include "core/guest.h"
 #include "core/host.h"
+#include "core/host_sync.h"
 #include "core/instance/process_table.h"
 #include "abi/darwin/bootstrap.h"
 #include "abi/darwin/cache.h"
@@ -229,8 +230,16 @@ typedef struct {
     uint32_t port_slots;
     DarwinPort *port_pages[DARWIN_PORT_PAGES]; // Stable slots while files, messages and waiters refer to them.
     DarwinWorkqueue workqueue;
+    KernelMutex abi_lock;
+    int abi_lock_ready;
 } DarwinAbiState;
 
+void kernel_darwin_abi_lock(struct KernelProcess *process);
+int kernel_darwin_abi_trylock(struct KernelProcess *process);
+void kernel_darwin_abi_unlock(struct KernelProcess *process);
+void kernel_darwin_wait_unlock(struct KernelTask *task, const DarwinHost *darwin);
+void kernel_darwin_wait_lock(struct KernelTask *task, const DarwinHost *darwin);
+GuestSyscallResult kernel_darwin_linux_syscall(struct KernelTask *task, const GuestSyscall *call);
 GuestSyscallResult kernel_darwin_syscall(struct KernelTask *task,
                                         const DarwinHost *darwin,
                                         int64_t number, const uint64_t args[8], uint64_t *tls,
