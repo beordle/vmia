@@ -241,7 +241,7 @@ static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
     KernelStat status;
     int error = fs_stat(opaque, ROOT_NODE, "", 0, &status);
     if (error) return error;
-    strcpy(out->kind, "darwin-dir");
+    strcpy(out->kind, "dir");
     snprintf(out->identity, sizeof(out->identity), "%llu:%llu",
              (unsigned long long)status.dev, (unsigned long long)status.ino);
     out->rebind = (fs->flags & ROOTFS_SCRATCH) != 0;

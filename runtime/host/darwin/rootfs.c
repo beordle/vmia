@@ -95,17 +95,6 @@ static int add_mount(Rootfs *fs, const char *host, const char *guest, unsigned f
     return 0;
 }
 
-// A /tmp of the launcher's own: the host directory stays private, while every guest UID can use it.
-static int make_scratch(Rootfs *fs, char *guest_tmp, size_t capacity) {
-    strcpy(fs->scratch, "/private/tmp/vmia-tmp.XXXXXX");
-    if (!mkdtemp(fs->scratch)) {
-        fs->scratch[0] = 0;
-        return errno;
-    }
-    snprintf(guest_tmp, capacity, "%s/tmp", fs->scratch);
-    return mkdir(guest_tmp, 0700) || chmod(guest_tmp, 01777) ? errno : 0;
-}
-
 int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_directory) {
     *fs = (Rootfs){0};
     if (!config->count || config->count >= ROOTFS_MOUNT_MAX || strcmp(config->mounts[0].guest, "/") ||
@@ -113,15 +102,12 @@ int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_dire
         errno = EINVAL;
         return -1;
     }
-    // /tmp is the guest's own unless a host directory is there.
-    int tmp = 1;
+    // Mount an explicit scratch /tmp only when the caller asks for one on a host-directory root.
+    // Otherwise core/fs/mount_plan.c matches Linux and Windows: pack/empty roots get builtin tmpfs
+    // at /tmp, and host-directory roots use their own /tmp.
+    int tmp = scratch_directory && *scratch_directory && !(config->mounts[0].flags & (ROOTFS_PACK | ROOTFS_EMPTY));
     for (unsigned i = 0; i < config->count; ++i) tmp &= strcmp(config->mounts[i].guest, "/tmp") != 0;
-    char guest_tmp[sizeof(fs->scratch) + sizeof("/tmp")];
     int error = 0;
-    if (tmp && (!scratch_directory || !*scratch_directory)) {
-        error = make_scratch(fs, guest_tmp, sizeof(guest_tmp));
-        scratch_directory = guest_tmp;
-    }
     for (unsigned i = 0; !error && i < config->count; ++i) {
         unsigned flags = config->mounts[i].flags;
         // An upper layer goes over the mount before it, at its place.

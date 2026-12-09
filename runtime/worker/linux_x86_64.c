@@ -2466,13 +2466,6 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
     if (guest_cpu_host(LINUX_GUEST_MACHINE, &host)) fail("cannot read the host CPU's features");
     MmSpace space = linux_memory_view(&self->space);
     int lazy_mode = worker.spec && worker.spec->restore_lazy;
-    KernelSnapshotRestore restore = {
-        .process = &self->process, .files = &self->kernel_files, .memory = &space, .proc = &worker.mounts.vfs.proc,
-        .epolls = host_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host,
-        .translator = &LINUX_ISA_TRANSLATOR,
-        .host_kinds = host_file_snapshot_kinds,
-        .host_kind_count = sizeof(host_file_snapshot_kinds) / sizeof(host_file_snapshot_kinds[0]),
-        .remap = remap, .thread = restore_thread, .host = self};
 
     // Probe for multi-process SNAPSHOT_SESSION before loading any guest memory.
     SnapshotSessionSource *sess_src = calloc(1, sizeof(*sess_src));
@@ -2510,7 +2503,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
     KernelSnapshotRestore restore = {
         .process = &self->process, .files = &self->kernel_files, .memory = &space, .proc = &worker.mounts.vfs.proc,
         .epolls = host_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host,
-        .translator = &x86_isa_translator,
+        .translator = &LINUX_ISA_TRANSLATOR,
         .host_kinds = host_file_snapshot_kinds,
         .host_kind_count = sizeof(host_file_snapshot_kinds) / sizeof(host_file_snapshot_kinds[0]),
         .remap = remap, .thread = restore_thread, .host = self,
@@ -2597,7 +2590,12 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
         free(sess_src);
         if (!error) {
             worker.cpu = restore.cpu;
-            x86_insn_policy_set_cpu(policy, &worker.cpu, &restore.isa);
+#if defined(__aarch64__)
+            config->cpu = restore.cpu;
+            config->isa = restore.isa;
+#else
+            x86_insn_policy_set_cpu(&config->insn_policy, &worker.cpu, &restore.isa);
+#endif
         }
         if (error) {
             fprintf(stderr, "vmia: cannot restore %s: %s\n", path, restore.message);

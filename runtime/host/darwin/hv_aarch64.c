@@ -571,7 +571,10 @@ static int hv_proc_demand_map(HvProcess *proc, uint64_t va) {
         }
     }
     kernel_rwlock_read_unlock(&proc->process->locks.mm);
-    if (perms <= 0) return -1;
+    if (perms <= 0) {
+        if (hv.trace) dprintf(hv.diagnostic_fd, "vmia hv demand_map %#llx: perms=%d\n", (unsigned long long)page_va, perms);
+        return -1;
+    }
 
     void *host_ptr = darwin_space_at(proc->space, (uintptr_t)page_va);
     if (!host_ptr) return -1;
@@ -585,7 +588,10 @@ static int hv_proc_demand_map(HvProcess *proc, uint64_t va) {
     uint64_t ipa = pt_lookup_ipa_locked(proc, page_va);
     if (!ipa) {
         ipa = proc_ipa_alloc_locked(proc);
-        if (!ipa || hv.api.vm_map(host_ptr, ipa, HV_PAGE_SIZE, HV_MEM_READ | HV_MEM_WRITE | HV_MEM_EXEC) != HV_OK) {
+        hv_return_t mr = ipa ? hv.api.vm_map(host_ptr, ipa, HV_PAGE_SIZE, HV_MEM_READ | HV_MEM_WRITE | HV_MEM_EXEC) : -1;
+        if (!ipa || mr != HV_OK) {
+            if (hv.trace) dprintf(hv.diagnostic_fd, "vmia hv demand_map %#llx: ipa=%#llx host=%p mr=%d\n",
+                                  (unsigned long long)page_va, (unsigned long long)ipa, host_ptr, (int)mr);
             if (ipa) proc_ipa_free_locked(proc, ipa);
             pthread_mutex_unlock(&proc->pt_lock);
             return -1;
@@ -1201,7 +1207,7 @@ static int hv_dispatch_syscall(HvThread *t) {
         pt_unmap_range(proc, call.args[0], call.args[1], 1);
         t->need_tlbi = 1;
     } else if (call.number == 226 /* mprotect */ && result.value == 0) {
-        pt_unmap_range(proc, call.args[0], call.args[1], 0);
+        pt_unmap_range(proc, call.args[0], call.args[1], 1);
         t->need_tlbi = 1;
     } else if (call.number == 214 /* brk */ || call.number == 222 /* mmap */) {
         t->need_tlbi = 1;
