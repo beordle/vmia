@@ -31,6 +31,7 @@ const char vmia_usage[] =
     "  --user UID[:GID], --allow-setuid\n"
     "  --platform linux/amd64|linux/arm64\n"
     "  --cpu BASELINE|host         the CPU the guest is shown\n"
+    "  --engine auto|hv|shadow     execution engine (default: auto)\n"
     "  --insn-policy POLICY        what becomes of instructions that reveal the host\n"
     "  --egress direct|deny|socks5://HOST:PORT|http://HOST:PORT|wss://WISP_RELAY/\n"
     "  --dns RULES                 what becomes of the guest's DNS queries\n"
@@ -80,6 +81,7 @@ static const Option options[] = {
     {"--allow-setuid", FOR_RUN, 0, false},
     {"--platform", FOR_RUN, 1, false},
     {"--cpu", FOR_RUN, 1, false},
+    {"--engine", FOR_RUN | FOR_RESTORE, 1, false},
     {"--insn-policy", FOR_RUN | FOR_RESTORE, 1, false},
     {"--egress", FOR_RUN | FOR_RESTORE, 1, false},
     {"--dns", FOR_RUN | FOR_RESTORE, 1, false},
@@ -197,6 +199,11 @@ static int apply(const Report *report, const Option *option, char **values, RunS
             return wrong(report, "--platform must be linux/amd64 or linux/arm64");
         spec->platform = value;
     } else if (!strcmp(name, "--cpu")) spec->cpu = value;
+    else if (!strcmp(name, "--engine")) {
+        if (strcmp(value, "auto") && strcmp(value, "hv") && strcmp(value, "shadow"))
+            return wrong(report, "--engine must be auto, hv, or shadow");
+        spec->engine = value;
+    }
     else if (!strcmp(name, "--insn-policy")) spec->insn_policy = value;
     else if (!strcmp(name, "--egress")) spec->egress = value;
     else if (!strcmp(name, "--dns")) spec->dns = value;

@@ -615,7 +615,12 @@ int instance_run(const RunSpec *spec) {
         if (error) return fail("--serial %s:%s: %s", spec->serials[i].host, spec->serials[i].guest, strerror(error));
     }
     const InstanceSettings settings = {.egress = spec->egress, .serial = &serial};
+#if !defined(__aarch64__)
+    if (spec->engine && strcmp(spec->engine, "hv") == 0)
+        return fail("--engine hv is only supported on macOS Apple Silicon");
+#endif
     int unsandboxed = strcmp(run_spec_sandbox(spec, &instance_host), "none") == 0;
+    if (spec->engine && strcmp(spec->engine, "hv") == 0) unsandboxed = 1;
     for (size_t di = 0; di < spec->debug.count && !unsandboxed; ++di)
         if (strcmp(spec->debug.items[di], "engine=hv") == 0) unsandboxed = 1;
     char worker[PATH_MAX];

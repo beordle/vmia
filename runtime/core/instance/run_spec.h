@@ -83,6 +83,8 @@ typedef struct {
     // snapshot resumes on elsewhere.
     const char *cpu;
     const char *insn_policy;
+    // Execution engine: "auto" (default), "hv" (Apple Hypervisor.framework on macOS arm64), or "shadow".
+    const char *engine;
 
     const char *egress; // where the guest's network traffic goes, or NULL for direct
     const char *dns;    // the DNS rules, or NULL for the egress setting's default

@@ -91,6 +91,7 @@ only: `tests/migrate/hosts.sh` carries one between hosts by hand) (`runtime/refa
 | `--name NAME` | the name `vmia exec`, `vmia snapshot` and `vmia stop` find the instance by |
 | `-t`, `--tty-size COLSxROWS` | a terminal for the guest: the caller's own, or where vmia makes one (WebAssembly) one of that size |
 | `--cpu BASELINE\|host` | CPU the guest sees: `x86-64-v2`, `x86-64-v3-crypto`, …; default: the best named one the host has; `host` cannot be snapshotted for another machine |
+| `--engine auto\|hv\|shadow` | execution engine: `auto` (host default), `hv` (Apple `Hypervisor.framework` M:N engine on macOS arm64), or `shadow` |
 | `--egress SETTING` | `deny`, `socks5://HOST:PORT` or `http://HOST:PORT`; default is direct; on WebAssembly `wss://RELAY/`, a Wisp relay (`runtime/refactor/40-wisp.md`) |
 | `-p HOST_PORT:GUEST_PORT` | publish a guest port on the host |
 | `--serial HOST GUEST` | a host serial port (Linux `/dev/tty*`, macOS `/dev/cu.*`, Windows `COMn`) as the guest's `/dev/ttyUSBn` or `/dev/ttyACMn` |
@@ -144,14 +145,12 @@ they point `images/default/rootfs` at `VMIA_TEST_ROOTFS`. On Windows the image i
 | WebAssembly (Node, a browser page) | x86-64, on the IR interpreter | `runtime/tools/build_wasm.sh` (zig) writes `vmia.wasm`; `runtime/embed/js/node.mjs` runs it; `runtime/tools/build_web.sh ROOTFS OUT` makes the page's static directory, `node runtime/embed/web/serve.mjs OUT` serves it | runs here in Node: check V (`tests/wasm/run.sh`) runs `busybox sh -c 'ls / \| wc -l'` and a few more against the native answers; the page runs a login shell on a terminal in headless Chromium (check H, `tests/web/run.sh`); outbound TCP and DNS through a Wisp relay (`--egress wss://...`; the page's default relay from `build_web.sh --wisp`, or `?wisp=`; Node relay `runtime/embed/wisp/server.mjs`, Cloudflare Worker `runtime/embed/wisp/cloudflare/`; no UDP but DNS; `runtime/refactor/40-wisp.md`); an iPhone (iOS 27.2.1, in an app's web view) runs it with code made ahead of time; Firefox and other devices not tried (`runtime/refactor/39-terminals.md` section 6, `39-aot.md` section 10.7) |
 | iOS (in an app) | AArch64 | check G (`ios-aarch64-worker`, a static library; `worker/ios_aarch64.h`) | compiles for aarch64-ios against zig's Darwin headers; has not been run, and needs the threaded tier to run on a device (`runtime/refactor/06-hosts.md` section 6.4) |
 
-Per-capability results: `tests/elf-runtime/BASELINE.md`. There is no Android host. macOS and iOS are one
+Per-capability results: `tests/elf-runtime/BASELINE.md` and `tests/matrix/CAPABILITY_MATRIX.md`. There is no Android host. macOS and iOS are one
 Darwin host (`host/darwin/`): what differs is what the host lets the worker do (create processes,
 generate code), decided at run time (`host/darwin/host_abilities.h`), not `#if TARGET_OS_*`.
 
-Two trees exist. `runtime/` is the current runtime, and all new work goes there. `runtime/legacy/`
-is the compatibility runtime behind the packaged desktop builds in `README.md` (the `vmia`
-single-file executables, the macOS app, the S3 restore); change it only when the task is about
-those.
+All runtime code lives under `runtime/` (the historical compatibility tree was archived at the
+`legacy-archive` git tag).
 
 ## Layout of `runtime/`
 
@@ -186,14 +185,27 @@ area before changing it, and update it in the same commit when the code departs 
 
 ## Checks
 
+Local development and GitHub Actions CI share one unified task runner: **moon** (`moon.yml`,
+`curl -fsSL https://moonrepo.dev/install/moon.sh | bash -s -- 2.6.8`).
+
+```sh
+moon run vmia:check-quick        # layout + core/gles ASan units + JS syntax + dual-arch guest GLES
+moon run vmia:build-all          # parallel cross-compile of all host targets (incl. vmia-mt.wasm)
+moon run vmia:live-wasm-node     # vmia.wasm in Node (smoke + fork+exec + threads + self-migrate)
+moon run vmia:live-wasm-mt-node  # vmia-mt.wasm in Node worker_threads (nproc>1 + fork+exec + 4-thread M:N)
+moon run vmia:live-macos         # full local macOS suite (shadow + hv + Rosetta + GPU/Audio/GUI/pack/migrate)
+moon run vmia:ci-linux           # exact GitHub Actions Linux CI suite (check-quick + check_build + sanitizers + leaks + wasm/wasm-mt)
+moon run vmia:ci-macos           # exact GitHub Actions macOS CI suite (headless shadow/rosetta + wasm/wasm-mt)
+moon run vmia:ci-wine            # exact GitHub Actions Wine suite (S, N, M)
+moon run vmia:ci-go              # exact GitHub Actions Go preemption & stress suite (U)
+```
+
+Underlying scripts (still usable directly when running a single letter or sanitizer):
+
 ```sh
 sh runtime/tools/check_build.sh              # the checks the changed paths call for
 sh runtime/tools/check_build.sh --all-quick  # everything builds on every host, unit tests, Linux guests
 sh runtime/tools/check_build.sh --only L     # one letter; the script's header explains each
-sh tests/core/run.sh /tmp/unit               # core unit tests alone
-CC=gcc CFLAGS='-fsanitize=address,undefined -fno-sanitize-recover=all' \
-  sh tests/core/run.sh /tmp/unit-asan        # the same under ASan, UBSan and LeakSanitizer
-sh runtime/tools/check_build.sh --only K     # leaks of the Linux worker: L's guests, LeakSanitizer build
 sh runtime/tools/check_build.sh --only H     # the browser page in headless Chromium (Playwright, when there)
 ```
 

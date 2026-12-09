@@ -40,6 +40,7 @@ struct WindowsEngineThread {
     WindowsThread *owner;
     // Where the thread enters translated code next, until it does (engine/shadow/aarch64.h).
     uint64_t start_pc;
+    int first_stop;
 };
 
 // The engine of the guest's address space. The worker runs one guest process in its host process
@@ -531,6 +532,8 @@ static void thread_context(WindowsEngineThread *thread, GuestContext *regs) {
     aarch64_shadow_save_context(regs, &thread->arch, thread->start_pc);
 }
 
+static void first_safe_point(WindowsEngineThread *thread) { thread->first_stop = 1; }
+
 // The child starts with the parent's registers at the call, x0 0.
 static int thread_clone(WindowsEngineSpace *space, WindowsEngineThread *child, WindowsEngineThread *parent,
                         const GuestContext *regs, uint64_t stack) {
@@ -560,6 +563,14 @@ static void thread_snapshot(const WindowsEngineThread *thread, KernelSnapshotThr
 __attribute__((noreturn)) static void run(WindowsEngineThread *thread) {
     _Alignas(16) unsigned char dispatch_stack[WIN_DISPATCH_STACK_SIZE];
     thread->arch.dispatch_sp = dispatch_stack + sizeof(dispatch_stack);
+    if (thread->first_stop) {
+        thread->first_stop = 0;
+        _Alignas(16) unsigned char vector[32][16];
+        GuestContext regs = {.v = vector};
+        aarch64_shadow_save_context(&regs, &thread->arch, thread->start_pc);
+        windows_guest_safe_point(thread->owner, &regs, NULL);
+        thread->start_pc = aarch64_shadow_load_context(&thread->arch, &regs);
+    }
     enter_guest(thread, thread->start_pc);
 }
 
@@ -615,6 +626,7 @@ const WindowsGuestEngine windows_guest_engine_aarch64 = {
     .thread_context = thread_context,
     .thread_restore = thread_restore, .tls = thread_tls, .set_tls = set_thread_tls,
     .thread_snapshot = thread_snapshot, .run = run, .thread_exit = thread_exit, .kick = kick_thread,
+    .first_safe_point = first_safe_point,
     .fork_thread_bytes = sizeof(ForkRegisters), .fork_thread_save = fork_thread_save,
     .fork_thread_load = fork_thread_load,
 };
