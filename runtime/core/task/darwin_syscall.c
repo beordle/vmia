@@ -6025,6 +6025,10 @@ static int darwin_iokit_rpc(KernelTask *task, const GuestHost *host, const Darwi
         if (!darwin_iokit_method(request + moff, sent - moff, &mreq) ||
             mreq.output_scalars > 16 || mreq.output_size > 1024)
             return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+        // Do not claim success for IOSurfaceSharedEventAddEventListener (40) until wake_port delivery is wired,
+        // otherwise Metal/CoreAnimation callers wait indefinitely on wake_port.
+        if (object == IO_SURFACE_CLIENT && mreq.selector == 40)
+            return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
         uint8_t out_body[1280] = {0};
         uint32_t out_sz = mreq.output_size, out_sc = mreq.output_scalars;
         memcpy(out_body, &out_sz, 4);
