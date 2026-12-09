@@ -207,7 +207,7 @@ static int host_map(const MmSpace *view, uint64_t start, uint64_t size, unsigned
     }
     if (source && !source->contents) return -LINUX_ENODEV;
     if (source && (flags & MM_SHARED)) {
-        if (!(source->lasting && source->shared_no_write)) return -LINUX_ENODEV;
+        if (!source->shared_no_write) return -LINUX_ENODEV;
         if (access & GUEST_WRITE) return -LINUX_EACCES;
     }
     unsigned kind = !source && (flags & MM_SHARED) ? GUEST_PAGED_SHARED : 0;
