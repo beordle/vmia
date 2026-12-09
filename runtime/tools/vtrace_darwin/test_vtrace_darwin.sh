@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 TMPDIR_TEST="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR_TEST"' EXIT
 
 BIN="$TMPDIR_TEST/vtrace_darwin"
-bash "$ROOT/tools/vtrace_darwin/build.sh" "$BIN"
+bash "$ROOT/runtime/tools/vtrace_darwin/build.sh" "$BIN"
 
 echo "[1/3] Trace SIP-protected /bin/echo..."
 TRACE_LOG="$TMPDIR_TEST/echo.trace"

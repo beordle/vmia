@@ -177,7 +177,7 @@ Unplug the camera before saving a Linux worker snapshot. The record keeps the sl
 
 Build [the guest probe](../tests/elf-runtime/fixtures/usb_camera.c) as a static Linux executable for the target and put it at `/probe` in a test rootfs. Run `python3 tests/elf-runtime/usb_camera.py darwin "$build/vmia" "$rootfs"` for hotplug, or use `linux "$build/vmia" "$rootfs"` for the on-disk snapshot round trip. Defining `VMIA_TEST_LIBUDEV` and linking the probe with libudev also exercises libudev's kernel monitor.
 
-On Apple Silicon, install Alpine's `eudev` into the desktop rootfs at build time and pass that rootfs to `sh runtime/build_macos_app.sh VMIA.app "$alpine_rootfs"`. The builder selects the shared Darwin worker when it finds `/sbin/udevd` and seals both the daemon and its rules into the app. Each graphical launch starts its own daemon before the guest app, with an instance-local `/run/udev` and netlink namespace. The worker and rootfs run directly from the signed bundle. The daemon receives the kernel event, processes the Alpine rules, and publishes to libudev's `udev` channel. The [Qt desktop check](../tests/gui/e2e/README.md#eudev-camera-hotplug) exercises this path with two live instances and simulated cameras.
+On Apple Silicon, the shared Darwin worker supports `/dev/video*` camera hotplug via `vmia device camera camera-attach` / `camera-detach` (see `tests/elf-runtime/usb_camera.py`). Historical Finder `.app` + `eudev` packaging is preserved at the `legacy-archive` git tag.
 
 ### Host audio on Windows x86-64
 
