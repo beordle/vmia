@@ -1797,6 +1797,21 @@ static void share_reset_locked(AArch64ShadowSpace *engine) {
     share_add_banks(engine);
 }
 
+static AArch64ShadowPage *share_keep_locked(AArch64ShadowSpace *engine, uint64_t unit, uint32_t region,
+                                            const ShadowShareHit *hit);
+
+typedef struct {
+    AArch64ShadowSpace *engine;
+    uint64_t skip_unit;
+} AArch64PrefillCtx;
+
+static void share_prefill_entry_locked(void *context, uint32_t region, const ShadowShareHit *hit) {
+    AArch64PrefillCtx *ctx = context;
+    if (hit->entry->guest_bytes != FN_CODE_SIZE || hit->rip == ctx->skip_unit || *cached_unit(ctx->engine, hit->rip))
+        return;
+    if (share_keep_locked(ctx->engine, hit->rip, region, hit)) ++ctx->engine->stats.share.shared_adopted;
+}
+
 // Whether the unit at `unit`, which the guest cannot change, is one the engine shares, and its
 // region (share.h, shadow_share_target): all of the unit in it.
 static int share_target_locked(AArch64ShadowSpace *engine, uint64_t unit, uint32_t *region) {
@@ -1812,8 +1827,12 @@ static int share_target_locked(AArch64ShadowSpace *engine, uint64_t unit, uint32
         return 0;
     share_fingerprint_refresh(engine);
     uint64_t end;
-    return shadow_share_target(&engine->share, engine->host->memory, 0, unit, region, &end) &&
-           end - unit >= FN_CODE_SIZE;
+    if (!shadow_share_target(&engine->share, engine->host->memory, 0, unit, region, &end) ||
+        end - unit < FN_CODE_SIZE)
+        return 0;
+    AArch64PrefillCtx ctx = {.engine = engine, .skip_unit = unit};
+    shadow_share_prefill_region(&engine->share, unit, share_prefill_entry_locked, &ctx);
+    return 1;
 }
 
 // Keeps the shared unit at `unit` of `region` that `hit` found (share.h, ShadowShareHit): a record of

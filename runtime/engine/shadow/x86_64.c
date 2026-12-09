@@ -1811,6 +1811,13 @@ static void share_reset_locked(X86ShadowSpace *engine) {
     share_quiet_clear(engine);
 }
 
+static void share_prefill_entry_locked(void *context, uint32_t region, const ShadowShareHit *hit) {
+    (void)region;
+    X86ShadowSpace *engine = context;
+    publish_table_slot(engine, hit->rip, hit->code + X86_BLOCK_HEADER_BYTES);
+    ++engine->stats.shared_adopted;
+}
+
 static int share_target_locked(X86ShadowSpace *engine, X86ThreadState *state, uint64_t guest_rip,
                                ShareTarget *target) {
     if (state->private_rip == guest_rip) {
@@ -1820,8 +1827,11 @@ static int share_target_locked(X86ShadowSpace *engine, X86ThreadState *state, ui
     if (!engine->share.count || engine->share.out || x86_rip_compat(guest_rip) || state->single_rip == guest_rip)
         return 0;
     *target = (ShareTarget){0};
-    return shadow_share_target(&engine->share, engine->host.memory, engine->last_region, guest_rip, &target->region,
-                               &target->end);
+    if (!shadow_share_target(&engine->share, engine->host.memory, engine->last_region, guest_rip, &target->region,
+                             &target->end))
+        return 0;
+    shadow_share_prefill_region(&engine->share, guest_rip, share_prefill_entry_locked, engine);
+    return 1;
 }
 
 // Keeps the shared block of `target` at guest_rip that `hit` found. NULL without memory.

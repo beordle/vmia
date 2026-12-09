@@ -232,6 +232,29 @@ int shadow_share_target(ShadowShare *share, const GuestMemory *memory, size_t hi
     return 1;
 }
 
+enum { SHADOW_SHARE_PREFILL_THRESHOLD = 32 };
+
+size_t shadow_share_prefill_region(ShadowShare *share, uint64_t rip, ShadowSharePrefillFn fn, void *context) {
+    if (!share->count || share->out || !share->fingerprint_number || !fn) return 0;
+    ShadowShareRecord *record = shadow_share_record_at(share, rip);
+    if (!record || !record->region || record->prefilled) return 0;
+    if (++record->adopt_hits < SHADOW_SHARE_PREFILL_THRESHOLD) return 0;
+    record->prefilled = 1;
+    const ShadowShareArea *area = share->area;
+    uint32_t region = record->region;
+    uint32_t fp = share->fingerprint_number;
+    uint64_t start = record->key.start, span = record->key.end - start;
+    size_t visited = 0;
+    for (uint32_t at = shadow_share_region_head(area, region); at; at = shadow_share_region_next(area, at)) {
+        const ShadowShareEntry *e = &area->entries[at - 1];
+        if (e->fingerprint != fp || (uint64_t)e->offset + e->guest_bytes > span) continue;
+        ShadowShareHit hit = {.entry = e, .code = share->base + e->code, .rip = start + e->offset};
+        fn(context, region, &hit);
+        ++visited;
+    }
+    return visited;
+}
+
 int shadow_share_in_region(ShadowShare *share, uint64_t rip, uint32_t region) {
     const ShadowShareRecord *record = shadow_share_record_at(share, rip);
     return record && record->region == region;
