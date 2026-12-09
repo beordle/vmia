@@ -176,6 +176,12 @@ int rootfs_answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
 // given. Returns 0 or a negative Linux errno.
 int rootfs_check_node(const Rootfs *fs, RootfsNode node);
 // Answers one request waiting on `channel`: a file system query, or a job call (instance_jobs.h).
+// If `attached` is non-NULL and the worker sent a persistent direct-channel attach request, sets
+// `*attached` to the accepted socket fd (caller owns it and serves it via rootfs_serve_direct).
+int rootfs_serve_one(const Rootfs *fs, int channel, InstanceJobs *jobs, int *attached);
 void rootfs_serve(const Rootfs *fs, int channel, InstanceJobs *jobs);
+// Answers one request on a persistent direct worker channel (no per-call reply socketpair).
+// Returns 1 if a request was served, 0 if none is waiting (EAGAIN), or -1 on EOF/error.
+int rootfs_serve_direct(const Rootfs *fs, int channel);
 
 #endif

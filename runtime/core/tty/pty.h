@@ -72,13 +72,6 @@ struct KernelSnapshotRestore;
 
 extern const struct KernelSnapshotFileKind kernel_pty_snapshot_kind;
 
-// After kernel_snapshot_restore and before kernel_snapshot_restore_release: if fd 0, 1 or 2 is a
-// restored PTY replica whose master was not in the snapshot's descriptor table (a host console's
-// master, as on WebAssembly -t), hand that master to *master so the restoring host can drive it.
-// Returns 1 if attached, 0 if none, or negative errno.
-int kernel_pty_snapshot_take_console(struct KernelSnapshotRestore *restore, const GuestFdTable *table,
-                                     GuestFileDescription **master);
-
 // The terminal id of /dev/pts/N (its device number as Linux encodes it, new_encode_dev).
 uint32_t kernel_pty_id(uint32_t number);
 // Whether `id` is one of these terminals' ids, with its number in *number.
@@ -109,6 +102,10 @@ void kernel_pty_reap(struct Instance *instance);
 // typed, what it reads is the screen, and its release hangs the session up. 0 or a negative errno.
 int kernel_pty_console(struct KernelTask *task, GuestFdTable *table, unsigned cols, unsigned rows,
                        GuestFileDescription **master);
+// If guest fd 0, 1, or 2 of `table` refers to a restored pseudo-terminal replica with no live master
+// in `instance`, creates and returns a new nonblocking master end in *master so the host bridge can
+// re-attach to the restored console. Sets *master = NULL and returns 0 when no such replica exists.
+int kernel_pty_attach_console(struct Instance *instance, GuestFdTable *table, GuestFileDescription **master);
 // TIOCSWINSZ on a master: the new window size, and SIGWINCH to the foreground group when it changed.
 int kernel_pty_resize(const GuestFdResource *master, unsigned cols, unsigned rows);
 
@@ -118,5 +115,9 @@ size_t kernel_pty_list(struct Instance *instance, uint32_t *numbers, size_t capa
 int kernel_pty_stat(struct Instance *instance, uint32_t number, KernelStat *out);
 void kernel_ptmx_stat(KernelStat *out);
 int kernel_pty_describe(const GuestFdResource *resource, char *out, size_t cap);
+
+// Snapshot support (core/snapshot/snapshot.h, KERNEL_SNAPSHOT_FILE_PTY).
+struct KernelSnapshotFileKind;
+extern const struct KernelSnapshotFileKind kernel_pty_snapshot_kind;
 
 #endif

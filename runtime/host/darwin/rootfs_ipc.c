@@ -14,7 +14,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
-enum { ROOTFS_REQUEST_MAGIC = 0x34464c45, INLINE_PATH_BYTES = 1024 };
+enum { ROOTFS_REQUEST_MAGIC = 0x34464c45, ROOTFS_ATTACH_MAGIC = 0x35464c45, INLINE_PATH_BYTES = 1024 };
 
 // A request as it travels. The descriptors follow the reply channel in this order: the nodes'
 // that are not a mount's root, the socket, and a pipe holding the paths when they do not fit.
@@ -83,6 +83,81 @@ static int read_path_pipe(int fd, char *paths, size_t size) {
 
 // ---- The worker's side --------------------------------------------------------------------------
 
+static _Thread_local struct {
+    int fd;
+    int channel;
+    pid_t pid;
+    int disabled;
+} rootfs_direct = {.fd = -1};
+
+static int stream_write_all(int fd, const void *buf, size_t size, const int *fds, size_t fd_count) {
+    const unsigned char *p = buf;
+    size_t sent_total = 0;
+    while (sent_total < size) {
+        ssize_t n = ipc_send_some(fd, p + sent_total, size - sent_total,
+                                  sent_total == 0 ? fds : NULL, sent_total == 0 ? fd_count : 0, 0);
+        if (n <= 0) return -1;
+        sent_total += (size_t)n;
+    }
+    return 0;
+}
+
+static int stream_read_all(int fd, void *buf, size_t size, int *fds, size_t fd_cap, size_t *fd_count) {
+    unsigned char *p = buf;
+    size_t got_total = 0;
+    if (fd_count) *fd_count = 0;
+    while (got_total < size) {
+        size_t c = 0;
+        ssize_t n = ipc_receive(fd, p + got_total, size - got_total,
+                                (got_total == 0 && fds) ? fds : NULL, (got_total == 0 && fds) ? fd_cap : 0, &c, 0);
+        if (n <= 0) return n == 0 ? -2 : -1;
+        if (got_total == 0 && fd_count) *fd_count = c;
+        got_total += (size_t)n;
+    }
+    return 0;
+}
+
+static int rootfs_ensure_direct(int channel) {
+    pid_t pid = getpid();
+    if (rootfs_direct.fd >= 0) {
+        if (rootfs_direct.pid == pid && rootfs_direct.channel == channel) return rootfs_direct.fd;
+        close(rootfs_direct.fd);
+        rootfs_direct.fd = -1;
+        rootfs_direct.disabled = 0;
+    }
+    if (rootfs_direct.disabled && rootfs_direct.pid == pid && rootfs_direct.channel == channel) return -1;
+    rootfs_direct.pid = pid;
+    rootfs_direct.channel = channel;
+
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) {
+        rootfs_direct.disabled = 1;
+        return -1;
+    }
+    fcntl(pair[0], F_SETFD, FD_CLOEXEC);
+    fcntl(pair[1], F_SETFD, FD_CLOEXEC);
+    uint32_t magic = ROOTFS_ATTACH_MAGIC;
+    int err = ipc_send(channel, &magic, sizeof(magic), &pair[1], 1, 0);
+    if (err != 0) {
+        close(pair[1]);
+        close(pair[0]);
+        rootfs_direct.disabled = 1;
+        return -1;
+    }
+    // Keep pair[1] open until the broker acknowledges receipt so macOS XNU's unp_gc()
+    // cannot reap an in-flight SCM_RIGHTS stream socket under concurrent load.
+    uint32_t ack = 1;
+    int ar = stream_read_all(pair[0], &ack, sizeof(ack), NULL, 0, NULL);
+    close(pair[1]);
+    if (ar != 0 || ack != 0) {
+        close(pair[0]);
+        rootfs_direct.disabled = 1;
+        return -1;
+    }
+    rootfs_direct.fd = pair[0];
+    return pair[0];
+}
+
 int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, int *file) {
     *file = -1;
     unsigned query = request->query;
@@ -117,8 +192,32 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
         if (pipe_fd < 0) return linux_errno_from_posix(errno);
         fds[count++] = pipe_fd;
     }
-    int result = ipc_call_fds(channel, &packet, bytes, fds, count, reply, sizeof(*reply), file);
-    int error = errno;
+    int direct = rootfs_ensure_direct(channel);
+    int result = -1;
+    int error = 0;
+    if (direct >= 0) {
+        uint32_t frame_len = (uint32_t)bytes;
+        if (stream_write_all(direct, &frame_len, sizeof(frame_len), fds, count) == 0 &&
+            stream_write_all(direct, &packet, bytes, NULL, 0) == 0) {
+            size_t rcount = 0;
+            if (stream_read_all(direct, reply, sizeof(*reply), file, 1, &rcount) == 0) {
+                result = 0;
+            } else {
+                error = EIO;
+                close(direct);
+                rootfs_direct.fd = -1;
+                rootfs_direct.disabled = 1;
+            }
+        } else {
+            error = errno;
+            close(direct);
+            rootfs_direct.fd = -1;
+            rootfs_direct.disabled = 1;
+        }
+    } else {
+        result = ipc_call_fds(channel, &packet, bytes, fds, count, reply, sizeof(*reply), file);
+        error = errno;
+    }
     if (pipe_fd >= 0) close(pipe_fd);
     if (result) return linux_errno_from_posix(error);
     if (reply->error && *file >= 0) {
@@ -195,7 +294,44 @@ static int received(const Rootfs *fs, const RootfsMessage *message, size_t bytes
     return -rootfs_answer(fs, &request, reply, file);
 }
 
-void rootfs_serve(const Rootfs *fs, int channel, InstanceJobs *jobs) {
+int rootfs_serve_direct(const Rootfs *fs, int channel) {
+    uint32_t frame_len = 0;
+    int fds[4];
+    size_t count = 0;
+    ssize_t head = ipc_receive(channel, &frame_len, sizeof(frame_len), fds, 4, &count, MSG_DONTWAIT);
+    if (head < 0) return (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
+    if (head == 0) return -1;
+    if ((size_t)head < sizeof(frame_len)) {
+        if (stream_read_all(channel, (unsigned char *)&frame_len + head, sizeof(frame_len) - (size_t)head,
+                            NULL, 0, NULL) != 0) {
+            for (size_t i = 0; i < count; ++i) close(fds[i]);
+            return -1;
+        }
+    }
+    if (frame_len < sizeof(RootfsPacket) || frame_len > sizeof(RootfsMessage)) {
+        for (size_t i = 0; i < count; ++i) close(fds[i]);
+        return -1;
+    }
+    RootfsMessage packet;
+    if (stream_read_all(channel, &packet, frame_len, NULL, 0, NULL) != 0) {
+        for (size_t i = 0; i < count; ++i) close(fds[i]);
+        return -1;
+    }
+    int all_fds[5];
+    all_fds[0] = channel;
+    for (size_t i = 0; i < count; ++i) all_fds[1 + i] = fds[i];
+    RootfsReply reply = {0};
+    int file = -1;
+    reply.error = packet.header.magic == ROOTFS_REQUEST_MAGIC
+        ? received(fs, &packet, frame_len, all_fds, 1 + count, &reply, &file) : EINVAL;
+    stream_write_all(channel, &reply, sizeof(reply), &file, file >= 0 ? 1 : 0);
+    if (file >= 0) close(file);
+    for (size_t i = 0; i < count; ++i) close(fds[i]);
+    return 1;
+}
+
+int rootfs_serve_one(const Rootfs *fs, int channel, InstanceJobs *jobs, int *attached) {
+    if (attached) *attached = -1;
     union {
         RootfsMessage fs;
         JobRequest job;
@@ -206,7 +342,19 @@ void rootfs_serve(const Rootfs *fs, int channel, InstanceJobs *jobs) {
     int fds[5];
     size_t count;
     ssize_t size = ipc_receive(channel, &packet, sizeof(packet), fds, 5, &count, MSG_DONTWAIT);
-    if (size < 0 || !count) return;
+    if (size < 0 || !count) return 0;
+    if (size == (ssize_t)sizeof(uint32_t) && packet.magic == ROOTFS_ATTACH_MAGIC && count == 1) {
+        if (attached) {
+            uint32_t ok = 0;
+            ipc_send(fds[0], &ok, sizeof(ok), NULL, 0, MSG_DONTWAIT);
+            *attached = fds[0];
+        } else {
+            uint32_t deny = 1;
+            ipc_send(fds[0], &deny, sizeof(deny), NULL, 0, MSG_DONTWAIT);
+            close(fds[0]);
+        }
+        return 1;
+    }
     if (size == sizeof(JobRequest) && packet.magic == INSTANCE_JOB_MAGIC && count <= 2 &&
         (jobs || packet.job.operation == JOB_TTY_SET_STREAM_MODE)) {
         instance_jobs_serve(jobs, &packet.job, fds[0], count == 2 ? fds[1] : -1);
@@ -223,4 +371,9 @@ void rootfs_serve(const Rootfs *fs, int channel, InstanceJobs *jobs) {
         if (file >= 0) close(file);
     }
     for (size_t i = 0; i < count; ++i) close(fds[i]);
+    return 1;
+}
+
+void rootfs_serve(const Rootfs *fs, int channel, InstanceJobs *jobs) {
+    rootfs_serve_one(fs, channel, jobs, NULL);
 }
