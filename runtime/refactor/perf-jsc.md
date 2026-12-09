@@ -269,7 +269,9 @@ guest perf 的工作把 `/sys/kernel/tracing` 做成了内建挂载，但没有�
 
 ## 其他记录
 
-- **aarch64（已核对代码，没有真机计时）。** 第 5、6 项在公共层，对它同样有效。第 1 项的单元格争用在它那里不存在：它的查找只写线程自己的暂存区（x28），返回用每线程的返回栈，没有共享的位点单元格。第 2 项的问题也不存在：它的内联比较本来就是 8 字节字面量。
+- **aarch64（已在本机 Apple Silicon 真机实测）。** 第 5、6 项在公共层，对它同样有效。第 1 项的单元格争用在它那里不存在：它的查找只写线程自己的暂存区（x28），返回用每线程的返回栈，没有共享的位点单元格。第 2 项的问题也不存在：它的内联比较本来就是 8 字节字面量。
+- **可变（JIT）页的直接分支链接与内联比较（AArch64 shadow）。** 原 AArch64 引擎对可变（RWX JIT）页禁止发射 `FN_BANK_DIRECT` 出口桩与 `emit_inline_site`（每次跨 1 KiB 单元直接跳转都经 `FN_BANK_INDIRECT` 陷进 C 引擎）。现给 `AArch64ShadowPage` 增加 `in_patches` 双向入边链表，`DirectPatch` 同时挂在 `engine->patches` 和 `target_obj->in_patches` 上，`evict_page_from_table()`（覆盖写监视 `drop_code`、`IC IVAU` 信任页 `verify_code`、`invalidate_code_locked`）与 `remove_cached_page()` 在目标页被驱逐时以 O(入度) 撤销所有入边链接并通过 `patch_code()` 刷 I-Cache；`AArch64TranslateRequest.immutable` 改为 `!gdb_rsp_active()`（不改 `page->immutable`、`shadow_emit.c` 与 `test_digest.c`），`linkable()` 放开可变目标（共享代码源仍只链接同区共享不可变页）。
+  - 实测（Apple Silicon macOS，`--engine shadow`，500 万次跨 1 KiB 单元 RWX JIT `BL`/`B`/`BLR` 循环，5 轮交替中位数）：优化前 49.55 ms → 优化后 **20.83 ms（2.38× 更快，-58.0%）**；2000 轮跨页链接 + 原位 SMC 改写 + `IC IVAU` 校验压测全部通过。Windows ARM64 已交叉编译通过（仅编译，未在原生 Windows 运行）。
 - **可变（JIT）块的直接出口链接与内联比较（x86-64 shadow）。** 在真实 x86-64 机器（Intel Xeon 6981E-C, 8 vCPU, Linux 5.4.241, Node v24.19.0）上用 `--debug shadow-perfmap` 剖析 V8 JIT 负载发现：V8 将 JIT 页映射为 RWX（`!immutable`），原引擎禁止对可变块发射可补丁直接出口和内联目标比较（每个直接跳转都走 `emit_indirect_exit_const` + 查表 + 暂存间接跳，单态 `call *reg`/`ret` 也无内联比较），导致 V8 样本的 44.4% 落在 `shadow.lookup`、8.6% 落在 `shadow.stub`。现为 `X86Block` 增加 `in_patches` 入边双向链表，`DirectPatch` 同时挂在 `engine->patches` 与目标块的 `in_patches` 上；`forget_block()` 在丢弃任意块（含写监视/源校验触发的 `drop_page_locked`）时以 O(入度) 撤销所有指向它的直接链接与内联链接，从而在不改变命名 CPU 基线与跨机快照兼容性的前提下，为可变（非共享）块启用直接出口链接、内联比较与 `divert_locked`（同时在 `divert_locked` 中对处于 `emit_source_check` 内的线程返回重试）。
   - 实测（Intel Xeon 6981E-C, 独立 `VMIA_HOME` 预热后交替测量，默认命名基线）：
     - `node V8 JIT+JSON+SHA256`（5 轮交替）：原生 191.2 ms，优化前 884.9 ms（4.63×），优化后 715.5 ms（3.74×，**-19.2%**），JIT 翻译代码体积 942 KiB → 763 KiB（-19%）。

@@ -68,6 +68,9 @@ typedef struct AArch64ShadowPage {
     // The instance's region of a unit of a shared bank (engine/shadow/share.h), 0 for the engine's
     // own translation.
     uint32_t share_region;
+    // Direct branches and inline sites currently linked into this unit; undone in O(in-degree)
+    // when evicted from the table (write-watch drop_code, IC IVAU verify_code, invalidate, retire).
+    struct AArch64DirectPatch *in_patches;
 } AArch64ShadowPage;
 
 _Static_assert(offsetof(AArch64ShadowPage, compact) == FN_PAGE_COMPACT, "FN_PAGE_COMPACT");
