@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -848,15 +849,18 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     case BIO_SOCKET: {
         int dom = req.arg1;
         int base_type = (int)(req.arg2 & ~(unsigned)(SOCK_NONBLOCK | SOCK_CLOEXEC));
+        int proto = req.arg3;
+        int proto_ok = (proto == 0) || (base_type == SOCK_STREAM && proto == IPPROTO_TCP) ||
+                       (base_type == SOCK_DGRAM && proto == IPPROTO_UDP);
         if (broker.deny_net) {
             err = -LINUX_EACCES;
         } else if (dom != AF_INET && dom != AF_INET6) {
             err = -LINUX_EAFNOSUPPORT;
-        } else if (base_type != SOCK_STREAM && base_type != SOCK_DGRAM) {
+        } else if ((base_type != SOCK_STREAM && base_type != SOCK_DGRAM) || !proto_ok) {
             err = -LINUX_EPERM;
         } else {
             int stype = (int)(req.arg2 & (unsigned)(SOCK_STREAM | SOCK_DGRAM | SOCK_NONBLOCK)) | SOCK_CLOEXEC;
-            out_fd = socket(dom, stype, req.arg3);
+            out_fd = socket(dom, stype, proto);
             if (out_fd < 0) err = -errno;
         }
         break;

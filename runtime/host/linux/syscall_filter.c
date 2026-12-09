@@ -138,9 +138,19 @@ static int install_allowlist(uint32_t *allowed, size_t allowed_count) {
         filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
     }
 #endif
-    // 3. Host-domain binary-search allowlist (default KILL). Return ENOSYS for clone3 so glibc
-    // builds (CC=cc) cleanly fall back to clone without allowing clone3.
+    // 3. Host-domain binary-search allowlist (default KILL).
+    // Block TIOCSTI (0x5412) and TIOCLINUX (0x541c) on ioctl(2) to prevent host TTY keystroke
+    // injection escapes (CVE-2017-5226) on Linux < 6.2 when inheriting a controlling terminal.
     filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+#ifdef SYS_ioctl
+    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_ioctl, 0, 5);
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1]));
+    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x5412u /* TIOCSTI */, 1, 0);
+    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x541cu /* TIOCLINUX */, 0, 1);
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+#endif
+    // Return ENOSYS for clone3 so glibc builds (CC=cc) cleanly fall back to clone.
 #ifdef SYS_clone3
     filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone3, 0, 1);
     filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS);
@@ -288,9 +298,6 @@ int linux_syscall_filter_install(void) {
 #ifdef SYS_prctl
         SYS_prctl,
 #endif
-#ifdef SYS_seccomp
-        SYS_seccomp,
-#endif
 #ifdef SYS_prlimit64
         SYS_prlimit64,
 #endif
@@ -344,9 +351,6 @@ int linux_syscall_filter_install(void) {
 #endif
 #ifdef SYS_pidfd_send_signal
         SYS_pidfd_send_signal,
-#endif
-#ifdef SYS_pidfd_getfd
-        SYS_pidfd_getfd,
 #endif
         // Memory management
 #ifdef SYS_mmap
@@ -799,6 +803,13 @@ int linux_syscall_filter_install(void) {
 #ifdef SYS_getsockopt
         SYS_getsockopt,
 #endif
+        // Broker-only / pre-cage syscalls (explicitly EXCLUDED from worker cage below)
+#ifdef SYS_seccomp
+        SYS_seccomp,
+#endif
+#ifdef SYS_pidfd_getfd
+        SYS_pidfd_getfd,
+#endif
     };
     return install_allowlist(allowed, sizeof(allowed) / sizeof(allowed[0]));
 }
@@ -921,9 +932,6 @@ int linux_syscall_filter_install_worker_cage(void) {
 #ifdef SYS_prctl
         SYS_prctl,
 #endif
-#ifdef SYS_seccomp
-        SYS_seccomp,
-#endif
 #ifdef SYS_prlimit64
         SYS_prlimit64,
 #endif
@@ -977,9 +985,6 @@ int linux_syscall_filter_install_worker_cage(void) {
 #endif
 #ifdef SYS_pidfd_send_signal
         SYS_pidfd_send_signal,
-#endif
-#ifdef SYS_pidfd_getfd
-        SYS_pidfd_getfd,
 #endif
         // Memory management
 #ifdef SYS_mmap
@@ -1123,9 +1128,6 @@ int linux_syscall_filter_install_worker_cage(void) {
 #endif
 #ifdef SYS_fremovexattr
         SYS_fremovexattr,
-#endif
-#ifdef SYS_fchdir
-        SYS_fchdir,
 #endif
 #ifdef SYS_umask
         SYS_umask,
