@@ -186,14 +186,27 @@ area before changing it, and update it in the same commit when the code departs 
 
 ## Checks
 
+Local development and GitHub Actions CI share one unified task runner: **moon** (`moon.yml`,
+`curl -fsSL https://moonrepo.dev/install/moon.sh | bash -s -- 2.6.8`).
+
+```sh
+moon run vmia:check-quick        # layout + core/gles ASan units + JS syntax + dual-arch guest GLES
+moon run vmia:build-all          # parallel cross-compile of all host targets (incl. vmia-mt.wasm)
+moon run vmia:live-wasm-node     # vmia.wasm in Node (smoke + fork+exec + threads + self-migrate)
+moon run vmia:live-wasm-mt-node  # vmia-mt.wasm in Node worker_threads (nproc>1 + fork+exec + 4-thread M:N)
+moon run vmia:live-macos         # full local macOS suite (shadow + hv + Rosetta + GPU/Audio/GUI/pack/migrate)
+moon run vmia:ci-linux           # exact GitHub Actions Linux CI suite (check-quick + check_build + sanitizers + leaks + wasm/wasm-mt)
+moon run vmia:ci-macos           # exact GitHub Actions macOS CI suite (headless shadow/rosetta + wasm/wasm-mt)
+moon run vmia:ci-wine            # exact GitHub Actions Wine suite (S, N, M)
+moon run vmia:ci-go              # exact GitHub Actions Go preemption & stress suite (U)
+```
+
+Underlying scripts (still usable directly when running a single letter or sanitizer):
+
 ```sh
 sh runtime/tools/check_build.sh              # the checks the changed paths call for
 sh runtime/tools/check_build.sh --all-quick  # everything builds on every host, unit tests, Linux guests
 sh runtime/tools/check_build.sh --only L     # one letter; the script's header explains each
-sh tests/core/run.sh /tmp/unit               # core unit tests alone
-CC=gcc CFLAGS='-fsanitize=address,undefined -fno-sanitize-recover=all' \
-  sh tests/core/run.sh /tmp/unit-asan        # the same under ASan, UBSan and LeakSanitizer
-sh runtime/tools/check_build.sh --only K     # leaks of the Linux worker: L's guests, LeakSanitizer build
 sh runtime/tools/check_build.sh --only H     # the browser page in headless Chromium (Playwright, when there)
 ```
 

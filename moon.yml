@@ -1,12 +1,17 @@
 # VMIA 3-axis automated test & build matrix (ISA x Host x Feature) for moon 2.6+.
 # Portable across local dev machines and CI (zero hardcoded user or /tmp paths).
 #
-# Common commands:
+# Common commands (unified for both local dev and GitHub Actions CI):
 #   moon run vmia:check-quick        # layout + core/gles ASan units + JS syntax + dual-arch guest drivers
-#   moon run vmia:build-all          # parallel cross-compile of all 6 host targets
-#   moon run vmia:live-wasm-node     # vmia.wasm in Node (smoke + fork+exec + 4-thread M:1)
-#   moon run vmia:live-macos         # macOS arm64 (shadow + hv + migrate) + Rosetta
+#   moon run vmia:build-all          # parallel cross-compile of all host targets (incl. vmia-mt.wasm)
+#   moon run vmia:live-wasm-node     # vmia.wasm in Node (smoke + fork+exec + 4-thread M:1 + self-migrate)
+#   moon run vmia:live-wasm-mt-node  # vmia-mt.wasm in Node worker_threads (nproc>1 + fork+exec + 4-thread M:N)
+#   moon run vmia:live-macos         # macOS arm64 (shadow + hv + migrate) + Rosetta (full local suite)
 #   moon run vmia:live-cross-migrate # bidirectional Linux (QEMU) <-> macOS arm64/Rosetta snapshot/restore
+#   moon run vmia:ci-linux           # GitHub Actions Linux CI suite (check-quick + check_build + sanitizers + leaks + wasm/wasm-mt)
+#   moon run vmia:ci-macos           # GitHub Actions macOS CI suite (headless shadow/rosetta + wasm/wasm-mt)
+#   moon run vmia:ci-wine            # GitHub Actions Wine suite (S, N, M)
+#   moon run vmia:ci-go              # GitHub Actions Go preemption & stress suite (U)
 #   moon run vmia:matrix-report      # generate matrix.md + matrix.json with timestamps & branch@commit
 #   moon ci                          # run only affected tasks in CI
 
@@ -71,10 +76,82 @@ tasks:
       - 'tests/core/run.sh'
 
   js-syntax:
-    command: 'node --check runtime/embed/js/vmia.mjs runtime/embed/web/webgpu_gl.mjs runtime/embed/web/gl.mjs runtime/embed/web/audio.mjs runtime/embed/web/screen.mjs runtime/embed/web/desktop.mjs runtime/embed/web/worker.mjs runtime/embed/web/page.mjs'
+    command: 'node --check runtime/embed/js/vmia.mjs runtime/embed/js/net.mjs runtime/embed/js/mt_worker.mjs runtime/embed/js/node.mjs runtime/embed/web/webgpu_gl.mjs runtime/embed/web/gl.mjs runtime/embed/web/audio.mjs runtime/embed/web/screen.mjs runtime/embed/web/desktop.mjs runtime/embed/web/worker.mjs runtime/embed/web/page.mjs'
     inputs:
-      - 'runtime/embed/js/vmia.mjs'
+      - 'runtime/embed/js/*.mjs'
       - 'runtime/embed/web/*.mjs'
+
+  unit-core-clang:
+    command: 'CC=clang sh tests/core/run.sh $VMIA_MOON_OUT/unit-clang'
+    options:
+      os: 'linux'
+    inputs:
+      - 'runtime/core/**/*'
+      - 'runtime/abi/**/*'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/sources.txt'
+      - 'tests/core/**/*'
+
+  unit-core-asan:
+    script: |
+      set -eu
+      CC=gcc CFLAGS='-fsanitize=address,undefined -fno-sanitize-recover=all' sh tests/core/run.sh "$VMIA_MOON_OUT/unit-asan"
+    options:
+      os: 'linux'
+    inputs:
+      - 'runtime/core/**/*'
+      - 'runtime/abi/**/*'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/sources.txt'
+      - 'tests/core/**/*'
+
+  unit-core-tsan:
+    script: |
+      set -eu
+      CC=gcc CFLAGS='-fsanitize=thread' sh tests/core/run.sh "$VMIA_MOON_OUT/unit-tsan"
+    options:
+      os: 'linux'
+    inputs:
+      - 'runtime/core/**/*'
+      - 'runtime/abi/**/*'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/sources.txt'
+      - 'tests/core/**/*'
+
+  check-linux-quick:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/check_build.sh --all-quick "$VMIA_MOON_OUT/check"
+    options:
+      os: 'linux'
+      cache: false
+
+  check-linux-leak:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      LEAK_CC="${LEAK_CC:-clang-18}" sh runtime/tools/check_build.sh --only K "$VMIA_MOON_OUT/leaks"
+    options:
+      os: 'linux'
+      cache: false
+
+  check-wine:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/check_build.sh --only S,N,M "$VMIA_MOON_OUT/wine"
+    options:
+      os: 'linux'
+      cache: false
+
+  check-go:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/check_build.sh --only U "${VMIA_GO_OUT:-$VMIA_MOON_OUT/go-regression}"
+    options:
+      cache: false
 
   # ---- 2. Dual-arch bare-syscall guest GLES/EGL drivers & portable rootfs fixtures ------------
   guest-gles-x86_64:
@@ -148,6 +225,21 @@ tasks:
     inputs:
       - 'runtime/core/**/*'
       - 'runtime/host/wasm/**/*'
+      - 'runtime/host/nommu/**/*'
+      - 'runtime/host/gles/**/*'
+      - 'runtime/display/**/*'
+      - 'runtime/worker/wasm_x86_64.c'
+      - 'runtime/sources.txt'
+
+  build-wasm-mt:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/build_wasm.sh "$VMIA_MOON_OUT/wasm-mt" --mt
+    inputs:
+      - 'runtime/core/**/*'
+      - 'runtime/host/wasm/**/*'
+      - 'runtime/host/nommu/**/*'
       - 'runtime/host/gles/**/*'
       - 'runtime/display/**/*'
       - 'runtime/worker/wasm_x86_64.c'
@@ -566,6 +658,33 @@ tasks:
       - 'runtime/embed/js/node.mjs'
       - 'tests/matrix/threads_test.c'
 
+  live-wasm-mt-node:
+    script: |
+      set -eu
+      WASM="$VMIA_MOON_OUT/wasm-mt/vmia-mt.wasm"
+      PACK="$VMIA_MOON_OUT/alpine-x86_64.pack"
+      CPUS="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /bin/busybox nproc | tr -d '\r\n ')"
+      echo "WASM_MT_NPROC=$CPUS"
+      test "$CPUS" -gt 1
+      OUT="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /bin/busybox sh -c 'ls / | wc -l && echo WASM_MT_FORK_EXEC_OK')"
+      echo "$OUT"
+      echo "$OUT" | grep -q '^WASM_MT_FORK_EXEC_OK$'
+      OUT2="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/threads_test)"
+      echo "$OUT2"
+      echo "$OUT2" | grep -q 'THREADS_AND_MM_OK sum=400000 threads=4'
+    deps: ['build-wasm-mt', 'pack-rootfs-x86_64']
+    inputs:
+      - 'runtime/core/sched/**/*'
+      - 'runtime/core/event/**/*'
+      - 'runtime/core/task/**/*'
+      - 'runtime/host/wasm/**/*'
+      - 'runtime/host/nommu/**/*'
+      - 'runtime/worker/wasm_x86_64.c'
+      - 'runtime/embed/js/vmia.mjs'
+      - 'runtime/embed/js/mt_worker.mjs'
+      - 'runtime/embed/js/node.mjs'
+      - 'tests/matrix/threads_test.c'
+
   # ---- 4c. Live Linux x86-64 via QEMU Alpine 3.21 snapshot (runs on any host with qemu) ------
   live-linux-x86_64-qemu:
     script: |
@@ -836,7 +955,7 @@ tasks:
   build-all:
     command: 'true'
     inputs: []
-    deps: ['build-wasm', 'build-linux-x86_64', 'build-linux-aarch64', 'build-win32-x64', 'build-win32-arm64', 'build-darwin-arm64', 'build-darwin-rosetta', 'build-ios-device', 'build-ios-sim']
+    deps: ['build-wasm', 'build-wasm-mt', 'build-linux-x86_64', 'build-linux-aarch64', 'build-win32-x64', 'build-win32-arm64', 'build-darwin-arm64', 'build-darwin-rosetta', 'build-ios-device', 'build-ios-sim']
 
   live-macos:
     command: 'true'
@@ -847,6 +966,26 @@ tasks:
     command: 'true'
     inputs: []
     deps: ['live-cross-migrate-aarch64', 'live-cross-migrate-x86_64', 'live-cross-migrate-wasm']
+
+  ci-linux:
+    command: 'true'
+    inputs: []
+    deps: ['check-quick', 'check-linux-quick', 'unit-core-clang', 'unit-core-asan', 'unit-core-tsan', 'check-linux-leak', 'live-wasm-node', 'live-wasm-mt-node']
+
+  ci-macos:
+    command: 'true'
+    inputs: []
+    deps: ['check-quick', 'build-darwin-arm64', 'build-darwin-rosetta', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-wasm-node', 'live-wasm-mt-node']
+
+  ci-wine:
+    command: 'true'
+    inputs: []
+    deps: ['check-wine']
+
+  ci-go:
+    command: 'true'
+    inputs: []
+    deps: ['check-go']
 
   matrix-report:
     command: 'sh tests/matrix/run.sh $VMIA_MOON_OUT/matrix'
