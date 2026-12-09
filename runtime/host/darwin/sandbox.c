@@ -39,6 +39,7 @@ static int append_escaped_path_rule(char **buf, size_t *len, size_t *cap, const 
         append_str(buf, len, cap, " (subpath \""))
         return -1;
     for (const char *p = path; *p; ++p) {
+        if ((unsigned char)*p < 0x20 || *p == 0x7f) return -1; // reject control chars (SBPL injection defense)
         char esc[3] = {*p, 0, 0};
         if (*p == '\\' || *p == '"') {
             esc[0] = '\\';

@@ -70,10 +70,11 @@
        - `python3 -c "import sqlite3, json, urllib.request"`：AF_UNIX `552ms` → 共享内存通道 **`381ms` (-31.0%)**；
        - `:ro` 挂载写/删/`mkdir` 全部 `EROFS` 拦截、`--egress deny` `EACCES` 拦截、`python3`（`sqlite3` + 回环 TCP socket + `subprocess`）全部通过；
      - macOS arm64 交叉编译通过（Windows x64/ARM64 为编译级验证，未原生运行）。
-  6. **CBMC 6.11.0 形式化验证三件套（总计 847/847 条属性 `UNSATISFIABLE`）**：
+  6. **CBMC 6.11.0 形式化验证四件套（总计 1,130/1,130 条属性 `UNSATISFIABLE`）**：
      - [cbmc_broker_io.c](../../tests/security/cbmc_broker_io.c)（**408/408**）：逐字节撕裂读取 + 拷贝后并发篡改 + AF_UNIX 完整解包/`BIO_REGDIR`/`BIO_FDPATH` + `--conversion-check`，并附 2 项反空洞变异测试（`-DINJECT_DOUBLE_FETCH_BUG` 与 `-DINJECT_LINKAT_FOLLOW_BUG` 均确认报反例）；
-     - [cbmc_broker_stateful.c](../../tests/security/cbmc_broker_stateful.c)（**220/220**）：多步链式 VFS 归纳禁锢证明（含宿主机机密文件、指向宿主机的符号链接、动态 fd 表与 `dir_handle` 表，证明任意 3 步链式攻击均无法打开/硬链接/stat/删除宿主机机密 inode）；
-     - [cbmc_seccomp_bpf.c](../../tests/security/cbmc_seccomp_bpf.c)（**219/219**）：内置完整 Linux cBPF 虚拟机，对生产 `emit_allow_bst()` 生成的真实 `worker_cage` 字节码在**全 64 位 `(arch, nr)` 空间**证明充要等价（`ALLOW` 当且仅当 `X86_64 ∧ 非 x32 ∧ 在白名单内`）、零越界跳转、32 步内必终止，并证明 `deny_inet` BPF 在全 `(nr, arg0)` 空间 100% 拦截 `AF_INET`/`AF_INET6`；
-     - 在形式化建模阶段发现并同步修复了 3 处生产代码缺口：`serve_broker_io` 的 `BIO_MKNODAT` 补齐 FIFO/SOCK 白名单校验、`BIO_LINKAT` 禁绝 `AT_SYMLINK_FOLLOW`、`BIO_SOCKET` 收紧至仅允许 `AF_INET`/`AF_INET6` + `SOCK_STREAM`/`SOCK_DGRAM`，并统一收紧全部 `*at` flag 掩码。
+     - [cbmc_broker_stateful.c](../../tests/security/cbmc_broker_stateful.c)（**250/250**）：多步链式 VFS 归纳禁锢证明（含宿主机机密文件、`:ro` 只读挂载目录、指向宿主机的符号链接、动态 fd 表与 `dir_handle` 表，证明任意 3 步链式攻击均无法打开/硬链接/stat/删除宿主机机密 inode 或改写 `:ro` 挂载）；
+     - [cbmc_seccomp_bpf.c](../../tests/security/cbmc_seccomp_bpf.c)（**239/239**，x86-64）与 [cbmc_seccomp_bpf_arm64.c](../../tests/security/cbmc_seccomp_bpf_arm64.c)（**233/233**，AArch64）：内置完整 Linux cBPF 虚拟机，对生产 `emit_allow_bst()` 生成的真实 `worker_cage` 字节码在**双架构全 64 位 `(arch, nr)` 空间**证明充要等价（`ALLOW` 当且仅当目标 64 位架构 ∧ 非 x32/32 位兼容 ∧ 在白名单内 ∧ 非 `ioctl(TIOCSTI/TIOCLINUX)`）、零越界跳转、32 步内必终止，并证明 `deny_inet` BPF 在全 `(nr, arg0)` 空间 100% 拦截 `AF_INET`/`AF_INET6`；
+     - Linux ARM64（`aarch64-linux-musl`）零警告交叉编译通过（未在真实 ARM64 Linux 宿主机运行）；macOS Apple Silicon（`aarch64-macos`）`--engine hv` 与 `--engine shadow` 均已在本机实测 Seatbelt `(version 1) (deny default)` + `:ro` 只读拦截 + `--unsafe`，并在 [host/darwin/sandbox.c](../host/darwin/sandbox.c) 补齐 SBPL 控制字符注入防护；
+     - 在形式化建模与红队自攻阶段发现并同步修复了 8 处生产代码缺口：`BIO_MKNODAT` 补齐 FIFO/SOCK 白名单、`BIO_LINKAT` 禁绝 `AT_SYMLINK_FOLLOW`、`BIO_SOCKET` 收紧至 `AF_INET`/`AF_INET6` + `SOCK_STREAM`/`SOCK_DGRAM` + `0/TCP/UDP`、`worker_cage` 移除 `SYS_pidfd_getfd`/`SYS_seccomp`/`SYS_fchdir`、BPF 拦截 `TIOCSTI`/`TIOCLINUX`（`CVE-2017-5226`）、Broker 侧按最长前缀强制 `:ro` 返回 `-EROFS`、统一收紧全部 `*at` flag 掩码。
 - **后续（阶段 3）**：
   - 编写自动化跨平台红队逃逸回归测试并接入 `check_build.sh`；为 macOS Rosetta / Windows 增加原生逃逸回归记录。
