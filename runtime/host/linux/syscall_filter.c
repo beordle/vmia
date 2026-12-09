@@ -150,11 +150,12 @@ static int install_allowlist(uint32_t *allowed, size_t allowed_count, int restri
     filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
     filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
 #endif
-    // When running inside the worker cage, block fatal host-signal abuse (preventing a
-    // compromised worker from killing other same-UID host processes when no PID namespace exists):
+    // When running inside the worker cage, block ALL fatal/stop host signals (POSIX default Term/
+    // Core/Stop) so a compromised worker cannot kill/stop other same-UID host processes without a
+    // PID namespace. Every permitted signal (0, SIGCHLD=17, SIGWINCH=28) has POSIX default Ign:
     //   - kill(pid, sig): allow ONLY sig == 0 (liveness) or SIGCHLD (17), else EPERM
-    //   - tgkill(tgid, tid, sig): allow ONLY SIGCHLD (17) or LINUX_KICK_SIGNAL (64), else EPERM
-    //   - rt_tgsigqueueinfo(tgid, tid, sig, info): allow ONLY LINUX_KICK_SIGNAL (64), else EPERM
+    //   - tgkill(tgid, tid, sig): allow ONLY SIGCHLD (17), else EPERM
+    //   - rt_tgsigqueueinfo(tgid, tid, sig, info): allow ONLY SIGWINCH (28 = LINUX_KICK_SIGNAL), else EPERM
     if (restrict_signals) {
 #ifdef SYS_kill
         filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_kill, 0, 5);
@@ -165,17 +166,16 @@ static int install_allowlist(uint32_t *allowed, size_t allowed_count, int restri
         filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
 #endif
 #ifdef SYS_tgkill
-        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_tgkill, 0, 5);
+        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_tgkill, 0, 4);
         filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2]));
-        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 17u /* SIGCHLD */, 2, 0);
-        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 64u /* LINUX_KICK_SIGNAL */, 1, 0);
+        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 17u /* SIGCHLD */, 1, 0);
         filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
         filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
 #endif
 #ifdef SYS_rt_tgsigqueueinfo
         filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_rt_tgsigqueueinfo, 0, 4);
         filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2]));
-        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 64u /* LINUX_KICK_SIGNAL */, 1, 0);
+        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 28u /* SIGWINCH */, 1, 0);
         filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
         filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
 #endif

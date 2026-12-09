@@ -250,7 +250,9 @@ LinuxGuestThread *linux_thread_current(void);
 
 // The host signal that kicks a thread. It is also the guest's signal 64, which the worker still
 // catches and posts (linux_thread_is_kick tells the two apart), so the guest keeps every signal.
-enum { LINUX_KICK_SIGNAL = 64 };
+// SIGWINCH (28): POSIX default action is Ign, so even a compromised worker in a seccomp cage
+// cannot terminate any other same-UID host process via rt_tgsigqueueinfo.
+enum { LINUX_KICK_SIGNAL = 28 };
 // The host's part of a kick: marks `thread` interrupted and sends it LINUX_KICK_SIGNAL unless one
 // is on its way. Async-signal-safe.
 void linux_thread_kick(LinuxGuestThread *thread);
