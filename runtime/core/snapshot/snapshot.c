@@ -93,8 +93,13 @@ static void reserve(SnapshotWriter *writer, size_t size) {
     while (capacity < writer->used + size) capacity *= 2;
     unsigned char *buffer = realloc(writer->buffer, capacity);
     if (!buffer) {
-        writer->error = -LINUX_ENOMEM;
-        return;
+        buffer = malloc(capacity);
+        if (!buffer) {
+            writer->error = -LINUX_ENOMEM;
+            return;
+        }
+        if (writer->used) memcpy(buffer, writer->buffer, writer->used);
+        free(writer->buffer);
     }
     writer->buffer = buffer;
     writer->capacity = capacity;
@@ -783,6 +788,10 @@ static int put_pages_tier(KernelSnapshotSave *save, SnapshotWriter *out, GuestRe
                 skip_tier = (int)t != filter_tier;
             }
             int zero = skip_tier || (known && untouched[i]);
+            if (!zero && memory->swap && memory->swap->ready) {
+                error = memory->swap->ready(memory->swap_context, address, page);
+                if (error) break;
+            }
             const void *contents = zero ? NULL : guest_memory_data(memory, address);
             if (!zero) {
                 if (unreadable && !opened) {

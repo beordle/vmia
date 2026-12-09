@@ -23,7 +23,12 @@ typedef struct {
 
 static ChunkSlot *chunk_table;
 static size_t active_chunks;
+static size_t peak_chunks;
 static unsigned char *zero_page;
+static Esp32ReclaimFn reclaim_fn;
+static void *reclaim_ctx;
+static size_t reclaim_soft_limit;
+static int in_reclaim;
 
 static size_t hash_addr(uintptr_t addr) {
     uint32_t x = (uint32_t)(addr >> ESP32_CHUNK_SHIFT);
@@ -65,6 +70,7 @@ static int insert_chunk(uintptr_t addr) {
             s->addr = addr;
             s->holders = 1;
             ++active_chunks;
+            if (active_chunks > peak_chunks) peak_chunks = active_chunks;
             return 0;
         }
     }
@@ -73,7 +79,18 @@ static int insert_chunk(uintptr_t addr) {
 
 static uintptr_t alloc_chunk(void) {
     if (ensure_globals() < 0) return 0;
+    if (reclaim_fn && !in_reclaim && reclaim_soft_limit && active_chunks >= reclaim_soft_limit) {
+        in_reclaim = 1;
+        reclaim_fn(reclaim_ctx, 32);
+        in_reclaim = 0;
+    }
     unsigned char *p = aligned_alloc(ESP32_CHUNK_BYTES, ESP32_CHUNK_BYTES);
+    if (!p && reclaim_fn && !in_reclaim) {
+        in_reclaim = 1;
+        reclaim_fn(reclaim_ctx, 64);
+        in_reclaim = 0;
+        p = aligned_alloc(ESP32_CHUNK_BYTES, ESP32_CHUNK_BYTES);
+    }
     if (!p) return 0;
     if (insert_chunk((uintptr_t)p) < 0) {
         free(p);
@@ -133,6 +150,19 @@ static int shared_chunk(void *context, uintptr_t slot) {
 }
 
 size_t esp32_memory_active_chunks(void) { return active_chunks; }
+size_t esp32_memory_peak_chunks(void) { return peak_chunks; }
+
+int esp32_memory_is_owned_chunk(uintptr_t addr) {
+    if (!addr || addr == chunks.zero) return 0;
+    ChunkSlot *s = find_slot(addr);
+    return s && s->holders == 1;
+}
+
+void esp32_memory_set_reclaim(Esp32ReclaimFn fn, void *ctx, size_t soft_limit_chunks) {
+    reclaim_fn = fn;
+    reclaim_ctx = ctx;
+    reclaim_soft_limit = soft_limit_chunks;
+}
 
 static const NommuSpaceConfig esp32_space_config = {
     .chunks = &chunks,
