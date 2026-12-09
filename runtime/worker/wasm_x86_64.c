@@ -2312,18 +2312,6 @@ static int wasm_finish_member_cb(void *host, unsigned index, uint32_t pid, int i
     return 0;
 }
 
-static void wasm_after_all_cb(void *host, struct KernelSnapshotObject **shared_objects) {
-    WasmSessionRestoreHost *h = host;
-    KernelSnapshotRestore tmp_r = {.shared_objects = shared_objects};
-    for (unsigned i = 0; i < h->restored_count && !worker.stdio.console; ++i) {
-        if (kernel_pty_snapshot_take_console(&tmp_r, &h->procs[i]->files, &worker.stdio.console) > 0 &&
-            h->spec->tty && (h->spec->tty_cols || h->spec->tty_rows)) {
-            (void)wasm_stdio_resize(&worker.stdio, h->spec->tty_cols ? h->spec->tty_cols : 80,
-                                    h->spec->tty_rows ? h->spec->tty_rows : 24);
-        }
-    }
-}
-
 static int restore_wasm_snapshot(WasmProcess *self, const RunSpec *spec) {
     uint64_t snap_size = wasm_snapshot_size_import();
     if (!snap_size) return fail("restore requires vmia.snapshotSource(size, readRange)");
@@ -2353,9 +2341,17 @@ static int restore_wasm_snapshot(WasmProcess *self, const RunSpec *spec) {
     const KernelSnapshotSessionRestoreOps ops = {
         .prepare_member = wasm_prepare_member_cb,
         .finish_member = wasm_finish_member_cb,
-        .after_all = wasm_after_all_cb,
     };
     int err = kernel_snapshot_session_restore(snap_source, &ops, h, err_msg, sizeof(err_msg));
+    if (!err) {
+        for (unsigned i = 0; i < h->restored_count && !worker.stdio.console; ++i) {
+            if (!kernel_pty_attach_console(&worker.instance.instance, &h->procs[i]->files, &worker.stdio.console) &&
+                worker.stdio.console && spec->tty && (spec->tty_cols || spec->tty_rows)) {
+                (void)wasm_stdio_resize(&worker.stdio, spec->tty_cols ? spec->tty_cols : 80,
+                                        spec->tty_rows ? spec->tty_rows : 24);
+            }
+        }
+    }
     free(h);
     free(remap);
     if (err) {

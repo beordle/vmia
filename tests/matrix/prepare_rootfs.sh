@@ -80,5 +80,7 @@ cp -a "$OUT/guest-gles/$ARCH/lib"*.so* "$ROOTFS/usr/lib/vmia/"
     "$ROOT/tests/matrix/threads_test.c" -lpthread -o "$ROOTFS/usr/bin/threads_test"
 "$ZIG" cc -target "$TARGET" -fPIE -pie -O2 -Wall -Wextra -Werror -Wno-sign-compare \
     "$ROOT/tests/web/wl_window.c" -o "$ROOTFS/usr/bin/wl_window"
+"$ZIG" cc -target "$TARGET" -fPIE -pie -O2 -Wall -Wextra -Werror \
+    "$ROOT/tests/matrix/pty_migrate_test.c" -o "$ROOTFS/usr/bin/pty_migrate_test"
 
 echo "prepared $ROOTFS ($ARCH)"

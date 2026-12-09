@@ -21,6 +21,8 @@
 #include "../posix/host_events.h"
 #include "../../abi/guest_abi.h"
 #include "host/posix/errno_map.h"
+#include "core/tty/pty.h"
+#include "host/posix/pty_bridge.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
 #include "core/task/exec_hooks.h"
@@ -864,6 +866,21 @@ void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore) {
 }
 
 int darwin_guest_checkpoint_restored(void) {
+    GuestFileDescription *master = NULL;
+    if (!kernel_pty_attach_console(root.process.instance, &root.files, &master) && master) {
+        int in_dup = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+        int out_dup = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+        if (in_dup >= 0 && out_dup >= 0) {
+            if (posix_pty_bridge_attach(master, in_dup, out_dup, -1)) {
+                close(in_dup);
+                close(out_dup);
+            }
+        } else {
+            if (in_dup >= 0) close(in_dup);
+            if (out_dup >= 0) close(out_dup);
+            guest_file_release(master);
+        }
+    }
     kernel_wake_service_arm(&shared_instance.wake, 1);
     return (int)job_call((JobRequest){.operation = JOB_CHECKPOINT_RESTORED}, -1, NULL);
 }
@@ -1245,6 +1262,7 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
     const void *pack_copy = NULL;
     size_t pack_copy_size = 0;
     uint64_t pack_file_offset = args[5];
+
     if (!is_anon) {
         const GuestFdResource *res = guest_fd_get(files, (int)(uint32_t)args[4]);
         if (!res) return -LINUX_EBADF;
@@ -1872,6 +1890,7 @@ void darwin_guest_terminal_signal(int signal) { kernel_signal_from_terminal(&roo
 void darwin_guest_on_exit(int status) {
     kernel_builtin_exit(&mounts.vfs);
     kernel_tmpfs_rights_exit(root.process.instance);
+    posix_pty_bridge_flush();
     // A forked process's end is the supervisor's to attest, and its parent's worker imports it
     // (darwin_instance_shared_import): it leaves its CPU times. The first process, which the
     // supervisor started, reports its own.

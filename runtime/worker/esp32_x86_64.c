@@ -37,6 +37,7 @@
 #include "core/task/vdso.h"
 #include "core/task/vfork.h"
 #include "core/snapshot/snapshot.h"
+#include "core/tty/pty.h"
 #include "host/esp32/http_source.h"
 #include "host/esp32/memory.h"
 #include "host/esp32/net_wait.h"
@@ -128,9 +129,16 @@ static struct {
     uint64_t processes_made;
     uint64_t lift_ns;
     uint64_t blocks_run;
+    VmiaEsp32InputRead input_read;
+    void *input_ctx;
     int finished;
     int status;
 } worker;
+
+void vmia_esp32_set_input(VmiaEsp32InputRead read_cb, void *ctx) {
+    worker.input_read = read_cb;
+    worker.input_ctx = ctx;
+}
 
 static Esp32Process *process_of(KernelProcess *p) { return (Esp32Process *)p; }
 static Esp32Thread *thread_of(KernelTask *task) {
@@ -442,8 +450,16 @@ static void sched_idle(void *ctx, const KernelSchedNative *n, size_t c, int64_t 
     if (esp32_net_wait(n, c, wait_us) < 0 && wait_us > 0) usleep((useconds_t)wait_us);
 }
 
+static void pump_console_input(void) {
+    if (!worker.input_read) return;
+    unsigned char buf[128];
+    size_t n = worker.input_read(worker.input_ctx, buf, sizeof(buf));
+    if (n > 0) (void)wasm_stdio_push(&worker.stdio, buf, n);
+}
+
 static void run_sched_loop(void) {
     while (!worker.finished) {
+        pump_console_input();
         int64_t deadline = -1;
         int ran = kernel_sched_step(&worker.sched, &deadline);
         let_go();
@@ -960,7 +976,11 @@ static int esp32_finish_member_cb(void *host, unsigned index, uint32_t pid, int 
 }
 
 int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const char *snapshot_url, int lazy) {
+    VmiaEsp32InputRead saved_input = worker.input_read;
+    void *saved_ctx = worker.input_ctx;
     memset(&worker, 0, sizeof(worker));
+    worker.input_read = saved_input;
+    worker.input_ctx = saved_ctx;
     kernel_clock_set_offset_ns(0);
     if (!rootfs_pack || !rootfs_size || !snapshot_url) return 125;
 
@@ -1022,6 +1042,8 @@ int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const ch
 
     int64_t t_init = host_clock_monotonic_ns();
     int err = kernel_snapshot_session_restore(&worker.lazy_source, &sops, sh, err_msg, sizeof(err_msg));
+    if (!err && !worker.stdio.console)
+        (void)kernel_pty_attach_console(&worker.instance.instance, &self->files, &worker.stdio.console);
     free(sh);
     if (err) {
         fprintf(stderr, "vmia-esp32: restore failed (%d): %s\n", err, err_msg[0] ? err_msg : "error");
@@ -1076,8 +1098,12 @@ int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const ch
     return worker.status;
 }
 
-int vmia_esp32_run(const void *rootfs_pack, size_t rootfs_size, int argc, const char *const *argv) {
+static int vmia_esp32_run_internal(const void *rootfs_pack, size_t rootfs_size, int argc, const char *const *argv,
+                                   int tty, unsigned cols, unsigned rows, VmiaEsp32InputRead input_read,
+                                   void *input_ctx) {
     memset(&worker, 0, sizeof(worker));
+    worker.input_read = input_read;
+    worker.input_ctx = input_ctx;
     kernel_clock_set_offset_ns(0);
     if (!rootfs_pack || !rootfs_size || argc <= 0 || !argv || !argv[0]) return 125;
 
@@ -1130,7 +1156,8 @@ int vmia_esp32_run(const void *rootfs_pack, size_t rootfs_size, int argc, const 
     if (merr) { fprintf(stderr, "vmia-esp32: mount: %s\n", merr); return 125; }
     worker.mounts.vfs.proc.cpu_features = worker.cpu_features;
 
-    if (wasm_stdio_open(&worker.stdio, &self->files)) {
+    if (tty ? wasm_stdio_open_console(&worker.stdio, &self->main_thread.task, &self->files, cols, rows)
+            : wasm_stdio_open(&worker.stdio, &self->files)) {
         fprintf(stderr, "vmia-esp32: stdio init failed\n");
         return 125;
     }
@@ -1161,4 +1188,13 @@ int vmia_esp32_run(const void *rootfs_pack, size_t rootfs_size, int argc, const 
     run_sched_loop();
     wasm_stdio_flush(&worker.stdio);
     return worker.status;
+}
+
+int vmia_esp32_run(const void *rootfs_pack, size_t rootfs_size, int argc, const char *const *argv) {
+    return vmia_esp32_run_internal(rootfs_pack, rootfs_size, argc, argv, 0, 0, 0, NULL, NULL);
+}
+
+int vmia_esp32_run_console(const void *rootfs_pack, size_t rootfs_size, int argc, const char *const *argv,
+                           unsigned cols, unsigned rows, VmiaEsp32InputRead input_read, void *input_ctx) {
+    return vmia_esp32_run_internal(rootfs_pack, rootfs_size, argc, argv, 1, cols, rows, input_read, input_ctx);
 }

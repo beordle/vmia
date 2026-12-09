@@ -684,6 +684,7 @@ tasks:
       os: 'macos'
     inputs:
       - 'runtime/core/snapshot/**/*'
+      - 'runtime/core/tty/**/*'
       - 'runtime/abi/**/*'
       - 'runtime/host/darwin/window_memory.*'
       - 'runtime/host/darwin/fixed_native.*'
@@ -695,6 +696,7 @@ tasks:
       - 'tests/matrix/cross_os_migrate.sh'
       - 'tests/matrix/qemu_linux.py'
       - 'tests/matrix/counter.c'
+      - 'tests/matrix/pty_migrate_test.c'
 
   live-cross-migrate-x86_64:
     command: 'sh tests/matrix/cross_os_migrate.sh x86_64 $VMIA_MOON_OUT'
@@ -703,6 +705,7 @@ tasks:
       os: 'macos'
     inputs:
       - 'runtime/core/snapshot/**/*'
+      - 'runtime/core/tty/**/*'
       - 'runtime/abi/**/*'
       - 'runtime/host/darwin/memory_x86_64.*'
       - 'runtime/host/darwin/program_x86_64.*'
@@ -712,6 +715,7 @@ tasks:
       - 'tests/matrix/cross_os_migrate.sh'
       - 'tests/matrix/qemu_linux.py'
       - 'tests/matrix/counter.c'
+      - 'tests/matrix/pty_migrate_test.c'
 
   live-cross-migrate-wasm:
     command: 'node tests/matrix/wasm_cross_migrate.mjs wasm-rosetta $VMIA_MOON_OUT/wasm/vmia.wasm $VMIA_MOON_OUT/alpine-x86_64.pack $VMIA_MOON_OUT/macos-x86_64'
