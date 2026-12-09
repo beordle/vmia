@@ -2688,9 +2688,11 @@ static void enter_linux_sandbox(const RunSpec *spec) {
 int instance_run(const RunSpec *spec) {
     if (spec->engine && strcmp(spec->engine, "hv") == 0)
         fail("--engine hv is only supported on macOS Apple Silicon");
-    if (spec->unsafe && !debug_option("shadow-hybrid")) {
-        // --unsafe enables high-performance native/shadow hybrid mode on Linux x86-64 while
-        // preserving any --debug switches already passed on the command line.
+#if !defined(__aarch64__)
+    if (!debug_option("shadow-hybrid") && !debug_option("no-seccomp")) {
+        // Auto-enable native/shadow hybrid acceleration on audited Linux x86-64 CPUs in BOTH
+        // default safe mode (protected by Landlock / zero-open seccomp-bpf cage + zero-trust
+        // broker) and --unsafe mode. Unaudited CPUs fall back to pure shadow automatically.
         const char **merged = malloc((spec->debug.count + 1) * sizeof(*merged));
         if (merged) {
             if (spec->debug.count) memcpy(merged, spec->debug.items, spec->debug.count * sizeof(*merged));
@@ -2698,6 +2700,7 @@ int instance_run(const RunSpec *spec) {
             (void)debug_options_set(merged, spec->debug.count + 1, instance_debug_options);
         }
     }
+#endif
     // -d: the instance is the child's; this process waits until it runs (host/posix/detach.h).
     int detached;
     if (spec->detach) {
@@ -2823,6 +2826,8 @@ int instance_run(const RunSpec *spec) {
     if (started) restore = 0;
     if (restore) {
         restore_snapshot(self, spec->restore, &config);
+        // Snapshot file is now closed: lock restored worker into the same seccomp-bpf cage.
+        enter_worker_cage(spec, 0);
         GuestFileDescription *restored_pty = NULL;
         if (!kernel_pty_attach_console(&worker.instance.instance, &self->files, &restored_pty) && restored_pty) {
             int in_dup = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
