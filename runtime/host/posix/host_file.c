@@ -542,9 +542,16 @@ const DebugOptionInfo host_file_debug_options[] = {
     {NULL, NULL, NULL},
 };
 
+static int host_file_caged;
+static int (*fchmod_broker)(int fd, unsigned mode);
+
+void host_file_set_caged(int caged) { host_file_caged = caged; }
+void host_file_set_fchmod_broker(int (*fn)(int fd, unsigned mode)) { fchmod_broker = fn; }
+
 // --debug test-owner-unsupported: the host file system keeps no attributes, for the tests of
 // what a chown does there.
 static int owner_unsupported(void) {
+    if (host_file_caged) return 1;
     static int known = -1;
     if (known < 0) known = debug_option("test-owner-unsupported") != NULL;
     return known;
@@ -725,11 +732,10 @@ int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, u
     if (!error) needed = kernel_owner_update(read_owner(&file, &current) > 0 ? &current : NULL, uid, gid, mode, 0, &owner);
     if (!error) error = write_owner(&file, needed ? &owner : NULL);
     kernel_owner_forget((uint64_t)status.st_dev, (uint64_t)status.st_ino);
-    if (!error && (status.st_mode & 07777) != (mode & 07777)) {
-        int result = itself ? fchmod(dir, (mode_t)(mode & 07777))
-                            : fchmodat(dir, name, (mode_t)(mode & 07777), nofollow ? AT_SYMLINK_NOFOLLOW : 0);
-        if (result) error = -linux_errno_from_posix(errno);
-    }
+    if (!error && (status.st_mode & 07777) != (mode & 07777) &&
+        (itself ? (fchmod_broker ? fchmod_broker(dir, mode & 07777u) : fchmod(dir, (mode_t)(mode & 07777)))
+                : fchmodat(dir, name, (mode_t)(mode & 07777), nofollow ? AT_SYMLINK_NOFOLLOW : 0)))
+        error = -linux_errno_from_posix(errno);
     return error;
 }
 
@@ -860,6 +866,7 @@ static int reopen_pipe_fd(int source, uint64_t flags) {
 }
 
 static int reopen_pipe(void *object, uint64_t flags, GuestFdResource *out) {
+    if (host_file_caged) return -LINUX_ENOSYS;
     if (flags & KOPEN_PATH) return -LINUX_ENOSYS;
     const HostFile *source = object;
     if (!file_is_anon_pipe(source)) return -LINUX_ENOSYS;
@@ -963,13 +970,23 @@ static int file_fsync(void *object, int data_only) {
 
 static int file_chmod(void *object, uint32_t mode) {
     int fd = ((HostFile *)object)->fd;
-    if (fchmod(fd, (mode_t)(mode & 07777))) return (int)result_of(-1);
+    if (fchmod_broker ? fchmod_broker(fd, mode & 07777u) : fchmod(fd, (mode_t)(mode & 07777)))
+        return (int)result_of(-1);
     host_owner_chmod_at(fd, ".", 0, mode);
     return 0;
 }
 
 static int file_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode) {
-    return host_owner_chown_at(((HostFile *)object)->fd, ".", 0, uid, gid, mode);
+    int fd = ((HostFile *)object)->fd;
+    if (fchmod_broker) {
+        struct stat status;
+        if (fstat(fd, &status)) return (int)result_of(-1);
+        if (!S_ISLNK(status.st_mode) && (status.st_mode & 07777) != (mode & 07777) &&
+            fchmod_broker(fd, mode & 07777u))
+            return (int)result_of(-1);
+        return 0;
+    }
+    return host_owner_chown_at(fd, ".", 0, uid, gid, mode);
 }
 
 void host_times_from_kernel(const KernelTimespec times[2], struct timespec out[2]) {

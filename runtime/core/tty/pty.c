@@ -29,6 +29,7 @@ enum { TCIFLUSH = 0, TCOFLUSH = 1, TCIOFLUSH = 2, TCOOFF = 0, TCOON = 1 };
 typedef struct {
     struct Instance *instance;
     KernelObjectId id;
+    uint32_t end_slot; // 1-based slot in KernelPtyArea.ends (cached at open/adopt)
     uint32_t index; // the terminal's
     int master;
     int host_pinned; // process-independent hold (kernel_pty_console): released in pty_close
@@ -43,7 +44,7 @@ static void lock(struct Instance *instance) { kernel_ptable_lock_word(instance->
 static void unlock(struct Instance *instance) { kernel_ptable_unlock_word(&instance->ptys->lock); }
 
 static KernelPty *pty_of(const PtyFile *file) { return &area_of(file->instance)->ptys[file->index]; }
-static KernelPtyEnd *end_of(const PtyFile *file) { return &area_of(file->instance)->ends[file->id.index]; }
+static KernelPtyEnd *end_of(const PtyFile *file) { return &area_of(file->instance)->ends[file->end_slot - 1u]; }
 
 uint32_t kernel_pty_id(uint32_t number) {
     return (number & 0xff) | ((uint32_t)KERNEL_PTS_MAJOR << 8) | ((number & ~0xffu) << 12);
@@ -73,13 +74,15 @@ static void notify_async(struct Instance *instance, uint32_t index, int master, 
     size_t count = 0;
     KernelPtyArea *area = area_of(instance);
     lock(instance);
-    if (area->ptys[index].asyncs)
-        for (uint32_t i = 1; i < area->ends_used && count < sizeof(recipients) / sizeof(*recipients); ++i) {
-            const KernelPtyEnd *end = &area->ends[i];
+    if (area->ptys[index].asyncs) {
+        KERNEL_SLOT_POOL_FOR_EACH(area, end_pool, slot) {
+            if (count == sizeof(recipients) / sizeof(*recipients)) break;
+            const KernelPtyEnd *end = &area->ends[slot - 1u];
             if (end->pty == index + 1 && end->master == master && end->async.async && end->async.owner &&
                 kernel_object_live(instance->objects, end->id))
                 recipients[count++] = end->async;
         }
+    }
     unlock(instance);
     if (!count) return;
     uint32_t band = code == LINUX_POLL_IN ? GUEST_EVENT_IN | GUEST_EVENT_RDNORM
@@ -95,8 +98,8 @@ static uint64_t reap_locked(struct Instance *instance, uint64_t *hangups) {
     KernelPtyArea *area = area_of(instance);
     uint64_t touched = 0;
     *hangups = 0;
-    for (uint32_t index = 1; index < area->ends_used; ++index) {
-        KernelPtyEnd *end = &area->ends[index];
+    KERNEL_SLOT_POOL_FOR_EACH(area, end_pool, slot) {
+        KernelPtyEnd *end = &area->ends[slot - 1u];
         if (!end->pty || kernel_object_live(instance->objects, end->id)) continue;
         uint32_t number = end->pty - 1u;
         KernelPty *pty = &area->ptys[number];
@@ -109,10 +112,10 @@ static uint64_t reap_locked(struct Instance *instance, uint64_t *hangups) {
             --pty->replicas;
         }
         *end = (KernelPtyEnd){0};
+        KERNEL_SLOT_POOL_FREE(area, end_pool, slot);
         touched |= UINT64_C(1) << number;
         if (pty->master_closed && !pty->replicas) pty->used = 0; // its number is free
     }
-    while (area->ends_used > 1 && !area->ends[area->ends_used - 1].pty) --area->ends_used;
     return touched;
 }
 
@@ -154,12 +157,23 @@ static int64_t pty_read(void *object, void *buffer, size_t count, unsigned flags
     int64_t result;
     uint32_t wake = 0;
     if (file->master) {
-        result = (int64_t)kernel_tty_take_output(&pty->line, buffer, count);
-        if (result > 0) wake = GUEST_EVENT_OUT;
-        else if (!count) result = 0;
-        // Once the replica is gone, and what it wrote is read: EIO, as Linux's master.
-        else if (pty->replica_opened && !pty->replicas) result = -LINUX_EIO;
-        else result = -LINUX_EAGAIN;
+        if (!count) result = 0;
+        else if (pty->packet) {
+            uint8_t *out = buffer;
+            size_t taken = count > 1 ? kernel_tty_take_output(&pty->line, out + 1, count - 1) : 0;
+            if (taken > 0) {
+                out[0] = 0; // TIOCPKT_DATA
+                result = (int64_t)(1 + taken);
+                wake = GUEST_EVENT_OUT;
+            } else if (pty->replica_opened && !pty->replicas) result = -LINUX_EIO;
+            else result = -LINUX_EAGAIN;
+        } else {
+            result = (int64_t)kernel_tty_take_output(&pty->line, buffer, count);
+            if (result > 0) wake = GUEST_EVENT_OUT;
+            // Once the replica is gone, and what it wrote is read: EIO, as Linux's master.
+            else if (pty->replica_opened && !pty->replicas) result = -LINUX_EIO;
+            else result = -LINUX_EAGAIN;
+        }
     } else if (pty->master_closed) {
         result = 0; // hung up
     } else {
@@ -257,7 +271,8 @@ static int64_t pty_ioctl(void *object, uint32_t request, void *argument) {
     uint32_t value32 = 0;
     uint64_t value = 0;
     if (request == KERNEL_TCFLSH || request == KERNEL_TCXONC) memcpy(&value, argument, sizeof(value));
-    if (request == KERNEL_TIOCSPTLCK || request == KERNEL_TIOCSETD) memcpy(&value32, argument, sizeof(value32));
+    if (request == KERNEL_TIOCSPTLCK || request == KERNEL_TIOCSETD || request == KERNEL_TIOCPKT)
+        memcpy(&value32, argument, sizeof(value32));
     lock(instance);
     KernelPty *pty = pty_of(file);
     int64_t result = 0;
@@ -336,6 +351,17 @@ static int64_t pty_ioctl(void *object, uint32_t request, void *argument) {
         if (!file->master) result = -LINUX_ENOTTY;
         else {
             value32 = pty->locked;
+            memcpy(argument, &value32, sizeof(value32));
+        }
+        break;
+    case KERNEL_TIOCPKT:
+        if (!file->master) result = -LINUX_ENOTTY;
+        else pty->packet = value32 != 0;
+        break;
+    case KERNEL_TIOCGPKT:
+        if (!file->master) result = -LINUX_ENOTTY;
+        else {
+            value32 = pty->packet;
             memcpy(argument, &value32, sizeof(value32));
         }
         break;
@@ -503,18 +529,22 @@ int kernel_pty_file(const GuestFdResource *resource) {
 
 // ---- Opening ------------------------------------------------------------------------------------
 
-static GuestFdResource bind_file(PtyFile *file, struct Instance *instance, KernelObjectId id, uint32_t index,
-                                 int master) {
-    *file = (PtyFile){.instance = instance, .id = id, .index = index, .master = master};
+static GuestFdResource bind_file(PtyFile *file, struct Instance *instance, KernelObjectId id, uint32_t end_slot,
+                                 uint32_t index, int master) {
+    *file = (PtyFile){.instance = instance, .id = id, .end_slot = end_slot, .index = index, .master = master};
     kernel_wake_watch(instance->wake, &file->watch, &instance->ptys->ptys[index].changed);
     return (GuestFdResource){.metadata = file, .ops = &pty_ops, .kind = GUEST_FILE_KERNEL};
 }
 
-static void install_end(KernelPtyArea *area, KernelObjectId id, uint32_t index, int master, uint64_t kflags) {
-    area->ends[id.index] = (KernelPtyEnd){.id = id, .pty = (uint16_t)(index + 1), .master = (uint8_t)master,
-                                          .flags = (uint32_t)(kflags & (KOPEN_ACCMODE | SETFL_FLAGS)) |
-                                                   KOPEN_LARGEFILE};
-    if (area->ends_used <= id.index) area->ends_used = id.index + 1;
+static uint32_t install_end(struct Instance *instance, KernelObjectId id, uint32_t index, int master, uint64_t kflags) {
+    KernelPtyArea *area = area_of(instance);
+    uint32_t slot = KERNEL_SLOT_POOL_ALLOC(area, end_pool, KERNEL_PTY_ENDS);
+    if (!slot) return 0;
+    area->ends[slot - 1u] = (KernelPtyEnd){.id = id, .pty = (uint16_t)(index + 1), .master = (uint8_t)master,
+                                           .flags = (uint32_t)(kflags & (KOPEN_ACCMODE | SETFL_FLAGS)) |
+                                                    KOPEN_LARGEFILE};
+    kernel_object_set_slot(instance->objects, id, slot);
+    return slot;
 }
 
 // An end's object and file, before the terminal is chosen.
@@ -545,25 +575,29 @@ int kernel_pty_open_master(struct Instance *instance, uint64_t kflags, GuestFdRe
     touched = reap_locked(instance, &hangups);
     uint32_t index = 0;
     while (index < KERNEL_PTYS && area->ptys[index].used) ++index;
+    uint32_t end_slot = 0;
     if (index < KERNEL_PTYS) {
-        KernelPty *pty = &area->ptys[index];
-        pty->used = 1;
-        pty->locked = 1;
-        pty->master_closed = pty->replica_opened = 0;
-        pty->replicas = pty->asyncs = 0;
-        pty->uid = cred ? cred->fsuid : 0;
-        pty->gid = KERNEL_TTY_GID;
-        kernel_tty_line_init(&pty->line);
-        install_end(area, id, index, 1, kflags);
+        end_slot = install_end(instance, id, index, 1, kflags);
+        if (end_slot) {
+            KernelPty *pty = &area->ptys[index];
+            pty->used = 1;
+            pty->locked = 1;
+            pty->packet = 0;
+            pty->master_closed = pty->replica_opened = 0;
+            pty->replicas = pty->asyncs = 0;
+            pty->uid = cred ? cred->fsuid : 0;
+            pty->gid = KERNEL_TTY_GID;
+            kernel_tty_line_init(&pty->line);
+        }
     }
     unlock(instance);
     after_reap(instance, touched, hangups);
-    if (index == KERNEL_PTYS) {
+    if (index == KERNEL_PTYS || !end_slot) {
         kernel_object_put(instance->objects, id);
         free(file);
-        return -LINUX_ENOSPC;
+        return index == KERNEL_PTYS ? -LINUX_ENOSPC : -LINUX_ENFILE;
     }
-    *out = bind_file(file, instance, id, index, 1);
+    *out = bind_file(file, instance, id, end_slot, index, 1);
     return 0;
 }
 
@@ -575,21 +609,29 @@ int kernel_pty_open_replica(struct Instance *instance, uint32_t number, uint64_t
     int error = new_end(instance, kflags, &id, &file);
     if (error) return error;
     KernelPtyArea *area = area_of(instance);
+    uint32_t end_slot = 0;
+    uint64_t touched = 0, hangups = 0;
     lock(instance);
+    touched = reap_locked(instance, &hangups);
     KernelPty *pty = &area->ptys[number];
     error = !pty->used || pty->master_closed ? -LINUX_ENOENT : pty->locked ? -LINUX_EIO : 0;
     if (!error) {
-        ++pty->replicas;
-        pty->replica_opened = 1;
-        install_end(area, id, number, 0, kflags);
+        end_slot = install_end(instance, id, number, 0, kflags);
+        if (end_slot) {
+            ++pty->replicas;
+            pty->replica_opened = 1;
+        } else {
+            error = -LINUX_ENFILE;
+        }
     }
     unlock(instance);
+    after_reap(instance, touched, hangups);
     if (error) {
         kernel_object_put(instance->objects, id);
         free(file);
         return error;
     }
-    *out = bind_file(file, instance, id, number, 0);
+    *out = bind_file(file, instance, id, end_slot, number, 0);
     changed(instance, number, GUEST_EVENT_OUT);
     return 0;
 }
@@ -668,15 +710,16 @@ int kernel_pty_adopt(struct Instance *instance, KernelObjectId id, GuestFdResour
         !kernel_object_held(instance->objects, id, instance->processes->self))
         return -LINUX_ESTALE;
     lock(instance);
-    const KernelPtyEnd *end = &area_of(instance)->ends[id.index];
-    int same = end->pty && kernel_object_same(end->id, id);
+    uint32_t slot = kernel_object_slot(instance->objects, id);
+    const KernelPtyEnd *end = slot && slot <= KERNEL_PTY_ENDS ? &area_of(instance)->ends[slot - 1u] : NULL;
+    int same = end && end->pty && kernel_object_same(end->id, id);
     uint32_t index = same ? end->pty - 1u : 0;
     int master = same && end->master;
     unlock(instance);
     if (!same) return -LINUX_ESTALE;
     PtyFile *file = calloc(1, sizeof(*file));
     if (!file) return -LINUX_ENOMEM;
-    *out = bind_file(file, instance, id, index, master);
+    *out = bind_file(file, instance, id, slot, index, master);
     return 0;
 }
 
@@ -930,11 +973,18 @@ static int pty_snapshot_restore(KernelSnapshotRestore *restore, uint32_t version
             int rerr = new_end(instance, h.flags, &rep_id, &rep_file);
             if (rerr) return rerr;
             lock(instance);
-            ++area->ptys[h.number].replicas;
-            area->ptys[h.number].replica_opened = 1;
-            install_end(area, rep_id, h.number, 0, h.flags);
+            uint32_t rep_slot = install_end(instance, rep_id, h.number, 0, h.flags);
+            if (rep_slot) {
+                ++area->ptys[h.number].replicas;
+                area->ptys[h.number].replica_opened = 1;
+            }
             unlock(instance);
-            *out = bind_file(rep_file, instance, rep_id, h.number, 0);
+            if (!rep_slot) {
+                kernel_object_put(instance->objects, rep_id);
+                free(rep_file);
+                return -LINUX_ENFILE;
+            }
+            *out = bind_file(rep_file, instance, rep_id, rep_slot, h.number, 0);
             return 0;
         }
         if (!conflict) {
@@ -969,12 +1019,17 @@ static int pty_snapshot_restore(KernelSnapshotRestore *restore, uint32_t version
         PtyFile *master_file;
         int err = new_end(instance, h.flags, &master_id, &master_file);
         if (err) return err;
-        KernelPtyArea *area = area_of(instance);
         lock(instance);
-        install_end(area, master_id, kept->index, 1, (h.flags & (KOPEN_ACCMODE | SETFL_FLAGS)) | KOPEN_LARGEFILE);
+        uint32_t master_slot =
+            install_end(instance, master_id, kept->index, 1, (h.flags & (KOPEN_ACCMODE | SETFL_FLAGS)) | KOPEN_LARGEFILE);
         unlock(instance);
+        if (!master_slot) {
+            kernel_object_put(instance->objects, master_id);
+            free(master_file);
+            return -LINUX_ENFILE;
+        }
         kept->master_taken = 1;
-        *out = bind_file(master_file, instance, master_id, kept->index, 1);
+        *out = bind_file(master_file, instance, master_id, master_slot, kept->index, 1);
         return 0;
     }
 
@@ -984,12 +1039,19 @@ static int pty_snapshot_restore(KernelSnapshotRestore *restore, uint32_t version
     if (err) return err;
     KernelPtyArea *area = area_of(instance);
     lock(instance);
-    KernelPty *pty = &area->ptys[kept->index];
-    ++pty->replicas;
-    pty->replica_opened = 1;
-    install_end(area, rep_id, kept->index, 0, h.flags);
+    uint32_t rep_slot = install_end(instance, rep_id, kept->index, 0, h.flags);
+    if (rep_slot) {
+        KernelPty *pty = &area->ptys[kept->index];
+        ++pty->replicas;
+        pty->replica_opened = 1;
+    }
     unlock(instance);
-    *out = bind_file(rep_file, instance, rep_id, kept->index, 0);
+    if (!rep_slot) {
+        kernel_object_put(instance->objects, rep_id);
+        free(rep_file);
+        return -LINUX_ENFILE;
+    }
+    *out = bind_file(rep_file, instance, rep_id, rep_slot, kept->index, 0);
     return 0;
 }
 
@@ -1031,8 +1093,8 @@ int kernel_pty_attach_console(struct Instance *instance, GuestFdTable *table, Gu
         unlock(instance);
         return 0;
     }
-    for (uint32_t i = 1; i < area->ends_used; ++i) {
-        const KernelPtyEnd *end = &area->ends[i];
+    KERNEL_SLOT_POOL_FOR_EACH(area, end_pool, slot) {
+        const KernelPtyEnd *end = &area->ends[slot - 1u];
         if (end->pty == number + 1u && end->master && kernel_object_live(instance->objects, end->id)) {
             unlock(instance);
             return 0;
@@ -1045,11 +1107,16 @@ int kernel_pty_attach_console(struct Instance *instance, GuestFdTable *table, Gu
     int error = new_end(instance, KOPEN_RDWR | KOPEN_NONBLOCK, &id, &file);
     if (error) return error;
     lock(instance);
-    pty->master_closed = 0;
-    install_end(area, id, number, 1, KOPEN_RDWR | KOPEN_NONBLOCK);
+    uint32_t end_slot = install_end(instance, id, number, 1, KOPEN_RDWR | KOPEN_NONBLOCK);
+    if (end_slot) pty->master_closed = 0;
     unlock(instance);
+    if (!end_slot) {
+        kernel_object_put(instance->objects, id);
+        free(file);
+        return -LINUX_ENFILE;
+    }
 
-    GuestFdResource res = bind_file(file, instance, id, number, 1);
+    GuestFdResource res = bind_file(file, instance, id, end_slot, number, 1);
     GuestFileDescription *own = description(res);
     if (!own) {
         if (res.ops && res.ops->close) res.ops->close(res.metadata);

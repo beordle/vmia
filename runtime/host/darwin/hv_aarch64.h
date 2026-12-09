@@ -15,7 +15,10 @@
 extern const DebugOptionInfo hv_aarch64_debug_options[];
 extern const DarwinGuestEngine hv_aarch64_guest_engine;
 
-// Returns non-zero if `--debug engine=hv` was requested.
+// Sets the CLI `--engine` preference ("auto", "hv", "shadow", or NULL).
+void hv_aarch64_set_engine(const char *engine);
+
+// Returns non-zero if `--engine hv` or `--debug engine=hv` was requested.
 int hv_aarch64_selected(void);
 
 // Registers the M:N in-process fork/exec ops for hv_aarch64 (single hv_vm, per-process TTBR0_EL1).

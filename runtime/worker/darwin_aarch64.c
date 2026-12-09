@@ -111,6 +111,7 @@ static int inprocess_wanted(const DarwinGuestSpace *space, const WindowSetting *
 static void say_ready(const void *start) { worker_start_ready(start); }
 
 int darwin_worker_main(const WorkerStart *start) {
+    hv_aarch64_set_engine(start->engine);
     const char *page_error = guest_abi_check_host_page(&guest_abi_aarch64, (size_t)getpagesize());
     if (page_error) return report(page_error);
     // Every process is one of an instance (host/darwin/instance.c), whose supervisor started it.

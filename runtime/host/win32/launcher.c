@@ -651,7 +651,8 @@ static int read_spec(const RunSpec *spec, Request *request) {
     };
     request->name = (WindowsControlName){.pipe = INVALID_HANDLE_VALUE, .record = INVALID_HANDLE_VALUE};
     launch->give = INVALID_HANDLE_VALUE;
-    launch->sandbox = strcmp(run_spec_sandbox(spec, &instance_host), "none") ? SANDBOX_APPCONTAINER : SANDBOX_NONE;
+    launch->sandbox =
+        (spec->unsafe || !strcmp(run_spec_sandbox(spec, &instance_host), "none")) ? SANDBOX_NONE : SANDBOX_APPCONTAINER;
     // The instance's settings; the worker checks the ids (kernel_identity_setup), the instruction
     // policy (x86_shadow_configure), the CPU against its own architecture's baselines and each port
     // (kernel_loopback_parse_publish).
@@ -817,6 +818,10 @@ static int start_detached(const RunSpec *spec) {
 }
 
 int instance_run(const RunSpec *spec) {
+    if (spec->engine && strcmp(spec->engine, "hv") == 0) {
+        fputs("vmia: --engine hv is only supported on macOS Apple Silicon\n", stderr);
+        return INSTANCE_FAILED;
+    }
     if (spec->detach && detached.ready == INVALID_HANDLE_VALUE) return start_detached(spec);
     Request request = {0};
     int result = read_spec(spec, &request);

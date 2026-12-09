@@ -30,6 +30,7 @@
 set -eu
 
 arch=x86_64
+dynamic=0
 out_dir=
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -40,8 +41,11 @@ while [ "$#" -gt 0 ]; do
         --arch=*)
             arch=${1#--arch=}
             ;;
+        --dynamic)
+            dynamic=1
+            ;;
         -*)
-            printf '%s\n' 'usage: sh runtime/tools/build_linux.sh BUILD_DIR [--arch x86_64|aarch64]' >&2
+            printf '%s\n' 'usage: sh runtime/tools/build_linux.sh BUILD_DIR [--arch x86_64|aarch64] [--dynamic]' >&2
             exit 2
             ;;
         *)
@@ -121,7 +125,16 @@ if ! printf '#include <linux/futex.h>\n#include <%s>\n' "$hwcap_header" | "$cc" 
     cflags="$cflags -isystem $kernel_headers"
 fi
 case ${SANITIZE:-} in
-    '') link=-static-pie ;;
+    '')
+        if [ "$dynamic" = 1 ]; then
+            case $(basename -- "$cc") in
+                zig*) link='-pie -dynamic' ;;
+                *)    link='-pie' ;;
+            esac
+        else
+            link=-static-pie
+        fi
+        ;;
     leak)
         cflags="$cflags -fsanitize=leak -fno-omit-frame-pointer"
         link='-pie -fsanitize=leak'

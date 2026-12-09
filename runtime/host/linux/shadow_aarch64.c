@@ -171,45 +171,9 @@ static void safe_point_cb(AArch64ThreadState *state, GuestContext *regs, const K
     LinuxGuestThread *owner = st->owner;
     atomic_store(&owner->interrupted, 0);
     KernelGuestFault raised;
-    const GuestMemory *memory = &st->space->address_space->memory;
-    if (fault && fault->signal == SIGSEGV && memory->window) {
-        enum { SEGV_MAPERR_ = 1, SEGV_ACCERR_ = 2 };
-        kernel_lock_acquire(owner->task, KSYS_LOCK_SIGNAL);
-        size_t index = 0;
-        raised = *fault;
-        raised.code = guest_memory_region_near(memory, fault->address, &index) ||
-                              fault->address - memory->stack.start.value < memory->stack.size
-                          ? SEGV_ACCERR_
-                          : SEGV_MAPERR_;
-        fault = &raised;
-    }
+    fault = aarch64_shadow_classify_window_fault(&st->space->address_space->memory, owner->task, fault, &raised);
     engine.safe_point(owner, regs, fault);
 }
-
-// ---- ExecHooks for memory invalidation ----------------------------------------------------------
-
-static void exec_no_op(void *backend) { (void)backend; }
-
-static void exec_invalidate_code(void *backend, uint64_t start, size_t size) {
-    lock_engine();
-    aarch64_shadow_invalidate(backend, start, size);
-    unlock_engine();
-}
-
-static size_t exec_copy_out_code(void *backend, const GuestMemory *memory, const GuestRegion *region,
-                                 GuestAddress dst, const void *src, size_t size) {
-    lock_engine();
-    size_t copied = aarch64_shadow_copy_out(backend, memory, region, dst, src, size);
-    unlock_engine();
-    return copied;
-}
-
-static const ExecHooks linux_exec_hooks = {
-    .invalidate = exec_invalidate_code,
-    .host_block = exec_no_op,
-    .host_unblock = exec_no_op,
-    .copy_out = exec_copy_out_code,
-};
 
 // ---- Fault & async signal handlers --------------------------------------------------------------
 
@@ -377,7 +341,7 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **out)
         lock_engine_state();
         aarch64_shadow_rebind(found->shadow, &found->host);
         unlock_engine_state();
-        exec_hooks_set(&space->memory, &linux_exec_hooks, found->shadow);
+        exec_hooks_set(&space->memory, &aarch64_shadow_exec_hooks, found->shadow);
         *out = found;
         return NULL;
     }
@@ -391,7 +355,7 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **out)
         free(own);
         return "cannot initialize AArch64 shadow engine";
     }
-    exec_hooks_set(&space->memory, &linux_exec_hooks, own->shadow);
+    exec_hooks_set(&space->memory, &aarch64_shadow_exec_hooks, own->shadow);
 
     int first = (__atomic_load_n(&engine.spaces, __ATOMIC_ACQUIRE) == NULL);
     lock_engine_state();

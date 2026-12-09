@@ -15,14 +15,6 @@ enum { INSTANCE_JOB_MAGIC = 0x33464c45 };
 // process table's, which the workers keep (core/task/sys_process.h, "Terminals").
 enum DarwinJobOperation {
     JOB_FORK = 1,     // a host child of the sender (target) is guest process `argument`: watch its end
-    JOB_TTY_OPEN,     // a new pseudo-terminal, whose master the sender gets
-    JOB_TTY_PEER,     // a terminal's replica, opened with access `argument`
-    JOB_TTY_LOCK,     // TIOCSPTLCK
-    JOB_TTY_SET_SIZE, // TIOCSWINSZ
-    JOB_TTY_GET_MODE, // TCGETS
-    JOB_TTY_SET_MODE, // TCSETS
-    JOB_TTY_BYTES,    // FIONREAD
-    JOB_TTY_IDENTIFY, // which of the instance's terminals a descriptor is
     JOB_TTY_SET_STREAM_MODE,
     JOB_INSTANCE_SHARE, JOB_INSTANCE_MEMBER, JOB_INSTANCE_DEATH_EPOCH,
     JOB_SERIAL_LIST, JOB_SERIAL_OPEN, JOB_SERIAL_IDENTIFY, JOB_SERIAL_CONTROL, JOB_CHECKPOINT_RESTORED,
@@ -37,13 +29,10 @@ typedef struct {
 
 typedef struct {
     uint32_t magic, operation;
-    union { uint32_t terminal, serial_port, fork_options; };
+    union { uint32_t serial_port, fork_options; };
     int32_t target, argument;
     uint64_t exit_identity; // a shared process allocation to observe, for JOB_FORK and JOB_INSTANCE_EXIT
-    union {
-        uint16_t window[4];
-        LinuxTermios mode;
-    };
+    LinuxTermios mode;
 } JobRequest;
 
 typedef struct {
@@ -56,23 +45,18 @@ typedef struct {
     };
 } JobReply;
 
-typedef struct InstancePty InstancePty;
 typedef struct InstanceDials InstanceDials;
-typedef struct InstanceGuardedHold InstanceGuardedHold;
 typedef struct InstanceExitWatch InstanceExitWatch;
 // The supervisor's part of an instance: which host processes are its members, by their guest pids,
 // in a process table of its own (core/instance/process_table.h), which only it reads and writes:
-// the trusted side never follows the instance's shared memory. With that, the pseudo-terminals
-// it made, the handles it holds, and the ends of members it watches.
+// the trusted side never follows the instance's shared memory. With that, the handles it holds,
+// and the ends of members it watches.
 typedef struct InstanceJobs {
     KernelPidTable *records;
     KernelProcessTable table;
-    InstancePty *terminals;
-    uint32_t next_terminal;
     int events;
     int shared_fd; // the supervisor holds the backing, with no writable mapping after formatting
     KernelBrokerHolds *holds;
-    InstanceGuardedHold *guarded_holds;
     InstanceExitWatch *exit_watches;
     unsigned exit_watch_count;
     uint32_t death_epoch;

@@ -13,6 +13,7 @@ void worker_start_of_instance(const RunSpec *spec, WorkerStart *start) {
     start->trace = run_spec_trace(spec);
     start->cpu = spec->cpu;
     start->insn_policy = spec->insn_policy;
+    start->engine = spec->engine;
     start->egress = spec->egress;
     start->dns = spec->dns;
     start->allow_setuid = spec->allow_setuid;
@@ -20,6 +21,7 @@ void worker_start_of_instance(const RunSpec *spec, WorkerStart *start) {
     start->gpu = spec->gpu;
     start->audio = spec->audio;
     start->tty = spec->tty;
+    start->unsafe = spec->unsafe;
     start->tty_cols = (uint16_t)(spec->tty_cols > 0 ? spec->tty_cols : 0);
     start->tty_rows = (uint16_t)(spec->tty_rows > 0 ? spec->tty_rows : 0);
 }
@@ -75,6 +77,7 @@ int worker_start_encode(const WorkerStart *start, char **data, size_t *size) {
     pair(&out, "trace", start->trace);
     pair(&out, "cpu", start->cpu);
     pair(&out, "insn-policy", start->insn_policy);
+    pair(&out, "engine", start->engine);
     pair(&out, "egress", start->egress);
     pair(&out, "dns", start->dns);
     pair(&out, "remap", start->remap);
@@ -98,6 +101,7 @@ int worker_start_encode(const WorkerStart *start, char **data, size_t *size) {
     pair(&out, "ready", start->ready ? "1" : NULL);
     pair(&out, "gpu", start->gpu ? "1" : NULL);
     pair(&out, "audio", start->audio ? "1" : NULL);
+    pair(&out, "unsafe", start->unsafe ? "1" : NULL);
     if (start->tty) {
         char tty_buf[32];
         snprintf(tty_buf, sizeof(tty_buf), "%ux%u", (unsigned)start->tty_cols, (unsigned)start->tty_rows);
@@ -152,6 +156,7 @@ int worker_start_decode(const char *data, size_t size, WorkerStart *start) {
         else if (!strcmp(key, "trace")) error = once(&start->trace, value);
         else if (!strcmp(key, "cpu")) error = once(&start->cpu, value);
         else if (!strcmp(key, "insn-policy")) error = once(&start->insn_policy, value);
+        else if (!strcmp(key, "engine")) error = once(&start->engine, value);
         else if (!strcmp(key, "egress")) error = once(&start->egress, value);
         else if (!strcmp(key, "dns")) error = once(&start->dns, value);
         else if (!strcmp(key, "remap")) error = once(&start->remap, value);
@@ -179,6 +184,7 @@ int worker_start_decode(const char *data, size_t size, WorkerStart *start) {
         else if (!strcmp(key, "ready")) error = flag(&start->ready, value);
         else if (!strcmp(key, "gpu")) error = flag(&start->gpu, value);
         else if (!strcmp(key, "audio")) error = flag(&start->audio, value);
+        else if (!strcmp(key, "unsafe")) error = flag(&start->unsafe, value);
         else if (!strcmp(key, "tty")) {
             unsigned cols = 0, rows = 0;
             if (start->tty || sscanf(value, "%ux%u", &cols, &rows) != 2 || cols > 65535u || rows > 65535u)

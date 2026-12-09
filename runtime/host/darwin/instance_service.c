@@ -113,8 +113,8 @@ static void *serve(void *argument) {
     return NULL;
 }
 
-int instance_service_start(InstanceService *service, pid_t member) {
-    int error = instance_jobs_start(&service->jobs, member, 0);
+int instance_service_start_restore(InstanceService *service, pid_t member, int32_t guest_pid) {
+    int error = instance_jobs_start(&service->jobs, member, guest_pid);
     if (!error && pipe(service->stop)) error = errno;
     if (error) return error;
     // The thread takes no host signal: they are the guest's (darwin_guest.c).
@@ -137,6 +137,10 @@ int instance_service_start(InstanceService *service, pid_t member) {
     }
     service->thread_started = 1;
     return 0;
+}
+
+int instance_service_start(InstanceService *service, pid_t member) {
+    return instance_service_start_restore(service, member, 0);
 }
 
 void instance_service_stop(InstanceService *service) {

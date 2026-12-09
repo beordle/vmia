@@ -95,6 +95,10 @@
 #include "host/wasm/memory.h"
 #include "host/nommu/snapshot_lazy.h"
 #include "host/nommu/guest_stdio.h"
+#include "host/nommu/map_file.h"
+#include "host/nommu/mem_ops.h"
+#include "host/nommu/memory_object.h"
+#include "worker/nommu_x86_64.h"
 #include "host/nommu/host_system.h"
 #include "host/wasm/net_look.h"
 
@@ -161,6 +165,7 @@ struct WasmProcess {
     KernelProcess process;
     WasmSpace space;
     GuestFdTable files;
+    KernelEpollRegistry epolls;
     KernelFiles kernel_files;
     GuestSockets sockets;
     KernelFutexTable futexes; // its private futexes
@@ -965,21 +970,9 @@ static const IrInterpCode *block_at(WasmProcess *self, uint64_t pc) {
 // would). 0, or the IrFault.
 // (A write makes the memory the process's own first, guest_memory_prefix: where there is no memory
 // for that, the access the mapping allows fails as one of memory gone, SIGBUS.)
-static int access_fault(const GuestMemory *memory, uint64_t addr, size_t size, unsigned need) {
-    size_t allowed = guest_memory_prefix(memory, (GuestAddress){addr}, size, need);
-    if (allowed == size) return 0;
-    uint64_t at = addr + allowed;
-    size_t index;
-    const GuestRegion *region = at - memory->stack.start.value < memory->stack.size ? &memory->stack
-                                : mm_find_region(memory, at, &index)                 ? &memory->regions[index]
-                                                                                     : NULL;
-    if (!region) return IR_FAULT_MAPERR;
-    return (region->permissions & need) == need ? IR_FAULT_BUS : IR_FAULT_ACCERR;
-}
-
 static int memory_read(void *ctx, uint64_t addr, void *out, size_t size) {
     const GuestMemory *memory = &((WasmProcess *)ctx)->space.memory;
-    int fault = access_fault(memory, addr, size, GUEST_READ);
+    int fault = nommu_x86_access_fault(memory, addr, size, GUEST_READ);
     if (!fault) {
         if (guest_memory_ready(memory, addr, size) < 0 && worker.lazy_pending) return IR_FAULT_BUS;
         guest_memory_read(memory, addr, out, size);
@@ -989,7 +982,7 @@ static int memory_read(void *ctx, uint64_t addr, void *out, size_t size) {
 
 static int memory_write(void *ctx, uint64_t addr, const void *in, size_t size) {
     const GuestMemory *memory = &((WasmProcess *)ctx)->space.memory;
-    int fault = access_fault(memory, addr, size, GUEST_WRITE);
+    int fault = nommu_x86_access_fault(memory, addr, size, GUEST_WRITE);
     if (!fault) {
         if (guest_memory_ready(memory, addr, size) < 0 && worker.lazy_pending) return IR_FAULT_BUS;
         guest_memory_write(memory, addr, in, size);
@@ -1004,19 +997,8 @@ static uint64_t read_tsc(void *ctx) {
 
 // ---- Registers ------------------------------------------------------------------------------------
 
-// The thread's registers as core sees them (GuestContext), from the interpreter's state.
-static void save_regs(WasmThread *t) {
-    t->regs = (GuestContext){.xsave = t->xsave, .xsave_size = sizeof t->xsave, .xsave_features = XSAVE_X87_SSE,
-                             .cs = USER_CS, .ss = USER_SS};
-    memset(t->xsave + 512, 0, 64);
-    x86_cpu_state_save(&t->s, &t->regs);
-}
-
-static void load_regs(WasmThread *t) {
-    uint64_t fs = t->s.fs_base, gs = t->s.gs_base;
-    x86_cpu_state_load(&t->s, &t->regs);
-    t->s.fs_base = fs, t->s.gs_base = gs;
-}
+static void save_regs(WasmThread *t) { nommu_x86_save_regs(&t->s, t->xsave, &t->regs); }
+static void load_regs(WasmThread *t) { nommu_x86_load_regs(&t->s, &t->regs); }
 
 // ---- Threads ending -------------------------------------------------------------------------------
 
@@ -1079,11 +1061,7 @@ static void let_go(void) {
 
 // ---- System calls ---------------------------------------------------------------------------------
 
-static void call_from_regs(WasmThread *t) {
-    const uint64_t *g = t->s.gpr;
-    t->call = (GuestSyscall){.number = g[X86_RAX], .args = {g[X86_RDI], g[X86_RSI], g[X86_RDX], g[10], g[8], g[9]},
-                             .regs = &t->regs};
-}
+static void call_from_regs(WasmThread *t) { nommu_x86_call_from_regs(&t->s, &t->regs, &t->call); }
 
 // The thread's system call, made or made again: how the slice ends, or -1 when it goes on.
 static int system_call(WasmThread *t) {
@@ -1297,146 +1275,11 @@ static int64_t parent_process_id(void) {
     return parent < 0 ? 0 : parent;
 }
 
-// ---- Memory ---------------------------------------------------------------------------------------
-
-static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *source) {
-    MmSpace view = wasm_space_view(context);
-    return mm_map(&view, args, source);
-}
-
-// A shared mapping of open file `file`: of its memory object, a tmpfs file's (host/wasm/memory.h,
-// "Shared mappings"). Other files have none to share: -ENODEV.
-static int64_t map_shared(WasmProcess *self, const GuestFdResource *file, const uint64_t args[6]) {
-    if (kernel_tmpfs_is_memfd(file)) return kernel_tmpfs_memfd_map(file, args, map_memfd, &self->space);
-    if (!file->ops || !file->ops->memory_object) return -LINUX_ENODEV;
-    int64_t handle;
-    uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
-    uint64_t capacity, identity, at[6] = {args[0], args[1], args[2], args[3], args[4], args[5]};
-    int error = file->ops->memory_object(file->metadata, end, &at[5], &handle, &capacity, &identity);
-    if (error) return error;
-    MmSource source = {.host_file = handle, .length = capacity, .object = kernel_object_tmpfs_key(identity)};
-    return map_memfd(&self->space, at, &source);
-}
-
-// mmap of open file `file`: shared (map_shared), or privately: the file's bytes copied, from the image
-// in place where it is an image's file, else read.
-static int64_t map_open_file(WasmProcess *self, const GuestFdResource *file, const uint64_t args[6]) {
-    enum { MAP_TYPE = 0xf, MAP_PRIVATE = 2 };
-    if ((args[3] & MAP_TYPE) != MAP_PRIVATE) return map_shared(self, file, args);
-    MmSpace view = wasm_space_view(&self->space);
-    const void *bytes;
-    size_t size;
-    if (!kernel_imagefs_contents(file, &bytes, &size)) {
-        MmSource source = {.host_file = -1, .contents = bytes, .length = size, .lasting = 1};
-        return mm_map(&view, args, &source);
-    }
-    if (!file->ops || !file->ops->pread || !file->ops->stat) return -LINUX_ENODEV;
-    KernelStat status;
-    int error = file->ops->stat(file->metadata, &status);
-    if (error) return error;
-    uint64_t length = status.size > 0 ? (uint64_t)status.size : 0;
-    unsigned char *copy = malloc(length ? (size_t)length : 1);
-    if (!copy) return -LINUX_ENOMEM;
-    for (uint64_t done = 0; done < length;) {
-        int64_t count = file->ops->pread(file->metadata, copy + done, (size_t)(length - done), (int64_t)done);
-        if (count <= 0) {
-            length = done; // what is past it reads as zero, as past a file's end
-            break;
-        }
-        done += (uint64_t)count;
-    }
-    MmSource source = {.host_file = -1, .contents = copy, .length = length};
-    int64_t address = mm_map(&view, args, &source);
-    free(copy);
-    return address;
-}
-
-static int64_t map(WasmProcess *self, const uint64_t args[6]) {
-    enum { MAP_ANONYMOUS = 0x20 };
-    MmSpace view = wasm_space_view(&self->space);
-    if (args[3] & MAP_ANONYMOUS) return mm_map(&view, args, NULL);
-    const GuestFdResource *file = guest_fd_get(&self->files, (int)(uint32_t)args[4]);
-    return file ? map_open_file(self, file, args) : -LINUX_EBADF;
-}
-
-// HostMem.map_file: shmat's mapping of a System V segment's file.
-static int64_t map_file(KernelTask *task, const GuestFdResource *file, const uint64_t args[6]) {
-    return map_open_file(process_of(task->process), file, args);
-}
-
 // ---- Programs -------------------------------------------------------------------------------------
 
-// The executable segments of an image the kernel loaded (by copying it: the space's code watch saw
-// no file), to the code watch as the mappings Linux makes of them.
-static void watch_image(WasmProcess *self, const KernelImageFile *file, const ElfImage *plan, int64_t bias) {
-    uint64_t page = self->space.memory.page_size, mask = page - 1;
-    for (size_t i = 0; i < plan->region_count; ++i) {
-        unsigned permissions = plan->regions[i].permissions;
-        if (!(permissions & GUEST_EXEC) || (permissions & GUEST_WRITE)) continue;
-        KernelImageSegment segment;
-        kernel_image_segment(plan, i, page, &segment);
-        if (!segment.bytes) continue;
-        code_mapped(self, (uint64_t)bias + segment.address, (segment.bytes + mask) & ~mask, file->bytes->data,
-                    file->bytes->size, segment.offset);
-    }
-}
-
-static int64_t load_elf(WasmProcess *self, const KernelImageFile *file, ElfImage *image, uint64_t preferred) {
-    MmSpace view = wasm_space_view(&self->space);
-    int64_t bias = kernel_image_load(&view, &worker.instance.instance, file, image, preferred, 0);
-    if (bias >= 0) watch_image(self, file, image, bias);
-    return bias;
-}
-
-// The vDSO, a one-page image whose clock functions make system calls (no clock page here).
-static int64_t install_vdso(WasmProcess *self) {
-    size_t page = self->space.memory.page_size;
-    int64_t address = wasm_space_reserve(&self->space, page);
-    if (address < 0) return address;
-    void *vdso = guest_memory_data(&self->space.memory, (uint64_t)address);
-    if (guest_vdso_build(vdso, page, GUEST_X86_64, GUEST_VDSO_X86_SYSCALL)) return -LINUX_ENOMEM;
-    MmSpace view = wasm_space_view(&self->space);
-    int error = mm_protect(&view, (uint64_t)address, page, 1 | 4); // PROT_READ | PROT_EXEC
-    return error ? error : address;
-}
-
-// Loads self->program into the process's empty address space as Linux lays one out (core/mm/mm.h),
-// and points `t` at its start.
 static int install_program(WasmProcess *self, WasmThread *t) {
-    KernelProgram *program = &self->program;
-    KernelExec *exec = &program->exec;
-    int64_t stack = wasm_space_map_stack(&self->space, MM_STACK_BYTES);
-    if (stack < 0) return (int)stack;
-    KernelImageFile file = kernel_program_image(program);
-    MmSpace layout = wasm_space_view(&self->space);
-    int64_t bias = load_elf(self, &file, &program->image, mm_program_hint(&layout));
-    if (bias < 0) return (int)bias;
-    uint64_t entry = program->image.entry.value;
-    uint64_t mask = self->space.memory.page_size - 1;
-    GuestRegion last = program->image.regions[program->image.region_count - 1];
-    self->space.brk_start = self->space.brk = (last.start.value + last.size + (uint64_t)bias + mask) & ~mask;
-    GuestAddress interpreter_base = {0};
-    if (program->image.interpreter) {
-        KernelImageFile interpreter = kernel_program_interpreter_image(program);
-        int64_t interpreter_bias = load_elf(self, &interpreter, &program->interpreter, 0);
-        if (interpreter_bias < 0) return (int)interpreter_bias;
-        entry = program->interpreter.entry.value;
-        interpreter_base.value = (program->interpreter.regions[0].start.value & ~mask) + (uint64_t)interpreter_bias;
-    }
-    int64_t vdso = install_vdso(self);
-    if (vdso < 0) return (int)vdso;
-    unsigned char random[16];
-    if (host_random_bytes(random, sizeof random)) return -LINUX_EIO;
-    GuestAddress sp;
-    if (guest_initial_stack_in(&self->space.memory, &program->image, self->space.memory.stack,
-                               self->space.memory.page_size, interpreter_base, (GuestAddress){(uint64_t)vdso},
-                               &worker.cpu_aux, random, exec->path, exec->argc, exec->argv, exec->envc, exec->envp, &sp))
-        return -LINUX_E2BIG;
-    kernel_program_loaded(program);
-    x86_cpu_state_init(&t->s, &worker.env);
-    t->s.rip = entry;
-    t->s.gpr[X86_RSP] = sp.value;
-    return 0;
+    return nommu_x86_install_program(&self->space, &worker.instance.instance, &self->program, MM_STACK_BYTES,
+                                     &worker.cpu_aux, &worker.env, &t->s);
 }
 
 // What /proc shows of the program the first process runs (another's is the process table's).
@@ -1479,7 +1322,6 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
 
 // ---- Processes in this module ---------------------------------------------------------------------
 
-static const HostMem host_mem;
 static const HostTask host_task;
 
 // A guest process, empty: the first one, or one a fork makes (process_new). NULL without memory.
@@ -1496,7 +1338,7 @@ static WasmProcess *make_process(void) {
     self->space.memory.objects = worker.instance.instance.objects;
     exec_hooks_set(&self->space.memory, &exec_hooks, self);
     self->process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64,
-                                    .host = wasm_host_system(&host_worker, &host_mem, &host_task),
+                                    .host = wasm_host_system(&host_worker, &nommu_host_mem, &host_task),
                                     .memory = &self->space.memory, .files = &self->kernel_files,
                                     .sockets = &self->sockets, .instance = &worker.instance.instance,
                                     .sched = &worker.sched};
@@ -1637,56 +1479,9 @@ static int64_t clone_thread(KernelTask *task, const uint64_t args[6]) {
     return HOST_PROCESS;
 }
 
-static int64_t arch_prctl(WasmThread *t, uint64_t code, uint64_t argument) {
-    enum { ARCH_SET_GS = 0x1001, ARCH_SET_FS = 0x1002, ARCH_GET_FS = 0x1003, ARCH_GET_GS = 0x1004 };
-    switch (code) {
-    case ARCH_SET_FS: t->s.fs_base = argument; return 0;
-    case ARCH_SET_GS: t->s.gs_base = argument; return 0;
-    case ARCH_GET_FS: case ARCH_GET_GS: {
-        uint64_t value = code == ARCH_GET_FS ? t->s.fs_base : t->s.gs_base;
-        return guest_copy_out(&t->process->space.memory, argument, &value, sizeof value) ? -LINUX_EFAULT : 0;
-    }
-    default: return -LINUX_EINVAL;
-    }
-}
-
-// The worker's memory and tasks (core/host.h): one wasm memory per guest process (WasmSpace), and
-// threads on core's M:1 scheduler.
-static MmSpace space_of(KernelTask *task) { return wasm_space_view(&thread_of(task)->process->space); }
-
-static int64_t mem_map(KernelTask *task, const uint64_t args[6]) { return map(thread_of(task)->process, args); }
-static int64_t mem_unmap(KernelTask *task, uint64_t address, uint64_t size) {
-    MmSpace view = space_of(task);
-    return mm_unmap(&view, address, size);
-}
-static int64_t mem_protect(KernelTask *task, uint64_t address, uint64_t size, uint64_t prot) {
-    MmSpace view = wasm_space_view(&process_of(task->process)->space); // a debugger's stand-in has a process
-    return mm_protect(&view, address, size, prot);
-}
-static int64_t mem_remap(KernelTask *task, const uint64_t args[6]) {
-    MmSpace view = space_of(task);
-    return mm_remap(&view, args);
-}
-static int64_t mem_advise(KernelTask *task, uint64_t address, uint64_t size, uint64_t advice) {
-    MmSpace view = space_of(task);
-    return mm_advise(&view, address, size, advice);
-}
-static int64_t mem_mincore(KernelTask *task, uint64_t address, uint64_t size, uint64_t vector) {
-    MmSpace view = space_of(task);
-    return mm_mincore(&view, address, size, vector);
-}
-static int64_t mem_sync(KernelTask *task, uint64_t address, uint64_t size, uint64_t flags) {
-    MmSpace view = space_of(task);
-    return mm_sync(&view, address, size, flags);
-}
-static uint64_t mem_brk(KernelTask *task, uint64_t address) {
-    WasmProcess *self = thread_of(task)->process;
-    MmSpace view = wasm_space_view(&self->space);
-    return mm_brk(&view, self->space.brk_start, &self->space.brk, address);
-}
-
 static int64_t task_arch_prctl(KernelTask *task, uint64_t code, uint64_t address) {
-    return arch_prctl(thread_of(task), code, address);
+    WasmThread *t = thread_of(task);
+    return nommu_x86_arch_prctl(&t->s, &t->process->space.memory, code, address);
 }
 
 static void task_thread_bases(KernelTask *task, int set, uint64_t bases[2]) {
@@ -1705,10 +1500,6 @@ static int64_t task_futex(KernelTask *task, const uint64_t args[6]) {
     return kernel_futex_op_tid(&self->futexes, &self->space.memory, args, NULL, (uint32_t)task->tid);
 }
 
-static const HostMem host_mem = {
-    .map = mem_map, .unmap = mem_unmap, .protect = mem_protect, .remap = mem_remap, .advise = mem_advise,
-    .mincore = mem_mincore, .sync = mem_sync, .brk = mem_brk, .map_file = map_file,
-};
 static const HostTask host_task = {
     .clone_thread = clone_thread, .fork = fork_process, .execve = exec_program, .futex = task_futex,
     .set_tid_address = task_set_tid_address, .arch_prctl = task_arch_prctl, .thread_bases = task_thread_bases,
@@ -1837,14 +1628,11 @@ static const char *mount_file_systems(WasmProcess *self) {
 // name server (refactor/40-wisp.md, section 4). The rules come
 // as text: this host has no files of its own to read rules:FILE from.
 static const char *configure_egress(void) {
-    const char *message = kernel_egress_parse(worker.spec->egress, &worker.egress);
-    if (message) return message;
     const char *dns = worker.spec->dns;
     if (dns && kernel_dns_rules_file(dns)) return "--dns rules:FILE: this host has no files to read rules from";
-    unsigned line = 0;
-    message = kernel_egress_set_dns(&worker.egress, dns, &line);
-    if (!message) message = kernel_egress_attach(&worker.egress, worker.instance.instance.dns_map,
-                                                       worker.instance.instance.dns_cache);
+    const char *message = kernel_egress_setup(&worker.egress, worker.spec->egress, dns,
+                                              worker.instance.instance.dns_map, worker.instance.instance.dns_cache, 0,
+                                              NULL, NULL);
     if (message) return message;
     worker.instance.instance.egress = kernel_egress_of(&worker.egress);
     return NULL;
@@ -1880,6 +1668,12 @@ static const char *start_display(WasmProcess *self) {
         kernel_path_release(&path);
     }
     if (error && error != -LINUX_EEXIST) return "cannot make " RUN_DISPLAY_RUNTIME_DIR " for the display";
+    if (!kernel_path_resolve(names, KERNEL_AT_FDCWD, RUN_DISPLAY_RUNTIME_DIR "/" RUN_DISPLAY_WAYLAND,
+                             KERNEL_PATH_ENTRY, &path)) {
+        if (path.mount && path.mount->ops && path.mount->ops->unlink)
+            path.mount->ops->unlink(path.mount->fs, path.node, path.rest, 0);
+        kernel_path_release(&path);
+    }
     HostDisplayHal hal = wasm_display_hal();
     WaylandOptions options = {.debug = debug_option("wayland") != NULL};
     worker.display = wayland_kernel_create(&worker.instance.instance, names,
@@ -1967,6 +1761,19 @@ static int wasm_open_base_source(void *host, const char *url, const char *etag,
 
 WASM_EXPORT("vmia_lazy_resume") void vmia_lazy_resume(void) { worker.lazy_pending = 0; }
 
+WASM_EXPORT("vmia_lazy_step") int vmia_lazy_step(void) {
+    if (!worker.started) return -LINUX_EAGAIN;
+    if (worker.finished) return 0;
+    if (worker.lazy_active && snapshot_lazy_active(&worker.lazy))
+        return snapshot_lazy_step(&worker.lazy);
+    for (KernelProcess *kp = worker.inprocess.set.first; kp; kp = kp->set_next) {
+        WasmProcess *p = process_of(kp);
+        if (p && p->fork_lazy && snapshot_lazy_active(p->fork_lazy))
+            return snapshot_lazy_step(p->fork_lazy);
+    }
+    return 0;
+}
+
 int instance_postcopy_serve(const char *address, const char *snapshot_file, char *message, size_t capacity) {
     (void)address; (void)snapshot_file;
     if (message && capacity) snprintf(message, capacity, "use embed/js/postcopy.mjs for Wasm postcopy serving");
@@ -1997,6 +1804,16 @@ static uint64_t wasm_snapshot_description_key(const GuestFdResource *file) {
     KernelObjectId id;
     if (kernel_tmpfs_share_file(file, NULL, 0, &id) > 0) return ((uint64_t)id.generation << 32) | id.index;
     return (uint64_t)(uintptr_t)file->metadata;
+}
+
+static int wasm_extra_save_cb(void *host, SnapshotWriter *out) {
+    (void)host;
+    if (!worker.display) return 0;
+    snapshot_begin(out, SNAPSHOT_WAYLAND, 0);
+    int err = wayland_kernel_snapshot_save(worker.display, out);
+    if (err) snapshot_cancel(out);
+    else snapshot_end(out);
+    return err;
 }
 
 static int save_one_wasm_process(WasmProcess *self, SnapshotMemberRole role,
@@ -2047,6 +1864,7 @@ static int save_one_wasm_process(WasmProcess *self, SnapshotMemberRole role,
         .session_member = role,
         .description_key = desc_key,
         .compress_blocks = 1,
+        .extra_save = (role != SNAPSHOT_SESSION_PEER && worker.display) ? wasm_extra_save_cb : NULL,
     };
     snapshot_heat_static_init(&static_heat, &save, &heat_policy);
     for (KernelTask *tk = self->process.tasks; tk; tk = tk->next_task) {
@@ -2118,9 +1936,12 @@ WASM_EXPORT("vmia_snapshot_take") void *vmia_snapshot_take(uint32_t *out_size) {
     return out_buf.data;
 }
 
+typedef struct WasmSessionRestoreHost WasmSessionRestoreHost;
+
 typedef struct {
     WasmProcess *process;
     KernelSnapshotRestoredThreads threads;
+    WasmSessionRestoreHost *session_host;
 } WasmRestoreCtx;
 
 static int wasm_restore_thread_cb(KernelSnapshotRestore *restore, const KernelSnapshotThreadRecord *record,
@@ -2184,7 +2005,7 @@ static void aot_attach_restored(WasmProcess *self) {
     }
 }
 
-typedef struct {
+struct WasmSessionRestoreHost {
     WasmProcess *leader;
     const RunSpec *spec;
     const char *remap;
@@ -2192,12 +2013,41 @@ typedef struct {
     MmSpace spaces[SNAPSHOT_SESSION_LIMIT];
     WasmRestoreCtx ctxs[SNAPSHOT_SESSION_LIMIT];
     unsigned restored_count;
-} WasmSessionRestoreHost;
+    unsigned char *wayland_buf;
+    size_t wayland_size;
+};
 
 static const KernelSnapshotFileKind wasm_host_kinds[] = {
     {KERNEL_SNAPSHOT_FILE_HOST_STREAM, KERNEL_SNAPSHOT_HOST_STREAM_VERSION,
      wasm_stdio_snapshot_restore_cb, NULL},
 };
+
+static int wasm_extra_section_cb(KernelSnapshotRestore *restore, uint32_t type, uint32_t flags, SnapshotReader *in) {
+    (void)flags;
+    if (type != SNAPSHOT_WAYLAND) return 0;
+    WasmRestoreCtx *ctx = restore->host;
+    WasmSessionRestoreHost *h = ctx ? ctx->session_host : NULL;
+    if (!h || h->wayland_buf || !in->size) return 0;
+    h->wayland_buf = malloc(in->size);
+    if (!h->wayland_buf) return -LINUX_ENOMEM;
+    memcpy(h->wayland_buf, in->data, in->size);
+    h->wayland_size = in->size;
+    return 0;
+}
+
+static void wasm_after_all_cb(void *host, struct KernelSnapshotObject **shared_objects) {
+    WasmSessionRestoreHost *h = host;
+    if (!h->wayland_buf || !h->wayland_size) return;
+    if (!worker.display) (void)start_display(h->leader);
+    if (worker.display) {
+        SnapshotReader wr = {.data = h->wayland_buf, .size = h->wayland_size};
+        int werr = wayland_kernel_snapshot_restore(worker.display, &h->leader->kernel_files, shared_objects, &wr);
+        if (werr) fprintf(stderr, "vmia: wayland restore warning (%d)\n", werr);
+    }
+    free(h->wayland_buf);
+    h->wayland_buf = NULL;
+    h->wayland_size = 0;
+}
 
 static int wasm_prepare_member_cb(void *host, unsigned index, uint32_t pid, int is_leader,
                                   const SnapshotSource *parent_source, uint64_t member_offset,
@@ -2246,13 +2096,15 @@ static int wasm_prepare_member_cb(void *host, unsigned index, uint32_t pid, int 
             (void)snapshot_lazy_set_primary_ref(lazy, worker.lazy_primary_url, worker.lazy_primary_etag);
     }
 
+    wasm_events_registry_init(&proc->epolls, &proc->files);
     h->procs[index] = proc;
     h->spaces[index] = wasm_space_view(&proc->space);
-    h->ctxs[index] = (WasmRestoreCtx){.process = proc};
+    h->ctxs[index] = (WasmRestoreCtx){.process = proc, .session_host = h};
     *restore_out = (KernelSnapshotRestore){
         .process = &proc->process,
         .memory = &h->spaces[index],
         .files = &proc->kernel_files,
+        .epolls = &proc->epolls,
         .host_cpu = &worker.cpu,
         .translator = &x86_isa_translator,
         .host_kinds = wasm_host_kinds,
@@ -2263,6 +2115,7 @@ static int wasm_prepare_member_cb(void *host, unsigned index, uint32_t pid, int 
         .open_base_source = wasm_open_base_source,
         .lazy = lazy,
         .head_read_cap = worker.lazy_head_cap,
+        .extra_section = wasm_extra_section_cb,
     };
     return 0;
 }
@@ -2341,6 +2194,7 @@ static int restore_wasm_snapshot(WasmProcess *self, const RunSpec *spec) {
     const KernelSnapshotSessionRestoreOps ops = {
         .prepare_member = wasm_prepare_member_cb,
         .finish_member = wasm_finish_member_cb,
+        .after_all = wasm_after_all_cb,
     };
     int err = kernel_snapshot_session_restore(snap_source, &ops, h, err_msg, sizeof(err_msg));
     if (!err) {
@@ -2352,12 +2206,35 @@ static int restore_wasm_snapshot(WasmProcess *self, const RunSpec *spec) {
             }
         }
     }
+    free(h->wayland_buf);
     free(h);
     free(remap);
     if (err) {
         fprintf(stderr, "vmia: restore failed (%d): %s\n", err, err_msg[0] ? err_msg : "error");
         return INSTANCE_FAILED;
     }
+    return 0;
+}
+
+static int wasm_hold_handle(Instance *instance, int64_t handle, int64_t *id) {
+    (void)instance;
+    if (!handle || !id) return -LINUX_EBADF;
+    wasm_object_hold(wasm_object(handle));
+    *id = handle;
+    return 0;
+}
+
+static int wasm_fetch_handle(Instance *instance, int64_t id, int flags, int64_t *handle) {
+    (void)instance, (void)flags;
+    if (!id || !handle) return -LINUX_EBADF;
+    wasm_object_open(wasm_object(id));
+    *handle = id;
+    return 0;
+}
+
+static int wasm_release_handle(Instance *instance, int64_t id) {
+    (void)instance;
+    if (id) wasm_object_give(wasm_object(id));
     return 0;
 }
 
@@ -2387,6 +2264,9 @@ int instance_start(const RunSpec *spec) {
     if (!worker.shared) return fail("no memory for the instance");
     if (kernel_local_instance_init(&worker.instance, worker.shared, 1, &table_host, kernel_wake_host(), NULL))
         return fail("cannot make the instance");
+    worker.instance.instance.hold_handle = wasm_hold_handle;
+    worker.instance.instance.fetch_handle = wasm_fetch_handle;
+    worker.instance.instance.release_handle = wasm_release_handle;
     const char *egress_error = configure_egress();
     if (egress_error) {
         fprintf(stderr, "vmia: --egress or --dns: %s\n", egress_error);

@@ -109,6 +109,8 @@ typedef struct {
     // host maps (core/task/image.h). The host sets it after kernel_imagefs_init, and keeps it open while
     // the file system is mounted.
     int64_t host_file;
+    int has_snapshot_identity;
+    char snapshot_identity[65];
 } KernelImageFs;
 
 // Checks the whole image (the format above, every offset and length in bounds) and makes `fs` the

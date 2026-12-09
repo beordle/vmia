@@ -79,6 +79,12 @@ enum {
     SNAPSHOT_BASE_REF = 23,
     // Zero-drain incremental snapshot: untouched cold chunk referencing a SNAPSHOT_BASE_REF entry.
     SNAPSHOT_PAGE_REF = 24,
+    // Host-side Wayland compositor & kernel socket state (display/wayland_kernel.h).
+    SNAPSHOT_WAYLAND = 25,
+    // Compact index of cold page chunks (u32 count, entries...) placed before SNAPSHOT_COLD_BLOB.
+    SNAPSHOT_LAZY_TOC = 26,
+    // Contiguous cold-tier page sections skipped in O(1) during --lazy restore when SNAPSHOT_LAZY_TOC is present.
+    SNAPSHOT_COLD_BLOB = 27,
     // Section 14 is the first record in a session envelope, or the System V
     // namespace inside a process image, which always starts with SNAPSHOT_HEADER.
     SNAPSHOT_SYSV_IPC = 14,
@@ -284,6 +290,8 @@ enum {
     KERNEL_SNAPSHOT_FILE_PROC_FDINFO = 12, // procfs descriptor slot and its read cursor
     KERNEL_SNAPSHOT_FILE_PIDFD = 13,     // a pidfd (core/task/pidfd.h): pid, identity, flags
     KERNEL_SNAPSHOT_FILE_PTY = 14,       // a pseudo-terminal master or replica end (core/tty/pty.c)
+    KERNEL_SNAPSHOT_FILE_UNLINKED = 15,  // an unlinked regular file: flags, offset, mode, size, bytes
+    KERNEL_SNAPSHOT_FILE_UNIX = 16,      // an AF_UNIX socket endpoint (core/net/unix_socket.c)
     KERNEL_SNAPSHOT_FILE_HOST = 64,      // host kinds from here on
     KERNEL_SNAPSHOT_FILE_HOST_STREAM = 64, // a standard stream of the worker (host/posix/host_file.c)
     KERNEL_SNAPSHOT_FILE_HOST_PIPE = 65,   // an end of a host pipe, with what it holds
@@ -404,6 +412,8 @@ typedef struct KernelSnapshotSave {
     // When nonzero, compress 64 KiB page runs with built-in LZ4 (SNAPSHOT_PAGES_COMPRESSED)
     // whenever compression shrinks the section; falls back to RAW SNAPSHOT_PAGES otherwise.
     int compress_blocks;
+    // Optional: emits worker/subsystem sections (e.g. SNAPSHOT_WAYLAND) before SNAPSHOT_END.
+    int (*extra_save)(void *host, SnapshotWriter *out);
     char message[256]; // why the snapshot failed
 } KernelSnapshotSave;
 
@@ -507,6 +517,8 @@ struct KernelSnapshotRestore {
     struct KernelSnapshotObject *objects;
     struct KernelSnapshotObject **shared_objects;
     void *session_share_ctx; // internal to kernel_snapshot_session_restore
+    // Optional: handles worker/subsystem sections (e.g. SNAPSHOT_WAYLAND) not in core's table.
+    int (*extra_section)(KernelSnapshotRestore *restore, uint32_t type, uint32_t flags, SnapshotReader *in);
     char message[256]; // why the restore failed
 };
 

@@ -282,4 +282,31 @@ int kernel_net_parse_address(const char *text, size_t length, KernelNetAddress *
 // `default_port`, which 0 makes required. The port is 1..65535. 0 or -1.
 int kernel_net_parse_endpoint(const char *text, size_t length, uint16_t default_port, KernelNetEndpoint *endpoint);
 
+// Parses `egress_spec` + `dns_rules`, attaches `dns_map` / `dns_cache`, and strips proxy
+// credentials when `broker_dials` is non-zero. On failure sets `*failed_on_dns` (1 if DNS failed,
+// 0 if egress failed) and `*error_line` (1-based line number if applicable) and returns the error.
+static inline const char *kernel_egress_setup(KernelEgressConfig *config, const char *egress_spec,
+                                              const char *dns_rules, const struct KernelDnsMapAccess *dns_map,
+                                              const struct KernelDnsCacheAccess *dns_cache, int broker_dials,
+                                              int *failed_on_dns, unsigned *error_line) {
+    if (failed_on_dns) *failed_on_dns = 0;
+    if (error_line) *error_line = 0;
+    const char *error = kernel_egress_parse(egress_spec, config);
+    if (error) return error;
+    unsigned line = 0;
+    error = kernel_egress_set_dns(config, dns_rules, &line);
+    if (error) {
+        if (failed_on_dns) *failed_on_dns = 1;
+        if (error_line) *error_line = line;
+        return error;
+    }
+    error = kernel_egress_attach(config, dns_map, dns_cache);
+    if (error) {
+        if (failed_on_dns) *failed_on_dns = 1;
+        return error;
+    }
+    if (broker_dials) kernel_egress_forget_credentials(config);
+    return NULL;
+}
+
 #endif

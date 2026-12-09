@@ -1,6 +1,0 @@
-.fail
-load-module module-pipe-sink sink_name=vmia_output file=/tmp/.vmia-audio/output format=s16le rate=48000 channels=2 sink_properties=device.description=VMIA-Playback
-load-module module-pipe-source source_name=vmia_input file=/tmp/.vmia-audio/input format=s16le rate=48000 channels=1 source_properties=device.description=VMIA-Microphone
-load-module module-native-protocol-unix socket=/tmp/.vmia-audio/native auth-anonymous=1
-set-default-sink vmia_output
-set-default-source vmia_input

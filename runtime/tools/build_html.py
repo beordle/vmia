@@ -2,18 +2,22 @@
 """Pack VMIA (vmia.wasm + rootfs.pack + optional snapshot) into a single,
 offline-runnable, fixed-offset HTML5 file (VMIAHTML1).
 
-Works both when double-clicked locally via file:// (zero fetch, zero data://,
-zero COOP/COEP required) and when hosted over HTTPS.
+Supports two packaging modes sharing the same fixed-offset layout:
+  1. Offline thick bundle (~6.5 MiB): embeds vmia.wasm + rootfs.pack (+ optional snapshot).
+     Double-click via file:// in Chrome/Safari with zero server and zero COOP/COEP.
+  2. Thin COS/R2 bundle (~2.0 MiB): embeds shell + vmia.wasm only, and fetches rootfs.pack
+     and/or lazy-restores .snap over CORS HTTP Range (--rootfs-url / --snap-url).
 
 Fixed-offset binary layout (4 KiB page-aligned slots):
-  0x00000000 .. 0x00080000  (512 KiB)  HTML5 + CSS + xterm.js + vmia.mjs + bootstrap
+  0x00000000 .. 0x00080000  (512 KiB)  HTML5 + CSS + xterm.js + vmia.mjs + Wisp + bootstrap
   0x00080000 .. 0x00200000  (1.5 MiB)  <script id="vmia-wasm">   gzip+base64(vmia.wasm)
-  0x00200000 .. <aligned>   (4K align) <script id="vmia-rootfs"> gzip+base64(rootfs.pack)
+  0x00200000 .. <aligned>   (optional) <script id="vmia-rootfs"> gzip+base64(rootfs.pack)
   <aligned>  .. <aligned>   (optional) <script id="vmia-snap">   gzip+base64(snapshot)
   EOF - 256  .. EOF         (256 B)    <!-- VMIAHTML1 {json directory} -->
 
 Usage:
   python3 runtime/tools/build_html.py --wasm vmia.wasm --rootfs rootfs.pack -o vmia.html
+  python3 runtime/tools/build_html.py --wasm vmia.wasm --rootfs-url https://.../rootfs.pack -o thin.html
   python3 runtime/tools/build_html.py --inspect vmia.html
   python3 runtime/tools/build_html.py --patch-rootfs vmia.html new_rootfs.pack
 """
@@ -25,7 +29,6 @@ import hashlib
 import json
 import os
 import re
-import sys
 from pathlib import Path
 
 PAGE = 4096
@@ -63,82 +66,12 @@ def encode_slot(tag_id: str, raw: bytes) -> tuple[bytes, int, str]:
 
 def strip_es_module_syntax(src: str) -> str:
     # Remove single-line `import ... from '...';`, line-start `export { ... };`, leading `export `
-    # keywords, and `import.meta.url` so net.mjs + vmia.mjs run as classic JS in Blob Worker or main thread.
+    # keywords, and `import.meta.url` so modules run as classic JS in Blob Worker or main thread.
     src = re.sub(r"(?m)^import\s+\{[^}]*\}\s+from\s+['\"][^'\"]+['\"];?\s*$", "", src)
     src = re.sub(r"(?m)^export\s+(?=(?:async\s+)?(?:function|class|const|let|var)\b)", "", src)
     src = re.sub(r"(?m)^export\s*\{[^}]*\}\s*;?\s*$", "", src)
     src = src.replace("import.meta.url", "(globalThis.location?.href || 'http://localhost/')")
     return src
-
-
-def build_worker_source(runtime: Path) -> str:
-    wisp_proto_js = strip_es_module_syntax((runtime / "embed/wisp/protocol.mjs").read_text("utf-8"))
-    wisp_client_js = strip_es_module_syntax((runtime / "embed/wisp/client.mjs").read_text("utf-8"))
-    net_js = strip_es_module_syntax((runtime / "embed/js/net.mjs").read_text("utf-8"))
-    vmia_js = strip_es_module_syntax((runtime / "embed/js/vmia.mjs").read_text("utf-8"))
-    runner = r"""
-// Inline Blob Worker entry for VMIAHTML1 single-file distribution.
-let vmia = null;
-const enc = new TextEncoder();
-
-self.onmessage = async ({ data }) => {
-  if (data.type === 'input') { vmia?.input(data.bytes); return; }
-  if (data.type === 'resize') { vmia?.resize(data.cols, data.rows); return; }
-  if (data.type === 'snapshot') {
-    const snap = vmia?.snapshot();
-    if (snap) self.postMessage({ type: 'snapshot', bytes: snap }, [snap.buffer]);
-    else self.postMessage({ type: 'status', text: 'Snapshot unavailable right now', failed: true });
-    return;
-  }
-  if (data.type !== 'start') return;
-  try {
-    const t0 = performance.now();
-    self.postMessage({ type: 'status', text: 'Compiling vmia.wasm...' });
-    const mod = await WebAssembly.compile(data.wasmBytes);
-    const wisp = data.wisp || '';
-    const network = wisp ? new WispNetwork() : undefined;
-    vmia = await Vmia.load(mod, {
-      stdout: bytes => self.postMessage({ type: 'output', bytes }),
-      stderr: bytes => self.postMessage({ type: 'output', bytes }),
-      network,
-    });
-    vmia.image('alpine', new Uint8Array(data.rootfsBytes));
-    const dt = Math.round(performance.now() - t0);
-    const netTag = wisp ? `, net=${wisp}` : ', offline';
-    if (data.snapBytes) {
-      const snap = new Uint8Array(data.snapBytes);
-      vmia.snapshotSource(snap.length, (off, len, dst) => {
-        const o = Number(off);
-        dst.set(snap.subarray(o, o + len));
-        return 0;
-      });
-      self.postMessage({ type: 'ready', text: `Restored embedded snapshot in ${dt} ms (Blob Worker${netTag})` });
-      const args = ['restore', '--lazy', '--root', 'alpine', '--remap', '/tmp'];
-      if (wisp) args.push('--egress', wisp);
-      args.push('/snap');
-      const code = await vmia.run(args, { stdin: true });
-      self.postMessage({ type: 'exit', code });
-    } else {
-      const cmd = data.cmd && data.cmd.length ? data.cmd : ['/bin/sh', '-l'];
-      self.postMessage({ type: 'ready', text: `Ready in ${dt} ms (Blob Worker, COOP=${self.crossOriginIsolated ? 'on' : 'off'}${netTag})` });
-      const args = ['run', '-w', '/root'];
-      if (wisp) args.push('--egress', wisp);
-      args.push('alpine', ...cmd);
-      const code = await vmia.run(args, {
-        terminal: { cols: data.cols || 80, rows: data.rows || 24 },
-      });
-      self.postMessage({ type: 'exit', code });
-    }
-  } catch (err) {
-    self.postMessage({ type: 'status', text: `Error: ${err?.message || err}`, failed: true });
-  }
-};
-"""
-    return (
-        f"const {{ WispNetwork }} = (() => {{\n{wisp_proto_js}\n{wisp_client_js}\nreturn {{ WispNetwork }};\n}})();\n"
-        f"const {{ netImports }} = (() => {{\n{net_js}\nreturn {{ netImports }};\n}})();\n"
-        f"{vmia_js}\n{runner}"
-    )
 
 
 def wrap_es_module_global(src: str) -> str:
@@ -160,15 +93,237 @@ def wrap_es_module_global(src: str) -> str:
     return f"(()=>{{{src}\n}})();"
 
 
-def build_shell_html(runtime: Path, title: str, default_cmd: list[str], default_wisp: str = "") -> bytes:
+def build_worker_source(runtime: Path) -> str:
+    wisp_proto_js = strip_es_module_syntax((runtime / "embed/wisp/protocol.mjs").read_text("utf-8"))
+    wisp_client_js = strip_es_module_syntax((runtime / "embed/wisp/client.mjs").read_text("utf-8"))
+    keys_js = strip_es_module_syntax((runtime / "embed/web/keys.mjs").read_text("utf-8"))
+    screen_js = strip_es_module_syntax((runtime / "embed/web/screen.mjs").read_text("utf-8"))
+    desktop_js = strip_es_module_syntax((runtime / "embed/web/desktop.mjs").read_text("utf-8"))
+    net_js = strip_es_module_syntax((runtime / "embed/js/net.mjs").read_text("utf-8"))
+    vmia_js = strip_es_module_syntax((runtime / "embed/js/vmia.mjs").read_text("utf-8"))
+    runner = r"""
+// Inline Blob Worker entry for VMIAHTML1 single-file distribution.
+let vmia = null;
+let desktop = null;
+
+async function fetchHttpRange(url, off, len) {
+  const end = off + len - 1;
+  const r = await fetch(url, { headers: { Range: `bytes=${off}-${end}` } });
+  if (!r.ok && r.status !== 206) throw new Error(`HTTP ${r.status} fetching ${url}`);
+  return new Uint8Array(await r.arrayBuffer());
+}
+
+async function headHttpSize(url) {
+  const r = await fetch(url, { method: 'HEAD' });
+  if (!r.ok) throw new Error(`HEAD ${r.status} for ${url}`);
+  const len = Number(r.headers.get('content-length') || 0);
+  const etag = r.headers.get('etag') || '';
+  if (!len) throw new Error(`missing Content-Length for ${url}`);
+  return { size: len, etag };
+}
+
+function makeSyncRangeReader(url, totalSize, blockBytes = 4194304, maxBlocks = 128) {
+  const cache = new Map();
+  const fetchBlock = (idx) => {
+    if (cache.has(idx)) {
+      const hit = cache.get(idx);
+      cache.delete(idx);
+      cache.set(idx, hit);
+      return hit;
+    }
+    const start = idx * blockBytes;
+    const end = Math.min(totalSize - 1, start + blockBytes - 1);
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', url, false);
+    xhr.responseType = 'arraybuffer';
+    xhr.setRequestHeader('Range', `bytes=${start}-${end}`);
+    xhr.send(null);
+    if (xhr.status !== 206 && xhr.status !== 200) throw new Error(`Range HTTP ${xhr.status} for ${url}`);
+    let buf = new Uint8Array(xhr.response);
+    if (xhr.status === 200 && buf.length > end - start + 1) buf = buf.subarray(start, end + 1);
+    if (cache.size >= maxBlocks) cache.delete(cache.keys().next().value);
+    cache.set(idx, buf);
+    return buf;
+  };
+  return (offset, length, dst) => {
+    let pos = Number(offset);
+    let rem = length;
+    let outOff = 0;
+    while (rem > 0) {
+      const idx = Math.floor(pos / blockBytes);
+      const inBlk = pos - idx * blockBytes;
+      const blk = fetchBlock(idx);
+      const take = Math.min(rem, blk.length - inBlk);
+      if (take <= 0) return -5;
+      dst.set(blk.subarray(inBlk, inBlk + take), outOff);
+      pos += take;
+      outOff += take;
+      rem -= take;
+    }
+    return 0;
+  };
+}
+
+self.onmessage = async ({ data }) => {
+  if (data.type === 'input') { vmia?.input(data.bytes); return; }
+  if (data.type === 'stdin') { vmia?.stdin(data.bytes); return; }
+  if (data.type === 'resize') { vmia?.resize(data.cols, data.rows); return; }
+  if (data.type === 'pointer' || data.type === 'leave' || data.type === 'button' ||
+      data.type === 'wheel' || data.type === 'key' || data.type === 'screen') {
+    desktop?.input(data);
+    if (data.type === 'screen') vmia?.screen(data.width, data.height);
+    return;
+  }
+  if (data.type === 'snapshot') {
+    const snap = vmia?.snapshot();
+    if (snap) self.postMessage({ type: 'snapshot', bytes: snap }, [snap.buffer]);
+    else self.postMessage({ type: 'status', text: 'Snapshot unavailable right now', failed: true });
+    return;
+  }
+  if (data.type !== 'start') return;
+  try {
+    const t0 = performance.now();
+    self.postMessage({ type: 'status', text: 'Compiling vmia.wasm...' });
+    const mod = await WebAssembly.compile(data.wasmBytes);
+
+    let rootfsBytes = data.rootfsBytes ? new Uint8Array(data.rootfsBytes) : null;
+    let lazyRootfsSize = 0;
+    if (!rootfsBytes && data.rootfsUrl) {
+      self.postMessage({ type: 'status', text: `Probing lazy rootfs ${data.rootfsUrl}...` });
+      const info = await headHttpSize(data.rootfsUrl);
+      lazyRootfsSize = info.size;
+    }
+    if (!rootfsBytes && !lazyRootfsSize) throw new Error('no embedded rootfs or --rootfs-url provided');
+
+    const wisp = data.wisp || '';
+    const network = wisp ? new WispNetwork() : undefined;
+    let screen = null;
+    if (data.gui && data.canvas) {
+      screen = await createScreen(data.canvas, data.prefer);
+      const proxy = new Proxy({}, { get: (_, name) => (...args) => vmia[name](...args) });
+      desktop = new Desktop(screen, proxy, undefined);
+    }
+    vmia = await Vmia.load(mod, {
+      stdout: bytes => self.postMessage({ type: 'output', bytes }),
+      stderr: bytes => self.postMessage({ type: 'output', bytes }),
+      network,
+      display: desktop || undefined,
+    });
+    if (rootfsBytes) {
+      vmia.image('alpine', rootfsBytes);
+    } else {
+      vmia.imageSource('alpine', lazyRootfsSize, makeSyncRangeReader(data.rootfsUrl, lazyRootfsSize, 524288, 256));
+    }
+    let aotTag = '';
+    if (data.aotUrl) {
+      self.postMessage({ type: 'status', text: `Loading AOT index ${data.aotUrl}...` });
+      const aotRes = await fetch(data.aotUrl);
+      if (!aotRes.ok) throw new Error(`HTTP ${aotRes.status} for ${data.aotUrl}`);
+      const aotIdx = new Uint8Array(await aotRes.arrayBuffer());
+      const base = data.aotUrl + '.d/';
+      const cache = new Map();
+      const loadMod = name => {
+        if (!cache.has(name)) {
+          cache.set(name, fetch(base + name + '.wasm').then(async r => {
+            if (!r.ok) throw new Error(`HTTP ${r.status} for ${base + name}.wasm`);
+            return WebAssembly.compile(await r.arrayBuffer());
+          }));
+        }
+        return cache.get(name);
+      };
+      const num = vmia.aot(aotIdx, loadMod);
+      if (num >= 0) {
+        const mods = vmia.aotModules(num);
+        self.postMessage({ type: 'status', text: `Preloading ${mods.length} AOT modules...` });
+        await Promise.allSettled(mods.map(m => loadMod(m.name)));
+      }
+      aotTag = ', aot';
+    }
+    const dt = Math.round(performance.now() - t0);
+    const rootfsTag = lazyRootfsSize ? `, lazyRootfs=${(lazyRootfsSize / 1048576).toFixed(0)}MiB` : '';
+    const netTag = wisp ? `, net=${wisp}` : ', offline';
+
+    if (data.snapBytes || data.snapUrl) {
+      if (desktop) {
+        desktop.input({ type: 'screen', width: data.width, height: data.height, ratio: data.ratio });
+        vmia.screen(data.width, data.height);
+      }
+      if (data.snapBytes) {
+        const snap = new Uint8Array(data.snapBytes);
+        vmia.snapshotSource(snap.length, (off, len, dst) => {
+          const o = Number(off);
+          dst.set(snap.subarray(o, o + len));
+          return 0;
+        });
+      } else {
+        const { size, etag } = await headHttpSize(data.snapUrl);
+        vmia.snapshotSource(size, makeSyncRangeReader(data.snapUrl, size, 1048576, 64), {
+          url: data.snapUrl,
+          etag,
+        });
+      }
+      const modeTag = data.snapBytes ? 'snapshot' : 'lazy COS snapshot';
+      const dispTag = desktop ? ` (${screen.kind})` : '';
+      self.postMessage({ type: 'ready', mode: 'restore', text: `Ready (${modeTag}${dispTag}) in ${dt} ms (Blob Worker${rootfsTag}${aotTag}${netTag})` });
+      const args = ['restore', '--lazy', '--root', 'alpine', '--remap', '/', '--remap', '/tmp'];
+      if (wisp) args.push('--egress', wisp);
+      args.push('/snap');
+      const code = await vmia.run(args, { stdin: true });
+      self.postMessage({ type: 'exit', code });
+    } else if (data.gui && desktop) {
+      desktop.input({ type: 'screen', width: data.width, height: data.height, ratio: data.ratio });
+      vmia.screen(data.width, data.height);
+      const guiCmd = data.gui.length ? data.gui : ['/usr/bin/weston', '--backend=wayland', '--renderer=pixman', '--fullscreen'];
+      self.postMessage({ type: 'ready', mode: 'gui', text: `Desktop (${screen.kind}) in ${dt} ms (Blob Worker${rootfsTag}${aotTag}${netTag})` });
+      const args = ['run', '--gui', '-w', '/root'];
+      if (wisp) args.push('--egress', wisp);
+      args.push('alpine', ...guiCmd);
+      const code = await vmia.run(args);
+      self.postMessage({ type: 'exit', code });
+    } else {
+      const cmd = data.cmd && data.cmd.length ? data.cmd : ['/bin/sh', '-l'];
+      self.postMessage({ type: 'ready', mode: 'run', text: `Ready in ${dt} ms (Blob Worker, COOP=${self.crossOriginIsolated ? 'on' : 'off'}${rootfsTag}${netTag})` });
+      const args = ['run', '-w', '/root'];
+      if (wisp) args.push('--egress', wisp);
+      args.push('alpine', ...cmd);
+      const code = await vmia.run(args, {
+        terminal: { cols: data.cols || 80, rows: data.rows || 24 },
+      });
+      self.postMessage({ type: 'exit', code });
+    }
+  } catch (err) {
+    self.postMessage({ type: 'status', text: `Error: ${err?.message || err}`, failed: true });
+  }
+};
+"""
+    return (
+        f"const {{ WispNetwork }} = (() => {{\n{wisp_proto_js}\n{wisp_client_js}\nreturn {{ WispNetwork }};\n}})();\n"
+        f"const {{ evdevKey }} = (() => {{\n{keys_js}\nreturn {{ evdevKey }};\n}})();\n"
+        f"const {{ createScreen }} = (() => {{\n{screen_js}\nreturn {{ createScreen }};\n}})();\n"
+        f"const {{ Desktop }} = (() => {{\n{desktop_js}\nreturn {{ Desktop }};\n}})();\n"
+        f"const {{ netImports }} = (() => {{\n{net_js}\nreturn {{ netImports }};\n}})();\n"
+        f"{vmia_js}\n{runner}"
+    )
+
+
+def build_shell_html(runtime: Path, title: str, default_cmd: list[str],
+                     default_wisp: str = "", default_rootfs_url: str = "",
+                     default_snap_url: str = "", default_aot_url: str = "",
+                     default_gui: str = "") -> bytes:
     xterm_css = (runtime / "third_party/xterm/xterm.css").read_text("utf-8")
     xterm_js = wrap_es_module_global((runtime / "third_party/xterm/xterm.mjs").read_text("utf-8"))
     fit_js = wrap_es_module_global((runtime / "third_party/xterm/addon-fit.mjs").read_text("utf-8"))
     worker_js = build_worker_source(runtime)
     # Escape </script> inside inline JS payloads so HTML parser never terminates early.
     safe_worker_json = json.dumps(worker_js).replace("</", "<\\/")
-    safe_cmd_json = json.dumps(default_cmd)
-    safe_wisp_json = json.dumps(default_wisp)
+    cfg_json = json.dumps({
+        "cmd": default_cmd,
+        "wisp": default_wisp,
+        "rootfsUrl": default_rootfs_url,
+        "snapUrl": default_snap_url,
+        "aotUrl": default_aot_url,
+        "gui": default_gui,
+    }).replace("</", "<\\/")
 
     html = f"""<!doctype html>
 <html lang="en">
@@ -179,21 +334,29 @@ def build_shell_html(runtime: Path, title: str, default_cmd: list[str], default_
 <style>
 {xterm_css}
 html,body{{margin:0;height:100%;background:#101010;color:#d4d4d4;font:13px/1.4 ui-monospace,Menlo,Consolas,monospace;display:flex;flex-direction:column}}
-#bar{{display:flex;align-items:center;gap:10px;padding:6px 12px;background:#1b1b1b;border-bottom:1px solid #2d2d2d;flex:0 0 auto}}
+#bar{{display:flex;align-items:center;gap:8px;padding:6px 12px;background:#1b1b1b;border-bottom:1px solid #2d2d2d;flex:0 0 auto;flex-wrap:wrap}}
 #title{{font-weight:600;color:#fff}}
-#status{{flex:1;color:#9cdcfe;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+#status{{flex:1;color:#9cdcfe;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:160px}}
 #status.failed{{color:#f48771}}
 button{{background:#2d2d2d;color:#e0e0e0;border:1px solid #444;border-radius:4px;padding:3px 10px;cursor:pointer;font:inherit}}
 button:hover{{background:#3c3c3c}}
-#terminal{{flex:1;min-height:0;padding:4px}}
+#terminal{{flex:1;min-height:0;padding:4px;position:relative}}
+#screen{{display:none;flex:1;width:100%;min-height:0;background:#000;outline:none}}
+body.desktop #screen{{display:block}}
+body.desktop #terminal{{flex:0 0 140px;border-top:1px solid #2d2d2d}}
+body.dragover #terminal::after{{content:'Drop .snap file to restore immediately';position:absolute;inset:8px;border:2px dashed #4ec9b0;background:rgba(16,16,16,0.88);color:#4ec9b0;display:flex;align-items:center;justify-content:center;font-size:16px;pointer-events:none;z-index:10}}
 </style>
 </head>
 <body>
 <div id="bar">
   <span id="title">{title}</span>
   <span id="status">Booting VMIA single-file HTML...</span>
+  <button id="wispBtn" title="Configure Wisp WebSocket relay URL">Net</button>
+  <button id="loadBtn" title="Restore a local .snap memory snapshot (or drag & drop)">Load .snap</button>
   <button id="snapBtn" title="Save live process memory snapshot (.snap)">Snapshot</button>
+  <input id="snapFile" type="file" accept=".snap,application/octet-stream" hidden>
 </div>
+<canvas id="screen" tabindex="0"></canvas>
 <div id="terminal"></div>
 <script>
 {xterm_js}
@@ -202,12 +365,22 @@ button:hover{{background:#3c3c3c}}
 <script>
 (() => {{
   const WORKER_SRC = {safe_worker_json};
-  const DEFAULT_CMD = {safe_cmd_json};
-  const DEFAULT_WISP = {safe_wisp_json};
+  const CFG = {cfg_json};
   const query = new URLSearchParams(location.search);
-  const wispUrl = query.get('wisp') === 'off' ? '' : (query.get('wisp') || DEFAULT_WISP);
+  let wispUrl = query.get('wisp') === 'off' ? '' : (query.get('wisp') || CFG.wisp || '');
+  const rootfsUrl = query.get('rootfs') || CFG.rootfsUrl || '';
+  const snapUrl = query.get('snap') || query.get('restore') || CFG.snapUrl || '';
+  const aotUrl = query.get('aot') === 'off' ? '' : (query.get('aot') || CFG.aotUrl || '');
+  const guiRaw = query.get('gui') === 'off' ? '' : (query.has('gui') ? (query.get('gui') || CFG.gui || '/usr/local/bin/vmia-desktop') : (CFG.gui || ''));
+  const guiCmd = guiRaw ? guiRaw.split(' ').filter(Boolean) : null;
+  const screenEl = document.getElementById('screen');
+  let canvasTransferred = false;
+
   const statusEl = document.getElementById('status');
   const snapBtn = document.getElementById('snapBtn');
+  const loadBtn = document.getElementById('loadBtn');
+  const wispBtn = document.getElementById('wispBtn');
+  const snapFile = document.getElementById('snapFile');
   const say = (text, failed = false) => {{
     statusEl.textContent = text;
     statusEl.classList.toggle('failed', failed);
@@ -227,6 +400,13 @@ button:hover{{background:#3c3c3c}}
   window.__vmiaTerm = term;
   window.__vmiaStatus = () => statusEl.textContent;
 
+  const enc = new TextEncoder();
+  let cachedWasm = null;
+  let cachedRootfs = null;
+  let activeWorker = null;
+  let isRestoreMode = false;
+  let pipeLine = '';
+
   async function decodeSlot(id) {{
     const el = document.getElementById(id);
     if (!el) return null;
@@ -243,17 +423,35 @@ button:hover{{background:#3c3c3c}}
     return gz;
   }}
 
-  async function boot() {{
-    const t0 = performance.now();
-    say('Decoding embedded vmia.wasm & rootfs.pack...');
-    const [wasmBytes, rootfsBytes, snapBytes] = await Promise.all([
-      decodeSlot('vmia-wasm'),
-      decodeSlot('vmia-rootfs'),
-      decodeSlot('vmia-snap'),
-    ]);
-    if (!wasmBytes || !rootfsBytes) throw new Error('missing embedded vmia-wasm or vmia-rootfs slot');
+  term.onData(text => {{
+    if (!activeWorker) return;
+    if (!isRestoreMode) {{
+      activeWorker.postMessage({{ type: 'input', bytes: enc.encode(text) }});
+      return;
+    }}
+    for (const ch of text) {{
+      if (ch === '\\r' || ch === '\\n') {{
+        term.write('\\r\\n');
+        activeWorker.postMessage({{ type: 'stdin', bytes: enc.encode(pipeLine + '\\n') }});
+        pipeLine = '';
+      }} else if (ch === '\\x7f' || ch === '\\b') {{
+        if (pipeLine.length) {{ pipeLine = pipeLine.slice(0, -1); term.write('\\b \\b'); }}
+      }} else {{
+        pipeLine += ch;
+        term.write(ch);
+      }}
+    }}
+  }});
+  term.onBinary(text => activeWorker?.postMessage({{ type: 'input', bytes: Uint8Array.from(text, c => c.charCodeAt(0)) }}));
+  term.onResize(({{ cols, rows }}) => activeWorker?.postMessage({{ type: 'resize', cols, rows }}));
+  new ResizeObserver(() => fit.fit()).observe(document.getElementById('terminal'));
 
-    const enc = new TextEncoder();
+  function startInstance(overrideSnapBytes = null, overrideSnapUrl = '') {{
+    if (activeWorker) {{ activeWorker.terminate(); activeWorker = null; }}
+    isRestoreMode = !!(overrideSnapBytes || overrideSnapUrl);
+    term.options.convertEol = isRestoreMode;
+    pipeLine = '';
+
     let worker = null;
     try {{
       const blob = new Blob([WORKER_SRC], {{ type: 'text/javascript' }});
@@ -261,57 +459,103 @@ button:hover{{background:#3c3c3c}}
     }} catch (e) {{
       worker = null;
     }}
-
-    if (worker) {{
-      term.onData(text => worker.postMessage({{ type: 'input', bytes: enc.encode(text) }}));
-      term.onBinary(text => worker.postMessage({{ type: 'input', bytes: Uint8Array.from(text, c => c.charCodeAt(0)) }}));
-      term.onResize(({{ cols, rows }}) => worker.postMessage({{ type: 'resize', cols, rows }}));
-      new ResizeObserver(() => fit.fit()).observe(document.getElementById('terminal'));
-      snapBtn.onclick = () => worker.postMessage({{ type: 'snapshot' }});
-      worker.onmessage = ({{ data }}) => {{
-        if (data.type === 'output') term.write(data.bytes);
-        else if (data.type === 'status' || data.type === 'ready') say(data.text, !!data.failed);
-        else if (data.type === 'exit') say(`Guest exited (${{data.code}})`);
-        else if (data.type === 'snapshot') {{
-          const a = document.createElement('a');
-          a.href = URL.createObjectURL(new Blob([data.bytes], {{ type: 'application/octet-stream' }}));
-          a.download = 'vmia.snap';
-          a.click();
-          say(`Saved vmia.snap (${{data.bytes.length}} bytes)`);
-        }}
-      }};
-      const transfers = [wasmBytes.buffer, rootfsBytes.buffer];
-      if (snapBytes) transfers.push(snapBytes.buffer);
-      worker.postMessage({{
-        type: 'start',
-        wasmBytes: wasmBytes.buffer,
-        rootfsBytes: rootfsBytes.buffer,
-        snapBytes: snapBytes ? snapBytes.buffer : null,
-        cmd: DEFAULT_CMD,
-        wisp: wispUrl,
-        cols: term.cols,
-        rows: term.rows,
-      }}, transfers);
+    if (!worker) {{
+      startMainThreadFallback(overrideSnapBytes);
       return;
     }}
+    activeWorker = worker;
+    worker.onmessage = ({{ data }}) => {{
+      if (data.type === 'output') term.write(data.bytes);
+      else if (data.type === 'status' || data.type === 'ready') say(data.text, !!data.failed);
+      else if (data.type === 'exit') say(`Guest exited (${{data.code}})`);
+      else if (data.type === 'snapshot') {{
+        window.__vmiaLastSnapshot = new Uint8Array(data.bytes);
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([data.bytes], {{ type: 'application/octet-stream' }}));
+        a.download = 'vmia.snap';
+        a.click();
+        say(`Saved vmia.snap (${{data.bytes.length}} bytes)`);
+      }}
+    }};
+    const wasmCopy = cachedWasm.slice().buffer;
+    const rootfsCopy = cachedRootfs ? cachedRootfs.slice().buffer : null;
+    const snapCopy = overrideSnapBytes ? overrideSnapBytes.slice().buffer : null;
+    const transfers = [wasmCopy];
+    if (rootfsCopy) transfers.push(rootfsCopy);
+    if (snapCopy) transfers.push(snapCopy);
+    const startMsg = {{
+      type: 'start',
+      wasmBytes: wasmCopy,
+      rootfsBytes: rootfsCopy,
+      rootfsUrl: rootfsCopy ? '' : rootfsUrl,
+      aotUrl,
+      snapBytes: snapCopy,
+      snapUrl: snapCopy ? '' : overrideSnapUrl,
+      cmd: CFG.cmd,
+      wisp: wispUrl,
+      cols: term.cols,
+      rows: term.rows,
+    }};
+    if (guiCmd && !canvasTransferred && screenEl.transferControlToOffscreen) {{
+      document.body.classList.add('desktop');
+      term.options.convertEol = true;
+      fit.fit();
+      const ratio = devicePixelRatio || 1;
+      const w = Math.max(1, Math.round(screenEl.clientWidth));
+      const h = Math.max(1, Math.round(screenEl.clientHeight));
+      const offscreen = screenEl.transferControlToOffscreen();
+      offscreen.width = Math.round(w * ratio);
+      offscreen.height = Math.round(h * ratio);
+      canvasTransferred = true;
+      startMsg.gui = guiCmd;
+      startMsg.canvas = offscreen;
+      startMsg.width = w;
+      startMsg.height = h;
+      startMsg.ratio = ratio;
+      startMsg.prefer = query.get('screen') ? [query.get('screen'), '2d', 'webgl2', 'webgpu'] : ['2d', 'webgl2', 'webgpu'];
+      transfers.push(offscreen);
+      new ResizeObserver(() => activeWorker?.postMessage({{
+        type: 'screen',
+        width: Math.max(1, Math.round(screenEl.clientWidth)),
+        height: Math.max(1, Math.round(screenEl.clientHeight)),
+        ratio: devicePixelRatio || 1,
+      }})).observe(screenEl);
+      const at = ev => {{ const r = screenEl.getBoundingClientRect(); return {{ x: ev.clientX - r.left, y: ev.clientY - r.top }}; }};
+      screenEl.onpointermove = ev => activeWorker?.postMessage({{ type: 'pointer', ...at(ev) }});
+      screenEl.onpointerleave = () => activeWorker?.postMessage({{ type: 'leave' }});
+      screenEl.onpointerdown = ev => {{ screenEl.focus(); screenEl.setPointerCapture(ev.pointerId); activeWorker?.postMessage({{ type: 'pointer', ...at(ev) }}); activeWorker?.postMessage({{ type: 'button', button: ev.button, pressed: true }}); }};
+      screenEl.onpointerup = ev => activeWorker?.postMessage({{ type: 'button', button: ev.button, pressed: false }});
+      screenEl.oncontextmenu = ev => ev.preventDefault();
+      screenEl.addEventListener('wheel', ev => {{ ev.preventDefault(); const u = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? screenEl.clientHeight : 1; activeWorker?.postMessage({{ type: 'wheel', dx: ev.deltaX * u, dy: ev.deltaY * u }}); }}, {{ passive: false }});
+      const sendKey = pressed => ev => {{ ev.preventDefault(); activeWorker?.postMessage({{ type: 'key', code: ev.code, pressed, shift: ev.shiftKey, ctrl: ev.ctrlKey, alt: ev.altKey, meta: ev.metaKey, capsLock: ev.getModifierState('CapsLock') }}); }};
+      screenEl.onkeydown = sendKey(true);
+      screenEl.onkeyup = sendKey(false);
+    }}
+    worker.postMessage(startMsg, transfers);
+  }}
 
-    // Fallback when a browser blocks Blob Worker under file://: run cooperatively on main thread.
+  async function startMainThreadFallback(overrideSnapBytes) {{
     say('Blob Worker blocked; running cooperatively on main thread...');
+    const t0 = performance.now();
     const fn = new Function(WORKER_SRC.replace(/self\\.onmessage[\\s\\S]*$/, 'return {{ Vmia, WispNetwork }};'));
     const {{ Vmia, WispNetwork }} = fn();
-    const mod = await WebAssembly.compile(wasmBytes);
+    const mod = await WebAssembly.compile(cachedWasm);
+    let rootfs = cachedRootfs;
+    if (!rootfs && rootfsUrl) {{
+      const r = await fetch(rootfsUrl);
+      if (!r.ok) throw new Error(`rootfs HTTP ${{r.status}}`);
+      rootfs = new Uint8Array(await r.arrayBuffer());
+    }}
     const vmia = await Vmia.load(mod, {{
       stdout: b => term.write(b),
       stderr: b => term.write(b),
       network: wispUrl ? new WispNetwork() : undefined,
     }});
-    vmia.image('alpine', rootfsBytes);
-    term.onData(text => vmia.input(enc.encode(text)));
-    term.onResize(({{ cols, rows }}) => vmia.resize(cols, rows));
-    new ResizeObserver(() => fit.fit()).observe(document.getElementById('terminal'));
+    vmia.image('alpine', rootfs);
     snapBtn.onclick = () => {{
       const snap = vmia.snapshot();
       if (!snap) {{ say('Snapshot unavailable', true); return; }}
+      window.__vmiaLastSnapshot = snap;
       const a = document.createElement('a');
       a.href = URL.createObjectURL(new Blob([snap], {{ type: 'application/octet-stream' }}));
       a.download = 'vmia.snap';
@@ -319,14 +563,71 @@ button:hover{{background:#3c3c3c}}
       say(`Saved vmia.snap (${{snap.length}} bytes)`);
     }};
     const dt = Math.round(performance.now() - t0);
-    say(`Ready in ${{dt}} ms (Main Thread fallback, COOP=${{crossOriginIsolated ? 'on' : 'off'}}${{wispUrl ? ', net=' + wispUrl : ', offline'}})`);
-    const runArgs = ['run', '-w', '/root'];
-    if (wispUrl) runArgs.push('--egress', wispUrl);
-    runArgs.push('alpine', ...DEFAULT_CMD);
-    const code = await vmia.run(runArgs, {{
-      terminal: {{ cols: term.cols, rows: term.rows }},
-    }});
-    say(`Guest exited (${{code}})`);
+    say(`Ready in ${{dt}} ms (Main Thread, COOP=${{crossOriginIsolated ? 'on' : 'off'}}${{wispUrl ? ', net=' + wispUrl : ', offline'}})`);
+    if (overrideSnapBytes) {{
+      vmia.snapshotSource(overrideSnapBytes.length, (off, len, dst) => {{
+        const o = Number(off); dst.set(overrideSnapBytes.subarray(o, o + len)); return 0;
+      }});
+      const args = ['restore', '--lazy', '--root', 'alpine', '--remap', '/', '--remap', '/tmp'];
+      if (wispUrl) args.push('--egress', wispUrl);
+      args.push('/snap');
+      const code = await vmia.run(args, {{ stdin: true }});
+      say(`Guest exited (${{code}})`);
+    }} else {{
+      const args = ['run', '-w', '/root'];
+      if (wispUrl) args.push('--egress', wispUrl);
+      args.push('alpine', ...CFG.cmd);
+      const code = await vmia.run(args, {{ terminal: {{ cols: term.cols, rows: term.rows }} }});
+      say(`Guest exited (${{code}})`);
+    }}
+  }}
+
+  async function loadSnapshotBytes(bytes, label) {{
+    term.reset();
+    say(`Restoring ${{label}} (${{bytes.length}} bytes)...`);
+    startInstance(bytes, '');
+  }}
+  window.__vmiaLoadSnapshot = (bytes) => loadSnapshotBytes(new Uint8Array(bytes), 'in-memory.snap');
+  window.__vmiaTakeSnapshot = () => activeWorker?.postMessage({{ type: 'snapshot' }});
+
+  snapBtn.onclick = () => activeWorker?.postMessage({{ type: 'snapshot' }});
+  loadBtn.onclick = () => snapFile.click();
+  snapFile.onchange = async () => {{
+    const f = snapFile.files?.[0];
+    if (!f) return;
+    snapFile.value = '';
+    await loadSnapshotBytes(new Uint8Array(await f.arrayBuffer()), f.name);
+  }};
+  wispBtn.onclick = () => {{
+    const next = prompt('Wisp WebSocket relay URL (empty to disable):', wispUrl);
+    if (next === null) return;
+    wispUrl = next.trim();
+    term.reset();
+    startInstance(null, snapUrl);
+  }};
+
+  // Drag & drop any .snap file directly onto the window to restore immediately.
+  window.addEventListener('dragover', e => {{ e.preventDefault(); document.body.classList.add('dragover'); }});
+  window.addEventListener('dragleave', e => {{ if (e.target === document.documentElement || e.target === document.body) document.body.classList.remove('dragover'); }});
+  window.addEventListener('drop', async e => {{
+    e.preventDefault();
+    document.body.classList.remove('dragover');
+    const f = e.dataTransfer?.files?.[0];
+    if (!f) return;
+    await loadSnapshotBytes(new Uint8Array(await f.arrayBuffer()), f.name);
+  }});
+
+  async function boot() {{
+    say('Decoding embedded VMIA slots...');
+    const [wasmBytes, rootfsBytes, embeddedSnap] = await Promise.all([
+      decodeSlot('vmia-wasm'),
+      decodeSlot('vmia-rootfs'),
+      decodeSlot('vmia-snap'),
+    ]);
+    if (!wasmBytes) throw new Error('missing embedded vmia-wasm slot');
+    cachedWasm = wasmBytes;
+    cachedRootfs = rootfsBytes;
+    startInstance(embeddedSnap, snapUrl);
   }}
 
   window.addEventListener('DOMContentLoaded', () => {{
@@ -360,12 +661,21 @@ def parse_footer(path: Path) -> dict:
 
 def cmd_build(args: argparse.Namespace) -> None:
     runtime = Path(__file__).resolve().parent.parent
-    shell_raw = build_shell_html(runtime, args.title, args.cmd.split(), args.wisp or "")
+    shell_raw = build_shell_html(
+        runtime,
+        args.title,
+        args.cmd.split(),
+        default_wisp=args.wisp or "",
+        default_rootfs_url=args.rootfs_url or "",
+        default_snap_url=args.snap_url or "",
+        default_aot_url=args.aot_url or "",
+        default_gui=args.gui or "",
+    )
     wasm_raw = Path(args.wasm).read_bytes()
-    rootfs_raw = Path(args.rootfs).read_bytes()
+    rootfs_raw = Path(args.rootfs).read_bytes() if args.rootfs else None
     snap_raw = Path(args.snapshot).read_bytes() if args.snapshot else None
 
-    # Fixed slot 0: HTML+JS+xterm shell [0x00000000, WASM_OFFSET)
+    # Fixed slot 0: HTML+JS+xterm+Wisp shell [0x00000000, WASM_OFFSET)
     wasm_off = max(WASM_OFFSET, align_up(len(shell_raw), PAGE))
     shell_slot = pad_html_comment(shell_raw, wasm_off)
 
@@ -374,27 +684,34 @@ def cmd_build(args: argparse.Namespace) -> None:
     rootfs_off = max(ROOTFS_OFFSET, align_up(wasm_off + len(wasm_block), PAGE))
     wasm_slot = pad_html_comment(wasm_block, rootfs_off - wasm_off)
 
-    # Fixed slot 2: rootfs.pack [rootfs_off, snap_off) (4 KiB aligned)
-    rootfs_block, rootfs_gz, rootfs_sha = encode_slot("vmia-rootfs", rootfs_raw)
-    rootfs_slot_len = align_up(len(rootfs_block), PAGE)
-    rootfs_slot = pad_html_comment(rootfs_block, rootfs_slot_len)
-    snap_off = rootfs_off + rootfs_slot_len
+    # Optional slot 2: rootfs.pack [rootfs_off, snap_off) (4 KiB aligned; omitted in thin COS mode)
+    rootfs_slot = b""
+    rootfs_meta = None
+    rootfs_gz = 0
+    cursor = rootfs_off
+    if rootfs_raw is not None:
+        rootfs_block, rootfs_gz, rootfs_sha = encode_slot("vmia-rootfs", rootfs_raw)
+        rootfs_slot_len = align_up(len(rootfs_block), PAGE)
+        rootfs_slot = pad_html_comment(rootfs_block, rootfs_slot_len)
+        rootfs_meta = [rootfs_off, rootfs_slot_len, len(rootfs_raw), rootfs_sha]
+        cursor = rootfs_off + rootfs_slot_len
 
-    # Optional slot 3: snapshot.snap [snap_off, footer_off) (4 KiB aligned)
+    # Optional slot 3: snapshot.snap [cursor, footer_off) (4 KiB aligned)
     snap_slot = b""
     snap_meta = None
     if snap_raw is not None:
-        snap_block, snap_gz, snap_sha = encode_slot("vmia-snap", snap_raw)
+        snap_block, _, snap_sha = encode_slot("vmia-snap", snap_raw)
         snap_slot_len = align_up(len(snap_block), PAGE)
         snap_slot = pad_html_comment(snap_block, snap_slot_len)
-        snap_meta = [snap_off, snap_slot_len, len(snap_raw), snap_sha]
+        snap_meta = [cursor, snap_slot_len, len(snap_raw), snap_sha]
 
     meta = {
         "v": 1,
         "shell": [SHELL_OFFSET, wasm_off],
         "wasm": [wasm_off, rootfs_off - wasm_off, len(wasm_raw), wasm_sha],
-        "rootfs": [rootfs_off, rootfs_slot_len, len(rootfs_raw), rootfs_sha],
     }
+    if rootfs_meta:
+        meta["rootfs"] = rootfs_meta
     if snap_meta:
         meta["snap"] = snap_meta
     footer = build_footer(meta)
@@ -409,12 +726,18 @@ def cmd_build(args: argparse.Namespace) -> None:
         f.write(footer)
 
     total = out_path.stat().st_size
-    print(f"build_html: wrote {out_path} ({total / 1048576:.2f} MiB)")
+    mode = "offline" if rootfs_meta else "thin-remote"
+    print(f"build_html: wrote {out_path} ({total / 1048576:.2f} MiB, mode={mode})")
     print(f"  shell : 0x{SHELL_OFFSET:08x} .. 0x{wasm_off:08x} ({len(shell_raw)} B raw / {wasm_off // 1024} KiB fixed)")
     print(f"  wasm  : 0x{wasm_off:08x} .. 0x{rootfs_off:08x} ({wasm_gz // 1024} KiB gz / {(rootfs_off - wasm_off) // 1024} KiB fixed)")
-    print(f"  rootfs: 0x{rootfs_off:08x} .. 0x{snap_off:08x} ({rootfs_gz // 1024} KiB gz / {rootfs_slot_len // 1024} KiB aligned)")
+    if rootfs_meta:
+        print(f"  rootfs: 0x{rootfs_off:08x} .. 0x{cursor:08x} ({rootfs_gz // 1024} KiB gz / {rootfs_meta[1] // 1024} KiB aligned)")
+    elif args.rootfs_url:
+        print(f"  rootfs: remote ({args.rootfs_url})")
     if snap_meta:
-        print(f"  snap  : 0x{snap_off:08x} .. 0x{snap_off + len(snap_slot):08x} ({len(snap_raw) // 1024} KiB raw)")
+        print(f"  snap  : 0x{snap_meta[0]:08x} .. 0x{snap_meta[0] + snap_meta[1]:08x} ({len(snap_raw) // 1024} KiB raw)")
+    elif args.snap_url:
+        print(f"  snap  : lazy remote ({args.snap_url})")
     print(f"  footer: 0x{total - FOOTER_SIZE:08x} .. 0x{total:08x} ({FOOTER_SIZE} B VMIAHTML1)")
 
 
@@ -426,7 +749,7 @@ def cmd_inspect(path: Path) -> None:
 
 def cmd_patch_rootfs(html_path: Path, new_rootfs_path: Path) -> None:
     meta = parse_footer(html_path)
-    rootfs_off = meta["rootfs"][0]
+    rootfs_off = meta["rootfs"][0] if "rootfs" in meta else (meta["wasm"][0] + meta["wasm"][1])
     new_raw = new_rootfs_path.read_bytes()
     new_block, _, new_sha = encode_slot("vmia-rootfs", new_raw)
     new_slot_len = align_up(len(new_block), PAGE)
@@ -446,10 +769,14 @@ def cmd_patch_rootfs(html_path: Path, new_rootfs_path: Path) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Build fixed-offset single-file VMIA HTML5 bundle (VMIAHTML1)")
     ap.add_argument("--wasm", help="path to stripped vmia.wasm")
-    ap.add_argument("--rootfs", help="path to ELFROOT3 rootfs.pack")
+    ap.add_argument("--rootfs", help="path to ELFROOT3 rootfs.pack (embedded offline mode)")
+    ap.add_argument("--rootfs-url", default="", help="remote CORS URL for rootfs.pack (thin ~2 MiB mode)")
+    ap.add_argument("--aot-url", default="", help="optional remote CORS URL for rootfs.aot (expects .d/<hash>.wasm beside it)")
     ap.add_argument("--snapshot", help="optional embedded VMIASNAP snapshot")
+    ap.add_argument("--snap-url", default="", help="optional remote CORS HTTP Range URL for lazy snapshot restore")
+    ap.add_argument("--gui", default="", help="default GUI command to open desktop mode automatically (overridden by ?gui=)")
     ap.add_argument("--cmd", default="/bin/sh -l", help="default guest command (default: '/bin/sh -l')")
-    ap.add_argument("--wisp", default="", help="default Wisp WebSocket relay URL (ws:// or wss://) for guest networking")
+    ap.add_argument("--wisp", default="", help="default Wisp WebSocket relay URL (ws:// or wss://)")
     ap.add_argument("--title", default="VMIA Linux (Single-File HTML)", help="HTML page title")
     ap.add_argument("-o", "--output", help="output .html file")
     ap.add_argument("--inspect", help="inspect fixed-offset VMIAHTML1 layout of an .html file")
@@ -462,8 +789,8 @@ def main() -> None:
     elif args.patch_rootfs:
         cmd_patch_rootfs(Path(args.patch_rootfs[0]), Path(args.patch_rootfs[1]))
     else:
-        if not args.wasm or not args.rootfs or not args.output:
-            ap.error("--wasm, --rootfs, and -o/--output are required")
+        if not args.wasm or not args.output or (not args.rootfs and not args.rootfs_url):
+            ap.error("--wasm, -o/--output, and one of --rootfs or --rootfs-url are required")
         cmd_build(args)
 
 

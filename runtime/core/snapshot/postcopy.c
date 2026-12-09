@@ -151,7 +151,7 @@ int snapshot_postcopy_client_init(SnapshotSource *out_source, SnapshotPostCopySo
     return 0;
 }
 
-void snapshot_postcopy_client_destroy(SnapshotPostCopySource *backing) {
+void snapshot_postcopy_client_finish(SnapshotPostCopySource *backing) {
     if (!backing) return;
     kernel_mutex_lock(&backing->lock);
     if (!backing->finished && backing->transport.write_exact) {
@@ -164,6 +164,15 @@ void snapshot_postcopy_client_destroy(SnapshotPostCopySource *backing) {
     if (backing->transport.close) backing->transport.close(backing->transport.ctx);
     backing->transport.close = NULL;
     kernel_mutex_unlock(&backing->lock);
+}
+
+void snapshot_postcopy_on_drained(void *context) {
+    snapshot_postcopy_client_finish((SnapshotPostCopySource *)context);
+}
+
+void snapshot_postcopy_client_destroy(SnapshotPostCopySource *backing) {
+    if (!backing) return;
+    snapshot_postcopy_client_finish(backing);
     free(backing->head);
     backing->head = NULL;
     backing->head_size = 0;
@@ -199,6 +208,12 @@ unsigned snapshot_postcopy_expected_members(const unsigned char *snapshot, size_
 }
 
 int snapshot_postcopy_server_done(unsigned expected_members, int served, int active, int idle_ms) {
-    int grace = served > (int)expected_members ? 250 : 1000;
-    return served >= (int)expected_members && active == 0 && idle_ms >= grace;
+    if (served <= 0 || active > 0) return 0;
+    if (served >= (int)expected_members) {
+        int grace = served > (int)expected_members ? 250 : 1000;
+        return idle_ms >= grace;
+    }
+    // Single-connection multi-process targets (e.g. Wasm restoring all session members over 1
+    // connection) send OP_DONE on that 1 connection; exit once no further peer connects in 1500ms.
+    return idle_ms >= 1500;
 }

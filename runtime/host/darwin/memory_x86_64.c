@@ -140,7 +140,28 @@ static int map(const MmSpace *space, uint64_t start, uint64_t size, unsigned acc
             return error;
         }
     }
-    int live_file = source && !(flags & MM_SHARED);
+    if (source && source->contents) {
+        int prot = protection(access);
+        void *mapped = mmap((void *)(uintptr_t)start, size, PROT_READ | PROT_WRITE,
+                            MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (mapped == MAP_FAILED) {
+            int error = -linux_errno_from_posix(errno);
+            if (outside) visit_holes(space->memory, start, end, 0, NULL);
+            return error;
+        }
+        if (offset < source->length) {
+            size_t take = (size_t)(source->length - offset < size ? source->length - offset : size);
+            memcpy(mapped, (const unsigned char *)source->contents + offset, take);
+        }
+        if (prot != (PROT_READ | PROT_WRITE) && mprotect(mapped, size, prot) != 0) {
+            int error = -linux_errno_from_posix(errno);
+            if (outside) visit_holes(space->memory, start, end, 0, NULL);
+            else (void)mmap((void *)(uintptr_t)start, size, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+            return error;
+        }
+        return 0;
+    }
+    int live_file = source && !(flags & MM_SHARED) && !address_space->loading_image;
     int map_flags = MAP_FIXED | (flags & MM_SHARED || live_file ? MAP_SHARED : MAP_PRIVATE) |
                     (source ? 0 : MAP_ANON);
     int prot = protection(access);
@@ -228,7 +249,9 @@ static int advise(const MmSpace *space, uint64_t start, uint64_t size, uint64_t 
     return 0;
 }
 
-static const MmHost darwin_host = {.map = map, .unmap = unmap, .protect = protect, .advise = advise};
+static const MmHost darwin_host = {
+    .map = map, .unmap = unmap, .protect = protect, .advise = advise, .file_granule = 4096,
+};
 
 // Discover the translated task's shared region to keep fixed-address allocation probes
 // within the virtual address space available to the guest.

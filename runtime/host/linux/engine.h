@@ -64,11 +64,17 @@ typedef struct LinuxGuestThread {
             _Atomic uint32_t interrupted;
             // A kick signal is on its way, so another need not be sent.
             _Atomic uint32_t kick_sent;
+            uint32_t hybrid_pad;
+            // Scratch r11 slot at gs:0x20 for --debug shadow-hybrid native entry trampoline.
+            uint64_t hybrid_r11;
         };
         unsigned char below_engine_state[X86_THREAD_BLOCK_STATE];
     };
     void *engine_state;
     struct LinuxGuestThread *self;
+    // Scratch slots at gs:0x38 and gs:0x40 for --debug shadow-hybrid native entry trampoline.
+    uint64_t hybrid_target;
+    uint64_t hybrid_rax;
     stack_t signal_stack;
     // The kernel's task of the thread, whose system calls the engine may answer without the
     // handler (core/syscall_fast.h): the worker's to set before attach or clone hands the thread
@@ -244,7 +250,9 @@ LinuxGuestThread *linux_thread_current(void);
 
 // The host signal that kicks a thread. It is also the guest's signal 64, which the worker still
 // catches and posts (linux_thread_is_kick tells the two apart), so the guest keeps every signal.
-enum { LINUX_KICK_SIGNAL = 64 };
+// SIGWINCH (28): POSIX default action is Ign, so even a compromised worker in a seccomp cage
+// cannot terminate any other same-UID host process via rt_tgsigqueueinfo.
+enum { LINUX_KICK_SIGNAL = 28 };
 // The host's part of a kick: marks `thread` interrupted and sends it LINUX_KICK_SIGNAL unless one
 // is on its way. Async-signal-safe.
 void linux_thread_kick(LinuxGuestThread *thread);

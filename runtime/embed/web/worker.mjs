@@ -19,6 +19,7 @@
 // the images but compiles a module only when a block of it is about to run (vmia.mjs, aot), not all
 // of them before the shell starts; `?translate=off` starts no translator.
 import {Vmia} from './vmia.mjs';
+import {connectPostCopyWs} from './postcopy.mjs';
 import {AotStore} from './store.mjs';
 import {WispNetwork} from './wisp/client.mjs';
 import {WebGL2Gl} from './gl.mjs';
@@ -284,7 +285,7 @@ onmessage = async ({data}) => {
       }
     }
     vmia = await Vmia.load(wasm, output);
-    const taking = aot.enabled && !data.restore ? takeImages(wasm, manifest) : null;
+    const taking = aot.enabled && !data.restore && !data.postcopy ? takeImages(wasm, manifest) : null;
     trail('vmia.wasm instantiated');
     if (useLazyRoot) {
       const rootReader = await createCosRangeReader('rootfs.pack');
@@ -294,22 +295,55 @@ onmessage = async ({data}) => {
       await takeRoot(pack);
     }
     const images = await taking;
-    if (aot.enabled && !data.restore) trail(`code made ahead of time taken: ${aot.modules.fromStore + aot.modules.fetched} modules, ${aot.modules.failed} failed`);
+    if (aot.enabled && !data.restore && !data.postcopy) trail(`code made ahead of time taken: ${aot.modules.fromStore + aot.modules.fetched} modules, ${aot.modules.failed} failed`);
     let size = {cols: data.cols, rows: data.rows};
     for (const message of early.splice(0)) {
       if (message.type === 'resize') size = {cols: message.cols, rows: message.rows};
       else apply(message);
     }
+    if (data.postcopy) {
+      postMessage({type: 'status', text: `Connecting to Post-copy live migration ${data.postcopy}…`});
+      const pc = await connectPostCopyWs(data.postcopy);
+      vmia.snapshotSourceAsync(pc.size, (off, len) => pc.readRange(off, len), {headBytes: pc.headSize});
+      const restoreArgs = ['restore', '--lazy', '--remap', '/', '--remap', '/tmp', '--root', 'rootfs', 'postcopy://snap'];
+      const running = vmia.run(restoreArgs, {stdin: true});
+      const stopDrain = vmia.startBackgroundDrain(() => pc.finish());
+      const ms = (performance.now() - began).toFixed(0);
+      postMessage({
+        type: 'ready',
+        text: `Post-copy live migrated from ${data.postcopy} (${(pc.size / 1024).toFixed(0)} KiB, eager head ${(pc.headSize / 1024).toFixed(0)} KiB, ${ms}ms)`,
+      });
+      const status = await running;
+      stopDrain();
+      await pc.finish();
+      postMessage({type: 'exit', status});
+      return;
+    }
     if (data.restore) {
-      postMessage({type: 'status', text: `Restoring ${data.restore} lazily over HTTP 206 Range…`});
-      const snapReader = await createCosRangeReader(data.restore);
-      vmia.snapshotSource(snapReader.size, snapReader.readRangeSync);
+      const canSab = Boolean(data.isolated && typeof SharedArrayBuffer === 'function');
+      postMessage({type: 'status', text: `Restoring ${data.restore} lazily over HTTP 206 Range${canSab ? '' : ' (async no-SAB)'}…`});
       const restoreArgs = ['restore', '--lazy', '--remap', '/', '--remap', '/tmp', '--root', 'rootfs', 'cos://snap'];
+      let snapSize = 0;
+      let reqLabel = '';
+      if (canSab) {
+        const snapReader = await createCosRangeReader(data.restore);
+        snapSize = snapReader.size;
+        vmia.snapshotSource(snapReader.size, snapReader.readRangeSync, {url: data.restore});
+        reqLabel = `, ${snapReader.stats.reqs} Range reqs`;
+      } else {
+        const asyncReader = await createAsyncHttpRangeReader(data.restore);
+        snapSize = asyncReader.size;
+        vmia.onBaseSourceOpen(async (url) => createAsyncHttpRangeReader(url));
+        vmia.snapshotSourceAsync(asyncReader.size, asyncReader.asyncReadRange, {
+          url: data.restore, etag: asyncReader.etag, blockSize: 65536,
+        });
+        reqLabel = ' (async no-SAB)';
+      }
       const running = vmia.run(restoreArgs, {stdin: true});
       const ms = (performance.now() - began).toFixed(0);
       postMessage({
         type: 'ready',
-        text: `Live migrated from ${data.restore} (${(snapReader.size / 1024).toFixed(0)} KiB, ${snapReader.stats.reqs} Range reqs, ${ms}ms)`,
+        text: `Live migrated from ${data.restore} (${(snapSize / 1024).toFixed(0)} KiB${reqLabel}, ${ms}ms)`,
       });
       postMessage({type: 'exit', status: await running});
       return;
@@ -330,6 +364,28 @@ onmessage = async ({data}) => {
     postMessage({type: 'error', text: `vmia: ${error.message}`});
   }
 };
+
+// Pure async HTTP 206 Range reader requiring no SharedArrayBuffer / COOP-COEP (fallback for
+// ?restore= and SNAPSHOT_BASE_REF incremental bases in non-isolated browser contexts).
+async function createAsyncHttpRangeReader(rawUrl) {
+  const url = new URL(rawUrl, location.href).href;
+  const head = await fetch(url, {method: 'HEAD'});
+  if (!head.ok) throw new Error(`HTTP ${head.status} for ${url}`);
+  const size = Number(head.headers.get('content-length') || 0);
+  if (!size) throw new Error(`missing Content-Length for ${url}`);
+  const etag = head.headers.get('etag') || '';
+  return {
+    size,
+    etag,
+    blockSize: 65536,
+    asyncReadRange: async (off, len) => {
+      const end = Math.min(size - 1, off + len - 1);
+      const res = await fetch(url, {headers: {Range: `bytes=${off}-${end}`}});
+      if (!res.ok && res.status !== 206) throw new Error(`HTTP Range ${res.status} for ${url}`);
+      return new Uint8Array(await res.arrayBuffer());
+    },
+  };
+}
 
 // The root file system that fetchPack brings, into the instance: in one piece, or as it came.
 async function takeRoot(pack) {

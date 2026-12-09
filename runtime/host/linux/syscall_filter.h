@@ -21,5 +21,19 @@
 // other errors (errno set).
 int linux_syscall_filter_install(void);
 
+// Stacks a minimal pure-compute allowlist on the worker process (after initial mount dir fds are
+// opened and brokered I/O hooks are installed). Removes ALL path-based filesystem syscalls
+// (open/openat/openat2/stat/unlinkat/renameat2/...) and socket(2), killing any unauthorized call.
+int linux_syscall_filter_install_worker_cage(void);
+
+// Stacks a 0-IPC BPF rule for Linux 5.13+ workers (where Landlock handles filesystem confinement):
+// kills broker-only/socket/xattr syscalls (SYS_socket, pidfd_getfd, pidfd_send_signal, tkill,
+// seccomp, sync, fsetxattr, fremovexattr, fchown) and restricts kill/tgkill/rt_tgsigqueueinfo
+// to POSIX-Ign signals (0/17/28). Socket creation is routed uniformly through BIO_SOCKET.
+int linux_syscall_filter_harden_landlock_worker(void);
+
+// Returns 1 if Landlock LSM ruleset was successfully enforced by host_sandbox_enter().
+int linux_sandbox_landlock_active(void);
+
 // The filter's debugging switch (core/util/debug_options.h).
 extern const DebugOptionInfo linux_syscall_filter_debug_options[];

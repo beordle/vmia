@@ -25,7 +25,7 @@ build_guest mmap_noreplace_x86_64.S
 build_guest rosetta_yield_rusage_x86_64.S
 build_guest vdso.c -ffreestanding -fPIE -fno-stack-protector -O2
 build_guest thread_signals_x86_64.c -ffreestanding -fPIE -fno-stack-protector -O2
-sh "$root/runtime/build_rosetta_macos.sh" "$out/package/vmia"
+sh "$root/runtime/tools/build_macos_rosetta.sh" "$out/package/vmia"
 xcrun lipo "$out/package/vmia" -verify_arch x86_64
 
 # Every program runs in an instance of its own over a root directory: the fixtures' directory.

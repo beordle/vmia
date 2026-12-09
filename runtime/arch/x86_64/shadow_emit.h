@@ -128,6 +128,13 @@ typedef struct X86ThreadState {
     uint64_t gs_base;
     uint16_t segment_selectors[6]; // ES, CS, SS, DS, FS, GS
     uint32_t compat_tls[3][3]; // Linux GDT entries 12–14: base, limit, flags
+    // --debug shadow-hybrid (host/linux/shadow_x86_64.c): host TLS FS base, whether hardware FS
+    // currently holds the guest's fs_base, whether kernel-enabled wrfsbase is available, and
+    // scratch save slots for arch_prctl(ARCH_SET_FS) on kernels without FSGSBASE.
+    uint64_t host_fs;
+    uint32_t in_native_fs;
+    uint32_t has_fsgsbase;
+    uint64_t hybrid_save[3];
     // The engine's own (engine/shadow/x86_64.c, "Translating outside the lock"): the part of a
     // code bank the thread translates into.
     X86CodeSpace space;
@@ -146,6 +153,8 @@ typedef struct X86ThreadState {
     // .error).
     int fault_has_trap;
     uint32_t fault_trapno, fault_error;
+    // Set when on_sigsys redirects a native-page syscall onto the dispatch stack.
+    int native_syscall;
     // The block identity the thread's next translation makes one instruction of, transient
     // (X86TranslateRequest.single_instruction); 0 for none.
     uint64_t single_rip;
@@ -195,6 +204,10 @@ _Static_assert(offsetof(X86ThreadState, vector_live) == X86_VECTOR_LIVE, "X86_VE
 _Static_assert(offsetof(X86ThreadState, use_xsaveopt) == X86_USE_XSAVEOPT, "X86_USE_XSAVEOPT");
 _Static_assert(offsetof(X86ThreadState, gs_base) == X86_GS_BASE, "X86_GS_BASE");
 _Static_assert(offsetof(X86ThreadState, segment_selectors) + 2 == X86_CODE_SEGMENT, "X86_CODE_SEGMENT");
+_Static_assert(offsetof(X86ThreadState, host_fs) == X86_HOST_FS, "X86_HOST_FS");
+_Static_assert(offsetof(X86ThreadState, in_native_fs) == X86_IN_NATIVE_FS, "X86_IN_NATIVE_FS");
+_Static_assert(offsetof(X86ThreadState, has_fsgsbase) == X86_HAS_FSGSBASE, "X86_HAS_FSGSBASE");
+_Static_assert(offsetof(X86ThreadState, hybrid_save) == X86_HYBRID_SAVE, "X86_HYBRID_SAVE");
 
 // Where in its buffer a thread's XSAVE area is: XSAVE needs 64-byte alignment, which the thread
 // state itself need not have.

@@ -45,6 +45,30 @@
 #ifndef HOST_OBJECTS
 #define HOST_OBJECTS 1024
 #endif
+#ifndef HOST_PIPE_ENDS
+#define HOST_PIPE_ENDS HOST_OBJECTS
+#endif
+#ifndef HOST_PIPES
+#define HOST_PIPES HOST_OBJECTS
+#endif
+#ifndef HOST_EVENTS
+#define HOST_EVENTS HOST_OBJECTS
+#endif
+#ifndef HOST_PTY_ENDS
+#define HOST_PTY_ENDS 256
+#endif
+#ifndef HOST_NETLINK_SOCKETS
+#define HOST_NETLINK_SOCKETS 128
+#endif
+#ifndef HOST_TMPFS_DESCRIPTIONS
+#define HOST_TMPFS_DESCRIPTIONS 1024
+#endif
+#ifndef HOST_INET_SOCKETS
+#define HOST_INET_SOCKETS 1024
+#endif
+#ifndef HOST_BROKER_SOCKETS
+#define HOST_BROKER_SOCKETS 1024
+#endif
 #ifndef HOST_OBJECT_HOLDS
 #define HOST_OBJECT_HOLDS 8192
 #endif
@@ -132,8 +156,17 @@ enum {
     // Blocking shared epoll waits used to select an exclusive destination.
     // At capacity, notify all matching registrations so untracked waiters can proceed.
     KERNEL_INSTANCE_EPOLL_WAITERS = HOST_INSTANCE_EPOLL_WAITERS,
-    // Every live pipe owns at least one open description. Index 0 of the object table is unused.
-    KERNEL_INSTANCE_FIFOS = KERNEL_OBJECTS - 1,
+    // Pipe open-end records and pipe queues (core/event/shared_pipe.h), decoupled from KERNEL_OBJECTS.
+    KERNEL_PIPE_ENDS = HOST_PIPE_ENDS,
+    KERNEL_INSTANCE_FIFOS = HOST_PIPES,
+    // Eventfd, timerfd, and epoll records (core/event/shared_events.h), decoupled from KERNEL_OBJECTS.
+    KERNEL_EVENTS = HOST_EVENTS,
+    // PTY open-end records (core/tty/pty.h) and netlink sockets (core/net/uevent.h), decoupled from KERNEL_OBJECTS.
+    KERNEL_PTY_ENDS = HOST_PTY_ENDS,
+    KERNEL_NETLINK_SOCKETS = HOST_NETLINK_SOCKETS,
+    KERNEL_TMPFS_DESCRIPTIONS = HOST_TMPFS_DESCRIPTIONS,
+    KERNEL_INET_SOCKETS = HOST_INET_SOCKETS,
+    KERNEL_BROKER_SOCKETS = HOST_BROKER_SOCKETS,
     // Threads waiting on futexes of shared memory at once, across the instance (core/event/futex.h).
     // Beyond, a waiter wakes up every millisecond to look at its word again: a spurious wake-up,
     // which callers of FUTEX_WAIT handle.

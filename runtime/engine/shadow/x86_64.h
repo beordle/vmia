@@ -222,6 +222,15 @@ typedef struct {
     // Makes one guest page read-only while code translated from it is live, and writable again.
     // Returns 0, or -1 when the host could not (Linux: the map count limit).
     int (*protect_page)(void *context, uint64_t page, int writable);
+    // Optional (--debug shadow-hybrid): toggles host PROT_EXEC on one baseline-verified read-only
+    // guest 4 KiB page (PROT_READ|PROT_EXEC when executable!=0, PROT_READ when 0), the upper
+    // bound of guest addresses (MM_ARENA_END) for lock-free signal-safe native-PC detection, and
+    // the host native-entry trampoline that switches hardware FS to state->fs_base before jumping
+    // to guest_rip.
+    int (*protect_exec)(void *context, uint64_t page, int executable);
+    uint64_t hybrid_arena_end;
+    uintptr_t hybrid_enter_tramp;
+    int hybrid_all;
     // Writes `size` bytes at guest address `address`, within one page that protect_page made
     // read-only, through another view of the memory, which this process can write meanwhile: what
     // the engine replays a store to a watched page with (engine/shadow/watch.h). 0, or -1 when it
@@ -440,6 +449,11 @@ int x86_shadow_steer(X86ThreadState *state, GuestContext *regs);
 // si_addr that is the host PC of the fault (Linux's for SIGILL and SIGFPE) becomes the guest
 // instruction's address.
 int x86_shadow_catch_fault(X86ThreadState *state, GuestContext *regs, const X86ShadowSignal *signal);
+// Experimental (--debug shadow-hybrid): catch a native-page SIGSYS syscall and redirect to dispatch_sp,
+// or enter Shadow (or newly-promoted native page) from a native->NX instruction fetch fault.
+int x86_shadow_catch_syscall(X86ThreadState *state, GuestContext *regs);
+uintptr_t x86_shadow_hybrid_enter(X86ShadowSpace *engine, X86ThreadState *state, uint64_t guest_rip, uint64_t fault_addr, uint64_t guest_rsp);
+int x86_shadow_hybrid_is_native(X86ShadowSpace *engine, uint64_t address);
 // The same for a processor exception (X86Exception), with `regs` as the processor reports it: at
 // the instruction for a fault, past it for #BP. The engine decides the signal, si_code and si_addr
 // as Linux does; si_addr of a fault reported at its instruction (SIGILL, SIGFPE) is the guest's
@@ -512,6 +526,15 @@ typedef struct {
     uint64_t shared_full;
     // Threads stopped where they were in shared code (divert_locked), rather than diverted.
     uint64_t shared_diversions;
+    uint64_t hybrid_native_pages;
+    uint64_t hybrid_shadow_pages;
+    uint64_t hybrid_fs_rejects;
+    uint64_t hybrid_forbid_rejects;
+    uint64_t hybrid_decode_rejects;
+    uint64_t hybrid_sys_rejects;
+    uint64_t hybrid_isa_rejects;
+    uint64_t hybrid_nx_entries;
+    uint64_t hybrid_sigsys;
 } X86ShadowStats;
 
 // For a host with X86ShadowHost.pause_thread: brings each thread that is asked to stop at a safe

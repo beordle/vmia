@@ -12,6 +12,7 @@
 #include "core/instance/instance.h"
 #include "core/linux_errno.h"
 #include "core/net/unix_socket.h"
+#include "core/snapshot/snapshot.h"
 #include "core/task/sys_cred.h"
 #include "core/types.h"
 
@@ -222,4 +223,84 @@ void wayland_kernel_destroy(WaylandKernel *self) {
     wayland_compositor_free(self->comp); // its clients, views and files
     guest_fd_table_close_all(&self->files);
     free(self);
+}
+
+typedef struct {
+    WaylandKernel *wk;
+    const struct KernelFiles *files;
+    struct KernelSnapshotObject **shared_objects;
+} WkSnapCtx;
+
+static int wk_save_conn(void *ctx, int64_t conn, SnapshotWriter *out) {
+    WkSnapCtx *c = ctx;
+    return kernel_unix_service_snapshot_save(&c->wk->service, (int)conn, out);
+}
+
+static int wk_save_file(void *ctx, int64_t file, SnapshotWriter *out) {
+    WkSnapCtx *c = ctx;
+    const GuestFdResource *res = file >= 0 ? guest_fd_get(&c->wk->files, (int)file) : NULL;
+    char mount[KERNEL_TMPFS_MOUNT_NAME];
+    uint64_t ino = 0;
+    int64_t offset = 0;
+    unsigned open_flags = 0;
+    if (res && !kernel_tmpfs_file_identity(res, mount, sizeof(mount), &ino, &offset, &open_flags)) {
+        snapshot_put_u8(out, 1);
+        snapshot_put_string(out, mount);
+        snapshot_put_u64(out, ino);
+        snapshot_put_u64(out, (uint64_t)offset);
+        snapshot_put_u32(out, open_flags);
+    } else {
+        snapshot_put_u8(out, 0);
+    }
+    return 0;
+}
+
+static int wk_restore_conn(void *ctx, SnapshotReader *in, int64_t *out_conn) {
+    WkSnapCtx *c = ctx;
+    int fd = -1;
+    int err = kernel_unix_service_snapshot_restore(&c->wk->service, c->shared_objects, in, &fd);
+    *out_conn = err ? -1 : (int64_t)fd;
+    return err;
+}
+
+static int wk_restore_file(void *ctx, SnapshotReader *in, int64_t *out_file) {
+    WkSnapCtx *c = ctx;
+    *out_file = -1;
+    uint8_t kind = snapshot_get_u8(in);
+    if (in->error) return in->error;
+    if (kind == 0) return 0;
+    if (kind != 1) return -LINUX_EINVAL;
+    char mount[KERNEL_TMPFS_MOUNT_NAME];
+    snapshot_get_string(in, mount, sizeof(mount));
+    uint64_t ino = snapshot_get_u64(in);
+    int64_t offset = (int64_t)snapshot_get_u64(in);
+    unsigned open_flags = snapshot_get_u32(in);
+    if (in->error) return in->error;
+    KernelTmpFs *fs = kernel_snapshot_tmpfs_named(c->files, mount);
+    if (!fs) return -LINUX_ENODEV;
+    GuestFdResource res = {0};
+    int err = kernel_tmpfs_open_node(fs, ino, open_flags, offset, &res);
+    if (err) return err;
+    int fd = guest_fd_add(&c->wk->files, res, 0);
+    if (fd < 0) {
+        if (res.ops && res.ops->close) res.ops->close(res.metadata);
+        return fd;
+    }
+    *out_file = (int64_t)fd;
+    return 0;
+}
+
+int wayland_kernel_snapshot_save(WaylandKernel *self, SnapshotWriter *out) {
+    if (!self || !self->comp || !out) return -LINUX_EINVAL;
+    WkSnapCtx ctx = {.wk = self};
+    WaylandSnapshotOps ops = {.ctx = &ctx, .save_conn = wk_save_conn, .save_file = wk_save_file};
+    return wayland_compositor_snapshot_save(self->comp, out, &ops);
+}
+
+int wayland_kernel_snapshot_restore(WaylandKernel *self, const struct KernelFiles *files,
+                                    struct KernelSnapshotObject **shared_objects, SnapshotReader *in) {
+    if (!self || !self->comp || !files || !in) return -LINUX_EINVAL;
+    WkSnapCtx ctx = {.wk = self, .files = files, .shared_objects = shared_objects};
+    WaylandSnapshotOps ops = {.ctx = &ctx, .restore_conn = wk_restore_conn, .restore_file = wk_restore_file};
+    return wayland_compositor_snapshot_restore(self->comp, in, &ops);
 }
