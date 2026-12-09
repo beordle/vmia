@@ -5,9 +5,15 @@
 // windows' shared mappings of it see it (memory.h, "Shared mappings of memory objects"). Its handle
 // is its address.
 
+#include "core/instance/instance_limits.h"
+
 #include <stdint.h>
 
-enum { WASM_OBJECT_ALIGN = 65536 }; // its bytes are at a chunk's place (memory.h's WASM_CHUNK_BYTES)
+#ifndef HOST_OBJECT_ALIGN
+#define HOST_OBJECT_ALIGN 65536
+#endif
+
+enum { WASM_OBJECT_ALIGN = HOST_OBJECT_ALIGN }; // its bytes are at a chunk's place
 
 typedef struct WasmObject {
     uint64_t capacity;

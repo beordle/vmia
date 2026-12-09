@@ -1,8 +1,8 @@
 // The WebAssembly host's primitives for core/ (host/wasm/host_system.h).
 
-#include "host/wasm/host_system.h"
+#include "host/nommu/host_system.h"
 #include "core/task/task.h"
-#include "host/wasm/events.h"
+#include "host/nommu/events.h"
 
 #include <stdio.h>
 #include <stdlib.h>

@@ -13,9 +13,15 @@
 # options to every compilation.
 set -eu
 
-if [ "$#" -ne 1 ]; then
-    printf '%s\n' 'usage: sh runtime/tools/build_wasm.sh BUILD_DIR' >&2
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+    printf '%s\n' 'usage: sh runtime/tools/build_wasm.sh BUILD_DIR [--mt]' >&2
     exit 2
+fi
+mt=0
+if [ "$#" -eq 2 ]; then
+    if [ "$2" = "--mt" ]; then mt=1
+    else printf '%s\n' 'usage: sh runtime/tools/build_wasm.sh BUILD_DIR [--mt]' >&2; exit 2
+    fi
 fi
 mkdir -p "$1"
 build_dir=$(CDPATH= cd -- "$1" && pwd)
@@ -31,15 +37,25 @@ objects_init "$runtime"
 # The same language as the Linux build (build_linux.sh): C11 with the C library's extensions;
 # wasi-libc keeps clock() behind _WASI_EMULATED_PROCESS_CLOCKS (host_thread_cpu_ns).
 target="-target wasm32-wasi"
+mt_cflags=""
+mt_ldflags=""
+obj_dir="$build_dir/obj"
+out_wasm="$build_dir/vmia.wasm"
+if [ "$mt" -eq 1 ]; then
+    mt_cflags="-pthread -matomics -mbulk-memory"
+    mt_ldflags="-Wl,--import-memory,--shared-memory,--export=__wasm_init_tls,--export=__tls_base,--export=__tls_size,--export=__tls_align,--export=__stack_pointer"
+    obj_dir="$build_dir/obj-mt"
+    out_wasm="$build_dir/vmia-mt.wasm"
+fi
 status=0
 # shellcheck disable=SC2086 # one path per word; paths contain no spaces
-objects=$(objects_compile "$build_dir/obj" "$zig" cc $target -std=c11 -D_GNU_SOURCE -D_WASI_EMULATED_PROCESS_CLOCKS -O2 \
+objects=$(objects_compile "$obj_dir" "$zig" cc $target $mt_cflags -std=c11 -D_GNU_SOURCE -D_WASI_EMULATED_PROCESS_CLOCKS -O2 \
     -Wall -Wextra -Werror -I "$runtime" $cflags -- $sources) || status=1
 total=$(printf '%s\n' $sources | wc -l)
 compiled=$(printf '%s\n' $objects | grep -c . || :)
 if [ "$status" -ne 0 ]; then
     # shellcheck disable=SC2086
-    objects_failed "$build_dir/obj" $sources >&2
+    objects_failed "$obj_dir" $sources >&2
 fi
 printf 'wasm32: %s of %s units compiled\n' "$compiled" "$total"
 [ "$status" -eq 0 ] || exit 1
@@ -49,9 +65,9 @@ printf 'wasm32: %s of %s units compiled\n' "$compiled" "$total"
 # the linker's 32-bit setting cannot name. The module's own stack, which the interpreter and core's
 # system calls run on, is 8 MiB.
 # shellcheck disable=SC2086
-if ! "$zig" cc $target -mexec-model=reactor -O2 -o "$build_dir/vmia.wasm" $objects \
-    -lwasi-emulated-process-clocks -lwasi-emulated-signal -Wl,--max-memory=4294901760 -Wl,-z,stack-size=8388608; then
+if ! "$zig" cc $target $mt_cflags -mexec-model=reactor -O2 -o "$out_wasm" $objects \
+    -lwasi-emulated-process-clocks -lwasi-emulated-signal $mt_ldflags -Wl,--max-memory=4294901760 -Wl,-z,stack-size=8388608; then
     printf '%s\n' 'wasm32: the link failed' >&2
     exit 1
 fi
-printf 'wasm32: %s\n' "$build_dir/vmia.wasm"
+printf 'wasm32: %s\n' "$out_wasm"

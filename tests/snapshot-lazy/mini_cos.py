@@ -163,7 +163,8 @@ def make_handler(store: MiniCosStore):
                 self.send_header("Content-Length", str(len(chunk)))
                 self.send_header("ETag", etag)
                 self.send_header("Accept-Ranges", "bytes")
-                self.send_header("Connection", "close")
+                conn = "keep-alive" if self.headers.get("Connection", "").lower() == "keep-alive" else "close"
+                self.send_header("Connection", conn)
                 self.end_headers()
                 self.wfile.write(chunk)
                 return

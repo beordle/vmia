@@ -131,6 +131,7 @@ static inline void kernel_rwlock_write_unlock(KernelRwLock *l) {
 typedef pthread_rwlock_t KernelRwLock;
 
 static inline void kernel_rwlock_init(KernelRwLock *l) {
+    memset(l, 0, sizeof(*l));
 #if defined(__GLIBC__) && defined(__USE_GNU)
     pthread_rwlockattr_t attributes;
     pthread_rwlockattr_init(&attributes);

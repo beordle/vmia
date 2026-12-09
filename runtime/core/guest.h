@@ -210,6 +210,7 @@ size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t
 // guest memory from the host. Fast-path inline when no lazy restore is attached.
 int guest_memory_ready_slow(const GuestMemory *memory, uint64_t start, size_t size);
 void guest_memory_lazy_drop_slow(const GuestMemory *memory, uint64_t start, uint64_t size);
+void guest_memory_lazy_drop_all_slow(GuestMemory *memory);
 void guest_memory_lazy_rearm_slow(const GuestMemory *memory, uint64_t start, uint64_t size);
 static inline int guest_memory_ready(const GuestMemory *memory, uint64_t start, size_t size) {
     if (!memory || !memory->lazy || !size) return 0;
@@ -218,6 +219,10 @@ static inline int guest_memory_ready(const GuestMemory *memory, uint64_t start, 
 static inline void guest_memory_lazy_drop(const GuestMemory *memory, uint64_t start, uint64_t size) {
     if (!memory || !memory->lazy || !size) return;
     guest_memory_lazy_drop_slow(memory, start, size);
+}
+static inline void guest_memory_lazy_drop_all(GuestMemory *memory) {
+    if (!memory || !memory->lazy) return;
+    guest_memory_lazy_drop_all_slow(memory);
 }
 static inline void guest_memory_lazy_rearm(const GuestMemory *memory, uint64_t start, uint64_t size) {
     if (!memory || !memory->lazy || !size) return;

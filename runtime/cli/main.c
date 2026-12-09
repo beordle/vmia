@@ -73,9 +73,10 @@ static int detach_paths(RunSpec *spec, const char *state_dir) {
 static int start(RunSpec *spec, const char *state_dir) {
     char message[256];
     spec->state_dir = state_dir;
-    // --root names a directory, or a file that is a rootfs pack; what is not there is the host's to
-    // report when it opens it.
-    if (spec->root_kind == RUN_ROOT_DIRECTORY && instance_path_kind(spec->root.host) == INSTANCE_PATH_FILE)
+    // --root names a directory, a local rootfs pack file, or an http(s):// rootfs pack URL.
+    if (spec->root_kind == RUN_ROOT_DIRECTORY &&
+        (!strncmp(spec->root.host, "http://", 7) || !strncmp(spec->root.host, "https://", 8) ||
+         instance_path_kind(spec->root.host) == INSTANCE_PATH_FILE))
         spec->root_kind = RUN_ROOT_PACK;
     if (run_spec_check(spec, &instance_host, message, sizeof(message))) {
         fprintf(stderr, "vmia: %s\n", message);
@@ -159,6 +160,24 @@ static int carry_out(int argc, char **argv) {
     case VMIA_SNAPSHOT: {
         char word[32];
         snprintf(word, sizeof(word), "snapshot%s%s", command.exit_after ? "-exit" : "", command.same_cpu ? " same-cpu" : "");
+        if (command.output && !strncmp(command.output, "tcp://", 6)) {
+            char tmp_snap[4096];
+            if (snprintf(tmp_snap, sizeof(tmp_snap), "%s/postcopy-%s.snap", state_dir,
+                         command.names.count ? command.names.items[0] : "app") >= (int)sizeof(tmp_snap)) {
+                fputs("vmia: postcopy staging path is too long\n", stderr);
+                return INSTANCE_FAILED;
+            }
+            int rc = request_each(state_dir, &command.names, word, tmp_snap);
+            if (rc) return rc;
+            char msg[256] = {0};
+            int serr = instance_postcopy_serve(command.output, tmp_snap, msg, sizeof(msg));
+            remove(tmp_snap);
+            if (serr) {
+                fprintf(stderr, "vmia: %s\n", msg[0] ? msg : "postcopy serve failed");
+                return INSTANCE_FAILED;
+            }
+            return 0;
+        }
         return request_each(state_dir, &command.names, word, command.output);
     }
     case VMIA_PS: {

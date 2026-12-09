@@ -690,7 +690,8 @@ tasks:
       "$CLANG" -target arm64-apple-ios17.4-simulator -isysroot "$SDK_PATH" \
         -std=c11 -O2 -Wall -Wextra -Werror \
         -Iruntime tests/ios/smoke.c "$VMIA_MOON_OUT/ios-sim/libvmia_ios.a" \
-        -lpthread -lobjc -o "$VMIA_MOON_OUT/ios-sim/ios_smoke"
+        -lpthread -lobjc -framework CoreFoundation -framework CFNetwork -framework Security \
+        -o "$VMIA_MOON_OUT/ios-sim/ios_smoke"
       UDID="$(xcrun simctl list devices available | awk -F '[()]' '/iPhone 16 \(/ { print $2; exit }')"
       if [ -z "$UDID" ]; then
         echo "SKIP: no available iPhone 16 simulator"

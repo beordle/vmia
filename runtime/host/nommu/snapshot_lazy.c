@@ -1,6 +1,7 @@
-#include "host/wasm/snapshot_lazy.h"
+#include "host/nommu/snapshot_lazy.h"
 
 #include "core/linux_errno.h"
+#include "core/mm/guest_paged.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -25,11 +26,19 @@ void wasm_snapshot_source_import_init(SnapshotSource *source, WasmSnapshotImport
 }
 
 static int wasm_lazy_arm(void *ctx, uint64_t start, size_t length, int shared) {
-    (void)ctx;
-    (void)start;
-    (void)length;
     (void)shared;
-    return 0; // Wasm linear memory has no hardware PROT_NONE; IrMemory intercepts while active.
+    WasmSnapshotLazyHost *host = ctx;
+    if (host && host->memory && host->memory->paged)
+        guest_paged_set_lazy(host->memory->paged, start, length, 1);
+    return 0;
+}
+
+static void wasm_lazy_unarm(void *ctx, uint64_t start, size_t length, unsigned perms, int shared) {
+    (void)perms;
+    (void)shared;
+    WasmSnapshotLazyHost *host = ctx;
+    if (host && host->memory && host->memory->paged)
+        guest_paged_set_lazy(host->memory->paged, start, length, 0);
 }
 
 static int wasm_lazy_fill(void *ctx, uint64_t start, size_t length, const void *data,
@@ -42,9 +51,25 @@ static int wasm_lazy_fill(void *ctx, uint64_t start, size_t length, const void *
     for (size_t done = 0; done < length;) {
         size_t piece = guest_memory_piece(host->memory, start + done, length - done);
         if (!piece) return -LINUX_EFAULT;
-        memcpy(guest_memory_data(host->memory, start + done), (const unsigned char *)data + done, piece);
+        void *dst = guest_memory_data(host->memory, start + done);
+        memcpy(dst, (const unsigned char *)data + done, piece);
+        // Mark filled pages dirty in each 64 KiB chunk so COW copy_chunk preserves read-only
+        // pages on fork (guest_memory_piece may merge adjacent contiguous chunks).
+        if (host->memory->paged && host->memory->paged->host && host->memory->paged->host->dirty) {
+            size_t chunk_bytes = (size_t)1u << host->memory->paged->view.shift;
+            uintptr_t base = (uintptr_t)dst;
+            for (size_t off = 0; off < piece;) {
+                uintptr_t at = base + off;
+                size_t step = chunk_bytes - (size_t)(at & (chunk_bytes - 1));
+                if (step > piece - off) step = piece - off;
+                host->memory->paged->host->dirty(host->memory->paged->host->context, at, step);
+                off += step;
+            }
+        }
         done += piece;
     }
+    if (host->memory->paged)
+        guest_paged_set_lazy(host->memory->paged, start, length, 0);
     return 0;
 }
 
@@ -63,5 +88,6 @@ void wasm_snapshot_lazy_host_init(WasmSnapshotLazyHost *host, const GuestMemory 
     memset(ops, 0, sizeof(*ops));
     ops->arm = wasm_lazy_arm;
     ops->fill = wasm_lazy_fill;
+    ops->unarm = wasm_lazy_unarm;
     ops->fatal = wasm_lazy_fatal;
 }

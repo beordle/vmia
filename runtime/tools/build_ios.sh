@@ -62,6 +62,9 @@ module VMIA {
     header "ios_aarch64.h"
     export *
     link "objc"
+    link framework "CoreFoundation"
+    link framework "CFNetwork"
+    link framework "Security"
 }
 EOF
 }

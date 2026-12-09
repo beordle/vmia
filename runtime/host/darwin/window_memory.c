@@ -112,6 +112,7 @@ int darwin_space_init_reserved(DarwinGuestSpace *space, size_t page_size) {
 
 // Only the kind changes: what owns the space, and the files it keeps, stay.
 void darwin_space_fit(DarwinGuestSpace *space, int fixed) {
+    if (space->kind == DARWIN_SPACE_RESERVED && space->size) return; // owned in-process clone
     int reserve = space->snapshots && !fixed;
     if (space->kind == DARWIN_SPACE_RESERVED && !reserve) {
         reserved_taken = 0;
@@ -152,6 +153,14 @@ int darwin_space_init_like(DarwinGuestSpace *space, const DarwinGuestSpace *mode
     switch (model->kind) {
     case DARWIN_SPACE_LINEAR: return darwin_space_init_linear(space, page, model->size);
     case DARWIN_SPACE_CHUNKED: return darwin_space_init_chunked(space, page, model->shift, model->arena);
+    case DARWIN_SPACE_RESERVED: {
+        // An in-process clone of the unified [MM_ARENA, MM_ARENA_END) identity arena (e.g.
+        // hv_aarch64 fork): use a chunked guest window so the child keeps identical 47-bit guest
+        // virtual addresses backed by its own isolated host pages.
+        int error = darwin_space_init_chunked(space, page, 30, UINT64_C(8) << 30);
+        if (!error) space->snapshots = model->snapshots;
+        return error;
+    }
     default: darwin_space_init(space, page); return -LINUX_ENOTSUP;
     }
 }
@@ -178,7 +187,9 @@ int darwin_space_forked(DarwinGuestSpace *child, const DarwinGuestSpace *parent)
 
 int darwin_space_managed(const DarwinGuestSpace *space) { return space->kind != DARWIN_SPACE_HOST; }
 
-int darwin_space_identity(const DarwinGuestSpace *space) { return space->kind == DARWIN_SPACE_RESERVED; }
+int darwin_space_identity(const DarwinGuestSpace *space) {
+    return space->kind == DARWIN_SPACE_RESERVED && !space->size;
+}
 
 const GuestWindow *darwin_space_window(const DarwinGuestSpace *space) {
     return guest_window_active(&space->window.view) ? &space->window.view : NULL;

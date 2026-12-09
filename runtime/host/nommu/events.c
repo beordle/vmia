@@ -3,7 +3,7 @@
 // but for the streams of a Wisp relay under a socket (host/wasm/host_net.c), which a wait names as
 // natives of its park, and which the worker looks at between steps (wasm_net_look).
 
-#include "host/wasm/events.h"
+#include "host/nommu/events.h"
 #include "core/event/epoll.h"
 #include "core/net/socket.h"
 

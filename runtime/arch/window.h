@@ -90,7 +90,7 @@
 #define GUEST_WINDOW_PAGE_SHIFT 12
 enum {
     GUEST_WINDOW_PAGE_MAPPED = 1, GUEST_WINDOW_PAGE_READ = 2, GUEST_WINDOW_PAGE_WRITE = 4, GUEST_WINDOW_PAGE_COPY = 8,
-    GUEST_WINDOW_PAGE_APART = 32,
+    GUEST_WINDOW_PAGE_APART = 32, GUEST_WINDOW_PAGE_LAZY = 64,
 };
 
 #include <stdint.h>
@@ -177,7 +177,7 @@ static inline uintptr_t guest_window_paged_access(const GuestWindow *window, uin
         return sub ? guest_window_paged_access(sub, guest - base, size, need) : 0;
     }
     uint64_t mask = (UINT64_C(1) << window->shift) - 1;
-    unsigned test = need | (need & GUEST_WINDOW_PAGE_WRITE ? GUEST_WINDOW_PAGE_COPY : 0);
+    unsigned test = need | GUEST_WINDOW_PAGE_LAZY | (need & GUEST_WINDOW_PAGE_WRITE ? GUEST_WINDOW_PAGE_COPY : 0);
     if (guest >= window->size || window->size - guest < size || (guest & mask) + size - 1 > mask) return 0;
     uint64_t first = guest >> GUEST_WINDOW_PAGE_SHIFT, last = (guest + size - 1) >> GUEST_WINDOW_PAGE_SHIFT;
     if ((window->pages[first] & test) != need || (window->pages[last] & test) != need) return 0;

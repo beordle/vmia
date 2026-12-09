@@ -47,9 +47,12 @@ int rootfs_config_from_spec(const RunSpec *spec, RootfsConfig *config, char *mes
     if (empty) {
         error = add_source(config, "", "/", ROOTFS_EMPTY, message, capacity);
     } else {
-        unsigned root_flags = spec->root_kind == RUN_ROOT_PACK
-                                  ? (ROOTFS_PACK | (spec->root.read_only ? 0u : ROOTFS_WRITABLE))
-                                  : mount_flags(&spec->root);
+        unsigned root_flags = mount_flags(&spec->root);
+        if (spec->root_kind == RUN_ROOT_PACK) {
+            root_flags |= ROOTFS_PACK;
+            if (!strncmp(spec->root.host, "http://", 7) || !strncmp(spec->root.host, "https://", 8))
+                root_flags |= ROOTFS_PACK_URL;
+        }
         error = add_source(config, spec->root.host, "/", root_flags, message, capacity);
     }
     if (!error && spec->upper)
@@ -70,11 +73,15 @@ static int add_mount(Rootfs *fs, const char *host, const char *guest, unsigned f
         return 0;
     }
     if (flags & ROOTFS_PACK) {
+        if (flags & ROOTFS_PACK_URL) {
+            ++fs->count;
+            return 0;
+        }
         int fd = open(host, O_RDONLY | O_CLOEXEC);
-        struct stat status;
         if (fd < 0) return errno;
-        if (fstat(fd, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0) {
-            int err = fd < 0 ? errno : EINVAL;
+        struct stat st;
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+            int err = fd >= 0 && !fstat(fd, &st) ? EINVAL : errno;
             close(fd);
             return err;
         }

@@ -120,7 +120,8 @@ int darwin_worker_main(const WorkerStart *start) {
     // The first process of an instance with a name can be snapshotted: it has the gate and the
     // stream (snapshot_gate.h).
     int snapshots = fcntl(WORKER_CHECKPOINT_FD, F_GETFD) >= 0 && fcntl(WORKER_CHECKPOINT_CONTROL_FD, F_GETFD) >= 0;
-    if (restoring && fcntl(WORKER_RESTORE_FD, F_GETFD) < 0) return report("a restore needs its snapshot");
+    if (restoring && !start->restore_url && fcntl(WORKER_RESTORE_FD, F_GETFD) < 0)
+        return report("a restore needs its snapshot");
     if (start->insn_policy) return report("this worker takes no instruction policy yet");
     // A restored process is shown the CPU its snapshot recorded.
     if (!restoring) {
@@ -135,6 +136,7 @@ int darwin_worker_main(const WorkerStart *start) {
     settings.egress = start->egress;
     settings.dns = start->dns;
     settings.remap = start->remap;
+    settings.root_url = start->root_url;
     settings.publish = start->publish.items;
     settings.publish_count = start->publish.count;
     darwin_guest_set_settings(&settings);
@@ -181,7 +183,9 @@ int darwin_worker_main(const WorkerStart *start) {
                               debug_option("wayland") != NULL, why, sizeof(why)))
             return report(why);
     }
-    if (!restoring && inprocess_wanted(&execution.space, &window))
+    if (hv_aarch64_selected())
+        hv_aarch64_start_inprocess(&execution.inprocess);
+    else if (!restoring && inprocess_wanted(&execution.space, &window))
         aarch64_guest_start_inprocess(&execution.inprocess);
     if (restoring) {
         if (hv_aarch64_selected())

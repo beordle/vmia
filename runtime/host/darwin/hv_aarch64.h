@@ -7,6 +7,7 @@
 // with fixed_native (shadow) snapshots for bidirectional live migration.
 
 #include "core/guest.h"
+#include "core/task/inprocess.h"
 #include "core/util/debug_options.h"
 #include "host/darwin/darwin_guest.h"
 #include "host/darwin/window_memory.h"
@@ -16,6 +17,9 @@ extern const DarwinGuestEngine hv_aarch64_guest_engine;
 
 // Returns non-zero if `--debug engine=hv` was requested.
 int hv_aarch64_selected(void);
+
+// Registers the M:N in-process fork/exec ops for hv_aarch64 (single hv_vm, per-process TTBR0_EL1).
+void hv_aarch64_start_inprocess(KernelInprocess *inprocess);
 
 // Runs the first guest program loaded into `space` at `(sp, entry)` on a hardware vCPU.
 int hv_aarch64_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entry,

@@ -15,6 +15,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 enum { WORKER_START_BYTES = 1 << 20 };
 
@@ -34,6 +35,11 @@ typedef struct {
     const char *restore_url;
     // --gui[=MODE]: NULL when disabled, "" for native host display, "headless" / "headless-once" for offscreen.
     const char *gui;
+    // Optional http:// or https:// URL when --root names a remote COS/S3 ELFROOT3 rootfs pack.
+    const char *root_url;
+    // Multi-process SNAPSHOT_SESSION restore: member index (0 = leader, 1..N-1 = peer), total
+    // member count, and the member's recorded guest PID (for remote HTTP/COS restore).
+    uint32_t restore_member, restore_member_count, restore_member_pid;
     bool allow_setuid, restore, restore_lazy, gpu, audio;
     // The worker says, once, that its program is about to run or its snapshot to resume
     // (`vmia run -d`, core/instance/launch.h), where its host gave it the means to.
