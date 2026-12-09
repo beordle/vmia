@@ -77,6 +77,16 @@ typedef struct {
     uint32_t width, height, stride;
 } KernelDarwinScanout;
 
+enum { KERNEL_DARWIN_CLIPBOARD_MAX = 4096 };
+typedef struct {
+    _Atomic uint32_t lock;
+    uint32_t length;
+    uint32_t origin; // 1 = host, 2 = guest
+    uint32_t reserved;
+    _Atomic uint64_t serial;
+    char text[KERNEL_DARWIN_CLIPBOARD_MAX];
+} KernelDarwinClipboard;
+
 enum { KERNEL_DARWIN_HOST_PORTS = 36 };
 typedef struct {
     _Atomic uint32_t channels[KERNEL_DARWIN_HOST_PORTS];
@@ -94,8 +104,10 @@ struct Instance {
     KernelProcessTable *processes;
     KernelCamera *camera;
     KernelDarwinScanout *darwin_scanout;
-    _Atomic uint64_t *darwin_pointer; // x, y and buttons in successive 16-bit fields
+    _Atomic uint64_t *darwin_pointer; // x, y, buttons and scroll deltas
     _Atomic uint64_t *darwin_keyboard; // 8-byte standard USB HID Boot Keyboard report
+    _Atomic uint64_t *darwin_display_mode; // width | (height << 16) | (scale << 32)
+    KernelDarwinClipboard *darwin_clipboard;
     KernelDarwinHostPorts *darwin_host_ports;
     KernelUevents *uevents;
     KernelNetlinkShared *netlink; // its netlink sockets (core/net/uevent.h)
@@ -285,6 +297,8 @@ typedef struct {
     KernelDarwinScanout darwin_scanout; // transient display contents
     _Atomic uint64_t darwin_pointer;   // transient virtual HID input state
     _Atomic uint64_t darwin_keyboard;  // transient virtual USB HID keyboard report
+    _Atomic uint64_t darwin_display_mode; // transient requested display mode (w, h, scale)
+    KernelDarwinClipboard darwin_clipboard; // transient bidirectional host<->guest clipboard
     KernelDarwinHostPorts darwin_host_ports; // transient Mach names resolved via instance channels
     KernelUevents uevents;
     KernelNetlinkShared netlink; // transient, as the uevents

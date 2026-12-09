@@ -5203,15 +5203,19 @@ static const DarwinIOProperty darwin_io_framebuffer_properties[] = {
     {"Transport", "DisplayPort", DARWIN_IO_PROPERTY_STRING, sizeof("DisplayPort") - 1},
 };
 
-// One input report contains three button bits, five padding bits and two absolute axes.
+// One input report contains three button bits, five padding bits, two absolute axes, and two scroll bytes (V/H).
 static const uint8_t darwin_io_pointer_descriptor[] = {
     0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, // Generic Desktop, Mouse, application collection
     0x09, 0x01, 0xa1, 0x00,             // Pointer, physical collection
     0x05, 0x09, 0x19, 0x01, 0x29, 0x03, // Button usages 1 through 3
     0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x03, 0x81, 0x02,
     0x75, 0x05, 0x95, 0x01, 0x81, 0x01, // Padding to the first byte boundary
-    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, // Generic Desktop X and Y
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, // Generic Desktop X and Y (absolute)
     0x15, 0x00, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02,
+    0x09, 0x38,                         // Generic Desktop Wheel (vertical)
+    0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
+    0x05, 0x0c, 0x0a, 0x38, 0x02,       // Consumer AC Pan (horizontal)
+    0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
     0xc0, 0xc0,
 };
 static const DarwinIOProperty darwin_io_pointer_properties[] = {
@@ -5734,10 +5738,20 @@ static int darwin_framebuffer_client_rpc(KernelTask *task, const DarwinHost *dar
     uint64_t scalars[3];
     memcpy(scalars, request.scalars, inputs * sizeof(uint64_t));
     switch (request.selector) {
-    case DARWIN_FRAMEBUFFER_GET_DISPLAY_SIZE:
-        body.scalars_and_ool_size[0] = DARWIN_FRAMEBUFFER_WIDTH;
-        body.scalars_and_ool_size[1] = DARWIN_FRAMEBUFFER_HEIGHT;
+    case DARWIN_FRAMEBUFFER_GET_DISPLAY_SIZE: {
+        uint32_t dw = DARWIN_FRAMEBUFFER_WIDTH, dh = DARWIN_FRAMEBUFFER_HEIGHT;
+        if (task->process->instance && task->process->instance->darwin_display_mode) {
+            uint64_t mode = atomic_load(task->process->instance->darwin_display_mode);
+            uint32_t mw = (uint32_t)(mode & 0xffffu), mh = (uint32_t)((mode >> 16) & 0xffffu);
+            if (mw >= 320 && mw <= DARWIN_SURFACE_MAX_DIMENSION && mh >= 240 && mh <= DARWIN_SURFACE_MAX_DIMENSION) {
+                dw = mw;
+                dh = mh;
+            }
+        }
+        body.scalars_and_ool_size[0] = dw;
+        body.scalars_and_ool_size[1] = dh;
         break;
+    }
     case DARWIN_FRAMEBUFFER_SWAP_BEGIN:
         if (port->framebuffer_pending_swap) status = DARWIN_IO_RETURN_BUSY;
         else if (port->framebuffer_completed_swap == UINT32_MAX) status = DARWIN_IO_RETURN_NO_RESOURCES;
@@ -5796,7 +5810,62 @@ static int darwin_hid_client_rpc(KernelTask *task, DarwinPort *port, uint64_t ad
     if (id != DARWIN_IO_CONNECT_METHOD)
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
     DarwinIOMethod request;
-    if (!darwin_iokit_method(args, size, &request) || request.input_size || request.output_scalars)
+    if (!darwin_iokit_method(args, size, &request))
+        return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+    if (request.selector == 13 || request.selector == 14) { // CLIPBOARD_GET (13) / CLIPBOARD_SET (14)
+        Instance *instance = task->process->instance;
+        if (!instance || !instance->darwin_clipboard || !instance->processes)
+            return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NO_DEVICE, NULL, 0);
+        KernelDarwinClipboard *cb = instance->darwin_clipboard;
+        if (request.selector == 13) {
+            if (request.scalar_count != 1 || request.input_size || request.output_scalars != 2 ||
+                request.output_size > DARWIN_IO_INBAND_MAX)
+                return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+            uint64_t prev = 0;
+            memcpy(&prev, request.scalars, sizeof(prev));
+            uint8_t out_body[4 + DARWIN_IO_INBAND_MAX + 4 + 16 + 8];
+            uint32_t out_len = 0;
+            uint64_t out_scalars[2] = {0, 0};
+            uint32_t status = 0;
+            kernel_ptable_lock_word(instance->processes, &cb->lock);
+            uint64_t serial = atomic_load(&cb->serial);
+            if (!serial || serial == prev) {
+                status = DARWIN_IO_RETURN_NOT_FOUND;
+            } else {
+                out_len = cb->length;
+                if (out_len > KERNEL_DARWIN_CLIPBOARD_MAX) out_len = KERNEL_DARWIN_CLIPBOARD_MAX;
+                if (out_len > request.output_size) out_len = request.output_size;
+                memcpy(out_body, &out_len, 4);
+                if (out_len) memcpy(out_body + 4, cb->text, out_len);
+                out_scalars[0] = serial;
+                out_scalars[1] = cb->origin;
+            }
+            kernel_ptable_unlock_word(&cb->lock);
+            if (status) return darwin_iokit_reply(memory, address, capacity, header, status, NULL, 0);
+            size_t off = 4 + ((out_len + 3u) & ~3u);
+            if (off > 4 + out_len) memset(out_body + 4 + out_len, 0, off - (4 + out_len));
+            uint32_t sc = 2;
+            memcpy(out_body + off, &sc, 4);
+            memcpy(out_body + off + 4, out_scalars, 16);
+            memset(out_body + off + 20, 0, 8);
+            return darwin_iokit_reply(memory, address, capacity, header, 0, out_body, off + 28);
+        }
+        // CLIPBOARD_SET (14)
+        if (request.scalar_count || request.input_size > KERNEL_DARWIN_CLIPBOARD_MAX ||
+            request.output_size || request.output_scalars > 1)
+            return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+        kernel_ptable_lock_word(instance->processes, &cb->lock);
+        if (request.input_size) memcpy(cb->text, request.input, request.input_size);
+        cb->length = request.input_size;
+        cb->origin = 2; // guest
+        uint64_t serial = atomic_load(&cb->serial) + 1;
+        atomic_store(&cb->serial, serial);
+        kernel_ptable_unlock_word(&cb->lock);
+        struct { uint32_t size, sc; uint64_t val, ool; } body = {.sc = request.output_scalars, .val = serial};
+        size_t bsz = request.output_scalars ? sizeof(body) : 16;
+        return darwin_iokit_reply(memory, address, capacity, header, 0, &body, bsz);
+    }
+    if (request.input_size || request.output_scalars)
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
     int is_kbd = (port->iokit_object == IO_HID_KBD_CLIENT || port->iokit_object == IO_HID_KBD_OPEN_CLIENT);
     if (request.selector == DARWIN_HID_OPEN || request.selector == DARWIN_HID_CLOSE) {
@@ -5840,11 +5909,16 @@ static int darwin_hid_client_rpc(KernelTask *task, DarwinPort *port, uint64_t ad
     if (!instance || !instance->darwin_pointer)
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NO_DEVICE, NULL, 0);
     uint64_t pointer = atomic_load(instance->darwin_pointer);
+    uint32_t out_len = request.output_size >= 7u ? 7u : 5u;
     const struct {
         uint32_t size;
         uint8_t report[8]; // MIG pads the inline report to four bytes.
         uint32_t scalar_count, ool_size[2];
-    } body = {.size = 5, .report = {pointer >> 32, pointer, pointer >> 8, pointer >> 16, pointer >> 24}};
+    } body = {.size = out_len, .report = {
+        (uint8_t)(pointer >> 32), (uint8_t)pointer, (uint8_t)(pointer >> 8),
+        (uint8_t)(pointer >> 16), (uint8_t)(pointer >> 24),
+        (uint8_t)(pointer >> 40), (uint8_t)(pointer >> 48), 0,
+    }};
     return darwin_iokit_reply(memory, address, capacity, header, 0, &body, sizeof(body));
 }
 

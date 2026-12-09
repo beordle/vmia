@@ -64,6 +64,97 @@ int darwin_instance_keyboard(int control, uint64_t report) {
     return error;
 }
 
+static int write_all_fd(int fd, const void *buf, size_t len) {
+    const uint8_t *p = buf;
+    while (len > 0) {
+        ssize_t n = write(fd, p, len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return errno;
+        }
+        p += (size_t)n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static int read_all_fd(int fd, void *buf, size_t len) {
+    uint8_t *p = buf;
+    while (len > 0) {
+        ssize_t n = read(fd, p, len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return errno;
+        }
+        if (n == 0) return ECONNRESET;
+        p += (size_t)n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+int darwin_instance_clipboard_set(int control, const char *utf8, size_t len) {
+    if (len > 4096) len = 4096;
+    int peer[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, peer)) return errno;
+    const DarwinInstanceClipboardSetRequest request = {
+        .request = {DARWIN_INSTANCE_MAGIC, DARWIN_INSTANCE_CLIPBOARD_SET, 0},
+        .length = (uint32_t)len,
+    };
+    int error = 0;
+    if (len && utf8) error = write_all_fd(peer[0], utf8, len);
+    if (!error && ipc_send(control, &request, sizeof(request), &peer[1], 1, MSG_DONTWAIT)) error = errno;
+    close(peer[1]);
+    if (!error) {
+        char ack;
+        (void)read(peer[0], &ack, 1);
+    }
+    close(peer[0]);
+    return error;
+}
+
+int darwin_instance_clipboard_get(int control, uint64_t previous, uint64_t *serial, uint32_t *origin,
+                                  char *buf, size_t cap, size_t *out_len) {
+    int peer[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, peer)) return errno;
+    const DarwinInstanceClipboardGetRequest request = {
+        .request = {DARWIN_INSTANCE_MAGIC, DARWIN_INSTANCE_CLIPBOARD_GET, 0},
+        .previous = previous,
+    };
+    int error = ipc_send(control, &request, sizeof(request), &peer[1], 1, MSG_DONTWAIT) ? errno : 0;
+    close(peer[1]);
+    if (!error) {
+        DarwinInstanceClipboardReply reply = {0};
+        error = read_all_fd(peer[0], &reply, sizeof(reply));
+        if (!error) error = reply.error;
+        if (!error) {
+            size_t to_read = reply.length;
+            if (to_read > cap) to_read = cap;
+            if (to_read && buf) error = read_all_fd(peer[0], buf, to_read);
+            if (!error) {
+                if (serial) *serial = reply.serial;
+                if (origin) *origin = reply.origin;
+                if (out_len) *out_len = to_read;
+            }
+        }
+    }
+    close(peer[0]);
+    return error;
+}
+
+int darwin_instance_display_resize(int control, uint32_t width, uint32_t height, uint32_t scale) {
+    int peer[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, peer)) return errno;
+    const DarwinInstanceResizeRequest request = {
+        .request = {DARWIN_INSTANCE_MAGIC, DARWIN_INSTANCE_DISPLAY_RESIZE, 0},
+        .width = width, .height = height, .scale = scale,
+    };
+    int error = ipc_send(control, &request, sizeof(request), &peer[1], 1, MSG_DONTWAIT) ? errno : 0;
+    close(peer[1]);
+    close(peer[0]);
+    return error;
+}
+
 int darwin_instance_display_frame(int control, uint64_t previous, DarwinInstanceFrame *frame, int *file) {
     *file = -1;
     int peer[2];
