@@ -274,6 +274,7 @@ host/nommu/guest_stdio.c
 host/nommu/snapshot_lazy.c
 host/nommu/host_memory.c
 host/nommu/host_system.c
+host/nommu/map_file.c
 
 [host-wasm]
 include host/wasm
