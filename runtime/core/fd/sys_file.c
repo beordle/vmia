@@ -1103,6 +1103,21 @@ static int64_t sys_chdir(KernelFiles *files, const GuestMemory *memory, const ui
     return error ? error : kernel_files_chdir(files, name);
 }
 
+int kernel_files_chroot_path(KernelFiles *files, const char *name) {
+    if (!files || !name || !name[0]) return -LINUX_EINVAL;
+    KernelPath path;
+    int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, name, KERNEL_PATH_FOLLOW, &path);
+    if (error) return error;
+    KernelStat status;
+    error = stat_resolved(&path, 0, &status);
+    if (!error && !is_directory(&status)) error = -LINUX_ENOTDIR;
+    KernelOpened opened;
+    if (!error) error = open_resolved(&path, KOPEN_PATH | KOPEN_DIRECTORY, &opened);
+    const KernelMount *mount = path.mount;
+    kernel_path_release(&path);
+    return error ? error : kernel_files_set_root(files, mount, &opened);
+}
+
 int64_t kernel_files_chroot(KernelFiles *files, const GuestMemory *memory, uint64_t address) {
     if (!files) return -LINUX_ENOSYS;
     char name[KERNEL_PATH_MAX];

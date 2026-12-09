@@ -73,6 +73,7 @@ int kernel_files_lock_retake(KernelFiles *files, struct KernelProcess *process, 
 // chdir to `path`, a host string: for setting a process's first working directory.
 int kernel_files_chdir(KernelFiles *files, const char *path);
 int64_t kernel_files_chroot(KernelFiles *files, const GuestMemory *memory, uint64_t address);
+int kernel_files_chroot_path(KernelFiles *files, const char *name);
 
 // Create a special inode at an already resolved entry, applying the guest's permissions and owner.
 int kernel_files_mknod(const KernelPath *path, uint32_t mode, uint64_t device);

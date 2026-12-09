@@ -977,9 +977,15 @@ static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
     return 0;
 }
 
-static void put_process(KernelSnapshotSave *save, SnapshotWriter *out) {
+static int put_process(KernelSnapshotSave *save, SnapshotWriter *out) {
     KernelProcess *process = save->process;
     KernelFiles *files = save->files;
+    char root_path[KERNEL_PATH_MAX] = "";
+    if (files->fs->root.mount) {
+        if (!files->fs->root_file ||
+            kernel_files_describe_file(files, guest_file_resource(files->fs->root_file), root_path, sizeof(root_path)))
+            return FAIL(save, -LINUX_ENOTSUP, "the changed filesystem root cannot be named for snapshot");
+    }
     begin_section(out, SNAPSHOT_PROCESS);
     snapshot_put_u32(out, (uint32_t)process->pid);
     snapshot_put_u64(out, process->vdso_sigreturn);
@@ -1014,7 +1020,10 @@ static void put_process(KernelSnapshotSave *save, SnapshotWriter *out) {
     // Grown: the permissions every later mapping gets (GuestMemory.default_flags: GUEST_LOCKED after
     // mlockall(MCL_FUTURE)); a writer without it had none.
     snapshot_put_u32(out, save->memory->memory->default_flags);
+    // Grown: chroot directory path in the unchrooted mount table (empty when not chrooted).
+    snapshot_put_string(out, root_path);
     snapshot_end(out);
+    return out->error;
 }
 
 // The process table (core/snapshot/snapshot_process_table.h): its processes and threads, record by record.
@@ -1105,17 +1114,54 @@ static int put_mounts(KernelSnapshotSave *save, SnapshotWriter *out) {
 
 static const char deleted_suffix[] = " (deleted)";
 
+static int put_unlinked_file(KernelSnapshotSave *save, SnapshotWriter *out, const GuestFdResource *file,
+                             const KernelStat *identity) {
+    const KernelFileOps *ops = file->ops;
+    if (!ops || !ops->pread || identity->size < 0) return -LINUX_ENOTSUP;
+    int64_t flags = ops->get_flags ? ops->get_flags(file->metadata) : KOPEN_RDWR;
+    int64_t offset = ops->lseek ? ops->lseek(file->metadata, 0, LINUX_SEEK_CUR) : 0;
+    uint64_t total = (uint64_t)identity->size;
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_UNLINKED);
+    snapshot_put_u64(out, flags < 0 ? KOPEN_RDWR : (uint64_t)flags);
+    snapshot_put_u64(out, (uint64_t)(offset < 0 ? 0 : offset));
+    snapshot_put_u32(out, identity->mode);
+    snapshot_put_u64(out, total);
+    unsigned char chunk[16384];
+    uint64_t pos = 0;
+    while (pos < total) {
+        size_t want = total - pos > sizeof(chunk) ? sizeof(chunk) : (size_t)(total - pos);
+        int64_t got = ops->pread(file->metadata, chunk, want, pos);
+        if (got < 0) return (int)got;
+        if (got == 0) {
+            memset(chunk, 0, want);
+            snapshot_put_bytes(out, chunk, want);
+            pos += want;
+            continue;
+        }
+        snapshot_put_bytes(out, chunk, (size_t)got);
+        pos += (uint64_t)got;
+    }
+    (void)save;
+    return out->error;
+}
+
 // A file a mount names: its path, open flags and offset (-1 where it has none).
 static int put_path_file(KernelSnapshotSave *save, SnapshotWriter *out, const GuestFdResource *file) {
     char path[KERNEL_PATH_MAX];
     if (kernel_files_describe_file(save->files, file, path, sizeof(path))) return -LINUX_ENOENT;
-    size_t length = strlen(path);
-    if (length >= sizeof(deleted_suffix) - 1 && !strcmp(path + length - (sizeof(deleted_suffix) - 1), deleted_suffix))
-        return FAIL(save, -LINUX_ENOTSUP, "%s is open but no longer has a name", path);
     const KernelFileOps *ops = file->ops;
     KernelStat identity;
     if (!ops || !ops->stat || ops->stat(file->metadata, &identity))
         return FAIL(save, -LINUX_ENOTSUP, "cannot identify the open file %s", path);
+    size_t length = strlen(path);
+    int deleted = (length >= sizeof(deleted_suffix) - 1 &&
+                   !strcmp(path + length - (sizeof(deleted_suffix) - 1), deleted_suffix)) ||
+                  ((identity.mode & STAT_TYPE) == 0100000 && identity.nlink == 0);
+    if (deleted) {
+        if ((identity.mode & STAT_TYPE) == 0100000 && !put_unlinked_file(save, out, file, &identity))
+            return 0;
+        return FAIL(save, -LINUX_ENOTSUP, "%s is open but no longer has a name", path);
+    }
     int64_t flags = ops->get_flags ? ops->get_flags(file->metadata) : KOPEN_RDONLY;
     int64_t offset = ops->lseek ? ops->lseek(file->metadata, 0, LINUX_SEEK_CUR) : -1;
     snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_PATH);
@@ -1264,6 +1310,8 @@ static int put_threads(KernelSnapshotSave *save, SnapshotWriter *out) {
              kernel_clock_monotonic_ns() < task->park.timeout_ns) ? 1 : 0;
         snapshot_put_u8(out, has_park_timeout);
         if (has_park_timeout) snapshot_put_u64(out, (uint64_t)task->park.timeout_ns);
+        // Grown: per-thread seccomp-BPF filter chain (u32 count + filters oldest -> newest).
+        kernel_seccomp_snapshot_save(task, out);
         snapshot_end(out);
     }
     return out->error;
@@ -1284,12 +1332,9 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     // again (refactor/perf-events.md).
     if (kernel_perf_busy(process))
         return FAIL(save, -LINUX_EBUSY, "perf events are open in the instance: close them before taking a snapshot");
-    for (KernelTask *task = process->tasks; task; task = task->next_task)
-        if (kernel_seccomp_mode(task))
-            return FAIL(save, -LINUX_ENOTSUP, "the snapshot format cannot save seccomp filters");
     const KernelFsContext *context = save->files ? save->files->fs : NULL;
-    if (context && (context->root.mount || context->root_unavailable))
-        return FAIL(save, -LINUX_ENOTSUP, "the snapshot format cannot save a changed filesystem root");
+    if (context && context->root_unavailable)
+        return FAIL(save, -LINUX_ENOTSUP, "the process's changed filesystem root is unavailable");
     if (!save->cpu || (save->cpu->baseline == GUEST_CPU_HOST && !save->same_cpu_only))
         return FAIL(save, -LINUX_ENOTSUP,
                     "the guest sees the host's own CPU: start it with a named CPU baseline, or allow a snapshot that "
@@ -1318,10 +1363,8 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
         if (error) FAIL(save, error, "cannot save the System V IPC namespace");
     }
     if (!error) error = put_memory(save, out);
-    if (!error) {
-        put_process(save, out);
-        if (save->session_member != SNAPSHOT_SESSION_PEER) error = put_process_table(save, out);
-    }
+    if (!error) error = put_process(save, out);
+    if (!error && save->session_member != SNAPSHOT_SESSION_PEER) error = put_process_table(save, out);
     if (!error && save->session_member != SNAPSHOT_SESSION_PEER) error = put_dns_map(save, out);
     if (!error) error = put_mounts(save, out);
     if (!error) error = put_files(save, out);
@@ -1493,6 +1536,7 @@ typedef struct {
         void (*close)(void *handle);
     } eager_bases[SNAPSHOT_LAZY_MAX_BASES];
     bool rebound[KERNEL_MOUNT_MAX];
+    char root_path[KERNEL_PATH_MAX]; // deferred chroot path, applied after all files are reopened
 } RestoreState;
 
 static int grow(void **array, size_t *capacity, size_t count, size_t element) {
@@ -1882,6 +1926,8 @@ static int restore_process(KernelSnapshotRestore *restore, RestoreState *state, 
         vdso_version = snapshot_get_u32(in);
     }
     if (snapshot_more(in)) default_flags = snapshot_get_u32(in) & GUEST_LOCKED;
+    state->root_path[0] = 0;
+    if (snapshot_more(in)) snapshot_get_string(in, state->root_path, sizeof(state->root_path));
     if (error || in->error) return FAIL(restore, error ? error : in->error, "the snapshot's process record is damaged");
     if (restore->memory) restore->memory->memory->default_flags = default_flags;
     // The memory is back: a page of a version this build keeps is kept again (it is off until then).
@@ -2057,9 +2103,28 @@ static int tmpfs_file_restore(KernelSnapshotRestore *restore, uint32_t version, 
 
 static const KernelSnapshotFileKind tmpfs_file_kind = {KERNEL_SNAPSHOT_FILE_TMPFS, 0, tmpfs_file_restore, NULL};
 
+static int unlinked_file_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in,
+                                 GuestFdResource *out) {
+    (void)version;
+    uint64_t flags = snapshot_get_u64(in);
+    uint64_t offset = snapshot_get_u64(in);
+    uint32_t mode = snapshot_get_u32(in);
+    uint64_t size = snapshot_get_u64(in);
+    if (in->error || size > in->size - in->position) return -LINUX_EINVAL;
+    const void *bytes = size ? snapshot_get_view(in, (size_t)size) : NULL;
+    if (in->error) return in->error;
+    return kernel_tmpfs_unlinked_create(restore->process->instance, bytes, (size_t)size, mode,
+                                        (unsigned)flags, (int64_t)offset, out);
+}
+
+static const KernelSnapshotFileKind unlinked_file_kind = {
+    KERNEL_SNAPSHOT_FILE_UNLINKED, 0, unlinked_file_restore, NULL,
+};
+
 static const KernelSnapshotFileKind *find_kind(const KernelSnapshotRestore *restore, uint32_t id) {
     static const KernelSnapshotFileKind *const core_kinds[] = {
-        &closed_kind, &tmpfs_file_kind, &kernel_eventfd_snapshot_kind, &kernel_timerfd_snapshot_kind, &kernel_epoll_snapshot_kind,
+        &closed_kind, &tmpfs_file_kind, &unlinked_file_kind, &kernel_unix_snapshot_kind,
+        &kernel_eventfd_snapshot_kind, &kernel_timerfd_snapshot_kind, &kernel_epoll_snapshot_kind,
         &kernel_signalfd_snapshot_kind, &kernel_generated_snapshot_kind, &kernel_camera_snapshot_kind,
         &kernel_uevent_snapshot_kind, &kernel_proc_fdinfo_snapshot_kind, &kernel_shared_pipe_snapshot_kind,
         &kernel_pidfd_snapshot_kind, &kernel_pty_snapshot_kind,
@@ -2275,6 +2340,10 @@ static int finish_files(KernelSnapshotRestore *restore, RestoreState *state) {
         guest_file_release(restored->file);
     }
     state->file_count = 0;
+    if (!error && state->root_path[0]) {
+        error = kernel_files_chroot_path(restore->files, state->root_path);
+        if (error) return FAIL(restore, error, "cannot restore chroot root %s", state->root_path);
+    }
     return error;
 }
 
@@ -2323,6 +2392,10 @@ static int restore_thread(KernelSnapshotRestore *restore, RestoreState *state, u
         task->park.timeout_ns = park_timeout_ns;
         task->park.has_timeout = 1;
         task->park.redo = 1;
+    }
+    if (snapshot_more(in)) {
+        if ((error = kernel_seccomp_snapshot_restore(task, in)))
+            return FAIL(restore, error, "cannot restore a thread's seccomp filters");
     }
     return 0;
 }

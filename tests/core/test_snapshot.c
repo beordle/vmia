@@ -5,6 +5,7 @@
 #include "check.h"
 #include "linux_errno.h"
 #include "core/snapshot/snapshot.h"
+#include "core/task/seccomp.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -206,9 +207,80 @@ static void check_session_directory(void) {
     free(pieces[1].data);
 }
 
+static void check_seccomp_snapshot(void) {
+    // Roundtrip a 2-instruction BPF filter (LD_ABS 0 -> RET_K ALLOW) via kernel_seccomp_snapshot_*.
+    KernelTask src = {0}, dst = {0};
+    SnapshotBuffer empty = {0};
+    SnapshotWriter w0;
+    snapshot_writer_init(&w0, snapshot_collect, &empty);
+    snapshot_begin(&w0, KNOWN, 0);
+    kernel_seccomp_snapshot_save(&src, &w0);
+    snapshot_end(&w0);
+    CHECK_EQ(snapshot_writer_finish(&w0), 0);
+    snapshot_writer_release(&w0);
+    SnapshotReader r0, p0;
+    uint32_t t0, f0;
+    CHECK_EQ(snapshot_reader_init(&r0, empty.data, empty.size), 0);
+    CHECK_EQ(snapshot_next(&r0, &t0, &f0, &p0), 1);
+    CHECK_EQ(kernel_seccomp_snapshot_restore(&dst, &p0), 0);
+    CHECK_EQ(kernel_seccomp_mode(&dst), 0);
+    free(empty.data);
+
+    // Manually encode a valid 2-insn filter (LD_ABS nr, RET_K ERRNO|1) and verify restore + save + restore.
+    SnapshotBuffer encoded = {0};
+    SnapshotWriter w1;
+    snapshot_writer_init(&w1, snapshot_collect, &encoded);
+    snapshot_begin(&w1, KNOWN, 0);
+    snapshot_put_u32(&w1, 1);     // 1 filter
+    snapshot_put_u16(&w1, 2);     // 2 insns
+    snapshot_put_u16(&w1, 0x20);  // LD_ABS
+    snapshot_put_u8(&w1, 0);
+    snapshot_put_u8(&w1, 0);
+    snapshot_put_u32(&w1, 0);     // offset 0 (nr)
+    snapshot_put_u16(&w1, 0x06);  // RET_K
+    snapshot_put_u8(&w1, 0);
+    snapshot_put_u8(&w1, 0);
+    snapshot_put_u32(&w1, 0x00050001u); // SECCOMP_RET_ERRNO | EPERM
+    snapshot_end(&w1);
+    CHECK_EQ(snapshot_writer_finish(&w1), 0);
+    snapshot_writer_release(&w1);
+
+    SnapshotReader r1, p1;
+    CHECK_EQ(snapshot_reader_init(&r1, encoded.data, encoded.size), 0);
+    CHECK_EQ(snapshot_next(&r1, &t0, &f0, &p1), 1);
+    CHECK_EQ(kernel_seccomp_snapshot_restore(&src, &p1), 0);
+    CHECK_EQ(kernel_seccomp_mode(&src), 2);
+    free(encoded.data);
+
+    // Save from src and restore into dst, then verify seccomp_check rejects with -EPERM.
+    SnapshotBuffer rt = {0};
+    SnapshotWriter w2;
+    snapshot_writer_init(&w2, snapshot_collect, &rt);
+    snapshot_begin(&w2, KNOWN, 0);
+    kernel_seccomp_snapshot_save(&src, &w2);
+    snapshot_end(&w2);
+    CHECK_EQ(snapshot_writer_finish(&w2), 0);
+    snapshot_writer_release(&w2);
+
+    SnapshotReader r2, p2;
+    CHECK_EQ(snapshot_reader_init(&r2, rt.data, rt.size), 0);
+    CHECK_EQ(snapshot_next(&r2, &t0, &f0, &p2), 1);
+    CHECK_EQ(kernel_seccomp_snapshot_restore(&dst, &p2), 0);
+    CHECK_EQ(kernel_seccomp_mode(&dst), 2);
+    GuestSyscall call = {.number = 39};
+    GuestSyscallResult res = {0};
+    CHECK_EQ(kernel_seccomp_check(&dst, GUEST_X86_64, &call, &res), 1);
+    CHECK_EQ(res.value, -LINUX_EPERM);
+    free(rt.data);
+
+    kernel_seccomp_clear(&src);
+    kernel_seccomp_clear(&dst);
+}
+
 int main(void) {
     check_records();
     check_session_directory();
+    check_seccomp_snapshot();
     Stream stream = write_stream(0);
     // The stream's own header, then the first section's, all little-endian.
     CHECK(stream.size > 32 && !memcmp(stream.data, "VMIASNAP", 8));
