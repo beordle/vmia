@@ -5,6 +5,7 @@
 #include "core/net/sockopt.h"
 #include "core/net/socket_options.h"
 #include "core/instance/instance_limits.h"
+#include "core/instance/slot_pool.h"
 #include "core/event/wake.h"
 #include "core/task/clock.h"
 
@@ -131,17 +132,19 @@ typedef struct {
 typedef struct {
     _Atomic uint32_t udp_lock;
     uint64_t udp_sequence;
-    uint32_t used; // high-water mark + 1 of records[]/ingress[] indices touched
     uint16_t dns_used;
-    KernelSocketState records[KERNEL_OBJECTS];
-    KernelUdpIngress ingress[KERNEL_OBJECTS];
+    KERNEL_SLOT_POOL_STORAGE(pool, KERNEL_INET_SOCKETS);
+    KernelSocketState records[KERNEL_INET_SOCKETS];
+    KernelUdpIngress ingress[KERNEL_INET_SOCKETS];
     // The DNS stand-in's replies; other datagrams queue on the transport (core/net/inet_local_udp.c).
     KernelUdpDatagram dns[KERNEL_UDP_DNS_SLOTS];
     uint8_t dns_data[KERNEL_UDP_DNS_SLOTS][KERNEL_DNS_MESSAGE_MAX];
 } KernelSharedSockets;
 
 struct Instance;
-void kernel_socket_state_init(struct Instance *instance, KernelObjectId id, const KernelSocketState *initial);
+KernelSocketState *kernel_socket_state_init(struct Instance *instance, KernelObjectId id,
+                                            const KernelSocketState *initial);
+KernelSocketState *kernel_socket_state_of(struct Instance *instance, KernelObjectId id);
 void kernel_udp_ingress_set(struct Instance *instance, KernelObjectId id, KernelNetSockaddr peer, int connected,
                             size_t receive_limit);
 int kernel_udp_loopback_enqueue(struct Instance *instance, KernelObjectId id, KernelSocketPeer sender,

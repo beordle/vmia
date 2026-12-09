@@ -26,6 +26,7 @@
 #include "core/fd/files.h"
 #include "../host_sync.h"
 #include "core/instance/instance_limits.h"
+#include "core/instance/slot_pool.h"
 #include "../types.h"
 #include "core/event/waiter.h"
 
@@ -38,6 +39,7 @@ struct SnapshotReader;
 struct GuestMemory;
 
 #include "core/instance/instance_limits.h"
+#include "core/instance/slot_pool.h"
 
 #ifndef HOST_TMPFS_NODES
 #define HOST_TMPFS_NODES 16384
@@ -133,7 +135,8 @@ typedef struct KernelTmpStore {
     KernelTmpMount mounts[KERNEL_TMPFS_MOUNTS];
     KernelTmpNodeRecord nodes[KERNEL_TMPFS_NODES];
     KernelTmpEntryRecord entries[KERNEL_TMPFS_ENTRIES];
-    KernelTmpDescription descriptions[KERNEL_OBJECTS]; // by object ID index
+    KERNEL_SLOT_POOL_STORAGE(description_pool, KERNEL_TMPFS_DESCRIPTIONS);
+    KernelTmpDescription descriptions[KERNEL_TMPFS_DESCRIPTIONS];
 } KernelTmpStore;
 
 // Formats zeroed memory as an empty store: it touches only the header, so that the records cost
