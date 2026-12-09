@@ -1185,10 +1185,14 @@ static void hybrid_demote_all_locked(X86ShadowSpace *engine) {
     }
 }
 
-// Byte-offset sweep across the entire 4 KiB page for multi-byte unprivileged cross-machine /
-// syscall-escape / segment-base opcodes (cpuid, rdtsc, rdtscp, sysenter, int 0x80, xgetbv,
-// rdpkru, wrpkru, rdfsbase/rdgsbase/wrfsbase/wrgsbase, plus rdrand/rdseed when policed) to
-// close x86-64 variable-length aliasing gaps with zero hardware/kernel dependencies.
+// Byte-offset sweep across the entire 4 KiB page for all known multi-byte unprivileged
+// cross-machine / timer / core-ID / syscall-escape / segment-base opcodes across current Intel
+// (up to Xeon 6 / Arrow Lake) and AMD (up to Zen 5 Turin) CPUs:
+//   - cpuid (0f a2), rdtsc (0f 31), sysenter (0f 34), int 0x80 (cd 80)
+//   - xgetbv (0f 01 d0), enclu (0f 01 d7), uiret/testui/rdpkru/clui/wrpkru/stui (0f 01 ec..ef),
+//     rdtscp (0f 01 f9), AMD rdpru (0f 01 fd)
+//   - rdfsbase/rdgsbase/wrfsbase/wrgsbase (0f ae c0..df), Intel umwait/tpause/umonitor (0f ae f0..f7)
+//   - rdpid (0f c7 f8..ff), plus rdrand/rdseed (0f c7 f0..ff) when policed
 static int hybrid_page_has_forbidden_bytes(const X86ShadowSpace *engine, const unsigned char *bytes) {
     int trap_rand = engine->host.policy.actions[X86_INSN_RDRAND] != X86_INSN_RUN ||
                     engine->host.policy.actions[X86_INSN_RDSEED] != X86_INSN_RUN;
@@ -1198,15 +1202,16 @@ static int hybrid_page_has_forbidden_bytes(const X86ShadowSpace *engine, const u
             if (b1 == 0xa2u || b1 == 0x31u || b1 == 0x34u) return 1;
             if (b1 == 0x01u && i + 2 < X86_PAGE_SIZE) {
                 unsigned char b2 = bytes[i + 2];
-                if (b2 == 0xd0u || b2 == 0xf9u || b2 == 0xeeu || b2 == 0xefu) return 1;
+                if (b2 == 0xd0u || b2 == 0xd7u || (b2 >= 0xecu && b2 <= 0xefu) || b2 == 0xf9u || b2 == 0xfdu)
+                    return 1;
             } else if (b1 == 0xaeu && i + 2 < X86_PAGE_SIZE) {
                 unsigned char b2 = bytes[i + 2];
-                // RDFSBASE/RDGSBASE/WRFSBASE/WRGSBASE (mod=3, reg=0..3 => 0xc0..0xdf).
-                if (b2 >= 0xc0u && b2 <= 0xdfu) return 1;
-            } else if (trap_rand && b1 == 0xc7u && i + 2 < X86_PAGE_SIZE) {
+                // RDFSBASE/RDGSBASE/WRFSBASE/WRGSBASE (c0..df) and WAITPKG TPAUSE/UMWAIT/UMONITOR (f0..f7).
+                if ((b2 >= 0xc0u && b2 <= 0xdfu) || (b2 >= 0xf0u && b2 <= 0xf7u)) return 1;
+            } else if (b1 == 0xc7u && i + 2 < X86_PAGE_SIZE) {
                 unsigned char b2 = bytes[i + 2];
-                // RDRAND (/6) / RDSEED (/7) register forms => 0xf0..0xff.
-                if (b2 >= 0xf0u) return 1;
+                // RDPID (f8..ff) always; RDRAND (/6) / RDSEED (/7) (f0..ff) when policed.
+                if (b2 >= 0xf8u || (trap_rand && b2 >= 0xf0u)) return 1;
             }
         } else if (b0 == 0xcdu && b1 == 0x80u) {
             return 1;
