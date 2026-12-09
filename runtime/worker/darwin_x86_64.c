@@ -567,7 +567,16 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
         sess_src = calloc(1, sizeof(*sess_src));
         if (!sess_src) return "out of memory for session snapshot";
 
-        if (start->restore_url) {
+        if (start->restore_url && !strncmp(start->restore_url, "tcp://", 6)) {
+            SnapshotPostCopySource *pc_src = calloc(1, sizeof(*pc_src));
+            char pc_err[256] = {0};
+            if (!pc_src ||
+                posix_postcopy_connect_tcp(start->restore_url, &worker.lazy_source, pc_src, pc_err, sizeof(pc_err)) < 0) {
+                snprintf(message, capacity, "%s", pc_err[0] ? pc_err : "cannot connect to postcopy server");
+                free(pc_src);
+                return message;
+            }
+        } else if (start->restore_url) {
             SnapshotHttpSource *http_src = calloc(1, sizeof(*http_src));
             if (!http_src) { free(sess_src); return "out of memory for HTTP snapshot restore"; }
             int allow_http = strncmp(start->restore_url, "http://", 7) == 0;

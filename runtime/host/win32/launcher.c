@@ -11,6 +11,7 @@
 #include "dir_fs.h"
 #include "fork.h"
 #include "snapshot.h"
+#include "host/win32/postcopy_tcp.h"
 #include "core/snapshot/http_source.h"
 #include "core/linux_errno.h"
 #include "../../core/instance/launch.h"
@@ -337,6 +338,21 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
             grouped = snapshot_session_read(data, size, &session);
             UnmapViewOfFile(data);
             if (grouped < 0) return report("invalid or unsupported snapshot format", ERROR_INVALID_DATA);
+        } else if (worker.start.restore_url && !strncmp(worker.start.restore_url, "tcp://", 6)) {
+            SnapshotPostCopySource *pc = calloc(1, sizeof(*pc));
+            SnapshotSessionSource *sess_src = calloc(1, sizeof(*sess_src));
+            SnapshotSource src;
+            if (!pc || !sess_src || win32_postcopy_connect_tcp(worker.start.restore_url, &src, pc, NULL, 0) < 0) {
+                if (pc) snapshot_postcopy_client_destroy(pc);
+                free(pc); free(sess_src);
+                return report("connect to postcopy snapshot server", ERROR_INVALID_DATA);
+            }
+            grouped = snapshot_session_read_source(&src, sess_src);
+            if (grouped == 1) session = sess_src->session;
+            snapshot_session_source_release(sess_src);
+            snapshot_postcopy_client_destroy(pc);
+            free(sess_src); free(pc);
+            if (grouped < 0) return report("invalid or unsupported postcopy snapshot format", ERROR_INVALID_DATA);
         } else if (worker.start.restore_url) {
             SnapshotHttpSource *hsrc = calloc(1, sizeof(*hsrc));
             SnapshotSessionSource *sess_src = calloc(1, sizeof(*sess_src));
@@ -666,7 +682,8 @@ static int read_spec(const RunSpec *spec, Request *request) {
         worker->start.restore = true;
         worker->start.restore_lazy = spec->restore_lazy;
         worker->start.cpu = NULL;
-        if (strncmp(spec->restore, "http://", 7) == 0 || strncmp(spec->restore, "https://", 8) == 0) {
+        if (strncmp(spec->restore, "http://", 7) == 0 || strncmp(spec->restore, "https://", 8) == 0 ||
+            strncmp(spec->restore, "tcp://", 6) == 0) {
             worker->start.restore_url = spec->restore;
             worker->snapshot = INVALID_HANDLE_VALUE;
         } else if ((worker->snapshot = open_host(spec->restore, 0)) == INVALID_HANDLE_VALUE) {
@@ -875,12 +892,6 @@ int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) 
 }
 
 int instance_list_devices(void) { return windows_audio_list_devices(); }
-
-int instance_postcopy_serve(const char *address, const char *snapshot_file, char *message, size_t capacity) {
-    (void)address; (void)snapshot_file;
-    if (message && capacity) snprintf(message, capacity, "postcopy tcp:// server is not yet enabled on Windows");
-    return -LINUX_ENOTSUP;
-}
 
 // The workers are this executable, which wmain dispatches before the command line's main.
 int instance_role(int argc, char **argv) {

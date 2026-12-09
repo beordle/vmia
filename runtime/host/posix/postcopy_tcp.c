@@ -2,6 +2,7 @@
 
 #include "core/instance/launch.h"
 #include "core/linux_errno.h"
+#include "core/snapshot/snapshot.h"
 #include "host/posix/errno_map.h"
 
 #include <arpa/inet.h>
@@ -10,6 +11,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -85,11 +87,13 @@ typedef struct {
     const unsigned char *snapshot;
     size_t size;
     size_t head_bytes;
-    _Atomic int *done_flag;
-    int listen_fd;
+    _Atomic int *active;
+    _Atomic int *served;
 } ServeConnArg;
 
-static int serve_one_conn(int fd, const unsigned char *snapshot, size_t size, size_t head_bytes, int *saw_done) {
+static void *serve_conn_thread(void *opaque) {
+    ServeConnArg *arg = opaque;
+    int fd = arg->client_fd;
     int one = 1;
     (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     TcpFdCtx ctx = {.fd = fd};
@@ -99,14 +103,12 @@ static int serve_one_conn(int fd, const unsigned char *snapshot, size_t size, si
         .close = NULL,
         .ctx = &ctx,
     };
-    // Wrap OP_DONE detection via a tiny peek/handshake inside snapshot_postcopy_serve:
-    // snapshot_postcopy_serve returns 0 on OP_DONE or EOF; we detect OP_DONE by checking whether
-    // the peer stayed open after receiving the 1-byte ack (or simply treat any fetch connection
-    // that requested >= 1 page or sent OP_DONE as completing the migration).
-    (void)saw_done;
-    int err = snapshot_postcopy_serve(&tr, snapshot, size, head_bytes);
+    (void)snapshot_postcopy_serve(&tr, arg->snapshot, arg->size, arg->head_bytes);
     close(fd);
-    return err;
+    atomic_fetch_add_explicit(arg->served, 1, memory_order_acq_rel);
+    atomic_fetch_sub_explicit(arg->active, 1, memory_order_acq_rel);
+    free(arg);
+    return NULL;
 }
 
 int posix_postcopy_serve_tcp(const char *bind_addr, const unsigned char *snapshot, size_t size,
@@ -133,7 +135,7 @@ int posix_postcopy_serve_tcp(const char *bind_addr, const unsigned char *snapsho
     }
     int one = 1;
     (void)setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    if (bind(lfd, res->ai_addr, res->ai_addrlen) < 0 || listen(lfd, 16) < 0) {
+    if (bind(lfd, res->ai_addr, res->ai_addrlen) < 0 || listen(lfd, 32) < 0) {
         int e = errno;
         freeaddrinfo(res);
         close(lfd);
@@ -142,21 +144,64 @@ int posix_postcopy_serve_tcp(const char *bind_addr, const unsigned char *snapsho
     }
     freeaddrinfo(res);
 
-    fprintf(stderr, "vmia: postcopy serving %zu bytes on tcp://%s:%u\n", size, host, (unsigned)port);
+    // Detect multi-process SNAPSHOT_SESSION member count so we serve probe + all N member workers.
+    unsigned expected_members = 1;
+    SnapshotSession *sess = calloc(1, sizeof(*sess));
+    if (sess) {
+        if (snapshot_session_read(snapshot, size, sess) == 1 && sess->members > 1)
+            expected_members = sess->members;
+        free(sess);
+    }
+
+    fprintf(stderr, "vmia: postcopy serving %zu bytes (%u member%s) on tcp://%s:%u\n",
+            size, expected_members, expected_members == 1 ? "" : "s", host, (unsigned)port);
     fflush(stderr);
 
-    // Accept one connection (or probe + worker if probe closes before fetching) and serve VMIAPC01.
-    int cfd = accept(lfd, NULL, NULL);
-    close(lfd);
-    if (cfd < 0) {
-        int e = errno;
-        if (err && err_cap) snprintf(err, err_cap, "postcopy accept failed: %s", strerror(e));
-        return -linux_errno_from_posix(e);
+    _Atomic int active = 0;
+    _Atomic int served = 0;
+    int idle_ms = 0;
+    for (;;) {
+        int a = atomic_load_explicit(&active, memory_order_acquire);
+        int s = atomic_load_explicit(&served, memory_order_acquire);
+        // Exit once all expected members have been served and no connection is active for 1000ms
+        // (or 250ms once probe + all N members have completed).
+        int grace = s > (int)expected_members ? 250 : 1000;
+        if (s >= (int)expected_members && a == 0 && idle_ms >= grace) break;
+
+        struct pollfd pfd = {.fd = lfd, .events = POLLIN};
+        int pr = poll(&pfd, 1, s >= (int)expected_members && a == 0 ? 50 : 200);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) {
+            if (s >= (int)expected_members && a == 0) idle_ms += 50;
+            continue;
+        }
+        int cfd = accept(lfd, NULL, NULL);
+        if (cfd < 0) continue;
+        idle_ms = 0;
+        ServeConnArg *arg = malloc(sizeof(*arg));
+        if (!arg) {
+            close(cfd);
+            continue;
+        }
+        *arg = (ServeConnArg){
+            .client_fd = cfd, .snapshot = snapshot, .size = size, .head_bytes = head_bytes,
+            .active = &active, .served = &served,
+        };
+        atomic_fetch_add_explicit(&active, 1, memory_order_acq_rel);
+        pthread_t th;
+        if (pthread_create(&th, NULL, serve_conn_thread, arg) == 0) {
+            pthread_detach(th);
+        } else {
+            atomic_fetch_sub_explicit(&active, 1, memory_order_acq_rel);
+            close(cfd);
+            free(arg);
+        }
     }
-    int saw_done = 0;
-    int rc = serve_one_conn(cfd, snapshot, size, head_bytes, &saw_done);
-    if (rc && err && err_cap) snprintf(err, err_cap, "postcopy transfer failed (errno %d)", -rc);
-    return rc;
+    close(lfd);
+    return 0;
 }
 
 int posix_postcopy_serve_file_tcp(const char *bind_addr, const char *path,

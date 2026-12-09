@@ -311,6 +311,7 @@ host/linux/zygote.c
 host/win32/nt.c
 host/win32/host_file.c
 host/win32/snapshot_lazy.c
+host/win32/postcopy_tcp.c
 host/win32/file_locks.c
 host/win32/dir_fs.c
 host/win32/unnamed.c

@@ -19,6 +19,7 @@
 #include "worker_start.h"
 #include "host/posix/control.h"
 #include "host/posix/detach.h"
+#include "host/posix/postcopy_tcp.h"
 #include "host/posix/snapshot_lazy.h"
 #include "core/snapshot/http_source.h"
 #include "core/snapshot/snapshot.h"
@@ -248,6 +249,18 @@ static unsigned probe_restore_members(const RunSpec *spec, int image_fd,
             for (unsigned i = 0; i < members && i < SNAPSHOT_SESSION_LIMIT; ++i)
                 member_pids[i] = sess->member_span[i].pid;
         }
+    } else if (spec->restore && !strncmp(spec->restore, "tcp://", 6)) {
+        SnapshotPostCopySource *pc = calloc(1, sizeof(*pc));
+        SnapshotSource src;
+        if (pc && !posix_postcopy_connect_tcp(spec->restore, &src, pc, NULL, 0)) {
+            if (snapshot_session_read_source(&src, sess) == 1 && sess->session.members > 1) {
+                members = sess->session.members;
+                for (unsigned i = 0; i < members && i < SNAPSHOT_SESSION_LIMIT; ++i)
+                    member_pids[i] = sess->member_span[i].pid;
+            }
+            snapshot_postcopy_client_destroy(pc);
+        }
+        free(pc);
     } else if (is_http_url(spec->restore)) {
         SnapshotHttpSource *hsrc = calloc(1, sizeof(*hsrc));
         SnapshotSource src;
@@ -671,8 +684,7 @@ int instance_run(const RunSpec *spec) {
         restore_members = probe_restore_members(spec, image, restore_member_pids);
     } else if (spec->restore && is_remote_restore_url(spec->restore)) {
         member.restore_remote = 1;
-        if (is_http_url(spec->restore))
-            restore_members = probe_restore_members(spec, -1, restore_member_pids);
+        restore_members = probe_restore_members(spec, -1, restore_member_pids);
     }
     if (restore_members > 1) {
         free(record);
