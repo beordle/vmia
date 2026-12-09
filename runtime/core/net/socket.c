@@ -3353,15 +3353,20 @@ static int local_listen(SocketObject *socket, int backlog, uint32_t *out) {
     return error;
 }
 
-// A connect that failed lets go of the port it bound for itself, as Linux's tcp_set_state(TCP_CLOSE).
+// A connect that failed lets go of its port lease (even when explicitly bound), while keeping
+// `net.local` so getsockname still reports the old address, as Linux's tcp_set_state(TCP_CLOSE).
 static void local_refused(SocketObject *socket, Instance *instance) {
     KernelSocketState *state = socket->state;
     state->net.connected = 0;
     state->connected_stream = 0;
-    if (state->net.explicit_bind || !state->net.id) return;
+    if (!state->net.id) return;
     KernelLoopbackName name = {.id = state->net.id};
     loopback_call(instance, KERNEL_LOOPBACK_UNBIND, &name, NULL);
-    state->net = (KernelInetNames){.options = state->net.options};
+    state->net.id = 0;
+    state->net.bound = 0;
+    state->net.published = 0;
+    state->net.unhashed = 1;
+    state->net.host = (KernelNetSockaddr){0};
 }
 
 // connect(2) to the listener `target` (the loopback table's): description locked, let go while
@@ -3374,6 +3379,7 @@ static int local_connect(SocketObject *socket, Instance *instance, const KernelN
         int error = local_endpoint(socket, &ref);
         if (error) return error;
         atomic_store(&state->lo, ref);
+        kernel_shared_epoll_socket_local(instance, socket->description, ref);
     }
     KernelInetLocalFile *file = socket_local_file(socket, 1);
     if (!file) return -LINUX_ENOMEM;
@@ -3387,7 +3393,9 @@ static int local_connect(SocketObject *socket, Instance *instance, const KernelN
     socket_state_unlock(socket);
     int error = kernel_inet_local_file_connect(file, target->endpoint, &local, destination, &how);
     socket_state_lock(socket);
-    if (error == -LINUX_ECONNREFUSED) local_refused(socket, instance);
+    if (error == -LINUX_ECONNREFUSED ||
+        (error == -LINUX_EINPROGRESS && target->endpoint == KERNEL_INET_NO_LISTENER))
+        local_refused(socket, instance);
     return error;
 }
 
@@ -3504,14 +3512,24 @@ static int64_t local_operation(const GuestSockets *sockets, SocketObject *socket
     switch (op) {
     case KSOCK_BIND: return -LINUX_EINVAL;
     case KSOCK_CONNECT: {
+        uint16_t family = 0;
+        if (args[2] >= sizeof(family) && !read_value(sockets, args[1], &family, sizeof(family)) && family == 0) {
+            int error = kernel_inet_local_disconnect(file->view, file->ref);
+            if (!error) {
+                socket_state_lock(socket);
+                local_refused(socket, socket->instance);
+                socket_state_unlock(socket);
+            }
+            return error;
+        }
         // One that connected, or waits to: Linux's answer. One that has a connect to make (its
         // last one failed) makes it as any other socket.
-        int error = kernel_inet_local_connect(file->view, file->ref, 0, NULL, NULL);
+        int error = kernel_inet_local_connect(file->view, file->ref, 0, NULL, NULL, 0);
         if (error == -LINUX_EALREADY) { // a blocking one waits for it (one a signal cut, run again)
             KernelInetLocalWait how = local_wait(socket, 1, 0);
             if (!how.nonblock) error = kernel_inet_local_file_connect(file, 0, NULL, NULL, &how);
         }
-        return error == -LINUX_ECONNREFUSED ? LOCAL_PASS : error;
+        return error == 1 ? LOCAL_PASS : error;
     }
     case KSOCK_LISTEN: {
         socket_state_lock(socket);
@@ -4076,7 +4094,10 @@ static int loopback_listen(SocketObject *socket, Instance *instance, int backlog
         if (result) return (int)result;
         socket->state->dual_listener = (uint8_t)published;
         atomic_store(&socket->state->lo, lo);
-        if (!published) return 0;
+        if (!published) {
+            kernel_shared_epoll_socket_local(instance, socket->description, lo);
+            return 0;
+        }
         // Connections this listener accepts inherit it, so that their TIME_WAIT does not keep the
         // published host address taken once it closes.
         if (kernel_host_net.quirks & KERNEL_NET_REUSEADDR_LINUX)
