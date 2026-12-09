@@ -705,7 +705,7 @@ void vtrace_handle_darwin_svc(AArch64ThreadState *state, uint64_t pc) {
                 (void)ignored;
             }
         }
-        gdb_rsp_on_exit(status);
+        gdb_rsp_on_exit(NULL, (status & 0xff) << 8);
         _exit(status);
     }
 

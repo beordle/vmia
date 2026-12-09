@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 OUT="${1:-/tmp/vtrace_darwin}"
 
 CC="${CC:-clang}"
@@ -12,14 +12,14 @@ CFLAGS=(
     -Wno-unused-parameter
     -I"$ROOT/runtime"
     -I"$ROOT/runtime/host/posix"
-    -I"$ROOT/tools/vtrace_darwin"
+    -I"$ROOT/runtime/tools/vtrace_darwin"
 )
 
 SRCS=(
-    "$ROOT/tools/vtrace_darwin/vtrace_main.c"
-    "$ROOT/tools/vtrace_darwin/vtrace_macho.c"
-    "$ROOT/tools/vtrace_darwin/vtrace_dbt.c"
-    "$ROOT/tools/vtrace_darwin/vtrace_dispatch.c"
+    "$ROOT/runtime/tools/vtrace_darwin/vtrace_main.c"
+    "$ROOT/runtime/tools/vtrace_darwin/vtrace_macho.c"
+    "$ROOT/runtime/tools/vtrace_darwin/vtrace_dbt.c"
+    "$ROOT/runtime/tools/vtrace_darwin/vtrace_dispatch.c"
     "$ROOT/runtime/arch/aarch64/shadow_emit.c"
     "$ROOT/runtime/arch/aarch64/shadow_entry.S"
     "$ROOT/runtime/arch/aarch64/decode.c"

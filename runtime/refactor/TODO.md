@@ -41,4 +41,4 @@
 
 ## 7. 没合进 main 的分支
 
-- 远端 `handoff/` 目录记录了未合入的实验性分支（x86-64 块桶按需翻倍、调研文档等），按需评估合并或清理。
+- `runtime/refactor/handoff/` 仅剩两份非代码文档/截图存档（`fexcore-cross-arch/`、`qqmusic-wine-evidence/`）；其余代码分支（`wasm-core-layout/`、`timers-wip/`、`shadow-block-buckets/`）均已合入或被 `main` 取代并清理。
