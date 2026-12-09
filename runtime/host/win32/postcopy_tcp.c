@@ -57,23 +57,6 @@ static void win_tcp_close(void *opaque) {
     free(c);
 }
 
-static int parse_tcp(const char *url, char *host, size_t host_cap, uint16_t *port) {
-    if (!url || !host || !host_cap || !port) return -LINUX_EINVAL;
-    const char *p = url;
-    if (!strncmp(p, "tcp://", 6)) p += 6;
-    const char *colon = strrchr(p, ':');
-    if (!colon || colon == p || !colon[1]) return -LINUX_EINVAL;
-    size_t hlen = (size_t)(colon - p);
-    if (hlen >= host_cap) return -LINUX_EINVAL;
-    memcpy(host, p, hlen);
-    host[hlen] = 0;
-    char *end = NULL;
-    unsigned long v = strtoul(colon + 1, &end, 10);
-    if (!end || *end || v == 0 || v > 65535) return -LINUX_EINVAL;
-    *port = (uint16_t)v;
-    return 0;
-}
-
 typedef struct {
     SOCKET sock;
     const unsigned char *snapshot;
@@ -106,7 +89,7 @@ int win32_postcopy_serve_file_tcp(const char *bind_addr, const char *path,
     ensure_wsa();
     char host[256];
     uint16_t port = 0;
-    if (parse_tcp(bind_addr, host, sizeof(host), &port)) {
+    if (snapshot_postcopy_parse_tcp(bind_addr, host, sizeof(host), &port)) {
         if (err && err_cap) snprintf(err, err_cap, "invalid postcopy address %s", bind_addr);
         return -LINUX_EINVAL;
     }
@@ -157,12 +140,7 @@ int win32_postcopy_serve_file_tcp(const char *bind_addr, const char *path,
     }
     freeaddrinfo(res);
 
-    unsigned expected = 1;
-    SnapshotSession *sess = calloc(1, sizeof(*sess));
-    if (sess) {
-        if (snapshot_session_read(data, size, sess) == 1 && sess->members > 1) expected = sess->members;
-        free(sess);
-    }
+    unsigned expected = snapshot_postcopy_expected_members(data, size);
     fprintf(stderr, "vmia: postcopy serving %zu bytes (%u member%s) on tcp://%s:%u\n",
             size, expected, expected == 1 ? "" : "s", host, (unsigned)port);
     fflush(stderr);
@@ -172,8 +150,7 @@ int win32_postcopy_serve_file_tcp(const char *bind_addr, const char *path,
     for (;;) {
         LONG a = InterlockedCompareExchange(&active, 0, 0);
         LONG s = InterlockedCompareExchange(&served, 0, 0);
-        int grace = s > (LONG)expected ? 250 : 1000;
-        if (s >= (LONG)expected && a == 0 && idle_ms >= grace) break;
+        if (snapshot_postcopy_server_done(expected, (int)s, (int)a, idle_ms)) break;
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(lfd, &rfds);
@@ -205,7 +182,7 @@ int win32_postcopy_connect_tcp(const char *url, SnapshotSource *out_source,
     ensure_wsa();
     char host[256];
     uint16_t port = 0;
-    if (parse_tcp(url, host, sizeof(host), &port)) {
+    if (snapshot_postcopy_parse_tcp(url, host, sizeof(host), &port)) {
         if (err && err_cap) snprintf(err, err_cap, "invalid postcopy URL %s", url);
         return -LINUX_EINVAL;
     }

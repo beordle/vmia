@@ -1744,23 +1744,6 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
     return 0;
 }
 
-typedef struct {
-    const SnapshotSource *parent;
-    uint64_t base;
-    uint64_t size;
-} FixedNativeSubSource;
-
-static int fn_sub_source_read(void *ctx, uint64_t offset, size_t length, void *out) {
-    const FixedNativeSubSource *s = ctx;
-    if (offset > s->size || length > s->size - offset) return -LINUX_EIO;
-    return s->parent->read(s->parent->context, s->base + offset, length, out);
-}
-
-static void fn_sleep_1ms(void) {
-    struct timespec ts = {.tv_sec = 0, .tv_nsec = 1000000};
-    nanosleep(&ts, NULL);
-}
-
 int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int trace, int image, int snapshots,
                          void (*resumed)(const void *context), const void *context) {
     const WorkerStart *start = context;
@@ -1826,16 +1809,8 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int 
             if (!sess_src || snapshot_session_read_source(lazy_source, sess_src) != 1 ||
                 member_idx >= sess_src->session.members)
                 return 125;
-            if (member_idx > 0) {
-                uint32_t lr = atomic_load_explicit(&coord->restore_leader_ready, memory_order_acquire);
-                unsigned waited_ms = 0;
-                while (lr == 0 && waited_ms < 15000) {
-                    fn_sleep_1ms();
-                    ++waited_ms;
-                    lr = atomic_load_explicit(&coord->restore_leader_ready, memory_order_acquire);
-                }
-                if (lr != 1) return 125;
-            }
+            if (member_idx > 0 && snapshot_coord_restore_wait_leader(coord, 15000, posix_snapshot_sleep_1ms) != 0)
+                return 125;
         }
 
         if (restore_lazy) {
@@ -1862,47 +1837,28 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int 
         darwin_guest_checkpoint_restore(&restore);
         if (multi) {
             SnapshotSessionMemberSpan span = sess_src->member_span[member_idx];
-            FixedNativeSubSource sub = {.parent = lazy_source, .base = span.offset, .size = span.size};
-            SnapshotSource member_src = {.size = span.size, .read = fn_sub_source_read, .context = &sub};
+            SnapshotSubSource sub;
+            SnapshotSource member_src;
+            snapshot_source_sub_init(&member_src, &sub, lazy_source, span.offset, span.size);
             restore.session = &sess_src->session;
             restore.share_file = posix_snapshot_share_file;
             restore.required_pid = (int32_t)span.pid;
             restore.source_base = span.offset;
             error = kernel_snapshot_restore_source(&restore, &member_src);
             if (error || !threads.count) {
-                if (member_idx == 0) atomic_store_explicit(&coord->restore_leader_ready, 2, memory_order_release);
-                else atomic_store_explicit(&coord->restore_go, 2, memory_order_release);
+                snapshot_coord_restore_signal_fail(coord, member_idx);
             } else if (member_idx == 0) {
-                atomic_store_explicit(&coord->restore_leader_ready, 1, memory_order_release);
-                atomic_fetch_add_explicit(&coord->restore_arrived, 1, memory_order_acq_rel);
-                unsigned waited_ms = 0;
-                while (atomic_load_explicit(&coord->restore_arrived, memory_order_acquire) < member_count &&
-                       atomic_load_explicit(&coord->restore_go, memory_order_acquire) != 2 &&
-                       waited_ms < 15000) {
-                    fn_sleep_1ms();
-                    ++waited_ms;
-                }
-                if (atomic_load_explicit(&coord->restore_arrived, memory_order_acquire) < member_count ||
-                    atomic_load_explicit(&coord->restore_go, memory_order_acquire) == 2) {
-                    atomic_store_explicit(&coord->restore_go, 2, memory_order_release);
+                if (snapshot_coord_restore_leader_wait(coord, member_count, 15000, posix_snapshot_sleep_1ms) != 0) {
                     error = -LINUX_EIO;
                 } else {
                     kernel_snapshot_finish_session_tmpfs(restore.files);
                     posix_snapshot_release_shared_files(inst);
                     kernel_snapshot_restore_release(&restore);
-                    atomic_store_explicit(&coord->restore_go, 1, memory_order_release);
+                    snapshot_coord_restore_leader_go(coord);
                 }
             } else {
                 (void)kernel_ptable_set_host(inst->processes, darwin_guest_process()->pid, getpid(), 0);
-                atomic_fetch_add_explicit(&coord->restore_arrived, 1, memory_order_acq_rel);
-                uint32_t go = atomic_load_explicit(&coord->restore_go, memory_order_acquire);
-                unsigned waited_ms = 0;
-                while (go == 0 && waited_ms < 15000) {
-                    fn_sleep_1ms();
-                    ++waited_ms;
-                    go = atomic_load_explicit(&coord->restore_go, memory_order_acquire);
-                }
-                if (go != 1) error = -LINUX_EIO;
+                if (snapshot_coord_restore_peer_wait(coord, 15000, posix_snapshot_sleep_1ms) != 0) error = -LINUX_EIO;
             }
             snapshot_session_source_release(sess_src);
             free(sess_src);

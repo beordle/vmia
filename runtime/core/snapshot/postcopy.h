@@ -61,4 +61,15 @@ int snapshot_postcopy_client_init(SnapshotSource *out_source, SnapshotPostCopySo
 // Sends OP_DONE (idempotent), closes the transport, and frees the cached head buffer.
 void snapshot_postcopy_client_destroy(SnapshotPostCopySource *backing);
 
+// Parses `[tcp://]HOST:PORT` into `host` and `*port`. Returns 0 or -LINUX_EINVAL.
+int snapshot_postcopy_parse_tcp(const char *url, char *host, size_t host_cap, uint16_t *port);
+
+// Returns the expected concurrent member count for `snapshot` (1 for single-process, N for
+// SNAPSHOT_SESSION) so TCP page servers know when all target workers have connected.
+unsigned snapshot_postcopy_expected_members(const unsigned char *snapshot, size_t size);
+
+// Returns nonzero when a multi-connection page server has finished its grace window after
+// serving all expected members (`active == 0` and `idle_ms` exceeded the grace period).
+int snapshot_postcopy_server_done(unsigned expected_members, int served, int active, int idle_ms);
+
 #endif
