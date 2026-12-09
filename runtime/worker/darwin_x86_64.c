@@ -526,23 +526,6 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
     return 0;
 }
 
-typedef struct {
-    const SnapshotSource *parent;
-    uint64_t base;
-    uint64_t size;
-} DarwinSubSource;
-
-static int darwin_sub_source_read(void *ctx, uint64_t offset, size_t length, void *out) {
-    const DarwinSubSource *s = ctx;
-    if (offset > s->size || length > s->size - offset) return -LINUX_EIO;
-    return s->parent->read(s->parent->context, s->base + offset, length, out);
-}
-
-static void sleep_1ms(void) {
-    struct timespec ts = {.tv_sec = 0, .tv_nsec = 1000000};
-    nanosleep(&ts, NULL);
-}
-
 // The snapshot at WORKER_RESTORE_FD into the empty process: its memory, files and threads, and the
 // CPU it recorded, which the guest is shown and held to. Into *threads, the threads, the first one
 // first. NULL, or why not (before any other thread of the guest runs).
@@ -608,19 +591,11 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
         }
 
         // Peers wait until leader finishes restoring PROCESS_TABLE, TMPFS, and shared pipes/PTYs.
-        if (start->restore_member > 0) {
-            uint32_t lr = atomic_load_explicit(&coord->restore_leader_ready, memory_order_acquire);
-            unsigned waited_ms = 0;
-            while (lr == 0 && waited_ms < 15000) {
-                sleep_1ms();
-                ++waited_ms;
-                lr = atomic_load_explicit(&coord->restore_leader_ready, memory_order_acquire);
-            }
-            if (lr != 1) {
-                snapshot_session_source_release(sess_src);
-                free(sess_src);
-                return "session leader failed to restore";
-            }
+        if (start->restore_member > 0 &&
+            snapshot_coord_restore_wait_leader(coord, 15000, posix_snapshot_sleep_1ms) != 0) {
+            snapshot_session_source_release(sess_src);
+            free(sess_src);
+            return "session leader failed to restore";
         }
 
         if (start->restore_lazy) {
@@ -630,10 +605,7 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
                 posix_snapshot_lazy_host_init(lazy_host, &worker.memory, &worker.lazy_ops) < 0) {
                 if (lazy_host) posix_snapshot_lazy_host_destroy(lazy_host);
                 free(lazy); free(lazy_host);
-                if (start->restore_member == 0)
-                    atomic_store_explicit(&coord->restore_leader_ready, 2, memory_order_release);
-                else
-                    atomic_store_explicit(&coord->restore_go, 2, memory_order_release);
+                snapshot_coord_restore_signal_fail(coord, start->restore_member);
                 snapshot_session_source_release(sess_src);
                 free(sess_src);
                 return "cannot initialize lazy session snapshot pager";
@@ -651,8 +623,9 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
         }
 
         SnapshotSessionMemberSpan span = sess_src->member_span[start->restore_member];
-        DarwinSubSource sub = {.parent = &worker.lazy_source, .base = span.offset, .size = span.size};
-        SnapshotSource member_src = {.size = span.size, .read = darwin_sub_source_read, .context = &sub};
+        SnapshotSubSource sub;
+        SnapshotSource member_src;
+        snapshot_source_sub_init(&member_src, &sub, &worker.lazy_source, span.offset, span.size);
         darwin_guest_checkpoint_restore(&restore);
         restore.session = &sess_src->session;
         restore.share_file = posix_snapshot_share_file;
@@ -661,42 +634,21 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
         error = kernel_snapshot_restore_source(&restore, &member_src);
 
         if (error || !threads->count) {
-            if (start->restore_member == 0)
-                atomic_store_explicit(&coord->restore_leader_ready, 2, memory_order_release);
-            else
-                atomic_store_explicit(&coord->restore_go, 2, memory_order_release);
+            snapshot_coord_restore_signal_fail(coord, start->restore_member);
         } else if (start->restore_member == 0) {
-            atomic_store_explicit(&coord->restore_leader_ready, 1, memory_order_release);
-            atomic_fetch_add_explicit(&coord->restore_arrived, 1, memory_order_acq_rel);
-            unsigned waited_ms = 0;
-            while (atomic_load_explicit(&coord->restore_arrived, memory_order_acquire) < start->restore_member_count &&
-                   atomic_load_explicit(&coord->restore_go, memory_order_acquire) != 2 &&
-                   waited_ms < 15000) {
-                sleep_1ms();
-                ++waited_ms;
-            }
-            if (atomic_load_explicit(&coord->restore_arrived, memory_order_acquire) < start->restore_member_count ||
-                atomic_load_explicit(&coord->restore_go, memory_order_acquire) == 2) {
-                atomic_store_explicit(&coord->restore_go, 2, memory_order_release);
+            if (snapshot_coord_restore_leader_wait(coord, start->restore_member_count, 15000,
+                                                   posix_snapshot_sleep_1ms) != 0) {
                 error = -LINUX_EIO;
                 snprintf(restore.message, sizeof(restore.message), "a peer member failed to restore");
             } else {
                 kernel_snapshot_finish_session_tmpfs(restore.files);
                 posix_snapshot_release_shared_files(inst);
                 kernel_snapshot_restore_release(&restore);
-                atomic_store_explicit(&coord->restore_go, 1, memory_order_release);
+                snapshot_coord_restore_leader_go(coord);
             }
         } else {
             (void)kernel_ptable_set_host(inst->processes, darwin_guest_process()->pid, getpid(), 0);
-            atomic_fetch_add_explicit(&coord->restore_arrived, 1, memory_order_acq_rel);
-            uint32_t go = atomic_load_explicit(&coord->restore_go, memory_order_acquire);
-            unsigned waited_ms = 0;
-            while (go == 0 && waited_ms < 15000) {
-                sleep_1ms();
-                ++waited_ms;
-                go = atomic_load_explicit(&coord->restore_go, memory_order_acquire);
-            }
-            if (go != 1) {
+            if (snapshot_coord_restore_peer_wait(coord, 15000, posix_snapshot_sleep_1ms) != 0) {
                 error = -LINUX_EIO;
                 snprintf(restore.message, sizeof(restore.message), "session restore aborted");
             }

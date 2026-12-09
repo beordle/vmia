@@ -745,6 +745,10 @@ static int put_pages_tier(KernelSnapshotSave *save, SnapshotWriter *out, GuestRe
                                     snapshot_lazy_find_missing_ref(memory->lazy, address, &ref_chunk,
                                                                    &ref_url, &ref_etag);
             if (is_remote_missing && address == ref_chunk.start && (filter_tier < 0 || filter_tier == 2)) {
+                if (!run_cap_pages && run_pages) {
+                    snapshot_end(out);
+                    run_pages = 0;
+                }
                 uint32_t base_id = 0;
                 error = save_base_ref_intern(base_refs, out, ref_url, ref_etag ? ref_etag : "", &base_id);
                 if (!error) {
