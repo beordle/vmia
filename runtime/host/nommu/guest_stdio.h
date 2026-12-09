@@ -23,9 +23,10 @@
 struct KernelTask;
 
 typedef struct {
-    GuestFileDescription *input;     // the write end of standard input's pipe, NULL once closed
-    GuestFileDescription *output[2]; // the read ends of standard output's and error's
-    GuestFileDescription *console;   // or the terminal's master
+    GuestFileDescription *input;          // the write end of standard input's pipe, NULL once closed
+    GuestFileDescription *output[2];      // the read ends of standard output's and error's
+    GuestFileDescription *guest_inner[3]; // retained guest-side pipe ends so multi-process restore shares them
+    GuestFileDescription *console;        // or the terminal's master
 } WasmStdio;
 
 // Makes the pipes and installs their guest ends as descriptors 0, 1 and 2 of `table`. 0 or a

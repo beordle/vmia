@@ -227,5 +227,9 @@ HTTP Range 只能一次拉取文件里**物理连续**的字节。如果热页�
   2. 压缩块原子性：非 `RAW` 块遇部分 drop 先物化再裁。
   3. 单点生命周期：`mm_reset()`（含 `memory.stack`）由 `core/mm/mm.c` 统一驱动 `guest_memory_lazy_drop_all()`。
 - **跨宿主同步与新增能力**：Darwin / Linux / Win64 / Wasm 全部开启 `compress_blocks = 1`（64 KiB LZ4 块压缩）；ESP32 对齐 `GUEST_WINDOW_PAGE_LAZY` 快路径与 `mm_reset()`；`SNAPSHOT_THREAD` v2 序列化 `park.timeout_ns` 以精确保留 parked 相对超时剩余时长；`KERNEL_SNAPSHOT_FILE_PTY = 14`（`core/tty/pty.c`）支持 PTY master/replica 与 Wasm `-t` 控制台快照恢复；修复 macOS `kernel_rwlock_init`/`kernel_mutex_init` 在 `fork()` 后未清零导致的 `kernel_locks_after_fork()` 死锁（Rosetta `run` / eager `restore` / `--lazy` `restore` 后 `fork()` 全部实测通过）。
-- **多进程会话快照（`SNAPSHOT_SESSION`）**：`core/snapshot/session_format.c` 新增 `snapshot_session_read_source()`（流式跳过成员页载荷、不把整组镜像读入内存，支持 `--lazy` 按需缺页）；`KernelSnapshotRestore.shared_objects` 使跨进程的 `KERNEL_SNAPSHOT_FILE_PIPE` / `KERNEL_SNAPSHOT_FILE_PTY` 共享同一个 `KernelSharedFifo` / `KernelPty`；`worker/wasm_x86_64.c` 支持多进程（最多 `SNAPSHOT_SESSION_LIMIT = 16`）拍摄与 eager/`--lazy` 恢复（实测通过 `sh + sleep 4`、`4 进程 pipe 管道`、`-t PTY 前台子进程` 三组端到端迁移）。
-- **剩余已知快照限制**：AF_UNIX / FUSE 不支持快照；Darwin Rosetta / Linux 多进程快照尚需 supervisor 跨宿主进程冻结协调（目前 Win64 与 Wasm 已支持多进程 `SNAPSHOT_SESSION`）；Linux / Win64 / ESP32 为交叉编译验证（未在本机实跑）。
+- **多进程会话快照统一建模（`SNAPSHOT_SESSION`）**：
+  - `core/snapshot/session_format.c` 提供宿主无关的 `kernel_snapshot_session_save()`、`kernel_snapshot_session_restore()` 与 `snapshot_session_read_source()`（流式跳过成员页载荷，原生支持多进程 `--lazy` 按需缺页）；
+  - `core/snapshot/session_coord.h` 提供放入 `KernelInstanceShared` 的无指针多宿主进程协同状态机 `KernelSnapshotCoord`（冻结 / 采集 / commit-abort / 恢复 barrier），并通过 `Instance.hold_handle`/`fetch_handle` 传递成员镜像，无需额外自定义 IPC；
+  - `core/event/shared_pipe.c` 与 `core/tty/pty.c` 在多宿主进程恢复时直接通过 `KernelInstanceShared` 的 `inode` / PTY 槽号重连跨进程管道与 PTY；
+  - `worker/wasm_x86_64.c`（单宿主多进程）与 `host/darwin/` + `worker/darwin_x86_64.c`（多宿主进程）全部接入同一模型，实测通过 **Rosetta 2 进程 <-> Rosetta 2 进程**、**Rosetta 2 进程 -> Wasm 2 进程（`--lazy`）**、**Wasm 2 进程 -> Rosetta 2 进程（`--lazy`）** 全双向跨架构多进程迁移，以及 Wasm `4 进程 pipe 管道` 与 `-t PTY 前台子进程` 迁移。
+- **剩余已知快照限制**：AF_UNIX / FUSE 不支持快照；Linux 宿主侧接入 `KernelSnapshotCoord` 待后续补齐；Linux / Win64 / ESP32 为交叉编译验证（未在本机实跑）。

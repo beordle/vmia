@@ -2,6 +2,7 @@
 
 #include "core/linux_errno.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -72,6 +73,13 @@ int worker_start_encode(const WorkerStart *start, char **data, size_t *size) {
     pair(&out, "dns", start->dns);
     pair(&out, "remap", start->remap);
     pair(&out, "restore-url", start->restore_url);
+    char numbuf[32];
+    if (start->restore_member_count > 1) {
+        snprintf(numbuf, sizeof(numbuf), "%u", start->restore_member);
+        pair(&out, "restore-member", numbuf);
+        snprintf(numbuf, sizeof(numbuf), "%u", start->restore_member_count);
+        pair(&out, "restore-member-count", numbuf);
+    }
     pair(&out, "allow-setuid", start->allow_setuid ? "1" : NULL);
     pair(&out, "restore", start->restore ? "1" : NULL);
     pair(&out, "restore-lazy", start->restore_lazy ? "1" : NULL);
@@ -129,7 +137,17 @@ int worker_start_decode(const char *data, size_t size, WorkerStart *start) {
         else if (!strcmp(key, "dns")) error = once(&start->dns, value);
         else if (!strcmp(key, "remap")) error = once(&start->remap, value);
         else if (!strcmp(key, "restore-url")) error = once(&start->restore_url, value);
-        else if (!strcmp(key, "allow-setuid")) error = flag(&start->allow_setuid, value);
+        else if (!strcmp(key, "restore-member")) {
+            char *end = NULL;
+            unsigned long v = strtoul(value, &end, 10);
+            if (!*value || (end && *end) || v > UINT32_MAX) error = -LINUX_EINVAL;
+            else start->restore_member = (uint32_t)v;
+        } else if (!strcmp(key, "restore-member-count")) {
+            char *end = NULL;
+            unsigned long v = strtoul(value, &end, 10);
+            if (!*value || (end && *end) || v > UINT32_MAX) error = -LINUX_EINVAL;
+            else start->restore_member_count = (uint32_t)v;
+        } else if (!strcmp(key, "allow-setuid")) error = flag(&start->allow_setuid, value);
         else if (!strcmp(key, "restore")) error = flag(&start->restore, value);
         else if (!strcmp(key, "restore-lazy")) error = flag(&start->restore_lazy, value);
         else if (!strcmp(key, "ready")) error = flag(&start->ready, value);

@@ -40,6 +40,7 @@
 #include "core/instance/process_table.h"
 #include "core/event/wake.h"
 #include "core/tty/pty.h"
+#include "core/snapshot/session_coord.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -196,6 +197,8 @@ struct Instance {
     KernelSharedFifos *fifos;
     // Its pseudo-terminals (core/tty/pty.h).
     KernelPtyArea *ptys;
+    // Multi-host-process snapshot session coordinator (core/snapshot/session_coord.h).
+    KernelSnapshotCoord *snapshot_coord;
     // This process's view of the instance's perf events (core/perf/perf.h).
     KernelPerf *perf;
     const KernelFifoInodeOps *fifo_inodes;
@@ -281,6 +284,7 @@ typedef struct {
     KernelPerfShared perf; // transient: a snapshot refuses while it holds an event
     KernelCodeShare code_share; // host state too: the engine's shared translations (core/instance/code_share.h)
     KernelSysvArea sysv;        // System V IPC (core/ipc/sysvipc.h)
+    KernelSnapshotCoord snapshot_coord; // transient: multi-host-process checkpoint/restore coordinator
     // Transient, and last: see above.
     KernelChannelPayloads payloads;
     // Last so a Windows instance can commit everything before the pipe buffers at startup.

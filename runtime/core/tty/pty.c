@@ -927,6 +927,27 @@ static int pty_snapshot_restore(KernelSnapshotRestore *restore, uint32_t version
         lock(instance);
         KernelPty *pty = &area->ptys[h.number];
         int conflict = pty->used != 0;
+        if (conflict && restore->session && !restore->shared_objects && !h.master) {
+            // Multi-host-process session restore: another worker already created this PTY slot.
+            unlock(instance);
+            free(line_buf);
+            if (master_file) {
+                kernel_object_put(instance->objects, master_id);
+                free(master_file);
+            }
+            free(kept);
+            KernelObjectId rep_id;
+            PtyFile *rep_file;
+            int rerr = new_end(instance, h.flags, &rep_id, &rep_file);
+            if (rerr) return rerr;
+            lock(instance);
+            ++area->ptys[h.number].replicas;
+            area->ptys[h.number].replica_opened = 1;
+            install_end(area, rep_id, h.number, 0, h.flags);
+            unlock(instance);
+            *out = bind_file(rep_file, instance, rep_id, h.number, 0);
+            return 0;
+        }
         if (!conflict) {
             pty->used = 1;
             pty->locked = h.locked;

@@ -34,6 +34,7 @@
 // a version of its own beside its kind id (KERNEL_SNAPSHOT_KIND).
 
 #include "abi/isa_policy.h"
+#include "core/snapshot/session_coord.h"
 #include "core/fd/files.h"
 #include "core/mm/mm.h"
 #include "core/task/task.h"
@@ -139,7 +140,6 @@ uint16_t snapshot_get_u16(SnapshotReader *reader);
 uint32_t snapshot_get_u32(SnapshotReader *reader);
 uint64_t snapshot_get_u64(SnapshotReader *reader);
 
-enum { SNAPSHOT_SESSION_LIMIT = 16, SNAPSHOT_SESSION_OBJECT_LIMIT = 512 };
 enum { SNAPSHOT_OBJECT_PIPE = 19 }; // a pipe's queued bytes, referenced by its open ends
 typedef enum {
     SNAPSHOT_STANDALONE, SNAPSHOT_SESSION_LEADER, SNAPSHOT_SESSION_PEER,
@@ -189,6 +189,42 @@ struct SnapshotSource;
 // a negative Linux errno.
 int snapshot_session_read_source(const struct SnapshotSource *source, SnapshotSessionSource *out);
 void snapshot_session_source_release(SnapshotSessionSource *out);
+
+struct KernelSnapshotRestore;
+struct KernelSnapshotObject;
+
+// Unified multi-process snapshot session save (core/snapshot/session_format.c): every host
+// supplies only how it captures one member process into a SnapshotBuffer.
+typedef struct KernelSnapshotSessionSaveOps {
+    int (*capture_member)(void *host, unsigned index, uint32_t pid, SnapshotMemberRole role,
+                          SnapshotBuffer *out_buf, char *err_msg, size_t err_cap);
+} KernelSnapshotSessionSaveOps;
+
+// Saves 1..SNAPSHOT_SESSION_LIMIT processes (SNAPSHOT_STANDALONE if count == 1, else
+// SNAPSHOT_SESSION) and emits the complete VMIASNAP stream via emit(emit_ctx, data, size).
+int kernel_snapshot_session_save(int (*emit)(void *context, const void *data, size_t size), void *emit_ctx,
+                                 const uint32_t *pids, unsigned count,
+                                 const KernelSnapshotSessionSaveOps *ops, void *host,
+                                 char *err_msg, size_t err_cap);
+
+// Unified multi-process snapshot session restore (eager or --lazy): works identically for
+// standalone snapshots and multi-process SNAPSHOT_SESSION streams.
+typedef struct KernelSnapshotSessionRestoreOps {
+    int (*prepare_member)(void *host, unsigned index, uint32_t pid, int is_leader,
+                          const struct SnapshotSource *parent_source, uint64_t member_offset,
+                          struct KernelSnapshotRestore *restore_out, char *err_msg, size_t err_cap);
+    int (*finish_member)(void *host, unsigned index, uint32_t pid, int is_leader,
+                         struct KernelSnapshotRestore *restore, char *err_msg, size_t err_cap);
+    // Optional: called once after all members restored, before shared_objects & tmpfs staging drop.
+    void (*after_all)(void *host, struct KernelSnapshotObject **shared_objects);
+    // Optional: custom cross-process description sharing (multi-host-process hosts).
+    // When NULL, core manages an in-process GuestFileDescription* sharing table automatically.
+    int (*share_file)(struct KernelSnapshotRestore *restore, unsigned id, GuestFileDescription **file);
+} KernelSnapshotSessionRestoreOps;
+
+int kernel_snapshot_session_restore(const struct SnapshotSource *source,
+                                    const KernelSnapshotSessionRestoreOps *ops, void *host,
+                                    char *err_msg, size_t err_cap);
 // The leader drops staging references after every member has imported its tmpfs files and mappings.
 void kernel_snapshot_finish_session_tmpfs(const KernelFiles *files);
 void snapshot_get_bytes(SnapshotReader *reader, void *out, size_t size);
@@ -461,6 +497,7 @@ struct KernelSnapshotRestore {
     // released once via kernel_snapshot_objects_release() after every member has restored.
     struct KernelSnapshotObject *objects;
     struct KernelSnapshotObject **shared_objects;
+    void *session_share_ctx; // internal to kernel_snapshot_session_restore
     char message[256]; // why the restore failed
 };
 

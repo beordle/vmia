@@ -19,6 +19,9 @@
 #include "worker_start.h"
 #include "host/posix/control.h"
 #include "host/posix/detach.h"
+#include "host/posix/snapshot_lazy.h"
+#include "core/snapshot/http_source.h"
+#include "core/snapshot/snapshot.h"
 
 #include "host/posix/errno_map.h"
 #include "core/instance/control.h"
@@ -196,19 +199,72 @@ static int is_http_url(const char *s) {
 // *size: its program `argv`, environment `env` and identity `user`, or the snapshot's process
 // (`restore`); the rest, the instance's. The `first` member publishes the instance's ports. 0, E2BIG
 // or ENOMEM.
-static int member_record(const RunSpec *spec, RunStrings argv, RunStrings env, const char *cwd, const char *user,
-                         bool first, bool restore, bool ready, char **record, size_t *size) {
+static int member_record_ex(const RunSpec *spec, RunStrings argv, RunStrings env, const char *cwd, const char *user,
+                            bool first, bool restore, bool ready, uint32_t restore_member, uint32_t restore_member_count,
+                            char **record, size_t *size) {
     char *remap = NULL;
     if (restore && run_spec_remap(spec, &remap)) return ENOMEM;
     WorkerStart start = {.argv = argv, .env = env, .cwd = cwd, .user = user, .restore = restore,
                          .restore_lazy = restore && spec->restore_lazy,
                          .restore_url = (restore && is_http_url(spec->restore)) ? spec->restore : NULL,
+                         .restore_member = restore_member,
+                         .restore_member_count = restore_member_count,
                          .remap = remap, .ready = ready};
     worker_start_of_instance(spec, &start);
     if (first) start.publish = spec->publish;
     int error = worker_start_encode(&start, record, size);
     free(remap);
     return !error ? 0 : error == -LINUX_E2BIG ? E2BIG : ENOMEM;
+}
+
+static int member_record(const RunSpec *spec, RunStrings argv, RunStrings env, const char *cwd, const char *user,
+                         bool first, bool restore, bool ready, char **record, size_t *size) {
+    return member_record_ex(spec, argv, env, cwd, user, first, restore, ready, 0, 0, record, size);
+}
+
+static unsigned probe_restore_members(const RunSpec *spec, int image_fd) {
+    if (!spec->restore) return 1;
+    SnapshotSessionSource *sess = calloc(1, sizeof(*sess));
+    if (!sess) return 1;
+    unsigned members = 1;
+    if (image_fd >= 0) {
+        PosixSnapshotFileSource fsrc;
+        SnapshotSource src;
+        if (!posix_snapshot_source_file_init(&src, &fsrc, image_fd) &&
+            snapshot_session_read_source(&src, sess) == 1 && sess->session.members > 1) {
+            members = sess->session.members;
+        }
+    } else if (is_http_url(spec->restore)) {
+        SnapshotHttpSource *hsrc = calloc(1, sizeof(*hsrc));
+        SnapshotSource src;
+        int allow_http = strncmp(spec->restore, "http://", 7) == 0;
+        if (hsrc && !snapshot_source_http_init(&src, hsrc, NULL, spec->restore, allow_http)) {
+            if (snapshot_session_read_source(&src, sess) == 1 && sess->session.members > 1)
+                members = sess->session.members;
+            snapshot_source_http_destroy(hsrc);
+        }
+        free(hsrc);
+    }
+    snapshot_session_source_release(sess);
+    free(sess);
+    return members;
+}
+
+typedef struct {
+    const char *control;
+    char *record;
+    size_t size;
+    int streams[3];
+    InstanceCheckpoint checkpoint;
+} RestorePeerArg;
+
+static void *run_restore_peer(void *opaque) {
+    RestorePeerArg *arg = opaque;
+    int32_t status = 0;
+    (void)instance_member(arg->control, arg->record, arg->size, arg->streams, &arg->checkpoint, -1, &status);
+    free(arg->record);
+    free(arg);
+    return NULL;
 }
 
 // ---- The control channel of an instance with a name -------------------------------------------------
@@ -584,14 +640,28 @@ int instance_run(const RunSpec *spec) {
     int serving = 0;
     PrivateInstance own = {.supervisor = -1};
 
+    unsigned restore_members = 1;
     if (spec->restore && !is_http_url(spec->restore)) {
         if ((image = open(spec->restore, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) < 0) {
             fail("cannot open the snapshot %s: %s", spec->restore, strerror(errno));
             goto done;
         }
         member.restore = image;
+        restore_members = probe_restore_members(spec, image);
     } else if (spec->restore && is_http_url(spec->restore)) {
         member.restore_remote = 1;
+        restore_members = probe_restore_members(spec, -1);
+    }
+    if (restore_members > 1) {
+        free(record);
+        record = NULL;
+        size = 0;
+        RunStrings no_env = {0};
+        if ((error = member_record_ex(spec, spec->argv, no_env, spec->cwd, spec->user, true, true, spec->detach,
+                                      0, restore_members, &record, &size))) {
+            fail("cannot encode session restore record");
+            goto done;
+        }
     }
     if (spec->name && instance_host.snapshot) {
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, gate) || socketpair(AF_UNIX, SOCK_STREAM, 0, stream)) {
@@ -635,10 +705,37 @@ int instance_run(const RunSpec *spec) {
         fail("cannot give the guest a terminal: %s", strerror(error));
         goto done;
     }
+    pthread_t peer_threads[SNAPSHOT_SESSION_LIMIT];
+    unsigned peer_thread_count = 0;
+    if (restore_members > 1) {
+        RunStrings no_env = {0};
+        for (unsigned i = 1; i < restore_members; ++i) {
+            RestorePeerArg *arg = calloc(1, sizeof(*arg));
+            if (!arg) continue;
+            if (member_record_ex(spec, spec->argv, no_env, spec->cwd, spec->user, false, true, false,
+                                 i, restore_members, &arg->record, &arg->size)) {
+                free(arg);
+                continue;
+            }
+            arg->control = own.control;
+            for (int s = 0; s < 3; ++s) arg->streams[s] = streams[s];
+            arg->checkpoint = (InstanceCheckpoint){
+                .restore = member.restore, .restore_remote = member.restore_remote,
+                .stream = -1, .worker_gate = -1, .launcher_gate = -1,
+            };
+            if (!pthread_create(&peer_threads[peer_thread_count], NULL, run_restore_peer, arg)) {
+                ++peer_thread_count;
+            } else {
+                free(arg->record);
+                free(arg);
+            }
+        }
+    }
     int32_t ended;
     status = instance_member(own.control, record, size, streams, spec->restore || channel.checkpoint ? &member : NULL,
                              posix_detach_end(), &ended);
     if (!status) status = kernel_control_shell_status(ended);
+    for (unsigned i = 0; i < peer_thread_count; ++i) pthread_join(peer_threads[i], NULL);
     terminal_end(&terminal);
 
 done:

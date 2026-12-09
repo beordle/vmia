@@ -15,6 +15,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 enum { WORKER_START_BYTES = 1 << 20 };
 
@@ -32,6 +33,9 @@ typedef struct {
     const char *remap;
     // Optional http:// or https:// URL when restoring directly from COS/S3 instead of a local fd.
     const char *restore_url;
+    // Multi-process SNAPSHOT_SESSION restore: member index (0 = leader, 1..N-1 = peer) and total
+    // member count (0 or 1 for a standalone snapshot).
+    uint32_t restore_member, restore_member_count;
     bool allow_setuid, restore, restore_lazy;
     // The worker says, once, that its program is about to run or its snapshot to resume
     // (`vmia run -d`, core/instance/launch.h), where its host gave it the means to.
