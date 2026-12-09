@@ -118,6 +118,7 @@ enum {
     GLOBAL_TEXT_INPUT_V3 = 10,
     GLOBAL_POINTER_CONSTRAINTS = 11,
     GLOBAL_RELATIVE_POINTER = 12,
+    GLOBAL_DMABUF = 13,
 };
 
 typedef enum {
@@ -157,6 +158,8 @@ typedef enum {
     OBJ_POINTER_CONSTRAINT,
     OBJ_RELATIVE_POINTER_MGR,
     OBJ_RELATIVE_POINTER,
+    OBJ_DMABUF,
+    OBJ_DMABUF_PARAMS,
 } WlObjKind;
 
 typedef struct WlClient WlClient;
@@ -170,13 +173,20 @@ typedef struct {
 
 typedef struct {
     WlShmPool *pool;
+    uint32_t gpu_resource; // non-zero for zwp_linux_dmabuf_v1 zero-copy GPU textures
     int32_t offset;
     int32_t width;
     int32_t height;
     int32_t stride;
-    uint32_t format; // 0 = ARGB8888, 1 = XRGB8888
+    uint32_t format; // wl_shm: 0=ARGB8888, 1=XRGB8888; dmabuf: DRM fourcc
     uint32_t obj_id;
 } WlBuffer;
+
+typedef struct {
+    uint32_t gpu_resource;
+    int32_t stride;
+    int32_t offset;
+} WlDmabufParams;
 
 typedef struct {
     int32_t x, y, width, height;
@@ -519,6 +529,8 @@ static void obj_destroy_data(WlClient *c, WlObject *o) {
     } else if (o->kind == OBJ_BUFFER) {
         WlBuffer *b = o->data;
         if (b) { shm_pool_unref(c->comp, b->pool); free(b); }
+    } else if (o->kind == OBJ_DMABUF_PARAMS) {
+        free(o->data);
     } else if (o->kind == OBJ_SURFACE) {
         WlSurface *s = o->data;
         if (s) {
@@ -716,6 +728,7 @@ static void send_registry_globals(WlClient *c, uint32_t reg_id) {
         {GLOBAL_TEXT_INPUT_V3, "zwp_text_input_manager_v3",     1},
         {GLOBAL_POINTER_CONSTRAINTS, "zwp_pointer_constraints_v1", 1},
         {GLOBAL_RELATIVE_POINTER, "zwp_relative_pointer_manager_v1", 1},
+        {GLOBAL_DMABUF,        "zwp_linux_dmabuf_v1",           3},
     };
     for (size_t i = 0; i < sizeof(globals) / sizeof(globals[0]); ++i) {
         WlMsg m;
@@ -896,13 +909,16 @@ static void surface_commit(WlClient *c, WlSurface *s) {
             }
             int32_t scale = s->buffer_scale > 0 ? s->buffer_scale : 1;
             WlRect region;
+            int is_gpu_buf = buf->gpu_resource != 0;
+            int valid_shm = !is_gpu_buf && pool && pool->mapped &&
+                buf->stride >= (int64_t)buf->width * 4 &&
+                buf->offset >= 0 && (size_t)buf->offset <= pool->size &&
+                (size_t)buf->height <= (pool->size - (size_t)buf->offset) / (size_t)buf->stride;
             // A client may commit a cursor buffer before assigning its cursor role.
             if (target && root && !root->minimized && (child_window || target->xdg_toplevel_id || target->xdg_popup_id) &&
                 (!(child_window || target->is_popup) || popup.parent_id) &&
-                !s->is_cursor && !target->is_cursor && pool && pool->mapped &&
-                buf->width > 0 && buf->height > 0 && buf->stride >= (int64_t)buf->width * 4 &&
-                buf->offset >= 0 && (size_t)buf->offset <= pool->size &&
-                (size_t)buf->height <= (pool->size - (size_t)buf->offset) / (size_t)buf->stride &&
+                !s->is_cursor && !target->is_cursor &&
+                buf->width > 0 && buf->height > 0 && (is_gpu_buf || valid_shm) &&
                 surface_buffer_region(s, buf, scale, &region)) {
                 int32_t logical_w = s->vp_dst_w > 0 ? s->vp_dst_w : region.width / scale;
                 int32_t logical_h = s->vp_dst_h > 0 ? s->vp_dst_h : region.height / scale;
@@ -941,7 +957,13 @@ static void surface_commit(WlClient *c, WlSurface *s) {
                     s->height = logical_h;
                     c->comp->hal.win_set_content_size(c->comp->hal.ctx, s->win_id, logical_w, logical_h);
                 }
-                if (target->has_window && c->comp->hal.win_present_argb) {
+                if (target->has_window && is_gpu_buf && c->comp->hal.win_present_gpu) {
+                    if (target == s || (logical_w >= target->width / 2 && logical_h >= target->height / 2)) {
+                        int has_alpha = (buf->format == 0x34325241u || buf->format == 0x34324241u); // ARGB8888 / ABGR8888
+                        c->comp->hal.win_present_gpu(c->comp->hal.ctx, target->win_id, buf->gpu_resource,
+                                                     region.width, region.height, scale, has_alpha);
+                    }
+                } else if (target->has_window && !is_gpu_buf && c->comp->hal.win_present_argb) {
                     if (target == s || (logical_w >= target->width / 2 && logical_h >= target->height / 2)) {
                         size_t first = (size_t)buf->offset + (size_t)region.y * (size_t)buf->stride;
                         const WaylandIo *io = &c->comp->io;
@@ -1127,6 +1149,17 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                 obj_add(c, new_id, OBJ_VIEWPORTER, ver, NULL);
             } else if (!strcmp(iface, "zwp_text_input_manager_v3")) {
                 obj_add(c, new_id, OBJ_TEXT_INPUT_MGR_V3, ver, NULL);
+            } else if (!strcmp(iface, "zwp_linux_dmabuf_v1")) {
+                obj_add(c, new_id, OBJ_DMABUF, ver, NULL);
+                static const uint32_t fmts[] = {0x34325241u, 0x34325841u, 0x34324241u, 0x34324258u}; // ARGB/XRGB/ABGR/XBGR
+                for (size_t fi = 0; fi < sizeof(fmts) / sizeof(fmts[0]); ++fi) {
+                    WlMsg m;
+                    msg_begin(&m, new_id, 0); msg_u32(&m, fmts[fi]); client_send(c, &m); // format
+                    if (ver >= 3) {
+                        msg_begin(&m, new_id, 1); msg_u32(&m, fmts[fi]); msg_u32(&m, 0); msg_u32(&m, 0);
+                        client_send(c, &m); // modifier (LINEAR = 0)
+                    }
+                }
             } else if (name == GLOBAL_POINTER_CONSTRAINTS && ver == 1 &&
                        !strcmp(iface, "zwp_pointer_constraints_v1")) {
                 obj_add(c, new_id, OBJ_POINTER_CONSTRAINTS, 1, NULL);
@@ -1159,6 +1192,54 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
     case OBJ_REGION:
         if (opcode == 0) obj_remove(c, obj_id, 1);
         break;
+
+    case OBJ_DMABUF:
+        if (opcode == 0) { // destroy
+            obj_remove(c, obj_id, 1);
+        } else if (opcode == 1) { // create_params(new_id)
+            uint32_t pid;
+            if (rd_u32(&r, &pid) == 0) {
+                WlDmabufParams *p = calloc(1, sizeof(*p));
+                if (p) obj_add(c, pid, OBJ_DMABUF_PARAMS, o->version, p);
+            }
+        }
+        break;
+
+    case OBJ_DMABUF_PARAMS: {
+        WlDmabufParams *p = o->data;
+        if (opcode == 0) { // destroy
+            obj_remove(c, obj_id, 1);
+        } else if (opcode == 1) { // add(fd, uint plane_idx, uint offset, uint stride, uint mod_hi, uint mod_lo)
+            uint32_t plane_idx, offset, stride, mod_hi, mod_lo;
+            int64_t fd = client_pop_fd(c);
+            if (rd_u32(&r, &plane_idx) == 0 && rd_u32(&r, &offset) == 0 && rd_u32(&r, &stride) == 0 &&
+                rd_u32(&r, &mod_hi) == 0 && rd_u32(&r, &mod_lo) == 0 && fd >= 0 && p && plane_idx == 0) {
+                const WaylandIo *io = &c->comp->io;
+                if (io->dmabuf_resource) p->gpu_resource = io->dmabuf_resource(io->ctx, fd);
+                p->offset = (int32_t)offset;
+                p->stride = (int32_t)stride;
+            }
+            if (fd >= 0) c->comp->io.close(c->comp->io.ctx, fd);
+        } else if (opcode == 3) { // create_immed(new_id buffer_id, int width, int height, uint format, uint flags)
+            uint32_t bid, fmt, flags;
+            int32_t w, h;
+            if (p && rd_u32(&r, &bid) == 0 && rd_i32(&r, &w) == 0 && rd_i32(&r, &h) == 0 &&
+                rd_u32(&r, &fmt) == 0 && rd_u32(&r, &flags) == 0 && w > 0 && h > 0 && p->gpu_resource) {
+                WlBuffer *buf = calloc(1, sizeof(*buf));
+                if (buf) {
+                    buf->gpu_resource = p->gpu_resource;
+                    buf->width = w;
+                    buf->height = h;
+                    buf->stride = p->stride ? p->stride : w * 4;
+                    buf->offset = p->offset;
+                    buf->format = fmt;
+                    buf->obj_id = bid;
+                    obj_add(c, bid, OBJ_BUFFER, 1, buf);
+                }
+            }
+        }
+        break;
+    }
 
     case OBJ_SHM:
         if (opcode == 0) { // create_pool(new_id, fd, int size)
