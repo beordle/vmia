@@ -3,6 +3,7 @@
 #include "unix.h"
 #include "../linux_errno.h"
 #include "core/fd/fd_events.h"
+#include "core/fd/fd_table.h"
 #include "core/instance/object.h"
 #include "../guest.h"
 #include "core/task/sys_cred.h"
@@ -186,7 +187,8 @@ static void drop_right(Op *op, uint32_t index) {
         area->free_right = index;
     } else {
         if (description_right(&record->right)) drop_description_right(op, &record->right);
-        if (record->right.kind == KERNEL_UNIX_RIGHT_HANDLE) { // the broker's copy goes once the lock is released (end)
+        if (record->right.kind == KERNEL_UNIX_RIGHT_HANDLE ||
+            record->right.kind == KERNEL_UNIX_RIGHT_LOCAL_DESC) { // the hold goes once the lock is released (end)
             record->next = area->release;
             area->release = index;
         } else {
@@ -905,8 +907,9 @@ static void take_rights(Op *op, KernelUnixMessage *message, int peek, KernelUnix
                 --area->endpoint_rights;
                 record->next = area->free_right;
                 area->free_right = right;
-            } else if (fits && record->right.kind == KERNEL_UNIX_RIGHT_HANDLE) {
-                // A broker hold: the caller fetches and lets go of it; its description's receipt
+            } else if (fits && (record->right.kind == KERNEL_UNIX_RIGHT_HANDLE ||
+                                record->right.kind == KERNEL_UNIX_RIGHT_LOCAL_DESC)) {
+                // A broker/local hold: the caller fetches and lets go of it; its description's receipt
                 // stands in for the queue's reference.
                 KernelUnixUser *user = user_of(area, record->uid, 0);
                 if (user && user->inflight) --user->inflight;
@@ -1023,4 +1026,6 @@ void kernel_unix_right_drop(KernelUnix *view, const KernelUnixRight *right, int 
         view->reap_descriptions(view->context, 1u << right->kind);
     if (right->kind == KERNEL_UNIX_RIGHT_HANDLE && !hold_taken && view->release_hold)
         view->release_hold(view->context, right->hold);
+    else if (right->kind == KERNEL_UNIX_RIGHT_LOCAL_DESC && !hold_taken)
+        guest_file_release((GuestFileDescription *)(uintptr_t)right->hold);
 }

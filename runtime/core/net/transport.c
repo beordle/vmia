@@ -5,6 +5,7 @@
 #include "../linux_errno.h"
 #include "core/fd/fasync.h"
 #include "core/fd/fd_events.h"
+#include "core/fd/fd_table.h"
 #include "core/instance/object.h"
 
 #include <string.h>
@@ -44,18 +45,21 @@ void kernel_transport_end(KernelTransportOp *op) {
     kernel_ptable_unlock_word(&area->lock);
     while (releasing) {
         int64_t hold = -1;
+        uint8_t kind = 0;
         kernel_ptable_lock_word(op->view->table, &area->lock);
         uint32_t index = area->release;
         if (index) {
             KernelUnixRightRecord *record = &area->rights[index - 1];
             area->release = record->next;
             hold = record->right.hold;
+            kind = record->right.kind;
             record->next = area->free_right;
             area->free_right = index;
         }
         kernel_ptable_unlock_word(&area->lock);
         if (!index) break;
-        if (op->view->release_hold) op->view->release_hold(op->view->context, hold);
+        if (kind == KERNEL_UNIX_RIGHT_LOCAL_DESC) guest_file_release((GuestFileDescription *)(uintptr_t)hold);
+        else if (op->view->release_hold) op->view->release_hold(op->view->context, hold);
     }
     if (op->retired_rights && op->view->reap_descriptions)
         op->view->reap_descriptions(op->view->context, op->retired_rights);
