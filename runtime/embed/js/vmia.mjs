@@ -159,6 +159,7 @@ export class Vmia {
   #size = null; // the terminal's size, when it changed before the instance started
   #snapshotSize = 0n;
   #snapshotRead = null; // (offset: bigint, length: number, dst: Uint8Array) => number (0 or -errno)
+  #asyncSnapshot = null; // cooperative async range cache for pages without COOP/COEP / SharedArrayBuffer
   #imageRead = null;    // (offset: bigint, length: number, dst: Uint8Array) => number (0 or -errno)
 
   constructor(output) {
@@ -185,12 +186,162 @@ export class Vmia {
   snapshotSource(size, readRange) {
     this.#snapshotSize = BigInt(size);
     this.#snapshotRead = readRange;
+    this.#asyncSnapshot = null;
+  }
+
+  // Registers an asynchronous random-access snapshot source (`async (offset, length) => Uint8Array`)
+  // that requires NO SharedArrayBuffer / Atomics.wait / COOP-COEP headers. Metadata and section
+  // headers are primed asynchronously before vmia_main(); runtime lazy faults cooperatively yield
+  // INSTANCE_STEP_WAIT until the async Range fetch resolves, then resume via vmia_lazy_resume().
+  snapshotSourceAsync(size, asyncReadRange, options = {}) {
+    const total = Number(size);
+    const blockSize = Math.max(4096, options.blockSize ?? 4096);
+    const headBytes = Math.min(total, Math.max(blockSize, options.headBytes ?? (256 * 1024)));
+    this.#snapshotSize = BigInt(total);
+    this.#snapshotRead = null;
+    this.#asyncSnapshot = {
+      size: total,
+      readRange: asyncReadRange,
+      blockSize,
+      headBytes,
+      blocks: new Map(),   // blockIdx -> Uint8Array (up to blockSize)
+      inflight: new Map(), // blockIdx -> Promise<void>
+      error: null,
+      suspends: 0,
+    };
+  }
+
+  asyncSnapshotStats() {
+    if (!this.#asyncSnapshot) return {suspends: 0, cachedBlocks: 0};
+    return {suspends: this.#asyncSnapshot.suspends, cachedBlocks: this.#asyncSnapshot.blocks.size};
+  }
+
+  async #fetchAsyncBlocks(firstBlk, lastBlk) {
+    const s = this.#asyncSnapshot;
+    const missing = [];
+    for (let b = firstBlk; b <= lastBlk; ++b) {
+      if (!s.blocks.has(b) && !s.inflight.has(b)) missing.push(b);
+    }
+    if (missing.length) {
+      const start = missing[0] * s.blockSize;
+      const end = Math.min(s.size, (missing[missing.length - 1] + 1) * s.blockSize);
+      const p = Promise.resolve(s.readRange(start, end - start)).then(raw => {
+        const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+        if (bytes.length < end - start) throw new Error(`short async snapshot read (${bytes.length}/${end - start})`);
+        for (let b = missing[0]; b <= missing[missing.length - 1]; ++b) {
+          const bOff = b * s.blockSize - start;
+          const bLen = Math.min(s.blockSize, end - b * s.blockSize);
+          s.blocks.set(b, bytes.slice(bOff, bOff + bLen));
+        }
+      }, err => {
+        s.error = err;
+      }).finally(() => {
+        for (const b of missing) s.inflight.delete(b);
+        if (this.#exports.vmia_lazy_resume) this.#exports.vmia_lazy_resume();
+        this.#poke();
+      });
+      for (const b of missing) s.inflight.set(b, p);
+    }
+    const waits = [];
+    for (let b = firstBlk; b <= lastBlk; ++b) {
+      const p = s.inflight.get(b);
+      if (p) waits.push(p);
+    }
+    if (waits.length) await Promise.all(waits);
+    if (s.error) throw s.error;
+  }
+
+  #readAsyncCached(off, len, dst) {
+    const s = this.#asyncSnapshot;
+    const firstBlk = Math.floor(off / s.blockSize);
+    const lastBlk = Math.floor((off + len - 1) / s.blockSize);
+    for (let b = firstBlk; b <= lastBlk; ++b) {
+      if (!s.blocks.has(b)) return false;
+    }
+    let done = 0;
+    while (done < len) {
+      const pos = off + done;
+      const b = Math.floor(pos / s.blockSize);
+      const bOff = pos - b * s.blockSize;
+      const blk = s.blocks.get(b);
+      const take = Math.min(len - done, blk.length - bOff);
+      dst.set(blk.subarray(bOff, bOff + take), done);
+      done += take;
+    }
+    return true;
+  }
+
+  async #ensureAsyncRange(off, len) {
+    const s = this.#asyncSnapshot;
+    if (!len || off >= s.size) return;
+    const end = Math.min(s.size, off + len);
+    const firstBlk = Math.floor(off / s.blockSize);
+    const lastBlk = Math.floor((end - 1) / s.blockSize);
+    await this.#fetchAsyncBlocks(firstBlk, lastBlk);
+  }
+
+  async #primeAsyncSections(base, limit) {
+    const hdr = new Uint8Array(16);
+    const view = new DataView(hdr.buffer);
+    let pos = base + 16; // skip 16-byte VMIASNAP magic header
+    while (pos + 16 <= limit) {
+      await this.#ensureAsyncRange(pos, 4096);
+      this.#readAsyncCached(pos, 16, hdr);
+      const type = view.getUint32(0, true);
+      const length = Number(view.getBigUint64(8, true));
+      pos += 16;
+      if (pos + length > limit) break;
+      if (type === 0) break; // SNAPSHOT_END
+      if (type === 5 || type === 22) {
+        // SNAPSHOT_PAGES / SNAPSHOT_PAGES_COMPRESSED: prime only the 16-byte page header, skip cold payload.
+        await this.#ensureAsyncRange(pos, Math.min(length, 16));
+      } else if (type === 16) {
+        // SNAPSHOT_SESSION_MEMBER: prime member prefix + scan nested VMIASNAP headers.
+        await this.#ensureAsyncRange(pos, Math.min(length, 64));
+        const probe = new Uint8Array(Math.min(length, 64));
+        this.#readAsyncCached(pos, probe.length, probe);
+        // Locate nested "VMIASNAP" magic inside the member record if present.
+        let nested = -1;
+        for (let i = 0; i + 8 <= probe.length; ++i) {
+          if (probe[i] === 0x56 && probe[i + 1] === 0x4d && probe[i + 2] === 0x49 && probe[i + 3] === 0x41 &&
+              probe[i + 4] === 0x53 && probe[i + 5] === 0x4e && probe[i + 6] === 0x41 && probe[i + 7] === 0x50) {
+            nested = i;
+            break;
+          }
+        }
+        if (nested >= 0) await this.#primeAsyncSections(pos + nested, pos + length);
+        else await this.#ensureAsyncRange(pos, length);
+      } else {
+        await this.#ensureAsyncRange(pos, length);
+      }
+      pos += length;
+    }
+  }
+
+  async #primeAsyncSnapshot() {
+    const s = this.#asyncSnapshot;
+    if (!s || !s.size) return;
+    await this.#ensureAsyncRange(0, s.headBytes);
+    await this.#primeAsyncSections(0, s.size);
   }
 
   #onSnapshotRead(offset, length, dstPtr) {
+    const len = length >>> 0;
+    const dst = this.#bytes().subarray(dstPtr >>> 0, (dstPtr >>> 0) + len);
+    if (this.#asyncSnapshot) {
+      const s = this.#asyncSnapshot;
+      if (s.error) return -5; // -EIO
+      const off = Number(offset);
+      if (len === 0) return 0;
+      if (this.#readAsyncCached(off, len, dst)) return 0;
+      const firstBlk = Math.floor(off / s.blockSize);
+      const lastBlk = Math.floor((off + len - 1) / s.blockSize);
+      s.suspends++;
+      void this.#fetchAsyncBlocks(firstBlk, lastBlk).catch(() => {});
+      return -11; // -LINUX_EAGAIN -> cooperative INSTANCE_STEP_WAIT
+    }
     if (!this.#snapshotRead) return -5; // -EIO
-    const dst = this.#bytes().subarray(dstPtr >>> 0, (dstPtr >>> 0) + (length >>> 0));
-    return this.#snapshotRead(offset, length >>> 0, dst) | 0;
+    return this.#snapshotRead(offset, len, dst) | 0;
   }
 
   // Registers a lazy ELFROOT3 rootfs image backed by random-access reads (e.g. COS HTTP 206 Range).
@@ -543,6 +694,10 @@ export class Vmia {
       words = ['vmia', args[0], '-t', '--tty-size', `${cols}x${rows}`, ...args.slice(1)];
     } else if (!options.stdin) {
       this.#inputEnded = true;
+    }
+    if (this.#asyncSnapshot) {
+      if (this.#exports.vmia_snapshot_head_cap) this.#exports.vmia_snapshot_head_cap(this.#asyncSnapshot.headBytes);
+      await this.#primeAsyncSnapshot();
     }
     const argv = this.#exports.vmia_alloc(4 * words.length + 4);
     words.forEach((word, i) => this.#view().setUint32(argv + 4 * i, this.#string(word), true));
