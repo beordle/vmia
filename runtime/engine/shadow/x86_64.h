@@ -223,10 +223,14 @@ typedef struct {
     // Returns 0, or -1 when the host could not (Linux: the map count limit).
     int (*protect_page)(void *context, uint64_t page, int writable);
     // Optional (--debug shadow-hybrid): toggles host PROT_EXEC on one baseline-verified read-only
-    // guest 4 KiB page (PROT_READ|PROT_EXEC when executable!=0, PROT_READ when 0), and the upper
-    // bound of guest addresses (MM_ARENA_END) for lock-free signal-safe native-PC detection.
+    // guest 4 KiB page (PROT_READ|PROT_EXEC when executable!=0, PROT_READ when 0), the upper
+    // bound of guest addresses (MM_ARENA_END) for lock-free signal-safe native-PC detection, and
+    // the host native-entry trampoline that switches hardware FS to state->fs_base before jumping
+    // to guest_rip.
     int (*protect_exec)(void *context, uint64_t page, int executable);
     uint64_t hybrid_arena_end;
+    uintptr_t hybrid_enter_tramp;
+    int hybrid_all;
     // Writes `size` bytes at guest address `address`, within one page that protect_page made
     // read-only, through another view of the memory, which this process can write meanwhile: what
     // the engine replays a store to a watched page with (engine/shadow/watch.h). 0, or -1 when it
@@ -525,6 +529,10 @@ typedef struct {
     uint64_t hybrid_native_pages;
     uint64_t hybrid_shadow_pages;
     uint64_t hybrid_fs_rejects;
+    uint64_t hybrid_forbid_rejects;
+    uint64_t hybrid_decode_rejects;
+    uint64_t hybrid_sys_rejects;
+    uint64_t hybrid_isa_rejects;
     uint64_t hybrid_nx_entries;
     uint64_t hybrid_sigsys;
 } X86ShadowStats;

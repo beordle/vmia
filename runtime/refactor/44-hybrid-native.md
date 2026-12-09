@@ -9,39 +9,49 @@
    - 开启 `--debug shadow-hybrid` 时，在 `host/linux/syscall_filter.c` 的现有过滤器尾部加入 3 条 BPF 指令：检查 `seccomp_data.instruction_pointer` 高 32 位，`< (MM_ARENA_END >> 32)` 则返回 `SECCOMP_RET_TRAP`（`SIGSYS`），否则 `SECCOMP_RET_ALLOW`。
    - `on_sigsys` 调用 `x86_shadow_catch_syscall()`，通过 `stop_at()` 重定向到 `x86_64_shadow_interrupt_trampoline` 在正常 `dispatch_sp` 上执行 `x86_shadow_host_syscall()`（避免信号栈重入，完整支持 `fork`/`clone`/`execve`/`rt_sigreturn`/阻塞系统调用）。
 
-2. **统一页保护关系与防自修改闭环**
+2. **`fs_base` 信号汇编壳与双路径原生入口跳板**
+   - 硬件 `FS` 在 Shadow 引擎、C 代码与信号处理函数里始终保持 `host_fs`（musl TLS），仅在进入原生域（`RIP < MM_ARENA_END`）及原子过渡窗 `[linux_hybrid_fs_window_start, linux_hybrid_fs_window_end)` 内切换为客体 `state->fs_base`（同步置位 `state->in_native_fs = 1`）。
+   - **原生入口跳板**：Shadow Bank 里的 64 字节 Native Trampoline Block 通过 `gs:0x20` 暂存 `r11`（不碰客体栈、不改 `RFLAGS`、零寄存器破坏），跳转至 `linux_hybrid_enter_native_fsgsbase`（内核支持 `AT_HWCAP2` `HWCAP2_FSGSBASE` 时单指令 `wrfsbase`）或 `linux_hybrid_enter_native_syscall`（Linux 5.4 等老内核走 `syscall(SYS_arch_prctl, ARCH_SET_FS)`），随后 `jmp *%gs:0x38` 直达 `guest_rip`。
+   - **信号汇编壳**：`linux_hybrid_on_fault_asm`、`linux_hybrid_on_sigsys_asm` 与 `linux_hybrid_signals_catch_asm` 在入口检查 `ucontext->uc_mcontext.gregs[REG_RIP]`：若在 `>= MM_ARENA_END` 且不在 `fs_window` 内，直接尾跳 C 处理函数（零 `gs:` 访问，broker/reaper 等非客体线程安全）；否则经 `gs:0x28` 取 `X86ThreadState*`，在调用 C 处理函数前将硬件 `FS` 切回 `host_fs`，返回时若 `new_rip` 回到原生域或 `fs_window` 则切回 `state->fs_base`。信号掩码置满（`sigfillset` / `~0ULL`），确保整个 `FS` 恢复与 `rt_sigreturn` 原子不可打断。
+
+3. **统一页保护关系与防自修改闭环**
    - 宿主侧客体页默认无 `PROT_EXEC`（`memory.c` 及 `snapshot_lazy.c` 均只授 `PROT_READ` / `PROT_WRITE`）。
    - 仅当 4 KiB 页通过扫描器审批后，宿主侧才授予 **`PROT_READ | PROT_EXEC`**（绝不授予 `PROT_WRITE`）。
    - `watch_protect()` 统一协调 `watch.c`（`W` 位）与 `hybrid`（`X` 位）：放行写入前先 `hybrid_drop_page_locked()` 摘掉 `PROT_EXEC`（内核全核 TLB shootdown），再设 `PROT_READ | PROT_WRITE`；重设只读监视时保留已审批原生页的 `PROT_EXEC`。
 
-3. **入场基线扫描与多字节特征排雷**
-   - `hybrid_page_has_forbidden_bytes()` 对整页 4096 字节做逐字节偏移扫描，禁止出现 `xgetbv`（`0f 01 d0`）、`rdtscp`（`0f 01 f9`）、`rdpkru`/`wrpkru`（`0f 01 ee/ef`）、`cpuid`（`0f a2`）、`rdtsc`（`0f 31`）、`sysenter`/`sysexit`/`sysret`（`0f 34/35/07`）、`int 0x80`（`cd 80`），堵死 x86-64 变长指令别名。
-   - `hybrid_scan_page_bytes()` 复用 `x86_decode()`、`x86_insn_system()`、`x86_insn_classify()` 与 `x86_isa_requirement()` / `guest_isa_action()`，拒绝任何含 `fs:`/`gs:`、系统指令、策略拦截指令或超出命名 CPU 基线的指令。
+4. **入场基线扫描与多字节特征排雷**
+   - `hybrid_page_has_forbidden_bytes()` 对整页 4096 字节做逐字节偏移扫描（零硬件/内核特性依赖），严格禁止 `cpuid`（`0f a2`）、`rdtsc`（`0f 31`，防泄漏宿主 TSC）、`rdtscp`（`0f 01 f9`）、`xgetbv`（`0f 01 d0`）、`rdpkru`/`wrpkru`（`0f 01 ee/ef`）、`sysenter`（`0f 34`）、`int 0x80`（`cd 80`）、`rdfsbase`/`rdgsbase`/`wrfsbase`/`wrgsbase`（`0f ae c0..df`），以及策略拦截时的 `rdrand`/`rdseed`（`0f c7 f0..ff`）；ring-0 特权指令（`sysret`/`sysexit` 等）由 CPU 硬件直接 `#GP`/`#UD` 拦截。
+   - `hybrid_scan_page_bytes()` 复用 `x86_decode()`（允许跨越页尾最多 15 字节解码避免截断误拒）、`x86_insn_system()`、`x86_insn_classify()` 与 `x86_isa_requirement()` / `guest_isa_action()`，放行 `fs:` 指令及 `fs:` 间接跳转，拒绝 `gs:`、未允许的系统指令、`rdtsc`/`rdtscp`、策略拦截指令或超出命名 CPU 基线的指令。
+   - **模式分级与理论边界**：vmia 提供三档执行模型——① Shadow 窗口模式（访存掩码隔离）；② 默认 Shadow 无窗口模式（受信任程序、100% 翻译语义）；③ `--debug shadow-hybrid`（受信任程序、页级原生加速）。x86-64 变长指令的单字节前缀（`0x65` `GS:`、`0x62` EVEX）及同进程普通访存无法靠裸字节扫描限制，强隔离场景仍应使用默认纯 Shadow 或窗口模式。
 
-4. **双向无缝切换与乒乓熔断器**
-   - **Shadow → 原生**：在私有 Shadow Bank 中为原生页入口发射 32 字节 Native Trampoline Block（16B 标准块头 + `ff 25 00 00 00 00 <guest_rip>`），完全复用现有查找表、单元格、内联比较、直接链接与 `forget_block()` 撤销逻辑。
-   - **原生 → Shadow**：原生代码跳入 `NX` 影子页（含跨页取指 `faddr - rip < 16`）触发 `PF_INSTR` `SIGSEGV`，`on_fault` 调用 `x86_shadow_hybrid_enter()` 直接切回 Shadow 翻译块执行；`x86_shadow_steer()` 与 `x86_shadow_catch_fault()` 通过无锁 `pc < hybrid_arena_end` 识别原生域线程，100% 异步信号安全。
-   - **乒乓熔断**：对 `[rsp]` 调用方页累计 64 次跨界 `NX` 陷入后降级该调用方页；全局 `hybrid_nx_entries >= 4096` 时触发 `hybrid_demote_all_locked()` 自动收敛回 Shadow，保证高频尾调用/ret 跨界负载零退化。
+5. **双向无缝切换、`jit` / `all` 两档与乒乓熔断器**
+   - **默认 `--debug shadow-hybrid`（JIT 页）**：仅对可写可执行（RWX，已加写监视）JIT 页启用原生升级（支持含 `fs:` 的 JIT 页）。实测只读 `.text` 页（`--debug shadow-hybrid=all`）因保守禁扫导致 5%–20% 的 `.text` 页留在 Shadow，形成“瑞士奶酪”调用图，在 Linux 5.4（`arch_prctl` + `SIGSEGV` ~3.5 µs/次）上会产生数万次跨界陷入导致退化；而自包含的 JIT 页几乎不触碰跨界边界。
+   - **原生 → Shadow**：原生代码跳入 `NX` 影子页（含跨页取指 `faddr - rip < 16`）触发 `PF_INSTR` `SIGSEGV`，`on_fault` 调用 `x86_shadow_hybrid_enter()`：首次冷页直接原地升级返回 `guest_rip`，其余直接切回 Shadow 翻译块；`x86_shadow_steer()` 与 `x86_shadow_catch_fault()` 通过无锁 `pc < hybrid_arena_end` 识别原生域线程，100% 异步信号安全。
+   - **乒乓熔断**：对 `[rsp]` 调用方页累计 64 次跨界 `NX` 陷入后降级该调用方页；全局 `hybrid_nx_entries >= 4096` 时触发 `hybrid_demote_all_locked()` 自动收敛回 Shadow，保证零退化。
 
-## 2. 真机实测（Intel Xeon 6981E-C, 8 vCPU, Linux 5.4.241, Node v24.19.0）
+## 2. 真机实测（Intel Xeon 6981E-C, 8 vCPU, Linux 5.4.241, Node v24.19.0, Python 3.6.8, GCC 8.5.0）
 
-独立 `VMIA_HOME` 热缓存，默认命名 CPU 基线，3 轮交替中位数：
+默认命名 CPU 基线，3 轮交替中位数（`--debug shadow-hybrid` 含 `fs_base` 信号汇编壳）：
 
 | 负载 | 原生 | Shadow | `--debug shadow-hybrid` | 对原生（`shadow → hybrid`） | 较 Shadow |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `node fib(34)` 纯 JIT | 207.3 ms | 697.9 ms | **289.4 ms** | 3.37× → **1.40×** | **-58.5%** |
-| `node` V8 JIT+JSON+SHA256 | 227.6 ms | 738.5 ms | 742.0 ms | 3.25× → 3.26× | -0.5%（熔断收敛） |
-| `tests/perf/node_jit.js` | 424.8 ms | 1632.8 ms | 1664.7 ms | 3.84× → 3.92× | -2.0%（熔断收敛） |
-| `tests/perf/node_mt.js`（4 线程） | 594.7 ms | 2080.9 ms | 2108.5 ms | 3.50× → 3.55× | -1.3%（熔断收敛） |
-
-扣除 `node` 启动（原生 ~66 ms，vmia ~155 ms），`fib(34)` 纯 V8 JIT 执行时间从 ~543 ms 降到 ~134 ms（接近 **1.0× 原生硬件速度**）。
+| `node fib(34)` 纯 JIT | 191.9 ms | 801.8 ms | **245.1 ms** | 4.18× → **1.28×** | **-69.4%** |
+| `node` V8 JSON+SHA256 | 123.9 ms | 483.0 ms | 494.9 ms | 3.90× → 3.99× | +2.5% |
+| `node` 4 线程 `worker_threads` | 216.1 ms | 631.5 ms | 663.5 ms | 2.92× → 3.07× | +5.1% |
+| `python3` JSON+dict+re | 145.3 ms | 540.3 ms | 530.9 ms | 3.72× → 3.65× | -1.7% |
+| `python3` pure loop (2M) | 342.1 ms | 6089.3 ms | 6124.5 ms | 17.80× → 17.90× | +0.6% |
+| `python3` sqlite3 20k | 45.3 ms | 582.5 ms | 574.2 ms | 12.85× → 12.67× | -1.4% |
+| `gcc -O2` compile | 598.5 ms | 1921.7 ms | 1910.3 ms | 3.21× → 3.19× | -0.6% |
+| `gzip -1` 16 MiB | 67.6 ms | 84.3 ms | 84.1 ms | 1.25× → 1.24× | -0.3% |
 
 ## 3. 验证状态
 
-- **Linux x86-64 真机（Linux 5.4.241）**：`tests/linux/jit.c` 全部 8 项（`smc 20000`、`relink 20000`、`neighbour 20000`、`forms 20000`、`burst 2000`、`kicks 20000`、`grow 200000`、`churn 8000` 小 bank `6:65536`）及 **4 并发小 bank `churn 8000`** 在 `--debug shadow-hybrid` 下全部通过。
+- **红队对抗测试（Linux 5.4.241 真机）**：全部 6 项核心对抗用例 + `--insn-policy rdtsc=forbid` 全部通过——① 原生 JIT 高频 `fs:[0]` 循环 + 112 次 `SIGALRM` 密集打断零串台；② 原生 JIT `syscall` 被 3 条 BPF 拦截转交 vmia 内核；③ 原生 JIT 同步 `SIGSEGV` + `rt_sigreturn` 后 `fs_base` 完好；④ 藏在 `mov` 立即数 `+1` 偏移里的 `cpuid` aliasing 被拦回 Shadow（`AVX512F=0`）；⑤ `+1` 偏移 `wrgsbase` aliasing 触发 `SIGILL` 且硬件 `GS` 完好；⑥ 带 `fs:[0]` 的原生 JIT 自修改（SMC）完全透明；⑦ `--insn-policy rdtsc=forbid` 严格拦截 `rdtsc`。
+- **JIT 与多线程压力测试（Linux 5.4.241 真机）**：`tests/linux/jit.c` 全部 8 项（`smc 20000`、`relink 20000`、`neighbour 20000`、`forms 20000`、`burst 2000`、`kicks 20000`、`grow 200000`、`churn 8000`）在 `--debug shadow-hybrid` 下全部通过。
 - **分层检查与跨平台构建**：`check_layout.sh` 通过；Windows x64 与 macOS Rosetta 编译通过（未启用该开关，仅编译验证）。
+- **未验证**：Linux 5.9+ `WRFSBASE` 快速路径（测试机内核为 5.4.241，已验证 `arch_prctl` 路径；`wrfsbase` 路径已编译但未在 5.9+ 真机运行）。
 
-## 4. 后续可做的扩展（未在本期）
+## 4. 后续可做的扩展
 
-1. **`fs_base` 信号汇编壳**：在 `on_fault` / `on_sigsys` / `linux_signals_catch` 入口经 `gs:` 自动切回 `host_fs`（有 `FSGSBASE` 用 `wrfsbase`，否则 `arch_prctl`），即可放开含 `fs:[0x28]` 栈金丝雀的只读 `.text` 页（`libpython`、`gcc`、`node` 本体与 V8 builtin），从根本上消除 `node_jit.js` / `python3` 的 Native ↔ Shadow 边界。
-2. **Linux AArch64 对称支持**：AArch64 定长 4 字节指令无变长别名和跨页取指，3 条 `seccomp-bpf` 同样适用。
+1. **Linux 5.9+ `WRFSBASE` 真机验证**：验证 `wrfsbase` 路径及 `--debug shadow-hybrid=all` 在免 `arch_prctl` 系统调用时的表现。
+2. **Linux AArch64 对称支持**：AArch64 定长 4 字节指令天然无变长 aliasing 与跨页取指问题，3 条 `seccomp-bpf` 与页级原生/Shadow 混合同样适用。

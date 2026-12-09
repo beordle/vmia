@@ -679,6 +679,8 @@ void x86_shadow_thread_init(X86ShadowSpace *engine, X86ThreadState *state, void 
     int listed = state->listed;
     int safe_point = __atomic_load_n(&state->safe_point, __ATOMIC_SEQ_CST);
     X86CodeSpace space = state->space, shared_space = state->shared_space;
+    uint64_t host_fs = state->host_fs;
+    uint32_t has_fsgsbase = state->has_fsgsbase;
     memset(state, 0, sizeof(*state));
     state->next_thread = next;
     state->listed = listed;
@@ -686,6 +688,8 @@ void x86_shadow_thread_init(X86ShadowSpace *engine, X86ThreadState *state, void 
     state->space = space;
     state->engine = engine;
     state->shared_space = shared_space;
+    state->host_fs = host_fs;
+    state->has_fsgsbase = has_fsgsbase;
     state->dispatch_sp = dispatch_sp;
     state->saved_rflags = 0x202;
     state->segment_selectors[1] = 0x33;
@@ -1170,7 +1174,7 @@ static void hybrid_demote_all_locked(X86ShadowSpace *engine) {
             CodePage *cp = *code_page_slot(engine, p);
             for (X86Block *b = cp ? cp->blocks : NULL; b;) {
                 X86Block *next = *page_link(b, p);
-                if (b->code_bytes == 32 && *(const uint16_t *)(const void *)b->shadow_pc == 0x25ffu) {
+                if (b->hybrid_tramp) {
                     forget_block(engine, b);
                     ++engine->stats.invalidations;
                     if (!*code_page_slot(engine, p)) break;
@@ -1181,17 +1185,28 @@ static void hybrid_demote_all_locked(X86ShadowSpace *engine) {
     }
 }
 
-// Byte-offset sweep across the entire 4 KiB page for multi-byte privileged / cross-machine-breaking
-// opcodes (xgetbv, rdtscp, cpuid, rdtsc, sysenter, sysexit, sysret, int 0x80) to close x86-64
-// variable-length instruction aliasing gaps.
-static int hybrid_page_has_forbidden_bytes(const unsigned char *bytes) {
+// Byte-offset sweep across the entire 4 KiB page for multi-byte unprivileged cross-machine /
+// syscall-escape / segment-base opcodes (cpuid, rdtsc, rdtscp, sysenter, int 0x80, xgetbv,
+// rdpkru, wrpkru, rdfsbase/rdgsbase/wrfsbase/wrgsbase, plus rdrand/rdseed when policed) to
+// close x86-64 variable-length aliasing gaps with zero hardware/kernel dependencies.
+static int hybrid_page_has_forbidden_bytes(const X86ShadowSpace *engine, const unsigned char *bytes) {
+    int trap_rand = engine->host.policy.actions[X86_INSN_RDRAND] != X86_INSN_RUN ||
+                    engine->host.policy.actions[X86_INSN_RDSEED] != X86_INSN_RUN;
     for (size_t i = 0; i + 1 < X86_PAGE_SIZE; ++i) {
         unsigned char b0 = bytes[i], b1 = bytes[i + 1];
         if (b0 == 0x0fu) {
-            if (b1 == 0xa2u || b1 == 0x31u || b1 == 0x34u || b1 == 0x35u || b1 == 0x07u) return 1;
+            if (b1 == 0xa2u || b1 == 0x31u || b1 == 0x34u) return 1;
             if (b1 == 0x01u && i + 2 < X86_PAGE_SIZE) {
                 unsigned char b2 = bytes[i + 2];
                 if (b2 == 0xd0u || b2 == 0xf9u || b2 == 0xeeu || b2 == 0xefu) return 1;
+            } else if (b1 == 0xaeu && i + 2 < X86_PAGE_SIZE) {
+                unsigned char b2 = bytes[i + 2];
+                // RDFSBASE/RDGSBASE/WRFSBASE/WRGSBASE (mod=3, reg=0..3 => 0xc0..0xdf).
+                if (b2 >= 0xc0u && b2 <= 0xdfu) return 1;
+            } else if (trap_rand && b1 == 0xc7u && i + 2 < X86_PAGE_SIZE) {
+                unsigned char b2 = bytes[i + 2];
+                // RDRAND (/6) / RDSEED (/7) register forms => 0xf0..0xff.
+                if (b2 >= 0xf0u) return 1;
             }
         } else if (b0 == 0xcdu && b1 == 0x80u) {
             return 1;
@@ -1202,8 +1217,14 @@ static int hybrid_page_has_forbidden_bytes(const unsigned char *bytes) {
 
 // Scans from entry_offset inside a 4 KiB page (avoiding V8/ELF non-code headers before the
 // function body, skipping int3 padding runs to inspect subsequent code on the same page too).
-static int hybrid_scan_page_bytes(X86ShadowSpace *engine, const unsigned char *bytes, size_t start_off) {
-    if (hybrid_page_has_forbidden_bytes(bytes)) return 0;
+// `max_scan` may extend up to X86_LONGEST_INSN bytes into the next contiguous page of the same
+// region so an instruction straddling the 4 KiB boundary decodes cleanly instead of truncating.
+static int hybrid_scan_page_bytes(X86ShadowSpace *engine, const unsigned char *bytes, size_t max_scan,
+                                  size_t start_off) {
+    if (hybrid_page_has_forbidden_bytes(engine, bytes)) {
+        ++engine->stats.hybrid_forbid_rejects;
+        return 0;
+    }
     size_t pos = start_off;
     size_t insns = 0;
     while (pos < X86_PAGE_SIZE) {
@@ -1212,16 +1233,32 @@ static int hybrid_scan_page_bytes(X86ShadowSpace *engine, const unsigned char *b
             break;
         }
         X86Decoded d;
-        if (x86_decode(bytes + pos, X86_PAGE_SIZE - pos, &d)) return 0;
-        if (d.has_fs || d.has_gs) {
+        if (x86_decode(bytes + pos, max_scan - pos, &d)) {
+            ++engine->stats.hybrid_decode_rejects;
+            return 0;
+        }
+        if (d.has_gs || (d.has_fs && !engine->host.hybrid_enter_tramp)) {
             ++engine->stats.hybrid_fs_rejects;
             return 0;
         }
-        if (x86_insn_system(&d) != X86_SYSTEM_NONE) return 0;
+        int sys = x86_insn_system(&d);
+        if (sys != X86_SYSTEM_NONE &&
+            !(sys == X86_SYSTEM_SEGMENT_BRANCH && !d.has_gs && engine->host.hybrid_enter_tramp)) {
+            ++engine->stats.hybrid_sys_rejects;
+            return 0;
+        }
         int policed = x86_insn_classify(d.map, d.opcode, d.has_modrm, d.modrm);
-        if (policed >= 0 && !d.has_vex && engine->host.policy.actions[policed] != X86_INSN_RUN) return 0;
+        if (policed >= 0 && !d.has_vex &&
+            (policed == X86_INSN_RDTSC || policed == X86_INSN_RDTSCP ||
+             engine->host.policy.actions[policed] != X86_INSN_RUN)) {
+            ++engine->stats.hybrid_sys_rejects;
+            return 0;
+        }
         GuestIsaRequirement need = x86_isa_requirement(&d);
-        if (guest_isa_action(&engine->host.policy.isa, &need) != GUEST_ISA_RUN) return 0;
+        if (guest_isa_action(&engine->host.policy.isa, &need) != GUEST_ISA_RUN) {
+            ++engine->stats.hybrid_isa_rejects;
+            return 0;
+        }
         pos += d.len;
         ++insns;
     }
@@ -1238,7 +1275,9 @@ static int hybrid_check_page_locked(X86ShadowSpace *engine, uint64_t page, uint6
         return 0;
     const unsigned char *bytes = guest_memory_data(engine->host.memory, page);
     if (!bytes) return 0;
-    int ok = hybrid_scan_page_bytes(engine, bytes, (size_t)(guest_rip - page));
+    size_t max_scan = r->start.value + r->size - page;
+    if (max_scan > X86_PAGE_SIZE + 15) max_scan = X86_PAGE_SIZE + 15;
+    int ok = hybrid_scan_page_bytes(engine, bytes, max_scan, (size_t)(guest_rip - page));
     if (ok && engine->host.protect_exec(engine->host.context, page, 1)) ok = 0;
     HybridPage *hp = new_record(engine, sizeof(*hp));
     if (!hp) {
@@ -1258,10 +1297,10 @@ static int hybrid_check_page_locked(X86ShadowSpace *engine, uint64_t page, uint6
 static int reserve_locked(X86ShadowSpace *engine, X86CodeSpace *s, uint64_t guest_rip);
 static int recycle_locked(X86ShadowSpace *engine);
 
-// Emits a 32-byte Native Trampoline Block in the private bank so Shadow lookup tables, cells,
-// inline compare sites, and direct exits seamlessly jump straight into native guest_rip.
-static X86Block *hybrid_emit_trampoline_locked(X86ShadowSpace *engine, X86ThreadState *state, uint64_t guest_rip,
-                                               int immutable) {
+// Emits a Native Trampoline Block in the private bank so Shadow lookup tables, cells,
+// inline compare sites, and direct exits seamlessly switch FS (via hybrid_enter_tramp) and jump
+// straight into native guest_rip.
+static X86Block *hybrid_emit_trampoline_locked(X86ShadowSpace *engine, X86ThreadState *state, uint64_t guest_rip) {
     uint64_t start = x86_rip_address(guest_rip);
     int reserved = reserve_locked(engine, &state->space, start);
     if (reserved > 0 && recycle_locked(engine)) return NULL;
@@ -1269,25 +1308,48 @@ static X86Block *hybrid_emit_trampoline_locked(X86ShadowSpace *engine, X86Thread
     X86CodeSpace *space = &state->space;
     size_t bank_idx = space->bank;
     unsigned char *dst = (unsigned char *)space->code;
-    unsigned char buf[32];
+    unsigned char buf[64];
     uint64_t key = x86_table_key(guest_rip);
     uintptr_t shadow_pc = (uintptr_t)dst + X86_BLOCK_HEADER_BYTES;
     uint64_t entry_addr = (uint64_t)shadow_pc;
+    size_t bytes = 32;
     memcpy(buf, &key, 8);
     memcpy(buf + 8, &entry_addr, 8);
-    // jmp qword ptr [rip + 0]; .quad guest_rip (14 bytes, zero regs/flags clobbered)
-    buf[16] = 0xffu;
-    buf[17] = 0x25u;
-    memset(buf + 18, 0, 4);
-    memcpy(buf + 22, &guest_rip, 8);
-    buf[30] = 0xccu;
-    buf[31] = 0xccu;
-    space->code += 32;
-    engine->bank_filled[bank_idx] += 32;
-    engine->stats.shadow_bytes_used += 32;
-    memcpy(writable(engine, dst, 32), buf, 32);
-    X86Block *b = record_block(engine, guest_rip, 1, shadow_pc, 32, immutable, 0);
-    if (b) ++engine->stats.blocks_translated;
+    if (engine->host.hybrid_enter_tramp) {
+        uint64_t enter = (uint64_t)engine->host.hybrid_enter_tramp;
+        // 16..24: mov qword ptr gs:[0x20], r11
+        static const unsigned char save_r11[9] = {0x65, 0x4c, 0x89, 0x1c, 0x25, 0x20, 0x00, 0x00, 0x00};
+        // 25..31: mov r11, qword ptr [rip + 8]   (loads guest_rip at offset 40)
+        static const unsigned char load_rip[7] = {0x4c, 0x8b, 0x1d, 0x08, 0x00, 0x00, 0x00};
+        // 32..37: jmp qword ptr [rip + 10]       (jumps to enter_tramp at offset 48)
+        static const unsigned char jmp_enter[6] = {0xff, 0x25, 0x0a, 0x00, 0x00, 0x00};
+        memcpy(buf + 16, save_r11, 9);
+        memcpy(buf + 25, load_rip, 7);
+        memcpy(buf + 32, jmp_enter, 6);
+        buf[38] = 0x90u;
+        buf[39] = 0x90u;
+        memcpy(buf + 40, &guest_rip, 8);
+        memcpy(buf + 48, &enter, 8);
+        memset(buf + 56, 0xcc, 8);
+        bytes = 64;
+    } else {
+        // jmp qword ptr [rip + 0]; .quad guest_rip (14 bytes, zero regs/flags clobbered)
+        buf[16] = 0xffu;
+        buf[17] = 0x25u;
+        memset(buf + 18, 0, 4);
+        memcpy(buf + 22, &guest_rip, 8);
+        buf[30] = 0xccu;
+        buf[31] = 0xccu;
+    }
+    space->code += bytes;
+    engine->bank_filled[bank_idx] += bytes;
+    engine->stats.shadow_bytes_used += bytes;
+    memcpy(writable(engine, dst, bytes), buf, bytes);
+    X86Block *b = record_block(engine, guest_rip, 1, shadow_pc, bytes, 0, 0);
+    if (b) {
+        b->hybrid_tramp = 1;
+        ++engine->stats.blocks_translated;
+    }
     return b;
 }
 
@@ -1509,17 +1571,20 @@ static X86Block *translate_locked(X86ShadowSpace *engine, X86ThreadState *state,
     uint64_t start = x86_rip_address(guest_rip); // the guest bytes' address (block_start)
     // Code every process of the instance has the same: from the index, when another process
     // translated it, else into the thread's shared code space, while the shared banks have room.
-    // Experimental (--debug shadow-hybrid): check if this guest page can run natively before
-    // falling back to shared/private shadow translation.
-    // Promote RWX (JIT) pages (which rarely cross into fs: C++ code in hot loops) to avoid
-    // native<->shadow NX ping-pong with fs:[0x28] stack-canary pages.
+    // Experimental (--debug shadow-hybrid): check if this guest page (watched JIT page by default,
+    // or also read-only .text with --debug shadow-hybrid=all) can run natively before falling back.
     if (engine->host.protect_exec && !engine->hybrid_tripped && !x86_rip_compat(guest_rip) &&
         state->single_rip != guest_rip && !gdb_rsp_active() && !guest_window_active(&engine->host.window) &&
-        exec_region(engine, guest_rip, &avail, &perms) && (perms & GUEST_WRITE) && !(perms & GUEST_SHARED)) {
+        exec_region(engine, guest_rip, &avail, &perms) && !(perms & GUEST_SHARED) &&
+        ((perms & GUEST_WRITE) || engine->host.hybrid_all)) {
         uint64_t page = start & ~(uint64_t)(X86_PAGE_SIZE - 1);
-        int watched = watch_page_locked(engine, page);
-        if (watched >= 0 && watched != SHADOW_WATCH_CHECK && hybrid_check_page_locked(engine, page, start)) {
-            X86Block *nb = hybrid_emit_trampoline_locked(engine, state, guest_rip, 0);
+        int ok_watch = 1;
+        if (perms & GUEST_WRITE) {
+            int watched = watch_page_locked(engine, page);
+            ok_watch = watched >= 0 && watched != SHADOW_WATCH_CHECK;
+        }
+        if (ok_watch && hybrid_check_page_locked(engine, page, start)) {
+            X86Block *nb = hybrid_emit_trampoline_locked(engine, state, guest_rip);
             if (nb) return nb;
         }
     }
@@ -2951,11 +3016,36 @@ int x86_shadow_catch_syscall(X86ThreadState *state, GuestContext *regs) {
 uintptr_t x86_shadow_hybrid_enter(X86ShadowSpace *engine, X86ThreadState *state, uint64_t guest_rip,
                                     uint64_t fault_addr, uint64_t guest_rsp) {
     if (!engine->host.protect_exec) return 0;
-    uint64_t nx_total = __atomic_add_fetch(&engine->stats.hybrid_nx_entries, 1, __ATOMIC_RELAXED);
     uint64_t page = guest_rip & ~(uint64_t)(X86_PAGE_SIZE - 1);
     uint64_t fpage = fault_addr & ~(uint64_t)(X86_PAGE_SIZE - 1);
     if (engine->host.lock_memory) engine->host.lock_memory(engine->host.context);
     lock_engine(engine);
+    // Fast path: cold first-touch of an unexamined executable page from native code.
+    // Promote it directly to PROT_READ|PROT_EXEC and resume at guest_rip without counting
+    // it as a native<->shadow ping-pong fault or creating a trampoline block.
+    if (!engine->hybrid_tripped && !gdb_rsp_active() && !guest_window_active(&engine->host.window)) {
+        uint64_t target_page = fpage;
+        uint64_t scan_rip = fpage == page ? guest_rip : fpage;
+        HybridPage **tslot = hybrid_page_slot(engine, target_page);
+        if (!*tslot) {
+            size_t tavail = 0;
+            unsigned tperms = 0;
+            if (exec_region(engine, scan_rip, &tavail, &tperms) && !(tperms & GUEST_SHARED) &&
+                ((tperms & GUEST_WRITE) || engine->host.hybrid_all)) {
+                int ok_w = 1;
+                if (tperms & GUEST_WRITE) {
+                    int tw = watch_page_locked(engine, target_page);
+                    ok_w = tw >= 0 && tw != SHADOW_WATCH_CHECK;
+                }
+                if (ok_w && hybrid_check_page_locked(engine, target_page, scan_rip)) {
+                    kernel_mutex_unlock(&engine->lock);
+                    if (engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);
+                    return (uintptr_t)guest_rip;
+                }
+            }
+        }
+    }
+    uint64_t nx_total = __atomic_add_fetch(&engine->stats.hybrid_nx_entries, 1, __ATOMIC_RELAXED);
     // Tail-call / ret ping-pong circuit breaker: if native->NX transitions exceed 4096,
     // demote all active native pages back to Shadow so ping-pong workloads never regress.
     if (nx_total >= 4096 && !engine->hybrid_tripped) {
@@ -2990,23 +3080,26 @@ uintptr_t x86_shadow_hybrid_enter(X86ShadowSpace *engine, X86ThreadState *state,
         // the next page first; if not native-eligible, demote the current page to Shadow.
         size_t favail = 0;
         unsigned fperms = 0;
-        int fw = 0;
-        if (exec_region(engine, fpage, &favail, &fperms) && (fperms & GUEST_WRITE) && !(fperms & GUEST_SHARED)) {
-            fw = watch_page_locked(engine, fpage);
-            if (fw >= 0 && fw != SHADOW_WATCH_CHECK && hybrid_check_page_locked(engine, fpage, fpage)) {
+        if (exec_region(engine, fpage, &favail, &fperms) && !(fperms & GUEST_SHARED) &&
+            ((fperms & GUEST_WRITE) || engine->host.hybrid_all)) {
+            int ok_w = 1;
+            if (fperms & GUEST_WRITE) {
+                int fw = watch_page_locked(engine, fpage);
+                ok_w = fw >= 0 && fw != SHADOW_WATCH_CHECK;
+            }
+            if (ok_w && hybrid_check_page_locked(engine, fpage, fpage)) {
                 kernel_mutex_unlock(&engine->lock);
                 if (engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);
                 return (uintptr_t)guest_rip;
             }
         }
     }
-    // If `page` was marked NATIVE OR has a stale 32-byte Native Trampoline block while physically
+    // If `page` was marked NATIVE OR has a stale Native Trampoline block while physically
     // NX (which would otherwise loop infinitely), unconditionally mark `page` SHADOW and drop all
     // blocks on `page` before translating a real Shadow block.
     HybridPage **slot = hybrid_page_slot(engine, page);
     const X86Block *existing = find_block(engine, guest_rip);
-    int is_tramp = existing && existing->code_bytes == 32 &&
-                   *(const uint16_t *)(const void *)existing->shadow_pc == 0x25ffu;
+    int is_tramp = existing && existing->hybrid_tramp;
     if ((*slot && (*slot)->state == HYBRID_STATE_NATIVE) || is_tramp) {
         drop_page_locked(engine, page, page, page + X86_PAGE_SIZE);
         HybridPage **nslot = hybrid_page_slot(engine, page);
@@ -3901,11 +3994,14 @@ void x86_shadow_print_stats(X86ShadowSpace *engine) {
             (unsigned long long)s.shared_diversions);
     if (engine->host.protect_exec) {
         fprintf(stderr,
-                "vmia-x86-shadow: hybrid native_pages=%llu shadow_pages=%llu fs_rejects=%llu "
+                "vmia-x86-shadow: hybrid native_pages=%llu shadow_pages=%llu "
+                "rejects(fs=%llu forbid=%llu decode=%llu sys=%llu isa=%llu) "
                 "nx_entries=%llu sigsys=%llu\n",
                 (unsigned long long)s.hybrid_native_pages, (unsigned long long)s.hybrid_shadow_pages,
-                (unsigned long long)s.hybrid_fs_rejects, (unsigned long long)s.hybrid_nx_entries,
-                (unsigned long long)s.hybrid_sigsys);
+                (unsigned long long)s.hybrid_fs_rejects, (unsigned long long)s.hybrid_forbid_rejects,
+                (unsigned long long)s.hybrid_decode_rejects, (unsigned long long)s.hybrid_sys_rejects,
+                (unsigned long long)s.hybrid_isa_rejects,
+                (unsigned long long)s.hybrid_nx_entries, (unsigned long long)s.hybrid_sigsys);
     }
 #if X86_SHADOW_COUNTERS
     // The counting build: how each kind of indirect branch found its target (shadow_emit.h).
