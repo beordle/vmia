@@ -6,6 +6,7 @@
 #   moon run vmia:build-all          # parallel cross-compile of all 6 host targets
 #   moon run vmia:live-wasm-node     # vmia.wasm in Node (smoke + fork+exec + 4-thread M:1)
 #   moon run vmia:live-macos         # macOS arm64 (shadow + hv + migrate) + Rosetta
+#   moon run vmia:live-cross-migrate # bidirectional Linux (QEMU) <-> macOS arm64/Rosetta snapshot/restore
 #   moon run vmia:matrix-report      # generate matrix.md + matrix.json with timestamps & branch@commit
 #   moon ci                          # run only affected tasks in CI
 
@@ -632,6 +633,43 @@ tasks:
       - 'tests/matrix/counter.c'
       - 'tests/web/wl_window.c'
 
+  # ---- 4c-2. Bidirectional cross-OS snapshot/restore (Linux QEMU <-> macOS arm64 / Rosetta) ---
+  live-cross-migrate-aarch64:
+    command: 'sh tests/matrix/cross_os_migrate.sh aarch64 $VMIA_MOON_OUT'
+    deps: ['build-darwin-arm64', 'build-linux-aarch64', 'pack-rootfs-aarch64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/snapshot/**/*'
+      - 'runtime/abi/**/*'
+      - 'runtime/host/darwin/window_memory.*'
+      - 'runtime/host/darwin/fixed_native.*'
+      - 'runtime/host/darwin/hv_aarch64.*'
+      - 'runtime/host/linux/**/*'
+      - 'runtime/worker/darwin_aarch64.c'
+      - 'runtime/worker/linux_x86_64.c'
+      - 'runtime/worker/linux_aarch64.c'
+      - 'tests/matrix/cross_os_migrate.sh'
+      - 'tests/matrix/qemu_linux.py'
+      - 'tests/matrix/counter.c'
+
+  live-cross-migrate-x86_64:
+    command: 'sh tests/matrix/cross_os_migrate.sh x86_64 $VMIA_MOON_OUT'
+    deps: ['build-darwin-rosetta', 'build-linux-x86_64', 'pack-rootfs-x86_64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/snapshot/**/*'
+      - 'runtime/abi/**/*'
+      - 'runtime/host/darwin/memory_x86_64.*'
+      - 'runtime/host/darwin/program_x86_64.*'
+      - 'runtime/host/linux/**/*'
+      - 'runtime/worker/darwin_x86_64.c'
+      - 'runtime/worker/linux_x86_64.c'
+      - 'tests/matrix/cross_os_migrate.sh'
+      - 'tests/matrix/qemu_linux.py'
+      - 'tests/matrix/counter.c'
+
   # ---- 4d. iOS arm64 static library (real Xcode SDK) & no-JIT Simulator live test -------------
   build-ios-device:
     command: 'sh runtime/tools/build_ios.sh $VMIA_MOON_OUT/ios-device --sdk iphoneos'
@@ -740,6 +778,11 @@ tasks:
     command: 'true'
     inputs: []
     deps: ['live-darwin-shadow-gpu', 'live-darwin-shadow-audio', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-hv-gpu', 'live-darwin-hv-audio', 'live-darwin-hv-fork-exec', 'live-darwin-hv-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-gpu', 'live-darwin-rosetta-audio', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-darwin-gui', 'live-darwin-gdb', 'live-darwin-migrate']
+
+  live-cross-migrate:
+    command: 'true'
+    inputs: []
+    deps: ['live-cross-migrate-aarch64', 'live-cross-migrate-x86_64']
 
   matrix-report:
     command: 'sh tests/matrix/run.sh $VMIA_MOON_OUT/matrix'
