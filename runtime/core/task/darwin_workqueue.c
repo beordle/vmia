@@ -10,7 +10,13 @@ enum {
     PTHREAD_FEATURE_SETSELF = 8, PTHREAD_FEATURE_QOS_MAINTENANCE = 0x10, PTHREAD_FEATURE_KEVENT = 0x40,
     PTHREAD_FEATURE_WORKLOOP = 0x80,
     PTHREAD_FEATURE_QOS_DEFAULT = 0x40000000,
-    SET_SELF = 0x100, SET_SELF_QOS = 1, SET_SELF_VOUCHER = 2, SET_SELF_WQ_KEVENT_UNBIND = 0x10,
+    BSDTHREAD_CTL_SET_QOS = 0x10, BSDTHREAD_CTL_GET_QOS = 0x20,
+    BSDTHREAD_CTL_QOS_OVERRIDE_START = 0x40, BSDTHREAD_CTL_QOS_OVERRIDE_END = 0x80,
+    SET_SELF = 0x100, SET_SELF_QOS = 1, SET_SELF_VOUCHER = 2, SET_SELF_FIXEDPRIORITY = 4,
+    SET_SELF_TIMESHARE = 8, SET_SELF_WQ_KEVENT_UNBIND = 0x10, SET_SELF_WORKQ_COOPERATIVE = 0x20,
+    BSDTHREAD_CTL_QOS_OVERRIDE_RESET = 0x200, BSDTHREAD_CTL_QOS_OVERRIDE_DISPATCH = 0x400,
+    BSDTHREAD_CTL_QOS_DISPATCH_ASYNC_ADD = 0x401, BSDTHREAD_CTL_QOS_DISPATCH_ASYNC_RESET = 0x402,
+    WORKQ_ALLOW_KILLSIGS = 0x1000, BSDTHREAD_CTL_DISPATCH_APPLY_ATTR = 0x2000,
     WORKQ_RETURN = 4, WORKQ_NEW_SPI = 0x10, WORKQ_REQUEST = 0x20, WORKQ_KEVENT_RETURN = 0x40,
     WORKQ_WORKLOOP_RETURN = 0x100, WORKQ_SETUP_DISPATCH = 0x400,
     WORKQ_THREAD_PRIORITY_QOS = 0x4000, WORKQ_THREAD_OVERCOMMIT = 0x10000, WORKQ_THREAD_REUSE = 0x20000,
@@ -497,23 +503,31 @@ static int64_t request_workers(KernelTask *task, const DarwinHost *darwin,
     if (!queue->opened || !darwin->thread_start || !qos || !args[2] || args[2] > INT32_MAX)
         return -LINUX_EINVAL;
     uint32_t *pending = &queue->pending[overcommit][qos];
-    if (args[2] > UINT32_MAX - *pending) return -LINUX_EAGAIN;
-    *pending += (uint32_t)args[2];
+    uint32_t count = (uint32_t)args[2];
+    if (count > UINT32_MAX - *pending) return -LINUX_EAGAIN;
 
     unsigned woken = 0;
-    while (woken < (unsigned)args[2] && wake_idle_worker(queue)) ++woken;
-    unsigned start = (unsigned)args[2] - woken;
+    while (woken < count && wake_idle_worker(queue)) ++woken;
+    *pending += woken;
+
+    unsigned start = count - woken;
     while (start && queue->workers < WORKQ_WORKERS_MAX) {
         uint32_t flags = qos | (overcommit ? WORKQ_THREAD_OVERCOMMIT : 0);
+        // Do not place spawned jobs in *pending before spawn_worker(): spawn_worker()
+        // releases abi_lock around mmap/mprotect, and a returning worker calling take_job()
+        // would steal the pending slot while spawn_worker() still launches a second thread,
+        // double-delivering a worker and driving libdispatch's dgq_pending negative (-1).
         int error = spawn_worker(task, darwin, flags, NULL);
         if (error) {
             if (queue->workers) break;
-            if (*pending >= (uint32_t)args[2]) *pending -= (uint32_t)args[2];
-            else *pending = 0;
             return error;
         }
-        if (*pending) --*pending;
         --start;
+    }
+    if (start) {
+        if (start > UINT32_MAX - *pending) return -LINUX_EAGAIN;
+        *pending += start;
+        while (start && wake_idle_worker(queue)) --start;
     }
     return 0;
 }
@@ -526,6 +540,23 @@ static uint64_t total_pending_jobs(const DarwinWorkqueue *queue) {
         for (unsigned q = 1; q <= 6; ++q)
             total += queue->pending[o][q];
     return total;
+}
+
+static void dispatch_pending_jobs(KernelTask *task, const DarwinHost *darwin) {
+    DarwinWorkqueue *queue = &task->process->darwin.workqueue;
+    uint64_t need = total_pending_jobs(queue);
+    while (need && wake_idle_worker(queue)) --need;
+    while (need && queue->opened && darwin->thread_start && queue->workers < WORKQ_WORKERS_MAX) {
+        uint32_t job = take_job(queue);
+        if (!job) return;
+        if (spawn_worker(task, darwin, job, NULL)) {
+            unsigned overcommit = (job & WORKQ_THREAD_OVERCOMMIT) != 0;
+            unsigned qos = job & 7;
+            if (qos >= 1 && qos <= 6) ++queue->pending[overcommit][qos];
+            return;
+        }
+        --need;
+    }
 }
 
 static int64_t return_worker(KernelTask *task, const DarwinHost *darwin,
@@ -563,10 +594,9 @@ static int64_t return_worker(KernelTask *task, const DarwinHost *darwin,
     if (!result && event) consume_event(task->process, event);
     if (result) {
         continuation->pc = 0;
-    } else if (pending_event(task->process)) {
-        (void)dispatch_pending_event(task, darwin);
-    } else if (total_pending_jobs(queue)) {
-        (void)wake_idle_worker(queue);
+    } else {
+        if (pending_event(task->process)) (void)dispatch_pending_event(task, darwin);
+        if (total_pending_jobs(queue)) dispatch_pending_jobs(task, darwin);
     }
     return result;
 }
@@ -648,12 +678,13 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
                                    event.ident != workloop || command != NOTE_WL_REQUEST))
             return -LINUX_EOPNOTSUPP;
         if (event.ext[1]) {
+            DarwinWorkloop *wl = workloop_get(task->process, workloop);
+            if (wl) wl->dq_addr = event.ext[1];
             uint64_t current;
             if (guest_copy_in(task->process->memory, event.ext[1], &current, sizeof(current))) return -LINUX_EFAULT;
             change->ext[3] = current;
             if (((current ^ event.ext[3]) & event.ext[2]) != 0) {
-                if (!(event.fflags & NOTE_WL_IGNORE_ESTALE)) return -LINUX_ESTALE;
-                if (command == NOTE_WL_SYNC_WAIT) return 0;
+                return (event.fflags & NOTE_WL_IGNORE_ESTALE) ? 0 : -LINUX_ESTALE;
             }
         }
         event.flags |= EV_CLEAR;
@@ -815,12 +846,8 @@ static int dispatch_pending_event(KernelTask *task, const DarwinHost *darwin) {
     for (;;) {
         DarwinWorkqueueEvent *event = pending_event(task->process);
         if (!event) {
-            if (next_timer_deadline(task->process) > 0) {
-                if (queue->idle) {
-                    kernel_blocker_signal(&queue->idle->blocker, 0);
-                } else if (queue->opened && darwin->thread_start && queue->workers < 2) {
-                    (void)spawn_worker(task, darwin, 4, NULL);
-                }
+            if (next_timer_deadline(task->process) > 0 && queue->idle) {
+                kernel_blocker_signal(&queue->idle->blocker, 0);
             }
             return 0;
         }
@@ -968,8 +995,28 @@ static int64_t workqueue_kevent(KernelTask *task, const DarwinHost *darwin,
 }
 
 static int64_t set_thread_self(KernelTask *task, const DarwinHost *darwin, const uint64_t args[6]) {
-    if (args[0] != SET_SELF ||
-        args[3] & ~(uint64_t)(SET_SELF_QOS | SET_SELF_VOUCHER | SET_SELF_WQ_KEVENT_UNBIND))
+    switch (args[0]) {
+    case BSDTHREAD_CTL_SET_QOS:
+        task->darwin.priority = (uint32_t)args[1];
+        return 0;
+    case BSDTHREAD_CTL_GET_QOS:
+        return (int64_t)task->darwin.priority;
+    case BSDTHREAD_CTL_QOS_OVERRIDE_START:
+    case BSDTHREAD_CTL_QOS_OVERRIDE_END:
+    case BSDTHREAD_CTL_QOS_OVERRIDE_RESET:
+    case BSDTHREAD_CTL_QOS_OVERRIDE_DISPATCH:
+    case BSDTHREAD_CTL_QOS_DISPATCH_ASYNC_ADD:
+    case BSDTHREAD_CTL_QOS_DISPATCH_ASYNC_RESET:
+    case WORKQ_ALLOW_KILLSIGS:
+    case BSDTHREAD_CTL_DISPATCH_APPLY_ATTR:
+        return 0;
+    case SET_SELF:
+        break;
+    default:
+        return -LINUX_EOPNOTSUPP;
+    }
+    if (args[3] & ~(uint64_t)(SET_SELF_QOS | SET_SELF_VOUCHER | SET_SELF_FIXEDPRIORITY |
+                              SET_SELF_TIMESHARE | SET_SELF_WQ_KEVENT_UNBIND | SET_SELF_WORKQ_COOPERATIVE))
         return -LINUX_EOPNOTSUPP;
     if ((args[3] & SET_SELF_QOS) && !priority_qos((uint32_t)args[1])) return -LINUX_EINVAL;
     if ((args[3] & SET_SELF_VOUCHER) && !kernel_darwin_voucher_valid(&task->process->darwin, (uint32_t)args[2]))
