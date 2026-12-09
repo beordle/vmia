@@ -987,7 +987,6 @@ void fixed_native_fork_child(int host_writes) {
     stack_t alt = {.ss_sp = state->signal_stack, .ss_size = FN_SIGNAL_STACK_SIZE};
     sigaltstack(&alt, NULL);
     darwin_snapshot_gate_forked();
-    engine.root.space->snapshots = 0; // its next program goes where any other process's does
     darwin_guest_after_fork_ready();
     (void)darwin_snapshot_gate_start_peer(NULL);
 }
@@ -1650,11 +1649,12 @@ static void checkpoint_thread_state(void *opaque, KernelTask *task, KernelSnapsh
 
 // DarwinSnapshotEngine.prepare: the root process's memory, of which core/mm keeps all but that of a
 // program at fixed addresses without a window (the host's own).
-static const char *prepare_snapshot(KernelSnapshotSave *save, MmSpace *memory) {
-    if (!darwin_space_managed(engine.root.space))
+static const char *prepare_inprocess_snapshot(KernelProcess *process, KernelSnapshotSave *save, MmSpace *memory) {
+    FixedProcess *self = process_of(process);
+    if (!self || !self->space || !darwin_space_managed(self->space))
         return "the program is at fixed addresses, in the host's own memory: a position-independent one can be "
                "snapshotted, or one in a guest window (--debug window)";
-    *memory = darwin_space_mm(engine.root.space);
+    *memory = darwin_space_mm(self->space);
     save->cpu = &engine.cpu;
     save->isa = &engine.isa;
     save->thread_state = checkpoint_thread_state;
@@ -1663,10 +1663,18 @@ static const char *prepare_snapshot(KernelSnapshotSave *save, MmSpace *memory) {
     return NULL;
 }
 
-static DarwinSnapshotEngine snapshot_engine = {.prepare = prepare_snapshot};
+static const char *prepare_snapshot(KernelSnapshotSave *save, MmSpace *memory) {
+    return prepare_inprocess_snapshot(engine.root.process, save, memory);
+}
+
+static DarwinSnapshotEngine snapshot_engine = {
+    .prepare = prepare_snapshot,
+    .prepare_process = prepare_inprocess_snapshot,
+};
 
 static int start_snapshot_gate(int snapshots) {
     if (!snapshots) return 0;
+    snapshot_engine.inprocess = engine.inprocess;
     snapshot_engine.diagnostic_fd = engine.diagnostic_fd;
     return darwin_snapshot_gate_start(&snapshot_engine);
 }

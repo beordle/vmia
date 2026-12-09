@@ -188,4 +188,92 @@ EOF
 OUT_MP6=$("$ROSETTA_BIN" restore --lazy --remap / --remap /tmp --root "$ALPINE_DIR" "$OUT/mp-wasm.snap")
 echo "$OUT_MP6" | grep -q "WASM_MP_DONE"
 echo "MP6 (wasm 2-proc -> rosetta 2-proc --lazy): PASS"
-echo "tests/snapshot-lazy/run_multiprocess.sh: ALL 6 MULTIPROCESS TESTS PASS"
+
+# 7. Cross-host MP7: Rosetta on ELFROOT3 rootfs.pack -> Wasm on SAME rootfs.pack (--lazy, zero --remap /)
+rm -f "$OUT/mp-pack.snap" "$OUT/mp-pack.log"
+"$ROSETTA_BIN" run --cpu x86-64-v2 --name mp7pack --root "$PACK" /bin/sh -c '
+  echo "from-pack" > /etc/mp7-marker
+  (sleep 1; cat /etc/mp7-marker; echo PACK_CHILD_OK) &
+  echo MP7_READY
+  wait
+  echo PACK_PARENT_DONE
+' >"$OUT/mp-pack.log" 2>&1 &
+MP7_PID=$!
+for _ in $(seq 1 60); do
+  grep -q "MP7_READY" "$OUT/mp-pack.log" 2>/dev/null && break
+  sleep 0.1
+done
+sleep 0.2
+"$ROSETTA_BIN" snapshot --exit mp7pack "$OUT/mp-pack.snap"
+wait "$MP7_PID" || true
+python3 -c '
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+assert data[:8] == b"VMIASNAP"
+assert data.count(struct.pack("<IIQ", 21, 0, 8)) >= 2, "missing SNAPSHOT_HOT_BOUNDARY"
+' "$OUT/mp-pack.snap"
+node --input-type=module - "$REPO" "$WASM_BIN" "$PACK" "$OUT/mp-pack.snap" <<'EOF'
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const [repo, wasmPath, packPath, snapPath] = process.argv.slice(2);
+const { Vmia } = await import(pathToFileURL(path.join(repo, "runtime/embed/js/vmia.mjs")).href);
+const wasmMod = await WebAssembly.compile(fs.readFileSync(wasmPath));
+const pack = fs.readFileSync(packPath);
+const snap = fs.readFileSync(snapPath);
+let out = "";
+const v = await Vmia.load(wasmMod, { stdout: (b) => { out += new TextDecoder().decode(b); } });
+v.image("alpine", pack);
+v.snapshotSource(snap.length, (off, len, dst) => {
+  const o = Number(off);
+  if (o + len > snap.length) return -5;
+  dst.set(snap.subarray(o, o + len));
+  return 0;
+});
+const rc = await v.run(["restore", "--lazy", "--root", "alpine", "--remap", "/tmp", "/snap"]);
+if (rc !== 0 || !out.includes("from-pack") || !out.includes("PACK_CHILD_OK") || !out.includes("PACK_PARENT_DONE")) {
+  throw new Error(`MP7 failed: rc=${rc} out=${JSON.stringify(out)}`);
+}
+console.log("MP7 (rosetta ELFROOT3 pack -> wasm ELFROOT3 pack --lazy, zero --remap /): PASS");
+process.exit(0);
+EOF
+
+# 8. macOS AArch64 MP8 (optional when arm64 worker + arm64 pack are present):
+#    Default PIE (no --debug window) + --debug window in-process multi-process snapshot & --lazy restore
+ARM64_BIN="${VMIA_ARM64_BIN:-$OUT/arm64/vmia}"
+ARM64_PACK="${VMIA_TEST_ARM64_PACK:-/tmp/alpine-arm64.pack}"
+if [ "$(uname -m)" = "arm64" ] && [ -x "$ARM64_BIN" ] && [ -f "$ARM64_PACK" ]; then
+  rm -f "$OUT/mp8-pie.snap" "$OUT/mp8-pie.log" "$OUT/mp8-win.snap" "$OUT/mp8-win.log"
+  "$ARM64_BIN" run --name mp8pie --root "$ARM64_PACK" /bin/sh -c '
+    (sleep 1; echo ARM64_PIE_CHILD) &
+    echo MP8_PIE_READY
+    wait
+    echo ARM64_PIE_DONE
+  ' >"$OUT/mp8-pie.log" 2>&1 &
+  MP8A=$!
+  for _ in $(seq 1 60); do grep -q "MP8_PIE_READY" "$OUT/mp8-pie.log" 2>/dev/null && break; sleep 0.05; done
+  sleep 0.15
+  "$ARM64_BIN" snapshot --exit mp8pie "$OUT/mp8-pie.snap"
+  wait "$MP8A" || true
+  OUT_MP8A=$("$ARM64_BIN" restore --lazy --root "$ARM64_PACK" "$OUT/mp8-pie.snap")
+  echo "$OUT_MP8A" | grep -q "ARM64_PIE_CHILD"
+  echo "$OUT_MP8A" | grep -q "ARM64_PIE_DONE"
+
+  "$ARM64_BIN" run --debug window=linear:4 --name mp8win --root "$ARM64_PACK" /bin/sh -c '
+    (sleep 1; echo ARM64_WIN_CHILD) &
+    echo MP8_WIN_READY
+    wait
+    echo ARM64_WIN_DONE
+  ' >"$OUT/mp8-win.log" 2>&1 &
+  MP8B=$!
+  for _ in $(seq 1 60); do grep -q "MP8_WIN_READY" "$OUT/mp8-win.log" 2>/dev/null && break; sleep 0.05; done
+  sleep 0.15
+  "$ARM64_BIN" snapshot --exit mp8win "$OUT/mp8-win.snap"
+  wait "$MP8B" || true
+  OUT_MP8B=$("$ARM64_BIN" restore --debug window=linear:4 --lazy --root "$ARM64_PACK" "$OUT/mp8-win.snap")
+  echo "$OUT_MP8B" | grep -q "ARM64_WIN_CHILD"
+  echo "$OUT_MP8B" | grep -q "ARM64_WIN_DONE"
+  echo "MP8 (macOS AArch64 PIE + --debug window MP --lazy on ELFROOT3 pack): PASS"
+fi
+echo "tests/snapshot-lazy/run_multiprocess.sh: ALL MULTIPROCESS TESTS PASS"

@@ -75,6 +75,7 @@ int worker_start_encode(const WorkerStart *start, char **data, size_t *size) {
     pair(&out, "dns", start->dns);
     pair(&out, "remap", start->remap);
     pair(&out, "restore-url", start->restore_url);
+    pair(&out, "root-url", start->root_url);
     char numbuf[32];
     if (start->restore_member_count > 1) {
         snprintf(numbuf, sizeof(numbuf), "%u", start->restore_member);
@@ -145,6 +146,7 @@ int worker_start_decode(const char *data, size_t size, WorkerStart *start) {
         else if (!strcmp(key, "dns")) error = once(&start->dns, value);
         else if (!strcmp(key, "remap")) error = once(&start->remap, value);
         else if (!strcmp(key, "restore-url")) error = once(&start->restore_url, value);
+        else if (!strcmp(key, "root-url")) error = once(&start->root_url, value);
         else if (!strcmp(key, "restore-member")) {
             char *end = NULL;
             unsigned long v = strtoul(value, &end, 10);

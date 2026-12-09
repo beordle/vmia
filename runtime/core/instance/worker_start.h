@@ -33,6 +33,8 @@ typedef struct {
     const char *remap;
     // Optional http:// or https:// URL when restoring directly from COS/S3 instead of a local fd.
     const char *restore_url;
+    // Optional http:// or https:// URL when --root names a remote COS/S3 ELFROOT3 rootfs pack.
+    const char *root_url;
     // Multi-process SNAPSHOT_SESSION restore: member index (0 = leader, 1..N-1 = peer), total
     // member count, and the member's recorded guest PID (for remote HTTP/COS restore).
     uint32_t restore_member, restore_member_count, restore_member_pid;

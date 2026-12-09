@@ -78,6 +78,7 @@ enum {
     ROOTFS_UPPER = 1u << 2,     // the writable layer over the mount before it
     ROOTFS_SCRATCH = 1u << 3,   // the launcher's own directory: a restore takes another (KernelFsSnapshot.rebind)
     ROOTFS_PACK = 1u << 4,      // a read-only ELFROOT3 rootfs pack (core/fs/imagefs.h), fd passed to worker
+    ROOTFS_PACK_URL = 1u << 5,  // remote http(s):// ELFROOT3 rootfs pack URL (opened by worker via HTTP Range)
 };
 
 // A directory of one launcher mount: a host descriptor of it, or -1 for the mount's root. The

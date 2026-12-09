@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -344,7 +345,7 @@ const KernelHostfsLower proxy_fs_hostfs = {
 _Static_assert(ROOTFS_PREFIX_MAX == sizeof(((KernelMount *)0)->prefix), "a launcher mount's prefix is a mount table's");
 
 int proxy_fs_open(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, struct Instance *instance, const KernelBlockHooks *block,
-                  KernelMountPlan *plan, KernelMountPlanDir dirs[ROOTFS_MOUNT_MAX]) {
+                  const char *root_url, KernelMountPlan *plan, KernelMountPlanDir dirs[ROOTFS_MOUNT_MAX]) {
     *plan = (KernelMountPlan){.dirs = dirs};
     unsigned count = 1;
     for (unsigned mount = 0; mount < count; ++mount) {
@@ -372,6 +373,26 @@ int proxy_fs_open(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, struct Instance *in
         fs[mount] = (ProxyFs){.channel = channel, .mount = (int)mount, .flags = given, .pack_fd = -1};
         strcpy(fs[mount].prefix, reply.mounts.prefix);
         if (given & ROOTFS_PACK) {
+            if (given & ROOTFS_PACK_URL) {
+                if (received_fd >= 0) close(received_fd);
+                if (mount != 0 || !root_url) return -LINUX_EIO;
+                SnapshotHttpImageFs *himg = calloc(1, sizeof(*himg));
+                if (!himg) return -LINUX_ENOMEM;
+                char err[256] = {0};
+                int error = snapshot_http_imagefs_open(himg, root_url, err, sizeof(err));
+                if (error) {
+                    fprintf(stderr, "vmia: %s: %s\n", root_url, err[0] ? err : "cannot open remote rootfs pack");
+                    free(himg);
+                    return error;
+                }
+                fs[mount].http_image = himg;
+                plan->root = (KernelFsLayer){kernel_indexfs_ops_of(&himg->image.index), &himg->image.index,
+                                             kernel_imagefs_root(&himg->image)};
+                plan->root_flags = KERNEL_MOUNT_READ_ONLY;
+                plan->root_is_host = 0;
+                if (given & ROOTFS_WRITABLE) plan->upper = KERNEL_MOUNT_UPPER_TMPFS;
+                continue;
+            }
             if (mount != 0 || received_fd < 0) {
                 if (received_fd >= 0) close(received_fd);
                 return -LINUX_EIO;

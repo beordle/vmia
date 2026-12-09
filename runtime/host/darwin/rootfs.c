@@ -43,7 +43,11 @@ int rootfs_config_from_spec(const RunSpec *spec, RootfsConfig *config, char *mes
     }
     *config = (RootfsConfig){0};
     unsigned root_flags = mount_flags(&spec->root);
-    if (spec->root_kind == RUN_ROOT_PACK) root_flags |= ROOTFS_PACK;
+    if (spec->root_kind == RUN_ROOT_PACK) {
+        root_flags |= ROOTFS_PACK;
+        if (!strncmp(spec->root.host, "http://", 7) || !strncmp(spec->root.host, "https://", 8))
+            root_flags |= ROOTFS_PACK_URL;
+    }
     int error = add_source(config, spec->root.host, "/", root_flags, message, capacity);
     if (!error && spec->upper)
         error = add_source(config, spec->upper, "/", ROOTFS_WRITABLE | ROOTFS_UPPER, message, capacity);
@@ -59,6 +63,10 @@ static int add_mount(Rootfs *fs, const char *host, const char *guest, unsigned f
     *mount = (RootfsMount){.flags = flags, .pack_fd = -1};
     strcpy(mount->prefix, guest);
     if (flags & ROOTFS_PACK) {
+        if (flags & ROOTFS_PACK_URL) {
+            ++fs->count;
+            return 0;
+        }
         int fd = open(host, O_RDONLY | O_CLOEXEC);
         if (fd < 0) return errno;
         struct stat st;

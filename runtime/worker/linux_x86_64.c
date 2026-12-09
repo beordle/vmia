@@ -302,6 +302,7 @@ static struct {
     int pack;
     void *pack_bytes;
     size_t pack_size;
+    SnapshotHttpImageFs http_image;
     KernelImageFs image;
     DirFs upper;
     KernelHostfs root_host, upper_host; // the two as the guest sees them (core/fs/hostfs.h)
@@ -445,6 +446,17 @@ static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, c
     if (!kernel_imagefs_contents(file, &bytes, &size)) {
         MmSource copy = {.host_file = -1, .contents = bytes, .length = size};
         return linux_memory_map(&self->space, args, &copy);
+    }
+    if (kernel_imagefs_is_file(file)) {
+        unsigned char *slice = NULL;
+        size_t slice_len = 0;
+        int err = kernel_imagefs_read_slice(file, args[5], (size_t)args[1], &slice, &slice_len);
+        if (err) return err;
+        uint64_t zero_off[6] = {args[0], args[1], args[2], args[3], args[4], 0};
+        MmSource copy = {.host_file = -1, .contents = slice, .length = slice_len};
+        int64_t res = linux_memory_map(&self->space, zero_off, &copy);
+        free(slice);
+        return res;
     }
     // The host file holds the pages (a FUSE passthrough open's is its backing file).
     const GuestFdResource *host = guest_resource_host_file(file);
@@ -1575,6 +1587,14 @@ static KernelFsLayer open_directory(const RunMount *mount, const char *option, D
 // layer (core/fs/imagefs.h): its descriptor is what the loader maps the pack's programs from
 // (KernelImageFs.host_file).
 static KernelFsLayer open_pack(const char *path) {
+    if (!strncmp(path, "http://", 7) || !strncmp(path, "https://", 8)) {
+        char err[256] = {0};
+        if (snapshot_http_imagefs_open(&worker.http_image, path, err, sizeof(err)))
+            fail_setting("--root", err[0] ? err : "cannot open remote rootfs pack");
+        return (KernelFsLayer){kernel_indexfs_ops_of(&worker.http_image.image.index),
+                               &worker.http_image.image.index,
+                               kernel_imagefs_root(&worker.http_image.image)};
+    }
     struct stat status;
     worker.pack = open(path, O_RDONLY | O_CLOEXEC);
     if (worker.pack < 0 || fstat(worker.pack, &status) || !S_ISREG(status.st_mode) || !status.st_size)

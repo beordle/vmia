@@ -31,8 +31,10 @@ const char *windows_mounts_host_directory(WindowsMounts *mounts, void *root, con
 
 const char *windows_mounts_from_options(WindowsMounts *mounts, const WindowsWorkerOptions *options) {
     mounts->rootfs = options->rootfs != INVALID_HANDLE_VALUE ? options->rootfs : NULL;
-    mounts->rootfs_upper = mounts->rootfs && options->rootfs_upper != INVALID_HANDLE_VALUE ? options->rootfs_upper : NULL;
-    mounts->rootfs_writable = mounts->rootfs && (options->rootfs_writable || mounts->rootfs_upper);
+    mounts->rootfs_url = options->start.root_url;
+    int has_pack = mounts->rootfs != NULL || mounts->rootfs_url != NULL;
+    mounts->rootfs_upper = has_pack && options->rootfs_upper != INVALID_HANDLE_VALUE ? options->rootfs_upper : NULL;
+    mounts->rootfs_writable = has_pack && (options->rootfs_writable || mounts->rootfs_upper);
     const char *failure = NULL;
     for (size_t index = 0; !failure && index < options->mount_count; ++index) {
         const WindowsWorkerMount *mount = &options->mounts[index];
@@ -111,8 +113,21 @@ const char *windows_mounts_mount(WindowsMounts *mounts, KernelFiles *files, Gues
     if (root) {
         if (open_host(mounts, root, &plan.root, &plan.root_flags)) return "the root host directory is not a directory";
         plan.root_is_host = 1;
-    } else if (mounts->rootfs) {
-        if (open_pack(mounts, &plan.root)) return "invalid read-only Linux rootfs pack";
+    } else if (mounts->rootfs || mounts->rootfs_url) {
+        if (mounts->rootfs_url) {
+            SnapshotHttpImageFs *himg = calloc(1, sizeof(*himg));
+            if (!himg) return "out of memory for remote rootfs pack";
+            char err[256] = {0};
+            if (snapshot_http_imagefs_open(himg, mounts->rootfs_url, err, sizeof(err))) {
+                free(himg);
+                return "cannot open remote Linux rootfs pack";
+            }
+            mounts->http_image = himg;
+            plan.root = (KernelFsLayer){kernel_indexfs_ops_of(&himg->image.index), &himg->image.index,
+                                        kernel_imagefs_root(&himg->image)};
+        } else {
+            if (open_pack(mounts, &plan.root)) return "invalid read-only Linux rootfs pack";
+        }
         plan.root_flags = KERNEL_MOUNT_READ_ONLY;
         if (mounts->rootfs_upper) {
             if (windows_dir_fs_adopt(&mounts->upper, mounts->rootfs_upper, block)) return "cannot open the upper layer";
