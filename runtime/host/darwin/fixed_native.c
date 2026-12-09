@@ -505,7 +505,11 @@ const char *fixed_native_install(DarwinGuestSpace *space, const ElfImage *progra
         img_end = memory->fixed_end;
     } else {
         uint64_t prog_bias = 0;
-        uint64_t prog_hint = !program->fixed && darwin_space_identity(space) ? MM_ARENA_PROGRAMS : 0;
+        uint64_t prog_hint = !program->fixed &&
+                                     (darwin_space_identity(space) ||
+                                      (space->kind == DARWIN_SPACE_CHUNKED && space->snapshots))
+                                 ? MM_ARENA_PROGRAMS
+                                 : 0;
         const char *err = load_interpreter_segments(space, program, program_file, page, regions, &prog_bias,
                                                     program->fixed, prog_hint);
         if (err) { free(regions); return err; }
@@ -1680,6 +1684,12 @@ static int start_snapshot_gate(int snapshots) {
     snapshot_engine.inprocess = engine.inprocess;
     snapshot_engine.diagnostic_fd = engine.diagnostic_fd;
     return darwin_snapshot_gate_start(&snapshot_engine);
+}
+
+const DarwinSnapshotEngine *fixed_native_snapshot_engine(void) {
+    snapshot_engine.inprocess = engine.inprocess;
+    snapshot_engine.diagnostic_fd = engine.diagnostic_fd;
+    return &snapshot_engine;
 }
 
 int fixed_native_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entry, int diagnostic_fd, int trace,

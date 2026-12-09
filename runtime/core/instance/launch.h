@@ -93,6 +93,12 @@ typedef enum { INSTANCE_PATH_NONE, INSTANCE_PATH_FILE, INSTANCE_PATH_DIRECTORY }
 InstancePathKind instance_path_kind(const char *path);
 // Makes the directory `path` and the ones above it that are missing, private to this user.
 int instance_make_directory(const char *path);
+// Calls `each` with each entry name (excluding "." and "..") in `directory`. Returns 0 when
+// `directory` does not exist; INSTANCE_FAILED with why on stderr on read error.
+int instance_list_dir(const char *directory, void (*each)(const char *name, void *context), void *context);
+// Recursively removes a file, symbolic link, or directory tree without following symbolic links.
+// Returns 0 or INSTANCE_FAILED with why on stderr.
+int instance_remove_tree(const char *path);
 
 // A file written whole or not at all (a download: refactor/34-fetch.md): its bytes go to a name
 // beside `path` that is this process's own, which instance_file_commit renames to `path`, replacing

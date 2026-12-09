@@ -24,6 +24,7 @@
 #include "../host/darwin/gles_eagl.h"
 #include "../host/darwin/host_abilities.h"
 #include "../host/darwin/instance_service.h"
+#include "../host/darwin/snapshot_gate.h"
 #include "../host/darwin/window_memory.h"
 #include "../abi/guest_abi.h"
 #include "core/audio/dsp.h"
@@ -34,6 +35,7 @@
 #include "core/gpu/virtgpu.h"
 #include "core/instance/instance.h"
 #include "core/instance/window_setting.h"
+#include "core/instance/worker_start.h"
 #include "core/linux_errno.h"
 #include "core/task/cred.h"
 #include "core/tty/pty.h"
@@ -50,6 +52,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
@@ -81,6 +84,10 @@ struct VmiaIosInstance {
     DarwinIosGles *gles;
     DarwinGui *gui;
     int diagnostic_fd;
+    int restore_fd;
+    int snapshot_exit;
+    char *remap;
+    WorkerStart restore_start;
     // The shell's side of the guest's streams: core/tty/pty.h's console master when RunSpec.tty is
     // set (zero host posix_openpt usage, iOS App Sandbox safe), or the pipes' ends otherwise.
     GuestFileDescription *console;
@@ -121,13 +128,12 @@ static int refuse(char *message, size_t capacity, const char *why) {
 // Whether this worker can run `spec`, and the guest window it asks for (--debug window, else
 // DEFAULT_WINDOW; core/instance/window_setting.h) into *window. 0, or EINVAL with why in `message`.
 static int check_spec(const RunSpec *spec, WindowSetting *window, char *message, size_t capacity) {
-    if (spec->restore) return refuse(message, capacity, "the iOS worker restores no snapshot yet");
-    if (!spec->argv.count) return refuse(message, capacity, "no program to run");
+    if (!spec->restore && !spec->argv.count) return refuse(message, capacity, "no program to run");
     if (!spec->state_dir || !*spec->state_dir) return refuse(message, capacity, "no state directory");
     if (spec->platform && strcmp(spec->platform, "linux/arm64"))
         return refuse(message, capacity, "the iOS worker runs linux/arm64 programs");
-    if (spec->cpu || spec->insn_policy)
-        return refuse(message, capacity, "the Darwin workers take no --cpu or instruction policy yet");
+    if (spec->insn_policy)
+        return refuse(message, capacity, "the Darwin workers take no instruction policy yet");
     if (spec->publish.count || spec->detach || spec->serial_count || spec->name)
         return refuse(message, capacity, "the iOS worker takes none of -p, -d, --name or serial ports");
     // The switches are set once, here, before any thread of the instance runs.
@@ -296,7 +302,7 @@ static void *read_output(void *argument) {
 static void instance_ended(void *context, int status) {
     VmiaIosInstance *self = context;
     pthread_mutex_lock(&self->lock);
-    self->status = status;
+    self->status = self->snapshot_exit ? 0 : status;
     self->ended = 1;
     pthread_cond_broadcast(&self->changed);
     pthread_mutex_unlock(&self->lock);
@@ -307,8 +313,11 @@ static void instance_ended(void *context, int status) {
 
 static const char *start_root(VmiaIosInstance *self, GuestAddress *sp, GuestAddress *entry) {
     const RunSpec *spec = self->spec;
-    const char *cpu_error = fixed_native_choose_cpu(spec->cpu);
-    if (cpu_error) return cpu_error;
+    int restoring = spec->restore != NULL;
+    if (!restoring) {
+        const char *cpu_error = fixed_native_choose_cpu(spec->cpu);
+        if (cpu_error) return cpu_error;
+    }
     size_t page = guest_abi_aarch64.page_size;
     const char *page_error = guest_abi_check_host_page(&guest_abi_aarch64, (size_t)getpagesize());
     if (page_error) return page_error;
@@ -316,6 +325,12 @@ static const char *start_root(VmiaIosInstance *self, GuestAddress *sp, GuestAddr
     if (window->kind == WINDOW_SETTING_LINEAR ? darwin_space_init_linear(&self->space, page, window->bytes)
                                               : darwin_space_init_chunked(&self->space, page, window->shift, window->bytes))
         return "cannot reserve the guest window";
+    if (self->space.kind == DARWIN_SPACE_CHUNKED) {
+        // Place PIE programs and stacks inside [MM_ARENA, MM_ARENA_END) so snapshots taken on iOS
+        // restore directly on macOS arm64 and Linux aarch64.
+        self->space.snapshots = 1;
+        self->space.top = self->space.next = MM_ARENA_END;
+    }
     // The instance's identity (refactor/15-credentials.md), which its process table keeps.
     if (kernel_identity_setup(spec->user, spec->allow_setuid ? "1" : NULL)) return "--user is not UID or UID:GID";
     // The process's first thread, before any other runs; fixed_native_run carries it on.
@@ -325,7 +340,7 @@ static const char *start_root(VmiaIosInstance *self, GuestAddress *sp, GuestAddr
     aarch64_guest_set_diagnostics(self->diagnostic_fd, 0);
     darwin_guest_set_settings(&self->settings);
     linux_trace_set_mask(linux_trace_parse(spec->trace));
-    if (darwin_guest_init(&self->space.memory, &self->space, self->service.broker[1], &aarch64_guest_engine, 0))
+    if (darwin_guest_init(&self->space.memory, &self->space, self->service.broker[1], &aarch64_guest_engine, restoring))
         return "cannot initialize guest descriptors";
     if (spec->gpu) {
         self->gles = darwin_ios_gles_start(self->message, self->capacity);
@@ -361,6 +376,15 @@ static const char *start_root(VmiaIosInstance *self, GuestAddress *sp, GuestAddr
     }
     // Every fork and execve of the instance stays in this host process: there is no other way here.
     aarch64_guest_start_inprocess(&self->inprocess);
+    if (restoring) {
+        int fd = open(spec->restore, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            snprintf(self->message, self->capacity, "cannot open %s: %s", spec->restore, strerror(errno));
+            return self->message;
+        }
+        self->restore_fd = fd;
+        return NULL;
+    }
     // The guest's environment: its own PATH, HOME and LANG, TERM with a terminal, and what -e sets.
     char *const terminal_environment[] = {"TERM=xterm-256color", NULL};
     char *const no_environment[] = {NULL};
@@ -377,14 +401,44 @@ static const char *start_root(VmiaIosInstance *self, GuestAddress *sp, GuestAddr
     return result;
 }
 
+static void ios_restore_ready(const void *context) {
+    VmiaIosInstance *self = (VmiaIosInstance *)((const char *)context - offsetof(VmiaIosInstance, restore_start));
+    set_state(self, &self->started, 1);
+    pthread_mutex_lock(&self->lock);
+    while (!self->reader_ready) pthread_cond_wait(&self->changed, &self->lock);
+    pthread_mutex_unlock(&self->lock);
+}
+
 static void *run_root(void *argument) {
     VmiaIosInstance *self = argument;
-    GuestAddress sp, entry;
+    GuestAddress sp = {0}, entry = {0};
     const char *error = start_root(self, &sp, &entry);
     if (error) {
         if (error != self->message) snprintf(self->message, self->capacity, "%s", error);
         set_state(self, &self->started, -1);
         return NULL;
+    }
+    if (self->restore_fd >= 0) {
+        int fd = self->restore_fd;
+        self->restore_fd = -1;
+        self->restore_start = (WorkerStart){.restore = 1, .remap = self->remap};
+        int status = fixed_native_restore(&self->space, self->diagnostic_fd, 0, fd, 0, ios_restore_ready,
+                                          &self->restore_start);
+        if (!self->started) {
+            char diag[256] = {0};
+            if (self->outputs[1] >= 0) {
+                fcntl(self->outputs[1], F_SETFL, fcntl(self->outputs[1], F_GETFL) | O_NONBLOCK);
+                ssize_t n = read(self->outputs[1], diag, sizeof(diag) - 1);
+                if (n > 0) {
+                    while (n > 0 && (diag[n - 1] == '\n' || diag[n - 1] == '\r')) --n;
+                    diag[n] = 0;
+                }
+            }
+            snprintf(self->message, self->capacity, "%s", diag[0] ? diag : "cannot restore snapshot");
+            set_state(self, &self->started, -1);
+            return NULL;
+        }
+        darwin_host_end(status);
     }
     set_state(self, &self->started, 1);
     pthread_mutex_lock(&self->lock);
@@ -395,6 +449,37 @@ static void *run_root(void *argument) {
     // error.
     int status = fixed_native_run(&self->space, sp, entry, self->diagnostic_fd, 0, 0);
     darwin_host_end(status);
+}
+
+static int peek_snapshot_pid(const char *path, int32_t *pid_out) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return errno;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        int err = errno ? errno : EINVAL;
+        close(fd);
+        return err;
+    }
+    size_t size = (size_t)st.st_size;
+    void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (data == MAP_FAILED) return errno;
+    int error = EINVAL;
+    SnapshotReader reader, section;
+    uint32_t type = 0, flags = 0;
+    if (!snapshot_reader_init(&reader, data, size)) {
+        while (snapshot_next(&reader, &type, &flags, &section) > 0) {
+            if (type != SNAPSHOT_PROCESS) continue;
+            uint32_t recorded = snapshot_get_u32(&section);
+            if (!section.error && recorded > 0 && recorded <= INT32_MAX) {
+                *pid_out = (int32_t)recorded;
+                error = 0;
+            }
+            break;
+        }
+    }
+    munmap(data, size);
+    return error;
 }
 
 // ---- The shell's calls ------------------------------------------------------------------------
@@ -417,6 +502,12 @@ int vmia_ios_start(const RunSpec *spec, const VmiaIosCallbacks *callbacks, VmiaI
     self->window = window;
     self->message = message;
     self->capacity = capacity;
+    self->restore_fd = -1;
+    if (run_spec_remap(spec, &self->remap)) {
+        free(self);
+        atomic_flag_clear(&taken);
+        return ENOMEM;
+    }
     pthread_mutex_init(&self->lock, NULL);
     pthread_cond_init(&self->changed, NULL);
     kernel_blocker_init(&self->console_blocker);
@@ -440,12 +531,20 @@ int vmia_ios_start(const RunSpec *spec, const VmiaIosCallbacks *callbacks, VmiaI
     error = open_streams(self, spec->tty, guest);
     if (error) return refuse(message, capacity, "cannot make the guest's standard streams"), error;
     self->settings = (DarwinGuestSettings){.streams = {guest[0], guest[1], guest[2]}, .egress = spec->egress,
-                                           .dns = spec->dns, .publish = spec->publish.items,
+                                           .dns = spec->dns, .remap = self->remap, .publish = spec->publish.items,
                                            .publish_count = spec->publish.count};
     self->diagnostic_fd = fcntl(guest[2], F_DUPFD_CLOEXEC, 0);
     // The instance's service, a thread of this process (instance_service.h).
+    int32_t restore_pid = 0;
+    if (spec->restore) {
+        error = peek_snapshot_pid(spec->restore, &restore_pid);
+        if (error) {
+            snprintf(message, capacity, "cannot read snapshot %s: %s", spec->restore, strerror(error));
+            return error;
+        }
+    }
     error = instance_service_init(&self->service, &mounts, scratch, NULL, spec->egress);
-    if (!error) error = instance_service_start(&self->service, getpid());
+    if (!error) error = instance_service_start_restore(&self->service, getpid(), restore_pid);
     if (error) {
         snprintf(message, capacity, "cannot start the instance's service: %s", strerror(error));
         return error;
@@ -521,6 +620,18 @@ int vmia_ios_signal(VmiaIosInstance *self, int signal) {
 
 int vmia_ios_stop(VmiaIosInstance *self) { return vmia_ios_signal(self, LINUX_SIGKILL); }
 
+int vmia_ios_snapshot(VmiaIosInstance *self, const char *path, int exit_after, char *message, size_t capacity) {
+    if (!self) return EINVAL;
+    int error = darwin_snapshot_capture_file(fixed_native_snapshot_engine(), path, 0, message, capacity);
+    if (!error && exit_after) {
+        pthread_mutex_lock(&self->lock);
+        self->snapshot_exit = 1;
+        pthread_mutex_unlock(&self->lock);
+        vmia_ios_stop(self);
+    }
+    return error;
+}
+
 int vmia_ios_wait(VmiaIosInstance *self, int *status) {
     pthread_mutex_lock(&self->lock);
     while (!self->reported) pthread_cond_wait(&self->changed, &self->lock);
@@ -555,6 +666,8 @@ void vmia_ios_destroy(VmiaIosInstance *self) {
     for (int i = 0; i < 2; ++i)
         if (self->outputs[i] >= 0) close(self->outputs[i]);
     if (self->diagnostic_fd >= 0) close(self->diagnostic_fd);
+    if (self->restore_fd >= 0) close(self->restore_fd);
+    free(self->remap);
     fixed_native_reset(&self->space);
     darwin_space_destroy(&self->space);
     instance_service_stop(&self->service);
