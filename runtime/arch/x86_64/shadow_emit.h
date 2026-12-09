@@ -146,6 +146,8 @@ typedef struct X86ThreadState {
     // .error).
     int fault_has_trap;
     uint32_t fault_trapno, fault_error;
+    // Set when on_sigsys redirects a native-page syscall onto the dispatch stack.
+    int native_syscall;
     // The block identity the thread's next translation makes one instruction of, transient
     // (X86TranslateRequest.single_instruction); 0 for none.
     uint64_t single_rip;

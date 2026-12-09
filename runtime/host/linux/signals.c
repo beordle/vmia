@@ -15,6 +15,7 @@
 #include "core/task/task.h"
 #include "core/task/vfork.h"
 #include "core/task/process_set.h"
+#include "core/util/debug_options.h"
 #include "../posix/host_file.h"
 
 #include <errno.h>
@@ -49,6 +50,7 @@ void linux_signals_open(LinuxSignals *signals, KernelProcess *process, GuestFdTa
 
 // The engine's own: faults in guest code, which it handles (host/linux/shadow_x86_64.c).
 static int engine_signal(int signal) {
+    if (signal == SIGSYS && debug_option("shadow-hybrid")) return 1;
     return signal == SIGSEGV || signal == SIGBUS || signal == SIGILL || signal == SIGFPE || signal == SIGTRAP;
 }
 

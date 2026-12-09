@@ -166,6 +166,14 @@ typedef struct CodePage {
     struct CodePage *next;
 } CodePage;
 
+enum { X86_HYBRID_PAGE_BUCKETS = 4096, HYBRID_STATE_SHADOW = 1, HYBRID_STATE_NATIVE = 2 };
+typedef struct HybridPage {
+    uint64_t page;
+    uint8_t state;
+    uint16_t nx_exits;
+    struct HybridPage *next;
+} HybridPage;
+
 // The engine's tables, in memory the host empties without writing it (X86ShadowHost.allocate_tables):
 // a page whose last X86_TABLE_ENTRIES bytes are the lookup table's empty header, the table's
 // address (shadow_abi.h); the lookup table's entries after it; then the block buckets.
@@ -243,6 +251,8 @@ struct X86ShadowSpace {
     KernelCond translated;
     DirectPatch *patches;
     CodePage *code_pages[X86_CODE_PAGE_BUCKETS];
+    HybridPage *hybrid_pages[X86_HYBRID_PAGE_BUCKETS];
+    int hybrid_tripped; // set when NX ping-pong circuit breaker demotes native pages back to Shadow
     // The write watches on code that may change (engine/shadow/watch.h): which pages are read-only
     // while code translated from them lives, what a write to one drops, and shared code by object.
     ShadowWatch watch;
