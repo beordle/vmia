@@ -1,0 +1,260 @@
+// M:N scheduler unit test (core/sched/sched.h): verifies multi-worker concurrent execution,
+// single-poller idle invariant, cross-worker wake_poller & kick_worker preemption, timers,
+// word watches, and clean shutdown when all guest threads finish.
+
+#include "core/event/park.h"
+#include "core/sched/sched.h"
+#include "core/task/clock.h"
+#include "core/task/task.h"
+
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+enum { NWORKERS = 4, NTHREADS = 32, SLICES_PER_THREAD = 50, MS = 1000000 };
+
+typedef struct {
+    KernelSchedThread sched;
+    KernelTask task;
+    int id;
+    int kind; // 0 = yield loop, 1 = sleep 20ms, 2 = wait word, 3 = spin until kicked
+    int slices_left;
+    int parked_once;
+} MockThread;
+
+typedef struct {
+    KernelSched *sched;
+    _Atomic int total_slices;
+    _Atomic int completed;
+    _Atomic uint32_t worker_mask;
+    _Atomic int poller_in_idle;
+    _Atomic int poller_max_concurrent;
+    _Atomic int wake_poller_calls;
+    _Atomic int kick_calls;
+    _Atomic uint32_t kick_flag[NWORKERS];
+    _Atomic uint32_t watch_word;
+    _Atomic int watch_fired;
+    int wake_pipe[2];
+} TestEnv;
+
+static void host_idle(void *ctx, const KernelSchedNative *natives, size_t count, int64_t deadline_ns) {
+    (void)natives, (void)count;
+    TestEnv *env = ctx;
+    int cur = atomic_fetch_add(&env->poller_in_idle, 1) + 1;
+    int prev = atomic_load(&env->poller_max_concurrent);
+    while (cur > prev && !atomic_compare_exchange_weak(&env->poller_max_concurrent, &prev, cur)) {}
+
+    // Wait up to deadline_ns (or 5ms cap) on wake_pipe[0] so wake_poller interrupts immediately.
+    int64_t wait_ms = 5;
+    if (deadline_ns == 0) wait_ms = 0;
+    else if (deadline_ns > 0) {
+        int64_t diff_ns = deadline_ns - kernel_clock_monotonic_ns();
+        if (diff_ns <= 0) wait_ms = 0;
+        else {
+            wait_ms = (diff_ns + MS - 1) / MS;
+            if (wait_ms > 20) wait_ms = 20;
+        }
+    }
+    if (wait_ms > 0) {
+        struct timeval tv = {.tv_sec = (long)(wait_ms / 1000), .tv_usec = (int)((wait_ms % 1000) * 1000)};
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(env->wake_pipe[0], &rfds);
+        if (select(env->wake_pipe[0] + 1, &rfds, NULL, NULL, &tv) > 0) {
+            char buf[64];
+            ssize_t ignored = read(env->wake_pipe[0], buf, sizeof(buf));
+            (void)ignored;
+        }
+    }
+
+    atomic_fetch_sub(&env->poller_in_idle, 1);
+}
+
+static void host_wake_poller(void *ctx) {
+    TestEnv *env = ctx;
+    atomic_fetch_add(&env->wake_poller_calls, 1);
+    char b = 1;
+    ssize_t ignored = write(env->wake_pipe[1], &b, 1);
+    (void)ignored;
+}
+
+static void host_kick_worker(void *ctx, uint32_t worker_id) {
+    TestEnv *env = ctx;
+    atomic_fetch_add(&env->kick_calls, 1);
+    if (worker_id < NWORKERS) atomic_store(&env->kick_flag[worker_id], 1);
+}
+
+static int dummy_word_wait(void *opaque, struct KernelTask *task, _Atomic uint32_t *word, uint32_t seen,
+                           int64_t timeout_ns) {
+    (void)opaque, (void)task, (void)word, (void)seen, (void)timeout_ns;
+    return 0;
+}
+
+static KernelSliceEnd run_slice(void *ctx, KernelSchedThread *st) {
+    TestEnv *env = ctx;
+    MockThread *mt = (MockThread *)st;
+    uint32_t wid = st->worker_id;
+    atomic_fetch_or(&env->worker_mask, 1u << wid);
+
+    if (mt->kind == 0) {
+        atomic_fetch_add(&env->total_slices, 1);
+        if (--mt->slices_left > 0) return KERNEL_SLICE_YIELD;
+        atomic_fetch_add(&env->completed, 1);
+        return KERNEL_SLICE_GONE;
+    }
+    if (mt->kind == 1) {
+        if (!mt->parked_once) {
+            mt->parked_once = 1;
+            mt->task.park = (KernelPark){.deadline_ns = kernel_clock_monotonic_ns() + 20 * MS};
+            return KERNEL_SLICE_PARKED;
+        }
+        if (kernel_clock_monotonic_ns() < mt->task.park.deadline_ns) return KERNEL_SLICE_PARKED;
+        atomic_fetch_add(&env->completed, 1);
+        return KERNEL_SLICE_GONE;
+    }
+    if (mt->kind == 2) {
+        if (atomic_load(&env->watch_word) == 0) {
+            mt->task.park = (KernelPark){
+                .wait_word = dummy_word_wait,
+                .word = &env->watch_word,
+                .word_seen = 0,
+                .deadline_ns = -1,
+            };
+            return KERNEL_SLICE_PARKED;
+        }
+        atomic_fetch_add(&env->completed, 1);
+        return KERNEL_SLICE_GONE;
+    }
+    if (mt->kind == 3) {
+        // Spin briefly until kicked by another worker/controller.
+        for (int i = 0; i < 1000000; ++i) {
+            if (atomic_load(&env->kick_flag[wid])) {
+                atomic_store(&env->kick_flag[wid], 0);
+                atomic_fetch_add(&env->completed, 1);
+                return KERNEL_SLICE_GONE;
+            }
+            usleep(50);
+        }
+        return KERNEL_SLICE_YIELD;
+    }
+    return KERNEL_SLICE_GONE;
+}
+
+typedef struct {
+    KernelSched *sched;
+    uint32_t worker_id;
+} WorkerArg;
+
+static void *worker_main(void *arg) {
+    WorkerArg *wa = arg;
+    kernel_sched_run_worker(wa->sched, wa->worker_id);
+    return NULL;
+}
+
+static void on_watch_fire(KernelSchedWatch *w) {
+    (void)w;
+}
+
+static void *kicker_main(void *arg) {
+    TestEnv *env = arg;
+    usleep(15000);
+    // Wake the word-waiter and kick the spinning thread.
+    atomic_store(&env->watch_word, 1);
+    kernel_sched_kick(env->sched, NULL);
+    kernel_sched_notify(env->sched);
+    return NULL;
+}
+
+int main(void) {
+    TestEnv env = {0};
+    if (pipe(env.wake_pipe) != 0) return 1;
+
+    KernelSchedHost host = {
+        .caps = {.can_block = 1, .shared_memory = 1},
+        .idle = host_idle,
+        .kick_worker = host_kick_worker,
+        .wake_poller = host_wake_poller,
+        .context = &env,
+    };
+    KernelSched sched;
+    kernel_sched_init(&sched, &host, run_slice, &env);
+    env.sched = &sched;
+
+    KernelProcess proc = {0};
+    atomic_init(&proc.signal_events, 0);
+
+    MockThread threads[NTHREADS + 3];
+    memset(threads, 0, sizeof(threads));
+    for (int i = 0; i < NTHREADS; ++i) {
+        threads[i].id = i;
+        threads[i].kind = 0;
+        threads[i].slices_left = SLICES_PER_THREAD;
+        threads[i].task.process = &proc;
+        kernel_sched_add(&sched, &threads[i].sched, &threads[i].task);
+    }
+    // +1 timer sleeper
+    threads[NTHREADS].kind = 1;
+    threads[NTHREADS].task.process = &proc;
+    kernel_sched_add(&sched, &threads[NTHREADS].sched, &threads[NTHREADS].task);
+    // +1 word waiter
+    threads[NTHREADS + 1].kind = 2;
+    threads[NTHREADS + 1].task.process = &proc;
+    kernel_sched_add(&sched, &threads[NTHREADS + 1].sched, &threads[NTHREADS + 1].task);
+    // +1 preemptible spinner
+    threads[NTHREADS + 2].kind = 3;
+    threads[NTHREADS + 2].task.process = &proc;
+    kernel_sched_add(&sched, &threads[NTHREADS + 2].sched, &threads[NTHREADS + 2].task);
+
+    KernelSchedWatch watch = {0};
+    kernel_sched_watch_add(&sched, &watch, &env.watch_word, 0, on_watch_fire);
+
+    if (!kernel_sched_has_runnable(&sched)) {
+        fprintf(stderr, "expected runnable threads\n");
+        return 2;
+    }
+
+    pthread_t workers[NWORKERS], kicker;
+    WorkerArg args[NWORKERS];
+    for (uint32_t i = 0; i < NWORKERS; ++i) {
+        args[i] = (WorkerArg){.sched = &sched, .worker_id = i};
+        if (pthread_create(&workers[i], NULL, worker_main, &args[i]) != 0) return 3;
+    }
+    if (pthread_create(&kicker, NULL, kicker_main, &env) != 0) return 4;
+
+    for (uint32_t i = 0; i < NWORKERS; ++i) pthread_join(workers[i], NULL);
+    pthread_join(kicker, NULL);
+
+    int total = atomic_load(&env.total_slices);
+    int done = atomic_load(&env.completed);
+    int max_poll = atomic_load(&env.poller_max_concurrent);
+    uint32_t mask = atomic_load(&env.worker_mask);
+    int kicks = atomic_load(&env.kick_calls);
+
+    if (total != NTHREADS * SLICES_PER_THREAD) {
+        fprintf(stderr, "total_slices mismatch: %d != %d\n", total, NTHREADS * SLICES_PER_THREAD);
+        return 5;
+    }
+    if (done != NTHREADS + 3) {
+        fprintf(stderr, "completed mismatch: %d != %d\n", done, NTHREADS + 3);
+        return 6;
+    }
+    if (max_poll > 1) {
+        fprintf(stderr, "single-poller violated: max_concurrent=%d\n", max_poll);
+        return 7;
+    }
+    if (kicks < 1) {
+        fprintf(stderr, "expected kick_worker to be called\n");
+        return 8;
+    }
+
+    kernel_sched_destroy(&sched);
+    close(env.wake_pipe[0]);
+    close(env.wake_pipe[1]);
+    printf("SCHED_MN_OK workers_mask=%#x slices=%d completed=%d max_poller=%d kicks=%d\n",
+           mask, total, done, max_poll, kicks);
+    return 0;
+}

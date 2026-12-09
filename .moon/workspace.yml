@@ -1,0 +1,6 @@
+projects:
+  vmia: '.'
+
+vcs:
+  client: 'git'
+  defaultBranch: 'main'

@@ -139,6 +139,7 @@ static inline void kernel_rwlock_init(KernelRwLock *l) {
     pthread_rwlock_init(l, &attributes);
     pthread_rwlockattr_destroy(&attributes);
 #else
+    memset(l, 0, sizeof(*l));
     pthread_rwlock_init(l, NULL);
 #endif
 }

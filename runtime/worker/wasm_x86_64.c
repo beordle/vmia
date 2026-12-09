@@ -81,8 +81,11 @@
 #include "core/util/sha256.h"
 #include "display/display_wasm.h"
 #include "display/wayland_kernel.h"
+#include "core/audio/dsp.h"
 #include "core/gpu/virtgpu.h"
+#include "host/gles/host_gles.h"
 #include "host/virgl/host_gpu_virgl.h"
+#include "host/wasm/audio.h"
 #include "host/wasm/gl.h"
 #include "engine/aot/ir_wasm.h"
 #include "engine/shadow/share_aot.h"
@@ -113,6 +116,9 @@
 enum {
     SLICE_BLOCKS = 4096,   // the most blocks of guest code a thread runs in one slice
     CACHE_BITS = 15,       // the module keeps 2^15 blocks, by guest address
+    MAX_WASM_WORKERS = 16, // maximum M:N Web Workers / Node worker_threads
+    HELPER_CACHE_BITS = 13,
+    HELPER_CACHE_BUDGET = 4 << 20,
     // What the interpreted blocks of every process hold at most (arch/ir/ir_cache.h): the memory
     // never shrinks, and apk's blocks alone came to 38 MiB without one; for one process 4, 8 and
     // 16 MiB ran apk, a shell loop and awk as fast as no limit (refactor/34-wasm.md, 4.5.1).
@@ -194,12 +200,22 @@ static struct {
     WasmProcess *first;
     WasmThread *gone; // threads whose last slice ended them, let go of after the step
     WaylandKernel *display; // --gui: the compositor, on the instance's sockets
+    HostGles *gles; // --gpu: GLES 3.0 command-stream forwarding (WebGL2 / WebGPU)
     // The interpreted blocks of every process (one wasm thread runs them all: no lock). A block is
     // made from code bytes alone, so a process uses one another lifted (a forked shell, a program
     // that another process runs too) once its own code there is the same (IrCacheHost.owner).
     IrCache cache;
+    IrCache helper_caches[MAX_WASM_WORKERS];
+    int helper_cache_ready[MAX_WASM_WORKERS];
+    KernelMutex gone_lock;
+    KernelMutex mt_lock;
+    KernelCond mt_start_cond;
+    _Atomic int mt_ready;
+    _Atomic uint32_t preempt[MAX_WASM_WORKERS];
     uint64_t processes_made; // for WasmProcess.serial
-    int started, finished, status;
+    int started;
+    _Atomic int finished;
+    int status;
     SnapshotLazy lazy;
     SnapshotSource lazy_source;
     SnapshotBlockCache lazy_cache;
@@ -222,12 +238,14 @@ static WasmProcess *process_of(const KernelProcess *process) {
 
 static void aot_finish(void);
 
+static _Thread_local uint32_t tls_worker_id;
+
 // The instance is over: its first process ended with `status` (as a shell reports it).
 static void finish(int status) {
-    if (worker.finished) return;
+    if (atomic_exchange_explicit(&worker.finished, 1, memory_order_acq_rel)) return;
     aot_finish();
-    worker.finished = 1;
     worker.status = status;
+    kernel_sched_notify(&worker.sched);
 }
 
 // ---- Code made ahead of time (refactor/39-aot.md, section 6) -----------------------------------------
@@ -933,7 +951,11 @@ static int lift(void *ctx, IrBlock *b, uint64_t pc) {
 // The block at `pc`, kept while its code is unchanged (arch/ir/ir_cache.h). NULL without memory.
 static const IrInterpCode *block_at(WasmProcess *self, uint64_t pc) {
     const IrCacheHost host = {self, &x86_ir_guest, fetch, NULL, lift, &self->generation, writable, self->serial};
-    return ir_cache_block(&worker.cache, &host, pc);
+    uint32_t wid = tls_worker_id;
+    IrCache *c = (wid > 0 && wid < MAX_WASM_WORKERS && worker.helper_cache_ready[wid])
+                     ? &worker.helper_caches[wid]
+                     : &worker.cache;
+    return ir_cache_block(c, &host, pc);
 }
 
 // The interpreter's way past its direct path (IrMemory): an access the window's tables do not allow
@@ -1019,8 +1041,10 @@ static KernelSliceEnd end_thread(WasmThread *t, int status) {
         kernel_futex_op_tid(&self->futexes, &self->space.memory, wake, NULL, (uint32_t)task->tid);
     }
     kernel_lock_release(task);
+    kernel_mutex_lock(&worker.gone_lock);
     t->next_gone = worker.gone;
     worker.gone = t;
+    kernel_mutex_unlock(&worker.gone_lock);
     return KERNEL_SLICE_GONE;
 }
 
@@ -1032,9 +1056,13 @@ static KernelInprocessChild child_of(WasmProcess *self) {
 // What the scheduler no longer has: the threads that ended in the last step, and the processes
 // whose last thread they were.
 static void let_go(void) {
-    while (worker.gone) {
-        WasmThread *t = worker.gone;
-        worker.gone = t->next_gone;
+    kernel_mutex_lock(&worker.gone_lock);
+    WasmThread *list = worker.gone;
+    worker.gone = NULL;
+    kernel_mutex_unlock(&worker.gone_lock);
+    while (list) {
+        WasmThread *t = list;
+        list = t->next_gone;
         WasmProcess *self = t->process;
         ir_interp_destroy(&t->interp);
         kernel_task_release(&t->task);
@@ -1143,7 +1171,12 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
     // GuestPaged marks unmaterialized lazy chunks with GUEST_WINDOW_PAGE_LAZY (load[c]=store[c]=0),
     // so hot/filled chunks stay on the direct-table & AOT fast path even while cold chunks remain on COS.
     const IrMemory memory = {self, 0, 0, memory_read, memory_write, &self->space.paged.view};
-    for (int blocks = 0; end < 0 && blocks < SLICE_BLOCKS && !worker.finished && !worker.lazy_pending; ++blocks) {
+    uint32_t wid = tls_worker_id < MAX_WASM_WORKERS ? tls_worker_id : 0;
+    for (int blocks = 0; end < 0 && blocks < SLICE_BLOCKS && !atomic_load_explicit(&worker.finished, memory_order_acquire) && !worker.lazy_pending; ++blocks) {
+        if (atomic_load_explicit(&worker.preempt[wid], memory_order_relaxed)) {
+            atomic_store_explicit(&worker.preempt[wid], 0, memory_order_relaxed);
+            break;
+        }
         uint32_t function = (aot.image_count && !aot.off) ? aot_function(self, t->s.rip) : 0;
         int kind = AOT_INTERPRET;
         if (function) {
@@ -1223,10 +1256,12 @@ static const KernelProcessTableHost table_host = {
 
 // The scheduler's host: the embedder's event loop waits, not this (instance_step returns instead);
 // it only looks at the relay's streams the parked calls wait on.
+#ifndef __wasm_atomics__
 static void sched_idle(void *context, const KernelSchedNative *natives, size_t count, int64_t deadline_ns) {
     (void)context, (void)deadline_ns;
     wasm_net_look(natives, count);
 }
+#endif
 
 // Whether a parked call's socket is ready now (instance_step, when no thread could run).
 static int sockets_moved(void) {
@@ -1235,7 +1270,24 @@ static int sockets_moved(void) {
     return count && wasm_net_look(natives, count) > 0;
 }
 
-static const KernelSchedHost sched_host = {.caps = {0}, .idle = sched_idle};
+#ifdef __wasm_atomics__
+static void wasm_kick_worker(void *ctx, uint32_t worker_id) {
+    (void)ctx;
+    if (worker_id < MAX_WASM_WORKERS)
+        atomic_store_explicit(&worker.preempt[worker_id], 1, memory_order_release);
+}
+#endif
+
+static const KernelSchedHost sched_host = {
+#ifdef __wasm_atomics__
+    .caps = {.can_block = 0, .shared_memory = 1},
+    .idle = NULL,
+    .kick_worker = wasm_kick_worker,
+#else
+    .caps = {0},
+    .idle = sched_idle,
+#endif
+};
 
 static int64_t process_id(void) { return kernel_current ? kernel_current->process->pid : 1; }
 static int64_t parent_process_id(void) {
@@ -1837,17 +1889,28 @@ static const char *start_display(WasmProcess *self) {
     return NULL;
 }
 
-// --gpu: the instance's GPU, virglrenderer on the embedder's WebGL2 (refactor/41-gpu.md).
+// --gpu: the instance's GPU, GLES 3.0 forwarding (HOST_GPU_CAPSET_GLES) on WebGL2 or WebGPU,
+// with optional virglrenderer fallback when the host supports it (refactor/42-gles.md).
 static const char *start_gpu(void) {
     static char why[160];
-    const HostGpu *host = host_gpu_virgl_start(wasm_gl_contexts(), why, sizeof(why));
-    if (!host) return why;
-    worker.instance.instance.gpu = kernel_gpu_new(host);
+    const HostGpu *virgl = host_gpu_virgl_start(wasm_gl_contexts(), why, sizeof(why));
+    worker.gles = host_gles_new(wasm_gles_api(), virgl);
+    if (!worker.gles) {
+        if (virgl) host_gpu_virgl_stop();
+        return "no memory for the GLES GPU decoder";
+    }
+    worker.instance.instance.gpu = kernel_gpu_new(host_gles_gpu(worker.gles));
     if (!worker.instance.instance.gpu) {
-        host_gpu_virgl_stop();
+        host_gles_free(worker.gles);
+        worker.gles = NULL;
+        if (virgl) host_gpu_virgl_stop();
         return "no memory for the GPU";
     }
     return NULL;
+}
+
+WASM_EXPORT("vmia_gpu_wake") void vmia_gpu_wake(void) {
+    if (worker.instance.instance.gpu) kernel_gpu_fence_signal(worker.instance.instance.gpu);
 }
 
 // ---- Snapshots and lazy restore in vmia.wasm ------------------------------------------------------
@@ -2275,6 +2338,9 @@ int instance_start(const RunSpec *spec) {
         fprintf(stderr, "vmia: --egress or --dns: %s\n", egress_error);
         return INSTANCE_FAILED;
     }
+    kernel_mutex_init(&worker.gone_lock);
+    kernel_mutex_init(&worker.mt_lock);
+    kernel_cond_init(&worker.mt_start_cond);
     kernel_sched_init(&worker.sched, &sched_host, run_slice, NULL);
     kernel_wake_use_sched(&worker.instance.wake, &worker.sched);
 
@@ -2283,6 +2349,13 @@ int instance_start(const RunSpec *spec) {
         const char *gpu_error = start_gpu();
         if (gpu_error) {
             fprintf(stderr, "vmia: --gpu: %s\n", gpu_error);
+            return INSTANCE_FAILED;
+        }
+    }
+    if (spec->audio) {
+        worker.instance.instance.audio = kernel_audio_new(wasm_audio_host());
+        if (!worker.instance.instance.audio) {
+            fprintf(stderr, "vmia: --audio: cannot initialize audio\n");
             return INSTANCE_FAILED;
         }
     }
@@ -2312,12 +2385,45 @@ int instance_start(const RunSpec *spec) {
     RunStrings environment;
     char *no_environment[] = {NULL};
     if (run_spec_environment(spec, no_environment, &environment)) return fail("no memory for the environment");
-    if (spec->cwd && kernel_files_chdir(&self->kernel_files, spec->cwd))
+    // Isolate guest GLES/EGL driver in /usr/lib/vmia so package managers never overwrite or conflict with it.
+    char *gpu_ld_alloc = NULL;
+    if (spec->gpu) {
+        int found = 0;
+        for (size_t i = 0; i < environment.count; ++i) {
+            if (strncmp(environment.items[i], "LD_LIBRARY_PATH=", 16) == 0) {
+                size_t len = strlen(environment.items[i]) + 32;
+                gpu_ld_alloc = malloc(len);
+                if (gpu_ld_alloc) {
+                    snprintf(gpu_ld_alloc, len, "LD_LIBRARY_PATH=/usr/lib/vmia:%s", environment.items[i] + 16);
+                    environment.items[i] = gpu_ld_alloc;
+                }
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            const char **grown = realloc(environment.items, (environment.count + 2) * sizeof(*grown));
+            if (grown) {
+                environment.items = grown;
+                environment.items[environment.count++] = "LD_LIBRARY_PATH=/usr/lib/vmia";
+                environment.items[environment.count] = NULL;
+            }
+        }
+    }
+    if (spec->cwd && kernel_files_chdir(&self->kernel_files, spec->cwd)) {
+        free(gpu_ld_alloc);
+        free(environment.items);
         return fail("-w is not a directory of the guest");
+    }
     const char *path = spec->argv.count ? spec->argv.items[0] : NULL;
-    if (!path) return fail("no program to run");
+    if (!path) {
+        free(gpu_ld_alloc);
+        free(environment.items);
+        return fail("no program to run");
+    }
     int error = kernel_exec_search(&self->kernel_files, path, spec->argv.count, (char *const *)spec->argv.items,
                                    environment.count, (char *const *)environment.items, &self->program.exec);
+    free(gpu_ld_alloc);
     free(environment.items);
     if (!error) error = kernel_program_prepare(&self->kernel_files, GUEST_X86_64, &self->program);
     if (error) {
@@ -2339,7 +2445,50 @@ int instance_start(const RunSpec *spec) {
     self->live_threads = 1;
     kernel_task_link(&self->main_thread.task);
     kernel_sched_add(&worker.sched, &self->main_thread.sched, &self->main_thread.task);
+    kernel_mutex_lock(&worker.mt_lock);
+    atomic_store_explicit(&worker.mt_ready, 1, memory_order_release);
+    kernel_cond_broadcast(&worker.mt_start_cond);
+    kernel_mutex_unlock(&worker.mt_lock);
     return 0;
+}
+
+// ---- M:N Multi-Worker Exports (active under __wasm_atomics__ / vmia-mt.wasm) --------------------
+
+WASM_EXPORT("vmia_mt_set_workers")
+void vmia_mt_set_workers(uint32_t count) {
+    if (count < 1) count = 1;
+    if (count > MAX_WASM_WORKERS) count = MAX_WASM_WORKERS;
+    host_wasm_set_online_cpus((int)count);
+}
+
+WASM_EXPORT("vmia_mt_alloc")
+uint32_t vmia_mt_alloc(uint32_t size) {
+    size_t aligned = ((size_t)size + 15u) & ~(size_t)15u;
+    void *p = aligned_alloc(16, aligned ? aligned : 16);
+    if (p) memset(p, 0, aligned ? aligned : 16);
+    return (uint32_t)(uintptr_t)p;
+}
+
+WASM_EXPORT("vmia_mt_worker_run")
+void vmia_mt_worker_run(uint32_t worker_id) {
+#ifdef __wasm_atomics__
+    if (worker_id == 0 || worker_id >= MAX_WASM_WORKERS) return;
+    tls_worker_id = worker_id;
+    kernel_mutex_lock(&worker.mt_lock);
+    while (!atomic_load_explicit(&worker.mt_ready, memory_order_acquire) &&
+           !atomic_load_explicit(&worker.finished, memory_order_acquire)) {
+        kernel_cond_wait(&worker.mt_start_cond, &worker.mt_lock);
+    }
+    kernel_mutex_unlock(&worker.mt_lock);
+    if (atomic_load_explicit(&worker.finished, memory_order_acquire)) return;
+    if (!worker.helper_cache_ready[worker_id]) {
+        if (ir_cache_init(&worker.helper_caches[worker_id], HELPER_CACHE_BITS, HELPER_CACHE_BUDGET) == 0)
+            worker.helper_cache_ready[worker_id] = 1;
+    }
+    kernel_sched_run_worker(&worker.sched, worker_id);
+#else
+    (void)worker_id;
+#endif
 }
 
 // The compositor's turn: what clients sent, and what is due. Whether it moved anything, and when it
@@ -2360,14 +2509,16 @@ int64_t instance_step(int64_t budget_ns, int *status) {
     int64_t until = kernel_clock_monotonic_ns() + budget_ns;
     for (;;) {
         int64_t deadline = -1;
-        int ran = worker.finished ? -1 : kernel_sched_step(&worker.sched, &deadline);
+        int done = atomic_load_explicit(&worker.finished, memory_order_acquire);
+        int ran = done ? -1 : kernel_sched_step_worker(&worker.sched, 0, &deadline);
         let_go();
         int moved = wasm_stdio_flush(&worker.stdio);
         if (worker.lazy_pending) return INSTANCE_STEP_WAIT;
-        if (!worker.finished && ran >= 0) moved |= dispatch_display(&deadline);
-        if (worker.finished || ran < 0) {
+        done = atomic_load_explicit(&worker.finished, memory_order_acquire);
+        if (!done && ran >= 0) moved |= dispatch_display(&deadline);
+        if (done || ran < 0) {
             wasm_stdio_flush(&worker.stdio);
-            *status = worker.finished ? worker.status : 0;
+            *status = done ? worker.status : 0;
             return INSTANCE_STEP_DONE;
         }
         if (ran == 0 && !moved && !sockets_moved()) {
@@ -2387,7 +2538,7 @@ int64_t instance_step(int64_t budget_ns, int *status) {
 // What the WebAssembly host's instances can be started with.
 static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .images = true, .snapshot = true,
-                               .gui = true, .gpu = true, .relay_egress = true};
+                               .gui = true, .gpu = true, .audio = true, .relay_egress = true};
 
 static const DebugOptionInfo wasm_debug_options[] = {
     {"aot", "off|stats", "off: run every block in the interpreter, none of the code made ahead of time (vmia_aot_index); stats: say on stderr how many blocks ran in each"},

@@ -78,15 +78,20 @@ int instance_role(int argc, char **argv) {
 
 // The worker of this executable's instances: the copy in its sandboxed bundle beside it, or, for the
 // x86-64 build, this executable itself. 0, or a host errno.
-static int worker_path(char worker[PATH_MAX]) {
+static int worker_path(char worker[PATH_MAX], int unsandboxed) {
     char executable[PATH_MAX], resolved[PATH_MAX];
     uint32_t capacity = sizeof(executable);
     if (_NSGetExecutablePath(executable, &capacity)) return ENAMETOOLONG;
     if (!realpath(executable, resolved)) return errno;
 #if defined(__x86_64__)
+    (void)unsandboxed;
     memcpy(worker, resolved, strlen(resolved) + 1);
     return 0;
 #else
+    if (unsandboxed) {
+        memcpy(worker, resolved, strlen(resolved) + 1);
+        return 0;
+    }
     *strrchr(resolved, '/') = '\0';
     int length = snprintf(worker, PATH_MAX, "%s/ELFRuntimeWorker.app/Contents/MacOS/ELFRuntimeWorker", resolved);
     if (length < 0 || length >= PATH_MAX) return ENAMETOOLONG;
@@ -628,8 +633,11 @@ int instance_run(const RunSpec *spec) {
         if (error) return fail("--serial %s:%s: %s", spec->serials[i].host, spec->serials[i].guest, strerror(error));
     }
     const InstanceSettings settings = {.egress = spec->egress, .serial = &serial};
+    int unsandboxed = strcmp(run_spec_sandbox(spec, &instance_host), "none") == 0;
+    for (size_t di = 0; di < spec->debug.count && !unsandboxed; ++di)
+        if (strcmp(spec->debug.items[di], "engine=hv") == 0) unsandboxed = 1;
     char worker[PATH_MAX];
-    int error = worker_path(worker);
+    int error = worker_path(worker, unsandboxed);
     if (error) return fail("cannot find the worker beside vmia: %s", strerror(error));
     char *record;
     size_t size;

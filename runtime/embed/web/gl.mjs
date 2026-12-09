@@ -86,6 +86,8 @@ export class WebGL2Gl {
   #error = 0; // an error of ours, before WebGL's
   #reported = new Set();
   #pristine; // the state of a new context
+  #exported = new Map(); // virtio-gpu resource id -> host renderbuffer id
+  #exportFb = null;
 
   constructor(canvas = new OffscreenCanvas(1, 1)) {
     this.#gl = canvas.getContext('webgl2', {alpha: false, depth: false, stencil: false, antialias: false,
@@ -100,6 +102,37 @@ export class WebGL2Gl {
 
   // Whether there is a WebGL2 to render on.
   get available() { return !!this.#gl; }
+
+  // Reads an exported renderbuffer as top-down BGRA8888 pixels for non-WebGPU screens.
+  readExportedPixels(resId, width, height) {
+    const gl = this.#gl;
+    const rbId = this.#exported.get(resId);
+    const rb = rbId ? this.#names.renderbuffer.get(rbId) : null;
+    if (!gl || !rb || width <= 0 || height <= 0) return null;
+    if (!this.#exportFb) this.#exportFb = gl.createFramebuffer();
+    const prevFb = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+    const prevPack = gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.#exportFb);
+    gl.framebufferRenderbuffer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
+    const raw = new Uint8Array(width * height * 4);
+    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, raw);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, prevFb);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, prevPack);
+    const out = new Uint8Array(width * height * 4);
+    const rowBytes = width * 4;
+    for (let y = 0; y < height; ++y) {
+      const srcOff = (height - 1 - y) * rowBytes;
+      const dstOff = y * rowBytes;
+      for (let x = 0; x < rowBytes; x += 4) {
+        out[dstOff + x] = raw[srcOff + x + 2];     // B
+        out[dstOff + x + 1] = raw[srcOff + x + 1]; // G
+        out[dstOff + x + 2] = raw[srcOff + x];     // R
+        out[dstOff + x + 3] = raw[srcOff + x + 3]; // A
+      }
+    }
+    return out;
+  }
 
   // The module "gl": `memory()` is the module's memory, once it is instantiated.
   imports(memory) {
@@ -322,7 +355,7 @@ export class WebGL2Gl {
     case GL.VERSION: return `OpenGL ES 3.0 (${gl.getParameter(gl.VERSION)})`;
     case GL.SHADING_LANGUAGE_VERSION: return 'OpenGL ES GLSL ES 3.00';
     case GL.VENDOR: return gl.getParameter(gl.VENDOR);
-    case GL.RENDERER: return gl.getParameter(gl.RENDERER);
+    case GL.RENDERER: return `vmia WebGL2 (${gl.getParameter(gl.RENDERER)})`;
     }
     return null;
   }
@@ -362,6 +395,14 @@ export class WebGL2Gl {
       vmia_context_create: () => this.#contextCreate(),
       vmia_context_destroy: id => this.#contextDestroy(id),
       vmia_make_current: id => this.#makeCurrent(id),
+      vmia_gpu_async_pending: () => 0,
+      vmia_gpu_export_rb: (rbId, resId) => { this.#exported.set(resId, rbId); },
+      glRenderbufferStorage: (target, format, width, height) => gl.renderbufferStorage(target, format, width, height),
+      glDetachShader: (program, shader) => gl.detachShader(object('program', program), object('program', shader)),
+      glUniform1f: (loc, v0) => gl.uniform1f(this.#location(loc), v0),
+      glUniform2f: (loc, v0, v1) => gl.uniform2f(this.#location(loc), v0, v1),
+      glUniform3f: (loc, v0, v1, v2) => gl.uniform3f(this.#location(loc), v0, v1, v2),
+      glUniformMatrix4fv: (loc, count, transpose, at) => gl.uniformMatrix4fv(this.#location(loc), Boolean(transpose), new Float32Array(this.#buffer().slice(at, at + count * 64))),
       vmia_string: (name, index, at, capacity) => {
         const text = this.#glString(name, index);
         if (text === null) return -1;
