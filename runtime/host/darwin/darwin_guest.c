@@ -151,14 +151,10 @@ static const DarwinGuestSettings *given;
 void darwin_guest_set_settings(const DarwinGuestSettings *settings) { given = settings; }
 
 static int configure_egress(Instance *instance) {
-    const char *rules = given ? given->dns : NULL;
-    const char *error = kernel_egress_parse(given ? given->egress : NULL, &darwin_egress);
     unsigned line = 0;
-    if (!error) error = kernel_egress_set_dns(&darwin_egress, rules, &line);
-    if (!error) error = kernel_egress_attach(&darwin_egress, instance->dns_map, instance->dns_cache);
-    // The supervisor read the same setting and makes every proxied connection (Instance.dial):
-    // the proxy's credentials are its alone.
-    if (!error && instance->dial) kernel_egress_forget_credentials(&darwin_egress);
+    const char *error = kernel_egress_setup(&darwin_egress, given ? given->egress : NULL, given ? given->dns : NULL,
+                                            instance->dns_map, instance->dns_cache, instance->dial != NULL, NULL,
+                                            &line);
     if (error) {
         if (line) fprintf(stderr, "vmia: --dns rule %u: %s\n", line, error);
         else fprintf(stderr, "vmia: --egress: %s\n", error);

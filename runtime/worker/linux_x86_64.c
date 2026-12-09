@@ -1727,28 +1727,22 @@ static char *read_dns_rules(const char *path) {
 // which every worker of the instance shares (open_process_table).
 static void configure_egress(void) {
     char *spec = (char *)worker.spec->egress;
-    const char *message = kernel_egress_parse(spec, &worker.egress);
-    if (message) fail_setting("--egress", message);
-    if (spec) memset(spec, 0, strlen(spec));
     const char *dns = worker.spec->dns;
     const char *path = dns ? kernel_dns_rules_file(dns) : NULL;
     char *rules = path ? read_dns_rules(path) : NULL;
+    int dns_err = 0;
     unsigned line = 0;
-    message = kernel_egress_set_dns(&worker.egress, rules ? rules : dns, &line);
+    const char *message = kernel_egress_setup(&worker.egress, spec, rules ? rules : dns,
+                                              worker.instance.instance.dns_map, worker.instance.instance.dns_cache,
+                                              worker.instance.instance.dial != NULL, &dns_err, &line);
     free(rules);
-    if (!message) {
-        line = 0;
-        message = kernel_egress_attach(&worker.egress, worker.instance.instance.dns_map,
-                                       worker.instance.instance.dns_cache);
-    }
+    if (spec) memset(spec, 0, strlen(spec));
     if (message) {
+        if (!dns_err) fail_setting("--egress", message);
         if (line) fprintf(stderr, "vmia: --dns%s%s, line %u: %s\n", path ? " " : "", path ? path : "", line, message);
         else fprintf(stderr, "vmia: --dns: %s\n", message);
         _exit(EXIT_WORKER_FAILURE);
     }
-    // The broker read the setting before this process did, and makes every proxied connection
-    // (Instance.dial): the proxy's credentials are the broker's alone.
-    if (worker.instance.instance.dial) kernel_egress_forget_credentials(&worker.egress);
     worker.instance.instance.egress = kernel_egress_of(&worker.egress);
 }
 

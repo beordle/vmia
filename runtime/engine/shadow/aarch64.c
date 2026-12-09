@@ -2057,3 +2057,28 @@ void aarch64_shadow_fork_space(AArch64ShadowSpace *child, AArch64ShadowSpace *pa
     share_fingerprint_refresh(parent);
     shadow_share_fork(&child->share, &parent->share);
 }
+
+static void aarch64_exec_no_op(void *backend) { (void)backend; }
+
+static void aarch64_exec_invalidate(void *backend, uint64_t start, size_t size) {
+    AArch64ShadowSpace *space = backend;
+    space->host->lock();
+    aarch64_shadow_invalidate(space, start, size);
+    space->host->unlock();
+}
+
+static size_t aarch64_exec_copy_out(void *backend, const GuestMemory *memory, const GuestRegion *region,
+                                    GuestAddress dst, const void *src, size_t size) {
+    AArch64ShadowSpace *space = backend;
+    space->host->lock();
+    size_t copied = aarch64_shadow_copy_out(space, memory, region, dst, src, size);
+    space->host->unlock();
+    return copied;
+}
+
+const ExecHooks aarch64_shadow_exec_hooks = {
+    .invalidate = aarch64_exec_invalidate,
+    .host_block = aarch64_exec_no_op,
+    .host_unblock = aarch64_exec_no_op,
+    .copy_out = aarch64_exec_copy_out,
+};
