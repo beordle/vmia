@@ -262,6 +262,7 @@ static uint32_t run_bpf_vm(const struct sock_filter *prog, size_t len, const str
             else if (insn.k == offsetof(struct seccomp_data, arch)) A = data->arch;
             else if (insn.k == offsetof(struct seccomp_data, args[0])) A = (uint32_t)data->args[0];
             else if (insn.k == offsetof(struct seccomp_data, args[1])) A = (uint32_t)data->args[1];
+            else if (insn.k == offsetof(struct seccomp_data, args[2])) A = (uint32_t)data->args[2];
             else __CPROVER_assert(0, "unexpected BPF_ABS offset");
             ++pc;
         } else if (insn.code == (BPF_JMP | BPF_JEQ | BPF_K)) {
@@ -285,21 +286,21 @@ static const SyscallRange ARM64_CAGE_RANGES[] = {
     {NR_ioctl, NR_ioctl},                   // 29
     {NR_flock, NR_flock},                   // 32 (EXCLUDES unlinkat=35, mount=40!)
     {NR_fstatfs, NR_fstatfs},               // 44
-    {NR_ftruncate, NR_fallocate},           // 46..47 (EXCLUDES fchdir=50!)
-    {NR_fchmod, NR_fchmod},                 // 52
-    {NR_fchown, NR_fchown},                 // 55 (EXCLUDES openat=56!)
+    {NR_ftruncate, NR_fallocate},           // 46..47 (EXCLUDES fchdir=50, fchmod=52, fchown=55, openat=56!)
     {NR_close, NR_close},                   // 57
     {NR_pipe2, NR_pipe2},                   // 59
     {NR_getdents64, NR_signalfd4},          // 61..74
     {NR_splice, NR_splice},                 // 76 (EXCLUDES newfstatat=79!)
-    {NR_fstat, NR_fdatasync},               // 80..83
+    {NR_fstat, NR_fstat},                   // 80 (EXCLUDES sync=81!)
+    {NR_fsync, NR_fdatasync},               // 82..83
     {NR_timerfd_create, NR_timerfd_gettime},// 85..87
     {NR_exit, NR_set_tid_address},          // 93..96 (EXCLUDES unshare=97!)
     {NR_futex, NR_set_robust_list},         // 98..99
     {NR_nanosleep, NR_setitimer},           // 101..103
     {NR_clock_gettime, NR_clock_nanosleep}, // 113..115 (EXCLUDES ptrace=117!)
     {NR_sched_setparam, NR_sched_get_priority_min}, // 118..126
-    {NR_kill, NR_rt_sigtimedwait},          // 129..137
+    {NR_kill, NR_kill},                     // 129 (EXCLUDES tkill=130!)
+    {NR_tgkill, NR_rt_sigtimedwait},        // 131..137
     {NR_rt_sigreturn, NR_getpriority},      // 139..141
     {NR_setpgid, NR_getgroups},             // 154..158
     {NR_uname, NR_uname},                   // 160
@@ -319,8 +320,7 @@ static const SyscallRange ARM64_CAGE_RANGES[] = {
     {NR_getrandom, NR_memfd_create},        // 278..279 (EXCLUDES bpf=280, execveat=281!)
     {NR_membarrier, NR_membarrier},         // 283
     {NR_copy_file_range, NR_pwritev2},      // 285..287
-    {NR_rseq, NR_rseq},                     // 293
-    {NR_pidfd_send_signal, NR_pidfd_send_signal}, // 424 (EXCLUDES io_uring=425!)
+    {NR_rseq, NR_rseq},                     // 293 (EXCLUDES pidfd_send_signal=424, io_uring=425!)
     {NR_pidfd_open, NR_pidfd_open},         // 434 (clone3=435 -> ENOSYS)
     {NR_close_range, NR_close_range},       // 436 (EXCLUDES openat2=437, pidfd_getfd=438!)
     {NR_epoll_pwait2, NR_epoll_pwait2},     // 441
@@ -346,6 +346,23 @@ int main(void) {
     prog[n++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, LINUX_TIOCLINUX, 0, 1);
     prog[n++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | LINUX_EPERM);
     prog[n++] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    // Graylist signal filters: allow ONLY POSIX-Ign signals (0, SIGCHLD=17, SIGWINCH=28)
+    prog[n++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_kill, 0, 5);
+    prog[n++] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1]));
+    prog[n++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0u, 2, 0);
+    prog[n++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 17u, 1, 0);
+    prog[n++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | LINUX_EPERM);
+    prog[n++] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    prog[n++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_tgkill, 0, 4);
+    prog[n++] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2]));
+    prog[n++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 17u, 1, 0);
+    prog[n++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | LINUX_EPERM);
+    prog[n++] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    prog[n++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_rt_tgsigqueueinfo, 0, 4);
+    prog[n++] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2]));
+    prog[n++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 28u, 1, 0);
+    prog[n++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | LINUX_EPERM);
+    prog[n++] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
     prog[n++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_clone3, 0, 1);
     prog[n++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | LINUX_ENOSYS);
     size_t rcount = sizeof(ARM64_CAGE_RANGES) / sizeof(ARM64_CAGE_RANGES[0]);
@@ -354,16 +371,21 @@ int main(void) {
 
     uint32_t arch = nondet_u32();
     uint32_t nr = nondet_u32();
-    uint64_t ioctl_cmd = nondet_u64();
-    struct seccomp_data data = {.nr = (int)nr, .arch = arch, .args = {0, ioctl_cmd}};
+    uint64_t arg1 = nondet_u64();
+    uint64_t arg2 = nondet_u64();
+    struct seccomp_data data = {.nr = (int)nr, .arch = arch, .args = {0, arg1, arg2}};
     uint32_t ret = run_bpf_vm(prog, n, &data);
 
     int is_tiocsti = (arch == AUDIT_ARCH_AARCH64) && (nr == NR_ioctl) &&
-                     (((uint32_t)ioctl_cmd == LINUX_TIOCSTI) || ((uint32_t)ioctl_cmd == LINUX_TIOCLINUX));
-    int expected_allow = (arch == AUDIT_ARCH_AARCH64) && in_arm64_cage(nr) && !is_tiocsti;
+                     (((uint32_t)arg1 == LINUX_TIOCSTI) || ((uint32_t)arg1 == LINUX_TIOCLINUX));
+    int is_bad_kill = (arch == AUDIT_ARCH_AARCH64) && (nr == NR_kill) && ((uint32_t)arg1 != 0u) && ((uint32_t)arg1 != 17u);
+    int is_bad_tgkill = (arch == AUDIT_ARCH_AARCH64) && (nr == NR_tgkill) && ((uint32_t)arg2 != 17u);
+    int is_bad_sigq = (arch == AUDIT_ARCH_AARCH64) && (nr == NR_rt_tgsigqueueinfo) && ((uint32_t)arg2 != 28u);
+    int is_eperm = is_tiocsti || is_bad_kill || is_bad_tgkill || is_bad_sigq;
+    int expected_allow = (arch == AUDIT_ARCH_AARCH64) && in_arm64_cage(nr) && !is_eperm;
     int expected_enosys = (arch == AUDIT_ARCH_AARCH64) && (nr == NR_clone3);
-    if (is_tiocsti) {
-        __CPROVER_assert(ret == (SECCOMP_RET_ERRNO | LINUX_EPERM), "AArch64 ioctl(TIOCSTI/TIOCLINUX) MUST EPERM");
+    if (is_eperm) {
+        __CPROVER_assert(ret == (SECCOMP_RET_ERRNO | LINUX_EPERM), "AArch64 TIOCSTI or fatal/stop signal MUST EPERM");
     } else if (expected_allow) {
         __CPROVER_assert(ret == SECCOMP_RET_ALLOW, "allowed AArch64 syscall must return ALLOW");
     } else if (expected_enosys) {
@@ -375,8 +397,9 @@ int main(void) {
     if (nr == NR_openat || nr == NR_openat2 || nr == NR_newfstatat || nr == NR_unlinkat || nr == NR_renameat2 ||
         nr == NR_socket || nr == NR_execve || nr == NR_execveat || nr == NR_ptrace || nr == NR_bpf ||
         nr == NR_io_uring_setup || nr == NR_mount || nr == NR_unshare || nr == NR_pidfd_getfd ||
-        nr == NR_fchdir || nr == NR_seccomp || nr >= 500u) {
-        __CPROVER_assert(ret == SECCOMP_RET_KILL_PROCESS, "critical AArch64 escape/path/socket syscall MUST KILL");
+        nr == NR_fchdir || nr == NR_seccomp || nr == NR_fchmod || nr == NR_fchown ||
+        nr == NR_tkill || nr == NR_pidfd_send_signal || nr == NR_sync || nr >= 500u) {
+        __CPROVER_assert(ret == SECCOMP_RET_KILL_PROCESS, "critical AArch64 escape/path/socket/fchmod syscall MUST KILL");
     }
 
     // Verify 0-IPC deny_inet BPF on AArch64 (NR_socket = 198)

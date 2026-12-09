@@ -54,6 +54,8 @@ enum {
     LINUX_SOCK_DGRAM = 2,
     LINUX_SOCK_NONBLOCK = 04000,
     LINUX_SOCK_CLOEXEC = 02000000,
+    LINUX_IPPROTO_TCP = 6,
+    LINUX_IPPROTO_UDP = 17,
     LINUX_RENAME_NOREPLACE = 1,
     LINUX_RENAME_EXCHANGE = 2,
 };
@@ -73,6 +75,7 @@ enum {
     BIO_SOCKET = 12,
     BIO_FDPATH = 13,
     BIO_REGDIR = 14,
+    BIO_FCHMOD = 15,
     // Bounded sizes for tractable SAT solving while preserving all boundary conditions
     // (16-byte names cover "", ".", "..", "../a", "a/b", "a\0b", max-len, and full boundary tests).
     VERIF_NAME_CAP = 16,
@@ -214,15 +217,24 @@ static int mock_linkat(int fd1, const char *n1, int fd2, const char *n2, int fla
 }
 
 static int mock_socket(int dom, int type, int proto) {
-    (void)proto;
     __CPROVER_assert(!broker_deny_net, "socket must NEVER be called when deny_net is active");
     __CPROVER_assert(dom == LINUX_AF_INET || dom == LINUX_AF_INET6,
                      "socket domain must only be AF_INET or AF_INET6 (never AF_UNIX/AF_NETLINK)");
     int base_type = type & ~(LINUX_SOCK_NONBLOCK | LINUX_SOCK_CLOEXEC);
     __CPROVER_assert(base_type == LINUX_SOCK_STREAM || base_type == LINUX_SOCK_DGRAM,
                      "socket type must only be SOCK_STREAM or SOCK_DGRAM (never SOCK_RAW/PACKET)");
+    __CPROVER_assert(proto == 0 || (base_type == LINUX_SOCK_STREAM && proto == LINUX_IPPROTO_TCP) ||
+                         (base_type == LINUX_SOCK_DGRAM && proto == LINUX_IPPROTO_UDP),
+                     "socket protocol must be 0, IPPROTO_TCP (STREAM), or IPPROTO_UDP (DGRAM)");
     __CPROVER_assert((type & LINUX_SOCK_CLOEXEC) != 0, "socket must always set SOCK_CLOEXEC");
     return 21;
+}
+
+static int mock_fchmod(int fd, unsigned mode, int is_ro) {
+    assert_valid_dir_fd(fd);
+    __CPROVER_assert(!is_ro, "fchmod must NEVER mutate a :ro mount fd");
+    __CPROVER_assert((mode & ~07777u) == 0, "fchmod mode masked to 07777");
+    return 0;
 }
 
 // ---- Exact Logic Under Verification (from runtime/host/linux/broker.c) -------------------------
@@ -382,12 +394,19 @@ static void serve_broker_io_framing_model(uint32_t subop, int32_t arg1, uint32_t
     } else if (subop == BIO_SOCKET) {
         int dom = arg1;
         unsigned base_type = arg2 & ~(unsigned)(LINUX_SOCK_NONBLOCK | LINUX_SOCK_CLOEXEC);
+        int proto = arg3;
+        int proto_ok = (proto == 0) || (base_type == (unsigned)LINUX_SOCK_STREAM && proto == LINUX_IPPROTO_TCP) ||
+                       (base_type == (unsigned)LINUX_SOCK_DGRAM && proto == LINUX_IPPROTO_UDP);
         if (broker_deny_net) return;
         if (dom != LINUX_AF_INET && dom != LINUX_AF_INET6) return;
-        if (base_type != (unsigned)LINUX_SOCK_STREAM && base_type != (unsigned)LINUX_SOCK_DGRAM) return;
+        if ((base_type != (unsigned)LINUX_SOCK_STREAM && base_type != (unsigned)LINUX_SOCK_DGRAM) || !proto_ok) return;
         int stype = (int)(arg2 & (unsigned)(LINUX_SOCK_STREAM | LINUX_SOCK_DGRAM | LINUX_SOCK_NONBLOCK)) |
                     LINUX_SOCK_CLOEXEC;
-        mock_socket(dom, stype, arg3);
+        mock_socket(dom, stype, proto);
+    } else if (subop == BIO_FCHMOD) {
+        int is_ro = nondet_int() ? 1 : 0;
+        if (count < 2 || fds[1] < 10 || fds[1] >= 10 + VERIF_DIR_CAP || is_ro) return;
+        mock_fchmod(fds[1], arg2 & 07777u, is_ro);
     } else if (subop == BIO_FDPATH) {
         if (count < 2 || fds[1] < 10 || fds[1] >= 10 + VERIF_DIR_CAP) return;
         assert_valid_dir_fd(fds[1]);
