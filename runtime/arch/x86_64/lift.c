@@ -915,6 +915,23 @@ static void lift_insn(Lift *l) {
         lift_write_reg(l, sized_reg(l, lift_modrm_reg(l), size), size, lift_read(l, &src));
         return;
     }
+    case 0x8c: {
+        unsigned sreg = modrm_op(l);
+        if (sreg >= 6) {
+            lift_illegal(l);
+            return;
+        }
+        static const uint8_t selectors[6] = {0, 0x33, 0x2b, 0, 0, 0};
+        uint64_t sel = sreg == 1 && l->d.compat ? 0x23u : selectors[sreg];
+        if (modrm_is_reg(l)) {
+            unsigned reg = (l->d.modrm & 7u) | ((l->d.ext & 1u) << 3);
+            lift_write_reg(l, sized_reg(l, reg, v), v, lift_const(l, lift_type(v), sel));
+        } else {
+            LiftOperand dst = lift_rm(l, 2);
+            lift_write(l, &dst, lift_const(l, IR_I16, sel));
+        }
+        return;
+    }
     case 0x8d:
         if (modrm_is_reg(l)) {
             lift_illegal(l);
