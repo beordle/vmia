@@ -53,6 +53,8 @@ void instance_service_step(InstanceService *service, const struct pollfd *ready,
 // The thread transport: host process `member` (this one) is the instance's first member, and a
 // thread of it serves the channel from now on, with every host signal blocked. 0, or a host errno.
 int instance_service_start(InstanceService *service, pid_t member);
+// Same as instance_service_start, reserving `guest_pid` from a snapshot's SNAPSHOT_PROCESS section.
+int instance_service_start_restore(InstanceService *service, pid_t member, int32_t guest_pid);
 // Stops the thread and waits for it; the service can then be destroyed.
 void instance_service_stop(InstanceService *service);
 

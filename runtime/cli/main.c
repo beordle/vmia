@@ -137,7 +137,8 @@ static int carry_out(int argc, char **argv) {
     char buffer[4096];
     const char *state_dir = state_directory(buffer, sizeof(buffer));
     if (!state_dir) return INSTANCE_FAILED;
-    if ((command.kind == VMIA_IMPORT || command.shell) && default_environment_paths(state_dir, &environment)) {
+    if ((command.kind == VMIA_IMPORT || command.kind == VMIA_PULL || command.shell) &&
+        default_environment_paths(state_dir, &environment)) {
         fprintf(stderr, "vmia: the state directory's path is too long: %s\n", state_dir);
         return INSTANCE_FAILED;
     }
@@ -151,12 +152,30 @@ static int carry_out(int argc, char **argv) {
                 fputs("vmia: out of memory\n", stderr);
                 return INSTANCE_FAILED;
             }
+        } else if (command.spec.root_kind == RUN_ROOT_IMAGE && command.spec.image) {
+            if (environment_resolve_image(state_dir, command.spec.image, environment.root, sizeof(environment.root)))
+                return INSTANCE_FAILED;
+            command.spec.root_kind = RUN_ROOT_DIRECTORY;
+            command.spec.root = (RunMount){.host = environment.root, .guest = "/"};
+            command.spec.image = NULL;
+            if (!command.spec.argv.count) {
+                if (run_strings_add(&command.spec.argv, "/bin/sh") || run_strings_add(&command.spec.argv, "-l")) {
+                    fputs("vmia: out of memory\n", stderr);
+                    return INSTANCE_FAILED;
+                }
+            }
         }
         return start(&command.spec, state_dir);
     case VMIA_RESTORE:
         return start(&command.spec, state_dir);
     case VMIA_IMPORT:
-        return environment_import(&environment, &command.rest);
+        return environment_import(state_dir, &command.rest);
+    case VMIA_IMAGES:
+        return environment_images(state_dir);
+    case VMIA_PULL:
+        return environment_pull(&environment, state_dir, instance_host.platform, &command.rest);
+    case VMIA_RM:
+        return environment_rm(state_dir, &command.names);
     case VMIA_SNAPSHOT: {
         char word[32];
         snprintf(word, sizeof(word), "snapshot%s%s", command.exit_after ? "-exit" : "", command.same_cpu ? " same-cpu" : "");
