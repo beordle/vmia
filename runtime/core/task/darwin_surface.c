@@ -62,9 +62,19 @@ static void surface_info(const GuestMemory *memory, const DarwinSurface *surface
         .state = surface->mapping + SURFACE_STATE_OFFSET, .id = id,
         .size = layout->size, .width = layout->width, .height = layout->height, .bytes_per_row = layout->bytes_per_row,
         .pixel_format = layout->pixel_format, .mapped_size = layout->size,
+        .plane_count = layout->plane_count,
         .elements = 0x01010000u | layout->bytes_per_element,
         .identity = ((uint64_t)surface->object.generation << 32) | id,
     };
+    for (uint32_t p = 0; p < layout->plane_count && p < DARWIN_SURFACE_MAX_PLANES; ++p) {
+        const DarwinSurfacePlaneLayout *pl = &layout->planes[p];
+        info->planes[p] = (DarwinSurfacePlaneInfo){
+            .width = pl->width, .height = pl->height,
+            .offset = pl->offset, .base_offset = pl->offset,
+            .bytes_per_row = pl->bytes_per_row, .size = pl->size,
+            .elements = pl->elements ? pl->elements : (0x01010000u | pl->bytes_per_element),
+        };
+    }
 }
 
 static uint32_t map_surface(KernelTask *task, const DarwinHost *darwin, uint32_t connection,
@@ -88,8 +98,9 @@ static uint32_t map_surface(KernelTask *task, const DarwinHost *darwin, uint32_t
     }
     if (host_ref && host_base && darwin->remap_host_into_guest) {
         uint64_t remap_size = layout->size;
-        if (host_alloc_size && host_alloc_size < remap_size)
-            remap_size = host_alloc_size & ~(memory->page_size - 1);
+        uint64_t host_mapped = (host_alloc_size + memory->page_size - 1) & ~(memory->page_size - 1);
+        if (host_mapped && host_mapped < remap_size)
+            remap_size = host_mapped;
         if (remap_size &&
             darwin->remap_host_into_guest(memory, (uint64_t)address + memory->page_size, host_base, remap_size, NULL)) {
             if (darwin->surface_release_host) darwin->surface_release_host(host_ref);
@@ -154,16 +165,18 @@ uint32_t kernel_darwin_surface_create(KernelTask *task, const DarwinHost *darwin
     uint32_t host_id = 0;
     void *host_ref = NULL;
     uint64_t host_base = 0, host_alloc_size = 0;
+    DarwinSurfaceLayout resolved = *layout;
     if (darwin->surface_create_host && darwin->remap_host_into_guest) {
-        if (darwin->surface_create_host(layout->width, layout->height, layout->bytes_per_element,
-                                        layout->bytes_per_row, layout->pixel_format, layout->size,
+        if (darwin->surface_create_host(&resolved,
                                         &host_id, &host_ref, &host_base, &host_alloc_size)) {
+            resolved = *layout;
             host_id = 0;
             host_ref = NULL;
             host_base = 0;
             host_alloc_size = 0;
         }
     }
+    layout = &resolved;
     DarwinSurfaceBacking backing;
     uint32_t status = create_surface_backing(instance, memory->page_size, layout, host_id, NULL, 0, &backing);
     if (status) {

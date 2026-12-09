@@ -5156,10 +5156,11 @@ static int darwin_task_qos(KernelTask *task, uint64_t address, uint32_t local, u
 }
 
 enum { IO_MAIN, IO_ITERATOR, IO_REGISTRY_ROOT, IO_PLATFORM, IO_RESOURCES, IO_SURFACE_ROOT,
-       IO_ARM_IO, IO_DISPLAY_CONTROLLER, IO_FRAMEBUFFER, IO_POINTER, IO_HID_SYSTEM, IO_ACCELERATOR,
+       IO_ARM_IO, IO_DISPLAY_CONTROLLER, IO_FRAMEBUFFER, IO_POINTER, IO_KEYBOARD, IO_HID_SYSTEM, IO_ACCELERATOR,
        IO_DIAGNOSTIC_DATA, IO_PM_ROOT_DOMAIN,
        IO_REGISTRY_END, IO_SURFACE_CLIENT = IO_REGISTRY_END, IO_FRAMEBUFFER_CLIENT, IO_CLOSED_CLIENT,
-       IO_HID_CLIENT, IO_HID_OPEN_CLIENT, IO_HID_SYSTEM_CLIENT, IO_PM_ROOT_DOMAIN_CLIENT };
+       IO_HID_CLIENT, IO_HID_OPEN_CLIENT, IO_HID_KBD_CLIENT, IO_HID_KBD_OPEN_CLIENT,
+       IO_HID_SYSTEM_CLIENT, IO_PM_ROOT_DOMAIN_CLIENT };
 enum { IO_SERVICE_PLANE, IO_DEVICE_TREE_PLANE, IO_POWER_PLANE, IO_PLANE_COUNT };
 
 _Static_assert(IO_REGISTRY_END <= 16, "registry entries fit in the iterator mask");
@@ -5216,6 +5217,19 @@ static const uint8_t darwin_io_pointer_descriptor[] = {
 static const DarwinIOProperty darwin_io_pointer_properties[] = {
     {"ReportDescriptor", darwin_io_pointer_descriptor, DARWIN_IO_PROPERTY_DATA, sizeof(darwin_io_pointer_descriptor)},
 };
+// Standard 8-byte USB HID Boot Keyboard report: 1 modifier byte, 1 reserved byte, 6 key usage bytes.
+static const uint8_t darwin_io_keyboard_descriptor[] = {
+    0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, // Generic Desktop, Keyboard, application collection
+    0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, // Keyboard LeftControl..RightGUI
+    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+    0x75, 0x08, 0x95, 0x01, 0x81, 0x01, // Reserved byte
+    0x05, 0x07, 0x19, 0x00, 0x29, 0x65, // 6 keycodes (0x00..0x65)
+    0x15, 0x00, 0x25, 0x65, 0x75, 0x08, 0x95, 0x06, 0x81, 0x00,
+    0xc0,
+};
+static const DarwinIOProperty darwin_io_keyboard_properties[] = {
+    {"ReportDescriptor", darwin_io_keyboard_descriptor, DARWIN_IO_PROPERTY_DATA, sizeof(darwin_io_keyboard_descriptor)},
+};
 
 // This describes the VMIA registry. Driver objects and per-host presentation are separate.
 static const DarwinRegistryEntry darwin_io_registry[] = {
@@ -5223,7 +5237,7 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
                           .planes = {{.children = 1u << IO_PLATFORM}, {.children = 1u << IO_PLATFORM}}},
     [IO_PLATFORM] = {
         .name = "VMIA", .class = "IOPlatformExpertDevice",
-        .planes = {{"IOService:/", (1u << IO_RESOURCES) | (1u << IO_ARM_IO) | (1u << IO_POINTER) | (1u << IO_PM_ROOT_DOMAIN), 1u << IO_REGISTRY_ROOT},
+        .planes = {{"IOService:/", (1u << IO_RESOURCES) | (1u << IO_ARM_IO) | (1u << IO_POINTER) | (1u << IO_KEYBOARD) | (1u << IO_PM_ROOT_DOMAIN), 1u << IO_REGISTRY_ROOT},
                    {"IODeviceTree:/", 1u << IO_ARM_IO, 1u << IO_REGISTRY_ROOT}},
         .properties = darwin_io_platform_properties,
         .property_count = sizeof(darwin_io_platform_properties) / sizeof(DarwinIOProperty),
@@ -5261,6 +5275,12 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
         .planes = {{"IOService:/VMIAAbsolutePointer", 0, 1u << IO_PLATFORM}},
         .properties = darwin_io_pointer_properties,
         .property_count = sizeof(darwin_io_pointer_properties) / sizeof(DarwinIOProperty),
+    },
+    [IO_KEYBOARD] = {
+        .name = "VMIAKeyboard", .class = "VMIAKeyboard", .superclass = "IOHIDDevice",
+        .planes = {{"IOService:/VMIAKeyboard", 0, 1u << IO_PLATFORM}},
+        .properties = darwin_io_keyboard_properties,
+        .property_count = sizeof(darwin_io_keyboard_properties) / sizeof(DarwinIOProperty),
     },
     [IO_HID_SYSTEM] = {
         .name = "IOHIDSystem", .class = "IOHIDSystem",
@@ -5477,11 +5497,13 @@ static int darwin_iokit_open(KernelTask *task, uint64_t address, uint32_t sent, 
         memcmp(request.ndr, darwin_iokit_ndr, sizeof(request.ndr)) ||
         memcmp(request.property_ndr, darwin_iokit_ndr, sizeof(request.property_ndr))) {
         status = DARWIN_IO_RETURN_BAD_ARGUMENT;
-    } else if (object == IO_POINTER ? request.type != DARWIN_HID_CONNECT_MANAGER :
+    } else if ((object == IO_POINTER || object == IO_KEYBOARD) ? request.type != DARWIN_HID_CONNECT_MANAGER :
                object == IO_HID_SYSTEM ? request.type > 1 :
                ((object != IO_SURFACE_ROOT && object != IO_FRAMEBUFFER && object != IO_PM_ROOT_DOMAIN) || request.type)) {
         status = DARWIN_IO_RETURN_UNSUPPORTED;
-    } else if (object == IO_POINTER && kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid)) {
+    } else if ((object == IO_POINTER || object == IO_KEYBOARD) &&
+               kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0 &&
+               kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 88) {
         status = DARWIN_IO_RETURN_NOT_PERMITTED;
     } else {
         static const char *const client_classes[] = {
@@ -5496,6 +5518,7 @@ static int darwin_iokit_open(KernelTask *task, uint64_t address, uint32_t sent, 
             "IOHIDLibUserClient", "IOUserClient", "IOService", "IORegistryEntry", "OSObject", NULL,
         };
         static const char *const hid_services[] = {"VMIAAbsolutePointer", "IOHIDDevice", NULL};
+        static const char *const hid_kbd_services[] = {"VMIAKeyboard", "IOHIDDevice", NULL};
         static const char *const hid_system_classes[] = {
             "IOHIDUserClient", "IOHIDParamUserClient", "IOUserClient", "IOService", "IORegistryEntry", "OSObject", NULL,
         };
@@ -5507,6 +5530,7 @@ static int darwin_iokit_open(KernelTask *task, uint64_t address, uint32_t sent, 
         DarwinSandboxIOClient client = {client_classes, service_classes};
         if (object == IO_FRAMEBUFFER) client = (DarwinSandboxIOClient){framebuffer_classes, framebuffer_services};
         if (object == IO_POINTER) client = (DarwinSandboxIOClient){hid_classes, hid_services};
+        if (object == IO_KEYBOARD) client = (DarwinSandboxIOClient){hid_classes, hid_kbd_services};
         if (object == IO_HID_SYSTEM) client = (DarwinSandboxIOClient){hid_system_classes, hid_system_services};
         if (object == IO_PM_ROOT_DOMAIN) client = (DarwinSandboxIOClient){pm_classes, pm_services};
         if (kernel_ptable_darwin_sandbox_iokit_open(kernel_cred_table(task->process), task->process->pid, &client))
@@ -5522,6 +5546,7 @@ static int darwin_iokit_open(KernelTask *task, uint64_t address, uint32_t sent, 
     port->iokit_object = IO_SURFACE_CLIENT;
     if (object == IO_FRAMEBUFFER) port->iokit_object = IO_FRAMEBUFFER_CLIENT;
     if (object == IO_POINTER) port->iokit_object = IO_HID_CLIENT;
+    if (object == IO_KEYBOARD) port->iokit_object = IO_HID_KBD_CLIENT;
     if (object == IO_HID_SYSTEM) port->iokit_object = IO_HID_SYSTEM_CLIENT;
     if (object == IO_PM_ROOT_DOMAIN) port->iokit_object = IO_PM_ROOT_DOMAIN_CLIENT;
     port->send_refs = 1;
@@ -5773,6 +5798,7 @@ static int darwin_hid_client_rpc(KernelTask *task, DarwinPort *port, uint64_t ad
     DarwinIOMethod request;
     if (!darwin_iokit_method(args, size, &request) || request.input_size || request.output_scalars)
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+    int is_kbd = (port->iokit_object == IO_HID_KBD_CLIENT || port->iokit_object == IO_HID_KBD_OPEN_CLIENT);
     if (request.selector == DARWIN_HID_OPEN || request.selector == DARWIN_HID_CLOSE) {
         int opening = request.selector == DARWIN_HID_OPEN;
         uint64_t options = 0;
@@ -5781,21 +5807,36 @@ static int darwin_hid_client_rpc(KernelTask *task, DarwinPort *port, uint64_t ad
             return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
         const uint32_t empty_output[4] = {0};
         int result = darwin_iokit_reply(memory, address, capacity, header, 0, empty_output, sizeof(empty_output));
-        if (!result) port->iokit_object = opening ? IO_HID_OPEN_CLIENT : IO_HID_CLIENT;
+        if (!result) {
+            if (is_kbd) port->iokit_object = opening ? IO_HID_KBD_OPEN_CLIENT : IO_HID_KBD_CLIENT;
+            else port->iokit_object = opening ? IO_HID_OPEN_CLIENT : IO_HID_CLIENT;
+        }
         return result;
     }
     if (request.selector != DARWIN_HID_GET_REPORT)
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
-    enum { REPORT_SIZE = 5 };
+    uint32_t report_size = is_kbd ? 8u : 5u;
     uint64_t input[3];
-    if (request.scalar_count != 3 || request.output_size < REPORT_SIZE)
+    if (request.scalar_count != 3 || request.output_size < report_size)
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
     memcpy(input, request.scalars, sizeof(input));
     if (input[0] || input[1]) // Input report, default report ID.
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
-    if (port->iokit_object != IO_HID_OPEN_CLIENT)
+    if (is_kbd ? (port->iokit_object != IO_HID_KBD_OPEN_CLIENT) : (port->iokit_object != IO_HID_OPEN_CLIENT))
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NOT_OPEN, NULL, 0);
     Instance *instance = task->process->instance;
+    if (is_kbd) {
+        if (!instance || !instance->darwin_keyboard)
+            return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NO_DEVICE, NULL, 0);
+        uint64_t report = atomic_load(instance->darwin_keyboard);
+        struct {
+            uint32_t size;
+            uint8_t report[8];
+            uint32_t scalar_count, ool_size[2];
+        } body = {.size = 8};
+        memcpy(body.report, &report, 8);
+        return darwin_iokit_reply(memory, address, capacity, header, 0, &body, sizeof(body));
+    }
     if (!instance || !instance->darwin_pointer)
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NO_DEVICE, NULL, 0);
     uint64_t pointer = atomic_load(instance->darwin_pointer);
@@ -5803,7 +5844,7 @@ static int darwin_hid_client_rpc(KernelTask *task, DarwinPort *port, uint64_t ad
         uint32_t size;
         uint8_t report[8]; // MIG pads the inline report to four bytes.
         uint32_t scalar_count, ool_size[2];
-    } body = {.size = REPORT_SIZE, .report = {pointer >> 32, pointer, pointer >> 8, pointer >> 16, pointer >> 24}};
+    } body = {.size = 5, .report = {pointer >> 32, pointer, pointer >> 8, pointer >> 16, pointer >> 24}};
     return darwin_iokit_reply(memory, address, capacity, header, 0, &body, sizeof(body));
 }
 
@@ -6030,7 +6071,8 @@ static int darwin_iokit_rpc(KernelTask *task, const GuestHost *host, const Darwi
         return darwin_iokit_interest_notification(task, address, capacity, header, request, sent);
     if (id == DARWIN_IO_CONNECT_ASYNC_METHOD &&
         (object == IO_SURFACE_CLIENT || object == IO_FRAMEBUFFER_CLIENT || object == IO_HID_CLIENT ||
-         object == IO_HID_OPEN_CLIENT || object == IO_HID_SYSTEM_CLIENT || object == IO_PM_ROOT_DOMAIN_CLIENT)) {
+         object == IO_HID_OPEN_CLIENT || object == IO_HID_KBD_CLIENT || object == IO_HID_KBD_OPEN_CLIENT ||
+         object == IO_HID_SYSTEM_CLIENT || object == IO_PM_ROOT_DOMAIN_CLIENT)) {
         enum { ASYNC_PREFIX = HEADER + 16 }; // msgh_body(4) + wake_port descriptor(12)
         if (sent < ASYNC_PREFIX + NDR + 4 || memcmp(request + ASYNC_PREFIX, darwin_iokit_ndr, NDR))
             return DARWIN_KERN_INVALID_ARGUMENT;
@@ -6056,7 +6098,9 @@ static int darwin_iokit_rpc(KernelTask *task, const GuestHost *host, const Darwi
         return darwin_iokit_reply(memory, address, capacity, header, 0, out_body, off);
     }
     if (id == 2867 && (object == IO_FRAMEBUFFER_CLIENT || object == IO_HID_SYSTEM_CLIENT ||
-                       object == IO_HID_CLIENT || object == IO_HID_OPEN_CLIENT || object == IO_SURFACE_CLIENT ||
+                       object == IO_HID_CLIENT || object == IO_HID_OPEN_CLIENT ||
+                       object == IO_HID_KBD_CLIENT || object == IO_HID_KBD_OPEN_CLIENT ||
+                       object == IO_SURFACE_CLIENT ||
                        object == IO_PM_ROOT_DOMAIN_CLIENT))
         return darwin_iokit_reply(memory, address, capacity, header, 0, NULL, 0);
     const uint8_t *args = request + HEADER + NDR;
@@ -6067,7 +6111,8 @@ static int darwin_iokit_rpc(KernelTask *task, const GuestHost *host, const Darwi
         return darwin_surface_client_rpc(task, host, darwin, port, address, capacity, header, id, args, arg_size);
     if (object == IO_FRAMEBUFFER_CLIENT)
         return darwin_framebuffer_client_rpc(task, darwin, port, address, capacity, header, id, args, arg_size);
-    if (object == IO_HID_CLIENT || object == IO_HID_OPEN_CLIENT)
+    if (object == IO_HID_CLIENT || object == IO_HID_OPEN_CLIENT ||
+        object == IO_HID_KBD_CLIENT || object == IO_HID_KBD_OPEN_CLIENT)
         return darwin_hid_client_rpc(task, port, address, capacity, header, id, args, arg_size);
     if (object == IO_HID_SYSTEM_CLIENT || object == IO_PM_ROOT_DOMAIN_CLIENT)
         return darwin_hid_system_client_rpc(task, port, address, capacity, header, id, args, arg_size);

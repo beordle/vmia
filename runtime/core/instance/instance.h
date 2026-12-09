@@ -95,6 +95,7 @@ struct Instance {
     KernelCamera *camera;
     KernelDarwinScanout *darwin_scanout;
     _Atomic uint64_t *darwin_pointer; // x, y and buttons in successive 16-bit fields
+    _Atomic uint64_t *darwin_keyboard; // 8-byte standard USB HID Boot Keyboard report
     KernelDarwinHostPorts *darwin_host_ports;
     KernelUevents *uevents;
     KernelNetlinkShared *netlink; // its netlink sockets (core/net/uevent.h)
@@ -283,6 +284,7 @@ typedef struct {
     KernelCamera camera;
     KernelDarwinScanout darwin_scanout; // transient display contents
     _Atomic uint64_t darwin_pointer;   // transient virtual HID input state
+    _Atomic uint64_t darwin_keyboard;  // transient virtual USB HID keyboard report
     KernelDarwinHostPorts darwin_host_ports; // transient Mach names resolved via instance channels
     KernelUevents uevents;
     KernelNetlinkShared netlink; // transient, as the uevents

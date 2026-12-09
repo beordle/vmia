@@ -278,6 +278,13 @@ void instance_jobs_pointer(InstanceJobs *jobs, uint32_t x, uint32_t y, uint32_t 
     host_memory_unmap(shared, sizeof(*shared));
 }
 
+void instance_jobs_keyboard(InstanceJobs *jobs, uint64_t report) {
+    KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
+    if (!shared) return;
+    atomic_store(&shared->darwin_keyboard, report);
+    host_memory_unmap(shared, sizeof(*shared));
+}
+
 int instance_jobs_display_frame(InstanceJobs *jobs, uint64_t previous, DarwinInstanceFrame *frame, int *file) {
     *file = -1;
     KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));

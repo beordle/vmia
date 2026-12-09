@@ -153,6 +153,7 @@ typedef struct {
     _Atomic int closed;
     _Atomic uint64_t extent; // width in the low word and height in the high word
     uint32_t pointer_x, pointer_y, pointer_buttons; // Cocoa thread only
+    uint8_t key_mods, keys[6];                      // Cocoa thread only (USB HID boot keyboard report)
     int pointer_error;
 } InstanceDisplay;
 
@@ -211,12 +212,101 @@ static void instance_display_button(void *context, uint32_t window, uint32_t but
     instance_display_pointer_send(viewer, 1);
 }
 
+// Standard Linux evdev keycode -> USB HID Usage ID (Page 0x07), cross-platform across all hosts.
+static uint8_t linux_key_to_hid(uint32_t code, uint8_t *mod_bit) {
+    *mod_bit = 0;
+    switch (code) {
+    case 29: *mod_bit = 0x01; return 0; // LCtrl
+    case 42: *mod_bit = 0x02; return 0; // LShift
+    case 56: *mod_bit = 0x04; return 0; // LAlt
+    case 125: *mod_bit = 0x08; return 0; // LMeta/Cmd
+    case 97: *mod_bit = 0x10; return 0; // RCtrl
+    case 54: *mod_bit = 0x20; return 0; // RShift
+    case 100: *mod_bit = 0x40; return 0; // RAlt
+    case 126: *mod_bit = 0x80; return 0; // RMeta/Cmd
+    default: break;
+    }
+    static const uint8_t map[128] = {
+        [1] = 0x29,  // ESC
+        [2] = 0x1e, [3] = 0x1f, [4] = 0x20, [5] = 0x21, [6] = 0x22, // 1..5
+        [7] = 0x23, [8] = 0x24, [9] = 0x25, [10] = 0x26, [11] = 0x27, // 6..0
+        [12] = 0x2d, [13] = 0x2e, [14] = 0x2a, [15] = 0x2b, // -, =, Backspace, Tab
+        [16] = 0x14, [17] = 0x1a, [18] = 0x08, [19] = 0x15, [20] = 0x17, // Q W E R T
+        [21] = 0x1c, [22] = 0x18, [23] = 0x0c, [24] = 0x12, [25] = 0x13, // Y U I O P
+        [26] = 0x2f, [27] = 0x30, [28] = 0x28, // [ ] Enter
+        [30] = 0x04, [31] = 0x16, [32] = 0x07, [33] = 0x09, [34] = 0x0a, // A S D F G
+        [35] = 0x0b, [36] = 0x0d, [37] = 0x0e, [38] = 0x0f, [39] = 0x33, // H J K L ;
+        [40] = 0x34, [41] = 0x35, [43] = 0x31, // ' ` backslash
+        [44] = 0x1d, [45] = 0x1b, [46] = 0x06, [47] = 0x19, [48] = 0x05, // Z X C V B
+        [49] = 0x11, [50] = 0x10, [51] = 0x36, [52] = 0x37, [53] = 0x38, // N M , . /
+        [57] = 0x2c, [58] = 0x39, // Space, CapsLock
+        [59] = 0x3a, [60] = 0x3b, [61] = 0x3c, [62] = 0x3d, [63] = 0x3e, [64] = 0x3f, // F1..F6
+        [65] = 0x40, [66] = 0x41, [67] = 0x42, [68] = 0x43, [87] = 0x44, [88] = 0x45, // F7..F12
+        [102] = 0x4a, [103] = 0x52, [104] = 0x4b, [105] = 0x50, [106] = 0x4f, // Home Up PgUp Left Right
+        [107] = 0x4d, [108] = 0x51, [109] = 0x4e, [111] = 0x4c, // End Down PgDn Delete
+    };
+    return code < 128 ? map[code] : 0;
+}
+
+static void instance_display_keyboard_send(InstanceDisplay *viewer) {
+    uint8_t bytes[8] = {viewer->key_mods, 0,
+                        viewer->keys[0], viewer->keys[1], viewer->keys[2],
+                        viewer->keys[3], viewer->keys[4], viewer->keys[5]};
+    uint64_t report = 0;
+    memcpy(&report, bytes, 8);
+    int error = darwin_instance_keyboard(viewer->control, report);
+    if (instance_display_disconnected(error)) atomic_store(&viewer->closed, 1);
+}
+
+static void instance_display_key(void *context, uint32_t window, uint32_t linux_keycode, uint32_t pressed,
+                                 uint32_t mods_depressed, uint32_t mods_latched, uint32_t mods_locked,
+                                 uint32_t time_ms) {
+    (void)window; (void)mods_depressed; (void)mods_latched; (void)mods_locked; (void)time_ms;
+    InstanceDisplay *viewer = context;
+    uint8_t mod_bit = 0;
+    uint8_t hid = linux_key_to_hid(linux_keycode, &mod_bit);
+    if (mod_bit) {
+        uint8_t next = pressed ? (uint8_t)(viewer->key_mods | mod_bit) : (uint8_t)(viewer->key_mods & ~mod_bit);
+        if (next == viewer->key_mods) return;
+        viewer->key_mods = next;
+        instance_display_keyboard_send(viewer);
+        return;
+    }
+    if (!hid) return;
+    if (pressed) {
+        for (int i = 0; i < 6; ++i) if (viewer->keys[i] == hid) return;
+        for (int i = 0; i < 6; ++i) {
+            if (!viewer->keys[i]) {
+                viewer->keys[i] = hid;
+                instance_display_keyboard_send(viewer);
+                return;
+            }
+        }
+    } else {
+        for (int i = 0; i < 6; ++i) {
+            if (viewer->keys[i] == hid) {
+                viewer->keys[i] = 0;
+                instance_display_keyboard_send(viewer);
+                return;
+            }
+        }
+    }
+}
+
 static void instance_display_focus(void *context, uint32_t window, int focused) {
     (void)window;
     InstanceDisplay *viewer = context;
-    if (focused || !viewer->pointer_buttons) return;
-    viewer->pointer_buttons = 0;
-    instance_display_pointer_send(viewer, 1);
+    if (focused) return;
+    if (viewer->pointer_buttons) {
+        viewer->pointer_buttons = 0;
+        instance_display_pointer_send(viewer, 1);
+    }
+    if (viewer->key_mods || viewer->keys[0] || viewer->keys[1] || viewer->keys[2] ||
+        viewer->keys[3] || viewer->keys[4] || viewer->keys[5]) {
+        viewer->key_mods = 0;
+        memset(viewer->keys, 0, sizeof(viewer->keys));
+        instance_display_keyboard_send(viewer);
+    }
 }
 
 static void instance_display_close(void *context, uint32_t window) {
@@ -286,7 +376,7 @@ int cmd_display(int argc, char **argv) {
     InstanceDisplay viewer = {.display = display, .hal = cocoa_display_hal(display), .control = control};
     HostDisplayCallbacks callbacks = {.ctx = &viewer, .on_close = instance_display_close,
         .on_pointer_motion = instance_display_motion, .on_pointer_button = instance_display_button,
-        .on_focus = instance_display_focus};
+        .on_key = instance_display_key, .on_focus = instance_display_focus};
     cocoa_display_set_callbacks(display, &callbacks);
     pthread_t thread;
     int error = pthread_create(&thread, NULL, instance_display_run, &viewer);
@@ -295,6 +385,8 @@ int cmd_display(int argc, char **argv) {
         atomic_store(&viewer.closed, 1);
         pthread_join(thread, NULL);
         if (viewer.pointer_buttons) darwin_instance_pointer(control, viewer.pointer_x, viewer.pointer_y, 0);
+        if (viewer.key_mods || viewer.keys[0] || viewer.keys[1] || viewer.keys[2] ||
+            viewer.keys[3] || viewer.keys[4] || viewer.keys[5]) darwin_instance_keyboard(control, 0);
         error = viewer.pointer_error ? viewer.pointer_error : viewer.error;
     }
     cocoa_display_destroy(display);

@@ -5,6 +5,7 @@
 #include "core/instance/process_table.h"
 #include "abi/darwin/bootstrap.h"
 #include "abi/darwin/cache.h"
+#include "abi/darwin/iokit.h"
 #include "abi/darwin/wire.h"
 
 struct DarwinSemaphoreWait;
@@ -131,8 +132,7 @@ typedef struct {
                                  uint64_t size, uint32_t *maximum);
     int (*query_host_iokit_region)(uint64_t host_address, uint64_t *region_base, uint64_t *region_size);
     void (*unmap_host)(uint64_t host_address, uint64_t size);
-    int (*surface_create_host)(uint32_t width, uint32_t height, uint32_t bytes_per_element,
-                               uint32_t bytes_per_row, uint32_t pixel_format, uint64_t alloc_size,
+    int (*surface_create_host)(DarwinSurfaceLayout *layout,
                                uint32_t *host_id, void **host_ref, uint64_t *host_base, uint64_t *host_alloc_size);
     int (*surface_lookup_host)(uint32_t host_id, void **host_ref, uint64_t *host_base, uint64_t *host_alloc_size);
     int (*surface_copy_host_pixels)(void *host_ref, uint8_t *dst, uint32_t width, uint32_t height,

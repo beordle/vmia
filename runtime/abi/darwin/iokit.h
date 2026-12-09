@@ -66,30 +66,46 @@ typedef struct {
 enum {
     DARWIN_SURFACE_MAX_DIMENSION = 16384, DARWIN_SURFACE_MAX_ROW = 32768, DARWIN_SURFACE_ROW_ALIGNMENT = 128,
     DARWIN_SURFACE_CREATE = 0, DARWIN_SURFACE_LIMITS = 13, DARWIN_SURFACE_LOOKUP_PORT = 34, DARWIN_SURFACE_EXPORT_PORT = 35,
-    DARWIN_SURFACE_INFO_SIZE = 3176,
+    DARWIN_SURFACE_INFO_SIZE = 3176, DARWIN_SURFACE_MAX_PLANES = 4, DARWIN_SURFACE_INFO_PLANES = 20,
 };
+
+typedef struct {
+    uint32_t width, height, bytes_per_element, bytes_per_row, elements;
+    uint64_t offset, size;
+} DarwinSurfacePlaneLayout;
 
 typedef struct {
     uint32_t width, height, bytes_per_element, bytes_per_row, pixel_format;
     uint64_t size;
     uint8_t pixel_size_casting_allowed;
+    uint32_t plane_count;
+    DarwinSurfacePlaneLayout planes[DARWIN_SURFACE_MAX_PLANES];
 } DarwinSurfaceLayout;
 
-// The stock framework accepts this fixed-size result for a packed pixel buffer.
+// The stock framework accepts this fixed-size result (136-byte header + 20 * 152-byte plane entries = 3176 bytes).
 #pragma pack(push, 4)
+typedef struct {
+    uint64_t width, height, offset, base_offset, bytes_per_row, size;
+    uint32_t elements;
+    uint8_t reserved[100];
+} DarwinSurfacePlaneInfo;
+
 typedef struct {
     uint64_t pixels, control, state;
     uint32_t id, flags;
     uint64_t size, width, height, bytes_per_row, reserved;
     uint32_t pixel_format, format_flags;
-    uint64_t mapped_size, data_offset;
+    uint64_t mapped_size;
+    uint32_t plane_count, plane_pad;
     uint32_t elements;
     uint8_t reserved_to_identity[20];
     uint64_t identity;
-    uint8_t remaining[DARWIN_SURFACE_INFO_SIZE - 128];
+    uint64_t reserved_to_planes;
+    DarwinSurfacePlaneInfo planes[DARWIN_SURFACE_INFO_PLANES];
 } DarwinSurfaceInfo;
 #pragma pack(pop)
 
+_Static_assert(sizeof(DarwinSurfacePlaneInfo) == 152, "Darwin IOSurface plane info");
 _Static_assert(sizeof(DarwinSurfaceInfo) == DARWIN_SURFACE_INFO_SIZE, "Darwin IOSurface create reply");
 
 int darwin_iokit_match(const uint8_t *bytes, size_t size, DarwinIOMatch *match);
