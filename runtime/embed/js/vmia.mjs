@@ -128,6 +128,11 @@ export class Vmia {
   static async load(module, output = {}) {
     const vmia = new Vmia(output);
     const compiled = module instanceof WebAssembly.Module ? module : await WebAssembly.compile(module);
+    const needsSharedMem = WebAssembly.Module.imports(compiled).some(i => i.module === 'env' && i.name === 'memory');
+    if (needsSharedMem) {
+      vmia.#memory = new WebAssembly.Memory({initial: 256, maximum: 65535, shared: true});
+    }
+    const getMemory = () => vmia.#memory ?? vmia.#exports.memory;
     // The blocks' table: slot 0 is no block (arch/ir/wasm.h, IrWasmJump).
     vmia.#table = new WebAssembly.Table({element: 'anyfunc', initial: 1});
     const trampoline = await WebAssembly.instantiate(AOT_TRAMPOLINE, {vmia: {table: vmia.#table}});
@@ -136,22 +141,32 @@ export class Vmia {
       aot_call: trampoline.instance.exports.call,
       snapshot_size: () => vmia.#snapshotSize,
       snapshot_read: (offset, length, dstPtr) => vmia.#onSnapshotRead(offset, length, dstPtr),
+      snapshot_base_open: (urlPtr, urlLen, etagPtr, etagLen, sizeOutPtr) =>
+        vmia.#onSnapshotBaseOpen(urlPtr, urlLen, etagPtr, etagLen, sizeOutPtr),
+      snapshot_base_read: (handle, offset, length, dstPtr) =>
+        vmia.#onSnapshotBaseRead(handle, offset, length, dstPtr),
       image_read: (offset, length, dstPtr) => vmia.#onImageRead(offset, length, dstPtr),
       ...vmia.#displayImports(),
-      ...netImports(output.network, () => vmia.#exports.memory.buffer, () => vmia.#poke()),
+      ...netImports(output.network, () => getMemory().buffer, () => vmia.#poke()),
     }};
+    if (vmia.#memory) imports.env = {memory: vmia.#memory};
     const gpuWake = () => {
       vmia.#exports?.vmia_gpu_wake?.();
       vmia.#poke();
     };
-    imports.gl = output.gl?.imports(() => vmia.#exports.memory, gpuWake) ?? noGl(compiled);
+    imports.gl = output.gl?.imports(() => getMemory(), gpuWake) ?? noGl(compiled);
     const instance = await WebAssembly.instantiate(compiled, imports);
     vmia.#exports = instance.exports;
     vmia.#exports._initialize();
+    if (needsSharedMem) {
+      await vmia.#startMtWorkers(compiled, output.workers);
+    }
     return vmia;
   }
 
   #exports;
+  #memory = null; // SharedArrayBuffer-backed WebAssembly.Memory for vmia-mt.wasm
+  #workers = [];  // M:N helper workers (Node worker_threads or browser Web Workers)
   #output;
   #table; // the blocks of the modules made ahead of time
   #aotLoaders = []; // aot()'s loads, by image
@@ -162,15 +177,54 @@ export class Vmia {
   #inputClosed = false; // and the module was told so
   #size = null; // the terminal's size, when it changed before the instance started
   #snapshotSize = 0n;
+  #baseSources = new Map(); // url -> { size, readRange, etag }
+  #openBases = [];          // handle -> { size, readRange }
+  #baseOpener = null;       // optional (url, etag) => { size, readRange }
   #snapshotRead = null; // (offset: bigint, length: number, dst: Uint8Array) => number (0 or -errno)
+  #asyncSnapshot = null; // cooperative async range cache for pages without COOP/COEP / SharedArrayBuffer
   #imageRead = null;    // (offset: bigint, length: number, dst: Uint8Array) => number (0 or -errno)
 
   constructor(output) {
     this.#output = output;
   }
 
-  #bytes() { return new Uint8Array(this.#exports.memory.buffer); }
-  #view() { return new DataView(this.#exports.memory.buffer); }
+  #bytes() { return new Uint8Array((this.#memory ?? this.#exports.memory).buffer); }
+  #view() { return new DataView((this.#memory ?? this.#exports.memory).buffer); }
+
+  async #startMtWorkers(compiled, requestedWorkers) {
+    const defaultCount = typeof navigator !== 'undefined' && navigator.hardwareConcurrency
+      ? Math.min(4, navigator.hardwareConcurrency) : 4;
+    const count = Math.max(1, Math.min(16, requestedWorkers ?? defaultCount));
+    this.#exports.vmia_mt_set_workers?.(count);
+    if (count <= 1) return;
+    const stackSize = 256 * 1024;
+    const tlsSize = Math.max(64, this.#exports.__tls_size?.value ?? 1024);
+    const workerUrl = new URL('./mt_worker.mjs', import.meta.url);
+    const isNode = typeof process !== 'undefined' && !!process.versions?.node;
+    const NodeWorker = isNode ? (await import('node:worker_threads')).Worker : null;
+    for (let id = 1; id < count; ++id) {
+      const stackBase = this.#exports.vmia_mt_alloc(stackSize);
+      const stackTop = (stackBase + stackSize) & ~15;
+      const tlsBase = this.#exports.vmia_mt_alloc(tlsSize);
+      const payload = {module: compiled, memory: this.#memory, workerId: id, stackTop, tlsBase};
+      if (isNode) {
+        const w = new NodeWorker(workerUrl, {workerData: payload, execArgv: []});
+        w.on('message', () => this.#poke());
+        this.#workers.push(w);
+      } else if (typeof Worker === 'function') {
+        const w = new Worker(workerUrl, {type: 'module'});
+        w.onmessage = () => this.#poke();
+        w.postMessage(payload);
+        this.#workers.push(w);
+      }
+    }
+  }
+
+  async #stopMtWorkers() {
+    const list = this.#workers;
+    this.#workers = [];
+    await Promise.all(list.map(w => w.terminate?.()));
+  }
 
   // A copy of `bytes` in the module's memory, which the module keeps.
   #copyIn(bytes) {
@@ -185,16 +239,213 @@ export class Vmia {
   }
 
   // Registers a random-access snapshot source (e.g. local file or HTTP/COS Range Fetch Worker)
-  // before `vmia.run(['restore', '--lazy', ...])`.
-  snapshotSource(size, readRange) {
+  // before `vmia.run(['restore', '--lazy', ...])`. Pass `{ url, etag }` to enable zero-drain
+  // incremental snapshots (SNAPSHOT_BASE_REF + SNAPSHOT_PAGE_REF) when snapshotting again.
+  snapshotSource(size, readRange, options = {}) {
     this.#snapshotSize = BigInt(size);
     this.#snapshotRead = readRange;
+    this.#asyncSnapshot = null;
+    if (options.url && this.#exports.vmia_snapshot_primary_ref) {
+      const u = new TextEncoder().encode(options.url);
+      const e = new TextEncoder().encode(options.etag ?? '');
+      const uPtr = this.#copyIn(u);
+      const ePtr = this.#copyIn(e);
+      this.#exports.vmia_snapshot_primary_ref(uPtr, u.length, ePtr, e.length);
+      this.#exports.vmia_free(uPtr);
+      this.#exports.vmia_free(ePtr);
+    }
+  }
+
+  // Registers a referenced base snapshot source (for restoring SNAPSHOT_BASE_REF / SNAPSHOT_PAGE_REF
+  // incremental snapshots in Wasm).
+  baseSource(url, size, readRange, etag = '') {
+    this.#baseSources.set(url, { size: BigInt(size), readRange, etag });
+  }
+
+  // Optional dynamic opener `(url, etag) => { size, readRange }` for SNAPSHOT_BASE_REF URLs not
+  // pre-registered via `baseSource()`.
+  onBaseSourceOpen(opener) { this.#baseOpener = opener; }
+
+  #onSnapshotBaseOpen(urlPtr, urlLen, etagPtr, etagLen, sizeOutPtr) {
+    const buf = (this.#memory ?? this.#exports.memory).buffer;
+    const mem = new Uint8Array(buf);
+    const url = new TextDecoder().decode(mem.slice(urlPtr, urlPtr + urlLen));
+    const etag = new TextDecoder().decode(mem.slice(etagPtr, etagPtr + etagLen));
+    let entry = this.#baseSources.get(url);
+    if (!entry && this.#baseOpener) {
+      const opened = this.#baseOpener(url, etag);
+      if (opened) entry = { size: BigInt(opened.size), readRange: opened.readRange, etag: opened.etag ?? etag };
+    }
+    if (!entry) return -2; // -LINUX_ENOENT
+    if (etag && entry.etag && etag !== entry.etag) return -116; // -LINUX_ESTALE
+    const view = new DataView(buf);
+    view.setBigUint64(sizeOutPtr, entry.size, true);
+    const handle = this.#openBases.length;
+    this.#openBases.push(entry);
+    return handle;
+  }
+
+  #onSnapshotBaseRead(handle, offset, length, dstPtr) {
+    const entry = this.#openBases[handle];
+    if (!entry || !entry.readRange) return -5;
+    const dst = new Uint8Array((this.#memory ?? this.#exports.memory).buffer, dstPtr, length);
+    const r = entry.readRange(offset, length, dst);
+    return typeof r === 'number' ? r : 0;
+  }
+
+  // Registers an asynchronous random-access snapshot source (`async (offset, length) => Uint8Array`)
+  // that requires NO SharedArrayBuffer / Atomics.wait / COOP-COEP headers. Metadata and section
+  // headers are primed asynchronously before vmia_main(); runtime lazy faults cooperatively yield
+  // INSTANCE_STEP_WAIT until the async Range fetch resolves, then resume via vmia_lazy_resume().
+  snapshotSourceAsync(size, asyncReadRange, options = {}) {
+    const total = Number(size);
+    const blockSize = Math.max(4096, options.blockSize ?? 4096);
+    const headBytes = Math.min(total, Math.max(blockSize, options.headBytes ?? (256 * 1024)));
+    this.#snapshotSize = BigInt(total);
+    this.#snapshotRead = null;
+    this.#asyncSnapshot = {
+      size: total,
+      readRange: asyncReadRange,
+      blockSize,
+      headBytes,
+      blocks: new Map(),   // blockIdx -> Uint8Array (up to blockSize)
+      inflight: new Map(), // blockIdx -> Promise<void>
+      error: null,
+      suspends: 0,
+    };
+  }
+
+  asyncSnapshotStats() {
+    if (!this.#asyncSnapshot) return {suspends: 0, cachedBlocks: 0};
+    return {suspends: this.#asyncSnapshot.suspends, cachedBlocks: this.#asyncSnapshot.blocks.size};
+  }
+
+  async #fetchAsyncBlocks(firstBlk, lastBlk) {
+    const s = this.#asyncSnapshot;
+    const missing = [];
+    for (let b = firstBlk; b <= lastBlk; ++b) {
+      if (!s.blocks.has(b) && !s.inflight.has(b)) missing.push(b);
+    }
+    if (missing.length) {
+      const start = missing[0] * s.blockSize;
+      const end = Math.min(s.size, (missing[missing.length - 1] + 1) * s.blockSize);
+      const p = Promise.resolve(s.readRange(start, end - start)).then(raw => {
+        const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+        if (bytes.length < end - start) throw new Error(`short async snapshot read (${bytes.length}/${end - start})`);
+        for (let b = missing[0]; b <= missing[missing.length - 1]; ++b) {
+          const bOff = b * s.blockSize - start;
+          const bLen = Math.min(s.blockSize, end - b * s.blockSize);
+          s.blocks.set(b, bytes.slice(bOff, bOff + bLen));
+        }
+      }, err => {
+        s.error = err;
+      }).finally(() => {
+        for (const b of missing) s.inflight.delete(b);
+        if (this.#exports.vmia_lazy_resume) this.#exports.vmia_lazy_resume();
+        this.#poke();
+      });
+      for (const b of missing) s.inflight.set(b, p);
+    }
+    const waits = [];
+    for (let b = firstBlk; b <= lastBlk; ++b) {
+      const p = s.inflight.get(b);
+      if (p) waits.push(p);
+    }
+    if (waits.length) await Promise.all(waits);
+    if (s.error) throw s.error;
+  }
+
+  #readAsyncCached(off, len, dst) {
+    const s = this.#asyncSnapshot;
+    const firstBlk = Math.floor(off / s.blockSize);
+    const lastBlk = Math.floor((off + len - 1) / s.blockSize);
+    for (let b = firstBlk; b <= lastBlk; ++b) {
+      if (!s.blocks.has(b)) return false;
+    }
+    let done = 0;
+    while (done < len) {
+      const pos = off + done;
+      const b = Math.floor(pos / s.blockSize);
+      const bOff = pos - b * s.blockSize;
+      const blk = s.blocks.get(b);
+      const take = Math.min(len - done, blk.length - bOff);
+      dst.set(blk.subarray(bOff, bOff + take), done);
+      done += take;
+    }
+    return true;
+  }
+
+  async #ensureAsyncRange(off, len) {
+    const s = this.#asyncSnapshot;
+    if (!len || off >= s.size) return;
+    const end = Math.min(s.size, off + len);
+    const firstBlk = Math.floor(off / s.blockSize);
+    const lastBlk = Math.floor((end - 1) / s.blockSize);
+    await this.#fetchAsyncBlocks(firstBlk, lastBlk);
+  }
+
+  async #primeAsyncSections(base, limit) {
+    const hdr = new Uint8Array(16);
+    const view = new DataView(hdr.buffer);
+    let pos = base + 16; // skip 16-byte VMIASNAP magic header
+    while (pos + 16 <= limit) {
+      await this.#ensureAsyncRange(pos, 4096);
+      this.#readAsyncCached(pos, 16, hdr);
+      const type = view.getUint32(0, true);
+      const length = Number(view.getBigUint64(8, true));
+      pos += 16;
+      if (pos + length > limit) break;
+      if (type === 0) break; // SNAPSHOT_END
+      if (type === 5 || type === 22) {
+        // SNAPSHOT_PAGES / SNAPSHOT_PAGES_COMPRESSED: prime only the 16-byte page header, skip cold payload.
+        await this.#ensureAsyncRange(pos, Math.min(length, 16));
+      } else if (type === 16) {
+        // SNAPSHOT_SESSION_MEMBER: prime member prefix + scan nested VMIASNAP headers.
+        await this.#ensureAsyncRange(pos, Math.min(length, 64));
+        const probe = new Uint8Array(Math.min(length, 64));
+        this.#readAsyncCached(pos, probe.length, probe);
+        // Locate nested "VMIASNAP" magic inside the member record if present.
+        let nested = -1;
+        for (let i = 0; i + 8 <= probe.length; ++i) {
+          if (probe[i] === 0x56 && probe[i + 1] === 0x4d && probe[i + 2] === 0x49 && probe[i + 3] === 0x41 &&
+              probe[i + 4] === 0x53 && probe[i + 5] === 0x4e && probe[i + 6] === 0x41 && probe[i + 7] === 0x50) {
+            nested = i;
+            break;
+          }
+        }
+        if (nested >= 0) await this.#primeAsyncSections(pos + nested, pos + length);
+        else await this.#ensureAsyncRange(pos, length);
+      } else {
+        await this.#ensureAsyncRange(pos, length);
+      }
+      pos += length;
+    }
+  }
+
+  async #primeAsyncSnapshot() {
+    const s = this.#asyncSnapshot;
+    if (!s || !s.size) return;
+    await this.#ensureAsyncRange(0, s.headBytes);
+    await this.#primeAsyncSections(0, s.size);
   }
 
   #onSnapshotRead(offset, length, dstPtr) {
+    const len = length >>> 0;
+    const dst = this.#bytes().subarray(dstPtr >>> 0, (dstPtr >>> 0) + len);
+    if (this.#asyncSnapshot) {
+      const s = this.#asyncSnapshot;
+      if (s.error) return -5; // -EIO
+      const off = Number(offset);
+      if (len === 0) return 0;
+      if (this.#readAsyncCached(off, len, dst)) return 0;
+      const firstBlk = Math.floor(off / s.blockSize);
+      const lastBlk = Math.floor((off + len - 1) / s.blockSize);
+      s.suspends++;
+      void this.#fetchAsyncBlocks(firstBlk, lastBlk).catch(() => {});
+      return -11; // -LINUX_EAGAIN -> cooperative INSTANCE_STEP_WAIT
+    }
     if (!this.#snapshotRead) return -5; // -EIO
-    const dst = this.#bytes().subarray(dstPtr >>> 0, (dstPtr >>> 0) + (length >>> 0));
-    return this.#snapshotRead(offset, length >>> 0, dst) | 0;
+    return this.#snapshotRead(offset, len, dst) | 0;
   }
 
   // Registers a lazy ELFROOT3 rootfs image backed by random-access reads (e.g. COS HTTP 206 Range).
@@ -387,7 +638,7 @@ export class Vmia {
     if (!load) return -1;
     const name = hex(this.#bytes().subarray(sha256, sha256 + 32));
     const imports = base => ({vmia: {
-      memory: this.#exports.memory, table: this.#table,
+      memory: this.#memory ?? this.#exports.memory, table: this.#table,
       base: new WebAssembly.Global({value: 'i32', mutable: false}, base),
       helper: this.#exports.vmia_aot_helper, op: this.#exports.vmia_aot_op, access: this.#exports.vmia_aot_access,
     }});
@@ -444,7 +695,7 @@ export class Vmia {
       display_request: (id, what, argument) => to('request', id, requests[what] ?? '', argument),
       display_clipboard: (at, length) => to('clipboard', text(at, length)),
       display_present: (id, pixels, width, height, stride, scale, alpha) =>
-        to('present', id, new Uint8Array(this.#exports.memory.buffer, pixels, stride * (height - 1) + width * 4),
+        to('present', id, new Uint8Array((this.#memory ?? this.#exports.memory).buffer, pixels, stride * (height - 1) + width * 4),
            {width, height, stride, scale, alpha: alpha !== 0}),
       display_present_gpu: (id, resource, width, height, scale, alpha) =>
         to('presentGpu', id, resource, {width, height, scale, alpha: alpha !== 0}),
@@ -557,30 +808,41 @@ export class Vmia {
     } else if (!options.stdin) {
       this.#inputEnded = true;
     }
+    if (this.#asyncSnapshot) {
+      if (this.#exports.vmia_snapshot_head_cap) this.#exports.vmia_snapshot_head_cap(this.#asyncSnapshot.headBytes);
+      await this.#primeAsyncSnapshot();
+    }
     const argv = this.#exports.vmia_alloc(4 * words.length + 4);
     words.forEach((word, i) => this.#view().setUint32(argv + 4 * i, this.#string(word), true));
     this.#view().setUint32(argv + 4 * words.length, 0, true);
     const started = this.#exports.vmia_main(words.length, argv);
     if (started) return started;
     const status = this.#exports.vmia_alloc(4);
-    for (;;) {
-      this.#feedInput();
-      const next = this.#exports.vmia_step(SLICE_NS, status);
-      if (next === STEP_DONE) return this.#view().getInt32(status, true);
-      if (next === 0n) {
-        await nextTurn();
-        continue;
-      }
-      // A reader that drained the pipe during the step takes more now.
-      if (this.#feedInput()) continue;
-      // Nothing to do until standard input comes, or the deadline (on the monotonic clock) passes.
-      await new Promise(resolve => {
-        this.#wake = resolve;
-        if (next !== STEP_WAIT) {
-          const ms = Number(next - monotonicNs()) / 1e6;
-          setTimeout(() => this.#poke(), Math.max(0, Math.ceil(ms)));
+    try {
+      for (;;) {
+        this.#feedInput();
+        const next = this.#exports.vmia_step(SLICE_NS, status);
+        if (next === STEP_DONE) return this.#view().getInt32(status, true);
+        if (next === 0n) {
+          await nextTurn();
+          continue;
         }
-      });
+        // A reader that drained the pipe during the step takes more now.
+        if (this.#feedInput()) continue;
+        // Nothing to do until standard input comes, or the deadline (on the monotonic clock) passes.
+        await new Promise(resolve => {
+          this.#wake = resolve;
+          if (next !== STEP_WAIT) {
+            const ms = Number(next - monotonicNs()) / 1e6;
+            setTimeout(() => this.#poke(), Math.max(0, Math.ceil(ms)));
+          } else if (this.#workers.length > 0) {
+            // Helper workers may wake a parked thread or finish the instance.
+            setTimeout(() => this.#poke(), 5);
+          }
+        });
+      }
+    } finally {
+      if (this.#workers.length > 0) await this.#stopMtWorkers();
     }
   }
 
@@ -638,8 +900,12 @@ export class Vmia {
       },
       random_get(at, length) {
         // getRandomValues fills at most 64 KiB at a time.
-        for (let done = 0; done < length; done += 65536)
-          crypto.getRandomValues(new Uint8Array(vmia.#exports.memory.buffer, at + done, Math.min(65536, length - done)));
+        for (let done = 0; done < length; done += 65536) {
+          const chunk = Math.min(65536, length - done);
+          const tmp = new Uint8Array(chunk);
+          crypto.getRandomValues(tmp);
+          vmia.#bytes().set(tmp, at + done);
+        }
         return ESUCCESS;
       },
       proc_exit(code) {

@@ -8,8 +8,14 @@
 <style>
   html, body { margin: 0; height: 100%; background: #101010; color: #c8c8c8; }
   body { display: flex; flex-direction: column; font: 13px/1.4 ui-monospace, Menlo, Consolas, monospace; }
-  #status { flex: none; padding: 4px 10px; border-bottom: 1px solid #2a2a2a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #bar { flex: none; display: flex; align-items: center; gap: 8px; padding: 4px 10px; border-bottom: 1px solid #2a2a2a; background: #161616; }
+  #status { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #status.failed { color: #ff7070; }
+  .btn { flex: none; padding: 2px 9px; border: 1px solid #3c3c3c; border-radius: 4px; background: #242424; color: #e2e2e2; font: inherit; cursor: pointer; }
+  .btn:hover:not(:disabled) { background: #333; border-color: #5a5a5a; }
+  .btn:disabled { opacity: 0.45; cursor: default; }
+  .btn.primary { border-color: #3a7bd5; background: #1f3b63; color: #eef5ff; }
+  .btn.primary:hover:not(:disabled) { background: #294e82; }
   #terminal { flex: 1; min-height: 0; padding: 4px 0 0 6px; }
   #screen { display: none; }
   body.desktop #screen { display: block; flex: 1; min-height: 0; width: 100%; outline: none; cursor: default; }
@@ -17,7 +23,10 @@
 </style>
 </head>
 <body>
-<div id="status" role="status">Loading…</div>
+<div id="bar">
+  <div id="status" role="status">Loading…</div>
+  <button id="pushBackBtn" class="btn primary" disabled title="Snapshot this live process and upload to /cos/from-web.snap for macOS Rosetta restore">Push Back to Mac</button>
+</div>
 <canvas id="screen"></canvas>
 <div id="terminal"></div>
 <script type="module" src="page.mjs"></script>

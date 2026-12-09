@@ -1,4 +1,5 @@
 #include "snapshot.h"
+#include "core/snapshot/lazy.h"
 #include "core/linux_errno.h"
 
 #include <stdlib.h>
@@ -206,4 +207,276 @@ int snapshot_session_read(const void *data, size_t size, SnapshotSession *sessio
         if (!member_matches(member, session, i)) return -LINUX_EINVAL;
     }
     return snapshot_next(&stream, &type, &flags, &record) == 0 && !snapshot_more(&stream) ? 1 : -LINUX_EINVAL;
+}
+
+static uint32_t session_le32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t session_le64(const unsigned char *p) {
+    return (uint64_t)session_le32(p) | ((uint64_t)session_le32(p + 4) << 32);
+}
+
+void snapshot_session_source_release(SnapshotSessionSource *out) {
+    if (!out) return;
+    for (unsigned i = 0; i < SNAPSHOT_SESSION_OBJECT_LIMIT; ++i) {
+        free(out->object_bufs[i]);
+        out->object_bufs[i] = NULL;
+    }
+    *out = (SnapshotSessionSource){0};
+}
+
+int snapshot_session_read_source(const SnapshotSource *source, SnapshotSessionSource *out) {
+    if (!out) return -LINUX_EINVAL;
+    *out = (SnapshotSessionSource){0};
+    if (!source || !source->read || source->size < 32) return -LINUX_EINVAL;
+
+    unsigned char hdr[32];
+    int err = source->read(source->context, 0, sizeof(hdr), hdr);
+    if (err) return err;
+
+    SnapshotReader check;
+    err = snapshot_reader_init(&check, hdr, 16);
+    if (err) return err;
+
+    uint32_t first_type = session_le32(hdr + 16);
+    uint32_t first_flags = session_le32(hdr + 20);
+    uint64_t first_len = session_le64(hdr + 24);
+    if (first_type == SNAPSHOT_HEADER) return 0; // standalone single-process snapshot
+    if (first_type != SNAPSHOT_SESSION || first_flags != SNAPSHOT_REQUIRED || first_len != 8 ||
+        source->size - 32 < first_len)
+        return -LINUX_EINVAL;
+
+    unsigned char counts[8];
+    err = source->read(source->context, 32, sizeof(counts), counts);
+    if (err) return err;
+    uint32_t members = session_le32(counts);
+    uint32_t objects = session_le32(counts + 4);
+    if (!members || members > SNAPSHOT_SESSION_LIMIT || objects > SNAPSHOT_SESSION_OBJECT_LIMIT)
+        return -LINUX_EINVAL;
+
+    out->session.members = members;
+    out->session.objects = objects;
+    uint64_t pos = 40;
+
+    for (unsigned i = 0; i < objects; ++i) {
+        if (pos > source->size || source->size - pos < 16) { err = -LINUX_EINVAL; goto fail; }
+        unsigned char shdr[16];
+        if ((err = source->read(source->context, pos, sizeof(shdr), shdr))) goto fail;
+        uint32_t type = session_le32(shdr);
+        uint32_t flags = session_le32(shdr + 4);
+        uint64_t len = session_le64(shdr + 8);
+        pos += 16;
+        if (type != SNAPSHOT_SESSION_OBJECT || flags != SNAPSHOT_REQUIRED || len < 8 ||
+            len > source->size - pos || len > (UINT64_C(64) << 20)) {
+            err = -LINUX_EINVAL;
+            goto fail;
+        }
+        unsigned char *buf = malloc((size_t)len);
+        if (!buf) { err = -LINUX_ENOMEM; goto fail; }
+        out->object_bufs[i] = buf;
+        if ((err = source->read(source->context, pos, (size_t)len, buf))) goto fail;
+        pos += len;
+
+        SnapshotReader rec = {.data = buf, .size = (size_t)len, .position = 0};
+        uint32_t kind = snapshot_get_u32(&rec);
+        if ((kind != SNAPSHOT_FILE && kind != SNAPSHOT_TMPFS && kind != SNAPSHOT_OBJECT_PIPE) ||
+            rec.size - rec.position < 4) {
+            err = -LINUX_EINVAL;
+            goto fail;
+        }
+        out->session.object[i] = (SnapshotSessionObject){kind, rec};
+    }
+
+    for (unsigned i = 0; i < members; ++i) {
+        if (pos > source->size || source->size - pos < 16) { err = -LINUX_EINVAL; goto fail; }
+        unsigned char shdr[16];
+        if ((err = source->read(source->context, pos, sizeof(shdr), shdr))) goto fail;
+        uint32_t type = session_le32(shdr);
+        uint32_t flags = session_le32(shdr + 4);
+        uint64_t len = session_le64(shdr + 8);
+        pos += 16;
+        if (type != SNAPSHOT_SESSION_MEMBER || flags != SNAPSHOT_REQUIRED || len < 20 ||
+            len > source->size - pos) {
+            err = -LINUX_EINVAL;
+            goto fail;
+        }
+        unsigned char pid_buf[4];
+        if ((err = source->read(source->context, pos, sizeof(pid_buf), pid_buf))) goto fail;
+        uint32_t pid = session_le32(pid_buf);
+        if (!pid || pid > INT32_MAX) { err = -LINUX_EINVAL; goto fail; }
+        for (unsigned j = 0; j < i; ++j)
+            if (out->member_span[j].pid == pid) { err = -LINUX_EINVAL; goto fail; }
+        out->member_span[i] = (SnapshotSessionMemberSpan){
+            .pid = pid,
+            .offset = pos + 4,
+            .size = len - 4,
+        };
+        out->session.member[i].pid = pid;
+        pos += len;
+    }
+
+    if (pos > source->size || source->size - pos < 16) { err = -LINUX_EINVAL; goto fail; }
+    unsigned char end_hdr[16];
+    if ((err = source->read(source->context, pos, sizeof(end_hdr), end_hdr))) goto fail;
+    if (session_le32(end_hdr) != SNAPSHOT_END || session_le64(end_hdr + 8) != 0) {
+        err = -LINUX_EINVAL;
+        goto fail;
+    }
+    return 1;
+
+fail:
+    snapshot_session_source_release(out);
+    return err;
+}
+
+int kernel_snapshot_session_save(int (*emit)(void *context, const void *data, size_t size), void *emit_ctx,
+                                 const uint32_t *pids, unsigned count,
+                                 const KernelSnapshotSessionSaveOps *ops, void *host,
+                                 char *err_msg, size_t err_cap) {
+    if (!emit || !pids || !count || count > SNAPSHOT_SESSION_LIMIT || !ops || !ops->capture_member)
+        return -LINUX_EINVAL;
+    if (err_msg && err_cap) err_msg[0] = 0;
+
+    if (count == 1) {
+        SnapshotBuffer buf = {0};
+        int err = ops->capture_member(host, 0, pids[0], SNAPSHOT_STANDALONE, &buf, err_msg, err_cap);
+        if (!err && buf.size) err = emit(emit_ctx, buf.data, buf.size);
+        free(buf.data);
+        return err;
+    }
+
+    SnapshotBuffer member_bufs[SNAPSHOT_SESSION_LIMIT] = {0};
+    SnapshotMember members[SNAPSHOT_SESSION_LIMIT] = {0};
+    int err = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        SnapshotMemberRole role = i == 0 ? SNAPSHOT_SESSION_LEADER : SNAPSHOT_SESSION_PEER;
+        err = ops->capture_member(host, i, pids[i], role, &member_bufs[i], err_msg, err_cap);
+        if (err) break;
+        members[i] = (SnapshotMember){
+            .pid = pids[i],
+            .image = {.data = member_bufs[i].data, .size = member_bufs[i].size},
+        };
+    }
+    if (!err) {
+        SnapshotWriter sw;
+        snapshot_writer_init(&sw, emit, emit_ctx);
+        err = snapshot_session_write(&sw, members, count);
+        snapshot_writer_release(&sw);
+        if (err && err_msg && err_cap && !err_msg[0])
+            kernel_snapshot_fail(err_msg, err_cap, err, "cannot assemble multi-process session snapshot");
+    }
+    for (unsigned i = 0; i < count; ++i) free(member_bufs[i].data);
+    return err;
+}
+
+typedef struct {
+    GuestFileDescription *shared_files[SNAPSHOT_SESSION_OBJECT_LIMIT + 1];
+    struct KernelSnapshotObject *shared_objects;
+} CoreSessionRestoreState;
+
+static int core_inprocess_share_file(KernelSnapshotRestore *restore, unsigned id, GuestFileDescription **file) {
+    CoreSessionRestoreState *ss = restore->session_share_ctx;
+    if (!ss || !id || id > SNAPSHOT_SESSION_OBJECT_LIMIT) return -LINUX_EINVAL;
+    if (!*file) {
+        if (ss->shared_files[id]) {
+            *file = guest_file_retain(ss->shared_files[id]);
+            return 1;
+        }
+        return 0;
+    }
+    if (!ss->shared_files[id]) ss->shared_files[id] = guest_file_retain(*file);
+    return 0;
+}
+
+typedef struct {
+    const SnapshotSource *parent;
+    uint64_t base;
+    uint64_t size;
+} CoreSubSource;
+
+static int core_sub_source_read(void *ctx, uint64_t offset, size_t length, void *out) {
+    const CoreSubSource *s = ctx;
+    if (offset > s->size || length > s->size - offset) return -LINUX_EIO;
+    return s->parent->read(s->parent->context, s->base + offset, length, out);
+}
+
+int kernel_snapshot_session_restore(const SnapshotSource *source,
+                                    const KernelSnapshotSessionRestoreOps *ops, void *host,
+                                    char *err_msg, size_t err_cap) {
+    if (!source || !ops || !ops->prepare_member || !ops->finish_member) return -LINUX_EINVAL;
+    if (err_msg && err_cap) err_msg[0] = 0;
+
+    SnapshotSessionSource *sess_src = calloc(1, sizeof(*sess_src));
+    if (!sess_src) return -LINUX_ENOMEM;
+    int is_session = snapshot_session_read_source(source, sess_src);
+    if (is_session < 0) {
+        free(sess_src);
+        if (err_msg && err_cap) kernel_snapshot_fail(err_msg, err_cap, is_session, "invalid snapshot stream");
+        return is_session;
+    }
+
+    if (is_session == 0) {
+        free(sess_src);
+        KernelSnapshotRestore restore = {0};
+        int err = ops->prepare_member(host, 0, 0, 1, source, 0, &restore, err_msg, err_cap);
+        if (!err) err = kernel_snapshot_restore_source(&restore, source);
+        if (err && err_msg && err_cap && !err_msg[0])
+            kernel_snapshot_fail(err_msg, err_cap, err, "%s", restore.message[0] ? restore.message : "restore failed");
+        if (!err) err = ops->finish_member(host, 0, 0, 1, &restore, err_msg, err_cap);
+        if (!err && ops->after_all) ops->after_all(host, &restore.objects);
+        kernel_snapshot_restore_release(&restore);
+        return err;
+    }
+
+    CoreSessionRestoreState *sstate = calloc(1, sizeof(*sstate));
+    if (!sstate) {
+        snapshot_session_source_release(sess_src);
+        free(sess_src);
+        return -LINUX_ENOMEM;
+    }
+
+    const KernelFiles *leader_files = NULL;
+    int err = 0;
+    for (unsigned i = 0; i < sess_src->session.members; ++i) {
+        KernelSnapshotRestore restore = {0};
+        uint32_t pid = sess_src->member_span[i].pid;
+        uint64_t offset = sess_src->member_span[i].offset;
+        uint64_t size = sess_src->member_span[i].size;
+        err = ops->prepare_member(host, i, pid, i == 0, source, offset, &restore, err_msg, err_cap);
+        if (err) break;
+        restore.session = &sess_src->session;
+        restore.shared_objects = &sstate->shared_objects;
+        restore.session_share_ctx = sstate;
+        restore.share_file = ops->share_file ? ops->share_file : core_inprocess_share_file;
+        restore.required_pid = (int32_t)pid;
+        restore.source_base = offset;
+        if (i == 0) leader_files = restore.files;
+
+        CoreSubSource sub = {.parent = source, .base = offset, .size = size};
+        SnapshotSource member_source = {.size = size, .read = core_sub_source_read, .context = &sub};
+        err = kernel_snapshot_restore_source(&restore, &member_source);
+        if (err) {
+            if (err_msg && err_cap && !err_msg[0])
+                kernel_snapshot_fail(err_msg, err_cap, err, "%s", restore.message[0] ? restore.message : "restore failed");
+            kernel_snapshot_restore_release(&restore);
+            break;
+        }
+        err = ops->finish_member(host, i, pid, i == 0, &restore, err_msg, err_cap);
+        kernel_snapshot_restore_release(&restore);
+        if (err) break;
+    }
+
+    if (!err) {
+        if (ops->after_all) ops->after_all(host, &sstate->shared_objects);
+        if (leader_files) kernel_snapshot_finish_session_tmpfs(leader_files);
+    }
+
+    kernel_snapshot_objects_release(&sstate->shared_objects);
+    for (unsigned i = 1; i <= SNAPSHOT_SESSION_OBJECT_LIMIT; ++i)
+        if (sstate->shared_files[i]) guest_file_release(sstate->shared_files[i]);
+    free(sstate);
+    snapshot_session_source_release(sess_src);
+    free(sess_src);
+    return err;
 }

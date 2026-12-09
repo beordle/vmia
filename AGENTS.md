@@ -84,7 +84,7 @@ only: `tests/migrate/hosts.sh` carries one between hosts by hand) (`runtime/refa
 
 | Option | Meaning |
 | --- | --- |
-| `--root DIR[:MODE]` | host directory that is the guest's `/`; MODE: `ro`, `immutable`, `cache=trust\|revalidate\|none`. A file is a rootfs pack (`tools/pack_rootfs.py`; not on macOS yet): changes stay in memory, `:ro` is the pack alone |
+| `--root DIR[:MODE]` | host directory that is the guest's `/`; MODE: `ro`, `immutable`, `cache=trust\|revalidate\|none`. A file is a rootfs pack (`tools/pack_rootfs.py`, supported on Linux, macOS and Windows): changes stay in memory, `:ro` is the pack alone |
 | `--upper DIR` | writable upper directory over the root, directory or pack, which is then never written (overlay, `core/fs/root.h`) |
 | `-v HOST:GUEST[:ro]` | a host directory inside the guest |
 | `-w DIR`, `-e NAME[=VALUE]`, `--user UID[:GID]` | working directory, environment, identity |

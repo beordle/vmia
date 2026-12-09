@@ -134,4 +134,8 @@ extern const RunHost instance_host;
 // sets the ones the specification names before instance_run is called, in this process.
 extern const DebugOptionInfo *const instance_debug_options[];
 
+// Serves a captured snapshot file over Post-copy live migration (VMIAPC01) on `address` (e.g.
+// "tcp://127.0.0.1:19421") until the target finishes or disconnects. Returns 0 or negative errno.
+int instance_postcopy_serve(const char *address, const char *snapshot_file, char *message, size_t capacity);
+
 #endif

@@ -1,10 +1,11 @@
 // The guest's standard streams on the WebAssembly host (host/wasm/guest_stdio.h).
 
-#include "host/wasm/guest_stdio.h"
+#include "host/nommu/guest_stdio.h"
 #include "core/event/pipe.h"
 #include "core/linux_errno.h"
 #include "core/tty/pty.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -25,6 +26,18 @@ static int64_t stream_read(void *meta, void *buf, size_t len, unsigned flags) {
 static int64_t stream_write(void *meta, const void *buf, size_t len, unsigned flags) {
     const GuestFdResource *r = inner_res(meta);
     return r->ops->write ? r->ops->write(r->metadata, buf, len, flags) : -LINUX_EBADF;
+}
+static int64_t stream_ioctl(void *meta, uint32_t req, void *arg) {
+    const GuestFdResource *r = inner_res(meta);
+    return r->ops->ioctl ? r->ops->ioctl(r->metadata, req, arg) : -LINUX_ENOTTY;
+}
+static uint32_t stream_poll_mask(void *meta) {
+    const GuestFdResource *r = inner_res(meta);
+    return r->ops->poll_mask ? r->ops->poll_mask(r->metadata) : 0;
+}
+static struct KernelWaiterQueue *stream_wait_queue(void *meta, int for_write) {
+    const GuestFdResource *r = inner_res(meta);
+    return r->ops->wait_queue ? r->ops->wait_queue(r->metadata, for_write) : NULL;
 }
 static int stream_stat(void *meta, KernelStat *st) {
     const GuestFdResource *r = inner_res(meta);
@@ -51,8 +64,12 @@ static int stream_snapshot(void *meta, KernelSnapshotFileOut *out) {
 }
 
 static const KernelFileOps wasm_stream_ops = {
+    .scope = KSCOPE_PROCESS,
     .read = stream_read,
     .write = stream_write,
+    .ioctl = stream_ioctl,
+    .poll_mask = stream_poll_mask,
+    .wait_queue = stream_wait_queue,
     .stat = stream_stat,
     .get_flags = stream_get_flags,
     .set_flags = stream_set_flags,
@@ -110,12 +127,25 @@ static int open_pipe(GuestFdTable *table, int fd, GuestFileDescription **host) {
 int wasm_stdio_restore_stream(WasmStdio *stdio, uint32_t stream, uint32_t flags, GuestFdResource *out) {
     (void)flags;
     if (stream > 2) return -LINUX_EINVAL;
+    if (stdio->guest_inner[stream]) {
+        WasmStreamEnd *end = malloc(sizeof(*end));
+        if (!end) return -LINUX_ENOMEM;
+        end->inner = guest_file_retain(stdio->guest_inner[stream]);
+        end->stream = stream;
+        *out = (GuestFdResource){.ops = &wasm_stream_ops, .metadata = end};
+        return 0;
+    }
     GuestFileDescription **slot = stream == 0 ? &stdio->input : &stdio->output[stream - 1];
     if (*slot) {
         guest_file_release(*slot);
         *slot = NULL;
     }
-    return make_stream_pipe(stream, slot, out);
+    int err = make_stream_pipe(stream, slot, out);
+    if (!err) {
+        WasmStreamEnd *end = out->metadata;
+        stdio->guest_inner[stream] = guest_file_retain(end->inner);
+    }
+    return err;
 }
 
 int wasm_stdio_open(WasmStdio *stdio, GuestFdTable *table) {
@@ -137,12 +167,19 @@ int wasm_stdio_resize(WasmStdio *stdio, unsigned cols, unsigned rows) {
 }
 
 static int write_all(int fd, const char *data, size_t size) {
+#if defined(__wasm__)
     while (size) {
         ssize_t written = write(fd, data, size);
         if (written <= 0) return -1;
         data += written, size -= (size_t)written;
     }
     return 0;
+#else
+    FILE *out = fd == 2 ? stderr : stdout;
+    for (size_t i = 0; i < size; ++i) fputc((unsigned char)data[i], out);
+    fflush(out);
+    return 0;
+#endif
 }
 
 int wasm_stdio_flush(WasmStdio *stdio) {
@@ -178,6 +215,8 @@ void wasm_stdio_close(WasmStdio *stdio) {
     wasm_stdio_close_input(stdio);
     for (int stream = 0; stream < 2; ++stream)
         if (stdio->output[stream]) guest_file_release(stdio->output[stream]);
+    for (int stream = 0; stream < 3; ++stream)
+        if (stdio->guest_inner[stream]) guest_file_release(stdio->guest_inner[stream]);
     if (stdio->console) guest_file_release(stdio->console);
     *stdio = (WasmStdio){0};
 }

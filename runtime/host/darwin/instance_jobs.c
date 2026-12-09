@@ -433,13 +433,18 @@ static int register_process(InstanceJobs *instance, pid_t host, int32_t guest, i
 }
 
 int instance_jobs_start(InstanceJobs *instance, pid_t host, int32_t guest) {
-    if (instance->restoring) return EBUSY;
-    if (guest) {
+    if (!guest && instance->restoring) return EBUSY;
+    if (guest && !instance->restoring) {
         int32_t member;
         if (kernel_ptable_list(&instance->table, 0, 0, &member, 1)) return EBUSY;
     }
     int error = register_process(instance, host, guest > 0 ? guest : host, 0, 0, 0, (struct timeval){0});
-    if (!error && guest) instance->restoring = guest;
+    if (error == EEXIST && guest > 0 && instance->restoring) {
+        // Multi-process session restore: leader already restored SNAPSHOT_PROCESS_TABLE with this
+        // peer's PID; bind the peer's host PID directly.
+        error = darwin_error(kernel_ptable_set_host(&instance->table, guest, host, 0));
+    }
+    if (!error && guest && !instance->restoring) instance->restoring = guest;
     return error;
 }
 
@@ -573,7 +578,6 @@ static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request
         return 0;
     }
     if (request->operation == JOB_CHECKPOINT_RESTORED) {
-        if (instance->restoring != -1 && instance->restoring != sender) return EINVAL;
         instance->restoring = 0;
         return 0;
     }

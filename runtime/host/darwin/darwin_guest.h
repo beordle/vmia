@@ -127,6 +127,7 @@ int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, 
 typedef struct {
     int streams[3];
     const char *egress, *dns, *remap;
+    const char *root_url; // optional http(s):// URL for a remote ELFROOT3 rootfs pack
     const char *const *publish;
     size_t publish_count;
 } DarwinGuestSettings;
@@ -139,6 +140,7 @@ void darwin_guest_terminal_signal(int signal);
 // A snapshot of the process (fixed_native.c), in whichever memory it is (window_memory.h) but the
 // host's own: what this part of the worker records and restores.
 void darwin_guest_checkpoint_save(KernelSnapshotSave *save);
+void darwin_guest_checkpoint_save_process(KernelProcess *process, KernelSnapshotSave *save);
 void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore);
 int darwin_guest_checkpoint_restored(void);
 void darwin_guest_checkpoint_rejected(void);

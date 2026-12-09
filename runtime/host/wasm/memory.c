@@ -3,7 +3,7 @@
 #include "host/wasm/memory.h"
 #include "core/linux_errno.h"
 #include "core/mm/mm.h"
-#include "host/wasm/memory_object.h"
+#include "host/nommu/memory_object.h"
 
 #include <stddef.h>
 #include <stdlib.h>
@@ -580,10 +580,9 @@ static void clear_high_bands(WasmSpace *space) {
 
 void wasm_space_reset(WasmSpace *space) {
     MmSpace view = wasm_space_view(space);
-    mm_unmap(&view, space->low, space->high - space->low);
+    mm_reset(&view);
     guest_paged_clear(&space->paged); // the stack, which the region list does not have
     clear_high_bands(space);
-    space->memory.stack = (GuestRegion){0};
     space->brk_start = space->brk = 0;
 }
 

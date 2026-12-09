@@ -19,7 +19,7 @@ target darwin-x86_64-vmia: core abi host-darwin darwin-guest-services abi-x86_64
 # The iOS worker: a static library an app links (worker/ios_aarch64.h is its interface), every guest
 # process in the app's process (refactor/06-hosts.md, section 6.4). Check G compiles it for
 # aarch64-ios.
-target ios-aarch64-worker: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot darwin-guest darwin-aarch64 ios-worker gpu-gles-native gpu-ios display-kernel display-headless display-darwin
+target ios-aarch64-worker: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot darwin-guest darwin-aarch64 ios-worker gpu-gles-native gpu-ios display-kernel display-headless display-darwin fetch fetch-darwin
 # Optional: 32-bit (WoW64) code of that worker run on Unicorn, linked in only with VMIA_X86_COMPAT_UNICORN
 # (build_rosetta_macos.sh).
 target darwin-x86_64-compat: macos-x86_64-compat
@@ -29,7 +29,8 @@ target darwin-x86_64-compat: macos-x86_64-compat
 # vmia.wasm (tools/build_wasm.sh): core/ with the WebAssembly host, the IR and its x86-64 front end
 # (refactor/37-ir.md), the worker that runs every guest process in one wasm instance, and the
 # command line an embedder steps (runtime/embed/js/; refactor/34-wasm.md, M2).
-target wasm32-x86_64-worker: core abi host-wasm abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode aot-image aot-x86_64-wasm wasm-x86_64 cli cli-embed display-kernel display-wasm gpu-wasm virglrenderer virglrenderer-wasi
+target wasm32-x86_64-worker: core abi host-nommu host-wasm abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode aot-image aot-x86_64-wasm wasm-x86_64 cli cli-embed display-kernel display-wasm gpu-wasm virglrenderer virglrenderer-wasi
+target esp32-x86_64-worker: core abi host-nommu host-esp32 abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode esp32-x86_64
 # tests/wasm/ir_diff.sh: the IR's WebAssembly back end against the interpreter, in Node.
 target wasm32-ir-tests: abi ir ir-x86_64 softfloat3 x86_64-decode wasm-test-support
 target linux-host-tests: core abi host-linux host-linux-services abi-x86_64
@@ -62,6 +63,7 @@ core/task/clock.c
 core/task/timer.c
 core/snapshot/snapshot.c
 core/snapshot/lazy.c
+core/snapshot/postcopy.c
 core/snapshot/session_format.c
 core/snapshot/snapshot_process_table.c
 core/sched/sched.c
@@ -235,6 +237,7 @@ host/posix/gdb_rsp_host.c
 host/posix/poll_wait.c
 host/posix/waiting_call.c
 host/posix/snapshot_lazy.c
+host/posix/postcopy_tcp.c
 
 [host-linux]
 include host/posix
@@ -247,8 +250,10 @@ host/posix/gdb_rsp_host.c
 host/posix/poll_wait.c
 host/posix/waiting_call.c
 host/posix/snapshot_lazy.c
+host/posix/postcopy_tcp.c
 host/posix/host_file.c
 host/posix/snapshot_lazy.c
+host/posix/postcopy_tcp.c
 host/linux/snapshot_lazy.c
 host/posix/serial.c
 host/posix/host_events.c
@@ -258,18 +263,33 @@ host/linux/unnamed.c
 host/posix/ipc.c
 host/posix/dialer_host.c
 
+[host-nommu]
+include host/nommu
+host/nommu/host_sync.c
+host/nommu/wake.c
+host/nommu/events.c
+host/nommu/guest_stdio.c
+host/nommu/snapshot_lazy.c
+host/nommu/host_memory.c
+host/nommu/host_system.c
+
 [host-wasm]
 include host/wasm
-host/wasm/host_sync.c
 host/wasm/memory.c
 host/wasm/host_net.c
-host/wasm/wake.c
-host/wasm/events.c
-host/wasm/guest_stdio.c
-host/wasm/snapshot_lazy.c
-host/wasm/host_memory.c
-host/wasm/host_system.c
 host/wasm/audio.c
+
+[host-esp32]
+include host/esp32
+host/esp32/memory.c
+host/esp32/host_net.c
+host/esp32/http_source.c
+
+[esp32-x86_64]
+worker/esp32_x86_64.c
+
+[embed-esp32]
+embed/esp32/main/main.c
 
 [host-win32]
 include host/win32
@@ -292,6 +312,7 @@ host/linux/zygote.c
 host/win32/nt.c
 host/win32/host_file.c
 host/win32/snapshot_lazy.c
+host/win32/postcopy_tcp.c
 host/win32/file_locks.c
 host/win32/dir_fs.c
 host/win32/unnamed.c
