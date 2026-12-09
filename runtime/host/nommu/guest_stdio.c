@@ -127,12 +127,25 @@ static int open_pipe(GuestFdTable *table, int fd, GuestFileDescription **host) {
 int wasm_stdio_restore_stream(WasmStdio *stdio, uint32_t stream, uint32_t flags, GuestFdResource *out) {
     (void)flags;
     if (stream > 2) return -LINUX_EINVAL;
+    if (stdio->guest_inner[stream]) {
+        WasmStreamEnd *end = malloc(sizeof(*end));
+        if (!end) return -LINUX_ENOMEM;
+        end->inner = guest_file_retain(stdio->guest_inner[stream]);
+        end->stream = stream;
+        *out = (GuestFdResource){.ops = &wasm_stream_ops, .metadata = end};
+        return 0;
+    }
     GuestFileDescription **slot = stream == 0 ? &stdio->input : &stdio->output[stream - 1];
     if (*slot) {
         guest_file_release(*slot);
         *slot = NULL;
     }
-    return make_stream_pipe(stream, slot, out);
+    int err = make_stream_pipe(stream, slot, out);
+    if (!err) {
+        WasmStreamEnd *end = out->metadata;
+        stdio->guest_inner[stream] = guest_file_retain(end->inner);
+    }
+    return err;
 }
 
 int wasm_stdio_open(WasmStdio *stdio, GuestFdTable *table) {
@@ -202,6 +215,8 @@ void wasm_stdio_close(WasmStdio *stdio) {
     wasm_stdio_close_input(stdio);
     for (int stream = 0; stream < 2; ++stream)
         if (stdio->output[stream]) guest_file_release(stdio->output[stream]);
+    for (int stream = 0; stream < 3; ++stream)
+        if (stdio->guest_inner[stream]) guest_file_release(stdio->guest_inner[stream]);
     if (stdio->console) guest_file_release(stdio->console);
     *stdio = (WasmStdio){0};
 }

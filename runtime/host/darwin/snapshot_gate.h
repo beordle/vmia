@@ -27,8 +27,11 @@ typedef struct {
 // worker's descriptors are laid out so). Once, as the process's guest code is about to run (its
 // start, or its restore). 0, or -1.
 int darwin_snapshot_gate_start(const DarwinSnapshotEngine *engine);
-// A host fork's child: the snapshots are its parent's; its copies of the gate and the stream, if
-// the parent had them, go, so that they do not outlive the parent.
+// Starts the peer checkpoint watcher thread for a forked or restored peer worker process so it
+// participates in multi-process SNAPSHOT_SESSION freezes coordinated via KernelSnapshotCoord.
+int darwin_snapshot_gate_start_peer(const DarwinSnapshotEngine *engine);
+// A host fork's child: closes its copies of the leader's gate and stream fds, keeping gate_engine
+// so darwin_snapshot_gate_start_peer() can re-arm peer checkpointing once the child is ready.
 void darwin_snapshot_gate_forked(void);
 
 #endif

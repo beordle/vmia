@@ -1950,13 +1950,30 @@ static int save_one_wasm_process(WasmProcess *self, SnapshotMemberRole role,
     return err;
 }
 
+typedef struct {
+    WasmProcess *procs[SNAPSHOT_SESSION_LIMIT];
+} WasmSessionSaveCtx;
+
+static int wasm_capture_member_cb(void *host, unsigned index, uint32_t pid, SnapshotMemberRole role,
+                                  SnapshotBuffer *out_buf, char *err_msg, size_t err_cap) {
+    (void)pid;
+    WasmSessionSaveCtx *ctx = host;
+    return save_one_wasm_process(ctx->procs[index], role,
+                                 role == SNAPSHOT_STANDALONE ? NULL : wasm_snapshot_description_key,
+                                 out_buf, err_msg, err_cap);
+}
+
 WASM_EXPORT("vmia_snapshot_take") void *vmia_snapshot_take(uint32_t *out_size) {
     if (out_size) *out_size = 0;
     if (!worker.started || worker.finished || !worker.first) return NULL;
 
-    WasmProcess *procs[SNAPSHOT_SESSION_LIMIT];
+    WasmSessionSaveCtx ctx = {0};
+    uint32_t pids[SNAPSHOT_SESSION_LIMIT] = {0};
     unsigned proc_count = 0;
-    if (worker.first->process.tasks) procs[proc_count++] = worker.first;
+    if (worker.first->process.tasks) {
+        ctx.procs[proc_count] = worker.first;
+        pids[proc_count++] = (uint32_t)worker.first->process.pid;
+    }
     for (KernelProcess *kp = worker.inprocess.set.first; kp; kp = kp->set_next) {
         if (kp == &worker.first->process || !kp->tasks) continue;
         if (proc_count >= SNAPSHOT_SESSION_LIMIT) {
@@ -1964,92 +1981,29 @@ WASM_EXPORT("vmia_snapshot_take") void *vmia_snapshot_take(uint32_t *out_size) {
                     (unsigned)SNAPSHOT_SESSION_LIMIT);
             return NULL;
         }
-        procs[proc_count++] = process_of(kp);
+        ctx.procs[proc_count] = process_of(kp);
+        pids[proc_count++] = (uint32_t)kp->pid;
     }
     if (!proc_count) return NULL;
 
     char err_msg[256] = {0};
-    if (proc_count == 1) {
-        SnapshotBuffer buf = {0};
-        int err = save_one_wasm_process(procs[0], SNAPSHOT_STANDALONE, NULL, &buf, err_msg, sizeof(err_msg));
-        if (err || !buf.data) {
-            fprintf(stderr, "vmia: snapshot failed (%d): %s\n", err, err_msg);
-            free(buf.data);
-            return NULL;
-        }
-        if (out_size) *out_size = (uint32_t)buf.size;
-        return buf.data;
-    }
-
-    // Multi-process session snapshot (SNAPSHOT_SESSION): leader first, then peers.
-    SnapshotBuffer member_bufs[SNAPSHOT_SESSION_LIMIT] = {0};
-    SnapshotMember members[SNAPSHOT_SESSION_LIMIT] = {0};
-    int err = 0;
-    for (unsigned i = 0; i < proc_count; ++i) {
-        SnapshotMemberRole role = i == 0 ? SNAPSHOT_SESSION_LEADER : SNAPSHOT_SESSION_PEER;
-        err = save_one_wasm_process(procs[i], role, wasm_snapshot_description_key, &member_bufs[i],
-                                    err_msg, sizeof(err_msg));
-        if (err) break;
-        members[i] = (SnapshotMember){
-            .pid = (uint32_t)procs[i]->process.pid,
-            .image = {.data = member_bufs[i].data, .size = member_bufs[i].size},
-        };
-    }
-    SnapshotBuffer session_buf = {0};
-    if (!err) {
-        SnapshotWriter sw;
-        snapshot_writer_init(&sw, snapshot_collect, &session_buf);
-        err = snapshot_session_write(&sw, members, proc_count);
-        snapshot_writer_release(&sw);
-    }
-    for (unsigned i = 0; i < proc_count; ++i) free(member_bufs[i].data);
-    if (err || !session_buf.data) {
-        fprintf(stderr, "vmia: multi-process snapshot failed (%d): %s\n", err,
-                err_msg[0] ? err_msg : "cannot assemble session snapshot");
-        free(session_buf.data);
+    SnapshotBuffer out_buf = {0};
+    const KernelSnapshotSessionSaveOps ops = {.capture_member = wasm_capture_member_cb};
+    int err = kernel_snapshot_session_save(snapshot_collect, &out_buf, pids, proc_count, &ops, &ctx,
+                                           err_msg, sizeof(err_msg));
+    if (err || !out_buf.data) {
+        fprintf(stderr, "vmia: snapshot failed (%d): %s\n", err, err_msg[0] ? err_msg : "error");
+        free(out_buf.data);
         return NULL;
     }
-    if (out_size) *out_size = (uint32_t)session_buf.size;
-    return session_buf.data;
+    if (out_size) *out_size = (uint32_t)out_buf.size;
+    return out_buf.data;
 }
-
-typedef struct {
-    GuestFileDescription *shared_files[SNAPSHOT_SESSION_OBJECT_LIMIT + 1];
-    struct KernelSnapshotObject *shared_objects;
-} WasmSessionRestoreState;
 
 typedef struct {
     WasmProcess *process;
     KernelSnapshotRestoredThreads threads;
-    WasmSessionRestoreState *session_state;
 } WasmRestoreCtx;
-
-static int wasm_session_share_file(KernelSnapshotRestore *restore, unsigned id, GuestFileDescription **file) {
-    WasmRestoreCtx *ctx = restore->host;
-    WasmSessionRestoreState *ss = ctx ? ctx->session_state : NULL;
-    if (!ss || !id || id > SNAPSHOT_SESSION_OBJECT_LIMIT) return -LINUX_EINVAL;
-    if (!*file) {
-        if (ss->shared_files[id]) {
-            *file = guest_file_retain(ss->shared_files[id]);
-            return 1;
-        }
-        return 0;
-    }
-    if (!ss->shared_files[id]) ss->shared_files[id] = guest_file_retain(*file);
-    return 0;
-}
-
-typedef struct {
-    const SnapshotSource *parent;
-    uint64_t base;
-    uint64_t size;
-} WasmSubSource;
-
-static int wasm_sub_source_read(void *ctx, uint64_t offset, size_t length, void *out) {
-    const WasmSubSource *s = ctx;
-    if (offset > s->size || length > s->size - offset) return -LINUX_EIO;
-    return s->parent->read(s->parent->context, s->base + offset, length, out);
-}
 
 static int wasm_restore_thread_cb(KernelSnapshotRestore *restore, const KernelSnapshotThreadRecord *record,
                                   KernelTask **task_out) {
@@ -2112,14 +2066,44 @@ static void aot_attach_restored(WasmProcess *self) {
     }
 }
 
-static int restore_one_wasm_member(WasmProcess *proc, const RunSpec *spec, const char *remap,
-                                   const SnapshotSource *parent_source, const SnapshotSource *member_source,
-                                   uint64_t source_base, const SnapshotSession *session,
-                                   WasmSessionRestoreState *sstate, int32_t required_pid, int is_leader) {
+typedef struct {
+    WasmProcess *leader;
+    const RunSpec *spec;
+    const char *remap;
+    WasmProcess *procs[SNAPSHOT_SESSION_LIMIT];
+    MmSpace spaces[SNAPSHOT_SESSION_LIMIT];
+    WasmRestoreCtx ctxs[SNAPSHOT_SESSION_LIMIT];
+    unsigned restored_count;
+} WasmSessionRestoreHost;
+
+static const KernelSnapshotFileKind wasm_host_kinds[] = {
+    {KERNEL_SNAPSHOT_FILE_HOST_STREAM, KERNEL_SNAPSHOT_HOST_STREAM_VERSION,
+     wasm_stdio_snapshot_restore_cb, NULL},
+};
+
+static int wasm_prepare_member_cb(void *host, unsigned index, uint32_t pid, int is_leader,
+                                  const SnapshotSource *parent_source, uint64_t member_offset,
+                                  KernelSnapshotRestore *restore_out, char *err_msg, size_t err_cap) {
+    (void)pid;
+    (void)member_offset;
+    WasmSessionRestoreHost *h = host;
+    WasmProcess *proc = is_leader ? h->leader : make_process();
+    if (!proc) {
+        snprintf(err_msg, err_cap, "no memory for restored peer process");
+        return -LINUX_ENOMEM;
+    }
+    if (!is_leader) {
+        guest_fd_table_init(&proc->files);
+        if (kernel_files_inherit(&h->leader->kernel_files, &proc->kernel_files, &proc->files, 0)) {
+            free_process(proc);
+            snprintf(err_msg, err_cap, "no memory for restored peer files");
+            return -LINUX_ENOMEM;
+        }
+    }
     wasm_space_enable_64bit(&proc->space);
 
     SnapshotLazy *lazy = NULL;
-    if (spec->restore_lazy) {
+    if (h->spec->restore_lazy) {
         if (is_leader) {
             wasm_snapshot_lazy_host_init(&worker.lazy_host, &proc->space.memory, &worker.lazy_ops);
             snapshot_lazy_init(&worker.lazy, &proc->space.memory, parent_source, &worker.lazy_ops,
@@ -2128,7 +2112,12 @@ static int restore_one_wasm_member(WasmProcess *proc, const RunSpec *spec, const
             lazy = &worker.lazy;
         } else {
             SnapshotLazy *pl = calloc(1, sizeof(*pl));
-            if (!pl) return fail("no memory for peer lazy pager");
+            if (!pl) {
+                kernel_process_fork_release(&proc->process, &proc->files, &proc->kernel_files);
+                free_process(proc);
+                snprintf(err_msg, err_cap, "no memory for peer lazy pager");
+                return -LINUX_ENOMEM;
+            }
             wasm_snapshot_lazy_host_init(&proc->fork_lazy_host, &proc->space.memory, &proc->fork_lazy_ops);
             snapshot_lazy_init(pl, &proc->space.memory, parent_source, &proc->fork_lazy_ops,
                                &proc->fork_lazy_host, 0);
@@ -2137,75 +2126,81 @@ static int restore_one_wasm_member(WasmProcess *proc, const RunSpec *spec, const
         }
     }
 
-    WasmRestoreCtx ctx = {.process = proc, .session_state = sstate};
-    KernelSnapshotFileKind host_kinds[] = {
-        {KERNEL_SNAPSHOT_FILE_HOST_STREAM, KERNEL_SNAPSHOT_HOST_STREAM_VERSION,
-         wasm_stdio_snapshot_restore_cb, NULL},
-    };
-    MmSpace mm = wasm_space_view(&proc->space);
-    KernelSnapshotRestore restore = {
+    h->procs[index] = proc;
+    h->spaces[index] = wasm_space_view(&proc->space);
+    h->ctxs[index] = (WasmRestoreCtx){.process = proc};
+    *restore_out = (KernelSnapshotRestore){
         .process = &proc->process,
-        .memory = &mm,
+        .memory = &h->spaces[index],
         .files = &proc->kernel_files,
         .host_cpu = &worker.cpu,
         .translator = &x86_isa_translator,
-        .host_kinds = host_kinds,
-        .host_kind_count = sizeof(host_kinds) / sizeof(host_kinds[0]),
-        .session = session,
-        .share_file = sstate ? wasm_session_share_file : NULL,
-        .shared_objects = sstate ? &sstate->shared_objects : NULL,
-        .required_pid = required_pid,
-        .remap = remap,
+        .host_kinds = wasm_host_kinds,
+        .host_kind_count = sizeof(wasm_host_kinds) / sizeof(wasm_host_kinds[0]),
+        .remap = h->remap,
         .thread = wasm_restore_thread_cb,
-        .host = &ctx,
+        .host = &h->ctxs[index],
         .lazy = lazy,
-        .source_base = source_base,
         .head_read_cap = worker.lazy_head_cap,
     };
-    int err = kernel_snapshot_restore_source(&restore, member_source);
+    return 0;
+}
+
+static int wasm_finish_member_cb(void *host, unsigned index, uint32_t pid, int is_leader,
+                                 KernelSnapshotRestore *restore, char *err_msg, size_t err_cap) {
+    (void)pid;
     worker.lazy_pending = 0; // optional Hot Bundle prefetch during restore may yield -EAGAIN; runtime faults re-trigger cleanly
-    if (err || !ctx.threads.count) {
-        fprintf(stderr, "vmia: restore failed (%d): %s\n", err, restore.message);
-        kernel_snapshot_threads_release(&ctx.threads);
-        kernel_snapshot_restore_release(&restore);
-        return INSTANCE_FAILED;
+    WasmSessionRestoreHost *h = host;
+    WasmProcess *proc = h->procs[index];
+    WasmRestoreCtx *ctx = &h->ctxs[index];
+    if (!ctx->threads.count) {
+        snprintf(err_msg, err_cap, "snapshot member has no thread");
+        return -LINUX_EINVAL;
     }
     if (is_leader) {
-        worker.cpu = restore.cpu;
+        worker.cpu = restore->cpu;
         guest_isa_policy_init(&worker.isa, &worker.cpu, &worker.cpu, &x86_isa_translator);
         guest_cpu_auxv(&worker.cpu, &worker.cpu_aux);
         guest_cpu_features_text(&worker.cpu, worker.cpu_features, sizeof(worker.cpu_features));
     }
-    proc->space.brk_start = restore.brk_start;
-    proc->space.brk = restore.brk;
+    proc->space.brk_start = restore->brk_start;
+    proc->space.brk = restore->brk;
     kernel_signal_set_cpu(&proc->process, &worker.cpu);
 
-    for (size_t i = 0; i < ctx.threads.count; ++i) {
-        WasmThread *t = ctx.threads.threads[i].thread;
+    for (size_t i = 0; i < ctx->threads.count; ++i) {
+        WasmThread *t = ctx->threads.threads[i].thread;
         int dec_err = x86_cpu_state_restore(&t->s, &t->regs, t->xsave, &worker.env, &guest_abi_x86_64,
-                                            ctx.threads.threads[i].regs, ctx.threads.threads[i].regs_size,
-                                            t->s.fs_base, ctx.threads.threads[i].gs_base);
+                                            ctx->threads.threads[i].regs, ctx->threads.threads[i].regs_size,
+                                            t->s.fs_base, ctx->threads.threads[i].gs_base);
         if (dec_err) {
-            kernel_snapshot_threads_release(&ctx.threads);
-            kernel_snapshot_restore_release(&restore);
-            return fail("cannot decode snapshot thread registers");
+            kernel_snapshot_threads_release(&ctx->threads);
+            snprintf(err_msg, err_cap, "cannot decode snapshot thread registers");
+            return dec_err;
         }
         proc->live_threads++;
         kernel_task_link(&t->task);
         kernel_sched_add(&worker.sched, &t->sched, &t->task);
     }
-    kernel_snapshot_threads_release(&ctx.threads);
-    if (!sstate) {
-        if (!worker.stdio.console &&
-            kernel_pty_snapshot_take_console(&restore, &proc->files, &worker.stdio.console) > 0 &&
-            spec->tty && (spec->tty_cols || spec->tty_rows)) {
-            (void)wasm_stdio_resize(&worker.stdio, spec->tty_cols ? spec->tty_cols : 80,
-                                    spec->tty_rows ? spec->tty_rows : 24);
-        }
-        kernel_snapshot_restore_release(&restore);
+    kernel_snapshot_threads_release(&ctx->threads);
+    if (!is_leader) {
+        kernel_process_set_add(&worker.inprocess.set, &proc->process);
+        (void)kernel_ptable_set_host(worker.instance.instance.processes, proc->process.pid, HOST_PROCESS, 0);
     }
     aot_attach_restored(proc);
+    h->restored_count = index + 1;
     return 0;
+}
+
+static void wasm_after_all_cb(void *host, struct KernelSnapshotObject **shared_objects) {
+    WasmSessionRestoreHost *h = host;
+    KernelSnapshotRestore tmp_r = {.shared_objects = shared_objects};
+    for (unsigned i = 0; i < h->restored_count && !worker.stdio.console; ++i) {
+        if (kernel_pty_snapshot_take_console(&tmp_r, &h->procs[i]->files, &worker.stdio.console) > 0 &&
+            h->spec->tty && (h->spec->tty_cols || h->spec->tty_rows)) {
+            (void)wasm_stdio_resize(&worker.stdio, h->spec->tty_cols ? h->spec->tty_cols : 80,
+                                    h->spec->tty_rows ? h->spec->tty_rows : 24);
+        }
+    }
 }
 
 static int restore_wasm_snapshot(WasmProcess *self, const RunSpec *spec) {
@@ -2224,96 +2219,29 @@ static int restore_wasm_snapshot(WasmProcess *self, const RunSpec *spec) {
     char *remap = NULL;
     if (run_spec_remap(spec, &remap)) return fail("no memory for --remap");
 
-    SnapshotSessionSource *sess_src = calloc(1, sizeof(*sess_src));
-    if (!sess_src) {
+    WasmSessionRestoreHost *h = calloc(1, sizeof(*h));
+    if (!h) {
         free(remap);
-        return fail("no memory for session snapshot");
+        return fail("no memory for session restore host");
     }
-    int is_session = snapshot_session_read_source(snap_source, sess_src);
-    if (is_session < 0) {
-        free(sess_src);
-        free(remap);
-        fprintf(stderr, "vmia: restore failed (%d): invalid snapshot stream\n", is_session);
+    h->leader = self;
+    h->spec = spec;
+    h->remap = remap;
+
+    char err_msg[256] = {0};
+    const KernelSnapshotSessionRestoreOps ops = {
+        .prepare_member = wasm_prepare_member_cb,
+        .finish_member = wasm_finish_member_cb,
+        .after_all = wasm_after_all_cb,
+    };
+    int err = kernel_snapshot_session_restore(snap_source, &ops, h, err_msg, sizeof(err_msg));
+    free(h);
+    free(remap);
+    if (err) {
+        fprintf(stderr, "vmia: restore failed (%d): %s\n", err, err_msg[0] ? err_msg : "error");
         return INSTANCE_FAILED;
     }
-    if (is_session == 0) {
-        free(sess_src);
-        int rc = restore_one_wasm_member(self, spec, remap, snap_source, snap_source, 0, NULL, NULL, 0, 1);
-        free(remap);
-        return rc;
-    }
-
-    // Multi-process SNAPSHOT_SESSION restore: leader (member 0) + peers (members 1..N-1).
-    WasmSessionRestoreState *sstate = calloc(1, sizeof(*sstate));
-    if (!sstate) {
-        snapshot_session_source_release(sess_src);
-        free(sess_src);
-        free(remap);
-        return fail("no memory for session restore state");
-    }
-
-    WasmProcess *restored_procs[SNAPSHOT_SESSION_LIMIT] = {0};
-    int rc = 0;
-    for (unsigned i = 0; i < sess_src->session.members; ++i) {
-        WasmProcess *proc = i == 0 ? self : make_process();
-        if (!proc) {
-            rc = fail("no memory for restored peer process");
-            break;
-        }
-        if (i > 0) {
-            guest_fd_table_init(&proc->files);
-            if (kernel_files_inherit(&self->kernel_files, &proc->kernel_files, &proc->files, 0)) {
-                free_process(proc);
-                rc = fail("no memory for restored peer files");
-                break;
-            }
-        }
-        WasmSubSource sub = {
-            .parent = snap_source,
-            .base = sess_src->member_span[i].offset,
-            .size = sess_src->member_span[i].size,
-        };
-        SnapshotSource member_source = {
-            .size = sub.size,
-            .read = wasm_sub_source_read,
-            .context = &sub,
-        };
-        rc = restore_one_wasm_member(proc, spec, remap, snap_source, &member_source, sub.base,
-                                     &sess_src->session, sstate, (int32_t)sess_src->member_span[i].pid, i == 0);
-        if (rc) {
-            if (i > 0) {
-                kernel_process_fork_release(&proc->process, &proc->files, &proc->kernel_files);
-                free_process(proc);
-            }
-            break;
-        }
-        restored_procs[i] = proc;
-        if (i > 0) {
-            kernel_process_set_add(&worker.inprocess.set, &proc->process);
-            (void)kernel_ptable_set_host(worker.instance.instance.processes, proc->process.pid, HOST_PROCESS, 0);
-        }
-    }
-
-    if (!rc) {
-        KernelSnapshotRestore tmp_r = {.shared_objects = &sstate->shared_objects};
-        for (unsigned i = 0; i < sess_src->session.members && !worker.stdio.console; ++i) {
-            if (kernel_pty_snapshot_take_console(&tmp_r, &restored_procs[i]->files, &worker.stdio.console) > 0 &&
-                spec->tty && (spec->tty_cols || spec->tty_rows)) {
-                (void)wasm_stdio_resize(&worker.stdio, spec->tty_cols ? spec->tty_cols : 80,
-                                        spec->tty_rows ? spec->tty_rows : 24);
-            }
-        }
-        kernel_snapshot_finish_session_tmpfs(&self->kernel_files);
-    }
-
-    kernel_snapshot_objects_release(&sstate->shared_objects);
-    for (unsigned i = 1; i <= SNAPSHOT_SESSION_OBJECT_LIMIT; ++i)
-        if (sstate->shared_files[i]) guest_file_release(sstate->shared_files[i]);
-    free(sstate);
-    snapshot_session_source_release(sess_src);
-    free(sess_src);
-    free(remap);
-    return rc;
+    return 0;
 }
 
 int instance_start(const RunSpec *spec) {
