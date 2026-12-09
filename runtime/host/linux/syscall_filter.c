@@ -1289,6 +1289,16 @@ int linux_syscall_filter_harden_landlock_worker(int deny_inet) {
     if (debug_option("no-seccomp")) return 0;
     struct sock_filter filter[64];
     size_t n = 0;
+#if !defined(__aarch64__)
+    // Preserve shadow-hybrid guest syscall trapping (RIP < MM_ARENA_END -> SIGSYS) before any
+    // KILL_PROCESS rule, because KILL_PROCESS takes precedence over TRAP across stacked filters.
+    if (debug_option("shadow-hybrid")) {
+        filter[n++] =
+            (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer) + 4);
+        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, (uint32_t)(MM_ARENA_END >> 32), 1, 0);
+        filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+    }
+#endif
     filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
     // 1. Kill broker-only / dangerous syscalls that must NEVER remain available to a worker
 #ifdef SYS_pidfd_getfd
