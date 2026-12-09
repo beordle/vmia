@@ -168,6 +168,7 @@
 #include "../host/posix/dir_fs.h"
 #include "../host/posix/host_events.h"
 #include "../host/posix/host_file.h"
+#include "../host/posix/host_net_broker.h"
 #include "host/linux/leak_check.h"
 #include "host/posix/usage.h"
 
@@ -2605,6 +2606,33 @@ static const char *translation_cache(const RunSpec *spec, char *out, size_t size
     return snprintf(out, size, "%s/cache/translations", spec->state_dir) < (int)size ? out : NULL;
 }
 
+static const DirFsBrokerOps linux_dir_fs_broker = {
+    .openat = linux_broker_openat,
+    .fstatat = linux_broker_fstatat,
+    .readlinkat = linux_broker_readlinkat,
+    .mkdirat = linux_broker_mkdirat,
+    .mknodat = linux_broker_mknodat,
+    .unlinkat = linux_broker_unlinkat,
+    .fchmodat = linux_broker_fchmodat,
+    .utimensat = linux_broker_utimensat,
+    .symlinkat = linux_broker_symlinkat,
+    .renameat2 = linux_broker_renameat2,
+    .linkat = linux_broker_linkat,
+    .fdpath = linux_broker_fdpath,
+};
+
+static void enter_worker_cage(const RunSpec *spec, int restore) {
+    if (spec->unsafe || worker.multi || restore || spec->gpu || spec->gui || spec->audio ||
+        debug_option("no-seccomp"))
+        return;
+    dir_fs_set_broker(&linux_dir_fs_broker);
+    host_file_set_caged(1);
+    posix_host_net_set_socket_broker(linux_broker_socket);
+    linux_broker_set_caged(1);
+    if (linux_syscall_filter_install_worker_cage())
+        fail("cannot install worker seccomp cage (--debug no-seccomp or --unsafe runs without it)");
+}
+
 static void enter_linux_sandbox(const RunSpec *spec) {
     if (spec->unsafe) return;
     const char *read_paths[64];
@@ -2767,6 +2795,9 @@ int instance_run(const RunSpec *spec) {
                                     .root = spec->root.host};
     if (!restore && chosen_engine() == &linux_shadow_engine)
         linux_shadow_share_reserve(spec->argv.items[0], &share, &worker.instance.shared->code_share_area);
+    // Lock the worker (and its zygote + all future guest children) into the minimal seccomp-bpf
+    // cage with zero direct path/socket syscalls, routing all mount-relative I/O via the broker.
+    enter_worker_cage(spec, restore);
     // Several guest processes in this host process need no clean workers: a vfork child's execve
     // starts its program here (exec_inprocess).
     const LinuxZygoteStart *started =

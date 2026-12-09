@@ -21,5 +21,10 @@
 // other errors (errno set).
 int linux_syscall_filter_install(void);
 
+// Stacks a minimal pure-compute allowlist on the worker process (after initial mount dir fds are
+// opened and brokered I/O hooks are installed). Removes ALL path-based filesystem syscalls
+// (open/openat/openat2/stat/unlinkat/renameat2/...) and socket(2), killing any unauthorized call.
+int linux_syscall_filter_install_worker_cage(void);
+
 // The filter's debugging switch (core/util/debug_options.h).
 extern const DebugOptionInfo linux_syscall_filter_debug_options[];

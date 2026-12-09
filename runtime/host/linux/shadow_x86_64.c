@@ -14,6 +14,7 @@
 // registers to x86_shadow_steer, and the single-step traps on the way come here.
 
 #include "engine.h"
+#include "broker.h"
 #include "snapshot_lazy.h"
 #include "../../abi/guest_abi.h"
 #include "../../abi/x86_64/context.h"
@@ -463,6 +464,7 @@ static int shared_prepare_code(uintptr_t address, size_t size) {
 // Pages of cells this process wrote are its own (anonymous) copies of the template's, which
 // /proc/self/pagemap tells from the template's own pages (a file's) and from pages never touched.
 static int shared_written_cells(uintptr_t address, size_t pages, unsigned char *written) {
+    if (linux_broker_is_caged()) return -1;
     enum { PRESENT = 63, SWAPPED = 62, FILE_OR_SHARED = 61, BATCH = 512 };
     int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
@@ -630,6 +632,7 @@ static void cache_load(const char *program, const LinuxShadowShare *settings, Ke
 }
 
 void linux_shadow_share_keep(void) {
+    if (linux_broker_is_caged()) return;
     if (!shared.base || !shared.area || !shared.cache[0]) return;
     const char *setting = debug_option("translation-cache-limit");
     uint64_t limit = setting ? strtoull(setting, NULL, 0) : CACHE_LIMIT_DEFAULT;
@@ -834,6 +837,7 @@ static struct {
 } self_mem = {-1, 0};
 
 static int open_self_mem(void) {
+    if (linux_broker_is_caged()) return -1;
     if (self_mem.fd >= 0) close(self_mem.fd);
     self_mem.fd = open("/proc/self/mem", O_RDWR | O_CLOEXEC);
     self_mem.pid = getpid();

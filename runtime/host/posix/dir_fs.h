@@ -52,4 +52,24 @@ int dir_fs_init(DirFs *fs, const char *host_path, const KernelBlockHooks *block)
 void dir_fs_destroy(DirFs *fs);
 KernelFsNode dir_fs_root(const DirFs *fs);
 
+// Optional zero-trust broker hooks for a seccomp-caged worker (refactor/45-sandbox.md, Phase 2).
+// When set, dir_fs routes all dir_fd-relative path operations through the broker and never calls
+// direct path-based host syscalls.
+typedef struct {
+    int (*openat)(int dir_fd, const char *name, int flags, unsigned mode);
+    int (*fstatat)(int dir_fd, const char *name, void *stat_buf, size_t stat_size, int flags);
+    ssize_t (*readlinkat)(int dir_fd, const char *name, char *out, size_t cap);
+    int (*mkdirat)(int dir_fd, const char *name, unsigned mode);
+    int (*mknodat)(int dir_fd, const char *name, unsigned mode);
+    int (*unlinkat)(int dir_fd, const char *name, int flags);
+    int (*fchmodat)(int dir_fd, const char *name, unsigned mode);
+    int (*utimensat)(int dir_fd, const char *name, const void *times_buf, size_t times_size, int flags);
+    int (*symlinkat)(const char *target, int dir_fd, const char *name);
+    int (*renameat2)(int from_dir, const char *from_name, int to_dir, const char *to_name, unsigned flags);
+    int (*linkat)(int from_dir, const char *from_name, int to_dir, const char *to_name, int flags);
+    ssize_t (*fdpath)(int fd, char *out, size_t cap);
+} DirFsBrokerOps;
+
+void dir_fs_set_broker(const DirFsBrokerOps *ops);
+
 #endif
