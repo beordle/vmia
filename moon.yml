@@ -303,7 +303,7 @@ tasks:
       - 'runtime/sources.txt'
 
   build-darwin-arm64:
-    command: 'sh runtime/build.sh $VMIA_MOON_OUT/macos-arm64'
+    command: 'sh runtime/tools/build_macos.sh $VMIA_MOON_OUT/macos-arm64'
     options:
       os: 'macos'
     inputs:
@@ -314,11 +314,11 @@ tasks:
       - 'runtime/host/gles/**/*'
       - 'runtime/display/**/*'
       - 'runtime/worker/darwin_aarch64.c'
-      - 'runtime/build.sh'
+      - 'runtime/tools/build_macos.sh'
       - 'runtime/sources.txt'
 
   build-darwin-rosetta:
-    command: 'sh runtime/build_rosetta_macos.sh $VMIA_MOON_OUT/macos-x86_64'
+    command: 'sh runtime/tools/build_macos_rosetta.sh $VMIA_MOON_OUT/macos-x86_64'
     options:
       os: 'macos'
     inputs:
@@ -329,7 +329,7 @@ tasks:
       - 'runtime/host/gles/**/*'
       - 'runtime/display/**/*'
       - 'runtime/worker/darwin_x86_64.c'
-      - 'runtime/build_rosetta_macos.sh'
+      - 'runtime/tools/build_macos_rosetta.sh'
       - 'runtime/sources.txt'
 
   # ---- 4. Live macOS arm64 (shadow + Apple Hypervisor + bidirectional migration) --------------

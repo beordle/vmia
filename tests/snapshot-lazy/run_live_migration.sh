@@ -252,4 +252,78 @@ EOF
 wait "$SRV5" || true
 wait "$P5" || true
 
-echo "tests/snapshot-lazy/run_live_migration.sh: ALL 5 LIVE MIGRATION TESTS PASS"
+# ---- LM6: Deterministic Source Release via Background Drain + Automatic OP_DONE ----
+# Target sleeps 6s without touching cold pages; source MUST exit in < 4s once background drain finishes.
+"$ROSETTA" run --cpu x86-64-v2 --name lm6a --root "$PACK" /bin/sh -c '
+  echo LM6A_READY; sleep 6; echo LM6A_DONE
+' > "$OUT/lm6a_src.out" 2>&1 &
+P6A=$!
+for _ in $(seq 1 60); do grep -q LM6A_READY "$OUT/lm6a_src.out" 2>/dev/null && break; sleep 0.05; done
+sleep 0.1
+"$ROSETTA" snapshot --exit lm6a tcp://127.0.0.1:19435 > "$OUT/lm6a_srv.out" 2>&1 &
+SRV6A=$!
+for _ in $(seq 1 50); do grep -q "postcopy serving" "$OUT/lm6a_srv.out" 2>/dev/null && break; sleep 0.05; done
+"$ROSETTA" restore --lazy --root "$PACK" --remap /tmp tcp://127.0.0.1:19435 > "$OUT/lm6a_dst.out" 2>&1 &
+DST6A=$!
+# Source server must exit while target is still sleeping!
+SRC_DONE=0
+for _ in $(seq 1 80); do
+  if ! kill -0 "$SRV6A" 2>/dev/null; then SRC_DONE=1; break; fi
+  sleep 0.05
+done
+[ "$SRC_DONE" = 1 ] || { kill "$DST6A" "$SRV6A" 2>/dev/null || true; echo "LM6a FAILED: source did not release before target sleep ended" >&2; exit 1; }
+kill -0 "$DST6A" 2>/dev/null || { echo "LM6a FAILED: target exited too early" >&2; exit 1; }
+wait "$DST6A"
+wait "$SRV6A" || true
+wait "$P6A" || true
+grep -q LM6A_DONE "$OUT/lm6a_dst.out"
+
+# LM6b: Rosetta -> Wasm (startBackgroundDrain -> pc.finish() releases source while Wasm guest still sleeps)
+"$ROSETTA" run --cpu x86-64-v2 --name lm6b --root "$PACK" /bin/sh -c '
+  echo LM6B_READY; sleep 6; echo LM6B_DONE
+' > "$OUT/lm6b_src.out" 2>&1 &
+P6B=$!
+for _ in $(seq 1 60); do grep -q LM6B_READY "$OUT/lm6b_src.out" 2>/dev/null && break; sleep 0.05; done
+sleep 0.1
+"$ROSETTA" snapshot --exit lm6b tcp://127.0.0.1:19436 > "$OUT/lm6b_srv.out" 2>&1 &
+SRV6B=$!
+for _ in $(seq 1 50); do grep -q "postcopy serving" "$OUT/lm6b_srv.out" 2>/dev/null && break; sleep 0.05; done
+node --input-type=module - "$REPO" "$WASM" "$PACK" "$SRV6B" <<'EOF'
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const [repo, wasmPath, packPath, srvPidStr] = process.argv.slice(2);
+const srvPid = Number(srvPidStr);
+const { Vmia } = await import(pathToFileURL(path.join(repo, "runtime/embed/js/vmia.mjs")).href);
+const { connectPostCopyTcp } = await import(pathToFileURL(path.join(repo, "runtime/embed/js/postcopy.mjs")).href);
+const wasmMod = await WebAssembly.compile(fs.readFileSync(wasmPath));
+const pack = fs.readFileSync(packPath);
+const pc = await connectPostCopyTcp("127.0.0.1", 19436);
+let out = "";
+let drainedAt = 0;
+const began = Date.now();
+const v = await Vmia.load(wasmMod, { stdout: (b) => { out += new TextDecoder().decode(b); } });
+v.image("alpine", pack);
+v.snapshotSourceAsync(pc.size, (off, len) => pc.readRange(off, len), { headBytes: pc.headSize });
+const running = v.run(["restore", "--lazy", "--root", "alpine", "--remap", "/tmp", "/snap"]);
+const stopDrain = v.startBackgroundDrain(async () => {
+  await pc.finish();
+  drainedAt = Date.now() - began;
+});
+// Wait up to 4s for background drain + source exit while guest is still sleeping 6s.
+let srcExitedEarly = false;
+for (let i = 0; i < 80; ++i) {
+  try { process.kill(srvPid, 0); } catch { srcExitedEarly = true; break; }
+  await new Promise((r) => setTimeout(r, 50));
+}
+if (!srcExitedEarly || !drainedAt) throw new Error(`LM6b failed: srcExitedEarly=${srcExitedEarly} drainedAt=${drainedAt}`);
+const rc = await running;
+stopDrain();
+if (rc !== 0 || !out.includes("LM6B_DONE")) throw new Error(`LM6b guest failed: rc=${rc} out=${out}`);
+console.log(`LM6 (deterministic source release via background drain + OP_DONE: Rosetta & Wasm drained in ${drainedAt}ms): PASS`);
+EOF
+wait "$SRV6B" || true
+wait "$P6B" || true
+
+echo "tests/snapshot-lazy/run_live_migration.sh: ALL 6 LIVE MIGRATION TESTS PASS"

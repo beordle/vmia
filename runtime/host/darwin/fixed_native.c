@@ -1831,7 +1831,9 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int 
                 posix_snapshot_lazy_host_init(lazy_host, &memory_space->memory, lazy_ops) < 0)
                 return 125;
             snapshot_lazy_init(lazy, &memory_space->memory, lazy_source, lazy_ops, lazy_host, 0);
-            if (restore_url && strncmp(restore_url, "tcp://", 6) != 0) {
+            if (restore_url && !strncmp(restore_url, "tcp://", 6)) {
+                snapshot_lazy_set_on_drained(lazy, snapshot_postcopy_on_drained, lazy_source->context);
+            } else if (restore_url) {
                 (void)snapshot_lazy_set_primary_ref(lazy, restore_url, lazy_http ? lazy_http->etag : "");
                 lazy_prefetch_state = calloc(1, sizeof(*lazy_prefetch_state));
                 lazy_prefetch = calloc(1, sizeof(*lazy_prefetch));
@@ -1877,8 +1879,9 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int 
             error = kernel_snapshot_restore_source(&restore, lazy_source);
         }
         if (!error && lazy) {
+            int bg = (restore_url && !strncmp(restore_url, "tcp://", 6)) ? 1 : 0;
             engine.lazy_host = lazy_host;
-            if (posix_snapshot_lazy_start(lazy_host, lazy, 0) < 0) error = -LINUX_EAGAIN;
+            if (posix_snapshot_lazy_start(lazy_host, lazy, bg) < 0) error = -LINUX_EAGAIN;
         }
     } else {
         struct stat status;

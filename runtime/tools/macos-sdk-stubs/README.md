@@ -6,5 +6,5 @@ with `-isystem` when `MACOS_SDK` is unset.
 
 The files declare only what the runtime uses, with the prototypes and constant values of
 the macOS SDK. They exist for type checking; real builds always use the SDK through
-`xcrun clang` in `runtime/build.sh`. When the runtime starts using another declaration from
+`xcrun clang` in `runtime/tools/build_macos.sh`. When the runtime starts using another declaration from
 one of these headers, check B fails and the declaration is added here.

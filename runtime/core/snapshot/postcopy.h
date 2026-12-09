@@ -58,6 +58,11 @@ int snapshot_postcopy_serve(const SnapshotPostCopyTransport *transport,
 int snapshot_postcopy_client_init(SnapshotSource *out_source, SnapshotPostCopySource *backing,
                                   SnapshotPostCopyTransport transport);
 
+// Sends OP_DONE and closes the transport (idempotent, thread-safe), leaving `backing->head`
+// intact until snapshot_postcopy_client_destroy(). Safe to pass via snapshot_postcopy_on_drained.
+void snapshot_postcopy_client_finish(SnapshotPostCopySource *backing);
+void snapshot_postcopy_on_drained(void *context);
+
 // Sends OP_DONE (idempotent), closes the transport, and frees the cached head buffer.
 void snapshot_postcopy_client_destroy(SnapshotPostCopySource *backing);
 

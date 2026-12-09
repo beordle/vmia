@@ -36,10 +36,10 @@ Prerequisites: Zig 0.15.2 (`pip install ziglang==0.15.2`, or `ZIG=/path/to/zig`)
 sh runtime/tools/build_linux.sh /tmp/vmia
 
 # macOS Apple Silicon (arm64 shadow + hv)
-sh runtime/build.sh /tmp/vmia
+sh runtime/tools/build_macos.sh /tmp/vmia
 
 # macOS Rosetta (x86-64)
-sh runtime/build_rosetta_macos.sh /tmp/vmia-x64
+sh runtime/tools/build_macos_rosetta.sh /tmp/vmia-x64
 
 # Windows x64 / ARM64 (cross-compiled with zig)
 sh runtime/tools/build_windows.sh /tmp/vmia-win64

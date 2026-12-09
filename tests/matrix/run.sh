@@ -289,18 +289,18 @@ fi
 
 # ---- 4. macOS Apple Silicon (shadow + hv + migration) & Rosetta ------------------------------
 if [ "$OS" = "Darwin" ] && [ "$ARCH" = "arm64" ]; then
-    probe_cache "aarch64" "darwin-arm64" "build" "$OUT/macos-arm64/vmia" runtime/core runtime/host/darwin runtime/host/gles runtime/worker runtime/build.sh runtime/sources.txt
+    probe_cache "aarch64" "darwin-arm64" "build" "$OUT/macos-arm64/vmia" runtime/core runtime/host/darwin runtime/host/gles runtime/worker runtime/tools/build_macos.sh runtime/sources.txt
     if [ "$CELL_HIT" -eq 0 ]; then
-        if sh "$ROOT/runtime/build.sh" "$OUT/macos-arm64" >"$OUT/logs/build_macos_arm64.log" 2>&1; then
+        if sh "$ROOT/runtime/tools/build_macos.sh" "$OUT/macos-arm64" >"$OUT/logs/build_macos_arm64.log" 2>&1; then
             pass_cell "aarch64" "darwin-arm64" "build" "shadow+hv+CGL+AudioQueue signed"
         else
             fail_cell "aarch64" "darwin-arm64" "build" "build failed" "$OUT/logs/build_macos_arm64.log"
         fi
     fi
 
-    probe_cache "x86_64" "darwin-rosetta" "build" "$OUT/macos-x86_64" runtime/core runtime/host/darwin runtime/host/gles runtime/worker runtime/build_rosetta_macos.sh runtime/sources.txt
+    probe_cache "x86_64" "darwin-rosetta" "build" "$OUT/macos-x86_64" runtime/core runtime/host/darwin runtime/host/gles runtime/worker runtime/tools/build_macos_rosetta.sh runtime/sources.txt
     if [ "$CELL_HIT" -eq 0 ]; then
-        if sh "$ROOT/runtime/build_rosetta_macos.sh" "$OUT/macos-x86_64" >"$OUT/logs/build_macos_x64.log" 2>&1; then
+        if sh "$ROOT/runtime/tools/build_macos_rosetta.sh" "$OUT/macos-x86_64" >"$OUT/logs/build_macos_x64.log" 2>&1; then
             pass_cell "x86_64" "darwin-rosetta" "build" "CGL+AudioQueue signed"
         else
             fail_cell "x86_64" "darwin-rosetta" "build" "build failed" "$OUT/logs/build_macos_x64.log"

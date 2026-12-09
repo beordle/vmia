@@ -632,7 +632,9 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
                 return "cannot initialize Win32 lazy snapshot pager";
             }
             snapshot_lazy_init(lazy, &image->memory, src, lazy_ops, lazy_host, 0);
-            if (restore_url && strncmp(restore_url, "tcp://", 6) != 0) {
+            if (pcsrc) {
+                snapshot_lazy_set_on_drained(lazy, snapshot_postcopy_on_drained, pcsrc);
+            } else if (restore_url) {
                 (void)snapshot_lazy_set_primary_ref(lazy, restore_url, hsrc ? hsrc->etag : "");
                 ps = calloc(1, sizeof(*ps));
                 pp = calloc(1, sizeof(*pp));
@@ -673,7 +675,7 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
                 table->self = restore.required_pid;
         }
         if (!error) error = kernel_snapshot_restore_source(&restore, grouped ? &member_src : src);
-        if (!error && lazy && win32_snapshot_lazy_start(lazy_host, lazy, 0) < 0)
+        if (!error && lazy && win32_snapshot_lazy_start(lazy_host, lazy, pcsrc ? 1 : 0) < 0)
             error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EAGAIN,
                                          "cannot start Win32 lazy snapshot pager");
         if (!error && !threads->count)

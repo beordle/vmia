@@ -52,7 +52,7 @@ EOF
 PW=${PLAYWRIGHT:-}
 if [ -z "$PW" ]; then
     for cand in \
-        "/Users/skipzhang/code/opencraft/node_modules/playwright" \
+        "$REPO/node_modules/playwright" \
         "$(npm root -g 2>/dev/null)/playwright"; do
         if [ -d "$cand" ]; then PW=$cand; break; fi
     done
