@@ -59,43 +59,51 @@ int kernel_broker_socket_pin(KernelBrokerSockets *pins, KernelObjects *objects, 
                              KernelBrokerSocketRole role, uintptr_t socket, void (*drop)(uintptr_t)) {
     KernelObjectId description = {(uint32_t)key, (uint32_t)((uint64_t)key >> 32)};
     if (!description.index || description.index >= KERNEL_OBJECTS || pid <= 0) return -LINUX_EINVAL;
-    kernel_ptable_lock_word(objects->processes, &pins->lock);
-    if (!kernel_object_held(objects, description, pid)) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        kernel_ptable_lock_word(objects->processes, &pins->lock);
+        if (!kernel_object_held(objects, description, pid)) {
+            kernel_ptable_unlock_word(&pins->lock);
+            return -LINUX_ESTALE;
+        }
+        uint32_t idx = broker_slot_ensure(pins, objects, description);
+        if (idx) {
+            KernelBrokerSocket *slot = &pins->slots[role][idx - 1u];
+            KernelBrokerSocket replaced = *slot;
+            *slot = (KernelBrokerSocket){.description = description, .socket = socket};
+            kernel_ptable_unlock_word(&pins->lock);
+            if (kernel_object_valid(replaced.description)) drop(replaced.socket);
+            return 0;
+        }
         kernel_ptable_unlock_word(&pins->lock);
-        return -LINUX_ESTALE;
+        if (attempt) return -LINUX_ENFILE;
+        kernel_broker_socket_reap(pins, objects, drop);
     }
-    uint32_t idx = broker_slot_ensure(pins, objects, description);
-    if (!idx) {
-        kernel_ptable_unlock_word(&pins->lock);
-        return -LINUX_ENFILE;
-    }
-    KernelBrokerSocket *slot = &pins->slots[role][idx - 1u];
-    KernelBrokerSocket replaced = *slot;
-    *slot = (KernelBrokerSocket){.description = description, .socket = socket};
-    kernel_ptable_unlock_word(&pins->lock);
-    if (kernel_object_valid(replaced.description)) drop(replaced.socket);
-    return 0;
+    return -LINUX_ENFILE;
 }
 
 int kernel_broker_socket_install(KernelBrokerSockets *pins, KernelObjects *objects, KernelObjectId description,
                                  KernelBrokerSocketRole role, uintptr_t socket, void (*drop)(uintptr_t)) {
     if (!description.index || description.index >= KERNEL_OBJECTS) return -LINUX_EINVAL;
-    kernel_ptable_lock_word(objects->processes, &pins->lock);
-    if (!kernel_object_live(objects, description)) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        kernel_ptable_lock_word(objects->processes, &pins->lock);
+        if (!kernel_object_live(objects, description)) {
+            kernel_ptable_unlock_word(&pins->lock);
+            return -LINUX_ESTALE;
+        }
+        uint32_t idx = broker_slot_ensure(pins, objects, description);
+        if (idx) {
+            KernelBrokerSocket *slot = &pins->slots[role][idx - 1u];
+            KernelBrokerSocket replaced = *slot;
+            *slot = (KernelBrokerSocket){.description = description, .socket = socket};
+            kernel_ptable_unlock_word(&pins->lock);
+            if (kernel_object_valid(replaced.description)) drop(replaced.socket);
+            return 0;
+        }
         kernel_ptable_unlock_word(&pins->lock);
-        return -LINUX_ESTALE;
+        if (attempt) return -LINUX_ENFILE;
+        kernel_broker_socket_reap(pins, objects, drop);
     }
-    uint32_t idx = broker_slot_ensure(pins, objects, description);
-    if (!idx) {
-        kernel_ptable_unlock_word(&pins->lock);
-        return -LINUX_ENFILE;
-    }
-    KernelBrokerSocket *slot = &pins->slots[role][idx - 1u];
-    KernelBrokerSocket replaced = *slot;
-    *slot = (KernelBrokerSocket){.description = description, .socket = socket};
-    kernel_ptable_unlock_word(&pins->lock);
-    if (kernel_object_valid(replaced.description)) drop(replaced.socket);
-    return 0;
+    return -LINUX_ENFILE;
 }
 
 int kernel_broker_socket_copy(KernelBrokerSockets *pins, KernelObjects *objects, int64_t key, int32_t pid,

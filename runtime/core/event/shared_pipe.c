@@ -590,33 +590,38 @@ static int reopen_pipe(void *object, uint64_t flags, GuestFdResource *out) {
         return error;
     }
     KernelSharedFifos *store = instance->fifos;
-    lock(instance);
-    KernelSharedFifo *pipe = pipe_of(source);
-    uint32_t end_slot = install_end(instance, id, end_of(source)->pipe,
-                                    access | ((unsigned)flags & KERNEL_PIPE_SETFL_FLAGS));
-    uint32_t wake = 0;
+    uint32_t end_slot = 0, wake = 0;
     KernelObjectId queue = {0};
-    if (end_slot) {
-        // An anonymous pipe can be reopened without rendezvousing with a peer.
-        if (access != KOPEN_WRONLY) {
-            ++pipe->reader_opens;
-            if (pipe->readers++ == 0) {
-                ++pipe->write_generation;
-                wake |= GUEST_EVENT_OUT;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        error = 0;
+        lock(instance);
+        KernelSharedFifo *pipe = pipe_of(source);
+        end_slot = install_end(instance, id, end_of(source)->pipe,
+                               access | ((unsigned)flags & KERNEL_PIPE_SETFL_FLAGS));
+        if (end_slot) {
+            // An anonymous pipe can be reopened without rendezvousing with a peer.
+            if (access != KOPEN_WRONLY) {
+                ++pipe->reader_opens;
+                if (pipe->readers++ == 0) {
+                    ++pipe->write_generation;
+                    wake |= GUEST_EVENT_OUT;
+                }
             }
-        }
-        if (access != KOPEN_RDONLY) {
-            ++pipe->writer_opens;
-            if (pipe->writers++ == 0) {
-                ++pipe->read_generation;
-                wake |= GUEST_EVENT_IN;
+            if (access != KOPEN_RDONLY) {
+                ++pipe->writer_opens;
+                if (pipe->writers++ == 0) {
+                    ++pipe->read_generation;
+                    wake |= GUEST_EVENT_IN;
+                }
             }
+            queue = pipe_source(store, pipe);
+        } else {
+            error = -LINUX_ENFILE;
         }
-        queue = pipe_source(store, pipe);
-    } else {
-        error = -LINUX_ENFILE;
+        unlock(instance);
+        if (error != -LINUX_ENFILE || attempt) break;
+        kernel_shared_fifo_reap(instance);
     }
-    unlock(instance);
     if (error) {
         kernel_object_put(instance->objects, id);
         free(file);
@@ -648,37 +653,43 @@ static int create_pipe_pair(Instance *instance, uint32_t capacity, int allow_shr
     KernelSharedFifos *store = instance->fifos;
     uint32_t read_slot = 0, write_slot = 0;
     if (!error) {
-        lock(instance);
-        uint32_t index = find_pipe(store, 0, 0);
-        uint32_t granted = 0;
-        if (index && reserve_pages_new_pipe(store, capacity, allow_shrink, &granted)) {
-            read_slot = install_end(instance, reader, index, KOPEN_RDONLY | flags);
-            write_slot = read_slot ? install_end(instance, writer, index, KOPEN_WRONLY | flags) : 0;
-            if (read_slot && write_slot) {
-                KernelSharedFifo *pipe = &store->pipes[index - 1u];
-                ++pipe->generation;
-                pipe->inode = ++store->anonymous_inode;
-                pipe->anonymous = 1;
-                pipe->mode = KERNEL_PIPE_DEFAULT_MODE;
-                pipe->uid = uid;
-                pipe->gid = gid;
-                pipe->data.capacity = granted;
-                pipe->readers = pipe->writers = 1;
-            } else {
-                if (read_slot) {
-                    store->ends[read_slot - 1u] = (KernelSharedFifoEnd){0};
-                    KERNEL_SLOT_POOL_FREE(store, end_pool, read_slot);
-                    kernel_object_set_slot(instance->objects, reader, 0);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            error = 0;
+            read_slot = write_slot = 0;
+            lock(instance);
+            uint32_t index = find_pipe(store, 0, 0);
+            uint32_t granted = 0;
+            if (index && reserve_pages_new_pipe(store, capacity, allow_shrink, &granted)) {
+                read_slot = install_end(instance, reader, index, KOPEN_RDONLY | flags);
+                write_slot = read_slot ? install_end(instance, writer, index, KOPEN_WRONLY | flags) : 0;
+                if (read_slot && write_slot) {
+                    KernelSharedFifo *pipe = &store->pipes[index - 1u];
+                    ++pipe->generation;
+                    pipe->inode = ++store->anonymous_inode;
+                    pipe->anonymous = 1;
+                    pipe->mode = KERNEL_PIPE_DEFAULT_MODE;
+                    pipe->uid = uid;
+                    pipe->gid = gid;
+                    pipe->data.capacity = granted;
+                    pipe->readers = pipe->writers = 1;
+                } else {
+                    if (read_slot) {
+                        store->ends[read_slot - 1u] = (KernelSharedFifoEnd){0};
+                        KERNEL_SLOT_POOL_FREE(store, end_pool, read_slot);
+                        kernel_object_set_slot(instance->objects, reader, 0);
+                    }
+                    reserve_pages(store, granted, 0);
+                    KERNEL_SLOT_POOL_FREE(store, pipe_pool, index);
+                    error = -LINUX_ENFILE;
                 }
-                reserve_pages(store, granted, 0);
-                KERNEL_SLOT_POOL_FREE(store, pipe_pool, index);
+            } else {
+                if (index) KERNEL_SLOT_POOL_FREE(store, pipe_pool, index);
                 error = -LINUX_ENFILE;
             }
-        } else {
-            if (index) KERNEL_SLOT_POOL_FREE(store, pipe_pool, index);
-            error = -LINUX_ENFILE;
+            unlock(instance);
+            if (error != -LINUX_ENFILE || attempt) break;
+            kernel_shared_fifo_reap(instance);
         }
-        unlock(instance);
     }
     if (error) {
         if (kernel_object_valid(reader)) kernel_object_put(instance->objects, reader);
@@ -1027,48 +1038,58 @@ static int open_named(Instance *instance, KernelObjectId id, uint64_t device, ui
     KernelSharedFifos *store = instance->fifos;
     uint32_t wake = 0, end_slot = 0;
     KernelObjectId queue = {0};
-    lock(instance);
-    uint32_t index = find_pipe(store, device, inode);
-    KernelSharedFifo *pipe = index ? &store->pipes[index - 1u] : NULL;
-    int fresh_pipe = pipe && !pipe->inode;
-    uint32_t granted = 0;
     int partnered = 0;
     uint64_t peers = 0;
-    if (!pipe) error = -LINUX_ENFILE;
-    else if (access == KOPEN_WRONLY && (flags & KOPEN_NONBLOCK) && !pipe->readers) error = -LINUX_ENXIO;
-    else if (fresh_pipe && !reserve_pages_new_pipe(store, KERNEL_PIPE_CAP, 1, &granted)) error = -LINUX_ENFILE;
-    else if (!(end_slot = install_end(instance, id, index, access | KOPEN_LARGEFILE | (flags & KERNEL_PIPE_SETFL_FLAGS)))) {
-        if (fresh_pipe) reserve_pages(store, granted, 0);
-        error = -LINUX_ENFILE;
-    } else {
-        if (fresh_pipe) {
-            ++pipe->generation;
-            pipe->data.capacity = granted;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        error = 0;
+        wake = 0;
+        end_slot = 0;
+        queue = (KernelObjectId){0};
+        partnered = 0;
+        peers = 0;
+        lock(instance);
+        uint32_t index = find_pipe(store, device, inode);
+        KernelSharedFifo *pipe = index ? &store->pipes[index - 1u] : NULL;
+        int fresh_pipe = pipe && !pipe->inode;
+        uint32_t granted = 0;
+        if (!pipe) error = -LINUX_ENFILE;
+        else if (access == KOPEN_WRONLY && (flags & KOPEN_NONBLOCK) && !pipe->readers) error = -LINUX_ENXIO;
+        else if (fresh_pipe && !reserve_pages_new_pipe(store, KERNEL_PIPE_CAP, 1, &granted)) error = -LINUX_ENFILE;
+        else if (!(end_slot = install_end(instance, id, index, access | KOPEN_LARGEFILE | (flags & KERNEL_PIPE_SETFL_FLAGS)))) {
+            if (fresh_pipe) reserve_pages(store, granted, 0);
+            error = -LINUX_ENFILE;
+        } else {
+            if (fresh_pipe) {
+                ++pipe->generation;
+                pipe->data.capacity = granted;
+            }
+            pipe->device = device;
+            pipe->inode = inode;
+            if (marker) {
+                // A host directory's FIFO: its owner and mode as the marker file says them now.
+                pipe->uid = marker->uid;
+                pipe->gid = marker->gid;
+                pipe->mode = (uint16_t)(marker->mode & 07777u);
+            }
+            peers = access == KOPEN_RDONLY ? pipe->writer_opens : pipe->reader_opens;
+            partnered = access == KOPEN_RDONLY ? pipe->writers != 0 : pipe->readers != 0;
+            if (access != KOPEN_WRONLY) {
+                if (!pipe->readers++) wake |= GUEST_EVENT_OUT;
+                ++pipe->reader_opens;
+                ++pipe->write_generation;
+            }
+            if (access != KOPEN_RDONLY) {
+                if (!pipe->writers++) wake |= GUEST_EVENT_IN;
+                ++pipe->writer_opens;
+                ++pipe->read_generation;
+            }
+            queue = pipe_source(store, pipe);
         }
-        pipe->device = device;
-        pipe->inode = inode;
-        if (marker) {
-            // A host directory's FIFO: its owner and mode as the marker file says them now.
-            pipe->uid = marker->uid;
-            pipe->gid = marker->gid;
-            pipe->mode = (uint16_t)(marker->mode & 07777u);
-        }
-        peers = access == KOPEN_RDONLY ? pipe->writer_opens : pipe->reader_opens;
-        partnered = access == KOPEN_RDONLY ? pipe->writers != 0 : pipe->readers != 0;
-        if (access != KOPEN_WRONLY) {
-            if (!pipe->readers++) wake |= GUEST_EVENT_OUT;
-            ++pipe->reader_opens;
-            ++pipe->write_generation;
-        }
-        if (access != KOPEN_RDONLY) {
-            if (!pipe->writers++) wake |= GUEST_EVENT_IN;
-            ++pipe->writer_opens;
-            ++pipe->read_generation;
-        }
-        queue = pipe_source(store, pipe);
+        if (error && fresh_pipe) KERNEL_SLOT_POOL_FREE(store, pipe_pool, index);
+        unlock(instance);
+        if (error != -LINUX_ENFILE || attempt) break;
+        kernel_shared_fifo_reap(instance);
     }
-    if (error && fresh_pipe) KERNEL_SLOT_POOL_FREE(store, pipe_pool, index);
-    unlock(instance);
     if (error) {
         kernel_object_put(instance->objects, id);
         free(file);
