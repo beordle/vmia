@@ -364,11 +364,66 @@ static void test_translation(void) {
     release(&r);
 }
 
+// Regression tests for AArch64 shadow isolation under --cpu host (policy == NULL):
+//   1. PAC indirect branches (RETAA/RETAB/BRAAZ/BRABZ/BRAA/BLRAA), ERET, HVC, SMC, and unallowed
+//      SYS/MSR/MRS instructions MUST trap with FN_TRAP_ILLEGAL rather than copy verbatim.
+//   2. MRS Xt, TPIDRRO_EL0 on Linux guests (darwin_syscalls == 0) MUST read deterministic 0
+//      (remapping virtual registers x18/x26..x28) instead of leaking host macOS pthread TSD.
+//   3. Allowed EL0 MRS into virtualized x28 (e.g. MRS x28, FPCR) MUST remap x28 via AArch64ThreadState.
+static void test_shadow_isolation(void) {
+    const uint32_t *code;
+    size_t count;
+    static const uint32_t must_trap[] = {
+        0xd65f0bffu, // retaa
+        0xd65f0fffu, // retab
+        0xd61f081fu, // braaz x0
+        0xd61f0c1fu, // brabz x0
+        0xd71f0822u, // braa x1, x2
+        0xd73f0822u, // blraa x1, x2
+        0xd69f03e0u, // eret
+        0xd4000002u, // hvc #0
+        0xd4000003u, // smc #0
+        0xd51bd060u, // msr tpidrro_el0, x0
+        0xd508781cu, // at s1e1r, x28 (unallowed SYS touching x28)
+        0xd5381000u, // mrs x0, sctlr_el1
+    };
+    for (size_t i = 0; i < sizeof(must_trap) / sizeof(must_trap[0]); ++i) {
+        AArch64TranslateResult r = translate(must_trap[i], NULL, NULL, 0, &code, &count);
+        CHECK_EQ(count, 1);
+        CHECK_EQ(code[0] & 0xfc000000u, 0x14000000u); // B to trap stub
+        const uint32_t *stub = code + (code[0] & 0x03ffffffu);
+        CHECK_EQ(stub[0], 0xd2800000u | FN_TRAP_ILLEGAL << 5 | 26u);
+        CHECK(!contains(code, r.code_bytes / 4, 0xffffffffu, must_trap[i]));
+        release(&r);
+    }
+
+    // MRS x5, TPIDRRO_EL0 -> movz x5, #0 (never raw 0xd53bd065!)
+    AArch64TranslateResult r = translate(0xd53bd065u, NULL, NULL, 0, &code, &count);
+    CHECK_EQ(count, 1);
+    CHECK_EQ(code[0], 0xd2800005u);
+    CHECK(!contains(code, r.code_bytes / 4, 0xffffffe0u, 0xd53bd060u));
+    release(&r);
+
+    // MRS x28, TPIDRRO_EL0 -> writes 0 into virtual x28 slot [x28, #24], never clobbers host x28!
+    r = translate(0xd53bd07cu, NULL, NULL, 0, &code, &count);
+    CHECK(!contains(code, r.code_bytes / 4, 0xffffffe0u, 0xd53bd060u));
+    CHECK(contains(code, count, 0xffffffffu, 0xf9000f9au)); // str x26, [x28, #24]
+    release(&r);
+
+    // MRS x28, FPCR -> mrs x9, fpcr; str x9, [x28, #24] (host x28 preserved!)
+    r = translate(0xd53b441cu, NULL, NULL, 0, &code, &count);
+    CHECK(!contains(code, r.code_bytes / 4, 0xffffffffu, 0xd53b441cu));
+    CHECK(contains(code, count, 0xffffffffu, 0xd53b4409u)); // mrs x9, fpcr
+    CHECK(contains(code, count, 0xffffffffu, 0xf9000f89u)); // str x9, [x28, #24]
+    release(&r);
+}
+
 int main(void) {
     test_table();
     test_policy();
     test_carried();
     test_restore();
     test_translation();
+    test_shadow_isolation();
     return check_result();
 }

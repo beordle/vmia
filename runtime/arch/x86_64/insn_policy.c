@@ -137,14 +137,22 @@ X86SystemOp x86_insn_system(const X86Decoded *d) {
         default: return X86_SYSTEM_NONE;
         }
     }
+    if (d->map == 2) {
+        // Intel USER_MSR: URDMSR (F2 0F 38 F8), UWRMSR (F3 0F 38 F8).
+        if (d->opcode == 0xf8 && (d->pp == X86_PP_F2 || d->pp == X86_PP_F3)) return X86_SYSTEM_FORBIDDEN;
+        return X86_SYSTEM_NONE;
+    }
     if (d->map != 1) return X86_SYSTEM_NONE;
     switch (d->opcode) {
     case 0x05: return X86_SYSTEM_NONE; // SYSCALL: the translator's own exit
     case 0x07: case 0x34: case 0x35: return X86_SYSTEM_SYSENTER;
     case 0xa1: case 0xa9: return X86_SYSTEM_SEGMENT; // POP FS, POP GS
     case 0xb4: case 0xb5: return memory ? X86_SYSTEM_SEGMENT : X86_SYSTEM_NONE; // LFS, LGS
-    case 0x01: // F3 0F 01 EE and EF are UINTR's CLUI and STUI
-        if (!d->has_modrm || d->pp == X86_PP_F3 || d->pp == X86_PP_F2) return X86_SYSTEM_NONE;
+    case 0x01:
+        if (!d->has_modrm) return X86_SYSTEM_NONE;
+        // Intel UINTR: UIRET, TESTUI, CLUI, STUI (F3 0F 01 EC..EF)
+        if (d->pp == X86_PP_F3 && d->modrm >= 0xecu && d->modrm <= 0xefu) return X86_SYSTEM_FORBIDDEN;
+        if (d->pp == X86_PP_F3 || d->pp == X86_PP_F2) return X86_SYSTEM_NONE;
         if (d->modrm == 0xee) return X86_SYSTEM_RDPKRU;
         if (d->modrm == 0xef) return X86_SYSTEM_WRPKRU;
         return X86_SYSTEM_NONE;
@@ -153,6 +161,10 @@ X86SystemOp x86_insn_system(const X86Decoded *d) {
         if (!memory && group <= 3 && d->pp == X86_PP_F3) return X86_SYSTEM_FSGSBASE;
         // Every XRSTOR, also with a prefix the CPU would refuse: the engine refuses it.
         if (memory && group == 5 && d->pp != X86_PP_F3) return X86_SYSTEM_XRSTOR;
+        return X86_SYSTEM_NONE;
+    case 0xc7:
+        // Intel UINTR SENDUIPI (F3 0F C7 /6 reg)
+        if (!memory && group == 6 && d->pp == X86_PP_F3) return X86_SYSTEM_FORBIDDEN;
         return X86_SYSTEM_NONE;
     default: return X86_SYSTEM_NONE;
     }

@@ -96,14 +96,14 @@ typedef struct {
 } Kind;
 
 static Kind kinds[] = {
-    {"immutable", 1, 0, 0, 0, 0xbaa248f401542204u, AARCH64_WINDOW_NONE},
-    {"mutable", 0, 0, 0, 0, 0x950205a624f5705fu, AARCH64_WINDOW_NONE},
-    {"low-window", 1, 1, 0, 0, 0xe86c39bf3039eaf0u, AARCH64_WINDOW_NONE},
-    {"emulated-lse", 1, 0, 0, 1, 0x4f01c995b413a152u, AARCH64_WINDOW_NONE},
-    {"ahead-of-time", 1, 0, 1, 0, 0x324a5ea848d419b8u, AARCH64_WINDOW_NONE},
-    {"window", 1, 0, 0, 0, 0x79f22dc217c7cc19u, AARCH64_WINDOW_LINEAR},
-    {"window-4g", 0, 0, 0, 1, 0xa56662959e4a8eb6u, AARCH64_WINDOW_LINEAR_4G},
-    {"window-chunked", 1, 0, 0, 1, 0xbc9809a45205c437u, AARCH64_WINDOW_CHUNKED},
+    {"immutable", 1, 0, 0, 0, 0x3a166b36f272a0d1u, AARCH64_WINDOW_NONE},
+    {"mutable", 0, 0, 0, 0, 0xf2da61a58a6b9427u, AARCH64_WINDOW_NONE},
+    {"low-window", 1, 1, 0, 0, 0xfe3245f564cf139bu, AARCH64_WINDOW_NONE},
+    {"emulated-lse", 1, 0, 0, 1, 0xc06e7a2a956d908au, AARCH64_WINDOW_NONE},
+    {"ahead-of-time", 1, 0, 1, 0, 0x4311d8c41956c400u, AARCH64_WINDOW_NONE},
+    {"window", 1, 0, 0, 0, 0x731d6f2e274b5809u, AARCH64_WINDOW_LINEAR},
+    {"window-4g", 0, 0, 0, 1, 0x05fe05c9ce039e93u, AARCH64_WINDOW_LINEAR_4G},
+    {"window-chunked", 1, 0, 0, 1, 0x707773f5be365cfau, AARCH64_WINDOW_CHUNKED},
 };
 
 static uint32_t source[FN_CODE_WORDS];
