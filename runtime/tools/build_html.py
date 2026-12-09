@@ -212,7 +212,7 @@ self.onmessage = async ({ data }) => {
     if (rootfsBytes) {
       vmia.image('alpine', rootfsBytes);
     } else {
-      vmia.imageSource('alpine', lazyRootfsSize, makeSyncRangeReader(data.rootfsUrl, lazyRootfsSize));
+      vmia.imageSource('alpine', lazyRootfsSize, makeSyncRangeReader(data.rootfsUrl, lazyRootfsSize, 524288, 256));
     }
     let aotTag = '';
     if (data.aotUrl) {
@@ -257,7 +257,7 @@ self.onmessage = async ({ data }) => {
         });
       } else {
         const { size, etag } = await headHttpSize(data.snapUrl);
-        vmia.snapshotSource(size, makeSyncRangeReader(data.snapUrl, size, 8388608, 64), {
+        vmia.snapshotSource(size, makeSyncRangeReader(data.snapUrl, size, 1048576, 64), {
           url: data.snapUrl,
           etag,
         });
