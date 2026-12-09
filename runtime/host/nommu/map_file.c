@@ -25,14 +25,17 @@ static int64_t map_memfd_cb(void *context, const uint64_t args[6], const MmSourc
 
 static int64_t map_file_pread(const MmSpace *view, const GuestFdResource *file, const uint64_t args[6],
                               int shared_no_write) {
+    enum { LINUX_PROT_EXEC = 4 };
     if (!file->ops || !file->ops->pread || !file->ops->stat) return -LINUX_ENODEV;
     KernelStat status;
     int error = file->ops->stat(file->metadata, &status);
     if (error) return error;
     uint64_t file_size = status.size > 0 ? (uint64_t)status.size : 0;
-    uint64_t off = args[5];
+    // Executable mappings need the whole file's content identity for AOT matching (watch_map).
+    int whole = (args[2] & LINUX_PROT_EXEC) && file_size <= (64u << 20);
+    uint64_t off = whole ? 0 : args[5];
     uint64_t avail = off < file_size ? file_size - off : 0;
-    uint64_t length = avail < args[1] ? avail : args[1];
+    uint64_t length = whole || args[1] > avail ? avail : args[1];
     unsigned char *copy = malloc(length ? (size_t)length : 1);
     if (!copy) return -LINUX_ENOMEM;
     for (uint64_t done = 0; done < length;) {
@@ -43,7 +46,7 @@ static int64_t map_file_pread(const MmSpace *view, const GuestFdResource *file, 
         }
         done += (uint64_t)count;
     }
-    uint64_t at[6] = {args[0], args[1], args[2], args[3], args[4], 0};
+    uint64_t at[6] = {args[0], args[1], args[2], args[3], args[4], whole ? args[5] : 0};
     MmSource source = {.host_file = -1, .contents = copy, .length = length, .shared_no_write = shared_no_write};
     int64_t address = mm_map(view, at, &source);
     free(copy);

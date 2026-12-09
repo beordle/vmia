@@ -1701,6 +1701,7 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         {KERNEL_TIOCSCTTY, 0, 0},  {KERNEL_TIOCNOTTY, 0, 0},  {KERNEL_TIOCGPTPEER, 0, 0},
         {KERNEL_TCSBRK, 0, 0},     {KERNEL_TCSBRKP, 0, 0},    {KERNEL_TCXONC, 0, 0},
         {KERNEL_TIOCGETD, 4, 1},   {KERNEL_TIOCSETD, 4, 0},   {KERNEL_TIOCGPTLCK, 4, 1},
+        {KERNEL_TIOCPKT, 4, 0},    {KERNEL_TIOCGPKT, 4, 1},
         {LINUX_PERF_IOC_ENABLE, 0, 0}, {LINUX_PERF_IOC_DISABLE, 0, 0},
         {LINUX_PERF_IOC_RESET, 0, 0}, {LINUX_PERF_IOC_SET_OUTPUT, 0, 0},
         {LINUX_PERF_IOC_SET_FILTER, 0, 0}, {LINUX_PERF_IOC_ID, 8, 1},

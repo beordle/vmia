@@ -214,6 +214,31 @@ self.onmessage = async ({ data }) => {
     } else {
       vmia.imageSource('alpine', lazyRootfsSize, makeSyncRangeReader(data.rootfsUrl, lazyRootfsSize));
     }
+    let aotTag = '';
+    if (data.aotUrl) {
+      self.postMessage({ type: 'status', text: `Loading AOT index ${data.aotUrl}...` });
+      const aotRes = await fetch(data.aotUrl);
+      if (!aotRes.ok) throw new Error(`HTTP ${aotRes.status} for ${data.aotUrl}`);
+      const aotIdx = new Uint8Array(await aotRes.arrayBuffer());
+      const base = data.aotUrl + '.d/';
+      const cache = new Map();
+      const loadMod = name => {
+        if (!cache.has(name)) {
+          cache.set(name, fetch(base + name + '.wasm').then(async r => {
+            if (!r.ok) throw new Error(`HTTP ${r.status} for ${base + name}.wasm`);
+            return WebAssembly.compile(await r.arrayBuffer());
+          }));
+        }
+        return cache.get(name);
+      };
+      const num = vmia.aot(aotIdx, loadMod);
+      if (num >= 0) {
+        const mods = vmia.aotModules(num);
+        self.postMessage({ type: 'status', text: `Preloading ${mods.length} AOT modules...` });
+        await Promise.allSettled(mods.map(m => loadMod(m.name)));
+      }
+      aotTag = ', aot';
+    }
     const dt = Math.round(performance.now() - t0);
     const rootfsTag = lazyRootfsSize ? `, lazyRootfs=${(lazyRootfsSize / 1048576).toFixed(0)}MiB` : '';
     const netTag = wisp ? `, net=${wisp}` : ', offline';
@@ -222,7 +247,7 @@ self.onmessage = async ({ data }) => {
       desktop.input({ type: 'screen', width: data.width, height: data.height, ratio: data.ratio });
       vmia.screen(data.width, data.height);
       const guiCmd = data.gui.length ? data.gui : ['/usr/bin/weston', '--backend=wayland', '--renderer=pixman', '--fullscreen'];
-      self.postMessage({ type: 'ready', mode: 'gui', text: `Desktop (${screen.kind}) in ${dt} ms (Blob Worker${rootfsTag}${netTag})` });
+      self.postMessage({ type: 'ready', mode: 'gui', text: `Desktop (${screen.kind}) in ${dt} ms (Blob Worker${rootfsTag}${aotTag}${netTag})` });
       const args = ['run', '--gui', '-w', '/root'];
       if (wisp) args.push('--egress', wisp);
       args.push('alpine', ...guiCmd);
@@ -288,7 +313,8 @@ self.onmessage = async ({ data }) => {
 
 def build_shell_html(runtime: Path, title: str, default_cmd: list[str],
                      default_wisp: str = "", default_rootfs_url: str = "",
-                     default_snap_url: str = "") -> bytes:
+                     default_snap_url: str = "", default_aot_url: str = "",
+                     default_gui: str = "") -> bytes:
     xterm_css = (runtime / "third_party/xterm/xterm.css").read_text("utf-8")
     xterm_js = wrap_es_module_global((runtime / "third_party/xterm/xterm.mjs").read_text("utf-8"))
     fit_js = wrap_es_module_global((runtime / "third_party/xterm/addon-fit.mjs").read_text("utf-8"))
@@ -300,6 +326,8 @@ def build_shell_html(runtime: Path, title: str, default_cmd: list[str],
         "wisp": default_wisp,
         "rootfsUrl": default_rootfs_url,
         "snapUrl": default_snap_url,
+        "aotUrl": default_aot_url,
+        "gui": default_gui,
     }).replace("</", "<\\/")
 
     html = f"""<!doctype html>
@@ -347,9 +375,9 @@ body.dragover #terminal::after{{content:'Drop .snap file to restore immediately'
   let wispUrl = query.get('wisp') === 'off' ? '' : (query.get('wisp') || CFG.wisp || '');
   const rootfsUrl = query.get('rootfs') || CFG.rootfsUrl || '';
   const snapUrl = query.get('snap') || query.get('restore') || CFG.snapUrl || '';
-  const guiCmd = query.has('gui')
-    ? (query.get('gui') || '/usr/local/bin/vmia-desktop').split(' ').filter(Boolean)
-    : null;
+  const aotUrl = query.get('aot') === 'off' ? '' : (query.get('aot') || CFG.aotUrl || '');
+  const guiRaw = query.get('gui') === 'off' ? '' : (query.has('gui') ? (query.get('gui') || CFG.gui || '/usr/local/bin/vmia-desktop') : (CFG.gui || ''));
+  const guiCmd = guiRaw ? guiRaw.split(' ').filter(Boolean) : null;
   const screenEl = document.getElementById('screen');
   let canvasTransferred = false;
 
@@ -465,6 +493,7 @@ body.dragover #terminal::after{{content:'Drop .snap file to restore immediately'
       wasmBytes: wasmCopy,
       rootfsBytes: rootfsCopy,
       rootfsUrl: rootfsCopy ? '' : rootfsUrl,
+      aotUrl,
       snapBytes: snapCopy,
       snapUrl: snapCopy ? '' : overrideSnapUrl,
       cmd: CFG.cmd,
@@ -644,6 +673,8 @@ def cmd_build(args: argparse.Namespace) -> None:
         default_wisp=args.wisp or "",
         default_rootfs_url=args.rootfs_url or "",
         default_snap_url=args.snap_url or "",
+        default_aot_url=args.aot_url or "",
+        default_gui=args.gui or "",
     )
     wasm_raw = Path(args.wasm).read_bytes()
     rootfs_raw = Path(args.rootfs).read_bytes() if args.rootfs else None
@@ -745,8 +776,10 @@ def main() -> None:
     ap.add_argument("--wasm", help="path to stripped vmia.wasm")
     ap.add_argument("--rootfs", help="path to ELFROOT3 rootfs.pack (embedded offline mode)")
     ap.add_argument("--rootfs-url", default="", help="remote CORS URL for rootfs.pack (thin ~2 MiB mode)")
+    ap.add_argument("--aot-url", default="", help="optional remote CORS URL for rootfs.aot (expects .d/<hash>.wasm beside it)")
     ap.add_argument("--snapshot", help="optional embedded VMIASNAP snapshot")
     ap.add_argument("--snap-url", default="", help="optional remote CORS HTTP Range URL for lazy snapshot restore")
+    ap.add_argument("--gui", default="", help="default GUI command to open desktop mode automatically (overridden by ?gui=)")
     ap.add_argument("--cmd", default="/bin/sh -l", help="default guest command (default: '/bin/sh -l')")
     ap.add_argument("--wisp", default="", help="default Wisp WebSocket relay URL (ws:// or wss://)")
     ap.add_argument("--title", default="VMIA Linux (Single-File HTML)", help="HTML page title")
