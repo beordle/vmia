@@ -109,6 +109,7 @@ void instance_jobs_reap(InstanceJobs *instance);
 int instance_jobs_start(InstanceJobs *instance, pid_t host, int32_t guest);
 int instance_jobs_camera(InstanceJobs *instance, int present);
 void instance_jobs_pointer(InstanceJobs *instance, uint32_t x, uint32_t y, uint32_t buttons);
+void instance_jobs_keyboard(InstanceJobs *instance, uint64_t report);
 int instance_jobs_display_frame(InstanceJobs *instance, uint64_t previous, DarwinInstanceFrame *frame, int *file);
 void instance_jobs_serve(InstanceJobs *instance, const JobRequest *request, int reply, int argument);
 void instance_jobs_broker(InstanceJobs *instance, const KernelBrokerRequest *request, int reply, int argument);

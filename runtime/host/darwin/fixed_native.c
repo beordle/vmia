@@ -1818,9 +1818,12 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
             return;
         }
     }
+    uint32_t guest_insn = 0;
+    guest_copy_in(&self->space->memory, guest_pc, &guest_insn, sizeof(guest_insn));
     dprintf(engine.diagnostic_fd,
-            "elfrun: translated ARM64 stopped at %#llx (address %#llx): signal %d host_pc=%#lx esr=%#x\n",
-            (unsigned long long)guest_pc, (unsigned long long)guest_addr, sig, (unsigned long)pc, esr);
+            "elfrun: translated ARM64 stopped at %#llx (address %#llx): signal %d host_pc=%#lx esr=%#x insn=%#08x lr=%#llx x0=%#llx x8=%#llx\n",
+            (unsigned long long)guest_pc, (unsigned long long)guest_addr, sig, (unsigned long)pc, esr,
+            guest_insn, (unsigned long long)ss->__lr, (unsigned long long)ss->__x[0], (unsigned long long)ss->__x[8]);
     // A fault it cannot take ends a process that ends alone, at its safe point (deferred as a fault
     // its handler would take: the default action ends the process alone, HostProc.end_alone).
     if (state && in_shadow && ends_alone(state->thread.task.process)) {

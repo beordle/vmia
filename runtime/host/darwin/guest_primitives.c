@@ -179,50 +179,94 @@ static io_connect_t host_surface_root_connect(void) {
     return cached;
 }
 
-static int host_surface_create(uint32_t width, uint32_t height, uint32_t bytes_per_element,
-                               uint32_t bytes_per_row, uint32_t pixel_format, uint64_t alloc_size,
+static int host_surface_create(DarwinSurfaceLayout *layout,
                                uint32_t *host_id, void **host_ref, uint64_t *host_base, uint64_t *host_alloc_size) {
     io_connect_t conn = host_surface_root_connect();
-    if (!conn) return -1;
+    if (!conn || !layout) return -1;
     char fmt_tag[64] = "";
-    if (pixel_format) snprintf(fmt_tag, sizeof(fmt_tag), "<key>IOSurfacePixelFormat</key><integer>%u</integer>", pixel_format);
-    char xml[512];
-    int n = snprintf(
-        xml, sizeof(xml),
-        "<dict>"
-        "<key>IOSurfaceWidth</key><integer>%u</integer>"
-        "<key>IOSurfaceHeight</key><integer>%u</integer>"
-        "<key>IOSurfaceBytesPerElement</key><integer>%u</integer>"
-        "<key>IOSurfaceBytesPerRow</key><integer>%u</integer>"
-        "%s"
-        "<key>IOSurfaceAllocSize</key><integer>%llu</integer>"
-        "<key>IOSurfaceIsGlobal</key><true/>"
-        "</dict>",
-        width, height, bytes_per_element, bytes_per_row, fmt_tag,
-        (unsigned long long)alloc_size);
+    if (layout->pixel_format)
+        snprintf(fmt_tag, sizeof(fmt_tag), "<key>IOSurfacePixelFormat</key><integer>%u</integer>", layout->pixel_format);
+    char xml[2048];
+    int n = 0;
+    if (layout->plane_count >= 2 && layout->plane_count <= DARWIN_SURFACE_MAX_PLANES) {
+        char planes_xml[1536];
+        size_t pos = 0;
+        int w = snprintf(planes_xml, sizeof(planes_xml), "<key>IOSurfacePlaneInfo</key><array>");
+        if (w <= 0 || (size_t)w >= sizeof(planes_xml)) return -1;
+        pos = (size_t)w;
+        for (uint32_t p = 0; p < layout->plane_count; ++p) {
+            const DarwinSurfacePlaneLayout *pl = &layout->planes[p];
+            w = snprintf(planes_xml + pos, sizeof(planes_xml) - pos,
+                         "<dict>"
+                         "<key>IOSurfacePlaneWidth</key><integer>%u</integer>"
+                         "<key>IOSurfacePlaneHeight</key><integer>%u</integer>"
+                         "<key>IOSurfacePlaneBytesPerElement</key><integer>%u</integer>"
+                         "<key>IOSurfacePlaneBytesPerRow</key><integer>%u</integer>"
+                         "</dict>",
+                         pl->width, pl->height, pl->bytes_per_element, pl->bytes_per_row);
+            if (w <= 0 || (size_t)w >= sizeof(planes_xml) - pos) return -1;
+            pos += (size_t)w;
+        }
+        w = snprintf(planes_xml + pos, sizeof(planes_xml) - pos, "</array>");
+        if (w <= 0 || (size_t)w >= sizeof(planes_xml) - pos) return -1;
+        n = snprintf(xml, sizeof(xml),
+                     "<dict>"
+                     "<key>IOSurfaceWidth</key><integer>%u</integer>"
+                     "<key>IOSurfaceHeight</key><integer>%u</integer>"
+                     "%s%s"
+                     "<key>IOSurfaceIsGlobal</key><true/>"
+                     "</dict>",
+                     layout->width, layout->height, fmt_tag, planes_xml);
+    } else {
+        n = snprintf(
+            xml, sizeof(xml),
+            "<dict>"
+            "<key>IOSurfaceWidth</key><integer>%u</integer>"
+            "<key>IOSurfaceHeight</key><integer>%u</integer>"
+            "<key>IOSurfaceBytesPerElement</key><integer>%u</integer>"
+            "<key>IOSurfaceBytesPerRow</key><integer>%u</integer>"
+            "%s"
+            "<key>IOSurfaceAllocSize</key><integer>%llu</integer>"
+            "<key>IOSurfaceIsGlobal</key><true/>"
+            "</dict>",
+            layout->width, layout->height, layout->bytes_per_element, layout->bytes_per_row, fmt_tag,
+            (unsigned long long)layout->size);
+    }
     if (n <= 0 || (size_t)n >= sizeof(xml)) return -1;
     uint64_t scalar = 0;
-    uint8_t out[3176] = {0};
+    DarwinSurfaceInfo out = {0};
     size_t out_sz = sizeof(out);
-    if (IOConnectCallMethod(conn, 0, &scalar, 1, xml, (size_t)n + 1, NULL, NULL, out, &out_sz) != KERN_SUCCESS)
+    if (IOConnectCallMethod(conn, 0, &scalar, 1, xml, (size_t)n + 1, NULL, NULL, &out, &out_sz) != KERN_SUCCESS)
         return -1;
-    uint64_t pixels = 0, sz = 0, bpr = 0;
-    uint32_t sid = 0;
-    memcpy(&pixels, out + 0, 8);
-    memcpy(&sid, out + 24, 4);
-    memcpy(&sz, out + 32, 8);
-    memcpy(&bpr, out + 56, 8);
-    if (!pixels || !sid) return -1;
+    if (!out.pixels || !out.id) return -1;
+    if (out.plane_count >= 2 && out.plane_count <= DARWIN_SURFACE_MAX_PLANES) {
+        if (out.size) {
+            uint64_t page = (uint64_t)getpagesize();
+            layout->size = (out.size + page - 1) & ~(page - 1);
+        }
+        if (out.bytes_per_row) layout->bytes_per_row = (uint32_t)out.bytes_per_row;
+        layout->plane_count = out.plane_count;
+        for (uint32_t p = 0; p < out.plane_count; ++p) {
+            layout->planes[p].width = (uint32_t)out.planes[p].width;
+            layout->planes[p].height = (uint32_t)out.planes[p].height;
+            layout->planes[p].offset = out.planes[p].offset;
+            layout->planes[p].bytes_per_row = (uint32_t)out.planes[p].bytes_per_row;
+            layout->planes[p].size = out.planes[p].size;
+            layout->planes[p].elements = out.planes[p].elements;
+            if (out.planes[p].elements & 0xffffu)
+                layout->planes[p].bytes_per_element = out.planes[p].elements & 0xffffu;
+        }
+    }
     HostSurfaceHandle *h = calloc(1, sizeof(*h));
     if (!h) return -1;
     h->conn = conn;
-    h->id = sid;
-    h->bytes_per_row = bpr ? (uint32_t)bpr : bytes_per_row;
-    h->base = pixels;
-    h->alloc_size = sz ? sz : alloc_size;
-    *host_id = sid;
+    h->id = out.id;
+    h->bytes_per_row = out.bytes_per_row ? (uint32_t)out.bytes_per_row : layout->bytes_per_row;
+    h->base = out.pixels;
+    h->alloc_size = out.size ? out.size : layout->size;
+    *host_id = out.id;
     *host_ref = h;
-    *host_base = pixels;
+    *host_base = out.pixels;
     *host_alloc_size = h->alloc_size;
     return 0;
 }

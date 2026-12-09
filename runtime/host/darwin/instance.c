@@ -303,6 +303,7 @@ static void request_member(int control, const char *worker, int broker, Member *
         DarwinInstanceRequest request;
         DarwinInstanceFrameRequest frame;
         DarwinInstancePointerRequest pointer;
+        DarwinInstanceKeyboardRequest keyboard;
     } packet = {0};
     int fds[START_FDS];
     size_t count;
@@ -328,6 +329,12 @@ static void request_member(int control, const char *worker, int broker, Member *
     if (size == sizeof(packet.pointer) && request.magic == DARWIN_INSTANCE_MAGIC &&
         request.operation == DARWIN_INSTANCE_POINTER && count == 1 && !request.options) {
         instance_jobs_pointer(jobs, packet.pointer.x, packet.pointer.y, packet.pointer.buttons);
+        close(fds[0]);
+        return;
+    }
+    if (size == sizeof(packet.keyboard) && request.magic == DARWIN_INSTANCE_MAGIC &&
+        request.operation == DARWIN_INSTANCE_KEYBOARD && count == 1 && !request.options && !packet.keyboard.reserved) {
+        instance_jobs_keyboard(jobs, packet.keyboard.report);
         close(fds[0]);
         return;
     }

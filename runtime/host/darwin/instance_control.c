@@ -51,6 +51,19 @@ int darwin_instance_pointer(int control, uint32_t x, uint32_t y, uint32_t button
     return error;
 }
 
+int darwin_instance_keyboard(int control, uint64_t report) {
+    int peer[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, peer)) return errno;
+    const DarwinInstanceKeyboardRequest request = {
+        .request = {DARWIN_INSTANCE_MAGIC, DARWIN_INSTANCE_KEYBOARD, 0},
+        .report = report,
+    };
+    int error = ipc_send(control, &request, sizeof(request), &peer[1], 1, MSG_DONTWAIT) ? errno : 0;
+    close(peer[1]);
+    close(peer[0]);
+    return error;
+}
+
 int darwin_instance_display_frame(int control, uint64_t previous, DarwinInstanceFrame *frame, int *file) {
     *file = -1;
     int peer[2];
