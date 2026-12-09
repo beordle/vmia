@@ -175,7 +175,10 @@ const wasmMod = await WebAssembly.compile(fs.readFileSync(wasmPath));
 const pack = fs.readFileSync(packPath);
 const pc = await connectPostCopyTcp("127.0.0.1", 19432);
 let out = "";
-const v = await Vmia.load(wasmMod, { stdout: (b) => { out += new TextDecoder().decode(b); } });
+const v = await Vmia.load(wasmMod, {
+  stdout: (b) => { out += new TextDecoder().decode(b); },
+  stderr: (b) => process.stderr.write(b),
+});
 v.image("alpine", pack);
 v.snapshotSourceAsync(pc.size, (off, len) => pc.readRange(off, len), { headBytes: pc.headSize });
 const rc = await v.run(["restore", "--lazy", "--root", "alpine", "--remap", "/tmp", "/snap"]);
@@ -241,7 +244,10 @@ const wasmMod = await WebAssembly.compile(fs.readFileSync(wasmPath));
 const pack = fs.readFileSync(packPath);
 const pc = await connectPostCopyWs(wsUrl);
 let out = "";
-const v = await Vmia.load(wasmMod, { stdout: (b) => { out += new TextDecoder().decode(b); } });
+const v = await Vmia.load(wasmMod, {
+  stdout: (b) => { out += new TextDecoder().decode(b); },
+  stderr: (b) => process.stderr.write(b),
+});
 v.image("alpine", pack);
 v.snapshotSourceAsync(pc.size, (off, len) => pc.readRange(off, len), { headBytes: pc.headSize });
 const rc = await v.run(["restore", "--lazy", "--root", "alpine", "--remap", "/tmp", "/snap"]);
@@ -303,18 +309,22 @@ const pc = await connectPostCopyTcp("127.0.0.1", 19436);
 let out = "";
 let drainedAt = 0;
 const began = Date.now();
-const v = await Vmia.load(wasmMod, { stdout: (b) => { out += new TextDecoder().decode(b); } });
+const v = await Vmia.load(wasmMod, {
+  stdout: (b) => { out += new TextDecoder().decode(b); },
+  stderr: (b) => process.stderr.write(b),
+});
 v.image("alpine", pack);
 v.snapshotSourceAsync(pc.size, (off, len) => pc.readRange(off, len), { headBytes: pc.headSize });
 const running = v.run(["restore", "--lazy", "--root", "alpine", "--remap", "/tmp", "/snap"]);
 const stopDrain = v.startBackgroundDrain(async () => {
-  await pc.finish();
   drainedAt = Date.now() - began;
+  await pc.finish();
 });
 // Wait up to 4s for background drain + source exit while guest is still sleeping 6s.
 let srcExitedEarly = false;
 for (let i = 0; i < 80; ++i) {
-  try { process.kill(srvPid, 0); } catch { srcExitedEarly = true; break; }
+  try { process.kill(srvPid, 0); } catch { srcExitedEarly = true; }
+  if (srcExitedEarly && drainedAt) break;
   await new Promise((r) => setTimeout(r, 50));
 }
 if (!srcExitedEarly || !drainedAt) throw new Error(`LM6b failed: srcExitedEarly=${srcExitedEarly} drainedAt=${drainedAt}`);

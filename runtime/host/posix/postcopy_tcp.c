@@ -146,13 +146,13 @@ int posix_postcopy_serve_tcp(const char *bind_addr, const unsigned char *snapsho
         if (snapshot_postcopy_server_done(expected_members, s, a, idle_ms)) break;
 
         struct pollfd pfd = {.fd = lfd, .events = POLLIN};
-        int pr = poll(&pfd, 1, s >= (int)expected_members && a == 0 ? 50 : 200);
+        int pr = poll(&pfd, 1, s > 0 && a == 0 ? 50 : 200);
         if (pr < 0) {
             if (errno == EINTR) continue;
             break;
         }
         if (pr == 0) {
-            if (s >= (int)expected_members && a == 0) idle_ms += 50;
+            if (s > 0 && a == 0) idle_ms += 50;
             continue;
         }
         int cfd = accept(lfd, NULL, NULL);
