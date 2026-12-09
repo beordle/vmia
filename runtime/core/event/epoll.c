@@ -1057,27 +1057,43 @@ static int shared_epoll_can_nest(KernelEvent *parent, KernelObjectId child) {
     return ok;
 }
 
+static int resolve_shared_watch_fd(const GuestFdTable *files, int hint_fd, KernelObjectId target) {
+    KernelObjectId found;
+    int host;
+    const GuestFdResource *res = guest_fd_get(files, hint_fd);
+    if (res && watch_target(res, 0, &found, &host) > 0 && kernel_object_same(found, target)) return hint_fd;
+    for (int fd = guest_fd_next(files, 0); fd >= 0; fd = guest_fd_next(files, fd + 1)) {
+        res = guest_fd_get(files, fd);
+        if (res && watch_target(res, 0, &found, &host) > 0 && kernel_object_same(found, target)) return fd;
+    }
+    return -1;
+}
+
+static int resolve_local_watch_fd(const GuestFdTable *files, int hint_fd, const GuestFileDescription *file) {
+    if (guest_fd_file(files, hint_fd) == file) return hint_fd;
+    for (int fd = guest_fd_next(files, 0); fd >= 0; fd = guest_fd_next(files, fd + 1))
+        if (guest_fd_file(files, fd) == file) return fd;
+    return -1;
+}
+
 static int shared_snapshot(KernelEpoll *ep, SnapshotWriter *out) {
     KernelEvent *shared = ep->shared;
     KernelSharedEvents *events = shared->instance->events;
     event_lock(shared);
     shared_watch_link(shared, (KernelObjectId){0}, -1); // remove departed targets before counting
-    uint32_t count = (uint32_t)ep->watch_count;
+    uint32_t count = 0;
+    for (const EpollWatch *w = ep->watches; w; w = w->next)
+        if (resolve_local_watch_fd(ep->reg->files, w->fd, w->file) >= 0) ++count;
     for (uint32_t link = shared->record->watch_head; link; link = events->watches[link - 1].next) {
         KernelSharedEpollWatch *watch = &events->watches[link - 1];
-        KernelObjectId target;
-        int host;
-        if (watch_target(guest_fd_get(ep->reg->files, watch->fd), 0, &target, &host) <= 0 ||
-            !kernel_object_same(target, watch->target)) {
-            event_unlock(shared);
-            return -LINUX_ENOTSUP;
-        }
-        ++count;
+        if (resolve_shared_watch_fd(ep->reg->files, watch->fd, watch->target) >= 0) ++count;
     }
     snapshot_put_u32(out, count);
     for (uint32_t link = shared->record->watch_head; link; link = events->watches[link - 1].next) {
         const KernelSharedEpollWatch *watch = &events->watches[link - 1];
-        snapshot_put_u32(out, (uint32_t)watch->fd);
+        int fd = resolve_shared_watch_fd(ep->reg->files, watch->fd, watch->target);
+        if (fd < 0) continue;
+        snapshot_put_u32(out, (uint32_t)fd);
         snapshot_put_u32(out, watch->event.flags | (watch->exclusive ? EPOLL_EXCLUSIVE : 0));
         snapshot_put_u64(out, watch->event.data);
         snapshot_put_u8(out, watch->armed);
@@ -1087,15 +1103,15 @@ static int shared_snapshot(KernelEpoll *ep, SnapshotWriter *out) {
 }
 
 // Snapshot: the interest list, by descriptor (link puts it back once every descriptor is there).
-// A watch whose descriptor now names another file (closed and reused) cannot be put back.
 static int epoll_snapshot(void *obj, SnapshotWriter *out) {
     KernelEpoll *ep = obj;
     snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_EPOLL);
     int error = shared_snapshot(ep, out);
     if (error) return error;
     for (const EpollWatch *w = ep->watches; w; w = w->next) {
-        if (guest_fd_file(ep->reg->files, w->fd) != w->file) return -LINUX_ENOTSUP;
-        snapshot_put_u32(out, (uint32_t)w->fd);
+        int fd = resolve_local_watch_fd(ep->reg->files, w->fd, w->file);
+        if (fd < 0) continue;
+        snapshot_put_u32(out, (uint32_t)fd);
         snapshot_put_u32(out, w->event.flags | (w->exclusive ? EPOLL_EXCLUSIVE : 0));
         snapshot_put_u64(out, w->event.data);
         snapshot_put_u8(out, (uint8_t)w->armed);

@@ -80,6 +80,21 @@ void wayland_compositor_callbacks(WaylandCompositor *comp, HostDisplayCallbacks 
 // Closes every client and what the compositor holds.
 void wayland_compositor_free(WaylandCompositor *comp);
 
+struct SnapshotWriter;
+struct SnapshotReader;
+typedef struct {
+    void *ctx;
+    int (*save_conn)(void *ctx, int64_t conn, struct SnapshotWriter *out);
+    int (*save_file)(void *ctx, int64_t file, struct SnapshotWriter *out);
+    int (*restore_conn)(void *ctx, struct SnapshotReader *in, int64_t *out_conn);
+    int (*restore_file)(void *ctx, struct SnapshotReader *in, int64_t *out_file);
+} WaylandSnapshotOps;
+
+int wayland_compositor_snapshot_save(const WaylandCompositor *comp, struct SnapshotWriter *out,
+                                     const WaylandSnapshotOps *ops);
+int wayland_compositor_snapshot_restore(WaylandCompositor *comp, struct SnapshotReader *in,
+                                        const WaylandSnapshotOps *ops);
+
 #ifdef __cplusplus
 }
 #endif

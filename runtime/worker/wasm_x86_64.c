@@ -97,6 +97,7 @@
 #include "host/nommu/guest_stdio.h"
 #include "host/nommu/map_file.h"
 #include "host/nommu/mem_ops.h"
+#include "host/nommu/memory_object.h"
 #include "worker/nommu_x86_64.h"
 #include "host/nommu/host_system.h"
 #include "host/wasm/net_look.h"
@@ -164,6 +165,7 @@ struct WasmProcess {
     KernelProcess process;
     WasmSpace space;
     GuestFdTable files;
+    KernelEpollRegistry epolls;
     KernelFiles kernel_files;
     GuestSockets sockets;
     KernelFutexTable futexes; // its private futexes
@@ -1804,6 +1806,16 @@ static uint64_t wasm_snapshot_description_key(const GuestFdResource *file) {
     return (uint64_t)(uintptr_t)file->metadata;
 }
 
+static int wasm_extra_save_cb(void *host, SnapshotWriter *out) {
+    (void)host;
+    if (!worker.display) return 0;
+    snapshot_begin(out, SNAPSHOT_WAYLAND, 0);
+    int err = wayland_kernel_snapshot_save(worker.display, out);
+    if (err) snapshot_cancel(out);
+    else snapshot_end(out);
+    return err;
+}
+
 static int save_one_wasm_process(WasmProcess *self, SnapshotMemberRole role,
                                  uint64_t (*desc_key)(const GuestFdResource *), SnapshotBuffer *out_buf,
                                  char *err_msg, size_t err_cap) {
@@ -1852,6 +1864,7 @@ static int save_one_wasm_process(WasmProcess *self, SnapshotMemberRole role,
         .session_member = role,
         .description_key = desc_key,
         .compress_blocks = 1,
+        .extra_save = (role != SNAPSHOT_SESSION_PEER && worker.display) ? wasm_extra_save_cb : NULL,
     };
     snapshot_heat_static_init(&static_heat, &save, &heat_policy);
     for (KernelTask *tk = self->process.tasks; tk; tk = tk->next_task) {
@@ -1923,9 +1936,12 @@ WASM_EXPORT("vmia_snapshot_take") void *vmia_snapshot_take(uint32_t *out_size) {
     return out_buf.data;
 }
 
+typedef struct WasmSessionRestoreHost WasmSessionRestoreHost;
+
 typedef struct {
     WasmProcess *process;
     KernelSnapshotRestoredThreads threads;
+    WasmSessionRestoreHost *session_host;
 } WasmRestoreCtx;
 
 static int wasm_restore_thread_cb(KernelSnapshotRestore *restore, const KernelSnapshotThreadRecord *record,
@@ -1989,7 +2005,7 @@ static void aot_attach_restored(WasmProcess *self) {
     }
 }
 
-typedef struct {
+struct WasmSessionRestoreHost {
     WasmProcess *leader;
     const RunSpec *spec;
     const char *remap;
@@ -1997,12 +2013,41 @@ typedef struct {
     MmSpace spaces[SNAPSHOT_SESSION_LIMIT];
     WasmRestoreCtx ctxs[SNAPSHOT_SESSION_LIMIT];
     unsigned restored_count;
-} WasmSessionRestoreHost;
+    unsigned char *wayland_buf;
+    size_t wayland_size;
+};
 
 static const KernelSnapshotFileKind wasm_host_kinds[] = {
     {KERNEL_SNAPSHOT_FILE_HOST_STREAM, KERNEL_SNAPSHOT_HOST_STREAM_VERSION,
      wasm_stdio_snapshot_restore_cb, NULL},
 };
+
+static int wasm_extra_section_cb(KernelSnapshotRestore *restore, uint32_t type, uint32_t flags, SnapshotReader *in) {
+    (void)flags;
+    if (type != SNAPSHOT_WAYLAND) return 0;
+    WasmRestoreCtx *ctx = restore->host;
+    WasmSessionRestoreHost *h = ctx ? ctx->session_host : NULL;
+    if (!h || h->wayland_buf || !in->size) return 0;
+    h->wayland_buf = malloc(in->size);
+    if (!h->wayland_buf) return -LINUX_ENOMEM;
+    memcpy(h->wayland_buf, in->data, in->size);
+    h->wayland_size = in->size;
+    return 0;
+}
+
+static void wasm_after_all_cb(void *host, struct KernelSnapshotObject **shared_objects) {
+    WasmSessionRestoreHost *h = host;
+    if (!h->wayland_buf || !h->wayland_size) return;
+    if (!worker.display) (void)start_display(h->leader);
+    if (worker.display) {
+        SnapshotReader wr = {.data = h->wayland_buf, .size = h->wayland_size};
+        int werr = wayland_kernel_snapshot_restore(worker.display, &h->leader->kernel_files, shared_objects, &wr);
+        if (werr) fprintf(stderr, "vmia: wayland restore warning (%d)\n", werr);
+    }
+    free(h->wayland_buf);
+    h->wayland_buf = NULL;
+    h->wayland_size = 0;
+}
 
 static int wasm_prepare_member_cb(void *host, unsigned index, uint32_t pid, int is_leader,
                                   const SnapshotSource *parent_source, uint64_t member_offset,
@@ -2051,13 +2096,15 @@ static int wasm_prepare_member_cb(void *host, unsigned index, uint32_t pid, int 
             (void)snapshot_lazy_set_primary_ref(lazy, worker.lazy_primary_url, worker.lazy_primary_etag);
     }
 
+    wasm_events_registry_init(&proc->epolls, &proc->files);
     h->procs[index] = proc;
     h->spaces[index] = wasm_space_view(&proc->space);
-    h->ctxs[index] = (WasmRestoreCtx){.process = proc};
+    h->ctxs[index] = (WasmRestoreCtx){.process = proc, .session_host = h};
     *restore_out = (KernelSnapshotRestore){
         .process = &proc->process,
         .memory = &h->spaces[index],
         .files = &proc->kernel_files,
+        .epolls = &proc->epolls,
         .host_cpu = &worker.cpu,
         .translator = &x86_isa_translator,
         .host_kinds = wasm_host_kinds,
@@ -2068,6 +2115,7 @@ static int wasm_prepare_member_cb(void *host, unsigned index, uint32_t pid, int 
         .open_base_source = wasm_open_base_source,
         .lazy = lazy,
         .head_read_cap = worker.lazy_head_cap,
+        .extra_section = wasm_extra_section_cb,
     };
     return 0;
 }
@@ -2146,6 +2194,7 @@ static int restore_wasm_snapshot(WasmProcess *self, const RunSpec *spec) {
     const KernelSnapshotSessionRestoreOps ops = {
         .prepare_member = wasm_prepare_member_cb,
         .finish_member = wasm_finish_member_cb,
+        .after_all = wasm_after_all_cb,
     };
     int err = kernel_snapshot_session_restore(snap_source, &ops, h, err_msg, sizeof(err_msg));
     if (!err) {
@@ -2157,12 +2206,35 @@ static int restore_wasm_snapshot(WasmProcess *self, const RunSpec *spec) {
             }
         }
     }
+    free(h->wayland_buf);
     free(h);
     free(remap);
     if (err) {
         fprintf(stderr, "vmia: restore failed (%d): %s\n", err, err_msg[0] ? err_msg : "error");
         return INSTANCE_FAILED;
     }
+    return 0;
+}
+
+static int wasm_hold_handle(Instance *instance, int64_t handle, int64_t *id) {
+    (void)instance;
+    if (!handle || !id) return -LINUX_EBADF;
+    wasm_object_hold(wasm_object(handle));
+    *id = handle;
+    return 0;
+}
+
+static int wasm_fetch_handle(Instance *instance, int64_t id, int flags, int64_t *handle) {
+    (void)instance, (void)flags;
+    if (!id || !handle) return -LINUX_EBADF;
+    wasm_object_open(wasm_object(id));
+    *handle = id;
+    return 0;
+}
+
+static int wasm_release_handle(Instance *instance, int64_t id) {
+    (void)instance;
+    if (id) wasm_object_give(wasm_object(id));
     return 0;
 }
 
@@ -2192,6 +2264,9 @@ int instance_start(const RunSpec *spec) {
     if (!worker.shared) return fail("no memory for the instance");
     if (kernel_local_instance_init(&worker.instance, worker.shared, 1, &table_host, kernel_wake_host(), NULL))
         return fail("cannot make the instance");
+    worker.instance.instance.hold_handle = wasm_hold_handle;
+    worker.instance.instance.fetch_handle = wasm_fetch_handle;
+    worker.instance.instance.release_handle = wasm_release_handle;
     const char *egress_error = configure_egress();
     if (egress_error) {
         fprintf(stderr, "vmia: --egress or --dns: %s\n", egress_error);

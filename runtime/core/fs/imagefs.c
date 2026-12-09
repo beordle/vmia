@@ -403,10 +403,25 @@ static int source_describe_file(void *instance, const GuestFdResource *resource,
 
 // An image is read-only: its digest says which one it is, and a restore needs the same one there.
 static int source_snapshot(void *instance, KernelFsSnapshot *out) {
-    const KernelImageFs *fs = instance;
+    KernelImageFs *fs = instance;
+    strcpy(out->kind, "imagefs");
+    if (fs->has_snapshot_identity) {
+        memcpy(out->identity, fs->snapshot_identity, sizeof(fs->snapshot_identity));
+        return 0;
+    }
     unsigned char digest[SHA256_DIGEST_BYTES];
     if (fs->source.bytes) {
         sha256(fs->source.bytes, fs->size, digest);
+    } else if (fs->size > (16u << 20) && fs->bytes) {
+        // Lazy/streaming large pack (e.g. 1.9 GiB HTTP Range): hash size + in-memory header/index/pool
+        // instead of fetching gigabytes of cold payloads.
+        uint64_t pool_end = le64(fs->bytes + 16);
+        uint64_t sz = fs->size;
+        Sha256 hash;
+        sha256_init(&hash);
+        sha256_update(&hash, &sz, sizeof(sz));
+        sha256_update(&hash, fs->bytes, (size_t)(pool_end <= fs->size ? pool_end : fs->size));
+        sha256_final(&hash, digest);
     } else {
         Sha256 hash;
         sha256_init(&hash);
@@ -420,8 +435,9 @@ static int source_snapshot(void *instance, KernelFsSnapshot *out) {
         }
         sha256_final(&hash, digest);
     }
-    strcpy(out->kind, "imagefs");
-    for (size_t i = 0; i < sizeof(digest); ++i) snprintf(out->identity + 2 * i, 3, "%02x", digest[i]);
+    for (size_t i = 0; i < sizeof(digest); ++i) snprintf(fs->snapshot_identity + 2 * i, 3, "%02x", digest[i]);
+    fs->has_snapshot_identity = 1;
+    memcpy(out->identity, fs->snapshot_identity, sizeof(fs->snapshot_identity));
     return 0;
 }
 

@@ -25,4 +25,12 @@ WaylandCompositor *wayland_kernel_compositor(WaylandKernel *self);
 int wayland_kernel_dispatch(WaylandKernel *self, int *moved);
 void wayland_kernel_destroy(WaylandKernel *self);
 
+struct KernelSnapshotObject;
+struct SnapshotWriter;
+struct SnapshotReader;
+int wayland_kernel_snapshot_save(WaylandKernel *self, struct SnapshotWriter *out);
+int wayland_kernel_snapshot_restore(WaylandKernel *self, const struct KernelFiles *files,
+                                    struct KernelSnapshotObject **shared_objects,
+                                    struct SnapshotReader *in);
+
 #endif
