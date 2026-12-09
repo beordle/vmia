@@ -43,6 +43,7 @@ enum {
     INODE_HOST_SECRET_DIR = 4,
     INODE_SYMLINK_TO_SECRET = 5,
     INODE_SYMLINK_TO_SECRET_DIR = 6,
+    INODE_RO_DIR = 7,
     MAX_INODES = 8,
 
     MAX_WORKER_FDS = 6,
@@ -58,6 +59,7 @@ enum {
     OP_FSTATAT = 7,
 
     O_NOFOLLOW_BIT = 1,
+    O_WRITE_BIT = 2,
     AT_SYMLINK_NOFOLLOW_BIT = 1,
     AT_SYMLINK_FOLLOW_BIT = 2,
 };
@@ -66,6 +68,7 @@ typedef struct {
     int exists;
     int is_dir;
     int is_secret;       // 1 = outside mounted root (host secret!)
+    int is_readonly;     // 1 = inside a :ro mount (immutable to worker!)
     int is_symlink;
     int symlink_target;  // target inode if is_symlink == 1
     int parent_inode;    // ".." target in host VFS
@@ -82,6 +85,7 @@ static Inode vfs_inodes[MAX_INODES];
 static DirEntry vfs_entries[MAX_ENTRIES];
 static int worker_fds[MAX_WORKER_FDS];     // fd -> inode (-1 = closed)
 static int broker_dirs[MAX_BROKER_DIRS];   // handle -> inode (-1 = empty)
+static int broker_dir_ro[MAX_BROKER_DIRS]; // handle -> 1 if :ro mount
 
 static int valid_component(const char *s, size_t len) {
     if (!len || len >= 6) return 0;
@@ -163,11 +167,15 @@ static void broker_step(void) {
         if (!valid_component(n1, l1)) return;
         n1[l1] = '\0';
         int dir_ino = worker_fds[wfd1_idx];
+        int wants_write = (req_flags & O_WRITE_BIT) != 0;
+        if (wants_write && vfs_inodes[dir_ino].is_readonly) return; // -EROFS
         // Broker forces O_NOFOLLOW on all non-"." names!
         int follow = (l1 == 1 && n1[0] == '.') ? 0 : !(req_flags | O_NOFOLLOW_BIT);
         int res = host_vfs_lookup(dir_ino, n1, follow);
         if (res >= 0) {
             __CPROVER_assert(!vfs_inodes[res].is_secret, "openat must NEVER open a host secret");
+            if (wants_write)
+                __CPROVER_assert(!vfs_inodes[dir_ino].is_readonly, "openat must NEVER write inside a :ro mount");
             for (int i = 0; i < MAX_WORKER_FDS; ++i) {
                 if (worker_fds[i] < 0) {
                     worker_fds[i] = res;
@@ -182,6 +190,7 @@ static void broker_step(void) {
         for (int i = 1; i < MAX_BROKER_DIRS; ++i) {
             if (broker_dirs[i] < 0) {
                 broker_dirs[i] = ino;
+                broker_dir_ro[i] = vfs_inodes[ino].is_readonly;
                 break;
             }
         }
@@ -189,6 +198,7 @@ static void broker_step(void) {
         if (h1 <= 0 || h1 >= MAX_BROKER_DIRS || broker_dirs[h1] < 0) return;
         if (h2 <= 0 || h2 >= MAX_BROKER_DIRS || broker_dirs[h2] < 0) return;
         if (!valid_component(n1, l1) || !valid_component(n2, l2)) return;
+        if (broker_dir_ro[h2]) return; // -EROFS
         n1[l1] = '\0';
         n2[l2] = '\0';
         // Hardened broker forces flags = 0 (NEVER AT_SYMLINK_FOLLOW!)
@@ -196,6 +206,7 @@ static void broker_step(void) {
         int src = host_vfs_lookup(broker_dirs[h1], n1, follow);
         if (src >= 0 && !vfs_inodes[src].is_dir) {
             __CPROVER_assert(!vfs_inodes[src].is_secret, "linkat must NEVER hardlink a host secret");
+            __CPROVER_assert(!vfs_inodes[broker_dirs[h2]].is_readonly, "linkat must NEVER mutate a :ro mount");
             for (int i = 0; i < MAX_ENTRIES; ++i) {
                 if (!vfs_entries[i].used) {
                     vfs_entries[i].used = 1;
@@ -209,7 +220,9 @@ static void broker_step(void) {
     } else if (op == OP_SYMLINKAT) {
         if (h1 <= 0 || h1 >= MAX_BROKER_DIRS || broker_dirs[h1] < 0) return;
         if (!valid_component(n1, l1)) return;
+        if (broker_dir_ro[h1]) return; // -EROFS
         n1[l1] = '\0';
+        __CPROVER_assert(!vfs_inodes[broker_dirs[h1]].is_readonly, "symlinkat must NEVER mutate a :ro mount");
         // Even if malicious worker creates a symlink pointing directly to HOST_SECRET_FILE
         for (int i = 0; i < MAX_ENTRIES; ++i) {
             if (!vfs_entries[i].used) {
@@ -232,7 +245,9 @@ static void broker_step(void) {
     } else if (op == OP_UNLINKAT) {
         if (h1 <= 0 || h1 >= MAX_BROKER_DIRS || broker_dirs[h1] < 0) return;
         if (!valid_component(n1, l1)) return;
+        if (broker_dir_ro[h1]) return; // -EROFS
         n1[l1] = '\0';
+        __CPROVER_assert(!vfs_inodes[broker_dirs[h1]].is_readonly, "unlinkat must NEVER mutate a :ro mount");
         int res = host_vfs_lookup(broker_dirs[h1], n1, 0);
         if (res >= 0) {
             __CPROVER_assert(!vfs_inodes[res].is_secret, "unlinkat must NEVER delete a host secret");
@@ -249,6 +264,7 @@ int main(void) {
     vfs_inodes[INODE_HOST_SECRET_DIR] = (Inode){.exists = 1, .is_dir = 1, .is_secret = 1, .parent_inode = INODE_HOST_SECRET_DIR};
     vfs_inodes[INODE_SYMLINK_TO_SECRET] = (Inode){.exists = 1, .is_symlink = 1, .symlink_target = INODE_HOST_SECRET_FILE};
     vfs_inodes[INODE_SYMLINK_TO_SECRET_DIR] = (Inode){.exists = 1, .is_symlink = 1, .symlink_target = INODE_HOST_SECRET_DIR};
+    vfs_inodes[INODE_RO_DIR] = (Inode){.exists = 1, .is_dir = 1, .is_secret = 0, .is_readonly = 1, .parent_inode = INODE_HOST_SECRET_DIR};
 
     vfs_entries[0] = (DirEntry){.used = 1, .dir_inode = INODE_ROOT, .name = "a", .target_inode = INODE_FILE_A};
     vfs_entries[1] = (DirEntry){.used = 1, .dir_inode = INODE_ROOT, .name = "sub", .target_inode = INODE_SUBDIR};
@@ -256,8 +272,12 @@ int main(void) {
     vfs_entries[3] = (DirEntry){.used = 1, .dir_inode = INODE_ROOT, .name = "ed", .target_inode = INODE_SYMLINK_TO_SECRET_DIR};
 
     for (int i = 0; i < MAX_WORKER_FDS; ++i) worker_fds[i] = -1;
-    for (int i = 0; i < MAX_BROKER_DIRS; ++i) broker_dirs[i] = -1;
-    worker_fds[0] = INODE_ROOT; // pre-opened mount root before worker cage lockdown
+    for (int i = 0; i < MAX_BROKER_DIRS; ++i) {
+        broker_dirs[i] = -1;
+        broker_dir_ro[i] = 1;
+    }
+    worker_fds[0] = INODE_ROOT;   // writable mount root
+    worker_fds[1] = INODE_RO_DIR; // :ro mount root
 
     assert_inductive_confinement();
 

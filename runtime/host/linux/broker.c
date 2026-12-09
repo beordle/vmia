@@ -318,9 +318,17 @@ static struct {
     BioShm *shm;                  // MAP_SHARED metadata channel between broker and all workers
     // Broker-side dir_handle table (1..BIO_DIR_TABLE_CAP-1), deduplicated by (dev, ino).
     _Atomic int dir_fds[BIO_DIR_TABLE_CAP];
+    _Atomic uint8_t dir_ro[BIO_DIR_TABLE_CAP];
     dev_t dir_dev[BIO_DIR_TABLE_CAP];
     ino_t dir_ino[BIO_DIR_TABLE_CAP];
     uint32_t dir_count;
+    // Broker-side canonical mount policy (populated before fork; immutable to workers).
+    struct {
+        char path[4096];
+        size_t len;
+        int read_only;
+    } mounts[64];
+    size_t mount_count;
     // Worker-side direct-mapped dir_fd -> dir_handle cache (handle == 0 means empty).
     struct {
         int fd;
@@ -335,6 +343,50 @@ void linux_broker_forget_dir(int dir_fd) {
     if (dir_fd < 0) return;
     unsigned idx = (unsigned)dir_fd & 255u;
     if (broker.wdirs[idx].handle && broker.wdirs[idx].fd == dir_fd) broker.wdirs[idx].handle = 0;
+}
+
+void linux_broker_add_mount(const char *host_path, int read_only) {
+    if (!host_path || !*host_path || broker.mount_count >= 64) return;
+    char resolved[4096];
+    if (!realpath(host_path, resolved)) return;
+    size_t len = strlen(resolved);
+    while (len > 1 && resolved[len - 1] == '/') resolved[--len] = '\0';
+    memcpy(broker.mounts[broker.mount_count].path, resolved, len + 1);
+    broker.mounts[broker.mount_count].len = len;
+    broker.mounts[broker.mount_count].read_only = read_only ? 1 : 0;
+    broker.mount_count++;
+}
+
+static int bio_path_is_readonly(const char *path) {
+    if (!broker.mount_count) return 0;
+    size_t best_len = 0;
+    int best_ro = 1; // fail-closed if path matches no configured mount
+    for (size_t i = 0; i < broker.mount_count; ++i) {
+        size_t mlen = broker.mounts[i].len;
+        const char *mpath = broker.mounts[i].path;
+        int match = (mlen == 1 && mpath[0] == '/') ||
+                    (strncmp(path, mpath, mlen) == 0 && (path[mlen] == '\0' || path[mlen] == '/'));
+        if (match && mlen >= best_len) {
+            best_len = mlen;
+            best_ro = broker.mounts[i].read_only;
+        }
+    }
+    return best_ro;
+}
+
+static int bio_fd_is_readonly(int fd) {
+    if (!broker.mount_count) return 0;
+    char link[32], path[4096];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, path, sizeof(path) - 1);
+    if (n <= 0) return 1; // fail-closed
+    path[n] = '\0';
+    return bio_path_is_readonly(path);
+}
+
+static int bio_dir_handle_is_readonly(int32_t handle) {
+    if (handle <= 0 || handle >= BIO_DIR_TABLE_CAP) return 1;
+    return atomic_load_explicit(&broker.dir_ro[handle], memory_order_acquire) != 0;
 }
 
 static inline void bio_cpu_pause(void) {
@@ -763,8 +815,13 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     case BIO_OPENAT: {
         int fl = req.arg1 | O_CLOEXEC;
         if (!(req.len1 == 1 && n1[0] == '.')) fl |= O_NOFOLLOW;
-        out_fd = openat(fds[1], n1, fl, (mode_t)(req.arg2 & 07777));
-        if (out_fd < 0) err = -errno;
+        int wants_write = (fl & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
+        if (wants_write && bio_fd_is_readonly(fds[1])) {
+            err = -LINUX_EROFS;
+        } else {
+            out_fd = openat(fds[1], n1, fl, (mode_t)(req.arg2 & 07777));
+            if (out_fd < 0) err = -errno;
+        }
         break;
     }
     case BIO_FSTATAT: {
@@ -784,22 +841,28 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
         break;
     }
     case BIO_MKDIRAT:
-        if (mkdirat(fds[1], n1, (mode_t)(req.arg2 & 07777))) err = -errno;
+        if (bio_fd_is_readonly(fds[1])) err = -LINUX_EROFS;
+        else if (mkdirat(fds[1], n1, (mode_t)(req.arg2 & 07777))) err = -errno;
         break;
     case BIO_MKNODAT:
-        if (!S_ISFIFO(req.arg2) && !S_ISSOCK(req.arg2)) err = -LINUX_EPERM;
+        if (bio_fd_is_readonly(fds[1])) err = -LINUX_EROFS;
+        else if (!S_ISFIFO(req.arg2) && !S_ISSOCK(req.arg2)) err = -LINUX_EPERM;
         else if (mknodat(fds[1], n1, (mode_t)req.arg2, 0)) err = -errno;
         break;
     case BIO_UNLINKAT:
-        if (unlinkat(fds[1], n1, req.arg1 & AT_REMOVEDIR)) err = -errno;
+        if (bio_fd_is_readonly(fds[1])) err = -LINUX_EROFS;
+        else if (unlinkat(fds[1], n1, req.arg1 & AT_REMOVEDIR)) err = -errno;
         break;
     case BIO_FCHMODAT:
-        if (fchmodat(fds[1], n1, (mode_t)(req.arg2 & 07777), 0)) err = -errno;
+        if (bio_fd_is_readonly(fds[1])) err = -LINUX_EROFS;
+        else if (fchmodat(fds[1], n1, (mode_t)(req.arg2 & 07777), 0)) err = -errno;
         break;
     case BIO_UTIMENSAT: {
         struct timespec ts[2];
         if (req.len2 != sizeof(ts)) {
             err = -LINUX_EINVAL;
+        } else if (bio_fd_is_readonly(fds[1])) {
+            err = -LINUX_EROFS;
         } else {
             memcpy(ts, d2, sizeof(ts));
             if (utimensat(fds[1], n1, ts, AT_SYMLINK_NOFOLLOW)) err = -errno;
@@ -810,6 +873,8 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
         char target[4097];
         if (!req.len2 || req.len2 >= sizeof(target)) {
             err = -LINUX_EINVAL;
+        } else if (bio_fd_is_readonly(fds[1])) {
+            err = -LINUX_EROFS;
         } else {
             memcpy(target, d2, req.len2);
             target[req.len2] = '\0';
@@ -821,6 +886,8 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     case BIO_RENAMEAT2:
         if (count < 3 || !valid_component((const char *)d2, req.len2)) {
             err = -LINUX_EACCES;
+        } else if (bio_fd_is_readonly(fds[1]) || bio_fd_is_readonly(fds[2])) {
+            err = -LINUX_EROFS;
         } else {
             memcpy(n2, d2, req.len2);
             n2[req.len2] = '\0';
@@ -839,6 +906,8 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     case BIO_LINKAT:
         if (count < 3 || !valid_component((const char *)d2, req.len2)) {
             err = -LINUX_EACCES;
+        } else if (bio_fd_is_readonly(fds[2])) {
+            err = -LINUX_EROFS;
         } else {
             memcpy(n2, d2, req.len2);
             n2[req.len2] = '\0';
@@ -903,6 +972,7 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
             uint32_t idx = broker.dir_count + 1;
             broker.dir_dev[idx] = st.st_dev;
             broker.dir_ino[idx] = st.st_ino;
+            atomic_store_explicit(&broker.dir_ro[idx], (uint8_t)bio_fd_is_readonly(dup_fd), memory_order_release);
             atomic_store_explicit(&broker.dir_fds[idx], dup_fd, memory_order_release);
             broker.dir_count = idx;
             found = (int32_t)idx;
@@ -968,21 +1038,27 @@ static void serve_shm_slot(BioShmSlot *slot) {
         break;
     }
     case BIO_MKDIRAT:
-        if (mkdirat(fd1, n1, (mode_t)(req.arg2 & 07777))) err = -errno;
+        if (bio_dir_handle_is_readonly(req.dir1)) err = -LINUX_EROFS;
+        else if (mkdirat(fd1, n1, (mode_t)(req.arg2 & 07777))) err = -errno;
         break;
     case BIO_MKNODAT:
-        if (!S_ISFIFO(req.arg2) && !S_ISSOCK(req.arg2)) err = -LINUX_EPERM;
+        if (bio_dir_handle_is_readonly(req.dir1)) err = -LINUX_EROFS;
+        else if (!S_ISFIFO(req.arg2) && !S_ISSOCK(req.arg2)) err = -LINUX_EPERM;
         else if (mknodat(fd1, n1, (mode_t)req.arg2, 0)) err = -errno;
         break;
     case BIO_UNLINKAT:
-        if (unlinkat(fd1, n1, req.arg1 & AT_REMOVEDIR)) err = -errno;
+        if (bio_dir_handle_is_readonly(req.dir1)) err = -LINUX_EROFS;
+        else if (unlinkat(fd1, n1, req.arg1 & AT_REMOVEDIR)) err = -errno;
         break;
     case BIO_FCHMODAT:
-        if (fchmodat(fd1, n1, (mode_t)(req.arg2 & 07777), 0)) err = -errno;
+        if (bio_dir_handle_is_readonly(req.dir1)) err = -LINUX_EROFS;
+        else if (fchmodat(fd1, n1, (mode_t)(req.arg2 & 07777), 0)) err = -errno;
         break;
     case BIO_UTIMENSAT:
         if (req.len2 != sizeof(struct timespec) * 2) {
             err = -LINUX_EINVAL;
+        } else if (bio_dir_handle_is_readonly(req.dir1)) {
+            err = -LINUX_EROFS;
         } else {
             struct timespec ts[2];
             memcpy(ts, d2, sizeof(ts));
@@ -993,6 +1069,8 @@ static void serve_shm_slot(BioShmSlot *slot) {
         char target[4096];
         if (!req.len2 || req.len2 >= sizeof(target)) {
             err = -LINUX_EINVAL;
+        } else if (bio_dir_handle_is_readonly(req.dir1)) {
+            err = -LINUX_EROFS;
         } else {
             memcpy(target, d2, req.len2);
             target[req.len2] = '\0';
@@ -1005,6 +1083,8 @@ static void serve_shm_slot(BioShmSlot *slot) {
         int fd2 = bio_lookup_dir_fd(req.dir2);
         if (fd2 < 0 || !valid_component((const char *)d2, req.len2)) {
             err = -LINUX_EACCES;
+        } else if (bio_dir_handle_is_readonly(req.dir1) || bio_dir_handle_is_readonly(req.dir2)) {
+            err = -LINUX_EROFS;
         } else {
             memcpy(n2, d2, req.len2);
             n2[req.len2] = '\0';
@@ -1025,6 +1105,8 @@ static void serve_shm_slot(BioShmSlot *slot) {
         int fd2 = bio_lookup_dir_fd(req.dir2);
         if (fd2 < 0 || !valid_component((const char *)d2, req.len2)) {
             err = -LINUX_EACCES;
+        } else if (bio_dir_handle_is_readonly(req.dir2)) {
+            err = -LINUX_EROFS;
         } else {
             memcpy(n2, d2, req.len2);
             n2[req.len2] = '\0';
