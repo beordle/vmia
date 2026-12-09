@@ -41,8 +41,10 @@ enum {
     X32_SYSCALL_BIT = 0x40000000u,
 
     SECCOMP_RET_KILL_PROCESS = 0x80000000u,
+    SECCOMP_RET_TRAP = 0x00030000u,
     SECCOMP_RET_ERRNO = 0x00050000u,
     SECCOMP_RET_ALLOW = 0x7fff0000u,
+    MM_ARENA_END_HI = 0x00000008u, // (MM_ARENA_END >> 32)
     LINUX_ENOSYS = 38u,
     LINUX_EACCES = 13u,
     LINUX_EPERM = 1u,
@@ -308,6 +310,8 @@ static uint32_t run_bpf_vm(const struct sock_filter *prog, size_t len, const str
         if (insn.code == (BPF_LD | BPF_W | BPF_ABS)) {
             if (insn.k == offsetof(struct seccomp_data, nr)) A = (uint32_t)data->nr;
             else if (insn.k == offsetof(struct seccomp_data, arch)) A = data->arch;
+            else if (insn.k == offsetof(struct seccomp_data, instruction_pointer) + 4)
+                A = (uint32_t)(data->instruction_pointer >> 32);
             else if (insn.k == offsetof(struct seccomp_data, args[0])) A = (uint32_t)data->args[0];
             else if (insn.k == offsetof(struct seccomp_data, args[1])) A = (uint32_t)data->args[1];
             else if (insn.k == offsetof(struct seccomp_data, args[2])) A = (uint32_t)data->args[2];
@@ -467,22 +471,67 @@ int main(void) {
         __CPROVER_assert(ret == SECCOMP_RET_KILL_PROCESS, "critical escape/path/socket/fd-theft/fchmod syscall MUST KILL");
     }
 
-    // 5. Verify 0-IPC linux_syscall_filter_deny_inet() over ALL (nr, arg0) pairs
-    struct sock_filter deny_inet[] = {
-        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_socket, 0, 4),
-        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 2 /* AF_INET */, 1, 0),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 10 /* AF_INET6 */, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | LINUX_EACCES),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-    };
-    uint32_t d_nr = nondet_u32();
-    uint64_t d_arg0 = nondet_u64();
-    struct seccomp_data net_data = {.nr = (int)d_nr, .arch = AUDIT_ARCH_X86_64, .args = {d_arg0}};
-    uint32_t net_ret = run_bpf_vm(deny_inet, sizeof(deny_inet) / sizeof(deny_inet[0]), &net_data);
-    int is_inet_sock = (d_nr == NR_socket) && (((uint32_t)d_arg0 == 2u) || ((uint32_t)d_arg0 == 10u));
-    __CPROVER_assert(net_ret == (is_inet_sock ? (SECCOMP_RET_ERRNO | LINUX_EACCES) : SECCOMP_RET_ALLOW),
-                     "deny_inet BPF must reject AF_INET/AF_INET6 socket with EACCES and allow all else");
+    // 5. Verify Linux 5.13+ linux_syscall_filter_harden_landlock_worker(deny_inet) with shadow-hybrid
+    //    over ALL (nr, rip, arg0, arg1, arg2, deny_inet) combinations!
+    int deny_inet = nondet_u32() & 1u;
+    struct sock_filter ll[64];
+    size_t ln = 0;
+    ll[ln++] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer) + 4);
+    ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, MM_ARENA_END_HI, 1, 0);
+    ll[ln++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+    ll[ln++] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_pidfd_getfd, 0, 1);
+    ll[ln++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+    ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_pidfd_send_signal, 0, 1);
+    ll[ln++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+    ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_tkill, 0, 1);
+    ll[ln++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+    ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_seccomp, 0, 1);
+    ll[ln++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+    ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_sync, 0, 1);
+    ll[ln++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+    ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_kill, 0, 5);
+    ll[ln++] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1]));
+    ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0u, 2, 0);
+    ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 17u, 1, 0);
+    ll[ln++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | LINUX_EPERM);
+    ll[ln++] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_tgkill, 0, 4);
+    ll[ln++] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2]));
+    ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 17u, 1, 0);
+    ll[ln++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | LINUX_EPERM);
+    ll[ln++] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_rt_tgsigqueueinfo, 0, 4);
+    ll[ln++] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2]));
+    ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 28u, 1, 0);
+    ll[ln++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | LINUX_EPERM);
+    ll[ln++] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    if (deny_inet) {
+        ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_socket, 0, 4);
+        ll[ln++] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+        ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 2u, 1, 0);
+        ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 10u, 0, 1);
+        ll[ln++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | LINUX_EACCES);
+    }
+    ll[ln++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+
+    uint32_t l_nr = nondet_u32();
+    uint64_t l_rip = nondet_u64();
+    uint64_t l_a0 = nondet_u64(), l_a1 = nondet_u64(), l_a2 = nondet_u64();
+    struct seccomp_data l_data = {
+        .nr = (int)l_nr, .arch = AUDIT_ARCH_X86_64, .instruction_pointer = l_rip, .args = {l_a0, l_a1, l_a2}};
+    uint32_t l_ret = run_bpf_vm(ll, ln, &l_data);
+    int l_guest_trap = ((uint32_t)(l_rip >> 32)) < MM_ARENA_END_HI;
+    int l_kill = (l_nr == NR_pidfd_getfd || l_nr == NR_pidfd_send_signal || l_nr == NR_tkill || l_nr == NR_seccomp ||
+                  l_nr == NR_sync);
+    int l_eperm = (l_nr == NR_kill && (uint32_t)l_a1 != 0u && (uint32_t)l_a1 != 17u) ||
+                  (l_nr == NR_tgkill && (uint32_t)l_a2 != 17u) ||
+                  (l_nr == NR_rt_tgsigqueueinfo && (uint32_t)l_a2 != 28u);
+    int l_eacces = deny_inet && (l_nr == NR_socket) && (((uint32_t)l_a0 == 2u) || ((uint32_t)l_a0 == 10u));
+    if (l_guest_trap) __CPROVER_assert(l_ret == SECCOMP_RET_TRAP, "guest RIP<MM_ARENA_END MUST TRAP");
+    else if (l_kill) __CPROVER_assert(l_ret == SECCOMP_RET_KILL_PROCESS, "Landlock worker broker-only syscalls MUST KILL");
+    else if (l_eperm) __CPROVER_assert(l_ret == (SECCOMP_RET_ERRNO | LINUX_EPERM), "Landlock worker fatal signals MUST EPERM");
+    else if (l_eacces) __CPROVER_assert(l_ret == (SECCOMP_RET_ERRNO | LINUX_EACCES), "Landlock worker deny_inet MUST EACCES");
+    else __CPROVER_assert(l_ret == SECCOMP_RET_ALLOW, "Landlock worker permitted syscalls MUST ALLOW");
     return 0;
 }
