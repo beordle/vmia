@@ -125,6 +125,7 @@ typedef struct {
 
 typedef struct {
     _Atomic uint32_t lock;
+    uint32_t slots_used; // high-water mark + 1 of slots[][index] touched
     KernelBrokerSocket slots[2][KERNEL_OBJECTS];
 } KernelBrokerSockets;
 

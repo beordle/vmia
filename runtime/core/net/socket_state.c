@@ -5,6 +5,7 @@
 #include "core/net/dialer.h"
 #include "core/net/inet_local.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 static uint64_t udp_destination(KernelObjectId id) {
@@ -16,6 +17,7 @@ void kernel_socket_state_init(Instance *instance, KernelObjectId id, const Kerne
     kernel_ptable_lock_word(instance->processes, &table->udp_lock);
     table->records[id.index] = *initial;
     table->ingress[id.index] = (KernelUdpIngress){.description = id};
+    if (table->used <= id.index) table->used = id.index + 1u;
     kernel_ptable_unlock_word(&table->udp_lock);
 }
 
@@ -156,8 +158,11 @@ int kernel_udp_pending(Instance *instance, KernelObjectId id) {
 void kernel_udp_reap(Instance *instance) {
     KernelSharedSockets *table = instance->inet_sockets;
     if (!table) return;
-    uint8_t notified[KERNEL_OBJECTS] = {0};
     kernel_ptable_lock_word(instance->processes, &table->udp_lock);
+    uint32_t limit = table->used;
+    uint8_t inline_notified[256];
+    uint8_t *notified = limit <= sizeof(inline_notified) ? inline_notified : calloc(limit, sizeof(*notified));
+    if (notified == inline_notified) memset(inline_notified, 0, limit);
     for (unsigned slot = 0; slot < table->dns_used; ++slot) {
         KernelUdpDatagram *packet = &table->dns[slot];
         uint64_t destination = atomic_load_explicit(&packet->destination, memory_order_acquire);
@@ -166,14 +171,15 @@ void kernel_udp_reap(Instance *instance) {
         if (!kernel_object_same(table->ingress[id.index].description, id) ||
             !kernel_object_live(instance->objects, id))
             atomic_store(&packet->destination, 0);
-        else notified[id.index] = 1;
+        else if (notified && id.index < limit) notified[id.index] = 1;
     }
-    for (unsigned index = 1; index < KERNEL_OBJECTS; ++index) {
+    for (uint32_t index = 1; index < limit; ++index) {
         KernelUdpIngress *ingress = &table->ingress[index];
-        if (!notified[index] && ingress->description.generation && atomic_load(&table->records[index].lo) &&
+        uint8_t has_input = notified ? notified[index] : 0;
+        if (!has_input && ingress->description.generation && atomic_load(&table->records[index].lo) &&
             kernel_object_live(instance->objects, ingress->description))
-            notified[index] = endpoint_pending(instance, ingress->description);
-        if (notified[index]) {
+            has_input = (uint8_t)endpoint_pending(instance, ingress->description);
+        if (has_input) {
             // The process may have exited after queuing a datagram but before publishing readiness.
             udp_publish_input(instance, ingress->description, 1);
             kernel_wake_notify(instance->wake, &table->records[index].changed, GUEST_EVENT_IN);
@@ -184,6 +190,7 @@ void kernel_udp_reap(Instance *instance) {
     }
     dns_trim(table);
     kernel_ptable_unlock_word(&table->udp_lock);
+    if (notified && notified != inline_notified) free(notified);
 }
 
 void kernel_listener_queued(Instance *instance, KernelObjectId listener) {

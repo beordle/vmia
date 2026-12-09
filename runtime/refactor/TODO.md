@@ -38,7 +38,3 @@
 ## 6. 性能
 
 - 建进程是最慢的：fork 约为原生的 10 倍，fork+exec 约 20 倍（AGENTS.md "Known sharp edges"）。shell 密集场景下最明显，优化需用 `tests/perf/` 交替跑出与原生的比值。
-
-## 7. 没合进 main 的分支
-
-- `runtime/refactor/handoff/` 仅剩两份非代码文档/截图存档（`fexcore-cross-arch/`、`qqmusic-wine-evidence/`）；其余代码分支（`wasm-core-layout/`、`timers-wip/`、`shadow-block-buckets/`）均已合入或被 `main` 取代并清理。

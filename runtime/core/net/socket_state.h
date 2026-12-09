@@ -131,6 +131,7 @@ typedef struct {
 typedef struct {
     _Atomic uint32_t udp_lock;
     uint64_t udp_sequence;
+    uint32_t used; // high-water mark + 1 of records[]/ingress[] indices touched
     uint16_t dns_used;
     KernelSocketState records[KERNEL_OBJECTS];
     KernelUdpIngress ingress[KERNEL_OBJECTS];
