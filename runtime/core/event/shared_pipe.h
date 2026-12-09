@@ -4,8 +4,10 @@
 #include "core/event/pipe.h"
 #include "core/event/wake.h"
 #include "core/instance/instance_limits.h"
+#include "core/instance/slot_pool.h"
 
 enum {
+    KERNEL_PIPE_MIN_CAPACITY = 2u * KERNEL_PIPE_BUF,
     KERNEL_PIPE_PAGES = KERNEL_PIPE_MAX_CAPACITY / KERNEL_PIPE_BUF,
     KERNEL_PIPE_POOL_PAGES = HOST_PIPE_POOL_BYTES / KERNEL_PIPE_BUF, // the host's (instance_limits.h)
 };
@@ -69,7 +71,6 @@ typedef struct {
 
 typedef struct {
     _Atomic uint32_t lock;
-    uint32_t ends_used;
     uint32_t reserved_pages;
     uint32_t committed_bytes;
     uint64_t occupied[KERNEL_PIPE_POOL_PAGES / 64];
@@ -78,7 +79,9 @@ typedef struct {
     // mount (core/fs/hostfs.h): the others' hostfs look at the mount's root again.
     _Atomic uint32_t host_markers;
     KernelWakePoint changed;
-    KernelSharedFifoEnd ends[KERNEL_OBJECTS];
+    KERNEL_SLOT_POOL_STORAGE(end_pool, KERNEL_PIPE_ENDS);
+    KERNEL_SLOT_POOL_STORAGE(pipe_pool, KERNEL_INSTANCE_FIFOS);
+    KernelSharedFifoEnd ends[KERNEL_PIPE_ENDS];
     KernelSharedFifo pipes[KERNEL_INSTANCE_FIFOS];
 } KernelSharedFifos;
 

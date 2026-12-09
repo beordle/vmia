@@ -79,6 +79,7 @@ typedef struct {
     uint32_t holds;      // the first of its holds (index + 1), 0 for none
     uint32_t next_free;  // in a free record, the next free one (index + 1)
     uint32_t inflight;   // references owned by queued messages
+    uint32_t payload_slot; // 1-based slot in the kind's own typed pool (0 if none)
     uint16_t local_holders; // holders with state that is private to their process
     uint8_t right_installed; // an SCM_RIGHTS receiver has installed this description
     union {
@@ -150,6 +151,9 @@ void kernel_object_put(KernelObjects *view, KernelObjectId id);
 int kernel_object_hold(KernelObjects *view, KernelObjectId id, int32_t pid, int release);
 int kernel_object_held(KernelObjects *view, KernelObjectId id, int32_t pid);
 int kernel_object_live(KernelObjects *view, KernelObjectId id);
+// Associates a 1-based subsystem pool slot with `id` (0 clears it) and reads it back safely.
+int kernel_object_set_slot(KernelObjects *view, KernelObjectId id, uint32_t slot);
+uint32_t kernel_object_slot(KernelObjects *view, KernelObjectId id);
 // True when this process holds the description and no other process or queued right can use it.
 int kernel_object_exclusive(KernelObjects *view, KernelObjectId id);
 int kernel_object_has_writable_mapping(KernelObjects *view, KernelObjectId id);

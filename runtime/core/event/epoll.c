@@ -35,11 +35,19 @@ enum {
 typedef struct {
     Instance *instance;
     KernelObjectId id;
+    uint32_t event_slot; // 1-based slot in KernelSharedEvents.records
     KernelEventRecord *record;
     GuestFileDescription *wrapper;
     KernelWakeWatch watch;
     KernelWakeWatch epoll_wake;
 } KernelEvent;
+
+static uint32_t event_slot_of(Instance *instance, KernelObjectId id) {
+    uint32_t slot = kernel_object_slot(instance->objects, id);
+    if (!slot || slot > KERNEL_EVENTS) return 0;
+    const KernelEventRecord *record = &instance->events->records[slot - 1u];
+    return record->kind && kernel_object_same(record->id, id) ? slot : 0;
+}
 
 static Instance *event_instance(void) { return kernel_current->process->instance; }
 
@@ -63,9 +71,11 @@ static void event_notify(KernelEvent *event, uint32_t ready) {
     kernel_wake_notify(event->instance->wake, &event->instance->events->changed, ready);
 }
 
-static void event_bind(KernelEvent *event, Instance *instance, KernelObjectId id, KernelEventRecord *record) {
+static void event_bind(KernelEvent *event, Instance *instance, KernelObjectId id, uint32_t slot,
+                       KernelEventRecord *record) {
     event->instance = instance;
     event->id = id;
+    event->event_slot = slot;
     event->record = record;
     KernelWakePoint *point = record->kind == KERNEL_EVENT_EPOLL ? &instance->events->changed : &record->wake;
     kernel_wake_watch(instance->wake, &event->watch, point);
@@ -93,7 +103,8 @@ static KernelEpollSourceList *source_list(KernelSharedEvents *events, const Kern
         return host->generation == source.generation ? &host->watchers : NULL;
     }
     default: {
-        KernelEventRecord *event = &events->records[source.index];
+        if (!watch->target_slot || watch->target_slot > KERNEL_EVENTS) return NULL;
+        KernelEventRecord *event = &events->records[watch->target_slot - 1u];
         return kernel_object_same(event->id, source) ? &event->watchers : NULL;
     }
     }
@@ -144,27 +155,37 @@ static void free_shared_wait(KernelSharedEvents *events, uint32_t *link) {
     events->waits_free = index;
 }
 
+static void retire_event_record_locked(KernelSharedEvents *events, uint32_t slot) {
+    KernelEventRecord *record = &events->records[slot - 1u];
+    while (record->watch_head) free_shared_watch(events, &record->watch_head);
+    while (record->wait_head) free_shared_wait(events, &record->wait_head);
+    *record = (KernelEventRecord){0};
+    KERNEL_SLOT_POOL_FREE(events, record_pool, slot);
+}
+
 void kernel_shared_epoll_reap(Instance *instance) {
     if (!instance || !instance->events) return;
     events_lock(instance);
     KernelSharedEvents *events = instance->events;
-    if (events->watches_used) {
-        for (uint32_t i = 1; i < KERNEL_OBJECTS; ++i) {
-            KernelEventRecord *record = &events->records[i];
-            if (!record->watch_head && !record->wait_head) continue;
-            int epoll_alive = kernel_object_live(instance->objects, record->id);
-            for (uint32_t *link = &record->wait_head; *link;) {
-                KernelSharedEpollWait *wait = &events->waits[*link - 1];
-                if (!epoll_alive || !kernel_object_held(instance->objects, record->id, wait->pid))
-                    free_shared_wait(events, link);
-                else link = &wait->next;
-            }
-            for (uint32_t *link = &record->watch_head; *link;) {
-                KernelSharedEpollWatch *watch = &events->watches[*link - 1];
-                if (!epoll_alive || (watch->target_kind != KERNEL_EPOLL_UNIX &&
-                    !kernel_object_live(instance->objects, watch->target))) free_shared_watch(events, link);
-                else link = &watch->next;
-            }
+    KERNEL_SLOT_POOL_FOR_EACH(events, record_pool, slot) {
+        KernelEventRecord *record = &events->records[slot - 1u];
+        int alive = kernel_object_live(instance->objects, record->id);
+        if (!alive) {
+            retire_event_record_locked(events, slot);
+            continue;
+        }
+        if (!record->watch_head && !record->wait_head) continue;
+        for (uint32_t *link = &record->wait_head; *link;) {
+            KernelSharedEpollWait *wait = &events->waits[*link - 1];
+            if (!kernel_object_held(instance->objects, record->id, wait->pid))
+                free_shared_wait(events, link);
+            else link = &wait->next;
+        }
+        for (uint32_t *link = &record->watch_head; *link;) {
+            KernelSharedEpollWatch *watch = &events->watches[*link - 1];
+            if (watch->target_kind != KERNEL_EPOLL_UNIX &&
+                !kernel_object_live(instance->objects, watch->target)) free_shared_watch(events, link);
+            else link = &watch->next;
         }
     }
     events_unlock(instance);
@@ -192,13 +213,29 @@ static KernelEvent *event_new(Instance *instance, unsigned kind, unsigned flags)
         free(event);
         return NULL;
     }
+    KernelSharedEvents *events = instance->events;
     events_lock(instance);
-    KernelEventRecord *record = &instance->events->records[id.index];
-    while (record->watch_head) free_shared_watch(instance->events, &record->watch_head);
-    while (record->wait_head) free_shared_wait(instance->events, &record->wait_head);
-    *record = (KernelEventRecord){.id = id, .kind = kind, .flags = flags};
+    uint32_t slot = KERNEL_SLOT_POOL_ALLOC(events, record_pool, KERNEL_EVENTS);
+    if (!slot) {
+        // Reclaim any dead event records whose owners exited before reap ran.
+        KERNEL_SLOT_POOL_FOR_EACH(events, record_pool, s) {
+            if (!kernel_object_live(instance->objects, events->records[s - 1u].id))
+                retire_event_record_locked(events, s);
+        }
+        slot = KERNEL_SLOT_POOL_ALLOC(events, record_pool, KERNEL_EVENTS);
+    }
+    KernelEventRecord *record = slot ? &events->records[slot - 1u] : NULL;
+    if (record) {
+        *record = (KernelEventRecord){.id = id, .kind = kind, .flags = flags};
+        kernel_object_set_slot(instance->objects, id, slot);
+    }
     events_unlock(instance);
-    event_bind(event, instance, id, record);
+    if (!record) {
+        kernel_object_put(instance->objects, id);
+        free(event);
+        return NULL;
+    }
+    event_bind(event, instance, id, slot, record);
     return event;
 }
 
@@ -216,10 +253,19 @@ static void event_description_created(void *obj, GuestFileDescription *wrapper) 
 
 static void event_close(void *obj) {
     KernelEvent *event = obj;
-    if (event->epoll_wake.point) kernel_wake_unwatch(event->instance->wake, &event->epoll_wake);
-    kernel_wake_unwatch(event->instance->wake, &event->watch);
-    guest_description_put(event->instance->description_files, event->instance->objects, event->id, event->wrapper);
-    kernel_wake_notify(event->instance->wake, &event->instance->events->changed, GUEST_EVENT_IN);
+    Instance *instance = event->instance;
+    KernelObjectId id = event->id;
+    uint32_t slot = event->event_slot;
+    if (event->epoll_wake.point) kernel_wake_unwatch(instance->wake, &event->epoll_wake);
+    kernel_wake_unwatch(instance->wake, &event->watch);
+    guest_description_put(instance->description_files, instance->objects, id, event->wrapper);
+    if (!kernel_object_live(instance->objects, id)) {
+        events_lock(instance);
+        if (slot && slot <= KERNEL_EVENTS && kernel_object_same(instance->events->records[slot - 1u].id, id))
+            retire_event_record_locked(instance->events, slot);
+        events_unlock(instance);
+    }
+    kernel_wake_notify(instance->wake, &instance->events->changed, GUEST_EVENT_IN);
     free(event);
 }
 
@@ -289,7 +335,8 @@ static void source_notify_depth(Instance *instance, KernelEpollSourceList *sourc
     for (uint32_t link = source->head; link;) {
         KernelSharedEpollWatch *watch = &events->watches[link - 1];
         link = watch->source_next;
-        KernelEventRecord *epoll = &events->records[watch->epoll.index];
+        if (!watch->epoll_slot || watch->epoll_slot > KERNEL_EVENTS) continue;
+        KernelEventRecord *epoll = &events->records[watch->epoll_slot - 1u];
         uint32_t interest = watch->event.flags | GUEST_EVENT_HUP | GUEST_EVENT_ERR;
         if (!watch->exclusive || !ready) {
             if ((direction & interest) && watch->armed && kernel_object_same(epoll->id, watch->epoll))
@@ -346,8 +393,9 @@ void kernel_shared_epoll_socket_local(Instance *instance, KernelObjectId target,
                 else atomic_store_explicit(&dst->head, index, memory_order_relaxed);
                 dst->tail = index;
                 watch->linked = 1;
-                if (kernel_object_valid(watch->epoll))
-                    wake_epoll(instance, &events->records[watch->epoll.index], 0);
+                if (watch->epoll_slot && watch->epoll_slot <= KERNEL_EVENTS &&
+                    kernel_object_same(events->records[watch->epoll_slot - 1u].id, watch->epoll))
+                    wake_epoll(instance, &events->records[watch->epoll_slot - 1u], 0);
                 index = next;
             }
         }
@@ -517,8 +565,8 @@ void kernel_timerfd_realtime_changed(Instance *instance) {
     KernelSharedEvents *events = instance->events;
     int changed = 0;
     events_lock(instance);
-    for (unsigned i = 1; i < KERNEL_OBJECTS; ++i) {
-        KernelEventRecord *record = &events->records[i];
+    KERNEL_SLOT_POOL_FOR_EACH(events, record_pool, slot) {
+        KernelEventRecord *record = &events->records[slot - 1u];
         if (record->kind != KERNEL_EVENT_TIMER || !record->timer.cancel_on_set || record->timer.cancelled ||
             !kernel_object_live(instance->objects, record->id)) continue;
         record->timer.cancelled = 1;
@@ -882,16 +930,7 @@ static void epoll_close(void *obj) {
         w = next;
     }
     kernel_wq_destroy(&ep->ctrl_wq);
-    Instance *instance = ep->shared->instance;
-    KernelObjectId id = ep->shared->id;
     event_close(ep->shared);
-    if (!kernel_object_live(instance->objects, id)) {
-        events_lock(instance);
-        KernelEventRecord *record = &instance->events->records[id.index];
-        if (kernel_object_same(record->id, id))
-            while (record->watch_head) free_shared_watch(instance->events, &record->watch_head);
-        events_unlock(instance);
-    }
     free(ep);
 }
 
@@ -970,40 +1009,52 @@ static uint32_t *shared_watch_link(KernelEvent *ep, KernelObjectId target, int f
 
 // Check the new edge and any ancestors of its parent while holding the events
 // lock. Each node caches the longest path from it, counting itself.
-static int shared_epoll_depth(Instance *instance, KernelObjectId from, KernelObjectId parent,
-                               KernelObjectId child, int8_t depths[KERNEL_OBJECTS]) {
-    int depth = depths[from.index];
+static int shared_epoll_depth(Instance *instance, uint32_t from_slot, uint32_t parent_slot,
+                               uint32_t child_slot, int8_t *depths, uint32_t limit) {
+    if (!from_slot || from_slot > limit) return 1;
+    int depth = depths[from_slot];
     if (depth) return depth;
-    depths[from.index] = -1;
+    depths[from_slot] = -1;
     depth = 1;
     KernelSharedEvents *events = instance->events;
-    if (kernel_object_same(from, parent)) {
-        int next = shared_epoll_depth(instance, child, parent, child, depths);
+    if (from_slot == parent_slot) {
+        int next = shared_epoll_depth(instance, child_slot, parent_slot, child_slot, depths, limit);
         if (next < 0 || next == EPOLL_NEST_LIMIT) return -1;
         depth = next + 1;
     }
-    for (uint32_t link = events->records[from.index].watch_head; link; link = events->watches[link - 1].next) {
+    for (uint32_t link = events->records[from_slot - 1u].watch_head; link; link = events->watches[link - 1].next) {
         const KernelSharedEpollWatch *watch = &events->watches[link - 1];
-        if (watch->target_kind != KERNEL_EPOLL_EVENT ||
-            events->records[watch->target.index].kind != KERNEL_EVENT_EPOLL ||
+        if (watch->target_kind != KERNEL_EPOLL_EVENT || !watch->target_slot || watch->target_slot > limit ||
+            events->records[watch->target_slot - 1u].kind != KERNEL_EVENT_EPOLL ||
             !kernel_object_live(instance->objects, watch->target)) continue;
-        int next = shared_epoll_depth(instance, watch->target, parent, child, depths);
+        int next = shared_epoll_depth(instance, watch->target_slot, parent_slot, child_slot, depths, limit);
         if (next < 0 || next == EPOLL_NEST_LIMIT) return -1;
         if (depth <= next) depth = next + 1;
     }
-    depths[from.index] = (int8_t)depth;
+    depths[from_slot] = (int8_t)depth;
     return depth;
 }
 
 static int shared_epoll_can_nest(KernelEvent *parent, KernelObjectId child) {
     Instance *instance = parent->instance;
-    int8_t depths[KERNEL_OBJECTS] = {0};
-    for (uint32_t i = 1; i < KERNEL_OBJECTS; ++i) {
-        KernelEventRecord *record = &instance->events->records[i];
+    KernelSharedEvents *events = instance->events;
+    uint32_t child_slot = event_slot_of(instance, child);
+    if (!child_slot) return 0;
+    uint32_t limit = events->record_pool.used;
+    int8_t inline_depths[65] = {0};
+    int8_t *depths = limit < 65u ? inline_depths : calloc(limit + 1u, sizeof(*depths));
+    if (!depths) return 0;
+    int ok = 1;
+    KERNEL_SLOT_POOL_FOR_EACH(events, record_pool, slot) {
+        KernelEventRecord *record = &events->records[slot - 1u];
         if (record->kind == KERNEL_EVENT_EPOLL && kernel_object_live(instance->objects, record->id) &&
-            shared_epoll_depth(instance, record->id, parent->id, child, depths) < 0) return 0;
+            shared_epoll_depth(instance, slot, parent->event_slot, child_slot, depths, limit) < 0) {
+            ok = 0;
+            break;
+        }
     }
-    return 1;
+    if (depths != inline_depths) free(depths);
+    return ok;
 }
 
 static int shared_snapshot(KernelEpoll *ep, SnapshotWriter *out) {
@@ -1147,20 +1198,25 @@ int kernel_event_file_adopt(Instance *instance, KernelEpollRegistry *reg, Kernel
     if (!instance || !instance->events || kernel_object_key(instance->objects, id, &key) ||
         key.kind != KERNEL_OBJECT_EVENT || !kernel_object_held(instance->objects, id, instance->processes->self))
         return -LINUX_ESTALE;
-    KernelEventRecord *record = &instance->events->records[id.index];
-    if (record->kind == KERNEL_EVENT_EPOLL && !reg) return -LINUX_EINVAL;
+    events_lock(instance);
+    uint32_t slot = event_slot_of(instance, id);
+    KernelEventRecord *record = slot ? &instance->events->records[slot - 1u] : NULL;
+    unsigned kind = record ? record->kind : 0;
+    events_unlock(instance);
+    if (!record) return -LINUX_ESTALE;
+    if (kind == KERNEL_EVENT_EPOLL && !reg) return -LINUX_EINVAL;
     KernelEvent *event = calloc(1, sizeof(*event));
     if (!event) return -LINUX_ENOMEM;
     KernelEpoll *ep = NULL;
-    if (record->kind == KERNEL_EVENT_EPOLL) {
+    if (kind == KERNEL_EVENT_EPOLL) {
         ep = epoll_new(reg, event);
         if (!ep) {
             free(event);
             return -LINUX_ENOMEM;
         }
     }
-    event_bind(event, instance, id, record);
-    const KernelFileOps *ops = record->kind == KERNEL_EVENT_TIMER ? &timerfd_ops : &eventfd_ops;
+    event_bind(event, instance, id, slot, record);
+    const KernelFileOps *ops = kind == KERNEL_EVENT_TIMER ? &timerfd_ops : &eventfd_ops;
     void *object = event;
     if (ep) {
         // A new worker adopts the instance watch list. Native fork keeps
@@ -1225,6 +1281,7 @@ static void link_shared_source(KernelEvent *epoll, uint32_t index) {
     unsigned access = KOPEN_RDWR;
     int selective = 0;
     watch->epoll = epoll->id;
+    watch->epoll_slot = epoll->event_slot;
     switch (watch->target_kind) {
     case KERNEL_EPOLL_FIFO: {
         if (!kernel_shared_fifo_watch_source(epoll->instance, watch->target, &watch->source, &access, &ready)) return;
@@ -1249,7 +1306,10 @@ static void link_shared_source(KernelEvent *epoll, uint32_t index) {
         list = target_list(&events->host_sources[watch->target.index], watch->target.generation);
         break;
     default: {
-        KernelEventRecord *record = &events->records[watch->target.index];
+        uint32_t tslot = event_slot_of(epoll->instance, watch->target);
+        if (!tslot) return;
+        watch->target_slot = tslot;
+        KernelEventRecord *record = &events->records[tslot - 1u];
         watch->source = watch->target;
         list = &record->watchers;
         if (record->kind == KERNEL_EVENT_COUNTER) {
@@ -1286,10 +1346,10 @@ static int shared_epoll_ctl(KernelEvent *ep, int op, int fd, GuestFdResource res
         if (!*link && resource.ops == &epoll_ops && !shared_epoll_can_nest(ep, target)) result = -LINUX_ELOOP;
         if (!*link && !result) {
             if (!events->watches_free && events->watches_used == KERNEL_INSTANCE_EPOLL_WATCHES) {
-                for (uint32_t i = 1; i < KERNEL_OBJECTS; ++i) {
-                    KernelEventRecord *record = &events->records[i];
-                    if (record->watch_head && !kernel_object_live(ep->instance->objects, record->id))
-                        while (record->watch_head) free_shared_watch(events, &record->watch_head);
+                KERNEL_SLOT_POOL_FOR_EACH(events, record_pool, slot) {
+                    KernelEventRecord *record = &events->records[slot - 1u];
+                    if (!kernel_object_live(ep->instance->objects, record->id))
+                        retire_event_record_locked(events, slot);
                 }
             }
             if (events->watches_free) {
@@ -1312,6 +1372,7 @@ static int shared_epoll_ctl(KernelEvent *ep, int op, int fd, GuestFdResource res
             link_shared_source(ep, *link);
             if (kind == KERNEL_EPOLL_HOST && op == GUEST_EVENT_ADD) {
                 KernelHostReady *ready = &events->host_ready[target.index];
+                if (events->host_ready_used <= target.index) events->host_ready_used = target.index + 1u;
                 if (ready->generation != target.generation)
                     *ready = (KernelHostReady){.generation = target.generation};
                 ++ready->watchers;
@@ -1668,7 +1729,8 @@ static void refresh_epoll_host_ready(KernelEpollRegistry *reg, KernelEvent *ep, 
             kernel_host_ready_set_add(&targets, watch->target);
             has_host = 1;
         } else if (watch->target_kind == KERNEL_EPOLL_EVENT && (watch->event.flags & GUEST_EVENT_IN) &&
-                   events->records[watch->target.index].kind == KERNEL_EVENT_EPOLL) {
+                   watch->target_slot && watch->target_slot <= KERNEL_EVENTS &&
+                   events->records[watch->target_slot - 1u].kind == KERNEL_EVENT_EPOLL) {
             nested = 1;
             break;
         }
@@ -1700,12 +1762,30 @@ static uint32_t edge_wait_events(const EpollWatch *w, GuestFdResource res, int *
 typedef struct {
     Instance *instance;
     int64_t *deadline;
-    uint8_t nested_state[KERNEL_OBJECTS];
+    uint32_t state_limit;
+    uint8_t *nested_state;
+    uint8_t inline_state[65];
 } SharedEpollScan;
+
+static void shared_epoll_scan_init(SharedEpollScan *scan, Instance *instance, int64_t *deadline, uint32_t used) {
+    scan->instance = instance;
+    scan->deadline = deadline;
+    scan->state_limit = used;
+    if (used < sizeof(scan->inline_state)) {
+        memset(scan->inline_state, 0, used + 1u);
+        scan->nested_state = scan->inline_state;
+    } else {
+        scan->nested_state = calloc(used + 1u, sizeof(*scan->nested_state));
+    }
+}
+
+static void shared_epoll_scan_destroy(SharedEpollScan *scan) {
+    if (scan->nested_state && scan->nested_state != scan->inline_state) free(scan->nested_state);
+}
 
 enum { EPOLL_SCAN_VISITED = 1, EPOLL_SCAN_READY = 2, EPOLL_SCAN_OBSERVED = 4 };
 
-static int shared_epoll_readable(SharedEpollScan *scan, KernelObjectId id, int observe);
+static int shared_epoll_readable(SharedEpollScan *scan, uint32_t slot, KernelObjectId id, int observe);
 
 static uint32_t readiness_edges(KernelEpollObservation *previous, uint32_t ready, uint64_t in, uint64_t out,
                                 int remember) {
@@ -1728,7 +1808,10 @@ static int shared_watch_ready(SharedEpollScan *scan, KernelSharedEpollWatch *wat
                kernel_object_live(instance->objects, watch->target);
     *mask = 0;
     if (!live || !watch->armed) return live;
-    KernelEventRecord *target = watch->target_kind == KERNEL_EPOLL_EVENT ? &events->records[watch->target.index] : NULL;
+    KernelEventRecord *target = (watch->target_kind == KERNEL_EPOLL_EVENT && watch->target_slot &&
+                                 watch->target_slot <= KERNEL_EVENTS)
+                                    ? &events->records[watch->target_slot - 1u]
+                                    : NULL;
     int edge_triggered = (watch->event.flags & GUEST_EVENT_EDGE) != 0;
     if (watch->target_kind == KERNEL_EPOLL_UNIX) {
         ready = guest_poll_with_normal(ready);
@@ -1755,7 +1838,7 @@ static int shared_watch_ready(SharedEpollScan *scan, KernelSharedEpollWatch *wat
         }
     } else if (target && target->kind == KERNEL_EVENT_EPOLL &&
                (watch->event.flags & (GUEST_EVENT_IN | GUEST_EVENT_RDNORM))) {
-        if (shared_epoll_readable(scan, watch->target, edge_triggered || changed != NULL))
+        if (shared_epoll_readable(scan, watch->target_slot, watch->target, edge_triggered || changed != NULL))
             ready = GUEST_EVENT_IN | GUEST_EVENT_RDNORM;
         generation_in = target->epoll_read_generation;
     }
@@ -1801,12 +1884,13 @@ static int local_epoll_readable(KernelEpoll *ep, int64_t *deadline, int *changed
     return ready;
 }
 
-static int shared_epoll_readable(SharedEpollScan *scan, KernelObjectId id, int observe) {
-    uint8_t *state = &scan->nested_state[id.index];
+static int shared_epoll_readable(SharedEpollScan *scan, uint32_t slot, KernelObjectId id, int observe) {
+    if (!slot || slot > scan->state_limit || !scan->nested_state) return 0;
+    uint8_t *state = &scan->nested_state[slot];
     if (*state && (!observe || (*state & EPOLL_SCAN_OBSERVED))) return (*state & EPOLL_SCAN_READY) != 0;
     *state = EPOLL_SCAN_VISITED | (observe ? EPOLL_SCAN_OBSERVED : 0);
     KernelSharedEvents *events = scan->instance->events;
-    KernelEventRecord *epoll = &events->records[id.index];
+    KernelEventRecord *epoll = &events->records[slot - 1u];
     int changed = 0;
     // A second source may supply an edge while the first one remains readable.
     for (uint32_t link = epoll->watch_head; link; link = events->watches[link - 1].next) {
@@ -1830,10 +1914,12 @@ static int epoll_poll_ready(KernelEpoll *ep, int64_t *deadline, KernelHostReadyL
     Instance *instance = ep->shared->instance;
     if (instance->host_ready && instance->host_ready != sampled)
         kernel_host_ready_sample(instance->host_ready);
-    SharedEpollScan scan = {.instance = instance, .deadline = deadline};
+    SharedEpollScan scan;
     event_lock(ep->shared);
-    int ready = shared_epoll_readable(&scan, ep->shared->id, 0);
+    shared_epoll_scan_init(&scan, instance, deadline, instance->events->record_pool.used);
+    int ready = shared_epoll_readable(&scan, ep->shared->event_slot, ep->shared->id, 0);
     event_unlock(ep->shared);
+    shared_epoll_scan_destroy(&scan);
     return ready;
 }
 
@@ -1857,9 +1943,10 @@ static size_t shared_epoll_collect(KernelEpoll *epoll, GuestFdEvent *out, size_t
                                    unsigned *wait_sources) {
     KernelEvent *ep = epoll->shared;
     KernelSharedEvents *events = ep->instance->events;
-    SharedEpollScan scan = {.instance = ep->instance, .deadline = deadline};
+    SharedEpollScan scan;
     size_t count = 0;
     event_lock(ep);
+    shared_epoll_scan_init(&scan, ep->instance, deadline, events->record_pool.used);
     uint32_t *link = &ep->record->watch_head;
     while (*link && count < capacity) {
         KernelSharedEpollWatch *watch = &events->watches[*link - 1];
@@ -1886,6 +1973,7 @@ static size_t shared_epoll_collect(KernelEpoll *epoll, GuestFdEvent *out, size_t
         *tail = first;
     }
     event_unlock(ep);
+    shared_epoll_scan_destroy(&scan);
     return count;
 }
 

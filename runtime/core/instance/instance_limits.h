@@ -45,6 +45,15 @@
 #ifndef HOST_OBJECTS
 #define HOST_OBJECTS 1024
 #endif
+#ifndef HOST_PIPE_ENDS
+#define HOST_PIPE_ENDS HOST_OBJECTS
+#endif
+#ifndef HOST_PIPES
+#define HOST_PIPES HOST_OBJECTS
+#endif
+#ifndef HOST_EVENTS
+#define HOST_EVENTS HOST_OBJECTS
+#endif
 #ifndef HOST_OBJECT_HOLDS
 #define HOST_OBJECT_HOLDS 8192
 #endif
@@ -130,8 +139,11 @@ enum {
     // Blocking shared epoll waits used to select an exclusive destination.
     // At capacity, notify all matching registrations so untracked waiters can proceed.
     KERNEL_INSTANCE_EPOLL_WAITERS = HOST_INSTANCE_EPOLL_WAITERS,
-    // Every live pipe owns at least one open description. Index 0 of the object table is unused.
-    KERNEL_INSTANCE_FIFOS = KERNEL_OBJECTS - 1,
+    // Pipe open-end records and pipe queues (core/event/shared_pipe.h), decoupled from KERNEL_OBJECTS.
+    KERNEL_PIPE_ENDS = HOST_PIPE_ENDS,
+    KERNEL_INSTANCE_FIFOS = HOST_PIPES,
+    // Eventfd, timerfd, and epoll records (core/event/shared_events.h), decoupled from KERNEL_OBJECTS.
+    KERNEL_EVENTS = HOST_EVENTS,
     // Threads waiting on futexes of shared memory at once, across the instance (core/event/futex.h).
     // Beyond, a waiter wakes up every millisecond to look at its word again: a spurious wake-up,
     // which callers of FUTEX_WAIT handle.
