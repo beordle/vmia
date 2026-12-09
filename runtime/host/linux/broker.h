@@ -92,6 +92,7 @@ int linux_broker_renameat2(int from_dir, const char *from_name, int to_dir, cons
 int linux_broker_linkat(int from_dir, const char *from_name, int to_dir, const char *to_name, int flags);
 ssize_t linux_broker_fdpath(int fd, char *out, size_t cap);
 int linux_broker_socket(int domain, int type, int protocol);
+void linux_broker_forget_dir(int dir_fd);
 void linux_broker_set_caged(int caged);
 int linux_broker_is_caged(void);
 

@@ -60,9 +60,13 @@
   1. 在 `host/linux/broker.{h,c}` 实现零信任 `LINUX_BROKER_IO` RPC（`BIO_OPENAT` / `BIO_FSTATAT` / `BIO_READLINKAT` / `BIO_MKDIRAT` / `BIO_MKNODAT` / `BIO_UNLINKAT` / `BIO_FCHMODAT` / `BIO_UTIMENSAT` / `BIO_SYMLINKAT` / `BIO_RENAMEAT2` / `BIO_LINKAT` / `BIO_FDPATH` / `BIO_SOCKET`），强制校验单段文件名（无 `'/'`、无 NUL、禁止 `".."`）并强制 `O_NOFOLLOW`，通过 `SCM_RIGHTS` 回传 fd；`--egress deny` 在 broker 侧拒绝 `AF_INET`/`AF_INET6` `socket()`；
   2. 在 `host/posix/dir_fs.{h,c}`、`host/posix/host_file.{h,c}` 与 `host/posix/host_net.c`（`host_net_broker.h`）接入可选零信任代理钩子，在 worker 锁定后关闭一切直接路径类/xattr/procfs 调用与 `socket(2)`；
   3. 在 `host/linux/syscall_filter.{h,c}` 新增 `linux_syscall_filter_install_worker_cage()`，在 `worker/linux_x86_64.c` 完成初始挂载目录 fd 打开后、zygote `fork()` 之前叠加极简纯计算 + 已打开 fd 数据面白名单（彻底移除全部 `open`/`openat`/`openat2`/`stat`/`unlinkat`/`renameat2`/... 路径类 syscall 与 `socket(2)`，默认 `SECCOMP_RET_KILL_PROCESS`），实现无 Landlock 依赖的 Linux 3.5+ / 5.4 归纳式目录隔离；
-  4. **实测记录（Intel Xeon 6981E-C, Linux 5.4.241 无 Landlock）**：
-     - 默认安全档（零 `open`/零 `socket` seccomp 笼子 + Brokered I/O）：`sh` 管道+fork+exec、完整文件操作（`mkdir`/`mv`/`ln -s`/`readlink`/`chmod`/`rm`/`rmdir`）、`python3`（`sqlite3` + 回环 TCP socket + `subprocess`）全部通过；`--egress deny` 下 `socket(AF_INET)` 被 broker 拒绝（`EACCES`）；`node fib(34)` `467ms`；
-     - `--unsafe --debug shadow-hybrid` 档：`node fib(34)` `133ms`；
+  4. **共享内存元数据通道加速 + Linux 5.13+ 零 IPC 路径**：
+     - Linux 5.13+（`linux_sandbox_landlock_active() == 1`）：Landlock 内核态已锁死目录，跳过 Brokered I/O 保持本地直通（0 IPC），`--egress deny` 通过 `linux_syscall_filter_deny_inet()` 在 BPF 中直接拦截 `AF_INET`/`AF_INET6`（0 IPC）；
+     - Linux < 5.13（无 Landlock）：在 `broker.c` 增加 16 槽位 `MAP_SHARED` 共享内存通道（`BioShm`）+ `(dev, ino)` 去重 `dir_handle` 表 + 自适应短自旋/`futex` 线程，所有非 fd 元数据操作（`fstatat`/`readlinkat`/`mkdirat`/`mknodat`/`unlinkat`/`fchmodat`/`utimensat`/`symlinkat`/`renameat2`/`linkat`）走共享内存，入口强制 `volatile` 单次拷贝至 Broker 私有栈彻底杜绝 Double-Fetch（TOCTOU），仅 `openat`/`socket` 走 `SCM_RIGHTS` 回传真 fd。
+  5. **实测记录（Intel Xeon 6981E-C, Linux 5.4.241 无 Landlock）**：
+     - `5000 × os.stat("/etc/hostname")`：AF_UNIX 代理 **`267.2ms` (`53.44 µs/op`)** → 共享内存通道 **`29.5ms` (`5.90 µs/op`，9.06× 提速)**，对比 `--unsafe` 本地直连 `28.6ms` (`5.72 µs/op`) 仅增加 `+0.18 µs`（+3.1%）；
+     - `python3 -c "import sqlite3, json, urllib.request"`：AF_UNIX **`552ms`** → 共享内存通道 **`381ms` (-31.0%)**；
+     - 默认安全档完整文件操作（`mkdir`/`mv`/`ln -s`/`readlink`/`chmod`/`rm`/`rmdir`）、`python3`（`sqlite3` + 回环 TCP socket + `subprocess`）及 `--egress deny`（`EACCES`）全部通过；`node fib(34)` 默认安全档 `467ms`、`--unsafe --debug shadow-hybrid` `133ms`；
      - macOS arm64 交叉编译通过（Windows x64/ARM64 为编译级验证，未原生运行）。
 - **后续（阶段 3）**：
   - 编写自动化跨平台红队逃逸回归测试并接入 `check_build.sh`；为 macOS Rosetta / Windows 增加原生逃逸回归记录。

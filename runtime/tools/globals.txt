@@ -93,6 +93,7 @@ host/posix/host_file.c missing host  host facts probed once
 host/posix/host_file.c serial_ports instance  the instance's serial ports (--serial), set once before its first process runs
 host/posix/host_file.c host_file_caged instance  whether the worker is seccomp-caged (disables path-based xattr/procfs calls)
 host/posix/host_net.c socket_broker instance  brokered socket() hook set once before worker cage lockdown
+host/linux/sandbox.c landlock_active instance  whether Landlock LSM ruleset was enforced for this worker
 host/posix/poll_wait.c wake_key host  the wake-ups of host waits
 host/posix/poll_wait.c wake_lock host  guards the pipes that wake this host process's polls
 host/posix/poll_wait.c wake_once host  the wake-ups of host waits

@@ -47,6 +47,10 @@ struct landlock_path_beneath_attr_raw {
     int32_t parent_fd;
 } __attribute__((packed));
 
+static int landlock_active;
+
+int linux_sandbox_landlock_active(void) { return landlock_active; }
+
 static void add_path_rule(int ruleset_fd, const char *path, uint64_t access) {
     if (!path || !*path) return;
     int fd = open(path, O_PATH | O_CLOEXEC);
@@ -108,5 +112,6 @@ int host_sandbox_enter(const HostSandboxPolicy *policy) {
         errno = saved;
         return -1;
     }
+    landlock_active = 1;
     return 0;
 }

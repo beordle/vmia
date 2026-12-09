@@ -1282,3 +1282,32 @@ int linux_syscall_filter_install_worker_cage(void) {
     };
     return install_allowlist(allowed, sizeof(allowed) / sizeof(allowed[0]));
 }
+
+int linux_syscall_filter_deny_inet(void) {
+    if (debug_option("no-seccomp")) return 0;
+#ifdef SYS_socket
+    struct sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 0, 4),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 2 /* AF_INET */, 1, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 10 /* AF_INET6 */, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog program = {.len = (unsigned short)(sizeof(filter) / sizeof(filter[0])), .filter = filter};
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) return -1;
+    long result = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &program);
+    if (result > 0) {
+        errno = EAGAIN;
+        return -1;
+    }
+    if (!result) return 0;
+    int error = errno;
+    if (rosetta_has_no_seccomp(error)) return 0;
+    errno = error;
+    return -1;
+#else
+    return 0;
+#endif
+}
