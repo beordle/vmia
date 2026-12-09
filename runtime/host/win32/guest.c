@@ -1287,9 +1287,27 @@ static void win_pty_drain_output(WinPtyBridge *b) {
 static DWORD WINAPI win_pty_out_thread(LPVOID opaque) {
     WinPtyBridge *b = opaque;
     const GuestFdResource *r = guest_file_resource(b->master);
+    unsigned last_cols = 0, last_rows = 0, winsz_ticks = 0;
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    if (b->host_out != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(b->host_out, &csbi)) {
+        last_cols = (unsigned)(csbi.srWindow.Right - csbi.srWindow.Left + 1);
+        last_rows = (unsigned)(csbi.srWindow.Bottom - csbi.srWindow.Top + 1);
+    }
     while (!InterlockedCompareExchange(&b->stop, 0, 0)) {
         win_pty_drain_output(b);
         if (r && r->ops && r->ops->poll_mask && (r->ops->poll_mask(r->metadata) & GUEST_EVENT_HUP)) break;
+        if (b->host_out != INVALID_HANDLE_VALUE && ++winsz_ticks >= 12) {
+            winsz_ticks = 0;
+            if (GetConsoleScreenBufferInfo(b->host_out, &csbi)) {
+                unsigned cols = (unsigned)(csbi.srWindow.Right - csbi.srWindow.Left + 1);
+                unsigned rows = (unsigned)(csbi.srWindow.Bottom - csbi.srWindow.Top + 1);
+                if (cols > 0 && rows > 0 && (cols != last_cols || rows != last_rows)) {
+                    last_cols = cols;
+                    last_rows = rows;
+                    (void)kernel_pty_resize(r, cols, rows);
+                }
+            }
+        }
         Sleep(4);
     }
     win_pty_drain_output(b);
@@ -1331,6 +1349,16 @@ static int win_pty_bridge_attach(GuestFileDescription *master) {
 }
 
 static int win_pty_bridge_start(KernelTask *task, GuestFdTable *table, unsigned cols, unsigned rows) {
+    if (!cols || !rows) {
+        CONSOLE_SCREEN_BUFFER_INFO csbi;
+        HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (out != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(out, &csbi)) {
+            if (!cols) cols = (unsigned)(csbi.srWindow.Right - csbi.srWindow.Left + 1);
+            if (!rows) rows = (unsigned)(csbi.srWindow.Bottom - csbi.srWindow.Top + 1);
+        }
+        if (!cols) cols = 80;
+        if (!rows) rows = 24;
+    }
     GuestFileDescription *master = NULL;
     int err = kernel_pty_console(task, table, cols, rows, &master);
     if (err) return err;

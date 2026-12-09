@@ -799,14 +799,7 @@ static int pty_snapshot(void *object, SnapshotWriter *out) {
 typedef struct {
     uint32_t index;
     int master_taken;
-    GuestFdResource master_end;
 } RestoredPty;
-
-static void restored_pty_release(void *object) {
-    RestoredPty *kept = object;
-    if (!kept->master_taken && kept->master_end.ops) guest_resource_close(kept->master_end);
-    free(kept);
-}
 
 typedef struct {
     uint32_t number;
@@ -923,16 +916,6 @@ static int pty_snapshot_restore(KernelSnapshotRestore *restore, uint32_t version
             return -LINUX_ENOMEM;
         }
         kept->index = h.number;
-        KernelObjectId master_id = {0};
-        PtyFile *master_file = NULL;
-        if (!h.master_closed) {
-            int err = new_end(instance, KOPEN_RDWR, &master_id, &master_file);
-            if (err) {
-                free(kept);
-                free(line_buf);
-                return err;
-            }
-        }
         KernelPtyArea *area = area_of(instance);
         lock(instance);
         KernelPty *pty = &area->ptys[h.number];
@@ -941,10 +924,6 @@ static int pty_snapshot_restore(KernelSnapshotRestore *restore, uint32_t version
             // Multi-host-process session restore: another worker already created this PTY slot.
             unlock(instance);
             free(line_buf);
-            if (master_file) {
-                kernel_object_put(instance->objects, master_id);
-                free(master_file);
-            }
             free(kept);
             KernelObjectId rep_id;
             PtyFile *rep_file;
@@ -968,22 +947,16 @@ static int pty_snapshot_restore(KernelSnapshotRestore *restore, uint32_t version
             pty->uid = h.uid;
             pty->gid = h.gid;
             pty->line = *line_buf;
-            if (!h.master_closed) install_end(area, master_id, h.number, 1, KOPEN_RDWR);
         }
         unlock(instance);
         free(line_buf);
         if (conflict) {
-            if (master_file) {
-                kernel_object_put(instance->objects, master_id);
-                free(master_file);
-            }
             free(kept);
             return -LINUX_EEXIST;
         }
-        if (!h.master_closed) kept->master_end = bind_file(master_file, instance, master_id, h.number, 1);
-        int keep_err = kernel_snapshot_keep(restore, key, kept, restored_pty_release);
+        int keep_err = kernel_snapshot_keep(restore, key, kept, free);
         if (keep_err) {
-            restored_pty_release(kept);
+            free(kept);
             return keep_err;
         }
     } else {
@@ -991,13 +964,17 @@ static int pty_snapshot_restore(KernelSnapshotRestore *restore, uint32_t version
     }
 
     if (h.master) {
-        if (kept->master_taken || !kept->master_end.ops) return -LINUX_EINVAL;
-        PtyFile *mf = kept->master_end.metadata;
+        if (kept->master_taken || h.master_closed) return -LINUX_EINVAL;
+        KernelObjectId master_id;
+        PtyFile *master_file;
+        int err = new_end(instance, h.flags, &master_id, &master_file);
+        if (err) return err;
+        KernelPtyArea *area = area_of(instance);
         lock(instance);
-        end_of(mf)->flags = (h.flags & (KOPEN_ACCMODE | SETFL_FLAGS)) | KOPEN_LARGEFILE;
+        install_end(area, master_id, kept->index, 1, (h.flags & (KOPEN_ACCMODE | SETFL_FLAGS)) | KOPEN_LARGEFILE);
         unlock(instance);
         kept->master_taken = 1;
-        *out = kept->master_end;
+        *out = bind_file(master_file, instance, master_id, kept->index, 1);
         return 0;
     }
 
