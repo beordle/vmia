@@ -2636,10 +2636,12 @@ static void enter_worker_cage(const RunSpec *spec, int restore) {
         debug_option("no-seccomp"))
         return;
     // Linux 5.13+ with Landlock LSM active: the kernel enforces directory confinement directly
-    // (0 IPC for filesystem ops). Enforce --egress deny in BPF (0 IPC) and skip Brokered I/O.
+    // (0 IPC for filesystem ops). Still stack worker hardening (kill pidfd_getfd/tkill/seccomp,
+    // restrict kill/tgkill to POSIX-Ign signals, and enforce --egress deny in BPF).
     if (linux_sandbox_landlock_active()) {
-        if (spec->egress && strcmp(spec->egress, "deny") == 0 && linux_syscall_filter_deny_inet())
-            fail("cannot install network deny filter (--debug no-seccomp or --unsafe runs without it)");
+        int deny_inet = spec->egress && strcmp(spec->egress, "deny") == 0;
+        if (linux_syscall_filter_harden_landlock_worker(deny_inet))
+            fail("cannot install Landlock worker filter (--debug no-seccomp or --unsafe runs without it)");
         return;
     }
     // Pre-5.13 Linux (no Landlock): fall back to zero-trust Brokered I/O (SHM metadata channel +
