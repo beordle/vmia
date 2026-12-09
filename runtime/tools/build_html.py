@@ -122,7 +122,7 @@ async function headHttpSize(url) {
   return { size: len, etag };
 }
 
-function makeSyncRangeReader(url, totalSize, blockBytes = 1048576, maxBlocks = 64) {
+function makeSyncRangeReader(url, totalSize, blockBytes = 4194304, maxBlocks = 128) {
   const cache = new Map();
   const fetchBlock = (idx) => {
     if (cache.has(idx)) {
@@ -517,7 +517,7 @@ body.dragover #terminal::after{{content:'Drop .snap file to restore immediately'
       startMsg.width = w;
       startMsg.height = h;
       startMsg.ratio = ratio;
-      startMsg.prefer = query.get('screen') ? [query.get('screen'), 'webgpu', 'webgl2', '2d'] : undefined;
+      startMsg.prefer = query.get('screen') ? [query.get('screen'), '2d', 'webgl2', 'webgpu'] : ['2d', 'webgl2', 'webgpu'];
       transfers.push(offscreen);
       new ResizeObserver(() => activeWorker?.postMessage({{
         type: 'screen',
