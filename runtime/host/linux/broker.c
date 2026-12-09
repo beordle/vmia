@@ -26,6 +26,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -91,12 +92,27 @@ static void watch_on_thread(void) {
     }
 }
 
+// On Linux < 5.8, fs/pipe.c pipe_release() fires kill_fasync(&pipe->fasync_readers) even when
+// another reader closes its fd while writers > 0, which would SIGKILL every peer worker when any
+// child exits. Fall back to watch_on_thread() (poll POLLHUP) on kernels older than 5.8.
+static int pipe_fasync_safe(void) {
+    struct utsname u;
+    if (uname(&u) != 0) return 0;
+    unsigned maj = 0, min = 0;
+    if (sscanf(u.release, "%u.%u", &maj, &min) < 2) return 0;
+    return maj > 5 || (maj == 5 && min >= 8);
+}
+
 // The host kernel itself ends the member: the watch's read end signals its owner when the last
 // write end closes (O_ASYNC), and the signal it sends is SIGKILL (F_SETSIG). The owner belongs to
 // the open file description, which a fork child shares with its parent, so each member opens one
 // of its own, through /proc. No thread waits, so a fork child has nothing to start again.
 void linux_broker_watch(void) {
     if (watch < 0) return; // the in-process broker: nothing outlives this host process
+    if (!pipe_fasync_safe()) {
+        watch_on_thread();
+        return;
+    }
     char path[64];
     snprintf(path, sizeof(path), "/proc/self/fd/%d", watch);
     int own = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);

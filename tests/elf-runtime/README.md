@@ -52,7 +52,7 @@ Windows x64 的 CrossOver 路径使用两进程四线程的 `session_process_tre
 
 ```sh
 "$zig" cc -target x86_64-linux-musl -O2 -fPIE -pie -static -pthread \
-  tests/legacy/elf-runtime/fixtures/session_process_tree.c -o work/windows-session-elf
+  tests/elf-runtime/fixtures/session_process_tree.c -o work/windows-session-elf # (archived at legacy-archive tag)
 sh runtime/tools/build_windows.sh work/windows --zig "$zig" --engine-test
 python3 tests/elf-runtime/baseline_probe.py session-snapshots --platform windows-crossover \
   --worker work/windows/vmia-engine-test.exe --fixture work/windows-session-elf \
@@ -205,7 +205,7 @@ python3 tests/elf-runtime/suite.py --backend desktop-runtime --case net.dns-cach
 
 ## Mac 桌面快照回归
 
-在有图形登录会话的 Apple Silicon Mac 上，使用包含共享 Darwin worker、Qt Wayland 和 eudev 的签名 `VMIA.app`，以及 [在 Alpine ARM64 编译的 Qt 探针](../gui/e2e/README.md#eudev-camera-hotplug)。回归入口会编译 macOS 窗口检查工具，读取窗口标题需要给启动终端授予屏幕录制权限。
+在有图形登录会话的 Apple Silicon Mac 上，使用包含共享 Darwin worker、Qt Wayland 和 eudev 的签名 `VMIA.app`，以及在 Alpine ARM64 编译的 Qt 探针（历史 E2E 用例归档于 `legacy-archive` tag）。回归入口会编译 macOS 窗口检查工具，读取窗口标题需要给启动终端授予屏幕录制权限。
 
 ```sh
 python3 tests/elf-runtime/suite.py --backend desktop-runtime \
