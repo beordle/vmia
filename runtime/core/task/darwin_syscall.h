@@ -44,8 +44,6 @@ enum { DARWIN_WORKQ_WORKLOOPS_MAX = 128 };
 
 typedef struct {
     uint64_t id;
-    uint64_t dq_addr;
-    uint32_t owner;
     unsigned spawning;
 } DarwinWorkloop;
 
