@@ -1,4 +1,5 @@
 #include "instance_jobs.h"
+#include "host_abilities.h"
 #include "../posix/ipc.h"
 #include "../posix/dialer_host.h"
 #include "core/net/egress.h"
@@ -9,7 +10,6 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <libproc.h>
 #include <limits.h>
 #include <mach/mach_time.h>
 #include <os/os_sync_wait_on_address.h>
@@ -74,20 +74,7 @@ int instance_job_call(int broker, JobRequest request, int argument, JobReply *re
 }
 
 static int child_cpu_times(pid_t child, int include_children, DarwinChildCpuTimes *times) {
-    struct rusage_info_v1 sample;
-    if (proc_pid_rusage(child, RUSAGE_INFO_V1, (rusage_info_t *)&sample)) return errno;
-    mach_timebase_info_data_t scale;
-    if (mach_timebase_info(&scale) != KERN_SUCCESS || !scale.denom) return EIO;
-    // libproc reports CPU time in Mach absolute-time units, including for zombies.
-    __uint128_t user = sample.ri_user_time;
-    __uint128_t system = sample.ri_system_time;
-    if (include_children) {
-        user += sample.ri_child_user_time;
-        system += sample.ri_child_system_time;
-    }
-    *times = (DarwinChildCpuTimes){.user_ns = (uint64_t)(user * scale.numer / scale.denom),
-                                    .system_ns = (uint64_t)(system * scale.numer / scale.denom)};
-    return 0;
+    return darwin_host_child_cpu_times(child, include_children, &times->user_ns, &times->system_ns);
 }
 
 int darwin_child_cpu_times(int broker, pid_t child, DarwinChildCpuTimes *times) {
@@ -446,13 +433,18 @@ static int register_process(InstanceJobs *instance, pid_t host, int32_t guest, i
 }
 
 int instance_jobs_start(InstanceJobs *instance, pid_t host, int32_t guest) {
-    if (instance->restoring) return EBUSY;
-    if (guest) {
+    if (!guest && instance->restoring) return EBUSY;
+    if (guest && !instance->restoring) {
         int32_t member;
         if (kernel_ptable_list(&instance->table, 0, 0, &member, 1)) return EBUSY;
     }
     int error = register_process(instance, host, guest > 0 ? guest : host, 0, 0, 0, (struct timeval){0});
-    if (!error && guest) instance->restoring = guest;
+    if (error == EEXIST && guest > 0 && instance->restoring) {
+        // Multi-process session restore: leader already restored SNAPSHOT_PROCESS_TABLE with this
+        // peer's PID; bind the peer's host PID directly.
+        error = darwin_error(kernel_ptable_set_host(&instance->table, guest, host, 0));
+    }
+    if (!error && guest && !instance->restoring) instance->restoring = guest;
     return error;
 }
 
@@ -586,7 +578,6 @@ static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request
         return 0;
     }
     if (request->operation == JOB_CHECKPOINT_RESTORED) {
-        if (instance->restoring != -1 && instance->restoring != sender) return EINVAL;
         instance->restoring = 0;
         return 0;
     }

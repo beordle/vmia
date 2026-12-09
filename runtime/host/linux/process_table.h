@@ -23,4 +23,8 @@ extern const KernelProcessTableHost linux_process_table_host;
 pid_t linux_process_fork(LinuxProcessHost *process_host, struct KernelFiles *files, struct KernelTask *task,
                          int32_t pid, uint64_t flags);
 
+// Ensures the host child reaper thread is running (used after multi-process snapshot restore
+// forks peer workers directly).
+void linux_reaper_watch(LinuxProcessHost *process_host);
+
 #endif

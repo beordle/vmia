@@ -1259,3 +1259,10 @@ int mm_fork_copy(const MmSpace *child, const MmSpace *parent) {
     if (memory->stack.size) return fork_region(child, parent, memory->stack, 1);
     return 0;
 }
+
+void mm_reset(const MmSpace *space) {
+    if (!space || !space->memory) return;
+    guest_memory_lazy_drop_all(space->memory);
+    mm_unmap(space, space->low, space->high - space->low);
+    space->memory->stack = (GuestRegion){0};
+}

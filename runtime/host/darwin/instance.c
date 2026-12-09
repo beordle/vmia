@@ -256,24 +256,55 @@ int instance_camera(const char *control, int present) {
     return transact(control, present ? CAMERA_ATTACH : CAMERA_DETACH, -1, NULL, NULL, -1, NULL);
 }
 
-static int snapshot_pid(int fd, pid_t *pid) {
+static uint32_t read_restore_member_index(int start_fd) {
+    struct stat info;
+    if (fstat(start_fd, &info) || info.st_size <= 0 || info.st_size > WORKER_START_BYTES) return 0;
+    char *buf = malloc((size_t)info.st_size);
+    if (!buf) return 0;
+    uint32_t index = 0;
+    if (pread(start_fd, buf, (size_t)info.st_size, 0) == info.st_size) {
+        WorkerStart ws;
+        if (!worker_start_decode(buf, (size_t)info.st_size, &ws)) {
+            index = ws.restore_member;
+            worker_start_free(&ws);
+        }
+    }
+    free(buf);
+    return index;
+}
+
+static int snapshot_pid(int fd, int start_fd, pid_t *pid) {
     struct stat status;
     if (fstat(fd, &status)) return errno;
     if (!S_ISREG(status.st_mode) || status.st_size <= 0) return EINVAL;
     size_t size = (size_t)status.st_size;
     void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (data == MAP_FAILED) return errno;
-    SnapshotReader reader, section;
-    uint32_t type, flags;
+    SnapshotSession *session = calloc(1, sizeof(*session));
+    int is_session = session ? snapshot_session_read(data, size, session) : -ENOMEM;
     int error = EINVAL;
-    if (!snapshot_reader_init(&reader, data, size)) {
-        while (snapshot_next(&reader, &type, &flags, &section) > 0) {
-            if (type != SNAPSHOT_PROCESS) continue;
-            uint32_t recorded = snapshot_get_u32(&section);
-            if (!section.error && recorded >= 1 && recorded <= INT32_MAX) { *pid = (pid_t)recorded; error = 0; }
-            break;
+    if (is_session == 1) {
+        uint32_t member_idx = read_restore_member_index(start_fd);
+        if (member_idx < session->members) {
+            uint32_t recorded = session->member[member_idx].pid;
+            if (recorded > 0 && recorded <= INT32_MAX) {
+                *pid = (pid_t)recorded;
+                error = 0;
+            }
+        }
+    } else if (is_session == 0) {
+        SnapshotReader reader, section;
+        uint32_t type, flags;
+        if (!snapshot_reader_init(&reader, data, size)) {
+            while (snapshot_next(&reader, &type, &flags, &section) > 0) {
+                if (type != SNAPSHOT_PROCESS) continue;
+                uint32_t recorded = snapshot_get_u32(&section);
+                if (!section.error && recorded > 0 && recorded <= INT32_MAX) { *pid = (pid_t)recorded; error = 0; }
+                break;
+            }
         }
     }
+    free(session);
     munmap(data, size);
     return error;
 }
@@ -286,8 +317,22 @@ static int start_member(Member *member, const char *worker, int broker, const in
     if (!S_ISREG(info.st_mode) || info.st_size < 8 || info.st_size > WORKER_START_BYTES) return EINVAL;
     pid_t guest = 0;
     int error;
-    if (optional->restore >= 0 && (error = snapshot_pid(optional->restore, &guest))) return error;
-    if (optional->restore < 0 && optional->restore_remote) guest = -1;
+    if (optional->restore >= 0 && (error = snapshot_pid(optional->restore, fds[1], &guest))) return error;
+    if (optional->restore < 0 && optional->restore_remote) {
+        guest = -1;
+        char *rec = malloc((size_t)info.st_size);
+        if (rec) {
+            if (pread(fds[1], rec, (size_t)info.st_size, 0) == info.st_size) {
+                WorkerStart parsed = {0};
+                if (!worker_start_decode(rec, (size_t)info.st_size, &parsed)) {
+                    if (parsed.restore_member_pid > 0 && parsed.restore_member_pid <= INT32_MAX)
+                        guest = (pid_t)parsed.restore_member_pid;
+                    worker_start_free(&parsed);
+                }
+            }
+            free(rec);
+        }
+    }
     // The worker opens the program itself, through the instance's mounts.
     int lifetime[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, lifetime)) return errno;

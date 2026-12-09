@@ -28,6 +28,7 @@
 #include "../abi/guest_abi.h"
 #include "../engine/shadow/gdb_rsp.h"
 #include "host/posix/errno_map.h"
+#include "host/posix/host_file.h"
 #include "core/instance/launch.h"
 #include "core/util/debug_options.h"
 #include "engine/shadow/x86_64.h"
@@ -41,8 +42,12 @@
 #include "core/task/seccomp.h"
 #include "core/task/task.h"
 #include "core/snapshot/snapshot.h"
+#include "core/snapshot/session_coord.h"
 #include "core/snapshot/http_source.h"
 #include "core/snapshot/lazy.h"
+#include "core/instance/instance.h"
+#include "core/instance/process_table.h"
+#include "host/posix/postcopy_tcp.h"
 #include "host/posix/snapshot_lazy.h"
 #include "arch/x86_64/insn_isa.h"
 
@@ -51,12 +56,14 @@
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct {
@@ -417,6 +424,7 @@ static void fork_child_returns(X86Thread *thread, const GuestSyscall *call, Gues
     if (request.stack) guest_abi_x86_64.set_stack_pointer(regs, request.stack);
     if (request.flags & KERNEL_CLONE_SETTLS) thread->state.fs_base = request.tls;
     darwin_guest_after_fork_ready();
+    (void)darwin_snapshot_gate_start_peer(NULL);
 }
 
 // The engine's system calls (engine/shadow/x86_64.h).
@@ -464,8 +472,8 @@ const DebugOptionInfo *const instance_debug_options[] = {x86_shadow_debug_option
                                                          worker_debug_options, NULL};
 // Rosetta's process has no App Sandbox: the worker is this executable itself.
 static const char *const sandboxes[] = {"none", NULL};
-const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .pack_root = true, .serial = true,
-                               .names = true, .detach = true, .exec = true, .snapshot = true,
+const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .empty_root = true, .pack_root = true,
+                               .serial = true, .names = true, .detach = true, .exec = true, .snapshot = true,
                                .publish = true, .gui = true, .gpu = true, .audio = true};
 
 // ---- Snapshots (core/snapshot/snapshot.h, host/darwin/snapshot_gate.h) ----------------------------
@@ -495,6 +503,7 @@ static const char *prepare_snapshot(KernelSnapshotSave *save, MmSpace *memory) {
     save->brk = worker.space.brk;
     save->thread_state = thread_state;
     save->read_file_page = darwin_guest_read_page;
+    save->compress_blocks = 1;
     return NULL;
 }
 
@@ -528,9 +537,160 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
     if (guest_cpu_host(GUEST_X86_64, &host)) return "cannot read the host CPU's features";
     MmSpace memory = darwin_x86_memory_view(&worker.space);
     KernelSnapshotRestore restore = {.memory = &memory, .host_cpu = &host, .translator = &x86_isa_translator,
-                                    .remap = start->remap, .thread = restore_thread, .host = threads};
+                                    .remap = start->remap, .thread = restore_thread, .host = threads,
+                                    .open_base_source = snapshot_http_open_base_source};
+    int multi = start->restore_member_count > 1;
+    Instance *inst = darwin_guest_process()->instance;
+    KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
+    SnapshotSessionSource *sess_src = NULL;
     int error = 0;
-    if (start->restore_url) {
+
+    if (multi) {
+        if (!coord || start->restore_member >= start->restore_member_count ||
+            start->restore_member_count > SNAPSHOT_SESSION_LIMIT)
+            return "invalid multi-process session restore parameters";
+        sess_src = calloc(1, sizeof(*sess_src));
+        if (!sess_src) return "out of memory for session snapshot";
+
+        if (start->restore_url && !strncmp(start->restore_url, "tcp://", 6)) {
+            SnapshotPostCopySource *pc_src = calloc(1, sizeof(*pc_src));
+            char pc_err[256] = {0};
+            if (!pc_src ||
+                posix_postcopy_connect_tcp(start->restore_url, &worker.lazy_source, pc_src, pc_err, sizeof(pc_err)) < 0) {
+                snprintf(message, capacity, "%s", pc_err[0] ? pc_err : "cannot connect to postcopy server");
+                free(pc_src);
+                return message;
+            }
+        } else if (start->restore_url) {
+            SnapshotHttpSource *http_src = calloc(1, sizeof(*http_src));
+            if (!http_src) { free(sess_src); return "out of memory for HTTP snapshot restore"; }
+            int allow_http = strncmp(start->restore_url, "http://", 7) == 0;
+            if (snapshot_source_http_init(&worker.lazy_source, http_src, NULL, start->restore_url, allow_http) < 0) {
+                snprintf(message, capacity, "cannot open remote snapshot: %s",
+                         http_src->last_error[0] ? http_src->last_error : start->restore_url);
+                snapshot_source_http_destroy(http_src);
+                free(http_src); free(sess_src);
+                return message;
+            }
+            worker.lazy_http = http_src;
+        } else {
+            PosixSnapshotFileSource *file_src = calloc(1, sizeof(*file_src));
+            int fd = dup(WORKER_RESTORE_FD);
+            close(WORKER_RESTORE_FD);
+            if (!file_src || fd < 0 || posix_snapshot_source_file_init(&worker.lazy_source, file_src, fd) < 0) {
+                if (fd >= 0) close(fd);
+                free(file_src); free(sess_src);
+                return "cannot open session snapshot file";
+            }
+            worker.lazy_file = file_src;
+        }
+
+        if (snapshot_session_read_source(&worker.lazy_source, sess_src) != 1 ||
+            start->restore_member >= sess_src->session.members) {
+            snapshot_session_source_release(sess_src);
+            free(sess_src);
+            return "snapshot is not a valid multi-process session";
+        }
+
+        // Peers wait until leader finishes restoring PROCESS_TABLE, TMPFS, and shared pipes/PTYs.
+        if (start->restore_member > 0 &&
+            snapshot_coord_restore_wait_leader(coord, 15000, posix_snapshot_sleep_1ms) != 0) {
+            snapshot_session_source_release(sess_src);
+            free(sess_src);
+            return "session leader failed to restore";
+        }
+
+        if (start->restore_lazy) {
+            SnapshotLazy *lazy = calloc(1, sizeof(*lazy));
+            PosixSnapshotLazyHost *lazy_host = calloc(1, sizeof(*lazy_host));
+            if (!lazy || !lazy_host ||
+                posix_snapshot_lazy_host_init(lazy_host, &worker.memory, &worker.lazy_ops) < 0) {
+                if (lazy_host) posix_snapshot_lazy_host_destroy(lazy_host);
+                free(lazy); free(lazy_host);
+                snapshot_coord_restore_signal_fail(coord, start->restore_member);
+                snapshot_session_source_release(sess_src);
+                free(sess_src);
+                return "cannot initialize lazy session snapshot pager";
+            }
+            snapshot_lazy_init(lazy, &worker.memory, &worker.lazy_source, &worker.lazy_ops, lazy_host, 0);
+            if (start->restore_url) {
+                (void)snapshot_lazy_set_primary_ref(lazy, start->restore_url,
+                                                    worker.lazy_http ? worker.lazy_http->etag : "");
+                snapshot_prefetch_sequential_init(&worker.lazy_prefetch_state, UINT64_C(1) << 20, &worker.lazy_prefetch);
+                snapshot_lazy_set_policies(lazy, &worker.lazy_prefetch, NULL);
+            }
+            worker.lazy = lazy;
+            worker.lazy_host = lazy_host;
+            restore.lazy = lazy;
+        }
+
+        SnapshotSessionMemberSpan span = sess_src->member_span[start->restore_member];
+        SnapshotSubSource sub;
+        SnapshotSource member_src;
+        snapshot_source_sub_init(&member_src, &sub, &worker.lazy_source, span.offset, span.size);
+        darwin_guest_checkpoint_restore(&restore);
+        restore.session = &sess_src->session;
+        restore.share_file = posix_snapshot_share_file;
+        restore.required_pid = (int32_t)span.pid;
+        restore.source_base = span.offset;
+        error = kernel_snapshot_restore_source(&restore, &member_src);
+
+        if (error || !threads->count) {
+            snapshot_coord_restore_signal_fail(coord, start->restore_member);
+        } else if (start->restore_member == 0) {
+            if (snapshot_coord_restore_leader_wait(coord, start->restore_member_count, 15000,
+                                                   posix_snapshot_sleep_1ms) != 0) {
+                error = -LINUX_EIO;
+                snprintf(restore.message, sizeof(restore.message), "a peer member failed to restore");
+            } else {
+                kernel_snapshot_finish_session_tmpfs(restore.files);
+                posix_snapshot_release_shared_files(inst);
+                kernel_snapshot_restore_release(&restore);
+                snapshot_coord_restore_leader_go(coord);
+            }
+        } else {
+            (void)kernel_ptable_set_host(inst->processes, darwin_guest_process()->pid, getpid(), 0);
+            if (snapshot_coord_restore_peer_wait(coord, 15000, posix_snapshot_sleep_1ms) != 0) {
+                error = -LINUX_EIO;
+                snprintf(restore.message, sizeof(restore.message), "session restore aborted");
+            }
+        }
+        snapshot_session_source_release(sess_src);
+        free(sess_src);
+    } else if (start->restore_url && !strncmp(start->restore_url, "tcp://", 6)) {
+        SnapshotPostCopySource *pc_src = calloc(1, sizeof(*pc_src));
+        if (!pc_src) return "out of memory for postcopy restore";
+        char pc_err[256] = {0};
+        if (posix_postcopy_connect_tcp(start->restore_url, &worker.lazy_source, pc_src, pc_err, sizeof(pc_err)) < 0) {
+            snprintf(message, capacity, "%s", pc_err[0] ? pc_err : "cannot connect to postcopy server");
+            free(pc_src);
+            return message;
+        }
+        if (start->restore_lazy) {
+            SnapshotLazy *lazy = calloc(1, sizeof(*lazy));
+            PosixSnapshotLazyHost *lazy_host = calloc(1, sizeof(*lazy_host));
+            if (!lazy || !lazy_host ||
+                posix_snapshot_lazy_host_init(lazy_host, &worker.memory, &worker.lazy_ops) < 0) {
+                if (lazy_host) posix_snapshot_lazy_host_destroy(lazy_host);
+                free(lazy); free(lazy_host);
+                snapshot_postcopy_client_destroy(pc_src);
+                free(pc_src);
+                return "cannot initialize lazy postcopy snapshot pager";
+            }
+            snapshot_lazy_init(lazy, &worker.memory, &worker.lazy_source, &worker.lazy_ops, lazy_host, 0);
+            worker.lazy = lazy;
+            worker.lazy_host = lazy_host;
+            restore.lazy = lazy;
+            restore.source_base = 0;
+        }
+        darwin_guest_checkpoint_restore(&restore);
+        restore.required_pid = 0;
+        error = kernel_snapshot_restore_source(&restore, &worker.lazy_source);
+        if (!start->restore_lazy) {
+            snapshot_postcopy_client_destroy(pc_src);
+            free(pc_src);
+        }
+    } else if (start->restore_url) {
         SnapshotHttpSource *http_src = calloc(1, sizeof(*http_src));
         if (!http_src) return "out of memory for HTTP snapshot restore";
         int allow_http = strncmp(start->restore_url, "http://", 7) == 0;
@@ -552,6 +712,7 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
                 return "cannot initialize lazy HTTP snapshot pager";
             }
             snapshot_lazy_init(lazy, &worker.memory, &worker.lazy_source, &worker.lazy_ops, lazy_host, 0);
+            (void)snapshot_lazy_set_primary_ref(lazy, start->restore_url, http_src->etag);
             snapshot_prefetch_sequential_init(&worker.lazy_prefetch_state, UINT64_C(1) << 20, &worker.lazy_prefetch);
             snapshot_lazy_set_policies(lazy, &worker.lazy_prefetch, NULL);
             worker.lazy = lazy;
@@ -676,7 +837,11 @@ static int restore_main(const WorkerStart *start, int snapshots) {
     if (darwin_x86_shadow_thread_stacks(&first->state, &first->stacks))
         return report("cannot allocate the x86-64 thread stacks");
     if (darwin_guest_checkpoint_restored()) return report("the instance did not take the restored process");
-    if (snapshots && darwin_snapshot_gate_start(&snapshot_engine)) return report("cannot answer the snapshot gate");
+    if (start->restore_member_count > 1 && start->restore_member > 0) {
+        if (darwin_snapshot_gate_start_peer(&snapshot_engine)) return report("cannot answer the peer snapshot gate");
+    } else if (snapshots && darwin_snapshot_gate_start(&snapshot_engine)) {
+        return report("cannot answer the snapshot gate");
+    }
     worker_start_ready(start);
     if (sigsetjmp(first->exit, 0)) pthread_exit(NULL);
     darwin_x86_shadow_run_thread(&first->state);
@@ -700,6 +865,7 @@ int darwin_worker_main(const WorkerStart *start) {
     static DarwinGuestSettings settings = {.streams = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}};
     settings.egress = start->egress;
     settings.dns = start->dns;
+    settings.root_url = start->root_url;
     settings.publish = start->publish.items;
     settings.publish_count = start->publish.count;
     darwin_guest_set_settings(&settings);

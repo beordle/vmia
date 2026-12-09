@@ -10,7 +10,15 @@
 
 // Instance-local datagrams published by the guest device manager. Live queued
 // messages, like kernel hotplug notifications, are not checkpoint state.
-enum { KERNEL_UDEV_PACKETS = 16, KERNEL_UDEV_MESSAGE_MAX = 8192 };
+#include "core/instance/instance_limits.h"
+
+#ifndef HOST_UDEV_PACKETS
+#define HOST_UDEV_PACKETS 16
+#endif
+#ifndef HOST_NETLINK_PACKETS
+#define HOST_NETLINK_PACKETS 256
+#endif
+enum { KERNEL_UDEV_PACKETS = HOST_UDEV_PACKETS, KERNEL_UDEV_MESSAGE_MAX = 8192 };
 typedef struct {
     uint32_t port, pid, destination, length;
     unsigned char bytes[KERNEL_UDEV_MESSAGE_MAX];
@@ -31,7 +39,7 @@ typedef struct {
 // (KERNEL_OBJECT_NETLINK, core/instance/object.h); and the ports, unique per protocol across the
 // instance as Linux's port ids are. A socket's replies (to its route requests) are packets of a
 // pool. Pointer-free; zeroed is empty.
-enum { KERNEL_NETLINK_PACKETS = 256, KERNEL_NETLINK_PACKET = 4096 };
+enum { KERNEL_NETLINK_PACKETS = HOST_NETLINK_PACKETS, KERNEL_NETLINK_PACKET = 4096 };
 
 typedef struct {
     KernelObjectId id;   // its object; {0, 0} for a free record

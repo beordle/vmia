@@ -11,6 +11,8 @@
 #include "dir_fs.h"
 #include "fork.h"
 #include "snapshot.h"
+#include "host/win32/postcopy_tcp.h"
+#include "core/snapshot/http_source.h"
 #include "core/linux_errno.h"
 #include "../../core/instance/launch.h"
 #include "../../core/net/dns.h"
@@ -336,6 +338,37 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
             grouped = snapshot_session_read(data, size, &session);
             UnmapViewOfFile(data);
             if (grouped < 0) return report("invalid or unsupported snapshot format", ERROR_INVALID_DATA);
+        } else if (worker.start.restore_url && !strncmp(worker.start.restore_url, "tcp://", 6)) {
+            SnapshotPostCopySource *pc = calloc(1, sizeof(*pc));
+            SnapshotSessionSource *sess_src = calloc(1, sizeof(*sess_src));
+            SnapshotSource src;
+            if (!pc || !sess_src || win32_postcopy_connect_tcp(worker.start.restore_url, &src, pc, NULL, 0) < 0) {
+                if (pc) snapshot_postcopy_client_destroy(pc);
+                free(pc); free(sess_src);
+                return report("connect to postcopy snapshot server", ERROR_INVALID_DATA);
+            }
+            grouped = snapshot_session_read_source(&src, sess_src);
+            if (grouped == 1) session = sess_src->session;
+            snapshot_session_source_release(sess_src);
+            snapshot_postcopy_client_destroy(pc);
+            free(sess_src); free(pc);
+            if (grouped < 0) return report("invalid or unsupported postcopy snapshot format", ERROR_INVALID_DATA);
+        } else if (worker.start.restore_url) {
+            SnapshotHttpSource *hsrc = calloc(1, sizeof(*hsrc));
+            SnapshotSessionSource *sess_src = calloc(1, sizeof(*sess_src));
+            SnapshotSource src;
+            int allow_http = strncmp(worker.start.restore_url, "http://", 7) == 0;
+            if (!hsrc || !sess_src || snapshot_source_http_init(&src, hsrc, NULL, worker.start.restore_url, allow_http) < 0) {
+                if (hsrc) snapshot_source_http_destroy(hsrc);
+                free(hsrc); free(sess_src);
+                return report("open remote snapshot", ERROR_INVALID_DATA);
+            }
+            grouped = snapshot_session_read_source(&src, sess_src);
+            if (grouped == 1) session = sess_src->session;
+            snapshot_session_source_release(sess_src);
+            snapshot_source_http_destroy(hsrc);
+            free(sess_src); free(hsrc);
+            if (grouped < 0) return report("invalid or unsupported remote snapshot format", ERROR_INVALID_DATA);
         }
         DWORD error = windows_broker_open_with_serial(sid, &launch->serial);
         if (error) return report("make the instance's broker", error);
@@ -542,6 +575,9 @@ static int set_root(WindowsWorkerOptions *worker, const RunSpec *spec) {
     const RunMount *root = &spec->root;
     if (spec->root_kind == RUN_ROOT_DIRECTORY) {
         if (add_mount(worker, root)) return -1;
+    } else if (!strncmp(root->host, "http://", 7) || !strncmp(root->host, "https://", 8)) {
+        worker->start.root_url = root->host;
+        worker->rootfs_writable = !root->read_only;
     } else if ((worker->rootfs = open_host(root->host, 0)) == INVALID_HANDLE_VALUE) {
         return fail("cannot open the rootfs pack %s (0x%lx)", root->host, GetLastError());
     } else {
@@ -644,9 +680,15 @@ static int read_spec(const RunSpec *spec, Request *request) {
     if (spec->restore) {
         // The snapshot has the program, its arguments, its environment and its CPU.
         worker->start.restore = true;
+        worker->start.restore_lazy = spec->restore_lazy;
         worker->start.cpu = NULL;
-        if ((worker->snapshot = open_host(spec->restore, 0)) == INVALID_HANDLE_VALUE)
+        if (strncmp(spec->restore, "http://", 7) == 0 || strncmp(spec->restore, "https://", 8) == 0 ||
+            strncmp(spec->restore, "tcp://", 6) == 0) {
+            worker->start.restore_url = spec->restore;
+            worker->snapshot = INVALID_HANDLE_VALUE;
+        } else if ((worker->snapshot = open_host(spec->restore, 0)) == INVALID_HANDLE_VALUE) {
             return fail("cannot open the snapshot %s (0x%lx)", spec->restore, GetLastError());
+        }
     } else {
         if (!(request->caller = caller_environment()) ||
             run_spec_environment(spec, request->caller, &request->environment))
@@ -848,11 +890,12 @@ int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) 
     free(caller);
     if (error) return fail("exec: %s", error == -LINUX_E2BIG ? "the arguments and environment are too long"
                                                              : "the request cannot be made");
-    // Without -i the process reads nothing: an empty standard input.
-    HANDLE input = spec->interactive ? GetStdHandle(STD_INPUT_HANDLE)
-                                     : CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                                                   OPEN_EXISTING, 0, NULL);
-    if (!spec->interactive && input == INVALID_HANDLE_VALUE) {
+    // Without -i/-t the process reads nothing: an empty standard input.
+    bool take_stdin = spec->interactive || spec->tty;
+    HANDLE input = take_stdin ? GetStdHandle(STD_INPUT_HANDLE)
+                              : CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                            OPEN_EXISTING, 0, NULL);
+    if (!take_stdin && input == INVALID_HANDLE_VALUE) {
         free(request);
         return fail("exec: cannot open NUL (0x%lx)", GetLastError());
     }

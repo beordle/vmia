@@ -53,6 +53,7 @@ typedef struct {
     size_t size;
     uint64_t arm_calls;
     uint64_t fill_calls;
+    uint64_t unarm_calls;
     unsigned last_fill_perms;
     int fatal_called;
 } MockHost;
@@ -64,6 +65,15 @@ static int mock_arm(void *ctx, uint64_t start, size_t length, int shared) {
     MockHost *h = ctx;
     h->arm_calls++;
     return 0;
+}
+
+static void mock_unarm(void *ctx, uint64_t start, size_t length, unsigned perms, int shared) {
+    (void)start;
+    (void)length;
+    (void)perms;
+    (void)shared;
+    MockHost *h = ctx;
+    h->unarm_calls++;
 }
 
 static int mock_fill(void *ctx, uint64_t start, size_t length, const void *data, unsigned perms, int shared) {
@@ -512,11 +522,141 @@ static void test_http_range_source_lazy_restore(void) {
     free(expected);
 }
 
+static void test_lz4_codec_and_lazy_decompress(void) {
+    const size_t raw_len = 65536;
+    unsigned char *raw = malloc(raw_len);
+    unsigned char *comp = malloc(raw_len + 4096);
+    unsigned char *out = calloc(1, raw_len);
+    CHECK(raw && comp && out);
+    for (size_t i = 0; i < raw_len; ++i) {
+        raw[i] = (i < 16384) ? (unsigned char)(i & 0x3f) : (i < 49152 ? 0xaa : (unsigned char)((i * 37) & 0xff));
+    }
+    size_t comp_len = 0;
+    CHECK_EQ(snapshot_lz4_compress(raw, raw_len, comp, raw_len + 4096, &comp_len), 0);
+    CHECK(comp_len > 0 && comp_len < raw_len / 2);
+    CHECK_EQ(snapshot_lz4_decompress(comp, comp_len, out, raw_len), 0);
+    CHECK_EQ(memcmp(raw, out, raw_len), 0);
+
+    // Lazy fault on a compressed LZ4 chunk with SHA-256 verification + partial drop invariant.
+    unsigned char digest[32];
+    Sha256 h;
+    sha256_init(&h);
+    sha256_update(&h, raw, raw_len);
+    sha256_final(&h, digest);
+
+    SnapshotMemorySource msrc;
+    SnapshotSource src;
+    snapshot_source_memory_init(&src, &msrc, comp, comp_len);
+
+    unsigned char *guest = calloc(1, raw_len);
+    GuestMemory mem;
+    GuestRegion reg = {.start = {0x100000}, .size = raw_len, .permissions = GUEST_READ | GUEST_WRITE};
+    memset(&mem, 0, sizeof(mem));
+    mem.page_size = 4096;
+    mem.regions = &reg;
+    mem.region_count = 1;
+    mem.fixed_backing = guest;
+    mem.fixed_start = 0x100000;
+    mem.fixed_end = 0x100000 + raw_len;
+
+    MockHost mhost = {.ram = guest, .base = 0x100000, .size = raw_len};
+    SnapshotLazyOps ops = {.arm = mock_arm, .fill = mock_fill, .unarm = mock_unarm};
+    SnapshotLazy lazy;
+    snapshot_lazy_init(&lazy, &mem, &src, &ops, &mhost, raw_len);
+    CHECK_EQ(snapshot_lazy_add(&lazy, 0x100000, raw_len, 0, comp_len, SNAPSHOT_LAZY_CODEC_LZ4, 0, digest), 0);
+    CHECK_EQ(snapshot_lazy_arm_all(&lazy), 0);
+    // Partial drop on a compressed chunk must materialize first (Invariant 2) instead of corrupting offset.
+    snapshot_lazy_drop(&lazy, 0x100000, 4096);
+    CHECK_EQ(memcmp(guest + 4096, raw + 4096, raw_len - 4096), 0);
+    CHECK_EQ(snapshot_lazy_active(&lazy), 0);
+
+    snapshot_lazy_destroy(&lazy);
+    free(guest);
+    free(raw);
+    free(comp);
+    free(out);
+}
+
+static void test_block_cache_hits_and_eviction(void) {
+    unsigned char backing[4 * 4096];
+    for (size_t i = 0; i < sizeof(backing); ++i) backing[i] = (unsigned char)((i * 13 + 7) & 0xff);
+    SnapshotMemorySource msrc;
+    SnapshotSource raw_src;
+    snapshot_source_memory_init(&raw_src, &msrc, backing, sizeof(backing));
+
+    SnapshotBlockCache cache;
+    CHECK_EQ(snapshot_block_cache_init(&cache, &raw_src, 4096, 2), 0);
+    unsigned char buf[4096];
+    CHECK_EQ(cache.source.read(cache.source.context, 0, 4096, buf), 0);
+    CHECK_EQ(memcmp(buf, backing, 4096), 0);
+    CHECK_EQ(cache.misses, 1);
+    CHECK_EQ(cache.hits, 0);
+
+    // Second read of block 0 hits cache.
+    CHECK_EQ(cache.source.read(cache.source.context, 128, 256, buf), 0);
+    CHECK_EQ(memcmp(buf, backing + 128, 256), 0);
+    CHECK_EQ(cache.hits, 1);
+
+    // Read blocks 1 and 2 -> evicts block 0 (only 2 slots).
+    CHECK_EQ(cache.source.read(cache.source.context, 4096, 4096, buf), 0);
+    CHECK_EQ(cache.source.read(cache.source.context, 8192, 4096, buf), 0);
+    CHECK_EQ(cache.misses, 3);
+    CHECK_EQ(memcmp(buf, backing + 8192, 4096), 0);
+
+    snapshot_block_cache_destroy(&cache);
+}
+
+static void test_lazy_fork_zero_pull_and_unarm_on_drop(void) {
+    const size_t total = 3 * 4096;
+    unsigned char data[3 * 4096];
+    memset(data, 0x5a, sizeof(data));
+    SnapshotMemorySource msrc;
+    SnapshotSource src;
+    snapshot_source_memory_init(&src, &msrc, data, sizeof(data));
+
+    unsigned char pbuf[3 * 4096] = {0}, cbuf[3 * 4096] = {0};
+    GuestRegion pregs[2] = {
+        {.start = {0x200000}, .size = 2 * 4096, .permissions = GUEST_READ | GUEST_WRITE},
+        {.start = {0x202000}, .size = 4096, .permissions = GUEST_READ | GUEST_WRITE | GUEST_WIPEONFORK},
+    };
+    GuestMemory pmem = {.page_size = 4096, .regions = pregs, .region_count = 2,
+                        .fixed_backing = pbuf, .fixed_start = 0x200000, .fixed_end = 0x200000 + total};
+    GuestMemory cmem = pmem;
+    cmem.fixed_backing = cbuf;
+
+    MockHost phost = {.ram = pbuf, .base = 0x200000, .size = total};
+    MockHost chost = {.ram = cbuf, .base = 0x200000, .size = total};
+    SnapshotLazyOps ops = {.arm = mock_arm, .fill = mock_fill, .unarm = mock_unarm};
+
+    SnapshotLazy plazy, clazy;
+    snapshot_lazy_init(&plazy, &pmem, &src, &ops, &phost, total);
+    CHECK_EQ(snapshot_lazy_add(&plazy, 0x200000, total, 0, total, SNAPSHOT_LAZY_CODEC_RAW, 0, NULL), 0);
+    CHECK_EQ(snapshot_lazy_arm_all(&plazy), 0);
+
+    // Zero-pull fork: clones remaining missing descriptors with 0 source reads, trims WIPEONFORK tail.
+    CHECK_EQ(snapshot_lazy_fork(&clazy, &plazy, &cmem, &ops, &chost), 1);
+    CHECK_EQ(plazy.stats.source_reads, 0);
+    CHECK_EQ(clazy.stats.source_reads, 0);
+    CHECK_EQ(clazy.count, 1);
+    CHECK_EQ(clazy.chunks[0].length, 2 * 4096);
+
+    // Invariant 1: MADV_DONTNEED drop on parent must call ops->unarm on still-mapped page.
+    size_t unarms_before = phost.unarm_calls;
+    snapshot_lazy_drop(&plazy, 0x200000, 4096);
+    CHECK(phost.unarm_calls > unarms_before);
+
+    snapshot_lazy_destroy(&clazy);
+    snapshot_lazy_destroy(&plazy);
+}
+
 int main(void) {
     test_core_lazy_lifecycle();
     test_sha256_verify();
     test_drop_and_split();
     test_posix_hardware_fault_restore();
     test_http_range_source_lazy_restore();
+    test_lz4_codec_and_lazy_decompress();
+    test_block_cache_hits_and_eviction();
+    test_lazy_fork_zero_pull_and_unarm_on_drop();
     return check_result();
 }

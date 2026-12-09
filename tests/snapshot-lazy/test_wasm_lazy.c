@@ -5,7 +5,7 @@
 #include "core/linux_errno.h"
 #include "core/mm/mm.h"
 #include "core/snapshot/lazy.h"
-#include "host/wasm/snapshot_lazy.h"
+#include "host/nommu/snapshot_lazy.h"
 
 #include <stdint.h>
 #include <stdio.h>

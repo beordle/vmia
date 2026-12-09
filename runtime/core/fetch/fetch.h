@@ -54,6 +54,18 @@ typedef struct {
 int fetch_range(const FetchSettings *settings, const char *url, const FetchRangeRequest *req,
                 void *out, FetchRangeResult *res, char *message, size_t capacity);
 
+// Reusable HTTP/1.1 Keep-Alive Range session: keeps the TCP + TLS connection open across
+// consecutive Range requests (eliminating 2 RTTs of TCP+TLS handshake per cold page fault),
+// automatically reconnecting once if the server closes an idle connection and caching 3xx redirects.
+// Not internally synchronized; callers sharing one session across threads serialize access.
+typedef struct FetchRangeSession FetchRangeSession;
+
+FetchRangeSession *fetch_range_session_new(const FetchSettings *settings, const char *url, int allow_http,
+                                           char *message, size_t capacity);
+int fetch_range_session_read(FetchRangeSession *session, const FetchRangeRequest *req, void *out,
+                             FetchRangeResult *res, char *message, size_t capacity);
+void fetch_range_session_free(FetchRangeSession *session);
+
 // Whether NO_PROXY's `list` names `host` (a name in lower case, or an address): "*" names every
 // host; an entry names a host that is it or ends in "." and it (a leading "." or "*." of the
 // entry ignored); an address with a prefix length ("10.0.0.0/8", "fd00::/8") names the addresses

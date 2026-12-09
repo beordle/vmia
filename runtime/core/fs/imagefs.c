@@ -447,6 +447,39 @@ int kernel_imagefs_contents(const GuestFdResource *resource, const void **bytes,
     return 0;
 }
 
+int kernel_imagefs_is_file(const GuestFdResource *resource) {
+    if (!resource || resource->ops != &file_ops) return 0;
+    const ImageFile *file = resource->metadata;
+    return is_type(file->entry.mode, MODE_REGULAR) ? 1 : 0;
+}
+
+int kernel_imagefs_read_slice(const GuestFdResource *resource, uint64_t offset, size_t length,
+                              unsigned char **out_buf, size_t *out_len) {
+    if (!kernel_imagefs_is_file(resource) || !out_buf || !out_len) return -LINUX_EINVAL;
+    *out_buf = NULL;
+    *out_len = 0;
+    const ImageFile *file = resource->metadata;
+    Record record = record_at(file->fs, file->entry.index);
+    if (offset >= record.length || !length) return 0;
+    uint64_t avail = record.length - offset;
+    size_t want = (uint64_t)length < avail ? length : (size_t)avail;
+    unsigned char *buf = malloc(want);
+    if (!buf) return -LINUX_ENOMEM;
+    size_t done = 0;
+    while (done < want) {
+        int64_t got = file_ops.pread(resource->metadata, buf + done, want - done, (int64_t)(offset + done));
+        if (got < 0) {
+            free(buf);
+            return (int)got;
+        }
+        if (got == 0) break;
+        done += (size_t)got;
+    }
+    *out_buf = buf;
+    *out_len = done;
+    return 0;
+}
+
 // ---- Checking an image ------------------------------------------------------------------------
 
 // The image is not one: what was read of it goes.
@@ -579,7 +612,30 @@ static KernelImageBlockEntry *block_cache_find(KernelImageBlockCache *cache, uin
     return NULL;
 }
 
+static void block_cache_evict_lru(KernelImageBlockCache *cache, size_t incoming) {
+    if (!cache->max_bytes) return;
+    while (cache->count > 0 && cache->cached_bytes + incoming > cache->max_bytes) {
+        size_t victim = 0;
+        uint64_t oldest = cache->entries[0].stamp;
+        for (size_t i = 1; i < cache->count; ++i) {
+            if (cache->entries[i].stamp < oldest) {
+                oldest = cache->entries[i].stamp;
+                victim = i;
+            }
+        }
+        cache->cached_bytes -= cache->entries[victim].valid_bytes;
+        free(cache->entries[victim].data);
+        if (victim + 1 < cache->count) {
+            memmove(&cache->entries[victim], &cache->entries[victim + 1],
+                    (cache->count - victim - 1) * sizeof(KernelImageBlockEntry));
+        }
+        cache->count--;
+        cache->evictions++;
+    }
+}
+
 static int block_cache_insert(KernelImageBlockCache *cache, uint64_t block_index, unsigned char *data, size_t valid) {
+    block_cache_evict_lru(cache, valid);
     size_t lo = 0, hi = cache->count;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
@@ -587,6 +643,7 @@ static int block_cache_insert(KernelImageBlockCache *cache, uint64_t block_index
         else hi = mid;
     }
     if (lo < cache->count && cache->entries[lo].block_index == block_index) {
+        cache->entries[lo].stamp = ++cache->clock;
         free(data);
         return 0;
     }
@@ -604,8 +661,14 @@ static int block_cache_insert(KernelImageBlockCache *cache, uint64_t block_index
         memmove(&cache->entries[lo + 1], &cache->entries[lo],
                 (cache->count - lo) * sizeof(KernelImageBlockEntry));
     }
-    cache->entries[lo] = (KernelImageBlockEntry){.block_index = block_index, .data = data, .valid_bytes = valid};
+    cache->entries[lo] = (KernelImageBlockEntry){
+        .block_index = block_index,
+        .data = data,
+        .valid_bytes = valid,
+        .stamp = ++cache->clock,
+    };
     cache->count++;
+    cache->cached_bytes += valid;
     return 0;
 }
 
@@ -626,6 +689,7 @@ static int block_cache_read(void *context, uint64_t offset, void *out, size_t le
         kernel_mutex_lock(&cache->lock);
         KernelImageBlockEntry *e = block_cache_find(cache, blk);
         if (e) {
+            e->stamp = ++cache->clock;
             memcpy(dst + done, e->data + blk_off, want);
             kernel_mutex_unlock(&cache->lock);
             done += want;
@@ -687,6 +751,7 @@ void kernel_image_block_cache_init(KernelImageBlockCache *cache, uint64_t total_
     cache->context = context;
     cache->size = total_size;
     cache->block_size = block_size ? block_size : 65536u;
+    cache->max_bytes = KERNEL_IMAGE_CACHE_DEFAULT_MAX_BYTES;
     kernel_mutex_init(&cache->lock);
     *out_source = (KernelImageSource){
         .read = block_cache_read,
@@ -694,6 +759,14 @@ void kernel_image_block_cache_init(KernelImageBlockCache *cache, uint64_t total_
         .bytes = NULL,
         .size = total_size,
     };
+}
+
+void kernel_image_block_cache_set_limit(KernelImageBlockCache *cache, size_t max_bytes) {
+    if (!cache) return;
+    kernel_mutex_lock(&cache->lock);
+    cache->max_bytes = max_bytes;
+    block_cache_evict_lru(cache, 0);
+    kernel_mutex_unlock(&cache->lock);
 }
 
 void kernel_image_block_cache_destroy(KernelImageBlockCache *cache) {
