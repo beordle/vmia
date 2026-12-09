@@ -65,6 +65,10 @@ int vmia_ios_set_terminal_size(VmiaIosInstance *instance, unsigned rows, unsigne
 int vmia_ios_signal(VmiaIosInstance *instance, int signal);
 // Ends the instance as SIGKILL does: `exited` follows with 137.
 int vmia_ios_stop(VmiaIosInstance *instance);
+// Captures a snapshot of the running instance into `path` (compatible with macOS arm64 and Linux
+// aarch64). When `exit_after` is non-zero, ends the instance cleanly with status 0 after saving.
+// Returns 0 or a positive host errno, with why in `message` on failure.
+int vmia_ios_snapshot(VmiaIosInstance *instance, const char *path, int exit_after, char *message, size_t capacity);
 // Waits until `exited` was called, and gives the status it was called with.
 int vmia_ios_wait(VmiaIosInstance *instance, int *status);
 // Joins the instance's threads and releases its service, console, and guest address space.

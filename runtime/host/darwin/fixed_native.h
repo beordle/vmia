@@ -6,6 +6,7 @@
 #include "core/util/debug_options.h"
 #include "core/task/inprocess.h"
 #include "core/task/program.h"
+#include "snapshot_gate.h"
 #include "window_memory.h"
 #include <pthread.h>
 #include <stddef.h>
@@ -41,6 +42,7 @@ int fixed_native_restore(DarwinGuestSpace *space, int diagnostic_fd, int trace, 
                          void (*resumed)(const void *context), const void *context);
 
 void fixed_native_reset(DarwinGuestSpace *space);
+const DarwinSnapshotEngine *fixed_native_snapshot_engine(void);
 // The address space of the guest process whose memory `process` runs in.
 DarwinGuestSpace *fixed_native_space(const KernelProcess *process);
 void fixed_native_fork_child(int host_writes);

@@ -38,5 +38,10 @@ int darwin_snapshot_gate_start_peer(const DarwinSnapshotEngine *engine);
 // A host fork's child: closes its copies of the leader's gate and stream fds, keeping gate_engine
 // so darwin_snapshot_gate_start_peer() can re-arm peer checkpointing once the child is ready.
 void darwin_snapshot_gate_forked(void);
+// Captures a snapshot of the running in-process instance directly into `path` (used by iOS where
+// there is no supervisor control socket). Returns 0 or a positive host errno, with reason in
+// `message` on failure.
+int darwin_snapshot_capture_file(const DarwinSnapshotEngine *engine, const char *path, int same_cpu, char *message,
+                                 size_t capacity);
 
 #endif

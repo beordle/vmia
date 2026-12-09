@@ -5,6 +5,7 @@
 
 #include "core/instance/launch.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
@@ -359,4 +360,42 @@ int instance_tree_commit(InstanceTree *tree) {
 void instance_tree_abort(InstanceTree *tree) {
     remove_tree(tree->partial);
     free_tree(tree);
+}
+
+int instance_list_dir(const char *directory, void (*each)(const char *name, void *context), void *context) {
+    DIR *dir = opendir(directory);
+    if (!dir) {
+        if (errno == ENOENT) return 0;
+        fprintf(stderr, "vmia: cannot read %s: %s\n", directory, strerror(errno));
+        return INSTANCE_FAILED;
+    }
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        each(entry->d_name, context);
+    }
+    closedir(dir);
+    return 0;
+}
+
+int instance_remove_tree(const char *path) {
+    struct stat st;
+    if (lstat(path, &st)) {
+        if (errno == ENOENT) return 0;
+        fprintf(stderr, "vmia: cannot stat %s: %s\n", path, strerror(errno));
+        return INSTANCE_FAILED;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        if (unlink(path)) {
+            fprintf(stderr, "vmia: cannot remove %s: %s\n", path, strerror(errno));
+            return INSTANCE_FAILED;
+        }
+        return 0;
+    }
+    remove_tree(path);
+    if (!lstat(path, &st)) {
+        fprintf(stderr, "vmia: cannot remove %s\n", path);
+        return INSTANCE_FAILED;
+    }
+    return 0;
 }
