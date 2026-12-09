@@ -20,7 +20,7 @@
    - `watch_protect()` 统一协调 `watch.c`（`W` 位）与 `hybrid`（`X` 位）：放行写入前先 `hybrid_drop_page_locked()` 摘掉 `PROT_EXEC`（内核全核 TLB shootdown），再设 `PROT_READ | PROT_WRITE`；重设只读监视时保留已审批原生页的 `PROT_EXEC`。
 
 4. **入场基线扫描与多字节特征排雷**
-   - `hybrid_page_has_forbidden_bytes()` 对整页 4096 字节做逐字节偏移扫描（零硬件/内核特性依赖），严格禁止 `cpuid`（`0f a2`）、`rdtsc`（`0f 31`，防泄漏宿主 TSC）、`rdtscp`（`0f 01 f9`）、`xgetbv`（`0f 01 d0`）、`rdpkru`/`wrpkru`（`0f 01 ee/ef`）、`sysenter`（`0f 34`）、`int 0x80`（`cd 80`）、`rdfsbase`/`rdgsbase`/`wrfsbase`/`wrgsbase`（`0f ae c0..df`），以及策略拦截时的 `rdrand`/`rdseed`（`0f c7 f0..ff`）；ring-0 特权指令（`sysret`/`sysexit` 等）由 CPU 硬件直接 `#GP`/`#UD` 拦截。
+   - `hybrid_page_has_forbidden_bytes()` 对整页 4096 字节做逐字节偏移扫描（零硬件/内核特性依赖），覆盖当前最新 Intel（至 Xeon 6 / Arrow Lake）与 AMD（至 Zen 5 Turin）的全部已知多字节宿主状态/计时/核心号/段基址/系统入口指令：`cpuid`（`0f a2`）、`rdtsc`（`0f 31`）、`rdtscp`（`0f 01 f9`）、AMD `rdpru`（`0f 01 fd`）、`xgetbv`（`0f 01 d0`）、`enclu`（`0f 01 d7`）、`uiret`/`testui`/`rdpkru`/`clui`/`wrpkru`/`stui`（`0f 01 ec..ef`）、`sysenter`（`0f 34`）、`int 0x80`（`cd 80`）、`rdfsbase`/`rdgsbase`/`wrfsbase`/`wrgsbase`（`0f ae c0..df`）、Intel `tpause`/`umwait`/`umonitor`（`0f ae f0..f7`）、`rdpid`（`0f c7 f8..ff`），以及策略拦截时的 `rdrand`/`rdseed`（`0f c7 f0..ff`）；ring-0 特权指令（`sysret`/`sysexit` 等）由 CPU 硬件直接 `#GP`/`#UD` 拦截。
    - `hybrid_scan_page_bytes()` 复用 `x86_decode()`（允许跨越页尾最多 15 字节解码避免截断误拒）、`x86_insn_system()`、`x86_insn_classify()` 与 `x86_isa_requirement()` / `guest_isa_action()`，放行 `fs:` 指令及 `fs:` 间接跳转，拒绝 `gs:`、未允许的系统指令、`rdtsc`/`rdtscp`、策略拦截指令或超出命名 CPU 基线的指令。
    - **模式分级与理论边界**：vmia 提供三档执行模型——① Shadow 窗口模式（访存掩码隔离）；② 默认 Shadow 无窗口模式（受信任程序、100% 翻译语义）；③ `--debug shadow-hybrid`（受信任程序、页级原生加速）。x86-64 变长指令的单字节前缀（`0x65` `GS:`、`0x62` EVEX）及同进程普通访存无法靠裸字节扫描限制，强隔离场景仍应使用默认纯 Shadow 或窗口模式。
 
