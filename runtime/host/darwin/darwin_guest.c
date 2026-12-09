@@ -21,6 +21,8 @@
 #include "../posix/host_events.h"
 #include "../../abi/guest_abi.h"
 #include "host/posix/errno_map.h"
+#include "core/tty/pty.h"
+#include "host/posix/pty_bridge.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
 #include "core/task/exec_hooks.h"
@@ -37,6 +39,7 @@
 #include "core/net/socket.h"
 #include "../../core/fs/mount_plan.h"
 #include "../../core/fs/builtin.h"
+#include "../../core/fs/imagefs.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -461,6 +464,10 @@ void darwin_guest_set_signal_engine(const DarwinSignalEngine *engine) {
     kernel_signal_route_all(&root.process);
 }
 
+void darwin_guest_set_engine(const DarwinGuestEngine *engine) {
+    task.engine = engine;
+}
+
 // The relay of a guest process: after every signal posted to it, its signalfds look again and its
 // threads that can take a signal are kicked out of their waits. It reads their masks without the
 // process's SIGNAL locks: a kick too many is harmless, and a thread that unblocks a signal takes it where that
@@ -688,8 +695,10 @@ static int mount_file_systems(void) {
     KernelMountPlan plan;
     KernelMountPlanDir dirs[ROOTFS_MOUNT_MAX];
     if (proxy_fs_open(task.mounts, task.broker, root.process.instance, darwin_io_hooks, &plan, dirs)) return -1;
-    task.devices = (KernelMount){.prefix = "/dev", .ops = &darwin_devices_ops}; // its fs: the root's mount
-    plan.devices = &task.devices;
+    if (plan.root_is_host) {
+        task.devices = (KernelMount){.prefix = "/dev", .ops = &darwin_devices_ops}; // its fs: the root's mount
+        plan.devices = &task.devices;
+    }
     const KernelMountProcess process = {root.process.machine, root.memory, &root.files, darwin_vfs_pid,
                                         darwin_vfs_ppid};
     if (kernel_mount_table_build(&mounts, &plan, files, &process, root.process.instance)) return -1;
@@ -845,9 +854,25 @@ void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore) {
     restore->epolls = host_events_registry();
     restore->required_pid = root.process.pid;
     restore->process_host = getpid();
+    if (!restore->remap && given && given->remap) restore->remap = given->remap;
 }
 
 int darwin_guest_checkpoint_restored(void) {
+    GuestFileDescription *master = NULL;
+    if (!kernel_pty_attach_console(root.process.instance, &root.files, &master) && master) {
+        int in_dup = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+        int out_dup = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+        if (in_dup >= 0 && out_dup >= 0) {
+            if (posix_pty_bridge_attach(master, in_dup, out_dup, -1)) {
+                close(in_dup);
+                close(out_dup);
+            }
+        } else {
+            if (in_dup >= 0) close(in_dup);
+            if (out_dup >= 0) close(out_dup);
+            guest_file_release(master);
+        }
+    }
     kernel_wake_service_arm(&shared_instance.wake, 1);
     return (int)job_call((JobRequest){.operation = JOB_CHECKPOINT_RESTORED}, -1, NULL);
 }
@@ -1149,7 +1174,23 @@ static int64_t map_managed_guest(const uint64_t args[6]) {
     const GuestFdResource *resource = guest_fd_get(&current()->files, (int)(uint32_t)args[4]);
     if (!resource) return -LINUX_EBADF;
     if (kernel_tmpfs_is_memfd(resource)) return kernel_tmpfs_memfd_map(resource, args, managed_map, &space);
+    const void *pack_bytes;
+    size_t pack_size;
+    if (!kernel_imagefs_contents(resource, &pack_bytes, &pack_size)) {
+        MmSource copy = {.host_file = -1, .contents = pack_bytes, .length = pack_size};
+        return mm_map(&space, args, &copy);
+    }
     int fd = darwin_file_mappable(resource);
+    uint64_t at[6] = {args[0], args[1], args[2], args[3], args[4], args[5]};
+    if (fd < 0 && resource->ops && resource->ops->memory_object) {
+        int64_t handle;
+        uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
+        uint64_t capacity, identity;
+        int error = resource->ops->memory_object(resource->metadata, end, &at[5], &handle, &capacity, &identity);
+        if (error) return error;
+        MmSource source = {.host_file = handle, .writable = 1};
+        return mm_map(&space, at, &source);
+    }
     if (fd < 0) return -LINUX_ENODEV;
     struct stat status;
     if (fstat(fd, &status)) return -darwin_linux_errno(errno);
@@ -1197,6 +1238,20 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
     if (!can_protect(args[2])) return -LINUX_EINVAL;
     if ((args[5] & mask) || args[5] > INT64_MAX) return -LINUX_EINVAL;
 
+    const void *pack_copy = NULL;
+    size_t pack_copy_size = 0;
+    uint64_t pack_file_offset = args[5];
+    if (!is_anon) {
+        const GuestFdResource *res = guest_fd_get(files, (int)(uint32_t)args[4]);
+        if (!res) return -LINUX_EBADF;
+        if (!source && !kernel_imagefs_contents(res, &pack_copy, &pack_copy_size)) {
+            if (is_shared && (args[2] & 2u)) return -LINUX_EACCES;
+            is_anon = 1;
+            is_shared = 0;
+            mapping.fd = -1;
+            mapping.offset = 0;
+        }
+    }
     if (!is_anon) {
         const GuestFdResource *res = guest_fd_get(files, (int)(uint32_t)args[4]);
         if (!res) return -LINUX_EBADF;
@@ -1241,11 +1296,21 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
         int error = kernel_object_get(current()->memory->objects, &source->object, &mapping.object);
         if (error) return error;
     }
+    uint64_t map_prot = pack_copy ? 3u : args[2];
     if (is_fixed || is_fixed_noreplace) {
         enum MemoryChange mc = is_shared ? MEMORY_REPLACE_SHARED : MEMORY_REPLACE;
-        int64_t result = change_guest_memory(args[0], size, args[2], mc, &mapping);
+        int64_t result = change_guest_memory(args[0], size, map_prot, mc, &mapping);
         if (result) kernel_objects_unlisted(current()->memory, mapping.object);
-        return result ? result : (int64_t)args[0];
+        if (result) return result;
+        if (pack_copy) {
+            if (pack_file_offset < pack_copy_size) {
+                size_t avail = pack_copy_size - (size_t)pack_file_offset;
+                memcpy((void *)(uintptr_t)args[0], (const unsigned char *)pack_copy + pack_file_offset,
+                       avail < size ? avail : size);
+            }
+            if (map_prot != args[2]) change_guest_memory(args[0], size, args[2], MEMORY_PROTECT, NULL);
+        }
+        return (int64_t)args[0];
     }
 
     int flags = (is_shared ? MAP_SHARED : MAP_PRIVATE) | (is_anon ? MAP_ANON : 0);
@@ -1257,11 +1322,18 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
     }
     current()->memory->regions = regions;
     void *hint = is_anon ? (void *)(uintptr_t)args[0] : NULL;
-    void *address = mmap(hint, size, darwin_protection(args[2]), flags, mapping.fd, (off_t)mapping.offset);
+    void *address = mmap(hint, size, darwin_protection(map_prot), flags, mapping.fd, (off_t)mapping.offset);
     if (address == MAP_FAILED) {
         int error = errno;
         kernel_objects_unlisted(current()->memory, mapping.object);
         return -darwin_linux_errno(error);
+    }
+    if (pack_copy) {
+        if (pack_file_offset < pack_copy_size) {
+            size_t avail = pack_copy_size - (size_t)pack_file_offset;
+            memcpy(address, (const unsigned char *)pack_copy + pack_file_offset, avail < size ? avail : size);
+        }
+        if (map_prot != args[2]) mprotect(address, size, darwin_protection(args[2]));
     }
     unsigned permissions = guest_permissions(args[2]) | mapping.restrictions |
                            (is_anon ? GUEST_ANONYMOUS : 0) | (is_shared ? GUEST_SHARED : 0);
@@ -1750,6 +1822,7 @@ void darwin_guest_terminal_signal(int signal) { kernel_signal_from_terminal(&roo
 void darwin_guest_on_exit(int status) {
     kernel_builtin_exit(&mounts.vfs);
     kernel_tmpfs_rights_exit(root.process.instance);
+    posix_pty_bridge_flush();
     // A forked process's end is the supervisor's to attest, and its parent's worker imports it
     // (darwin_instance_shared_import): it leaves its CPU times. The first process, which the
     // supervisor started, reports its own.

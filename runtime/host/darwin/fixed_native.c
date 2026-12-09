@@ -1682,6 +1682,29 @@ int fixed_native_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entr
     run_main(main_thread, entry.value);
 }
 
+int fixed_native_run_from_context(DarwinGuestSpace *space, const GuestContext *regs, uint64_t tls,
+                                  uint64_t clear_tid, int diagnostic_fd, int trace) {
+    if (start_engine(space, diagnostic_fd, trace)) return 125;
+    DarwinThread *main_thread = NULL;
+    if (allocate_thread_state(&engine.root, &main_thread)) {
+        dprintf(diagnostic_fd, "vmia: cannot allocate fixed_native thread state after hv fork\n");
+        return 125;
+    }
+    if (regs->v) memcpy(main_thread->arch.saved_v, regs->v, GUEST_AARCH64_VECTOR_BYTES);
+    uint64_t start_pc = aarch64_shadow_load_context(&main_thread->arch, regs);
+    main_thread->arch.tls = tls;
+    main_thread->clear_tid = clear_tid;
+    main_thread->thread.tid = darwin_guest_process()->pid;
+    DarwinGuestThread *previous = darwin_guest_thread_current();
+    if (previous) {
+        main_thread->thread.task = previous->task;
+        kernel_seccomp_retain(atomic_load(&main_thread->thread.task.seccomp));
+        darwin_guest_thread_detach(previous);
+    }
+    darwin_guest_thread_attach(&main_thread->thread, pthread_self());
+    run_main(main_thread, start_pc);
+}
+
 static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotThreadRecord *record, KernelTask **task) {
     if (!record->tid || record->tid > INT32_MAX) return -LINUX_EINVAL;
     DarwinThread *thread;

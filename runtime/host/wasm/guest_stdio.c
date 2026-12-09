@@ -110,10 +110,22 @@ static int open_pipe(GuestFdTable *table, int fd, GuestFileDescription **host) {
 int wasm_stdio_restore_stream(WasmStdio *stdio, uint32_t stream, uint32_t flags, GuestFdResource *out) {
     (void)flags;
     if (stream > 2) return -LINUX_EINVAL;
-    GuestFileDescription **slot = stream == 0 ? &stdio->input : &stdio->output[stream - 1];
+    if (stream == 0) {
+        if (stdio->input) {
+            guest_file_release(stdio->input);
+            stdio->input = NULL;
+        }
+        return make_stream_pipe(0, &stdio->input, out);
+    }
+    GuestFileDescription **slot = &stdio->output[stream - 1];
     if (*slot) {
-        guest_file_release(*slot);
-        *slot = NULL;
+        if (stdio->extra_count >= sizeof(stdio->extra_out) / sizeof(stdio->extra_out[0]))
+            return -LINUX_EMFILE;
+        slot = &stdio->extra_out[stdio->extra_count];
+        stdio->extra_fd[stdio->extra_count] = (uint8_t)stream;
+        int err = make_stream_pipe(stream, slot, out);
+        if (!err) ++stdio->extra_count;
+        return err;
     }
     return make_stream_pipe(stream, slot, out);
 }
@@ -158,6 +170,17 @@ int wasm_stdio_flush(WasmStdio *stdio) {
             write_all(1 + stream, buffer, (size_t)count); // nowhere to tell a failure to: dropped
         }
     }
+    for (size_t i = 0; i < stdio->extra_count; ++i) {
+        GuestFileDescription *from = stdio->extra_out[i];
+        if (!from) continue;
+        char buffer[4096];
+        int64_t count;
+        const GuestFdResource *file = guest_file_resource(from);
+        while ((count = kernel_file_read(*file, buffer, sizeof(buffer), NULL)) > 0) {
+            moved = 1;
+            write_all(stdio->extra_fd[i], buffer, (size_t)count);
+        }
+    }
     return moved;
 }
 
@@ -178,6 +201,8 @@ void wasm_stdio_close(WasmStdio *stdio) {
     wasm_stdio_close_input(stdio);
     for (int stream = 0; stream < 2; ++stream)
         if (stdio->output[stream]) guest_file_release(stdio->output[stream]);
+    for (size_t i = 0; i < stdio->extra_count; ++i)
+        if (stdio->extra_out[i]) guest_file_release(stdio->extra_out[i]);
     if (stdio->console) guest_file_release(stdio->console);
     *stdio = (WasmStdio){0};
 }

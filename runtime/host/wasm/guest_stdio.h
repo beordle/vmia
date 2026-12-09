@@ -25,6 +25,9 @@ struct KernelTask;
 typedef struct {
     GuestFileDescription *input;     // the write end of standard input's pipe, NULL once closed
     GuestFileDescription *output[2]; // the read ends of standard output's and error's
+    GuestFileDescription *extra_out[8];
+    uint8_t extra_fd[8];
+    size_t extra_count;
     GuestFileDescription *console;   // or the terminal's master
 } WasmStdio;
 

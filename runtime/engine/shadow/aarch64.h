@@ -287,6 +287,8 @@ int aarch64_shadow_find_exact(AArch64ShadowSpace *engine, uintptr_t host_pc, uin
 // The guest pc of the translated code at `host_pc`, if it is translated code.
 int aarch64_shadow_find(AArch64ShadowSpace *engine, uintptr_t host_pc, uint64_t *guest_pc);
 // Starts vdebug GDB/LLDB RSP debugging on 127.0.0.1:port and exposes stop helper.
+struct GdbRspArchOps;
+const struct GdbRspArchOps *aarch64_gdb_arch_ops(void);
 int aarch64_shadow_gdb_init(AArch64ShadowSpace *engine, int port, int diagnostic_fd);
 void aarch64_shadow_gdb_stop_locked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t *guest_pc,
                                     int signal_num, int is_swbreak, KernelTask *task);

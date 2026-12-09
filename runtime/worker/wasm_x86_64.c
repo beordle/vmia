@@ -81,8 +81,11 @@
 #include "core/util/sha256.h"
 #include "display/display_wasm.h"
 #include "display/wayland_kernel.h"
+#include "core/audio/dsp.h"
 #include "core/gpu/virtgpu.h"
+#include "host/gles/host_gles.h"
 #include "host/virgl/host_gpu_virgl.h"
+#include "host/wasm/audio.h"
 #include "host/wasm/gl.h"
 #include "engine/aot/ir_wasm.h"
 #include "engine/shadow/share_aot.h"
@@ -189,6 +192,7 @@ static struct {
     WasmProcess *first;
     WasmThread *gone; // threads whose last slice ended them, let go of after the step
     WaylandKernel *display; // --gui: the compositor, on the instance's sockets
+    HostGles *gles; // --gpu: GLES 3.0 command-stream forwarding (WebGL2 / WebGPU)
     // The interpreted blocks of every process (one wasm thread runs them all: no lock). A block is
     // made from code bytes alone, so a process uses one another lifted (a forked shell, a program
     // that another process runs too) once its own code there is the same (IrCacheHost.owner).
@@ -1779,17 +1783,28 @@ static const char *start_display(WasmProcess *self) {
     return NULL;
 }
 
-// --gpu: the instance's GPU, virglrenderer on the embedder's WebGL2 (refactor/41-gpu.md).
+// --gpu: the instance's GPU, GLES 3.0 forwarding (HOST_GPU_CAPSET_GLES) on WebGL2 or WebGPU,
+// with optional virglrenderer fallback when the host supports it (refactor/42-gles.md).
 static const char *start_gpu(void) {
     static char why[160];
-    const HostGpu *host = host_gpu_virgl_start(wasm_gl_contexts(), why, sizeof(why));
-    if (!host) return why;
-    worker.instance.instance.gpu = kernel_gpu_new(host);
+    const HostGpu *virgl = host_gpu_virgl_start(wasm_gl_contexts(), why, sizeof(why));
+    worker.gles = host_gles_new(wasm_gles_api(), virgl);
+    if (!worker.gles) {
+        if (virgl) host_gpu_virgl_stop();
+        return "no memory for the GLES GPU decoder";
+    }
+    worker.instance.instance.gpu = kernel_gpu_new(host_gles_gpu(worker.gles));
     if (!worker.instance.instance.gpu) {
-        host_gpu_virgl_stop();
+        host_gles_free(worker.gles);
+        worker.gles = NULL;
+        if (virgl) host_gpu_virgl_stop();
         return "no memory for the GPU";
     }
     return NULL;
+}
+
+WASM_EXPORT("vmia_gpu_wake") void vmia_gpu_wake(void) {
+    if (worker.instance.instance.gpu) kernel_gpu_fence_signal(worker.instance.instance.gpu);
 }
 
 // ---- Snapshots and lazy restore in vmia.wasm ------------------------------------------------------
@@ -2021,6 +2036,8 @@ static int restore_wasm_snapshot(WasmProcess *self, const RunSpec *spec) {
     }
     kernel_snapshot_threads_release(&ctx.threads);
     kernel_snapshot_restore_release(&restore);
+    if (!worker.stdio.console)
+        (void)kernel_pty_attach_console(&worker.instance.instance, &self->files, &worker.stdio.console);
     aot_attach_restored(self);
     return 0;
 }
@@ -2067,6 +2084,13 @@ int instance_start(const RunSpec *spec) {
             return INSTANCE_FAILED;
         }
     }
+    if (spec->audio) {
+        worker.instance.instance.audio = kernel_audio_new(wasm_audio_host());
+        if (!worker.instance.instance.audio) {
+            fprintf(stderr, "vmia: --audio: cannot initialize audio\n");
+            return INSTANCE_FAILED;
+        }
+    }
 
     WasmProcess *self = make_process();
     if (!self) return fail("no memory for the first process");
@@ -2081,22 +2105,57 @@ int instance_start(const RunSpec *spec) {
     guest_fd_table_init(&self->files);
     const char *mount_error = mount_file_systems(self);
     if (mount_error) return fail(mount_error);
-    if (spec->tty ? wasm_stdio_open_console(&worker.stdio, &self->main_thread.task, &self->files, spec->tty_cols,
-                                            spec->tty_rows)
-                  : wasm_stdio_open(&worker.stdio, &self->files))
-        return fail(spec->tty ? "cannot make the terminal" : "cannot make the standard streams");
+    if (!spec->restore) {
+        if (spec->tty ? wasm_stdio_open_console(&worker.stdio, &self->main_thread.task, &self->files, spec->tty_cols,
+                                                spec->tty_rows)
+                      : wasm_stdio_open(&worker.stdio, &self->files))
+            return fail(spec->tty ? "cannot make the terminal" : "cannot make the standard streams");
+    }
 
     if (spec->restore) return restore_wasm_snapshot(self, spec);
 
     RunStrings environment;
     char *no_environment[] = {NULL};
     if (run_spec_environment(spec, no_environment, &environment)) return fail("no memory for the environment");
-    if (spec->cwd && kernel_files_chdir(&self->kernel_files, spec->cwd))
+    // Isolate guest GLES/EGL driver in /usr/lib/vmia so package managers never overwrite or conflict with it.
+    char *gpu_ld_alloc = NULL;
+    if (spec->gpu) {
+        int found = 0;
+        for (size_t i = 0; i < environment.count; ++i) {
+            if (strncmp(environment.items[i], "LD_LIBRARY_PATH=", 16) == 0) {
+                size_t len = strlen(environment.items[i]) + 32;
+                gpu_ld_alloc = malloc(len);
+                if (gpu_ld_alloc) {
+                    snprintf(gpu_ld_alloc, len, "LD_LIBRARY_PATH=/usr/lib/vmia:%s", environment.items[i] + 16);
+                    environment.items[i] = gpu_ld_alloc;
+                }
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            const char **grown = realloc(environment.items, (environment.count + 2) * sizeof(*grown));
+            if (grown) {
+                environment.items = grown;
+                environment.items[environment.count++] = "LD_LIBRARY_PATH=/usr/lib/vmia";
+                environment.items[environment.count] = NULL;
+            }
+        }
+    }
+    if (spec->cwd && kernel_files_chdir(&self->kernel_files, spec->cwd)) {
+        free(gpu_ld_alloc);
+        free(environment.items);
         return fail("-w is not a directory of the guest");
+    }
     const char *path = spec->argv.count ? spec->argv.items[0] : NULL;
-    if (!path) return fail("no program to run");
+    if (!path) {
+        free(gpu_ld_alloc);
+        free(environment.items);
+        return fail("no program to run");
+    }
     int error = kernel_exec_search(&self->kernel_files, path, spec->argv.count, (char *const *)spec->argv.items,
                                    environment.count, (char *const *)environment.items, &self->program.exec);
+    free(gpu_ld_alloc);
     free(environment.items);
     if (!error) error = kernel_program_prepare(&self->kernel_files, GUEST_X86_64, &self->program);
     if (error) {
@@ -2147,7 +2206,11 @@ int64_t instance_step(int64_t budget_ns, int *status) {
             *status = worker.finished ? worker.status : 0;
             return INSTANCE_STEP_DONE;
         }
-        if (ran == 0 && !moved && !sockets_moved()) return deadline < 0 ? INSTANCE_STEP_WAIT : deadline;
+        if (ran == 0 && !moved && !sockets_moved()) {
+            if (deadline < 0) return INSTANCE_STEP_WAIT;
+            int64_t host_deadline = kernel_clock_to_host(KERNEL_CLOCK_MONOTONIC, deadline);
+            return host_deadline < 0 ? 0 : host_deadline;
+        }
         if (kernel_clock_monotonic_ns() >= until) return 0;
     }
 }
@@ -2155,7 +2218,7 @@ int64_t instance_step(int64_t budget_ns, int *status) {
 // What the WebAssembly host's instances can be started with.
 static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .images = true, .snapshot = true,
-                               .gui = true, .gpu = true, .relay_egress = true};
+                               .gui = true, .gpu = true, .audio = true, .relay_egress = true};
 
 static const DebugOptionInfo wasm_debug_options[] = {
     {"aot", "off|stats", "off: run every block in the interpreter, none of the code made ahead of time (vmia_aot_index); stats: say on stderr how many blocks ran in each"},

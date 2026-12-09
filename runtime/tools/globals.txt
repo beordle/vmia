@@ -62,6 +62,8 @@ host/linux/leak_check.c forked_stack host  the stack of the thread that forked, 
 host/linux/leak_check.c forked_stack_end host  its end
 host/linux/leak_check.c forked_thread host  the thread that forked
 host/linux/process_table.c reaper host  the thread that reaps host children
+host/linux/shadow_aarch64.c engine host  the AArch64 shadow engine's settings and its spaces
+host/linux/shadow_aarch64.c held_mm thread  mm read lock held across engine_lock on this host thread
 host/linux/shadow_x86_64.c banks host  the code banks, host memory of every engine space
 host/linux/shadow_x86_64.c closed_lock host  the engine spaces of guest processes that ended, which the next ones take
 host/linux/shadow_x86_64.c engine host  the engine's settings and its spaces
@@ -76,6 +78,7 @@ host/linux/zygote.c start host  the zygote's start of a worker
 host/linux/zygote.c clients host  the zygote's exec clients, each waiting for the end of the process it started
 host/linux/zygote.c worker_end host  the zygote's pipe ends
 host/linux/zygote.c zygote_end host  the zygote's pipe ends
+host/posix/control.c exec_winch_pipe host  vmia exec -t: SIGWINCH self-pipe that forwards terminal resizes to the guest PTY
 host/posix/detach.c ready_end host  vmia run -d: the pipe that tells the waiting command the instance runs
 host/posix/dir_fs.c no_openat2 host  whether the host has openat2
 host/posix/dir_fs.c staging_serial host  names of staged files, unique in this host process
@@ -90,6 +93,7 @@ host/posix/poll_wait.c wake_key host  the wake-ups of host waits
 host/posix/poll_wait.c wake_lock host  guards the pipes that wake this host process's polls
 host/posix/poll_wait.c wake_once host  the wake-ups of host waits
 host/posix/poll_wait.c wake_pipes host  the pipes that wake this host process's polls
+host/posix/pty_bridge.c active_bridge host  core/tty console bridge thread and host stream descriptors
 third_party/mbedtls/library/aesni.c c host  Mbed TLS: whether the CPU has AES-NI, probed once (fetching, refactor/34-fetch.md)
 third_party/mbedtls/library/aesni.c done host  Mbed TLS: that the probe of AES-NI was made
 third_party/mbedtls/library/cipher.c supported_init host  Mbed TLS: that its list of ciphers was made, once

@@ -9,13 +9,20 @@
 // signals, to start (after its creator's clone) and to end. The engine reads guest code under the
 // address space's read side (lock_memory), unless its thread holds the address space already; the
 // engine's own state is under its own lock (x86_shadow_lock).
+#include "../host/darwin/audio_aq.h"
+#include "display/gui_darwin.h"
 #include "../host/darwin/darwin_guest.h"
+#include "../host/darwin/gles_cgl.h"
+#include "core/audio/dsp.h"
+#include "core/gpu/virtgpu.h"
+#include "core/instance/instance.h"
 #include "../host/darwin/guest_futex.h"
 #include "../host/darwin/instance.h"
 #include "../host/darwin/memory_x86_64.h"
 #include "../host/darwin/process.h"
 #include "../host/darwin/program_x86_64.h"
 #include "../host/darwin/shadow_x86_64.h"
+#include "host/posix/pty_bridge.h"
 #include "../host/darwin/snapshot_gate.h"
 #include "../host/darwin/worker_start.h"
 #include "../abi/guest_abi.h"
@@ -457,9 +464,9 @@ const DebugOptionInfo *const instance_debug_options[] = {x86_shadow_debug_option
                                                          worker_debug_options, NULL};
 // Rosetta's process has no App Sandbox: the worker is this executable itself.
 static const char *const sandboxes[] = {"none", NULL};
-const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .serial = true,
+const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .pack_root = true, .serial = true,
                                .names = true, .detach = true, .exec = true, .snapshot = true,
-                               .publish = true};
+                               .publish = true, .gui = true, .gpu = true, .audio = true};
 
 // ---- Snapshots (core/snapshot/snapshot.h, host/darwin/snapshot_gate.h) ----------------------------
 //
@@ -713,7 +720,37 @@ int darwin_worker_main(const WorkerStart *start) {
     worker.threads = 1;
     if (darwin_guest_init(&worker.memory, NULL, WORKER_BROKER_FD, &engine, restoring))
         return report("cannot initialize the guest process");
+    if (start->tty && !restoring) {
+        int in_dup = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+        int out_dup = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+        GuestFdTable *table = darwin_guest_process()->files->table;
+        for (int fd = 0; fd < 3; ++fd) guest_fd_close(table, fd);
+        if (in_dup < 0 || out_dup < 0 ||
+            posix_pty_bridge_start(&main_thread.thread.task, table, in_dup, out_dup, -1, start->tty_cols,
+                                   start->tty_rows))
+            return report("cannot allocate the exec pseudo-terminal");
+    }
     KernelProcess *process = darwin_guest_process();
+    if (start->gpu) {
+        char why[160] = "cannot initialize GPU";
+        DarwinGles *gles = darwin_gles_start(why, sizeof(why));
+        if (!gles) return report(why);
+        process->instance->gpu = kernel_gpu_new(darwin_gles_gpu(gles));
+        if (!process->instance->gpu) return report("cannot initialize virtio-gpu");
+    }
+    if (start->audio) {
+        char why[160] = "cannot initialize audio";
+        DarwinAudio *audio = darwin_audio_start(why, sizeof(why));
+        if (!audio) return report(why);
+        process->instance->audio = kernel_audio_new(darwin_audio_host(audio));
+        if (!process->instance->audio) return report("cannot initialize /dev/dsp");
+    }
+    if (start->gui) {
+        char why[160] = "cannot initialize display";
+        if (!darwin_gui_start(start->gui, process->instance, process->files,
+                              debug_option("wayland") != NULL, why, sizeof(why)))
+            return report(why);
+    }
     if (restoring) return restore_main(start, snapshots);
     if (kernel_signal_set_cpu(process, &worker.model)) return report("cannot configure Linux x86-64 signal frames");
 

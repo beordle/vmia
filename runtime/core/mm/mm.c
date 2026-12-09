@@ -389,7 +389,7 @@ static int take_new(void *context, uint64_t start, uint64_t size) {
 // reaches (mm.h).
 static void arena_of(const MmSpace *space, uint64_t *low, uint64_t *high) {
     if (space->use_window_arena) {
-        *low = space->low;
+        *low = space->arena_low ? space->arena_low : space->low;
         *high = space->arena_end ? space->arena_end : space->high;
         return;
     }
@@ -573,8 +573,9 @@ static int64_t record_source(const MmSpace *space, uint64_t start, uint64_t size
 
 uint64_t mm_program_hint(const MmSpace *space) {
     if (!space->use_window_arena) return MM_ARENA_PROGRAMS;
+    uint64_t low = space->arena_low ? space->arena_low : space->low;
     uint64_t high = space->arena_end ? space->arena_end : space->high;
-    return (space->low + (high - space->low) / 3 * 2) & ~(MM_GRANULE - 1);
+    return (low + (high - low) / 3 * 2) & ~(MM_GRANULE - 1);
 }
 
 int64_t mm_place_in(const MmSpace *space, uint64_t hint, uint64_t size, MmTake take, void *context) {

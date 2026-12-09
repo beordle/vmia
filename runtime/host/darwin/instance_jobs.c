@@ -418,7 +418,7 @@ void instance_jobs_reap(InstanceJobs *instance) {
 
 static int register_process(InstanceJobs *instance, pid_t host, int32_t guest, int32_t creator,
                              unsigned options, uint64_t identity, struct timeval started) {
-    if (host <= 1 || guest <= 1) return EEXIST;
+    if (host <= 1 || guest < 1) return EEXIST;
     if (identity && instance->exit_watch_count == KERNEL_PID_SLOTS) return EAGAIN;
     int32_t added = kernel_ptable_add_child(&instance->table, guest, creator, LINUX_SIGCHLD, host, options);
     if (added < 0) return darwin_error(added);

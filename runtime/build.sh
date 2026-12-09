@@ -26,11 +26,16 @@ cflags="$(runtime_target_cflags "$source_dir" darwin-vmia) ${EXTRA_CFLAGS:-}"
 # is its copy in the bundle, which alone is signed into the App Sandbox. IOKit for the serial ports;
 # CoreFoundation, CFNetwork and Security for what core/fetch takes of the host: its trust of
 # certificates and its proxies (refactor/34-fetch.md).
+cocoa_src=$(runtime_sources "$source_dir" display-cocoa)
+cocoa_obj="$build_dir/display_cocoa.o"
+xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -I "$source_dir" -c $cocoa_src -o "$cocoa_obj"
 # shellcheck disable=SC2086 # one path or flag per word; paths contain no spaces
-xcrun clang -O2 -Wall -Wextra -Werror -I "$source_dir" $cflags $sources \
-    -framework IOKit -framework CoreFoundation -framework CFNetwork -framework Security -o "$build_dir/vmia"
+xcrun clang -O2 -Wall -Wextra -Werror -DVMIA_HAS_COCOA -I "$source_dir" $cflags $sources "$cocoa_obj" \
+    -framework IOKit -framework CoreFoundation -framework CFNetwork -framework Security \
+    -framework Cocoa -framework QuartzCore -framework IOSurface -framework ImageIO -o "$build_dir/vmia"
+rm -f "$cocoa_obj"
 cp "$build_dir/vmia" "$bundle/Contents/MacOS/ELFRuntimeWorker"
-codesign --force --sign - "$build_dir/vmia"
+codesign --force --sign - --entitlements "$source_dir/host/darwin/hv.plist" "$build_dir/vmia"
 # The sandbox grants the network on every build: whether the guest has one is the instance's egress
 # setting (vmia run --egress, core/net/egress.h; deny keeps it off), the same on every host.
 codesign --force --sign - --options runtime --entitlements "$source_dir/host/darwin/sandbox.plist" "$bundle"

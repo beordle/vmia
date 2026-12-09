@@ -39,6 +39,8 @@ typedef struct {
     // Optional (NULL: a view always shows what the client wrote): before the compositor reads
     // [offset, offset + length) through a view of `file`.
     void (*fetch)(void *ctx, int64_t file, size_t offset, size_t length);
+    // Optional: returns the virtio-gpu resource id if `file` is a PRIME-exported dma-buf, else 0.
+    uint32_t (*dmabuf_resource)(void *ctx, int64_t file);
     // A file that holds `size` bytes (the keyboard's keymap), for clients to map.
     int64_t (*memory_file)(void *ctx, const void *bytes, size_t size);
     // A pipe (the clipboard's): ends[0] reads, ends[1] writes. 0 or a negative number.
