@@ -723,9 +723,17 @@ static void open_instance(WorkerProcess *self) {
     // Every guest process in this host process (`multi`): the broker is a thread of it, and this
     // process formats the instance (refactor/13-broker.md, section 13). Otherwise the broker is a
     // host process of its own, which formats it before it forks this one.
-    if (!worker.multi)
+    if (!worker.multi) {
+        const RunSpec *spec = worker.spec;
+        if (spec->root.host && *spec->root.host)
+            linux_broker_add_mount(spec->root.host, spec->root.read_only || spec->root.immutable ||
+                                                        spec->upper != NULL || spec->root_kind == RUN_ROOT_PACK);
+        if (spec->upper && *spec->upper) linux_broker_add_mount(spec->upper, 0);
+        for (size_t i = 0; i < spec->mount_count; ++i)
+            linux_broker_add_mount(spec->mounts[i].host, spec->mounts[i].read_only || spec->mounts[i].immutable);
         linux_broker_start(shared, &linux_process_table_host, (char *)worker.spec->egress,
                            worker.control_name.listener >= 0 ? &worker.control_name : NULL);
+    }
     worker.process_host =
         (LinuxProcessHost){.instance = &worker.instance.instance, .blocking_syscall = blocking_syscall};
     if (kernel_local_instance_init(&worker.instance, shared, worker.multi, &linux_process_table_host,

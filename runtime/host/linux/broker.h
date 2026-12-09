@@ -93,6 +93,7 @@ int linux_broker_linkat(int from_dir, const char *from_name, int to_dir, const c
 ssize_t linux_broker_fdpath(int fd, char *out, size_t cap);
 int linux_broker_socket(int domain, int type, int protocol);
 void linux_broker_forget_dir(int dir_fd);
+void linux_broker_add_mount(const char *host_path, int read_only);
 void linux_broker_set_caged(int caged);
 int linux_broker_is_caged(void);
 
