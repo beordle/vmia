@@ -19,7 +19,6 @@
 
 ## 2. 要补的代码
 
-- **macOS 把 TCP 传输停在 broker 上的那套机制**（要 Mac）。涉及 `tcp_park_transport`、`tcp_attach_transport`、`tcp_borrow_transport`、`KernelSocketState.tcp_native_hold`，以及 `Instance.hold_guarded_handle` 和 `KERNEL_BROKER_HOLD_GUARDED`。需先在 Mac 上确认已绑定、未监听的 TCP socket 在 fork 后的行为，再决定删除或保留。
 - **WebAssembly 内存的三项缺口**（本机；34-wasm.md 4.0 节）：
   - 块池满时把冷块换出到 OPFS 或 IndexedDB，`slot` 置 0，访问时读回；
   - 私有文件映射在 `MADV_DONTNEED` 之后读回原文件字节而非全零；

@@ -138,9 +138,6 @@ struct Instance {
     int (*hold_handle)(Instance *instance, int64_t handle, int64_t *id);
     int (*fetch_handle)(Instance *instance, int64_t id, int release, int64_t *out);
     int (*release_handle)(Instance *instance, int64_t id);
-    // A native transport that can outlive any one worker. The returned lifetime
-    // handle may be inherited. On its last close the broker drops the retained transport.
-    int (*hold_guarded_handle)(Instance *instance, int64_t handle, int64_t *id, int64_t *lifetime);
     // Makes `handle`, a host handle this process owns (what import_handle and fetch_handle give),
     // an open file of the host's own kind (GUEST_FILE_NATIVE) with open flags `kflags` (KOPEN_*:
     // the access mode and status flags): what FUSE passthrough does its I/O with
