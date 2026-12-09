@@ -126,6 +126,8 @@
 #include "core/task/clock.h"
 #include "core/event/epoll.h"
 #include "host/posix/errno_map.h"
+#include "core/tty/pty.h"
+#include "host/posix/pty_bridge.h"
 #include "core/task/exec_record.h"
 #include "core/task/execve.h"
 #include "core/fd/fasync.h"
@@ -840,6 +842,7 @@ static _Noreturn void exit_process(WorkerProcess *self, int status) {
     posix_control_release(&worker.control_name);
     kernel_builtin_exit(&worker.mounts.vfs);
     kernel_tmpfs_rights_exit(&worker.instance.instance);
+    posix_pty_bridge_flush();
     host_leak_check(); // a leak-checking build's report (host/linux/leak_check.h)
     _exit(status);
 }
@@ -2728,16 +2731,23 @@ static void start_spawn(WorkerProcess *self, const LinuxZygoteStart *start, Linu
     kernel_local_instance_forked(&worker.instance);
     kernel_process_forked(task, start->pid, getpid(), gettid());
     if (dup2((int)start->handles[2], STDERR_FILENO) < 0) fail("cannot take the client's standard error");
-    for (int fd = 0; fd < 3; ++fd) {
-        guest_fd_close(&self->files, fd); // the first process's
-        GuestFdResource stream;
-        if (host_file_open((int)start->handles[fd], NULL, &kernel_block_hooks, &stream) ||
-            guest_fd_install(&self->files, fd, stream, 0) < 0)
-            fail("cannot install the standard streams");
-    }
-    kernel_files_after_fork(&self->kernel_files, 1);
     ControlExec exec;
     if (kernel_control_exec_decode(start->record, start->size, &exec)) fail("the request is not one");
+    for (int fd = 0; fd < 3; ++fd) guest_fd_close(&self->files, fd); // the first process's
+    if (exec.tty) {
+        close((int)start->handles[2]);
+        if (posix_pty_bridge_start(task, &self->files, (int)start->handles[0], (int)start->handles[1], -1,
+                                   exec.tty_cols, exec.tty_rows))
+            fail("cannot allocate the exec pseudo-terminal");
+    } else {
+        for (int fd = 0; fd < 3; ++fd) {
+            GuestFdResource stream;
+            if (host_file_open((int)start->handles[fd], NULL, &kernel_block_hooks, &stream) ||
+                guest_fd_install(&self->files, fd, stream, 0) < 0)
+                fail("cannot install the standard streams");
+        }
+    }
+    kernel_files_after_fork(&self->kernel_files, 1);
     LinuxPreparedProgram *prepared = &self->current_program;
     char what[KERNEL_PATH_MAX + 16];
     int error = kernel_process_enter_outside(task, &self->kernel_files, &exec, &prepared->program.exec, what,
@@ -2877,6 +2887,10 @@ int instance_run(const RunSpec *spec) {
     } else {
         linux_memory_init(&self->space, LINUX_GUEST_ABI.page_size, GUEST_BASE, LINUX_GUEST_ABI.task_size,
                           MM_ARENA_END, &self->process.locks.mm);
+        if (LINUX_GUEST_ABI.arena_end && LINUX_GUEST_ABI.arena_end != MM_ARENA_END) {
+            self->space.arena_low = LINUX_GUEST_ABI.arena_start;
+            self->space.arena_end = LINUX_GUEST_ABI.arena_end;
+        }
     }
     take_name();
     open_instance(self);
@@ -2964,6 +2978,21 @@ int instance_run(const RunSpec *spec) {
     if (started) restore = 0;
     if (restore) {
         restore_snapshot(self, spec->restore, &config);
+        GuestFileDescription *restored_pty = NULL;
+        if (!kernel_pty_attach_console(&worker.instance.instance, &self->files, &restored_pty) && restored_pty) {
+            int in_dup = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+            int out_dup = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+            if (in_dup >= 0 && out_dup >= 0) {
+                if (posix_pty_bridge_attach(restored_pty, in_dup, out_dup, -1)) {
+                    close(in_dup);
+                    close(out_dup);
+                }
+            } else {
+                if (in_dup >= 0) close(in_dup);
+                if (out_dup >= 0) close(out_dup);
+                guest_file_release(restored_pty);
+            }
+        }
         keep_shared_memory(self);
 #if defined(__aarch64__)
         guest_isa = config.isa;
@@ -2987,6 +3016,25 @@ int instance_run(const RunSpec *spec) {
         if (started->spawn) start_spawn(self, started, &program);
         else start_record(self, started, &program);
     } else {
+        if (spec->tty) {
+            unsigned cols = spec->tty_cols > 0 ? (unsigned)spec->tty_cols : 0;
+            unsigned rows = spec->tty_rows > 0 ? (unsigned)spec->tty_rows : 0;
+            if (!cols || !rows) {
+                struct winsize ws = {.ws_col = 80, .ws_row = 24};
+                if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) && ioctl(STDIN_FILENO, TIOCGWINSZ, &ws)) {
+                    ws.ws_col = 80;
+                    ws.ws_row = 24;
+                }
+                if (!cols) cols = ws.ws_col ? ws.ws_col : 80;
+                if (!rows) rows = ws.ws_row ? ws.ws_row : 24;
+            }
+            int in_dup = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+            int out_dup = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+            for (int fd = 0; fd < 3; ++fd) guest_fd_close(&self->files, fd);
+            if (in_dup < 0 || out_dup < 0 ||
+                posix_pty_bridge_start(&self->main_thread.task, &self->files, in_dup, out_dup, -1, cols, rows))
+                fail("cannot allocate the pseudo-terminal");
+        }
         const char *path = spec->argv.items[0];
         LinuxPreparedProgram *prepared = &self->current_program;
         RunStrings environment;

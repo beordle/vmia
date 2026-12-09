@@ -22,6 +22,7 @@
 #include "../host/darwin/process.h"
 #include "../host/darwin/program_x86_64.h"
 #include "../host/darwin/shadow_x86_64.h"
+#include "host/posix/pty_bridge.h"
 #include "../host/darwin/snapshot_gate.h"
 #include "../host/darwin/worker_start.h"
 #include "../abi/guest_abi.h"
@@ -885,6 +886,16 @@ int darwin_worker_main(const WorkerStart *start) {
     worker.threads = 1;
     if (darwin_guest_init(&worker.memory, NULL, WORKER_BROKER_FD, &engine, restoring))
         return report("cannot initialize the guest process");
+    if (start->tty && !restoring) {
+        int in_dup = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+        int out_dup = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+        GuestFdTable *table = darwin_guest_process()->files->table;
+        for (int fd = 0; fd < 3; ++fd) guest_fd_close(table, fd);
+        if (in_dup < 0 || out_dup < 0 ||
+            posix_pty_bridge_start(&main_thread.thread.task, table, in_dup, out_dup, -1, start->tty_cols,
+                                   start->tty_rows))
+            return report("cannot allocate the exec pseudo-terminal");
+    }
     KernelProcess *process = darwin_guest_process();
     if (start->gpu) {
         char why[160] = "cannot initialize GPU";

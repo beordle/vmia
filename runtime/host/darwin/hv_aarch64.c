@@ -35,7 +35,10 @@
 #include "core/task/sys_signal.h"
 #include "core/task/sys_task.h"
 #include "core/task/task.h"
+#include "engine/shadow/aarch64.h"
+#include "engine/shadow/gdb_rsp.h"
 #include "host/darwin/darwin_guest.h"
+#include "host/posix/pty_bridge.h"
 #include "host/darwin/fixed_native.h"
 #include "host/darwin/snapshot_gate.h"
 #include "host/posix/errno_map.h"
@@ -43,6 +46,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach_time.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -85,6 +89,7 @@ enum {
     HV_REG_CPSR = 34,
 
     HV_SYS_SCTLR_EL1 = 0xC080,
+    HV_SYS_MDSCR_EL1 = 0x8012,
     HV_SYS_CPACR_EL1 = 0xC082,
     HV_SYS_TTBR0_EL1 = 0xC100,
     HV_SYS_TTBR1_EL1 = 0xC101,
@@ -198,6 +203,7 @@ struct HvThread {
     uint64_t tls;
     uint64_t set_tid;
     uint64_t clear_tid;
+    int gdb_initial_stop_done;
     int parked_syscall;
     int need_tlbi;
     int exec_pending;
@@ -667,7 +673,9 @@ static int hv_worker_init_vcpu(HvWorker *w) {
     if (hv.api.vcpu_create(&w->vcpu, &w->exit, NULL) != HV_OK) return -1;
     w->vcpu_created = 1;
     w->slice_ticks = (read_cntfrq() * HV_SLICE_MS) / 1000ULL;
-    hv.api.set_vtimer_offset(w->vcpu, 0);
+    // Align guest CNTVCT_EL0 (mach_absolute_time() - offset) with host CNTVCT_EL0 so the vDSO
+    // clock_gettime fast path and 4 ms vTimer compare values use the exact same counter domain.
+    hv.api.set_vtimer_offset(w->vcpu, mach_absolute_time() - read_cntvct());
 
     hv.api.set_sys(w->vcpu, HV_SYS_CPACR_EL1, 3ULL << 20);
     hv.api.set_sys(w->vcpu, HV_SYS_MAIR_EL1, 0xFFULL);
@@ -1222,6 +1230,23 @@ static int hv_dispatch_syscall(HvThread *t) {
 
 // ---- M:N Slice Execution (KernelSchedRun) -------------------------------------------------------
 
+static void hv_gdb_invalidate(void *engine, uint64_t start, size_t size) {
+    (void)engine;
+    (void)start;
+    (void)size;
+}
+
+static void hv_arm_step(HvWorker *w, KernelTask *task) {
+    if (gdb_rsp_active() && gdb_rsp_stepping(task)) {
+        hv.api.set_sys(w->vcpu, HV_SYS_MDSCR_EL1, 1ULL /* SS */);
+        uint64_t spsr = 0;
+        hv.api.get_sys(w->vcpu, HV_SYS_SPSR_EL1, &spsr);
+        hv.api.set_sys(w->vcpu, HV_SYS_SPSR_EL1, spsr | (1ULL << 21) /* PSTATE.SS */);
+    } else {
+        hv.api.set_sys(w->vcpu, HV_SYS_MDSCR_EL1, 0ULL);
+    }
+}
+
 static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
     (void)ctx;
     HvThread *t = (HvThread *)st;
@@ -1271,7 +1296,16 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
         w->last_tlb_gen = proc_gen;
     }
 
+    if (gdb_rsp_active() && !t->gdb_initial_stop_done && proc == &hv.root) {
+        t->gdb_initial_stop_done = 1;
+        hv_proc_demand_map(proc, t->regs.pc);
+        task->regs = &t->regs;
+        gdb_rsp_stop_context(&t->regs, &t->regs.pc, 5 /* SIGTRAP */, 0, task);
+        task->regs = NULL;
+    }
+
     hv_load_context(w->vcpu, t, 1);
+    hv_arm_step(w, task);
     hv.api.set_reg(w->vcpu, HV_REG_PC, t->need_tlbi ? (HV_EL1_BASE + 0x408) : (HV_EL1_BASE + 0x404));
     hv.api.set_reg(w->vcpu, HV_REG_CPSR, 0x3C5ULL);
     t->need_tlbi = 0;
@@ -1359,9 +1393,33 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
                 return KERNEL_SLICE_GONE;
             }
             hv_load_context(w->vcpu, t, 1);
+            hv_arm_step(w, task);
             hv.api.set_reg(w->vcpu, HV_REG_PC, t->need_tlbi ? (HV_EL1_BASE + 0x408) : (HV_EL1_BASE + 0x404));
             t->need_tlbi = 0;
             // Re-check if runnable threads appeared so vTimer is armed if needed.
+            if (kernel_sched_has_runnable(&hv.sched)) hv_worker_arm_vtimer(w, 1);
+            continue;
+        }
+
+        if (ec == 0x32 /* Software Step from EL0 */ || ec == 0x3C /* BRK from EL0 */) {
+            hv.api.set_sys(w->vcpu, HV_SYS_MDSCR_EL1, 0ULL);
+            hv_worker_arm_vtimer(w, 0);
+            hv_save_context(w->vcpu, t, 1);
+            task->regs = &t->regs;
+            if (gdb_rsp_active()) {
+                gdb_rsp_stop_context(&t->regs, &t->regs.pc, 5 /* SIGTRAP */, ec == 0x3C, task);
+                task->regs = NULL;
+                hv_load_context(w->vcpu, t, 1);
+                hv_arm_step(w, task);
+                hv.api.set_reg(w->vcpu, HV_REG_PC, HV_EL1_BASE + 0x404);
+                if (kernel_sched_has_runnable(&hv.sched)) hv_worker_arm_vtimer(w, 1);
+                continue;
+            }
+            kernel_signal_fault(task, 5 /* SIGTRAP */, 1, t->regs.pc);
+            task->regs = NULL;
+            hv_load_context(w->vcpu, t, 1);
+            hv_arm_step(w, task);
+            hv.api.set_reg(w->vcpu, HV_REG_PC, HV_EL1_BASE + 0x404);
             if (kernel_sched_has_runnable(&hv.sched)) hv_worker_arm_vtimer(w, 1);
             continue;
         }
@@ -1455,6 +1513,19 @@ int hv_aarch64_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entry,
         dprintf(diagnostic_fd, "vmia: cannot start hv snapshot gate\n");
         return 125;
     }
+    int gdb_port = gdb_rsp_port();
+    if (gdb_port < 0) {
+        dprintf(diagnostic_fd, "vmia: --debug gdb requires a port (1..65535)\n");
+        return 125;
+    }
+    if (gdb_port > 0) {
+        static const GdbRspEngineOps gdb_ops = {.invalidate_locked = hv_gdb_invalidate};
+        if (gdb_rsp_init(gdb_port, &space->memory, aarch64_gdb_arch_ops(), &gdb_ops, NULL, HV_PAGE_SIZE,
+                         diagnostic_fd) != 0) {
+            dprintf(diagnostic_fd, "vmia: cannot start gdb-rsp on port %d\n", gdb_port);
+            return 125;
+        }
+    }
 
     kernel_sched_add(&hv.sched, &main_t.sched, &main_t.dthread.task);
 
@@ -1467,6 +1538,8 @@ int hv_aarch64_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entry,
         return 125;
     }
     kernel_sched_run_worker(&hv.sched, 0);
+    posix_pty_bridge_flush();
+    if (gdb_rsp_active()) gdb_rsp_on_exit(darwin_guest_process(), (hv.root.exit_code & 0xff) << 8);
     return hv.root.exit_code;
 }
 
@@ -1545,9 +1618,23 @@ int hv_aarch64_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int tr
         if (i > 0) hv_maybe_spawn_worker();
     }
 
+    if (darwin_guest_checkpoint_restored()) return 125;
     if (snapshots && darwin_snapshot_gate_start(&hv_snapshot_engine)) {
         dprintf(diagnostic_fd, "vmia: cannot start hv snapshot gate\n");
         return 125;
+    }
+    int gdb_port = gdb_rsp_port();
+    if (gdb_port < 0) {
+        dprintf(diagnostic_fd, "vmia: --debug gdb requires a port (1..65535)\n");
+        return 125;
+    }
+    if (gdb_port > 0) {
+        static const GdbRspEngineOps gdb_ops = {.invalidate_locked = hv_gdb_invalidate};
+        if (gdb_rsp_init(gdb_port, &memory_space->memory, aarch64_gdb_arch_ops(), &gdb_ops, NULL, HV_PAGE_SIZE,
+                         diagnostic_fd) != 0) {
+            dprintf(diagnostic_fd, "vmia: cannot start gdb-rsp on port %d\n", gdb_port);
+            return 125;
+        }
     }
     if (resumed) resumed(context);
 
@@ -1557,5 +1644,7 @@ int hv_aarch64_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int tr
     current_worker = w0;
     if (hv_worker_init_vcpu(w0) != 0) return 125;
     kernel_sched_run_worker(&hv.sched, 0);
+    posix_pty_bridge_flush();
+    if (gdb_rsp_active()) gdb_rsp_on_exit(darwin_guest_process(), (hv.root.exit_code & 0xff) << 8);
     return hv.root.exit_code;
 }

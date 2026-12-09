@@ -142,6 +142,48 @@ wait \"\$P\" || true
     check_ticks "macOS arm64 (hv)     -> Linux aarch64" "$SHARE_HOST/pre-mac-hv.out" "$SHARE_HOST/post-mac-hv-to-linux.out"
     check_ticks "Linux aarch64        -> macOS arm64 (shadow)" "$SHARE_HOST/pre-linux.out" "$SHARE_HOST/post-linux-to-mac-shadow.out"
     check_ticks "Linux aarch64        -> macOS arm64 (hv)" "$SHARE_HOST/pre-linux.out" "$SHARE_HOST/post-linux-to-mac-hv.out"
+    # 5. Lossless PTY migration (macOS arm64 <-> Linux aarch64) + unified run -t primary shell migration
+    VMIA_HOME="$MAC_HOME" "$MAC_VMIA" run --name mpty --root "$PACK_HOST" /usr/bin/pty_migrate_test \
+        >"$SHARE_HOST/pre-mac-pty.out" 2>"$SHARE_HOST/pre-mac-pty.err" &
+    P=$!
+    wait_tick1 "$SHARE_HOST/pre-mac-pty.out"
+    VMIA_HOME="$MAC_HOME" "$MAC_VMIA" snapshot --exit mpty "$SHARE_HOST/mac-pty.snap"
+    wait "$P" || true
+
+    VMIA_HOME="$MAC_HOME" "$MAC_VMIA" run -t --tty-size 111x37 --name mrunt --root "$PACK_HOST" \
+        /bin/busybox sh -c 'echo READY_RUNT; i=0; while [ $i -lt 30000 ]; do i=$((i+1)); done; echo "AFTER $(tty) $(stty size)"; echo RUN_T_MIGRATE_OK' \
+        </dev/null >"$SHARE_HOST/pre-mac-runt.out" 2>"$SHARE_HOST/pre-mac-runt.err" &
+    P=$!
+    i=0
+    while [ "$i" -lt 100 ] && ! grep -q 'READY_RUNT' "$SHARE_HOST/pre-mac-runt.out" 2>/dev/null; do
+        sleep 0.05
+        i=$((i + 1))
+    done
+    VMIA_HOME="$MAC_HOME" "$MAC_VMIA" snapshot --exit mrunt "$SHARE_HOST/mac-runt.snap"
+    wait "$P" || true
+
+    python3 tests/matrix/qemu_linux.py run aarch64 -- "
+set -eu
+export VMIA_HOME=/tmp/vmia-xmig-pty
+mkdir -p \"\$VMIA_HOME\"
+\"$LINUX_VMIA\" restore --root \"$PACK_GUEST\" \"$SHARE_GUEST/mac-pty.snap\" | grep -qx 'PTY_MIGRATE_OK'
+\"$LINUX_VMIA\" restore --root \"$PACK_GUEST\" \"$SHARE_GUEST/mac-runt.snap\" </dev/null | tr -d '\\r' >\"$SHARE_GUEST/post-mac-runt-to-linux.out\"
+grep -q 'AFTER /dev/pts/0 37 111' \"$SHARE_GUEST/post-mac-runt-to-linux.out\"
+grep -q 'RUN_T_MIGRATE_OK' \"$SHARE_GUEST/post-mac-runt-to-linux.out\"
+\"$LINUX_VMIA\" run --name lpty --root \"$PACK_GUEST\" /usr/bin/pty_migrate_test >\"$SHARE_GUEST/pre-linux-pty.out\" 2>&1 &
+P=\$!
+i=0
+while [ \"\$i\" -lt 100 ] && ! grep -q '^tick 1$' \"$SHARE_GUEST/pre-linux-pty.out\" 2>/dev/null; do
+    sleep 0.05
+    i=\$((i + 1))
+done
+\"$LINUX_VMIA\" snapshot --exit lpty \"$SHARE_GUEST/linux-pty.snap\"
+wait \"\$P\" || true
+"
+
+    VMIA_HOME="$MAC_HOME" "$MAC_VMIA" restore --root "$PACK_HOST" "$SHARE_HOST/linux-pty.snap" | grep -qx 'PTY_MIGRATE_OK'
+    VMIA_HOME="$MAC_HOME" "$MAC_VMIA" restore --debug engine=hv --root "$PACK_HOST" "$SHARE_HOST/linux-pty.snap" | grep -qx 'PTY_MIGRATE_OK'
+    printf '[OK] lossless PTY & run -t primary shell migration (macOS arm64 <-> Linux aarch64)\n'
     printf 'CROSS_OS_MIGRATE_AARCH64_OK\n'
 else
     MAC_VMIA="$REPO_ROOT/$OUT_REL/macos-x86_64"
@@ -181,5 +223,15 @@ wait \"\$P\" || true
 
     check_ticks "macOS Rosetta -> Linux x86_64" "$SHARE_HOST/pre-mac-rosetta.out" "$SHARE_HOST/post-mac-rosetta-to-linux.out"
     check_ticks "Linux x86_64  -> macOS Rosetta" "$SHARE_HOST/pre-linux.out" "$SHARE_HOST/post-linux-to-mac-rosetta.out"
+    # 4. Lossless PTY migration (macOS Rosetta -> Linux x86_64)
+    VMIA_HOME="$MAC_HOME" "$MAC_VMIA" run --name mptyx --cpu "$CPU" --root "$PACK_HOST" /usr/bin/pty_migrate_test \
+        >"$SHARE_HOST/pre-mac-pty-x64.out" 2>"$SHARE_HOST/pre-mac-pty-x64.err" &
+    P=$!
+    wait_tick1 "$SHARE_HOST/pre-mac-pty-x64.out"
+    VMIA_HOME="$MAC_HOME" "$MAC_VMIA" snapshot --exit mptyx "$SHARE_HOST/mac-pty-x64.snap"
+    wait "$P" || true
+    python3 tests/matrix/qemu_linux.py run x86_64 -- \
+        "\"$LINUX_VMIA\" restore --root \"$PACK_GUEST\" \"$SHARE_GUEST/mac-pty-x64.snap\" | grep -qx 'PTY_MIGRATE_OK'"
+    printf '[OK] lossless PTY migration (macOS Rosetta -> Linux x86_64)\n'
     printf 'CROSS_OS_MIGRATE_X86_64_OK\n'
 fi

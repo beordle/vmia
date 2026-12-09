@@ -647,7 +647,7 @@ export class Vmia {
     const size = this.#exports.vmia_aot_profile(0, 0);
     const at = this.#exports.vmia_alloc(size + 1);
     this.#exports.vmia_aot_profile(at, size + 1);
-    const text = new TextDecoder().decode(this.#bytes().subarray(at, at + size));
+    const text = new TextDecoder().decode(this.#bytes().slice(at, at + size));
     this.#exports.vmia_free(at);
     return text;
   }
@@ -663,12 +663,12 @@ export class Vmia {
       const view = this.#view();
       const word = i => view.getUint32(out + 4 * i, true);
       const memory = this.#bytes();
-      const profile = new TextDecoder().decode(memory.subarray(word(0), word(0) + word(1)));
+      const profile = new TextDecoder().decode(memory.slice(word(0), word(0) + word(1)));
       this.#exports.vmia_free(word(0));
       const bytes = new Uint8Array(word(4));
       bytes.set(memory.subarray(word(2), word(2) + Math.min(word(3), word(4))));
       const cpuEnd = memory.indexOf(0, word(5));
-      const cpu = new TextDecoder().decode(memory.subarray(word(5), cpuEnd));
+      const cpu = new TextDecoder().decode(memory.slice(word(5), cpuEnd));
       return {region: profile.split('\n').find(line => line.startsWith('region ')), profile, bytes, cpu};
     } finally {
       this.#exports.vmia_free(out);
@@ -692,7 +692,7 @@ export class Vmia {
     const view = this.#view(), memory = this.#bytes();
     const word = i => view.getUint32(built + 4 * i, true);
     try {
-      if (word(7)) throw new Error(`vmia: ${new TextDecoder().decode(memory.subarray(word(7), memory.indexOf(0, word(7))))}`);
+      if (word(7)) throw new Error(`vmia: ${new TextDecoder().decode(memory.slice(word(7), memory.indexOf(0, word(7))))}`);
       const modules = [];
       for (let m = 0; m < word(2); ++m) {
         const at = word(3) + 40 * m;
@@ -758,7 +758,7 @@ export class Vmia {
 
   // The imports display/display_wasm.c calls: the windows of the guest's compositor.
   #displayImports() {
-    const text = (at, length) => new TextDecoder().decode(this.#bytes().subarray(at, at + length));
+    const text = (at, length) => new TextDecoder().decode(this.#bytes().slice(at, at + length));
     const to = (method, ...args) => this.#output.display?.[method]?.(...args);
     const requests = ['', 'move', 'resize', 'minimize', 'maximize', 'fullscreen'];
     return {
@@ -899,6 +899,7 @@ export class Vmia {
         this.#feedInput();
         const next = this.#exports.vmia_step(SLICE_NS, status);
         if (next === STEP_DONE) return this.#view().getInt32(status, true);
+        if (options.onStep?.()) return 0;
         if (next === 0n) {
           await nextTurn();
           continue;

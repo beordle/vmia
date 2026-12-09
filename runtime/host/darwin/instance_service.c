@@ -7,7 +7,14 @@
 #include <signal.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
+
+static int64_t service_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
 
 int instance_service_init(InstanceService *service, const RootfsConfig *rootfs, const char *scratch,
                           const HostSerialConfig *serial, const char *egress) {
@@ -24,6 +31,8 @@ int instance_service_init(InstanceService *service, const RootfsConfig *rootfs, 
 
 void instance_service_destroy(InstanceService *service) {
     instance_jobs_destroy(&service->jobs);
+    for (size_t i = 0; i < service->direct_count; ++i) close(service->direct[i]);
+    service->direct_count = 0;
     for (int end = 0; end < 2; ++end) {
         if (service->broker[end] >= 0) close(service->broker[end]);
         service->broker[end] = -1;
@@ -33,38 +42,68 @@ void instance_service_destroy(InstanceService *service) {
 
 size_t instance_service_waits(InstanceService *service, struct pollfd *out, size_t capacity) {
     if (!capacity) return 0;
-    size_t base = 1;
-    out[0] = (struct pollfd){service->broker[0], POLLIN, 0};
-    if (capacity >= 2 && service->jobs.events >= 0) {
-        out[1] = (struct pollfd){service->jobs.events, POLLIN, 0};
-        base = 2;
-    }
+    size_t n = 0;
+    out[n++] = (struct pollfd){service->broker[0], POLLIN, 0};
+    for (size_t i = 0; i < service->direct_count && n < capacity; ++i)
+        out[n++] = (struct pollfd){service->direct[i], POLLIN, 0};
     // The connections the service makes through the proxy (instance_jobs_dial).
-    size_t room = capacity - base < KERNEL_DIALS ? capacity - base : KERNEL_DIALS;
+    size_t room = capacity > n ? (capacity - n < KERNEL_DIALS ? capacity - n : KERNEL_DIALS) : 0;
     service->dialing = instance_jobs_dial_waits(&service->jobs, service->dials, room);
     for (size_t i = 0; i < service->dialing; ++i)
-        out[base + i] = (struct pollfd){(int)service->dials[i].socket,
-                                        service->dials[i].events & KERNEL_DIAL_WAIT_OUT ? POLLOUT : POLLIN, 0};
-    return base + service->dialing;
+        out[n++] = (struct pollfd){(int)service->dials[i].socket,
+                                   service->dials[i].events & KERNEL_DIAL_WAIT_OUT ? POLLOUT : POLLIN, 0};
+    return n;
 }
 
 void instance_service_step(InstanceService *service, const struct pollfd *ready, size_t count) {
-    size_t base = (count >= 2 && service->jobs.events >= 0 && ready[1].fd == service->jobs.events) ? 2 : 1;
-    for (size_t i = 0; i < service->dialing && base + i < count; ++i)
-        if (ready[base + i].revents) instance_jobs_dial_step(&service->jobs, service->dials[i].socket);
-    if (base == 1 || (ready[1].revents & (POLLIN | POLLERR | POLLHUP)))
+    size_t direct_n = service->direct_count;
+    size_t dial_base = 1 + direct_n;
+    for (size_t i = 0; i < service->dialing && dial_base + i < count; ++i)
+        if (ready[dial_base + i].revents) instance_jobs_dial_step(&service->jobs, service->dials[i].socket);
+
+    int served_fs = 0;
+    // Serve persistent direct channels first (zero per-call SCM_RIGHTS).
+    size_t write_idx = 0;
+    for (size_t i = 0; i < direct_n && 1 + i < count; ++i) {
+        int fd = service->direct[i];
+        short rev = ready[1 + i].revents;
+        int dead = 0;
+        if (rev & POLLIN) {
+            int r;
+            while ((r = rootfs_serve_direct(&service->root, fd)) > 0) served_fs = 1;
+            if (r < 0) dead = 1;
+        }
+        if (rev & (POLLHUP | POLLERR | POLLNVAL)) dead = 1;
+        if (dead) close(fd);
+        else service->direct[write_idx++] = fd;
+    }
+    service->direct_count = write_idx;
+
+    if (count && (ready[0].revents & POLLIN)) {
+        for (;;) {
+            int attached = -1;
+            int *slot = service->direct_count < INSTANCE_DIRECT_LIMIT ? &attached : NULL;
+            if (!rootfs_serve_one(&service->root, service->broker[0], &service->jobs, slot)) break;
+            served_fs = 1;
+            if (attached >= 0) service->direct[service->direct_count++] = attached;
+        }
+    }
+
+    // Only reap job watches when idle or every 10 ms, avoiding a kevent() syscall on every stat().
+    int64_t now = service_now_ns();
+    if (!served_fs || now - service->last_reap_ns >= 10000000LL) {
         instance_jobs_reap(&service->jobs);
-    if (count && (ready[0].revents & POLLIN))
-        rootfs_serve(&service->root, service->broker[0], &service->jobs);
+        service->last_reap_ns = now;
+    }
 }
 
 // ---- The thread transport ---------------------------------------------------------------------
 
 static void *serve(void *argument) {
     InstanceService *service = argument;
-    struct pollfd pollers[3 + KERNEL_DIALS];
+    struct pollfd pollers[2 + INSTANCE_DIRECT_LIMIT + KERNEL_DIALS];
     for (;;) {
-        size_t count = instance_service_waits(service, pollers + 1, 2 + KERNEL_DIALS);
+        size_t count = instance_service_waits(service, pollers + 1, 1 + INSTANCE_DIRECT_LIMIT + KERNEL_DIALS);
         pollers[0] = (struct pollfd){service->stop[0], POLLIN, 0};
         // A short timeout, as the supervisor's: the ends of the jobs' watches come on a kqueue.
         if (poll(pollers, 1 + count, 20) < 0 && errno != EINTR) break;

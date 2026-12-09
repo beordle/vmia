@@ -154,7 +154,7 @@ export class WebGL2Gl {
     let end = at;
     if (length >= 0) end = at + length;
     else while (bytes[end]) ++end;
-    return new TextDecoder().decode(bytes.subarray(at, end));
+    return new TextDecoder().decode(bytes.slice(at, end));
   }
   // `text` into `capacity` bytes at `at`, NUL-terminated; its length, written at `lengthAt`.
   #putString(text, capacity, lengthAt, at) {

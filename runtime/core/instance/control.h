@@ -42,6 +42,7 @@ enum {
     CONTROL_COMMITTED = 'a',
     CONTROL_REQUEST = 'r',
     CONTROL_EXITED = 'x',
+    CONTROL_RESIZE = 'w', // 4 bytes: u16 cols, u16 rows (little-endian), client -> instance
     // The longest command line, and the longest text of a CONTROL_FAILED frame.
     CONTROL_LINE_BYTES = 4096,
     CONTROL_MESSAGE_BYTES = 512,
@@ -133,6 +134,9 @@ typedef struct {
     size_t envc;
     const char *cwd;  // a guest path, or NULL for the root
     const char *user; // UID[:GID], or NULL for the instance's own (vmia run --user)
+    uint8_t tty;       // nonzero: allocate a core/tty pseudo-terminal for standard streams 0/1/2
+    uint16_t tty_cols; // initial terminal columns (0: 80)
+    uint16_t tty_rows; // initial terminal rows (0: 24)
 } ControlExec;
 
 // The request's bytes, into *data (malloc'd; the caller frees it) and *size. 0, -LINUX_E2BIG when
@@ -156,6 +160,10 @@ int kernel_control_exited(const ControlStream *stream, int32_t status);
 // with its wait status in *status; CONTROL_REJECTED (it did not start) or CONTROL_BROKEN, with
 // why in `message`.
 int kernel_control_exec_wait(const ControlStream *stream, int32_t *status, char *message, size_t capacity);
+// Sends a CONTROL_RESIZE frame (u16 cols, u16 rows, little-endian) on `stream`. 0 or negative errno.
+int kernel_control_send_resize(const ControlStream *stream, uint16_t cols, uint16_t rows);
+// Decodes a CONTROL_RESIZE frame payload (`size` must be 4). 0 or -LINUX_EPROTO.
+int kernel_control_decode_resize(const void *data, size_t size, uint16_t *cols, uint16_t *rows);
 // What a shell reports for wait status `status`: the exit code, or 128 plus the signal that ended
 // the process.
 int kernel_control_shell_status(int32_t status);
