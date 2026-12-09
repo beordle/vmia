@@ -71,4 +71,58 @@ typedef struct {
     KernelSnapshotSharedEntry shared_files[SNAPSHOT_SESSION_OBJECT_LIMIT + 1];
 } KernelSnapshotCoord;
 
+// Shared multi-worker restore barrier helpers (used by Darwin AArch64/x86-64 and Linux x86-64).
+static inline int snapshot_coord_restore_wait_leader(KernelSnapshotCoord *coord, unsigned timeout_ms,
+                                                     void (*sleep_1ms)(void)) {
+    uint32_t lr = atomic_load_explicit(&coord->restore_leader_ready, memory_order_acquire);
+    unsigned waited_ms = 0;
+    while (lr == 0 && waited_ms < timeout_ms) {
+        sleep_1ms();
+        ++waited_ms;
+        lr = atomic_load_explicit(&coord->restore_leader_ready, memory_order_acquire);
+    }
+    return lr == 1 ? 0 : -1;
+}
+
+static inline void snapshot_coord_restore_signal_fail(KernelSnapshotCoord *coord, unsigned member_idx) {
+    if (member_idx == 0) atomic_store_explicit(&coord->restore_leader_ready, 2, memory_order_release);
+    else atomic_store_explicit(&coord->restore_go, 2, memory_order_release);
+}
+
+static inline int snapshot_coord_restore_leader_wait(KernelSnapshotCoord *coord, unsigned member_count,
+                                                     unsigned timeout_ms, void (*sleep_1ms)(void)) {
+    atomic_store_explicit(&coord->restore_leader_ready, 1, memory_order_release);
+    atomic_fetch_add_explicit(&coord->restore_arrived, 1, memory_order_acq_rel);
+    unsigned waited_ms = 0;
+    while (atomic_load_explicit(&coord->restore_arrived, memory_order_acquire) < member_count &&
+           atomic_load_explicit(&coord->restore_go, memory_order_acquire) != 2 &&
+           waited_ms < timeout_ms) {
+        sleep_1ms();
+        ++waited_ms;
+    }
+    if (atomic_load_explicit(&coord->restore_arrived, memory_order_acquire) < member_count ||
+        atomic_load_explicit(&coord->restore_go, memory_order_acquire) == 2) {
+        atomic_store_explicit(&coord->restore_go, 2, memory_order_release);
+        return -1;
+    }
+    return 0;
+}
+
+static inline void snapshot_coord_restore_leader_go(KernelSnapshotCoord *coord) {
+    atomic_store_explicit(&coord->restore_go, 1, memory_order_release);
+}
+
+static inline int snapshot_coord_restore_peer_wait(KernelSnapshotCoord *coord, unsigned timeout_ms,
+                                                   void (*sleep_1ms)(void)) {
+    atomic_fetch_add_explicit(&coord->restore_arrived, 1, memory_order_acq_rel);
+    uint32_t go = atomic_load_explicit(&coord->restore_go, memory_order_acquire);
+    unsigned waited_ms = 0;
+    while (go == 0 && waited_ms < timeout_ms) {
+        sleep_1ms();
+        ++waited_ms;
+        go = atomic_load_explicit(&coord->restore_go, memory_order_acquire);
+    }
+    return go == 1 ? 0 : -1;
+}
+
 #endif

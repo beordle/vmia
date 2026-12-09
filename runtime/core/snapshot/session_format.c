@@ -389,18 +389,6 @@ static int core_inprocess_share_file(KernelSnapshotRestore *restore, unsigned id
     return 0;
 }
 
-typedef struct {
-    const SnapshotSource *parent;
-    uint64_t base;
-    uint64_t size;
-} CoreSubSource;
-
-static int core_sub_source_read(void *ctx, uint64_t offset, size_t length, void *out) {
-    const CoreSubSource *s = ctx;
-    if (offset > s->size || length > s->size - offset) return -LINUX_EIO;
-    return s->parent->read(s->parent->context, s->base + offset, length, out);
-}
-
 int kernel_snapshot_session_restore(const SnapshotSource *source,
                                     const KernelSnapshotSessionRestoreOps *ops, void *host,
                                     char *err_msg, size_t err_cap) {
@@ -453,8 +441,9 @@ int kernel_snapshot_session_restore(const SnapshotSource *source,
         restore.source_base = offset;
         if (i == 0) leader_files = restore.files;
 
-        CoreSubSource sub = {.parent = source, .base = offset, .size = size};
-        SnapshotSource member_source = {.size = size, .read = core_sub_source_read, .context = &sub};
+        SnapshotSubSource sub;
+        SnapshotSource member_source;
+        snapshot_source_sub_init(&member_source, &sub, source, offset, size);
         err = kernel_snapshot_restore_source(&restore, &member_source);
         if (err) {
             if (err_msg && err_cap && !err_msg[0])

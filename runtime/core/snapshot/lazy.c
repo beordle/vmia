@@ -26,6 +26,23 @@ void snapshot_source_memory_init(SnapshotSource *source, SnapshotMemorySource *b
     source->context = backing;
 }
 
+static int sub_source_read(void *ctx, uint64_t offset, size_t length, void *out) {
+    const SnapshotSubSource *s = ctx;
+    if (!s || !s->parent || !s->parent->read) return -LINUX_EINVAL;
+    if (offset > s->size || length > s->size - offset) return -LINUX_EINVAL;
+    return s->parent->read(s->parent->context, s->base + offset, length, out);
+}
+
+void snapshot_source_sub_init(SnapshotSource *source, SnapshotSubSource *backing,
+                              const SnapshotSource *parent, uint64_t base, uint64_t size) {
+    backing->parent = parent;
+    backing->base = base;
+    backing->size = size;
+    source->size = size;
+    source->read = sub_source_read;
+    source->context = backing;
+}
+
 // ---- Locking helpers ----------------------------------------------------------------------------
 
 static inline void lazy_lock(SnapshotLazy *lazy) {
@@ -344,7 +361,7 @@ int snapshot_lazy_arm_all(SnapshotLazy *lazy) {
     int err = 0;
     for (size_t i = 0; i < lazy->count; ++i) {
         SnapshotLazyChunk *c = &lazy->chunks[i];
-        if (c->state != SNAPSHOT_CHUNK_MISSING || c->source_index != 0) continue;
+        if (c->state != SNAPSHOT_CHUNK_MISSING) continue;
         err = lazy->ops->arm(lazy->host, c->start, (size_t)c->length, c->shared);
         if (err) break;
     }

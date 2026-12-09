@@ -66,20 +66,7 @@ static void tcp_close(void *opaque) {
 }
 
 int posix_postcopy_parse_tcp(const char *url, char *host, size_t host_cap, uint16_t *port) {
-    if (!url || !host || !host_cap || !port) return -LINUX_EINVAL;
-    const char *p = url;
-    if (!strncmp(p, "tcp://", 6)) p += 6;
-    const char *colon = strrchr(p, ':');
-    if (!colon || colon == p || !colon[1]) return -LINUX_EINVAL;
-    size_t hlen = (size_t)(colon - p);
-    if (hlen >= host_cap) return -LINUX_EINVAL;
-    memcpy(host, p, hlen);
-    host[hlen] = 0;
-    char *end = NULL;
-    unsigned long v = strtoul(colon + 1, &end, 10);
-    if (!end || *end || v == 0 || v > 65535) return -LINUX_EINVAL;
-    *port = (uint16_t)v;
-    return 0;
+    return snapshot_postcopy_parse_tcp(url, host, host_cap, port);
 }
 
 typedef struct {
@@ -144,14 +131,7 @@ int posix_postcopy_serve_tcp(const char *bind_addr, const unsigned char *snapsho
     }
     freeaddrinfo(res);
 
-    // Detect multi-process SNAPSHOT_SESSION member count so we serve probe + all N member workers.
-    unsigned expected_members = 1;
-    SnapshotSession *sess = calloc(1, sizeof(*sess));
-    if (sess) {
-        if (snapshot_session_read(snapshot, size, sess) == 1 && sess->members > 1)
-            expected_members = sess->members;
-        free(sess);
-    }
+    unsigned expected_members = snapshot_postcopy_expected_members(snapshot, size);
 
     fprintf(stderr, "vmia: postcopy serving %zu bytes (%u member%s) on tcp://%s:%u\n",
             size, expected_members, expected_members == 1 ? "" : "s", host, (unsigned)port);
@@ -163,10 +143,7 @@ int posix_postcopy_serve_tcp(const char *bind_addr, const unsigned char *snapsho
     for (;;) {
         int a = atomic_load_explicit(&active, memory_order_acquire);
         int s = atomic_load_explicit(&served, memory_order_acquire);
-        // Exit once all expected members have been served and no connection is active for 1000ms
-        // (or 250ms once probe + all N members have completed).
-        int grace = s > (int)expected_members ? 250 : 1000;
-        if (s >= (int)expected_members && a == 0 && idle_ms >= grace) break;
+        if (snapshot_postcopy_server_done(expected_members, s, a, idle_ms)) break;
 
         struct pollfd pfd = {.fd = lfd, .events = POLLIN};
         int pr = poll(&pfd, 1, s >= (int)expected_members && a == 0 ? 50 : 200);

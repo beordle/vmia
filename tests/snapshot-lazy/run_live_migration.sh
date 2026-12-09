@@ -44,6 +44,7 @@ int main(void) {
     fflush(stdout);
     sleep(2);
     uint64_t sum = 0;
+    for (size_t i = sz / 2; i < sz / 2 + 4096; ++i) sum += cold[i];
     for (size_t i = sz - 4096; i < sz; ++i) sum += cold[i];
     printf("COLD_DONE sum=%llu\n", (unsigned long long)sum);
     fflush(stdout);
@@ -97,12 +98,40 @@ v2.snapshotSource(delta.length, (off, len, dst) => {
   const o = Number(off); dst.set(delta.subarray(o, o + len)); return 0;
 });
 const rc = await v2.run(["restore", "--lazy", "--root", "alpine", "--remap", "/tmp", "/snap"]);
-if (rc !== 0 || !out.includes("COLD_DONE sum=523775")) throw new Error(`LM1 wasm dst failed: ${out}`);
-console.log(`LM1 (zero-drain incremental: base=${base.length}B -> delta=${delta.length}B, saved=${saved}%): PASS`);
+if (rc !== 0 || !out.includes("COLD_DONE sum=1051076")) throw new Error(`LM1 wasm dst failed: ${out}`);
+
+// LM1b: Wasm no-SAB async mode (snapshotSourceAsync + async onBaseSourceOpen -> baseSourceAsync)
+// restoring delta.snap and taking a second zero-drain incremental snapshot (delta2.snap).
+let outAsync = "";
+let baseAsyncFetches = 0;
+const v3 = await Vmia.load(wasmMod, { stdout: (b) => { outAsync += new TextDecoder().decode(b); } });
+v3.image("alpine", pack);
+v3.onBaseSourceOpen(async (url) => {
+  if (url !== baseUrl) return null;
+  await new Promise((r) => setTimeout(r, 5));
+  return {
+    size: base.length,
+    blockSize: 65536,
+    asyncReadRange: async (off, len) => {
+      baseAsyncFetches++;
+      await new Promise((r) => setTimeout(r, 1));
+      return base.subarray(off, off + len);
+    },
+  };
+});
+v3.snapshotSourceAsync(delta.length, async (off, len) => delta.subarray(off, off + len), {
+  url: baseUrl,
+  etag: "",
+});
+const rc3 = await v3.run(["restore", "--lazy", "--root", "alpine", "--remap", "/tmp", "/snap"]);
+const st3 = v3.asyncSnapshotStats();
+if (rc3 !== 0 || !outAsync.includes("COLD_DONE sum=1051076") || baseAsyncFetches === 0)
+  throw new Error(`LM1b wasm async incremental failed: rc=${rc3} fetches=${baseAsyncFetches} out=${outAsync}`);
+console.log(`LM1 (zero-drain incremental: base=${base.length}B -> delta=${delta.length}B, saved=${saved}%, asyncBaseFetches=${baseAsyncFetches}, baseSuspends=${st3.baseSuspends}): PASS`);
 process.exit(0);
 EOF
 OUT_LM1R=$("$ROSETTA" restore --lazy --root "$PACK" --remap /tmp "$OUT/delta.snap")
-echo "$OUT_LM1R" | grep -q "COLD_DONE sum=523775"
+echo "$OUT_LM1R" | grep -q "COLD_DONE sum=1051076"
 
 # ---- LM2: Multi-process SNAPSHOT_SESSION Post-copy (Rosetta 2-proc -> Rosetta 2-proc via tcp://) ----
 "$ROSETTA" run --cpu x86-64-v2 --name lm2 --root "$PACK" /bin/sh -c '
@@ -151,7 +180,7 @@ v.image("alpine", pack);
 v.snapshotSourceAsync(pc.size, (off, len) => pc.readRange(off, len), { headBytes: pc.headSize });
 const rc = await v.run(["restore", "--lazy", "--root", "alpine", "--remap", "/tmp", "/snap"]);
 await pc.finish();
-if (rc !== 0 || !out.includes("COLD_DONE sum=523775")) throw new Error(`LM3 failed: ${out}`);
+if (rc !== 0 || !out.includes("COLD_DONE sum=1051076")) throw new Error(`LM3 failed: ${out}`);
 console.log(`LM3 (post-copy Rosetta src -> Wasm dst TCP, stats=${JSON.stringify(pc.stats())}): PASS`);
 EOF
 wait "$SRV3" || true
@@ -185,7 +214,7 @@ const dstOut = await new Promise((res, rej) => {
     (err, stdout, stderr) => err ? rej(new Error(`${err.message}\n${stderr}`)) : res(stdout));
 });
 const stats = await srv.done;
-if (!dstOut.includes("COLD_DONE sum=523775")) throw new Error(`LM4 failed: ${dstOut}`);
+if (!dstOut.includes("COLD_DONE sum=1051076")) throw new Error(`LM4 failed: ${dstOut}`);
 console.log(`LM4 (post-copy Wasm src -> Rosetta dst TCP, stats=${JSON.stringify(stats)}): PASS`);
 process.exit(0);
 EOF
@@ -217,7 +246,7 @@ v.image("alpine", pack);
 v.snapshotSourceAsync(pc.size, (off, len) => pc.readRange(off, len), { headBytes: pc.headSize });
 const rc = await v.run(["restore", "--lazy", "--root", "alpine", "--remap", "/tmp", "/snap"]);
 await pc.finish();
-if (rc !== 0 || !out.includes("COLD_DONE sum=523775")) throw new Error(`LM5 failed: ${out}`);
+if (rc !== 0 || !out.includes("COLD_DONE sum=1051076")) throw new Error(`LM5 failed: ${out}`);
 console.log(`LM5 (WebSocket post-copy Rosetta -> serve.mjs /postcopy -> Wasm dst, stats=${JSON.stringify(pc.stats())}): PASS`);
 EOF
 wait "$SRV5" || true

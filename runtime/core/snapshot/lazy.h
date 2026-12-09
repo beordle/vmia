@@ -82,6 +82,17 @@ typedef struct {
 void snapshot_source_memory_init(SnapshotSource *source, SnapshotMemorySource *backing,
                                  const void *data, size_t size);
 
+// Built-in sub-range SnapshotSource (wraps `[base, base + size)` of a parent SnapshotSource, e.g.
+// one SNAPSHOT_SESSION_MEMBER inside a multi-process session snapshot).
+typedef struct {
+    const SnapshotSource *parent;
+    uint64_t base;
+    uint64_t size;
+} SnapshotSubSource;
+
+void snapshot_source_sub_init(SnapshotSource *source, SnapshotSubSource *backing,
+                              const SnapshotSource *parent, uint64_t base, uint64_t size);
+
 // Host primitives for arming, filling and synchronizing lazy chunks.
 typedef struct SnapshotLazyOps {
     // Optional engine/lazy lock. May be NULL on single-threaded hosts (e.g. Wasm).

@@ -1,6 +1,7 @@
 #include "core/snapshot/postcopy.h"
 
 #include "core/linux_errno.h"
+#include "core/snapshot/snapshot.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -167,4 +168,37 @@ void snapshot_postcopy_client_destroy(SnapshotPostCopySource *backing) {
     backing->head = NULL;
     backing->head_size = 0;
     kernel_mutex_destroy(&backing->lock);
+}
+
+int snapshot_postcopy_parse_tcp(const char *url, char *host, size_t host_cap, uint16_t *port) {
+    if (!url || !host || !host_cap || !port) return -LINUX_EINVAL;
+    const char *p = url;
+    if (!strncmp(p, "tcp://", 6)) p += 6;
+    const char *colon = strrchr(p, ':');
+    if (!colon || colon == p || !colon[1]) return -LINUX_EINVAL;
+    size_t hlen = (size_t)(colon - p);
+    if (hlen >= host_cap) return -LINUX_EINVAL;
+    memcpy(host, p, hlen);
+    host[hlen] = 0;
+    char *end = NULL;
+    unsigned long v = strtoul(colon + 1, &end, 10);
+    if (!end || *end || v == 0 || v > 65535) return -LINUX_EINVAL;
+    *port = (uint16_t)v;
+    return 0;
+}
+
+unsigned snapshot_postcopy_expected_members(const unsigned char *snapshot, size_t size) {
+    unsigned expected = 1;
+    SnapshotSession *sess = calloc(1, sizeof(*sess));
+    if (sess) {
+        if (snapshot_session_read(snapshot, size, sess) == 1 && sess->members > 1)
+            expected = sess->members;
+        free(sess);
+    }
+    return expected;
+}
+
+int snapshot_postcopy_server_done(unsigned expected_members, int served, int active, int idle_ms) {
+    int grace = served > (int)expected_members ? 250 : 1000;
+    return served >= (int)expected_members && active == 0 && idle_ms >= grace;
 }

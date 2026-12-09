@@ -60,4 +60,7 @@ void posix_snapshot_lazy_stop(PosixSnapshotLazyHost *host);
 // 0 if not a missing chunk, or < 0 on fatal error.
 int posix_snapshot_lazy_fault(PosixSnapshotLazyHost *host, uint64_t fault_addr);
 
+// Sleeps 1 ms (passed to snapshot_coord_restore_* barrier helpers).
+void posix_snapshot_sleep_1ms(void);
+
 #endif
