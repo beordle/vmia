@@ -30,7 +30,7 @@ cflags="$(runtime_target_cflags "$source_dir" darwin-vmia) ${EXTRA_CFLAGS:-}"
 xcrun clang -O2 -Wall -Wextra -Werror -I "$source_dir" $cflags $sources \
     -framework IOKit -framework CoreFoundation -framework CFNetwork -framework Security -o "$build_dir/vmia"
 cp "$build_dir/vmia" "$bundle/Contents/MacOS/ELFRuntimeWorker"
-codesign --force --sign - "$build_dir/vmia"
+codesign --force --sign - --entitlements "$source_dir/host/darwin/hv.plist" "$build_dir/vmia"
 # The sandbox grants the network on every build: whether the guest has one is the instance's egress
 # setting (vmia run --egress, core/net/egress.h; deny keeps it off), the same on every host.
 codesign --force --sign - --options runtime --entitlements "$source_dir/host/darwin/sandbox.plist" "$bundle"

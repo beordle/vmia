@@ -115,7 +115,11 @@
 #include "../core/fs/indexfs.h"
 #include "core/event/futex.h"
 #include "../core/guest.h"
+#include "core/audio/dsp.h"
+#include "core/gpu/virtgpu.h"
 #include "../core/host.h"
+#include "host/linux/audio_alsa.h"
+#include "host/linux/gles_egl.h"
 #include "core/instance/instance.h"
 #include "core/task/image.h"
 #include "core/mm/mm.h"
@@ -2234,7 +2238,7 @@ static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {
     .platform = "linux/amd64", .sandboxes = sandboxes, .empty_root = true, .pack_root = true, .cache_policy = true,
     .publish = true, .names = true, .detach = true,
-    .exec = true, .serial = true, .snapshot = true,
+    .exec = true, .serial = true, .snapshot = true, .gpu = true, .audio = true,
 };
 
 // The worker is a fork of this process (host/linux/zygote.h), never this executable started anew.
@@ -2319,6 +2323,20 @@ int instance_run(const RunSpec *spec) {
     host_events_init(&self->files, &kernel_block_hooks);
     configure_egress();
     mount_file_systems(self);
+    if (spec->gpu) {
+        char why[160] = "cannot initialize GPU";
+        LinuxGles *gles = linux_gles_start(why, sizeof(why));
+        if (!gles) fail(why);
+        worker.instance.instance.gpu = kernel_gpu_new(linux_gles_gpu(gles));
+        if (!worker.instance.instance.gpu) fail("cannot initialize virtio-gpu");
+    }
+    if (spec->audio) {
+        char why[160] = "cannot initialize audio";
+        LinuxAudio *audio = linux_audio_start(why, sizeof(why));
+        if (!audio) fail(why);
+        worker.instance.instance.audio = kernel_audio_new(linux_audio_host(audio));
+        if (!worker.instance.instance.audio) fail("cannot initialize /dev/dsp");
+    }
 
     LinuxEngineConfig config = {
         .handler = handle_syscall,

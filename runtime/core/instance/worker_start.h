@@ -32,7 +32,7 @@ typedef struct {
     const char *remap;
     // Optional http:// or https:// URL when restoring directly from COS/S3 instead of a local fd.
     const char *restore_url;
-    bool allow_setuid, restore, restore_lazy;
+    bool allow_setuid, restore, restore_lazy, gpu, audio;
     // The worker says, once, that its program is about to run or its snapshot to resume
     // (`vmia run -d`, core/instance/launch.h), where its host gave it the means to.
     bool ready;

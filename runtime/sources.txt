@@ -7,14 +7,14 @@
 # A line "target NAME: SECTION..." names what one program (or one set of tests) builds: build
 # scripts ask for targets (runtime_target_sources), and say how to compile, the manifest what.
 
-target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 ir ir-x86_64 softfloat3 shadow-common shadow-debug shadow-share shadow-x86_64 linux-x86_64 host-linux-leak-check cli cli-main archive fetch fetch-linux launch-posix
-target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 windows-common windows-x64 cli cli-main archive fetch
-target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot windows-common windows-arm64 cli cli-main archive fetch
+target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 ir ir-x86_64 softfloat3 shadow-common shadow-debug shadow-share shadow-x86_64 linux-x86_64 host-linux-leak-check gpu-gles-native gpu-linux cli cli-main archive fetch fetch-linux launch-posix
+target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 windows-common windows-x64 gpu-gles-native gpu-win32 cli cli-main archive fetch
+target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot windows-common windows-arm64 gpu-gles-native gpu-win32 cli cli-main archive fetch
 # macOS's vmia (host/darwin/launch.c): the command, and the worker of its instances, whose copy in
 # ELFRuntimeWorker.app is signed into the App Sandbox (build.sh). The x86-64 one, which Rosetta runs,
 # is its own worker (build_rosetta_macos.sh).
-target darwin-vmia: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot darwin-guest darwin-aarch64 macos-worker macos-instance cli cli-main archive fetch fetch-darwin launch-posix
-target darwin-x86_64-vmia: core abi host-darwin darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 darwin-guest macos-x86_64-worker macos-instance cli cli-main archive fetch fetch-darwin launch-posix
+target darwin-vmia: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot darwin-guest darwin-aarch64 macos-worker macos-instance gpu-gles-native gpu-darwin cli cli-main archive fetch fetch-darwin launch-posix
+target darwin-x86_64-vmia: core abi host-darwin darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 darwin-guest macos-x86_64-worker macos-instance gpu-gles-native gpu-darwin cli cli-main archive fetch fetch-darwin launch-posix
 # The iOS worker: a static library an app links (worker/ios_aarch64.h is its interface), every guest
 # process in the app's process (refactor/06-hosts.md, section 6.4). Check G compiles it for
 # aarch64-ios.
@@ -109,6 +109,7 @@ core/fs/proc_mem.c
 core/fs/proc_userns.c
 core/fs/devfs.c
 core/fs/camera.c
+core/audio/dsp.c
 core/gpu/virtgpu.c
 core/fs/sysfs.c
 core/fs/tmpfs.c
@@ -267,6 +268,7 @@ host/wasm/guest_stdio.c
 host/wasm/snapshot_lazy.c
 host/wasm/host_memory.c
 host/wasm/host_system.c
+host/wasm/audio.c
 
 [host-win32]
 include host/win32
@@ -538,6 +540,7 @@ host/darwin/shadow_share.c
 # The macOS AArch64 worker: a process its instance's supervisor spawns.
 [macos-worker]
 worker/darwin_aarch64.c
+host/darwin/hv_aarch64.c
 host/darwin/worker_start.c
 
 # The iOS AArch64 worker: a library in an app's process, which creates no process.
@@ -589,7 +592,39 @@ cli/environment.c
 include third_party/virglrenderer/src
 include third_party/virglrenderer/vmia
 host/virgl/host_gpu_virgl.c
+host/gles/host_gles.c
 host/wasm/gl.c
+
+target gles-unit-tests: host-gles-core
+target win32-media-tests: gpu-gles-native gpu-win32
+
+[host-gles-core]
+host/gles/host_gles.c
+
+[gpu-gles-native]
+host/gles/host_gles.c
+host/gles/gles_loader.c
+
+[gpu-darwin]
+host/darwin/gles_cgl.c
+host/darwin/audio_aq.c
+
+[gpu-linux]
+host/linux/gles_egl.c
+host/linux/audio_alsa.c
+
+[gpu-win32]
+host/win32/gles_wgl.c
+host/win32/audio_winmm.c
+
+target guest-glesv2: guest-glesv2
+target guest-egl: guest-egl
+
+[guest-glesv2]
+guest/gles/gles2.c
+
+[guest-egl]
+guest/gles/egl.c
 
 [virglrenderer]
 include third_party/virglrenderer
