@@ -1396,7 +1396,7 @@ static void darwin_mach_discard_moves(DarwinAbiState *state, uint32_t carrier, c
     for (uint32_t i = 0; i < count && offset + sizeof(DarwinMachPortDescriptor) <= length; ++i) {
         const unsigned char *at = (const unsigned char *)body + offset;
         uint8_t type = at[11];
-        if (type == 1) {
+        if (type == 1 || type == 2 || type == 3) {
             if (offset + sizeof(DarwinMachOolDescriptor) > length) break;
             offset += sizeof(DarwinMachOolDescriptor);
             continue;
@@ -1876,7 +1876,7 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
         }
         unsigned char *at = body + offset;
         uint8_t dtype = at[11];
-        if (dtype == 1) { // MACH_MSG_OOL_DESCRIPTOR
+        if (dtype == 1 || dtype == 3) { // MACH_MSG_OOL_DESCRIPTOR / MACH_MSG_OOL_VOLATILE_DESCRIPTOR
             if (offset + sizeof(DarwinMachOolDescriptor) > length) {
                 result = MACH_RECEIVE_INVALID_DATA;
                 break;
@@ -1897,6 +1897,73 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
                 int64_t handle;
                 if (instance->fetch_handle(instance, (int64_t)key.key[0], 0, &handle)) {
                     result = MACH_RECEIVE_INVALID_DATA;
+                    break;
+                }
+                const MmSource source = {.host_file = handle, .writable = 1, .object = key};
+                int64_t mapped = darwin->map_shared_object(&source, 0, key.key[1], DARWIN_PROT_DEFAULT);
+                host_memory_close(handle);
+                if (mapped < 0) {
+                    result = DARWIN_KERN_NO_SPACE;
+                    break;
+                }
+                ool.address = (uint64_t)mapped;
+            } else {
+                ool.address = 0;
+            }
+            ool.deallocate = 1;
+            ool.copy = 0;
+            memcpy(at, &ool, sizeof(ool));
+            offset += sizeof(ool);
+            continue;
+        }
+        if (dtype == 2) { // MACH_MSG_OOL_PORTS_DESCRIPTOR
+            if (offset + sizeof(DarwinMachOolDescriptor) > length) {
+                result = MACH_RECEIVE_INVALID_DATA;
+                break;
+            }
+            DarwinMachOolDescriptor ool;
+            memcpy(&ool, at, sizeof(ool));
+            if (ool.size) {
+                uint32_t obj_idx = (uint32_t)ool.address;
+                Instance *instance = task->process->instance;
+                KernelObjectKey key;
+                if (obj_idx >= packet->objects.count || !instance || !instance->fetch_handle ||
+                    !darwin->map_shared_object ||
+                    kernel_object_key(instance->objects, packet->objects.ids[obj_idx], &key) ||
+                    key.kind != KERNEL_OBJECT_DARWIN_MEMORY ||
+                    (uint64_t)ool.size * sizeof(uint32_t) > key.key[1]) {
+                    result = MACH_RECEIVE_INVALID_DATA;
+                    break;
+                }
+                int64_t handle;
+                if (instance->fetch_handle(instance, (int64_t)key.key[0], 0, &handle)) {
+                    result = MACH_RECEIVE_INVALID_DATA;
+                    break;
+                }
+                uint32_t *ports = host_memory_map(handle, key.key[1]);
+                if (!ports) {
+                    host_memory_close(handle);
+                    result = DARWIN_KERN_NO_SPACE;
+                    break;
+                }
+                int is_so = ool.pad == MACH_MOVE_SEND_ONCE;
+                for (uint32_t k = 0; k < ool.size; ++k) {
+                    uint32_t ch = ports[k];
+                    if (!ch || ch == MACH_DEAD) continue;
+                    if (kernel_channel_aborted(state->channels, ch)) {
+                        ports[k] = MACH_DEAD;
+                    } else {
+                        uint32_t name = is_so ? darwin_mach_import(state, ch, 1) : darwin_mach_import_send(state, ch);
+                        if (!name) {
+                            result = DARWIN_KERN_NO_SPACE;
+                            break;
+                        }
+                        ports[k] = name;
+                    }
+                }
+                host_memory_unmap(ports, key.key[1]);
+                if (result) {
+                    host_memory_close(handle);
                     break;
                 }
                 const MmSource source = {.host_file = handle, .writable = 1, .object = key};
@@ -2153,7 +2220,7 @@ static int darwin_mach_copyin_channel(KernelTask *task, DarwinPort *destination,
         if (offset + sizeof(DarwinMachPortDescriptor) > length) return MACH_SEND_INVALID_DATA;
         unsigned char *at = (unsigned char *)body + offset;
         uint8_t dtype = at[11];
-        if (dtype == 1) { // MACH_MSG_OOL_DESCRIPTOR
+        if (dtype == 1 || dtype == 3) { // MACH_MSG_OOL_DESCRIPTOR / MACH_MSG_OOL_VOLATILE_DESCRIPTOR
             if (offset + sizeof(DarwinMachOolDescriptor) > length) return MACH_SEND_INVALID_DATA;
             if (moves->objects.count >= MACH_CHANNEL_DESCRIPTORS) return MACH_SEND_INVALID_RIGHT;
             DarwinMachOolDescriptor ool;
@@ -2183,6 +2250,86 @@ static int darwin_mach_copyin_channel(KernelTask *task, DarwinPort *destination,
             } else {
                 ool.address = 0;
             }
+            memcpy(at, &ool, sizeof(ool));
+            offset += sizeof(ool);
+            continue;
+        }
+        if (dtype == 2) { // MACH_MSG_OOL_PORTS_DESCRIPTOR
+            if (offset + sizeof(DarwinMachOolDescriptor) > length) return MACH_SEND_INVALID_DATA;
+            if (moves->objects.count >= MACH_CHANNEL_DESCRIPTORS) return MACH_SEND_INVALID_RIGHT;
+            DarwinMachOolDescriptor ool;
+            memcpy(&ool, at, sizeof(ool));
+            uint8_t pdisp = ool.pad;
+            const int p_make_so = pdisp == MACH_MAKE_SEND_ONCE;
+            const int p_move_so = pdisp == MACH_MOVE_SEND_ONCE;
+            const int p_so = p_make_so || p_move_so;
+            if (!p_so && pdisp != MACH_COPY_SEND && pdisp != MACH_MOVE_SEND && pdisp != MACH_MAKE_SEND)
+                return MACH_SEND_INVALID_RIGHT;
+            if (ool.size) {
+                if (!instance || ool.size > 4096) return MACH_SEND_INVALID_DATA;
+                uint64_t byte_size = (uint64_t)ool.size * sizeof(uint32_t);
+                const uint64_t page = memory->page_size;
+                uint64_t alloc_size = (byte_size + page - 1) & ~(page - 1);
+                int64_t handle;
+                if (host_memory_create(alloc_size, &handle)) return DARWIN_KERN_NO_SPACE;
+                uint32_t *view = host_memory_map(handle, alloc_size);
+                int err = view ? host_memory_grow(handle, view, 0, alloc_size) : -LINUX_ENOMEM;
+                if (!err && guest_copy_in(memory, ool.address, view, byte_size)) err = -LINUX_EFAULT;
+                int port_err = 0;
+                if (!err) {
+                    for (uint32_t k = 0; k < ool.size; ++k) {
+                        uint32_t pname = view[k];
+                        if (!pname || pname == UINT32_MAX) continue;
+                        DarwinPort *p = darwin_port(state, pname);
+                        if (!p || (p->kind != DARWIN_PORT_RECEIVE && p->kind != DARWIN_PORT_REMOTE)) {
+                            port_err = MACH_SEND_INVALID_RIGHT;
+                            break;
+                        }
+                        if (p_make_so || pdisp == MACH_MAKE_SEND) {
+                            if (p->kind != DARWIN_PORT_RECEIVE) { port_err = MACH_SEND_INVALID_RIGHT; break; }
+                        } else if (p_move_so) {
+                            if (!p->send_once_refs || moves->send_onces >= MACH_CHANNEL_DESCRIPTORS) {
+                                port_err = MACH_SEND_INVALID_RIGHT;
+                                break;
+                            }
+                            uint32_t used = 1 + (destination == p && destination_disposition == MACH_MOVE_SEND_ONCE);
+                            for (uint32_t j = 0; j < moves->send_onces; ++j) used += moves->send_once[j] == p;
+                            if (used > p->send_once_refs) { port_err = MACH_SEND_INVALID_RIGHT; break; }
+                            moves->send_once[moves->send_onces++] = p;
+                        } else {
+                            if (!p->send_refs) { port_err = MACH_SEND_INVALID_RIGHT; break; }
+                            if (pdisp == MACH_MOVE_SEND) {
+                                if (moves->sends >= MACH_CHANNEL_DESCRIPTORS) { port_err = MACH_SEND_INVALID_RIGHT; break; }
+                                uint32_t used = 1 + (destination == p && destination_disposition == MACH_MOVE_SEND);
+                                for (uint32_t j = 0; j < moves->sends; ++j) used += moves->send[j] == p;
+                                if (used > p->send_refs) { port_err = MACH_SEND_INVALID_RIGHT; break; }
+                                moves->send[moves->sends++] = p;
+                            }
+                        }
+                        port_err = darwin_mach_export(task, p);
+                        if (port_err) break;
+                        view[k] = p->channel;
+                    }
+                }
+                if (view) host_memory_unmap(view, alloc_size);
+                KernelObjectKey source_obj;
+                KernelObjectId obj_id = {0};
+                if (!err && !port_err)
+                    err = kernel_instance_register_darwin_backing(instance, KERNEL_OBJECT_DARWIN_MEMORY, handle,
+                                                                  alloc_size, &source_obj, &obj_id);
+                host_memory_close(handle);
+                if (port_err) return port_err;
+                if (err) {
+                    if (kernel_object_valid(obj_id)) kernel_object_receipt_drop(state->channels->objects, obj_id);
+                    return err == -LINUX_EFAULT ? MACH_SEND_INVALID_DATA : DARWIN_KERN_NO_SPACE;
+                }
+                ool.address = moves->objects.count;
+                moves->objects.ids[moves->objects.count++] = obj_id;
+                moves->ool_created[moves->ool_count++] = obj_id;
+            } else {
+                ool.address = 0;
+            }
+            ool.pad = p_so ? MACH_MOVE_SEND_ONCE : MACH_MOVE_SEND;
             memcpy(at, &ool, sizeof(ool));
             offset += sizeof(ool);
             continue;
