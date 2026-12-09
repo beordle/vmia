@@ -101,7 +101,22 @@
 #include "../host/linux/signals.h"
 #include "../host/linux/zygote.h"
 #include "../abi/guest_abi.h"
+#if defined(__aarch64__)
+#include "../abi/aarch64/context.h"
+#include "../arch/aarch64/insn_isa.h"
+#define LINUX_GUEST_MACHINE GUEST_AARCH64
+#define LINUX_GUEST_ABI guest_abi_aarch64
+#define LINUX_GUEST_SYSCALL linux_aarch64_syscall
+#define LINUX_GUEST_PLATFORM "linux/arm64"
+#define LINUX_ISA_TRANSLATOR aarch64_isa_translator
+#else
 #include "../abi/x86_64/context.h"
+#define LINUX_GUEST_MACHINE GUEST_X86_64
+#define LINUX_GUEST_ABI guest_abi_x86_64
+#define LINUX_GUEST_SYSCALL linux_x86_64_syscall
+#define LINUX_GUEST_PLATFORM "linux/amd64"
+#define LINUX_ISA_TRANSLATOR x86_isa_translator
+#endif
 #include "../core/abi_wire.h"
 #include "core/task/clock.h"
 #include "core/event/epoll.h"
@@ -115,7 +130,12 @@
 #include "../core/fs/indexfs.h"
 #include "core/event/futex.h"
 #include "../core/guest.h"
+#include "core/audio/dsp.h"
+#include "core/gpu/virtgpu.h"
 #include "../core/host.h"
+#include "host/linux/audio_alsa.h"
+#include "display/gui_linux.h"
+#include "host/linux/gles_egl.h"
 #include "core/instance/instance.h"
 #include "core/task/image.h"
 #include "core/mm/mm.h"
@@ -411,6 +431,9 @@ static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *
 // mapping's bytes but not its identity, and processes that adopt translations of it then may run
 // what another process translated from the bytes before (x86_64.h, X86FileIdentity).
 static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64_t address, const uint64_t args[6]) {
+#if defined(__aarch64__)
+    (void)self, (void)host, (void)address, (void)args;
+#else
     if ((args[2] & (PROT_EXEC | PROT_WRITE)) != PROT_EXEC || !host->ops->stat) return;
     if (!worker.engine || !worker.engine->mapped_file) return;
     struct timespec now;
@@ -421,9 +444,10 @@ static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64
     X86FileIdentity file = {.dev = status.dev, .ino = status.ino, .size = (uint64_t)status.size,
                             .mtime_sec = status.mtime.sec, .mtime_nsec = status.mtime.nsec,
                             .ctime_sec = status.ctime.sec, .ctime_nsec = status.ctime.nsec};
-    uint64_t mask = guest_abi_x86_64.page_size - 1;
+    uint64_t mask = LINUX_GUEST_ABI.page_size - 1;
     if (worker.engine->mapped_file)
         worker.engine->mapped_file(self->engine, address, (args[1] + mask) & ~mask, args[5], &file);
+#endif
 }
 
 // mmap of open file `file` (args[4], its descriptor, unused here).
@@ -481,6 +505,7 @@ static int64_t map_file(KernelTask *task, const GuestFdResource *file, const uin
 }
 
 
+#if !defined(__aarch64__)
 // Whether the host kernel keeps its clocks on the TSC: it found the TSC synchronized between CPUs
 // and steady, so the vDSO's clocks may read it too (x86_shadow_vdso_counter).
 static int host_keeps_time_on_tsc(void) {
@@ -490,6 +515,7 @@ static int host_keeps_time_on_tsc(void) {
     if (fd >= 0) close(fd);
     return count >= 3 && !strcmp(source, "tsc\n");
 }
+#endif
 
 static WorkerThread *worker_thread(LinuxGuestThread *thread) { return (WorkerThread *)thread; }
 
@@ -1062,9 +1088,9 @@ static const KernelThreadHost thread_host = {.inprocess = &worker.inprocess,
 // A window of the kind the first process has (--debug window), for `self`. 0 or a negative errno.
 static int open_window(WorkerProcess *self) {
     if (worker.window.kind == WINDOW_SETTING_LINEAR)
-        return linux_memory_init_window(&self->space, guest_abi_x86_64.page_size, GUEST_BASE, worker.window.bytes,
+        return linux_memory_init_window(&self->space, LINUX_GUEST_ABI.page_size, GUEST_BASE, worker.window.bytes,
                                         &self->process.locks.mm);
-    return linux_memory_init_chunked(&self->space, guest_abi_x86_64.page_size, GUEST_BASE, worker.window.bytes,
+    return linux_memory_init_chunked(&self->space, LINUX_GUEST_ABI.page_size, GUEST_BASE, worker.window.bytes,
                                      worker.window.shift, &self->process.locks.mm);
 }
 
@@ -1329,6 +1355,7 @@ static const HostTask host_task = {
 };
 
 
+#if !defined(__aarch64__)
 // Whether munmap ends the thread: musl's __unmapself unmaps the thread's own stack, then calls
 // exit(0) without touching it. The thread ends here instead of going back to the guest: an
 // engine that runs anything on the guest's stack on the way (a safe point that a kick or a signal
@@ -1342,16 +1369,19 @@ static int unmap_exits_thread(const GuestMemory *memory, const GuestSyscall *cal
            guest_memory_piece_prefix(memory, (GuestAddress){rip}, sizeof(tail), GUEST_READ | GUEST_EXEC) == sizeof(tail) &&
            !memcmp(guest_memory_data(memory, rip), tail, sizeof(tail));
 }
+#endif
 
 // core takes the locks of the call's class and returns with them held; it also ends a thread
 // that another thread's execve ends (GUEST_EXIT_THREAD).
 static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
     KernelTask *task = &worker_thread(thread)->task;
     guest_vdso_clock_tick(); // the vDSO's clocks kept current, before the call takes any lock
-    GuestSyscallResult result = linux_x86_64_syscall(task, call);
+    GuestSyscallResult result = LINUX_GUEST_SYSCALL(task, call);
+#if !defined(__aarch64__)
     if (call->number == 11 && result.value == 0 && !result.seccomp_blocked && !result.exited &&
         unmap_exits_thread(task->process->memory, call))
         result.exited = GUEST_EXIT_THREAD;
+#endif
     kernel_thread_syscall_end(&thread_host, task, call, result);
 }
 
@@ -1581,7 +1611,7 @@ static KernelFsLayer open_pack(const char *path) {
 static void mount_file_systems(WorkerProcess *self) {
     const RunSpec *spec = worker.spec;
     KernelFiles *files = &self->kernel_files;
-    if (kernel_files_init(files, &self->files, GUEST_X86_64, &kernel_block_hooks))
+    if (kernel_files_init(files, &self->files, LINUX_GUEST_MACHINE, &kernel_block_hooks))
         fail("cannot allocate the filesystem context");
     KernelMountPlan plan = {0};
     switch (spec->root_kind) {
@@ -1628,7 +1658,7 @@ static void mount_file_systems(WorkerProcess *self) {
     worker.host_devices = (KernelMount){
         .prefix = "/dev", .ops = &dir_fs_ops, .fs = &worker.devices, .root = dir_fs_root(&worker.devices)};
     plan.devices = &worker.host_devices;
-    const KernelMountProcess process = {GUEST_X86_64, &self->space.memory, &self->files, process_id, parent_process_id};
+    const KernelMountProcess process = {LINUX_GUEST_MACHINE, &self->space.memory, &self->files, process_id, parent_process_id};
     const char *failed = kernel_mount_table_build(&worker.mounts, &plan, files, &process, &worker.instance.instance);
     free(dirs);
     if (failed) fail(failed);
@@ -1714,16 +1744,31 @@ static void show_cpu(KernelProcess *process);
 // it lacks, and emulates what of it the host lacks where it can (arch/x86_64/insn_isa.h). A
 // restored process is shown the CPU its snapshot recorded instead (restore_snapshot).
 static void configure_engine(KernelProcess *process, LinuxEngineConfig *config, int restore) {
+#if defined(__aarch64__)
+    if (worker.spec->insn_policy) fail("--insn-policy sets the x86-64 engine's policy");
+    int baseline = (!restore && worker.spec->cpu) ? guest_cpu_baseline_parse(GUEST_AARCH64, worker.spec->cpu)
+                                                  : (int)guest_cpu_default_baseline(GUEST_AARCH64);
+    if (baseline < 0) fail("unknown CPU baseline");
+    const char *message = guest_isa_choose(&aarch64_isa_translator, (GuestCpuBaseline)baseline, &config->cpu,
+                                           &config->isa, NULL);
+    if (message) fail(message);
+    worker.cpu = config->cpu;
+#else
     const char *message = x86_shadow_configure(worker.spec->insn_policy,
                                                restore ? NULL : worker.spec->cpu,
                                                &config->insn_policy, &worker.cpu);
     if (message) fail(message);
+#endif
     show_cpu(process);
 }
 
 // The engine: the shadow engine, or with --debug interp the IR's interpreter (refactor/37-ir.md).
 static const LinuxEngine *chosen_engine(void) {
+#if defined(__aarch64__)
+    return &linux_shadow_engine;
+#else
     return debug_option("interp") ? &linux_interp_engine : &linux_shadow_engine;
+#endif
 }
 
 // Starts the engine, and its engine of the process's memory, before the guest does.
@@ -2003,7 +2048,7 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
 // Restores the snapshot at `path` into the empty process, and shows and holds the guest to the CPU
 // it recorded. --remap names the mounts that stand for the snapshot's whatever they are
 // (KernelSnapshotRestore.remap, which takes them as one list separated by commas).
-static void restore_snapshot(WorkerProcess *self, const char *path, X86InsnPolicy *policy) {
+static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineConfig *config) {
     int is_http = strncmp(path, "http://", 7) == 0 || strncmp(path, "https://", 8) == 0;
     int fd = -1;
     struct stat status = {0};
@@ -2020,13 +2065,13 @@ static void restore_snapshot(WorkerProcess *self, const char *path, X86InsnPolic
     char *remap;
     if (run_spec_remap(worker.spec, &remap)) fail("cannot allocate the remapped mounts");
     GuestCpuModel host;
-    if (guest_cpu_host(GUEST_X86_64, &host)) fail("cannot read the host CPU's features");
+    if (guest_cpu_host(LINUX_GUEST_MACHINE, &host)) fail("cannot read the host CPU's features");
     MmSpace space = linux_memory_view(&self->space);
     int lazy_mode = worker.spec && worker.spec->restore_lazy;
     KernelSnapshotRestore restore = {
         .process = &self->process, .files = &self->kernel_files, .memory = &space, .proc = &worker.mounts.vfs.proc,
         .epolls = host_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host,
-        .translator = &x86_isa_translator,
+        .translator = &LINUX_ISA_TRANSLATOR,
         .host_kinds = host_file_snapshot_kinds,
         .host_kind_count = sizeof(host_file_snapshot_kinds) / sizeof(host_file_snapshot_kinds[0]),
         .remap = remap, .thread = restore_thread, .host = self};
@@ -2068,7 +2113,12 @@ static void restore_snapshot(WorkerProcess *self, const char *path, X86InsnPolic
                                                                  "the snapshot has no thread");
     if (!error) {
         worker.cpu = restore.cpu;
-        x86_insn_policy_set_cpu(policy, &worker.cpu, &restore.isa);
+#if defined(__aarch64__)
+        config->cpu = restore.cpu;
+        config->isa = restore.isa;
+#else
+        x86_insn_policy_set_cpu(&config->insn_policy, &worker.cpu, &restore.isa);
+#endif
     }
     if (error) {
         fprintf(stderr, "vmia: cannot restore %s: %s\n", path, restore.message);
@@ -2123,7 +2173,7 @@ static void start_record(WorkerProcess *self, const LinuxZygoteStart *start, Lin
     int error = kernel_exec_record_adopt(start->record, start->size, task, &self->kernel_files, &host_file_handoff,
                                          start->handles, start->handle_count, &prepared->program.exec);
     kernel_files_after_fork(&self->kernel_files, 1);
-    if (!error) error = kernel_program_prepare(&self->kernel_files, GUEST_X86_64, &prepared->program);
+    if (!error) error = kernel_program_prepare(&self->kernel_files, LINUX_GUEST_MACHINE, &prepared->program);
     kernel_current = task; // the credentials and AT_SECURE the auxiliary vector shows
     if (!error)
         error = linux_program_install(&self->space, &worker.instance.instance, prepared, &worker.cpu_aux, program);
@@ -2159,7 +2209,7 @@ static void start_spawn(WorkerProcess *self, const LinuxZygoteStart *start, Linu
                                              sizeof(what));
     if (!error) snprintf(what, sizeof(what), "cannot run %s", exec.argv[0]);
     kernel_current = task; // the credentials that prepare and install the program
-    if (!error) error = kernel_program_prepare(&self->kernel_files, GUEST_X86_64, &prepared->program);
+    if (!error) error = kernel_program_prepare(&self->kernel_files, LINUX_GUEST_MACHINE, &prepared->program);
     if (!error) {
         kernel_process_show(&self->process, &prepared->program.exec);
         kernel_task_name_after(task, &prepared->program.exec);
@@ -2199,7 +2249,7 @@ static WorkerProcess *make_process(void) {
     WorkerProcess *self = calloc(1, sizeof(*self));
     if (!self) return NULL;
     self->process = (KernelProcess){
-        .machine = GUEST_X86_64, .abi = &guest_abi_x86_64,
+        .machine = LINUX_GUEST_MACHINE, .abi = &LINUX_GUEST_ABI,
         .host = linux_host_system(&host_mem, &host_task, &host_events), .memory = &self->space.memory,
         .files = &self->kernel_files, .sockets = &self->sockets};
     kernel_locks_init(&self->process.locks);
@@ -2226,15 +2276,20 @@ const DebugOptionInfo linux_worker_debug_options[] = {
 };
 
 const DebugOptionInfo *const instance_debug_options[] = {
+#if defined(__aarch64__)
+    aarch64_shadow_debug_options, gdb_rsp_debug_options, linux_shadow_debug_options, linux_syscall_filter_debug_options,
+    host_file_debug_options, linux_worker_debug_options, window_debug_options, NULL,
+#else
     x86_shadow_debug_options, gdb_rsp_debug_options, linux_shadow_debug_options, linux_interp_debug_options, linux_syscall_filter_debug_options,
     host_file_debug_options,  linux_worker_debug_options, window_debug_options, NULL,
+#endif
 };
 
 static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {
-    .platform = "linux/amd64", .sandboxes = sandboxes, .empty_root = true, .pack_root = true, .cache_policy = true,
+    .platform = LINUX_GUEST_PLATFORM, .sandboxes = sandboxes, .empty_root = true, .pack_root = true, .cache_policy = true,
     .publish = true, .names = true, .detach = true,
-    .exec = true, .serial = true, .snapshot = true,
+    .exec = true, .serial = true, .snapshot = true, .gui = true, .gpu = true, .audio = true,
 };
 
 // The worker is a fork of this process (host/linux/zygote.h), never this executable started anew.
@@ -2272,7 +2327,7 @@ int instance_run(const RunSpec *spec) {
     // The window lies below every host mapping. It does not under Linux's legacy layout (an
     // unlimited stack rlimit), which maps libraries bottom-up from a third of the address space.
     if (lowest_mapping() < MM_ARENA_END) fail("the worker must be a position-independent executable loaded above the guest arena");
-    const char *page_error = guest_abi_check_host_page(&guest_abi_x86_64, (size_t)sysconf(_SC_PAGESIZE));
+    const char *page_error = guest_abi_check_host_page(&LINUX_GUEST_ABI, (size_t)sysconf(_SC_PAGESIZE));
     if (page_error) fail(page_error);
     WorkerProcess *self = new_process();
     // The guest's address space. With --debug window, an experiment (refactor/22-single-process.md):
@@ -2285,7 +2340,7 @@ int instance_run(const RunSpec *spec) {
     if (worker.window.kind != WINDOW_SETTING_NONE) {
         if (open_window(self)) fail("cannot reserve the guest window");
     } else {
-        linux_memory_init(&self->space, guest_abi_x86_64.page_size, GUEST_BASE, guest_abi_x86_64.task_size,
+        linux_memory_init(&self->space, LINUX_GUEST_ABI.page_size, GUEST_BASE, LINUX_GUEST_ABI.task_size,
                           MM_ARENA_END, &self->process.locks.mm);
     }
     take_name();
@@ -2319,6 +2374,26 @@ int instance_run(const RunSpec *spec) {
     host_events_init(&self->files, &kernel_block_hooks);
     configure_egress();
     mount_file_systems(self);
+    if (spec->gpu) {
+        char why[160] = "cannot initialize GPU";
+        LinuxGles *gles = linux_gles_start(why, sizeof(why));
+        if (!gles) fail(why);
+        worker.instance.instance.gpu = kernel_gpu_new(linux_gles_gpu(gles));
+        if (!worker.instance.instance.gpu) fail("cannot initialize virtio-gpu");
+    }
+    if (spec->audio) {
+        char why[160] = "cannot initialize audio";
+        LinuxAudio *audio = linux_audio_start(why, sizeof(why));
+        if (!audio) fail(why);
+        worker.instance.instance.audio = kernel_audio_new(linux_audio_host(audio));
+        if (!worker.instance.instance.audio) fail("cannot initialize /dev/dsp");
+    }
+    if (spec->gui) {
+        char why[160] = "cannot initialize display";
+        if (!linux_gui_start(spec->gui, &worker.instance.instance, &self->kernel_files,
+                             debug_option("wayland") != NULL, why, sizeof(why)))
+            fail(why);
+    }
 
     LinuxEngineConfig config = {
         .handler = handle_syscall,
@@ -2330,7 +2405,11 @@ int instance_run(const RunSpec *spec) {
         .instance = &worker.instance.instance,
     };
     configure_engine(&self->process, &config, restore);
+#if defined(__aarch64__)
+    GuestVdsoCounter counter = {0};
+#else
     GuestVdsoCounter counter = x86_shadow_vdso_counter(&config.insn_policy, NULL, host_keeps_time_on_tsc());
+#endif
     guest_vdso_clock_setup(&counter);
     // Here a worker is clean, but for the first process's standard streams (and the terminal they
     // give it), which the zygote's workers close: the zygote is forked, and a worker it starts goes
@@ -2349,9 +2428,13 @@ int instance_run(const RunSpec *spec) {
         worker.multi ? NULL : linux_zygote_start(processes(), &worker.process_host, zygote_fork, self);
     if (started) restore = 0;
     if (restore) {
-        restore_snapshot(self, spec->restore, &config.insn_policy);
+        restore_snapshot(self, spec->restore, &config);
         keep_shared_memory(self);
+#if defined(__aarch64__)
+        guest_isa = config.isa;
+#else
         guest_isa = config.insn_policy.isa;
+#endif
         worker.engine = start_engine(self, &config);
         start_restored_threads(self);
         start_control(self);
@@ -2359,7 +2442,11 @@ int instance_run(const RunSpec *spec) {
         run_thread(&self->main_thread, NULL, NULL);
         pthread_exit(NULL);
     }
+#if defined(__aarch64__)
+    guest_isa = config.isa;
+#else
     guest_isa = config.insn_policy.isa;
+#endif
     LinuxProgram program;
     if (started) {
         if (started->spawn) start_spawn(self, started, &program);
@@ -2374,7 +2461,7 @@ int instance_run(const RunSpec *spec) {
         int error = kernel_exec_search(&self->kernel_files, path, spec->argv.count, (char *const *)spec->argv.items,
                                      environment.count, (char *const *)environment.items, &prepared->program.exec);
         free(environment.items);
-        if (!error) error = kernel_program_prepare(&self->kernel_files, GUEST_X86_64, &prepared->program);
+        if (!error) error = kernel_program_prepare(&self->kernel_files, LINUX_GUEST_MACHINE, &prepared->program);
         if (error) {
             fprintf(stderr, "vmia: cannot run %s: %s\n", path, strerror(-error));
             _exit(EXIT_WORKER_FAILURE);

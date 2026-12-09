@@ -30,7 +30,12 @@
 #include "core/task/exec_hooks.h"
 #include "core/fd/file_io.h"
 #include "core/event/futex.h"
+#include "core/audio/dsp.h"
+#include "core/gpu/virtgpu.h"
 #include "core/instance/instance.h"
+#include "host/win32/audio_winmm.h"
+#include "display/gui_win32.h"
+#include "host/win32/gles_wgl.h"
 #include "core/mm/mm.h"
 #include "core/task/program.h"
 #include "core/task/signal.h"
@@ -1814,6 +1819,26 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     open_descriptor_table(self);
     if (!failure) failure = mount_file_systems(self, machine);
     if (failure) return reject(failure);
+    if (options->start.gpu) {
+        char why[160] = "cannot initialize GPU";
+        Win32Gles *gles = win32_gles_start(why, sizeof(why));
+        if (!gles) return reject(why);
+        worker.instance.local.instance.gpu = kernel_gpu_new(win32_gles_gpu(gles));
+        if (!worker.instance.local.instance.gpu) return reject("cannot initialize virtio-gpu");
+    }
+    if (options->start.audio) {
+        char why[160] = "cannot initialize audio";
+        Win32Audio *audio = win32_audio_start(why, sizeof(why));
+        if (!audio) return reject(why);
+        worker.instance.local.instance.audio = kernel_audio_new(win32_audio_host(audio));
+        if (!worker.instance.local.instance.audio) return reject("cannot initialize /dev/dsp");
+    }
+    if (options->start.gui) {
+        char why[160] = "cannot initialize display";
+        if (!win32_gui_start(options->start.gui, &worker.instance.local.instance, &self->kernel_files,
+                             debug_option("wayland") != NULL, why, sizeof(why)))
+            return reject(why);
+    }
     if (!restoring) {
         if (windows_files_install_standard(&self->files, &kernel_block_hooks))
             return reject("cannot duplicate worker standard streams");

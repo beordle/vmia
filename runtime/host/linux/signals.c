@@ -162,12 +162,21 @@ enum { HOST_SA_RESTORER = 0x04000000 };
 
 // Where a host signal handler returns to: rt_sigreturn.
 void worker_sigreturn(void) __attribute__((visibility("hidden")));
+#if defined(__aarch64__)
+__asm__(".pushsection .text\n"
+        ".type worker_sigreturn, @function\n"
+        "worker_sigreturn:\n"
+        "    mov x8, #139\n"
+        "    svc #0\n"
+        ".popsection");
+#else
 __asm__(".pushsection .text\n"
         ".type worker_sigreturn, @function\n"
         "worker_sigreturn:\n"
         "    mov $15, %eax\n"
         "    syscall\n"
         ".popsection");
+#endif
 
 static void host_sigaction(int signal, const HostSigaction *update, HostSigaction *previous) {
     HostSigaction action;

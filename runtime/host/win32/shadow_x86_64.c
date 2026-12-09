@@ -1180,6 +1180,6 @@ const DebugOptionInfo *const instance_debug_options[] = {
 static const char *const sandboxes[] = {"appcontainer", "none", NULL};
 const RunHost instance_host = {
     .platform = "linux/amd64", .sandboxes = sandboxes,
-    .empty_root = true, .pack_root = true, .detach = true, .audio = true, .serial = true, .names = true,
-    .exec = true, .snapshot = true, .publish = true,
+    .empty_root = true, .pack_root = true, .detach = true, .gui = true, .audio = true, .serial = true, .names = true,
+    .exec = true, .snapshot = true, .publish = true, .gpu = true,
 };

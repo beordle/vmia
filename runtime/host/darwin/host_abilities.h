@@ -13,6 +13,8 @@
 // (darwin_jit_write_protect).
 
 #include <stdbool.h>
+#include <stdint.h>
+#include <sys/types.h>
 
 typedef struct {
     // The worker may create host processes: a host fork for a guest fork (the guest's fork without
@@ -51,5 +53,9 @@ void darwin_host_set_end(void (*end)(void *context, int status), void *context);
 // per-thread W^X switch. Absent from the iOS SDK, and never needed there: an iOS worker has no
 // code memory (generate_code is false).
 void darwin_jit_write_protect(int executable);
+
+// Reads CPU times (in nanoseconds) for a host child process via libproc on macOS; returns ENOSYS
+// on iOS (which never creates host child processes and has no <libproc.h>).
+int darwin_host_child_cpu_times(pid_t child, int include_children, uint64_t *user_ns, uint64_t *system_ns);
 
 #endif

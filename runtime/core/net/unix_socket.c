@@ -13,6 +13,7 @@
 #include "core/task/shared_file.h"
 #include "core/fd/sys_file.h"
 #include "core/fs/tmpfs.h"
+#include "core/gpu/virtgpu.h"
 #include "core/instance/instance.h"
 #include "core/event/epoll.h"
 #include "core/event/kernel_lock.h"
@@ -723,6 +724,9 @@ static int collect_rights(UnixFile *self, const GuestSockets *sockets, Instance 
                 rights[index] = (KernelUnixRight){.kind = KERNEL_UNIX_RIGHT_SOCKET, .description = id};
                 source_files[index] = description;
             }
+        } else if (kernel_gpu_dmabuf_resource(resource)) {
+            rights[index] = (KernelUnixRight){.kind = KERNEL_UNIX_RIGHT_DMABUF,
+                                              .endpoint = kernel_gpu_dmabuf_resource(resource)};
         } else {
             error = instance && instance->description_files && self->view == instance->unix_sockets
                         ? collect_description(sockets, resource, &rights[index]) : -LINUX_EOPNOTSUPP;
@@ -855,6 +859,9 @@ static int install_right(UnixFile *self, const GuestSockets *sockets, Instance *
             break;
         case KERNEL_UNIX_RIGHT_TMPFS:
             fd = kernel_tmpfs_install_right(instance, sockets->files, right->description, flags);
+            break;
+        case KERNEL_UNIX_RIGHT_DMABUF:
+            fd = kernel_gpu_dmabuf_install_right(instance, sockets->files, right->endpoint, flags);
             break;
         default:
             fd = instance && instance->description_files

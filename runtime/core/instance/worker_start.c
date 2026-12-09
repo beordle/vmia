@@ -15,6 +15,9 @@ void worker_start_of_instance(const RunSpec *spec, WorkerStart *start) {
     start->egress = spec->egress;
     start->dns = spec->dns;
     start->allow_setuid = spec->allow_setuid;
+    start->gui = spec->gui;
+    start->gpu = spec->gpu;
+    start->audio = spec->audio;
 }
 
 typedef struct {
@@ -72,10 +75,13 @@ int worker_start_encode(const WorkerStart *start, char **data, size_t *size) {
     pair(&out, "dns", start->dns);
     pair(&out, "remap", start->remap);
     pair(&out, "restore-url", start->restore_url);
+    pair(&out, "gui", start->gui);
     pair(&out, "allow-setuid", start->allow_setuid ? "1" : NULL);
     pair(&out, "restore", start->restore ? "1" : NULL);
     pair(&out, "restore-lazy", start->restore_lazy ? "1" : NULL);
     pair(&out, "ready", start->ready ? "1" : NULL);
+    pair(&out, "gpu", start->gpu ? "1" : NULL);
+    pair(&out, "audio", start->audio ? "1" : NULL);
     if (out.error) {
         free(out.data);
         return out.error;
@@ -129,10 +135,13 @@ int worker_start_decode(const char *data, size_t size, WorkerStart *start) {
         else if (!strcmp(key, "dns")) error = once(&start->dns, value);
         else if (!strcmp(key, "remap")) error = once(&start->remap, value);
         else if (!strcmp(key, "restore-url")) error = once(&start->restore_url, value);
+        else if (!strcmp(key, "gui")) error = once(&start->gui, value);
         else if (!strcmp(key, "allow-setuid")) error = flag(&start->allow_setuid, value);
         else if (!strcmp(key, "restore")) error = flag(&start->restore, value);
         else if (!strcmp(key, "restore-lazy")) error = flag(&start->restore_lazy, value);
         else if (!strcmp(key, "ready")) error = flag(&start->ready, value);
+        else if (!strcmp(key, "gpu")) error = flag(&start->gpu, value);
+        else if (!strcmp(key, "audio")) error = flag(&start->audio, value);
         else error = -LINUX_EINVAL;
     }
     if (!error && !start->restore && !start->argv.count) error = -LINUX_EINVAL;
