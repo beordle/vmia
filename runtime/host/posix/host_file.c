@@ -543,8 +543,10 @@ const DebugOptionInfo host_file_debug_options[] = {
 };
 
 static int host_file_caged;
+static int (*fchmod_broker)(int fd, unsigned mode);
 
 void host_file_set_caged(int caged) { host_file_caged = caged; }
+void host_file_set_fchmod_broker(int (*fn)(int fd, unsigned mode)) { fchmod_broker = fn; }
 
 // --debug test-owner-unsupported: the host file system keeps no attributes, for the tests of
 // what a chown does there.
@@ -967,13 +969,23 @@ static int file_fsync(void *object, int data_only) {
 
 static int file_chmod(void *object, uint32_t mode) {
     int fd = ((HostFile *)object)->fd;
-    if (fchmod(fd, (mode_t)(mode & 07777))) return (int)result_of(-1);
+    if (fchmod_broker ? fchmod_broker(fd, mode & 07777u) : fchmod(fd, (mode_t)(mode & 07777)))
+        return (int)result_of(-1);
     host_owner_chmod_at(fd, ".", 0, mode);
     return 0;
 }
 
 static int file_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode) {
-    return host_owner_chown_at(((HostFile *)object)->fd, ".", 0, uid, gid, mode);
+    int fd = ((HostFile *)object)->fd;
+    if (fchmod_broker) {
+        struct stat status;
+        if (fstat(fd, &status)) return (int)result_of(-1);
+        if (!S_ISLNK(status.st_mode) && (status.st_mode & 07777) != (mode & 07777) &&
+            fchmod_broker(fd, mode & 07777u))
+            return (int)result_of(-1);
+        return 0;
+    }
+    return host_owner_chown_at(fd, ".", 0, uid, gid, mode);
 }
 
 void host_times_from_kernel(const KernelTimespec times[2], struct timespec out[2]) {

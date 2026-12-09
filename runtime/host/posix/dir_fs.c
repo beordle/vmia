@@ -796,7 +796,8 @@ static int fs_chown(void *opaque, KernelFsNode dir, const char *path, uint32_t u
                        : sys_fstatat(walk_top(&walk), walk.name, &status, walk.nofollow ? AT_SYMLINK_NOFOLLOW : 0))
                 error = failure();
             else if (!S_ISLNK(status.st_mode) && (status.st_mode & 07777) != (mode & 07777) &&
-                     (itself ? fchmod(walk_top(&walk), (mode_t)(mode & 07777))
+                     (itself ? (dir_fs_broker->fchmod ? dir_fs_broker->fchmod(walk_top(&walk), mode & 07777u)
+                                                      : fchmod(walk_top(&walk), (mode_t)(mode & 07777)))
                              : sys_fchmodat(walk_top(&walk), walk.name, (mode_t)(mode & 07777))))
                 error = failure();
         } else {
