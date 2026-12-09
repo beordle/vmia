@@ -64,9 +64,11 @@
      - Linux 5.13+（`linux_sandbox_landlock_active() == 1`）：Landlock 内核态已锁死目录，跳过 Brokered I/O 保持本地直通（0 IPC），`--egress deny` 通过 `linux_syscall_filter_deny_inet()` 在 BPF 中直接拦截 `AF_INET`/`AF_INET6`（0 IPC）；
      - Linux < 5.13（无 Landlock）：在 `broker.c` 增加 16 槽位 `MAP_SHARED` 共享内存通道（`BioShm`）+ `(dev, ino)` 去重 `dir_handle` 表 + 自适应短自旋/`futex` 线程，所有非 fd 元数据操作（`fstatat`/`readlinkat`/`mkdirat`/`mknodat`/`unlinkat`/`fchmodat`/`utimensat`/`symlinkat`/`renameat2`/`linkat`）走共享内存，入口强制 `volatile` 单次拷贝至 Broker 私有栈彻底杜绝 Double-Fetch（TOCTOU），仅 `openat`/`socket` 走 `SCM_RIGHTS` 回传真 fd。
   5. **实测记录（Intel Xeon 6981E-C, Linux 5.4.241 无 Landlock）**：
-     - `5000 × os.stat("/etc/hostname")`：AF_UNIX 代理 **`267.2ms` (`53.44 µs/op`)** → 共享内存通道 **`29.5ms` (`5.90 µs/op`，9.06× 提速)**，对比 `--unsafe` 本地直连 `28.6ms` (`5.72 µs/op`) 仅增加 `+0.18 µs`（+3.1%）；
-     - `python3 -c "import sqlite3, json, urllib.request"`：AF_UNIX **`552ms`** → 共享内存通道 **`381ms` (-31.0%)**；
-     - 默认安全档完整文件操作（`mkdir`/`mv`/`ln -s`/`readlink`/`chmod`/`rm`/`rmdir`）、`python3`（`sqlite3` + 回环 TCP socket + `subprocess`）及 `--egress deny`（`EACCES`）全部通过；`node fib(34)` 默认安全档 `467ms`、`--unsafe --debug shadow-hybrid` `133ms`；
+     - **默认安全档（不加 `--unsafe`、零 `open`/零 `socket`/零 `pidfd_getfd`/零 `TIOCSTI` 笼子 + 共享内存 Brokered I/O + 自动 `shadow-hybrid`）**：
+       - `node fib(34)`：**`133ms`**（对比纯 shadow `467ms` 提速 **3.51×**，与 `--unsafe` `133ms` 持平）；
+       - `5000 × os.stat("/etc/hostname")`：**`29.7ms` (`5.94 µs/op`)**（对比 AF_UNIX `267.2ms` 提速 **9.0×**，距 `--unsafe` 本地直连 `28.6ms` 仅差 `+0.22 µs`）；
+       - `python3 -c "import sqlite3, json, urllib.request"`：AF_UNIX `552ms` → 共享内存通道 **`381ms` (-31.0%)**；
+       - `:ro` 挂载写/删/`mkdir` 全部 `EROFS` 拦截、`--egress deny` `EACCES` 拦截、`python3`（`sqlite3` + 回环 TCP socket + `subprocess`）全部通过；
      - macOS arm64 交叉编译通过（Windows x64/ARM64 为编译级验证，未原生运行）。
   6. **CBMC 6.11.0 形式化验证三件套（总计 847/847 条属性 `UNSATISFIABLE`）**：
      - [cbmc_broker_io.c](../../tests/security/cbmc_broker_io.c)（**408/408**）：逐字节撕裂读取 + 拷贝后并发篡改 + AF_UNIX 完整解包/`BIO_REGDIR`/`BIO_FDPATH` + `--conversion-check`，并附 2 项反空洞变异测试（`-DINJECT_DOUBLE_FETCH_BUG` 与 `-DINJECT_LINKAT_FOLLOW_BUG` 均确认报反例）；
