@@ -68,8 +68,10 @@
      - `python3 -c "import sqlite3, json, urllib.request"`：AF_UNIX **`552ms`** → 共享内存通道 **`381ms` (-31.0%)**；
      - 默认安全档完整文件操作（`mkdir`/`mv`/`ln -s`/`readlink`/`chmod`/`rm`/`rmdir`）、`python3`（`sqlite3` + 回环 TCP socket + `subprocess`）及 `--egress deny`（`EACCES`）全部通过；`node fib(34)` 默认安全档 `467ms`、`--unsafe --debug shadow-hybrid` `133ms`；
      - macOS arm64 交叉编译通过（Windows x64/ARM64 为编译级验证，未原生运行）。
-  6. **CBMC 6.11.0 形式化验证（`tests/security/cbmc_broker_io.c`）**：
-     - 对 `serve_shm_slot` / `serve_broker_io` / `valid_component` / `bio_shm_snapshot` 执行全符号化有界模型检验（`--bounds-check --pointer-check --signed-overflow-check --unsigned-overflow-check --div-by-zero-check --unwinding-assertions`），**331/331 条属性全部 `VERIFICATION SUCCESSFUL`（`UNSATISFIABLE`）**；
-     - 在形式化建模阶段发现并同步修复了 3 处生产代码缺口：`serve_broker_io` 的 `BIO_MKNODAT` 补齐 FIFO/SOCK 白名单校验、`BIO_LINKAT` 禁绝 `AT_SYMLINK_FOLLOW`（防止宿主机符号链接硬链接逃逸）、`BIO_SOCKET` 收紧至仅允许 `AF_INET`/`AF_INET6` + `SOCK_STREAM`/`SOCK_DGRAM`（禁绝 `AF_UNIX`/`AF_NETLINK`/`SOCK_RAW`），并统一收紧全部 `*at` flag 掩码。
+  6. **CBMC 6.11.0 形式化验证三件套（总计 847/847 条属性 `UNSATISFIABLE`）**：
+     - [cbmc_broker_io.c](../../tests/security/cbmc_broker_io.c)（**408/408**）：逐字节撕裂读取 + 拷贝后并发篡改 + AF_UNIX 完整解包/`BIO_REGDIR`/`BIO_FDPATH` + `--conversion-check`，并附 2 项反空洞变异测试（`-DINJECT_DOUBLE_FETCH_BUG` 与 `-DINJECT_LINKAT_FOLLOW_BUG` 均确认报反例）；
+     - [cbmc_broker_stateful.c](../../tests/security/cbmc_broker_stateful.c)（**220/220**）：多步链式 VFS 归纳禁锢证明（含宿主机机密文件、指向宿主机的符号链接、动态 fd 表与 `dir_handle` 表，证明任意 3 步链式攻击均无法打开/硬链接/stat/删除宿主机机密 inode）；
+     - [cbmc_seccomp_bpf.c](../../tests/security/cbmc_seccomp_bpf.c)（**219/219**）：内置完整 Linux cBPF 虚拟机，对生产 `emit_allow_bst()` 生成的真实 `worker_cage` 字节码在**全 64 位 `(arch, nr)` 空间**证明充要等价（`ALLOW` 当且仅当 `X86_64 ∧ 非 x32 ∧ 在白名单内`）、零越界跳转、32 步内必终止，并证明 `deny_inet` BPF 在全 `(nr, arg0)` 空间 100% 拦截 `AF_INET`/`AF_INET6`；
+     - 在形式化建模阶段发现并同步修复了 3 处生产代码缺口：`serve_broker_io` 的 `BIO_MKNODAT` 补齐 FIFO/SOCK 白名单校验、`BIO_LINKAT` 禁绝 `AT_SYMLINK_FOLLOW`、`BIO_SOCKET` 收紧至仅允许 `AF_INET`/`AF_INET6` + `SOCK_STREAM`/`SOCK_DGRAM`，并统一收紧全部 `*at` flag 掩码。
 - **后续（阶段 3）**：
   - 编写自动化跨平台红队逃逸回归测试并接入 `check_build.sh`；为 macOS Rosetta / Windows 增加原生逃逸回归记录。
