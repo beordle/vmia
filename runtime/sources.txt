@@ -62,6 +62,7 @@ core/task/clock.c
 core/task/timer.c
 core/snapshot/snapshot.c
 core/snapshot/lazy.c
+core/snapshot/postcopy.c
 core/snapshot/session_format.c
 core/snapshot/snapshot_process_table.c
 core/sched/sched.c
@@ -235,6 +236,7 @@ host/posix/gdb_rsp_host.c
 host/posix/poll_wait.c
 host/posix/waiting_call.c
 host/posix/snapshot_lazy.c
+host/posix/postcopy_tcp.c
 
 [host-linux]
 include host/posix
@@ -247,8 +249,10 @@ host/posix/gdb_rsp_host.c
 host/posix/poll_wait.c
 host/posix/waiting_call.c
 host/posix/snapshot_lazy.c
+host/posix/postcopy_tcp.c
 host/posix/host_file.c
 host/posix/snapshot_lazy.c
+host/posix/postcopy_tcp.c
 host/linux/snapshot_lazy.c
 host/posix/serial.c
 host/posix/host_events.c

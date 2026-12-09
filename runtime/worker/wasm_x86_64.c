@@ -226,6 +226,8 @@ static struct {
     int lazy_active;
     int lazy_pending; // async snapshot_read returned -LINUX_EAGAIN; yield INSTANCE_STEP_WAIT until JS resumes
     size_t lazy_head_cap; // optional cap for kernel_snapshot_restore_source offset-0 read (0 = 1 MiB default)
+    char lazy_primary_url[1024];
+    char lazy_primary_etag[256];
 } worker;
 
 static WasmThread *thread_of(KernelTask *task) {
@@ -1917,6 +1919,11 @@ WASM_EXPORT("vmia_gpu_wake") void vmia_gpu_wake(void) {
 
 WASM_IMPORT("snapshot_size") uint64_t wasm_snapshot_size_import(void);
 WASM_IMPORT("snapshot_read") int32_t wasm_snapshot_read_import(uint64_t offset, uint32_t length, void *dst);
+WASM_IMPORT("snapshot_base_open") int32_t wasm_base_open_import(const char *url, uint32_t url_len,
+                                                                 const char *etag, uint32_t etag_len,
+                                                                 uint64_t *size_out);
+WASM_IMPORT("snapshot_base_read") int32_t wasm_base_read_import(int32_t handle, uint64_t offset,
+                                                                 uint32_t length, void *dst);
 
 static int wasm_snapshot_import_read_cb(void *ctx, uint64_t offset, size_t length, void *out) {
     (void)ctx;
@@ -1925,8 +1932,56 @@ static int wasm_snapshot_import_read_cb(void *ctx, uint64_t offset, size_t lengt
     return err;
 }
 
+typedef struct {
+    int32_t handle;
+} WasmBaseHandle;
+
+static int wasm_base_read_cb(void *ctx, uint64_t offset, size_t length, void *out) {
+    WasmBaseHandle *bh = ctx;
+    int err = wasm_base_read_import(bh->handle, offset, (uint32_t)length, out);
+    if (err == -LINUX_EAGAIN) worker.lazy_pending = 1;
+    return err;
+}
+
+static void wasm_base_close_cb(void *handle) { free(handle); }
+
+static int wasm_open_base_source(void *host, const char *url, const char *etag,
+                                 SnapshotSource *out_source, void **out_handle,
+                                 void (**out_close)(void *handle)) {
+    (void)host;
+    if (!url || !out_source || !out_handle || !out_close) return -LINUX_EINVAL;
+    uint64_t size = 0;
+    int32_t h = wasm_base_open_import(url, (uint32_t)strlen(url), etag ? etag : "",
+                                      etag ? (uint32_t)strlen(etag) : 0, &size);
+    if (h < 0) return h;
+    WasmBaseHandle *bh = malloc(sizeof(*bh));
+    if (!bh) return -LINUX_ENOMEM;
+    bh->handle = h;
+    out_source->size = size;
+    out_source->read = wasm_base_read_cb;
+    out_source->context = bh;
+    *out_handle = bh;
+    *out_close = wasm_base_close_cb;
+    return 0;
+}
+
 WASM_EXPORT("vmia_lazy_resume") void vmia_lazy_resume(void) { worker.lazy_pending = 0; }
+
+int instance_postcopy_serve(const char *address, const char *snapshot_file, char *message, size_t capacity) {
+    (void)address; (void)snapshot_file;
+    if (message && capacity) snprintf(message, capacity, "use embed/js/postcopy.mjs for Wasm postcopy serving");
+    return -LINUX_ENOTSUP;
+}
 WASM_EXPORT("vmia_snapshot_head_cap") void vmia_snapshot_head_cap(uint32_t cap) { worker.lazy_head_cap = cap; }
+WASM_EXPORT("vmia_snapshot_primary_ref") void vmia_snapshot_primary_ref(const char *url, uint32_t url_len,
+                                                                         const char *etag, uint32_t etag_len) {
+    size_t u = url && url_len < sizeof(worker.lazy_primary_url) ? url_len : 0;
+    size_t e = etag && etag_len < sizeof(worker.lazy_primary_etag) ? etag_len : 0;
+    if (u) memcpy(worker.lazy_primary_url, url, u);
+    worker.lazy_primary_url[u] = 0;
+    if (e) memcpy(worker.lazy_primary_etag, etag, e);
+    worker.lazy_primary_etag[e] = 0;
+}
 
 static int wasm_stdio_snapshot_restore_cb(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in,
                                           GuestFdResource *out) {
@@ -1947,7 +2002,7 @@ static uint64_t wasm_snapshot_description_key(const GuestFdResource *file) {
 static int save_one_wasm_process(WasmProcess *self, SnapshotMemberRole role,
                                  uint64_t (*desc_key)(const GuestFdResource *), SnapshotBuffer *out_buf,
                                  char *err_msg, size_t err_cap) {
-    if (snapshot_lazy_active(self->space.memory.lazy)) {
+    if (snapshot_lazy_active(self->space.memory.lazy) && !snapshot_lazy_has_remote_ref(self->space.memory.lazy)) {
         if (snapshot_lazy_drain(self->space.memory.lazy) < 0) {
             snprintf(err_msg, err_cap, "cannot drain lazy memory of pid %d", (int)self->process.pid);
             return -LINUX_EIO;
@@ -2187,6 +2242,8 @@ static int wasm_prepare_member_cb(void *host, unsigned index, uint32_t pid, int 
             proc->fork_lazy = pl;
             lazy = pl;
         }
+        if (lazy && worker.lazy_primary_url[0])
+            (void)snapshot_lazy_set_primary_ref(lazy, worker.lazy_primary_url, worker.lazy_primary_etag);
     }
 
     h->procs[index] = proc;
@@ -2203,6 +2260,7 @@ static int wasm_prepare_member_cb(void *host, unsigned index, uint32_t pid, int 
         .remap = h->remap,
         .thread = wasm_restore_thread_cb,
         .host = &h->ctxs[index],
+        .open_base_source = wasm_open_base_source,
         .lazy = lazy,
         .head_read_cap = worker.lazy_head_cap,
     };

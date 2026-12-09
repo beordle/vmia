@@ -200,6 +200,10 @@ static int is_http_url(const char *s) {
     return s && (!strncmp(s, "http://", 7) || !strncmp(s, "https://", 8));
 }
 
+static int is_remote_restore_url(const char *s) {
+    return is_http_url(s) || (s && !strncmp(s, "tcp://", 6));
+}
+
 // The start record (worker_start.h) of a member of the instance `spec` starts, into *record and
 // *size: its program `argv`, environment `env` and identity `user`, or the snapshot's process
 // (`restore`); the rest, the instance's. The `first` member publishes the instance's ports. 0, E2BIG
@@ -211,7 +215,7 @@ static int member_record_ex(const RunSpec *spec, RunStrings argv, RunStrings env
     if (restore && run_spec_remap(spec, &remap)) return ENOMEM;
     WorkerStart start = {.argv = argv, .env = env, .cwd = cwd, .user = user, .restore = restore,
                          .restore_lazy = restore && spec->restore_lazy,
-                         .restore_url = (restore && is_http_url(spec->restore)) ? spec->restore : NULL,
+                         .restore_url = (restore && is_remote_restore_url(spec->restore)) ? spec->restore : NULL,
                          .root_url = (spec->root_kind == RUN_ROOT_PACK && is_http_url(spec->root.host)) ? spec->root.host : NULL,
                          .restore_member = restore_member,
                          .restore_member_count = restore_member_count,
@@ -658,16 +662,17 @@ int instance_run(const RunSpec *spec) {
 
     unsigned restore_members = 1;
     uint32_t restore_member_pids[SNAPSHOT_SESSION_LIMIT] = {0};
-    if (spec->restore && !is_http_url(spec->restore)) {
+    if (spec->restore && !is_remote_restore_url(spec->restore)) {
         if ((image = open(spec->restore, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) < 0) {
             fail("cannot open the snapshot %s: %s", spec->restore, strerror(errno));
             goto done;
         }
         member.restore = image;
         restore_members = probe_restore_members(spec, image, restore_member_pids);
-    } else if (spec->restore && is_http_url(spec->restore)) {
+    } else if (spec->restore && is_remote_restore_url(spec->restore)) {
         member.restore_remote = 1;
-        restore_members = probe_restore_members(spec, -1, restore_member_pids);
+        if (is_http_url(spec->restore))
+            restore_members = probe_restore_members(spec, -1, restore_member_pids);
     }
     if (restore_members > 1) {
         free(record);

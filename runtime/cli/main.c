@@ -164,6 +164,24 @@ static int carry_out(int argc, char **argv) {
     case VMIA_SNAPSHOT: {
         char word[32];
         snprintf(word, sizeof(word), "snapshot%s%s", command.exit_after ? "-exit" : "", command.same_cpu ? " same-cpu" : "");
+        if (command.output && !strncmp(command.output, "tcp://", 6)) {
+            char tmp_snap[4096];
+            if (snprintf(tmp_snap, sizeof(tmp_snap), "%s/postcopy-%s.snap", state_dir,
+                         command.names.count ? command.names.items[0] : "app") >= (int)sizeof(tmp_snap)) {
+                fputs("vmia: postcopy staging path is too long\n", stderr);
+                return INSTANCE_FAILED;
+            }
+            int rc = request_each(state_dir, &command.names, word, tmp_snap);
+            if (rc) return rc;
+            char msg[256] = {0};
+            int serr = instance_postcopy_serve(command.output, tmp_snap, msg, sizeof(msg));
+            remove(tmp_snap);
+            if (serr) {
+                fprintf(stderr, "vmia: %s\n", msg[0] ? msg : "postcopy serve failed");
+                return INSTANCE_FAILED;
+            }
+            return 0;
+        }
         return request_each(state_dir, &command.names, word, command.output);
     }
     case VMIA_PS: {

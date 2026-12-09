@@ -75,6 +75,10 @@ enum {
     SNAPSHOT_HOT_BOUNDARY = 21,
     // Compressed page run: u64 start, u32 raw_len, u8 codec (SNAPSHOT_LAZY_CODEC_*), u8 reserved[3], compressed bytes.
     SNAPSHOT_PAGES_COMPRESSED = 22,
+    // Zero-drain incremental snapshot: remote base snapshot reference (u32 id, string url, string etag).
+    SNAPSHOT_BASE_REF = 23,
+    // Zero-drain incremental snapshot: untouched cold chunk referencing a SNAPSHOT_BASE_REF entry.
+    SNAPSHOT_PAGE_REF = 24,
     // Section 14 is the first record in a session envelope, or the System V
     // namespace inside a process image, which always starts with SNAPSHOT_HEADER.
     SNAPSHOT_SYSV_IPC = 14,
@@ -466,6 +470,11 @@ struct KernelSnapshotRestore {
     int (*share_file)(KernelSnapshotRestore *restore, unsigned id, GuestFileDescription **file);
     // Returns a mappable handle borrowed from an already reopened and verified guest file.
     int64_t (*mapped_file_handle)(const GuestFdResource *file, KernelObjectId object);
+    // Optional: opens an external base snapshot source referenced by SNAPSHOT_BASE_REF
+    // (zero-drain incremental snapshots). Returns 0 or a negative Linux errno.
+    int (*open_base_source)(void *host, const char *url, const char *etag,
+                            struct SnapshotSource *out_source, void **out_handle,
+                            void (**out_close)(void *handle));
     // Mount prefixes, comma-separated ("/,/data"), whose file system here stands for the
     // snapshot's whatever its kind and identity: the person restoring says it holds the same
     // files (a rootfs pack in place of the host directory it was unpacked to). NULL: none. Every
