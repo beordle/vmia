@@ -2664,7 +2664,8 @@ static void enter_linux_sandbox(const RunSpec *spec) {
         }
     }
     if (spec->upper && *spec->upper && wcount < 64) write_paths[wcount++] = spec->upper;
-    if (spec->state_dir && *spec->state_dir && wcount < 64) write_paths[wcount++] = spec->state_dir;
+    // Never grant the worker access to spec->state_dir ($VMIA_HOME): prevents cross-instance
+    // control socket hijacking ($VMIA_HOME/run/) and translation cache poisoning.
     for (size_t i = 0; i < spec->mount_count; ++i) {
         const char *h = spec->mounts[i].host;
         if (!h || !*h) continue;

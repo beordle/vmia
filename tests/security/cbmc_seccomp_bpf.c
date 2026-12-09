@@ -359,11 +359,7 @@ static const SyscallRange CAGE_RANGES[] = {
     {NR_prctl, NR_arch_prctl},     // 157..158
     {NR_setrlimit, NR_setrlimit},  // 160
     {NR_sync, NR_sync},            // 162 (EXCLUDES mount=165!)
-    {NR_gettid, NR_gettid},        // 186
-    {NR_fsetxattr, NR_fsetxattr},  // 190
-    {NR_fgetxattr, NR_fgetxattr},  // 193
-    {NR_flistxattr, NR_flistxattr},// 196
-    {NR_fremovexattr, NR_fremovexattr}, // 199
+    {NR_gettid, NR_gettid},        // 186 (EXCLUDES f*xattr!)
     {NR_tkill, NR_sched_getaffinity},   // 200..204
     {NR_epoll_create, NR_epoll_create}, // 213
     {NR_getdents64, NR_set_tid_address},// 217..218
