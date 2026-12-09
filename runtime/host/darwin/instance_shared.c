@@ -281,6 +281,8 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
     int32_t pid = reply.value;
     local->processes.lock_host = getpid();
     error = kernel_ptable_add_process(&local->processes, pid, 0, 17, local->processes.lock_host, 0, NULL);
+    if (error == -LINUX_EEXIST)
+        error = kernel_ptable_set_host(&local->processes, pid, local->processes.lock_host, 0);
     if (error < 0) {
         kernel_local_instance_destroy(local);
         host_memory_unmap(shared, sizeof(*shared));

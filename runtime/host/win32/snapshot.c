@@ -587,10 +587,13 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
 
         SnapshotLazy *lazy = NULL;
         Win32SnapshotLazyHost *lazy_host = NULL;
+        SnapshotLazyOps *lazy_ops = NULL;
+        SnapshotSequentialPrefetch *ps = NULL;
+        SnapshotPrefetchPolicy *pp = NULL;
         if (restore_lazy) {
             lazy = calloc(1, sizeof(*lazy));
             lazy_host = calloc(1, sizeof(*lazy_host));
-            SnapshotLazyOps *lazy_ops = calloc(1, sizeof(*lazy_ops));
+            lazy_ops = calloc(1, sizeof(*lazy_ops));
             if (!lazy || !lazy_host || !lazy_ops ||
                 win32_snapshot_lazy_host_init(lazy_host, &image->memory, lazy_ops) < 0) {
                 if (lazy_host) win32_snapshot_lazy_host_destroy(lazy_host);
@@ -604,11 +607,14 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
             }
             snapshot_lazy_init(lazy, &image->memory, src, lazy_ops, lazy_host, 0);
             if (restore_url) {
-                SnapshotSequentialPrefetch *ps = calloc(1, sizeof(*ps));
-                SnapshotPrefetchPolicy *pp = calloc(1, sizeof(*pp));
+                ps = calloc(1, sizeof(*ps));
+                pp = calloc(1, sizeof(*pp));
                 if (ps && pp) {
                     snapshot_prefetch_sequential_init(ps, UINT64_C(1) << 20, pp);
                     snapshot_lazy_set_policies(lazy, pp, NULL);
+                } else {
+                    free(ps); free(pp);
+                    ps = NULL; pp = NULL;
                 }
             }
         }
@@ -628,16 +634,16 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
             .process_host = GetCurrentProcessId(),
             .required_pid = grouped ? (int32_t)sess_src->member_span[index].pid : 0,
             .lazy = lazy, .source_base = m_offset};
+        int error = 0;
         if (grouped && index) {
             KernelProcessTable *table = kernel_process_table(process->process);
-            if (!table || kernel_ptable_set_host(table, restore.required_pid, restore.process_host, 0)) {
-                snapshot_session_source_release(sess_src);
-                free(sess_src);
-                return "cannot bind the session member to its worker";
-            }
-            table->self = restore.required_pid;
+            if (!table || kernel_ptable_set_host(table, restore.required_pid, restore.process_host, 0))
+                error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EIO,
+                                             "cannot bind the session member to its worker");
+            else
+                table->self = restore.required_pid;
         }
-        int error = kernel_snapshot_restore_source(&restore, grouped ? &member_src : src);
+        if (!error) error = kernel_snapshot_restore_source(&restore, grouped ? &member_src : src);
         if (!error && lazy && win32_snapshot_lazy_start(lazy_host, lazy, 0) < 0)
             error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EAGAIN,
                                          "cannot start Win32 lazy snapshot pager");
@@ -650,7 +656,10 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
         kernel_snapshot_restore_release(&restore);
         snapshot_session_source_release(sess_src);
         free(sess_src);
-        if (!restore_lazy) {
+        if (!restore_lazy || error) {
+            if (lazy) { snapshot_lazy_destroy(lazy); free(lazy); }
+            if (lazy_host) { win32_snapshot_lazy_host_destroy(lazy_host); free(lazy_host); }
+            free(lazy_ops); free(ps); free(pp);
             if (hsrc) { snapshot_source_http_destroy(hsrc); free(hsrc); }
             if (fsrc) { CloseHandle(fsrc->handle); free(fsrc); }
             free(src);

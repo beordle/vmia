@@ -53,7 +53,11 @@ static int host_prot_from_guest(unsigned perms) {
     int prot = PROT_NONE;
     if (perms & GUEST_READ) prot |= PROT_READ;
     if (perms & GUEST_WRITE) prot |= PROT_WRITE;
+#ifndef __APPLE__
+    // On macOS, guest memory is shadow-translated and never directly executed;
+    // requesting PROT_EXEC on anonymous pages triggers AMFI CS_KILL (SIGKILL) on arm64.
     if (perms & GUEST_EXEC) prot |= PROT_EXEC;
+#endif
     return prot;
 }
 

@@ -159,6 +159,7 @@ static struct {
     GuestCpuModel cpu;
     GuestIsaPolicy isa;
     int cpu_chosen;
+    PosixSnapshotLazyHost *lazy_host;
 } engine;
 
 
@@ -1395,6 +1396,9 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
         darwin_space_table_fault(self->space, raw_addr))
         return;
     uint64_t guest_addr = host_to_guest_fault_addr(self, raw_addr);
+    if ((sig == SIGSEGV || sig == SIGBUS) && engine.lazy_host &&
+        posix_snapshot_lazy_fault(engine.lazy_host, guest_addr) > 0)
+        return;
 
     if ((sig == SIGSEGV || sig == SIGBUS) && ec == 0x24 && (esr & 0x40) && (esr & 0x3c) == 0x0c) {
         lock_engine();
@@ -1862,7 +1866,10 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int 
             if (restore_url) restore.required_pid = 0;
             error = kernel_snapshot_restore_source(&restore, lazy_source);
         }
-        if (!error && lazy && posix_snapshot_lazy_start(lazy_host, lazy, 0) < 0) error = -LINUX_EAGAIN;
+        if (!error && lazy) {
+            engine.lazy_host = lazy_host;
+            if (posix_snapshot_lazy_start(lazy_host, lazy, 0) < 0) error = -LINUX_EAGAIN;
+        }
     } else {
         struct stat status;
         if (fstat(image, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0) return 125;

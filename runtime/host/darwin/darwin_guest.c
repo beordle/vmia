@@ -35,6 +35,7 @@
 #include "core/task/execve.h"
 #include "core/task/inprocess.h"
 #include "core/net/socket.h"
+#include "../../core/fs/imagefs.h"
 #include "../../core/fs/mount_plan.h"
 #include "../../core/fs/builtin.h"
 
@@ -1151,6 +1152,12 @@ static int64_t map_managed_guest(const uint64_t args[6]) {
     const GuestFdResource *resource = guest_fd_get(&current()->files, (int)(uint32_t)args[4]);
     if (!resource) return -LINUX_EBADF;
     if (kernel_tmpfs_is_memfd(resource)) return kernel_tmpfs_memfd_map(resource, args, managed_map, &space);
+    const void *pack_bytes;
+    size_t pack_size;
+    if (!kernel_imagefs_contents(resource, &pack_bytes, &pack_size)) {
+        MmSource copy = {.host_file = -1, .contents = pack_bytes, .length = pack_size};
+        return mm_map(&space, args, &copy);
+    }
     int fd = darwin_file_mappable(resource);
     if (fd < 0) return -LINUX_ENODEV;
     struct stat status;
@@ -1202,6 +1209,41 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
     if (!is_anon) {
         const GuestFdResource *res = guest_fd_get(files, (int)(uint32_t)args[4]);
         if (!res) return -LINUX_EBADF;
+        const void *pack_bytes;
+        size_t pack_size;
+        if (!source && !kernel_imagefs_contents(res, &pack_bytes, &pack_size)) {
+            if (is_shared && (args[2] & 2u)) return -LINUX_EACCES;
+            if (is_fixed_noreplace && !mm_range_free(current()->memory, args[0], size)) return -LINUX_EEXIST;
+            void *dest = NULL;
+            if (is_fixed || is_fixed_noreplace) {
+                int64_t r = change_guest_memory(args[0], size, 3u, MEMORY_REPLACE, NULL);
+                if (r) return r;
+                dest = (void *)(uintptr_t)args[0];
+            } else {
+                GuestRegion *regions = current()->memory->region_count < SIZE_MAX / sizeof(GuestRegion) - 1
+                    ? realloc(current()->memory->regions, (current()->memory->region_count + 1) * sizeof(*regions)) : NULL;
+                if (!regions) return -LINUX_ENOMEM;
+                current()->memory->regions = regions;
+                dest = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+                if (dest == MAP_FAILED) return -darwin_linux_errno(errno);
+                unsigned permissions = guest_permissions(args[2]) | GUEST_ANONYMOUS;
+                regions[current()->memory->region_count++] = (GuestRegion){
+                    .start = {(uintptr_t)dest}, .size = size, .permissions = permissions,
+                };
+            }
+            if (args[5] < pack_size) {
+                size_t avail = pack_size - (size_t)args[5];
+                size_t copy = avail < size ? avail : size;
+                memcpy(dest, (const unsigned char *)pack_bytes + args[5], copy);
+            }
+            if (is_fixed || is_fixed_noreplace) {
+                if (args[2] != 3u) change_guest_memory(args[0], size, args[2], MEMORY_PROTECT, NULL);
+            } else {
+                int prot = darwin_protection(args[2]);
+                if (prot != (PROT_READ | PROT_WRITE)) mprotect(dest, size, prot);
+            }
+            return (intptr_t)dest;
+        }
         mapping.fd = source ? (int)source->host_file : darwin_file_mappable(res);
         mapping.offset = args[5];
         // A file whose bytes are a memory object (a tmpfs file) maps the object, a file of the

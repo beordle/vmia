@@ -318,7 +318,21 @@ static int start_member(Member *member, const char *worker, int broker, const in
     pid_t guest = 0;
     int error;
     if (optional->restore >= 0 && (error = snapshot_pid(optional->restore, fds[1], &guest))) return error;
-    if (optional->restore < 0 && optional->restore_remote) guest = -1;
+    if (optional->restore < 0 && optional->restore_remote) {
+        guest = -1;
+        char *rec = malloc((size_t)info.st_size);
+        if (rec) {
+            if (pread(fds[1], rec, (size_t)info.st_size, 0) == info.st_size) {
+                WorkerStart parsed = {0};
+                if (!worker_start_decode(rec, (size_t)info.st_size, &parsed)) {
+                    if (parsed.restore_member_pid > 0 && parsed.restore_member_pid <= INT32_MAX)
+                        guest = (pid_t)parsed.restore_member_pid;
+                    worker_start_free(&parsed);
+                }
+            }
+            free(rec);
+        }
+    }
     // The worker opens the program itself, through the instance's mounts.
     int lifetime[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, lifetime)) return errno;

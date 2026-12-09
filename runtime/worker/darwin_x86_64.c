@@ -464,9 +464,9 @@ const DebugOptionInfo *const instance_debug_options[] = {x86_shadow_debug_option
                                                          worker_debug_options, NULL};
 // Rosetta's process has no App Sandbox: the worker is this executable itself.
 static const char *const sandboxes[] = {"none", NULL};
-const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .serial = true,
-                               .names = true, .detach = true, .exec = true, .snapshot = true,
-                               .publish = true};
+const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .pack_root = true,
+                               .serial = true, .names = true, .detach = true, .exec = true,
+                               .snapshot = true, .publish = true};
 
 // ---- Snapshots (core/snapshot/snapshot.h, host/darwin/snapshot_gate.h) ----------------------------
 //

@@ -9,6 +9,7 @@
 
 #include "darwin_file.h"
 #include "host/posix/errno_map.h"
+#include "core/fs/imagefs.h"
 #include "core/task/task.h"
 
 static int protection(unsigned access) {
@@ -320,6 +321,12 @@ static int64_t map_guest(const MmSpace *space, const GuestFdTable *files, const 
     if (args[3] & LINUX_MAP_ANONYMOUS) return mm_map(space, args, NULL);
     const GuestFdResource *resource = guest_fd_get(files, (int)(uint32_t)args[4]);
     if (!resource) return -LINUX_EBADF;
+    const void *pack_bytes;
+    size_t pack_size;
+    if (!kernel_imagefs_contents(resource, &pack_bytes, &pack_size)) {
+        MmSource copy = {.host_file = -1, .contents = pack_bytes, .length = pack_size};
+        return mm_map(space, args, &copy);
+    }
     int fd = darwin_file_mappable(resource);
     // A file whose bytes are a host memory object (a perf event's ring) maps the object.
     // Where the file's bytes are in the object: unchanged for most, one of several objects for some
