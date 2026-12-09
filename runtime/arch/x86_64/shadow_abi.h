@@ -99,6 +99,12 @@ extern uint32_t x86_darwin_state_offset;
 #define X86_GS_BASE 3432
 // The guest's code segment (X86ThreadState.segment_selectors[1]): 0x23 while it runs 32-bit code.
 #define X86_CODE_SEGMENT 3442
+// Per-thread host FS base, FSGSBASE flag, native-FS state, and scratch save slots for
+// --debug shadow-hybrid native entry and signal assembly shells (host/linux/shadow_x86_64.c).
+#define X86_HOST_FS 3488
+#define X86_IN_NATIVE_FS 3496
+#define X86_HAS_FSGSBASE 3500
+#define X86_HYBRID_SAVE 3504
 
 #define X86_TABLE_EMPTY_KEY 1
 
