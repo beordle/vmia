@@ -81,6 +81,10 @@ enum {
     SNAPSHOT_PAGE_REF = 24,
     // Host-side Wayland compositor & kernel socket state (display/wayland_kernel.h).
     SNAPSHOT_WAYLAND = 25,
+    // Compact index of cold page chunks (u32 count, entries...) placed before SNAPSHOT_COLD_BLOB.
+    SNAPSHOT_LAZY_TOC = 26,
+    // Contiguous cold-tier page sections skipped in O(1) during --lazy restore when SNAPSHOT_LAZY_TOC is present.
+    SNAPSHOT_COLD_BLOB = 27,
     // Section 14 is the first record in a session envelope, or the System V
     // namespace inside a process image, which always starts with SNAPSHOT_HEADER.
     SNAPSHOT_SYSV_IPC = 14,
