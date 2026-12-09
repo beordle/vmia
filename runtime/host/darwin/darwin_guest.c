@@ -2002,16 +2002,20 @@ int64_t darwin_guest_spawn(KernelTask *caller, const DarwinSpawnRequest *request
     if (inprocess) return -LINUX_EOPNOTSUPP;
     if (request->set_exec) {
         if (!fixed_native_exec_ready() || kernel_vfork_active(caller->process)) return -LINUX_EOPNOTSUPP;
-        return exec_guest(caller, request->exec, request);
+        int64_t r = exec_guest(caller, request->exec, request);
+        kernel_lock_release(caller);
+        return r;
     }
     int outcome[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, outcome)) return -darwin_linux_errno(errno);
     int64_t pid = kernel_clone_guest(caller, (KernelCloneArgs){.flags = 17}, KERNEL_TASK_PROCESS);
     if (!pid) {
+        kernel_lock_release(caller);
         close(outcome[0]);
         fixed_native_fork_child(0);
         int error = kernel_darwin_spawn_apply(caller, request);
         if (!error) error = (int)exec_guest(caller, request->exec, NULL);
+        kernel_lock_release(caller);
         ssize_t written;
         do { written = send(outcome[1], &error, sizeof(error), MSG_NOSIGNAL); }
         while (written < 0 && errno == EINTR);
@@ -2019,6 +2023,7 @@ int64_t darwin_guest_spawn(KernelTask *caller, const DarwinSpawnRequest *request
         if (error || written != sizeof(error)) _exit(126);
         return 0;
     }
+    kernel_lock_release(caller);
     close(outcome[1]);
     int error;
     ssize_t received = 0;
@@ -2031,6 +2036,7 @@ int64_t darwin_guest_spawn(KernelTask *caller, const DarwinSpawnRequest *request
     if (received == sizeof(error) && !error) return pid;
     const uint64_t wait_args[6] = {(uint64_t)pid, 0, 0, 0, 0, 0};
     kernel_wait4(caller, wait_args);
+    kernel_lock_release(caller);
     return received == sizeof(error) ? error : -LINUX_EIO;
 }
 
