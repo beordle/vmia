@@ -1,8 +1,0 @@
-#ifndef VMIA_LINUX_CHECKPOINT_ABI_H
-#define VMIA_LINUX_CHECKPOINT_ABI_H
-
-#include "../core/checkpoint_abi.h"
-
-#define VMIA_LINUX_CHECKPOINT_SYSCALL VMIA_CHECKPOINT_SYSCALL
-
-#endif

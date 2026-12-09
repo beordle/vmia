@@ -27,7 +27,7 @@ typedef struct {
     // the instance's loopback table; empty for any other.
     RunStrings publish;
     const char *cwd; // the guest's working directory (-w); NULL: /
-    const char *user, *trace, *cpu, *insn_policy, *egress, *dns; // NULL when not given
+    const char *user, *trace, *cpu, *insn_policy, *engine, *egress, *dns; // NULL when not given
     // A restore's guest mount points taken from the command line whatever the snapshot recorded
     // (run_spec_remap); NULL: none.
     const char *remap;

@@ -176,6 +176,7 @@ runtime/embed/wisp/cloudflare/*     V
 runtime/embed/*                     VH
 runtime/third_party/xterm/*         H
 runtime/tools/build_web.sh          H
+runtime/tools/build_html.py         H
 tests/wasm/*                        V
 tests/wisp/*                        V
 tests/web/*                         H
