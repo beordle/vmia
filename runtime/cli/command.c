@@ -91,6 +91,7 @@ static const Option options[] = {
     {"--audio", FOR_RUN | FOR_RESTORE, 0, false},
     {"--serial", FOR_RUN | FOR_RESTORE, 2, false},
     {"--sandbox", FOR_RUN | FOR_RESTORE, 1, false},
+    {"--unsafe", FOR_RUN | FOR_RESTORE, 0, false},
     {"--trace", FOR_RUN | FOR_RESTORE, 1, true},
     {"--debug", FOR_RUN | FOR_RESTORE, 1, false},
     {"--remap", FOR_RESTORE, 1, false},
@@ -213,6 +214,7 @@ static int apply(const Report *report, const Option *option, char **values, RunS
     else if (!strcmp(name, "--audio")) spec->audio = true;
     else if (!strcmp(name, "--serial")) failed = run_spec_add_serial(spec, &(RunSerial){values[0], values[1]});
     else if (!strcmp(name, "--sandbox")) spec->sandbox = value;
+    else if (!strcmp(name, "--unsafe")) spec->unsafe = true;
     else if (!strcmp(name, "--trace")) spec->trace = value ? value : "";
     else if (!strcmp(name, "--debug")) {
         if (!strcmp(value, "help")) command->debug_help = true;

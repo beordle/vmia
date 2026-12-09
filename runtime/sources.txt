@@ -310,6 +310,7 @@ host/common/gdb_rsp_host.c
 host/linux/broker.c
 host/posix/control.c
 host/linux/host_process.c
+host/linux/sandbox.c
 host/linux/syscall_filter.c
 host/linux/zygote.c
 
@@ -579,6 +580,7 @@ worker/ios_aarch64.c
 # (host/darwin/rootfs.h), and the worker's start record.
 [macos-instance]
 host/darwin/launch.c
+host/darwin/sandbox.c
 host/darwin/worker_start.c
 host/posix/control.c
 host/darwin/instance.c

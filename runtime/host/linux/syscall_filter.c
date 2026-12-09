@@ -54,133 +54,694 @@ const DebugOptionInfo linux_syscall_filter_debug_options[] = {
     {NULL, NULL, NULL},
 };
 
+typedef struct {
+    uint32_t lo, hi;
+} SyscallRange;
+
+// Emits a BPF binary-search tree over sorted disjoint `ranges[lo..hi]` (inclusive) into
+// `out[*pos..]`, returning SECCOMP_RET_ALLOW if A is in any [r.lo, r.hi] and
+// SECCOMP_RET_KILL_PROCESS otherwise. Returns 0 on success, -1 on overflow.
+static int emit_allow_bst(struct sock_filter *out, size_t cap, size_t *pos, const SyscallRange *ranges, size_t lo,
+                          size_t hi) {
+    size_t count = hi - lo + 1;
+    if (count == 1) {
+        const SyscallRange r = ranges[lo];
+        if (r.lo == r.hi) {
+            if (*pos + 3 > cap) return -1;
+            out[(*pos)++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, r.lo, 0, 1);
+            out[(*pos)++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+            out[(*pos)++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+        } else {
+            if (*pos + 4 > cap) return -1;
+            out[(*pos)++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, r.lo, 0, 2);
+            out[(*pos)++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, r.hi, 1, 0);
+            out[(*pos)++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+            out[(*pos)++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+        }
+        return 0;
+    }
+    size_t mid = lo + count / 2;
+    if (*pos + 1 > cap) return -1;
+    size_t branch_idx = (*pos)++;
+    size_t left_start = *pos;
+    if (emit_allow_bst(out, cap, pos, ranges, lo, mid - 1)) return -1;
+    size_t left_len = *pos - left_start;
+    if (left_len > 255) return -1;
+    out[branch_idx] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, ranges[mid].lo, (unsigned char)left_len, 0);
+    return emit_allow_bst(out, cap, pos, ranges, mid, hi);
+}
+
 int linux_syscall_filter_install(void) {
     if (debug_option("no-seccomp")) return 0;
-    // Host-domain syscalls the broker and workers never legitimately invoke: killing them in
-    // seccomp-bpf (Linux 3.5+, non-privileged) blocks host binary execution, cross-process
-    // memory/ptrace attacks on the broker or siblings, and high-risk kernel attack surfaces
-    // even if a worker is compromised. Placed AFTER the shadow-hybrid RIP < MM_ARENA_END trap
-    // so guest-domain execve/ptrace/etc. still trap via SIGSYS to vmia's kernel.
-    static const uint32_t denied_host_syscalls[] = {
-#ifdef SYS_execve
-        SYS_execve,
+    // Strict host-domain syscall allowlist (default SECCOMP_RET_KILL_PROCESS) for Linux 3.5+
+    // non-privileged workers and broker. Any syscall not listed here — including all host-escape
+    // syscalls (execve/execveat/ptrace/bpf/io_uring/mount/unshare/...) and any future kernel
+    // syscall numbers — is killed immediately. Placed AFTER the shadow-hybrid RIP < MM_ARENA_END
+    // trap so guest-domain syscalls still trap via SIGSYS into vmia's kernel.
+    uint32_t allowed[] = {
+        // Process / thread lifecycle, sync, scheduling, signals
+#ifdef SYS_clone
+        SYS_clone,
 #endif
-#ifdef SYS_execveat
-        SYS_execveat,
+#ifdef SYS_fork
+        SYS_fork,
 #endif
-#ifdef SYS_ptrace
-        SYS_ptrace,
+#ifdef SYS_vfork
+        SYS_vfork,
 #endif
-#ifdef SYS_process_vm_readv
-        SYS_process_vm_readv,
+#ifdef SYS_exit
+        SYS_exit,
 #endif
-#ifdef SYS_process_vm_writev
-        SYS_process_vm_writev,
+#ifdef SYS_exit_group
+        SYS_exit_group,
 #endif
-#ifdef SYS_kcmp
-        SYS_kcmp,
+#ifdef SYS_wait4
+        SYS_wait4,
 #endif
-#ifdef SYS_bpf
-        SYS_bpf,
+#ifdef SYS_waitid
+        SYS_waitid,
 #endif
-#ifdef SYS_io_uring_setup
-        SYS_io_uring_setup,
+#ifdef SYS_getpid
+        SYS_getpid,
 #endif
-#ifdef SYS_io_uring_enter
-        SYS_io_uring_enter,
+#ifdef SYS_getppid
+        SYS_getppid,
 #endif
-#ifdef SYS_io_uring_register
-        SYS_io_uring_register,
+#ifdef SYS_gettid
+        SYS_gettid,
 #endif
-#ifdef SYS_userfaultfd
-        SYS_userfaultfd,
+#ifdef SYS_getuid
+        SYS_getuid,
 #endif
-#ifdef SYS_perf_event_open
-        SYS_perf_event_open,
+#ifdef SYS_geteuid
+        SYS_geteuid,
 #endif
-#ifdef SYS_unshare
-        SYS_unshare,
+#ifdef SYS_getgid
+        SYS_getgid,
 #endif
-#ifdef SYS_setns
-        SYS_setns,
+#ifdef SYS_getegid
+        SYS_getegid,
 #endif
-#ifdef SYS_mount
-        SYS_mount,
+#ifdef SYS_getgroups
+        SYS_getgroups,
 #endif
-#ifdef SYS_umount2
-        SYS_umount2,
+#ifdef SYS_getpgid
+        SYS_getpgid,
 #endif
-#ifdef SYS_pivot_root
-        SYS_pivot_root,
+#ifdef SYS_getpgrp
+        SYS_getpgrp,
 #endif
-#ifdef SYS_chroot
-        SYS_chroot,
+#ifdef SYS_getsid
+        SYS_getsid,
 #endif
-#ifdef SYS_kexec_load
-        SYS_kexec_load,
+#ifdef SYS_setpgid
+        SYS_setpgid,
 #endif
-#ifdef SYS_kexec_file_load
-        SYS_kexec_file_load,
+#ifdef SYS_setsid
+        SYS_setsid,
 #endif
-#ifdef SYS_init_module
-        SYS_init_module,
+#ifdef SYS_set_tid_address
+        SYS_set_tid_address,
 #endif
-#ifdef SYS_finit_module
-        SYS_finit_module,
+#ifdef SYS_set_robust_list
+        SYS_set_robust_list,
 #endif
-#ifdef SYS_delete_module
-        SYS_delete_module,
+#ifdef SYS_futex
+        SYS_futex,
 #endif
-#ifdef SYS_keyctl
-        SYS_keyctl,
+#ifdef SYS_rseq
+        SYS_rseq,
 #endif
-#ifdef SYS_add_key
-        SYS_add_key,
+#ifdef SYS_membarrier
+        SYS_membarrier,
 #endif
-#ifdef SYS_request_key
-        SYS_request_key,
+#ifdef SYS_sched_yield
+        SYS_sched_yield,
 #endif
-#ifdef SYS_reboot
-        SYS_reboot,
+#ifdef SYS_sched_getaffinity
+        SYS_sched_getaffinity,
 #endif
-#ifdef SYS_swapon
-        SYS_swapon,
+#ifdef SYS_sched_setaffinity
+        SYS_sched_setaffinity,
 #endif
-#ifdef SYS_swapoff
-        SYS_swapoff,
+#ifdef SYS_sched_getparam
+        SYS_sched_getparam,
 #endif
-#ifdef SYS_acct
-        SYS_acct,
+#ifdef SYS_sched_setparam
+        SYS_sched_setparam,
 #endif
-#ifdef SYS_quotactl
-        SYS_quotactl,
+#ifdef SYS_sched_getscheduler
+        SYS_sched_getscheduler,
 #endif
-#ifdef SYS_sethostname
-        SYS_sethostname,
+#ifdef SYS_sched_setscheduler
+        SYS_sched_setscheduler,
 #endif
-#ifdef SYS_setdomainname
-        SYS_setdomainname,
+#ifdef SYS_sched_get_priority_max
+        SYS_sched_get_priority_max,
 #endif
-#ifdef SYS_settimeofday
-        SYS_settimeofday,
+#ifdef SYS_sched_get_priority_min
+        SYS_sched_get_priority_min,
 #endif
-#ifdef SYS_clock_settime
-        SYS_clock_settime,
+#ifdef SYS_getpriority
+        SYS_getpriority,
 #endif
-#ifdef SYS_adjtimex
-        SYS_adjtimex,
+#ifdef SYS_setpriority
+        SYS_setpriority,
 #endif
-#ifdef SYS_modify_ldt
-        SYS_modify_ldt,
+#ifdef SYS_prctl
+        SYS_prctl,
 #endif
-#ifdef SYS_ioperm
-        SYS_ioperm,
+#ifdef SYS_prlimit64
+        SYS_prlimit64,
 #endif
-#ifdef SYS_iopl
-        SYS_iopl,
+#ifdef SYS_getrlimit
+        SYS_getrlimit,
+#endif
+#ifdef SYS_setrlimit
+        SYS_setrlimit,
+#endif
+#ifdef SYS_getrusage
+        SYS_getrusage,
+#endif
+#ifdef SYS_arch_prctl
+        SYS_arch_prctl,
+#endif
+#ifdef SYS_rt_sigaction
+        SYS_rt_sigaction,
+#endif
+#ifdef SYS_rt_sigprocmask
+        SYS_rt_sigprocmask,
+#endif
+#ifdef SYS_rt_sigreturn
+        SYS_rt_sigreturn,
+#endif
+#ifdef SYS_rt_sigpending
+        SYS_rt_sigpending,
+#endif
+#ifdef SYS_rt_sigsuspend
+        SYS_rt_sigsuspend,
+#endif
+#ifdef SYS_rt_sigtimedwait
+        SYS_rt_sigtimedwait,
+#endif
+#ifdef SYS_rt_tgsigqueueinfo
+        SYS_rt_tgsigqueueinfo,
+#endif
+#ifdef SYS_sigaltstack
+        SYS_sigaltstack,
+#endif
+#ifdef SYS_tgkill
+        SYS_tgkill,
+#endif
+#ifdef SYS_tkill
+        SYS_tkill,
+#endif
+#ifdef SYS_kill
+        SYS_kill,
+#endif
+#ifdef SYS_pidfd_open
+        SYS_pidfd_open,
+#endif
+#ifdef SYS_pidfd_send_signal
+        SYS_pidfd_send_signal,
+#endif
+#ifdef SYS_pidfd_getfd
+        SYS_pidfd_getfd,
+#endif
+        // Memory management
+#ifdef SYS_mmap
+        SYS_mmap,
+#endif
+#ifdef SYS_munmap
+        SYS_munmap,
+#endif
+#ifdef SYS_mprotect
+        SYS_mprotect,
+#endif
+#ifdef SYS_mremap
+        SYS_mremap,
+#endif
+#ifdef SYS_madvise
+        SYS_madvise,
+#endif
+#ifdef SYS_brk
+        SYS_brk,
+#endif
+#ifdef SYS_memfd_create
+        SYS_memfd_create,
+#endif
+#ifdef SYS_msync
+        SYS_msync,
+#endif
+#ifdef SYS_mlock
+        SYS_mlock,
+#endif
+#ifdef SYS_munlock
+        SYS_munlock,
+#endif
+#ifdef SYS_mincore
+        SYS_mincore,
+#endif
+        // Filesystem & descriptor I/O
+#ifdef SYS_read
+        SYS_read,
+#endif
+#ifdef SYS_write
+        SYS_write,
+#endif
+#ifdef SYS_pread64
+        SYS_pread64,
+#endif
+#ifdef SYS_pwrite64
+        SYS_pwrite64,
+#endif
+#ifdef SYS_readv
+        SYS_readv,
+#endif
+#ifdef SYS_writev
+        SYS_writev,
+#endif
+#ifdef SYS_preadv
+        SYS_preadv,
+#endif
+#ifdef SYS_pwritev
+        SYS_pwritev,
+#endif
+#ifdef SYS_preadv2
+        SYS_preadv2,
+#endif
+#ifdef SYS_pwritev2
+        SYS_pwritev2,
+#endif
+#ifdef SYS_lseek
+        SYS_lseek,
+#endif
+#ifdef SYS_close
+        SYS_close,
+#endif
+#ifdef SYS_close_range
+        SYS_close_range,
+#endif
+#ifdef SYS_dup
+        SYS_dup,
+#endif
+#ifdef SYS_dup2
+        SYS_dup2,
+#endif
+#ifdef SYS_dup3
+        SYS_dup3,
+#endif
+#ifdef SYS_fcntl
+        SYS_fcntl,
+#endif
+#ifdef SYS_ioctl
+        SYS_ioctl,
+#endif
+#ifdef SYS_flock
+        SYS_flock,
+#endif
+#ifdef SYS_fsync
+        SYS_fsync,
+#endif
+#ifdef SYS_fdatasync
+        SYS_fdatasync,
+#endif
+#ifdef SYS_sync
+        SYS_sync,
+#endif
+#ifdef SYS_syncfs
+        SYS_syncfs,
+#endif
+#ifdef SYS_ftruncate
+        SYS_ftruncate,
+#endif
+#ifdef SYS_truncate
+        SYS_truncate,
+#endif
+#ifdef SYS_fallocate
+        SYS_fallocate,
+#endif
+#ifdef SYS_fadvise64
+        SYS_fadvise64,
+#endif
+#ifdef SYS_sendfile
+        SYS_sendfile,
+#endif
+#ifdef SYS_copy_file_range
+        SYS_copy_file_range,
+#endif
+#ifdef SYS_splice
+        SYS_splice,
+#endif
+#ifdef SYS_open
+        SYS_open,
+#endif
+#ifdef SYS_openat
+        SYS_openat,
+#endif
+#ifdef SYS_openat2
+        SYS_openat2,
+#endif
+#ifdef SYS_stat
+        SYS_stat,
+#endif
+#ifdef SYS_fstat
+        SYS_fstat,
+#endif
+#ifdef SYS_lstat
+        SYS_lstat,
+#endif
+#ifdef SYS_newfstatat
+        SYS_newfstatat,
+#endif
+#ifdef SYS_statx
+        SYS_statx,
+#endif
+#ifdef SYS_statfs
+        SYS_statfs,
+#endif
+#ifdef SYS_fstatfs
+        SYS_fstatfs,
+#endif
+#ifdef SYS_access
+        SYS_access,
+#endif
+#ifdef SYS_faccessat
+        SYS_faccessat,
+#endif
+#ifdef SYS_faccessat2
+        SYS_faccessat2,
+#endif
+#ifdef SYS_getdents64
+        SYS_getdents64,
+#endif
+#ifdef SYS_readlink
+        SYS_readlink,
+#endif
+#ifdef SYS_readlinkat
+        SYS_readlinkat,
+#endif
+#ifdef SYS_getcwd
+        SYS_getcwd,
+#endif
+#ifdef SYS_chdir
+        SYS_chdir,
+#endif
+#ifdef SYS_fchdir
+        SYS_fchdir,
+#endif
+#ifdef SYS_umask
+        SYS_umask,
+#endif
+#ifdef SYS_mkdir
+        SYS_mkdir,
+#endif
+#ifdef SYS_mkdirat
+        SYS_mkdirat,
+#endif
+#ifdef SYS_unlink
+        SYS_unlink,
+#endif
+#ifdef SYS_unlinkat
+        SYS_unlinkat,
+#endif
+#ifdef SYS_rmdir
+        SYS_rmdir,
+#endif
+#ifdef SYS_rename
+        SYS_rename,
+#endif
+#ifdef SYS_renameat
+        SYS_renameat,
+#endif
+#ifdef SYS_renameat2
+        SYS_renameat2,
+#endif
+#ifdef SYS_link
+        SYS_link,
+#endif
+#ifdef SYS_linkat
+        SYS_linkat,
+#endif
+#ifdef SYS_symlink
+        SYS_symlink,
+#endif
+#ifdef SYS_symlinkat
+        SYS_symlinkat,
+#endif
+#ifdef SYS_chmod
+        SYS_chmod,
+#endif
+#ifdef SYS_fchmod
+        SYS_fchmod,
+#endif
+#ifdef SYS_fchmodat
+        SYS_fchmodat,
+#endif
+#ifdef SYS_fchmodat2
+        SYS_fchmodat2,
+#endif
+#ifdef SYS_chown
+        SYS_chown,
+#endif
+#ifdef SYS_lchown
+        SYS_lchown,
+#endif
+#ifdef SYS_fchown
+        SYS_fchown,
+#endif
+#ifdef SYS_fchownat
+        SYS_fchownat,
+#endif
+#ifdef SYS_utimensat
+        SYS_utimensat,
+#endif
+#ifdef SYS_mknod
+        SYS_mknod,
+#endif
+#ifdef SYS_mknodat
+        SYS_mknodat,
+#endif
+#ifdef SYS_getxattr
+        SYS_getxattr,
+#endif
+#ifdef SYS_lgetxattr
+        SYS_lgetxattr,
+#endif
+#ifdef SYS_fgetxattr
+        SYS_fgetxattr,
+#endif
+#ifdef SYS_setxattr
+        SYS_setxattr,
+#endif
+#ifdef SYS_lsetxattr
+        SYS_lsetxattr,
+#endif
+#ifdef SYS_fsetxattr
+        SYS_fsetxattr,
+#endif
+#ifdef SYS_listxattr
+        SYS_listxattr,
+#endif
+#ifdef SYS_llistxattr
+        SYS_llistxattr,
+#endif
+#ifdef SYS_flistxattr
+        SYS_flistxattr,
+#endif
+#ifdef SYS_removexattr
+        SYS_removexattr,
+#endif
+#ifdef SYS_lremovexattr
+        SYS_lremovexattr,
+#endif
+#ifdef SYS_fremovexattr
+        SYS_fremovexattr,
+#endif
+        // Linux 5.13+ Landlock LSM (444..446) and 6.13+ unified *xattrat (463..466)
+        444, 445, 446,
+        463, 464, 465, 466,
+        // Events, pipes, timers, time, random, info
+#ifdef SYS_pipe
+        SYS_pipe,
+#endif
+#ifdef SYS_pipe2
+        SYS_pipe2,
+#endif
+#ifdef SYS_eventfd
+        SYS_eventfd,
+#endif
+#ifdef SYS_eventfd2
+        SYS_eventfd2,
+#endif
+#ifdef SYS_epoll_create
+        SYS_epoll_create,
+#endif
+#ifdef SYS_epoll_create1
+        SYS_epoll_create1,
+#endif
+#ifdef SYS_epoll_ctl
+        SYS_epoll_ctl,
+#endif
+#ifdef SYS_epoll_wait
+        SYS_epoll_wait,
+#endif
+#ifdef SYS_epoll_pwait
+        SYS_epoll_pwait,
+#endif
+#ifdef SYS_epoll_pwait2
+        SYS_epoll_pwait2,
+#endif
+#ifdef SYS_poll
+        SYS_poll,
+#endif
+#ifdef SYS_ppoll
+        SYS_ppoll,
+#endif
+#ifdef SYS_select
+        SYS_select,
+#endif
+#ifdef SYS_pselect6
+        SYS_pselect6,
+#endif
+#ifdef SYS_timerfd_create
+        SYS_timerfd_create,
+#endif
+#ifdef SYS_timerfd_settime
+        SYS_timerfd_settime,
+#endif
+#ifdef SYS_timerfd_gettime
+        SYS_timerfd_gettime,
+#endif
+#ifdef SYS_signalfd4
+        SYS_signalfd4,
+#endif
+#ifdef SYS_inotify_init1
+        SYS_inotify_init1,
+#endif
+#ifdef SYS_inotify_add_watch
+        SYS_inotify_add_watch,
+#endif
+#ifdef SYS_inotify_rm_watch
+        SYS_inotify_rm_watch,
+#endif
+#ifdef SYS_setitimer
+        SYS_setitimer,
+#endif
+#ifdef SYS_getitimer
+        SYS_getitimer,
+#endif
+#ifdef SYS_alarm
+        SYS_alarm,
+#endif
+#ifdef SYS_clock_gettime
+        SYS_clock_gettime,
+#endif
+#ifdef SYS_clock_getres
+        SYS_clock_getres,
+#endif
+#ifdef SYS_clock_nanosleep
+        SYS_clock_nanosleep,
+#endif
+#ifdef SYS_nanosleep
+        SYS_nanosleep,
+#endif
+#ifdef SYS_pause
+        SYS_pause,
+#endif
+#ifdef SYS_gettimeofday
+        SYS_gettimeofday,
+#endif
+#ifdef SYS_time
+        SYS_time,
+#endif
+#ifdef SYS_getrandom
+        SYS_getrandom,
+#endif
+#ifdef SYS_uname
+        SYS_uname,
+#endif
+#ifdef SYS_sysinfo
+        SYS_sysinfo,
+#endif
+        // Networking & sockets
+#ifdef SYS_socket
+        SYS_socket,
+#endif
+#ifdef SYS_socketpair
+        SYS_socketpair,
+#endif
+#ifdef SYS_bind
+        SYS_bind,
+#endif
+#ifdef SYS_listen
+        SYS_listen,
+#endif
+#ifdef SYS_accept
+        SYS_accept,
+#endif
+#ifdef SYS_accept4
+        SYS_accept4,
+#endif
+#ifdef SYS_connect
+        SYS_connect,
+#endif
+#ifdef SYS_getsockname
+        SYS_getsockname,
+#endif
+#ifdef SYS_getpeername
+        SYS_getpeername,
+#endif
+#ifdef SYS_sendto
+        SYS_sendto,
+#endif
+#ifdef SYS_recvfrom
+        SYS_recvfrom,
+#endif
+#ifdef SYS_sendmsg
+        SYS_sendmsg,
+#endif
+#ifdef SYS_recvmsg
+        SYS_recvmsg,
+#endif
+#ifdef SYS_sendmmsg
+        SYS_sendmmsg,
+#endif
+#ifdef SYS_recvmmsg
+        SYS_recvmmsg,
+#endif
+#ifdef SYS_shutdown
+        SYS_shutdown,
+#endif
+#ifdef SYS_setsockopt
+        SYS_setsockopt,
+#endif
+#ifdef SYS_getsockopt
+        SYS_getsockopt,
 #endif
     };
-    enum { MAX_FILTER = 96 };
+    size_t allowed_count = sizeof(allowed) / sizeof(allowed[0]);
+    // Sort and deduplicate `allowed` for binary-search BPF emission.
+    for (size_t i = 1; i < allowed_count; ++i) {
+        uint32_t v = allowed[i];
+        size_t j = i;
+        while (j > 0 && allowed[j - 1] > v) {
+            allowed[j] = allowed[j - 1];
+            --j;
+        }
+        allowed[j] = v;
+    }
+    SyscallRange ranges[256];
+    size_t rcount = 0;
+    for (size_t i = 0; i < allowed_count; ++i) {
+        if (rcount && allowed[i] <= ranges[rcount - 1].hi + 1) {
+            if (allowed[i] > ranges[rcount - 1].hi) ranges[rcount - 1].hi = allowed[i];
+        } else {
+            ranges[rcount++] = (SyscallRange){allowed[i], allowed[i]};
+        }
+    }
+
+    enum { MAX_FILTER = 512 };
     struct sock_filter filter[MAX_FILTER];
     size_t n = 0;
 
@@ -198,7 +759,7 @@ int linux_syscall_filter_install(void) {
     filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, __X32_SYSCALL_BIT, 0, 1);
     filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
     // 2. Optional (--debug shadow-hybrid): trap any syscall executed below MM_ARENA_END
-    // (guest native pages) as SIGSYS before applying the host-domain denylist.
+    // (guest native pages) as SIGSYS before applying the host-domain allowlist.
     if (debug_option("shadow-hybrid")) {
         filter[n++] =
             (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer) + 4);
@@ -206,16 +767,17 @@ int linux_syscall_filter_install(void) {
         filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
     }
 #endif
-    // 3. Host-domain denylist: load nr once and jump to the shared KILL instruction on match.
-    const size_t denied_count = sizeof(denied_host_syscalls) / sizeof(denied_host_syscalls[0]);
+    // 3. Host-domain binary-search allowlist (default KILL). Return ENOSYS for clone3 so glibc
+    // builds (CC=cc) cleanly fall back to clone without allowing clone3.
     filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
-    for (size_t i = 0; i < denied_count; ++i) {
-        // Jump over remaining comparisons + the ALLOW instruction to reach KILL.
-        unsigned char jt = (unsigned char)(denied_count - i);
-        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, denied_host_syscalls[i], jt, 0);
+#ifdef SYS_clone3
+    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone3, 0, 1);
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS);
+#endif
+    if (emit_allow_bst(filter, MAX_FILTER, &n, ranges, 0, rcount - 1)) {
+        errno = EOVERFLOW;
+        return -1;
     }
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
 
     struct sock_fprog program = {.len = (unsigned short)n, .filter = filter};
     // Without CAP_SYS_ADMIN a filter needs no_new_privs, which changes nothing for the worker: it
