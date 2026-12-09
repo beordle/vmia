@@ -27,13 +27,29 @@ if [ -z "$QEMU_ESP32" ] || [ ! -x "$QEMU_ESP32" ]; then
 fi
 
 PACK=${ALPINE_PACK:-/tmp/vmia-web-demo/web/rootfs.pack}
-if [ ! -f "$PACK" ] && [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
-    PACK=/tmp/vmia-esp32-alpine.pack
-    python3 "$REPO/runtime/tools/pack_rootfs.py" "$VMIA_TEST_ROOTFS" "$PACK" >/dev/null
-fi
-if [ ! -f "$PACK" ]; then
-    echo "run_esp32_qemu: missing rootfs pack ($PACK); set ALPINE_PACK or VMIA_TEST_ROOTFS" >&2
-    exit 1
+# ESP32-S3 rootfs partition in partitions.csv is 10 MiB (0xA00000); if the supplied pack is
+# missing or exceeds 10 MiB (e.g. moon's full matrix pack with GLES/GUI demos), build a slim
+# Alpine minirootfs pack (~8 MiB) from cache.
+PACK_SIZE=0
+[ -f "$PACK" ] && PACK_SIZE=$(wc -c <"$PACK" | tr -d ' ')
+if [ ! -f "$PACK" ] || [ "$PACK_SIZE" -gt 10485760 ]; then
+    CACHE=${VMIA_QEMU_CACHE:-"$HOME/.cache/vmia-qemu"}
+    mkdir -p "$CACHE"
+    SLIM_PACK="$CACHE/alpine-esp32-3.21.3.pack"
+    if [ ! -f "$SLIM_PACK" ]; then
+        ALPINE_TGZ="$CACHE/alpine-minirootfs-3.21.3-x86_64.tar.gz"
+        if [ ! -f "$ALPINE_TGZ" ]; then
+            curl -fsSL -o "$ALPINE_TGZ.tmp" \
+                "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz"
+            mv "$ALPINE_TGZ.tmp" "$ALPINE_TGZ"
+        fi
+        SLIM_DIR=$(mktemp -d /tmp/vmia-esp32-slim.XXXXXX)
+        tar -xzf "$ALPINE_TGZ" -C "$SLIM_DIR"
+        PYTHONPATH="$REPO/runtime/tools" python3 -c "from pathlib import Path; from pack_rootfs import pack_rootfs; pack_rootfs(Path('$SLIM_DIR'), Path('$SLIM_PACK.tmp').resolve(), ('.',))" >/dev/null
+        mv "$SLIM_PACK.tmp" "$SLIM_PACK"
+        rm -rf "$SLIM_DIR"
+    fi
+    PACK="$SLIM_PACK"
 fi
 
 BUILD_DIR=${ESP32_BUILD:-/tmp/vmia-esp32-qemu-build}
