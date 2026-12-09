@@ -308,7 +308,16 @@ static int walk(KernelIndexFs *fs, IndexDir *start, const char *path, int nofoll
             *out = (Found){.entry = entry, .parent = here};
             continue;
         }
-        int absolute = kernel_walk_follow(&steps, entry->target, entry->target_length);
+        char target_buf[KERNEL_PATH_MAX];
+        const char *target = entry->target;
+        size_t target_length = entry->target_length;
+        if (!target && fs->source->readlink) {
+            int64_t got = fs->source->readlink(fs->object, entry->cookie, target_buf, sizeof(target_buf));
+            if (got < 0) return (int)got;
+            target = target_buf;
+            target_length = (size_t)got;
+        }
+        int absolute = kernel_walk_follow(&steps, target, target_length);
         if (absolute < 0) return absolute;
         IndexDir *from = absolute ? fs->root : here;
         *out = (Found){.entry = from->self, .parent = from->parent};
@@ -513,7 +522,11 @@ static int64_t indexfs_readlink(void *instance, KernelFsNode node, const char *p
     int error = walk(fs, node_dir(fs, node), path, 1, &found);
     if (error) return error;
     const IndexEntry *entry = found.entry;
-    if (!entry->target) return -LINUX_EINVAL;
+    if (!entry->target) {
+        if (is_type(entry->status.mode, MODE_LINK) && fs->source->readlink)
+            return fs->source->readlink(fs->object, entry->cookie, out, cap);
+        return -LINUX_EINVAL;
+    }
     size_t length = entry->target_length < cap ? entry->target_length : cap;
     memcpy(out, entry->target, length);
     return (int64_t)length;
