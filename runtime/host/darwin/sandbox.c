@@ -72,22 +72,19 @@ int host_sandbox_enter(const HostSandboxPolicy *policy) {
                       "(allow file-read* (literal \"/dev/null\") (literal \"/dev/urandom\") (literal \"/dev/random\"))\n"
                       "(allow file-write* (literal \"/dev/null\"))\n"
                       "(allow file-read* (subpath \"/System/Library\") (subpath \"/usr/lib\") (subpath \"/Library/Apple\"))\n"
-                      "(allow file-ioctl)\n"
-                      "(allow ipc-posix-shm*)\n");
+                      "(allow file-ioctl)\n");
     if (policy->allow_hypervisor) {
+        // Restrict IOKit strictly to AppleHVClient; do NOT grant broad mach-lookup (which would
+        // expose Keychain, Pasteboard, and LaunchServices to a compromised worker).
         err |= append_str(&profile, &len, &cap,
-                          "(allow mach-lookup)\n"
-                          "(allow iokit-open)\n");
+                          "(allow iokit-open (iokit-user-client-class \"AppleHVClient\"))\n");
     }
     if (policy->allow_network) {
+        // Allow IP networking only (not arbitrary host AF_UNIX sockets such as ssh-agent/docker.sock).
         err |= append_str(&profile, &len, &cap,
-                          "(allow network*)\n");
-    } else {
-        // Still allow local Unix domain sockets for launcher/broker IPC.
-        err |= append_str(&profile, &len, &cap,
-                          "(allow network-outbound (local unix))\n"
-                          "(allow network-inbound (local unix))\n"
-                          "(allow network-bind (local unix))\n");
+                          "(allow network-outbound (remote ip))\n"
+                          "(allow network-inbound (local ip))\n"
+                          "(allow network-bind (local ip))\n");
     }
     for (size_t i = 0; !err && i < policy->read_count; ++i)
         err |= append_escaped_path_rule(&profile, &len, &cap, "file-read*", policy->read_paths[i]);

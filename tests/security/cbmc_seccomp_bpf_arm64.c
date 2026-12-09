@@ -281,11 +281,7 @@ static uint32_t run_bpf_vm(const struct sock_filter *prog, size_t len, const str
 }
 
 static const SyscallRange ARM64_CAGE_RANGES[] = {
-    {NR_fsetxattr, NR_fsetxattr},           // 7
-    {NR_fgetxattr, NR_fgetxattr},           // 10
-    {NR_flistxattr, NR_flistxattr},         // 13
-    {NR_fremovexattr, NR_fremovexattr},     // 16
-    {NR_eventfd2, NR_fcntl},                // 19..25
+    {NR_eventfd2, NR_fcntl},                // 19..25 (EXCLUDES f*xattr!)
     {NR_ioctl, NR_ioctl},                   // 29
     {NR_flock, NR_flock},                   // 32 (EXCLUDES unlinkat=35, mount=40!)
     {NR_fstatfs, NR_fstatfs},               // 44

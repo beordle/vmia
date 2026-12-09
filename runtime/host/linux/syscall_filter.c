@@ -1117,18 +1117,6 @@ int linux_syscall_filter_install_worker_cage(void) {
 #ifdef SYS_fchown
         SYS_fchown,
 #endif
-#ifdef SYS_fgetxattr
-        SYS_fgetxattr,
-#endif
-#ifdef SYS_fsetxattr
-        SYS_fsetxattr,
-#endif
-#ifdef SYS_flistxattr
-        SYS_flistxattr,
-#endif
-#ifdef SYS_fremovexattr
-        SYS_fremovexattr,
-#endif
 #ifdef SYS_umask
         SYS_umask,
 #endif
