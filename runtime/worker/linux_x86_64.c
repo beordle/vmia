@@ -2584,6 +2584,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
                 kernel_snapshot_finish_session_tmpfs(restore.files);
                 posix_snapshot_release_shared_files(inst);
                 kernel_snapshot_restore_release(&restore);
+                linux_reaper_watch(&worker.process_host);
                 snapshot_coord_restore_leader_go(coord);
             }
         } else {
@@ -2616,23 +2617,17 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
     snapshot_session_source_release(sess_src);
     free(sess_src);
 
-    if (is_tcp) {
-        SnapshotPostCopySource *pc_src = calloc(1, sizeof(*pc_src));
-        char pc_err[256] = {0};
-        if (!pc_src || posix_postcopy_connect_tcp(path, &self->lazy_source, pc_src, pc_err, sizeof(pc_err)) < 0) {
-            fprintf(stderr, "vmia: %s\n", pc_err[0] ? pc_err : "cannot connect to postcopy server");
-            _exit(EXIT_WORKER_FAILURE);
-        }
-        self->lazy_is_http = 0;
-        is_session = snapshot_session_read_source(&self->lazy_source, sess_src);
-    } else if (is_http) {
+    if (is_tcp || is_http) {
         if (lazy_mode) {
             if (linux_snapshot_lazy_host_init(&self->lazy_host, &self->space.memory, &self->lazy_ops))
-                fail("cannot initialize lazy HTTP snapshot restore");
+                fail("cannot initialize lazy snapshot restore");
             snapshot_lazy_init(&self->lazy, &self->space.memory, &self->lazy_source, &self->lazy_ops,
                                &self->lazy_host, 0);
-            snapshot_prefetch_sequential_init(&self->lazy_prefetch_state, UINT64_C(1) << 20, &self->lazy_prefetch);
-            snapshot_lazy_set_policies(&self->lazy, &self->lazy_prefetch, NULL);
+            if (is_http) {
+                (void)snapshot_lazy_set_primary_ref(&self->lazy, path, self->lazy_http.etag);
+                snapshot_prefetch_sequential_init(&self->lazy_prefetch_state, UINT64_C(1) << 20, &self->lazy_prefetch);
+                snapshot_lazy_set_policies(&self->lazy, &self->lazy_prefetch, NULL);
+            }
             restore.lazy = &self->lazy;
         }
         error = kernel_snapshot_restore_source(&restore, &self->lazy_source);
