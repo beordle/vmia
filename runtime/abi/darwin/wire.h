@@ -219,6 +219,13 @@ typedef struct {
     uint8_t deallocate, copy, pad, type;
     uint32_t size;
 } DarwinMachOolDescriptor;
+
+typedef struct {
+    uint64_t context;
+    uint16_t flags;
+    uint8_t disposition, type;
+    uint32_t name;
+} DarwinMachGuardedPortDescriptor;
 #pragma pack(pop)
 
 _Static_assert(sizeof(DarwinMachPortDescriptor) == 12, "Darwin Mach port descriptor");
