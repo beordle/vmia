@@ -21,6 +21,7 @@
 #include "../abi/guest_abi.h"
 #include "../engine/shadow/gdb_rsp.h"
 #include "host/posix/errno_map.h"
+#include "host/posix/host_file.h"
 #include "core/instance/launch.h"
 #include "core/util/debug_options.h"
 #include "engine/shadow/x86_64.h"
@@ -636,6 +637,7 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
         SnapshotSource member_src = {.size = span.size, .read = darwin_sub_source_read, .context = &sub};
         darwin_guest_checkpoint_restore(&restore);
         restore.session = &sess_src->session;
+        restore.share_file = posix_snapshot_share_file;
         restore.required_pid = (int32_t)span.pid;
         restore.source_base = span.offset;
         error = kernel_snapshot_restore_source(&restore, &member_src);
@@ -662,6 +664,7 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
                 snprintf(restore.message, sizeof(restore.message), "a peer member failed to restore");
             } else {
                 kernel_snapshot_finish_session_tmpfs(restore.files);
+                posix_snapshot_release_shared_files(inst);
                 kernel_snapshot_restore_release(&restore);
                 atomic_store_explicit(&coord->restore_go, 1, memory_order_release);
             }

@@ -5,6 +5,7 @@
 #include "host_abilities.h"
 #include "process.h"
 #include "host/posix/errno_map.h"
+#include "host/posix/host_file.h"
 #include "core/event/shared_pipe.h"
 #include "core/event/waiter.h"
 #include "core/event/wake.h"
@@ -44,16 +45,7 @@ static int write_image(void *opaque, const void *data, size_t size) {
 }
 
 static uint64_t darwin_description_key(const GuestFdResource *file) {
-    if (!file || !file->ops) return 0;
-    KernelObjectId id = {0};
-    if (kernel_tmpfs_share_file(file, NULL, 0, &id) > 0)
-        return ((uint64_t)id.generation << 32) | id.index;
-    if (kernel_shared_fifo_file_id(file, &id))
-        return ((uint64_t)id.generation << 32) | id.index;
-    uint64_t ident = 0;
-    if (file->ops->share && file->ops->share(file->metadata, 0, &id, &ident) > 0 && id.index)
-        return ((uint64_t)id.generation << 32) | id.index;
-    return 0;
+    return posix_snapshot_description_key(file);
 }
 
 static void coord_wait_step(Instance *inst, KernelWakeWatch *watch, KernelThreadBlocker *blocker, int64_t deadline_ns) {

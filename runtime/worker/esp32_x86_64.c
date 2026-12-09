@@ -96,6 +96,9 @@ struct Esp32Process {
     int exit_code;
     _Atomic uint64_t generation;
     uint64_t serial;
+    SnapshotLazy *peer_lazy;
+    WasmSnapshotLazyHost peer_lazy_host;
+    SnapshotLazyOps peer_lazy_ops;
 };
 
 static struct {
@@ -666,6 +669,12 @@ static Esp32Process *make_process(void) {
 }
 
 static void free_process(Esp32Process *self) {
+    if (self->peer_lazy) {
+        self->space.memory.lazy = NULL;
+        snapshot_lazy_destroy(self->peer_lazy);
+        free(self->peer_lazy);
+        self->peer_lazy = NULL;
+    }
     esp32_space_destroy(&self->space);
     kernel_program_release(&self->program);
     free(self);
@@ -830,6 +839,126 @@ static int esp32_restore_thread_cb(KernelSnapshotRestore *restore, const KernelS
     return 0;
 }
 
+typedef struct {
+    Esp32Process *leader;
+    int lazy;
+    Esp32Process *procs[SNAPSHOT_SESSION_LIMIT];
+    MmSpace spaces[SNAPSHOT_SESSION_LIMIT];
+    Esp32RestoreCtx ctxs[SNAPSHOT_SESSION_LIMIT];
+} Esp32SessionRestoreHost;
+
+static const KernelSnapshotFileKind esp32_host_kinds[] = {
+    {KERNEL_SNAPSHOT_FILE_HOST_STREAM, 0, esp32_stdio_snapshot_restore_cb, NULL},
+};
+
+static int esp32_prepare_member_cb(void *host, unsigned index, uint32_t pid, int is_leader,
+                                   const SnapshotSource *parent_source, uint64_t member_offset,
+                                   KernelSnapshotRestore *restore_out, char *err_msg, size_t err_cap) {
+    (void)pid;
+    (void)member_offset;
+    Esp32SessionRestoreHost *h = host;
+    Esp32Process *proc = is_leader ? h->leader : make_process();
+    if (!proc) {
+        snprintf(err_msg, err_cap, "no memory for restored peer process");
+        return -LINUX_ENOMEM;
+    }
+    if (!is_leader) {
+        guest_fd_table_init(&proc->files);
+        if (kernel_files_inherit(&h->leader->kernel_files, &proc->kernel_files, &proc->files, 0)) {
+            free_process(proc);
+            snprintf(err_msg, err_cap, "no memory for restored peer files");
+            return -LINUX_ENOMEM;
+        }
+    }
+    esp32_space_enable_64bit(&proc->space);
+
+    SnapshotLazy *lazy = NULL;
+    if (h->lazy) {
+        if (is_leader) {
+            wasm_snapshot_lazy_host_init(&worker.lazy_host, &proc->space.memory, &worker.lazy_ops);
+            snapshot_lazy_init(&worker.lazy, &proc->space.memory, parent_source, &worker.lazy_ops,
+                               &worker.lazy_host, 0);
+            snapshot_prefetch_sequential_init(&worker.lazy_prefetch_state, UINT64_C(64) << 10, &worker.lazy_prefetch);
+            snapshot_lazy_set_policies(&worker.lazy, &worker.lazy_prefetch, NULL);
+            worker.lazy_active = 1;
+            lazy = &worker.lazy;
+        } else {
+            SnapshotLazy *pl = calloc(1, sizeof(*pl));
+            if (!pl) {
+                kernel_process_fork_release(&proc->process, &proc->files, &proc->kernel_files);
+                free_process(proc);
+                snprintf(err_msg, err_cap, "no memory for peer lazy pager");
+                return -LINUX_ENOMEM;
+            }
+            wasm_snapshot_lazy_host_init(&proc->peer_lazy_host, &proc->space.memory, &proc->peer_lazy_ops);
+            snapshot_lazy_init(pl, &proc->space.memory, parent_source, &proc->peer_lazy_ops,
+                               &proc->peer_lazy_host, 0);
+            proc->peer_lazy = pl;
+            lazy = pl;
+        }
+    }
+
+    h->procs[index] = proc;
+    h->spaces[index] = esp32_space_view(&proc->space);
+    h->ctxs[index] = (Esp32RestoreCtx){.process = proc};
+    *restore_out = (KernelSnapshotRestore){
+        .process = &proc->process,
+        .files = &proc->kernel_files,
+        .memory = &h->spaces[index],
+        .proc = &worker.mounts.vfs.proc,
+        .host_cpu = &worker.cpu,
+        .translator = &x86_isa_translator,
+        .host_kinds = esp32_host_kinds,
+        .host_kind_count = 1,
+        .remap = "/,/tmp",
+        .thread = esp32_restore_thread_cb,
+        .host = &h->ctxs[index],
+        .lazy = lazy,
+        .head_read_cap = ESP32_SNAP_HEAD_CAP,
+    };
+    return 0;
+}
+
+static int esp32_finish_member_cb(void *host, unsigned index, uint32_t pid, int is_leader,
+                                  KernelSnapshotRestore *restore, char *err_msg, size_t err_cap) {
+    (void)pid;
+    Esp32SessionRestoreHost *h = host;
+    Esp32Process *proc = h->procs[index];
+    Esp32RestoreCtx *ctx = &h->ctxs[index];
+    if (!ctx->threads.count) {
+        snprintf(err_msg, err_cap, "snapshot member has no thread");
+        return -LINUX_EINVAL;
+    }
+    if (is_leader) {
+        worker.cpu = restore->cpu;
+        guest_isa_policy_init(&worker.isa, &worker.cpu, &worker.cpu, &x86_isa_translator);
+    }
+    proc->space.brk_start = restore->brk_start;
+    proc->space.brk = restore->brk;
+    kernel_signal_set_cpu(&proc->process, &worker.cpu);
+
+    for (size_t i = 0; i < ctx->threads.count; ++i) {
+        Esp32Thread *t = ctx->threads.threads[i].thread;
+        int dec_err = x86_cpu_state_restore(&t->s, &t->regs, t->xsave, &worker.env, &guest_abi_x86_64,
+                                            ctx->threads.threads[i].regs, ctx->threads.threads[i].regs_size,
+                                            t->s.fs_base, ctx->threads.threads[i].gs_base);
+        if (dec_err) {
+            kernel_snapshot_threads_release(&ctx->threads);
+            snprintf(err_msg, err_cap, "x86_cpu_state_restore failed (%d)", dec_err);
+            return dec_err;
+        }
+        proc->live_threads++;
+        kernel_task_link(&t->task);
+        kernel_sched_add(&worker.sched, &t->sched, &t->task);
+    }
+    kernel_snapshot_threads_release(&ctx->threads);
+    if (!is_leader) {
+        kernel_process_set_add(&worker.inprocess.set, &proc->process);
+        (void)kernel_ptable_set_host(worker.instance.instance.processes, proc->process.pid, HOST_PROCESS, 0);
+    }
+    return 0;
+}
+
 int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const char *snapshot_url, int lazy) {
     memset(&worker, 0, sizeof(worker));
     kernel_clock_set_offset_ns(0);
@@ -881,69 +1010,27 @@ int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const ch
     worker.mounts.vfs.proc.cpu_features = worker.cpu_features;
     if (wasm_stdio_open(&worker.stdio, &self->files)) return 125;
 
-    static const KernelSnapshotFileKind esp32_host_kinds[] = {
-        {KERNEL_SNAPSHOT_FILE_HOST_STREAM, 0, esp32_stdio_snapshot_restore_cb, NULL},
+    Esp32SessionRestoreHost *sh = calloc(1, sizeof(*sh));
+    if (!sh) return 125;
+    sh->leader = self;
+    sh->lazy = lazy;
+    char err_msg[256] = {0};
+    const KernelSnapshotSessionRestoreOps sops = {
+        .prepare_member = esp32_prepare_member_cb,
+        .finish_member = esp32_finish_member_cb,
     };
-    MmSpace mm = esp32_space_view(&self->space);
-    Esp32RestoreCtx ctx = {.process = self};
-    KernelSnapshotRestore restore = {
-        .process = &self->process,
-        .files = &self->kernel_files,
-        .memory = &mm,
-        .proc = &worker.mounts.vfs.proc,
-        .host_cpu = &worker.cpu,
-        .translator = &x86_isa_translator,
-        .host_kinds = esp32_host_kinds,
-        .host_kind_count = 1,
-        .remap = "/,/tmp",
-        .thread = esp32_restore_thread_cb,
-        .host = &ctx,
-        .head_read_cap = ESP32_SNAP_HEAD_CAP,
-    };
-    if (lazy) {
-        wasm_snapshot_lazy_host_init(&worker.lazy_host, &self->space.memory, &worker.lazy_ops);
-        snapshot_lazy_init(&worker.lazy, &self->space.memory, &worker.lazy_source, &worker.lazy_ops,
-                           &worker.lazy_host, 0);
-        snapshot_prefetch_sequential_init(&worker.lazy_prefetch_state, UINT64_C(64) << 10, &worker.lazy_prefetch);
-        snapshot_lazy_set_policies(&worker.lazy, &worker.lazy_prefetch, NULL);
-        worker.lazy_active = 1;
-        restore.lazy = &worker.lazy;
-    }
 
     int64_t t_init = host_clock_monotonic_ns();
-    int err = kernel_snapshot_restore_source(&restore, &worker.lazy_source);
-    if (err || !ctx.threads.count) {
-        fprintf(stderr, "vmia-esp32: restore failed (%d): %s\n", err, restore.message);
-        kernel_snapshot_threads_release(&ctx.threads);
-        kernel_snapshot_restore_release(&restore);
+    int err = kernel_snapshot_session_restore(&worker.lazy_source, &sops, sh, err_msg, sizeof(err_msg));
+    free(sh);
+    if (err) {
+        fprintf(stderr, "vmia-esp32: restore failed (%d): %s\n", err, err_msg[0] ? err_msg : "error");
         return 125;
     }
     int64_t t_restore = host_clock_monotonic_ns();
     uint64_t http_restore_ns = worker.lazy_http.read_ns;
     uint32_t http_restore_reqs = worker.lazy_http.range_requests;
     uint64_t http_restore_bytes = worker.lazy_http.bytes_read;
-    self->space.brk_start = restore.brk_start;
-    self->space.brk = restore.brk;
-    worker.cpu = restore.cpu;
-    guest_isa_policy_init(&worker.isa, &worker.cpu, &worker.cpu, &x86_isa_translator);
-
-    for (size_t i = 0; i < ctx.threads.count; ++i) {
-        Esp32Thread *t = ctx.threads.threads[i].thread;
-        int dec_err = x86_cpu_state_restore(&t->s, &t->regs, t->xsave, &worker.env, &guest_abi_x86_64,
-                                            ctx.threads.threads[i].regs, ctx.threads.threads[i].regs_size,
-                                            t->s.fs_base, ctx.threads.threads[i].gs_base);
-        if (dec_err) {
-            fprintf(stderr, "vmia-esp32: x86_cpu_state_restore failed (%d)\n", dec_err);
-            kernel_snapshot_threads_release(&ctx.threads);
-            kernel_snapshot_restore_release(&restore);
-            return 125;
-        }
-        self->live_threads++;
-        kernel_task_link(&t->task);
-        kernel_sched_add(&worker.sched, &t->sched, &t->task);
-    }
-    kernel_snapshot_threads_release(&ctx.threads);
-    kernel_snapshot_restore_release(&restore);
 
     int64_t t_run0 = host_clock_monotonic_ns();
     run_sched_loop();

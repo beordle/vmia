@@ -108,7 +108,8 @@ int darwin_worker_main(const WorkerStart *start) {
     // The first process of an instance with a name can be snapshotted: it has the gate and the
     // stream (snapshot_gate.h).
     int snapshots = fcntl(WORKER_CHECKPOINT_FD, F_GETFD) >= 0 && fcntl(WORKER_CHECKPOINT_CONTROL_FD, F_GETFD) >= 0;
-    if (restoring && fcntl(WORKER_RESTORE_FD, F_GETFD) < 0) return report("a restore needs its snapshot");
+    if (restoring && !start->restore_url && fcntl(WORKER_RESTORE_FD, F_GETFD) < 0)
+        return report("a restore needs its snapshot");
     if (start->insn_policy) return report("this worker takes no instruction policy yet");
     // A restored process is shown the CPU its snapshot recorded.
     if (!restoring) {

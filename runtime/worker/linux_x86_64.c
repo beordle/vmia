@@ -1782,16 +1782,7 @@ static void thread_state(void *host, KernelTask *task, KernelSnapshotThread *out
 }
 
 static uint64_t linux_description_key(const GuestFdResource *file) {
-    if (!file || !file->ops) return 0;
-    KernelObjectId id = {0};
-    if (kernel_tmpfs_share_file(file, NULL, 0, &id) > 0)
-        return ((uint64_t)id.generation << 32) | id.index;
-    if (kernel_shared_fifo_file_id(file, &id))
-        return ((uint64_t)id.generation << 32) | id.index;
-    uint64_t ident = 0;
-    if (file->ops->share && file->ops->share(file->metadata, 0, &id, &ident) > 0 && id.index)
-        return ((uint64_t)id.generation << 32) | id.index;
-    return 0;
+    return posix_snapshot_description_key(file);
 }
 
 static void linux_coord_wait_step(Instance *inst, KernelWakeWatch *watch, KernelThreadBlocker *blocker,
@@ -2477,6 +2468,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, X86InsnPolic
         LinuxSubSource sub = {.parent = &self->lazy_source, .base = span.offset, .size = span.size};
         SnapshotSource member_src = {.size = span.size, .read = linux_sub_source_read, .context = &sub};
         restore.session = &sess_src->session;
+        restore.share_file = posix_snapshot_share_file;
         restore.required_pid = (int32_t)span.pid;
         restore.source_base = span.offset;
         error = kernel_snapshot_restore_source(&restore, &member_src);
@@ -2506,6 +2498,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, X86InsnPolic
                                              "a peer member failed to restore");
             } else {
                 kernel_snapshot_finish_session_tmpfs(restore.files);
+                posix_snapshot_release_shared_files(inst);
                 kernel_snapshot_restore_release(&restore);
                 atomic_store_explicit(&coord->restore_go, 1, memory_order_release);
             }
