@@ -27,9 +27,10 @@ int linux_syscall_filter_install(void);
 int linux_syscall_filter_install_worker_cage(void);
 
 // Stacks a 0-IPC BPF rule for Linux 5.13+ workers (where Landlock handles filesystem confinement):
-// blocks broker-only syscalls (pidfd_getfd/pidfd_send_signal/tkill/seccomp/sync), restricts
-// kill/tgkill/rt_tgsigqueueinfo to POSIX-Ign signals (0/17/28), and optionally denies AF_INET/6.
-int linux_syscall_filter_harden_landlock_worker(int deny_inet);
+// kills broker-only/socket/xattr syscalls (SYS_socket, pidfd_getfd, pidfd_send_signal, tkill,
+// seccomp, sync, fsetxattr, fremovexattr, fchown) and restricts kill/tgkill/rt_tgsigqueueinfo
+// to POSIX-Ign signals (0/17/28). Socket creation is routed uniformly through BIO_SOCKET.
+int linux_syscall_filter_harden_landlock_worker(void);
 
 // Returns 1 if Landlock LSM ruleset was successfully enforced by host_sandbox_enter().
 int linux_sandbox_landlock_active(void);

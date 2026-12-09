@@ -2636,11 +2636,12 @@ static void enter_worker_cage(const RunSpec *spec, int restore) {
         debug_option("no-seccomp"))
         return;
     // Linux 5.13+ with Landlock LSM active: the kernel enforces directory confinement directly
-    // (0 IPC for filesystem ops). Still stack worker hardening (kill pidfd_getfd/tkill/seccomp,
-    // restrict kill/tgkill to POSIX-Ign signals, and enforce --egress deny in BPF).
+    // (0 IPC for filesystem ops). Route socket() and fchmod() uniformly through broker and stack
+    // worker hardening (kills SYS_socket, SYS_fchmod, SYS_mlock, pidfd_getfd, tkill, seccomp, etc.).
     if (linux_sandbox_landlock_active()) {
-        int deny_inet = spec->egress && strcmp(spec->egress, "deny") == 0;
-        if (linux_syscall_filter_harden_landlock_worker(deny_inet))
+        posix_host_net_set_socket_broker(linux_broker_socket);
+        host_file_set_fchmod_broker(linux_broker_fchmod);
+        if (linux_syscall_filter_harden_landlock_worker())
             fail("cannot install Landlock worker filter (--debug no-seccomp or --unsafe runs without it)");
         return;
     }
