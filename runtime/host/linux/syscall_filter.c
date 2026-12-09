@@ -9,6 +9,7 @@
 
 #include "syscall_filter.h"
 
+#include "core/mm/mm.h"
 #include "core/util/debug_options.h"
 
 #if !defined(__aarch64__)
@@ -70,10 +71,23 @@ int linux_syscall_filter_install(void) {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
         BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, __X32_SYSCALL_BIT, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        // Optional (--debug shadow-hybrid): trap any syscall executed below MM_ARENA_END
+        // (guest native pages) as SIGSYS; allow vmia worker & shadow banks above MM_ARENA_END.
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer) + 4),
+        BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, (uint32_t)(MM_ARENA_END >> 32), 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
 #endif
     };
-    struct sock_fprog program = {.len = sizeof(filter) / sizeof(filter[0]), .filter = filter};
+    size_t count = sizeof(filter) / sizeof(filter[0]);
+#if !defined(__aarch64__)
+    if (!debug_option("shadow-hybrid")) {
+        // Without shadow-hybrid, keep the original allow-all-x86_64-syscalls tail.
+        filter[count - 4] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+        count -= 3;
+    }
+#endif
+    struct sock_fprog program = {.len = (unsigned short)count, .filter = filter};
     // Without CAP_SYS_ADMIN a filter needs no_new_privs, which changes nothing for the worker: it
     // never executes a host program (a guest execve replaces the guest program in this worker).
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) return -1;

@@ -42,7 +42,8 @@ static int uffd_prot_from_guest(unsigned perms) {
     int prot = PROT_NONE;
     if (perms & GUEST_READ) prot |= PROT_READ;
     if (perms & GUEST_WRITE) prot |= PROT_WRITE;
-    if (perms & GUEST_EXEC) prot |= PROT_EXEC;
+    // Guest memory is never host-executable by default (host/linux/memory.c);
+    // --debug shadow-hybrid grants PROT_EXEC only after baseline scanning.
     return prot;
 }
 

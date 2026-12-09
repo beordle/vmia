@@ -656,6 +656,7 @@ const DebugOptionInfo linux_shadow_debug_options[] = {
     {"no-translation-cache", NULL, "take and keep no translations between instances"},
     {"translation-cache-limit", "BYTES", "the most one program's kept translations may take"},
     {"window-variant", "gs|slot|reg", "with a linear --debug window: how translated code finds its base"},
+    {"shadow-hybrid", NULL, "experimental: run baseline-clean pages natively via 3-insn seccomp-bpf + NX fallback"},
     {NULL, NULL, NULL},
 };
 
@@ -807,6 +808,12 @@ static int protect_page(void *context, uint64_t page, int writable) {
     return mprotect(host, PAGE_BYTES, PROT_READ | (writable ? PROT_WRITE : 0)) ? -1 : 0;
 }
 
+static int protect_exec(void *context, uint64_t page, int executable) {
+    const LinuxEngineSpace *space = context;
+    void *host = (void *)guest_window_host(&space->space->window.view, page);
+    return mprotect(host, PAGE_BYTES, PROT_READ | (executable ? PROT_EXEC : 0)) ? -1 : 0;
+}
+
 // The view of guest memory the engine replays stores to watched pages through
 // (X86ShadowHost.write_guest): /proc/self/mem, whose writes reach pages this process mapped
 // read-only (the kernel's FOLL_FORCE), without a protection change. Opened again in a forked
@@ -910,6 +917,21 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
             return;
     }
     if (signal == SIGSEGV && info->si_code == SEGV_ACCERR) {
+        // Experimental (--debug shadow-hybrid): instruction fetch on an NX guest shadow page
+        // from native code (PF_INSTR = 0x10). Enter the shadow translation directly.
+        const ucontext_t *uc = context;
+        uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+        uintptr_t faddr = (uintptr_t)info->si_addr;
+        if ((uc->uc_mcontext.gregs[REG_ERR] & 0x10) && rip < MM_ARENA_END && faddr - rip < 16) {
+            X86ThreadState *own = thread_state(linux_thread_current());
+            LinuxEngineSpace *eng = own ? (LinuxEngineSpace *)((ShadowThread *)own)->space : NULL;
+            uint64_t rsp = (uint64_t)uc->uc_mcontext.gregs[REG_RSP];
+            uintptr_t pc = eng ? x86_shadow_hybrid_enter(eng->shadow, own, (uint64_t)rip, (uint64_t)faddr, rsp) : 0;
+            if (pc) {
+                ((ucontext_t *)context)->uc_mcontext.gregs[REG_RIP] = (greg_t)pc;
+                return;
+            }
+        }
         // A write watch: the engine did the store (the thread goes on after it), or the write is
         // retried on a writable page.
         GuestContext regs;
@@ -971,6 +993,24 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
     sigemptyset(&action.sa_mask);
     sigaction(signal, &action, NULL);
     raise(signal);
+}
+
+static void on_sigsys(int signal, siginfo_t *info, void *context) {
+    (void)signal;
+    (void)info;
+    X86ThreadState *state = thread_state(linux_thread_current());
+    if (state) {
+        GuestContext regs;
+        host_registers(&regs, context);
+        if (x86_shadow_catch_syscall(state, &regs)) {
+            set_host_registers(context, &regs);
+            return;
+        }
+    }
+    struct sigaction action = {.sa_handler = SIG_DFL};
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGSYS, &action, NULL);
+    raise(SIGSYS);
 }
 
 // The thread's guest registers as a GuestContext for the worker, and back from it.
@@ -1126,6 +1166,8 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
         .commit_code = commit_code,
         .writable_code = writable_code,
         .protect_page = protect_page,
+        .protect_exec = debug_option("shadow-hybrid") && !guest_window_active(&space->window.view) ? protect_exec : NULL,
+        .hybrid_arena_end = MM_ARENA_END,
         .write_guest = engine.write_guest ? write_guest : NULL,
         .fault = fault,
         .safe_point = engine.safe_point ? safe_point : NULL,
@@ -1178,6 +1220,12 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
     const int caught[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP};
     for (size_t i = 0; i < sizeof(caught) / sizeof(caught[0]); ++i)
         if (sigaction(caught[i], &action, NULL)) return "cannot install the engine's signal handlers";
+    if (debug_option("shadow-hybrid")) {
+        struct sigaction sys_action = {.sa_sigaction = on_sigsys, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+        sigemptyset(&sys_action.sa_mask);
+        sigaddset(&sys_action.sa_mask, LINUX_KICK_SIGNAL);
+        if (sigaction(SIGSYS, &sys_action, NULL)) return "cannot install the hybrid SIGSYS handler";
+    }
     return NULL;
 }
 
