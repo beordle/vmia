@@ -231,6 +231,6 @@ HTTP Range 只能一次拉取文件里**物理连续**的字节。如果热页�
   - `core/snapshot/session_format.c` 提供宿主无关的 `kernel_snapshot_session_save()`、`kernel_snapshot_session_restore()` 与 `snapshot_session_read_source()`（流式跳过成员页载荷，原生支持多进程 `--lazy` 按需缺页）；
   - `core/snapshot/session_coord.h` 提供放入 `KernelInstanceShared` 的无指针多宿主进程协同状态机 `KernelSnapshotCoord`（冻结 / 采集 / commit-abort / 恢复 barrier），并通过 `Instance.hold_handle`/`fetch_handle` 传递成员镜像，无需额外自定义 IPC；
   - `core/event/shared_pipe.c` 与 `core/tty/pty.c` 在多宿主进程恢复时直接通过 `KernelInstanceShared` 的 `inode` / PTY 槽号重连跨进程管道与 PTY；
-  - `worker/wasm_x86_64.c`（单宿主多进程）、`host/darwin/` + `worker/darwin_x86_64.c`（多宿主进程）与 `worker/linux_x86_64.c`（多宿主进程 + `--lazy` UFFD）全部接入同一模型；
+  - **全宿主基线统一**：`worker/wasm_x86_64.c`、`worker/esp32_x86_64.c`、`host/darwin/` + `worker/darwin_{x86_64,aarch64}.c`、`worker/linux_x86_64.c`（含多宿主进程与 `--debug window` 单宿主多进程）以及 `host/win32/`（接入 `win32_snapshot_lazy`、`snapshot_source_http_init` 与 `snapshot_session_read_source`）全部对齐到 **LZ4 64 KiB 压缩 + 多进程 `SNAPSHOT_SESSION` + `--lazy` 按需缺页 + HTTP/COS URL + PTY / parked 相对超时保留** 同一基线；
   - 自动化回归脚本 `tests/snapshot-lazy/run_multiprocess.sh` 固化 6 组端到端用例（Wasm `sh+sleep4`、`4 进程 pipe 管道`、`-t PTY 前台子进程`、Rosetta 2 进程 -> Rosetta、Rosetta 2 进程 -> Wasm、Wasm 2 进程 -> Rosetta 全部 `--lazy` PASS），并在真实 Chromium 浏览器（`http://127.0.0.1:8090/?restore=/cos/live-mp.snap`）验证 Rosetta 2 进程快照热迁移恢复输出 `ROSETTA_MP_DONE`（`status 0`）。
-- **剩余已知快照限制**：AF_UNIX / FUSE 不支持快照；Linux（含多进程 `KernelSnapshotCoord` + UFFD）与 Win64 / ESP32 为交叉编译验证（未在本机实跑）。
+- **剩余已知快照限制**：AF_UNIX / FUSE 不支持快照；Linux / Win64 / ESP32 为交叉编译验证（未在本机实跑）。
