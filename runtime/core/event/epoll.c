@@ -319,6 +319,42 @@ static void event_source_notify(KernelEvent *event, uint32_t direction) {
     events_unlock(event->instance);
 }
 
+void kernel_shared_epoll_socket_local(Instance *instance, KernelObjectId target, uint32_t ref) {
+    if (!instance || !instance->events || !kernel_object_valid(target) || !ref) return;
+    KernelSharedEvents *events = instance->events;
+    KernelHostReady *ready = &events->host_ready[target.index];
+    if (ready->generation != target.generation || !ready->watchers) return;
+    uint32_t generation, endpoint = kernel_unix_ref_endpoint(ref, &generation);
+    if (endpoint >= KERNEL_UNIX_ENDPOINTS) return;
+    events_lock(instance);
+    if (ready->generation == target.generation && ready->watchers) {
+        KernelEpollTargetSource *host_src = &events->host_sources[target.index];
+        if (host_src->generation == target.generation) {
+            KernelEpollSourceList *dst = target_list(&events->unix_sources[endpoint], generation);
+            uint32_t index = host_src->watchers.head;
+            while (index) {
+                KernelSharedEpollWatch *watch = &events->watches[index - 1];
+                uint32_t next = watch->source_next;
+                unlink_source(events, watch);
+                if (ready->watchers) --ready->watchers;
+                watch->target_kind = KERNEL_EPOLL_UNIX;
+                watch->target = (KernelObjectId){.index = ref};
+                watch->source = (KernelObjectId){.index = endpoint, .generation = generation};
+                watch->source_next = 0;
+                watch->source_prev = dst->tail;
+                if (dst->tail) events->watches[dst->tail - 1].source_next = index;
+                else atomic_store_explicit(&dst->head, index, memory_order_relaxed);
+                dst->tail = index;
+                watch->linked = 1;
+                if (kernel_object_valid(watch->epoll))
+                    wake_epoll(instance, &events->records[watch->epoll.index], 0);
+                index = next;
+            }
+        }
+    }
+    events_unlock(instance);
+}
+
 void kernel_shared_epoll_unix_changed(Instance *instance, uint32_t endpoint, uint32_t events) {
     if (!instance || !instance->events || endpoint >= KERNEL_UNIX_ENDPOINTS) return;
     KernelEpollTargetSource *source = &instance->events->unix_sources[endpoint];

@@ -576,6 +576,29 @@ tasks:
       - 'runtime/host/posix/launch_client.c'
       - 'runtime/host/posix/detach.*'
 
+  live-darwin-tcp-refusal:
+    script: |
+      set -eu
+      ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      VMIA_ARM="$VMIA_MOON_OUT/macos-arm64/vmia"
+      T="$(mktemp -d "${TMPDIR:-/tmp}/vmia-tcp-refusal.XXXXXX")"
+      trap 'rm -rf "$T"' EXIT
+      "$ZIG" cc -target aarch64-linux-musl -static -O2 -UNDEBUG -Wall \
+        tests/elf-runtime/fixtures/tcp_connect_refusal.c -o "$T/tcp_connect_refusal"
+      "$VMIA_ARM" run --engine shadow --root "$T" /tcp_connect_refusal < /dev/null
+      for mode in lifecycle inherited inherited-listener inherited-death inherited-kill disconnect release; do
+        "$VMIA_ARM" run --engine shadow --root "$T" /tcp_connect_refusal "$mode" < /dev/null
+      done
+      echo DARWIN_TCP_REFUSAL_ALL_OK
+    deps: ['build-darwin-arm64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/net/inet_local*'
+      - 'runtime/core/net/socket.c'
+      - 'runtime/core/event/epoll.c'
+      - 'tests/elf-runtime/fixtures/tcp_connect_refusal.c'
+
   live-darwin-images:
     script: |
       set -eu
@@ -1055,7 +1078,7 @@ tasks:
   live-macos:
     command: 'true'
     inputs: []
-    deps: ['live-darwin-shadow-gpu', 'live-darwin-shadow-audio', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-hv-gpu', 'live-darwin-hv-audio', 'live-darwin-hv-fork-exec', 'live-darwin-hv-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-gpu', 'live-darwin-rosetta-audio', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-darwin-images', 'live-darwin-gui', 'live-darwin-gdb', 'live-darwin-migrate', 'live-darwin-snapshot-boundary']
+    deps: ['live-darwin-shadow-gpu', 'live-darwin-shadow-audio', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-hv-gpu', 'live-darwin-hv-audio', 'live-darwin-hv-fork-exec', 'live-darwin-hv-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-gpu', 'live-darwin-rosetta-audio', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-darwin-tcp-refusal', 'live-darwin-images', 'live-darwin-gui', 'live-darwin-gdb', 'live-darwin-migrate', 'live-darwin-snapshot-boundary']
 
   live-cross-migrate:
     command: 'true'

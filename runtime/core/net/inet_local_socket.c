@@ -298,7 +298,7 @@ static int never_park(void *context) {
 
 int kernel_inet_local_file_connect(KernelInetLocalFile *file, uint32_t listener, const KernelNetSockaddr *local,
                                    const KernelNetSockaddr *peer, const KernelInetLocalWait *how) {
-    int error = kernel_inet_local_connect(file->view, file->ref, listener, local, peer);
+    int error = kernel_inet_local_connect(file->view, file->ref, listener, local, peer, how->nonblock);
     if (error == -LINUX_ECONNREFUSED) {
         // A nonblocking connect learns of the refusal later (SO_ERROR, poll), as on Linux; a
         // blocking one now.
