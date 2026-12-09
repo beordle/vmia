@@ -327,6 +327,17 @@ static int64_t map_guest(const MmSpace *space, const GuestFdTable *files, const 
         MmSource copy = {.host_file = -1, .contents = pack_bytes, .length = pack_size};
         return mm_map(space, args, &copy);
     }
+    if (kernel_imagefs_is_file(resource)) {
+        unsigned char *slice = NULL;
+        size_t slice_len = 0;
+        int err = kernel_imagefs_read_slice(resource, args[5], (size_t)args[1], &slice, &slice_len);
+        if (err) return err;
+        uint64_t zero_off[6] = {args[0], args[1], args[2], args[3], args[4], 0};
+        MmSource copy = {.host_file = -1, .contents = slice, .length = slice_len};
+        int64_t res = mm_map(space, zero_off, &copy);
+        free(slice);
+        return res;
+    }
     int fd = darwin_file_mappable(resource);
     // A file whose bytes are a host memory object (a perf event's ring) maps the object.
     // Where the file's bytes are in the object: unchanged for most, one of several objects for some

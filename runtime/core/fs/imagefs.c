@@ -447,6 +447,39 @@ int kernel_imagefs_contents(const GuestFdResource *resource, const void **bytes,
     return 0;
 }
 
+int kernel_imagefs_is_file(const GuestFdResource *resource) {
+    if (!resource || resource->ops != &file_ops) return 0;
+    const ImageFile *file = resource->metadata;
+    return is_type(file->entry.mode, MODE_REGULAR) ? 1 : 0;
+}
+
+int kernel_imagefs_read_slice(const GuestFdResource *resource, uint64_t offset, size_t length,
+                              unsigned char **out_buf, size_t *out_len) {
+    if (!kernel_imagefs_is_file(resource) || !out_buf || !out_len) return -LINUX_EINVAL;
+    *out_buf = NULL;
+    *out_len = 0;
+    const ImageFile *file = resource->metadata;
+    Record record = record_at(file->fs, file->entry.index);
+    if (offset >= record.length || !length) return 0;
+    uint64_t avail = record.length - offset;
+    size_t want = (uint64_t)length < avail ? length : (size_t)avail;
+    unsigned char *buf = malloc(want);
+    if (!buf) return -LINUX_ENOMEM;
+    size_t done = 0;
+    while (done < want) {
+        int64_t got = file_ops.pread(resource->metadata, buf + done, want - done, (int64_t)(offset + done));
+        if (got < 0) {
+            free(buf);
+            return (int)got;
+        }
+        if (got == 0) break;
+        done += (size_t)got;
+    }
+    *out_buf = buf;
+    *out_len = done;
+    return 0;
+}
+
 // ---- Checking an image ------------------------------------------------------------------------
 
 // The image is not one: what was read of it goes.

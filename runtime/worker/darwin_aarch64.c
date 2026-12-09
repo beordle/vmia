@@ -134,6 +134,7 @@ int darwin_worker_main(const WorkerStart *start) {
     static DarwinGuestSettings settings = {.streams = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}};
     settings.egress = start->egress;
     settings.dns = start->dns;
+    settings.root_url = start->root_url;
     settings.publish = start->publish.items;
     settings.publish_count = start->publish.count;
     darwin_guest_set_settings(&settings);

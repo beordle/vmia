@@ -8,6 +8,7 @@
 // on Linux, macOS and Windows.
 
 #include "core/fetch/fetch.h"
+#include "core/fs/imagefs.h"
 #include "core/host_sync.h"
 #include "core/snapshot/lazy.h"
 
@@ -32,5 +33,18 @@ typedef struct {
 int snapshot_source_http_init(SnapshotSource *source, SnapshotHttpSource *backing,
                               const FetchSettings *settings, const char *url, int allow_http);
 void snapshot_source_http_destroy(SnapshotHttpSource *backing);
+
+// HTTP/COS-backed ELFROOT3 rootfs pack (43-lazy-snapshot-cos.md, Section 4):
+// Fetches only the ELFROOT3 index + touched 1 MiB blocks via HTTP 206 Range + ETag.
+typedef struct {
+    SnapshotHttpSource http;
+    SnapshotSource source;
+    KernelImageBlockCache cache;
+    KernelImageFs image;
+    int open;
+} SnapshotHttpImageFs;
+
+int snapshot_http_imagefs_open(SnapshotHttpImageFs *out, const char *url, char *err, size_t err_cap);
+void snapshot_http_imagefs_destroy(SnapshotHttpImageFs *out);
 
 #endif

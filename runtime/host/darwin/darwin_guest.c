@@ -688,7 +688,9 @@ static int mount_file_systems(void) {
     if (kernel_files_init(files, &root.files, root.process.machine, darwin_io_hooks)) return -1;
     KernelMountPlan plan;
     KernelMountPlanDir dirs[ROOTFS_MOUNT_MAX];
-    if (proxy_fs_open(task.mounts, task.broker, root.process.instance, darwin_io_hooks, &plan, dirs)) return -1;
+    if (proxy_fs_open(task.mounts, task.broker, root.process.instance, darwin_io_hooks,
+                      given ? given->root_url : NULL, &plan, dirs))
+        return -1;
     task.devices = (KernelMount){.prefix = "/dev", .ops = &darwin_devices_ops}; // its fs: the root's mount
     plan.devices = &task.devices;
     const KernelMountProcess process = {root.process.machine, root.memory, &root.files, darwin_vfs_pid,
@@ -827,13 +829,18 @@ static int64_t checkpoint_mapping_handle(const GuestFdResource *file, KernelObje
     return fd;
 }
 
-void darwin_guest_checkpoint_save(KernelSnapshotSave *save) {
-    save->process = &root.process;
-    save->files = &root.kernel_files;
+void darwin_guest_checkpoint_save_process(KernelProcess *process, KernelSnapshotSave *save) {
+    DarwinGuestProcess *self = owner_of(process);
+    save->process = &self->process;
+    save->files = &self->kernel_files;
     save->proc = &mounts.vfs.proc;
-    save->brk_start = root.image_base + root.image_size;
-    save->brk = root.brk;
+    save->brk_start = self->image_base + self->image_size;
+    save->brk = self->brk;
     save->mapped_file = checkpoint_mapped_file;
+}
+
+void darwin_guest_checkpoint_save(KernelSnapshotSave *save) {
+    darwin_guest_checkpoint_save_process(&root.process, save);
 }
 
 void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore) {
@@ -1158,6 +1165,17 @@ static int64_t map_managed_guest(const uint64_t args[6]) {
         MmSource copy = {.host_file = -1, .contents = pack_bytes, .length = pack_size};
         return mm_map(&space, args, &copy);
     }
+    if (kernel_imagefs_is_file(resource)) {
+        unsigned char *slice = NULL;
+        size_t slice_len = 0;
+        int err = kernel_imagefs_read_slice(resource, args[5], (size_t)args[1], &slice, &slice_len);
+        if (err) return err;
+        uint64_t zero_off[6] = {args[0], args[1], args[2], args[3], args[4], 0};
+        MmSource copy = {.host_file = -1, .contents = slice, .length = slice_len};
+        int64_t res = mm_map(&space, zero_off, &copy);
+        free(slice);
+        return res;
+    }
     int fd = darwin_file_mappable(resource);
     uint64_t at[6] = {args[0], args[1], args[2], args[3], args[4], args[5]};
     if (fd < 0 && resource->ops && resource->ops->memory_object) {
@@ -1219,29 +1237,40 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
     if (!is_anon) {
         const GuestFdResource *res = guest_fd_get(files, (int)(uint32_t)args[4]);
         if (!res) return -LINUX_EBADF;
-        const void *pack_bytes;
-        size_t pack_size;
-        if (!source && !kernel_imagefs_contents(res, &pack_bytes, &pack_size)) {
-            if (is_shared && (args[2] & 2u)) return -LINUX_EACCES;
-            if (is_fixed_noreplace && !mm_range_free(current()->memory, args[0], size)) return -LINUX_EEXIST;
+        const void *pack_bytes = NULL;
+        size_t pack_size = 0;
+        if (!source && (!kernel_imagefs_contents(res, &pack_bytes, &pack_size) || kernel_imagefs_is_file(res))) {
+            unsigned char *slice = NULL;
+            size_t slice_len = 0;
+            int from_slice = 0;
+            if (!pack_bytes && kernel_imagefs_is_file(res)) {
+                int err = kernel_imagefs_read_slice(res, args[5], size, &slice, &slice_len);
+                if (err) return err;
+                from_slice = 1;
+            }
+            if (is_shared && (args[2] & 2u)) { free(slice); return -LINUX_EACCES; }
+            if (is_fixed_noreplace && !mm_range_free(current()->memory, args[0], size)) { free(slice); return -LINUX_EEXIST; }
             void *dest = NULL;
             if (is_fixed || is_fixed_noreplace) {
                 int64_t r = change_guest_memory(args[0], size, 3u, MEMORY_REPLACE, NULL);
-                if (r) return r;
+                if (r) { free(slice); return r; }
                 dest = (void *)(uintptr_t)args[0];
             } else {
                 GuestRegion *regions = current()->memory->region_count < SIZE_MAX / sizeof(GuestRegion) - 1
                     ? realloc(current()->memory->regions, (current()->memory->region_count + 1) * sizeof(*regions)) : NULL;
-                if (!regions) return -LINUX_ENOMEM;
+                if (!regions) { free(slice); return -LINUX_ENOMEM; }
                 current()->memory->regions = regions;
                 dest = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-                if (dest == MAP_FAILED) return -darwin_linux_errno(errno);
+                if (dest == MAP_FAILED) { free(slice); return -darwin_linux_errno(errno); }
                 unsigned permissions = guest_permissions(args[2]) | GUEST_ANONYMOUS;
                 regions[current()->memory->region_count++] = (GuestRegion){
                     .start = {(uintptr_t)dest}, .size = size, .permissions = permissions,
                 };
             }
-            if (args[5] < pack_size) {
+            if (from_slice) {
+                if (slice_len) memcpy(dest, slice, slice_len < size ? slice_len : size);
+                free(slice);
+            } else if (args[5] < pack_size) {
                 size_t avail = pack_size - (size_t)args[5];
                 size_t copy = avail < size ? avail : size;
                 memcpy(dest, (const unsigned char *)pack_bytes + args[5], copy);

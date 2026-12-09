@@ -212,6 +212,7 @@ static int member_record_ex(const RunSpec *spec, RunStrings argv, RunStrings env
     WorkerStart start = {.argv = argv, .env = env, .cwd = cwd, .user = user, .restore = restore,
                          .restore_lazy = restore && spec->restore_lazy,
                          .restore_url = (restore && is_http_url(spec->restore)) ? spec->restore : NULL,
+                         .root_url = (spec->root_kind == RUN_ROOT_PACK && is_http_url(spec->root.host)) ? spec->root.host : NULL,
                          .restore_member = restore_member,
                          .restore_member_count = restore_member_count,
                          .restore_member_pid = restore_member_pid,

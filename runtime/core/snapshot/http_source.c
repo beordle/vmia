@@ -85,3 +85,35 @@ void snapshot_source_http_destroy(SnapshotHttpSource *backing) {
     free(backing->url);
     backing->url = NULL;
 }
+
+int snapshot_http_imagefs_open(SnapshotHttpImageFs *out, const char *url, char *err, size_t err_cap) {
+    if (!out || !url) return -LINUX_EINVAL;
+    memset(out, 0, sizeof(*out));
+    int allow_http = strncmp(url, "http://", 7) == 0;
+    int error = snapshot_source_http_init(&out->source, &out->http, NULL, url, allow_http);
+    if (error) {
+        if (err && err_cap)
+            snprintf(err, err_cap, "%s", out->http.last_error[0] ? out->http.last_error : "cannot open remote rootfs pack");
+        return error;
+    }
+    KernelImageSource cached_src = {0};
+    kernel_image_block_cache_init(&out->cache, out->source.size, 1024u * 1024u,
+                                  http_source_read, &out->http, &cached_src);
+    error = kernel_imagefs_open(&out->image, &cached_src);
+    if (error) {
+        if (err && err_cap) snprintf(err, err_cap, "remote file is not a valid ELFROOT3 rootfs pack");
+        kernel_image_block_cache_destroy(&out->cache);
+        snapshot_source_http_destroy(&out->http);
+        return error;
+    }
+    out->open = 1;
+    return 0;
+}
+
+void snapshot_http_imagefs_destroy(SnapshotHttpImageFs *out) {
+    if (!out || !out->open) return;
+    kernel_imagefs_destroy(&out->image);
+    kernel_image_block_cache_destroy(&out->cache);
+    snapshot_source_http_destroy(&out->http);
+    out->open = 0;
+}

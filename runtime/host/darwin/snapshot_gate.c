@@ -14,6 +14,7 @@
 #include "core/instance/process_table.h"
 #include "core/snapshot/session_coord.h"
 #include "core/task/clock.h"
+#include "core/task/inprocess.h"
 #include "core/task/task.h"
 
 #include <errno.h>
@@ -205,6 +206,97 @@ static void take(int same_cpu) {
     save.memory = &memory;
     Instance *inst = save.process->instance;
     KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
+
+    // When running multiple guest processes in-process (--debug window without window-fork=host),
+    // freeze and capture all live in-process guests directly via kernel_snapshot_session_save().
+    if (gate_engine->inprocess && gate_engine->prepare_process) {
+        KernelProcess *inprocs[SNAPSHOT_SESSION_LIMIT] = {0};
+        KernelTask ctrls[SNAPSHOT_SESSION_LIMIT] = {0};
+        uint32_t inproc_pids[SNAPSHOT_SESSION_LIMIT] = {0};
+        unsigned inproc_count = 1;
+        inprocs[0] = save.process;
+        ctrls[0] = (KernelTask){.process = save.process};
+        inproc_pids[0] = (uint32_t)save.process->pid;
+        for (KernelProcess *kp = gate_engine->inprocess->set.first; kp; kp = kp->set_next) {
+            if (kp == save.process || !kp->tasks) continue;
+            if (inproc_count >= SNAPSHOT_SESSION_LIMIT) {
+                refuse("the instance has more than 16 live processes");
+                return;
+            }
+            inprocs[inproc_count] = kp;
+            ctrls[inproc_count] = (KernelTask){.process = kp};
+            inproc_pids[inproc_count++] = (uint32_t)kp->pid;
+        }
+        for (unsigned i = 0; i < inproc_count; ++i) {
+            kernel_current = &ctrls[i];
+            kernel_snapshot_freeze(&ctrls[i]);
+        }
+        kernel_current = &ctrls[0];
+        struct {
+            KernelProcess **procs;
+            KernelTask *ctrls;
+            unsigned count;
+            int same_cpu;
+        } ictx = {.procs = inprocs, .ctrls = ctrls, .count = inproc_count, .same_cpu = same_cpu};
+        char err_msg[256] = {0};
+        SnapshotBuffer bufs[SNAPSHOT_SESSION_LIMIT] = {0};
+        SnapshotMember members[SNAPSHOT_SESSION_LIMIT] = {0};
+        int err = 0;
+        for (unsigned i = 0; i < inproc_count && !err; ++i) {
+            KernelSnapshotSave msave = {.same_cpu_only = ictx.same_cpu};
+            darwin_guest_checkpoint_save_process(ictx.procs[i], &msave);
+            MmSpace mm;
+            const char *mwhy = gate_engine->prepare_process(ictx.procs[i], &msave, &mm);
+            if (mwhy) {
+                snprintf(err_msg, sizeof(err_msg), "%s", mwhy);
+                err = -LINUX_ENOTSUP;
+                break;
+            }
+            msave.memory = &mm;
+            if (inproc_count > 1) {
+                msave.session_member = i == 0 ? SNAPSHOT_SESSION_LEADER : SNAPSHOT_SESSION_PEER;
+                msave.description_key = darwin_description_key;
+            }
+            SnapshotWriter writer;
+            snapshot_writer_init(&writer, snapshot_collect, &bufs[i]);
+            kernel_current = &ictx.ctrls[i];
+            err = kernel_snapshot_capture(&ictx.ctrls[i], &msave, &writer);
+            snapshot_writer_release(&writer);
+            if (err) {
+                snprintf(err_msg, sizeof(err_msg), "%s", msave.message[0] ? msave.message : "snapshot capture failed");
+                break;
+            }
+            members[i] = (SnapshotMember){.pid = inproc_pids[i], .image = {.data = bufs[i].data, .size = bufs[i].size}};
+        }
+        kernel_current = &ctrls[0];
+        if (!err) {
+            if (inproc_count == 1) {
+                err = write_image(NULL, bufs[0].data, bufs[0].size);
+            } else {
+                SnapshotWriter sw;
+                snapshot_writer_init(&sw, write_image, NULL);
+                err = snapshot_session_write(&sw, members, inproc_count);
+                snapshot_writer_release(&sw);
+                if (err) snprintf(err_msg, sizeof(err_msg), "cannot write session snapshot");
+            }
+        }
+        for (unsigned i = 0; i < inproc_count; ++i) free(bufs[i].data);
+        if (err) {
+            refuse(err_msg[0] ? err_msg : "snapshot failed");
+        } else {
+            const uint32_t end = 0;
+            uint32_t status = 0;
+            int stream_error = checkpoint_channel_send(WORKER_CHECKPOINT_FD, &end, sizeof(end));
+            if (!stream_error) stream_error = checkpoint_channel_read(WORKER_CHECKPOINT_FD, &status, sizeof(status));
+            if (!stream_error && !status && published() == CHECKPOINT_COMMIT) darwin_host_end(0);
+        }
+        for (unsigned i = 0; i < inproc_count; ++i) {
+            kernel_current = &ctrls[i];
+            kernel_snapshot_resume(&ctrls[i]);
+        }
+        kernel_current = NULL;
+        return;
+    }
 
     uint32_t pids[SNAPSHOT_SESSION_LIMIT] = {0};
     unsigned count = 1;

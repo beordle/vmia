@@ -654,8 +654,16 @@ void snapshot_heat_static_init(SnapshotStaticHeat *heat, const KernelSnapshotSav
             snapshot_heat_static_add(heat, stack_top, UINT64_C(64) << 10);
         }
         if (save->brk) snapshot_heat_static_add(heat, save->brk, UINT64_C(32) << 10);
-        for (size_t i = 0; i < save->thread_count; ++i)
+        const GuestAbi *abi = save->process ? save->process->abi : NULL;
+        for (size_t i = 0; i < save->thread_count; ++i) {
             snapshot_heat_static_add(heat, save->threads[i].tls, UINT64_C(8) << 10);
+            if (abi && save->threads[i].regs) {
+                if (abi->program_counter)
+                    snapshot_heat_static_add(heat, abi->program_counter(save->threads[i].regs), UINT64_C(64) << 10);
+                if (abi->stack_pointer)
+                    snapshot_heat_static_add(heat, abi->stack_pointer(save->threads[i].regs), UINT64_C(64) << 10);
+            }
+        }
         if (save->process && save->process->vdso_sigreturn)
             snapshot_heat_static_add(heat, save->process->vdso_sigreturn, UINT64_C(8) << 10);
     }
@@ -807,6 +815,14 @@ static int mapped_file_digest(const GuestFdResource *file, uint64_t size, uint64
 
 static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
     const GuestMemory *memory = save->memory->memory;
+    SnapshotStaticHeat default_heat;
+    SnapshotHeatPolicy default_policy;
+    int installed_default_heat = 0;
+    if (save->compress_blocks && !save->heat) {
+        snapshot_heat_static_init(&default_heat, save, &default_policy);
+        save->heat = &default_policy;
+        installed_default_heat = 1;
+    }
     for (size_t i = 0; i <= memory->region_count; ++i) {
         int stack = i == memory->region_count;
         GuestRegion region = stack ? memory->stack : memory->regions[i];
@@ -899,6 +915,7 @@ static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
             }
         }
     }
+    if (installed_default_heat) save->heat = NULL;
     return 0;
 }
 

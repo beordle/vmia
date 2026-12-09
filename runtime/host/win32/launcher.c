@@ -559,6 +559,9 @@ static int set_root(WindowsWorkerOptions *worker, const RunSpec *spec) {
     const RunMount *root = &spec->root;
     if (spec->root_kind == RUN_ROOT_DIRECTORY) {
         if (add_mount(worker, root)) return -1;
+    } else if (!strncmp(root->host, "http://", 7) || !strncmp(root->host, "https://", 8)) {
+        worker->start.root_url = root->host;
+        worker->rootfs_writable = !root->read_only;
     } else if ((worker->rootfs = open_host(root->host, 0)) == INVALID_HANDLE_VALUE) {
         return fail("cannot open the rootfs pack %s (0x%lx)", root->host, GetLastError());
     } else {

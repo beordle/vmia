@@ -14,12 +14,17 @@
 
 #include "core/mm/mm.h"
 #include "core/snapshot/snapshot.h"
+#include "core/task/inprocess.h"
 
 typedef struct {
     // Fills in what the engine keeps of the process into `save` (darwin_guest.c filled in the
     // rest): its memory in *memory, which `save` then names, its CPU and instruction set, and
     // thread_state. NULL, or why the process cannot be snapshotted now (the client is told).
     const char *(*prepare)(KernelSnapshotSave *save, MmSpace *memory);
+    // Optional: when the worker hosts multiple guest processes in-process (--debug window),
+    // prepare a specific in-process guest for SNAPSHOT_SESSION capture.
+    KernelInprocess *inprocess;
+    const char *(*prepare_process)(KernelProcess *process, KernelSnapshotSave *save, MmSpace *memory);
     int diagnostic_fd; // where the gate says what only the worker can tell
 } DarwinSnapshotEngine;
 
