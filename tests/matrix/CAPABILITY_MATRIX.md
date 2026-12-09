@@ -22,7 +22,7 @@
 | **6. 空根 (`--empty-root`)** | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 | 🟡 | 🟡 | ❌ | `RunHost.empty_root` |
 | **7. 同机 Snapshot / Restore** | ✅ (QEMU 6.12) | ✅ (QEMU HVF 6.12) | ✅ (`sh`↔`hv`) | ✅ (`hv`↔`sh`) | ✅ | ✅ (iOS Sim `vmia_ios_snapshot`) | 🟡 (Wine `M` ✅) | 🟡 | ✅ (Node `wasm-self`) | `live-darwin-migrate` / `live-ios-sim` / `live-wasm-node` |
 | **8. 跨 OS 双向热迁移** | ✅ (↔ Rosetta, 含 PTY) | ✅ (↔ macOS `sh`/`hv` / iOS, 含 PTY & `run -t`) | ✅ (↔ Linux / iOS, 含 PTY & `run -t`) | ✅ (↔ Linux / iOS, 含 PTY) | ✅ (↔ Linux / WASM, 含 PTY) | ✅ (iOS Sim ↔ macOS / Linux) | 🟡 (`GuestAbi` 统一 arena) | 🟡 (`GuestAbi` 统一 arena) | ✅ (↔ Rosetta `core-layout` / `--lazy`) | `moon run vmia:live-cross-migrate` |
-| **9. GPU (`--gpu`, `capset 25`)** | 🟡 (`gles_egl.c`) | 🟡 (`gles_egl.c`) | ✅ (`gles_cgl.c`) | ✅ (`gles_cgl.c`) | ✅ (`gles_cgl.c`) | ✅ (iOS Sim `gles_eagl.c`) | ✅ (Wine `gles_wgl.c`) | 🟡 (`gles_wgl.c`) | ✅ (WebGPU/WebGL2) | `gl_triangle.c` |
+| **9. GPU (`--gpu`, `capset 25`)** | ✅ (QEMU Mesa llvmpipe) | ✅ (QEMU Mesa llvmpipe) | ✅ (`gles_cgl.c`) | ✅ (`gles_cgl.c`) | ✅ (`gles_cgl.c`) | ✅ (iOS Sim `gles_eagl.c`) | ✅ (Wine `gles_wgl.c`) | 🟡 (`gles_wgl.c`) | ✅ (WebGPU/WebGL2) | `gl_triangle.c` |
 | **10. Audio (`--audio`, `/dev/dsp`)** | ✅ (QEMU `virtio_snd` 直连 ALSA) | ✅ (QEMU `virtio_snd` 直连 ALSA) | ✅ (`audio_aq.c`) | ✅ (`audio_aq.c`) | ✅ (`audio_aq.c`) | ✅ (iOS Sim `audio_aq.c`) | ✅ (Wine `audio_winmm.c`) | 🟡 (`audio_winmm.c`) | ✅ (WebAudio) | `audio_beep.c` |
 | **11. Display / Wayland (`--gui`)** | ✅ (`headless` QEMU / `display_x11` 🟡) | ✅ (`headless` QEMU / `display_x11` 🟡) | ✅ (`display_cocoa`+headless) | ✅ (`display_cocoa`+headless) | ✅ (`display_cocoa`+headless) | ✅ (iOS Sim `gui_darwin`+`VmiaIosCallbacks.display_hal`) | 🟡 (`display_win32`+headless) | 🟡 (`display_win32`+headless) | ✅ (`?gui=` Canvas) | `wl_window.c` |
 | **12. Network (`--egress` / `-p`)** | 🟡 (Linux `L` ✅) | 🟡 | ✅ (直连/代理) | ✅ (直连/代理) | ✅ | 🟡 (`CFNetwork`/socket) | 🟡 (Wine `N` ✅) | 🟡 | ⚠️ (Wisp TCP+DNS, 无通用 UDP) | `tests/net/run.sh` / `wisp` |
@@ -40,8 +40,8 @@
 2. **全平台 `core/tty/` 终端大一统 + 无损 PTY 跨 OS 热迁移（零宿主 `openpty()`）**：
    - 全仓库彻底清零 `openpty()` / `posix_openpt()` 与旧 macOS 宿主 PTY 代理；Linux、macOS、Windows（含动态 Console resize）、iOS、WASM、ESP32（UART 串口控制台）全部统一走零宿主依赖的 `core/tty/` + `KERNEL_SNAPSHOT_FILE_PTY` + `kernel_pty_attach_console()`。
    - `moon run vmia:live-cross-migrate` 实测覆盖 `Linux aarch64 ↔ macOS shadow/hv`（含 `pty_migrate_test` 与 `vmia run -t` 首进程热迁移）、`Linux x86_64 ↔ macOS Rosetta`（含 PTY）、`WASM ↔ macOS Rosetta`。
-3. **Linux 静态 musl 直连内核 ALSA PCM（`/dev/snd/pcmC0D0p` ioctl）+ QEMU `virtio-sound-pci` + GDB-RSP 实测**：
-   - `live-linux-x86_64-qemu` 与 `live-linux-aarch64-qemu` 均在 QEMU Alpine 6.12 中实测通过 `--audio`（`audio_beep` 16800 帧）与 `--debug gdb=PORT`（`$g`/`$s`/`$c` + `$T05` + `$W00`）。
+3. **Linux 静态 musl 直连内核 ALSA PCM（`/dev/snd/pcmC0D0p` ioctl）+ QEMU `virtio-sound-pci` + Mesa llvmpipe `--gpu` + GDB-RSP 实测**：
+   - `live-linux-x86_64-qemu` 与 `live-linux-aarch64-qemu` 均在 QEMU Alpine 6.12 中实测通过 `--audio`（`audio_beep` 16800 帧）、`--gpu`（`build_linux.sh --dynamic` + `gles_egl.c` 无头 `EGL_PLATFORM_SURFACELESS_MESA` + Mesa 24.2.8 llvmpipe，`gl_triangle` 精确像素）与 `--debug gdb=PORT`（`$g`/`$s`/`$c` + `$T05` + `$W00`）。
 4. **Apple Silicon `hv_aarch64` 纯硬件 M:N 调度器 + 每进程独立 `TTBR0_EL1`**：
    - 支持多线程、原地 `execve`、纯硬件进程内 `fork`、硬件单步 GDB-RSP 以及 `hv ↔ shadow ↔ Linux aarch64` 双向迁移。
 5. **iOS arm64 无 JIT 静态库 + `VMIA.xcframework` + SwiftUI 示范 App**：
@@ -51,7 +51,6 @@
 
 ## 3. 剩余待补齐项
 
-- **Linux `--gpu`（EGL / Mesa llvmpipe）实测**：`gles_egl.c` 已编译通过，需带 Mesa `libEGL`/`libGLESv2` 的 Linux 环境实测。
 - **Windows 原生宿主（非 Wine）与 Windows ARM64 实测**。
 - **iOS 真机（`ios-arm64`）与 SwiftUI Demo App 实机运行**（当前为 `compiled only`；iOS Simulator 已实测）。
 - **`fork` / `fork+exec` 性能优化**。
