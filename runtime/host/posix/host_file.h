@@ -91,6 +91,7 @@ void host_owner_chmod_at(int dir, const char *name, int nofollow, uint32_t mode)
 // Marks the worker as seccomp-caged: disables direct path-based owner xattr and /proc/self/fd
 // pipe-reopen calls in host_file.c.
 void host_file_set_caged(int caged);
+void host_file_set_fchmod_broker(int (*fn)(int fd, unsigned mode));
 // The record itself, for core/fs/hostfs.h: read (1 with *out, 0 when the file has none, or a negative
 // Linux errno) and written (NULL removes it; -LINUX_EPERM where the host keeps none). Never follows
 // `name`.

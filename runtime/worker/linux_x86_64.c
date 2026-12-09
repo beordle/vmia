@@ -2030,7 +2030,7 @@ static void resume_snapshot(void *host, int end) {
 static void stop_instance(void *host) {
     (void)host;
     posix_control_release(&worker.control_name);
-    kill(getpid(), SIGKILL);
+    _exit(137);
 }
 
 static int other_command(void *host, const char *command, char *message, size_t capacity) {
@@ -2627,6 +2627,7 @@ static const DirFsBrokerOps linux_dir_fs_broker = {
     .renameat2 = linux_broker_renameat2,
     .linkat = linux_broker_linkat,
     .fdpath = linux_broker_fdpath,
+    .fchmod = linux_broker_fchmod,
     .forget_dir = linux_broker_forget_dir,
 };
 
@@ -2645,6 +2646,7 @@ static void enter_worker_cage(const RunSpec *spec, int restore) {
     // SCM_RIGHTS fd channel) + minimal worker seccomp-bpf cage (zero direct path/socket syscalls).
     dir_fs_set_broker(&linux_dir_fs_broker);
     host_file_set_caged(1);
+    host_file_set_fchmod_broker(linux_broker_fchmod);
     posix_host_net_set_socket_broker(linux_broker_socket);
     linux_broker_set_caged(1);
     if (linux_syscall_filter_install_worker_cage())

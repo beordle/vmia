@@ -73,7 +73,7 @@ static void *watch_broker(void *argument) {
     struct pollfd broker = {.fd = watch};
     while (poll(&broker, 1, -1) < 0 && errno == EINTR) {}
     // The broker is gone, and with it the instance.
-    kill(getpid(), SIGKILL);
+    _exit(137);
     return NULL;
 }
 
@@ -131,7 +131,7 @@ void linux_broker_watch(void) {
     close(own);
     // The broker may have gone before the watch was armed.
     struct pollfd broker = {.fd = watch};
-    if (poll(&broker, 1, 0) > 0) kill(getpid(), SIGKILL);
+    if (poll(&broker, 1, 0) > 0) _exit(137);
 }
 
 // One request with at most one descriptor each way: 0, or a negative Linux errno.
@@ -268,6 +268,7 @@ enum {
     BIO_SOCKET = 12,
     BIO_FDPATH = 13,
     BIO_REGDIR = 14,
+    BIO_FCHMOD = 15,
     BIO_MAX_PAYLOAD = 4352,
     BIO_SHM_SLOTS = 16,
     BIO_SLOT_FREE = 0,
@@ -671,6 +672,10 @@ int linux_broker_socket(int domain, int type, int protocol) {
     return out;
 }
 
+int linux_broker_fchmod(int fd, unsigned mode) {
+    return bio_call(BIO_FCHMOD, 0, mode & 07777u, 0, NULL, 0, NULL, 0, &fd, 1, NULL, 0, NULL);
+}
+
 // A member is a descendant: the broker is every member's nearest subreaper, so a member's parent
 // only ever moves closer to it, and nothing outside its tree enters it.
 static int member(void *context, int64_t process) {
@@ -802,7 +807,7 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     const unsigned char *d1 = msg + sizeof(req);
     const unsigned char *d2 = d1 + req.len1;
     char n1[256], n2[256];
-    if (req.subop != BIO_SOCKET && req.subop != BIO_FDPATH && req.subop != BIO_REGDIR) {
+    if (req.subop != BIO_SOCKET && req.subop != BIO_FDPATH && req.subop != BIO_REGDIR && req.subop != BIO_FCHMOD) {
         if (count < 2 || !valid_component((const char *)d1, req.len1)) {
             rep.base.error = -LINUX_EACCES;
             goto send;
@@ -980,6 +985,11 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
         rep.base.handle = found;
         break;
     }
+    case BIO_FCHMOD:
+        if (count < 2) err = -LINUX_EBADF;
+        else if (bio_fd_is_readonly(fds[1])) err = -LINUX_EROFS;
+        else if (fchmod(fds[1], (mode_t)(req.arg2 & 07777))) err = -errno;
+        break;
     default:
         err = -LINUX_ENOSYS;
         break;

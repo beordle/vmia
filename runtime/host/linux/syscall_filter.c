@@ -91,7 +91,7 @@ static int emit_allow_bst(struct sock_filter *out, size_t cap, size_t *pos, cons
     return emit_allow_bst(out, cap, pos, ranges, mid, hi);
 }
 
-static int install_allowlist(uint32_t *allowed, size_t allowed_count) {
+static int install_allowlist(uint32_t *allowed, size_t allowed_count, int restrict_signals) {
     // Sort and deduplicate `allowed` for binary-search BPF emission.
     for (size_t i = 1; i < allowed_count; ++i) {
         uint32_t v = allowed[i];
@@ -150,6 +150,36 @@ static int install_allowlist(uint32_t *allowed, size_t allowed_count) {
     filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
     filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
 #endif
+    // When running inside the worker cage, block fatal host-signal abuse (preventing a
+    // compromised worker from killing other same-UID host processes when no PID namespace exists):
+    //   - kill(pid, sig): allow ONLY sig == 0 (liveness) or SIGCHLD (17), else EPERM
+    //   - tgkill(tgid, tid, sig): allow ONLY SIGCHLD (17) or LINUX_KICK_SIGNAL (64), else EPERM
+    //   - rt_tgsigqueueinfo(tgid, tid, sig, info): allow ONLY LINUX_KICK_SIGNAL (64), else EPERM
+    if (restrict_signals) {
+#ifdef SYS_kill
+        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_kill, 0, 5);
+        filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1]));
+        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0u, 2, 0);
+        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 17u /* SIGCHLD */, 1, 0);
+        filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+        filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+#endif
+#ifdef SYS_tgkill
+        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_tgkill, 0, 5);
+        filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2]));
+        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 17u /* SIGCHLD */, 2, 0);
+        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 64u /* LINUX_KICK_SIGNAL */, 1, 0);
+        filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+        filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+#endif
+#ifdef SYS_rt_tgsigqueueinfo
+        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_rt_tgsigqueueinfo, 0, 4);
+        filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2]));
+        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 64u /* LINUX_KICK_SIGNAL */, 1, 0);
+        filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+        filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+#endif
+    }
     // Return ENOSYS for clone3 so glibc builds (CC=cc) cleanly fall back to clone.
 #ifdef SYS_clone3
     filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone3, 0, 1);
@@ -340,17 +370,11 @@ int linux_syscall_filter_install(void) {
 #ifdef SYS_tgkill
         SYS_tgkill,
 #endif
-#ifdef SYS_tkill
-        SYS_tkill,
-#endif
 #ifdef SYS_kill
         SYS_kill,
 #endif
 #ifdef SYS_pidfd_open
         SYS_pidfd_open,
-#endif
-#ifdef SYS_pidfd_send_signal
-        SYS_pidfd_send_signal,
 #endif
         // Memory management
 #ifdef SYS_mmap
@@ -810,8 +834,11 @@ int linux_syscall_filter_install(void) {
 #ifdef SYS_pidfd_getfd
         SYS_pidfd_getfd,
 #endif
+#ifdef SYS_pidfd_send_signal
+        SYS_pidfd_send_signal,
+#endif
     };
-    return install_allowlist(allowed, sizeof(allowed) / sizeof(allowed[0]));
+    return install_allowlist(allowed, sizeof(allowed) / sizeof(allowed[0]), 0);
 }
 
 int linux_syscall_filter_install_worker_cage(void) {
@@ -974,17 +1001,11 @@ int linux_syscall_filter_install_worker_cage(void) {
 #ifdef SYS_tgkill
         SYS_tgkill,
 #endif
-#ifdef SYS_tkill
-        SYS_tkill,
-#endif
 #ifdef SYS_kill
         SYS_kill,
 #endif
 #ifdef SYS_pidfd_open
         SYS_pidfd_open,
-#endif
-#ifdef SYS_pidfd_send_signal
-        SYS_pidfd_send_signal,
 #endif
         // Memory management
 #ifdef SYS_mmap
@@ -1111,17 +1132,8 @@ int linux_syscall_filter_install_worker_cage(void) {
 #ifdef SYS_getdents64
         SYS_getdents64,
 #endif
-#ifdef SYS_fchmod
-        SYS_fchmod,
-#endif
-#ifdef SYS_fchown
-        SYS_fchown,
-#endif
 #ifdef SYS_umask
         SYS_umask,
-#endif
-#ifdef SYS_sync
-        SYS_sync,
 #endif
         // Pipes, event/epoll/poll/select, timers, clocks, random, info
 #ifdef SYS_pipe
@@ -1270,7 +1282,7 @@ int linux_syscall_filter_install_worker_cage(void) {
         SYS_getsockopt,
 #endif
     };
-    return install_allowlist(allowed, sizeof(allowed) / sizeof(allowed[0]));
+    return install_allowlist(allowed, sizeof(allowed) / sizeof(allowed[0]), 1);
 }
 
 int linux_syscall_filter_deny_inet(void) {
