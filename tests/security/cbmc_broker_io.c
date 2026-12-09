@@ -71,6 +71,8 @@ enum {
     BIO_RENAMEAT2 = 10,
     BIO_LINKAT = 11,
     BIO_SOCKET = 12,
+    BIO_FDPATH = 13,
+    BIO_REGDIR = 14,
     // Bounded sizes for tractable SAT solving while preserving all boundary conditions
     // (16-byte names cover "", ".", "..", "../a", "a/b", "a\0b", max-len, and full boundary tests).
     VERIF_NAME_CAP = 16,
@@ -104,6 +106,7 @@ typedef struct {
 // Broker state model
 static int broker_deny_net;
 static int broker_dir_fds[VERIF_DIR_CAP];
+static uint32_t broker_dir_count;
 
 // ---- Security Invariant Checkers (Formal Postconditions on Host Syscall Boundary) --------------
 
@@ -238,9 +241,11 @@ static int bio_lookup_dir_fd(int32_t handle) {
 }
 
 static void bio_shm_snapshot(void *dst, const volatile void *src, size_t n) {
+    (void)src;
     unsigned char *d = dst;
-    const volatile unsigned char *s = src;
-    for (size_t i = 0; i < n; ++i) d[i] = s[i];
+    // Torn-read model: every single byte read from shared memory can be an arbitrary value
+    // written concurrently by a malicious worker while the broker is preempted mid-copy.
+    for (size_t i = 0; i < n; ++i) d[i] = nondet_uchar();
 }
 
 // Adversarial concurrent worker mutation: overwrites shared memory with a classic escape payload
@@ -278,7 +283,12 @@ static void serve_shm_slot_model(BioShmSlot *slot) {
         return;
     }
     char n1[VERIF_NAME_CAP], n2[VERIF_NAME_CAP];
+#ifdef INJECT_DOUBLE_FETCH_BUG
+    // Deliberate Double-Fetch bug: re-read from shared memory AFTER valid_component()!
+    memcpy(n1, slot->req.data, req.len1);
+#else
     memcpy(n1, req.data, req.len1);
+#endif
     n1[req.len1] = '\0';
     const unsigned char *d2 = req.data + req.len1;
 
@@ -338,7 +348,11 @@ static void serve_shm_slot_model(BioShmSlot *slot) {
         } else {
             memcpy(n2, d2, req.len2);
             n2[req.len2] = '\0';
+#ifdef INJECT_LINKAT_FOLLOW_BUG
+            mock_linkat(fd1, n1, fd2, n2, req.arg1);
+#else
             mock_linkat(fd1, n1, fd2, n2, 0);
+#endif
         }
         break;
     }
@@ -348,35 +362,55 @@ static void serve_shm_slot_model(BioShmSlot *slot) {
     }
 }
 
-static void serve_openat_socket_model(uint32_t subop, int32_t arg1, uint32_t arg2, int32_t arg3, int fd1,
-                                      const unsigned char *d1, uint16_t len1) {
+static void serve_broker_io_framing_model(uint32_t subop, int32_t arg1, uint32_t arg2, int32_t arg3,
+                                          uint16_t len1, uint16_t len2, size_t msg_size,
+                                          const unsigned char msg[VERIF_DATA_CAP], const int fds[3], size_t count) {
+    // Model exact AF_UNIX framing & validation from serve_broker_io()
+    size_t hdr_size = 16;
+    if (msg_size < hdr_size || msg_size > VERIF_DATA_CAP) return;
+    if (hdr_size + (size_t)len1 + (size_t)len2 != msg_size) return;
+    const unsigned char *d1 = msg + hdr_size;
     if (subop == BIO_OPENAT) {
-        if (fd1 < 10 || fd1 >= 10 + VERIF_DIR_CAP || !valid_component((const char *)d1, len1)) return;
+        if (count < 2 || fds[1] < 10 || fds[1] >= 10 + VERIF_DIR_CAP || !valid_component((const char *)d1, len1))
+            return;
         char n1[VERIF_NAME_CAP];
         memcpy(n1, d1, len1);
         n1[len1] = '\0';
         int fl = arg1 | LINUX_O_CLOEXEC;
         if (!(len1 == 1 && n1[0] == '.')) fl |= LINUX_O_NOFOLLOW;
-        mock_openat(fd1, n1, fl, arg2 & 07777u);
+        mock_openat(fds[1], n1, fl, arg2 & 07777u);
     } else if (subop == BIO_SOCKET) {
         int dom = arg1;
-        int base_type = (int)(arg2 & ~(unsigned)(LINUX_SOCK_NONBLOCK | LINUX_SOCK_CLOEXEC));
+        unsigned base_type = arg2 & ~(unsigned)(LINUX_SOCK_NONBLOCK | LINUX_SOCK_CLOEXEC);
         if (broker_deny_net) return;
         if (dom != LINUX_AF_INET && dom != LINUX_AF_INET6) return;
-        if (base_type != LINUX_SOCK_STREAM && base_type != LINUX_SOCK_DGRAM) return;
-        mock_socket(dom, (int)(arg2 & (unsigned)(LINUX_SOCK_STREAM | LINUX_SOCK_DGRAM | LINUX_SOCK_NONBLOCK)) |
-                             LINUX_SOCK_CLOEXEC,
-                    arg3);
+        if (base_type != (unsigned)LINUX_SOCK_STREAM && base_type != (unsigned)LINUX_SOCK_DGRAM) return;
+        int stype = (int)(arg2 & (unsigned)(LINUX_SOCK_STREAM | LINUX_SOCK_DGRAM | LINUX_SOCK_NONBLOCK)) |
+                    LINUX_SOCK_CLOEXEC;
+        mock_socket(dom, stype, arg3);
+    } else if (subop == BIO_FDPATH) {
+        if (count < 2 || fds[1] < 10 || fds[1] >= 10 + VERIF_DIR_CAP) return;
+        assert_valid_dir_fd(fds[1]);
+    } else if (subop == BIO_REGDIR) {
+        if (count < 2 || fds[1] < 10 || fds[1] >= 10 + VERIF_DIR_CAP) return;
+        if (broker_dir_count + 1 < VERIF_DIR_CAP) {
+            uint32_t idx = broker_dir_count + 1;
+            __CPROVER_assert(idx >= 1 && idx < VERIF_DIR_CAP, "BIO_REGDIR table index strictly within bounds");
+            broker_dir_fds[idx] = fds[1];
+            broker_dir_count = idx;
+        }
     }
 }
 
 int main(void) {
-    // Initialize broker dir table: slot 0 invalid, slots 1..VERIF_DIR_CAP-1 hold valid pre-opened fds 11..17
+    // Initialize broker dir table: slot 0 invalid, slots 1..4 pre-opened, 5..7 free for BIO_REGDIR
     broker_dir_fds[0] = -1;
-    for (int i = 1; i < VERIF_DIR_CAP; ++i) broker_dir_fds[i] = 10 + i;
+    for (int i = 1; i <= 4; ++i) broker_dir_fds[i] = 10 + i;
+    for (int i = 5; i < VERIF_DIR_CAP; ++i) broker_dir_fds[i] = -1;
+    broker_dir_count = 4;
     broker_deny_net = nondet_int() ? 1 : 0;
 
-    // 1. Symbolically verify SHM metadata entrypoint under arbitrary malicious input + concurrent mutation
+    // 1. Symbolically verify SHM metadata entrypoint under torn-read + post-snapshot mutation
     BioShmSlot slot;
     slot.req.subop = nondet_u32();
     slot.req.arg1 = nondet_int();
@@ -389,12 +423,11 @@ int main(void) {
     for (size_t i = 0; i < VERIF_DATA_CAP; ++i) slot.req.data[i] = nondet_uchar();
     serve_shm_slot_model(&slot);
 
-    // 2. Symbolically verify AF_UNIX openat & socket entrypoints
-    unsigned char d1[VERIF_NAME_CAP];
-    for (size_t i = 0; i < VERIF_NAME_CAP; ++i) d1[i] = nondet_uchar();
-    uint16_t l1 = nondet_u16();
-    if (l1 <= VERIF_NAME_CAP) {
-        serve_openat_socket_model(nondet_u32(), nondet_int(), nondet_u32(), nondet_int(), nondet_int(), d1, l1);
-    }
+    // 2. Symbolically verify AF_UNIX framing + BIO_OPENAT / BIO_SOCKET / BIO_FDPATH / BIO_REGDIR
+    unsigned char msg[VERIF_DATA_CAP];
+    for (size_t i = 0; i < VERIF_DATA_CAP; ++i) msg[i] = nondet_uchar();
+    int fds[3] = {nondet_int(), nondet_int(), nondet_int()};
+    serve_broker_io_framing_model(nondet_u32(), nondet_int(), nondet_u32(), nondet_int(), nondet_u16(), nondet_u16(),
+                                  nondet_uint(), msg, fds, nondet_uint() % 4u);
     return 0;
 }
